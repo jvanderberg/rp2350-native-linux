@@ -34,7 +34,8 @@ fi
 R=${ROOT:?}
 Q="qemu-arm -L $R"
 TCC="$Q $R/usr/bin/tcc"
-W=/work/rsc-lower-link
+W=$(mktemp -d /work/rsc-lower-link.XXXXXX)
+trap 'rm -rf "$W"' EXIT
 rm -rf $W
 mkdir -p $W
 cd $W

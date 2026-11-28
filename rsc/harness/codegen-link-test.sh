@@ -31,7 +31,8 @@ fi
 R=${ROOT:?}
 Q="qemu-arm -L $R"
 TCC="$Q $R/usr/bin/tcc"
-W=/work/rsc-infra-codegen-link
+W=$(mktemp -d /work/rsc-infra-codegen-link.XXXXXX)
+trap 'rm -rf "$W"' EXIT
 rm -rf $W
 mkdir -p $W
 cd $W
