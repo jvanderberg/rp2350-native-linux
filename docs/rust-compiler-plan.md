@@ -14,6 +14,19 @@ marked **(unverified)** is an estimate or recalled, not measured. The spikes
 are in [`spikes/rsc-backend/`](../spikes/rsc-backend/README.md), a scratch
 directory that builds nothing.
 
+### Decisions (2026-11-28)
+
+- `rsc` is written in `no_std` Rust (section 6.2).
+- It ships in the SD extras until the language settles (section 6.1).
+- Overflow checks are on by default (section 3.4).
+- Edition 2021 is the default. The 2024 subset turns out to be cheap, so
+  `--edition 2024` comes with milestone 5 (section 3.5).
+- The goal is the same operating outcome as a rustc build, not identical
+  output in every detail (sections 7 and 8).
+- tcc stays the linker. No linker of our own is planned (option 2 in
+  section 1).
+- Self-hosting stays an optional late milestone.
+
 ## 1. Recommendation: the backend
 
 **Generate Thumb-2 machine code directly from the CFG IR. Write it as an ELF
@@ -91,7 +104,7 @@ The C route also costs:
 | Debugging | readable C, `#line` | our listings | **our listings and IR dumps** | none | QBE IL text |
 | Overflow checks | about 12 instructions each | 2 | **2** | tcc's ops; no overflow flag | 2–4 |
 | Enums, drops, closures, `dyn`, panics | as C unions, calls and tables; layout bound to C | ours | **ours: offsets, calls, rodata tables** | must map to tcc `CType`/`Sym` | ours, in QBE IL |
-| Verdict | no | later, maybe | **yes** | no | no |
+| Verdict | no | no: tcc stays the linker | **yes** | no | no |
 
 Notes on each:
 
@@ -107,8 +120,8 @@ Notes on each:
    arrays and the crt objects. That is what `tccelf.c` (4,304 lines) and
    `arm-link.c` already do. A freestanding runtime with raw syscalls, as
    `claude-remote/src/sys.rs` has, would avoid libc, but we would still
-   need soft-float helpers and C helpers from somewhere. Keep this as a
-   later option, once `rsc` builds programs that need no libc.
+   need soft-float helpers and C helpers from somewhere. Not planned:
+   tcc stays the linker.
 3. **Our `.o`, with tcc as the linker.** This is recommended. The spike
    proved the risky part, which was whether the patched linker accepts an
    object it didn't write. Two gaps came out of it. tcc has **no
@@ -274,7 +287,7 @@ All of it runs on one monomorphized instance at a time:
 | Feature | Lowering |
 |---|---|
 | Calls | AAPCS, soft-float: arguments in r0–r3, then the stack. `&[T]` and `&str` take two registers. `extern "C"` functions and the runtime follow AAPCS exactly: a composite over 4 bytes is returned through a hidden pointer in r0, and a 64-bit scalar in r0:r1. Rust-to-Rust calls also return two-word values (fat pointers, `(u32, bool)`) in r0:r1. |
-| Integer overflow | `adds`/`subs` + `bvs` (signed) or `bcs`/`bcc` (unsigned). `mul`: `smull` + `cmp hi, lo, asr #31`, or `umull` and a test of hi. `u8`/`u16` compute in 32 bits and check the range. Division checks zero, and `MIN / -1` for signed. Shifts check the amount in range. `-C overflow-checks=off` makes them wrap. |
+| Integer overflow | `adds`/`subs` + `bvs` (signed) or `bcs`/`bcc` (unsigned). `mul`: `smull` + `cmp hi, lo, asr #31`, or `umull` and a test of hi. `u8`/`u16` compute in 32 bits and check the range. Division checks zero, and `MIN / -1` for signed. Shifts check the amount in range. On by default; `-C overflow-checks=off` makes them wrap. |
 | Bounds checks | `cmp idx, len` + `bhs` to a cold block that calls `rs_panic_bounds(idx, len, &LOC)` |
 | `i64`/`u64` | Register pairs: `adds`/`adcs` and `umull`/`mla` inline. Division calls `__aeabi_ldivmod`/`__aeabi_uldivmod`. `i128` is out of scope. |
 | `f32`/`f64` | Calls into `libgcc.a` (`__aeabi_fadd`, ..., `__aeabi_dcmplt`). Rust's `as` from float to int saturates and maps NaN to 0. Runtime wrappers do that, rather than relying on the edge cases of `__aeabi_f2iz` **(unverified)**. |
@@ -284,6 +297,25 @@ All of it runs on one monomorphized instance at a time:
 | Closures | A unique type per closure: an environment struct plus a body function that takes `&env`, `&mut env` or `env`. A call through `Fn*` is a direct call after monomorphization. |
 | `dyn Trait` | A vtable in `.rodata`: `{drop, size, align, methods...}` as `ABS32` words, with the Thumb bit kept (spike 1). Calls go through `ldr` + `blx`. A `&dyn` is two registers. |
 | Statics and consts | Constant evaluation of integer, bool, char, `&str`, array and struct constant expressions in the compiler |
+
+### 3.5 Editions
+
+`rsc` takes `--edition 2021`, the default, and `--edition 2024`. Inside
+the subset, 2024 differs from 2021 in only a few places **(from the Rust
+2024 edition guide, not re-checked here)**:
+
+| 2024 change | Effect in the subset | Cost in `rsc` |
+|---|---|---|
+| Temporaries in a block's tail expression drop before the block's locals | Changes drop order, and which borrows of temporaries are accepted. Matters only once types have drop glue (M5) | A scope rule in IR lowering, behind the edition flag |
+| Temporaries in an `if let` scrutinee drop before the `else` block | As above | As above |
+| `gen` is a reserved keyword | Lexing | One line |
+| Some `mut`, `ref` and `&` patterns under a by-reference default binding mode are errors | 2024 rejects more | None: `rsc` accepts the 2021 form, which is the permissive side |
+| The never type falls back to `!` instead of `()` | Rare in the subset | A switch in inference |
+| RPIT lifetime capture, `unsafe extern`, unsafe attributes, `static mut` references, macro fragments, the async prelude, cargo | Outside the subset | None |
+
+So both editions compile the same way until drop glue arrives, and the two
+temporary-scope rules come with milestone 5. Tests run rustc in the same
+edition as `rsc`.
 
 ## 4. Memory and SD model
 
@@ -478,10 +510,10 @@ Partial moves drop the remaining fields one by one.
 - **Rootfs** (`/usr/bin/rsc`, plus `/usr/lib/rsc/` for `librsrt.a`,
   `std.rmeta` and `libstd.a`). The squashfs has about 3.0 MiB of headroom,
   and `rsc` with its library should compress to 0.3–0.6 MB **(estimate)**.
-- **SD extras** (`/mnt/sd/extras/rsc/`) during milestones 1–3, so builds
-  change without a reflash. `rsc` finds its library relative to its own
-  path, as Vim finds `runtime/`. It moves to the rootfs once the language
-  stabilizes, from milestone 4.
+- **SD extras** (`/mnt/sd/extras/rsc/`, decided) until the language
+  settles, so builds change without a reflash. `rsc` finds its library relative to its own
+  path, as Vim finds `runtime/`. It can move to the rootfs from milestone 4
+  or later.
 - **The size risk:** compilers are dense code. At claude-remote's 30 bytes
   per line, a 30k-line `rsc` would be 900 KiB **(estimate)**. To stay under
   budget, `rsc` keeps `core::fmt` out of its hot paths, keeps generic
@@ -492,7 +524,7 @@ Partial moves drop the remaining fields one by one.
 
 ### 6.2 Implementation language
 
-**Recommended: Rust, `no_std` + `alloc`, cross-compiled on the host exactly
+**Decided: Rust, `no_std` + `alloc`, cross-compiled on the host exactly
 as `claude-remote/` is** (`thumbv7m-none-eabi`, `opt-level = "z"`, LTO,
 `panic = "abort"`, its own `link-arm.x` and `sys.rs` syscall layer). A
 second `sys` implementation on `std` lets the same crate run natively on
@@ -504,8 +536,8 @@ the host for tests.
   debugger on the board is expensive to find. C's real advantage, rebuilding
   on the board with `cc`, comes with tcc's code: 1.8× larger (380,500 vs
   206,841 bytes for tcc itself) and about 5× slower (CoreMark 163 vs 850).
-- **Self-hosting:** write `rsc` in a dialect the subset will support by the
-  end of Tier 2. That means no `macro_rules`, no structs with lifetime
+- **Self-hosting (optional, kept in mind):** where it costs nothing, write
+  `rsc` in a dialect the subset will support by the end of Tier 2. That means no `macro_rules`, no structs with lifetime
   parameters (`u32` indexes into arenas instead, which also suits the
   memory budget), no trait objects with lifetimes, and derives limited to
   Debug, Clone, Copy and PartialEq. Self-hosting then becomes a late
@@ -533,7 +565,8 @@ shipped prebuilt. It can also be rebuilt on the board with `cc`.
 
 - **Panic:** `rs_panic_fmt`, `rs_panic_bounds`, `rs_panic_overflow(kind)`
   and friends. Each writes `thread 'main' panicked at FILE:LINE:COL:` and
-  the message, rustc's format, to stderr. It then flushes stdout and calls
+  a message to stderr, in rustc's layout. The wording of the message needn't
+  match rustc's. It then flushes stdout and calls
   `_exit(101)`, rustc's exit status for a panic in `main`. There is no
   unwinding, so drops don't run on a panic. Differential tests compare
   status classes (section 8).
@@ -547,8 +580,9 @@ shipped prebuilt. It can also be rebuilt on the board with `cc`.
   `rs_fmt_f32` and `rs_fmt_char`. `w` is a sink (stdout, stderr or a
   `String`), and `spec` packs fill, alignment, width, precision, sign,
   `#`, `0` and `x`/`X`/`b`/`o`/`e`.
-  - Floats must match Rust: the shortest digits that round-trip, never an
-    exponent in `{}`, and `1` for Display against `1.0` for Debug. The
+  - Floats print as Rust prints them: the shortest digits that round-trip,
+    never an exponent in `{}`, and `1` for Display against `1.0` for Debug.
+    This is cheap to get right, and tests compare floats as values anyway. The
     runtime tries `snprintf("%.*e")` at increasing precision until
     `strtof`/`strtod` round-trips. musl rounds both correctly. Then it lays
     the digits out Rust's way.
@@ -590,8 +624,10 @@ subset needs no generics before milestone 5.
     this image)**.
   - The candidate is `rsc` (host build), linked with the cross
     `armv7m-tcc` and run under qemu-arm.
-  - The comparison covers stdout, the first two lines of stderr on a
-    panic, and the exit status class: 0, 101 (panic), or other.
+  - The comparison is of the operating outcome: stdout (with floats
+    compared as values), whether and where the program panicked, and the
+    exit status class: 0, 101 (panic), or other. The wording of panic
+    messages and the layout of `{:#?}` are not compared.
   - This runs in `rp2350-native-tcc` through `tcc/run-host.sh`, next to
     `tcc/native-test.sh`. qemu's large stack hides stack overflows, so the
     board run below still matters.
@@ -625,9 +661,9 @@ and trait resolution carry most of the schedule risk.
 | M2 | Tier 1 language | structs, tuples, arrays and slices with bounds checks, `for` over ranges, impl methods, enums with data, `match` (decision trees and exhaustiveness), built-in Option/Result and `?`, integer types up to 64 bits, `f32`/`f64`, overflow checks, `as` casts, consts, format specs. Differential corpus of 200 or more programs passing | 16k | 6–8 wk |
 | M3 | Borrow checking | moves and initialization, loans, liveness, regions, two-phase borrows, reborrows, elision and explicit `'a`, rustc's error codes; the borrowck corpus with zero false rejects | 20k | 5–6 wk |
 | M4 | Code quality | linear scan, 16-bit encodings, `tbb`/`tbh`, branch relaxation, peepholes; benchmarks against tcc-compiled C and rustc `-Oz` output; move to the rootfs | 22k | 3–4 wk |
-| M5 | Tier 2a | generics and monomorphization, traits with static dispatch, bounds, associated types (minimal), `.rmeta` and the IR store on SD, `std` lite with Vec, String and Box, `Drop` with drop flags, derives, `mod` files | 31k | 8–10 wk |
+| M5 | Tier 2a | generics and monomorphization, traits with static dispatch, bounds, associated types (minimal), `.rmeta` and the IR store on SD, `std` lite with Vec, String and Box, `Drop` with drop flags, derives, `mod` files, `--edition 2024` temporary scopes | 31k | 8–10 wk |
 | M6 | Tier 2b | closures (Fn, FnMut, FnOnce, captures, borrowck of captures), `dyn Trait` and `Box<dyn Trait>`, HashMap, `Iterator` and `for` over iterators, structs with lifetime parameters | 37k | 6–8 wk |
-| M7 | Optional | self-hosting test; `rsc` links libc-free programs itself (option 2); DWARF lines | — | — |
+| M7 | Optional | self-hosting test; DWARF line tables | — | — |
 
 The M1 demo, on the board:
 
@@ -652,26 +688,14 @@ EOF
 | tcc's linker: a fixed set of relocations, no gc-sections, no symbol table without `-g` | Emit only those relocations; reachability-driven codegen; `-g` for debug links. The linker is in this repo and can be patched |
 | qemu hides stack overflows, MPU faults and cache effects | Board runs at every milestone (section 8) |
 | Growing an ATRANS block copies it (about 71 ms from 512 KiB to 1 MiB) | Arenas reused per function; budgets in section 4.3 |
-| Exact match with rustc output (float digits, panic text, HashMap order) | Runtime algorithms chosen for exactness; tests avoid unordered output |
-| Edition semantics (2021 vs 2024: temporary scopes in tail expressions and `if let`, `match` ergonomics) | Pick one edition (open question 4) and test against rustc in that edition |
+| Outcomes that differ from rustc's where it matters (integer edge cases, float values, drop order) | Differential tests compare outcomes, not bytes; tests avoid unordered output such as HashMap iteration |
+| Edition semantics (2021 vs 2024: temporary scopes in tail expressions and `if let`) | Both behind `--edition` (section 3.5), each tested against rustc in that edition |
 
-## 11. Open questions for the user
+## 11. Open question
 
-1. **Implementation language:** Rust `no_std` + `alloc`, built on the host
-   (recommended), or C that the board's `cc` can rebuild at the cost of
-   tcc's code?
-2. **Where M1–M3 ship:** SD extras (recommended), or the rootfs from the
-   start?
-3. **Checks by default:** overflow checks on, as in rustc's debug builds,
-   with `-C overflow-checks=off`? Should `-O` mean anything beyond the
-   register allocator?
-4. **Edition:** 2021 or 2024? `claude-remote` uses 2024.
-5. **How exact must output be?** Byte-identical panic messages and float
-   formatting, or the same values only?
-6. **Self-hosting:** a goal that constrains how `rsc` is written, or only a
-   nice-to-have?
-7. **The tcc dependency:** acceptable for linking long term, or should
-   option 2 (our own linker for libc-free programs) be planned in?
+1. **Does `-O` need to mean anything?** The proposal is no: the register
+   allocator always runs, and `-C overflow-checks=off` is the only switch
+   that changes behaviour.
 
 ## Appendix: spike results
 
