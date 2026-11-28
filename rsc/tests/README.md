@@ -72,6 +72,9 @@ reassignment, borrows in loop bodies, early returns of borrows, match arms
 borrowing different fields, `if let` on `&mut` Options, two-phase method
 calls, reborrows through fields, slices) and `err_*` programs each give one
 of rustc's borrowck codes. Their `//@ expect:` lines come from the oracle.
+`*_lt_*` programs use structs and enums with lifetime parameters (M3):
+borrows held by a struct, slices handed out by a tokenizer struct,
+`Tok<'a>` matched, and the errors a struct's borrow causes.
 `stress_1k.rs` is a generated 1,000-line, function-heavy accepted program
 for borrowck's time and memory (`cargo test --release --lib
 borrowck::tests::measure_files -- --ignored --nocapture`).

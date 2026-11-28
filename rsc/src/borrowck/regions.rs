@@ -713,9 +713,9 @@ pub fn check_universal(cx: &Cx, v: &Values, rep: &mut Report) {
     // Implied bounds: `&'a T` in a parameter implies T's regions outlive 'a.
     let tcx = cx.tcx;
     for i in 1..=cx.body.arg_count as usize {
-        implied(tcx, &cx.pool, cx.local_rty[i], &mut known, cx.univ);
+        implied(tcx, &cx.pool, cx.local_rty[i], &mut known, cx.univ, IMPLIED_DEPTH);
     }
-    implied(tcx, &cx.pool, cx.local_rty[0], &mut known, cx.univ);
+    implied(tcx, &cx.pool, cx.local_rty[0], &mut known, cx.univ, IMPLIED_DEPTH);
     // Transitive closure (u is small).
     for k in 0..u {
         for a in 0..u {
@@ -733,7 +733,14 @@ pub fn check_universal(cx: &Cx, v: &Values, rep: &mut Report) {
     }
 }
 
-fn implied(tcx: &Tcx, pool: &[u32], t: Rty, known: &mut BitMatrix, u: u32) {
+/// How many nested ADTs `implied` looks into.
+const IMPLIED_DEPTH: u32 = 4;
+
+/// Bounds implied by a parameter or return type `t`: `&'a T` implies T's
+/// regions outlive 'a; an ADT implies its declared bounds and, as rustc
+/// infers them, the bounds its fields' types imply (to a few levels of
+/// nested ADTs: a recursive type ends there).
+fn implied(tcx: &Tcx, pool: &[u32], t: Rty, known: &mut BitMatrix, u: u32, depth: u32) {
     match tcx.kind(t.ty) {
         TyKind::Ref(_, x) => {
             let r = t.region(pool, 0);
@@ -745,17 +752,44 @@ fn implied(tcx: &Tcx, pool: &[u32], t: Rty, known: &mut BitMatrix, u: u32) {
                     }
                 });
             }
-            implied(tcx, pool, inner, known, u);
+            implied(tcx, pool, inner, known, u, depth);
         }
-        TyKind::Tuple(ts) | TyKind::Adt(_, ts) => {
+        TyKind::Tuple(ts) => {
             let mut off = t.off;
             for &x in ts {
-                implied(tcx, pool, Rty { ty: x, src: t.src, off }, known, u);
+                implied(tcx, pool, Rty { ty: x, src: t.src, off }, known, u, depth);
+                off += places::nregions(tcx, x);
+            }
+        }
+        TyKind::Adt(a, ts) => {
+            let lt = places::lifetimes(tcx, *a);
+            if let Some(ar) = tcx.adt_regions(*a).filter(|_| lt > 0) {
+                let slot = |l: u32| if l == 0 { STATIC } else { t.region(pool, l - 1) };
+                for &(x, y) in &ar.bounds {
+                    let (x, y) = (slot(x), slot(y));
+                    if x < u && y < u {
+                        known.insert(x as usize, y as usize);
+                    }
+                }
+                if depth > 0 {
+                    for (v, fields) in tcx.adt(*a).variants.iter().enumerate() {
+                        for n in 0..fields.fields.len() {
+                            let pt = places::PlaceTy { r: t, variant: Some(v as u32) };
+                            if let Some(f) = places::project(tcx, pt, Proj::Field(n as u32)) {
+                                implied(tcx, pool, f.r, known, u, depth - 1);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut off = t.off + lt;
+            for &x in ts {
+                implied(tcx, pool, Rty { ty: x, src: t.src, off }, known, u, depth);
                 off += places::nregions(tcx, x);
             }
         }
         TyKind::Array(x, _) | TyKind::Slice(x) | TyKind::RawPtr(_, x) => {
-            implied(tcx, pool, Rty { ty: *x, src: t.src, off: t.off }, known, u)
+            implied(tcx, pool, Rty { ty: *x, src: t.src, off: t.off }, known, u, depth)
         }
         _ => {}
     }

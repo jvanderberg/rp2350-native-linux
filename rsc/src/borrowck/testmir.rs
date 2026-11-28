@@ -6,6 +6,8 @@
 //! struct Inner { i32 }                 // fields by position; `copy struct` for Copy,
 //!                                      // `drop struct` for a user Drop impl
 //! enum E { A(i32), B }
+//! struct P<'a, 'b> where 'a: 'b { &'a i32, Tok<'b> }  // lifetime parameters
+//! fn mk(&i32) -> P;                    // an ADT's lifetimes elide like refs
 //! fn take(Inner) -> i32;               // a signature only
 //! fn first<'a>(&'a Buf) -> &'a u8;     // elided refs in params are fresh lifetimes
 //! fn f(mut i32) -> () { .. }           // `mut`: a mutable argument
@@ -216,6 +218,19 @@ impl Parser {
         self.lifetimes.len() as u32
     }
 
+    /// A region slot of the signature or field being parsed (elided:
+    /// `None` or `'_`).
+    fn push_life(&mut self, life: Option<String>) {
+        if self.refs.is_some() {
+            let life = life.filter(|l| l != "'_");
+            let l = match (life, self.elided_ret) {
+                (None, Some(l)) => l,
+                (life, _) => self.lifetime(life),
+            };
+            self.refs.as_mut().unwrap().push(l);
+        }
+    }
+
     fn ty(&mut self) -> TyId {
         let tcx_kind = if self.eat("&") {
             let life = if let Tok::Life(l) = self.peek().clone() {
@@ -224,13 +239,7 @@ impl Parser {
             } else {
                 None
             };
-            if self.refs.is_some() {
-                let l = match (life, self.elided_ret) {
-                    (None, Some(l)) => l,
-                    (life, _) => self.lifetime(life),
-                };
-                self.refs.as_mut().unwrap().push(l);
-            }
+            self.push_life(life);
             let m = if self.eat("mut") { Mutbl::Mut } else { Mutbl::Not };
             let t = self.ty();
             TyKind::Ref(m, t)
@@ -294,14 +303,33 @@ impl Parser {
                 "U" => TyKind::Param(1),
                 _ => {
                     let a = self.adt_names.iter().position(|x| *x == n).unwrap_or_else(|| panic!("testmir: unknown type {}", n));
+                    let a = AdtId(a as u32);
+                    // Its lifetime slots first (given, or elided), then
+                    // its type arguments'.
+                    let nl = self.tcx.adt_regions(a).map_or(0, |r| r.count);
+                    let mut given = 0;
                     let mut args = Vec::new();
                     if self.eat("<") {
                         while !self.eat(">") {
-                            args.push(self.ty());
+                            if let Tok::Life(l) = self.peek().clone() {
+                                self.pos += 1;
+                                self.push_life(Some(l));
+                                given += 1;
+                            } else {
+                                while given < nl {
+                                    self.push_life(None);
+                                    given += 1;
+                                }
+                                args.push(self.ty());
+                            }
                             self.eat(",");
                         }
                     }
-                    TyKind::Adt(AdtId(a as u32), args)
+                    while given < nl {
+                        self.push_life(None);
+                        given += 1;
+                    }
+                    TyKind::Adt(a, args)
                 }
             }
         };
@@ -321,31 +349,77 @@ impl Parser {
             span: Sp::default(),
             file: FileId(0),
         });
+        self.lifetimes.clear();
+        if self.eat("<") {
+            while !self.eat(">") {
+                if let Tok::Life(l) = self.next() {
+                    self.lifetime(Some(l));
+                }
+                self.eat(",");
+            }
+        }
+        let count = self.lifetimes.len() as u32;
+        let mut bounds = Vec::new();
+        if self.eat("where") {
+            while let Tok::Life(a) = self.peek().clone() {
+                self.pos += 1;
+                self.expect(":");
+                let Tok::Life(b) = self.next() else { panic!() };
+                bounds.push((self.lifetime(Some(a)), self.lifetime(Some(b))));
+                self.eat(",");
+            }
+        }
+        if count > 0 {
+            // Entered first, so the fields may name the type itself.
+            self.tcx.adt_regions.push(AdtRegions { adt: AdtId(id as u32), count, fields: Vec::new(), bounds });
+        }
         self.expect("{");
         let mut variants = Vec::new();
+        let mut slots: Vec<Vec<Vec<u32>>> = Vec::new();
         if kind == AdtKind::Struct {
             let mut fields = Vec::new();
+            let mut fs = Vec::new();
             while !self.eat("}") {
-                fields.push(FieldDef { name: None, ty: self.ty() });
+                let (ty, ls) = self.field_ty(count);
+                fields.push(FieldDef { name: None, ty });
+                fs.push(ls);
                 self.eat(",");
             }
             variants.push(VariantDef { name: SYM, fields, discr: 0 });
+            slots.push(fs);
         } else {
             while !self.eat("}") {
                 self.ident();
                 let mut fields = Vec::new();
+                let mut fs = Vec::new();
                 if self.eat("(") {
                     while !self.eat(")") {
-                        fields.push(FieldDef { name: None, ty: self.ty() });
+                        let (ty, ls) = self.field_ty(count);
+                        fields.push(FieldDef { name: None, ty });
+                        fs.push(ls);
                         self.eat(",");
                     }
                 }
                 let d = variants.len() as i64;
                 variants.push(VariantDef { name: SYM, fields, discr: d });
+                slots.push(fs);
                 self.eat(",");
             }
         }
         self.tcx.adts[id].variants = variants;
+        if count > 0 {
+            self.tcx.adt_regions.last_mut().unwrap().fields = slots;
+        }
+    }
+
+    /// A field type and, in an ADT with lifetimes, its slots' lifetimes.
+    fn field_ty(&mut self, count: u32) -> (TyId, Vec<u32>) {
+        if count == 0 {
+            return (self.ty(), Vec::new());
+        }
+        self.refs = Some(Vec::new());
+        let ty = self.ty();
+        (ty, self.refs.take().unwrap())
     }
 
     fn place(&mut self) -> Place {

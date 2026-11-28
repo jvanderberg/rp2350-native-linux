@@ -3,10 +3,10 @@
 //! uses the pointer; assigning a field neither defines nor uses.
 //!
 //! `Drop` is not a use here. A local that is live only for its drop keeps
-//! its regions live only if a user `Drop` impl could see them, and before
-//! M6 no type with a `Drop` impl has regions (no lifetime parameters on
-//! structs), while the library containers are `#[may_dangle]`. M5/M6 add
-//! drop-liveness for `Box<T>` and ADTs with lifetime parameters.
+//! its regions live only if a user `Drop` impl could see them: an ADT with
+//! lifetime parameters and an `impl Drop` (M3 allows both) can therefore
+//! miss an error at its drop, never add one; the library containers are
+//! `#[may_dangle]`. M5/M6 add drop-liveness for `Box<T>` and such ADTs.
 //!
 //! Loan values need the liveness of only a few locals (those a loan's
 //! region reaches), so it is found by walking back from their uses
