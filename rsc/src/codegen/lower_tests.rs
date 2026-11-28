@@ -1,0 +1,555 @@
+//! Lowering tests on hand-built IR (until workstream E's builder lands).
+//!
+//! Each program is compiled to an object here; with `RSC_LOWER_OUT=DIR`
+//! the objects go to DIR with what running them must give (NAME.o,
+//! NAME.stdout, NAME.status, NAME.loc), and `harness/lower-link-test.sh`
+//! links them with the board's tcc and librsrt.a under qemu-arm and
+//! checks them.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use super::irb::*;
+use crate::codegen::lower::compile;
+use crate::ir::*;
+use crate::syntax::ast::Sp;
+use crate::ty::*;
+
+pub struct Prog {
+    pub name: &'static str,
+    pub c: Crate,
+    pub stdout: String,
+    pub status: i32,
+    /// `FILE:LINE:COL` of the panic
+    pub loc: Option<&'static str>,
+}
+
+fn prog(name: &'static str, c: Crate, stdout: &str, status: i32, loc: Option<&'static str>) -> Prog {
+    Prog { name, c, stdout: String::from(stdout), status, loc }
+}
+
+fn hello() -> Prog {
+    let mut c = Crate::new("fn main() {\n    println!(\"Hello, world!\");\n}\n");
+    let unit = c.unit();
+    let main = c.local_fn("main", &[], unit);
+    let mut f = Fb::new(&c, main);
+    let b = f.bb();
+    let b = f.print(&mut c, b, "Hello, world!\n");
+    f.ret(b);
+    f.finish(&mut c);
+    c.entry(main);
+    prog("hello", c, "Hello, world!\n", 0, None)
+}
+
+fn ints() -> Prog {
+    let mut c = Crate::new("fn main() {}\n");
+    let unit = c.unit();
+    let (i8t, u8t, i32t, u32t, i64t, u64t) = (
+        c.int(IntTy::I8),
+        c.int(IntTy::U8),
+        c.int(IntTy::I32),
+        c.int(IntTy::U32),
+        c.int(IntTy::I64),
+        c.int(IntTy::U64),
+    );
+    let (bt, f64t) = (c.bool(), c.f64());
+    let (fi32, fu32, fi64, fu64, fbool, ff64) = (c.fmt_i32, c.fmt_u32, c.fmt_i64, c.fmt_u64, c.fmt_bool, c.fmt_f64);
+    let main = c.local_fn("main", &[], unit);
+    let mut f = Fb::new(&c, main);
+    let sp = Sp::default();
+    let mut b = f.bb();
+    let neg32 = |v: i32| v as u32 as u64;
+    let neg64 = |v: i64| v as u64;
+
+    let x = f.tmp(i32t);
+    b = f.checked(&mut c, b, pl(x), BinOp::Mul, ci(i32t, 6), ci(i32t, 7), i32t, sp);
+    b = f.print_with(&mut c, b, fi32, cp(x));
+    b = f.print_with(&mut c, b, fi32, ci(i32t, neg32(-17)));
+    b = f.print_with(&mut c, b, fi32, ci(i32t, 0x8000_0000));
+    b = f.print_with(&mut c, b, fu32, ci(u32t, 0xffff_ffff));
+    b = f.print_with(&mut c, b, fu64, ci(u64t, 12345678901234));
+    // i64: -98765 * 100000 - 43210
+    let y = f.tmp(i64t);
+    let z = f.tmp(i64t);
+    let xx = f.tmp(i64t);
+    f.set(b, pl(xx), Rvalue::Use(ci(i64t, neg64(-98765))));
+    b = f.checked(&mut c, b, pl(y), BinOp::Mul, cp(xx), ci(i64t, 100000), i64t, sp);
+    b = f.checked(&mut c, b, pl(z), BinOp::Sub, cp(y), ci(i64t, 43210), i64t, sp);
+    b = f.print_with(&mut c, b, fi64, cp(z));
+    // u8 200 + 55, i8 -100 - 28
+    let a8 = f.tmp(u8t);
+    let w = f.tmp(u32t);
+    b = f.checked(&mut c, b, pl(a8), BinOp::Add, ci(u8t, 200), ci(u8t, 55), u8t, sp);
+    f.set(b, pl(w), Rvalue::Cast(CastKind::IntToInt, cp(a8), u32t));
+    b = f.print_with(&mut c, b, fu32, cp(w));
+    let s8 = f.tmp(i8t);
+    let s32 = f.tmp(i32t);
+    b = f.checked(&mut c, b, pl(s8), BinOp::Sub, ci(i8t, (-100i8) as u8 as u64), ci(i8t, 28), i8t, sp);
+    f.set(b, pl(s32), Rvalue::Cast(CastKind::IntToInt, cp(s8), i32t));
+    b = f.print_with(&mut c, b, fi32, cp(s32));
+    // division
+    let p100 = f.tmp(i32t);
+    let m100 = f.tmp(i32t);
+    let seven = f.tmp(i32t);
+    let q = f.tmp(i32t);
+    f.set(b, pl(p100), Rvalue::Use(ci(i32t, 100)));
+    f.set(b, pl(m100), Rvalue::Use(ci(i32t, neg32(-100))));
+    f.set(b, pl(seven), Rvalue::Use(ci(i32t, 7)));
+    for (a, op) in [(p100, BinOp::Div), (p100, BinOp::Rem), (m100, BinOp::Div), (m100, BinOp::Rem)] {
+        f.set(b, pl(q), Rvalue::BinOp(op, cp(a), cp(seven)));
+        b = f.print_with(&mut c, b, fi32, cp(q));
+    }
+    let q64 = f.tmp(u64t);
+    f.set(b, pl(q64), Rvalue::BinOp(BinOp::Div, ci(u64t, 12345678901234), ci(u64t, 1000)));
+    b = f.print_with(&mut c, b, fu64, cp(q64));
+    // shifts
+    let sh = f.tmp(i32t);
+    b = f.checked(&mut c, b, pl(sh), BinOp::Shl, ci(i32t, 1), ci(u32t, 10), i32t, sp);
+    b = f.print_with(&mut c, b, fi32, cp(sh));
+    b = f.checked(&mut c, b, pl(sh), BinOp::Shr, ci(i32t, neg32(-1024)), ci(u32t, 3), i32t, sp);
+    b = f.print_with(&mut c, b, fi32, cp(sh));
+    let sh64 = f.tmp(u64t);
+    b = f.checked(&mut c, b, pl(sh64), BinOp::Shl, ci(u64t, 1), ci(i32t, 40), u64t, sp);
+    b = f.print_with(&mut c, b, fu64, cp(sh64));
+    // comparisons
+    let t = f.tmp(bt);
+    let one64 = f.tmp(i64t);
+    f.set(b, pl(one64), Rvalue::Use(ci(i64t, 1)));
+    for (op, x, y) in [
+        (BinOp::Lt, ci(i32t, 3), ci(i32t, 5)),
+        (BinOp::Lt, ci(i64t, neg64(-1)), cp(one64)),
+        (BinOp::Gt, ci(u32t, 0xffff_ffff), ci(u32t, 1)),
+        (BinOp::Eq, ci(i32t, 5), ci(i32t, 6)),
+    ] {
+        f.set(b, pl(t), Rvalue::BinOp(op, x, y));
+        b = f.print_with(&mut c, b, fbool, cp(t));
+    }
+    // casts
+    let c8 = f.tmp(u8t);
+    f.set(b, pl(c8), Rvalue::Cast(CastKind::IntToInt, ci(i32t, 300), u8t));
+    f.set(b, pl(w), Rvalue::Cast(CastKind::IntToInt, cp(c8), u32t));
+    b = f.print_with(&mut c, b, fu32, cp(w));
+    let c64 = f.tmp(u64t);
+    f.set(b, pl(c64), Rvalue::Cast(CastKind::IntToInt, ci(i32t, neg32(-1)), u64t));
+    b = f.print_with(&mut c, b, fu64, cp(c64));
+    // floats
+    let fl = f.tmp(f64t);
+    f.set(b, pl(fl), Rvalue::BinOp(BinOp::Mul, cf(f64t, 2.5), cf(f64t, 4.0)));
+    b = f.print_with(&mut c, b, ff64, cp(fl));
+    f.set(b, pl(q), Rvalue::Cast(CastKind::FloatToInt, cp(fl), i32t));
+    b = f.print_with(&mut c, b, fi32, cp(q));
+    f.set(b, pl(fl), Rvalue::BinOp(BinOp::Add, cf(f64t, 1.5), cf(f64t, 3.0)));
+    b = f.print_with(&mut c, b, ff64, cp(fl));
+    f.set(b, pl(fl), Rvalue::Cast(CastKind::IntToFloat, cp(seven), f64t));
+    f.set(b, pl(fl), Rvalue::BinOp(BinOp::Div, cp(fl), cf(f64t, 2.0)));
+    b = f.print_with(&mut c, b, ff64, cp(fl));
+    // u64 checked multiply
+    let m64 = f.tmp(u64t);
+    b = f.checked(&mut c, b, pl(m64), BinOp::Mul, ci(u64t, 1 << 32), ci(u64t, 3), u64t, sp);
+    b = f.print_with(&mut c, b, fu64, cp(m64));
+    // unary
+    f.set(b, pl(q), Rvalue::UnOp(UnOp::Neg, ci(i32t, 5)));
+    b = f.print_with(&mut c, b, fi32, cp(q));
+    f.set(b, pl(w), Rvalue::UnOp(UnOp::Not, ci(u32t, 0)));
+    b = f.print_with(&mut c, b, fu32, cp(w));
+    f.set(b, pl(t), Rvalue::UnOp(UnOp::Not, ci(bt, 1)));
+    b = f.print_with(&mut c, b, fbool, cp(t));
+    f.ret(b);
+    f.finish(&mut c);
+    c.entry(main);
+    let out = "42\n-17\n-2147483648\n4294967295\n12345678901234\n-9876543210\n255\n-128\n14\n2\n-14\n-2\n\
+               12345678901\n1024\n-128\n1099511627776\ntrue\ntrue\ntrue\nfalse\n44\n18446744073709551615\n\
+               10\n10\n4.5\n3.5\n12884901888\n-5\n4294967295\nfalse\n";
+    prog("ints", c, out, 0, None)
+}
+
+const OVF_SRC: &str = "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\nfn main() {\n    println!(\"before\");\n    let x = add(2147483647, 1);\n    println!(\"{}\", x);\n}\n";
+
+fn overflow() -> Prog {
+    let mut c = Crate::new(OVF_SRC);
+    let (unit, i32t) = (c.unit(), c.int(IntTy::I32));
+    let fi32 = c.fmt_i32;
+    let add = c.local_fn("add", &[i32t, i32t], i32t);
+    let mut f = Fb::new(&c, add);
+    let b = f.bb();
+    let sp = c.span("a + b");
+    let (x, y) = (f.arg(0), f.arg(1));
+    let b = f.checked(&mut c, b, pl(RETURN_PLACE), BinOp::Add, cp(x), cp(y), i32t, sp);
+    f.ret(b);
+    f.finish(&mut c);
+    let main = c.local_fn("main", &[], unit);
+    let mut f = Fb::new(&c, main);
+    let b = f.bb();
+    let b = f.print(&mut c, b, "before\n");
+    let r = f.tmp(i32t);
+    let b = f.call(b, Callee::Fn(add), alloc::vec![ci(i32t, 2147483647), ci(i32t, 1)], pl(r));
+    let b = f.print_with(&mut c, b, fi32, cp(r));
+    f.ret(b);
+    f.finish(&mut c);
+    c.entry(main);
+    prog("overflow", c, "before\n", 101, Some("t.rs:2:5"))
+}
+
+const BOUNDS_SRC: &str = "fn get(a: [i32; 3], i: usize) -> i32 {\n    a[i]\n}\nfn main() {\n    let a = [10, 20, 30];\n    println!(\"{}\", get(a, 1));\n    println!(\"{}\", get(a, 5));\n}\n";
+
+fn bounds() -> Prog {
+    let mut c = Crate::new(BOUNDS_SRC);
+    let (unit, i32t, us, bt) = (c.unit(), c.int(IntTy::I32), c.int(IntTy::Usize), c.bool());
+    let arr = c.tcx.intern(TyKind::Array(i32t, 3));
+    let fi32 = c.fmt_i32;
+    let get = c.local_fn("get", &[arr, us], i32t);
+    let mut f = Fb::new(&c, get);
+    let b = f.bb();
+    let (a, i) = (f.arg(0), f.arg(1));
+    let n = f.tmp(us);
+    let lt = f.tmp(bt);
+    f.set(b, pl(n), Rvalue::Use(ci(us, 3)));
+    f.set(b, pl(lt), Rvalue::BinOp(BinOp::Lt, cp(i), cp(n)));
+    let b1 = f.bb();
+    let sp = c.span("a[i]");
+    f.term(
+        b,
+        TermKind::Assert {
+            cond: mv(lt),
+            expected: true,
+            msg: AssertKind::Bounds { len: mv(n), index: cp(i) },
+            target: b1,
+        },
+        sp,
+    );
+    f.set(b1, pl(RETURN_PLACE), Rvalue::Use(Operand::Copy(Place { local: a, proj: alloc::vec![Proj::Index(i)] })));
+    f.ret(b1);
+    f.finish(&mut c);
+    let main = c.local_fn("main", &[], unit);
+    let mut f = Fb::new(&c, main);
+    let b = f.bb();
+    let a = f.tmp(arr);
+    f.set(b, pl(a), Rvalue::Aggregate(AggKind::Array(i32t), alloc::vec![ci(i32t, 10), ci(i32t, 20), ci(i32t, 30)]));
+    let r = f.tmp(i32t);
+    let b = f.call(b, Callee::Fn(get), alloc::vec![cp(a), ci(us, 1)], pl(r));
+    let b = f.print_with(&mut c, b, fi32, cp(r));
+    let b = f.call(b, Callee::Fn(get), alloc::vec![cp(a), ci(us, 5)], pl(r));
+    let b = f.print_with(&mut c, b, fi32, cp(r));
+    f.ret(b);
+    f.finish(&mut c);
+    c.entry(main);
+    prog("bounds", c, "20\n", 101, Some("t.rs:2:5"))
+}
+
+fn loops() -> Prog {
+    let mut c = Crate::new("fn main() {}\n");
+    let (unit, i32t, u32t, us, bt) = (c.unit(), c.int(IntTy::I32), c.int(IntTy::U32), c.int(IntTy::Usize), c.bool());
+    let fi32 = c.fmt_i32;
+    let sp = Sp::default();
+    let e = c.adt("E", AdtKind::Enum, &[(0, &[]), (1, &[]), (2, &[]), (3, &[]), (4, &[])]);
+    let opt = c.adt("Opt", AdtKind::Enum, &[(0, &[]), (1, &[i32t])]);
+    let ea = match c.tcx.kind(e) {
+        TyKind::Adt(a, _) => *a,
+        _ => unreachable!(),
+    };
+    let oa = match c.tcx.kind(opt) {
+        TyKind::Adt(a, _) => *a,
+        _ => unreachable!(),
+    };
+
+    // fn mk(k: u32) -> E
+    let mk = c.local_fn("mk", &[u32t], e);
+    let mut f = Fb::new(&c, mk);
+    let b0 = f.bb();
+    let vs: Vec<Bb> = (0..5).map(|_| f.bb()).collect();
+    f.term(
+        b0,
+        TermKind::SwitchInt {
+            discr: cp(f.arg(0)),
+            targets: (0..4).map(|k| (k as u64, vs[k])).collect(),
+            otherwise: vs[4],
+        },
+        sp,
+    );
+    for (k, &bb) in vs.iter().enumerate() {
+        f.set(bb, pl(RETURN_PLACE), Rvalue::Aggregate(AggKind::Adt(ea, k as u32, Vec::new()), Vec::new()));
+        f.ret(bb);
+    }
+    f.finish(&mut c);
+
+    // fn half(x: i32) -> Opt
+    let half = c.local_fn("half", &[i32t], opt);
+    let mut f = Fb::new(&c, half);
+    let b0 = f.bb();
+    let r = f.tmp(i32t);
+    let x = f.arg(0);
+    f.set(b0, pl(r), Rvalue::BinOp(BinOp::Rem, cp(x), ci(i32t, 2)));
+    let (some, none) = (f.bb(), f.bb());
+    f.term(b0, TermKind::SwitchInt { discr: cp(r), targets: alloc::vec![(0, some)], otherwise: none }, sp);
+    let h = f.tmp(i32t);
+    f.set(some, pl(h), Rvalue::BinOp(BinOp::Div, cp(x), ci(i32t, 2)));
+    f.set(some, pl(RETURN_PLACE), Rvalue::Aggregate(AggKind::Adt(oa, 1, Vec::new()), alloc::vec![cp(h)]));
+    f.ret(some);
+    f.stmt(none, StmtKind::SetDiscriminant(pl(RETURN_PLACE), 0));
+    f.ret(none);
+    f.finish(&mut c);
+
+    // fn sum_slice(s: &[i32]) -> i32
+    let sl = c.tcx.intern(TyKind::Slice(i32t));
+    let slr = c.tcx.intern(TyKind::Ref(Mutbl::Not, sl));
+    let sum_slice = c.local_fn("sum_slice", &[slr], i32t);
+    let mut f = Fb::new(&c, sum_slice);
+    let s = f.arg(0);
+    let deref = Place { local: s, proj: alloc::vec![Proj::Deref] };
+    let (i, n, t, n2, lt) = (f.tmp(us), f.tmp(us), f.tmp(bt), f.tmp(us), f.tmp(bt));
+    let b0 = f.bb();
+    let head = f.bb();
+    f.set(b0, pl(i), Rvalue::Use(ci(us, 0)));
+    f.set(b0, pl(RETURN_PLACE), Rvalue::Use(ci(i32t, 0)));
+    f.goto(b0, head);
+    f.set(head, pl(n), Rvalue::Len(deref.clone()));
+    f.set(head, pl(t), Rvalue::BinOp(BinOp::Lt, cp(i), cp(n)));
+    let (body, end) = (f.bb(), f.bb());
+    f.term(head, TermKind::SwitchInt { discr: cp(t), targets: alloc::vec![(0, end)], otherwise: body }, sp);
+    f.set(body, pl(n2), Rvalue::Len(deref.clone()));
+    f.set(body, pl(lt), Rvalue::BinOp(BinOp::Lt, cp(i), cp(n2)));
+    let b2 = f.bb();
+    f.term(
+        body,
+        TermKind::Assert { cond: cp(lt), expected: true, msg: AssertKind::Bounds { len: cp(n2), index: cp(i) }, target: b2 },
+        sp,
+    );
+    let el = f.tmp(i32t);
+    f.set(b2, pl(el), Rvalue::Use(Operand::Copy(Place { local: s, proj: alloc::vec![Proj::Deref, Proj::Index(i)] })));
+    let b3 = f.checked(&mut c, b2, pl(RETURN_PLACE), BinOp::Add, cp(RETURN_PLACE), cp(el), i32t, sp);
+    let b4 = f.checked(&mut c, b3, pl(i), BinOp::Add, cp(i), ci(us, 1), us, sp);
+    f.goto(b4, head);
+    f.ret(end);
+    f.finish(&mut c);
+
+    let main = c.local_fn("main", &[], unit);
+    let mut f = Fb::new(&c, main);
+    let (i, sum, t) = (f.tmp(i32t), f.tmp(i32t), f.tmp(bt));
+    let b0 = f.bb();
+    let head = f.bb();
+    f.set(b0, pl(i), Rvalue::Use(ci(i32t, 1)));
+    f.set(b0, pl(sum), Rvalue::Use(ci(i32t, 0)));
+    f.goto(b0, head);
+    f.set(head, pl(t), Rvalue::BinOp(BinOp::Le, cp(i), ci(i32t, 10)));
+    let (body, end) = (f.bb(), f.bb());
+    f.term(head, TermKind::SwitchInt { discr: cp(t), targets: alloc::vec![(0, end)], otherwise: body }, sp);
+    let b1 = f.checked(&mut c, body, pl(sum), BinOp::Add, cp(sum), cp(i), i32t, sp);
+    let b2 = f.checked(&mut c, b1, pl(i), BinOp::Add, cp(i), ci(i32t, 1), i32t, sp);
+    f.goto(b2, head);
+    let mut b = f.print_with(&mut c, end, fi32, cp(sum));
+    // the enum, through a dense switch
+    let (k, ev, d) = (f.tmp(u32t), f.tmp(e), f.tmp(Isize(&mut c)));
+    f.set(b, pl(k), Rvalue::Use(ci(u32t, 0)));
+    let lhead = f.bb();
+    f.goto(b, lhead);
+    let lbody = f.call(lhead, Callee::Fn(mk), alloc::vec![cp(k)], pl(ev));
+    f.set(lbody, pl(d), Rvalue::Discriminant(pl(ev)));
+    let arms: Vec<Bb> = (0..5).map(|_| f.bb()).collect();
+    let unr = f.bb();
+    f.term(unr, TermKind::Unreachable, sp);
+    f.term(
+        lbody,
+        TermKind::SwitchInt { discr: cp(d), targets: (0..5).map(|v| (v as u64, arms[v])).collect(), otherwise: unr },
+        sp,
+    );
+    let next = f.bb();
+    for (v, &arm) in arms.iter().enumerate() {
+        let s = ["a", "b", "c", "d", "e"][v];
+        let after = f.print(&mut c, arm, s);
+        f.goto(after, next);
+    }
+    let n2 = f.checked(&mut c, next, pl(k), BinOp::Add, cp(k), ci(u32t, 1), u32t, sp);
+    f.set(n2, pl(t), Rvalue::BinOp(BinOp::Lt, cp(k), ci(u32t, 5)));
+    let after = f.bb();
+    f.term(n2, TermKind::SwitchInt { discr: cp(t), targets: alloc::vec![(0, after)], otherwise: lhead }, sp);
+    b = f.print(&mut c, after, "\n");
+    // Opt, through Discriminant and Downcast
+    let (o, od) = (f.tmp(opt), f.tmp(Isize(&mut c)));
+    for x in [4u64, 7] {
+        let b1 = f.call(b, Callee::Fn(half), alloc::vec![ci(i32t, x)], pl(o));
+        f.set(b1, pl(od), Rvalue::Discriminant(pl(o)));
+        let (s, nn, join) = (f.bb(), f.bb(), f.bb());
+        f.term(b1, TermKind::SwitchInt { discr: cp(od), targets: alloc::vec![(1, s)], otherwise: nn }, sp);
+        let v = Operand::Copy(Place { local: o, proj: alloc::vec![Proj::Downcast(1), Proj::Field(0)] });
+        let s2 = f.print_with(&mut c, s, fi32, v);
+        f.goto(s2, join);
+        let n2 = f.print(&mut c, nn, "none\n");
+        f.goto(n2, join);
+        b = join;
+    }
+    // a slice of an array
+    let arr = c.tcx.intern(TyKind::Array(i32t, 3));
+    let arr_ref = c.tcx.intern(TyKind::Ref(Mutbl::Not, arr));
+    let (a, ar, sv, tot) = (f.tmp(arr), f.tmp(arr_ref), f.tmp(slr), f.tmp(i32t));
+    f.set(b, pl(a), Rvalue::Aggregate(AggKind::Array(i32t), alloc::vec![ci(i32t, 10), ci(i32t, 20), ci(i32t, 30)]));
+    f.set(b, pl(ar), Rvalue::Ref(BorrowKind::Shared, pl(a)));
+    f.set(b, pl(sv), Rvalue::Cast(CastKind::Unsize, cp(ar), slr));
+    let b = f.call(b, Callee::Fn(sum_slice), alloc::vec![cp(sv)], pl(tot));
+    let b = f.print_with(&mut c, b, fi32, cp(tot));
+    f.ret(b);
+    f.finish(&mut c);
+    c.entry(main);
+    prog("loops", c, "55\nabcde\n2\nnone\n60\n", 0, None)
+}
+
+#[allow(non_snake_case)]
+fn Isize(c: &mut Crate) -> TyId {
+    c.int(IntTy::Isize)
+}
+
+fn calls() -> Prog {
+    let mut c = Crate::new("fn main() {}\n");
+    let (unit, i32t, u32t, i64t, u8t, bt) =
+        (c.unit(), c.int(IntTy::I32), c.int(IntTy::U32), c.int(IntTy::I64), c.int(IntTy::U8), c.bool());
+    let sref = c.str_ref();
+    let (fi32, fu32, fi64, fstr, fbool) = (c.fmt_i32, c.fmt_u32, c.fmt_i64, c.fmt_str, c.fmt_bool);
+    let sp = Sp::default();
+
+    // fn many(a: i32, b: i64, c: &str, d: i32, e: u8, g: i32) -> i32
+    let many = c.local_fn("many", &[i32t, i64t, sref, i32t, u8t, i32t], i32t);
+    let mut f = Fb::new(&c, many);
+    let mut b = f.bb();
+    b = f.print_with(&mut c, b, fi32, cp(f.arg(0)));
+    b = f.print_with(&mut c, b, fi64, cp(f.arg(1)));
+    b = f.print_with(&mut c, b, fstr, cp(f.arg(2)));
+    b = f.print_with(&mut c, b, fi32, cp(f.arg(3)));
+    let e32 = f.tmp(i32t);
+    f.set(b, pl(e32), Rvalue::Cast(CastKind::IntToInt, cp(f.arg(4)), i32t));
+    b = f.print_with(&mut c, b, fi32, cp(e32));
+    b = f.print_with(&mut c, b, fi32, cp(f.arg(5)));
+    let acc = f.tmp(i32t);
+    f.set(b, pl(acc), Rvalue::BinOp(BinOp::Add, cp(f.arg(0)), cp(f.arg(3))));
+    f.set(b, pl(acc), Rvalue::BinOp(BinOp::Add, cp(acc), cp(e32)));
+    f.set(b, pl(RETURN_PLACE), Rvalue::BinOp(BinOp::Add, cp(acc), cp(f.arg(5))));
+    f.ret(b);
+    f.finish(&mut c);
+
+    // fn fib(n: u32) -> u32
+    let fib = c.local_fn("fib", &[u32t], u32t);
+    let mut f = Fb::new(&c, fib);
+    let n = f.arg(0);
+    let (t, n1, r1, r2) = (f.tmp(bt), f.tmp(u32t), f.tmp(u32t), f.tmp(u32t));
+    let b0 = f.bb();
+    f.set(b0, pl(t), Rvalue::BinOp(BinOp::Lt, cp(n), ci(u32t, 2)));
+    let (small, big) = (f.bb(), f.bb());
+    f.term(b0, TermKind::SwitchInt { discr: cp(t), targets: alloc::vec![(0, big)], otherwise: small }, sp);
+    f.set(small, pl(RETURN_PLACE), Rvalue::Use(cp(n)));
+    f.ret(small);
+    let b1 = f.checked(&mut c, big, pl(n1), BinOp::Sub, cp(n), ci(u32t, 1), u32t, sp);
+    let b2 = f.call(b1, Callee::Fn(fib), alloc::vec![cp(n1)], pl(r1));
+    let b3 = f.checked(&mut c, b2, pl(n1), BinOp::Sub, cp(n), ci(u32t, 2), u32t, sp);
+    let b4 = f.call(b3, Callee::Fn(fib), alloc::vec![cp(n1)], pl(r2));
+    let b5 = f.checked(&mut c, b4, pl(RETURN_PLACE), BinOp::Add, cp(r1), cp(r2), u32t, sp);
+    f.ret(b5);
+    f.finish(&mut c);
+
+    // fn triple(x: i32) -> (i32, i32, i32): returned through a pointer
+    let t3 = c.tuple(&[i32t, i32t, i32t]);
+    let triple = c.local_fn("triple", &[i32t], t3);
+    let mut f = Fb::new(&c, triple);
+    let x = f.arg(0);
+    let (y, z) = (f.tmp(i32t), f.tmp(i32t));
+    let b0 = f.bb();
+    f.set(b0, pl(y), Rvalue::BinOp(BinOp::Mul, cp(x), ci(i32t, 2)));
+    f.set(b0, pl(z), Rvalue::BinOp(BinOp::Mul, cp(x), ci(i32t, 3)));
+    f.set(b0, pl(RETURN_PLACE), Rvalue::Aggregate(AggKind::Tuple, alloc::vec![cp(x), cp(y), cp(z)]));
+    f.ret(b0);
+    f.finish(&mut c);
+
+    // fn pair(x: u32) -> (u32, bool): r0:r1
+    let pt = c.tuple(&[u32t, bt]);
+    let pair = c.local_fn("pair", &[u32t], pt);
+    let mut f = Fb::new(&c, pair);
+    let x = f.arg(0);
+    let (y, g) = (f.tmp(u32t), f.tmp(bt));
+    let b0 = f.bb();
+    f.set(b0, pl(y), Rvalue::BinOp(BinOp::Add, cp(x), ci(u32t, 1)));
+    f.set(b0, pl(g), Rvalue::BinOp(BinOp::Gt, cp(x), ci(u32t, 5)));
+    f.set(b0, pl(RETURN_PLACE), Rvalue::Aggregate(AggKind::Tuple, alloc::vec![cp(y), cp(g)]));
+    f.ret(b0);
+    f.finish(&mut c);
+
+    // fn double(x: i32) -> i32, called through a fn pointer
+    let double = c.local_fn("double", &[i32t], i32t);
+    let mut f = Fb::new(&c, double);
+    let b0 = f.bb();
+    f.set(b0, pl(RETURN_PLACE), Rvalue::BinOp(BinOp::Mul, cp(f.arg(0)), ci(i32t, 2)));
+    f.ret(b0);
+    f.finish(&mut c);
+
+    // fn sum5(t: (i32, i32, i32, i32, i32)) -> i32: split r0-r3 + stack
+    let t5 = c.tuple(&[i32t, i32t, i32t, i32t, i32t]);
+    let sum5 = c.local_fn("sum5", &[t5], i32t);
+    let mut f = Fb::new(&c, sum5);
+    let b0 = f.bb();
+    let tp = f.arg(0);
+    f.set(b0, pl(RETURN_PLACE), Rvalue::Use(Operand::Copy(field(tp, 0))));
+    for k in 1..5 {
+        f.set(b0, pl(RETURN_PLACE), Rvalue::BinOp(BinOp::Add, cp(RETURN_PLACE), Operand::Copy(field(tp, k))));
+    }
+    f.ret(b0);
+    f.finish(&mut c);
+
+    let main = c.local_fn("main", &[], unit);
+    let mut f = Fb::new(&c, main);
+    let mut b = f.bb();
+    let r = f.tmp(i32t);
+    let three = c.str_const("three");
+    b = f.call(
+        b,
+        Callee::Fn(many),
+        alloc::vec![ci(i32t, 1), ci(i64t, (-2i64) as u64), three, ci(i32t, 4), ci(u8t, 5), ci(i32t, 6)],
+        pl(r),
+    );
+    b = f.print_with(&mut c, b, fi32, cp(r));
+    let ru = f.tmp(u32t);
+    b = f.call(b, Callee::Fn(fib), alloc::vec![ci(u32t, 20)], pl(ru));
+    b = f.print_with(&mut c, b, fu32, cp(ru));
+    let tr = f.tmp(t3);
+    b = f.call(b, Callee::Fn(triple), alloc::vec![ci(i32t, 7)], pl(tr));
+    for k in 0..3 {
+        b = f.print_with(&mut c, b, fi32, Operand::Copy(field(tr, k)));
+    }
+    let pr = f.tmp(pt);
+    b = f.call(b, Callee::Fn(pair), alloc::vec![ci(u32t, 9)], pl(pr));
+    b = f.print_with(&mut c, b, fu32, Operand::Copy(field(pr, 0)));
+    b = f.print_with(&mut c, b, fbool, Operand::Copy(field(pr, 1)));
+    let fnp = c.tcx.intern(TyKind::FnPtr(alloc::vec![i32t], i32t));
+    let fdef = c.tcx.intern(TyKind::FnDef(double, Vec::new()));
+    let p = f.tmp(fnp);
+    f.set(b, pl(p), Rvalue::Cast(CastKind::FnToPtr, Operand::Const(Const { ty: fdef, kind: ConstKind::Zst }), fnp));
+    b = f.call(b, Callee::Ptr(cp(p)), alloc::vec![ci(i32t, 21)], pl(r));
+    b = f.print_with(&mut c, b, fi32, cp(r));
+    let tv = f.tmp(t5);
+    f.set(b, pl(tv), Rvalue::Aggregate(AggKind::Tuple, (1..=5).map(|v| ci(i32t, v)).collect()));
+    b = f.call(b, Callee::Fn(sum5), alloc::vec![cp(tv)], pl(r));
+    b = f.print_with(&mut c, b, fi32, cp(r));
+    f.ret(b);
+    f.finish(&mut c);
+    c.entry(main);
+    prog("calls", c, "1\n-2\nthree\n4\n5\n6\n16\n6765\n7\n14\n21\n10\ntrue\n42\n15\n", 0, None)
+}
+
+pub fn programs() -> Vec<Prog> {
+    alloc::vec![hello(), ints(), overflow(), bounds(), loops(), calls()]
+}
+
+#[test]
+fn lower_programs() {
+    let out = std::env::var_os("RSC_LOWER_OUT").map(std::path::PathBuf::from);
+    if let Some(d) = &out {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    for mut p in programs() {
+        let src = p.c.src.clone();
+        let (obj, st) = compile(&mut p.c.tcx, &p.c.bodies, &[&src]).unwrap_or_else(|e| panic!("{}: {}", p.name, e));
+        assert!(st.text > 0);
+        if let Some(d) = &out {
+            std::fs::write(d.join(format!("{}.o", p.name)), &obj).unwrap();
+            std::fs::write(d.join(format!("{}.stdout", p.name)), &p.stdout).unwrap();
+            std::fs::write(d.join(format!("{}.status", p.name)), format!("{}\n", p.status)).unwrap();
+            std::fs::write(d.join(format!("{}.loc", p.name)), p.loc.unwrap_or("")).unwrap();
+            eprintln!("{}: {} bytes of text in {} functions", p.name, st.text, st.functions);
+        }
+    }
+}
