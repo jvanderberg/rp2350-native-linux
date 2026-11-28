@@ -264,10 +264,9 @@ pub fn overwrites(borrow: &Place, assigned: &Place) -> bool {
     true
 }
 
-/// Whether a place may be mutated (E0596/E0594). Only user locals carry a
-/// trustworthy `mutable` flag; temporaries and the return place are always
-/// mutable, and arguments are treated as mutable until sema sets the flag
-/// for `mut x: T` parameters (permissive).
+/// Whether a place may be mutated (E0596/E0594). User locals and arguments
+/// carry `mutable` (`let mut x`, `mut x: T`); temporaries and the return
+/// place are always mutable.
 pub fn is_mutable(tcx: &Tcx, body: &Body, base: Rty, place: &Place) -> bool {
     // Through `&` (or `*const`) a place is immutable; through `&mut` it is
     // mutable whatever its binding is, unless a `&` further out blocks it;
@@ -299,5 +298,5 @@ pub fn is_mutable(tcx: &Tcx, body: &Body, base: Rty, place: &Place) -> bool {
 
 pub fn root_mutable(body: &Body, l: Local) -> bool {
     let d = body.local(l);
-    !(d.kind == crate::ir::LocalKind::User && !d.mutable)
+    !(matches!(d.kind, crate::ir::LocalKind::User | crate::ir::LocalKind::Arg) && !d.mutable)
 }
