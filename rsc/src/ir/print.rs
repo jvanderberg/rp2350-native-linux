@@ -444,6 +444,7 @@ impl<'a> Printer<'a> {
             BorrowKind::Shared => "&",
             BorrowKind::Mut => "&mut ",
             BorrowKind::TwoPhaseMut => "&two-phase mut ",
+            BorrowKind::Fake => "&fake ",
         });
     }
 
@@ -590,6 +591,20 @@ impl<'a> Printer<'a> {
             StmtKind::FakeRead(p) => {
                 self.s("FakeRead(");
                 self.place(b, p);
+                self.s(")");
+            }
+            StmtKind::Ascribe(l, rs) => {
+                self.s("Ascribe(_");
+                self.s(&num(l.0 as u64));
+                for r in rs {
+                    self.s(", ");
+                    if *r == u32::MAX {
+                        self.s("_");
+                    } else {
+                        self.s("'");
+                        self.s(&num(*r as u64));
+                    }
+                }
                 self.s(")");
             }
             StmtKind::Nop => self.s("nop"),

@@ -241,6 +241,11 @@ impl<'a> V<'a> {
             StmtKind::SetDiscriminant(p, _) | StmtKind::FakeRead(p) => {
                 self.place_ty(p);
             }
+            StmtKind::Ascribe(l, _) => {
+                if l.0 as usize >= self.b.locals.len() {
+                    self.fail("Ascribe of a local out of range");
+                }
+            }
             StmtKind::Nop => {}
         }
     }
@@ -487,7 +492,7 @@ impl<'a> V<'a> {
                     StmtKind::StorageLive(l) => s[l.0 as usize / 64] |= 1 << (l.0 % 64),
                     StmtKind::StorageDead(l) => s[l.0 as usize / 64] &= !(1 << (l.0 % 64)),
                     StmtKind::SetDiscriminant(p, _) | StmtKind::FakeRead(p) => place_locals(p, &mut used),
-                    StmtKind::Nop => {}
+                    StmtKind::Ascribe(..) | StmtKind::Nop => {}
                 }
                 for l in used {
                     if !live(&s, l) {

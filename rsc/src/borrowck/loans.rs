@@ -256,12 +256,14 @@ impl Checker<'_, '_> {
                     match rv {
                         Rvalue::Ref(k, q) | Rvalue::Subslice(k, q, _, _) => {
                             self.place_reads(s, q, sp);
-                            let acc = match k {
-                                BorrowKind::Shared => Access::ReadBorrow,
-                                BorrowKind::Mut => Access::MutBorrow,
-                                BorrowKind::TwoPhaseMut => Access::Reservation,
+                            let (acc, depth) = match k {
+                                BorrowKind::Shared => (Access::ReadBorrow, Depth::Deep),
+                                BorrowKind::Mut => (Access::MutBorrow, Depth::Deep),
+                                BorrowKind::TwoPhaseMut => (Access::Reservation, Depth::Deep),
+                                // stub until E0510 is implemented: a shallow read
+                                BorrowKind::Fake => (Access::ReadBorrow, Depth::Shallow),
                             };
-                            self.access(s, q, Depth::Deep, acc, sp, None);
+                            self.access(s, q, depth, acc, sp, None);
                         }
                         Rvalue::Len(q) => self.access(s, q, Depth::ShallowLen, Access::ReadCopy, sp, None),
                         Rvalue::Discriminant(q) => self.access(s, q, Depth::Shallow, Access::ReadCopy, sp, None),
