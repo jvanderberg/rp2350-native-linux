@@ -356,6 +356,8 @@ impl<'a> B<'a> {
                 (Proj::Field(n), TyKind::Tuple(ts)) => ts[n as usize],
                 (Proj::Field(n), TyKind::Adt(a, args)) => self.s.tcx.field_ty(a, &args, variant, n),
                 (Proj::Index(_) | Proj::ConstIndex { .. }, TyKind::Array(e, _)) | (Proj::Index(_) | Proj::ConstIndex { .. }, TyKind::Slice(e)) => e,
+                (Proj::Subslice { from, to, from_end: false }, TyKind::Array(e, _)) => self.ty(TyKind::Array(e, to.saturating_sub(from) as _)),
+                (Proj::Subslice { .. }, TyKind::Slice(e)) => self.ty(TyKind::Slice(e)),
                 (Proj::Downcast(v), _) => {
                     variant = v;
                     continue;

@@ -56,6 +56,14 @@ fn main() {
         *mid = 7;
     }
     println!("{:?}", m);
+    let mut buf = [1u8, 2, 3, 4];
+    if let [h, t @ ..] = &mut buf[..] {
+        *h = 9;
+        t[0] += 10;
+        t[t.len() - 1] = 0;
+    }
+    let [p, mid @ .., q] = buf;
+    println!("{:?} {} {:?} {}", buf, p, mid, q);
     let words = ["a", "bb", "ccc"];
     match &words[..] {
         [.., "ccc"] => println!("ends ccc"),
