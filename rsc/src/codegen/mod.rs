@@ -53,9 +53,9 @@
 //! 12-bit constants, and so on. After a flag-setting logical operation
 //! with an immediate only N and Z are meaningful.
 //!
-//! The encoder doesn't validate registers beyond choosing encodings: `pc`
-//! is never a data operand, `sp` only in `add`/`sub`/`mov`/`cmp` and as a
-//! load/store base.
+//! Register operands are checked with `debug_assert!` (see
+//! [`thumb::enc`]): `pc` is never a data operand, and `sp` appears only in
+//! `add`/`sub`/`mov`/`cmp` and as a load/store base.
 //!
 //! ## Control flow
 //!
@@ -96,9 +96,10 @@
 //!   `bcond_sym` for a conditional one (`R_ARM_THM_JUMP19`). Indirect
 //!   calls (fn pointers, vtable slots): load the address, `blx reg`.
 //! - An address: [`thumb::asm::Asm::mov_addr`] (`movw`/`movt` with
-//!   `R_ARM_THM_MOVW_ABS_NC`/`MOVT_ABS`; the addend is a signed 16-bit
-//!   value in the instructions, so give each object far into a big
-//!   section its own symbol rather than a large addend).
+//!   `R_ARM_THM_MOVW_ABS_NC`/`MOVT_ABS`). The addend is a signed 16-bit
+//!   value in the instructions and anything larger is refused, so every
+//!   constant (string literal, panic `loc` record, vtable) gets its own
+//!   local symbol.
 //! - Calls to functions already defined in the object are resolved by
 //!   `define_fn`; the rest become relocations. Only the relocation types
 //!   in [`Rel`] are emitted: those the patched tcc linker handles

@@ -787,3 +787,46 @@ fn table_bytes_to_halfwords() {
     assert_eq!(&code.bytes[..4], &bytes(enc::tb(true, Reg::PC, Reg::R0))[..]);
     assert_eq!(&code.bytes[4..8], &[2, 0, 0x2e, 0x01]); // 4/2 and 604/2
 }
+
+// the register and addend checks (debug builds)
+
+#[test]
+#[should_panic(expected = "pc as an operand")]
+fn pc_as_data_operand_asserts() {
+    enc::dp(Dp::Add, Flags::Any, false, Reg::R0, Reg::PC, Op2::r(Reg::R1));
+}
+
+#[test]
+#[should_panic(expected = "sp in Eor")]
+fn sp_outside_its_forms_asserts() {
+    enc::dp(Dp::Eor, Flags::Any, false, Reg::SP, Reg::SP, Op2::Imm(4));
+}
+
+#[test]
+#[should_panic(expected = "sp/pc as a data register")]
+fn sp_as_load_target_asserts() {
+    enc::ldst(true, Mem::W, Reg::SP, Addr::Off(Reg::R0, 0));
+}
+
+#[test]
+#[should_panic(expected = "pc in a store list")]
+fn pc_in_push_asserts() {
+    enc::push(Reg::PC.bit());
+}
+
+#[test]
+#[should_panic(expected = "not a signed 16-bit value")]
+fn mov_addr_addend_out_of_range_asserts() {
+    let mut a = Asm::new();
+    a.mov_addr(Reg::R0, crate::codegen::Sym(0), 0x8000);
+}
+
+#[test]
+fn mov_addr_addend_limits() {
+    let mut a = Asm::new();
+    assert!(a.mov_addr(Reg::R0, crate::codegen::Sym(0), -32768));
+    assert!(a.mov_addr(Reg::R0, crate::codegen::Sym(0), 32767));
+    let code = a.finish();
+    assert_eq!(code.fixups.len(), 4);
+    assert_eq!(&code.bytes[..4], &bytes(enc::movw(Reg::R0, 0x8000))[..]);
+}

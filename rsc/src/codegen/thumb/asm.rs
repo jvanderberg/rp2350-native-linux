@@ -330,13 +330,21 @@ impl Asm {
     }
 
     /// `movw rd, #:lower16:sym+addend; movt rd, #:upper16:sym+addend`.
-    /// The REL addend lives in the instructions, signed 16-bit.
-    pub fn mov_addr(&mut self, rd: Reg, sym: Sym, addend: i16) {
+    /// The REL addend lives in the instructions as a signed 16-bit value
+    /// (as the patched tcc reads it): an addend outside -32768..=32767
+    /// emits nothing and returns false (and fails a debug assertion).
+    /// Give each constant its own symbol instead of a large addend.
+    pub fn mov_addr(&mut self, rd: Reg, sym: Sym, addend: i32) -> bool {
+        if !(-32768..=32767).contains(&addend) {
+            debug_assert!(false, "mov_addr addend {} is not a signed 16-bit value", addend);
+            return false;
+        }
         let a = addend as u16 as u32;
         self.fixup(Rel::MovwAbs, sym);
         self.movw(rd, a);
         self.fixup(Rel::MovtAbs, sym);
         self.movt(rd, a);
+        true
     }
 
     // -- layout
