@@ -1969,6 +1969,332 @@ fn main() -> () {
     case_p(&src.replace("USE", "_4 = use_s(move _1[0 of 3], move _1[1 to 3]) -> bb2; // ERR E0382"));
 }
 
+// ---- ADTs with lifetime parameters (M3) ----
+
+const LT: &str = "
+struct P<'a> { &'a i32, i32 }
+enum Tok<'a> { Id(&'a i32), Num(i32) }
+fn use_p(P);
+fn use_tok(Tok);
+fn mk<'a>(&'a i32) -> P<'a>;
+fn get<'a>(&P<'a>) -> &'a i32;
+";
+
+fn case_lt(src: &str) {
+    let mut s = String::from(LT);
+    s.push_str(src);
+    case_p(&s);
+}
+
+/// `let p = P { r: &x, n: 0 }; X; use_p(p); Y` with X and Y substituted.
+const HOLD: &str = "
+fn main() -> () {
+    user mut _1: i32;
+    user _2: P;
+    temp _3: &i32;
+    temp _4: ();
+    temp _5: &mut i32;
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        _3 = &_1;
+        _2 = P { move _3, const 0 };
+        BEFORE
+        _4 = use_p(move _2) -> bb1;
+    }
+    bb1: {
+        AFTER
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}";
+
+#[test]
+fn adt_holds_borrow() {
+    // While the struct is live its borrow is too; after, not.
+    case_lt(&HOLD.replace("BEFORE", "").replace("AFTER", "_1 = const 3;"));
+    case_lt(&HOLD.replace("BEFORE", "_1 = const 2;                     // ERR E0506").replace("AFTER", ""));
+    case_lt(&HOLD.replace("BEFORE", "_5 = &mut _1;                     // ERR E0502").replace("AFTER", ""));
+    case_lt(&HOLD.replace("BEFORE", "").replace("AFTER", "_5 = &mut _1;"));
+}
+
+#[test]
+fn adt_field_carries_region() {
+    // let r = p.r; use_p(p); x = 2; use_ref(r)
+    case_lt(
+        "
+fn main() -> () {
+    user mut _1: i32;
+    user _2: P;
+    temp _3: &i32;
+    temp _4: ();
+    user _5: &i32;
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        _3 = &_1;
+        _2 = P { move _3, const 0 };
+        _5 = copy _2.0;
+        _4 = use_p(move _2) -> bb1;
+    }
+    bb1: {
+        _1 = const 2;                     // ERR E0506
+        _4 = use_ref(copy _5) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn adt_from_call_and_getter() {
+    // let p = mk(&x); let r = get(&p); use_p(p); x = 2 (E0506 while r lives)
+    case_lt(
+        "
+fn main() -> () {
+    user mut _1: i32;
+    user _2: P;
+    temp _3: &i32;
+    temp _4: ();
+    user _5: &i32;
+    temp _6: &P;
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        _3 = &_1;
+        _2 = mk(move _3) -> bb1;
+    }
+    bb1: {
+        _6 = &_2;
+        _5 = get(move _6) -> bb2;
+    }
+    bb2: {
+        _4 = use_p(move _2) -> bb3;
+    }
+    bb3: {
+        _1 = const 2;                     // ERR E0506
+        _4 = use_ref(copy _5) -> bb4;
+    }
+    bb4: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn adt_enum_variant() {
+    // let t = Tok::Id(&x); if let Tok::Id(r) = t { x = 2; use_ref(r) }
+    case_lt(
+        "
+fn main() -> () {
+    user mut _1: i32;
+    user _2: Tok;
+    temp _3: &i32;
+    temp _4: ();
+    user _5: &i32;
+    temp _6: isize;
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        _3 = &_1;
+        _2 = Tok::0(move _3);
+        _6 = discriminant(_2);
+        switchInt(move _6) -> [0: bb1, otherwise: bb2];
+    }
+    bb1: {
+        _5 = copy (_2 as 0).0;
+        _1 = const 2;                     // ERR E0506
+        _4 = use_ref(copy _5) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn adt_outlives_local() {
+    // let p; { let y = 1; p = P { r: &y, .. }; } use_p(p): E0597 at the borrow
+    case_lt(
+        "
+fn main() -> () {
+    user _1: P;
+    user _2: i32;
+    temp _3: &i32;
+    temp _4: ();
+    bb0: {
+        StorageLive(_1);
+        StorageLive(_2);
+        _2 = const 1;
+        _3 = &_2;                         // ERR E0597
+        _1 = P { move _3, const 0 };
+        StorageDead(_2);
+        _4 = use_p(move _1) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn adt_returned_borrowing_local() {
+    // fn bad<'a>(x: &'a i32) -> P<'a> { let y = 1; P { r: &y, n: *x } }
+    case_lt(
+        "
+fn bad<'a>(&'a i32) -> P<'a> {
+    user _2: i32;
+    temp _3: &i32;
+    bb0: {
+        StorageLive(_2);
+        _2 = const 1;
+        _3 = &_2;                         // ERR E0515
+        _0 = P { move _3, copy (*_1) };
+        StorageDead(_2);
+        return;
+    }
+}
+fn good<'a>(&'a i32) -> P<'a> {
+    bb0: {
+        _0 = P { copy _1, const 0 };
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn adt_two_mut_holders() {
+    // struct S<'a> { v: &'a mut [i32; 2] }: two at once over one array is
+    // E0499; over two arrays fine; one used twice through &mut S fine.
+    case_lt(
+        "
+struct S<'a> { &'a mut [i32; 2] }
+fn bump<'a>(&mut S<'a>);
+fn use_s(S);
+fn main() -> () {
+    user mut _1: [i32; 2];
+    user mut _2: [i32; 2];
+    user mut _3: S;
+    user _4: S;
+    temp _5: &mut [i32; 2];
+    temp _6: ();
+    temp _7: &mut S;
+    bb0: {
+        StorageLive(_1);
+        StorageLive(_2);
+        _1 = [const 1, const 2];
+        _2 = [const 1, const 2];
+        _5 = &mut _1;
+        _3 = S { move _5 };
+        _5 = &mut _2;
+        _4 = S { move _5 };
+        _7 = &mut _3;
+        _6 = bump(move _7) -> bb1;
+    }
+    bb1: {
+        _7 = &mut _3;
+        _6 = bump(move _7) -> bb2;
+    }
+    bb2: {
+        _5 = &mut _1;                     // ERR E0499
+        _6 = use_s(move _4) -> bb3;
+    }
+    bb3: {
+        _6 = use_s(move _3) -> bb4;
+    }
+    bb4: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn adt_universal_lifetimes() {
+    // Returning the struct's 'a as an unrelated 'b; a declared bound and an
+    // inferred one (from a field &'a &'b i32) make the others fine.
+    case_lt(
+        "
+struct Q<'a, 'b> where 'a: 'b { &'a i32, &'b i32 }
+struct R<'a, 'b> { &'a &'b i32 }
+fn bad<'a, 'b>(P<'a>, &'b i32) -> &'b i32 {     // ERR reject
+    bb0: {
+        _0 = copy _1.0;
+        return;
+    }
+}
+fn same<'a>(P<'a>) -> &'a i32 {
+    bb0: {
+        _0 = copy _1.0;
+        return;
+    }
+}
+fn declared<'a, 'b>(Q<'a, 'b>) -> &'b i32 {
+    bb0: {
+        _0 = copy _1.0;
+        return;
+    }
+}
+fn inferred<'a, 'b>(R<'a, 'b>) -> &'a i32 {
+    bb0: {
+        _0 = copy (*_1.0);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn adt_mixed_field_is_permissive() {
+    // A field whose lifetimes aren't one run of the ADT's (&'b &'a i32)
+    // has unknown regions: no constraints, no false errors.
+    case_lt(
+        "
+struct M<'a, 'b> { &'b &'a i32, i32 }
+fn use_m(M);
+fn main() -> () {
+    user mut _1: i32;
+    user _2: &i32;
+    user _3: M;
+    temp _4: &&i32;
+    temp _5: ();
+    user _6: &&i32;
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        _2 = &_1;
+        _4 = &_2;
+        _3 = M { move _4, const 0 };
+        _6 = copy _3.0;
+        _5 = use_m(move _3) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
 // ---- drop elaboration (plan 5.4) ----
 
 #[test]
@@ -2537,15 +2863,20 @@ fn main() -> () {
 }
 
 /// Per-body time and heap of borrowck on real programs through sema:
-struct Bk2 {
+struct Bk {
     tcx: crate::ty::Tcx,
     sy: crate::syntax::intern::Interner,
     bodies: Vec<crate::ir::Body>,
 }
 
-struct Bk {
-    tcx: crate::ty::Tcx,
-    bodies: Vec<crate::ir::Body>,
+/// A file through sema, with all its bodies (None if sema fails).
+fn analyze_file(f: &str) -> Option<Bk> {
+    let src = std::fs::read(f).unwrap();
+    let mut diags = Vec::new();
+    let opts = crate::sema::Options::new(crate::syntax::Edition::E2021);
+    let mut sink = crate::sema::Collect::default();
+    let k = crate::sema::analyze(f, src, opts, &mut diags, &mut sink)?;
+    Some(Bk { tcx: k.tcx, sy: k.sy, bodies: sink.0 })
 }
 
 /// cargo test --release --lib borrowck::tests::measure_files -- --ignored --nocapture
@@ -2559,7 +2890,7 @@ fn measure_files() {
         let opts = crate::sema::Options::new(crate::syntax::Edition::E2021);
         let mut sink = crate::sema::Collect::default();
         let k = crate::sema::analyze(f, src, opts, &mut diags, &mut sink).expect("sema");
-        let k = Bk { tcx: k.tcx, bodies: sink.0 };
+        let k = Bk { tcx: k.tcx, sy: k.sy, bodies: sink.0 };
         let cfg = Config::default();
         let (mut total_us, mut worst_heap, mut worst_us) = (0f64, 0usize, 0f64);
         let mut worst = Stats::default();
@@ -2597,12 +2928,7 @@ fn measure_files() {
 #[ignore]
 fn profile_file() {
     let f = std::env::var("BC_FILE").unwrap_or_else(|_| String::from("tests/borrowck/stress_1k.rs"));
-    let src = std::fs::read(&f).unwrap();
-    let mut diags = Vec::new();
-    let opts = crate::sema::Options { edition: crate::syntax::Edition::E2021, overflow_checks: true, probe: None };
-    let mut sink = crate::sema::Collect::default();
-    let k = crate::sema::analyze(&f, src, opts, &mut diags, &mut sink).unwrap();
-    let k = Bk2 { tcx: k.tcx, sy: k.sy, bodies: sink.0 };
+    let k = analyze_file(&f).unwrap();
     let cfg = Config::default();
     let reps: u32 = std::env::var("BC_REPS").ok().and_then(|r| r.parse().ok()).unwrap_or(20);
     CROSSCHECK.with(|c| c.set(false));
@@ -2676,14 +3002,9 @@ fn walk_liveness_matches_dataflow() {
             if f.extension().is_none_or(|e| e != "rs") {
                 continue;
             }
-            let src = std::fs::read(&f).unwrap();
-            let mut diags = Vec::new();
-            let opts = crate::sema::Options { edition: crate::syntax::Edition::E2021, overflow_checks: true, probe: None };
-            let mut sink = crate::sema::Collect::default();
-            let Some(k) = crate::sema::analyze(f.to_str().unwrap(), src, opts, &mut diags, &mut sink) else {
+            let Some(k) = analyze_file(f.to_str().unwrap()) else {
                 continue;
             };
-            let k = Bk2 { tcx: k.tcx, sy: k.sy, bodies: sink.0 };
             for b in &k.bodies {
                 bodies += 1;
                 let cfg = dataflow::Cfg::new(b);
@@ -2723,12 +3044,7 @@ fn walk_liveness_matches_dataflow() {
 #[ignore]
 fn dump_ir() {
     let f = std::env::var("BC_FILE").unwrap();
-    let src = std::fs::read(&f).unwrap();
-    let mut diags = Vec::new();
-    let opts = crate::sema::Options { edition: crate::syntax::Edition::E2021, overflow_checks: true, probe: None };
-    let mut sink = crate::sema::Collect::default();
-    let k = crate::sema::analyze(&f, src, opts, &mut diags, &mut sink).unwrap();
-    let k = Bk2 { tcx: k.tcx, sy: k.sy, bodies: sink.0 };
+    let k = analyze_file(&f).unwrap();
     for b in &k.bodies {
         if !check_body(&k.tcx, b).is_empty() {
             std::println!("{}", crate::ir::print::print_body(&k.tcx, &k.sy, b));
