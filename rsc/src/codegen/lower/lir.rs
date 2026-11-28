@@ -19,13 +19,17 @@
 //! active one, the inactive ones) with a heap of their next changes. When
 //! the registers run out, the cheapest intervals (uses weighted by loop
 //! depth, per position held) are spilled: each use loads into a new
-//! short-lived register and each definition stores one, and the
-//! allocation runs again. Its working memory ([`Scratch`]) is reused
+//! short-lived register and each definition stores one (or, for a
+//! register defined once by a constant or a frame address, each use
+//! makes it again, with no slot), and the allocation runs again. Its working memory ([`Scratch`]) is reused
 //! from body to body.
 //!
 //! [`emit`] lays out the frame (the callee-saved registers used, lr
-//! when there is a call, spill and memory slots, outgoing arguments: a
-//! leaf that needs none of them has no frame at all) and encodes.
+//! when there is a call that returns, spill and memory slots, outgoing
+//! arguments: a leaf that needs none of them has no frame at all) and
+//! encodes. A function that would have a frame only for its calls, each
+//! of them in tail position, branches to them instead (`b.w`) and has
+//! none.
 //! Instructions that leave the flags alone are encoded so whenever the
 //! flags are live across them.
 
@@ -108,6 +112,12 @@ pub enum I {
     /// off: what enc::off_ok accepts when the base is a register
     Ld { m: Mem, rt: V, base: Base, off: i32 },
     St { m: Mem, rt: V, base: Base, off: i32 },
+    /// ldm (`load`) or stm: n words (1..=4) at rn to or from rs[..n],
+    /// in the order of their physical registers, as ldm/stm list them;
+    /// `wb`: rn moves past them (and is defined too). Only for a copy,
+    /// whose ldm and stm use the same registers (spill code would break
+    /// that: they are `tiny`).
+    Ldstm { load: bool, rn: V, rs: [V; 4], n: u8, wb: bool },
     /// rd = cond ? 1 : 0 (it, mov, mov)
     SetCond { rd: V, c: Cond },
     Copy { rd: V, rs: V },
@@ -191,6 +201,15 @@ macro_rules! walk {
             I::Copy { rd, rs } => {
                 $f(rs, false);
                 $f(rd, true);
+            }
+            I::Ldstm { load, rn, rs, n, wb } => {
+                $f(rn, false);
+                for k in 0..*n as usize {
+                    $f(&$($m)? rs[k], *load);
+                }
+                if *wb {
+                    $f(rn, true);
+                }
             }
             I::Call { to, uses, noret } => {
                 if let To::R(v) = to {
@@ -354,6 +373,8 @@ pub struct Scratch {
     dep: Vec<u32>,
     dd: Vec<i32>,
     weight: Vec<u64>,
+    /// each register's definitions (up to 255)
+    ndef: Vec<u8>,
     partner: Vec<Option<V>>,
     /// the intervals to allocate, as start << 32 | register, sorted
     order: Vec<u64>,
@@ -394,6 +415,7 @@ impl Scratch {
             + cap(&self.dep)
             + cap(&self.dd)
             + cap(&self.weight)
+            + cap(&self.ndef)
             + cap(&self.partner)
             + cap(&self.order)
             + cap(&self.nx)
@@ -440,15 +462,18 @@ fn operands(s: &mut Scratch, code: &[I], n: usize) {
     s.ops_at.clear();
     s.weight.clear();
     s.weight.resize(n, 0);
+    s.ndef.clear();
+    s.ndef.resize(n, 0);
     s.partner.clear();
     s.partner.resize(n, None);
-    let (ops, weight, partner) = (&mut s.ops, &mut s.weight, &mut s.partner);
+    let (ops, weight, ndef, partner) = (&mut s.ops, &mut s.weight, &mut s.ndef, &mut s.partner);
     for (ins, &d) in code.iter().zip(s.dep.iter()) {
         s.ops_at.push(ops.len() as u32);
         let w = 1u64 << (3 * d.min(5));
         ins.regs(&mut |v, def| {
             ops.push(v.0 << 1 | def as u32);
             weight[v.0 as usize] += w;
+            ndef[v.0 as usize] = ndef[v.0 as usize].saturating_add(def as u8);
         });
         if let I::Copy { rd, rs } = *ins {
             if rd.0 >= NPHYS && (partner[rd.0 as usize].is_none() || rs.0 < NPHYS) {
@@ -1023,13 +1048,7 @@ pub fn allocate(f: &mut Func, reserve_r12: bool, s: &mut Scratch) -> R<Vec<Optio
         if spilled.is_empty() {
             return Ok(reg);
         }
-        slot_of.resize(n, None);
-        for &v in spilled.iter() {
-            if slot_of[v].is_none() {
-                slot_of[v] = Some(f.slot(4, 4));
-            }
-        }
-        spill_rewrite(f, &s.spilled, &slot_of);
+        spill(f, &s.spilled, &s.ndef, &mut slot_of);
     }
     Err(err("lir: the allocation does not converge"))
 }
@@ -1115,22 +1134,85 @@ fn spill_choice(
     }
 }
 
-fn spill_rewrite(f: &mut Func, spilled: &[usize], slot_of: &[Option<u32>]) {
-    let mut is = vec![false; f.nv as usize];
-    for &v in spilled {
-        is[v] = true;
+/// How a spilled register defined once by a constant or a frame
+/// address is made again ([`remat_defs`]).
+#[derive(Clone, Copy)]
+enum Rm {
+    Imm(u32),
+    Lea(Base, i32),
+}
+
+impl Rm {
+    fn into(self, rd: V) -> I {
+        match self {
+            Rm::Imm(v) => I::Imm { rd, v },
+            Rm::Lea(base, off) => I::Lea { rd, base, off },
+        }
+    }
+}
+
+/// Rewrite `f` for the registers the scan spilled, giving slots to
+/// those that need one. Out of the allocation's loop (rare).
+#[cold]
+#[inline(never)]
+fn spill(f: &mut Func, spilled: &[usize], ndef: &[u8], slot_of: &mut Vec<Option<u32>>) {
+    slot_of.resize(f.nv as usize, None);
+    let remat = remat_defs(&f.code, spilled, ndef);
+    for (k, &v) in spilled.iter().enumerate() {
+        if slot_of[v].is_none() && remat[k].is_none() {
+            slot_of[v] = Some(f.slot(4, 4));
+        }
+    }
+    spill_rewrite(f, spilled, slot_of, &remat);
+}
+
+/// For each spilled register, how to make it again when that is no
+/// dearer than a reload: its only definition is a constant (one mov or
+/// movw) or a frame address. It is then made before each use, with no
+/// slot.
+fn remat_defs(code: &[I], spilled: &[usize], ndef: &[u8]) -> Vec<Option<Rm>> {
+    let mut idx = vec![u32::MAX; ndef.len()];
+    for (k, &v) in spilled.iter().enumerate() {
+        if ndef[v] == 1 {
+            idx[v] = k as u32;
+        }
+    }
+    let mut out: Vec<Option<Rm>> = vec![None; spilled.len()];
+    for ins in code {
+        let (rd, rm) = match *ins {
+            I::Imm { rd, v } if v <= 0xffff || enc::t2_imm(v).is_some() => (rd, Rm::Imm(v)),
+            I::Lea { rd, base: base @ (Base::Slot(_) | Base::In(_) | Base::Out), off } => (rd, Rm::Lea(base, off)),
+            _ => continue,
+        };
+        if let Some(&k) = idx.get(rd.0 as usize).filter(|&&k| k != u32::MAX) {
+            out[k as usize] = Some(rm);
+        }
+    }
+    out
+}
+
+fn spill_rewrite(f: &mut Func, spilled: &[usize], slot_of: &[Option<u32>], remat: &[Option<Rm>]) {
+    // per register: 0 not spilled, 1 in a slot, k + 2 remade from remat[k]
+    let mut is = vec![0u32; f.nv as usize];
+    for (k, &v) in spilled.iter().enumerate() {
+        is[v] = if remat[k].is_some() { k as u32 + 2 } else { 1 };
     }
     let code = core::mem::take(&mut f.code);
     let mut out = Vec::with_capacity(code.len() + 2 * spilled.len());
     for mut ins in code {
         // copies to and from a spilled register become the load or store
         if let I::Copy { rd, rs } = ins {
-            if is[rd.0 as usize] && !is[rs.0 as usize] {
+            let (d, s) = (is[rd.0 as usize], is[rs.0 as usize]);
+            if d == 1 && s == 0 {
                 out.push(I::St { m: Mem::W, rt: rs, base: Base::Slot(slot_of[rd.0 as usize].unwrap()), off: 0 });
                 continue;
             }
-            if is[rs.0 as usize] && !is[rd.0 as usize] {
+            if d == 0 && s == 1 {
                 out.push(I::Ld { m: Mem::W, rt: rd, base: Base::Slot(slot_of[rs.0 as usize].unwrap()), off: 0 });
+                continue;
+            }
+            if d == 0 && s >= 2 {
+                out.push(remat[s as usize - 2].unwrap().into(rd));
                 continue;
             }
         }
@@ -1141,8 +1223,15 @@ fn spill_rewrite(f: &mut Func, spilled: &[usize], slot_of: &[Option<u32>]) {
             f.tiny[t.0 as usize] = true;
             t
         };
+        let mut gone = false;
         ins.visit(&mut |v, def| {
-            if !is[v.0 as usize] {
+            let w = is[v.0 as usize];
+            if w == 0 {
+                return;
+            }
+            if def && w >= 2 {
+                // the definition of a remade register: no longer needed
+                gone = true;
                 return;
             }
             let old = *v;
@@ -1159,6 +1248,9 @@ fn spill_rewrite(f: &mut Func, spilled: &[usize], slot_of: &[Option<u32>]) {
                 map[k].2 = true;
             }
         });
+        if gone {
+            continue;
+        }
         for m in &mut map {
             m.1 = fresh(f);
         }
@@ -1171,7 +1263,12 @@ fn spill_rewrite(f: &mut Func, spilled: &[usize], slot_of: &[Option<u32>]) {
         }
         for m in &map {
             if m.2 {
-                out.push(I::Ld { m: Mem::W, rt: m.1, base: Base::Slot(slot_of[m.0 .0 as usize].unwrap()), off: 0 });
+                let w = is[m.0 .0 as usize];
+                out.push(if w >= 2 {
+                    remat[w as usize - 2].unwrap().into(m.1)
+                } else {
+                    I::Ld { m: Mem::W, rt: m.1, base: Base::Slot(slot_of[m.0 .0 as usize].unwrap()), off: 0 }
+                });
             }
         }
         out.push(ins);
@@ -1196,7 +1293,9 @@ pub fn emit(cx: &mut Cx, f: &Func, reg: &[Option<Reg>], reserve_r12: bool) -> R<
             saved |= x.bit();
         }
     }
-    let calls = f.code.iter().any(|i| matches!(i, I::Call { .. }));
+    // a call that never returns needs no lr saved (and a function with
+    // no frame keeps sp as aligned as its caller had it)
+    let mut calls = f.code.iter().any(|i| matches!(i, I::Call { noret: false, .. }));
     // slots above the outgoing arguments, the small (spill) ones first
     let mut off = f.out;
     let mut slot_off = vec![0u32; f.slots.len()];
@@ -1207,6 +1306,14 @@ pub fn emit(cx: &mut Cx, f: &Func, reg: &[Option<Reg>], reserve_r12: bool) -> R<
         off = (off + al - 1) & !(al - 1);
         slot_off[i] = off;
         off += (size + 3) & !3;
+    }
+    // a function that would have a frame only for its calls, each of
+    // them followed by nothing but the return, branches to them instead
+    // and has no frame
+    let mut tail = Vec::new();
+    if calls && saved == 0 && off == 0 {
+        tail = tails(&f.code, f.nlab, reg);
+        calls = tail.is_empty();
     }
     // 8-byte alignment with nothing else below the pushed registers:
     // one more pushed register is cheaper than sub/add sp
@@ -1249,7 +1356,11 @@ pub fn emit(cx: &mut Cx, f: &Func, reg: &[Option<Reg>], reserve_r12: bool) -> R<
     let mut a = Asm::new();
     let labels: Vec<Label> = (0..f.nlab).map(|_| a.label()).collect();
     frame.prologue(&mut a);
+    let mut skip = 0;
     for (i, ins) in f.code.iter().enumerate() {
+        if i < skip {
+            continue;
+        }
         let fl = if flive[i] { Flags::Keep } else { Flags::Any };
         let sf = |s: bool| if s { Flags::Set } else { fl };
         let b2 = |b: B2| -> R<Op2> {
@@ -1328,6 +1439,13 @@ pub fn emit(cx: &mut Cx, f: &Func, reg: &[Option<Reg>], reserve_r12: bool) -> R<
                     }
                 }
             }
+            I::Ldstm { load, rn, rs, n, wb } => {
+                let mut list = 0u16;
+                for &v in &rs[..n as usize] {
+                    list |= r(v)?.bit();
+                }
+                a.ldstm(load, false, r(rn)?, list, wb)
+            }
             I::SetCond { rd, c } => {
                 let rd = r(rd)?;
                 a.it(c, &[false]);
@@ -1343,13 +1461,25 @@ pub fn emit(cx: &mut Cx, f: &Func, reg: &[Option<Reg>], reserve_r12: bool) -> R<
                 true
             }
             I::Call { to, .. } => {
-                match to {
-                    To::Sym(s) => a.bl(s),
-                    To::Ext(n) => {
-                        let s = cx.ext(n);
-                        a.bl(s);
+                // a tail call: the code after it that only it reaches is left out
+                let t = tail.get(i).map_or(0, |&e| e as usize);
+                skip = t;
+                let s = match to {
+                    To::Sym(s) => s,
+                    To::Ext(n) => cx.ext(n),
+                    To::R(v) if t != 0 => {
+                        a.bx(r(v)?);
+                        continue;
                     }
-                    To::R(v) => a.blx(r(v)?),
+                    To::R(v) => {
+                        a.blx(r(v)?);
+                        continue;
+                    }
+                };
+                if t != 0 {
+                    a.b_sym(s);
+                } else {
+                    a.bl(s);
                 }
                 true
             }
@@ -1402,6 +1532,48 @@ pub fn emit(cx: &mut Cx, f: &Func, reg: &[Option<Reg>], reserve_r12: bool) -> R<
     Ok(a.finish())
 }
 
+/// For each call that returns, when every one is in tail position
+/// (followed by nothing but moves the allocation made no-ops, branches
+/// and labels, then the return): the end of the code after it that
+/// only it reaches. Empty when one is not.
+fn tails(code: &[I], nlab: u32, reg: &[Option<Reg>]) -> Vec<u32> {
+    let mut at = vec![u32::MAX; nlab as usize];
+    for (i, ins) in code.iter().enumerate() {
+        if let I::Bind(l) = ins {
+            at[l.0 as usize] = i as u32;
+        }
+    }
+    let mut tail = vec![0u32; code.len()];
+    for (i, ins) in code.iter().enumerate() {
+        if !matches!(ins, I::Call { noret: false, .. }) {
+            continue;
+        }
+        let (mut j, mut end) = (i + 1, None);
+        for _ in 0..64 {
+            match code.get(j) {
+                Some(I::Copy { rd, rs }) if reg[rd.0 as usize] == reg[rs.0 as usize] => j += 1,
+                Some(I::Bind(_)) => {
+                    end.get_or_insert(j);
+                    j += 1;
+                }
+                Some(I::B(l)) => {
+                    end.get_or_insert(j + 1);
+                    j = at[l.0 as usize] as usize;
+                }
+                Some(I::Ret { .. }) => {
+                    tail[i] = end.unwrap_or(j + 1) as u32;
+                    break;
+                }
+                _ => return Vec::new(),
+            }
+        }
+        if tail[i] == 0 {
+            return Vec::new();
+        }
+    }
+    tail
+}
+
 /// rd = rb + o, for o up to 1 MiB.
 fn lea(a: &mut Asm, fl: Flags, rd: Reg, rb: Reg, o: i32) -> R<()> {
     if o == 0 {
@@ -1421,5 +1593,129 @@ fn lea(a: &mut Asm, fl: Flags, rd: Reg, rb: Reg, o: i32) -> R<()> {
         Ok(())
     } else {
         Err(err("lir: no encoding for an address offset"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// More constants and frame addresses live across a call than there
+    /// are callee-saved registers: the spilled ones are made again where
+    /// they are used, with no slot and no store; a computed value still
+    /// gets a slot.
+    #[test]
+    fn remat_constants() {
+        let mut f = Func::new(FileId(0));
+        let buf = f.slot(16, 4);
+        let mut vs = Vec::new();
+        for k in 0..12u32 {
+            let rd = f.v();
+            f.push(if k % 3 == 0 { I::Lea { rd, base: Base::Slot(buf), off: 4 * (k as i32 % 4) } } else { I::Imm { rd, v: 1000 + k } });
+            vs.push(rd);
+        }
+        // a value that can't be remade, used as much as any of them
+        let x = f.v();
+        f.push(I::Copy { rd: x, rs: V(0) });
+        f.push(I::Call { to: To::Ext("g"), uses: 0, noret: false });
+        let mut acc = x;
+        for &v in &vs {
+            let t = f.v();
+            f.push(I::Dp { op: Dp::Add, s: false, rd: t, rn: acc, b: B2::R(v) });
+            acc = t;
+        }
+        let t = f.v();
+        f.push(I::Dp { op: Dp::Add, s: false, rd: t, rn: acc, b: B2::R(x) });
+        f.push(I::Copy { rd: V(0), rs: t });
+        f.push(I::Ret { n: 1 });
+        let mut s = Scratch::default();
+        let reg = allocate(&mut f, false, &mut s).unwrap();
+        let stores = f.code.iter().filter(|i| matches!(i, I::St { .. })).count();
+        // the buffer, and at most the one slot for x
+        assert!(f.slots.len() <= 2, "{} slots", f.slots.len());
+        assert!(stores <= 1, "{stores} stores");
+        // the remade constants are still there, each before its one use
+        let imms = f.code.iter().filter(|i| matches!(i, I::Imm { .. } | I::Lea { .. })).count();
+        assert_eq!(imms, 12);
+        let call = f.code.iter().position(|i| matches!(i, I::Call { .. })).unwrap();
+        let remade = f.code[call..].iter().filter(|i| matches!(i, I::Imm { .. } | I::Lea { .. })).count();
+        assert!(remade >= 4, "{remade} remade");
+        for i in &f.code {
+            i.regs(&mut |v, _| assert!(reg[v.0 as usize].is_some()));
+        }
+    }
+
+    /// A copy's ldm/stm words under pressure (more values live across it
+    /// than registers are left): they are never spilled, the others are,
+    /// and each ldm and its stm get the same registers.
+    #[test]
+    fn ldm_stm_under_pressure() {
+        let mut f = Func::new(FileId(0));
+        let (a, b) = (f.slot(16, 4), f.slot(16, 4));
+        let mut live = Vec::new();
+        for k in 0..12u32 {
+            let rd = f.v();
+            f.push(I::Dp { op: Dp::Add, s: false, rd, rn: V(0), b: B2::Imm(k) });
+            live.push(rd);
+        }
+        let (sa, da) = (f.v(), f.v());
+        f.push(I::Lea { rd: sa, base: Base::Slot(a), off: 0 });
+        f.push(I::Lea { rd: da, base: Base::Slot(b), off: 0 });
+        let mut rs = [V(0); 4];
+        for r in &mut rs {
+            *r = f.v();
+            f.tiny.resize(f.nv as usize, false);
+            f.tiny[r.0 as usize] = true;
+        }
+        f.push(I::Ldstm { load: true, rn: sa, rs, n: 4, wb: true });
+        f.push(I::Ldstm { load: false, rn: da, rs, n: 4, wb: true });
+        let mut acc = live[0];
+        for &v in &live[1..] {
+            let t = f.v();
+            f.push(I::Dp { op: Dp::Add, s: false, rd: t, rn: acc, b: B2::R(v) });
+            acc = t;
+        }
+        f.push(I::Copy { rd: V(0), rs: acc });
+        f.push(I::Ret { n: 1 });
+        let mut s = Scratch::default();
+        let reg = allocate(&mut f, false, &mut s).unwrap();
+        let set = |rs: &[V; 4]| rs.iter().fold(0u16, |m, v| m | reg[v.0 as usize].unwrap().bit());
+        let sets: Vec<u16> = f.code.iter().filter_map(|i| if let I::Ldstm { rs, .. } = i { Some(set(rs)) } else { None }).collect();
+        let (l, st) = (sets[0], sets[1]);
+        assert_eq!(l.count_ones(), 4);
+        assert_eq!(l, st);
+        assert!(f.code.iter().any(|i| matches!(i, I::St { .. })), "nothing spilled: no pressure");
+    }
+
+    /// Tail positions: a call followed by a move the allocation made a
+    /// no-op, a branch and the return is one, and the move and branch
+    /// are left out (up to the first label); one call that is not makes
+    /// none of them one.
+    #[test]
+    fn tail_positions() {
+        let call = || I::Call { to: To::Ext("g"), uses: 1, noret: false };
+        let mut reg = vec![None; 18];
+        for p in 0..16 {
+            reg[p] = Some(Reg(p as u8));
+        }
+        reg[16] = Some(Reg::R0);
+        reg[17] = Some(Reg::R4);
+        let code = vec![
+            I::Cbz { nz: false, rn: V(0), l: Lab(1) },
+            call(),                          // 1
+            I::Copy { rd: V(16), rs: V(0) }, // 2: r0 = r0
+            I::B(Lab(0)),                    // 3
+            I::Bind(Lab(1)),                 // 4
+            call(),                          // 5: falls into the return
+            I::Bind(Lab(0)),                 // 6
+            I::Copy { rd: V(0), rs: V(16) },
+            I::Ret { n: 1 },
+        ];
+        let t = tails(&code, 2, &reg);
+        assert_eq!((t[1], t[5]), (4, 6));
+        // a move that is not a no-op after a call: no tail calls
+        let mut c2 = code.clone();
+        c2[2] = I::Copy { rd: V(17), rs: V(0) };
+        assert!(tails(&c2, 2, &reg).is_empty());
     }
 }
