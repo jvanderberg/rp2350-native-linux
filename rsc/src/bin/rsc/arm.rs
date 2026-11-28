@@ -25,6 +25,8 @@ mod nr {
     pub const EXIT_GROUP: usize = 248;
     pub const WAITID: usize = 280;
     pub const OPENAT: usize = 322;
+    pub const MKDIRAT: usize = 323;
+    pub const READLINKAT: usize = 332;
     pub const UNLINKAT: usize = 328;
     pub const STATX: usize = 397;
     pub const CLOCK_GETTIME64: usize = 403;
@@ -228,6 +230,24 @@ impl Sys for ArmSys {
         let p = cstr(path);
         match sc(nr::UNLINKAT, [AT_FDCWD as usize, p.as_ptr() as usize, 0, 0, 0, 0]) {
             Ok(_) | Err(2) => Ok(()),
+            Err(e) => Err(Errno(e)),
+        }
+    }
+
+    fn exe_path(&mut self) -> Option<String> {
+        let mut buf = [0u8; 256];
+        let p = b"/proc/self/exe\0";
+        let n = sc(nr::READLINKAT, [AT_FDCWD as usize, p.as_ptr() as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0]).ok()?;
+        if n == 0 || n >= buf.len() {
+            return None;
+        }
+        core::str::from_utf8(&buf[..n]).ok().map(String::from)
+    }
+
+    fn mkdir(&mut self, path: &str) -> Result<(), Errno> {
+        let p = cstr(path);
+        match sc(nr::MKDIRAT, [AT_FDCWD as usize, p.as_ptr() as usize, 0o755, 0, 0, 0]) {
+            Ok(_) | Err(17) => Ok(()),
             Err(e) => Err(Errno(e)),
         }
     }
