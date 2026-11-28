@@ -150,33 +150,27 @@ struct Gen<'x, 'a> {
     promoted: BitSet,
 }
 
-fn is_const(o: &Operand) -> bool {
-    matches!(o, Operand::Const(_))
-}
-
-/// Temporaries assigned once, from constants only (`&5`, `&[1, 2]`,
-/// `&(1 + 2)`): rustc promotes a shared borrow of one to a `'static`
-/// constant, so such a loan never conflicts and never dies. A permissive
-/// stand-in for promotion, in case sema leaves it to borrowck.
+/// Temporaries rustc would promote to a `'static` constant (`&5`,
+/// `&[1, 2]`, `&(1 + 2)`, `&S { v: 1 }`): a shared borrow of one never
+/// conflicts and never dies. A temporary qualifies when it is assigned
+/// once, not by a call, from an rvalue of constants and of qualifying
+/// temporaries (read whole or by field: `&(1 + 2)` goes through the
+/// overflow-checked tuple), and its type has no `Drop` glue. Arithmetic
+/// that rustc refuses to promote (a division by a non-constant) counts
+/// too: the permissive side.
 fn promotable(cx: &Cx) -> BitSet {
     let body = cx.body;
     let n = body.locals.len();
-    let mut once = BitSet::new(n);
+    let mut def: Vec<Option<&Rvalue>> = vec![None; n];
     let mut bad = BitSet::new(n);
     for b in &body.blocks {
         for st in &b.stmts {
             if let StmtKind::Assign(p, rv) = &st.kind {
                 let l = p.local.0 as usize;
-                let consts = match rv {
-                    Rvalue::Use(o) | Rvalue::Repeat(o, _) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) => is_const(o),
-                    Rvalue::BinOp(_, a, c) | Rvalue::CheckedBinOp(_, a, c) => is_const(a) && is_const(c),
-                    Rvalue::Aggregate(_, os) => os.iter().all(is_const),
-                    _ => false,
-                };
-                if !p.proj.is_empty() || !consts || once.contains(l) {
+                if !p.proj.is_empty() || def[l].is_some() {
                     bad.insert(l);
                 }
-                once.insert(l);
+                def[l] = Some(rv);
             }
         }
         if let TermKind::Call { dest, .. } = &b.term.kind {
@@ -184,12 +178,65 @@ fn promotable(cx: &Cx) -> BitSet {
         }
     }
     for (i, d) in body.locals.iter().enumerate() {
-        if d.kind != crate::ir::LocalKind::Temp || !cx.tcx.is_copy(d.ty) {
+        if d.kind != crate::ir::LocalKind::Temp || !no_drop(cx.tcx, d.ty, 4) {
             bad.insert(i);
         }
     }
-    once.subtract(&bad);
-    once
+    // Least fixpoint (temporaries are assigned once, so it is short).
+    let mut ok = BitSet::new(n);
+    loop {
+        let mut changed = false;
+        for l in 0..n {
+            if ok.contains(l) || bad.contains(l) {
+                continue;
+            }
+            let Some(rv) = def[l] else {
+                continue;
+            };
+            let c = |o: &Operand| match o {
+                Operand::Const(_) => true,
+                Operand::Copy(p) | Operand::Move(p) => {
+                    ok.contains(p.local.0 as usize) && p.proj.iter().all(|e| matches!(e, Proj::Field(_)))
+                }
+            };
+            let konst = match rv {
+                Rvalue::Use(o) | Rvalue::Repeat(o, _) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) => c(o),
+                Rvalue::BinOp(_, a, b) | Rvalue::CheckedBinOp(_, a, b) => c(a) && c(b),
+                Rvalue::Aggregate(_, os) => os.iter().all(c),
+                _ => false,
+            };
+            if konst {
+                ok.insert(l);
+                changed = true;
+            }
+        }
+        if !changed {
+            return ok;
+        }
+    }
+}
+
+/// Whether a value of type `t` has no drop glue (no ADT with a `Drop`
+/// impl in it), looking `depth` ADTs deep (deeper: assumed to have some).
+fn no_drop(tcx: &Tcx, t: crate::ty::TyId, depth: u32) -> bool {
+    match tcx.kind(t) {
+        TyKind::Tuple(ts) => ts.iter().all(|&x| no_drop(tcx, x, depth)),
+        TyKind::Array(x, _) | TyKind::Slice(x) => no_drop(tcx, *x, depth),
+        TyKind::Adt(a, args) => {
+            if tcx.is_copy(t) {
+                return true;
+            }
+            let d = tcx.adt(*a);
+            depth > 0
+                && !d.has_drop
+                && args.iter().all(|&x| no_drop(tcx, x, depth - 1))
+                && d.variants.iter().all(|v| {
+                    v.fields.iter().all(|f| matches!(tcx.kind(f.ty), TyKind::Param(_)) || no_drop(tcx, f.ty, depth - 1))
+                })
+        }
+        TyKind::Param(_) => false,
+        _ => true,
+    }
 }
 
 impl<'a> Gen<'_, 'a> {
