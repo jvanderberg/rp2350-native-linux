@@ -473,8 +473,8 @@ pub fn run(sys: &mut dyn Sys, args: &[&str]) -> i32 {
         let Some((mut tcx, bodies, src)) = front_end(sys, &opts, input, src) else {
             return EXIT_ERROR;
         };
-        if opts.emit & (EMIT_OBJ | EMIT_LINK) == 0 && opts.output.is_none() {
-            return EXIT_OK; // --emit=ir alone
+        if opts.emit & (EMIT_OBJ | EMIT_LINK) == 0 && (opts.output.is_none() || opts.emit & EMIT_METADATA != 0) {
+            return EXIT_OK; // --emit=ir or --emit=metadata alone: checked, nothing to build
         }
         return build(sys, &opts, &mut tcx, bodies, src, &out);
     }
@@ -513,7 +513,31 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>) -> Op
             _ => sys.stdout(text.as_bytes()),
         }
     }
+    if !check_borrows(sys, opts, input, &keep, &krate) {
+        return None;
+    }
     Some((krate.tcx, krate.bodies, keep))
+}
+
+/// Move and borrow checking (workstream G), body by body. Prints errors and
+/// warnings (the `unchecked:` notes are `-W unchecked`'s, not printed yet);
+/// false when there were errors.
+fn check_borrows(sys: &mut dyn Sys, opts: &Options, input: &str, src: &[u8], krate: &crate::sema::Crate) -> bool {
+    use crate::diag::Level;
+    let t0 = sys.now_us();
+    let mut errors = 0;
+    for b in &krate.bodies {
+        let mut diags = crate::borrowck::check_body(&krate.tcx, b);
+        diags.retain(|d| d.level != Level::Note);
+        errors += diags.iter().filter(|d| d.level == Level::Error).count();
+        print_diags(sys, input, src, &diags);
+    }
+    if opts.time_passes {
+        let mut t = Out::new();
+        t.s("time: borrowck ").u((sys.now_us() - t0) / 1000).s(" ms; peak memory ").u(sys.peak_kib() as u64).s(" KiB\n");
+        sys.stderr(t.as_str());
+    }
+    errors == 0
 }
 
 /// Diagnostics, rustc-style: `FILE:LINE:COL: error[CODE]: message`.

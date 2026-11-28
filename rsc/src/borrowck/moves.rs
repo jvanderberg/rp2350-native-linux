@@ -487,7 +487,7 @@ impl Checker<'_, '_> {
         if p.proj.is_empty() {
             let d = body.local(p.local);
             let r = self.mp.root[p.local.0 as usize];
-            if d.kind == LocalKind::User && !d.mutable && r != NO_PATH && s.contains(3 * self.n + r as usize) {
+            if matches!(d.kind, LocalKind::User | LocalKind::Arg) && !d.mutable && r != NO_PATH && s.contains(3 * self.n + r as usize) {
                 self.rep.err(sp, "E0384", "cannot assign twice to immutable variable");
             }
             return;
