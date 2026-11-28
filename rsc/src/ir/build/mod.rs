@@ -1267,9 +1267,11 @@ impl<'a> B<'a> {
             (TyKind::Float(_), TyKind::Float(_)) => CastKind::FloatToFloat,
             (TyKind::FnDef(..), TyKind::FnPtr(..)) => CastKind::FnToPtr,
             (TyKind::Adt(..), TyKind::Int(_)) => {
+                // `as` consumes a non-Copy enum: move it out first (rustc's
+                // MIR does the same), so a second cast is E0382
                 let pl = match o {
-                    Operand::Copy(p) | Operand::Move(p) => p,
-                    Operand::Const(_) => Place::local(self.to_temp(o, from, span)),
+                    Operand::Copy(p) => p,
+                    Operand::Move(_) | Operand::Const(_) => Place::local(self.to_temp(o, from, span)),
                 };
                 let isz = self.s.p.isize_;
                 let d = self.rv_temp(Rvalue::Discriminant(pl), isz, span);
