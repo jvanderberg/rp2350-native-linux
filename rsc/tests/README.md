@@ -1,0 +1,61 @@
+# rsc/tests: the corpus
+
+Run by [`../harness/run.sh`](../harness/README.md). Owner: the infra
+workstream. Cargo doesn't build anything here: it only looks for
+`tests/*.rs` and `tests/*/main.rs`, and there are none (don't name a
+corpus file `main.rs`).
+
+## run-pass/
+
+Tier 1 programs, each small and about one thing, plus a few larger ones
+(`big_*`: a tokenizer, a calculator, life, sorts, a bank, matrices, an
+RNG with statistics). Each starts with
+
+```rust
+//@ milestone: M1
+```
+
+the milestone that first has everything it uses (plan section 9). M1 is
+`fn`, `let`, `mut`, `i32`, bool, `&str` literals, `if`/`while`/`loop`
+(with labels and `break` values), calls and `println!`/`print!`/`eprintln!`
+with `{}` and `{:?}` on integers, bool and `&str`. M2 adds the rest of
+Tier 1: structs, tuples, arrays and slices, `for` over ranges, impl
+methods, enums, `match`, Option/Result and `?`, the integer types, floats,
+casts, consts, format specs, and the panics (overflow, bounds, division
+by zero, `panic!`, `assert!`).
+
+Beside each `NAME.rs`, the oracle's results: `NAME.stdout`, and
+`NAME.outcome`, one of
+
+```
+class=0
+class=101 panic=LINE:COL
+class=other status=N
+```
+
+Regenerate them with `harness/run.sh run-pass --bless` after changing a
+test, and check the diff.
+
+The programs keep to what Tier 1 will have: no generics, traits,
+closures, iterators other than ranges, `Vec` or `String`, no derives, and
+no structs with lifetime parameters (indexes instead). From `&str`: `len`,
+`is_empty`, `as_bytes`, slicing and `==`. Primitive associated consts
+(`i32::MAX`) are used; primitive methods (`wrapping_mul`, `abs`) are not.
+`debug_compound` prints tuples, arrays, slices, Option and Result with
+`{:?}`, which needs built-in Debug for them.
+
+Values that rustc would reject at compile time (`i32::MAX + 1`, a
+constant index out of bounds) come in through function parameters.
+
+## borrowck/
+
+Accept/reject cases from plan 5.2, each with
+
+```rust
+//@ milestone: M3
+//@ expect: E0502        (or: accept; reject for an error without a code; E0499, E0506)
+```
+
+checked against `rustc --emit=metadata`. Two of them (`vec_index_then_push`
+and `two_phase_push_len`, the plan's textbook cases) use `Vec` and are M5;
+`two_phase_method_ok` is the same two-phase case with a user method, for M3.

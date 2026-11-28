@@ -364,10 +364,17 @@ fn alloc_stress(sys: &mut dyn Sys) -> i32 {
     }
     drop(slots);
     report_heap(sys, "after");
+    // everything is free: what stays mapped is the kept empty chunks and
+    // the driver's own few blocks, not the 1-2 MiB the test used
+    let mut leaked = false;
+    if let Some((now, _)) = sys.heap_stats() {
+        leaked = now > 128 * 1024;
+    }
     let mut o = Out::new();
-    o.s("alloc-stress: ").s(if bad == 0 { "ok" } else { "CORRUPT" }).s(", ").u(bad as u64).s(" bad blocks\n");
+    o.s("alloc-stress: ").s(if bad != 0 { "CORRUPT" } else if leaked { "NOT RETURNED" } else { "ok" });
+    o.s(", ").u(bad as u64).s(" bad blocks\n");
     sys.stdout(&o.0);
-    if bad == 0 { EXIT_OK } else { EXIT_ERROR }
+    if bad == 0 && !leaked { EXIT_OK } else { EXIT_ERROR }
 }
 
 /// The whole driver: `args` without the program name; the exit status.
@@ -450,4 +457,97 @@ pub fn run(sys: &mut dyn Sys, args: &[&str]) -> i32 {
         return EXIT_ERROR;
     }
     EXIT_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsc::sys::{Errno, ENOENT};
+
+    #[derive(Default)]
+    struct Fake {
+        out: Vec<u8>,
+        err: String,
+    }
+
+    impl Sys for Fake {
+        fn read_file(&mut self, path: &str) -> Result<Vec<u8>, Errno> {
+            match path {
+                "a.rs" => Ok(b"fn main() {}\nfn f() {}".to_vec()),
+                _ => Err(ENOENT),
+            }
+        }
+        fn write_file(&mut self, _: &str, _: &[u8]) -> Result<(), Errno> {
+            Ok(())
+        }
+        fn remove_file(&mut self, _: &str) -> Result<(), Errno> {
+            Ok(())
+        }
+        fn stdout(&mut self, s: &[u8]) {
+            self.out.extend_from_slice(s);
+        }
+        fn stderr(&mut self, s: &str) {
+            self.err.push_str(s);
+        }
+        fn getenv(&mut self, _: &str) -> Option<String> {
+            None
+        }
+        fn spawn_wait(&mut self, _: &[&str], _: &[(&str, &str)]) -> Result<i32, Errno> {
+            Ok(7)
+        }
+        fn peak_kib(&mut self) -> u32 {
+            0
+        }
+        fn now_us(&mut self) -> u64 {
+            0
+        }
+        fn heap_stats(&mut self) -> Option<(usize, usize)> {
+            None
+        }
+    }
+
+    fn run_args(args: &[&str]) -> (i32, String, String) {
+        let mut f = Fake::default();
+        let st = run(&mut f, args);
+        (st, String::from_utf8(f.out).unwrap(), f.err)
+    }
+
+    #[test]
+    fn options() {
+        let mut f = Fake::default();
+        let args = ["-o", "x", "--edition=2024", "-C", "overflow-checks=off", "-O", "-Zt", "a.rs"];
+        assert!(parse(&mut f, &args[..6]).is_ok());
+        let o = parse(&mut f, &["-ox", "--edition", "2024", "-Coverflow-checks=off", "--emit=obj,ir", "a.rs"]).unwrap();
+        assert_eq!((o.output, o.edition, o.overflow_checks, o.emit), (Some("x"), Edition::E2024, false, EMIT_OBJ | EMIT_IR));
+        assert_eq!(o.input, Some("a.rs"));
+        assert_eq!(parse(&mut f, &args[6..]).err(), Some(EXIT_USAGE));
+        assert_eq!(parse(&mut f, &["a.rs", "b.rs"]).err(), Some(EXIT_USAGE));
+        assert_eq!(parse(&mut f, &["--emit=exe", "a.rs"]).err(), Some(EXIT_USAGE));
+        let o = parse(&mut f, &["-Z", "spawn", "--", "/bin/true", "-x"]).unwrap();
+        assert_eq!(o.spawn, Some(&["/bin/true", "-x"][..]));
+    }
+
+    #[test]
+    fn report() {
+        let (st, out, _) = run_args(&["a.rs"]);
+        assert_eq!(st, EXIT_OK);
+        assert_eq!(out, "a.rs: 22 bytes, 2 lines; edition 2021, overflow checks on\n");
+        let (st, out, err) = run_args(&["-c", "dir/a.rs"]);
+        assert_eq!(st, EXIT_ERROR);
+        assert!(out.is_empty() && err.contains("cannot read dir/a.rs: no such file"));
+        let (st, out, err) = run_args(&["-c", "a.rs"]);
+        assert_eq!(st, EXIT_ERROR);
+        assert!(out.ends_with("; output a.o\n") && err.contains("not implemented"));
+        assert_eq!(run_args(&[]).0, EXIT_USAGE);
+        assert_eq!(run_args(&["-Z", "spawn", "x"]).1, "spawn: x: status 7\n");
+    }
+
+    #[test]
+    fn small_things() {
+        assert_eq!(default_output("src/hello.rs"), "hello");
+        assert_eq!(default_output("x"), "x");
+        let mut o = Out::new();
+        o.u(0).s(" ").u(u64::MAX).s(" ").i(i64::MIN).s(" ").i(-5);
+        assert_eq!(o.as_str(), "0 18446744073709551615 -9223372036854775808 -5");
+    }
 }

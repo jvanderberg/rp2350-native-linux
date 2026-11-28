@@ -149,7 +149,7 @@ def run_pass(out, tdir, bless, milestone, only):
         ms = m.group(1) if m else "M?"
         if milestone and ms != milestone:
             continue
-        c = counts.setdefault(ms, {"tests": 0, "pass": 0, "fail": 0, "skip": 0})
+        c = counts.setdefault(ms, {"tests": 0, "agree": 0, "pass": 0, "fail": 0, "skip": 0})
         c["tests"] += 1
         oracle = run_result(os.path.join(out, "oracle", n))
         exp_out = read(os.path.join(tdir, n + ".stdout"))
@@ -178,6 +178,7 @@ def run_pass(out, tdir, bless, milestone, only):
             fails += 1
             c["fail"] += 1
             continue
+        c["agree"] += 1
         cand = os.path.join(out, "cand", n)
         cerr = read(cand + ".cerr")
         got = run_result(cand)
@@ -203,8 +204,8 @@ def run_pass(out, tdir, bless, milestone, only):
             c["pass"] += 1
     for ms in sorted(counts):
         c = counts[ms]
-        print("%s: %d tests: candidate %d passed, %d failed, %d skipped (rsc can't compile yet)"
-              % (ms, c["tests"], c["pass"], c["fail"], c["skip"]))
+        print("%s: %d tests, the oracle agrees on %d; candidate %d passed, %d failed, %d skipped (rsc can't compile yet)"
+              % (ms, c["tests"], c["agree"], c["pass"], c["fail"], c["skip"]))
     return fails
 
 
@@ -220,7 +221,7 @@ def verdict(status, stderr):
 
 
 def borrowck(out, tdir, only):
-    fails = false_rejects = missed = skipped = passed = 0
+    fails = false_rejects = missed = skipped = passed = agreed = 0
     for n in tests(tdir, only):
         src = read(os.path.join(tdir, n + ".rs"))
         m = EXPECT_RE.search(src)
@@ -240,6 +241,7 @@ def borrowck(out, tdir, only):
             print("FAIL %s: the oracle says %s, the test expects %s" % (n, ov, want))
             fails += 1
             continue
+        agreed += 1
         cst = read(base + ".cand.status")
         cerr = read(base + ".cand.stderr") or ""
         if cst is None or "not implemented" in cerr:
@@ -259,8 +261,9 @@ def borrowck(out, tdir, only):
         else:
             print("FAIL %s: rsc says %s, rustc says %s" % (n, cv, want))
             fails += 1
-    print("borrowck: %d passed, %d failed (%d false rejects), %d missed errors, %d skipped (rsc can't check yet)"
-          % (passed, fails, false_rejects, missed, skipped))
+    print("borrowck: the oracle agrees on %d; candidate %d passed, %d failed (%d false rejects), "
+          "%d missed errors, %d skipped (rsc can't check yet)"
+          % (agreed, passed, fails, false_rejects, missed, skipped))
     return fails
 
 

@@ -1,0 +1,107 @@
+#!/bin/sh
+# board-run.sh [--milestone M1] [NAME...]: the run-pass corpus on the board,
+# as /usr/libexec/atrans-tests/run-tests.sh runs its tests (plan section 8:
+# the board sees the real stack and memory limits, which qemu hides).
+#
+# On the SD card (pack-board.sh makes the tree; copy it to the card):
+#   /mnt/sd/extras/rsc/rsc                       the board binary
+#   /mnt/sd/extras/rsc/tests/board-run.sh        this script
+#   /mnt/sd/extras/rsc/tests/run-pass/NAME.rs    with NAME.stdout, NAME.outcome
+# Each test is compiled with rsc (-Z time-passes: its pass times and peak
+# memory go to the log), run, and compared with the oracle's results as
+# compare.py compares them: stdout with floats as values, the status class
+# (0, 101, other) and the panic location. Prints PASS/FAIL/SKIP per test;
+# the last line is a summary. RSC=path to another rsc; RSC_TMP=scratch
+# (default /mnt/sd/.rsc-tmp, never /tmp: plan 4.1).
+D=$(cd "$(dirname "$0")" && pwd)
+RSC=${RSC:-$D/../rsc}
+TMPROOT=${RSC_TMP:-/mnt/sd/.rsc-tmp}
+T=$TMPROOT/board-run.$$
+LOG=$T/log
+milestone=
+if [ "$1" = --milestone ]; then milestone=$2; shift 2; fi
+mkdir -p "$T" || { echo "board-run: cannot make $T" >&2; exit 2; }
+pass=0 fail=0 skip=0
+ok() { pass=$((pass + 1)); echo "PASS $1"; }
+bad() { fail=$((fail + 1)); echo "FAIL $1${2:+: $2}"; }
+
+# outcome STATUS STDERR-FILE: the outcome line, as compare.py writes it
+outcome() {
+	case $1 in
+	0) echo "class=0" ;;
+	101)
+		loc=$(sed -n 's/.*panicked at .*:\([0-9][0-9]*\):\([0-9][0-9]*\).*/\1:\2/p' "$2" | tail -1)
+		echo "class=101 panic=${loc:-?}" ;;
+	*) echo "class=other status=$1" ;;
+	esac
+}
+
+# same_stdout WANT GOT: equal, with numbers that look like floats compared
+# as values (to f32 precision, the coarser of the two)
+same_stdout() {
+	cmp -s "$1" "$2" && return 0
+	awk -v gotf="$2" '
+	function toks(s, P, N,   k) {
+		k = 0
+		while (match(s, /-?([0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?|inf|NaN)/)) {
+			P[k] = substr(s, 1, RSTART - 1); N[k] = substr(s, RSTART, RLENGTH)
+			s = substr(s, RSTART + RLENGTH); k++
+		}
+		P[k] = s
+		return k
+	}
+	function numeq(a, b,   x, y, d, m) {
+		if (a == b) return 1
+		if ((a b) !~ /[.eEin]/) return 0
+		if (a ~ /NaN/ || b ~ /NaN/) return (a ~ /NaN/ && b ~ /NaN/)
+		if (a ~ /inf/ || b ~ /inf/) return 0
+		x = a + 0; y = b + 0
+		if (x == y) return 1
+		d = x - y; if (d < 0) d = -d
+		m = x < 0 ? -x : x; if ((y < 0 ? -y : y) > m) m = (y < 0 ? -y : y)
+		return d <= m * 1.2e-7
+	}
+	{
+		if ((getline g < gotf) <= 0) { bad = 1; exit }
+		if ($0 == g) next
+		n = toks($0, WP, WN); m = toks(g, GP, GN)
+		if (n != m) { bad = 1; exit }
+		for (i = 0; i <= n; i++) if (WP[i] != GP[i]) { bad = 1; exit }
+		for (i = 0; i < n; i++) if (!numeq(WN[i], GN[i])) { bad = 1; exit }
+	}
+	END { if (!bad && (getline g < gotf) > 0) bad = 1; exit bad }' "$1"
+}
+
+if [ $# -gt 0 ]; then names="$*"; else
+	names=$(cd "$D/run-pass" && for f in *.rs; do echo "${f%.rs}"; done); fi
+"$RSC" --version > "$LOG" 2>&1 || { echo "board-run: cannot run $RSC" >&2; exit 2; }
+for n in $names; do
+	src=$D/run-pass/$n.rs
+	[ -f "$src" ] || { bad "$n" "no $src"; continue; }
+	ms=$(sed -n 's,^//@ milestone: \(M[0-9]*\).*,\1,p' "$src" | head -1)
+	[ -n "$milestone" ] && [ "$ms" != "$milestone" ] && continue
+	exe=$T/$n
+	if ! "$RSC" -Z time-passes "$src" -o "$exe" > "$T/cout" 2> "$T/cerr"; then
+		echo "== $n: rsc" >> "$LOG"; cat "$T/cerr" >> "$LOG"
+		if grep -q "not implemented" "$T/cerr"; then skip=$((skip + 1)); echo "SKIP $n [$ms]"
+		else bad "$n [$ms]" "rsc: $(tail -1 "$T/cerr")"; fi
+		continue
+	fi
+	echo "== $n: rsc" >> "$LOG"; cat "$T/cerr" >> "$LOG"
+	"$exe" > "$T/out" 2> "$T/err" < /dev/null
+	st=$?
+	got=$(outcome $st "$T/err")
+	want=$(sed 's/ status=[0-9]*//' "$D/run-pass/$n.outcome")
+	rm -f "$exe"
+	if [ "$(echo "$got" | sed 's/ status=[0-9]*//')" != "$want" ]; then
+		bad "$n [$ms]" "outcome: want $want, got $got"
+	elif ! same_stdout "$D/run-pass/$n.stdout" "$T/out"; then
+		bad "$n [$ms]" "stdout differs"
+		diff "$D/run-pass/$n.stdout" "$T/out" | head -5
+	else
+		ok "$n [$ms]"
+	fi
+done
+echo "board-run: log in $LOG"
+echo "board-run: $([ $fail = 0 ] && echo PASS || echo FAIL) ($pass passed, $fail failed, $skip skipped)"
+[ $fail = 0 ]
