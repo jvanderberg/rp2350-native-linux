@@ -6,10 +6,11 @@
 //! the flags (see [`Flags`]). Branch offsets are relative to the
 //! instruction's address + 4 (the Thumb PC).
 //!
-//! The operands are not checked beyond what selecting an encoding needs:
-//! the code generator never passes `pc` as a data register, nor `sp`
-//! outside the stack-pointer forms (`add`/`sub`/`mov`/`cmp`, loads and
-//! stores based on `sp`).
+//! Register operands are checked by `debug_assert!` only: `pc` is never a
+//! data register, and `sp` appears only in the forms that allow it
+//! (`add`/`sub` with `sp` as rd or rn, `add` with `sp` as rm, `mov`
+//! between registers, `cmp sp, rm`, load/store and `ldm`/`stm` bases).
+//! A failure there is a lowering bug.
 
 use super::{Cond, Flags, Ins, Op2, Reg, Shift, ShiftKind};
 
@@ -230,10 +231,44 @@ fn shift_valid(sh: Shift) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// register checks (debug builds only)
+
+/// A data register: anything but sp and pc.
+#[inline]
+fn gp(r: Reg) {
+    debug_assert!(r != Reg::SP && r != Reg::PC, "sp/pc as a data register");
+}
+
+#[inline]
+fn not_pc(r: Reg) {
+    debug_assert!(r != Reg::PC, "pc as an operand");
+}
+
+/// A register list for ldm/pop (`load`) or stm/push: never sp; pc only
+/// in a load, and not together with lr.
+#[inline]
+fn list_ok(load: bool, list: u16) {
+    debug_assert!(list & Reg::SP.bit() == 0, "sp in a register list");
+    debug_assert!(
+        if load { list & 0xc000 != 0xc000 } else { list & Reg::PC.bit() == 0 },
+        "pc in a store list, or lr and pc in a load list"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // data processing
 
 /// `op{s} rd, rn, op2`.
 pub fn dp(op: Dp, f: Flags, it: bool, rd: Reg, rn: Reg, b: Op2) -> Option<Ins> {
+    let sp_ok = matches!(op, Dp::Add | Dp::Sub);
+    for r in [rd, rn] {
+        not_pc(r);
+        debug_assert!(sp_ok || r != Reg::SP, "sp in {:?}", op);
+    }
+    if let Op2::Reg(rm, _) = b {
+        not_pc(rm);
+        debug_assert!(op == Dp::Add || rm != Reg::SP, "sp as rm of {:?}", op);
+    }
     match b {
         Op2::Imm(v) => dp_imm(op, f, it, rd, rn, v),
         Op2::Reg(rm, sh) => dp_reg(op, f, it, rd, rn, rm, sh),
@@ -349,6 +384,15 @@ fn dp_imm(op: Dp, f: Flags, it: bool, rd: Reg, rn: Reg, v: u32) -> Option<Ins> {
 /// `mov{s} rd, op2`. A shifted register operand is the shift instruction
 /// (`mov rd, rm, lsl #3` is `lsl rd, rm, #3`).
 pub fn mov(f: Flags, it: bool, rd: Reg, b: Op2) -> Option<Ins> {
+    not_pc(rd);
+    match b {
+        Op2::Reg(rm, sh) if sh.is_none() && f != Flags::Set => not_pc(rm),
+        Op2::Reg(rm, _) => {
+            gp(rd);
+            gp(rm)
+        }
+        Op2::Imm(_) => gp(rd),
+    }
     match b {
         Op2::Imm(v) => {
             if rd.low() && v <= 255 && narrow_ok(f, it) {
@@ -381,6 +425,10 @@ pub fn mov(f: Flags, it: bool, rd: Reg, b: Op2) -> Option<Ins> {
 
 /// `mvn{s} rd, op2`.
 pub fn mvn(f: Flags, it: bool, rd: Reg, b: Op2) -> Option<Ins> {
+    gp(rd);
+    if let Op2::Reg(rm, _) = b {
+        gp(rm);
+    }
     match b {
         Op2::Imm(v) => {
             if let Some(imm) = t2_imm(v) {
@@ -403,6 +451,11 @@ pub fn mvn(f: Flags, it: bool, rd: Reg, b: Op2) -> Option<Ins> {
 /// `cmp`/`cmn`/`tst`/`teq rn, op2`. These always set the flags, in an IT
 /// block too.
 pub fn test(op: Test, rn: Reg, b: Op2) -> Option<Ins> {
+    not_pc(rn);
+    debug_assert!(op == Test::Cmp || rn != Reg::SP, "sp in {:?}", op);
+    if let Op2::Reg(rm, _) = b {
+        gp(rm);
+    }
     let (dpop, n16) = match op {
         Test::Tst => (0, Some(0x4200)),
         Test::Teq => (4, None),
@@ -451,16 +504,25 @@ pub fn test(op: Test, rn: Reg, b: Op2) -> Option<Ins> {
 
 /// `movw rd, #v` (v <= 0xffff).
 pub fn movw(rd: Reg, v: u32) -> Ins {
+    for r in [rd] {
+        gp(r);
+    }
     Ins::W(0xF240_0000 | rd.n() << 8 | imm16field(v))
 }
 
 /// `movt rd, #v` (v <= 0xffff).
 pub fn movt(rd: Reg, v: u32) -> Ins {
+    for r in [rd] {
+        gp(r);
+    }
     Ins::W(0xF2C0_0000 | rd.n() << 8 | imm16field(v))
 }
 
 /// `lsl`/`lsr`/`asr`/`ror{s} rd, rm, #n`. `lsl #0` is a move.
 pub fn shift(kind: ShiftKind, f: Flags, it: bool, rd: Reg, rm: Reg, n: u8) -> Option<Ins> {
+    for r in [rd, rm] {
+        gp(r);
+    }
     let sh = Shift { kind, amt: n };
     if !shift_valid(sh) {
         return None;
@@ -477,6 +539,9 @@ pub fn shift(kind: ShiftKind, f: Flags, it: bool, rd: Reg, rm: Reg, n: u8) -> Op
 
 /// `lsl`/`lsr`/`asr`/`ror{s} rd, rn, rm` (shift by register).
 pub fn shift_reg(kind: ShiftKind, f: Flags, it: bool, rd: Reg, rn: Reg, rm: Reg) -> Ins {
+    for r in [rd, rn, rm] {
+        gp(r);
+    }
     if rd == rn && rd.low() && rm.low() && narrow_ok(f, it) {
         let op = match kind {
             ShiftKind::Lsl => 2,
@@ -495,6 +560,9 @@ pub fn shift_reg(kind: ShiftKind, f: Flags, it: bool, rd: Reg, rn: Reg, rm: Reg)
 /// `mul{s} rd, rn, rm`. There is no 32-bit `muls`: `Set` needs the 16-bit
 /// form (low registers, rd one of the sources, outside an IT block).
 pub fn mul(f: Flags, it: bool, rd: Reg, rn: Reg, rm: Reg) -> Option<Ins> {
+    for r in [rd, rn, rm] {
+        gp(r);
+    }
     if rd.low() && rn.low() && rm.low() && narrow_ok(f, it) {
         if rd == rm {
             return Some(Ins::N((0x4340 | rn.n() << 3 | rd.n()) as u16));
@@ -511,11 +579,17 @@ pub fn mul(f: Flags, it: bool, rd: Reg, rn: Reg, rm: Reg) -> Option<Ins> {
 
 /// `mla rd, rn, rm, ra`: rd = ra + rn * rm.
 pub fn mla(rd: Reg, rn: Reg, rm: Reg, ra: Reg) -> Ins {
+    for r in [rd, rn, rm, ra] {
+        gp(r);
+    }
     Ins::W(0xFB00_0000 | rn.n() << 16 | ra.n() << 12 | rd.n() << 8 | rm.n())
 }
 
 /// `mls rd, rn, rm, ra`: rd = ra - rn * rm.
 pub fn mls(rd: Reg, rn: Reg, rm: Reg, ra: Reg) -> Ins {
+    for r in [rd, rn, rm, ra] {
+        gp(r);
+    }
     Ins::W(0xFB00_0010 | rn.n() << 16 | ra.n() << 12 | rd.n() << 8 | rm.n())
 }
 
@@ -530,6 +604,9 @@ pub enum Mull {
 
 /// `smull`/`umull`/`smlal`/`umlal rdlo, rdhi, rn, rm`.
 pub fn mull(op: Mull, lo: Reg, hi: Reg, rn: Reg, rm: Reg) -> Ins {
+    for r in [lo, hi, rn, rm] {
+        gp(r);
+    }
     let base = match op {
         Mull::Smull => 0xFB80_0000,
         Mull::Umull => 0xFBA0_0000,
@@ -541,6 +618,9 @@ pub fn mull(op: Mull, lo: Reg, hi: Reg, rn: Reg, rm: Reg) -> Ins {
 
 /// `sdiv`/`udiv rd, rn, rm` (x / 0 is 0 on v7-M unless DIV_0_TRP is set).
 pub fn div(signed: bool, rd: Reg, rn: Reg, rm: Reg) -> Ins {
+    for r in [rd, rn, rm] {
+        gp(r);
+    }
     let base = if signed { 0xFB90_F0F0 } else { 0xFBB0_F0F0 };
     Ins::W(base | rn.n() << 16 | rd.n() << 8 | rm.n())
 }
@@ -550,6 +630,14 @@ pub fn div(signed: bool, rd: Reg, rn: Reg, rm: Reg) -> Ins {
 
 /// `ldr{b,h,sb,sh}` (`load`) or `str{b,h}` of `rt` at `a`.
 pub fn ldst(load: bool, m: Mem, rt: Reg, a: Addr) -> Option<Ins> {
+    gp(rt);
+    match a {
+        Addr::Idx(rn, rm, _) => {
+            not_pc(rn);
+            gp(rm)
+        }
+        Addr::Off(rn, _) | Addr::Pre(rn, _) | Addr::Post(rn, _) => not_pc(rn),
+    }
     let m = if !load && m.signed() {
         if m == Mem::Sb {
             Mem::B
@@ -631,6 +719,11 @@ pub fn ldst(load: bool, m: Mem, rt: Reg, a: Addr) -> Option<Ins> {
 /// `ldrd`/`strd rt, rt2, a`: offsets are multiples of 4 in -1020..=1020;
 /// there is no register-offset form.
 pub fn ldst_d(load: bool, rt: Reg, rt2: Reg, a: Addr) -> Option<Ins> {
+    gp(rt);
+    gp(rt2);
+    if let Addr::Off(rn, _) | Addr::Pre(rn, _) | Addr::Post(rn, _) = a {
+        not_pc(rn);
+    }
     let (rn, off, p, w) = match a {
         Addr::Off(rn, off) => (rn, off, 1, 0),
         Addr::Pre(rn, off) => (rn, off, 1, 1),
@@ -658,6 +751,8 @@ pub fn ldst_d(load: bool, rt: Reg, rt2: Reg, a: Addr) -> Option<Ins> {
 /// based at `rn`, with writeback (`wb`). A one-register list becomes the
 /// equivalent `ldr`/`str`, as an assembler does.
 pub fn ldstm(load: bool, db: bool, rn: Reg, list: u16, wb: bool) -> Option<Ins> {
+    not_pc(rn);
+    list_ok(load, list);
     if list == 0 {
         return None;
     }
@@ -701,6 +796,7 @@ pub fn ldstm(load: bool, db: bool, rn: Reg, list: u16, wb: bool) -> Option<Ins> 
 
 /// `push {list}`.
 pub fn push(list: u16) -> Option<Ins> {
+    list_ok(false, list);
     if list == 0 {
         return None;
     }
@@ -715,6 +811,7 @@ pub fn push(list: u16) -> Option<Ins> {
 
 /// `pop {list}`.
 pub fn pop(list: u16) -> Option<Ins> {
+    list_ok(true, list);
     if list == 0 {
         return None;
     }
@@ -798,6 +895,7 @@ pub fn cbz_ok(off: i32) -> bool {
 
 /// `cbz` (`nz` false) or `cbnz rn, off` (rn low, [`cbz_ok`]).
 pub fn cbz(nz: bool, rn: Reg, off: i32) -> Ins {
+    debug_assert!(rn.low(), "cbz of a high register");
     let o = off as u32;
     Ins::N((0xB100 | (nz as u32) << 11 | (o >> 6 & 1) << 9 | (o >> 1 & 0x1f) << 3 | rn.n()) as u16)
 }
@@ -807,11 +905,14 @@ pub fn bx(rm: Reg) -> Ins {
 }
 
 pub fn blx(rm: Reg) -> Ins {
+    not_pc(rm);
     Ins::N((0x4780 | rm.n() << 3) as u16)
 }
 
 /// `tbb [rn, rm]` or `tbh [rn, rm, lsl #1]` (`half`).
 pub fn tb(half: bool, rn: Reg, rm: Reg) -> Ins {
+    debug_assert!(rn != Reg::SP, "tbb/tbh based on sp");
+    gp(rm);
     Ins::W(0xE8D0_F000 | rn.n() << 16 | (half as u32) << 4 | rm.n())
 }
 
@@ -831,6 +932,9 @@ pub fn it(first: Cond, then: &[bool]) -> Ins {
 
 /// `sxth`/`sxtb`/`uxth`/`uxtb rd, rm, ror #rot` (rot 0, 8, 16, 24).
 pub fn ext(op: Ext, rd: Reg, rm: Reg, rot: u8) -> Option<Ins> {
+    for r in [rd, rm] {
+        gp(r);
+    }
     if rot % 8 != 0 || rot > 24 {
         return None;
     }
@@ -847,6 +951,9 @@ pub fn ext(op: Ext, rd: Reg, rm: Reg, rot: u8) -> Option<Ins> {
 }
 
 pub fn clz(rd: Reg, rm: Reg) -> Ins {
+    for r in [rd, rm] {
+        gp(r);
+    }
     Ins::W(0xFAB0_F080 | rm.n() << 16 | rd.n() << 8 | rm.n())
 }
 
