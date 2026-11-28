@@ -119,7 +119,29 @@ pub struct Tables {
     pub targets: Vec<(u32, ExprId)>,
 }
 
+/// The most a reused buffer keeps between bodies (the rest is freed).
+pub const SCRATCH_MAX: usize = 64 * 1024;
+
 impl Tables {
+    /// Drops the buffers grown big (one big body's), keeping small ones.
+    pub fn trim(&mut self) {
+        fn t<T>(v: &mut Vec<T>) {
+            if v.capacity() * core::mem::size_of::<T>() > SCRATCH_MAX {
+                *v = Vec::new();
+            }
+        }
+        t(&mut self.ty);
+        t(&mut self.res);
+        t(&mut self.adj);
+        t(&mut self.pat_ty);
+        t(&mut self.pat_derefs);
+        t(&mut self.pat_res);
+        t(&mut self.vars);
+        t(&mut self.fmts);
+        t(&mut self.params);
+        t(&mut self.targets);
+    }
+
     pub fn clear(&mut self) {
         self.ty.clear();
         self.res.clear();
@@ -215,18 +237,23 @@ impl Sema {
             return;
         }
         self.probe(crate::sema::Phase::BodyParsed(f));
-        let mut tables = Tables::default();
+        // the tables and inference variables of the last body, reused
+        let mut tables = core::mem::take(&mut self.tables_scratch);
         let errors0 = self.errors;
         {
             let mut ck = Ck::new(self, ast, &mut tables, f);
             ck.check_body(f, e);
+            let mut inf = core::mem::take(&mut ck.inf);
+            inf.trim();
+            ck.s.infer_scratch = inf;
         }
         self.probe(crate::sema::Phase::BodyChecked(f));
-        if self.errors != errors0 {
-            return;
+        if self.errors == errors0 {
+            let body = crate::ir::build::build_fn(self, ast, &tables, f, e);
+            self.push_body(body);
         }
-        let body = crate::ir::build::build_fn(self, ast, &tables, f, e);
-        self.push_body(body);
+        tables.trim();
+        self.tables_scratch = tables;
     }
 
     pub fn push_body(&mut self, body: crate::ir::Body) {
@@ -259,11 +286,13 @@ impl<'a> Ck<'a> {
         let sym_name = s.tcx.func(f).symbol.clone();
         let prefix = cat(&[sym_name.strip_prefix("rs.").unwrap_or(&sym_name), "."]);
         let errors0 = s.errors;
+        let mut inf = core::mem::take(&mut s.infer_scratch);
+        inf.clear();
         Ck {
             s,
             ast,
             t,
-            inf: Infer::default(),
+            inf,
             file,
             ret,
             self_ty,

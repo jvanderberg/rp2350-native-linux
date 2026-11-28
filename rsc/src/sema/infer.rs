@@ -45,6 +45,13 @@ impl Infer {
         self.vars.clear();
     }
 
+    /// Drops a buffer grown big (one big body's), keeping small ones.
+    pub fn trim(&mut self) {
+        if self.vars.capacity() * core::mem::size_of::<Var>() > super::typeck::SCRATCH_MAX {
+            self.vars = alloc::vec::Vec::new();
+        }
+    }
+
     pub fn new_var(&mut self, kind: VarKind) -> TyId {
         self.vars.push(Var { kind, val: None });
         TyId(VAR_BIT | (self.vars.len() as u32 - 1))
