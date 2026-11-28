@@ -65,3 +65,13 @@ Accept/reject cases from plan 5.2, each with
 checked against `rustc --emit=metadata`. Two of them (`vec_index_then_push`
 and `two_phase_push_len`, the plan's textbook cases) use `Vec` and are M5;
 `two_phase_method_ok` is the same two-phase case with a user method, for M3.
+
+On top of the textbook cases, `ok_*` programs are accepted ones (NLL
+patterns that must not be false rejects: borrows ending before a
+reassignment, borrows in loop bodies, early returns of borrows, match arms
+borrowing different fields, `if let` on `&mut` Options, two-phase method
+calls, reborrows through fields, slices) and `err_*` programs each give one
+of rustc's borrowck codes. Their `//@ expect:` lines come from the oracle.
+`stress_1k.rs` is a generated 1,000-line, function-heavy accepted program
+for borrowck's time and memory (`cargo test --release --lib
+borrowck::tests::measure_files -- --ignored --nocapture`).
