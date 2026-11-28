@@ -21,7 +21,8 @@
 //! }
 //! ```
 //!
-//! Places: `_1`, `(*_1)`, `_1.0`, `(_1 as 1)`, `_1[_2]`. Each statement's
+//! Places: `_1`, `(*_1)`, `_1.0`, `(_1 as 1)`, `_1[_2]`, and constant
+//! indexes `_1[0 of 2]` (from the start) and `_1[-1 of 2]` (from the end). Each statement's
 //! span is its line number, so tests can check where errors land.
 
 use alloc::string::String;
@@ -57,7 +58,7 @@ fn lex(src: &str) -> Lexed {
     let mut i = 0;
     let mut line = 1u32;
     let mut toks = Vec::new();
-    const PUNCT: &[&str] = &["->", "..", "::", "{", "}", "(", ")", "[", "]", "<", ">", ",", ";", ":", ".", "*", "&", "=", "!"];
+    const PUNCT: &[&str] = &["->", "-", "..", "::", "{", "}", "(", ")", "[", "]", "<", ">", ",", ";", ":", ".", "*", "&", "=", "!"];
     'outer: while i < b.len() {
         let c = b[i];
         if c == b'\n' {
@@ -371,6 +372,16 @@ impl Parser {
                 let n = self.num() as u32;
                 p.proj.push(Proj::Field(n));
             } else if self.eat("[") {
+                // `[_2]`, or a constant index `[0 of 2]` / `[-1 of 2]`.
+                let from_end = self.eat("-");
+                if let Tok::Num(_) = self.peek() {
+                    let offset = self.num() as u32;
+                    self.expect("of");
+                    let min_length = self.num() as u32;
+                    self.expect("]");
+                    p.proj.push(Proj::ConstIndex { offset, min_length, from_end });
+                    continue;
+                }
                 let i = self.local_tok();
                 self.expect("]");
                 p.proj.push(Proj::Index(i));
