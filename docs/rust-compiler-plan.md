@@ -431,7 +431,17 @@ alike, so host times predict little:
 | "z", heap caching freed mappings | 841 ms | 400 ms | | |
 
 "s" is 10–25% faster on the board (1.9× on the host) for 21% more text;
-"z" stays, since memory is the scarcer resource. The allocator's
+"z" stays, since memory is the scarcer resource.
+
+Later on stress_1k (2026-11-28, plan branch 71a28f0): codegen through the
+LIR register allocator, the default now, takes 805 ms for 16.9 KB of text.
+The deleted scan allocator took 710 ms for 22.7 KB, although the LIR runs
+29% fewer instructions on the host. A cache simulation with a 16 KiB, 2-way
+cache shows why: the LIR's per-body path (select, allocate, emit, about 40
+KB of code) refetches from flash for every body, while it wins on
+instructions and data misses. The heap peak is 1092 KiB (sema 733 KiB,
+codegen 798 KiB on the host). A full build of stress_1k takes about 2.6 s.
+ The allocator's
 mmap/munmap traffic costs only about 5%. The time is instruction count
 and the 16 KiB XIP cache, so the levers are less work per line and
 smaller hot code.
