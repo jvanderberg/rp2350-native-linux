@@ -11,7 +11,7 @@ use super::*;
 use crate::syntax::Edition;
 
 fn opts() -> Options {
-    Options { edition: Edition::E2021, overflow_checks: true }
+    Options { edition: Edition::E2021, overflow_checks: true, probe: None }
 }
 
 pub fn run(src: &str) -> (Option<Crate>, Vec<Diag>) {
@@ -301,4 +301,39 @@ fn main() {
     }
     assert_eq!(codes("struct N; #[derive(PartialEq)] struct S { n: N } fn main() { let a = S { n: N }; let b = a == S { n: N }; }"), ["E0369"]);
     assert_eq!(codes("fn main() { let a = (1, 2); let b = a < (1, 3); }"), ["-"]);
+}
+
+/// Slice and array patterns: exhaustiveness by length, borrowck accepts.
+#[test]
+fn slice_patterns() {
+    let src = "fn describe(s: &[i32]) -> i32 {
+    match s { [] => 0, [x] => *x, [first, .., last] if first == last => 100, [first, rest @ .., last] => first * 10 + last + rest.len() as i32 }
+}
+fn classify(v: &[bool]) -> u8 {
+    match v { [true, ..] => 1, [.., true] => 2, [false, false] => 3, [_, _, _, ..] => 4, [_] | [] | [_, _] => 5 }
+}
+fn main() {
+    let v = [1, 2, 3];
+    let [a, b, c] = v;
+    let [[x, _], [_, y]] = [[1, 2], [3, 4]];
+    let s: &mut [i32] = &mut [1, 2, 3];
+    if let [_, mid @ ..] = s { mid[0] = 7; }
+    if let [.., last] = s { *last = 1; }
+    let _ = (describe(&v), classify(&[true]), a + b + c + x + y);
+}
+";
+    let (c, d) = run(src);
+    let c = c.unwrap_or_else(|| panic!("errors:\n{}", show(&d)));
+    for b in c.bodies.iter() {
+        let ds = crate::borrowck::check_body(&c.tcx, b);
+        let errs: Vec<Diag> = ds.into_iter().filter(|d| d.level == crate::diag::Level::Error).collect();
+        assert!(errs.is_empty(), "{}:\n{}{}", c.tcx.func(b.func).symbol, show(&errs), crate::ir::print::print_body(&c.tcx, &c.sy, b));
+    }
+    assert_eq!(codes("fn f(s: &[i32]) -> i32 { match s { [] => 0, [x, ..] if *x > 0 => 1, [_] => 2 } } fn main() {}"), ["E0004"]);
+    assert_eq!(codes("fn f(s: &[i32]) { let [a, ..] = s; } fn main() {}"), ["E0005"]);
+    assert_eq!(codes("fn main() { let [a, b] = [1, 2, 3]; }"), ["E0527"]);
+    assert_eq!(codes("fn main() { let [a, b, c, ..] = [1, 2]; }"), ["E0528"]);
+    assert_eq!(codes("fn main() { let [a, b] = 5; }"), ["E0529"]);
+    let (_, d) = run("fn f(s: &[u8]) -> u8 { match s { [] => 0, [_] => 1 } } fn main() {}");
+    assert!(d.len() == 1 && d[0].msg.contains("`[_, _, ..]`"), "{}", show(&d));
 }
