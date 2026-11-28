@@ -1981,12 +1981,17 @@ fn big_body_is_checked_and_budgeted() {
 struct Counting;
 
 std::thread_local! {
+    pub static NALLOC: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// Check fast paths against their slow references (`scopes`); off
+    /// only for timing.
+    pub static CROSSCHECK: core::cell::Cell<bool> = const { core::cell::Cell::new(true) };
     static CUR: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     static PEAK: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 unsafe impl core::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: core::alloc::Layout) -> *mut u8 {
+        let _ = NALLOC.try_with(|n| n.set(n.get() + 1));
         let _ = CUR.try_with(|c| {
             c.set(c.get() + l.size());
             let _ = PEAK.try_with(|p| p.set(p.get().max(c.get())));
@@ -2457,6 +2462,12 @@ fn main() -> () {
 }
 
 /// Per-body time and heap of borrowck on real programs through sema:
+struct Bk2 {
+    tcx: crate::ty::Tcx,
+    sy: crate::syntax::intern::Interner,
+    bodies: Vec<crate::ir::Body>,
+}
+
 struct Bk {
     tcx: crate::ty::Tcx,
     bodies: Vec<crate::ir::Body>,
@@ -2466,6 +2477,7 @@ struct Bk {
 #[test]
 #[ignore]
 fn measure_files() {
+    CROSSCHECK.with(|c| c.set(false));
     for f in ["tests/run-pass/big_tokenizer.rs", "tests/run-pass/big_sort.rs", "tests/borrowck/stress_1k.rs"] {
         let src = std::fs::read(f).unwrap();
         let mut diags = Vec::new();
@@ -2503,3 +2515,151 @@ fn measure_files() {
     }
 }
 
+
+/// Borrowck of a whole file through sema, phase by phase, with allocation
+/// counts: cargo test --release --lib borrowck::tests::profile_file -- --ignored --nocapture
+#[test]
+#[ignore]
+fn profile_file() {
+    let f = std::env::var("BC_FILE").unwrap_or_else(|_| String::from("tests/borrowck/stress_1k.rs"));
+    let src = std::fs::read(&f).unwrap();
+    let mut diags = Vec::new();
+    let opts = crate::sema::Options { edition: crate::syntax::Edition::E2021, overflow_checks: true, probe: None };
+    let mut sink = crate::sema::Collect::default();
+    let k = crate::sema::analyze(&f, src, opts, &mut diags, &mut sink).unwrap();
+    let k = Bk2 { tcx: k.tcx, sy: k.sy, bodies: sink.0 };
+    let cfg = Config::default();
+    let reps: u32 = std::env::var("BC_REPS").ok().and_then(|r| r.parse().ok()).unwrap_or(20);
+    CROSSCHECK.with(|c| c.set(false));
+    let mut tm = [0f64; 4];
+    let mut na = [0usize; 4];
+    let allocs = || NALLOC.with(|n| n.get());
+    for _ in 0..reps {
+        for b in &k.bodies {
+            let (t, a) = (std::time::Instant::now(), allocs());
+            let mut rep = Report::new(b.file);
+            let cx = regions::renumber(&k.tcx, b, true, &mut rep);
+            tm[0] += t.elapsed().as_secs_f64();
+            na[0] += allocs() - a;
+            let (t, a) = (std::time::Instant::now(), allocs());
+            moves::check(&cx, &mut rep, &cfg);
+            tm[1] += t.elapsed().as_secs_f64();
+            na[1] += allocs() - a;
+            let (t, a) = (std::time::Instant::now(), allocs());
+            loans::check(cx, &mut rep, &cfg);
+            tm[2] += t.elapsed().as_secs_f64();
+            na[2] += allocs() - a;
+        }
+    }
+    if std::env::var("BC_STATS").is_ok() {
+        let mut t = [0u64; 6];
+        for b in &k.bodies {
+            let st = check(&k.tcx, b, &cfg).stats;
+            std::println!("  blocks {} points {} locals {} paths {} loans {} regions {} cons {}", st.blocks, st.points, st.locals, st.move_paths, st.loans, st.regions, st.constraints);
+            for (x, v) in t.iter_mut().zip([st.blocks, st.points, st.locals, st.move_paths, st.loans, st.constraints]) {
+                *x += v as u64;
+            }
+        }
+        std::println!("total blocks {} points {} locals {} paths {} loans {} cons {}", t[0], t[1], t[2], t[3], t[4], t[5]);
+    }
+    let us = |x: f64| x * 1e6 / reps as f64;
+    let r = reps as usize;
+    loans::PHASE_US.with(|p| {
+        let p = p.borrow();
+        std::println!(
+            "loans: constraints {:.0} solve {:.0} scopes {:.0} activations {:.0} flow {:.0} checks {:.0}; moves: paths+flow {:.0} checks {:.0} (us)",
+            p[0] / reps as f64, p[1] / reps as f64, p[2] / reps as f64, p[3] / reps as f64, p[4] / reps as f64, p[5] / reps as f64,
+            p[6] / reps as f64, p[7] / reps as f64
+        );
+        std::println!(
+            "solve: setup {:.0} loan-reach {:.0} univ {:.0} events {:.0} live-walk {:.0} acts {:.0}",
+            p[12] / reps as f64, p[13] / reps as f64, p[8] / reps as f64, p[9] / reps as f64, p[10] / reps as f64, p[11] / reps as f64
+        );
+        std::println!("loan blocks visited {}", p[14] / reps as f64);
+        let a = loans::PHASE_ALLOCS.with(|a| *a.borrow());
+        std::println!("allocs by lap: {:?}", a[..14].iter().map(|x| x / r).collect::<Vec<_>>())
+    });
+    std::println!(
+        "{}: {} bodies; renumber {:.0} us / {} allocs, moves {:.0} us / {}, loans {:.0} us / {}; total {:.0} us / {} allocs",
+        f, k.bodies.len(), us(tm[0]), na[0] / r, us(tm[1]), na[1] / r, us(tm[2]), na[2] / r,
+        us(tm[0] + tm[1] + tm[2]), (na[0] + na[1] + na[2]) / r
+    );
+}
+
+/// Liveness by events and walks (what loan values use) is the same as
+/// the dataflow, at every point of every body of the real corpus; and
+/// the other fast paths match their references there (CROSSCHECK).
+#[test]
+fn walk_liveness_matches_dataflow() {
+    use super::bitset::BitSet;
+    use super::liveness::{events, walk, Liveness};
+    let mut bodies = 0;
+    for dir in ["tests/borrowck", "tests/run-pass"] {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        names.sort();
+        for f in names {
+            if f.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let src = std::fs::read(&f).unwrap();
+            let mut diags = Vec::new();
+            let opts = crate::sema::Options { edition: crate::syntax::Edition::E2021, overflow_checks: true, probe: None };
+            let mut sink = crate::sema::Collect::default();
+            let Some(k) = crate::sema::analyze(f.to_str().unwrap(), src, opts, &mut diags, &mut sink) else {
+                continue;
+            };
+            let k = Bk2 { tcx: k.tcx, sy: k.sy, bodies: sink.0 };
+            for b in &k.bodies {
+                bodies += 1;
+                let cfg = dataflow::Cfg::new(b);
+                let n = b.locals.len();
+                let lv = Liveness { n };
+                let res = dataflow::iterate(&lv, b, &cfg);
+                let map: Vec<u32> = (0..n as u32).collect();
+                let ev = events(b, &cfg, &map, n);
+                let pts = cfg.points();
+                let (mut dead, mut busy, mut stack) = (BitSet::new(pts), BitSet::new(b.blocks.len()), Vec::new());
+                let mut live = Vec::new();
+                for l in 0..n {
+                    let mut s = BitSet::new(pts);
+                    walk(b, &cfg, ev.of(l), &mut s, &mut dead, &mut busy, &mut stack);
+                    assert!(dead.is_empty() && busy.is_empty());
+                    live.push(s);
+                }
+                check(&k.tcx, b, &Config::default());
+                let mut st = BitSet::new(n);
+                for bb in 0..b.blocks.len() {
+                    dataflow::visit_backward(&lv, b, &res, bb, &mut st, |idx, s| {
+                        let p = cfg.point(bb, idx);
+                        for l in 0..n {
+                            assert_eq!(s.contains(l), live[l].contains(p), "{}: local {l} at bb{bb}[{idx}]", f.display());
+                        }
+                    });
+                }
+            }
+        }
+    }
+    assert!(bodies > 100, "{bodies}");
+}
+
+/// The IR and borrowck diagnostics of the bodies of BC_FILE that get any:
+/// BC_FILE=x.rs cargo test --release --lib borrowck::tests::dump_ir -- --ignored --nocapture
+#[test]
+#[ignore]
+fn dump_ir() {
+    let f = std::env::var("BC_FILE").unwrap();
+    let src = std::fs::read(&f).unwrap();
+    let mut diags = Vec::new();
+    let opts = crate::sema::Options { edition: crate::syntax::Edition::E2021, overflow_checks: true, probe: None };
+    let mut sink = crate::sema::Collect::default();
+    let k = crate::sema::analyze(&f, src, opts, &mut diags, &mut sink).unwrap();
+    let k = Bk2 { tcx: k.tcx, sy: k.sy, bodies: sink.0 };
+    for b in &k.bodies {
+        if !check_body(&k.tcx, b).is_empty() {
+            std::println!("{}", crate::ir::print::print_body(&k.tcx, &k.sy, b));
+            for d in check_body(&k.tcx, b) {
+                std::println!("{:?} {:?} {}", d.code, d.span, d.msg);
+            }
+        }
+    }
+}
