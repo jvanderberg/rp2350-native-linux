@@ -758,6 +758,18 @@ impl Parser {
             self.expect(")");
             return StmtKind::FakeRead(p);
         }
+        if self.eat("Ascribe") {
+            // `Ascribe(_1, 0, 2, none)`: per region slot, 'static, a
+            // signature lifetime, or none.
+            self.expect("(");
+            let l = self.local_tok();
+            let mut slots = Vec::new();
+            while self.eat(",") {
+                slots.push(if self.eat("none") { u32::MAX } else { self.num() as u32 });
+            }
+            self.expect(")");
+            return StmtKind::Ascribe(l, slots);
+        }
         if self.eat("nop") {
             return StmtKind::Nop;
         }

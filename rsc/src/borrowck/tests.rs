@@ -2012,6 +2012,89 @@ fn main() -> () {
     case_p(&src.replace("USE", "_4 = use_s(move _1[0 of 3], move _1[1 to 3]) -> bb2; // ERR E0382"));
 }
 
+// ---- user type annotations (Ascribe) ----
+
+#[test]
+fn let_annotations() {
+    case_p(
+        "
+fn stat() -> () {
+    user _1: i32;
+    user _2: &i32;
+    temp _3: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 5;
+        _2 = &_1;                         // ERR E0597
+        Ascribe(_2, 0);
+        _3 = use_ref(copy _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}
+fn named<'a>(&'a i32) -> () {
+    user _2: i32;
+    user _3: &i32;
+    bb0: {
+        StorageLive(_2);
+        _2 = const 1;
+        _3 = &_2;                         // ERR E0597
+        Ascribe(_3, 1);
+        _0 = const ();
+        StorageDead(_2);
+        return;
+    }
+}
+fn same<'a>(&'a i32) -> &'a i32 {
+    user _2: &i32;
+    bb0: {
+        _2 = copy _1;
+        Ascribe(_2, 1);
+        _0 = copy _2;
+        return;
+    }
+}
+fn promoted() -> () {
+    user _1: &i32;
+    temp _2: i32;
+    temp _3: ();
+    bb0: {
+        StorageLive(_2);
+        _2 = const 5;
+        _1 = &_2;
+        Ascribe(_1, 0);
+        StorageDead(_2);
+        _3 = use_ref(copy _1) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn unnamed_or_misfit() -> () {
+    user _1: i32;
+    user _2: &i32;
+    temp _3: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 5;
+        _2 = &_1;
+        Ascribe(_2, none);
+        Ascribe(_2, 0, 0);
+        _3 = use_ref(copy _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
 // ---- match guards: fake borrows (E0510) ----
 
 /// match x { Some(_) if GUARD => {}, _ => {} }; AFTER

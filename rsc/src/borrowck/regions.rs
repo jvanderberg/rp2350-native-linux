@@ -361,6 +361,35 @@ impl<'a> Gen<'_, 'a> {
         }
     }
 
+    /// A user type annotation (`let r: &'static i32`): each slot it names
+    /// is equal to the named region (rustc relates a local's user type
+    /// invariantly): 'static, or the body's own signature lifetime n,
+    /// which is universal region n. Unnamed slots, and a slot list that
+    /// doesn't fit the local's type, add nothing (permissive).
+    fn ascribe(&mut self, l: Local, slots: &[u32]) {
+        let r = self.cx.local_rty[l.0 as usize];
+        if slots.len() != places::nregions(self.cx.tcx, r.ty) as usize {
+            self.rep.unchecked(UNCHECKED_TYPE, self.cx.body.span, "unchecked: a type annotation borrowck can't follow");
+            return;
+        }
+        for (i, &u) in slots.iter().enumerate() {
+            let target = match u {
+                0 => STATIC,
+                u32::MAX => continue,
+                u if self.cx.own_sig && u < self.cx.univ => u,
+                _ => continue,
+            };
+            let ri = r.region(&self.cx.pool, i as u32);
+            if ri == NONE || ri == target {
+                continue;
+            }
+            self.out.cons.push((ri, target));
+            if target != STATIC {
+                self.out.cons.push((target, ri));
+            }
+        }
+    }
+
     fn call(&mut self, func: &Callee, args: &[Operand], dest: &Place) {
         let tcx = self.cx.tcx;
         let Callee::Fn(f) = func else {
@@ -429,8 +458,10 @@ pub fn constraints<'a>(cx: &mut Cx<'a>, rep: &mut Report) -> Constraints<'a> {
     for (bb, b) in body.blocks.iter().enumerate() {
         for (idx, s) in b.stmts.iter().enumerate() {
             let point = g.cx.cfg.point(bb, idx) as u32;
-            if let StmtKind::Assign(p, rv) = &s.kind {
-                g.assign(point, p, rv);
+            match &s.kind {
+                StmtKind::Assign(p, rv) => g.assign(point, p, rv),
+                StmtKind::Ascribe(l, slots) => g.ascribe(*l, slots),
+                _ => {}
             }
             col.point(body, &lrow, bb, idx, point);
         }
