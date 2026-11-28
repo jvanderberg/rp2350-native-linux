@@ -23,6 +23,7 @@ use super::liveness;
 use super::places::{self, relate, Rty, Src, Variance, NONE, STATIC};
 use super::{Config, Cx, Report, UNCHECKED_SIG, UNCHECKED_TYPE};
 use crate::ir::{AggKind, Body, BorrowKind, Callee, Local, Operand, Place, Proj, Rvalue, StmtKind, TermKind};
+use crate::syntax::ast::Sp;
 use crate::ty::{Tcx, TyKind};
 
 fn slots_of(tcx: &Tcx, sig_tys: &[crate::ty::TyId]) -> u32 {
@@ -43,6 +44,7 @@ pub fn renumber<'a>(tcx: &'a Tcx, body: &'a Body, use_sigs: bool, rep: &mut Repo
         ret_univ: Vec::new(),
         nregions: 1,
         local_moves: BitSet::new(body.locals.len()),
+        adt_var: places::AdtVariance::compute(tcx),
     };
     for (i, l) in body.locals.iter().enumerate() {
         if !tcx.is_copy(l.ty) {
@@ -140,6 +142,8 @@ pub struct Constraints<'b> {
     pub nrows: usize,
     /// The def/use events of the locals with regions, by row.
     pub ev: liveness::Events,
+    /// Regions a call argument requires to be 'static.
+    pub to_static: Vec<u32>,
 }
 
 struct Gen<'x, 'a> {
@@ -245,7 +249,7 @@ impl<'a> Gen<'_, 'a> {
             return;
         };
         let cons = &mut self.out.cons;
-        relate(self.cx.tcx, &self.cx.pool, a, b, v, &mut |x, y| cons.push((x, y)));
+        relate(self.cx.tcx, &self.cx.pool, &self.cx.adt_var, a, b, v, &mut |x, y| cons.push((x, y)));
     }
     fn pty(&mut self, p: &Place) -> Option<Rty> {
         let r = self.cx.place_ty(p).map(|pt| pt.r);
@@ -275,7 +279,7 @@ impl<'a> Gen<'_, 'a> {
                     self.out.cons.push((region, dr));
                 }
                 let inner = Rty { ty: *x, src: d.src, off: d.off + 1 };
-                let v = if k == BorrowKind::Shared { Variance::Co } else { Variance::Inv };
+                let v = if matches!(k, BorrowKind::Shared | BorrowKind::Fake) { Variance::Co } else { Variance::Inv };
                 self.rel(qt, Some(inner), v);
             }
         }
@@ -358,10 +362,47 @@ impl<'a> Gen<'_, 'a> {
         }
     }
 
+    /// A user type annotation (`let r: &'static i32`): each slot it names
+    /// is equal to the named region (rustc relates a local's user type
+    /// invariantly): 'static, or the body's own signature lifetime n,
+    /// which is universal region n. Unnamed slots, and a slot list that
+    /// doesn't fit the local's type, add nothing (permissive).
+    fn ascribe(&mut self, l: Local, slots: &[u32]) {
+        let r = self.cx.local_rty[l.0 as usize];
+        if slots.len() != places::nregions(self.cx.tcx, r.ty) as usize {
+            self.rep.unchecked(UNCHECKED_TYPE, self.cx.body.span, "unchecked: a type annotation borrowck can't follow");
+            return;
+        }
+        for (i, &u) in slots.iter().enumerate() {
+            let target = match u {
+                0 => STATIC,
+                u32::MAX => continue,
+                u if self.cx.own_sig && u < self.cx.univ => u,
+                _ => continue,
+            };
+            let ri = r.region(&self.cx.pool, i as u32);
+            if ri == NONE || ri == target {
+                continue;
+            }
+            self.out.cons.push((ri, target));
+            if target != STATIC {
+                self.out.cons.push((target, ri));
+            }
+        }
+    }
+
     fn call(&mut self, func: &Callee, args: &[Operand], dest: &Place) {
         let tcx = self.cx.tcx;
         let Callee::Fn(f) = func else {
-            // Fn pointer types have no region slots: nothing is related.
+            // Fn pointer types have no region slots: nothing is related,
+            // which matters (and is noted) only if references go through.
+            let refs = args.iter().chain([&Operand::Move(dest.clone())]).any(|o| match o {
+                Operand::Copy(p) | Operand::Move(p) => self.cx.place_ty(p).is_some_and(|t| places::nregions(tcx, t.r.ty) > 0),
+                Operand::Const(_) => false,
+            });
+            if refs {
+                self.rep.unchecked(super::UNCHECKED_FNPTR, self.cx.body.span, "unchecked: a call through a fn pointer; its lifetimes are not related");
+            }
             return;
         };
         let Some(fd) = tcx.fns.get(f.0 as usize) else {
@@ -369,7 +410,8 @@ impl<'a> Gen<'_, 'a> {
         };
         let nparams = slots_of(tcx, &fd.params);
         let nslots = nparams + places::nregions(tcx, fd.ret);
-        if nslots == 0 {
+        let generic = fd.params.iter().chain([&fd.ret]).any(|&t| places::has_param(tcx, t));
+        if nslots == 0 && !generic {
             return;
         }
         let Some(sig) = self.cx.sig(*f).filter(|s| s.refs.len() == nslots as usize && s.refs.iter().all(|&l| l <= s.count))
@@ -377,23 +419,62 @@ impl<'a> Gen<'_, 'a> {
             self.rep.unchecked(UNCHECKED_SIG, self.cx.body.span, "unchecked: a call to a function whose signature lifetimes are unknown");
             return;
         };
+        // A generic callee: its signature for these argument types, which
+        // stand for its parameter types (and the destination's for its
+        // return type).
+        let (count, refs, ptys, rty);
+        let inst;
+        if generic {
+            let mut ctys = Vec::with_capacity(args.len() + 1);
+            for o in args.iter().chain([&Operand::Move(dest.clone())]) {
+                match o {
+                    Operand::Copy(p) | Operand::Move(p) => match self.cx.place_ty(p) {
+                        Some(t) => ctys.push(t.r.ty),
+                        None => return,
+                    },
+                    Operand::Const(c) => ctys.push(c.ty),
+                }
+            }
+            let mut gtys = fd.params.clone();
+            gtys.push(fd.ret);
+            let Some(s) = places::subst_sig(tcx, sig.count, &sig.refs, &gtys, &ctys) else {
+                self.rep.unchecked(UNCHECKED_SIG, self.cx.body.span, "unchecked: a generic call whose types borrowck can't line up");
+                return;
+            };
+            inst = s;
+            count = inst.0;
+            refs = &inst.1[..];
+            rty = ctys.pop().unwrap();
+            ptys = ctys;
+        } else {
+            (count, refs, ptys, rty) = (sig.count, &sig.refs[..], fd.params.clone(), fd.ret);
+        }
+        let nparams = slots_of(tcx, &ptys);
         // Instantiate the signature's lifetimes with fresh regions.
         let base = self.cx.nregions;
-        self.cx.nregions += sig.count;
+        self.cx.nregions += count;
         let start = self.cx.pool.len() as u32;
-        for &l in &sig.refs {
+        for &l in refs {
             self.cx.pool.push(if l == 0 { STATIC } else { base + l - 1 });
         }
         let mut off = 0;
-        for (i, &pty) in fd.params.iter().enumerate() {
+        for (i, &pty) in ptys.iter().enumerate() {
             let prm = Rty { ty: pty, src: Src::Pool(start), off };
             off += places::nregions(tcx, pty);
             if let Some(o) = args.get(i) {
                 let a = self.oty(o);
+                let n = self.out.cons.len();
                 self.rel(a, Some(prm), Variance::Co);
+                // An argument that must be 'static: data escaping (E0521).
+                for k in n..self.out.cons.len() {
+                    let (sup, sub) = self.out.cons[k];
+                    if sub == STATIC {
+                        self.out.to_static.push(sup);
+                    }
+                }
             }
         }
-        let ret = Rty { ty: fd.ret, src: Src::Pool(start), off: nparams };
+        let ret = Rty { ty: rty, src: Src::Pool(start), off: nparams };
         let d = self.pty(dest);
         self.rel(Some(ret), d, Variance::Co);
     }
@@ -412,14 +493,16 @@ pub fn constraints<'a>(cx: &mut Cx<'a>, rep: &mut Report) -> Constraints<'a> {
     }
     // The liveness events of those locals are collected in the same walk.
     let mut col = liveness::Collector::new(cx.cfg.points());
-    let out = Constraints { cons: Vec::new(), loans: Vec::new(), lrow: Vec::new(), nrows, ev: liveness::Events::default() };
+    let out = Constraints { cons: Vec::new(), loans: Vec::new(), lrow: Vec::new(), nrows, ev: liveness::Events::default(), to_static: Vec::new() };
     let mut g = Gen { cx, rep, out, promoted };
     let body = g.cx.body;
     for (bb, b) in body.blocks.iter().enumerate() {
         for (idx, s) in b.stmts.iter().enumerate() {
             let point = g.cx.cfg.point(bb, idx) as u32;
-            if let StmtKind::Assign(p, rv) = &s.kind {
-                g.assign(point, p, rv);
+            match &s.kind {
+                StmtKind::Assign(p, rv) => g.assign(point, p, rv),
+                StmtKind::Ascribe(l, slots) => g.ascribe(*l, slots),
+                _ => {}
             }
             col.point(body, &lrow, bb, idx, point);
         }
@@ -455,6 +538,9 @@ pub struct Values {
     pub issue: Vec<u32>,
     /// Activations of two-phase borrows, (point, loan), by point.
     pub acts: Vec<(u32, u32)>,
+    /// Universal regions that reach a region a call argument requires to
+    /// be 'static (their failing to outlive 'static is E0521).
+    pub escapes: BitSet,
 }
 
 impl Values {
@@ -579,11 +665,21 @@ pub fn solve(cx: &Cx, c: &Constraints, cfg: &Config, rep: &mut Report) -> Option
     }
     super::loans::lap(13, &mut t);
     let mut uv = BitMatrix::new(univ, univ);
+    let mut to_static = BitSet::new(nr);
+    for &r in &c.to_static {
+        if (r as usize) < nr {
+            to_static.insert(r as usize);
+        }
+    }
+    let mut escapes = BitSet::new(univ);
     for u in 0..univ {
         let mark = (nl + 1 + u) as u32;
         g.reach(u as u32, &mut stamp, mark, &mut stack, |r| {
             if (r as usize) < univ {
                 uv.insert(u, r as usize);
+            }
+            if to_static.contains(r as usize) {
+                escapes.insert(u);
             }
         });
     }
@@ -628,7 +724,81 @@ pub fn solve(cx: &Cx, c: &Constraints, cfg: &Config, rep: &mut Report) -> Option
     let acts = super::loans::activations(&c.loans, lrow, &c.ev);
     super::loans::lap(11, &mut t);
     let issue = c.loans.iter().map(|l| l.point).collect();
-    Some(Values { m, points, univ: uv, issue, acts })
+    Some(Values { m, points, univ: uv, issue, acts, escapes })
+}
+
+/// For an error on loan `i` at point `from`: the first point, forward
+/// from it within the loan's scope, that uses a local holding the loan
+/// (rustc's "borrow later used here": why the loan is still live). Run
+/// only on an error, so it rebuilds what `solve` freed: the regions the
+/// loan's reaches, their locals, and those locals' uses.
+pub fn later_use(cx: &Cx, c: &Constraints, exits: &[(u32, u32)], i: usize, from: usize) -> Option<usize> {
+    let nr = cx.nregions as usize;
+    let points = cx.cfg.points();
+    // The regions holding the loan: reached from its region, but not
+    // through a universal one (which holds every point, so whatever it
+    // flows into, `self` say, doesn't hold this loan).
+    let g = Graph::new(nr, &c.cons);
+    let mut held = BitSet::new(nr);
+    let mut stack = vec![c.loans[i].region];
+    held.insert(c.loans[i].region as usize);
+    while let Some(r) = stack.pop() {
+        if r < cx.univ {
+            continue;
+        }
+        let r = r as usize;
+        for &w in &g.adj[g.off[r] as usize..g.off[r + 1] as usize] {
+            if !held.contains(w as usize) {
+                held.insert(w as usize);
+                stack.push(w);
+            }
+        }
+    }
+    let mut uses = BitSet::new(points);
+    for (l, r) in cx.local_rty.iter().enumerate() {
+        let (row, Src::Vars(base)) = (c.lrow[l], r.src) else { continue };
+        let lo = base + r.off;
+        if row == NOTHING || !(lo..lo + places::nregions(cx.tcx, r.ty)).any(|k| k >= cx.univ && held.contains(k as usize)) {
+            continue;
+        }
+        for &e in c.ev.of(row as usize) {
+            if e & 1 != 0 {
+                uses.insert((e >> 1) as usize);
+            }
+        }
+    }
+    let mut out = BitSet::new(points);
+    for &(p, l) in exits {
+        if l as usize == i {
+            out.insert(p as usize);
+        }
+    }
+    // A walk of the CFG from `from`, block by block, stopping a path where
+    // the loan leaves scope.
+    let body = cx.body;
+    let mut seen = BitSet::new(body.blocks.len());
+    let mut work = vec![from];
+    while let Some(start) = work.pop() {
+        let (b, _) = cx.cfg.locate(start);
+        let end = cx.cfg.point(b, body.blocks[b].stmts.len());
+        for q in start..=end {
+            if out.contains(q) && q != from {
+                break;
+            }
+            if uses.contains(q) {
+                return Some(q);
+            }
+            if q == end {
+                dataflow::for_each_succ(&body.blocks[b].term, |s| {
+                    if !seen.contains(s) {
+                        seen.insert(s);
+                        work.insert(0, cx.cfg.point(s, 0));
+                    }
+                });
+            }
+        }
+    }
+    None
 }
 
 /// Where each loan goes out of scope, from its value: like rustc's
@@ -776,13 +946,44 @@ pub fn check_universal(cx: &Cx, v: &Values, rep: &mut Report) {
             }
         }
     }
+    // rustc's choice of error, for `a: b` unproven:
+    // - E0621 when one is an elided parameter lifetime and the other is
+    //   named and not 'static ("explicit lifetime required"), either way;
+    // - E0521 when `b` is 'static and `a` must be 'static to be passed to
+    //   a call ("borrowed data escapes");
+    // - otherwise the general error, without a code.
+    let elided = |r: u32| sig.elided.binary_search(&r).is_ok();
+    let named = |r: u32| r != STATIC && !elided(r);
     for a in 1..u as u32 {
         for b in 0..u as u32 {
             if a != b && v.univ.contains(a as usize, b as usize) && !known.contains(a as usize, b as usize) {
-                rep.err_nocode(cx.body.span, "lifetime may not live long enough");
+                let anon = if elided(a) && named(b) {
+                    Some(a)
+                } else if named(a) && elided(b) {
+                    Some(b)
+                } else {
+                    None
+                };
+                if let Some(r) = anon {
+                    let sp = param_with(cx, r).unwrap_or(cx.body.span);
+                    rep.err(sp, "E0621", "explicit lifetime required in the type of this parameter");
+                } else if b == STATIC && v.escapes.contains(a as usize) {
+                    rep.err(cx.body.span, "E0521", "borrowed data escapes outside of function");
+                } else {
+                    rep.err_nocode(cx.body.span, "lifetime may not live long enough");
+                }
             }
         }
     }
+}
+
+/// The span of the first parameter whose type has universal region `r`.
+fn param_with(cx: &Cx, r: u32) -> Option<Sp> {
+    (1..=cx.body.arg_count as usize).find_map(|i| {
+        let mut has = false;
+        places::each_region(cx.tcx, &cx.pool, cx.local_rty[i], &mut |s| has |= s == r);
+        has.then(|| cx.body.locals[i].span)
+    })
 }
 
 /// How many nested ADTs `implied` looks into.

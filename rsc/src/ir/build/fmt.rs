@@ -27,8 +27,8 @@ pub(super) fn new_synth(s: &mut Sema, name: &str, params: Vec<TyId>, ret: TyId, 
     let symbol = s.unique_symbol(name);
     let sym = s.sy.intern(name.as_bytes());
     let regions = crate::sema::rt::fresh_regions(&s.tcx, &params, ret);
-    s.tcx.fns.push(FnDef { name: sym, symbol, kind: FnKind::Local, params, ret, diverges: false, regions, span: Sp::default(), file: FileId(0) });
-    s.fninfo.push(FnInfo { src, body: None, file: FileId(0), scope: s.prelude, params: Vec::new(), self_ty: None });
+    s.tcx.fns.push(FnDef { name: sym, symbol, kind: FnKind::Local, params, ret, diverges: false, regions, span: Sp::default(), file: FileId(0), generics: 0, copy_params: 0, instance_of: None });
+    s.fninfo.push(FnInfo { src, body: None, file: FileId(0), scope: s.prelude, params: Vec::new(), self_ty: None, lts: None, parent_generics: 0 });
     let f = FnId(s.tcx.fns.len() as u32 - 1);
     s.synth.push(f);
     f
@@ -102,8 +102,8 @@ pub fn finish_synthesized_fns(s: &mut Sema, sink: &mut dyn crate::sema::BodySink
         let p = s.p;
         let symbol = String::from("rs_user_main");
         let sym = s.sy.intern(b"rs_user_main");
-        s.tcx.fns.push(FnDef { name: sym, symbol, kind: FnKind::Local, params: Vec::new(), ret: p.i32_, diverges: false, regions: None, span: Sp::default(), file: FileId(0) });
-        s.fninfo.push(FnInfo { src: FnSrc::Entry, body: None, file: FileId(0), scope: s.prelude, params: Vec::new(), self_ty: None });
+        s.tcx.fns.push(FnDef { name: sym, symbol, kind: FnKind::Local, params: Vec::new(), ret: p.i32_, diverges: false, regions: None, span: Sp::default(), file: FileId(0), generics: 0, copy_params: 0, instance_of: None });
+        s.fninfo.push(FnInfo { src: FnSrc::Entry, body: None, file: FileId(0), scope: s.prelude, params: Vec::new(), self_ty: None, lts: None, parent_generics: 0 });
         let f = FnId(s.tcx.fns.len() as u32 - 1);
         s.tcx.lang.entry = Some(f);
         if check_main(s, main) {
@@ -140,6 +140,10 @@ pub fn finish_synthesized_fns(s: &mut Sema, sink: &mut dyn crate::sema::BodySink
 fn check_main(s: &mut Sema, main: FnId) -> bool {
     let fd = s.tcx.func(main);
     let (span, file, np, ret) = (fd.span, fd.file, fd.params.len(), fd.ret);
+    if fd.generics > 0 {
+        s.error(file, span, Some("E0131"), String::from("`main` function is not allowed to have generic parameters"));
+        return false;
+    }
     if np != 0 {
         s.error(file, span, Some("E0580"), String::from("`main` function has wrong type: it takes no arguments"));
         return false;

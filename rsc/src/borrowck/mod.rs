@@ -24,6 +24,7 @@
 
 pub mod bitset;
 pub mod dataflow;
+pub mod elab;
 pub mod liveness;
 pub mod loans;
 pub mod moves;
@@ -128,10 +129,16 @@ impl Report {
     /// An error with a secondary label ("borrow occurs here"), given as a
     /// note right after it; the label is dropped with a duplicate error.
     pub fn err_label(&mut self, sp: Sp, code: &'static str, msg: &str, at: Option<Sp>, label: &str) {
+        self.err_labels(sp, code, msg, &[(at, label)]);
+    }
+    /// An error with several labels, each a note after it (in order).
+    pub fn err_labels(&mut self, sp: Sp, code: &'static str, msg: &str, labels: &[(Option<Sp>, &str)]) {
         if self.push(Level::Error, Some(code), sp, msg) {
-            if let Some(at) = at {
-                let span = Span { file: self.file, lo: at.lo, hi: at.hi };
-                self.diags.push(Diag { level: Level::Note, code: None, msg: String::from(label), span });
+            for &(at, label) in labels {
+                if let Some(at) = at {
+                    let span = Span { file: self.file, lo: at.lo, hi: at.hi };
+                    self.diags.push(Diag { level: Level::Note, code: None, msg: String::from(label), span });
+                }
             }
         }
     }
@@ -183,6 +190,8 @@ pub struct Cx<'a> {
     pub nregions: u32,
     /// Locals whose whole value is moved by `Move` (not Copy types).
     pub local_moves: bitset::BitSet,
+    /// The variances of the ADTs' lifetime parameters.
+    pub adt_var: places::AdtVariance,
 }
 
 impl<'a> Cx<'a> {
@@ -212,6 +221,28 @@ impl<'a> Cx<'a> {
 /// a body without them has its universal relations unchecked).
 pub fn check_body(tcx: &Tcx, body: &Body) -> Vec<Diag> {
     check(tcx, body, &Config::default()).diags
+}
+
+/// Check `body` and, if it has no errors, elaborate its drops (plan 5.4)
+/// from the same init analysis: afterwards each `Drop` finds its place
+/// initialized. The driver's sink runs this on every body it checks.
+pub fn check_and_elaborate(tcx: &mut Tcx, body: &mut Body) -> Vec<Diag> {
+    let out = check(tcx, body, &Config::default());
+    if !out.diags.iter().any(|d| d.level == Level::Error) {
+        elab::elaborate(tcx, body, &out.drops);
+    }
+    out.diags
+}
+
+/// Elaborate the drops of a body that isn't checked (the init analysis
+/// alone).
+pub fn elaborate(tcx: &mut Tcx, body: &mut Body) {
+    let drops = {
+        let mut rep = Report::new(body.file);
+        let cx = regions::renumber(tcx, body, true, &mut rep);
+        moves::check(&cx, &mut rep, &Config::default())
+    };
+    elab::elaborate(tcx, body, &drops);
 }
 
 /// Check one body.

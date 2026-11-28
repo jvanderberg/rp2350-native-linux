@@ -2012,6 +2012,583 @@ fn main() -> () {
     case_p(&src.replace("USE", "_4 = use_s(move _1[0 of 3], move _1[1 to 3]) -> bb2; // ERR E0382"));
 }
 
+// ---- user type annotations (Ascribe) ----
+
+#[test]
+fn let_annotations() {
+    case_p(
+        "
+fn stat() -> () {
+    user _1: i32;
+    user _2: &i32;
+    temp _3: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 5;
+        _2 = &_1;                         // ERR E0597
+        Ascribe(_2, 0);
+        _3 = use_ref(copy _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}
+fn named<'a>(&'a i32) -> () {
+    user _2: i32;
+    user _3: &i32;
+    bb0: {
+        StorageLive(_2);
+        _2 = const 1;
+        _3 = &_2;                         // ERR E0597
+        Ascribe(_3, 1);
+        _0 = const ();
+        StorageDead(_2);
+        return;
+    }
+}
+fn same<'a>(&'a i32) -> &'a i32 {
+    user _2: &i32;
+    bb0: {
+        _2 = copy _1;
+        Ascribe(_2, 1);
+        _0 = copy _2;
+        return;
+    }
+}
+fn promoted() -> () {
+    user _1: &i32;
+    temp _2: i32;
+    temp _3: ();
+    bb0: {
+        StorageLive(_2);
+        _2 = const 5;
+        _1 = &_2;
+        Ascribe(_1, 0);
+        StorageDead(_2);
+        _3 = use_ref(copy _1) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn unnamed_or_misfit() -> () {
+    user _1: i32;
+    user _2: &i32;
+    temp _3: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 5;
+        _2 = &_1;
+        Ascribe(_2, none);
+        Ascribe(_2, 0, 0);
+        _3 = use_ref(copy _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+// ---- match guards: fake borrows (E0510) ----
+
+/// match x { Some(_) if GUARD => {}, _ => {} }; AFTER
+const GUARD: &str = "
+fn main() -> () {
+    user mut _1: Option<i32>;
+    temp _2: isize;
+    temp _3: &Option<i32>;
+    temp _4: bool;
+    temp _5: &mut Option<i32>;
+    user _6: i32;
+    bb0: {
+        StorageLive(_1);
+        _1 = Option::1(const 1);
+        _2 = discriminant(_1);
+        switchInt(move _2) -> [1: bb1, otherwise: bb3];
+    }
+    bb1: {
+        _3 = &fake _1;
+        GUARD
+        _4 = const false;
+        switchInt(move _4) -> [0: bb2, otherwise: bb4];
+    }
+    bb2: {
+        FakeRead(_3);
+        goto -> bb3;
+    }
+    bb3: {
+        AFTER
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+    bb4: {
+        FakeRead(_3);
+        goto -> bb3;
+    }
+}";
+
+#[test]
+fn match_guard_fake_borrow() {
+    // Writing or mutably borrowing the scrutinee in a guard: E0510.
+    case_p(&GUARD.replace("GUARD", "_1 = Option::0;                     // ERR E0510").replace("AFTER", ""));
+    case_p(&GUARD.replace("GUARD", "_5 = &mut _1;                       // ERR E0510").replace("AFTER", ""));
+    // Reading it, or a field of it, is fine; so is writing a field (deeper
+    // than the shallow borrow), and writing it after the guards.
+    case_p(&GUARD.replace("GUARD", "_6 = copy (_1 as 1).0;").replace("AFTER", ""));
+    case_p(&GUARD.replace("GUARD", "(_1 as 1).0 = const 2;").replace("AFTER", ""));
+    case_p(&GUARD.replace("GUARD", "").replace("AFTER", "_1 = Option::0;"));
+}
+
+// ---- which error a universal relation gives (rustc's choice) ----
+
+#[test]
+fn universal_error_codes() {
+    // Must be 'static to be passed on: E0521. Must be 'static to be
+    // returned or stored: the general error, as rustc.
+    case_p(
+        "
+struct H<'a> { &'a i32 }
+fn need(&'static i32);
+fn d(&i32) -> () {                                  // ERR E0521
+    temp _2: ();
+    temp _3: &i32;
+    bb0: {
+        _3 = copy _1;
+        _2 = need(move _3) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn e<'a>(&'a i32) -> () {                           // ERR E0521
+    temp _2: ();
+    bb0: {
+        _2 = need(copy _1) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn m<'a>(&mut H<'a>) -> () {                        // ERR E0521
+    user _2: &i32;
+    temp _3: ();
+    bb0: {
+        _2 = copy (*_1).0;
+        _3 = need(copy _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn a(&i32) -> &'static i32 {                        // ERR reject
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+fn l<'a>(&'a i32) -> &'static i32 {                 // ERR reject
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+fn n(&i32, &mut H<'static>) -> () {                 // ERR reject
+    bb0: {
+        (*_2).0 = copy _1;
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
+// ---- E0621: an elided parameter lifetime against a named one ----
+//
+// rustc's "explicit lifetime required in the type of x": one side of the
+// failed `a: b` is an elided parameter lifetime, the other named and not
+// 'static, in either order. Against 'static, or with both elided, it is
+// the general error (oracle: rustc 1.8x, see tests/borrowck/*elided*).
+
+#[test]
+fn elided_lifetime_codes() {
+    case_p(
+        "
+struct H<'a> { &'a i32 }
+fn ra<'a>(&i32, &'a i32) -> &'a i32 {               // ERR E0621
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+fn st<'a>(&mut &'a i32, &i32) -> () {               // ERR E0621
+    bb0: {
+        (*_1) = copy _2;
+        _0 = const ();
+        return;
+    }
+}
+fn rev<'a>(&'a i32, &mut &i32) -> () {              // ERR E0621
+    bb0: {
+        (*_2) = copy _1;
+        _0 = const ();
+        return;
+    }
+}
+fn adt<'b>(H<'_>) -> &'b i32 {                      // ERR E0621
+    bb0: {
+        _0 = copy _1.0;
+        return;
+    }
+}
+fn deep<'a>(&&i32) -> &'a i32 {                     // ERR E0621
+    bb0: {
+        _0 = copy (*_1);
+        return;
+    }
+}
+fn both(&i32, &mut &i32) -> () {                    // ERR reject
+    bb0: {
+        (*_2) = copy _1;
+        _0 = const ();
+        return;
+    }
+}
+fn stat(&i32) -> &'static i32 {                     // ERR reject
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+fn ok<'a>(&'a i32, &i32) -> &'a i32 {
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}",
+    );
+}
+
+// ---- "borrow later used here": the use that keeps a loan live ----
+
+/// Each body's notes, as "label@line".
+fn notes(src: &str) -> Vec<String> {
+    let c = parse(src);
+    let mut out = Vec::new();
+    for b in &c.bodies {
+        for d in &check(&c.tcx, b, &Config::default()).diags {
+            if d.level == Level::Note {
+                out.push(format!("{}@{}", d.msg, d.span.lo));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn later_use_labels() {
+    // let r = &v; v = 2; let x = 0; use(r)       (E0506, the use after
+    // an unrelated statement); in a loop, a write on one branch and the
+    // use where the branches join; E0597: the use after the borrowed
+    // local dies.
+    let src = "
+fn keep(&i32);
+fn a() -> () {
+    user mut _1: i32;
+    user _2: &i32;
+    user _3: i32;
+    temp _4: ();
+    bb0: {
+        _1 = const 1;
+        _2 = &_1;
+        _1 = const 2;
+        _3 = const 0;
+        _4 = keep(copy _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn d(bool) -> () {
+    user mut _2: i32;
+    user mut _3: &i32;
+    temp _4: ();
+    bb0: {
+        _2 = const 1;
+        _3 = &_2;
+        goto -> bb1;
+    }
+    bb1: {
+        switchInt(copy _1) -> [0: bb3, otherwise: bb2];
+    }
+    bb2: {
+        _2 = const 3;
+        goto -> bb3;
+    }
+    bb3: {
+        _4 = keep(copy _3) -> bb4;
+    }
+    bb4: {
+        _3 = &_2;
+        goto -> bb1;
+    }
+}
+fn c() -> () {
+    user _1: &i32;
+    user _2: i32;
+    temp _3: ();
+    bb0: {
+        StorageLive(_2);
+        _2 = const 5;
+        _1 = &_2;
+        StorageDead(_2);
+        _3 = keep(copy _1) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}";
+    assert_eq!(errors(src, true).0, ["E0506@11", "E0506@33", "E0597@51"]);
+    assert_eq!(
+        notes(src),
+        [
+            "borrow occurs here@10",
+            "borrow later used here@13",
+            "borrow occurs here@26",
+            "borrow later used here@37",
+            "dropped here while still borrowed@52",
+            "borrow later used here@53",
+        ]
+    );
+}
+
+// ---- generic bodies: `Param` types (M5) ----
+//
+// A generic body is checked once with its type parameters opaque: a `T`
+// has no region slots (until `T: 'a` bounds), is not Copy (until
+// `copy_params`), and moves, borrows and projections through generic ADTs
+// work as for any other type. None of these may reject what rustc
+// accepts; the real errors stay.
+
+#[test]
+fn generic_bodies() {
+    case(
+        "
+struct Pair { T, U }
+fn use_t(T);
+fn make_t() -> T;
+fn id(T) -> T {
+    bb0: {
+        _0 = move _1;
+        return;
+    }
+}
+fn twice(T) -> () {
+    temp _2: ();
+    temp _3: ();
+    bb0: {
+        _2 = use_t(move _1) -> bb1;
+    }
+    bb1: {
+        _3 = use_t(move _1) -> bb2;                  // ERR E0382
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+fn first<'a>(&'a Pair<T, U>) -> &'a T {
+    bb0: {
+        _0 = &(*_1).0;
+        return;
+    }
+}
+fn swap(Pair<T, U>) -> Pair<U, T> {
+    bb0: {
+        _0 = Pair { move _1.1, move _1.0 };
+        return;
+    }
+}
+fn split(Pair<T, U>) -> T {
+    temp _2: ();
+    bb0: {
+        _2 = use_t(move _1.1) -> bb1;
+    }
+    bb1: {
+        _0 = move _1.0;
+        return;
+    }
+}
+fn lt<'a>(Pair<&'a i32, T>) -> &'a i32 {
+    bb0: {
+        _0 = copy _1.0;
+        return;
+    }
+}
+fn lt_static<'a>(Pair<&'a i32, T>) -> &'static i32 { // ERR reject
+    bb0: {
+        _0 = copy _1.0;
+        return;
+    }
+}
+fn reborrow<'a>(&'a mut T) -> &'a mut T {
+    user _2: &mut T;
+    bb0: {
+        _2 = &mut (*_1);
+        _0 = &mut (*_2);
+        return;
+    }
+}
+fn two_mut(&mut T) -> () {
+    user _2: &mut T;
+    user _3: &mut T;
+    temp _4: ();
+    bb0: {
+        _2 = &mut (*_1);
+        _3 = &mut (*_1);                             // ERR E0499
+        _4 = use_t(move _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn moved_while_borrowed(T) -> () {
+    user _2: &T;
+    temp _3: ();
+    temp _4: ();
+    bb0: {
+        _2 = &_1;
+        _3 = use_t(move _1) -> bb1;                  // ERR E0505
+    }
+    bb1: {
+        _4 = use_t(copy _2) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+fn local_ref() -> &T {
+    user _1: T;
+    bb0: {
+        _1 = make_t() -> bb1;
+    }
+    bb1: {
+        _0 = &_1;                                    // ERR E0515
+        return;
+    }
+}",
+    );
+}
+
+// A call to a generic function: its signature instantiated for the
+// argument types, `T`'s slots fresh lifetimes shared by every `T`.
+#[test]
+fn generic_calls() {
+    case(
+        "
+struct Pair { T, U }
+fn id(T) -> T;
+fn pick(T, T) -> T;
+fn fst(&Pair<T, U>) -> &T;
+fn keep(&i32);
+fn keep_mut(&mut i32);
+fn through_id() -> () {
+    user _1: i32;
+    user _2: &i32;
+    temp _3: &i32;
+    temp _4: ();
+    bb0: {
+        _1 = const 5;
+        _3 = &_1;
+        _2 = id(move _3) -> bb1;
+    }
+    bb1: {
+        _4 = keep(copy _2) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+fn id_keeps_loan() -> () {
+    user mut _1: i32;
+    user _2: &mut i32;
+    temp _3: &mut i32;
+    temp _4: ();
+    temp _5: &i32;
+    bb0: {
+        _1 = const 5;
+        _3 = &mut _1;
+        _2 = id(move _3) -> bb1;
+    }
+    bb1: {
+        _5 = &_1;                                    // ERR E0502
+        _4 = keep(copy _5) -> bb2;
+    }
+    bb2: {
+        _4 = keep_mut(move _2) -> bb3;
+    }
+    bb3: {
+        _0 = const ();
+        return;
+    }
+}
+fn id_returns_local() -> &'static i32 {
+    user _1: i32;
+    temp _2: &i32;
+    bb0: {
+        _1 = const 5;
+        _2 = &_1;                                    // ERR E0515
+        _0 = id(move _2) -> bb1;
+    }
+    bb1: {
+        return;
+    }
+}
+fn pick_shares(&i32) -> &i32 {
+    user _2: i32;
+    temp _3: &i32;
+    bb0: {
+        _2 = const 1;
+        _3 = &_2;                                    // ERR E0515
+        _0 = pick(copy _1, move _3) -> bb1;
+    }
+    bb1: {
+        return;
+    }
+}
+fn pick_ok(&i32) -> &i32 {
+    bb0: {
+        _0 = pick(copy _1, copy _1) -> bb1;
+    }
+    bb1: {
+        return;
+    }
+}
+fn fst_of<'a>(&'a Pair<&'a i32, i32>) -> &'a &'a i32 {
+    bb0: {
+        _0 = fst(copy _1) -> bb1;
+    }
+    bb1: {
+        return;
+    }
+}",
+    );
+}
+
 // ---- a loan back at its own borrow, around a loop ----
 //
 // With no StorageLive before it, a borrow can be the first point of its
@@ -2417,6 +2994,61 @@ fn declared<'a, 'b>(Q<'a, 'b>) -> &'b i32 {
 fn inferred<'a, 'b>(R<'a, 'b>) -> &'a i32 {
     bb0: {
         _0 = copy (*_1.0);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn adt_variance() {
+    // struct W<'a, 'b> { r: &'a mut &'b i32 }: invariant in 'b. Moving a W
+    // into another local keeps 'b: writing &b through the new one makes p
+    // hold b (E0597). struct R<'a> { r: &'a i32 } stays covariant.
+    case_lt(
+        "
+struct W<'a, 'b> { &'a mut &'b i32 }
+struct R<'a> { &'a i32 }
+fn main() -> () {
+    user _1: i32;
+    user mut _2: &i32;
+    user _3: i32;
+    user _4: W;
+    user _5: W;
+    temp _6: &mut &i32;
+    temp _7: &i32;
+    temp _8: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        StorageLive(_2);
+        _2 = &_1;
+        StorageLive(_3);
+        _3 = const 2;
+        _6 = &mut _2;
+        _4 = W { move _6 };
+        _5 = move _4;
+        _7 = &_3;                         // ERR E0597
+        (*_5.0) = move _7;
+        StorageDead(_3);
+        _8 = use_ref(copy _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}
+fn same<'a, 'b>(W<'a, 'b>) -> W<'a, 'a> where 'b: 'a {     // ERR reject
+    bb0: {
+        _0 = move _1;
+        return;
+    }
+}
+fn shorter<'a, 'b>(R<'b>) -> R<'a> where 'b: 'a {
+    bb0: {
+        _0 = move _1;
         return;
     }
 }",
@@ -3234,13 +3866,17 @@ fn dump_ir() {
 
 /// Storage markers of temporaries that are never borrowed (other than
 /// through a Deref, a reborrow of what they point to) don't change what
-/// borrowck reports, so sema may leave them out: over every body of the
-/// real corpus, the errors are the same with and without them.
+/// borrowck reports, so sema leaves them out. Over every body of the real
+/// corpus, the errors are the same with them put back: each such temp
+/// whose mentions are all in one block gets a `StorageLive` before the
+/// first and, when that is a statement, a `StorageDead` after the last
+/// (as rustc places them). A reborrow's temp with markers is what the
+/// storage-marker loan bug needed (a09a679).
 #[test]
 fn unborrowed_temp_markers_dont_matter() {
-    use crate::ir::{LocalKind, Rvalue, StmtKind};
+    use crate::ir::{Local, LocalKind, Rvalue, Stmt, StmtKind};
     let mut bodies = 0;
-    let mut stripped = 0;
+    let mut added = 0;
     for dir in ["tests/borrowck", "tests/run-pass"] {
         let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
         names.sort();
@@ -3254,29 +3890,54 @@ fn unborrowed_temp_markers_dont_matter() {
             for b in &mut k.bodies {
                 bodies += 1;
                 let want: Vec<_> = check_body(&k.tcx, b).iter().map(|d| (d.code, d.span.lo)).collect();
-                let mut borrowed = alloc::vec![false; b.locals.len()];
+                let n = b.locals.len();
+                let mut skip = alloc::vec![false; n];
                 for blk in &b.blocks {
                     for st in &blk.stmts {
-                        if let StmtKind::Assign(_, Rvalue::Ref(_, q) | Rvalue::Subslice(_, q, _, _)) = &st.kind {
-                            if !q.proj.contains(&crate::ir::Proj::Deref) {
-                                borrowed[q.local.0 as usize] = true;
+                        match &st.kind {
+                            StmtKind::Assign(_, Rvalue::Ref(_, q) | Rvalue::Subslice(_, q, _, _)) if !q.proj.contains(&crate::ir::Proj::Deref) => {
+                                skip[q.local.0 as usize] = true
                             }
+                            StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => skip[l.0 as usize] = true,
+                            _ => {}
                         }
                     }
                 }
-                let drop = |l: crate::ir::Local| b.locals[l.0 as usize].kind == LocalKind::Temp && !borrowed[l.0 as usize];
+                let cfg = dataflow::Cfg::new(b);
+                let map: Vec<u32> = (0..n as u32).collect();
+                let ev = liveness::events(b, &cfg, &map, n);
+                // (block, index before which, marker)
+                let mut ins: Vec<(usize, usize, StmtKind)> = Vec::new();
+                for l in 0..n {
+                    let e = ev.of(l);
+                    if skip[l] || b.locals[l].kind != LocalKind::Temp || e.is_empty() || e[0] & 1 != 0 {
+                        continue; // borrowed, marked, not a temp, unused, or used before defined
+                    }
+                    let (first, last) = ((e[0] >> 1) as usize, (e[e.len() - 1] >> 1) as usize);
+                    let (bb, i) = cfg.locate(first);
+                    let (bb2, j) = cfg.locate(last);
+                    if bb != bb2 {
+                        continue;
+                    }
+                    ins.push((bb, i, StmtKind::StorageLive(Local(l as u32))));
+                    if j < b.blocks[bb].stmts.len() {
+                        ins.push((bb, j + 1, StmtKind::StorageDead(Local(l as u32))));
+                    }
+                }
+                added += ins.len();
+                // Back to front, so earlier indices stay put.
+                ins.sort_by_key(|&(bb, i, _)| (bb, i));
                 let mut c = b.clone();
-                for blk in &mut c.blocks {
-                    let n = blk.stmts.len();
-                    blk.stmts.retain(|st| !matches!(st.kind, StmtKind::StorageLive(l) | StmtKind::StorageDead(l) if drop(l)));
-                    stripped += n - blk.stmts.len();
+                for (bb, i, kind) in ins.into_iter().rev() {
+                    let span = c.blocks[bb].stmts.get(i.saturating_sub(1)).map_or(c.blocks[bb].term.span, |s| s.span);
+                    c.blocks[bb].stmts.insert(i, Stmt { kind, span });
                 }
                 let got: Vec<_> = check_body(&k.tcx, &c).iter().map(|d| (d.code, d.span.lo)).collect();
                 assert_eq!(got, want, "{}: {}", f.display(), k.tcx.func(b.func).symbol);
             }
         }
     }
-    assert!(bodies > 100 && stripped > 1000, "{bodies} bodies, {stripped} markers");
+    assert!(bodies > 100 && added > 1000, "{bodies} bodies, {added} markers");
 }
 
 /// How often borrowck gives up on part of the real corpus: the

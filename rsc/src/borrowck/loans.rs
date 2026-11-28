@@ -20,6 +20,8 @@ use crate::syntax::ast::Sp;
 
 struct Loans<'a, 'c> {
     cx: &'a Cx<'c>,
+    /// The constraints, for `later_use` (on an error).
+    c: &'a regions::Constraints<'c>,
     loans: &'a [Loan<'c>],
     scopes: &'a Scopes,
     /// Two-phase activations: (point, loan), sorted by point.
@@ -136,6 +138,8 @@ enum Access {
 struct Checker<'a, 'c> {
     la: &'a Loans<'a, 'c>,
     rep: &'a mut Report,
+    /// The point being checked.
+    at: usize,
 }
 
 impl Checker<'_, '_> {
@@ -151,6 +155,23 @@ impl Checker<'_, '_> {
             let l = &self.la.loans[i];
             if l.ignored || skip == Some(i) || !conflicts(&l.place, place, depth) {
                 continue;
+            }
+            if l.kind == BorrowKind::Fake {
+                // A match guard's shallow fake borrow (rustc's `&fake
+                // shallow`): only a write to the place or a prefix of it
+                // conflicts, as E0510; reads, moves (the initialization
+                // checks see those) and deeper places don't.
+                if place.proj.len() > l.place.proj.len() {
+                    continue;
+                }
+                let msg = match acc {
+                    Access::Mutate => "cannot assign in match guard",
+                    Access::MutBorrow | Access::Activation => "cannot mutably borrow in match guard",
+                    _ => continue,
+                };
+                let (bb, idx) = self.la.cx.cfg.locate(l.point as usize);
+                self.rep.err_label(sp, "E0510", msg, Some(self.la.cx.span(bb, idx)), "value is immutable in match guard");
+                return;
             }
             let reserved = s.contains(n + i);
             let lmut = l.kind != BorrowKind::Shared;
@@ -175,12 +196,14 @@ impl Checker<'_, '_> {
                 }
             };
             let (bb, idx) = self.la.cx.cfg.locate(l.point as usize);
-            let label = match code {
-                "E0499" => "first mutable borrow occurs here",
-                "E0502" => "the other borrow occurs here",
-                _ => "borrow occurs here",
+            let (label, later) = match code {
+                "E0499" => ("first mutable borrow occurs here", "first borrow later used here"),
+                "E0502" if lmut => ("the other borrow occurs here", "mutable borrow later used here"),
+                "E0502" => ("the other borrow occurs here", "immutable borrow later used here"),
+                _ => ("borrow occurs here", "borrow later used here"),
             };
-            self.rep.err_label(sp, code, msg(code), Some(self.la.cx.span(bb, idx)), label);
+            let at = Some(self.la.cx.span(bb, idx));
+            self.rep.err_labels(sp, code, msg(code), &[(at, label), (self.later_use(i), later)]);
             return;
         }
     }
@@ -200,9 +223,20 @@ impl Checker<'_, '_> {
         } else {
             "E0597"
         };
-        let label = if code == "E0515" { "returns a value referencing this" } else { "dropped here while still borrowed" };
-        let at = if code == "E0515" { None } else { Some(at) };
-        self.rep.err_label(sp, code, msg(code), at, label);
+        if code == "E0515" {
+            self.rep.err_label(sp, code, msg(code), None, "returns a value referencing this");
+        } else {
+            let later = self.later_use(i);
+            self.rep.err_labels(sp, code, msg(code), &[(Some(at), "dropped here while still borrowed"), (later, "borrow later used here")]);
+        }
+    }
+
+    /// The span of the use that keeps loan `i` live past this point.
+    fn later_use(&self, i: usize) -> Option<Sp> {
+        let cx = self.la.cx;
+        let q = regions::later_use(cx, self.la.c, &self.la.scopes.exits, i, self.at)?;
+        let (bb, idx) = cx.cfg.locate(q);
+        Some(cx.span(bb, idx))
     }
 
     fn place_reads(&mut self, s: &BitSet, p: &Place, sp: Sp) {
@@ -239,6 +273,7 @@ impl Checker<'_, '_> {
         }
         let cx = self.la.cx;
         let p = cx.cfg.point(bb, idx) as u32;
+        self.at = p as usize;
         let sp = cx.span(bb, idx);
         // Activations first, as rustc's check_activations.
         let acts = if self.la.marked.contains(p as usize) { self.la.acts_at(p) } else { &[] };
@@ -260,7 +295,7 @@ impl Checker<'_, '_> {
                                 BorrowKind::Shared => (Access::ReadBorrow, Depth::Deep),
                                 BorrowKind::Mut => (Access::MutBorrow, Depth::Deep),
                                 BorrowKind::TwoPhaseMut => (Access::Reservation, Depth::Deep),
-                                // stub until E0510 is implemented: a shallow read
+                                // A fake borrow reads only the place itself.
                                 BorrowKind::Fake => (Access::ReadBorrow, Depth::Shallow),
                             };
                             self.access(s, q, depth, acc, sp, None);
@@ -308,7 +343,7 @@ impl Checker<'_, '_> {
                         break;
                     }
                     let l = &self.la.loans[i];
-                    if !l.ignored && !l.place.proj.contains(&Proj::Deref) {
+                    if !l.ignored && l.kind != BorrowKind::Fake && !l.place.proj.contains(&Proj::Deref) {
                         self.dead(i, sp);
                     }
                 }
@@ -445,11 +480,11 @@ pub fn check(mut cx: Cx, rep: &mut Report, cfg: &Config) {
     for l in &c.loans {
         issuing.insert(cx.cfg.locate(l.point as usize).0);
     }
-    let la = Loans { cx: &cx, loans: &c.loans, scopes: &scopes, acts: &acts, off, by_local, marked, issuing };
+    let la = Loans { cx: &cx, c: &c, loans: &c.loans, scopes: &scopes, acts: &acts, off, by_local, marked, issuing };
     let res = dataflow::iterate(&la, cx.body, &cx.cfg);
     lap(4, &mut t);
     let mut state = BitSet::new(2 * n);
-    let mut ck = Checker { la: &la, rep };
+    let mut ck = Checker { la: &la, rep, at: 0 };
     for bb in 0..cx.body.blocks.len() {
         // No loan in scope on entry and none issued: nothing to report.
         if la.quiet(bb) && res.at.row(bb).iter().all(|&w| w == 0) {

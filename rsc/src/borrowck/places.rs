@@ -14,6 +14,8 @@
 //! parameter, then its type arguments'; tuples, arrays and slices their
 //! elements'; a raw pointer only its pointee's; fn pointers none.
 
+use alloc::vec::Vec;
+
 use crate::ir::{Body, Local, Place, Proj};
 use crate::ty::{Mutbl, Tcx, TyId, TyKind};
 
@@ -40,6 +42,78 @@ pub fn lifetimes(tcx: &Tcx, a: crate::ty::AdtId) -> u32 {
         return 0;
     }
     tcx.adt_regions(a).map_or(0, |r| r.count)
+}
+
+/// A generic signature's lifetimes for one call: `gtys` are the callee's
+/// declared parameter and return types (with `Param`s), `ctys` the
+/// caller's argument and destination types (the same types with the
+/// parameters substituted, as type checking made them). A slot of the
+/// declared types takes its lifetime from `refs`; at `Param(n)`, the
+/// caller type's slots get fresh lifetimes (numbered after `count`), the
+/// same ones at every occurrence of `Param(n)`, as rustc instantiates `T`
+/// with a type of fresh region variables. Returns the lifetime count and
+/// the slots' lifetimes, or None when the types don't line up (a
+/// coercion, say: the call is then left unrelated, which can only miss
+/// errors).
+pub fn subst_sig(tcx: &Tcx, count: u32, refs: &[u32], gtys: &[TyId], ctys: &[TyId]) -> Option<(u32, Vec<u32>)> {
+    struct W<'a> {
+        tcx: &'a Tcx,
+        refs: &'a [u32],
+        k: usize,
+        fresh: Vec<Option<(u32, u32)>>,
+        next: u32,
+        out: Vec<u32>,
+    }
+    impl W<'_> {
+        fn sig(&mut self) -> Option<()> {
+            let r = *self.refs.get(self.k)?;
+            self.k += 1;
+            self.out.push(r);
+            Some(())
+        }
+        fn walk(&mut self, g: TyId, c: TyId) -> Option<()> {
+            let tcx = self.tcx;
+            match (tcx.kind(g), tcx.kind(c)) {
+                (TyKind::Param(n), _) => {
+                    let (n, len) = (*n as usize, nregions(tcx, c));
+                    if self.fresh.len() <= n {
+                        self.fresh.resize(n + 1, None);
+                    }
+                    let next = &mut self.next;
+                    let (s, l) = *self.fresh[n].get_or_insert_with(|| {
+                        *next += len;
+                        (*next - len, len)
+                    });
+                    (l == len).then(|| self.out.extend(s..s + l))
+                }
+                (TyKind::Ref(_, gx), TyKind::Ref(_, cx)) => {
+                    self.sig()?;
+                    self.walk(*gx, *cx)
+                }
+                (TyKind::RawPtr(_, gx), TyKind::RawPtr(_, cx))
+                | (TyKind::Array(gx, _), TyKind::Array(cx, _))
+                | (TyKind::Slice(gx), TyKind::Slice(cx)) => self.walk(*gx, *cx),
+                (TyKind::Tuple(gs), TyKind::Tuple(cs)) if gs.len() == cs.len() => {
+                    gs.iter().zip(cs).try_for_each(|(&g, &c)| self.walk(g, c))
+                }
+                (TyKind::Adt(a, gs), TyKind::Adt(b, cs)) if a == b && gs.len() == cs.len() => {
+                    for _ in 0..lifetimes(tcx, *a) {
+                        self.sig()?;
+                    }
+                    gs.iter().zip(cs).try_for_each(|(&g, &c)| self.walk(g, c))
+                }
+                _ => (nregions(tcx, g) == 0 && nregions(tcx, c) == 0).then_some(()),
+            }
+        }
+    }
+    if gtys.len() != ctys.len() {
+        return None;
+    }
+    let mut w = W { tcx, refs, k: 0, fresh: Vec::new(), next: count + 1, out: Vec::new() };
+    for (&g, &c) in gtys.iter().zip(ctys) {
+        w.walk(g, c)?;
+    }
+    (w.k == refs.len()).then(|| (w.next - 1, w.out))
 }
 
 pub fn has_param(tcx: &Tcx, t: TyId) -> bool {
@@ -175,11 +249,133 @@ pub enum Variance {
     Inv,
 }
 
+/// The variance of a lifetime parameter, as rustc computes it from the
+/// fields: bivariant (not in any field's slots: unconstrained),
+/// covariant, contravariant or invariant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Var {
+    Bi,
+    Co,
+    Contra,
+    Inv,
+}
+
+impl Var {
+    /// The variance of a use with variance `v` inside a context `self`.
+    pub fn xform(self, v: Var) -> Var {
+        match (self, v) {
+            (_, Var::Bi) | (Var::Bi, _) => Var::Bi,
+            (Var::Co, v) => v,
+            (Var::Contra, Var::Co) => Var::Contra,
+            (Var::Contra, Var::Contra) => Var::Co,
+            (Var::Contra, Var::Inv) | (Var::Inv, _) => Var::Inv,
+        }
+    }
+    fn join(self, v: Var) -> Var {
+        match (self, v) {
+            (a, b) if a == b => a,
+            (Var::Bi, x) | (x, Var::Bi) => x,
+            _ => Var::Inv,
+        }
+    }
+}
+
+/// The variances of the lifetime parameters of every ADT that has them
+/// (`Tcx::adt_regions` order), by a fixed point over the fields' region
+/// slots: a reference's own region is covariant and its pointee invariant
+/// under `&mut` (and `*mut`); an ADT's lifetimes compose with its own
+/// variances; type arguments count as covariant (Option, Box and Vec are;
+/// user generics come with M5). A lifetime only in fn pointer types has no
+/// slot, so it stays bivariant: unconstrained, the permissive side.
+pub struct AdtVariance(Vec<Vec<Var>>);
+
+impl AdtVariance {
+    pub fn compute(tcx: &Tcx) -> AdtVariance {
+        let ars = &tcx.adt_regions;
+        let mut var = AdtVariance(ars.iter().map(|r| alloc::vec![Var::Bi; r.count as usize]).collect());
+        if ars.is_empty() {
+            return var;
+        }
+        let mut uses: Vec<(u32, Var)> = Vec::new();
+        loop {
+            let mut changed = false;
+            for (k, ar) in ars.iter().enumerate() {
+                for (vi, variant) in tcx.adt(ar.adt).variants.iter().enumerate() {
+                    for (fi, f) in variant.fields.iter().enumerate() {
+                        let Some(slots) = ar.fields.get(vi).and_then(|x| x.get(fi)) else {
+                            continue;
+                        };
+                        uses.clear();
+                        var.walk(tcx, f.ty, Var::Co, slots, &mut 0, &mut |l, w| uses.push((l, w)));
+                        for &(l, w) in &uses {
+                            let Some(cur) = var.0[k].get_mut((l as usize).wrapping_sub(1)) else {
+                                continue; // 'static, or out of range
+                            };
+                            let j = cur.join(w);
+                            if j != *cur {
+                                *cur = j;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                return var;
+            }
+        }
+    }
+
+    /// The variance of lifetime `i` (0-based) of ADT `a`.
+    pub fn of(&self, tcx: &Tcx, a: crate::ty::AdtId, i: u32) -> Var {
+        match tcx.adt_regions.binary_search_by_key(&a.0, |r| r.adt.0) {
+            Ok(k) => self.0.get(k).and_then(|x| x.get(i as usize)).copied().unwrap_or(Var::Co),
+            Err(_) => Var::Co,
+        }
+    }
+
+    /// Each slot of `t` (from `slots`, its lifetimes) with its variance.
+    fn walk(&self, tcx: &Tcx, t: TyId, ctx: Var, slots: &[u32], idx: &mut usize, f: &mut impl FnMut(u32, Var)) {
+        match tcx.kind(t) {
+            TyKind::Ref(m, x) => {
+                if let Some(&l) = slots.get(*idx) {
+                    f(l, ctx);
+                }
+                *idx += 1;
+                let inner = if *m == Mutbl::Mut { ctx.xform(Var::Inv) } else { ctx };
+                self.walk(tcx, *x, inner, slots, idx, f);
+            }
+            TyKind::RawPtr(m, x) => {
+                let inner = if *m == Mutbl::Mut { ctx.xform(Var::Inv) } else { ctx };
+                self.walk(tcx, *x, inner, slots, idx, f);
+            }
+            TyKind::Array(x, _) | TyKind::Slice(x) => self.walk(tcx, *x, ctx, slots, idx, f),
+            TyKind::Tuple(ts) => {
+                for &x in ts {
+                    self.walk(tcx, x, ctx, slots, idx, f);
+                }
+            }
+            TyKind::Adt(b, args) => {
+                for j in 0..lifetimes(tcx, *b) {
+                    if let Some(&l) = slots.get(*idx) {
+                        f(l, ctx.xform(self.of(tcx, *b, j)));
+                    }
+                    *idx += 1;
+                }
+                for &x in args {
+                    self.walk(tcx, x, ctx, slots, idx, f);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Relate `a <: b`: for each pair of corresponding region slots push
 /// `(sup, sub)` constraints (`sup: sub`, sup outlives sub). Where the two
 /// types differ structurally (casts, sema's own conventions), the walk
 /// stops, adding nothing: permissive.
-pub fn relate(tcx: &Tcx, pool: &[u32], a: Rty, b: Rty, v: Variance, out: &mut impl FnMut(u32, u32)) {
+pub fn relate(tcx: &Tcx, pool: &[u32], var: &AdtVariance, a: Rty, b: Rty, v: Variance, out: &mut impl FnMut(u32, u32)) {
     let (ka, kb) = (tcx.kind(a.ty), tcx.kind(b.ty));
     match (ka, kb) {
         (TyKind::Ref(ma, xa), TyKind::Ref(mb, xb)) => {
@@ -189,32 +385,39 @@ pub fn relate(tcx: &Tcx, pool: &[u32], a: Rty, b: Rty, v: Variance, out: &mut im
                 outlives(rb, ra, out);
             }
             let inner = if *ma == Mutbl::Mut || *mb == Mutbl::Mut { Variance::Inv } else { v };
-            relate(tcx, pool, a.at(*xa, a.off + 1), b.at(*xb, b.off + 1), inner, out);
+            relate(tcx, pool, var, a.at(*xa, a.off + 1), b.at(*xb, b.off + 1), inner, out);
         }
         (TyKind::RawPtr(m, xa), TyKind::RawPtr(_, xb)) => {
             let inner = if *m == Mutbl::Mut { Variance::Inv } else { v };
-            relate(tcx, pool, a.at(*xa, a.off), b.at(*xb, b.off), inner, out);
+            relate(tcx, pool, var, a.at(*xa, a.off), b.at(*xb, b.off), inner, out);
         }
         (TyKind::Array(xa, _) | TyKind::Slice(xa), TyKind::Array(xb, _) | TyKind::Slice(xb)) => {
-            relate(tcx, pool, a.at(*xa, a.off), b.at(*xb, b.off), v, out);
+            relate(tcx, pool, var, a.at(*xa, a.off), b.at(*xb, b.off), v, out);
         }
         (TyKind::Tuple(ta), TyKind::Tuple(tb)) | (TyKind::Adt(_, ta), TyKind::Adt(_, tb)) => {
             if ta.len() != tb.len() || matches!((ka, kb), (TyKind::Adt(x, _), TyKind::Adt(y, _)) if x != y) {
                 return;
             }
-            // ADTs are covariant in their lifetimes and their arguments
-            // (plan 5.2 item 2, 5.5): the lifetimes are the first slots.
+            // An ADT's lifetimes (its first slots) by their variance, from
+            // its fields; its type arguments covariant (plan 5.2 item 2).
             let lt = if let TyKind::Adt(x, _) = ka { lifetimes(tcx, *x) } else { 0 };
             for i in 0..lt {
+                let TyKind::Adt(x, _) = ka else { break };
                 let (ra, rb) = (a.region(pool, i), b.region(pool, i));
-                outlives(ra, rb, out);
-                if v == Variance::Inv {
-                    outlives(rb, ra, out);
+                let w = if v == Variance::Inv { Var::Co.xform(Var::Inv) } else { Var::Co };
+                match w.xform(var.of(tcx, *x, i)) {
+                    Var::Bi => {}
+                    Var::Co => outlives(ra, rb, out),
+                    Var::Contra => outlives(rb, ra, out),
+                    Var::Inv => {
+                        outlives(ra, rb, out);
+                        outlives(rb, ra, out);
+                    }
                 }
             }
             let (mut oa, mut ob) = (a.off + lt, b.off + lt);
             for (&xa, &xb) in ta.iter().zip(tb.iter()) {
-                relate(tcx, pool, a.at(xa, oa), b.at(xb, ob), v, out);
+                relate(tcx, pool, var, a.at(xa, oa), b.at(xb, ob), v, out);
                 oa += nregions(tcx, xa);
                 ob += nregions(tcx, xb);
             }

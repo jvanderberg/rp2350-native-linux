@@ -140,6 +140,9 @@ pub struct AdtDef {
     pub has_drop: bool,
     pub span: Sp,
     pub file: FileId,
+    /// Type parameters: `Adt(a, args)` has this many args, and the field
+    /// types hold `Param(0..generics)` (`Tcx::field_ty` substitutes).
+    pub generics: u32,
 }
 
 /// The lifetime parameters of a struct or enum (`struct Parser<'a>`),
@@ -217,6 +220,18 @@ pub struct FnDef {
     pub regions: Option<SigRegions>,
     pub span: Sp,
     pub file: FileId,
+    /// Type parameters (`Param(0..generics)`, an impl's first, then the
+    /// fn's own); 0: not generic. A generic fn's body is checked and
+    /// borrow-checked once, on its generic IR; code generation sees only
+    /// its instances.
+    pub generics: u32,
+    /// Bit n: `Param(n)` is bounded by `Copy` (for moves in the generic
+    /// body: [`Tcx::is_copy_in`]).
+    pub copy_params: u64,
+    /// An instance: `(the generic fn, its type arguments)`. Its params and
+    /// ret are concrete, its body a substituted copy of the generic one;
+    /// borrowck skips it, codegen treats it as any `Local` fn.
+    pub instance_of: Option<(FnId, Vec<TyId>)>,
 }
 
 /// A constant object that code refers to by address. Code generation gives
@@ -413,6 +428,17 @@ impl Tcx {
             TyKind::Tuple(ts) => ts.iter().all(|&x| self.is_copy(x)),
             TyKind::Array(x, _) => self.is_copy(*x),
             TyKind::Adt(a, args) => self.adt(*a).is_copy && args.iter().all(|&x| self.is_copy(x)),
+        }
+    }
+    /// `is_copy` inside a generic item, where `Param(n)` is Copy iff bit
+    /// n of `copy_params` is set (`FnDef::copy_params`).
+    pub fn is_copy_in(&self, t: TyId, copy_params: u64) -> bool {
+        match self.kind(t) {
+            TyKind::Param(n) => *n < 64 && copy_params & (1u64 << *n) != 0,
+            TyKind::Tuple(ts) => ts.iter().all(|&x| self.is_copy_in(x, copy_params)),
+            TyKind::Array(x, _) => self.is_copy_in(*x, copy_params),
+            TyKind::Adt(a, args) => self.adt(*a).is_copy && args.iter().all(|&x| self.is_copy_in(x, copy_params)),
+            _ => self.is_copy(t),
         }
     }
     pub fn add_data(&mut self, d: DataDef) -> DataId {

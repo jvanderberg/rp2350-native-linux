@@ -84,6 +84,16 @@ The M1 demo is `rsc hello.rs -o hello` running on the board.
   program.
 - **Slice patterns** use `Proj::ConstIndex` (MIR's ConstantIndex);
   `rest @ ..` uses `Proj::Subslice` (MIR's Subslice).
+- **M5 (design: docs/rsc-m5-sema.md on rsc/sema).** Sema type-checks and
+  builds each generic body once, borrowck checks it once (with opaque
+  `Param`s; `FnDef.copy_params` says which are `Copy`), and sema makes
+  instances: concrete FnDefs with `instance_of`, substituted copies of the
+  generic body, which skip borrowck. Drop elaboration is an IR rewrite
+  (`borrowck::elaborate`, run after `check_body`, before a body is stored
+  or lowered); drop glue is IR that sema synthesizes, and codegen lowers a
+  `Drop` as a call to the type's glue. std-lite is Rust source, embedded
+  at first, then `.rmeta` on SD (moved earlier if embedded headers cost
+  hello more than 300 ms on the board).
 - **Later, not now:** Ryu-style float formatting (about 10× faster, about
   3–4 KB more text), `{:p}`, `RUST_BACKTRACE`.
 

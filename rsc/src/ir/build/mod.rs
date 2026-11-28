@@ -195,15 +195,15 @@ impl<'a> B<'a> {
                 k += 1;
             }
         }
-        // Storage markers only where they matter (G): on user locals, on
-        // temporaries something borrows (a Ref or Subslice of a place based
-        // on the temporary itself, through Field/Index but not a Deref), and
-        // on temporaries holding references (their StorageDead ends the
-        // regions they carry, as in a loop that reborrows into a cursor)
+        // Storage markers only where they matter (G): on user locals, and
+        // on temporaries something borrows (a Ref or Subslice of a place
+        // based on the temporary itself, through Field/Index but not a
+        // Deref). A temporary that only holds a reference needs none
+        // (borrowck's unborrowed_temp_markers_dont_matter checks this).
         let nl = self.body.locals.len();
         let mut keep = alloc::vec![false; nl];
         for (l, d) in self.body.locals.iter().enumerate() {
-            keep[l] = d.kind != LocalKind::Temp || has_refs(&self.s.tcx, d.ty) || self.sc.borrowed.get(l).copied().unwrap_or(false);
+            keep[l] = d.kind != LocalKind::Temp || self.sc.borrowed.get(l).copied().unwrap_or(false);
         }
         let marker = |st: &Stmt| match st.kind {
             StmtKind_::StorageLive(l) | StmtKind_::StorageDead(l) => !keep[l.0 as usize],
@@ -471,7 +471,9 @@ impl<'a> B<'a> {
     }
 
     pub fn use_place(&self, p: Place, ty: TyId) -> Operand {
-        if self.s.tcx.is_copy(ty) {
+        // in a generic body, a `T: Copy` param is copied too
+        let cp = self.s.tcx.func(self.body.func).copy_params;
+        if self.s.tcx.is_copy_in(ty, cp) {
             Operand::Copy(p)
         } else {
             Operand::Move(p)
@@ -580,11 +582,18 @@ impl<'a> B<'a> {
         let mut ty = self.ety(e);
         if adj.reify {
             let op = self.operand_raw(e);
-            let TyKind::FnDef(f, _) = *self.s.tcx.kind(ty) else { return op };
+            let TyKind::FnDef(f, targs) = self.s.tcx.kind(ty).clone() else { return op };
+            let _ = op;
+            let f = match self.s.callee(f, targs) {
+                Callee::Fn(f) => f,
+                _ => {
+                    self.s.unsupported(self.file, span, "a generic fn as a fn pointer inside a generic fn (until M5 step 2)");
+                    f
+                }
+            };
             let fd = self.s.tcx.func(f);
             let fp = TyKind::FnPtr(fd.params.clone(), fd.ret);
             let fp = self.ty(fp);
-            let _ = op;
             return Operand::Const(Const { ty: fp, kind: ConstKind::FnAddr(f) });
         }
         // autoref of `a[r]` (a range): a subslice
@@ -1503,7 +1512,12 @@ impl<'a> B<'a> {
             Res::Fn(fid) => {
                 let ops = args.iter().map(|&a| self.operand(a)).collect();
                 let div = self.s.tcx.func(fid).diverges;
-                self.call_into(Callee::Fn(fid), ops, dest, div, span);
+                let targs = match self.s.tcx.kind(self.ety(f)) {
+                    TyKind::FnDef(_, a) => a.clone(),
+                    _ => Vec::new(),
+                };
+                let c = self.s.callee(fid, targs);
+                self.call_into(c, ops, dest, div, span);
             }
             Res::Ctor(a, v) => {
                 let ops = args.iter().map(|&a| self.operand(a)).collect();
@@ -1539,7 +1553,8 @@ impl<'a> B<'a> {
                     ops.push(self.operand(a));
                 }
                 let div = self.s.tcx.func(f).diverges;
-                self.call_into(Callee::Fn(f), ops, dest, div, span);
+                let c = self.s.callee(f, self.t.margs(e).to_vec());
+                self.call_into(c, ops, dest, div, span);
             }
             Res::Builtin(b @ (Builtin::WriteStr | Builtin::Pad)) => {
                 let r = self.operand(mc.recv);
@@ -1670,7 +1685,7 @@ impl<'a> B<'a> {
         let st = self.ast[s];
         let span = st.sp;
         match st.kind {
-            StmtKind::Let(pat, _, init, els) => self.let_stmt(pat, init, els, span),
+            StmtKind::Let(pat, ann, init, els) => self.let_stmt(pat, ann, init, els, span),
             StmtKind::Expr(x) | StmtKind::Semi(x) => {
                 self.push_scope();
                 let ty = self.ety(x);
@@ -1683,7 +1698,7 @@ impl<'a> B<'a> {
         }
     }
 
-    fn let_stmt(&mut self, pat: ast::PatId, init: Option<ExprId>, els: Option<BlockId>, span: Sp) {
+    fn let_stmt(&mut self, pat: ast::PatId, ann: Option<ast::TyId>, init: Option<ExprId>, els: Option<BlockId>, span: Sp) {
         let pk = self.ast[pat].kind;
         // the simple case: `let x = e;` / `let mut x: T;`
         if let PatKind::Ident { by_ref: false, sub: None, .. } = pk {
@@ -1692,6 +1707,13 @@ impl<'a> B<'a> {
                     let l = self.var(v, span);
                     if let Some(i) = init {
                         self.expr_into(Place::local(l), i);
+                        // `let r: &'static T = ..`: the lifetimes it names, for borrowck
+                        if let Some(t) = ann {
+                            let lt = self.body.locals[l.0 as usize].ty;
+                            if let Some(slots) = self.s.ascribe_slots(self.ast, t, lt, self.body.func, self.file) {
+                                self.stmt(StmtKind_::Ascribe(l, slots), span);
+                            }
+                        }
                     }
                     return;
                 }
@@ -1875,18 +1897,6 @@ pub fn float_const(ty: TyId, ft: FloatTy, f: f64) -> Operand {
         FloatTy::F64 => f.to_bits(),
     };
     Operand::Const(Const { ty, kind: ConstKind::Float(bits) })
-}
-
-/// The successors of a terminator.
-/// Whether `t` holds a reference (somewhere a region lives).
-fn has_refs(tcx: &crate::ty::Tcx, t: TyId) -> bool {
-    match tcx.kind(t) {
-        TyKind::Ref(..) => true,
-        TyKind::Adt(a, ts) => tcx.adt_regions(*a).is_some() || ts.iter().any(|&x| has_refs(tcx, x)),
-        TyKind::Tuple(ts) => ts.iter().any(|&x| has_refs(tcx, x)),
-        TyKind::Array(x, _) | TyKind::Slice(x) | TyKind::RawPtr(_, x) => has_refs(tcx, *x),
-        _ => false,
-    }
 }
 
 /// Calls `f` on each successor of `t`, in order.

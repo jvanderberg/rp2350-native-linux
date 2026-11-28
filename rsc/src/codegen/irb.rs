@@ -108,6 +108,7 @@ impl Crate {
             regions: None,
             span: Sp::default(),
             file: FileId(0),
+            generics: 0, copy_params: 0, instance_of: None,
         });
         FnId(self.tcx.fns.len() as u32 - 1)
     }
@@ -119,7 +120,7 @@ impl Crate {
             .iter()
             .map(|(d, fs)| VariantDef { name: n, fields: fs.iter().map(|&ty| FieldDef { name: None, ty }).collect(), discr: *d })
             .collect();
-        self.tcx.adts.push(AdtDef { name: n, kind, variants, is_copy: true, has_drop: false, span: Sp::default(), file: FileId(0) });
+        self.tcx.adts.push(AdtDef { name: n, kind, variants, is_copy: true, has_drop: false, span: Sp::default(), file: FileId(0), generics: 0 });
         let a = AdtId(self.tcx.adts.len() as u32 - 1);
         self.tcx.intern(TyKind::Adt(a, Vec::new()))
     }

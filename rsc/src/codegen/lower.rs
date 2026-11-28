@@ -323,6 +323,7 @@ impl<'t> Cx<'t> {
                     _ => Err(err("call through a value that is not a fn pointer")),
                 }
             }
+            Callee::Generic(..) => Err(err("a generic call reached codegen")),
         }
     }
 
@@ -824,7 +825,11 @@ impl<'c, 't> Fx<'c, 't> {
     }
 
     fn fn_sym(&self, f: FnId) -> R<Sym> {
-        self.cx.fns.get(f.0 as usize).copied().ok_or_else(|| err("fn id out of range"))
+        match self.cx.fns.get(f.0 as usize).copied() {
+            Some(Sym(u32::MAX)) => Err(err("a generic fn reached codegen")),
+            Some(s) => Ok(s),
+            None => Err(err("fn id out of range")),
+        }
     }
 
     /// An integer constant operand that fits 32 bits, normalized.
@@ -2149,6 +2154,7 @@ impl<'c, 't> Fx<'c, 't> {
                     self.a.blx(R12);
                 }
             }
+            Callee::Generic(..) => return Err(err("a generic call reached codegen")),
         }
         let dead = dest.proj.is_empty() && self.elided[dest.local.0 as usize];
         if let (Ret::Regs(_), false) = (abi.ret, dead) {
@@ -2718,6 +2724,8 @@ impl Session {
                     let name = f.symbol.clone();
                     cx.ext(&name)
                 }
+                // a generic fn: no symbol (only its instances have code)
+                FnKind::Local if f.generics > 0 => Sym(u32::MAX),
                 FnKind::Local => {
                     let global = cx.tcx.lang.entry == Some(FnId(i as u32));
                     cx.obj.declare(f.symbol.as_bytes(), if global { Bind::Global } else { Bind::Local })
@@ -2802,7 +2810,8 @@ impl Session {
         let mut cx = self.take(tcx, &[]);
         Self::declare_new(&mut cx);
         for (i, f) in cx.tcx.fns.iter().enumerate() {
-            if f.kind == FnKind::Local && !self.defined.get(i).copied().unwrap_or(false) {
+            // a generic fn has no body here: only its instances do
+            if f.kind == FnKind::Local && f.generics == 0 && !self.defined.get(i).copied().unwrap_or(false) {
                 let mut e = err("no body for ");
                 e.push_str(&f.symbol);
                 return Err(e);

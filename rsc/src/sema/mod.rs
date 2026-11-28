@@ -35,6 +35,7 @@ pub mod collect;
 pub mod consts;
 pub mod fmt;
 pub mod infer;
+pub mod mono;
 pub mod rt;
 pub mod typeck;
 
@@ -79,6 +80,10 @@ pub trait BodySink {
     /// Called once, when analysis reports its first error (bodies with no
     /// errors of their own still come, to be checked).
     fn failed(&mut self) {}
+    /// A generic fn's body (`FnDef::generics > 0`), to be borrow-checked
+    /// (and printed) but not compiled: analysis keeps it, to instantiate.
+    /// Its instances come later through `body`, `instance_of` set.
+    fn generic_body(&mut self, _tcx: &mut Tcx, _sy: &Interner, _body: &mut Body) {}
 }
 
 /// A sink that keeps every body (tests, and tools that want them all).
@@ -88,6 +93,9 @@ pub struct Collect(pub Vec<Body>);
 impl BodySink for Collect {
     fn body(&mut self, _tcx: &mut Tcx, _sy: &Interner, body: Body) {
         self.0.push(body);
+    }
+    fn generic_body(&mut self, _tcx: &mut Tcx, _sy: &Interner, body: &mut Body) {
+        self.0.push(body.clone());
     }
 }
 
@@ -232,6 +240,9 @@ pub enum FnSrc {
     Display(TyId),
     /// `rs_user_main`.
     Entry,
+    /// An instance of a generic fn (`FnDef::instance_of`), its body a
+    /// substituted copy of the generic one.
+    Instance,
 }
 
 pub struct FnInfo {
@@ -243,6 +254,21 @@ pub struct FnInfo {
     pub params: Vec<ParamInfo>,
     /// `Self` inside an impl.
     pub self_ty: Option<TyId>,
+    /// The signature's lifetime names, for `let` annotations in the body
+    /// (None: it has none).
+    pub lts: Option<alloc::boxed::Box<FnLts>>,
+    /// The type parameters of the impl a method is in (`Param(0..n)`; its
+    /// own come after).
+    pub parent_generics: u32,
+}
+
+/// The lifetimes a body's types can name: the signature's lifetime
+/// parameters, numbered as in its SigRegions (1..; an impl's anonymous
+/// ones are `ANON_LT`), and the region slots of `Self`.
+#[derive(Clone, Debug, Default)]
+pub struct FnLts {
+    pub names: Vec<Sym>,
+    pub self_slots: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -343,8 +369,22 @@ pub struct Sema {
     pub told_failed: bool,
     /// The IR builder's buffers, reused from body to body.
     pub ir_scratch: crate::ir::build::Scratch,
+    /// The type checker's tables and inference variables, likewise.
+    pub tables_scratch: typeck::Tables,
+    pub infer_scratch: infer::Infer,
     /// Synthesized functions whose bodies are still to be built.
     pub synth: Vec<FnId>,
+    /// Instances made, by (generic fn, type arguments).
+    pub instances: alloc::collections::BTreeMap<(FnId, Vec<TyId>), FnId>,
+    /// The IR of each generic fn, borrow-checked, kept to instantiate.
+    pub generic_store: alloc::collections::BTreeMap<FnId, Body>,
+    /// Instances whose bodies are still to be built, with their depth.
+    pub inst_queue: Vec<(FnId, u32)>,
+    /// The depth of the instance being built (0: none).
+    pub inst_depth: u32,
+    pub inst_overflow: bool,
+    /// Instance bodies built.
+    pub instances_built: u32,
 }
 
 /// String building without core::fmt.
@@ -410,7 +450,15 @@ impl Sema {
             bodies: Vec::new(),
             told_failed: false,
             ir_scratch: Default::default(),
+            tables_scratch: Default::default(),
+            infer_scratch: Default::default(),
             synth: Vec::new(),
+            instances: Default::default(),
+            generic_store: Default::default(),
+            inst_queue: Vec::new(),
+            inst_depth: 0,
+            inst_overflow: false,
+            instances_built: 0,
         };
         s.init_prims();
         s
@@ -755,8 +803,21 @@ impl Sema {
             self.told_failed = true;
             sink.failed();
         }
-        for b in core::mem::take(&mut self.bodies) {
-            sink.body(&mut self.tcx, &self.sy, b);
+        for mut b in core::mem::take(&mut self.bodies) {
+            if self.tcx.func(b.func).generics > 0 {
+                sink.generic_body(&mut self.tcx, &self.sy, &mut b);
+                self.generic_store.insert(b.func, b);
+            } else {
+                sink.body(&mut self.tcx, &self.sy, b);
+            }
+        }
+    }
+
+    /// `flush`, then the instances that can be built now.
+    pub fn flush_all(&mut self, sink: &mut dyn BodySink) {
+        self.flush(sink);
+        if self.errors == 0 && !self.inst_queue.is_empty() {
+            self.instantiate_ready(sink);
         }
     }
 
@@ -788,13 +849,13 @@ impl Sema {
             body_ast.clear();
             self.probe(Phase::BodyStart(f));
             self.check_fn(f, &mut body_ast);
-            self.flush(sink);
+            self.flush_all(sink);
             self.probe(Phase::BodyEnd(f));
         }
         if self.errors == 0 {
             crate::ir::build::finish_synthesized_fns(self, sink);
         }
-        self.flush(sink);
+        self.flush_all(sink);
         self.errors == 0
     }
 }

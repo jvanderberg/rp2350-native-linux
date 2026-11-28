@@ -45,6 +45,13 @@ impl Infer {
         self.vars.clear();
     }
 
+    /// Drops a buffer grown big (one big body's), keeping small ones.
+    pub fn trim(&mut self) {
+        if self.vars.capacity() * core::mem::size_of::<Var>() > super::typeck::SCRATCH_MAX {
+            self.vars = alloc::vec::Vec::new();
+        }
+    }
+
     pub fn new_var(&mut self, kind: VarKind) -> TyId {
         self.vars.push(Var { kind, val: None });
         TyId(VAR_BIT | (self.vars.len() as u32 - 1))
@@ -113,6 +120,10 @@ impl Infer {
                     (TyKind::Slice(x), TyKind::Slice(y)) => {
                         let (x, y) = (*x, *y);
                         self.unify(tcx, x, y)
+                    }
+                    (TyKind::FnDef(p, x), TyKind::FnDef(q, y)) if p == q && x.len() == y.len() => {
+                        let pairs: Vec<(TyId, TyId)> = x.iter().copied().zip(y.iter().copied()).collect();
+                        pairs.into_iter().all(|(p, q)| self.unify(tcx, p, q))
                     }
                     (TyKind::Adt(p, x), TyKind::Adt(q, y)) if p == q && x.len() == y.len() => {
                         let pairs: Vec<(TyId, TyId)> = x.iter().copied().zip(y.iter().copied()).collect();

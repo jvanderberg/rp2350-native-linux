@@ -268,6 +268,10 @@ pub enum Callee {
     Fn(FnId),
     /// Through a fn pointer.
     Ptr(Operand),
+    /// A generic fn with type arguments that mention the body's own
+    /// `Param`s: in generic bodies only (borrowck sees it), replaced by
+    /// `Fn(instance)` when the body is instantiated; never reaches codegen.
+    Generic(FnId, Vec<TyId>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

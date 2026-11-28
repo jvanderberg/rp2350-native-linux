@@ -97,6 +97,13 @@ fn corpus_m2() {
 }
 
 #[test]
+fn corpus_m5() {
+    let (n, failed) = check_corpus(&["M5"]);
+    assert!(n >= 2, "only {} M5 programs", n);
+    assert!(failed.is_empty(), "{} of {} failed:\n{}", failed.len(), n, failed.join("\n"));
+}
+
+#[test]
 fn hello_snapshot() {
     let got = ir("fn main() {\n    let n = 6 * 7;\n    println!(\"Hello: {}\", n);\n}\n");
     let want = "\
@@ -168,7 +175,9 @@ fn errors_have_codes() {
     assert_eq!(codes("fn main() { let x = 5u32; let y = -x; }"), ["E0600"]);
     assert_eq!(codes("fn main() { let x = None; }"), ["E0282"]);
     assert_eq!(codes("fn f() -> i32 { return; } fn main() {}"), ["E0069"]);
-    assert_eq!(codes("fn f<T>(x: T) {} fn main() {}"), ["-"]);
+    // generics are M5's; a trait bound other than Copy is step 2's
+    assert_eq!(codes("fn f<T>(x: T) {} fn main() {}"), Vec::<String>::new());
+    assert_eq!(codes("fn f<T: Default>(x: T) {} fn main() {}"), ["-"]);
     assert_eq!(codes("fn main() { let o = Some(1); let Some(x) = o; }"), ["E0005"]);
     assert_eq!(codes("fn f() -> Option<i32> { let r: Result<i32, i32> = Ok(1); let x = r?; Some(x) } fn main() {}"), ["E0277"]);
     assert_eq!(codes("struct S; fn main() { println!(\"{}\", S); }"), ["E0277"]);
@@ -227,7 +236,9 @@ fn regions_of(src: &str, name: &str) -> crate::ty::SigRegions {
 #[test]
 fn sig_regions() {
     let r = regions_of("fn longest<'a>(x: &'a str, y: &'a str) -> &'a str { x } fn main() {}", "rs.longest");
-    assert_eq!((r.count, r.refs), (1, std::vec![1, 1, 1]));
+    assert_eq!((r.count, r.refs, r.elided), (1, std::vec![1, 1, 1], std::vec![]));
+    let r = regions_of("fn mix<'a>(x: &'a str, y: &str, z: &'_ u8) -> &'a str { x } fn main() {}", "rs.mix");
+    assert_eq!((r.count, r.refs, r.elided), (3, std::vec![1, 2, 3, 1], std::vec![2, 3]));
     let r = regions_of("fn f(x: &i32, y: &mut u8) -> i32 { *x } fn main() {}", "rs.f");
     assert_eq!((r.count, r.refs), (2, std::vec![1, 2]));
     let r = regions_of("fn f(x: &str) -> &str { x } fn main() {}", "rs.f");
@@ -286,15 +297,17 @@ fn lifetime_adts() {
     let r = regions_of(&src, "rs.P.me");
     assert_eq!((r.count, r.refs), (1, std::vec![1, 1]));
     let r = regions_of(&src, "rs.P.two");
-    assert_eq!((r.count, r.refs), (3, std::vec![3, 1, 2, 2]));
+    assert_eq!((r.count, r.refs, r.elided), (3, std::vec![3, 1, 2, 2], std::vec![3]));
+    let r = regions_of(&src, "rs.P.new");
+    assert!(r.elided.is_empty());
     let r = regions_of(&src, "rs.el");
-    assert_eq!((r.count, r.refs), (1, std::vec![1, 1]));
+    assert_eq!((r.count, r.refs, r.elided), (1, std::vec![1, 1], std::vec![1]));
     let r = regions_of(&src, "rs.an");
-    assert_eq!((r.count, r.refs), (2, std::vec![1, 2]));
+    assert_eq!((r.count, r.refs, r.elided), (2, std::vec![1, 2], std::vec![1, 2]));
     // `impl P<'_>`: an anonymous impl lifetime, numbered first
     let src = std::format!("{}impl P<'_> {{ fn get<'q>(&self, x: &'q i32) -> &str {{ self.src }} }} fn main() {{}}", p);
     let r = regions_of(&src, "rs.P.get");
-    assert_eq!((r.count, r.refs), (3, std::vec![3, 1, 2, 3]));
+    assert_eq!((r.count, r.refs, r.elided), (3, std::vec![3, 1, 2, 3], std::vec![1, 3]));
 
     // errors
     assert_eq!(codes("struct S { x: &i32 } fn main() {}"), ["E0106"]);
@@ -310,17 +323,47 @@ fn lifetime_adts() {
     assert_eq!(codes(&std::format!("{}fn k(p: P<'z>) {{}} fn main() {{}}", p)), ["E0261"]);
 }
 
+/// `let` annotations naming lifetimes: StmtKind::Ascribe with each slot's.
+#[test]
+fn let_ascribe() {
+    let src = "struct P<'a> { s: &'a str } \
+               impl<'a> P<'a> { fn get(&self) -> &'a str { let t: &'a str = self.s; let me: &Self = self; let _q: Self = P { s: me.s }; t } } \
+               fn f<'x>(v: &'x i32) -> i32 { let a: &'x i32 = v; let b: &i32 = v; let c: (&'static str, &'_ i32) = (\"s\", v); \
+               let n: i32 = 3; let p: P<'static> = P { s: \"k\" }; *a + *b + n + c.0.len() as i32 + p.s.len() as i32 } \
+               fn main() { let r: &'static i32 = &7; println!(\"{} {}\", f(r), P { s: \"z\" }.get()); }";
+    let (c, d) = run(src);
+    let c = c.unwrap_or_else(|| panic!("errors:\n{}", show(&d)));
+    let asc = |name: &str| -> Vec<(u32, Vec<u32>)> {
+        let b = c.bodies.iter().find(|b| c.tcx.func(b.func).symbol == name).unwrap();
+        let mut v = Vec::new();
+        for k in &b.blocks {
+            for st in &k.stmts {
+                if let crate::ir::StmtKind::Ascribe(l, rs) = &st.kind {
+                    v.push((l.0, rs.clone()));
+                }
+            }
+        }
+        v
+    };
+    let m = u32::MAX;
+    assert_eq!(asc("rs.f"), std::vec![(2, std::vec![1]), (4, std::vec![0, m]), (6, std::vec![0])]);
+    assert_eq!(asc("rs.P.get"), std::vec![(2, std::vec![1]), (3, std::vec![m, 1]), (4, std::vec![1])]);
+    assert_eq!(asc("rs.main"), std::vec![(1, std::vec![0])]);
+    assert_eq!(codes("fn g() { let x: &'q i32 = &1; } fn main() {}"), ["E0261"]);
+}
+
 /// Borrowck on the IR of every corpus program: it must accept them all.
 #[test]
 fn corpus_borrowck() {
     let mut bad = Vec::new();
-    for (name, src) in corpus(&["M1", "M2"]) {
+    for (name, src) in corpus(&["M1", "M2", "M3", "M5"]) {
         let (c, d) = run(&src);
         let Some(c) = c else {
             bad.push(std::format!("{}: analysis failed\n{}", name, show(&d)));
             continue;
         };
-        for b in c.bodies.iter() {
+        // instances are checked as their generic bodies (which `Collect` has)
+        for b in c.bodies.iter().filter(|b| c.tcx.func(b.func).instance_of.is_none()) {
             let ds = crate::borrowck::check_body(&c.tcx, b);
             let errs: Vec<&Diag> = ds.iter().filter(|d| d.level == crate::diag::Level::Error).collect();
             if !errs.is_empty() {
@@ -445,4 +488,64 @@ fn main() { let [a, r @ ..] = [1, 2, 3]; let [x, ref y @ ..] = [4u8, 5, 6]; let 
     }
     let (_, d) = run("fn f(s: &[u8]) -> u8 { match s { [] => 0, [_] => 1 } } fn main() {}");
     assert!(d.len() == 1 && d[0].msg.contains("`[_, _, ..]`"), "{}", show(&d));
+}
+
+/// M5 step 1: generic bodies are built once (with `Callee::Generic` for
+/// calls at their own parameters); each concrete use is one instance.
+#[test]
+fn generic_instances() {
+    let src = "fn dup<T: Copy>(x: T) -> (T, T) { (x, x) }\n\
+               fn twice<T: Copy>(x: T) -> (T, T) { dup(x) }\n\
+               struct W<T> { v: T }\n\
+               impl<T> W<T> { fn get(self) -> T { self.v } fn mk<U>(v: T, _u: U) -> W<T> { W { v } } }\n\
+               fn main() { twice(1); twice(2); twice(1u8); dup(true); W::mk(1, 'c').get(); W::<u8>::mk(1, 2u16); }\n";
+    let (c, d) = run(src);
+    let c = c.unwrap_or_else(|| panic!("errors:\n{}", show(&d)));
+    let sym = |b: &Body| c.tcx.func(b.func).symbol.clone();
+    let generic: Vec<String> = c.bodies.iter().filter(|b| c.tcx.func(b.func).generics > 0).map(sym).collect();
+    assert_eq!(generic, ["rs.dup", "rs.twice", "rs.W.get", "rs.W.mk"]);
+    let insts: Vec<&Body> = c.bodies.iter().filter(|b| c.tcx.func(b.func).instance_of.is_some()).collect();
+    // twice<i32>, twice<u8>, dup<i32>, dup<u8>, dup<bool>, get<i32>, mk<i32, char>, mk<u8, u16>
+    assert_eq!(insts.len(), 8, "{:?}", insts.iter().map(|b| sym(b)).collect::<Vec<_>>());
+    let text = crate::ir::print::print_crate(&c.tcx, &c.sy, &c.bodies);
+    // the generic body calls dup at its own T; `x` is copied (T: Copy)
+    assert!(text.contains("rs.dup::<T0>(copy _1)"), "{}", text);
+    for b in insts {
+        let generic_call = b.blocks.iter().any(|bl| matches!(bl.term.kind, crate::ir::TermKind::Call { func: crate::ir::Callee::Generic(..), .. }));
+        assert!(!generic_call, "{}", crate::ir::print::print_body(&c.tcx, &c.sy, b));
+        assert!(b.locals.iter().all(|l| !mono::has_param(&c.tcx, l.ty)));
+    }
+}
+
+#[test]
+fn generic_errors() {
+    assert_eq!(codes("fn main<T>() {}"), ["E0131"]);
+    assert_eq!(codes("fn id<T>(x: T) -> T { x }\nfn main() { id::<i32, u8>(1); }"), ["E0107"]);
+    assert_eq!(codes("fn n<T>() -> Option<T> { None }\nfn main() { let _x = n(); }"), ["E0282"]);
+    assert_eq!(codes("fn f<T>(x: T, y: T) -> bool { x == y }\nfn main() {}"), ["E0369"]);
+    assert_eq!(codes("fn f<T>(x: T) { println!(\"{}\", x); }\nfn main() {}"), ["E0277"]);
+    assert_eq!(codes("fn f<T, T>(x: T) {}\nfn main() {}"), ["E0403"]);
+    let poly = "fn f<T>(x: T, n: u32) -> u32 { if n == 0 { 0 } else { f((x, 1), n - 1) } }\nfn main() { f(1, 3); }";
+    let (_, d) = run(poly);
+    assert!(d.iter().any(|d| d.msg.contains("recursion limit")), "{}", show(&d));
+}
+
+/// Instances and the generic store of the files in `RSC_MEASURE`
+/// (space-separated paths): `cargo test generic_store_report -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn generic_store_report() {
+    let paths = std::env::var("RSC_MEASURE").unwrap_or_default();
+    for p in paths.split_whitespace() {
+        let src = std::fs::read(p).unwrap();
+        let mut s = Sema::new(opts(), Interner::new());
+        let mut sink = Collect::default();
+        let ok = s.run("t.rs", src, &mut sink);
+        let store: usize = s.generic_store.values().map(mono::body_bytes).sum();
+        let all: usize = sink.0.iter().map(mono::body_bytes).sum();
+        std::println!(
+            "{}: ok {}, fns {}, generic bodies {}, instances {}, generic store {} B, all bodies {} B",
+            p, ok, s.tcx.fns.len(), s.generic_store.len(), s.instances_built, store, all
+        );
+    }
 }

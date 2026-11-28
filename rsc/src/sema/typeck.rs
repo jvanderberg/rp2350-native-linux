@@ -117,9 +117,35 @@ pub struct Tables {
     pub params: Vec<Option<VarId>>,
     /// Labels and loops: for each break/continue expr, the loop expr.
     pub targets: Vec<(u32, ExprId)>,
+    /// The type arguments of each call of a generic method, by the method
+    /// call expr's index (a path call's are in its callee's `FnDef` type).
+    pub margs: Vec<(u32, Vec<TyId>)>,
 }
 
+/// The most a reused buffer keeps between bodies (the rest is freed).
+pub const SCRATCH_MAX: usize = 64 * 1024;
+
 impl Tables {
+    /// Drops the buffers grown big (one big body's), keeping small ones.
+    pub fn trim(&mut self) {
+        fn t<T>(v: &mut Vec<T>) {
+            if v.capacity() * core::mem::size_of::<T>() > SCRATCH_MAX {
+                *v = Vec::new();
+            }
+        }
+        t(&mut self.ty);
+        t(&mut self.res);
+        t(&mut self.adj);
+        t(&mut self.pat_ty);
+        t(&mut self.pat_derefs);
+        t(&mut self.pat_res);
+        t(&mut self.vars);
+        t(&mut self.fmts);
+        t(&mut self.params);
+        t(&mut self.targets);
+        t(&mut self.margs);
+    }
+
     pub fn clear(&mut self) {
         self.ty.clear();
         self.res.clear();
@@ -131,6 +157,7 @@ impl Tables {
         self.fmts.clear();
         self.params.clear();
         self.targets.clear();
+        self.margs.clear();
     }
     pub fn ty(&self, e: ExprId) -> TyId {
         self.ty[e.index()]
@@ -143,6 +170,10 @@ impl Tables {
     }
     pub fn fmt(&self, m: u32) -> Option<&FmtPlan> {
         self.fmts.iter().find(|(i, _)| *i == m).map(|(_, p)| p)
+    }
+    /// The type arguments of a generic method call (empty if none).
+    pub fn margs(&self, e: ExprId) -> &[TyId] {
+        self.margs.iter().find(|(i, _)| *i == e.index() as u32).map(|(_, a)| &a[..]).unwrap_or(&[])
     }
     pub fn target(&self, e: ExprId) -> Option<ExprId> {
         self.targets.iter().find(|(i, _)| *i == e.index() as u32).map(|(_, t)| *t)
@@ -215,18 +246,23 @@ impl Sema {
             return;
         }
         self.probe(crate::sema::Phase::BodyParsed(f));
-        let mut tables = Tables::default();
+        // the tables and inference variables of the last body, reused
+        let mut tables = core::mem::take(&mut self.tables_scratch);
         let errors0 = self.errors;
         {
             let mut ck = Ck::new(self, ast, &mut tables, f);
             ck.check_body(f, e);
+            let mut inf = core::mem::take(&mut ck.inf);
+            inf.trim();
+            ck.s.infer_scratch = inf;
         }
         self.probe(crate::sema::Phase::BodyChecked(f));
-        if self.errors != errors0 {
-            return;
+        if self.errors == errors0 {
+            let body = crate::ir::build::build_fn(self, ast, &tables, f, e);
+            self.push_body(body);
         }
-        let body = crate::ir::build::build_fn(self, ast, &tables, f, e);
-        self.push_body(body);
+        tables.trim();
+        self.tables_scratch = tables;
     }
 
     pub fn push_body(&mut self, body: crate::ir::Body) {
@@ -259,11 +295,13 @@ impl<'a> Ck<'a> {
         let sym_name = s.tcx.func(f).symbol.clone();
         let prefix = cat(&[sym_name.strip_prefix("rs.").unwrap_or(&sym_name), "."]);
         let errors0 = s.errors;
+        let mut inf = core::mem::take(&mut s.infer_scratch);
+        inf.clear();
         Ck {
             s,
             ast,
             t,
-            inf: Infer::default(),
+            inf,
             file,
             ret,
             self_ty,
@@ -379,6 +417,15 @@ impl<'a> Ck<'a> {
             }
             self.t.vars[i].ty = self.inf.resolve(&mut self.s.tcx, t, fallback);
         }
+        for i in 0..self.t.margs.len() {
+            for j in 0..self.t.margs[i].1.len() {
+                let t = self.t.margs[i].1[j];
+                if !had_errors && unresolved.is_none() && self.inf.has_vars(&self.s.tcx, t) {
+                    unresolved = Some(self.ast.exprs[self.t.margs[i].0 as usize].sp);
+                }
+                self.t.margs[i].1[j] = self.inf.resolve(&mut self.s.tcx, t, fallback);
+            }
+        }
         if let Some(sp) = unresolved {
             self.err(sp, "E0282", String::from("type annotations needed"));
         }
@@ -484,10 +531,9 @@ impl<'a> Ck<'a> {
                         inner = z;
                     }
                 }
-                (TyKind::FnDef(f, _), TyKind::FnPtr(..)) => {
-                    let fd = self.s.tcx.func(*f);
-                    let fp = TyKind::FnPtr(fd.params.clone(), fd.ret);
-                    let fp = self.mk(fp);
+                (TyKind::FnDef(f, args), TyKind::FnPtr(..)) => {
+                    let (ps, r) = self.sig_of(*f, args);
+                    let fp = self.mk(TyKind::FnPtr(ps, r));
                     if self.unify(fp, t) {
                         self.t.adj[e.index()] = Adjust { reify: true, ..Adjust::default() };
                         return true;
@@ -925,7 +971,13 @@ impl<'a> Ck<'a> {
         let Some(d) = self.s.resolve_path(self.ast, path, self.scope, Ns::Value, self.self_ty, self.file, true) else {
             return self.err_ty();
         };
-        let ty = self.def_value(e, d);
+        let mut ty = self.def_value(e, d);
+        if let Def::Fn(f) = d {
+            if self.s.tcx.func(f).generics > 0 {
+                let args = self.fn_type_args(path, f);
+                ty = self.mk(TyKind::FnDef(f, args));
+            }
+        }
         // `None::<i32>`, `Option::<i32>::None`: the enum's type arguments
         if let Def::Variant(a, _) = d {
             let n = self.s.adtinfo[a.0 as usize].params as usize;
@@ -959,6 +1011,86 @@ impl<'a> Ck<'a> {
         if tys.len() != n {
             let m = cat(&["wrong number of generic arguments: expected ", &crate::sema::num(n as u64), ", found ", &crate::sema::num(tys.len() as u64)]);
             let sp = segs.last().map(|s| s.sp).unwrap_or_default();
+            self.err(sp, "E0107", m);
+            return None;
+        }
+        let mut out = Vec::new();
+        for x in tys {
+            out.push(self.s.resolve_ty(self.ast, x, self.scope, self.self_ty, self.file, Some(&mut self.inf)));
+        }
+        Some(out)
+    }
+
+    /// The parameter and return types of `f` at type arguments `args`.
+    fn sig_of(&mut self, f: FnId, args: &[TyId]) -> (Vec<TyId>, TyId) {
+        let fd = self.s.tcx.func(f);
+        let (ps, r) = (fd.params.clone(), fd.ret);
+        if args.is_empty() {
+            return (ps, r);
+        }
+        let ps = ps.iter().map(|&p| self.s.tcx.subst(p, args)).collect();
+        (ps, self.s.tcx.subst(r, args))
+    }
+
+    /// Fresh variables for the type parameters of `f`: the impl's first,
+    /// then its own, with those the path writes (`f::<T>`, `Pair::<T>::f`,
+    /// `Self::f`) unified in.
+    fn fn_type_args(&mut self, path: ast::PathId, f: FnId) -> Vec<TyId> {
+        let g = self.s.tcx.func(f).generics;
+        let pg = self.s.fninfo[f.0 as usize].parent_generics;
+        let vars: Vec<TyId> = (0..g).map(|_| self.inf.new_var(VarKind::Gen)).collect();
+        let segs: Vec<ast::PathSeg> = self.ast.list(self.ast[path].segs).to_vec();
+        let k = segs.len();
+        if let Some(ga) = segs[k - 1].args {
+            if let Some(own) = self.angle_types(ga, (g - pg) as usize, segs[k - 1].sp) {
+                for (i, t) in own.into_iter().enumerate() {
+                    self.unify(vars[pg as usize + i], t);
+                }
+            }
+        }
+        if pg > 0 && k >= 2 {
+            let impl_self = self.s.fninfo[f.0 as usize].self_ty;
+            let written = if segs[k - 2].name == sym::SELF_UPPER {
+                self.self_ty
+            } else {
+                match (segs[k - 2].args, impl_self.map(|t| self.s.tcx.kind(t).clone())) {
+                    (Some(ga), Some(TyKind::Adt(a, _))) => {
+                        let n = self.s.adtinfo[a.0 as usize].params as usize;
+                        self.angle_types(ga, n, segs[k - 2].sp).map(|args| self.mk(TyKind::Adt(a, args)))
+                    }
+                    _ => None,
+                }
+            };
+            if let (Some(w), Some(is)) = (written, impl_self) {
+                let is = self.s.tcx.subst(is, &vars);
+                if !self.unify(is, w) {
+                    let sp = self.ast.path_sp(path);
+                    self.mismatch(sp, w, is);
+                }
+            }
+        }
+        vars
+    }
+
+    /// The types of `<..>` (lifetimes skipped), checked against `n`.
+    fn angle_types(&mut self, ga: ast::GenericArgsId, n: usize, sp: Sp) -> Option<Vec<TyId>> {
+        let ast::GenericArgs::Angle(l) = self.ast[ga] else {
+            self.s.unsupported(self.file, sp, "parenthesized generic arguments");
+            return None;
+        };
+        let mut tys = Vec::new();
+        for g in self.ast.list(l).to_vec() {
+            match g {
+                ast::GenericArg::Type(x) => tys.push(x),
+                ast::GenericArg::Lifetime(_) => {}
+                _ => {
+                    self.s.unsupported(self.file, sp, "this generic argument");
+                    return None;
+                }
+            }
+        }
+        if tys.len() != n {
+            let m = cat(&["wrong number of generic arguments: expected ", &crate::sema::num(n as u64), ", found ", &crate::sema::num(tys.len() as u64)]);
             self.err(sp, "E0107", m);
             return None;
         }
@@ -1341,8 +1473,11 @@ impl<'a> Ck<'a> {
         match res {
             Res::Fn(fid) => {
                 self.t.res[e.index()] = Res::Fn(fid);
-                let fd = self.s.tcx.func(fid);
-                let (ps, r) = (fd.params.clone(), fd.ret);
+                let targs = match self.kind_of(ft) {
+                    Some(TyKind::FnDef(_, a)) => a,
+                    _ => Vec::new(),
+                };
+                let (ps, r) = self.sig_of(fid, &targs);
                 self.args(e, &ps, &args, "function");
                 return r;
             }
@@ -1375,10 +1510,9 @@ impl<'a> Ck<'a> {
                 self.args(e, &ps, &args, "function");
                 r
             }
-            Some(TyKind::FnDef(fid, _)) => {
+            Some(TyKind::FnDef(fid, targs)) => {
                 self.t.res[e.index()] = Res::Fn(fid);
-                let fd = self.s.tcx.func(fid);
-                let (ps, r) = (fd.params.clone(), fd.ret);
+                let (ps, r) = self.sig_of(fid, &targs);
                 self.args(e, &ps, &args, "function");
                 r
             }
@@ -1419,9 +1553,6 @@ impl<'a> Ck<'a> {
     fn method_call(&mut self, e: ExprId, mc: ast::MethodCallId) -> TyId {
         let mc = self.ast[mc];
         let args: Vec<ExprId> = self.ast.list(mc.args).to_vec();
-        if mc.args_generic.is_some() {
-            self.s.unsupported(self.file, mc.name_sp, "a turbofish on a method (until M5)");
-        }
         let rt = self.expr(mc.recv, None);
         let steps = self.autoderef(rt);
         let p = self.s.p;
@@ -1450,9 +1581,31 @@ impl<'a> Ck<'a> {
                     };
                     self.t.adj[mc.recv.index()] = Adjust { derefs: i as u8, autoref, ..Adjust::default() };
                     self.t.res[e.index()] = Res::Method(f);
-                    let fd = self.s.tcx.func(f);
-                    let (ps, r) = (fd.params[1..].to_vec(), fd.ret);
-                    self.args(e, &ps, &args, "method");
+                    let g = self.s.tcx.func(f).generics;
+                    let pg = self.s.fninfo[f.0 as usize].parent_generics;
+                    let mut targs = Vec::new();
+                    if g > 0 {
+                        targs = (0..g).map(|_| self.inf.new_var(VarKind::Gen)).collect();
+                        if let Some(is) = self.s.fninfo[f.0 as usize].self_ty {
+                            let is = self.s.tcx.subst(is, &targs);
+                            self.unify(is, st);
+                        }
+                        if let Some(ga) = mc.args_generic {
+                            if let Some(own) = self.angle_types(ga, (g - pg) as usize, mc.name_sp) {
+                                for (j, t) in own.into_iter().enumerate() {
+                                    self.unify(targs[pg as usize + j], t);
+                                }
+                            }
+                        }
+                    } else if mc.args_generic.is_some() {
+                        let m = String::from("method takes 0 generic arguments but some were supplied");
+                        self.err(mc.name_sp, "E0107", m);
+                    }
+                    let (ps, r) = self.sig_of(f, &targs);
+                    if !targs.is_empty() {
+                        self.t.margs.push((e.index() as u32, targs));
+                    }
+                    self.args(e, &ps[1..], &args, "method");
                     return r;
                 }
                 Some(TyKind::Str) | Some(TyKind::Slice(_)) | Some(TyKind::Array(..)) => {
