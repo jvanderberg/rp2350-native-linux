@@ -121,14 +121,17 @@ impl<'a> B<'a> {
                 k += 1;
             }
         }
-        let blocks = core::mem::take(&mut self.body.blocks);
+        // every body is kept until code generation: no spare capacity
+        let blocks = core::mem::replace(&mut self.body.blocks, Vec::with_capacity(k as usize));
         for (i, mut blk) in blocks.into_iter().enumerate() {
             if !seen[i] {
                 continue;
             }
             remap(&mut blk.term.kind, &map);
+            blk.stmts.shrink_to_fit();
             self.body.blocks.push(blk);
         }
+        self.body.locals.shrink_to_fit();
         self.body
     }
 
