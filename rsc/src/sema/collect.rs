@@ -20,8 +20,9 @@ use crate::ty::{AdtDef, AdtKind, FieldDef, FnDef, FnKind, VariantDef};
 /// Headers waiting for every name to be defined.
 #[derive(Default)]
 pub struct Pending {
-    /// With the index of their impl's lifetimes in `impl_lts`, if any.
-    fns: Vec<(ItemId, FnId, ScopeId, Option<TyId>, Option<u32>)>,
+    /// With the index of their impl's lifetimes in `impl_lts`, if any, and
+    /// their impl's type parameters (count, Copy bits).
+    fns: Vec<(ItemId, FnId, ScopeId, Option<TyId>, Option<u32>, (u32, u64))>,
     impl_lts: Vec<ImplLts>,
     adts: Vec<(ItemId, AdtId, ScopeId)>,
     consts: Vec<(ItemId, ConstId, ScopeId, Option<TyId>)>,
@@ -290,8 +291,8 @@ impl Sema {
             self.consts[c.0 as usize].ty = t;
         }
         let impl_lts = core::mem::take(&mut pend.impl_lts);
-        for &(it, f, sc, self_ty, il) in core::mem::take(&mut pend.fns).iter() {
-            self.fn_header(ast, it, f, sc, self_ty, il.map(|i| &impl_lts[i as usize]));
+        for &(it, f, sc, self_ty, il, ig) in core::mem::take(&mut pend.fns).iter() {
+            self.fn_header(ast, it, f, sc, self_ty, il.map(|i| &impl_lts[i as usize]), ig);
         }
         for (self_ty, _, f) in core::mem::take(&mut pend.fmt_impls) {
             self.check_fmt_sig(self_ty, f);
@@ -325,14 +326,11 @@ impl Sema {
                     let name = item.name.unwrap_or(sym::UNDERSCORE);
                     let f = self.new_fn(ast, it, fd, name, prefix, file, scope, None);
                     self.define(scope, name, Ns::Value, Def::Fn(f), file, sp);
-                    pend.fns.push((it, f, scope, None, None));
+                    pend.fns.push((it, f, scope, None, None, (0, 0)));
                 }
                 ItemKind::Struct(g, data) => {
                     let name = item.name.unwrap_or(sym::UNDERSCORE);
-                    if self.has_generics(ast, g) {
-                        self.unsupported(file, sp, "a generic struct (until M5)");
-                        continue;
-                    }
+                    let (gsc, ng, _) = self.type_params(ast, g, scope, 0, file);
                     let ctor = match data {
                         VariantData::Unit => CtorKind::Unit,
                         VariantData::Tuple(_) => CtorKind::Tuple,
@@ -340,18 +338,17 @@ impl Sema {
                     };
                     let a = self.new_adt(ast, it, name, AdtKind::Struct, alloc::vec![(name, 0)], alloc::vec![ctor], file);
                     self.adtinfo[a.0 as usize].lifetimes = self.lifetime_count(ast, g);
+                    self.adtinfo[a.0 as usize].params = ng;
+                    self.tcx.adts[a.0 as usize].generics = ng;
                     self.define(scope, name, Ns::Type, Def::Adt(a), file, sp);
                     if ctor != CtorKind::Named {
                         self.define(scope, name, Ns::Value, Def::Variant(a, 0), file, sp);
                     }
-                    pend.adts.push((it, a, scope));
+                    pend.adts.push((it, a, gsc));
                 }
                 ItemKind::Enum(g, vs) => {
                     let name = item.name.unwrap_or(sym::UNDERSCORE);
-                    if self.has_generics(ast, g) {
-                        self.unsupported(file, sp, "a generic enum (until M5)");
-                        continue;
-                    }
+                    let (gsc, ng, _) = self.type_params(ast, g, scope, 0, file);
                     let mut names = Vec::new();
                     let mut ctors = Vec::new();
                     for (i, v) in ast.list(vs).iter().enumerate() {
@@ -364,8 +361,10 @@ impl Sema {
                     }
                     let a = self.new_adt(ast, it, name, AdtKind::Enum, names, ctors, file);
                     self.adtinfo[a.0 as usize].lifetimes = self.lifetime_count(ast, g);
+                    self.adtinfo[a.0 as usize].params = ng;
+                    self.tcx.adts[a.0 as usize].generics = ng;
                     self.define(scope, name, Ns::Type, Def::Adt(a), file, sp);
-                    pend.adts.push((it, a, scope));
+                    pend.adts.push((it, a, gsc));
                 }
                 ItemKind::Const(_, body) | ItemKind::Static(Mutability::Not, _, body) => {
                     let name = item.name.unwrap_or(sym::UNDERSCORE);
@@ -415,6 +414,84 @@ impl Sema {
         ast.list(g.params).iter().filter(|p| matches!(p.kind, ast::GenericParamKind::Lifetime(_))).count() as u32
     }
 
+    /// The type parameters of `g`, numbered from `base` (an impl's come
+    /// first): a child scope of `parent` that names them (`parent` itself if
+    /// there are none), their count, and the bits of those bounded by Copy.
+    /// Other trait bounds wait for M5's traits.
+    fn type_params(&mut self, ast: &Ast, g: Option<ast::GenericsId>, parent: ScopeId, base: u32, file: FileId) -> (ScopeId, u32, u64) {
+        use crate::syntax::ast::{GenericParamKind, WherePred};
+        let gs = ast.generics(g);
+        let mut sc = parent;
+        let mut names: Vec<(Sym, u32)> = Vec::new();
+        let mut copy = 0u64;
+        for gp in ast.list(gs.params) {
+            match gp.kind {
+                GenericParamKind::Type(bounds, default) => {
+                    if sc == parent {
+                        let m = self.module_of(parent);
+                        sc = self.new_scope(Some(parent), m);
+                    }
+                    let idx = base + names.len() as u32;
+                    if names.iter().any(|x| x.0 == gp.name) {
+                        let m = cat(&["the name `", self.sy.str(gp.name), "` is already used for a generic parameter"]);
+                        self.error(file, gp.sp, Some("E0403"), m);
+                    } else {
+                        let t = self.ty(TyKind::Param(idx));
+                        self.define(sc, gp.name, Ns::Type, Def::Prim(t), file, gp.sp);
+                    }
+                    names.push((gp.name, idx));
+                    if default.is_some() {
+                        self.unsupported(file, gp.sp, "a default for a type parameter");
+                    }
+                    copy |= self.param_bounds(ast, bounds, idx, file, gp.sp);
+                }
+                GenericParamKind::Const(..) => self.unsupported(file, gp.sp, "a const generic parameter"),
+                GenericParamKind::Lifetime(_) => {}
+            }
+        }
+        for wp in ast.list(gs.preds) {
+            if let WherePred::Bound(_, t, bounds, sp) = *wp {
+                let idx = match ast[t].kind {
+                    ast::TyKind::Path(p) if ast[p].qself.is_none() => {
+                        let segs = ast.list(ast[p].segs);
+                        match segs {
+                            [s] if s.args.is_none() => names.iter().find(|x| x.0 == s.name).map(|x| x.1),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                match idx {
+                    Some(i) => copy |= self.param_bounds(ast, bounds, i, file, sp),
+                    None => self.unsupported(file, sp, "a `where` bound on a type that is not a type parameter (until M5 step 2)"),
+                }
+            }
+        }
+        (sc, names.len() as u32, copy)
+    }
+
+    /// The bounds of type parameter `idx`: its Copy bit. `Sized` is
+    /// implied; other traits wait for M5 step 2.
+    fn param_bounds(&mut self, ast: &Ast, bounds: ast::List<ast::Bound>, idx: u32, file: FileId, sp: Sp) -> u64 {
+        let mut bits = 0u64;
+        for b in ast.list(bounds) {
+            if let ast::Bound::Trait(_, maybe, path) = *b {
+                let name = ast.list(ast[path].segs).last().map(|s| s.name);
+                let n = name.map(|n| self.sy.get(n)).unwrap_or(b"");
+                if maybe {
+                    self.unsupported(file, sp, "a `?Sized` bound");
+                } else if n == b"Copy" {
+                    if idx < 64 {
+                        bits |= 1u64 << idx;
+                    }
+                } else if n != b"Sized" {
+                    self.unsupported(file, ast.path_sp(path), "a trait bound other than `Copy` (until M5 step 2)");
+                }
+            }
+        }
+        bits
+    }
+
     fn has_generics(&self, ast: &Ast, g: Option<ast::GenericsId>) -> bool {
         let g = ast.generics(g);
         ast.list(g.params).iter().any(|p| !matches!(p.kind, ast::GenericParamKind::Lifetime(_)))
@@ -448,7 +525,7 @@ impl Sema {
             copy_params: 0,
             instance_of: None,
         });
-        self.fninfo.push(FnInfo { src: FnSrc::User, body, file, scope, params: Vec::new(), self_ty, lts: None });
+        self.fninfo.push(FnInfo { src: FnSrc::User, body, file, scope, params: Vec::new(), self_ty, lts: None, parent_generics: 0 });
         FnId(self.tcx.fns.len() as u32 - 1)
     }
 
@@ -708,7 +785,7 @@ impl Sema {
         };
         let tname = if which == FmtTrait::Display { "Display" } else { "Debug" };
         if self.has_generics(ast, im.generics) {
-            self.unsupported(file, item.sp, "a generic impl (until M5)");
+            self.unsupported(file, item.sp, "a generic trait impl (until M5 step 2)");
             return;
         }
         let self_ty = self.resolve_ty(ast, im.self_ty, sc, None, file, None);
@@ -749,7 +826,7 @@ impl Sema {
                     }
                     let f = self.new_fn(ast, sub, fd, name, &pre, file, sc, Some(self_ty));
                     let il = self.impl_lts(ast, im.generics, im.self_ty, self_ty, file, pend);
-                    pend.fns.push((sub, f, sc, Some(self_ty), il));
+                    pend.fns.push((sub, f, sc, Some(self_ty), il, (0, 0)));
                     pend.fmt_impls.push((self_ty, which, f));
                     found = Some(f);
                 }
@@ -784,13 +861,11 @@ impl Sema {
             self.fmt_impl(ast, it, tr, sc, prefix, pend);
             return;
         }
-        if self.has_generics(ast, im.generics) {
-            self.unsupported(file, item.sp, "a generic impl (until M5)");
-            return;
-        }
+        // `impl<T> Pair<T>`: the impl's type parameters, Param(0..k)
+        let (sc, k, icopy) = self.type_params(ast, im.generics, sc, 0, file);
         let self_ty = self.resolve_ty(ast, im.self_ty, sc, None, file, None);
         let adt = match *self.kind(self_ty) {
-            TyKind::Adt(a, _) if self.adtinfo[a.0 as usize].params == 0 => a,
+            TyKind::Adt(a, _) => a,
             _ => {
                 let m = cat(&["cannot define inherent `impl` for `", &self.ty_str(self_ty), "`"]);
                 self.error(file, item.sp, Some("E0116"), m);
@@ -824,7 +899,7 @@ impl Sema {
                         },
                     };
                     self.methods.push(Method { adt, name, def: Def::Fn(f), self_kind: sk });
-                    pend.fns.push((sub, f, sc, Some(self_ty), il));
+                    pend.fns.push((sub, f, sc, Some(self_ty), il, (k, icopy)));
                 }
                 ItemKind::Const(_, body) => {
                     let c = self.new_const(ast, name, body, file, sc, Some(self_ty), si.sp);
@@ -836,14 +911,22 @@ impl Sema {
         }
     }
 
-    fn fn_header(&mut self, ast: &Ast, it: ItemId, f: FnId, sc: ScopeId, self_ty: Option<TyId>, il: Option<&ImplLts>) {
+    #[allow(clippy::too_many_arguments)]
+    fn fn_header(&mut self, ast: &Ast, it: ItemId, f: FnId, sc: ScopeId, self_ty: Option<TyId>, il: Option<&ImplLts>, ig: (u32, u64)) {
         let item = ast[it];
         let file = item.file;
         let ItemKind::Fn(fd) = item.kind else { return };
         let decl = ast[fd];
-        if self.has_generics(ast, decl.generics) {
-            self.unsupported(file, item.sp, "a generic function (until M5)");
-            return;
+        // the fn's own type parameters, after its impl's
+        let (fsc, n, copy) = self.type_params(ast, decl.generics, sc, ig.0, file);
+        let sc = fsc;
+        {
+            let fi = &mut self.fninfo[f.0 as usize];
+            fi.scope = sc;
+            fi.parent_generics = ig.0;
+            let fdef = &mut self.tcx.fns[f.0 as usize];
+            fdef.generics = ig.0 + n;
+            fdef.copy_params = ig.1 | copy;
         }
         if decl.quals.is_async {
             self.unsupported(file, item.sp, "an `async fn`");
@@ -1082,6 +1165,12 @@ impl Sema {
             ast::TyKind::Path(p) => {
                 let segs = ast.list(ast[p].segs);
                 let last = segs.last().copied();
+                // `Self`: the impl's type, its arguments included
+                if let (Some(st), [seg]) = (self_ty, segs) {
+                    if seg.name == sym::SELF_UPPER && seg.args.is_none() && ast[p].qself.is_none() {
+                        return st;
+                    }
+                }
                 match self.resolve_path(ast, p, scope, Ns::Type, self_ty, file, true) {
                     Some(Def::Prim(t)) => t,
                     Some(Def::TyAlias(t)) => t,
@@ -1199,7 +1288,8 @@ impl Sema {
                         }
                     }
                 }
-                WherePred::Bound(_, _, _, sp) => self.unsupported(file, sp, "a `where` bound on a type (until M5)"),
+                // type bounds: `type_params`
+                WherePred::Bound(..) => {}
             }
         }
         bounds

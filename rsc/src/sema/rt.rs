@@ -120,7 +120,7 @@ impl Sema {
             file: FileId(0),
             generics: 0, copy_params: 0, instance_of: None,
         });
-        self.fninfo.push(FnInfo { src: FnSrc::Extern, body: None, file: FileId(0), scope: self.prelude, params: Vec::new(), self_ty: None, lts: None });
+        self.fninfo.push(FnInfo { src: FnSrc::Extern, body: None, file: FileId(0), scope: self.prelude, params: Vec::new(), self_ty: None, lts: None, parent_generics: 0 });
         let id = FnId(self.tcx.fns.len() as u32 - 1);
         self.rt.fns.push((f, id));
         id

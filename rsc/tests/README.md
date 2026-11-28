@@ -75,6 +75,9 @@ of rustc's borrowck codes. Their `//@ expect:` lines come from the oracle.
 `*_lt_*` programs use structs and enums with lifetime parameters (M3):
 borrows held by a struct, slices handed out by a tokenizer struct,
 `Tok<'a>` matched, and the errors a struct's borrow causes.
+`generic_copy_param_ok` and `err_generic_param_moved_twice` (M5) are
+borrowck on a generic body: a `T: Copy` value used twice is copied, a
+plain `T` is moved.
 `stress_1k.rs` is a generated 1,000-line, function-heavy accepted program
 for borrowck's time and memory (`cargo test --release --lib
 borrowck::tests::measure_files -- --ignored --nocapture`).

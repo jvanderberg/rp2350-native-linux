@@ -121,6 +121,10 @@ impl Infer {
                         let (x, y) = (*x, *y);
                         self.unify(tcx, x, y)
                     }
+                    (TyKind::FnDef(p, x), TyKind::FnDef(q, y)) if p == q && x.len() == y.len() => {
+                        let pairs: Vec<(TyId, TyId)> = x.iter().copied().zip(y.iter().copied()).collect();
+                        pairs.into_iter().all(|(p, q)| self.unify(tcx, p, q))
+                    }
                     (TyKind::Adt(p, x), TyKind::Adt(q, y)) if p == q && x.len() == y.len() => {
                         let pairs: Vec<(TyId, TyId)> = x.iter().copied().zip(y.iter().copied()).collect();
                         pairs.into_iter().all(|(p, q)| self.unify(tcx, p, q))
