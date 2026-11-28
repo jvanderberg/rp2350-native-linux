@@ -1794,6 +1794,106 @@ fn main() -> () {
     );
 }
 
+// ---- slice patterns: ConstIndex ----
+
+const SLICE_PAT: &str = "
+fn two(&mut i32, &mut i32);
+fn main() -> () {
+    user mut _1: [i32; 3];
+    temp _2: &mut [i32; 3];
+    user _3: &mut i32;
+    user _4: &mut i32;
+    temp _5: ();
+    temp _6: &mut [i32];
+    temp _7: usize;
+    bb0: {
+        StorageLive(_1);
+        _1 = [const 1, const 2, const 3];
+        _2 = &mut _1;
+        _6 = move _2 as &mut [i32] (Unsize);
+        _7 = Len((*_6));
+        _3 = &mut (*_6)[FIRST];
+        _4 = &mut (*_6)[SECOND];      MARK
+        _5 = two(move _3, move _4) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}";
+
+fn slice_pat(first: &str, second: &str, mark: &str) -> String {
+    SLICE_PAT.replace("FIRST", first).replace("SECOND", second).replace("MARK", mark)
+}
+
+#[test]
+fn slice_pattern_disjoint_elements_ok() {
+    // let [a, b, _] = &mut arr; and [first, .., last] on &mut [T]
+    case_p(&slice_pat("0 of 3", "1 of 3", ""));
+    case_p(&slice_pat("0 of 2", "-1 of 2", ""));
+    case_p(&slice_pat("-1 of 2", "-2 of 2", ""));
+}
+
+#[test]
+fn slice_pattern_same_or_maybe_same_element() {
+    case_p(&slice_pat("1 of 2", "1 of 2", "// ERR E0499"));
+    // [a, ..] and [.., z] on a slice of length >= 1: maybe the same element.
+    case_p(&slice_pat("0 of 1", "-1 of 1", "// ERR E0499"));
+    // A constant index against a variable one overlaps.
+    case_p(&SLICE_PAT.replace("FIRST", "0 of 1").replace("SECOND", "_7").replace("MARK", "// ERR E0499"));
+}
+
+#[test]
+fn slice_pattern_moves() {
+    // let [a, b] = arr; (elements of an array moved out by value) is fine;
+    // using arr afterwards is E0382; [a, ..] = *slice_ref is E0508.
+    case_p(
+        "
+struct S { i32 }
+fn use_s(S, S);
+fn use_arr([S; 2]);
+fn use_one(S);
+fn main() -> () {
+    user _1: [S; 2];
+    user _2: S;
+    user _3: S;
+    temp _4: ();
+    temp _5: S;
+    temp _6: S;
+    bb0: {
+        StorageLive(_1);
+        _5 = S { const 1 };
+        _6 = S { const 2 };
+        _1 = [move _5, move _6];
+        _2 = move _1[0 of 2];
+        _3 = move _1[-1 of 2];
+        _4 = use_s(move _2, move _3) -> bb1;
+    }
+    bb1: {
+        _4 = use_arr(move _1) -> bb2;              // ERR E0382
+    }
+    bb2: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}
+fn f(&[S]) -> () {
+    user _2: S;
+    temp _3: ();
+    bb0: {
+        _2 = move (*_1)[0 of 1];                      // ERR E0508
+        _3 = use_one(move _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
 // ---- drop elaboration (plan 5.4) ----
 
 #[test]
@@ -2355,3 +2455,44 @@ fn main() -> () {
         .as_str(),
     );
 }
+
+/// Per-body time and heap of borrowck on real programs through sema:
+/// cargo test --release --lib borrowck::tests::measure_files -- --ignored --nocapture
+#[test]
+#[ignore]
+fn measure_files() {
+    for f in ["tests/run-pass/big_tokenizer.rs", "tests/run-pass/big_sort.rs", "tests/borrowck/stress_1k.rs"] {
+        let src = std::fs::read(f).unwrap();
+        let mut diags = Vec::new();
+        let opts = crate::sema::Options { edition: crate::syntax::Edition::E2021, overflow_checks: true, probe: None };
+        let k = crate::sema::analyze(f, src, opts, &mut diags).expect("sema");
+        let cfg = Config::default();
+        let (mut total_us, mut worst_heap, mut worst_us) = (0f64, 0usize, 0f64);
+        let mut worst = Stats::default();
+        let mut errors = 0;
+        for b in &k.bodies {
+            let reps = 20;
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                check(&k.tcx, b, &cfg);
+            }
+            let us = t.elapsed().as_secs_f64() * 1e6 / reps as f64;
+            let base = CUR.with(|c| c.get());
+            PEAK.with(|p| p.set(base));
+            let r = check(&k.tcx, b, &cfg);
+            let heap = PEAK.with(|p| p.get()) - base;
+            errors += r.diags.iter().filter(|d| d.level == Level::Error).count();
+            total_us += us;
+            if heap > worst_heap {
+                worst_heap = heap;
+                worst = r.stats.clone();
+                worst_us = us;
+            }
+        }
+        std::println!(
+            "{}: {} bodies, {} errors, borrowck {:.0} us total; largest body: {} points, {} blocks, {} locals, {} loans, {} regions, {:.0} us, heap peak {} B",
+            f, k.bodies.len(), errors, total_us, worst.points, worst.blocks, worst.locals, worst.loans, worst.regions, worst_us, worst_heap
+        );
+    }
+}
+

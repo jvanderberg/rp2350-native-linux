@@ -53,6 +53,21 @@ pub use consts::CVal;
 pub struct Options {
     pub edition: Edition,
     pub overflow_checks: bool,
+    /// Called at each `Phase` (memory measurement; None normally).
+    pub probe: Option<fn(Phase)>,
+}
+
+/// Points in analysis a `probe` sees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Pass 1 parsed (the header AST is live).
+    Parsed,
+    /// Item headers collected and the header AST dropped: what is live now
+    /// is the crate index.
+    Collected,
+    /// Before parsing a body, and after its IR is kept.
+    BodyStart(FnId),
+    BodyEnd(FnId),
 }
 
 /// The result of analysis: the tables and one IR body per local function.
@@ -651,6 +666,12 @@ pub fn analyze(name: &str, src: Vec<u8>, opts: Options, diags: &mut Vec<Diag>) -
 
 impl Sema {
     /// Both passes. False if anything failed.
+    fn probe(&self, p: Phase) {
+        if let Some(f) = self.opts.probe {
+            f(p);
+        }
+    }
+
     pub fn run(&mut self, name: &str, src: Vec<u8>) -> bool {
         use crate::syntax::ast::Ast;
         let file = FileId(self.srcs.len() as u32);
@@ -661,8 +682,10 @@ impl Sema {
         if crate::syntax::has_errors(&self.diags) {
             return false;
         }
+        self.probe(Phase::Parsed);
         self.collect_crate(&hdr, &pf);
         drop(hdr);
+        self.probe(Phase::Collected);
         if self.errors > 0 {
             return false;
         }
@@ -672,7 +695,9 @@ impl Sema {
             let f = self.queue[i];
             i += 1;
             body_ast.clear();
+            self.probe(Phase::BodyStart(f));
             self.check_fn(f, &mut body_ast);
+            self.probe(Phase::BodyEnd(f));
         }
         if self.errors == 0 {
             crate::ir::build::finish_synthesized_fns(self);

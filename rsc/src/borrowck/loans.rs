@@ -149,11 +149,17 @@ impl Checker<'_, '_> {
                 Access::Mutate => "E0506",
                 Access::Move => "E0505",
                 Access::Dead => {
-                    self.dead(i);
+                    self.dead(i, sp);
                     return;
                 }
             };
-            self.rep.err(sp, code, msg(code));
+            let (bb, idx) = self.la.cx.cfg.locate(l.point as usize);
+            let label = match code {
+                "E0499" => "first mutable borrow occurs here",
+                "E0502" => "the other borrow occurs here",
+                _ => "borrow occurs here",
+            };
+            self.rep.err_label(sp, code, msg(code), Some(self.la.cx.span(bb, idx)), label);
             return;
         }
     }
@@ -161,7 +167,7 @@ impl Checker<'_, '_> {
     /// A borrowed local dies (plan 5.2 item 8): E0515 when the loan flows
     /// into the return value, else E0716 for a temporary, E0597 for a
     /// variable. Reported at the borrow, as rustc does.
-    fn dead(&mut self, i: usize) {
+    fn dead(&mut self, i: usize, at: Sp) {
         let cx = self.la.cx;
         let l = &self.la.loans[i];
         let (bb, idx) = cx.cfg.locate(l.point as usize);
@@ -173,7 +179,9 @@ impl Checker<'_, '_> {
         } else {
             "E0597"
         };
-        self.rep.err(sp, code, msg(code));
+        let label = if code == "E0515" { "returns a value referencing this" } else { "dropped here while still borrowed" };
+        let at = if code == "E0515" { None } else { Some(at) };
+        self.rep.err_label(sp, code, msg(code), at, label);
     }
 
     fn place_reads(&mut self, s: &BitSet, p: &Place, sp: Sp) {
@@ -269,7 +277,7 @@ impl Checker<'_, '_> {
                     }
                     let l = &self.la.loans[i];
                     if !l.ignored && !l.place.proj.contains(&Proj::Deref) {
-                        self.dead(i);
+                        self.dead(i, sp);
                     }
                 }
             }

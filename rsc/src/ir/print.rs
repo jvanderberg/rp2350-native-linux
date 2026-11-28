@@ -247,6 +247,13 @@ impl<'a> Printer<'a> {
                     s.push_str(&num(min_length as u64));
                     s.push(']');
                 }
+                Proj::Subslice { from, to, from_end } => {
+                    s.push('[');
+                    s.push_str(&num(from as u64));
+                    s.push_str(if from_end { "..-" } else { ".." });
+                    s.push_str(&num(to as u64));
+                    s.push(']');
+                }
                 Proj::Index(l) => {
                     s.push_str("[_");
                     s.push_str(&num(l.0 as u64));

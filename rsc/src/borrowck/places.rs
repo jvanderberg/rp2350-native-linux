@@ -81,7 +81,7 @@ pub fn project(tcx: &Tcx, pt: PlaceTy, p: Proj) -> Option<PlaceTy> {
     match (p, tcx.kind(r.ty)) {
         (Proj::Deref, TyKind::Ref(_, x)) => Some(PlaceTy { r: r.at(*x, r.off + 1), variant: None }),
         (Proj::Deref, TyKind::RawPtr(_, x)) => Some(PlaceTy { r: r.at(*x, r.off), variant: None }),
-        (Proj::Index(_), TyKind::Array(x, _) | TyKind::Slice(x)) => {
+        (Proj::Index(_) | Proj::ConstIndex { .. }, TyKind::Array(x, _) | TyKind::Slice(x)) => {
             Some(PlaceTy { r: r.at(*x, r.off), variant: None })
         }
         (Proj::Downcast(v), TyKind::Adt(..)) => Some(PlaceTy { r, variant: Some(v) }),
@@ -221,6 +221,13 @@ pub fn conflicts(borrow: &Place, access: &Place, depth: Depth) -> bool {
     for i in 0..n {
         match (b[i], a[i]) {
             (Proj::Deref, Proj::Deref) | (Proj::Index(_), Proj::Index(_)) => {}
+            // An index may be any element: it overlaps a constant one.
+            (Proj::Index(_), Proj::ConstIndex { .. }) | (Proj::ConstIndex { .. }, Proj::Index(_)) => {}
+            (Proj::ConstIndex { .. }, Proj::ConstIndex { .. }) => {
+                if const_index_disjoint(b[i], a[i]) {
+                    return false;
+                }
+            }
             (Proj::Field(x), Proj::Field(y)) | (Proj::Downcast(x), Proj::Downcast(y)) => {
                 if x != y {
                     return false;
@@ -244,6 +251,29 @@ pub fn conflicts(borrow: &Place, access: &Place, depth: Depth) -> bool {
     true
 }
 
+/// Whether two constant indexes into one array or slice name different
+/// elements of every array or slice both patterns matched (rustc's
+/// `place_projection_conflict` for `ConstantIndex`). Counted from the same
+/// end they differ when their offsets do; from opposite ends, the slice is
+/// at least the larger `min_length` long, and the elements may coincide only
+/// if the one from the start reaches the one from the end.
+fn const_index_disjoint(x: Proj, y: Proj) -> bool {
+    let (
+        Proj::ConstIndex { offset: o1, min_length: m1, from_end: e1 },
+        Proj::ConstIndex { offset: o2, min_length: m2, from_end: e2 },
+    ) = (x, y)
+    else {
+        return false;
+    };
+    if e1 == e2 {
+        return o1 != o2;
+    }
+    let (begin, end) = if e1 { (o2, o1) } else { (o1, o2) };
+    let min_length = m1.max(m2);
+    // From the end, element `len - end`; it is at least `min_length - end`.
+    begin < min_length.saturating_sub(end)
+}
+
 /// Assigning `assigned` overwrites what a loan of `borrow` borrowed: the
 /// loan can be forgotten (rustc's `kill_borrows_on_place`, with indexes
 /// assumed distinct).
@@ -258,6 +288,7 @@ pub fn overwrites(borrow: &Place, assigned: &Place) -> bool {
         match (x, y) {
             (Proj::Deref, Proj::Deref) => {}
             (Proj::Field(a), Proj::Field(b)) | (Proj::Downcast(a), Proj::Downcast(b)) if a == b => {}
+            (x @ Proj::ConstIndex { .. }, y @ Proj::ConstIndex { .. }) if x == y => {}
             _ => return false,
         }
     }

@@ -41,8 +41,20 @@ pub struct MovePaths {
     pub root: Vec<u32>,
 }
 
-fn pathable(p: Proj) -> bool {
-    matches!(p, Proj::Field(_) | Proj::Downcast(_))
+/// The move-path step for a projection, if it has one. A `ConstIndex`
+/// reached without a `Deref` is an element of an array (slices are only
+/// behind references), which can be moved out of by a slice pattern; its
+/// key counts from the start, so `[a, ..]` and `[.., z]` name elements
+/// the same way whichever end the pattern counted from.
+fn path_elem(p: Proj) -> Option<Proj> {
+    match p {
+        Proj::Field(_) | Proj::Downcast(_) => Some(p),
+        Proj::ConstIndex { offset, min_length, from_end } => {
+            let offset = if from_end { min_length.wrapping_sub(offset) } else { offset };
+            Some(Proj::ConstIndex { offset, min_length: 0, from_end: false })
+        }
+        _ => None,
+    }
 }
 
 impl MovePaths {
@@ -103,9 +115,9 @@ impl MovePaths {
             return;
         }
         for &e in &p.proj {
-            if !pathable(e) {
+            let Some(e) = path_elem(e) else {
                 return;
-            }
+            };
             cur = match self.child(cur, e) {
                 Some(c) => c,
                 None => {
@@ -148,9 +160,9 @@ impl MovePaths {
             return None;
         }
         for &e in &p.proj {
-            if !pathable(e) {
+            let Some(e) = path_elem(e) else {
                 return Some((cur, false));
-            }
+            };
             match self.child(cur, e) {
                 Some(c) => cur = c,
                 None => return Some((cur, false)),
@@ -368,6 +380,14 @@ pub struct DropElab {
     pub flagged: BitSet,
 }
 
+fn moved_label(at: Option<Sp>, sp: Sp) -> &'static str {
+    if at == Some(sp) {
+        "value moved here, in previous iteration of loop"
+    } else {
+        "value moved here"
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Use {
     /// The place and everything in it (operands, borrows).
@@ -381,6 +401,8 @@ struct Checker<'a, 'c> {
     rep: &'a mut Report,
     mp: &'a MovePaths,
     n: usize,
+    /// The point being checked.
+    at: (usize, usize),
 }
 
 impl Checker<'_, '_> {
@@ -388,7 +410,8 @@ impl Checker<'_, '_> {
     fn path_uninit(&mut self, s: &BitSet, mp: u32, sp: Sp) -> bool {
         let m = mp as usize;
         if s.contains(self.n + m) {
-            self.rep.err(sp, "E0382", "use of moved value");
+            let at = self.move_site(mp);
+            self.rep.err_label(sp, "E0382", "use of moved value", at, moved_label(at, sp));
             true
         } else if s.contains(2 * self.n + m) {
             self.rep.err(sp, "E0381", "used binding isn't initialized");
@@ -396,6 +419,80 @@ impl Checker<'_, '_> {
         } else {
             false
         }
+    }
+
+    /// Whether paths `a` and `b` overlap (one is at or below the other).
+    fn related(&self, a: u32, b: u32) -> bool {
+        let up = |mut x: u32, y: u32| {
+            while x != NO_PATH {
+                if x == y {
+                    return true;
+                }
+                x = self.mp.paths[x as usize].parent;
+            }
+            false
+        };
+        up(a, b) || up(b, a)
+    }
+
+    /// Whether point (bb, idx) moves (or drops) a path overlapping `mp`.
+    fn moves_at(&self, bb: usize, idx: usize, mp: u32) -> bool {
+        let b = &self.cx.body.blocks[bb];
+        let mut hit = false;
+        let mut op = |o: &Operand| {
+            if let Operand::Move(p) = o {
+                if let Some(q) = self.mp.exact(p) {
+                    hit |= moves(self.cx, p) && self.related(q, mp);
+                }
+            }
+        };
+        if idx < b.stmts.len() {
+            if let StmtKind::Assign(_, rv) = &b.stmts[idx].kind {
+                rv_operands(rv, &mut op);
+            }
+        } else {
+            match &b.term.kind {
+                TermKind::Call { args, .. } => args.iter().for_each(&mut op),
+                TermKind::Drop { place, .. } => {
+                    if let Some(q) = self.mp.exact(place) {
+                        hit |= self.related(q, mp);
+                    }
+                }
+                _ => {}
+            }
+        }
+        hit
+    }
+
+    /// The nearest move of `mp` before the current point, searching the CFG
+    /// backwards (only when reporting E0382, for its label).
+    fn move_site(&self, mp: u32) -> Option<Sp> {
+        let cfg = &self.cx.cfg;
+        let mut seen = BitSet::new(cfg.points());
+        let mut work: Vec<(usize, usize)> = Vec::new();
+        let back = |bb: usize, idx: usize, work: &mut Vec<(usize, usize)>| {
+            if idx > 0 {
+                work.push((bb, idx - 1));
+            } else {
+                for &p in cfg.preds(bb) {
+                    let p = p as usize;
+                    work.push((p, self.cx.body.blocks[p].stmts.len()));
+                }
+            }
+        };
+        back(self.at.0, self.at.1, &mut work);
+        while let Some((bb, idx)) = work.pop() {
+            let p = cfg.point(bb, idx);
+            if seen.contains(p) {
+                continue;
+            }
+            seen.insert(p);
+            if self.moves_at(bb, idx, mp) {
+                return Some(self.cx.span(bb, idx));
+            }
+            back(bb, idx, &mut work);
+        }
+        None
     }
 
     fn check_use(&mut self, s: &BitSet, p: &Place, u: Use, sp: Sp) {
@@ -415,7 +512,8 @@ impl Checker<'_, '_> {
                 uninit |= s.contains(2 * n + d as usize);
             });
             if moved {
-                self.rep.err(sp, "E0382", "use of partly moved value");
+                let at = self.move_site(mp);
+                self.rep.err_label(sp, "E0382", "use of partly moved value", at, moved_label(at, sp));
             } else if uninit {
                 self.rep.err(sp, "E0381", "used binding is partly uninitialized");
             }
@@ -446,9 +544,12 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// E0507/E0508/E0509: moves out of a borrow, an array element, or a
-    /// type that implements `Drop`.
+    /// E0507/E0508/E0509: moves out of a borrow, out of an array or slice
+    /// element by index (or of a slice at all), or out of a type that
+    /// implements `Drop`. As rustc, a move through a reference is E0508
+    /// when what the reference points to is an array or a slice.
     fn move_out(&mut self, p: &Place, sp: Sp) {
+        use crate::ty::TyKind;
         let tcx = self.cx.tcx;
         let mut pt = places::PlaceTy { r: self.cx.local_rty[p.local.0 as usize], variant: None };
         let mut index = false;
@@ -456,16 +557,23 @@ impl Checker<'_, '_> {
         for &e in &p.proj {
             match e {
                 Proj::Deref => {
-                    self.rep.err(sp, "E0507", "cannot move out of a borrow");
+                    let target = places::project(tcx, pt, e).map(|t| tcx.kind(t.r.ty));
+                    if matches!(target, Some(TyKind::Array(..) | TyKind::Slice(_))) {
+                        self.rep.err(sp, "E0508", "cannot move out of an array or slice element");
+                    } else {
+                        self.rep.err(sp, "E0507", "cannot move out of a borrow");
+                    }
                     return;
                 }
-                Proj::Index(_) | Proj::ConstIndex { .. } => index = true,
+                Proj::Index(_) | Proj::Subslice { .. } => index = true,
                 Proj::Field(_) => {
-                    if let crate::ty::TyKind::Adt(a, _) = tcx.kind(pt.r.ty) {
+                    if let TyKind::Adt(a, _) = tcx.kind(pt.r.ty) {
                         drop_field |= tcx.adt(*a).has_drop;
                     }
                 }
-                Proj::Downcast(_) => {}
+                // An array element by a slice pattern: a move path of its
+                // own (not reached through a Deref, so not a slice).
+                Proj::ConstIndex { .. } | Proj::Downcast(_) => {}
             }
             match places::project(tcx, pt, e) {
                 Some(n) => pt = n,
@@ -527,6 +635,7 @@ impl Checker<'_, '_> {
     }
 
     fn point(&mut self, s: &BitSet, bb: usize, idx: usize, out: &mut DropElab) {
+        self.at = (bb, idx);
         let body = self.cx.body;
         let b = &body.blocks[bb];
         if idx < b.stmts.len() {
@@ -615,7 +724,7 @@ pub fn check(cx: &Cx, rep: &mut Report, cfg: &Config) -> DropElab {
     let res = dataflow::iterate(&a, cx.body, &cx.cfg);
     rep.stats.note_bytes(flow + mp.bytes());
     let mut state = BitSet::new(4 * n);
-    let mut ck = Checker { cx, rep, mp: &mp, n };
+    let mut ck = Checker { cx, rep, mp: &mp, n, at: (0, 0) };
     for bb in 0..cx.body.blocks.len() {
         dataflow::visit_forward(&a, cx.body, &res, bb, &mut state, |idx, s| ck.point(s, bb, idx, &mut out));
     }

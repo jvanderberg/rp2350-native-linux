@@ -503,7 +503,7 @@ pub fn run(sys: &mut dyn Sys, args: &[&str]) -> i32 {
 /// IR is the only output). Gives the source back for panic locations.
 fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>) -> Option<(crate::ty::Tcx, Vec<crate::ir::Body>, Vec<u8>)> {
     let t0 = sys.now_us();
-    let sopts = crate::sema::Options { edition: opts.edition, overflow_checks: opts.overflow_checks };
+    let sopts = crate::sema::Options { edition: opts.edition, overflow_checks: opts.overflow_checks, probe: None };
     let mut diags = Vec::new();
     let keep = src.clone();
     let krate = crate::sema::analyze(input, src, sopts, &mut diags);
@@ -533,16 +533,16 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>) -> Op
     Some((krate.tcx, krate.bodies, keep))
 }
 
-/// Move and borrow checking (workstream G), body by body. Prints errors and
-/// warnings (the `unchecked:` notes are `-W unchecked`'s, not printed yet);
-/// false when there were errors.
+/// Move and borrow checking (workstream G), body by body. Prints errors,
+/// their labels (as notes) and warnings (the `unchecked:` notes are
+/// `-W unchecked`'s, not printed yet); false when there were errors.
 fn check_borrows(sys: &mut dyn Sys, opts: &Options, input: &str, src: &[u8], krate: &crate::sema::Crate) -> bool {
     use crate::diag::Level;
     let t0 = sys.now_us();
     let mut errors = 0;
     for b in &krate.bodies {
         let mut diags = crate::borrowck::check_body(&krate.tcx, b);
-        diags.retain(|d| d.level != Level::Note);
+        diags.retain(|d| !(d.level == Level::Note && d.msg.starts_with("unchecked:")));
         errors += diags.iter().filter(|d| d.level == Level::Error).count();
         print_diags(sys, input, src, &diags);
     }

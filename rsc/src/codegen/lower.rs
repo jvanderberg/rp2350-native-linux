@@ -385,6 +385,13 @@ fn place_ty(cx: &mut Cx, body: &Body, p: &Place) -> R<TyId> {
                 continue;
             }
             Proj::Index(_) | Proj::ConstIndex { .. } => t = elem_ty(cx, t)?,
+            Proj::Subslice { from, to, from_end } => {
+                // an array's is [T; to - from]; a slice's stays [T]
+                if !from_end {
+                    let e = elem_ty(cx, t)?;
+                    t = cx.tcx.intern(TyKind::Array(e, to.wrapping_sub(from)));
+                }
+            }
             Proj::Downcast(d) => {
                 v = Some(d);
                 continue;
@@ -799,6 +806,17 @@ impl<'c, 't> Fx<'c, 't> {
                     }
                     t = e;
                 }
+                Proj::Subslice { from, to, from_end } => {
+                    // the match has checked the length: no bounds check;
+                    // a slice's new length is ref_of's and len's business
+                    let e = elem_ty(self.cx, t)?;
+                    let es = self.l(e).size;
+                    off += (from * es) as i32;
+                    fat = None;
+                    if !from_end {
+                        t = self.cx.tcx.intern(TyKind::Array(e, to.wrapping_sub(from)));
+                    }
+                }
                 Proj::Index(ix) => {
                     let e = elem_ty(self.cx, t)?;
                     let es = self.l(e).size;
@@ -1142,16 +1160,34 @@ impl<'c, 't> Fx<'c, 't> {
     fn ref_of(&mut self, q: &Place) -> R<()> {
         let qt = self.place_ty(q)?;
         if self.l(qt).class == Class::Unsized {
-            // &*fat: the fat pointer itself
-            let Some((Proj::Deref, pre)) = q.proj.split_last() else {
-                return Err(err("a reference to an unsized place that is not a deref"));
-            };
-            let pre = Place { local: q.local, proj: pre.to_vec() };
-            return self.load_op(&Operand::Copy(pre), R0, R1);
+            // &*fat or a subslice of one: a fat pointer
+            return self.slice_parts(q);
         }
         let (b, o, _) = self.addr_of(q, R0)?;
         self.add_imm(R0, b, o);
         Ok(())
+    }
+
+    /// r0, r1 = the pointer and length of an unsized place: `*fat`, or a
+    /// slice `Subslice` of one.
+    fn slice_parts(&mut self, q: &Place) -> R<()> {
+        match q.proj.split_last() {
+            Some((Proj::Deref, pre)) => {
+                let pre = Place { local: q.local, proj: pre.to_vec() };
+                self.load_op(&Operand::Copy(pre), R0, R1)
+            }
+            Some((&Proj::Subslice { from, to, from_end: true }, pre)) => {
+                let pre = Place { local: q.local, proj: pre.to_vec() };
+                self.slice_parts(&pre)?;
+                let pt = self.place_ty(&pre)?;
+                let e = elem_ty(self.cx, pt)?;
+                let es = self.l(e).size;
+                self.add_imm(R0, R0, (from * es) as i32);
+                self.add_imm(R1, R1, -((from + to) as i32));
+                Ok(())
+            }
+            _ => Err(err("an unsized place that is neither a deref nor a subslice of one")),
+        }
     }
 
     fn len(&mut self, q: &Place, rd: Reg) -> R<()> {
@@ -1159,6 +1195,11 @@ impl<'c, 't> Fx<'c, 't> {
         if let TyKind::Array(_, n) = self.cx.tcx.kind(qt) {
             let n = *n;
             self.a.mov32(ANY, rd, n);
+            return Ok(());
+        }
+        if let Some((Proj::Subslice { .. }, _)) = q.proj.split_last() {
+            self.slice_parts(q)?;
+            self.mov(rd, R1);
             return Ok(());
         }
         let Some((Proj::Deref, pre)) = q.proj.split_last() else {

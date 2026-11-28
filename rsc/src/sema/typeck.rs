@@ -180,6 +180,15 @@ pub struct Ck<'a> {
 }
 
 /// Whether `e` is a place expression (assignable, borrowable in place).
+/// `..` or `name @ ..` in a slice pattern.
+pub fn is_rest_pat(ast: &Ast, p: PatId) -> bool {
+    match ast[p].kind {
+        PatKind::Rest => true,
+        PatKind::Ident { sub: Some(s), .. } => matches!(ast[s].kind, PatKind::Rest),
+        _ => false,
+    }
+}
+
 pub fn is_place(ast: &Ast, e: ExprId) -> bool {
     match ast[e].kind {
         ExprKind::Path(_) | ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Unary(AU::Deref, _) => true,
@@ -1776,6 +1785,54 @@ impl<'a> Ck<'a> {
         }
     }
 
+    /// `[a, b, rest @ .., z]` against an array or a slice.
+    fn slice_pat(&mut self, sp: Sp, pats: &[PatId], t: TyId, bm: Option<Mutbl>, binds: &mut Vec<(Sym, VarId)>, in_or: bool) {
+        let (el, len) = match self.kind_of(t) {
+            Some(TyKind::Array(el, n)) => (el, Some(n)),
+            Some(TyKind::Slice(el)) => (el, None),
+            _ => {
+                let m = cat(&["expected an array or slice, found `", &self.tys(t), "`"]);
+                self.err(sp, "E0529", m);
+                for &x in pats {
+                    let et = self.err_ty();
+                    self.pat(x, et, bm, binds, in_or);
+                }
+                return;
+            }
+        };
+        let rest = pats.iter().position(|&x| is_rest_pat(self.ast, x));
+        let fixed = pats.len() - rest.is_some() as usize;
+        if let Some(n) = len {
+            if rest.is_none() && fixed as u64 != n as u64 {
+                let m = cat(&["pattern requires ", &crate::sema::num(fixed as u64), " elements but array has ", &crate::sema::num(n as u64)]);
+                self.err(sp, "E0527", m);
+            } else if rest.is_some() && fixed as u64 > n as u64 {
+                let m = cat(&["pattern requires at least ", &crate::sema::num(fixed as u64), " elements but array has ", &crate::sema::num(n as u64)]);
+                self.err(sp, "E0528", m);
+            }
+        }
+        for (i, &x) in pats.iter().enumerate() {
+            if Some(i) != rest {
+                self.pat(x, el, bm, binds, in_or);
+                continue;
+            }
+            // `..` itself, or `name @ ..`: the subslice in between
+            if let PatKind::Ident { .. } = self.ast[x].kind {
+                if len.is_some() {
+                    self.s.unsupported(self.file, self.ast[x].sp, "binding the rest of an array pattern");
+                    continue;
+                }
+                if bm.is_none() {
+                    let m = cat(&["the size for values of type `[", &self.tys(el), "]` cannot be known at compilation time"]);
+                    self.err(self.ast[x].sp, "E0277", m);
+                    continue;
+                }
+                let st = self.mk(TyKind::Slice(el));
+                self.pat(x, st, bm, binds, in_or);
+            }
+        }
+    }
+
     fn pat(&mut self, p: PatId, expected: TyId, bm: Option<Mutbl>, binds: &mut Vec<(Sym, VarId)>, in_or: bool) {
         let pt = self.ast[p];
         let sp = pt.sp;
@@ -1994,7 +2051,10 @@ impl<'a> Ck<'a> {
                 }
                 let _ = before;
             }
-            PatKind::Slice(_) => self.s.unsupported(self.file, sp, "a slice pattern"),
+            PatKind::Slice(pats) => {
+                let pats: Vec<PatId> = self.ast.list(pats).to_vec();
+                self.slice_pat(sp, &pats, t, bm, binds, in_or);
+            }
             PatKind::Macro(_) => self.s.unsupported(self.file, sp, "a macro in a pattern"),
             PatKind::Err => {}
         }

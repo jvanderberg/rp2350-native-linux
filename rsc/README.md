@@ -76,6 +76,14 @@ The M1 demo is `rsc hello.rs -o hello` running on the board.
   the body.
 - **No `TyKind::Name` fast path** in the AST. 31.6 B/line for the crate
   index is close enough to the plan's 30.
+- **Bodies stream (phase 2).** sema hands each finished `Body` to a
+  `BodySink`. The driver's sink prints it (`--emit=ir`), borrow-checks it,
+  passes it to `codegen::lower::Session::add_body` and drops it. Codegen
+  declares, as bodies arrive, any fns and data added to `Tcx` since the
+  last body. Measured before streaming: 14.9 MiB of IR for an 11k-line
+  program.
+- **Slice patterns** use `Proj::ConstIndex` (MIR's ConstantIndex);
+  `rest @ ..` uses `Proj::Subslice` (MIR's Subslice).
 - **Later, not now:** Ryu-style float formatting (about 10× faster, about
   3–4 KB more text), `{:p}`, `RUST_BACKTRACE`.
 
