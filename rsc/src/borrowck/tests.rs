@@ -2539,7 +2539,18 @@ fn main() -> () {
 /// Per-body time and heap of borrowck on real programs through sema:
 struct Bk {
     tcx: crate::ty::Tcx,
+    sy: crate::syntax::intern::Interner,
     bodies: Vec<crate::ir::Body>,
+}
+
+/// A file through sema, with all its bodies (None if sema fails).
+fn analyze_file(f: &str) -> Option<Bk> {
+    let src = std::fs::read(f).unwrap();
+    let mut diags = Vec::new();
+    let opts = crate::sema::Options::new(crate::syntax::Edition::E2021);
+    let mut sink = crate::sema::Collect::default();
+    let k = crate::sema::analyze(f, src, opts, &mut diags, &mut sink)?;
+    Some(Bk { tcx: k.tcx, sy: k.sy, bodies: sink.0 })
 }
 
 /// cargo test --release --lib borrowck::tests::measure_files -- --ignored --nocapture
@@ -2553,7 +2564,7 @@ fn measure_files() {
         let opts = crate::sema::Options::new(crate::syntax::Edition::E2021);
         let mut sink = crate::sema::Collect::default();
         let k = crate::sema::analyze(f, src, opts, &mut diags, &mut sink).expect("sema");
-        let k = Bk { tcx: k.tcx, bodies: sink.0 };
+        let k = Bk { tcx: k.tcx, sy: k.sy, bodies: sink.0 };
         let cfg = Config::default();
         let (mut total_us, mut worst_heap, mut worst_us) = (0f64, 0usize, 0f64);
         let mut worst = Stats::default();
@@ -2591,10 +2602,7 @@ fn measure_files() {
 #[ignore]
 fn profile_file() {
     let f = std::env::var("BC_FILE").unwrap_or_else(|_| String::from("tests/borrowck/stress_1k.rs"));
-    let src = std::fs::read(&f).unwrap();
-    let mut diags = Vec::new();
-    let opts = crate::sema::Options { edition: crate::syntax::Edition::E2021, overflow_checks: true, probe: None };
-    let k = crate::sema::analyze(&f, src, opts, &mut diags).unwrap();
+    let k = analyze_file(&f).unwrap();
     let cfg = Config::default();
     let reps: u32 = std::env::var("BC_REPS").ok().and_then(|r| r.parse().ok()).unwrap_or(20);
     CROSSCHECK.with(|c| c.set(false));
@@ -2668,10 +2676,7 @@ fn walk_liveness_matches_dataflow() {
             if f.extension().is_none_or(|e| e != "rs") {
                 continue;
             }
-            let src = std::fs::read(&f).unwrap();
-            let mut diags = Vec::new();
-            let opts = crate::sema::Options { edition: crate::syntax::Edition::E2021, overflow_checks: true, probe: None };
-            let Some(k) = crate::sema::analyze(f.to_str().unwrap(), src, opts, &mut diags) else {
+            let Some(k) = analyze_file(f.to_str().unwrap()) else {
                 continue;
             };
             for b in &k.bodies {
@@ -2713,10 +2718,7 @@ fn walk_liveness_matches_dataflow() {
 #[ignore]
 fn dump_ir() {
     let f = std::env::var("BC_FILE").unwrap();
-    let src = std::fs::read(&f).unwrap();
-    let mut diags = Vec::new();
-    let opts = crate::sema::Options { edition: crate::syntax::Edition::E2021, overflow_checks: true, probe: None };
-    let k = crate::sema::analyze(&f, src, opts, &mut diags).unwrap();
+    let k = analyze_file(&f).unwrap();
     for b in &k.bodies {
         if !check_body(&k.tcx, b).is_empty() {
             std::println!("{}", crate::ir::print::print_body(&k.tcx, &k.sy, b));
