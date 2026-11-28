@@ -74,6 +74,17 @@ impl Sys for HostSys {
     fn heap_stats(&mut self) -> Option<(usize, usize)> {
         None
     }
+
+    fn exe_path(&mut self) -> Option<String> {
+        std::env::current_exe().ok()?.to_str().map(String::from)
+    }
+
+    fn mkdir(&mut self, path: &str) -> Result<(), Errno> {
+        match std::fs::create_dir(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(errno(e)),
+            _ => Ok(()),
+        }
+    }
 }
 
 fn main() {

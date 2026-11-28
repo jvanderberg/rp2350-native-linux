@@ -38,6 +38,15 @@ pub trait Sys {
     /// The allocator's (bytes mapped now, most ever mapped), where rsc has
     /// its own allocator (the board); None on the host.
     fn heap_stats(&mut self) -> Option<(usize, usize)>;
+    /// The running executable's path (`/proc/self/exe`), to find the
+    /// runtime relative to it (plan 6.1); None when unknown.
+    fn exe_path(&mut self) -> Option<String> {
+        None
+    }
+    /// Make a directory (mode 0755); one that already exists is fine.
+    fn mkdir(&mut self, _path: &str) -> Result<(), Errno> {
+        Err(EINVAL)
+    }
 }
 
 /// A short description of an errno value, for messages.
