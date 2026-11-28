@@ -88,6 +88,14 @@ pub enum Proj {
     /// ConstIndex places of one base as disjoint when they name different
     /// elements of every array or slice at least `min_length` long.
     ConstIndex { offset: u32, min_length: u32, from_end: bool },
+    /// The elements `from..to` of an array or slice, from a `rest @ ..`
+    /// pattern binding, as MIR's `Subslice`. On an array (`from_end`
+    /// false) the place has type `[T; to - from]`; on a slice (`from_end`
+    /// true) it is the slice `[from..len - to]`, of type `[T]`. A slice
+    /// place is unsized: it is only ever borrowed (`Rvalue::Ref` of it
+    /// gives a fat pointer). The match has tested the length. Borrowck
+    /// treats it as disjoint from ConstIndex elements outside its range.
+    Subslice { from: u32, to: u32, from_end: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

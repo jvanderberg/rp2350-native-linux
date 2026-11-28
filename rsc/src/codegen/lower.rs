@@ -382,6 +382,7 @@ fn place_ty(cx: &mut Cx, body: &Body, p: &Place) -> R<TyId> {
                 continue;
             }
             Proj::Index(_) | Proj::ConstIndex { .. } => t = elem_ty(cx, t)?,
+            Proj::Subslice { .. } => return Err(err("Subslice places are not lowered yet")),
             Proj::Downcast(d) => {
                 v = Some(d);
                 continue;
@@ -759,6 +760,7 @@ impl<'c, 't> Fx<'c, 't> {
                     continue;
                 }
                 Proj::ConstIndex { .. } => return Err(err("ConstIndex places are not lowered yet")),
+                Proj::Subslice { .. } => return Err(err("Subslice places are not lowered yet")),
                 Proj::Index(ix) => {
                     let e = elem_ty(self.cx, t)?;
                     let es = self.l(e).size;

@@ -565,7 +565,7 @@ impl Checker<'_, '_> {
                     }
                     return;
                 }
-                Proj::Index(_) => index = true,
+                Proj::Index(_) | Proj::Subslice { .. } => index = true,
                 Proj::Field(_) => {
                     if let TyKind::Adt(a, _) = tcx.kind(pt.r.ty) {
                         drop_field |= tcx.adt(*a).has_drop;
