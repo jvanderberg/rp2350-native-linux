@@ -77,7 +77,8 @@ if concrete, back to sema if generic.
 **Tables, inside sema.**
 - `TraitDef`: name, generic count, items (method declarations as FnDefs with
   `Self` = `Param(0)`, plus default bodies), associated type names,
-  supertraits.
+  supertraits. A declaration's FnDef has `generics > 0` (Self at least), so
+  codegen skips it, as it skips every generic original (F).
 - `ImplDef`: generics, `trait_ref` (TraitId and args), `self_ty` with
   `Param`s, method FnIds by trait item, associated type values.
 - Lookups go by trait and by the self type's head (ADT, primitive, ref): a
@@ -123,6 +124,11 @@ if concrete, back to sema if generic.
 concrete type, calling a user `impl Drop`'s `drop` first, then dropping the
 fields. Codegen lowers `TermKind::Drop` on a type to a call of its glue,
 found through `Tcx::drop_glue`.
+- Each glue fn is `fn(&mut T)` returning `()`.
+- `Tcx::drop_glue` has an entry for **every** concrete type that needs a drop,
+  so a lookup miss means no drop needed.
+- Instantiation removes the Drops of types that need none, so codegen never
+  sees a Drop it can't call.
 - `derive(Debug)` becomes a synthesized impl, like `rs.eq.N` today.
 
 ## 3. Std-lite: where it lives
@@ -131,7 +137,9 @@ found through `Tcx::drop_glue`.
 compiled once on the host by rsc into two files on SD:
 - `std.rmeta`: string table, type table, items and signatures, the trait and
   impl tables, and the IR blobs of generic and `#[inline]` functions;
-- `libstd.a`: its non-generic code, such as String's methods.
+- `libstd.a`: its non-generic code, such as String's methods, bound Global
+  to match the user crate's Extern symbols (a FnDef `exported` flag, added at
+  step 6).
 
 On the board, the `.rmeta` index is read with `pread` and blobs are fetched
 on demand.
