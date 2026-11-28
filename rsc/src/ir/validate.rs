@@ -38,6 +38,27 @@ fn has_var(tcx: &Tcx, t: TyId) -> bool {
     }
 }
 
+/// Whether `t` is `g` with `Param(n)` replaced by `args[n]` (no interning).
+fn substs_to(tcx: &Tcx, t: TyId, g: TyId, args: &[TyId]) -> bool {
+    if let TyKind::Param(n) = tcx.kind(g) {
+        return args.get(*n as usize) == Some(&t);
+    }
+    if t == g {
+        return true;
+    }
+    let all = |a: &[TyId], b: &[TyId]| a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| substs_to(tcx, x, y, args));
+    match (tcx.kind(t), tcx.kind(g)) {
+        (TyKind::Tuple(a), TyKind::Tuple(b)) => all(a, b),
+        (TyKind::Ref(m, x), TyKind::Ref(n, y)) | (TyKind::RawPtr(m, x), TyKind::RawPtr(n, y)) => m == n && substs_to(tcx, *x, *y, args),
+        (TyKind::Array(x, n), TyKind::Array(y, k)) => n == k && substs_to(tcx, *x, *y, args),
+        (TyKind::Slice(x), TyKind::Slice(y)) => substs_to(tcx, *x, *y, args),
+        (TyKind::Adt(a, x), TyKind::Adt(b, y)) => a == b && all(x, y),
+        (TyKind::FnDef(a, x), TyKind::FnDef(b, y)) => a == b && all(x, y),
+        (TyKind::FnPtr(x, r), TyKind::FnPtr(y, q)) => all(x, y) && substs_to(tcx, *r, *q, args),
+        _ => false,
+    }
+}
+
 pub fn validate(tcx: &Tcx, b: &Body) -> Result<(), String> {
     let mut v = V { tcx, b, err: None, at: (0, 0) };
     v.check();
@@ -394,6 +415,29 @@ impl<'a> V<'a> {
                         if let Some(t) = self.op_ty(o) {
                             if !matches!(tcx.kind(t), TyKind::FnPtr(..)) {
                                 self.fail("a call through a value that is not a fn pointer");
+                            }
+                        }
+                    }
+                    Callee::Generic(f, targs) => {
+                        let fd = tcx.func(*f);
+                        if fd.generics as usize != targs.len() || fd.instance_of.is_some() {
+                            self.fail("a generic call with the wrong number of type arguments");
+                            return;
+                        }
+                        if fd.params.len() != args.len() {
+                            self.fail("a call with the wrong number of arguments");
+                            return;
+                        }
+                        for (i, t) in ats.iter().enumerate() {
+                            if let Some(t) = t {
+                                if !substs_to(tcx, *t, fd.params[i], targs) {
+                                    self.fail("type mismatch: generic call argument");
+                                }
+                            }
+                        }
+                        if let Some(d) = dt {
+                            if !substs_to(tcx, d, fd.ret, targs) {
+                                self.fail("type mismatch: generic call destination");
                             }
                         }
                     }

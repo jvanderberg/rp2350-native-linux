@@ -348,6 +348,7 @@ impl Parser {
             has_drop: drop,
             span: Sp::default(),
             file: FileId(0),
+            generics: 0,
         });
         self.lifetimes.clear();
         if self.eat("<") {
@@ -699,6 +700,7 @@ impl Parser {
             regions: Some(sig.clone()),
             span: Sp { lo: line, hi: line + 1 },
             file: FileId(0),
+            generics: 0, copy_params: 0, instance_of: None,
         });
         if !has_body {
             self.expect(";");
@@ -887,7 +889,7 @@ pub fn parse(src: &str) -> TestCrate {
                 discr: i as i64,
             })
             .collect();
-        p.tcx.adts.push(AdtDef { name: SYM, kind: AdtKind::Enum, variants, is_copy: true, has_drop: false, span: Sp::default(), file: FileId(0) });
+        p.tcx.adts.push(AdtDef { name: SYM, kind: AdtKind::Enum, variants, is_copy: true, has_drop: false, span: Sp::default(), file: FileId(0), generics: 0 });
     }
     p.tcx.lang.option = Some(AdtId(0));
     p.tcx.lang.result = Some(AdtId(1));

@@ -471,7 +471,9 @@ impl<'a> B<'a> {
     }
 
     pub fn use_place(&self, p: Place, ty: TyId) -> Operand {
-        if self.s.tcx.is_copy(ty) {
+        // in a generic body, a `T: Copy` param is copied too
+        let cp = self.s.tcx.func(self.body.func).copy_params;
+        if self.s.tcx.is_copy_in(ty, cp) {
             Operand::Copy(p)
         } else {
             Operand::Move(p)
@@ -580,11 +582,18 @@ impl<'a> B<'a> {
         let mut ty = self.ety(e);
         if adj.reify {
             let op = self.operand_raw(e);
-            let TyKind::FnDef(f, _) = *self.s.tcx.kind(ty) else { return op };
+            let TyKind::FnDef(f, targs) = self.s.tcx.kind(ty).clone() else { return op };
+            let _ = op;
+            let f = match self.s.callee(f, targs) {
+                Callee::Fn(f) => f,
+                _ => {
+                    self.s.unsupported(self.file, span, "a generic fn as a fn pointer inside a generic fn (until M5 step 2)");
+                    f
+                }
+            };
             let fd = self.s.tcx.func(f);
             let fp = TyKind::FnPtr(fd.params.clone(), fd.ret);
             let fp = self.ty(fp);
-            let _ = op;
             return Operand::Const(Const { ty: fp, kind: ConstKind::FnAddr(f) });
         }
         // autoref of `a[r]` (a range): a subslice
@@ -1503,7 +1512,12 @@ impl<'a> B<'a> {
             Res::Fn(fid) => {
                 let ops = args.iter().map(|&a| self.operand(a)).collect();
                 let div = self.s.tcx.func(fid).diverges;
-                self.call_into(Callee::Fn(fid), ops, dest, div, span);
+                let targs = match self.s.tcx.kind(self.ety(f)) {
+                    TyKind::FnDef(_, a) => a.clone(),
+                    _ => Vec::new(),
+                };
+                let c = self.s.callee(fid, targs);
+                self.call_into(c, ops, dest, div, span);
             }
             Res::Ctor(a, v) => {
                 let ops = args.iter().map(|&a| self.operand(a)).collect();
@@ -1539,7 +1553,8 @@ impl<'a> B<'a> {
                     ops.push(self.operand(a));
                 }
                 let div = self.s.tcx.func(f).diverges;
-                self.call_into(Callee::Fn(f), ops, dest, div, span);
+                let c = self.s.callee(f, self.t.margs(e).to_vec());
+                self.call_into(c, ops, dest, div, span);
             }
             Res::Builtin(b @ (Builtin::WriteStr | Builtin::Pad)) => {
                 let r = self.operand(mc.recv);

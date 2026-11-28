@@ -579,9 +579,8 @@ struct Front<'a> {
     warn_unchecked: bool,
 }
 
-impl crate::sema::BodySink for Front<'_> {
-    fn body(&mut self, tcx: &mut crate::ty::Tcx, sy: &crate::syntax::intern::Interner, body: crate::ir::Body) {
-        use crate::diag::Level;
+impl Front<'_> {
+    fn print_ir(&mut self, tcx: &crate::ty::Tcx, sy: &crate::syntax::intern::Interner, body: &crate::ir::Body) {
         if self.emit_ir {
             // a blank line between bodies, as print_crate
             let mut text = String::new();
@@ -589,14 +588,18 @@ impl crate::sema::BodySink for Front<'_> {
                 text.push('\n');
             }
             self.ir_bodies += 1;
-            text.push_str(&crate::ir::print::print_body(tcx, sy, &body));
+            text.push_str(&crate::ir::print::print_body(tcx, sy, body));
             match &mut self.ir_text {
                 Some(t) => t.extend_from_slice(text.as_bytes()),
                 None => self.sys.stdout(text.as_bytes()),
             }
         }
+    }
+
+    fn borrowck(&mut self, tcx: &crate::ty::Tcx, body: &crate::ir::Body) {
+        use crate::diag::Level;
         let t0 = self.sys.now_us();
-        let mut diags = crate::borrowck::check_body(tcx, &body);
+        let mut diags = crate::borrowck::check_body(tcx, body);
         self.bc_us += self.sys.now_us() - t0;
         // the `unchecked:` notes are `-W unchecked`'s: warnings with it,
         // dropped without it
@@ -612,7 +615,17 @@ impl crate::sema::BodySink for Front<'_> {
         self.bc_errors += errs;
         self.bc_diags.extend(diags);
         if errs > 0 {
-            self.failed();
+            crate::sema::BodySink::failed(self);
+        }
+    }
+}
+
+impl crate::sema::BodySink for Front<'_> {
+    fn body(&mut self, tcx: &mut crate::ty::Tcx, sy: &crate::syntax::intern::Interner, body: crate::ir::Body) {
+        self.print_ir(tcx, sy, &body);
+        // an instance was borrow-checked as its generic body
+        if tcx.func(body.func).instance_of.is_none() {
+            self.borrowck(tcx, &body);
         }
         if self.failed {
             return;
@@ -628,6 +641,11 @@ impl crate::sema::BodySink for Front<'_> {
                 self.session = None;
             }
         }
+    }
+
+    fn generic_body(&mut self, tcx: &mut crate::ty::Tcx, sy: &crate::syntax::intern::Interner, body: &mut crate::ir::Body) {
+        self.print_ir(tcx, sy, body);
+        self.borrowck(tcx, body);
     }
 
     fn failed(&mut self) {
