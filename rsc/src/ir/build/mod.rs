@@ -195,15 +195,15 @@ impl<'a> B<'a> {
                 k += 1;
             }
         }
-        // Storage markers only where they matter (G): on user locals, on
-        // temporaries something borrows (a Ref or Subslice of a place based
-        // on the temporary itself, through Field/Index but not a Deref), and
-        // on temporaries holding references (their StorageDead ends the
-        // regions they carry, as in a loop that reborrows into a cursor)
+        // Storage markers only where they matter (G): on user locals, and
+        // on temporaries something borrows (a Ref or Subslice of a place
+        // based on the temporary itself, through Field/Index but not a
+        // Deref). A temporary that only holds a reference needs none
+        // (borrowck's unborrowed_temp_markers_dont_matter checks this).
         let nl = self.body.locals.len();
         let mut keep = alloc::vec![false; nl];
         for (l, d) in self.body.locals.iter().enumerate() {
-            keep[l] = d.kind != LocalKind::Temp || has_refs(&self.s.tcx, d.ty) || self.sc.borrowed.get(l).copied().unwrap_or(false);
+            keep[l] = d.kind != LocalKind::Temp || self.sc.borrowed.get(l).copied().unwrap_or(false);
         }
         let marker = |st: &Stmt| match st.kind {
             StmtKind_::StorageLive(l) | StmtKind_::StorageDead(l) => !keep[l.0 as usize],
@@ -1875,18 +1875,6 @@ pub fn float_const(ty: TyId, ft: FloatTy, f: f64) -> Operand {
         FloatTy::F64 => f.to_bits(),
     };
     Operand::Const(Const { ty, kind: ConstKind::Float(bits) })
-}
-
-/// The successors of a terminator.
-/// Whether `t` holds a reference (somewhere a region lives).
-fn has_refs(tcx: &crate::ty::Tcx, t: TyId) -> bool {
-    match tcx.kind(t) {
-        TyKind::Ref(..) => true,
-        TyKind::Adt(a, ts) => tcx.adt_regions(*a).is_some() || ts.iter().any(|&x| has_refs(tcx, x)),
-        TyKind::Tuple(ts) => ts.iter().any(|&x| has_refs(tcx, x)),
-        TyKind::Array(x, _) | TyKind::Slice(x) | TyKind::RawPtr(_, x) => has_refs(tcx, *x),
-        _ => false,
-    }
 }
 
 /// Calls `f` on each successor of `t`, in order.
