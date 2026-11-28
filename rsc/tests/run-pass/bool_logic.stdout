@@ -1,0 +1,15 @@
+no(1)
+-> false
+yes(3)
+-> true
+yes(5)
+no(6)
+-> false
+no(7)
+yes(8)
+-> true
+no(9)
+no(10)
+yes(11)
+-> true
+true true

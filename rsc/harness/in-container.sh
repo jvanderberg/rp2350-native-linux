@@ -1,0 +1,53 @@
+#!/bin/bash
+# in-container.sh OUT [RSRT]: the half of the differential harness that runs in the
+# rp2350-native-tcc image (run.sh starts it; qemu-arm and the cross tcc
+# are there, Rust is not). OUT is the harness directory as the container
+# sees it (/native/rsc/target/harness).
+#
+#   OUT/oracle/NAME        rustc's executable (armv7-unknown-linux-musleabi)
+#   OUT/cand/NAME.o        rsc-host's object, when it made one
+# For each, NAME.stdout, NAME.stderr and NAME.status are written next to it;
+# a candidate's link errors go to OUT/cand/NAME.lerr. The candidate is
+# linked as the board's cc links: the cross tcc (XB, the rp2350-native-work
+# volume's tcc-cross-board), the board's musl sysroot and librsrt.a (RSRT,
+# default /native/rsc/runtime/librsrt.a, when it exists), with -g so
+# check-atrans.py could read it.
+set -u
+OUT=${1:?usage: in-container.sh OUT [RSRT]}
+XB=${XB:-/work/tcc-cross-board}
+XTCC="$XB/armv7m-tcc -B$XB/B"
+RSRT=${2:-/native/rsc/runtime/librsrt.a}
+TIMEOUT=${TIMEOUT:-10}
+# scratch for the links, in the volume (the infra workstream's own name)
+W=/work/rsc-infra-run
+rm -rf "$W"
+mkdir -p "$W"
+
+run() {	# run() BASE EXE: qemu-arm EXE, its results next to BASE
+	timeout "$TIMEOUT" qemu-arm "$2" > "$1.stdout" 2> "$1.stderr" < /dev/null
+	echo $? > "$1.status"
+}
+
+n_oracle=0
+for exe in "$OUT"/oracle/*; do
+	case $exe in *.*) continue ;; esac
+	[ -x "$exe" ] || continue
+	run "$exe" "$exe"
+	n_oracle=$((n_oracle + 1))
+done
+
+n_cand=0
+rsrt=
+if [ -f "$RSRT" ]; then rsrt=$RSRT; else echo "in-container: no $RSRT: candidates are linked without librsrt.a" >&2; fi
+for obj in "$OUT"/cand/*.o; do
+	[ -f "$obj" ] || continue
+	base=${obj%.o}
+	name=${base##*/}
+	rm -f "$base.stdout" "$base.stderr" "$base.status" "$base.lerr"
+	if ! $XTCC -g -o "$W/$name" "$obj" $rsrt 2> "$base.lerr"; then
+		continue
+	fi
+	run "$base" "$W/$name"
+	n_cand=$((n_cand + 1))
+done
+echo "in-container: ran $n_oracle oracle and $n_cand candidate programs"

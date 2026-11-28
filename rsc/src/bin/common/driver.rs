@@ -1,0 +1,553 @@
+//! The driver, shared by the board binary (`src/bin/rsc/`) and the host one
+//! (`src/bin/host.rs`), which include this file with `#[path]`. It knows
+//! the command line; everything it touches goes through `Sys`.
+//!
+//! Phase 1: it parses the options, reads the input and reports on it. It
+//! compiles nothing yet: with an output requested (`-o`, `-c`, `--emit`)
+//! it says so and exits 1.
+//!
+//! No `core::fmt` here (plan 6.1): text is built with `Out`.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use rsc::sys::{errno_text, Sys};
+
+pub const VERSION: &str = "rsc 0.0.1 (phase 1: no compilation)";
+
+/// Exit statuses, as rustc's: 0 success, 1 a compile error; 2 a usage
+/// error; 101 an internal error (a panic in rsc).
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_ERROR: i32 = 1;
+pub const EXIT_USAGE: i32 = 2;
+
+const USAGE: &str = "usage: rsc [OPTIONS] INPUT.rs
+  -o PATH                 output file (default: INPUT without .rs)
+  -c                      object file only (--emit=obj)
+  --emit=KIND[,KIND]      link (default), obj, metadata, ir, lir, listing
+  --parse-only            parse, then stop
+  --edition 2021|2024     the language edition (default 2021)
+  -C overflow-checks=on|off
+  -O, -C opt-level=N      accepted and ignored: rsc has one level
+  -g                      keep the symbol table at link time
+  -W unchecked            say where borrow checking was skipped
+  -Z time-passes          pass times and peak memory, to stderr
+  -Z spawn -- PROG ARG..  run PROG, wait, report its status (a test of spawn)
+  -Z alloc-stress         exercise the allocator, check it, report (a test)
+  -V, --version
+  -h, --help
+";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edition {
+    E2021,
+    E2024,
+}
+
+pub const EMIT_LINK: u8 = 1;
+pub const EMIT_OBJ: u8 = 2;
+pub const EMIT_METADATA: u8 = 4;
+pub const EMIT_IR: u8 = 8;
+pub const EMIT_LIR: u8 = 16;
+pub const EMIT_LISTING: u8 = 32;
+
+#[derive(Debug)]
+pub struct Options<'a> {
+    pub input: Option<&'a str>,
+    pub output: Option<&'a str>,
+    /// EMIT_* bits; 0 means "not given" (link, or nothing in phase 1)
+    pub emit: u8,
+    pub parse_only: bool,
+    pub edition: Edition,
+    pub overflow_checks: bool,
+    pub debug: bool,
+    pub warn_unchecked: bool,
+    pub time_passes: bool,
+    pub spawn: Option<&'a [&'a str]>,
+    pub alloc_stress: bool,
+    pub help: bool,
+    pub version: bool,
+}
+
+/// Text built without core::fmt.
+pub struct Out(pub Vec<u8>);
+
+impl Out {
+    pub fn new() -> Out {
+        Out(Vec::new())
+    }
+    pub fn s(&mut self, s: &str) -> &mut Out {
+        self.0.extend_from_slice(s.as_bytes());
+        self
+    }
+    pub fn u(&mut self, mut v: u64) -> &mut Out {
+        let mut b = [0u8; 20];
+        let mut i = b.len();
+        loop {
+            i -= 1;
+            b[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        self.0.extend_from_slice(&b[i..]);
+        self
+    }
+    pub fn i(&mut self, v: i64) -> &mut Out {
+        if v < 0 {
+            self.s("-");
+        }
+        self.u(v.unsigned_abs())
+    }
+    pub fn as_str(&self) -> &str {
+        // only ever extended with str and ASCII digits
+        core::str::from_utf8(&self.0).unwrap_or("")
+    }
+}
+
+fn err(sys: &mut dyn Sys, msg: &str) {
+    sys.stderr("rsc: error: ");
+    sys.stderr(msg);
+    sys.stderr("\n");
+}
+
+fn usage_err(sys: &mut dyn Sys, msg: &str, arg: &str) -> Result<Options<'static>, i32> {
+    let mut o = Out::new();
+    o.s(msg).s(": ").s(arg).s("\n");
+    sys.stderr("rsc: error: ");
+    sys.stderr(o.as_str());
+    sys.stderr("try 'rsc --help'\n");
+    Err(EXIT_USAGE)
+}
+
+fn on_off(v: &str) -> Option<bool> {
+    match v {
+        "on" | "yes" | "y" | "true" => Some(true),
+        "off" | "no" | "n" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn emit_kind(k: &str) -> u8 {
+    match k {
+        "link" => EMIT_LINK,
+        "obj" => EMIT_OBJ,
+        "metadata" => EMIT_METADATA,
+        "ir" => EMIT_IR,
+        "lir" => EMIT_LIR,
+        "listing" => EMIT_LISTING,
+        _ => 0,
+    }
+}
+
+/// `args` without the program name.
+pub fn parse<'a>(sys: &mut dyn Sys, args: &'a [&'a str]) -> Result<Options<'a>, i32> {
+    let mut o = Options {
+        input: None,
+        output: None,
+        emit: 0,
+        parse_only: false,
+        edition: Edition::E2021,
+        overflow_checks: true,
+        debug: false,
+        warn_unchecked: false,
+        time_passes: false,
+        spawn: None,
+        alloc_stress: false,
+        help: false,
+        version: false,
+    };
+    let mut i = 0;
+    // the value of an option given as "-x V", "-xV" or "--opt=V"
+    fn value<'a>(args: &'a [&'a str], i: &mut usize, flag: &str) -> Option<&'a str> {
+        let a = args[*i];
+        if a.len() > flag.len() {
+            let rest = &a[flag.len()..];
+            return Some(rest.strip_prefix('=').unwrap_or(rest));
+        }
+        *i += 1;
+        args.get(*i).copied()
+    }
+    while i < args.len() {
+        let a = args[i];
+        match a {
+            "-h" | "--help" => o.help = true,
+            "-V" | "--version" => o.version = true,
+            "-c" => o.emit |= EMIT_OBJ,
+            "-g" => o.debug = true,
+            "-O" => {}
+            "--parse-only" => o.parse_only = true,
+            _ if a.starts_with("-o") => match value(args, &mut i, "-o") {
+                Some(v) if !v.is_empty() => o.output = Some(v),
+                _ => return usage_err(sys, "-o needs a path", a),
+            },
+            _ if a.starts_with("--emit") => {
+                let Some(v) = value(args, &mut i, "--emit") else {
+                    return usage_err(sys, "--emit needs a kind", a);
+                };
+                for k in v.split(',') {
+                    match emit_kind(k) {
+                        0 => return usage_err(sys, "unknown --emit kind", k),
+                        b => o.emit |= b,
+                    }
+                }
+            }
+            _ if a.starts_with("--edition") => match value(args, &mut i, "--edition") {
+                Some("2021") => o.edition = Edition::E2021,
+                Some("2024") => o.edition = Edition::E2024,
+                Some(v) => return usage_err(sys, "unsupported edition (2021 or 2024)", v),
+                None => return usage_err(sys, "--edition needs a year", a),
+            },
+            _ if a.starts_with("-C") => {
+                let v = value(args, &mut i, "-C").unwrap_or("");
+                let (k, val) = match v.find('=') {
+                    Some(p) => (&v[..p], &v[p + 1..]),
+                    None => (v, ""),
+                };
+                match k {
+                    "overflow-checks" => match on_off(if val.is_empty() { "on" } else { val }) {
+                        Some(b) => o.overflow_checks = b,
+                        None => return usage_err(sys, "-C overflow-checks takes on or off", val),
+                    },
+                    "opt-level" => {}
+                    "debuginfo" => o.debug = val != "0",
+                    _ => return usage_err(sys, "unknown -C option", v),
+                }
+            }
+            _ if a.starts_with("-W") => match value(args, &mut i, "-W") {
+                Some("unchecked") => o.warn_unchecked = true,
+                Some(v) => return usage_err(sys, "unknown -W option", v),
+                None => return usage_err(sys, "-W needs a name", a),
+            },
+            _ if a.starts_with("-Z") => match value(args, &mut i, "-Z") {
+                Some("time-passes") => o.time_passes = true,
+                Some("alloc-stress") => o.alloc_stress = true,
+                Some("spawn") => {
+                    let rest = &args[i + 1..];
+                    let rest = match rest.first() {
+                        Some(&"--") => &rest[1..],
+                        _ => rest,
+                    };
+                    if rest.is_empty() {
+                        return usage_err(sys, "-Z spawn needs a program", a);
+                    }
+                    o.spawn = Some(rest);
+                    i = args.len();
+                    continue;
+                }
+                Some(v) => return usage_err(sys, "unknown -Z option", v),
+                None => return usage_err(sys, "-Z needs a name", a),
+            },
+            "-" => return usage_err(sys, "reading the input from stdin is not supported", a),
+            _ if a.starts_with('-') => return usage_err(sys, "unknown option", a),
+            _ => {
+                if o.input.is_some() {
+                    return usage_err(sys, "more than one input", a);
+                }
+                o.input = Some(a);
+            }
+        }
+        i += 1;
+    }
+    Ok(o)
+}
+
+/// `INPUT` without its `.rs` and directories: the default output name.
+pub fn default_output(input: &str) -> &str {
+    let base = match input.rfind('/') {
+        Some(p) => &input[p + 1..],
+        None => input,
+    };
+    base.strip_suffix(".rs").unwrap_or(base)
+}
+
+fn spawn_test(sys: &mut dyn Sys, argv: &[&str]) -> i32 {
+    match sys.spawn_wait(argv, &[("RSC_SPAWN_TEST", "1")]) {
+        Ok(st) => {
+            let mut o = Out::new();
+            o.s("spawn: ").s(argv[0]).s(": status ").i(st as i64).s("\n");
+            sys.stdout(&o.0);
+            EXIT_OK
+        }
+        Err(e) => {
+            let mut o = Out::new();
+            o.s("cannot run ").s(argv[0]).s(": ").s(errno_text(e));
+            err(sys, o.as_str());
+            EXIT_ERROR
+        }
+    }
+}
+
+fn report_heap(sys: &mut dyn Sys, what: &str) {
+    if let Some((now, peak)) = sys.heap_stats() {
+        let mut o = Out::new();
+        o.s("heap ").s(what).s(": mapped ").u(now as u64 / 1024).s(" KiB, peak ").u(peak as u64 / 1024).s(" KiB\n");
+        sys.stdout(&o.0);
+    }
+}
+
+/// Random allocations, growth, shrinking and frees in any order, each
+/// block filled with a pattern that is checked before it is freed. Then
+/// everything is freed: on the board, the mapped bytes must fall back.
+fn alloc_stress(sys: &mut dyn Sys) -> i32 {
+    const SLOTS: usize = 250; // a peak of about 1.5 MiB: the board has 4 MiB
+    let mut seed: u32 = 12345;
+    let mut rand = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    fn fill(v: &mut Vec<u8>, tag: u8) {
+        for (i, b) in v.iter_mut().enumerate() {
+            *b = tag ^ (i as u8);
+        }
+    }
+    fn ok(v: &[u8], tag: u8) -> bool {
+        v.iter().enumerate().all(|(i, &b)| b == tag ^ (i as u8))
+    }
+    report_heap(sys, "before");
+    let mut slots: Vec<Option<(Vec<u8>, u8)>> = Vec::new();
+    slots.resize_with(SLOTS, || None);
+    let mut bad = 0u32;
+    for round in 0..60_000u32 {
+        let r = rand();
+        let i = (r as usize >> 8) % SLOTS;
+        let size = match r & 15 {
+            0 => (rand() % 64_000) as usize,
+            1..=3 => (rand() % 8_000) as usize,
+            _ => (rand() % 600) as usize,
+        };
+        let tag = round as u8;
+        match (r >> 4) & 3 {
+            // a new block, or a replacement
+            0 | 1 => {
+                if let Some((v, t)) = &slots[i] {
+                    bad += !ok(v, *t) as u32;
+                }
+                let mut v = alloc::vec![0u8; size];
+                fill(&mut v, tag);
+                slots[i] = Some((v, tag));
+            }
+            // growth by push, as a Vec grows
+            2 => {
+                if let Some((v, t)) = &mut slots[i] {
+                    let t = *t;
+                    for _ in 0..(size % 3000) {
+                        let n = v.len();
+                        v.push(t ^ (n as u8));
+                    }
+                    bad += !ok(v, t) as u32;
+                }
+            }
+            // shrinking, or a free
+            _ => {
+                if let Some((v, t)) = &mut slots[i] {
+                    let t = *t;
+                    if r & 0x100 != 0 {
+                        v.truncate(v.len() / 3);
+                        v.shrink_to_fit();
+                        bad += !ok(v, t) as u32;
+                    } else {
+                        bad += !ok(v, t) as u32;
+                        slots[i] = None;
+                    }
+                }
+            }
+        }
+    }
+    report_heap(sys, "busy");
+    for s in slots.iter() {
+        if let Some((v, t)) = s {
+            bad += !ok(v, *t) as u32;
+        }
+    }
+    drop(slots);
+    report_heap(sys, "after");
+    // everything is free: what stays mapped is the kept empty chunks and
+    // the driver's own few blocks, not the 1-2 MiB the test used
+    let mut leaked = false;
+    if let Some((now, _)) = sys.heap_stats() {
+        leaked = now > 128 * 1024;
+    }
+    let mut o = Out::new();
+    o.s("alloc-stress: ").s(if bad != 0 { "CORRUPT" } else if leaked { "NOT RETURNED" } else { "ok" });
+    o.s(", ").u(bad as u64).s(" bad blocks\n");
+    sys.stdout(&o.0);
+    if bad == 0 && !leaked { EXIT_OK } else { EXIT_ERROR }
+}
+
+/// The whole driver: `args` without the program name; the exit status.
+pub fn run(sys: &mut dyn Sys, args: &[&str]) -> i32 {
+    let t0 = sys.now_us();
+    let opts = match parse(sys, args) {
+        Ok(o) => o,
+        Err(st) => return st,
+    };
+    if opts.help {
+        sys.stdout(USAGE.as_bytes());
+        return EXIT_OK;
+    }
+    if opts.version {
+        sys.stdout(VERSION.as_bytes());
+        sys.stdout(b"\n");
+        return EXIT_OK;
+    }
+    if let Some(argv) = opts.spawn {
+        return spawn_test(sys, argv);
+    }
+    if opts.alloc_stress {
+        return alloc_stress(sys);
+    }
+    let Some(input) = opts.input else {
+        err(sys, "no input file");
+        sys.stderr(USAGE);
+        return EXIT_USAGE;
+    };
+    let src = match sys.read_file(input) {
+        Ok(s) => s,
+        Err(e) => {
+            let mut o = Out::new();
+            o.s("cannot read ").s(input).s(": ").s(errno_text(e));
+            err(sys, o.as_str());
+            return EXIT_ERROR;
+        }
+    };
+    if core::str::from_utf8(&src).is_err() {
+        let mut o = Out::new();
+        o.s(input).s(": not valid UTF-8");
+        err(sys, o.as_str());
+        return EXIT_ERROR;
+    }
+    let t1 = sys.now_us();
+    let lines = src.iter().filter(|&&b| b == b'\n').count()
+        + (!src.is_empty() && src[src.len() - 1] != b'\n') as usize;
+
+    let mut o = Out::new();
+    o.s(input).s(": ").u(src.len() as u64).s(" bytes, ").u(lines as u64).s(" lines; edition ");
+    o.s(match opts.edition {
+        Edition::E2021 => "2021",
+        Edition::E2024 => "2024",
+    });
+    o.s(", overflow checks ").s(if opts.overflow_checks { "on" } else { "off" });
+    let wants_output = opts.emit != 0 || opts.output.is_some();
+    if wants_output {
+        let out: String = match opts.output {
+            Some(p) => String::from(p),
+            None => {
+                let mut s = String::from(default_output(input));
+                if opts.emit & EMIT_OBJ != 0 {
+                    s.push_str(".o");
+                }
+                s
+            }
+        };
+        o.s("; output ").s(&out);
+    }
+    o.s("\n");
+    sys.stdout(&o.0);
+
+    if opts.time_passes {
+        let mut t = Out::new();
+        t.s("time: read ").u((t1 - t0) / 1000).s(" ms; peak memory ").u(sys.peak_kib() as u64).s(" KiB\n");
+        sys.stderr(t.as_str());
+    }
+    if wants_output || opts.parse_only {
+        err(sys, "compilation is not implemented yet (phase 1)");
+        return EXIT_ERROR;
+    }
+    EXIT_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsc::sys::{Errno, ENOENT};
+
+    #[derive(Default)]
+    struct Fake {
+        out: Vec<u8>,
+        err: String,
+    }
+
+    impl Sys for Fake {
+        fn read_file(&mut self, path: &str) -> Result<Vec<u8>, Errno> {
+            match path {
+                "a.rs" => Ok(b"fn main() {}\nfn f() {}".to_vec()),
+                _ => Err(ENOENT),
+            }
+        }
+        fn write_file(&mut self, _: &str, _: &[u8]) -> Result<(), Errno> {
+            Ok(())
+        }
+        fn remove_file(&mut self, _: &str) -> Result<(), Errno> {
+            Ok(())
+        }
+        fn stdout(&mut self, s: &[u8]) {
+            self.out.extend_from_slice(s);
+        }
+        fn stderr(&mut self, s: &str) {
+            self.err.push_str(s);
+        }
+        fn getenv(&mut self, _: &str) -> Option<String> {
+            None
+        }
+        fn spawn_wait(&mut self, _: &[&str], _: &[(&str, &str)]) -> Result<i32, Errno> {
+            Ok(7)
+        }
+        fn peak_kib(&mut self) -> u32 {
+            0
+        }
+        fn now_us(&mut self) -> u64 {
+            0
+        }
+        fn heap_stats(&mut self) -> Option<(usize, usize)> {
+            None
+        }
+    }
+
+    fn run_args(args: &[&str]) -> (i32, String, String) {
+        let mut f = Fake::default();
+        let st = run(&mut f, args);
+        (st, String::from_utf8(f.out).unwrap(), f.err)
+    }
+
+    #[test]
+    fn options() {
+        let mut f = Fake::default();
+        let args = ["-o", "x", "--edition=2024", "-C", "overflow-checks=off", "-O", "-Zt", "a.rs"];
+        assert!(parse(&mut f, &args[..6]).is_ok());
+        let o = parse(&mut f, &["-ox", "--edition", "2024", "-Coverflow-checks=off", "--emit=obj,ir", "a.rs"]).unwrap();
+        assert_eq!((o.output, o.edition, o.overflow_checks, o.emit), (Some("x"), Edition::E2024, false, EMIT_OBJ | EMIT_IR));
+        assert_eq!(o.input, Some("a.rs"));
+        assert_eq!(parse(&mut f, &args[6..]).err(), Some(EXIT_USAGE));
+        assert_eq!(parse(&mut f, &["a.rs", "b.rs"]).err(), Some(EXIT_USAGE));
+        assert_eq!(parse(&mut f, &["--emit=exe", "a.rs"]).err(), Some(EXIT_USAGE));
+        let o = parse(&mut f, &["-Z", "spawn", "--", "/bin/true", "-x"]).unwrap();
+        assert_eq!(o.spawn, Some(&["/bin/true", "-x"][..]));
+    }
+
+    #[test]
+    fn report() {
+        let (st, out, _) = run_args(&["a.rs"]);
+        assert_eq!(st, EXIT_OK);
+        assert_eq!(out, "a.rs: 22 bytes, 2 lines; edition 2021, overflow checks on\n");
+        let (st, out, err) = run_args(&["-c", "dir/a.rs"]);
+        assert_eq!(st, EXIT_ERROR);
+        assert!(out.is_empty() && err.contains("cannot read dir/a.rs: no such file"));
+        let (st, out, err) = run_args(&["-c", "a.rs"]);
+        assert_eq!(st, EXIT_ERROR);
+        assert!(out.ends_with("; output a.o\n") && err.contains("not implemented"));
+        assert_eq!(run_args(&[]).0, EXIT_USAGE);
+        assert_eq!(run_args(&["-Z", "spawn", "x"]).1, "spawn: x: status 7\n");
+    }
+
+    #[test]
+    fn small_things() {
+        assert_eq!(default_output("src/hello.rs"), "hello");
+        assert_eq!(default_output("x"), "x");
+        let mut o = Out::new();
+        o.u(0).s(" ").u(u64::MAX).s(" ").i(i64::MIN).s(" ").i(-5);
+        assert_eq!(o.as_str(), "0 18446744073709551615 -9223372036854775808 -5");
+    }
+}

@@ -1,0 +1,10 @@
+tab:	|
+backslash: \ quote: " apostrophe: '
+unicode: é 😀 café
+utf-8 literal: naïve über
+raw \n stays
+raw with "quotes"
+multiline continued
+one two one
+onetwo
+{braces} {not a spec}

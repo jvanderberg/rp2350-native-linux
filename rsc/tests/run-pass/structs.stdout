@@ -1,0 +1,5 @@
+p = (1, 2), q = (1, 10)
+box area 12
+box area 56
+min (-2, -2) max (6, 0)
+shorthand 5 6
