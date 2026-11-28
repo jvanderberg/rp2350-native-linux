@@ -36,6 +36,7 @@ pub mod consts;
 pub mod fmt;
 pub mod infer;
 pub mod mono;
+pub mod traits;
 pub mod rt;
 pub mod typeck;
 
@@ -143,13 +144,13 @@ pub enum Def {
     Exit,
     /// A type alias (`fmt::Result`).
     TyAlias(TyId),
-    /// `fmt::Display` or `fmt::Debug`: the traits rsc knows before M5.
-    FmtTrait(FmtTrait),
+    /// A trait (`Sema::traits`).
+    Trait(u32),
 }
 
-/// The formatting traits that can be implemented before M5 (plan M5 takes
-/// over with real trait resolution; until then `AdtInfo::display` and
-/// `AdtInfo::debug_impl` are the whole lookup).
+/// The formatting traits, std's `Display` and `Debug` (real traits, whose
+/// impls for primitives, `str`, tuples, arrays and derived ADTs are
+/// compiler-known).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FmtTrait {
     Display,
@@ -187,9 +188,6 @@ pub enum CtorKind {
 pub struct AdtInfo {
     pub derive_debug: bool,
     pub derive_eq: bool,
-    /// The `fmt` of `impl fmt::Display for T` and of `impl fmt::Debug for T`.
-    pub display: Option<FnId>,
-    pub debug_impl: Option<FnId>,
     pub ctors: Vec<CtorKind>,
     /// Generic parameter count (Option 1, Result 2, user ADTs 0).
     pub params: u32,
@@ -238,6 +236,9 @@ pub enum FnSrc {
     /// The `rs_fmt_fn` of a type with `impl fmt::Display` (`rs.disp.N`),
     /// calling the user's `fmt`.
     Display(TyId),
+    /// `<T as Display>::fmt` (or Debug's, the bool) of a type whose impl
+    /// is compiler-known: `fn(&T, &mut Formatter) -> fmt::Result`.
+    FmtImpl(TyId, bool),
     /// `rs_user_main`.
     Entry,
     /// An instance of a generic fn (`FnDef::instance_of`), its body a
@@ -260,6 +261,10 @@ pub struct FnInfo {
     /// The type parameters of the impl a method is in (`Param(0..n)`; its
     /// own come after).
     pub parent_generics: u32,
+    /// The trait bounds in force in the body (the impl's, then its own;
+    /// a trait method's start with `Self: Trait`). Copy bounds are in
+    /// `FnDef::copy_params`.
+    pub bounds: Vec<traits::Bound>,
 }
 
 /// The lifetimes a body's types can name: the signature's lifetime
@@ -349,6 +354,8 @@ pub struct Sema {
     pub str_eq: Option<FnId>,
     pub eq_fns: Vec<(TyId, FnId)>,
     pub display_fns: Vec<(TyId, FnId)>,
+    /// `fmt_impl_fn`s: (type, debug, fn).
+    pub fmt_impl_fns: Vec<(TyId, bool, FnId)>,
     /// The synthetic `rs_formatter` struct (rsrt.h): `{out, spec}`.
     pub formatter: Option<AdtId>,
     /// The virtual `std` (also `core`) module and its `fmt`; `fmt::Error`
@@ -372,8 +379,9 @@ pub struct Sema {
     /// The type checker's tables and inference variables, likewise.
     pub tables_scratch: typeck::Tables,
     pub infer_scratch: infer::Infer,
-    /// Synthesized functions whose bodies are still to be built.
+    /// Synthesized functions, built up to `synth_done`.
     pub synth: Vec<FnId>,
+    pub synth_done: usize,
     /// Instances made, by (generic fn, type arguments).
     pub instances: alloc::collections::BTreeMap<(FnId, Vec<TyId>), FnId>,
     /// The IR of each generic fn, borrow-checked, kept to instantiate.
@@ -385,6 +393,16 @@ pub struct Sema {
     pub inst_overflow: bool,
     /// Instance bodies built.
     pub instances_built: u32,
+    pub traits: Vec<traits::TraitInfo>,
+    pub impls: Vec<traits::ImplInfo>,
+    /// Trait method declarations: (trait, item).
+    pub trait_decls: alloc::collections::BTreeMap<FnId, (u32, u32)>,
+    /// std's `Display` and `Debug`.
+    pub display_trait: u32,
+    pub debug_trait: u32,
+    /// The generic stand-ins for `display_fn(T)` / `debug_fn(T)` in generic
+    /// bodies (`Callee::Generic(marker, [T])`), resolved at instantiation.
+    pub fmt_markers: Option<(FnId, FnId)>,
 }
 
 /// String building without core::fmt.
@@ -440,6 +458,7 @@ impl Sema {
             str_eq: None,
             eq_fns: Vec::new(),
             display_fns: Vec::new(),
+            fmt_impl_fns: Vec::new(),
             formatter: None,
             std_mods: Vec::new(),
             fmt_error: None,
@@ -453,12 +472,19 @@ impl Sema {
             tables_scratch: Default::default(),
             infer_scratch: Default::default(),
             synth: Vec::new(),
+            synth_done: 0,
             instances: Default::default(),
             generic_store: Default::default(),
             inst_queue: Vec::new(),
             inst_depth: 0,
             inst_overflow: false,
             instances_built: 0,
+            traits: Vec::new(),
+            impls: Vec::new(),
+            trait_decls: Default::default(),
+            display_trait: 0,
+            debug_trait: 0,
+            fmt_markers: None,
         };
         s.init_prims();
         s

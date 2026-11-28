@@ -323,7 +323,7 @@ impl<'t> Cx<'t> {
                     _ => Err(err("call through a value that is not a fn pointer")),
                 }
             }
-            Callee::Generic(..) => Err(err("a generic call reached codegen")),
+            Callee::Generic(..) | Callee::Trait(..) => Err(err("a generic call reached codegen")),
         }
     }
 
@@ -817,6 +817,7 @@ impl<'c, 't> Fx<'c, 't> {
             }
             ConstKind::DataAddr(d) => CVal::Addr(self.data_sym(d.0)?, None),
             ConstKind::FnAddr(f) => CVal::Addr(self.fn_sym(*f)?, None),
+            ConstKind::GenericFnAddr(..) => return Err(err("a generic fn address reached codegen")),
         })
     }
 
@@ -2154,7 +2155,7 @@ impl<'c, 't> Fx<'c, 't> {
                     self.a.blx(R12);
                 }
             }
-            Callee::Generic(..) => return Err(err("a generic call reached codegen")),
+            Callee::Generic(..) | Callee::Trait(..) => return Err(err("a generic call reached codegen")),
         }
         let dead = dest.proj.is_empty() && self.elided[dest.local.0 as usize];
         if let (Ret::Regs(_), false) = (abi.ret, dead) {

@@ -13,7 +13,7 @@ mod fmt;
 mod matches;
 
 pub use eq::eq_fn;
-pub use fmt::{debug_fn, display_fn, finish_synthesized_fns, str_eq_fn};
+pub use fmt::{debug_fn, display_fn, finish_synthesized_fns, fmt_impl_fn, str_eq_fn};
 
 use alloc::vec::Vec;
 
@@ -584,17 +584,18 @@ impl<'a> B<'a> {
             let op = self.operand_raw(e);
             let TyKind::FnDef(f, targs) = self.s.tcx.kind(ty).clone() else { return op };
             let _ = op;
-            let f = match self.s.callee(f, targs) {
-                Callee::Fn(f) => f,
-                _ => {
-                    self.s.unsupported(self.file, span, "a generic fn as a fn pointer inside a generic fn (until M5 step 2)");
-                    f
-                }
-            };
+            // the fn pointer type: the signature at these arguments
             let fd = self.s.tcx.func(f);
-            let fp = TyKind::FnPtr(fd.params.clone(), fd.ret);
-            let fp = self.ty(fp);
-            return Operand::Const(Const { ty: fp, kind: ConstKind::FnAddr(f) });
+            let (ps, r) = (fd.params.clone(), fd.ret);
+            let ps = ps.iter().map(|&t| self.s.tcx.subst(t, &targs)).collect();
+            let r = self.s.tcx.subst(r, &targs);
+            let fp = self.ty(TyKind::FnPtr(ps, r));
+            let kind = match self.s.callee(f, targs) {
+                Callee::Fn(f) => ConstKind::FnAddr(f),
+                Callee::Generic(f, a) | Callee::Trait(f, a) => ConstKind::GenericFnAddr(f, a),
+                Callee::Ptr(_) => ConstKind::Zst,
+            };
+            return Operand::Const(Const { ty: fp, kind });
         }
         // autoref of `a[r]` (a range): a subslice
         let pe = self.peel(e);
