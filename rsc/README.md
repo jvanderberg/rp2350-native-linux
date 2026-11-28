@@ -33,6 +33,23 @@ Phase 2 (after phase 1 merges): semantic analysis and the CFG IR, then
 IR-to-Thumb lowering, then the M1 demo (`rsc hello.rs -o hello` on the
 board).
 
+## Interface decisions from phase 1
+
+- **Constants** (string literals, panic `loc` records, vtables) each get
+  their own local symbol; `Asm::mov_addr` addends are limited to i16.
+- **Calls to functions defined later** in the same object stay relocations.
+- **The runtime ABI is `runtime/rsrt.h`.** The entry point is
+  `int rs_user_main(void)`; the runtime defines `main`.
+- **String and `Vec<u8>` layout** is `{ptr, cap, len}`, which std-lite
+  must use, because `rs_string_sink` relies on it.
+- **`rs_arg` returns raw bytes.** std-lite's `env::args()` checks UTF-8
+  and panics on invalid input, as std does.
+- **Panic output:** rustc 1.97 prints
+  `thread 'main' (TID) panicked at F:L:C:`. The runtime matches it, and
+  the harness compares only `F:L:C`.
+- **Later, not now:** Ryu-style float formatting (about 10× faster, about
+  3–4 KB more text), `{:p}`, `RUST_BACKTRACE`.
+
 ## Conventions
 
 - **`no_std` + `alloc` in the library.** `std` only in `src/bin/host.rs`
