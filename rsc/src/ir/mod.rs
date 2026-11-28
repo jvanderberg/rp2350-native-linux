@@ -1,0 +1,270 @@
+//! The CFG IR: one `Body` per function, MIR-shaped
+//! (docs/rust-compiler-plan.md 3.2). It is the contract between semantic
+//! analysis, which builds it; borrowck, move checking and drop elaboration,
+//! which check and rewrite it; and code generation, which lowers it.
+//! Owner: the coordinator; change by agreement (rsc/README.md). Passes may
+//! add their own side tables, but not fields here without asking.
+//!
+//! Conventions, as in rustc's MIR:
+//! - Local 0 is the return place, locals 1..=arg_count are the arguments,
+//!   the rest are user variables and temporaries.
+//! - Every local is `StorageLive` before use and `StorageDead` when its scope
+//!   ends (temporaries at the end of their statement), except the return
+//!   place and the arguments, which live for the whole body.
+//! - `Operand::Move` marks the last use of a non-`Copy` value: move checking
+//!   reads it, and code generation treats it like `Copy`.
+//! - Checked arithmetic is `CheckedBinOp`, giving a `(T, bool)` tuple,
+//!   followed by an `Assert` on field 1 (code generation fuses the pair into
+//!   `adds` + `bvs`). Bounds checks are a `Len`, a `Lt` and an `Assert`.
+//! - `&&`, `||`, `if`, `match` and `?` become control flow; there are no
+//!   short-circuit operators here.
+//! - Spans are byte ranges in `Body::file`; panic locations come from the
+//!   terminator's span through `Tcx::files`.
+
+use alloc::vec::Vec;
+
+use crate::diag::FileId;
+use crate::syntax::ast::Sp;
+use crate::syntax::intern::Sym;
+use crate::ty::{AdtId, DataId, FnId, TyId};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Local(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Bb(pub u32);
+
+pub const RETURN_PLACE: Local = Local(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalKind {
+    ReturnPlace,
+    Arg,
+    /// A `let` binding or pattern binding.
+    User,
+    Temp,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalDecl {
+    pub ty: TyId,
+    pub kind: LocalKind,
+    /// `let mut` (user locals); assignments to an immutable user local
+    /// after initialization are E0384.
+    pub mutable: bool,
+    pub name: Option<Sym>,
+    pub span: Sp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proj {
+    Deref,
+    /// Field `n` of a struct or tuple, or of the variant selected by a
+    /// preceding `Downcast`.
+    Field(u32),
+    /// `[i]` with the index in a local (bounds already checked by an Assert).
+    Index(Local),
+    /// The payload of enum variant `n` (after a discriminant test).
+    Downcast(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub local: Local,
+    pub proj: Vec<Proj>,
+}
+
+impl Place {
+    pub fn local(l: Local) -> Place {
+        Place { local: l, proj: Vec::new() }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConstKind {
+    /// An integer, bool (0/1) or char (its scalar value), as the bits of
+    /// its type, zero-extended to 64.
+    Int(u64),
+    /// The bits of an f32 (low 32) or f64.
+    Float(u64),
+    /// A zero-sized value: `()`, a unit struct, a fn item.
+    Zst,
+    /// `&str` or `&[u8]` pointing at bytes in `Tcx::data` (a fat pointer:
+    /// address and length).
+    Str(DataId),
+    /// The address of a data object (`&rs_stdout`, `&LOC`, `&SPEC`).
+    DataAddr(DataId),
+    /// The address of a function (a fn pointer, Thumb bit set).
+    FnAddr(FnId),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Const {
+    pub ty: TyId,
+    pub kind: ConstKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Operand {
+    Copy(Place),
+    Move(Place),
+    Const(Const),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BorrowKind {
+    Shared,
+    Mut,
+    /// An autoref `&mut` of a method receiver: two-phase (plan 5.2 item 6).
+    TwoPhaseMut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitXor,
+    BitAnd,
+    BitOr,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnOp {
+    Not,
+    Neg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CastKind {
+    /// Between integer types (and bool/char to integer, u8 to char).
+    IntToInt,
+    IntToFloat,
+    /// Saturating, NaN to 0 (rsrt.h's rs_f*_to_* helpers).
+    FloatToInt,
+    FloatToFloat,
+    /// `&[T; N]` to `&[T]`: adds the length.
+    Unsize,
+    /// A fn item to a fn pointer.
+    FnToPtr,
+    PtrToPtr,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AggKind {
+    Tuple,
+    /// Elements of the given type.
+    Array(TyId),
+    /// Variant `n` of an ADT (0 for a struct), with its generic arguments.
+    Adt(AdtId, u32, Vec<TyId>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Rvalue {
+    Use(Operand),
+    Ref(BorrowKind, Place),
+    /// `[x; n]`
+    Repeat(Operand, u32),
+    BinOp(BinOp, Operand, Operand),
+    /// `(result, overflowed)`: Add, Sub, Mul, Shl, Shr.
+    CheckedBinOp(BinOp, Operand, Operand),
+    UnOp(UnOp, Operand),
+    Cast(CastKind, Operand, TyId),
+    Aggregate(AggKind, Vec<Operand>),
+    /// The discriminant of an enum place, as its `VariantDef::discr`.
+    Discriminant(Place),
+    /// The length of an array or slice place.
+    Len(Place),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StmtKind {
+    Assign(Place, Rvalue),
+    StorageLive(Local),
+    StorageDead(Local),
+    SetDiscriminant(Place, u32),
+    /// A read for borrowck only (a match scrutinee); no code.
+    FakeRead(Place),
+    Nop,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Sp,
+}
+
+/// Why an `Assert` fails: which `rs_panic_*` it calls (rsrt.h).
+#[derive(Clone, Debug, PartialEq)]
+pub enum AssertKind {
+    Bounds { len: Operand, index: Operand },
+    /// Add, Sub, Mul, Shl, Shr, Div (MIN / -1), Rem (MIN % -1).
+    Overflow(BinOp),
+    OverflowNeg,
+    DivByZero,
+    RemByZero,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Callee {
+    /// A direct call (Rust or extern).
+    Fn(FnId),
+    /// Through a fn pointer.
+    Ptr(Operand),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TermKind {
+    Goto(Bb),
+    /// Compare `discr` (an integer, bool, char or discriminant) with each
+    /// value; `otherwise` if none matches.
+    SwitchInt { discr: Operand, targets: Vec<(u64, Bb)>, otherwise: Bb },
+    Return,
+    Unreachable,
+    /// `target` is None when the callee diverges.
+    Call { func: Callee, args: Vec<Operand>, dest: Place, target: Option<Bb> },
+    Assert { cond: Operand, expected: bool, msg: AssertKind, target: Bb },
+    /// Run drop glue for `place` (if its type needs it), then go on.
+    Drop { place: Place, target: Bb },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Terminator {
+    pub kind: TermKind,
+    pub span: Sp,
+}
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub term: Terminator,
+}
+
+#[derive(Clone, Debug)]
+pub struct Body {
+    pub func: FnId,
+    pub file: FileId,
+    pub span: Sp,
+    pub arg_count: u32,
+    pub locals: Vec<LocalDecl>,
+    /// Block 0 is the entry.
+    pub blocks: Vec<Block>,
+}
+
+impl Body {
+    pub fn local(&self, l: Local) -> &LocalDecl {
+        &self.locals[l.0 as usize]
+    }
+    pub fn block(&self, b: Bb) -> &Block {
+        &self.blocks[b.0 as usize]
+    }
+}

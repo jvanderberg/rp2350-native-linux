@@ -1,0 +1,256 @@
+//! Types and the crate's definition tables: the contract between semantic
+//! analysis (which fills them), the IR passes and borrowck (which read
+//! them) and code generation (which lays them out). Owner: the coordinator;
+//! change by agreement (rsc/README.md). docs/rust-compiler-plan.md 3.2–3.4.
+//!
+//! Types are interned: a `TyId` is an index into `Tcx::tys`, and two equal
+//! types have the same id. IR types carry no regions: borrowck gives each
+//! reference in a body's locals a fresh region variable of its own (as
+//! rustc's NLL renumbering does), so nothing here changes for M3.
+//! Generics (M5) add `TyKind::Param` and non-empty `args` lists.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::diag::FileId;
+use crate::syntax::ast::Sp;
+use crate::syntax::intern::Sym;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TyId(pub u32);
+/// A struct or enum: an index into `Tcx::adts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AdtId(pub u32);
+/// A function with a body in this crate, or an extern one: `Tcx::fns`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FnId(pub u32);
+/// A constant object in .rodata (or .data): `Tcx::data`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DataId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IntTy {
+    I8,
+    I16,
+    I32,
+    I64,
+    Isize,
+    U8,
+    U16,
+    U32,
+    U64,
+    Usize,
+}
+
+impl IntTy {
+    pub fn signed(self) -> bool {
+        matches!(self, IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64 | IntTy::Isize)
+    }
+    /// Size in bytes on the target (usize and isize are 32 bits).
+    pub fn size(self) -> u32 {
+        match self {
+            IntTy::I8 | IntTy::U8 => 1,
+            IntTy::I16 | IntTy::U16 => 2,
+            IntTy::I32 | IntTy::U32 | IntTy::Isize | IntTy::Usize => 4,
+            IntTy::I64 | IntTy::U64 => 8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatTy {
+    F32,
+    F64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Mutbl {
+    Not,
+    Mut,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TyKind {
+    Bool,
+    Char,
+    Int(IntTy),
+    Float(FloatTy),
+    /// `str`: unsized; appears behind `Ref`/`RawPtr`.
+    Str,
+    /// `!`
+    Never,
+    /// `()` is the empty tuple.
+    Tuple(Vec<TyId>),
+    Ref(Mutbl, TyId),
+    RawPtr(Mutbl, TyId),
+    Array(TyId, u32),
+    /// `[T]`: unsized; appears behind `Ref`/`RawPtr`.
+    Slice(TyId),
+    /// A struct or enum with its generic arguments (empty before M5).
+    /// Option and Result are ordinary enums here (`Tcx::lang`).
+    Adt(AdtId, Vec<TyId>),
+    /// The zero-sized type of a function item.
+    FnDef(FnId, Vec<TyId>),
+    /// A function pointer.
+    FnPtr(Vec<TyId>, TyId),
+}
+
+/// One field of a struct or enum variant.
+#[derive(Clone, Debug)]
+pub struct FieldDef {
+    /// `None` for tuple fields (named by index).
+    pub name: Option<Sym>,
+    pub ty: TyId,
+}
+
+#[derive(Clone, Debug)]
+pub struct VariantDef {
+    pub name: Sym,
+    pub fields: Vec<FieldDef>,
+    /// The discriminant value (enums; 0 for structs).
+    pub discr: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdtKind {
+    Struct,
+    Enum,
+}
+
+#[derive(Clone, Debug)]
+pub struct AdtDef {
+    pub name: Sym,
+    pub kind: AdtKind,
+    /// A struct has exactly one.
+    pub variants: Vec<VariantDef>,
+    /// `#[derive(Clone, Copy)]` (or built-in, as for Option<T: Copy>).
+    pub is_copy: bool,
+    pub span: Sp,
+    pub file: FileId,
+}
+
+/// How a function is called and named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FnKind {
+    /// A Rust function with an IR body in this crate.
+    Local,
+    /// A runtime or C function (runtime/rsrt.h), called with AAPCS exactly.
+    Extern,
+}
+
+#[derive(Clone, Debug)]
+pub struct FnDef {
+    pub name: Sym,
+    /// The ELF symbol, chosen by semantic analysis (unique in the crate).
+    pub symbol: String,
+    pub kind: FnKind,
+    pub params: Vec<TyId>,
+    pub ret: TyId,
+    /// The function never returns (`-> !`, the runtime's panics).
+    pub diverges: bool,
+    pub span: Sp,
+    pub file: FileId,
+}
+
+/// A constant object that code refers to by address. Code generation gives
+/// each its own local symbol (rsc/README.md, "Interface decisions").
+#[derive(Clone, Debug)]
+pub enum DataDef {
+    /// String bytes (a `&str` literal's contents; no terminator).
+    Bytes(Vec<u8>),
+    /// A runtime `rs_loc` record (rsrt.h) for a panic location.
+    Loc { file: FileId, line: u32, col: u32 },
+    /// A runtime `rs_spec` record (rsrt.h): format spec fields as rsrt.h
+    /// lays them out.
+    Spec { fill: u32, width: u32, precision: u32, flags: u8, align: u8, ty: u8 },
+    /// A data symbol defined elsewhere (`rs_stdout`, `rs_spec_display`).
+    Extern(String),
+}
+
+/// A source file, for panic locations and diagnostics.
+#[derive(Clone, Debug)]
+pub struct SourceFile {
+    /// The path as given on the command line (rustc prints it that way).
+    pub name: String,
+    /// Byte offset of the start of each line.
+    pub line_starts: Vec<u32>,
+}
+
+impl SourceFile {
+    pub fn new(name: String, src: &[u8]) -> SourceFile {
+        let mut line_starts = Vec::new();
+        line_starts.push(0);
+        for (i, &b) in src.iter().enumerate() {
+            if b == b'\n' {
+                line_starts.push(i as u32 + 1);
+            }
+        }
+        SourceFile { name, line_starts }
+    }
+    /// 1-based line and column (columns count chars, as rustc's do;
+    /// callers pass the line's bytes when they need that).
+    pub fn line_col(&self, src: &[u8], at: u32) -> (u32, u32) {
+        let line = match self.line_starts.binary_search(&at) {
+            Ok(i) => i,
+            Err(i) => i - 1,
+        };
+        let start = self.line_starts[line] as usize;
+        let at = (at as usize).min(src.len());
+        let col = src[start..at].iter().filter(|&&b| b & 0xc0 != 0x80).count();
+        (line as u32 + 1, col as u32 + 1)
+    }
+}
+
+/// Types and items the compiler knows by name.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Lang {
+    pub option: Option<AdtId>,
+    pub result: Option<AdtId>,
+    /// The user's `fn main`.
+    pub main: Option<FnId>,
+    /// `rs_user_main`, the entry point the runtime calls (rsrt.h): a
+    /// synthesized body that calls `main` and returns the exit status.
+    pub entry: Option<FnId>,
+}
+
+/// The crate's tables. Built by semantic analysis; read by everything after.
+#[derive(Clone, Debug, Default)]
+pub struct Tcx {
+    pub tys: Vec<TyKind>,
+    pub adts: Vec<AdtDef>,
+    pub fns: Vec<FnDef>,
+    pub data: Vec<DataDef>,
+    pub files: Vec<SourceFile>,
+    pub lang: Lang,
+}
+
+impl Tcx {
+    pub fn new() -> Tcx {
+        Tcx::default()
+    }
+    /// The id of `k`, interning it if new. Linear for now; a hash table
+    /// replaces it when type counts grow (M5).
+    pub fn intern(&mut self, k: TyKind) -> TyId {
+        if let Some(i) = self.tys.iter().position(|t| *t == k) {
+            return TyId(i as u32);
+        }
+        self.tys.push(k);
+        TyId(self.tys.len() as u32 - 1)
+    }
+    pub fn kind(&self, t: TyId) -> &TyKind {
+        &self.tys[t.0 as usize]
+    }
+    pub fn unit(&mut self) -> TyId {
+        self.intern(TyKind::Tuple(Vec::new()))
+    }
+    pub fn adt(&self, a: AdtId) -> &AdtDef {
+        &self.adts[a.0 as usize]
+    }
+    pub fn func(&self, f: FnId) -> &FnDef {
+        &self.fns[f.0 as usize]
+    }
+    pub fn add_data(&mut self, d: DataDef) -> DataId {
+        self.data.push(d);
+        DataId(self.data.len() as u32 - 1)
+    }
+}

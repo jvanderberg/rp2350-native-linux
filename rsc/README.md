@@ -29,9 +29,17 @@ in its report, keeping the change as small as it can (adding its own
 | **D. Infra and tests** | `src/sys.rs`, `src/bin/`, the board binary, `tests/`, `harness/` | 6.2, 8 | Board and host `sys`, the board build of `rsc`, the differential harness (rustc oracle, qemu) and the Tier 1 corpus |
 | Coordinator | `src/lib.rs`, `src/diag.rs`, `Cargo.toml`, this file, the plan | | Merges, interfaces, later phases |
 
-Phase 2 (after phase 1 merges): semantic analysis and the CFG IR, then
-IR-to-Thumb lowering, then the M1 demo (`rsc hello.rs -o hello` on the
-board).
+Phase 1 (A–D) is merged. Phase 2 meets at the contract the coordinator
+owns: `src/ty.rs` (types and the crate's tables, `Tcx`) and `src/ir/mod.rs`
+(the CFG IR). Each workstream asks before changing either.
+
+| Workstream | Owns | Plan sections | Phase 2 goal |
+|---|---|---|---|
+| **E. Semantic analysis** | `src/sema/`, `src/ir/` apart from `mod.rs` (the IR builder, printer and validator), `--emit=ir` in the driver | 3.1, 3.2 | AST → resolved, type-checked → IR for M1, then M2 |
+| **F. IR to object** | `src/codegen/` (now including lowering and layout), `-c`/`-o` in the driver | 3.3, 3.4 | IR → Thumb-2 → `.o` → `cc` link; the M1 demo, then M2 |
+| **G. Move and borrow checking** | `src/borrowck/` | 5 | Dataflow framework, liveness, initialization and move errors on the IR, then NLL loans (M3) |
+
+The M1 demo is `rsc hello.rs -o hello` running on the board.
 
 ## Interface decisions from phase 1
 
