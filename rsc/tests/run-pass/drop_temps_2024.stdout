@@ -1,0 +1,31 @@
+-- tails
+mk 50
+mk 51
+drop 51
+drop 50
+tail 51
+mk 60
+mk 61
+drop 61
+drop 60
+block 61
+-- if let
+mk 30
+then 30
+drop 30
+mk 31
+drop 31
+else
+-- while let
+mk 70
+loop 70
+drop 70
+mk 72
+loop 72
+drop 72
+mk 74
+loop 74
+drop 74
+mk 77
+drop 77
+-- end
