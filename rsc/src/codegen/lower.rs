@@ -183,7 +183,19 @@ struct Cx<'t> {
     scratch: lir::Scratch,
 }
 
+/// The symbol of a generic fn: it has none (only its instances have code).
+const NO_SYM: Sym = Sym(u32::MAX);
+
 impl<'t> Cx<'t> {
+    /// The symbol of a fn; a generic one has none.
+    fn fn_sym(&self, f: FnId) -> R<Sym> {
+        match self.fns.get(f.0 as usize).copied() {
+            Some(NO_SYM) => Err(err("a generic fn reached codegen")),
+            Some(s) => Ok(s),
+            None => Err(err("fn id out of range")),
+        }
+    }
+
     fn l(&mut self, t: TyId) -> L {
         let l = self.lay.of(self.tcx, t);
         L { size: l.size, align: l.align, class: l.class, float: l.float, tag: l.tag, elem: l.elem }
@@ -825,11 +837,7 @@ impl<'c, 't> Fx<'c, 't> {
     }
 
     fn fn_sym(&self, f: FnId) -> R<Sym> {
-        match self.cx.fns.get(f.0 as usize).copied() {
-            Some(Sym(u32::MAX)) => Err(err("a generic fn reached codegen")),
-            Some(s) => Ok(s),
-            None => Err(err("fn id out of range")),
-        }
+        self.cx.fn_sym(f)
     }
 
     /// An integer constant operand that fits 32 bits, normalized.
@@ -2725,7 +2733,7 @@ impl Session {
                     cx.ext(&name)
                 }
                 // a generic fn: no symbol (only its instances have code)
-                FnKind::Local if f.generics > 0 => Sym(u32::MAX),
+                FnKind::Local if f.generics > 0 => NO_SYM,
                 FnKind::Local => {
                     let global = cx.tcx.lang.entry == Some(FnId(i as u32));
                     cx.obj.declare(f.symbol.as_bytes(), if global { Bind::Global } else { Bind::Local })
@@ -2781,6 +2789,9 @@ impl Session {
         }
         if defined[i] {
             return Err(err("two bodies for one function"));
+        }
+        if cx.fns[i] == NO_SYM {
+            return Err(err("a body for a generic fn"));
         }
         let lir = if opts.regalloc { lower_body_lir(cx, b) } else { Ok(None) };
         let code = lir

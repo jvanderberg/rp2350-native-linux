@@ -946,6 +946,43 @@ fn fake_borrow_no_code() {
     assert_eq!(text(true, false), text(false, false));
 }
 
+/// A generic fn (generics > 0) has no symbol and needs no body; a call
+/// to it, or its address, that reaches codegen is an error, in both
+/// lowerings.
+#[test]
+fn generic_fn_no_code() {
+    for ra in [true, false] {
+        for (call, addr) in [(false, false), (true, false), (false, true)] {
+            let mut c = Crate::new("fn main() {}\n");
+            let i32t = c.int(IntTy::I32);
+            let g = c.local_fn("g", &[i32t], i32t);
+            c.tcx.fns[g.0 as usize].generics = 1;
+            let h = c.local_fn("h", &[i32t], i32t);
+            let mut f = Fb::new(&c, h);
+            let b = f.bb();
+            let b = if call {
+                f.call(b, Callee::Fn(g), vec![cp(f.arg(0))], pl(RETURN_PLACE))
+            } else {
+                f.set(b, pl(RETURN_PLACE), Rvalue::Use(cp(f.arg(0))));
+                b
+            };
+            if addr {
+                let fp = c.tcx.intern(TyKind::FnPtr(vec![i32t], i32t));
+                let t = f.tmp(fp);
+                f.set(b, pl(t), Rvalue::Use(Operand::Const(Const { ty: fp, kind: ConstKind::FnAddr(g) })));
+            }
+            f.ret(b);
+            f.finish(&mut c);
+            let src = c.src.clone();
+            let r = compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: ra });
+            match r {
+                Ok(_) => assert!(!call && !addr, "regalloc {ra}: a generic fn's use compiled"),
+                Err(e) => assert!((call || addr) && e.contains("a generic fn reached codegen"), "regalloc {ra}: {e}"),
+            }
+        }
+    }
+}
+
 /// The streaming API: bodies one at a time while the Tcx grows (a
 /// callee's body before its caller exists; strings, the entry point and
 /// its body added later), and the object linked and run like the rest.
