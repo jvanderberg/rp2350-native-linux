@@ -5,9 +5,14 @@
 //! fn pointer and fn item types have none (theirs are higher-ranked). A
 //! type `t` with region slots `0..nregions(t)` is placed somewhere by a
 //! `Src`: a contiguous range of region variables (a renumbered local), all
-//! `'static` (a struct field type, which has no lifetime parameters before
-//! M6), or a list of region ids in the slot pool (an instantiated or
-//! universal signature).
+//! `'static` (a field type of a struct without lifetime parameters), a
+//! list of region ids in the slot pool (an instantiated or universal
+//! signature), or unknown.
+//!
+//! The slot rule is `AdtRegions`' (shared with `SigRegions`): a `&` is one
+//! slot, then its pointee's; an ADT with lifetime parameters one slot per
+//! parameter, then its type arguments'; tuples, arrays and slices their
+//! elements'; a raw pointer only its pointee's; fn pointers none.
 
 use crate::ir::{Body, Local, Place, Proj};
 use crate::ty::{Mutbl, Tcx, TyId, TyKind};
@@ -22,9 +27,19 @@ pub fn nregions(tcx: &Tcx, t: TyId) -> u32 {
     match tcx.kind(t) {
         TyKind::Ref(_, x) => 1 + nregions(tcx, *x),
         TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => nregions(tcx, *x),
-        TyKind::Tuple(ts) | TyKind::Adt(_, ts) => ts.iter().map(|&x| nregions(tcx, x)).sum(),
+        TyKind::Tuple(ts) => ts.iter().map(|&x| nregions(tcx, x)).sum(),
+        TyKind::Adt(a, ts) => lifetimes(tcx, *a) + ts.iter().map(|&x| nregions(tcx, x)).sum::<u32>(),
         _ => 0,
     }
+}
+
+/// The number of lifetime parameters of an ADT (its first slots).
+#[inline(always)]
+pub fn lifetimes(tcx: &Tcx, a: crate::ty::AdtId) -> u32 {
+    if tcx.adt_regions.is_empty() {
+        return 0;
+    }
+    tcx.adt_regions(a).map_or(0, |r| r.count)
 }
 
 pub fn has_param(tcx: &Tcx, t: TyId) -> bool {
@@ -43,6 +58,9 @@ pub enum Src {
     Static,
     /// Slot `i` is `pool[start + i]`.
     Pool(u32),
+    /// Regions borrowck can't place (a field whose lifetimes aren't one
+    /// run of its ADT's): NONE, so constraints on them are dropped.
+    Unknown,
 }
 
 /// A type whose region slots start at slot `off` of `src`.
@@ -59,6 +77,7 @@ impl Rty {
             Src::Vars(b) => b + self.off + i,
             Src::Static => STATIC,
             Src::Pool(s) => pool[(s + self.off + i) as usize],
+            Src::Unknown => NONE,
         }
     }
     fn at(&self, ty: TyId, off: u32) -> Rty {
@@ -84,6 +103,10 @@ pub fn project(tcx: &Tcx, pt: PlaceTy, p: Proj) -> Option<PlaceTy> {
         (Proj::Index(_) | Proj::ConstIndex { .. }, TyKind::Array(x, _) | TyKind::Slice(x)) => {
             Some(PlaceTy { r: r.at(*x, r.off), variant: None })
         }
+        // `[T; to - from]` or `[T]`: borrowck keeps the base's type, which
+        // has the same element, so the same regions, Copy-ness and drop
+        // (an array's length matters to none of them).
+        (Proj::Subslice { .. }, TyKind::Array(..) | TyKind::Slice(_)) => Some(PlaceTy { r, variant: None }),
         (Proj::Downcast(v), TyKind::Adt(..)) => Some(PlaceTy { r, variant: Some(v) }),
         (Proj::Field(n), TyKind::Tuple(ts)) => {
             let ts = ts.as_slice();
@@ -97,15 +120,26 @@ pub fn project(tcx: &Tcx, pt: PlaceTy, p: Proj) -> Option<PlaceTy> {
         (Proj::Field(n), TyKind::Adt(a, args)) => {
             let v = pt.variant.unwrap_or(0) as usize;
             let fty = tcx.adt(*a).variants.get(v)?.fields.get(n as usize)?.ty;
+            let lt = lifetimes(tcx, *a);
             if let TyKind::Param(k) = tcx.kind(fty) {
                 let k = *k as usize;
                 let arg = *args.get(k)?;
-                let off = r.off + args[..k].iter().map(|&x| nregions(tcx, x)).sum::<u32>();
+                let off = r.off + lt + args[..k].iter().map(|&x| nregions(tcx, x)).sum::<u32>();
                 Some(PlaceTy { r: r.at(arg, off), variant: None })
             } else if has_param(tcx, fty) {
                 None
-            } else {
+            } else if lt == 0 {
                 Some(PlaceTy { r: Rty { ty: fty, src: Src::Static, off: 0 }, variant: None })
+            } else {
+                // The field's slots name the ADT's lifetimes (its first
+                // slots): one run of them is the ADT's own slots from there.
+                let ls = tcx.adt_regions(*a)?.fields.get(v)?.get(n as usize)?;
+                let r = match field_run(ls) {
+                    Run::Static => Rty { ty: fty, src: Src::Static, off: 0 },
+                    Run::From(l) => r.at(fty, r.off + l - 1),
+                    Run::Mixed => Rty { ty: fty, src: Src::Unknown, off: 0 },
+                };
+                Some(PlaceTy { r, variant: None })
             }
         }
         _ => None,
@@ -168,8 +202,17 @@ pub fn relate(tcx: &Tcx, pool: &[u32], a: Rty, b: Rty, v: Variance, out: &mut im
             if ta.len() != tb.len() || matches!((ka, kb), (TyKind::Adt(x, _), TyKind::Adt(y, _)) if x != y) {
                 return;
             }
-            // ADTs are covariant in their arguments (plan 5.2 item 2, 5.5).
-            let (mut oa, mut ob) = (a.off, b.off);
+            // ADTs are covariant in their lifetimes and their arguments
+            // (plan 5.2 item 2, 5.5): the lifetimes are the first slots.
+            let lt = if let TyKind::Adt(x, _) = ka { lifetimes(tcx, *x) } else { 0 };
+            for i in 0..lt {
+                let (ra, rb) = (a.region(pool, i), b.region(pool, i));
+                outlives(ra, rb, out);
+                if v == Variance::Inv {
+                    outlives(rb, ra, out);
+                }
+            }
+            let (mut oa, mut ob) = (a.off + lt, b.off + lt);
             for (&xa, &xb) in ta.iter().zip(tb.iter()) {
                 relate(tcx, pool, a.at(xa, oa), b.at(xb, ob), v, out);
                 oa += nregions(tcx, xa);
@@ -180,7 +223,7 @@ pub fn relate(tcx: &Tcx, pool: &[u32], a: Rty, b: Rty, v: Variance, out: &mut im
     }
 }
 
-#[inline]
+#[inline(always)]
 fn outlives(sup: u32, sub: u32, out: &mut impl FnMut(u32, u32)) {
     if sup != sub && sup != STATIC && sup != NONE && sub != NONE {
         out(sup, sub);
@@ -194,6 +237,23 @@ pub fn each_region(tcx: &Tcx, pool: &[u32], t: Rty, f: &mut impl FnMut(u32)) {
         if r != NONE {
             f(r);
         }
+    }
+}
+
+enum Run {
+    /// No slots, or all `'static`.
+    Static,
+    /// Lifetimes l, l + 1, ...
+    From(u32),
+    Mixed,
+}
+
+fn field_run(ls: &[u32]) -> Run {
+    match ls.first() {
+        None => Run::Static,
+        Some(0) if ls.iter().all(|&l| l == 0) => Run::Static,
+        Some(&l) if l > 0 && ls.iter().enumerate().all(|(i, &x)| x == l + i as u32) => Run::From(l),
+        _ => Run::Mixed,
     }
 }
 
@@ -228,6 +288,19 @@ pub fn conflicts(borrow: &Place, access: &Place, depth: Depth) -> bool {
                     return false;
                 }
             }
+            (Proj::Index(_), Proj::Subslice { .. }) | (Proj::Subslice { .. }, Proj::Index(_)) => {}
+            (c @ Proj::ConstIndex { .. }, r @ Proj::Subslice { .. }) | (r @ Proj::Subslice { .. }, c @ Proj::ConstIndex { .. }) => {
+                if outside_subslice(c, r) {
+                    return false;
+                }
+            }
+            (Proj::Subslice { from: f1, to: t1, from_end: false }, Proj::Subslice { from: f2, to: t2, from_end: false }) => {
+                if f1.max(f2) >= t1.min(t2) {
+                    return false;
+                }
+            }
+            // Of a slice: the ranges depend on its length.
+            (Proj::Subslice { .. }, Proj::Subslice { .. }) => {}
             (Proj::Field(x), Proj::Field(y)) | (Proj::Downcast(x), Proj::Downcast(y)) => {
                 if x != y {
                     return false;
@@ -274,6 +347,25 @@ fn const_index_disjoint(x: Proj, y: Proj) -> bool {
     begin < min_length.saturating_sub(end)
 }
 
+/// Whether constant index `c` names an element outside subslice `r`
+/// (rustc's `place_projection_conflict`). On an array both count from the
+/// start: `r` is `from..to`. On a slice `r` is `from..len - to`: an index
+/// from the start is outside it when below `from`, one from the end
+/// (element `len - offset`) when `offset <= to`. An index from the end
+/// against an array's subslice, which MIR never builds (array patterns
+/// index from the start), is taken to overlap.
+fn outside_subslice(c: Proj, r: Proj) -> bool {
+    let (Proj::ConstIndex { offset, from_end: ce, .. }, Proj::Subslice { from, to, from_end: re }) = (c, r) else {
+        return false;
+    };
+    match (ce, re) {
+        (false, false) => !(from..to).contains(&offset),
+        (false, true) => offset < from,
+        (true, true) => offset <= to,
+        (true, false) => false,
+    }
+}
+
 /// Assigning `assigned` overwrites what a loan of `borrow` borrowed: the
 /// loan can be forgotten (rustc's `kill_borrows_on_place`, with indexes
 /// assumed distinct).
@@ -288,7 +380,7 @@ pub fn overwrites(borrow: &Place, assigned: &Place) -> bool {
         match (x, y) {
             (Proj::Deref, Proj::Deref) => {}
             (Proj::Field(a), Proj::Field(b)) | (Proj::Downcast(a), Proj::Downcast(b)) if a == b => {}
-            (x @ Proj::ConstIndex { .. }, y @ Proj::ConstIndex { .. }) if x == y => {}
+            (x @ (Proj::ConstIndex { .. } | Proj::Subslice { .. }), y) if x == y => {}
             _ => return false,
         }
     }

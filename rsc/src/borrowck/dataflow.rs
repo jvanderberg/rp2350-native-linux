@@ -10,9 +10,10 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::bitset::BitSet;
+use super::bitset::{BitMatrix, BitSet};
 use crate::ir::{Body, TermKind, Terminator};
 
+#[inline(always)]
 pub fn for_each_succ(t: &Terminator, mut f: impl FnMut(usize)) {
     match &t.kind {
         TermKind::Goto(b) => f(b.0 as usize),
@@ -68,7 +69,7 @@ impl Cfg {
     pub fn points(&self) -> usize {
         *self.start.last().unwrap() as usize
     }
-    #[inline]
+    #[inline(always)]
     pub fn point(&self, bb: usize, idx: usize) -> usize {
         self.start[bb] as usize + idx
     }
@@ -80,6 +81,7 @@ impl Cfg {
         };
         (b, p - self.start[b] as usize)
     }
+    #[inline(always)]
     pub fn preds(&self, bb: usize) -> &[u32] {
         &self.preds[self.pred_off[bb] as usize..self.pred_off[bb + 1] as usize]
     }
@@ -95,11 +97,11 @@ pub trait Sink {
 }
 
 impl Sink for BitSet {
-    #[inline]
+    #[inline(always)]
     fn gen(&mut self, i: usize) {
         self.insert(i)
     }
-    #[inline]
+    #[inline(always)]
     fn kill(&mut self, i: usize) {
         self.remove(i)
     }
@@ -116,17 +118,23 @@ pub trait Analysis {
     fn before<S: Sink>(&self, _body: &Body, _bb: usize, _idx: usize, _s: &mut S) {}
     /// The effect of point `idx` of block `bb`.
     fn effect<S: Sink>(&self, body: &Body, bb: usize, idx: usize, s: &mut S);
+    /// Whether block `bb` takes an empty state to an empty state (it
+    /// only kills), so a visit with an empty state can be skipped.
+    fn quiet(&self, _bb: usize) -> bool {
+        false
+    }
 }
 
 /// The fixpoint: for a forward analysis the state on entry to each block,
 /// for a backward one the state on exit.
 pub struct Results {
-    pub at: Vec<BitSet>,
+    /// Row b: block b's set (one allocation for all blocks).
+    pub at: BitMatrix,
 }
 
 impl Results {
     pub fn bytes(&self) -> usize {
-        self.at.iter().map(|s| s.bytes()).sum()
+        self.at.bytes()
     }
 }
 
@@ -156,9 +164,11 @@ fn transfer<A: Analysis>(a: &A, body: &Body, bb: usize, s: &mut BitSet) {
 pub fn iterate<A: Analysis>(a: &A, body: &Body, cfg: &Cfg) -> Results {
     let n = body.blocks.len();
     let d = a.domain();
-    let mut at = vec![BitSet::new(d); n];
+    let mut at = BitMatrix::new(n, d);
+    let mut tmp = BitSet::new(d);
     if !A::BACKWARD && n > 0 {
-        a.boundary(&mut at[0]);
+        a.boundary(&mut tmp);
+        at.union_row_with(0, tmp.raw());
     }
     let mut queued = BitSet::new(n);
     let mut work: Vec<u32> = Vec::with_capacity(n);
@@ -168,23 +178,25 @@ pub fn iterate<A: Analysis>(a: &A, body: &Body, cfg: &Cfg) -> Results {
         work.push(b as u32);
         queued.insert(b);
     }
-    let mut tmp = BitSet::new(d);
     while let Some(b) = work.pop() {
         let b = b as usize;
         queued.remove(b);
-        tmp.copy_from(&at[b]);
+        if a.quiet(b) && at.row(b).iter().all(|&w| w == 0) {
+            continue; // its successors would gain nothing
+        }
+        tmp.copy_from_words(at.row(b));
         transfer(a, body, b, &mut tmp);
         if A::BACKWARD {
             for &p in cfg.preds(b) {
                 let p = p as usize;
-                if at[p].union(&tmp) && !queued.contains(p) {
+                if at.union_row_with(p, tmp.raw()) && !queued.contains(p) {
                     queued.insert(p);
                     work.push(p as u32);
                 }
             }
         } else {
             for_each_succ(&body.blocks[b].term, |s| {
-                if at[s].union(&tmp) && !queued.contains(s) {
+                if at.union_row_with(s, tmp.raw()) && !queued.contains(s) {
                     queued.insert(s);
                     work.push(s as u32);
                 }
@@ -204,7 +216,7 @@ pub fn visit_forward<A: Analysis>(
     s: &mut BitSet,
     mut f: impl FnMut(usize, &BitSet),
 ) {
-    s.copy_from(&res.at[bb]);
+    s.copy_from_words(res.at.row(bb));
     for idx in 0..=body.blocks[bb].stmts.len() {
         a.before(body, bb, idx, s);
         f(idx, s);
@@ -222,7 +234,7 @@ pub fn visit_backward<A: Analysis>(
     s: &mut BitSet,
     mut f: impl FnMut(usize, &BitSet),
 ) {
-    s.copy_from(&res.at[bb]);
+    s.copy_from_words(res.at.row(bb));
     for idx in (0..=body.blocks[bb].stmts.len()).rev() {
         a.effect(body, bb, idx, s);
         f(idx, s);
