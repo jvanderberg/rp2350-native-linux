@@ -132,7 +132,9 @@ pub mod lower;
 pub mod thumb;
 
 #[cfg(test)]
-mod irb;
+pub(crate) mod irb;
+#[cfg(test)]
+pub(crate) use lower_tests::programs as test_programs;
 #[cfg(test)]
 mod lower_tests;
 #[cfg(test)]

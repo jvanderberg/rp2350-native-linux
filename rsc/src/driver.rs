@@ -452,10 +452,201 @@ pub fn run(sys: &mut dyn Sys, args: &[&str]) -> i32 {
         return parse_only(sys, input, src, opts.edition, opts.time_passes);
     }
     if wants_output {
-        err(sys, "compilation is not implemented yet (phase 1)");
-        return EXIT_ERROR;
+        let out: String = match opts.output {
+            Some(p) => String::from(p),
+            None => {
+                let mut s = String::from(default_output(input));
+                if opts.emit & (EMIT_OBJ | EMIT_LINK) == EMIT_OBJ {
+                    s.push_str(".o");
+                }
+                s
+            }
+        };
+        let Some((mut tcx, bodies)) = front_end(sys, &opts, input, &src) else {
+            return EXIT_ERROR;
+        };
+        return build(sys, &opts, &mut tcx, bodies, src, &out);
     }
     EXIT_OK
+}
+
+// ----------------------------------------------------------------------
+// Objects and the link (workstream F: -c, -o)
+
+/// Source to IR: semantic analysis (workstream E) replaces this.
+fn front_end(sys: &mut dyn Sys, _opts: &Options, _input: &str, _src: &[u8]) -> Option<(crate::ty::Tcx, Vec<crate::ir::Body>)> {
+    err(sys, "compilation is not implemented yet (no semantic analysis)");
+    None
+}
+
+/// An object bigger than this is linked with TCC_LINK_SCRATCH (plan 4.1).
+const LINK_SCRATCH_OVER: usize = 256 * 1024;
+
+/// The directory of `path` ("." for a bare name).
+fn dir_of(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) => "/",
+        Some(p) => &path[..p],
+        None => ".",
+    }
+}
+
+fn join(dir: &str, name: &str) -> String {
+    let mut s = String::from(dir);
+    if !s.ends_with('/') {
+        s.push('/');
+    }
+    s.push_str(name);
+    s
+}
+
+/// The runtime archive. `RSC_LIB=DIR` names its directory; otherwise it
+/// is found from rsc's own path (plan 6.1): `PREFIX/bin/rsc` uses
+/// `PREFIX/lib/rsc/` (the rootfs: /usr/bin/rsc, /usr/lib/rsc/), and rsc
+/// anywhere else uses `lib/` beside it (the SD extras:
+/// /mnt/sd/extras/rsc/rsc, /mnt/sd/extras/rsc/lib/). Without its own
+/// path, /mnt/sd/extras/rsc/lib.
+pub fn runtime_dir(sys: &mut dyn Sys) -> String {
+    if let Some(d) = sys.getenv("RSC_LIB") {
+        if !d.is_empty() {
+            return d;
+        }
+    }
+    match sys.exe_path() {
+        Some(exe) => runtime_dir_for(&exe),
+        None => String::from("/mnt/sd/extras/rsc/lib"),
+    }
+}
+
+pub fn runtime_dir_for(exe: &str) -> String {
+    let d = dir_of(exe);
+    if d == "/bin" || d.ends_with("/bin") {
+        join(dir_of(d), "lib/rsc")
+    } else {
+        join(d, "lib")
+    }
+}
+
+/// Scratch space (plan 4.1): RSC_TMP, else /mnt/sd/.rsc-tmp when /mnt/sd
+/// is mounted, else beside the output. Never /tmp.
+pub fn scratch_dir(sys: &mut dyn Sys, out: &str) -> String {
+    if let Some(d) = sys.getenv("RSC_TMP") {
+        if !d.is_empty() {
+            let _ = sys.mkdir(&d);
+            return d;
+        }
+    }
+    if let Ok(m) = sys.read_file("/proc/mounts") {
+        if m.split(|&b| b == b'\n').any(|l| l.split(|&b| b == b' ').nth(1) == Some(b"/mnt/sd")) {
+            let d = "/mnt/sd/.rsc-tmp";
+            if sys.mkdir(d).is_ok() {
+                return String::from(d);
+            }
+        }
+    }
+    String::from(dir_of(out))
+}
+
+/// Lower, write the object, and link it unless only an object was asked for.
+fn build(sys: &mut dyn Sys, opts: &Options, tcx: &mut crate::ty::Tcx, bodies: Vec<crate::ir::Body>, src: Vec<u8>, out: &str) -> i32 {
+    let t0 = sys.now_us();
+    let r = crate::codegen::lower::compile(tcx, &bodies, &[&src]);
+    drop(bodies);
+    drop(src);
+    let (obj, stats) = match r {
+        Ok(x) => x,
+        Err(e) => {
+            err(sys, &e);
+            return EXIT_ERROR;
+        }
+    };
+    let t1 = sys.now_us();
+    if opts.time_passes {
+        let mut t = Out::new();
+        t.s("time: codegen ").u((t1 - t0) / 1000).s(" ms; ").u(stats.functions as u64).s(" functions, ");
+        t.s("text ").u(stats.text as u64).s(" bytes, object ").u(obj.len() as u64).s(" bytes; peak memory ");
+        t.u(sys.peak_kib() as u64).s(" KiB\n");
+        sys.stderr(t.as_str());
+    }
+    let obj_only = opts.emit & (EMIT_OBJ | EMIT_LINK) == EMIT_OBJ;
+    if obj_only {
+        return write_out(sys, out, &obj);
+    }
+    // the object: OUT.o when it was asked for too, else in scratch
+    let keep = opts.emit & EMIT_OBJ != 0;
+    let scratch = scratch_dir(sys, out);
+    let obj_path = if keep {
+        let mut p = String::from(out);
+        p.push_str(".o");
+        p
+    } else {
+        let base = match out.rfind('/') {
+            Some(i) => &out[i + 1..],
+            None => out,
+        };
+        let mut n = String::from(".rsc-");
+        n.push_str(base);
+        n.push_str(".o");
+        join(&scratch, &n)
+    };
+    let st = write_out(sys, &obj_path, &obj);
+    if st != EXIT_OK {
+        return st;
+    }
+    let big = obj.len() > LINK_SCRATCH_OVER;
+    drop(obj); // release the object's memory before the spawn
+    let st = link(sys, opts, &obj_path, out, if big { Some(&scratch) } else { None });
+    if !keep {
+        let _ = sys.remove_file(&obj_path);
+    }
+    if opts.time_passes {
+        let mut t = Out::new();
+        t.s("time: link ").u((sys.now_us() - t1) / 1000).s(" ms\n");
+        sys.stderr(t.as_str());
+    }
+    st
+}
+
+fn write_out(sys: &mut dyn Sys, path: &str, data: &[u8]) -> i32 {
+    match sys.write_file(path, data) {
+        Ok(()) => EXIT_OK,
+        Err(e) => {
+            let mut o = Out::new();
+            o.s("cannot write ").s(path).s(": ").s(errno_text(e));
+            err(sys, o.as_str());
+            EXIT_ERROR
+        }
+    }
+}
+
+/// `cc -o OUT OBJ RUNTIME/librsrt.a [-g]` (RSC_CC: another cc), with
+/// TCC_LINK_SCRATCH for a big object.
+fn link(sys: &mut dyn Sys, opts: &Options, obj: &str, out: &str, scratch: Option<&str>) -> i32 {
+    let cc = sys.getenv("RSC_CC").filter(|c| !c.is_empty()).unwrap_or_else(|| String::from("/usr/bin/cc"));
+    let lib = join(&runtime_dir(sys), "librsrt.a");
+    let mut argv: Vec<&str> = alloc::vec![&cc, "-o", out, obj, &lib];
+    if opts.debug {
+        argv.push("-g");
+    }
+    let env: Vec<(&str, &str)> = match scratch {
+        Some(d) => alloc::vec![("TCC_LINK_SCRATCH", d)],
+        None => Vec::new(),
+    };
+    match sys.spawn_wait(&argv, &env) {
+        Ok(0) => EXIT_OK,
+        Ok(st) => {
+            let mut o = Out::new();
+            o.s("linking with ").s(&cc).s(" failed (status ").i(st as i64).s(")");
+            err(sys, o.as_str());
+            EXIT_ERROR
+        }
+        Err(e) => {
+            let mut o = Out::new();
+            o.s("cannot run ").s(&cc).s(": ").s(errno_text(e));
+            err(sys, o.as_str());
+            EXIT_ERROR
+        }
+    }
 }
 
 /// 1-based line and column (in bytes) of byte offset `at`.
@@ -514,19 +705,30 @@ mod tests {
     struct Fake {
         out: Vec<u8>,
         err: String,
+        /// for the link tests: env, written files, the spawned argv and env
+        env: Vec<(String, String)>,
+        written: Vec<(String, usize)>,
+        removed: Vec<String>,
+        spawned: Vec<String>,
+        spawn_env: Vec<String>,
+        mounts: Option<&'static str>,
+        mkdirs: Vec<String>,
     }
 
     impl Sys for Fake {
         fn read_file(&mut self, path: &str) -> Result<Vec<u8>, Errno> {
             match path {
                 "a.rs" => Ok(b"fn main() {}\nfn f() {}".to_vec()),
+                "/proc/mounts" if self.mounts.is_some() => Ok(self.mounts.unwrap().as_bytes().to_vec()),
                 _ => Err(ENOENT),
             }
         }
-        fn write_file(&mut self, _: &str, _: &[u8]) -> Result<(), Errno> {
+        fn write_file(&mut self, p: &str, d: &[u8]) -> Result<(), Errno> {
+            self.written.push((String::from(p), d.len()));
             Ok(())
         }
-        fn remove_file(&mut self, _: &str) -> Result<(), Errno> {
+        fn remove_file(&mut self, p: &str) -> Result<(), Errno> {
+            self.removed.push(String::from(p));
             Ok(())
         }
         fn stdout(&mut self, s: &[u8]) {
@@ -535,11 +737,23 @@ mod tests {
         fn stderr(&mut self, s: &str) {
             self.err.push_str(s);
         }
-        fn getenv(&mut self, _: &str) -> Option<String> {
-            None
+        fn getenv(&mut self, n: &str) -> Option<String> {
+            self.env.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone())
         }
-        fn spawn_wait(&mut self, _: &[&str], _: &[(&str, &str)]) -> Result<i32, Errno> {
+        fn spawn_wait(&mut self, argv: &[&str], env: &[(&str, &str)]) -> Result<i32, Errno> {
+            if argv[0] != "x" {
+                self.spawned = argv.iter().map(|a| String::from(*a)).collect();
+                self.spawn_env = env.iter().map(|(k, v)| alloc::format!("{}={}", k, v)).collect();
+                return Ok(0);
+            }
             Ok(7)
+        }
+        fn exe_path(&mut self) -> Option<String> {
+            Some(String::from("/mnt/sd/extras/rsc/rsc"))
+        }
+        fn mkdir(&mut self, p: &str) -> Result<(), Errno> {
+            self.mkdirs.push(String::from(p));
+            Ok(())
         }
         fn peak_kib(&mut self) -> u32 {
             0
@@ -586,6 +800,70 @@ mod tests {
         assert!(out.ends_with("; output a.o\n") && err.contains("not implemented"));
         assert_eq!(run_args(&[]).0, EXIT_USAGE);
         assert_eq!(run_args(&["-Z", "spawn", "x"]).1, "spawn: x: status 7\n");
+    }
+
+    fn opts(emit: u8, debug: bool) -> Options<'static> {
+        let mut f = Fake::default();
+        let mut o = parse(&mut f, &[]).unwrap();
+        o.emit = emit;
+        o.debug = debug;
+        o
+    }
+
+    fn hello() -> (crate::ty::Tcx, Vec<crate::ir::Body>, Vec<u8>) {
+        let p = crate::codegen::test_programs().into_iter().find(|p| p.name == "hello").unwrap();
+        (p.c.tcx, p.c.bodies, p.c.src)
+    }
+
+    #[test]
+    fn link_paths() {
+        assert_eq!(runtime_dir_for("/usr/bin/rsc"), "/usr/lib/rsc");
+        assert_eq!(runtime_dir_for("/mnt/sd/extras/rsc/rsc"), "/mnt/sd/extras/rsc/lib");
+        assert_eq!(runtime_dir_for("/bin/rsc"), "/lib/rsc");
+        assert_eq!(dir_of("hello"), ".");
+        let mut f = Fake::default();
+        assert_eq!(scratch_dir(&mut f, "out/hello"), "out");
+        f.mounts = Some("/dev/mmcblk0p1 /mnt/sd vfat rw 0 0\n");
+        assert_eq!(scratch_dir(&mut f, "hello"), "/mnt/sd/.rsc-tmp");
+        f.env.push((String::from("RSC_TMP"), String::from("/x/tmp")));
+        assert_eq!(scratch_dir(&mut f, "hello"), "/x/tmp");
+    }
+
+    #[test]
+    fn build_and_link() {
+        // -c: the object only
+        let mut f = Fake::default();
+        let (mut tcx, bodies, src) = hello();
+        assert_eq!(build(&mut f, &opts(EMIT_OBJ, false), &mut tcx, bodies, src, "hello.o"), EXIT_OK);
+        assert_eq!(f.written.len(), 1);
+        assert_eq!(f.written[0].0, "hello.o");
+        assert!(f.spawned.is_empty());
+        // -o: object in scratch, cc, object removed
+        let mut f = Fake::default();
+        f.mounts = Some("/dev/mmcblk0p1 /mnt/sd vfat rw 0 0\n");
+        let (mut tcx, bodies, src) = hello();
+        assert_eq!(build(&mut f, &opts(0, true), &mut tcx, bodies, src, "bin/hello"), EXIT_OK);
+        assert_eq!(f.written[0].0, "/mnt/sd/.rsc-tmp/.rsc-hello.o");
+        assert_eq!(
+            f.spawned,
+            ["/usr/bin/cc", "-o", "bin/hello", "/mnt/sd/.rsc-tmp/.rsc-hello.o", "/mnt/sd/extras/rsc/lib/librsrt.a", "-g"]
+        );
+        assert!(f.spawn_env.is_empty());
+        assert_eq!(f.removed, ["/mnt/sd/.rsc-tmp/.rsc-hello.o"]);
+        // --emit=obj,link keeps OUT.o; RSC_CC, RSC_LIB
+        let mut f = Fake::default();
+        f.env.push((String::from("RSC_CC"), String::from("/opt/tcc")));
+        f.env.push((String::from("RSC_LIB"), String::from("/l")));
+        let (mut tcx, bodies, src) = hello();
+        assert_eq!(build(&mut f, &opts(EMIT_OBJ | EMIT_LINK, false), &mut tcx, bodies, src, "hello"), EXIT_OK);
+        assert_eq!(f.spawned, ["/opt/tcc", "-o", "hello", "hello.o", "/l/librsrt.a"]);
+        assert!(f.removed.is_empty());
+        // a failed link
+        let mut f = Fake::default();
+        f.env.push((String::from("RSC_CC"), String::from("x")));
+        let (mut tcx, bodies, src) = hello();
+        assert_eq!(build(&mut f, &opts(0, false), &mut tcx, bodies, src, "hello"), EXIT_ERROR);
+        assert!(f.err.contains("linking with x failed (status 7)"));
     }
 
     #[test]
