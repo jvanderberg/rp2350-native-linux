@@ -1670,7 +1670,7 @@ impl<'a> B<'a> {
         let st = self.ast[s];
         let span = st.sp;
         match st.kind {
-            StmtKind::Let(pat, _, init, els) => self.let_stmt(pat, init, els, span),
+            StmtKind::Let(pat, ann, init, els) => self.let_stmt(pat, ann, init, els, span),
             StmtKind::Expr(x) | StmtKind::Semi(x) => {
                 self.push_scope();
                 let ty = self.ety(x);
@@ -1683,7 +1683,7 @@ impl<'a> B<'a> {
         }
     }
 
-    fn let_stmt(&mut self, pat: ast::PatId, init: Option<ExprId>, els: Option<BlockId>, span: Sp) {
+    fn let_stmt(&mut self, pat: ast::PatId, ann: Option<ast::TyId>, init: Option<ExprId>, els: Option<BlockId>, span: Sp) {
         let pk = self.ast[pat].kind;
         // the simple case: `let x = e;` / `let mut x: T;`
         if let PatKind::Ident { by_ref: false, sub: None, .. } = pk {
@@ -1692,6 +1692,13 @@ impl<'a> B<'a> {
                     let l = self.var(v, span);
                     if let Some(i) = init {
                         self.expr_into(Place::local(l), i);
+                        // `let r: &'static T = ..`: the lifetimes it names, for borrowck
+                        if let Some(t) = ann {
+                            let lt = self.body.locals[l.0 as usize].ty;
+                            if let Some(slots) = self.s.ascribe_slots(self.ast, t, lt, self.body.func, self.file) {
+                                self.stmt(StmtKind_::Ascribe(l, slots), span);
+                            }
+                        }
                     }
                     return;
                 }

@@ -119,7 +119,7 @@ impl Sema {
             span: Sp::default(),
             file: FileId(0),
         });
-        self.fninfo.push(FnInfo { src: FnSrc::Extern, body: None, file: FileId(0), scope: self.prelude, params: Vec::new(), self_ty: None });
+        self.fninfo.push(FnInfo { src: FnSrc::Extern, body: None, file: FileId(0), scope: self.prelude, params: Vec::new(), self_ty: None, lts: None });
         let id = FnId(self.tcx.fns.len() as u32 - 1);
         self.rt.fns.push((f, id));
         id

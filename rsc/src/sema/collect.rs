@@ -51,6 +51,8 @@ enum LtMode {
     Output(Result<u32, bool>),
     /// a struct or enum field: E0106
     Field,
+    /// a `let` annotation: u32::MAX (no constraint)
+    Ascribe,
 }
 
 /// The region slots of a signature or field types, as they are walked.
@@ -441,7 +443,7 @@ impl Sema {
             span: item.sp,
             file,
         });
-        self.fninfo.push(FnInfo { src: FnSrc::User, body, file, scope, params: Vec::new(), self_ty });
+        self.fninfo.push(FnInfo { src: FnSrc::User, body, file, scope, params: Vec::new(), self_ty, lts: None });
         FnId(self.tcx.fns.len() as u32 - 1)
     }
 
@@ -879,7 +881,7 @@ impl Sema {
             Some(t) => self.resolve_ty(ast, t, sc, self_ty, file, None),
             None => self.p.unit,
         };
-        let regions = self.sig_regions(ast, &decl, &params, ret, il, file);
+        let regions = self.sig_regions(ast, &decl, &params, ret, il, f, file);
         let fdef = &mut self.tcx.fns[f.0 as usize];
         fdef.regions = regions;
         fdef.params = params;
@@ -1216,7 +1218,8 @@ impl Sema {
 
     /// The lifetimes of a signature, with elision resolved (ty::SigRegions):
     /// `params` and `ret` are its resolved types, `il` its impl's lifetimes.
-    fn sig_regions(&mut self, ast: &Ast, decl: &ast::FnDecl, params: &[TyId], ret: TyId, il: Option<&ImplLts>, file: FileId) -> Option<crate::ty::SigRegions> {
+    #[allow(clippy::too_many_arguments)]
+    fn sig_regions(&mut self, ast: &Ast, decl: &ast::FnDecl, params: &[TyId], ret: TyId, il: Option<&ImplLts>, f: FnId, file: FileId) -> Option<crate::ty::SigRegions> {
         let mut names: Vec<Sym> = il.map(|i| i.names.clone()).unwrap_or_default();
         let mut bounds = il.map(|i| i.bounds.clone()).unwrap_or_default();
         let own = self.lt_params(ast, decl.generics, &mut names, file);
@@ -1258,7 +1261,12 @@ impl Sema {
         let named = names.len() as u32;
         let mut elided: Vec<u32> = names.iter().enumerate().filter(|(_, &n)| n == sym::ANON_LT).map(|(i, _)| i as u32 + 1).collect();
         elided.extend(named + 1..=cx.count);
-        Some(crate::ty::SigRegions { count: cx.count, refs: cx.refs, bounds, elided })
+        let (count, refs) = (cx.count, cx.refs);
+        if !names.is_empty() || !self_slots.is_empty() {
+            let self_slots = self_slots.to_vec();
+            self.fninfo[f.0 as usize].lts = Some(alloc::boxed::Box::new(FnLts { names, self_slots }));
+        }
+        Some(crate::ty::SigRegions { count, refs, bounds, elided })
     }
 
     /// The field types of a struct or enum: E0106 for an elided lifetime,
@@ -1302,6 +1310,29 @@ impl Sema {
         self.tcx.adt_regions.insert(at, crate::ty::AdtRegions { adt: a, count, fields: slots, bounds });
     }
 
+    /// The lifetimes a `let` annotation `t` (resolved to `ty`) in the body
+    /// of `f` gives each region slot of its local (ir StmtKind::Ascribe):
+    /// None if it gives none.
+    pub fn ascribe_slots(&mut self, ast: &Ast, t: ast::TyId, ty: TyId, f: FnId, file: FileId) -> Option<Vec<u32>> {
+        if self.slot_count(ty) == 0 {
+            return None;
+        }
+        let lts = self.fninfo[f.0 as usize].lts.take();
+        let (names, ss): (&[Sym], &[u32]) = match &lts {
+            Some(b) => (&b.names, &b.self_slots),
+            None => (&[], &[]),
+        };
+        let mut cx = Lts { names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Ascribe, self_slots: ss };
+        self.lt_walk(ast, t, ty, &mut cx, file);
+        let refs = cx.refs;
+        self.fninfo[f.0 as usize].lts = lts;
+        if refs.iter().all(|&x| x == u32::MAX) {
+            None
+        } else {
+            Some(refs)
+        }
+    }
+
     fn undeclared_lt(&mut self, file: FileId, sp: Sp, l: Sym) {
         let m = cat(&["use of undeclared lifetime name `", self.sy.str(l), "`"]);
         self.error(file, sp, Some("E0261"), m);
@@ -1315,7 +1346,11 @@ impl Sema {
                 Some(i) => i as u32 + 1,
                 None => {
                     self.undeclared_lt(file, sp, l);
-                    0
+                    if let LtMode::Ascribe = cx.mode {
+                        u32::MAX
+                    } else {
+                        0
+                    }
                 }
             },
             _ => match cx.mode {
@@ -1337,6 +1372,7 @@ impl Sema {
                     self.error(file, sp, Some("E0106"), String::from("missing lifetime specifier: expected a named lifetime parameter"));
                     0
                 }
+                LtMode::Ascribe => u32::MAX,
             },
         };
         if let LtMode::Input = cx.mode {
