@@ -705,8 +705,20 @@ impl<'a, 't> Sel<'a, 't> {
                     var = None;
                     Pl::Mem { base: Base::R(b), off: 0, ty, v: None }
                 }
-                (_, Proj::Subslice { .. }) => return Err(unsup("a Subslice projection")),
-                (Pl::Regs(_), Proj::Index(_) | Proj::ConstIndex { .. }) => return Err(unsup("an index into a register value")),
+                (Pl::Regs(_), Proj::Index(_) | Proj::ConstIndex { .. } | Proj::Subslice { .. }) => {
+                    return Err(unsup("an index into a register value"))
+                }
+                (Pl::Mem { base, off, .. }, Proj::Subslice { from, to, from_end }) => {
+                    // no bounds check; a slice's length is slice_parts'
+                    let e = elem_ty(self.cx, ty)?;
+                    let es = self.l(e).size;
+                    if !from_end {
+                        ty = self.cx.tcx.intern(TyKind::Array(e, to.wrapping_sub(from)));
+                    }
+                    var = None;
+                    fat = None;
+                    Pl::Mem { base, off: off + (from * es) as i32, ty, v: None }
+                }
                 (Pl::Mem { base, off, .. }, Proj::ConstIndex { offset, from_end, .. }) => {
                     // the match has checked the length: no bounds check
                     let e = elem_ty(self.cx, ty)?;
@@ -1166,11 +1178,8 @@ impl<'a, 't> Sel<'a, 't> {
     fn ref_of(&mut self, q: &Place, dl: L) -> R<Val> {
         let qt = self.place_ty(q)?;
         if self.l(qt).class == Class::Unsized {
-            let Some((Proj::Deref, pre)) = q.proj.split_last() else {
-                return Err(err("a reference to an unsized place that is not a deref"));
-            };
-            let pre = Place { local: q.local, proj: pre.to_vec() };
-            return self.read(&pre);
+            let (p, n) = self.slice_parts(q)?;
+            return Ok(Self::leaf(dl, p, n));
         }
         match self.place(q)? {
             Pl::Mem { base, off, .. } => {
@@ -1181,6 +1190,40 @@ impl<'a, 't> Sel<'a, 't> {
         }
     }
 
+    /// The pointer and length of an unsized place: `*fat`, or a slice
+    /// `Subslice` of one.
+    fn slice_parts(&mut self, q: &Place) -> R<(V, V)> {
+        match q.proj.split_last() {
+            Some((Proj::Deref, pre)) => {
+                let pre = Place { local: q.local, proj: pre.to_vec() };
+                self.reg2(&Operand::Copy(pre))
+            }
+            Some((&Proj::Subslice { from, to, from_end: true }, pre)) => {
+                let pre = Place { local: q.local, proj: pre.to_vec() };
+                let (p, n) = self.slice_parts(&pre)?;
+                let pt = self.place_ty(&pre)?;
+                let e = elem_ty(self.cx, pt)?;
+                let es = self.l(e).size;
+                let np = self.addr(Base::R(p), (from * es) as i32);
+                let d = from + to;
+                if d == 0 {
+                    return Ok((np, n));
+                }
+                let b = if enc::dp_imm_ok(Dp::Sub, Flags::Keep, d) {
+                    B2::Imm(d)
+                } else {
+                    let c = self.v();
+                    self.push(I::Imm { rd: c, v: d });
+                    B2::R(c)
+                };
+                let nn = self.v();
+                self.push(I::Dp { op: Dp::Sub, s: false, rd: nn, rn: n, b });
+                Ok((np, nn))
+            }
+            _ => Err(err("an unsized place that is neither a deref nor a subslice of one")),
+        }
+    }
+
     fn len(&mut self, q: &Place) -> R<V> {
         let qt = self.place_ty(q)?;
         if let TyKind::Array(_, n) = self.cx.tcx.kind(qt) {
@@ -1188,6 +1231,9 @@ impl<'a, 't> Sel<'a, 't> {
             let r = self.v();
             self.push(I::Imm { rd: r, v: n });
             return Ok(r);
+        }
+        if let Some((Proj::Subslice { .. }, _)) = q.proj.split_last() {
+            return Ok(self.slice_parts(q)?.1);
         }
         let Some((Proj::Deref, pre)) = q.proj.split_last() else {
             return Err(err("Len of a place that is neither an array nor a deref of a slice"));
