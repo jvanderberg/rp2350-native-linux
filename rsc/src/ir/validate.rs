@@ -417,6 +417,21 @@ impl<'a> V<'a> {
         for i in 0..=b.arg_count as usize {
             start[i / 64] |= 1 << (i % 64);
         }
+        // a local with no storage markers at all (an unborrowed temporary)
+        // is live throughout
+        let mut marked = alloc::vec![false; n];
+        for blk in b.blocks.iter() {
+            for st in blk.stmts.iter() {
+                if let StmtKind::StorageLive(l) | StmtKind::StorageDead(l) = st.kind {
+                    marked[l.0 as usize] = true;
+                }
+            }
+        }
+        for (i, m) in marked.iter().enumerate() {
+            if !m {
+                start[i / 64] |= 1 << (i % 64);
+            }
+        }
         entry[0] = start.clone();
         let mut work: Vec<usize> = alloc::vec![0];
         let mut visited = alloc::vec![false; nb];
