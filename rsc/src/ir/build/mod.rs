@@ -157,6 +157,29 @@ impl<'a> B<'a> {
                 k += 1;
             }
         }
+        // Storage markers only where they matter (G): on user locals, on
+        // temporaries something borrows (a Ref or Subslice of a place based
+        // on the temporary itself, through Field/Index but not a Deref), and
+        // on temporaries holding references (their StorageDead ends the
+        // regions they carry, as in a loop that reborrows into a cursor)
+        let nl = self.body.locals.len();
+        let mut keep = alloc::vec![false; nl];
+        for (l, d) in self.body.locals.iter().enumerate() {
+            keep[l] = d.kind != LocalKind::Temp || has_refs(&self.s.tcx, d.ty);
+        }
+        for (ch, _) in self.sc.chunks.iter() {
+            for st in ch.iter() {
+                if let StmtKind_::Assign(_, Rvalue::Ref(_, pl) | Rvalue::Subslice(_, pl, _, _)) = &st.kind {
+                    if !pl.proj.iter().any(|x| matches!(x, Proj::Deref)) {
+                        keep[pl.local.0 as usize] = true;
+                    }
+                }
+            }
+        }
+        let marker = |st: &Stmt| match st.kind {
+            StmtKind_::StorageLive(l) | StmtKind_::StorageDead(l) => !keep[l.0 as usize],
+            _ => false,
+        };
         // every block at its final size, at once
         let mut blocks: Vec<Block> = Vec::with_capacity(k as usize);
         for (i, t) in self.sc.terms.drain(..).enumerate() {
@@ -165,11 +188,18 @@ impl<'a> B<'a> {
             }
             let mut term = t;
             remap(&mut term.kind, &map);
-            let (mut c, _, count) = self.sc.heads[i];
-            let mut stmts = Vec::with_capacity(count as usize);
+            let (mut c, _, _) = self.sc.heads[i];
+            let mut count = 0;
+            while c != NONE {
+                let ch = &self.sc.chunks[c as usize];
+                count += ch.0.iter().filter(|s| !marker(s)).count();
+                c = ch.1;
+            }
+            let (mut c, _, _) = self.sc.heads[i];
+            let mut stmts = Vec::with_capacity(count);
             while c != NONE {
                 let ch = &mut self.sc.chunks[c as usize];
-                stmts.extend(ch.0.drain(..));
+                stmts.extend(ch.0.drain(..).filter(|s| !marker(s)));
                 c = ch.1;
                 if self.sc.spare.len() < SPARE {
                     let v = core::mem::take(&mut ch.0);
@@ -1749,6 +1779,17 @@ pub fn float_const(ty: TyId, ft: FloatTy, f: f64) -> Operand {
 }
 
 /// The successors of a terminator.
+/// Whether `t` holds a reference (somewhere a region lives).
+fn has_refs(tcx: &crate::ty::Tcx, t: TyId) -> bool {
+    match tcx.kind(t) {
+        TyKind::Ref(..) => true,
+        TyKind::Adt(a, ts) => tcx.adt_regions(*a).is_some() || ts.iter().any(|&x| has_refs(tcx, x)),
+        TyKind::Tuple(ts) => ts.iter().any(|&x| has_refs(tcx, x)),
+        TyKind::Array(x, _) | TyKind::Slice(x) | TyKind::RawPtr(_, x) => has_refs(tcx, *x),
+        _ => false,
+    }
+}
+
 /// Calls `f` on each successor of `t`, in order.
 pub fn for_succs(t: &TermKind, mut f: impl FnMut(Bb)) {
     match t {

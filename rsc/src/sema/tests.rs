@@ -111,36 +111,26 @@ fn rs.main() -> () {
 
     bb0: {
         StorageLive(_1);
-        StorageLive(_2);
         _2 = CheckedMul(const 6_i32, const 7_i32);
         assert(!move _2.1, Overflow(Mul)) -> bb1;
     }
 
     bb1: {
         _1 = move _2.0;
-        StorageLive(_3);
-        StorageLive(_4);
         _4 = rs_write(const &rs_stdout, const \"Hello: \") -> bb2;
     }
 
     bb2: {
-        StorageLive(_5);
         _5 = rs_fmt_i32(const &rs_stdout, const &rs_spec_display, copy _1) -> bb3;
     }
 
     bb3: {
-        StorageLive(_6);
         _6 = rs_write(const &rs_stdout, const \"\\n\") -> bb4;
     }
 
     bb4: {
         _3 = const ();
-        StorageDead(_6);
-        StorageDead(_5);
-        StorageDead(_4);
-        StorageDead(_3);
         _0 = const ();
-        StorageDead(_2);
         StorageDead(_1);
         return;
     }
@@ -151,13 +141,11 @@ fn rs_user_main() -> i32 {
     let _1: ();
 
     bb0: {
-        StorageLive(_1);
         _1 = rs.main() -> bb1;
     }
 
     bb1: {
         _0 = const 0_i32;
-        StorageDead(_1);
         return;
     }
 }
