@@ -1736,6 +1736,49 @@ fn f() -> &'static i32 {
     );
 }
 
+/// fn f() -> &'static T { &EXPR } with EXPR's MIR substituted.
+const PROMOTE: &str = "
+struct S { i32 }
+drop struct D { i32 }
+fn get() -> i32;
+fn f(i32) -> &'static TY {
+    temp _2: (i32, bool);
+    temp _3: TY;
+    temp _4: i32;
+    bb0: {
+        StorageLive(_3);
+        BODY
+    }
+    bb1: {
+        PRE
+        _0 = &_3;                           MARK
+        StorageDead(_3);
+        return;
+    }
+}";
+
+fn promote(ty: &str, body: &str, mark: &str) -> String {
+    let (body, pre) = body.split_once('|').unwrap_or((body, ""));
+    PROMOTE.replace("TY", ty).replace("BODY", body).replace("PRE", pre).replace("MARK", mark)
+}
+
+#[test]
+fn promoted_arithmetic_and_literals() {
+    // &(1 + 2) with overflow checks: through the checked tuple's field.
+    case_p(&promote("i32", "_2 = CheckedAdd(const 1, const 2);\n        assert(!move _2.1) -> bb1;|_3 = move _2.0;", ""));
+    // &S { v: 1 } (not Copy, no Drop), &(3 * 4, true)
+    case_p(&promote("S", "_3 = S { const 1 };\n        goto -> bb1;", ""));
+    case_p(&promote("(i32, bool)", "_4 = Mul(const 3, const 4);\n        _3 = (move _4, const true);\n        goto -> bb1;", ""));
+}
+
+#[test]
+fn not_promoted() {
+    // From an argument, a call, or of a type with Drop: E0515.
+    case_p(&promote("i32", "_3 = Add(copy _1, const 1);\n        goto -> bb1;", "// ERR E0515"));
+    case_p(&promote("i32", "_3 = get() -> bb1;", "// ERR E0515"));
+    case_p(&promote("D", "_3 = D { const 1 };\n        goto -> bb1;", "// ERR E0515"));
+}
+
 #[test]
 fn temporary_dropped_while_borrowed() {
     // let r; { r = &make(); } use(r)
@@ -3234,4 +3277,42 @@ fn unborrowed_temp_markers_dont_matter() {
         }
     }
     assert!(bodies > 100 && stripped > 1000, "{bodies} bodies, {stripped} markers");
+}
+
+/// How often borrowck gives up on part of the real corpus: the
+/// `-W unchecked` notes and the size warnings, by message.
+/// cargo test --release --lib borrowck::tests::unchecked_census -- --ignored --nocapture
+#[test]
+#[ignore]
+fn unchecked_census() {
+    let mut counts: Vec<(String, usize, String)> = Vec::new();
+    let mut bodies = 0;
+    for dir in ["tests/borrowck", "tests/run-pass"] {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        names.sort();
+        for f in names {
+            if f.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let Some(k) = analyze_file(f.to_str().unwrap()) else {
+                continue;
+            };
+            for b in &k.bodies {
+                bodies += 1;
+                for d in check_body(&k.tcx, b) {
+                    if d.level != Level::Error && (d.msg.starts_with("unchecked:") || d.level == Level::Warning) {
+                        let where_ = format!("{} {}", f.display(), k.tcx.func(b.func).symbol);
+                        match counts.iter_mut().find(|c| c.0 == d.msg) {
+                            Some(c) => c.1 += 1,
+                            None => counts.push((d.msg.clone(), 1, where_)),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::println!("{bodies} bodies");
+    for (m, n, w) in &counts {
+        std::println!("{n:5}  {m}   (first: {w})");
+    }
 }
