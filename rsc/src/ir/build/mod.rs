@@ -320,6 +320,14 @@ impl<'a> B<'a> {
 
     pub fn call_into(&mut self, func: Callee, args: Vec<Operand>, dest: Place, diverges: bool, span: Sp) {
         if diverges {
+            // the destination of a call that never returns has type `!`
+            let dest = match &func {
+                Callee::Fn(f) if self.place_ty(&dest) != self.s.tcx.func(*f).ret => {
+                    let r = self.s.tcx.func(*f).ret;
+                    Place::local(self.temp(r, span))
+                }
+                _ => dest,
+            };
             self.term(TermKind::Call { func, args, dest, target: None }, span);
         } else {
             let next = self.new_block();
@@ -418,11 +426,12 @@ impl<'a> B<'a> {
         Operand::Move(Place::local(l))
     }
 
+    /// The unadjusted value of `e` in a temporary.
     fn to_temp_e(&mut self, e: ExprId) -> Local {
         let ty = self.ety(e);
         let span = self.sp(e);
         let l = self.temp(ty, span);
-        self.expr_into(Place::local(l), e);
+        self.into_raw(Place::local(l), e);
         l
     }
 
@@ -655,7 +664,8 @@ impl<'a> B<'a> {
             self.cur = next;
             end = Operand::Copy(Place::local(self.rv_temp(Rvalue::Use(Operand::Copy(proj(&Place::local(c), Proj::Field(0)))), p.usize_, span)));
         }
-        let loc = self.s.loc_data(self.file, span.lo);
+        // rustc's location for a range index is the `[`
+        let loc = self.s.loc_data(self.file, self.sp(base).hi);
         let locop = self.c_data(loc, p.ptr_c);
         if is_str {
             // order, end, then char boundaries: rs_panic_str_slice picks the message
@@ -847,6 +857,11 @@ impl<'a> B<'a> {
             self.assign(dest, Rvalue::Use(op), self.sp(e));
             return;
         }
+        self.into_raw(dest, e)
+    }
+
+    /// `expr_into` without `e`'s own adjustments.
+    fn into_raw(&mut self, dest: Place, e: ExprId) {
         let ex = self.ast[e];
         let span = ex.sp;
         let ty = self.ety(e);

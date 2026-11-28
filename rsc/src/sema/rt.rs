@@ -114,6 +114,7 @@ impl Sema {
             params,
             ret,
             diverges: ret == p.never,
+            regions: None,
             span: Sp::default(),
             file: FileId(0),
         });

@@ -215,7 +215,8 @@ impl Sema {
         {
             if let Err(m) = crate::ir::validate::validate(&self.tcx, &body) {
                 let sym = self.tcx.func(body.func).symbol.clone();
-                panic!("rsc: invalid IR for {}: {}", sym, m);
+                let text = crate::ir::print::print_body(&self.tcx, &self.sy, &body);
+                panic!("rsc: invalid IR for {}: {}\n{}", sym, m, text);
             }
         }
         self.bodies.push(body);
@@ -626,8 +627,7 @@ impl<'a> Ck<'a> {
                             let m = cat(&["`", &self.tys(t), "` is not an iterator"]);
                             self.err(self.ast[iter].sp, "E0277", m);
                         }
-                        let rt = self.err_ty();
-                        self.t.ty[iter.index()] = rt;
+                        self.t.ty[iter.index()] = p.unit;
                         ta
                     }
                     _ => {
@@ -963,6 +963,15 @@ impl<'a> Ck<'a> {
     }
 
     fn op_err(&mut self, sp: Sp, op: AB, a: TyId, b: TyId) {
+        let num = |ck: &Self, t: TyId| {
+            let t = ck.sh(t);
+            matches!(ck.inf.var_kind(t), Some(VarKind::Int | VarKind::Float)) || matches!(ck.kind_of(t), Some(TyKind::Int(_) | TyKind::Float(_)))
+        };
+        if num(self, a) && num(self, b) {
+            // rustc: the operator's impl for `a` wants `a` on the right too
+            self.mismatch(sp, a, b);
+            return;
+        }
         let m = cat(&["cannot ", Self::op_name(op), " `", &self.tys(a), "` and `", &self.tys(b), "`"]);
         self.err(sp, "E0369", m);
     }
@@ -1347,9 +1356,11 @@ impl<'a> Ck<'a> {
         for &a in args.iter() {
             self.expr(a, None);
         }
-        if !is_var(self.sh(rt)) || self.s.errors == self.errors0 {
+        let rs = self.sh(rt);
+        if !is_var(rs) || self.s.errors == self.errors0 {
             let m = cat(&["no method named `", self.s.name(mc.name), "` found for `", &self.tys(rt), "` in the current scope"]);
-            self.err(mc.name_sp, if is_var(self.sh(rt)) { "E0282" } else { "E0599" }, m);
+            let unknown = matches!(self.inf.var_kind(rs), Some(VarKind::Gen) | Some(VarKind::Diverging));
+            self.err(mc.name_sp, if unknown { "E0282" } else { "E0599" }, m);
         }
         self.err_ty()
     }
@@ -1408,10 +1419,9 @@ impl<'a> Ck<'a> {
                         self.expr_coerce(b, p.usize_);
                     }
                 }
-                let rt = self.err_ty();
-                self.t.ty[r.index()] = rt;
+                self.t.ty[r.index()] = p.unit;
                 if idx != r {
-                    self.t.ty[idx.index()] = rt;
+                    self.t.ty[idx.index()] = p.unit;
                 }
                 return if is_str { p.str_ } else { self.mk(TyKind::Slice(el)) };
             }

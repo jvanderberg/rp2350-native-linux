@@ -116,6 +116,7 @@ impl Sema {
             kind: AdtKind::Enum,
             variants,
             is_copy: true,
+            has_drop: false,
             span: Sp::default(),
             file: FileId(0),
         });
@@ -132,6 +133,7 @@ impl Sema {
             kind: AdtKind::Struct,
             variants: alloc::vec![VariantDef { name, fields: fs, discr: 0 }],
             is_copy: true,
+            has_drop: false,
             span: Sp::default(),
             file: FileId(0),
         });
@@ -165,15 +167,23 @@ impl Sema {
         for &(u, sc) in left.iter() {
             self.use_tree(ast, u, sc, None, file, true);
         }
+        let consts = core::mem::take(&mut pend.consts);
+        for &(it, c, sc, self_ty) in consts.iter() {
+            let item = ast[it];
+            let ty = match item.kind {
+                ItemKind::Const(t, _) | ItemKind::Static(_, t, _) => t,
+                _ => continue,
+            };
+            let t = self.resolve_ty(ast, ty, sc, self_ty, file, None);
+            self.consts[c.0 as usize].ty = t;
+        }
         for &(it, a, sc) in core::mem::take(&mut pend.adts).iter() {
             self.adt_header(ast, it, a, sc);
         }
         for (it, sc, prefix) in core::mem::take(&mut pend.impls).into_iter() {
             self.impl_header(ast, it, sc, &prefix, pend);
         }
-        for &(it, f, sc, self_ty) in core::mem::take(&mut pend.fns).iter() {
-            self.fn_header(ast, it, f, sc, self_ty);
-        }
+        // associated consts of the impls
         for &(it, c, sc, self_ty) in core::mem::take(&mut pend.consts).iter() {
             let item = ast[it];
             let ty = match item.kind {
@@ -182,6 +192,9 @@ impl Sema {
             };
             let t = self.resolve_ty(ast, ty, sc, self_ty, file, None);
             self.consts[c.0 as usize].ty = t;
+        }
+        for &(it, f, sc, self_ty) in core::mem::take(&mut pend.fns).iter() {
+            self.fn_header(ast, it, f, sc, self_ty);
         }
     }
 
@@ -224,17 +237,8 @@ impl Sema {
                     }
                     let mut names = Vec::new();
                     let mut ctors = Vec::new();
-                    let mut next: i64 = 0;
-                    for v in ast.list(vs) {
-                        let d = match v.disc {
-                            Some(e) => match self.eval_in(ast, e, scope, None, file, self.p.isize_) {
-                                Some(CVal::Int(x)) => x as i64,
-                                _ => next,
-                            },
-                            None => next,
-                        };
-                        next = d.wrapping_add(1);
-                        names.push((v.name, d));
+                    for (i, v) in ast.list(vs).iter().enumerate() {
+                        names.push((v.name, i as i64));
                         ctors.push(match v.data {
                             VariantData::Unit => CtorKind::Unit,
                             VariantData::Tuple(_) => CtorKind::Tuple,
@@ -314,6 +318,7 @@ impl Sema {
             params: Vec::new(),
             ret: unit,
             diverges: false,
+            regions: None,
             span: item.sp,
             file,
         });
@@ -347,7 +352,7 @@ impl Sema {
             }
         }
         let variants = vs.into_iter().map(|(n, d)| VariantDef { name: n, fields: Vec::new(), discr: d }).collect();
-        self.tcx.adts.push(AdtDef { name, kind, variants, is_copy: copy, span: item.sp, file });
+        self.tcx.adts.push(AdtDef { name, kind, variants, is_copy: copy, has_drop: false, span: item.sp, file });
         self.adtinfo.push(AdtInfo { derive_debug: debug, derive_eq: eq, ctors, params: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }
@@ -494,6 +499,24 @@ impl Sema {
     fn adt_header(&mut self, ast: &Ast, it: ItemId, a: AdtId, sc: ScopeId) {
         let item = ast[it];
         let file = item.file;
+        if let ItemKind::Enum(_, vs) = item.kind {
+            let mut next: i64 = 0;
+            let isz = self.p.isize_;
+            for (i, v) in ast.list(vs).to_vec().iter().enumerate() {
+                let d = match v.disc {
+                    Some(e) => match self.eval_in(ast, e, sc, None, file, isz) {
+                        Some(CVal::Int(x)) => x as i64,
+                        _ => next,
+                    },
+                    None => next,
+                };
+                if self.tcx.adts[a.0 as usize].variants[..i].iter().any(|x| x.discr == d) {
+                    self.error(file, v.sp, Some("E0081"), String::from("discriminant value assigned more than once"));
+                }
+                self.tcx.adts[a.0 as usize].variants[i].discr = d;
+                next = d.wrapping_add(1);
+            }
+        }
         let datas: Vec<VariantData> = match item.kind {
             ItemKind::Struct(_, d) => alloc::vec![d],
             ItemKind::Enum(_, vs) => ast.list(vs).iter().map(|v| v.data).collect(),
@@ -586,6 +609,7 @@ impl Sema {
         let decl = ast[fd];
         if self.has_generics(ast, decl.generics) {
             self.unsupported(file, item.sp, "a generic function (until M5)");
+            return;
         }
         if decl.quals.is_async {
             self.unsupported(file, item.sp, "an `async fn`");
@@ -607,8 +631,6 @@ impl Sema {
             };
             params.push(t);
             infos.push(ParamInfo { name: Some(sym::SELF_LOWER), mutable: sp.mutbl == Mutability::Mut, sp: sp.sp });
-        } else if self_ty.is_none() && false {
-            unreachable!()
         }
         for p in ast.list(decl.params) {
             let t = self.resolve_ty(ast, p.ty, sc, self_ty, file, None);
@@ -759,7 +781,13 @@ impl Sema {
     /// The type an AST type denotes. `_` needs `inf` (inside bodies).
     pub fn resolve_ty(&mut self, ast: &Ast, t: ast::TyId, scope: ScopeId, self_ty: Option<TyId>, file: FileId, mut inf: Option<&mut Infer>) -> TyId {
         let ty = ast[t];
-        let err = self.p.unit;
+        // an error inside a body is a fresh variable: no follow-on errors
+        let err = match (&ty.kind, inf.as_deref_mut()) {
+            (ast::TyKind::Path(_) | ast::TyKind::TraitObject(_) | ast::TyKind::ImplTrait(_) | ast::TyKind::Macro(_) | ast::TyKind::Err, Some(i)) => {
+                i.new_var(super::infer::VarKind::Gen)
+            }
+            _ => self.p.unit,
+        };
         match ty.kind {
             ast::TyKind::Paren(x) => self.resolve_ty(ast, x, scope, self_ty, file, inf),
             ast::TyKind::Never => self.p.never,
@@ -847,9 +875,6 @@ impl Sema {
                                 self.error(file, ty.sp, Some("E0107"), m);
                                 return err;
                             }
-                        }
-                        if let Some(TyId(x)) = self_ty {
-                            let _ = x;
                         }
                         self.ty(TyKind::Adt(a, args))
                     }

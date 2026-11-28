@@ -187,6 +187,19 @@ impl Infer {
         }
     }
 
+    /// Whether `t` mentions a variable at all, bound or not.
+    pub fn mentions_var(tcx: &Tcx, t: TyId) -> bool {
+        if is_var(t) {
+            return true;
+        }
+        match tcx.kind(t) {
+            TyKind::Tuple(xs) | TyKind::Adt(_, xs) | TyKind::FnDef(_, xs) => xs.iter().any(|&x| Self::mentions_var(tcx, x)),
+            TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => Self::mentions_var(tcx, *x),
+            TyKind::FnPtr(xs, r) => xs.iter().any(|&x| Self::mentions_var(tcx, x)) || Self::mentions_var(tcx, *r),
+            _ => false,
+        }
+    }
+
     /// `t` with every variable replaced by its value; an unbound general
     /// variable becomes `fallback`.
     pub fn resolve(&self, tcx: &mut Tcx, t: TyId, fallback: TyId) -> TyId {
@@ -194,7 +207,7 @@ impl Infer {
         if is_var(t) {
             return fallback;
         }
-        if !self.has_vars(tcx, t) {
+        if !Self::mentions_var(tcx, t) {
             return t;
         }
         let k = tcx.kind(t).clone();

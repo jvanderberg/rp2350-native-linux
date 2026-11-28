@@ -441,7 +441,9 @@ pub fn run(sys: &mut dyn Sys, args: &[&str]) -> i32 {
         o.s("; output ").s(&out);
     }
     o.s("\n");
-    sys.stdout(&o.0);
+    if opts.emit & EMIT_IR == 0 {
+        sys.stdout(&o.0);
+    }
 
     if opts.time_passes {
         let mut t = Out::new();
@@ -462,9 +464,12 @@ pub fn run(sys: &mut dyn Sys, args: &[&str]) -> i32 {
                 s
             }
         };
-        let Some((mut tcx, bodies)) = front_end(sys, &opts, input, &src) else {
+        let Some((mut tcx, bodies, src)) = front_end(sys, &opts, input, src) else {
             return EXIT_ERROR;
         };
+        if opts.emit & (EMIT_OBJ | EMIT_LINK) == 0 && opts.output.is_none() {
+            return EXIT_OK; // --emit=ir alone
+        }
         return build(sys, &opts, &mut tcx, bodies, src, &out);
     }
     EXIT_OK
@@ -473,10 +478,56 @@ pub fn run(sys: &mut dyn Sys, args: &[&str]) -> i32 {
 // ----------------------------------------------------------------------
 // Objects and the link (workstream F: -c, -o)
 
-/// Source to IR: semantic analysis (workstream E) replaces this.
-fn front_end(sys: &mut dyn Sys, _opts: &Options, _input: &str, _src: &[u8]) -> Option<(crate::ty::Tcx, Vec<crate::ir::Body>)> {
-    err(sys, "compilation is not implemented yet (no semantic analysis)");
-    None
+/// Source to IR: semantic analysis (workstream E). Prints the
+/// diagnostics; with `--emit=ir`, the IR too (to stdout, or to `-o` when
+/// IR is the only output). Gives the source back for panic locations.
+fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>) -> Option<(crate::ty::Tcx, Vec<crate::ir::Body>, Vec<u8>)> {
+    let t0 = sys.now_us();
+    let sopts = crate::sema::Options { edition: opts.edition, overflow_checks: opts.overflow_checks };
+    let mut diags = Vec::new();
+    let keep = src.clone();
+    let krate = crate::sema::analyze(input, src, sopts, &mut diags);
+    let t1 = sys.now_us();
+    print_diags(sys, input, &keep, &diags);
+    if opts.time_passes {
+        let mut t = Out::new();
+        t.s("time: analysis ").u((t1 - t0) / 1000).s(" ms; peak memory ").u(sys.peak_kib() as u64).s(" KiB\n");
+        sys.stderr(t.as_str());
+    }
+    let krate = krate?;
+    if opts.emit & EMIT_IR != 0 {
+        let text = crate::ir::print::print_crate(&krate.tcx, &krate.sy, &krate.bodies);
+        let only_ir = opts.emit & !EMIT_IR == 0;
+        match opts.output {
+            Some(path) if only_ir => {
+                if write_out(sys, path, text.as_bytes()) != EXIT_OK {
+                    return None;
+                }
+            }
+            _ => sys.stdout(text.as_bytes()),
+        }
+    }
+    Some((krate.tcx, krate.bodies, keep))
+}
+
+/// Diagnostics, rustc-style: `FILE:LINE:COL: error[CODE]: message`.
+fn print_diags(sys: &mut dyn Sys, input: &str, src: &[u8], diags: &[crate::diag::Diag]) {
+    use crate::diag::Level;
+    for d in diags {
+        let (l, c) = line_col(src, d.span.lo);
+        let mut o = Out::new();
+        o.s(input).s(":").u(l).s(":").u(c).s(": ");
+        o.s(match d.level {
+            Level::Error => "error",
+            Level::Warning => "warning",
+            Level::Note => "note",
+        });
+        if let Some(code) = d.code {
+            o.s("[").s(code).s("]");
+        }
+        o.s(": ").s(&d.msg).s("\n");
+        sys.stderr(o.as_str());
+    }
 }
 
 /// An object bigger than this is linked with TCC_LINK_SCRATCH (plan 4.1).
@@ -795,9 +846,13 @@ mod tests {
         let (st, out, err) = run_args(&["-c", "dir/a.rs"]);
         assert_eq!(st, EXIT_ERROR);
         assert!(out.is_empty() && err.contains("cannot read dir/a.rs: no such file"));
-        let (st, out, err) = run_args(&["-c", "a.rs"]);
-        assert_eq!(st, EXIT_ERROR);
-        assert!(out.ends_with("; output a.o\n") && err.contains("not implemented"));
+        let (st, out, _) = run_args(&["-c", "a.rs"]);
+        assert_eq!(st, EXIT_OK);
+        assert!(out.ends_with("; output a.o\n"));
+        // --emit=ir: the IR alone on stdout
+        let (st, out, _) = run_args(&["--emit=ir", "a.rs"]);
+        assert_eq!(st, EXIT_OK);
+        assert!(out.starts_with("fn rs.main() -> () {\n") && out.contains("fn rs_user_main() -> i32 {"), "{}", out);
         assert_eq!(run_args(&[]).0, EXIT_USAGE);
         assert_eq!(run_args(&["-Z", "spawn", "x"]).1, "spawn: x: status 7\n");
     }

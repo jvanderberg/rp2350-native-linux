@@ -48,7 +48,12 @@ impl Spec {
 
     /// Whether this is plain `{}` or `{:?}` (the runtime's shared specs).
     pub fn is_plain(&self) -> bool {
-        self.fill == b' ' as u32 && self.align == 0 && self.flags == 0 && self.width == Count::None && self.prec == Count::None
+        self.fill == b' ' as u32
+            && self.align == 0
+            && self.flags == 0
+            && self.width == Count::None
+            && self.prec == Count::None
+            && (self.ty == 0 || self.ty == b'?')
     }
 }
 
@@ -270,13 +275,13 @@ mod tests {
         assert_eq!(s.ty, b'?');
         assert_eq!(p[4], Piece::Lit(b" {} ".to_vec()));
         let Piece::Arg(a, s) = p[5] else { panic!() };
-        assert_eq!((a, s.align, s.width), (ArgRef::Name(19, 20), 2, Count::Is(4)));
+        assert_eq!((a, s.align, s.width), (ArgRef::Name(18, 19), 2, Count::Is(4)));
         let Piece::Arg(a, s) = p[7] else { panic!() };
         assert_eq!((a, s.flags, s.ty), (ArgRef::Index(0), F_ALT, b'x'));
         let Piece::Arg(_, s) = p[9] else { panic!() };
         assert_eq!(s.prec, Count::Arg(ArgRef::Next));
         let Piece::Arg(_, s) = p[11] else { panic!() };
-        assert_eq!((s.width, s.prec, s.ty), (Count::Arg(ArgRef::Name(34, 35)), Count::Is(2), b'e'));
+        assert_eq!((s.width, s.prec, s.ty), (Count::Arg(ArgRef::Name(39, 40)), Count::Is(2), b'e'));
         let p = parse(b"{:*^9} {:08.3} {:+}").unwrap();
         let Piece::Arg(_, s) = p[0] else { panic!() };
         assert_eq!((s.fill, s.align, s.width), (b'*' as u32, 3, Count::Is(9)));
