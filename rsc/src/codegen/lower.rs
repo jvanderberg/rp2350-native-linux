@@ -381,7 +381,7 @@ fn place_ty(cx: &mut Cx, body: &Body, p: &Place) -> R<TyId> {
                 v = None;
                 continue;
             }
-            Proj::Index(_) => t = elem_ty(cx, t)?,
+            Proj::Index(_) | Proj::ConstIndex { .. } => t = elem_ty(cx, t)?,
             Proj::Downcast(d) => {
                 v = Some(d);
                 continue;
@@ -758,6 +758,7 @@ impl<'c, 't> Fx<'c, 't> {
                     v = Some(d);
                     continue;
                 }
+                Proj::ConstIndex { .. } => return Err(err("ConstIndex places are not lowered yet")),
                 Proj::Index(ix) => {
                     let e = elem_ty(self.cx, t)?;
                     let es = self.l(e).size;

@@ -273,3 +273,32 @@ fn borrowck_corpus_report() {
         std::println!("{:40} expect {:8} got {}", p.file_name().unwrap().to_string_lossy(), exp, got);
     }
 }
+
+/// `==` on compound types: synthesized `rs.eq.N`, operands borrowed (not
+/// moved), borrowck accepts every body.
+#[test]
+fn compound_eq() {
+    let src = "#[derive(PartialEq)] enum E { A, B(i32, &'static str), C { x: [u8; 2] } }
+#[derive(PartialEq)] struct S { e: E, t: (bool, char) }
+fn main() {
+    let a = S { e: E::B(1, \"x\"), t: (true, 'c') };
+    let b = S { e: E::C { x: [1, 2] }, t: (true, 'c') };
+    let same = a == b || a != b;
+    let v = [1, 2, 3];
+    let w = &v[..2] == &v[1..];
+    let o = Some(a) == None;
+    let _ = (same, w, o, b);
+}
+";
+    let (c, d) = run(src);
+    let c = c.unwrap_or_else(|| panic!("errors:\n{}", show(&d)));
+    let eqs = c.tcx.fns.iter().filter(|f| f.symbol.starts_with("rs.eq.")).count();
+    assert!(eqs >= 4, "{} eq fns", eqs);
+    for b in c.bodies.iter() {
+        let ds = crate::borrowck::check_body(&c.tcx, b);
+        let errs: Vec<Diag> = ds.into_iter().filter(|d| d.level == crate::diag::Level::Error).collect();
+        assert!(errs.is_empty(), "{}:\n{}{}", c.tcx.func(b.func).symbol, show(&errs), crate::ir::print::print_body(&c.tcx, &c.sy, b));
+    }
+    assert_eq!(codes("struct N; #[derive(PartialEq)] struct S { n: N } fn main() { let a = S { n: N }; let b = a == S { n: N }; }"), ["E0369"]);
+    assert_eq!(codes("fn main() { let a = (1, 2); let b = a < (1, 3); }"), ["-"]);
+}
