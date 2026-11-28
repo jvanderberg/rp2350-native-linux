@@ -1,0 +1,1857 @@
+//! Borrowck tests on hand-written IR (`testmir`), each the MIR rustc builds
+//! for a case of tests/borrowck/ or plan 5.2, with `println!` replaced by
+//! calls to `use_*` functions. A line ending in `// ERR CODE` (or
+//! `// ERR reject` for an error without a code) is where an error must be
+//! reported; there must be no others.
+//!
+//! Every case also runs with signature lifetimes unknown (the fallback
+//! until sema provides them): its errors must be a subset of the known
+//! case's, since the fallback may only miss errors, never add them.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use std::format;
+
+use super::testmir::parse;
+use super::*;
+
+fn errors(src: &str, known: bool) -> (Vec<String>, Vec<Stats>) {
+    let c = parse(src);
+    let mut out = Vec::new();
+    let mut stats = Vec::new();
+    let none: Vec<Option<SigRegions>> = Vec::new();
+    for b in &c.bodies {
+        let r = check(&c.tcx, b, if known { &c.sigs } else { &none }, &Config::default());
+        for d in &r.diags {
+            if d.level == Level::Error {
+                out.push(format!("{}@{}", d.code.unwrap_or("reject"), d.span.lo));
+            }
+        }
+        stats.push(r.stats);
+    }
+    out.sort();
+    out.dedup();
+    (out, stats)
+}
+
+fn expected(src: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    for (i, line) in src.lines().enumerate() {
+        if let Some(p) = line.find("// ERR ") {
+            for code in line[p + 7..].split(',') {
+                v.push(format!("{}@{}", code.trim(), i + 1));
+            }
+        }
+    }
+    v.sort();
+    v
+}
+
+fn case(src: &str) {
+    let want = expected(src);
+    let (got, _) = errors(src, true);
+    assert_eq!(got, want, "known signatures");
+    let (fb, _) = errors(src, false);
+    for e in &fb {
+        assert!(got.contains(e), "fallback reports {} which the known check doesn't: {:?}", e, fb);
+    }
+}
+
+const PRELUDE: &str = "
+fn use_i32(i32);
+fn use_u32(u32);
+fn use_ref(&i32);
+fn use2(i32, i32);
+";
+
+fn case_p(src: &str) {
+    let mut s = String::from(PRELUDE);
+    s.push_str(src);
+    case(&s);
+}
+
+// ---- moves and initialization (plan 5.1) ----
+
+#[test]
+fn move_use_after() {
+    case_p(
+        "
+struct Big { i32 }
+fn take(Big) -> i32;
+fn main() -> () {
+    user _1: Big;
+    user _2: i32;
+    temp _3: Big;
+    temp _4: ();
+    temp _5: i32;
+    temp _6: i32;
+    bb0: {
+        StorageLive(_1);
+        _1 = Big { const 1 };
+        StorageLive(_2);
+        StorageLive(_3);
+        _3 = move _1;
+        _2 = take(move _3) -> bb1;
+    }
+    bb1: {
+        StorageDead(_3);
+        StorageLive(_5);
+        _5 = copy _2;
+        StorageLive(_6);
+        _6 = copy _1.0;                    // ERR E0382
+        _4 = use2(move _5, move _6) -> bb2;
+    }
+    bb2: {
+        StorageDead(_6);
+        StorageDead(_5);
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn move_conditional() {
+    case_p(
+        "
+struct S { i32 }
+fn sink(S);
+fn main() -> () {
+    user _1: S;
+    user _2: bool;
+    temp _3: ();
+    temp _4: S;
+    temp _5: i32;
+    bb0: {
+        StorageLive(_1);
+        _1 = S { const 1 };
+        StorageLive(_2);
+        _2 = Gt(copy _1.0, const 0);
+        switchInt(copy _2) -> [0: bb2, otherwise: bb1];
+    }
+    bb1: {
+        StorageLive(_4);
+        _4 = move _1;
+        _3 = sink(move _4) -> bb3;
+    }
+    bb2: {
+        goto -> bb4;
+    }
+    bb3: {
+        StorageDead(_4);
+        goto -> bb4;
+    }
+    bb4: {
+        StorageLive(_5);
+        _5 = copy _1.0;                     // ERR E0382
+        _3 = use_i32(move _5) -> bb5;
+    }
+    bb5: {
+        StorageDead(_5);
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn move_in_loop() {
+    // for _ in 0..2 { use(eat(t)) }, lowered with a counter.
+    case_p(
+        "
+struct Token { u32 }
+fn eat(Token) -> u32;
+fn main() -> () {
+    user _1: Token;
+    user mut _2: i32;
+    temp _3: bool;
+    temp _4: u32;
+    temp _5: Token;
+    temp _6: ();
+    temp _7: (i32, bool);
+    bb0: {
+        StorageLive(_1);
+        _1 = Token { const 3 };
+        StorageLive(_2);
+        _2 = const 0;
+        goto -> bb1;
+    }
+    bb1: {
+        _3 = Lt(copy _2, const 2);
+        switchInt(move _3) -> [0: bb5, otherwise: bb2];
+    }
+    bb2: {
+        StorageLive(_4);
+        StorageLive(_5);
+        _5 = move _1;                       // ERR E0382
+        _4 = eat(move _5) -> bb3;
+    }
+    bb3: {
+        StorageDead(_5);
+        _6 = use_u32(move _4) -> bb4;
+    }
+    bb4: {
+        StorageDead(_4);
+        _7 = CheckedAdd(copy _2, const 1);
+        _2 = move _7.0;
+        goto -> bb1;
+    }
+    bb5: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+const OUTER: &str = "
+struct Inner { i32 }
+struct Outer { Inner, Inner }
+fn take(Inner) -> i32;
+fn use_outer(Outer) -> i32;
+";
+
+#[test]
+fn move_partial_field() {
+    let mut s = String::from(OUTER);
+    s.push_str(
+        "
+fn main() -> () {
+    user _1: Outer;
+    user _2: i32;
+    temp _3: Inner;
+    temp _4: ();
+    temp _5: i32;
+    temp _6: i32;
+    temp _7: Inner;
+    temp _8: Inner;
+    temp _9: Outer;
+    bb0: {
+        StorageLive(_1);
+        StorageLive(_7);
+        _7 = Inner { const 1 };
+        StorageLive(_8);
+        _8 = Inner { const 2 };
+        _1 = Outer { move _7, move _8 };
+        StorageDead(_8);
+        StorageDead(_7);
+        StorageLive(_2);
+        StorageLive(_3);
+        _3 = move _1.0;
+        _2 = take(move _3) -> bb1;
+    }
+    bb1: {
+        StorageDead(_3);
+        _5 = copy _2;
+        _6 = copy _1.1.0;
+        _4 = use2(move _5, move _6) -> bb2;
+    }
+    bb2: {
+        StorageLive(_9);
+        _9 = move _1;                         // ERR E0382
+        _5 = use_outer(move _9) -> bb3;
+    }
+    bb3: {
+        StorageDead(_9);
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+    case_p(&s);
+}
+
+#[test]
+fn move_partial_ok() {
+    let mut s = String::from(OUTER);
+    s.push_str(
+        "
+fn main() -> () {
+    user _1: Outer;
+    user _2: i32;
+    user _3: i32;
+    temp _4: Inner;
+    temp _5: ();
+    temp _6: Inner;
+    temp _7: Inner;
+    bb0: {
+        StorageLive(_1);
+        StorageLive(_6);
+        _6 = Inner { const 1 };
+        StorageLive(_7);
+        _7 = Inner { const 2 };
+        _1 = Outer { move _6, move _7 };
+        StorageDead(_7);
+        StorageDead(_6);
+        StorageLive(_2);
+        StorageLive(_4);
+        _4 = move _1.0;
+        _2 = take(move _4) -> bb1;
+    }
+    bb1: {
+        StorageDead(_4);
+        StorageLive(_3);
+        StorageLive(_4);
+        _4 = move _1.1;
+        _3 = take(move _4) -> bb2;
+    }
+    bb2: {
+        StorageDead(_4);
+        _5 = use2(copy _2, copy _3) -> bb3;
+    }
+    bb3: {
+        _0 = const ();
+        StorageDead(_3);
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+    case_p(&s);
+}
+
+#[test]
+fn move_reinit_ok() {
+    case_p(
+        "
+struct S { i32 }
+fn sink(S) -> i32;
+fn main() -> () {
+    user mut _1: S;
+    user _2: i32;
+    temp _3: S;
+    temp _4: (i32, bool);
+    temp _5: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = S { const 1 };
+        StorageLive(_2);
+        StorageLive(_3);
+        _3 = move _1;
+        _2 = sink(move _3) -> bb1;
+    }
+    bb1: {
+        StorageDead(_3);
+        _4 = CheckedAdd(copy _2, const 1);
+        assert(!move _4.1) -> bb2;
+    }
+    bb2: {
+        _1 = S { move _4.0 };
+        _5 = use_i32(copy _1.0) -> bb3;
+    }
+    bb3: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn copy_types_ok() {
+    case_p(
+        "
+fn take(i32, bool, &str) -> i32;
+fn main() -> () {
+    user _1: i32;
+    user _2: bool;
+    user _3: &str;
+    user _4: i32;
+    temp _5: i32;
+    temp _6: bool;
+    temp _7: &str;
+    temp _8: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 5;
+        StorageLive(_2);
+        _2 = const true;
+        StorageLive(_3);
+        _3 = const \"abc\";
+        StorageLive(_4);
+        _5 = copy _1;
+        _6 = copy _2;
+        _7 = copy _3;
+        _4 = take(move _5, move _6, move _7) -> bb1;
+    }
+    bb1: {
+        _8 = use2(copy _1, copy _4) -> bb2;
+    }
+    bb2: {
+        _8 = use_i32(copy _1) -> bb3;
+    }
+    bb3: {
+        _0 = const ();
+        StorageDead(_4);
+        StorageDead(_3);
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+const DEFERRED: &str = "
+fn main() -> () {
+    user _1: i32;
+    user _2: bool;
+    temp _3: ();
+    bb0: {
+        StorageLive(_1);
+        StorageLive(_2);
+        _2 = Gt(const 3, const 2);
+        switchInt(copy _2) -> [0: bb2, otherwise: bb1];
+    }
+    bb1: {
+        _1 = const 1;
+        goto -> bb3;
+    }
+    bb2: {
+        ELSE
+        goto -> bb3;
+    }
+    bb3: {
+        _3 = use_i32(copy _1) -> bb4;         MARK
+    }
+    bb4: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}";
+
+#[test]
+fn deferred_init_ok() {
+    case_p(&DEFERRED.replace("ELSE", "_1 = const 2;").replace("MARK", ""));
+}
+
+#[test]
+fn uninit_use() {
+    case_p(&DEFERRED.replace("ELSE", "nop;").replace("MARK", "// ERR E0381"));
+}
+
+#[test]
+fn assign_twice_immutable() {
+    case_p(
+        "
+fn main() -> () {
+    user _1: i32;
+    temp _2: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        _2 = use_i32(copy _1) -> bb1;
+    }
+    bb1: {
+        _1 = const 2;                           // ERR E0384
+        _2 = use_i32(copy _1) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn let_in_loop_ok() {
+    // `loop { let x; x = 1; use(x); }`: StorageLive starts each iteration
+    // afresh, so this is not an assignment twice.
+    case_p(
+        "
+fn main() -> () {
+    user _1: i32;
+    temp _2: ();
+    bb0: {
+        goto -> bb1;
+    }
+    bb1: {
+        StorageLive(_1);
+        _1 = const 1;
+        _2 = use_i32(copy _1) -> bb2;
+    }
+    bb2: {
+        StorageDead(_1);
+        goto -> bb1;
+    }
+}",
+    );
+}
+
+#[test]
+fn assign_in_loop_outer_let() {
+    // `let x; loop { x = 1; }` assigns twice.
+    case_p(
+        "
+fn main() -> () {
+    user _1: i32;
+    temp _2: ();
+    bb0: {
+        StorageLive(_1);
+        goto -> bb1;
+    }
+    bb1: {
+        _1 = const 1;                         // ERR E0384
+        _2 = use_i32(copy _1) -> bb1;
+    }
+}",
+    );
+}
+
+#[test]
+fn move_out_of_borrow() {
+    case_p(
+        "
+struct Inner { i32 }
+struct S { Inner }
+fn main() -> () {
+    user _1: S;
+    user _2: &S;
+    user _3: Inner;
+    temp _4: Inner;
+    temp _5: ();
+    bb0: {
+        StorageLive(_1);
+        StorageLive(_4);
+        _4 = Inner { const 1 };
+        _1 = S { move _4 };
+        StorageDead(_4);
+        StorageLive(_2);
+        _2 = &_1;
+        StorageLive(_3);
+        _3 = move (*_2).0;                       // ERR E0507
+        _5 = use_i32(copy _3.0) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_3);
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn move_out_of_array() {
+    case_p(
+        "
+struct T { i32 }
+fn main() -> () {
+    user _1: [T; 2];
+    user _2: usize;
+    user _3: T;
+    temp _4: T;
+    temp _5: T;
+    temp _6: bool;
+    temp _7: ();
+    bb0: {
+        StorageLive(_1);
+        _4 = T { const 1 };
+        _5 = T { const 2 };
+        _1 = [move _4, move _5];
+        StorageLive(_2);
+        _2 = const 1;
+        _6 = Lt(copy _2, const 2);
+        assert(move _6) -> bb1;
+    }
+    bb1: {
+        StorageLive(_3);
+        _3 = move _1[_2];                       // ERR E0508
+        _7 = use_i32(copy _3.0) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        StorageDead(_3);
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn borrow_immutable_as_mut() {
+    case_p(
+        "
+fn bump(&mut i32);
+fn main() -> () {
+    user _1: i32;
+    temp _2: &mut i32;
+    temp _3: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        _2 = &mut _1;                           // ERR E0596
+        _3 = bump(move _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn assign_through_shared_ref() {
+    case_p(
+        "
+struct P { i32 }
+fn f(&P) -> () {
+    temp _2: &mut i32;
+    bb0: {
+        (*_1).0 = const 1;                       // ERR E0594
+        _0 = const ();
+        return;
+    }
+}
+fn g(&mut P) -> () {
+    bb0: {
+        (*_1).0 = const 1;
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
+// ---- loans (plan 5.2) ----
+
+#[test]
+fn shared_then_mut() {
+    case_p(
+        "
+fn bump(&mut i32);
+fn main() -> () {
+    user mut _1: i32;
+    user _2: &i32;
+    temp _3: ();
+    temp _4: &mut i32;
+    temp _5: &i32;
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        StorageLive(_2);
+        _2 = &_1;
+        StorageLive(_4);
+        _4 = &mut _1;                          // ERR E0502
+        _3 = bump(move _4) -> bb1;
+    }
+    bb1: {
+        StorageDead(_4);
+        _5 = copy _2;
+        _3 = use_ref(move _5) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn nll_shared_dead_ok() {
+    case_p(
+        "
+fn bump(&mut i32);
+fn main() -> () {
+    user mut _1: i32;
+    user _2: &i32;
+    temp _3: ();
+    temp _4: &mut i32;
+    temp _5: &i32;
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        StorageLive(_2);
+        _2 = &_1;
+        _5 = copy _2;
+        _3 = use_ref(move _5) -> bb1;
+    }
+    bb1: {
+        StorageLive(_4);
+        _4 = &mut _1;
+        _3 = bump(move _4) -> bb2;
+    }
+    bb2: {
+        StorageDead(_4);
+        _3 = use_i32(copy _1) -> bb3;
+    }
+    bb3: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn two_mut_borrows() {
+    case_p(
+        "
+fn main() -> () {
+    user mut _1: i32;
+    user _2: &mut i32;
+    user _3: &mut i32;
+    temp _4: (i32, bool);
+    temp _5: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        StorageLive(_2);
+        _2 = &mut _1;
+        StorageLive(_3);
+        _3 = &mut _1;                          // ERR E0499
+        _4 = CheckedAdd(copy (*_2), const 1);
+        assert(!move _4.1) -> bb1;
+    }
+    bb1: {
+        (*_2) = move _4.0;
+        _4 = CheckedAdd(copy (*_3), const 1);
+        assert(!move _4.1) -> bb2;
+    }
+    bb2: {
+        (*_3) = move _4.0;
+        _5 = use_i32(copy _1) -> bb3;
+    }
+    bb3: {
+        _0 = const ();
+        StorageDead(_3);
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+const FIELDS: &str = "
+struct P { i32, i32 }
+fn main() -> () {
+    user mut _1: P;
+    user _2: &mut i32;
+    user _3: &mut i32;
+    temp _4: (i32, bool);
+    temp _5: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = P { const 1, const 2 };
+        StorageLive(_2);
+        _2 = &mut _1.0;
+        StorageLive(_3);
+        _3 = &mut _1.SECOND;     MARK
+        _4 = CheckedAdd(copy (*_2), const 10);
+        assert(!move _4.1) -> bb1;
+    }
+    bb1: {
+        (*_2) = move _4.0;
+        _4 = CheckedAdd(copy (*_3), const 20);
+        assert(!move _4.1) -> bb2;
+    }
+    bb2: {
+        (*_3) = move _4.0;
+        _5 = use2(copy _1.0, copy _1.1) -> bb3;
+    }
+    bb3: {
+        _0 = const ();
+        StorageDead(_3);
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}";
+
+#[test]
+fn disjoint_fields_ok() {
+    case_p(&FIELDS.replace("SECOND", "1").replace("MARK", ""));
+}
+
+#[test]
+fn same_field_twice() {
+    case_p(&FIELDS.replace("SECOND", "0").replace("MARK", "// ERR E0499"));
+}
+
+#[test]
+fn array_index_two_mut() {
+    case_p(
+        "
+fn main() -> () {
+    user mut _1: [i32; 3];
+    user _2: &mut i32;
+    user _3: &mut i32;
+    temp _4: usize;
+    temp _5: bool;
+    temp _6: usize;
+    temp _7: (i32, bool);
+    temp _8: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = [const 1, const 2, const 3];
+        StorageLive(_2);
+        _4 = const 0;
+        _5 = Lt(copy _4, const 3);
+        assert(move _5) -> bb1;
+    }
+    bb1: {
+        _2 = &mut _1[_4];
+        StorageLive(_3);
+        _6 = const 1;
+        _5 = Lt(copy _6, const 3);
+        assert(move _5) -> bb2;
+    }
+    bb2: {
+        _3 = &mut _1[_6];                       // ERR E0499
+        _7 = CheckedAdd(copy (*_2), const 1);
+        (*_2) = move _7.0;
+        _7 = CheckedAdd(copy (*_3), const 1);
+        (*_3) = move _7.0;
+        _8 = use_i32(copy _1[_4]) -> bb3;
+    }
+    bb3: {
+        _0 = const ();
+        StorageDead(_3);
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn write_while_borrowed() {
+    case_p(
+        "
+fn use_ref_i32(&i32, i32);
+fn main() -> () {
+    user mut _1: i32;
+    user _2: &i32;
+    temp _3: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        StorageLive(_2);
+        _2 = &_1;
+        _1 = const 2;                            // ERR E0506
+        _3 = use_ref_i32(copy _2, copy _1) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn use_while_mut_borrowed() {
+    case_p(
+        "
+fn main() -> () {
+    user mut _1: i32;
+    user _2: &mut i32;
+    user _3: i32;
+    temp _4: (i32, bool);
+    temp _5: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        StorageLive(_2);
+        _2 = &mut _1;
+        StorageLive(_3);
+        _4 = CheckedAdd(copy _1, const 1);       // ERR E0503
+        assert(!move _4.1) -> bb1;
+    }
+    bb1: {
+        _3 = move _4.0;
+        _4 = CheckedAdd(copy (*_2), const 1);
+        (*_2) = move _4.0;
+        _5 = use_i32(copy _3) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        StorageDead(_3);
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn move_while_borrowed() {
+    case_p(
+        "
+struct S { i32 }
+fn sink(S);
+fn main() -> () {
+    user _1: S;
+    user _2: &S;
+    temp _3: ();
+    temp _4: S;
+    bb0: {
+        StorageLive(_1);
+        _1 = S { const 1 };
+        StorageLive(_2);
+        _2 = &_1;
+        StorageLive(_4);
+        _4 = move _1;                           // ERR E0505
+        _3 = sink(move _4) -> bb1;
+    }
+    bb1: {
+        StorageDead(_4);
+        _3 = use_i32(copy (*_2).0) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn reborrow_mut_ok() {
+    case_p(
+        "
+fn bump(&mut i32);
+fn main() -> () {
+    user mut _1: i32;
+    user _2: &mut i32;
+    temp _3: ();
+    temp _4: &mut i32;
+    temp _5: (i32, bool);
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        StorageLive(_2);
+        _2 = &mut _1;
+        StorageLive(_4);
+        _4 = &mut (*_2);
+        _3 = bump(move _4) -> bb1;
+    }
+    bb1: {
+        StorageDead(_4);
+        StorageLive(_4);
+        _4 = &mut (*_2);
+        _3 = bump(move _4) -> bb2;
+    }
+    bb2: {
+        StorageDead(_4);
+        _5 = CheckedAdd(copy (*_2), const 10);
+        assert(!move _5.1) -> bb3;
+    }
+    bb3: {
+        (*_2) = move _5.0;
+        _3 = use_i32(copy _1) -> bb4;
+    }
+    bb4: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+const REBORROW_SHARED: &str = "
+fn read(&i32) -> i32;
+fn main() -> () {
+    user mut _1: i32;
+    user _2: &mut i32;
+    user _3: &i32;
+    user _4: i32;
+    temp _5: &i32;
+    temp _6: (i32, bool);
+    temp _7: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        StorageLive(_2);
+        _2 = &mut _1;
+        StorageLive(_3);
+        _3 = &(*_2);
+        StorageLive(_4);
+        FIRST
+    }
+    bb1: {
+        SECOND
+    }
+    bb2: {
+        _0 = const ();
+        StorageDead(_4);
+        StorageDead(_3);
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}";
+
+#[test]
+fn reborrow_shared_of_mut_ok() {
+    case_p(
+        &REBORROW_SHARED
+            .replace("FIRST", "_5 = copy _3;\n        _4 = read(move _5) -> bb1;")
+            .replace("SECOND", "(*_2) = Add(copy (*_2), copy _4);\n        _7 = use_i32(copy _1) -> bb2;"),
+    );
+}
+
+#[test]
+fn reborrow_conflict() {
+    case_p(
+        &REBORROW_SHARED
+            .replace("FIRST", "(*_2) = Add(copy (*_2), const 1);    // ERR E0506\n        goto -> bb1;")
+            .replace("SECOND", "_7 = use_ref(copy _3) -> bb2;"),
+    );
+}
+
+#[test]
+fn ref_outlives_block() {
+    case_p(
+        "
+fn main() -> () {
+    user _1: &i32;
+    user _2: i32;
+    temp _3: ();
+    bb0: {
+        StorageLive(_1);
+        StorageLive(_2);
+        _2 = const 5;
+        _1 = &_2;                                // ERR E0597
+        StorageDead(_2);
+        _3 = use_ref(copy _1) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn return_ref_to_local() {
+    case_p(
+        "
+fn make() -> &'static i32 {
+    user _1: i32;
+    temp _2: &i32;
+    bb0: {
+        StorageLive(_1);
+        _1 = const 5;
+        StorageLive(_2);
+        _2 = &_1;                                // ERR E0515
+        _0 = &(*_2);
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn return_ref_to_arg() {
+    // An argument dies when the function returns.
+    case_p(
+        "
+fn make(i32) -> &'static i32 {
+    bb0: {
+        _0 = &_1;                                // ERR E0515
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn return_ref_to_param_ok() {
+    case_p(
+        "
+fn first(&[i32]) -> &i32 {
+    temp _2: usize;
+    temp _3: usize;
+    temp _4: bool;
+    bb0: {
+        _2 = const 0;
+        _3 = Len((*_1));
+        _4 = Lt(copy _2, copy _3);
+        assert(move _4) -> bb1;
+    }
+    bb1: {
+        _0 = &(*_1)[_2];
+        return;
+    }
+}
+fn len(&str) -> usize;
+fn longest<'a>(&'a str, &'a str) -> &'a str {
+    temp _3: bool;
+    temp _4: usize;
+    temp _5: usize;
+    bb0: {
+        _4 = len(copy _1) -> bb1;
+    }
+    bb1: {
+        _5 = len(copy _2) -> bb2;
+    }
+    bb2: {
+        _3 = Ge(move _4, move _5);
+        switchInt(move _3) -> [0: bb4, otherwise: bb3];
+    }
+    bb3: {
+        _0 = copy _1;
+        goto -> bb5;
+    }
+    bb4: {
+        _0 = copy _2;
+        goto -> bb5;
+    }
+    bb5: {
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn lifetime_mismatch() {
+    case_p(
+        "
+fn pick<'a, 'b>(&'a i32, &'b i32) -> &'b i32 {     // ERR reject
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+fn pick_ok<'a, 'b>(&'a i32, &'b i32) -> &'b i32 where 'a: 'b {
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+fn implied<'a, 'b>(&'a &'b i32) -> &'a i32 {
+    bb0: {
+        _0 = copy (*_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn match_borrow_then_assign() {
+    case_p(
+        "
+fn main() -> () {
+    user mut _1: Option<i32>;
+    temp _2: &Option<i32>;
+    temp _3: isize;
+    user _4: &i32;
+    temp _5: ();
+    temp _6: Option<i32>;
+    bb0: {
+        StorageLive(_1);
+        _1 = Option::1(const 3);
+        StorageLive(_2);
+        _2 = &_1;
+        _3 = discriminant((*_2));
+        switchInt(move _3) -> [1: bb1, otherwise: bb3];
+    }
+    bb1: {
+        StorageLive(_4);
+        _4 = &((*_2) as 1).0;
+        StorageLive(_6);
+        _6 = Option::0;
+        _1 = move _6;                            // ERR E0506
+        StorageDead(_6);
+        _5 = use_ref(copy _4) -> bb2;
+    }
+    bb2: {
+        StorageDead(_4);
+        goto -> bb3;
+    }
+    bb3: {
+        StorageDead(_2);
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+const COUNTER: &str = "
+struct Counter { u32 }
+fn get(&Counter) -> u32;
+fn add(&mut Counter, u32);
+";
+
+#[test]
+fn two_phase_method_ok() {
+    let mut s = String::from(COUNTER);
+    s.push_str(
+        "
+fn main() -> () {
+    user mut _1: Counter;
+    temp _2: ();
+    temp _3: &mut Counter;
+    temp _4: u32;
+    temp _5: &Counter;
+    temp _6: (u32, bool);
+    bb0: {
+        StorageLive(_1);
+        _1 = Counter { const 1 };
+        StorageLive(_3);
+        _3 = &two_phase _1;
+        StorageLive(_4);
+        StorageLive(_5);
+        _5 = &_1;
+        _4 = get(move _5) -> bb1;
+    }
+    bb1: {
+        StorageDead(_5);
+        _2 = add(move _3, move _4) -> bb2;
+    }
+    bb2: {
+        StorageDead(_4);
+        StorageDead(_3);
+        StorageLive(_3);
+        _3 = &two_phase _1;
+        StorageLive(_4);
+        StorageLive(_5);
+        _5 = &_1;
+        _4 = get(move _5) -> bb3;
+    }
+    bb3: {
+        StorageDead(_5);
+        _6 = CheckedMul(copy _4, const 2);
+        assert(!move _6.1) -> bb4;
+    }
+    bb4: {
+        _4 = move _6.0;
+        _2 = add(move _3, move _4) -> bb5;
+    }
+    bb5: {
+        StorageDead(_4);
+        StorageDead(_3);
+        _2 = use_u32(copy _1.0) -> bb6;
+    }
+    bb6: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+    case_p(&s);
+}
+
+#[test]
+fn two_phase_not_for_plain_mut() {
+    // The same shape with an ordinary `&mut` (not an autoref) is E0502.
+    let mut s = String::from(COUNTER);
+    s.push_str(
+        "
+fn main() -> () {
+    user mut _1: Counter;
+    temp _2: ();
+    temp _3: &mut Counter;
+    temp _4: u32;
+    temp _5: &Counter;
+    bb0: {
+        StorageLive(_1);
+        _1 = Counter { const 1 };
+        _3 = &mut _1;
+        _5 = &_1;                                 // ERR E0502
+        _4 = get(move _5) -> bb1;
+    }
+    bb1: {
+        _2 = add(move _3, move _4) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+    case_p(&s);
+}
+
+#[test]
+fn two_phase_write_during_reservation() {
+    // `c.add({ c = Counter { n: 0 }; 1 })`: a write while reserved.
+    let mut s = String::from(COUNTER);
+    s.push_str(
+        "
+fn main() -> () {
+    user mut _1: Counter;
+    temp _2: ();
+    temp _3: &mut Counter;
+    bb0: {
+        StorageLive(_1);
+        _1 = Counter { const 1 };
+        _3 = &two_phase _1;
+        _1 = Counter { const 0 };                // ERR E0506
+        _2 = add(move _3, const 1) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+    case_p(&s);
+}
+
+#[test]
+fn method_self_borrow_conflict() {
+    case_p(
+        "
+struct Buf { [u8; 4], usize }
+fn first(&Buf) -> &u8 {
+    temp _2: usize;
+    temp _3: bool;
+    temp _4: &u8;
+    bb0: {
+        _2 = const 0;
+        _3 = Lt(copy _2, const 4);
+        assert(move _3) -> bb1;
+    }
+    bb1: {
+        StorageLive(_4);
+        _4 = &(*_1).0[_2];
+        _0 = &(*_4);
+        StorageDead(_4);
+        return;
+    }
+}
+fn clear(&mut Buf) -> () {
+    bb0: {
+        (*_1).1 = const 0;
+        _0 = const ();
+        return;
+    }
+}
+fn use_u8(&u8, usize);
+fn main() -> () {
+    user mut _1: Buf;
+    user _2: &u8;
+    temp _3: &Buf;
+    temp _4: ();
+    temp _5: &mut Buf;
+    temp _6: [u8; 4];
+    bb0: {
+        StorageLive(_1);
+        _6 = [const 1, const 2, const 3, const 4];
+        _1 = Buf { move _6, const 4 };
+        StorageLive(_2);
+        StorageLive(_3);
+        _3 = &_1;
+        _2 = first(move _3) -> bb1;
+    }
+    bb1: {
+        StorageDead(_3);
+        StorageLive(_5);
+        _5 = &two_phase _1;
+        _4 = clear(move _5) -> bb2;               // ERR E0502
+    }
+    bb2: {
+        StorageDead(_5);
+        _4 = use_u8(copy _2, copy _1.1) -> bb3;
+    }
+    bb3: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn nll_conditional_return_ok() {
+    case_p(
+        "
+fn get_or_insert(&mut Option<i32>) -> &mut i32 {
+    temp _2: isize;
+    user _3: &mut i32;
+    temp _4: &mut i32;
+    temp _5: isize;
+    user _6: &mut i32;
+    temp _7: &mut i32;
+    bb0: {
+        _2 = discriminant((*_1));
+        switchInt(move _2) -> [1: bb1, 0: bb2, otherwise: bb5];
+    }
+    bb1: {
+        StorageLive(_3);
+        _3 = &mut ((*_1) as 1).0;
+        _4 = &mut (*_3);
+        _0 = &mut (*_4);
+        StorageDead(_3);
+        goto -> bb4;
+    }
+    bb2: {
+        (*_1) = Option::1(const 0);
+        _5 = discriminant((*_1));
+        switchInt(move _5) -> [1: bb3, otherwise: bb5];
+    }
+    bb3: {
+        StorageLive(_6);
+        _6 = &mut ((*_1) as 1).0;
+        _7 = &mut (*_6);
+        _0 = &mut (*_7);
+        StorageDead(_6);
+        goto -> bb4;
+    }
+    bb4: {
+        return;
+    }
+    bb5: {
+        unreachable;
+    }
+}",
+    );
+}
+
+#[test]
+fn nll_problem_case_3() {
+    case_p(
+        "
+fn first_or_reset(&mut [i32; 2]) -> &mut i32 {
+    user _2: &mut i32;
+    temp _3: usize;
+    temp _4: bool;
+    temp _5: usize;
+    temp _6: &mut i32;
+    bb0: {
+        StorageLive(_2);
+        _3 = const 0;
+        _4 = Lt(copy _3, const 2);
+        assert(move _4) -> bb1;
+    }
+    bb1: {
+        _2 = &mut (*_1)[_3];
+        _4 = Gt(copy (*_2), const 0);
+        switchInt(move _4) -> [0: bb3, otherwise: bb2];
+    }
+    bb2: {
+        _0 = &mut (*_2);
+        StorageDead(_2);
+        goto -> bb5;
+    }
+    bb3: {
+        _5 = const 1;
+        _4 = Lt(copy _5, const 2);
+        assert(move _4) -> bb4;
+    }
+    bb4: {
+        (*_1)[_5] = const 0;                        // ERR E0506
+        _6 = &mut (*_1)[_5];                        // ERR E0499
+        _0 = &mut (*_6);
+        StorageDead(_2);
+        goto -> bb5;
+    }
+    bb5: {
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn loop_borrow_carried() {
+    case_p(
+        "
+fn main() -> () {
+    user mut _1: [i32; 3];
+    user mut _2: Option<&mut i32>;
+    user mut _3: i32;
+    user _4: &mut i32;
+    temp _5: bool;
+    temp _6: usize;
+    temp _7: isize;
+    user _8: &mut i32;
+    temp _9: &mut i32;
+    temp _10: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = [const 0; 3];
+        StorageLive(_2);
+        _2 = Option::0;
+        StorageLive(_3);
+        _3 = const 0;
+        goto -> bb1;
+    }
+    bb1: {
+        _5 = Lt(copy _3, const 3);
+        switchInt(move _5) -> [0: bb5, otherwise: bb2];
+    }
+    bb2: {
+        StorageLive(_4);
+        _6 = const 0;
+        _4 = &mut _1[_6];                            // ERR E0499
+        _7 = discriminant(_2);
+        switchInt(move _7) -> [1: bb3, otherwise: bb4];
+    }
+    bb3: {
+        StorageLive(_8);
+        _8 = move (_2 as 1).0;
+        (*_8) = Add(copy (*_8), const 1);
+        StorageDead(_8);
+        goto -> bb4;
+    }
+    bb4: {
+        (*_4) = Add(copy (*_4), copy _3);
+        StorageLive(_9);
+        _9 = move _4;
+        _2 = Option::1(move _9);
+        StorageDead(_9);
+        StorageDead(_4);
+        _3 = Add(copy _3, const 1);
+        goto -> bb1;
+    }
+    bb5: {
+        _6 = const 0;
+        _10 = use_i32(copy _1[_6]) -> bb6;
+    }
+    bb6: {
+        _0 = const ();
+        StorageDead(_3);
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+// The plan's two textbook cases with `Vec` (M5), against signatures like
+// std's: `index` ties its result to the shared borrow of `v`.
+const VEC: &str = "
+struct Vec { i32 }
+fn new_vec() -> Vec;
+fn index(&Vec, usize) -> &i32;
+fn push(&mut Vec, i32);
+fn vlen(&Vec) -> usize;
+fn pushu(&mut Vec, usize);
+";
+
+#[test]
+fn vec_index_then_push() {
+    let mut s = String::from(VEC);
+    s.push_str(
+        "
+fn main() -> () {
+    user mut _1: Vec;
+    user _2: &i32;
+    temp _3: &i32;
+    temp _4: &Vec;
+    temp _5: ();
+    temp _6: &mut Vec;
+    bb0: {
+        StorageLive(_1);
+        _1 = new_vec() -> bb1;
+    }
+    bb1: {
+        StorageLive(_2);
+        StorageLive(_4);
+        _4 = &_1;
+        _3 = index(move _4, const 0) -> bb2;
+    }
+    bb2: {
+        StorageDead(_4);
+        _2 = &(*_3);
+        StorageLive(_6);
+        _6 = &two_phase _1;
+        _5 = push(move _6, const 4) -> bb3;          // ERR E0502
+    }
+    bb3: {
+        StorageDead(_6);
+        _5 = use_ref(copy _2) -> bb4;
+    }
+    bb4: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+    case_p(&s);
+}
+
+#[test]
+fn two_phase_push_len() {
+    let mut s = String::from(VEC);
+    s.push_str(
+        "
+fn main() -> () {
+    user mut _1: Vec;
+    temp _2: ();
+    temp _3: &mut Vec;
+    temp _4: usize;
+    temp _5: &Vec;
+    bb0: {
+        StorageLive(_1);
+        _1 = new_vec() -> bb1;
+    }
+    bb1: {
+        StorageLive(_3);
+        _3 = &two_phase _1;
+        StorageLive(_5);
+        _5 = &_1;
+        _4 = vlen(move _5) -> bb2;
+    }
+    bb2: {
+        StorageDead(_5);
+        _2 = pushu(move _3, move _4) -> bb3;
+    }
+    bb3: {
+        StorageDead(_3);
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+    case_p(&s);
+}
+
+#[test]
+fn temporary_dropped_while_borrowed() {
+    case_p(
+        "
+fn main() -> () {
+    user _1: &i32;
+    temp _2: i32;
+    temp _3: ();
+    bb0: {
+        StorageLive(_1);
+        StorageLive(_2);
+        _2 = const 5;
+        _1 = &_2;                                      // ERR E0716
+        StorageDead(_2);
+        _3 = use_ref(copy _1) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn subslice_borrow_conflict() {
+    case_p(
+        "
+fn use_slice(&[i32]);
+fn main() -> () {
+    user mut _1: [i32; 4];
+    user _2: &[i32];
+    temp _3: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = [const 0; 4];
+        StorageLive(_2);
+        _2 = subslice(&_1, const 1, const 3);
+        _1[_2] = const 5;
+        _3 = use_slice(copy _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}"
+        .replace("_1[_2] = const 5;", "_1 = [const 1; 4];                     // ERR E0506")
+        .as_str(),
+    );
+}
+
+// ---- drop elaboration (plan 5.4) ----
+
+#[test]
+fn drop_styles() {
+    let src = "
+struct D { i32 }
+fn sink(D);
+fn main() -> () {
+    user _1: D;
+    user _2: bool;
+    temp _3: ();
+    temp _4: D;
+    bb0: {
+        StorageLive(_1);
+        _1 = D { const 1 };
+        StorageLive(_2);
+        _2 = const true;
+        switchInt(copy _2) -> [0: bb2, otherwise: bb1];
+    }
+    bb1: {
+        _4 = move _1;
+        _3 = sink(move _4) -> bb2;
+    }
+    bb2: {
+        drop(_1) -> bb3;
+    }
+    bb3: {
+        _1 = D { const 2 };
+        drop(_1) -> bb4;
+    }
+    bb4: {
+        drop(_1) -> bb5;
+    }
+    bb5: {
+        _0 = const ();
+        return;
+    }
+}";
+    let c = parse(src);
+    let r = check(&c.tcx, &c.bodies[0], &c.sigs, &Config::default());
+    let styles: Vec<DropStyle> = r.drops.drops.iter().map(|d| d.style).collect();
+    assert_eq!(styles, [DropStyle::Conditional, DropStyle::Static, DropStyle::Dead]);
+    assert!(r.drops.flagged.contains(1));
+}
+
+// ---- budget and measurements ----
+
+/// A straight-line body with `n` blocks of borrows and calls, for sizes.
+fn big_body(n: usize) -> String {
+    let mut s = String::from("fn bump(&mut i32);\nfn read(&i32) -> i32;\nfn main() -> () {\n    user mut _1: i32;\n");
+    for i in 0..n {
+        s.push_str(&format!("    user _{}: &i32;\n    temp _{}: &mut i32;\n    temp _{}: i32;\n", 2 + 3 * i, 3 + 3 * i, 4 + 3 * i));
+    }
+    s.push_str("    bb0: {\n        StorageLive(_1);\n        _1 = const 0;\n        goto -> bb1;\n    }\n");
+    for i in 0..n {
+        let (r, m, v) = (2 + 3 * i, 3 + 3 * i, 4 + 3 * i);
+        s.push_str(&format!(
+            "    bb{b}: {{\n        StorageLive(_{r});\n        _{r} = &_1;\n        _{v} = read(copy _{r}) -> bb{c};\n    }}\n    bb{c}: {{\n        _{m} = &mut _1;\n        _{v} = read(copy _{r}) -> bb{d};\n    }}\n",
+            b = 1 + 2 * i,
+            c = 2 + 2 * i,
+            d = 3 + 2 * i
+        ));
+    }
+    s.push_str(&format!("    bb{}: {{\n        _0 = const ();\n        StorageDead(_1);\n        return;\n    }}\n}}\n", 1 + 2 * n));
+    s
+}
+
+#[test]
+fn big_body_is_checked_and_budgeted() {
+    // Each iteration takes a &mut while a shared borrow is live: one E0502
+    // each.
+    let src = big_body(40);
+    let c = parse(&src);
+    let r = check(&c.tcx, &c.bodies[0], &c.sigs, &Config::default());
+    let e0502 = r.diags.iter().filter(|d| d.code == Some("E0502")).count();
+    assert_eq!(e0502, 40);
+    // With a tiny budget the loan check is skipped with a warning.
+    let small = Config { max_region_bytes: 256, max_flow_bytes: 1 << 20 };
+    let r = check(&c.tcx, &c.bodies[0], &c.sigs, &small);
+    assert!(r.diags.iter().all(|d| d.code != Some("E0502")));
+    assert!(r.diags.iter().any(|d| d.level == Level::Warning));
+}
+
+/// Counts this thread's heap use, for `measure`.
+struct Counting;
+
+std::thread_local! {
+    static CUR: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static PEAK: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+unsafe impl core::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: core::alloc::Layout) -> *mut u8 {
+        let _ = CUR.try_with(|c| {
+            c.set(c.get() + l.size());
+            let _ = PEAK.try_with(|p| p.set(p.get().max(c.get())));
+        });
+        unsafe { std::alloc::System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: core::alloc::Layout) {
+        let _ = CUR.try_with(|c| c.set(c.get().saturating_sub(l.size())));
+        unsafe { std::alloc::System.dealloc(p, l) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+/// Peak heap bytes of one `check` of the first body of `src`.
+fn heap_peak(src: &str, cfg: &Config) -> (usize, Stats) {
+    let c = parse(src);
+    let base = CUR.with(|c| c.get());
+    PEAK.with(|p| p.set(base));
+    let r = check(&c.tcx, &c.bodies[0], &c.sigs, cfg);
+    let peak = PEAK.with(|p| p.get()) - base;
+    (peak, r.stats)
+}
+
+#[test]
+fn heap_stays_in_budget() {
+    // plan 4.3: at most 256 KiB for one function in flight.
+    let (peak, st) = heap_peak(&big_body(200), &Config::default());
+    assert!(st.points > 1000);
+    assert!(peak < 256 * 1024, "peak {} bytes", peak);
+}
+
+#[test]
+#[ignore]
+fn measure() {
+    // cargo test --lib borrowck::tests::measure -- --ignored --nocapture
+    for n in [10usize, 50, 100, 200] {
+        let src = big_body(n);
+        let c = parse(&src);
+        let t = std::time::Instant::now();
+        let reps = 20;
+        let big = Config { max_region_bytes: 1 << 24, max_flow_bytes: 1 << 24 };
+        for _ in 0..reps {
+            check(&c.tcx, &c.bodies[0], &c.sigs, &big);
+        }
+        let us = t.elapsed().as_micros() as f64 / reps as f64;
+        let (heap, st) = heap_peak(&src, &big);
+        std::println!(
+            "n={:4} blocks={:4} points={:5} locals={:4} paths={:4} loans={:4} regions={:5} cons={:5} region_bytes={:7} peak_est={:7} heap_peak={:7} time={:.0}us",
+            n, st.blocks, st.points, st.locals, st.move_paths, st.loans, st.regions, st.constraints, st.region_bytes, st.peak_bytes, heap, us
+        );
+    }
+}
