@@ -254,6 +254,7 @@ impl Sema {
             variants,
             is_copy: true,
             has_drop: false,
+            drop_fn: None,
             span: Sp::default(),
             file: FileId(0),
             generics: params,
@@ -272,6 +273,7 @@ impl Sema {
             variants: alloc::vec![VariantDef { name, fields: fs, discr: 0 }],
             is_copy: true,
             has_drop: false,
+            drop_fn: None,
             span: Sp::default(),
             file: FileId(0),
             generics: 0,
@@ -732,7 +734,7 @@ impl Sema {
             }
         }
         let variants = vs.into_iter().map(|(n, d)| VariantDef { name: n, fields: Vec::new(), discr: d }).collect();
-        self.tcx.adts.push(AdtDef { name, kind, variants, is_copy: copy, has_drop: false, span: item.sp, file, generics: 0 });
+        self.tcx.adts.push(AdtDef { name, kind, variants, is_copy: copy, has_drop: false, drop_fn: None, span: item.sp, file, generics: 0 });
         self.adtinfo.push(AdtInfo { derive_debug: debug, derive_eq: eq, ctors, params: 0, lifetimes: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }

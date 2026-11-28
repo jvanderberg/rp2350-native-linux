@@ -265,7 +265,7 @@ mod tests {
                 discr: d,
             })
             .collect();
-        tcx.adts.push(AdtDef { name, kind, variants, is_copy: true, has_drop: false, span: Sp::default(), file: FileId(0), generics: 0 });
+        tcx.adts.push(AdtDef { name, kind, variants, is_copy: true, has_drop: false, drop_fn: None, span: Sp::default(), file: FileId(0), generics: 0 });
         tcx.intern(TyKind::Adt(AdtId(tcx.adts.len() as u32 - 1), Vec::new()))
     }
 
