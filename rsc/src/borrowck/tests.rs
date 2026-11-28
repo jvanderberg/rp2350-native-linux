@@ -19,9 +19,9 @@ fn errors(src: &str, known: bool) -> (Vec<String>, Vec<Stats>) {
     let c = parse(src);
     let mut out = Vec::new();
     let mut stats = Vec::new();
-    let none: Vec<Option<SigRegions>> = Vec::new();
+    let cfg = Config { use_sig_regions: known, ..Config::default() };
     for b in &c.bodies {
-        let r = check(&c.tcx, b, if known { &c.sigs } else { &none }, &Config::default());
+        let r = check(&c.tcx, b, &cfg);
         for d in &r.diags {
             if d.level == Level::Error {
                 out.push(format!("{}@{}", d.code.unwrap_or("reject"), d.span.lo));
@@ -582,6 +582,33 @@ fn main() -> () {
         _0 = const ();
         StorageDead(_3);
         StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn move_out_of_drop_type() {
+    case_p(
+        "
+struct In { i32 }
+drop struct G { In }
+fn sink(In);
+fn main() -> () {
+    user _1: G;
+    temp _2: In;
+    temp _3: ();
+    bb0: {
+        StorageLive(_1);
+        _2 = In { const 1 };
+        _1 = G { move _2 };
+        _2 = move _1.0;                         // ERR E0509
+        _3 = sink(move _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
         StorageDead(_1);
         return;
     }
@@ -1655,9 +1682,31 @@ fn main() -> () {
 }
 
 #[test]
-fn temporary_dropped_while_borrowed() {
+fn promoted_constant_ok() {
+    // fn f() -> &'static i32 { &5 }, if sema leaves the promotion to us.
     case_p(
         "
+fn f() -> &'static i32 {
+    temp _1: i32;
+    temp _2: &i32;
+    bb0: {
+        StorageLive(_1);
+        _1 = const 5;
+        _2 = &_1;
+        _0 = &(*_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn temporary_dropped_while_borrowed() {
+    // let r; { r = &make(); } use(r)
+    case_p(
+        "
+fn make() -> i32;
 fn main() -> () {
     user _1: &i32;
     temp _2: i32;
@@ -1665,12 +1714,14 @@ fn main() -> () {
     bb0: {
         StorageLive(_1);
         StorageLive(_2);
-        _2 = const 5;
-        _1 = &_2;                                      // ERR E0716
-        StorageDead(_2);
-        _3 = use_ref(copy _1) -> bb1;
+        _2 = make() -> bb1;
     }
     bb1: {
+        _1 = &_2;                                      // ERR E0716
+        StorageDead(_2);
+        _3 = use_ref(copy _1) -> bb2;
+    }
+    bb2: {
         _0 = const ();
         StorageDead(_1);
         return;
@@ -1747,7 +1798,7 @@ fn main() -> () {
     }
 }";
     let c = parse(src);
-    let r = check(&c.tcx, &c.bodies[0], &c.sigs, &Config::default());
+    let r = check(&c.tcx, &c.bodies[0], &Config::default());
     let styles: Vec<DropStyle> = r.drops.drops.iter().map(|d| d.style).collect();
     assert_eq!(styles, [DropStyle::Conditional, DropStyle::Static, DropStyle::Dead]);
     assert!(r.drops.flagged.contains(1));
@@ -1781,12 +1832,12 @@ fn big_body_is_checked_and_budgeted() {
     // each.
     let src = big_body(40);
     let c = parse(&src);
-    let r = check(&c.tcx, &c.bodies[0], &c.sigs, &Config::default());
+    let r = check(&c.tcx, &c.bodies[0], &Config::default());
     let e0502 = r.diags.iter().filter(|d| d.code == Some("E0502")).count();
     assert_eq!(e0502, 40);
     // With a tiny budget the loan check is skipped with a warning.
-    let small = Config { max_region_bytes: 256, max_flow_bytes: 1 << 20 };
-    let r = check(&c.tcx, &c.bodies[0], &c.sigs, &small);
+    let small = Config { max_region_bytes: 256, max_flow_bytes: 1 << 20, use_sig_regions: true };
+    let r = check(&c.tcx, &c.bodies[0], &small);
     assert!(r.diags.iter().all(|d| d.code != Some("E0502")));
     assert!(r.diags.iter().any(|d| d.level == Level::Warning));
 }
@@ -1821,7 +1872,7 @@ fn heap_peak(src: &str, cfg: &Config) -> (usize, Stats) {
     let c = parse(src);
     let base = CUR.with(|c| c.get());
     PEAK.with(|p| p.set(base));
-    let r = check(&c.tcx, &c.bodies[0], &c.sigs, cfg);
+    let r = check(&c.tcx, &c.bodies[0], cfg);
     let peak = PEAK.with(|p| p.get()) - base;
     (peak, r.stats)
 }
@@ -1843,9 +1894,9 @@ fn measure() {
         let c = parse(&src);
         let t = std::time::Instant::now();
         let reps = 20;
-        let big = Config { max_region_bytes: 1 << 24, max_flow_bytes: 1 << 24 };
+        let big = Config { max_region_bytes: 1 << 24, max_flow_bytes: 1 << 24, use_sig_regions: true };
         for _ in 0..reps {
-            check(&c.tcx, &c.bodies[0], &c.sigs, &big);
+            check(&c.tcx, &c.bodies[0], &big);
         }
         let us = t.elapsed().as_micros() as f64 / reps as f64;
         let (heap, st) = heap_peak(&src, &big);
@@ -2230,5 +2281,42 @@ fn main() -> () {
         unreachable;
     }
 }",
+    );
+}
+
+#[test]
+fn odd_ir_is_accepted_without_panics() {
+    // Types that don't match what the rvalues need, derefs of non-pointers,
+    // fields out of range, a call with too few arguments: borrowck drops
+    // what it can't follow and accepts.
+    case_p(
+        "
+struct S { i32 }
+fn two(&i32, &mut i32) -> &i32;
+fn main() -> () {
+    user mut _1: i32;
+    user mut _2: i32;
+    user mut _3: &i32;
+    temp _4: (i32, &i32);
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        StorageLive(_2);
+        _2 = &mut _1;
+        _2 = copy (*_1);
+        _2 = copy _1.7;
+        _3 = two(copy _3) -> bb1;
+    }
+    bb1: {
+        _4 = (copy _1);
+        _1 = const 2;
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}"
+        .replace("_3 = two(copy _3)", "_3 = &_1;\n        _3 = two(copy _3)")
+        .as_str(),
     );
 }

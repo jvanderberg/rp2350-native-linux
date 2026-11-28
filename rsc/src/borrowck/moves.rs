@@ -446,22 +446,36 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// E0507/E0508: moves out of a borrow or an array element. (E0509,
-    /// out of a type with `Drop`, needs `AdtDef::has_drop`.)
+    /// E0507/E0508/E0509: moves out of a borrow, an array element, or a
+    /// type that implements `Drop`.
     fn move_out(&mut self, p: &Place, sp: Sp) {
-        let mut deref = false;
+        let tcx = self.cx.tcx;
+        let mut pt = places::PlaceTy { r: self.cx.local_rty[p.local.0 as usize], variant: None };
         let mut index = false;
-        for e in &p.proj {
+        let mut drop_field = false;
+        for &e in &p.proj {
             match e {
-                Proj::Deref => deref = true,
-                Proj::Index(_) if !deref => index = true,
-                _ => {}
+                Proj::Deref => {
+                    self.rep.err(sp, "E0507", "cannot move out of a borrow");
+                    return;
+                }
+                Proj::Index(_) => index = true,
+                Proj::Field(_) => {
+                    if let crate::ty::TyKind::Adt(a, _) = tcx.kind(pt.r.ty) {
+                        drop_field |= tcx.adt(*a).has_drop;
+                    }
+                }
+                Proj::Downcast(_) => {}
+            }
+            match places::project(tcx, pt, e) {
+                Some(n) => pt = n,
+                None => break,
             }
         }
-        if deref {
-            self.rep.err(sp, "E0507", "cannot move out of a borrow");
-        } else if index {
+        if index {
             self.rep.err(sp, "E0508", "cannot move out of an array element");
+        } else if drop_field {
+            self.rep.err(sp, "E0509", "cannot move out of a type that implements Drop");
         }
     }
 

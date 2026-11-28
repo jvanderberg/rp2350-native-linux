@@ -23,6 +23,9 @@ struct Loans<'a, 'c> {
     scopes: &'a Scopes,
     /// Two-phase activations: (point, loan), sorted by point.
     acts: &'a [(u32, u32)],
+    /// The loans of each local's places: `by_local[off[l]..off[l + 1]]`.
+    off: Vec<u32>,
+    by_local: Vec<u32>,
 }
 
 impl Loans<'_, '_> {
@@ -40,8 +43,10 @@ impl Loans<'_, '_> {
     }
     fn kill_overwritten<S: Sink>(&self, p: &Place, s: &mut S) {
         let n = self.n();
-        for (i, l) in self.loans.iter().enumerate() {
-            if overwrites(&l.place, p) {
+        let l = p.local.0 as usize;
+        for &i in &self.by_local[self.off[l] as usize..self.off[l + 1] as usize] {
+            let i = i as usize;
+            if overwrites(&self.loans[i].place, p) {
                 s.kill(i);
                 s.kill(n + i);
             }
@@ -360,7 +365,23 @@ pub fn check(mut cx: Cx, rep: &mut Report, cfg: &Config) {
     }
     rep.stats.note_bytes(flow);
     let acts = activations(&cx, &c.loans);
-    let la = Loans { cx: &cx, loans: &c.loans, scopes: &scopes, acts: &acts };
+    let nlocals = cx.body.locals.len();
+    let mut off = alloc::vec![0u32; nlocals + 1];
+    for l in &c.loans {
+        off[l.place.local.0 as usize + 1] += 1;
+    }
+    for i in 0..nlocals {
+        off[i + 1] += off[i];
+    }
+    let mut by_local = alloc::vec![0u32; n];
+    let mut fill = off.clone();
+    for (i, l) in c.loans.iter().enumerate() {
+        let x = l.place.local.0 as usize;
+        by_local[fill[x] as usize] = i as u32;
+        fill[x] += 1;
+    }
+    drop(fill);
+    let la = Loans { cx: &cx, loans: &c.loans, scopes: &scopes, acts: &acts, off, by_local };
     let res = dataflow::iterate(&la, cx.body, &cx.cfg);
     let mut state = BitSet::new(2 * n);
     let mut ck = Checker { la: &la, rep };

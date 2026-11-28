@@ -54,11 +54,13 @@ pub struct Config {
     pub max_region_bytes: usize,
     /// The same for one dataflow analysis's per-block sets.
     pub max_flow_bytes: usize,
+    /// Use `FnDef::regions`; off, every signature is treated as unknown.
+    pub use_sig_regions: bool,
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { max_region_bytes: 96 * 1024, max_flow_bytes: 96 * 1024 }
+        Config { max_region_bytes: 96 * 1024, max_flow_bytes: 96 * 1024, use_sig_regions: true }
     }
 }
 
@@ -150,7 +152,9 @@ pub struct Cx<'a> {
     pub tcx: &'a Tcx,
     pub body: &'a Body,
     pub cfg: Cfg,
-    pub sigs: &'a [Option<SigRegions>],
+    /// Whether `FnDef::regions` is used (tests turn it off to check the
+    /// fallback).
+    pub use_sigs: bool,
     /// Each local's type and where its regions are.
     pub local_rty: Vec<Rty>,
     /// Region ids for `Src::Pool` slots.
@@ -179,21 +183,24 @@ impl<'a> Cx<'a> {
         }
     }
     pub fn sig(&self, f: FnId) -> Option<&'a SigRegions> {
-        self.sigs.get(f.0 as usize).and_then(|s| s.as_ref())
+        if !self.use_sigs {
+            return None;
+        }
+        self.tcx.fns.get(f.0 as usize).and_then(|d| d.regions.as_ref())
     }
 }
 
-/// Check one body with signature lifetimes unknown (the permissive
-/// fallback until `FnDef` carries them).
+/// Check one body: its diagnostics. Functions whose `FnDef::regions` is
+/// `None` are treated permissively (calls to them tie nothing together, and
+/// a body without them has its universal relations unchecked).
 pub fn check_body(tcx: &Tcx, body: &Body) -> Vec<Diag> {
-    check(tcx, body, &[], &Config::default()).diags
+    check(tcx, body, &Config::default()).diags
 }
 
-/// Check one body. `sigs[f]` gives function `f`'s signature lifetimes
-/// where known.
-pub fn check(tcx: &Tcx, body: &Body, sigs: &[Option<SigRegions>], cfg: &Config) -> Outcome {
+/// Check one body.
+pub fn check(tcx: &Tcx, body: &Body, cfg: &Config) -> Outcome {
     let mut rep = Report::new(body.file);
-    let cx = regions::renumber(tcx, body, sigs, &mut rep);
+    let cx = regions::renumber(tcx, body, cfg.use_sig_regions, &mut rep);
     rep.stats.blocks = body.blocks.len() as u32;
     rep.stats.points = cx.cfg.points() as u32;
     rep.stats.locals = body.locals.len() as u32;
