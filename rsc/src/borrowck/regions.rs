@@ -43,6 +43,7 @@ pub fn renumber<'a>(tcx: &'a Tcx, body: &'a Body, use_sigs: bool, rep: &mut Repo
         ret_univ: Vec::new(),
         nregions: 1,
         local_moves: BitSet::new(body.locals.len()),
+        adt_var: places::AdtVariance::compute(tcx),
     };
     for (i, l) in body.locals.iter().enumerate() {
         if !tcx.is_copy(l.ty) {
@@ -140,6 +141,8 @@ pub struct Constraints<'b> {
     pub nrows: usize,
     /// The def/use events of the locals with regions, by row.
     pub ev: liveness::Events,
+    /// Regions a call argument requires to be 'static.
+    pub to_static: Vec<u32>,
 }
 
 struct Gen<'x, 'a> {
@@ -245,7 +248,7 @@ impl<'a> Gen<'_, 'a> {
             return;
         };
         let cons = &mut self.out.cons;
-        relate(self.cx.tcx, &self.cx.pool, a, b, v, &mut |x, y| cons.push((x, y)));
+        relate(self.cx.tcx, &self.cx.pool, &self.cx.adt_var, a, b, v, &mut |x, y| cons.push((x, y)));
     }
     fn pty(&mut self, p: &Place) -> Option<Rty> {
         let r = self.cx.place_ty(p).map(|pt| pt.r);
@@ -390,7 +393,15 @@ impl<'a> Gen<'_, 'a> {
             off += places::nregions(tcx, pty);
             if let Some(o) = args.get(i) {
                 let a = self.oty(o);
+                let n = self.out.cons.len();
                 self.rel(a, Some(prm), Variance::Co);
+                // An argument that must be 'static: data escaping (E0521).
+                for k in n..self.out.cons.len() {
+                    let (sup, sub) = self.out.cons[k];
+                    if sub == STATIC {
+                        self.out.to_static.push(sup);
+                    }
+                }
             }
         }
         let ret = Rty { ty: fd.ret, src: Src::Pool(start), off: nparams };
@@ -412,7 +423,7 @@ pub fn constraints<'a>(cx: &mut Cx<'a>, rep: &mut Report) -> Constraints<'a> {
     }
     // The liveness events of those locals are collected in the same walk.
     let mut col = liveness::Collector::new(cx.cfg.points());
-    let out = Constraints { cons: Vec::new(), loans: Vec::new(), lrow: Vec::new(), nrows, ev: liveness::Events::default() };
+    let out = Constraints { cons: Vec::new(), loans: Vec::new(), lrow: Vec::new(), nrows, ev: liveness::Events::default(), to_static: Vec::new() };
     let mut g = Gen { cx, rep, out, promoted };
     let body = g.cx.body;
     for (bb, b) in body.blocks.iter().enumerate() {
@@ -455,6 +466,9 @@ pub struct Values {
     pub issue: Vec<u32>,
     /// Activations of two-phase borrows, (point, loan), by point.
     pub acts: Vec<(u32, u32)>,
+    /// Universal regions that reach a region a call argument requires to
+    /// be 'static (their failing to outlive 'static is E0521).
+    pub escapes: BitSet,
 }
 
 impl Values {
@@ -579,11 +593,21 @@ pub fn solve(cx: &Cx, c: &Constraints, cfg: &Config, rep: &mut Report) -> Option
     }
     super::loans::lap(13, &mut t);
     let mut uv = BitMatrix::new(univ, univ);
+    let mut to_static = BitSet::new(nr);
+    for &r in &c.to_static {
+        if (r as usize) < nr {
+            to_static.insert(r as usize);
+        }
+    }
+    let mut escapes = BitSet::new(univ);
     for u in 0..univ {
         let mark = (nl + 1 + u) as u32;
         g.reach(u as u32, &mut stamp, mark, &mut stack, |r| {
             if (r as usize) < univ {
                 uv.insert(u, r as usize);
+            }
+            if to_static.contains(r as usize) {
+                escapes.insert(u);
             }
         });
     }
@@ -628,7 +652,7 @@ pub fn solve(cx: &Cx, c: &Constraints, cfg: &Config, rep: &mut Report) -> Option
     let acts = super::loans::activations(&c.loans, lrow, &c.ev);
     super::loans::lap(11, &mut t);
     let issue = c.loans.iter().map(|l| l.point).collect();
-    Some(Values { m, points, univ: uv, issue, acts })
+    Some(Values { m, points, univ: uv, issue, acts, escapes })
 }
 
 /// Where each loan goes out of scope, from its value: like rustc's
@@ -776,10 +800,17 @@ pub fn check_universal(cx: &Cx, v: &Values, rep: &mut Report) {
             }
         }
     }
+    // rustc's choice of error: E0521 when a lifetime must be 'static to
+    // be passed to a call ("borrowed data escapes"); otherwise the general
+    // error, without a code.
     for a in 1..u as u32 {
         for b in 0..u as u32 {
             if a != b && v.univ.contains(a as usize, b as usize) && !known.contains(a as usize, b as usize) {
-                rep.err_nocode(cx.body.span, "lifetime may not live long enough");
+                if b == STATIC && v.escapes.contains(a as usize) {
+                    rep.err(cx.body.span, "E0521", "borrowed data escapes outside of function");
+                } else {
+                    rep.err_nocode(cx.body.span, "lifetime may not live long enough");
+                }
             }
         }
     }

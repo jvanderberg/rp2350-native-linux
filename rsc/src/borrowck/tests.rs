@@ -2012,6 +2012,72 @@ fn main() -> () {
     case_p(&src.replace("USE", "_4 = use_s(move _1[0 of 3], move _1[1 to 3]) -> bb2; // ERR E0382"));
 }
 
+// ---- which error a universal relation gives (rustc's choice) ----
+
+#[test]
+fn universal_error_codes() {
+    // Must be 'static to be passed on: E0521. Must be 'static to be
+    // returned or stored: the general error, as rustc.
+    case_p(
+        "
+struct H<'a> { &'a i32 }
+fn need(&'static i32);
+fn d(&i32) -> () {                                  // ERR E0521
+    temp _2: ();
+    temp _3: &i32;
+    bb0: {
+        _3 = copy _1;
+        _2 = need(move _3) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn e<'a>(&'a i32) -> () {                           // ERR E0521
+    temp _2: ();
+    bb0: {
+        _2 = need(copy _1) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn m<'a>(&mut H<'a>) -> () {                        // ERR E0521
+    user _2: &i32;
+    temp _3: ();
+    bb0: {
+        _2 = copy (*_1).0;
+        _3 = need(copy _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn a(&i32) -> &'static i32 {                        // ERR reject
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+fn l<'a>(&'a i32) -> &'static i32 {                 // ERR reject
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+fn n(&i32, &mut H<'static>) -> () {                 // ERR reject
+    bb0: {
+        (*_2).0 = copy _1;
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
 // ---- a loan back at its own borrow, around a loop ----
 //
 // With no StorageLive before it, a borrow can be the first point of its
@@ -2417,6 +2483,61 @@ fn declared<'a, 'b>(Q<'a, 'b>) -> &'b i32 {
 fn inferred<'a, 'b>(R<'a, 'b>) -> &'a i32 {
     bb0: {
         _0 = copy (*_1.0);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn adt_variance() {
+    // struct W<'a, 'b> { r: &'a mut &'b i32 }: invariant in 'b. Moving a W
+    // into another local keeps 'b: writing &b through the new one makes p
+    // hold b (E0597). struct R<'a> { r: &'a i32 } stays covariant.
+    case_lt(
+        "
+struct W<'a, 'b> { &'a mut &'b i32 }
+struct R<'a> { &'a i32 }
+fn main() -> () {
+    user _1: i32;
+    user mut _2: &i32;
+    user _3: i32;
+    user _4: W;
+    user _5: W;
+    temp _6: &mut &i32;
+    temp _7: &i32;
+    temp _8: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        StorageLive(_2);
+        _2 = &_1;
+        StorageLive(_3);
+        _3 = const 2;
+        _6 = &mut _2;
+        _4 = W { move _6 };
+        _5 = move _4;
+        _7 = &_3;                         // ERR E0597
+        (*_5.0) = move _7;
+        StorageDead(_3);
+        _8 = use_ref(copy _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}
+fn same<'a, 'b>(W<'a, 'b>) -> W<'a, 'a> where 'b: 'a {     // ERR reject
+    bb0: {
+        _0 = move _1;
+        return;
+    }
+}
+fn shorter<'a, 'b>(R<'b>) -> R<'a> where 'b: 'a {
+    bb0: {
+        _0 = move _1;
         return;
     }
 }",
