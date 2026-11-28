@@ -866,13 +866,21 @@ fn constidx() -> Prog {
     f.set(b, pl(u3), Rvalue::Ref(BorrowKind::Shared, at(s3, alloc::vec![Proj::Deref, sub(1, 0, true)])));
     b = f.call(b, Callee::Fn(mid3), alloc::vec![cp(u3)], pl(r));
     b = f.print_with(&mut c, b, fi32, cp(r));
+    // a fake borrow (a match guard's): no code, and x stays a value
+    let ri32 = c.tcx.intern(TyKind::Ref(Mutbl::Not, i32t));
+    let (x, fk) = (f.tmp(i32t), f.tmp(ri32));
+    f.set(b, pl(x), Rvalue::Use(ci(i32t, 41)));
+    f.set(b, pl(fk), Rvalue::Ref(BorrowKind::Fake, pl(x)));
+    f.stmt(b, StmtKind::FakeRead(pl(fk)));
+    f.set(b, pl(x), Rvalue::BinOp(BinOp::Add, cp(x), ci(i32t, 1)));
+    b = f.print_with(&mut c, b, fi32, cp(x));
     f.ret(b);
     f.finish(&mut c);
     c.entry(main);
     prog(
         "constidx",
         c,
-        "20\n50\n10\n10\n7\n20\n30\n50\n5\n9\n8589934587\n1099511627776\n20\n7\n3\n7\n3\n30\n2\n5\n",
+        "20\n50\n10\n10\n7\n20\n30\n50\n5\n9\n8589934587\n1099511627776\n20\n7\n3\n7\n3\n30\n2\n5\n42\n",
         0,
         None,
     )
@@ -908,6 +916,34 @@ fn lower_programs() {
             }
         }
     }
+}
+
+/// `Assign(_, Ref(Fake, _))` emits nothing and takes no address: a body
+/// with one compiles to the same code as without, in both lowerings.
+#[test]
+fn fake_borrow_no_code() {
+    let text = |fake: bool, ra: bool| {
+        let mut c = Crate::new("fn main() {}\n");
+        let i32t = c.int(IntTy::I32);
+        let ri32 = c.tcx.intern(TyKind::Ref(Mutbl::Not, i32t));
+        let g = c.local_fn("g", &[i32t], i32t);
+        let mut f = Fb::new(&c, g);
+        let b = f.bb();
+        let x = f.tmp(i32t);
+        f.set(b, pl(x), Rvalue::BinOp(BinOp::Mul, cp(f.arg(0)), ci(i32t, 3)));
+        if fake {
+            let t = f.tmp(ri32);
+            f.set(b, pl(t), Rvalue::Ref(BorrowKind::Fake, pl(x)));
+            f.stmt(b, StmtKind::FakeRead(pl(t)));
+        }
+        f.set(b, pl(RETURN_PLACE), Rvalue::BinOp(BinOp::Add, cp(x), ci(i32t, 1)));
+        f.ret(b);
+        f.finish(&mut c);
+        let src = c.src.clone();
+        compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: ra }).unwrap().1.text
+    };
+    assert_eq!(text(true, true), text(false, true));
+    assert_eq!(text(true, false), text(false, false));
 }
 
 /// The streaming API: bodies one at a time while the Tcx grows (a

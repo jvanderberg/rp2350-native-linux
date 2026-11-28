@@ -54,6 +54,8 @@ pub fn stmt_events(s: &Stmt, f: &mut dyn FnMut(Local, Ev)) {
                     operand(a, f);
                     operand(b, f);
                 }
+                // a fake borrow touches nothing (no code reads or takes q)
+                Rvalue::Ref(BorrowKind::Fake, _) => {}
                 Rvalue::Ref(_, q) => place(q, false, true, f),
                 Rvalue::Subslice(_, q, a, b) => {
                     place(q, false, true, f);
