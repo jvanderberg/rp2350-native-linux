@@ -549,3 +549,51 @@ fn generic_store_report() {
         );
     }
 }
+
+/// M5 step 2: trait method declarations are generic FnDefs (Self =
+/// Param(0)), so codegen skips them; calls on a `T: Tr` stay
+/// `Callee::Trait` in the generic body and go to the impl in instances.
+#[test]
+fn trait_static_dispatch() {
+    let src = "trait Tr<A> { fn get(&self, a: A) -> u32; fn dflt(&self) -> u32 { 7 } }\n\
+               struct S;\n\
+               impl Tr<u8> for S { fn get(&self, a: u8) -> u32 { a as u32 } }\n\
+               fn call<T: Tr<u8>>(x: &T) -> u32 { let f: fn(&T) -> u32 = T::dflt; x.get(1) + f(x) }\n\
+               fn main() { call(&S); }\n";
+    let (c, d) = run(src);
+    let c = c.unwrap_or_else(|| panic!("errors:\n{}", show(&d)));
+    for (sym, g) in [("rs.Tr.get", 2), ("rs.Tr.dflt", 2), ("rs.std.fmt.Display.fmt", 1), ("rs.std.fmt.Debug.fmt", 1)] {
+        let f = c.tcx.fns.iter().find(|f| f.symbol == sym).unwrap_or_else(|| panic!("no {}", sym));
+        assert_eq!(f.generics, g, "{}", sym);
+    }
+    let body = |sym: &str| c.bodies.iter().find(|b| c.tcx.func(b.func).symbol == sym).unwrap_or_else(|| panic!("no body {}", sym));
+    let g = crate::ir::print::print_body(&c.tcx, &c.sy, body("rs.call"));
+    assert!(g.contains("trait rs.Tr.get::<T0, u8>"), "{}", g);
+    assert!(g.contains("fn rs.Tr.dflt::<T0, u8>"), "{}", g);
+    let i = crate::ir::print::print_body(&c.tcx, &c.sy, body("rs.call.inst"));
+    assert!(i.contains("rs.S.Tr.get(") && i.contains("fn rs.Tr.dflt.inst"), "{}", i);
+    // the default body is an instance of the declaration
+    assert!(c.bodies.iter().any(|b| c.tcx.func(b.func).instance_of.as_ref().is_some_and(|(g, _)| c.tcx.func(*g).symbol == "rs.Tr.dflt")));
+}
+
+#[test]
+fn trait_errors() {
+    let t = "trait Sh { fn area(&self) -> u32; fn d(&self) -> u32 { 1 } }\nstruct S;\n";
+    let with = |s: &str| std::format!("{}{}\nfn main() {{}}", t, s);
+    assert_eq!(codes(&with("fn f<T: Sh>(x: T) {} fn g() { f(1); }")), ["E0277"]);
+    assert_eq!(codes(&with("fn f<T>(x: T) -> u32 { x.area() }")), ["E0599"]);
+    assert_eq!(codes(&with("impl Sh for S {}")), ["E0046"]);
+    assert_eq!(codes(&with("impl Sh for S { fn area(&self) -> u32 { 1 } fn z(&self) {} }")), ["E0407"]);
+    assert_eq!(codes(&with("impl Sh for S { fn area(&self) -> u32 { 1 } } impl<T> Sh for T { fn area(&self) -> u32 { 2 } }")), ["E0119"]);
+    assert_eq!(codes(&with("trait Sh2 { fn area(&self) -> u32; } impl Sh for S { fn area(&self) -> u32 { 1 } } impl Sh2 for S { fn area(&self) -> u32 { 2 } } fn g() { S.area(); }")), ["E0034"]);
+    assert_eq!(codes(&with("impl Sh for S { fn area(&self) -> u8 { 1 } }")), ["E0053"]);
+    assert_eq!(codes(&with("impl Sh for S { fn area(&self, x: u8) -> u32 { 1 } }")), ["E0050"]);
+    assert_eq!(codes(&with("impl Sh for S { fn area() -> u32 { 1 } }")), ["E0186"]);
+    assert_eq!(codes(&with("impl Sh for S { fn area(&self) -> u32 { 1 } fn d<U>(&self) -> u32 { 2 } }")), ["E0049"]);
+    assert_eq!(codes(&with("fn f<T: Nope>(x: T) {}")), ["E0405"]);
+    assert_eq!(codes(&with("fn f<T: S>(x: T) {}")), ["E0404"]);
+    assert_eq!(codes(&with("trait N: Sh {} impl N for S {}")), ["E0277"]);
+    assert_eq!(codes(&with("fn f<T: Copy>(x: T) {} fn g() { f(S); }")), ["E0277"]);
+    assert_eq!(codes(&with("struct W<T>(T); impl<T: std::fmt::Display> std::fmt::Display for W<T> { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) } } fn g() { println!(\"{}\", W(S)); }")), ["E0277"]);
+    assert_eq!(codes(&with("#[derive(Debug)] struct P<T>(T); fn f<T>(x: P<T>) { println!(\"{:?}\", x); }")), ["E0277"]);
+}

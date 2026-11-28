@@ -1,0 +1,281 @@
+//! Traits with static dispatch (docs/rsc-m5-sema.md, "Traits").
+//!
+//! A trait's methods are declared as generic FnDefs: `Param(0)` is Self,
+//! `Param(1..=g)` the trait's parameters, then the method's own; a default
+//! body is that FnDef's body. An impl's methods are ordinary FnDefs over
+//! the impl's parameters (then their own). A call of a trait method is a
+//! call of its declaration at `[Self, trait args, method args]`: concrete,
+//! it goes to the selected impl's method (or the default body); in a
+//! generic body it stays `Callee::Trait` until instantiation.
+//!
+//! Selection is one-way matching of each impl's self type and trait
+//! arguments against the wanted ones, then the impl's own bounds,
+//! recursively. Inside a generic body, a `Param` implements what its
+//! bounds (and their supertraits) say. These tables are sema's own:
+//! nothing after sema sees traits.
+
+use alloc::vec::Vec;
+
+use super::*;
+
+/// Not a trait: the `Copy` bound (in `FnDef::copy_params`), as an
+/// obligation.
+pub const COPY: u32 = u32::MAX;
+
+/// `ty: Trait<args>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bound {
+    pub ty: TyId,
+    pub tr: u32,
+    pub args: Vec<TyId>,
+}
+
+pub struct TraitItem {
+    pub name: Sym,
+    /// The declaration (its body, if any, is the default).
+    pub decl: FnId,
+    pub has_default: bool,
+    pub self_kind: SelfKind,
+}
+
+pub struct TraitInfo {
+    pub name: Sym,
+    /// The trait's own type parameters (Self not counted).
+    pub generics: u32,
+    pub items: Vec<TraitItem>,
+    /// Supertraits, over the trait's parameters (`Param(0)` = Self).
+    pub supers: Vec<Bound>,
+    /// `Display` or `Debug`.
+    pub fmt: Option<FmtTrait>,
+    pub file: FileId,
+    pub sp: Sp,
+}
+
+pub struct ImplInfo {
+    pub tr: u32,
+    /// Over the impl's parameters `Param(0..generics)`.
+    pub trait_args: Vec<TyId>,
+    pub self_ty: TyId,
+    pub generics: u32,
+    pub copy_params: u64,
+    pub bounds: Vec<Bound>,
+    /// By trait item: the impl's method (None: the default).
+    pub methods: Vec<Option<FnId>>,
+    pub file: FileId,
+    pub sp: Sp,
+}
+
+/// How `ty: Trait<args>` holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sel {
+    /// By impl `i`, at these impl arguments.
+    Impl(u32, Vec<TyId>),
+    /// By a bound of the generic body.
+    Bound,
+    /// Compiler-known (Display/Debug of primitives, derived Debug).
+    Builtin,
+}
+
+/// One-way matching: binds `pat`'s `Param(n)` (n < binds.len()) so that
+/// `pat` becomes `t`.
+pub fn match_ty(tcx: &Tcx, pat: TyId, t: TyId, binds: &mut [Option<TyId>]) -> bool {
+    if let TyKind::Param(n) = tcx.kind(pat) {
+        let n = *n as usize;
+        if n < binds.len() {
+            return match binds[n] {
+                Some(b) => b == t,
+                None => {
+                    binds[n] = Some(t);
+                    true
+                }
+            };
+        }
+    }
+    if pat == t {
+        return true;
+    }
+    match (tcx.kind(pat), tcx.kind(t)) {
+        (TyKind::Ref(m, x), TyKind::Ref(n, y)) | (TyKind::RawPtr(m, x), TyKind::RawPtr(n, y)) => m == n && match_ty(tcx, *x, *y, binds),
+        (TyKind::Array(x, n), TyKind::Array(y, k)) => n == k && match_ty(tcx, *x, *y, binds),
+        (TyKind::Slice(x), TyKind::Slice(y)) => match_ty(tcx, *x, *y, binds),
+        (TyKind::Tuple(xs), TyKind::Tuple(ys)) => xs.len() == ys.len() && match_all(tcx, &xs.clone(), &ys.clone(), binds),
+        (TyKind::Adt(a, xs), TyKind::Adt(b, ys)) => a == b && match_all(tcx, &xs.clone(), &ys.clone(), binds),
+        (TyKind::FnPtr(xs, r), TyKind::FnPtr(ys, s)) => {
+            let (r, s) = (*r, *s);
+            xs.len() == ys.len() && match_all(tcx, &xs.clone(), &ys.clone(), binds) && match_ty(tcx, r, s, binds)
+        }
+        _ => false,
+    }
+}
+
+pub fn match_all(tcx: &Tcx, ps: &[TyId], ts: &[TyId], binds: &mut [Option<TyId>]) -> bool {
+    ps.len() == ts.len() && ps.iter().zip(ts.iter()).all(|(&p, &t)| match_ty(tcx, p, t, binds))
+}
+
+/// Whether two impl headers can name one type, their `Param`s as
+/// wildcards (coherence, E0119; conservative for repeated parameters).
+pub fn overlap(tcx: &Tcx, a: TyId, b: TyId) -> bool {
+    if a == b {
+        return true;
+    }
+    match (tcx.kind(a), tcx.kind(b)) {
+        (TyKind::Param(_), _) | (_, TyKind::Param(_)) => true,
+        (TyKind::Ref(m, x), TyKind::Ref(n, y)) | (TyKind::RawPtr(m, x), TyKind::RawPtr(n, y)) => m == n && overlap(tcx, *x, *y),
+        (TyKind::Array(x, n), TyKind::Array(y, k)) => n == k && overlap(tcx, *x, *y),
+        (TyKind::Slice(x), TyKind::Slice(y)) => overlap(tcx, *x, *y),
+        (TyKind::Tuple(xs), TyKind::Tuple(ys)) | (TyKind::Adt(_, xs), TyKind::Adt(_, ys)) if xs.len() == ys.len() => {
+            let same_head = match (tcx.kind(a), tcx.kind(b)) {
+                (TyKind::Adt(p, _), TyKind::Adt(q, _)) => p == q,
+                _ => true,
+            };
+            same_head && xs.iter().zip(ys.iter()).all(|(&x, &y)| overlap(tcx, x, y))
+        }
+        (TyKind::FnPtr(xs, r), TyKind::FnPtr(ys, s)) if xs.len() == ys.len() => {
+            xs.iter().zip(ys.iter()).all(|(&x, &y)| overlap(tcx, x, y)) && overlap(tcx, *r, *s)
+        }
+        _ => false,
+    }
+}
+
+impl Sema {
+    pub fn trait_name(&self, tr: u32) -> &str {
+        if tr == COPY {
+            return "Copy";
+        }
+        self.sy.str(self.traits[tr as usize].name)
+    }
+
+    /// `bounds` with every supertrait bound they imply.
+    pub fn bound_closure(&mut self, bounds: &[Bound]) -> Vec<Bound> {
+        let mut out: Vec<Bound> = bounds.to_vec();
+        let mut i = 0;
+        while i < out.len() && out.len() < 256 {
+            let b = out[i].clone();
+            i += 1;
+            if b.tr == COPY {
+                continue;
+            }
+            let mut sargs = alloc::vec![b.ty];
+            sargs.extend_from_slice(&b.args);
+            for k in 0..self.traits[b.tr as usize].supers.len() {
+                let s = self.traits[b.tr as usize].supers[k].clone();
+                let nb = Bound { ty: self.tcx.subst(s.ty, &sargs), tr: s.tr, args: s.args.iter().map(|&t| self.tcx.subst(t, &sargs)).collect() };
+                if !out.contains(&nb) {
+                    out.push(nb);
+                }
+            }
+        }
+        out
+    }
+
+    /// How `ty: tr<args>` holds, if it does. `ty` and `args` are free of
+    /// inference variables; `env` is the generic body's bounds (closed
+    /// under supertraits) and `copy` its Copy bits.
+    pub fn select(&mut self, ty: TyId, tr: u32, args: &[TyId], env: &[Bound], copy: u64) -> Option<Sel> {
+        self.select_depth(ty, tr, args, env, copy, 0)
+    }
+
+    fn select_depth(&mut self, ty: TyId, tr: u32, args: &[TyId], env: &[Bound], copy: u64, depth: u32) -> Option<Sel> {
+        if depth > 32 {
+            return None;
+        }
+        if tr == COPY {
+            return self.tcx.is_copy_in(ty, copy).then_some(Sel::Builtin);
+        }
+        if env.iter().any(|b| b.ty == ty && b.tr == tr && b.args == args) {
+            return Some(Sel::Bound);
+        }
+        if let Some(w) = self.traits[tr as usize].fmt {
+            if self.fmt_builtin(ty, w == FmtTrait::Debug, env, copy, depth) {
+                return Some(Sel::Builtin);
+            }
+        }
+        for i in 0..self.impls.len() {
+            if self.impls[i].tr != tr {
+                continue;
+            }
+            let n = self.impls[i].generics as usize;
+            let mut binds = alloc::vec![None; n];
+            let (st, ta) = (self.impls[i].self_ty, self.impls[i].trait_args.clone());
+            if !match_ty(&self.tcx, st, ty, &mut binds) || !match_all(&self.tcx, &ta, args, &mut binds) {
+                continue;
+            }
+            let Some(iargs) = binds.into_iter().collect::<Option<Vec<TyId>>>() else { continue };
+            let bounds = self.impls[i].bounds.clone();
+            let icopy = self.impls[i].copy_params;
+            let mut ok = true;
+            for b in bounds {
+                let bt = self.tcx.subst(b.ty, &iargs);
+                let ba: Vec<TyId> = b.args.iter().map(|&t| self.tcx.subst(t, &iargs)).collect();
+                if self.select_depth(bt, b.tr, &ba, env, copy, depth + 1).is_none() {
+                    ok = false;
+                    break;
+                }
+            }
+            for (k, &a) in iargs.iter().enumerate() {
+                if ok && k < 64 && icopy & (1u64 << k) != 0 && !self.tcx.is_copy_in(a, copy) {
+                    ok = false;
+                }
+            }
+            if ok {
+                return Some(Sel::Impl(i as u32, iargs));
+            }
+        }
+        None
+    }
+
+    /// The compiler-known Display/Debug impls: primitives and `str`
+    /// (through references), and for Debug tuples, arrays, slices and
+    /// ADTs with `#[derive(Debug)]` (whose parameters must be Debug).
+    fn fmt_builtin(&mut self, ty: TyId, debug: bool, env: &[Bound], copy: u64, depth: u32) -> bool {
+        let tr = if debug { self.debug_trait } else { self.display_trait };
+        let sub = |s: &mut Sema, t: TyId| s.select_depth(t, tr, &[], env, copy, depth + 1).is_some();
+        match self.tcx.kind(ty).clone() {
+            TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::Str | TyKind::Never => true,
+            TyKind::Ref(_, x) => sub(self, x),
+            TyKind::Tuple(ts) => debug && ts.iter().all(|&x| sub(self, x)),
+            TyKind::Array(x, _) | TyKind::Slice(x) => debug && sub(self, x),
+            TyKind::Adt(a, args) => debug && self.adtinfo[a.0 as usize].derive_debug && args.iter().all(|&x| sub(self, x)),
+            _ => false,
+        }
+    }
+
+    /// `ty: tr<args>` holds by an impl, a bound or a builtin; with
+    /// `ty` and `args` concrete or the body's own `Param`s.
+    pub fn implements(&mut self, ty: TyId, tr: u32, args: &[TyId], env: &[Bound], copy: u64) -> bool {
+        self.select(ty, tr, args, env, copy).is_some()
+    }
+
+    /// The user `fmt` a Display (or Debug) of concrete `ty` calls, at its
+    /// impl's arguments (None: compiler-known, or none).
+    pub fn user_fmt(&mut self, ty: TyId, debug: bool) -> Option<(FnId, Vec<TyId>)> {
+        let tr = if debug { self.debug_trait } else { self.display_trait };
+        match self.select(ty, tr, &[], &[], 0)? {
+            Sel::Impl(i, args) => self.impls[i as usize].methods.first().copied().flatten().map(|m| (m, args)),
+            _ => None,
+        }
+    }
+
+    /// The function a call of trait method `decl` at concrete `args`
+    /// (`[Self, trait args, method args]`) goes to, with its type
+    /// arguments: the impl's method or the trait's default body.
+    pub fn resolve_trait_call(&mut self, decl: FnId, args: &[TyId]) -> Option<(FnId, Vec<TyId>)> {
+        let (tr, item) = *self.trait_decls.get(&decl)?;
+        let tg = self.traits[tr as usize].generics as usize;
+        let (self_ty, targs, own) = (args[0], &args[1..1 + tg], &args[1 + tg..]);
+        match self.select(self_ty, tr, targs, &[], 0)? {
+            Sel::Impl(i, mut iargs) => match self.impls[i as usize].methods[item as usize] {
+                Some(m) => {
+                    iargs.extend_from_slice(own);
+                    Some((m, iargs))
+                }
+                None => Some((decl, args.to_vec())),
+            },
+            Sel::Builtin => {
+                let fmt = self.traits[tr as usize].fmt?;
+                Some((crate::ir::build::fmt_impl_fn(self, self_ty, fmt == FmtTrait::Debug), Vec::new()))
+            }
+            Sel::Bound => None,
+        }
+    }
+}

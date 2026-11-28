@@ -92,6 +92,11 @@ if concrete, back to sema if generic.
 - At each step, try by-value, then autoref `&`, then `&mut`.
 - At each candidate, look first at inherent methods, then at methods of
   traits in scope (rustc's order). An ambiguity gives E0034.
+- A step `&X` (`&mut X`) first takes the `&self` (`&mut self`) methods of
+  X as it is, before autoref, as rustc's by-value probe does: inside
+  `impl Tr for &T`, `self.m()` on `self: &T` is T's `m`.
+- Traits in scope are those the body's scope names, plus the trait of the
+  impl (or trait) the fn is in, as in rustc.
 - On a `Param`, only the methods of its bounds (and their supertraits) are
   candidates.
 
@@ -204,6 +209,8 @@ pub drop_glue: Vec<(TyId, FnId)>,  // concrete type -> its rs.drop.N (sorted, wi
 // Callee (generic bodies only, resolved at instantiation)
 Generic(FnId, Vec<TyId>),   // a generic fn with args that mention Params
 Trait(FnId, Vec<TyId>),     // a trait method declaration; args = [Self, trait args, method args]
+// ConstKind (generic bodies only, resolved at instantiation)
+GenericFnAddr(FnId, Vec<TyId>), // the address of a generic fn or trait method at args that mention Params
 // Rvalue
 NullaryOp(NullOp, TyId),    // NullOp::{SizeOf, AlignOf}: of a concrete type after instantiation
 // BinOp

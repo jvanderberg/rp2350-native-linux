@@ -397,7 +397,7 @@ impl<'a> Gen<'_, 'a> {
         // A generic callee (from a generic body), or an instance: the
         // generic fn's declared signature, by substitution below.
         let callee = match func {
-            Callee::Generic(g, _) => Some(*g),
+            Callee::Generic(g, _) | Callee::Trait(g, _) => Some(*g),
             Callee::Fn(f) => Some(tcx.fns.get(f.0 as usize).and_then(|d| d.instance_of.as_ref()).map_or(*f, |i| i.0)),
             Callee::Ptr(_) => None,
         };

@@ -212,6 +212,15 @@ pub struct Ck<'a> {
     errors0: u32,
     /// Checking a call's arguments (reborrows there are two-phase).
     in_args: bool,
+    /// The body's trait bounds, closed under supertraits, and its Copy
+    /// bits.
+    env: Vec<super::traits::Bound>,
+    copy: u64,
+    /// `ty: Trait<args>` to hold, checked once types are known (E0277).
+    obligs: Vec<(Sp, TyId, u32, Vec<TyId>)>,
+    /// The trait of the impl (or trait) the body's fn is in: in scope for
+    /// its method calls, as rustc has it.
+    own_trait: Option<u32>,
 }
 
 /// Whether `e` is a place expression (assignable, borrowable in place).
@@ -297,6 +306,10 @@ impl<'a> Ck<'a> {
         let errors0 = s.errors;
         let mut inf = core::mem::take(&mut s.infer_scratch);
         inf.clear();
+        let bounds = s.fninfo[f.0 as usize].bounds.clone();
+        let env = s.bound_closure(&bounds);
+        let copy = s.tcx.func(f).copy_params;
+        let own_trait = s.trait_decls.get(&f).map(|x| x.0).or_else(|| s.impls.iter().find(|im| im.methods.contains(&Some(f))).map(|im| im.tr));
         Ck {
             s,
             ast,
@@ -313,6 +326,10 @@ impl<'a> Ck<'a> {
             lits: Vec::new(),
             errors0,
             in_args: false,
+            env,
+            copy,
+            obligs: Vec::new(),
+            own_trait,
         }
     }
 
@@ -428,6 +445,9 @@ impl<'a> Ck<'a> {
         }
         if let Some(sp) = unresolved {
             self.err(sp, "E0282", String::from("type annotations needed"));
+        }
+        if !had_errors && unresolved.is_none() {
+            self.check_obligations();
         }
         // literal ranges (rustc's overflowing_literals, an error by default)
         let lits = core::mem::take(&mut self.lits);
@@ -968,13 +988,22 @@ impl<'a> Ck<'a> {
                 return self.err_ty();
             }
         }
-        let Some(d) = self.s.resolve_path(self.ast, path, self.scope, Ns::Value, self.self_ty, self.file, true) else {
-            return self.err_ty();
+        let d = match self.s.resolve_path(self.ast, path, self.scope, Ns::Value, self.self_ty, self.file, false) {
+            Some(d) => d,
+            None => {
+                if let Some(t) = self.type_relative(e, path) {
+                    return t;
+                }
+                // again, for the error
+                self.s.resolve_path(self.ast, path, self.scope, Ns::Value, self.self_ty, self.file, true);
+                return self.err_ty();
+            }
         };
         let mut ty = self.def_value(e, d);
         if let Def::Fn(f) = d {
             if self.s.tcx.func(f).generics > 0 {
                 let args = self.fn_type_args(path, f);
+                self.push_obligations(self.ast[e].sp, f, &args);
                 ty = self.mk(TyKind::FnDef(f, args));
             }
         }
@@ -1136,7 +1165,7 @@ impl<'a> Ck<'a> {
                 let p = self.s.p;
                 self.mk(TyKind::FnPtr(alloc::vec![p.i32_], p.never))
             }
-            Def::Mod(_) | Def::Adt(_) | Def::Prim(_) | Def::TyAlias(_) | Def::FmtTrait(_) => {
+            Def::Mod(_) | Def::Adt(_) | Def::Prim(_) | Def::TyAlias(_) | Def::Trait(_) => {
                 self.err(sp, "E0423", String::from("expected value, found type or module"));
                 self.err_ty()
             }
@@ -1557,6 +1586,32 @@ impl<'a> Ck<'a> {
         let steps = self.autoderef(rt);
         let p = self.s.p;
         for (i, &st) in steps.iter().enumerate() {
+            // by value: a `&self` (`&mut self`) method of X takes this `&X`
+            // (`&mut X`) as it is (rustc probes this before autoref)
+            if let Some(TyKind::Ref(m, x)) = self.kind_of(st) {
+                let want = if m == Mutbl::Not { SelfKind::Ref } else { SelfKind::RefMut };
+                // `&X` is copied; `&mut X` is reborrowed (`&mut *r`, two-phase)
+                let (di, ar) = if m == Mutbl::Not { (i, 0u8) } else { (i + 1, 3u8) };
+                if let Some(TyKind::Adt(a, _)) = self.kind_of(x) {
+                    let hit = self.s.methods.iter().find(|me| me.adt == a && me.name == mc.name && me.self_kind == want).map(|me| me.def);
+                    if let Some(Def::Fn(f)) = hit {
+                        return self.method_found(e, &mc, &args, di, x, f, want, None, Some(ar));
+                    }
+                }
+                let cands: Vec<_> = self.trait_cands(x, mc.name).into_iter().filter(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind == want).collect();
+                if cands.len() > 1 {
+                    let m = cat(&["multiple applicable items in scope: `", self.s.name(mc.name), "`"]);
+                    self.err(mc.name_sp, "E0034", m);
+                    for &a in args.iter() {
+                        self.expr(a, None);
+                    }
+                    return self.err_ty();
+                }
+                if let Some((tr, idx, hint)) = cands.into_iter().next() {
+                    let decl = self.s.traits[tr as usize].items[idx as usize].decl;
+                    return self.method_found(e, &mc, &args, di, x, decl, want, Some((tr, idx, hint)), Some(ar));
+                }
+            }
             match self.kind_of(st) {
                 Some(TyKind::Adt(a, _)) if Some(a) == self.s.formatter && matches!(self.s.sy.get(mc.name), b"write_str" | b"pad") => {
                     let b = if self.s.sy.get(mc.name) == b"pad" { Builtin::Pad } else { Builtin::WriteStr };
@@ -1567,66 +1622,46 @@ impl<'a> Ck<'a> {
                 }
                 Some(TyKind::Adt(a, _)) => {
                     let m = self.s.methods.iter().find(|m| m.adt == a && m.name == mc.name).map(|m| (m.def, m.self_kind));
-                    let Some((def, sk)) = m else { continue };
-                    let Def::Fn(f) = def else { continue };
-                    if sk == SelfKind::None {
-                        let m = cat(&["no method named `", self.s.name(mc.name), "` found: `", self.s.name(mc.name), "` is an associated function, not a method"]);
-                        self.err(mc.name_sp, "E0599", m);
-                        return self.err_ty();
+                    if let Some((Def::Fn(f), sk)) = m {
+                        return self.method_found(e, &mc, &args, i, st, f, sk, None, None);
                     }
-                    let autoref = match sk {
-                        SelfKind::Ref => 1,
-                        SelfKind::RefMut => 3,
-                        _ => 0,
-                    };
-                    self.t.adj[mc.recv.index()] = Adjust { derefs: i as u8, autoref, ..Adjust::default() };
-                    self.t.res[e.index()] = Res::Method(f);
-                    let g = self.s.tcx.func(f).generics;
-                    let pg = self.s.fninfo[f.0 as usize].parent_generics;
-                    let mut targs = Vec::new();
-                    if g > 0 {
-                        targs = (0..g).map(|_| self.inf.new_var(VarKind::Gen)).collect();
-                        if let Some(is) = self.s.fninfo[f.0 as usize].self_ty {
-                            let is = self.s.tcx.subst(is, &targs);
-                            self.unify(is, st);
-                        }
-                        if let Some(ga) = mc.args_generic {
-                            if let Some(own) = self.angle_types(ga, (g - pg) as usize, mc.name_sp) {
-                                for (j, t) in own.into_iter().enumerate() {
-                                    self.unify(targs[pg as usize + j], t);
-                                }
-                            }
-                        }
-                    } else if mc.args_generic.is_some() {
-                        let m = String::from("method takes 0 generic arguments but some were supplied");
-                        self.err(mc.name_sp, "E0107", m);
-                    }
-                    let (ps, r) = self.sig_of(f, &targs);
-                    if !targs.is_empty() {
-                        self.t.margs.push((e.index() as u32, targs));
-                    }
-                    self.args(e, &ps[1..], &args, "method");
-                    return r;
                 }
                 Some(TyKind::Str) | Some(TyKind::Slice(_)) | Some(TyKind::Array(..)) => {
                     let is_str = matches!(self.kind_of(st), Some(TyKind::Str));
                     let b = match self.s.sy.get(mc.name) {
-                        b"len" => Builtin::Len,
-                        b"is_empty" => Builtin::IsEmpty,
-                        b"as_bytes" if is_str => Builtin::AsBytes,
-                        _ => continue,
+                        b"len" => Some(Builtin::Len),
+                        b"is_empty" => Some(Builtin::IsEmpty),
+                        b"as_bytes" if is_str => Some(Builtin::AsBytes),
+                        _ => None,
                     };
-                    let unsize = matches!(self.kind_of(st), Some(TyKind::Array(..)));
-                    self.t.adj[mc.recv.index()] = Adjust { derefs: i as u8, autoref: 1, unsize, reify: false };
-                    self.t.res[e.index()] = Res::Builtin(b);
-                    self.args(e, &[], &args, "method");
-                    return match b {
-                        Builtin::Len => p.usize_,
-                        Builtin::IsEmpty => p.bool_,
-                        _ => p.bytes_ref,
-                    };
+                    if let Some(b) = b {
+                        let unsize = matches!(self.kind_of(st), Some(TyKind::Array(..)));
+                        self.t.adj[mc.recv.index()] = Adjust { derefs: i as u8, autoref: 1, unsize, reify: false };
+                        self.t.res[e.index()] = Res::Builtin(b);
+                        self.args(e, &[], &args, "method");
+                        return match b {
+                            Builtin::Len => p.usize_,
+                            Builtin::IsEmpty => p.bool_,
+                            _ => p.bytes_ref,
+                        };
+                    }
                 }
                 _ => {}
+            }
+            // the traits' methods, after the inherent ones
+            let cands = self.trait_cands(st, mc.name);
+            if cands.len() > 1 {
+                let m = cat(&["multiple applicable items in scope: `", self.s.name(mc.name), "`"]);
+                self.err(mc.name_sp, "E0034", m);
+                for &a in args.iter() {
+                    self.expr(a, None);
+                }
+                return self.err_ty();
+            }
+            if let Some((tr, idx, hint)) = cands.into_iter().next() {
+                let it = &self.s.traits[tr as usize].items[idx as usize];
+                let (decl, sk) = (it.decl, it.self_kind);
+                return self.method_found(e, &mc, &args, i, st, decl, sk, Some((tr, idx, hint)), None);
             }
         }
         for &a in args.iter() {
@@ -1639,6 +1674,61 @@ impl<'a> Ck<'a> {
             self.err(mc.name_sp, if unknown { "E0282" } else { "E0599" }, m);
         }
         self.err_ty()
+    }
+
+    /// A method `f` (inherent, or trait item `tr` declared by `f`) found
+    /// at autoderef step `i`, its Self `st`; `autoref` overrides the one
+    /// its `self` asks for (Some(0): the step's value is the receiver).
+    #[allow(clippy::too_many_arguments)]
+    fn method_found(&mut self, e: ExprId, mc: &ast::MethodCall, args: &[ExprId], i: usize, st: TyId, f: FnId, sk: SelfKind, tr: Option<(u32, u32, Option<Vec<TyId>>)>, autoref: Option<u8>) -> TyId {
+        if sk == SelfKind::None {
+            let m = cat(&["no method named `", self.s.name(mc.name), "` found: `", self.s.name(mc.name), "` is an associated function, not a method"]);
+            self.err(mc.name_sp, "E0599", m);
+            for &a in args.iter() {
+                self.expr(a, None);
+            }
+            return self.err_ty();
+        }
+        let autoref = autoref.unwrap_or(match sk {
+            SelfKind::Ref => 1,
+            SelfKind::RefMut => 3,
+            _ => 0,
+        });
+        self.t.adj[mc.recv.index()] = Adjust { derefs: i as u8, autoref, ..Adjust::default() };
+        self.t.res[e.index()] = Res::Method(f);
+        let g = self.s.tcx.func(f).generics;
+        let pg = self.s.fninfo[f.0 as usize].parent_generics;
+        let mut targs = Vec::new();
+        if let Some((t, idx, hint)) = tr {
+            let (_, a) = self.trait_item_args(t, idx, st, hint);
+            targs = a;
+        } else if g > 0 {
+            targs = (0..g).map(|_| self.inf.new_var(VarKind::Gen)).collect();
+            if let Some(is) = self.s.fninfo[f.0 as usize].self_ty {
+                let is = self.s.tcx.subst(is, &targs);
+                self.unify(is, st);
+            }
+        }
+        if let Some(ga) = mc.args_generic {
+            if g > pg {
+                if let Some(own) = self.angle_types(ga, (g - pg) as usize, mc.name_sp) {
+                    for (j, t) in own.into_iter().enumerate() {
+                        self.unify(targs[pg as usize + j], t);
+                    }
+                }
+            } else {
+                let m = String::from("method takes 0 generic arguments but some were supplied");
+                self.err(mc.name_sp, "E0107", m);
+            }
+        }
+        let (ps, r) = self.sig_of(f, &targs);
+        if !targs.is_empty() {
+            let sp = self.ast[e].sp;
+            self.push_obligations(sp, f, &targs);
+            self.t.margs.push((e.index() as u32, targs));
+        }
+        self.args(e, &ps[1..], args, "method");
+        r
     }
 
     fn field(&mut self, e: ExprId, base: ExprId, m: Member) -> TyId {
@@ -2624,35 +2714,199 @@ impl<'a> Ck<'a> {
     }
 
     fn need_fmt(&mut self, sp: Sp, t: TyId, debug: bool) {
-        if !self.fmt_ok(t, debug) {
-            let tr = if debug { "Debug" } else { "Display" };
-            let m = cat(&["`", &self.tys(t), "` doesn't implement `", if debug { "Debug" } else { "std::fmt::Display" }, "`"]);
-            let _ = tr;
+        let tr = if debug { self.s.debug_trait } else { self.s.display_trait };
+        self.obligs.push((sp, t, tr, Vec::new()));
+    }
+
+    /// The obligations, their types now known (E0277).
+    fn check_obligations(&mut self) {
+        let obligs = core::mem::take(&mut self.obligs);
+        let fallback = self.s.p.unit;
+        for (sp, t, tr, args) in obligs {
+            let t = self.inf.resolve(&mut self.s.tcx, t, fallback);
+            let args: Vec<TyId> = args.iter().map(|&a| self.inf.resolve(&mut self.s.tcx, a, fallback)).collect();
+            if self.s.implements(t, tr, &args, &self.env, self.copy) {
+                continue;
+            }
+            let ts = self.s.ty_str(t);
+            let m = if tr == self.s.display_trait {
+                cat(&["`", &ts, "` doesn't implement `std::fmt::Display`"])
+            } else if tr == self.s.debug_trait {
+                cat(&["`", &ts, "` doesn't implement `Debug`"])
+            } else {
+                let mut n = String::from(self.s.trait_name(tr));
+                if !args.is_empty() {
+                    n.push('<');
+                    for (i, &a) in args.iter().enumerate() {
+                        if i > 0 {
+                            n.push_str(", ");
+                        }
+                        n.push_str(&self.s.ty_str(a));
+                    }
+                    n.push('>');
+                }
+                cat(&["the trait bound `", &ts, ": ", &n, "` is not satisfied"])
+            };
             self.err(sp, "E0277", m);
         }
     }
 
-    fn fmt_ok(&self, t: TyId, debug: bool) -> bool {
-        let t = self.sh(t);
-        if is_var(t) {
-            return true;
+    /// The bounds of generic `f` at `args`, as obligations of this call.
+    fn push_obligations(&mut self, sp: Sp, f: FnId, args: &[TyId]) {
+        let bounds = self.s.fninfo[f.0 as usize].bounds.clone();
+        for b in bounds {
+            let t = self.s.tcx.subst(b.ty, args);
+            let a = b.args.iter().map(|&x| self.s.tcx.subst(x, args)).collect();
+            self.obligs.push((sp, t, b.tr, a));
         }
-        match self.s.tcx.kind(t) {
-            TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::Str => true,
-            TyKind::Never => true,
-            TyKind::Ref(_, x) => self.fmt_ok(*x, debug),
-            TyKind::Tuple(ts) => debug && ts.iter().all(|&x| self.fmt_ok(x, true)),
-            TyKind::Array(x, _) | TyKind::Slice(x) => debug && self.fmt_ok(*x, true),
-            TyKind::Adt(a, args) => {
-                let info = &self.s.adtinfo[a.0 as usize];
-                if debug {
-                    info.debug_impl.is_some() || (info.derive_debug && args.iter().all(|&x| self.fmt_ok(x, true)))
-                } else {
-                    info.display.is_some()
+        let cp = self.s.tcx.func(f).copy_params;
+        for (k, &a) in args.iter().enumerate() {
+            if k < 64 && cp & (1u64 << k) != 0 {
+                self.obligs.push((sp, a, super::traits::COPY, Vec::new()));
+            }
+        }
+    }
+
+    /// Whether impl pattern `pat` (its `Param`s wildcards) may match `t`
+    /// (its unbound inference variables wildcards too).
+    fn may_match(&self, pat: TyId, t: TyId) -> bool {
+        let Some(kt) = self.kind_of(t) else { return true };
+        let kp = self.s.tcx.kind(pat).clone();
+        match (kp, kt) {
+            (TyKind::Param(_), _) => true,
+            (TyKind::Ref(m, x), TyKind::Ref(n, y)) | (TyKind::RawPtr(m, x), TyKind::RawPtr(n, y)) => m == n && self.may_match(x, y),
+            (TyKind::Array(x, n), TyKind::Array(y, k)) => n == k && self.may_match(x, y),
+            (TyKind::Slice(x), TyKind::Slice(y)) => self.may_match(x, y),
+            (TyKind::Tuple(xs), TyKind::Tuple(ys)) => xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(&x, &y)| self.may_match(x, y)),
+            (TyKind::Adt(a, xs), TyKind::Adt(b, ys)) => a == b && xs.iter().zip(ys.iter()).all(|(&x, &y)| self.may_match(x, y)),
+            (a, b) => a == b,
+        }
+    }
+
+    /// The trait items named `name` that `t` (as Self) may have: from the
+    /// body's bounds when `t` is one of its type parameters, else from the
+    /// impls of the traits in scope. With the trait arguments a bound
+    /// gives.
+    fn trait_cands(&mut self, t: TyId, name: Sym) -> Vec<(u32, u32, Option<Vec<TyId>>)> {
+        let st = self.sh(t);
+        let mut out: Vec<(u32, u32, Option<Vec<TyId>>)> = Vec::new();
+        if !is_var(st) && matches!(self.s.tcx.kind(st), TyKind::Param(_)) {
+            for b in self.env.iter() {
+                if b.ty != st || b.tr == super::traits::COPY {
+                    continue;
+                }
+                if out.iter().any(|c| c.0 == b.tr) {
+                    continue;
+                }
+                if let Some(i) = self.s.traits[b.tr as usize].items.iter().position(|x| x.name == name) {
+                    out.push((b.tr, i as u32, Some(b.args.clone())));
                 }
             }
-            _ => false,
+            return out;
         }
+        if is_var(st) {
+            return out;
+        }
+        for tr in 0..self.s.traits.len() as u32 {
+            let Some(i) = self.s.traits[tr as usize].items.iter().position(|x| x.name == name) else { continue };
+            let tname = self.s.traits[tr as usize].name;
+            if self.own_trait != Some(tr) && self.s.lookup(self.scope, tname, Ns::Type) != Some(Def::Trait(tr)) {
+                continue;
+            }
+            let mut hit = self.s.impls.iter().any(|im| im.tr == tr && self.may_match(im.self_ty, st));
+            if !hit && self.s.traits[tr as usize].fmt.is_some() && !self.inf.has_vars(&self.s.tcx, st) {
+                let t = self.inf.resolve(&mut self.s.tcx, st, st);
+                hit = self.s.select(t, tr, &[], &self.env, self.copy) == Some(super::traits::Sel::Builtin);
+            }
+            if hit {
+                out.push((tr, i as u32, None));
+            }
+        }
+        out
+    }
+
+    /// Fresh type arguments `[Self, trait args, own]` for trait item
+    /// `(tr, idx)` with Self `t`, the trait arguments from `hint` (a bound)
+    /// or from the one impl that may match.
+    fn trait_item_args(&mut self, tr: u32, idx: u32, t: TyId, hint: Option<Vec<TyId>>) -> (FnId, Vec<TyId>) {
+        let decl = self.s.traits[tr as usize].items[idx as usize].decl;
+        let g = self.s.tcx.func(decl).generics;
+        let tg = self.s.traits[tr as usize].generics as usize;
+        let args: Vec<TyId> = (0..g).map(|_| self.inf.new_var(VarKind::Gen)).collect();
+        self.unify(args[0], t);
+        match hint {
+            Some(h) => {
+                for (j, &x) in h.iter().enumerate() {
+                    self.unify(args[1 + j], x);
+                }
+            }
+            None if tg > 0 => {
+                let hits: Vec<usize> = (0..self.s.impls.len()).filter(|&i| self.s.impls[i].tr == tr && self.may_match(self.s.impls[i].self_ty, t)).collect();
+                if let [i] = hits[..] {
+                    let n = self.s.impls[i].generics;
+                    let iv: Vec<TyId> = (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect();
+                    let st = self.s.impls[i].self_ty;
+                    let st = self.s.tcx.subst(st, &iv);
+                    self.unify(st, t);
+                    let ta = self.s.impls[i].trait_args.clone();
+                    for (j, &x) in ta.iter().enumerate() {
+                        let x = self.s.tcx.subst(x, &iv);
+                        self.unify(args[1 + j], x);
+                    }
+                }
+            }
+            None => {}
+        }
+        (decl, args)
+    }
+
+    /// `Ty::item` / `T::item` / `Self::item`: a trait item of a type.
+    fn type_relative(&mut self, e: ExprId, path: ast::PathId) -> Option<TyId> {
+        let pa = self.ast[path];
+        if pa.qself.is_some() || pa.global {
+            return None;
+        }
+        let segs: Vec<ast::PathSeg> = self.ast.list(pa.segs).to_vec();
+        let [s0, s1] = segs[..] else { return None };
+        let ty = if s0.name == sym::SELF_UPPER {
+            self.self_ty?
+        } else {
+            match self.s.lookup(self.scope, s0.name, Ns::Type)? {
+                Def::Prim(t) | Def::TyAlias(t) => t,
+                Def::Adt(a) => {
+                    let n = self.s.adtinfo[a.0 as usize].params as usize;
+                    let args = match s0.args {
+                        Some(ga) => self.angle_types(ga, n, s0.sp)?,
+                        None => (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect(),
+                    };
+                    self.mk(TyKind::Adt(a, args))
+                }
+                _ => return None,
+            }
+        };
+        let cands = self.trait_cands(ty, s1.name);
+        let (tr, idx, hint) = match cands.len() {
+            0 => return None,
+            1 => cands.into_iter().next()?,
+            _ => {
+                let m = cat(&["multiple applicable items in scope: `", self.s.name(s1.name), "`"]);
+                self.err(s1.sp, "E0034", m);
+                return Some(self.err_ty());
+            }
+        };
+        let (decl, args) = self.trait_item_args(tr, idx, ty, hint);
+        let tg = self.s.traits[tr as usize].generics;
+        if let Some(ga) = s1.args {
+            let own = self.s.tcx.func(decl).generics - 1 - tg;
+            if let Some(ts) = self.angle_types(ga, own as usize, s1.sp) {
+                for (j, t) in ts.into_iter().enumerate() {
+                    self.unify(args[(1 + tg) as usize + j], t);
+                }
+            }
+        }
+        self.push_obligations(self.ast[e].sp, decl, &args);
+        self.t.res[e.index()] = Res::Fn(decl);
+        Some(self.mk(TyKind::FnDef(decl, args)))
     }
 }
 
