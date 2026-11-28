@@ -84,6 +84,10 @@ pub fn project(tcx: &Tcx, pt: PlaceTy, p: Proj) -> Option<PlaceTy> {
         (Proj::Index(_) | Proj::ConstIndex { .. }, TyKind::Array(x, _) | TyKind::Slice(x)) => {
             Some(PlaceTy { r: r.at(*x, r.off), variant: None })
         }
+        // `[T; to - from]` or `[T]`: borrowck keeps the base's type, which
+        // has the same element, so the same regions, Copy-ness and drop
+        // (an array's length matters to none of them).
+        (Proj::Subslice { .. }, TyKind::Array(..) | TyKind::Slice(_)) => Some(PlaceTy { r, variant: None }),
         (Proj::Downcast(v), TyKind::Adt(..)) => Some(PlaceTy { r, variant: Some(v) }),
         (Proj::Field(n), TyKind::Tuple(ts)) => {
             let ts = ts.as_slice();
@@ -228,6 +232,19 @@ pub fn conflicts(borrow: &Place, access: &Place, depth: Depth) -> bool {
                     return false;
                 }
             }
+            (Proj::Index(_), Proj::Subslice { .. }) | (Proj::Subslice { .. }, Proj::Index(_)) => {}
+            (c @ Proj::ConstIndex { .. }, r @ Proj::Subslice { .. }) | (r @ Proj::Subslice { .. }, c @ Proj::ConstIndex { .. }) => {
+                if outside_subslice(c, r) {
+                    return false;
+                }
+            }
+            (Proj::Subslice { from: f1, to: t1, from_end: false }, Proj::Subslice { from: f2, to: t2, from_end: false }) => {
+                if f1.max(f2) >= t1.min(t2) {
+                    return false;
+                }
+            }
+            // Of a slice: the ranges depend on its length.
+            (Proj::Subslice { .. }, Proj::Subslice { .. }) => {}
             (Proj::Field(x), Proj::Field(y)) | (Proj::Downcast(x), Proj::Downcast(y)) => {
                 if x != y {
                     return false;
@@ -274,6 +291,25 @@ fn const_index_disjoint(x: Proj, y: Proj) -> bool {
     begin < min_length.saturating_sub(end)
 }
 
+/// Whether constant index `c` names an element outside subslice `r`
+/// (rustc's `place_projection_conflict`). On an array both count from the
+/// start: `r` is `from..to`. On a slice `r` is `from..len - to`: an index
+/// from the start is outside it when below `from`, one from the end
+/// (element `len - offset`) when `offset <= to`. An index from the end
+/// against an array's subslice, which MIR never builds (array patterns
+/// index from the start), is taken to overlap.
+fn outside_subslice(c: Proj, r: Proj) -> bool {
+    let (Proj::ConstIndex { offset, from_end: ce, .. }, Proj::Subslice { from, to, from_end: re }) = (c, r) else {
+        return false;
+    };
+    match (ce, re) {
+        (false, false) => !(from..to).contains(&offset),
+        (false, true) => offset < from,
+        (true, true) => offset <= to,
+        (true, false) => false,
+    }
+}
+
 /// Assigning `assigned` overwrites what a loan of `borrow` borrowed: the
 /// loan can be forgotten (rustc's `kill_borrows_on_place`, with indexes
 /// assumed distinct).
@@ -288,7 +324,7 @@ pub fn overwrites(borrow: &Place, assigned: &Place) -> bool {
         match (x, y) {
             (Proj::Deref, Proj::Deref) => {}
             (Proj::Field(a), Proj::Field(b)) | (Proj::Downcast(a), Proj::Downcast(b)) if a == b => {}
-            (x @ Proj::ConstIndex { .. }, y @ Proj::ConstIndex { .. }) if x == y => {}
+            (x @ (Proj::ConstIndex { .. } | Proj::Subslice { .. }), y) if x == y => {}
             _ => return false,
         }
     }
