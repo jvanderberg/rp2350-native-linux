@@ -1969,6 +1969,124 @@ fn main() -> () {
     case_p(&src.replace("USE", "_4 = use_s(move _1[0 of 3], move _1[1 to 3]) -> bb2; // ERR E0382"));
 }
 
+// ---- a loan back at its own borrow, around a loop ----
+//
+// With no StorageLive before it, a borrow can be the first point of its
+// block. Reaching it again around the loop, the previous iteration's loan
+// is in scope only if something still live holds it: the region a loan
+// is created with doesn't keep the old one alive there by itself.
+
+#[test]
+fn loop_cursor_reborrow_no_markers() {
+    // let mut cur = &mut a; for .. { poke(cur); if c { cur = &mut b; } }
+    // (tests/borrowck/ok_mut_ref_reassigned_in_loop.rs, the temps' storage
+    // markers removed)
+    case_p(
+        "
+fn cond() -> bool;
+fn poke(&mut [i32; 4]);
+fn main() -> () {
+    user mut _1: [i32; 4];
+    user mut _2: [i32; 4];
+    user mut _3: &mut [i32; 4];
+    temp _4: bool;
+    temp _5: ();
+    temp _6: &mut [i32; 4];
+    temp _7: &mut [i32; 4];
+    temp _8: &mut [i32; 4];
+    temp _9: bool;
+    bb0: {
+        StorageLive(_1);
+        _1 = [const 1; 4];
+        StorageLive(_2);
+        _2 = [const 5; 4];
+        StorageLive(_3);
+        _3 = &mut _1;
+        goto -> bb1;
+    }
+    bb1: {
+        _4 = cond() -> bb2;
+    }
+    bb2: {
+        switchInt(move _4) -> [0: bb6, otherwise: bb3];
+    }
+    bb3: {
+        _6 = &mut (*_3);
+        _5 = poke(move _6) -> bb4;
+    }
+    bb4: {
+        _9 = cond() -> bb5;
+    }
+    bb5: {
+        switchInt(move _9) -> [0: bb1, otherwise: bb7];
+    }
+    bb6: {
+        _0 = const ();
+        StorageDead(_3);
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+    bb7: {
+        _7 = &mut _2;
+        _8 = &mut (*_7);
+        _3 = move _8;
+        goto -> bb1;
+    }
+}",
+    );
+}
+
+const LOOP_BORROW: &str = "
+fn cond() -> bool;
+fn main() -> () {
+    user mut _1: i32;
+    user mut _2: &mut i32;
+    temp _3: &mut i32;
+    temp _4: bool;
+    temp _5: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 0;
+        StorageLive(_2);
+        _3 = &mut _1;
+        _2 = move _3;
+        goto -> bb1;
+    }
+    bb1: {
+        BODY
+    }
+    bb2: {
+        REST
+        _4 = cond() -> bb3;
+    }
+    bb3: {
+        switchInt(move _4) -> [0: bb4, otherwise: bb1];
+    }
+    bb4: {
+        _5 = use_i32(copy (*_2)) -> bb5;
+    }
+    bb5: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}";
+
+#[test]
+fn loop_borrow_first_in_block() {
+    // loop { r = &mut x; *r += 1; }: the borrow is the block's first point
+    case_p(&LOOP_BORROW.replace("BODY", "_2 = &mut _1;\n        (*_2) = const 1;\n        goto -> bb2;").replace("REST", ""));
+    // loop { let t = &mut x; use(*r); r = t; }: r, still to be used, holds
+    // the previous iteration's loan at the borrow: a real E0499.
+    case_p(
+        &LOOP_BORROW
+            .replace("BODY", "_3 = &mut _1;                     // ERR E0499\n        _5 = use_i32(copy (*_2)) -> bb2;")
+            .replace("REST", "_2 = move _3;"),
+    );
+}
+
 // ---- ADTs with lifetime parameters (M3) ----
 
 const LT: &str = "
@@ -3038,19 +3156,82 @@ fn walk_liveness_matches_dataflow() {
     assert!(bodies > 100, "{bodies}");
 }
 
-/// The IR and borrowck diagnostics of the bodies of BC_FILE that get any:
+/// The IR and borrowck diagnostics of the bodies of BC_FILE that get any
+/// (BC_ALL=1: of every body); BC_STRIP=17,18 first removes those locals'
+/// StorageLive/StorageDead (BC_STRIP=temps: every temp's):
 /// BC_FILE=x.rs cargo test --release --lib borrowck::tests::dump_ir -- --ignored --nocapture
 #[test]
 #[ignore]
 fn dump_ir() {
     let f = std::env::var("BC_FILE").unwrap();
-    let k = analyze_file(&f).unwrap();
+    let mut k = analyze_file(&f).unwrap();
+    if let Ok(strip) = std::env::var("BC_STRIP") {
+        let ls: Vec<u32> = strip.split(',').filter_map(|x| x.parse().ok()).collect();
+        for b in &mut k.bodies {
+            let temp: Vec<bool> = b.locals.iter().map(|d| d.kind == crate::ir::LocalKind::Temp).collect();
+            for blk in &mut b.blocks {
+                blk.stmts.retain(|st| match st.kind {
+                    crate::ir::StmtKind::StorageLive(l) | crate::ir::StmtKind::StorageDead(l) => {
+                        !(ls.contains(&l.0) || (strip == "temps" && temp[l.0 as usize]))
+                    }
+                    _ => true,
+                });
+            }
+        }
+    }
     for b in &k.bodies {
-        if !check_body(&k.tcx, b).is_empty() {
+        if std::env::var_os("BC_ALL").is_some() || !check_body(&k.tcx, b).is_empty() {
             std::println!("{}", crate::ir::print::print_body(&k.tcx, &k.sy, b));
             for d in check_body(&k.tcx, b) {
                 std::println!("{:?} {:?} {}", d.code, d.span, d.msg);
             }
         }
     }
+}
+
+/// Storage markers of temporaries that are never borrowed (other than
+/// through a Deref, a reborrow of what they point to) don't change what
+/// borrowck reports, so sema may leave them out: over every body of the
+/// real corpus, the errors are the same with and without them.
+#[test]
+fn unborrowed_temp_markers_dont_matter() {
+    use crate::ir::{LocalKind, Rvalue, StmtKind};
+    let mut bodies = 0;
+    let mut stripped = 0;
+    for dir in ["tests/borrowck", "tests/run-pass"] {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        names.sort();
+        for f in names {
+            if f.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let Some(mut k) = analyze_file(f.to_str().unwrap()) else {
+                continue;
+            };
+            for b in &mut k.bodies {
+                bodies += 1;
+                let want: Vec<_> = check_body(&k.tcx, b).iter().map(|d| (d.code, d.span.lo)).collect();
+                let mut borrowed = alloc::vec![false; b.locals.len()];
+                for blk in &b.blocks {
+                    for st in &blk.stmts {
+                        if let StmtKind::Assign(_, Rvalue::Ref(_, q) | Rvalue::Subslice(_, q, _, _)) = &st.kind {
+                            if !q.proj.contains(&crate::ir::Proj::Deref) {
+                                borrowed[q.local.0 as usize] = true;
+                            }
+                        }
+                    }
+                }
+                let drop = |l: crate::ir::Local| b.locals[l.0 as usize].kind == LocalKind::Temp && !borrowed[l.0 as usize];
+                let mut c = b.clone();
+                for blk in &mut c.blocks {
+                    let n = blk.stmts.len();
+                    blk.stmts.retain(|st| !matches!(st.kind, StmtKind::StorageLive(l) | StmtKind::StorageDead(l) if drop(l)));
+                    stripped += n - blk.stmts.len();
+                }
+                let got: Vec<_> = check_body(&k.tcx, &c).iter().map(|d| (d.code, d.span.lo)).collect();
+                assert_eq!(got, want, "{}: {}", f.display(), k.tcx.func(b.func).symbol);
+            }
+        }
+    }
+    assert!(bodies > 100 && stripped > 1000, "{bodies} bodies, {stripped} markers");
 }
