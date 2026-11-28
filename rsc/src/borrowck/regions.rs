@@ -21,7 +21,7 @@ use super::bitset::{words, BitMatrix, BitSet};
 use super::dataflow::{self, Cfg};
 use super::liveness::Liveness;
 use super::places::{self, relate, Rty, Src, Variance, NONE, STATIC};
-use super::{Config, Cx, Report, SigRegions, UNCHECKED_SIG, UNCHECKED_TYPE};
+use super::{Config, Cx, Report, UNCHECKED_SIG, UNCHECKED_TYPE};
 use crate::ir::{AggKind, Body, BorrowKind, Callee, Local, Operand, Place, Proj, Rvalue, StmtKind, TermKind};
 use crate::ty::{Tcx, TyKind};
 
@@ -30,12 +30,12 @@ fn slots_of(tcx: &Tcx, sig_tys: &[crate::ty::TyId]) -> u32 {
 }
 
 /// Give every local's references their regions.
-pub fn renumber<'a>(tcx: &'a Tcx, body: &'a Body, sigs: &'a [Option<SigRegions>], rep: &mut Report) -> Cx<'a> {
+pub fn renumber<'a>(tcx: &'a Tcx, body: &'a Body, use_sigs: bool, rep: &mut Report) -> Cx<'a> {
     let mut cx = Cx {
         tcx,
         body,
         cfg: Cfg::new(body),
-        sigs,
+        use_sigs,
         local_rty: Vec::with_capacity(body.locals.len()),
         pool: Vec::new(),
         univ: 1,
@@ -96,7 +96,6 @@ pub fn renumber<'a>(tcx: &'a Tcx, body: &'a Body, sigs: &'a [Option<SigRegions>]
             }
             cx.univ += n;
         }
-        cx.ret_univ.push(STATIC);
         if any {
             rep.unchecked(UNCHECKED_SIG, body.span, "unchecked: signature lifetimes unknown; relations between them not checked");
         }
@@ -133,6 +132,50 @@ struct Gen<'x, 'a> {
     cx: &'x mut Cx<'a>,
     rep: &'x mut Report,
     out: Constraints,
+    /// Temporaries rustc would promote to a `'static` constant.
+    promoted: BitSet,
+}
+
+fn is_const(o: &Operand) -> bool {
+    matches!(o, Operand::Const(_))
+}
+
+/// Temporaries assigned once, from constants only (`&5`, `&[1, 2]`,
+/// `&(1 + 2)`): rustc promotes a shared borrow of one to a `'static`
+/// constant, so such a loan never conflicts and never dies. A permissive
+/// stand-in for promotion, in case sema leaves it to borrowck.
+fn promotable(cx: &Cx) -> BitSet {
+    let body = cx.body;
+    let n = body.locals.len();
+    let mut once = BitSet::new(n);
+    let mut bad = BitSet::new(n);
+    for b in &body.blocks {
+        for st in &b.stmts {
+            if let StmtKind::Assign(p, rv) = &st.kind {
+                let l = p.local.0 as usize;
+                let consts = match rv {
+                    Rvalue::Use(o) | Rvalue::Repeat(o, _) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) => is_const(o),
+                    Rvalue::BinOp(_, a, c) | Rvalue::CheckedBinOp(_, a, c) => is_const(a) && is_const(c),
+                    Rvalue::Aggregate(_, os) => os.iter().all(is_const),
+                    _ => false,
+                };
+                if !p.proj.is_empty() || !consts || once.contains(l) {
+                    bad.insert(l);
+                }
+                once.insert(l);
+            }
+        }
+        if let TermKind::Call { dest, .. } = &b.term.kind {
+            bad.insert(dest.local.0 as usize);
+        }
+    }
+    for (i, d) in body.locals.iter().enumerate() {
+        if d.kind != crate::ir::LocalKind::Temp || !cx.tcx.is_copy(d.ty) {
+            bad.insert(i);
+        }
+    }
+    once.subtract(&bad);
+    once
 }
 
 impl Gen<'_, '_> {
@@ -201,6 +244,9 @@ impl Gen<'_, '_> {
             }
         }
         if qt.is_none() && q.proj.contains(&Proj::Deref) {
+            ignored = true;
+        }
+        if k == BorrowKind::Shared && q.proj.is_empty() && self.promoted.contains(q.local.0 as usize) {
             ignored = true;
         }
         let dest_local = if dest.proj.is_empty() { Some(dest.local) } else { None };
@@ -291,7 +337,8 @@ impl Gen<'_, '_> {
 
 /// Collect the outlives constraints and the loans of a body.
 pub fn constraints(cx: &mut Cx, rep: &mut Report) -> Constraints {
-    let mut g = Gen { cx, rep, out: Constraints { cons: Vec::new(), loans: Vec::new() } };
+    let promoted = promotable(cx);
+    let mut g = Gen { cx, rep, out: Constraints { cons: Vec::new(), loans: Vec::new() }, promoted };
     let body = g.cx.body;
     for (bb, b) in body.blocks.iter().enumerate() {
         for (idx, s) in b.stmts.iter().enumerate() {
