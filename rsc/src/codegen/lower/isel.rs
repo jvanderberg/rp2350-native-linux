@@ -1221,6 +1221,30 @@ impl<'a, 't> Sel<'a, 't> {
         } else {
             (1, Mem::B)
         };
+        if step == 4 && size >= 12 {
+            // ldm/stm of up to four words at a time, through two address
+            // registers that move along. The words' registers serve only
+            // the copy and are never spilled: each ldm and its stm agree
+            // on them, so the encoder can list them in its order.
+            let sa = self.v();
+            self.push(I::Lea { rd: sa, base: s.0, off: s.1 });
+            let da = self.v();
+            self.push(I::Lea { rd: da, base: d.0, off: d.1 });
+            let f = &mut self.f;
+            let rs = [f.v(), f.v(), f.v(), f.v()];
+            f.tiny.resize(f.nv as usize, false);
+            f.tiny[f.nv as usize - 4..].fill(true);
+            let mut left = size / 4;
+            while left > 0 {
+                let n = left.min(4);
+                left -= n;
+                // the last single word needs no move: ldr/str [rn]
+                let wb = left > 0 || n > 1;
+                self.push(I::Ldstm { load: true, rn: sa, rs, n: n as u8, wb });
+                self.push(I::Ldstm { load: false, rn: da, rs, n: n as u8, wb });
+            }
+            return;
+        }
         let (db, doff) = self.reach(d.0, d.1, size);
         let (sb, soff) = self.reach(s.0, s.1, size);
         let mut k = 0;

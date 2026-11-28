@@ -109,6 +109,12 @@ pub enum I {
     /// off: what enc::off_ok accepts when the base is a register
     Ld { m: Mem, rt: V, base: Base, off: i32 },
     St { m: Mem, rt: V, base: Base, off: i32 },
+    /// ldm (`load`) or stm: n words (1..=4) at rn to or from rs[..n],
+    /// in the order of their physical registers, as ldm/stm list them;
+    /// `wb`: rn moves past them (and is defined too). Only for a copy,
+    /// whose ldm and stm use the same registers (spill code would break
+    /// that: they are `tiny`).
+    Ldstm { load: bool, rn: V, rs: [V; 4], n: u8, wb: bool },
     /// rd = cond ? 1 : 0 (it, mov, mov)
     SetCond { rd: V, c: Cond },
     Copy { rd: V, rs: V },
@@ -192,6 +198,15 @@ macro_rules! walk {
             I::Copy { rd, rs } => {
                 $f(rs, false);
                 $f(rd, true);
+            }
+            I::Ldstm { load, rn, rs, n, wb } => {
+                $f(rn, false);
+                for k in 0..*n as usize {
+                    $f(&$($m)? rs[k], *load);
+                }
+                if *wb {
+                    $f(rn, true);
+                }
             }
             I::Call { to, uses, noret } => {
                 if let To::R(v) = to {
@@ -1407,6 +1422,13 @@ pub fn emit(cx: &mut Cx, f: &Func, reg: &[Option<Reg>], reserve_r12: bool) -> R<
                     }
                 }
             }
+            I::Ldstm { load, rn, rs, n, wb } => {
+                let mut list = 0u16;
+                for &v in &rs[..n as usize] {
+                    list |= r(v)?.bit();
+                }
+                a.ldstm(load, false, r(rn)?, list, wb)
+            }
             I::SetCond { rd, c } => {
                 let rd = r(rd)?;
                 a.it(c, &[false]);
@@ -1550,5 +1572,47 @@ mod tests {
         for i in &f.code {
             i.regs(&mut |v, _| assert!(reg[v.0 as usize].is_some()));
         }
+    }
+
+    /// A copy's ldm/stm words under pressure (more values live across it
+    /// than registers are left): they are never spilled, the others are,
+    /// and each ldm and its stm get the same registers.
+    #[test]
+    fn ldm_stm_under_pressure() {
+        let mut f = Func::new(FileId(0));
+        let (a, b) = (f.slot(16, 4), f.slot(16, 4));
+        let mut live = Vec::new();
+        for k in 0..12u32 {
+            let rd = f.v();
+            f.push(I::Dp { op: Dp::Add, s: false, rd, rn: V(0), b: B2::Imm(k) });
+            live.push(rd);
+        }
+        let (sa, da) = (f.v(), f.v());
+        f.push(I::Lea { rd: sa, base: Base::Slot(a), off: 0 });
+        f.push(I::Lea { rd: da, base: Base::Slot(b), off: 0 });
+        let mut rs = [V(0); 4];
+        for r in &mut rs {
+            *r = f.v();
+            f.tiny.resize(f.nv as usize, false);
+            f.tiny[r.0 as usize] = true;
+        }
+        f.push(I::Ldstm { load: true, rn: sa, rs, n: 4, wb: true });
+        f.push(I::Ldstm { load: false, rn: da, rs, n: 4, wb: true });
+        let mut acc = live[0];
+        for &v in &live[1..] {
+            let t = f.v();
+            f.push(I::Dp { op: Dp::Add, s: false, rd: t, rn: acc, b: B2::R(v) });
+            acc = t;
+        }
+        f.push(I::Copy { rd: V(0), rs: acc });
+        f.push(I::Ret { n: 1 });
+        let mut s = Scratch::default();
+        let reg = allocate(&mut f, false, &mut s).unwrap();
+        let set = |rs: &[V; 4]| rs.iter().fold(0u16, |m, v| m | reg[v.0 as usize].unwrap().bit());
+        let sets: Vec<u16> = f.code.iter().filter_map(|i| if let I::Ldstm { rs, .. } = i { Some(set(rs)) } else { None }).collect();
+        let (l, st) = (sets[0], sets[1]);
+        assert_eq!(l.count_ones(), 4);
+        assert_eq!(l, st);
+        assert!(f.code.iter().any(|i| matches!(i, I::St { .. })), "nothing spilled: no pressure");
     }
 }
