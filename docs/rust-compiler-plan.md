@@ -384,6 +384,22 @@ crate built this way. It is built once on the host by the same `rsc`
 | Board time, hello world | **target < 2 s** end to end, link included |
 | Board time, 1k / 10k lines | **targets < 5 s / < 60 s** |
 
+**Measured on the board (2026-11-28, phase 1 parser, `rsc --parse-only
+-Z time-passes`):**
+
+| Lines | Parse time | Peak |
+|---|---|---|
+| 278 | 127 ms | 840 KiB |
+| 1,059 | 369 ms | 1,096 KiB |
+| 2,118 | 593 ms | 1,608 KiB |
+
+That is about 4,700 lines/s at the margin plus about 70 ms of fixed cost,
+with the full AST of every body in memory. "Peak" is the ATRANS block and
+the shared text (572 KiB before parsing). The fixed cost is probably new
+heap being zeroed as the block grows ([performance.md](performance.md):
+about 20 ms per 256 KiB). The two-pass, per-body design keeps the AST of
+only one body in memory.
+
 Arenas are reset between bodies, and their chunks are reused or unmapped,
 so the block can shrink. An ATRANS block gives back its top only when at
 least 64 KiB and a quarter of it are free ([atrans.md](atrans.md)).

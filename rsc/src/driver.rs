@@ -37,11 +37,7 @@ const USAGE: &str = "usage: rsc [OPTIONS] INPUT.rs
   -h, --help
 ";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Edition {
-    E2021,
-    E2024,
-}
+pub use crate::syntax::Edition;
 
 pub const EMIT_LINK: u8 = 1;
 pub const EMIT_OBJ: u8 = 2;
@@ -452,11 +448,59 @@ pub fn run(sys: &mut dyn Sys, args: &[&str]) -> i32 {
         t.s("time: read ").u((t1 - t0) / 1000).s(" ms; peak memory ").u(sys.peak_kib() as u64).s(" KiB\n");
         sys.stderr(t.as_str());
     }
-    if wants_output || opts.parse_only {
+    if opts.parse_only {
+        return parse_only(sys, input, src, opts.edition, opts.time_passes);
+    }
+    if wants_output {
         err(sys, "compilation is not implemented yet (phase 1)");
         return EXIT_ERROR;
     }
     EXIT_OK
+}
+
+/// 1-based line and column (in bytes) of byte offset `at`.
+fn line_col(src: &[u8], at: u32) -> (u64, u64) {
+    let at = (at as usize).min(src.len());
+    let line = 1 + src[..at].iter().filter(|&&b| b == b'\n').count();
+    let start = src[..at].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    (line as u64, (at - start + 1) as u64)
+}
+
+/// `--parse-only`: parse the whole file (headers and every body) and
+/// report the diagnostics, rustc-style.
+fn parse_only(sys: &mut dyn Sys, input: &str, src: Vec<u8>, ed: Edition, time: bool) -> i32 {
+    use crate::diag::{FileId, Level};
+    use crate::syntax::{self, ast::Ast, intern::Interner};
+    let t0 = sys.now_us();
+    let mut ast = Ast::new();
+    let mut sy = Interner::new();
+    let mut diags = Vec::new();
+    let (pf, src) = syntax::parse_file(src, FileId(0), ed, &mut ast, &mut sy, &mut diags);
+    let t1 = sys.now_us();
+    syntax::sort_diags(&mut diags);
+    let mut errors = 0u64;
+    for d in &diags {
+        let (l, c) = line_col(&src, d.span.lo);
+        let mut o = Out::new();
+        o.s(input).s(":").u(l).s(":").u(c).s(": ");
+        o.s(match d.level {
+            Level::Error => "error",
+            Level::Warning => "warning",
+            Level::Note => "note",
+        });
+        o.s(": ").s(&d.msg).s("\n");
+        sys.stderr(o.as_str());
+        errors += (d.level == Level::Error) as u64;
+    }
+    let mut o = Out::new();
+    o.s("parsed: ").u(ast.list(pf.items).len() as u64).s(" items, ").u(errors).s(" errors\n");
+    sys.stdout(&o.0);
+    if time {
+        let mut t = Out::new();
+        t.s("time: parse ").u((t1 - t0) / 1000).s(" ms; peak memory ").u(sys.peak_kib() as u64).s(" KiB\n");
+        sys.stderr(t.as_str());
+    }
+    if errors > 0 { EXIT_ERROR } else { EXIT_OK }
 }
 
 #[cfg(test)]

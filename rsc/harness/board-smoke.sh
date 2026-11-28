@@ -35,6 +35,12 @@ mkdir -p "$P/runtime" "$P/cases"
 "$R/build.sh" --board >/dev/null
 cp "$R/target/thumbv7m-none-eabi/release/rsc" "$P/rsc"
 cp "$R/tests/run-pass/hello_board.rs" "$P/sample.rs"
+# the parser on the board: the largest source we have, and nesting at the
+# depth limit (the board's 128 KiB stack is the real limit; qemu's is large)
+cp "$R/src/syntax/parse.rs" "$P/big.rs"
+python3 -c 'n=252; print("fn main() { let x = " + "(" * n + "1" + ")" * n + "; }")' > "$P/deep_parens.rs"
+python3 -c 'n=126; print("fn main() " + "{ " * n + "1" + " }" * n)' > "$P/deep_blocks.rs"
+python3 -c 'n=300; print("fn main() { let x = " + "(" * n + "1" + ")" * n + "; }")' > "$P/too_deep.rs"
 (cd "$R" && RSC_LINK_OBJ="$P/link.o" cargo test -q --lib codegen::tests::object_matches_gas_and_reads_back >/dev/null)
 cp "$REPO/spikes/rsc-backend/c_helper.c" "$P/"
 cp "$R"/runtime/*.c "$R"/runtime/*.h "$R/runtime/build.sh" "$P/runtime/"
@@ -87,6 +93,10 @@ check missing-file 1 "no such file or directory" $E ./rsc nope.rs
 check usage 2 "unknown option" $E ./rsc --bogus
 check spawn 0 "status 7" $E ./rsc -Z spawn -- /bin/sh -c 'test "$RSC_SPAWN_TEST" = 1 && exit 7'
 check spawn-signal 0 "status 137" $E ./rsc -Z spawn -- /bin/sh -c 'kill -9 $$'
+check parse-big 0 "0 errors" $E ./rsc --parse-only big.rs
+check parse-deep-parens 0 "0 errors" $E ./rsc --parse-only deep_parens.rs
+check parse-deep-blocks 0 "0 errors" $E ./rsc --parse-only deep_blocks.rs
+check parse-too-deep 1 "1 errors" $E ./rsc --parse-only too_deep.rs
 
 echo "== the backend's object, linked by the board's cc"
 if cc -c c_helper.c -o c_helper.o && cc -o prog link.o c_helper.o; then
