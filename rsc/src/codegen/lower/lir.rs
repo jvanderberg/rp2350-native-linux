@@ -8,13 +8,20 @@
 //! Frame memory is named by [`Base`]: a slot, an incoming or outgoing
 //! stack argument word, resolved once the frame is laid out.
 //!
-//! [`allocate`] is linear scan over live intervals with holes (Wimmer and
-//! Mössenböck, without interval splitting): block liveness by backward
-//! dataflow, then the ranges of each register; r0-r3 and r12 go to
-//! intervals that no call clobbers, r4-r11 to the rest. When the
-//! registers run out, the cheapest intervals (uses weighted by loop
-//! depth, per position held) are spilled: each use loads into a new short-lived register
-//! and each definition stores one, and the allocation runs again.
+//! [`allocate`] first tidies the branches (jump threading, fall-through
+//! branches and dead labels out) and folds copies between registers
+//! that are each defined once. Then it is linear scan over live
+//! intervals with holes (Wimmer and Mössenböck, without interval
+//! splitting): block liveness by backward dataflow over the registers
+//! live across a block boundary, then each register's ranges, sorted, in
+//! one array; r0-r3 and r12 go to intervals that no call clobbers,
+//! r4-r11 to the rest. The scan keeps each register's occupants (the
+//! active one, the inactive ones) with a heap of their next changes. When
+//! the registers run out, the cheapest intervals (uses weighted by loop
+//! depth, per position held) are spilled: each use loads into a new
+//! short-lived register and each definition stores one, and the
+//! allocation runs again. Its working memory ([`Scratch`]) is reused
+//! from body to body.
 //!
 //! [`emit`] lays out the frame (the callee-saved registers used, lr
 //! when there is a call, spill and memory slots, outgoing arguments: a
@@ -22,8 +29,10 @@
 //! Instructions that leave the flags alone are encoded so whenever the
 //! flags are live across them.
 
+use alloc::collections::BinaryHeap;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 
 use super::{err, Cx, R};
 use crate::codegen::thumb::asm::{Asm, Code, Label};
@@ -110,7 +119,7 @@ pub enum I {
     Bc(Cond, Lab),
     Cbz { nz: bool, rn: V, l: Lab },
     /// tbb/tbh on rn, already bounds-checked
-    Table { rn: V, ls: Vec<Lab> },
+    Table { rn: V, ls: alloc::boxed::Box<[Lab]> },
     /// the epilogue; uses r0..n
     Ret { n: u8 },
     Udf,
@@ -120,104 +129,110 @@ pub enum I {
 
 const CLOBBERS: [u32; 6] = [0, 1, 2, 3, 12, 14];
 
-impl I {
-    /// Visit the registers: (reg, is a definition). Uses come first.
-    pub fn visit(&mut self, f: &mut dyn FnMut(&mut V, bool)) {
-        fn b2(b: &mut B2, f: &mut dyn FnMut(&mut V, bool)) {
-            if let B2::R(v) | B2::Sh(v, _) = b {
-                f(v, false)
-            }
-        }
-        fn base(b: &mut Base, f: &mut dyn FnMut(&mut V, bool)) {
-            if let Base::R(v) = b {
-                f(v, false)
-            }
-        }
-        match self {
+/// The registers of an instruction, (reg, is a definition), uses first:
+/// one table for both walks, by `&mut` ([`I::visit`]) and by `&`
+/// ([`I::regs`]).
+macro_rules! walk {
+    ($ins:expr, $f:ident $(, $m:tt)?) => {
+        match $ins {
             I::Dp { rd, rn, b, .. } => {
-                f(rn, false);
-                b2(b, f);
-                f(rd, true);
+                $f(rn, false);
+                if let B2::R(v) | B2::Sh(v, _) = b {
+                    $f(v, false);
+                }
+                $f(rd, true);
             }
             I::Mvn { rd, rm } | I::Shift { rd, rm, .. } | I::Ext { rd, rm, .. } => {
-                f(rm, false);
-                f(rd, true);
+                $f(rm, false);
+                $f(rd, true);
             }
             I::Test { rn, b, .. } => {
-                f(rn, false);
-                b2(b, f);
+                $f(rn, false);
+                if let B2::R(v) | B2::Sh(v, _) = b {
+                    $f(v, false);
+                }
             }
             I::ShiftReg { rd, rn, rm, .. } | I::Mul { rd, rn, rm } | I::Div { rd, rn, rm, .. } => {
-                f(rn, false);
-                f(rm, false);
-                f(rd, true);
+                $f(rn, false);
+                $f(rm, false);
+                $f(rd, true);
             }
-            I::Imm { rd, .. } | I::Addr { rd, .. } | I::SetCond { rd, .. } => f(rd, true),
+            I::Imm { rd, .. } | I::Addr { rd, .. } | I::SetCond { rd, .. } => $f(rd, true),
             I::Lea { rd, base: b, .. } => {
-                base(b, f);
-                f(rd, true);
+                if let Base::R(v) = b {
+                    $f(v, false);
+                }
+                $f(rd, true);
             }
             I::Mla { rd, rn, rm, ra } | I::Mls { rd, rn, rm, ra } => {
-                f(rn, false);
-                f(rm, false);
-                f(ra, false);
-                f(rd, true);
+                $f(rn, false);
+                $f(rm, false);
+                $f(ra, false);
+                $f(rd, true);
             }
             I::Mull { lo, hi, rn, rm, .. } => {
-                f(rn, false);
-                f(rm, false);
-                f(lo, true);
-                f(hi, true);
+                $f(rn, false);
+                $f(rm, false);
+                $f(lo, true);
+                $f(hi, true);
             }
             I::Ld { rt, base: b, .. } => {
-                base(b, f);
-                f(rt, true);
+                if let Base::R(v) = b {
+                    $f(v, false);
+                }
+                $f(rt, true);
             }
             I::St { rt, base: b, .. } => {
-                f(rt, false);
-                base(b, f);
+                $f(rt, false);
+                if let Base::R(v) = b {
+                    $f(v, false);
+                }
             }
             I::Copy { rd, rs } => {
-                f(rs, false);
-                f(rd, true);
+                $f(rs, false);
+                $f(rd, true);
             }
             I::Call { to, uses, noret } => {
                 if let To::R(v) = to {
-                    f(v, false);
+                    $f(v, false);
                 }
                 for k in 0..4 {
                     if *uses & (1 << k) != 0 {
-                        f(&mut V(k), false);
+                        $f(&$($m)? V(k), false);
                     }
                 }
                 if !*noret {
                     for r in CLOBBERS {
-                        f(&mut V(r), true);
+                        $f(&$($m)? V(r), true);
                     }
                 }
             }
-            I::Cbz { rn, .. } | I::Table { rn, .. } => f(rn, false),
+            I::Cbz { rn, .. } | I::Table { rn, .. } => $f(rn, false),
             I::Ret { n } => {
                 for k in 0..*n as u32 {
-                    f(&mut V(k), false);
+                    $f(&$($m)? V(k), false);
                 }
             }
             I::Cmp64Eq { a0, a1, b0, b1 } => {
-                f(a0, false);
-                f(b0, false);
-                f(a1, false);
-                f(b1, false);
+                $f(a0, false);
+                $f(b0, false);
+                $f(a1, false);
+                $f(b1, false);
             }
             I::Bind(_) | I::B(_) | I::Bc(..) | I::Udf => {}
         }
+    };
+}
+
+impl I {
+    /// Visit the registers: (reg, is a definition). Uses come first.
+    pub fn visit<F: FnMut(&mut V, bool)>(&mut self, f: &mut F) {
+        walk!(self, f, mut)
     }
 
-    fn regs(&self, f: &mut dyn FnMut(V, bool)) {
-        // a copy to visit (no allocation but for a table's)
-        if let I::Table { rn, .. } = self {
-            return f(*rn, false);
-        }
-        self.clone().visit(&mut |v, d| f(*v, d));
+    fn regs<F: FnMut(V, bool)>(&self, f: &mut F) {
+        let mut g = |v: &V, d: bool| f(*v, d);
+        walk!(self, g)
     }
 
     fn reads_flags(&self) -> bool {
@@ -246,6 +261,14 @@ impl I {
         match self {
             I::B(l) | I::Bc(_, l) | I::Cbz { l, .. } => f(*l),
             I::Table { ls, .. } => ls.iter().for_each(|&l| f(l)),
+            _ => {}
+        }
+    }
+
+    fn targets_mut(&mut self, f: &mut dyn FnMut(&mut Lab)) {
+        match self {
+            I::B(l) | I::Bc(_, l) | I::Cbz { l, .. } => f(l),
+            I::Table { ls, .. } => ls.iter_mut().for_each(f),
             _ => {}
         }
     }
@@ -290,144 +313,299 @@ impl Func {
 // ----------------------------------------------------------------------
 // liveness
 
-/// Basic blocks as instruction ranges [from, to), and their successors.
-struct Cfg {
-    blocks: Vec<(usize, usize)>,
-    succ: Vec<Vec<usize>>,
+const NONE: u32 = u32::MAX;
+
+/// The working memory of liveness and allocation. The lowering keeps one
+/// across functions and allocation rounds, so each function reuses the
+/// vectors of those before it.
+#[derive(Default)]
+pub struct Scratch {
+    /// basic blocks as instruction ranges [from, to)
+    blocks: Vec<(u32, u32)>,
+    /// each block's successors: succ[succ_at[b]..succ_at[b + 1]]
+    succ: Vec<u32>,
+    succ_at: Vec<u32>,
+    /// each instruction's registers, uses first: ops[ops_at[i]..ops_at[i + 1]],
+    /// as v << 1 | (1 for a definition)
+    ops: Vec<u32>,
+    ops_at: Vec<u32>,
+    /// the block each label starts; the instruction that binds it
+    lab_block: Vec<u32>,
+    lab_at: Vec<u32>,
+    /// registers live across a block boundary ("global"), numbered
+    /// densely: gidx[v], and back: gv[g]
+    gidx: Vec<u32>,
+    gv: Vec<u32>,
+    /// the block a register was first seen in, and last defined in
+    seen: Vec<u32>,
+    defd: Vec<u32>,
+    /// per block, one bit per global register: defined in it (kill),
+    /// live into it (gen to begin with, then the dataflow's)
+    kill: Vec<u64>,
+    live_in: Vec<u64>,
+    /// ranges while they are built (backward): (from, to, the next range
+    /// of the same register, higher up), from each register's head
+    raw: Vec<(u32, u32, u32)>,
+    head: Vec<u32>,
+    /// each register's ranges, inclusive and ascending: seg[at[v]..at[v + 1]]
+    seg: Vec<(u32, u32)>,
+    at: Vec<u32>,
+    /// loop depth of each instruction
+    dep: Vec<u32>,
+    dd: Vec<i32>,
+    weight: Vec<u64>,
+    partner: Vec<Option<V>>,
+    /// the intervals to allocate, as start << 32 | register, sorted
+    order: Vec<u64>,
+    /// each register's inactive occupants
+    inact: [Vec<usize>; 16],
+    heap: BinaryHeap<Reverse<(u32, u32)>>,
+    /// for an active interval, the end of the range it is in; for an
+    /// inactive one, where its next range starts
+    nx: Vec<u32>,
+    spilled: Vec<usize>,
 }
 
-fn cfg(code: &[I], nlab: u32) -> Cfg {
-    let mut blocks = Vec::new();
+/// Bytes a Vec holds.
+fn cap<T>(v: &Vec<T>) -> usize {
+    v.capacity() * core::mem::size_of::<T>()
+}
+
+impl Scratch {
+    /// The bytes held by the buffers that grow with a function.
+    fn bytes(&self) -> usize {
+        cap(&self.blocks)
+            + cap(&self.succ)
+            + cap(&self.succ_at)
+            + cap(&self.ops)
+            + cap(&self.ops_at)
+            + cap(&self.lab_block)
+            + cap(&self.lab_at)
+            + cap(&self.gidx)
+            + cap(&self.gv)
+            + cap(&self.seen)
+            + cap(&self.defd)
+            + cap(&self.kill)
+            + cap(&self.live_in)
+            + cap(&self.raw)
+            + cap(&self.head)
+            + cap(&self.seg)
+            + cap(&self.at)
+            + cap(&self.dep)
+            + cap(&self.dd)
+            + cap(&self.weight)
+            + cap(&self.partner)
+            + cap(&self.order)
+            + cap(&self.nx)
+    }
+
+    /// Let go of the memory of an unusually large function, so that it
+    /// doesn't stay allocated for the rest of the crate.
+    pub fn trim(&mut self) {
+        if self.bytes() > BIG {
+            *self = Scratch::default();
+        }
+    }
+
+    /// In a large function, let go of what liveness needed once the
+    /// ranges are made: the scan doesn't need it, and it would add to the
+    /// scan's peak.
+    fn after_ranges(&mut self) {
+        if self.bytes() > BIG {
+            for v in [&mut self.blocks] {
+                *v = Vec::new();
+            }
+            for v in [&mut self.succ, &mut self.succ_at, &mut self.ops, &mut self.ops_at, &mut self.lab_block, &mut self.lab_at] {
+                *v = Vec::new();
+            }
+            for v in [&mut self.gidx, &mut self.gv, &mut self.seen, &mut self.defd, &mut self.head, &mut self.dep] {
+                *v = Vec::new();
+            }
+            self.kill = Vec::new();
+            self.live_in = Vec::new();
+            self.raw = Vec::new();
+            self.dd = Vec::new();
+        }
+    }
+}
+
+/// What a function's working memory may hold on to between functions.
+const BIG: usize = 64 * 1024;
+
+/// Each instruction's registers into `s.ops`, and on the way each
+/// register's uses weighted by loop depth (`s.weight`, from
+/// [`depths`]) and its copy partner (`s.partner`).
+fn operands(s: &mut Scratch, code: &[I], n: usize) {
+    s.ops.clear();
+    s.ops_at.clear();
+    s.weight.clear();
+    s.weight.resize(n, 0);
+    s.partner.clear();
+    s.partner.resize(n, None);
+    let (ops, weight, partner) = (&mut s.ops, &mut s.weight, &mut s.partner);
+    for (ins, &d) in code.iter().zip(s.dep.iter()) {
+        s.ops_at.push(ops.len() as u32);
+        let w = 1u64 << (3 * d.min(5));
+        ins.regs(&mut |v, def| {
+            ops.push(v.0 << 1 | def as u32);
+            weight[v.0 as usize] += w;
+        });
+        if let I::Copy { rd, rs } = *ins {
+            if rd.0 >= NPHYS && (partner[rd.0 as usize].is_none() || rs.0 < NPHYS) {
+                partner[rd.0 as usize] = Some(rs);
+            }
+            if rs.0 >= NPHYS && (partner[rs.0 as usize].is_none() || rd.0 < NPHYS) {
+                partner[rs.0 as usize] = Some(rd);
+            }
+        }
+    }
+    s.ops_at.push(ops.len() as u32);
+}
+
+fn cfg(s: &mut Scratch, code: &[I], nlab: u32) {
+    s.blocks.clear();
     let mut start = 0;
     for (i, ins) in code.iter().enumerate() {
         if let I::Bind(_) = ins {
             if i > start {
-                blocks.push((start, i));
+                s.blocks.push((start as u32, i as u32));
                 start = i;
             }
         }
         if ins.ends() {
-            blocks.push((start, i + 1));
+            s.blocks.push((start as u32, i as u32 + 1));
             start = i + 1;
         }
     }
     if start < code.len() {
-        blocks.push((start, code.len()));
+        s.blocks.push((start as u32, code.len() as u32));
     }
-    let mut lab_block = vec![usize::MAX; nlab as usize];
-    for (bi, &(f, _)) in blocks.iter().enumerate() {
-        if let I::Bind(l) = code[f] {
-            lab_block[l.0 as usize] = bi;
+    s.lab_block.clear();
+    s.lab_block.resize(nlab as usize, NONE);
+    for (bi, &(f, _)) in s.blocks.iter().enumerate() {
+        if let I::Bind(l) = code[f as usize] {
+            s.lab_block[l.0 as usize] = bi as u32;
         }
     }
-    let succ = blocks
-        .iter()
-        .enumerate()
-        .map(|(bi, &(_, t))| {
-            let mut s = Vec::new();
-            let last = &code[t - 1];
-            last.targets(&mut |l| {
-                let b = lab_block[l.0 as usize];
-                if b != usize::MAX && !s.contains(&b) {
-                    s.push(b);
-                }
-            });
-            if last.falls() && bi + 1 < blocks.len() && !s.contains(&(bi + 1)) {
-                s.push(bi + 1);
+    s.succ.clear();
+    s.succ_at.clear();
+    let nb = s.blocks.len();
+    for bi in 0..nb {
+        let from = s.succ.len();
+        s.succ_at.push(from as u32);
+        let last = &code[s.blocks[bi].1 as usize - 1];
+        let (succ, lab_block) = (&mut s.succ, &s.lab_block);
+        last.targets(&mut |l| {
+            let b = lab_block[l.0 as usize];
+            if b != NONE && !succ[from..].contains(&b) {
+                succ.push(b);
             }
-            s
-        })
-        .collect();
-    Cfg { blocks, succ }
-}
-
-struct Bits {
-    w: usize,
-    v: Vec<u64>,
-}
-
-impl Bits {
-    fn new(rows: usize, n: usize) -> Bits {
-        let w = (n + 63) / 64;
-        Bits { w, v: vec![0; w * rows] }
-    }
-    fn set(&mut self, r: usize, i: usize) {
-        self.v[r * self.w + i / 64] |= 1 << (i % 64);
-    }
-    fn get(&self, r: usize, i: usize) -> bool {
-        self.v[r * self.w + i / 64] & (1 << (i % 64)) != 0
-    }
-}
-
-/// Live ranges, inclusive, ascending. Position 2i is where instruction
-/// i reads, 2i+1 where it writes.
-#[derive(Clone, Debug, Default)]
-struct Ranges(Vec<(u32, u32)>);
-
-impl Ranges {
-    fn start(&self) -> u32 {
-        self.0.first().map_or(u32::MAX, |r| r.0)
-    }
-    fn end(&self) -> u32 {
-        self.0.last().map_or(0, |r| r.1)
-    }
-    fn covers(&self, p: u32) -> bool {
-        let i = self.0.partition_point(|r| r.1 < p);
-        i < self.0.len() && self.0[i].0 <= p
-    }
-    /// The first position both cover.
-    fn meet(&self, o: &Ranges) -> Option<u32> {
-        let (mut i, mut j) = (0, 0);
-        while i < self.0.len() && j < o.0.len() {
-            let (a, b) = (self.0[i], o.0[j]);
-            if a.1 < b.0 {
-                i += 1;
-            } else if b.1 < a.0 {
-                j += 1;
-            } else {
-                return Some(a.0.max(b.0));
-            }
+        });
+        let next = bi as u32 + 1;
+        if last.falls() && (next as usize) < nb && !s.succ[from..].contains(&next) {
+            s.succ.push(next);
         }
-        None
     }
+    s.succ_at.push(s.succ.len() as u32);
 }
 
-/// Ranges of every register (physical ones included) from block
-/// liveness. Built backward, so each register's ranges come in
-/// descending order and are reversed at the end.
-fn ranges(code: &[I], nv: u32, g: &Cfg) -> Vec<Ranges> {
+/// The ranges of every register (physical ones included), from block
+/// liveness, into `s.seg`/`s.at`. Only the registers live across a
+/// block boundary take part in the dataflow; the rest live inside one
+/// block. Ranges are built backward, so each register's come in
+/// descending order, chained from its head: the lowest first.
+fn ranges(s: &mut Scratch, nv: u32) {
     let n = nv as usize;
-    let nb = g.blocks.len();
-    let mut gen = Bits::new(nb, n);
-    let mut kill = Bits::new(nb, n);
-    for (bi, &(f, t)) in g.blocks.iter().enumerate() {
-        for ins in &code[f..t] {
-            ins.regs(&mut |v, def| {
-                let v = v.0 as usize;
-                if def {
-                    kill.set(bi, v);
-                } else if !kill.get(bi, v) {
-                    gen.set(bi, v);
+    let nb = s.blocks.len();
+    // the global registers: seen in two blocks, or read in a block before
+    // it defines them (so maybe live into it)
+    s.gidx.clear();
+    s.gidx.resize(n, NONE);
+    s.seen.clear();
+    s.seen.resize(n, NONE);
+    s.defd.clear();
+    s.defd.resize(n, NONE);
+    s.gv.clear();
+    for bi in 0..nb {
+        let (f, t) = s.blocks[bi];
+        let b = bi as u32;
+        let (gidx, gv, seen, defd) = (&mut s.gidx, &mut s.gv, &mut s.seen, &mut s.defd);
+        for &o in &s.ops[s.ops_at[f as usize] as usize..s.ops_at[t as usize] as usize] {
+            {
+                let (v, def) = ((o >> 1) as usize, o & 1 != 0);
+                let global = (seen[v] != NONE && seen[v] != b) || (!def && defd[v] != b);
+                if seen[v] == NONE {
+                    seen[v] = b;
                 }
-            });
+                if def {
+                    defd[v] = b;
+                }
+                if global && gidx[v] == NONE {
+                    gidx[v] = gv.len() as u32;
+                    gv.push(v as u32);
+                }
+            }
         }
     }
-    let w = gen.w;
-    let mut live_in = vec![0u64; w * nb];
-    let mut live_out = vec![0u64; w * nb];
-    loop {
+    let w = (s.gv.len() + 63) / 64;
+    for x in [&mut s.kill, &mut s.live_in] {
+        x.clear();
+        x.resize(w * nb, 0);
+    }
+    for bi in 0..nb {
+        let (f, t) = s.blocks[bi];
+        let row = bi * w;
+        let (gidx, gen, kill) = (&s.gidx, &mut s.live_in, &mut s.kill);
+        for &o in &s.ops[s.ops_at[f as usize] as usize..s.ops_at[t as usize] as usize] {
+            {
+                let (g, def) = (gidx[(o >> 1) as usize], o & 1 != 0);
+                if g == NONE {
+                    continue;
+                }
+                let (k, bit) = (row + g as usize / 64, 1u64 << (g % 64));
+                if def {
+                    kill[k] |= bit;
+                } else if kill[k] & bit == 0 {
+                    gen[k] |= bit;
+                }
+            }
+        }
+    }
+    // live_in = gen | (live_out & !kill), to a fixed point (backward):
+    // live_in starts as gen and only grows, so gen needn't be kept; the
+    // live_out of a block is its successors' live_in
+    while w == 1 {
+        // one word a block (64 global registers or fewer): the common case
         let mut changed = false;
         for bi in (0..nb).rev() {
+            let mut out = 0;
+            for &x in &s.succ[s.succ_at[bi] as usize..s.succ_at[bi + 1] as usize] {
+                out |= s.live_in[x as usize];
+            }
+            let inn = s.live_in[bi] | (out & !s.kill[bi]);
+            if inn != s.live_in[bi] {
+                changed = true;
+                s.live_in[bi] = inn;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    while w > 1 {
+        let mut changed = false;
+        for bi in (0..nb).rev() {
+            let (sa, sb) = (s.succ_at[bi] as usize, s.succ_at[bi + 1] as usize);
             for k in 0..w {
                 let mut out = 0;
-                for &s in &g.succ[bi] {
-                    out |= live_in[s * w + k];
+                for &x in &s.succ[sa..sb] {
+                    out |= s.live_in[x as usize * w + k];
                 }
-                let inn = gen.v[bi * w + k] | (out & !kill.v[bi * w + k]);
-                if out != live_out[bi * w + k] || inn != live_in[bi * w + k] {
+                let i = bi * w + k;
+                let inn = s.live_in[i] | (out & !s.kill[i]);
+                if inn != s.live_in[i] {
                     changed = true;
-                    live_out[bi * w + k] = out;
-                    live_in[bi * w + k] = inn;
+                    s.live_in[i] = inn;
                 }
             }
         }
@@ -435,80 +613,135 @@ fn ranges(code: &[I], nv: u32, g: &Cfg) -> Vec<Ranges> {
             break;
         }
     }
-    let mut rs: Vec<Ranges> = vec![Ranges::default(); n];
-    fn add(r: &mut Ranges, from: u32, to: u32) {
-        if let Some(last) = r.0.last_mut() {
+    s.raw.clear();
+    s.head.clear();
+    s.head.resize(n, NONE);
+    s.at.clear();
+    s.at.resize(n + 1, 0);
+    let (raw, head, cnt) = (&mut s.raw, &mut s.head, &mut s.at);
+    fn add(raw: &mut Vec<(u32, u32, u32)>, head: &mut [u32], cnt: &mut [u32], v: usize, from: u32, to: u32) {
+        let h = head[v];
+        if h != NONE {
+            let last = &mut raw[h as usize];
             if last.0 <= to + 1 {
                 last.0 = last.0.min(from);
                 last.1 = last.1.max(to);
                 return;
             }
         }
-        r.0.push((from, to));
+        head[v] = raw.len() as u32;
+        raw.push((from, to, h));
+        cnt[v] += 1;
     }
     for bi in (0..nb).rev() {
-        let (f, t) = g.blocks[bi];
-        let (bf, bt) = (2 * f as u32, 2 * t as u32 - 1);
+        let (f, t) = s.blocks[bi];
+        let (bf, bt) = (2 * f, 2 * t - 1);
+        let succ = &s.succ[s.succ_at[bi] as usize..s.succ_at[bi + 1] as usize];
         for k in 0..w {
-            let mut m = live_out[bi * w + k];
+            let mut m = 0;
+            for &x in succ {
+                m |= s.live_in[x as usize * w + k];
+            }
             while m != 0 {
                 let b = m.trailing_zeros() as usize;
                 m &= m - 1;
-                add(&mut rs[k * 64 + b], bf, bt);
+                add(raw, head, cnt, s.gv[k * 64 + b] as usize, bf, bt);
             }
         }
         for i in (f..t).rev() {
-            let p = 2 * i as u32;
-            let ins = &code[i];
+            let p = 2 * i;
+            let ops = &s.ops[s.ops_at[i as usize] as usize..s.ops_at[i as usize + 1] as usize];
             // definitions, then uses
-            ins.regs(&mut |v, def| {
-                if def {
-                    let r = &mut rs[v.0 as usize];
-                    match r.0.last_mut() {
-                        Some(last) if last.0 <= p + 1 && p + 1 <= last.1 => last.0 = p + 1,
-                        _ => r.0.push((p + 1, p + 1)),
+            for &o in ops {
+                if o & 1 != 0 {
+                    let v = (o >> 1) as usize;
+                    let h = head[v];
+                    if h != NONE && raw[h as usize].0 <= p + 1 && p + 1 <= raw[h as usize].1 {
+                        raw[h as usize].0 = p + 1;
+                    } else {
+                        head[v] = raw.len() as u32;
+                        raw.push((p + 1, p + 1, h));
+                        cnt[v] += 1;
                     }
                 }
-            });
-            ins.regs(&mut |v, def| {
-                if !def {
-                    add(&mut rs[v.0 as usize], bf, p);
+            }
+            for &o in ops {
+                if o & 1 == 0 {
+                    add(raw, head, cnt, (o >> 1) as usize, bf, p);
                 }
-            });
+            }
         }
     }
-    for r in &mut rs {
-        r.0.reverse();
+    // counts to offsets, then each chain in order
+    let mut sum = 0;
+    for v in 0..n {
+        let c = cnt[v];
+        cnt[v] = sum;
+        sum += c;
     }
-    rs
+    cnt[n] = sum;
+    s.seg.clear();
+    s.seg.resize(sum as usize, (0, 0));
+    for v in 0..n {
+        let (mut h, mut k) = (head[v], cnt[v] as usize);
+        while h != NONE {
+            let r = raw[h as usize];
+            s.seg[k] = (r.0, r.1);
+            k += 1;
+            h = r.2;
+        }
+    }
+}
+
+
+/// Whether two registers' ranges share a position.
+fn meet(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let mut i = a.partition_point(|x| x.1 < b[0].0);
+    let mut j = 0;
+    while i < a.len() && j < b.len() {
+        let (x, y) = (a[i], b[j]);
+        if x.1 < y.0 {
+            i += 1;
+        } else if y.1 < x.0 {
+            j += 1;
+        } else {
+            return true;
+        }
+    }
+    false
 }
 
 /// Loop depth of each instruction, approximated from back edges in the
 /// linear order (a branch to an earlier label).
-fn depths(code: &[I], nlab: u32) -> Vec<u32> {
-    let mut at = vec![usize::MAX; nlab as usize];
+fn depths(s: &mut Scratch, code: &[I], nlab: u32) {
+    s.lab_at.clear();
+    s.lab_at.resize(nlab as usize, NONE);
     for (i, ins) in code.iter().enumerate() {
         if let I::Bind(l) = ins {
-            at[l.0 as usize] = i;
+            s.lab_at[l.0 as usize] = i as u32;
         }
     }
-    let mut d = vec![0i32; code.len() + 1];
+    s.dd.clear();
+    s.dd.resize(code.len() + 1, 0);
+    let (at, d) = (&s.lab_at, &mut s.dd);
     for (i, ins) in code.iter().enumerate() {
         ins.targets(&mut |l| {
             let t = at[l.0 as usize];
-            if t != usize::MAX && t <= i {
-                d[t] += 1;
+            if t != NONE && t as usize <= i {
+                d[t as usize] += 1;
                 d[i + 1] -= 1;
             }
         });
     }
-    let mut out = Vec::with_capacity(code.len());
+    s.dep.clear();
     let mut c = 0;
-    for x in d.iter().take(code.len()) {
+    for x in s.dd.iter().take(code.len()) {
         c += x;
-        out.push(c.max(0) as u32);
+        s.dep.push(c.max(0) as u32);
     }
-    out
 }
 
 // ----------------------------------------------------------------------
@@ -531,83 +764,234 @@ pub const POOL: [Reg; 13] = [
     Reg::R11,
 ];
 
+/// Branch cleanups, before allocation: a branch to a block that only
+/// branches on goes straight to where it goes; then a branch to the next
+/// instruction goes (control falls through), and so do labels nothing
+/// branches to and code nothing reaches. Fewer, longer blocks for
+/// liveness, and the forwarding blocks' own branches leave the code.
+fn tidy(f: &mut Func, s: &mut Scratch) {
+    let nl = f.nlab as usize;
+    // where a block that is only `Bind(l); B(m)` sends control
+    let fwd = &mut s.lab_at;
+    fwd.clear();
+    fwd.resize(nl, NONE);
+    for w in f.code.windows(2) {
+        if let [I::Bind(l), I::B(m)] = w {
+            if l != m {
+                fwd[l.0 as usize] = m.0;
+            }
+        }
+    }
+    // retarget (a chain of them, up to a bound: a cycle of forwarding
+    // blocks, an empty loop, stays a loop), and count what branches
+    // to each label
+    let refs = &mut s.dd;
+    refs.clear();
+    refs.resize(nl, 0);
+    for ins in f.code.iter_mut() {
+        ins.targets_mut(&mut |l| {
+            let mut k = 0;
+            while fwd[l.0 as usize] != NONE && k < 8 {
+                *l = Lab(fwd[l.0 as usize]);
+                k += 1;
+            }
+            refs[l.0 as usize] += 1;
+        });
+    }
+    // compact in place: what stays moves down to `out`
+    let code = &mut f.code;
+    let mut out = 0;
+    let mut dead = false;
+    for i in 0..code.len() {
+        let keep = match code[i] {
+            I::Bind(l) => {
+                if refs[l.0 as usize] == 0 {
+                    false
+                } else {
+                    dead = false;
+                    true
+                }
+            }
+            _ if dead => false,
+            I::B(l) if matches!(code.get(i + 1), Some(I::Bind(m)) if *m == l) => {
+                refs[l.0 as usize] -= 1;
+                false
+            }
+            ref ins => {
+                dead = !ins.falls();
+                true
+            }
+        };
+        if keep {
+            code.swap(out, i);
+            out += 1;
+        }
+    }
+    code.truncate(out);
+}
+
+/// Fold copies between virtual registers that are each defined once:
+/// both hold the same value wherever either is live (a use is always
+/// reached by the one definition, so they are in SSA form), so the
+/// copy's destination is renamed to its source and the copy goes. A
+/// register defined more than once (a loop variable) keeps its copies:
+/// they may be snapshots of an earlier value.
+fn coalesce(f: &mut Func, s: &mut Scratch) {
+    let n = f.nv as usize;
+    let defs = &mut s.nx;
+    defs.clear();
+    defs.resize(n, 0);
+    for ins in &f.code {
+        ins.regs(&mut |v, def| {
+            if def {
+                defs[v.0 as usize] += 1;
+            }
+        });
+    }
+    let alias = &mut s.at;
+    alias.clear();
+    alias.extend(0..n as u32);
+    let mut any = false;
+    for ins in &f.code {
+        if let I::Copy { rd, rs } = *ins {
+            if rd.0 >= NPHYS && rs.0 >= NPHYS && rd != rs && defs[rd.0 as usize] == 1 && defs[rs.0 as usize] == 1 {
+                alias[rd.0 as usize] = rs.0;
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return;
+    }
+    // to the root (chains are acyclic: each link goes to an earlier def)
+    for v in 0..n {
+        let mut r = alias[v];
+        while alias[r as usize] != r {
+            r = alias[r as usize];
+        }
+        alias[v] = r;
+    }
+    f.code.retain_mut(|ins| {
+        ins.visit(&mut |v, _| *v = V(alias[v.0 as usize]));
+        !matches!(*ins, I::Copy { rd, rs } if rd == rs)
+    });
+}
+
 /// Assign a physical register to every virtual one, spilling (and
 /// rewriting `f`) as needed. `reserve_r12`: keep r12 for the encoder
 /// (frames over 4 KiB). The register of each V, indexed by V.0.
-pub fn allocate(f: &mut Func, reserve_r12: bool) -> R<Vec<Option<Reg>>> {
+pub fn allocate(f: &mut Func, reserve_r12: bool, s: &mut Scratch) -> R<Vec<Option<Reg>>> {
     let mut slot_of: Vec<Option<u32>> = Vec::new();
+    let mut pool = [Reg::R0; 13];
+    let mut np = 0;
+    for r in POOL {
+        if !(reserve_r12 && r == Reg::R12) {
+            pool[np] = r;
+            np += 1;
+        }
+    }
+    let pool = &pool[..np];
+    tidy(f, s);
+    coalesce(f, s);
+    f.code.shrink_to_fit();
     for _round in 0..32 {
-        let g = cfg(&f.code, f.nlab);
-        let rs = ranges(&f.code, f.nv, &g);
-        let dep = depths(&f.code, f.nlab);
+        depths(s, &f.code, f.nlab);
+        operands(s, &f.code, f.nv as usize);
+        cfg(s, &f.code, f.nlab);
+        ranges(s, f.nv);
+        s.after_ranges();
         let n = f.nv as usize;
         f.tiny.resize(n, false);
-        // weights and copy partners
-        let mut weight = vec![0u64; n];
-        let mut partner: Vec<Option<V>> = vec![None; n];
-        for (i, ins) in f.code.iter().enumerate() {
-            let w = 1u64 << (3 * dep[i].min(5));
-            ins.regs(&mut |v, _| weight[v.0 as usize] += w);
-            if let I::Copy { rd, rs } = *ins {
-                if rd.0 >= NPHYS && (partner[rd.0 as usize].is_none() || rs.0 < NPHYS) {
-                    partner[rd.0 as usize] = Some(rs);
-                }
-                if rs.0 >= NPHYS && (partner[rs.0 as usize].is_none() || rd.0 < NPHYS) {
-                    partner[rs.0 as usize] = Some(rd);
-                }
-            }
-        }
+        let (seg, at) = (&s.seg, &s.at);
+        let rs = |v: usize| &seg[at[v] as usize..at[v + 1] as usize];
+        let (weight, partner) = (&mut s.weight, &s.partner);
         // what keeping each interval in a register is worth: its uses
         // (by loop depth) per position it holds the register; spilling a
         // short one frees nothing, so the long and sparse go first
         for v in NPHYS as usize..n {
-            weight[v] = if f.tiny[v] || rs[v].0.is_empty() {
+            let r = rs(v);
+            weight[v] = if f.tiny[v] || r.is_empty() {
                 u64::MAX
             } else {
-                let len: u64 = rs[v].0.iter().map(|r| (r.1 - r.0 + 1) as u64).sum();
+                let len: u64 = r.iter().map(|r| (r.1 - r.0 + 1) as u64).sum();
                 weight[v].saturating_mul(256) / len.max(1)
             };
         }
-        let pool: Vec<Reg> = POOL.iter().copied().filter(|&r| !(reserve_r12 && r == Reg::R12)).collect();
         let mut reg: Vec<Option<Reg>> = vec![None; n];
         for p in 0..NPHYS as usize {
             reg[p] = Some(Reg(p as u8));
         }
-        let mut order: Vec<usize> = (NPHYS as usize..n).filter(|&v| !rs[v].0.is_empty()).collect();
-        order.sort_by_key(|&v| (rs[v].start(), v));
-        let mut active: Vec<usize> = Vec::new();
-        let mut inactive: Vec<usize> = Vec::new();
-        let mut spilled: Vec<usize> = Vec::new();
-        for &cur in &order {
-            let pos = rs[cur].start();
-            let mut k = 0;
-            while k < active.len() {
-                let a = active[k];
-                if rs[a].end() < pos {
-                    active.swap_remove(k);
-                } else if !rs[a].covers(pos) {
-                    inactive.push(active.swap_remove(k));
+        let (order, inact, heap, spilled, nx) = (&mut s.order, &mut s.inact, &mut s.heap, &mut s.spilled, &mut s.nx);
+        nx.clear();
+        nx.resize(n, 0);
+        // the intervals by start, then number
+        order.clear();
+        for v in NPHYS as usize..n {
+            if let Some(r) = rs(v).first() {
+                order.push((r.0 as u64) << 32 | v as u64);
+            }
+        }
+        order.sort_unstable();
+        // each register's occupants: the active interval (covering the
+        // current position; at most one) and the inactive ones (in a
+        // hole). The heap holds each occupant's next change: when an
+        // active one's range ends (2 * (end + 1)) or an inactive one's
+        // next range starts (2 * start + 1), so that at one position the
+        // registers are let go of before they are taken again.
+        let mut act = [usize::MAX; 16];
+        for x in inact.iter_mut() {
+            x.clear();
+        }
+        heap.clear();
+        spilled.clear();
+        for &key in order.iter() {
+            let cur = key as u32 as usize;
+            let cr = rs(cur);
+            let (pos, cend) = (cr[0].0, cr[cr.len() - 1].1);
+            while let Some(&Reverse((key, a))) = heap.peek() {
+                if key > 2 * pos + 1 {
+                    break;
+                }
+                heap.pop();
+                let a = a as usize;
+                let Some(r) = reg[a] else { continue }; // spilled since
+                let r = r.0 as usize;
+                let was = act[r] == a;
+                let ra = rs(a);
+                let i = ra.partition_point(|x| x.1 < pos);
+                if i == ra.len() {
+                    // ended
+                    if was {
+                        act[r] = usize::MAX;
+                    } else if let Some(k) = inact[r].iter().position(|&x| x == a) {
+                        inact[r].swap_remove(k);
+                    }
+                } else if ra[i].0 <= pos {
+                    if !was {
+                        if let Some(k) = inact[r].iter().position(|&x| x == a) {
+                            inact[r].swap_remove(k);
+                        }
+                        act[r] = a;
+                    }
+                    nx[a] = ra[i].1;
+                    heap.push(Reverse((2 * (ra[i].1 + 1), a as u32)));
                 } else {
-                    k += 1;
+                    if was {
+                        act[r] = usize::MAX;
+                        inact[r].push(a);
+                    }
+                    nx[a] = ra[i].0;
+                    heap.push(Reverse((2 * ra[i].0 + 1, a as u32)));
                 }
             }
-            let mut k = 0;
-            while k < inactive.len() {
-                let a = inactive[k];
-                if rs[a].end() < pos {
-                    inactive.swap_remove(k);
-                } else if rs[a].covers(pos) {
-                    active.push(inactive.swap_remove(k));
-                } else {
-                    k += 1;
-                }
-            }
-            // a register is usable when nothing it holds meets cur
-            let blocked = |r: Reg, active: &[usize], inactive: &[usize], reg: &[Option<Reg>]| -> bool {
-                if rs[r.0 as usize].meet(&rs[cur]).is_some() {
-                    return true;
-                }
-                active.iter().any(|&a| reg[a] == Some(r)) || inactive.iter().any(|&a| reg[a] == Some(r) && rs[a].meet(&rs[cur]).is_some())
+            // an inactive interval meets cur only if its next range
+            // starts before cur ends
+            let meets = |a: usize, nx: &[u32]| nx[a] <= cend && meet(rs(a), cr);
+            // r is free for cur when no range of its own meets cur, no
+            // active interval holds it, and no inactive one meets cur
+            let free = |r: Reg, act: &[usize; 16], inact: &[Vec<usize>; 16], nx: &[u32]| {
+                let k = r.0 as usize;
+                act[k] == usize::MAX && !meet(rs(k), cr) && !inact[k].iter().any(|&a| meets(a, nx))
             };
             let hint = match partner[cur] {
                 Some(p) if p.0 < NPHYS => Some(Reg(p.0 as u8)),
@@ -616,27 +1000,33 @@ pub fn allocate(f: &mut Func, reserve_r12: bool) -> R<Vec<Option<Reg>>> {
             };
             let mut pick = None;
             if let Some(h) = hint {
-                if pool.contains(&h) && !blocked(h, &active, &inactive, &reg) {
+                if pool.contains(&h) && free(h, &act, inact, nx) {
                     pick = Some(h);
                 }
             }
             if pick.is_none() {
-                pick = pool.iter().copied().find(|&r| !blocked(r, &active, &inactive, &reg));
+                pick = pool.iter().copied().find(|&r| free(r, &act, inact, nx));
             }
-            if let Some(r) = pick {
+            let take = |r: Reg, act: &mut [usize; 16], heap: &mut BinaryHeap<Reverse<(u32, u32)>>, nx: &mut [u32], reg: &mut [Option<Reg>]| {
                 reg[cur] = Some(r);
-                active.push(cur);
+                act[r.0 as usize] = cur;
+                nx[cur] = cr[0].1;
+                heap.push(Reverse((2 * (cr[0].1 + 1), cur as u32)));
+            };
+            if let Some(r) = pick {
+                take(r, &mut act, heap, nx, &mut reg);
                 continue;
             }
             // spill: the register whose occupants (meeting cur) weigh least
             let mut best: Option<(u64, Reg)> = None;
-            for &r in &pool {
-                if rs[r.0 as usize].meet(&rs[cur]).is_some() {
+            for &r in pool {
+                let k = r.0 as usize;
+                if meet(rs(k), cr) {
                     continue;
                 }
-                let mut cost = 0u64;
-                for &a in active.iter().chain(inactive.iter()) {
-                    if reg[a] == Some(r) && rs[a].meet(&rs[cur]).is_some() {
+                let mut cost = if act[k] != usize::MAX { weight[act[k]] } else { 0 };
+                for &a in &inact[k] {
+                    if meets(a, nx) {
                         cost = cost.saturating_add(weight[a]);
                     }
                 }
@@ -646,30 +1036,24 @@ pub fn allocate(f: &mut Func, reserve_r12: bool) -> R<Vec<Option<Reg>>> {
             }
             match best {
                 Some((cost, r)) if cost < weight[cur] => {
-                    let mut k = 0;
-                    while k < active.len() {
-                        let a = active[k];
-                        if reg[a] == Some(r) && rs[a].meet(&rs[cur]).is_some() {
+                    let k = r.0 as usize;
+                    if act[k] != usize::MAX {
+                        reg[act[k]] = None;
+                        spilled.push(act[k]);
+                        act[k] = usize::MAX;
+                    }
+                    let mut j = 0;
+                    while j < inact[k].len() {
+                        let a = inact[k][j];
+                        if meets(a, nx) {
                             reg[a] = None;
                             spilled.push(a);
-                            active.swap_remove(k);
+                            inact[k].swap_remove(j);
                         } else {
-                            k += 1;
+                            j += 1;
                         }
                     }
-                    let mut k = 0;
-                    while k < inactive.len() {
-                        let a = inactive[k];
-                        if reg[a] == Some(r) && rs[a].meet(&rs[cur]).is_some() {
-                            reg[a] = None;
-                            spilled.push(a);
-                            inactive.swap_remove(k);
-                        } else {
-                            k += 1;
-                        }
-                    }
-                    reg[cur] = Some(r);
-                    active.push(cur);
+                    take(r, &mut act, heap, nx, &mut reg);
                 }
                 _ => {
                     if f.tiny[cur] {
@@ -683,12 +1067,12 @@ pub fn allocate(f: &mut Func, reserve_r12: bool) -> R<Vec<Option<Reg>>> {
             return Ok(reg);
         }
         slot_of.resize(n, None);
-        for &v in &spilled {
+        for &v in spilled.iter() {
             if slot_of[v].is_none() {
                 slot_of[v] = Some(f.slot(4, 4));
             }
         }
-        spill_rewrite(f, &spilled, &slot_of);
+        spill_rewrite(f, &s.spilled, &slot_of);
     }
     Err(err("lir: the allocation does not converge"))
 }

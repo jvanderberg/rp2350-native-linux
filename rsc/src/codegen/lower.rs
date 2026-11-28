@@ -59,6 +59,7 @@
 //! pointer the caller passes in r0. Aggregates are passed by value as
 //! words in both conventions.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -173,9 +174,11 @@ struct Cx<'t> {
     fns: Vec<Sym>,
     data: Vec<Sym>,
     /// external symbols by name (runtime, libgcc, libc)
-    ext: Vec<(String, Sym)>,
+    ext: BTreeMap<String, Sym>,
     files: Vec<Option<Sym>>,
-    locs: Vec<((u32, u32, u32), Sym)>,
+    locs: BTreeMap<(u32, u32, u32), Sym>,
+    /// the LIR allocator's working memory, reused from body to body
+    scratch: lir::Scratch,
 }
 
 impl<'t> Cx<'t> {
@@ -185,11 +188,11 @@ impl<'t> Cx<'t> {
     }
 
     fn ext(&mut self, name: &str) -> Sym {
-        if let Some(&(_, s)) = self.ext.iter().find(|(n, _)| n == name) {
+        if let Some(&s) = self.ext.get(name) {
             return s;
         }
         let s = self.obj.declare(name.as_bytes(), Bind::Global);
-        self.ext.push((String::from(name), s));
+        self.ext.insert(String::from(name), s);
         s
     }
 
@@ -211,7 +214,7 @@ impl<'t> Cx<'t> {
     /// An `rs_loc` record: 16 bytes, {file, file_len, line, col}.
     fn loc(&mut self, f: FileId, line: u32, col: u32) -> Sym {
         let key = (f.0, line, col);
-        if let Some(&(_, s)) = self.locs.iter().find(|(k, _)| *k == key) {
+        if let Some(&s) = self.locs.get(&key) {
             return s;
         }
         let fs = self.file_sym(f);
@@ -223,7 +226,7 @@ impl<'t> Cx<'t> {
         rec[12..16].copy_from_slice(&col.to_le_bytes());
         let off = self.obj.define_data(s, Sec::Rodata, &rec, 4);
         self.obj.reloc(Sec::Rodata, off, fs);
-        self.locs.push((key, s));
+        self.locs.insert(key, s);
         s
     }
 
@@ -2235,6 +2238,31 @@ fn use_counts(body: &Body) -> Vec<u32> {
 /// nowhere else, becomes `z = CheckedOp(a, b); assert -> B` (B without
 /// its first statement). The flags: which blocks were rewritten.
 fn forward_checked(body: &mut Body, uses: &[u32]) -> Vec<bool> {
+    let plan = forward_plan(body, uses);
+    for (i, f) in plan.iter().enumerate() {
+        if let Some(f) = f {
+            body.blocks[f.target].stmts.remove(0);
+            if let Some(Stmt { kind: StmtKind::Assign(p, _), .. }) = body.blocks[i].stmts.last_mut() {
+                *p = f.z.clone();
+            }
+        }
+    }
+    plan.iter().map(|f| f.is_some()).collect()
+}
+
+/// One forwarding rewrite (see [`forward_checked`]), for a block: the
+/// checked tuple t, the target block B and the place z.
+#[derive(Clone)]
+pub(crate) struct Fwd {
+    pub t: Local,
+    pub target: usize,
+    pub z: Place,
+}
+
+/// The forwarding rewrites without making them: each block's, if any.
+/// (The rewrites are independent: each takes the first statement of a
+/// block with one predecessor and renames the last of another.)
+fn forward_plan(body: &Body, uses: &[u32]) -> Vec<Option<Fwd>> {
     let nb = body.blocks.len();
     let mut preds = alloc::vec![0u32; nb];
     for b in &body.blocks {
@@ -2244,7 +2272,7 @@ fn forward_checked(body: &mut Body, uses: &[u32]) -> Vec<bool> {
             }
         }
     }
-    let mut fwd = alloc::vec![false; nb];
+    let mut plan = alloc::vec![None; nb];
     for i in 0..nb {
         let (t, target) = {
             let b = &body.blocks[i];
@@ -2269,14 +2297,9 @@ fn forward_checked(body: &mut Body, uses: &[u32]) -> Vec<bool> {
             }
             _ => continue,
         };
-        body.blocks[ti].stmts.remove(0);
-        let last = body.blocks[i].stmts.last_mut().unwrap();
-        if let StmtKind::Assign(p, _) = &mut last.kind {
-            *p = z;
-        }
-        fwd[i] = true;
+        plan[i] = Some(Fwd { t, target: ti, z });
     }
-    fwd
+    plan
 }
 
 /// The locals of fused compares and checks, which no code touches: the
@@ -2334,25 +2357,25 @@ fn elided(cx: &mut Cx, body: &Body, uses: &[u32], fwd: &[bool]) -> R<Vec<bool>> 
     Ok(e)
 }
 
-/// Every operand of the body, for rewriting (not a direct callee).
-fn operands_mut(body: &mut Body, f: &mut dyn FnMut(&mut Operand)) {
-    for b in &mut body.blocks {
-        for s in &mut b.stmts {
-            if let StmtKind::Assign(_, rv) = &mut s.kind {
+/// Every operand of the body (not a direct callee).
+fn operands(body: &Body, f: &mut dyn FnMut(&Operand)) {
+    for b in &body.blocks {
+        for s in &b.stmts {
+            if let StmtKind::Assign(_, rv) = &s.kind {
                 match rv {
                     Rvalue::Use(o) | Rvalue::Repeat(o, _) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) => f(o),
                     Rvalue::BinOp(_, a, c) | Rvalue::CheckedBinOp(_, a, c) | Rvalue::Subslice(_, _, a, c) => {
                         f(a);
                         f(c);
                     }
-                    Rvalue::Aggregate(_, os) => os.iter_mut().for_each(|o| f(o)),
+                    Rvalue::Aggregate(_, os) => os.iter().for_each(|o| f(o)),
                     Rvalue::Ref(..) | Rvalue::Discriminant(_) | Rvalue::Len(_) => {}
                 }
             }
         }
-        match &mut b.term.kind {
+        match &b.term.kind {
             TermKind::SwitchInt { discr, .. } => f(discr),
-            TermKind::Call { args, .. } => args.iter_mut().for_each(|o| f(o)),
+            TermKind::Call { args, .. } => args.iter().for_each(|o| f(o)),
             TermKind::Assert { cond, msg, .. } => {
                 f(cond);
                 if let AssertKind::Bounds { len, index } = msg {
@@ -2365,42 +2388,30 @@ fn operands_mut(body: &mut Body, f: &mut dyn FnMut(&mut Operand)) {
     }
 }
 
+/// Whether a constant is one [`hoist_plan`] looks at.
+pub(crate) fn hoistable(c: &Const) -> bool {
+    matches!(c.kind, ConstKind::DataAddr(_) | ConstKind::FnAddr(_))
+}
+
 /// Constant addresses (`&rs_stdout`, a spec, a fn address) used at least
-/// twice become pseudo-locals, defined at entry like arguments, so the
-/// allocator can keep each one in a register for as long as it is
-/// needed: one movw/movt pair instead of one per use. The constant of
-/// each pseudo-local.
-fn hoist_consts(cx: &mut Cx, body: &mut Body) -> Vec<Option<Const>> {
+/// twice, with their number of uses. The LIR makes each a pseudo-local
+/// defined at entry like an argument, so the allocator can keep it in a
+/// register for as long as it is needed: one movw/movt pair instead of
+/// one per use.
+fn hoist_plan(cx: &mut Cx, body: &Body) -> Vec<(Const, u32)> {
     let mut seen: Vec<(Const, u32)> = Vec::new();
-    operands_mut(body, &mut |o| {
-        if let Operand::Const(c @ Const { kind: ConstKind::DataAddr(_) | ConstKind::FnAddr(_), .. }) = o {
-            match seen.iter_mut().find(|(k, _)| k == c) {
-                Some((_, n)) => *n += 1,
-                None => seen.push((c.clone(), 1)),
+    operands(body, &mut |o| {
+        if let Operand::Const(c) = o {
+            if hoistable(c) {
+                match seen.iter_mut().find(|(k, _)| k == c) {
+                    Some((_, n)) => *n += 1,
+                    None => seen.push((c.clone(), 1)),
+                }
             }
         }
     });
-    let mut konst = alloc::vec![None; body.locals.len()];
-    let mut map: Vec<(Const, Local)> = Vec::new();
-    for (c, n) in seen {
-        if n < 2 || cx.l(c.ty).size != 4 {
-            continue;
-        }
-        let l = Local(body.locals.len() as u32);
-        body.locals.push(LocalDecl { ty: c.ty, kind: LocalKind::Temp, mutable: false, name: None, span: Sp::default() });
-        konst.push(Some(c.clone()));
-        map.push((c, l));
-    }
-    if !map.is_empty() {
-        operands_mut(body, &mut |o| {
-            if let Operand::Const(c) = o {
-                if let Some((_, l)) = map.iter().find(|(k, _)| k == c) {
-                    *o = Operand::Copy(Place::local(*l));
-                }
-            }
-        });
-    }
-    konst
+    seen.retain(|(c, n)| *n >= 2 && cx.l(c.ty).size == 4);
+    seen
 }
 
 /// Lower one body to code (lowering v0).
@@ -2489,8 +2500,8 @@ fn lower_body(cx: &mut Cx, body: &Body) -> R<crate::codegen::thumb::asm::Code> {
 /// `__rsc_mulo_i64`: r0:r1 * r2:r3 -> r0:r1 the product, r2 = 1 when it
 /// overflowed. Emitted into the object when used.
 fn mulo_helpers(cx: &mut Cx) {
-    let Some(&(_, us)) = cx.ext.iter().find(|(n, _)| n == "__rsc_mulo_u64") else {
-        if let Some(&(_, is)) = cx.ext.iter().find(|(n, _)| n == "__rsc_mulo_i64") {
+    let Some(&us) = cx.ext.get("__rsc_mulo_u64") else {
+        if let Some(&is) = cx.ext.get("__rsc_mulo_i64") {
             let us = cx.obj.declare(b"__rsc_mulo_u64", Bind::Local);
             emit_mulo_u64(cx, us);
             emit_mulo_i64(cx, is, us);
@@ -2498,7 +2509,7 @@ fn mulo_helpers(cx: &mut Cx) {
         return;
     };
     emit_mulo_u64(cx, us);
-    if let Some(&(_, is)) = cx.ext.iter().find(|(n, _)| n == "__rsc_mulo_i64") {
+    if let Some(&is) = cx.ext.get("__rsc_mulo_i64") {
         emit_mulo_i64(cx, is, us);
     }
 }
@@ -2609,7 +2620,9 @@ fn lower_body_lir(cx: &mut Cx, body: &Body) -> R<Option<crate::codegen::thumb::a
     };
     let mut reserve = false;
     loop {
-        let regs = lir::allocate(&mut f, reserve)?;
+        let regs = lir::allocate(&mut f, reserve, &mut cx.scratch);
+        cx.scratch.trim();
+        let regs = regs?;
         match lir::emit(cx, &f, &regs, reserve) {
             Err(e) if !reserve && e.contains("reserved r12") => reserve = true,
             r => return r.map(Some),
@@ -2638,9 +2651,10 @@ pub struct Session {
     obj: Obj,
     fns: Vec<Sym>,
     data: Vec<Sym>,
-    ext: Vec<(String, Sym)>,
+    ext: BTreeMap<String, Sym>,
     files: Vec<Option<Sym>>,
-    locs: Vec<((u32, u32, u32), Sym)>,
+    locs: BTreeMap<(u32, u32, u32), Sym>,
+    scratch: lir::Scratch,
     defined: Vec<bool>,
     stats: Stats,
 }
@@ -2653,9 +2667,10 @@ impl Session {
             obj: Obj::in_memory(),
             fns: Vec::new(),
             data: Vec::new(),
-            ext: Vec::new(),
+            ext: BTreeMap::new(),
             files: Vec::new(),
-            locs: Vec::new(),
+            locs: BTreeMap::new(),
+            scratch: lir::Scratch::default(),
             defined: Vec::new(),
             stats: Stats::default(),
         }
@@ -2674,6 +2689,7 @@ impl Session {
             ext: core::mem::take(&mut self.ext),
             files: core::mem::take(&mut self.files),
             locs: core::mem::take(&mut self.locs),
+            scratch: core::mem::take(&mut self.scratch),
         }
     }
 
@@ -2685,6 +2701,7 @@ impl Session {
         self.ext = cx.ext;
         self.files = cx.files;
         self.locs = cx.locs;
+        self.scratch = cx.scratch;
     }
 
     /// Declare the functions and data added to the Tcx since last time.
