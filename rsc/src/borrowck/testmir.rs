@@ -677,7 +677,7 @@ impl Parser {
             }
         }
         let count = self.lifetimes.len() as u32;
-        (name, params, ret, SigRegions { count, refs, bounds }, line)
+        (name, params, ret, SigRegions { count, refs, bounds, elided: Vec::new() }, line)
     }
 
     fn item_fn(&mut self) {

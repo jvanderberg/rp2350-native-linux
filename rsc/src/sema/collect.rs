@@ -1254,7 +1254,7 @@ impl Sema {
             });
             self.lt_walk(ast, r, ret, &mut cx, file);
         }
-        Some(crate::ty::SigRegions { count: cx.count, refs: cx.refs, bounds })
+        Some(crate::ty::SigRegions { count: cx.count, refs: cx.refs, bounds, elided: Vec::new() })
     }
 
     /// The field types of a struct or enum: E0106 for an elided lifetime,
