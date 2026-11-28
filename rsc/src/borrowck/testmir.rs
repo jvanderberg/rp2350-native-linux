@@ -17,7 +17,7 @@
 //!     bb0: {
 //!         StorageLive(_1);
 //!         _1 = const 1;
-//!         _2 = &mut _1;                // &, &mut, &two_phase
+//!         _2 = &mut _1;                // &, &mut, &two_phase, &fake (a match guard's)
 //!         _3 = take(move _4) -> bb1;   // or `-> !` for a diverging call
 //!     }
 //! }
@@ -514,6 +514,8 @@ impl Parser {
                 BorrowKind::Mut
             } else if self.eat("two_phase") {
                 BorrowKind::TwoPhaseMut
+            } else if self.eat("fake") {
+                BorrowKind::Fake
             } else {
                 BorrowKind::Shared
             };
@@ -677,7 +679,9 @@ impl Parser {
             }
         }
         let count = self.lifetimes.len() as u32;
-        (name, params, ret, SigRegions { count, refs, bounds, elided: Vec::new() }, line)
+        // Elided lifetimes are the unnamed ones.
+        let elided = (1..=count).filter(|&l| self.lifetimes[l as usize - 1].is_empty()).collect();
+        (name, params, ret, SigRegions { count, refs, bounds, elided }, line)
     }
 
     fn item_fn(&mut self) {
@@ -755,6 +759,18 @@ impl Parser {
             let p = self.place();
             self.expect(")");
             return StmtKind::FakeRead(p);
+        }
+        if self.eat("Ascribe") {
+            // `Ascribe(_1, 0, 2, none)`: per region slot, 'static, a
+            // signature lifetime, or none.
+            self.expect("(");
+            let l = self.local_tok();
+            let mut slots = Vec::new();
+            while self.eat(",") {
+                slots.push(if self.eat("none") { u32::MAX } else { self.num() as u32 });
+            }
+            self.expect(")");
+            return StmtKind::Ascribe(l, slots);
         }
         if self.eat("nop") {
             return StmtKind::Nop;

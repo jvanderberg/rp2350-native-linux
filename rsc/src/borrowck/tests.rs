@@ -2012,6 +2012,272 @@ fn main() -> () {
     case_p(&src.replace("USE", "_4 = use_s(move _1[0 of 3], move _1[1 to 3]) -> bb2; // ERR E0382"));
 }
 
+// ---- user type annotations (Ascribe) ----
+
+#[test]
+fn let_annotations() {
+    case_p(
+        "
+fn stat() -> () {
+    user _1: i32;
+    user _2: &i32;
+    temp _3: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 5;
+        _2 = &_1;                         // ERR E0597
+        Ascribe(_2, 0);
+        _3 = use_ref(copy _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}
+fn named<'a>(&'a i32) -> () {
+    user _2: i32;
+    user _3: &i32;
+    bb0: {
+        StorageLive(_2);
+        _2 = const 1;
+        _3 = &_2;                         // ERR E0597
+        Ascribe(_3, 1);
+        _0 = const ();
+        StorageDead(_2);
+        return;
+    }
+}
+fn same<'a>(&'a i32) -> &'a i32 {
+    user _2: &i32;
+    bb0: {
+        _2 = copy _1;
+        Ascribe(_2, 1);
+        _0 = copy _2;
+        return;
+    }
+}
+fn promoted() -> () {
+    user _1: &i32;
+    temp _2: i32;
+    temp _3: ();
+    bb0: {
+        StorageLive(_2);
+        _2 = const 5;
+        _1 = &_2;
+        Ascribe(_1, 0);
+        StorageDead(_2);
+        _3 = use_ref(copy _1) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn unnamed_or_misfit() -> () {
+    user _1: i32;
+    user _2: &i32;
+    temp _3: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 5;
+        _2 = &_1;
+        Ascribe(_2, none);
+        Ascribe(_2, 0, 0);
+        _3 = use_ref(copy _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+// ---- match guards: fake borrows (E0510) ----
+
+/// match x { Some(_) if GUARD => {}, _ => {} }; AFTER
+const GUARD: &str = "
+fn main() -> () {
+    user mut _1: Option<i32>;
+    temp _2: isize;
+    temp _3: &Option<i32>;
+    temp _4: bool;
+    temp _5: &mut Option<i32>;
+    user _6: i32;
+    bb0: {
+        StorageLive(_1);
+        _1 = Option::1(const 1);
+        _2 = discriminant(_1);
+        switchInt(move _2) -> [1: bb1, otherwise: bb3];
+    }
+    bb1: {
+        _3 = &fake _1;
+        GUARD
+        _4 = const false;
+        switchInt(move _4) -> [0: bb2, otherwise: bb4];
+    }
+    bb2: {
+        FakeRead(_3);
+        goto -> bb3;
+    }
+    bb3: {
+        AFTER
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+    bb4: {
+        FakeRead(_3);
+        goto -> bb3;
+    }
+}";
+
+#[test]
+fn match_guard_fake_borrow() {
+    // Writing or mutably borrowing the scrutinee in a guard: E0510.
+    case_p(&GUARD.replace("GUARD", "_1 = Option::0;                     // ERR E0510").replace("AFTER", ""));
+    case_p(&GUARD.replace("GUARD", "_5 = &mut _1;                       // ERR E0510").replace("AFTER", ""));
+    // Reading it, or a field of it, is fine; so is writing a field (deeper
+    // than the shallow borrow), and writing it after the guards.
+    case_p(&GUARD.replace("GUARD", "_6 = copy (_1 as 1).0;").replace("AFTER", ""));
+    case_p(&GUARD.replace("GUARD", "(_1 as 1).0 = const 2;").replace("AFTER", ""));
+    case_p(&GUARD.replace("GUARD", "").replace("AFTER", "_1 = Option::0;"));
+}
+
+// ---- which error a universal relation gives (rustc's choice) ----
+
+#[test]
+fn universal_error_codes() {
+    // Must be 'static to be passed on: E0521. Must be 'static to be
+    // returned or stored: the general error, as rustc.
+    case_p(
+        "
+struct H<'a> { &'a i32 }
+fn need(&'static i32);
+fn d(&i32) -> () {                                  // ERR E0521
+    temp _2: ();
+    temp _3: &i32;
+    bb0: {
+        _3 = copy _1;
+        _2 = need(move _3) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn e<'a>(&'a i32) -> () {                           // ERR E0521
+    temp _2: ();
+    bb0: {
+        _2 = need(copy _1) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn m<'a>(&mut H<'a>) -> () {                        // ERR E0521
+    user _2: &i32;
+    temp _3: ();
+    bb0: {
+        _2 = copy (*_1).0;
+        _3 = need(copy _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn a(&i32) -> &'static i32 {                        // ERR reject
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+fn l<'a>(&'a i32) -> &'static i32 {                 // ERR reject
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+fn n(&i32, &mut H<'static>) -> () {                 // ERR reject
+    bb0: {
+        (*_2).0 = copy _1;
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
+// ---- E0621: an elided parameter lifetime against a named one ----
+//
+// rustc's "explicit lifetime required in the type of x": one side of the
+// failed `a: b` is an elided parameter lifetime, the other named and not
+// 'static, in either order. Against 'static, or with both elided, it is
+// the general error (oracle: rustc 1.8x, see tests/borrowck/*elided*).
+
+#[test]
+fn elided_lifetime_codes() {
+    case_p(
+        "
+struct H<'a> { &'a i32 }
+fn ra<'a>(&i32, &'a i32) -> &'a i32 {               // ERR E0621
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+fn st<'a>(&mut &'a i32, &i32) -> () {               // ERR E0621
+    bb0: {
+        (*_1) = copy _2;
+        _0 = const ();
+        return;
+    }
+}
+fn rev<'a>(&'a i32, &mut &i32) -> () {              // ERR E0621
+    bb0: {
+        (*_2) = copy _1;
+        _0 = const ();
+        return;
+    }
+}
+fn adt<'b>(H<'_>) -> &'b i32 {                      // ERR E0621
+    bb0: {
+        _0 = copy _1.0;
+        return;
+    }
+}
+fn deep<'a>(&&i32) -> &'a i32 {                     // ERR E0621
+    bb0: {
+        _0 = copy (*_1);
+        return;
+    }
+}
+fn both(&i32, &mut &i32) -> () {                    // ERR reject
+    bb0: {
+        (*_2) = copy _1;
+        _0 = const ();
+        return;
+    }
+}
+fn stat(&i32) -> &'static i32 {                     // ERR reject
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+fn ok<'a>(&'a i32, &i32) -> &'a i32 {
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}",
+    );
+}
+
 // ---- a loan back at its own borrow, around a loop ----
 //
 // With no StorageLive before it, a borrow can be the first point of its
@@ -2417,6 +2683,61 @@ fn declared<'a, 'b>(Q<'a, 'b>) -> &'b i32 {
 fn inferred<'a, 'b>(R<'a, 'b>) -> &'a i32 {
     bb0: {
         _0 = copy (*_1.0);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn adt_variance() {
+    // struct W<'a, 'b> { r: &'a mut &'b i32 }: invariant in 'b. Moving a W
+    // into another local keeps 'b: writing &b through the new one makes p
+    // hold b (E0597). struct R<'a> { r: &'a i32 } stays covariant.
+    case_lt(
+        "
+struct W<'a, 'b> { &'a mut &'b i32 }
+struct R<'a> { &'a i32 }
+fn main() -> () {
+    user _1: i32;
+    user mut _2: &i32;
+    user _3: i32;
+    user _4: W;
+    user _5: W;
+    temp _6: &mut &i32;
+    temp _7: &i32;
+    temp _8: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        StorageLive(_2);
+        _2 = &_1;
+        StorageLive(_3);
+        _3 = const 2;
+        _6 = &mut _2;
+        _4 = W { move _6 };
+        _5 = move _4;
+        _7 = &_3;                         // ERR E0597
+        (*_5.0) = move _7;
+        StorageDead(_3);
+        _8 = use_ref(copy _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}
+fn same<'a, 'b>(W<'a, 'b>) -> W<'a, 'a> where 'b: 'a {     // ERR reject
+    bb0: {
+        _0 = move _1;
+        return;
+    }
+}
+fn shorter<'a, 'b>(R<'b>) -> R<'a> where 'b: 'a {
+    bb0: {
+        _0 = move _1;
         return;
     }
 }",

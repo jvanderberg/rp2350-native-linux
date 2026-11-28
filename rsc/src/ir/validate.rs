@@ -256,7 +256,7 @@ impl<'a> V<'a> {
             Rvalue::Use(o) => self.op_ty(o),
             Rvalue::Ref(k, p) => {
                 let t = self.place_ty(p)?;
-                let m = if matches!(k, BorrowKind::Shared) { Mutbl::Not } else { Mutbl::Mut };
+                let m = if matches!(k, BorrowKind::Shared | BorrowKind::Fake) { Mutbl::Not } else { Mutbl::Mut };
                 self.find(TyKind::Ref(m, t))
             }
             Rvalue::Repeat(o, n) => {
@@ -333,7 +333,7 @@ impl<'a> V<'a> {
                 let t = self.place_ty(p)?;
                 self.op_ty(a);
                 self.op_ty(b);
-                let m = if matches!(k, BorrowKind::Shared) { Mutbl::Not } else { Mutbl::Mut };
+                let m = if matches!(k, BorrowKind::Shared | BorrowKind::Fake) { Mutbl::Not } else { Mutbl::Mut };
                 let inner = match tcx.kind(t).clone() {
                     TyKind::Array(e, _) | TyKind::Slice(e) => self.find(TyKind::Slice(e))?,
                     TyKind::Str => t,

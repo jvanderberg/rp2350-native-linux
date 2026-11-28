@@ -183,6 +183,8 @@ pub struct Cx<'a> {
     pub nregions: u32,
     /// Locals whose whole value is moved by `Move` (not Copy types).
     pub local_moves: bitset::BitSet,
+    /// The variances of the ADTs' lifetime parameters.
+    pub adt_var: places::AdtVariance,
 }
 
 impl<'a> Cx<'a> {

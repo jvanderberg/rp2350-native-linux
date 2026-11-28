@@ -699,6 +699,8 @@ impl Checker<'_, '_> {
             match &st.kind {
                 StmtKind::Assign(p, rv) => {
                     match rv {
+                        // A guard's fake borrow reads only the place itself.
+                        Rvalue::Ref(crate::ir::BorrowKind::Fake, q) => self.check_use(s, q, Use::Shallow, sp),
                         Rvalue::Ref(k, q) | Rvalue::Subslice(k, q, _, _) => {
                             self.check_use(s, q, Use::Deep, sp);
                             if *k != crate::ir::BorrowKind::Shared {
