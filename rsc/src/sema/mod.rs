@@ -57,6 +57,36 @@ pub struct Options {
     pub probe: Option<fn(Phase)>,
 }
 
+impl Options {
+    /// Overflow checks on, no probe.
+    pub fn new(edition: Edition) -> Options {
+        Options { edition, overflow_checks: true, probe: None }
+    }
+}
+
+/// Where analysis hands each function's IR as soon as it is built and
+/// validated (plan 4: one body at a time). Analysis keeps nothing of a
+/// body it has handed over. Bodies come in queue order (the source's
+/// functions as they are reached), then `rs_user_main`, then the
+/// synthesized functions (`rs.dbg.N`, `rs.eq.N`, `rs.str_eq`).
+pub trait BodySink {
+    /// `sy`: the names, for printing.
+    fn body(&mut self, tcx: &mut Tcx, sy: &Interner, body: Body);
+    /// Called once, when analysis reports its first error (bodies with no
+    /// errors of their own still come, to be checked).
+    fn failed(&mut self) {}
+}
+
+/// A sink that keeps every body (tests, and tools that want them all).
+#[derive(Default)]
+pub struct Collect(pub Vec<Body>);
+
+impl BodySink for Collect {
+    fn body(&mut self, _tcx: &mut Tcx, _sy: &Interner, body: Body) {
+        self.0.push(body);
+    }
+}
+
 /// Points in analysis a `probe` sees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -70,10 +100,10 @@ pub enum Phase {
     BodyEnd(FnId),
 }
 
-/// The result of analysis: the tables and one IR body per local function.
+/// The result of analysis: the tables and names (the bodies went to the
+/// `BodySink`).
 pub struct Crate {
     pub tcx: Tcx,
-    pub bodies: Vec<Body>,
     pub sy: Interner,
 }
 
@@ -272,7 +302,10 @@ pub struct Sema {
     /// Errors so far: bodies with errors build no IR.
     pub errors: u32,
     /// The IR, one body per local function, in no particular order.
+    /// Built and validated, not yet handed to the sink (one at a time).
     pub bodies: Vec<Body>,
+    /// Whether the sink has been told about the first error.
+    pub told_failed: bool,
     /// Synthesized functions whose bodies are still to be built.
     pub synth: Vec<FnId>,
 }
@@ -334,6 +367,7 @@ impl Sema {
             prim_consts: Vec::new(),
             errors: 0,
             bodies: Vec::new(),
+            told_failed: false,
             synth: Vec::new(),
         };
         s.init_prims();
@@ -649,19 +683,19 @@ pub fn int_name(i: IntTy) -> &'static str {
     }
 }
 
-/// Analyzes one file: pass 1, then every body. `diags` gets every
-/// diagnostic (parse errors included), sorted. None if there were errors.
-pub fn analyze(name: &str, src: Vec<u8>, opts: Options, diags: &mut Vec<Diag>) -> Option<Crate> {
+/// Analyzes one file: pass 1, then every body, each handed to `sink`.
+/// `diags` gets every diagnostic (parse errors included), sorted. None if
+/// there were errors.
+pub fn analyze(name: &str, src: Vec<u8>, opts: Options, diags: &mut Vec<Diag>, sink: &mut dyn BodySink) -> Option<Crate> {
     let mut s = Sema::new(opts, Interner::new());
-    let ok = s.run(name, src);
+    let ok = s.run(name, src, sink);
     let mut d = core::mem::take(&mut s.diags);
     crate::syntax::sort_diags(&mut d);
     diags.extend(d);
     if !ok {
         return None;
     }
-    let bodies = core::mem::take(&mut s.bodies);
-    Some(Crate { tcx: s.tcx, bodies, sy: s.sy })
+    Some(Crate { tcx: s.tcx, sy: s.sy })
 }
 
 impl Sema {
@@ -672,7 +706,19 @@ impl Sema {
         }
     }
 
-    pub fn run(&mut self, name: &str, src: Vec<u8>) -> bool {
+    /// Hands the bodies built so far to `sink`, and tells it about the
+    /// first error.
+    pub fn flush(&mut self, sink: &mut dyn BodySink) {
+        if self.errors > 0 && !self.told_failed {
+            self.told_failed = true;
+            sink.failed();
+        }
+        for b in core::mem::take(&mut self.bodies) {
+            sink.body(&mut self.tcx, &self.sy, b);
+        }
+    }
+
+    pub fn run(&mut self, name: &str, src: Vec<u8>, sink: &mut dyn BodySink) -> bool {
         use crate::syntax::ast::Ast;
         let file = FileId(self.srcs.len() as u32);
         let mut hdr = Ast::new();
@@ -680,6 +726,8 @@ impl Sema {
         self.tcx.files.push(crate::ty::SourceFile::new(String::from(name), &src));
         self.srcs.push(src);
         if crate::syntax::has_errors(&self.diags) {
+            self.errors += 1;
+            self.flush(sink);
             return false;
         }
         self.probe(Phase::Parsed);
@@ -687,6 +735,7 @@ impl Sema {
         drop(hdr);
         self.probe(Phase::Collected);
         if self.errors > 0 {
+            self.flush(sink);
             return false;
         }
         let mut body_ast = Ast::new();
@@ -697,11 +746,13 @@ impl Sema {
             body_ast.clear();
             self.probe(Phase::BodyStart(f));
             self.check_fn(f, &mut body_ast);
+            self.flush(sink);
             self.probe(Phase::BodyEnd(f));
         }
         if self.errors == 0 {
-            crate::ir::build::finish_synthesized_fns(self);
+            crate::ir::build::finish_synthesized_fns(self, sink);
         }
+        self.flush(sink);
         self.errors == 0
     }
 }
