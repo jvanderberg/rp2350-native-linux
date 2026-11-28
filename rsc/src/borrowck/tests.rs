@@ -2624,3 +2624,23 @@ fn walk_liveness_matches_dataflow() {
     }
     assert!(bodies > 100, "{bodies}");
 }
+
+/// The IR and borrowck diagnostics of the bodies of BC_FILE that get any:
+/// BC_FILE=x.rs cargo test --release --lib borrowck::tests::dump_ir -- --ignored --nocapture
+#[test]
+#[ignore]
+fn dump_ir() {
+    let f = std::env::var("BC_FILE").unwrap();
+    let src = std::fs::read(&f).unwrap();
+    let mut diags = Vec::new();
+    let opts = crate::sema::Options { edition: crate::syntax::Edition::E2021, overflow_checks: true, probe: None };
+    let k = crate::sema::analyze(&f, src, opts, &mut diags).unwrap();
+    for b in &k.bodies {
+        if !check_body(&k.tcx, b).is_empty() {
+            std::println!("{}", crate::ir::print::print_body(&k.tcx, &k.sy, b));
+            for d in check_body(&k.tcx, b) {
+                std::println!("{:?} {:?} {}", d.code, d.span, d.msg);
+            }
+        }
+    }
+}
