@@ -59,6 +59,8 @@ struct Cx {
     arm_locals: Vec<Option<Vec<Local>>>,
     fail: Fail,
     span: Sp,
+    /// The fake borrows held over the guards (read after each guard).
+    fakes: Vec<Local>,
 }
 
 impl<'a> B<'a> {
@@ -74,7 +76,26 @@ impl<'a> B<'a> {
             Place::local(l)
         };
         self.stmt(StmtKind_::FakeRead(place.clone()), span);
-        let mut cx = Cx { arm_bbs: Vec::new(), arm_locals: Vec::new(), fail: Fail::Error("E0004"), span: self.sp(scrut) };
+        // with guards: shallow fake borrows of the scrutinee place and of
+        // each place it reads through, so a guard can't write them (E0510)
+        let mut fakes = Vec::new();
+        if arms.iter().any(|a| a.guard.is_some()) && crate::sema::typeck::is_place(self.ast, scrut) {
+            let mut ps: Vec<Place> = Vec::new();
+            for (i, pr) in place.proj.iter().enumerate() {
+                if matches!(pr, Proj::Deref) {
+                    ps.push(Place { local: place.local, proj: place.proj[..i].to_vec() });
+                }
+            }
+            ps.push(place.clone());
+            for p in ps {
+                let t = self.place_ty(&p);
+                let rt = self.ty(TyKind::Ref(Mutbl::Not, t));
+                let l = self.temp(rt, span);
+                self.assign(Place::local(l), Rvalue::Ref(BorrowKind::Fake, p), span);
+                fakes.push(l);
+            }
+        }
+        let mut cx = Cx { arm_bbs: Vec::new(), arm_locals: Vec::new(), fail: Fail::Error("E0004"), span: self.sp(scrut), fakes };
         let mut rows = Vec::new();
         for (i, a) in arms.iter().enumerate() {
             cx.arm_bbs.push(self.new_block());
@@ -102,7 +123,7 @@ impl<'a> B<'a> {
     /// A destructuring `let` (and `for`'s pattern): must not fail.
     pub fn irrefutable(&mut self, pat: PatId, place: Place, span: Sp) {
         let ok = self.new_block();
-        let mut cx = Cx { arm_bbs: alloc::vec![ok], arm_locals: alloc::vec![None], fail: Fail::Error("E0005"), span };
+        let mut cx = Cx { arm_bbs: alloc::vec![ok], arm_locals: alloc::vec![None], fail: Fail::Error("E0005"), span, fakes: Vec::new() };
         self.match_failed = false;
         let rows = alloc::vec![Row { tests: alloc::vec![Test { place, pat, norm: false }], binds: Vec::new(), subs: Vec::new(), arm: 0, guard: None }];
         self.compile(rows, &mut cx);
@@ -118,7 +139,7 @@ impl<'a> B<'a> {
     /// bindings made), jumps to `else_bb` otherwise.
     pub fn refutable(&mut self, pat: PatId, place: Place, else_bb: Bb, span: Sp) {
         let ok = self.new_block();
-        let mut cx = Cx { arm_bbs: alloc::vec![ok], arm_locals: alloc::vec![None], fail: Fail::Goto(else_bb), span };
+        let mut cx = Cx { arm_bbs: alloc::vec![ok], arm_locals: alloc::vec![None], fail: Fail::Goto(else_bb), span, fakes: Vec::new() };
         let rows = alloc::vec![Row { tests: alloc::vec![Test { place, pat, norm: false }], binds: Vec::new(), subs: Vec::new(), arm: 0, guard: None }];
         self.compile(rows, &mut cx);
         self.cur = ok;
@@ -406,6 +427,10 @@ impl<'a> B<'a> {
                         let no = self.new_block();
                         self.push_scope();
                         self.cond(g, no);
+                        // the guard passed: the fake borrows end here
+                        for i in 0..cx.fakes.len() {
+                            self.stmt(StmtKind_::FakeRead(Place::local(cx.fakes[i])), cx.span);
+                        }
                         self.pop_scope(cx.span);
                         let target = cx.arm_bbs[r.arm];
                         self.goto(target, cx.span);
