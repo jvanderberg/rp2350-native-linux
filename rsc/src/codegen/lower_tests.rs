@@ -834,11 +834,48 @@ fn constidx() -> Prog {
     b = f.call(b, Callee::Fn(ends64), alloc::vec![cp(s64)], pl(r64));
     b = f.print_with(&mut c, b, fi64, cp(r64));
     b = f.print_with(&mut c, b, fi64, Operand::Copy(at(s64, alloc::vec![Proj::Deref, cix(2, 3, true)])));
-    let _ = us;
+    // Subslice: of an array, [T; to - from]
+    let sub = |from: u32, to: u32, from_end: bool| Proj::Subslice { from, to, from_end };
+    let fu32 = c.fmt_u32;
+    let arr3i = c.tcx.intern(TyKind::Array(i32t, 3));
+    let rarr3i = c.tcx.intern(TyKind::Ref(Mutbl::Not, arr3i));
+    let ra3 = f.tmp(rarr3i);
+    f.set(b, pl(ra3), Rvalue::Ref(BorrowKind::Shared, at(a, alloc::vec![sub(1, 4, false)])));
+    b = f.print_with(&mut c, b, fi32, Operand::Copy(at(ra3, alloc::vec![Proj::Deref, cix(0, 3, false)])));
+    let s2 = f.tmp(rsl);
+    f.set(b, pl(s2), Rvalue::Cast(CastKind::Unsize, cp(ra3), rsl));
+    b = f.call(b, Callee::Fn(last), alloc::vec![cp(s2)], pl(r));
+    b = f.print_with(&mut c, b, fi32, cp(r));
+    // of a slice, [from..len - to]: borrowed, and its Len
+    let (ts, n) = (f.tmp(rsl), f.tmp(us));
+    f.set(b, pl(ts), Rvalue::Ref(BorrowKind::Shared, at(s, alloc::vec![Proj::Deref, sub(1, 1, true)])));
+    f.set(b, pl(n), Rvalue::Len(at(ts, alloc::vec![Proj::Deref])));
+    b = f.print_with(&mut c, b, fu32, cp(n));
+    b = f.call(b, Callee::Fn(last), alloc::vec![cp(ts)], pl(r));
+    b = f.print_with(&mut c, b, fi32, cp(r));
+    f.set(b, pl(n), Rvalue::Len(at(s, alloc::vec![Proj::Deref, sub(1, 1, true)])));
+    b = f.print_with(&mut c, b, fu32, cp(n));
+    // a subslice of a subslice
+    let u = f.tmp(rsl);
+    f.set(b, pl(u), Rvalue::Ref(BorrowKind::Shared, at(ts, alloc::vec![Proj::Deref, sub(1, 0, true)])));
+    b = f.print_with(&mut c, b, fi32, Operand::Copy(at(u, alloc::vec![Proj::Deref, cix(0, 2, false)])));
+    f.set(b, pl(n), Rvalue::Len(at(ts, alloc::vec![Proj::Deref, sub(1, 0, true)])));
+    b = f.print_with(&mut c, b, fu32, cp(n));
+    // 12-byte elements
+    let u3 = f.tmp(rsl3);
+    f.set(b, pl(u3), Rvalue::Ref(BorrowKind::Shared, at(s3, alloc::vec![Proj::Deref, sub(1, 0, true)])));
+    b = f.call(b, Callee::Fn(mid3), alloc::vec![cp(u3)], pl(r));
+    b = f.print_with(&mut c, b, fi32, cp(r));
     f.ret(b);
     f.finish(&mut c);
     c.entry(main);
-    prog("constidx", c, "20\n50\n10\n10\n7\n20\n30\n50\n5\n9\n8589934587\n1099511627776\n", 0, None)
+    prog(
+        "constidx",
+        c,
+        "20\n50\n10\n10\n7\n20\n30\n50\n5\n9\n8589934587\n1099511627776\n20\n7\n3\n7\n3\n30\n2\n5\n",
+        0,
+        None,
+    )
 }
 
 pub(crate) fn programs() -> Vec<Prog> {
