@@ -1,0 +1,767 @@
+//! Format macros, panics and assertions as calls into the runtime
+//! (rsrt.h), and the functions semantic analysis synthesizes: `Debug::fmt`
+//! for each type that is printed with `{:?}` (rs.dbg.N), `rs.str_eq`, and
+//! the entry point `rs_user_main`.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use super::*;
+use crate::sema::fmt::{Count, Spec, F_PREC, F_WIDTH};
+use crate::sema::rt::{RtData, RtFn};
+use crate::sema::typeck::{FPiece, FmtPlan};
+use crate::sema::{CtorKind, FnInfo, FnSrc};
+use crate::syntax::ast::MacArgs;
+use crate::ty::{DataDef, FnDef, FnKind};
+
+/// Where a value is formatted to.
+#[derive(Clone)]
+enum Tgt {
+    /// A sink and a spec (`*mut u8`, `*const u8`).
+    Sink(Operand, Operand),
+    /// A formatter (`*mut rs_formatter` as `*mut u8`), inside Debug.
+    Fmtr(Operand),
+}
+
+fn new_synth(s: &mut Sema, name: &str, params: Vec<TyId>, ret: TyId, src: FnSrc) -> FnId {
+    let symbol = s.unique_symbol(name);
+    let sym = s.sy.intern(name.as_bytes());
+    s.tcx.fns.push(FnDef { name: sym, symbol, kind: FnKind::Local, params, ret, diverges: false, span: Sp::default(), file: FileId(0) });
+    s.fninfo.push(FnInfo { src, body: None, file: FileId(0), scope: s.prelude, params: Vec::new(), self_ty: None });
+    let f = FnId(s.tcx.fns.len() as u32 - 1);
+    s.synth.push(f);
+    f
+}
+
+/// The generated `Debug::fmt` of `ty`: `fn(*const u8, *mut u8) -> i32`.
+pub fn debug_fn(s: &mut Sema, ty: TyId) -> FnId {
+    if let Some(&(_, f)) = s.debug_fns.iter().find(|(t, _)| *t == ty) {
+        return f;
+    }
+    let p = s.p;
+    let name = cat(&["rs.dbg.", &crate::sema::num(ty.0 as u64)]);
+    let f = new_synth(s, &name, alloc::vec![p.ptr_c, p.ptr_m], p.i32_, FnSrc::Debug(ty));
+    s.debug_fns.push((ty, f));
+    f
+}
+
+pub fn str_eq_fn(s: &mut Sema) -> FnId {
+    if let Some(f) = s.str_eq {
+        return f;
+    }
+    let p = s.p;
+    let f = new_synth(s, "rs.str_eq", alloc::vec![p.str_ref, p.str_ref], p.bool_, FnSrc::StrEq);
+    s.str_eq = Some(f);
+    f
+}
+
+fn formatter_adt(s: &mut Sema) -> crate::ty::AdtId {
+    if let Some(a) = s.formatter {
+        return a;
+    }
+    let p = s.p;
+    let a = s.synthetic_struct(b"rs_formatter", &[(b"out", p.ptr_m), (b"spec", p.ptr_c)]);
+    s.formatter = Some(a);
+    a
+}
+
+fn spec_adt(s: &mut Sema) -> crate::ty::AdtId {
+    if let Some(a) = s.spec_adt {
+        return a;
+    }
+    let p = s.p;
+    let a = s.synthetic_struct(
+        b"rs_spec",
+        &[(b"fill", p.u32_), (b"width", p.u32_), (b"precision", p.u32_), (b"flags", p.u8_), (b"align", p.u8_), (b"ty", p.u8_), (b"reserved", p.u8_)],
+    );
+    s.spec_adt = Some(a);
+    a
+}
+
+/// Builds the entry point and every synthesized body still to do.
+pub fn finish_synthesized_fns(s: &mut Sema) {
+    if let Some(main) = s.tcx.lang.main {
+        let p = s.p;
+        let symbol = String::from("rs_user_main");
+        let sym = s.sy.intern(b"rs_user_main");
+        s.tcx.fns.push(FnDef { name: sym, symbol, kind: FnKind::Local, params: Vec::new(), ret: p.i32_, diverges: false, span: Sp::default(), file: FileId(0) });
+        s.fninfo.push(FnInfo { src: FnSrc::Entry, body: None, file: FileId(0), scope: s.prelude, params: Vec::new(), self_ty: None });
+        let f = FnId(s.tcx.fns.len() as u32 - 1);
+        s.tcx.lang.entry = Some(f);
+        if check_main(s, main) {
+            let body = build_entry(s, f, main);
+            s.push_body(body);
+        }
+    }
+    let ast = Ast::new();
+    let t = Tables::default();
+    let mut i = 0;
+    while i < s.synth.len() {
+        let f = s.synth[i];
+        i += 1;
+        let src = s.fninfo[f.0 as usize].src;
+        let body = match src {
+            FnSrc::Debug(ty) => build_debug(s, &ast, &t, f, ty),
+            FnSrc::StrEq => build_str_eq(s, &ast, &t, f),
+            _ => continue,
+        };
+        s.push_body(body);
+    }
+}
+
+fn check_main(s: &mut Sema, main: FnId) -> bool {
+    let fd = s.tcx.func(main);
+    let (span, file, np, ret) = (fd.span, fd.file, fd.params.len(), fd.ret);
+    if np != 0 {
+        s.error(file, span, Some("E0580"), String::from("`main` function has wrong type: it takes no arguments"));
+        return false;
+    }
+    let p = s.p;
+    if ret == p.unit || ret == p.never {
+        return true;
+    }
+    if let TyKind::Adt(a, args) = s.tcx.kind(ret) {
+        if Some(*a) == s.tcx.lang.result && args[0] == p.unit {
+            return true;
+        }
+    }
+    let m = cat(&["`main` has invalid return type `", &s.ty_str(ret), "`"]);
+    s.error(file, span, Some("E0277"), m);
+    false
+}
+
+fn build_entry(s: &mut Sema, f: FnId, main: FnId) -> Body {
+    let ast = Ast::new();
+    let t = Tables::default();
+    let p = s.p;
+    let mret = s.tcx.func(main).ret;
+    let span = s.tcx.func(main).span;
+    let mut b = B::new(s, &ast, &t, f, FileId(0), span, p.i32_);
+    b.push_scope();
+    let r = b.temp(mret, span);
+    let div = b.s.tcx.func(main).diverges;
+    b.call_into(Callee::Fn(main), Vec::new(), Place::local(r), div, span);
+    if let TyKind::Adt(a, args) = b.s.tcx.kind(mret).clone() {
+        let _ = a;
+        let isz = p.isize_;
+        let d = b.rv_temp(Rvalue::Discriminant(Place::local(r)), isz, span);
+        let ok = b.new_block();
+        let err = b.new_block();
+        b.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(d)), targets: alloc::vec![(0, ok)], otherwise: err }, span);
+        b.cur = err;
+        let e = proj(&proj(&Place::local(r), Proj::Downcast(1)), Proj::Field(0));
+        let et = args[1];
+        let rf = b.ty(TyKind::Ref(Mutbl::Not, et));
+        let er = b.rv_temp(Rvalue::Ref(BorrowKind::Shared, e), rf, span);
+        let ep = b.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Copy(Place::local(er)), p.ptr_c), p.ptr_c, span);
+        let df = debug_fn(b.s, et);
+        let ff = b.s.fmt_fn_ty();
+        let me = b.s.rt_fn(RtFn::MainErr);
+        b.call(me, alloc::vec![Operand::Copy(Place::local(ep)), Operand::Const(Const { ty: ff, kind: ConstKind::FnAddr(df) })], span);
+        b.cur = ok;
+    }
+    b.assign(Place::local(RETURN_PLACE), Rvalue::Use(b.c_int(p.i32_, 0)), span);
+    b.pop_scope(span);
+    b.term(TermKind::Return, span);
+    b.finish()
+}
+
+fn build_str_eq(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId) -> Body {
+    let p = s.p;
+    let sp = Sp::default();
+    let mut b = B::new(s, ast, t, f, FileId(0), sp, p.bool_);
+    let a = b.new_local(p.str_ref, LocalKind::Arg, false, None, sp);
+    let c = b.new_local(p.str_ref, LocalKind::Arg, false, None, sp);
+    b.body.arg_count = 2;
+    b.push_scope();
+    let ab = b.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Copy(Place::local(a)), p.bytes_ref), p.bytes_ref, sp);
+    let cb = b.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Copy(Place::local(c)), p.bytes_ref), p.bytes_ref, sp);
+    let la = b.rv_temp(Rvalue::Len(proj(&Place::local(ab), Proj::Deref)), p.usize_, sp);
+    let lc = b.rv_temp(Rvalue::Len(proj(&Place::local(cb), Proj::Deref)), p.usize_, sp);
+    let ne = b.rv_temp(Rvalue::BinOp(BinOp::Ne, Operand::Copy(Place::local(la)), Operand::Copy(Place::local(lc))), p.bool_, sp);
+    let no = b.new_block();
+    let yes = b.new_block();
+    let start = b.new_block();
+    b.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(ne)), targets: alloc::vec![(0, start)], otherwise: no }, sp);
+    b.cur = start;
+    let i = b.temp(p.usize_, sp);
+    b.assign(Place::local(i), Rvalue::Use(b.c_usize(0)), sp);
+    let head = b.new_block();
+    b.goto(head, sp);
+    b.cur = head;
+    let more = b.rv_temp(Rvalue::BinOp(BinOp::Lt, Operand::Copy(Place::local(i)), Operand::Copy(Place::local(la))), p.bool_, sp);
+    let body = b.new_block();
+    b.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(more)), targets: alloc::vec![(0, yes)], otherwise: body }, sp);
+    b.cur = body;
+    let x = proj(&proj(&Place::local(ab), Proj::Deref), Proj::Index(i));
+    let y = proj(&proj(&Place::local(cb), Proj::Deref), Proj::Index(i));
+    let d = b.rv_temp(Rvalue::BinOp(BinOp::Ne, Operand::Copy(x), Operand::Copy(y)), p.bool_, sp);
+    let step = b.new_block();
+    b.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(d)), targets: alloc::vec![(0, step)], otherwise: no }, sp);
+    b.cur = step;
+    b.assign(Place::local(i), Rvalue::BinOp(BinOp::Add, Operand::Copy(Place::local(i)), b.c_usize(1)), sp);
+    b.goto(head, sp);
+    let done = b.new_block();
+    b.cur = no;
+    b.assign(Place::local(RETURN_PLACE), Rvalue::Use(b.c_bool(false)), sp);
+    b.goto(done, sp);
+    b.cur = yes;
+    b.assign(Place::local(RETURN_PLACE), Rvalue::Use(b.c_bool(true)), sp);
+    b.goto(done, sp);
+    b.cur = done;
+    b.pop_scope(sp);
+    b.term(TermKind::Return, sp);
+    b.finish()
+}
+
+fn build_debug(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId) -> Body {
+    let p = s.p;
+    let sp = Sp::default();
+    let mut b = B::new(s, ast, t, f, FileId(0), sp, p.i32_);
+    let selfp = b.new_local(p.ptr_c, LocalKind::Arg, false, None, sp);
+    let fp = b.new_local(p.ptr_m, LocalKind::Arg, false, None, sp);
+    b.body.arg_count = 2;
+    b.push_scope();
+    let tp = b.ty(TyKind::RawPtr(Mutbl::Not, ty));
+    let sl = b.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Copy(Place::local(selfp)), tp), tp, sp);
+    let val = proj(&Place::local(sl), Proj::Deref);
+    let g = Operand::Copy(Place::local(fp));
+    let ret = Place::local(RETURN_PLACE);
+    b.debug_body(val, ty, g, ret);
+    b.pop_scope(sp);
+    b.term(TermKind::Return, sp);
+    b.finish()
+}
+
+impl<'a> B<'a> {
+    fn rt(&mut self, f: RtFn, args: Vec<Operand>, span: Sp) -> Local {
+        let id = self.s.rt_fn(f);
+        self.call(id, args, span)
+    }
+
+    fn ptr_of(&mut self, place: Place, ty: TyId, m: Mutbl, span: Sp) -> Operand {
+        let p = self.s.p;
+        let rt = self.ty(TyKind::Ref(m, ty));
+        let bk = if m == Mutbl::Mut { BorrowKind::Mut } else { BorrowKind::Shared };
+        let r = self.rv_temp(Rvalue::Ref(bk, place), rt, span);
+        let to = if m == Mutbl::Mut { p.ptr_m } else { p.ptr_c };
+        let c = self.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Move(Place::local(r)), to), to, span);
+        Operand::Move(Place::local(c))
+    }
+
+    /// `out` and `spec` of a formatter pointer.
+    fn fmtr_parts(&mut self, g: Operand, span: Sp) -> (Operand, Operand) {
+        let a = formatter_adt(self.s);
+        let at = self.ty(TyKind::Adt(a, Vec::new()));
+        let pt = self.ty(TyKind::RawPtr(Mutbl::Mut, at));
+        let gl = self.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, g, pt), pt, span);
+        let d = proj(&Place::local(gl), Proj::Deref);
+        (Operand::Copy(proj(&d, Proj::Field(0))), Operand::Copy(proj(&d, Proj::Field(1))))
+    }
+
+    /// Formats the value at `place` (type `ty`) with Display or Debug.
+    /// The fmt function's result goes to `ret` if given.
+    fn fmt_value(&mut self, tgt: Tgt, place: Place, ty: TyId, debug: bool, ret: Option<Place>, span: Sp) {
+        let p = self.s.p;
+        let k = self.s.tcx.kind(ty).clone();
+        let scalar = |b: &mut B, tgt: &Tgt| -> (Operand, Operand) {
+            match tgt {
+                Tgt::Sink(w, s) => (w.clone(), s.clone()),
+                Tgt::Fmtr(g) => b.fmtr_parts(g.clone(), span),
+            }
+        };
+        let r = match k {
+            TyKind::Ref(_, inner) if *self.s.tcx.kind(inner) == TyKind::Str => {
+                let (w, s) = scalar(self, &tgt);
+                self.rt(RtFn::FmtStr, alloc::vec![w, s, Operand::Copy(place)], span)
+            }
+            TyKind::Str => {
+                let (w, s) = scalar(self, &tgt);
+                let sr = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, place), p.str_ref, span);
+                self.rt(RtFn::FmtStr, alloc::vec![w, s, Operand::Move(Place::local(sr))], span)
+            }
+            TyKind::Ref(_, inner) if !matches!(self.s.tcx.kind(inner), TyKind::Slice(_)) => {
+                return self.fmt_value(tgt, proj(&place, Proj::Deref), inner, debug, ret, span);
+            }
+            TyKind::Int(it) => {
+                let (w, s) = scalar(self, &tgt);
+                let v = Operand::Copy(place);
+                let (f, arg) = match it {
+                    IntTy::I8 => (RtFn::FmtI8, Some(p.i32_)),
+                    IntTy::I16 => (RtFn::FmtI16, Some(p.i32_)),
+                    IntTy::I32 => (RtFn::FmtI32, None),
+                    IntTy::Isize => (RtFn::FmtI32, Some(p.i32_)),
+                    IntTy::U8 | IntTy::U16 | IntTy::Usize => (RtFn::FmtU32, Some(p.u32_)),
+                    IntTy::U32 => (RtFn::FmtU32, None),
+                    IntTy::I64 => (RtFn::FmtI64, None),
+                    IntTy::U64 => (RtFn::FmtU64, None),
+                };
+                let v = match arg {
+                    Some(to) => Operand::Move(Place::local(self.rv_temp(Rvalue::Cast(CastKind::IntToInt, v, to), to, span))),
+                    None => v,
+                };
+                self.rt(f, alloc::vec![w, s, v], span)
+            }
+            TyKind::Bool | TyKind::Char => {
+                let (w, s) = scalar(self, &tgt);
+                let v = self.rv_temp(Rvalue::Cast(CastKind::IntToInt, Operand::Copy(place), p.u32_), p.u32_, span);
+                let f = if k == TyKind::Bool { RtFn::FmtBool } else { RtFn::FmtChar };
+                self.rt(f, alloc::vec![w, s, Operand::Move(Place::local(v))], span)
+            }
+            TyKind::Float(ft) => {
+                let (w, s) = scalar(self, &tgt);
+                let f = if ft == FloatTy::F32 { RtFn::FmtF32 } else { RtFn::FmtF64 };
+                self.rt(f, alloc::vec![w, s, Operand::Copy(place)], span)
+            }
+            TyKind::Never => return,
+            _ => {
+                let _ = debug;
+                let df = debug_fn(self.s, ty);
+                let selfp = self.ptr_of(place, ty, Mutbl::Not, span);
+                let g = match tgt {
+                    Tgt::Fmtr(g) => g,
+                    Tgt::Sink(w, s) => {
+                        let a = formatter_adt(self.s);
+                        let at = self.ty(TyKind::Adt(a, Vec::new()));
+                        let fl = self.rv_temp(Rvalue::Aggregate(AggKind::Adt(a, 0, Vec::new()), alloc::vec![w, s]), at, span);
+                        self.ptr_of(Place::local(fl), at, Mutbl::Mut, span)
+                    }
+                };
+                self.call(df, alloc::vec![selfp, g], span)
+            }
+        };
+        if let Some(ret) = ret {
+            self.assign(ret, Rvalue::Use(Operand::Move(Place::local(r))), span);
+        }
+    }
+
+    /// The body of Debug::fmt for the value at `val` of type `ty`.
+    fn debug_body(&mut self, val: Place, ty: TyId, g: Operand, ret: Place) {
+        let sp = Sp::default();
+        let p = self.s.p;
+        let k = self.s.tcx.kind(ty).clone();
+        let dbg_ty = self.ty(TyKind::Array(p.u32_, 8));
+        match k {
+            TyKind::Tuple(ts) if ts.is_empty() => {
+                let s = self.c_str(b"()");
+                let r = self.rt(RtFn::FmtPad, alloc::vec![g, s], sp);
+                self.assign(ret, Rvalue::Use(Operand::Move(Place::local(r))), sp);
+            }
+            TyKind::Tuple(ts) => {
+                let d = self.temp(dbg_ty, sp);
+                let dp = self.ptr_of(Place::local(d), dbg_ty, Mutbl::Mut, sp);
+                let dl = self.to_temp(dp, p.ptr_m, sp);
+                let name = self.c_str(b"");
+                self.rt(RtFn::DbgTupleBegin, alloc::vec![Operand::Copy(Place::local(dl)), g, name], sp);
+                for (i, &ft) in ts.iter().enumerate() {
+                    let e = self.rt(RtFn::DbgEntry, alloc::vec![Operand::Copy(Place::local(dl))], sp);
+                    self.fmt_value(Tgt::Fmtr(Operand::Copy(Place::local(e))), proj(&val, Proj::Field(i as u32)), ft, true, None, sp);
+                }
+                let r = self.rt(RtFn::DbgEnd, alloc::vec![Operand::Copy(Place::local(dl))], sp);
+                self.assign(ret, Rvalue::Use(Operand::Move(Place::local(r))), sp);
+            }
+            TyKind::Array(el, _) => self.debug_list(val, el, false, g, ret),
+            TyKind::Ref(_, inner) if matches!(self.s.tcx.kind(inner), TyKind::Slice(_)) => {
+                let TyKind::Slice(el) = *self.s.tcx.kind(inner) else { return };
+                self.debug_list(proj(&val, Proj::Deref), el, true, g, ret)
+            }
+            TyKind::Adt(a, args) => {
+                let ad = self.s.tcx.adt(a);
+                if ad.kind == AdtKind::Struct {
+                    self.debug_variant(val, a, &args, 0, g, ret);
+                    return;
+                }
+                let nv = ad.variants.len();
+                let isz = p.isize_;
+                let d = self.rv_temp(Rvalue::Discriminant(val.clone()), isz, sp);
+                let join = self.new_block();
+                let mut targets = Vec::new();
+                let mut bbs = Vec::new();
+                for v in 0..nv {
+                    let bb = self.new_block();
+                    let discr = self.s.tcx.adt(a).variants[v].discr;
+                    targets.push(((discr as i32) as u32 as u64, bb));
+                    bbs.push(bb);
+                }
+                let otherwise = self.new_block();
+                self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(d)), targets, otherwise }, sp);
+                self.cur = otherwise;
+                self.term(TermKind::Unreachable, sp);
+                for v in 0..nv {
+                    self.cur = bbs[v];
+                    self.debug_variant(proj(&val, Proj::Downcast(v as u32)), a, &args, v as u32, g.clone(), ret.clone());
+                    self.goto(join, sp);
+                }
+                self.cur = join;
+            }
+            _ => self.fmt_value(Tgt::Fmtr(g), val, ty, true, Some(ret), sp),
+        }
+    }
+
+    fn debug_variant(&mut self, val: Place, a: crate::ty::AdtId, args: &[TyId], v: u32, g: Operand, ret: Place) {
+        let sp = Sp::default();
+        let p = self.s.p;
+        let dbg_ty = self.ty(TyKind::Array(p.u32_, 8));
+        let vd = self.s.tcx.adt(a).variants[v as usize].clone();
+        let name = self.s.name(vd.name).as_bytes().to_vec();
+        let ctor = self.s.adtinfo[a.0 as usize].ctors[v as usize];
+        if ctor == CtorKind::Unit {
+            let (w, _) = self.fmtr_parts(g, sp);
+            let s = self.c_str(&name);
+            let r = self.rt(RtFn::Write, alloc::vec![w, s], sp);
+            self.assign(ret, Rvalue::Use(Operand::Move(Place::local(r))), sp);
+            return;
+        }
+        let d = self.temp(dbg_ty, sp);
+        let dp = self.ptr_of(Place::local(d), dbg_ty, Mutbl::Mut, sp);
+        let dl = self.to_temp(dp, p.ptr_m, sp);
+        let ns = self.c_str(&name);
+        let begin = if ctor == CtorKind::Named { RtFn::DbgStructBegin } else { RtFn::DbgTupleBegin };
+        self.rt(begin, alloc::vec![Operand::Copy(Place::local(dl)), g, ns], sp);
+        for (i, fd) in vd.fields.iter().enumerate() {
+            let e = match fd.name {
+                Some(n) if ctor == CtorKind::Named => {
+                    let fs = self.s.name(n).as_bytes().to_vec();
+                    let fsl = self.c_str(&fs);
+                    self.rt(RtFn::DbgField, alloc::vec![Operand::Copy(Place::local(dl)), fsl], sp)
+                }
+                _ => self.rt(RtFn::DbgEntry, alloc::vec![Operand::Copy(Place::local(dl))], sp),
+            };
+            let ft = self.s.tcx.field_ty(a, args, v, i as u32);
+            self.fmt_value(Tgt::Fmtr(Operand::Copy(Place::local(e))), proj(&val, Proj::Field(i as u32)), ft, true, None, sp);
+        }
+        let r = self.rt(RtFn::DbgEnd, alloc::vec![Operand::Copy(Place::local(dl))], sp);
+        self.assign(ret, Rvalue::Use(Operand::Move(Place::local(r))), sp);
+    }
+
+    /// `[a, b, c]` for an array or slice place.
+    fn debug_list(&mut self, val: Place, el: TyId, _slice: bool, g: Operand, ret: Place) {
+        let sp = Sp::default();
+        let p = self.s.p;
+        let dbg_ty = self.ty(TyKind::Array(p.u32_, 8));
+        let d = self.temp(dbg_ty, sp);
+        let dp = self.ptr_of(Place::local(d), dbg_ty, Mutbl::Mut, sp);
+        let dl = self.to_temp(dp, p.ptr_m, sp);
+        self.rt(RtFn::DbgListBegin, alloc::vec![Operand::Copy(Place::local(dl)), g], sp);
+        let len = self.len_of(&val, sp);
+        let i = self.temp(p.usize_, sp);
+        self.assign(Place::local(i), Rvalue::Use(self.c_usize(0)), sp);
+        let head = self.new_block();
+        let exit = self.new_block();
+        self.goto(head, sp);
+        self.cur = head;
+        let more = self.rv_temp(Rvalue::BinOp(BinOp::Lt, Operand::Copy(Place::local(i)), len), p.bool_, sp);
+        let body = self.new_block();
+        self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(more)), targets: alloc::vec![(0, exit)], otherwise: body }, sp);
+        self.cur = body;
+        let e = self.rt(RtFn::DbgEntry, alloc::vec![Operand::Copy(Place::local(dl))], sp);
+        self.fmt_value(Tgt::Fmtr(Operand::Copy(Place::local(e))), proj(&val, Proj::Index(i)), el, true, None, sp);
+        self.assign(Place::local(i), Rvalue::BinOp(BinOp::Add, Operand::Copy(Place::local(i)), self.c_usize(1)), sp);
+        self.goto(head, sp);
+        self.cur = exit;
+        let r = self.rt(RtFn::DbgEnd, alloc::vec![Operand::Copy(Place::local(dl))], sp);
+        self.assign(ret, Rvalue::Use(Operand::Move(Place::local(r))), sp);
+    }
+
+    // ------------------------------------------------------------ macros
+
+    pub fn macro_expr(&mut self, dest: Place, e: ExprId, m: crate::syntax::ast::MacroId) {
+        let mc = self.ast[m];
+        let span = mc.sp;
+        let p = self.s.p;
+        let segs = self.ast.list(self.ast[mc.path].segs);
+        let name = segs.last().map(|s| s.name);
+        let name: Vec<u8> = name.map(|n| self.s.sy.get(n).to_vec()).unwrap_or_default();
+        let plan = self.t.fmt(m.index() as u32).cloned();
+        let pre: Vec<ExprId> = match mc.args {
+            MacArgs::Format { pre, .. } => self.ast.list(pre).to_vec(),
+            _ => Vec::new(),
+        };
+        if let MacArgs::Matches(x, pat, guard) = mc.args {
+            let place = if crate::sema::typeck::is_place(self.ast, x) {
+                self.place_adj(x)
+            } else {
+                let xt = self.ety(x);
+                let l = self.temp(xt, span);
+                self.expr_into(Place::local(l), x);
+                Place::local(l)
+            };
+            let no = self.new_block();
+            let join = self.new_block();
+            self.push_scope();
+            self.refutable(pat, place, no, span);
+            if let Some(g) = guard {
+                self.cond(g, no);
+            }
+            self.pop_scope(span);
+            self.assign(dest.clone(), Rvalue::Use(self.c_bool(true)), span);
+            self.goto(join, span);
+            self.cur = no;
+            self.assign(dest, Rvalue::Use(self.c_bool(false)), span);
+            self.goto(join, span);
+            self.cur = join;
+            return;
+        }
+        match &name[..] {
+            b"println" | b"print" | b"eprintln" | b"eprint" => {
+                let err = name.starts_with(b"e");
+                let nl = name.ends_with(b"ln");
+                let d = self.s.rt_data(if err { RtData::Stderr } else { RtData::Stdout });
+                let w = self.c_data(d, p.ptr_m);
+                let plan = plan.unwrap_or_default();
+                self.write_fmt(w, &plan, nl, span);
+                self.assign(dest, Rvalue::Use(self.c_unit()), span);
+            }
+            b"panic" | b"unreachable" | b"todo" | b"unimplemented" => {
+                let (base, sep): (&[u8], &[u8]) = match &name[..] {
+                    b"panic" => (b"explicit panic", b""),
+                    b"unreachable" => (b"internal error: entered unreachable code", b": "),
+                    b"todo" => (b"not yet implemented", b": "),
+                    _ => (b"not implemented", b": "),
+                };
+                self.panic_with(plan.as_ref(), base, sep, span);
+            }
+            b"assert" | b"debug_assert" => {
+                let Some(&c) = pre.first() else { return };
+                let ok = self.new_block();
+                let fail = self.new_block();
+                let co = self.operand(c);
+                self.term(TermKind::SwitchInt { discr: co, targets: alloc::vec![(0, fail)], otherwise: ok }, span);
+                self.cur = fail;
+                let mut msg = b"assertion failed: ".to_vec();
+                msg.extend_from_slice(&stringify(self.s.lit_text(self.file, self.sp(c))));
+                match plan.as_ref() {
+                    Some(pl) => self.panic_fmt(pl, b"", span),
+                    None => self.panic_str(&msg, span),
+                }
+                self.cur = ok;
+                self.assign(dest, Rvalue::Use(self.c_unit()), span);
+            }
+            b"assert_eq" | b"assert_ne" | b"debug_assert_eq" | b"debug_assert_ne" => {
+                if pre.len() != 2 {
+                    return;
+                }
+                let ne = name.ends_with(b"_ne");
+                let ty = self.ety(pre[0]);
+                let la = self.arg_place(pre[0], span);
+                let lb = self.arg_place(pre[1], span);
+                let rv = self.binop(crate::syntax::ast::BinOp::Eq, Operand::Copy(la.clone()), Operand::Copy(lb.clone()), ty, span);
+                let c = self.rv_temp(rv, p.bool_, span);
+                let ok = self.new_block();
+                let fail = self.new_block();
+                let (t0, t1) = if ne { (ok, fail) } else { (fail, ok) };
+                self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(c)), targets: alloc::vec![(0, t0)], otherwise: t1 }, span);
+                self.cur = fail;
+                let lp = self.ptr_of(la, ty, Mutbl::Not, span);
+                let rp = self.ptr_of(lb, ty, Mutbl::Not, span);
+                let df = debug_fn(self.s, ty);
+                let ff = self.s.fmt_fn_ty();
+                let dfo = Operand::Const(Const { ty: ff, kind: ConstKind::FnAddr(df) });
+                match plan.as_ref() {
+                    None => {
+                        let loc = self.loc(span);
+                        let op = self.c_int(p.u32_, ne as u64);
+                        self.rt(RtFn::PanicAssert, alloc::vec![op, lp, dfo.clone(), rp, dfo, loc], span);
+                    }
+                    Some(pl) => {
+                        let loc = self.loc(span);
+                        let w = self.rt(RtFn::PanicBegin, alloc::vec![loc], span);
+                        let wo = Operand::Copy(Place::local(w));
+                        let head: &[u8] = if ne { b"assertion `left != right` failed: " } else { b"assertion `left == right` failed: " };
+                        let hs = self.c_str(head);
+                        self.rt(RtFn::Write, alloc::vec![wo.clone(), hs], span);
+                        self.write_fmt(wo, pl, false, span);
+                        self.rt(RtFn::PanicAssertEnd, alloc::vec![lp, dfo.clone(), rp, dfo], span);
+                    }
+                }
+                self.cur = ok;
+                self.assign(dest, Rvalue::Use(self.c_unit()), span);
+            }
+            _ => {
+                let _ = e;
+            }
+        }
+    }
+
+    fn loc(&mut self, span: Sp) -> Operand {
+        let d = self.s.loc_data(self.file, span.lo);
+        self.c_data(d, self.s.p.ptr_c)
+    }
+
+    fn panic_str(&mut self, msg: &[u8], span: Sp) {
+        let s = self.c_str(msg);
+        let loc = self.loc(span);
+        self.rt(RtFn::PanicStr, alloc::vec![s, loc], span);
+    }
+
+    /// A panic with a formatted message after `prefix`.
+    fn panic_fmt(&mut self, plan: &FmtPlan, prefix: &[u8], span: Sp) {
+        let loc = self.loc(span);
+        let w = self.rt(RtFn::PanicBegin, alloc::vec![loc], span);
+        let wo = Operand::Copy(Place::local(w));
+        if !prefix.is_empty() {
+            let s = self.c_str(prefix);
+            self.rt(RtFn::Write, alloc::vec![wo.clone(), s], span);
+        }
+        self.write_fmt(wo, plan, false, span);
+        self.rt(RtFn::PanicEnd, Vec::new(), span);
+    }
+
+    fn panic_with(&mut self, plan: Option<&FmtPlan>, base: &[u8], sep: &[u8], span: Sp) {
+        match plan {
+            None => self.panic_str(base, span),
+            Some(pl) => {
+                // a literal message needs no formatting
+                if pl.pieces.iter().all(|x| matches!(x, FPiece::Lit(_))) {
+                    let mut msg = Vec::new();
+                    if !sep.is_empty() {
+                        msg.extend_from_slice(base);
+                        msg.extend_from_slice(sep);
+                    }
+                    for x in pl.pieces.iter() {
+                        if let FPiece::Lit(b) = x {
+                            msg.extend_from_slice(b);
+                        }
+                    }
+                    self.panic_str(&msg, span);
+                } else {
+                    let mut prefix = Vec::new();
+                    if !sep.is_empty() {
+                        prefix.extend_from_slice(base);
+                        prefix.extend_from_slice(sep);
+                    }
+                    self.panic_fmt(pl, &prefix, span);
+                }
+            }
+        }
+    }
+
+    /// A place holding the value of format argument `x`.
+    fn arg_place(&mut self, x: ExprId, span: Sp) -> Place {
+        if crate::sema::typeck::is_place(self.ast, x) && self.t.adj(x) == Adjust::default() {
+            return self.place(x);
+        }
+        let ty = self.adjusted_ty(x, self.ety(x));
+        let l = self.temp(ty, span);
+        self.expr_into(Place::local(l), x);
+        Place::local(l)
+    }
+
+    /// The pieces of `plan` to sink `w`; `nl` appends a newline.
+    fn write_fmt(&mut self, w: Operand, plan: &FmtPlan, nl: bool, span: Sp) {
+        let mut places = Vec::new();
+        let mut tys = Vec::new();
+        for a in plan.args.iter() {
+            match *a {
+                crate::sema::typeck::FmtSrc::Expr(x) => {
+                    tys.push(self.adjusted_ty(x, self.ety(x)));
+                    places.push(self.arg_place(x, span));
+                }
+                crate::sema::typeck::FmtSrc::Var(v) => {
+                    tys.push(self.t.vars[v as usize].ty);
+                    places.push(Place::local(self.var(v, span)));
+                }
+                crate::sema::typeck::FmtSrc::Const(c) => {
+                    let ty = self.s.consts[c.0 as usize].ty;
+                    let l = self.temp(ty, span);
+                    let v = self.s.const_value(c).unwrap_or(CVal::Agg(Vec::new()));
+                    self.cval_into(Place::local(l), &v, ty, span);
+                    tys.push(ty);
+                    places.push(Place::local(l));
+                }
+            }
+        }
+        let mut pieces = plan.pieces.clone();
+        if nl {
+            match pieces.last_mut() {
+                Some(FPiece::Lit(b)) => b.push(b'\n'),
+                _ => pieces.push(FPiece::Lit(alloc::vec![b'\n'])),
+            }
+        }
+        for pc in pieces.iter() {
+            match pc {
+                FPiece::Lit(b) => {
+                    let s = self.c_str(b);
+                    self.rt(RtFn::Write, alloc::vec![w.clone(), s], span);
+                }
+                FPiece::Arg { arg, spec, width, prec } => {
+                    let wp = width.map(|i| places[i as usize].clone());
+                    let pp = prec.map(|i| places[i as usize].clone());
+                    let so = self.spec_operand(spec, wp, pp, span);
+                    let i = *arg as usize;
+                    self.fmt_value(Tgt::Sink(w.clone(), so), places[i].clone(), tys[i], spec.ty == b'?', None, span);
+                }
+            }
+        }
+    }
+
+    fn spec_operand(&mut self, spec: &Spec, width: Option<Place>, prec: Option<Place>, span: Sp) -> Operand {
+        let p = self.s.p;
+        if width.is_some() || prec.is_some() {
+            let a = spec_adt(self.s);
+            let at = self.ty(TyKind::Adt(a, Vec::new()));
+            let cnt = |b: &mut B, c: Count, pl: Option<Place>| -> Operand {
+                match (c, pl) {
+                    (_, Some(pl)) => {
+                        let l = b.rv_temp(Rvalue::Cast(CastKind::IntToInt, Operand::Copy(pl), p.u32_), p.u32_, span);
+                        Operand::Move(Place::local(l))
+                    }
+                    (Count::Is(n), None) => b.c_int(p.u32_, n as u64),
+                    _ => b.c_int(p.u32_, 0),
+                }
+            };
+            let wo = cnt(self, spec.width, width);
+            let po = cnt(self, spec.prec, prec);
+            let ops = alloc::vec![
+                self.c_int(p.u32_, spec.fill as u64),
+                wo,
+                po,
+                self.c_int(p.u8_, spec.flags as u64),
+                self.c_int(p.u8_, spec.align as u64),
+                self.c_int(p.u8_, spec.ty as u64),
+                self.c_int(p.u8_, 0),
+            ];
+            let l = self.rv_temp(Rvalue::Aggregate(AggKind::Adt(a, 0, Vec::new()), ops), at, span);
+            return self.ptr_of(Place::local(l), at, Mutbl::Not, span);
+        }
+        if spec.is_plain() {
+            let d = self.s.rt_data(if spec.ty == b'?' { RtData::SpecDebug } else { RtData::SpecDisplay });
+            return self.c_data(d, p.ptr_c);
+        }
+        let num = |c: Count| match c {
+            Count::Is(n) => n,
+            _ => 0,
+        };
+        let def = DataDef::Spec {
+            fill: spec.fill,
+            width: num(spec.width),
+            precision: num(spec.prec),
+            flags: spec.flags & !(if spec.width == Count::None { F_WIDTH } else { 0 }) & !(if spec.prec == Count::None { F_PREC } else { 0 }),
+            align: spec.align,
+            ty: spec.ty,
+        };
+        let d = self.s.spec_data(def);
+        self.c_data(d, p.ptr_c)
+    }
+}
+
+/// `stringify!` of an expression's source, roughly: runs of whitespace
+/// become one space.
+fn stringify(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut ws = false;
+    for &c in src {
+        if matches!(c, b' ' | b'\t' | b'\n' | b'\r') {
+            ws = true;
+            continue;
+        }
+        if ws && !out.is_empty() {
+            out.push(b' ');
+        }
+        ws = false;
+        out.push(c);
+    }
+    out
+}
+
+use crate::ty::IntTy;

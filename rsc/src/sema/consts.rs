@@ -1,0 +1,569 @@
+//! Constant evaluation (plan 3.4): `const` and `static` initializers, array
+//! lengths and enum discriminants. Integers, floats, bool, char, `&str`,
+//! and tuples, arrays and structs of those. A const is evaluated once, on
+//! first use, from its lazy body parsed into an arena of its own.
+
+use alloc::vec::Vec;
+
+use super::*;
+use crate::syntax::ast::{self, Ast, BinOp as AB, ExprKind, LitKind, Suffix, UnOp as AU};
+use crate::syntax::lit;
+use crate::ty::AdtKind;
+
+/// A constant value. Its type is known from context.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CVal {
+    /// Integers (the value, in range of its type), bool and char are
+    /// separate.
+    Int(i128),
+    Float(f64),
+    Bool(bool),
+    Char(u32),
+    Str(DataId),
+    /// A tuple, array or struct: its fields or elements. `()` is empty.
+    Agg(Vec<CVal>),
+    /// An enum variant and its fields.
+    Variant(u32, Vec<CVal>),
+}
+
+/// The range of an integer type.
+pub fn int_range(it: IntTy) -> (i128, i128) {
+    let bits = it.size() * 8;
+    if it.signed() {
+        (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+    } else {
+        (0, (1i128 << bits) - 1)
+    }
+}
+
+/// `v` wrapped into the range of `it` (two's complement).
+pub fn wrap(v: i128, it: IntTy) -> i128 {
+    let bits = it.size() * 8;
+    let m = (v as u128) & ((1u128 << bits) - 1);
+    if it.signed() && m >> (bits - 1) != 0 {
+        (m as i128) - (1i128 << bits)
+    } else {
+        m as i128
+    }
+}
+
+/// The bits of an integer of type `it`, zero-extended (ConstKind::Int).
+pub fn int_bits(v: i128, it: IntTy) -> u64 {
+    let bits = it.size() * 8;
+    ((v as u128) & ((1u128 << bits) - 1)) as u64
+}
+
+/// The type of an integer literal suffix; None for float suffixes.
+pub fn suffix_int(s: Suffix) -> Option<IntTy> {
+    Some(match s {
+        Suffix::U8 => IntTy::U8,
+        Suffix::U16 => IntTy::U16,
+        Suffix::U32 => IntTy::U32,
+        Suffix::U64 => IntTy::U64,
+        Suffix::Usize => IntTy::Usize,
+        Suffix::I8 => IntTy::I8,
+        Suffix::I16 => IntTy::I16,
+        Suffix::I32 => IntTy::I32,
+        Suffix::I64 => IntTy::I64,
+        Suffix::Isize => IntTy::Isize,
+        _ => return None,
+    })
+}
+
+struct Cx {
+    scope: ScopeId,
+    self_ty: Option<TyId>,
+    file: FileId,
+}
+
+impl Sema {
+    pub fn lit_text(&self, file: FileId, sp: Sp) -> &[u8] {
+        let src = &self.srcs[file.0 as usize];
+        &src[(sp.lo as usize).min(src.len())..(sp.hi as usize).min(src.len())]
+    }
+
+    /// The value of const `c`, evaluating it if needed.
+    pub fn const_value(&mut self, c: ConstId) -> Option<CVal> {
+        match &self.consts[c.0 as usize].val {
+            CState::Done(v) => return Some(v.clone()),
+            CState::Failed => return None,
+            CState::Busy => {
+                let ci = &self.consts[c.0 as usize];
+                let (file, sp) = (ci.file, ci.sp);
+                let m = cat(&["cycle detected when const-evaluating `", self.sy.str(ci.name), "`"]);
+                self.error(file, sp, Some("E0391"), m);
+                self.consts[c.0 as usize].val = CState::Failed;
+                return None;
+            }
+            CState::Todo => {}
+        }
+        self.consts[c.0 as usize].val = CState::Busy;
+        let ci = &self.consts[c.0 as usize];
+        let (body, file, scope, self_ty, ty) = (ci.body, ci.file, ci.scope, ci.self_ty, ci.ty);
+        let Some(body) = body else {
+            self.consts[c.0 as usize].val = CState::Failed;
+            return None;
+        };
+        let mut ast = Ast::new();
+        let src = core::mem::take(&mut self.srcs[file.0 as usize]);
+        let e = crate::syntax::parse_body(&src, body, file, self.opts.edition, &mut ast, &mut self.sy, &mut self.diags);
+        self.srcs[file.0 as usize] = src;
+        let v = self.eval_in(&ast, e, scope, self_ty, file, ty);
+        if !matches!(self.consts[c.0 as usize].val, CState::Failed) {
+            self.consts[c.0 as usize].val = match &v {
+                Some(v) => CState::Done(v.clone()),
+                None => CState::Failed,
+            };
+        }
+        v
+    }
+
+    /// Evaluates `e` (in `ast`) as a constant of type `ty`.
+    pub fn eval_in(&mut self, ast: &Ast, e: ast::ExprId, scope: ScopeId, self_ty: Option<TyId>, file: FileId, ty: TyId) -> Option<CVal> {
+        let cx = Cx { scope, self_ty, file };
+        let (v, t) = self.ev(ast, e, &cx, Some(ty))?;
+        if t != ty {
+            let m = cat(&["mismatched types: expected `", &self.ty_str(ty), "`, found `", &self.ty_str(t), "`"]);
+            self.error(file, ast[e].sp, Some("E0308"), m);
+            return None;
+        }
+        Some(v)
+    }
+
+    fn cerr(&mut self, cx: &Cx, sp: Sp, msg: &str) -> Option<(CVal, TyId)> {
+        self.error(cx.file, sp, Some("E0080"), cat(&["evaluation of constant value failed: ", msg]));
+        None
+    }
+
+    fn ev(&mut self, ast: &Ast, e: ast::ExprId, cx: &Cx, exp: Option<TyId>) -> Option<(CVal, TyId)> {
+        let ex = ast[e];
+        let sp = ex.sp;
+        match ex.kind {
+            ExprKind::Paren(x) => self.ev(ast, x, cx, exp),
+            ExprKind::Block(b, None) => {
+                let blk = ast[b];
+                match blk.tail {
+                    Some(t) if blk.stmts.len == 0 => self.ev(ast, t, cx, exp),
+                    _ => {
+                        self.unsupported(cx.file, sp, "this block in a constant");
+                        None
+                    }
+                }
+            }
+            ExprKind::Lit(l) => self.ev_lit(l, sp, cx, exp),
+            ExprKind::Unary(op, x) => {
+                let (v, t) = self.ev(ast, x, cx, exp)?;
+                match (op, v, self.kind(t).clone()) {
+                    (AU::Neg, CVal::Int(v), TyKind::Int(it)) if it.signed() => {
+                        let r = -v;
+                        if r > int_range(it).1 {
+                            return self.cerr(cx, sp, "attempt to negate with overflow");
+                        }
+                        Some((CVal::Int(r), t))
+                    }
+                    (AU::Neg, CVal::Float(f), _) => Some((CVal::Float(-f), t)),
+                    (AU::Not, CVal::Bool(b), _) => Some((CVal::Bool(!b), t)),
+                    (AU::Not, CVal::Int(v), TyKind::Int(it)) => Some((CVal::Int(wrap(!v, it)), t)),
+                    _ => {
+                        let m = cat(&["cannot apply this unary operator to type `", &self.ty_str(t), "`"]);
+                        self.error(cx.file, sp, Some("E0600"), m);
+                        None
+                    }
+                }
+            }
+            ExprKind::Binary(op, a, b) => self.ev_binary(ast, op, a, b, sp, cx, exp),
+            ExprKind::Cast(x, ty) => {
+                let to = self.resolve_ty(ast, ty, cx.scope, cx.self_ty, cx.file, None);
+                let hint = match self.kind(to) {
+                    TyKind::Int(_) => Some(to),
+                    _ => None,
+                };
+                let (v, from) = self.ev(ast, x, cx, hint)?;
+                let r = match (v, self.kind(to).clone()) {
+                    (CVal::Int(v), TyKind::Int(it)) => CVal::Int(wrap(v, it)),
+                    (CVal::Bool(b), TyKind::Int(it)) => CVal::Int(wrap(b as i128, it)),
+                    (CVal::Char(c), TyKind::Int(it)) => CVal::Int(wrap(c as i128, it)),
+                    (CVal::Int(v), TyKind::Char) if from == self.p.u8_ => CVal::Char(v as u32),
+                    (CVal::Int(v), TyKind::Float(FloatTy::F32)) => CVal::Float(v as f32 as f64),
+                    (CVal::Int(v), TyKind::Float(FloatTy::F64)) => CVal::Float(v as f64),
+                    (CVal::Float(f), TyKind::Float(FloatTy::F32)) => CVal::Float(f as f32 as f64),
+                    (CVal::Float(f), TyKind::Float(FloatTy::F64)) => CVal::Float(f),
+                    (CVal::Float(f), TyKind::Int(it)) => {
+                        let (lo, hi) = int_range(it);
+                        CVal::Int(if f.is_nan() { 0 } else if f <= lo as f64 { lo } else if f >= hi as f64 { hi } else { f as i128 })
+                    }
+                    (CVal::Variant(v, _), TyKind::Int(it)) => match *self.kind(from) {
+                        TyKind::Adt(a, _) => CVal::Int(wrap(self.tcx.adt(a).variants[v as usize].discr as i128, it)),
+                        _ => return None,
+                    },
+                    _ => {
+                        let m = cat(&["non-primitive cast: `", &self.ty_str(from), "` as `", &self.ty_str(to), "`"]);
+                        self.error(cx.file, sp, Some("E0605"), m);
+                        return None;
+                    }
+                };
+                Some((r, to))
+            }
+            ExprKind::Path(p) => {
+                let d = self.resolve_path(ast, p, cx.scope, Ns::Value, cx.self_ty, cx.file, true)?;
+                match d {
+                    Def::Const(c) => {
+                        let v = self.const_value(c)?;
+                        Some((v, self.consts[c.0 as usize].ty))
+                    }
+                    Def::Variant(a, v) => {
+                        let args = self.const_adt_args(a, exp);
+                        let t = self.ty(TyKind::Adt(a, args));
+                        if self.adtinfo[a.0 as usize].ctors[v as usize] != CtorKind::Unit {
+                            self.unsupported(cx.file, sp, "a constructor as a value in a constant");
+                            return None;
+                        }
+                        let val = if self.tcx.adt(a).kind == AdtKind::Enum { CVal::Variant(v, Vec::new()) } else { CVal::Agg(Vec::new()) };
+                        Some((val, t))
+                    }
+                    _ => {
+                        self.error(cx.file, sp, Some("E0435"), String::from("attempt to use a non-constant value in a constant"));
+                        None
+                    }
+                }
+            }
+            ExprKind::Call(f, args) => {
+                let ExprKind::Path(p) = ast[f].kind else {
+                    self.unsupported(cx.file, sp, "a function call in a constant");
+                    return None;
+                };
+                match self.resolve_path(ast, p, cx.scope, Ns::Value, cx.self_ty, cx.file, true)? {
+                    Def::Variant(a, v) => {
+                        let targs = self.const_adt_args(a, exp);
+                        let nf = self.tcx.adt(a).variants[v as usize].fields.len();
+                        let args: Vec<ast::ExprId> = ast.list(args).to_vec();
+                        if args.len() != nf {
+                            self.error(cx.file, sp, Some("E0061"), String::from("this constructor takes a different number of arguments"));
+                            return None;
+                        }
+                        let mut vals = Vec::new();
+                        let mut targs = targs;
+                        for (i, &x) in args.iter().enumerate() {
+                            let ft = self.tcx.field_ty(a, &targs, v, i as u32);
+                            let declared = self.tcx.adt(a).variants[v as usize].fields[i].ty;
+                            let (val, t) = self.ev(ast, x, cx, if crate::sema::infer::is_var(ft) { None } else { Some(ft) })?;
+                            // Option/Result in a const: the argument decides T
+                            if let TyKind::Param(n) = *self.kind(declared) {
+                                if targs[n as usize] == self.p.never {
+                                    targs[n as usize] = t;
+                                }
+                            }
+                            vals.push(val);
+                        }
+                        let t = self.ty(TyKind::Adt(a, targs));
+                        let val = if self.tcx.adt(a).kind == AdtKind::Enum { CVal::Variant(v, vals) } else { CVal::Agg(vals) };
+                        Some((val, t))
+                    }
+                    _ => {
+                        self.unsupported(cx.file, sp, "a function call in a constant");
+                        None
+                    }
+                }
+            }
+            ExprKind::Tuple(l) => {
+                let xs: Vec<ast::ExprId> = ast.list(l).to_vec();
+                let exps: Vec<TyId> = match exp.map(|t| self.kind(t).clone()) {
+                    Some(TyKind::Tuple(ts)) if ts.len() == xs.len() => ts,
+                    _ => Vec::new(),
+                };
+                let mut vals = Vec::new();
+                let mut tys = Vec::new();
+                for (i, &x) in xs.iter().enumerate() {
+                    let (v, t) = self.ev(ast, x, cx, exps.get(i).copied())?;
+                    vals.push(v);
+                    tys.push(t);
+                }
+                let t = self.ty(TyKind::Tuple(tys));
+                Some((CVal::Agg(vals), t))
+            }
+            ExprKind::Array(l) => {
+                let xs: Vec<ast::ExprId> = ast.list(l).to_vec();
+                let mut el = match exp.map(|t| self.kind(t).clone()) {
+                    Some(TyKind::Array(t, _)) => Some(t),
+                    _ => None,
+                };
+                let mut vals = Vec::new();
+                for &x in xs.iter() {
+                    let (v, t) = self.ev(ast, x, cx, el)?;
+                    if el.is_some() && el != Some(t) {
+                        return self.cerr(cx, ast[x].sp, "array elements of different types");
+                    }
+                    el = Some(t);
+                    vals.push(v);
+                }
+                let Some(el) = el else {
+                    self.error(cx.file, sp, Some("E0282"), String::from("type annotations needed"));
+                    return None;
+                };
+                let t = self.ty(TyKind::Array(el, vals.len() as u32));
+                Some((CVal::Agg(vals), t))
+            }
+            ExprKind::Repeat(x, n) => {
+                let el = match exp.map(|t| self.kind(t).clone()) {
+                    Some(TyKind::Array(t, _)) => Some(t),
+                    _ => None,
+                };
+                let (v, t) = self.ev(ast, x, cx, el)?;
+                let usz = self.p.usize_;
+                let (nv, _) = self.ev(ast, n, cx, Some(usz))?;
+                let CVal::Int(nv) = nv else { return None };
+                let mut vals = Vec::new();
+                for _ in 0..nv {
+                    vals.push(v.clone());
+                }
+                let t = self.ty(TyKind::Array(t, nv as u32));
+                Some((CVal::Agg(vals), t))
+            }
+            ExprKind::Struct(p, fields, None) => {
+                let (Some(Def::Adt(a)) | Some(Def::Variant(a, _))) = self.resolve_path(ast, p, cx.scope, Ns::Type, cx.self_ty, cx.file, true) else {
+                    return None;
+                };
+                if self.tcx.adt(a).kind != AdtKind::Struct {
+                    self.unsupported(cx.file, sp, "an enum struct variant in a constant");
+                    return None;
+                }
+                let nf = self.tcx.adt(a).variants[0].fields.len();
+                let mut vals: Vec<Option<CVal>> = alloc::vec![None; nf];
+                for fi in ast.list(fields).to_vec() {
+                    let idx = match fi.name {
+                        ast::Member::Named(n) => self.tcx.adt(a).variants[0].fields.iter().position(|f| f.name == Some(n)),
+                        ast::Member::Index(i) => Some(i as usize).filter(|&i| i < nf),
+                    };
+                    let Some(idx) = idx else {
+                        self.error(cx.file, fi.sp, Some("E0560"), String::from("struct has no field with this name"));
+                        return None;
+                    };
+                    let ft = self.tcx.adt(a).variants[0].fields[idx].ty;
+                    let (v, _) = self.ev(ast, fi.expr, cx, Some(ft))?;
+                    vals[idx] = Some(v);
+                }
+                if vals.iter().any(|v| v.is_none()) {
+                    self.error(cx.file, sp, Some("E0063"), String::from("missing fields in struct literal"));
+                    return None;
+                }
+                let t = self.ty(TyKind::Adt(a, Vec::new()));
+                Some((CVal::Agg(vals.into_iter().map(|v| v.unwrap_or(CVal::Bool(false))).collect()), t))
+            }
+            ExprKind::Ref(ast::Mutability::Not, x) => {
+                let inner = match exp.map(|t| self.kind(t).clone()) {
+                    Some(TyKind::Ref(_, t)) => Some(t),
+                    _ => None,
+                };
+                let (v, t) = self.ev(ast, x, cx, inner)?;
+                if t == self.p.str_ref {
+                    return Some((v, t));
+                }
+                self.unsupported(cx.file, sp, "a reference in a constant");
+                None
+            }
+            ExprKind::Index(base, idx) => {
+                let (bv, bt) = self.ev(ast, base, cx, None)?;
+                let usz = self.p.usize_;
+                let (iv, _) = self.ev(ast, idx, cx, Some(usz))?;
+                match (bv, iv, self.kind(bt).clone()) {
+                    (CVal::Agg(vs), CVal::Int(i), TyKind::Array(el, _)) => match vs.get(i as usize) {
+                        Some(v) => Some((v.clone(), el)),
+                        None => self.cerr(cx, sp, "index out of bounds"),
+                    },
+                    _ => {
+                        self.unsupported(cx.file, sp, "this index in a constant");
+                        None
+                    }
+                }
+            }
+            ExprKind::Field(base, m) => {
+                let (bv, bt) = self.ev(ast, base, cx, None)?;
+                let (idx, ft) = match (m, self.kind(bt).clone()) {
+                    (ast::Member::Index(i), TyKind::Tuple(ts)) if (i as usize) < ts.len() => (i as usize, ts[i as usize]),
+                    (ast::Member::Named(n), TyKind::Adt(a, _)) if self.tcx.adt(a).kind == AdtKind::Struct => {
+                        match self.tcx.adt(a).variants[0].fields.iter().position(|f| f.name == Some(n)) {
+                            Some(i) => (i, self.tcx.adt(a).variants[0].fields[i].ty),
+                            None => return self.cerr(cx, sp, "no such field"),
+                        }
+                    }
+                    _ => return self.cerr(cx, sp, "no such field"),
+                };
+                match bv {
+                    CVal::Agg(vs) => Some((vs[idx].clone(), ft)),
+                    _ => None,
+                }
+            }
+            _ => {
+                self.unsupported(cx.file, sp, "this expression in a constant");
+                None
+            }
+        }
+    }
+
+    /// Generic arguments for an ADT in a constant: from the expected type,
+    /// else `!` placeholders that the fields fill in.
+    fn const_adt_args(&mut self, a: AdtId, exp: Option<TyId>) -> Vec<TyId> {
+        if let Some(t) = exp {
+            if let TyKind::Adt(b, args) = self.kind(t) {
+                if *b == a {
+                    return args.clone();
+                }
+            }
+        }
+        alloc::vec![self.p.never; self.adtinfo[a.0 as usize].params as usize]
+    }
+
+    fn ev_lit(&mut self, l: ast::Lit, sp: Sp, cx: &Cx, exp: Option<TyId>) -> Option<(CVal, TyId)> {
+        let text: Vec<u8> = self.lit_text(cx.file, sp).to_vec();
+        let exp_kind = exp.filter(|t| !crate::sema::infer::is_var(*t)).map(|t| self.kind(t).clone());
+        match l.kind {
+            LitKind::Int if matches!(l.suffix, Suffix::F32 | Suffix::F64) => {
+                let t = if l.suffix == Suffix::F32 { self.p.f32_ } else { self.p.f64_ };
+                Some((CVal::Float(lit::float_value(&text, l.suffix)), t))
+            }
+            LitKind::Int => {
+                let it = match suffix_int(l.suffix) {
+                    Some(it) => it,
+                    None => match exp_kind {
+                        Some(TyKind::Int(it)) => it,
+                        _ if matches!(l.suffix, Suffix::U128 | Suffix::I128) => {
+                            self.unsupported(cx.file, sp, "a 128-bit integer");
+                            return None;
+                        }
+                        _ => IntTy::I32,
+                    },
+                };
+                let v = lit::int_value(&text).unwrap_or(u128::MAX);
+                if v > int_range(it).1 as u128 + 1 {
+                    return self.cerr(cx, sp, "literal out of range");
+                }
+                Some((CVal::Int(v as i128), self.int_of(it)))
+            }
+            LitKind::Float => {
+                let t = match (l.suffix, exp_kind) {
+                    (Suffix::F32, _) => self.p.f32_,
+                    (Suffix::None, Some(TyKind::Float(FloatTy::F32))) => self.p.f32_,
+                    _ => self.p.f64_,
+                };
+                let mut f = lit::float_value(&text, l.suffix);
+                if t == self.p.f32_ {
+                    f = f as f32 as f64;
+                }
+                Some((CVal::Float(f), t))
+            }
+            LitKind::Bool(b) => Some((CVal::Bool(b), self.p.bool_)),
+            LitKind::Char => Some((CVal::Char(lit::char_value(&text)), self.p.char_)),
+            LitKind::Byte => Some((CVal::Int(lit::char_value(&text) as i128), self.p.u8_)),
+            LitKind::Str => {
+                let mut out = Vec::new();
+                lit::str_value(&text, &mut out);
+                let d = self.str_data(&out);
+                Some((CVal::Str(d), self.p.str_ref))
+            }
+            LitKind::ByteStr | LitKind::CStr => {
+                self.unsupported(cx.file, sp, "a byte string in a constant");
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ev_binary(&mut self, ast: &Ast, op: AB, a: ast::ExprId, b: ast::ExprId, sp: Sp, cx: &Cx, exp: Option<TyId>) -> Option<(CVal, TyId)> {
+        let cmp = matches!(op, AB::Eq | AB::Ne | AB::Lt | AB::Le | AB::Gt | AB::Ge);
+        let logic = matches!(op, AB::And | AB::Or);
+        let shift = matches!(op, AB::Shl | AB::Shr);
+        let (va, ta) = self.ev(ast, a, cx, if cmp || logic { None } else { exp })?;
+        let (vb, tb) = self.ev(ast, b, cx, if shift { None } else { Some(ta) })?;
+        if !shift && ta != tb {
+            let m = cat(&["mismatched types: expected `", &self.ty_str(ta), "`, found `", &self.ty_str(tb), "`"]);
+            self.error(cx.file, ast[b].sp, Some("E0308"), m);
+            return None;
+        }
+        let bt = self.p.bool_;
+        match (va, vb) {
+            (CVal::Int(x), CVal::Int(y)) => {
+                let TyKind::Int(it) = *self.kind(ta) else { return None };
+                let (lo, hi) = int_range(it);
+                let r = match op {
+                    AB::Add => x + y,
+                    AB::Sub => x - y,
+                    AB::Mul => x.checked_mul(y).unwrap_or(i128::MAX),
+                    AB::Div | AB::Rem => {
+                        if y == 0 {
+                            return self.cerr(cx, sp, "attempt to divide by zero");
+                        }
+                        if op == AB::Div { x / y } else { x % y }
+                    }
+                    AB::BitAnd => wrap(x & y, it),
+                    AB::BitOr => wrap(x | y, it),
+                    AB::BitXor => wrap(x ^ y, it),
+                    AB::Shl | AB::Shr => {
+                        let bits = (it.size() * 8) as i128;
+                        if !(0..bits).contains(&y) {
+                            return self.cerr(cx, sp, "attempt to shift with overflow");
+                        }
+                        if op == AB::Shl { wrap(x << y, it) } else { x >> y }
+                    }
+                    AB::Eq => return Some((CVal::Bool(x == y), bt)),
+                    AB::Ne => return Some((CVal::Bool(x != y), bt)),
+                    AB::Lt => return Some((CVal::Bool(x < y), bt)),
+                    AB::Le => return Some((CVal::Bool(x <= y), bt)),
+                    AB::Gt => return Some((CVal::Bool(x > y), bt)),
+                    AB::Ge => return Some((CVal::Bool(x >= y), bt)),
+                    AB::And | AB::Or => return self.cerr(cx, sp, "`&&` on integers"),
+                };
+                if r < lo || r > hi {
+                    return self.cerr(cx, sp, "attempt to compute with overflow");
+                }
+                Some((CVal::Int(r), ta))
+            }
+            (CVal::Float(x), CVal::Float(y)) => {
+                let f32_ = ta == self.p.f32_;
+                let r = match op {
+                    AB::Add => x + y,
+                    AB::Sub => x - y,
+                    AB::Mul => x * y,
+                    AB::Div => x / y,
+                    AB::Rem => x % y,
+                    AB::Eq => return Some((CVal::Bool(x == y), bt)),
+                    AB::Ne => return Some((CVal::Bool(x != y), bt)),
+                    AB::Lt => return Some((CVal::Bool(x < y), bt)),
+                    AB::Le => return Some((CVal::Bool(x <= y), bt)),
+                    AB::Gt => return Some((CVal::Bool(x > y), bt)),
+                    AB::Ge => return Some((CVal::Bool(x >= y), bt)),
+                    _ => return self.cerr(cx, sp, "this operator on floats"),
+                };
+                Some((CVal::Float(if f32_ { r as f32 as f64 } else { r }), ta))
+            }
+            (CVal::Bool(x), CVal::Bool(y)) => {
+                let r = match op {
+                    AB::And | AB::BitAnd => x & y,
+                    AB::Or | AB::BitOr => x | y,
+                    AB::BitXor | AB::Ne => x ^ y,
+                    AB::Eq => x == y,
+                    AB::Lt => !x & y,
+                    AB::Le => x <= y,
+                    AB::Gt => x & !y,
+                    AB::Ge => x >= y,
+                    _ => return self.cerr(cx, sp, "this operator on bool"),
+                };
+                Some((CVal::Bool(r), bt))
+            }
+            (CVal::Char(x), CVal::Char(y)) if cmp => {
+                let r = match op {
+                    AB::Eq => x == y,
+                    AB::Ne => x != y,
+                    AB::Lt => x < y,
+                    AB::Le => x <= y,
+                    AB::Gt => x > y,
+                    _ => x >= y,
+                };
+                Some((CVal::Bool(r), bt))
+            }
+            _ => {
+                self.unsupported(cx.file, sp, "this operation in a constant");
+                None
+            }
+        }
+    }
+}

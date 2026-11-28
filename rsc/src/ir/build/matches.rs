@@ -1,0 +1,807 @@
+//! `match`, `if let`, `while let`, `let else` and destructuring `let`:
+//! patterns compiled to a decision tree of `SwitchInt`s, with the
+//! exhaustiveness check folded in. A row is one arm (or one alternative
+//! of an or-pattern) with its pending tests; irrefutable structure
+//! (tuples, structs, bindings, derefs) is expanded away first, so each
+//! remaining test is a refutable head: an enum variant, an integer, char
+//! or bool range, a string or a float. The first row's first test picks
+//! the place to branch on; each branch specializes the rows.
+//!
+//! An integer place splits its domain into disjoint segments at every
+//! pattern boundary. A segment no row covers is the witness of a
+//! non-exhaustive match (E0004), reported once per match.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use super::*;
+use crate::sema::consts::int_range;
+use crate::sema::typeck::PRes;
+use crate::syntax::ast::{ExprKind, Member, PatId, PatKind};
+
+#[derive(Clone, Debug)]
+struct Test {
+    place: Place,
+    pat: PatId,
+    /// The pattern's implicit derefs are in `place` already.
+    norm: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Row {
+    tests: Vec<Test>,
+    binds: Vec<(VarId, Place)>,
+    arm: usize,
+    guard: Option<ExprId>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Head {
+    Variant(u32),
+    Range(i128, i128),
+    Str(Vec<u8>),
+    Float(f64),
+}
+
+#[derive(Clone, Copy)]
+enum Fail {
+    /// Report this code ("E0004", "E0005").
+    Error(&'static str),
+    Goto(Bb),
+}
+
+struct Cx {
+    arm_bbs: Vec<Bb>,
+    /// The locals each arm binds (from its first leaf).
+    arm_locals: Vec<Option<Vec<Local>>>,
+    fail: Fail,
+    span: Sp,
+}
+
+impl<'a> B<'a> {
+    pub fn match_expr(&mut self, dest: Place, e: ExprId, scrut: ExprId, arms: crate::syntax::ast::List<crate::syntax::ast::Arm>) {
+        let span = self.sp(e);
+        let arms: Vec<crate::syntax::ast::Arm> = self.ast.list(arms).to_vec();
+        let sty = self.ety(scrut);
+        let place = if crate::sema::typeck::is_place(self.ast, scrut) {
+            self.place_adj(scrut)
+        } else {
+            let l = self.temp(sty, span);
+            self.expr_into(Place::local(l), scrut);
+            Place::local(l)
+        };
+        self.stmt(StmtKind_::FakeRead(place.clone()), span);
+        let mut cx = Cx { arm_bbs: Vec::new(), arm_locals: Vec::new(), fail: Fail::Error("E0004"), span: self.sp(scrut) };
+        let mut rows = Vec::new();
+        for (i, a) in arms.iter().enumerate() {
+            cx.arm_bbs.push(self.new_block());
+            cx.arm_locals.push(None);
+            rows.push(Row { tests: alloc::vec![Test { place: place.clone(), pat: a.pat, norm: false }], binds: Vec::new(), arm: i, guard: a.guard });
+        }
+        self.match_failed = false;
+        self.compile(rows, &mut cx);
+        let join = self.new_block();
+        for (i, a) in arms.iter().enumerate() {
+            self.cur = cx.arm_bbs[i];
+            self.push_scope();
+            if let Some(ls) = &cx.arm_locals[i] {
+                if let Some(s) = self.scopes_last() {
+                    s.extend_from_slice(ls);
+                }
+            }
+            self.expr_into(dest.clone(), a.body);
+            self.pop_scope(self.sp(a.body));
+            self.goto(join, span);
+        }
+        self.cur = join;
+    }
+
+    fn scopes_last(&mut self) -> Option<&mut Vec<Local>> {
+        self.scopes_mut().last_mut()
+    }
+
+    /// A destructuring `let` (and `for`'s pattern): must not fail.
+    pub fn irrefutable(&mut self, pat: PatId, place: Place, span: Sp) {
+        let ok = self.new_block();
+        let mut cx = Cx { arm_bbs: alloc::vec![ok], arm_locals: alloc::vec![None], fail: Fail::Error("E0005"), span };
+        self.match_failed = false;
+        let rows = alloc::vec![Row { tests: alloc::vec![Test { place, pat, norm: false }], binds: Vec::new(), arm: 0, guard: None }];
+        self.compile(rows, &mut cx);
+        self.cur = ok;
+        if let Some(ls) = cx.arm_locals[0].take() {
+            if let Some(s) = self.scopes_last() {
+                s.extend_from_slice(&ls);
+            }
+        }
+    }
+
+    /// `if let` / `while let` / `let else`: falls through on a match (the
+    /// bindings made), jumps to `else_bb` otherwise.
+    pub fn refutable(&mut self, pat: PatId, place: Place, else_bb: Bb, span: Sp) {
+        let ok = self.new_block();
+        let mut cx = Cx { arm_bbs: alloc::vec![ok], arm_locals: alloc::vec![None], fail: Fail::Goto(else_bb), span };
+        let rows = alloc::vec![Row { tests: alloc::vec![Test { place, pat, norm: false }], binds: Vec::new(), arm: 0, guard: None }];
+        self.compile(rows, &mut cx);
+        self.cur = ok;
+        if let Some(ls) = cx.arm_locals[0].take() {
+            if let Some(s) = self.scopes_last() {
+                s.extend_from_slice(&ls);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ rows
+
+    /// Expands the irrefutable structure of `r`'s tests; or-patterns give
+    /// one row per alternative, in order.
+    fn expand(&mut self, mut r: Row, out: &mut Vec<Row>) {
+        let mut i = 0;
+        while i < r.tests.len() {
+            if r.tests[i].norm {
+                i += 1;
+                continue;
+            }
+            let Test { place, pat, .. } = r.tests[i].clone();
+            let mut place = place;
+            for _ in 0..self.t.pat_derefs[pat.index()] {
+                place.proj.push(Proj::Deref);
+            }
+            let pk = self.ast[pat].kind;
+            let mut repl: Vec<Test> = Vec::new();
+            match pk {
+                PatKind::Paren(x) => repl.push(Test { place, pat: x, norm: false }),
+                PatKind::Wild | PatKind::Rest | PatKind::Err | PatKind::Macro(_) | PatKind::Slice(_) => {}
+                PatKind::Ident { sub, .. } => match self.t.pat_res[pat.index()] {
+                    PRes::Binding(v) => {
+                        r.binds.push((v, place.clone()));
+                        if let Some(s) = sub {
+                            repl.push(Test { place, pat: s, norm: false });
+                        }
+                    }
+                    _ => repl.push(Test { place, pat, norm: true }),
+                },
+                PatKind::Tuple(pats) => {
+                    let pats: Vec<PatId> = self.ast.list(pats).to_vec();
+                    let n = match self.s.tcx.kind(self.t.pat_ty[pat.index()]) {
+                        TyKind::Tuple(ts) => ts.len(),
+                        _ => pats.len(),
+                    };
+                    self.fields_of(&pats, n, &place, &mut repl);
+                }
+                PatKind::TupleStruct(..) | PatKind::Struct(..) | PatKind::Path(_)
+                    if matches!(self.t.pat_res[pat.index()], PRes::Ctor(a, _) if self.s.tcx.adt(a).kind == AdtKind::Struct) =>
+                {
+                    self.ctor_fields(pat, &place, None, &mut repl);
+                }
+                PatKind::Ref(_, x) => repl.push(Test { place: proj(&place, Proj::Deref), pat: x, norm: false }),
+                PatKind::Or(alts) => {
+                    let alts: Vec<PatId> = self.ast.list(alts).to_vec();
+                    for &alt in alts.iter() {
+                        let mut r2 = r.clone();
+                        r2.tests[i] = Test { place: place.clone(), pat: alt, norm: false };
+                        self.expand(r2, out);
+                    }
+                    return;
+                }
+                _ => repl.push(Test { place, pat, norm: true }),
+            }
+            let n = repl.len();
+            r.tests.splice(i..i + 1, repl);
+            let _ = n;
+        }
+        out.push(r);
+    }
+
+    /// Field tests of a tuple-like list of subpatterns (with `..`).
+    fn fields_of(&mut self, pats: &[PatId], n: usize, place: &Place, out: &mut Vec<Test>) {
+        let rest = pats.iter().position(|&x| matches!(self.ast[x].kind, PatKind::Rest));
+        match rest {
+            None => {
+                for (i, &x) in pats.iter().enumerate() {
+                    out.push(Test { place: proj(place, Proj::Field(i as u32)), pat: x, norm: false });
+                }
+            }
+            Some(r) => {
+                let after = pats.len() - r - 1;
+                for (i, &x) in pats[..r].iter().enumerate() {
+                    out.push(Test { place: proj(place, Proj::Field(i as u32)), pat: x, norm: false });
+                }
+                for (j, &x) in pats[r + 1..].iter().enumerate() {
+                    let fi = (n - after + j) as u32;
+                    out.push(Test { place: proj(place, Proj::Field(fi)), pat: x, norm: false });
+                }
+            }
+        }
+    }
+
+    /// The field tests of a constructor pattern; `downcast`: the variant.
+    fn ctor_fields(&mut self, pat: PatId, place: &Place, downcast: Option<u32>, out: &mut Vec<Test>) {
+        let PRes::Ctor(a, v) = self.t.pat_res[pat.index()] else { return };
+        let base = match downcast {
+            Some(d) => proj(place, Proj::Downcast(d)),
+            None => place.clone(),
+        };
+        let n = self.s.tcx.adt(a).variants[v as usize].fields.len();
+        match self.ast[pat].kind {
+            PatKind::TupleStruct(_, pats) => {
+                let pats: Vec<PatId> = self.ast.list(pats).to_vec();
+                self.fields_of(&pats, n, &base, out);
+            }
+            PatKind::Struct(_, fps, _) => {
+                for fp in self.ast.list(fps).to_vec() {
+                    let fields = &self.s.tcx.adt(a).variants[v as usize].fields;
+                    let idx = match fp.name {
+                        Member::Named(nm) => fields.iter().position(|f| f.name == Some(nm)),
+                        Member::Index(i) => Some(i as usize),
+                    };
+                    if let Some(i) = idx {
+                        out.push(Test { place: proj(&base, Proj::Field(i as u32)), pat: fp.pat, norm: false });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The value of a literal or const pattern end.
+    fn pat_value(&mut self, e: ExprId) -> Option<Head> {
+        let ex = self.ast[self.peel_e(e)];
+        match ex.kind {
+            ExprKind::Lit(l) => self.lit_head(e, l, false),
+            ExprKind::Unary(crate::syntax::ast::UnOp::Neg, x) => {
+                let x = self.peel_e(x);
+                match self.ast[x].kind {
+                    ExprKind::Lit(l) => self.lit_head(x, l, true),
+                    _ => None,
+                }
+            }
+            ExprKind::Path(_) => match self.t.res(self.peel_e(e)) {
+                Res::Const(c) => {
+                    let v = self.s.const_value(c)?;
+                    self.cval_head(&v)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn peel_e(&self, mut e: ExprId) -> ExprId {
+        while let ExprKind::Paren(x) = self.ast[e].kind {
+            e = x;
+        }
+        e
+    }
+
+    fn lit_head(&mut self, e: ExprId, l: crate::syntax::ast::Lit, neg: bool) -> Option<Head> {
+        let text = self.s.lit_text(self.file, self.sp(e)).to_vec();
+        Some(match l.kind {
+            LitKind::Int if !matches!(l.suffix, Suffix::F32 | Suffix::F64) => {
+                let v = lit::int_value(&text).unwrap_or(0) as i128;
+                if matches!(self.s.tcx.kind(self.ety(e)), TyKind::Float(_)) {
+                    Head::Float(if neg { -(v as f64) } else { v as f64 })
+                } else {
+                    let v = if neg { -v } else { v };
+                    Head::Range(v, v)
+                }
+            }
+            LitKind::Int | LitKind::Float => {
+                let f = lit::float_value(&text, l.suffix);
+                Head::Float(if neg { -f } else { f })
+            }
+            LitKind::Bool(b) => Head::Range(b as i128, b as i128),
+            LitKind::Char | LitKind::Byte => {
+                let c = lit::char_value(&text) as i128;
+                Head::Range(c, c)
+            }
+            LitKind::Str => {
+                let mut out = Vec::new();
+                lit::str_value(&text, &mut out);
+                Head::Str(out)
+            }
+            _ => return None,
+        })
+    }
+
+    fn cval_head(&mut self, v: &CVal) -> Option<Head> {
+        Some(match v {
+            CVal::Int(i) => Head::Range(*i, *i),
+            CVal::Bool(b) => Head::Range(*b as i128, *b as i128),
+            CVal::Char(c) => Head::Range(*c as i128, *c as i128),
+            CVal::Float(f) => Head::Float(*f),
+            CVal::Str(d) => match &self.s.tcx.data[d.0 as usize] {
+                crate::ty::DataDef::Bytes(b) => Head::Str(b.clone()),
+                _ => return None,
+            },
+            CVal::Variant(v, xs) if xs.is_empty() => Head::Variant(*v),
+            _ => return None,
+        })
+    }
+
+    /// The domain of an integer-like type.
+    fn int_domain(&self, ty: TyId) -> (i128, i128) {
+        match *self.s.tcx.kind(ty) {
+            TyKind::Int(it) => int_range(it),
+            TyKind::Char => (0, 0x10ffff),
+            TyKind::Bool => (0, 1),
+            _ => (0, 0),
+        }
+    }
+
+    fn head(&mut self, t: &Test, ty: TyId) -> Option<Head> {
+        let pat = t.pat;
+        match self.ast[pat].kind {
+            PatKind::Lit(e) => self.pat_value(e),
+            PatKind::Range(a, b, limits) => {
+                let (dmin, dmax) = self.int_domain(ty);
+                let lo = match a {
+                    Some(x) => match self.pat_value(x)? {
+                        Head::Range(v, _) => v,
+                        _ => return None,
+                    },
+                    None => dmin,
+                };
+                let hi = match b {
+                    Some(x) => match self.pat_value(x)? {
+                        Head::Range(v, _) => {
+                            if limits == RangeLimits::HalfOpen {
+                                v - 1
+                            } else {
+                                v
+                            }
+                        }
+                        _ => return None,
+                    },
+                    None => dmax,
+                };
+                Some(Head::Range(lo, hi))
+            }
+            _ => match self.t.pat_res[pat.index()] {
+                PRes::Ctor(_, v) => Some(Head::Variant(v)),
+                PRes::Const(c) => {
+                    let v = self.s.const_value(c)?;
+                    self.cval_head(&v)
+                }
+                _ => None,
+            },
+        }
+    }
+
+    // ------------------------------------------------------------ the tree
+
+    fn compile(&mut self, rows: Vec<Row>, cx: &mut Cx) {
+        let mut rows0 = Vec::new();
+        for r in rows {
+            self.expand(r, &mut rows0);
+        }
+        let mut rows = rows0;
+        loop {
+            if rows.is_empty() {
+                self.fail(cx, "_");
+                return;
+            }
+            if rows[0].tests.is_empty() {
+                let r = rows.remove(0);
+                let locals = self.bind_row(&r);
+                if cx.arm_locals[r.arm].is_none() {
+                    cx.arm_locals[r.arm] = Some(locals.clone());
+                }
+                match r.guard {
+                    None => {
+                        let target = cx.arm_bbs[r.arm];
+                        self.goto(target, cx.span);
+                        return;
+                    }
+                    Some(g) => {
+                        let no = self.new_block();
+                        self.push_scope();
+                        self.cond(g, no);
+                        self.pop_scope(cx.span);
+                        let target = cx.arm_bbs[r.arm];
+                        self.goto(target, cx.span);
+                        self.cur = no;
+                        for &l in locals.iter().rev() {
+                            self.stmt(StmtKind_::StorageDead(l), cx.span);
+                        }
+                        continue;
+                    }
+                }
+            }
+            let t0 = rows[0].tests[0].clone();
+            let ty = self.place_ty(&t0.place);
+            match self.s.tcx.kind(ty).clone() {
+                TyKind::Adt(a, args) if self.s.tcx.adt(a).kind == AdtKind::Enum => self.switch_variant(rows, &t0.place, a, args, cx),
+                TyKind::Int(_) | TyKind::Char | TyKind::Bool => self.switch_int(rows, &t0.place, ty, cx),
+                TyKind::Ref(_, i) if *self.s.tcx.kind(i) == TyKind::Str => self.switch_eq(rows, &t0.place, ty, cx),
+                TyKind::Float(_) => self.switch_eq(rows, &t0.place, ty, cx),
+                _ => {
+                    self.s.unsupported(self.file, self.ast[t0.pat].sp, "this pattern");
+                    self.term(TermKind::Unreachable, cx.span);
+                }
+            }
+            return;
+        }
+    }
+
+    fn fail(&mut self, cx: &Cx, witness: &str) {
+        match cx.fail {
+            Fail::Goto(b) => self.goto(b, cx.span),
+            Fail::Error(code) => {
+                if !self.match_failed {
+                    self.match_failed = true;
+                    let m = if code == "E0005" {
+                        cat(&["refutable pattern in local binding: `", witness, "` not covered"])
+                    } else {
+                        cat(&["non-exhaustive patterns: `", witness, "` not covered"])
+                    };
+                    self.s.error(self.file, cx.span, Some(code), m);
+                }
+                self.term(TermKind::Unreachable, cx.span);
+            }
+        }
+    }
+
+    /// Makes the row's bindings; returns their locals.
+    fn bind_row(&mut self, r: &Row) -> Vec<Local> {
+        let mut out = Vec::new();
+        for (v, place) in r.binds.iter() {
+            let l = self.var_decl(*v);
+            self.stmt(StmtKind_::StorageLive(l), self.body.locals[l.0 as usize].span);
+            let vi = self.t.vars[*v as usize];
+            let rv = match vi.by_ref {
+                Some(Mutbl::Mut) => Rvalue::Ref(BorrowKind::Mut, place.clone()),
+                Some(Mutbl::Not) => Rvalue::Ref(BorrowKind::Shared, place.clone()),
+                None => Rvalue::Use(self.use_place(place.clone(), vi.ty)),
+            };
+            self.assign(Place::local(l), rv, vi.sp);
+            out.push(l);
+        }
+        out
+    }
+
+    /// Splits `rows` on the test of `place`: for each row, None if it has
+    /// no test there, else the index of that test.
+    fn test_at(&self, r: &Row, place: &Place) -> Option<usize> {
+        r.tests.iter().position(|t| t.place == *place)
+    }
+
+    fn switch_variant(&mut self, rows: Vec<Row>, place: &Place, a: crate::ty::AdtId, args: Vec<TyId>, cx: &mut Cx) {
+        let span = cx.span;
+        let nv = self.s.tcx.adt(a).variants.len();
+        let isz = self.s.p.isize_;
+        let d = self.rv_temp(Rvalue::Discriminant(place.clone()), isz, span);
+        let mut covered = alloc::vec![false; nv];
+        let mut heads: Vec<Option<(usize, Head)>> = Vec::new();
+        let pty = self.place_ty(place);
+        for r in rows.iter() {
+            match self.test_at(r, place) {
+                Some(i) => {
+                    let h = self.head(&r.tests[i], pty).unwrap_or(Head::Variant(u32::MAX));
+                    if let Head::Variant(v) = h {
+                        if (v as usize) < nv {
+                            covered[v as usize] = true;
+                        }
+                    }
+                    heads.push(Some((i, h)));
+                }
+                None => heads.push(None),
+            }
+        }
+        let defaults: Vec<Row> = rows.iter().zip(heads.iter()).filter(|(_, h)| h.is_none()).map(|(r, _)| r.clone()).collect();
+        let mut targets = Vec::new();
+        let mut work = Vec::new();
+        for v in 0..nv {
+            if !covered[v] {
+                continue;
+            }
+            let mut rv = Vec::new();
+            for (r, h) in rows.iter().zip(heads.iter()) {
+                match h {
+                    None => rv.push(r.clone()),
+                    Some((i, Head::Variant(w))) if *w as usize == v => {
+                        let mut r2 = r.clone();
+                        let t = r2.tests.remove(*i);
+                        let mut sub = Vec::new();
+                        self.ctor_fields(t.pat, &t.place, Some(v as u32), &mut sub);
+                        for (k, s) in sub.into_iter().enumerate() {
+                            r2.tests.insert(*i + k, s);
+                        }
+                        rv.push(r2);
+                    }
+                    _ => {}
+                }
+            }
+            let bb = self.new_block();
+            let discr = self.s.tcx.adt(a).variants[v].discr;
+            targets.push(((discr as i32) as u32 as u64, bb));
+            work.push((bb, rv));
+        }
+        let all = covered.iter().all(|&c| c);
+        let otherwise = self.new_block();
+        self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(d)), targets, otherwise }, span);
+        for (bb, rv) in work {
+            self.cur = bb;
+            self.compile(rv, cx);
+        }
+        self.cur = otherwise;
+        if all {
+            self.term(TermKind::Unreachable, span);
+        } else if defaults.is_empty() {
+            let v = covered.iter().position(|&c| !c).unwrap_or(0);
+            let w = self.variant_witness(a, &args, v);
+            self.fail(cx, &w);
+        } else {
+            self.compile(defaults, cx);
+        }
+    }
+
+    fn variant_witness(&self, a: crate::ty::AdtId, _args: &[TyId], v: usize) -> String {
+        let ad = self.s.tcx.adt(a);
+        let vd = &ad.variants[v];
+        let mut w = String::new();
+        let builtin = Some(a) == self.s.tcx.lang.option || Some(a) == self.s.tcx.lang.result;
+        if !builtin {
+            w.push_str(self.s.name(ad.name));
+            w.push_str("::");
+        }
+        w.push_str(self.s.name(vd.name));
+        match self.s.adtinfo[a.0 as usize].ctors[v] {
+            crate::sema::CtorKind::Tuple => {
+                w.push('(');
+                for i in 0..vd.fields.len() {
+                    if i > 0 {
+                        w.push_str(", ");
+                    }
+                    w.push('_');
+                }
+                w.push(')');
+            }
+            crate::sema::CtorKind::Named => w.push_str(" { .. }"),
+            crate::sema::CtorKind::Unit => {}
+        }
+        w
+    }
+
+    fn switch_int(&mut self, rows: Vec<Row>, place: &Place, ty: TyId, cx: &mut Cx) {
+        let span = cx.span;
+        let (dmin, dmax) = self.int_domain(ty);
+        let mut heads: Vec<Option<(usize, i128, i128)>> = Vec::new();
+        let mut bounds: Vec<i128> = alloc::vec![dmin, dmax + 1];
+        for r in rows.iter() {
+            match self.test_at(r, place) {
+                Some(i) => {
+                    let (lo, hi) = match self.head(&r.tests[i], ty) {
+                        Some(Head::Range(lo, hi)) => (lo.max(dmin), hi.min(dmax)),
+                        _ => (1, 0),
+                    };
+                    if lo <= hi {
+                        bounds.push(lo);
+                        bounds.push(hi + 1);
+                    }
+                    heads.push(Some((i, lo, hi)));
+                }
+                None => heads.push(None),
+            }
+        }
+        sort_dedup(&mut bounds);
+        // segments, each with the rows that cover it
+        let mut segs: Vec<(i128, i128, Vec<u32>)> = Vec::new();
+        for w in bounds.windows(2) {
+            let (lo, hi) = (w[0], w[1] - 1);
+            let mut set = Vec::new();
+            for (k, h) in heads.iter().enumerate() {
+                match h {
+                    None => set.push(k as u32),
+                    Some((_, a, b)) if *a <= lo && hi <= *b => set.push(k as u32),
+                    _ => {}
+                }
+            }
+            // merge with the previous segment if it has the same rows
+            if let Some(last) = segs.last_mut() {
+                if last.2 == set && last.1 + 1 == lo {
+                    last.1 = hi;
+                    continue;
+                }
+            }
+            segs.push((lo, hi, set));
+        }
+        let default_set: Vec<u32> = heads.iter().enumerate().filter(|(_, h)| h.is_none()).map(|(k, _)| k as u32).collect();
+        let is_char = *self.s.tcx.kind(ty) == TyKind::Char;
+        let it = match *self.s.tcx.kind(ty) {
+            TyKind::Int(it) => Some(it),
+            _ => None,
+        };
+        let bits = |v: i128| -> u64 {
+            match it {
+                Some(it) => crate::sema::consts::int_bits(v, it),
+                None => v as u64,
+            }
+        };
+        let specialize = |b: &mut B, set: &[u32]| -> Vec<Row> {
+            let mut out = Vec::new();
+            for &k in set {
+                let mut r = rows[k as usize].clone();
+                if let Some((i, _, _)) = heads[k as usize] {
+                    r.tests.remove(i);
+                }
+                out.push(r);
+            }
+            let _ = b;
+            out
+        };
+        // a segment nobody covers: the surrogate gap of char is no value
+        let missing = |lo: i128, hi: i128| -> bool { !(is_char && lo >= 0xd800 && hi <= 0xdfff) };
+        let singles = segs.iter().all(|(lo, hi, set)| *set == default_set || lo == hi);
+        if singles {
+            let mut targets = Vec::new();
+            let mut work = Vec::new();
+            for (lo, _, set) in segs.iter() {
+                if *set == default_set {
+                    continue;
+                }
+                let bb = self.new_block();
+                targets.push((bits(*lo), bb));
+                work.push((bb, specialize(self, set)));
+            }
+            let otherwise = self.new_block();
+            self.term(TermKind::SwitchInt { discr: Operand::Copy(place.clone()), targets, otherwise }, span);
+            for (bb, rv) in work {
+                self.cur = bb;
+                self.compile(rv, cx);
+            }
+            self.cur = otherwise;
+            let gap = segs.iter().find(|(lo, hi, set)| *set == default_set && missing(*lo, *hi)).map(|(lo, hi, _)| (*lo, *hi));
+            if default_set.is_empty() {
+                match gap {
+                    Some((lo, hi)) => {
+                        let w = self.int_witness(ty, lo, hi);
+                        self.fail(cx, &w);
+                    }
+                    None => self.term(TermKind::Unreachable, span),
+                }
+            } else {
+                let rv = specialize(self, &default_set);
+                self.compile(rv, cx);
+            }
+            return;
+        }
+        // a chain of `<=` tests, one per segment boundary
+        let p = self.s.p;
+        let n = segs.len();
+        for (k, (lo, hi, set)) in segs.iter().enumerate() {
+            let target = self.new_block();
+            if k + 1 < n {
+                let c = self.rv_temp(Rvalue::BinOp(BinOp::Le, Operand::Copy(place.clone()), self.c_int(ty, bits(*hi))), p.bool_, span);
+                let next = self.new_block();
+                self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(c)), targets: alloc::vec![(0, next)], otherwise: target }, span);
+                let resume = next;
+                self.cur = target;
+                if set.is_empty() && missing(*lo, *hi) {
+                    let w = self.int_witness(ty, *lo, *hi);
+                    self.fail(cx, &w);
+                } else if set.is_empty() {
+                    self.term(TermKind::Unreachable, span);
+                } else {
+                    let rv = specialize(self, set);
+                    self.compile(rv, cx);
+                }
+                self.cur = resume;
+            } else {
+                self.goto(target, span);
+                self.cur = target;
+                if set.is_empty() && missing(*lo, *hi) {
+                    let w = self.int_witness(ty, *lo, *hi);
+                    self.fail(cx, &w);
+                } else if set.is_empty() {
+                    self.term(TermKind::Unreachable, span);
+                } else {
+                    let rv = specialize(self, set);
+                    self.compile(rv, cx);
+                }
+            }
+        }
+    }
+
+    fn int_witness(&self, ty: TyId, lo: i128, hi: i128) -> String {
+        let one = |v: i128| -> String {
+            match *self.s.tcx.kind(ty) {
+                TyKind::Bool => String::from(if v != 0 { "true" } else { "false" }),
+                TyKind::Char => {
+                    let mut s = String::from("'");
+                    s.push(char::from_u32(v as u32).unwrap_or('?'));
+                    s.push('\'');
+                    s
+                }
+                TyKind::Int(it) => {
+                    let (min, max) = int_range(it);
+                    let name = crate::sema::int_name(it);
+                    if v == min && it.signed() || v == max {
+                        cat(&[name, if v == max { "::MAX" } else { "::MIN" }])
+                    } else {
+                        let mut s = String::new();
+                        if v < 0 {
+                            s.push('-');
+                        }
+                        s.push_str(&crate::sema::num(v.unsigned_abs() as u64));
+                        s.push('_');
+                        s.push_str(name);
+                        s
+                    }
+                }
+                _ => String::from("_"),
+            }
+        };
+        if lo == hi {
+            one(lo)
+        } else {
+            cat(&[&one(lo), "..=", &one(hi)])
+        }
+    }
+
+    /// Equality tests against string or float constants, one at a time.
+    fn switch_eq(&mut self, rows: Vec<Row>, place: &Place, ty: TyId, cx: &mut Cx) {
+        let span = cx.span;
+        let i0 = self.test_at(&rows[0], place).unwrap_or(0);
+        let h0 = self.head(&rows[0].tests[i0], ty);
+        let mut yes = Vec::new();
+        let mut no = Vec::new();
+        for r in rows.iter() {
+            match self.test_at(r, place) {
+                None => {
+                    yes.push(r.clone());
+                    no.push(r.clone());
+                }
+                Some(i) => {
+                    let h = self.head(&r.tests[i], ty);
+                    if h == h0 {
+                        let mut r2 = r.clone();
+                        r2.tests.remove(i);
+                        yes.push(r2);
+                    } else {
+                        no.push(r.clone());
+                    }
+                }
+            }
+        }
+        let p = self.s.p;
+        let c = match h0 {
+            Some(Head::Str(s)) => {
+                let lit = self.c_str(&s);
+                let f = self.str_eq_fn();
+                self.call(f, alloc::vec![Operand::Copy(place.clone()), lit], span)
+            }
+            Some(Head::Float(f)) => {
+                let TyKind::Float(ft) = *self.s.tcx.kind(ty) else { return };
+                let k = float_const(ty, ft, f);
+                self.rv_temp(Rvalue::BinOp(BinOp::Eq, Operand::Copy(place.clone()), k), p.bool_, span)
+            }
+            _ => {
+                self.s.unsupported(self.file, cx.span, "this pattern");
+                return;
+            }
+        };
+        let ybb = self.new_block();
+        let nbb = self.new_block();
+        self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(c)), targets: alloc::vec![(0, nbb)], otherwise: ybb }, span);
+        self.cur = ybb;
+        self.compile(yes, cx);
+        self.cur = nbb;
+        if no.is_empty() {
+            self.fail(cx, "_");
+        } else {
+            self.compile(no, cx);
+        }
+    }
+}
+
+fn sort_dedup(v: &mut Vec<i128>) {
+    // insertion sort: few elements, and no driftsort text (see sort_diags)
+    for i in 1..v.len() {
+        let mut j = i;
+        while j > 0 && v[j - 1] > v[j] {
+            v.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    v.dedup();
+}
