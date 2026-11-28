@@ -13,7 +13,7 @@ mod fmt;
 mod matches;
 
 pub use eq::eq_fn;
-pub use fmt::{debug_fn, finish_synthesized_fns, str_eq_fn};
+pub use fmt::{debug_fn, display_fn, finish_synthesized_fns, str_eq_fn};
 
 use alloc::vec::Vec;
 
@@ -1411,6 +1411,11 @@ impl<'a> B<'a> {
                 }
                 let div = self.s.tcx.func(f).diverges;
                 self.call_into(Callee::Fn(f), ops, dest, div, span);
+            }
+            Res::Builtin(b @ (Builtin::WriteStr | Builtin::Pad)) => {
+                let r = self.operand(mc.recv);
+                let s = self.operand(args[0]);
+                self.formatter_write(r, s, b == Builtin::Pad, dest, span);
             }
             Res::Builtin(b) => {
                 let rt = self.adjusted_ty(mc.recv, self.ety(mc.recv));

@@ -37,6 +37,10 @@ pub enum Builtin {
     IsEmpty,
     /// `str::as_bytes`
     AsBytes,
+    /// `fmt::Formatter::write_str` (as is) and `pad` (with the
+    /// formatter's spec: width, fill, alignment, precision)
+    WriteStr,
+    Pad,
 }
 
 /// What a path, call or method call resolved to.
@@ -1000,7 +1004,7 @@ impl<'a> Ck<'a> {
                 let p = self.s.p;
                 self.mk(TyKind::FnPtr(alloc::vec![p.i32_], p.never))
             }
-            Def::Mod(_) | Def::Adt(_) | Def::Prim(_) => {
+            Def::Mod(_) | Def::Adt(_) | Def::Prim(_) | Def::TyAlias(_) | Def::FmtTrait(_) => {
                 self.err(sp, "E0423", String::from("expected value, found type or module"));
                 self.err_ty()
             }
@@ -1423,6 +1427,13 @@ impl<'a> Ck<'a> {
         let p = self.s.p;
         for (i, &st) in steps.iter().enumerate() {
             match self.kind_of(st) {
+                Some(TyKind::Adt(a, _)) if Some(a) == self.s.formatter && matches!(self.s.sy.get(mc.name), b"write_str" | b"pad") => {
+                    let b = if self.s.sy.get(mc.name) == b"pad" { Builtin::Pad } else { Builtin::WriteStr };
+                    self.t.adj[mc.recv.index()] = Adjust { derefs: i as u8, autoref: 1, ..Adjust::default() };
+                    self.t.res[e.index()] = Res::Builtin(b);
+                    self.args(e, &[p.str_ref], &args, "method");
+                    return self.s.fmt_result;
+                }
                 Some(TyKind::Adt(a, _)) => {
                     let m = self.s.methods.iter().find(|m| m.adt == a && m.name == mc.name).map(|m| (m.def, m.self_kind));
                     let Some((def, sk)) = m else { continue };
@@ -1459,7 +1470,7 @@ impl<'a> Ck<'a> {
                     return match b {
                         Builtin::Len => p.usize_,
                         Builtin::IsEmpty => p.bool_,
-                        Builtin::AsBytes => p.bytes_ref,
+                        _ => p.bytes_ref,
                     };
                 }
                 _ => {}
@@ -2251,6 +2262,25 @@ impl<'a> Ck<'a> {
                 }
                 p.never
             }
+            b"write" | b"writeln" => {
+                // `write!(f, ...)` on a `&mut fmt::Formatter` (a String or an
+                // io::Write is M5)
+                let Some(&dst) = pre.first() else {
+                    self.err(sp, "", String::from("requires a destination and a format string"));
+                    return self.err_ty();
+                };
+                let t = self.expr(dst, None);
+                if !self.is_formatter_ref(t) {
+                    let m = cat(&["`write!` to `", &self.tys(t), "` (only a `&mut fmt::Formatter` until M5)"]);
+                    self.s.unsupported(self.file, self.ast[dst].sp, &m);
+                }
+                if let Some(f) = fmt {
+                    self.fmt_plan(m, f, args);
+                } else if n == b"write" {
+                    self.err(sp, "", String::from("requires at least a format string argument"));
+                }
+                self.s.fmt_result
+            }
             b"assert" | b"debug_assert" => {
                 if let Some(&c) = pre.first() {
                     self.expr_coerce(c, p.bool_);
@@ -2434,6 +2464,18 @@ impl<'a> Ck<'a> {
     }
 
     /// E0277 unless `t` implements Display (or Debug).
+    /// `&mut fmt::Formatter` (through any further references).
+    fn is_formatter_ref(&mut self, t: TyId) -> bool {
+        let Some(TyKind::Ref(Mutbl::Mut, mut x)) = self.kind_of(t) else { return false };
+        loop {
+            match self.kind_of(x) {
+                Some(TyKind::Ref(Mutbl::Mut, y)) => x = y,
+                Some(TyKind::Adt(a, _)) => return Some(a) == self.s.formatter,
+                _ => return false,
+            }
+        }
+    }
+
     fn need_fmt(&mut self, sp: Sp, t: TyId, debug: bool) {
         if !self.fmt_ok(t, debug) {
             let tr = if debug { "Debug" } else { "Display" };
@@ -2455,7 +2497,12 @@ impl<'a> Ck<'a> {
             TyKind::Tuple(ts) => debug && ts.iter().all(|&x| self.fmt_ok(x, true)),
             TyKind::Array(x, _) | TyKind::Slice(x) => debug && self.fmt_ok(*x, true),
             TyKind::Adt(a, args) => {
-                debug && self.s.adtinfo[a.0 as usize].derive_debug && args.iter().all(|&x| self.fmt_ok(x, true))
+                let info = &self.s.adtinfo[a.0 as usize];
+                if debug {
+                    info.debug_impl.is_some() || (info.derive_debug && args.iter().all(|&x| self.fmt_ok(x, true)))
+                } else {
+                    info.display.is_some()
+                }
             }
             _ => false,
         }

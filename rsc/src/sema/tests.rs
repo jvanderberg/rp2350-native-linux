@@ -193,6 +193,37 @@ fn errors_in_every_body() {
     assert_eq!(codes("fn a() -> i32 { true } fn b() { let x: u8 = \"s\"; } fn c() { 1 + ; } fn d() { y; } fn main() {}"), ["E0308", "E0308", "-", "E0425"]);
 }
 
+/// `impl fmt::Display` / `impl fmt::Debug` (compiler-known before M5).
+#[test]
+fn fmt_impls() {
+    let ok = "use std::fmt;
+struct P(i32);
+impl fmt::Display for P { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"{}\", self.0)?; f.write_str(\"!\") } }
+impl std::fmt::Debug for P { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.pad(\"P\") } }
+fn main() { println!(\"{} {:?} {:>4}\", P(1), P(2), P(3)); }";
+    assert_eq!(codes(ok), Vec::<String>::new());
+    let (c, _) = run(ok);
+    let c = c.unwrap();
+    for b in c.bodies.iter() {
+        let ds = crate::borrowck::check_body(&c.tcx, b);
+        assert!(ds.iter().all(|d| d.level != crate::diag::Level::Error), "{}", show(&ds));
+    }
+    let pre = "use std::fmt::{self, Display, Formatter};\n";
+    let with = |s: &str| std::format!("{}{} fn main() {{}}", pre, s);
+    assert_eq!(codes(&with("impl Display for i32 { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Ok(()) } }")), ["E0117"]);
+    assert_eq!(codes(&with("struct S; impl Display for S { fn show(&self) {} }")), ["E0046", "E0407"]);
+    assert_eq!(codes(&with("struct S; impl Display for S {}")), ["E0046"]);
+    assert_eq!(codes(&with("#[derive(Debug)] struct S; impl fmt::Debug for S { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Ok(()) } }")), ["E0119"]);
+    assert_eq!(codes(&with("struct S; impl Display for S { fn fmt(&self, f: &mut Formatter) -> i32 { 0 } }")), ["E0053"]);
+    assert_eq!(codes(&with("struct S; impl Clone for S { fn clone(&self) -> S { S } }")), ["-"]);
+    assert_eq!(codes(&with("fn f(x: i32) { write!(x, \"a\"); }")), ["-"]);
+    assert_eq!(codes("use std::collections::HashMap; fn main() {}"), ["-"]);
+    assert_eq!(codes("struct S; fn main() { println!(\"{}\", S); }"), ["E0277"]);
+    assert_eq!(codes("fn main() { std::process::exit(0); }"), Vec::<String>::new());
+    assert_eq!(codes("use std::process; fn main() { process::exit(0); }"), Vec::<String>::new());
+    assert_eq!(codes("fn main() { let m = std::i32::MAX; let e = core::fmt::Error; }"), Vec::<String>::new());
+}
+
 #[test]
 fn no_main() {
     assert_eq!(codes("fn f() {}"), ["E0601"]);

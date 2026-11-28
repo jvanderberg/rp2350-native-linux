@@ -19,8 +19,12 @@
 //!   (`rs.Point.new`);
 //! - `rs.OUTER.NAME` for an item declared in the body of `OUTER`
 //!   (`rs.main.helper`);
-//! - `rs.dbg.N` for the generated `Debug::fmt` of type N, `rs.eq.N` for
-//!   its `PartialEq::eq`, `rs.str_eq` for `&str` equality;
+//! - `rs.dbg.N` for the generated `Debug::fmt` of type N (or the thunk to
+//!   its `impl fmt::Debug`), `rs.disp.N` for the thunk to its `impl
+//!   fmt::Display`, `rs.eq.N` for its `PartialEq::eq`, `rs.str_eq` for
+//!   `&str` equality;
+//! - `rs.PATH.TYPE.Display.fmt` / `rs.PATH.TYPE.Debug.fmt` for the `fmt` of
+//!   those impls;
 //! - `.2`, `.3`, ... appended when a name is taken already (two nested
 //!   `fn helper` in different blocks of one body).
 //!
@@ -129,6 +133,19 @@ pub enum Def {
     Variant(AdtId, u32),
     /// `std::process::exit` and friends.
     Exit,
+    /// A type alias (`fmt::Result`).
+    TyAlias(TyId),
+    /// `fmt::Display` or `fmt::Debug`: the traits rsc knows before M5.
+    FmtTrait(FmtTrait),
+}
+
+/// The formatting traits that can be implemented before M5 (plan M5 takes
+/// over with real trait resolution; until then `AdtInfo::display` and
+/// `AdtInfo::debug_impl` are the whole lookup).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FmtTrait {
+    Display,
+    Debug,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +179,9 @@ pub enum CtorKind {
 pub struct AdtInfo {
     pub derive_debug: bool,
     pub derive_eq: bool,
+    /// The `fmt` of `impl fmt::Display for T` and of `impl fmt::Debug for T`.
+    pub display: Option<FnId>,
+    pub debug_impl: Option<FnId>,
     pub ctors: Vec<CtorKind>,
     /// Generic parameter count (Option 1, Result 2, user ADTs 0).
     pub params: u32,
@@ -204,6 +224,9 @@ pub enum FnSrc {
     StrEq,
     /// The generated PartialEq::eq of a type (`rs.eq.N`).
     Eq(TyId),
+    /// The `rs_fmt_fn` of a type with `impl fmt::Display` (`rs.disp.N`),
+    /// calling the user's `fmt`.
+    Display(TyId),
     /// `rs_user_main`.
     Entry,
 }
@@ -296,8 +319,14 @@ pub struct Sema {
     pub debug_fns: Vec<(TyId, FnId)>,
     pub str_eq: Option<FnId>,
     pub eq_fns: Vec<(TyId, FnId)>,
+    pub display_fns: Vec<(TyId, FnId)>,
     /// The synthetic `rs_formatter` struct (rsrt.h): `{out, spec}`.
     pub formatter: Option<AdtId>,
+    /// The virtual `std` (also `core`) module and its `fmt`; `fmt::Error`
+    /// and `fmt::Result`.
+    pub std_mods: Vec<ModId>,
+    pub fmt_error: Option<AdtId>,
+    pub fmt_result: TyId,
     /// The synthetic `rs_spec` struct, for specs filled in at run time.
     pub spec_adt: Option<AdtId>,
     /// Primitive associated consts made so far (`i32::MAX`).
@@ -367,7 +396,11 @@ impl Sema {
             debug_fns: Vec::new(),
             str_eq: None,
             eq_fns: Vec::new(),
+            display_fns: Vec::new(),
             formatter: None,
+            std_mods: Vec::new(),
+            fmt_error: None,
+            fmt_result: TyId(0),
             spec_adt: None,
             prim_consts: Vec::new(),
             errors: 0,

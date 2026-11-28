@@ -25,6 +25,9 @@ pub struct Pending {
     consts: Vec<(ItemId, ConstId, ScopeId, Option<TyId>)>,
     uses: Vec<(UseTreeId, ScopeId)>,
     impls: Vec<(ItemId, ScopeId, String)>,
+    /// `impl fmt::Display/Debug for T`: the type, the trait and its `fmt`,
+    /// signatures checked once the fn headers are done.
+    fmt_impls: Vec<(TyId, FmtTrait, FnId)>,
 }
 
 pub fn mutbl(m: Mutability) -> Mutbl {
@@ -39,6 +42,7 @@ impl Sema {
         self.init_prelude();
         let root_scope = self.new_scope(None, ModId(0));
         self.mods.push(ModInfo { scope: root_scope, parent: None, path: String::new() });
+        self.init_std();
         let mut pend = Pending::default();
         let items: Vec<ItemId> = ast.list(pf.items).to_vec();
         self.define_items(ast, &items, root_scope, "", pf.file, false, &mut pend);
@@ -99,6 +103,60 @@ impl Sema {
         }
     }
 
+    /// The part of the standard library rsc has as items: `std` (and
+    /// `core`, the same module) with `fmt::{Display, Debug, Formatter,
+    /// Result, Error}` and `process::exit`. Everything else under `std` is
+    /// "not supported".
+    fn init_std(&mut self) {
+        let f = FileId(0);
+        let sp = Sp::default();
+        let pre = self.prelude;
+        let new_mod = |s: &mut Sema, parent: Option<ModId>| -> (ModId, ScopeId) {
+            let sc = s.new_scope(None, ModId(s.mods.len() as u32));
+            s.mods.push(ModInfo { scope: sc, parent, path: String::from("std.") });
+            let m = ModId(s.mods.len() as u32 - 1);
+            s.std_mods.push(m);
+            (m, sc)
+        };
+        let (std_m, std_sc) = new_mod(self, None);
+        let (fmt_m, fmt_sc) = new_mod(self, Some(std_m));
+        let (proc_m, proc_sc) = new_mod(self, Some(std_m));
+        for n in [&b"std"[..], b"core"] {
+            let s = self.sy.intern(n);
+            self.define(pre, s, Ns::Type, Def::Mod(std_m), f, sp);
+        }
+        let s = self.sy.intern(b"fmt");
+        self.define(std_sc, s, Ns::Type, Def::Mod(fmt_m), f, sp);
+        let s = self.sy.intern(b"process");
+        self.define(std_sc, s, Ns::Type, Def::Mod(proc_m), f, sp);
+        let s = self.sy.intern(b"exit");
+        self.define(proc_sc, s, Ns::Value, Def::Exit, f, sp);
+        // fmt
+        let p = self.p;
+        let fa = self.synthetic_struct(b"rs_formatter", &[(b"out", p.ptr_m), (b"spec", p.ptr_c)]);
+        self.formatter = Some(fa);
+        let s = self.sy.intern(b"Formatter");
+        self.define(fmt_sc, s, Ns::Type, Def::Adt(fa), f, sp);
+        let ea = self.synthetic_struct(b"Error", &[]);
+        self.adtinfo[ea.0 as usize].derive_debug = true;
+        self.adtinfo[ea.0 as usize].derive_eq = true;
+        self.adtinfo[ea.0 as usize].ctors[0] = CtorKind::Unit;
+        self.fmt_error = Some(ea);
+        let s = self.sy.intern(b"Error");
+        self.define(fmt_sc, s, Ns::Type, Def::Adt(ea), f, sp);
+        self.define(fmt_sc, s, Ns::Value, Def::Variant(ea, 0), f, sp);
+        let et = self.ty(TyKind::Adt(ea, Vec::new()));
+        let res = self.tcx.lang.result.expect("prelude first");
+        let rt = self.ty(TyKind::Adt(res, alloc::vec![p.unit, et]));
+        self.fmt_result = rt;
+        let s = self.sy.intern(b"Result");
+        self.define(fmt_sc, s, Ns::Type, Def::TyAlias(rt), f, sp);
+        for (n, t) in [(&b"Display"[..], FmtTrait::Display), (b"Debug", FmtTrait::Debug)] {
+            let s = self.sy.intern(n);
+            self.define(fmt_sc, s, Ns::Type, Def::FmtTrait(t), f, sp);
+        }
+    }
+
     fn builtin_enum(&mut self, name: &[u8], vs: &[(&[u8], Option<TyId>)], params: u32) -> AdtId {
         let mut variants = Vec::new();
         let mut ctors = Vec::new();
@@ -120,7 +178,7 @@ impl Sema {
             span: Sp::default(),
             file: FileId(0),
         });
-        self.adtinfo.push(AdtInfo { derive_debug: true, derive_eq: true, ctors, params });
+        self.adtinfo.push(AdtInfo { derive_debug: true, derive_eq: true, display: None, debug_impl: None, ctors, params });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }
 
@@ -137,7 +195,7 @@ impl Sema {
             span: Sp::default(),
             file: FileId(0),
         });
-        self.adtinfo.push(AdtInfo { derive_debug: false, derive_eq: false, ctors: alloc::vec![CtorKind::Named], params: 0 });
+        self.adtinfo.push(AdtInfo { derive_debug: false, derive_eq: false, display: None, debug_impl: None, ctors: alloc::vec![CtorKind::Named], params: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }
 
@@ -160,12 +218,12 @@ impl Sema {
         let uses = core::mem::take(&mut pend.uses);
         let mut left = Vec::new();
         for &(u, sc) in uses.iter() {
-            if !self.use_tree(ast, u, sc, None, file, false) {
+            if !self.use_tree(ast, u, sc, None, None, file, false) {
                 left.push((u, sc));
             }
         }
         for &(u, sc) in left.iter() {
-            self.use_tree(ast, u, sc, None, file, true);
+            self.use_tree(ast, u, sc, None, None, file, true);
         }
         let consts = core::mem::take(&mut pend.consts);
         for &(it, c, sc, self_ty) in consts.iter() {
@@ -195,6 +253,25 @@ impl Sema {
         }
         for &(it, f, sc, self_ty) in core::mem::take(&mut pend.fns).iter() {
             self.fn_header(ast, it, f, sc, self_ty);
+        }
+        for (self_ty, _, f) in core::mem::take(&mut pend.fmt_impls) {
+            self.check_fmt_sig(self_ty, f);
+        }
+    }
+
+    /// `fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result`, or E0053.
+    fn check_fmt_sig(&mut self, self_ty: TyId, f: FnId) {
+        let p = self.p;
+        let fa = self.formatter.expect("std");
+        let ft = self.ty(TyKind::Adt(fa, Vec::new()));
+        let want = [self.ty(TyKind::Ref(Mutbl::Not, self_ty)), self.ty(TyKind::Ref(Mutbl::Mut, ft))];
+        let fd = self.tcx.func(f);
+        let ok = fd.params[..] == want[..] && fd.ret == self.fmt_result;
+        let (sp, file) = (fd.span, fd.file);
+        let _ = p;
+        if !ok {
+            let m = String::from("method `fmt` has an incompatible type for trait: expected `fn(&Self, &mut fmt::Formatter<'_>) -> fmt::Result`");
+            self.error(file, sp, Some("E0053"), m);
         }
     }
 
@@ -366,7 +443,7 @@ impl Sema {
         }
         let variants = vs.into_iter().map(|(n, d)| VariantDef { name: n, fields: Vec::new(), discr: d }).collect();
         self.tcx.adts.push(AdtDef { name, kind, variants, is_copy: copy, has_drop: false, span: item.sp, file });
-        self.adtinfo.push(AdtInfo { derive_debug: debug, derive_eq: eq, ctors, params: 0 });
+        self.adtinfo.push(AdtInfo { derive_debug: debug, derive_eq: eq, display: None, debug_impl: None, ctors, params: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }
 
@@ -396,15 +473,21 @@ impl Sema {
 
     /// Resolves one use tree into `scope`. With `report` false, failures
     /// are left for a second round.
-    fn use_tree(&mut self, ast: &Ast, u: UseTreeId, scope: ScopeId, base: Option<Def>, file: FileId, report: bool) -> bool {
+    /// `base_name`: the last name of the path `base` came from (what
+    /// `{self}` in a nested import binds).
+    #[allow(clippy::too_many_arguments)]
+    fn use_tree(&mut self, ast: &Ast, u: UseTreeId, scope: ScopeId, base: Option<Def>, base_name: Option<Sym>, file: FileId, report: bool) -> bool {
         let tree = ast[u];
         let segs: Vec<ast::PathSeg> = ast.list(ast[tree.prefix].segs).to_vec();
         let mut cur = base;
+        let mut cur_name = base_name;
         for (i, seg) in segs.iter().enumerate() {
             let last = i + 1 == segs.len();
             if last {
                 if let UseKind::Simple(rename) = tree.kind {
-                    let name = rename.unwrap_or(seg.name);
+                    // `use a::b::{self}` binds `b`
+                    let own = if seg.name == sym::SELF_LOWER && i == 0 { cur_name.unwrap_or(seg.name) } else { seg.name };
+                    let name = rename.unwrap_or(own);
                     let mut found = false;
                     for ns in [Ns::Type, Ns::Value] {
                         if let Some(d) = self.use_step(cur, seg.name, scope, ns) {
@@ -415,18 +498,19 @@ impl Sema {
                         }
                     }
                     if !found && report {
-                        let m = cat(&["unresolved import `", self.sy.str(seg.name), "`"]);
-                        self.error(file, seg.sp, Some("E0432"), m);
+                        self.unresolved_import(cur, seg, file);
                     }
                     return found || report;
                 }
             }
             match self.use_step(cur, seg.name, scope, Ns::Type) {
-                Some(d) => cur = Some(d),
+                Some(d) => {
+                    cur = Some(d);
+                    cur_name = Some(seg.name);
+                }
                 None => {
                     if report {
-                        let m = cat(&["unresolved import `", self.sy.str(seg.name), "`"]);
-                        self.error(file, seg.sp, Some("E0432"), m);
+                        self.unresolved_import(cur, seg, file);
                     }
                     return report;
                 }
@@ -465,12 +549,24 @@ impl Sema {
             UseKind::Nested(list) => {
                 let mut ok = true;
                 for &sub in ast.list(list) {
-                    ok &= self.use_tree(ast, sub, scope, cur, file, report);
+                    ok &= self.use_tree(ast, sub, scope, cur, cur_name, file, report);
                 }
                 ok
             }
             UseKind::Simple(_) => true,
         }
+    }
+
+    /// E0432, or "not supported" for the parts of `std` rsc doesn't have.
+    fn unresolved_import(&mut self, cur: Option<Def>, seg: &ast::PathSeg, file: FileId) {
+        if let Some(Def::Mod(m)) = cur {
+            if self.std_mods.contains(&m) {
+                self.unsupported(file, seg.sp, "this part of the standard library");
+                return;
+            }
+        }
+        let m = cat(&["unresolved import `", self.sy.str(seg.name), "`"]);
+        self.error(file, seg.sp, Some("E0432"), m);
     }
 
     fn use_step(&self, cur: Option<Def>, name: Sym, scope: ScopeId, ns: Ns) -> Option<Def> {
@@ -555,13 +651,96 @@ impl Sema {
         }
     }
 
+    /// `impl fmt::Display for T` / `impl fmt::Debug for T`: the only trait
+    /// impls before M5. Their `fmt` is recorded in `AdtInfo` (the whole
+    /// trait lookup, for M5 to replace) and is not an inherent method.
+    fn fmt_impl(&mut self, ast: &Ast, it: ItemId, tr: PathId, sc: ScopeId, prefix: &str, pend: &mut Pending) {
+        let item = ast[it];
+        let file = item.file;
+        let ItemKind::Impl(im) = item.kind else { return };
+        let im = ast[im];
+        let which = match self.resolve_path(ast, tr, sc, Ns::Type, None, file, false) {
+            Some(Def::FmtTrait(w)) => w,
+            _ => {
+                self.unsupported(file, item.sp, "a trait impl (until M5)");
+                return;
+            }
+        };
+        let tname = if which == FmtTrait::Display { "Display" } else { "Debug" };
+        if self.has_any_generics(ast, im.generics) {
+            self.unsupported(file, item.sp, "a generic impl (until M5)");
+            return;
+        }
+        let self_ty = self.resolve_ty(ast, im.self_ty, sc, None, file, None);
+        let adt = match *self.kind(self_ty) {
+            TyKind::Adt(a, _) if self.adtinfo[a.0 as usize].params == 0 && !self.is_std_adt(a) => a,
+            TyKind::Adt(..) => {
+                let m = cat(&["only traits defined in the current crate can be implemented for types defined outside of the crate: `", &self.ty_str(self_ty), "`"]);
+                self.error(file, item.sp, Some("E0117"), m);
+                return;
+            }
+            _ => {
+                let m = cat(&["only traits defined in the current crate can be implemented for primitive types: `", &self.ty_str(self_ty), "`"]);
+                self.error(file, item.sp, Some("E0117"), m);
+                return;
+            }
+        };
+        let info = &self.adtinfo[adt.0 as usize];
+        let taken = match which {
+            FmtTrait::Display => info.display.is_some(),
+            FmtTrait::Debug => info.debug_impl.is_some() || info.derive_debug,
+        };
+        if taken {
+            let m = cat(&["conflicting implementations of trait `", tname, "` for type `", &self.ty_str(self_ty), "`"]);
+            self.error(file, item.sp, Some("E0119"), m);
+            return;
+        }
+        let tyname = String::from(self.sy.str(self.tcx.adt(adt).name));
+        let pre = cat(&[prefix, &tyname, ".", tname, "."]);
+        let fmt = self.sy.intern(b"fmt");
+        let mut found = None;
+        for &sub in ast.list(im.items) {
+            let si = ast[sub];
+            let name = si.name.unwrap_or(sym::UNDERSCORE);
+            match si.kind {
+                ItemKind::Fn(fd) if name == fmt && found.is_none() => {
+                    if !matches!(ast[fd].self_param, Some(sp) if matches!(sp.kind, AstSelf::Ref(_, Mutability::Not))) {
+                        self.error(file, si.sp, Some("E0053"), String::from("method `fmt` has an incompatible type for trait: expected `&self`"));
+                    }
+                    let f = self.new_fn(ast, sub, fd, name, &pre, file, sc, Some(self_ty));
+                    pend.fns.push((sub, f, sc, Some(self_ty)));
+                    pend.fmt_impls.push((self_ty, which, f));
+                    found = Some(f);
+                }
+                _ => {
+                    let m = cat(&["method `", self.sy.str(name), "` is not a member of trait `", tname, "`"]);
+                    self.error(file, si.sp, Some("E0407"), m);
+                }
+            }
+        }
+        let Some(f) = found else {
+            self.error(file, item.sp, Some("E0046"), String::from("not all trait items implemented, missing: `fmt`"));
+            return;
+        };
+        let info = &mut self.adtinfo[adt.0 as usize];
+        match which {
+            FmtTrait::Display => info.display = Some(f),
+            FmtTrait::Debug => info.debug_impl = Some(f),
+        }
+    }
+
+    /// Option, Result, fmt::Error and the runtime records: not the crate's.
+    fn is_std_adt(&self, a: AdtId) -> bool {
+        Some(a) == self.tcx.lang.option || Some(a) == self.tcx.lang.result || Some(a) == self.fmt_error || Some(a) == self.formatter || Some(a) == self.spec_adt
+    }
+
     fn impl_header(&mut self, ast: &Ast, it: ItemId, sc: ScopeId, prefix: &str, pend: &mut Pending) {
         let item = ast[it];
         let file = item.file;
         let ItemKind::Impl(im) = item.kind else { return };
         let im = ast[im];
-        if im.trait_ref.is_some() {
-            self.unsupported(file, item.sp, "a trait impl (until M5)");
+        if let Some(tr) = im.trait_ref {
+            self.fmt_impl(ast, it, tr, sc, prefix, pend);
             return;
         }
         if self.has_generics(ast, im.generics) {
@@ -698,23 +877,13 @@ impl Sema {
         let n = segs.len();
         let mut cur: Option<Def> = None;
         // `std::process::exit` and `core::...`
-        if n >= 2 && matches!(self.sy.get(segs[0].name), b"std" | b"core") && self.lookup(scope, segs[0].name, Ns::Type).is_none() {
-            let names: Vec<&[u8]> = segs.iter().map(|s| self.sy.get(s.name)).collect();
-            if names[1..] == [&b"process"[..], b"exit"] && ns == Ns::Value {
-                return Some(Def::Exit);
-            }
-            // `std::i32::MAX`: the primitive's module
-            if n == 3 {
-                if let Some(Def::Prim(t)) = self.lookup(self.prelude, segs[1].name, Ns::Type) {
-                    if let Some(c) = self.prim_const(t, segs[2].name) {
-                        return Some(Def::Const(c));
-                    }
+        // `std::i32::MAX`: the primitive's module
+        if n == 3 && matches!(self.lookup(scope, segs[0].name, Ns::Type), Some(Def::Mod(m)) if self.std_mods.first() == Some(&m)) {
+            if let Some(Def::Prim(t)) = self.lookup(self.prelude, segs[1].name, Ns::Type) {
+                if let Some(c) = self.prim_const(t, segs[2].name) {
+                    return Some(Def::Const(c));
                 }
             }
-            if report {
-                self.unsupported(file, ast.path_sp(p), "this part of the standard library");
-            }
-            return None;
         }
         for (i, seg) in segs.iter().enumerate() {
             let last = i + 1 == n;
@@ -776,6 +945,14 @@ impl Sema {
             match next {
                 Some(d) => cur = Some(d),
                 None => {
+                    if let Some(Def::Mod(m)) = cur {
+                        if self.std_mods.contains(&m) {
+                            if report {
+                                self.unsupported(file, ast.path_sp(p), "this part of the standard library");
+                            }
+                            return None;
+                        }
+                    }
                     if report {
                         let nm = self.sy.str(seg.name);
                         let (code, what) = if !last {
@@ -869,6 +1046,7 @@ impl Sema {
                 let last = segs.last().copied();
                 match self.resolve_path(ast, p, scope, Ns::Type, self_ty, file, true) {
                     Some(Def::Prim(t)) => t,
+                    Some(Def::TyAlias(t)) => t,
                     Some(Def::Adt(a)) => {
                         let want = self.adtinfo[a.0 as usize].params;
                         let mut args = Vec::new();
