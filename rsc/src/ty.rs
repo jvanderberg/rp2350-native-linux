@@ -7,7 +7,14 @@
 //! types have the same id. IR types carry no regions: borrowck gives each
 //! reference in a body's locals a fresh region variable of its own (as
 //! rustc's NLL renumbering does), so nothing here changes for M3.
-//! Generics (M5) add `TyKind::Param` and non-empty `args` lists.
+//! `TyKind::Param(n)` is the n-th generic parameter of the enclosing item.
+//! Before M5 it appears only in the field types of generic ADTs (Option's
+//! and Result's); `Tcx::subst` gives the field types of `Option<i32>`.
+//!
+//! Semantic analysis also interns types holding its inference variables
+//! (`TyId`s with bit 31 set) while it checks a body. Nothing in the IR or
+//! the tables refers to them afterwards, so passes must not walk
+//! `Tcx::tys` as if every entry were a real type.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -93,6 +100,8 @@ pub enum TyKind {
     FnDef(FnId, Vec<TyId>),
     /// A function pointer.
     FnPtr(Vec<TyId>, TyId),
+    /// The n-th generic parameter of the enclosing ADT (or, from M5, fn).
+    Param(u32),
 }
 
 /// One field of a struct or enum variant.
@@ -123,7 +132,9 @@ pub struct AdtDef {
     pub kind: AdtKind,
     /// A struct has exactly one.
     pub variants: Vec<VariantDef>,
-    /// `#[derive(Clone, Copy)]` (or built-in, as for Option<T: Copy>).
+    /// `#[derive(Clone, Copy)]` (or built in, as for Option and Result).
+    /// For a generic ADT this means "Copy when every argument is Copy", as
+    /// derive's bounds have it; ask `Tcx::is_copy` for a concrete type.
     pub is_copy: bool,
     pub span: Sp,
     pub file: FileId,
@@ -248,6 +259,50 @@ impl Tcx {
     }
     pub fn func(&self, f: FnId) -> &FnDef {
         &self.fns[f.0 as usize]
+    }
+    /// `t` with `Param(n)` replaced by `args[n]`.
+    pub fn subst(&mut self, t: TyId, args: &[TyId]) -> TyId {
+        if args.is_empty() {
+            return t;
+        }
+        let k = self.kind(t).clone();
+        let k = match k {
+            TyKind::Param(n) => return args[n as usize],
+            TyKind::Tuple(ts) => TyKind::Tuple(self.subst_all(&ts, args)),
+            TyKind::Ref(m, x) => TyKind::Ref(m, self.subst(x, args)),
+            TyKind::RawPtr(m, x) => TyKind::RawPtr(m, self.subst(x, args)),
+            TyKind::Array(x, n) => TyKind::Array(self.subst(x, args), n),
+            TyKind::Slice(x) => TyKind::Slice(self.subst(x, args)),
+            TyKind::Adt(a, ts) => TyKind::Adt(a, self.subst_all(&ts, args)),
+            TyKind::FnDef(f, ts) => TyKind::FnDef(f, self.subst_all(&ts, args)),
+            TyKind::FnPtr(ps, r) => {
+                let ps = self.subst_all(&ps, args);
+                TyKind::FnPtr(ps, self.subst(r, args))
+            }
+            _ => return t,
+        };
+        self.intern(k)
+    }
+    fn subst_all(&mut self, ts: &[TyId], args: &[TyId]) -> Vec<TyId> {
+        ts.iter().map(|&t| self.subst(t, args)).collect()
+    }
+    /// The type of field `field` of variant `variant` of `Adt(a, args)`.
+    pub fn field_ty(&mut self, a: AdtId, args: &[TyId], variant: u32, field: u32) -> TyId {
+        let t = self.adts[a.0 as usize].variants[variant as usize].fields[field as usize].ty;
+        self.subst(t, args)
+    }
+    /// Whether values of `t` are copied rather than moved. `Param` is not
+    /// Copy (until M5's bounds say otherwise); `str` and slices are unsized
+    /// and never values.
+    pub fn is_copy(&self, t: TyId) -> bool {
+        match self.kind(t) {
+            TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Never => true,
+            TyKind::Ref(Mutbl::Not, _) | TyKind::RawPtr(..) | TyKind::FnDef(..) | TyKind::FnPtr(..) => true,
+            TyKind::Ref(Mutbl::Mut, _) | TyKind::Str | TyKind::Slice(_) | TyKind::Param(_) => false,
+            TyKind::Tuple(ts) => ts.iter().all(|&x| self.is_copy(x)),
+            TyKind::Array(x, _) => self.is_copy(*x),
+            TyKind::Adt(a, args) => self.adt(*a).is_copy && args.iter().all(|&x| self.is_copy(x)),
+        }
     }
     pub fn add_data(&mut self, d: DataDef) -> DataId {
         self.data.push(d);

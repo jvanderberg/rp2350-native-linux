@@ -20,6 +20,17 @@
 //!   short-circuit operators here.
 //! - Spans are byte ranges in `Body::file`; panic locations come from the
 //!   terminator's span through `Tcx::files`.
+//! - Fat pointers (`&str`, `&[T]`) are two-word composites with 4-byte
+//!   alignment: (address, length). They are never pair-aligned the way a
+//!   64-bit integer is, so an extern C `(const char *p, size_t n)` pair is
+//!   declared as one `&str` parameter and lands in the same registers and
+//!   stack slots. `Cast(PtrToPtr)` from `&str` to `&[u8]` keeps the length;
+//!   from a fat pointer to a thin one it keeps the address only, as `as`
+//!   does.
+//! - Runtime struct pointers (sinks, `rs_spec`, `rs_loc`, `rs_dbg`) are
+//!   `*mut u8`/`*const u8` in extern signatures.
+//! - Range checks for `Subslice` are emitted before it, as calls to the
+//!   runtime's never-returning `rs_panic_slice_*` functions.
 
 use alloc::vec::Vec;
 
@@ -184,6 +195,10 @@ pub enum Rvalue {
     Discriminant(Place),
     /// The length of an array or slice place.
     Len(Place),
+    /// `&place[start..end]` (or `&mut`) of an array, slice or str place,
+    /// with `start <= end <= len` already checked: a fat pointer. Borrowck
+    /// treats it as a borrow of the whole place.
+    Subslice(BorrowKind, Place, Operand, Operand),
 }
 
 #[derive(Clone, Debug, PartialEq)]
