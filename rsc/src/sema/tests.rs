@@ -227,7 +227,9 @@ fn regions_of(src: &str, name: &str) -> crate::ty::SigRegions {
 #[test]
 fn sig_regions() {
     let r = regions_of("fn longest<'a>(x: &'a str, y: &'a str) -> &'a str { x } fn main() {}", "rs.longest");
-    assert_eq!((r.count, r.refs), (1, std::vec![1, 1, 1]));
+    assert_eq!((r.count, r.refs, r.elided), (1, std::vec![1, 1, 1], std::vec![]));
+    let r = regions_of("fn mix<'a>(x: &'a str, y: &str, z: &'_ u8) -> &'a str { x } fn main() {}", "rs.mix");
+    assert_eq!((r.count, r.refs, r.elided), (3, std::vec![1, 2, 3, 1], std::vec![2, 3]));
     let r = regions_of("fn f(x: &i32, y: &mut u8) -> i32 { *x } fn main() {}", "rs.f");
     assert_eq!((r.count, r.refs), (2, std::vec![1, 2]));
     let r = regions_of("fn f(x: &str) -> &str { x } fn main() {}", "rs.f");
@@ -286,15 +288,17 @@ fn lifetime_adts() {
     let r = regions_of(&src, "rs.P.me");
     assert_eq!((r.count, r.refs), (1, std::vec![1, 1]));
     let r = regions_of(&src, "rs.P.two");
-    assert_eq!((r.count, r.refs), (3, std::vec![3, 1, 2, 2]));
+    assert_eq!((r.count, r.refs, r.elided), (3, std::vec![3, 1, 2, 2], std::vec![3]));
+    let r = regions_of(&src, "rs.P.new");
+    assert!(r.elided.is_empty());
     let r = regions_of(&src, "rs.el");
-    assert_eq!((r.count, r.refs), (1, std::vec![1, 1]));
+    assert_eq!((r.count, r.refs, r.elided), (1, std::vec![1, 1], std::vec![1]));
     let r = regions_of(&src, "rs.an");
-    assert_eq!((r.count, r.refs), (2, std::vec![1, 2]));
+    assert_eq!((r.count, r.refs, r.elided), (2, std::vec![1, 2], std::vec![1, 2]));
     // `impl P<'_>`: an anonymous impl lifetime, numbered first
     let src = std::format!("{}impl P<'_> {{ fn get<'q>(&self, x: &'q i32) -> &str {{ self.src }} }} fn main() {{}}", p);
     let r = regions_of(&src, "rs.P.get");
-    assert_eq!((r.count, r.refs), (3, std::vec![3, 1, 2, 3]));
+    assert_eq!((r.count, r.refs, r.elided), (3, std::vec![3, 1, 2, 3], std::vec![1, 3]));
 
     // errors
     assert_eq!(codes("struct S { x: &i32 } fn main() {}"), ["E0106"]);

@@ -3597,7 +3597,9 @@ fn unborrowed_temp_markers_dont_matter() {
             }
         }
     }
-    assert!(bodies > 100 && stripped > 1000, "{bodies} bodies, {stripped} markers");
+    // (sema itself now drops these markers, so `stripped` may be 0: the
+    // check is that any left would not matter)
+    assert!(bodies > 100, "{bodies} bodies, {stripped} markers");
 }
 
 /// How often borrowck gives up on part of the real corpus: the
