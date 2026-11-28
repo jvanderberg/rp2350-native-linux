@@ -47,6 +47,14 @@ board).
 - **Panic output:** rustc 1.97 prints
   `thread 'main' (TID) panicked at F:L:C:`. The runtime matches it, and
   the harness compares only `F:L:C`.
+- **The interner** stays in `syntax::intern`, and every pass uses it from
+  there.
+- **An `impl` inside a function body** is unsupported. Pass 2 reports
+  "not supported in rsc", so pass 1 never has to look inside bodies.
+  Other items in bodies (fn, struct, enum, const) are fine: their scope is
+  the body.
+- **No `TyKind::Name` fast path** in the AST. 31.6 B/line for the crate
+  index is close enough to the plan's 30.
 - **Later, not now:** Ryu-style float formatting (about 10× faster, about
   3–4 KB more text), `{:p}`, `RUST_BACKTRACE`.
 
