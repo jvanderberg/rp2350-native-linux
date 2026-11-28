@@ -129,6 +129,7 @@
 pub mod elf;
 pub mod layout;
 pub mod lower;
+pub mod regalloc;
 pub mod thumb;
 
 #[cfg(test)]
