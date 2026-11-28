@@ -229,7 +229,8 @@ impl Lower<'_> {
 
     /// The part of `place` at `step` (path `child` of `p` if it has one).
     fn part(&mut self, place: &Place, p: u32, step: Proj, ty: TyId, succ: Bb, span: Sp) -> Bb {
-        if self.tcx.is_copy(ty) {
+        let cp = self.tcx.fns.get(self.body.func.0 as usize).map_or(0, |f| f.copy_params);
+        if self.tcx.is_copy_in(ty, cp) {
             return succ; // nothing to drop
         }
         let mut q = place.clone();

@@ -279,7 +279,7 @@ pub fn moves(cx: &Cx, p: &Place) -> bool {
         return cx.local_moves.contains(p.local.0 as usize);
     }
     match cx.place_ty(p) {
-        Some(pt) => !cx.tcx.is_copy(pt.r.ty),
+        Some(pt) => !cx.tcx.is_copy_in(pt.r.ty, cx.copy_params),
         None => false,
     }
 }
@@ -639,6 +639,19 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// The operands of one statement, left to right, each seeing the moves
+    /// of those before it (`(s, s)`, `f(s, s)`, `f(s, s.x)`: E0382), on a
+    /// copy of the state (only statements with a move and another place
+    /// operand come here).
+    fn operands_in_order(&mut self, s: &BitSet, ops: &[&Operand], sp: Sp) {
+        let mut t = s.clone();
+        let a = InitAnalysis { cx: self.cx, mp: self.mp, n: self.n };
+        for o in ops {
+            self.operand(&t, o, sp);
+            a.operand(o, &mut t);
+        }
+    }
+
     /// E0507/E0508/E0509: moves out of a borrow, out of an array or slice
     /// element by index (or of a slice at all), or out of a type that
     /// implements `Drop`. As rustc, a move through a reference is E0508
@@ -751,7 +764,18 @@ impl Checker<'_, '_> {
                         Rvalue::Len(q) | Rvalue::Discriminant(q) => self.check_use(s, q, Use::Shallow, sp),
                         _ => {}
                     }
-                    rv_operands(rv, |o| self.operand(s, o, sp));
+                    let (mut moves, mut places) = (0, 0);
+                    rv_operands(rv, |o| {
+                        moves += matches!(o, Operand::Move(_)) as u32;
+                        places += !matches!(o, Operand::Const(_)) as u32;
+                    });
+                    if moves == 0 || places < 2 {
+                        rv_operands(rv, |o| self.operand(s, o, sp));
+                    } else {
+                        let mut v = Vec::new();
+                        rv_operands(rv, |o| v.push(o));
+                        self.operands_in_order(s, &v, sp);
+                    }
                     self.assign(s, p, sp);
                 }
                 StmtKind::FakeRead(p) => self.check_use(s, p, Use::Deep, sp),
@@ -763,11 +787,19 @@ impl Checker<'_, '_> {
         let sp = self.cx.span(bb, idx);
         match &b.term.kind {
             TermKind::Call { func, args, dest, .. } => {
-                if let crate::ir::Callee::Ptr(o) = func {
-                    self.operand(s, o, sp);
-                }
-                for o in args {
-                    self.operand(s, o, sp);
+                let ptr = match func {
+                    crate::ir::Callee::Ptr(o) => Some(o),
+                    _ => None,
+                };
+                let all = || ptr.into_iter().chain(args);
+                let moves = all().filter(|o| matches!(o, Operand::Move(_))).count();
+                if moves == 0 || all().filter(|o| !matches!(o, Operand::Const(_))).count() < 2 {
+                    for o in all() {
+                        self.operand(s, o, sp);
+                    }
+                } else {
+                    let v: Vec<&Operand> = all().collect();
+                    self.operands_in_order(s, &v, sp);
                 }
                 self.assign(s, dest, sp);
             }

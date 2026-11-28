@@ -2589,6 +2589,67 @@ fn fst_of<'a>(&'a Pair<&'a i32, i32>) -> &'a &'a i32 {
     );
 }
 
+// Two moves of one value in a single statement: the operands are
+// evaluated left to right, so the second sees the first's move (E0382).
+// A copy of a field after the move too; before it, fine.
+#[test]
+fn moves_in_one_statement() {
+    case(
+        "
+struct S { i32 }
+fn take2(S, S);
+fn take_si(S, i32);
+fn tuple() -> () {
+    user _1: S;
+    user _2: (S, S);
+    bb0: {
+        _1 = S { const 1 };
+        _2 = (move _1, move _1);                     // ERR E0382
+        _0 = const ();
+        return;
+    }
+}
+fn args() -> () {
+    user _1: S;
+    temp _2: ();
+    bb0: {
+        _1 = S { const 1 };
+        _2 = take2(move _1, move _1) -> bb1;         // ERR E0382
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn field_after() -> () {
+    user _1: S;
+    temp _2: ();
+    bb0: {
+        _1 = S { const 1 };
+        _2 = take_si(move _1, copy _1.0) -> bb1;     // ERR E0382
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn field_before() -> () {
+    user _1: S;
+    user _2: S;
+    temp _3: ();
+    bb0: {
+        _1 = S { const 1 };
+        _2 = S { const 2 };
+        _3 = take2(move _2, move _1) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
 // ---- a loan back at its own borrow, around a loop ----
 //
 // With no StorageLive before it, a borrow can be the first point of its

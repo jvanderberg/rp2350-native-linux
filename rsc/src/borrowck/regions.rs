@@ -44,10 +44,11 @@ pub fn renumber<'a>(tcx: &'a Tcx, body: &'a Body, use_sigs: bool, rep: &mut Repo
         ret_univ: Vec::new(),
         nregions: 1,
         local_moves: BitSet::new(body.locals.len()),
+        copy_params: tcx.fns.get(body.func.0 as usize).map_or(0, |f| f.copy_params),
         adt_var: places::AdtVariance::compute(tcx),
     };
     for (i, l) in body.locals.iter().enumerate() {
-        if !tcx.is_copy(l.ty) {
+        if !tcx.is_copy_in(l.ty, cx.copy_params) {
             cx.local_moves.insert(i);
         }
     }
@@ -182,7 +183,7 @@ fn promotable(cx: &Cx) -> BitSet {
         }
     }
     for (i, d) in body.locals.iter().enumerate() {
-        if d.kind != crate::ir::LocalKind::Temp || !no_drop(cx.tcx, d.ty, 4) {
+        if d.kind != crate::ir::LocalKind::Temp || !no_drop(cx.tcx, d.ty, 4, cx.copy_params) {
             bad.insert(i);
         }
     }
@@ -222,23 +223,23 @@ fn promotable(cx: &Cx) -> BitSet {
 
 /// Whether a value of type `t` has no drop glue (no ADT with a `Drop`
 /// impl in it), looking `depth` ADTs deep (deeper: assumed to have some).
-fn no_drop(tcx: &Tcx, t: crate::ty::TyId, depth: u32) -> bool {
+fn no_drop(tcx: &Tcx, t: crate::ty::TyId, depth: u32, cp: u64) -> bool {
     match tcx.kind(t) {
-        TyKind::Tuple(ts) => ts.iter().all(|&x| no_drop(tcx, x, depth)),
-        TyKind::Array(x, _) | TyKind::Slice(x) => no_drop(tcx, *x, depth),
+        TyKind::Tuple(ts) => ts.iter().all(|&x| no_drop(tcx, x, depth, cp)),
+        TyKind::Array(x, _) | TyKind::Slice(x) => no_drop(tcx, *x, depth, cp),
         TyKind::Adt(a, args) => {
-            if tcx.is_copy(t) {
+            if tcx.is_copy_in(t, cp) {
                 return true;
             }
             let d = tcx.adt(*a);
             depth > 0
                 && !d.has_drop
-                && args.iter().all(|&x| no_drop(tcx, x, depth - 1))
+                && args.iter().all(|&x| no_drop(tcx, x, depth - 1, cp))
                 && d.variants.iter().all(|v| {
-                    v.fields.iter().all(|f| matches!(tcx.kind(f.ty), TyKind::Param(_)) || no_drop(tcx, f.ty, depth - 1))
+                    v.fields.iter().all(|f| matches!(tcx.kind(f.ty), TyKind::Param(_)) || no_drop(tcx, f.ty, depth - 1, cp))
                 })
         }
-        TyKind::Param(_) => false,
+        TyKind::Param(_) => tcx.is_copy_in(t, cp),
         _ => true,
     }
 }
@@ -393,7 +394,14 @@ impl<'a> Gen<'_, 'a> {
 
     fn call(&mut self, func: &Callee, args: &[Operand], dest: &Place) {
         let tcx = self.cx.tcx;
-        let Callee::Fn(f) = func else {
+        // A generic callee (from a generic body), or an instance: the
+        // generic fn's declared signature, by substitution below.
+        let callee = match func {
+            Callee::Generic(g, _) => Some(*g),
+            Callee::Fn(f) => Some(tcx.fns.get(f.0 as usize).and_then(|d| d.instance_of.as_ref()).map_or(*f, |i| i.0)),
+            Callee::Ptr(_) => None,
+        };
+        let Some(f) = &callee else {
             // Fn pointer types have no region slots: nothing is related,
             // which matters (and is noted) only if references go through.
             let refs = args.iter().chain([&Operand::Move(dest.clone())]).any(|o| match o {
