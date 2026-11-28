@@ -886,7 +886,7 @@ fn constidx() -> Prog {
     )
 }
 
-/// Drop terminators: glue (`fn(&mut T)`, from `Tcx::drop_glue`)
+/// Drop terminators: glue (`fn(&mut T)`, from `Tcx::drop_glue_of`)
 /// called with the place's address: a local, a field of one, an
 /// argument, an aggregate whose glue calls its field's, a zero-sized
 /// local, an unsized place (a fat pointer); a type without glue drops
@@ -943,7 +943,7 @@ fn drops() -> Prog {
     f.finish(&mut c);
     let mut glue = alloc::vec![(st, gs), (pair, gp), (zt, gz), (slt, gsl)];
     glue.sort_by_key(|g| g.0);
-    c.tcx.drop_glues = glue;
+    c.tcx.drop_glue = glue;
     // consume(s: S): drops its argument
     let consume = c.local_fn("consume", &[st], unit);
     let mut f = Fb::new(&c, consume);

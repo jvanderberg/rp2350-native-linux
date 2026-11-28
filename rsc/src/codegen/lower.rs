@@ -1950,7 +1950,7 @@ impl<'c, 't> Fx<'c, 't> {
                 // the glue of the place's type, if it has one, with its
                 // address (a fat pointer for an unsized place)
                 let t = self.place_ty(place)?;
-                if let Some(g) = self.cx.tcx.drop_glue(t) {
+                if let Some(g) = self.cx.tcx.drop_glue_of(t) {
                     let s = self.fn_sym(g)?;
                     self.ref_of(place)?;
                     self.a.bl(s);

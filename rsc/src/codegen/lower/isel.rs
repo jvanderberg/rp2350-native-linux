@@ -246,7 +246,7 @@ fn addressed(cx: &Cx, body: &Body) -> Vec<bool> {
         // local: its address, whatever the local's type)
         if let TermKind::Drop { place: q, .. } = &b.term.kind {
             let l = q.local.0 as usize;
-            let glue = !q.proj.is_empty() || body.locals.get(l).is_some_and(|d| cx.tcx.drop_glue(d.ty).is_some());
+            let glue = !q.proj.is_empty() || body.locals.get(l).is_some_and(|d| cx.tcx.drop_glue_of(d.ty).is_some());
             if glue && !q.proj.contains(&Proj::Deref) {
                 a[l] = true;
             }
@@ -2492,7 +2492,7 @@ impl<'a, 't> Sel<'a, 't> {
     /// the place's address (a fat pointer for an unsized place).
     fn drop_place(&mut self, q: &Place) -> R<()> {
         let t = self.place_ty(q)?;
-        let Some(g) = self.cx.tcx.drop_glue(t) else { return Ok(()) };
+        let Some(g) = self.cx.tcx.drop_glue_of(t) else { return Ok(()) };
         let s = self.cx.fn_sym(g)?;
         let uses = if self.l(t).class == Class::Unsized {
             let (p, n) = self.slice_parts(q)?;
