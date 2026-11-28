@@ -33,6 +33,7 @@ const USAGE: &str = "usage: rsc [OPTIONS] INPUT.rs
   -Z time-passes          pass times and peak memory, to stderr
   -Z spawn -- PROG ARG..  run PROG, wait, report its status (a test of spawn)
   -Z alloc-stress         exercise the allocator, check it, report (a test)
+  -Z regalloc=off         every local in a frame slot (compare with the allocator)
   -V, --version
   -h, --help
 ";
@@ -60,6 +61,8 @@ pub struct Options<'a> {
     pub time_passes: bool,
     pub spawn: Option<&'a [&'a str]>,
     pub alloc_stress: bool,
+    /// `-Z regalloc=off`: every local in a frame slot (lowering v0)
+    pub regalloc: bool,
     pub help: bool,
     pub version: bool,
 }
@@ -150,6 +153,7 @@ pub fn parse<'a>(sys: &mut dyn Sys, args: &'a [&'a str]) -> Result<Options<'a>, 
         time_passes: false,
         spawn: None,
         alloc_stress: false,
+        regalloc: true,
         help: false,
         version: false,
     };
@@ -218,6 +222,8 @@ pub fn parse<'a>(sys: &mut dyn Sys, args: &'a [&'a str]) -> Result<Options<'a>, 
             _ if a.starts_with("-Z") => match value(args, &mut i, "-Z") {
                 Some("time-passes") => o.time_passes = true,
                 Some("alloc-stress") => o.alloc_stress = true,
+                Some("regalloc=off") => o.regalloc = false,
+                Some("regalloc=on") => o.regalloc = true,
                 Some("spawn") => {
                     let rest = &args[i + 1..];
                     let rest = match rest.first() {
@@ -601,7 +607,8 @@ pub fn scratch_dir(sys: &mut dyn Sys, out: &str) -> String {
 /// Lower, write the object, and link it unless only an object was asked for.
 fn build(sys: &mut dyn Sys, opts: &Options, tcx: &mut crate::ty::Tcx, bodies: Vec<crate::ir::Body>, src: Vec<u8>, out: &str) -> i32 {
     let t0 = sys.now_us();
-    let r = crate::codegen::lower::compile(tcx, &bodies, &[&src]);
+    let cg = crate::codegen::lower::CgOpts { regalloc: opts.regalloc };
+    let r = crate::codegen::lower::compile(tcx, &bodies, &[&src], &cg);
     drop(bodies);
     drop(src);
     let (obj, stats) = match r {
@@ -834,6 +841,8 @@ mod tests {
         assert_eq!(parse(&mut f, &args[6..]).err(), Some(EXIT_USAGE));
         assert_eq!(parse(&mut f, &["a.rs", "b.rs"]).err(), Some(EXIT_USAGE));
         assert_eq!(parse(&mut f, &["--emit=exe", "a.rs"]).err(), Some(EXIT_USAGE));
+        assert!(parse(&mut f, &["a.rs"]).unwrap().regalloc);
+        assert!(!parse(&mut f, &["-Zregalloc=off", "a.rs"]).unwrap().regalloc);
         let o = parse(&mut f, &["-Z", "spawn", "--", "/bin/true", "-x"]).unwrap();
         assert_eq!(o.spawn, Some(&["/bin/true", "-x"][..]));
     }

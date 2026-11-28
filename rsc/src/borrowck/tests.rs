@@ -19,9 +19,9 @@ fn errors(src: &str, known: bool) -> (Vec<String>, Vec<Stats>) {
     let c = parse(src);
     let mut out = Vec::new();
     let mut stats = Vec::new();
-    let none: Vec<Option<SigRegions>> = Vec::new();
+    let cfg = Config { use_sig_regions: known, ..Config::default() };
     for b in &c.bodies {
-        let r = check(&c.tcx, b, if known { &c.sigs } else { &none }, &Config::default());
+        let r = check(&c.tcx, b, &cfg);
         for d in &r.diags {
             if d.level == Level::Error {
                 out.push(format!("{}@{}", d.code.unwrap_or("reject"), d.span.lo));
@@ -582,6 +582,33 @@ fn main() -> () {
         _0 = const ();
         StorageDead(_3);
         StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn move_out_of_drop_type() {
+    case_p(
+        "
+struct In { i32 }
+drop struct G { In }
+fn sink(In);
+fn main() -> () {
+    user _1: G;
+    temp _2: In;
+    temp _3: ();
+    bb0: {
+        StorageLive(_1);
+        _2 = In { const 1 };
+        _1 = G { move _2 };
+        _2 = move _1.0;                         // ERR E0509
+        _3 = sink(move _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
         StorageDead(_1);
         return;
     }
@@ -1655,9 +1682,31 @@ fn main() -> () {
 }
 
 #[test]
-fn temporary_dropped_while_borrowed() {
+fn promoted_constant_ok() {
+    // fn f() -> &'static i32 { &5 }, if sema leaves the promotion to us.
     case_p(
         "
+fn f() -> &'static i32 {
+    temp _1: i32;
+    temp _2: &i32;
+    bb0: {
+        StorageLive(_1);
+        _1 = const 5;
+        _2 = &_1;
+        _0 = &(*_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn temporary_dropped_while_borrowed() {
+    // let r; { r = &make(); } use(r)
+    case_p(
+        "
+fn make() -> i32;
 fn main() -> () {
     user _1: &i32;
     temp _2: i32;
@@ -1665,12 +1714,14 @@ fn main() -> () {
     bb0: {
         StorageLive(_1);
         StorageLive(_2);
-        _2 = const 5;
-        _1 = &_2;                                      // ERR E0716
-        StorageDead(_2);
-        _3 = use_ref(copy _1) -> bb1;
+        _2 = make() -> bb1;
     }
     bb1: {
+        _1 = &_2;                                      // ERR E0716
+        StorageDead(_2);
+        _3 = use_ref(copy _1) -> bb2;
+    }
+    bb2: {
         _0 = const ();
         StorageDead(_1);
         return;
@@ -1747,7 +1798,7 @@ fn main() -> () {
     }
 }";
     let c = parse(src);
-    let r = check(&c.tcx, &c.bodies[0], &c.sigs, &Config::default());
+    let r = check(&c.tcx, &c.bodies[0], &Config::default());
     let styles: Vec<DropStyle> = r.drops.drops.iter().map(|d| d.style).collect();
     assert_eq!(styles, [DropStyle::Conditional, DropStyle::Static, DropStyle::Dead]);
     assert!(r.drops.flagged.contains(1));
@@ -1781,12 +1832,12 @@ fn big_body_is_checked_and_budgeted() {
     // each.
     let src = big_body(40);
     let c = parse(&src);
-    let r = check(&c.tcx, &c.bodies[0], &c.sigs, &Config::default());
+    let r = check(&c.tcx, &c.bodies[0], &Config::default());
     let e0502 = r.diags.iter().filter(|d| d.code == Some("E0502")).count();
     assert_eq!(e0502, 40);
     // With a tiny budget the loan check is skipped with a warning.
-    let small = Config { max_region_bytes: 256, max_flow_bytes: 1 << 20 };
-    let r = check(&c.tcx, &c.bodies[0], &c.sigs, &small);
+    let small = Config { max_region_bytes: 256, max_flow_bytes: 1 << 20, use_sig_regions: true };
+    let r = check(&c.tcx, &c.bodies[0], &small);
     assert!(r.diags.iter().all(|d| d.code != Some("E0502")));
     assert!(r.diags.iter().any(|d| d.level == Level::Warning));
 }
@@ -1821,7 +1872,7 @@ fn heap_peak(src: &str, cfg: &Config) -> (usize, Stats) {
     let c = parse(src);
     let base = CUR.with(|c| c.get());
     PEAK.with(|p| p.set(base));
-    let r = check(&c.tcx, &c.bodies[0], &c.sigs, cfg);
+    let r = check(&c.tcx, &c.bodies[0], cfg);
     let peak = PEAK.with(|p| p.get()) - base;
     (peak, r.stats)
 }
@@ -1843,9 +1894,9 @@ fn measure() {
         let c = parse(&src);
         let t = std::time::Instant::now();
         let reps = 20;
-        let big = Config { max_region_bytes: 1 << 24, max_flow_bytes: 1 << 24 };
+        let big = Config { max_region_bytes: 1 << 24, max_flow_bytes: 1 << 24, use_sig_regions: true };
         for _ in 0..reps {
-            check(&c.tcx, &c.bodies[0], &c.sigs, &big);
+            check(&c.tcx, &c.bodies[0], &big);
         }
         let us = t.elapsed().as_micros() as f64 / reps as f64;
         let (heap, st) = heap_peak(&src, &big);
@@ -1854,4 +1905,418 @@ fn measure() {
             n, st.blocks, st.points, st.locals, st.move_paths, st.loans, st.regions, st.constraints, st.region_bytes, st.peak_bytes, heap, us
         );
     }
+}
+
+// ---- accept cases checked against rustc 1.97 (no false rejects) ----
+
+#[test]
+fn reassigned_ref_releases_loan_ok() {
+    // let mut r = &a; u(r); r = &b; a = 5; u(r);  (r is dead at its
+    // redefinition, so the loan of `a` leaves scope there)
+    case_p(
+        "
+fn main() -> () {
+    user mut _1: i32;
+    user _2: i32;
+    user mut _3: &i32;
+    temp _4: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        StorageLive(_2);
+        _2 = const 2;
+        StorageLive(_3);
+        _3 = &_1;
+        _4 = use_ref(copy _3) -> bb1;
+    }
+    bb1: {
+        _3 = &_2;
+        _1 = const 5;
+        _4 = use_ref(copy _3) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        StorageDead(_3);
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn move_and_reinit_in_loop_ok() {
+    // let mut s = S; for _ in 0..3 { take(s); s = S; } use(s.v)
+    case_p(
+        "
+struct S { i32 }
+fn take(S);
+fn main() -> () {
+    user mut _1: S;
+    user mut _2: i32;
+    temp _3: bool;
+    temp _4: S;
+    temp _5: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = S { const 1 };
+        _2 = const 0;
+        goto -> bb1;
+    }
+    bb1: {
+        _3 = Lt(copy _2, const 3);
+        switchInt(move _3) -> [0: bb4, otherwise: bb2];
+    }
+    bb2: {
+        StorageLive(_4);
+        _4 = move _1;
+        _5 = take(move _4) -> bb3;
+    }
+    bb3: {
+        StorageDead(_4);
+        _1 = S { const 2 };
+        _2 = Add(copy _2, const 1);
+        goto -> bb1;
+    }
+    bb4: {
+        _5 = use_i32(copy _1.0) -> bb5;
+    }
+    bb5: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn init_or_return_ok() {
+    // let x; if c { x = 1 } else { return } use(x)
+    case_p(
+        "
+fn main() -> () {
+    user _1: i32;
+    user _2: bool;
+    temp _3: ();
+    bb0: {
+        StorageLive(_1);
+        StorageLive(_2);
+        _2 = const true;
+        switchInt(copy _2) -> [0: bb2, otherwise: bb1];
+    }
+    bb1: {
+        _1 = const 1;
+        _3 = use_i32(copy _1) -> bb3;
+    }
+    bb2: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+    bb3: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn disjoint_fields_through_mut_self_ok() {
+    case_p(
+        "
+struct P { i32, i32 }
+fn f(&mut P) -> () {
+    user _2: &mut i32;
+    user _3: &mut i32;
+    bb0: {
+        StorageLive(_2);
+        _2 = &mut (*_1).0;
+        StorageLive(_3);
+        _3 = &mut (*_1).1;
+        (*_2) = Add(copy (*_2), const 1);
+        (*_3) = Add(copy (*_3), const 1);
+        _0 = const ();
+        StorageDead(_3);
+        StorageDead(_2);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn reborrow_chain_ok() {
+    // let r = &mut x; let r2 = &mut *r; *r2 += 1; *r += 1; use(x)
+    case_p(
+        "
+fn main() -> () {
+    user mut _1: i32;
+    user _2: &mut i32;
+    user _3: &mut i32;
+    temp _4: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        StorageLive(_2);
+        _2 = &mut _1;
+        StorageLive(_3);
+        _3 = &mut (*_2);
+        (*_3) = Add(copy (*_3), const 1);
+        (*_2) = Add(copy (*_2), const 1);
+        _4 = use_i32(copy _1) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_3);
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn reborrow_in_loop_ok() {
+    // let mut r = &mut v; loop { *r += 1; if *r > 3 { break } r = &mut *r; } use(v)
+    case_p(
+        "
+fn main() -> () {
+    user mut _1: i32;
+    user mut _2: &mut i32;
+    temp _3: bool;
+    temp _4: &mut i32;
+    temp _5: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 0;
+        StorageLive(_2);
+        _2 = &mut _1;
+        goto -> bb1;
+    }
+    bb1: {
+        (*_2) = Add(copy (*_2), const 1);
+        _3 = Gt(copy (*_2), const 3);
+        switchInt(move _3) -> [0: bb3, otherwise: bb2];
+    }
+    bb2: {
+        goto -> bb4;
+    }
+    bb3: {
+        StorageLive(_4);
+        _4 = &mut (*_2);
+        _2 = move _4;
+        StorageDead(_4);
+        goto -> bb1;
+    }
+    bb4: {
+        _5 = use_i32(copy _1) -> bb5;
+    }
+    bb5: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn borrow_per_iteration_ok() {
+    // while i < 3 { let r = &mut a[i]; *r += 1; i += 1; } use(a[0])
+    case_p(
+        "
+fn main() -> () {
+    user mut _1: [i32; 3];
+    user mut _2: usize;
+    user _3: &mut i32;
+    temp _4: bool;
+    temp _5: ();
+    temp _6: usize;
+    bb0: {
+        StorageLive(_1);
+        _1 = [const 1, const 2, const 3];
+        StorageLive(_2);
+        _2 = const 0;
+        goto -> bb1;
+    }
+    bb1: {
+        _4 = Lt(copy _2, const 3);
+        switchInt(move _4) -> [0: bb3, otherwise: bb2];
+    }
+    bb2: {
+        StorageLive(_3);
+        _3 = &mut _1[_2];
+        (*_3) = Add(copy (*_3), const 1);
+        StorageDead(_3);
+        _2 = Add(copy _2, const 1);
+        goto -> bb1;
+    }
+    bb3: {
+        _6 = const 0;
+        _5 = use_i32(copy _1[_6]) -> bb4;
+    }
+    bb4: {
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn two_shared_then_write_ok() {
+    // let r = &a; let s = &a; use(r, s); a += 1; use(a)
+    case_p(
+        "
+fn use_refs(&i32, &i32);
+fn main() -> () {
+    user mut _1: i32;
+    user _2: &i32;
+    user _3: &i32;
+    temp _4: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        StorageLive(_2);
+        _2 = &_1;
+        StorageLive(_3);
+        _3 = &_1;
+        _4 = use_refs(copy _2, copy _3) -> bb1;
+    }
+    bb1: {
+        _1 = Add(copy _1, const 1);
+        _4 = use_i32(copy _1) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        StorageDead(_3);
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn move_one_field_borrow_other_ok() {
+    // let x = s.a; let r = &s.b; use(x, r)
+    case_p(
+        "
+struct In { i32 }
+struct S { In, In }
+fn use_in(In, &In);
+fn main() -> () {
+    user _1: S;
+    user _2: In;
+    user _3: &In;
+    temp _4: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = S { const 0, const 0 };
+        StorageLive(_2);
+        _2 = move _1.0;
+        StorageLive(_3);
+        _3 = &_1.1;
+        _4 = use_in(move _2, copy _3) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_3);
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn match_moves_payload_ok() {
+    // match e { E::A(s) => use(s), E::B(n) => use(n) }
+    case_p(
+        "
+struct Str { i32 }
+enum E { A(Str), B(i32) }
+fn use_str(Str);
+fn main() -> () {
+    user _1: E;
+    temp _2: isize;
+    user _3: Str;
+    user _4: i32;
+    temp _5: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = E::1(const 1);
+        FakeRead(_1);
+        _2 = discriminant(_1);
+        switchInt(move _2) -> [0: bb1, 1: bb2, otherwise: bb4];
+    }
+    bb1: {
+        StorageLive(_3);
+        _3 = move (_1 as 0).0;
+        _5 = use_str(move _3) -> bb3;
+    }
+    bb2: {
+        StorageLive(_4);
+        _4 = copy (_1 as 1).0;
+        _5 = use_i32(copy _4) -> bb3;
+    }
+    bb3: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+    bb4: {
+        unreachable;
+    }
+}",
+    );
+}
+
+#[test]
+fn odd_ir_is_accepted_without_panics() {
+    // Types that don't match what the rvalues need, derefs of non-pointers,
+    // fields out of range, a call with too few arguments: borrowck drops
+    // what it can't follow and accepts.
+    case_p(
+        "
+struct S { i32 }
+fn two(&i32, &mut i32) -> &i32;
+fn main() -> () {
+    user mut _1: i32;
+    user mut _2: i32;
+    user mut _3: &i32;
+    temp _4: (i32, &i32);
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        StorageLive(_2);
+        _2 = &mut _1;
+        _2 = copy (*_1);
+        _2 = copy _1.7;
+        _3 = two(copy _3) -> bb1;
+    }
+    bb1: {
+        _4 = (copy _1);
+        _1 = const 2;
+        _0 = const ();
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}"
+        .replace("_3 = two(copy _3)", "_3 = &_1;\n        _3 = two(copy _3)")
+        .as_str(),
+    );
 }

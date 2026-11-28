@@ -3,7 +3,8 @@
 //! rustc's MIR dumps look (`-Zdump-mir=renumber`), without sema.
 //!
 //! ```text
-//! struct Inner { i32 }                 // fields by position; `copy struct` for Copy
+//! struct Inner { i32 }                 // fields by position; `copy struct` for Copy,
+//!                                      // `drop struct` for a user Drop impl
 //! enum E { A(i32), B }
 //! fn take(Inner) -> i32;               // a signature only
 //! fn first<'a>(&'a Buf) -> &'a u8;     // elided refs in params are fresh lifetimes
@@ -35,7 +36,6 @@ use crate::ty::*;
 pub struct TestCrate {
     pub tcx: Tcx,
     pub bodies: Vec<Body>,
-    pub sigs: Vec<Option<SigRegions>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,7 +134,6 @@ struct Parser {
     tcx: Tcx,
     adt_names: Vec<String>,
     fn_names: Vec<String>,
-    sigs: Vec<Option<SigRegions>>,
     bodies: Vec<Body>,
     /// While parsing a signature: lifetime names, and the refs' lifetimes.
     lifetimes: Vec<String>,
@@ -305,7 +304,7 @@ impl Parser {
         self.tcx.intern(tcx_kind)
     }
 
-    fn adt(&mut self, kind: AdtKind, copy: bool) {
+    fn adt(&mut self, kind: AdtKind, copy: bool, drop: bool) {
         let name = self.ident();
         let id = self.adt_names.len();
         self.adt_names.push(name);
@@ -314,7 +313,7 @@ impl Parser {
             kind,
             variants: Vec::new(),
             is_copy: copy,
-            has_drop: false,
+            has_drop: drop,
             span: Sp::default(),
             file: FileId(0),
         });
@@ -598,7 +597,6 @@ impl Parser {
             span: Sp { lo: line, hi: line + 1 },
             file: FileId(0),
         });
-        self.sigs.push(Some(sig));
         if !has_body {
             self.expect(";");
             return;
@@ -753,7 +751,6 @@ pub fn parse(src: &str) -> TestCrate {
         tcx: Tcx::new(),
         adt_names: Vec::new(),
         fn_names: Vec::new(),
-        sigs: Vec::new(),
         bodies: Vec::new(),
         lifetimes: Vec::new(),
         refs: None,
@@ -779,14 +776,15 @@ pub fn parse(src: &str) -> TestCrate {
     p.tcx.lang.result = Some(AdtId(1));
     while p.pos < p.toks.len() {
         let copy = p.eat("copy");
+        let drop = p.eat("drop");
         if p.eat("struct") {
-            p.adt(AdtKind::Struct, copy);
+            p.adt(AdtKind::Struct, copy, drop);
         } else if p.eat("enum") {
-            p.adt(AdtKind::Enum, copy);
+            p.adt(AdtKind::Enum, copy, drop);
         } else {
             p.expect("fn");
             p.item_fn();
         }
     }
-    TestCrate { tcx: p.tcx, bodies: p.bodies, sigs: p.sigs }
+    TestCrate { tcx: p.tcx, bodies: p.bodies }
 }

@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::irb::*;
-use crate::codegen::lower::compile;
+use crate::codegen::lower::{compile, CgOpts};
 use crate::ir::*;
 use crate::syntax::ast::Sp;
 use crate::ty::*;
@@ -707,8 +707,42 @@ fn more() -> Prog {
     prog("more", c, out, 101, Some("t.rs:3:5"))
 }
 
+/// Twelve values live at once, across calls: more than the eight
+/// registers, so some stay in their slots.
+fn spill() -> Prog {
+    let mut c = Crate::new("fn main() {}\n");
+    let (unit, i32t) = (c.unit(), c.int(IntTy::I32));
+    let fi32 = c.fmt_i32;
+    let sp = Sp::default();
+    let main = c.local_fn("main", &[], unit);
+    let mut f = Fb::new(&c, main);
+    let mut b = f.bb();
+    let vs: Vec<Local> = (0..12).map(|_| f.tmp(i32t)).collect();
+    for (k, &v) in vs.iter().enumerate() {
+        f.set(b, pl(v), Rvalue::Use(ci(i32t, (k * k) as u64)));
+    }
+    // a call while all are live
+    b = f.print(&mut c, b, "go\n");
+    let sum = f.tmp(i32t);
+    f.set(b, pl(sum), Rvalue::Use(ci(i32t, 0)));
+    for &v in &vs {
+        b = f.checked(&mut c, b, pl(sum), BinOp::Add, cp(sum), cp(v), i32t, sp);
+        b = f.print_with(&mut c, b, fi32, cp(v));
+    }
+    b = f.print_with(&mut c, b, fi32, cp(sum));
+    f.ret(b);
+    f.finish(&mut c);
+    c.entry(main);
+    let mut out = String::from("go\n");
+    for k in 0..12 {
+        out.push_str(&alloc::format!("{}\n", k * k));
+    }
+    out.push_str("506\n");
+    prog("spill", c, &out, 0, None)
+}
+
 pub(crate) fn programs() -> Vec<Prog> {
-    alloc::vec![hello(), ints(), overflow(), bounds(), loops(), calls(), more()]
+    alloc::vec![hello(), ints(), overflow(), bounds(), loops(), calls(), more(), spill()]
 }
 
 #[test]
@@ -717,16 +751,21 @@ fn lower_programs() {
     if let Some(d) = &out {
         std::fs::create_dir_all(d).unwrap();
     }
-    for mut p in programs() {
-        let src = p.c.src.clone();
-        let (obj, st) = compile(&mut p.c.tcx, &p.c.bodies, &[&src]).unwrap_or_else(|e| panic!("{}: {}", p.name, e));
-        assert!(st.text > 0);
-        if let Some(d) = &out {
-            std::fs::write(d.join(format!("{}.o", p.name)), &obj).unwrap();
-            std::fs::write(d.join(format!("{}.stdout", p.name)), &p.stdout).unwrap();
-            std::fs::write(d.join(format!("{}.status", p.name)), format!("{}\n", p.status)).unwrap();
-            std::fs::write(d.join(format!("{}.loc", p.name)), p.loc.unwrap_or("")).unwrap();
-            eprintln!("{}: {} bytes of text in {} functions", p.name, st.text, st.functions);
+    // each program with the allocator (NAME) and without (NAME-ra0)
+    for (ra, suffix) in [(true, ""), (false, "-ra0")] {
+        for mut p in programs() {
+            let src = p.c.src.clone();
+            let opts = CgOpts { regalloc: ra };
+            let (obj, st) =
+                compile(&mut p.c.tcx, &p.c.bodies, &[&src], &opts).unwrap_or_else(|e| panic!("{}{}: {}", p.name, suffix, e));
+            assert!(st.text > 0);
+            if let Some(d) = &out {
+                let n = format!("{}{}", p.name, suffix);
+                std::fs::write(d.join(format!("{}.o", n)), &obj).unwrap();
+                std::fs::write(d.join(format!("{}.stdout", n)), &p.stdout).unwrap();
+                std::fs::write(d.join(format!("{}.status", n)), format!("{}\n", p.status)).unwrap();
+                std::fs::write(d.join(format!("{}.loc", n)), p.loc.unwrap_or("")).unwrap();
+            }
         }
     }
 }

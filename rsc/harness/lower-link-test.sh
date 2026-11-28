@@ -4,7 +4,10 @@
 # (src/codegen/lower_tests.rs): cargo test writes each one's object and
 # expected results, and here each object is linked with the board's tcc
 # under qemu-arm against librsrt.a, run, and checked: stdout byte for byte,
-# the exit status, and a panic's FILE:LINE:COL on stderr.
+# the exit status, and a panic's FILE:LINE:COL on stderr. Each program is
+# built twice, with the register allocator (NAME) and without it (NAME-ra0,
+# -Z regalloc=off); both must give the same results, and the text sizes
+# of the two are printed side by side.
 #
 #   rsc/harness/lower-link-test.sh
 #
@@ -59,6 +62,13 @@ for o in /native/rsc/target/rsc-lower/*.o; do
 	else
 		fail=1
 	fi
+done
+echo "text bytes: regalloc off -> on"
+for o in /native/rsc/target/rsc-lower/*-ra0.o; do
+	n=$(basename "$o" -ra0.o)
+	a=$(arm-none-eabi-size -A "$o" | awk '$1 == ".text" { print $2 }')
+	b=$(arm-none-eabi-size -A "${o%-ra0.o}.o" | awk '$1 == ".text" { print $2 }')
+	echo "  $n: $a -> $b ($(( (b - a) * 100 / a ))%)"
 done
 $TCC -g -o hello-g /native/rsc/target/rsc-lower/hello.o "$RSRT"
 OBJDUMP=arm-none-eabi-objdump READELF=arm-none-eabi-readelf python3 /native/atrans/check-atrans.py hello-g
