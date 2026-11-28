@@ -1,6 +1,6 @@
-//! The driver, shared by the board binary (`src/bin/rsc/`) and the host one
-//! (`src/bin/host.rs`), which include this file with `#[path]`. It knows
-//! the command line; everything it touches goes through `Sys`.
+//! The driver: the command line and the passes it runs, shared by the board
+//! binary (`src/bin/rsc/`) and the host one (`src/bin/host.rs`). Everything
+//! it touches goes through [`crate::sys::Sys`]. Owner: the infra workstream.
 //!
 //! Phase 1: it parses the options, reads the input and reports on it. It
 //! compiles nothing yet: with an output requested (`-o`, `-c`, `--emit`)
@@ -10,7 +10,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use rsc::sys::{errno_text, Sys};
+use crate::sys::{errno_text, Sys};
 
 pub const VERSION: &str = "rsc 0.0.1 (phase 1: no compilation)";
 
@@ -462,7 +462,9 @@ pub fn run(sys: &mut dyn Sys, args: &[&str]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rsc::sys::{Errno, ENOENT};
+    use crate::sys::{Errno, ENOENT};
+    use alloc::string::String;
+    use alloc::vec::Vec;
 
     #[derive(Default)]
     struct Fake {

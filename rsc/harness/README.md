@@ -83,7 +83,9 @@ without a code, or the codes) must match the oracle, and the candidate is
 compared with it. A false reject fails the run (plan 8: they block CI); a
 missed error is counted as MISS.
 
-Work files go to `rsc/target/harness/` (ignored by git). The container's
+Work files go to `rsc/target/harness/` (ignored by git), a new `run-ID/`
+there for each run-pass run: Docker Desktop's bind mount can hide from the
+container a file the host removed and made again under the same name. The container's
 scratch is `/work/rsc-infra-run` in the volume.
 
 ## On the board

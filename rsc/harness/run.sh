@@ -24,7 +24,8 @@
 #   --emit=metadata on the host, accept/reject and error codes against
 #   each test's "//@ expect:" line.
 #
-# The work directory is rsc/target/harness (ignored by git); the container's
+# The work directory is rsc/target/harness (ignored by git: run-pass in
+# run-ID/ there, borrowck in borrowck/); the container's
 # scratch is /work/rsc-infra-run in the rp2350-native-work volume.
 set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd)
@@ -62,9 +63,13 @@ export ORACLE_FLAGS LINK_FLAGS
 status=0
 if [[ $mode == run-pass || $mode == all ]]; then
 	D=$R/tests/run-pass
-	rm -rf "$OUT/oracle" "$OUT/cand"
-	mkdir -p "$OUT/oracle" "$OUT/cand"
-	selected "$D" | D=$D xargs -P "$JOBS" -n 1 bash -c '
+	# a new directory for each run, OUT/run-ID: Docker Desktop's bind mount
+	# can hide from the container a file that the host removed and made
+	# again under the same name (every other run)
+	rm -rf "$OUT"/run-* "$OUT"/res.* "$OUT/oracle" "$OUT/cand"
+	run=run-$(date +%s)-$$
+	mkdir -p "$OUT/$run/oracle" "$OUT/$run/cand"
+	selected "$D" | OUT=$OUT/$run D=$D xargs -P "$JOBS" -n 1 bash -c '
 		n=$1; src=$D/$n.rs
 		rustc +$TC $ORACLE_FLAGS $LINK_FLAGS -o "$OUT/oracle/$n" "$src" 2> "$OUT/oracle/$n.cerr" || true
 		"$RSC_HOST" --emit=obj -o "$OUT/cand/$n.o" "$src" > /dev/null 2> "$OUT/cand/$n.cerr" || rm -f "$OUT/cand/$n.o"
@@ -72,12 +77,12 @@ if [[ $mode == run-pass || $mode == all ]]; then
 	rsrt=
 	case $RSRT in "$REPO"/*) rsrt=/native/${RSRT#"$REPO"/} ;; *) echo "run.sh: RSRT must be under $REPO" >&2; exit 2 ;; esac
 	if [[ -d $REPO/tcc/tinycc ]]; then
-		"$REPO/tcc/run-host.sh" bash /native/rsc/harness/in-container.sh /native/rsc/target/harness "$rsrt"
+		"$REPO/tcc/run-host.sh" bash /native/rsc/harness/in-container.sh /native/rsc/target/harness/$run "$rsrt"
 	else
 		docker run --rm -v "$REPO:/native" -v "${WORK_VOLUME:-rp2350-native-work}:/work" rp2350-native-tcc \
-			bash /native/rsc/harness/in-container.sh /native/rsc/target/harness "$rsrt"
+			bash /native/rsc/harness/in-container.sh /native/rsc/target/harness/$run "$rsrt"
 	fi
-	python3 "$H/compare.py" run-pass "$OUT" "$D" "${args[@]}" || status=1
+	python3 "$H/compare.py" run-pass "$OUT/$run" "$D" "${args[@]}" || status=1
 fi
 if [[ $mode == borrowck || $mode == all ]]; then
 	D=$R/tests/borrowck

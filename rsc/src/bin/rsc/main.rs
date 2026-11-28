@@ -12,12 +12,11 @@
 extern crate alloc;
 
 mod arm;
-#[path = "../common/driver.rs"]
-mod driver;
 mod heap;
 
 use alloc::vec::Vec;
 use core::arch::global_asm;
+use rsc::driver;
 
 // The kernel enters with sp at argc (the Linux ELF ABI); `start` gets it
 // in r0, with sp 16-aligned for the calls below.

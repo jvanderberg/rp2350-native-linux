@@ -1,29 +1,37 @@
 #!/bin/bash
-# link-test.sh: the codegen link test. Builds the test object through the
+# codegen-link-test.sh: the codegen link test (workstream B's, kept with the
+# harness). Builds the test object through the
 # codegen API (build_link_object in src/codegen/tests.rs), links it with the
 # board's tcc under qemu-arm in the rp2350-native-tcc image (as
 # spikes/rsc-backend/run.sh does), runs it, and checks the -g link with
 # atrans/check-atrans.py.
 #
-#   rsc/src/codegen/link-test.sh
+#   rsc/harness/codegen-link-test.sh
 #
 # ROOT is the board's tcc root in the work volume (default
-# /work/rsc-spike/root). Scratch: /work/rsc-backend-link.
+# /work/rsc-spike/root). Scratch: /work/rsc-infra-codegen-link. Runs through
+# tcc/run-host.sh, or plain docker when tcc/tinycc isn't there (as run.sh:
+# the board's tcc brings its own headers in ROOT).
 set -euo pipefail
 if [ "${1:-}" != inner ]; then
 	here=$(cd "$(dirname "$0")" && pwd)
-	rsc=$(cd "$here/../.." && pwd)
+	rsc=$(dirname "$here")
+	repo=$(dirname "$rsc")
 	mkdir -p "$rsc/target/rsc-backend"
 	(cd "$rsc" && RSC_LINK_OBJ="$rsc/target/rsc-backend/link.o" \
 		cargo test -q --lib codegen::tests::object_matches_gas_and_reads_back >/dev/null)
 	export ROOT=${ROOT:-/work/rsc-spike/root}
-	exec "$rsc/../tcc/run-host.sh" bash /native/rsc/src/codegen/link-test.sh inner
+	if [ -d "$repo/tcc/tinycc" ]; then
+		exec "$repo/tcc/run-host.sh" bash /native/rsc/harness/codegen-link-test.sh inner
+	fi
+	exec docker run --rm -i -e ROOT -v "$repo:/native" -v "${WORK_VOLUME:-rp2350-native-work}:/work" \
+		rp2350-native-tcc bash /native/rsc/harness/codegen-link-test.sh inner
 fi
 
 R=${ROOT:?}
 Q="qemu-arm -L $R"
 TCC="$Q $R/usr/bin/tcc"
-W=/work/rsc-backend-link
+W=/work/rsc-infra-codegen-link
 rm -rf $W
 mkdir -p $W
 cd $W

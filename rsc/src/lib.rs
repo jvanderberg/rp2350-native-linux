@@ -9,5 +9,6 @@ extern crate alloc;
 
 pub mod codegen;
 pub mod diag;
+pub mod driver;
 pub mod sys;
 pub mod syntax;

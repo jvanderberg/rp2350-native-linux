@@ -1,7 +1,7 @@
 //! Object writer tests: an object built through the codegen API (the
 //! spike's `mkobj.py` program, grown), compared with the same program
 //! assembled by gas, and read back by `readelf -a` and `objdump -dr`.
-//! The same object is what `link-test.sh` links with the board's tcc.
+//! The same object is what `harness/codegen-link-test.sh` links with the board's tcc.
 
 use crate::codegen::elf::{Bind, Obj, Sec};
 use crate::codegen::testutil::{gas, run, scratch, skip_without, Elf};

@@ -1,8 +1,8 @@
 #!/bin/bash
 # in-container.sh OUT [RSRT]: the half of the differential harness that runs in the
 # rp2350-native-tcc image (run.sh starts it; qemu-arm and the cross tcc
-# are there, Rust is not). OUT is the harness directory as the container
-# sees it (/native/rsc/target/harness).
+# are there, Rust is not). OUT is this run's directory as the container
+# sees it (/native/rsc/target/harness/run-ID).
 #
 #   OUT/oracle/NAME        rustc's executable (armv7-unknown-linux-musleabi)
 #   OUT/cand/NAME.o        rsc-host's object, when it made one
@@ -30,7 +30,7 @@ run() {	# run() BASE EXE: qemu-arm EXE, its results next to BASE
 
 n_oracle=0
 for exe in "$OUT"/oracle/*; do
-	case $exe in *.*) continue ;; esac
+	case ${exe##*/} in *.*) continue ;; esac
 	[ -x "$exe" ] || continue
 	run "$exe" "$exe"
 	n_oracle=$((n_oracle + 1))

@@ -1,12 +1,8 @@
 //! rsc-host: the driver on the host, on std, for tests and the
 //! differential harness (rsc/harness/). The same driver as the board's
-//! `rsc` (src/bin/common/driver.rs). Owner: the infra workstream.
+//! `rsc` (src/driver.rs). Owner: the infra workstream.
 
-extern crate alloc;
-
-#[path = "common/driver.rs"]
-mod driver;
-
+use rsc::driver;
 use rsc::sys::{Errno, Sys, EIO};
 use std::io::Write;
 

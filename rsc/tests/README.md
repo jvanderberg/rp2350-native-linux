@@ -36,6 +36,12 @@ class=other status=N
 Regenerate them with `harness/run.sh run-pass --bless` after changing a
 test, and check the diff.
 
+The comparison is of outcomes (`harness/compare.py`): stdout with
+integers and text exact but floats compared as values, equal as f64 or
+after rounding both to f32. It doesn't know a number's type, so an f64
+printed with only f32 precision passes too: a known leniency, accepted.
+The status is compared by class and a panic by `LINE:COL`, not wording.
+
 The programs keep to what Tier 1 will have: no generics, traits,
 closures, iterators other than ranges, `Vec` or `String`, no derives, and
 no structs with lifetime parameters (indexes instead). From `&str`: `len`,
