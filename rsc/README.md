@@ -51,6 +51,9 @@ board).
 - **Git:** commit on your own branch. Don't push or open PRs; the
   coordinator merges. Commit messages end with the attribution line the
   session gives you.
-- **Report back** with: branch, head SHA, what works, the tests you ran
-  with their results, any change you need in a shared file, and open
-  questions.
+- **Report back through T3** when you finish or are blocked on a question
+  only the coordinator can answer. Send the report to the coordinator
+  thread (`t3_thread_send`, threadId
+  `mcp:6000273a-405e-45b1-9ba0-f950ae26f7c5`, mode `queue`) with: branch,
+  head SHA, what works, the tests you ran with their results, any change
+  you need in a shared file, and open questions.
