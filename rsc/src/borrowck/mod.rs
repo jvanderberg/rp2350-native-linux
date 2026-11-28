@@ -190,6 +190,8 @@ pub struct Cx<'a> {
     pub nregions: u32,
     /// Locals whose whole value is moved by `Move` (not Copy types).
     pub local_moves: bitset::BitSet,
+    /// The body's `FnDef::copy_params`: which `Param`s are Copy.
+    pub copy_params: u64,
     /// The variances of the ADTs' lifetime parameters.
     pub adt_var: places::AdtVariance,
 }

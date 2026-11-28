@@ -26,6 +26,8 @@ flight, and no `core::fmt` in hot paths.
 - An instance is a new `FnDef` in `Tcx::fns`: a fresh `FnId`, the concrete
   `params` and `ret`, its own symbol (`rs.max.N`, N the instance number),
   and `instance_of: Some((generic FnId, args))`.
+- An instance's `regions` are the generic's, as they are (or None). Borrowck
+  derives the substituted lifetimes from `instance_of` itself.
 - Sema interns instances by `(FnId, args)` in a small hash table of its own,
   like `Tcx::intern`.
 - Codegen sees only concrete FnIds and concrete bodies, so `Session::add_body`
@@ -46,9 +48,9 @@ selecting an impl, and that knowledge is sema's. The flow:
    that turn out to need no drop. The concrete body then goes to the sink.
 
 **Streaming.** Every body goes the same way through the driver's sink:
-sema builds it, borrowck's `check_body` runs, then G's
-`elaborate(&Tcx, &mut Body)` rewrites its Drop terminators (flag locals,
-u8 assigns, SwitchInt on the flag, Drop). Only then does it go on: to codegen
+sema builds it, then G's `borrowck::check_and_elaborate(&mut Tcx, &mut
+Body)` checks it and rewrites its Drop terminators (flag locals, u8 assigns,
+SwitchInt on the flag, Drop). Only then does it go on: to codegen
 if concrete, back to sema if generic.
 - Generic bodies come through `BodySink::generic_body(&mut self, tcx, sy,
   &mut Body)`: checked and elaborated in place, not lowered. Sema then keeps
@@ -75,7 +77,8 @@ if concrete, back to sema if generic.
 **Tables, inside sema.**
 - `TraitDef`: name, generic count, items (method declarations as FnDefs with
   `Self` = `Param(0)`, plus default bodies), associated type names,
-  supertraits.
+  supertraits. A declaration's FnDef has `generics > 0` (Self at least), so
+  codegen skips it, as it skips every generic original (F).
 - `ImplDef`: generics, `trait_ref` (TraitId and args), `self_ty` with
   `Param`s, method FnIds by trait item, associated type values.
 - Lookups go by trait and by the self type's head (ADT, primitive, ref): a
@@ -121,6 +124,11 @@ if concrete, back to sema if generic.
 concrete type, calling a user `impl Drop`'s `drop` first, then dropping the
 fields. Codegen lowers `TermKind::Drop` on a type to a call of its glue,
 found through `Tcx::drop_glue`.
+- Each glue fn is `fn(&mut T)` returning `()`.
+- `Tcx::drop_glue` has an entry for **every** concrete type that needs a drop,
+  so a lookup miss means no drop needed.
+- Instantiation removes the Drops of types that need none, so codegen never
+  sees a Drop it can't call.
 - `derive(Debug)` becomes a synthesized impl, like `rs.eq.N` today.
 
 ## 3. Std-lite: where it lives
@@ -129,7 +137,9 @@ found through `Tcx::drop_glue`.
 compiled once on the host by rsc into two files on SD:
 - `std.rmeta`: string table, type table, items and signatures, the trait and
   impl tables, and the IR blobs of generic and `#[inline]` functions;
-- `libstd.a`: its non-generic code, such as String's methods.
+- `libstd.a`: its non-generic code, such as String's methods, bound Global
+  to match the user crate's Extern symbols (a FnDef `exported` flag, added at
+  step 6).
 
 On the board, the `.rmeta` index is read with `pread` and blobs are fetched
 on demand.
@@ -160,6 +170,8 @@ way, collect takes std's headers from either source (source items or an
 - `Box<T>`, `Vec<T>` (new, push, pop, len, index, get, clear, extend_from_slice),
   `String` (new, from, push, push_str, as_str, len, `format!` into String),
   and `&str`/slice methods that need no closures.
+- Moving out of `*box` (`let x = *b;`) is not supported in M5 ("not
+  supported in rsc"); std-lite reads through `ptr::read` instead.
 - Option/Result methods **without closures**: unwrap, expect, unwrap_or,
   is_some/none, ok, ok_or, as_ref, as_mut, take, replace.
 - `map`, `and_then`, `unwrap_or_else` and friends need closures, which are

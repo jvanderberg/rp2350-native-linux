@@ -596,10 +596,12 @@ impl Front<'_> {
         }
     }
 
-    fn borrowck(&mut self, tcx: &crate::ty::Tcx, body: &crate::ir::Body) {
+    /// Borrow-check `body` and, without errors, elaborate its drops (the
+    /// Drop terminators codegen sees always find their place initialized).
+    fn borrowck(&mut self, tcx: &mut crate::ty::Tcx, body: &mut crate::ir::Body) {
         use crate::diag::Level;
         let t0 = self.sys.now_us();
-        let mut diags = crate::borrowck::check_body(tcx, body);
+        let mut diags = crate::borrowck::check_and_elaborate(tcx, body);
         self.bc_us += self.sys.now_us() - t0;
         // the `unchecked:` notes are `-W unchecked`'s: warnings with it,
         // dropped without it
@@ -621,11 +623,12 @@ impl Front<'_> {
 }
 
 impl crate::sema::BodySink for Front<'_> {
-    fn body(&mut self, tcx: &mut crate::ty::Tcx, sy: &crate::syntax::intern::Interner, body: crate::ir::Body) {
+    fn body(&mut self, tcx: &mut crate::ty::Tcx, sy: &crate::syntax::intern::Interner, mut body: crate::ir::Body) {
         self.print_ir(tcx, sy, &body);
-        // an instance was borrow-checked as its generic body
+        // an instance was borrow-checked (and its drops elaborated) as its
+        // generic body
         if tcx.func(body.func).instance_of.is_none() {
-            self.borrowck(tcx, &body);
+            self.borrowck(tcx, &mut body);
         }
         if self.failed {
             return;
