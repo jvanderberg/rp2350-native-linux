@@ -147,6 +147,12 @@ pub enum BorrowKind {
     Mut,
     /// An autoref `&mut` of a method receiver: two-phase (plan 5.2 item 6).
     TwoPhaseMut,
+    /// A shallow "fake" borrow of a match scrutinee (or a place it reads
+    /// through) for the duration of the guards, as rustc's `&fake shallow`:
+    /// writing the place in a guard is E0510. Borrowck only: code
+    /// generation emits nothing for `Assign(_, Ref(Fake, _))`, and the
+    /// destination temp is used only by `FakeRead`.
+    Fake,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,6 +235,13 @@ pub enum StmtKind {
     SetDiscriminant(Place, u32),
     /// A read for borrowck only (a match scrutinee); no code.
     FakeRead(Place),
+    /// A user type annotation (`let r: &'static i32 = ..;`, `let p:
+    /// Parser<'a>`), as rustc's AscribeUserType: for each region slot of
+    /// the local's type (the slot rule, ty::AdtRegions), the region the
+    /// user wrote: 0 for `'static`, n for the body's signature lifetime n
+    /// (SigRegions numbering), u32::MAX for `'_`, elided or none. Borrowck
+    /// only; no code. Emitted only when some slot is not u32::MAX.
+    Ascribe(Local, Vec<u32>),
     Nop,
 }
 
