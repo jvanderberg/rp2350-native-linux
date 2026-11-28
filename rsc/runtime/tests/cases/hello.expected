@@ -1,0 +1,10 @@
+=== run: 
+--- stdout
+Hello, world!
+
+--- end
+--- stderr
+
+--- end
+--- combined: as stdout
+--- status: 0

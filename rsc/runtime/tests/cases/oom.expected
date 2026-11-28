@@ -1,0 +1,15 @@
+=== run: 
+--- stdout
+
+--- end
+--- stderr
+memory allocation of 4294967280 bytes failed
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+memory allocation of 4294967280 bytes failed
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- status: 134

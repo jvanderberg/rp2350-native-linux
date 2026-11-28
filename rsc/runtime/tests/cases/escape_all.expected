@@ -1,0 +1,26 @@
+=== run: 
+--- stdout
+plane 0 char 5da5ff4a str cc7f98ce escaped 9032
+plane 1 char 4bd1e29a str cb2bde46 escaped 37452
+plane 2 char ab151379 str da560707 escaped 4023
+plane 3 char 27cd42fe str bc744158 escaped 52107
+plane 4 char f0644445 str 2c31d6c5 escaped 65536
+plane 5 char e7d760a5 str 42bd5485 escaped 65536
+plane 6 char 5e278de5 str f81ef105 escaped 65536
+plane 7 char f0fd0b05 str 03994a45 escaped 65536
+plane 8 char c4caae25 str 252e1485 escaped 65536
+plane 9 char 2f22cb65 str 3ef3b025 escaped 65536
+plane 10 char 4896a5c5 str fce23de5 escaped 65536
+plane 11 char 074894e5 str 57968605 escaped 65536
+plane 12 char 744350e5 str 1004e525 escaped 65536
+plane 13 char 7b55fb85 str ae626105 escaped 65536
+plane 14 char 751a14c5 str 302b8365 escaped 65536
+plane 15 char ef1517c5 str 50923a65 escaped 65536
+plane 16 char 34743205 str ae3c48e5 escaped 65536
+
+--- end
+--- stderr
+
+--- end
+--- combined: as stdout
+--- status: 0
