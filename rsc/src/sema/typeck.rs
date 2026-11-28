@@ -1047,6 +1047,12 @@ impl<'a> Ck<'a> {
                     return p.bool_;
                 }
                 if !self.comparable(ta, op) {
+                    if !matches!(op, AB::Eq | AB::Ne) && self.comparable(ta, AB::Eq) {
+                        // tuples, arrays, slices and PartialOrd ADTs order
+                        // lexicographically in Rust
+                        self.s.unsupported(self.file, sp, "`<` and friends on compound types");
+                        return p.bool_;
+                    }
                     let m = cat(&["binary operation `", if matches!(op, AB::Eq | AB::Ne) { "==" } else { "<" }, "` cannot be applied to type `", &self.tys(ta), "`"]);
                     self.err(sp, "E0369", m);
                 }
@@ -1094,9 +1100,23 @@ impl<'a> Ck<'a> {
                 self.comparable(x, op)
             }
             TyKind::Adt(a, args) => {
-                eq && self.s.adtinfo[a.0 as usize].derive_eq && args.iter().all(|&x| self.comparable(x, op))
+                if !eq || !self.s.adtinfo[a.0 as usize].derive_eq || !args.iter().all(|&x| self.comparable(x, op)) {
+                    return false;
+                }
+                // derive's `impl PartialEq` needs every field comparable
+                let nv = self.s.tcx.adt(a).variants.len() as u32;
+                for v in 0..nv {
+                    let nf = self.s.tcx.adt(a).variants[v as usize].fields.len() as u32;
+                    for i in 0..nf {
+                        let ft = self.s.tcx.field_ty(a, &args, v, i);
+                        if ft != t && !self.comparable(ft, op) {
+                            return false;
+                        }
+                    }
+                }
+                true
             }
-            TyKind::Array(x, _) => eq && self.comparable(x, op),
+            TyKind::Array(x, _) | TyKind::Slice(x) => eq && self.comparable(x, op),
             _ => false,
         }
     }

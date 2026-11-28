@@ -23,7 +23,7 @@ enum Tgt {
     Fmtr(Operand),
 }
 
-fn new_synth(s: &mut Sema, name: &str, params: Vec<TyId>, ret: TyId, src: FnSrc) -> FnId {
+pub(super) fn new_synth(s: &mut Sema, name: &str, params: Vec<TyId>, ret: TyId, src: FnSrc) -> FnId {
     let symbol = s.unique_symbol(name);
     let sym = s.sy.intern(name.as_bytes());
     let regions = crate::sema::rt::fresh_regions(&s.tcx, &params, ret);
@@ -104,6 +104,7 @@ pub fn finish_synthesized_fns(s: &mut Sema) {
         let body = match src {
             FnSrc::Debug(ty) => build_debug(s, &ast, &t, f, ty),
             FnSrc::StrEq => build_str_eq(s, &ast, &t, f),
+            FnSrc::Eq(ty) => super::eq::build_eq(s, &ast, &t, f, ty),
             _ => continue,
         };
         s.push_body(body);

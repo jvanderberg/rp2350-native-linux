@@ -19,8 +19,8 @@
 //!   (`rs.Point.new`);
 //! - `rs.OUTER.NAME` for an item declared in the body of `OUTER`
 //!   (`rs.main.helper`);
-//! - `rs.dbg.N` for the generated `Debug::fmt` of type N, `rs.str_eq` for
-//!   `&str` equality;
+//! - `rs.dbg.N` for the generated `Debug::fmt` of type N, `rs.eq.N` for
+//!   its `PartialEq::eq`, `rs.str_eq` for `&str` equality;
 //! - `.2`, `.3`, ... appended when a name is taken already (two nested
 //!   `fn helper` in different blocks of one body).
 //!
@@ -154,6 +154,8 @@ pub enum FnSrc {
     Debug(TyId),
     /// `rs.str_eq`.
     StrEq,
+    /// The generated PartialEq::eq of a type (`rs.eq.N`).
+    Eq(TyId),
     /// `rs_user_main`.
     Entry,
 }
@@ -245,6 +247,7 @@ pub struct Sema {
     /// Generated Debug functions, by type.
     pub debug_fns: Vec<(TyId, FnId)>,
     pub str_eq: Option<FnId>,
+    pub eq_fns: Vec<(TyId, FnId)>,
     /// The synthetic `rs_formatter` struct (rsrt.h): `{out, spec}`.
     pub formatter: Option<AdtId>,
     /// The synthetic `rs_spec` struct, for specs filled in at run time.
@@ -310,6 +313,7 @@ impl Sema {
             syms_used: Vec::new(),
             debug_fns: Vec::new(),
             str_eq: None,
+            eq_fns: Vec::new(),
             formatter: None,
             spec_adt: None,
             prim_consts: Vec::new(),
