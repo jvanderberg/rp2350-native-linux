@@ -180,7 +180,7 @@ pub fn relate(tcx: &Tcx, pool: &[u32], a: Rty, b: Rty, v: Variance, out: &mut im
     }
 }
 
-#[inline]
+#[inline(always)]
 fn outlives(sup: u32, sub: u32, out: &mut impl FnMut(u32, u32)) {
     if sup != sub && sup != STATIC && sup != NONE && sub != NONE {
         out(sup, sub);

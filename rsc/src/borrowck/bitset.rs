@@ -4,7 +4,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-#[inline]
+#[inline(always)]
 pub fn words(bits: usize) -> usize {
     (bits + 31) / 32
 }
@@ -21,15 +21,15 @@ impl BitSet {
     pub fn bytes(&self) -> usize {
         self.w.len() * 4
     }
-    #[inline]
+    #[inline(always)]
     pub fn contains(&self, i: usize) -> bool {
         self.w[i / 32] & (1 << (i % 32)) != 0
     }
-    #[inline]
+    #[inline(always)]
     pub fn insert(&mut self, i: usize) {
         self.w[i / 32] |= 1 << (i % 32);
     }
-    #[inline]
+    #[inline(always)]
     pub fn remove(&mut self, i: usize) {
         self.w[i / 32] &= !(1 << (i % 32));
     }
@@ -38,6 +38,9 @@ impl BitSet {
     }
     pub fn copy_from(&mut self, o: &BitSet) {
         self.w.copy_from_slice(&o.w);
+    }
+    pub fn copy_from_words(&mut self, w: &[u32]) {
+        self.w.copy_from_slice(w);
     }
     /// `self |= o`; true if `self` changed.
     pub fn union(&mut self, o: &BitSet) -> bool {
@@ -48,6 +51,7 @@ impl BitSet {
             *a &= !*b;
         }
     }
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.w.iter().all(|&x| x == 0)
     }
@@ -57,8 +61,32 @@ impl BitSet {
     pub fn raw(&self) -> &[u32] {
         &self.w
     }
+    /// Insert [lo, hi).
+    pub fn insert_range(&mut self, lo: usize, hi: usize) {
+        set_range(&mut self.w, lo, hi)
+    }
 }
 
+/// Set bits [lo, hi) of `w`, a word at a time.
+fn set_range(w: &mut [u32], lo: usize, hi: usize) {
+    if lo >= hi {
+        return;
+    }
+    let (a, b) = (lo / 32, (hi - 1) / 32);
+    let first = !0u32 << (lo % 32);
+    let last = !0u32 >> (31 - (hi - 1) % 32);
+    if a == b {
+        w[a] |= first & last;
+        return;
+    }
+    w[a] |= first;
+    for x in &mut w[a + 1..b] {
+        *x = !0;
+    }
+    w[b] |= last;
+}
+
+#[inline(always)]
 fn union_words(a: &mut [u32], b: &[u32]) -> bool {
     let mut ch = 0;
     for (x, y) in a.iter_mut().zip(b) {
@@ -107,19 +135,29 @@ impl BitMatrix {
     pub fn bytes(&self) -> usize {
         self.w.len() * 4
     }
-    #[inline]
+    #[inline(always)]
     pub fn contains(&self, r: usize, c: usize) -> bool {
         self.w[r * self.stride + c / 32] & (1 << (c % 32)) != 0
     }
-    #[inline]
+    #[inline(always)]
     pub fn insert(&mut self, r: usize, c: usize) {
         self.w[r * self.stride + c / 32] |= 1 << (c % 32);
     }
-    /// Set columns [lo, hi) of row `r`.
+    /// Set columns [lo, hi) of row `r`, a word at a time.
     pub fn insert_range(&mut self, r: usize, lo: usize, hi: usize) {
-        for c in lo..hi {
-            self.insert(r, c);
-        }
+        let s = self.stride;
+        set_range(&mut self.w[r * s..(r + 1) * s], lo, hi);
+    }
+    /// The first `o.len()` words of row `r` |= `o` (a row of a narrower
+    /// matrix: points only, without end markers).
+    pub fn union_row_prefix(&mut self, r: usize, o: &[u32]) {
+        let s = self.stride;
+        union_words(&mut self.w[r * s..r * s + o.len()], o);
+    }
+    /// Row `r` |= `o`; true if it changed.
+    pub fn union_row_with(&mut self, r: usize, o: &[u32]) -> bool {
+        let s = self.stride;
+        union_words(&mut self.w[r * s..r * s + s], o)
     }
     /// Row `dst` |= row `src`.
     pub fn union_rows(&mut self, src: usize, dst: usize) {
@@ -136,6 +174,7 @@ impl BitMatrix {
         };
         union_words(a, b);
     }
+    #[inline(always)]
     pub fn row(&self, r: usize) -> &[u32] {
         &self.w[r * self.stride..(r + 1) * self.stride]
     }
@@ -165,5 +204,21 @@ mod tests {
         m.union_rows(0, 2);
         m.union_rows(2, 1);
         assert!(m.contains(1, 39) && m.contains(1, 1) && !m.contains(0, 1));
+    }
+
+    #[test]
+    fn ranges() {
+        for lo in 0..100usize {
+            for hi in lo..100 {
+                let mut a = BitSet::new(100);
+                a.insert(lo.saturating_sub(1));
+                let mut b = a.clone();
+                a.insert_range(lo, hi);
+                for i in lo..hi {
+                    b.insert(i);
+                }
+                assert_eq!(a.raw(), b.raw(), "{lo}..{hi}");
+            }
+        }
     }
 }
