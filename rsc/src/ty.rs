@@ -256,19 +256,67 @@ pub struct Tcx {
     pub data: Vec<DataDef>,
     pub files: Vec<SourceFile>,
     pub lang: Lang,
+    /// `intern`'s hash table: open addressing, 0 = empty, else index + 1.
+    /// Private to `intern`.
+    #[doc(hidden)]
+    pub ty_table: Vec<u32>,
+}
+
+/// FNV-1a over the bytes `Hash` feeds it (no_std has no default hasher).
+struct Fnv(u32);
+
+impl core::hash::Hasher for Fnv {
+    fn finish(&self) -> u64 {
+        self.0 as u64
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= b as u32;
+            self.0 = self.0.wrapping_mul(0x0100_0193);
+        }
+    }
+}
+
+fn ty_hash(k: &TyKind) -> u32 {
+    use core::hash::{Hash, Hasher};
+    let mut h = Fnv(0x811c_9dc5);
+    k.hash(&mut h);
+    h.finish() as u32
 }
 
 impl Tcx {
     pub fn new() -> Tcx {
         Tcx::default()
     }
-    /// The id of `k`, interning it if new. Linear for now; a hash table
-    /// replaces it when type counts grow (M5).
+    /// The id of `k`, interning it if new (a hash table over `tys`).
     pub fn intern(&mut self, k: TyKind) -> TyId {
-        if let Some(i) = self.tys.iter().position(|t| *t == k) {
-            return TyId(i as u32);
+        if self.tys.len() * 2 >= self.ty_table.len() {
+            let n = if self.ty_table.is_empty() { 256 } else { self.ty_table.len() * 2 };
+            let mut t = Vec::new();
+            t.resize(n, 0u32);
+            for (i, x) in self.tys.iter().enumerate() {
+                let mut slot = ty_hash(x) as usize & (n - 1);
+                while t[slot] != 0 {
+                    slot = (slot + 1) & (n - 1);
+                }
+                t[slot] = i as u32 + 1;
+            }
+            self.ty_table = t;
+        }
+        let mask = self.ty_table.len() - 1;
+        let mut slot = ty_hash(&k) as usize & mask;
+        loop {
+            let e = self.ty_table[slot];
+            if e == 0 {
+                break;
+            }
+            if self.tys[e as usize - 1] == k {
+                return TyId(e - 1);
+            }
+            slot = (slot + 1) & mask;
         }
         self.tys.push(k);
+        self.ty_table[slot] = self.tys.len() as u32;
         TyId(self.tys.len() as u32 - 1)
     }
     pub fn kind(&self, t: TyId) -> &TyKind {

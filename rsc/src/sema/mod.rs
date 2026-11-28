@@ -1,0 +1,678 @@
+//! Semantic analysis: name resolution, type checking and IR building
+//! (docs/rust-compiler-plan.md 3.1, 3.2). Owner: workstream E.
+//!
+//! Pass 1 ([`collect`]) parses the item headers of the file into the crate
+//! index (`Sema::hdr`) and fills `Tcx` with every ADT, function signature
+//! and const type. Pass 2 takes one function at a time from `Sema::queue`:
+//! it parses the body into a per-body arena that is cleared afterwards,
+//! type-checks it ([`typeck`], which also collects the items declared
+//! inside it) and builds its IR (`crate::ir::build`).
+//!
+//! # Symbols
+//!
+//! Every function this crate defines gets an ELF symbol that C and the
+//! runtime cannot name, because it contains `.`:
+//!
+//! - `rs.PATH.NAME` for a user function, `PATH` being its modules
+//!   (`rs.main`, `rs.geom.area`);
+//! - `rs.PATH.TYPE.NAME` for a method or associated function
+//!   (`rs.Point.new`);
+//! - `rs.OUTER.NAME` for an item declared in the body of `OUTER`
+//!   (`rs.main.helper`);
+//! - `rs.dbg.N` for the generated `Debug::fmt` of type N, `rs.str_eq` for
+//!   `&str` equality;
+//! - `.2`, `.3`, ... appended when a name is taken already (two nested
+//!   `fn helper` in different blocks of one body).
+//!
+//! The entry point is `rs_user_main` (rsrt.h); runtime functions keep
+//! their C names.
+
+pub mod collect;
+pub mod consts;
+pub mod fmt;
+pub mod infer;
+pub mod rt;
+pub mod typeck;
+
+#[cfg(test)]
+mod tests;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::diag::{Diag, FileId, Level};
+use crate::ir::Body;
+use crate::syntax::ast::Sp;
+use crate::syntax::intern::{Interner, Sym};
+use crate::syntax::Edition;
+use crate::ty::{AdtId, DataDef, DataId, FloatTy, FnId, IntTy, Mutbl, Tcx, TyId, TyKind};
+
+pub use consts::CVal;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    pub edition: Edition,
+    pub overflow_checks: bool,
+}
+
+/// The result of analysis: the tables and one IR body per local function.
+pub struct Crate {
+    pub tcx: Tcx,
+    pub bodies: Vec<Body>,
+    pub sy: Interner,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScopeId(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModId(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConstId(pub u32);
+
+/// What a name refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Def {
+    Mod(ModId),
+    Adt(AdtId),
+    Prim(TyId),
+    Fn(FnId),
+    Const(ConstId),
+    /// A struct's constructor (variant 0) or an enum variant.
+    Variant(AdtId, u32),
+    /// `std::process::exit` and friends.
+    Exit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ns {
+    Type,
+    Value,
+}
+
+/// Items visible in a module or a block. Lookup goes to `parent` (the
+/// enclosing block's items, or nothing for a module), then the prelude.
+pub struct Scope {
+    pub parent: Option<ScopeId>,
+    pub module: ModId,
+    pub names: Vec<(Sym, Ns, Def)>,
+}
+
+pub struct ModInfo {
+    pub scope: ScopeId,
+    pub parent: Option<ModId>,
+    /// For symbols: "" for the crate root, "geom." for `mod geom`.
+    pub path: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CtorKind {
+    Unit,
+    Tuple,
+    Named,
+}
+
+pub struct AdtInfo {
+    pub derive_debug: bool,
+    pub derive_eq: bool,
+    pub ctors: Vec<CtorKind>,
+    /// Generic parameter count (Option 1, Result 2, user ADTs 0).
+    pub params: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelfKind {
+    /// An associated function: no `self`.
+    None,
+    Value,
+    Ref,
+    RefMut,
+}
+
+/// An inherent associated item: `impl T { fn name ... }` or a const.
+pub struct Method {
+    pub adt: AdtId,
+    pub name: Sym,
+    pub def: Def,
+    pub self_kind: SelfKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ParamInfo {
+    /// None for `_`.
+    pub name: Option<Sym>,
+    pub mutable: bool,
+    pub sp: Sp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FnSrc {
+    /// A Rust function with a body in the source.
+    User,
+    /// A runtime or libc function.
+    Extern,
+    /// The generated Debug::fmt of a type.
+    Debug(TyId),
+    /// `rs.str_eq`.
+    StrEq,
+    /// `rs_user_main`.
+    Entry,
+}
+
+pub struct FnInfo {
+    pub src: FnSrc,
+    /// The body's span in `file` (User only).
+    pub body: Option<Sp>,
+    pub file: FileId,
+    pub scope: ScopeId,
+    pub params: Vec<ParamInfo>,
+    /// `Self` inside an impl.
+    pub self_ty: Option<TyId>,
+}
+
+#[derive(Clone, Debug)]
+pub enum CState {
+    Todo,
+    Busy,
+    Done(CVal),
+    Failed,
+}
+
+pub struct ConstInfo {
+    pub name: Sym,
+    pub ty: TyId,
+    /// The initializer's span (a lazy body), or None for built-in ones.
+    pub body: Option<Sp>,
+    pub file: FileId,
+    pub scope: ScopeId,
+    pub self_ty: Option<TyId>,
+    pub val: CState,
+    pub sp: Sp,
+}
+
+/// Interned primitive types, for quick comparisons.
+#[derive(Clone, Copy, Debug)]
+pub struct Prims {
+    pub bool_: TyId,
+    pub char_: TyId,
+    pub str_: TyId,
+    pub unit: TyId,
+    pub never: TyId,
+    pub i8_: TyId,
+    pub i16_: TyId,
+    pub i32_: TyId,
+    pub i64_: TyId,
+    pub isize_: TyId,
+    pub u8_: TyId,
+    pub u16_: TyId,
+    pub u32_: TyId,
+    pub u64_: TyId,
+    pub usize_: TyId,
+    pub f32_: TyId,
+    pub f64_: TyId,
+    /// `&'static str`
+    pub str_ref: TyId,
+    /// `*const u8`, `*mut u8`: runtime struct pointers.
+    pub ptr_c: TyId,
+    pub ptr_m: TyId,
+    /// `&[u8]`
+    pub bytes_ref: TyId,
+}
+
+pub struct Sema {
+    pub tcx: Tcx,
+    pub sy: Interner,
+    pub opts: Options,
+    /// Source bytes per file.
+    pub srcs: Vec<Vec<u8>>,
+    pub diags: Vec<Diag>,
+    pub scopes: Vec<Scope>,
+    pub mods: Vec<ModInfo>,
+    /// Parallel to `tcx.fns`.
+    pub fninfo: Vec<FnInfo>,
+    /// Parallel to `tcx.adts`.
+    pub adtinfo: Vec<AdtInfo>,
+    pub consts: Vec<ConstInfo>,
+    pub methods: Vec<Method>,
+    /// Functions whose bodies pass 2 has still to check, in order.
+    pub queue: Vec<FnId>,
+    pub prelude: ScopeId,
+    pub p: Prims,
+    pub rt: rt::Rt,
+    /// String literal data by the interned symbol of its bytes.
+    strs: Vec<u32>,
+    /// Symbols taken, by the interned symbol of the name.
+    syms_used: Vec<bool>,
+    /// Generated Debug functions, by type.
+    pub debug_fns: Vec<(TyId, FnId)>,
+    pub str_eq: Option<FnId>,
+    /// The synthetic `rs_formatter` struct (rsrt.h): `{out, spec}`.
+    pub formatter: Option<AdtId>,
+    /// The synthetic `rs_spec` struct, for specs filled in at run time.
+    pub spec_adt: Option<AdtId>,
+    /// Primitive associated consts made so far (`i32::MAX`).
+    prim_consts: Vec<(TyId, Sym, ConstId)>,
+    /// Errors so far: bodies with errors build no IR.
+    pub errors: u32,
+    /// The IR, one body per local function, in no particular order.
+    pub bodies: Vec<Body>,
+    /// Synthesized functions whose bodies are still to be built.
+    pub synth: Vec<FnId>,
+}
+
+/// String building without core::fmt.
+pub fn cat(parts: &[&str]) -> String {
+    let mut s = String::new();
+    for p in parts {
+        s.push_str(p);
+    }
+    s
+}
+
+pub fn num(v: u64) -> String {
+    let mut b = [0u8; 20];
+    let mut i = b.len();
+    let mut v = v;
+    loop {
+        i -= 1;
+        b[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    String::from(core::str::from_utf8(&b[i..]).unwrap_or("0"))
+}
+
+impl Sema {
+    pub fn new(opts: Options, sy: Interner) -> Sema {
+        let mut s = Sema {
+            tcx: Tcx::new(),
+            sy,
+            opts,
+            srcs: Vec::new(),
+            diags: Vec::new(),
+            scopes: Vec::new(),
+            mods: Vec::new(),
+            fninfo: Vec::new(),
+            adtinfo: Vec::new(),
+            consts: Vec::new(),
+            methods: Vec::new(),
+            queue: Vec::new(),
+            prelude: ScopeId(0),
+            p: Prims {
+                bool_: TyId(0), char_: TyId(0), str_: TyId(0), unit: TyId(0), never: TyId(0), i8_: TyId(0),
+                i16_: TyId(0), i32_: TyId(0), i64_: TyId(0), isize_: TyId(0), u8_: TyId(0), u16_: TyId(0),
+                u32_: TyId(0), u64_: TyId(0), usize_: TyId(0), f32_: TyId(0), f64_: TyId(0), str_ref: TyId(0),
+                ptr_c: TyId(0), ptr_m: TyId(0), bytes_ref: TyId(0),
+            },
+            rt: rt::Rt::default(),
+            strs: Vec::new(),
+            syms_used: Vec::new(),
+            debug_fns: Vec::new(),
+            str_eq: None,
+            formatter: None,
+            spec_adt: None,
+            prim_consts: Vec::new(),
+            errors: 0,
+            bodies: Vec::new(),
+            synth: Vec::new(),
+        };
+        s.init_prims();
+        s
+    }
+
+    fn init_prims(&mut self) {
+        let t = &mut self.tcx;
+        let z = TyId(0);
+        let mut p = Prims {
+            bool_: z, char_: z, str_: z, unit: z, never: z, i8_: z, i16_: z, i32_: z, i64_: z, isize_: z,
+            u8_: z, u16_: z, u32_: z, u64_: z, usize_: z, f32_: z, f64_: z, str_ref: z, ptr_c: z, ptr_m: z, bytes_ref: z,
+        };
+        p.bool_ = t.intern(TyKind::Bool);
+        p.char_ = t.intern(TyKind::Char);
+        p.str_ = t.intern(TyKind::Str);
+        p.unit = t.unit();
+        p.never = t.intern(TyKind::Never);
+        p.i8_ = t.intern(TyKind::Int(IntTy::I8));
+        p.i16_ = t.intern(TyKind::Int(IntTy::I16));
+        p.i32_ = t.intern(TyKind::Int(IntTy::I32));
+        p.i64_ = t.intern(TyKind::Int(IntTy::I64));
+        p.isize_ = t.intern(TyKind::Int(IntTy::Isize));
+        p.u8_ = t.intern(TyKind::Int(IntTy::U8));
+        p.u16_ = t.intern(TyKind::Int(IntTy::U16));
+        p.u32_ = t.intern(TyKind::Int(IntTy::U32));
+        p.u64_ = t.intern(TyKind::Int(IntTy::U64));
+        p.usize_ = t.intern(TyKind::Int(IntTy::Usize));
+        p.f32_ = t.intern(TyKind::Float(FloatTy::F32));
+        p.f64_ = t.intern(TyKind::Float(FloatTy::F64));
+        p.str_ref = t.intern(TyKind::Ref(Mutbl::Not, p.str_));
+        p.ptr_c = t.intern(TyKind::RawPtr(Mutbl::Not, p.u8_));
+        p.ptr_m = t.intern(TyKind::RawPtr(Mutbl::Mut, p.u8_));
+        let sl = t.intern(TyKind::Slice(p.u8_));
+        p.bytes_ref = t.intern(TyKind::Ref(Mutbl::Not, sl));
+        self.p = p;
+    }
+
+    // ------------------------------------------------------------ diagnostics
+
+    pub fn error(&mut self, file: FileId, sp: Sp, code: Option<&'static str>, msg: String) {
+        self.errors += 1;
+        self.diags.push(Diag { level: Level::Error, code, msg, span: sp.with_file(file) });
+    }
+
+    pub fn unsupported(&mut self, file: FileId, sp: Sp, what: &str) {
+        self.error(file, sp, None, cat(&[what, " is not supported in rsc"]));
+    }
+
+    pub fn name(&self, s: Sym) -> &str {
+        self.sy.str(s)
+    }
+
+    // ------------------------------------------------------------ scopes
+
+    pub fn new_scope(&mut self, parent: Option<ScopeId>, module: ModId) -> ScopeId {
+        self.scopes.push(Scope { parent, module, names: Vec::new() });
+        ScopeId(self.scopes.len() as u32 - 1)
+    }
+
+    /// Defines `name` in `scope`; E0428 if the namespace has it already.
+    pub fn define(&mut self, scope: ScopeId, name: Sym, ns: Ns, def: Def, file: FileId, sp: Sp) {
+        let sc = &self.scopes[scope.0 as usize];
+        if sc.names.iter().any(|&(n, s, _)| n == name && s == ns) {
+            let m = cat(&["the name `", self.sy.str(name), "` is defined multiple times"]);
+            self.error(file, sp, Some("E0428"), m);
+            return;
+        }
+        self.scopes[scope.0 as usize].names.push((name, ns, def));
+    }
+
+    pub fn lookup_in(&self, scope: ScopeId, name: Sym, ns: Ns) -> Option<Def> {
+        let sc = &self.scopes[scope.0 as usize];
+        sc.names.iter().rev().find(|&&(n, s, _)| n == name && s == ns).map(|&(_, _, d)| d)
+    }
+
+    /// Looks `name` up through the scope chain, then the prelude.
+    pub fn lookup(&self, scope: ScopeId, name: Sym, ns: Ns) -> Option<Def> {
+        let mut s = Some(scope);
+        while let Some(id) = s {
+            if let Some(d) = self.lookup_in(id, name, ns) {
+                return Some(d);
+            }
+            s = self.scopes[id.0 as usize].parent;
+        }
+        self.lookup_in(self.prelude, name, ns)
+    }
+
+    pub fn module_of(&self, scope: ScopeId) -> ModId {
+        self.scopes[scope.0 as usize].module
+    }
+
+    // ------------------------------------------------------------ tables
+
+    pub fn ty(&mut self, k: TyKind) -> TyId {
+        self.tcx.intern(k)
+    }
+
+    pub fn kind(&self, t: TyId) -> &TyKind {
+        self.tcx.kind(t)
+    }
+
+    pub fn int_of(&self, it: IntTy) -> TyId {
+        match it {
+            IntTy::I8 => self.p.i8_,
+            IntTy::I16 => self.p.i16_,
+            IntTy::I32 => self.p.i32_,
+            IntTy::I64 => self.p.i64_,
+            IntTy::Isize => self.p.isize_,
+            IntTy::U8 => self.p.u8_,
+            IntTy::U16 => self.p.u16_,
+            IntTy::U32 => self.p.u32_,
+            IntTy::U64 => self.p.u64_,
+            IntTy::Usize => self.p.usize_,
+        }
+    }
+
+    /// A string literal's data, shared between identical literals.
+    pub fn str_data(&mut self, bytes: &[u8]) -> DataId {
+        let s = self.sy.intern(bytes).index();
+        if s >= self.strs.len() {
+            self.strs.resize(s + 1, u32::MAX);
+        }
+        if self.strs[s] != u32::MAX {
+            return DataId(self.strs[s]);
+        }
+        let d = self.tcx.add_data(DataDef::Bytes(bytes.to_vec()));
+        self.strs[s] = d.0;
+        d
+    }
+
+    /// `base`, or `base.N` if `base` is taken.
+    pub fn unique_symbol(&mut self, base: &str) -> String {
+        let mut name = String::from(base);
+        let mut n = 2u64;
+        loop {
+            let s = self.sy.intern(name.as_bytes()).index();
+            if s >= self.syms_used.len() {
+                self.syms_used.resize(s + 1, false);
+            }
+            if !self.syms_used[s] {
+                self.syms_used[s] = true;
+                return name;
+            }
+            name = cat(&[base, ".", &num(n)]);
+            n += 1;
+        }
+    }
+
+    /// The built-in const `T::NAME` for a primitive type (`i32::MAX`).
+    pub fn prim_const(&mut self, t: TyId, name: Sym) -> Option<ConstId> {
+        if let Some(&(_, _, c)) = self.prim_consts.iter().find(|&&(a, b, _)| a == t && b == name) {
+            return Some(c);
+        }
+        let n = self.sy.str(name);
+        let (ty, v) = match *self.tcx.kind(t) {
+            TyKind::Int(it) => {
+                let bits = it.size() * 8;
+                let (min, max): (i128, i128) = if it.signed() {
+                    (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+                } else {
+                    (0, (1i128 << bits) - 1)
+                };
+                match n {
+                    "MAX" => (t, CVal::Int(max)),
+                    "MIN" => (t, CVal::Int(min)),
+                    "BITS" => (self.p.u32_, CVal::Int(bits as i128)),
+                    _ => return None,
+                }
+            }
+            TyKind::Float(ft) => {
+                let v = match (ft, n) {
+                    (FloatTy::F32, "MAX") => f32::MAX as f64,
+                    (FloatTy::F32, "MIN") => f32::MIN as f64,
+                    (FloatTy::F32, "EPSILON") => f32::EPSILON as f64,
+                    (FloatTy::F32, "MIN_POSITIVE") => f32::MIN_POSITIVE as f64,
+                    (FloatTy::F64, "MAX") => f64::MAX,
+                    (FloatTy::F64, "MIN") => f64::MIN,
+                    (FloatTy::F64, "EPSILON") => f64::EPSILON,
+                    (FloatTy::F64, "MIN_POSITIVE") => f64::MIN_POSITIVE,
+                    (_, "INFINITY") => f64::INFINITY,
+                    (_, "NEG_INFINITY") => f64::NEG_INFINITY,
+                    (_, "NAN") => f64::NAN,
+                    _ => return None,
+                };
+                (t, CVal::Float(v))
+            }
+            TyKind::Char => match n {
+                "MAX" => (t, CVal::Char(0x10ffff)),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        self.consts.push(ConstInfo {
+            name,
+            ty,
+            body: None,
+            file: FileId(0),
+            scope: self.prelude,
+            self_ty: None,
+            val: CState::Done(v),
+            sp: Sp::default(),
+        });
+        let c = ConstId(self.consts.len() as u32 - 1);
+        self.prim_consts.push((t, name, c));
+        Some(c)
+    }
+
+    /// The name of a type as rustc prints it in diagnostics.
+    pub fn ty_str(&self, t: TyId) -> String {
+        let mut s = String::new();
+        self.ty_str_into(t, &mut s);
+        s
+    }
+
+    pub fn ty_str_into(&self, t: TyId, out: &mut String) {
+        if infer::is_var(t) {
+            out.push('_');
+            return;
+        }
+        match self.tcx.kind(t) {
+            TyKind::Bool => out.push_str("bool"),
+            TyKind::Char => out.push_str("char"),
+            TyKind::Int(i) => out.push_str(int_name(*i)),
+            TyKind::Float(FloatTy::F32) => out.push_str("f32"),
+            TyKind::Float(FloatTy::F64) => out.push_str("f64"),
+            TyKind::Str => out.push_str("str"),
+            TyKind::Never => out.push('!'),
+            TyKind::Tuple(ts) => {
+                out.push('(');
+                for (i, &x) in ts.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    self.ty_str_into(x, out);
+                }
+                if ts.len() == 1 {
+                    out.push(',');
+                }
+                out.push(')');
+            }
+            TyKind::Ref(m, x) => {
+                out.push_str(if *m == Mutbl::Mut { "&mut " } else { "&" });
+                self.ty_str_into(*x, out);
+            }
+            TyKind::RawPtr(m, x) => {
+                out.push_str(if *m == Mutbl::Mut { "*mut " } else { "*const " });
+                self.ty_str_into(*x, out);
+            }
+            TyKind::Array(x, n) => {
+                out.push('[');
+                self.ty_str_into(*x, out);
+                out.push_str("; ");
+                out.push_str(&num(*n as u64));
+                out.push(']');
+            }
+            TyKind::Slice(x) => {
+                out.push('[');
+                self.ty_str_into(*x, out);
+                out.push(']');
+            }
+            TyKind::Adt(a, args) => {
+                out.push_str(self.sy.str(self.tcx.adt(*a).name));
+                if !args.is_empty() {
+                    out.push('<');
+                    for (i, &x) in args.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        self.ty_str_into(x, out);
+                    }
+                    out.push('>');
+                }
+            }
+            TyKind::FnDef(f, _) => {
+                out.push_str("fn item {");
+                out.push_str(self.sy.str(self.tcx.func(*f).name));
+                out.push('}');
+            }
+            TyKind::FnPtr(ps, r) => {
+                out.push_str("fn(");
+                for (i, &x) in ps.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    self.ty_str_into(x, out);
+                }
+                out.push(')');
+                if *r != self.p.unit {
+                    out.push_str(" -> ");
+                    self.ty_str_into(*r, out);
+                }
+            }
+            TyKind::Param(n) => {
+                out.push_str(["T", "E", "U", "V"][(*n as usize).min(3)]);
+            }
+        }
+    }
+}
+
+pub fn int_name(i: IntTy) -> &'static str {
+    match i {
+        IntTy::I8 => "i8",
+        IntTy::I16 => "i16",
+        IntTy::I32 => "i32",
+        IntTy::I64 => "i64",
+        IntTy::Isize => "isize",
+        IntTy::U8 => "u8",
+        IntTy::U16 => "u16",
+        IntTy::U32 => "u32",
+        IntTy::U64 => "u64",
+        IntTy::Usize => "usize",
+    }
+}
+
+/// Analyzes one file: pass 1, then every body. `diags` gets every
+/// diagnostic (parse errors included), sorted. None if there were errors.
+pub fn analyze(name: &str, src: Vec<u8>, opts: Options, diags: &mut Vec<Diag>) -> Option<Crate> {
+    let mut s = Sema::new(opts, Interner::new());
+    let ok = s.run(name, src);
+    let mut d = core::mem::take(&mut s.diags);
+    crate::syntax::sort_diags(&mut d);
+    diags.extend(d);
+    if !ok {
+        return None;
+    }
+    let bodies = core::mem::take(&mut s.bodies);
+    Some(Crate { tcx: s.tcx, bodies, sy: s.sy })
+}
+
+impl Sema {
+    /// Both passes. False if anything failed.
+    pub fn run(&mut self, name: &str, src: Vec<u8>) -> bool {
+        use crate::syntax::ast::Ast;
+        let file = FileId(self.srcs.len() as u32);
+        let mut hdr = Ast::new();
+        let (pf, src) = crate::syntax::parse_items(src, file, self.opts.edition, &mut hdr, &mut self.sy, &mut self.diags);
+        self.tcx.files.push(crate::ty::SourceFile::new(String::from(name), &src));
+        self.srcs.push(src);
+        if crate::syntax::has_errors(&self.diags) {
+            return false;
+        }
+        self.collect_crate(&hdr, &pf);
+        drop(hdr);
+        if self.errors > 0 {
+            return false;
+        }
+        let mut body_ast = Ast::new();
+        let mut i = 0;
+        while i < self.queue.len() {
+            let f = self.queue[i];
+            i += 1;
+            body_ast.clear();
+            self.check_fn(f, &mut body_ast);
+        }
+        if self.errors == 0 {
+            crate::ir::build::finish_synthesized_fns(self);
+        }
+        self.errors == 0
+    }
+}
