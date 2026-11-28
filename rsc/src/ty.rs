@@ -26,7 +26,7 @@ use crate::syntax::intern::Sym;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TyId(pub u32);
 /// A struct or enum: an index into `Tcx::adts`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct AdtId(pub u32);
 /// A function with a body in this crate, or an extern one: `Tcx::fns`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -142,6 +142,35 @@ pub struct AdtDef {
     pub file: FileId,
 }
 
+/// The lifetime parameters of a struct or enum (`struct Parser<'a>`),
+/// in [`Tcx::adt_regions`]; an ADT without lifetime parameters has no
+/// entry. Types (`TyId`) are region-erased: `Parser<'a>` and `Parser<'b>`
+/// are one type, and borrowck gives each region slot of a local's type its
+/// own region variable.
+///
+/// **Region slots** of a type, in depth-first pre-order (the rule for
+/// [`SigRegions::refs`] too): a `&` or `&mut` is one slot, then the slots
+/// of its pointee; an ADT with lifetime parameters gives one slot per
+/// parameter, in declaration order, then the slots of its type arguments in
+/// order (an ADT without them: only its type arguments'); tuples, arrays
+/// and slices give their elements' in order; a raw pointer has no slot of
+/// its own but its pointee's slots count; fn pointer types give none.
+///
+/// All lifetime parameters are treated as covariant (no variance
+/// inference, plan 5.2): this may miss an error through a `&'a mut`
+/// field, never reject valid code.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdtRegions {
+    pub adt: AdtId,
+    /// Lifetime parameters: 1..=count.
+    pub count: u32,
+    /// For each variant, for each field: the lifetime of each region slot
+    /// of the field's type (1..=count, or 0 for `'static`).
+    pub fields: Vec<Vec<Vec<u32>>>,
+    /// Declared bounds `'a: 'b` on the ADT, as (a, b).
+    pub bounds: Vec<(u32, u32)>,
+}
+
 /// The lifetimes of a signature (plan 5.2 items 1 and 7), filled by
 /// semantic analysis, which resolves elision: each elided input lifetime is
 /// a fresh parameter, and an elided output takes `&self`'s lifetime or the
@@ -150,10 +179,10 @@ pub struct AdtDef {
 pub struct SigRegions {
     /// Lifetime parameters, named and elided: 1..=count.
     pub count: u32,
-    /// For each reference (`&` or `&mut`) in the params, then in the
-    /// return type, in depth-first pre-order: its lifetime, 0 for
-    /// `'static`. A raw pointer has no slot of its own, but references
-    /// inside its pointee count; references inside fn pointer types don't.
+    /// For each region slot in the params, then in the return type, in
+    /// depth-first pre-order (see [`AdtRegions`] for the slot rule): its
+    /// lifetime, 0 for `'static`. A method of `impl<'a> S<'a>` numbers the
+    /// impl's lifetimes first (1..=k), then its own.
     pub refs: Vec<u32>,
     /// Declared bounds `'a: 'b` (generics and where clauses), as (a, b).
     pub bounds: Vec<(u32, u32)>,
@@ -256,6 +285,9 @@ pub struct Tcx {
     pub data: Vec<DataDef>,
     pub files: Vec<SourceFile>,
     pub lang: Lang,
+    /// The ADTs with lifetime parameters, in `AdtId` order (look up with
+    /// [`Tcx::adt_regions`]).
+    pub adt_regions: Vec<AdtRegions>,
     /// `intern`'s hash table: open addressing, 0 = empty, else index + 1.
     /// Private to `intern`.
     #[doc(hidden)]
@@ -327,6 +359,10 @@ impl Tcx {
     }
     pub fn adt(&self, a: AdtId) -> &AdtDef {
         &self.adts[a.0 as usize]
+    }
+    /// The lifetime parameters of `a`, if it has any.
+    pub fn adt_regions(&self, a: AdtId) -> Option<&AdtRegions> {
+        self.adt_regions.binary_search_by_key(&a.0, |r| r.adt.0).ok().map(|i| &self.adt_regions[i])
     }
     pub fn func(&self, f: FnId) -> &FnDef {
         &self.fns[f.0 as usize]
