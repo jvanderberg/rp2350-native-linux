@@ -520,7 +520,12 @@ pub fn solve(cx: &Cx, c: &Constraints, cfg: &Config, rep: &mut Report) -> Option
                 m.insert(i, points + ru);
             } else if owner[ru] != NOTHING {
                 reach.insert(lrow[owner[ru] as usize] as usize, i);
-            } else if loan_of[ru] != NOTHING {
+            } else if loan_of[ru] != NOTHING && loan_of[ru] != i as u32 {
+                // A loan reached through a reborrow: the region holds its
+                // point. Not the loan's own point, though: there the
+                // region is created afresh, and reaching that point again
+                // (around a loop) the old loan is in scope only if a local
+                // still live there holds it, which its liveness adds.
                 m.insert(i, c.loans[loan_of[ru] as usize].point as usize);
             }
         });
