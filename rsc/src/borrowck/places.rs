@@ -44,6 +44,78 @@ pub fn lifetimes(tcx: &Tcx, a: crate::ty::AdtId) -> u32 {
     tcx.adt_regions(a).map_or(0, |r| r.count)
 }
 
+/// A generic signature's lifetimes for one call: `gtys` are the callee's
+/// declared parameter and return types (with `Param`s), `ctys` the
+/// caller's argument and destination types (the same types with the
+/// parameters substituted, as type checking made them). A slot of the
+/// declared types takes its lifetime from `refs`; at `Param(n)`, the
+/// caller type's slots get fresh lifetimes (numbered after `count`), the
+/// same ones at every occurrence of `Param(n)`, as rustc instantiates `T`
+/// with a type of fresh region variables. Returns the lifetime count and
+/// the slots' lifetimes, or None when the types don't line up (a
+/// coercion, say: the call is then left unrelated, which can only miss
+/// errors).
+pub fn subst_sig(tcx: &Tcx, count: u32, refs: &[u32], gtys: &[TyId], ctys: &[TyId]) -> Option<(u32, Vec<u32>)> {
+    struct W<'a> {
+        tcx: &'a Tcx,
+        refs: &'a [u32],
+        k: usize,
+        fresh: Vec<Option<(u32, u32)>>,
+        next: u32,
+        out: Vec<u32>,
+    }
+    impl W<'_> {
+        fn sig(&mut self) -> Option<()> {
+            let r = *self.refs.get(self.k)?;
+            self.k += 1;
+            self.out.push(r);
+            Some(())
+        }
+        fn walk(&mut self, g: TyId, c: TyId) -> Option<()> {
+            let tcx = self.tcx;
+            match (tcx.kind(g), tcx.kind(c)) {
+                (TyKind::Param(n), _) => {
+                    let (n, len) = (*n as usize, nregions(tcx, c));
+                    if self.fresh.len() <= n {
+                        self.fresh.resize(n + 1, None);
+                    }
+                    let next = &mut self.next;
+                    let (s, l) = *self.fresh[n].get_or_insert_with(|| {
+                        *next += len;
+                        (*next - len, len)
+                    });
+                    (l == len).then(|| self.out.extend(s..s + l))
+                }
+                (TyKind::Ref(_, gx), TyKind::Ref(_, cx)) => {
+                    self.sig()?;
+                    self.walk(*gx, *cx)
+                }
+                (TyKind::RawPtr(_, gx), TyKind::RawPtr(_, cx))
+                | (TyKind::Array(gx, _), TyKind::Array(cx, _))
+                | (TyKind::Slice(gx), TyKind::Slice(cx)) => self.walk(*gx, *cx),
+                (TyKind::Tuple(gs), TyKind::Tuple(cs)) if gs.len() == cs.len() => {
+                    gs.iter().zip(cs).try_for_each(|(&g, &c)| self.walk(g, c))
+                }
+                (TyKind::Adt(a, gs), TyKind::Adt(b, cs)) if a == b && gs.len() == cs.len() => {
+                    for _ in 0..lifetimes(tcx, *a) {
+                        self.sig()?;
+                    }
+                    gs.iter().zip(cs).try_for_each(|(&g, &c)| self.walk(g, c))
+                }
+                _ => (nregions(tcx, g) == 0 && nregions(tcx, c) == 0).then_some(()),
+            }
+        }
+    }
+    if gtys.len() != ctys.len() {
+        return None;
+    }
+    let mut w = W { tcx, refs, k: 0, fresh: Vec::new(), next: count + 1, out: Vec::new() };
+    for (&g, &c) in gtys.iter().zip(ctys) {
+        w.walk(g, c)?;
+    }
+    (w.k == refs.len()).then(|| (w.next - 1, w.out))
+}
+
 pub fn has_param(tcx: &Tcx, t: TyId) -> bool {
     match tcx.kind(t) {
         TyKind::Param(_) => true,
