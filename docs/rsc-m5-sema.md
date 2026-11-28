@@ -128,9 +128,9 @@ if concrete, back to sema if generic.
 **Drop glue** is IR sema synthesizes, as `rs.eq.N` is: `rs.drop.N` per
 concrete type, calling a user `impl Drop`'s `drop` first, then dropping the
 fields. Codegen lowers `TermKind::Drop` on a type to a call of its glue,
-found through `Tcx::drop_glue(t) -> Option<FnId>`.
+found through `Tcx::drop_glue`.
 - Each glue fn is `fn(&mut T)` returning `()`.
-- `Tcx::drop_glues` has an entry for **every** concrete type that needs a drop,
+- `Tcx::drop_glue` has an entry for **every** concrete type that needs a drop,
   so a lookup miss means no drop needed.
 - Instantiation removes the Drops of types that need none, so codegen never
   sees a Drop it can't call.
@@ -242,8 +242,7 @@ pub drop_fn: Option<FnId>,  // `impl Drop`'s `drop` (generic over the ADT's para
 // Tcx
 pub fn is_copy_in(&self, t: TyId, copy_params: u64) -> bool  // is_copy with Param(n) Copy iff bit n
 pub fn needs_drop(&self, t: TyId) -> Option<bool>  // None: depends on a Param
-pub drop_glues: Vec<(TyId, FnId)>,  // concrete type -> its rs.drop.N, sorted
-pub fn drop_glue(&self, t: TyId) -> Option<FnId>  // the lookup: None, no drop needed
+pub drop_glue: Vec<(TyId, FnId)>,  // concrete type -> its rs.drop.N (sorted, with a lookup fn)
 ```
 
 **`ir/mod.rs`:**

@@ -314,10 +314,10 @@ pub struct Tcx {
     /// Drop glue: for **every** concrete type that needs a drop, its
     /// `rs.drop.N`, a synthesized `fn(&mut T)` that runs the type's `impl
     /// Drop` (if any), then drops its fields (or variant fields, or
-    /// elements). Sorted by type; look up with [`Tcx::drop_glue`]. A
+    /// elements). Sorted by type; look up with [`Tcx::drop_glue_of`]. A
     /// miss means the type needs no drop. Filled by semantic analysis
     /// before any body with a `Drop` of the type reaches the sink.
-    pub drop_glues: Vec<(TyId, FnId)>,
+    pub drop_glue: Vec<(TyId, FnId)>,
     /// `intern`'s hash table: open addressing, 0 = empty, else index + 1.
     /// Private to `intern`.
     #[doc(hidden)]
@@ -510,8 +510,8 @@ impl Tcx {
         }
     }
     /// The drop glue of concrete type `t` (None: it needs no drop).
-    pub fn drop_glue(&self, t: TyId) -> Option<FnId> {
-        self.drop_glues.binary_search_by_key(&t, |x| x.0).ok().map(|i| self.drop_glues[i].1)
+    pub fn drop_glue_of(&self, t: TyId) -> Option<FnId> {
+        self.drop_glue.binary_search_by_key(&t, |x| x.0).ok().map(|i| self.drop_glue[i].1)
     }
     /// `is_copy` inside a generic item, where `Param(n)` is Copy iff bit
     /// n of `copy_params` is set (`FnDef::copy_params`).

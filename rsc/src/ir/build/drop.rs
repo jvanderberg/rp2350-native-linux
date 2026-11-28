@@ -5,7 +5,7 @@
 //! that needs a drop: it calls the type's `impl Drop` (an instance, for a
 //! generic ADT), then each field (variant field, element) that needs a
 //! drop, by direct calls to their glue, in declaration order. A type's
-//! glue is registered in `Tcx::drop_glues` with every part's, before any
+//! glue is registered in `Tcx::drop_glue` with every part's, before any
 //! body that drops one reaches the sink, so the Drops that borrowck's
 //! elaboration makes on parts always find theirs.
 
@@ -21,15 +21,15 @@ pub fn drop_glue(s: &mut Sema, ty: TyId) -> Option<FnId> {
     if s.tcx.needs_drop(ty) != Some(true) {
         return None;
     }
-    if let Some(f) = s.tcx.drop_glue(ty) {
+    if let Some(f) = s.tcx.drop_glue_of(ty) {
         return Some(f);
     }
     let p = s.p;
     let rt = s.tcx.intern(TyKind::Ref(Mutbl::Mut, ty));
     let name = cat(&["rs.drop.", &crate::sema::num(ty.0 as u64)]);
     let f = new_synth(s, &name, alloc::vec![rt], p.unit, FnSrc::DropGlue(ty));
-    let i = s.tcx.drop_glues.partition_point(|x| x.0 < ty);
-    s.tcx.drop_glues.insert(i, (ty, f));
+    let i = s.tcx.drop_glue.partition_point(|x| x.0 < ty);
+    s.tcx.drop_glue.insert(i, (ty, f));
     for part in parts(s, ty) {
         drop_glue(s, part);
     }
@@ -186,7 +186,7 @@ pub fn drops_to_calls(tcx: &mut crate::ty::Tcx, body: &mut Body) {
         let TermKind::Drop { place, target } = &body.blocks[bi].term.kind else { continue };
         let (place, target) = (place.clone(), *target);
         let t = crate::sema::mono::place_ty(tcx, body, &place);
-        let Some(g) = tcx.drop_glue(t) else {
+        let Some(g) = tcx.drop_glue_of(t) else {
             body.blocks[bi].term.kind = TermKind::Goto(target);
             continue;
         };
