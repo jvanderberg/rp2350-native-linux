@@ -1,0 +1,370 @@
+//! Loans in scope and access checks (plan 5.2 items 5, 6, 8).
+//!
+//! A forward analysis over 2 × loans bits: bit `i` is "loan i is in
+//! scope", bit `n + i` is "two-phase loan i is reserved but not yet
+//! activated". A loan comes into scope at its borrow and leaves it at the
+//! first point outside its region, when its place is overwritten, or at
+//! the `StorageDead` of its local. At each access, every in-scope loan
+//! whose place overlaps is checked (rustc's `check_access_for_conflict`).
+
+use alloc::vec::Vec;
+
+use super::bitset::BitSet;
+use super::dataflow::{self, Analysis, Sink};
+use super::places::{conflicts, overwrites, Depth};
+use super::regions::{self, Loan, Scopes};
+use super::{Config, Cx, Report};
+use crate::ir::{Body, BorrowKind, Callee, Local, LocalKind, Operand, Place, Proj, Rvalue, StmtKind, TermKind};
+use crate::syntax::ast::Sp;
+
+struct Loans<'a, 'c> {
+    cx: &'a Cx<'c>,
+    loans: &'a [Loan],
+    scopes: &'a Scopes,
+    /// Two-phase activations: (point, loan), sorted by point.
+    acts: &'a [(u32, u32)],
+}
+
+impl Loans<'_, '_> {
+    fn n(&self) -> usize {
+        self.loans.len()
+    }
+    /// The loan issued at point `p`, if any (loans are in point order).
+    fn issued_at(&self, p: u32) -> Option<usize> {
+        self.loans.binary_search_by_key(&p, |l| l.point).ok()
+    }
+    fn acts_at(&self, p: u32) -> &[(u32, u32)] {
+        let lo = self.acts.partition_point(|a| a.0 < p);
+        let hi = self.acts.partition_point(|a| a.0 <= p);
+        &self.acts[lo..hi]
+    }
+    fn kill_overwritten<S: Sink>(&self, p: &Place, s: &mut S) {
+        let n = self.n();
+        for (i, l) in self.loans.iter().enumerate() {
+            if overwrites(&l.place, p) {
+                s.kill(i);
+                s.kill(n + i);
+            }
+        }
+    }
+}
+
+impl Analysis for Loans<'_, '_> {
+    const BACKWARD: bool = false;
+    fn domain(&self) -> usize {
+        2 * self.n()
+    }
+    fn before<S: Sink>(&self, _body: &Body, bb: usize, idx: usize, s: &mut S) {
+        let p = self.cx.cfg.point(bb, idx) as u32;
+        let n = self.n();
+        let ex = &self.scopes.exits;
+        let lo = ex.partition_point(|e| e.0 < p);
+        for &(q, i) in &ex[lo..] {
+            if q != p {
+                break;
+            }
+            s.kill(i as usize);
+            s.kill(n + i as usize);
+        }
+    }
+    fn effect<S: Sink>(&self, body: &Body, bb: usize, idx: usize, s: &mut S) {
+        let p = self.cx.cfg.point(bb, idx) as u32;
+        let n = self.n();
+        for &(_, i) in self.acts_at(p) {
+            s.kill(n + i as usize);
+        }
+        let b = &body.blocks[bb];
+        if idx < b.stmts.len() {
+            match &b.stmts[idx].kind {
+                StmtKind::Assign(place, rv) => {
+                    self.kill_overwritten(place, s);
+                    if let Rvalue::Ref(k, _) | Rvalue::Subslice(k, _, _, _) = rv {
+                        if let Some(i) = self.issued_at(p) {
+                            s.gen(i);
+                            if *k == BorrowKind::TwoPhaseMut {
+                                s.gen(n + i);
+                            }
+                        }
+                    }
+                }
+                StmtKind::StorageDead(l) => self.kill_overwritten(&Place::local(*l), s),
+                _ => {}
+            }
+        } else if let TermKind::Call { dest, .. } = &b.term.kind {
+            self.kill_overwritten(dest, s);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    ReadCopy,
+    ReadBorrow,
+    /// A two-phase `&mut` before its activation reads like a shared borrow.
+    Reservation,
+    MutBorrow,
+    Activation,
+    Mutate,
+    Move,
+    /// StorageDead, Drop, and leaving the function.
+    Dead,
+}
+
+struct Checker<'a, 'c> {
+    la: &'a Loans<'a, 'c>,
+    rep: &'a mut Report,
+}
+
+impl Checker<'_, '_> {
+    fn access(&mut self, s: &BitSet, place: &Place, depth: Depth, acc: Access, sp: Sp, skip: Option<usize>) {
+        let n = self.la.n();
+        for i in s.iter() {
+            if i >= n {
+                break;
+            }
+            let l = &self.la.loans[i];
+            if l.ignored || skip == Some(i) || !conflicts(&l.place, place, depth) {
+                continue;
+            }
+            let reserved = s.contains(n + i);
+            let lmut = l.kind != BorrowKind::Shared;
+            let code = match acc {
+                Access::ReadCopy if lmut && !reserved => "E0503",
+                Access::ReadBorrow if lmut && !reserved => "E0502",
+                Access::ReadCopy | Access::ReadBorrow => continue,
+                Access::Reservation if lmut => "E0499",
+                Access::Reservation => continue,
+                Access::MutBorrow | Access::Activation => {
+                    if lmut {
+                        "E0499"
+                    } else {
+                        "E0502"
+                    }
+                }
+                Access::Mutate => "E0506",
+                Access::Move => "E0505",
+                Access::Dead => {
+                    self.dead(i);
+                    return;
+                }
+            };
+            self.rep.err(sp, code, msg(code));
+            return;
+        }
+    }
+
+    /// A borrowed local dies (plan 5.2 item 8): E0515 when the loan flows
+    /// into the return value, else E0716 for a temporary, E0597 for a
+    /// variable. Reported at the borrow, as rustc does.
+    fn dead(&mut self, i: usize) {
+        let cx = self.la.cx;
+        let l = &self.la.loans[i];
+        let (bb, idx) = cx.cfg.locate(l.point as usize);
+        let sp = cx.span(bb, idx);
+        let code = if self.la.scopes.to_ret.contains(i) {
+            "E0515"
+        } else if cx.body.local(l.place.local).kind == LocalKind::Temp {
+            "E0716"
+        } else {
+            "E0597"
+        };
+        self.rep.err(sp, code, msg(code));
+    }
+
+    fn place_reads(&mut self, s: &BitSet, p: &Place, sp: Sp) {
+        for e in &p.proj {
+            if let Proj::Index(i) = e {
+                self.access(s, &Place::local(*i), Depth::Deep, Access::ReadCopy, sp, None);
+            }
+        }
+    }
+
+    fn operand(&mut self, s: &BitSet, o: &Operand, sp: Sp) {
+        match o {
+            Operand::Copy(p) => {
+                self.place_reads(s, p, sp);
+                self.access(s, p, Depth::Deep, Access::ReadCopy, sp, None);
+            }
+            Operand::Move(p) => {
+                self.place_reads(s, p, sp);
+                let acc = if super::moves::moves(self.la.cx, p) { Access::Move } else { Access::ReadCopy };
+                self.access(s, p, Depth::Deep, acc, sp, None);
+            }
+            Operand::Const(_) => {}
+        }
+    }
+
+    fn point(&mut self, s: &BitSet, bb: usize, idx: usize) {
+        let cx = self.la.cx;
+        let p = cx.cfg.point(bb, idx) as u32;
+        let sp = cx.span(bb, idx);
+        // Activations first, as rustc's check_activations.
+        for &(_, i) in self.la.acts_at(p) {
+            let i = i as usize;
+            if s.contains(self.la.n() + i) && s.contains(i) {
+                let place = &self.la.loans[i].place;
+                self.access(s, place, Depth::Deep, Access::Activation, sp, Some(i));
+            }
+        }
+        let b = &cx.body.blocks[bb];
+        if idx < b.stmts.len() {
+            match &b.stmts[idx].kind {
+                StmtKind::Assign(dest, rv) => {
+                    match rv {
+                        Rvalue::Ref(k, q) | Rvalue::Subslice(k, q, _, _) => {
+                            self.place_reads(s, q, sp);
+                            let acc = match k {
+                                BorrowKind::Shared => Access::ReadBorrow,
+                                BorrowKind::Mut => Access::MutBorrow,
+                                BorrowKind::TwoPhaseMut => Access::Reservation,
+                            };
+                            self.access(s, q, Depth::Deep, acc, sp, None);
+                        }
+                        Rvalue::Len(q) => self.access(s, q, Depth::ShallowLen, Access::ReadCopy, sp, None),
+                        Rvalue::Discriminant(q) => self.access(s, q, Depth::Shallow, Access::ReadCopy, sp, None),
+                        _ => {}
+                    }
+                    super::moves::rv_operands(rv, |o| self.operand(s, o, sp));
+                    self.place_reads(s, dest, sp);
+                    self.access(s, dest, Depth::Shallow, Access::Mutate, sp, None);
+                }
+                StmtKind::SetDiscriminant(q, _) => self.access(s, q, Depth::Shallow, Access::Mutate, sp, None),
+                StmtKind::StorageDead(l) => self.access(s, &Place::local(*l), Depth::Shallow, Access::Dead, sp, None),
+                _ => {}
+            }
+            return;
+        }
+        match &b.term.kind {
+            TermKind::SwitchInt { discr, .. } => self.operand(s, discr, sp),
+            TermKind::Assert { cond, .. } => self.operand(s, cond, sp),
+            TermKind::Call { func, args, dest, .. } => {
+                if let Callee::Ptr(o) = func {
+                    self.operand(s, o, sp);
+                }
+                for o in args {
+                    self.operand(s, o, sp);
+                }
+                self.place_reads(s, dest, sp);
+                self.access(s, dest, Depth::Shallow, Access::Mutate, sp, None);
+            }
+            TermKind::Drop { place, target } => {
+                // A drop just before an assignment to the same place is the
+                // first half of `place = value` (rustc's replace drop).
+                let first = cx.body.blocks[target.0 as usize].stmts.first();
+                let replace = matches!(first.map(|s| &s.kind), Some(StmtKind::Assign(p, _)) if p == place);
+                let acc = if replace { Access::Mutate } else { Access::Dead };
+                self.access(s, place, Depth::Drop, acc, sp, None);
+            }
+            TermKind::Return => {
+                // Leaving the function ends every local's storage.
+                let n = self.la.n();
+                for i in s.iter() {
+                    if i >= n {
+                        break;
+                    }
+                    let l = &self.la.loans[i];
+                    if !l.ignored && !l.place.proj.contains(&Proj::Deref) {
+                        self.dead(i);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn msg(code: &str) -> &'static str {
+    match code {
+        "E0499" => "cannot borrow as mutable more than once at a time",
+        "E0502" => "cannot borrow because it is also borrowed",
+        "E0503" => "cannot use because it was mutably borrowed",
+        "E0505" => "cannot move out because it is borrowed",
+        "E0506" => "cannot assign because it is borrowed",
+        "E0515" => "cannot return a reference to data owned by the current function",
+        "E0716" => "temporary value dropped while borrowed",
+        _ => "borrowed value does not live long enough",
+    }
+}
+
+/// Uses of a local at a point (activations of a two-phase borrow).
+struct Uses<'a> {
+    of: &'a [Option<u32>],
+    found: &'a mut Vec<u32>,
+}
+
+impl Sink for Uses<'_> {
+    fn gen(&mut self, i: usize) {
+        if let Some(Some(l)) = self.of.get(i) {
+            self.found.push(*l);
+        }
+    }
+    fn kill(&mut self, _: usize) {}
+}
+
+fn activations(cx: &Cx, loans: &[Loan]) -> Vec<(u32, u32)> {
+    let body = cx.body;
+    let mut of: Vec<Option<u32>> = Vec::new();
+    for (i, l) in loans.iter().enumerate() {
+        if l.kind == BorrowKind::TwoPhaseMut {
+            if let Some(Local(t)) = l.dest {
+                if of.len() <= t as usize {
+                    of.resize(t as usize + 1, None);
+                }
+                of[t as usize] = Some(i as u32);
+            }
+        }
+    }
+    let mut acts = Vec::new();
+    if of.is_empty() {
+        return acts;
+    }
+    let lv = super::liveness::Liveness { n: body.locals.len() };
+    let mut found = Vec::new();
+    for (bb, b) in body.blocks.iter().enumerate() {
+        for idx in 0..=b.stmts.len() {
+            found.clear();
+            lv.effect(body, bb, idx, &mut Uses { of: &of, found: &mut found });
+            let p = cx.cfg.point(bb, idx) as u32;
+            for &i in &found {
+                if loans[i as usize].point != p {
+                    acts.push((p, i));
+                }
+            }
+        }
+    }
+    acts
+}
+
+pub fn check(mut cx: Cx, rep: &mut Report, cfg: &Config) {
+    let c = regions::constraints(&mut cx, rep);
+    rep.stats.loans = c.loans.len() as u32;
+    rep.stats.constraints = c.cons.len() as u32;
+    rep.stats.regions = cx.nregions;
+    rep.stats.universal = cx.univ;
+    rep.stats.hold(c.cons.len() * 8 + c.loans.len() * core::mem::size_of::<Loan>());
+    let Some(vals) = regions::solve(&cx, &c, cfg, rep) else {
+        return;
+    };
+    regions::check_universal(&cx, &vals, rep);
+    if c.loans.is_empty() {
+        return;
+    }
+    let n = c.loans.len();
+    let scopes = regions::scopes(&cx, &vals, n);
+    drop(vals);
+    rep.stats.hold(scopes.exits.len() * 8 + scopes.to_ret.bytes());
+    let flow = dataflow::flow_bytes(cx.body.blocks.len(), 2 * n);
+    if flow > cfg.max_flow_bytes {
+        rep.warn(cx.body.span, "function too large for borrow checking; accepted unchecked");
+        return;
+    }
+    rep.stats.note_bytes(flow);
+    let acts = activations(&cx, &c.loans);
+    let la = Loans { cx: &cx, loans: &c.loans, scopes: &scopes, acts: &acts };
+    let res = dataflow::iterate(&la, cx.body, &cx.cfg);
+    let mut state = BitSet::new(2 * n);
+    let mut ck = Checker { la: &la, rep };
+    for bb in 0..cx.body.blocks.len() {
+        dataflow::visit_forward(&la, cx.body, &res, bb, &mut state, |idx, s| ck.point(s, bb, idx));
+    }
+}

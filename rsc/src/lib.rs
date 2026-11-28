@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+pub mod borrowck;
 pub mod codegen;
 pub mod diag;
 pub mod ir;

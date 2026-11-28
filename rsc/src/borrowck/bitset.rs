@@ -1,0 +1,169 @@
+//! Dense bitsets and bit matrices over `u32` words (the board's native
+//! width). Sizes are fixed at creation; nothing here grows.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+#[inline]
+pub fn words(bits: usize) -> usize {
+    (bits + 31) / 32
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BitSet {
+    w: Vec<u32>,
+}
+
+impl BitSet {
+    pub fn new(bits: usize) -> BitSet {
+        BitSet { w: vec![0; words(bits)] }
+    }
+    pub fn bytes(&self) -> usize {
+        self.w.len() * 4
+    }
+    #[inline]
+    pub fn contains(&self, i: usize) -> bool {
+        self.w[i / 32] & (1 << (i % 32)) != 0
+    }
+    #[inline]
+    pub fn insert(&mut self, i: usize) {
+        self.w[i / 32] |= 1 << (i % 32);
+    }
+    #[inline]
+    pub fn remove(&mut self, i: usize) {
+        self.w[i / 32] &= !(1 << (i % 32));
+    }
+    pub fn clear(&mut self) {
+        self.w.iter_mut().for_each(|x| *x = 0);
+    }
+    pub fn copy_from(&mut self, o: &BitSet) {
+        self.w.copy_from_slice(&o.w);
+    }
+    /// `self |= o`; true if `self` changed.
+    pub fn union(&mut self, o: &BitSet) -> bool {
+        union_words(&mut self.w, &o.w)
+    }
+    pub fn subtract(&mut self, o: &BitSet) {
+        for (a, b) in self.w.iter_mut().zip(&o.w) {
+            *a &= !*b;
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.w.iter().all(|&x| x == 0)
+    }
+    pub fn iter(&self) -> Iter<'_> {
+        Iter { w: &self.w, i: 0, cur: if self.w.is_empty() { 0 } else { self.w[0] } }
+    }
+    pub fn raw(&self) -> &[u32] {
+        &self.w
+    }
+}
+
+fn union_words(a: &mut [u32], b: &[u32]) -> bool {
+    let mut ch = 0;
+    for (x, y) in a.iter_mut().zip(b) {
+        let n = *x | *y;
+        ch |= n ^ *x;
+        *x = n;
+    }
+    ch != 0
+}
+
+pub struct Iter<'a> {
+    w: &'a [u32],
+    i: usize,
+    cur: u32,
+}
+
+impl Iterator for Iter<'_> {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        loop {
+            if self.cur != 0 {
+                let b = self.cur.trailing_zeros() as usize;
+                self.cur &= self.cur - 1;
+                return Some(self.i * 32 + b);
+            }
+            self.i += 1;
+            if self.i >= self.w.len() {
+                return None;
+            }
+            self.cur = self.w[self.i];
+        }
+    }
+}
+
+/// `rows` bitsets of `cols` bits each, in one allocation.
+pub struct BitMatrix {
+    stride: usize,
+    w: Vec<u32>,
+}
+
+impl BitMatrix {
+    pub fn new(rows: usize, cols: usize) -> BitMatrix {
+        let stride = words(cols);
+        BitMatrix { stride, w: vec![0; rows * stride] }
+    }
+    pub fn bytes(&self) -> usize {
+        self.w.len() * 4
+    }
+    #[inline]
+    pub fn contains(&self, r: usize, c: usize) -> bool {
+        self.w[r * self.stride + c / 32] & (1 << (c % 32)) != 0
+    }
+    #[inline]
+    pub fn insert(&mut self, r: usize, c: usize) {
+        self.w[r * self.stride + c / 32] |= 1 << (c % 32);
+    }
+    /// Set columns [lo, hi) of row `r`.
+    pub fn insert_range(&mut self, r: usize, lo: usize, hi: usize) {
+        for c in lo..hi {
+            self.insert(r, c);
+        }
+    }
+    /// Row `dst` |= row `src`.
+    pub fn union_rows(&mut self, src: usize, dst: usize) {
+        if src == dst {
+            return;
+        }
+        let s = self.stride;
+        let (a, b) = if src < dst {
+            let (lo, hi) = self.w.split_at_mut(dst * s);
+            (&mut hi[..s], &lo[src * s..src * s + s])
+        } else {
+            let (lo, hi) = self.w.split_at_mut(src * s);
+            (&mut lo[dst * s..dst * s + s], &hi[..s])
+        };
+        union_words(a, b);
+    }
+    pub fn row(&self, r: usize) -> &[u32] {
+        &self.w[r * self.stride..(r + 1) * self.stride]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitset_ops() {
+        let mut a = BitSet::new(70);
+        a.insert(0);
+        a.insert(33);
+        a.insert(69);
+        assert!(a.contains(33) && !a.contains(34));
+        assert_eq!(a.iter().collect::<Vec<_>>(), [0, 33, 69]);
+        let mut b = BitSet::new(70);
+        b.insert(5);
+        assert!(b.union(&a));
+        assert!(!b.union(&a));
+        b.subtract(&a);
+        assert_eq!(b.iter().collect::<Vec<_>>(), [5]);
+        let mut m = BitMatrix::new(3, 40);
+        m.insert(0, 39);
+        m.insert(2, 1);
+        m.union_rows(0, 2);
+        m.union_rows(2, 1);
+        assert!(m.contains(1, 39) && m.contains(1, 1) && !m.contains(0, 1));
+    }
+}

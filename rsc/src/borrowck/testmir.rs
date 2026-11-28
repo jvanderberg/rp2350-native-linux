@@ -1,0 +1,790 @@
+//! Tests only: a small MIR-like text format, parsed into a `Tcx`, bodies
+//! and signature lifetimes, so the borrowck tests can be written the way
+//! rustc's MIR dumps look (`-Zdump-mir=renumber`), without sema.
+//!
+//! ```text
+//! struct Inner { i32 }                 // fields by position; `copy struct` for Copy
+//! enum E { A(i32), B }
+//! fn take(Inner) -> i32;               // a signature only
+//! fn first<'a>(&'a Buf) -> &'a u8;     // elided refs in params are fresh lifetimes
+//! fn main() -> () {                    // _0 and the arguments come from the header
+//!     user mut _1: i32;                // user [mut] | temp
+//!     temp _2: &mut i32;
+//!     bb0: {
+//!         StorageLive(_1);
+//!         _1 = const 1;
+//!         _2 = &mut _1;                // &, &mut, &two_phase
+//!         _3 = take(move _4) -> bb1;   // or `-> !` for a diverging call
+//!     }
+//! }
+//! ```
+//!
+//! Places: `_1`, `(*_1)`, `_1.0`, `(_1 as 1)`, `_1[_2]`. Each statement's
+//! span is its line number, so tests can check where errors land.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use super::SigRegions;
+use crate::diag::FileId;
+use crate::ir::*;
+use crate::syntax::ast::Sp;
+use crate::syntax::intern::Sym;
+use crate::ty::*;
+
+pub struct TestCrate {
+    pub tcx: Tcx,
+    pub bodies: Vec<Body>,
+    pub sigs: Vec<Option<SigRegions>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Id(String),
+    Num(u64),
+    Str(String),
+    Life(String),
+    P(&'static str),
+}
+
+struct Lexed {
+    toks: Vec<(Tok, u32)>,
+}
+
+fn lex(src: &str) -> Lexed {
+    let b = src.as_bytes();
+    let mut i = 0;
+    let mut line = 1u32;
+    let mut toks = Vec::new();
+    const PUNCT: &[&str] = &["->", "..", "::", "{", "}", "(", ")", "[", "]", "<", ">", ",", ";", ":", ".", "*", "&", "=", "!"];
+    'outer: while i < b.len() {
+        let c = b[i];
+        if c == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let s = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            toks.push((Tok::Id(String::from(&src[s..i])), line));
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let s = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            // `1_usize` style suffixes are dropped.
+            if i < b.len() && b[i] == b'_' {
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+            }
+            let n: u64 = src[s..i].split('_').next().unwrap().parse().unwrap();
+            toks.push((Tok::Num(n), line));
+            continue;
+        }
+        if c == b'"' {
+            let s = i + 1;
+            i += 1;
+            while b[i] != b'"' {
+                i += 1;
+            }
+            toks.push((Tok::Str(String::from(&src[s..i])), line));
+            i += 1;
+            continue;
+        }
+        if c == b'\'' {
+            let s = i;
+            i += 1;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            toks.push((Tok::Life(String::from(&src[s..i])), line));
+            continue;
+        }
+        for p in PUNCT {
+            if src[i..].starts_with(p) {
+                toks.push((Tok::P(p), line));
+                i += p.len();
+                continue 'outer;
+            }
+        }
+        panic!("testmir: bad char {:?} at line {}", c as char, line);
+    }
+    Lexed { toks }
+}
+
+struct Parser {
+    toks: Vec<(Tok, u32)>,
+    pos: usize,
+    tcx: Tcx,
+    adt_names: Vec<String>,
+    fn_names: Vec<String>,
+    sigs: Vec<Option<SigRegions>>,
+    bodies: Vec<Body>,
+    /// While parsing a signature: lifetime names, and the refs' lifetimes.
+    lifetimes: Vec<String>,
+    refs: Option<Vec<u32>>,
+    /// The lifetime elided output references get (elision rule 2).
+    elided_ret: Option<u32>,
+}
+
+const SYM: Sym = Sym::from_index(0);
+
+impl Parser {
+    fn peek(&self) -> &Tok {
+        &self.toks.get(self.pos).map(|t| &t.0).unwrap_or(&Tok::P(";"))
+    }
+    fn peek2(&self) -> &Tok {
+        &self.toks.get(self.pos + 1).map(|t| &t.0).unwrap_or(&Tok::P(";"))
+    }
+    fn line(&self) -> u32 {
+        self.toks.get(self.pos).map(|t| t.1).unwrap_or(0)
+    }
+    fn next(&mut self) -> Tok {
+        let t = self.toks[self.pos].0.clone();
+        self.pos += 1;
+        t
+    }
+    fn is(&self, p: &str) -> bool {
+        matches!(self.peek(), Tok::P(q) if *q == p) || matches!(self.peek(), Tok::Id(s) if s == p)
+    }
+    fn eat(&mut self, p: &str) -> bool {
+        if self.is(p) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn expect(&mut self, p: &str) {
+        if !self.eat(p) {
+            panic!("testmir: expected {:?} at line {}, found {:?}", p, self.line(), self.peek());
+        }
+    }
+    fn ident(&mut self) -> String {
+        match self.next() {
+            Tok::Id(s) => s,
+            t => panic!("testmir: expected an identifier at line {}, found {:?}", self.line(), t),
+        }
+    }
+    fn num(&mut self) -> u64 {
+        match self.next() {
+            Tok::Num(n) => n,
+            t => panic!("testmir: expected a number at line {}, found {:?}", self.line(), t),
+        }
+    }
+    fn local_tok(&mut self) -> Local {
+        let s = self.ident();
+        assert!(s.starts_with('_'), "testmir: expected a local, found {}", s);
+        Local(s[1..].parse().unwrap())
+    }
+    fn bb(&mut self) -> Bb {
+        let s = self.ident();
+        Bb(s[2..].parse().unwrap())
+    }
+
+    fn lifetime(&mut self, name: Option<String>) -> u32 {
+        let Some(n) = name else {
+            self.lifetimes.push(String::new());
+            return self.lifetimes.len() as u32;
+        };
+        if n == "'static" {
+            return 0;
+        }
+        if let Some(i) = self.lifetimes.iter().position(|x| *x == n) {
+            return i as u32 + 1;
+        }
+        self.lifetimes.push(n);
+        self.lifetimes.len() as u32
+    }
+
+    fn ty(&mut self) -> TyId {
+        let tcx_kind = if self.eat("&") {
+            let life = if let Tok::Life(l) = self.peek().clone() {
+                self.pos += 1;
+                Some(l)
+            } else {
+                None
+            };
+            if self.refs.is_some() {
+                let l = match (life, self.elided_ret) {
+                    (None, Some(l)) => l,
+                    (life, _) => self.lifetime(life),
+                };
+                self.refs.as_mut().unwrap().push(l);
+            }
+            let m = if self.eat("mut") { Mutbl::Mut } else { Mutbl::Not };
+            let t = self.ty();
+            TyKind::Ref(m, t)
+        } else if self.eat("*") {
+            let m = if self.eat("mut") {
+                Mutbl::Mut
+            } else {
+                self.expect("const");
+                Mutbl::Not
+            };
+            TyKind::RawPtr(m, self.ty())
+        } else if self.eat("(") {
+            let mut ts = Vec::new();
+            while !self.eat(")") {
+                ts.push(self.ty());
+                self.eat(",");
+            }
+            TyKind::Tuple(ts)
+        } else if self.eat("[") {
+            let t = self.ty();
+            if self.eat(";") {
+                let n = self.num() as u32;
+                self.expect("]");
+                TyKind::Array(t, n)
+            } else {
+                self.expect("]");
+                TyKind::Slice(t)
+            }
+        } else if self.eat("!") {
+            TyKind::Never
+        } else if self.eat("fn") {
+            // Fn pointer types have no region slots: don't record refs.
+            let saved = self.refs.take();
+            self.expect("(");
+            let mut ps = Vec::new();
+            while !self.eat(")") {
+                ps.push(self.ty());
+                self.eat(",");
+            }
+            let r = if self.eat("->") { self.ty() } else { self.tcx.unit() };
+            self.refs = saved;
+            TyKind::FnPtr(ps, r)
+        } else {
+            let n = self.ident();
+            match n.as_str() {
+                "i8" => TyKind::Int(IntTy::I8),
+                "i16" => TyKind::Int(IntTy::I16),
+                "i32" => TyKind::Int(IntTy::I32),
+                "i64" => TyKind::Int(IntTy::I64),
+                "isize" => TyKind::Int(IntTy::Isize),
+                "u8" => TyKind::Int(IntTy::U8),
+                "u16" => TyKind::Int(IntTy::U16),
+                "u32" => TyKind::Int(IntTy::U32),
+                "u64" => TyKind::Int(IntTy::U64),
+                "usize" => TyKind::Int(IntTy::Usize),
+                "bool" => TyKind::Bool,
+                "char" => TyKind::Char,
+                "str" => TyKind::Str,
+                "f64" => TyKind::Float(FloatTy::F64),
+                "T" => TyKind::Param(0),
+                "U" => TyKind::Param(1),
+                _ => {
+                    let a = self.adt_names.iter().position(|x| *x == n).unwrap_or_else(|| panic!("testmir: unknown type {}", n));
+                    let mut args = Vec::new();
+                    if self.eat("<") {
+                        while !self.eat(">") {
+                            args.push(self.ty());
+                            self.eat(",");
+                        }
+                    }
+                    TyKind::Adt(AdtId(a as u32), args)
+                }
+            }
+        };
+        self.tcx.intern(tcx_kind)
+    }
+
+    fn adt(&mut self, kind: AdtKind, copy: bool) {
+        let name = self.ident();
+        let id = self.adt_names.len();
+        self.adt_names.push(name);
+        self.tcx.adts.push(AdtDef {
+            name: SYM,
+            kind,
+            variants: Vec::new(),
+            is_copy: copy,
+            span: Sp::default(),
+            file: FileId(0),
+        });
+        self.expect("{");
+        let mut variants = Vec::new();
+        if kind == AdtKind::Struct {
+            let mut fields = Vec::new();
+            while !self.eat("}") {
+                fields.push(FieldDef { name: None, ty: self.ty() });
+                self.eat(",");
+            }
+            variants.push(VariantDef { name: SYM, fields, discr: 0 });
+        } else {
+            while !self.eat("}") {
+                self.ident();
+                let mut fields = Vec::new();
+                if self.eat("(") {
+                    while !self.eat(")") {
+                        fields.push(FieldDef { name: None, ty: self.ty() });
+                        self.eat(",");
+                    }
+                }
+                let d = variants.len() as i64;
+                variants.push(VariantDef { name: SYM, fields, discr: d });
+                self.eat(",");
+            }
+        }
+        self.tcx.adts[id].variants = variants;
+    }
+
+    fn place(&mut self) -> Place {
+        let mut p = if self.eat("(") {
+            if self.eat("*") {
+                let mut p = self.place();
+                self.expect(")");
+                p.proj.push(Proj::Deref);
+                p
+            } else {
+                let mut p = self.place();
+                self.expect("as");
+                let v = self.num() as u32;
+                self.expect(")");
+                p.proj.push(Proj::Downcast(v));
+                p
+            }
+        } else {
+            Place::local(self.local_tok())
+        };
+        loop {
+            if self.is(".") && matches!(self.peek2(), Tok::Num(_)) {
+                self.pos += 1;
+                let n = self.num() as u32;
+                p.proj.push(Proj::Field(n));
+            } else if self.eat("[") {
+                let i = self.local_tok();
+                self.expect("]");
+                p.proj.push(Proj::Index(i));
+            } else {
+                return p;
+            }
+        }
+    }
+
+    fn operand(&mut self) -> Operand {
+        if self.eat("copy") {
+            Operand::Copy(self.place())
+        } else if self.eat("move") {
+            Operand::Move(self.place())
+        } else {
+            self.expect("const");
+            let (ty, kind) = match self.next() {
+                Tok::Num(n) => (self.tcx.intern(TyKind::Int(IntTy::I32)), ConstKind::Int(n)),
+                Tok::Id(s) if s == "true" || s == "false" => (self.tcx.intern(TyKind::Bool), ConstKind::Int((s == "true") as u64)),
+                Tok::Str(_) => {
+                    let s = self.tcx.intern(TyKind::Str);
+                    let r = self.tcx.intern(TyKind::Ref(Mutbl::Not, s));
+                    let d = self.tcx.add_data(DataDef::Bytes(Vec::new()));
+                    (r, ConstKind::Str(d))
+                }
+                Tok::P("(") => {
+                    self.expect(")");
+                    (self.tcx.unit(), ConstKind::Zst)
+                }
+                t => panic!("testmir: bad constant {:?}", t),
+            };
+            Operand::Const(Const { ty, kind })
+        }
+    }
+
+    fn operands(&mut self, close: &str) -> Vec<Operand> {
+        let mut v = Vec::new();
+        while !self.eat(close) {
+            v.push(self.operand());
+            self.eat(",");
+        }
+        v
+    }
+
+    fn rvalue(&mut self, dest_ty: Option<TyId>) -> Rvalue {
+        if self.eat("&") {
+            let k = if self.eat("mut") {
+                BorrowKind::Mut
+            } else if self.eat("two_phase") {
+                BorrowKind::TwoPhaseMut
+            } else {
+                BorrowKind::Shared
+            };
+            return Rvalue::Ref(k, self.place());
+        }
+        if let Tok::Id(s) = self.peek().clone() {
+            if matches!(self.peek2(), Tok::P("(")) {
+                let bin = |s: &str| {
+                    Some(match s {
+                        "Add" => BinOp::Add,
+                        "Sub" => BinOp::Sub,
+                        "Mul" => BinOp::Mul,
+                        "Lt" => BinOp::Lt,
+                        "Le" => BinOp::Le,
+                        "Gt" => BinOp::Gt,
+                        "Ge" => BinOp::Ge,
+                        "Eq" => BinOp::Eq,
+                        "Ne" => BinOp::Ne,
+                        _ => return None,
+                    })
+                };
+                if let Some(op) = bin(&s) {
+                    self.pos += 2;
+                    let a = self.operand();
+                    self.expect(",");
+                    let b = self.operand();
+                    self.expect(")");
+                    return Rvalue::BinOp(op, a, b);
+                }
+                if let Some(op) = s.strip_prefix("Checked").and_then(bin) {
+                    self.pos += 2;
+                    let a = self.operand();
+                    self.expect(",");
+                    let b = self.operand();
+                    self.expect(")");
+                    return Rvalue::CheckedBinOp(op, a, b);
+                }
+                match s.as_str() {
+                    "Len" | "discriminant" => {
+                        self.pos += 2;
+                        let p = self.place();
+                        self.expect(")");
+                        return if s == "Len" { Rvalue::Len(p) } else { Rvalue::Discriminant(p) };
+                    }
+                    "Not" | "Neg" => {
+                        self.pos += 2;
+                        let o = self.operand();
+                        self.expect(")");
+                        return Rvalue::UnOp(if s == "Not" { UnOp::Not } else { UnOp::Neg }, o);
+                    }
+                    "subslice" => {
+                        self.pos += 2;
+                        self.expect("&");
+                        let k = if self.eat("mut") { BorrowKind::Mut } else { BorrowKind::Shared };
+                        let p = self.place();
+                        self.expect(",");
+                        let a = self.operand();
+                        self.expect(",");
+                        let b = self.operand();
+                        self.expect(")");
+                        return Rvalue::Subslice(k, p, a, b);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(a) = self.adt_names.iter().position(|x| *x == s) {
+                // `S { ops }` or `E::Variant(ops)` / `E::Variant`.
+                self.pos += 1;
+                let args = match dest_ty.map(|t| self.tcx.kind(t).clone()) {
+                    Some(TyKind::Adt(_, args)) => args,
+                    _ => Vec::new(),
+                };
+                if self.eat("{") {
+                    let ops = self.operands("}");
+                    return Rvalue::Aggregate(AggKind::Adt(AdtId(a as u32), 0, args), ops);
+                }
+                self.expect("::");
+                let v = self.num() as u32;
+                let ops = if self.eat("(") { self.operands(")") } else { Vec::new() };
+                return Rvalue::Aggregate(AggKind::Adt(AdtId(a as u32), v, args), ops);
+            }
+        }
+        if self.eat("(") {
+            return Rvalue::Aggregate(AggKind::Tuple, self.operands(")"));
+        }
+        if self.eat("[") {
+            let first = self.operand();
+            if self.eat(";") {
+                let n = self.num() as u32;
+                self.expect("]");
+                return Rvalue::Repeat(first, n);
+            }
+            self.eat(",");
+            let mut ops = vec_of(first);
+            ops.extend(self.operands("]"));
+            let elem = match dest_ty.map(|t| self.tcx.kind(t).clone()) {
+                Some(TyKind::Array(e, _)) => e,
+                _ => self.tcx.intern(TyKind::Int(IntTy::I32)),
+            };
+            return Rvalue::Aggregate(AggKind::Array(elem), ops);
+        }
+        let o = self.operand();
+        if self.eat("as") {
+            let t = self.ty();
+            let k = if self.eat("(") {
+                let k = match self.ident().as_str() {
+                    "Unsize" => CastKind::Unsize,
+                    "PtrToPtr" => CastKind::PtrToPtr,
+                    _ => CastKind::IntToInt,
+                };
+                self.expect(")");
+                k
+            } else {
+                CastKind::IntToInt
+            };
+            return Rvalue::Cast(k, o, t);
+        }
+        Rvalue::Use(o)
+    }
+
+    fn sig(&mut self) -> (String, Vec<TyId>, TyId, SigRegions, u32) {
+        let line = self.line();
+        let name = self.ident();
+        self.lifetimes.clear();
+        if self.eat("<") {
+            while !self.eat(">") {
+                if let Tok::Life(l) = self.next() {
+                    self.lifetime(Some(l));
+                }
+                self.eat(",");
+            }
+        }
+        self.refs = Some(Vec::new());
+        self.expect("(");
+        let mut params = Vec::new();
+        while !self.eat(")") {
+            params.push(self.ty());
+            self.eat(",");
+        }
+        let mut distinct: Vec<u32> = self.refs.clone().unwrap();
+        distinct.sort();
+        distinct.dedup();
+        if distinct.len() == 1 {
+            self.elided_ret = Some(distinct[0]);
+        }
+        let ret = if self.eat("->") { self.ty() } else { self.tcx.unit() };
+        self.elided_ret = None;
+        let refs = self.refs.take().unwrap();
+        let mut bounds = Vec::new();
+        if self.eat("where") {
+            while let Tok::Life(a) = self.peek().clone() {
+                self.pos += 1;
+                self.expect(":");
+                let Tok::Life(b) = self.next() else { panic!() };
+                let (a, b) = (self.lifetime(Some(a)), self.lifetime(Some(b)));
+                bounds.push((a, b));
+                self.eat(",");
+            }
+        }
+        let count = self.lifetimes.len() as u32;
+        (name, params, ret, SigRegions { count, refs, bounds }, line)
+    }
+
+    fn item_fn(&mut self) {
+        let (name, params, ret, sig, line) = self.sig();
+        let id = FnId(self.tcx.fns.len() as u32);
+        self.fn_names.push(name.clone());
+        let has_body = self.is("{");
+        self.tcx.fns.push(FnDef {
+            name: SYM,
+            symbol: name,
+            kind: if has_body { FnKind::Local } else { FnKind::Extern },
+            params: params.clone(),
+            ret,
+            diverges: false,
+            span: Sp { lo: line, hi: line + 1 },
+            file: FileId(0),
+        });
+        self.sigs.push(Some(sig));
+        if !has_body {
+            self.expect(";");
+            return;
+        }
+        self.expect("{");
+        let sp = |l: u32| Sp { lo: l, hi: l + 1 };
+        let mut locals = Vec::new();
+        locals.push(LocalDecl { ty: ret, kind: LocalKind::ReturnPlace, mutable: true, name: None, span: sp(line) });
+        for &p in &params {
+            locals.push(LocalDecl { ty: p, kind: LocalKind::Arg, mutable: false, name: None, span: sp(line) });
+        }
+        while self.is("user") || self.is("temp") {
+            let l = self.line();
+            let kind = if self.ident() == "user" { LocalKind::User } else { LocalKind::Temp };
+            let mutable = self.eat("mut") || kind == LocalKind::Temp;
+            let n = self.local_tok();
+            assert_eq!(n.0 as usize, locals.len(), "testmir: locals must be declared in order");
+            self.expect(":");
+            let ty = self.ty();
+            self.expect(";");
+            locals.push(LocalDecl { ty, kind, mutable, name: Some(SYM), span: sp(l) });
+        }
+        let mut blocks = Vec::new();
+        while !self.eat("}") {
+            let b = self.bb();
+            assert_eq!(b.0 as usize, blocks.len(), "testmir: blocks must be in order");
+            self.expect(":");
+            self.expect("{");
+            let mut stmts = Vec::new();
+            let term = loop {
+                let l = self.line();
+                if let Some(t) = self.terminator(&locals) {
+                    break Terminator { kind: t, span: sp(l) };
+                }
+                let kind = self.statement(&locals);
+                self.expect(";");
+                stmts.push(Stmt { kind, span: sp(l) });
+            };
+            self.expect("}");
+            blocks.push(Block { stmts, term });
+        }
+        self.bodies.push(Body { func: id, file: FileId(0), span: sp(line), arg_count: params.len() as u32, locals, blocks });
+    }
+
+    fn statement(&mut self, locals: &[LocalDecl]) -> StmtKind {
+        for (kw, live) in [("StorageLive", true), ("StorageDead", false)] {
+            if self.eat(kw) {
+                self.expect("(");
+                let l = self.local_tok();
+                self.expect(")");
+                return if live { StmtKind::StorageLive(l) } else { StmtKind::StorageDead(l) };
+            }
+        }
+        if self.eat("FakeRead") {
+            self.expect("(");
+            let p = self.place();
+            self.expect(")");
+            return StmtKind::FakeRead(p);
+        }
+        if self.eat("nop") {
+            return StmtKind::Nop;
+        }
+        let p = self.place();
+        self.expect("=");
+        let dty = if p.proj.is_empty() { Some(locals[p.local.0 as usize].ty) } else { None };
+        StmtKind::Assign(p, self.rvalue(dty))
+    }
+
+    /// A terminator, if the next tokens are one (consumes the `;`).
+    fn terminator(&mut self, _locals: &[LocalDecl]) -> Option<TermKind> {
+        let t = if self.eat("goto") {
+            self.expect("->");
+            TermKind::Goto(self.bb())
+        } else if self.eat("return") {
+            TermKind::Return
+        } else if self.eat("unreachable") {
+            TermKind::Unreachable
+        } else if self.eat("switchInt") {
+            self.expect("(");
+            let discr = self.operand();
+            self.expect(")");
+            self.expect("->");
+            self.expect("[");
+            let mut targets = Vec::new();
+            let otherwise;
+            loop {
+                if self.eat("otherwise") {
+                    self.expect(":");
+                    otherwise = self.bb();
+                    self.expect("]");
+                    break;
+                }
+                let v = self.num();
+                self.expect(":");
+                targets.push((v, self.bb()));
+                self.expect(",");
+            }
+            TermKind::SwitchInt { discr, targets, otherwise }
+        } else if self.eat("assert") {
+            self.expect("(");
+            let expected = !self.eat("!");
+            let cond = self.operand();
+            self.expect(")");
+            self.expect("->");
+            TermKind::Assert { cond, expected, msg: AssertKind::Overflow(BinOp::Add), target: self.bb() }
+        } else if self.eat("drop") {
+            self.expect("(");
+            let place = self.place();
+            self.expect(")");
+            self.expect("->");
+            TermKind::Drop { place, target: self.bb() }
+        } else {
+            // `place = f(args) -> bbN` ?
+            let save = self.pos;
+            if !matches!(self.peek(), Tok::Id(x) if x.starts_with('_')) && !matches!(self.peek(), Tok::P("(")) {
+                return None;
+            }
+            let dest = self.place();
+            if !self.eat("=") {
+                self.pos = save;
+                return None;
+            }
+            let f = match self.peek().clone() {
+                Tok::Id(s) if matches!(self.peek2(), Tok::P("(")) => self.fn_names.iter().position(|x| *x == s),
+                _ => None,
+            };
+            let Some(f) = f else {
+                self.pos = save;
+                return None;
+            };
+            self.pos += 2;
+            let args = self.operands(")");
+            self.expect("->");
+            let target = if self.eat("!") { None } else { Some(self.bb()) };
+            TermKind::Call { func: Callee::Fn(FnId(f as u32)), args, dest, target }
+        };
+        self.expect(";");
+        Some(t)
+    }
+}
+
+fn vec_of(o: Operand) -> Vec<Operand> {
+    let mut v = Vec::new();
+    v.push(o);
+    v
+}
+
+pub fn parse(src: &str) -> TestCrate {
+    let mut p = Parser {
+        toks: lex(src).toks,
+        pos: 0,
+        tcx: Tcx::new(),
+        adt_names: Vec::new(),
+        fn_names: Vec::new(),
+        sigs: Vec::new(),
+        bodies: Vec::new(),
+        lifetimes: Vec::new(),
+        refs: None,
+        elided_ret: None,
+    };
+    // Option (None = 0, Some = 1) and Result (Ok = 0, Err = 1), generic.
+    let t0 = p.tcx.intern(TyKind::Param(0));
+    let t1 = p.tcx.intern(TyKind::Param(1));
+    for (name, vs) in [("Option", [&[][..], &[t0][..]]), ("Result", [&[t0][..], &[t1][..]])] {
+        p.adt_names.push(String::from(name));
+        let variants = vs
+            .iter()
+            .enumerate()
+            .map(|(i, fs)| VariantDef {
+                name: SYM,
+                fields: fs.iter().map(|&ty| FieldDef { name: None, ty }).collect(),
+                discr: i as i64,
+            })
+            .collect();
+        p.tcx.adts.push(AdtDef { name: SYM, kind: AdtKind::Enum, variants, is_copy: true, span: Sp::default(), file: FileId(0) });
+    }
+    p.tcx.lang.option = Some(AdtId(0));
+    p.tcx.lang.result = Some(AdtId(1));
+    while p.pos < p.toks.len() {
+        let copy = p.eat("copy");
+        if p.eat("struct") {
+            p.adt(AdtKind::Struct, copy);
+        } else if p.eat("enum") {
+            p.adt(AdtKind::Enum, copy);
+        } else {
+            p.expect("fn");
+            p.item_fn();
+        }
+    }
+    TestCrate { tcx: p.tcx, bodies: p.bodies, sigs: p.sigs }
+}
