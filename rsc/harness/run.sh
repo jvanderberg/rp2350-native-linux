@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # run.sh: the differential harness (plan section 8), from the host.
 #
-#   rsc/harness/run.sh [run-pass|borrowck|all] [--bless] [--milestone M1] [--only NAME...]
+#   rsc/harness/run.sh [run-pass|borrowck|all] [--bless] [--milestone M1] [--regalloc=off] [--only NAME...]
+#
+# --regalloc=off compiles the candidates with -Z regalloc=off (every local
+# in a frame slot: lowering v0), so both code generation paths stay
+# covered; RSC_FLAGS adds other rsc options.
 #
 # run-pass (rsc/tests/run-pass/):
 #   1. the oracle: host rustc (the pinned toolchain, rust-toolchain.toml) for
@@ -40,7 +44,14 @@ RSRT=${RSRT:-$R/runtime/librsrt.a}
 mode=all
 args=()
 if [[ $# -gt 0 && $1 != -* ]]; then mode=$1; shift; fi
-args=("$@")
+args=()
+RSC_FLAGS=${RSC_FLAGS:-}
+for a in "$@"; do
+	case $a in
+	--regalloc=off) RSC_FLAGS="$RSC_FLAGS -Z regalloc=off" ;;
+	*) args+=("$a") ;;
+	esac
+done
 only=()
 for ((i = 0; i < ${#args[@]}; i++)); do
 	if [[ ${args[i]} == --only ]]; then only=("${args[@]:i+1}"); break; fi
@@ -55,7 +66,7 @@ rustup target list --installed --toolchain "$TC" | grep -qx $T || rustup target 
 RSC_HOST=$R/target/release/rsc-host
 # CANDIDATE: another command that takes rsc's arguments (harness/stub/candidate.sh)
 [[ -n ${CANDIDATE:-} ]] && RSC_HOST=$(cd "$(dirname "$CANDIDATE")" && pwd)/$(basename "$CANDIDATE")
-export TC T RSC_HOST OUT
+export TC T RSC_HOST OUT RSC_FLAGS
 ORACLE_FLAGS="--edition 2021 --target $T -C overflow-checks=on -C debuginfo=0 -A warnings"
 LINK_FLAGS="-C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes -C target-feature=+crt-static"
 export ORACLE_FLAGS LINK_FLAGS
@@ -72,7 +83,7 @@ if [[ $mode == run-pass || $mode == all ]]; then
 	selected "$D" | OUT=$OUT/$run D=$D xargs -P "$JOBS" -n 1 bash -c '
 		n=$1; src=$D/$n.rs
 		rustc +$TC $ORACLE_FLAGS $LINK_FLAGS -o "$OUT/oracle/$n" "$src" 2> "$OUT/oracle/$n.cerr" || true
-		"$RSC_HOST" --emit=obj -o "$OUT/cand/$n.o" "$src" > /dev/null 2> "$OUT/cand/$n.cerr" || rm -f "$OUT/cand/$n.o"
+		"$RSC_HOST" $RSC_FLAGS --emit=obj -o "$OUT/cand/$n.o" "$src" > /dev/null 2> "$OUT/cand/$n.cerr" || rm -f "$OUT/cand/$n.o"
 	' _
 	rsrt=
 	case $RSRT in "$REPO"/*) rsrt=/native/${RSRT#"$REPO"/} ;; *) echo "run.sh: RSRT must be under $REPO" >&2; exit 2 ;; esac

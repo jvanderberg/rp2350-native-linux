@@ -160,12 +160,20 @@ impl Bits {
 
 /// Assign registers from `pool` (in order of preference) to the locals
 /// marked in `cand`: the register of each local, or None (its frame slot).
-pub fn allocate(body: &Body, cand: &[bool], pool: &[Reg]) -> Vec<Option<Reg>> {
+/// `weight` is what keeping a local in a register is worth (its uses):
+/// when the registers run out, the lightest interval (of those live and
+/// the new one) is spilled, the one that ends last among equals.
+/// `width` 2 marks an 8-byte local, which needs two registers (any two:
+/// the lowering moves words one by one); it gets them only when two are
+/// free, and never evicts another interval. Returns each local's
+/// register (the low word's) and, for a pair, the high word's.
+pub fn allocate(body: &Body, cand: &[bool], width: &[u8], weight: &[u32], pool: &[Reg]) -> (Vec<Option<Reg>>, Vec<Option<Reg>>) {
     let n = body.locals.len();
     let nb = body.blocks.len();
     let mut regs = vec![None; n];
+    let mut his = vec![None; n];
     if !cand.iter().any(|&c| c) || pool.is_empty() {
-        return regs;
+        return (regs, his);
     }
     // per-block gen (used before defined) and kill (defined)
     let mut gen = Bits::new(nb, n);
@@ -266,30 +274,51 @@ pub fn allocate(body: &Body, cand: &[bool], pool: &[Reg]) -> Vec<Option<Reg>> {
     let mut order: Vec<usize> = (0..n).filter(|&l| cand[l] && lo[l] != u32::MAX).collect();
     order.sort_by_key(|&l| (lo[l], l));
     let mut free: Vec<usize> = (0..pool.len()).collect(); // pool indexes, sorted
-    let mut active: Vec<(usize, usize)> = Vec::new(); // (local, pool index)
+    // (local, pool index, the high word's pool index for a pair)
+    let mut active: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    fn give(free: &mut Vec<usize>, r: usize) {
+        let at = free.partition_point(|&x| x < r);
+        free.insert(at, r);
+    }
     for l in order {
-        active.retain(|&(a, r)| {
+        active.retain(|&(a, r, h)| {
             if hi[a] < lo[l] {
-                let at = free.partition_point(|&x| x < r);
-                free.insert(at, r);
+                give(&mut free, r);
+                if let Some(h) = h {
+                    give(&mut free, h);
+                }
                 false
             } else {
                 true
             }
         });
+        if width[l] == 2 {
+            if free.len() >= 2 {
+                let (r, h) = (free.remove(0), free.remove(0));
+                regs[l] = Some(pool[r]);
+                his[l] = Some(pool[h]);
+                active.push((l, r, Some(h)));
+            }
+            continue;
+        }
         if !free.is_empty() {
             let r = free.remove(0);
             regs[l] = Some(pool[r]);
-            active.push((l, r));
+            active.push((l, r, None));
             continue;
         }
-        // spill whichever ends last
-        let (k, &(a, r)) = active.iter().enumerate().max_by_key(|(_, &(a, _))| (hi[a], a)).unwrap();
-        if hi[a] > hi[l] {
+        // spill the lightest (the one that ends last among equals)
+        let key = |x: usize| (core::cmp::Reverse(weight[x]), hi[x], x);
+        let (k, &(a, r, h)) = active.iter().enumerate().max_by_key(|(_, &(a, _, _))| key(a)).unwrap();
+        if key(a) > key(l) {
             regs[a] = None;
+            his[a] = None;
+            if let Some(h) = h {
+                give(&mut free, h);
+            }
             regs[l] = Some(pool[r]);
-            active[k] = (l, r);
+            active[k] = (l, r, None);
         }
     }
-    regs
+    (regs, his)
 }
