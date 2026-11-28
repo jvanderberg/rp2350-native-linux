@@ -183,3 +183,93 @@ fn errors_have_codes() {
 fn no_main() {
     assert_eq!(codes("fn f() {}"), ["E0601"]);
 }
+
+fn regions_of(src: &str, name: &str) -> crate::ty::SigRegions {
+    let (c, d) = run(src);
+    let c = c.unwrap_or_else(|| panic!("errors:\n{}", show(&d)));
+    let f = c.tcx.fns.iter().find(|f| f.symbol == name).unwrap_or_else(|| panic!("no {}", name));
+    f.regions.clone().unwrap()
+}
+
+#[test]
+fn sig_regions() {
+    let r = regions_of("fn longest<'a>(x: &'a str, y: &'a str) -> &'a str { x } fn main() {}", "rs.longest");
+    assert_eq!((r.count, r.refs), (1, std::vec![1, 1, 1]));
+    let r = regions_of("fn f(x: &i32, y: &mut u8) -> i32 { *x } fn main() {}", "rs.f");
+    assert_eq!((r.count, r.refs), (2, std::vec![1, 2]));
+    let r = regions_of("fn f(x: &str) -> &str { x } fn main() {}", "rs.f");
+    assert_eq!((r.count, r.refs), (1, std::vec![1, 1]));
+    let r = regions_of("struct S { v: i32 } impl S { fn get(&self, x: &i32) -> &i32 { &self.v } } fn main() {}", "rs.S.get");
+    assert_eq!((r.count, r.refs), (2, std::vec![1, 2, 1]));
+    let r = regions_of("fn g(x: &&i32, p: *const &u8) {} fn main() {}", "rs.g");
+    assert_eq!((r.count, r.refs), (3, std::vec![1, 2, 3]));
+    let r = regions_of("fn h(x: Option<&i32>) -> Option<&i32> { x } fn main() {}", "rs.h");
+    assert_eq!((r.count, r.refs), (1, std::vec![1, 1]));
+    let r = regions_of("fn s() -> &'static str { \"x\" } fn main() {}", "rs.s");
+    assert_eq!((r.count, r.refs), (0, std::vec![0]));
+    let r = regions_of("fn b<'a, 'b: 'a>(x: &'a i32, y: &'b i32) where 'a: 'b {} fn main() {}", "rs.b");
+    assert_eq!((r.count, r.refs, r.bounds), (2, std::vec![1, 2], std::vec![(2, 1), (1, 2)]));
+    let r = regions_of("fn t(x: (&i32, [&u8; 2]), f: fn(&i32)) {} fn main() {}", "rs.t");
+    assert_eq!((r.count, r.refs), (2, std::vec![1, 2]));
+    assert_eq!(codes("fn bad(x: &i32, y: &i32) -> &i32 { x } fn main() {}"), ["E0106"]);
+    assert_eq!(codes("fn bad() -> &i32 { loop {} } fn main() {}"), ["E0106"]);
+    assert_eq!(codes("fn bad(x: &'b i32) {} fn main() {}"), ["E0261"]);
+    assert_eq!(codes("struct P<'a> { x: &'a i32 } fn main() {}"), ["-"]);
+    assert_eq!(codes("fn hr(f: for<'a> fn(&'a i32)) {} fn main() {}"), ["-"]);
+}
+
+/// Borrowck on the IR of every corpus program: it must accept them all.
+#[test]
+fn corpus_borrowck() {
+    let mut bad = Vec::new();
+    for (name, src) in corpus(&["M1", "M2"]) {
+        let (c, d) = run(&src);
+        let Some(c) = c else {
+            bad.push(std::format!("{}: analysis failed\n{}", name, show(&d)));
+            continue;
+        };
+        for b in c.bodies.iter() {
+            let ds = crate::borrowck::check_body(&c.tcx, b);
+            let errs: Vec<&Diag> = ds.iter().filter(|d| d.level == crate::diag::Level::Error).collect();
+            if !errs.is_empty() {
+                let sym = &c.tcx.func(b.func).symbol;
+                let errs: Vec<Diag> = errs.into_iter().cloned().collect();
+                bad.push(std::format!("{} {}:\n{}{}", name, sym, show(&errs), crate::ir::print::print_body(&c.tcx, &c.sy, b)));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} bodies rejected:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// The borrowck corpus through sema and borrowck: prints agreement (the
+/// expectations are G's to meet; this only checks that sema's IR gets there).
+#[test]
+#[ignore]
+fn borrowck_corpus_report() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/borrowck");
+    let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    names.sort();
+    for p in names {
+        if p.extension().map(|e| e != "rs").unwrap_or(true) {
+            continue;
+        }
+        let src = std::fs::read_to_string(&p).unwrap();
+        let exp = src.lines().find(|l| l.starts_with("//@ expect:")).map(|l| l[11..].trim().to_string()).unwrap_or_default();
+        let (c, d) = run(&src);
+        let got = match c {
+            None => std::format!("sema: {}", show(&d).replace('\n', " | ")),
+            Some(c) => {
+                let mut codes = Vec::new();
+                for b in c.bodies.iter() {
+                    for d in crate::borrowck::check_body(&c.tcx, b) {
+                        if d.level == crate::diag::Level::Error {
+                            codes.push(String::from(d.code.unwrap_or("reject")));
+                        }
+                    }
+                }
+                if codes.is_empty() { String::from("accept") } else { codes.join(",") }
+            }
+        };
+        std::println!("{:40} expect {:8} got {}", p.file_name().unwrap().to_string_lossy(), exp, got);
+    }
+}
