@@ -394,8 +394,9 @@ impl<'a> Gen<'_, 'a> {
 
     fn call(&mut self, func: &Callee, args: &[Operand], dest: &Place) {
         let tcx = self.cx.tcx;
-        // A generic callee (from a generic body), or an instance: the
-        // generic fn's declared signature, by substitution below.
+        // A generic callee (from a generic body), a trait method (its
+        // declaration: `Self` is Param(0)), or an instance: the generic
+        // fn's declared signature, by substitution below.
         let callee = match func {
             Callee::Generic(g, _) | Callee::Trait(g, _) => Some(*g),
             Callee::Fn(f) => Some(tcx.fns.get(f.0 as usize).and_then(|d| d.instance_of.as_ref()).map_or(*f, |i| i.0)),

@@ -4054,6 +4054,10 @@ fn unchecked_census() {
                 continue;
             };
             for b in &k.bodies {
+                // as the driver: instances are checked as their generic body
+                if k.tcx.func(b.func).instance_of.is_some() {
+                    continue;
+                }
                 bodies += 1;
                 for d in check_body(&k.tcx, b) {
                     if d.level != Level::Error && (d.msg.starts_with("unchecked:") || d.level == Level::Warning) {
