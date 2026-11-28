@@ -152,6 +152,23 @@ impl Checker<'_, '_> {
             if l.ignored || skip == Some(i) || !conflicts(&l.place, place, depth) {
                 continue;
             }
+            if l.kind == BorrowKind::Fake {
+                // A match guard's shallow fake borrow (rustc's `&fake
+                // shallow`): only a write to the place or a prefix of it
+                // conflicts, as E0510; reads, moves (the initialization
+                // checks see those) and deeper places don't.
+                if place.proj.len() > l.place.proj.len() {
+                    continue;
+                }
+                let msg = match acc {
+                    Access::Mutate => "cannot assign in match guard",
+                    Access::MutBorrow | Access::Activation => "cannot mutably borrow in match guard",
+                    _ => continue,
+                };
+                let (bb, idx) = self.la.cx.cfg.locate(l.point as usize);
+                self.rep.err_label(sp, "E0510", msg, Some(self.la.cx.span(bb, idx)), "value is immutable in match guard");
+                return;
+            }
             let reserved = s.contains(n + i);
             let lmut = l.kind != BorrowKind::Shared;
             let code = match acc {
@@ -260,7 +277,7 @@ impl Checker<'_, '_> {
                                 BorrowKind::Shared => (Access::ReadBorrow, Depth::Deep),
                                 BorrowKind::Mut => (Access::MutBorrow, Depth::Deep),
                                 BorrowKind::TwoPhaseMut => (Access::Reservation, Depth::Deep),
-                                // stub until E0510 is implemented: a shallow read
+                                // A fake borrow reads only the place itself.
                                 BorrowKind::Fake => (Access::ReadBorrow, Depth::Shallow),
                             };
                             self.access(s, q, depth, acc, sp, None);
@@ -308,7 +325,7 @@ impl Checker<'_, '_> {
                         break;
                     }
                     let l = &self.la.loans[i];
-                    if !l.ignored && !l.place.proj.contains(&Proj::Deref) {
+                    if !l.ignored && l.kind != BorrowKind::Fake && !l.place.proj.contains(&Proj::Deref) {
                         self.dead(i, sp);
                     }
                 }

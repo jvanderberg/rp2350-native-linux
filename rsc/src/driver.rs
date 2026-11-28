@@ -533,6 +533,7 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
         failed: false,
         bc_us: 0,
         ir_bodies: 0,
+        warn_unchecked: opts.warn_unchecked,
     };
     let krate = crate::sema::analyze(input, src, sopts, &mut diags, &mut front);
     let Front { sys, ir_text, session, cg_err, cg_us, bc_diags, bc_errors, bc_us, .. } = front;
@@ -574,6 +575,8 @@ struct Front<'a> {
     failed: bool,
     bc_us: u64,
     ir_bodies: u32,
+    /// `-W unchecked`: print borrowck's `unchecked:` notes (as warnings).
+    warn_unchecked: bool,
 }
 
 impl crate::sema::BodySink for Front<'_> {
@@ -595,8 +598,16 @@ impl crate::sema::BodySink for Front<'_> {
         let t0 = self.sys.now_us();
         let mut diags = crate::borrowck::check_body(tcx, &body);
         self.bc_us += self.sys.now_us() - t0;
-        // the `unchecked:` notes are `-W unchecked`'s, not printed yet
-        diags.retain(|d| !(d.level == Level::Note && d.msg.starts_with("unchecked:")));
+        // the `unchecked:` notes are `-W unchecked`'s: warnings with it,
+        // dropped without it
+        let unchecked = |d: &crate::diag::Diag| d.level == Level::Note && d.msg.starts_with("unchecked:");
+        if self.warn_unchecked {
+            for d in diags.iter_mut().filter(|d| unchecked(d)) {
+                d.level = Level::Warning;
+            }
+        } else {
+            diags.retain(|d| !unchecked(d));
+        }
         let errs = diags.iter().filter(|d| d.level == Level::Error).count();
         self.bc_errors += errs;
         self.bc_diags.extend(diags);
@@ -890,6 +901,7 @@ mod tests {
         fn read_file(&mut self, path: &str) -> Result<Vec<u8>, Errno> {
             match path {
                 "a.rs" => Ok(b"fn main() {}\nfn f() {}".to_vec()),
+                "fp.rs" => Ok(b"fn id(x: &i32) -> &i32 { x }\nfn main() {\n    let f: fn(&i32) -> &i32 = id;\n    let v = 3;\n    let _r = f(&v);\n}\n".to_vec()),
                 "/proc/mounts" if self.mounts.is_some() => Ok(self.mounts.unwrap().as_bytes().to_vec()),
                 _ => Err(ENOENT),
             }
@@ -977,6 +989,12 @@ mod tests {
         assert_eq!(st, EXIT_OK);
         assert!(out.starts_with("fn rs.main() -> () {\n") && out.contains("fn rs_user_main() -> i32 {"), "{}", out);
         assert_eq!(run_args(&[]).0, EXIT_USAGE);
+        // -W unchecked: borrowck's skipped spots as warnings; quiet without it
+        let (st, _, err) = run_args(&["-W", "unchecked", "--emit=ir", "fp.rs"]);
+        assert_eq!(st, EXIT_OK);
+        assert!(err.contains("fp.rs:2:11: warning: unchecked: a call through a fn pointer"), "{}", err);
+        let (st, _, err) = run_args(&["--emit=ir", "fp.rs"]);
+        assert!(st == EXIT_OK && !err.contains("unchecked"), "{}", err);
         assert_eq!(run_args(&["-Z", "spawn", "x"]).1, "spawn: x: status 7\n");
     }
 
