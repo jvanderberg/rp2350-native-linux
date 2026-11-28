@@ -1,0 +1,2107 @@
+//! IR to LIR: instruction selection over virtual registers.
+//!
+//! Every scalar local, and every tuple or struct local whose fields are
+//! scalars all the way down (a "flat" local), lives in virtual
+//! registers: one per word of each scalar leaf, at the leaf's offset in
+//! the local's layout. A place projects through them (fields pick
+//! leaves) until a `Deref`, after which it is memory at a register base.
+//! Values that cross the calling convention (arguments, results) are
+//! packed into words and unpacked from them, so a small tuple goes
+//! through r0:r1 as its layout has it.
+//!
+//! Locals that need memory (arrays, enums, address-taken locals) and
+//! results returned through a hidden pointer are not handled yet:
+//! [`select`] says "unsupported" and the function is lowered by the
+//! slot-based path. Selection has no effect on the crate's object, so
+//! that fallback is clean: symbols (runtime functions, `rs_loc` records)
+//! are named in the LIR and declared only when it is encoded.
+//!
+//! The patterns are the slot path's: fused compare-and-branch, overflow
+//! and bounds checks with a branch to a cold block at the end of the
+//! function, `tbb`/`tbh` for dense switches, soft-float calls.
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use super::lir::{AddrK, Base, Func, Lab, To, B2, I, V};
+use super::{
+    elem_ty, elided, err, forward_checked, hoist_consts, is_cmp, is_pow2, op_ty, ovf_kind, place_ty, plain_local, pointee, same, use_counts, Cx, Ret,
+    WLoc, L, OV_DIV_ZERO, OV_NEG, OV_REM_ZERO, R,
+};
+use crate::codegen::layout::Class;
+use crate::codegen::thumb::enc::{self, Dp, Ext, Mem, Mull, Test};
+use crate::codegen::thumb::{Cond, Flags, Shift, ShiftKind};
+use crate::ir::*;
+use crate::syntax::ast::Sp;
+use crate::ty::{DataDef, FloatTy, IntTy, TyId, TyKind};
+
+const UNSUP: &str = "unsupported: ";
+
+fn unsup(what: &str) -> String {
+    let mut s = String::from(UNSUP);
+    s.push_str(what);
+    s
+}
+
+/// Whether an error from [`select`] means "not handled yet".
+pub fn unsupported(e: &str) -> bool {
+    e.starts_with(UNSUP)
+}
+
+/// One scalar of a value: its offset in the value's layout and its
+/// words' registers (`w[1]` for an 8-byte scalar or a fat pointer).
+#[derive(Clone, Copy, Debug)]
+struct Leaf {
+    off: u32,
+    l: L,
+    w: [V; 2],
+}
+
+impl Leaf {
+    fn words(&self) -> usize {
+        if self.l.size > 4 {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+type Val = Vec<Leaf>;
+
+enum Pl {
+    Regs(Vec<Leaf>),
+    Mem { base: V, off: i32, ty: TyId, v: Option<u32> },
+}
+
+enum Ck {
+    Ovf(u32),
+    Bounds(V, V),
+}
+
+struct Cold {
+    lab: Lab,
+    kind: Ck,
+    loc: (u32, u32),
+}
+
+/// How a checked operation reports overflow.
+#[derive(Clone, Copy)]
+enum Ovf {
+    Branch(Lab),
+    Flag,
+}
+
+struct Res {
+    lo: V,
+    hi: V,
+    flag: Option<V>,
+}
+
+enum CmpRes {
+    Cond(Cond),
+    Val(V),
+}
+
+struct Sel<'a, 't> {
+    cx: &'a mut Cx<'t>,
+    body: &'a Body,
+    f: Func,
+    homes: Vec<Option<Vec<Leaf>>>,
+    labs: Vec<Lab>,
+    ret: Lab,
+    cold: Vec<Cold>,
+    uses: Vec<u32>,
+    fwd: Vec<bool>,
+    elided: Vec<bool>,
+}
+
+/// Locals whose own memory is referenced: a `Ref` or `Subslice` of a
+/// place that doesn't go through a pointer.
+fn addressed(body: &Body) -> Vec<bool> {
+    let mut a = vec![false; body.locals.len()];
+    for b in &body.blocks {
+        for s in &b.stmts {
+            if let StmtKind::Assign(_, Rvalue::Ref(_, q) | Rvalue::Subslice(_, q, ..)) = &s.kind {
+                if !q.proj.contains(&Proj::Deref) {
+                    a[q.local.0 as usize] = true;
+                }
+            }
+        }
+    }
+    a
+}
+
+/// Select instructions for one body.
+pub fn select(cx: &mut Cx, body0: &Body) -> R<Func> {
+    let mut body = body0.clone();
+    let uses0 = use_counts(&body);
+    let fwd = forward_checked(&mut body, &uses0);
+    let konst = hoist_consts(cx, &mut body);
+    let uses = use_counts(&body);
+    let el = elided(cx, &body, &uses, &fwd)?;
+    let body = &body;
+    let ret_ty = body.locals.first().ok_or_else(|| err("a body without a return place"))?.ty;
+    let params: Vec<TyId> = (1..=body.arg_count).map(|i| body.locals[i as usize].ty).collect();
+    let abi = cx.abi(&params, ret_ty, false);
+    if abi.ret == Ret::Indirect {
+        return Err(unsup("a result returned through memory"));
+    }
+    let addr = addressed(body);
+    let mut s = Sel {
+        cx,
+        body,
+        f: Func::new(body.file),
+        homes: Vec::new(),
+        labs: Vec::new(),
+        ret: Lab(0),
+        cold: Vec::new(),
+        uses,
+        fwd,
+        elided: el,
+    };
+    for (i, d) in body.locals.iter().enumerate() {
+        if s.elided[i] {
+            s.homes.push(None);
+            continue;
+        }
+        let mut ls = Vec::new();
+        if addr[i] || !s.flat(d.ty, 0, &mut ls)? {
+            return Err(unsup("a local in memory"));
+        }
+        let leaves = ls
+            .into_iter()
+            .map(|(off, l)| {
+                let w0 = s.f.v();
+                let w1 = if l.size > 4 { s.f.v() } else { w0 };
+                Leaf { off, l, w: [w0, w1] }
+            })
+            .collect();
+        s.homes.push(Some(leaves));
+    }
+    s.labs = (0..body.blocks.len()).map(|_| s.f.lab()).collect();
+    s.ret = s.f.lab();
+    // arguments; a scalar's words go straight to its registers
+    for (i, locs) in abi.args.iter().enumerate() {
+        let Some(home) = s.homes[i + 1].clone() else { continue };
+        if let [lf] = home.as_slice() {
+            if lf.off == 0 && lf.words() == locs.len() {
+                for (k, loc) in locs.iter().enumerate() {
+                    match *loc {
+                        WLoc::Reg(r) => s.f.push(I::Copy { rd: lf.w[k], rs: V(r as u32) }),
+                        WLoc::Stack(so) => s.f.push(I::Ld { m: Mem::W, rt: lf.w[k], base: Base::In(so / 4), off: 0 }),
+                    }
+                }
+                continue;
+            }
+        }
+        let mut words = Vec::new();
+        for loc in locs {
+            words.push(match *loc {
+                WLoc::Reg(r) => V(r as u32),
+                WLoc::Stack(so) => {
+                    let t = s.f.v();
+                    s.f.push(I::Ld { m: Mem::W, rt: t, base: Base::In(so / 4), off: 0 });
+                    t
+                }
+            });
+        }
+        s.unpack(&words, &home);
+    }
+    // constant addresses used more than once, defined at entry
+    for (i, k) in konst.iter().enumerate() {
+        let (Some(c), Some(home)) = (k, s.homes.get(i).cloned().flatten()) else { continue };
+        let v = s.konst(c)?;
+        if let (Some(d), Some(src)) = (home.first(), v.first()) {
+            s.f.push(I::Copy { rd: d.w[0], rs: src.w[0] });
+        }
+    }
+    for i in 0..body.blocks.len() {
+        let l = s.labs[i];
+        s.f.push(I::Bind(l));
+        s.block(i)?;
+    }
+    // the return
+    s.f.push(I::Bind(s.ret));
+    let n = match abi.ret {
+        Ret::Regs(n) => n,
+        _ => 0,
+    };
+    if n > 0 {
+        let home = s.homes[0].clone().ok_or_else(|| err("a dead return place"))?;
+        let words = s.pack(&home, n as usize);
+        for (k, w) in words.iter().enumerate() {
+            match w {
+                Some(v) => s.f.push(I::Copy { rd: V(k as u32), rs: *v }),
+                None => s.f.push(I::Imm { rd: V(k as u32), v: 0 }),
+            }
+        }
+    }
+    s.f.push(I::Ret { n: n as u8 });
+    s.cold_blocks()?;
+    Ok(s.f)
+}
+
+fn scalar_mem(size: u32, signed: bool) -> Mem {
+    match (size, signed) {
+        (1, false) => Mem::B,
+        (1, true) => Mem::Sb,
+        (2, false) => Mem::H,
+        (2, true) => Mem::Sh,
+        _ => Mem::W,
+    }
+}
+
+fn ext_for(size: u32, signed: bool) -> Option<Ext> {
+    match (size, signed) {
+        (1, true) => Some(Ext::Sxtb),
+        (1, false) => Some(Ext::Uxtb),
+        (2, true) => Some(Ext::Sxth),
+        (2, false) => Some(Ext::Uxth),
+        _ => None,
+    }
+}
+
+fn lsl(v: V, n: u8) -> B2 {
+    B2::Sh(v, Shift { kind: ShiftKind::Lsl, amt: n })
+}
+
+impl<'a, 't> Sel<'a, 't> {
+    fn l(&mut self, t: TyId) -> L {
+        self.cx.l(t)
+    }
+
+    fn op_ty(&mut self, op: &Operand) -> R<TyId> {
+        op_ty(self.cx, self.body, op)
+    }
+
+    fn place_ty(&mut self, p: &Place) -> R<TyId> {
+        place_ty(self.cx, self.body, p)
+    }
+
+    fn v(&mut self) -> V {
+        self.f.v()
+    }
+
+    fn push(&mut self, i: I) {
+        self.f.push(i);
+    }
+
+    /// The scalar leaves of t at `base`: false when t is not flat.
+    fn flat(&mut self, t: TyId, base: u32, out: &mut Vec<(u32, L)>) -> R<bool> {
+        let l = self.l(t);
+        match l.class {
+            Class::Zst => Ok(true),
+            Class::Int { .. } | Class::Pair => {
+                out.push((base, l));
+                Ok(true)
+            }
+            Class::Unsized => Ok(false),
+            Class::Mem => {
+                if l.tag.is_some() || l.elem.is_some() {
+                    return Ok(false);
+                }
+                let n = match self.cx.tcx.kind(t).clone() {
+                    TyKind::Tuple(ts) => ts.len(),
+                    TyKind::Adt(a, _) => {
+                        let d = self.cx.tcx.adt(a);
+                        if d.variants.len() != 1 {
+                            return Ok(false);
+                        }
+                        d.variants[0].fields.len()
+                    }
+                    _ => return Ok(false),
+                };
+                for k in 0..n as u32 {
+                    let ft = self.cx.field_ty(t, None, k)?;
+                    let fo = self.cx.field_off(t, None, k)?;
+                    if !self.flat(ft, base + fo, out)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(out.len() <= 16)
+            }
+        }
+    }
+
+    /// Fresh registers for a value of type t (flat).
+    fn fresh(&mut self, t: TyId) -> R<Val> {
+        let mut ls = Vec::new();
+        if !self.flat(t, 0, &mut ls)? {
+            return Err(unsup("a value that is not flat"));
+        }
+        Ok(ls
+            .into_iter()
+            .map(|(off, l)| {
+                let w0 = self.v();
+                let w1 = if l.size > 4 { self.v() } else { w0 };
+                Leaf { off, l, w: [w0, w1] }
+            })
+            .collect())
+    }
+
+    fn leaf(l: L, w0: V, w1: V) -> Val {
+        vec![Leaf { off: 0, l, w: [w0, w1] }]
+    }
+
+    // ------------------------------------------------------------------
+    // words
+
+    /// Unpack words (the layout's) into the leaves' registers.
+    fn unpack(&mut self, words: &[V], leaves: &[Leaf]) {
+        for (i, lf) in leaves.iter().enumerate() {
+            let k = (lf.off / 4) as usize;
+            let Some(&w) = words.get(k) else { continue };
+            if lf.words() == 2 {
+                self.push(I::Copy { rd: lf.w[0], rs: w });
+                if let Some(&w1) = words.get(k + 1) {
+                    self.push(I::Copy { rd: lf.w[1], rs: w1 });
+                }
+                continue;
+            }
+            let size = lf.l.size;
+            let s = 8 * (lf.off % 4);
+            let alone = !leaves.iter().enumerate().any(|(j, o)| j != i && o.off / 4 == lf.off / 4);
+            let signed = lf.l.signed();
+            if size == 4 || (alone && s == 0) {
+                self.push(I::Copy { rd: lf.w[0], rs: w });
+            } else if s + 8 * size == 32 {
+                let k = if signed { ShiftKind::Asr } else { ShiftKind::Lsr };
+                self.push(I::Shift { k, s: false, rd: lf.w[0], rm: w, n: s as u8 });
+            } else {
+                let mut src = w;
+                if s > 0 {
+                    let t = self.v();
+                    self.push(I::Shift { k: ShiftKind::Lsr, s: false, rd: t, rm: w, n: s as u8 });
+                    src = t;
+                }
+                let e = ext_for(size, signed).unwrap_or(Ext::Uxtb);
+                self.push(I::Ext { op: e, rd: lf.w[0], rm: src });
+            }
+        }
+    }
+
+    /// The words of a value (`n` of them); None for a word that is all
+    /// padding.
+    fn pack(&mut self, leaves: &[Leaf], n: usize) -> Vec<Option<V>> {
+        let mut words: Vec<Option<V>> = vec![None; n];
+        for k in 0..n {
+            let mut acc: Option<V> = None;
+            let mut first = true;
+            let here: Vec<Leaf> = leaves.iter().copied().filter(|lf| (lf.off / 4) as usize == k).collect();
+            if let Some(lf) = leaves.iter().find(|lf| lf.words() == 2 && (lf.off / 4) as usize + 1 == k) {
+                words[k] = Some(lf.w[1]);
+                continue;
+            }
+            let alone = here.len() == 1;
+            for lf in &here {
+                if lf.words() == 2 {
+                    acc = Some(lf.w[0]);
+                    break;
+                }
+                let s = 8 * (lf.off % 4);
+                let size = lf.l.size;
+                let mut v = lf.w[0];
+                if size == 4 || (alone && s == 0) {
+                    acc = Some(v);
+                    break;
+                }
+                // narrow: clear what lies above it unless shifted out
+                if lf.l.signed() && s + 8 * size < 32 {
+                    let t = self.v();
+                    self.push(I::Ext { op: ext_for(size, false).unwrap_or(Ext::Uxtb), rd: t, rm: v });
+                    v = t;
+                }
+                let t = self.v();
+                if first {
+                    if s == 0 {
+                        self.push(I::Copy { rd: t, rs: v });
+                    } else {
+                        self.push(I::Shift { k: ShiftKind::Lsl, s: false, rd: t, rm: v, n: s as u8 });
+                    }
+                } else {
+                    let a = acc.unwrap();
+                    let b = if s == 0 { B2::R(v) } else { lsl(v, s as u8) };
+                    self.push(I::Dp { op: Dp::Orr, s: false, rd: t, rn: a, b });
+                }
+                acc = Some(t);
+                first = false;
+            }
+            words[k] = acc;
+        }
+        words
+    }
+
+    // ------------------------------------------------------------------
+    // places and operands
+
+    fn konst(&mut self, c: &Const) -> R<Val> {
+        let l = self.l(c.ty);
+        if l.zst() {
+            return Ok(Vec::new());
+        }
+        match &c.kind {
+            ConstKind::Zst => Ok(Vec::new()),
+            ConstKind::Int(v) | ConstKind::Float(v) => {
+                let mut lo = *v as u32;
+                if let Class::Int { size, signed: true } = l.class {
+                    if size < 4 {
+                        let sh = 32 - 8 * size as u32;
+                        lo = (((lo << sh) as i32) >> sh) as u32;
+                    }
+                }
+                let w0 = self.v();
+                self.push(I::Imm { rd: w0, v: lo });
+                let mut w1 = w0;
+                if l.size > 4 {
+                    w1 = self.v();
+                    self.push(I::Imm { rd: w1, v: (*v >> 32) as u32 });
+                }
+                Ok(Self::leaf(l, w0, w1))
+            }
+            ConstKind::Str(d) => {
+                let len = match self.cx.tcx.data.get(d.0 as usize) {
+                    Some(DataDef::Bytes(b)) => b.len() as u32,
+                    _ => return Err(err("a Str constant whose data is not bytes")),
+                };
+                let s = *self.cx.data.get(d.0 as usize).ok_or_else(|| err("data id out of range"))?;
+                let (w0, w1) = (self.v(), self.v());
+                self.push(I::Addr { rd: w0, a: AddrK::Sym(s, 0) });
+                self.push(I::Imm { rd: w1, v: len });
+                Ok(Self::leaf(l, w0, w1))
+            }
+            ConstKind::DataAddr(d) => {
+                let s = *self.cx.data.get(d.0 as usize).ok_or_else(|| err("data id out of range"))?;
+                let w0 = self.v();
+                self.push(I::Addr { rd: w0, a: AddrK::Sym(s, 0) });
+                Ok(Self::leaf(l, w0, w0))
+            }
+            ConstKind::FnAddr(f) => {
+                let s = *self.cx.fns.get(f.0 as usize).ok_or_else(|| err("fn id out of range"))?;
+                let w0 = self.v();
+                self.push(I::Addr { rd: w0, a: AddrK::Sym(s, 0) });
+                Ok(Self::leaf(l, w0, w0))
+            }
+        }
+    }
+
+    fn operand(&mut self, op: &Operand) -> R<Val> {
+        match op {
+            Operand::Const(c) => self.konst(c),
+            Operand::Copy(p) | Operand::Move(p) => self.read(p),
+        }
+    }
+
+    /// A 32-bit operand's register.
+    fn reg(&mut self, op: &Operand) -> R<V> {
+        let v = self.operand(op)?;
+        v.first().map(|l| l.w[0]).ok_or_else(|| err("lir: a scalar operand without a value"))
+    }
+
+    /// An operand's two words (for a one-word value, the second is the
+    /// first).
+    fn reg2(&mut self, op: &Operand) -> R<(V, V)> {
+        let v = self.operand(op)?;
+        let l = v.first().ok_or_else(|| err("lir: a scalar operand without a value"))?;
+        Ok((l.w[0], l.w[1]))
+    }
+
+    /// An integer constant that fits 32 bits, normalized.
+    fn imm_of(&mut self, op: &Operand) -> Option<u32> {
+        if let Operand::Const(c) = op {
+            if let ConstKind::Int(v) = c.kind {
+                let l = self.l(c.ty);
+                if l.size <= 4 && !l.zst() {
+                    let mut lo = v as u32;
+                    if let Class::Int { size, signed: true } = l.class {
+                        if size < 4 {
+                            let sh = 32 - 8 * size as u32;
+                            lo = (((lo << sh) as i32) >> sh) as u32;
+                        }
+                    }
+                    return Some(lo);
+                }
+            }
+        }
+        None
+    }
+
+    /// The second operand of a data-processing op: an immediate when it
+    /// encodes.
+    fn b2(&mut self, op: Dp, s: bool, b: &Operand) -> R<B2> {
+        if let Some(v) = self.imm_of(b) {
+            if enc::dp_imm_ok(op, if s { Flags::Set } else { Flags::Keep }, v) {
+                return Ok(B2::Imm(v));
+            }
+        }
+        Ok(B2::R(self.reg(b)?))
+    }
+
+    fn cmp_b2(&mut self, b: &Operand) -> R<B2> {
+        if let Some(v) = self.imm_of(b) {
+            if enc::test_imm_ok(Test::Cmp, v) {
+                return Ok(B2::Imm(v));
+            }
+        }
+        Ok(B2::R(self.reg(b)?))
+    }
+
+    /// base+off with off and off+span both reachable by a load or store.
+    fn reach(&mut self, base: V, off: i32, span: u32) -> (V, i32) {
+        if enc::off_ok(off) && enc::off_ok(off + span as i32) {
+            return (base, off);
+        }
+        let t = self.v();
+        self.push(I::Lea { rd: t, base: Base::R(base), off });
+        (t, 0)
+    }
+
+    fn place(&mut self, p: &Place) -> R<Pl> {
+        let i = p.local.0 as usize;
+        let mut ty = self.body.locals.get(i).ok_or_else(|| err("local out of range"))?.ty;
+        let home = self.homes[i].clone().ok_or_else(|| err("lir: a read of an elided local"))?;
+        let mut st = Pl::Regs(home);
+        let mut var = None;
+        for pr in &p.proj {
+            st = match (st, *pr) {
+                (Pl::Regs(ls), Proj::Field(n)) => {
+                    let fo = self.cx.field_off(ty, var, n)?;
+                    let ft = self.cx.field_ty(ty, var, n)?;
+                    let fs = self.l(ft).size;
+                    ty = ft;
+                    var = None;
+                    Pl::Regs(
+                        ls.into_iter()
+                            .filter(|lf| lf.off >= fo && lf.off < fo + fs)
+                            .map(|mut lf| {
+                                lf.off -= fo;
+                                lf
+                            })
+                            .collect(),
+                    )
+                }
+                (Pl::Regs(ls), Proj::Downcast(d)) => {
+                    var = Some(d);
+                    Pl::Regs(ls)
+                }
+                (Pl::Regs(ls), Proj::Deref) => {
+                    let b = ls.first().ok_or_else(|| err("lir: a deref of a value without one"))?.w[0];
+                    ty = pointee(self.cx, ty)?;
+                    var = None;
+                    Pl::Mem { base: b, off: 0, ty, v: None }
+                }
+                (Pl::Regs(_), Proj::Index(_)) => return Err(unsup("an index into a register value")),
+                (_, Proj::ConstIndex { .. } | Proj::Subslice { .. }) => return Err(unsup("a ConstIndex or Subslice projection")),
+                (Pl::Mem { base, off, .. }, Proj::Field(n)) => {
+                    let fo = self.cx.field_off(ty, var, n)? as i32;
+                    ty = self.cx.field_ty(ty, var, n)?;
+                    var = None;
+                    Pl::Mem { base, off: off + fo, ty, v: None }
+                }
+                (Pl::Mem { base, off, ty: t, .. }, Proj::Downcast(d)) => {
+                    var = Some(d);
+                    Pl::Mem { base, off, ty: t, v: Some(d) }
+                }
+                (Pl::Mem { base, off, .. }, Proj::Deref) => {
+                    let (b, o) = self.reach(base, off, 4);
+                    let t = self.v();
+                    self.push(I::Ld { m: Mem::W, rt: t, base: Base::R(b), off: o });
+                    ty = pointee(self.cx, ty)?;
+                    var = None;
+                    Pl::Mem { base: t, off: 0, ty, v: None }
+                }
+                (Pl::Mem { base, off, .. }, Proj::Index(ix)) => {
+                    let e = elem_ty(self.cx, ty)?;
+                    let es = self.l(e).size;
+                    let iv = self.homes[ix.0 as usize]
+                        .as_ref()
+                        .and_then(|h| h.first())
+                        .map(|l| l.w[0])
+                        .ok_or_else(|| err("lir: an index local without a value"))?;
+                    let mut b = base;
+                    if off != 0 {
+                        b = self.v();
+                        self.push(I::Lea { rd: b, base: Base::R(base), off });
+                    }
+                    let nb = if es == 0 {
+                        b
+                    } else if is_pow2(es) {
+                        let t = self.v();
+                        let k = es.trailing_zeros() as u8;
+                        let sh = if k == 0 { B2::R(iv) } else { lsl(iv, k) };
+                        self.push(I::Dp { op: Dp::Add, s: false, rd: t, rn: b, b: sh });
+                        t
+                    } else {
+                        let c = self.v();
+                        self.push(I::Imm { rd: c, v: es });
+                        let t = self.v();
+                        self.push(I::Mla { rd: t, rn: iv, rm: c, ra: b });
+                        t
+                    };
+                    ty = e;
+                    var = None;
+                    Pl::Mem { base: nb, off: 0, ty, v: None }
+                }
+            };
+        }
+        Ok(match st {
+            Pl::Mem { base, off, v, .. } => Pl::Mem { base, off, ty, v },
+            r => r,
+        })
+    }
+
+    /// The register of a place that is one scalar word of a local,
+    /// without emitting anything.
+    fn reg_dest(&mut self, p: &Place) -> Option<V> {
+        let home = self.homes.get(p.local.0 as usize)?.as_ref()?;
+        let mut ty = self.body.locals[p.local.0 as usize].ty;
+        let mut lo = 0u32;
+        let mut var = None;
+        for pr in &p.proj {
+            match *pr {
+                Proj::Field(n) => {
+                    lo += self.cx.field_off(ty, var, n).ok()?;
+                    ty = self.cx.field_ty(ty, var, n).ok()?;
+                    var = None;
+                }
+                Proj::Downcast(d) => var = Some(d),
+                _ => return None,
+            }
+        }
+        let l = self.cx.l(ty);
+        if l.size > 4 || !matches!(l.class, Class::Int { .. }) {
+            return None;
+        }
+        home.iter().find(|lf| lf.off == lo && lf.l.size == l.size).map(|lf| lf.w[0])
+    }
+
+    fn reg_dest2(&mut self, p: &Place) -> Option<(V, V)> {
+        if !p.proj.is_empty() {
+            return None;
+        }
+        let home = self.homes.get(p.local.0 as usize)?.as_ref()?;
+        match home.as_slice() {
+            [lf] if lf.words() == 2 => Some((lf.w[0], lf.w[1])),
+            _ => None,
+        }
+    }
+
+    fn load(&mut self, base: V, off: i32, ty: TyId) -> R<Val> {
+        let mut ls = Vec::new();
+        if !self.flat(ty, 0, &mut ls)? {
+            return Err(unsup("a load of a value that is not flat"));
+        }
+        let size = self.l(ty).size;
+        let (b, o) = self.reach(base, off, size);
+        let mut out = Vec::new();
+        for (lo, l) in ls {
+            let w0 = self.v();
+            let mut w1 = w0;
+            match l.class {
+                Class::Int { size, signed } if size <= 4 => {
+                    self.push(I::Ld { m: scalar_mem(size as u32, signed), rt: w0, base: Base::R(b), off: o + lo as i32 });
+                }
+                _ => {
+                    w1 = self.v();
+                    self.push(I::Ld { m: Mem::W, rt: w0, base: Base::R(b), off: o + lo as i32 });
+                    self.push(I::Ld { m: Mem::W, rt: w1, base: Base::R(b), off: o + lo as i32 + 4 });
+                }
+            }
+            out.push(Leaf { off: lo, l, w: [w0, w1] });
+        }
+        Ok(out)
+    }
+
+    fn store(&mut self, base: V, off: i32, size: u32, val: &[Leaf]) {
+        let (b, o) = self.reach(base, off, size);
+        for lf in val {
+            let at = o + lf.off as i32;
+            match lf.l.class {
+                Class::Int { size, .. } if size <= 4 => {
+                    self.push(I::St { m: scalar_mem(size as u32, false), rt: lf.w[0], base: Base::R(b), off: at });
+                }
+                _ => {
+                    self.push(I::St { m: Mem::W, rt: lf.w[0], base: Base::R(b), off: at });
+                    self.push(I::St { m: Mem::W, rt: lf.w[1], base: Base::R(b), off: at + 4 });
+                }
+            }
+        }
+    }
+
+    fn read(&mut self, p: &Place) -> R<Val> {
+        match self.place(p)? {
+            Pl::Regs(ls) => Ok(ls),
+            Pl::Mem { base, off, ty, .. } => self.load(base, off, ty),
+        }
+    }
+
+    fn write(&mut self, p: &Place, val: &[Leaf]) -> R<()> {
+        if self.homes[p.local.0 as usize].is_none() && !p.proj.contains(&Proj::Deref) {
+            return Ok(());
+        }
+        match self.place(p)? {
+            Pl::Regs(ls) => {
+                if ls.len() != val.len() {
+                    return Err(err("lir: a value of another shape"));
+                }
+                for (d, s) in ls.iter().zip(val) {
+                    for k in 0..d.words() {
+                        if d.w[k] != s.w[k] {
+                            self.push(I::Copy { rd: d.w[k], rs: s.w[k] });
+                        }
+                    }
+                }
+            }
+            Pl::Mem { base, off, ty, .. } => {
+                let size = self.l(ty).size;
+                self.store(base, off, size, val);
+            }
+        }
+        Ok(())
+    }
+
+    /// Write a scalar result.
+    fn put(&mut self, p: &Place, l: L, w0: V, w1: V) -> R<()> {
+        self.write(p, &Self::leaf(l, w0, w1))
+    }
+
+    /// The register to compute a 32-bit result for p in.
+    fn dst(&mut self, p: &Place) -> V {
+        match self.reg_dest(p) {
+            Some(v) => v,
+            None => self.v(),
+        }
+    }
+
+    fn norm(&mut self, r: V, t: TyId) {
+        if matches!(self.cx.tcx.kind(t), TyKind::Bool) {
+            return;
+        }
+        let l = self.l(t);
+        if let Class::Int { size, signed } = l.class {
+            if let Some(e) = ext_for(size as u32, signed) {
+                self.push(I::Ext { op: e, rd: r, rm: r });
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // statements
+
+    fn stmt(&mut self, s: &Stmt) -> R<()> {
+        match &s.kind {
+            StmtKind::Assign(p, rv) => self.assign(p, rv),
+            StmtKind::SetDiscriminant(p, v) => match self.place(p)? {
+                Pl::Mem { base, off, ty, .. } => self.set_discr(base, off, ty, *v),
+                Pl::Regs(_) => Ok(()),
+            },
+            StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::FakeRead(_) | StmtKind::Nop => Ok(()),
+        }
+    }
+
+    fn set_discr(&mut self, base: V, off: i32, t: TyId, v: u32) -> R<()> {
+        let l = self.l(t);
+        if let Some((ts, _)) = l.tag {
+            let d = match self.cx.tcx.kind(t) {
+                TyKind::Adt(a, _) => self.cx.tcx.adt(*a).variants.get(v as usize).ok_or_else(|| err("variant out of range"))?.discr,
+                _ => return Err(err("SetDiscriminant on a type that is not an enum")),
+            };
+            let r = self.v();
+            self.push(I::Imm { rd: r, v: d as u32 });
+            let (b, o) = self.reach(base, off, 4);
+            self.push(I::St { m: scalar_mem(ts as u32, false), rt: r, base: Base::R(b), off: o });
+        }
+        Ok(())
+    }
+
+    fn assign(&mut self, p: &Place, rv: &Rvalue) -> R<()> {
+        let dt = self.place_ty(p)?;
+        let dl = self.l(dt);
+        if dl.zst() {
+            return Ok(());
+        }
+        if self.homes[p.local.0 as usize].is_none() && !p.proj.contains(&Proj::Deref) {
+            return Ok(());
+        }
+        match rv {
+            Rvalue::Use(op) => {
+                let v = self.operand(op)?;
+                self.write(p, &v)
+            }
+            Rvalue::BinOp(op, a, b) => self.binop(p, dl, *op, a, b),
+            Rvalue::CheckedBinOp(op, a, b) => {
+                let r = self.checked(*op, a, b, Ovf::Flag)?;
+                let mut q = p.clone();
+                q.proj.push(Proj::Field(0));
+                let rt = self.place_ty(&q)?;
+                let rl = self.l(rt);
+                self.put(&q, rl, r.lo, r.hi)?;
+                let mut q = p.clone();
+                q.proj.push(Proj::Field(1));
+                let bt = self.place_ty(&q)?;
+                let bl = self.l(bt);
+                let fl = r.flag.ok_or_else(|| err("lir: a checked op without its flag"))?;
+                self.put(&q, bl, fl, fl)
+            }
+            Rvalue::UnOp(op, a) => self.unop(p, dl, *op, a),
+            Rvalue::Cast(k, a, to) => self.cast(p, *k, a, *to),
+            Rvalue::Ref(_, q) => {
+                let v = self.ref_of(q, dl)?;
+                self.write(p, &v)
+            }
+            Rvalue::Len(q) => {
+                let r = self.len(q)?;
+                self.put(p, dl, r, r)
+            }
+            Rvalue::Discriminant(q) => {
+                let rd = self.discriminant(q)?;
+                if dl.size > 4 {
+                    let hi = self.v();
+                    self.push(I::Shift { k: ShiftKind::Asr, s: false, rd: hi, rm: rd, n: 31 });
+                    return self.put(p, dl, rd, hi);
+                }
+                self.put(p, dl, rd, rd)
+            }
+            Rvalue::Subslice(_, q, a, b) => {
+                let qt = self.place_ty(q)?;
+                let e = elem_ty(self.cx, qt)?;
+                let es = self.l(e).size;
+                let (base, off) = match self.place(q)? {
+                    Pl::Mem { base, off, .. } => (base, off),
+                    Pl::Regs(_) => return Err(unsup("a subslice of a register value")),
+                };
+                let s = self.reg(a)?;
+                let en = self.reg(b)?;
+                let mut pb = base;
+                if off != 0 {
+                    pb = self.v();
+                    self.push(I::Lea { rd: pb, base: Base::R(base), off });
+                }
+                let ptr = self.v();
+                if es == 0 {
+                    self.push(I::Copy { rd: ptr, rs: pb });
+                } else if is_pow2(es) {
+                    let k = es.trailing_zeros() as u8;
+                    let sh = if k == 0 { B2::R(s) } else { lsl(s, k) };
+                    self.push(I::Dp { op: Dp::Add, s: false, rd: ptr, rn: pb, b: sh });
+                } else {
+                    let c = self.v();
+                    self.push(I::Imm { rd: c, v: es });
+                    self.push(I::Mla { rd: ptr, rn: s, rm: c, ra: pb });
+                }
+                let len = self.v();
+                self.push(I::Dp { op: Dp::Sub, s: false, rd: len, rn: en, b: B2::R(s) });
+                self.put(p, dl, ptr, len)
+            }
+            Rvalue::Aggregate(k, ops) => self.aggregate(p, dt, k, ops),
+            Rvalue::Repeat(..) => Err(unsup("Repeat")),
+        }
+    }
+
+    fn ref_of(&mut self, q: &Place, dl: L) -> R<Val> {
+        let qt = self.place_ty(q)?;
+        if self.l(qt).class == Class::Unsized {
+            let Some((Proj::Deref, pre)) = q.proj.split_last() else {
+                return Err(err("a reference to an unsized place that is not a deref"));
+            };
+            let pre = Place { local: q.local, proj: pre.to_vec() };
+            return self.read(&pre);
+        }
+        match self.place(q)? {
+            Pl::Mem { base, off, .. } => {
+                let r = if off == 0 {
+                    base
+                } else {
+                    let r = self.v();
+                    self.push(I::Lea { rd: r, base: Base::R(base), off });
+                    r
+                };
+                Ok(Self::leaf(dl, r, r))
+            }
+            Pl::Regs(_) => Err(unsup("a reference to a register local")),
+        }
+    }
+
+    fn len(&mut self, q: &Place) -> R<V> {
+        let qt = self.place_ty(q)?;
+        if let TyKind::Array(_, n) = self.cx.tcx.kind(qt) {
+            let n = *n;
+            let r = self.v();
+            self.push(I::Imm { rd: r, v: n });
+            return Ok(r);
+        }
+        let Some((Proj::Deref, pre)) = q.proj.split_last() else {
+            return Err(err("Len of a place that is neither an array nor a deref of a slice"));
+        };
+        let pre = Place { local: q.local, proj: pre.to_vec() };
+        let v = self.read(&pre)?;
+        v.first().map(|l| l.w[1]).ok_or_else(|| err("lir: Len of a pointer without a value"))
+    }
+
+    fn discriminant(&mut self, q: &Place) -> R<V> {
+        let qt = self.place_ty(q)?;
+        let l = self.l(qt);
+        let rd = self.v();
+        match (l.tag, self.place(q)?) {
+            (Some((ts, signed)), Pl::Mem { base, off, .. }) => {
+                let (b, o) = self.reach(base, off, 4);
+                self.push(I::Ld { m: scalar_mem(ts as u32, signed), rt: rd, base: Base::R(b), off: o });
+            }
+            (Some(_), Pl::Regs(_)) => return Err(err("lir: an enum with a tag in registers")),
+            (None, _) => {
+                let d = match self.cx.tcx.kind(qt) {
+                    TyKind::Adt(a, _) => self.cx.tcx.adt(*a).variants.first().map_or(0, |v| v.discr),
+                    _ => return Err(err("Discriminant of a type that is not an enum")),
+                };
+                self.push(I::Imm { rd, v: d as u32 });
+            }
+        }
+        Ok(rd)
+    }
+
+    fn aggregate(&mut self, p: &Place, dt: TyId, k: &AggKind, ops: &[Operand]) -> R<()> {
+        let var = match k {
+            AggKind::Adt(_, v, _) => Some(*v),
+            _ => None,
+        };
+        let mut fields = Vec::new();
+        for (i, op) in ops.iter().enumerate() {
+            let (fo, ft) = match k {
+                AggKind::Array(e) => {
+                    let es = self.l(*e).size;
+                    (es * i as u32, *e)
+                }
+                _ => (self.cx.field_off(dt, var, i as u32)?, self.cx.field_ty(dt, var, i as u32)?),
+            };
+            let v = self.operand(op)?;
+            let fs = self.l(ft).size;
+            fields.push((fo, fs, v));
+        }
+        match self.place(p)? {
+            Pl::Regs(ls) => {
+                if matches!(k, AggKind::Array(_)) {
+                    return Err(unsup("an array in registers"));
+                }
+                for (fo, fs, v) in fields {
+                    let dst: Vec<Leaf> = ls.iter().copied().filter(|lf| lf.off >= fo && lf.off < fo + fs).collect();
+                    if dst.len() != v.len() {
+                        return Err(err("lir: an aggregate field of another shape"));
+                    }
+                    for (d, s) in dst.iter().zip(&v) {
+                        for w in 0..d.words() {
+                            if d.w[w] != s.w[w] {
+                                self.push(I::Copy { rd: d.w[w], rs: s.w[w] });
+                            }
+                        }
+                    }
+                }
+            }
+            Pl::Mem { base, off, ty, .. } => {
+                for (fo, fs, v) in fields {
+                    self.store(base, off + fo as i32, fs, &v);
+                }
+                if let Some(v) = var {
+                    self.set_discr(base, off, ty, v)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // arithmetic
+
+    fn rt_call(&mut self, name: &'static str, args: &[V], nret: u32) -> Vec<V> {
+        for (k, &a) in args.iter().enumerate() {
+            self.push(I::Copy { rd: V(k as u32), rs: a });
+        }
+        let mask = ((1u32 << args.len()) - 1) as u8;
+        self.push(I::Call { to: To::Ext(name), uses: mask, noret: false });
+        (0..nret)
+            .map(|k| {
+                let t = self.v();
+                self.push(I::Copy { rd: t, rs: V(k) });
+                t
+            })
+            .collect()
+    }
+
+    fn compare(&mut self, op: BinOp, a: &Operand, b: &Operand) -> R<CmpRes> {
+        let t = self.op_ty(a)?;
+        let l = self.l(t);
+        if let Some(f) = l.float {
+            return self.fcompare(op, a, b, f).map(CmpRes::Val);
+        }
+        let s = l.signed();
+        let c = |sg: Cond, un: Cond| if s { sg } else { un };
+        if l.size <= 4 {
+            let ra = self.reg(a)?;
+            let b2 = self.cmp_b2(b)?;
+            self.push(I::Test { op: Test::Cmp, rn: ra, b: b2 });
+            return Ok(CmpRes::Cond(match op {
+                BinOp::Eq => Cond::Eq,
+                BinOp::Ne => Cond::Ne,
+                BinOp::Lt => c(Cond::Lt, Cond::Lo),
+                BinOp::Le => c(Cond::Le, Cond::Ls),
+                BinOp::Gt => c(Cond::Gt, Cond::Hi),
+                _ => c(Cond::Ge, Cond::Hs),
+            }));
+        }
+        let (a0, a1) = self.reg2(a)?;
+        let (b0, b1) = self.reg2(b)?;
+        Ok(CmpRes::Cond(match op {
+            BinOp::Eq | BinOp::Ne => {
+                self.push(I::Cmp64Eq { a0, a1, b0, b1 });
+                if op == BinOp::Eq {
+                    Cond::Eq
+                } else {
+                    Cond::Ne
+                }
+            }
+            BinOp::Lt | BinOp::Ge => {
+                let t = self.v();
+                self.push(I::Test { op: Test::Cmp, rn: a0, b: B2::R(b0) });
+                self.push(I::Dp { op: Dp::Sbc, s: true, rd: t, rn: a1, b: B2::R(b1) });
+                if op == BinOp::Lt {
+                    c(Cond::Lt, Cond::Lo)
+                } else {
+                    c(Cond::Ge, Cond::Hs)
+                }
+            }
+            _ => {
+                let t = self.v();
+                self.push(I::Test { op: Test::Cmp, rn: b0, b: B2::R(a0) });
+                self.push(I::Dp { op: Dp::Sbc, s: true, rd: t, rn: b1, b: B2::R(a1) });
+                if op == BinOp::Gt {
+                    c(Cond::Lt, Cond::Lo)
+                } else {
+                    c(Cond::Ge, Cond::Hs)
+                }
+            }
+        }))
+    }
+
+    fn fcompare(&mut self, op: BinOp, a: &Operand, b: &Operand, f: FloatTy) -> R<V> {
+        let d = f == FloatTy::F64;
+        let (a0, a1) = self.reg2(a)?;
+        let (b0, b1) = self.reg2(b)?;
+        let name = match (op, d) {
+            (BinOp::Eq | BinOp::Ne, false) => "__aeabi_fcmpeq",
+            (BinOp::Lt, false) => "__aeabi_fcmplt",
+            (BinOp::Le, false) => "__aeabi_fcmple",
+            (BinOp::Gt, false) => "__aeabi_fcmpgt",
+            (BinOp::Ge, false) => "__aeabi_fcmpge",
+            (BinOp::Eq | BinOp::Ne, true) => "__aeabi_dcmpeq",
+            (BinOp::Lt, true) => "__aeabi_dcmplt",
+            (BinOp::Le, true) => "__aeabi_dcmple",
+            (BinOp::Gt, true) => "__aeabi_dcmpgt",
+            (BinOp::Ge, true) => "__aeabi_dcmpge",
+            _ => return Err(err("a float comparison that isn't one")),
+        };
+        let r = if d { self.rt_call(name, &[a0, a1, b0, b1], 1) } else { self.rt_call(name, &[a0, b0], 1) };
+        if op == BinOp::Ne {
+            let t = self.v();
+            self.push(I::Dp { op: Dp::Eor, s: false, rd: t, rn: r[0], b: B2::Imm(1) });
+            return Ok(t);
+        }
+        Ok(r[0])
+    }
+
+    fn binop(&mut self, p: &Place, dl: L, op: BinOp, a: &Operand, b: &Operand) -> R<()> {
+        if is_cmp(op) {
+            match self.compare(op, a, b)? {
+                CmpRes::Cond(c) => {
+                    let rd = self.dst(p);
+                    self.push(I::SetCond { rd, c });
+                    return self.put(p, dl, rd, rd);
+                }
+                CmpRes::Val(v) => return self.put(p, dl, v, v),
+            }
+        }
+        let t = self.op_ty(a)?;
+        let l = self.l(t);
+        if let Some(f) = l.float {
+            let d = f == FloatTy::F64;
+            let (a0, a1) = self.reg2(a)?;
+            let (b0, b1) = self.reg2(b)?;
+            let name = match (op, d) {
+                (BinOp::Add, false) => "__aeabi_fadd",
+                (BinOp::Sub, false) => "__aeabi_fsub",
+                (BinOp::Mul, false) => "__aeabi_fmul",
+                (BinOp::Div, false) => "__aeabi_fdiv",
+                (BinOp::Rem, false) => "fmodf",
+                (BinOp::Add, true) => "__aeabi_dadd",
+                (BinOp::Sub, true) => "__aeabi_dsub",
+                (BinOp::Mul, true) => "__aeabi_dmul",
+                (BinOp::Div, true) => "__aeabi_ddiv",
+                (BinOp::Rem, true) => "fmod",
+                _ => return Err(err("a float operation that floats don't have")),
+            };
+            if d {
+                let r = self.rt_call(name, &[a0, a1, b0, b1], 2);
+                return self.put(p, dl, r[0], r[1]);
+            }
+            let r = self.rt_call(name, &[a0, b0], 1);
+            return self.put(p, dl, r[0], r[0]);
+        }
+        let s = l.signed();
+        if l.size > 4 {
+            let (lo, hi) = self.binop64(p, op, a, b, s)?;
+            return self.put(p, dl, lo, hi);
+        }
+        let bits = l.size * 8;
+        let rd = self.dst(p);
+        let mut norm = false;
+        match op {
+            BinOp::Add | BinOp::Sub | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                let mut dop = match op {
+                    BinOp::Add => Dp::Add,
+                    BinOp::Sub => Dp::Sub,
+                    BinOp::BitAnd => Dp::And,
+                    BinOp::BitOr => Dp::Orr,
+                    _ => Dp::Eor,
+                };
+                let (mut x, mut y) = (a, b);
+                if self.imm_of(a).is_some() && self.imm_of(b).is_none() {
+                    if op == BinOp::Sub {
+                        dop = Dp::Rsb;
+                    }
+                    (x, y) = (b, a);
+                }
+                let ra = self.reg(x)?;
+                let b2 = self.b2(dop, false, y)?;
+                self.push(I::Dp { op: dop, s: false, rd, rn: ra, b: b2 });
+                norm = matches!(op, BinOp::Add | BinOp::Sub);
+            }
+            BinOp::Mul => {
+                let ra = self.reg(a)?;
+                let rb = self.reg(b)?;
+                self.push(I::Mul { rd, rn: ra, rm: rb });
+                norm = true;
+            }
+            BinOp::Div | BinOp::Rem => {
+                let ra = self.reg(a)?;
+                let rb = self.reg(b)?;
+                if op == BinOp::Div {
+                    self.push(I::Div { s, rd, rn: ra, rm: rb });
+                } else {
+                    let q = self.v();
+                    self.push(I::Div { s, rd: q, rn: ra, rm: rb });
+                    self.push(I::Mls { rd, rn: q, rm: rb, ra });
+                }
+            }
+            BinOp::Shl | BinOp::Shr => {
+                let ra = self.reg(a)?;
+                let k = match (op, s) {
+                    (BinOp::Shl, _) => ShiftKind::Lsl,
+                    (_, true) => ShiftKind::Asr,
+                    _ => ShiftKind::Lsr,
+                };
+                match self.imm_of(b) {
+                    Some(v) if v & (bits - 1) != 0 => {
+                        self.push(I::Shift { k, s: false, rd, rm: ra, n: (v & (bits - 1)) as u8 });
+                    }
+                    Some(_) => self.push(I::Copy { rd, rs: ra }),
+                    None => {
+                        let (b0, _) = self.reg2(b)?;
+                        let m = self.v();
+                        self.push(I::Dp { op: Dp::And, s: false, rd: m, rn: b0, b: B2::Imm(bits - 1) });
+                        self.push(I::ShiftReg { k, s: false, rd, rn: ra, rm: m });
+                    }
+                }
+                norm = op == BinOp::Shl;
+            }
+            _ => return Err(err("lir: a binary operation that isn't one")),
+        }
+        if norm {
+            let t = self.op_ty(a)?;
+            self.norm(rd, t);
+        }
+        self.put(p, dl, rd, rd)
+    }
+
+    /// (lo, hi) = a op b on 64 bits.
+    fn binop64(&mut self, p: &Place, op: BinOp, a: &Operand, b: &Operand, s: bool) -> R<(V, V)> {
+        let (a0, a1) = self.reg2(a)?;
+        match op {
+            BinOp::Shl | BinOp::Shr => {
+                let k = match (op, s) {
+                    (BinOp::Shl, _) => ShiftKind::Lsl,
+                    (_, true) => ShiftKind::Asr,
+                    _ => ShiftKind::Lsr,
+                };
+                if let Some(n) = self.imm_of(b) {
+                    return Ok(self.shift64_const(k, a0, a1, n & 63));
+                }
+                let (b0, _) = self.reg2(b)?;
+                let m = self.v();
+                self.push(I::Dp { op: Dp::And, s: false, rd: m, rn: b0, b: B2::Imm(63) });
+                let name = match k {
+                    ShiftKind::Lsl => "__aeabi_llsl",
+                    ShiftKind::Asr => "__aeabi_lasr",
+                    _ => "__aeabi_llsr",
+                };
+                let r = self.rt_call(name, &[a0, a1, m], 2);
+                return Ok((r[0], r[1]));
+            }
+            _ => {}
+        }
+        let (b0, b1) = self.reg2(b)?;
+        let (lo, hi) = match (op, self.reg_dest2(p)) {
+            (BinOp::Add | BinOp::Sub | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor, Some(d)) => d,
+            _ => (self.v(), self.v()),
+        };
+        match op {
+            BinOp::Add | BinOp::Sub => {
+                let (l, h) = if op == BinOp::Add { (Dp::Add, Dp::Adc) } else { (Dp::Sub, Dp::Sbc) };
+                self.push(I::Dp { op: l, s: true, rd: lo, rn: a0, b: B2::R(b0) });
+                self.push(I::Dp { op: h, s: false, rd: hi, rn: a1, b: B2::R(b1) });
+            }
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                let d = match op {
+                    BinOp::BitAnd => Dp::And,
+                    BinOp::BitOr => Dp::Orr,
+                    _ => Dp::Eor,
+                };
+                self.push(I::Dp { op: d, s: false, rd: lo, rn: a0, b: B2::R(b0) });
+                self.push(I::Dp { op: d, s: false, rd: hi, rn: a1, b: B2::R(b1) });
+            }
+            BinOp::Mul => {
+                self.push(I::Mull { op: Mull::Umull, lo, hi, rn: a0, rm: b0 });
+                self.push(I::Mla { rd: hi, rn: a0, rm: b1, ra: hi });
+                self.push(I::Mla { rd: hi, rn: a1, rm: b0, ra: hi });
+            }
+            BinOp::Div | BinOp::Rem => {
+                let r = self.rt_call(if s { "__aeabi_ldivmod" } else { "__aeabi_uldivmod" }, &[a0, a1, b0, b1], 4);
+                return Ok(if op == BinOp::Div { (r[0], r[1]) } else { (r[2], r[3]) });
+            }
+            _ => return Err(err("lir: a binary operation that isn't one")),
+        }
+        Ok((lo, hi))
+    }
+
+    fn shift64_const(&mut self, k: ShiftKind, a0: V, a1: V, n: u32) -> (V, V) {
+        let (lo, hi) = (self.v(), self.v());
+        if n == 0 {
+            self.push(I::Copy { rd: lo, rs: a0 });
+            self.push(I::Copy { rd: hi, rs: a1 });
+            return (lo, hi);
+        }
+        let sh = |v: V, kind: ShiftKind, amt: u32| B2::Sh(v, Shift { kind, amt: amt as u8 });
+        match k {
+            ShiftKind::Lsl if n < 32 => {
+                let t = self.v();
+                self.push(I::Shift { k: ShiftKind::Lsl, s: false, rd: t, rm: a1, n: n as u8 });
+                self.push(I::Dp { op: Dp::Orr, s: false, rd: hi, rn: t, b: sh(a0, ShiftKind::Lsr, 32 - n) });
+                self.push(I::Shift { k: ShiftKind::Lsl, s: false, rd: lo, rm: a0, n: n as u8 });
+            }
+            ShiftKind::Lsl => {
+                if n == 32 {
+                    self.push(I::Copy { rd: hi, rs: a0 });
+                } else {
+                    self.push(I::Shift { k: ShiftKind::Lsl, s: false, rd: hi, rm: a0, n: (n - 32) as u8 });
+                }
+                self.push(I::Imm { rd: lo, v: 0 });
+            }
+            _ if n < 32 => {
+                let t = self.v();
+                self.push(I::Shift { k: ShiftKind::Lsr, s: false, rd: t, rm: a0, n: n as u8 });
+                self.push(I::Dp { op: Dp::Orr, s: false, rd: lo, rn: t, b: sh(a1, ShiftKind::Lsl, 32 - n) });
+                self.push(I::Shift { k, s: false, rd: hi, rm: a1, n: n as u8 });
+            }
+            _ => {
+                if n == 32 {
+                    self.push(I::Copy { rd: lo, rs: a1 });
+                } else {
+                    self.push(I::Shift { k, s: false, rd: lo, rm: a1, n: (n - 32) as u8 });
+                }
+                if k == ShiftKind::Asr {
+                    self.push(I::Shift { k: ShiftKind::Asr, s: false, rd: hi, rm: a1, n: 31 });
+                } else {
+                    self.push(I::Imm { rd: hi, v: 0 });
+                }
+            }
+        }
+        (lo, hi)
+    }
+
+    fn ovf_at(&mut self, c: Cond, ovf: Ovf) -> Option<V> {
+        match ovf {
+            Ovf::Branch(l) => {
+                self.push(I::Bc(c, l));
+                None
+            }
+            Ovf::Flag => {
+                let t = self.v();
+                self.push(I::SetCond { rd: t, c });
+                Some(t)
+            }
+        }
+    }
+
+    /// a op b with the overflow reported through `ovf`.
+    fn checked(&mut self, op: BinOp, a: &Operand, b: &Operand, ovf: Ovf) -> R<Res> {
+        let t = self.op_ty(a)?;
+        let l = self.l(t);
+        let s = l.signed();
+        let size = l.size;
+        match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul if size <= 4 => {
+                let wide = size == 4;
+                let rd = self.v();
+                if op == BinOp::Mul {
+                    let ra = self.reg(a)?;
+                    let rb = self.reg(b)?;
+                    if wide {
+                        let hi = self.v();
+                        if s {
+                            self.push(I::Mull { op: Mull::Smull, lo: rd, hi, rn: ra, rm: rb });
+                            self.push(I::Test { op: Test::Cmp, rn: hi, b: B2::Sh(rd, Shift { kind: ShiftKind::Asr, amt: 31 }) });
+                        } else {
+                            self.push(I::Mull { op: Mull::Umull, lo: rd, hi, rn: ra, rm: rb });
+                            self.push(I::Test { op: Test::Cmp, rn: hi, b: B2::Imm(0) });
+                        }
+                        let flag = self.ovf_at(Cond::Ne, ovf);
+                        return Ok(Res { lo: rd, hi: rd, flag });
+                    }
+                    self.push(I::Mul { rd, rn: ra, rm: rb });
+                } else {
+                    let dop = if op == BinOp::Add { Dp::Add } else { Dp::Sub };
+                    let ra = self.reg(a)?;
+                    let b2 = self.b2(dop, wide, b)?;
+                    self.push(I::Dp { op: dop, s: wide, rd, rn: ra, b: b2 });
+                    if wide {
+                        let c = match (op, s) {
+                            (_, true) => Cond::Vs,
+                            (BinOp::Add, false) => Cond::Hs,
+                            _ => Cond::Lo,
+                        };
+                        let flag = self.ovf_at(c, ovf);
+                        return Ok(Res { lo: rd, hi: rd, flag });
+                    }
+                }
+                // 8 and 16 bits: computed in 32, then a range check
+                let t = self.v();
+                if s {
+                    self.push(I::Ext { op: if size == 1 { Ext::Sxtb } else { Ext::Sxth }, rd: t, rm: rd });
+                    self.push(I::Test { op: Test::Cmp, rn: t, b: B2::R(rd) });
+                } else {
+                    self.push(I::Shift { k: ShiftKind::Lsr, s: true, rd: t, rm: rd, n: (size * 8) as u8 });
+                }
+                let flag = self.ovf_at(Cond::Ne, ovf);
+                Ok(Res { lo: rd, hi: rd, flag })
+            }
+            BinOp::Add | BinOp::Sub => {
+                let (a0, a1) = self.reg2(a)?;
+                let (b0, b1) = self.reg2(b)?;
+                let (lo, hi) = (self.v(), self.v());
+                let (dl, dh) = if op == BinOp::Add { (Dp::Add, Dp::Adc) } else { (Dp::Sub, Dp::Sbc) };
+                self.push(I::Dp { op: dl, s: true, rd: lo, rn: a0, b: B2::R(b0) });
+                self.push(I::Dp { op: dh, s: true, rd: hi, rn: a1, b: B2::R(b1) });
+                let c = match (op, s) {
+                    (_, true) => Cond::Vs,
+                    (BinOp::Add, false) => Cond::Hs,
+                    _ => Cond::Lo,
+                };
+                let flag = self.ovf_at(c, ovf);
+                Ok(Res { lo, hi, flag })
+            }
+            BinOp::Mul => {
+                let (a0, a1) = self.reg2(a)?;
+                let (b0, b1) = self.reg2(b)?;
+                let r = self.rt_call(if s { "__rsc_mulo_i64" } else { "__rsc_mulo_u64" }, &[a0, a1, b0, b1], 3);
+                let flag = match ovf {
+                    Ovf::Branch(l) => {
+                        self.push(I::Cbz { nz: true, rn: r[2], l });
+                        None
+                    }
+                    Ovf::Flag => Some(r[2]),
+                };
+                Ok(Res { lo: r[0], hi: r[1], flag })
+            }
+            BinOp::Shl | BinOp::Shr => {
+                let bt = self.op_ty(b)?;
+                let b64 = self.l(bt).size > 4;
+                let bits = size * 8;
+                let k = match (op, s) {
+                    (BinOp::Shl, _) => ShiftKind::Lsl,
+                    (_, true) => ShiftKind::Asr,
+                    _ => ShiftKind::Lsr,
+                };
+                let (b0, b1) = self.reg2(b)?;
+                // the amount's check first
+                let flag = match ovf {
+                    Ovf::Branch(l) => {
+                        if b64 {
+                            self.push(I::Cbz { nz: true, rn: b1, l });
+                        }
+                        self.push(I::Test { op: Test::Cmp, rn: b0, b: B2::Imm(bits) });
+                        self.push(I::Bc(Cond::Hs, l));
+                        None
+                    }
+                    Ovf::Flag => {
+                        let f = self.v();
+                        self.push(I::Test { op: Test::Cmp, rn: b0, b: B2::Imm(bits) });
+                        self.push(I::SetCond { rd: f, c: Cond::Hs });
+                        if b64 {
+                            let g = self.v();
+                            self.push(I::Dp { op: Dp::Orr, s: false, rd: g, rn: f, b: B2::R(b1) });
+                            // nonzero when either: compare with 0
+                            let h = self.v();
+                            self.push(I::Test { op: Test::Cmp, rn: g, b: B2::Imm(0) });
+                            self.push(I::SetCond { rd: h, c: Cond::Ne });
+                            Some(h)
+                        } else {
+                            Some(f)
+                        }
+                    }
+                };
+                if size <= 4 {
+                    let ra = self.reg(a)?;
+                    let rd = self.v();
+                    let m = self.v();
+                    self.push(I::Dp { op: Dp::And, s: false, rd: m, rn: b0, b: B2::Imm(bits - 1) });
+                    self.push(I::ShiftReg { k, s: false, rd, rn: ra, rm: m });
+                    if k == ShiftKind::Lsl {
+                        self.norm(rd, t);
+                    }
+                    return Ok(Res { lo: rd, hi: rd, flag });
+                }
+                let (a0, a1) = self.reg2(a)?;
+                if let Some(n) = self.imm_of(b) {
+                    let (lo, hi) = self.shift64_const(k, a0, a1, n & 63);
+                    return Ok(Res { lo, hi, flag });
+                }
+                let m = self.v();
+                self.push(I::Dp { op: Dp::And, s: false, rd: m, rn: b0, b: B2::Imm(63) });
+                let name = match k {
+                    ShiftKind::Lsl => "__aeabi_llsl",
+                    ShiftKind::Asr => "__aeabi_lasr",
+                    _ => "__aeabi_llsr",
+                };
+                let r = self.rt_call(name, &[a0, a1, m], 2);
+                Ok(Res { lo: r[0], hi: r[1], flag })
+            }
+            _ => Err(err("CheckedBinOp of an operation that isn't checked")),
+        }
+    }
+
+    fn unop(&mut self, p: &Place, dl: L, op: UnOp, a: &Operand) -> R<()> {
+        let t = self.op_ty(a)?;
+        let l = self.l(t);
+        if l.size > 4 {
+            let (a0, a1) = self.reg2(a)?;
+            let (lo, hi) = (self.v(), self.v());
+            match op {
+                UnOp::Not => {
+                    self.push(I::Mvn { rd: lo, rm: a0 });
+                    self.push(I::Mvn { rd: hi, rm: a1 });
+                }
+                UnOp::Neg if l.float.is_some() => {
+                    self.push(I::Copy { rd: lo, rs: a0 });
+                    self.push(I::Dp { op: Dp::Eor, s: false, rd: hi, rn: a1, b: B2::Imm(0x8000_0000) });
+                }
+                UnOp::Neg => {
+                    let z = self.v();
+                    self.push(I::Imm { rd: z, v: 0 });
+                    self.push(I::Dp { op: Dp::Rsb, s: true, rd: lo, rn: a0, b: B2::Imm(0) });
+                    self.push(I::Dp { op: Dp::Sbc, s: false, rd: hi, rn: z, b: B2::R(a1) });
+                }
+            }
+            return self.put(p, dl, lo, hi);
+        }
+        let ra = self.reg(a)?;
+        let rd = self.dst(p);
+        let mut norm = false;
+        match op {
+            UnOp::Not if matches!(self.cx.tcx.kind(t), TyKind::Bool) => {
+                self.push(I::Dp { op: Dp::Eor, s: false, rd, rn: ra, b: B2::Imm(1) });
+            }
+            UnOp::Not => {
+                self.push(I::Mvn { rd, rm: ra });
+                norm = true;
+            }
+            UnOp::Neg if l.float.is_some() => {
+                self.push(I::Dp { op: Dp::Eor, s: false, rd, rn: ra, b: B2::Imm(0x8000_0000) });
+            }
+            UnOp::Neg => {
+                self.push(I::Dp { op: Dp::Rsb, s: false, rd, rn: ra, b: B2::Imm(0) });
+                norm = true;
+            }
+        }
+        if norm {
+            self.norm(rd, t);
+        }
+        self.put(p, dl, rd, rd)
+    }
+
+    fn cast(&mut self, p: &Place, k: CastKind, a: &Operand, to: TyId) -> R<()> {
+        let ft = self.op_ty(a)?;
+        let fl = self.l(ft);
+        let tl = self.l(to);
+        match k {
+            CastKind::IntToInt => {
+                let (a0, a1) = self.reg2(a)?;
+                let fs = fl.signed() && !matches!(self.cx.tcx.kind(ft), TyKind::Bool | TyKind::Char);
+                let ts = tl.signed();
+                if tl.size > 4 {
+                    if fl.size > 4 {
+                        return self.put(p, tl, a0, a1);
+                    }
+                    let hi = self.v();
+                    if fs {
+                        self.push(I::Shift { k: ShiftKind::Asr, s: false, rd: hi, rm: a0, n: 31 });
+                    } else {
+                        self.push(I::Imm { rd: hi, v: 0 });
+                    }
+                    return self.put(p, tl, a0, hi);
+                }
+                // to 32 bits or less: the low word, normalized for `to`
+                let keep = tl.size >= 4 || (fl.size < tl.size && (!fs || ts));
+                if keep || matches!(self.cx.tcx.kind(to), TyKind::Bool) {
+                    return self.put(p, tl, a0, a0);
+                }
+                let rd = self.dst(p);
+                let e = ext_for(tl.size, ts).ok_or_else(|| err("lir: an extension to a size that has none"))?;
+                self.push(I::Ext { op: e, rd, rm: a0 });
+                self.put(p, tl, rd, rd)
+            }
+            CastKind::IntToFloat => {
+                let (a0, a1) = self.reg2(a)?;
+                let d = tl.float == Some(FloatTy::F64);
+                let name = match (fl.size > 4, fl.signed(), d) {
+                    (false, true, false) => "__aeabi_i2f",
+                    (false, false, false) => "__aeabi_ui2f",
+                    (true, true, false) => "__aeabi_l2f",
+                    (true, false, false) => "__aeabi_ul2f",
+                    (false, true, true) => "__aeabi_i2d",
+                    (false, false, true) => "__aeabi_ui2d",
+                    (true, true, true) => "__aeabi_l2d",
+                    (true, false, true) => "__aeabi_ul2d",
+                };
+                let args: Vec<V> = if fl.size > 4 { vec![a0, a1] } else { vec![a0] };
+                let r = self.rt_call(name, &args, if d { 2 } else { 1 });
+                let hi = *r.last().unwrap();
+                self.put(p, tl, r[0], hi)
+            }
+            CastKind::FloatToInt => {
+                let (a0, a1) = self.reg2(a)?;
+                let it = match self.cx.tcx.kind(to) {
+                    TyKind::Int(i) => *i,
+                    TyKind::Char => IntTy::U32,
+                    TyKind::Bool => IntTy::U8,
+                    _ => return Err(err("FloatToInt to a type that is not an integer")),
+                };
+                let d = fl.size > 4;
+                let name = match (d, it) {
+                    (true, IntTy::I8) => "rs_f64_to_i8",
+                    (true, IntTy::I16) => "rs_f64_to_i16",
+                    (true, IntTy::I32 | IntTy::Isize) => "rs_f64_to_i32",
+                    (true, IntTy::I64) => "rs_f64_to_i64",
+                    (true, IntTy::U8) => "rs_f64_to_u8",
+                    (true, IntTy::U16) => "rs_f64_to_u16",
+                    (true, IntTy::U32 | IntTy::Usize) => "rs_f64_to_u32",
+                    (true, IntTy::U64) => "rs_f64_to_u64",
+                    (false, IntTy::I8) => "rs_f32_to_i8",
+                    (false, IntTy::I16) => "rs_f32_to_i16",
+                    (false, IntTy::I32 | IntTy::Isize) => "rs_f32_to_i32",
+                    (false, IntTy::I64) => "rs_f32_to_i64",
+                    (false, IntTy::U8) => "rs_f32_to_u8",
+                    (false, IntTy::U16) => "rs_f32_to_u16",
+                    (false, IntTy::U32 | IntTy::Usize) => "rs_f32_to_u32",
+                    (false, IntTy::U64) => "rs_f32_to_u64",
+                };
+                let args: Vec<V> = if d { vec![a0, a1] } else { vec![a0] };
+                let r = self.rt_call(name, &args, if tl.size > 4 { 2 } else { 1 });
+                let hi = *r.last().unwrap();
+                if tl.size < 4 {
+                    // the C helpers' narrow results, normalized
+                    self.norm(r[0], to);
+                }
+                self.put(p, tl, r[0], hi)
+            }
+            CastKind::FloatToFloat => {
+                let (a0, a1) = self.reg2(a)?;
+                match (fl.size, tl.size) {
+                    (4, 8) => {
+                        let r = self.rt_call("__aeabi_f2d", &[a0], 2);
+                        self.put(p, tl, r[0], r[1])
+                    }
+                    (8, 4) => {
+                        let r = self.rt_call("__aeabi_d2f", &[a0, a1], 1);
+                        self.put(p, tl, r[0], r[0])
+                    }
+                    _ => self.put(p, tl, a0, a1),
+                }
+            }
+            CastKind::Unsize => {
+                let (a0, a1) = self.reg2(a)?;
+                if fl.class == Class::Pair {
+                    return self.put(p, tl, a0, a1);
+                }
+                let pt = pointee(self.cx, ft)?;
+                let n = match self.cx.tcx.kind(pt) {
+                    TyKind::Array(_, n) => *n,
+                    _ => return Err(err("Unsize of a pointer to something that is not an array")),
+                };
+                let len = self.v();
+                self.push(I::Imm { rd: len, v: n });
+                self.put(p, tl, a0, len)
+            }
+            CastKind::FnToPtr => {
+                let f = match a {
+                    Operand::Const(Const { kind: ConstKind::FnAddr(f), .. }) => Some(*f),
+                    _ => match self.cx.tcx.kind(ft) {
+                        TyKind::FnDef(f, _) => Some(*f),
+                        _ => None,
+                    },
+                };
+                match f {
+                    Some(f) => {
+                        let s = *self.cx.fns.get(f.0 as usize).ok_or_else(|| err("fn id out of range"))?;
+                        let r = self.v();
+                        self.push(I::Addr { rd: r, a: AddrK::Sym(s, 0) });
+                        self.put(p, tl, r, r)
+                    }
+                    None => {
+                        let (a0, a1) = self.reg2(a)?;
+                        self.put(p, tl, a0, a1)
+                    }
+                }
+            }
+            CastKind::PtrToPtr => {
+                let (a0, a1) = self.reg2(a)?;
+                let hi = if tl.size > 4 { a1 } else { a0 };
+                self.put(p, tl, a0, hi)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // blocks and terminators
+
+    fn loc_of(&self, sp: Sp) -> (u32, u32) {
+        self.cx.line_col(self.body.file, sp.lo)
+    }
+
+    fn cold_ovf(&mut self, k: u32, sp: Sp) -> Lab {
+        let loc = self.loc_of(sp);
+        for c in &self.cold {
+            if let Ck::Ovf(ck) = c.kind {
+                if ck == k && c.loc == loc {
+                    return c.lab;
+                }
+            }
+        }
+        let lab = self.f.lab();
+        self.cold.push(Cold { lab, kind: Ck::Ovf(k), loc });
+        lab
+    }
+
+    fn cold_bounds(&mut self, index: V, len: V, sp: Sp) -> Lab {
+        let loc = self.loc_of(sp);
+        let lab = self.f.lab();
+        self.cold.push(Cold { lab, kind: Ck::Bounds(index, len), loc });
+        lab
+    }
+
+    fn assert_kind(msg: &AssertKind) -> Option<u32> {
+        Some(match msg {
+            AssertKind::Overflow(op) => ovf_kind(*op),
+            AssertKind::OverflowNeg => OV_NEG,
+            AssertKind::DivByZero => OV_DIV_ZERO,
+            AssertKind::RemByZero => OV_REM_ZERO,
+            AssertKind::Bounds { .. } => return None,
+        })
+    }
+
+    fn lab(&self, b: Bb) -> R<Lab> {
+        self.labs.get(b.0 as usize).copied().ok_or_else(|| err("block out of range"))
+    }
+
+    fn goto(&mut self, b: Bb) -> R<()> {
+        let l = self.lab(b)?;
+        self.push(I::B(l));
+        Ok(())
+    }
+
+    fn block(&mut self, i: usize) -> R<()> {
+        let body = self.body;
+        let blk = &body.blocks[i];
+        if let Some((last, init)) = blk.stmts.split_last() {
+            if let StmtKind::Assign(p, rv) = &last.kind {
+                match &blk.term.kind {
+                    TermKind::Assert { cond: Operand::Copy(cp) | Operand::Move(cp), expected, msg, target } => {
+                        let copy = matches!(blk.term.kind, TermKind::Assert { cond: Operand::Copy(_), .. });
+                        for s in init {
+                            self.stmt(s)?;
+                        }
+                        if self.fused_assert(i, p, rv, cp, *expected, msg, blk.term.span, copy)? {
+                            return self.goto(*target);
+                        }
+                        self.stmt(last)?;
+                        return self.term(&blk.term);
+                    }
+                    TermKind::SwitchInt { discr, targets, otherwise } => {
+                        if let Some((hit, miss)) = self.cmp_switch(p, rv, discr, targets, *otherwise)? {
+                            for s in init {
+                                self.stmt(s)?;
+                            }
+                            let Rvalue::BinOp(op, a, b) = rv else { unreachable!() };
+                            let CmpRes::Cond(cond) = self.compare(*op, a, b)? else {
+                                return Err(err("lir: a fused float compare"));
+                            };
+                            let next = hit.0 as usize == i + 1;
+                            let (h, m) = (self.lab(hit)?, self.lab(miss)?);
+                            if next {
+                                self.push(I::Bc(cond.invert(), m));
+                                self.push(I::B(h));
+                            } else {
+                                self.push(I::Bc(cond, h));
+                                self.push(I::B(m));
+                            }
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for s in &blk.stmts {
+            self.stmt(s)?;
+        }
+        self.term(&blk.term)
+    }
+
+    fn cmp_switch(&mut self, p: &Place, rv: &Rvalue, discr: &Operand, targets: &[(u64, Bb)], otherwise: Bb) -> R<Option<(Bb, Bb)>> {
+        let Rvalue::BinOp(op, a, _) = rv else { return Ok(None) };
+        if !is_cmp(*op) || !p.proj.is_empty() || plain_local(discr) != Some(p.local) || targets.len() != 1 {
+            return Ok(None);
+        }
+        if self.uses[p.local.0 as usize] != 2 {
+            return Ok(None);
+        }
+        let t = self.op_ty(a)?;
+        if self.l(t).float.is_some() {
+            return Ok(None);
+        }
+        let (v, b) = targets[0];
+        Ok(match v {
+            0 => Some((otherwise, b)),
+            1 => Some((b, otherwise)),
+            _ => None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fused_assert(&mut self, i: usize, p: &Place, rv: &Rvalue, cp: &Place, expected: bool, msg: &AssertKind, span: Sp, copy: bool) -> R<bool> {
+        match rv {
+            Rvalue::CheckedBinOp(op, a, b) if !expected => {
+                let Some(k) = Self::assert_kind(msg) else { return Ok(false) };
+                if self.fwd[i] {
+                    let cold = self.cold_ovf(k, span);
+                    let r = self.checked(*op, a, b, Ovf::Branch(cold))?;
+                    let dt = self.place_ty(p)?;
+                    let dl = self.l(dt);
+                    self.put(p, dl, r.lo, r.hi)?;
+                    return Ok(true);
+                }
+                let mut flag = p.clone();
+                flag.proj.push(Proj::Field(1));
+                if *cp != flag {
+                    return Ok(false);
+                }
+                let cold = self.cold_ovf(k, span);
+                let r = self.checked(*op, a, b, Ovf::Branch(cold))?;
+                let mut q = p.clone();
+                q.proj.push(Proj::Field(0));
+                let rt = self.place_ty(&q)?;
+                let rl = self.l(rt);
+                self.put(&q, rl, r.lo, r.hi)?;
+                if copy && !self.elided[p.local.0 as usize] {
+                    let bt = self.place_ty(&flag)?;
+                    let bl = self.l(bt);
+                    let z = self.v();
+                    self.push(I::Imm { rd: z, v: 0 });
+                    self.put(&flag, bl, z, z)?;
+                }
+                Ok(true)
+            }
+            Rvalue::BinOp(op, a, b) if is_cmp(*op) => {
+                if cp != p {
+                    return Ok(false);
+                }
+                let t = self.op_ty(a)?;
+                let l = self.l(t);
+                if l.float.is_some() || !l.in_regs() || l.class == Class::Pair {
+                    return Ok(false);
+                }
+                let dt = self.place_ty(p)?;
+                let dl = self.l(dt);
+                if let AssertKind::Bounds { len, index } = msg {
+                    if *op == BinOp::Lt && expected && same(a, index) && same(b, len) && l.size <= 4 {
+                        let ra = self.reg(a)?;
+                        let rb = self.reg(b)?;
+                        let cold = self.cold_bounds(ra, rb, span);
+                        self.push(I::Test { op: Test::Cmp, rn: ra, b: B2::R(rb) });
+                        self.push(I::Bc(Cond::Hs, cold));
+                        if copy && !self.elided[p.local.0 as usize] {
+                            let o = self.v();
+                            self.push(I::Imm { rd: o, v: 1 });
+                            self.put(p, dl, o, o)?;
+                        }
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                let Some(k) = Self::assert_kind(msg) else { return Ok(false) };
+                let cold = self.cold_ovf(k, span);
+                if l.size <= 4 && matches!(op, BinOp::Eq | BinOp::Ne) && self.imm_of(b) == Some(0) {
+                    let ra = self.reg(a)?;
+                    let fail_on_zero = (*op == BinOp::Eq) != expected;
+                    self.push(I::Cbz { nz: !fail_on_zero, rn: ra, l: cold });
+                } else {
+                    let CmpRes::Cond(c) = self.compare(*op, a, b)? else { return Ok(false) };
+                    self.push(I::Bc(if expected { c.invert() } else { c }, cold));
+                }
+                if copy && !self.elided[p.local.0 as usize] {
+                    let o = self.v();
+                    self.push(I::Imm { rd: o, v: expected as u32 });
+                    self.put(p, dl, o, o)?;
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn term(&mut self, t: &Terminator) -> R<()> {
+        match &t.kind {
+            TermKind::Goto(b) | TermKind::Drop { target: b, .. } => self.goto(*b),
+            TermKind::Return => {
+                self.push(I::B(self.ret));
+                Ok(())
+            }
+            TermKind::Unreachable => {
+                self.push(I::Udf);
+                Ok(())
+            }
+            TermKind::SwitchInt { discr, targets, otherwise } => self.switch(discr, targets, *otherwise),
+            TermKind::Assert { cond, expected, msg, target } => {
+                let r = self.reg(cond)?;
+                let cold = match Self::assert_kind(msg) {
+                    Some(k) => self.cold_ovf(k, t.span),
+                    None => match msg {
+                        AssertKind::Bounds { len, index } => {
+                            let iv = self.reg(index)?;
+                            let lv = self.reg(len)?;
+                            self.cold_bounds(iv, lv, t.span)
+                        }
+                        _ => unreachable!(),
+                    },
+                };
+                self.push(I::Cbz { nz: !*expected, rn: r, l: cold });
+                self.goto(*target)
+            }
+            TermKind::Call { func, args, dest, target } => self.call(func, args, dest, *target),
+        }
+    }
+
+    fn switch(&mut self, discr: &Operand, targets: &[(u64, Bb)], otherwise: Bb) -> R<()> {
+        let t = self.op_ty(discr)?;
+        let l = self.l(t);
+        let other = self.lab(otherwise)?;
+        let mut labs = Vec::new();
+        for &(_, b) in targets {
+            labs.push(self.lab(b)?);
+        }
+        if l.size > 4 {
+            let (a0, a1) = self.reg2(discr)?;
+            for (i, &(v, _)) in targets.iter().enumerate() {
+                let (b0, b1) = (self.v(), self.v());
+                self.push(I::Imm { rd: b0, v: v as u32 });
+                self.push(I::Imm { rd: b1, v: (v >> 32) as u32 });
+                self.push(I::Cmp64Eq { a0, a1, b0, b1 });
+                self.push(I::Bc(Cond::Eq, labs[i]));
+            }
+            self.push(I::B(other));
+            return Ok(());
+        }
+        let r = self.reg(discr)?;
+        let norm = |v: u64| -> i64 {
+            match l.class {
+                Class::Int { size, signed: true } if size < 4 => {
+                    let sh = 64 - 8 * size as u32;
+                    ((v << sh) as i64) >> sh
+                }
+                Class::Int { signed: true, .. } => v as u32 as i32 as i64,
+                _ => v as u32 as i64,
+            }
+        };
+        let vals: Vec<i64> = targets.iter().map(|&(v, _)| norm(v)).collect();
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+        for &v in &vals {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        let n = vals.len() as i64;
+        if n >= 4 && hi - lo < 2 * n + 4 && hi - lo < 1024 {
+            let span = (hi - lo + 1) as u32;
+            let mut tab = vec![other; span as usize];
+            for (i, &v) in vals.iter().enumerate().rev() {
+                tab[(v - lo) as usize] = labs[i];
+            }
+            let mut ix = r;
+            if lo != 0 {
+                ix = self.v();
+                let d = (-lo) as u32;
+                if enc::dp_imm_ok(Dp::Add, Flags::Keep, d) {
+                    self.push(I::Dp { op: Dp::Add, s: false, rd: ix, rn: r, b: B2::Imm(d) });
+                } else {
+                    let c = self.v();
+                    self.push(I::Imm { rd: c, v: d });
+                    self.push(I::Dp { op: Dp::Add, s: false, rd: ix, rn: r, b: B2::R(c) });
+                }
+            }
+            let b2 = if enc::test_imm_ok(Test::Cmp, span) {
+                B2::Imm(span)
+            } else {
+                let c = self.v();
+                self.push(I::Imm { rd: c, v: span });
+                B2::R(c)
+            };
+            self.push(I::Test { op: Test::Cmp, rn: ix, b: b2 });
+            self.push(I::Bc(Cond::Hs, other));
+            self.push(I::Table { rn: ix, ls: tab });
+            return Ok(());
+        }
+        for (i, &v) in vals.iter().enumerate() {
+            let v = v as u32;
+            if v == 0 {
+                self.push(I::Cbz { nz: false, rn: r, l: labs[i] });
+                continue;
+            }
+            let b2 = if enc::test_imm_ok(Test::Cmp, v) {
+                B2::Imm(v)
+            } else {
+                let c = self.v();
+                self.push(I::Imm { rd: c, v });
+                B2::R(c)
+            };
+            self.push(I::Test { op: Test::Cmp, rn: r, b: b2 });
+            self.push(I::Bc(Cond::Eq, labs[i]));
+        }
+        self.push(I::B(other));
+        Ok(())
+    }
+
+    fn call(&mut self, func: &Callee, args: &[Operand], dest: &Place, target: Option<Bb>) -> R<()> {
+        let (params, ret, ext, _) = self.cx.sig(self.body, func)?;
+        if params.len() != args.len() {
+            return Err(err("call with the wrong number of arguments"));
+        }
+        let abi = self.cx.abi(&params, ret, ext);
+        if abi.ret == Ret::Indirect {
+            return Err(unsup("a call returning through memory"));
+        }
+        let mut regw: Vec<(u32, Option<V>)> = Vec::new();
+        let mut stackw: Vec<(u32, V)> = Vec::new();
+        for (i, op) in args.iter().enumerate() {
+            let locs = &abi.args[i];
+            if locs.is_empty() {
+                continue;
+            }
+            let val = self.operand(op)?;
+            let words = self.pack(&val, locs.len());
+            for (w, loc) in locs.iter().enumerate() {
+                match *loc {
+                    WLoc::Reg(r) => regw.push((r as u32, words[w])),
+                    WLoc::Stack(so) => {
+                        if let Some(v) = words[w] {
+                            stackw.push((so, v));
+                        }
+                    }
+                }
+            }
+        }
+        let to = match func {
+            Callee::Fn(f) => To::Sym(*self.cx.fns.get(f.0 as usize).ok_or_else(|| err("fn id out of range"))?),
+            Callee::Ptr(op) => match op {
+                Operand::Const(Const { kind: ConstKind::FnAddr(f), .. }) => {
+                    To::Sym(*self.cx.fns.get(f.0 as usize).ok_or_else(|| err("fn id out of range"))?)
+                }
+                _ => To::R(self.reg(op)?),
+            },
+        };
+        for (so, v) in stackw {
+            self.push(I::St { m: Mem::W, rt: v, base: Base::Out, off: so as i32 });
+        }
+        self.f.out = self.f.out.max(abi.stack);
+        let mut mask = 0u8;
+        for (r, w) in regw {
+            match w {
+                Some(v) => self.push(I::Copy { rd: V(r), rs: v }),
+                None => self.push(I::Imm { rd: V(r), v: 0 }),
+            }
+            mask |= 1 << r;
+        }
+        self.push(I::Call { to, uses: mask, noret: target.is_none() });
+        let dead = dest.proj.is_empty() && self.elided[dest.local.0 as usize];
+        if let (Ret::Regs(n), false) = (abi.ret, dead) {
+            let rt = self.place_ty(dest)?;
+            match self.place(dest)? {
+                Pl::Regs(ls) => {
+                    let words: Vec<V> = (0..n).map(V).collect();
+                    self.unpack(&words, &ls);
+                    if ext {
+                        if let [lf] = ls.as_slice() {
+                            if lf.l.size < 4 {
+                                self.norm(lf.w[0], rt);
+                            }
+                        }
+                    }
+                }
+                Pl::Mem { .. } => {
+                    let mut val = self.fresh(rt)?;
+                    let words: Vec<V> = (0..n).map(V).collect();
+                    self.unpack(&words, &val);
+                    if ext {
+                        if let [lf] = val.as_mut_slice() {
+                            if lf.l.size < 4 {
+                                let w = lf.w[0];
+                                self.norm(w, rt);
+                            }
+                        }
+                    }
+                    self.write(dest, &val)?;
+                }
+            }
+        }
+        if let Some(b) = target {
+            self.goto(b)?;
+        }
+        Ok(())
+    }
+
+    fn cold_blocks(&mut self) -> R<()> {
+        let cold = core::mem::take(&mut self.cold);
+        for c in cold {
+            self.push(I::Bind(c.lab));
+            match c.kind {
+                Ck::Ovf(k) => {
+                    self.push(I::Imm { rd: V(0), v: k });
+                    self.push(I::Addr { rd: V(1), a: AddrK::Loc(c.loc.0, c.loc.1) });
+                    self.push(I::Call { to: To::Ext("rs_panic_overflow"), uses: 0b11, noret: true });
+                }
+                Ck::Bounds(i, l) => {
+                    self.push(I::Copy { rd: V(0), rs: i });
+                    self.push(I::Copy { rd: V(1), rs: l });
+                    self.push(I::Addr { rd: V(2), a: AddrK::Loc(c.loc.0, c.loc.1) });
+                    self.push(I::Call { to: To::Ext("rs_panic_bounds"), uses: 0b111, noret: true });
+                }
+            }
+        }
+        Ok(())
+    }
+}

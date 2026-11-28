@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # run.sh: the differential harness (plan section 8), from the host.
 #
-#   rsc/harness/run.sh [run-pass|borrowck|all] [--bless] [--milestone M1] [--regalloc=off] [--only NAME...]
+#   rsc/harness/run.sh [run-pass|borrowck|all] [--bless] [--milestone M1] [--regalloc=off|lir] [--only NAME...]
 #
 # --regalloc=off compiles the candidates with -Z regalloc=off (every local
 # in a frame slot: lowering v0), so both code generation paths stay
-# covered; RSC_FLAGS adds other rsc options.
+# covered; --regalloc=lir with the LIR (virtual registers) where it
+# handles a function. RSC_FLAGS adds other rsc options.
 #
 # run-pass (rsc/tests/run-pass/):
 #   1. the oracle: host rustc (the pinned toolchain, rust-toolchain.toml) for
@@ -48,7 +49,7 @@ args=()
 RSC_FLAGS=${RSC_FLAGS:-}
 for a in "$@"; do
 	case $a in
-	--regalloc=off) RSC_FLAGS="$RSC_FLAGS -Z regalloc=off" ;;
+	--regalloc=*) RSC_FLAGS="$RSC_FLAGS -Z regalloc=${a#--regalloc=}" ;;
 	*) args+=("$a") ;;
 	esac
 done

@@ -76,6 +76,9 @@ use crate::ir::*;
 use crate::syntax::ast::Sp;
 use crate::ty::{DataDef, FloatTy, FnId, FnKind, IntTy, TyId, TyKind, Tcx};
 
+mod isel;
+mod lir;
+
 type R<T> = Result<T, String>;
 
 const R0: Reg = Reg::R0;
@@ -2730,11 +2733,31 @@ pub struct CgOpts {
     /// Keep scalar locals in registers (linear scan); off: every local
     /// in a frame slot (lowering v0, `-Z regalloc=off`).
     pub regalloc: bool,
+    /// Lower through the LIR (virtual registers, `-Z regalloc=lir`)
+    /// where it handles the function, else as `regalloc` says.
+    pub lir: bool,
 }
 
 impl Default for CgOpts {
     fn default() -> CgOpts {
-        CgOpts { regalloc: true }
+        CgOpts { regalloc: true, lir: false }
+    }
+}
+
+/// Lower one body through the LIR: None when it isn't handled yet.
+fn lower_body_lir(cx: &mut Cx, body: &Body) -> R<Option<crate::codegen::thumb::asm::Code>> {
+    let mut f = match isel::select(cx, body) {
+        Ok(f) => f,
+        Err(e) if isel::unsupported(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut reserve = false;
+    loop {
+        let regs = lir::allocate(&mut f, reserve)?;
+        match lir::emit(cx, &f, &regs, reserve) {
+            Err(e) if !reserve && e.contains("reserved r12") => reserve = true,
+            r => return r.map(Some),
+        }
     }
 }
 
@@ -2743,6 +2766,8 @@ impl Default for CgOpts {
 pub struct Stats {
     pub text: u32,
     pub functions: u32,
+    /// of them, lowered through the LIR
+    pub lir_functions: u32,
 }
 
 /// Compile the crate: one object with every body. `srcs[i]` is the text
@@ -2807,7 +2832,16 @@ pub fn compile(tcx: &mut Tcx, bodies: &[Body], srcs: &[&[u8]], opts: &CgOpts) ->
         if defined[i] {
             return Err(err("two bodies for one function"));
         }
-        let code = lower_body(&mut cx, b, opts).map_err(|mut e| {
+        let lir = if opts.lir { lower_body_lir(&mut cx, b) } else { Ok(None) };
+        let code = lir
+            .and_then(|c| match c {
+                Some(c) => {
+                    stats.lir_functions += 1;
+                    Ok(c)
+                }
+                None => lower_body(&mut cx, b, opts),
+            })
+            .map_err(|mut e| {
             e.push_str(" (in ");
             e.push_str(&cx.tcx.fns[i].symbol);
             e.push(')');
