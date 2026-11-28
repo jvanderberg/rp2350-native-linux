@@ -138,6 +138,10 @@ pub struct AdtDef {
     pub is_copy: bool,
     /// The type has a user `impl Drop` (E0509; drop-liveness).
     pub has_drop: bool,
+    /// That impl's `drop(&mut self)`, generic over the ADT's parameters
+    /// (instances of it are what drop glue calls). Some for every source
+    /// `impl Drop` (test ADTs may set `has_drop` alone).
+    pub drop_fn: Option<FnId>,
     pub span: Sp,
     pub file: FileId,
     /// Type parameters: `Adt(a, args)` has this many args, and the field
@@ -307,6 +311,13 @@ pub struct Tcx {
     /// The ADTs with lifetime parameters, in `AdtId` order (look up with
     /// [`Tcx::adt_regions`]).
     pub adt_regions: Vec<AdtRegions>,
+    /// Drop glue: for **every** concrete type that needs a drop, its
+    /// `rs.drop.N`, a synthesized `fn(&mut T)` that runs the type's `impl
+    /// Drop` (if any), then drops its fields (or variant fields, or
+    /// elements). Sorted by type; look up with [`Tcx::drop_glue_of`]. A
+    /// miss means the type needs no drop. Filled by semantic analysis
+    /// before any body with a `Drop` of the type reaches the sink.
+    pub drop_glue: Vec<(TyId, FnId)>,
     /// `intern`'s hash table: open addressing, 0 = empty, else index + 1.
     /// Private to `intern`.
     #[doc(hidden)]
@@ -429,6 +440,78 @@ impl Tcx {
             TyKind::Array(x, _) => self.is_copy(*x),
             TyKind::Adt(a, args) => self.adt(*a).is_copy && args.iter().all(|&x| self.is_copy(x)),
         }
+    }
+    /// Whether dropping a value of `t` runs code: an ADT with an `impl
+    /// Drop`, or something holding one. None when that depends on a
+    /// `Param` (in a generic body; known after instantiation).
+    pub fn needs_drop(&self, t: TyId) -> Option<bool> {
+        let mut frames: Vec<(Vec<TyId>, usize)> = Vec::new();
+        self.needs_drop_in(t, &mut frames, usize::MAX)
+    }
+    /// `needs_drop` of `t` in context `cx`: `frames[cx]` holds the
+    /// arguments of the ADT whose field `t` is (its `Param(n)`), each a type
+    /// in context `frames[cx].1` (usize::MAX: the outermost, whose `Param`s
+    /// are unknown).
+    fn needs_drop_in(&self, t: TyId, frames: &mut Vec<(Vec<TyId>, usize)>, cx: usize) -> Option<bool> {
+        match self.kind(t) {
+            TyKind::Param(n) => {
+                if cx == usize::MAX {
+                    return None;
+                }
+                let (a, up) = match frames[cx].0.get(*n as usize) {
+                    Some(&a) => (a, frames[cx].1),
+                    None => return None,
+                };
+                self.needs_drop_in(a, frames, up)
+            }
+            TyKind::Tuple(ts) => {
+                let ts = ts.clone();
+                let mut r = Some(false);
+                for x in ts {
+                    match self.needs_drop_in(x, frames, cx) {
+                        Some(true) => return Some(true),
+                        None => r = None,
+                        Some(false) => {}
+                    }
+                }
+                r
+            }
+            TyKind::Array(_, 0) => Some(false),
+            TyKind::Array(x, _) => self.needs_drop_in(*x, frames, cx),
+            TyKind::Adt(a, xs) => {
+                let d = self.adt(*a);
+                if d.has_drop {
+                    return Some(true);
+                }
+                if frames.len() > 64 {
+                    // deeper than any real type: say yes (a Drop too many is
+                    // elaborated away; one too few would leak)
+                    return Some(true);
+                }
+                frames.push((xs.clone(), cx));
+                let k = frames.len() - 1;
+                let mut r = Some(false);
+                'v: for v in d.variants.iter() {
+                    for f in v.fields.iter() {
+                        match self.needs_drop_in(f.ty, frames, k) {
+                            Some(true) => {
+                                r = Some(true);
+                                break 'v;
+                            }
+                            None => r = None,
+                            Some(false) => {}
+                        }
+                    }
+                }
+                frames.truncate(k);
+                r
+            }
+            _ => Some(false),
+        }
+    }
+    /// The drop glue of concrete type `t` (None: it needs no drop).
+    pub fn drop_glue_of(&self, t: TyId) -> Option<FnId> {
+        self.drop_glue.binary_search_by_key(&t, |x| x.0).ok().map(|i| self.drop_glue[i].1)
     }
     /// `is_copy` inside a generic item, where `Param(n)` is Copy iff bit
     /// n of `copy_params` is set (`FnDef::copy_params`).

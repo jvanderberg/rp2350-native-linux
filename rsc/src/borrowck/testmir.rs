@@ -346,6 +346,7 @@ impl Parser {
             variants: Vec::new(),
             is_copy: copy,
             has_drop: drop,
+            drop_fn: None,
             span: Sp::default(),
             file: FileId(0),
             generics: 0,
@@ -889,7 +890,7 @@ pub fn parse(src: &str) -> TestCrate {
                 discr: i as i64,
             })
             .collect();
-        p.tcx.adts.push(AdtDef { name: SYM, kind: AdtKind::Enum, variants, is_copy: true, has_drop: false, span: Sp::default(), file: FileId(0), generics: 0 });
+        p.tcx.adts.push(AdtDef { name: SYM, kind: AdtKind::Enum, variants, is_copy: true, has_drop: false, drop_fn: None, span: Sp::default(), file: FileId(0), generics: 0 });
     }
     p.tcx.lang.option = Some(AdtId(0));
     p.tcx.lang.result = Some(AdtId(1));
