@@ -9,12 +9,18 @@
 //! packed into words and unpacked from them, so a small tuple goes
 //! through r0:r1 as its layout has it.
 //!
-//! Locals that need memory (arrays, enums, address-taken locals) and
-//! results returned through a hidden pointer are not handled yet:
-//! [`select`] says "unsupported" and the function is lowered by the
-//! slot-based path. Selection has no effect on the crate's object, so
-//! that fallback is clean: symbols (runtime functions, `rs_loc` records)
-//! are named in the LIR and declared only when it is encoded.
+//! Locals that need memory (arrays, enums, address-taken locals, flat
+//! ones too large to be flat) get a frame slot, and an argument passed
+//! wholly on the stack stays in the caller's argument area. A result
+//! returned through memory goes to the address the caller passed in r0.
+//! Aggregates are copied word by word (memcpy above 64 bytes); an
+//! aggregate argument's stack words are copied as a block when there are
+//! many.
+//!
+//! Selection has no effect on the crate's object: symbols (runtime
+//! functions, `rs_loc` records) are named in the LIR and declared only
+//! when it is encoded, so a function [`select`] declines ("unsupported")
+//! can still go through the slot path.
 //!
 //! The patterns are the slot path's: fused compare-and-branch, overflow
 //! and bounds checks with a branch to a cold block at the end of the
@@ -26,7 +32,7 @@ use alloc::vec::Vec;
 
 use super::lir::{AddrK, Base, Func, Lab, To, B2, I, V};
 use super::{
-    elem_ty, elided, err, forward_checked, hoist_consts, is_cmp, is_pow2, op_ty, ovf_kind, place_ty, plain_local, pointee, same, use_counts, Cx, Ret,
+    elem_ty, elided, INLINE_COPY, err, forward_checked, hoist_consts, is_cmp, is_pow2, op_ty, ovf_kind, place_ty, plain_local, pointee, same, use_counts, Cx, Ret,
     WLoc, L, OV_DIV_ZERO, OV_NEG, OV_REM_ZERO, R,
 };
 use crate::codegen::layout::Class;
@@ -72,7 +78,20 @@ type Val = Vec<Leaf>;
 
 enum Pl {
     Regs(Vec<Leaf>),
-    Mem { base: V, off: i32, ty: TyId, v: Option<u32> },
+    Mem { base: Base, off: i32, ty: TyId, v: Option<u32> },
+}
+
+/// Where a local lives.
+#[derive(Clone)]
+enum Home {
+    Regs(Vec<Leaf>),
+    Mem(Base),
+}
+
+/// An operand's value: in registers, or an aggregate left in memory.
+enum Value {
+    Flat(Val),
+    Mem { base: Base, off: i32, ty: TyId },
 }
 
 enum Ck {
@@ -108,7 +127,7 @@ struct Sel<'a, 't> {
     cx: &'a mut Cx<'t>,
     body: &'a Body,
     f: Func,
-    homes: Vec<Option<Vec<Leaf>>>,
+    homes: Vec<Option<Home>>,
     labs: Vec<Lab>,
     ret: Lab,
     cold: Vec<Cold>,
@@ -145,9 +164,7 @@ pub fn select(cx: &mut Cx, body0: &Body) -> R<Func> {
     let ret_ty = body.locals.first().ok_or_else(|| err("a body without a return place"))?.ty;
     let params: Vec<TyId> = (1..=body.arg_count).map(|i| body.locals[i as usize].ty).collect();
     let abi = cx.abi(&params, ret_ty, false);
-    if abi.ret == Ret::Indirect {
-        return Err(unsup("a result returned through memory"));
-    }
+    let ret_ind = abi.ret == Ret::Indirect;
     let addr = addressed(body);
     let mut s = Sel {
         cx,
@@ -166,25 +183,84 @@ pub fn select(cx: &mut Cx, body0: &Body) -> R<Func> {
             s.homes.push(None);
             continue;
         }
-        let mut ls = Vec::new();
-        if addr[i] || !s.flat(d.ty, 0, &mut ls)? {
-            return Err(unsup("a local in memory"));
+        if i == 0 && ret_ind {
+            let p = s.f.v();
+            s.homes.push(Some(Home::Mem(Base::R(p))));
+            continue;
         }
-        let leaves = ls
-            .into_iter()
-            .map(|(off, l)| {
-                let w0 = s.f.v();
-                let w1 = if l.size > 4 { s.f.v() } else { w0 };
-                Leaf { off, l, w: [w0, w1] }
-            })
-            .collect();
-        s.homes.push(Some(leaves));
+        let mut ls = Vec::new();
+        if !addr[i] && s.flat(d.ty, 0, &mut ls)? {
+            let leaves = ls
+                .into_iter()
+                .map(|(off, l)| {
+                    let w0 = s.f.v();
+                    let w1 = if l.size > 4 { s.f.v() } else { w0 };
+                    Leaf { off, l, w: [w0, w1] }
+                })
+                .collect();
+            s.homes.push(Some(Home::Regs(leaves)));
+            continue;
+        }
+        // an argument wholly on the stack stays where the caller put it
+        if i >= 1 && i <= body.arg_count as usize {
+            let locs = &abi.args[i - 1];
+            if let Some(&WLoc::Stack(so)) = locs.first() {
+                if locs.iter().enumerate().all(|(k, w)| *w == WLoc::Stack(so + 4 * k as u32)) {
+                    s.homes.push(Some(Home::Mem(Base::In(so / 4))));
+                    continue;
+                }
+            }
+        }
+        let l = s.l(d.ty);
+        let slot = s.f.slot(l.size, l.align);
+        s.homes.push(Some(Home::Mem(Base::Slot(slot))));
     }
     s.labs = (0..body.blocks.len()).map(|_| s.f.lab()).collect();
     s.ret = s.f.lab();
+    if ret_ind {
+        if let Some(Home::Mem(Base::R(p))) = s.homes[0].clone() {
+            s.f.push(I::Copy { rd: p, rs: V(0) });
+        }
+    }
     // arguments; a scalar's words go straight to its registers
     for (i, locs) in abi.args.iter().enumerate() {
         let Some(home) = s.homes[i + 1].clone() else { continue };
+        let home = match home {
+            Home::Regs(h) => h,
+            Home::Mem(Base::In(_)) => continue,
+            Home::Mem(b) => {
+                // split between registers and the stack: the register
+                // words, then the stack ones (as a block when many)
+                let l = s.l(body.locals[i + 1].ty);
+                let nst = locs.iter().filter(|w| matches!(w, WLoc::Stack(_))).count();
+                let block = nst > 8 && l.align >= 4;
+                let mut words = Vec::new();
+                let mut first = None;
+                for (w, loc) in locs.iter().enumerate() {
+                    words.push(match *loc {
+                        WLoc::Reg(r) => V(r as u32),
+                        WLoc::Stack(so) if block => {
+                            first = Some((w as u32, so));
+                            break;
+                        }
+                        WLoc::Stack(so) => {
+                            let t = s.f.v();
+                            s.f.push(I::Ld { m: Mem::W, rt: t, base: Base::In(so / 4), off: 0 });
+                            t
+                        }
+                    });
+                }
+                s.store_words(b, 0, l.size, l.align, &words);
+                if let Some((w0, so0)) = first {
+                    let d = s.addr(b, 4 * w0 as i32);
+                    let src = s.addr(Base::In(so0 / 4), 0);
+                    let c = s.f.v();
+                    s.f.push(I::Imm { rd: c, v: l.size - 4 * w0 });
+                    s.rt_call("memcpy", &[d, src, c], 0);
+                }
+                continue;
+            }
+        };
         if let [lf] = home.as_slice() {
             if lf.off == 0 && lf.words() == locs.len() {
                 for (k, loc) in locs.iter().enumerate() {
@@ -211,7 +287,7 @@ pub fn select(cx: &mut Cx, body0: &Body) -> R<Func> {
     }
     // constant addresses used more than once, defined at entry
     for (i, k) in konst.iter().enumerate() {
-        let (Some(c), Some(home)) = (k, s.homes.get(i).cloned().flatten()) else { continue };
+        let (Some(c), Some(Home::Regs(home))) = (k, s.homes.get(i).cloned().flatten()) else { continue };
         let v = s.konst(c)?;
         if let (Some(d), Some(src)) = (home.first(), v.first()) {
             s.f.push(I::Copy { rd: d.w[0], rs: src.w[0] });
@@ -224,21 +300,33 @@ pub fn select(cx: &mut Cx, body0: &Body) -> R<Func> {
     }
     // the return
     s.f.push(I::Bind(s.ret));
-    let n = match abi.ret {
-        Ret::Regs(n) => n,
-        _ => 0,
-    };
-    if n > 0 {
-        let home = s.homes[0].clone().ok_or_else(|| err("a dead return place"))?;
-        let words = s.pack(&home, n as usize);
-        for (k, w) in words.iter().enumerate() {
-            match w {
-                Some(v) => s.f.push(I::Copy { rd: V(k as u32), rs: *v }),
-                None => s.f.push(I::Imm { rd: V(k as u32), v: 0 }),
+    if ret_ind {
+        if let Some(Home::Mem(Base::R(p))) = s.homes[0].clone() {
+            s.f.push(I::Copy { rd: V(0), rs: p });
+        }
+        s.f.push(I::Ret { n: 1 });
+    } else {
+        let n = match abi.ret {
+            Ret::Regs(n) => n as usize,
+            _ => 0,
+        };
+        if n > 0 {
+            let words: Vec<Option<V>> = match s.homes[0].clone().ok_or_else(|| err("a dead return place"))? {
+                Home::Regs(h) => s.pack(&h, n),
+                Home::Mem(b) => {
+                    let l = s.l(ret_ty);
+                    (0..n as u32).map(|w| Some(s.mem_word(b, 0, l.size, l.align, w))).collect()
+                }
+            };
+            for (k, w) in words.iter().enumerate() {
+                match w {
+                    Some(v) => s.f.push(I::Copy { rd: V(k as u32), rs: *v }),
+                    None => s.f.push(I::Imm { rd: V(k as u32), v: 0 }),
+                }
             }
         }
+        s.f.push(I::Ret { n: n as u8 });
     }
-    s.f.push(I::Ret { n: n as u8 });
     s.cold_blocks()?;
     Ok(s.f)
 }
@@ -323,22 +411,6 @@ impl<'a, 't> Sel<'a, 't> {
                 Ok(out.len() <= 16)
             }
         }
-    }
-
-    /// Fresh registers for a value of type t (flat).
-    fn fresh(&mut self, t: TyId) -> R<Val> {
-        let mut ls = Vec::new();
-        if !self.flat(t, 0, &mut ls)? {
-            return Err(unsup("a value that is not flat"));
-        }
-        Ok(ls
-            .into_iter()
-            .map(|(off, l)| {
-                let w0 = self.v();
-                let w1 = if l.size > 4 { self.v() } else { w0 };
-                Leaf { off, l, w: [w0, w1] }
-            })
-            .collect())
     }
 
     fn leaf(l: L, w0: V, w1: V) -> Val {
@@ -493,6 +565,26 @@ impl<'a, 't> Sel<'a, 't> {
         }
     }
 
+    /// An operand for moving: aggregates in memory stay there.
+    fn operand_v(&mut self, op: &Operand) -> R<Value> {
+        match op {
+            Operand::Const(c) => Ok(Value::Flat(self.konst(c)?)),
+            Operand::Copy(p) | Operand::Move(p) => match self.place(p)? {
+                Pl::Regs(ls) => Ok(Value::Flat(ls)),
+                Pl::Mem { base, off, ty, .. } => {
+                    let l = self.l(ty);
+                    if l.zst() {
+                        Ok(Value::Flat(Vec::new()))
+                    } else if l.in_regs() {
+                        Ok(Value::Flat(self.load(base, off, ty)?))
+                    } else {
+                        Ok(Value::Mem { base, off, ty })
+                    }
+                }
+            },
+        }
+    }
+
     /// A 32-bit operand's register.
     fn reg(&mut self, op: &Operand) -> R<V> {
         let v = self.operand(op)?;
@@ -547,21 +639,37 @@ impl<'a, 't> Sel<'a, 't> {
         Ok(B2::R(self.reg(b)?))
     }
 
-    /// base+off with off and off+span both reachable by a load or store.
-    fn reach(&mut self, base: V, off: i32, span: u32) -> (V, i32) {
-        if enc::off_ok(off) && enc::off_ok(off + span as i32) {
-            return (base, off);
+    /// base+off with off and off+span both reachable by a load or store
+    /// (a register base moves; the frame's bases are the encoder's).
+    fn reach(&mut self, base: Base, off: i32, span: u32) -> (Base, i32) {
+        match base {
+            Base::R(b) if !(enc::off_ok(off) && enc::off_ok(off + span as i32)) => {
+                let t = self.v();
+                self.push(I::Lea { rd: t, base: Base::R(b), off });
+                (Base::R(t), 0)
+            }
+            _ => (base, off),
+        }
+    }
+
+    /// The address base+off in a register (not to be written).
+    fn addr(&mut self, base: Base, off: i32) -> V {
+        if let (Base::R(v), 0) = (base, off) {
+            return v;
         }
         let t = self.v();
-        self.push(I::Lea { rd: t, base: Base::R(base), off });
-        (t, 0)
+        self.push(I::Lea { rd: t, base, off });
+        t
     }
 
     fn place(&mut self, p: &Place) -> R<Pl> {
         let i = p.local.0 as usize;
         let mut ty = self.body.locals.get(i).ok_or_else(|| err("local out of range"))?.ty;
         let home = self.homes[i].clone().ok_or_else(|| err("lir: a read of an elided local"))?;
-        let mut st = Pl::Regs(home);
+        let mut st = match home {
+            Home::Regs(ls) => Pl::Regs(ls),
+            Home::Mem(b) => Pl::Mem { base: b, off: 0, ty, v: None },
+        };
         let mut var = None;
         for pr in &p.proj {
             st = match (st, *pr) {
@@ -589,7 +697,7 @@ impl<'a, 't> Sel<'a, 't> {
                     let b = ls.first().ok_or_else(|| err("lir: a deref of a value without one"))?.w[0];
                     ty = pointee(self.cx, ty)?;
                     var = None;
-                    Pl::Mem { base: b, off: 0, ty, v: None }
+                    Pl::Mem { base: Base::R(b), off: 0, ty, v: None }
                 }
                 (Pl::Regs(_), Proj::Index(_)) => return Err(unsup("an index into a register value")),
                 (_, Proj::ConstIndex { .. } | Proj::Subslice { .. }) => return Err(unsup("a ConstIndex or Subslice projection")),
@@ -606,24 +714,24 @@ impl<'a, 't> Sel<'a, 't> {
                 (Pl::Mem { base, off, .. }, Proj::Deref) => {
                     let (b, o) = self.reach(base, off, 4);
                     let t = self.v();
-                    self.push(I::Ld { m: Mem::W, rt: t, base: Base::R(b), off: o });
+                    self.push(I::Ld { m: Mem::W, rt: t, base: b, off: o });
                     ty = pointee(self.cx, ty)?;
                     var = None;
-                    Pl::Mem { base: t, off: 0, ty, v: None }
+                    Pl::Mem { base: Base::R(t), off: 0, ty, v: None }
                 }
                 (Pl::Mem { base, off, .. }, Proj::Index(ix)) => {
                     let e = elem_ty(self.cx, ty)?;
                     let es = self.l(e).size;
-                    let iv = self.homes[ix.0 as usize]
-                        .as_ref()
-                        .and_then(|h| h.first())
-                        .map(|l| l.w[0])
-                        .ok_or_else(|| err("lir: an index local without a value"))?;
-                    let mut b = base;
-                    if off != 0 {
-                        b = self.v();
-                        self.push(I::Lea { rd: b, base: Base::R(base), off });
-                    }
+                    let iv = match self.homes[ix.0 as usize].clone() {
+                        Some(Home::Regs(ls)) => ls.first().map(|l| l.w[0]).ok_or_else(|| err("lir: an index local without a value"))?,
+                        Some(Home::Mem(b)) => {
+                            let t = self.v();
+                            self.push(I::Ld { m: Mem::W, rt: t, base: b, off: 0 });
+                            t
+                        }
+                        None => return Err(err("lir: an index local without a value")),
+                    };
+                    let b = self.addr(base, off);
                     let nb = if es == 0 {
                         b
                     } else if is_pow2(es) {
@@ -641,7 +749,7 @@ impl<'a, 't> Sel<'a, 't> {
                     };
                     ty = e;
                     var = None;
-                    Pl::Mem { base: nb, off: 0, ty, v: None }
+                    Pl::Mem { base: Base::R(nb), off: 0, ty, v: None }
                 }
             };
         }
@@ -654,7 +762,7 @@ impl<'a, 't> Sel<'a, 't> {
     /// The register of a place that is one scalar word of a local,
     /// without emitting anything.
     fn reg_dest(&mut self, p: &Place) -> Option<V> {
-        let home = self.homes.get(p.local.0 as usize)?.as_ref()?;
+        let Home::Regs(home) = self.homes.get(p.local.0 as usize)?.as_ref()? else { return None };
         let mut ty = self.body.locals[p.local.0 as usize].ty;
         let mut lo = 0u32;
         let mut var = None;
@@ -680,14 +788,14 @@ impl<'a, 't> Sel<'a, 't> {
         if !p.proj.is_empty() {
             return None;
         }
-        let home = self.homes.get(p.local.0 as usize)?.as_ref()?;
+        let Home::Regs(home) = self.homes.get(p.local.0 as usize)?.as_ref()? else { return None };
         match home.as_slice() {
             [lf] if lf.words() == 2 => Some((lf.w[0], lf.w[1])),
             _ => None,
         }
     }
 
-    fn load(&mut self, base: V, off: i32, ty: TyId) -> R<Val> {
+    fn load(&mut self, base: Base, off: i32, ty: TyId) -> R<Val> {
         let mut ls = Vec::new();
         if !self.flat(ty, 0, &mut ls)? {
             return Err(unsup("a load of a value that is not flat"));
@@ -700,12 +808,12 @@ impl<'a, 't> Sel<'a, 't> {
             let mut w1 = w0;
             match l.class {
                 Class::Int { size, signed } if size <= 4 => {
-                    self.push(I::Ld { m: scalar_mem(size as u32, signed), rt: w0, base: Base::R(b), off: o + lo as i32 });
+                    self.push(I::Ld { m: scalar_mem(size as u32, signed), rt: w0, base: b, off: o + lo as i32 });
                 }
                 _ => {
                     w1 = self.v();
-                    self.push(I::Ld { m: Mem::W, rt: w0, base: Base::R(b), off: o + lo as i32 });
-                    self.push(I::Ld { m: Mem::W, rt: w1, base: Base::R(b), off: o + lo as i32 + 4 });
+                    self.push(I::Ld { m: Mem::W, rt: w0, base: b, off: o + lo as i32 });
+                    self.push(I::Ld { m: Mem::W, rt: w1, base: b, off: o + lo as i32 + 4 });
                 }
             }
             out.push(Leaf { off: lo, l, w: [w0, w1] });
@@ -713,17 +821,17 @@ impl<'a, 't> Sel<'a, 't> {
         Ok(out)
     }
 
-    fn store(&mut self, base: V, off: i32, size: u32, val: &[Leaf]) {
+    fn store(&mut self, base: Base, off: i32, size: u32, val: &[Leaf]) {
         let (b, o) = self.reach(base, off, size);
         for lf in val {
             let at = o + lf.off as i32;
             match lf.l.class {
                 Class::Int { size, .. } if size <= 4 => {
-                    self.push(I::St { m: scalar_mem(size as u32, false), rt: lf.w[0], base: Base::R(b), off: at });
+                    self.push(I::St { m: scalar_mem(size as u32, false), rt: lf.w[0], base: b, off: at });
                 }
                 _ => {
-                    self.push(I::St { m: Mem::W, rt: lf.w[0], base: Base::R(b), off: at });
-                    self.push(I::St { m: Mem::W, rt: lf.w[1], base: Base::R(b), off: at + 4 });
+                    self.push(I::St { m: Mem::W, rt: lf.w[0], base: b, off: at });
+                    self.push(I::St { m: Mem::W, rt: lf.w[1], base: b, off: at + 4 });
                 }
             }
         }
@@ -759,6 +867,111 @@ impl<'a, 't> Sel<'a, 't> {
             }
         }
         Ok(())
+    }
+
+    fn write_v(&mut self, p: &Place, v: Value) -> R<()> {
+        match v {
+            Value::Flat(val) => self.write(p, &val),
+            Value::Mem { base, off, ty } => {
+                if self.homes[p.local.0 as usize].is_none() && !p.proj.contains(&Proj::Deref) {
+                    return Ok(());
+                }
+                match self.place(p)? {
+                    Pl::Regs(_) => {
+                        let val = self.load(base, off, ty)?;
+                        self.write(p, &val)
+                    }
+                    Pl::Mem { base: d, off: o, .. } => {
+                        let l = self.l(ty);
+                        self.copy_mem((d, o), (base, off), l.size, l.align);
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+
+    /// Word w of a size-byte object at base+off (with align < 4, put
+    /// together from halfwords or bytes, zero past the end).
+    fn mem_word(&mut self, base: Base, off: i32, size: u32, align: u32, w: u32) -> V {
+        let n = (size - (4 * w).min(size)).min(4);
+        let (b, o) = self.reach(base, off + 4 * w as i32, 4);
+        let rd = self.v();
+        if align >= 4 || n == 0 {
+            self.push(I::Ld { m: Mem::W, rt: rd, base: b, off: o });
+            return rd;
+        }
+        let step = if align >= 2 && n % 2 == 0 { 2 } else { 1 };
+        let m = if step == 2 { Mem::H } else { Mem::B };
+        self.push(I::Ld { m, rt: rd, base: b, off: o });
+        let mut acc = rd;
+        let mut k = step;
+        while k < n {
+            let t = self.v();
+            self.push(I::Ld { m, rt: t, base: b, off: o + k as i32 });
+            let a = self.v();
+            self.push(I::Dp { op: Dp::Orr, s: false, rd: a, rn: acc, b: lsl(t, (8 * k) as u8) });
+            acc = a;
+            k += step;
+        }
+        acc
+    }
+
+    /// Store words into a size-byte object at base+off.
+    fn store_words(&mut self, base: Base, off: i32, size: u32, align: u32, words: &[V]) {
+        for (w, &v) in words.iter().enumerate() {
+            let w = w as u32;
+            if 4 * w >= size {
+                break;
+            }
+            let n = (size - 4 * w).min(4);
+            let (b, o) = self.reach(base, off + 4 * w as i32, 4);
+            if align >= 4 && n == 4 {
+                self.push(I::St { m: Mem::W, rt: v, base: b, off: o });
+                continue;
+            }
+            let step = if align >= 2 && n % 2 == 0 { 2 } else { 1 };
+            let m = if step == 2 { Mem::H } else { Mem::B };
+            self.push(I::St { m, rt: v, base: b, off: o });
+            let mut k = step;
+            while k < n {
+                let t = self.v();
+                self.push(I::Shift { k: ShiftKind::Lsr, s: false, rd: t, rm: v, n: (8 * k) as u8 });
+                self.push(I::St { m, rt: t, base: b, off: o + k as i32 });
+                k += step;
+            }
+        }
+    }
+
+    /// Copy size bytes from s to d (not overlapping, or the same).
+    fn copy_mem(&mut self, d: (Base, i32), s: (Base, i32), size: u32, align: u32) {
+        if size == 0 {
+            return;
+        }
+        if size > INLINE_COPY {
+            let a = self.addr(d.0, d.1);
+            let b = self.addr(s.0, s.1);
+            let c = self.v();
+            self.push(I::Imm { rd: c, v: size });
+            self.rt_call("memcpy", &[a, b, c], 0);
+            return;
+        }
+        let (step, m) = if align >= 4 {
+            (4, Mem::W)
+        } else if align >= 2 {
+            (2, Mem::H)
+        } else {
+            (1, Mem::B)
+        };
+        let (db, doff) = self.reach(d.0, d.1, size);
+        let (sb, soff) = self.reach(s.0, s.1, size);
+        let mut k = 0;
+        while k < size {
+            let t = self.v();
+            self.push(I::Ld { m, rt: t, base: sb, off: soff + k as i32 });
+            self.push(I::St { m, rt: t, base: db, off: doff + k as i32 });
+            k += step;
+        }
     }
 
     /// Write a scalar result.
@@ -800,7 +1013,7 @@ impl<'a, 't> Sel<'a, 't> {
         }
     }
 
-    fn set_discr(&mut self, base: V, off: i32, t: TyId, v: u32) -> R<()> {
+    fn set_discr(&mut self, base: Base, off: i32, t: TyId, v: u32) -> R<()> {
         let l = self.l(t);
         if let Some((ts, _)) = l.tag {
             let d = match self.cx.tcx.kind(t) {
@@ -810,7 +1023,7 @@ impl<'a, 't> Sel<'a, 't> {
             let r = self.v();
             self.push(I::Imm { rd: r, v: d as u32 });
             let (b, o) = self.reach(base, off, 4);
-            self.push(I::St { m: scalar_mem(ts as u32, false), rt: r, base: Base::R(b), off: o });
+            self.push(I::St { m: scalar_mem(ts as u32, false), rt: r, base: b, off: o });
         }
         Ok(())
     }
@@ -826,8 +1039,8 @@ impl<'a, 't> Sel<'a, 't> {
         }
         match rv {
             Rvalue::Use(op) => {
-                let v = self.operand(op)?;
-                self.write(p, &v)
+                let v = self.operand_v(op)?;
+                self.write_v(p, v)
             }
             Rvalue::BinOp(op, a, b) => self.binop(p, dl, *op, a, b),
             Rvalue::CheckedBinOp(op, a, b) => {
@@ -873,11 +1086,7 @@ impl<'a, 't> Sel<'a, 't> {
                 };
                 let s = self.reg(a)?;
                 let en = self.reg(b)?;
-                let mut pb = base;
-                if off != 0 {
-                    pb = self.v();
-                    self.push(I::Lea { rd: pb, base: Base::R(base), off });
-                }
+                let pb = self.addr(base, off);
                 let ptr = self.v();
                 if es == 0 {
                     self.push(I::Copy { rd: ptr, rs: pb });
@@ -895,7 +1104,7 @@ impl<'a, 't> Sel<'a, 't> {
                 self.put(p, dl, ptr, len)
             }
             Rvalue::Aggregate(k, ops) => self.aggregate(p, dt, k, ops),
-            Rvalue::Repeat(..) => Err(unsup("Repeat")),
+            Rvalue::Repeat(op, n) => self.repeat(p, dl, op, *n),
         }
     }
 
@@ -910,13 +1119,7 @@ impl<'a, 't> Sel<'a, 't> {
         }
         match self.place(q)? {
             Pl::Mem { base, off, .. } => {
-                let r = if off == 0 {
-                    base
-                } else {
-                    let r = self.v();
-                    self.push(I::Lea { rd: r, base: Base::R(base), off });
-                    r
-                };
+                let r = self.addr(base, off);
                 Ok(Self::leaf(dl, r, r))
             }
             Pl::Regs(_) => Err(unsup("a reference to a register local")),
@@ -946,7 +1149,7 @@ impl<'a, 't> Sel<'a, 't> {
         match (l.tag, self.place(q)?) {
             (Some((ts, signed)), Pl::Mem { base, off, .. }) => {
                 let (b, o) = self.reach(base, off, 4);
-                self.push(I::Ld { m: scalar_mem(ts as u32, signed), rt: rd, base: Base::R(b), off: o });
+                self.push(I::Ld { m: scalar_mem(ts as u32, signed), rt: rd, base: b, off: o });
             }
             (Some(_), Pl::Regs(_)) => return Err(err("lir: an enum with a tag in registers")),
             (None, _) => {
@@ -974,16 +1177,28 @@ impl<'a, 't> Sel<'a, 't> {
                 }
                 _ => (self.cx.field_off(dt, var, i as u32)?, self.cx.field_ty(dt, var, i as u32)?),
             };
-            let v = self.operand(op)?;
+            // constants are made where they are stored (keeping them all
+            // live at once would spill them); other operands are read
+            // first, in case one reads the destination
+            let v = if matches!(op, Operand::Const(_)) { None } else { Some(self.operand_v(op)?) };
             let fs = self.l(ft).size;
-            fields.push((fo, fs, v));
+            fields.push((fo, fs, v, op));
         }
         match self.place(p)? {
             Pl::Regs(ls) => {
                 if matches!(k, AggKind::Array(_)) {
                     return Err(unsup("an array in registers"));
                 }
-                for (fo, fs, v) in fields {
+                for (fo, fs, v, op) in fields {
+                    let v = match v {
+                        None => self.operand(op)?,
+                        Some(Value::Flat(v)) => v,
+                        Some(Value::Mem { base, off, ty }) => self.load(base, off, ty)?,
+                    };
+                    let v = match Value::Flat(v) {
+                        Value::Flat(v) => v,
+                        Value::Mem { base, off, ty } => self.load(base, off, ty)?,
+                    };
                     let dst: Vec<Leaf> = ls.iter().copied().filter(|lf| lf.off >= fo && lf.off < fo + fs).collect();
                     if dst.len() != v.len() {
                         return Err(err("lir: an aggregate field of another shape"));
@@ -998,11 +1213,74 @@ impl<'a, 't> Sel<'a, 't> {
                 }
             }
             Pl::Mem { base, off, ty, .. } => {
-                for (fo, fs, v) in fields {
-                    self.store(base, off + fo as i32, fs, &v);
+                for (fo, fs, v, op) in fields {
+                    let v = match v {
+                        Some(v) => v,
+                        None => self.operand_v(op)?,
+                    };
+                    match v {
+                        Value::Flat(v) => self.store(base, off + fo as i32, fs, &v),
+                        Value::Mem { base: sb, off: so, ty: st } => {
+                            let l = self.l(st);
+                            self.copy_mem((base, off + fo as i32), (sb, so), l.size, l.align);
+                        }
+                    }
                 }
                 if let Some(v) = var {
                     self.set_discr(base, off, ty, v)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn repeat(&mut self, p: &Place, dl: L, op: &Operand, n: u32) -> R<()> {
+        let Some((e, es)) = dl.elem else {
+            return Err(err("Repeat into a place that is not an array"));
+        };
+        let el = self.l(e);
+        if n == 0 || el.zst() {
+            return Ok(());
+        }
+        let v = self.operand_v(op)?;
+        let (base, off) = match self.place(p)? {
+            Pl::Mem { base, off, .. } => (base, off),
+            Pl::Regs(_) => return Err(unsup("an array in registers")),
+        };
+        match v {
+            Value::Flat(val) if n <= 8 => {
+                for i in 0..n {
+                    self.store(base, off + (i * es) as i32, es, &val);
+                }
+            }
+            Value::Flat(val) => {
+                // q runs from the first element to the end
+                let q = self.v();
+                self.push(I::Lea { rd: q, base, off });
+                let end = self.v();
+                self.push(I::Lea { rd: end, base: Base::R(q), off: (n * es) as i32 });
+                let step = if enc::dp_imm_ok(Dp::Add, Flags::Keep, es) {
+                    B2::Imm(es)
+                } else {
+                    let c = self.v();
+                    self.push(I::Imm { rd: c, v: es });
+                    B2::R(c)
+                };
+                let top = self.f.lab();
+                self.push(I::Bind(top));
+                self.store(Base::R(q), 0, es, &val);
+                self.push(I::Dp { op: Dp::Add, s: false, rd: q, rn: q, b: step });
+                self.push(I::Test { op: Test::Cmp, rn: q, b: B2::R(end) });
+                self.push(I::Bc(Cond::Lo, top));
+            }
+            Value::Mem { base: sb, off: so, .. } => {
+                // the first element, then doubling copies
+                self.copy_mem((base, off), (sb, so), es, el.align);
+                let mut k = 1;
+                while k < n {
+                    let cnt = k.min(n - k);
+                    self.copy_mem((base, off + (k * es) as i32), (base, off), cnt * es, el.align);
+                    k *= 2;
                 }
             }
         }
@@ -2002,24 +2280,72 @@ impl<'a, 't> Sel<'a, 't> {
             return Err(err("call with the wrong number of arguments"));
         }
         let abi = self.cx.abi(&params, ret, ext);
-        if abi.ret == Ret::Indirect {
-            return Err(unsup("a call returning through memory"));
-        }
+        let dead = dest.proj.is_empty() && self.elided[dest.local.0 as usize];
         let mut regw: Vec<(u32, Option<V>)> = Vec::new();
         let mut stackw: Vec<(u32, V)> = Vec::new();
+        // a result through memory: the destination's address, or a
+        // scratch slot's (copied to the destination afterwards)
+        let mut via: Option<(u32, TyId)> = None;
+        if abi.ret == Ret::Indirect {
+            let rt = self.place_ty(dest)?;
+            let a = match if dead { None } else { Some(self.place(dest)?) } {
+                Some(Pl::Mem { base, off, .. }) => self.addr(base, off),
+                _ => {
+                    let l = self.l(rt);
+                    let slot = self.f.slot(l.size, l.align);
+                    via = Some((slot, rt));
+                    self.addr(Base::Slot(slot), 0)
+                }
+            };
+            regw.push((0, Some(a)));
+        }
         for (i, op) in args.iter().enumerate() {
             let locs = &abi.args[i];
             if locs.is_empty() {
                 continue;
             }
-            let val = self.operand(op)?;
-            let words = self.pack(&val, locs.len());
-            for (w, loc) in locs.iter().enumerate() {
-                match *loc {
-                    WLoc::Reg(r) => regw.push((r as u32, words[w])),
-                    WLoc::Stack(so) => {
-                        if let Some(v) = words[w] {
-                            stackw.push((so, v));
+            match self.operand_v(op)? {
+                Value::Flat(val) => {
+                    let words = self.pack(&val, locs.len());
+                    for (w, loc) in locs.iter().enumerate() {
+                        match *loc {
+                            WLoc::Reg(r) => regw.push((r as u32, words[w])),
+                            WLoc::Stack(so) => {
+                                if let Some(v) = words[w] {
+                                    stackw.push((so, v));
+                                }
+                            }
+                        }
+                    }
+                }
+                Value::Mem { base, off, ty } => {
+                    let l = self.l(ty);
+                    let st: Vec<(u32, u32)> = locs
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(w, loc)| match *loc {
+                            WLoc::Stack(so) => Some((w as u32, so)),
+                            _ => None,
+                        })
+                        .collect();
+                    if st.len() > 8 && l.align >= 4 {
+                        // the stack words as a block
+                        let (w0, so0) = st[0];
+                        let d = self.addr(Base::Out, so0 as i32);
+                        let s = self.addr(base, off + 4 * w0 as i32);
+                        let c = self.v();
+                        self.push(I::Imm { rd: c, v: l.size - 4 * w0 });
+                        self.rt_call("memcpy", &[d, s, c], 0);
+                    } else {
+                        for &(w, so) in &st {
+                            let t = self.mem_word(base, off, l.size, l.align, w);
+                            stackw.push((so, t));
+                        }
+                    }
+                    for (w, loc) in locs.iter().enumerate() {
+                        if let WLoc::Reg(r) = *loc {
+                            let t = self.mem_word(base, off, l.size, l.align, w as u32);
+                            regw.push((r as u32, Some(t)));
                         }
                     }
                 }
@@ -2047,12 +2373,17 @@ impl<'a, 't> Sel<'a, 't> {
             mask |= 1 << r;
         }
         self.push(I::Call { to, uses: mask, noret: target.is_none() });
-        let dead = dest.proj.is_empty() && self.elided[dest.local.0 as usize];
+        if let Some((slot, rt)) = via {
+            if !dead {
+                let v = Value::Mem { base: Base::Slot(slot), off: 0, ty: rt };
+                self.write_v(dest, v)?;
+            }
+        }
         if let (Ret::Regs(n), false) = (abi.ret, dead) {
             let rt = self.place_ty(dest)?;
+            let words: Vec<V> = (0..n).map(V).collect();
             match self.place(dest)? {
                 Pl::Regs(ls) => {
-                    let words: Vec<V> = (0..n).map(V).collect();
                     self.unpack(&words, &ls);
                     if ext {
                         if let [lf] = ls.as_slice() {
@@ -2062,19 +2393,9 @@ impl<'a, 't> Sel<'a, 't> {
                         }
                     }
                 }
-                Pl::Mem { .. } => {
-                    let mut val = self.fresh(rt)?;
-                    let words: Vec<V> = (0..n).map(V).collect();
-                    self.unpack(&words, &val);
-                    if ext {
-                        if let [lf] = val.as_mut_slice() {
-                            if lf.l.size < 4 {
-                                let w = lf.w[0];
-                                self.norm(w, rt);
-                            }
-                        }
-                    }
-                    self.write(dest, &val)?;
+                Pl::Mem { base, off, .. } => {
+                    let l = self.l(rt);
+                    self.store_words(base, off, l.size, l.align, &words);
                 }
             }
         }
