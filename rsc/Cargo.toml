@@ -16,6 +16,19 @@ path = "src/lib.rs"
 name = "rsc-host"
 path = "src/bin/host.rs"
 
+# the board binary: an ATRANS v3 program (build.rs links it with link-arm.x).
+# rsc/build.sh: cargo build --release --target thumbv7m-none-eabi --features board --bin rsc
+[[bin]]
+name = "rsc"
+path = "src/bin/rsc/main.rs"
+required-features = ["board"]
+test = false
+bench = false
+
+[features]
+# selects the board binary (no_std, no_main: it builds for thumbv7m-none-eabi only)
+board = []
+
 [dependencies]
 
 [profile.release]
