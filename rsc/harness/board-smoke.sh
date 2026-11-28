@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# board-smoke.sh [--run [HOST]]: a light smoke test of rsc's pieces on the
+# board, a few seconds long (no alloc-stress: the board has about 3 MB free).
+#
+# On the host it packs rsc/target/board-smoke/:
+#   rsc                   the board binary (build.sh --board)
+#   sample.rs             a file for rsc to report on
+#   link.o, c_helper.c    the codegen link test's object and its C helper
+#   runtime/              librsrt's sources and build.sh, rebuilt with cc
+#   cases/                hello, dbg, casts and panics (runtime/tests/cases):
+#                         NAME.c, and per run NAME.ID.stdout plus a line of
+#                         NAME.list: ID|ARGS|STATUS|PANIC-LINE:COL
+#   smoke.sh              the on-board part (POSIX sh: busybox)
+# With --run it copies the package to /mnt/sd/rsc-smoke on HOST (default
+# root@rp2350.local) over ssh, runs smoke.sh there and exits with its
+# status. Board runs are the coordinator's (rsc/README.md): a workstream
+# packs and tests under qemu-arm only.
+#
+# The expected stdout of each run is the text between "--- stdout\n" and
+# "\n--- end" in NAME.expected (runtime/tests/runcase.sh), byte for byte,
+# so output without a final newline (panics: "before 1\npartial") is kept.
+# The on-board script compares stdout exactly, the exit status, and for a
+# panic the LINE:COL of "panicked at" (not the message's wording).
+set -euo pipefail
+H=$(cd "$(dirname "$0")" && pwd)
+R=$(dirname "$H")
+REPO=$(dirname "$R")
+run= host=root@rp2350.local
+if [[ ${1:-} == --run ]]; then run=1; [[ -n ${2:-} ]] && host=$2; fi
+CASES="hello dbg casts panics"
+
+P=$R/target/board-smoke
+rm -rf "$P"
+mkdir -p "$P/runtime" "$P/cases"
+"$R/build.sh" --board >/dev/null
+cp "$R/target/thumbv7m-none-eabi/release/rsc" "$P/rsc"
+cp "$R/tests/run-pass/hello_board.rs" "$P/sample.rs"
+(cd "$R" && RSC_LINK_OBJ="$P/link.o" cargo test -q --lib codegen::tests::object_matches_gas_and_reads_back >/dev/null)
+cp "$REPO/spikes/rsc-backend/c_helper.c" "$P/"
+cp "$R"/runtime/*.c "$R"/runtime/*.h "$R/runtime/build.sh" "$P/runtime/"
+for c in $CASES; do
+	cp "$R/runtime/tests/cases/$c.c" "$P/cases/"
+	python3 - "$R/runtime/tests/cases/$c.expected" "$P/cases" "$c" <<'PY'
+import re, sys
+src, out, name = sys.argv[1:4]
+text = open(src, encoding="utf-8").read()
+lines = []
+for i, block in enumerate(re.split(r"^=== run: ", text, flags=re.M)[1:], 1):
+    args, _, body = block.partition("\n")
+    if args.startswith("| "):
+        continue  # piped runs (head -n 1) aren't part of the smoke test
+    def section(n):
+        m = re.search(r"^--- %s\n(.*?)\n--- end$" % n, body, re.S | re.M)
+        if not m:
+            sys.exit("board-smoke: %s run %d: no %s section" % (src, i, n))
+        return m.group(1)
+    status = re.search(r"^--- status: (\d+)$", body, re.M).group(1)
+    loc = re.findall(r"panicked at .*?:(\d+:\d+):", section("stderr"))
+    with open("%s/%s.%d.stdout" % (out, name, i), "w", encoding="utf-8", newline="") as f:
+        f.write(section("stdout"))
+    lines.append("%d|%s|%s|%s" % (i, args.strip() or "-", status, loc[-1] if loc else "-"))
+with open("%s/%s.list" % (out, name), "w") as f:
+    f.write("\n".join(lines) + "\n")
+PY
+done
+
+cat > "$P/smoke.sh" <<'EOF'
+#!/bin/sh
+# smoke.sh: light on-board checks of rsc's pieces (busybox sh), packed by
+# rsc/harness/board-smoke.sh. EMU= a command to run Arm programs with
+# (qemu-arm, when this is tested off the board); empty on the board.
+cd "$(dirname "$0")" || exit 2
+E=${EMU:-}
+fail=0
+check() {	# check NAME WANT-STATUS WANT-SUBSTRING CMD...
+	n=$1 st=$2 want=$3; shift 3
+	out=$("$@" 2>&1); got=$?
+	if [ "$got" = "$st" ] && case $out in *"$want"*) true ;; *) false ;; esac; then echo "PASS $n"
+	else echo "FAIL $n: status $got: $out"; fail=1; fi
+}
+t0=$(date +%s)
+echo "== the board binary"
+check version 0 "rsc 0.0.1" $E ./rsc --version
+check report 0 "sample.rs: " $E ./rsc sample.rs
+check not-implemented 1 "not implemented" $E ./rsc -c sample.rs
+check missing-file 1 "no such file or directory" $E ./rsc nope.rs
+check usage 2 "unknown option" $E ./rsc --bogus
+check spawn 0 "status 7" $E ./rsc -Z spawn -- /bin/sh -c 'test "$RSC_SPAWN_TEST" = 1 && exit 7'
+check spawn-signal 0 "status 137" $E ./rsc -Z spawn -- /bin/sh -c 'kill -9 $$'
+
+echo "== the backend's object, linked by the board's cc"
+if cc -c c_helper.c -o c_helper.o && cc -o prog link.o c_helper.o; then
+	$E ./prog > /dev/null; st=$?
+	[ $st = 42 ] && echo "PASS link-object (exit 42)" || { echo "FAIL link-object: exit $st"; fail=1; }
+else
+	echo "FAIL link-object: cc"; fail=1
+fi
+
+echo "== the runtime, rebuilt on the board with cc"
+if sh runtime/build.sh board build-board > build.log 2>&1; then
+	echo "PASS runtime build"
+	for c in $(ls cases/*.list | sed 's,cases/,,; s,\.list$,,'); do
+		if ! cc -o "$c" "cases/$c.c" -Ibuild-board build-board/librsrt.a 2> "$c.log"; then
+			echo "FAIL runtime $c: cc"; cat "$c.log"; fail=1; continue
+		fi
+		n=0 bad=0
+		while IFS='|' read -r id args st loc; do
+			[ "$args" = - ] && args=
+			# shellcheck disable=SC2086
+			$E "./$c" $args > got 2> err < /dev/null
+			s=$?
+			why=
+			cmp -s "cases/$c.$id.stdout" got || why="stdout differs"
+			[ "$s" = "$st" ] || why="${why:+$why, }status $s, want $st"
+			if [ "$loc" != - ]; then
+				got_loc=$(sed -n 's/.*panicked at .*:\([0-9][0-9]*:[0-9][0-9]*\):.*/\1/p' err | tail -1)
+				[ "$got_loc" = "$loc" ] || why="${why:+$why, }panic at ${got_loc:-?}, want $loc"
+			fi
+			n=$((n + 1))
+			if [ -n "$why" ]; then
+				bad=$((bad + 1)); echo "FAIL runtime $c run $id ($args): $why"
+				[ "$bad" -le 1 ] && { echo "  want:"; od -c "cases/$c.$id.stdout" | head -5; echo "  got:"; od -c got | head -5; }
+			fi
+		done < "cases/$c.list"
+		if [ $bad = 0 ]; then echo "PASS runtime $c ($n runs)"; else fail=1; fi
+	done
+else
+	echo "FAIL runtime build"; cat build.log; fail=1
+fi
+echo "time: $(( $(date +%s) - t0 )) s"
+[ $fail = 0 ] && echo "smoke: PASS" || { echo "smoke: FAIL"; exit 1; }
+EOF
+chmod +x "$P/smoke.sh"
+echo "board-smoke: packed $P"
+
+if [[ -n $run ]]; then
+	D=/mnt/sd/rsc-smoke
+	ssh "$host" "rm -rf $D && mkdir -p $D"
+	tar -C "$P" -cf - . | ssh "$host" "tar -xf - -C $D"
+	exec ssh "$host" "sh $D/smoke.sh"
+fi

@@ -13,6 +13,8 @@ rsc/harness/run.sh run-pass --bless   # rewrite tests/run-pass/*.stdout, *.outco
 rsc/harness/run.sh borrowck
 CANDIDATE=rsc/harness/stub/candidate.sh rsc/harness/run.sh run-pass --only hello panic_bounds float_arith int_arith
 rsc/harness/pack-board.sh         # target/rsc-board.tar for the SD card
+rsc/harness/board-smoke.sh        # pack target/board-smoke/ (rsc, link object, runtime, cases)
+rsc/harness/board-smoke.sh --run [HOST]   # the coordinator only: copy to /mnt/sd/rsc-smoke and run it
 rsc/harness/fetch-rustc-tests.sh [--volume]   # rustc's tests/ui/borrowck and tests/ui/nll
 ```
 
@@ -101,6 +103,24 @@ the same way (the float comparison is an awk version, to f32 precision).
 has been run under qemu-arm with the board's own busybox (sh and awk)
 and a fake `rsc` that returns the oracle's programs: 73 PASS, the planted
 FAIL and SKIP.
+
+## The board smoke test
+
+`board-smoke.sh` packs `target/board-smoke/`: the board `rsc`, the codegen
+link test's `link.o` with `c_helper.c`, the runtime's sources and
+`build.sh`, the runtime cases hello, dbg, casts and panics (33 runs), and
+an on-board `smoke.sh` in POSIX sh. On the board, in a few seconds, it
+checks the driver (version, report, errors, spawn), links `link.o` with
+the board's `cc` (exit 42), rebuilds `librsrt.a` with `cc`, and runs each
+case: stdout byte for byte against the text between `--- stdout\n` and
+`\n--- end` of the case's `.expected` (so a final line without a newline
+counts), the exit status, and a panic's `LINE:COL`. No alloc-stress: its
+peak is too much for the board's free memory. `--run [HOST]` copies it to
+`/mnt/sd/rsc-smoke` over ssh and runs it; board runs are the
+coordinator's (rsc/README.md). Off the board it has been run under
+qemu-arm with the board's busybox (`EMU=qemu-arm`, and `cc` the board's tcc
+under qemu-arm): all PASS, and a planted stdout and panic-location error
+each FAIL.
 
 ## rustc's borrowck tests
 
