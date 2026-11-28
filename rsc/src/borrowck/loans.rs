@@ -203,7 +203,8 @@ impl Checker<'_, '_> {
                 _ => ("borrow occurs here", "borrow later used here"),
             };
             let at = Some(self.la.cx.span(bb, idx));
-            self.rep.err_labels(sp, code, msg(code), &[(at, label), (self.later_use(i), later)]);
+            let (use_at, later) = self.later_use(i, later);
+            self.rep.err_labels(sp, code, msg(code), &[(at, label), (use_at, later)]);
             return;
         }
     }
@@ -226,17 +227,29 @@ impl Checker<'_, '_> {
         if code == "E0515" {
             self.rep.err_label(sp, code, msg(code), None, "returns a value referencing this");
         } else {
-            let later = self.later_use(i);
-            self.rep.err_labels(sp, code, msg(code), &[(Some(at), "dropped here while still borrowed"), (later, "borrow later used here")]);
+            let (use_at, later) = self.later_use(i, "borrow later used here");
+            self.rep.err_labels(sp, code, msg(code), &[(Some(at), "dropped here while still borrowed"), (use_at, later)]);
         }
     }
 
-    /// The span of the use that keeps loan `i` live past this point.
-    fn later_use(&self, i: usize) -> Option<Sp> {
+    /// Why loan `i` is live past this point: the use that keeps it live
+    /// (labelled `label`), or, for a loan that flows into the return
+    /// value, where it does.
+    fn later_use(&self, i: usize, label: &'static str) -> (Option<Sp>, &'static str) {
         let cx = self.la.cx;
-        let q = regions::later_use(cx, self.la.c, &self.la.scopes.exits, i, self.at)?;
-        let (bb, idx) = cx.cfg.locate(q);
-        Some(cx.span(bb, idx))
+        let span = |q: usize| {
+            let (bb, idx) = cx.cfg.locate(q);
+            Some(cx.span(bb, idx))
+        };
+        if let Some(q) = regions::later_use(cx, self.la.c, &self.la.scopes.exits, i, self.at) {
+            return (span(q), label);
+        }
+        if self.la.scopes.to_ret.contains(i) {
+            if let Some(q) = regions::return_use(cx, self.la.c, i) {
+                return (span(q), "returning this value requires that the borrow lasts for the function's lifetime");
+            }
+        }
+        (None, label)
     }
 
     fn place_reads(&mut self, s: &BitSet, p: &Place, sp: Sp) {
