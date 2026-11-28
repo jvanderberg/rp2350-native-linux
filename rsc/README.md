@@ -46,8 +46,11 @@ board).
 - **Tests run on the host**: `cargo test`, plus qemu-arm in the
   `rp2350-native-tcc` image through `tcc/run-host.sh` (see
   `spikes/rsc-backend/run.sh` for how to get the board's tcc under qemu).
-- **The board:** copy builds to the SD card only. Never reflash, reboot
-  or attach a debugger to it from a workstream.
+- **The board:** workstreams don't run anything on it. The coordinator
+  runs light smoke tests there after merges (`harness/board-smoke.sh`:
+  copied to `/mnt/sd/rsc-smoke` over ssh, a few seconds, no stress
+  tests), so what we build is known to work on the hardware and not only
+  under qemu. Nobody reflashes, reboots or attaches a debugger.
 - **Git:** commit on your own branch. Don't push or open PRs; the
   coordinator merges. Commit messages end with the attribution line the
   session gives you.
