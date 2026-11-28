@@ -530,8 +530,185 @@ fn calls() -> Prog {
     prog("calls", c, "1\n-2\nthree\n4\n5\n6\n16\n6765\n7\n14\n21\n10\ntrue\n42\n15\n", 0, None)
 }
 
+const MORE_SRC: &str = "fn main() {\n    // ...\n    panic!(\"boom\");\n}\n";
+
+/// Alignment, big frames, copies, narrow switches, f32, str slices, i64
+/// multiply overflow, and a diverging call at the end.
+fn more() -> Prog {
+    let mut c = Crate::new(MORE_SRC);
+    let (unit, u8t, i8t, u16t, u32t, us, bt) = (
+        c.unit(),
+        c.int(IntTy::U8),
+        c.int(IntTy::I8),
+        c.int(IntTy::U16),
+        c.int(IntTy::U32),
+        c.int(IntTy::Usize),
+        c.bool(),
+    );
+    let (i64t, u64t) = (c.int(IntTy::I64), c.int(IntTy::U64));
+    let f32t = c.tcx.intern(TyKind::Float(FloatTy::F32));
+    let f64t = c.f64();
+    let (fu32, fi64, fu64, fbool, ff64, fstr) =
+        (c.fmt_u32, c.fmt_i64, c.fmt_u64, c.fmt_bool, c.fmt_f64, c.fmt_str);
+    let sp = Sp::default();
+
+    // struct S { a: u8, b: u16, c: u8 }: size 6, align 2
+    let st = c.adt("S", AdtKind::Struct, &[(0, &[u8t, u16t, u8t])]);
+    let sa = match c.tcx.kind(st) {
+        TyKind::Adt(a, _) => *a,
+        _ => unreachable!(),
+    };
+    // fn bump(s: S) -> S: each field + 1, printing them first
+    let bump = c.local_fn("bump", &[st], st);
+    let mut f = Fb::new(&c, bump);
+    let mut b = f.bb();
+    let s0 = f.arg(0);
+    let (w, x, y, z) = (f.tmp(u32t), f.tmp(u8t), f.tmp(u16t), f.tmp(u8t));
+    for k in 0..3 {
+        f.set(b, pl(w), Rvalue::Cast(CastKind::IntToInt, Operand::Copy(field(s0, k)), u32t));
+        b = f.print_with(&mut c, b, fu32, cp(w));
+    }
+    f.set(b, pl(x), Rvalue::BinOp(BinOp::Add, Operand::Copy(field(s0, 0)), ci(u8t, 1)));
+    f.set(b, pl(y), Rvalue::BinOp(BinOp::Add, Operand::Copy(field(s0, 1)), ci(u16t, 1)));
+    f.set(b, pl(z), Rvalue::BinOp(BinOp::Add, Operand::Copy(field(s0, 2)), ci(u8t, 1)));
+    f.set(b, pl(RETURN_PLACE), Rvalue::Aggregate(AggKind::Adt(sa, 0, Vec::new()), alloc::vec![cp(x), cp(y), cp(z)]));
+    f.ret(b);
+    f.finish(&mut c);
+
+    // fn rot(t: (u8, u8, u8)) -> (u8, u8, u8): size 3, align 1
+    let t3 = c.tuple(&[u8t, u8t, u8t]);
+    let rot = c.local_fn("rot", &[t3], t3);
+    let mut f = Fb::new(&c, rot);
+    let b0 = f.bb();
+    let t = f.arg(0);
+    f.set(
+        b0,
+        pl(RETURN_PLACE),
+        Rvalue::Aggregate(AggKind::Tuple, alloc::vec![Operand::Copy(field(t, 1)), Operand::Copy(field(t, 2)), Operand::Copy(field(t, 0))]),
+    );
+    f.ret(b0);
+    f.finish(&mut c);
+
+    let main = c.local_fn("main", &[], unit);
+    let mut f = Fb::new(&c, main);
+    let mut b = f.bb();
+    let (s, s2) = (f.tmp(st), f.tmp(st));
+    f.set(b, pl(s), Rvalue::Aggregate(AggKind::Adt(sa, 0, Vec::new()), alloc::vec![ci(u8t, 200), ci(u16t, 60000), ci(u8t, 7)]));
+    b = f.call(b, Callee::Fn(bump), alloc::vec![cp(s)], pl(s2));
+    let w = f.tmp(u32t);
+    for k in 0..3 {
+        f.set(b, pl(w), Rvalue::Cast(CastKind::IntToInt, Operand::Copy(field(s2, k)), u32t));
+        b = f.print_with(&mut c, b, fu32, cp(w));
+    }
+    let (tt, tr) = (f.tmp(t3), f.tmp(t3));
+    f.set(b, pl(tt), Rvalue::Aggregate(AggKind::Tuple, alloc::vec![ci(u8t, 1), ci(u8t, 2), ci(u8t, 3)]));
+    b = f.call(b, Callee::Fn(rot), alloc::vec![cp(tt)], pl(tr));
+    for k in 0..3 {
+        f.set(b, pl(w), Rvalue::Cast(CastKind::IntToInt, Operand::Copy(field(tr, k)), u32t));
+        b = f.print_with(&mut c, b, fu32, cp(w));
+    }
+    // [u32; 40] = [7; 40], copied (memcpy), summed
+    let a40 = c.tcx.intern(TyKind::Array(u32t, 40));
+    let (arr, arr2) = (f.tmp(a40), f.tmp(a40));
+    f.set(b, pl(arr), Rvalue::Repeat(ci(u32t, 7), 40));
+    f.set(b, pl(arr2), Rvalue::Use(cp(arr)));
+    let (i, sum, lt) = (f.tmp(us), f.tmp(u32t), f.tmp(bt));
+    f.set(b, pl(i), Rvalue::Use(ci(us, 0)));
+    f.set(b, pl(sum), Rvalue::Use(ci(u32t, 0)));
+    let head = f.bb();
+    f.goto(b, head);
+    f.set(head, pl(lt), Rvalue::BinOp(BinOp::Lt, cp(i), ci(us, 40)));
+    let (body, end) = (f.bb(), f.bb());
+    f.term(head, TermKind::SwitchInt { discr: cp(lt), targets: alloc::vec![(0, end)], otherwise: body }, sp);
+    let el = Operand::Copy(Place { local: arr2, proj: alloc::vec![Proj::Index(i)] });
+    let b1 = f.checked(&mut c, body, pl(sum), BinOp::Add, cp(sum), el, u32t, sp);
+    let b2 = f.checked(&mut c, b1, pl(i), BinOp::Add, cp(i), ci(us, 1), us, sp);
+    f.goto(b2, head);
+    b = f.print_with(&mut c, end, fu32, cp(sum));
+    // a 5000-byte frame: slots beyond the 4 KiB offset range
+    let a5k = c.tcx.intern(TyKind::Array(u8t, 5000));
+    let (big, after) = (f.tmp(a5k), f.tmp(u32t));
+    f.set(b, pl(big), Rvalue::Repeat(ci(u8t, 3), 5000));
+    f.set(b, pl(i), Rvalue::Use(ci(us, 4999)));
+    f.set(b, pl(after), Rvalue::Cast(CastKind::IntToInt, Operand::Copy(Place { local: big, proj: alloc::vec![Proj::Index(i)] }), u32t));
+    f.set(b, pl(after), Rvalue::BinOp(BinOp::Add, cp(after), ci(u32t, 1000)));
+    b = f.print_with(&mut c, b, fu32, cp(after));
+    // a switch on negative i8 values
+    let n8 = f.tmp(i8t);
+    f.set(b, pl(n8), Rvalue::Use(ci(i8t, 0xff)));
+    let (neg, other, join) = (f.bb(), f.bb(), f.bb());
+    f.term(b, TermKind::SwitchInt { discr: cp(n8), targets: alloc::vec![(0x80, other), (0xff, neg)], otherwise: other }, sp);
+    let n1 = f.print(&mut c, neg, "neg\n");
+    f.goto(n1, join);
+    let o1 = f.print(&mut c, other, "other\n");
+    f.goto(o1, join);
+    b = join;
+    // f32
+    let (g, gd, gb) = (f.tmp(f32t), f.tmp(f64t), f.tmp(bt));
+    let cf32 = |v: f32| Operand::Const(Const { ty: f32t, kind: ConstKind::Float(v.to_bits() as u64) });
+    f.set(b, pl(g), Rvalue::BinOp(BinOp::Mul, cf32(1.5), cf32(2.0)));
+    f.set(b, pl(gd), Rvalue::Cast(CastKind::FloatToFloat, cp(g), f64t));
+    b = f.print_with(&mut c, b, ff64, cp(gd));
+    f.set(b, pl(gb), Rvalue::BinOp(BinOp::Lt, cf32(1.0), cp(g)));
+    b = f.print_with(&mut c, b, fbool, cp(gb));
+    f.set(b, pl(w), Rvalue::Cast(CastKind::FloatToInt, cf32(-5.0), u32t));
+    b = f.print_with(&mut c, b, fu32, cp(w));
+    // u64 compare
+    f.set(b, pl(gb), Rvalue::BinOp(BinOp::Gt, ci(u64t, 1 << 40), ci(u64t, 1 << 39)));
+    b = f.print_with(&mut c, b, fbool, cp(gb));
+    // a str slice: "hello world"[6..11]
+    let sref = c.str_ref();
+    let (hs, ws) = (f.tmp(sref), f.tmp(sref));
+    let hw = c.str_const("hello world");
+    f.set(b, pl(hs), Rvalue::Use(hw));
+    f.set(b, pl(ws), Rvalue::Subslice(BorrowKind::Shared, Place { local: hs, proj: alloc::vec![Proj::Deref] }, ci(us, 6), ci(us, 11)));
+    b = f.print_with(&mut c, b, fstr, cp(ws));
+    // i64/u64 multiply with overflow, unfused: the flag is read back
+    let mi = |v: i64| ci(i64t, v as u64);
+    let cases: [(Operand, Operand, TyId); 8] = [
+        (mi(i64::MAX), mi(2), i64t),
+        (mi(i64::MIN), mi(-1), i64t),
+        (mi(-4294967296), mi(2147483648), i64t),
+        (mi(4294967296), mi(2147483648), i64t),
+        (mi(-3), mi(5), i64t),
+        (mi(0), mi(i64::MIN), i64t),
+        (ci(u64t, u64::MAX), ci(u64t, 1), u64t),
+        (ci(u64t, 1 << 32), ci(u64t, 1 << 32), u64t),
+    ];
+    let bool_t = c.bool();
+    for (x, y, ty) in cases {
+        let tt = c.tuple(&[ty, bool_t]);
+        let r = f.tmp(tt);
+        f.set(b, pl(r), Rvalue::CheckedBinOp(BinOp::Mul, x, y));
+        b = f.print_with(&mut c, b, fbool, Operand::Copy(field(r, 1)));
+        let fmt = if ty == i64t { fi64 } else { fu64 };
+        let (ov, ok, j) = (f.bb(), f.bb(), f.bb());
+        f.term(b, TermKind::SwitchInt { discr: Operand::Copy(field(r, 1)), targets: alloc::vec![(0, ok)], otherwise: ov }, sp);
+        f.goto(ov, j);
+        let k = f.print_with(&mut c, ok, fmt, Operand::Copy(field(r, 0)));
+        f.goto(k, j);
+        b = j;
+    }
+    // panic!("boom"): a diverging call with no target
+    let p = c.ptr_u8();
+    let sref = c.str_ref();
+    let never = c.tcx.intern(TyKind::Never);
+    let panic_str = c.ext_fn("rs_panic_str", &[sref, p], never, true);
+    let (line, col) = c.tcx.files[0].line_col(&c.src, c.span("panic!").lo);
+    let loc = c.tcx.add_data(DataDef::Loc { file: crate::diag::FileId(0), line, col });
+    let boom = c.str_const("boom");
+    let la = c.data_addr(loc);
+    let nv = f.tmp(never);
+    f.term(b, TermKind::Call { func: Callee::Fn(panic_str), args: alloc::vec![boom, la], dest: pl(nv), target: None }, sp);
+    f.finish(&mut c);
+    c.entry(main);
+    let out = "200\n60000\n7\n201\n60001\n8\n2\n3\n1\n280\n1003\nneg\n3\ntrue\n0\ntrue\nworld\n\
+               true\ntrue\nfalse\n-9223372036854775808\ntrue\nfalse\n-15\nfalse\n0\nfalse\n18446744073709551615\ntrue\n";
+    prog("more", c, out, 101, Some("t.rs:3:5"))
+}
+
 pub(crate) fn programs() -> Vec<Prog> {
-    alloc::vec![hello(), ints(), overflow(), bounds(), loops(), calls()]
+    alloc::vec![hello(), ints(), overflow(), bounds(), loops(), calls(), more()]
 }
 
 #[test]
