@@ -314,6 +314,35 @@ fn lifetime_adts() {
     assert_eq!(codes(&std::format!("{}fn k(p: P<'z>) {{}} fn main() {{}}", p)), ["E0261"]);
 }
 
+/// `let` annotations naming lifetimes: StmtKind::Ascribe with each slot's.
+#[test]
+fn let_ascribe() {
+    let src = "struct P<'a> { s: &'a str } \
+               impl<'a> P<'a> { fn get(&self) -> &'a str { let t: &'a str = self.s; let me: &Self = self; let _q: Self = P { s: me.s }; t } } \
+               fn f<'x>(v: &'x i32) -> i32 { let a: &'x i32 = v; let b: &i32 = v; let c: (&'static str, &'_ i32) = (\"s\", v); \
+               let n: i32 = 3; let p: P<'static> = P { s: \"k\" }; *a + *b + n + c.0.len() as i32 + p.s.len() as i32 } \
+               fn main() { let r: &'static i32 = &7; println!(\"{} {}\", f(r), P { s: \"z\" }.get()); }";
+    let (c, d) = run(src);
+    let c = c.unwrap_or_else(|| panic!("errors:\n{}", show(&d)));
+    let asc = |name: &str| -> Vec<(u32, Vec<u32>)> {
+        let b = c.bodies.iter().find(|b| c.tcx.func(b.func).symbol == name).unwrap();
+        let mut v = Vec::new();
+        for k in &b.blocks {
+            for st in &k.stmts {
+                if let crate::ir::StmtKind::Ascribe(l, rs) = &st.kind {
+                    v.push((l.0, rs.clone()));
+                }
+            }
+        }
+        v
+    };
+    let m = u32::MAX;
+    assert_eq!(asc("rs.f"), std::vec![(2, std::vec![1]), (4, std::vec![0, m]), (6, std::vec![0])]);
+    assert_eq!(asc("rs.P.get"), std::vec![(2, std::vec![1]), (3, std::vec![m, 1]), (4, std::vec![1])]);
+    assert_eq!(asc("rs.main"), std::vec![(1, std::vec![0])]);
+    assert_eq!(codes("fn g() { let x: &'q i32 = &1; } fn main() {}"), ["E0261"]);
+}
+
 /// Borrowck on the IR of every corpus program: it must accept them all.
 #[test]
 fn corpus_borrowck() {

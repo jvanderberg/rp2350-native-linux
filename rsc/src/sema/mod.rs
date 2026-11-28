@@ -243,6 +243,18 @@ pub struct FnInfo {
     pub params: Vec<ParamInfo>,
     /// `Self` inside an impl.
     pub self_ty: Option<TyId>,
+    /// The signature's lifetime names, for `let` annotations in the body
+    /// (None: it has none).
+    pub lts: Option<alloc::boxed::Box<FnLts>>,
+}
+
+/// The lifetimes a body's types can name: the signature's lifetime
+/// parameters, numbered as in its SigRegions (1..; an impl's anonymous
+/// ones are `ANON_LT`), and the region slots of `Self`.
+#[derive(Clone, Debug, Default)]
+pub struct FnLts {
+    pub names: Vec<Sym>,
+    pub self_slots: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]
