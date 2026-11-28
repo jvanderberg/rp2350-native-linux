@@ -471,6 +471,41 @@ fn main() -> () {
 }
 
 #[test]
+fn arguments_mutability() {
+    // fn f(x: i32) { x = 2 } is E0384; `mut x` is fine; &mut of an
+    // immutable argument is E0596, and assignment through a `&` one E0594.
+    case_p(
+        "
+struct P { i32 }
+fn f(i32) -> () {
+    bb0: {
+        _1 = const 2;                            // ERR E0384
+        _0 = const ();
+        return;
+    }
+}
+fn g(mut i32) -> () {
+    temp _2: &mut i32;
+    bb0: {
+        _1 = const 2;
+        _2 = &mut _1;
+        _0 = const ();
+        return;
+    }
+}
+fn h(P) -> () {
+    temp _2: &mut P;
+    bb0: {
+        _2 = &mut _1;                            // ERR E0596
+        _1.0 = const 1;                          // ERR E0594
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
+#[test]
 fn let_in_loop_ok() {
     // `loop { let x; x = 1; use(x); }`: StorageLive starts each iteration
     // afresh, so this is not an assignment twice.
