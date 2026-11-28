@@ -186,6 +186,10 @@ pub struct SigRegions {
     pub refs: Vec<u32>,
     /// Declared bounds `'a: 'b` (generics and where clauses), as (a, b).
     pub bounds: Vec<(u32, u32)>,
+    /// The lifetimes (1..=count) that come from elision (fresh input
+    /// lifetimes: `&T`, `'_`, an elided ADT lifetime), sorted. For
+    /// E0621; empty means none known to be elided.
+    pub elided: Vec<u32>,
 }
 
 /// How a function is called and named.
