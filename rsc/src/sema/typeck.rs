@@ -921,7 +921,48 @@ impl<'a> Ck<'a> {
         let Some(d) = self.s.resolve_path(self.ast, path, self.scope, Ns::Value, self.self_ty, self.file, true) else {
             return self.err_ty();
         };
-        self.def_value(e, d)
+        let ty = self.def_value(e, d);
+        // `None::<i32>`, `Option::<i32>::None`: the enum's type arguments
+        if let Def::Variant(a, _) = d {
+            let n = self.s.adtinfo[a.0 as usize].params as usize;
+            if let Some(args) = self.path_type_args(path, n) {
+                let want = self.mk(TyKind::Adt(a, args));
+                let got = match self.kind_of(ty) {
+                    Some(TyKind::FnPtr(_, r)) => r,
+                    _ => ty,
+                };
+                if !self.unify(got, want) {
+                    self.mismatch(self.ast[e].sp, want, got);
+                }
+            }
+        }
+        ty
+    }
+
+    /// The type arguments written on the last segment of `path` (or the one
+    /// before it, `Option::<T>::None`), checked against `n` parameters.
+    fn path_type_args(&mut self, path: ast::PathId, n: usize) -> Option<Vec<TyId>> {
+        let segs = self.ast.list(self.ast[path].segs);
+        let k = segs.len();
+        let ga = segs.get(k.wrapping_sub(1)).and_then(|s| s.args).or_else(|| if k >= 2 { segs[k - 2].args } else { None })?;
+        let ast::GenericArgs::Angle(l) = self.ast[ga] else { return None };
+        let mut tys = Vec::new();
+        for g in self.ast.list(l).to_vec() {
+            if let ast::GenericArg::Type(x) = g {
+                tys.push(x);
+            }
+        }
+        if tys.len() != n {
+            let m = cat(&["wrong number of generic arguments: expected ", &crate::sema::num(n as u64), ", found ", &crate::sema::num(tys.len() as u64)]);
+            let sp = segs.last().map(|s| s.sp).unwrap_or_default();
+            self.err(sp, "E0107", m);
+            return None;
+        }
+        let mut out = Vec::new();
+        for x in tys {
+            out.push(self.s.resolve_ty(self.ast, x, self.scope, self.self_ty, self.file, Some(&mut self.inf)));
+        }
+        Some(out)
     }
 
     /// A definition used as a value.
@@ -1042,6 +1083,14 @@ impl<'a> Ck<'a> {
         t
     }
 
+    /// Whether `t` is `&[T]` or `&mut [T]`.
+    fn is_slice_ref(&mut self, t: TyId) -> bool {
+        match self.kind_of(t) {
+            Some(TyKind::Ref(_, x)) => matches!(self.kind_of(x), Some(TyKind::Slice(_))),
+            _ => false,
+        }
+    }
+
     fn binary(&mut self, e: ExprId, op: AB, a: ExprId, b: ExprId, exp: Option<TyId>) -> TyId {
         let p = self.s.p;
         let sp = self.ast[e].sp;
@@ -1052,9 +1101,22 @@ impl<'a> Ck<'a> {
                 p.bool_
             }
             AB::Eq | AB::Ne | AB::Lt | AB::Le | AB::Gt | AB::Ge => {
-                let ta = self.expr(a, None);
+                let mut ta = self.expr(a, None);
                 let tb = self.expr(b, Some(ta));
-                if !self.unify(ta, tb) {
+                // `&[T] == &[T; N]` (either way round): rustc's `PartialEq<[B; N]>
+                // for [A]`; here, the array side unsized
+                let mixed = matches!(op, AB::Eq | AB::Ne) && !self.unify(ta, tb) && {
+                    let (sa, sb) = (self.is_slice_ref(ta), self.is_slice_ref(tb));
+                    if sa && !sb && self.coerce(b, tb, ta) {
+                        true
+                    } else if sb && !sa && self.coerce(a, ta, tb) {
+                        ta = tb;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !mixed && !self.unify(ta, tb) {
                     let m = cat(&["mismatched types: expected `", &self.tys(ta), "`, found `", &self.tys(tb), "`"]);
                     self.err(self.ast[b].sp, "E0308", m);
                     return p.bool_;

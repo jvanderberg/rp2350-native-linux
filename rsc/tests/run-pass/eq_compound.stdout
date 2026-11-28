@@ -1,0 +1,12 @@
+false true
+true false
+false true
+true Named { name: "a", shape: Dot, tags: [1, 2, 3] }
+false true
+true
+true false true
+true false true true
+true false
+true true
+true
+true

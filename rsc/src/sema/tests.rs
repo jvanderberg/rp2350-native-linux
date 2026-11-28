@@ -315,6 +315,11 @@ fn main() {
     }
     assert_eq!(codes("struct N; #[derive(PartialEq)] struct S { n: N } fn main() { let a = S { n: N }; let b = a == S { n: N }; }"), ["E0369"]);
     assert_eq!(codes("fn main() { let a = (1, 2); let b = a < (1, 3); }"), ["-"]);
+    // slices against arrays, either way round
+    assert_eq!(codes("fn main() { let v = [1, 2]; let b = &v[..0] == &[]; let c = &[1, 2] != &v[..]; }"), Vec::<String>::new());
+    // turbofish on variants
+    assert_eq!(codes("fn main() { let b = None::<i32> == None; let c = Option::<u8>::None; let d = Some::<u8>(3); }"), Vec::<String>::new());
+    assert_eq!(codes("fn main() { let c = None::<u8, u8>; }"), ["E0107"]);
 }
 
 /// Slice and array patterns: exhaustiveness by length, borrowck accepts.
