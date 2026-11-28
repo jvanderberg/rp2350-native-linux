@@ -489,7 +489,7 @@ pub fn run(sys: &mut dyn Sys, args: &[&str]) -> i32 {
 /// IR is the only output). Gives the source back for panic locations.
 fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>) -> Option<(crate::ty::Tcx, Vec<crate::ir::Body>, Vec<u8>)> {
     let t0 = sys.now_us();
-    let sopts = crate::sema::Options { edition: opts.edition, overflow_checks: opts.overflow_checks };
+    let sopts = crate::sema::Options { edition: opts.edition, overflow_checks: opts.overflow_checks, probe: None };
     let mut diags = Vec::new();
     let keep = src.clone();
     let krate = crate::sema::analyze(input, src, sopts, &mut diags);

@@ -2364,7 +2364,7 @@ fn measure_files() {
     for f in ["tests/run-pass/big_tokenizer.rs", "tests/run-pass/big_sort.rs", "tests/borrowck/stress_1k.rs"] {
         let src = std::fs::read(f).unwrap();
         let mut diags = Vec::new();
-        let opts = crate::sema::Options { edition: crate::syntax::Edition::E2021, overflow_checks: true };
+        let opts = crate::sema::Options { edition: crate::syntax::Edition::E2021, overflow_checks: true, probe: None };
         let k = crate::sema::analyze(f, src, opts, &mut diags).expect("sema");
         let cfg = Config::default();
         let (mut total_us, mut worst_heap, mut worst_us) = (0f64, 0usize, 0f64);
