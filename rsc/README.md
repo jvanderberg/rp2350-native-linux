@@ -83,7 +83,7 @@ The M1 demo is `rsc hello.rs -o hello` running on the board.
   last body. Measured before streaming: 14.9 MiB of IR for an 11k-line
   program.
 - **Slice patterns** use `Proj::ConstIndex` (MIR's ConstantIndex);
-  `rest @ ..` waits for a Subslice projection.
+  `rest @ ..` uses `Proj::Subslice` (MIR's Subslice).
 - **Later, not now:** Ryu-style float formatting (about 10× faster, about
   3–4 KB more text), `{:p}`, `RUST_BACKTRACE`.
 

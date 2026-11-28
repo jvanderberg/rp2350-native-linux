@@ -34,6 +34,7 @@ const USAGE: &str = "usage: rsc [OPTIONS] INPUT.rs
   -Z spawn -- PROG ARG..  run PROG, wait, report its status (a test of spawn)
   -Z alloc-stress         exercise the allocator, check it, report (a test)
   -Z regalloc=off         every local in a frame slot (compare with the allocator)
+  -Z regalloc=lir         virtual registers where the LIR handles a function
   -V, --version
   -h, --help
 ";
@@ -63,6 +64,8 @@ pub struct Options<'a> {
     pub alloc_stress: bool,
     /// `-Z regalloc=off`: every local in a frame slot (lowering v0)
     pub regalloc: bool,
+    /// `-Z regalloc=lir`: lower through the LIR where it can
+    pub lir: bool,
     pub help: bool,
     pub version: bool,
 }
@@ -154,6 +157,7 @@ pub fn parse<'a>(sys: &mut dyn Sys, args: &'a [&'a str]) -> Result<Options<'a>, 
         spawn: None,
         alloc_stress: false,
         regalloc: true,
+        lir: false,
         help: false,
         version: false,
     };
@@ -222,8 +226,18 @@ pub fn parse<'a>(sys: &mut dyn Sys, args: &'a [&'a str]) -> Result<Options<'a>, 
             _ if a.starts_with("-Z") => match value(args, &mut i, "-Z") {
                 Some("time-passes") => o.time_passes = true,
                 Some("alloc-stress") => o.alloc_stress = true,
-                Some("regalloc=off") => o.regalloc = false,
-                Some("regalloc=on") => o.regalloc = true,
+                Some("regalloc=off") => {
+                    o.regalloc = false;
+                    o.lir = false;
+                }
+                Some("regalloc=on") => {
+                    o.regalloc = true;
+                    o.lir = false;
+                }
+                Some("regalloc=lir") => {
+                    o.regalloc = true;
+                    o.lir = true;
+                }
                 Some("spawn") => {
                     let rest = &args[i + 1..];
                     let rest = match rest.first() {
@@ -676,7 +690,7 @@ pub fn scratch_dir(sys: &mut dyn Sys, out: &str) -> String {
 /// Lower, write the object, and link it unless only an object was asked for.
 fn build(sys: &mut dyn Sys, opts: &Options, tcx: &mut crate::ty::Tcx, bodies: Vec<crate::ir::Body>, src: Vec<u8>, out: &str) -> i32 {
     let t0 = sys.now_us();
-    let cg = crate::codegen::lower::CgOpts { regalloc: opts.regalloc };
+    let cg = crate::codegen::lower::CgOpts { regalloc: opts.regalloc, lir: opts.lir };
     let r = crate::codegen::lower::compile(tcx, &bodies, &[&src], &cg);
     drop(bodies);
     drop(src);
@@ -690,7 +704,11 @@ fn build(sys: &mut dyn Sys, opts: &Options, tcx: &mut crate::ty::Tcx, bodies: Ve
     let t1 = sys.now_us();
     if opts.time_passes {
         let mut t = Out::new();
-        t.s("time: codegen ").u((t1 - t0) / 1000).s(" ms; ").u(stats.functions as u64).s(" functions, ");
+        t.s("time: codegen ").u((t1 - t0) / 1000).s(" ms; ").u(stats.functions as u64).s(" functions");
+        if opts.lir {
+            t.s(" (").u(stats.lir_functions as u64).s(" through the LIR)");
+        }
+        t.s(", ");
         t.s("text ").u(stats.text as u64).s(" bytes, object ").u(obj.len() as u64).s(" bytes; peak memory ");
         t.u(sys.peak_kib() as u64).s(" KiB\n");
         sys.stderr(t.as_str());
@@ -912,6 +930,7 @@ mod tests {
         assert_eq!(parse(&mut f, &["--emit=exe", "a.rs"]).err(), Some(EXIT_USAGE));
         assert!(parse(&mut f, &["a.rs"]).unwrap().regalloc);
         assert!(!parse(&mut f, &["-Zregalloc=off", "a.rs"]).unwrap().regalloc);
+        assert!(parse(&mut f, &["-Zregalloc=lir", "a.rs"]).unwrap().lir);
         let o = parse(&mut f, &["-Z", "spawn", "--", "/bin/true", "-x"]).unwrap();
         assert_eq!(o.spawn, Some(&["/bin/true", "-x"][..]));
     }

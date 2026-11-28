@@ -751,14 +751,18 @@ fn lower_programs() {
     if let Some(d) = &out {
         std::fs::create_dir_all(d).unwrap();
     }
-    // each program with the allocator (NAME) and without (NAME-ra0)
-    for (ra, suffix) in [(true, ""), (false, "-ra0")] {
+    // each program with the allocator (NAME), without (NAME-ra0) and
+    // through the LIR (NAME-lir)
+    for (ra, lir, suffix) in [(true, false, ""), (false, false, "-ra0"), (true, true, "-lir")] {
         for mut p in programs() {
             let src = p.c.src.clone();
-            let opts = CgOpts { regalloc: ra };
+            let opts = CgOpts { regalloc: ra, lir };
             let (obj, st) =
                 compile(&mut p.c.tcx, &p.c.bodies, &[&src], &opts).unwrap_or_else(|e| panic!("{}{}: {}", p.name, suffix, e));
             assert!(st.text > 0);
+            if lir {
+                eprintln!("{}: {} of {} functions through the LIR", p.name, st.lir_functions, st.functions);
+            }
             if let Some(d) = &out {
                 let n = format!("{}{}", p.name, suffix);
                 std::fs::write(d.join(format!("{}.o", n)), &obj).unwrap();
