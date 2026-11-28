@@ -530,7 +530,7 @@ fn calls() -> Prog {
     prog("calls", c, "1\n-2\nthree\n4\n5\n6\n16\n6765\n7\n14\n21\n10\ntrue\n42\n15\n", 0, None)
 }
 
-pub fn programs() -> Vec<Prog> {
+pub(crate) fn programs() -> Vec<Prog> {
     alloc::vec![hello(), ints(), overflow(), bounds(), loops(), calls()]
 }
 
