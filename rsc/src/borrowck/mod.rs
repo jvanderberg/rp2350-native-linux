@@ -128,10 +128,16 @@ impl Report {
     /// An error with a secondary label ("borrow occurs here"), given as a
     /// note right after it; the label is dropped with a duplicate error.
     pub fn err_label(&mut self, sp: Sp, code: &'static str, msg: &str, at: Option<Sp>, label: &str) {
+        self.err_labels(sp, code, msg, &[(at, label)]);
+    }
+    /// An error with several labels, each a note after it (in order).
+    pub fn err_labels(&mut self, sp: Sp, code: &'static str, msg: &str, labels: &[(Option<Sp>, &str)]) {
         if self.push(Level::Error, Some(code), sp, msg) {
-            if let Some(at) = at {
-                let span = Span { file: self.file, lo: at.lo, hi: at.hi };
-                self.diags.push(Diag { level: Level::Note, code: None, msg: String::from(label), span });
+            for &(at, label) in labels {
+                if let Some(at) = at {
+                    let span = Span { file: self.file, lo: at.lo, hi: at.hi };
+                    self.diags.push(Diag { level: Level::Note, code: None, msg: String::from(label), span });
+                }
             }
         }
     }
