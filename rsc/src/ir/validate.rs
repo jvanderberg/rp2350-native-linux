@@ -418,7 +418,7 @@ impl<'a> V<'a> {
                             }
                         }
                     }
-                    Callee::Generic(f, targs) => {
+                    Callee::Generic(f, targs) | Callee::Trait(f, targs) => {
                         let fd = tcx.func(*f);
                         if fd.generics as usize != targs.len() || fd.instance_of.is_some() {
                             self.fail("a generic call with the wrong number of type arguments");

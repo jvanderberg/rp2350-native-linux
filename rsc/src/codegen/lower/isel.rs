@@ -709,6 +709,7 @@ impl<'a, 't> Sel<'a, 't> {
                 self.push(I::Addr { rd: w0, a: AddrK::Sym(s, 0) });
                 Ok(Self::leaf(l, w0, w0))
             }
+            ConstKind::GenericFnAddr(..) => Err(err("a generic fn address reached codegen")),
         }
     }
 
@@ -2683,7 +2684,7 @@ impl<'a, 't> Sel<'a, 't> {
                 }
                 _ => To::R(self.reg(op)?),
             },
-            Callee::Generic(..) => return Err(err("a generic call reached codegen")),
+            Callee::Generic(..) | Callee::Trait(..) => return Err(err("a generic call reached codegen")),
         };
         for (so, v) in stackw {
             self.push(I::St { m: Mem::W, rt: v, base: Base::Out, off: so as i32 });

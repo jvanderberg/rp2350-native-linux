@@ -126,6 +126,11 @@ pub enum ConstKind {
     DataAddr(DataId),
     /// The address of a function (a fn pointer, Thumb bit set).
     FnAddr(FnId),
+    /// The address of generic fn (or trait method declaration) `f` at type
+    /// arguments that mention the body's own `Param`s: in generic bodies
+    /// only, replaced by `FnAddr(instance)` when the body is instantiated;
+    /// never reaches codegen.
+    GenericFnAddr(FnId, Vec<TyId>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -272,6 +277,14 @@ pub enum Callee {
     /// `Param`s: in generic bodies only (borrowck sees it), replaced by
     /// `Fn(instance)` when the body is instantiated; never reaches codegen.
     Generic(FnId, Vec<TyId>),
+    /// A trait method declaration (its FnDef is generic: `Param(0)` is
+    /// Self, then the trait's parameters, then the method's) at type
+    /// arguments `[Self, trait args, method args]` that mention the body's
+    /// own `Param`s: in generic bodies only, replaced by `Fn` of the
+    /// selected impl's method (or the trait's default body) when the body
+    /// is instantiated; never reaches codegen. Borrowck types it as
+    /// `Generic(decl, args)`.
+    Trait(FnId, Vec<TyId>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

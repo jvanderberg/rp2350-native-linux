@@ -343,7 +343,25 @@ impl<'a> Printer<'a> {
                 let sym = self.tcx.func(*f).symbol.clone();
                 self.s(&sym);
             }
+            ConstKind::GenericFnAddr(f, targs) => {
+                self.s("fn ");
+                let sym = self.tcx.func(*f).symbol.clone();
+                self.s(&sym);
+                self.targs(targs);
+            }
         }
+    }
+
+    /// `::<T, U>`
+    fn targs(&mut self, targs: &[TyId]) {
+        self.s("::<");
+        for (i, &t) in targs.iter().enumerate() {
+            if i > 0 {
+                self.s(", ");
+            }
+            self.ty(t);
+        }
+        self.s(">");
     }
 
     fn hex(&mut self, v: u64) {
@@ -654,14 +672,13 @@ impl<'a> Printer<'a> {
                     Callee::Generic(f, targs) => {
                         let sym = self.tcx.func(*f).symbol.clone();
                         self.s(&sym);
-                        self.s("::<");
-                        for (i, &t) in targs.iter().enumerate() {
-                            if i > 0 {
-                                self.s(", ");
-                            }
-                            self.ty(t);
-                        }
-                        self.s(">");
+                        self.targs(targs);
+                    }
+                    Callee::Trait(f, targs) => {
+                        self.s("trait ");
+                        let sym = self.tcx.func(*f).symbol.clone();
+                        self.s(&sym);
+                        self.targs(targs);
                     }
                 }
                 self.s("(");

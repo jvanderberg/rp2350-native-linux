@@ -28,7 +28,7 @@ pub(super) fn new_synth(s: &mut Sema, name: &str, params: Vec<TyId>, ret: TyId, 
     let sym = s.sy.intern(name.as_bytes());
     let regions = crate::sema::rt::fresh_regions(&s.tcx, &params, ret);
     s.tcx.fns.push(FnDef { name: sym, symbol, kind: FnKind::Local, params, ret, diverges: false, regions, span: Sp::default(), file: FileId(0), generics: 0, copy_params: 0, instance_of: None });
-    s.fninfo.push(FnInfo { src, body: None, file: FileId(0), scope: s.prelude, params: Vec::new(), self_ty: None, lts: None, parent_generics: 0 });
+    s.fninfo.push(FnInfo { src, body: None, file: FileId(0), scope: s.prelude, params: Vec::new(), self_ty: None, lts: None, parent_generics: 0, bounds: Vec::new() });
     let f = FnId(s.tcx.fns.len() as u32 - 1);
     s.synth.push(f);
     f
@@ -58,14 +58,56 @@ pub fn display_fn(s: &mut Sema, ty: TyId) -> FnId {
     f
 }
 
-/// The user's `fmt` of `impl fmt::Display` (or `Debug`) for `ty`, if any.
-fn user_fmt(s: &Sema, ty: TyId, debug: bool) -> Option<FnId> {
-    let TyKind::Adt(a, _) = *s.tcx.kind(ty) else { return None };
-    let info = &s.adtinfo[a.0 as usize];
-    if debug {
-        info.debug_impl
-    } else {
-        info.display
+/// `<ty as Display>::fmt` (or Debug's) for a compiler-known impl.
+pub fn fmt_impl_fn(s: &mut Sema, ty: TyId, debug: bool) -> FnId {
+    if let Some(&(_, _, f)) = s.fmt_impl_fns.iter().find(|&&(t, d, _)| t == ty && d == debug) {
+        return f;
+    }
+    let fa = formatter_adt(s);
+    let ft = s.ty(TyKind::Adt(fa, Vec::new()));
+    let params = alloc::vec![s.ty(TyKind::Ref(Mutbl::Not, ty)), s.ty(TyKind::Ref(Mutbl::Mut, ft))];
+    let name = cat(&[if debug { "rs.dbgfmt." } else { "rs.dispfmt." }, &crate::sema::num(ty.0 as u64)]);
+    let ret = s.fmt_result;
+    let f = new_synth(s, &name, params, ret, FnSrc::FmtImpl(ty, debug));
+    s.fmt_impl_fns.push((ty, debug, f));
+    f
+}
+
+/// The body of `fmt_impl_fn`: formats `*self` into the formatter (its
+/// spec applies), `Ok(())`.
+fn build_fmt_impl(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId, debug: bool) -> Body {
+    let p = s.p;
+    let sp = Sp::default();
+    let ret = s.fmt_result;
+    let fa = formatter_adt(s);
+    let ft = s.ty(TyKind::Adt(fa, Vec::new()));
+    let mut b = B::new(s, ast, t, f, FileId(0), sp, ret);
+    let rt = b.ty(TyKind::Ref(Mutbl::Not, ty));
+    let selfp = b.new_local(rt, LocalKind::Arg, false, None, sp);
+    let gt = b.ty(TyKind::Ref(Mutbl::Mut, ft));
+    let fp = b.new_local(gt, LocalKind::Arg, false, None, sp);
+    b.body.arg_count = 2;
+    b.push_scope();
+    let fpt = b.ty(TyKind::RawPtr(Mutbl::Mut, ft));
+    let gp = b.rv_temp(Rvalue::Ref(BorrowKind::Mut, proj(&Place::local(fp), Proj::Deref)), gt, sp);
+    let graw = b.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Move(Place::local(gp)), fpt), fpt, sp);
+    let g = b.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Move(Place::local(graw)), p.ptr_m), p.ptr_m, sp);
+    let val = proj(&Place::local(selfp), Proj::Deref);
+    b.fmt_value(Tgt::Fmtr(Operand::Copy(Place::local(g))), val, ty, debug, None, sp);
+    let ok = b.fmt_ok();
+    b.assign(Place::local(RETURN_PLACE), ok, sp);
+    b.pop_scope(sp);
+    b.term(TermKind::Return, sp);
+    b.finish()
+}
+
+/// The user's `fmt` of `impl fmt::Display` (or `Debug`) for `ty`, if any
+/// (an instance, for a generic impl).
+fn user_fmt(s: &mut Sema, ty: TyId, debug: bool) -> Option<FnId> {
+    let (m, args) = s.user_fmt(ty, debug)?;
+    match s.callee(m, args) {
+        Callee::Fn(f) => Some(f),
+        _ => None,
     }
 }
 
@@ -103,7 +145,7 @@ pub fn finish_synthesized_fns(s: &mut Sema, sink: &mut dyn crate::sema::BodySink
         let symbol = String::from("rs_user_main");
         let sym = s.sy.intern(b"rs_user_main");
         s.tcx.fns.push(FnDef { name: sym, symbol, kind: FnKind::Local, params: Vec::new(), ret: p.i32_, diverges: false, regions: None, span: Sp::default(), file: FileId(0), generics: 0, copy_params: 0, instance_of: None });
-        s.fninfo.push(FnInfo { src: FnSrc::Entry, body: None, file: FileId(0), scope: s.prelude, params: Vec::new(), self_ty: None, lts: None, parent_generics: 0 });
+        s.fninfo.push(FnInfo { src: FnSrc::Entry, body: None, file: FileId(0), scope: s.prelude, params: Vec::new(), self_ty: None, lts: None, parent_generics: 0, bounds: Vec::new() });
         let f = FnId(s.tcx.fns.len() as u32 - 1);
         s.tcx.lang.entry = Some(f);
         if check_main(s, main) {
@@ -114,22 +156,39 @@ pub fn finish_synthesized_fns(s: &mut Sema, sink: &mut dyn crate::sema::BodySink
     }
     let ast = Ast::new();
     let t = Tables::default();
-    let mut i = 0;
-    while i < s.synth.len() {
-        let f = s.synth[i];
-        i += 1;
+    // the instances these need may need more synthesized fns, and so on
+    loop {
+        build_synthesized(s, sink, &ast, &t);
+        if s.errors > 0 || s.inst_queue.is_empty() {
+            break;
+        }
+        let (n, built) = (s.synth.len(), s.instances_built);
+        s.flush_all(sink);
+        if s.synth.len() == n && s.instances_built == built {
+            break;
+        }
+    }
+}
+
+/// The synthesized fns not built yet.
+fn build_synthesized(s: &mut Sema, sink: &mut dyn crate::sema::BodySink, ast: &Ast, t: &Tables) {
+    while s.synth_done < s.synth.len() {
+        let f = s.synth[s.synth_done];
+        s.synth_done += 1;
         let src = s.fninfo[f.0 as usize].src;
         let body = match src {
             FnSrc::Debug(ty) => match user_fmt(s, ty, true) {
-                Some(uf) => build_thunk(s, &ast, &t, f, ty, uf),
-                None => build_debug(s, &ast, &t, f, ty),
+                Some(uf) => build_thunk(s, ast, t, f, ty, uf),
+                None => build_debug(s, ast, t, f, ty),
             },
             FnSrc::Display(ty) => match user_fmt(s, ty, false) {
-                Some(uf) => build_thunk(s, &ast, &t, f, ty, uf),
-                None => continue,
+                Some(uf) => build_thunk(s, ast, t, f, ty, uf),
+                // a compiler-known Display (a generic body's `{}` of a T)
+                None => build_display(s, ast, t, f, ty),
             },
-            FnSrc::StrEq => build_str_eq(s, &ast, &t, f),
-            FnSrc::Eq(ty) => super::eq::build_eq(s, &ast, &t, f, ty),
+            FnSrc::FmtImpl(ty, debug) => build_fmt_impl(s, ast, t, f, ty, debug),
+            FnSrc::StrEq => build_str_eq(s, ast, t, f),
+            FnSrc::Eq(ty) => super::eq::build_eq(s, ast, t, f, ty),
             _ => continue,
         };
         s.push_body(body);
@@ -269,6 +328,26 @@ fn build_thunk(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId, user: FnI
     let res = b.call(user, alloc::vec![Operand::Move(Place::local(r)), Operand::Move(Place::local(g))], sp);
     let d = b.rv_temp(Rvalue::Discriminant(Place::local(res)), p.isize_, sp);
     b.assign(Place::local(RETURN_PLACE), Rvalue::Cast(CastKind::IntToInt, Operand::Move(Place::local(d)), p.i32_), sp);
+    b.pop_scope(sp);
+    b.term(TermKind::Return, sp);
+    b.finish()
+}
+
+/// The `rs_fmt_fn` of a type whose Display is compiler-known (a
+/// primitive, `str`): formats `*self` as `{}` would.
+fn build_display(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId) -> Body {
+    let p = s.p;
+    let sp = Sp::default();
+    let mut b = B::new(s, ast, t, f, FileId(0), sp, p.i32_);
+    let selfp = b.new_local(p.ptr_c, LocalKind::Arg, false, None, sp);
+    let fp = b.new_local(p.ptr_m, LocalKind::Arg, false, None, sp);
+    b.body.arg_count = 2;
+    b.push_scope();
+    let tp = b.ty(TyKind::RawPtr(Mutbl::Not, ty));
+    let sl = b.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Copy(Place::local(selfp)), tp), tp, sp);
+    let val = proj(&Place::local(sl), Proj::Deref);
+    let g = Operand::Copy(Place::local(fp));
+    b.fmt_value(Tgt::Fmtr(g), val, ty, false, Some(Place::local(RETURN_PLACE)), sp);
     b.pop_scope(sp);
     b.term(TermKind::Return, sp);
     b.finish()
@@ -425,7 +504,6 @@ impl<'a> B<'a> {
             }
             TyKind::Never => return,
             _ => {
-                let df = if debug { debug_fn(self.s, ty) } else { display_fn(self.s, ty) };
                 let selfp = self.ptr_of(place, ty, Mutbl::Not, span);
                 let g = match tgt {
                     Tgt::Fmtr(g) => g,
@@ -436,12 +514,30 @@ impl<'a> B<'a> {
                         self.ptr_of(Place::local(fl), at, Mutbl::Mut, span)
                     }
                 };
-                self.call(df, alloc::vec![selfp, g], span)
+                match self.fmt_callee(ty, debug) {
+                    Callee::Fn(df) => self.call(df, alloc::vec![selfp, g], span),
+                    c => {
+                        let r = self.temp(p.i32_, span);
+                        self.call_into(c, alloc::vec![selfp, g], Place::local(r), false, span);
+                        r
+                    }
+                }
             }
         };
         if let Some(ret) = ret {
             self.assign(ret, Rvalue::Use(Operand::Move(Place::local(r))), span);
         }
+    }
+
+    /// The `rs_fmt_fn` of `ty`'s Display (or Debug): its thunk, or in a
+    /// generic body (`ty` mentions a `Param`) the marker at `[ty]`,
+    /// resolved at instantiation.
+    fn fmt_callee(&mut self, ty: TyId, debug: bool) -> Callee {
+        if crate::sema::mono::has_param(&self.s.tcx, ty) {
+            let m = self.s.fmt_marker(debug);
+            return Callee::Generic(m, alloc::vec![ty]);
+        }
+        Callee::Fn(if debug { debug_fn(self.s, ty) } else { display_fn(self.s, ty) })
     }
 
     /// The body of Debug::fmt for the value at `val` of type `ty`.
@@ -676,9 +772,13 @@ impl<'a> B<'a> {
                 self.cur = fail;
                 let lp = self.ptr_of(la, ty, Mutbl::Not, span);
                 let rp = self.ptr_of(lb, ty, Mutbl::Not, span);
-                let df = debug_fn(self.s, ty);
                 let ff = self.s.fmt_fn_ty();
-                let dfo = Operand::Const(Const { ty: ff, kind: ConstKind::FnAddr(df) });
+                let kind = match self.fmt_callee(ty, true) {
+                    Callee::Generic(m, a) => ConstKind::GenericFnAddr(m, a),
+                    Callee::Fn(df) => ConstKind::FnAddr(df),
+                    _ => ConstKind::Zst,
+                };
+                let dfo = Operand::Const(Const { ty: ff, kind });
                 match plan.as_ref() {
                     None => {
                         let loc = self.loc(span);

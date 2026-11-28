@@ -12,7 +12,7 @@
 use alloc::vec::Vec;
 
 use super::*;
-use crate::ir::{AggKind, Body, Callee, Operand, Rvalue, StmtKind, TermKind};
+use crate::ir::{AggKind, Body, Callee, ConstKind, Operand, Rvalue, StmtKind, TermKind};
 use crate::ty::FnDef;
 
 /// How deep instances may request instances (rustc's recursion_limit is
@@ -71,6 +71,7 @@ impl Sema {
             self_ty: gi.self_ty.map(|t| self.tcx.subst(t, &args)),
             lts: None,
             parent_generics: 0,
+            bounds: Vec::new(),
         };
         self.fninfo.push(info);
         let i = FnId(self.tcx.fns.len() as u32 - 1);
@@ -89,14 +90,66 @@ impl Sema {
     }
 
     /// The callee of a call of `f` at `args`: an instance if they are
-    /// concrete, else (in a generic body) `Callee::Generic`.
+    /// concrete, else (in a generic body) `Callee::Generic`. A trait
+    /// method declaration goes to the selected impl's method (or its
+    /// default body), or stays `Callee::Trait`; a formatting marker goes to
+    /// the type's `rs_fmt_fn`.
     pub fn callee(&mut self, f: FnId, args: Vec<TyId>) -> Callee {
         if args.is_empty() {
-            Callee::Fn(f)
-        } else if args.iter().any(|&t| has_param(&self.tcx, t)) {
+            return Callee::Fn(f);
+        }
+        let generic = args.iter().any(|&t| has_param(&self.tcx, t));
+        if self.trait_decls.contains_key(&f) {
+            if generic {
+                return Callee::Trait(f, args);
+            }
+            return match self.resolve_trait_call(f, &args) {
+                Some((m, margs)) if m == f => Callee::Fn(self.instance(f, margs)),
+                Some((m, margs)) => self.callee(m, margs),
+                None => {
+                    let fd = self.tcx.func(f);
+                    let (file, sp) = (fd.file, fd.span);
+                    let m = cat(&["calling `", &fd.symbol.clone(), "` of a compiler-known impl (for `", &self.ty_str(args[0]), "`)"]);
+                    self.unsupported(file, sp, &m);
+                    Callee::Fn(f)
+                }
+            };
+        }
+        if let Some((disp, dbg)) = self.fmt_markers {
+            if (f == disp || f == dbg) && !generic {
+                let t = args[0];
+                return Callee::Fn(if f == dbg { crate::ir::build::debug_fn(self, t) } else { crate::ir::build::display_fn(self, t) });
+            }
+        }
+        if generic {
             Callee::Generic(f, args)
         } else {
             Callee::Fn(self.instance(f, args))
+        }
+    }
+
+    /// The generic stand-in for `display_fn(T)` (or `debug_fn(T)`) in a
+    /// generic body: `fn(*const u8, *mut u8) -> i32`, generic over T, with
+    /// no body; `callee` maps it to the concrete type's at instantiation.
+    pub fn fmt_marker(&mut self, debug: bool) -> FnId {
+        if self.fmt_markers.is_none() {
+            let p = self.p;
+            let mut ids = [FnId(0); 2];
+            for (i, n) in ["rs.disp", "rs.dbg"].iter().enumerate() {
+                let symbol = self.unique_symbol(n);
+                let name = self.sy.intern(n.as_bytes());
+                let params = alloc::vec![p.ptr_c, p.ptr_m];
+                self.tcx.fns.push(FnDef { name, symbol, kind: crate::ty::FnKind::Local, params, ret: p.i32_, diverges: false, regions: None, span: Sp::default(), file: crate::diag::FileId(0), generics: 1, copy_params: 0, instance_of: None });
+                self.fninfo.push(FnInfo { src: FnSrc::Instance, body: None, file: crate::diag::FileId(0), scope: self.prelude, params: Vec::new(), self_ty: None, lts: None, parent_generics: 0, bounds: Vec::new() });
+                ids[i] = FnId(self.tcx.fns.len() as u32 - 1);
+            }
+            self.fmt_markers = Some((ids[0], ids[1]));
+        }
+        let (d, g) = self.fmt_markers.unwrap_or((FnId(0), FnId(0)));
+        if debug {
+            g
+        } else {
+            d
         }
     }
 
@@ -150,7 +203,7 @@ impl Sema {
                     }
                     match func {
                         Callee::Ptr(o) => subst_op(tcx, o, args),
-                        Callee::Generic(h, targs) => {
+                        Callee::Generic(h, targs) | Callee::Trait(h, targs) => {
                             let targs: Vec<TyId> = targs.iter().map(|&t| tcx.subst(t, args)).collect();
                             calls.push((bi, *h, targs));
                         }
@@ -173,6 +226,17 @@ impl Sema {
                 *func = c;
             }
         }
+        // generic fn addresses (their arguments substituted above)
+        each_operand(&mut b, &mut |o| {
+            if let Operand::Const(c) = o {
+                if let ConstKind::GenericFnAddr(h, targs) = &c.kind {
+                    let (h, targs) = (*h, targs.clone());
+                    if let Callee::Fn(x) = self.callee(h, targs) {
+                        c.kind = ConstKind::FnAddr(x);
+                    }
+                }
+            }
+        });
         b
     }
 }
@@ -180,6 +244,47 @@ impl Sema {
 fn subst_op(tcx: &mut Tcx, o: &mut Operand, args: &[TyId]) {
     if let Operand::Const(c) = o {
         c.ty = tcx.subst(c.ty, args);
+        if let ConstKind::GenericFnAddr(_, ts) = &mut c.kind {
+            for t in ts.iter_mut() {
+                *t = tcx.subst(*t, args);
+            }
+        }
+    }
+}
+
+/// Every operand of `b`, statements and terminators.
+fn each_operand(b: &mut Body, f: &mut dyn FnMut(&mut Operand)) {
+    for bl in b.blocks.iter_mut() {
+        for s in bl.stmts.iter_mut() {
+            if let StmtKind::Assign(_, rv) = &mut s.kind {
+                match rv {
+                    Rvalue::Use(o) | Rvalue::Repeat(o, _) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) => f(o),
+                    Rvalue::BinOp(_, x, y) | Rvalue::CheckedBinOp(_, x, y) | Rvalue::Subslice(_, _, x, y) => {
+                        f(x);
+                        f(y);
+                    }
+                    Rvalue::Aggregate(_, ops) => ops.iter_mut().for_each(&mut *f),
+                    Rvalue::Ref(..) | Rvalue::Discriminant(_) | Rvalue::Len(_) => {}
+                }
+            }
+        }
+        match &mut bl.term.kind {
+            TermKind::SwitchInt { discr, .. } => f(discr),
+            TermKind::Call { func, args, .. } => {
+                if let Callee::Ptr(o) = func {
+                    f(o);
+                }
+                args.iter_mut().for_each(&mut *f);
+            }
+            TermKind::Assert { cond, msg, .. } => {
+                f(cond);
+                if let crate::ir::AssertKind::Bounds { len, index } = msg {
+                    f(len);
+                    f(index);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
