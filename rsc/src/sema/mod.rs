@@ -355,6 +355,9 @@ pub struct Sema {
     pub told_failed: bool,
     /// The IR builder's buffers, reused from body to body.
     pub ir_scratch: crate::ir::build::Scratch,
+    /// The type checker's tables and inference variables, likewise.
+    pub tables_scratch: typeck::Tables,
+    pub infer_scratch: infer::Infer,
     /// Synthesized functions whose bodies are still to be built.
     pub synth: Vec<FnId>,
 }
@@ -422,6 +425,8 @@ impl Sema {
             bodies: Vec::new(),
             told_failed: false,
             ir_scratch: Default::default(),
+            tables_scratch: Default::default(),
+            infer_scratch: Default::default(),
             synth: Vec::new(),
         };
         s.init_prims();
