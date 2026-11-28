@@ -247,8 +247,67 @@ fn sig_regions() {
     assert_eq!(codes("fn bad(x: &i32, y: &i32) -> &i32 { x } fn main() {}"), ["E0106"]);
     assert_eq!(codes("fn bad() -> &i32 { loop {} } fn main() {}"), ["E0106"]);
     assert_eq!(codes("fn bad(x: &'b i32) {} fn main() {}"), ["E0261"]);
-    assert_eq!(codes("struct P<'a> { x: &'a i32 } fn main() {}"), ["-"]);
+    assert_eq!(codes("fn same<'a>(x: &'a i32, y: &'a i32) -> &i32 { x } fn main() {}"), ["E0106"]);
     assert_eq!(codes("fn hr(f: for<'a> fn(&'a i32)) {} fn main() {}"), ["-"]);
+}
+
+fn adt_regions_of(src: &str, name: &str) -> crate::ty::AdtRegions {
+    let (c, d) = run(src);
+    let c = c.unwrap_or_else(|| panic!("errors:\n{}", show(&d)));
+    let a = c.tcx.adts.iter().position(|a| c.sy.str(a.name) == name).unwrap_or_else(|| panic!("no {}", name));
+    c.tcx.adt_regions(crate::ty::AdtId(a as u32)).cloned().unwrap_or_else(|| panic!("no regions for {}", name))
+}
+
+#[test]
+fn lifetime_adts() {
+    let p = "struct P<'a> { src: &'a str, pos: usize } ";
+    let r = adt_regions_of(&std::format!("{}fn main() {{}}", p), "P");
+    assert_eq!((r.count, r.fields, r.bounds), (1, std::vec![std::vec![std::vec![1], std::vec![]]], std::vec![]));
+    let src = "enum T<'a, 'b: 'a> { W(&'a str, &'b [&'static u8]), N(i64), E } struct H<'x> { t: Option<T<'x, 'x>>, r: &'x mut [i32] } fn main() {}";
+    let r = adt_regions_of(src, "T");
+    assert_eq!((r.count, r.bounds), (2, std::vec![(2, 1)]));
+    assert_eq!(r.fields, std::vec![std::vec![std::vec![1], std::vec![2, 0]], std::vec![std::vec![]], std::vec![]]);
+    let r = adt_regions_of(src, "H");
+    assert_eq!(r.fields, std::vec![std::vec![std::vec![1, 1], std::vec![1]]]);
+    // no entry without lifetime parameters
+    let (c, _) = run("struct S { s: &'static str } fn main() {}");
+    assert!(c.unwrap().tcx.adt_regions.is_empty());
+
+    // signatures: an ADT gives one slot per lifetime parameter
+    let im = "impl<'a> P<'a> { fn new(s: &'a str) -> P<'a> { P { src: s, pos: 0 } } fn rest(&self) -> &str { &self.src[self.pos..] } \
+              fn word(&mut self) -> Option<&'a str> { None } fn me(self) -> Self { self } fn two<'b>(&self, x: &'b u8) -> &'b u8 { x } } ";
+    let src = std::format!("{}{}fn el(p: P) -> &str {{ p.src }} fn an(p: &P<'_>) -> usize {{ p.pos }} fn main() {{}}", p, im);
+    let r = regions_of(&src, "rs.P.new");
+    assert_eq!((r.count, r.refs), (1, std::vec![1, 1]));
+    let r = regions_of(&src, "rs.P.rest");
+    assert_eq!((r.count, r.refs), (2, std::vec![2, 1, 2]));
+    let r = regions_of(&src, "rs.P.word");
+    assert_eq!((r.count, r.refs), (2, std::vec![2, 1, 1]));
+    let r = regions_of(&src, "rs.P.me");
+    assert_eq!((r.count, r.refs), (1, std::vec![1, 1]));
+    let r = regions_of(&src, "rs.P.two");
+    assert_eq!((r.count, r.refs), (3, std::vec![3, 1, 2, 2]));
+    let r = regions_of(&src, "rs.el");
+    assert_eq!((r.count, r.refs), (1, std::vec![1, 1]));
+    let r = regions_of(&src, "rs.an");
+    assert_eq!((r.count, r.refs), (2, std::vec![1, 2]));
+    // `impl P<'_>`: an anonymous impl lifetime, numbered first
+    let src = std::format!("{}impl P<'_> {{ fn get<'q>(&self, x: &'q i32) -> &str {{ self.src }} }} fn main() {{}}", p);
+    let r = regions_of(&src, "rs.P.get");
+    assert_eq!((r.count, r.refs), (3, std::vec![3, 1, 2, 3]));
+
+    // errors
+    assert_eq!(codes("struct S { x: &i32 } fn main() {}"), ["E0106"]);
+    assert_eq!(codes("struct S { x: &'_ i32 } fn main() {}"), ["E0106"]);
+    assert_eq!(codes(&std::format!("{}struct U<'a> {{ p: P }} fn main() {{}}", p)), ["E0106"]);
+    assert_eq!(codes("struct S<'a> { x: &'b i32 } fn main() {}"), ["E0261"]);
+    assert_eq!(codes("struct S<'a> { x: i32 } fn main() {}"), ["E0392"]);
+    assert_eq!(codes("enum E<'a, 'b> { A(&'a u8), B } fn main() {}"), ["E0392"]);
+    assert_eq!(codes(&std::format!("{}struct Q {{ p: P<'static, 'static> }} fn main() {{}}", p)), ["E0107"]);
+    assert_eq!(codes(&std::format!("{}impl<'a> P<'a> {{ fn f<'a>(&self) {{}} }} fn main() {{}}", p)), ["E0496"]);
+    assert_eq!(codes(&std::format!("{}impl<'a> P<'a> {{ fn h(p: Self) -> &str {{ p.src }} }} fn main() {{}}", p)), ["E0106"]);
+    assert_eq!(codes(&std::format!("{}fn k() -> P {{ loop {{}} }} fn main() {{}}", p)), ["E0106"]);
+    assert_eq!(codes(&std::format!("{}fn k(p: P<'z>) {{}} fn main() {{}}", p)), ["E0261"]);
 }
 
 /// Borrowck on the IR of every corpus program: it must accept them all.
