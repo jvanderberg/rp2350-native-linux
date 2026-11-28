@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # pack-board.sh: the board's test tree, target/rsc-board.tar, to unpack in
 # /mnt/sd/extras/ on the SD card (it makes rsc/ there):
-#   rsc/rsc  rsc/tests/board-run.sh  rsc/tests/run-pass/*
+#   rsc/rsc  rsc/lib/librsrt.a  rsc/tests/board-run.sh  rsc/tests/run-pass/*
 # Then, on the board: /mnt/sd/extras/rsc/tests/board-run.sh
 # Builds the board binary first (build.sh --board).
 set -euo pipefail
@@ -10,8 +10,15 @@ R=$(dirname "$H")
 "$R/build.sh" --board
 S=$R/target/board-tree
 rm -rf "$S"
-mkdir -p "$S/rsc/tests/run-pass"
+mkdir -p "$S/rsc/tests/run-pass" "$S/rsc/lib"
 cp "$R/target/thumbv7m-none-eabi/release/rsc" "$S/rsc/rsc"
+# the runtime beside rsc, where it looks for it (rsc/README.md, "Install layout")
+if [ ! -f "$R/runtime/librsrt.a" ]; then
+	echo "pack-board: no runtime/librsrt.a; build it first:" >&2
+	echo "  ROOT=/work/rsc-spike/root tcc/run-host.sh sh /native/rsc/runtime/build.sh gcc" >&2
+	exit 1
+fi
+cp "$R/runtime/librsrt.a" "$S/rsc/lib/"
 cp "$H/board-run.sh" "$S/rsc/tests/"
 cp "$R"/tests/run-pass/*.rs "$R"/tests/run-pass/*.stdout "$R"/tests/run-pass/*.outcome "$S/rsc/tests/run-pass/"
 tar -C "$S" -cf "$R/target/rsc-board.tar" rsc
