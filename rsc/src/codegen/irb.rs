@@ -105,6 +105,7 @@ impl Crate {
             params: params.to_vec(),
             ret,
             diverges,
+            regions: None,
             span: Sp::default(),
             file: FileId(0),
         });
@@ -118,7 +119,7 @@ impl Crate {
             .iter()
             .map(|(d, fs)| VariantDef { name: n, fields: fs.iter().map(|&ty| FieldDef { name: None, ty }).collect(), discr: *d })
             .collect();
-        self.tcx.adts.push(AdtDef { name: n, kind, variants, is_copy: true, span: Sp::default(), file: FileId(0) });
+        self.tcx.adts.push(AdtDef { name: n, kind, variants, is_copy: true, has_drop: false, span: Sp::default(), file: FileId(0) });
         let a = AdtId(self.tcx.adts.len() as u32 - 1);
         self.tcx.intern(TyKind::Adt(a, Vec::new()))
     }

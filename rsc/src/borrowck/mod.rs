@@ -45,20 +45,7 @@ use places::{PlaceTy, Rty};
 
 pub use moves::{DropElab, DropSite, DropStyle, MovePaths};
 
-/// The lifetimes of a signature (plan 5.2 items 1 and 7). Proposed for
-/// `ty::FnDef` (filled by sema, which resolves elision); until then the
-/// caller passes them in a table by `FnId`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SigRegions {
-    /// Lifetime parameters, named and elided: 1..=count.
-    pub count: u32,
-    /// For each reference in the params, then the return type, in
-    /// borrowck's slot order (depth-first pre-order, none in fn pointer
-    /// types): its lifetime, 0 for `'static`.
-    pub refs: Vec<u32>,
-    /// Declared bounds `'a: 'b`, as (a, b).
-    pub bounds: Vec<(u32, u32)>,
-}
+pub use crate::ty::SigRegions;
 
 #[derive(Clone, Debug)]
 pub struct Config {

@@ -314,6 +314,7 @@ impl Parser {
             kind,
             variants: Vec::new(),
             is_copy: copy,
+            has_drop: false,
             span: Sp::default(),
             file: FileId(0),
         });
@@ -593,6 +594,7 @@ impl Parser {
             params: params.clone(),
             ret,
             diverges: false,
+            regions: Some(sig.clone()),
             span: Sp { lo: line, hi: line + 1 },
             file: FileId(0),
         });
@@ -771,7 +773,7 @@ pub fn parse(src: &str) -> TestCrate {
                 discr: i as i64,
             })
             .collect();
-        p.tcx.adts.push(AdtDef { name: SYM, kind: AdtKind::Enum, variants, is_copy: true, span: Sp::default(), file: FileId(0) });
+        p.tcx.adts.push(AdtDef { name: SYM, kind: AdtKind::Enum, variants, is_copy: true, has_drop: false, span: Sp::default(), file: FileId(0) });
     }
     p.tcx.lang.option = Some(AdtId(0));
     p.tcx.lang.result = Some(AdtId(1));
