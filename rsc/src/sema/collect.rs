@@ -1254,7 +1254,11 @@ impl Sema {
             });
             self.lt_walk(ast, r, ret, &mut cx, file);
         }
-        Some(crate::ty::SigRegions { count: cx.count, refs: cx.refs, bounds, elided: Vec::new() })
+        // elided: the impl's anonymous lifetimes, and every fresh one
+        let named = names.len() as u32;
+        let mut elided: Vec<u32> = names.iter().enumerate().filter(|(_, &n)| n == sym::ANON_LT).map(|(i, _)| i as u32 + 1).collect();
+        elided.extend(named + 1..=cx.count);
+        Some(crate::ty::SigRegions { count: cx.count, refs: cx.refs, bounds, elided })
     }
 
     /// The field types of a struct or enum: E0106 for an elided lifetime,
