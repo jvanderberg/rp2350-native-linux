@@ -11,6 +11,7 @@ pub mod borrowck;
 pub mod codegen;
 pub mod diag;
 pub mod ir;
+pub mod meta;
 pub mod driver;
 pub mod sema;
 pub mod sys;
