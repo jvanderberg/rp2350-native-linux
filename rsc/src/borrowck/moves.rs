@@ -459,7 +459,7 @@ impl Checker<'_, '_> {
                     self.rep.err(sp, "E0507", "cannot move out of a borrow");
                     return;
                 }
-                Proj::Index(_) => index = true,
+                Proj::Index(_) | Proj::ConstIndex { .. } => index = true,
                 Proj::Field(_) => {
                     if let crate::ty::TyKind::Adt(a, _) = tcx.kind(pt.r.ty) {
                         drop_field |= tcx.adt(*a).has_drop;

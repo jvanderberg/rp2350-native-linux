@@ -80,6 +80,14 @@ pub enum Proj {
     Index(Local),
     /// The payload of enum variant `n` (after a discriminant test).
     Downcast(u32),
+    /// A constant element of an array or slice, from an array or slice
+    /// pattern, as MIR's `ConstantIndex`. Element `offset` from the start,
+    /// or with `from_end`, element `len - offset` (offset >= 1). The match
+    /// has already tested `len >= min_length` (for an array, `min_length`
+    /// is its length), so no bounds check follows. Borrowck treats two
+    /// ConstIndex places of one base as disjoint when they name different
+    /// elements of every array or slice at least `min_length` long.
+    ConstIndex { offset: u32, min_length: u32, from_end: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

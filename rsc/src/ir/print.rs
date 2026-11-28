@@ -237,6 +237,16 @@ impl<'a> Printer<'a> {
                     s.push('.');
                     s.push_str(&num(n as u64));
                 }
+                Proj::ConstIndex { offset, min_length, from_end } => {
+                    s.push('[');
+                    if from_end {
+                        s.push('-');
+                    }
+                    s.push_str(&num(offset as u64));
+                    s.push_str(" of ");
+                    s.push_str(&num(min_length as u64));
+                    s.push(']');
+                }
                 Proj::Index(l) => {
                     s.push_str("[_");
                     s.push_str(&num(l.0 as u64));
