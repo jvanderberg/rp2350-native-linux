@@ -54,24 +54,39 @@ pub struct B<'a> {
     sc: Scratch,
 }
 
-/// The builder's buffers, kept in `Sema` between bodies. A block's
+/// The builder's buffers, kept in `Sema` between bodies. An open block's
 /// statements are collected in chunks of `CHUNK` (each under the board
-/// allocator's 2 KiB small-block limit, and reused), then copied once into
-/// a Vec of their final size: no Vec doubling with its copies, and no
-/// allocation over 2 KiB but a big block's final Vec (plan 4.3).
+/// allocator's 2 KiB small-block limit, and reused); when the block gets
+/// its terminator they are moved once into a Vec of their final size, and
+/// the chunks go back for the next block. So only open blocks hold chunks,
+/// there is no Vec doubling with its copies, and no allocation over 2 KiB
+/// but a big block's own Vec (plan 4.3).
 #[derive(Default)]
 pub struct Scratch {
     terms: Vec<Terminator>,
-    /// Per block: its first and last chunk (NONE if none) and its count.
+    /// Per block: its first and last chunk (NONE if none) and how many
+    /// statements they hold.
     heads: Vec<(u32, u32, u32)>,
+    /// Per block: its statements so far, once terminated.
+    done: Vec<Vec<Stmt>>,
     /// The chunks in use: statements and the next chunk of the block.
     chunks: Vec<(Vec<Stmt>, u32)>,
+    /// Entries of `chunks` free for reuse.
+    free: Vec<u32>,
     /// Empty chunks to reuse (at most SPARE).
     spare: Vec<Vec<Stmt>>,
+    /// Per local: something borrows a place based on it (not through a
+    /// Deref), so its storage markers stay.
+    borrowed: Vec<bool>,
     locals: Vec<LocalDecl>,
 }
 
 const CHUNK: usize = 12;
+/// A terminated block whose statements take more than this keeps its
+/// (full) chunks until `finish`, which copies it once without the storage
+/// markers it drops: no allocation over the board's 2 KiB small-block
+/// limit for statements it then throws away.
+const SEAL_MAX: usize = 2048;
 const SPARE: usize = 32;
 const NONE: u32 = u32::MAX;
 
@@ -109,8 +124,11 @@ impl<'a> B<'a> {
         let mut sc = core::mem::take(&mut s.ir_scratch);
         sc.terms.clear();
         sc.heads.clear();
+        sc.done.clear();
         debug_assert!(sc.chunks.is_empty());
         sc.chunks.clear();
+        sc.free.clear();
+        sc.borrowed.clear();
         let mut locals = core::mem::take(&mut sc.locals);
         locals.clear();
         let body = Body { func: f, file, span, arg_count: 0, locals, blocks: Vec::new() };
@@ -165,59 +183,49 @@ impl<'a> B<'a> {
         let nl = self.body.locals.len();
         let mut keep = alloc::vec![false; nl];
         for (l, d) in self.body.locals.iter().enumerate() {
-            keep[l] = d.kind != LocalKind::Temp || has_refs(&self.s.tcx, d.ty);
-        }
-        for (ch, _) in self.sc.chunks.iter() {
-            for st in ch.iter() {
-                if let StmtKind_::Assign(_, Rvalue::Ref(_, pl) | Rvalue::Subslice(_, pl, _, _)) = &st.kind {
-                    if !pl.proj.iter().any(|x| matches!(x, Proj::Deref)) {
-                        keep[pl.local.0 as usize] = true;
-                    }
-                }
-            }
+            keep[l] = d.kind != LocalKind::Temp || has_refs(&self.s.tcx, d.ty) || self.sc.borrowed.get(l).copied().unwrap_or(false);
         }
         let marker = |st: &Stmt| match st.kind {
             StmtKind_::StorageLive(l) | StmtKind_::StorageDead(l) => !keep[l.0 as usize],
             _ => false,
         };
-        // every block at its final size, at once
         let mut blocks: Vec<Block> = Vec::with_capacity(k as usize);
-        for (i, t) in self.sc.terms.drain(..).enumerate() {
+        for i in 0..n {
             if !seen[i] {
+                // an unreachable block's statements: the chunks back
+                self.drop_chunks(i);
                 continue;
             }
-            let mut term = t;
+            let mut term = core::mem::replace(&mut self.sc.terms[i], Terminator { kind: TermKind::Unreachable, span: Sp::default() });
             remap(&mut term.kind, &map);
+            let mut stmts = core::mem::take(&mut self.sc.done[i]);
             let (mut c, _, _) = self.sc.heads[i];
-            let mut count = 0;
-            while c != NONE {
-                let ch = &self.sc.chunks[c as usize];
-                count += ch.0.iter().filter(|s| !marker(s)).count();
-                c = ch.1;
-            }
-            let (mut c, _, _) = self.sc.heads[i];
-            let mut stmts = Vec::with_capacity(count);
-            while c != NONE {
-                let ch = &mut self.sc.chunks[c as usize];
-                stmts.extend(ch.0.drain(..).filter(|s| !marker(s)));
-                c = ch.1;
-                if self.sc.spare.len() < SPARE {
-                    let v = core::mem::take(&mut ch.0);
-                    self.sc.spare.push(v);
-                } else {
-                    ch.0 = Vec::new();
+            if c == NONE {
+                stmts.retain(|s| !marker(s));
+            } else {
+                // a big block still in chunks (or the open one): copied once
+                let mut count = stmts.iter().filter(|s| !marker(s)).count();
+                while c != NONE {
+                    let ch = &self.sc.chunks[c as usize];
+                    count += ch.0.iter().filter(|s| !marker(s)).count();
+                    c = ch.1;
                 }
+                let mut all = Vec::with_capacity(count);
+                all.extend(stmts.drain(..).filter(|s| !marker(s)));
+                let (mut c, _, _) = self.sc.heads[i];
+                while c != NONE {
+                    let ch = &mut self.sc.chunks[c as usize];
+                    all.extend(ch.0.drain(..).filter(|s| !marker(s)));
+                    c = ch.1;
+                }
+                self.drop_chunks(i);
+                stmts = all;
             }
             blocks.push(Block { stmts, term });
         }
-        // unreachable blocks' statements, and the chunk table
-        for (ch, _) in self.sc.chunks.drain(..) {
-            if ch.capacity() > 0 && self.sc.spare.len() < SPARE {
-                let mut ch = ch;
-                ch.clear();
-                self.sc.spare.push(ch);
-            }
-        }
+        self.sc.terms.clear();
+        self.sc.chunks.clear();
+        self.sc.free.clear();
         self.body.blocks = blocks;
         // the locals at their final size; the buffer goes back for the next body
         let exact = self.body.locals.as_slice().to_vec();
@@ -231,17 +239,77 @@ impl<'a> B<'a> {
     pub fn new_block(&mut self) -> Bb {
         self.sc.terms.push(Terminator { kind: TermKind::Unreachable, span: Sp::default() });
         self.sc.heads.push((NONE, NONE, 0));
+        self.sc.done.push(Vec::new());
         Bb(self.sc.terms.len() as u32 - 1)
+    }
+
+    /// Moves block `b`'s chunked statements into its own Vec, and the
+    /// chunks back for reuse.
+    fn seal(&mut self, b: usize) {
+        let sc = &mut self.sc;
+        let (mut c, _, count) = sc.heads[b];
+        if c == NONE || (count as usize + sc.done[b].len()) * core::mem::size_of::<Stmt>() > SEAL_MAX {
+            return;
+        }
+        let v = &mut sc.done[b];
+        v.reserve_exact(count as usize);
+        while c != NONE {
+            let ch = &mut sc.chunks[c as usize];
+            let next = ch.1;
+            v.append(&mut ch.0);
+            let chunk = core::mem::take(&mut ch.0);
+            if sc.spare.len() < SPARE && chunk.capacity() > 0 {
+                sc.spare.push(chunk);
+            }
+            sc.free.push(c);
+            c = next;
+        }
+        sc.heads[b] = (NONE, NONE, 0);
+    }
+
+    /// Discards block `b`'s chunked statements.
+    fn drop_chunks(&mut self, b: usize) {
+        let sc = &mut self.sc;
+        let (mut c, _, _) = sc.heads[b];
+        while c != NONE {
+            let ch = &mut sc.chunks[c as usize];
+            let next = ch.1;
+            let mut chunk = core::mem::take(&mut ch.0);
+            chunk.clear();
+            if sc.spare.len() < SPARE && chunk.capacity() > 0 {
+                sc.spare.push(chunk);
+            }
+            sc.free.push(c);
+            c = next;
+        }
+        sc.heads[b] = (NONE, NONE, 0);
     }
 
     pub fn stmt(&mut self, kind: StmtKind_, span: Sp) {
         let sc = &mut self.sc;
+        if let StmtKind_::Assign(_, Rvalue::Ref(_, pl) | Rvalue::Subslice(_, pl, _, _)) = &kind {
+            if !pl.proj.iter().any(|x| matches!(x, Proj::Deref)) {
+                let l = pl.local.0 as usize;
+                if sc.borrowed.len() <= l {
+                    sc.borrowed.resize(l + 1, false);
+                }
+                sc.borrowed[l] = true;
+            }
+        }
         let b = self.cur.0 as usize;
         let (first, last, count) = sc.heads[b];
         let last = if last == NONE || sc.chunks[last as usize].0.len() == CHUNK {
             let v = sc.spare.pop().unwrap_or_else(|| Vec::with_capacity(CHUNK));
-            sc.chunks.push((v, NONE));
-            let c = sc.chunks.len() as u32 - 1;
+            let c = match sc.free.pop() {
+                Some(c) => {
+                    sc.chunks[c as usize] = (v, NONE);
+                    c
+                }
+                None => {
+                    sc.chunks.push((v, NONE));
+                    sc.chunks.len() as u32 - 1
+                }
+            };
             if last != NONE {
                 sc.chunks[last as usize].1 = c;
             }
@@ -262,6 +330,7 @@ impl<'a> B<'a> {
     pub fn term(&mut self, kind: TermKind, span: Sp) {
         let b = self.cur.0 as usize;
         self.sc.terms[b] = Terminator { kind, span };
+        self.seal(b);
         self.cur = self.new_block();
     }
 
