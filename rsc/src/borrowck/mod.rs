@@ -24,6 +24,7 @@
 
 pub mod bitset;
 pub mod dataflow;
+pub mod elab;
 pub mod liveness;
 pub mod loans;
 pub mod moves;
@@ -220,6 +221,28 @@ impl<'a> Cx<'a> {
 /// a body without them has its universal relations unchecked).
 pub fn check_body(tcx: &Tcx, body: &Body) -> Vec<Diag> {
     check(tcx, body, &Config::default()).diags
+}
+
+/// Check `body` and, if it has no errors, elaborate its drops (plan 5.4)
+/// from the same init analysis: afterwards each `Drop` finds its place
+/// initialized. The driver's sink runs this on every body it checks.
+pub fn check_and_elaborate(tcx: &mut Tcx, body: &mut Body) -> Vec<Diag> {
+    let out = check(tcx, body, &Config::default());
+    if !out.diags.iter().any(|d| d.level == Level::Error) {
+        elab::elaborate(tcx, body, &out.drops);
+    }
+    out.diags
+}
+
+/// Elaborate the drops of a body that isn't checked (the init analysis
+/// alone).
+pub fn elaborate(tcx: &mut Tcx, body: &mut Body) {
+    let drops = {
+        let mut rep = Report::new(body.file);
+        let cx = regions::renumber(tcx, body, true, &mut rep);
+        moves::check(&cx, &mut rep, &Config::default())
+    };
+    elab::elaborate(tcx, body, &drops);
 }
 
 /// Check one body.

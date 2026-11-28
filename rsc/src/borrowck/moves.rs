@@ -419,6 +419,9 @@ pub struct DropSite {
     /// reference, which is never dropped through).
     pub path: u32,
     pub style: DropStyle,
+    /// For an `Open` drop: each path at or below `path` with whether it is
+    /// maybe initialized and maybe uninitialized there.
+    pub parts: Vec<(u32, bool, bool)>,
 }
 
 /// What drop elaboration needs from the initialization analysis.
@@ -428,6 +431,44 @@ pub struct DropElab {
     /// The paths that need a drop flag: maybe initialized and maybe
     /// uninitialized at some drop.
     pub flagged: BitSet,
+    /// Where a flagged path becomes initialized (true) or not (false):
+    /// (point, path, init), in point order, as the init analysis's effects
+    /// (the flag follows the path's maybe-init bit, so on any one run it
+    /// is the path's state).
+    pub events: Vec<(u32, u32, bool)>,
+}
+
+/// rustc's drop style (`elaborate_drops`), from whether any part of the
+/// path is maybe initialized / maybe uninitialized, and whether it has
+/// parts below it.
+pub fn drop_style(maybe_init: bool, maybe_uninit: bool, multipart: bool) -> DropStyle {
+    match (maybe_init, maybe_uninit, multipart) {
+        (false, _, _) => DropStyle::Dead,
+        (true, false, _) => DropStyle::Static,
+        (true, true, false) => DropStyle::Conditional,
+        (true, true, true) => DropStyle::Open,
+    }
+}
+
+/// Records the flag events of one point.
+struct FlagSink<'a> {
+    flagged: &'a BitSet,
+    n: usize,
+    point: u32,
+    out: &'a mut Vec<(u32, u32, bool)>,
+}
+
+impl Sink for FlagSink<'_> {
+    fn gen(&mut self, i: usize) {
+        if i < self.n && self.flagged.contains(i) {
+            self.out.push((self.point, i as u32, true));
+        }
+    }
+    fn kill(&mut self, i: usize) {
+        if i < self.n && self.flagged.contains(i) {
+            self.out.push((self.point, i as u32, false));
+        }
+    }
 }
 
 fn moved_label(at: Option<Sp>, sp: Sp) -> &'static str {
@@ -733,32 +774,28 @@ impl Checker<'_, '_> {
             TermKind::SwitchInt { discr, .. } => self.operand(s, discr, sp),
             TermKind::Assert { cond, .. } => self.operand(s, cond, sp),
             TermKind::Drop { place, .. } => {
+                let mut parts = Vec::new();
                 let (path, style) = if let Some(mp) = self.mp.exact(place) {
                     let n = self.n;
-                    let mi_any = self.mp.any_desc(mp, |d| s.contains(d as usize));
+                    let mi = |d: u32| s.contains(d as usize);
                     let mu = |d: u32| s.contains(n + d as usize) || s.contains(2 * n + d as usize);
-                    let mu_any = self.mp.any_desc(mp, mu);
-                    let style = if !mi_any {
-                        DropStyle::Dead
-                    } else if !mu_any {
-                        DropStyle::Static
-                    } else if !mu(mp) && s.contains(mp as usize) {
-                        DropStyle::Open
-                    } else {
-                        DropStyle::Conditional
-                    };
+                    let multi = self.mp.paths[mp as usize].first_child != NO_PATH;
+                    let style = drop_style(self.mp.any_desc(mp, mi), self.mp.any_desc(mp, mu), multi);
                     if style != DropStyle::Dead {
                         self.mp.each_desc(mp, |d| {
-                            if s.contains(d as usize) && mu(d) {
+                            if mi(d) && mu(d) {
                                 out.flagged.insert(d as usize);
                             }
                         });
+                    }
+                    if style == DropStyle::Open {
+                        self.mp.each_desc(mp, |d| parts.push((d, mi(d), mu(d))));
                     }
                     (mp, style)
                 } else {
                     (NO_PATH, DropStyle::Static)
                 };
-                out.drops.push(DropSite { bb: Bb(bb as u32), path, style });
+                out.drops.push(DropSite { bb: Bb(bb as u32), path, style, parts });
             }
             _ => {}
         }
@@ -773,11 +810,34 @@ pub fn check(cx: &Cx, rep: &mut Report, cfg: &Config) -> DropElab {
     let mut t = ();
     let mp = MovePaths::build(cx.body);
     let n = mp.len();
-    let mut out = DropElab { paths: MovePaths { paths: Vec::new(), root: Vec::new() }, drops: Vec::new(), flagged: BitSet::new(n) };
+    let mut out = DropElab { paths: MovePaths { paths: Vec::new(), root: Vec::new() }, drops: Vec::new(), flagged: BitSet::new(n), events: Vec::new() };
     rep.stats.move_paths = n as u32;
     let flow = dataflow::flow_bytes(cx.body.blocks.len(), 4 * n);
     if flow > cfg.max_flow_bytes {
         rep.warn(cx.body.span, "function too large for move checking; accepted unchecked");
+        // Drop elaboration without the analysis: every part maybe
+        // initialized and maybe not, so every drop goes by flags (correct,
+        // only slower).
+        for (bb, b) in cx.body.blocks.iter().enumerate() {
+            let TermKind::Drop { place, .. } = &b.term.kind else { continue };
+            let mut parts = Vec::new();
+            let (path, style) = match mp.exact(place) {
+                Some(p) => {
+                    mp.each_desc(p, |d| {
+                        out.flagged.insert(d as usize);
+                        parts.push((d, true, true));
+                    });
+                    let style = drop_style(true, true, mp.paths[p as usize].first_child != NO_PATH);
+                    if style != DropStyle::Open {
+                        parts.clear();
+                    }
+                    (p, style)
+                }
+                None => (NO_PATH, DropStyle::Static),
+            };
+            out.drops.push(DropSite { bb: Bb(bb as u32), path, style, parts });
+        }
+        flag_events(&InitAnalysis { cx, mp: &mp, n }, &mut out);
         out.paths = mp;
         return out;
     }
@@ -790,7 +850,25 @@ pub fn check(cx: &Cx, rep: &mut Report, cfg: &Config) -> DropElab {
     for bb in 0..cx.body.blocks.len() {
         dataflow::visit_forward(&a, cx.body, &res, bb, &mut state, |idx, s| ck.point(s, bb, idx, &mut out));
     }
+    flag_events(&a, &mut out);
     super::loans::lap(7, &mut t);
     out.paths = mp;
     out
+}
+
+/// The flag events: one pass over the body's effects (no fixpoint).
+fn flag_events(a: &InitAnalysis, out: &mut DropElab) {
+    if out.flagged.is_empty() {
+        return;
+    }
+    let body = a.cx.body;
+    let mut ev = Vec::new();
+    for (bb, b) in body.blocks.iter().enumerate() {
+        for idx in 0..=b.stmts.len() {
+            let point = a.cx.cfg.point(bb, idx) as u32;
+            let mut sink = FlagSink { flagged: &out.flagged, n: a.n, point, out: &mut ev };
+            a.effect(body, bb, idx, &mut sink);
+        }
+    }
+    out.events = ev;
 }
