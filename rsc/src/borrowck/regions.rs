@@ -741,35 +741,11 @@ pub fn solve(cx: &Cx, c: &Constraints, cfg: &Config, rep: &mut Report) -> Option
 /// only on an error, so it rebuilds what `solve` freed: the regions the
 /// loan's reaches, their locals, and those locals' uses.
 pub fn later_use(cx: &Cx, c: &Constraints, exits: &[(u32, u32)], i: usize, from: usize) -> Option<usize> {
-    let nr = cx.nregions as usize;
     let points = cx.cfg.points();
-    // The regions holding the loan: reached from its region, but not
-    // through a universal one (which holds every point, so whatever it
-    // flows into, `self` say, doesn't hold this loan).
-    let g = Graph::new(nr, &c.cons);
-    let mut held = BitSet::new(nr);
-    let mut stack = vec![c.loans[i].region];
-    held.insert(c.loans[i].region as usize);
-    while let Some(r) = stack.pop() {
-        if r < cx.univ {
-            continue;
-        }
-        let r = r as usize;
-        for &w in &g.adj[g.off[r] as usize..g.off[r + 1] as usize] {
-            if !held.contains(w as usize) {
-                held.insert(w as usize);
-                stack.push(w);
-            }
-        }
-    }
+    let holds = holders(cx, c, i);
     let mut uses = BitSet::new(points);
-    for (l, r) in cx.local_rty.iter().enumerate() {
-        let (row, Src::Vars(base)) = (c.lrow[l], r.src) else { continue };
-        let lo = base + r.off;
-        if row == NOTHING || !(lo..lo + places::nregions(cx.tcx, r.ty)).any(|k| k >= cx.univ && held.contains(k as usize)) {
-            continue;
-        }
-        for &e in c.ev.of(row as usize) {
+    for l in holds.iter() {
+        for &e in c.ev.of(c.lrow[l] as usize) {
             if e & 1 != 0 {
                 uses.insert((e >> 1) as usize);
             }
@@ -803,6 +779,76 @@ pub fn later_use(cx: &Cx, c: &Constraints, exits: &[(u32, u32)], i: usize, from:
                         work.insert(0, cx.cfg.point(s, 0));
                     }
                 });
+            }
+        }
+    }
+    None
+}
+
+/// The locals holding loan `i`: those with a region reached from the
+/// loan's, not through a universal one (which holds every point, so
+/// whatever it flows into, `self` say, doesn't hold this loan).
+fn holders(cx: &Cx, c: &Constraints, i: usize) -> BitSet {
+    let nr = cx.nregions as usize;
+    let g = Graph::new(nr, &c.cons);
+    let mut held = BitSet::new(nr);
+    let mut stack = vec![c.loans[i].region];
+    held.insert(c.loans[i].region as usize);
+    while let Some(r) = stack.pop() {
+        if r < cx.univ {
+            continue;
+        }
+        let r = r as usize;
+        for &w in &g.adj[g.off[r] as usize..g.off[r + 1] as usize] {
+            if !held.contains(w as usize) {
+                held.insert(w as usize);
+                stack.push(w);
+            }
+        }
+    }
+    let mut holds = BitSet::new(cx.local_rty.len());
+    for (l, r) in cx.local_rty.iter().enumerate() {
+        let (row, Src::Vars(base)) = (c.lrow[l], r.src) else { continue };
+        let lo = base + r.off;
+        if row != NOTHING && (lo..lo + places::nregions(cx.tcx, r.ty)).any(|k| k >= cx.univ && held.contains(k as usize)) {
+            holds.insert(l);
+        }
+    }
+    holds
+}
+
+/// For a loan that flows into the return value: the first assignment to
+/// the return place (or call writing it) fed by a local holding the loan,
+/// or the loan's own borrow into it (rustc's "returning this value
+/// requires that … is borrowed for '1").
+pub fn return_use(cx: &Cx, c: &Constraints, i: usize) -> Option<usize> {
+    let holds = holders(cx, c, i);
+    let held = |l: Local| holds.contains(l.0 as usize);
+    let body = cx.body;
+    for (bb, b) in body.blocks.iter().enumerate() {
+        for (idx, st) in b.stmts.iter().enumerate() {
+            let p = cx.cfg.point(bb, idx);
+            let StmtKind::Assign(dest, rv) = &st.kind else { continue };
+            if dest.local.0 != 0 {
+                continue;
+            }
+            let mut fed = p == c.loans[i].point as usize;
+            if let Rvalue::Ref(_, q) | Rvalue::Subslice(_, q, _, _) = rv {
+                fed |= held(q.local);
+            }
+            super::moves::rv_operands(rv, |o| {
+                if let Operand::Copy(q) | Operand::Move(q) = o {
+                    fed |= held(q.local);
+                }
+            });
+            if fed {
+                return Some(p);
+            }
+        }
+        if let TermKind::Call { args, dest, .. } = &b.term.kind {
+            let fed = args.iter().any(|o| matches!(o, Operand::Copy(q) | Operand::Move(q) if held(q.local)));
+            if dest.local.0 == 0 && fed {
+                return Some(cx.cfg.point(bb, b.stmts.len()));
             }
         }
     }

@@ -2650,6 +2650,40 @@ fn field_before() -> () {
     );
 }
 
+// A loan that flows into the return value is live everywhere after it
+// (its region holds a universal one): no later use explains it, the
+// return does (NLL problem case 3).
+#[test]
+fn return_use_label() {
+    let src = "
+fn cond() -> bool;
+fn r(&mut (i32, i32)) -> &mut i32 {
+    user _2: &mut i32;
+    temp _3: bool;
+    bb0: {
+        _2 = &mut (*_1).0;
+        _3 = cond() -> bb1;
+    }
+    bb1: {
+        switchInt(copy _3) -> [0: bb3, otherwise: bb2];
+    }
+    bb2: {
+        _0 = &mut (*_2);
+        return;
+    }
+    bb3: {
+        (*_1).0 = const 5;
+        _0 = &mut (*_1).1;
+        return;
+    }
+}";
+    assert_eq!(errors(src, true).0, ["E0506@18"]);
+    assert_eq!(
+        notes(src),
+        ["borrow occurs here@7", "returning this value requires that the borrow lasts for the function's lifetime@14"]
+    );
+}
+
 // ---- a loan back at its own borrow, around a loop ----
 //
 // With no StorageLive before it, a borrow can be the first point of its
