@@ -47,9 +47,6 @@ pub struct B<'a> {
     loops: Vec<LoopFrame>,
     /// E0004/E0005 reported for the current match already.
     pub match_failed: bool,
-    /// Index locals of slice-pattern elements in the match being compiled:
-    /// (base place, from the end, offset, local).
-    pub idx_cache: Vec<(Place, bool, u32, Local)>,
 }
 
 /// Builds the IR of user function `f`, whose body expression is `e`.
@@ -94,7 +91,6 @@ impl<'a> B<'a> {
             scopes: Vec::new(),
             loops: Vec::new(),
             match_failed: false,
-            idx_cache: Vec::new(),
         };
         b.new_local(ret, LocalKind::ReturnPlace, true, None, span);
         b.cur = b.new_block();
@@ -250,7 +246,7 @@ impl<'a> B<'a> {
                 (Proj::Deref, TyKind::Ref(_, i)) | (Proj::Deref, TyKind::RawPtr(_, i)) => i,
                 (Proj::Field(n), TyKind::Tuple(ts)) => ts[n as usize],
                 (Proj::Field(n), TyKind::Adt(a, args)) => self.s.tcx.field_ty(a, &args, variant, n),
-                (Proj::Index(_), TyKind::Array(e, _)) | (Proj::Index(_), TyKind::Slice(e)) => e,
+                (Proj::Index(_) | Proj::ConstIndex { .. }, TyKind::Array(e, _)) | (Proj::Index(_) | Proj::ConstIndex { .. }, TyKind::Slice(e)) => e,
                 (Proj::Downcast(v), _) => {
                     variant = v;
                     continue;

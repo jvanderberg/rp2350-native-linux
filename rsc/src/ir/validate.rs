@@ -152,6 +152,22 @@ impl<'a> V<'a> {
                     }
                     t = e;
                 }
+                (Proj::ConstIndex { offset, min_length, from_end }, TyKind::Array(e, _)) | (Proj::ConstIndex { offset, min_length, from_end }, TyKind::Slice(e)) => {
+                    let len = match tcx.kind(t) {
+                        TyKind::Array(_, n) => Some(*n as u64),
+                        _ => None,
+                    };
+                    if len.is_some_and(|n| n != min_length as u64) {
+                        self.fail("a ConstIndex into an array whose min_length is not its length");
+                        return None;
+                    }
+                    let ok = if from_end { offset >= 1 && offset <= min_length } else { offset < min_length };
+                    if !ok {
+                        self.fail("a ConstIndex past its min_length");
+                        return None;
+                    }
+                    t = e;
+                }
                 (Proj::Downcast(v), TyKind::Adt(a, _)) if tcx.adt(a).kind == AdtKind::Enum && var.is_none() => {
                     if v as usize >= tcx.adt(a).variants.len() {
                         self.fail("a downcast to a variant that does not exist");

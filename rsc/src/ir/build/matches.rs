@@ -160,7 +160,7 @@ impl<'a> B<'a> {
                         // an array's shape is known: element tests
                         TyKind::Array(_, n) => {
                             let pats: Vec<PatId> = self.ast.list(pats).to_vec();
-                            self.elem_tests(&pats, &place, Some(n as u32), &mut repl, &mut r.subs);
+                            self.elem_tests(&pats, &place, Some(n as u32), n as u32, &mut repl, &mut r.subs);
                         }
                         _ => repl.push(Test { place, pat, norm: true }),
                     }
@@ -384,12 +384,6 @@ impl<'a> B<'a> {
     // ------------------------------------------------------------ the tree
 
     fn compile(&mut self, rows: Vec<Row>, cx: &mut Cx) {
-        let saved = core::mem::take(&mut self.idx_cache);
-        self.compile_rows(rows, cx);
-        self.idx_cache = saved;
-    }
-
-    fn compile_rows(&mut self, rows: Vec<Row>, cx: &mut Cx) {
         let mut rows0 = Vec::new();
         for r in rows {
             self.expand(r, &mut rows0);
@@ -554,7 +548,7 @@ impl<'a> B<'a> {
         self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(d)), targets, otherwise }, span);
         for (bb, rv) in work {
             self.cur = bb;
-            self.compile_rows(rv, cx);
+            self.compile(rv, cx);
         }
         self.cur = otherwise;
         if all {
@@ -564,7 +558,7 @@ impl<'a> B<'a> {
             let w = self.variant_witness(a, &args, v);
             self.fail(cx, &w);
         } else {
-            self.compile_rows(defaults, cx);
+            self.compile(defaults, cx);
         }
     }
 
@@ -680,7 +674,7 @@ impl<'a> B<'a> {
             self.term(TermKind::SwitchInt { discr: Operand::Copy(place.clone()), targets, otherwise }, span);
             for (bb, rv) in work {
                 self.cur = bb;
-                self.compile_rows(rv, cx);
+                self.compile(rv, cx);
             }
             self.cur = otherwise;
             let gap = segs.iter().find(|(lo, hi, set)| *set == default_set && missing(*lo, *hi)).map(|(lo, hi, _)| (*lo, *hi));
@@ -694,7 +688,7 @@ impl<'a> B<'a> {
                 }
             } else {
                 let rv = specialize(self, &default_set);
-                self.compile_rows(rv, cx);
+                self.compile(rv, cx);
             }
             return;
         }
@@ -716,7 +710,7 @@ impl<'a> B<'a> {
                     self.term(TermKind::Unreachable, span);
                 } else {
                     let rv = specialize(self, set);
-                    self.compile_rows(rv, cx);
+                    self.compile(rv, cx);
                 }
                 self.cur = resume;
             } else {
@@ -729,7 +723,7 @@ impl<'a> B<'a> {
                     self.term(TermKind::Unreachable, span);
                 } else {
                     let rv = specialize(self, set);
-                    self.compile_rows(rv, cx);
+                    self.compile(rv, cx);
                 }
             }
         }
@@ -817,49 +811,28 @@ impl<'a> B<'a> {
         let nbb = self.new_block();
         self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(c)), targets: alloc::vec![(0, nbb)], otherwise: ybb }, span);
         self.cur = ybb;
-        self.compile_rows(yes, cx);
+        self.compile(yes, cx);
         self.cur = nbb;
         if no.is_empty() {
             self.fail(cx, "_");
         } else {
-            self.compile_rows(no, cx);
+            self.compile(no, cx);
         }
     }
 }
 
 impl<'a> B<'a> {
-    /// Element `k` of the array or slice at `base` (from the end: `len - k`),
-    /// indexed by a local shared by every test of that element in this
-    /// match (so tests of one element share a place). Its value is set
-    /// again where each test is made, which dominates the test's uses.
-    fn elem_place(&mut self, base: &Place, from_end: bool, k: u32) -> Place {
-        let p = self.s.p;
-        let span = Sp::default();
-        let found = self.idx_cache.iter().find(|(b, e, o, _)| b == base && *e == from_end && *o == k).map(|x| x.3);
-        let l = match found {
-            Some(l) => l,
-            None => {
-                let l = self.new_local(p.usize_, LocalKind::Temp, true, None, span);
-                if let Some(s) = self.scopes_mut().last_mut() {
-                    s.push(l);
-                }
-                self.idx_cache.push((base.clone(), from_end, k, l));
-                l
-            }
-        };
-        self.stmt(StmtKind_::StorageLive(l), span);
-        if from_end {
-            let n = self.rv_temp(Rvalue::Len(base.clone()), p.usize_, span);
-            self.assign(Place::local(l), Rvalue::BinOp(BinOp::Sub, Operand::Copy(Place::local(n)), self.c_usize(k as u64)), span);
-        } else {
-            self.assign(Place::local(l), Rvalue::Use(self.c_usize(k as u64)), span);
-        }
-        proj(base, Proj::Index(l))
+    /// Element `k` of the array or slice at `base` (with `from_end`,
+    /// element `len - k`), whose length is known to be `min` or more.
+    fn elem_place(&self, base: &Place, from_end: bool, k: u32, min: u32) -> Place {
+        proj(base, Proj::ConstIndex { offset: k, min_length: min, from_end })
     }
 
     /// The element tests of slice subpatterns `pats` at `base`: `len` is
-    /// the length if known (an array, or a slice after its length test).
-    fn elem_tests(&mut self, pats: &[PatId], base: &Place, len: Option<u32>, out: &mut Vec<Test>, subs: &mut Vec<(VarId, Place, u32, u32)>) {
+    /// the length if known (an array, or a slice after its length test),
+    /// else it is `min` or more.
+    fn elem_tests(&mut self, pats: &[PatId], base: &Place, len: Option<u32>, min: u32, out: &mut Vec<Test>, subs: &mut Vec<(VarId, Place, u32, u32)>) {
+        let min = len.unwrap_or(min);
         let rest = pats.iter().position(|&x| crate::sema::typeck::is_rest_pat(self.ast, x));
         let pre = rest.unwrap_or(pats.len());
         let suf = match rest {
@@ -867,7 +840,7 @@ impl<'a> B<'a> {
             None => 0,
         };
         for (i, &x) in pats[..pre].iter().enumerate() {
-            let pl = self.elem_place(base, false, i as u32);
+            let pl = self.elem_place(base, false, i as u32, min);
             out.push(Test { place: pl, pat: x, norm: false });
         }
         let Some(r) = rest else { return };
@@ -878,8 +851,8 @@ impl<'a> B<'a> {
         }
         for (j, &x) in pats[r + 1..].iter().enumerate() {
             let pl = match len {
-                Some(n) => self.elem_place(base, false, n - suf as u32 + j as u32),
-                None => self.elem_place(base, true, (suf - j) as u32),
+                Some(n) => self.elem_place(base, false, n - suf as u32 + j as u32, min),
+                None => self.elem_place(base, true, (suf - j) as u32, min),
             };
             out.push(Test { place: pl, pat: x, norm: false });
         }
@@ -951,7 +924,7 @@ impl<'a> B<'a> {
                 let mut r2 = r.clone();
                 r2.tests.remove(*i);
                 let mut sub = Vec::new();
-                self.elem_tests(ps, place, exact, &mut sub, &mut r2.subs);
+                self.elem_tests(ps, place, exact, l, &mut sub, &mut r2.subs);
                 for (j, t) in sub.into_iter().enumerate() {
                     r2.tests.insert(*i + j, t);
                 }
@@ -971,7 +944,7 @@ impl<'a> B<'a> {
                 w.push(']');
                 self.fail(cx, &w);
             } else {
-                self.compile_rows(out, cx);
+                self.compile(out, cx);
             }
         }
     }
