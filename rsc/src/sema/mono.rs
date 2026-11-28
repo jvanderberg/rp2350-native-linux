@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 use super::*;
 use crate::ir::{AggKind, Body, Callee, Operand, Rvalue, StmtKind, TermKind};
-use crate::ty::{FnDef, SigRegions};
+use crate::ty::FnDef;
 
 /// How deep instances may request instances (rustc's recursion_limit is
 /// 128; polymorphic recursion would go on forever).
@@ -30,90 +30,6 @@ pub fn has_param(tcx: &Tcx, t: TyId) -> bool {
     }
 }
 
-/// The number of region slots of `t` (the slot rule, ty::AdtRegions).
-fn slot_count(tcx: &Tcx, t: TyId) -> u32 {
-    match tcx.kind(t) {
-        TyKind::Ref(_, x) => 1 + slot_count(tcx, *x),
-        TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => slot_count(tcx, *x),
-        TyKind::Tuple(xs) => xs.iter().map(|&x| slot_count(tcx, x)).sum(),
-        TyKind::Adt(a, xs) => tcx.adt_regions(*a).map_or(0, |r| r.count) + xs.iter().map(|&x| slot_count(tcx, x)).sum::<u32>(),
-        _ => 0,
-    }
-}
-
-/// Walks generic type `g` in slot order, copying the generic signature's
-/// lifetimes (`refs[*pos..]`) and giving the slots a `Param(n)` brings in
-/// lifetimes of their own, shared by every occurrence of `Param(n)`.
-struct RegionWalk<'a> {
-    tcx: &'a Tcx,
-    args: &'a [TyId],
-    refs: &'a [u32],
-    pos: usize,
-    out: Vec<u32>,
-    count: u32,
-    /// The first lifetime of each Param's slots (0: not yet numbered).
-    base: Vec<u32>,
-}
-
-impl RegionWalk<'_> {
-    fn take(&mut self) -> bool {
-        match self.refs.get(self.pos) {
-            Some(&r) => {
-                self.out.push(r);
-                self.pos += 1;
-                true
-            }
-            None => false,
-        }
-    }
-
-    fn walk(&mut self, g: TyId) -> bool {
-        match self.tcx.kind(g) {
-            TyKind::Param(n) => {
-                let n = *n as usize;
-                let k = slot_count(self.tcx, self.args[n]);
-                if k > 0 && self.base[n] == 0 {
-                    self.base[n] = self.count + 1;
-                    self.count += k;
-                }
-                for j in 0..k {
-                    self.out.push(self.base[n] + j);
-                }
-                true
-            }
-            TyKind::Ref(_, x) => self.take() && self.walk(*x),
-            TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => self.walk(*x),
-            TyKind::Tuple(xs) => xs.clone().iter().all(|&x| self.walk(x)),
-            TyKind::Adt(a, xs) => {
-                let n = self.tcx.adt_regions(*a).map_or(0, |r| r.count);
-                let xs = xs.clone();
-                (0..n).all(|_| self.take()) && xs.iter().all(|&x| self.walk(x))
-            }
-            _ => true,
-        }
-    }
-}
-
-/// The lifetimes of an instance's signature: the generic one's, plus a
-/// lifetime per region slot of each type argument (shared between the
-/// Param's uses, as one type `T` has one set of regions). None if the
-/// generic signature has none (or doesn't match its types).
-fn instance_regions(tcx: &Tcx, f: FnId, args: &[TyId]) -> Option<SigRegions> {
-    let fd = tcx.func(f);
-    let r = fd.regions.as_ref()?;
-    let mut w = RegionWalk { tcx, args, refs: &r.refs, pos: 0, out: Vec::new(), count: r.count, base: alloc::vec![0; args.len()] };
-    let tys: Vec<TyId> = fd.params.iter().copied().chain(core::iter::once(fd.ret)).collect();
-    for t in tys {
-        if !w.walk(t) {
-            return None;
-        }
-    }
-    if w.pos != r.refs.len() {
-        return None;
-    }
-    Some(SigRegions { count: w.count, refs: w.out, bounds: r.bounds.clone(), elided: r.elided.clone() })
-}
-
 impl Sema {
     /// The instance of generic fn `f` at concrete `args` (made and queued
     /// the first time it is asked for).
@@ -124,11 +40,13 @@ impl Sema {
         let fd = self.tcx.func(f);
         let (name, span, file, kind, diverges) = (fd.name, fd.span, fd.file, fd.kind, fd.diverges);
         let (params, ret) = (fd.params.clone(), fd.ret);
+        // the generic's lifetimes: borrowck substitutes them itself, from
+        // `instance_of`
+        let regions = fd.regions.clone();
         let base = cat(&[&fd.symbol, ".inst"]);
         let symbol = self.unique_symbol(&base);
         let params: Vec<TyId> = params.iter().map(|&p| self.tcx.subst(p, &args)).collect();
         let ret = self.tcx.subst(ret, &args);
-        let regions = instance_regions(&self.tcx, f, &args);
         self.tcx.fns.push(FnDef {
             name,
             symbol,
