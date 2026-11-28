@@ -175,6 +175,8 @@ pub struct Ck<'a> {
     neg_lits: Vec<ExprId>,
     lits: Vec<ExprId>,
     errors0: u32,
+    /// Checking a call's arguments (reborrows there are two-phase).
+    in_args: bool,
 }
 
 /// Whether `e` is a place expression (assignable, borrowable in place).
@@ -255,6 +257,7 @@ impl<'a> Ck<'a> {
             neg_lits: Vec::new(),
             lits: Vec::new(),
             errors0,
+            in_args: false,
         }
     }
 
@@ -413,6 +416,15 @@ impl<'a> Ck<'a> {
         let a = self.sh(actual);
         let t = self.sh(target);
         if a == t {
+            // a `&mut` place used where `&mut` is expected: reborrow it, as
+            // rustc does, so that it isn't moved
+            // (two-phase for call arguments, as rustc's AllowTwoPhase)
+            if let Some(TyKind::Ref(Mutbl::Mut, _)) = self.kind_of(a) {
+                if is_place(self.ast, e) {
+                    let autoref = if self.in_args { 3 } else { 2 };
+                    self.t.adj[e.index()] = Adjust { derefs: 1, autoref, ..Adjust::default() };
+                }
+            }
             return true;
         }
         if a == self.s.p.never {
@@ -436,7 +448,8 @@ impl<'a> Ck<'a> {
                     }
                     // &mut T -> &T (a reborrow)
                     if ma == Mutbl::Mut && self.unify(x, y) {
-                        self.t.adj[e.index()] = Adjust { derefs: 1, autoref: if mt == Mutbl::Mut { 2 } else { 1 }, ..Adjust::default() };
+                        let m = if mt == Mutbl::Not { 1 } else if self.in_args { 3 } else { 2 };
+                        self.t.adj[e.index()] = Adjust { derefs: 1, autoref: m, ..Adjust::default() };
                         return true;
                     }
                     if ma == mt && self.unify(x, y) {
@@ -1034,6 +1047,12 @@ impl<'a> Ck<'a> {
                     return p.bool_;
                 }
                 if !self.comparable(ta, op) {
+                    if !matches!(op, AB::Eq | AB::Ne) && self.comparable(ta, AB::Eq) {
+                        // tuples, arrays, slices and PartialOrd ADTs order
+                        // lexicographically in Rust
+                        self.s.unsupported(self.file, sp, "`<` and friends on compound types");
+                        return p.bool_;
+                    }
                     let m = cat(&["binary operation `", if matches!(op, AB::Eq | AB::Ne) { "==" } else { "<" }, "` cannot be applied to type `", &self.tys(ta), "`"]);
                     self.err(sp, "E0369", m);
                 }
@@ -1081,9 +1100,23 @@ impl<'a> Ck<'a> {
                 self.comparable(x, op)
             }
             TyKind::Adt(a, args) => {
-                eq && self.s.adtinfo[a.0 as usize].derive_eq && args.iter().all(|&x| self.comparable(x, op))
+                if !eq || !self.s.adtinfo[a.0 as usize].derive_eq || !args.iter().all(|&x| self.comparable(x, op)) {
+                    return false;
+                }
+                // derive's `impl PartialEq` needs every field comparable
+                let nv = self.s.tcx.adt(a).variants.len() as u32;
+                for v in 0..nv {
+                    let nf = self.s.tcx.adt(a).variants[v as usize].fields.len() as u32;
+                    for i in 0..nf {
+                        let ft = self.s.tcx.field_ty(a, &args, v, i);
+                        if ft != t && !self.comparable(ft, op) {
+                            return false;
+                        }
+                    }
+                }
+                true
             }
-            TyKind::Array(x, _) => eq && self.comparable(x, op),
+            TyKind::Array(x, _) | TyKind::Slice(x) => eq && self.comparable(x, op),
             _ => false,
         }
     }
@@ -1209,7 +1242,11 @@ impl<'a> Ck<'a> {
         for (i, &a) in args.iter().enumerate() {
             match params.get(i) {
                 Some(&pt) => {
+                    let outer = self.in_args;
+                    // only the argument itself, not code inside it
+                    self.in_args = matches!(self.ast[a].kind, ExprKind::Path(_) | ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Unary(AU::Deref, _) | ExprKind::Paren(_));
                     self.expr_coerce(a, pt);
+                    self.in_args = outer;
                 }
                 None => {
                     self.expr(a, None);

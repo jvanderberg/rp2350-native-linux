@@ -217,6 +217,10 @@ impl Sema {
                         self.unsupported(file, sp, "a generic struct (until M5)");
                         continue;
                     }
+                    if self.has_any_generics(ast, g) {
+                        self.unsupported(file, sp, "a struct with lifetime parameters (until M6)");
+                        continue;
+                    }
                     let ctor = match data {
                         VariantData::Unit => CtorKind::Unit,
                         VariantData::Tuple(_) => CtorKind::Tuple,
@@ -233,6 +237,10 @@ impl Sema {
                     let name = item.name.unwrap_or(sym::UNDERSCORE);
                     if self.has_generics(ast, g) {
                         self.unsupported(file, sp, "a generic enum (until M5)");
+                        continue;
+                    }
+                    if self.has_any_generics(ast, g) {
+                        self.unsupported(file, sp, "an enum with lifetime parameters (until M6)");
                         continue;
                     }
                     let mut names = Vec::new();
@@ -290,6 +298,11 @@ impl Sema {
                 ItemKind::Err => {}
             }
         }
+    }
+
+    fn has_any_generics(&self, ast: &Ast, g: Option<ast::GenericsId>) -> bool {
+        let g = ast.generics(g);
+        g.params.len > 0 || g.preds.len > 0
     }
 
     fn has_generics(&self, ast: &Ast, g: Option<ast::GenericsId>) -> bool {
@@ -555,6 +568,10 @@ impl Sema {
             self.unsupported(file, item.sp, "a generic impl (until M5)");
             return;
         }
+        if self.has_any_generics(ast, im.generics) {
+            self.unsupported(file, item.sp, "an impl with lifetime parameters (until M6)");
+            return;
+        }
         let self_ty = self.resolve_ty(ast, im.self_ty, sc, None, file, None);
         let adt = match *self.kind(self_ty) {
             TyKind::Adt(a, _) if self.adtinfo[a.0 as usize].params == 0 => a,
@@ -652,7 +669,9 @@ impl Sema {
             Some(t) => self.resolve_ty(ast, t, sc, self_ty, file, None),
             None => self.p.unit,
         };
+        let regions = self.sig_regions(ast, &decl, file);
         let fdef = &mut self.tcx.fns[f.0 as usize];
+        fdef.regions = regions;
         fdef.params = params;
         fdef.ret = ret;
         fdef.diverges = ret == self.p.never;
@@ -828,6 +847,12 @@ impl Sema {
             },
             ast::TyKind::Fn(ft) => {
                 let ft = ast[ft];
+                if ft.hr.len > 0 {
+                    self.unsupported(file, ty.sp, "a higher-ranked `for<'a>` type");
+                }
+                if ft.abi.is_some() || ft.variadic {
+                    self.unsupported(file, ty.sp, "an `extern` fn pointer type");
+                }
                 let ps: Vec<ast::TyId> = ast.list(ft.params).to_vec();
                 let mut out = Vec::new();
                 for x in ps {
@@ -898,6 +923,189 @@ impl Sema {
                 self.unsupported(file, ty.sp, "a macro in type position");
                 err
             }
+        }
+    }
+
+    // ------------------------------------------------------------ lifetimes
+
+    /// The lifetimes of a signature, with elision resolved (ty::SigRegions).
+    fn sig_regions(&mut self, ast: &Ast, decl: &ast::FnDecl, file: FileId) -> Option<crate::ty::SigRegions> {
+        use crate::syntax::ast::{Bound, GenericParamKind, WherePred};
+        let g = ast.generics(decl.generics);
+        let mut names: Vec<Sym> = Vec::new();
+        let mut bounds = Vec::new();
+        for gp in ast.list(g.params) {
+            if let GenericParamKind::Lifetime(_) = gp.kind {
+                if names.contains(&gp.name) {
+                    let m = cat(&["the name `", self.sy.str(gp.name), "` is already used for a generic parameter"]);
+                    self.error(file, gp.sp, Some("E0403"), m);
+                }
+                names.push(gp.name);
+            }
+        }
+        let lt_index = |names: &[Sym], n: Sym| -> Option<u32> {
+            if n == sym::STATIC_LT {
+                return Some(0);
+            }
+            names.iter().position(|&x| x == n).map(|i| i as u32 + 1)
+        };
+        for gp in ast.list(g.params) {
+            if let GenericParamKind::Lifetime(bs) = gp.kind {
+                let a = lt_index(&names, gp.name).unwrap_or(0);
+                for b in ast.list(bs) {
+                    if let Bound::Lifetime(l) = *b {
+                        match lt_index(&names, l) {
+                            Some(x) => bounds.push((a, x)),
+                            None => self.undeclared_lt(file, gp.sp, l),
+                        }
+                    }
+                }
+            }
+        }
+        for wp in ast.list(g.preds) {
+            match *wp {
+                WherePred::Lifetime(l, bs, sp) => {
+                    let Some(a) = lt_index(&names, l) else {
+                        self.undeclared_lt(file, sp, l);
+                        continue;
+                    };
+                    for b in ast.list(bs) {
+                        if let Bound::Lifetime(x) = *b {
+                            match lt_index(&names, x) {
+                                Some(x) => bounds.push((a, x)),
+                                None => self.undeclared_lt(file, sp, x),
+                            }
+                        }
+                    }
+                }
+                WherePred::Bound(_, _, _, sp) => self.unsupported(file, sp, "a `where` bound on a type (until M5)"),
+            }
+        }
+        let mut count = names.len() as u32;
+        let mut refs = Vec::new();
+        // inputs: elided lifetimes are fresh parameters
+        let mut self_lt: Option<u32> = None;
+        let mut input_lts: Vec<u32> = Vec::new();
+        if let Some(sp) = decl.self_param {
+            match sp.kind {
+                ast::SelfKind::Ref(lt, _) => {
+                    let l = self.input_lt(lt, &names, &mut count, file, sp.sp);
+                    refs.push(l);
+                    self_lt = Some(l);
+                    input_lts.push(l);
+                }
+                ast::SelfKind::Explicit(t) => self.walk_lts(ast, t, &names, &mut count, &mut refs, &mut input_lts, None, file),
+                ast::SelfKind::Value => {}
+            }
+        }
+        for p in ast.list(decl.params) {
+            self.walk_lts(ast, p.ty, &names, &mut count, &mut refs, &mut input_lts, None, file);
+        }
+        // output: an elided lifetime is `&self`'s, or the only input one
+        if let Some(r) = decl.ret {
+            let elided = match self_lt {
+                Some(l) => Ok(l),
+                None if input_lts.len() == 1 => Ok(input_lts[0]),
+                None if input_lts.is_empty() => Err(true),
+                None => Err(false),
+            };
+            let mut dummy = Vec::new();
+            self.walk_lts(ast, r, &names, &mut count, &mut refs, &mut dummy, Some(elided), file);
+        }
+        Some(crate::ty::SigRegions { count, refs, bounds })
+    }
+
+    fn undeclared_lt(&mut self, file: FileId, sp: Sp, l: Sym) {
+        let m = cat(&["use of undeclared lifetime name `", self.sy.str(l), "`"]);
+        self.error(file, sp, Some("E0261"), m);
+    }
+
+    fn input_lt(&mut self, lt: Option<Sym>, names: &[Sym], count: &mut u32, file: FileId, sp: Sp) -> u32 {
+        match lt {
+            None => {
+                *count += 1;
+                *count
+            }
+            Some(l) if l == sym::ANON_LT => {
+                *count += 1;
+                *count
+            }
+            Some(l) if l == sym::STATIC_LT => 0,
+            Some(l) => match names.iter().position(|&x| x == l) {
+                Some(i) => i as u32 + 1,
+                None => {
+                    self.undeclared_lt(file, sp, l);
+                    0
+                }
+            },
+        }
+    }
+
+    /// The lifetimes of the references in an AST type, in the order
+    /// borrowck numbers them (borrowck::places::nregions). `output`: the
+    /// type is the return type, with this elision (Err(true): no input
+    /// lifetimes, Err(false): several).
+    #[allow(clippy::too_many_arguments)]
+    fn walk_lts(
+        &mut self,
+        ast: &Ast,
+        t: ast::TyId,
+        names: &[Sym],
+        count: &mut u32,
+        refs: &mut Vec<u32>,
+        inputs: &mut Vec<u32>,
+        output: Option<Result<u32, bool>>,
+        file: FileId,
+    ) {
+        let ty = ast[t];
+        match ty.kind {
+            ast::TyKind::Paren(x) | ast::TyKind::Slice(x) | ast::TyKind::Array(x, _) | ast::TyKind::Ptr(_, x) => {
+                self.walk_lts(ast, x, names, count, refs, inputs, output, file)
+            }
+            ast::TyKind::Ref(lt, _, x) => {
+                let l = match output {
+                    None => {
+                        let l = self.input_lt(lt, names, count, file, ty.sp);
+                        inputs.push(l);
+                        l
+                    }
+                    Some(el) => match lt {
+                        Some(l) if l != sym::ANON_LT => self.input_lt(Some(l), names, count, file, ty.sp),
+                        _ => match el {
+                            Ok(l) => l,
+                            Err(none) => {
+                                let m = if none {
+                                    "missing lifetime specifier: this function's return type contains a borrowed value, but there is no value for it to be borrowed from"
+                                } else {
+                                    "missing lifetime specifier: this function's return type contains a borrowed value, but the signature does not say which one of the arguments it is borrowed from"
+                                };
+                                self.error(file, ty.sp, Some("E0106"), String::from(m));
+                                0
+                            }
+                        },
+                    },
+                };
+                refs.push(l);
+                self.walk_lts(ast, x, names, count, refs, inputs, output, file);
+            }
+            ast::TyKind::Tuple(l) => {
+                for &x in ast.list(l).to_vec().iter() {
+                    self.walk_lts(ast, x, names, count, refs, inputs, output, file);
+                }
+            }
+            ast::TyKind::Path(p) => {
+                let segs = ast.list(ast[p].segs);
+                if let Some(ga) = segs.last().and_then(|s| s.args) {
+                    if let GenericArgs::Angle(l) = ast[ga] {
+                        for g in ast.list(l).to_vec() {
+                            if let GenericArg::Type(x) = g {
+                                self.walk_lts(ast, x, names, count, refs, inputs, output, file);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }

@@ -8,6 +8,7 @@
 //! enum E { A(i32), B }
 //! fn take(Inner) -> i32;               // a signature only
 //! fn first<'a>(&'a Buf) -> &'a u8;     // elided refs in params are fresh lifetimes
+//! fn f(mut i32) -> () { .. }           // `mut`: a mutable argument
 //! fn main() -> () {                    // _0 and the arguments come from the header
 //!     user mut _1: i32;                // user [mut] | temp
 //!     temp _2: &mut i32;
@@ -140,6 +141,8 @@ struct Parser {
     refs: Option<Vec<u32>>,
     /// The lifetime elided output references get (elision rule 2).
     elided_ret: Option<u32>,
+    /// Which parameters of the signature being parsed are `mut x`.
+    arg_mut: Vec<bool>,
 }
 
 const SYM: Sym = Sym::from_index(0);
@@ -542,6 +545,7 @@ impl Parser {
         let line = self.line();
         let name = self.ident();
         self.lifetimes.clear();
+        self.arg_mut.clear();
         if self.eat("<") {
             while !self.eat(">") {
                 if let Tok::Life(l) = self.next() {
@@ -554,6 +558,8 @@ impl Parser {
         self.expect("(");
         let mut params = Vec::new();
         while !self.eat(")") {
+            let m = self.eat("mut");
+            self.arg_mut.push(m);
             params.push(self.ty());
             self.eat(",");
         }
@@ -605,8 +611,9 @@ impl Parser {
         let sp = |l: u32| Sp { lo: l, hi: l + 1 };
         let mut locals = Vec::new();
         locals.push(LocalDecl { ty: ret, kind: LocalKind::ReturnPlace, mutable: true, name: None, span: sp(line) });
-        for &p in &params {
-            locals.push(LocalDecl { ty: p, kind: LocalKind::Arg, mutable: false, name: None, span: sp(line) });
+        for (i, &p) in params.iter().enumerate() {
+            let mutable = self.arg_mut[i];
+            locals.push(LocalDecl { ty: p, kind: LocalKind::Arg, mutable, name: None, span: sp(line) });
         }
         while self.is("user") || self.is("temp") {
             let l = self.line();
@@ -755,6 +762,7 @@ pub fn parse(src: &str) -> TestCrate {
         lifetimes: Vec::new(),
         refs: None,
         elided_ret: None,
+        arg_mut: Vec::new(),
     };
     // Option (None = 0, Some = 1) and Result (Ok = 0, Err = 1), generic.
     let t0 = p.tcx.intern(TyKind::Param(0));

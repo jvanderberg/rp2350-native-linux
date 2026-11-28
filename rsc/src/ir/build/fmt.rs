@@ -23,10 +23,11 @@ enum Tgt {
     Fmtr(Operand),
 }
 
-fn new_synth(s: &mut Sema, name: &str, params: Vec<TyId>, ret: TyId, src: FnSrc) -> FnId {
+pub(super) fn new_synth(s: &mut Sema, name: &str, params: Vec<TyId>, ret: TyId, src: FnSrc) -> FnId {
     let symbol = s.unique_symbol(name);
     let sym = s.sy.intern(name.as_bytes());
-    s.tcx.fns.push(FnDef { name: sym, symbol, kind: FnKind::Local, params, ret, diverges: false, regions: None, span: Sp::default(), file: FileId(0) });
+    let regions = crate::sema::rt::fresh_regions(&s.tcx, &params, ret);
+    s.tcx.fns.push(FnDef { name: sym, symbol, kind: FnKind::Local, params, ret, diverges: false, regions, span: Sp::default(), file: FileId(0) });
     s.fninfo.push(FnInfo { src, body: None, file: FileId(0), scope: s.prelude, params: Vec::new(), self_ty: None });
     let f = FnId(s.tcx.fns.len() as u32 - 1);
     s.synth.push(f);
@@ -103,6 +104,7 @@ pub fn finish_synthesized_fns(s: &mut Sema) {
         let body = match src {
             FnSrc::Debug(ty) => build_debug(s, &ast, &t, f, ty),
             FnSrc::StrEq => build_str_eq(s, &ast, &t, f),
+            FnSrc::Eq(ty) => super::eq::build_eq(s, &ast, &t, f, ty),
             _ => continue,
         };
         s.push_body(body);

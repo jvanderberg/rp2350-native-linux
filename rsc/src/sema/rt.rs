@@ -107,6 +107,7 @@ impl Sema {
         };
         let sym = self.sy.intern(name.as_bytes());
         let symbol = self.unique_symbol(name);
+        let regions = fresh_regions(&self.tcx, &params, ret);
         self.tcx.fns.push(FnDef {
             name: sym,
             symbol,
@@ -114,7 +115,7 @@ impl Sema {
             params,
             ret,
             diverges: ret == p.never,
-            regions: None,
+            regions,
             span: Sp::default(),
             file: FileId(0),
         });
@@ -169,5 +170,42 @@ fn spec_eq(a: &DataDef, b: &DataDef) -> bool {
             DataDef::Spec { fill: f2, width: w2, precision: p2, flags: fl2, align: a2, ty: t2 },
         ) => fill == f2 && width == w2 && precision == p2 && flags == fl2 && align == a2 && ty == t2,
         _ => false,
+    }
+}
+
+/// Regions for a function with no lifetimes in its source (the runtime's,
+/// synthesized ones): each reference in the params a fresh, unrelated
+/// lifetime; references in the result `'static`. None if there are none.
+pub fn fresh_regions(tcx: &crate::ty::Tcx, params: &[TyId], ret: TyId) -> Option<crate::ty::SigRegions> {
+    fn walk(tcx: &crate::ty::Tcx, t: TyId, count: &mut u32, refs: &mut Vec<u32>, output: bool) {
+        match tcx.kind(t) {
+            TyKind::Ref(_, x) => {
+                if output {
+                    refs.push(0);
+                } else {
+                    *count += 1;
+                    refs.push(*count);
+                }
+                walk(tcx, *x, count, refs, output);
+            }
+            TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => walk(tcx, *x, count, refs, output),
+            TyKind::Tuple(ts) | TyKind::Adt(_, ts) => {
+                for &x in ts.iter() {
+                    walk(tcx, x, count, refs, output);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut count = 0;
+    let mut refs = Vec::new();
+    for &p in params {
+        walk(tcx, p, &mut count, &mut refs, false);
+    }
+    walk(tcx, ret, &mut count, &mut refs, true);
+    if refs.is_empty() {
+        None
+    } else {
+        Some(crate::ty::SigRegions { count, refs, bounds: Vec::new() })
     }
 }

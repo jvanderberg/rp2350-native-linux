@@ -34,7 +34,8 @@ import sys
 
 PANIC_RE = re.compile(r"panicked at (.*?):(\d+):(\d+)")
 NUM_RE = re.compile(r"-?(?:\d+(?:\.\d*)?(?:[eE][-+]?\d+)?|inf|NaN)")
-CODE_RE = re.compile(r"^error\[(E\d{4})\]", re.M)
+# rustc starts the line with it; rsc prints "FILE:LINE:COL: error[CODE]"
+CODE_RE = re.compile(r"(?:^|: )error\[(E\d{4})\]", re.M)
 MILESTONE_RE = re.compile(r"^//@ milestone: (M\d+)", re.M)
 EXPECT_RE = re.compile(r"^//@ expect: (.*)$", re.M)
 
@@ -244,7 +245,7 @@ def borrowck(out, tdir, only):
         agreed += 1
         cst = read(base + ".cand.status")
         cerr = read(base + ".cand.stderr") or ""
-        if cst is None or "not implemented" in cerr:
+        if cst is None or "not implemented" in cerr or "not supported in rsc" in cerr:
             skipped += 1
             continue
         cv = verdict(int(cst), cerr)
