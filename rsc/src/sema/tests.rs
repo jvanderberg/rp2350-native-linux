@@ -14,10 +14,18 @@ fn opts() -> Options {
     Options { edition: Edition::E2021, overflow_checks: true, probe: None }
 }
 
-pub fn run(src: &str) -> (Option<Crate>, Vec<Diag>) {
+/// A crate with its bodies (collected from the sink).
+pub struct Analyzed {
+    pub tcx: Tcx,
+    pub sy: Interner,
+    pub bodies: Vec<Body>,
+}
+
+pub fn run(src: &str) -> (Option<Analyzed>, Vec<Diag>) {
     let mut diags = Vec::new();
-    let c = analyze("t.rs", src.as_bytes().to_vec(), opts(), &mut diags);
-    (c, diags)
+    let mut sink = Collect::default();
+    let c = analyze("t.rs", src.as_bytes().to_vec(), opts(), &mut diags, &mut sink);
+    (c.map(|c| Analyzed { tcx: c.tcx, sy: c.sy, bodies: sink.0 }), diags)
 }
 
 fn codes(src: &str) -> Vec<String> {
@@ -177,6 +185,12 @@ fn errors_have_codes() {
     assert_eq!(codes("fn f() -> Option<i32> { let r: Result<i32, i32> = Ok(1); let x = r?; Some(x) } fn main() {}"), ["E0277"]);
     assert_eq!(codes("struct S; fn main() { println!(\"{}\", S); }"), ["E0277"]);
     assert_eq!(codes("fn main() { let x = 300u8; }"), ["-"]);
+}
+
+/// An error in one body doesn't stop the checking of the next.
+#[test]
+fn errors_in_every_body() {
+    assert_eq!(codes("fn a() -> i32 { true } fn b() { let x: u8 = \"s\"; } fn c() { 1 + ; } fn d() { y; } fn main() {}"), ["E0308", "E0308", "-", "E0425"]);
 }
 
 #[test]

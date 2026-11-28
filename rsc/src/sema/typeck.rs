@@ -203,8 +203,10 @@ impl Sema {
         let info = &self.fninfo[f.0 as usize];
         let (Some(sp), file) = (info.body, info.file) else { return };
         let ed = self.opts.edition;
+        let d0 = self.diags.len();
         let e = crate::syntax::parse_body(&self.srcs[file.0 as usize], sp, file, ed, ast, &mut self.sy, &mut self.diags);
-        if crate::syntax::has_errors(&self.diags) {
+        // this body's parse errors (earlier bodies' errors don't stop it)
+        if crate::syntax::has_errors(&self.diags[d0..]) {
             self.errors += 1;
             return;
         }

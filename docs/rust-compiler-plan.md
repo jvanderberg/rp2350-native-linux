@@ -28,6 +28,10 @@ directory that builds nothing.
 - tcc stays the linker. No linker of our own is planned (option 2 in
   section 1).
 - Self-hosting stays an optional late milestone.
+- Structs and enums with lifetime parameters (`struct Parser<'a>`,
+  `impl<'a> Parser<'a>`) move from M6 to M3 (2026-11-28), treated as
+  covariant (section 5.5); the type contract is `AdtRegions` in
+  `rsc/src/ty.rs`.
 
 ## 1. Recommendation: the backend
 
@@ -520,9 +524,10 @@ Partial moves drop the remaining fields one by one.
 
 ### 5.5 Out of scope, and later
 
-- **Later:** structs and enums with lifetime parameters. Their variance is
-  computed from their fields by a small fixed point, and until then they
-  are treated as covariant, which is permissive.
+- **M3:** structs and enums with lifetime parameters, treated as
+  covariant, which is permissive (it can miss an error through a
+  `&'a mut` field, never reject valid code). **Later:** their variance,
+  computed from their fields by a small fixed point.
 - **Out:** variance in general beyond the built-in rules, higher-ranked
   trait bounds, lifetime bounds on `dyn` objects (`dyn Trait + 'a` is not
   checked), `impl Trait` capture rules, and code that only Polonius
@@ -690,10 +695,10 @@ and trait resolution carry most of the schedule risk.
 | M0 | Skeleton | `rsc/` crate, board and host `sys` layers, driver, docker test runner, encoder-vs-`as` test, the `.o` writer from `spikes/rsc-backend/mkobj.py` ported | 1.5k | 1 wk |
 | **M1** | **`rsc hello.rs -o hello` on the board** | Lexer, parser for items, statements and expressions; `fn`, `let`, `mut`, integers, bool, `&str` literals; `if`/`while`/`loop`; calls; `println!` with `{}` and `{:?}` for integers, bool and `&str`; typeck without generics; IR; codegen v0 (frame slots, no allocator); runtime panic, fmt and stdout; link through `cc`. Record the board's time and peak memory | 7k | 3–4 wk |
 | M2 | Tier 1 language | structs, tuples, arrays and slices with bounds checks, `for` over ranges, impl methods, enums with data, `match` (decision trees and exhaustiveness), built-in Option/Result and `?`, integer types up to 64 bits, `f32`/`f64`, overflow checks, `as` casts, consts, format specs. Differential corpus of 200 or more programs passing | 16k | 6–8 wk |
-| M3 | Borrow checking | moves and initialization, loans, liveness, regions, two-phase borrows, reborrows, elision and explicit `'a`, rustc's error codes; the borrowck corpus with zero false rejects | 20k | 5–6 wk |
+| M3 | Borrow checking | moves and initialization, loans, liveness, regions, two-phase borrows, reborrows, elision and explicit `'a`, structs and enums with lifetime parameters, rustc's error codes; the borrowck corpus with zero false rejects | 20k | 5–6 wk |
 | M4 | Code quality | linear scan, 16-bit encodings, `tbb`/`tbh`, branch relaxation, peepholes; benchmarks against tcc-compiled C and rustc `-Oz` output; move to the rootfs | 22k | 3–4 wk |
 | M5 | Tier 2a | generics and monomorphization, traits with static dispatch, bounds, associated types (minimal), `.rmeta` and the IR store on SD, `std` lite with Vec, String and Box, `Drop` with drop flags, derives, `mod` files, `--edition 2024` temporary scopes | 31k | 8–10 wk |
-| M6 | Tier 2b | closures (Fn, FnMut, FnOnce, captures, borrowck of captures), `dyn Trait` and `Box<dyn Trait>`, HashMap, `Iterator` and `for` over iterators, structs with lifetime parameters | 37k | 6–8 wk |
+| M6 | Tier 2b | closures (Fn, FnMut, FnOnce, captures, borrowck of captures), `dyn Trait` and `Box<dyn Trait>`, HashMap, `Iterator` and `for` over iterators | 37k | 6–8 wk |
 | M7 | Optional | self-hosting test; DWARF line tables | — | — |
 
 The M1 demo, on the board:
