@@ -160,7 +160,10 @@ impl Bits {
 
 /// Assign registers from `pool` (in order of preference) to the locals
 /// marked in `cand`: the register of each local, or None (its frame slot).
-pub fn allocate(body: &Body, cand: &[bool], pool: &[Reg]) -> Vec<Option<Reg>> {
+/// `weight` is what keeping a local in a register is worth (its uses):
+/// when the registers run out, the lightest interval (of those live and
+/// the new one) is spilled, the one that ends last among equals.
+pub fn allocate(body: &Body, cand: &[bool], weight: &[u32], pool: &[Reg]) -> Vec<Option<Reg>> {
     let n = body.locals.len();
     let nb = body.blocks.len();
     let mut regs = vec![None; n];
@@ -283,9 +286,10 @@ pub fn allocate(body: &Body, cand: &[bool], pool: &[Reg]) -> Vec<Option<Reg>> {
             active.push((l, r));
             continue;
         }
-        // spill whichever ends last
-        let (k, &(a, r)) = active.iter().enumerate().max_by_key(|(_, &(a, _))| (hi[a], a)).unwrap();
-        if hi[a] > hi[l] {
+        // spill the lightest (the one that ends last among equals)
+        let key = |x: usize| (core::cmp::Reverse(weight[x]), hi[x], x);
+        let (k, &(a, r)) = active.iter().enumerate().max_by_key(|(_, &(a, _))| key(a)).unwrap();
+        if key(a) > key(l) {
             regs[a] = None;
             regs[l] = Some(pool[r]);
             active[k] = (l, r);

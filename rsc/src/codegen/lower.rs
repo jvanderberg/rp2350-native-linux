@@ -429,6 +429,10 @@ struct Fx<'c, 't> {
     fwd: Vec<bool>,
     /// how many times each local appears in the body
     uses: Vec<u32>,
+    /// pseudo-locals standing for a constant address used more than
+    /// once: loaded in the prologue when they get a register, else
+    /// rematerialized at each use
+    konst: Vec<Option<Const>>,
     /// locals no code reads or writes (the flags of fused compares and
     /// checks): no slot, no register
     elided: Vec<bool>,
@@ -842,6 +846,12 @@ impl<'c, 't> Fx<'c, 't> {
                 if let Some(r) = self.reg_place(p) {
                     self.mov(lo, r);
                     return Ok(());
+                }
+                if p.proj.is_empty() {
+                    if let Some(Some(c)) = self.konst.get(p.local.0 as usize) {
+                        let c = Operand::Const(c.clone());
+                        return self.load_op(&c, lo, hi);
+                    }
                 }
                 let ar = if lo.0 <= 3 { lo } else { R0 };
                 let (b, o, t) = self.addr_of(p, ar)?;
@@ -2202,6 +2212,11 @@ impl<'c, 't> Fx<'c, 't> {
     fn prologue(&mut self) -> R<()> {
         self.frame.prologue(&mut self.a);
         let body = self.body;
+        for i in 0..self.konst.len() {
+            if let (Some(c), Some(r)) = (self.konst[i].clone(), self.reg_local(Local(i as u32))) {
+                self.load_op(&Operand::Const(c), r, R12)?;
+            }
+        }
         let params: Vec<TyId> = (1..=body.arg_count).map(|i| body.locals[i as usize].ty).collect();
         let ret_ty = body.locals[0].ty;
         let abi = self.cx.abi(&params, ret_ty, false);
@@ -2391,6 +2406,75 @@ fn elided(cx: &mut Cx, body: &Body, uses: &[u32], fwd: &[bool]) -> R<Vec<bool>> 
     Ok(e)
 }
 
+/// Every operand of the body, for rewriting (not a direct callee).
+fn operands_mut(body: &mut Body, f: &mut dyn FnMut(&mut Operand)) {
+    for b in &mut body.blocks {
+        for s in &mut b.stmts {
+            if let StmtKind::Assign(_, rv) = &mut s.kind {
+                match rv {
+                    Rvalue::Use(o) | Rvalue::Repeat(o, _) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) => f(o),
+                    Rvalue::BinOp(_, a, c) | Rvalue::CheckedBinOp(_, a, c) | Rvalue::Subslice(_, _, a, c) => {
+                        f(a);
+                        f(c);
+                    }
+                    Rvalue::Aggregate(_, os) => os.iter_mut().for_each(|o| f(o)),
+                    Rvalue::Ref(..) | Rvalue::Discriminant(_) | Rvalue::Len(_) => {}
+                }
+            }
+        }
+        match &mut b.term.kind {
+            TermKind::SwitchInt { discr, .. } => f(discr),
+            TermKind::Call { args, .. } => args.iter_mut().for_each(|o| f(o)),
+            TermKind::Assert { cond, msg, .. } => {
+                f(cond);
+                if let AssertKind::Bounds { len, index } = msg {
+                    f(len);
+                    f(index);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Constant addresses (`&rs_stdout`, a spec, a fn address) used at least
+/// twice become pseudo-locals, defined at entry like arguments, so the
+/// allocator can keep each one in a register for as long as it is
+/// needed: one movw/movt pair instead of one per use. The constant of
+/// each pseudo-local.
+fn hoist_consts(cx: &mut Cx, body: &mut Body) -> Vec<Option<Const>> {
+    let mut seen: Vec<(Const, u32)> = Vec::new();
+    operands_mut(body, &mut |o| {
+        if let Operand::Const(c @ Const { kind: ConstKind::DataAddr(_) | ConstKind::FnAddr(_), .. }) = o {
+            match seen.iter_mut().find(|(k, _)| k == c) {
+                Some((_, n)) => *n += 1,
+                None => seen.push((c.clone(), 1)),
+            }
+        }
+    });
+    let mut konst = alloc::vec![None; body.locals.len()];
+    let mut map: Vec<(Const, Local)> = Vec::new();
+    for (c, n) in seen {
+        if n < 2 || cx.l(c.ty).size != 4 {
+            continue;
+        }
+        let l = Local(body.locals.len() as u32);
+        body.locals.push(LocalDecl { ty: c.ty, kind: LocalKind::Temp, mutable: false, name: None, span: Sp::default() });
+        konst.push(Some(c.clone()));
+        map.push((c, l));
+    }
+    if !map.is_empty() {
+        operands_mut(body, &mut |o| {
+            if let Operand::Const(c) = o {
+                if let Some((_, l)) = map.iter().find(|(k, _)| k == c) {
+                    *o = Operand::Copy(Place::local(*l));
+                }
+            }
+        });
+    }
+    konst
+}
+
 /// The registers locals may live in, low ones first.
 const POOL: [Reg; 8] = [R4, R5, R6, R7, Reg::R8, Reg::R9, Reg::R10, Reg::R11];
 
@@ -2399,6 +2483,7 @@ fn lower_body(cx: &mut Cx, body: &Body, opts: &CgOpts) -> R<crate::codegen::thum
     let mut body = body.clone();
     let uses0 = use_counts(&body);
     let fwd = forward_checked(&mut body, &uses0);
+    let konst = if opts.regalloc { hoist_consts(cx, &mut body) } else { alloc::vec![None; body.locals.len()] };
     let uses = use_counts(&body);
     let body = &body;
     let elided = elided(cx, body, &uses, &fwd)?;
@@ -2415,7 +2500,10 @@ fn lower_body(cx: &mut Cx, body: &Body, opts: &CgOpts) -> R<crate::codegen::thum
             let l = cx.l(d.ty);
             cand[i] = !addressed[i] && !elided[i] && matches!(l.class, Class::Int { size, .. } if size <= 4) && !(i == 0 && ret_indirect);
         }
-        regs = allocate(body, &cand, &POOL);
+        // a register saves a load or store per use; a constant one saves
+        // a movw/movt pair (8 bytes) per use
+        let weight: Vec<u32> = (0..body.locals.len()).map(|i| uses[i] * if konst[i].is_some() { 4 } else { 1 }).collect();
+        regs = allocate(body, &cand, &weight, &POOL);
     }
     let mut saved = 0u16;
     for r in regs.iter().flatten() {
@@ -2451,7 +2539,7 @@ fn lower_body(cx: &mut Cx, body: &Body, opts: &CgOpts) -> R<crate::codegen::thum
             continue;
         }
         let unused = elided[i] || (uses[i] == 0 && i > body.arg_count as usize);
-        if l.zst() || l.class == Class::Unsized || regs[i].is_some() || unused {
+        if l.zst() || l.class == Class::Unsized || regs[i].is_some() || unused || konst[i].is_some() {
             slots.push(0);
             continue;
         }
@@ -2474,6 +2562,7 @@ fn lower_body(cx: &mut Cx, body: &Body, opts: &CgOpts) -> R<crate::codegen::thum
         regs,
         fwd,
         uses,
+        konst,
         elided,
         argtmp,
         ret_indirect,
