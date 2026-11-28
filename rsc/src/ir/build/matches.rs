@@ -471,11 +471,19 @@ impl<'a> B<'a> {
             let l = self.var_decl(*v);
             self.stmt(StmtKind_::StorageLive(l), self.body.locals[l.0 as usize].span);
             let vi = self.t.vars[*v as usize];
-            let p = self.s.p;
-            let n = self.rv_temp(Rvalue::Len(place.clone()), p.usize_, vi.sp);
-            let end = self.rv_temp(Rvalue::BinOp(BinOp::Sub, Operand::Copy(Place::local(n)), self.c_usize(*suf as u64)), p.usize_, vi.sp);
-            let bk = if vi.by_ref == Some(Mutbl::Mut) { BorrowKind::Mut } else { BorrowKind::Shared };
-            let rv = Rvalue::Subslice(bk, place.clone(), self.c_usize(*pre as u64), Operand::Copy(Place::local(end)));
+            // the elements between the prefix and the suffix, as MIR's
+            // Subslice: `[T; n - pre - suf]` of an array, `[T]` of a slice
+            let bt = self.place_ty(place);
+            let sub = match *self.s.tcx.kind(bt) {
+                TyKind::Array(_, n) => Proj::Subslice { from: *pre, to: n as u32 - *suf, from_end: false },
+                _ => Proj::Subslice { from: *pre, to: *suf, from_end: true },
+            };
+            let sp = proj(place, sub);
+            let rv = match vi.by_ref {
+                Some(Mutbl::Mut) => Rvalue::Ref(BorrowKind::Mut, sp),
+                Some(Mutbl::Not) => Rvalue::Ref(BorrowKind::Shared, sp),
+                None => Rvalue::Use(self.use_place(sp, vi.ty)),
+            };
             self.assign(Place::local(l), rv, vi.sp);
             out.push(l);
         }
