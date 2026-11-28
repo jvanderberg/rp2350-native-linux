@@ -671,7 +671,11 @@ impl<'a, 't> Sel<'a, 't> {
             Home::Mem(b) => Pl::Mem { base: b, off: 0, ty, v: None },
         };
         let mut var = None;
-        for pr in &p.proj {
+        // the length of the slice behind the last deref, for a
+        // ConstIndex from the end
+        let mut fat: Option<V> = None;
+        for (k, pr) in p.proj.iter().enumerate() {
+            let next_from_end = matches!(p.proj.get(k + 1), Some(Proj::ConstIndex { from_end: true, .. }));
             st = match (st, *pr) {
                 (Pl::Regs(ls), Proj::Field(n)) => {
                     let fo = self.cx.field_off(ty, var, n)?;
@@ -694,13 +698,59 @@ impl<'a, 't> Sel<'a, 't> {
                     Pl::Regs(ls)
                 }
                 (Pl::Regs(ls), Proj::Deref) => {
-                    let b = ls.first().ok_or_else(|| err("lir: a deref of a value without one"))?.w[0];
+                    let lf = ls.first().ok_or_else(|| err("lir: a deref of a value without one"))?;
+                    let b = lf.w[0];
+                    fat = if lf.words() == 2 { Some(lf.w[1]) } else { None };
                     ty = pointee(self.cx, ty)?;
                     var = None;
                     Pl::Mem { base: Base::R(b), off: 0, ty, v: None }
                 }
-                (Pl::Regs(_), Proj::Index(_)) => return Err(unsup("an index into a register value")),
-                (_, Proj::ConstIndex { .. } | Proj::Subslice { .. }) => return Err(unsup("a ConstIndex or Subslice projection")),
+                (_, Proj::Subslice { .. }) => return Err(unsup("a Subslice projection")),
+                (Pl::Regs(_), Proj::Index(_) | Proj::ConstIndex { .. }) => return Err(unsup("an index into a register value")),
+                (Pl::Mem { base, off, .. }, Proj::ConstIndex { offset, from_end, .. }) => {
+                    // the match has checked the length: no bounds check
+                    let e = elem_ty(self.cx, ty)?;
+                    let es = self.l(e).size;
+                    let n = match self.cx.tcx.kind(ty) {
+                        TyKind::Array(_, n) => Some(*n),
+                        _ => None,
+                    };
+                    ty = e;
+                    var = None;
+                    match (from_end, n) {
+                        (false, _) => Pl::Mem { base, off: off + (offset * es) as i32, ty, v: None },
+                        (true, Some(n)) => Pl::Mem { base, off: off + (n.wrapping_sub(offset) * es) as i32, ty, v: None },
+                        (true, None) => {
+                            let len = fat.take().ok_or_else(|| err("ConstIndex from the end of a slice without its length"))?;
+                            let b = self.addr(base, off);
+                            let ix = self.v();
+                            let o = if enc::dp_imm_ok(Dp::Sub, Flags::Keep, offset) {
+                                B2::Imm(offset)
+                            } else {
+                                let c = self.v();
+                                self.push(I::Imm { rd: c, v: offset });
+                                B2::R(c)
+                            };
+                            self.push(I::Dp { op: Dp::Sub, s: false, rd: ix, rn: len, b: o });
+                            let nb = if es == 0 {
+                                b
+                            } else if is_pow2(es) {
+                                let t = self.v();
+                                let k = es.trailing_zeros() as u8;
+                                let sh = if k == 0 { B2::R(ix) } else { lsl(ix, k) };
+                                self.push(I::Dp { op: Dp::Add, s: false, rd: t, rn: b, b: sh });
+                                t
+                            } else {
+                                let c = self.v();
+                                self.push(I::Imm { rd: c, v: es });
+                                let t = self.v();
+                                self.push(I::Mla { rd: t, rn: ix, rm: c, ra: b });
+                                t
+                            };
+                            Pl::Mem { base: Base::R(nb), off: 0, ty, v: None }
+                        }
+                    }
+                }
                 (Pl::Mem { base, off, .. }, Proj::Field(n)) => {
                     let fo = self.cx.field_off(ty, var, n)? as i32;
                     ty = self.cx.field_ty(ty, var, n)?;
@@ -712,7 +762,12 @@ impl<'a, 't> Sel<'a, 't> {
                     Pl::Mem { base, off, ty: t, v: Some(d) }
                 }
                 (Pl::Mem { base, off, .. }, Proj::Deref) => {
-                    let (b, o) = self.reach(base, off, 4);
+                    let (b, o) = self.reach(base, off, 8);
+                    if next_from_end {
+                        let l = self.v();
+                        self.push(I::Ld { m: Mem::W, rt: l, base: b, off: o + 4 });
+                        fat = Some(l);
+                    }
                     let t = self.v();
                     self.push(I::Ld { m: Mem::W, rt: t, base: b, off: o });
                     ty = pointee(self.cx, ty)?;

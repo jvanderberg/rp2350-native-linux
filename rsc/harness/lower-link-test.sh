@@ -24,7 +24,7 @@ if [ "${1:-}" != inner ]; then
 	out=$rsc/target/rsc-lower
 	rm -rf "$out"
 	mkdir -p "$out"
-	(cd "$rsc" && RSC_LOWER_OUT="$out" cargo test -q --lib codegen::lower_tests::lower_programs 2>&1 | grep -v '^$' | grep -v 'running\|test result\|^\.' || true)
+	(cd "$rsc" && RSC_LOWER_OUT="$out" cargo test -q --lib codegen::lower_tests 2>&1 | grep -v '^$' | grep -v 'running\|test result\|^\.' || true)
 	export ROOT=${ROOT:-/work/rsc-spike/root}
 	RSRT=${RSRT:-$rsc/runtime/librsrt.a}
 	case $RSRT in "$repo"/*) export RSRT=/native/${RSRT#"$repo"/} ;; *) echo "RSRT must be under $repo" >&2; exit 2 ;; esac

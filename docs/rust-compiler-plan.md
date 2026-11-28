@@ -417,6 +417,25 @@ The link is most of a small compile: tcc reading libc.a, libgcc.a and
 librsrt.a. Nine sampled corpus programs passed on the board, built and run,
 in 10 s.
 
+**`stress_1k.rs` on the board** (1,047 lines, 43 functions; sema at
+6d21ced, `-Z time-passes`): analysis 874 ms, borrowck 412 ms, codegen
+711 ms, link 0.6–1.0 s; peak 2.7 MiB before body streaming reaches
+codegen. That is about 3 s for 1k lines, inside the 5 s target. The board
+runs this code about 400–500× slower than the Mac host, on every phase
+alike, so host times predict little:
+
+| Experiment | Analysis | Borrowck | Codegen | Text |
+|---|---|---|---|---|
+| `opt-level = "z"` (kept) | 874 ms | 412 ms | 711 ms | 344 KiB |
+| `opt-level = "s"` | 760–819 ms | 316 ms | 620 ms | 418 KiB |
+| "z", heap caching freed mappings | 841 ms | 400 ms | | |
+
+"s" is 10–25% faster on the board (1.9× on the host) for 21% more text;
+"z" stays, since memory is the scarcer resource. The allocator's
+mmap/munmap traffic costs only about 5%. The time is instruction count
+and the 16 KiB XIP cache, so the levers are less work per line and
+smaller hot code.
+
 Arenas are reset between bodies, and their chunks are reused or unmapped,
 so the block can shrink. An ATRANS block gives back its top only when at
 least 64 KiB and a quarter of it are free ([atrans.md](atrans.md)).
