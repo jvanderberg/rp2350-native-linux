@@ -410,7 +410,8 @@ impl<'a> Gen<'_, 'a> {
         };
         let nparams = slots_of(tcx, &fd.params);
         let nslots = nparams + places::nregions(tcx, fd.ret);
-        if nslots == 0 {
+        let generic = fd.params.iter().chain([&fd.ret]).any(|&t| places::has_param(tcx, t));
+        if nslots == 0 && !generic {
             return;
         }
         let Some(sig) = self.cx.sig(*f).filter(|s| s.refs.len() == nslots as usize && s.refs.iter().all(|&l| l <= s.count))
@@ -418,15 +419,46 @@ impl<'a> Gen<'_, 'a> {
             self.rep.unchecked(UNCHECKED_SIG, self.cx.body.span, "unchecked: a call to a function whose signature lifetimes are unknown");
             return;
         };
+        // A generic callee: its signature for these argument types, which
+        // stand for its parameter types (and the destination's for its
+        // return type).
+        let (count, refs, ptys, rty);
+        let inst;
+        if generic {
+            let mut ctys = Vec::with_capacity(args.len() + 1);
+            for o in args.iter().chain([&Operand::Move(dest.clone())]) {
+                match o {
+                    Operand::Copy(p) | Operand::Move(p) => match self.cx.place_ty(p) {
+                        Some(t) => ctys.push(t.r.ty),
+                        None => return,
+                    },
+                    Operand::Const(c) => ctys.push(c.ty),
+                }
+            }
+            let mut gtys = fd.params.clone();
+            gtys.push(fd.ret);
+            let Some(s) = places::subst_sig(tcx, sig.count, &sig.refs, &gtys, &ctys) else {
+                self.rep.unchecked(UNCHECKED_SIG, self.cx.body.span, "unchecked: a generic call whose types borrowck can't line up");
+                return;
+            };
+            inst = s;
+            count = inst.0;
+            refs = &inst.1[..];
+            rty = ctys.pop().unwrap();
+            ptys = ctys;
+        } else {
+            (count, refs, ptys, rty) = (sig.count, &sig.refs[..], fd.params.clone(), fd.ret);
+        }
+        let nparams = slots_of(tcx, &ptys);
         // Instantiate the signature's lifetimes with fresh regions.
         let base = self.cx.nregions;
-        self.cx.nregions += sig.count;
+        self.cx.nregions += count;
         let start = self.cx.pool.len() as u32;
-        for &l in &sig.refs {
+        for &l in refs {
             self.cx.pool.push(if l == 0 { STATIC } else { base + l - 1 });
         }
         let mut off = 0;
-        for (i, &pty) in fd.params.iter().enumerate() {
+        for (i, &pty) in ptys.iter().enumerate() {
             let prm = Rty { ty: pty, src: Src::Pool(start), off };
             off += places::nregions(tcx, pty);
             if let Some(o) = args.get(i) {
@@ -442,7 +474,7 @@ impl<'a> Gen<'_, 'a> {
                 }
             }
         }
-        let ret = Rty { ty: fd.ret, src: Src::Pool(start), off: nparams };
+        let ret = Rty { ty: rty, src: Src::Pool(start), off: nparams };
         let d = self.pty(dest);
         self.rel(Some(ret), d, Variance::Co);
     }

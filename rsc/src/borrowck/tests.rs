@@ -2493,6 +2493,102 @@ fn local_ref() -> &T {
     );
 }
 
+// A call to a generic function: its signature instantiated for the
+// argument types, `T`'s slots fresh lifetimes shared by every `T`.
+#[test]
+fn generic_calls() {
+    case(
+        "
+struct Pair { T, U }
+fn id(T) -> T;
+fn pick(T, T) -> T;
+fn fst(&Pair<T, U>) -> &T;
+fn keep(&i32);
+fn keep_mut(&mut i32);
+fn through_id() -> () {
+    user _1: i32;
+    user _2: &i32;
+    temp _3: &i32;
+    temp _4: ();
+    bb0: {
+        _1 = const 5;
+        _3 = &_1;
+        _2 = id(move _3) -> bb1;
+    }
+    bb1: {
+        _4 = keep(copy _2) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+fn id_keeps_loan() -> () {
+    user mut _1: i32;
+    user _2: &mut i32;
+    temp _3: &mut i32;
+    temp _4: ();
+    temp _5: &i32;
+    bb0: {
+        _1 = const 5;
+        _3 = &mut _1;
+        _2 = id(move _3) -> bb1;
+    }
+    bb1: {
+        _5 = &_1;                                    // ERR E0502
+        _4 = keep(copy _5) -> bb2;
+    }
+    bb2: {
+        _4 = keep_mut(move _2) -> bb3;
+    }
+    bb3: {
+        _0 = const ();
+        return;
+    }
+}
+fn id_returns_local() -> &'static i32 {
+    user _1: i32;
+    temp _2: &i32;
+    bb0: {
+        _1 = const 5;
+        _2 = &_1;                                    // ERR E0515
+        _0 = id(move _2) -> bb1;
+    }
+    bb1: {
+        return;
+    }
+}
+fn pick_shares(&i32) -> &i32 {
+    user _2: i32;
+    temp _3: &i32;
+    bb0: {
+        _2 = const 1;
+        _3 = &_2;                                    // ERR E0515
+        _0 = pick(copy _1, move _3) -> bb1;
+    }
+    bb1: {
+        return;
+    }
+}
+fn pick_ok(&i32) -> &i32 {
+    bb0: {
+        _0 = pick(copy _1, copy _1) -> bb1;
+    }
+    bb1: {
+        return;
+    }
+}
+fn fst_of<'a>(&'a Pair<&'a i32, i32>) -> &'a &'a i32 {
+    bb0: {
+        _0 = fst(copy _1) -> bb1;
+    }
+    bb1: {
+        return;
+    }
+}",
+    );
+}
+
 // ---- a loan back at its own borrow, around a loop ----
 //
 // With no StorageLive before it, a borrow can be the first point of its
