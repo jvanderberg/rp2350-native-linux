@@ -2012,6 +2012,57 @@ fn main() -> () {
     case_p(&src.replace("USE", "_4 = use_s(move _1[0 of 3], move _1[1 to 3]) -> bb2; // ERR E0382"));
 }
 
+// ---- match guards: fake borrows (E0510) ----
+
+/// match x { Some(_) if GUARD => {}, _ => {} }; AFTER
+const GUARD: &str = "
+fn main() -> () {
+    user mut _1: Option<i32>;
+    temp _2: isize;
+    temp _3: &Option<i32>;
+    temp _4: bool;
+    temp _5: &mut Option<i32>;
+    user _6: i32;
+    bb0: {
+        StorageLive(_1);
+        _1 = Option::1(const 1);
+        _2 = discriminant(_1);
+        switchInt(move _2) -> [1: bb1, otherwise: bb3];
+    }
+    bb1: {
+        _3 = &fake _1;
+        GUARD
+        _4 = const false;
+        switchInt(move _4) -> [0: bb2, otherwise: bb4];
+    }
+    bb2: {
+        FakeRead(_3);
+        goto -> bb3;
+    }
+    bb3: {
+        AFTER
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+    bb4: {
+        FakeRead(_3);
+        goto -> bb3;
+    }
+}";
+
+#[test]
+fn match_guard_fake_borrow() {
+    // Writing or mutably borrowing the scrutinee in a guard: E0510.
+    case_p(&GUARD.replace("GUARD", "_1 = Option::0;                     // ERR E0510").replace("AFTER", ""));
+    case_p(&GUARD.replace("GUARD", "_5 = &mut _1;                       // ERR E0510").replace("AFTER", ""));
+    // Reading it, or a field of it, is fine; so is writing a field (deeper
+    // than the shallow borrow), and writing it after the guards.
+    case_p(&GUARD.replace("GUARD", "_6 = copy (_1 as 1).0;").replace("AFTER", ""));
+    case_p(&GUARD.replace("GUARD", "(_1 as 1).0 = const 2;").replace("AFTER", ""));
+    case_p(&GUARD.replace("GUARD", "").replace("AFTER", "_1 = Option::0;"));
+}
+
 // ---- which error a universal relation gives (rustc's choice) ----
 
 #[test]

@@ -278,7 +278,7 @@ impl<'a> Gen<'_, 'a> {
                     self.out.cons.push((region, dr));
                 }
                 let inner = Rty { ty: *x, src: d.src, off: d.off + 1 };
-                let v = if k == BorrowKind::Shared { Variance::Co } else { Variance::Inv };
+                let v = if matches!(k, BorrowKind::Shared | BorrowKind::Fake) { Variance::Co } else { Variance::Inv };
                 self.rel(qt, Some(inner), v);
             }
         }

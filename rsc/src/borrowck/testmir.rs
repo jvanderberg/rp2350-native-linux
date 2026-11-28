@@ -17,7 +17,7 @@
 //!     bb0: {
 //!         StorageLive(_1);
 //!         _1 = const 1;
-//!         _2 = &mut _1;                // &, &mut, &two_phase
+//!         _2 = &mut _1;                // &, &mut, &two_phase, &fake (a match guard's)
 //!         _3 = take(move _4) -> bb1;   // or `-> !` for a diverging call
 //!     }
 //! }
@@ -514,6 +514,8 @@ impl Parser {
                 BorrowKind::Mut
             } else if self.eat("two_phase") {
                 BorrowKind::TwoPhaseMut
+            } else if self.eat("fake") {
+                BorrowKind::Fake
             } else {
                 BorrowKind::Shared
             };
