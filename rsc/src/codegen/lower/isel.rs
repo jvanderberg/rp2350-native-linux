@@ -32,7 +32,7 @@ use alloc::vec::Vec;
 
 use super::lir::{AddrK, Base, Func, Lab, To, B2, I, V};
 use super::{
-    elem_ty, elided, INLINE_COPY, err, forward_checked, hoist_consts, is_cmp, is_pow2, op_ty, ovf_kind, place_ty, plain_local, pointee, same, use_counts, Cx, Ret,
+    elem_ty, elided, INLINE_COPY, err, forward_plan, hoist_plan, hoistable, is_cmp, is_pow2, op_ty, ovf_kind, place_ty, plain_local, pointee, same, use_counts, Cx, Ret,
     WLoc, L, OV_DIV_ZERO, OV_NEG, OV_REM_ZERO, R,
 };
 use crate::codegen::layout::Class;
@@ -60,8 +60,25 @@ pub fn unsupported(e: &str) -> bool {
 #[derive(Clone, Copy, Debug)]
 struct Leaf {
     off: u32,
-    l: L,
+    l: Ll,
     w: [V; 2],
+}
+
+/// What a leaf needs of its layout (kept small: leaves are copied a lot).
+#[derive(Clone, Copy, Debug)]
+struct Ll {
+    size: u32,
+    class: Class,
+}
+
+impl Ll {
+    fn of(l: &L) -> Ll {
+        Ll { size: l.size, class: l.class }
+    }
+
+    fn signed(&self) -> bool {
+        matches!(self.class, Class::Int { signed: true, .. })
+    }
 }
 
 impl Leaf {
@@ -74,17 +91,90 @@ impl Leaf {
     }
 }
 
-type Val = Vec<Leaf>;
+/// Leaves: up to two inline (a scalar, a pair of them), more on the heap.
+#[derive(Clone)]
+enum Lv {
+    In(u8, [Leaf; 2]),
+    Heap(Vec<Leaf>),
+}
+
+impl Lv {
+    fn new() -> Lv {
+        Lv::Heap(Vec::new())
+    }
+
+    fn one(l: Leaf) -> Lv {
+        Lv::In(1, [l, l])
+    }
+
+    fn push(&mut self, l: Leaf) {
+        match self {
+            Lv::In(n, a) if *n < 2 => {
+                a[*n as usize] = l;
+                *n += 1;
+            }
+            Lv::In(_, a) => {
+                let mut v = Vec::with_capacity(4);
+                v.extend_from_slice(a);
+                v.push(l);
+                *self = Lv::Heap(v);
+            }
+            Lv::Heap(v) if v.is_empty() => *self = Lv::one(l),
+            Lv::Heap(v) => v.push(l),
+        }
+    }
+}
+
+impl core::ops::Deref for Lv {
+    type Target = [Leaf];
+    fn deref(&self) -> &[Leaf] {
+        match self {
+            Lv::In(n, a) => &a[..*n as usize],
+            Lv::Heap(v) => v,
+        }
+    }
+}
+
+impl core::ops::DerefMut for Lv {
+    fn deref_mut(&mut self) -> &mut [Leaf] {
+        match self {
+            Lv::In(n, a) => &mut a[..*n as usize],
+            Lv::Heap(v) => v,
+        }
+    }
+}
+
+impl FromIterator<Leaf> for Lv {
+    fn from_iter<T: IntoIterator<Item = Leaf>>(it: T) -> Lv {
+        let mut v = Lv::new();
+        for l in it {
+            v.push(l);
+        }
+        v
+    }
+}
+
+impl From<Vec<Leaf>> for Lv {
+    fn from(v: Vec<Leaf>) -> Lv {
+        if v.len() == 1 {
+            Lv::one(v[0])
+        } else {
+            Lv::Heap(v)
+        }
+    }
+}
+
+type Val = Lv;
 
 enum Pl {
-    Regs(Vec<Leaf>),
+    Regs(Lv),
     Mem { base: Base, off: i32, ty: TyId, v: Option<u32> },
 }
 
 /// Where a local lives.
 #[derive(Clone)]
 enum Home {
-    Regs(Vec<Leaf>),
+    Regs(Lv),
     Mem(Base),
 }
 
@@ -134,6 +224,15 @@ struct Sel<'a, 't> {
     uses: Vec<u32>,
     fwd: Vec<bool>,
     elided: Vec<bool>,
+    /// each local's type: the body's, then the pseudo-locals'
+    ltys: Vec<TyId>,
+    /// the forwarding rewrites ([`super::forward_checked`]), made as the
+    /// blocks are selected: the place a rewritten block's last statement
+    /// assigns instead, and whether a block's first statement is gone
+    fdest: Vec<Option<Place>>,
+    skip: Vec<bool>,
+    /// hoisted constants and their pseudo-locals
+    hoist: Vec<(Const, usize)>,
 }
 
 /// Locals whose own memory is referenced: a `Ref` or `Subslice` of a
@@ -142,8 +241,9 @@ fn addressed(body: &Body) -> Vec<bool> {
     let mut a = vec![false; body.locals.len()];
     for b in &body.blocks {
         for s in &b.stmts {
-            if let StmtKind::Assign(_, Rvalue::Ref(_, q) | Rvalue::Subslice(_, q, ..)) = &s.kind {
-                if !q.proj.contains(&Proj::Deref) {
+            // (a fake borrow takes no address)
+            if let StmtKind::Assign(_, rv @ (Rvalue::Ref(_, q) | Rvalue::Subslice(_, q, ..))) = &s.kind {
+                if !matches!(rv, Rvalue::Ref(BorrowKind::Fake, _)) && !q.proj.contains(&Proj::Deref) {
                     a[q.local.0 as usize] = true;
                 }
             }
@@ -153,19 +253,41 @@ fn addressed(body: &Body) -> Vec<bool> {
 }
 
 /// Select instructions for one body.
-pub fn select(cx: &mut Cx, body0: &Body) -> R<Func> {
-    let mut body = body0.clone();
-    let uses0 = use_counts(&body);
-    let fwd = forward_checked(&mut body, &uses0);
-    let konst = hoist_consts(cx, &mut body);
-    let uses = use_counts(&body);
-    let el = elided(cx, &body, &uses, &fwd)?;
-    let body = &body;
+pub fn select(cx: &mut Cx, body: &Body) -> R<Func> {
+    // the forwarding rewrites and the hoisted constants, as overlays on
+    // the body (it is not copied): the use counts are what they would
+    // be after both
+    let mut uses = use_counts(body);
+    let nb = body.blocks.len();
+    let mut fwd = alloc::vec![false; nb];
+    let mut fdest: Vec<Option<Place>> = alloc::vec![None; nb];
+    let mut skip = alloc::vec![false; nb];
+    for (i, f) in forward_plan(body, &uses).into_iter().enumerate() {
+        if let Some(f) = f {
+            // t loses its definition and the read in B's first statement
+            uses[f.t.0 as usize] -= 2;
+            fwd[i] = true;
+            skip[f.target] = true;
+            fdest[i] = Some(f.z);
+        }
+    }
+    let mut ltys: Vec<TyId> = body.locals.iter().map(|d| d.ty).collect();
+    let mut konst: Vec<Option<Const>> = alloc::vec![None; ltys.len()];
+    let mut hoist = Vec::new();
+    for (c, n) in hoist_plan(cx, body) {
+        hoist.push((c.clone(), ltys.len()));
+        ltys.push(c.ty);
+        konst.push(Some(c));
+        uses.push(n);
+    }
+    let mut el = elided(cx, body, &uses, &fwd)?;
+    el.resize(ltys.len(), false);
     let ret_ty = body.locals.first().ok_or_else(|| err("a body without a return place"))?.ty;
     let params: Vec<TyId> = (1..=body.arg_count).map(|i| body.locals[i as usize].ty).collect();
     let abi = cx.abi(&params, ret_ty, false);
     let ret_ind = abi.ret == Ret::Indirect;
-    let addr = addressed(body);
+    let mut addr = addressed(body);
+    addr.resize(ltys.len(), false);
     let mut s = Sel {
         cx,
         body,
@@ -177,8 +299,13 @@ pub fn select(cx: &mut Cx, body0: &Body) -> R<Func> {
         uses,
         fwd,
         elided: el,
+        ltys,
+        fdest,
+        skip,
+        hoist,
     };
-    for (i, d) in body.locals.iter().enumerate() {
+    for i in 0..s.ltys.len() {
+        let ty = s.ltys[i];
         if s.elided[i] {
             s.homes.push(None);
             continue;
@@ -189,13 +316,13 @@ pub fn select(cx: &mut Cx, body0: &Body) -> R<Func> {
             continue;
         }
         let mut ls = Vec::new();
-        if !addr[i] && s.flat(d.ty, 0, &mut ls)? {
+        if !addr[i] && s.flat(ty, 0, &mut ls)? {
             let leaves = ls
                 .into_iter()
                 .map(|(off, l)| {
                     let w0 = s.f.v();
                     let w1 = if l.size > 4 { s.f.v() } else { w0 };
-                    Leaf { off, l, w: [w0, w1] }
+                    Leaf { off, l: Ll::of(&l), w: [w0, w1] }
                 })
                 .collect();
             s.homes.push(Some(Home::Regs(leaves)));
@@ -211,7 +338,7 @@ pub fn select(cx: &mut Cx, body0: &Body) -> R<Func> {
                 }
             }
         }
-        let l = s.l(d.ty);
+        let l = s.l(ty);
         let slot = s.f.slot(l.size, l.align);
         s.homes.push(Some(Home::Mem(Base::Slot(slot))));
     }
@@ -261,7 +388,7 @@ pub fn select(cx: &mut Cx, body0: &Body) -> R<Func> {
                 continue;
             }
         };
-        if let [lf] = home.as_slice() {
+        if let [lf] = &home[..] {
             if lf.off == 0 && lf.words() == locs.len() {
                 for (k, loc) in locs.iter().enumerate() {
                     match *loc {
@@ -287,10 +414,12 @@ pub fn select(cx: &mut Cx, body0: &Body) -> R<Func> {
     }
     // constant addresses used more than once, defined at entry
     for (i, k) in konst.iter().enumerate() {
-        let (Some(c), Some(Home::Regs(home))) = (k, s.homes.get(i).cloned().flatten()) else { continue };
-        let v = s.konst(c)?;
-        if let (Some(d), Some(src)) = (home.first(), v.first()) {
-            s.f.push(I::Copy { rd: d.w[0], rs: src.w[0] });
+        let Some(c) = k else { continue };
+        let Some(Some(Home::Regs(home))) = s.homes.get(i) else { continue };
+        let Some(d) = home.first().map(|lf| lf.w[0]) else { continue };
+        let v = s.konst_raw(c)?;
+        if let Some(src) = v.first() {
+            s.f.push(I::Copy { rd: d, rs: src.w[0] });
         }
     }
     for i in 0..body.blocks.len() {
@@ -414,7 +543,7 @@ impl<'a, 't> Sel<'a, 't> {
     }
 
     fn leaf(l: L, w0: V, w1: V) -> Val {
-        vec![Leaf { off: 0, l, w: [w0, w1] }]
+        Lv::one(Leaf { off: 0, l: Ll::of(&l), w: [w0, w1] })
     }
 
     // ------------------------------------------------------------------
@@ -508,13 +637,36 @@ impl<'a, 't> Sel<'a, 't> {
     // ------------------------------------------------------------------
     // places and operands
 
+    /// A hoisted constant's pseudo-local.
+    fn hoisted(&self, c: &Const) -> Option<usize> {
+        if !hoistable(c) {
+            return None;
+        }
+        self.hoist.iter().find(|(k, _)| k == c).map(|&(_, l)| l)
+    }
+
+    /// An operand that is a constant (not a hoisted one: that is a
+    /// pseudo-local's value).
+    fn is_konst(&self, op: &Operand) -> bool {
+        matches!(op, Operand::Const(c) if self.hoisted(c).is_none())
+    }
+
     fn konst(&mut self, c: &Const) -> R<Val> {
+        if let Some(l) = self.hoisted(c) {
+            if let Some(Home::Regs(h)) = &self.homes[l] {
+                return Ok(h.clone());
+            }
+        }
+        self.konst_raw(c)
+    }
+
+    fn konst_raw(&mut self, c: &Const) -> R<Val> {
         let l = self.l(c.ty);
         if l.zst() {
-            return Ok(Vec::new());
+            return Ok(Lv::new());
         }
         match &c.kind {
-            ConstKind::Zst => Ok(Vec::new()),
+            ConstKind::Zst => Ok(Lv::new()),
             ConstKind::Int(v) | ConstKind::Float(v) => {
                 let mut lo = *v as u32;
                 if let Class::Int { size, signed: true } = l.class {
@@ -574,7 +726,7 @@ impl<'a, 't> Sel<'a, 't> {
                 Pl::Mem { base, off, ty, .. } => {
                     let l = self.l(ty);
                     if l.zst() {
-                        Ok(Value::Flat(Vec::new()))
+                        Ok(Value::Flat(Lv::new()))
                     } else if l.in_regs() {
                         Ok(Value::Flat(self.load(base, off, ty)?))
                     } else {
@@ -664,17 +816,53 @@ impl<'a, 't> Sel<'a, 't> {
 
     fn place(&mut self, p: &Place) -> R<Pl> {
         let i = p.local.0 as usize;
-        let mut ty = self.body.locals.get(i).ok_or_else(|| err("local out of range"))?.ty;
-        let home = self.homes[i].clone().ok_or_else(|| err("lir: a read of an elided local"))?;
-        let mut st = match home {
-            Home::Regs(ls) => Pl::Regs(ls),
-            Home::Mem(b) => Pl::Mem { base: b, off: 0, ty, v: None },
-        };
+        let mut ty = *self.ltys.get(i).ok_or_else(|| err("local out of range"))?;
         let mut var = None;
+        // leading fields and downcasts of a local in registers narrow its
+        // leaves as they are copied out of its home
+        let mut k0 = 0;
+        let mut st = match self.homes.get(i) {
+            Some(Some(Home::Regs(_))) => {
+                let (mut lo, mut hi) = (0u32, u32::MAX);
+                while let Some(pr) = p.proj.get(k0) {
+                    match *pr {
+                        Proj::Field(n) => {
+                            let fo = self.cx.field_off(ty, var, n)?;
+                            let ft = self.cx.field_ty(ty, var, n)?;
+                            let fs = self.cx.l(ft).size;
+                            lo += fo;
+                            hi = lo + fs;
+                            ty = ft;
+                            var = None;
+                        }
+                        Proj::Downcast(d) => var = Some(d),
+                        _ => break,
+                    }
+                    k0 += 1;
+                }
+                let Some(Some(Home::Regs(ls))) = self.homes.get(i) else { unreachable!() };
+                if k0 == 0 {
+                    Pl::Regs(ls.clone())
+                } else {
+                    Pl::Regs(
+                        ls.iter()
+                            .copied()
+                            .filter(|lf| lf.off >= lo && lf.off < hi)
+                            .map(|mut lf| {
+                                lf.off -= lo;
+                                lf
+                            })
+                            .collect(),
+                    )
+                }
+            }
+            Some(Some(Home::Mem(b))) => Pl::Mem { base: *b, off: 0, ty, v: None },
+            _ => return Err(err("lir: a read of an elided local")),
+        };
         // the length of the slice behind the last deref, for a
         // ConstIndex from the end
         let mut fat: Option<V> = None;
-        for (k, pr) in p.proj.iter().enumerate() {
+        for (k, pr) in p.proj.iter().enumerate().skip(k0) {
             let next_from_end = matches!(p.proj.get(k + 1), Some(Proj::ConstIndex { from_end: true, .. }));
             st = match (st, *pr) {
                 (Pl::Regs(ls), Proj::Field(n)) => {
@@ -684,7 +872,8 @@ impl<'a, 't> Sel<'a, 't> {
                     ty = ft;
                     var = None;
                     Pl::Regs(
-                        ls.into_iter()
+                        ls.iter()
+                            .copied()
                             .filter(|lf| lf.off >= fo && lf.off < fo + fs)
                             .map(|mut lf| {
                                 lf.off -= fo;
@@ -830,7 +1019,7 @@ impl<'a, 't> Sel<'a, 't> {
     /// without emitting anything.
     fn reg_dest(&mut self, p: &Place) -> Option<V> {
         let Home::Regs(home) = self.homes.get(p.local.0 as usize)?.as_ref()? else { return None };
-        let mut ty = self.body.locals[p.local.0 as usize].ty;
+        let mut ty = self.ltys[p.local.0 as usize];
         let mut lo = 0u32;
         let mut var = None;
         for pr in &p.proj {
@@ -856,7 +1045,7 @@ impl<'a, 't> Sel<'a, 't> {
             return None;
         }
         let Home::Regs(home) = self.homes.get(p.local.0 as usize)?.as_ref()? else { return None };
-        match home.as_slice() {
+        match &home[..] {
             [lf] if lf.words() == 2 => Some((lf.w[0], lf.w[1])),
             _ => None,
         }
@@ -869,7 +1058,7 @@ impl<'a, 't> Sel<'a, 't> {
         }
         let size = self.l(ty).size;
         let (b, o) = self.reach(base, off, size);
-        let mut out = Vec::new();
+        let mut out = Lv::new();
         for (lo, l) in ls {
             let w0 = self.v();
             let mut w1 = w0;
@@ -883,7 +1072,7 @@ impl<'a, 't> Sel<'a, 't> {
                     self.push(I::Ld { m: Mem::W, rt: w1, base: b, off: o + lo as i32 + 4 });
                 }
             }
-            out.push(Leaf { off: lo, l, w: [w0, w1] });
+            out.push(Leaf { off: lo, l: Ll::of(&l), w: [w0, w1] });
         }
         Ok(out)
     }
@@ -1126,6 +1315,8 @@ impl<'a, 't> Sel<'a, 't> {
             }
             Rvalue::UnOp(op, a) => self.unop(p, dl, *op, a),
             Rvalue::Cast(k, a, to) => self.cast(p, *k, a, *to),
+            // a borrow for borrowck only: its temp is read by FakeRead alone
+            Rvalue::Ref(BorrowKind::Fake, _) => Ok(()),
             Rvalue::Ref(_, q) => {
                 let v = self.ref_of(q, dl)?;
                 self.write(p, &v)
@@ -1281,7 +1472,7 @@ impl<'a, 't> Sel<'a, 't> {
             // constants are made where they are stored (keeping them all
             // live at once would spill them); other operands are read
             // first, in case one reads the destination
-            let v = if matches!(op, Operand::Const(_)) { None } else { Some(self.operand_v(op)?) };
+            let v = if self.is_konst(op) { None } else { Some(self.operand_v(op)?) };
             let fs = self.l(ft).size;
             fields.push((fo, fs, v, op));
         }
@@ -1304,7 +1495,7 @@ impl<'a, 't> Sel<'a, 't> {
                     if dst.len() != v.len() {
                         return Err(err("lir: an aggregate field of another shape"));
                     }
-                    for (d, s) in dst.iter().zip(&v) {
+                    for (d, s) in dst.iter().zip(v.iter()) {
                         for w in 0..d.words() {
                             if d.w[w] != s.w[w] {
                                 self.push(I::Copy { rd: d.w[w], rs: s.w[w] });
@@ -2108,8 +2299,11 @@ impl<'a, 't> Sel<'a, 't> {
     fn block(&mut self, i: usize) -> R<()> {
         let body = self.body;
         let blk = &body.blocks[i];
-        if let Some((last, init)) = blk.stmts.split_last() {
+        let stmts = &blk.stmts[self.skip[i] as usize..];
+        let fdest = self.fdest[i].clone();
+        if let Some((last, init)) = stmts.split_last() {
             if let StmtKind::Assign(p, rv) = &last.kind {
+                let p = fdest.as_ref().unwrap_or(p);
                 match &blk.term.kind {
                     TermKind::Assert { cond: Operand::Copy(cp) | Operand::Move(cp), expected, msg, target } => {
                         let copy = matches!(blk.term.kind, TermKind::Assert { cond: Operand::Copy(_), .. });
@@ -2119,7 +2313,7 @@ impl<'a, 't> Sel<'a, 't> {
                         if self.fused_assert(i, p, rv, cp, *expected, msg, blk.term.span, copy)? {
                             return self.goto(*target);
                         }
-                        self.stmt(last)?;
+                        self.assign(p, rv)?;
                         return self.term(&blk.term);
                     }
                     TermKind::SwitchInt { discr, targets, otherwise } => {
@@ -2147,8 +2341,11 @@ impl<'a, 't> Sel<'a, 't> {
                 }
             }
         }
-        for s in &blk.stmts {
-            self.stmt(s)?;
+        for (k, s) in stmts.iter().enumerate() {
+            match (&s.kind, &fdest) {
+                (StmtKind::Assign(_, rv), Some(z)) if k + 1 == stmts.len() => self.assign(z, rv)?,
+                _ => self.stmt(s)?,
+            }
         }
         self.term(&blk.term)
     }
@@ -2352,7 +2549,7 @@ impl<'a, 't> Sel<'a, 't> {
             };
             self.push(I::Test { op: Test::Cmp, rn: ix, b: b2 });
             self.push(I::Bc(Cond::Hs, other));
-            self.push(I::Table { rn: ix, ls: tab });
+            self.push(I::Table { rn: ix, ls: tab.into_boxed_slice() });
             return Ok(());
         }
         for (i, &v) in vals.iter().enumerate() {
@@ -2487,7 +2684,7 @@ impl<'a, 't> Sel<'a, 't> {
                 Pl::Regs(ls) => {
                     self.unpack(&words, &ls);
                     if ext {
-                        if let [lf] = ls.as_slice() {
+                        if let [lf] = &ls[..] {
                             if lf.l.size < 4 {
                                 self.norm(lf.w[0], rt);
                             }
