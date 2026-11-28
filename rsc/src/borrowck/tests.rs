@@ -2278,6 +2278,101 @@ fn ok<'a>(&'a i32, &i32) -> &'a i32 {
     );
 }
 
+// ---- "borrow later used here": the use that keeps a loan live ----
+
+/// Each body's notes, as "label@line".
+fn notes(src: &str) -> Vec<String> {
+    let c = parse(src);
+    let mut out = Vec::new();
+    for b in &c.bodies {
+        for d in &check(&c.tcx, b, &Config::default()).diags {
+            if d.level == Level::Note {
+                out.push(format!("{}@{}", d.msg, d.span.lo));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn later_use_labels() {
+    // let r = &v; v = 2; let x = 0; use(r)       (E0506, the use after
+    // an unrelated statement); in a loop, a write on one branch and the
+    // use where the branches join; E0597: the use after the borrowed
+    // local dies.
+    let src = "
+fn keep(&i32);
+fn a() -> () {
+    user mut _1: i32;
+    user _2: &i32;
+    user _3: i32;
+    temp _4: ();
+    bb0: {
+        _1 = const 1;
+        _2 = &_1;
+        _1 = const 2;
+        _3 = const 0;
+        _4 = keep(copy _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn d(bool) -> () {
+    user mut _2: i32;
+    user mut _3: &i32;
+    temp _4: ();
+    bb0: {
+        _2 = const 1;
+        _3 = &_2;
+        goto -> bb1;
+    }
+    bb1: {
+        switchInt(copy _1) -> [0: bb3, otherwise: bb2];
+    }
+    bb2: {
+        _2 = const 3;
+        goto -> bb3;
+    }
+    bb3: {
+        _4 = keep(copy _3) -> bb4;
+    }
+    bb4: {
+        _3 = &_2;
+        goto -> bb1;
+    }
+}
+fn c() -> () {
+    user _1: &i32;
+    user _2: i32;
+    temp _3: ();
+    bb0: {
+        StorageLive(_2);
+        _2 = const 5;
+        _1 = &_2;
+        StorageDead(_2);
+        _3 = keep(copy _1) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}";
+    assert_eq!(errors(src, true).0, ["E0506@11", "E0506@33", "E0597@51"]);
+    assert_eq!(
+        notes(src),
+        [
+            "borrow occurs here@10",
+            "borrow later used here@13",
+            "borrow occurs here@26",
+            "borrow later used here@37",
+            "dropped here while still borrowed@52",
+            "borrow later used here@53",
+        ]
+    );
+}
+
 // ---- a loan back at its own borrow, around a loop ----
 //
 // With no StorageLive before it, a borrow can be the first point of its

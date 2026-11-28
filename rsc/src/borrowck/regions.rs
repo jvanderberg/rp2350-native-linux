@@ -695,6 +695,80 @@ pub fn solve(cx: &Cx, c: &Constraints, cfg: &Config, rep: &mut Report) -> Option
     Some(Values { m, points, univ: uv, issue, acts, escapes })
 }
 
+/// For an error on loan `i` at point `from`: the first point, forward
+/// from it within the loan's scope, that uses a local holding the loan
+/// (rustc's "borrow later used here": why the loan is still live). Run
+/// only on an error, so it rebuilds what `solve` freed: the regions the
+/// loan's reaches, their locals, and those locals' uses.
+pub fn later_use(cx: &Cx, c: &Constraints, exits: &[(u32, u32)], i: usize, from: usize) -> Option<usize> {
+    let nr = cx.nregions as usize;
+    let points = cx.cfg.points();
+    // The regions holding the loan: reached from its region, but not
+    // through a universal one (which holds every point, so whatever it
+    // flows into, `self` say, doesn't hold this loan).
+    let g = Graph::new(nr, &c.cons);
+    let mut held = BitSet::new(nr);
+    let mut stack = vec![c.loans[i].region];
+    held.insert(c.loans[i].region as usize);
+    while let Some(r) = stack.pop() {
+        if r < cx.univ {
+            continue;
+        }
+        let r = r as usize;
+        for &w in &g.adj[g.off[r] as usize..g.off[r + 1] as usize] {
+            if !held.contains(w as usize) {
+                held.insert(w as usize);
+                stack.push(w);
+            }
+        }
+    }
+    let mut uses = BitSet::new(points);
+    for (l, r) in cx.local_rty.iter().enumerate() {
+        let (row, Src::Vars(base)) = (c.lrow[l], r.src) else { continue };
+        let lo = base + r.off;
+        if row == NOTHING || !(lo..lo + places::nregions(cx.tcx, r.ty)).any(|k| k >= cx.univ && held.contains(k as usize)) {
+            continue;
+        }
+        for &e in c.ev.of(row as usize) {
+            if e & 1 != 0 {
+                uses.insert((e >> 1) as usize);
+            }
+        }
+    }
+    let mut out = BitSet::new(points);
+    for &(p, l) in exits {
+        if l as usize == i {
+            out.insert(p as usize);
+        }
+    }
+    // A walk of the CFG from `from`, block by block, stopping a path where
+    // the loan leaves scope.
+    let body = cx.body;
+    let mut seen = BitSet::new(body.blocks.len());
+    let mut work = vec![from];
+    while let Some(start) = work.pop() {
+        let (b, _) = cx.cfg.locate(start);
+        let end = cx.cfg.point(b, body.blocks[b].stmts.len());
+        for q in start..=end {
+            if out.contains(q) && q != from {
+                break;
+            }
+            if uses.contains(q) {
+                return Some(q);
+            }
+            if q == end {
+                dataflow::for_each_succ(&body.blocks[b].term, |s| {
+                    if !seen.contains(s) {
+                        seen.insert(s);
+                        work.insert(0, cx.cfg.point(s, 0));
+                    }
+                });
+            }
+        }
+    }
+    None
+}
+
 /// Where each loan goes out of scope, from its value: like rustc's
 /// `precompute_borrows_out_of_scope`, a walk of the CFG from the borrow
 /// that stops at the first point on each path outside the loan's region.
