@@ -12,7 +12,8 @@
 #   1. the oracle: host rustc (the pinned toolchain, rust-toolchain.toml) for
 #      armv7-unknown-linux-musleabi, a 32-bit Arm target so that usize and
 #      overflow match the board's; static, linked by rust-lld with musl's
-#      self-contained crt and libc; edition 2021, -C overflow-checks=on,
+#      self-contained crt and libc; edition 2021 (a "//@ edition: 2024"
+#      line changes it, for both compilers), -C overflow-checks=on,
 #      panic=unwind (a panic in main exits 101, as rsc's runtime does)
 #   2. the candidate: rsc-host --emit=obj makes NAME.o (until it can, the
 #      test is skipped: rsc says "not implemented"). CANDIDATE=CMD runs CMD
@@ -83,8 +84,10 @@ if [[ $mode == run-pass || $mode == all ]]; then
 	mkdir -p "$OUT/$run/oracle" "$OUT/$run/cand"
 	selected "$D" | OUT=$OUT/$run D=$D xargs -P "$JOBS" -n 1 bash -c '
 		n=$1; src=$D/$n.rs
-		rustc +$TC $ORACLE_FLAGS $LINK_FLAGS -o "$OUT/oracle/$n" "$src" 2> "$OUT/oracle/$n.cerr" || true
-		"$RSC_HOST" $RSC_FLAGS --emit=obj -o "$OUT/cand/$n.o" "$src" > /dev/null 2> "$OUT/cand/$n.cerr" || rm -f "$OUT/cand/$n.o"
+		ed=$(sed -n "s,^//@ edition: *\([0-9]*\).*,--edition \1,p" "$src")
+		of=$ORACLE_FLAGS; [[ -n $ed ]] && of=${of/--edition 2021/$ed}
+		rustc +$TC $of $LINK_FLAGS -o "$OUT/oracle/$n" "$src" 2> "$OUT/oracle/$n.cerr" || true
+		"$RSC_HOST" $RSC_FLAGS $ed --emit=obj -o "$OUT/cand/$n.o" "$src" > /dev/null 2> "$OUT/cand/$n.cerr" || rm -f "$OUT/cand/$n.o"
 	' _
 	rsrt=
 	case $RSRT in "$REPO"/*) rsrt=/native/${RSRT#"$REPO"/} ;; *) echo "run.sh: RSRT must be under $REPO" >&2; exit 2 ;; esac
