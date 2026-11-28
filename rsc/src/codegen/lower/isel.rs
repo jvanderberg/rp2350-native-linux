@@ -241,8 +241,9 @@ fn addressed(body: &Body) -> Vec<bool> {
     let mut a = vec![false; body.locals.len()];
     for b in &body.blocks {
         for s in &b.stmts {
-            if let StmtKind::Assign(_, Rvalue::Ref(_, q) | Rvalue::Subslice(_, q, ..)) = &s.kind {
-                if !q.proj.contains(&Proj::Deref) {
+            // (a fake borrow takes no address)
+            if let StmtKind::Assign(_, rv @ (Rvalue::Ref(_, q) | Rvalue::Subslice(_, q, ..))) = &s.kind {
+                if !matches!(rv, Rvalue::Ref(BorrowKind::Fake, _)) && !q.proj.contains(&Proj::Deref) {
                     a[q.local.0 as usize] = true;
                 }
             }
@@ -1314,6 +1315,8 @@ impl<'a, 't> Sel<'a, 't> {
             }
             Rvalue::UnOp(op, a) => self.unop(p, dl, *op, a),
             Rvalue::Cast(k, a, to) => self.cast(p, *k, a, *to),
+            // a borrow for borrowck only: its temp is read by FakeRead alone
+            Rvalue::Ref(BorrowKind::Fake, _) => Ok(()),
             Rvalue::Ref(_, q) => {
                 let v = self.ref_of(q, dl)?;
                 self.write(p, &v)

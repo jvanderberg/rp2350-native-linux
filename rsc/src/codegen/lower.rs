@@ -985,6 +985,8 @@ impl<'c, 't> Fx<'c, 't> {
                 let (b, o, _) = self.addr_of(p, R2)?;
                 self.op_to(op, dl, (b, o))
             }
+            // a borrow for borrowck only: its temp is read by FakeRead alone
+            Rvalue::Ref(BorrowKind::Fake, _) => Ok(()),
             Rvalue::Ref(_, q) => {
                 self.ref_of(q)?;
                 self.store_place(p, R0, R1)
