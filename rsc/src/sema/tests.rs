@@ -628,9 +628,9 @@ fn drop_glue() {
     let body_of = |f| c.bodies.iter().find(|b| b.func == f);
     // each glue's header, `fn rs.drop.N(_1: &mut T) -> ()`
     let mut glue: Vec<String> = Vec::new();
-    for &(t, f) in &tcx.drop_glue {
+    for &(t, f) in &tcx.drop_glues {
         assert_eq!(tcx.needs_drop(t), Some(true));
-        assert_eq!(tcx.drop_glue_of(t), Some(f));
+        assert_eq!(tcx.drop_glue(t), Some(f));
         let b = body_of(f).unwrap_or_else(|| panic!("no glue body"));
         let text = crate::ir::print::print_body(tcx, &c.sy, b);
         let head = text.lines().next().unwrap();
@@ -638,7 +638,7 @@ fn drop_glue() {
         let e = head.rfind(") -> ").unwrap();
         glue.push(String::from(&head[a..e]));
     }
-    assert!(tcx.drop_glue.windows(2).all(|w| w[0].0 < w[1].0));
+    assert!(tcx.drop_glues.windows(2).all(|w| w[0].0 < w[1].0));
     glue.sort();
     // every concrete type that needs a drop, parts included
     assert_eq!(glue, ["D", "E", "Option<D>", "P", "W<u8>", "[Option<D>; 2]"]);
