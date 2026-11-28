@@ -732,7 +732,11 @@ fn build(sys: &mut dyn Sys, opts: &Options, r: Result<(Vec<u8>, crate::codegen::
         }
         t.s(", ");
         t.s("text ").u(stats.text as u64).s(" bytes, object ").u(obj.len() as u64).s(" bytes; peak memory ");
-        t.u(sys.peak_kib() as u64).s(" KiB\n");
+        t.u(sys.peak_kib() as u64).s(" KiB");
+        if let Some((_, hp)) = sys.heap_stats() {
+            t.s(" (heap peak ").u(hp as u64 / 1024).s(" KiB)");
+        }
+        t.s("\n");
         sys.stderr(t.as_str());
     }
     let obj_only = opts.emit & (EMIT_OBJ | EMIT_LINK) == EMIT_OBJ;
