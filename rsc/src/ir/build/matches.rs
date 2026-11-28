@@ -64,7 +64,7 @@ struct Cx {
 impl<'a> B<'a> {
     pub fn match_expr(&mut self, dest: Place, e: ExprId, scrut: ExprId, arms: crate::syntax::ast::List<crate::syntax::ast::Arm>) {
         let span = self.sp(e);
-        let arms: Vec<crate::syntax::ast::Arm> = self.ast.list(arms).to_vec();
+        let arms: &'a [crate::syntax::ast::Arm] = { let a: &'a Ast = self.ast; a.list(arms) };
         let sty = self.ety(scrut);
         let place = if crate::sema::typeck::is_place(self.ast, scrut) {
             self.place_adj(scrut)
@@ -88,8 +88,8 @@ impl<'a> B<'a> {
             self.cur = cx.arm_bbs[i];
             self.push_scope();
             if let Some(ls) = &cx.arm_locals[i] {
-                if let Some(s) = self.scopes_last() {
-                    s.extend_from_slice(ls);
+                for &l in ls.iter() {
+                    self.in_scope(l);
                 }
             }
             self.expr_into(dest.clone(), a.body);
@@ -97,10 +97,6 @@ impl<'a> B<'a> {
             self.goto(join, span);
         }
         self.cur = join;
-    }
-
-    fn scopes_last(&mut self) -> Option<&mut Vec<Local>> {
-        self.scopes_mut().last_mut()
     }
 
     /// A destructuring `let` (and `for`'s pattern): must not fail.
@@ -112,8 +108,8 @@ impl<'a> B<'a> {
         self.compile(rows, &mut cx);
         self.cur = ok;
         if let Some(ls) = cx.arm_locals[0].take() {
-            if let Some(s) = self.scopes_last() {
-                s.extend_from_slice(&ls);
+            for &l in ls.iter() {
+                self.in_scope(l);
             }
         }
     }
@@ -127,8 +123,8 @@ impl<'a> B<'a> {
         self.compile(rows, &mut cx);
         self.cur = ok;
         if let Some(ls) = cx.arm_locals[0].take() {
-            if let Some(s) = self.scopes_last() {
-                s.extend_from_slice(&ls);
+            for &l in ls.iter() {
+                self.in_scope(l);
             }
         }
     }
@@ -159,7 +155,7 @@ impl<'a> B<'a> {
                     match *self.s.tcx.kind(ty) {
                         // an array's shape is known: element tests
                         TyKind::Array(_, n) => {
-                            let pats: Vec<PatId> = self.ast.list(pats).to_vec();
+                            let pats: &'a [PatId] = { let a: &'a Ast = self.ast; a.list(pats) };
                             self.elem_tests(&pats, &place, Some(n as u32), n as u32, &mut repl, &mut r.subs);
                         }
                         _ => repl.push(Test { place, pat, norm: true }),
@@ -175,7 +171,7 @@ impl<'a> B<'a> {
                     _ => repl.push(Test { place, pat, norm: true }),
                 },
                 PatKind::Tuple(pats) => {
-                    let pats: Vec<PatId> = self.ast.list(pats).to_vec();
+                    let pats: &'a [PatId] = { let a: &'a Ast = self.ast; a.list(pats) };
                     let n = match self.s.tcx.kind(self.t.pat_ty[pat.index()]) {
                         TyKind::Tuple(ts) => ts.len(),
                         _ => pats.len(),
@@ -189,7 +185,7 @@ impl<'a> B<'a> {
                 }
                 PatKind::Ref(_, x) => repl.push(Test { place: proj(&place, Proj::Deref), pat: x, norm: false }),
                 PatKind::Or(alts) => {
-                    let alts: Vec<PatId> = self.ast.list(alts).to_vec();
+                    let alts: &'a [PatId] = { let a: &'a Ast = self.ast; a.list(alts) };
                     for &alt in alts.iter() {
                         let mut r2 = r.clone();
                         r2.tests[i] = Test { place: place.clone(), pat: alt, norm: false };
@@ -238,11 +234,11 @@ impl<'a> B<'a> {
         let n = self.s.tcx.adt(a).variants[v as usize].fields.len();
         match self.ast[pat].kind {
             PatKind::TupleStruct(_, pats) => {
-                let pats: Vec<PatId> = self.ast.list(pats).to_vec();
+                let pats: &'a [PatId] = { let a: &'a Ast = self.ast; a.list(pats) };
                 self.fields_of(&pats, n, &base, out);
             }
             PatKind::Struct(_, fps, _) => {
-                for fp in self.ast.list(fps).to_vec() {
+                for &fp in { let a: &'a Ast = self.ast; a.list(fps) }.iter() {
                     let fields = &self.s.tcx.adt(a).variants[v as usize].fields;
                     let idx = match fp.name {
                         Member::Named(nm) => fields.iter().position(|f| f.name == Some(nm)),
@@ -866,7 +862,7 @@ impl<'a> B<'a> {
         let span = cx.span;
         let p = self.s.p;
         // per row: None (no test here) or (test index, pats, fixed count, has rest)
-        let mut shapes: Vec<Option<(usize, Vec<PatId>, u32, bool)>> = Vec::new();
+        let mut shapes: Vec<Option<(usize, &'a [PatId], u32, bool)>> = Vec::new();
         let (mut max_fixed, mut max_pre, mut max_suf) = (0u32, 0u32, 0u32);
         let mut any_fixed = false;
         for r in rows.iter() {
@@ -876,7 +872,7 @@ impl<'a> B<'a> {
                         shapes.push(None);
                         continue;
                     };
-                    let ps: Vec<PatId> = self.ast.list(ps).to_vec();
+                    let ps: &'a [PatId] = { let a: &'a Ast = self.ast; a.list(ps) };
                     let rest = ps.iter().position(|&x| crate::sema::typeck::is_rest_pat(self.ast, x));
                     let n = (ps.len() - rest.is_some() as usize) as u32;
                     match rest {

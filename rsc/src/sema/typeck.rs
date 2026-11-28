@@ -210,12 +210,14 @@ impl Sema {
             self.errors += 1;
             return;
         }
+        self.probe(crate::sema::Phase::BodyParsed(f));
         let mut tables = Tables::default();
         let errors0 = self.errors;
         {
             let mut ck = Ck::new(self, ast, &mut tables, f);
             ck.check_body(f, e);
         }
+        self.probe(crate::sema::Phase::BodyChecked(f));
         if self.errors != errors0 {
             return;
         }
