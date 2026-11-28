@@ -1,0 +1,610 @@
+//! Move paths, initialization, and the move and initialization errors
+//! (plan 5.1), plus what drop elaboration (plan 5.4) needs.
+//!
+//! A move path is a local plus `Field`/`Downcast` projections. Paths exist
+//! for the places that are moved from, assigned or dropped (and their
+//! prefixes), as in rustc; a use of any place is checked against the
+//! closest path at or above it, and a deep use also against the paths
+//! below it.
+//!
+//! One forward analysis tracks four facts per path, in four sections of
+//! one domain: maybe initialized (MI), maybe moved (MM), maybe never
+//! initialized since its storage began (MN), and ever initialized (EI).
+//! MM ∪ MN is "maybe uninitialized"; MM tells E0382 from E0381; EI finds
+//! E0384, which also fires after a move.
+
+use alloc::vec::Vec;
+
+use super::bitset::BitSet;
+use super::dataflow::{self, Analysis, Sink};
+use super::places::{self, Rty};
+use super::{Config, Cx, Report};
+use crate::syntax::ast::Sp;
+use crate::ir::{Bb, Body, Local, LocalKind, Operand, Place, Proj, Rvalue, StmtKind, TermKind};
+
+pub const NO_PATH: u32 = u32::MAX;
+
+#[derive(Clone, Debug)]
+pub struct MovePath {
+    pub local: Local,
+    pub parent: u32,
+    /// The projection from the parent (`Field` or `Downcast`); unused for
+    /// a root.
+    pub elem: Proj,
+    pub first_child: u32,
+    pub next_sibling: u32,
+}
+
+pub struct MovePaths {
+    pub paths: Vec<MovePath>,
+    /// Each local's root path, NO_PATH for an untracked local.
+    pub root: Vec<u32>,
+}
+
+fn pathable(p: Proj) -> bool {
+    matches!(p, Proj::Field(_) | Proj::Downcast(_))
+}
+
+impl MovePaths {
+    /// Paths for user variables, arguments, the return place, and the
+    /// temporaries that are dropped (drop elaboration needs them). Other
+    /// temporaries are initialized and used once by construction; leaving
+    /// them out keeps the sets small (plan 4.3) and can only miss errors.
+    pub fn build(body: &Body) -> MovePaths {
+        let mut mp = MovePaths { paths: Vec::new(), root: alloc::vec![NO_PATH; body.locals.len()] };
+        let mut dropped = BitSet::new(body.locals.len());
+        for b in &body.blocks {
+            if let TermKind::Drop { place, .. } = &b.term.kind {
+                dropped.insert(place.local.0 as usize);
+            }
+        }
+        for (i, d) in body.locals.iter().enumerate() {
+            if d.kind != LocalKind::Temp || dropped.contains(i) {
+                mp.root[i] = mp.paths.len() as u32;
+                mp.paths.push(MovePath {
+                    local: Local(i as u32),
+                    parent: NO_PATH,
+                    elem: Proj::Deref,
+                    first_child: NO_PATH,
+                    next_sibling: NO_PATH,
+                });
+            }
+        }
+        for b in &body.blocks {
+            for s in &b.stmts {
+                if let StmtKind::Assign(p, rv) = &s.kind {
+                    mp.add(p);
+                    rv_operands(rv, |o| {
+                        if let Operand::Move(p) = o {
+                            mp.add(p)
+                        }
+                    });
+                }
+            }
+            match &b.term.kind {
+                TermKind::Call { args, dest, .. } => {
+                    mp.add(dest);
+                    for o in args {
+                        if let Operand::Move(p) = o {
+                            mp.add(p)
+                        }
+                    }
+                }
+                TermKind::Drop { place, .. } => mp.add(place),
+                _ => {}
+            }
+        }
+        mp
+    }
+
+    fn add(&mut self, p: &Place) {
+        let mut cur = self.root[p.local.0 as usize];
+        if cur == NO_PATH {
+            return;
+        }
+        for &e in &p.proj {
+            if !pathable(e) {
+                return;
+            }
+            cur = match self.child(cur, e) {
+                Some(c) => c,
+                None => {
+                    let id = self.paths.len() as u32;
+                    let first = self.paths[cur as usize].first_child;
+                    self.paths.push(MovePath {
+                        local: p.local,
+                        parent: cur,
+                        elem: e,
+                        first_child: NO_PATH,
+                        next_sibling: first,
+                    });
+                    self.paths[cur as usize].first_child = id;
+                    id
+                }
+            };
+        }
+    }
+
+    fn child(&self, mp: u32, e: Proj) -> Option<u32> {
+        let mut c = self.paths[mp as usize].first_child;
+        while c != NO_PATH {
+            if self.paths[c as usize].elem == e {
+                return Some(c);
+            }
+            c = self.paths[c as usize].next_sibling;
+        }
+        None
+    }
+
+    pub fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    /// The closest path at or above `p` (stopping at a `Deref` or `Index`),
+    /// and whether it is `p` itself; None for an untracked local.
+    pub fn closest(&self, p: &Place) -> Option<(u32, bool)> {
+        let mut cur = self.root[p.local.0 as usize];
+        if cur == NO_PATH {
+            return None;
+        }
+        for &e in &p.proj {
+            if !pathable(e) {
+                return Some((cur, false));
+            }
+            match self.child(cur, e) {
+                Some(c) => cur = c,
+                None => return Some((cur, false)),
+            }
+        }
+        Some((cur, true))
+    }
+    pub fn exact(&self, p: &Place) -> Option<u32> {
+        match self.closest(p) {
+            Some((mp, true)) => Some(mp),
+            _ => None,
+        }
+    }
+
+    /// `mp` and every path below it.
+    pub fn each_desc(&self, mp: u32, mut f: impl FnMut(u32)) {
+        f(mp);
+        let mut c = self.paths[mp as usize].first_child;
+        while c != NO_PATH {
+            f(c);
+            let n = &self.paths[c as usize];
+            if n.first_child != NO_PATH {
+                c = n.first_child;
+                continue;
+            }
+            // Next sibling, or climb until there is one (but not above mp).
+            let mut x = c;
+            loop {
+                let n = &self.paths[x as usize];
+                if n.next_sibling != NO_PATH {
+                    c = n.next_sibling;
+                    break;
+                }
+                x = n.parent;
+                if x == mp {
+                    c = NO_PATH;
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn any_desc(&self, mp: u32, mut f: impl FnMut(u32) -> bool) -> bool {
+        let mut any = false;
+        self.each_desc(mp, |d| any = any || f(d));
+        any
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.paths.capacity() * core::mem::size_of::<MovePath>() + self.root.len() * 4
+    }
+}
+
+pub fn rv_operands<'a>(rv: &'a Rvalue, mut f: impl FnMut(&'a Operand)) {
+    match rv {
+        Rvalue::Use(o) | Rvalue::Repeat(o, _) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) => f(o),
+        Rvalue::BinOp(_, a, b) | Rvalue::CheckedBinOp(_, a, b) | Rvalue::Subslice(_, _, a, b) => {
+            f(a);
+            f(b)
+        }
+        Rvalue::Aggregate(_, os) => os.iter().for_each(f),
+        Rvalue::Ref(..) | Rvalue::Discriminant(_) | Rvalue::Len(_) => {}
+    }
+}
+
+/// Whether `Move(p)` really moves: a move of a `Copy` value (or of a value
+/// whose type borrowck can't find) is treated as a copy, the permissive
+/// reading.
+pub fn moves(cx: &Cx, p: &Place) -> bool {
+    match cx.place_ty(p) {
+        Some(pt) => !cx.tcx.is_copy(pt.r.ty),
+        None => false,
+    }
+}
+
+pub struct InitAnalysis<'a, 'c> {
+    pub cx: &'a Cx<'c>,
+    pub mp: &'a MovePaths,
+    /// The number of move paths.
+    pub n: usize,
+}
+
+impl InitAnalysis<'_, '_> {
+    fn init<S: Sink>(&self, place: &Place, s: &mut S) {
+        let Some(mp) = self.mp.exact(place) else {
+            return;
+        };
+        let n = self.n;
+        self.mp.each_desc(mp, |d| {
+            let d = d as usize;
+            s.gen(d);
+            s.kill(n + d);
+            s.kill(2 * n + d);
+            s.gen(3 * n + d);
+        });
+    }
+    fn moved<S: Sink>(&self, place: &Place, s: &mut S) {
+        let Some(mp) = self.mp.exact(place) else {
+            return;
+        };
+        let n = self.n;
+        self.mp.each_desc(mp, |d| {
+            let d = d as usize;
+            s.kill(d);
+            s.gen(n + d);
+        });
+    }
+    fn storage<S: Sink>(&self, l: Local, s: &mut S) {
+        let n = self.n;
+        let r = self.mp.root[l.0 as usize];
+        if r == NO_PATH {
+            return;
+        }
+        self.mp.each_desc(r, |d| {
+            let d = d as usize;
+            s.kill(d);
+            s.kill(n + d);
+            s.gen(2 * n + d);
+            s.kill(3 * n + d);
+        });
+    }
+    fn operand<S: Sink>(&self, o: &Operand, s: &mut S) {
+        if let Operand::Move(p) = o {
+            if moves(self.cx, p) {
+                self.moved(p, s);
+            }
+        }
+    }
+}
+
+impl Analysis for InitAnalysis<'_, '_> {
+    const BACKWARD: bool = false;
+    fn domain(&self) -> usize {
+        4 * self.n
+    }
+    fn boundary(&self, s: &mut BitSet) {
+        let n = self.n;
+        for (i, d) in self.cx.body.locals.iter().enumerate() {
+            let arg = d.kind == LocalKind::Arg;
+            let r = self.mp.root[i];
+            if r == NO_PATH {
+                continue;
+            }
+            self.mp.each_desc(r, |p| {
+                let p = p as usize;
+                if arg {
+                    s.insert(p);
+                    s.insert(3 * n + p);
+                } else {
+                    s.insert(2 * n + p);
+                }
+            });
+        }
+    }
+    fn effect<S: Sink>(&self, body: &Body, bb: usize, idx: usize, s: &mut S) {
+        let b = &body.blocks[bb];
+        if idx < b.stmts.len() {
+            match &b.stmts[idx].kind {
+                StmtKind::Assign(p, rv) => {
+                    rv_operands(rv, |o| self.operand(o, s));
+                    self.init(p, s);
+                }
+                StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => self.storage(*l, s),
+                _ => {}
+            }
+            return;
+        }
+        match &b.term.kind {
+            TermKind::Call { func, args, dest, .. } => {
+                if let crate::ir::Callee::Ptr(o) = func {
+                    self.operand(o, s);
+                }
+                for o in args {
+                    self.operand(o, s);
+                }
+                self.init(dest, s);
+            }
+            TermKind::Drop { place, .. } => self.moved(place, s),
+            TermKind::SwitchInt { discr, .. } => self.operand(discr, s),
+            TermKind::Assert { cond, .. } => self.operand(cond, s),
+            _ => {}
+        }
+    }
+}
+
+/// How drop elaboration treats a `Drop` terminator (plan 5.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropStyle {
+    /// Definitely uninitialized: remove the drop.
+    Dead,
+    /// Definitely initialized: drop unconditionally.
+    Static,
+    /// Maybe initialized: guard it with the drop flag of the path.
+    Conditional,
+    /// The value is there but some fields may have been moved out: drop the
+    /// remaining fields one by one (each by the same rules).
+    Open,
+}
+
+#[derive(Clone, Debug)]
+pub struct DropSite {
+    pub bb: Bb,
+    /// The move path of the dropped place (NO_PATH for a place behind a
+    /// reference, which is never dropped through).
+    pub path: u32,
+    pub style: DropStyle,
+}
+
+/// What drop elaboration needs from the initialization analysis.
+pub struct DropElab {
+    pub paths: MovePaths,
+    pub drops: Vec<DropSite>,
+    /// The paths that need a drop flag: maybe initialized and maybe
+    /// uninitialized at some drop.
+    pub flagged: BitSet,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// The place and everything in it (operands, borrows).
+    Deep,
+    /// Only the place's own path (Len, discriminant, assignment prefixes).
+    Shallow,
+}
+
+struct Checker<'a, 'c> {
+    cx: &'a Cx<'c>,
+    rep: &'a mut Report,
+    mp: &'a MovePaths,
+    n: usize,
+}
+
+impl Checker<'_, '_> {
+    /// E0382 or E0381 if `mp` is maybe uninitialized in `s`.
+    fn path_uninit(&mut self, s: &BitSet, mp: u32, sp: Sp) -> bool {
+        let m = mp as usize;
+        if s.contains(self.n + m) {
+            self.rep.err(sp, "E0382", "use of moved value");
+            true
+        } else if s.contains(2 * self.n + m) {
+            self.rep.err(sp, "E0381", "used binding isn't initialized");
+            true
+        } else {
+            false
+        }
+    }
+
+    fn check_use(&mut self, s: &BitSet, p: &Place, u: Use, sp: Sp) {
+        self.index_locals(s, p, sp);
+        let Some((mp, exact)) = self.mp.closest(p) else {
+            return;
+        };
+        if self.path_uninit(s, mp, sp) {
+            return;
+        }
+        if u == Use::Deep && exact {
+            let n = self.n;
+            let mut moved = false;
+            let mut uninit = false;
+            self.mp.each_desc(mp, |d| {
+                moved |= s.contains(n + d as usize);
+                uninit |= s.contains(2 * n + d as usize);
+            });
+            if moved {
+                self.rep.err(sp, "E0382", "use of partly moved value");
+            } else if uninit {
+                self.rep.err(sp, "E0381", "used binding is partly uninitialized");
+            }
+        }
+    }
+
+    fn index_locals(&mut self, s: &BitSet, p: &Place, sp: Sp) {
+        for e in &p.proj {
+            if let Proj::Index(i) = e {
+                let r = self.mp.root[i.0 as usize];
+                if r != NO_PATH {
+                    self.path_uninit(s, r, sp);
+                }
+            }
+        }
+    }
+
+    fn operand(&mut self, s: &BitSet, o: &Operand, sp: Sp) {
+        match o {
+            Operand::Copy(p) => self.check_use(s, p, Use::Deep, sp),
+            Operand::Move(p) => {
+                self.check_use(s, p, Use::Deep, sp);
+                if moves(self.cx, p) {
+                    self.move_out(p, sp);
+                }
+            }
+            Operand::Const(_) => {}
+        }
+    }
+
+    /// E0507/E0508: moves out of a borrow or an array element. (E0509,
+    /// out of a type with `Drop`, needs `AdtDef::has_drop`.)
+    fn move_out(&mut self, p: &Place, sp: Sp) {
+        let mut deref = false;
+        let mut index = false;
+        for e in &p.proj {
+            match e {
+                Proj::Deref => deref = true,
+                Proj::Index(_) if !deref => index = true,
+                _ => {}
+            }
+        }
+        if deref {
+            self.rep.err(sp, "E0507", "cannot move out of a borrow");
+        } else if index {
+            self.rep.err(sp, "E0508", "cannot move out of an array element");
+        }
+    }
+
+    /// An assignment to `p`: its prefixes must be initialized, and a whole
+    /// immutable user local may be assigned once (E0384).
+    fn assign(&mut self, s: &BitSet, p: &Place, sp: Sp) {
+        self.index_locals(s, p, sp);
+        let body = self.cx.body;
+        if p.proj.is_empty() {
+            let d = body.local(p.local);
+            let r = self.mp.root[p.local.0 as usize];
+            if d.kind == LocalKind::User && !d.mutable && r != NO_PATH && s.contains(3 * self.n + r as usize) {
+                self.rep.err(sp, "E0384", "cannot assign twice to immutable variable");
+            }
+            return;
+        }
+        // Prefixes, longest first (rustc's check_if_assigned_path_is_moved).
+        for i in (0..p.proj.len()).rev() {
+            let base = Place { local: p.local, proj: p.proj[..i].to_vec() };
+            match p.proj[i] {
+                Proj::Index(_) => {
+                    self.check_use(s, &base, Use::Deep, sp);
+                    break;
+                }
+                Proj::Deref => {
+                    self.check_use(s, &base, Use::Shallow, sp);
+                    break;
+                }
+                _ => {
+                    if let Some(mp) = self.mp.exact(&base) {
+                        if self.path_uninit(s, mp, sp) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let r = self.cx.local_rty[p.local.0 as usize];
+        if !places::is_mutable(self.cx.tcx, body, r, p) {
+            self.rep.err(sp, "E0594", "cannot assign to an immutable place");
+        }
+    }
+
+    fn borrow_mut(&mut self, p: &Place, sp: Sp) {
+        let r: Rty = self.cx.local_rty[p.local.0 as usize];
+        if !places::is_mutable(self.cx.tcx, self.cx.body, r, p) {
+            self.rep.err(sp, "E0596", "cannot borrow as mutable");
+        }
+    }
+
+    fn point(&mut self, s: &BitSet, bb: usize, idx: usize, out: &mut DropElab) {
+        let body = self.cx.body;
+        let b = &body.blocks[bb];
+        if idx < b.stmts.len() {
+            let st = &b.stmts[idx];
+            let sp = self.cx.span(bb, idx);
+            match &st.kind {
+                StmtKind::Assign(p, rv) => {
+                    match rv {
+                        Rvalue::Ref(k, q) | Rvalue::Subslice(k, q, _, _) => {
+                            self.check_use(s, q, Use::Deep, sp);
+                            if *k != crate::ir::BorrowKind::Shared {
+                                self.borrow_mut(q, sp);
+                            }
+                        }
+                        Rvalue::Len(q) | Rvalue::Discriminant(q) => self.check_use(s, q, Use::Shallow, sp),
+                        _ => {}
+                    }
+                    rv_operands(rv, |o| self.operand(s, o, sp));
+                    self.assign(s, p, sp);
+                }
+                StmtKind::FakeRead(p) => self.check_use(s, p, Use::Deep, sp),
+                StmtKind::SetDiscriminant(p, _) => self.check_use(s, p, Use::Shallow, sp),
+                _ => {}
+            }
+            return;
+        }
+        let sp = self.cx.span(bb, idx);
+        match &b.term.kind {
+            TermKind::Call { func, args, dest, .. } => {
+                if let crate::ir::Callee::Ptr(o) = func {
+                    self.operand(s, o, sp);
+                }
+                for o in args {
+                    self.operand(s, o, sp);
+                }
+                self.assign(s, dest, sp);
+            }
+            TermKind::SwitchInt { discr, .. } => self.operand(s, discr, sp),
+            TermKind::Assert { cond, .. } => self.operand(s, cond, sp),
+            TermKind::Drop { place, .. } => {
+                let (path, style) = if let Some(mp) = self.mp.exact(place) {
+                    let n = self.n;
+                    let mi_any = self.mp.any_desc(mp, |d| s.contains(d as usize));
+                    let mu = |d: u32| s.contains(n + d as usize) || s.contains(2 * n + d as usize);
+                    let mu_any = self.mp.any_desc(mp, mu);
+                    let style = if !mi_any {
+                        DropStyle::Dead
+                    } else if !mu_any {
+                        DropStyle::Static
+                    } else if !mu(mp) && s.contains(mp as usize) {
+                        DropStyle::Open
+                    } else {
+                        DropStyle::Conditional
+                    };
+                    if style != DropStyle::Dead {
+                        self.mp.each_desc(mp, |d| {
+                            if s.contains(d as usize) && mu(d) {
+                                out.flagged.insert(d as usize);
+                            }
+                        });
+                    }
+                    (mp, style)
+                } else {
+                    (NO_PATH, DropStyle::Static)
+                };
+                out.drops.push(DropSite { bb: Bb(bb as u32), path, style });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Run the initialization analysis and report its errors.
+pub fn check(cx: &Cx, rep: &mut Report, cfg: &Config) -> DropElab {
+    let mp = MovePaths::build(cx.body);
+    let n = mp.len();
+    let mut out = DropElab { paths: MovePaths { paths: Vec::new(), root: Vec::new() }, drops: Vec::new(), flagged: BitSet::new(n) };
+    rep.stats.move_paths = n as u32;
+    let flow = dataflow::flow_bytes(cx.body.blocks.len(), 4 * n);
+    if flow > cfg.max_flow_bytes {
+        rep.warn(cx.body.span, "function too large for move checking; accepted unchecked");
+        out.paths = mp;
+        return out;
+    }
+    let a = InitAnalysis { cx, mp: &mp, n };
+    let res = dataflow::iterate(&a, cx.body, &cx.cfg);
+    rep.stats.note_bytes(flow + mp.bytes());
+    let mut state = BitSet::new(4 * n);
+    let mut ck = Checker { cx, rep, mp: &mp, n };
+    for bb in 0..cx.body.blocks.len() {
+        dataflow::visit_forward(&a, cx.body, &res, bb, &mut state, |idx, s| ck.point(s, bb, idx, &mut out));
+    }
+    out.paths = mp;
+    out
+}

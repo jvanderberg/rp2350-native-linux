@@ -1,0 +1,303 @@
+//! Place types with their regions, and place overlap (plan 5.2 items 1, 6).
+//!
+//! IR types carry no regions. Borrowck numbers the references in a type in
+//! depth-first pre-order: a `&` comes before the references in its pointee;
+//! fn pointer and fn item types have none (theirs are higher-ranked). A
+//! type `t` with region slots `0..nregions(t)` is placed somewhere by a
+//! `Src`: a contiguous range of region variables (a renumbered local), all
+//! `'static` (a struct field type, which has no lifetime parameters before
+//! M6), or a list of region ids in the slot pool (an instantiated or
+//! universal signature).
+
+use crate::ir::{Body, Local, Place, Proj};
+use crate::ty::{Mutbl, Tcx, TyId, TyKind};
+
+/// Region 0 is `'static`.
+pub const STATIC: u32 = 0;
+/// A slot whose region borrowck doesn't know (constraints on it are dropped,
+/// which only makes the check more permissive).
+pub const NONE: u32 = u32::MAX;
+
+pub fn nregions(tcx: &Tcx, t: TyId) -> u32 {
+    match tcx.kind(t) {
+        TyKind::Ref(_, x) => 1 + nregions(tcx, *x),
+        TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => nregions(tcx, *x),
+        TyKind::Tuple(ts) | TyKind::Adt(_, ts) => ts.iter().map(|&x| nregions(tcx, x)).sum(),
+        _ => 0,
+    }
+}
+
+pub fn has_param(tcx: &Tcx, t: TyId) -> bool {
+    match tcx.kind(t) {
+        TyKind::Param(_) => true,
+        TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => has_param(tcx, *x),
+        TyKind::Tuple(ts) | TyKind::Adt(_, ts) => ts.iter().any(|&x| has_param(tcx, x)),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Src {
+    /// Slot `i` is region `base + i`.
+    Vars(u32),
+    Static,
+    /// Slot `i` is `pool[start + i]`.
+    Pool(u32),
+}
+
+/// A type whose region slots start at slot `off` of `src`.
+#[derive(Clone, Copy, Debug)]
+pub struct Rty {
+    pub ty: TyId,
+    pub src: Src,
+    pub off: u32,
+}
+
+impl Rty {
+    pub fn region(&self, pool: &[u32], i: u32) -> u32 {
+        match self.src {
+            Src::Vars(b) => b + self.off + i,
+            Src::Static => STATIC,
+            Src::Pool(s) => pool[(s + self.off + i) as usize],
+        }
+    }
+    fn at(&self, ty: TyId, off: u32) -> Rty {
+        Rty { ty, src: self.src, off }
+    }
+}
+
+/// A place's type, and the variant a `Downcast` selected.
+#[derive(Clone, Copy, Debug)]
+pub struct PlaceTy {
+    pub r: Rty,
+    pub variant: Option<u32>,
+}
+
+/// One projection step. None when borrowck can't tell the type (a field
+/// type with generic parameters other than a bare `T`): callers are then
+/// permissive.
+pub fn project(tcx: &Tcx, pt: PlaceTy, p: Proj) -> Option<PlaceTy> {
+    let r = pt.r;
+    match (p, tcx.kind(r.ty)) {
+        (Proj::Deref, TyKind::Ref(_, x)) => Some(PlaceTy { r: r.at(*x, r.off + 1), variant: None }),
+        (Proj::Deref, TyKind::RawPtr(_, x)) => Some(PlaceTy { r: r.at(*x, r.off), variant: None }),
+        (Proj::Index(_), TyKind::Array(x, _) | TyKind::Slice(x)) => {
+            Some(PlaceTy { r: r.at(*x, r.off), variant: None })
+        }
+        (Proj::Downcast(v), TyKind::Adt(..)) => Some(PlaceTy { r, variant: Some(v) }),
+        (Proj::Field(n), TyKind::Tuple(ts)) => {
+            let ts = ts.as_slice();
+            let n = n as usize;
+            if n >= ts.len() {
+                return None;
+            }
+            let off = r.off + ts[..n].iter().map(|&x| nregions(tcx, x)).sum::<u32>();
+            Some(PlaceTy { r: r.at(ts[n], off), variant: None })
+        }
+        (Proj::Field(n), TyKind::Adt(a, args)) => {
+            let v = pt.variant.unwrap_or(0) as usize;
+            let fty = tcx.adt(*a).variants.get(v)?.fields.get(n as usize)?.ty;
+            if let TyKind::Param(k) = tcx.kind(fty) {
+                let k = *k as usize;
+                let arg = *args.get(k)?;
+                let off = r.off + args[..k].iter().map(|&x| nregions(tcx, x)).sum::<u32>();
+                Some(PlaceTy { r: r.at(arg, off), variant: None })
+            } else if has_param(tcx, fty) {
+                None
+            } else {
+                Some(PlaceTy { r: Rty { ty: fty, src: Src::Static, off: 0 }, variant: None })
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn place_ty(tcx: &Tcx, base: Rty, proj: &[Proj]) -> Option<PlaceTy> {
+    let mut pt = PlaceTy { r: base, variant: None };
+    for &p in proj {
+        pt = project(tcx, pt, p)?;
+    }
+    Some(pt)
+}
+
+/// The kind of reference (or pointer) dereferenced by each `Deref` in
+/// `proj`, from the innermost out, stopping early on an unknown type.
+pub fn deref_kinds(tcx: &Tcx, base: Rty, proj: &[Proj], mut f: impl FnMut(usize, &TyKind, &PlaceTy) -> bool) {
+    let mut pt = PlaceTy { r: base, variant: None };
+    for (i, &p) in proj.iter().enumerate() {
+        if p == Proj::Deref && !f(i, tcx.kind(pt.r.ty), &pt) {
+            return;
+        }
+        match project(tcx, pt, p) {
+            Some(n) => pt = n,
+            None => return,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Variance {
+    Co,
+    Inv,
+}
+
+/// Relate `a <: b`: for each pair of corresponding region slots push
+/// `(sup, sub)` constraints (`sup: sub`, sup outlives sub). Where the two
+/// types differ structurally (casts, sema's own conventions), the walk
+/// stops, adding nothing: permissive.
+pub fn relate(tcx: &Tcx, pool: &[u32], a: Rty, b: Rty, v: Variance, out: &mut impl FnMut(u32, u32)) {
+    let (ka, kb) = (tcx.kind(a.ty), tcx.kind(b.ty));
+    match (ka, kb) {
+        (TyKind::Ref(ma, xa), TyKind::Ref(mb, xb)) => {
+            let (ra, rb) = (a.region(pool, 0), b.region(pool, 0));
+            outlives(ra, rb, out);
+            if v == Variance::Inv {
+                outlives(rb, ra, out);
+            }
+            let inner = if *ma == Mutbl::Mut || *mb == Mutbl::Mut { Variance::Inv } else { v };
+            relate(tcx, pool, a.at(*xa, a.off + 1), b.at(*xb, b.off + 1), inner, out);
+        }
+        (TyKind::RawPtr(m, xa), TyKind::RawPtr(_, xb)) => {
+            let inner = if *m == Mutbl::Mut { Variance::Inv } else { v };
+            relate(tcx, pool, a.at(*xa, a.off), b.at(*xb, b.off), inner, out);
+        }
+        (TyKind::Array(xa, _) | TyKind::Slice(xa), TyKind::Array(xb, _) | TyKind::Slice(xb)) => {
+            relate(tcx, pool, a.at(*xa, a.off), b.at(*xb, b.off), v, out);
+        }
+        (TyKind::Tuple(ta), TyKind::Tuple(tb)) | (TyKind::Adt(_, ta), TyKind::Adt(_, tb)) => {
+            if ta.len() != tb.len() || matches!((ka, kb), (TyKind::Adt(x, _), TyKind::Adt(y, _)) if x != y) {
+                return;
+            }
+            // ADTs are covariant in their arguments (plan 5.2 item 2, 5.5).
+            let (mut oa, mut ob) = (a.off, b.off);
+            for (&xa, &xb) in ta.iter().zip(tb.iter()) {
+                relate(tcx, pool, a.at(xa, oa), b.at(xb, ob), v, out);
+                oa += nregions(tcx, xa);
+                ob += nregions(tcx, xb);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[inline]
+fn outlives(sup: u32, sub: u32, out: &mut impl FnMut(u32, u32)) {
+    if sup != sub && sup != STATIC && sup != NONE && sub != NONE {
+        out(sup, sub);
+    }
+}
+
+/// Push every region slot of `t` to `f`.
+pub fn each_region(tcx: &Tcx, pool: &[u32], t: Rty, f: &mut impl FnMut(u32)) {
+    for i in 0..nregions(tcx, t.ty) {
+        let r = t.region(pool, i);
+        if r != NONE {
+            f(r);
+        }
+    }
+}
+
+/// How deep an access goes (rustc's `AccessDepth`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Depth {
+    /// Writes the place itself, not what it points to (assignment,
+    /// StorageDead).
+    Shallow,
+    /// The length of an array: disjoint from every element.
+    ShallowLen,
+    Deep,
+    Drop,
+}
+
+/// Whether an access of `access` at `depth` overlaps a loan of `borrow`
+/// (plan 5.2 item 6). Distinct fields and variants are disjoint; two
+/// indexes always overlap.
+pub fn conflicts(borrow: &Place, access: &Place, depth: Depth) -> bool {
+    if borrow.local != access.local {
+        return false;
+    }
+    let (b, a) = (&borrow.proj, &access.proj);
+    let n = b.len().min(a.len());
+    for i in 0..n {
+        match (b[i], a[i]) {
+            (Proj::Deref, Proj::Deref) | (Proj::Index(_), Proj::Index(_)) => {}
+            (Proj::Field(x), Proj::Field(y)) | (Proj::Downcast(x), Proj::Downcast(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    if b.len() > a.len() {
+        if depth == Depth::ShallowLen {
+            return false;
+        }
+        for &p in &b[a.len()..] {
+            // A shallow access, StorageDead or drop doesn't reach behind a
+            // reference (Box derefs, which it would, come with M5).
+            if p == Proj::Deref && matches!(depth, Depth::Shallow | Depth::Drop) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Assigning `assigned` overwrites what a loan of `borrow` borrowed: the
+/// loan can be forgotten (rustc's `kill_borrows_on_place`, with indexes
+/// assumed distinct).
+pub fn overwrites(borrow: &Place, assigned: &Place) -> bool {
+    if borrow.local != assigned.local {
+        return false;
+    }
+    if assigned.proj.is_empty() {
+        return true;
+    }
+    for (x, y) in borrow.proj.iter().zip(assigned.proj.iter()) {
+        match (x, y) {
+            (Proj::Deref, Proj::Deref) => {}
+            (Proj::Field(a), Proj::Field(b)) | (Proj::Downcast(a), Proj::Downcast(b)) if a == b => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether a place may be mutated (E0596/E0594). Only user locals carry a
+/// trustworthy `mutable` flag; temporaries and the return place are always
+/// mutable, and arguments are treated as mutable until sema sets the flag
+/// for `mut x: T` parameters (permissive).
+pub fn is_mutable(tcx: &Tcx, body: &Body, base: Rty, place: &Place) -> bool {
+    // Through `&` (or `*const`) a place is immutable; through `&mut` it is
+    // mutable whatever its binding is, unless a `&` further out blocks it;
+    // `*mut` makes everything inside it mutable (rustc's `is_mutable`).
+    let mut any_deref = false;
+    let mut blocked = false;
+    let mut pt = PlaceTy { r: base, variant: None };
+    for &p in &place.proj {
+        if p == Proj::Deref {
+            any_deref = true;
+            match tcx.kind(pt.r.ty) {
+                TyKind::Ref(Mutbl::Mut, _) => {}
+                TyKind::RawPtr(Mutbl::Mut, _) => blocked = false,
+                TyKind::Ref(Mutbl::Not, _) | TyKind::RawPtr(Mutbl::Not, _) => blocked = true,
+                _ => return true,
+            }
+        }
+        match project(tcx, pt, p) {
+            Some(n) => pt = n,
+            None => return true,
+        }
+    }
+    if any_deref {
+        !blocked
+    } else {
+        root_mutable(body, place.local)
+    }
+}
+
+pub fn root_mutable(body: &Body, l: Local) -> bool {
+    let d = body.local(l);
+    !(d.kind == crate::ir::LocalKind::User && !d.mutable)
+}

@@ -127,8 +127,16 @@
 //! cold block grows to `b<c>.w` by itself in a long function.
 
 pub mod elf;
+pub mod layout;
+pub mod lower;
 pub mod thumb;
 
+#[cfg(test)]
+pub(crate) mod irb;
+#[cfg(test)]
+pub(crate) use lower_tests::programs as test_programs;
+#[cfg(test)]
+mod lower_tests;
 #[cfg(test)]
 mod testutil;
 #[cfg(test)]

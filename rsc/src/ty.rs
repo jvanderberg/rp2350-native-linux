@@ -136,8 +136,26 @@ pub struct AdtDef {
     /// For a generic ADT this means "Copy when every argument is Copy", as
     /// derive's bounds have it; ask `Tcx::is_copy` for a concrete type.
     pub is_copy: bool,
+    /// The type has a user `impl Drop` (E0509; drop-liveness).
+    pub has_drop: bool,
     pub span: Sp,
     pub file: FileId,
+}
+
+/// The lifetimes of a signature (plan 5.2 items 1 and 7), filled by
+/// semantic analysis, which resolves elision: each elided input lifetime is
+/// a fresh parameter, and an elided output takes `&self`'s lifetime or the
+/// single input lifetime.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SigRegions {
+    /// Lifetime parameters, named and elided: 1..=count.
+    pub count: u32,
+    /// For each reference (`&`/`&mut`, and the pointee of a raw pointer) in
+    /// the params, then in the return type, in depth-first pre-order (none
+    /// inside fn pointer types): its lifetime, 0 for `'static`.
+    pub refs: Vec<u32>,
+    /// Declared bounds `'a: 'b` (generics and where clauses), as (a, b).
+    pub bounds: Vec<(u32, u32)>,
 }
 
 /// How a function is called and named.
@@ -159,6 +177,10 @@ pub struct FnDef {
     pub ret: TyId,
     /// The function never returns (`-> !`, the runtime's panics).
     pub diverges: bool,
+    /// The signature's lifetimes; `None` when unknown (extern functions
+    /// that take or return no references can leave it `None`). Borrowck
+    /// is permissive about calls to functions without it.
+    pub regions: Option<SigRegions>,
     pub span: Sp,
     pub file: FileId,
 }
