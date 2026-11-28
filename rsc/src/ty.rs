@@ -150,9 +150,10 @@ pub struct AdtDef {
 pub struct SigRegions {
     /// Lifetime parameters, named and elided: 1..=count.
     pub count: u32,
-    /// For each reference (`&`/`&mut`, and the pointee of a raw pointer) in
-    /// the params, then in the return type, in depth-first pre-order (none
-    /// inside fn pointer types): its lifetime, 0 for `'static`.
+    /// For each reference (`&` or `&mut`) in the params, then in the
+    /// return type, in depth-first pre-order: its lifetime, 0 for
+    /// `'static`. A raw pointer has no slot of its own, but references
+    /// inside its pointee count; references inside fn pointer types don't.
     pub refs: Vec<u32>,
     /// Declared bounds `'a: 'b` (generics and where clauses), as (a, b).
     pub bounds: Vec<(u32, u32)>,
