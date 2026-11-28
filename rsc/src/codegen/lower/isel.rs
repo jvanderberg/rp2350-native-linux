@@ -704,7 +704,7 @@ impl<'a, 't> Sel<'a, 't> {
                 Ok(Self::leaf(l, w0, w0))
             }
             ConstKind::FnAddr(f) => {
-                let s = *self.cx.fns.get(f.0 as usize).ok_or_else(|| err("fn id out of range"))?;
+                let s = self.cx.fn_sym(*f)?;
                 let w0 = self.v();
                 self.push(I::Addr { rd: w0, a: AddrK::Sym(s, 0) });
                 Ok(Self::leaf(l, w0, w0))
@@ -2255,7 +2255,7 @@ impl<'a, 't> Sel<'a, 't> {
                 };
                 match f {
                     Some(f) => {
-                        let s = *self.cx.fns.get(f.0 as usize).ok_or_else(|| err("fn id out of range"))?;
+                        let s = self.cx.fn_sym(f)?;
                         let r = self.v();
                         self.push(I::Addr { rd: r, a: AddrK::Sym(s, 0) });
                         self.put(p, tl, r, r)
@@ -2676,10 +2676,10 @@ impl<'a, 't> Sel<'a, 't> {
             }
         }
         let to = match func {
-            Callee::Fn(f) => To::Sym(*self.cx.fns.get(f.0 as usize).ok_or_else(|| err("fn id out of range"))?),
+            Callee::Fn(f) => To::Sym(self.cx.fn_sym(*f)?),
             Callee::Ptr(op) => match op {
                 Operand::Const(Const { kind: ConstKind::FnAddr(f), .. }) => {
-                    To::Sym(*self.cx.fns.get(f.0 as usize).ok_or_else(|| err("fn id out of range"))?)
+                    To::Sym(self.cx.fn_sym(*f)?)
                 }
                 _ => To::R(self.reg(op)?),
             },
