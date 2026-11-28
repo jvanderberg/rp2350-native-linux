@@ -18,7 +18,9 @@
 //! Whatever isn't modelled is accepted: unknown types drop constraints,
 //! unknown signatures tie nothing together, and a body too big for the
 //! bitset budget is accepted with a warning. `Level::Note` diagnostics
-//! whose message starts "unchecked:" are the `-W unchecked` notes.
+//! whose message starts "unchecked:" are the `-W unchecked` notes; other
+//! notes are secondary labels of the error just before them ("borrow
+//! occurs here", "value moved here").
 
 pub mod bitset;
 pub mod dataflow;
@@ -123,6 +125,16 @@ impl Report {
     pub fn err(&mut self, sp: Sp, code: &'static str, msg: &str) {
         self.push(Level::Error, Some(code), sp, msg);
     }
+    /// An error with a secondary label ("borrow occurs here"), given as a
+    /// note right after it; the label is dropped with a duplicate error.
+    pub fn err_label(&mut self, sp: Sp, code: &'static str, msg: &str, at: Option<Sp>, label: &str) {
+        if self.push(Level::Error, Some(code), sp, msg) {
+            if let Some(at) = at {
+                let span = Span { file: self.file, lo: at.lo, hi: at.hi };
+                self.diags.push(Diag { level: Level::Note, code: None, msg: String::from(label), span });
+            }
+        }
+    }
     pub fn err_nocode(&mut self, sp: Sp, msg: &str) {
         self.push(Level::Error, None, sp, msg);
     }
@@ -135,12 +147,13 @@ impl Report {
             self.push(Level::Note, None, sp, msg);
         }
     }
-    fn push(&mut self, level: Level, code: Option<&'static str>, sp: Sp, msg: &str) {
+    fn push(&mut self, level: Level, code: Option<&'static str>, sp: Sp, msg: &str) -> bool {
         let span = Span { file: self.file, lo: sp.lo, hi: sp.hi };
         if self.diags.iter().any(|d| d.code == code && d.span == span && d.level == level) {
-            return;
+            return false;
         }
         self.diags.push(Diag { level, code, msg: String::from(msg), span });
+        true
     }
     pub fn errors(&self) -> usize {
         self.diags.iter().filter(|d| d.level == Level::Error).count()

@@ -2355,3 +2355,44 @@ fn main() -> () {
         .as_str(),
     );
 }
+
+/// Per-body time and heap of borrowck on real programs through sema:
+/// cargo test --release --lib borrowck::tests::measure_files -- --ignored --nocapture
+#[test]
+#[ignore]
+fn measure_files() {
+    for f in ["tests/run-pass/big_tokenizer.rs", "tests/run-pass/big_sort.rs", "tests/borrowck/stress_1k.rs"] {
+        let src = std::fs::read(f).unwrap();
+        let mut diags = Vec::new();
+        let opts = crate::sema::Options { edition: crate::syntax::Edition::E2021, overflow_checks: true };
+        let k = crate::sema::analyze(f, src, opts, &mut diags).expect("sema");
+        let cfg = Config::default();
+        let (mut total_us, mut worst_heap, mut worst_us) = (0f64, 0usize, 0f64);
+        let mut worst = Stats::default();
+        let mut errors = 0;
+        for b in &k.bodies {
+            let reps = 20;
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                check(&k.tcx, b, &cfg);
+            }
+            let us = t.elapsed().as_secs_f64() * 1e6 / reps as f64;
+            let base = CUR.with(|c| c.get());
+            PEAK.with(|p| p.set(base));
+            let r = check(&k.tcx, b, &cfg);
+            let heap = PEAK.with(|p| p.get()) - base;
+            errors += r.diags.iter().filter(|d| d.level == Level::Error).count();
+            total_us += us;
+            if heap > worst_heap {
+                worst_heap = heap;
+                worst = r.stats.clone();
+                worst_us = us;
+            }
+        }
+        std::println!(
+            "{}: {} bodies, {} errors, borrowck {:.0} us total; largest body: {} points, {} blocks, {} locals, {} loans, {} regions, {:.0} us, heap peak {} B",
+            f, k.bodies.len(), errors, total_us, worst.points, worst.blocks, worst.locals, worst.loans, worst.regions, worst_us, worst_heap
+        );
+    }
+}
+

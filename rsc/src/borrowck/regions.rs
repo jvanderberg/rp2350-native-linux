@@ -504,17 +504,22 @@ pub fn solve(cx: &Cx, c: &Constraints, cfg: &Config, rep: &mut Report) -> Option
     let body = cx.body;
     let lv = Liveness { n: body.locals.len() };
     rep.stats.note_bytes(bytes + dataflow::flow_bytes(body.blocks.len(), lv.n));
-    if nl > 0 {
+    // Only locals with a region some loan reaches matter here: usually few.
+    let useful: Vec<u32> = (0..lrow.len())
+        .filter(|&l| lrow[l] != NOTHING && reach.row(lrow[l] as usize).iter().any(|&w| w != 0))
+        .map(|l| l as u32)
+        .collect();
+    if !useful.is_empty() {
         let res = dataflow::iterate(&lv, body, &cx.cfg);
         let mut st = BitSet::new(lv.n);
         for bb in 0..body.blocks.len() {
             dataflow::visit_backward(&lv, body, &res, bb, &mut st, |idx, live| {
                 let p = cx.cfg.point(bb, idx);
-                for l in live.iter() {
-                    let row = lrow[l];
-                    if row == NOTHING {
+                for &l in &useful {
+                    if !live.contains(l as usize) {
                         continue;
                     }
+                    let row = lrow[l as usize];
                     for (w, &bits) in reach.row(row as usize).iter().enumerate() {
                         let mut b = bits;
                         while b != 0 {
