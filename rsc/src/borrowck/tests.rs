@@ -1894,6 +1894,81 @@ fn f(&[S]) -> () {
     );
 }
 
+// ---- slice patterns: Subslice ----
+
+/// SLICE_PAT on the array itself (`let [a, rest @ ..] = &mut arr;`).
+fn array_pat(first: &str, second: &str, mark: &str) -> String {
+    slice_pat(first, second, mark)
+        .replace("        _6 = move _2 as &mut [i32] (Unsize);\n", "")
+        .replace("        _7 = Len((*_6));\n", "")
+        .replace("(*_6)[", "(*_2)[")
+}
+
+#[test]
+fn subslice_disjoint_ok() {
+    // [head, tail @ ..] and [init @ .., last] on a slice
+    case_p(&slice_pat("0 of 1", "1 to -0", ""));
+    case_p(&slice_pat("-1 of 1", "0 to -1", ""));
+    case_p(&slice_pat("1 to -0", "0 of 1", ""));
+    // [a, rest @ ..] and [rest @ .., z] on [i32; 3]; two subslices
+    case_p(&array_pat("0 of 3", "1 to 3", ""));
+    case_p(&array_pat("2 of 3", "0 to 2", ""));
+    case_p(&array_pat("0 to 1", "1 to 3", ""));
+}
+
+#[test]
+fn subslice_overlap() {
+    case_p(&slice_pat("0 of 1", "0 to -0", "// ERR E0499"));
+    case_p(&slice_pat("-1 of 1", "0 to -0", "// ERR E0499"));
+    case_p(&slice_pat("1 to -0", "0 to -1", "// ERR E0499"));
+    case_p(&array_pat("1 of 3", "1 to 3", "// ERR E0499"));
+    case_p(&array_pat("0 to 2", "1 to 3", "// ERR E0499"));
+    case_p(&SLICE_PAT.replace("FIRST", "1 to -0").replace("SECOND", "_7").replace("MARK", "// ERR E0499"));
+}
+
+#[test]
+fn subslice_moves() {
+    // let [a, rest @ ..] = arr; moves the elements, not E0508: arr, and
+    // an element in the rest, are moved afterwards; one outside is not.
+    let src = "
+struct S { i32 }
+fn use_s(S, [S; 2]);
+fn use_arr([S; 3]);
+fn use_one(S);
+fn main() -> () {
+    user _1: [S; 3];
+    user _2: S;
+    user _3: [S; 2];
+    temp _4: ();
+    temp _5: S;
+    temp _6: S;
+    temp _7: S;
+    bb0: {
+        StorageLive(_1);
+        _5 = S { const 1 };
+        _6 = S { const 2 };
+        _7 = S { const 3 };
+        _1 = [move _5, move _6, move _7];
+        _2 = move _1[0 of 3];
+        _3 = move _1[1 to 3];
+        _4 = use_s(move _2, move _3) -> bb1;
+    }
+    bb1: {
+        USE
+    }
+    bb2: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}";
+    case_p(&src.replace("USE", "_4 = use_arr(move _1) -> bb2;              // ERR E0382"));
+    case_p(&src.replace("USE", "_4 = use_one(move _1[2 of 3]) -> bb2;      // ERR E0382"));
+    case_p(&src.replace("_2 = move _1[0 of 3];", "_2 = S { const 0 };").replace("USE", "_4 = use_one(move _1[0 of 3]) -> bb2;"));
+    // Moving the rest twice.
+    case_p(&src.replace("USE", "_4 = use_s(move _1[0 of 3], move _1[1 to 3]) -> bb2; // ERR E0382"));
+}
+
 // ---- drop elaboration (plan 5.4) ----
 
 #[test]

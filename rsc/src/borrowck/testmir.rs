@@ -372,10 +372,18 @@ impl Parser {
                 let n = self.num() as u32;
                 p.proj.push(Proj::Field(n));
             } else if self.eat("[") {
-                // `[_2]`, or a constant index `[0 of 2]` / `[-1 of 2]`.
+                // `[_2]`, a constant index `[0 of 2]` / `[-1 of 2]`, or a
+                // subslice `[1 to 3]` (of an array) / `[1 to -0]` (of a slice).
                 let from_end = self.eat("-");
                 if let Tok::Num(_) = self.peek() {
                     let offset = self.num() as u32;
+                    if self.eat("to") {
+                        let from_end = self.eat("-");
+                        let to = self.num() as u32;
+                        self.expect("]");
+                        p.proj.push(Proj::Subslice { from: offset, to, from_end });
+                        continue;
+                    }
                     self.expect("of");
                     let min_length = self.num() as u32;
                     self.expect("]");
