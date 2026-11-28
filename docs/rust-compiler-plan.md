@@ -400,6 +400,19 @@ heap being zeroed as the block grows ([performance.md](performance.md):
 about 20 ms per 256 KiB). The two-pass, per-body design keeps the AST of
 only one body in memory.
 
+**Full compiles on the board (2026-11-28, M1/M2 pipeline at 3ca7fbc, no
+borrowck yet, `-Z time-passes`):**
+
+| Program | Analysis | Codegen | Link (tcc) | Total | Peak |
+|---|---|---|---|---|---|
+| `hello.rs` (M1 demo) | 24 ms | 9 ms | 662 ms | 0.87 s | 812 KiB |
+| `big_tokenizer.rs` | 191 ms | 119 ms | 463 ms | | 1,324 KiB |
+| `big_sort.rs` | 209 ms | 119 ms | 519 ms | | |
+
+The link is most of a small compile: tcc reading libc.a, libgcc.a and
+librsrt.a. Nine sampled corpus programs passed on the board, built and run,
+in 10 s.
+
 Arenas are reset between bodies, and their chunks are reused or unmapped,
 so the block can shrink. An ATRANS block gives back its top only when at
 least 64 KiB and a quarter of it are free ([atrans.md](atrans.md)).
