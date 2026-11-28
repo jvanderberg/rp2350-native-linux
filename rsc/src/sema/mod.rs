@@ -185,6 +185,9 @@ pub struct AdtInfo {
     pub ctors: Vec<CtorKind>,
     /// Generic parameter count (Option 1, Result 2, user ADTs 0).
     pub params: u32,
+    /// Lifetime parameter count (`struct Parser<'a>`: 1); their region
+    /// slots are in `Tcx::adt_regions`.
+    pub lifetimes: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
