@@ -1,0 +1,29 @@
+=== run: 
+--- stdout
+align 1 aligned true true true kept true true
+zeroed true aligned true
+align 2 aligned true true true kept true true
+zeroed true aligned true
+align 4 aligned true true true kept true true
+zeroed true aligned true
+align 8 aligned true true true kept true true
+zeroed true aligned true
+align 16 aligned true true true kept true true
+zeroed true aligned true
+align 32 aligned true true true kept true true
+zeroed true aligned true
+align 64 aligned true true true kept true true
+zeroed true aligned true
+align 256 aligned true true true kept true true
+zeroed true aligned true
+align 4096 aligned true true true kept true true
+zeroed true aligned true
+3006          x|12345
+8890 1998,1999,
+
+--- end
+--- stderr
+
+--- end
+--- combined: as stdout
+--- status: 0
