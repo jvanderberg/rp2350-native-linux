@@ -3650,13 +3650,17 @@ fn dump_ir() {
 
 /// Storage markers of temporaries that are never borrowed (other than
 /// through a Deref, a reborrow of what they point to) don't change what
-/// borrowck reports, so sema may leave them out: over every body of the
-/// real corpus, the errors are the same with and without them.
+/// borrowck reports, so sema leaves them out. Over every body of the real
+/// corpus, the errors are the same with them put back: each such temp
+/// whose mentions are all in one block gets a `StorageLive` before the
+/// first and, when that is a statement, a `StorageDead` after the last
+/// (as rustc places them). A reborrow's temp with markers is what the
+/// storage-marker loan bug needed (a09a679).
 #[test]
 fn unborrowed_temp_markers_dont_matter() {
-    use crate::ir::{LocalKind, Rvalue, StmtKind};
+    use crate::ir::{Local, LocalKind, Rvalue, Stmt, StmtKind};
     let mut bodies = 0;
-    let mut stripped = 0;
+    let mut added = 0;
     for dir in ["tests/borrowck", "tests/run-pass"] {
         let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
         names.sort();
@@ -3670,31 +3674,54 @@ fn unborrowed_temp_markers_dont_matter() {
             for b in &mut k.bodies {
                 bodies += 1;
                 let want: Vec<_> = check_body(&k.tcx, b).iter().map(|d| (d.code, d.span.lo)).collect();
-                let mut borrowed = alloc::vec![false; b.locals.len()];
+                let n = b.locals.len();
+                let mut skip = alloc::vec![false; n];
                 for blk in &b.blocks {
                     for st in &blk.stmts {
-                        if let StmtKind::Assign(_, Rvalue::Ref(_, q) | Rvalue::Subslice(_, q, _, _)) = &st.kind {
-                            if !q.proj.contains(&crate::ir::Proj::Deref) {
-                                borrowed[q.local.0 as usize] = true;
+                        match &st.kind {
+                            StmtKind::Assign(_, Rvalue::Ref(_, q) | Rvalue::Subslice(_, q, _, _)) if !q.proj.contains(&crate::ir::Proj::Deref) => {
+                                skip[q.local.0 as usize] = true
                             }
+                            StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => skip[l.0 as usize] = true,
+                            _ => {}
                         }
                     }
                 }
-                let drop = |l: crate::ir::Local| b.locals[l.0 as usize].kind == LocalKind::Temp && !borrowed[l.0 as usize];
+                let cfg = dataflow::Cfg::new(b);
+                let map: Vec<u32> = (0..n as u32).collect();
+                let ev = liveness::events(b, &cfg, &map, n);
+                // (block, index before which, marker)
+                let mut ins: Vec<(usize, usize, StmtKind)> = Vec::new();
+                for l in 0..n {
+                    let e = ev.of(l);
+                    if skip[l] || b.locals[l].kind != LocalKind::Temp || e.is_empty() || e[0] & 1 != 0 {
+                        continue; // borrowed, marked, not a temp, unused, or used before defined
+                    }
+                    let (first, last) = ((e[0] >> 1) as usize, (e[e.len() - 1] >> 1) as usize);
+                    let (bb, i) = cfg.locate(first);
+                    let (bb2, j) = cfg.locate(last);
+                    if bb != bb2 {
+                        continue;
+                    }
+                    ins.push((bb, i, StmtKind::StorageLive(Local(l as u32))));
+                    if j < b.blocks[bb].stmts.len() {
+                        ins.push((bb, j + 1, StmtKind::StorageDead(Local(l as u32))));
+                    }
+                }
+                added += ins.len();
+                // Back to front, so earlier indices stay put.
+                ins.sort_by_key(|&(bb, i, _)| (bb, i));
                 let mut c = b.clone();
-                for blk in &mut c.blocks {
-                    let n = blk.stmts.len();
-                    blk.stmts.retain(|st| !matches!(st.kind, StmtKind::StorageLive(l) | StmtKind::StorageDead(l) if drop(l)));
-                    stripped += n - blk.stmts.len();
+                for (bb, i, kind) in ins.into_iter().rev() {
+                    let span = c.blocks[bb].stmts.get(i.saturating_sub(1)).map_or(c.blocks[bb].term.span, |s| s.span);
+                    c.blocks[bb].stmts.insert(i, Stmt { kind, span });
                 }
                 let got: Vec<_> = check_body(&k.tcx, &c).iter().map(|d| (d.code, d.span.lo)).collect();
                 assert_eq!(got, want, "{}: {}", f.display(), k.tcx.func(b.func).symbol);
             }
         }
     }
-    // (sema itself now drops these markers, so `stripped` may be 0: the
-    // check is that any left would not matter)
-    assert!(bodies > 100, "{bodies} bodies, {stripped} markers");
+    assert!(bodies > 100 && added > 1000, "{bodies} bodies, {added} markers");
 }
 
 /// How often borrowck gives up on part of the real corpus: the
