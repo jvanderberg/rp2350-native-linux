@@ -1017,51 +1017,8 @@ pub fn allocate(f: &mut Func, reserve_r12: bool, s: &mut Scratch) -> R<Vec<Optio
                 take(r, &mut act, heap, nx, &mut reg);
                 continue;
             }
-            // spill: the register whose occupants (meeting cur) weigh least
-            let mut best: Option<(u64, Reg)> = None;
-            for &r in pool {
-                let k = r.0 as usize;
-                if meet(rs(k), cr) {
-                    continue;
-                }
-                let mut cost = if act[k] != usize::MAX { weight[act[k]] } else { 0 };
-                for &a in &inact[k] {
-                    if meets(a, nx) {
-                        cost = cost.saturating_add(weight[a]);
-                    }
-                }
-                if best.map_or(true, |(c, _)| cost < c) {
-                    best = Some((cost, r));
-                }
-            }
-            match best {
-                Some((cost, r)) if cost < weight[cur] => {
-                    let k = r.0 as usize;
-                    if act[k] != usize::MAX {
-                        reg[act[k]] = None;
-                        spilled.push(act[k]);
-                        act[k] = usize::MAX;
-                    }
-                    let mut j = 0;
-                    while j < inact[k].len() {
-                        let a = inact[k][j];
-                        if meets(a, nx) {
-                            reg[a] = None;
-                            spilled.push(a);
-                            inact[k].swap_remove(j);
-                        } else {
-                            j += 1;
-                        }
-                    }
-                    take(r, &mut act, heap, nx, &mut reg);
-                }
-                _ => {
-                    if f.tiny[cur] {
-                        return Err(err("lir: out of registers for spill code"));
-                    }
-                    spilled.push(cur);
-                }
-            }
+            // spill (rare): out of the loop
+            spill_choice(Sp { cur, cr, cend, pool, seg, at, weight, tiny: f.tiny[cur] }, &mut act, inact, nx, &mut reg, spilled, heap)?;
         }
         if spilled.is_empty() {
             return Ok(reg);
@@ -1075,6 +1032,87 @@ pub fn allocate(f: &mut Func, reserve_r12: bool, s: &mut Scratch) -> R<Vec<Optio
         spill_rewrite(f, &s.spilled, &slot_of);
     }
     Err(err("lir: the allocation does not converge"))
+}
+
+/// The interval the scan is at, for [`spill_choice`].
+struct Sp<'a> {
+    cur: usize,
+    cr: &'a [(u32, u32)],
+    cend: u32,
+    pool: &'a [Reg],
+    seg: &'a [(u32, u32)],
+    at: &'a [u32],
+    weight: &'a [u64],
+    tiny: bool,
+}
+
+/// No register is free for cur: spill the occupants (those meeting cur)
+/// of the register they weigh least in, if that is less than cur, and
+/// give cur that register; else spill cur. Kept out of the scan's loop
+/// (it is rare; the loop's code stays small).
+#[cold]
+#[inline(never)]
+fn spill_choice(
+    p: Sp,
+    act: &mut [usize; 16],
+    inact: &mut [Vec<usize>; 16],
+    nx: &mut [u32],
+    reg: &mut [Option<Reg>],
+    spilled: &mut Vec<usize>,
+    heap: &mut BinaryHeap<Reverse<(u32, u32)>>,
+) -> R<()> {
+    let Sp { cur, cr, cend, pool, seg, at, weight, tiny } = p;
+    let rs = |v: usize| &seg[at[v] as usize..at[v + 1] as usize];
+    let meets = |a: usize, nx: &[u32]| nx[a] <= cend && meet(rs(a), cr);
+    let mut best: Option<(u64, Reg)> = None;
+    for &r in pool {
+        let k = r.0 as usize;
+        if meet(rs(k), cr) {
+            continue;
+        }
+        let mut cost = if act[k] != usize::MAX { weight[act[k]] } else { 0 };
+        for &a in &inact[k] {
+            if meets(a, nx) {
+                cost = cost.saturating_add(weight[a]);
+            }
+        }
+        if best.map_or(true, |(c, _)| cost < c) {
+            best = Some((cost, r));
+        }
+    }
+    match best {
+        Some((cost, r)) if cost < weight[cur] => {
+            let k = r.0 as usize;
+            if act[k] != usize::MAX {
+                reg[act[k]] = None;
+                spilled.push(act[k]);
+                act[k] = usize::MAX;
+            }
+            let mut j = 0;
+            while j < inact[k].len() {
+                let a = inact[k][j];
+                if meets(a, nx) {
+                    reg[a] = None;
+                    spilled.push(a);
+                    inact[k].swap_remove(j);
+                } else {
+                    j += 1;
+                }
+            }
+            reg[cur] = Some(r);
+            act[k] = cur;
+            nx[cur] = cr[0].1;
+            heap.push(Reverse((2 * (cr[0].1 + 1), cur as u32)));
+            Ok(())
+        }
+        _ => {
+            if tiny {
+                return Err(err("lir: out of registers for spill code"));
+            }
+            spilled.push(cur);
+            Ok(())
+        }
+    }
 }
 
 fn spill_rewrite(f: &mut Func, spilled: &[usize], slot_of: &[Option<u32>]) {
@@ -1160,11 +1198,10 @@ pub fn emit(cx: &mut Cx, f: &Func, reg: &[Option<Reg>], reserve_r12: bool) -> R<
     }
     let calls = f.code.iter().any(|i| matches!(i, I::Call { .. }));
     // slots above the outgoing arguments, the small (spill) ones first
-    let mut order: Vec<usize> = (0..f.slots.len()).collect();
-    order.sort_by_key(|&i| (f.slots[i].0 > 4, i));
     let mut off = f.out;
     let mut slot_off = vec![0u32; f.slots.len()];
-    for i in order {
+    let small = |i: &usize| f.slots[*i].0 <= 4;
+    for i in (0..f.slots.len()).filter(small).chain((0..f.slots.len()).filter(|i| !small(i))) {
         let (size, align) = f.slots[i];
         let al = align.max(4);
         off = (off + al - 1) & !(al - 1);

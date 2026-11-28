@@ -108,6 +108,8 @@ const OV_REM: u32 = 7;
 const OV_DIV_ZERO: u32 = 8;
 const OV_REM_ZERO: u32 = 9;
 
+#[cold]
+#[inline(never)]
 fn err(what: &str) -> String {
     let mut s = String::from("codegen: ");
     s.push_str(what);

@@ -44,6 +44,8 @@ use crate::ty::{DataDef, FloatTy, IntTy, TyId, TyKind};
 
 const UNSUP: &str = "unsupported: ";
 
+#[cold]
+#[inline(never)]
 fn unsup(what: &str) -> String {
     let mut s = String::from(UNSUP);
     s.push_str(what);
