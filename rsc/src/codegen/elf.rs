@@ -162,6 +162,11 @@ impl<T: TextStore> Obj<T> {
         Sym(self.syms.len() as u32 - 1)
     }
 
+    /// Change a symbol's binding (before [`Obj::write`]).
+    pub fn set_bind(&mut self, sym: Sym, bind: Bind) {
+        self.syms[sym.0 as usize].global = bind == Bind::Global;
+    }
+
     fn define(&mut self, sym: Sym, sec: Sec, value: u32, size: u32, kind: u8) {
         let s = &mut self.syms[sym.0 as usize];
         debug_assert!(s.sec == Sec::Undef, "symbol defined twice");
