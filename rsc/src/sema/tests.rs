@@ -372,8 +372,18 @@ fn main() {
     assert_eq!(codes("fn main() { let [a, b] = [1, 2, 3]; }"), ["E0527"]);
     assert_eq!(codes("fn main() { let [a, b, c, ..] = [1, 2]; }"), ["E0528"]);
     assert_eq!(codes("fn main() { let [a, b] = 5; }"), ["E0529"]);
-    assert_eq!(codes("fn f(s: &mut [u8]) { if let [_, r @ ..] = s { r[0] = 1; } } fn main() {}"), ["-"]);
-    assert_eq!(codes("fn main() { let [a, r @ ..] = [1, 2, 3]; let _ = r.len() + a; }"), ["-"]);
+    // `name @ ..` is a Proj::Subslice place: borrowed beside its elements
+    // (`&mut` too), and by value from an array
+    let rest = "fn f(s: &mut [u8]) { if let [h, t @ ..] = s { *h = 0; t[0] = 1; } }
+fn g(v: &[i32]) -> usize { match v { [first, mid @ .., last] => mid.len() + (*first + *last) as usize, _ => 0 } }
+fn main() { let [a, r @ ..] = [1, 2, 3]; let [x, ref y @ ..] = [4u8, 5, 6]; let _ = (r.len() + a as usize, x, y.len()); }";
+    let (c, d) = run(rest);
+    let c = c.unwrap_or_else(|| panic!("errors:\n{}", show(&d)));
+    for b in c.bodies.iter() {
+        let ds = crate::borrowck::check_body(&c.tcx, b);
+        let errs: Vec<Diag> = ds.into_iter().filter(|d| d.level == crate::diag::Level::Error).collect();
+        assert!(errs.is_empty(), "{}:\n{}{}", c.tcx.func(b.func).symbol, show(&errs), crate::ir::print::print_body(&c.tcx, &c.sy, b));
+    }
     let (_, d) = run("fn f(s: &[u8]) -> u8 { match s { [] => 0, [_] => 1 } } fn main() {}");
     assert!(d.len() == 1 && d[0].msg.contains("`[_, _, ..]`"), "{}", show(&d));
 }

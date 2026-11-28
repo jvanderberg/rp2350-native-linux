@@ -152,6 +152,19 @@ impl<'a> V<'a> {
                     }
                     t = e;
                 }
+                (Proj::Subslice { from, to, from_end }, TyKind::Array(e, n)) => {
+                    if from_end || from > to || to > n as u32 {
+                        self.fail("an array Subslice out of range (or from_end)");
+                        return None;
+                    }
+                    t = self.find(TyKind::Array(e, (to - from) as _))?;
+                }
+                (Proj::Subslice { from_end, .. }, TyKind::Slice(_)) => {
+                    if !from_end {
+                        self.fail("a slice Subslice without from_end");
+                        return None;
+                    }
+                }
                 (Proj::ConstIndex { offset, min_length, from_end }, TyKind::Array(e, _)) | (Proj::ConstIndex { offset, min_length, from_end }, TyKind::Slice(e)) => {
                     let len = match tcx.kind(t) {
                         TyKind::Array(_, n) => Some(*n as u64),
