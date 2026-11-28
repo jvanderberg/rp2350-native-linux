@@ -457,13 +457,30 @@ mod tests {
                 _ => V::Int(0),
             }
         }
+        /// A fresh argument of type `t` (`Param(n)` is `args[n]`, or opaque).
+        fn arg(&mut self, t: TyId, args: &[TyId]) -> V {
+            let tcx = self.tcx;
+            match tcx.kind(t) {
+                TyKind::Param(n) if (*n as usize) < args.len() => self.arg(args[*n as usize], &[]),
+                TyKind::Tuple(ts) => V::Agg(0, ts.iter().map(|&x| self.arg(x, args)).collect()),
+                TyKind::Adt(a, xs) if !tcx.adt(*a).has_drop && tcx.adt(*a).variants.len() == 1 => {
+                    let xs: Vec<TyId> = xs.clone();
+                    let fs: Vec<TyId> = tcx.adt(*a).variants[0].fields.iter().map(|f| f.ty).collect();
+                    V::Agg(0, fs.iter().map(|&f| self.arg(f, &xs)).collect())
+                }
+                _ if tcx.is_copy(t) => V::Int(0),
+                _ => {
+                    self.next += 1;
+                    V::Obj(self.next)
+                }
+            }
+        }
         /// Run from block 0; `elaborated`: drops must find their place whole.
         fn go(mut self, elaborated: bool) -> Result<Trace, String> {
             let body = self.body;
             for (i, d) in body.locals.iter().enumerate() {
                 if d.kind == LocalKind::Arg {
-                    self.next += 1;
-                    self.locals[i] = if self.tcx.is_copy(d.ty) { V::Int(0) } else { V::Obj(self.next) };
+                    self.locals[i] = self.arg(d.ty, &[]);
                 }
             }
             let mut bb = 0usize;
@@ -861,5 +878,43 @@ fn e() -> () {{
         // whole enum otherwise. d: elements 0 and 2. e: two conditional
         // drops, one jumping back to block 0.
         assert_eq!(case(&src), [3, 2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn generic() {
+        // A generic body: a `T` argument moved on one branch, and a
+        // Pair<T, D> with its `T` moved (open: the `D` field still drops).
+        let src = format!(
+            "{DECLS}
+struct Q {{ T, U }}
+fn use_t(T);
+fn a(T, Q<T, D>) -> () {{
+    temp _3: bool;
+    temp _4: ();
+    bb0: {{
+        _3 = cond() -> bb1;
+    }}
+    bb1: {{
+        switchInt(copy _3) -> [0: bb3, otherwise: bb2];
+    }}
+    bb2: {{
+        _4 = use_t(move _1) -> bb3;
+    }}
+    bb3: {{
+        _4 = use_t(move _2.0) -> bb4;
+    }}
+    bb4: {{
+        drop(_2) -> bb5;
+    }}
+    bb5: {{
+        drop(_1) -> bb6;
+    }}
+    bb6: {{
+        _0 = const ();
+        return;
+    }}
+}}"
+        );
+        assert_eq!(case(&src), [2]);
     }
 }

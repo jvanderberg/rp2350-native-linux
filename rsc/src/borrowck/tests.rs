@@ -2373,6 +2373,126 @@ fn c() -> () {
     );
 }
 
+// ---- generic bodies: `Param` types (M5) ----
+//
+// A generic body is checked once with its type parameters opaque: a `T`
+// has no region slots (until `T: 'a` bounds), is not Copy (until
+// `copy_params`), and moves, borrows and projections through generic ADTs
+// work as for any other type. None of these may reject what rustc
+// accepts; the real errors stay.
+
+#[test]
+fn generic_bodies() {
+    case(
+        "
+struct Pair { T, U }
+fn use_t(T);
+fn make_t() -> T;
+fn id(T) -> T {
+    bb0: {
+        _0 = move _1;
+        return;
+    }
+}
+fn twice(T) -> () {
+    temp _2: ();
+    temp _3: ();
+    bb0: {
+        _2 = use_t(move _1) -> bb1;
+    }
+    bb1: {
+        _3 = use_t(move _1) -> bb2;                  // ERR E0382
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+fn first<'a>(&'a Pair<T, U>) -> &'a T {
+    bb0: {
+        _0 = &(*_1).0;
+        return;
+    }
+}
+fn swap(Pair<T, U>) -> Pair<U, T> {
+    bb0: {
+        _0 = Pair { move _1.1, move _1.0 };
+        return;
+    }
+}
+fn split(Pair<T, U>) -> T {
+    temp _2: ();
+    bb0: {
+        _2 = use_t(move _1.1) -> bb1;
+    }
+    bb1: {
+        _0 = move _1.0;
+        return;
+    }
+}
+fn lt<'a>(Pair<&'a i32, T>) -> &'a i32 {
+    bb0: {
+        _0 = copy _1.0;
+        return;
+    }
+}
+fn lt_static<'a>(Pair<&'a i32, T>) -> &'static i32 { // ERR reject
+    bb0: {
+        _0 = copy _1.0;
+        return;
+    }
+}
+fn reborrow<'a>(&'a mut T) -> &'a mut T {
+    user _2: &mut T;
+    bb0: {
+        _2 = &mut (*_1);
+        _0 = &mut (*_2);
+        return;
+    }
+}
+fn two_mut(&mut T) -> () {
+    user _2: &mut T;
+    user _3: &mut T;
+    temp _4: ();
+    bb0: {
+        _2 = &mut (*_1);
+        _3 = &mut (*_1);                             // ERR E0499
+        _4 = use_t(move _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn moved_while_borrowed(T) -> () {
+    user _2: &T;
+    temp _3: ();
+    temp _4: ();
+    bb0: {
+        _2 = &_1;
+        _3 = use_t(move _1) -> bb1;                  // ERR E0505
+    }
+    bb1: {
+        _4 = use_t(copy _2) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+fn local_ref() -> &T {
+    user _1: T;
+    bb0: {
+        _1 = make_t() -> bb1;
+    }
+    bb1: {
+        _0 = &_1;                                    // ERR E0515
+        return;
+    }
+}",
+    );
+}
+
 // ---- a loan back at its own borrow, around a loop ----
 //
 // With no StorageLive before it, a borrow can be the first point of its
