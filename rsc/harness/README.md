@@ -11,6 +11,7 @@ rsc/harness/run.sh run-pass --milestone M1
 rsc/harness/run.sh run-pass --only hello fizzbuzz
 rsc/harness/run.sh run-pass --bless   # rewrite tests/run-pass/*.stdout, *.outcome from the oracle
 rsc/harness/run.sh run-pass --regalloc=off   # the candidate with -Z regalloc=off (lowering v0)
+rsc/harness/run.sh run-pass --regalloc=lir   # the candidate through the LIR where it can
 rsc/harness/run.sh borrowck
 CANDIDATE=rsc/harness/stub/candidate.sh rsc/harness/run.sh run-pass --only hello panic_bounds float_arith int_arith
 rsc/harness/pack-board.sh         # target/rsc-board.tar for the SD card
