@@ -484,60 +484,105 @@ pub fn run(sys: &mut dyn Sys, args: &[&str]) -> i32 {
 // ----------------------------------------------------------------------
 // Objects and the link (workstream F: -c, -o)
 
-/// Source to IR: semantic analysis (workstream E). Prints the
-/// diagnostics; with `--emit=ir`, the IR too (to stdout, or to `-o` when
-/// IR is the only output). Gives the source back for panic locations.
+/// Source to checked IR, one body at a time (plan 4): semantic analysis
+/// (workstream E) hands each body to `Front`, which prints it for
+/// `--emit=ir` (to stdout, or to `-o` when IR is the only output), runs
+/// move and borrow checking (workstream G) on it, and keeps it for code
+/// generation until the first error of any kind; after that it only
+/// checks. Prints the diagnostics, analysis's before borrowck's (as
+/// rustc). Gives the source back for panic locations.
 fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>) -> Option<(crate::ty::Tcx, Vec<crate::ir::Body>, Vec<u8>)> {
     let t0 = sys.now_us();
     let sopts = crate::sema::Options { edition: opts.edition, overflow_checks: opts.overflow_checks, probe: None };
     let mut diags = Vec::new();
     let keep = src.clone();
-    let krate = crate::sema::analyze(input, src, sopts, &mut diags);
+    let only_ir = opts.emit & !EMIT_IR == 0;
+    let ir_to_file = opts.emit & EMIT_IR != 0 && only_ir && opts.output.is_some();
+    let mut front = Front {
+        sys,
+        emit_ir: opts.emit & EMIT_IR != 0,
+        ir_text: if ir_to_file { Some(Vec::new()) } else { None },
+        bodies: Vec::new(),
+        bc_diags: Vec::new(),
+        bc_errors: 0,
+        failed: false,
+        bc_us: 0,
+        ir_bodies: 0,
+    };
+    let krate = crate::sema::analyze(input, src, sopts, &mut diags, &mut front);
+    let Front { sys, ir_text, bodies, bc_diags, bc_errors, bc_us, .. } = front;
     let t1 = sys.now_us();
     print_diags(sys, input, &keep, &diags);
+    print_diags(sys, input, &keep, &bc_diags);
     if opts.time_passes {
         let mut t = Out::new();
-        t.s("time: analysis ").u((t1 - t0) / 1000).s(" ms; peak memory ").u(sys.peak_kib() as u64).s(" KiB\n");
+        t.s("time: analysis ").u((t1 - t0 - bc_us) / 1000).s(" ms, borrowck ").u(bc_us / 1000).s(" ms; peak memory ").u(sys.peak_kib() as u64).s(" KiB\n");
         sys.stderr(t.as_str());
     }
-    let krate = krate?;
-    if opts.emit & EMIT_IR != 0 {
-        let text = crate::ir::print::print_crate(&krate.tcx, &krate.sy, &krate.bodies);
-        let only_ir = opts.emit & !EMIT_IR == 0;
-        match opts.output {
-            Some(path) if only_ir => {
-                if write_out(sys, path, text.as_bytes()) != EXIT_OK {
-                    return None;
-                }
-            }
-            _ => sys.stdout(text.as_bytes()),
+    if let (Some(text), Some(path)) = (ir_text, opts.output) {
+        if write_out(sys, path, &text) != EXIT_OK {
+            return None;
         }
     }
-    if !check_borrows(sys, opts, input, &keep, &krate) {
+    let krate = krate?;
+    if bc_errors > 0 {
         return None;
     }
-    Some((krate.tcx, krate.bodies, keep))
+    Some((krate.tcx, bodies, keep))
 }
 
-/// Move and borrow checking (workstream G), body by body. Prints errors,
-/// their labels (as notes) and warnings (the `unchecked:` notes are
-/// `-W unchecked`'s, not printed yet); false when there were errors.
-fn check_borrows(sys: &mut dyn Sys, opts: &Options, input: &str, src: &[u8], krate: &crate::sema::Crate) -> bool {
-    use crate::diag::Level;
-    let t0 = sys.now_us();
-    let mut errors = 0;
-    for b in &krate.bodies {
-        let mut diags = crate::borrowck::check_body(&krate.tcx, b);
+/// The driver's `BodySink`.
+struct Front<'a> {
+    sys: &'a mut dyn Sys,
+    emit_ir: bool,
+    /// The IR text when it goes to a file (else each body goes to stdout).
+    ir_text: Option<Vec<u8>>,
+    /// Bodies for code generation (none kept after the first error).
+    bodies: Vec<crate::ir::Body>,
+    /// Borrowck's diagnostics, printed after analysis's.
+    bc_diags: Vec<crate::diag::Diag>,
+    bc_errors: usize,
+    failed: bool,
+    bc_us: u64,
+    ir_bodies: u32,
+}
+
+impl crate::sema::BodySink for Front<'_> {
+    fn body(&mut self, tcx: &mut crate::ty::Tcx, sy: &crate::syntax::intern::Interner, body: crate::ir::Body) {
+        use crate::diag::Level;
+        if self.emit_ir {
+            // a blank line between bodies, as print_crate
+            let mut text = String::new();
+            if self.ir_bodies > 0 {
+                text.push('\n');
+            }
+            self.ir_bodies += 1;
+            text.push_str(&crate::ir::print::print_body(tcx, sy, &body));
+            match &mut self.ir_text {
+                Some(t) => t.extend_from_slice(text.as_bytes()),
+                None => self.sys.stdout(text.as_bytes()),
+            }
+        }
+        let t0 = self.sys.now_us();
+        let mut diags = crate::borrowck::check_body(tcx, &body);
+        self.bc_us += self.sys.now_us() - t0;
+        // the `unchecked:` notes are `-W unchecked`'s, not printed yet
         diags.retain(|d| !(d.level == Level::Note && d.msg.starts_with("unchecked:")));
-        errors += diags.iter().filter(|d| d.level == Level::Error).count();
-        print_diags(sys, input, src, &diags);
+        let errs = diags.iter().filter(|d| d.level == Level::Error).count();
+        self.bc_errors += errs;
+        self.bc_diags.extend(diags);
+        if errs > 0 {
+            self.failed();
+        }
+        if !self.failed {
+            self.bodies.push(body);
+        }
     }
-    if opts.time_passes {
-        let mut t = Out::new();
-        t.s("time: borrowck ").u((sys.now_us() - t0) / 1000).s(" ms; peak memory ").u(sys.peak_kib() as u64).s(" KiB\n");
-        sys.stderr(t.as_str());
+
+    fn failed(&mut self) {
+        self.failed = true;
+        self.bodies = Vec::new();
     }
-    errors == 0
 }
 
 /// Diagnostics, rustc-style: `FILE:LINE:COL: error[CODE]: message`.

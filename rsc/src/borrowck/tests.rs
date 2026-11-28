@@ -2357,6 +2357,11 @@ fn main() -> () {
 }
 
 /// Per-body time and heap of borrowck on real programs through sema:
+struct Bk {
+    tcx: crate::ty::Tcx,
+    bodies: Vec<crate::ir::Body>,
+}
+
 /// cargo test --release --lib borrowck::tests::measure_files -- --ignored --nocapture
 #[test]
 #[ignore]
@@ -2364,8 +2369,10 @@ fn measure_files() {
     for f in ["tests/run-pass/big_tokenizer.rs", "tests/run-pass/big_sort.rs", "tests/borrowck/stress_1k.rs"] {
         let src = std::fs::read(f).unwrap();
         let mut diags = Vec::new();
-        let opts = crate::sema::Options { edition: crate::syntax::Edition::E2021, overflow_checks: true };
-        let k = crate::sema::analyze(f, src, opts, &mut diags).expect("sema");
+        let opts = crate::sema::Options::new(crate::syntax::Edition::E2021);
+        let mut sink = crate::sema::Collect::default();
+        let k = crate::sema::analyze(f, src, opts, &mut diags, &mut sink).expect("sema");
+        let k = Bk { tcx: k.tcx, bodies: sink.0 };
         let cfg = Config::default();
         let (mut total_us, mut worst_heap, mut worst_us) = (0f64, 0usize, 0f64);
         let mut worst = Stats::default();

@@ -80,7 +80,7 @@ fn spec_adt(s: &mut Sema) -> crate::ty::AdtId {
 }
 
 /// Builds the entry point and every synthesized body still to do.
-pub fn finish_synthesized_fns(s: &mut Sema) {
+pub fn finish_synthesized_fns(s: &mut Sema, sink: &mut dyn crate::sema::BodySink) {
     if let Some(main) = s.tcx.lang.main {
         let p = s.p;
         let symbol = String::from("rs_user_main");
@@ -92,6 +92,7 @@ pub fn finish_synthesized_fns(s: &mut Sema) {
         if check_main(s, main) {
             let body = build_entry(s, f, main);
             s.push_body(body);
+            s.flush(sink);
         }
     }
     let ast = Ast::new();
@@ -108,6 +109,7 @@ pub fn finish_synthesized_fns(s: &mut Sema) {
             _ => continue,
         };
         s.push_body(body);
+        s.flush(sink);
     }
 }
 
