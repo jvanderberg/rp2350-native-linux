@@ -18,7 +18,9 @@ directory that builds nothing.
 
 - `rsc` is written in `no_std` Rust (section 6.2).
 - It ships in the SD extras until the language settles (section 6.1).
-- Overflow checks are on by default (section 3.4).
+- Overflow checks are on by default (section 3.4). `-O` changes nothing:
+  the register allocator always runs, and `-C overflow-checks=off` is the
+  only switch that changes behaviour. `rsc` accepts `-O` and ignores it.
 - Edition 2021 is the default. The 2024 subset turns out to be cheap, so
   `--edition 2024` comes with milestone 5 (section 3.5).
 - The goal is the same operating outcome as a rustc build, not identical
@@ -690,12 +692,6 @@ EOF
 | Growing an ATRANS block copies it (about 71 ms from 512 KiB to 1 MiB) | Arenas reused per function; budgets in section 4.3 |
 | Outcomes that differ from rustc's where it matters (integer edge cases, float values, drop order) | Differential tests compare outcomes, not bytes; tests avoid unordered output such as HashMap iteration |
 | Edition semantics (2021 vs 2024: temporary scopes in tail expressions and `if let`) | Both behind `--edition` (section 3.5), each tested against rustc in that edition |
-
-## 11. Open question
-
-1. **Does `-O` need to mean anything?** The proposal is no: the register
-   allocator always runs, and `-C overflow-checks=off` is the only switch
-   that changes behaviour.
 
 ## Appendix: spike results
 
