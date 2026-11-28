@@ -25,8 +25,11 @@
 //! from body to body.
 //!
 //! [`emit`] lays out the frame (the callee-saved registers used, lr
-//! when there is a call, spill and memory slots, outgoing arguments: a
-//! leaf that needs none of them has no frame at all) and encodes.
+//! when there is a call that returns, spill and memory slots, outgoing
+//! arguments: a leaf that needs none of them has no frame at all) and
+//! encodes. A function that would have a frame only for its calls, each
+//! of them in tail position, branches to them instead (`b.w`) and has
+//! none.
 //! Instructions that leave the flags alone are encoded so whenever the
 //! flags are live across them.
 
@@ -1290,7 +1293,9 @@ pub fn emit(cx: &mut Cx, f: &Func, reg: &[Option<Reg>], reserve_r12: bool) -> R<
             saved |= x.bit();
         }
     }
-    let calls = f.code.iter().any(|i| matches!(i, I::Call { .. }));
+    // a call that never returns needs no lr saved (and a function with
+    // no frame keeps sp as aligned as its caller had it)
+    let mut calls = f.code.iter().any(|i| matches!(i, I::Call { noret: false, .. }));
     // slots above the outgoing arguments, the small (spill) ones first
     let mut off = f.out;
     let mut slot_off = vec![0u32; f.slots.len()];
@@ -1301,6 +1306,14 @@ pub fn emit(cx: &mut Cx, f: &Func, reg: &[Option<Reg>], reserve_r12: bool) -> R<
         off = (off + al - 1) & !(al - 1);
         slot_off[i] = off;
         off += (size + 3) & !3;
+    }
+    // a function that would have a frame only for its calls, each of
+    // them followed by nothing but the return, branches to them instead
+    // and has no frame
+    let mut tail = Vec::new();
+    if calls && saved == 0 && off == 0 {
+        tail = tails(&f.code, f.nlab, reg);
+        calls = tail.is_empty();
     }
     // 8-byte alignment with nothing else below the pushed registers:
     // one more pushed register is cheaper than sub/add sp
@@ -1343,7 +1356,11 @@ pub fn emit(cx: &mut Cx, f: &Func, reg: &[Option<Reg>], reserve_r12: bool) -> R<
     let mut a = Asm::new();
     let labels: Vec<Label> = (0..f.nlab).map(|_| a.label()).collect();
     frame.prologue(&mut a);
+    let mut skip = 0;
     for (i, ins) in f.code.iter().enumerate() {
+        if i < skip {
+            continue;
+        }
         let fl = if flive[i] { Flags::Keep } else { Flags::Any };
         let sf = |s: bool| if s { Flags::Set } else { fl };
         let b2 = |b: B2| -> R<Op2> {
@@ -1444,13 +1461,25 @@ pub fn emit(cx: &mut Cx, f: &Func, reg: &[Option<Reg>], reserve_r12: bool) -> R<
                 true
             }
             I::Call { to, .. } => {
-                match to {
-                    To::Sym(s) => a.bl(s),
-                    To::Ext(n) => {
-                        let s = cx.ext(n);
-                        a.bl(s);
+                // a tail call: the code after it that only it reaches is left out
+                let t = tail.get(i).map_or(0, |&e| e as usize);
+                skip = t;
+                let s = match to {
+                    To::Sym(s) => s,
+                    To::Ext(n) => cx.ext(n),
+                    To::R(v) if t != 0 => {
+                        a.bx(r(v)?);
+                        continue;
                     }
-                    To::R(v) => a.blx(r(v)?),
+                    To::R(v) => {
+                        a.blx(r(v)?);
+                        continue;
+                    }
+                };
+                if t != 0 {
+                    a.b_sym(s);
+                } else {
+                    a.bl(s);
                 }
                 true
             }
@@ -1501,6 +1530,48 @@ pub fn emit(cx: &mut Cx, f: &Func, reg: &[Option<Reg>], reserve_r12: bool) -> R<
         }
     }
     Ok(a.finish())
+}
+
+/// For each call that returns, when every one is in tail position
+/// (followed by nothing but moves the allocation made no-ops, branches
+/// and labels, then the return): the end of the code after it that
+/// only it reaches. Empty when one is not.
+fn tails(code: &[I], nlab: u32, reg: &[Option<Reg>]) -> Vec<u32> {
+    let mut at = vec![u32::MAX; nlab as usize];
+    for (i, ins) in code.iter().enumerate() {
+        if let I::Bind(l) = ins {
+            at[l.0 as usize] = i as u32;
+        }
+    }
+    let mut tail = vec![0u32; code.len()];
+    for (i, ins) in code.iter().enumerate() {
+        if !matches!(ins, I::Call { noret: false, .. }) {
+            continue;
+        }
+        let (mut j, mut end) = (i + 1, None);
+        for _ in 0..64 {
+            match code.get(j) {
+                Some(I::Copy { rd, rs }) if reg[rd.0 as usize] == reg[rs.0 as usize] => j += 1,
+                Some(I::Bind(_)) => {
+                    end.get_or_insert(j);
+                    j += 1;
+                }
+                Some(I::B(l)) => {
+                    end.get_or_insert(j + 1);
+                    j = at[l.0 as usize] as usize;
+                }
+                Some(I::Ret { .. }) => {
+                    tail[i] = end.unwrap_or(j + 1) as u32;
+                    break;
+                }
+                _ => return Vec::new(),
+            }
+        }
+        if tail[i] == 0 {
+            return Vec::new();
+        }
+    }
+    tail
 }
 
 /// rd = rb + o, for o up to 1 MiB.
@@ -1614,5 +1685,37 @@ mod tests {
         assert_eq!(l.count_ones(), 4);
         assert_eq!(l, st);
         assert!(f.code.iter().any(|i| matches!(i, I::St { .. })), "nothing spilled: no pressure");
+    }
+
+    /// Tail positions: a call followed by a move the allocation made a
+    /// no-op, a branch and the return is one, and the move and branch
+    /// are left out (up to the first label); one call that is not makes
+    /// none of them one.
+    #[test]
+    fn tail_positions() {
+        let call = || I::Call { to: To::Ext("g"), uses: 1, noret: false };
+        let mut reg = vec![None; 18];
+        for p in 0..16 {
+            reg[p] = Some(Reg(p as u8));
+        }
+        reg[16] = Some(Reg::R0);
+        reg[17] = Some(Reg::R4);
+        let code = vec![
+            I::Cbz { nz: false, rn: V(0), l: Lab(1) },
+            call(),                          // 1
+            I::Copy { rd: V(16), rs: V(0) }, // 2: r0 = r0
+            I::B(Lab(0)),                    // 3
+            I::Bind(Lab(1)),                 // 4
+            call(),                          // 5: falls into the return
+            I::Bind(Lab(0)),                 // 6
+            I::Copy { rd: V(0), rs: V(16) },
+            I::Ret { n: 1 },
+        ];
+        let t = tails(&code, 2, &reg);
+        assert_eq!((t[1], t[5]), (4, 6));
+        // a move that is not a no-op after a call: no tail calls
+        let mut c2 = code.clone();
+        c2[2] = I::Copy { rd: V(17), rs: V(0) };
+        assert!(tails(&c2, 2, &reg).is_empty());
     }
 }
