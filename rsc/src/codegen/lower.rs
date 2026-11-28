@@ -732,9 +732,13 @@ impl<'c, 't> Fx<'c, 't> {
     /// register local.
     fn addr_of(&mut self, p: &Place, rd: Reg) -> R<(Reg, i32, TyId)> {
         let mut t = self.body.locals.get(p.local.0 as usize).ok_or_else(|| err("local out of range"))?.ty;
+        // the length of the slice behind the last deref, when a
+        // ConstIndex from the end needs it
+        let mut fat: Option<Reg> = None;
         let (mut base, mut off, first) = match (self.reg_local(p.local), p.proj.first()) {
             (Some(r), Some(Proj::Deref)) => {
                 t = pointee(self.cx, t)?;
+                fat = self.his.get(p.local.0 as usize).copied().flatten();
                 (r, 0, 1)
             }
             _ => {
@@ -743,9 +747,13 @@ impl<'c, 't> Fx<'c, 't> {
             }
         };
         let mut v = None;
-        for pr in &p.proj[first..] {
+        for (k, pr) in p.proj.iter().enumerate().skip(first) {
             match *pr {
                 Proj::Deref => {
+                    if let Some(Proj::ConstIndex { from_end: true, .. }) = p.proj.get(k + 1) {
+                        self.ld(Mem::W, R12, base, off + 4);
+                        fat = Some(R12);
+                    }
                     self.ld(Mem::W, rd, base, off);
                     base = rd;
                     off = 0;
@@ -761,7 +769,36 @@ impl<'c, 't> Fx<'c, 't> {
                     v = Some(d);
                     continue;
                 }
-                Proj::ConstIndex { .. } => return Err(err("ConstIndex places are not lowered yet")),
+                Proj::ConstIndex { offset, from_end, .. } => {
+                    // the match has checked the length: no bounds check
+                    let e = elem_ty(self.cx, t)?;
+                    let es = self.l(e).size;
+                    let n = match self.cx.tcx.kind(t) {
+                        TyKind::Array(_, n) => Some(*n),
+                        _ => None,
+                    };
+                    match (from_end, n) {
+                        (false, _) => off += (offset * es) as i32,
+                        (true, Some(n)) => off += (n.wrapping_sub(offset) * es) as i32,
+                        (true, None) => {
+                            let len = fat.take().ok_or_else(|| err("ConstIndex from the end of a slice without its length"))?;
+                            // rd = base + off + (len - offset) * es
+                            self.add_imm(rd, base, off);
+                            self.add_imm(R12, len, -(offset as i32));
+                            if es == 0 {
+                            } else if is_pow2(es) {
+                                let k = es.trailing_zeros() as u8;
+                                self.a.dp(Dp::Add, ANY, rd, rd, Op2::Reg(R12, Shift { kind: ShiftKind::Lsl, amt: k }));
+                            } else {
+                                self.a.mov32(ANY, LR, es);
+                                self.a.mla(rd, R12, LR, rd);
+                            }
+                            base = rd;
+                            off = 0;
+                        }
+                    }
+                    t = e;
+                }
                 Proj::Index(ix) => {
                     let e = elem_ty(self.cx, t)?;
                     let es = self.l(e).size;
@@ -2768,96 +2805,186 @@ pub struct Stats {
     pub lir_functions: u32,
 }
 
-/// Compile the crate: one object with every body. `srcs[i]` is the text
-/// of `FileId(i)`, for panic columns in chars (empty: columns in bytes).
-/// Every `FnKind::Local` function must have a body.
-pub fn compile(tcx: &mut Tcx, bodies: &[Body], srcs: &[&[u8]], opts: &CgOpts) -> Result<(Vec<u8>, Stats), String> {
-    let mut obj = Obj::in_memory();
-    let mut ext: Vec<(String, Sym)> = Vec::new();
-    let mut fns = Vec::new();
-    for (i, f) in tcx.fns.iter().enumerate() {
-        let s = match f.kind {
-            FnKind::Extern => {
-                if let Some(&(_, s)) = ext.iter().find(|(n, _)| *n == f.symbol) {
-                    s
-                } else {
-                    let s = obj.declare(f.symbol.as_bytes(), Bind::Global);
-                    ext.push((f.symbol.clone(), s));
+/// Code generation for a crate, one body at a time, so bodies needn't
+/// all be kept until the end: [`Session::add_body`] lowers a body into
+/// the object as soon as it is built. The functions and data of the
+/// `Tcx` are declared lazily, as they appear (sema adds strings, `rs_loc`
+/// records, specs and synthesized functions as it goes, and a
+/// synthesized function's body can come after its callers').
+pub struct Session {
+    opts: CgOpts,
+    lay: Layouts,
+    obj: Obj,
+    fns: Vec<Sym>,
+    data: Vec<Sym>,
+    ext: Vec<(String, Sym)>,
+    files: Vec<Option<Sym>>,
+    locs: Vec<((u32, u32, u32), Sym)>,
+    defined: Vec<bool>,
+    stats: Stats,
+}
+
+impl Session {
+    pub fn new(opts: &CgOpts) -> Session {
+        Session {
+            opts: *opts,
+            lay: Layouts::new(),
+            obj: Obj::in_memory(),
+            fns: Vec::new(),
+            data: Vec::new(),
+            ext: Vec::new(),
+            files: Vec::new(),
+            locs: Vec::new(),
+            defined: Vec::new(),
+            stats: Stats::default(),
+        }
+    }
+
+    /// The crate context, with the session's state moved in (and back
+    /// out by [`Session::put`]).
+    fn take<'t>(&mut self, tcx: &'t mut Tcx, srcs: &'t [&'t [u8]]) -> Cx<'t> {
+        Cx {
+            tcx,
+            lay: core::mem::take(&mut self.lay),
+            obj: core::mem::replace(&mut self.obj, Obj::in_memory()),
+            srcs,
+            fns: core::mem::take(&mut self.fns),
+            data: core::mem::take(&mut self.data),
+            ext: core::mem::take(&mut self.ext),
+            files: core::mem::take(&mut self.files),
+            locs: core::mem::take(&mut self.locs),
+        }
+    }
+
+    fn put(&mut self, cx: Cx) {
+        self.lay = cx.lay;
+        self.obj = cx.obj;
+        self.fns = cx.fns;
+        self.data = cx.data;
+        self.ext = cx.ext;
+        self.files = cx.files;
+        self.locs = cx.locs;
+    }
+
+    /// Declare the functions and data added to the Tcx since last time.
+    fn declare_new(cx: &mut Cx) {
+        while cx.fns.len() < cx.tcx.fns.len() {
+            let i = cx.fns.len();
+            let f = &cx.tcx.fns[i];
+            let s = match f.kind {
+                FnKind::Extern => {
+                    let name = f.symbol.clone();
+                    cx.ext(&name)
+                }
+                FnKind::Local => {
+                    let global = cx.tcx.lang.entry == Some(FnId(i as u32));
+                    cx.obj.declare(f.symbol.as_bytes(), if global { Bind::Global } else { Bind::Local })
+                }
+            };
+            cx.fns.push(s);
+        }
+        while cx.data.len() < cx.tcx.data.len() {
+            let d = cx.tcx.data[cx.data.len()].clone();
+            let s = match d {
+                DataDef::Bytes(b) => {
+                    let s = cx.obj.declare(b"", Bind::Local);
+                    cx.obj.define_data(s, Sec::Rodata, &b, 1);
                     s
                 }
-            }
-            FnKind::Local => {
-                let global = tcx.lang.entry == Some(FnId(i as u32));
-                obj.declare(f.symbol.as_bytes(), if global { Bind::Global } else { Bind::Local })
-            }
-        };
-        fns.push(s);
+                DataDef::Loc { file, line, col } => cx.loc(file, line, col),
+                DataDef::Spec { fill, width, precision, flags, align, ty } => {
+                    let s = cx.obj.declare(b"", Bind::Local);
+                    let mut rec = [0u8; 16];
+                    rec[0..4].copy_from_slice(&fill.to_le_bytes());
+                    rec[4..8].copy_from_slice(&width.to_le_bytes());
+                    rec[8..12].copy_from_slice(&precision.to_le_bytes());
+                    rec[12] = flags;
+                    rec[13] = align;
+                    rec[14] = ty;
+                    cx.obj.define_data(s, Sec::Rodata, &rec, 4);
+                    s
+                }
+                DataDef::Extern(name) => cx.ext(&name),
+            };
+            cx.data.push(s);
+        }
     }
-    let mut cx = Cx { tcx, lay: Layouts::new(), obj, srcs, fns, data: Vec::new(), ext, files: Vec::new(), locs: Vec::new() };
-    let ndata = cx.tcx.data.len();
-    for i in 0..ndata {
-        let d = cx.tcx.data[i].clone();
-        let s = match d {
-            DataDef::Bytes(b) => {
-                let s = cx.obj.declare(b"", Bind::Local);
-                cx.obj.define_data(s, Sec::Rodata, &b, 1);
-                s
-            }
-            DataDef::Loc { file, line, col } => cx.loc(file, line, col),
-            DataDef::Spec { fill, width, precision, flags, align, ty } => {
-                let s = cx.obj.declare(b"", Bind::Local);
-                let mut rec = [0u8; 16];
-                rec[0..4].copy_from_slice(&fill.to_le_bytes());
-                rec[4..8].copy_from_slice(&width.to_le_bytes());
-                rec[8..12].copy_from_slice(&precision.to_le_bytes());
-                rec[12] = flags;
-                rec[13] = align;
-                rec[14] = ty;
-                cx.obj.define_data(s, Sec::Rodata, &rec, 4);
-                s
-            }
-            DataDef::Extern(name) => cx.ext(&name),
-        };
-        cx.data.push(s);
+
+    /// Lower one body into the object. `srcs[i]` is the text of
+    /// `FileId(i)`, for panic columns in chars (empty: columns in bytes).
+    pub fn add_body(&mut self, tcx: &mut Tcx, body: &Body, srcs: &[&[u8]]) -> Result<(), String> {
+        let opts = self.opts;
+        let mut cx = self.take(tcx, srcs);
+        Self::declare_new(&mut cx);
+        let r = Self::lower_one(&mut cx, body, &opts, &mut self.defined, &mut self.stats);
+        self.put(cx);
+        r
     }
-    let mut defined = alloc::vec![false; cx.fns.len()];
-    let mut stats = Stats::default();
-    for b in bodies {
+
+    fn lower_one(cx: &mut Cx, b: &Body, opts: &CgOpts, defined: &mut Vec<bool>, stats: &mut Stats) -> R<()> {
         let i = b.func.0 as usize;
         if i >= cx.fns.len() || cx.tcx.fns[i].kind != FnKind::Local {
             return Err(err("a body for a function that is not local"));
         }
+        if defined.len() <= i {
+            defined.resize(i + 1, false);
+        }
         if defined[i] {
             return Err(err("two bodies for one function"));
         }
-        let lir = if opts.lir { lower_body_lir(&mut cx, b) } else { Ok(None) };
+        let lir = if opts.lir { lower_body_lir(cx, b) } else { Ok(None) };
         let code = lir
             .and_then(|c| match c {
                 Some(c) => {
                     stats.lir_functions += 1;
                     Ok(c)
                 }
-                None => lower_body(&mut cx, b, opts),
+                None => lower_body(cx, b, opts),
             })
             .map_err(|mut e| {
-            e.push_str(" (in ");
-            e.push_str(&cx.tcx.fns[i].symbol);
-            e.push(')');
-            e
-        })?;
+                e.push_str(" (in ");
+                e.push_str(&cx.tcx.fns[i].symbol);
+                e.push(')');
+                e
+            })?;
         let sym = cx.fns[i];
         cx.obj.define_fn(sym, code, 2);
         defined[i] = true;
         stats.functions += 1;
+        Ok(())
     }
-    for (i, f) in cx.tcx.fns.iter().enumerate() {
-        if f.kind == FnKind::Local && !defined[i] {
-            let mut e = err("no body for ");
-            e.push_str(&f.symbol);
-            return Err(e);
+
+    /// Check that every local function has a body, add the helpers the
+    /// code uses, and write the object.
+    pub fn finish(mut self, tcx: &mut Tcx) -> Result<(Vec<u8>, Stats), String> {
+        let mut cx = self.take(tcx, &[]);
+        Self::declare_new(&mut cx);
+        for (i, f) in cx.tcx.fns.iter().enumerate() {
+            if f.kind == FnKind::Local && !self.defined.get(i).copied().unwrap_or(false) {
+                let mut e = err("no body for ");
+                e.push_str(&f.symbol);
+                return Err(e);
+            }
         }
+        if let Some(e) = cx.tcx.lang.entry {
+            if let Some(&s) = cx.fns.get(e.0 as usize) {
+                cx.obj.set_bind(s, Bind::Global);
+            }
+        }
+        mulo_helpers(&mut cx);
+        let mut stats = self.stats;
+        stats.text = cx.obj.text_len();
+        Ok((cx.obj.to_vec(), stats))
     }
-    mulo_helpers(&mut cx);
-    stats.text = cx.obj.text_len();
-    Ok((cx.obj.to_vec(), stats))
+}
+
+/// Compile the crate: one object with every body (a [`Session`] fed all
+/// of them). `srcs[i]` is the text of `FileId(i)`. Every `FnKind::Local`
+/// function must have a body.
+pub fn compile(tcx: &mut Tcx, bodies: &[Body], srcs: &[&[u8]], opts: &CgOpts) -> Result<(Vec<u8>, Stats), String> {
+    let mut s = Session::new(opts);
+    for b in bodies {
+        s.add_body(tcx, b, srcs)?;
+    }
+    s.finish(tcx)
 }
