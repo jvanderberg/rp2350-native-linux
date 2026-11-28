@@ -27,7 +27,7 @@ pub(super) fn new_synth(s: &mut Sema, name: &str, params: Vec<TyId>, ret: TyId, 
     let symbol = s.unique_symbol(name);
     let sym = s.sy.intern(name.as_bytes());
     let regions = crate::sema::rt::fresh_regions(&s.tcx, &params, ret);
-    s.tcx.fns.push(FnDef { name: sym, symbol, kind: FnKind::Local, params, ret, diverges: false, regions, span: Sp::default(), file: FileId(0) });
+    s.tcx.fns.push(FnDef { name: sym, symbol, kind: FnKind::Local, params, ret, diverges: false, regions, span: Sp::default(), file: FileId(0), generics: 0, copy_params: 0, instance_of: None });
     s.fninfo.push(FnInfo { src, body: None, file: FileId(0), scope: s.prelude, params: Vec::new(), self_ty: None, lts: None });
     let f = FnId(s.tcx.fns.len() as u32 - 1);
     s.synth.push(f);
@@ -102,7 +102,7 @@ pub fn finish_synthesized_fns(s: &mut Sema, sink: &mut dyn crate::sema::BodySink
         let p = s.p;
         let symbol = String::from("rs_user_main");
         let sym = s.sy.intern(b"rs_user_main");
-        s.tcx.fns.push(FnDef { name: sym, symbol, kind: FnKind::Local, params: Vec::new(), ret: p.i32_, diverges: false, regions: None, span: Sp::default(), file: FileId(0) });
+        s.tcx.fns.push(FnDef { name: sym, symbol, kind: FnKind::Local, params: Vec::new(), ret: p.i32_, diverges: false, regions: None, span: Sp::default(), file: FileId(0), generics: 0, copy_params: 0, instance_of: None });
         s.fninfo.push(FnInfo { src: FnSrc::Entry, body: None, file: FileId(0), scope: s.prelude, params: Vec::new(), self_ty: None, lts: None });
         let f = FnId(s.tcx.fns.len() as u32 - 1);
         s.tcx.lang.entry = Some(f);

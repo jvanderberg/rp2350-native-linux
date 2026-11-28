@@ -318,6 +318,7 @@ impl<'t> Cx<'t> {
                     _ => Err(err("call through a value that is not a fn pointer")),
                 }
             }
+            Callee::Generic(..) => Err(err("a generic call reached codegen")),
         }
     }
 
@@ -2142,6 +2143,7 @@ impl<'c, 't> Fx<'c, 't> {
                     self.a.blx(R12);
                 }
             }
+            Callee::Generic(..) => return Err(err("a generic call reached codegen")),
         }
         let dead = dest.proj.is_empty() && self.elided[dest.local.0 as usize];
         if let (Ret::Regs(_), false) = (abi.ret, dead) {

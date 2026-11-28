@@ -651,6 +651,18 @@ impl<'a> Printer<'a> {
                         self.operand(b, o);
                         self.s(")");
                     }
+                    Callee::Generic(f, targs) => {
+                        let sym = self.tcx.func(*f).symbol.clone();
+                        self.s(&sym);
+                        self.s("::<");
+                        for (i, &t) in targs.iter().enumerate() {
+                            if i > 0 {
+                                self.s(", ");
+                            }
+                            self.ty(t);
+                        }
+                        self.s(">");
+                    }
                 }
                 self.s("(");
                 for (i, a) in args.iter().enumerate() {

@@ -1,6 +1,8 @@
 # rsc M5: the semantic-analysis half (design note)
 
-Workstream E, for review before coding. Scope: plan section 9, M5 (generics and
+Workstream E. Approved with changes (review of 2026-11-28, folded in below:
+drop elaboration as an IR rewrite, drop glue from sema, the embedded-std
+budget, step 1's contract, `copy_params` in borrowck, text per step). Scope: plan section 9, M5 (generics and
 monomorphization, traits with static dispatch, bounds, minimal associated
 types, std-lite, Drop, derives, `mod` files, `.rmeta`, edition 2024 temporary
 scopes). The constraints are unchanged: no_std plus `alloc`, one body in
@@ -43,17 +45,26 @@ selecting an impl, and that knowledge is sema's. The flow:
    which may queue further instances. It drops `Drop` terminators of types
    that turn out to need no drop. The concrete body then goes to the sink.
 
-**Streaming.**
-- Generic bodies come through the sink by reference, for borrowck only
-  (a new `BodySink::generic_body(&mut self, tcx, sy, &Body)`). Sema then keeps
-  them in a **generic store**.
+**Streaming.** Every body goes the same way through the driver's sink:
+sema builds it, borrowck's `check_body` runs, then G's
+`elaborate(&Tcx, &mut Body)` rewrites its Drop terminators (flag locals,
+u8 assigns, SwitchInt on the flag, Drop). Only then does it go on: to codegen
+if concrete, back to sema if generic.
+- Generic bodies come through `BodySink::generic_body(&mut self, tcx, sy,
+  &mut Body)`: checked and elaborated in place, not lowered. Sema then keeps
+  them in a **generic store**, so the elaboration is part of every instance's
+  copy.
 - An instance is built as soon as both its generic body and its request
   exist; until then it waits in a worklist. At the end of the crate, the
   worklist runs to a fixpoint.
 - Polymorphic recursion stops at depth 64, with rustc's "reached the
   recursion limit while instantiating" error.
-- Instance bodies skip borrowck (the driver sees `instance_of`). One instance
-  is in flight at a time.
+- Instance bodies skip borrowck and elaboration (the driver sees
+  `instance_of`); instantiation drops only the Drops whose type needs no drop
+  after substitution. One instance is in flight at a time.
+- Borrowck of a generic body sees `copy_params`: a `T: Copy` value used twice
+  is copied, not moved (the builder emits `Operand::Copy` for it, and
+  `Tcx::is_copy_in` answers for `Param`).
 - RAM cost: the generic store holds the crate's generic bodies until the end
   (an estimate: 2–4 KiB of IR per method like `Vec::push`). Over a budget
   (256 KiB), the store spills to the SD IR store of plan 4.1 as LEB128 blobs.
@@ -105,6 +116,11 @@ selecting an impl, and that knowledge is sema's. The flow:
   instantiation.
 - Primitive, `str` and Option/Result impls stay compiler-known, mapped to the
   existing `rs_fmt_*` runtime calls with no source.
+
+**Drop glue** is IR sema synthesizes, as `rs.eq.N` is: `rs.drop.N` per
+concrete type, calling a user `impl Drop`'s `drop` first, then dropping the
+fields. Codegen lowers `TermKind::Drop` on a type to a call of its glue,
+found through `Tcx::drop_glue`.
 - `derive(Debug)` becomes a synthesized impl, like `rs.eq.N` today.
 
 ## 3. Std-lite: where it lives
@@ -133,8 +149,12 @@ grow together before the blob format exists.
 | Bodies | checked and built per used item, per compile | generic IR read per used item; non-generic code linked from `libstd.a` (tcc link +50–150 ms) |
 | rsc text | +std source (~60 KiB, rodata) | +loader and serializer (~15–25 KiB) |
 
-So `.rmeta` is the right end state, as you lean. It costs the blob format and
-loader, about 2–3k lines, which the generic store's SD spill needs anyway.
+So `.rmeta` is the right end state. It costs the blob format and loader,
+about 2–3k lines, which the generic store's SD spill needs anyway.
+**Budget:** at step 4 the board measures hello with minimal std headers; if
+embedded std adds more than 300 ms, `.rmeta` moves ahead of derives. Either
+way, collect takes std's headers from either source (source items or an
+`.rmeta` index) behind one interface.
 
 **Contents for M5.**
 - `Box<T>`, `Vec<T>` (new, push, pop, len, index, get, clear, extend_from_slice),
@@ -164,6 +184,7 @@ pub drop_fn: Option<FnId>,  // `impl Drop`'s `drop` (generic over the ADT's para
 // Tcx
 pub fn is_copy_in(&self, t: TyId, copy_params: u64) -> bool  // is_copy with Param(n) Copy iff bit n
 pub fn needs_drop(&self, t: TyId) -> Option<bool>  // None: depends on a Param
+pub drop_glue: Vec<(TyId, FnId)>,  // concrete type -> its rs.drop.N (sorted, with a lookup fn)
 ```
 
 **`ir/mod.rs`:**
@@ -177,9 +198,15 @@ NullaryOp(NullOp, TyId),    // NullOp::{SizeOf, AlignOf}: of a concrete type aft
 Offset,                     // raw pointer + count (elements), std-lite only
 ```
 
+**When.** Step 1 adds FnDef `generics`, `copy_params` and `instance_of`,
+AdtDef `generics`, `Tcx::is_copy_in` and `Callee::Generic`, with zero/None
+defaults in the other workstreams' constructors. The rest (Assoc,
+Callee::Trait, NullaryOp, Offset, drop_fn, needs_drop, drop_glue) waits for
+the step that needs it and is listed in that step's report.
+
 **Other changes:**
-- `BodySink::generic_body(&mut self, tcx, sy, body: &Body)` (sema's API):
-  borrowck only.
+- `BodySink::generic_body(&mut self, tcx, sy, body: &mut Body)` (sema's
+  API): borrowck and elaboration, no codegen.
 - `Options.load: Option<fn(&str) -> Option<Vec<u8>>>` for `mod foo;` files,
   read through the driver's `Sys`.
 - `Drop` terminators already exist. Sema emits them at scope ends and before
@@ -210,10 +237,11 @@ zero false rejects.
    it.
 
 **Risks:**
-- rsc text (344 KiB now, cap 768): traits and generics are about +80–120 KiB.
+- rsc text (416 KiB at M3's end, cap 768): traits and generics are about
+  +80–120 KiB. Each step reports the board text.
 - Instantiation time on the board, which is substitution only, with no
   re-check.
 - The generic store's RAM before the spill exists.
 
-Step 1 will report the instance count and the store size on the 1k and 10k
-corpus files.
+Step 1 reports the instance count and the store size on stress_1k and the
+11.3k-line file, and adds a borrowck case: a `T: Copy` value used twice.

@@ -213,6 +213,7 @@ impl Sema {
             has_drop: false,
             span: Sp::default(),
             file: FileId(0),
+            generics: params,
         });
         self.adtinfo.push(AdtInfo { derive_debug: true, derive_eq: true, display: None, debug_impl: None, ctors, params, lifetimes: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
@@ -230,6 +231,7 @@ impl Sema {
             has_drop: false,
             span: Sp::default(),
             file: FileId(0),
+            generics: 0,
         });
         self.adtinfo.push(AdtInfo { derive_debug: false, derive_eq: false, display: None, debug_impl: None, ctors: alloc::vec![CtorKind::Named], params: 0, lifetimes: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
@@ -442,6 +444,9 @@ impl Sema {
             regions: None,
             span: item.sp,
             file,
+            generics: 0,
+            copy_params: 0,
+            instance_of: None,
         });
         self.fninfo.push(FnInfo { src: FnSrc::User, body, file, scope, params: Vec::new(), self_ty, lts: None });
         FnId(self.tcx.fns.len() as u32 - 1)
@@ -473,7 +478,7 @@ impl Sema {
             }
         }
         let variants = vs.into_iter().map(|(n, d)| VariantDef { name: n, fields: Vec::new(), discr: d }).collect();
-        self.tcx.adts.push(AdtDef { name, kind, variants, is_copy: copy, has_drop: false, span: item.sp, file });
+        self.tcx.adts.push(AdtDef { name, kind, variants, is_copy: copy, has_drop: false, span: item.sp, file, generics: 0 });
         self.adtinfo.push(AdtInfo { derive_debug: debug, derive_eq: eq, display: None, debug_impl: None, ctors, params: 0, lifetimes: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }
