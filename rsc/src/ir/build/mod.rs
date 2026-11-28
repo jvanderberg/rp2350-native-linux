@@ -81,6 +81,26 @@ pub struct Scratch {
     locals: Vec<LocalDecl>,
 }
 
+impl Scratch {
+    /// Drops the buffers grown over `SCRATCH_MAX` bytes.
+    fn trim(&mut self) {
+        fn t<T>(v: &mut Vec<T>) {
+            if v.capacity() * core::mem::size_of::<T>() > SCRATCH_MAX {
+                *v = Vec::new();
+            }
+        }
+        t(&mut self.terms);
+        t(&mut self.heads);
+        t(&mut self.done);
+        t(&mut self.chunks);
+        t(&mut self.free);
+        t(&mut self.borrowed);
+        t(&mut self.locals);
+    }
+}
+
+/// The most each of the builder's buffers keeps between bodies.
+const SCRATCH_MAX: usize = 64 * 1024;
 const CHUNK: usize = 12;
 /// A terminated block whose statements take more than this keeps its
 /// (full) chunks until `finish`, which copies it once without the storage
@@ -201,7 +221,12 @@ impl<'a> B<'a> {
             let mut stmts = core::mem::take(&mut self.sc.done[i]);
             let (mut c, _, _) = self.sc.heads[i];
             if c == NONE {
+                // (small: the shrink is a small block's copy, and the body
+                // then goes on to borrowck and codegen at its exact size)
                 stmts.retain(|s| !marker(s));
+                if stmts.len() < stmts.capacity() {
+                    stmts.shrink_to_fit();
+                }
             } else {
                 // a big block still in chunks (or the open one): copied once
                 let mut count = stmts.iter().filter(|s| !marker(s)).count();
@@ -230,6 +255,9 @@ impl<'a> B<'a> {
         // the locals at their final size; the buffer goes back for the next body
         let exact = self.body.locals.as_slice().to_vec();
         self.sc.locals = core::mem::replace(&mut self.body.locals, exact);
+        // a big body's buffers are not kept: borrowck and codegen of this
+        // body come next, and most bodies are small
+        self.sc.trim();
         self.s.ir_scratch = core::mem::take(&mut self.sc);
         self.body
     }
