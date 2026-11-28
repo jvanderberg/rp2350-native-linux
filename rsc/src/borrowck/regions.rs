@@ -393,7 +393,15 @@ impl<'a> Gen<'_, 'a> {
     fn call(&mut self, func: &Callee, args: &[Operand], dest: &Place) {
         let tcx = self.cx.tcx;
         let Callee::Fn(f) = func else {
-            // Fn pointer types have no region slots: nothing is related.
+            // Fn pointer types have no region slots: nothing is related,
+            // which matters (and is noted) only if references go through.
+            let refs = args.iter().chain([&Operand::Move(dest.clone())]).any(|o| match o {
+                Operand::Copy(p) | Operand::Move(p) => self.cx.place_ty(p).is_some_and(|t| places::nregions(tcx, t.r.ty) > 0),
+                Operand::Const(_) => false,
+            });
+            if refs {
+                self.rep.unchecked(super::UNCHECKED_FNPTR, self.cx.body.span, "unchecked: a call through a fn pointer; its lifetimes are not related");
+            }
             return;
         };
         let Some(fd) = tcx.fns.get(f.0 as usize) else {
