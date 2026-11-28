@@ -1,0 +1,903 @@
+//! Pass 1: items. Defines every item's name in its module or block scope,
+//! resolves `use`, then resolves the headers (ADT fields, function
+//! signatures, const types, impl blocks) into `Tcx`. The same code runs on
+//! the items of a block when type checking reaches it, against that body's
+//! arena.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use super::infer::Infer;
+use super::*;
+use crate::diag::FileId;
+use crate::syntax::ast::{
+    self, Ast, AttrKind, Body as AstBody, GenericArg, GenericArgs, ItemId, ItemKind, Meta, Mutability, PatKind,
+    PathId, SelfKind as AstSelf, UseKind, UseTreeId, VariantData,
+};
+use crate::syntax::intern::sym;
+use crate::ty::{AdtDef, AdtKind, FieldDef, FnDef, FnKind, VariantDef};
+
+/// Headers waiting for every name to be defined.
+#[derive(Default)]
+pub struct Pending {
+    fns: Vec<(ItemId, FnId, ScopeId, Option<TyId>)>,
+    adts: Vec<(ItemId, AdtId, ScopeId)>,
+    consts: Vec<(ItemId, ConstId, ScopeId, Option<TyId>)>,
+    uses: Vec<(UseTreeId, ScopeId)>,
+    impls: Vec<(ItemId, ScopeId, String)>,
+}
+
+pub fn mutbl(m: Mutability) -> Mutbl {
+    match m {
+        Mutability::Not => Mutbl::Not,
+        Mutability::Mut => Mutbl::Mut,
+    }
+}
+
+impl Sema {
+    pub fn collect_crate(&mut self, ast: &Ast, pf: &crate::syntax::ParsedFile) {
+        self.init_prelude();
+        let root_scope = self.new_scope(None, ModId(0));
+        self.mods.push(ModInfo { scope: root_scope, parent: None, path: String::new() });
+        let mut pend = Pending::default();
+        let items: Vec<ItemId> = ast.list(pf.items).to_vec();
+        self.define_items(ast, &items, root_scope, "", pf.file, false, &mut pend);
+        self.finish_items(ast, pf.file, &mut pend);
+        // fn main
+        let main = self.sy.intern(b"main");
+        match self.lookup_in(root_scope, main, Ns::Value) {
+            Some(Def::Fn(f)) => self.tcx.lang.main = Some(f),
+            _ => self.error(pf.file, Sp::default(), Some("E0601"), String::from("`main` function not found in crate")),
+        }
+    }
+
+    /// Option, Result and the primitive types, in the prelude scope.
+    fn init_prelude(&mut self) {
+        let pre = self.new_scope(None, ModId(0));
+        self.prelude = pre;
+        let f = FileId(0);
+        let p = self.p;
+        let prims: [(&[u8], TyId); 17] = [
+            (b"bool", p.bool_),
+            (b"char", p.char_),
+            (b"str", p.str_),
+            (b"i8", p.i8_),
+            (b"i16", p.i16_),
+            (b"i32", p.i32_),
+            (b"i64", p.i64_),
+            (b"isize", p.isize_),
+            (b"u8", p.u8_),
+            (b"u16", p.u16_),
+            (b"u32", p.u32_),
+            (b"u64", p.u64_),
+            (b"usize", p.usize_),
+            (b"f32", p.f32_),
+            (b"f64", p.f64_),
+            (b"i128", p.never),
+            (b"u128", p.never),
+        ];
+        for (n, t) in prims.iter() {
+            if *t == p.never {
+                continue; // i128/u128: not in the subset; "cannot find type"
+            }
+            let s = self.sy.intern(n);
+            self.define(pre, s, Ns::Type, Def::Prim(*t), f, Sp::default());
+        }
+        let t0 = self.ty(TyKind::Param(0));
+        let t1 = self.ty(TyKind::Param(1));
+        let opt = self.builtin_enum(b"Option", &[(b"None", None), (b"Some", Some(t0))], 1);
+        let res = self.builtin_enum(b"Result", &[(b"Ok", Some(t0)), (b"Err", Some(t1))], 2);
+        self.tcx.lang.option = Some(opt);
+        self.tcx.lang.result = Some(res);
+        for (a, vs) in [(opt, [&b"None"[..], b"Some"]), (res, [&b"Ok"[..], b"Err"])] {
+            let n = self.tcx.adt(a).name;
+            self.define(pre, n, Ns::Type, Def::Adt(a), f, Sp::default());
+            for (i, v) in vs.iter().enumerate() {
+                let s = self.sy.intern(v);
+                self.define(pre, s, Ns::Value, Def::Variant(a, i as u32), f, Sp::default());
+            }
+        }
+    }
+
+    fn builtin_enum(&mut self, name: &[u8], vs: &[(&[u8], Option<TyId>)], params: u32) -> AdtId {
+        let mut variants = Vec::new();
+        let mut ctors = Vec::new();
+        for (i, (n, f)) in vs.iter().enumerate() {
+            let fields = match f {
+                Some(t) => alloc::vec![FieldDef { name: None, ty: *t }],
+                None => Vec::new(),
+            };
+            ctors.push(if f.is_some() { CtorKind::Tuple } else { CtorKind::Unit });
+            variants.push(VariantDef { name: self.sy.intern(n), fields, discr: i as i64 });
+        }
+        let name = self.sy.intern(name);
+        self.tcx.adts.push(AdtDef {
+            name,
+            kind: AdtKind::Enum,
+            variants,
+            is_copy: true,
+            has_drop: false,
+            span: Sp::default(),
+            file: FileId(0),
+        });
+        self.adtinfo.push(AdtInfo { derive_debug: true, derive_eq: true, ctors, params });
+        AdtId(self.tcx.adts.len() as u32 - 1)
+    }
+
+    /// A synthetic struct for the runtime records the IR builds.
+    pub fn synthetic_struct(&mut self, name: &[u8], fields: &[(&[u8], TyId)]) -> AdtId {
+        let fs = fields.iter().map(|(n, t)| FieldDef { name: Some(self.sy.intern(n)), ty: *t }).collect();
+        let name = self.sy.intern(name);
+        self.tcx.adts.push(AdtDef {
+            name,
+            kind: AdtKind::Struct,
+            variants: alloc::vec![VariantDef { name, fields: fs, discr: 0 }],
+            is_copy: true,
+            has_drop: false,
+            span: Sp::default(),
+            file: FileId(0),
+        });
+        self.adtinfo.push(AdtInfo { derive_debug: false, derive_eq: false, ctors: alloc::vec![CtorKind::Named], params: 0 });
+        AdtId(self.tcx.adts.len() as u32 - 1)
+    }
+
+    /// The items of a block, collected when type checking enters it.
+    /// Returns the block's item scope (or `parent` if it has no items).
+    pub fn collect_block_items(&mut self, ast: &Ast, items: &[ItemId], parent: ScopeId, prefix: &str, file: FileId) -> ScopeId {
+        if items.is_empty() {
+            return parent;
+        }
+        let m = self.module_of(parent);
+        let sc = self.new_scope(Some(parent), m);
+        let mut pend = Pending::default();
+        self.define_items(ast, items, sc, prefix, file, true, &mut pend);
+        self.finish_items(ast, file, &mut pend);
+        sc
+    }
+
+    fn finish_items(&mut self, ast: &Ast, file: FileId, pend: &mut Pending) {
+        // uses: twice, so a use of a name another use brings in resolves
+        let uses = core::mem::take(&mut pend.uses);
+        let mut left = Vec::new();
+        for &(u, sc) in uses.iter() {
+            if !self.use_tree(ast, u, sc, None, file, false) {
+                left.push((u, sc));
+            }
+        }
+        for &(u, sc) in left.iter() {
+            self.use_tree(ast, u, sc, None, file, true);
+        }
+        let consts = core::mem::take(&mut pend.consts);
+        for &(it, c, sc, self_ty) in consts.iter() {
+            let item = ast[it];
+            let ty = match item.kind {
+                ItemKind::Const(t, _) | ItemKind::Static(_, t, _) => t,
+                _ => continue,
+            };
+            let t = self.resolve_ty(ast, ty, sc, self_ty, file, None);
+            self.consts[c.0 as usize].ty = t;
+        }
+        for &(it, a, sc) in core::mem::take(&mut pend.adts).iter() {
+            self.adt_header(ast, it, a, sc);
+        }
+        for (it, sc, prefix) in core::mem::take(&mut pend.impls).into_iter() {
+            self.impl_header(ast, it, sc, &prefix, pend);
+        }
+        // associated consts of the impls
+        for &(it, c, sc, self_ty) in core::mem::take(&mut pend.consts).iter() {
+            let item = ast[it];
+            let ty = match item.kind {
+                ItemKind::Const(t, _) | ItemKind::Static(_, t, _) => t,
+                _ => continue,
+            };
+            let t = self.resolve_ty(ast, ty, sc, self_ty, file, None);
+            self.consts[c.0 as usize].ty = t;
+        }
+        for &(it, f, sc, self_ty) in core::mem::take(&mut pend.fns).iter() {
+            self.fn_header(ast, it, f, sc, self_ty);
+        }
+    }
+
+    /// Defines the names of `items` in `scope`; headers go to `pend`.
+    #[allow(clippy::too_many_arguments)]
+    fn define_items(&mut self, ast: &Ast, items: &[ItemId], scope: ScopeId, prefix: &str, file: FileId, in_body: bool, pend: &mut Pending) {
+        for &it in items {
+            let item = ast[it];
+            let sp = item.sp;
+            match item.kind {
+                ItemKind::Fn(fd) => {
+                    let name = item.name.unwrap_or(sym::UNDERSCORE);
+                    let f = self.new_fn(ast, it, fd, name, prefix, file, scope, None);
+                    self.define(scope, name, Ns::Value, Def::Fn(f), file, sp);
+                    pend.fns.push((it, f, scope, None));
+                }
+                ItemKind::Struct(g, data) => {
+                    let name = item.name.unwrap_or(sym::UNDERSCORE);
+                    if self.has_generics(ast, g) {
+                        self.unsupported(file, sp, "a generic struct (until M5)");
+                        continue;
+                    }
+                    let ctor = match data {
+                        VariantData::Unit => CtorKind::Unit,
+                        VariantData::Tuple(_) => CtorKind::Tuple,
+                        VariantData::Named(_) => CtorKind::Named,
+                    };
+                    let a = self.new_adt(ast, it, name, AdtKind::Struct, alloc::vec![(name, 0)], alloc::vec![ctor], file);
+                    self.define(scope, name, Ns::Type, Def::Adt(a), file, sp);
+                    if ctor != CtorKind::Named {
+                        self.define(scope, name, Ns::Value, Def::Variant(a, 0), file, sp);
+                    }
+                    pend.adts.push((it, a, scope));
+                }
+                ItemKind::Enum(g, vs) => {
+                    let name = item.name.unwrap_or(sym::UNDERSCORE);
+                    if self.has_generics(ast, g) {
+                        self.unsupported(file, sp, "a generic enum (until M5)");
+                        continue;
+                    }
+                    let mut names = Vec::new();
+                    let mut ctors = Vec::new();
+                    for (i, v) in ast.list(vs).iter().enumerate() {
+                        names.push((v.name, i as i64));
+                        ctors.push(match v.data {
+                            VariantData::Unit => CtorKind::Unit,
+                            VariantData::Tuple(_) => CtorKind::Tuple,
+                            VariantData::Named(_) => CtorKind::Named,
+                        });
+                    }
+                    let a = self.new_adt(ast, it, name, AdtKind::Enum, names, ctors, file);
+                    self.define(scope, name, Ns::Type, Def::Adt(a), file, sp);
+                    pend.adts.push((it, a, scope));
+                }
+                ItemKind::Const(_, body) | ItemKind::Static(Mutability::Not, _, body) => {
+                    let name = item.name.unwrap_or(sym::UNDERSCORE);
+                    let c = self.new_const(ast, name, body, file, scope, None, sp);
+                    self.define(scope, name, Ns::Value, Def::Const(c), file, sp);
+                    pend.consts.push((it, c, scope, None));
+                }
+                ItemKind::Static(Mutability::Mut, ..) => self.unsupported(file, sp, "`static mut`"),
+                ItemKind::Mod(Some(list)) => {
+                    if in_body {
+                        self.unsupported(file, sp, "a module inside a function body");
+                        continue;
+                    }
+                    let name = item.name.unwrap_or(sym::UNDERSCORE);
+                    let parent = self.module_of(scope);
+                    let m = ModId(self.mods.len() as u32);
+                    let sc = self.new_scope(None, m);
+                    let path = cat(&[prefix, self.sy.str(name), "."]);
+                    self.mods.push(ModInfo { scope: sc, parent: Some(parent), path: path.clone() });
+                    self.define(scope, name, Ns::Type, Def::Mod(m), file, sp);
+                    let items: Vec<ItemId> = ast.list(list).to_vec();
+                    self.define_items(ast, &items, sc, &path, file, false, pend);
+                }
+                ItemKind::Mod(None) => self.unsupported(file, sp, "`mod NAME;` (a module in its own file, Tier 2)"),
+                ItemKind::Use(u) => pend.uses.push((u, scope)),
+                ItemKind::Impl(im) => {
+                    if in_body {
+                        self.unsupported(file, sp, "an `impl` inside a function body");
+                        continue;
+                    }
+                    let _ = im;
+                    pend.impls.push((it, scope, String::from(prefix)));
+                }
+                ItemKind::Trait(_) => self.unsupported(file, sp, "a trait (until M5)"),
+                ItemKind::TypeAlias(_) => self.unsupported(file, sp, "a type alias"),
+                ItemKind::Union(..) => self.unsupported(file, sp, "a union"),
+                ItemKind::ExternCrate(_) => self.unsupported(file, sp, "`extern crate`"),
+                ItemKind::ForeignMod(..) => self.unsupported(file, sp, "an `extern` block"),
+                ItemKind::Macro(_) => self.unsupported(file, sp, "a macro definition or item macro"),
+                ItemKind::Err => {}
+            }
+        }
+    }
+
+    fn has_generics(&self, ast: &Ast, g: Option<ast::GenericsId>) -> bool {
+        let g = ast.generics(g);
+        ast.list(g.params).iter().any(|p| !matches!(p.kind, ast::GenericParamKind::Lifetime(_)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_fn(&mut self, ast: &Ast, it: ItemId, fd: ast::FnId, name: Sym, prefix: &str, file: FileId, scope: ScopeId, self_ty: Option<TyId>) -> FnId {
+        let item = ast[it];
+        let decl = ast[fd];
+        let base = cat(&["rs.", prefix, self.sy.str(name)]);
+        let symbol = self.unique_symbol(&base);
+        let body = match decl.body {
+            Some(b) => match ast[b] {
+                AstBody::Lazy(sp) => Some(sp),
+                AstBody::Parsed(_) => None,
+            },
+            None => None,
+        };
+        let unit = self.p.unit;
+        self.tcx.fns.push(FnDef {
+            name,
+            symbol,
+            kind: FnKind::Local,
+            params: Vec::new(),
+            ret: unit,
+            diverges: false,
+            regions: None,
+            span: item.sp,
+            file,
+        });
+        self.fninfo.push(FnInfo { src: FnSrc::User, body, file, scope, params: Vec::new(), self_ty });
+        FnId(self.tcx.fns.len() as u32 - 1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_adt(&mut self, ast: &Ast, it: ItemId, name: Sym, kind: AdtKind, vs: Vec<(Sym, i64)>, ctors: Vec<CtorKind>, file: FileId) -> AdtId {
+        let item = ast[it];
+        let (mut debug, mut copy, mut eq) = (false, false, false);
+        for a in ast.list(item.attrs) {
+            if let AttrKind::Normal { meta: Some(m), .. } = a.kind {
+                if let Meta::List(p, list) = ast[m] {
+                    if self.path_is(ast, p, b"derive") {
+                        for &mi in ast.list(list) {
+                            if let Meta::Word(w) = ast[mi] {
+                                let segs = ast.list(ast[w].segs);
+                                if let Some(last) = segs.last() {
+                                    match self.sy.get(last.name) {
+                                        b"Debug" => debug = true,
+                                        b"Copy" => copy = true,
+                                        b"PartialEq" => eq = true,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let variants = vs.into_iter().map(|(n, d)| VariantDef { name: n, fields: Vec::new(), discr: d }).collect();
+        self.tcx.adts.push(AdtDef { name, kind, variants, is_copy: copy, has_drop: false, span: item.sp, file });
+        self.adtinfo.push(AdtInfo { derive_debug: debug, derive_eq: eq, ctors, params: 0 });
+        AdtId(self.tcx.adts.len() as u32 - 1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_const(&mut self, ast: &Ast, name: Sym, body: Option<ast::BodyId>, file: FileId, scope: ScopeId, self_ty: Option<TyId>, sp: Sp) -> ConstId {
+        let body = match body {
+            Some(b) => match ast[b] {
+                AstBody::Lazy(s) => Some(s),
+                AstBody::Parsed(_) => None,
+            },
+            None => None,
+        };
+        if body.is_none() {
+            self.error(file, sp, None, String::from("a constant needs a value"));
+        }
+        let unit = self.p.unit;
+        self.consts.push(ConstInfo { name, ty: unit, body, file, scope, self_ty, val: CState::Todo, sp });
+        ConstId(self.consts.len() as u32 - 1)
+    }
+
+    fn path_is(&self, ast: &Ast, p: PathId, name: &[u8]) -> bool {
+        let segs = ast.list(ast[p].segs);
+        segs.len() == 1 && self.sy.get(segs[0].name) == name
+    }
+
+    // ------------------------------------------------------------ use
+
+    /// Resolves one use tree into `scope`. With `report` false, failures
+    /// are left for a second round.
+    fn use_tree(&mut self, ast: &Ast, u: UseTreeId, scope: ScopeId, base: Option<Def>, file: FileId, report: bool) -> bool {
+        let tree = ast[u];
+        let segs: Vec<ast::PathSeg> = ast.list(ast[tree.prefix].segs).to_vec();
+        let mut cur = base;
+        for (i, seg) in segs.iter().enumerate() {
+            let last = i + 1 == segs.len();
+            if last {
+                if let UseKind::Simple(rename) = tree.kind {
+                    let name = rename.unwrap_or(seg.name);
+                    let mut found = false;
+                    for ns in [Ns::Type, Ns::Value] {
+                        if let Some(d) = self.use_step(cur, seg.name, scope, ns) {
+                            if name != sym::UNDERSCORE {
+                                self.define(scope, name, ns, d, file, tree.sp);
+                            }
+                            found = true;
+                        }
+                    }
+                    if !found && report {
+                        let m = cat(&["unresolved import `", self.sy.str(seg.name), "`"]);
+                        self.error(file, seg.sp, Some("E0432"), m);
+                    }
+                    return found || report;
+                }
+            }
+            match self.use_step(cur, seg.name, scope, Ns::Type) {
+                Some(d) => cur = Some(d),
+                None => {
+                    if report {
+                        let m = cat(&["unresolved import `", self.sy.str(seg.name), "`"]);
+                        self.error(file, seg.sp, Some("E0432"), m);
+                    }
+                    return report;
+                }
+            }
+        }
+        match tree.kind {
+            UseKind::Glob => {
+                match cur {
+                    Some(Def::Mod(m)) => {
+                        let sc = self.mods[m.0 as usize].scope;
+                        let names = self.scopes[sc.0 as usize].names.clone();
+                        for (n, ns, d) in names {
+                            if self.lookup_in(scope, n, ns).is_none() {
+                                self.define(scope, n, ns, d, file, tree.sp);
+                            }
+                        }
+                    }
+                    Some(Def::Adt(a)) if self.tcx.adt(a).kind == AdtKind::Enum => {
+                        let n = self.tcx.adt(a).variants.len();
+                        for v in 0..n {
+                            let name = self.tcx.adt(a).variants[v].name;
+                            if self.lookup_in(scope, name, Ns::Value).is_none() {
+                                self.define(scope, name, Ns::Value, Def::Variant(a, v as u32), file, tree.sp);
+                            }
+                        }
+                    }
+                    _ => {
+                        if !report {
+                            return false;
+                        }
+                        self.unsupported(file, tree.sp, "this glob import");
+                    }
+                }
+                true
+            }
+            UseKind::Nested(list) => {
+                let mut ok = true;
+                for &sub in ast.list(list) {
+                    ok &= self.use_tree(ast, sub, scope, cur, file, report);
+                }
+                ok
+            }
+            UseKind::Simple(_) => true,
+        }
+    }
+
+    fn use_step(&self, cur: Option<Def>, name: Sym, scope: ScopeId, ns: Ns) -> Option<Def> {
+        match cur {
+            None => {
+                if name == sym::CRATE {
+                    return Some(Def::Mod(ModId(0)));
+                }
+                if name == sym::SELF_LOWER {
+                    return Some(Def::Mod(self.module_of(scope)));
+                }
+                if name == sym::SUPER {
+                    return self.mods[self.module_of(scope).0 as usize].parent.map(Def::Mod);
+                }
+                self.lookup(scope, name, ns)
+            }
+            Some(Def::Mod(m)) => {
+                if name == sym::SUPER {
+                    return self.mods[m.0 as usize].parent.map(Def::Mod);
+                }
+                if name == sym::SELF_LOWER {
+                    return Some(Def::Mod(m));
+                }
+                self.lookup_in(self.mods[m.0 as usize].scope, name, ns)
+            }
+            Some(Def::Adt(a)) => {
+                let ad = self.tcx.adt(a);
+                if ad.kind != AdtKind::Enum {
+                    return None;
+                }
+                ad.variants.iter().position(|v| v.name == name).map(|v| Def::Variant(a, v as u32))
+            }
+            _ => None,
+        }
+    }
+
+    // ------------------------------------------------------------ headers
+
+    fn adt_header(&mut self, ast: &Ast, it: ItemId, a: AdtId, sc: ScopeId) {
+        let item = ast[it];
+        let file = item.file;
+        if let ItemKind::Enum(_, vs) = item.kind {
+            let mut next: i64 = 0;
+            let isz = self.p.isize_;
+            for (i, v) in ast.list(vs).to_vec().iter().enumerate() {
+                let d = match v.disc {
+                    Some(e) => match self.eval_in(ast, e, sc, None, file, isz) {
+                        Some(CVal::Int(x)) => x as i64,
+                        _ => next,
+                    },
+                    None => next,
+                };
+                if self.tcx.adts[a.0 as usize].variants[..i].iter().any(|x| x.discr == d) {
+                    self.error(file, v.sp, Some("E0081"), String::from("discriminant value assigned more than once"));
+                }
+                self.tcx.adts[a.0 as usize].variants[i].discr = d;
+                next = d.wrapping_add(1);
+            }
+        }
+        let datas: Vec<VariantData> = match item.kind {
+            ItemKind::Struct(_, d) => alloc::vec![d],
+            ItemKind::Enum(_, vs) => ast.list(vs).iter().map(|v| v.data).collect(),
+            _ => return,
+        };
+        for (vi, d) in datas.iter().enumerate() {
+            let fl = match *d {
+                VariantData::Unit => continue,
+                VariantData::Tuple(l) | VariantData::Named(l) => l,
+            };
+            let mut fields = Vec::new();
+            for f in ast.list(fl) {
+                let t = self.resolve_ty(ast, f.ty, sc, None, file, None);
+                if let Some(n) = f.name {
+                    if fields.iter().any(|x: &FieldDef| x.name == Some(n)) {
+                        let m = cat(&["field `", self.sy.str(n), "` is already declared"]);
+                        self.error(file, f.sp, Some("E0124"), m);
+                    }
+                }
+                fields.push(FieldDef { name: f.name, ty: t });
+            }
+            self.tcx.adts[a.0 as usize].variants[vi].fields = fields;
+        }
+    }
+
+    fn impl_header(&mut self, ast: &Ast, it: ItemId, sc: ScopeId, prefix: &str, pend: &mut Pending) {
+        let item = ast[it];
+        let file = item.file;
+        let ItemKind::Impl(im) = item.kind else { return };
+        let im = ast[im];
+        if im.trait_ref.is_some() {
+            self.unsupported(file, item.sp, "a trait impl (until M5)");
+            return;
+        }
+        if self.has_generics(ast, im.generics) {
+            self.unsupported(file, item.sp, "a generic impl (until M5)");
+            return;
+        }
+        let self_ty = self.resolve_ty(ast, im.self_ty, sc, None, file, None);
+        let adt = match *self.kind(self_ty) {
+            TyKind::Adt(a, _) if self.adtinfo[a.0 as usize].params == 0 => a,
+            _ => {
+                let m = cat(&["cannot define inherent `impl` for `", &self.ty_str(self_ty), "`"]);
+                self.error(file, item.sp, Some("E0116"), m);
+                return;
+            }
+        };
+        let tname = String::from(self.sy.str(self.tcx.adt(adt).name));
+        let pre = cat(&[prefix, &tname, "."]);
+        for &sub in ast.list(im.items) {
+            let si = ast[sub];
+            let name = si.name.unwrap_or(sym::UNDERSCORE);
+            if self.methods.iter().any(|m| m.adt == adt && m.name == name) {
+                let m = cat(&["duplicate definitions with name `", self.sy.str(name), "`"]);
+                self.error(file, si.sp, Some("E0592"), m);
+                continue;
+            }
+            match si.kind {
+                ItemKind::Fn(fd) => {
+                    let f = self.new_fn(ast, sub, fd, name, &pre, file, sc, Some(self_ty));
+                    let sk = match ast[fd].self_param {
+                        None => SelfKind::None,
+                        Some(sp) => match sp.kind {
+                            AstSelf::Value => SelfKind::Value,
+                            AstSelf::Ref(_, Mutability::Not) => SelfKind::Ref,
+                            AstSelf::Ref(_, Mutability::Mut) => SelfKind::RefMut,
+                            AstSelf::Explicit(_) => {
+                                self.unsupported(file, sp.sp, "an explicit `self` type");
+                                SelfKind::Value
+                            }
+                        },
+                    };
+                    self.methods.push(Method { adt, name, def: Def::Fn(f), self_kind: sk });
+                    pend.fns.push((sub, f, sc, Some(self_ty)));
+                }
+                ItemKind::Const(_, body) => {
+                    let c = self.new_const(ast, name, body, file, sc, Some(self_ty), si.sp);
+                    self.methods.push(Method { adt, name, def: Def::Const(c), self_kind: SelfKind::None });
+                    pend.consts.push((sub, c, sc, Some(self_ty)));
+                }
+                _ => self.unsupported(file, si.sp, "this item in an impl"),
+            }
+        }
+    }
+
+    fn fn_header(&mut self, ast: &Ast, it: ItemId, f: FnId, sc: ScopeId, self_ty: Option<TyId>) {
+        let item = ast[it];
+        let file = item.file;
+        let ItemKind::Fn(fd) = item.kind else { return };
+        let decl = ast[fd];
+        if self.has_generics(ast, decl.generics) {
+            self.unsupported(file, item.sp, "a generic function (until M5)");
+            return;
+        }
+        if decl.quals.is_async {
+            self.unsupported(file, item.sp, "an `async fn`");
+        }
+        if decl.quals.abi.is_some() || decl.variadic {
+            self.unsupported(file, item.sp, "an `extern` function");
+        }
+        if decl.body.is_none() {
+            self.error(file, item.sp, None, String::from("free function without a body"));
+        }
+        let mut params = Vec::new();
+        let mut infos = Vec::new();
+        if let Some(sp) = decl.self_param {
+            let st = self_ty.unwrap_or(self.p.unit);
+            let t = match sp.kind {
+                AstSelf::Value => st,
+                AstSelf::Ref(_, m) => self.ty(TyKind::Ref(mutbl(m), st)),
+                AstSelf::Explicit(t) => self.resolve_ty(ast, t, sc, self_ty, file, None),
+            };
+            params.push(t);
+            infos.push(ParamInfo { name: Some(sym::SELF_LOWER), mutable: sp.mutbl == Mutability::Mut, sp: sp.sp });
+        }
+        for p in ast.list(decl.params) {
+            let t = self.resolve_ty(ast, p.ty, sc, self_ty, file, None);
+            params.push(t);
+            let pat = ast[p.pat];
+            let info = match pat.kind {
+                PatKind::Ident { by_ref: false, mutbl, name, sub: None } => {
+                    ParamInfo { name: Some(name), mutable: mutbl == Mutability::Mut, sp: pat.sp }
+                }
+                PatKind::Wild => ParamInfo { name: None, mutable: false, sp: pat.sp },
+                _ => {
+                    self.unsupported(file, pat.sp, "a pattern in a parameter");
+                    ParamInfo { name: None, mutable: false, sp: pat.sp }
+                }
+            };
+            infos.push(info);
+        }
+        let ret = match decl.ret {
+            Some(t) => self.resolve_ty(ast, t, sc, self_ty, file, None),
+            None => self.p.unit,
+        };
+        let fdef = &mut self.tcx.fns[f.0 as usize];
+        fdef.params = params;
+        fdef.ret = ret;
+        fdef.diverges = ret == self.p.never;
+        self.fninfo[f.0 as usize].params = infos;
+        if self.fninfo[f.0 as usize].body.is_some() {
+            self.queue.push(f);
+        }
+    }
+
+    // ------------------------------------------------------------ paths and types
+
+    /// Resolves a path to a definition in namespace `ns` (the last segment's;
+    /// earlier ones are in the type namespace). Reports E0412/E0425/E0433.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_path(&mut self, ast: &Ast, p: PathId, scope: ScopeId, ns: Ns, self_ty: Option<TyId>, file: FileId, report: bool) -> Option<Def> {
+        let path = ast[p];
+        if path.qself.is_some() {
+            if report {
+                self.unsupported(file, ast.path_sp(p), "a qualified path");
+            }
+            return None;
+        }
+        let segs = ast.list(path.segs);
+        let n = segs.len();
+        let mut cur: Option<Def> = None;
+        // `std::process::exit` and `core::...`
+        if n >= 2 && matches!(self.sy.get(segs[0].name), b"std" | b"core") && self.lookup(scope, segs[0].name, Ns::Type).is_none() {
+            let names: Vec<&[u8]> = segs.iter().map(|s| self.sy.get(s.name)).collect();
+            if names[1..] == [&b"process"[..], b"exit"] && ns == Ns::Value {
+                return Some(Def::Exit);
+            }
+            // `std::i32::MAX`: the primitive's module
+            if n == 3 {
+                if let Some(Def::Prim(t)) = self.lookup(self.prelude, segs[1].name, Ns::Type) {
+                    if let Some(c) = self.prim_const(t, segs[2].name) {
+                        return Some(Def::Const(c));
+                    }
+                }
+            }
+            if report {
+                self.unsupported(file, ast.path_sp(p), "this part of the standard library");
+            }
+            return None;
+        }
+        for (i, seg) in segs.iter().enumerate() {
+            let last = i + 1 == n;
+            let want = if last { ns } else { Ns::Type };
+            let next = match cur {
+                None if path.global => self.lookup_in(self.mods[0].scope, seg.name, want),
+                None => {
+                    if seg.name == sym::CRATE {
+                        Some(Def::Mod(ModId(0)))
+                    } else if seg.name == sym::SELF_LOWER && !last {
+                        Some(Def::Mod(self.module_of(scope)))
+                    } else if seg.name == sym::SUPER {
+                        self.mods[self.module_of(scope).0 as usize].parent.map(Def::Mod)
+                    } else if seg.name == sym::SELF_UPPER {
+                        match self_ty {
+                            Some(t) => match *self.kind(t) {
+                                TyKind::Adt(a, _) if want == Ns::Type => Some(Def::Adt(a)),
+                                // `Self(..)` / `Self` as a constructor
+                                TyKind::Adt(a, _) if self.tcx.adt(a).kind == AdtKind::Struct => {
+                                    match self.adtinfo[a.0 as usize].ctors[0] {
+                                        CtorKind::Named => None,
+                                        _ => Some(Def::Variant(a, 0)),
+                                    }
+                                }
+                                _ => Some(Def::Prim(t)),
+                            },
+                            None => {
+                                if report {
+                                    self.error(file, seg.sp, Some("E0411"), String::from("cannot find type `Self` in this scope"));
+                                }
+                                return None;
+                            }
+                        }
+                    } else {
+                        self.lookup(scope, seg.name, want)
+                    }
+                }
+                Some(Def::Mod(m)) => {
+                    if seg.name == sym::SUPER {
+                        self.mods[m.0 as usize].parent.map(Def::Mod)
+                    } else {
+                        self.lookup_in(self.mods[m.0 as usize].scope, seg.name, want)
+                    }
+                }
+                Some(Def::Adt(a)) => {
+                    let ad = self.tcx.adt(a);
+                    let v = if ad.kind == AdtKind::Enum { ad.variants.iter().position(|v| v.name == seg.name) } else { None };
+                    match v {
+                        Some(v) => Some(Def::Variant(a, v as u32)),
+                        None if want == Ns::Value || !last => {
+                            self.methods.iter().find(|m| m.adt == a && m.name == seg.name).map(|m| m.def)
+                        }
+                        None => None,
+                    }
+                }
+                Some(Def::Prim(t)) => self.prim_const(t, seg.name).map(Def::Const),
+                Some(_) => None,
+            };
+            match next {
+                Some(d) => cur = Some(d),
+                None => {
+                    if report {
+                        let nm = self.sy.str(seg.name);
+                        let (code, what) = if !last {
+                            ("E0433", "failed to resolve: use of undeclared type or module `")
+                        } else if ns == Ns::Type {
+                            ("E0412", "cannot find type `")
+                        } else if i > 0 {
+                            ("E0599", "no function or associated item named `")
+                        } else {
+                            ("E0425", "cannot find value `")
+                        };
+                        let m = cat(&[what, nm, if i > 0 && last && ns == Ns::Value { "` found" } else { "` in this scope" }]);
+                        self.error(file, seg.sp, Some(code), m);
+                    }
+                    return None;
+                }
+            }
+        }
+        cur
+    }
+
+    /// The type an AST type denotes. `_` needs `inf` (inside bodies).
+    pub fn resolve_ty(&mut self, ast: &Ast, t: ast::TyId, scope: ScopeId, self_ty: Option<TyId>, file: FileId, mut inf: Option<&mut Infer>) -> TyId {
+        let ty = ast[t];
+        // an error inside a body is a fresh variable: no follow-on errors
+        let err = match (&ty.kind, inf.as_deref_mut()) {
+            (ast::TyKind::Path(_) | ast::TyKind::TraitObject(_) | ast::TyKind::ImplTrait(_) | ast::TyKind::Macro(_) | ast::TyKind::Err, Some(i)) => {
+                i.new_var(super::infer::VarKind::Gen)
+            }
+            _ => self.p.unit,
+        };
+        match ty.kind {
+            ast::TyKind::Paren(x) => self.resolve_ty(ast, x, scope, self_ty, file, inf),
+            ast::TyKind::Never => self.p.never,
+            ast::TyKind::Tuple(l) => {
+                let ts: Vec<ast::TyId> = ast.list(l).to_vec();
+                let mut out = Vec::new();
+                for x in ts {
+                    out.push(self.resolve_ty(ast, x, scope, self_ty, file, inf.as_deref_mut()));
+                }
+                self.ty(TyKind::Tuple(out))
+            }
+            ast::TyKind::Ref(_, m, x) => {
+                let x = self.resolve_ty(ast, x, scope, self_ty, file, inf);
+                self.ty(TyKind::Ref(mutbl(m), x))
+            }
+            ast::TyKind::Ptr(m, x) => {
+                let x = self.resolve_ty(ast, x, scope, self_ty, file, inf);
+                self.ty(TyKind::RawPtr(mutbl(m), x))
+            }
+            ast::TyKind::Slice(x) => {
+                let x = self.resolve_ty(ast, x, scope, self_ty, file, inf);
+                self.ty(TyKind::Slice(x))
+            }
+            ast::TyKind::Array(x, n) => {
+                let x = self.resolve_ty(ast, x, scope, self_ty, file, inf);
+                let len = match self.eval_in(ast, n, scope, self_ty, file, self.p.usize_) {
+                    Some(CVal::Int(v)) if (0..=u32::MAX as i128).contains(&v) => v as u32,
+                    _ => 0,
+                };
+                self.ty(TyKind::Array(x, len))
+            }
+            ast::TyKind::Infer => match inf {
+                Some(i) => i.new_var(super::infer::VarKind::Gen),
+                None => {
+                    self.error(file, ty.sp, Some("E0121"), String::from("the placeholder `_` is not allowed within types on item signatures"));
+                    err
+                }
+            },
+            ast::TyKind::Fn(ft) => {
+                let ft = ast[ft];
+                let ps: Vec<ast::TyId> = ast.list(ft.params).to_vec();
+                let mut out = Vec::new();
+                for x in ps {
+                    out.push(self.resolve_ty(ast, x, scope, self_ty, file, inf.as_deref_mut()));
+                }
+                let r = match ft.ret {
+                    Some(r) => self.resolve_ty(ast, r, scope, self_ty, file, inf),
+                    None => self.p.unit,
+                };
+                self.ty(TyKind::FnPtr(out, r))
+            }
+            ast::TyKind::Path(p) => {
+                let segs = ast.list(ast[p].segs);
+                let last = segs.last().copied();
+                match self.resolve_path(ast, p, scope, Ns::Type, self_ty, file, true) {
+                    Some(Def::Prim(t)) => t,
+                    Some(Def::Adt(a)) => {
+                        let want = self.adtinfo[a.0 as usize].params;
+                        let mut args = Vec::new();
+                        if let Some(ga) = last.and_then(|s| s.args) {
+                            if let GenericArgs::Angle(l) = ast[ga] {
+                                let l: Vec<GenericArg> = ast.list(l).to_vec();
+                                for g in l {
+                                    match g {
+                                        GenericArg::Type(x) => args.push(self.resolve_ty(ast, x, scope, self_ty, file, inf.as_deref_mut())),
+                                        GenericArg::Lifetime(_) => {}
+                                        _ => self.unsupported(file, ty.sp, "this generic argument"),
+                                    }
+                                }
+                            }
+                        }
+                        if args.len() != want as usize {
+                            if args.is_empty() && inf.is_some() {
+                                for _ in 0..want {
+                                    let v = inf.as_deref_mut().map(|i| i.new_var(super::infer::VarKind::Gen)).unwrap_or(err);
+                                    args.push(v);
+                                }
+                            } else {
+                                let m = cat(&[
+                                    "wrong number of generic arguments: expected ",
+                                    &num(want as u64),
+                                    ", found ",
+                                    &num(args.len() as u64),
+                                ]);
+                                self.error(file, ty.sp, Some("E0107"), m);
+                                return err;
+                            }
+                        }
+                        self.ty(TyKind::Adt(a, args))
+                    }
+                    Some(_) => {
+                        let m = cat(&["expected type, found `", self.sy.str(last.map(|s| s.name).unwrap_or(sym::UNDERSCORE)), "`"]);
+                        self.error(file, ty.sp, Some("E0573"), m);
+                        err
+                    }
+                    None => err,
+                }
+            }
+            ast::TyKind::TraitObject(_) => {
+                self.unsupported(file, ty.sp, "a trait object (Tier 2)");
+                err
+            }
+            ast::TyKind::ImplTrait(_) => {
+                self.unsupported(file, ty.sp, "`impl Trait` (Tier 2)");
+                err
+            }
+            ast::TyKind::Macro(_) | ast::TyKind::Err => {
+                self.unsupported(file, ty.sp, "a macro in type position");
+                err
+            }
+        }
+    }
+}

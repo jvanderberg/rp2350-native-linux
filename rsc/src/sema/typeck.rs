@@ -1,0 +1,2293 @@
+//! Type checking of one body: resolves names (locals first, then items),
+//! infers types by unification, picks methods by autoderef and autoref,
+//! records coercions, and fills [`Tables`] for the IR builder.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use super::collect::mutbl;
+use super::fmt::{self as sfmt, ArgRef, Count, Piece, Spec};
+use super::infer::{is_var, Infer, VarKind};
+use super::*;
+use crate::syntax::ast::{
+    self, Ast, BinOp as AB, BlockId, ExprId, ExprKind, LitKind, MacArgs, Member, PatId, PatKind, StmtKind,
+    Suffix, UnOp as AU,
+};
+use crate::syntax::intern::sym;
+use crate::syntax::lit;
+use crate::ty::AdtKind;
+
+pub type VarId = u32;
+
+#[derive(Clone, Copy, Debug)]
+pub struct VarInfo {
+    pub name: Sym,
+    pub ty: TyId,
+    pub mutable: bool,
+    pub sp: Sp,
+    /// A binding by reference (`ref x`, or by match ergonomics).
+    pub by_ref: Option<Mutbl>,
+}
+
+/// Built-in methods of primitive types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Builtin {
+    /// `str::len`, `[T]::len`
+    Len,
+    IsEmpty,
+    /// `str::as_bytes`
+    AsBytes,
+}
+
+/// What a path, call or method call resolved to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Res {
+    None,
+    Local(VarId),
+    Fn(FnId),
+    Const(ConstId),
+    /// A unit or tuple struct or variant constructor.
+    Ctor(AdtId, u32),
+    /// `std::process::exit`
+    Exit,
+    Method(FnId),
+    Builtin(Builtin),
+    /// A struct or tuple field, by index.
+    Field(u32),
+}
+
+/// An adjustment applied to an expression's value: `derefs` derefs, then
+/// an autoref, then an unsize (`&[T; N]` to `&[T]`) or a reify (fn item
+/// to fn pointer).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Adjust {
+    pub derefs: u8,
+    /// 0 none, 1 `&`, 2 `&mut`, 3 a two-phase `&mut` (a method receiver)
+    pub autoref: u8,
+    pub unsize: bool,
+    pub reify: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PRes {
+    None,
+    Binding(VarId),
+    Ctor(AdtId, u32),
+    Const(ConstId),
+}
+
+/// An argument of a format macro.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FmtSrc {
+    Expr(ExprId),
+    Var(VarId),
+    Const(ConstId),
+}
+
+/// A resolved piece: arguments are indexes into `FmtPlan::args`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FPiece {
+    Lit(Vec<u8>),
+    Arg { arg: u32, spec: Spec, width: Option<u32>, prec: Option<u32> },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FmtPlan {
+    pub pieces: Vec<FPiece>,
+    pub args: Vec<FmtSrc>,
+}
+
+/// The results of checking one body, indexed by the body arena's ids.
+#[derive(Default)]
+pub struct Tables {
+    pub ty: Vec<TyId>,
+    pub res: Vec<Res>,
+    pub adj: Vec<Adjust>,
+    pub pat_ty: Vec<TyId>,
+    pub pat_derefs: Vec<u8>,
+    pub pat_res: Vec<PRes>,
+    pub vars: Vec<VarInfo>,
+    /// By macro index.
+    pub fmts: Vec<(u32, FmtPlan)>,
+    /// Variables of the parameters, in order (None for `_`).
+    pub params: Vec<Option<VarId>>,
+    /// Labels and loops: for each break/continue expr, the loop expr.
+    pub targets: Vec<(u32, ExprId)>,
+}
+
+impl Tables {
+    pub fn clear(&mut self) {
+        self.ty.clear();
+        self.res.clear();
+        self.adj.clear();
+        self.pat_ty.clear();
+        self.pat_derefs.clear();
+        self.pat_res.clear();
+        self.vars.clear();
+        self.fmts.clear();
+        self.params.clear();
+        self.targets.clear();
+    }
+    pub fn ty(&self, e: ExprId) -> TyId {
+        self.ty[e.index()]
+    }
+    pub fn res(&self, e: ExprId) -> Res {
+        self.res[e.index()]
+    }
+    pub fn adj(&self, e: ExprId) -> Adjust {
+        self.adj[e.index()]
+    }
+    pub fn fmt(&self, m: u32) -> Option<&FmtPlan> {
+        self.fmts.iter().find(|(i, _)| *i == m).map(|(_, p)| p)
+    }
+    pub fn target(&self, e: ExprId) -> Option<ExprId> {
+        self.targets.iter().find(|(i, _)| *i == e.index() as u32).map(|(_, t)| *t)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoopKind {
+    Loop,
+    While,
+    Block,
+}
+
+struct LoopCx {
+    label: Option<Sym>,
+    kind: LoopKind,
+    expr: ExprId,
+    ty: Option<TyId>,
+    broken: bool,
+}
+
+pub struct Ck<'a> {
+    pub s: &'a mut Sema,
+    pub ast: &'a Ast,
+    pub t: &'a mut Tables,
+    pub inf: Infer,
+    file: FileId,
+    ret: TyId,
+    self_ty: Option<TyId>,
+    locals: Vec<(Sym, VarId)>,
+    scope: ScopeId,
+    prefix: String,
+    loops: Vec<LoopCx>,
+    neg_lits: Vec<ExprId>,
+    lits: Vec<ExprId>,
+    errors0: u32,
+}
+
+/// Whether `e` is a place expression (assignable, borrowable in place).
+pub fn is_place(ast: &Ast, e: ExprId) -> bool {
+    match ast[e].kind {
+        ExprKind::Path(_) | ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Unary(AU::Deref, _) => true,
+        ExprKind::Paren(x) => is_place(ast, x),
+        _ => false,
+    }
+}
+
+impl Sema {
+    /// Pass 2 for one function: parse, check, build IR.
+    pub fn check_fn(&mut self, f: FnId, ast: &mut Ast) {
+        let info = &self.fninfo[f.0 as usize];
+        let (Some(sp), file) = (info.body, info.file) else { return };
+        let ed = self.opts.edition;
+        let e = crate::syntax::parse_body(&self.srcs[file.0 as usize], sp, file, ed, ast, &mut self.sy, &mut self.diags);
+        if crate::syntax::has_errors(&self.diags) {
+            self.errors += 1;
+            return;
+        }
+        let mut tables = Tables::default();
+        let errors0 = self.errors;
+        {
+            let mut ck = Ck::new(self, ast, &mut tables, f);
+            ck.check_body(f, e);
+        }
+        if self.errors != errors0 {
+            return;
+        }
+        let body = crate::ir::build::build_fn(self, ast, &tables, f, e);
+        self.push_body(body);
+    }
+
+    pub fn push_body(&mut self, body: crate::ir::Body) {
+        #[cfg(debug_assertions)]
+        {
+            if let Err(m) = crate::ir::validate::validate(&self.tcx, &body) {
+                let sym = self.tcx.func(body.func).symbol.clone();
+                let text = crate::ir::print::print_body(&self.tcx, &self.sy, &body);
+                panic!("rsc: invalid IR for {}: {}\n{}", sym, m, text);
+            }
+        }
+        self.bodies.push(body);
+    }
+}
+
+impl<'a> Ck<'a> {
+    pub fn new(s: &'a mut Sema, ast: &'a Ast, t: &'a mut Tables, f: FnId) -> Ck<'a> {
+        t.clear();
+        let n = ast.exprs.len();
+        t.ty.resize(n, TyId(0));
+        t.res.resize(n, Res::None);
+        t.adj.resize(n, Adjust::default());
+        let np = ast.pats.len();
+        t.pat_ty.resize(np, TyId(0));
+        t.pat_derefs.resize(np, 0);
+        t.pat_res.resize(np, PRes::None);
+        let info = &s.fninfo[f.0 as usize];
+        let (file, scope, self_ty) = (info.file, info.scope, info.self_ty);
+        let ret = s.tcx.func(f).ret;
+        let sym_name = s.tcx.func(f).symbol.clone();
+        let prefix = cat(&[sym_name.strip_prefix("rs.").unwrap_or(&sym_name), "."]);
+        let errors0 = s.errors;
+        Ck {
+            s,
+            ast,
+            t,
+            inf: Infer::default(),
+            file,
+            ret,
+            self_ty,
+            locals: Vec::new(),
+            scope,
+            prefix,
+            loops: Vec::new(),
+            neg_lits: Vec::new(),
+            lits: Vec::new(),
+            errors0,
+        }
+    }
+
+    fn err(&mut self, sp: Sp, code: &'static str, msg: String) {
+        self.s.error(self.file, sp, if code.is_empty() { None } else { Some(code) }, msg);
+    }
+
+    fn tys(&self, t: TyId) -> String {
+        let t = self.inf.shallow(t);
+        match self.inf.var_kind(t) {
+            Some(VarKind::Int) => return String::from("{integer}"),
+            Some(VarKind::Float) => return String::from("{float}"),
+            Some(_) => return String::from("_"),
+            None => {}
+        }
+        // resolve shallowly nested vars for printing
+        let mut out = String::new();
+        self.s.ty_str_into(t, &mut out);
+        out
+    }
+
+    fn mismatch(&mut self, sp: Sp, exp: TyId, found: TyId) {
+        let m = cat(&["mismatched types: expected `", &self.tys(exp), "`, found `", &self.tys(found), "`"]);
+        self.err(sp, "E0308", m);
+    }
+
+    /// A fresh variable that unifies with anything: the type of an
+    /// expression that had an error.
+    fn err_ty(&mut self) -> TyId {
+        self.inf.new_var(VarKind::Gen)
+    }
+
+    fn sh(&self, t: TyId) -> TyId {
+        self.inf.shallow(t)
+    }
+
+    /// The kind of `t` after following variables, or None for a variable.
+    fn kind_of(&self, t: TyId) -> Option<TyKind> {
+        let t = self.sh(t);
+        if is_var(t) {
+            None
+        } else {
+            Some(self.s.tcx.kind(t).clone())
+        }
+    }
+
+    fn unify(&mut self, a: TyId, b: TyId) -> bool {
+        self.inf.unify(&self.s.tcx, a, b)
+    }
+
+    fn mk(&mut self, k: TyKind) -> TyId {
+        self.s.tcx.intern(k)
+    }
+
+    // ------------------------------------------------------------ the body
+
+    fn check_body(&mut self, f: FnId, body: ExprId) {
+        let params = self.s.tcx.func(f).params.clone();
+        let infos = self.s.fninfo[f.0 as usize].params.clone();
+        for (i, p) in infos.iter().enumerate() {
+            match p.name {
+                Some(n) => {
+                    let v = self.new_var(n, params[i], p.mutable, p.sp, None);
+                    self.t.params.push(Some(v));
+                    self.locals.push((n, v));
+                }
+                None => self.t.params.push(None),
+            }
+        }
+        let ret = self.ret;
+        self.expr_coerce(body, ret);
+        self.finish();
+    }
+
+    fn new_var(&mut self, name: Sym, ty: TyId, mutable: bool, sp: Sp, by_ref: Option<Mutbl>) -> VarId {
+        self.t.vars.push(VarInfo { name, ty, mutable, sp, by_ref });
+        self.t.vars.len() as u32 - 1
+    }
+
+    /// Resolves every type in the tables.
+    fn finish(&mut self) {
+        let p = self.s.p;
+        self.inf.apply_defaults(p.i32_, p.f64_, p.unit);
+        let had_errors = self.s.errors != self.errors0;
+        let fallback = p.unit;
+        let mut unresolved: Option<Sp> = None;
+        for i in 0..self.t.ty.len() {
+            let t = self.t.ty[i];
+            if !had_errors && unresolved.is_none() && self.inf.has_vars(&self.s.tcx, t) {
+                unresolved = Some(self.ast.exprs[i].sp);
+            }
+            self.t.ty[i] = self.inf.resolve(&mut self.s.tcx, t, fallback);
+        }
+        for i in 0..self.t.pat_ty.len() {
+            let t = self.t.pat_ty[i];
+            self.t.pat_ty[i] = self.inf.resolve(&mut self.s.tcx, t, fallback);
+        }
+        for i in 0..self.t.vars.len() {
+            let t = self.t.vars[i].ty;
+            if !had_errors && unresolved.is_none() && self.inf.has_vars(&self.s.tcx, t) {
+                unresolved = Some(self.t.vars[i].sp);
+            }
+            self.t.vars[i].ty = self.inf.resolve(&mut self.s.tcx, t, fallback);
+        }
+        if let Some(sp) = unresolved {
+            self.err(sp, "E0282", String::from("type annotations needed"));
+        }
+        // literal ranges (rustc's overflowing_literals, an error by default)
+        let lits = core::mem::take(&mut self.lits);
+        for e in lits {
+            let t = self.t.ty[e.index()];
+            if let TyKind::Int(it) = *self.s.tcx.kind(t) {
+                let text = self.s.lit_text(self.file, self.ast[e].sp).to_vec();
+                let v = lit::int_value(&text).unwrap_or(u128::MAX);
+                let max = consts::int_range(it).1 as u128;
+                let neg = self.neg_lits.contains(&e);
+                if v > max + neg as u128 {
+                    let m = cat(&["literal out of range for `", int_name(it), "`"]);
+                    self.err(self.ast[e].sp, "", m);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ coercion
+
+    /// Checks `e` against `target`, pushing the coercion into the tails of
+    /// blocks, `if` and `match`, as rustc's CoerceMany does.
+    pub fn expr_coerce(&mut self, e: ExprId, target: TyId) -> TyId {
+        match self.ast[e].kind {
+            ExprKind::Paren(x) => {
+                let t = self.expr_coerce(x, target);
+                self.t.ty[e.index()] = t;
+                t
+            }
+            ExprKind::Block(b, None) if self.ast[b].kind == ast::BlockKind::Normal => {
+                let t = self.block(b, Some(target), true);
+                self.t.ty[e.index()] = t;
+                t
+            }
+            ExprKind::If(..) | ExprKind::Match(..) => {
+                let t = self.expr_inner(e, Some(target), true);
+                self.t.ty[e.index()] = t;
+                t
+            }
+            _ => {
+                let t = self.expr(e, Some(target));
+                self.coerce(e, t, target);
+                target
+            }
+        }
+    }
+
+    /// Coerces the value of `e` (type `actual`) to `target`.
+    fn coerce(&mut self, e: ExprId, actual: TyId, target: TyId) -> bool {
+        let a = self.sh(actual);
+        let t = self.sh(target);
+        if a == t {
+            return true;
+        }
+        if a == self.s.p.never {
+            return true;
+        }
+        if let (Some(ka), Some(kt)) = (self.kind_of(a), self.kind_of(t)) {
+            match (&ka, &kt) {
+                (TyKind::Ref(ma, x), TyKind::Ref(mt, y)) if !(*ma == Mutbl::Not && *mt == Mutbl::Mut) => {
+                    let (x, y, ma, mt) = (*x, *y, *ma, *mt);
+                    // &[T; N] -> &[T]
+                    if let (Some(TyKind::Array(ex, _)), Some(TyKind::Slice(ey))) = (self.kind_of(x), self.kind_of(y)) {
+                        if self.unify(ex, ey) {
+                            let mut adj = Adjust { unsize: true, ..Adjust::default() };
+                            if ma != mt {
+                                adj.derefs = 1;
+                                adj.autoref = 1;
+                            }
+                            self.t.adj[e.index()] = adj;
+                            return true;
+                        }
+                    }
+                    // &mut T -> &T (a reborrow)
+                    if ma == Mutbl::Mut && self.unify(x, y) {
+                        self.t.adj[e.index()] = Adjust { derefs: 1, autoref: if mt == Mutbl::Mut { 2 } else { 1 }, ..Adjust::default() };
+                        return true;
+                    }
+                    if ma == mt && self.unify(x, y) {
+                        return true;
+                    }
+                    // &&T -> &T (deref coercion)
+                    let mut inner = x;
+                    let mut n = 0u8;
+                    while let Some(TyKind::Ref(_, z)) = self.kind_of(inner) {
+                        n += 1;
+                        if self.unify(z, y) {
+                            self.t.adj[e.index()] = Adjust { derefs: n + 1, autoref: if mt == Mutbl::Mut { 2 } else { 1 }, ..Adjust::default() };
+                            return true;
+                        }
+                        inner = z;
+                    }
+                }
+                (TyKind::FnDef(f, _), TyKind::FnPtr(..)) => {
+                    let fd = self.s.tcx.func(*f);
+                    let fp = TyKind::FnPtr(fd.params.clone(), fd.ret);
+                    let fp = self.mk(fp);
+                    if self.unify(fp, t) {
+                        self.t.adj[e.index()] = Adjust { reify: true, ..Adjust::default() };
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.unify(a, t) {
+            return true;
+        }
+        let sp = self.ast[e].sp;
+        self.mismatch(sp, target, actual);
+        false
+    }
+
+    // ------------------------------------------------------------ expressions
+
+    pub fn expr(&mut self, e: ExprId, exp: Option<TyId>) -> TyId {
+        let t = self.expr_inner(e, exp, false);
+        self.t.ty[e.index()] = t;
+        t
+    }
+
+    fn expr_inner(&mut self, e: ExprId, exp: Option<TyId>, coerce_arms: bool) -> TyId {
+        let ex = self.ast[e];
+        let sp = ex.sp;
+        let p = self.s.p;
+        match ex.kind {
+            ExprKind::Lit(l) => self.lit(e, l, exp),
+            ExprKind::Paren(x) => self.expr(x, exp),
+            ExprKind::Path(path) => self.path_expr(e, path),
+            ExprKind::Unary(op, x) => self.unary(e, op, x, exp),
+            ExprKind::Ref(m, x) => {
+                let inner = exp.and_then(|t| match self.kind_of(t) {
+                    Some(TyKind::Ref(_, i)) => Some(i),
+                    _ => None,
+                });
+                // `&[1, 2]` against `&[T]`: the array's elements expect T
+                let inner = match inner.and_then(|i| self.kind_of(i)) {
+                    Some(TyKind::Slice(el)) if matches!(self.ast[x].kind, ExprKind::Array(_)) => {
+                        let v = self.inf.new_var(VarKind::Gen);
+                        let _ = el;
+                        Some(v)
+                    }
+                    _ => inner,
+                };
+                let t = self.expr(x, inner);
+                self.mk(TyKind::Ref(mutbl(m), t))
+            }
+            ExprKind::Binary(op, a, b) => self.binary(e, op, a, b, exp),
+            ExprKind::Assign(lhs, rhs) => {
+                if let ExprKind::Path(pth) = self.ast[lhs].kind {
+                    let segs = self.ast.list(self.ast[pth].segs);
+                    if segs.len() == 1 && segs[0].name == sym::UNDERSCORE {
+                        self.expr(rhs, None);
+                        self.t.ty[lhs.index()] = p.unit;
+                        return p.unit;
+                    }
+                }
+                if !is_place(self.ast, lhs) {
+                    self.err(self.ast[lhs].sp, "E0070", String::from("invalid left-hand side of assignment"));
+                }
+                let lt = self.expr(lhs, None);
+                self.expr_coerce(rhs, lt);
+                p.unit
+            }
+            ExprKind::AssignOp(op, lhs, rhs) => {
+                if !is_place(self.ast, lhs) {
+                    self.err(self.ast[lhs].sp, "E0067", String::from("invalid left-hand side of assignment"));
+                }
+                let lt = self.expr(lhs, None);
+                if matches!(op, AB::Shl | AB::Shr) {
+                    let rt = self.expr(rhs, None);
+                    self.need_int(lhs, lt);
+                    self.need_int(rhs, rt);
+                } else {
+                    let rt = self.expr(rhs, Some(lt));
+                    if !self.unify(lt, rt) {
+                        self.op_err(sp, op, lt, rt);
+                    } else {
+                        self.arith_ok(sp, op, lt);
+                    }
+                }
+                p.unit
+            }
+            ExprKind::Cast(x, ty) => self.cast(e, x, ty),
+            ExprKind::Call(f, args) => self.call(e, f, args, exp),
+            ExprKind::MethodCall(mc) => self.method_call(e, mc),
+            ExprKind::Field(base, m) => self.field(e, base, m),
+            ExprKind::Index(base, idx) => self.index(e, base, idx),
+            ExprKind::Try(x) => self.try_expr(e, x),
+            ExprKind::Block(b, label) => {
+                let kind = self.ast[b].kind;
+                if kind == ast::BlockKind::Async {
+                    self.s.unsupported(self.file, sp, "an `async` block");
+                    return self.err_ty();
+                }
+                if label.is_some() {
+                    let ty = exp.unwrap_or_else(|| self.inf.new_var(VarKind::Gen));
+                    self.loops.push(LoopCx { label, kind: LoopKind::Block, expr: e, ty: Some(ty), broken: false });
+                    let t = self.block(b, Some(ty), true);
+                    let cx = self.loops.pop().unwrap();
+                    if t == p.never && !cx.broken {
+                        return p.never;
+                    }
+                    return ty;
+                }
+                self.block(b, exp, false)
+            }
+            ExprKind::If(c, then, els) => {
+                let mark = self.locals.len();
+                self.cond(c);
+                let target = if coerce_arms { exp } else { None };
+                let tt = self.block(then, if els.is_some() { exp } else { Some(p.unit) }, target.is_some() || els.is_none());
+                self.locals.truncate(mark);
+                match els {
+                    None => {
+                        if tt != p.never && self.sh(tt) != p.unit && !self.unify(tt, p.unit) {
+                            let m = cat(&["`if` may be missing an `else` clause: expected `()`, found `", &self.tys(tt), "`"]);
+                            self.err(sp, "E0317", m);
+                        }
+                        p.unit
+                    }
+                    Some(x) => {
+                        let et = match target {
+                            Some(t) => self.expr_coerce(x, t),
+                            None => self.expr(x, exp.or(Some(tt))),
+                        };
+                        self.join(x, tt, et, target)
+                    }
+                }
+            }
+            ExprKind::Let(..) => {
+                self.err(sp, "", String::from("expected expression, found `let` statement"));
+                self.err_ty()
+            }
+            ExprKind::Match(scrut, arms) => self.match_expr(e, scrut, arms, exp, coerce_arms),
+            ExprKind::While(c, body, label) => {
+                let mark = self.locals.len();
+                self.cond(c);
+                self.loops.push(LoopCx { label, kind: LoopKind::While, expr: e, ty: None, broken: false });
+                self.block(body, Some(p.unit), true);
+                self.loops.pop();
+                self.locals.truncate(mark);
+                p.unit
+            }
+            ExprKind::Loop(body, label) => {
+                self.loops.push(LoopCx { label, kind: LoopKind::Loop, expr: e, ty: exp, broken: false });
+                self.block(body, Some(p.unit), true);
+                let cx = self.loops.pop().unwrap();
+                if !cx.broken {
+                    return p.never;
+                }
+                cx.ty.unwrap_or(p.unit)
+            }
+            ExprKind::For(pat, iter, body, label) => {
+                let el = match self.ast[iter].kind {
+                    ExprKind::Range(Some(a), Some(b), _) => {
+                        let ta = self.expr(a, None);
+                        let tb = self.expr(b, Some(ta));
+                        if !self.unify(ta, tb) {
+                            self.mismatch(self.ast[b].sp, ta, tb);
+                        }
+                        let t = self.sh(ta);
+                        if !(self.inf.var_kind(t) == Some(VarKind::Int) || matches!(self.kind_of(t), Some(TyKind::Int(_)) | Some(TyKind::Char))) {
+                            let m = cat(&["`", &self.tys(t), "` is not an iterator"]);
+                            self.err(self.ast[iter].sp, "E0277", m);
+                        }
+                        self.t.ty[iter.index()] = p.unit;
+                        ta
+                    }
+                    _ => {
+                        self.s.unsupported(self.file, self.ast[iter].sp, "a `for` loop over anything but a range `a..b` (iterators are Tier 2)");
+                        self.err_ty()
+                    }
+                };
+                let mark = self.locals.len();
+                self.pat_top(pat, el, false);
+                self.loops.push(LoopCx { label, kind: LoopKind::While, expr: e, ty: None, broken: false });
+                self.block(body, Some(p.unit), true);
+                self.loops.pop();
+                self.locals.truncate(mark);
+                p.unit
+            }
+            ExprKind::Break(label, val) => {
+                let Some(i) = self.find_loop(e, label, sp, true) else {
+                    if let Some(v) = val {
+                        self.expr(v, None);
+                    }
+                    return p.never;
+                };
+                self.loops[i].broken = true;
+                let kind = self.loops[i].kind;
+                match val {
+                    Some(v) => {
+                        if kind == LoopKind::While {
+                            self.err(sp, "E0571", String::from("`break` with value from a `while` or `for` loop"));
+                            self.expr(v, None);
+                        } else {
+                            let ty = match self.loops[i].ty {
+                                Some(t) => t,
+                                None => {
+                                    let t = self.inf.new_var(VarKind::Gen);
+                                    self.loops[i].ty = Some(t);
+                                    t
+                                }
+                            };
+                            self.expr_coerce(v, ty);
+                        }
+                    }
+                    None => {
+                        if kind != LoopKind::While {
+                            let ty = *self.loops[i].ty.get_or_insert(p.unit);
+                            if !self.unify(ty, p.unit) {
+                                self.mismatch(sp, ty, p.unit);
+                            }
+                        }
+                    }
+                }
+                p.never
+            }
+            ExprKind::Continue(label) => {
+                if let Some(i) = self.find_loop(e, label, sp, false) {
+                    if self.loops[i].kind == LoopKind::Block {
+                        self.err(sp, "E0696", String::from("`continue` pointing to a labeled block"));
+                    }
+                }
+                p.never
+            }
+            ExprKind::Return(val) => {
+                let ret = self.ret;
+                match val {
+                    Some(v) => {
+                        self.expr_coerce(v, ret);
+                    }
+                    None => {
+                        if !self.unify(ret, p.unit) {
+                            self.err(sp, "E0069", String::from("`return;` in a function whose return type is not `()`"));
+                        }
+                    }
+                }
+                p.never
+            }
+            ExprKind::Tuple(l) => {
+                let xs: Vec<ExprId> = self.ast.list(l).to_vec();
+                let exps: Vec<TyId> = match exp.and_then(|t| self.kind_of(t)) {
+                    Some(TyKind::Tuple(ts)) if ts.len() == xs.len() => ts,
+                    _ => Vec::new(),
+                };
+                let mut ts = Vec::new();
+                for (i, &x) in xs.iter().enumerate() {
+                    let t = match exps.get(i) {
+                        Some(&et) => self.expr_coerce(x, et),
+                        None => self.expr(x, None),
+                    };
+                    ts.push(t);
+                }
+                self.mk(TyKind::Tuple(ts))
+            }
+            ExprKind::Array(l) => {
+                let xs: Vec<ExprId> = self.ast.list(l).to_vec();
+                let el = match exp.and_then(|t| self.kind_of(t)) {
+                    Some(TyKind::Array(t, _)) | Some(TyKind::Slice(t)) => t,
+                    _ => self.inf.new_var(VarKind::Gen),
+                };
+                for &x in xs.iter() {
+                    self.expr_coerce(x, el);
+                }
+                self.mk(TyKind::Array(el, xs.len() as u32))
+            }
+            ExprKind::Repeat(x, n) => {
+                let el = match exp.and_then(|t| self.kind_of(t)) {
+                    Some(TyKind::Array(t, _)) => t,
+                    _ => self.inf.new_var(VarKind::Gen),
+                };
+                self.expr_coerce(x, el);
+                let usz = p.usize_;
+                let len = match self.s.eval_in(self.ast, n, self.scope, self.self_ty, self.file, usz) {
+                    Some(CVal::Int(v)) => v as u32,
+                    _ => 0,
+                };
+                self.t.ty[n.index()] = usz;
+                self.mk(TyKind::Array(el, len))
+            }
+            ExprKind::Struct(path, fields, base) => self.struct_lit(e, path, fields, base),
+            ExprKind::Macro(m) => self.macro_expr(e, m),
+            ExprKind::Range(..) => {
+                self.s.unsupported(self.file, sp, "a range outside `for` and slicing");
+                self.err_ty()
+            }
+            ExprKind::Closure(_) => {
+                self.s.unsupported(self.file, sp, "a closure (Tier 2)");
+                self.err_ty()
+            }
+            ExprKind::Await(_) => {
+                self.s.unsupported(self.file, sp, "`.await`");
+                self.err_ty()
+            }
+            ExprKind::RawRef(..) => {
+                self.s.unsupported(self.file, sp, "`&raw`");
+                self.err_ty()
+            }
+            ExprKind::Err => self.err_ty(),
+        }
+    }
+
+    /// The result type of two branches: either may diverge.
+    fn join(&mut self, b: ExprId, ta: TyId, tb: TyId, target: Option<TyId>) -> TyId {
+        let p = self.s.p;
+        if let Some(t) = target {
+            if ta == p.never && tb == p.never {
+                return p.never;
+            }
+            return t;
+        }
+        if ta == p.never {
+            return tb;
+        }
+        if tb == p.never {
+            return ta;
+        }
+        if !self.unify(ta, tb) {
+            let m = cat(&["`if` and `else` have incompatible types: expected `", &self.tys(ta), "`, found `", &self.tys(tb), "`"]);
+            self.err(self.ast[b].sp, "E0308", m);
+        }
+        ta
+    }
+
+    fn find_loop(&mut self, e: ExprId, label: Option<Sym>, sp: Sp, is_break: bool) -> Option<usize> {
+        let found = match label {
+            Some(l) => self.loops.iter().rposition(|c| c.label == Some(l)),
+            None => self.loops.iter().rposition(|c| c.kind != LoopKind::Block),
+        };
+        match found {
+            Some(i) => {
+                self.t.targets.push((e.index() as u32, self.loops[i].expr));
+                Some(i)
+            }
+            None => {
+                match label {
+                    Some(l) => {
+                        let m = cat(&["use of undeclared label `", self.s.name(l), "`"]);
+                        self.err(sp, "E0426", m);
+                    }
+                    None => {
+                        let m = if is_break { "`break` outside of a loop" } else { "`continue` outside of a loop" };
+                        self.err(sp, "E0268", String::from(m));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn lit(&mut self, e: ExprId, l: ast::Lit, exp: Option<TyId>) -> TyId {
+        let p = self.s.p;
+        match l.kind {
+            LitKind::Int if l.suffix == Suffix::F32 => p.f32_,
+            LitKind::Int if l.suffix == Suffix::F64 => p.f64_,
+            LitKind::Int => {
+                self.lits.push(e);
+                if let Some(it) = consts::suffix_int(l.suffix) {
+                    return self.s.int_of(it);
+                }
+                if matches!(l.suffix, Suffix::U128 | Suffix::I128) {
+                    self.s.unsupported(self.file, self.ast[e].sp, "a 128-bit integer");
+                    return p.i32_;
+                }
+                if let Some(t) = exp {
+                    let t = self.sh(t);
+                    if self.inf.var_kind(t) == Some(VarKind::Int) || matches!(self.kind_of(t), Some(TyKind::Int(_))) {
+                        return t;
+                    }
+                }
+                self.inf.new_var(VarKind::Int)
+            }
+            LitKind::Float => match l.suffix {
+                Suffix::F32 => p.f32_,
+                Suffix::F64 => p.f64_,
+                _ => {
+                    if let Some(t) = exp {
+                        let t = self.sh(t);
+                        if self.inf.var_kind(t) == Some(VarKind::Float) || matches!(self.kind_of(t), Some(TyKind::Float(_))) {
+                            return t;
+                        }
+                    }
+                    self.inf.new_var(VarKind::Float)
+                }
+            },
+            LitKind::Bool(_) => p.bool_,
+            LitKind::Char => p.char_,
+            LitKind::Byte => p.u8_,
+            LitKind::Str => p.str_ref,
+            LitKind::ByteStr => {
+                let text = self.s.lit_text(self.file, self.ast[e].sp).to_vec();
+                let mut out = Vec::new();
+                lit::str_value(&text, &mut out);
+                let arr = self.mk(TyKind::Array(p.u8_, out.len() as u32));
+                self.mk(TyKind::Ref(Mutbl::Not, arr))
+            }
+            LitKind::CStr => {
+                self.s.unsupported(self.file, self.ast[e].sp, "a C string literal");
+                self.err_ty()
+            }
+        }
+    }
+
+    fn lookup_local(&self, name: Sym) -> Option<VarId> {
+        self.locals.iter().rev().find(|(n, _)| *n == name).map(|&(_, v)| v)
+    }
+
+    /// The type of `Adt(a, fresh vars)`.
+    fn adt_fresh(&mut self, a: AdtId) -> (TyId, Vec<TyId>) {
+        let n = self.s.adtinfo[a.0 as usize].params;
+        let args: Vec<TyId> = (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect();
+        let t = self.mk(TyKind::Adt(a, args.clone()));
+        (t, args)
+    }
+
+    fn path_expr(&mut self, e: ExprId, path: ast::PathId) -> TyId {
+        let pa = self.ast[path];
+        let segs = self.ast.list(pa.segs);
+        if segs.len() == 1 && pa.qself.is_none() && !pa.global {
+            let name = segs[0].name;
+            if let Some(v) = self.lookup_local(name) {
+                self.t.res[e.index()] = Res::Local(v);
+                return self.t.vars[v as usize].ty;
+            }
+            if name == sym::UNDERSCORE {
+                self.err(self.ast[e].sp, "", String::from("in expressions, `_` can only be used on the left-hand side of an assignment"));
+                return self.err_ty();
+            }
+        }
+        let Some(d) = self.s.resolve_path(self.ast, path, self.scope, Ns::Value, self.self_ty, self.file, true) else {
+            return self.err_ty();
+        };
+        self.def_value(e, d)
+    }
+
+    /// A definition used as a value.
+    fn def_value(&mut self, e: ExprId, d: Def) -> TyId {
+        let sp = self.ast[e].sp;
+        match d {
+            Def::Fn(f) => {
+                self.t.res[e.index()] = Res::Fn(f);
+                self.mk(TyKind::FnDef(f, Vec::new()))
+            }
+            Def::Const(c) => {
+                self.t.res[e.index()] = Res::Const(c);
+                // make sure it evaluates (and reports) now
+                self.s.const_value(c);
+                self.s.consts[c.0 as usize].ty
+            }
+            Def::Variant(a, v) => {
+                self.t.res[e.index()] = Res::Ctor(a, v);
+                let (t, args) = self.adt_fresh(a);
+                match self.s.adtinfo[a.0 as usize].ctors[v as usize] {
+                    CtorKind::Unit => t,
+                    CtorKind::Tuple => {
+                        let n = self.s.tcx.adt(a).variants[v as usize].fields.len();
+                        let ps: Vec<TyId> = (0..n).map(|i| self.s.tcx.field_ty(a, &args, v, i as u32)).collect();
+                        self.mk(TyKind::FnPtr(ps, t))
+                    }
+                    CtorKind::Named => {
+                        self.err(sp, "E0533", String::from("expected value, found struct variant"));
+                        self.err_ty()
+                    }
+                }
+            }
+            Def::Exit => {
+                self.t.res[e.index()] = Res::Exit;
+                let p = self.s.p;
+                self.mk(TyKind::FnPtr(alloc::vec![p.i32_], p.never))
+            }
+            Def::Mod(_) | Def::Adt(_) | Def::Prim(_) => {
+                self.err(sp, "E0423", String::from("expected value, found type or module"));
+                self.err_ty()
+            }
+        }
+    }
+
+    fn need_int(&mut self, e: ExprId, t: TyId) {
+        let t = self.sh(t);
+        if self.inf.var_kind(t) == Some(VarKind::Int) || matches!(self.kind_of(t), Some(TyKind::Int(_))) || self.inf.var_kind(t) == Some(VarKind::Gen) {
+            return;
+        }
+        let m = cat(&["expected an integer, found `", &self.tys(t), "`"]);
+        self.err(self.ast[e].sp, "E0308", m);
+    }
+
+    fn op_name(op: AB) -> &'static str {
+        match op {
+            AB::Add => "add",
+            AB::Sub => "subtract",
+            AB::Mul => "multiply",
+            AB::Div => "divide",
+            AB::Rem => "calculate the remainder of",
+            AB::BitAnd | AB::BitOr | AB::BitXor => "apply a bitwise operator to",
+            AB::Shl | AB::Shr => "shift",
+            _ => "compare",
+        }
+    }
+
+    fn op_err(&mut self, sp: Sp, op: AB, a: TyId, b: TyId) {
+        let num = |ck: &Self, t: TyId| {
+            let t = ck.sh(t);
+            matches!(ck.inf.var_kind(t), Some(VarKind::Int | VarKind::Float)) || matches!(ck.kind_of(t), Some(TyKind::Int(_) | TyKind::Float(_)))
+        };
+        if num(self, a) && num(self, b) {
+            // rustc: the operator's impl for `a` wants `a` on the right too
+            self.mismatch(sp, a, b);
+            return;
+        }
+        let m = cat(&["cannot ", Self::op_name(op), " `", &self.tys(a), "` and `", &self.tys(b), "`"]);
+        self.err(sp, "E0369", m);
+    }
+
+    /// Whether `t` supports arithmetic `op` (after unification).
+    fn arith_ok(&mut self, sp: Sp, op: AB, t: TyId) -> bool {
+        let t = self.sh(t);
+        let ok = match self.inf.var_kind(t) {
+            Some(VarKind::Int) | Some(VarKind::Gen) | Some(VarKind::Diverging) => true,
+            Some(VarKind::Float) => !matches!(op, AB::BitAnd | AB::BitOr | AB::BitXor | AB::Shl | AB::Shr),
+            None => match self.s.tcx.kind(t) {
+                TyKind::Int(_) => true,
+                TyKind::Float(_) => !matches!(op, AB::BitAnd | AB::BitOr | AB::BitXor | AB::Shl | AB::Shr),
+                TyKind::Bool => matches!(op, AB::BitAnd | AB::BitOr | AB::BitXor),
+                _ => false,
+            },
+        };
+        if !ok {
+            let m = cat(&["cannot ", Self::op_name(op), " `", &self.tys(t), "` values"]);
+            self.err(sp, "E0369", m);
+        }
+        ok
+    }
+
+    /// Derefs needed to turn `&&i32` into `i32` for arithmetic on refs.
+    fn deref_scalar(&mut self, e: ExprId, t: TyId) -> TyId {
+        let mut t = self.sh(t);
+        let mut n = 0u8;
+        while let Some(TyKind::Ref(_, x)) = self.kind_of(t) {
+            let xs = self.sh(x);
+            let scalar = matches!(self.inf.var_kind(xs), Some(VarKind::Int) | Some(VarKind::Float))
+                || matches!(self.kind_of(xs), Some(TyKind::Int(_)) | Some(TyKind::Float(_)) | Some(TyKind::Bool) | Some(TyKind::Char) | Some(TyKind::Ref(..)));
+            if !scalar {
+                break;
+            }
+            n += 1;
+            t = xs;
+        }
+        if n > 0 {
+            self.t.adj[e.index()] = Adjust { derefs: n, ..Adjust::default() };
+        }
+        t
+    }
+
+    fn binary(&mut self, e: ExprId, op: AB, a: ExprId, b: ExprId, exp: Option<TyId>) -> TyId {
+        let p = self.s.p;
+        let sp = self.ast[e].sp;
+        match op {
+            AB::And | AB::Or => {
+                self.expr_coerce(a, p.bool_);
+                self.expr_coerce(b, p.bool_);
+                p.bool_
+            }
+            AB::Eq | AB::Ne | AB::Lt | AB::Le | AB::Gt | AB::Ge => {
+                let ta = self.expr(a, None);
+                let tb = self.expr(b, Some(ta));
+                if !self.unify(ta, tb) {
+                    let m = cat(&["mismatched types: expected `", &self.tys(ta), "`, found `", &self.tys(tb), "`"]);
+                    self.err(self.ast[b].sp, "E0308", m);
+                    return p.bool_;
+                }
+                if !self.comparable(ta, op) {
+                    let m = cat(&["binary operation `", if matches!(op, AB::Eq | AB::Ne) { "==" } else { "<" }, "` cannot be applied to type `", &self.tys(ta), "`"]);
+                    self.err(sp, "E0369", m);
+                }
+                p.bool_
+            }
+            AB::Shl | AB::Shr => {
+                let ta = self.expr(a, exp);
+                let tb = self.expr(b, None);
+                let ta = self.deref_scalar(a, ta);
+                let tb = self.deref_scalar(b, tb);
+                self.need_int(a, ta);
+                self.need_int(b, tb);
+                ta
+            }
+            _ => {
+                let ta = self.expr(a, exp);
+                let ta = self.deref_scalar(a, ta);
+                let tb = self.expr(b, Some(ta));
+                let tb = self.deref_scalar(b, tb);
+                if !self.unify(ta, tb) {
+                    self.op_err(sp, op, ta, tb);
+                    return ta;
+                }
+                self.arith_ok(sp, op, ta);
+                ta
+            }
+        }
+    }
+
+    /// Whether `==` (or `<`) is defined on `t` in the subset.
+    fn comparable(&mut self, t: TyId, op: AB) -> bool {
+        let t = self.sh(t);
+        if is_var(t) {
+            return true;
+        }
+        let eq = matches!(op, AB::Eq | AB::Ne);
+        match self.s.tcx.kind(t).clone() {
+            TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char => true,
+            TyKind::Tuple(ts) => eq && ts.iter().all(|&x| self.comparable(x, op)),
+            TyKind::Ref(_, x) => {
+                let x = self.sh(x);
+                if !is_var(x) && *self.s.tcx.kind(x) == TyKind::Str {
+                    return eq;
+                }
+                self.comparable(x, op)
+            }
+            TyKind::Adt(a, args) => {
+                eq && self.s.adtinfo[a.0 as usize].derive_eq && args.iter().all(|&x| self.comparable(x, op))
+            }
+            TyKind::Array(x, _) => eq && self.comparable(x, op),
+            _ => false,
+        }
+    }
+
+    fn unary(&mut self, e: ExprId, op: AU, x: ExprId, exp: Option<TyId>) -> TyId {
+        let sp = self.ast[e].sp;
+        match op {
+            AU::Deref => {
+                let t = self.expr(x, None);
+                match self.kind_of(t) {
+                    Some(TyKind::Ref(_, i)) | Some(TyKind::RawPtr(_, i)) => i,
+                    _ => {
+                        let m = cat(&["type `", &self.tys(t), "` cannot be dereferenced"]);
+                        self.err(sp, "E0614", m);
+                        self.err_ty()
+                    }
+                }
+            }
+            AU::Neg => {
+                if let ExprKind::Lit(_) = self.ast[x].kind {
+                    self.neg_lits.push(x);
+                }
+                let t = self.expr(x, exp);
+                let t = self.deref_scalar(x, t);
+                let ts = self.sh(t);
+                let ok = match self.inf.var_kind(ts) {
+                    Some(_) => true,
+                    None => match self.s.tcx.kind(ts) {
+                        TyKind::Int(it) => it.signed(),
+                        TyKind::Float(_) => true,
+                        _ => false,
+                    },
+                };
+                if !ok {
+                    let m = cat(&["cannot apply unary operator `-` to type `", &self.tys(t), "`"]);
+                    self.err(sp, "E0600", m);
+                }
+                t
+            }
+            AU::Not => {
+                let t = self.expr(x, exp);
+                let t = self.deref_scalar(x, t);
+                let ts = self.sh(t);
+                let ok = match self.inf.var_kind(ts) {
+                    Some(VarKind::Float) => false,
+                    Some(_) => true,
+                    None => matches!(self.s.tcx.kind(ts), TyKind::Int(_) | TyKind::Bool),
+                };
+                if !ok {
+                    let m = cat(&["cannot apply unary operator `!` to type `", &self.tys(t), "`"]);
+                    self.err(sp, "E0600", m);
+                }
+                t
+            }
+        }
+    }
+
+    fn cast(&mut self, e: ExprId, x: ExprId, ty: ast::TyId) -> TyId {
+        let to = self.s.resolve_ty(self.ast, ty, self.scope, self.self_ty, self.file, Some(&mut self.inf));
+        let hint = match self.kind_of(to) {
+            Some(TyKind::Int(_)) => Some(to),
+            Some(TyKind::Float(_)) if matches!(self.ast[x].kind, ExprKind::Lit(ast::Lit { kind: LitKind::Float, .. })) => Some(to),
+            _ => None,
+        };
+        let from = self.expr(x, hint);
+        let f = self.sh(from);
+        let ok = match (self.inf.var_kind(f), self.kind_of(f), self.kind_of(to)) {
+            (Some(VarKind::Int), _, Some(TyKind::Int(_) | TyKind::Float(_))) => true,
+            (Some(VarKind::Float), _, Some(TyKind::Int(_) | TyKind::Float(_))) => true,
+            (Some(VarKind::Int), _, Some(TyKind::Char)) => {
+                let u8_ = self.s.p.u8_;
+                self.unify(f, u8_)
+            }
+            (_, Some(TyKind::Int(_) | TyKind::Float(_)), Some(TyKind::Int(_) | TyKind::Float(_))) => true,
+            (_, Some(TyKind::Bool | TyKind::Char), Some(TyKind::Int(_))) => true,
+            (_, Some(TyKind::Int(crate::ty::IntTy::U8)), Some(TyKind::Char)) => true,
+            (_, Some(TyKind::Adt(a, _)), Some(TyKind::Int(_))) => {
+                let ad = self.s.tcx.adt(a);
+                ad.kind == AdtKind::Enum && ad.variants.iter().all(|v| v.fields.is_empty())
+            }
+            (_, Some(TyKind::Ref(_, _) | TyKind::RawPtr(..)), Some(TyKind::RawPtr(..))) => true,
+            (_, Some(TyKind::FnDef(..)), Some(TyKind::FnPtr(..))) => true,
+            _ => {
+                if self.unify(f, to) {
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if !ok {
+            let (code, m) = match self.kind_of(f) {
+                Some(TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char) | None => {
+                    ("E0606", cat(&["casting `", &self.tys(from), "` as `", &self.tys(to), "` is invalid"]))
+                }
+                _ => ("E0605", cat(&["non-primitive cast: `", &self.tys(from), "` as `", &self.tys(to), "`"])),
+            };
+            if code == "E0606" && matches!(self.kind_of(to), Some(TyKind::Char)) {
+                self.err(self.ast[e].sp, "E0604", String::from("only `u8` can be cast as `char`, not this type"));
+            } else {
+                self.err(self.ast[e].sp, code, m);
+            }
+        }
+        to
+    }
+
+    fn args(&mut self, call: ExprId, params: &[TyId], args: &[ExprId], what: &str) {
+        if params.len() != args.len() {
+            let m = cat(&[
+                "this ",
+                what,
+                " takes ",
+                &num(params.len() as u64),
+                " argument",
+                if params.len() == 1 { "" } else { "s" },
+                " but ",
+                &num(args.len() as u64),
+                if args.len() == 1 { " argument was" } else { " arguments were" },
+                " supplied",
+            ]);
+            self.err(self.ast[call].sp, "E0061", m);
+        }
+        for (i, &a) in args.iter().enumerate() {
+            match params.get(i) {
+                Some(&pt) => {
+                    self.expr_coerce(a, pt);
+                }
+                None => {
+                    self.expr(a, None);
+                }
+            }
+        }
+    }
+
+    fn call(&mut self, e: ExprId, f: ExprId, args: ast::List<ExprId>, exp: Option<TyId>) -> TyId {
+        let args: Vec<ExprId> = self.ast.list(args).to_vec();
+        let ft = self.expr(f, None);
+        let res = self.t.res[self.peel(f).index()];
+        match res {
+            Res::Fn(fid) => {
+                self.t.res[e.index()] = Res::Fn(fid);
+                let fd = self.s.tcx.func(fid);
+                let (ps, r) = (fd.params.clone(), fd.ret);
+                self.args(e, &ps, &args, "function");
+                return r;
+            }
+            Res::Ctor(a, v) => {
+                self.t.res[e.index()] = Res::Ctor(a, v);
+                if self.s.adtinfo[a.0 as usize].ctors[v as usize] != CtorKind::Tuple {
+                    let m = String::from("expected function, found unit variant or struct");
+                    self.err(self.ast[f].sp, "E0618", m);
+                    return self.err_ty();
+                }
+                if let Some(TyKind::FnPtr(ps, r)) = self.kind_of(ft) {
+                    if let Some(x) = exp {
+                        self.unify(r, x);
+                    }
+                    self.args(e, &ps, &args, "enum variant");
+                    return r;
+                }
+                return self.err_ty();
+            }
+            Res::Exit => {
+                self.t.res[e.index()] = Res::Exit;
+                let i32_ = self.s.p.i32_;
+                self.args(e, &[i32_], &args, "function");
+                return self.s.p.never;
+            }
+            _ => {}
+        }
+        match self.kind_of(ft) {
+            Some(TyKind::FnPtr(ps, r)) => {
+                self.args(e, &ps, &args, "function");
+                r
+            }
+            Some(TyKind::FnDef(fid, _)) => {
+                self.t.res[e.index()] = Res::Fn(fid);
+                let fd = self.s.tcx.func(fid);
+                let (ps, r) = (fd.params.clone(), fd.ret);
+                self.args(e, &ps, &args, "function");
+                r
+            }
+            _ => {
+                for &a in args.iter() {
+                    self.expr(a, None);
+                }
+                if self.s.errors == self.errors0 {
+                    let m = cat(&["expected function, found `", &self.tys(ft), "`"]);
+                    self.err(self.ast[f].sp, "E0618", m);
+                }
+                self.err_ty()
+            }
+        }
+    }
+
+    fn peel(&self, mut e: ExprId) -> ExprId {
+        while let ExprKind::Paren(x) = self.ast[e].kind {
+            e = x;
+        }
+        e
+    }
+
+    /// The autoderef steps of `t`: `t`, `*t`, `**t`, ...
+    fn autoderef(&self, t: TyId) -> Vec<TyId> {
+        let mut out = Vec::new();
+        let mut t = self.sh(t);
+        loop {
+            out.push(t);
+            match self.kind_of(t) {
+                Some(TyKind::Ref(_, x)) if out.len() < 8 => t = self.sh(x),
+                _ => break,
+            }
+        }
+        out
+    }
+
+    fn method_call(&mut self, e: ExprId, mc: ast::MethodCallId) -> TyId {
+        let mc = self.ast[mc];
+        let args: Vec<ExprId> = self.ast.list(mc.args).to_vec();
+        if mc.args_generic.is_some() {
+            self.s.unsupported(self.file, mc.name_sp, "a turbofish on a method (until M5)");
+        }
+        let rt = self.expr(mc.recv, None);
+        let steps = self.autoderef(rt);
+        let p = self.s.p;
+        for (i, &st) in steps.iter().enumerate() {
+            match self.kind_of(st) {
+                Some(TyKind::Adt(a, _)) => {
+                    let m = self.s.methods.iter().find(|m| m.adt == a && m.name == mc.name).map(|m| (m.def, m.self_kind));
+                    let Some((def, sk)) = m else { continue };
+                    let Def::Fn(f) = def else { continue };
+                    if sk == SelfKind::None {
+                        let m = cat(&["no method named `", self.s.name(mc.name), "` found: `", self.s.name(mc.name), "` is an associated function, not a method"]);
+                        self.err(mc.name_sp, "E0599", m);
+                        return self.err_ty();
+                    }
+                    let autoref = match sk {
+                        SelfKind::Ref => 1,
+                        SelfKind::RefMut => 3,
+                        _ => 0,
+                    };
+                    self.t.adj[mc.recv.index()] = Adjust { derefs: i as u8, autoref, ..Adjust::default() };
+                    self.t.res[e.index()] = Res::Method(f);
+                    let fd = self.s.tcx.func(f);
+                    let (ps, r) = (fd.params[1..].to_vec(), fd.ret);
+                    self.args(e, &ps, &args, "method");
+                    return r;
+                }
+                Some(TyKind::Str) | Some(TyKind::Slice(_)) | Some(TyKind::Array(..)) => {
+                    let is_str = matches!(self.kind_of(st), Some(TyKind::Str));
+                    let b = match self.s.sy.get(mc.name) {
+                        b"len" => Builtin::Len,
+                        b"is_empty" => Builtin::IsEmpty,
+                        b"as_bytes" if is_str => Builtin::AsBytes,
+                        _ => continue,
+                    };
+                    let unsize = matches!(self.kind_of(st), Some(TyKind::Array(..)));
+                    self.t.adj[mc.recv.index()] = Adjust { derefs: i as u8, autoref: 1, unsize, reify: false };
+                    self.t.res[e.index()] = Res::Builtin(b);
+                    self.args(e, &[], &args, "method");
+                    return match b {
+                        Builtin::Len => p.usize_,
+                        Builtin::IsEmpty => p.bool_,
+                        Builtin::AsBytes => p.bytes_ref,
+                    };
+                }
+                _ => {}
+            }
+        }
+        for &a in args.iter() {
+            self.expr(a, None);
+        }
+        let rs = self.sh(rt);
+        if !is_var(rs) || self.s.errors == self.errors0 {
+            let m = cat(&["no method named `", self.s.name(mc.name), "` found for `", &self.tys(rt), "` in the current scope"]);
+            let unknown = matches!(self.inf.var_kind(rs), Some(VarKind::Gen) | Some(VarKind::Diverging));
+            self.err(mc.name_sp, if unknown { "E0282" } else { "E0599" }, m);
+        }
+        self.err_ty()
+    }
+
+    fn field(&mut self, e: ExprId, base: ExprId, m: Member) -> TyId {
+        let bt = self.expr(base, None);
+        let steps = self.autoderef(bt);
+        for (i, &st) in steps.iter().enumerate() {
+            let found = match (self.kind_of(st), m) {
+                (Some(TyKind::Tuple(ts)), Member::Index(n)) if (n as usize) < ts.len() => Some((n, ts[n as usize])),
+                (Some(TyKind::Adt(a, args)), _) if self.s.tcx.adt(a).kind == AdtKind::Struct => {
+                    let fields = &self.s.tcx.adt(a).variants[0].fields;
+                    let idx = match m {
+                        Member::Named(n) => fields.iter().position(|f| f.name == Some(n)),
+                        Member::Index(n) => Some(n as usize).filter(|&n| n < fields.len() && fields[n].name.is_none()),
+                    };
+                    idx.map(|i| (i as u32, self.s.tcx.field_ty(a, &args, 0, i as u32)))
+                }
+                _ => None,
+            };
+            if let Some((idx, ft)) = found {
+                self.t.adj[base.index()] = Adjust { derefs: i as u8, ..Adjust::default() };
+                self.t.res[e.index()] = Res::Field(idx);
+                return ft;
+            }
+        }
+        let name = match m {
+            Member::Named(n) => String::from(self.s.name(n)),
+            Member::Index(n) => num(n as u64),
+        };
+        let msg = cat(&["no field `", &name, "` on type `", &self.tys(bt), "`"]);
+        self.err(self.ast[e].sp, if is_var(self.sh(bt)) { "E0282" } else { "E0609" }, msg);
+        self.err_ty()
+    }
+
+    fn index(&mut self, e: ExprId, base: ExprId, idx: ExprId) -> TyId {
+        let bt = self.expr(base, None);
+        let steps = self.autoderef(bt);
+        let p = self.s.p;
+        let range = matches!(self.ast[self.peel(idx)].kind, ExprKind::Range(..));
+        for (i, &st) in steps.iter().enumerate() {
+            let k = self.kind_of(st);
+            let (el, is_str) = match k {
+                Some(TyKind::Array(el, _)) | Some(TyKind::Slice(el)) => (el, false),
+                Some(TyKind::Str) => (p.str_, true),
+                _ => continue,
+            };
+            self.t.adj[base.index()] = Adjust { derefs: i as u8, ..Adjust::default() };
+            if range {
+                let r = self.peel(idx);
+                if let ExprKind::Range(a, b, _) = self.ast[r].kind {
+                    if let Some(a) = a {
+                        self.expr_coerce(a, p.usize_);
+                    }
+                    if let Some(b) = b {
+                        self.expr_coerce(b, p.usize_);
+                    }
+                }
+                self.t.ty[r.index()] = p.unit;
+                if idx != r {
+                    self.t.ty[idx.index()] = p.unit;
+                }
+                return if is_str { p.str_ } else { self.mk(TyKind::Slice(el)) };
+            }
+            if is_str {
+                let m = String::from("the type `str` cannot be indexed by an integer");
+                self.err(self.ast[e].sp, "E0277", m);
+                return self.err_ty();
+            }
+            self.expr_coerce(idx, p.usize_);
+            return el;
+        }
+        self.expr(idx, None);
+        let m = cat(&["cannot index into a value of type `", &self.tys(bt), "`"]);
+        self.err(self.ast[e].sp, if is_var(self.sh(bt)) { "E0282" } else { "E0608" }, m);
+        self.err_ty()
+    }
+
+    fn try_expr(&mut self, e: ExprId, x: ExprId) -> TyId {
+        let t = self.expr(x, None);
+        let lang = self.s.tcx.lang;
+        let sp = self.ast[e].sp;
+        match self.kind_of(t) {
+            Some(TyKind::Adt(a, args)) if Some(a) == lang.option => {
+                let v = self.inf.new_var(VarKind::Gen);
+                let want = self.mk(TyKind::Adt(a, alloc::vec![v]));
+                let ret = self.ret;
+                if !self.unify(ret, want) {
+                    let m = cat(&["the `?` operator can only be used on `Option`s in a function that returns `Option`, not `", &self.tys(ret), "`"]);
+                    self.err(sp, "E0277", m);
+                }
+                args[0]
+            }
+            Some(TyKind::Adt(a, args)) if Some(a) == lang.result => {
+                let v = self.inf.new_var(VarKind::Gen);
+                let want = self.mk(TyKind::Adt(a, alloc::vec![v, args[1]]));
+                let ret = self.ret;
+                if !self.unify(ret, want) {
+                    let m = cat(&["`?` couldn't convert the error: the function returns `", &self.tys(ret), "`, the operand is `", &self.tys(t), "`"]);
+                    self.err(sp, "E0277", m);
+                }
+                args[0]
+            }
+            _ => {
+                let m = cat(&["the `?` operator can only be applied to values of type `Option` or `Result`, not `", &self.tys(t), "`"]);
+                self.err(sp, "E0277", m);
+                self.err_ty()
+            }
+        }
+    }
+
+    fn struct_lit(&mut self, e: ExprId, path: ast::PathId, fields: ast::List<ast::FieldInit>, base: Option<ExprId>) -> TyId {
+        let sp = self.ast[e].sp;
+        let d = self.s.resolve_path(self.ast, path, self.scope, Ns::Type, self.self_ty, self.file, true);
+        let (a, v) = match d {
+            Some(Def::Adt(a)) if self.s.tcx.adt(a).kind == AdtKind::Struct => (a, 0),
+            Some(Def::Variant(a, v)) => (a, v),
+            Some(_) => {
+                self.err(sp, "E0574", String::from("expected struct, variant or union type"));
+                return self.err_ty();
+            }
+            None => {
+                for f in self.ast.list(fields).to_vec() {
+                    self.expr(f.expr, None);
+                }
+                return self.err_ty();
+            }
+        };
+        self.t.res[e.index()] = Res::Ctor(a, v);
+        let (t, args) = self.adt_fresh(a);
+        let nf = self.s.tcx.adt(a).variants[v as usize].fields.len();
+        let mut seen = alloc::vec![false; nf];
+        for f in self.ast.list(fields).to_vec() {
+            let fields_def = &self.s.tcx.adt(a).variants[v as usize].fields;
+            let idx = match f.name {
+                Member::Named(n) => fields_def.iter().position(|x| x.name == Some(n)),
+                Member::Index(n) => Some(n as usize).filter(|&n| n < nf),
+            };
+            let Some(idx) = idx else {
+                let name = match f.name {
+                    Member::Named(n) => String::from(self.s.name(n)),
+                    Member::Index(n) => num(n as u64),
+                };
+                let m = cat(&["struct `", self.s.name(self.s.tcx.adt(a).name), "` has no field named `", &name, "`"]);
+                self.err(f.sp, "E0560", m);
+                self.expr(f.expr, None);
+                continue;
+            };
+            if seen[idx] {
+                self.err(f.sp, "E0062", String::from("field specified more than once"));
+            }
+            seen[idx] = true;
+            let ft = self.s.tcx.field_ty(a, &args, v, idx as u32);
+            self.expr_coerce(f.expr, ft);
+        }
+        match base {
+            Some(b) => {
+                self.expr_coerce(b, t);
+            }
+            None => {
+                if seen.iter().any(|s| !s) {
+                    let mut missing = String::new();
+                    for (i, s) in seen.iter().enumerate() {
+                        if !s {
+                            if !missing.is_empty() {
+                                missing.push_str(", ");
+                            }
+                            missing.push('`');
+                            if let Some(n) = self.s.tcx.adt(a).variants[v as usize].fields[i].name {
+                                missing.push_str(self.s.name(n));
+                            }
+                            missing.push('`');
+                        }
+                    }
+                    self.err(sp, "E0063", cat(&["missing fields ", &missing, " in initializer"]));
+                }
+            }
+        }
+        t
+    }
+
+    // ------------------------------------------------------------ blocks, statements
+
+    /// `coerce`: the tail is coerced to `exp` (which must then be Some).
+    fn block(&mut self, b: BlockId, exp: Option<TyId>, coerce: bool) -> TyId {
+        let blk = self.ast[b];
+        let p = self.s.p;
+        if blk.kind == ast::BlockKind::Async {
+            self.s.unsupported(self.file, blk.sp, "an `async` block");
+        }
+        let mark = self.locals.len();
+        let scope0 = self.scope;
+        let stmts: Vec<ast::StmtId> = self.ast.list(blk.stmts).to_vec();
+        // the block's items first: they are visible in the whole block
+        let mut items = Vec::new();
+        for &s in stmts.iter() {
+            if let StmtKind::Item(it) = self.ast[s].kind {
+                items.push(it);
+            }
+        }
+        if !items.is_empty() {
+            let prefix = self.prefix.clone();
+            self.scope = self.s.collect_block_items(self.ast, &items, scope0, &prefix, self.file);
+        }
+        let mut diverges = false;
+        for &s in stmts.iter() {
+            let st = self.ast[s];
+            match st.kind {
+                StmtKind::Let(pat, ty, init, els) => {
+                    let declared = ty.map(|t| self.s.resolve_ty(self.ast, t, self.scope, self.self_ty, self.file, Some(&mut self.inf)));
+                    let t = match (declared, init) {
+                        (Some(d), Some(i)) => {
+                            let it = self.expr_coerce(i, d);
+                            if it == p.never {
+                                diverges = true;
+                            }
+                            d
+                        }
+                        (None, Some(i)) => {
+                            let it = self.expr(i, None);
+                            if it == p.never {
+                                diverges = true;
+                            }
+                            it
+                        }
+                        (Some(d), None) => d,
+                        (None, None) => self.inf.new_var(VarKind::Gen),
+                    };
+                    if let Some(eb) = els {
+                        let et = self.block(eb, None, false);
+                        if et != p.never {
+                            self.err(self.ast[eb].sp, "E0308", String::from("`else` clause of `let...else` does not diverge"));
+                        }
+                    }
+                    self.pat_top(pat, t, els.is_some());
+                    if init.is_none() && els.is_some() {
+                        self.err(st.sp, "", String::from("`let...else` needs an initializer"));
+                    }
+                }
+                StmtKind::Item(_) | StmtKind::Empty | StmtKind::Err => {}
+                StmtKind::Expr(x) => {
+                    let t = self.expr_coerce(x, p.unit);
+                    if t == p.never || self.t.ty[x.index()] == p.never {
+                        diverges = true;
+                    }
+                }
+                StmtKind::Semi(x) => {
+                    let t = self.expr(x, None);
+                    if t == p.never {
+                        diverges = true;
+                    }
+                }
+            }
+        }
+        let t = match blk.tail {
+            Some(x) => {
+                let t = match (coerce, exp) {
+                    (true, Some(target)) => {
+                        let t = self.expr_coerce(x, target);
+                        if self.t.ty[x.index()] == p.never { p.never } else { t }
+                    }
+                    _ => self.expr(x, exp),
+                };
+                if diverges && t != p.never {
+                    // still the tail's type; the code after a return is dead
+                }
+                t
+            }
+            None => {
+                if diverges {
+                    p.never
+                } else {
+                    if coerce {
+                        if let Some(target) = exp {
+                            if !self.unify(target, p.unit) {
+                                let sp = Sp { lo: blk.sp.hi.saturating_sub(1), hi: blk.sp.hi };
+                                let m = cat(&["mismatched types: expected `", &self.tys(target), "`, found `()`"]);
+                                self.err(sp, "E0308", m);
+                            }
+                        }
+                    }
+                    p.unit
+                }
+            }
+        };
+        self.locals.truncate(mark);
+        self.scope = scope0;
+        t
+    }
+
+    /// An `if`/`while` condition: a bool, or `let` (chains with `&&`).
+    fn cond(&mut self, c: ExprId) {
+        let p = self.s.p;
+        match self.ast[c].kind {
+            ExprKind::Let(pat, scrut) => {
+                let t = self.expr(scrut, None);
+                self.pat_top(pat, t, true);
+                self.t.ty[c.index()] = p.bool_;
+            }
+            ExprKind::Binary(AB::And, a, b) if self.has_let(c) => {
+                self.cond(a);
+                self.cond(b);
+                self.t.ty[c.index()] = p.bool_;
+            }
+            ExprKind::Paren(x) if self.has_let(x) => {
+                self.cond(x);
+                self.t.ty[c.index()] = p.bool_;
+            }
+            _ => {
+                self.expr_coerce(c, p.bool_);
+            }
+        }
+    }
+
+    pub fn has_let(&self, c: ExprId) -> bool {
+        match self.ast[c].kind {
+            ExprKind::Let(..) => true,
+            ExprKind::Binary(AB::And, a, b) => self.has_let(a) || self.has_let(b),
+            ExprKind::Paren(x) => self.has_let(x),
+            _ => false,
+        }
+    }
+
+    fn match_expr(&mut self, _e: ExprId, scrut: ExprId, arms: ast::List<ast::Arm>, exp: Option<TyId>, coerce: bool) -> TyId {
+        let p = self.s.p;
+        let st = self.expr(scrut, None);
+        let arms: Vec<ast::Arm> = self.ast.list(arms).to_vec();
+        let target = if coerce { exp } else { None };
+        let mut result: Option<TyId> = None;
+        let mut all_never = true;
+        for arm in arms.iter() {
+            let mark = self.locals.len();
+            self.pat_top(arm.pat, st, true);
+            if let Some(g) = arm.guard {
+                self.cond(g);
+            }
+            let t = match target {
+                Some(tt) => {
+                    let t = self.expr_coerce(arm.body, tt);
+                    if self.t.ty[arm.body.index()] == p.never { p.never } else { t }
+                }
+                None => self.expr(arm.body, result.or(exp)),
+            };
+            self.locals.truncate(mark);
+            if t == p.never {
+                continue;
+            }
+            all_never = false;
+            match result {
+                None => result = Some(t),
+                Some(r) => {
+                    if target.is_none() && !self.unify(r, t) {
+                        let m = cat(&["`match` arms have incompatible types: expected `", &self.tys(r), "`, found `", &self.tys(t), "`"]);
+                        self.err(self.ast[arm.body].sp, "E0308", m);
+                    }
+                }
+            }
+        }
+        if all_never {
+            return p.never;
+        }
+        target.or(result).unwrap_or(p.unit)
+    }
+
+    // ------------------------------------------------------------ patterns
+
+    /// A top-level pattern: checks it against `t` and brings its bindings
+    /// into scope. `refutable`: whether refutable patterns are allowed
+    /// (`match`, `if let`; not plain `let`, which builds them anyway).
+    pub fn pat_top(&mut self, p: PatId, t: TyId, refutable: bool) {
+        let mut binds: Vec<(Sym, VarId)> = Vec::new();
+        self.pat(p, t, None, &mut binds, false);
+        let _ = refutable;
+        for (n, v) in binds {
+            self.locals.push((n, v));
+        }
+    }
+
+    fn pat(&mut self, p: PatId, expected: TyId, bm: Option<Mutbl>, binds: &mut Vec<(Sym, VarId)>, in_or: bool) {
+        let pt = self.ast[p];
+        let sp = pt.sp;
+        // match ergonomics: peel references off the scrutinee for
+        // non-reference patterns
+        let is_refpat = matches!(pt.kind, PatKind::Ref(..));
+        let peels = match pt.kind {
+            PatKind::Wild | PatKind::Rest | PatKind::Paren(_) | PatKind::Or(_) => false,
+            PatKind::Ident { name, sub: None, by_ref: false, mutbl: ast::Mutability::Not } => self.ident_is_ctor(name).is_some(),
+            PatKind::Ident { .. } => false,
+            PatKind::Lit(e) => !matches!(self.ast[e].kind, ExprKind::Lit(ast::Lit { kind: LitKind::Str, .. })) || self.str_lit_needs_peel(expected),
+            _ => !is_refpat,
+        };
+        let mut t = expected;
+        let mut bm = bm;
+        if peels {
+            let mut n = 0u8;
+            loop {
+                match self.kind_of(t) {
+                    Some(TyKind::Ref(m, x)) => {
+                        // a str literal pattern stops at &str
+                        if let PatKind::Lit(_) = pt.kind {
+                            if matches!(self.kind_of(x), Some(TyKind::Str)) {
+                                break;
+                            }
+                        }
+                        n += 1;
+                        t = x;
+                        bm = Some(match (bm, m) {
+                            (Some(Mutbl::Not), _) | (_, Mutbl::Not) => Mutbl::Not,
+                            _ => Mutbl::Mut,
+                        });
+                    }
+                    _ => break,
+                }
+            }
+            self.t.pat_derefs[p.index()] = n;
+        }
+        self.t.pat_ty[p.index()] = t;
+        match pt.kind {
+            PatKind::Wild | PatKind::Rest => {}
+            PatKind::Paren(x) => self.pat(x, t, bm, binds, in_or),
+            PatKind::Ident { by_ref, mutbl: m, name, sub } => {
+                if sub.is_none() && !by_ref && m == ast::Mutability::Not {
+                    if let Some(d) = self.ident_is_ctor(name) {
+                        self.pat_path_def(p, d, t);
+                        return;
+                    }
+                }
+                let (vty, by) = if by_ref {
+                    let mm = if m == ast::Mutability::Mut { Mutbl::Mut } else { Mutbl::Not };
+                    (self.mk(TyKind::Ref(mm, t)), Some(mm))
+                } else {
+                    match bm {
+                        Some(mm) => (self.mk(TyKind::Ref(mm, t)), Some(mm)),
+                        None => (t, None),
+                    }
+                };
+                let mutable = !by_ref && m == ast::Mutability::Mut;
+                if mutable && bm.is_some() && self.s.opts.edition == crate::syntax::Edition::E2021 {
+                    // `mut x` resets the binding mode to by-value (2021)
+                }
+                let v = if in_or {
+                    match binds.iter().find(|(n, _)| *n == name) {
+                        Some(&(_, v)) => {
+                            let vt = self.t.vars[v as usize].ty;
+                            if !self.unify(vt, vty) {
+                                self.mismatch(sp, vt, vty);
+                            }
+                            v
+                        }
+                        None => {
+                            let v = self.new_var(name, vty, mutable, sp, by);
+                            binds.push((name, v));
+                            v
+                        }
+                    }
+                } else {
+                    if binds.iter().any(|(n, _)| *n == name) {
+                        let m = cat(&["identifier `", self.s.name(name), "` is bound more than once in the same pattern"]);
+                        self.err(sp, "E0416", m);
+                    }
+                    let v = self.new_var(name, vty, mutable, sp, by);
+                    binds.push((name, v));
+                    v
+                };
+                self.t.pat_res[p.index()] = PRes::Binding(v);
+                if let Some(s) = sub {
+                    self.pat(s, t, bm, binds, in_or);
+                }
+            }
+            PatKind::Lit(e) => {
+                let lt = self.expr(e, Some(t));
+                if !self.unify(lt, t) {
+                    self.mismatch(sp, t, lt);
+                }
+            }
+            PatKind::Range(a, b, _) => {
+                for x in [a, b].into_iter().flatten() {
+                    let xt = self.expr(x, Some(t));
+                    if !self.unify(xt, t) {
+                        self.mismatch(self.ast[x].sp, t, xt);
+                    }
+                }
+                let ts = self.sh(t);
+                let ok = self.inf.var_kind(ts).is_some() || matches!(self.kind_of(ts), Some(TyKind::Int(_) | TyKind::Char));
+                if !ok {
+                    self.err(sp, "E0029", String::from("only `char` and numeric types are allowed in range patterns"));
+                }
+            }
+            PatKind::Path(path) => {
+                let d = self.s.resolve_path(self.ast, path, self.scope, Ns::Value, self.self_ty, self.file, true);
+                if let Some(d) = d {
+                    self.pat_path_def(p, d, t);
+                }
+            }
+            PatKind::TupleStruct(path, pats) => {
+                let pats: Vec<PatId> = self.ast.list(pats).to_vec();
+                let d = self.s.resolve_path(self.ast, path, self.scope, Ns::Value, self.self_ty, self.file, true);
+                let Some(Def::Variant(a, v)) = d else {
+                    if d.is_some() {
+                        self.err(sp, "E0164", String::from("expected tuple struct or tuple variant"));
+                    }
+                    for &x in pats.iter() {
+                        let et = self.err_ty();
+                        self.pat(x, et, bm, binds, in_or);
+                    }
+                    return;
+                };
+                if self.s.adtinfo[a.0 as usize].ctors[v as usize] != CtorKind::Tuple {
+                    self.err(sp, "E0532", String::from("expected tuple struct or tuple variant"));
+                    return;
+                }
+                self.t.pat_res[p.index()] = PRes::Ctor(a, v);
+                let (at, args) = self.adt_fresh(a);
+                if !self.unify(at, t) {
+                    self.mismatch(sp, t, at);
+                    return;
+                }
+                let n = self.s.tcx.adt(a).variants[v as usize].fields.len();
+                let ftys: Vec<TyId> = (0..n).map(|i| self.s.tcx.field_ty(a, &args, v, i as u32)).collect();
+                self.subpats(sp, &pats, &ftys, bm, binds, in_or);
+            }
+            PatKind::Tuple(pats) => {
+                let pats: Vec<PatId> = self.ast.list(pats).to_vec();
+                let has_rest = pats.iter().any(|&x| matches!(self.ast[x].kind, PatKind::Rest));
+                let ftys = match self.kind_of(t) {
+                    Some(TyKind::Tuple(ts)) => ts,
+                    _ if !has_rest => {
+                        let ts: Vec<TyId> = pats.iter().map(|_| self.inf.new_var(VarKind::Gen)).collect();
+                        let tt = self.mk(TyKind::Tuple(ts.clone()));
+                        if !self.unify(tt, t) {
+                            self.mismatch(sp, t, tt);
+                            return;
+                        }
+                        ts
+                    }
+                    _ => {
+                        let m = cat(&["mismatched types: expected `", &self.tys(t), "`, found a tuple"]);
+                        self.err(sp, "E0308", m);
+                        return;
+                    }
+                };
+                self.subpats(sp, &pats, &ftys, bm, binds, in_or);
+            }
+            PatKind::Struct(path, fps, _rest) => {
+                let d = self.s.resolve_path(self.ast, path, self.scope, Ns::Type, self.self_ty, self.file, true);
+                let (a, v) = match d {
+                    Some(Def::Adt(a)) if self.s.tcx.adt(a).kind == AdtKind::Struct => (a, 0),
+                    Some(Def::Variant(a, v)) => (a, v),
+                    _ => {
+                        if d.is_some() {
+                            self.err(sp, "E0574", String::from("expected struct or variant"));
+                        }
+                        return;
+                    }
+                };
+                self.t.pat_res[p.index()] = PRes::Ctor(a, v);
+                let (at, args) = self.adt_fresh(a);
+                if !self.unify(at, t) {
+                    self.mismatch(sp, t, at);
+                    return;
+                }
+                for fp in self.ast.list(fps).to_vec() {
+                    let fields = &self.s.tcx.adt(a).variants[v as usize].fields;
+                    let idx = match fp.name {
+                        Member::Named(n) => fields.iter().position(|f| f.name == Some(n)),
+                        Member::Index(n) => Some(n as usize).filter(|&n| n < fields.len()),
+                    };
+                    match idx {
+                        Some(i) => {
+                            let ft = self.s.tcx.field_ty(a, &args, v, i as u32);
+                            self.pat(fp.pat, ft, bm, binds, in_or);
+                        }
+                        None => {
+                            self.err(fp.sp, "E0026", String::from("variant does not have a field with this name"));
+                        }
+                    }
+                }
+            }
+            PatKind::Ref(_, x) => match self.kind_of(t) {
+                Some(TyKind::Ref(_, inner)) => self.pat(x, inner, None, binds, in_or),
+                _ => {
+                    let m = cat(&["mismatched types: expected `", &self.tys(t), "`, found a reference"]);
+                    self.err(sp, "E0308", m);
+                }
+            },
+            PatKind::Or(alts) => {
+                let alts: Vec<PatId> = self.ast.list(alts).to_vec();
+                let before = binds.len();
+                for (i, &x) in alts.iter().enumerate() {
+                    self.pat(x, t, bm, binds, true);
+                    if i == 0 && !in_or {
+                        // later alternatives must bind the same names
+                    }
+                }
+                let _ = before;
+            }
+            PatKind::Slice(_) => self.s.unsupported(self.file, sp, "a slice pattern"),
+            PatKind::Macro(_) => self.s.unsupported(self.file, sp, "a macro in a pattern"),
+            PatKind::Err => {}
+        }
+    }
+
+    fn str_lit_needs_peel(&self, t: TyId) -> bool {
+        // `&&str` against `"x"`: peel to `&str`
+        match self.kind_of(t) {
+            Some(TyKind::Ref(_, x)) => matches!(self.kind_of(x), Some(TyKind::Ref(..))),
+            _ => false,
+        }
+    }
+
+    /// Whether a lone identifier in a pattern names a unit struct, unit
+    /// variant or const (then it is a path pattern, not a binding).
+    fn ident_is_ctor(&self, name: Sym) -> Option<Def> {
+        match self.s.lookup(self.scope, name, Ns::Value) {
+            Some(d @ Def::Variant(a, v)) if self.s.adtinfo[a.0 as usize].ctors[v as usize] == CtorKind::Unit => Some(d),
+            Some(d @ Def::Const(_)) => Some(d),
+            _ => None,
+        }
+    }
+
+    fn pat_path_def(&mut self, p: PatId, d: Def, t: TyId) {
+        let sp = self.ast[p].sp;
+        match d {
+            Def::Variant(a, v) => {
+                if self.s.adtinfo[a.0 as usize].ctors[v as usize] != CtorKind::Unit {
+                    self.err(sp, "E0532", String::from("expected unit struct, unit variant or constant, found tuple variant"));
+                    return;
+                }
+                self.t.pat_res[p.index()] = PRes::Ctor(a, v);
+                let (at, _) = self.adt_fresh(a);
+                if !self.unify(at, t) {
+                    self.mismatch(sp, t, at);
+                }
+            }
+            Def::Const(c) => {
+                self.t.pat_res[p.index()] = PRes::Const(c);
+                self.s.const_value(c);
+                let ct = self.s.consts[c.0 as usize].ty;
+                if !self.unify(ct, t) {
+                    self.mismatch(sp, t, ct);
+                }
+            }
+            _ => self.err(sp, "E0532", String::from("expected unit struct, unit variant or constant")),
+        }
+    }
+
+    fn subpats(&mut self, sp: Sp, pats: &[PatId], ftys: &[TyId], bm: Option<Mutbl>, binds: &mut Vec<(Sym, VarId)>, in_or: bool) {
+        let rest = pats.iter().position(|&x| matches!(self.ast[x].kind, PatKind::Rest));
+        let n = ftys.len();
+        match rest {
+            None => {
+                if pats.len() != n {
+                    let m = cat(&["this pattern has ", &num(pats.len() as u64), " fields, but the corresponding type has ", &num(n as u64), " fields"]);
+                    self.err(sp, "E0023", m);
+                }
+                for (i, &x) in pats.iter().enumerate() {
+                    let ft = match ftys.get(i) {
+                        Some(&f) => f,
+                        None => self.err_ty(),
+                    };
+                    self.pat(x, ft, bm, binds, in_or);
+                }
+            }
+            Some(r) => {
+                let after = pats.len() - r - 1;
+                if r + after > n {
+                    self.err(sp, "E0023", String::from("this pattern has too many fields"));
+                    return;
+                }
+                for (i, &x) in pats[..r].iter().enumerate() {
+                    self.pat(x, ftys[i], bm, binds, in_or);
+                }
+                for (j, &x) in pats[r + 1..].iter().enumerate() {
+                    self.pat(x, ftys[n - after + j], bm, binds, in_or);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ macros
+
+    fn macro_expr(&mut self, e: ExprId, m: ast::MacroId) -> TyId {
+        let mc = self.ast[m];
+        let p = self.s.p;
+        let sp = mc.sp;
+        let segs = self.ast.list(self.ast[mc.path].segs);
+        let name = segs.last().map(|s| s.name).unwrap_or(sym::UNDERSCORE);
+        let MacArgs::Format { pre, fmt, args } = mc.args else {
+            if let MacArgs::Matches(x, pat, guard) = mc.args {
+                let t = self.expr(x, None);
+                let mark = self.locals.len();
+                self.pat_top(pat, t, true);
+                if let Some(g) = guard {
+                    self.cond(g);
+                }
+                self.locals.truncate(mark);
+                return p.bool_;
+            }
+            let what = cat(&["the macro `", self.s.name(name), "!`"]);
+            self.s.unsupported(self.file, sp, &what);
+            return self.err_ty();
+        };
+        let pre: Vec<ExprId> = self.ast.list(pre).to_vec();
+        let n = self.s.sy.get(name).to_vec();
+        match &n[..] {
+            b"println" | b"print" | b"eprintln" | b"eprint" => {
+                if let Some(f) = fmt {
+                    self.fmt_plan(m, f, args);
+                } else if n == b"print" || n == b"eprint" {
+                    self.err(sp, "", String::from("requires at least a format string argument"));
+                }
+                p.unit
+            }
+            b"panic" | b"unreachable" | b"todo" | b"unimplemented" => {
+                if let Some(f) = fmt {
+                    self.fmt_plan(m, f, args);
+                }
+                p.never
+            }
+            b"assert" | b"debug_assert" => {
+                if let Some(&c) = pre.first() {
+                    self.expr_coerce(c, p.bool_);
+                }
+                if let Some(f) = fmt {
+                    self.fmt_plan(m, f, args);
+                }
+                p.unit
+            }
+            b"assert_eq" | b"assert_ne" | b"debug_assert_eq" | b"debug_assert_ne" => {
+                if pre.len() == 2 {
+                    let ta = self.expr(pre[0], None);
+                    let tb = self.expr(pre[1], Some(ta));
+                    if !self.unify(ta, tb) {
+                        self.mismatch(self.ast[pre[1]].sp, ta, tb);
+                    } else {
+                        if !self.comparable(ta, AB::Eq) {
+                            let m = cat(&["binary operation `==` cannot be applied to type `", &self.tys(ta), "`"]);
+                            self.err(sp, "E0369", m);
+                        }
+                        self.need_fmt(self.ast[pre[0]].sp, ta, true);
+                    }
+                }
+                if let Some(f) = fmt {
+                    self.fmt_plan(m, f, args);
+                }
+                p.unit
+            }
+            _ => {
+                let what = cat(&["the macro `", self.s.name(name), "!`"]);
+                self.s.unsupported(self.file, sp, &what);
+                for &x in pre.iter() {
+                    self.expr(x, None);
+                }
+                let _ = e;
+                self.err_ty()
+            }
+        }
+    }
+
+    /// Parses the format string, checks the arguments, and stores the plan.
+    fn fmt_plan(&mut self, m: ast::MacroId, f: ExprId, args: ast::List<ast::FmtArg>) {
+        let fsp = self.ast[f].sp;
+        let text = self.s.lit_text(self.file, fsp).to_vec();
+        let mut s = Vec::new();
+        lit::str_value(&text, &mut s);
+        self.t.ty[f.index()] = self.s.p.str_ref;
+        let pieces = match sfmt::parse(&s) {
+            Ok(p) => p,
+            Err(msg) => {
+                self.err(fsp, "", String::from(msg));
+                return;
+            }
+        };
+        let fargs: Vec<ast::FmtArg> = self.ast.list(args).to_vec();
+        let mut plan = FmtPlan::default();
+        for a in fargs.iter() {
+            plan.args.push(FmtSrc::Expr(a.expr));
+        }
+        let mut used = alloc::vec![false; fargs.len()];
+        let mut next = 0u32;
+        let mut tys: Vec<Option<TyId>> = alloc::vec![None; fargs.len()];
+        // resolve every reference to an argument index
+        let resolve = |ck: &mut Ck, r: ArgRef, next: &mut u32, plan: &mut FmtPlan, used: &mut Vec<bool>| -> Option<u32> {
+            let i = match r {
+                ArgRef::Next => {
+                    let i = *next;
+                    *next += 1;
+                    i
+                }
+                ArgRef::Index(i) => i,
+                ArgRef::Name(lo, hi) => {
+                    let name = ck.s.sy.intern(&s[lo as usize..hi as usize]);
+                    if let Some(i) = fargs.iter().position(|a| a.name == Some(name)) {
+                        i as u32
+                    } else {
+                        // an implicit capture: a local or a const
+                        let src = match ck.lookup_local(name) {
+                            Some(v) => Some(FmtSrc::Var(v)),
+                            None => match ck.s.lookup(ck.scope, name, Ns::Value) {
+                                Some(Def::Const(c)) => Some(FmtSrc::Const(c)),
+                                _ => None,
+                            },
+                        };
+                        match src {
+                            Some(src) => {
+                                if let Some(i) = plan.args.iter().position(|a| *a == src) {
+                                    return Some(i as u32);
+                                }
+                                plan.args.push(src);
+                                used.push(true);
+                                return Some(plan.args.len() as u32 - 1);
+                            }
+                            None => {
+                                let m = cat(&["cannot find value `", ck.s.name(name), "` in this scope"]);
+                                ck.err(fsp, "E0425", m);
+                                return None;
+                            }
+                        }
+                    }
+                }
+            };
+            if (i as usize) >= fargs.len() {
+                let m = cat(&["invalid reference to positional argument ", &num(i as u64), " (there ", if fargs.len() == 1 { "is " } else { "are " }, &num(fargs.len() as u64), " argument", if fargs.len() == 1 { ")" } else { "s)" }]);
+                ck.err(fsp, "", m);
+                return None;
+            }
+            used[i as usize] = true;
+            Some(i)
+        };
+        for pc in pieces {
+            match pc {
+                Piece::Lit(b) => plan.pieces.push(FPiece::Lit(b)),
+                Piece::Arg(r, spec) => {
+                    let width = match spec.width {
+                        Count::Arg(w) => resolve(self, w, &mut next, &mut plan, &mut used),
+                        _ => None,
+                    };
+                    let prec = match spec.prec {
+                        Count::Arg(w) => resolve(self, w, &mut next, &mut plan, &mut used),
+                        _ => None,
+                    };
+                    let Some(arg) = resolve(self, r, &mut next, &mut plan, &mut used) else { continue };
+                    plan.pieces.push(FPiece::Arg { arg, spec, width, prec });
+                }
+            }
+        }
+        // check the argument expressions, in order
+        for (i, a) in fargs.iter().enumerate() {
+            tys[i] = Some(self.expr(a.expr, None));
+            if !used[i] {
+                self.err(self.ast[a.expr].sp, "", String::from(if a.name.is_some() { "named argument never used" } else { "argument never used" }));
+            }
+        }
+        let p = self.s.p;
+        for pc in plan.pieces.clone().iter() {
+            if let FPiece::Arg { arg, spec, width, prec } = pc {
+                for c in [width, prec].into_iter().flatten() {
+                    if let FmtSrc::Expr(x) = plan.args[*c as usize] {
+                        let t = self.t.ty[x.index()];
+                        if !self.unify(t, p.usize_) {
+                            self.mismatch(self.ast[x].sp, p.usize_, t);
+                        }
+                    }
+                }
+                let (t, asp) = match plan.args[*arg as usize] {
+                    FmtSrc::Expr(x) => (self.t.ty[x.index()], self.ast[x].sp),
+                    FmtSrc::Var(v) => (self.t.vars[v as usize].ty, fsp),
+                    FmtSrc::Const(c) => (self.s.consts[c.0 as usize].ty, fsp),
+                };
+                self.need_fmt(asp, t, spec.ty == b'?');
+                if matches!(spec.ty, b'x' | b'X' | b'o' | b'b') && !self.is_int(t) {
+                    let m = cat(&["the trait bound `", &self.tys(t), ": fmt::LowerHex` is not satisfied"]);
+                    self.err(asp, "E0277", m);
+                }
+                if matches!(spec.ty, b'e' | b'E') && !self.is_num(t) {
+                    let m = cat(&["the trait bound `", &self.tys(t), ": fmt::LowerExp` is not satisfied"]);
+                    self.err(asp, "E0277", m);
+                }
+            }
+        }
+        self.t.fmts.push((m.index() as u32, plan));
+    }
+
+    fn is_int(&self, t: TyId) -> bool {
+        let t = self.deref_all(t);
+        self.inf.var_kind(t) == Some(VarKind::Int) || matches!(self.kind_of(t), Some(TyKind::Int(_)))
+    }
+
+    fn is_num(&self, t: TyId) -> bool {
+        let t = self.deref_all(t);
+        matches!(self.inf.var_kind(t), Some(VarKind::Int | VarKind::Float)) || matches!(self.kind_of(t), Some(TyKind::Int(_) | TyKind::Float(_)))
+    }
+
+    fn deref_all(&self, t: TyId) -> TyId {
+        let mut t = self.sh(t);
+        while let Some(TyKind::Ref(_, x)) = self.kind_of(t) {
+            t = self.sh(x);
+        }
+        t
+    }
+
+    /// E0277 unless `t` implements Display (or Debug).
+    fn need_fmt(&mut self, sp: Sp, t: TyId, debug: bool) {
+        if !self.fmt_ok(t, debug) {
+            let tr = if debug { "Debug" } else { "Display" };
+            let m = cat(&["`", &self.tys(t), "` doesn't implement `", if debug { "Debug" } else { "std::fmt::Display" }, "`"]);
+            let _ = tr;
+            self.err(sp, "E0277", m);
+        }
+    }
+
+    fn fmt_ok(&self, t: TyId, debug: bool) -> bool {
+        let t = self.sh(t);
+        if is_var(t) {
+            return true;
+        }
+        match self.s.tcx.kind(t) {
+            TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::Str => true,
+            TyKind::Never => true,
+            TyKind::Ref(_, x) => self.fmt_ok(*x, debug),
+            TyKind::Tuple(ts) => debug && ts.iter().all(|&x| self.fmt_ok(x, true)),
+            TyKind::Array(x, _) | TyKind::Slice(x) => debug && self.fmt_ok(*x, true),
+            TyKind::Adt(a, args) => {
+                debug && self.s.adtinfo[a.0 as usize].derive_debug && args.iter().all(|&x| self.fmt_ok(x, true))
+            }
+            _ => false,
+        }
+    }
+}
+

@@ -34,6 +34,10 @@
 
 use alloc::vec::Vec;
 
+pub mod build;
+pub mod print;
+pub mod validate;
+
 use crate::diag::FileId;
 use crate::syntax::ast::Sp;
 use crate::syntax::intern::Sym;
