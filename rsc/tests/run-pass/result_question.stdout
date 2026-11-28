@@ -1,0 +1,6 @@
+ok 356
+error: empty
+error: bad digit x
+error: too big
+if let ok 3
+negative error -1
