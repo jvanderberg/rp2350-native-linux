@@ -8,9 +8,11 @@
 //! something that diverges goes into a fresh block with no predecessors;
 //! such blocks are removed at the end.
 
+mod eq;
 mod fmt;
 mod matches;
 
+pub use eq::eq_fn;
 pub use fmt::{debug_fn, finish_synthesized_fns, str_eq_fn};
 
 use alloc::vec::Vec;
@@ -119,14 +121,17 @@ impl<'a> B<'a> {
                 k += 1;
             }
         }
-        let blocks = core::mem::take(&mut self.body.blocks);
+        // every body is kept until code generation: no spare capacity
+        let blocks = core::mem::replace(&mut self.body.blocks, Vec::with_capacity(k as usize));
         for (i, mut blk) in blocks.into_iter().enumerate() {
             if !seen[i] {
                 continue;
             }
             remap(&mut blk.term.kind, &map);
+            blk.stmts.shrink_to_fit();
             self.body.blocks.push(blk);
         }
+        self.body.locals.shrink_to_fit();
         self.body
     }
 
@@ -1167,8 +1172,19 @@ impl<'a> B<'a> {
                         return Rvalue::Use(self.c_bool(matches!(bop, BinOp::Eq | BinOp::Le | BinOp::Ge)));
                     }
                 }
-                self.s.unsupported(self.file, span, "`==` on compound types");
-                return Rvalue::Use(self.c_bool(false));
+                if !matches!(bop, BinOp::Eq | BinOp::Ne) || !eq::is_compound(&self.s.tcx, ty) {
+                    self.s.unsupported(self.file, span, "this comparison");
+                    return Rvalue::Use(self.c_bool(false));
+                }
+                // `PartialEq::eq(&a, &b)`: the operands are borrowed, not moved
+                let x = self.op_place(a, ty, span);
+                let y = self.op_place(b, ty, span);
+                let r = self.eq_call(x, y, ty, span);
+                return if bop == BinOp::Eq {
+                    Rvalue::Use(Operand::Move(Place::local(r)))
+                } else {
+                    Rvalue::UnOp(UnOp::Not, Operand::Move(Place::local(r)))
+                };
             }
             return Rvalue::BinOp(bop, a, b);
         }
@@ -1221,6 +1237,14 @@ impl<'a> B<'a> {
     }
 
     /// `*op` for an operand of reference type `ty`.
+    /// The place an operand reads (a constant goes into a temporary).
+    fn op_place(&mut self, op: Operand, ty: TyId, span: Sp) -> Place {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => p,
+            Operand::Const(_) => Place::local(self.to_temp(op, ty, span)),
+        }
+    }
+
     fn deref_op(&mut self, op: Operand, ty: TyId, span: Sp) -> Operand {
         let place = match op {
             Operand::Copy(p) | Operand::Move(p) => p,
