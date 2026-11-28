@@ -679,7 +679,9 @@ impl Parser {
             }
         }
         let count = self.lifetimes.len() as u32;
-        (name, params, ret, SigRegions { count, refs, bounds, elided: Vec::new() }, line)
+        // Elided lifetimes are the unnamed ones.
+        let elided = (1..=count).filter(|&l| self.lifetimes[l as usize - 1].is_empty()).collect();
+        (name, params, ret, SigRegions { count, refs, bounds, elided }, line)
     }
 
     fn item_fn(&mut self) {

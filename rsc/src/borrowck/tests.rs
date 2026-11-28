@@ -2212,6 +2212,72 @@ fn n(&i32, &mut H<'static>) -> () {                 // ERR reject
     );
 }
 
+// ---- E0621: an elided parameter lifetime against a named one ----
+//
+// rustc's "explicit lifetime required in the type of x": one side of the
+// failed `a: b` is an elided parameter lifetime, the other named and not
+// 'static, in either order. Against 'static, or with both elided, it is
+// the general error (oracle: rustc 1.8x, see tests/borrowck/*elided*).
+
+#[test]
+fn elided_lifetime_codes() {
+    case_p(
+        "
+struct H<'a> { &'a i32 }
+fn ra<'a>(&i32, &'a i32) -> &'a i32 {               // ERR E0621
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+fn st<'a>(&mut &'a i32, &i32) -> () {               // ERR E0621
+    bb0: {
+        (*_1) = copy _2;
+        _0 = const ();
+        return;
+    }
+}
+fn rev<'a>(&'a i32, &mut &i32) -> () {              // ERR E0621
+    bb0: {
+        (*_2) = copy _1;
+        _0 = const ();
+        return;
+    }
+}
+fn adt<'b>(H<'_>) -> &'b i32 {                      // ERR E0621
+    bb0: {
+        _0 = copy _1.0;
+        return;
+    }
+}
+fn deep<'a>(&&i32) -> &'a i32 {                     // ERR E0621
+    bb0: {
+        _0 = copy (*_1);
+        return;
+    }
+}
+fn both(&i32, &mut &i32) -> () {                    // ERR reject
+    bb0: {
+        (*_2) = copy _1;
+        _0 = const ();
+        return;
+    }
+}
+fn stat(&i32) -> &'static i32 {                     // ERR reject
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+fn ok<'a>(&'a i32, &i32) -> &'a i32 {
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}",
+    );
+}
+
 // ---- a loan back at its own borrow, around a loop ----
 //
 // With no StorageLive before it, a borrow can be the first point of its

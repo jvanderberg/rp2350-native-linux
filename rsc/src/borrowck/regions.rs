@@ -23,6 +23,7 @@ use super::liveness;
 use super::places::{self, relate, Rty, Src, Variance, NONE, STATIC};
 use super::{Config, Cx, Report, UNCHECKED_SIG, UNCHECKED_TYPE};
 use crate::ir::{AggKind, Body, BorrowKind, Callee, Local, Operand, Place, Proj, Rvalue, StmtKind, TermKind};
+use crate::syntax::ast::Sp;
 use crate::ty::{Tcx, TyKind};
 
 fn slots_of(tcx: &Tcx, sig_tys: &[crate::ty::TyId]) -> u32 {
@@ -839,13 +840,28 @@ pub fn check_universal(cx: &Cx, v: &Values, rep: &mut Report) {
             }
         }
     }
-    // rustc's choice of error: E0521 when a lifetime must be 'static to
-    // be passed to a call ("borrowed data escapes"); otherwise the general
-    // error, without a code.
+    // rustc's choice of error, for `a: b` unproven:
+    // - E0621 when one is an elided parameter lifetime and the other is
+    //   named and not 'static ("explicit lifetime required"), either way;
+    // - E0521 when `b` is 'static and `a` must be 'static to be passed to
+    //   a call ("borrowed data escapes");
+    // - otherwise the general error, without a code.
+    let elided = |r: u32| sig.elided.binary_search(&r).is_ok();
+    let named = |r: u32| r != STATIC && !elided(r);
     for a in 1..u as u32 {
         for b in 0..u as u32 {
             if a != b && v.univ.contains(a as usize, b as usize) && !known.contains(a as usize, b as usize) {
-                if b == STATIC && v.escapes.contains(a as usize) {
+                let anon = if elided(a) && named(b) {
+                    Some(a)
+                } else if named(a) && elided(b) {
+                    Some(b)
+                } else {
+                    None
+                };
+                if let Some(r) = anon {
+                    let sp = param_with(cx, r).unwrap_or(cx.body.span);
+                    rep.err(sp, "E0621", "explicit lifetime required in the type of this parameter");
+                } else if b == STATIC && v.escapes.contains(a as usize) {
                     rep.err(cx.body.span, "E0521", "borrowed data escapes outside of function");
                 } else {
                     rep.err_nocode(cx.body.span, "lifetime may not live long enough");
@@ -853,6 +869,15 @@ pub fn check_universal(cx: &Cx, v: &Values, rep: &mut Report) {
             }
         }
     }
+}
+
+/// The span of the first parameter whose type has universal region `r`.
+fn param_with(cx: &Cx, r: u32) -> Option<Sp> {
+    (1..=cx.body.arg_count as usize).find_map(|i| {
+        let mut has = false;
+        places::each_region(cx.tcx, &cx.pool, cx.local_rty[i], &mut |s| has |= s == r);
+        has.then(|| cx.body.locals[i].span)
+    })
 }
 
 /// How many nested ADTs `implied` looks into.
