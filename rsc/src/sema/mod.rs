@@ -95,8 +95,11 @@ pub enum Phase {
     /// Item headers collected and the header AST dropped: what is live now
     /// is the crate index.
     Collected,
-    /// Before parsing a body, and after its IR is kept.
+    /// Before parsing a body, after parsing it, after type checking it, and
+    /// after its IR is handed over.
     BodyStart(FnId),
+    BodyParsed(FnId),
+    BodyChecked(FnId),
     BodyEnd(FnId),
 }
 
@@ -306,6 +309,8 @@ pub struct Sema {
     pub bodies: Vec<Body>,
     /// Whether the sink has been told about the first error.
     pub told_failed: bool,
+    /// The IR builder's buffers, reused from body to body.
+    pub ir_scratch: crate::ir::build::Scratch,
     /// Synthesized functions whose bodies are still to be built.
     pub synth: Vec<FnId>,
 }
@@ -368,6 +373,7 @@ impl Sema {
             errors: 0,
             bodies: Vec::new(),
             told_failed: false,
+            ir_scratch: Default::default(),
             synth: Vec::new(),
         };
         s.init_prims();
@@ -700,7 +706,7 @@ pub fn analyze(name: &str, src: Vec<u8>, opts: Options, diags: &mut Vec<Diag>, s
 
 impl Sema {
     /// Both passes. False if anything failed.
-    fn probe(&self, p: Phase) {
+    pub fn probe(&self, p: Phase) {
         if let Some(f) = self.opts.probe {
             f(p);
         }

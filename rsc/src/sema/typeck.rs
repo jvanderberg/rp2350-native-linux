@@ -210,12 +210,14 @@ impl Sema {
             self.errors += 1;
             return;
         }
+        self.probe(crate::sema::Phase::BodyParsed(f));
         let mut tables = Tables::default();
         let errors0 = self.errors;
         {
             let mut ck = Ck::new(self, ast, &mut tables, f);
             ck.check_body(f, e);
         }
+        self.probe(crate::sema::Phase::BodyChecked(f));
         if self.errors != errors0 {
             return;
         }
@@ -1819,17 +1821,25 @@ impl<'a> Ck<'a> {
                 continue;
             }
             // `..` itself, or `name @ ..`: the subslice in between
-            if let PatKind::Ident { .. } = self.ast[x].kind {
-                if len.is_some() {
-                    self.s.unsupported(self.file, self.ast[x].sp, "binding the rest of an array pattern");
-                    continue;
+            if let PatKind::Ident { by_ref, mutbl, .. } = self.ast[x].kind {
+                // a `&mut` subslice would conflict with the elements'
+                // borrows until the IR has a subslice projection
+                if bm == Some(Mutbl::Mut) || (by_ref && mutbl == ast::Mutability::Mut) {
+                    self.s.unsupported(self.file, self.ast[x].sp, "binding the rest of a slice pattern by `&mut`");
                 }
-                if bm.is_none() {
-                    let m = cat(&["the size for values of type `[", &self.tys(el), "]` cannot be known at compilation time"]);
-                    self.err(self.ast[x].sp, "E0277", m);
-                    continue;
-                }
-                let st = self.mk(TyKind::Slice(el));
+                let st = match len {
+                    Some(n) => {
+                        self.s.unsupported(self.file, self.ast[x].sp, "binding the rest of an array pattern");
+                        self.mk(TyKind::Array(el, n.saturating_sub(fixed as _)))
+                    }
+                    None => {
+                        if bm.is_none() {
+                            let m = cat(&["the size for values of type `[", &self.tys(el), "]` cannot be known at compilation time"]);
+                            self.err(self.ast[x].sp, "E0277", m);
+                        }
+                        self.mk(TyKind::Slice(el))
+                    }
+                };
                 self.pat(x, st, bm, binds, in_or);
             }
         }

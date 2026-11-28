@@ -331,8 +331,8 @@ fn main() {
     let [a, b, c] = v;
     let [[x, _], [_, y]] = [[1, 2], [3, 4]];
     let s: &mut [i32] = &mut [1, 2, 3];
-    if let [_, mid @ ..] = s { mid[0] = 7; }
-    if let [.., last] = s { *last = 1; }
+    if let [first, .., last] = s { *first = 0; *last = 1; }
+    if let [_, mid @ ..] = &v[..] { let _ = mid.len(); }
     let _ = (describe(&v), classify(&[true]), a + b + c + x + y);
 }
 ";
@@ -348,6 +348,8 @@ fn main() {
     assert_eq!(codes("fn main() { let [a, b] = [1, 2, 3]; }"), ["E0527"]);
     assert_eq!(codes("fn main() { let [a, b, c, ..] = [1, 2]; }"), ["E0528"]);
     assert_eq!(codes("fn main() { let [a, b] = 5; }"), ["E0529"]);
+    assert_eq!(codes("fn f(s: &mut [u8]) { if let [_, r @ ..] = s { r[0] = 1; } } fn main() {}"), ["-"]);
+    assert_eq!(codes("fn main() { let [a, r @ ..] = [1, 2, 3]; let _ = r.len() + a; }"), ["-"]);
     let (_, d) = run("fn f(s: &[u8]) -> u8 { match s { [] => 0, [_] => 1 } } fn main() {}");
     assert!(d.len() == 1 && d[0].msg.contains("`[_, _, ..]`"), "{}", show(&d));
 }
