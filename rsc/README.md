@@ -1,0 +1,56 @@
+# rsc
+
+A compiler for a subset of Rust that runs on the board and builds ATRANS
+programs. The design is [docs/rust-compiler-plan.md](../docs/rust-compiler-plan.md);
+read its "Decisions" list and the sections named below before changing
+anything here.
+
+```sh
+cd rsc
+cargo test                                   # host: library unit tests
+cargo build --lib --target thumbv7m-none-eabi  # the library builds for the board too
+```
+
+## Workstreams and ownership
+
+The work runs as parallel threads, each on its own branch, coordinated
+from the plan's branch (`t3/rust-subset-compiler-plan`). Each workstream
+owns the paths listed for it and changes nothing else without asking the
+coordinator. Shared files (`src/lib.rs`, `src/diag.rs`, `Cargo.toml`)
+change only by agreement: a workstream that needs a change there says so
+in its report, keeping the change as small as it can (adding its own
+`pub mod` line to `src/lib.rs` is fine).
+
+| Workstream | Owns | Plan sections | Phase 1 goal |
+|---|---|---|---|
+| **A. Front end** | `src/syntax/` | 3.1 | Lexer and parser for the Tier 1 grammar into an arena AST, with spans and parse errors |
+| **B. Backend** | `src/codegen/` | 3.3, 3.4, appendix spike 1 | Thumb-2 encoder, label and branch relaxation buffer, ELF `.o` writer; an object it writes links with the board's `cc` and runs |
+| **C. Runtime** | `runtime/` | 7 | `librsrt.a` in C: panic, stdout, integer and `&str` formatting, allocation; its header is the codegen ABI |
+| **D. Infra and tests** | `src/sys.rs`, `src/bin/`, the board binary, `tests/`, `harness/` | 6.2, 8 | Board and host `sys`, the board build of `rsc`, the differential harness (rustc oracle, qemu) and the Tier 1 corpus |
+| Coordinator | `src/lib.rs`, `src/diag.rs`, `Cargo.toml`, this file, the plan | | Merges, interfaces, later phases |
+
+Phase 2 (after phase 1 merges): semantic analysis and the CFG IR, then
+IR-to-Thumb lowering, then the M1 demo (`rsc hello.rs -o hello` on the
+board).
+
+## Conventions
+
+- **`no_std` + `alloc` in the library.** `std` only in `src/bin/host.rs`
+  and tests. No dependencies from crates.io.
+- **Write in the subset's dialect where it costs nothing** (plan 6.2): no
+  `macro_rules`, no structs with lifetime parameters (use `u32` indexes
+  into arenas), no trait objects with lifetimes, derives limited to Debug,
+  Clone, Copy, PartialEq (and Eq, Hash, PartialOrd, Ord where needed).
+- **Small text.** The board binary has a 768 KiB text budget: no
+  `core::fmt` in hot paths, few generic instantiations.
+- **Tests run on the host**: `cargo test`, plus qemu-arm in the
+  `rp2350-native-tcc` image through `tcc/run-host.sh` (see
+  `spikes/rsc-backend/run.sh` for how to get the board's tcc under qemu).
+- **The board:** copy builds to the SD card only. Never reflash, reboot
+  or attach a debugger to it from a workstream.
+- **Git:** commit on your own branch. Don't push or open PRs; the
+  coordinator merges. Commit messages end with the attribution line the
+  session gives you.
+- **Report back** with: branch, head SHA, what works, the tests you ran
+  with their results, any change you need in a shared file, and open
+  questions.

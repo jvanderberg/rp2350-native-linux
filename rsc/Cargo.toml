@@ -1,0 +1,28 @@
+[package]
+name = "rsc"
+version = "0.0.1"
+edition = "2021"
+description = "A compiler for a subset of Rust that runs on native RP2350 Linux (docs/rust-compiler-plan.md)"
+
+# its own workspace, as claude-remote/ is
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+# the host build of the driver (tests, the differential harness); the board
+# binary (thumbv7m-none-eabi, raw syscalls) is added by the infra workstream
+[[bin]]
+name = "rsc-host"
+path = "src/bin/host.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+panic = "abort"
+lto = true
+codegen-units = 1
+
+[profile.dev]
+panic = "abort"
