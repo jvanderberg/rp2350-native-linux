@@ -422,8 +422,11 @@ struct Fx<'c, 't> {
     blocks: Vec<Label>,
     ret_label: Label,
     slots: Vec<i32>,
-    /// the register of each local kept in one (regalloc)
+    /// the register of each local kept in one (regalloc); for an 8-byte
+    /// local, its low word's
     regs: Vec<Option<Reg>>,
+    /// the high word's register of an 8-byte local in a register pair
+    his: Vec<Option<Reg>>,
     /// block i's last statement is a CheckedBinOp whose result goes
     /// straight to its final place (the `(T, bool)` temporary elided)
     fwd: Vec<bool>,
@@ -680,12 +683,24 @@ impl<'c, 't> Fx<'c, 't> {
         self.regs.get(l.0 as usize).copied().flatten()
     }
 
-    /// The register of a whole register local.
+    /// The register of a whole single-register local.
     fn reg_place(&self, p: &Place) -> Option<Reg> {
-        if p.proj.is_empty() {
+        if p.proj.is_empty() && self.his.get(p.local.0 as usize).copied().flatten().is_none() {
             self.reg_local(p.local)
         } else {
             None
+        }
+    }
+
+    /// The registers of a whole 8-byte local kept in a pair.
+    fn pair_place(&self, p: &Place) -> Option<(Reg, Reg)> {
+        if !p.proj.is_empty() {
+            return None;
+        }
+        let i = p.local.0 as usize;
+        match (self.regs.get(i).copied().flatten(), self.his.get(i).copied().flatten()) {
+            (Some(lo), Some(hi)) => Some((lo, hi)),
+            _ => None,
         }
     }
 
@@ -847,6 +862,11 @@ impl<'c, 't> Fx<'c, 't> {
                     self.mov(lo, r);
                     return Ok(());
                 }
+                if let Some((rl, rh)) = self.pair_place(p) {
+                    self.mov(lo, rl);
+                    self.mov(hi, rh);
+                    return Ok(());
+                }
                 if p.proj.is_empty() {
                     if let Some(Some(c)) = self.konst.get(p.local.0 as usize) {
                         let c = Operand::Const(c.clone());
@@ -908,6 +928,11 @@ impl<'c, 't> Fx<'c, 't> {
     /// words of a small aggregate. r2 is the address scratch, so lo and
     /// hi are not r2.
     fn store_place(&mut self, p: &Place, lo: Reg, hi: Reg) -> R<()> {
+        if let Some((rl, rh)) = self.pair_place(p) {
+            self.mov(rl, lo);
+            self.mov(rh, hi);
+            return Ok(());
+        }
         if let Some(r) = self.reg_place(p) {
             self.mov(r, lo);
             let t = self.body.locals[p.local.0 as usize].ty;
@@ -1081,10 +1106,7 @@ impl<'c, 't> Fx<'c, 't> {
                 return Err(err("a reference to an unsized place that is not a deref"));
             };
             let pre = Place { local: q.local, proj: pre.to_vec() };
-            let (b, o, t) = self.addr_of(&pre, R0)?;
-            let l = self.l(t);
-            self.load_scalar(l, b, o, R0, R1);
-            return Ok(());
+            return self.load_op(&Operand::Copy(pre), R0, R1);
         }
         let (b, o, _) = self.addr_of(q, R0)?;
         self.add_imm(R0, b, o);
@@ -1102,6 +1124,10 @@ impl<'c, 't> Fx<'c, 't> {
             return Err(err("Len of a place that is neither an array nor a deref of a slice"));
         };
         let pre = Place { local: q.local, proj: pre.to_vec() };
+        if let Some((_, rh)) = self.pair_place(&pre) {
+            self.mov(rd, rh);
+            return Ok(());
+        }
         let (b, o, _) = self.addr_of(&pre, R0)?;
         self.ld(Mem::W, rd, b, o + 4);
         Ok(())
@@ -2225,13 +2251,16 @@ impl<'c, 't> Fx<'c, 't> {
         }
         for (i, locs) in abi.args.iter().enumerate() {
             if let Some(rr) = self.reg_local(Local(i as u32 + 1)) {
-                match locs.first() {
-                    Some(WLoc::Reg(r)) => self.mov(rr, reg(*r)),
-                    Some(WLoc::Stack(so)) => {
-                        let inc = self.frame.incoming(so / 4) as i32;
-                        self.ld(Mem::W, rr, SP, inc);
+                let rh = self.his[i + 1];
+                for (w, loc) in locs.iter().enumerate() {
+                    let Some(dst) = (if w == 0 { Some(rr) } else { rh }) else { continue };
+                    match *loc {
+                        WLoc::Reg(r) => self.mov(dst, reg(r)),
+                        WLoc::Stack(so) => {
+                            let inc = self.frame.incoming(so / 4) as i32;
+                            self.ld(Mem::W, dst, SP, inc);
+                        }
                     }
-                    None => {}
                 }
                 continue;
             }
@@ -2493,20 +2522,29 @@ fn lower_body(cx: &mut Cx, body: &Body, opts: &CgOpts) -> R<crate::codegen::thum
     let ret_indirect = abi.ret == Ret::Indirect;
     // registers
     let mut regs = alloc::vec![None; body.locals.len()];
+    let mut his = alloc::vec![None; body.locals.len()];
     if opts.regalloc {
         let addressed = addressed(body);
         let mut cand = alloc::vec![false; body.locals.len()];
+        let mut width = alloc::vec![1u8; body.locals.len()];
         for (i, d) in body.locals.iter().enumerate() {
             let l = cx.l(d.ty);
-            cand[i] = !addressed[i] && !elided[i] && matches!(l.class, Class::Int { size, .. } if size <= 4) && !(i == 0 && ret_indirect);
+            // 8-byte integers gain nothing in registers while every use
+            // copies them to r0-r3; a fat pointer's halves are used in
+            // place (the base of `*s`, `Len(*s)`)
+            let fits = matches!(l.class, Class::Int { size, .. } if size <= 4) || l.class == Class::Pair;
+            cand[i] = !addressed[i] && !elided[i] && fits && !(i == 0 && ret_indirect);
+            width[i] = if l.size > 4 { 2 } else { 1 };
         }
         // a register saves a load or store per use; a constant one saves
         // a movw/movt pair (8 bytes) per use
-        let weight: Vec<u32> = (0..body.locals.len()).map(|i| uses[i] * if konst[i].is_some() { 4 } else { 1 }).collect();
-        regs = allocate(body, &cand, &weight, &POOL);
+        let weight: Vec<u32> = (0..body.locals.len())
+            .map(|i| uses[i] * if konst[i].is_some() { 4 } else { width[i] as u32 })
+            .collect();
+        (regs, his) = allocate(body, &cand, &width, &weight, &POOL);
     }
     let mut saved = 0u16;
-    for r in regs.iter().flatten() {
+    for r in regs.iter().chain(his.iter()).flatten() {
         saved |= r.bit();
     }
     // outgoing stack arguments: the largest call's; the argument
@@ -2560,6 +2598,7 @@ fn lower_body(cx: &mut Cx, body: &Body, opts: &CgOpts) -> R<crate::codegen::thum
         ret_label,
         slots,
         regs,
+        his,
         fwd,
         uses,
         konst,
