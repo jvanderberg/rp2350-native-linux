@@ -43,6 +43,11 @@ python3 -c 'n=126; print("fn main() " + "{ " * n + "1" + " }" * n)' > "$P/deep_b
 python3 -c 'n=300; print("fn main() { let x = " + "(" * n + "1" + ")" * n + "; }")' > "$P/too_deep.rs"
 (cd "$R" && RSC_LINK_OBJ="$P/link.o" cargo test -q --lib codegen::tests::object_matches_gas_and_reads_back >/dev/null)
 cp "$REPO/spikes/rsc-backend/c_helper.c" "$P/"
+# workstream F's hand-built IR programs, lowered to objects (with their
+# .stdout, .status and .loc), to link with the board's cc: the M33 faults on
+# things qemu-arm's CPU allows (unaligned ldrd/ldm, for one)
+mkdir -p "$P/lower"
+(cd "$R" && RSC_LOWER_OUT="$P/lower" cargo test -q --lib codegen::lower_tests::lower_programs >/dev/null 2>&1)
 cp "$R"/runtime/*.c "$R"/runtime/*.h "$R/runtime/build.sh" "$P/runtime/"
 for c in $CASES; do
 	cp "$R/runtime/tests/cases/$c.c" "$P/cases/"
@@ -137,6 +142,22 @@ if sh runtime/build.sh board build-board > build.log 2>&1; then
 else
 	echo "FAIL runtime build"; cat build.log; fail=1
 fi
+
+echo "== lowered IR programs, linked by the board's cc with the board-built runtime"
+for o in lower/*.o; do
+	n=$(basename "$o" .o) d=${o%.o}
+	if ! cc -o "lw_$n" "$o" build-board/librsrt.a 2> "lw_$n.log"; then
+		echo "FAIL lower $n: cc"; cat "lw_$n.log"; fail=1; continue
+	fi
+	$E "./lw_$n" > got 2> err < /dev/null
+	s=$?
+	why=
+	cmp -s "$d.stdout" got || why="stdout differs"
+	[ "$s" = "$(cat "$d.status")" ] || why="${why:+$why, }status $s, want $(cat "$d.status")"
+	loc=$(cat "$d.loc")
+	if [ -n "$loc" ] && ! grep -q "panicked at $loc:" err; then why="${why:+$why, }no panic at $loc"; fi
+	if [ -n "$why" ]; then echo "FAIL lower $n: $why"; head -5 err; fail=1; else echo "PASS lower $n"; fi
+done
 echo "time: $(( $(date +%s) - t0 )) s"
 [ $fail = 0 ] && echo "smoke: PASS" || { echo "smoke: FAIL"; exit 1; }
 EOF
