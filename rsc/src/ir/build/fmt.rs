@@ -46,6 +46,29 @@ pub fn debug_fn(s: &mut Sema, ty: TyId) -> FnId {
     f
 }
 
+/// The `rs_fmt_fn` of `ty`'s `impl fmt::Display`: `fn(*const u8, *mut u8) -> i32`.
+pub fn display_fn(s: &mut Sema, ty: TyId) -> FnId {
+    if let Some(&(_, f)) = s.display_fns.iter().find(|(t, _)| *t == ty) {
+        return f;
+    }
+    let p = s.p;
+    let name = cat(&["rs.disp.", &crate::sema::num(ty.0 as u64)]);
+    let f = new_synth(s, &name, alloc::vec![p.ptr_c, p.ptr_m], p.i32_, FnSrc::Display(ty));
+    s.display_fns.push((ty, f));
+    f
+}
+
+/// The user's `fmt` of `impl fmt::Display` (or `Debug`) for `ty`, if any.
+fn user_fmt(s: &Sema, ty: TyId, debug: bool) -> Option<FnId> {
+    let TyKind::Adt(a, _) = *s.tcx.kind(ty) else { return None };
+    let info = &s.adtinfo[a.0 as usize];
+    if debug {
+        info.debug_impl
+    } else {
+        info.display
+    }
+}
+
 pub fn str_eq_fn(s: &mut Sema) -> FnId {
     if let Some(f) = s.str_eq {
         return f;
@@ -57,13 +80,7 @@ pub fn str_eq_fn(s: &mut Sema) -> FnId {
 }
 
 fn formatter_adt(s: &mut Sema) -> crate::ty::AdtId {
-    if let Some(a) = s.formatter {
-        return a;
-    }
-    let p = s.p;
-    let a = s.synthetic_struct(b"rs_formatter", &[(b"out", p.ptr_m), (b"spec", p.ptr_c)]);
-    s.formatter = Some(a);
-    a
+    s.formatter.expect("made with std")
 }
 
 fn spec_adt(s: &mut Sema) -> crate::ty::AdtId {
@@ -103,7 +120,14 @@ pub fn finish_synthesized_fns(s: &mut Sema, sink: &mut dyn crate::sema::BodySink
         i += 1;
         let src = s.fninfo[f.0 as usize].src;
         let body = match src {
-            FnSrc::Debug(ty) => build_debug(s, &ast, &t, f, ty),
+            FnSrc::Debug(ty) => match user_fmt(s, ty, true) {
+                Some(uf) => build_thunk(s, &ast, &t, f, ty, uf),
+                None => build_debug(s, &ast, &t, f, ty),
+            },
+            FnSrc::Display(ty) => match user_fmt(s, ty, false) {
+                Some(uf) => build_thunk(s, &ast, &t, f, ty, uf),
+                None => continue,
+            },
             FnSrc::StrEq => build_str_eq(s, &ast, &t, f),
             FnSrc::Eq(ty) => super::eq::build_eq(s, &ast, &t, f, ty),
             _ => continue,
@@ -218,6 +242,34 @@ fn build_str_eq(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId) -> Body {
     b.finish()
 }
 
+/// An `rs_fmt_fn` calling the user's `fmt(&T, &mut Formatter) -> fmt::Result`:
+/// 0 for `Ok`, 1 for `Err` (the Result's discriminant).
+fn build_thunk(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId, user: FnId) -> Body {
+    let p = s.p;
+    let sp = Sp::default();
+    let mut b = B::new(s, ast, t, f, FileId(0), sp, p.i32_);
+    let selfp = b.new_local(p.ptr_c, LocalKind::Arg, false, None, sp);
+    let fp = b.new_local(p.ptr_m, LocalKind::Arg, false, None, sp);
+    b.body.arg_count = 2;
+    b.push_scope();
+    let tp = b.ty(TyKind::RawPtr(Mutbl::Not, ty));
+    let sl = b.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Copy(Place::local(selfp)), tp), tp, sp);
+    let rt = b.ty(TyKind::Ref(Mutbl::Not, ty));
+    let r = b.rv_temp(Rvalue::Ref(BorrowKind::Shared, proj(&Place::local(sl), Proj::Deref)), rt, sp);
+    let fa = formatter_adt(b.s);
+    let ft = b.ty(TyKind::Adt(fa, Vec::new()));
+    let fpt = b.ty(TyKind::RawPtr(Mutbl::Mut, ft));
+    let gl = b.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Copy(Place::local(fp)), fpt), fpt, sp);
+    let grt = b.ty(TyKind::Ref(Mutbl::Mut, ft));
+    let g = b.rv_temp(Rvalue::Ref(BorrowKind::Mut, proj(&Place::local(gl), Proj::Deref)), grt, sp);
+    let res = b.call(user, alloc::vec![Operand::Move(Place::local(r)), Operand::Move(Place::local(g))], sp);
+    let d = b.rv_temp(Rvalue::Discriminant(Place::local(res)), p.isize_, sp);
+    b.assign(Place::local(RETURN_PLACE), Rvalue::Cast(CastKind::IntToInt, Operand::Move(Place::local(d)), p.i32_), sp);
+    b.pop_scope(sp);
+    b.term(TermKind::Return, sp);
+    b.finish()
+}
+
 fn build_debug(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId) -> Body {
     let p = s.p;
     let sp = Sp::default();
@@ -238,6 +290,56 @@ fn build_debug(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId) -> Body {
 }
 
 impl<'a> B<'a> {
+    /// The `fmt::Formatter` place behind `e` (a `&mut Formatter`, through
+    /// any further references).
+    fn formatter_place(&mut self, e: ExprId, span: Sp) -> Place {
+        let fa = formatter_adt(self.s);
+        let mut t = self.adjusted_ty(e, self.ety(e));
+        // a place (`f`) is used where it is, not moved (as the reborrow of
+        // `f.write_fmt(..)`'s autoref)
+        let mut pl = if crate::sema::typeck::is_place(self.ast, e) {
+            self.place_adj(e)
+        } else {
+            let op = self.operand(e);
+            Place::local(self.to_temp(op, t, span))
+        };
+        while let TyKind::Ref(_, x) = *self.s.tcx.kind(t) {
+            pl.proj.push(Proj::Deref);
+            t = x;
+            if matches!(*self.s.tcx.kind(t), TyKind::Adt(a, _) if a == fa) {
+                break;
+            }
+        }
+        pl
+    }
+
+    /// `Ok(())` of `fmt::Result`.
+    pub fn fmt_ok(&mut self) -> Rvalue {
+        let p = self.s.p;
+        let res = self.s.tcx.lang.result.expect("prelude");
+        let ea = self.s.fmt_error.expect("std");
+        let et = self.ty(TyKind::Adt(ea, Vec::new()));
+        Rvalue::Aggregate(AggKind::Adt(res, 0, alloc::vec![p.unit, et]), alloc::vec![self.c_unit()])
+    }
+
+    /// `f.write_str(s)` and `f.pad(s)`: `recv` is the `&Formatter`.
+    pub fn formatter_write(&mut self, recv: Operand, s: Operand, pad: bool, dest: Place, span: Sp) {
+        let fa = formatter_adt(self.s);
+        let ft = self.ty(TyKind::Adt(fa, Vec::new()));
+        let rt = self.ty(TyKind::Ref(Mutbl::Not, ft));
+        let r = self.to_temp(recv, rt, span);
+        let g = proj(&Place::local(r), Proj::Deref);
+        let w = Operand::Copy(proj(&g, Proj::Field(0)));
+        if pad {
+            let spec = Operand::Copy(proj(&g, Proj::Field(1)));
+            self.rt(RtFn::FmtStr, alloc::vec![w, spec, s], span);
+        } else {
+            self.rt(RtFn::Write, alloc::vec![w, s], span);
+        }
+        let rv = self.fmt_ok();
+        self.assign(dest, rv, span);
+    }
+
     fn rt(&mut self, f: RtFn, args: Vec<Operand>, span: Sp) -> Local {
         let id = self.s.rt_fn(f);
         self.call(id, args, span)
@@ -319,8 +421,7 @@ impl<'a> B<'a> {
             }
             TyKind::Never => return,
             _ => {
-                let _ = debug;
-                let df = debug_fn(self.s, ty);
+                let df = if debug { debug_fn(self.s, ty) } else { display_fn(self.s, ty) };
                 let selfp = self.ptr_of(place, ty, Mutbl::Not, span);
                 let g = match tgt {
                     Tgt::Fmtr(g) => g,
@@ -515,6 +616,19 @@ impl<'a> B<'a> {
                 let plan = plan.unwrap_or_default();
                 self.write_fmt(w, &plan, nl, span);
                 self.assign(dest, Rvalue::Use(self.c_unit()), span);
+            }
+            b"write" | b"writeln" => {
+                // `write!(f, ...)`: the formatter's sink, each piece with
+                // its own spec (as `f.write_fmt(format_args!(...))`); the
+                // result is `Ok(())` (sink errors are not reported, as for
+                // println!)
+                let Some(&dst) = pre.first() else { return };
+                let g = self.formatter_place(dst, span);
+                let w = Operand::Copy(proj(&g, Proj::Field(0)));
+                let plan = plan.unwrap_or_default();
+                self.write_fmt(w, &plan, name.ends_with(b"ln"), span);
+                let rv = self.fmt_ok();
+                self.assign(dest, rv, span);
             }
             b"panic" | b"unreachable" | b"todo" | b"unimplemented" => {
                 let (base, sep): (&[u8], &[u8]) = match &name[..] {

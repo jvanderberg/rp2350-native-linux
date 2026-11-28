@@ -216,7 +216,7 @@ impl<'a> Printer<'a> {
                     };
                     var = None;
                 }
-                (Proj::Index(_), TyKind::Array(e, _)) | (Proj::Index(_), TyKind::Slice(e)) => {
+                (Proj::Index(_) | Proj::ConstIndex { .. }, TyKind::Array(e, _)) | (Proj::Index(_) | Proj::ConstIndex { .. }, TyKind::Slice(e)) => {
                     t = *e;
                     var = None;
                 }

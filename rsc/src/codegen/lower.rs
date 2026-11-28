@@ -1,16 +1,16 @@
 //! IR to Thumb-2: lowering v0 (plan 3.3, 3.4). Owner: workstream F.
 //!
-//! [`compile`] turns the crate's IR bodies into one relocatable object.
+//! [`Session`] (and [`compile`]) turn the crate's IR bodies into one
+//! relocatable object. Each body goes through the LIR ([`isel`],
+//! [`lir`]: virtual registers and a linear-scan allocator), or with
+//! `-Z regalloc=off` through lowering v0 below, the reference path (and
+//! the fallback for anything the LIR declines).
 //!
-//! # Lowering
+//! # Lowering v0
 //!
-//! Each statement loads what it reads into registers, computes, and
-//! stores. Scalar locals of at most 4 bytes whose address is never taken
-//! live in r4-r11, allocated by linear scan ([`crate::codegen::regalloc`]);
-//! the rest, and all of them with `-Z regalloc=off` (lowering v0), live
-//! in frame slots. Operands in registers are used where they are and
-//! results are computed straight into their register. Scratch, inside
-//! one statement:
+//! Every local lives in a frame slot. Each statement loads what it
+//! reads into registers, computes, and stores. Scratch, inside one
+//! statement:
 //!
 //! | | |
 //! |---|---|
@@ -19,13 +19,12 @@
 //! | r2 | a destination's address; r3 the overflow flag of an unfused `CheckedBinOp` |
 //! | r12, lr | index and constant scratch while computing an address |
 //!
-//! A function pushes the callee-saved registers it was given, and lr.
-//! Slots are `sp`-relative above the outgoing argument area (and a
-//! scratch area for unaligned aggregate arguments), 4-aligned (8 for
+//! A function pushes lr. Slots are `sp`-relative above the outgoing
+//! argument area (and a scratch area for unaligned aggregate arguments), 4-aligned (8 for
 //! 8-aligned types) and word-rounded, so a whole local can be moved as
 //! words; a place inside one is accessed with its own size and
-//! alignment. Values in registers are normalized: narrow signed
-//! integers sign-extended, unsigned ones zero-extended, so 32-bit
+//! alignment. Values loaded into registers are normalized (narrow signed
+//! integers sign-extended, unsigned ones zero-extended), so 32-bit
 //! compares and arithmetic work on them; stores truncate.
 //!
 //! Before lowering, `t = CheckedOp(a, b); assert(!t.1) -> B` whose B
@@ -65,7 +64,7 @@ use alloc::vec::Vec;
 
 use crate::codegen::elf::{Bind, Obj, Sec};
 use crate::codegen::layout::{Class, Layouts};
-use crate::codegen::regalloc::{addressed, allocate, stmt_events, successors, term_events, Ev};
+use crate::codegen::regalloc::{stmt_events, successors, term_events, Ev};
 use crate::codegen::thumb::asm::{Asm, Label};
 use crate::codegen::thumb::enc::{self, Addr, Dp, Ext, Mem, Mull, Test};
 use crate::codegen::thumb::frame::Frame;
@@ -76,6 +75,9 @@ use crate::ir::*;
 use crate::syntax::ast::Sp;
 use crate::ty::{DataDef, FloatTy, FnId, FnKind, IntTy, TyId, TyKind, Tcx};
 
+mod isel;
+mod lir;
+
 type R<T> = Result<T, String>;
 
 const R0: Reg = Reg::R0;
@@ -85,7 +87,6 @@ const R3: Reg = Reg::R3;
 const R4: Reg = Reg::R4;
 const R5: Reg = Reg::R5;
 const R6: Reg = Reg::R6;
-const R7: Reg = Reg::R7;
 const R12: Reg = Reg::R12;
 const LR: Reg = Reg::LR;
 const SP: Reg = Reg::SP;
@@ -382,7 +383,13 @@ fn place_ty(cx: &mut Cx, body: &Body, p: &Place) -> R<TyId> {
                 continue;
             }
             Proj::Index(_) | Proj::ConstIndex { .. } => t = elem_ty(cx, t)?,
-            Proj::Subslice { .. } => return Err(err("Subslice places are not lowered yet")),
+            Proj::Subslice { from, to, from_end } => {
+                // an array's is [T; to - from]; a slice's stays [T]
+                if !from_end {
+                    let e = elem_ty(cx, t)?;
+                    t = cx.tcx.intern(TyKind::Array(e, to.wrapping_sub(from)));
+                }
+            }
             Proj::Downcast(d) => {
                 v = Some(d);
                 continue;
@@ -423,22 +430,13 @@ struct Fx<'c, 't> {
     blocks: Vec<Label>,
     ret_label: Label,
     slots: Vec<i32>,
-    /// the register of each local kept in one (regalloc); for an 8-byte
-    /// local, its low word's
-    regs: Vec<Option<Reg>>,
-    /// the high word's register of an 8-byte local in a register pair
-    his: Vec<Option<Reg>>,
     /// block i's last statement is a CheckedBinOp whose result goes
     /// straight to its final place (the `(T, bool)` temporary elided)
     fwd: Vec<bool>,
     /// how many times each local appears in the body
     uses: Vec<u32>,
-    /// pseudo-locals standing for a constant address used more than
-    /// once: loaded in the prologue when they get a register, else
-    /// rematerialized at each use
-    konst: Vec<Option<Const>>,
     /// locals no code reads or writes (the flags of fused compares and
-    /// checks): no slot, no register
+    /// checks): no slot
     elided: Vec<bool>,
     /// sp offset of the area where unaligned aggregate arguments are
     /// copied before they are loaded as words
@@ -680,43 +678,8 @@ impl<'c, 't> Fx<'c, 't> {
         op_ty(self.cx, self.body, op)
     }
 
-    fn reg_local(&self, l: Local) -> Option<Reg> {
-        self.regs.get(l.0 as usize).copied().flatten()
-    }
-
-    /// The register of a whole single-register local.
-    fn reg_place(&self, p: &Place) -> Option<Reg> {
-        if p.proj.is_empty() && self.his.get(p.local.0 as usize).copied().flatten().is_none() {
-            self.reg_local(p.local)
-        } else {
-            None
-        }
-    }
-
-    /// The registers of a whole 8-byte local kept in a pair.
-    fn pair_place(&self, p: &Place) -> Option<(Reg, Reg)> {
-        if !p.proj.is_empty() {
-            return None;
-        }
-        let i = p.local.0 as usize;
-        match (self.regs.get(i).copied().flatten(), self.his.get(i).copied().flatten()) {
-            (Some(lo), Some(hi)) => Some((lo, hi)),
-            _ => None,
-        }
-    }
-
-    fn reg_of(&self, op: &Operand) -> Option<Reg> {
-        match op {
-            Operand::Copy(p) | Operand::Move(p) => self.reg_place(p),
-            Operand::Const(_) => None,
-        }
-    }
-
     fn local_base(&mut self, l: Local, rd: Reg) -> R<(Reg, i32)> {
         let i = l.0 as usize;
-        if self.reg_local(l).is_some() {
-            return Err(err("the address of a local kept in a register"));
-        }
         let off = *self.slots.get(i).ok_or_else(|| err("local out of range"))?;
         if i == 0 && self.ret_indirect {
             self.ld(Mem::W, rd, SP, off);
@@ -726,24 +689,21 @@ impl<'c, 't> Fx<'c, 't> {
     }
 
     /// The address of a place: (base, offset, type). rd (one of r0-r3)
-    /// is the scratch, with r12 and lr; the base may be sp or a
-    /// register local.
+    /// is the scratch, with r12 and lr; the base may be sp.
     fn addr_of(&mut self, p: &Place, rd: Reg) -> R<(Reg, i32, TyId)> {
         let mut t = self.body.locals.get(p.local.0 as usize).ok_or_else(|| err("local out of range"))?.ty;
-        let (mut base, mut off, first) = match (self.reg_local(p.local), p.proj.first()) {
-            (Some(r), Some(Proj::Deref)) => {
-                t = pointee(self.cx, t)?;
-                (r, 0, 1)
-            }
-            _ => {
-                let (b, o) = self.local_base(p.local, rd)?;
-                (b, o, 0)
-            }
-        };
+        // the length of the slice behind the last deref, when a
+        // ConstIndex from the end needs it
+        let mut fat: Option<Reg> = None;
+        let (mut base, mut off) = self.local_base(p.local, rd)?;
         let mut v = None;
-        for pr in &p.proj[first..] {
+        for (k, pr) in p.proj.iter().enumerate() {
             match *pr {
                 Proj::Deref => {
+                    if let Some(Proj::ConstIndex { from_end: true, .. }) = p.proj.get(k + 1) {
+                        self.ld(Mem::W, R12, base, off + 4);
+                        fat = Some(R12);
+                    }
                     self.ld(Mem::W, rd, base, off);
                     base = rd;
                     off = 0;
@@ -759,19 +719,53 @@ impl<'c, 't> Fx<'c, 't> {
                     v = Some(d);
                     continue;
                 }
-                Proj::ConstIndex { .. } => return Err(err("ConstIndex places are not lowered yet")),
-                Proj::Subslice { .. } => return Err(err("Subslice places are not lowered yet")),
+                Proj::ConstIndex { offset, from_end, .. } => {
+                    // the match has checked the length: no bounds check
+                    let e = elem_ty(self.cx, t)?;
+                    let es = self.l(e).size;
+                    let n = match self.cx.tcx.kind(t) {
+                        TyKind::Array(_, n) => Some(*n),
+                        _ => None,
+                    };
+                    match (from_end, n) {
+                        (false, _) => off += (offset * es) as i32,
+                        (true, Some(n)) => off += (n.wrapping_sub(offset) * es) as i32,
+                        (true, None) => {
+                            let len = fat.take().ok_or_else(|| err("ConstIndex from the end of a slice without its length"))?;
+                            // rd = base + off + (len - offset) * es
+                            self.add_imm(rd, base, off);
+                            self.add_imm(R12, len, -(offset as i32));
+                            if es == 0 {
+                            } else if is_pow2(es) {
+                                let k = es.trailing_zeros() as u8;
+                                self.a.dp(Dp::Add, ANY, rd, rd, Op2::Reg(R12, Shift { kind: ShiftKind::Lsl, amt: k }));
+                            } else {
+                                self.a.mov32(ANY, LR, es);
+                                self.a.mla(rd, R12, LR, rd);
+                            }
+                            base = rd;
+                            off = 0;
+                        }
+                    }
+                    t = e;
+                }
+                Proj::Subslice { from, to, from_end } => {
+                    // the match has checked the length: no bounds check;
+                    // a slice's new length is ref_of's and len's business
+                    let e = elem_ty(self.cx, t)?;
+                    let es = self.l(e).size;
+                    off += (from * es) as i32;
+                    fat = None;
+                    if !from_end {
+                        t = self.cx.tcx.intern(TyKind::Array(e, to.wrapping_sub(from)));
+                    }
+                }
                 Proj::Index(ix) => {
                     let e = elem_ty(self.cx, t)?;
                     let es = self.l(e).size;
-                    let ir = match self.reg_local(ix) {
-                        Some(r) => r,
-                        None => {
-                            let (ib, io) = self.local_base(ix, R12)?;
-                            self.ld(Mem::W, R12, ib, io);
-                            R12
-                        }
-                    };
+                    let (ib, io) = self.local_base(ix, R12)?;
+                    self.ld(Mem::W, R12, ib, io);
+                    let ir = R12;
                     self.add_imm(rd, base, off);
                     if es == 0 {
                     } else if is_pow2(es) {
@@ -861,21 +855,6 @@ impl<'c, 't> Fx<'c, 't> {
                 }
             },
             Operand::Copy(p) | Operand::Move(p) => {
-                if let Some(r) = self.reg_place(p) {
-                    self.mov(lo, r);
-                    return Ok(());
-                }
-                if let Some((rl, rh)) = self.pair_place(p) {
-                    self.mov(lo, rl);
-                    self.mov(hi, rh);
-                    return Ok(());
-                }
-                if p.proj.is_empty() {
-                    if let Some(Some(c)) = self.konst.get(p.local.0 as usize) {
-                        let c = Operand::Const(c.clone());
-                        return self.load_op(&c, lo, hi);
-                    }
-                }
                 let ar = if lo.0 <= 3 { lo } else { R0 };
                 let (b, o, t) = self.addr_of(p, ar)?;
                 let l = self.l(t);
@@ -899,49 +878,16 @@ impl<'c, 't> Fx<'c, 't> {
         Ok(())
     }
 
-    /// The register holding a 32-bit operand: its own, or `tmp` loaded.
+    /// A 32-bit operand loaded into `tmp`.
     fn src(&mut self, op: &Operand, tmp: Reg) -> R<Reg> {
-        if let Some(r) = self.reg_of(op) {
-            return Ok(r);
-        }
         self.load_op(op, tmp, R12)?;
         Ok(tmp)
-    }
-
-    /// Normalize a narrow integer in r to its type (registers hold
-    /// sign- or zero-extended values).
-    fn norm(&mut self, r: Reg, t: TyId) {
-        if matches!(self.cx.tcx.kind(t), TyKind::Bool) {
-            return;
-        }
-        let l = self.l(t);
-        if let Class::Int { size, signed } = l.class {
-            let e = match (size, signed) {
-                (1, true) => Ext::Sxtb,
-                (1, false) => Ext::Uxtb,
-                (2, true) => Ext::Sxth,
-                (2, false) => Ext::Uxth,
-                _ => return,
-            };
-            self.a.ext(e, r, r, 0);
-        }
     }
 
     /// Store lo (and hi) into a place of a register-class type, or the
     /// words of a small aggregate. r2 is the address scratch, so lo and
     /// hi are not r2.
     fn store_place(&mut self, p: &Place, lo: Reg, hi: Reg) -> R<()> {
-        if let Some((rl, rh)) = self.pair_place(p) {
-            self.mov(rl, lo);
-            self.mov(rh, hi);
-            return Ok(());
-        }
-        if let Some(r) = self.reg_place(p) {
-            self.mov(r, lo);
-            let t = self.body.locals[p.local.0 as usize].ty;
-            self.norm(r, t);
-            return Ok(());
-        }
         let (b, o, t) = self.addr_of(p, R2)?;
         let l = self.l(t);
         if l.zst() {
@@ -960,23 +906,11 @@ impl<'c, 't> Fx<'c, 't> {
         Ok(())
     }
 
-    /// The register a result for p should be computed in: p's own, or r0.
-    fn dst(&self, p: &Place) -> Reg {
-        self.reg_place(p).unwrap_or(R0)
+    /// The register a result for p is computed in.
+    fn dst(&self, _p: &Place) -> Reg {
+        R0
     }
 
-    /// Finish a 32-bit result computed in `r` (from `dst(p)`).
-    fn put(&mut self, p: &Place, r: Reg, norm: bool) -> R<()> {
-        if let Some(pr) = self.reg_place(p) {
-            debug_assert!(pr == r);
-            if norm {
-                let t = self.body.locals[p.local.0 as usize].ty;
-                self.norm(pr, t);
-            }
-            return Ok(());
-        }
-        self.store_place(p, r, R1)
-    }
 
     /// Write operand `op` (with layout `l`) to memory at d. d.0 is not
     /// r0, r1 or r3.
@@ -985,13 +919,8 @@ impl<'c, 't> Fx<'c, 't> {
             return Ok(());
         }
         if l.in_regs() || matches!(op, Operand::Const(_)) {
-            let lo = match self.reg_of(op) {
-                Some(r) => r,
-                None => {
-                    self.load_op(op, R0, R1)?;
-                    R0
-                }
-            };
+            self.load_op(op, R0, R1)?;
+            let lo = R0;
             if l.in_regs() {
                 self.store_scalar(l, d.0, d.1, lo, R1);
             } else {
@@ -1047,18 +976,8 @@ impl<'c, 't> Fx<'c, 't> {
         match rv {
             Rvalue::Use(op) => {
                 if dl.in_regs() {
-                    if let Some(r) = self.reg_place(p) {
-                        // same type: already normalized
-                        return self.load_op(op, r, R1);
-                    }
-                    let lo = match self.reg_of(op) {
-                        Some(r) => r,
-                        None => {
-                            self.load_op(op, R0, R1)?;
-                            R0
-                        }
-                    };
-                    return self.store_place(p, lo, R1);
+                    self.load_op(op, R0, R1)?;
+                    return self.store_place(p, R0, R1);
                 }
                 let (b, o, _) = self.addr_of(p, R2)?;
                 self.op_to(op, dl, (b, o))
@@ -1082,16 +1001,12 @@ impl<'c, 't> Fx<'c, 't> {
                 if dl.size > 4 {
                     self.a.shift(ShiftKind::Asr, ANY, R1, R0, 32);
                 }
-                if self.reg_place(p).is_some() {
-                    self.norm(rd, dt);
-                    return Ok(());
-                }
-                self.store_place(p, R0, R1)
+                self.store_place(p, rd, R1)
             }
             Rvalue::Len(q) => {
                 let rd = self.dst(p);
                 self.len(q, rd)?;
-                self.put(p, rd, false)
+                self.store_place(p, rd, R1)
             }
             Rvalue::Subslice(_, q, start, end) => {
                 self.subslice(q, start, end)?;
@@ -1104,16 +1019,34 @@ impl<'c, 't> Fx<'c, 't> {
     fn ref_of(&mut self, q: &Place) -> R<()> {
         let qt = self.place_ty(q)?;
         if self.l(qt).class == Class::Unsized {
-            // &*fat: the fat pointer itself
-            let Some((Proj::Deref, pre)) = q.proj.split_last() else {
-                return Err(err("a reference to an unsized place that is not a deref"));
-            };
-            let pre = Place { local: q.local, proj: pre.to_vec() };
-            return self.load_op(&Operand::Copy(pre), R0, R1);
+            // &*fat or a subslice of one: a fat pointer
+            return self.slice_parts(q);
         }
         let (b, o, _) = self.addr_of(q, R0)?;
         self.add_imm(R0, b, o);
         Ok(())
+    }
+
+    /// r0, r1 = the pointer and length of an unsized place: `*fat`, or a
+    /// slice `Subslice` of one.
+    fn slice_parts(&mut self, q: &Place) -> R<()> {
+        match q.proj.split_last() {
+            Some((Proj::Deref, pre)) => {
+                let pre = Place { local: q.local, proj: pre.to_vec() };
+                self.load_op(&Operand::Copy(pre), R0, R1)
+            }
+            Some((&Proj::Subslice { from, to, from_end: true }, pre)) => {
+                let pre = Place { local: q.local, proj: pre.to_vec() };
+                self.slice_parts(&pre)?;
+                let pt = self.place_ty(&pre)?;
+                let e = elem_ty(self.cx, pt)?;
+                let es = self.l(e).size;
+                self.add_imm(R0, R0, (from * es) as i32);
+                self.add_imm(R1, R1, -((from + to) as i32));
+                Ok(())
+            }
+            _ => Err(err("an unsized place that is neither a deref nor a subslice of one")),
+        }
     }
 
     fn len(&mut self, q: &Place, rd: Reg) -> R<()> {
@@ -1123,14 +1056,15 @@ impl<'c, 't> Fx<'c, 't> {
             self.a.mov32(ANY, rd, n);
             return Ok(());
         }
+        if let Some((Proj::Subslice { .. }, _)) = q.proj.split_last() {
+            self.slice_parts(q)?;
+            self.mov(rd, R1);
+            return Ok(());
+        }
         let Some((Proj::Deref, pre)) = q.proj.split_last() else {
             return Err(err("Len of a place that is neither an array nor a deref of a slice"));
         };
         let pre = Place { local: q.local, proj: pre.to_vec() };
-        if let Some((_, rh)) = self.pair_place(&pre) {
-            self.mov(rd, rh);
-            return Ok(());
-        }
         let (b, o, _) = self.addr_of(&pre, R0)?;
         self.ld(Mem::W, rd, b, o + 4);
         Ok(())
@@ -1382,7 +1316,7 @@ impl<'c, 't> Fx<'c, 't> {
                 Some(c) => self.set_cond(c, rd),
                 None => self.mov(rd, R0),
             }
-            return self.put(p, rd, false);
+            return self.store_place(p, rd, R1);
         }
         let t = self.op_ty(a)?;
         let l = self.l(t);
@@ -1397,7 +1331,6 @@ impl<'c, 't> Fx<'c, 't> {
         }
         let rd = self.dst(p);
         let bits = l.size * 8;
-        let mut norm = false;
         match op {
             BinOp::Add | BinOp::Sub | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
                 let dop = match op {
@@ -1409,13 +1342,11 @@ impl<'c, 't> Fx<'c, 't> {
                 };
                 let (ra, b2) = self.src2(a, b, &|v| enc::dp_imm_ok(dop, ANY, v))?;
                 self.a.dp(dop, ANY, rd, ra, b2);
-                norm = matches!(op, BinOp::Add | BinOp::Sub);
             }
             BinOp::Mul => {
                 let ra = self.src(a, R0)?;
                 let rb = self.src(b, R2)?;
                 self.a.mul(ANY, rd, ra, rb);
-                norm = true;
             }
             BinOp::Div | BinOp::Rem => {
                 let ra = self.src(a, R0)?;
@@ -1445,11 +1376,10 @@ impl<'c, 't> Fx<'c, 't> {
                         self.a.shift_reg(k, ANY, rd, ra, R2);
                     }
                 }
-                norm = op == BinOp::Shl;
             }
             _ => unreachable!(),
         }
-        self.put(p, rd, norm)
+        self.store_place(p, rd, R1)
     }
 
     /// r0:r1 = a op b on 64 bits.
@@ -1670,24 +1600,21 @@ impl<'c, 't> Fx<'c, 't> {
         }
         let ra = self.src(a, R0)?;
         let rd = self.dst(p);
-        let mut norm = false;
         match op {
             UnOp::Not if matches!(self.cx.tcx.kind(t), TyKind::Bool) => {
                 self.a.dp(Dp::Eor, ANY, rd, ra, Op2::Imm(1));
             }
             UnOp::Not => {
                 self.a.mvn(ANY, rd, Op2::r(ra));
-                norm = true;
             }
             UnOp::Neg if l.float.is_some() => {
                 self.a.dp(Dp::Eor, ANY, rd, ra, Op2::Imm(0x8000_0000));
             }
             UnOp::Neg => {
                 self.a.dp(Dp::Rsb, ANY, rd, ra, Op2::Imm(0));
-                norm = true;
             }
         }
-        self.put(p, rd, norm)
+        self.store_place(p, rd, R1)
     }
 
     /// p = a as `to`.
@@ -1701,10 +1628,7 @@ impl<'c, 't> Fx<'c, 't> {
                     let ra = self.src(a, R0)?;
                     let rd = self.dst(p);
                     self.mov(rd, ra);
-                    if self.reg_place(p).is_some() {
-                        self.norm(rd, to);
-                    }
-                    return self.put(p, rd, false);
+                    return self.store_place(p, rd, R1);
                 }
                 self.load_op(a, R0, R1)?;
                 if tl.size > 4 && fl.size <= 4 {
@@ -1924,9 +1848,7 @@ impl<'c, 't> Fx<'c, 't> {
                     let t = self.op_ty(a)?;
                     let rd = if self.l(t).size <= 4 { self.dst(p) } else { R0 };
                     self.checked(*op, a, b, Ovf::Branch(cold), rd)?;
-                    if self.reg_place(p).is_none() {
-                        self.store_place(p, R0, R1)?;
-                    }
+                    self.store_place(p, R0, R1)?;
                     return Ok(true);
                 }
                 let mut flag = p.clone();
@@ -2013,13 +1935,8 @@ impl<'c, 't> Fx<'c, 't> {
             }
             TermKind::SwitchInt { discr, targets, otherwise } => self.switch(discr, targets, *otherwise),
             TermKind::Assert { cond, expected, msg, target } => {
-                let r = match self.reg_of(cond) {
-                    Some(r) if r.low() => r,
-                    _ => {
-                        self.load_op(cond, R0, R1)?;
-                        R0
-                    }
-                };
+                self.load_op(cond, R0, R1)?;
+                let r = R0;
                 let loc = self.loc_of(t.span);
                 let kind = match Self::assert_kind(msg) {
                     Some(k) => ColdKind::Overflow(k),
@@ -2216,8 +2133,6 @@ impl<'c, 't> Fx<'c, 't> {
                 if let Operand::Const(Const { kind: ConstKind::FnAddr(f), .. }) = op {
                     let s = self.fn_sym(*f)?;
                     self.a.bl(s);
-                } else if let Some(r) = self.reg_of(op) {
-                    self.a.blx(r);
                 } else {
                     let Some(l) = plain_local(op) else {
                         return Err(err("a call through a fn pointer that is not in a local"));
@@ -2241,11 +2156,6 @@ impl<'c, 't> Fx<'c, 't> {
     fn prologue(&mut self) -> R<()> {
         self.frame.prologue(&mut self.a);
         let body = self.body;
-        for i in 0..self.konst.len() {
-            if let (Some(c), Some(r)) = (self.konst[i].clone(), self.reg_local(Local(i as u32))) {
-                self.load_op(&Operand::Const(c), r, R12)?;
-            }
-        }
         let params: Vec<TyId> = (1..=body.arg_count).map(|i| body.locals[i as usize].ty).collect();
         let ret_ty = body.locals[0].ty;
         let abi = self.cx.abi(&params, ret_ty, false);
@@ -2253,20 +2163,6 @@ impl<'c, 't> Fx<'c, 't> {
             self.st(Mem::W, R0, SP, self.slots[0]);
         }
         for (i, locs) in abi.args.iter().enumerate() {
-            if let Some(rr) = self.reg_local(Local(i as u32 + 1)) {
-                let rh = self.his[i + 1];
-                for (w, loc) in locs.iter().enumerate() {
-                    let Some(dst) = (if w == 0 { Some(rr) } else { rh }) else { continue };
-                    match *loc {
-                        WLoc::Reg(r) => self.mov(dst, reg(r)),
-                        WLoc::Stack(so) => {
-                            let inc = self.frame.incoming(so / 4) as i32;
-                            self.ld(Mem::W, dst, SP, inc);
-                        }
-                    }
-                }
-                continue;
-            }
             let slot = self.slots[i + 1];
             for (w, loc) in locs.iter().enumerate() {
                 let o = slot + 4 * w as i32;
@@ -2507,15 +2403,11 @@ fn hoist_consts(cx: &mut Cx, body: &mut Body) -> Vec<Option<Const>> {
     konst
 }
 
-/// The registers locals may live in, low ones first.
-const POOL: [Reg; 8] = [R4, R5, R6, R7, Reg::R8, Reg::R9, Reg::R10, Reg::R11];
-
-/// Lower one body to code.
-fn lower_body(cx: &mut Cx, body: &Body, opts: &CgOpts) -> R<crate::codegen::thumb::asm::Code> {
+/// Lower one body to code (lowering v0).
+fn lower_body(cx: &mut Cx, body: &Body) -> R<crate::codegen::thumb::asm::Code> {
     let mut body = body.clone();
     let uses0 = use_counts(&body);
     let fwd = forward_checked(&mut body, &uses0);
-    let konst = if opts.regalloc { hoist_consts(cx, &mut body) } else { alloc::vec![None; body.locals.len()] };
     let uses = use_counts(&body);
     let body = &body;
     let elided = elided(cx, body, &uses, &fwd)?;
@@ -2523,33 +2415,6 @@ fn lower_body(cx: &mut Cx, body: &Body, opts: &CgOpts) -> R<crate::codegen::thum
     let params: Vec<TyId> = (1..=body.arg_count).map(|i| body.locals[i as usize].ty).collect();
     let abi = cx.abi(&params, ret_ty, false);
     let ret_indirect = abi.ret == Ret::Indirect;
-    // registers
-    let mut regs = alloc::vec![None; body.locals.len()];
-    let mut his = alloc::vec![None; body.locals.len()];
-    if opts.regalloc {
-        let addressed = addressed(body);
-        let mut cand = alloc::vec![false; body.locals.len()];
-        let mut width = alloc::vec![1u8; body.locals.len()];
-        for (i, d) in body.locals.iter().enumerate() {
-            let l = cx.l(d.ty);
-            // 8-byte integers gain nothing in registers while every use
-            // copies them to r0-r3; a fat pointer's halves are used in
-            // place (the base of `*s`, `Len(*s)`)
-            let fits = matches!(l.class, Class::Int { size, .. } if size <= 4) || l.class == Class::Pair;
-            cand[i] = !addressed[i] && !elided[i] && fits && !(i == 0 && ret_indirect);
-            width[i] = if l.size > 4 { 2 } else { 1 };
-        }
-        // a register saves a load or store per use; a constant one saves
-        // a movw/movt pair (8 bytes) per use
-        let weight: Vec<u32> = (0..body.locals.len())
-            .map(|i| uses[i] * if konst[i].is_some() { 4 } else { width[i] as u32 })
-            .collect();
-        (regs, his) = allocate(body, &cand, &width, &weight, &POOL);
-    }
-    let mut saved = 0u16;
-    for r in regs.iter().chain(his.iter()).flatten() {
-        saved |= r.bit();
-    }
     // outgoing stack arguments: the largest call's; the argument
     // scratch for unaligned aggregates: the largest call's
     let mut out = 0;
@@ -2580,7 +2445,7 @@ fn lower_body(cx: &mut Cx, body: &Body, opts: &CgOpts) -> R<crate::codegen::thum
             continue;
         }
         let unused = elided[i] || (uses[i] == 0 && i > body.arg_count as usize);
-        if l.zst() || l.class == Class::Unsized || regs[i].is_some() || unused || konst[i].is_some() {
+        if l.zst() || l.class == Class::Unsized || unused {
             slots.push(0);
             continue;
         }
@@ -2589,7 +2454,7 @@ fn lower_body(cx: &mut Cx, body: &Body, opts: &CgOpts) -> R<crate::codegen::thum
         slots.push(off as i32);
         off += (l.size + 3) & !3;
     }
-    let frame = Frame::new(saved, off - out, out, true);
+    let frame = Frame::new(0, off - out, out, true);
     let mut a = Asm::new();
     let blocks: Vec<Label> = (0..body.blocks.len()).map(|_| a.label()).collect();
     let ret_label = a.label();
@@ -2600,11 +2465,8 @@ fn lower_body(cx: &mut Cx, body: &Body, opts: &CgOpts) -> R<crate::codegen::thum
         blocks,
         ret_label,
         slots,
-        regs,
-        his,
         fwd,
         uses,
-        konst,
         elided,
         argtmp,
         ret_indirect,
@@ -2727,8 +2589,8 @@ fn emit_mulo_i64(cx: &mut Cx, sym: Sym, u: Sym) {
 /// Code generation options.
 #[derive(Clone, Copy, Debug)]
 pub struct CgOpts {
-    /// Keep scalar locals in registers (linear scan); off: every local
-    /// in a frame slot (lowering v0, `-Z regalloc=off`).
+    /// Lower through the LIR (virtual registers, linear scan); off:
+    /// lowering v0, every local in a frame slot (`-Z regalloc=off`).
     pub regalloc: bool,
 }
 
@@ -2738,94 +2600,212 @@ impl Default for CgOpts {
     }
 }
 
+/// Lower one body through the LIR: None when it isn't handled yet.
+fn lower_body_lir(cx: &mut Cx, body: &Body) -> R<Option<crate::codegen::thumb::asm::Code>> {
+    let mut f = match isel::select(cx, body) {
+        Ok(f) => f,
+        Err(e) if isel::unsupported(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut reserve = false;
+    loop {
+        let regs = lir::allocate(&mut f, reserve)?;
+        match lir::emit(cx, &f, &regs, reserve) {
+            Err(e) if !reserve && e.contains("reserved r12") => reserve = true,
+            r => return r.map(Some),
+        }
+    }
+}
+
 /// What [`compile`] reports about the object.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     pub text: u32,
     pub functions: u32,
+    /// of them, lowered through the LIR (the rest: v0)
+    pub lir_functions: u32,
 }
 
-/// Compile the crate: one object with every body. `srcs[i]` is the text
-/// of `FileId(i)`, for panic columns in chars (empty: columns in bytes).
-/// Every `FnKind::Local` function must have a body.
-pub fn compile(tcx: &mut Tcx, bodies: &[Body], srcs: &[&[u8]], opts: &CgOpts) -> Result<(Vec<u8>, Stats), String> {
-    let mut obj = Obj::in_memory();
-    let mut ext: Vec<(String, Sym)> = Vec::new();
-    let mut fns = Vec::new();
-    for (i, f) in tcx.fns.iter().enumerate() {
-        let s = match f.kind {
-            FnKind::Extern => {
-                if let Some(&(_, s)) = ext.iter().find(|(n, _)| *n == f.symbol) {
-                    s
-                } else {
-                    let s = obj.declare(f.symbol.as_bytes(), Bind::Global);
-                    ext.push((f.symbol.clone(), s));
+/// Code generation for a crate, one body at a time, so bodies needn't
+/// all be kept until the end: [`Session::add_body`] lowers a body into
+/// the object as soon as it is built. The functions and data of the
+/// `Tcx` are declared lazily, as they appear (sema adds strings, `rs_loc`
+/// records, specs and synthesized functions as it goes, and a
+/// synthesized function's body can come after its callers').
+pub struct Session {
+    opts: CgOpts,
+    lay: Layouts,
+    obj: Obj,
+    fns: Vec<Sym>,
+    data: Vec<Sym>,
+    ext: Vec<(String, Sym)>,
+    files: Vec<Option<Sym>>,
+    locs: Vec<((u32, u32, u32), Sym)>,
+    defined: Vec<bool>,
+    stats: Stats,
+}
+
+impl Session {
+    pub fn new(opts: &CgOpts) -> Session {
+        Session {
+            opts: *opts,
+            lay: Layouts::new(),
+            obj: Obj::in_memory(),
+            fns: Vec::new(),
+            data: Vec::new(),
+            ext: Vec::new(),
+            files: Vec::new(),
+            locs: Vec::new(),
+            defined: Vec::new(),
+            stats: Stats::default(),
+        }
+    }
+
+    /// The crate context, with the session's state moved in (and back
+    /// out by [`Session::put`]).
+    fn take<'t>(&mut self, tcx: &'t mut Tcx, srcs: &'t [&'t [u8]]) -> Cx<'t> {
+        Cx {
+            tcx,
+            lay: core::mem::take(&mut self.lay),
+            obj: core::mem::replace(&mut self.obj, Obj::in_memory()),
+            srcs,
+            fns: core::mem::take(&mut self.fns),
+            data: core::mem::take(&mut self.data),
+            ext: core::mem::take(&mut self.ext),
+            files: core::mem::take(&mut self.files),
+            locs: core::mem::take(&mut self.locs),
+        }
+    }
+
+    fn put(&mut self, cx: Cx) {
+        self.lay = cx.lay;
+        self.obj = cx.obj;
+        self.fns = cx.fns;
+        self.data = cx.data;
+        self.ext = cx.ext;
+        self.files = cx.files;
+        self.locs = cx.locs;
+    }
+
+    /// Declare the functions and data added to the Tcx since last time.
+    fn declare_new(cx: &mut Cx) {
+        while cx.fns.len() < cx.tcx.fns.len() {
+            let i = cx.fns.len();
+            let f = &cx.tcx.fns[i];
+            let s = match f.kind {
+                FnKind::Extern => {
+                    let name = f.symbol.clone();
+                    cx.ext(&name)
+                }
+                FnKind::Local => {
+                    let global = cx.tcx.lang.entry == Some(FnId(i as u32));
+                    cx.obj.declare(f.symbol.as_bytes(), if global { Bind::Global } else { Bind::Local })
+                }
+            };
+            cx.fns.push(s);
+        }
+        while cx.data.len() < cx.tcx.data.len() {
+            let d = cx.tcx.data[cx.data.len()].clone();
+            let s = match d {
+                DataDef::Bytes(b) => {
+                    let s = cx.obj.declare(b"", Bind::Local);
+                    cx.obj.define_data(s, Sec::Rodata, &b, 1);
                     s
                 }
-            }
-            FnKind::Local => {
-                let global = tcx.lang.entry == Some(FnId(i as u32));
-                obj.declare(f.symbol.as_bytes(), if global { Bind::Global } else { Bind::Local })
-            }
-        };
-        fns.push(s);
+                DataDef::Loc { file, line, col } => cx.loc(file, line, col),
+                DataDef::Spec { fill, width, precision, flags, align, ty } => {
+                    let s = cx.obj.declare(b"", Bind::Local);
+                    let mut rec = [0u8; 16];
+                    rec[0..4].copy_from_slice(&fill.to_le_bytes());
+                    rec[4..8].copy_from_slice(&width.to_le_bytes());
+                    rec[8..12].copy_from_slice(&precision.to_le_bytes());
+                    rec[12] = flags;
+                    rec[13] = align;
+                    rec[14] = ty;
+                    cx.obj.define_data(s, Sec::Rodata, &rec, 4);
+                    s
+                }
+                DataDef::Extern(name) => cx.ext(&name),
+            };
+            cx.data.push(s);
+        }
     }
-    let mut cx = Cx { tcx, lay: Layouts::new(), obj, srcs, fns, data: Vec::new(), ext, files: Vec::new(), locs: Vec::new() };
-    let ndata = cx.tcx.data.len();
-    for i in 0..ndata {
-        let d = cx.tcx.data[i].clone();
-        let s = match d {
-            DataDef::Bytes(b) => {
-                let s = cx.obj.declare(b"", Bind::Local);
-                cx.obj.define_data(s, Sec::Rodata, &b, 1);
-                s
-            }
-            DataDef::Loc { file, line, col } => cx.loc(file, line, col),
-            DataDef::Spec { fill, width, precision, flags, align, ty } => {
-                let s = cx.obj.declare(b"", Bind::Local);
-                let mut rec = [0u8; 16];
-                rec[0..4].copy_from_slice(&fill.to_le_bytes());
-                rec[4..8].copy_from_slice(&width.to_le_bytes());
-                rec[8..12].copy_from_slice(&precision.to_le_bytes());
-                rec[12] = flags;
-                rec[13] = align;
-                rec[14] = ty;
-                cx.obj.define_data(s, Sec::Rodata, &rec, 4);
-                s
-            }
-            DataDef::Extern(name) => cx.ext(&name),
-        };
-        cx.data.push(s);
+
+    /// Lower one body into the object. `srcs[i]` is the text of
+    /// `FileId(i)`, for panic columns in chars (empty: columns in bytes).
+    pub fn add_body(&mut self, tcx: &mut Tcx, body: &Body, srcs: &[&[u8]]) -> Result<(), String> {
+        let opts = self.opts;
+        let mut cx = self.take(tcx, srcs);
+        Self::declare_new(&mut cx);
+        let r = Self::lower_one(&mut cx, body, &opts, &mut self.defined, &mut self.stats);
+        self.put(cx);
+        r
     }
-    let mut defined = alloc::vec![false; cx.fns.len()];
-    let mut stats = Stats::default();
-    for b in bodies {
+
+    fn lower_one(cx: &mut Cx, b: &Body, opts: &CgOpts, defined: &mut Vec<bool>, stats: &mut Stats) -> R<()> {
         let i = b.func.0 as usize;
         if i >= cx.fns.len() || cx.tcx.fns[i].kind != FnKind::Local {
             return Err(err("a body for a function that is not local"));
         }
+        if defined.len() <= i {
+            defined.resize(i + 1, false);
+        }
         if defined[i] {
             return Err(err("two bodies for one function"));
         }
-        let code = lower_body(&mut cx, b, opts).map_err(|mut e| {
-            e.push_str(" (in ");
-            e.push_str(&cx.tcx.fns[i].symbol);
-            e.push(')');
-            e
-        })?;
+        let lir = if opts.regalloc { lower_body_lir(cx, b) } else { Ok(None) };
+        let code = lir
+            .and_then(|c| match c {
+                Some(c) => {
+                    stats.lir_functions += 1;
+                    Ok(c)
+                }
+                None => lower_body(cx, b),
+            })
+            .map_err(|mut e| {
+                e.push_str(" (in ");
+                e.push_str(&cx.tcx.fns[i].symbol);
+                e.push(')');
+                e
+            })?;
         let sym = cx.fns[i];
         cx.obj.define_fn(sym, code, 2);
         defined[i] = true;
         stats.functions += 1;
+        Ok(())
     }
-    for (i, f) in cx.tcx.fns.iter().enumerate() {
-        if f.kind == FnKind::Local && !defined[i] {
-            let mut e = err("no body for ");
-            e.push_str(&f.symbol);
-            return Err(e);
+
+    /// Check that every local function has a body, add the helpers the
+    /// code uses, and write the object.
+    pub fn finish(mut self, tcx: &mut Tcx) -> Result<(Vec<u8>, Stats), String> {
+        let mut cx = self.take(tcx, &[]);
+        Self::declare_new(&mut cx);
+        for (i, f) in cx.tcx.fns.iter().enumerate() {
+            if f.kind == FnKind::Local && !self.defined.get(i).copied().unwrap_or(false) {
+                let mut e = err("no body for ");
+                e.push_str(&f.symbol);
+                return Err(e);
+            }
         }
+        if let Some(e) = cx.tcx.lang.entry {
+            if let Some(&s) = cx.fns.get(e.0 as usize) {
+                cx.obj.set_bind(s, Bind::Global);
+            }
+        }
+        mulo_helpers(&mut cx);
+        let mut stats = self.stats;
+        stats.text = cx.obj.text_len();
+        Ok((cx.obj.to_vec(), stats))
     }
-    mulo_helpers(&mut cx);
-    stats.text = cx.obj.text_len();
-    Ok((cx.obj.to_vec(), stats))
+}
+
+/// Compile the crate: one object with every body (a [`Session`] fed all
+/// of them). `srcs[i]` is the text of `FileId(i)`. Every `FnKind::Local`
+/// function must have a body.
+pub fn compile(tcx: &mut Tcx, bodies: &[Body], srcs: &[&[u8]], opts: &CgOpts) -> Result<(Vec<u8>, Stats), String> {
+    let mut s = Session::new(opts);
+    for b in bodies {
+        s.add_body(tcx, b, srcs)?;
+    }
+    s.finish(tcx)
 }

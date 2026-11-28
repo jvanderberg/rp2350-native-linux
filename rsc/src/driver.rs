@@ -33,7 +33,7 @@ const USAGE: &str = "usage: rsc [OPTIONS] INPUT.rs
   -Z time-passes          pass times and peak memory, to stderr
   -Z spawn -- PROG ARG..  run PROG, wait, report its status (a test of spawn)
   -Z alloc-stress         exercise the allocator, check it, report (a test)
-  -Z regalloc=off         every local in a frame slot (compare with the allocator)
+  -Z regalloc=off         lowering v0: every local in a frame slot (the reference)
   -V, --version
   -h, --help
 ";
@@ -61,7 +61,8 @@ pub struct Options<'a> {
     pub time_passes: bool,
     pub spawn: Option<&'a [&'a str]>,
     pub alloc_stress: bool,
-    /// `-Z regalloc=off`: every local in a frame slot (lowering v0)
+    /// the LIR (the default); `-Z regalloc=off`: every local in a frame
+    /// slot (lowering v0)
     pub regalloc: bool,
     pub help: bool,
     pub version: bool,
@@ -223,7 +224,8 @@ pub fn parse<'a>(sys: &mut dyn Sys, args: &'a [&'a str]) -> Result<Options<'a>, 
                 Some("time-passes") => o.time_passes = true,
                 Some("alloc-stress") => o.alloc_stress = true,
                 Some("regalloc=off") => o.regalloc = false,
-                Some("regalloc=on") => o.regalloc = true,
+                // the LIR, the default (`lir` from when it wasn't)
+                Some("regalloc=on" | "regalloc=lir") => o.regalloc = true,
                 Some("spawn") => {
                     let rest = &args[i + 1..];
                     let rest = match rest.first() {
@@ -690,7 +692,11 @@ fn build(sys: &mut dyn Sys, opts: &Options, tcx: &mut crate::ty::Tcx, bodies: Ve
     let t1 = sys.now_us();
     if opts.time_passes {
         let mut t = Out::new();
-        t.s("time: codegen ").u((t1 - t0) / 1000).s(" ms; ").u(stats.functions as u64).s(" functions, ");
+        t.s("time: codegen ").u((t1 - t0) / 1000).s(" ms; ").u(stats.functions as u64).s(" functions");
+        if opts.regalloc {
+            t.s(" (").u(stats.lir_functions as u64).s(" through the LIR)");
+        }
+        t.s(", ");
         t.s("text ").u(stats.text as u64).s(" bytes, object ").u(obj.len() as u64).s(" bytes; peak memory ");
         t.u(sys.peak_kib() as u64).s(" KiB\n");
         sys.stderr(t.as_str());
@@ -912,6 +918,7 @@ mod tests {
         assert_eq!(parse(&mut f, &["--emit=exe", "a.rs"]).err(), Some(EXIT_USAGE));
         assert!(parse(&mut f, &["a.rs"]).unwrap().regalloc);
         assert!(!parse(&mut f, &["-Zregalloc=off", "a.rs"]).unwrap().regalloc);
+        assert!(parse(&mut f, &["-Zregalloc=lir", "a.rs"]).unwrap().regalloc);
         let o = parse(&mut f, &["-Z", "spawn", "--", "/bin/true", "-x"]).unwrap();
         assert_eq!(o.spawn, Some(&["/bin/true", "-x"][..]));
     }

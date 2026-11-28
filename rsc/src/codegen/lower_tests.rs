@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::irb::*;
-use crate::codegen::lower::{compile, CgOpts};
+use crate::codegen::lower::{compile, CgOpts, Session};
 use crate::ir::*;
 use crate::syntax::ast::Sp;
 use crate::ty::*;
@@ -741,8 +741,145 @@ fn spill() -> Prog {
     prog("spill", c, &out, 0, None)
 }
 
+/// `Proj::ConstIndex` (slice patterns): arrays and slices, from the
+/// start and from the end, element sizes 4, 8 and 12, read and written.
+fn constidx() -> Prog {
+    let mut c = Crate::new("fn main() {}\n");
+    let (unit, i32t, i64t, us) = (c.unit(), c.int(IntTy::I32), c.int(IntTy::I64), c.int(IntTy::Usize));
+    let (fi32, fi64) = (c.fmt_i32, c.fmt_i64);
+    let arr = c.tcx.intern(TyKind::Array(i32t, 5));
+    let rarr = c.tcx.intern(TyKind::Ref(Mutbl::Not, arr));
+    let sl = c.tcx.intern(TyKind::Slice(i32t));
+    let rsl = c.tcx.intern(TyKind::Ref(Mutbl::Not, sl));
+    let t3 = c.tuple(&[i32t, i32t, i32t]);
+    let arr3 = c.tcx.intern(TyKind::Array(t3, 3));
+    let rarr3 = c.tcx.intern(TyKind::Ref(Mutbl::Not, arr3));
+    let sl3 = c.tcx.intern(TyKind::Slice(t3));
+    let rsl3 = c.tcx.intern(TyKind::Ref(Mutbl::Not, sl3));
+    let arr64 = c.tcx.intern(TyKind::Array(i64t, 3));
+    let rarr64 = c.tcx.intern(TyKind::Ref(Mutbl::Not, arr64));
+    let sl64 = c.tcx.intern(TyKind::Slice(i64t));
+    let rsl64 = c.tcx.intern(TyKind::Ref(Mutbl::Not, sl64));
+    let cix = |offset: u32, min_length: u32, from_end: bool| Proj::ConstIndex { offset, min_length, from_end };
+    let at = |l: Local, pr: Vec<Proj>| Place { local: l, proj: pr };
+
+    // fn last(s: &[i32]) -> i32 { let [.., x] = *s; x }
+    let last = c.local_fn("last", &[rsl], i32t);
+    let mut f = Fb::new(&c, last);
+    let b = f.bb();
+    f.set(b, pl(RETURN_PLACE), Rvalue::Use(Operand::Copy(at(f.arg(0), alloc::vec![Proj::Deref, cix(1, 1, true)]))));
+    f.ret(b);
+    f.finish(&mut c);
+    // fn mid3(s: &[(i32, i32, i32)]) -> i32 { let [.., x, _] = *s; x.1 }
+    let mid3 = c.local_fn("mid3", &[rsl3], i32t);
+    let mut f = Fb::new(&c, mid3);
+    let b = f.bb();
+    f.set(b, pl(RETURN_PLACE), Rvalue::Use(Operand::Copy(at(f.arg(0), alloc::vec![Proj::Deref, cix(2, 2, true), Proj::Field(1)]))));
+    f.ret(b);
+    f.finish(&mut c);
+    // fn ends64(s: &[i64]) -> i64 { let [a, .., z] = *s; a + z }  (wrapping)
+    let ends64 = c.local_fn("ends64", &[rsl64], i64t);
+    let mut f = Fb::new(&c, ends64);
+    let b = f.bb();
+    let (x, y) = (f.tmp(i64t), f.tmp(i64t));
+    f.set(b, pl(x), Rvalue::Use(Operand::Copy(at(f.arg(0), alloc::vec![Proj::Deref, cix(0, 2, false)]))));
+    f.set(b, pl(y), Rvalue::Use(Operand::Copy(at(f.arg(0), alloc::vec![Proj::Deref, cix(1, 2, true)]))));
+    f.set(b, pl(RETURN_PLACE), Rvalue::BinOp(BinOp::Add, cp(x), cp(y)));
+    f.ret(b);
+    f.finish(&mut c);
+
+    let main = c.local_fn("main", &[], unit);
+    let mut f = Fb::new(&c, main);
+    let mut b = f.bb();
+    let a = f.tmp(arr);
+    let vals = alloc::vec![ci(i32t, 10), ci(i32t, 20), ci(i32t, 30), ci(i32t, 40), ci(i32t, 50)];
+    f.set(b, pl(a), Rvalue::Aggregate(AggKind::Array(i32t), vals));
+    for (o, fe) in [(1, false), (1, true), (5, true), (0, false)] {
+        b = f.print_with(&mut c, b, fi32, Operand::Copy(at(a, alloc::vec![cix(o, 5, fe)])));
+    }
+    // a[len - 2] = 7, read back as a[3]
+    f.set(b, at(a, alloc::vec![cix(2, 5, true)]), Rvalue::Use(ci(i32t, 7)));
+    b = f.print_with(&mut c, b, fi32, Operand::Copy(at(a, alloc::vec![cix(3, 5, false)])));
+    // through a slice
+    let (ra, s) = (f.tmp(rarr), f.tmp(rsl));
+    f.set(b, pl(ra), Rvalue::Ref(BorrowKind::Shared, pl(a)));
+    f.set(b, pl(s), Rvalue::Cast(CastKind::Unsize, cp(ra), rsl));
+    b = f.print_with(&mut c, b, fi32, Operand::Copy(at(s, alloc::vec![Proj::Deref, cix(4, 5, true)])));
+    b = f.print_with(&mut c, b, fi32, Operand::Copy(at(s, alloc::vec![Proj::Deref, cix(2, 5, false)])));
+    let r = f.tmp(i32t);
+    b = f.call(b, Callee::Fn(last), alloc::vec![cp(s)], pl(r));
+    b = f.print_with(&mut c, b, fi32, cp(r));
+    // 12-byte elements
+    let t = f.tmp(arr3);
+    let mut elems = Vec::new();
+    for k in 0..3u64 {
+        let e = f.tmp(t3);
+        f.set(b, pl(e), Rvalue::Aggregate(AggKind::Tuple, alloc::vec![ci(i32t, 3 * k + 1), ci(i32t, 3 * k + 2), ci(i32t, 3 * k + 3)]));
+        elems.push(mv(e));
+    }
+    f.set(b, pl(t), Rvalue::Aggregate(AggKind::Array(t3), elems));
+    let (rt, s3) = (f.tmp(rarr3), f.tmp(rsl3));
+    f.set(b, pl(rt), Rvalue::Ref(BorrowKind::Shared, pl(t)));
+    f.set(b, pl(s3), Rvalue::Cast(CastKind::Unsize, cp(rt), rsl3));
+    b = f.call(b, Callee::Fn(mid3), alloc::vec![cp(s3)], pl(r));
+    b = f.print_with(&mut c, b, fi32, cp(r));
+    b = f.print_with(&mut c, b, fi32, Operand::Copy(at(t, alloc::vec![cix(1, 3, true), Proj::Field(2)])));
+    // 8-byte elements
+    let w = f.tmp(arr64);
+    f.set(b, pl(w), Rvalue::Aggregate(AggKind::Array(i64t), alloc::vec![ci(i64t, (-5i64) as u64), ci(i64t, 1 << 40), ci(i64t, 1 << 33)]));
+    let (rw, s64) = (f.tmp(rarr64), f.tmp(rsl64));
+    f.set(b, pl(rw), Rvalue::Ref(BorrowKind::Shared, pl(w)));
+    f.set(b, pl(s64), Rvalue::Cast(CastKind::Unsize, cp(rw), rsl64));
+    let r64 = f.tmp(i64t);
+    b = f.call(b, Callee::Fn(ends64), alloc::vec![cp(s64)], pl(r64));
+    b = f.print_with(&mut c, b, fi64, cp(r64));
+    b = f.print_with(&mut c, b, fi64, Operand::Copy(at(s64, alloc::vec![Proj::Deref, cix(2, 3, true)])));
+    // Subslice: of an array, [T; to - from]
+    let sub = |from: u32, to: u32, from_end: bool| Proj::Subslice { from, to, from_end };
+    let fu32 = c.fmt_u32;
+    let arr3i = c.tcx.intern(TyKind::Array(i32t, 3));
+    let rarr3i = c.tcx.intern(TyKind::Ref(Mutbl::Not, arr3i));
+    let ra3 = f.tmp(rarr3i);
+    f.set(b, pl(ra3), Rvalue::Ref(BorrowKind::Shared, at(a, alloc::vec![sub(1, 4, false)])));
+    b = f.print_with(&mut c, b, fi32, Operand::Copy(at(ra3, alloc::vec![Proj::Deref, cix(0, 3, false)])));
+    let s2 = f.tmp(rsl);
+    f.set(b, pl(s2), Rvalue::Cast(CastKind::Unsize, cp(ra3), rsl));
+    b = f.call(b, Callee::Fn(last), alloc::vec![cp(s2)], pl(r));
+    b = f.print_with(&mut c, b, fi32, cp(r));
+    // of a slice, [from..len - to]: borrowed, and its Len
+    let (ts, n) = (f.tmp(rsl), f.tmp(us));
+    f.set(b, pl(ts), Rvalue::Ref(BorrowKind::Shared, at(s, alloc::vec![Proj::Deref, sub(1, 1, true)])));
+    f.set(b, pl(n), Rvalue::Len(at(ts, alloc::vec![Proj::Deref])));
+    b = f.print_with(&mut c, b, fu32, cp(n));
+    b = f.call(b, Callee::Fn(last), alloc::vec![cp(ts)], pl(r));
+    b = f.print_with(&mut c, b, fi32, cp(r));
+    f.set(b, pl(n), Rvalue::Len(at(s, alloc::vec![Proj::Deref, sub(1, 1, true)])));
+    b = f.print_with(&mut c, b, fu32, cp(n));
+    // a subslice of a subslice
+    let u = f.tmp(rsl);
+    f.set(b, pl(u), Rvalue::Ref(BorrowKind::Shared, at(ts, alloc::vec![Proj::Deref, sub(1, 0, true)])));
+    b = f.print_with(&mut c, b, fi32, Operand::Copy(at(u, alloc::vec![Proj::Deref, cix(0, 2, false)])));
+    f.set(b, pl(n), Rvalue::Len(at(ts, alloc::vec![Proj::Deref, sub(1, 0, true)])));
+    b = f.print_with(&mut c, b, fu32, cp(n));
+    // 12-byte elements
+    let u3 = f.tmp(rsl3);
+    f.set(b, pl(u3), Rvalue::Ref(BorrowKind::Shared, at(s3, alloc::vec![Proj::Deref, sub(1, 0, true)])));
+    b = f.call(b, Callee::Fn(mid3), alloc::vec![cp(u3)], pl(r));
+    b = f.print_with(&mut c, b, fi32, cp(r));
+    f.ret(b);
+    f.finish(&mut c);
+    c.entry(main);
+    prog(
+        "constidx",
+        c,
+        "20\n50\n10\n10\n7\n20\n30\n50\n5\n9\n8589934587\n1099511627776\n20\n7\n3\n7\n3\n30\n2\n5\n",
+        0,
+        None,
+    )
+}
+
 pub(crate) fn programs() -> Vec<Prog> {
-    alloc::vec![hello(), ints(), overflow(), bounds(), loops(), calls(), more(), spill()]
+    alloc::vec![hello(), ints(), overflow(), bounds(), loops(), calls(), more(), spill(), constidx()]
 }
 
 #[test]
@@ -751,7 +888,7 @@ fn lower_programs() {
     if let Some(d) = &out {
         std::fs::create_dir_all(d).unwrap();
     }
-    // each program with the allocator (NAME) and without (NAME-ra0)
+    // each program through the LIR (NAME) and through v0 (NAME-ra0)
     for (ra, suffix) in [(true, ""), (false, "-ra0")] {
         for mut p in programs() {
             let src = p.c.src.clone();
@@ -759,6 +896,9 @@ fn lower_programs() {
             let (obj, st) =
                 compile(&mut p.c.tcx, &p.c.bodies, &[&src], &opts).unwrap_or_else(|e| panic!("{}{}: {}", p.name, suffix, e));
             assert!(st.text > 0);
+            if ra {
+                eprintln!("{}: {} of {} functions through the LIR", p.name, st.lir_functions, st.functions);
+            }
             if let Some(d) = &out {
                 let n = format!("{}{}", p.name, suffix);
                 std::fs::write(d.join(format!("{}.o", n)), &obj).unwrap();
@@ -768,4 +908,56 @@ fn lower_programs() {
             }
         }
     }
+}
+
+/// The streaming API: bodies one at a time while the Tcx grows (a
+/// callee's body before its caller exists; strings, the entry point and
+/// its body added later), and the object linked and run like the rest.
+#[test]
+fn session_stream() {
+    let out = std::env::var_os("RSC_LOWER_OUT").map(std::path::PathBuf::from);
+    for (ra, name) in [(true, "stream"), (false, "stream-ra0")] {
+        let mut c = Crate::new("fn main() {}\n");
+        let (unit, i32t) = (c.unit(), c.int(IntTy::I32));
+        let fi32 = c.fmt_i32;
+        let src = c.src.clone();
+        let mut s = Session::new(&CgOpts { regalloc: ra });
+        let g = c.local_fn("g", &[i32t], i32t);
+        let mut f = Fb::new(&c, g);
+        let b = f.bb();
+        f.set(b, pl(RETURN_PLACE), Rvalue::BinOp(BinOp::Mul, cp(f.arg(0)), ci(i32t, 3)));
+        f.ret(b);
+        f.finish(&mut c);
+        let gb = c.bodies.pop().unwrap();
+        s.add_body(&mut c.tcx, &gb, &[&src]).unwrap();
+        assert!(s.add_body(&mut c.tcx, &gb, &[&src]).is_err(), "a second body for g");
+        let main = c.local_fn("main", &[], unit);
+        let mut f = Fb::new(&c, main);
+        let b = f.bb();
+        let r = f.tmp(i32t);
+        let b = f.call(b, Callee::Fn(g), alloc::vec![ci(i32t, 14)], pl(r));
+        let b = f.print_with(&mut c, b, fi32, cp(r));
+        let b = f.print(&mut c, b, "streamed\n");
+        f.ret(b);
+        f.finish(&mut c);
+        c.entry(main);
+        for b in core::mem::take(&mut c.bodies) {
+            s.add_body(&mut c.tcx, &b, &[&src]).unwrap();
+        }
+        let (obj, st) = s.finish(&mut c.tcx).unwrap();
+        assert_eq!(st.functions, 3);
+        if let Some(d) = &out {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join(format!("{}.o", name)), &obj).unwrap();
+            std::fs::write(d.join(format!("{}.stdout", name)), "42\nstreamed\n").unwrap();
+            std::fs::write(d.join(format!("{}.status", name)), "0\n").unwrap();
+            std::fs::write(d.join(format!("{}.loc", name)), "").unwrap();
+        }
+    }
+    // a local function without a body
+    let mut c = Crate::new("fn main() {}\n");
+    let unit = c.unit();
+    c.local_fn("nobody", &[], unit);
+    let e = Session::new(&CgOpts::default()).finish(&mut c.tcx).err().unwrap();
+    assert!(e.contains("no body for nobody"), "{}", e);
 }

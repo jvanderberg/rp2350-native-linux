@@ -5,9 +5,9 @@
 # expected results, and here each object is linked with the board's tcc
 # under qemu-arm against librsrt.a, run, and checked: stdout byte for byte,
 # the exit status, and a panic's FILE:LINE:COL on stderr. Each program is
-# built twice, with the register allocator (NAME) and without it (NAME-ra0,
-# -Z regalloc=off); both must give the same results, and the text sizes
-# of the two are printed side by side.
+# built twice: through the LIR (NAME, the default) and through lowering
+# v0 (NAME-ra0, -Z regalloc=off); both must give the same results, and
+# the text sizes are printed side by side.
 #
 #   rsc/harness/lower-link-test.sh
 #
@@ -23,7 +23,7 @@ if [ "${1:-}" != inner ]; then
 	out=$rsc/target/rsc-lower
 	rm -rf "$out"
 	mkdir -p "$out"
-	(cd "$rsc" && RSC_LOWER_OUT="$out" cargo test -q --lib codegen::lower_tests::lower_programs 2>&1 | grep -v '^$' | grep -v 'running\|test result\|^\.' || true)
+	(cd "$rsc" && RSC_LOWER_OUT="$out" cargo test -q --lib codegen::lower_tests 2>&1 | grep -v '^$' | grep -v 'running\|test result\|^\.' || true)
 	export ROOT=${ROOT:-/work/rsc-spike/root}
 	RSRT=${RSRT:-$rsc/runtime/librsrt.a}
 	case $RSRT in "$repo"/*) export RSRT=/native/${RSRT#"$repo"/} ;; *) echo "RSRT must be under $repo" >&2; exit 2 ;; esac
@@ -63,7 +63,7 @@ for o in /native/rsc/target/rsc-lower/*.o; do
 		fail=1
 	fi
 done
-echo "text bytes: regalloc off -> on"
+echo "text bytes: v0 -> lir"
 for o in /native/rsc/target/rsc-lower/*-ra0.o; do
 	n=$(basename "$o" -ra0.o)
 	a=$(arm-none-eabi-size -A "$o" | awk '$1 == ".text" { print $2 }')

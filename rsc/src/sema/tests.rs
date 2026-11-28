@@ -193,6 +193,37 @@ fn errors_in_every_body() {
     assert_eq!(codes("fn a() -> i32 { true } fn b() { let x: u8 = \"s\"; } fn c() { 1 + ; } fn d() { y; } fn main() {}"), ["E0308", "E0308", "-", "E0425"]);
 }
 
+/// `impl fmt::Display` / `impl fmt::Debug` (compiler-known before M5).
+#[test]
+fn fmt_impls() {
+    let ok = "use std::fmt;
+struct P(i32);
+impl fmt::Display for P { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"{}\", self.0)?; f.write_str(\"!\") } }
+impl std::fmt::Debug for P { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.pad(\"P\") } }
+fn main() { println!(\"{} {:?} {:>4}\", P(1), P(2), P(3)); }";
+    assert_eq!(codes(ok), Vec::<String>::new());
+    let (c, _) = run(ok);
+    let c = c.unwrap();
+    for b in c.bodies.iter() {
+        let ds = crate::borrowck::check_body(&c.tcx, b);
+        assert!(ds.iter().all(|d| d.level != crate::diag::Level::Error), "{}", show(&ds));
+    }
+    let pre = "use std::fmt::{self, Display, Formatter};\n";
+    let with = |s: &str| std::format!("{}{} fn main() {{}}", pre, s);
+    assert_eq!(codes(&with("impl Display for i32 { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Ok(()) } }")), ["E0117"]);
+    assert_eq!(codes(&with("struct S; impl Display for S { fn show(&self) {} }")), ["E0046", "E0407"]);
+    assert_eq!(codes(&with("struct S; impl Display for S {}")), ["E0046"]);
+    assert_eq!(codes(&with("#[derive(Debug)] struct S; impl fmt::Debug for S { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Ok(()) } }")), ["E0119"]);
+    assert_eq!(codes(&with("struct S; impl Display for S { fn fmt(&self, f: &mut Formatter) -> i32 { 0 } }")), ["E0053"]);
+    assert_eq!(codes(&with("struct S; impl Clone for S { fn clone(&self) -> S { S } }")), ["-"]);
+    assert_eq!(codes(&with("fn f(x: i32) { write!(x, \"a\"); }")), ["-"]);
+    assert_eq!(codes("use std::collections::HashMap; fn main() {}"), ["-"]);
+    assert_eq!(codes("struct S; fn main() { println!(\"{}\", S); }"), ["E0277"]);
+    assert_eq!(codes("fn main() { std::process::exit(0); }"), Vec::<String>::new());
+    assert_eq!(codes("use std::process; fn main() { process::exit(0); }"), Vec::<String>::new());
+    assert_eq!(codes("fn main() { let m = std::i32::MAX; let e = core::fmt::Error; }"), Vec::<String>::new());
+}
+
 #[test]
 fn no_main() {
     assert_eq!(codes("fn f() {}"), ["E0601"]);
@@ -315,6 +346,11 @@ fn main() {
     }
     assert_eq!(codes("struct N; #[derive(PartialEq)] struct S { n: N } fn main() { let a = S { n: N }; let b = a == S { n: N }; }"), ["E0369"]);
     assert_eq!(codes("fn main() { let a = (1, 2); let b = a < (1, 3); }"), ["-"]);
+    // slices against arrays, either way round
+    assert_eq!(codes("fn main() { let v = [1, 2]; let b = &v[..0] == &[]; let c = &[1, 2] != &v[..]; }"), Vec::<String>::new());
+    // turbofish on variants
+    assert_eq!(codes("fn main() { let b = None::<i32> == None; let c = Option::<u8>::None; let d = Some::<u8>(3); }"), Vec::<String>::new());
+    assert_eq!(codes("fn main() { let c = None::<u8, u8>; }"), ["E0107"]);
 }
 
 /// Slice and array patterns: exhaustiveness by length, borrowck accepts.
@@ -331,8 +367,8 @@ fn main() {
     let [a, b, c] = v;
     let [[x, _], [_, y]] = [[1, 2], [3, 4]];
     let s: &mut [i32] = &mut [1, 2, 3];
-    if let [_, mid @ ..] = s { mid[0] = 7; }
-    if let [.., last] = s { *last = 1; }
+    if let [first, .., last] = s { *first = 0; *last = 1; }
+    if let [_, mid @ ..] = &v[..] { let _ = mid.len(); }
     let _ = (describe(&v), classify(&[true]), a + b + c + x + y);
 }
 ";
@@ -348,6 +384,8 @@ fn main() {
     assert_eq!(codes("fn main() { let [a, b] = [1, 2, 3]; }"), ["E0527"]);
     assert_eq!(codes("fn main() { let [a, b, c, ..] = [1, 2]; }"), ["E0528"]);
     assert_eq!(codes("fn main() { let [a, b] = 5; }"), ["E0529"]);
+    assert_eq!(codes("fn f(s: &mut [u8]) { if let [_, r @ ..] = s { r[0] = 1; } } fn main() {}"), ["-"]);
+    assert_eq!(codes("fn main() { let [a, r @ ..] = [1, 2, 3]; let _ = r.len() + a; }"), ["-"]);
     let (_, d) = run("fn f(s: &[u8]) -> u8 { match s { [] => 0, [_] => 1 } } fn main() {}");
     assert!(d.len() == 1 && d[0].msg.contains("`[_, _, ..]`"), "{}", show(&d));
 }

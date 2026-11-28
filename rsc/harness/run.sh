@@ -4,8 +4,9 @@
 #   rsc/harness/run.sh [run-pass|borrowck|all] [--bless] [--milestone M1] [--regalloc=off] [--only NAME...]
 #
 # --regalloc=off compiles the candidates with -Z regalloc=off (every local
-# in a frame slot: lowering v0), so both code generation paths stay
-# covered; RSC_FLAGS adds other rsc options.
+# in a frame slot: lowering v0, the reference), so both code generation
+# paths stay covered; the default is the LIR (virtual registers). RSC_FLAGS
+# adds other rsc options.
 #
 # run-pass (rsc/tests/run-pass/):
 #   1. the oracle: host rustc (the pinned toolchain, rust-toolchain.toml) for
@@ -48,7 +49,7 @@ args=()
 RSC_FLAGS=${RSC_FLAGS:-}
 for a in "$@"; do
 	case $a in
-	--regalloc=off) RSC_FLAGS="$RSC_FLAGS -Z regalloc=off" ;;
+	--regalloc=*) RSC_FLAGS="$RSC_FLAGS -Z regalloc=${a#--regalloc=}" ;;
 	*) args+=("$a") ;;
 	esac
 done

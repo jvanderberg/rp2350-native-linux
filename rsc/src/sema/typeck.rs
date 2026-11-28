@@ -37,6 +37,10 @@ pub enum Builtin {
     IsEmpty,
     /// `str::as_bytes`
     AsBytes,
+    /// `fmt::Formatter::write_str` (as is) and `pad` (with the
+    /// formatter's spec: width, fill, alignment, precision)
+    WriteStr,
+    Pad,
 }
 
 /// What a path, call or method call resolved to.
@@ -210,12 +214,14 @@ impl Sema {
             self.errors += 1;
             return;
         }
+        self.probe(crate::sema::Phase::BodyParsed(f));
         let mut tables = Tables::default();
         let errors0 = self.errors;
         {
             let mut ck = Ck::new(self, ast, &mut tables, f);
             ck.check_body(f, e);
         }
+        self.probe(crate::sema::Phase::BodyChecked(f));
         if self.errors != errors0 {
             return;
         }
@@ -919,7 +925,48 @@ impl<'a> Ck<'a> {
         let Some(d) = self.s.resolve_path(self.ast, path, self.scope, Ns::Value, self.self_ty, self.file, true) else {
             return self.err_ty();
         };
-        self.def_value(e, d)
+        let ty = self.def_value(e, d);
+        // `None::<i32>`, `Option::<i32>::None`: the enum's type arguments
+        if let Def::Variant(a, _) = d {
+            let n = self.s.adtinfo[a.0 as usize].params as usize;
+            if let Some(args) = self.path_type_args(path, n) {
+                let want = self.mk(TyKind::Adt(a, args));
+                let got = match self.kind_of(ty) {
+                    Some(TyKind::FnPtr(_, r)) => r,
+                    _ => ty,
+                };
+                if !self.unify(got, want) {
+                    self.mismatch(self.ast[e].sp, want, got);
+                }
+            }
+        }
+        ty
+    }
+
+    /// The type arguments written on the last segment of `path` (or the one
+    /// before it, `Option::<T>::None`), checked against `n` parameters.
+    fn path_type_args(&mut self, path: ast::PathId, n: usize) -> Option<Vec<TyId>> {
+        let segs = self.ast.list(self.ast[path].segs);
+        let k = segs.len();
+        let ga = segs.get(k.wrapping_sub(1)).and_then(|s| s.args).or_else(|| if k >= 2 { segs[k - 2].args } else { None })?;
+        let ast::GenericArgs::Angle(l) = self.ast[ga] else { return None };
+        let mut tys = Vec::new();
+        for g in self.ast.list(l).to_vec() {
+            if let ast::GenericArg::Type(x) = g {
+                tys.push(x);
+            }
+        }
+        if tys.len() != n {
+            let m = cat(&["wrong number of generic arguments: expected ", &crate::sema::num(n as u64), ", found ", &crate::sema::num(tys.len() as u64)]);
+            let sp = segs.last().map(|s| s.sp).unwrap_or_default();
+            self.err(sp, "E0107", m);
+            return None;
+        }
+        let mut out = Vec::new();
+        for x in tys {
+            out.push(self.s.resolve_ty(self.ast, x, self.scope, self.self_ty, self.file, Some(&mut self.inf)));
+        }
+        Some(out)
     }
 
     /// A definition used as a value.
@@ -957,7 +1004,7 @@ impl<'a> Ck<'a> {
                 let p = self.s.p;
                 self.mk(TyKind::FnPtr(alloc::vec![p.i32_], p.never))
             }
-            Def::Mod(_) | Def::Adt(_) | Def::Prim(_) => {
+            Def::Mod(_) | Def::Adt(_) | Def::Prim(_) | Def::TyAlias(_) | Def::FmtTrait(_) => {
                 self.err(sp, "E0423", String::from("expected value, found type or module"));
                 self.err_ty()
             }
@@ -1040,6 +1087,14 @@ impl<'a> Ck<'a> {
         t
     }
 
+    /// Whether `t` is `&[T]` or `&mut [T]`.
+    fn is_slice_ref(&mut self, t: TyId) -> bool {
+        match self.kind_of(t) {
+            Some(TyKind::Ref(_, x)) => matches!(self.kind_of(x), Some(TyKind::Slice(_))),
+            _ => false,
+        }
+    }
+
     fn binary(&mut self, e: ExprId, op: AB, a: ExprId, b: ExprId, exp: Option<TyId>) -> TyId {
         let p = self.s.p;
         let sp = self.ast[e].sp;
@@ -1050,9 +1105,22 @@ impl<'a> Ck<'a> {
                 p.bool_
             }
             AB::Eq | AB::Ne | AB::Lt | AB::Le | AB::Gt | AB::Ge => {
-                let ta = self.expr(a, None);
+                let mut ta = self.expr(a, None);
                 let tb = self.expr(b, Some(ta));
-                if !self.unify(ta, tb) {
+                // `&[T] == &[T; N]` (either way round): rustc's `PartialEq<[B; N]>
+                // for [A]`; here, the array side unsized
+                let mixed = matches!(op, AB::Eq | AB::Ne) && !self.unify(ta, tb) && {
+                    let (sa, sb) = (self.is_slice_ref(ta), self.is_slice_ref(tb));
+                    if sa && !sb && self.coerce(b, tb, ta) {
+                        true
+                    } else if sb && !sa && self.coerce(a, ta, tb) {
+                        ta = tb;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !mixed && !self.unify(ta, tb) {
                     let m = cat(&["mismatched types: expected `", &self.tys(ta), "`, found `", &self.tys(tb), "`"]);
                     self.err(self.ast[b].sp, "E0308", m);
                     return p.bool_;
@@ -1359,6 +1427,13 @@ impl<'a> Ck<'a> {
         let p = self.s.p;
         for (i, &st) in steps.iter().enumerate() {
             match self.kind_of(st) {
+                Some(TyKind::Adt(a, _)) if Some(a) == self.s.formatter && matches!(self.s.sy.get(mc.name), b"write_str" | b"pad") => {
+                    let b = if self.s.sy.get(mc.name) == b"pad" { Builtin::Pad } else { Builtin::WriteStr };
+                    self.t.adj[mc.recv.index()] = Adjust { derefs: i as u8, autoref: 1, ..Adjust::default() };
+                    self.t.res[e.index()] = Res::Builtin(b);
+                    self.args(e, &[p.str_ref], &args, "method");
+                    return self.s.fmt_result;
+                }
                 Some(TyKind::Adt(a, _)) => {
                     let m = self.s.methods.iter().find(|m| m.adt == a && m.name == mc.name).map(|m| (m.def, m.self_kind));
                     let Some((def, sk)) = m else { continue };
@@ -1395,7 +1470,7 @@ impl<'a> Ck<'a> {
                     return match b {
                         Builtin::Len => p.usize_,
                         Builtin::IsEmpty => p.bool_,
-                        Builtin::AsBytes => p.bytes_ref,
+                        _ => p.bytes_ref,
                     };
                 }
                 _ => {}
@@ -1819,17 +1894,25 @@ impl<'a> Ck<'a> {
                 continue;
             }
             // `..` itself, or `name @ ..`: the subslice in between
-            if let PatKind::Ident { .. } = self.ast[x].kind {
-                if len.is_some() {
-                    self.s.unsupported(self.file, self.ast[x].sp, "binding the rest of an array pattern");
-                    continue;
+            if let PatKind::Ident { by_ref, mutbl, .. } = self.ast[x].kind {
+                // a `&mut` subslice would conflict with the elements'
+                // borrows until the IR has a subslice projection
+                if bm == Some(Mutbl::Mut) || (by_ref && mutbl == ast::Mutability::Mut) {
+                    self.s.unsupported(self.file, self.ast[x].sp, "binding the rest of a slice pattern by `&mut`");
                 }
-                if bm.is_none() {
-                    let m = cat(&["the size for values of type `[", &self.tys(el), "]` cannot be known at compilation time"]);
-                    self.err(self.ast[x].sp, "E0277", m);
-                    continue;
-                }
-                let st = self.mk(TyKind::Slice(el));
+                let st = match len {
+                    Some(n) => {
+                        self.s.unsupported(self.file, self.ast[x].sp, "binding the rest of an array pattern");
+                        self.mk(TyKind::Array(el, n.saturating_sub(fixed as _)))
+                    }
+                    None => {
+                        if bm.is_none() {
+                            let m = cat(&["the size for values of type `[", &self.tys(el), "]` cannot be known at compilation time"]);
+                            self.err(self.ast[x].sp, "E0277", m);
+                        }
+                        self.mk(TyKind::Slice(el))
+                    }
+                };
                 self.pat(x, st, bm, binds, in_or);
             }
         }
@@ -2179,6 +2262,25 @@ impl<'a> Ck<'a> {
                 }
                 p.never
             }
+            b"write" | b"writeln" => {
+                // `write!(f, ...)` on a `&mut fmt::Formatter` (a String or an
+                // io::Write is M5)
+                let Some(&dst) = pre.first() else {
+                    self.err(sp, "", String::from("requires a destination and a format string"));
+                    return self.err_ty();
+                };
+                let t = self.expr(dst, None);
+                if !self.is_formatter_ref(t) {
+                    let m = cat(&["`write!` to `", &self.tys(t), "` (only a `&mut fmt::Formatter` until M5)"]);
+                    self.s.unsupported(self.file, self.ast[dst].sp, &m);
+                }
+                if let Some(f) = fmt {
+                    self.fmt_plan(m, f, args);
+                } else if n == b"write" {
+                    self.err(sp, "", String::from("requires at least a format string argument"));
+                }
+                self.s.fmt_result
+            }
             b"assert" | b"debug_assert" => {
                 if let Some(&c) = pre.first() {
                     self.expr_coerce(c, p.bool_);
@@ -2362,6 +2464,18 @@ impl<'a> Ck<'a> {
     }
 
     /// E0277 unless `t` implements Display (or Debug).
+    /// `&mut fmt::Formatter` (through any further references).
+    fn is_formatter_ref(&mut self, t: TyId) -> bool {
+        let Some(TyKind::Ref(Mutbl::Mut, mut x)) = self.kind_of(t) else { return false };
+        loop {
+            match self.kind_of(x) {
+                Some(TyKind::Ref(Mutbl::Mut, y)) => x = y,
+                Some(TyKind::Adt(a, _)) => return Some(a) == self.s.formatter,
+                _ => return false,
+            }
+        }
+    }
+
     fn need_fmt(&mut self, sp: Sp, t: TyId, debug: bool) {
         if !self.fmt_ok(t, debug) {
             let tr = if debug { "Debug" } else { "Display" };
@@ -2383,7 +2497,12 @@ impl<'a> Ck<'a> {
             TyKind::Tuple(ts) => debug && ts.iter().all(|&x| self.fmt_ok(x, true)),
             TyKind::Array(x, _) | TyKind::Slice(x) => debug && self.fmt_ok(*x, true),
             TyKind::Adt(a, args) => {
-                debug && self.s.adtinfo[a.0 as usize].derive_debug && args.iter().all(|&x| self.fmt_ok(x, true))
+                let info = &self.s.adtinfo[a.0 as usize];
+                if debug {
+                    info.debug_impl.is_some() || (info.derive_debug && args.iter().all(|&x| self.fmt_ok(x, true)))
+                } else {
+                    info.display.is_some()
+                }
             }
             _ => false,
         }
