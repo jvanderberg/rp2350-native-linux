@@ -97,7 +97,8 @@ pub fn term_events(t: &Terminator, f: &mut dyn FnMut(Local, Ev)) {
                 operand(index, f);
             }
         }
-        TermKind::Drop { place: p, .. } => place(p, false, false, f),
+        // drop glue takes the place's address
+        TermKind::Drop { place: p, .. } => place(p, false, true, f),
     }
 }
 
