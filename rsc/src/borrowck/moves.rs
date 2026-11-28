@@ -24,6 +24,14 @@ use crate::ir::{Bb, Body, Local, LocalKind, Operand, Place, Proj, Rvalue, StmtKi
 
 pub const NO_PATH: u32 = u32::MAX;
 
+/// The longest array subslice whose elements get move paths.
+const MAX_SUBSLICE: u32 = 64;
+
+/// The path step of element `k` of an array.
+fn elem(k: u32) -> Proj {
+    Proj::ConstIndex { offset: k, min_length: 0, from_end: false }
+}
+
 #[derive(Clone, Debug)]
 pub struct MovePath {
     pub local: Local,
@@ -46,6 +54,7 @@ pub struct MovePaths {
 /// behind references), which can be moved out of by a slice pattern; its
 /// key counts from the start, so `[a, ..]` and `[.., z]` name elements
 /// the same way whichever end the pattern counted from.
+#[inline(always)]
 fn path_elem(p: Proj) -> Option<Proj> {
     match p {
         Proj::Field(_) | Proj::Downcast(_) => Some(p),
@@ -114,29 +123,36 @@ impl MovePaths {
         if cur == NO_PATH {
             return;
         }
-        for &e in &p.proj {
+        for (i, &e) in p.proj.iter().enumerate() {
+            // A by-value subslice of an array moves its elements: give
+            // them paths (a long one goes untracked: errors missed only).
+            if let Proj::Subslice { from, to, from_end: false } = e {
+                if i + 1 == p.proj.len() && to.saturating_sub(from) <= MAX_SUBSLICE {
+                    for k in from..to {
+                        self.child_or_add(cur, p.local, elem(k));
+                    }
+                }
+                return;
+            }
             let Some(e) = path_elem(e) else {
                 return;
             };
-            cur = match self.child(cur, e) {
-                Some(c) => c,
-                None => {
-                    let id = self.paths.len() as u32;
-                    let first = self.paths[cur as usize].first_child;
-                    self.paths.push(MovePath {
-                        local: p.local,
-                        parent: cur,
-                        elem: e,
-                        first_child: NO_PATH,
-                        next_sibling: first,
-                    });
-                    self.paths[cur as usize].first_child = id;
-                    id
-                }
-            };
+            cur = self.child_or_add(cur, p.local, e);
         }
     }
 
+    fn child_or_add(&mut self, cur: u32, local: Local, e: Proj) -> u32 {
+        if let Some(c) = self.child(cur, e) {
+            return c;
+        }
+        let id = self.paths.len() as u32;
+        let first = self.paths[cur as usize].first_child;
+        self.paths.push(MovePath { local, parent: cur, elem: e, first_child: NO_PATH, next_sibling: first });
+        self.paths[cur as usize].first_child = id;
+        id
+    }
+
+    #[inline(always)]
     fn child(&self, mp: u32, e: Proj) -> Option<u32> {
         let mut c = self.paths[mp as usize].first_child;
         while c != NO_PATH {
@@ -154,12 +170,16 @@ impl MovePaths {
 
     /// The closest path at or above `p` (stopping at a `Deref` or `Index`),
     /// and whether it is `p` itself; None for an untracked local.
+    #[inline(always)]
     pub fn closest(&self, p: &Place) -> Option<(u32, bool)> {
-        let mut cur = self.root[p.local.0 as usize];
+        self.closest_in(p.local, &p.proj)
+    }
+    fn closest_in(&self, local: Local, proj: &[Proj]) -> Option<(u32, bool)> {
+        let mut cur = self.root[local.0 as usize];
         if cur == NO_PATH {
             return None;
         }
-        for &e in &p.proj {
+        for &e in proj {
             let Some(e) = path_elem(e) else {
                 return Some((cur, false));
             };
@@ -177,7 +197,27 @@ impl MovePaths {
         }
     }
 
+    /// The paths a move of `p` moves: its own, or for a by-value subslice
+    /// of an array, those of its elements.
+    pub fn targets(&self, p: &Place, mut f: impl FnMut(u32)) {
+        if let Some(mp) = self.exact(p) {
+            return f(mp);
+        }
+        let Some((&Proj::Subslice { from, to, from_end: false }, base)) = p.proj.split_last() else {
+            return;
+        };
+        if let Some((parent, true)) = self.closest_in(p.local, base) {
+            for k in from..to {
+                match self.child(parent, elem(k)) {
+                    Some(c) => f(c),
+                    None => return, // not built (too long): untracked
+                }
+            }
+        }
+    }
+
     /// `mp` and every path below it.
+    #[inline(always)]
     pub fn each_desc(&self, mp: u32, mut f: impl FnMut(u32)) {
         f(mp);
         let mut c = self.paths[mp as usize].first_child;
@@ -205,6 +245,7 @@ impl MovePaths {
         }
     }
 
+    #[inline(always)]
     pub fn any_desc(&self, mp: u32, mut f: impl FnMut(u32) -> bool) -> bool {
         let mut any = false;
         self.each_desc(mp, |d| any = any || f(d));
@@ -216,6 +257,7 @@ impl MovePaths {
     }
 }
 
+#[inline(always)]
 pub fn rv_operands<'a>(rv: &'a Rvalue, mut f: impl FnMut(&'a Operand)) {
     match rv {
         Rvalue::Use(o) | Rvalue::Repeat(o, _) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) => f(o),
@@ -231,7 +273,11 @@ pub fn rv_operands<'a>(rv: &'a Rvalue, mut f: impl FnMut(&'a Operand)) {
 /// Whether `Move(p)` really moves: a move of a `Copy` value (or of a value
 /// whose type borrowck can't find) is treated as a copy, the permissive
 /// reading.
+#[inline(always)]
 pub fn moves(cx: &Cx, p: &Place) -> bool {
+    if p.proj.is_empty() {
+        return cx.local_moves.contains(p.local.0 as usize);
+    }
     match cx.place_ty(p) {
         Some(pt) => !cx.tcx.is_copy(pt.r.ty),
         None => false,
@@ -246,6 +292,7 @@ pub struct InitAnalysis<'a, 'c> {
 }
 
 impl InitAnalysis<'_, '_> {
+    #[inline(always)]
     fn init<S: Sink>(&self, place: &Place, s: &mut S) {
         let Some(mp) = self.mp.exact(place) else {
             return;
@@ -259,17 +306,18 @@ impl InitAnalysis<'_, '_> {
             s.gen(3 * n + d);
         });
     }
+    #[inline(always)]
     fn moved<S: Sink>(&self, place: &Place, s: &mut S) {
-        let Some(mp) = self.mp.exact(place) else {
-            return;
-        };
         let n = self.n;
-        self.mp.each_desc(mp, |d| {
-            let d = d as usize;
-            s.kill(d);
-            s.gen(n + d);
+        self.mp.targets(place, |mp| {
+            self.mp.each_desc(mp, |d| {
+                let d = d as usize;
+                s.kill(d);
+                s.gen(n + d);
+            })
         });
     }
+    #[inline(always)]
     fn storage<S: Sink>(&self, l: Local, s: &mut S) {
         let n = self.n;
         let r = self.mp.root[l.0 as usize];
@@ -284,9 +332,11 @@ impl InitAnalysis<'_, '_> {
             s.kill(3 * n + d);
         });
     }
+    #[inline(always)]
     fn operand<S: Sink>(&self, o: &Operand, s: &mut S) {
+        // Untracked locals (most temporaries) first: no type walk.
         if let Operand::Move(p) = o {
-            if moves(self.cx, p) {
+            if self.mp.root[p.local.0 as usize] != NO_PATH && moves(self.cx, p) {
                 self.moved(p, s);
             }
         }
@@ -441,8 +491,8 @@ impl Checker<'_, '_> {
         let mut hit = false;
         let mut op = |o: &Operand| {
             if let Operand::Move(p) = o {
-                if let Some(q) = self.mp.exact(p) {
-                    hit |= moves(self.cx, p) && self.related(q, mp);
+                if moves(self.cx, p) {
+                    self.mp.targets(p, |q| hit |= self.related(q, mp));
                 }
             }
         };
@@ -503,13 +553,17 @@ impl Checker<'_, '_> {
         if self.path_uninit(s, mp, sp) {
             return;
         }
-        if u == Use::Deep && exact {
+        if u == Use::Deep && (exact || matches!(p.proj.last(), Some(Proj::Subslice { .. }))) {
+            // The place and what is below it; for a subslice of an array,
+            // its elements (no other path is below one).
             let n = self.n;
             let mut moved = false;
             let mut uninit = false;
-            self.mp.each_desc(mp, |d| {
-                moved |= s.contains(n + d as usize);
-                uninit |= s.contains(2 * n + d as usize);
+            self.mp.targets(p, |t| {
+                self.mp.each_desc(t, |d| {
+                    moved |= s.contains(n + d as usize);
+                    uninit |= s.contains(2 * n + d as usize);
+                })
             });
             if moved {
                 let at = self.move_site(mp);
@@ -565,15 +619,16 @@ impl Checker<'_, '_> {
                     }
                     return;
                 }
-                Proj::Index(_) | Proj::Subslice { .. } => index = true,
+                Proj::Index(_) => index = true,
                 Proj::Field(_) => {
                     if let TyKind::Adt(a, _) = tcx.kind(pt.r.ty) {
                         drop_field |= tcx.adt(*a).has_drop;
                     }
                 }
-                // An array element by a slice pattern: a move path of its
-                // own (not reached through a Deref, so not a slice).
-                Proj::ConstIndex { .. } | Proj::Downcast(_) => {}
+                // An array element or subslice by a slice pattern: move
+                // paths of their own (not reached through a Deref, so not
+                // of a slice).
+                Proj::ConstIndex { .. } | Proj::Subslice { .. } | Proj::Downcast(_) => {}
             }
             match places::project(tcx, pt, e) {
                 Some(n) => pt = n,
@@ -710,6 +765,10 @@ impl Checker<'_, '_> {
 
 /// Run the initialization analysis and report its errors.
 pub fn check(cx: &Cx, rep: &mut Report, cfg: &Config) -> DropElab {
+    #[cfg(test)]
+    let mut t = std::time::Instant::now();
+    #[cfg(not(test))]
+    let mut t = ();
     let mp = MovePaths::build(cx.body);
     let n = mp.len();
     let mut out = DropElab { paths: MovePaths { paths: Vec::new(), root: Vec::new() }, drops: Vec::new(), flagged: BitSet::new(n) };
@@ -722,12 +781,14 @@ pub fn check(cx: &Cx, rep: &mut Report, cfg: &Config) -> DropElab {
     }
     let a = InitAnalysis { cx, mp: &mp, n };
     let res = dataflow::iterate(&a, cx.body, &cx.cfg);
+    super::loans::lap(6, &mut t);
     rep.stats.note_bytes(flow + mp.bytes());
     let mut state = BitSet::new(4 * n);
     let mut ck = Checker { cx, rep, mp: &mp, n, at: (0, 0) };
     for bb in 0..cx.body.blocks.len() {
         dataflow::visit_forward(&a, cx.body, &res, bb, &mut state, |idx, s| ck.point(s, bb, idx, &mut out));
     }
+    super::loans::lap(7, &mut t);
     out.paths = mp;
     out
 }

@@ -1264,7 +1264,7 @@ impl<'a, 't> Sel<'a, 't> {
                 Pl::Mem { base, off, ty, .. } => self.set_discr(base, off, ty, *v),
                 Pl::Regs(_) => Ok(()),
             },
-            StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::FakeRead(_) | StmtKind::Nop => Ok(()),
+            StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::FakeRead(_) | StmtKind::Ascribe(..) | StmtKind::Nop => Ok(()),
         }
     }
 

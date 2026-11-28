@@ -111,36 +111,26 @@ fn rs.main() -> () {
 
     bb0: {
         StorageLive(_1);
-        StorageLive(_2);
         _2 = CheckedMul(const 6_i32, const 7_i32);
         assert(!move _2.1, Overflow(Mul)) -> bb1;
     }
 
     bb1: {
         _1 = move _2.0;
-        StorageLive(_3);
-        StorageLive(_4);
         _4 = rs_write(const &rs_stdout, const \"Hello: \") -> bb2;
     }
 
     bb2: {
-        StorageLive(_5);
         _5 = rs_fmt_i32(const &rs_stdout, const &rs_spec_display, copy _1) -> bb3;
     }
 
     bb3: {
-        StorageLive(_6);
         _6 = rs_write(const &rs_stdout, const \"\\n\") -> bb4;
     }
 
     bb4: {
         _3 = const ();
-        StorageDead(_6);
-        StorageDead(_5);
-        StorageDead(_4);
-        StorageDead(_3);
         _0 = const ();
-        StorageDead(_2);
         StorageDead(_1);
         return;
     }
@@ -151,13 +141,11 @@ fn rs_user_main() -> i32 {
     let _1: ();
 
     bb0: {
-        StorageLive(_1);
         _1 = rs.main() -> bb1;
     }
 
     bb1: {
         _0 = const 0_i32;
-        StorageDead(_1);
         return;
     }
 }
@@ -191,6 +179,37 @@ fn errors_have_codes() {
 #[test]
 fn errors_in_every_body() {
     assert_eq!(codes("fn a() -> i32 { true } fn b() { let x: u8 = \"s\"; } fn c() { 1 + ; } fn d() { y; } fn main() {}"), ["E0308", "E0308", "-", "E0425"]);
+}
+
+/// `impl fmt::Display` / `impl fmt::Debug` (compiler-known before M5).
+#[test]
+fn fmt_impls() {
+    let ok = "use std::fmt;
+struct P(i32);
+impl fmt::Display for P { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"{}\", self.0)?; f.write_str(\"!\") } }
+impl std::fmt::Debug for P { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.pad(\"P\") } }
+fn main() { println!(\"{} {:?} {:>4}\", P(1), P(2), P(3)); }";
+    assert_eq!(codes(ok), Vec::<String>::new());
+    let (c, _) = run(ok);
+    let c = c.unwrap();
+    for b in c.bodies.iter() {
+        let ds = crate::borrowck::check_body(&c.tcx, b);
+        assert!(ds.iter().all(|d| d.level != crate::diag::Level::Error), "{}", show(&ds));
+    }
+    let pre = "use std::fmt::{self, Display, Formatter};\n";
+    let with = |s: &str| std::format!("{}{} fn main() {{}}", pre, s);
+    assert_eq!(codes(&with("impl Display for i32 { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Ok(()) } }")), ["E0117"]);
+    assert_eq!(codes(&with("struct S; impl Display for S { fn show(&self) {} }")), ["E0046", "E0407"]);
+    assert_eq!(codes(&with("struct S; impl Display for S {}")), ["E0046"]);
+    assert_eq!(codes(&with("#[derive(Debug)] struct S; impl fmt::Debug for S { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Ok(()) } }")), ["E0119"]);
+    assert_eq!(codes(&with("struct S; impl Display for S { fn fmt(&self, f: &mut Formatter) -> i32 { 0 } }")), ["E0053"]);
+    assert_eq!(codes(&with("struct S; impl Clone for S { fn clone(&self) -> S { S } }")), ["-"]);
+    assert_eq!(codes(&with("fn f(x: i32) { write!(x, \"a\"); }")), ["-"]);
+    assert_eq!(codes("use std::collections::HashMap; fn main() {}"), ["-"]);
+    assert_eq!(codes("struct S; fn main() { println!(\"{}\", S); }"), ["E0277"]);
+    assert_eq!(codes("fn main() { std::process::exit(0); }"), Vec::<String>::new());
+    assert_eq!(codes("use std::process; fn main() { process::exit(0); }"), Vec::<String>::new());
+    assert_eq!(codes("fn main() { let m = std::i32::MAX; let e = core::fmt::Error; }"), Vec::<String>::new());
 }
 
 #[test]
@@ -228,8 +247,67 @@ fn sig_regions() {
     assert_eq!(codes("fn bad(x: &i32, y: &i32) -> &i32 { x } fn main() {}"), ["E0106"]);
     assert_eq!(codes("fn bad() -> &i32 { loop {} } fn main() {}"), ["E0106"]);
     assert_eq!(codes("fn bad(x: &'b i32) {} fn main() {}"), ["E0261"]);
-    assert_eq!(codes("struct P<'a> { x: &'a i32 } fn main() {}"), ["-"]);
+    assert_eq!(codes("fn same<'a>(x: &'a i32, y: &'a i32) -> &i32 { x } fn main() {}"), ["E0106"]);
     assert_eq!(codes("fn hr(f: for<'a> fn(&'a i32)) {} fn main() {}"), ["-"]);
+}
+
+fn adt_regions_of(src: &str, name: &str) -> crate::ty::AdtRegions {
+    let (c, d) = run(src);
+    let c = c.unwrap_or_else(|| panic!("errors:\n{}", show(&d)));
+    let a = c.tcx.adts.iter().position(|a| c.sy.str(a.name) == name).unwrap_or_else(|| panic!("no {}", name));
+    c.tcx.adt_regions(crate::ty::AdtId(a as u32)).cloned().unwrap_or_else(|| panic!("no regions for {}", name))
+}
+
+#[test]
+fn lifetime_adts() {
+    let p = "struct P<'a> { src: &'a str, pos: usize } ";
+    let r = adt_regions_of(&std::format!("{}fn main() {{}}", p), "P");
+    assert_eq!((r.count, r.fields, r.bounds), (1, std::vec![std::vec![std::vec![1], std::vec![]]], std::vec![]));
+    let src = "enum T<'a, 'b: 'a> { W(&'a str, &'b [&'static u8]), N(i64), E } struct H<'x> { t: Option<T<'x, 'x>>, r: &'x mut [i32] } fn main() {}";
+    let r = adt_regions_of(src, "T");
+    assert_eq!((r.count, r.bounds), (2, std::vec![(2, 1)]));
+    assert_eq!(r.fields, std::vec![std::vec![std::vec![1], std::vec![2, 0]], std::vec![std::vec![]], std::vec![]]);
+    let r = adt_regions_of(src, "H");
+    assert_eq!(r.fields, std::vec![std::vec![std::vec![1, 1], std::vec![1]]]);
+    // no entry without lifetime parameters
+    let (c, _) = run("struct S { s: &'static str } fn main() {}");
+    assert!(c.unwrap().tcx.adt_regions.is_empty());
+
+    // signatures: an ADT gives one slot per lifetime parameter
+    let im = "impl<'a> P<'a> { fn new(s: &'a str) -> P<'a> { P { src: s, pos: 0 } } fn rest(&self) -> &str { &self.src[self.pos..] } \
+              fn word(&mut self) -> Option<&'a str> { None } fn me(self) -> Self { self } fn two<'b>(&self, x: &'b u8) -> &'b u8 { x } } ";
+    let src = std::format!("{}{}fn el(p: P) -> &str {{ p.src }} fn an(p: &P<'_>) -> usize {{ p.pos }} fn main() {{}}", p, im);
+    let r = regions_of(&src, "rs.P.new");
+    assert_eq!((r.count, r.refs), (1, std::vec![1, 1]));
+    let r = regions_of(&src, "rs.P.rest");
+    assert_eq!((r.count, r.refs), (2, std::vec![2, 1, 2]));
+    let r = regions_of(&src, "rs.P.word");
+    assert_eq!((r.count, r.refs), (2, std::vec![2, 1, 1]));
+    let r = regions_of(&src, "rs.P.me");
+    assert_eq!((r.count, r.refs), (1, std::vec![1, 1]));
+    let r = regions_of(&src, "rs.P.two");
+    assert_eq!((r.count, r.refs), (3, std::vec![3, 1, 2, 2]));
+    let r = regions_of(&src, "rs.el");
+    assert_eq!((r.count, r.refs), (1, std::vec![1, 1]));
+    let r = regions_of(&src, "rs.an");
+    assert_eq!((r.count, r.refs), (2, std::vec![1, 2]));
+    // `impl P<'_>`: an anonymous impl lifetime, numbered first
+    let src = std::format!("{}impl P<'_> {{ fn get<'q>(&self, x: &'q i32) -> &str {{ self.src }} }} fn main() {{}}", p);
+    let r = regions_of(&src, "rs.P.get");
+    assert_eq!((r.count, r.refs), (3, std::vec![3, 1, 2, 3]));
+
+    // errors
+    assert_eq!(codes("struct S { x: &i32 } fn main() {}"), ["E0106"]);
+    assert_eq!(codes("struct S { x: &'_ i32 } fn main() {}"), ["E0106"]);
+    assert_eq!(codes(&std::format!("{}struct U<'a> {{ p: P }} fn main() {{}}", p)), ["E0106"]);
+    assert_eq!(codes("struct S<'a> { x: &'b i32 } fn main() {}"), ["E0261"]);
+    assert_eq!(codes("struct S<'a> { x: i32 } fn main() {}"), ["E0392"]);
+    assert_eq!(codes("enum E<'a, 'b> { A(&'a u8), B } fn main() {}"), ["E0392"]);
+    assert_eq!(codes(&std::format!("{}struct Q {{ p: P<'static, 'static> }} fn main() {{}}", p)), ["E0107"]);
+    assert_eq!(codes(&std::format!("{}impl<'a> P<'a> {{ fn f<'a>(&self) {{}} }} fn main() {{}}", p)), ["E0496"]);
+    assert_eq!(codes(&std::format!("{}impl<'a> P<'a> {{ fn h(p: Self) -> &str {{ p.src }} }} fn main() {{}}", p)), ["E0106"]);
+    assert_eq!(codes(&std::format!("{}fn k() -> P {{ loop {{}} }} fn main() {{}}", p)), ["E0106"]);
+    assert_eq!(codes(&std::format!("{}fn k(p: P<'z>) {{}} fn main() {{}}", p)), ["E0261"]);
 }
 
 /// Borrowck on the IR of every corpus program: it must accept them all.
@@ -315,6 +393,11 @@ fn main() {
     }
     assert_eq!(codes("struct N; #[derive(PartialEq)] struct S { n: N } fn main() { let a = S { n: N }; let b = a == S { n: N }; }"), ["E0369"]);
     assert_eq!(codes("fn main() { let a = (1, 2); let b = a < (1, 3); }"), ["-"]);
+    // slices against arrays, either way round
+    assert_eq!(codes("fn main() { let v = [1, 2]; let b = &v[..0] == &[]; let c = &[1, 2] != &v[..]; }"), Vec::<String>::new());
+    // turbofish on variants
+    assert_eq!(codes("fn main() { let b = None::<i32> == None; let c = Option::<u8>::None; let d = Some::<u8>(3); }"), Vec::<String>::new());
+    assert_eq!(codes("fn main() { let c = None::<u8, u8>; }"), ["E0107"]);
 }
 
 /// Slice and array patterns: exhaustiveness by length, borrowck accepts.
@@ -331,8 +414,8 @@ fn main() {
     let [a, b, c] = v;
     let [[x, _], [_, y]] = [[1, 2], [3, 4]];
     let s: &mut [i32] = &mut [1, 2, 3];
-    if let [_, mid @ ..] = s { mid[0] = 7; }
-    if let [.., last] = s { *last = 1; }
+    if let [first, .., last] = s { *first = 0; *last = 1; }
+    if let [_, mid @ ..] = &v[..] { let _ = mid.len(); }
     let _ = (describe(&v), classify(&[true]), a + b + c + x + y);
 }
 ";
@@ -348,6 +431,18 @@ fn main() {
     assert_eq!(codes("fn main() { let [a, b] = [1, 2, 3]; }"), ["E0527"]);
     assert_eq!(codes("fn main() { let [a, b, c, ..] = [1, 2]; }"), ["E0528"]);
     assert_eq!(codes("fn main() { let [a, b] = 5; }"), ["E0529"]);
+    // `name @ ..` is a Proj::Subslice place: borrowed beside its elements
+    // (`&mut` too), and by value from an array
+    let rest = "fn f(s: &mut [u8]) { if let [h, t @ ..] = s { *h = 0; t[0] = 1; } }
+fn g(v: &[i32]) -> usize { match v { [first, mid @ .., last] => mid.len() + (*first + *last) as usize, _ => 0 } }
+fn main() { let [a, r @ ..] = [1, 2, 3]; let [x, ref y @ ..] = [4u8, 5, 6]; let _ = (r.len() + a as usize, x, y.len()); }";
+    let (c, d) = run(rest);
+    let c = c.unwrap_or_else(|| panic!("errors:\n{}", show(&d)));
+    for b in c.bodies.iter() {
+        let ds = crate::borrowck::check_body(&c.tcx, b);
+        let errs: Vec<Diag> = ds.into_iter().filter(|d| d.level == crate::diag::Level::Error).collect();
+        assert!(errs.is_empty(), "{}:\n{}{}", c.tcx.func(b.func).symbol, show(&errs), crate::ir::print::print_body(&c.tcx, &c.sy, b));
+    }
     let (_, d) = run("fn f(s: &[u8]) -> u8 { match s { [] => 0, [_] => 1 } } fn main() {}");
     assert!(d.len() == 1 && d[0].msg.contains("`[_, _, ..]`"), "{}", show(&d));
 }

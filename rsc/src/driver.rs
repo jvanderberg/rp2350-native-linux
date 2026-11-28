@@ -472,13 +472,20 @@ pub fn run(sys: &mut dyn Sys, args: &[&str]) -> i32 {
                 s
             }
         };
-        let Some((mut tcx, bodies, src)) = front_end(sys, &opts, input, src) else {
+        // --emit=ir or --emit=metadata alone: checked, nothing to build
+        let codegen = !(opts.emit & (EMIT_OBJ | EMIT_LINK) == 0 && (opts.output.is_none() || opts.emit & EMIT_METADATA != 0));
+        let Some(fe) = front_end(sys, &opts, input, src, codegen) else {
             return EXIT_ERROR;
         };
-        if opts.emit & (EMIT_OBJ | EMIT_LINK) == 0 && (opts.output.is_none() || opts.emit & EMIT_METADATA != 0) {
-            return EXIT_OK; // --emit=ir or --emit=metadata alone: checked, nothing to build
-        }
-        return build(sys, &opts, &mut tcx, bodies, src, &out);
+        let Some(session) = fe.session else {
+            return EXIT_OK;
+        };
+        let mut tcx = fe.tcx;
+        let t0 = sys.now_us();
+        let r = fe.cg_err.map_or_else(|| session.finish(&mut tcx), Err);
+        drop(tcx);
+        let cg_us = fe.cg_us + (sys.now_us() - t0);
+        return build(sys, &opts, r, cg_us, &out);
     }
     EXIT_OK
 }
@@ -486,25 +493,41 @@ pub fn run(sys: &mut dyn Sys, args: &[&str]) -> i32 {
 // ----------------------------------------------------------------------
 // Objects and the link (workstream F: -c, -o)
 
-/// Source to checked IR, one body at a time (plan 4): semantic analysis
-/// (workstream E) hands each body to `Front`, which prints it for
-/// `--emit=ir` (to stdout, or to `-o` when IR is the only output), runs
-/// move and borrow checking (workstream G) on it, and keeps it for code
-/// generation until the first error of any kind; after that it only
-/// checks. Prints the diagnostics, analysis's before borrowck's (as
-/// rustc). Gives the source back for panic locations.
-fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>) -> Option<(crate::ty::Tcx, Vec<crate::ir::Body>, Vec<u8>)> {
+/// What [`front_end`] hands to the build.
+struct FrontEnd {
+    tcx: crate::ty::Tcx,
+    /// Code generation with every body lowered (None: not asked for).
+    session: Option<crate::codegen::lower::Session>,
+    /// Code generation's first error, if a body could not be lowered.
+    cg_err: Option<String>,
+    /// Time spent lowering bodies.
+    cg_us: u64,
+}
+
+/// Source to checked IR to code, one body at a time (plan 4): semantic
+/// analysis (workstream E) hands each body to `Front`, which prints it
+/// for `--emit=ir` (to stdout, or to `-o` when IR is the only output),
+/// runs move and borrow checking (workstream G) on it, lowers it into
+/// the object (workstream F's `Session`, when `codegen`) and drops it.
+/// After the first error of any kind it only checks. Prints the
+/// diagnostics, analysis's before borrowck's (as rustc).
+fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codegen: bool) -> Option<FrontEnd> {
     let t0 = sys.now_us();
     let sopts = crate::sema::Options { edition: opts.edition, overflow_checks: opts.overflow_checks, probe: None };
     let mut diags = Vec::new();
+    // the source for diagnostics and panic columns (sema owns `src`)
     let keep = src.clone();
     let only_ir = opts.emit & !EMIT_IR == 0;
     let ir_to_file = opts.emit & EMIT_IR != 0 && only_ir && opts.output.is_some();
+    let cg = crate::codegen::lower::CgOpts { regalloc: opts.regalloc };
     let mut front = Front {
         sys,
         emit_ir: opts.emit & EMIT_IR != 0,
         ir_text: if ir_to_file { Some(Vec::new()) } else { None },
-        bodies: Vec::new(),
+        src: &keep,
+        session: if codegen { Some(crate::codegen::lower::Session::new(&cg)) } else { None },
+        cg_err: None,
+        cg_us: 0,
         bc_diags: Vec::new(),
         bc_errors: 0,
         failed: false,
@@ -512,13 +535,13 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>) -> Op
         ir_bodies: 0,
     };
     let krate = crate::sema::analyze(input, src, sopts, &mut diags, &mut front);
-    let Front { sys, ir_text, bodies, bc_diags, bc_errors, bc_us, .. } = front;
+    let Front { sys, ir_text, session, cg_err, cg_us, bc_diags, bc_errors, bc_us, .. } = front;
     let t1 = sys.now_us();
     print_diags(sys, input, &keep, &diags);
     print_diags(sys, input, &keep, &bc_diags);
     if opts.time_passes {
         let mut t = Out::new();
-        t.s("time: analysis ").u((t1 - t0 - bc_us) / 1000).s(" ms, borrowck ").u(bc_us / 1000).s(" ms; peak memory ").u(sys.peak_kib() as u64).s(" KiB\n");
+        t.s("time: analysis ").u((t1 - t0 - bc_us - cg_us) / 1000).s(" ms, borrowck ").u(bc_us / 1000).s(" ms; peak memory ").u(sys.peak_kib() as u64).s(" KiB\n");
         sys.stderr(t.as_str());
     }
     if let (Some(text), Some(path)) = (ir_text, opts.output) {
@@ -530,7 +553,8 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>) -> Op
     if bc_errors > 0 {
         return None;
     }
-    Some((krate.tcx, bodies, keep))
+    let session = if codegen { session.or_else(|| Some(crate::codegen::lower::Session::new(&cg))) } else { None };
+    Some(FrontEnd { tcx: krate.tcx, session, cg_err, cg_us })
 }
 
 /// The driver's `BodySink`.
@@ -539,8 +563,11 @@ struct Front<'a> {
     emit_ir: bool,
     /// The IR text when it goes to a file (else each body goes to stdout).
     ir_text: Option<Vec<u8>>,
-    /// Bodies for code generation (none kept after the first error).
-    bodies: Vec<crate::ir::Body>,
+    src: &'a [u8],
+    /// Code generation, until the first error of any kind.
+    session: Option<crate::codegen::lower::Session>,
+    cg_err: Option<String>,
+    cg_us: u64,
     /// Borrowck's diagnostics, printed after analysis's.
     bc_diags: Vec<crate::diag::Diag>,
     bc_errors: usize,
@@ -576,14 +603,25 @@ impl crate::sema::BodySink for Front<'_> {
         if errs > 0 {
             self.failed();
         }
-        if !self.failed {
-            self.bodies.push(body);
+        if self.failed {
+            return;
+        }
+        if let Some(s) = &mut self.session {
+            let t0 = self.sys.now_us();
+            let r = s.add_body(tcx, &body, &[self.src]);
+            drop(body);
+            self.cg_us += self.sys.now_us() - t0;
+            if let Err(e) = r {
+                // reported if analysis and borrowck find nothing
+                self.cg_err = Some(e);
+                self.session = None;
+            }
         }
     }
 
     fn failed(&mut self) {
         self.failed = true;
-        self.bodies = Vec::new();
+        self.session = None;
     }
 }
 
@@ -675,13 +713,9 @@ pub fn scratch_dir(sys: &mut dyn Sys, out: &str) -> String {
     String::from(dir_of(out))
 }
 
-/// Lower, write the object, and link it unless only an object was asked for.
-fn build(sys: &mut dyn Sys, opts: &Options, tcx: &mut crate::ty::Tcx, bodies: Vec<crate::ir::Body>, src: Vec<u8>, out: &str) -> i32 {
-    let t0 = sys.now_us();
-    let cg = crate::codegen::lower::CgOpts { regalloc: opts.regalloc };
-    let r = crate::codegen::lower::compile(tcx, &bodies, &[&src], &cg);
-    drop(bodies);
-    drop(src);
+/// Write the object (code generation's result, which took `cg_us`), and
+/// link it unless only an object was asked for.
+fn build(sys: &mut dyn Sys, opts: &Options, r: Result<(Vec<u8>, crate::codegen::lower::Stats), String>, cg_us: u64, out: &str) -> i32 {
     let (obj, stats) = match r {
         Ok(x) => x,
         Err(e) => {
@@ -692,13 +726,17 @@ fn build(sys: &mut dyn Sys, opts: &Options, tcx: &mut crate::ty::Tcx, bodies: Ve
     let t1 = sys.now_us();
     if opts.time_passes {
         let mut t = Out::new();
-        t.s("time: codegen ").u((t1 - t0) / 1000).s(" ms; ").u(stats.functions as u64).s(" functions");
+        t.s("time: codegen ").u(cg_us / 1000).s(" ms; ").u(stats.functions as u64).s(" functions");
         if opts.regalloc {
             t.s(" (").u(stats.lir_functions as u64).s(" through the LIR)");
         }
         t.s(", ");
         t.s("text ").u(stats.text as u64).s(" bytes, object ").u(obj.len() as u64).s(" bytes; peak memory ");
-        t.u(sys.peak_kib() as u64).s(" KiB\n");
+        t.u(sys.peak_kib() as u64).s(" KiB");
+        if let Some((_, hp)) = sys.heap_stats() {
+            t.s(" (heap peak ").u(hp as u64 / 1024).s(" KiB)");
+        }
+        t.s("\n");
         sys.stderr(t.as_str());
     }
     let obj_only = opts.emit & (EMIT_OBJ | EMIT_LINK) == EMIT_OBJ;
@@ -950,9 +988,10 @@ mod tests {
         o
     }
 
-    fn hello() -> (crate::ty::Tcx, Vec<crate::ir::Body>, Vec<u8>) {
-        let p = crate::codegen::test_programs().into_iter().find(|p| p.name == "hello").unwrap();
-        (p.c.tcx, p.c.bodies, p.c.src)
+    /// The object of the hello program.
+    fn hello() -> Result<(Vec<u8>, crate::codegen::lower::Stats), String> {
+        let mut p = crate::codegen::test_programs().into_iter().find(|p| p.name == "hello").unwrap();
+        crate::codegen::lower::compile(&mut p.c.tcx, &p.c.bodies, &[&p.c.src], &Default::default())
     }
 
     #[test]
@@ -973,16 +1012,14 @@ mod tests {
     fn build_and_link() {
         // -c: the object only
         let mut f = Fake::default();
-        let (mut tcx, bodies, src) = hello();
-        assert_eq!(build(&mut f, &opts(EMIT_OBJ, false), &mut tcx, bodies, src, "hello.o"), EXIT_OK);
+        assert_eq!(build(&mut f, &opts(EMIT_OBJ, false), hello(), 0, "hello.o"), EXIT_OK);
         assert_eq!(f.written.len(), 1);
         assert_eq!(f.written[0].0, "hello.o");
         assert!(f.spawned.is_empty());
         // -o: object in scratch, cc, object removed
         let mut f = Fake::default();
         f.mounts = Some("/dev/mmcblk0p1 /mnt/sd vfat rw 0 0\n");
-        let (mut tcx, bodies, src) = hello();
-        assert_eq!(build(&mut f, &opts(0, true), &mut tcx, bodies, src, "bin/hello"), EXIT_OK);
+        assert_eq!(build(&mut f, &opts(0, true), hello(), 0, "bin/hello"), EXIT_OK);
         assert_eq!(f.written[0].0, "/mnt/sd/.rsc-tmp/.rsc-hello.o");
         assert_eq!(
             f.spawned,
@@ -994,15 +1031,13 @@ mod tests {
         let mut f = Fake::default();
         f.env.push((String::from("RSC_CC"), String::from("/opt/tcc")));
         f.env.push((String::from("RSC_LIB"), String::from("/l")));
-        let (mut tcx, bodies, src) = hello();
-        assert_eq!(build(&mut f, &opts(EMIT_OBJ | EMIT_LINK, false), &mut tcx, bodies, src, "hello"), EXIT_OK);
+        assert_eq!(build(&mut f, &opts(EMIT_OBJ | EMIT_LINK, false), hello(), 0, "hello"), EXIT_OK);
         assert_eq!(f.spawned, ["/opt/tcc", "-o", "hello", "hello.o", "/l/librsrt.a"]);
         assert!(f.removed.is_empty());
         // a failed link
         let mut f = Fake::default();
         f.env.push((String::from("RSC_CC"), String::from("x")));
-        let (mut tcx, bodies, src) = hello();
-        assert_eq!(build(&mut f, &opts(0, false), &mut tcx, bodies, src, "hello"), EXIT_ERROR);
+        assert_eq!(build(&mut f, &opts(0, false), hello(), 0, "hello"), EXIT_ERROR);
         assert!(f.err.contains("linking with x failed (status 7)"));
     }
 

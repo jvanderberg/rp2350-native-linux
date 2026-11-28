@@ -18,10 +18,12 @@ XB=${XB:-/work/tcc-cross-board}
 XTCC="$XB/armv7m-tcc -B$XB/B"
 RSRT=${2:-/native/rsc/runtime/librsrt.a}
 TIMEOUT=${TIMEOUT:-10}
-# scratch for the links, in the volume (the infra workstream's own name)
-W=/work/rsc-infra-run
+# scratch for the links, in the volume: one directory per run, since
+# every checkout shares the volume and runs may overlap
+W=$(mktemp -d /work/rsc-infra-run.XXXXXX)
 rm -rf "$W"
 mkdir -p "$W"
+trap 'rm -rf "$W"' EXIT
 
 run() {	# run() BASE EXE: qemu-arm EXE, its results next to BASE
 	timeout "$TIMEOUT" qemu-arm "$2" > "$1.stdout" 2> "$1.stderr" < /dev/null

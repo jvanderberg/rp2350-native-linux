@@ -189,7 +189,20 @@ pub fn fresh_regions(tcx: &crate::ty::Tcx, params: &[TyId], ret: TyId) -> Option
                 walk(tcx, *x, count, refs, output);
             }
             TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => walk(tcx, *x, count, refs, output),
-            TyKind::Tuple(ts) | TyKind::Adt(_, ts) => {
+            TyKind::Tuple(ts) => {
+                for &x in ts.iter() {
+                    walk(tcx, x, count, refs, output);
+                }
+            }
+            TyKind::Adt(a, ts) => {
+                for _ in 0..tcx.adt_regions(*a).map(|r| r.count).unwrap_or(0) {
+                    if output {
+                        refs.push(0);
+                    } else {
+                        *count += 1;
+                        refs.push(*count);
+                    }
+                }
                 for &x in ts.iter() {
                     walk(tcx, x, count, refs, output);
                 }
@@ -206,6 +219,6 @@ pub fn fresh_regions(tcx: &crate::ty::Tcx, params: &[TyId], ret: TyId) -> Option
     if refs.is_empty() {
         None
     } else {
-        Some(crate::ty::SigRegions { count, refs, bounds: Vec::new() })
+        Some(crate::ty::SigRegions { count, refs, bounds: Vec::new(), elided: Vec::new() })
     }
 }

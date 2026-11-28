@@ -70,7 +70,7 @@ pub fn stmt_events(s: &Stmt, f: &mut dyn FnMut(Local, Ev)) {
             place(p, true, false, f);
         }
         StmtKind::SetDiscriminant(p, _) => place(p, true, true, f),
-        StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::FakeRead(_) | StmtKind::Nop => {}
+        StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::FakeRead(_) | StmtKind::Ascribe(..) | StmtKind::Nop => {}
     }
 }
 

@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 
 use super::bitset::BitSet;
 use super::dataflow::{self, Analysis, Sink};
+use super::liveness::Events;
 use super::places::{conflicts, overwrites, Depth};
 use super::regions::{self, Loan, Scopes};
 use super::{Config, Cx, Report};
@@ -19,28 +20,37 @@ use crate::syntax::ast::Sp;
 
 struct Loans<'a, 'c> {
     cx: &'a Cx<'c>,
-    loans: &'a [Loan],
+    loans: &'a [Loan<'c>],
     scopes: &'a Scopes,
     /// Two-phase activations: (point, loan), sorted by point.
     acts: &'a [(u32, u32)],
     /// The loans of each local's places: `by_local[off[l]..off[l + 1]]`.
     off: Vec<u32>,
     by_local: Vec<u32>,
+    /// The points with an exit or an activation (the rest skip the
+    /// searches for them).
+    marked: BitSet,
+    /// The blocks that issue a loan.
+    issuing: BitSet,
 }
 
 impl Loans<'_, '_> {
+    #[inline(always)]
     fn n(&self) -> usize {
         self.loans.len()
     }
     /// The loan issued at point `p`, if any (loans are in point order).
+    #[inline(always)]
     fn issued_at(&self, p: u32) -> Option<usize> {
         self.loans.binary_search_by_key(&p, |l| l.point).ok()
     }
+    #[inline(always)]
     fn acts_at(&self, p: u32) -> &[(u32, u32)] {
         let lo = self.acts.partition_point(|a| a.0 < p);
         let hi = self.acts.partition_point(|a| a.0 <= p);
         &self.acts[lo..hi]
     }
+    #[inline(always)]
     fn kill_overwritten<S: Sink>(&self, p: &Place, s: &mut S) {
         let n = self.n();
         let l = p.local.0 as usize;
@@ -59,8 +69,14 @@ impl Analysis for Loans<'_, '_> {
     fn domain(&self) -> usize {
         2 * self.n()
     }
+    fn quiet(&self, bb: usize) -> bool {
+        !self.issuing.contains(bb)
+    }
     fn before<S: Sink>(&self, _body: &Body, bb: usize, idx: usize, s: &mut S) {
         let p = self.cx.cfg.point(bb, idx) as u32;
+        if !self.marked.contains(p as usize) {
+            return;
+        }
         let n = self.n();
         let ex = &self.scopes.exits;
         let lo = ex.partition_point(|e| e.0 < p);
@@ -75,8 +91,10 @@ impl Analysis for Loans<'_, '_> {
     fn effect<S: Sink>(&self, body: &Body, bb: usize, idx: usize, s: &mut S) {
         let p = self.cx.cfg.point(bb, idx) as u32;
         let n = self.n();
-        for &(_, i) in self.acts_at(p) {
-            s.kill(n + i as usize);
+        if self.marked.contains(p as usize) {
+            for &(_, i) in self.acts_at(p) {
+                s.kill(n + i as usize);
+            }
         }
         let b = &body.blocks[bb];
         if idx < b.stmts.len() {
@@ -123,9 +141,12 @@ struct Checker<'a, 'c> {
 impl Checker<'_, '_> {
     fn access(&mut self, s: &BitSet, place: &Place, depth: Depth, acc: Access, sp: Sp, skip: Option<usize>) {
         let n = self.la.n();
-        for i in s.iter() {
-            if i >= n {
-                break;
+        // Only loans of the accessed local can overlap it.
+        let x = place.local.0 as usize;
+        for &i in &self.la.by_local[self.la.off[x] as usize..self.la.off[x + 1] as usize] {
+            let i = i as usize;
+            if !s.contains(i) {
+                continue;
             }
             let l = &self.la.loans[i];
             if l.ignored || skip == Some(i) || !conflicts(&l.place, place, depth) {
@@ -200,6 +221,10 @@ impl Checker<'_, '_> {
             }
             Operand::Move(p) => {
                 self.place_reads(s, p, sp);
+                let x = p.local.0 as usize;
+                if self.la.off[x] == self.la.off[x + 1] {
+                    return; // no loans of this local
+                }
                 let acc = if super::moves::moves(self.la.cx, p) { Access::Move } else { Access::ReadCopy };
                 self.access(s, p, Depth::Deep, acc, sp, None);
             }
@@ -208,11 +233,16 @@ impl Checker<'_, '_> {
     }
 
     fn point(&mut self, s: &BitSet, bb: usize, idx: usize) {
+        // Every check is against a loan in scope.
+        if s.is_empty() {
+            return;
+        }
         let cx = self.la.cx;
         let p = cx.cfg.point(bb, idx) as u32;
         let sp = cx.span(bb, idx);
         // Activations first, as rustc's check_activations.
-        for &(_, i) in self.la.acts_at(p) {
+        let acts = if self.la.marked.contains(p as usize) { self.la.acts_at(p) } else { &[] };
+        for &(_, i) in acts {
             let i = i as usize;
             if s.contains(self.la.n() + i) && s.contains(i) {
                 let place = &self.la.loans[i].place;
@@ -226,12 +256,14 @@ impl Checker<'_, '_> {
                     match rv {
                         Rvalue::Ref(k, q) | Rvalue::Subslice(k, q, _, _) => {
                             self.place_reads(s, q, sp);
-                            let acc = match k {
-                                BorrowKind::Shared => Access::ReadBorrow,
-                                BorrowKind::Mut => Access::MutBorrow,
-                                BorrowKind::TwoPhaseMut => Access::Reservation,
+                            let (acc, depth) = match k {
+                                BorrowKind::Shared => (Access::ReadBorrow, Depth::Deep),
+                                BorrowKind::Mut => (Access::MutBorrow, Depth::Deep),
+                                BorrowKind::TwoPhaseMut => (Access::Reservation, Depth::Deep),
+                                // stub until E0510 is implemented: a shallow read
+                                BorrowKind::Fake => (Access::ReadBorrow, Depth::Shallow),
                             };
-                            self.access(s, q, Depth::Deep, acc, sp, None);
+                            self.access(s, q, depth, acc, sp, None);
                         }
                         Rvalue::Len(q) => self.access(s, q, Depth::ShallowLen, Access::ReadCopy, sp, None),
                         Rvalue::Discriminant(q) => self.access(s, q, Depth::Shallow, Access::ReadCopy, sp, None),
@@ -299,72 +331,88 @@ fn msg(code: &str) -> &'static str {
     }
 }
 
-/// Uses of a local at a point (activations of a two-phase borrow).
-struct Uses<'a> {
-    of: &'a [Option<u32>],
-    found: &'a mut Vec<u32>,
-}
-
-impl Sink for Uses<'_> {
-    fn gen(&mut self, i: usize) {
-        if let Some(Some(l)) = self.of.get(i) {
-            self.found.push(*l);
-        }
-    }
-    fn kill(&mut self, _: usize) {}
-}
-
-fn activations(cx: &Cx, loans: &[Loan]) -> Vec<(u32, u32)> {
-    let body = cx.body;
-    let mut of: Vec<Option<u32>> = Vec::new();
+/// The activations of two-phase borrows, (point, loan) by point: the
+/// uses of each one's destination temporary (other than the borrow
+/// itself), from the def/use events of `slot[dest]` (a destination
+/// without one, which has no regions, never activates: permissive).
+pub fn activations(loans: &[Loan<'_>], slot: &[u32], ev: &Events) -> Vec<(u32, u32)> {
+    // A destination belongs to the last two-phase borrow into it.
+    let mut of: Vec<(u32, u32)> = Vec::new();
     for (i, l) in loans.iter().enumerate() {
-        if l.kind == BorrowKind::TwoPhaseMut {
-            if let Some(Local(t)) = l.dest {
-                if of.len() <= t as usize {
-                    of.resize(t as usize + 1, None);
-                }
-                of[t as usize] = Some(i as u32);
+        if let (BorrowKind::TwoPhaseMut, Some(Local(t))) = (l.kind, l.dest) {
+            match of.iter_mut().find(|e| e.0 == t) {
+                Some(e) => e.1 = i as u32,
+                None => of.push((t, i as u32)),
             }
         }
     }
     let mut acts = Vec::new();
-    if of.is_empty() {
-        return acts;
-    }
-    let lv = super::liveness::Liveness { n: body.locals.len() };
-    let mut found = Vec::new();
-    for (bb, b) in body.blocks.iter().enumerate() {
-        for idx in 0..=b.stmts.len() {
-            found.clear();
-            lv.effect(body, bb, idx, &mut Uses { of: &of, found: &mut found });
-            let p = cx.cfg.point(bb, idx) as u32;
-            for &i in &found {
-                if loans[i as usize].point != p {
-                    acts.push((p, i));
-                }
+    for &(t, i) in &of {
+        let k = slot[t as usize];
+        if k == u32::MAX {
+            continue;
+        }
+        for &e in ev.of(k as usize) {
+            let p = e >> 1;
+            if e & 1 == 1 && loans[i as usize].point != p {
+                acts.push((p, i));
             }
         }
     }
+    acts.sort_unstable();
     acts
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub static PHASE_US: core::cell::RefCell<[f64; 16]> = const { core::cell::RefCell::new([0.0; 16]) };
+}
+#[cfg(test)]
+pub fn lap(i: usize, t: &mut std::time::Instant) {
+    let e = t.elapsed().as_secs_f64() * 1e6;
+    PHASE_US.with(|p| p.borrow_mut()[i] += e);
+    let a = super::tests::NALLOC.with(|n| n.get());
+    PHASE_ALLOCS.with(|p| {
+        let mut p = p.borrow_mut();
+        p[i] += a - p[16];
+        p[16] = a;
+    });
+    *t = std::time::Instant::now();
+}
+#[cfg(test)]
+std::thread_local! {
+    /// Allocations per lap; [16] is the count at the last lap.
+    pub static PHASE_ALLOCS: core::cell::RefCell<[usize; 17]> = const { core::cell::RefCell::new([0; 17]) };
+}
+#[cfg(not(test))]
+#[inline(always)]
+pub fn lap(_: usize, _: &mut ()) {}
+
 pub fn check(mut cx: Cx, rep: &mut Report, cfg: &Config) {
+    #[cfg(test)]
+    let mut t = std::time::Instant::now();
+    #[cfg(not(test))]
+    let mut t = ();
     let c = regions::constraints(&mut cx, rep);
+    lap(0, &mut t);
     rep.stats.loans = c.loans.len() as u32;
     rep.stats.constraints = c.cons.len() as u32;
     rep.stats.regions = cx.nregions;
     rep.stats.universal = cx.univ;
-    rep.stats.hold(c.cons.len() * 8 + c.loans.len() * core::mem::size_of::<Loan>());
-    let Some(vals) = regions::solve(&cx, &c, cfg, rep) else {
+    rep.stats.hold(c.cons.len() * 8 + c.loans.len() * core::mem::size_of::<Loan<'_>>());
+    let Some(mut vals) = regions::solve(&cx, &c, cfg, rep) else {
         return;
     };
+    lap(1, &mut t);
     regions::check_universal(&cx, &vals, rep);
     if c.loans.is_empty() {
         return;
     }
     let n = c.loans.len();
+    let acts = core::mem::take(&mut vals.acts);
     let scopes = regions::scopes(&cx, &vals, n);
     drop(vals);
+    lap(2, &mut t);
     rep.stats.hold(scopes.exits.len() * 8 + scopes.to_ret.bytes());
     let flow = dataflow::flow_bytes(cx.body.blocks.len(), 2 * n);
     if flow > cfg.max_flow_bytes {
@@ -372,7 +420,7 @@ pub fn check(mut cx: Cx, rep: &mut Report, cfg: &Config) {
         return;
     }
     rep.stats.note_bytes(flow);
-    let acts = activations(&cx, &c.loans);
+    lap(3, &mut t);
     let nlocals = cx.body.locals.len();
     let mut off = alloc::vec![0u32; nlocals + 1];
     for l in &c.loans {
@@ -389,11 +437,27 @@ pub fn check(mut cx: Cx, rep: &mut Report, cfg: &Config) {
         fill[x] += 1;
     }
     drop(fill);
-    let la = Loans { cx: &cx, loans: &c.loans, scopes: &scopes, acts: &acts, off, by_local };
+    let mut marked = BitSet::new(cx.cfg.points());
+    for &(p, _) in scopes.exits.iter().chain(acts.iter()) {
+        marked.insert(p as usize);
+    }
+    let mut issuing = BitSet::new(cx.body.blocks.len());
+    for l in &c.loans {
+        issuing.insert(cx.cfg.locate(l.point as usize).0);
+    }
+    let la = Loans { cx: &cx, loans: &c.loans, scopes: &scopes, acts: &acts, off, by_local, marked, issuing };
     let res = dataflow::iterate(&la, cx.body, &cx.cfg);
+    lap(4, &mut t);
     let mut state = BitSet::new(2 * n);
     let mut ck = Checker { la: &la, rep };
     for bb in 0..cx.body.blocks.len() {
+        // No loan in scope on entry and none issued: nothing to report.
+        if la.quiet(bb) && res.at.row(bb).iter().all(|&w| w == 0) {
+            continue;
+        }
+        #[cfg(test)]
+        PHASE_US.with(|p| p.borrow_mut()[14] += 1.0);
         dataflow::visit_forward(&la, cx.body, &res, bb, &mut state, |idx, s| ck.point(s, bb, idx));
     }
+    lap(5, &mut t);
 }

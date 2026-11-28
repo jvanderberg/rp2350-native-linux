@@ -152,6 +152,35 @@ impl<'a> V<'a> {
                     }
                     t = e;
                 }
+                (Proj::Subslice { from, to, from_end }, TyKind::Array(e, n)) => {
+                    if from_end || from > to || to > n as u32 {
+                        self.fail("an array Subslice out of range (or from_end)");
+                        return None;
+                    }
+                    t = self.find(TyKind::Array(e, (to - from) as _))?;
+                }
+                (Proj::Subslice { from_end, .. }, TyKind::Slice(_)) => {
+                    if !from_end {
+                        self.fail("a slice Subslice without from_end");
+                        return None;
+                    }
+                }
+                (Proj::ConstIndex { offset, min_length, from_end }, TyKind::Array(e, _)) | (Proj::ConstIndex { offset, min_length, from_end }, TyKind::Slice(e)) => {
+                    let len = match tcx.kind(t) {
+                        TyKind::Array(_, n) => Some(*n as u64),
+                        _ => None,
+                    };
+                    if len.is_some_and(|n| n != min_length as u64) {
+                        self.fail("a ConstIndex into an array whose min_length is not its length");
+                        return None;
+                    }
+                    let ok = if from_end { offset >= 1 && offset <= min_length } else { offset < min_length };
+                    if !ok {
+                        self.fail("a ConstIndex past its min_length");
+                        return None;
+                    }
+                    t = e;
+                }
                 (Proj::Downcast(v), TyKind::Adt(a, _)) if tcx.adt(a).kind == AdtKind::Enum && var.is_none() => {
                     if v as usize >= tcx.adt(a).variants.len() {
                         self.fail("a downcast to a variant that does not exist");
@@ -211,6 +240,11 @@ impl<'a> V<'a> {
             }
             StmtKind::SetDiscriminant(p, _) | StmtKind::FakeRead(p) => {
                 self.place_ty(p);
+            }
+            StmtKind::Ascribe(l, _) => {
+                if l.0 as usize >= self.b.locals.len() {
+                    self.fail("Ascribe of a local out of range");
+                }
             }
             StmtKind::Nop => {}
         }
@@ -401,6 +435,21 @@ impl<'a> V<'a> {
         for i in 0..=b.arg_count as usize {
             start[i / 64] |= 1 << (i % 64);
         }
+        // a local with no storage markers at all (an unborrowed temporary)
+        // is live throughout
+        let mut marked = alloc::vec![false; n];
+        for blk in b.blocks.iter() {
+            for st in blk.stmts.iter() {
+                if let StmtKind::StorageLive(l) | StmtKind::StorageDead(l) = st.kind {
+                    marked[l.0 as usize] = true;
+                }
+            }
+        }
+        for (i, m) in marked.iter().enumerate() {
+            if !m {
+                start[i / 64] |= 1 << (i % 64);
+            }
+        }
         entry[0] = start.clone();
         let mut work: Vec<usize> = alloc::vec![0];
         let mut visited = alloc::vec![false; nb];
@@ -443,7 +492,7 @@ impl<'a> V<'a> {
                     StmtKind::StorageLive(l) => s[l.0 as usize / 64] |= 1 << (l.0 % 64),
                     StmtKind::StorageDead(l) => s[l.0 as usize / 64] &= !(1 << (l.0 % 64)),
                     StmtKind::SetDiscriminant(p, _) | StmtKind::FakeRead(p) => place_locals(p, &mut used),
-                    StmtKind::Nop => {}
+                    StmtKind::Ascribe(..) | StmtKind::Nop => {}
                 }
                 for l in used {
                     if !live(&s, l) {
