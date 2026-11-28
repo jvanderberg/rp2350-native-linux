@@ -19,8 +19,9 @@
 //! active one, the inactive ones) with a heap of their next changes. When
 //! the registers run out, the cheapest intervals (uses weighted by loop
 //! depth, per position held) are spilled: each use loads into a new
-//! short-lived register and each definition stores one, and the
-//! allocation runs again. Its working memory ([`Scratch`]) is reused
+//! short-lived register and each definition stores one (or, for a
+//! register defined once by a constant or a frame address, each use
+//! makes it again, with no slot), and the allocation runs again. Its working memory ([`Scratch`]) is reused
 //! from body to body.
 //!
 //! [`emit`] lays out the frame (the callee-saved registers used, lr
@@ -354,6 +355,8 @@ pub struct Scratch {
     dep: Vec<u32>,
     dd: Vec<i32>,
     weight: Vec<u64>,
+    /// each register's definitions (up to 255)
+    ndef: Vec<u8>,
     partner: Vec<Option<V>>,
     /// the intervals to allocate, as start << 32 | register, sorted
     order: Vec<u64>,
@@ -394,6 +397,7 @@ impl Scratch {
             + cap(&self.dep)
             + cap(&self.dd)
             + cap(&self.weight)
+            + cap(&self.ndef)
             + cap(&self.partner)
             + cap(&self.order)
             + cap(&self.nx)
@@ -440,15 +444,18 @@ fn operands(s: &mut Scratch, code: &[I], n: usize) {
     s.ops_at.clear();
     s.weight.clear();
     s.weight.resize(n, 0);
+    s.ndef.clear();
+    s.ndef.resize(n, 0);
     s.partner.clear();
     s.partner.resize(n, None);
-    let (ops, weight, partner) = (&mut s.ops, &mut s.weight, &mut s.partner);
+    let (ops, weight, ndef, partner) = (&mut s.ops, &mut s.weight, &mut s.ndef, &mut s.partner);
     for (ins, &d) in code.iter().zip(s.dep.iter()) {
         s.ops_at.push(ops.len() as u32);
         let w = 1u64 << (3 * d.min(5));
         ins.regs(&mut |v, def| {
             ops.push(v.0 << 1 | def as u32);
             weight[v.0 as usize] += w;
+            ndef[v.0 as usize] = ndef[v.0 as usize].saturating_add(def as u8);
         });
         if let I::Copy { rd, rs } = *ins {
             if rd.0 >= NPHYS && (partner[rd.0 as usize].is_none() || rs.0 < NPHYS) {
@@ -1023,13 +1030,7 @@ pub fn allocate(f: &mut Func, reserve_r12: bool, s: &mut Scratch) -> R<Vec<Optio
         if spilled.is_empty() {
             return Ok(reg);
         }
-        slot_of.resize(n, None);
-        for &v in spilled.iter() {
-            if slot_of[v].is_none() {
-                slot_of[v] = Some(f.slot(4, 4));
-            }
-        }
-        spill_rewrite(f, &s.spilled, &slot_of);
+        spill(f, &s.spilled, &s.ndef, &mut slot_of);
     }
     Err(err("lir: the allocation does not converge"))
 }
@@ -1115,22 +1116,85 @@ fn spill_choice(
     }
 }
 
-fn spill_rewrite(f: &mut Func, spilled: &[usize], slot_of: &[Option<u32>]) {
-    let mut is = vec![false; f.nv as usize];
-    for &v in spilled {
-        is[v] = true;
+/// How a spilled register defined once by a constant or a frame
+/// address is made again ([`remat_defs`]).
+#[derive(Clone, Copy)]
+enum Rm {
+    Imm(u32),
+    Lea(Base, i32),
+}
+
+impl Rm {
+    fn into(self, rd: V) -> I {
+        match self {
+            Rm::Imm(v) => I::Imm { rd, v },
+            Rm::Lea(base, off) => I::Lea { rd, base, off },
+        }
+    }
+}
+
+/// Rewrite `f` for the registers the scan spilled, giving slots to
+/// those that need one. Out of the allocation's loop (rare).
+#[cold]
+#[inline(never)]
+fn spill(f: &mut Func, spilled: &[usize], ndef: &[u8], slot_of: &mut Vec<Option<u32>>) {
+    slot_of.resize(f.nv as usize, None);
+    let remat = remat_defs(&f.code, spilled, ndef);
+    for (k, &v) in spilled.iter().enumerate() {
+        if slot_of[v].is_none() && remat[k].is_none() {
+            slot_of[v] = Some(f.slot(4, 4));
+        }
+    }
+    spill_rewrite(f, spilled, slot_of, &remat);
+}
+
+/// For each spilled register, how to make it again when that is no
+/// dearer than a reload: its only definition is a constant (one mov or
+/// movw) or a frame address. It is then made before each use, with no
+/// slot.
+fn remat_defs(code: &[I], spilled: &[usize], ndef: &[u8]) -> Vec<Option<Rm>> {
+    let mut idx = vec![u32::MAX; ndef.len()];
+    for (k, &v) in spilled.iter().enumerate() {
+        if ndef[v] == 1 {
+            idx[v] = k as u32;
+        }
+    }
+    let mut out: Vec<Option<Rm>> = vec![None; spilled.len()];
+    for ins in code {
+        let (rd, rm) = match *ins {
+            I::Imm { rd, v } if v <= 0xffff || enc::t2_imm(v).is_some() => (rd, Rm::Imm(v)),
+            I::Lea { rd, base: base @ (Base::Slot(_) | Base::In(_) | Base::Out), off } => (rd, Rm::Lea(base, off)),
+            _ => continue,
+        };
+        if let Some(&k) = idx.get(rd.0 as usize).filter(|&&k| k != u32::MAX) {
+            out[k as usize] = Some(rm);
+        }
+    }
+    out
+}
+
+fn spill_rewrite(f: &mut Func, spilled: &[usize], slot_of: &[Option<u32>], remat: &[Option<Rm>]) {
+    // per register: 0 not spilled, 1 in a slot, k + 2 remade from remat[k]
+    let mut is = vec![0u32; f.nv as usize];
+    for (k, &v) in spilled.iter().enumerate() {
+        is[v] = if remat[k].is_some() { k as u32 + 2 } else { 1 };
     }
     let code = core::mem::take(&mut f.code);
     let mut out = Vec::with_capacity(code.len() + 2 * spilled.len());
     for mut ins in code {
         // copies to and from a spilled register become the load or store
         if let I::Copy { rd, rs } = ins {
-            if is[rd.0 as usize] && !is[rs.0 as usize] {
+            let (d, s) = (is[rd.0 as usize], is[rs.0 as usize]);
+            if d == 1 && s == 0 {
                 out.push(I::St { m: Mem::W, rt: rs, base: Base::Slot(slot_of[rd.0 as usize].unwrap()), off: 0 });
                 continue;
             }
-            if is[rs.0 as usize] && !is[rd.0 as usize] {
+            if d == 0 && s == 1 {
                 out.push(I::Ld { m: Mem::W, rt: rd, base: Base::Slot(slot_of[rs.0 as usize].unwrap()), off: 0 });
+                continue;
+            }
+            if d == 0 && s >= 2 {
+                out.push(remat[s as usize - 2].unwrap().into(rd));
                 continue;
             }
         }
@@ -1141,8 +1205,15 @@ fn spill_rewrite(f: &mut Func, spilled: &[usize], slot_of: &[Option<u32>]) {
             f.tiny[t.0 as usize] = true;
             t
         };
+        let mut gone = false;
         ins.visit(&mut |v, def| {
-            if !is[v.0 as usize] {
+            let w = is[v.0 as usize];
+            if w == 0 {
+                return;
+            }
+            if def && w >= 2 {
+                // the definition of a remade register: no longer needed
+                gone = true;
                 return;
             }
             let old = *v;
@@ -1159,6 +1230,9 @@ fn spill_rewrite(f: &mut Func, spilled: &[usize], slot_of: &[Option<u32>]) {
                 map[k].2 = true;
             }
         });
+        if gone {
+            continue;
+        }
         for m in &mut map {
             m.1 = fresh(f);
         }
@@ -1171,7 +1245,12 @@ fn spill_rewrite(f: &mut Func, spilled: &[usize], slot_of: &[Option<u32>]) {
         }
         for m in &map {
             if m.2 {
-                out.push(I::Ld { m: Mem::W, rt: m.1, base: Base::Slot(slot_of[m.0 .0 as usize].unwrap()), off: 0 });
+                let w = is[m.0 .0 as usize];
+                out.push(if w >= 2 {
+                    remat[w as usize - 2].unwrap().into(m.1)
+                } else {
+                    I::Ld { m: Mem::W, rt: m.1, base: Base::Slot(slot_of[m.0 .0 as usize].unwrap()), off: 0 }
+                });
             }
         }
         out.push(ins);
@@ -1421,5 +1500,55 @@ fn lea(a: &mut Asm, fl: Flags, rd: Reg, rb: Reg, o: i32) -> R<()> {
         Ok(())
     } else {
         Err(err("lir: no encoding for an address offset"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// More constants and frame addresses live across a call than there
+    /// are callee-saved registers: the spilled ones are made again where
+    /// they are used, with no slot and no store; a computed value still
+    /// gets a slot.
+    #[test]
+    fn remat_constants() {
+        let mut f = Func::new(FileId(0));
+        let buf = f.slot(16, 4);
+        let mut vs = Vec::new();
+        for k in 0..12u32 {
+            let rd = f.v();
+            f.push(if k % 3 == 0 { I::Lea { rd, base: Base::Slot(buf), off: 4 * (k as i32 % 4) } } else { I::Imm { rd, v: 1000 + k } });
+            vs.push(rd);
+        }
+        // a value that can't be remade, used as much as any of them
+        let x = f.v();
+        f.push(I::Copy { rd: x, rs: V(0) });
+        f.push(I::Call { to: To::Ext("g"), uses: 0, noret: false });
+        let mut acc = x;
+        for &v in &vs {
+            let t = f.v();
+            f.push(I::Dp { op: Dp::Add, s: false, rd: t, rn: acc, b: B2::R(v) });
+            acc = t;
+        }
+        let t = f.v();
+        f.push(I::Dp { op: Dp::Add, s: false, rd: t, rn: acc, b: B2::R(x) });
+        f.push(I::Copy { rd: V(0), rs: t });
+        f.push(I::Ret { n: 1 });
+        let mut s = Scratch::default();
+        let reg = allocate(&mut f, false, &mut s).unwrap();
+        let stores = f.code.iter().filter(|i| matches!(i, I::St { .. })).count();
+        // the buffer, and at most the one slot for x
+        assert!(f.slots.len() <= 2, "{} slots", f.slots.len());
+        assert!(stores <= 1, "{stores} stores");
+        // the remade constants are still there, each before its one use
+        let imms = f.code.iter().filter(|i| matches!(i, I::Imm { .. } | I::Lea { .. })).count();
+        assert_eq!(imms, 12);
+        let call = f.code.iter().position(|i| matches!(i, I::Call { .. })).unwrap();
+        let remade = f.code[call..].iter().filter(|i| matches!(i, I::Imm { .. } | I::Lea { .. })).count();
+        assert!(remade >= 4, "{remade} remade");
+        for i in &f.code {
+            i.regs(&mut |v, _| assert!(reg[v.0 as usize].is_some()));
+        }
     }
 }
