@@ -13,7 +13,7 @@
 //! dataflow, then the ranges of each register; r0-r3 and r12 go to
 //! intervals that no call clobbers, r4-r11 to the rest. When the
 //! registers run out, the cheapest intervals (uses weighted by loop
-//! depth) are spilled: each use loads into a new short-lived register
+//! depth, per position held) are spilled: each use loads into a new short-lived register
 //! and each definition stores one, and the allocation runs again.
 //!
 //! [`emit`] lays out the frame (the callee-saved registers used, lr
@@ -213,6 +213,10 @@ impl I {
     }
 
     fn regs(&self, f: &mut dyn FnMut(V, bool)) {
+        // a copy to visit (no allocation but for a table's)
+        if let I::Table { rn, .. } = self {
+            return f(*rn, false);
+        }
         self.clone().visit(&mut |v, d| f(*v, d));
     }
 
@@ -553,10 +557,16 @@ pub fn allocate(f: &mut Func, reserve_r12: bool) -> R<Vec<Option<Reg>>> {
                 }
             }
         }
+        // what keeping each interval in a register is worth: its uses
+        // (by loop depth) per position it holds the register; spilling a
+        // short one frees nothing, so the long and sparse go first
         for v in NPHYS as usize..n {
-            if f.tiny[v] {
-                weight[v] = u64::MAX;
-            }
+            weight[v] = if f.tiny[v] || rs[v].0.is_empty() {
+                u64::MAX
+            } else {
+                let len: u64 = rs[v].0.iter().map(|r| (r.1 - r.0 + 1) as u64).sum();
+                weight[v].saturating_mul(256) / len.max(1)
+            };
         }
         let pool: Vec<Reg> = POOL.iter().copied().filter(|&r| !(reserve_r12 && r == Reg::R12)).collect();
         let mut reg: Vec<Option<Reg>> = vec![None; n];
@@ -776,6 +786,13 @@ pub fn emit(cx: &mut Cx, f: &Func, reg: &[Option<Reg>], reserve_r12: bool) -> R<
         off = (off + al - 1) & !(al - 1);
         slot_off[i] = off;
         off += (size + 3) & !3;
+    }
+    // 8-byte alignment with nothing else below the pushed registers:
+    // one more pushed register is cheaper than sub/add sp
+    if off == 0 && (saved != 0 || calls) && (saved.count_ones() + 1) % 2 == 1 {
+        if let Some(r) = [Reg::R4, Reg::R5, Reg::R6, Reg::R7].iter().find(|r| saved & r.bit() == 0) {
+            saved |= r.bit();
+        }
     }
     let frame = Frame::new(saved, off - f.out, f.out, calls);
     if !reserve_r12 && frame.size + 4 * frame.pushed.count_ones() > 4000 {
