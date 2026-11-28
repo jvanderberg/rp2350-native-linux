@@ -888,16 +888,15 @@ fn lower_programs() {
     if let Some(d) = &out {
         std::fs::create_dir_all(d).unwrap();
     }
-    // each program with the allocator (NAME), without (NAME-ra0) and
-    // through the LIR (NAME-lir)
-    for (ra, lir, suffix) in [(true, false, ""), (false, false, "-ra0"), (true, true, "-lir")] {
+    // each program through the LIR (NAME) and through v0 (NAME-ra0)
+    for (ra, suffix) in [(true, ""), (false, "-ra0")] {
         for mut p in programs() {
             let src = p.c.src.clone();
-            let opts = CgOpts { regalloc: ra, lir };
+            let opts = CgOpts { regalloc: ra };
             let (obj, st) =
                 compile(&mut p.c.tcx, &p.c.bodies, &[&src], &opts).unwrap_or_else(|e| panic!("{}{}: {}", p.name, suffix, e));
             assert!(st.text > 0);
-            if lir {
+            if ra {
                 eprintln!("{}: {} of {} functions through the LIR", p.name, st.lir_functions, st.functions);
             }
             if let Some(d) = &out {
@@ -917,12 +916,12 @@ fn lower_programs() {
 #[test]
 fn session_stream() {
     let out = std::env::var_os("RSC_LOWER_OUT").map(std::path::PathBuf::from);
-    for (lir, name) in [(true, "stream"), (false, "stream-scan")] {
+    for (ra, name) in [(true, "stream"), (false, "stream-ra0")] {
         let mut c = Crate::new("fn main() {}\n");
         let (unit, i32t) = (c.unit(), c.int(IntTy::I32));
         let fi32 = c.fmt_i32;
         let src = c.src.clone();
-        let mut s = Session::new(&CgOpts { regalloc: true, lir });
+        let mut s = Session::new(&CgOpts { regalloc: ra });
         let g = c.local_fn("g", &[i32t], i32t);
         let mut f = Fb::new(&c, g);
         let b = f.bb();
