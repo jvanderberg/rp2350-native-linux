@@ -2411,3 +2411,18 @@ fn adapter_items() {
         assert!(codes(src).is_empty(), "{}: {:?}", src, codes(src));
     }
 }
+
+/// G27 (B): a closure whose body ends in an `if` without `else` returns
+/// `()` (rustc's `else { () }`), known before the call.
+#[test]
+fn closure_if_without_else() {
+    for src in [
+        "fn main() { let c = |x: i32| { if x > 0 { } }; c(1); }",
+        "fn main() { let c = |x: i32| if x > 0 { }; c(1); }",
+        "fn main() { let mut acc = 0; let mut best = 0; let mut update = |x: i32| { acc += x; if x > best { best = x; } }; update(3); update(1); }",
+        "fn f() -> i32 { let r = if true { 1 } else { 2 }; r }\nfn main() { let _ = f(); }",
+    ] {
+        assert!(codes(src).is_empty(), "{}: {:?}", src, codes(src));
+    }
+    assert!(!codes("fn main() { let x: i32 = if true { 1 }; }").is_empty());
+}

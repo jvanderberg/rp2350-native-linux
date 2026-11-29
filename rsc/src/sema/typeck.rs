@@ -862,6 +862,11 @@ impl<'a> Ck<'a> {
                             let m = cat(&["`if` may be missing an `else` clause: expected `()`, found `", &self.tys(tt), "`"]);
                             self.err(sp, "E0317", m);
                         }
+                        // its `()` is the coercion target's (a closure's
+                        // return, G27: `|x| { if x > 0 {} }`)
+                        if let Some(t) = target {
+                            self.unify(t, p.unit);
+                        }
                         p.unit
                     }
                     Some(x) => {
