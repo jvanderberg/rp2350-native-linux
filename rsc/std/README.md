@@ -56,20 +56,18 @@ differences:
   comparisons than driftsort's. An ended flat_map inner iterator drops at
   once, as core's `next` does; core's `nth` and try_fold-based methods
   (`any`, `find`, ..) keep it until the next one replaces it.
+- `impl Iterator for &mut I` is over `I: Iterator`, not core's `I:
+  Iterator + ?Sized`: it passes on TrustedLen through `I::__rsc_spec()`,
+  which needs `I: Sized`, and rsc has no unsized iterators.
 - A panic inside std-lite (a sum's overflow, `map[&k]` without the key,
   `step_by(0)`) reports std-lite's location, where rustc's is in core.
 - Not yet, for rsc gaps (docs/rsc-m6-plan.md's G-numbers, marked at each
-  site): IntoIterator's `IntoIter` has no bound (G1), so FromIterator and
-  Extend take an Iterator; `Peekable<I, I::Item>` (G6); Chain's impl is
+  site): `Peekable<I, I::Item>` (G6); Chain's impl is
   over a third parameter (G5); no DoubleEndedIterator or
-  ExactSizeIterator for Copied and Cloned (G10); `&mut I`
-  isn't an Iterator, and `by_ref()` returns an `iter::ByRef` over it, not
-  `&mut Self` (G11); `Extend<&T> for Vec<T>` (G9); `Hash for [T; N]` (G3, no
-  const generics); Step isn't `Copy + PartialOrd` (G8, G12); `&mut H` isn't a
-  Hasher (G11); flat_map's closure returns an Iterator, not any
+  ExactSizeIterator for Copied and Cloned (G10); `Extend<&T> for Vec<T>` (G9); `Hash for [T; N]` (G3, no
+  const generics); flat_map's closure returns an Iterator, not any
   IntoIterator, and FlatMap's second parameter is the inner iterator's
-  type (G2, G18, G6); no DoubleEndedIterator for FilterMap (G19). std's own bodies make no
-  closures (G23): the sorts take an `IsLess` comparator.
+  type (G2, G18, G6); no DoubleEndedIterator for FilterMap (G19).
 
 ## The subset it uses
 
@@ -98,8 +96,8 @@ differences:
   Sized` provided methods, and `?` in fmt impls. `?Sized` bounds,
   `Add`/`Mul` bounds (`Add::add` by path), pointer `==`, and slice to
   thin-pointer casts (`s as *const [T] as *const T`).
-- Closures (M6, phase 2): FnMut/FnOnce bounds, called as `(self.f)(x)`;
-  no closure expressions (G23).
+- Closures (M6, phase 2): FnMut/FnOnce bounds, called as `(self.f)(x)`,
+  and closure expressions (the sorts' comparators).
 - Not used: trait objects, `impl Trait`, `macro_rules`,
   associated consts, `const` items (std.rmeta has none: G14), `mod
   NAME;`, `extern` blocks.

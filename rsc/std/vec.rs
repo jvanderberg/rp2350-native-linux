@@ -516,9 +516,9 @@ impl<T> Vec<T> {
 /// size_hint's lower bound plus one. (rustc's in-place collect, which
 /// keeps a `vec::IntoIter`'s buffer, isn't std-lite's.)
 impl<T> FromIterator<T> for Vec<T> {
-    fn from_iter<I: Iterator<Item = T>>(iter: I) -> Vec<T> {
-        let mut it = iter;
-        if I::__rsc_spec() & 1 != 0 {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Vec<T> {
+        let mut it = iter.into_iter();
+        if <I::IntoIter as Iterator>::__rsc_spec() & 1 != 0 {
             let n = match it.size_hint().1 {
                 Some(n) => n,
                 None => capacity_overflow(),
@@ -544,9 +544,9 @@ impl<T> FromIterator<T> for Vec<T> {
 }
 
 impl<T> Extend<T> for Vec<T> {
-    fn extend<I: Iterator<Item = T>>(&mut self, iter: I) {
-        if I::__rsc_spec() & 1 != 0 {
-            let mut it = iter;
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        if <I::IntoIter as Iterator>::__rsc_spec() & 1 != 0 {
+            let mut it = iter.into_iter();
             match it.size_hint().1 {
                 Some(n) => self.reserve(n),
                 None => capacity_overflow(),
@@ -555,7 +555,7 @@ impl<T> Extend<T> for Vec<T> {
                 self.push(x);
             }
         } else {
-            self.extend_desugared(iter);
+            self.extend_desugared(iter.into_iter());
         }
     }
 }

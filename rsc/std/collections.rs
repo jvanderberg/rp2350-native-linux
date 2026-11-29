@@ -411,11 +411,10 @@ impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for HashMap<K, V> {
 /// earlier one); room for size_hint's lower bound first (hashbrown's
 /// halves it when the map isn't empty).
 impl<K: Eq + Hash, V> Extend<(K, V)> for HashMap<K, V> {
-    fn extend<I: Iterator<Item = (K, V)>>(&mut self, iter: I) {
-        let mut it = iter;
+    fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, iter: I) {
+        let mut it = iter.into_iter();
         let (lower, _) = it.size_hint();
-        // (`self.len == 0`, not `self.is_empty()`: G11)
-        let reserve = if self.len == 0 { lower } else { (lower + 1) / 2 };
+        let reserve = if self.is_empty() { lower } else { (lower + 1) / 2 };
         self.reserve(reserve);
         while let Some((k, v)) = it.next() {
             self.insert(k, v);
@@ -424,7 +423,7 @@ impl<K: Eq + Hash, V> Extend<(K, V)> for HashMap<K, V> {
 }
 
 impl<K: Eq + Hash, V> FromIterator<(K, V)> for HashMap<K, V> {
-    fn from_iter<I: Iterator<Item = (K, V)>>(iter: I) -> HashMap<K, V> {
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> HashMap<K, V> {
         let mut m = HashMap::new();
         m.extend(iter);
         m
@@ -958,11 +957,10 @@ pub mod hash_set {
     }
 
     impl<T: Eq + Hash> Extend<T> for HashSet<T> {
-        fn extend<I: Iterator<Item = T>>(&mut self, iter: I) {
-            let mut it = iter;
+        fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+            let mut it = iter.into_iter();
             let (lower, _) = it.size_hint();
-            // (`HashSet::is_empty(self)`, not `self.is_empty()`: G11)
-            let reserve = if HashSet::is_empty(self) { lower } else { (lower + 1) / 2 };
+            let reserve = if self.is_empty() { lower } else { (lower + 1) / 2 };
             self.map.reserve(reserve);
             while let Some(x) = it.next() {
                 self.insert(x);
@@ -971,7 +969,7 @@ pub mod hash_set {
     }
 
     impl<T: Eq + Hash> FromIterator<T> for HashSet<T> {
-        fn from_iter<I: Iterator<Item = T>>(iter: I) -> HashSet<T> {
+        fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> HashSet<T> {
             let mut s = HashSet::new();
             s.extend(iter);
             s
