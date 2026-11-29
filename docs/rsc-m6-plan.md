@@ -208,6 +208,160 @@ It must cover:
 - `Box<dyn Fn*>` and `&dyn FnMut`, the closures note's section 7;
 - `.rmeta`, if std uses dyn.
 
+### 3.5 Input, files, args, Rc and the cells (frozen)
+
+Added 2026-11-29 at the user's request, so that programs can take input.
+`std::process::exit` is already built into sema (`Def::Exit`), and nothing
+changes there. Every shape below matches rustc's, so a program that uses
+them compiles under both compilers.
+
+**3.5.1 Runtime (C, runtime/io.c or a new runtime/sys.c).** These are new
+C functions in librsrt.a. They follow one convention: a result of zero or
+more means success, and `-errno` means failure. Each one retries on
+EINTR. The board's libc and the oracle's target
+(armv7-unknown-linux-musleabi) are both musl, so the strerror text matches.
+
+| C symbol and signature | Meaning |
+|---|---|
+| `int32_t rs_read(int32_t fd, uint8_t *p, size_t n)` | bytes read; 0 at EOF |
+| `int32_t rs_write_fd(int32_t fd, const uint8_t *p, size_t n)` | writes all n bytes; returns n |
+| `int32_t rs_open(const uint8_t *path, size_t len, uint32_t mode)` | fd. mode 0 is read (`File::open`); 1 is write, create and truncate (`File::create`); 2 is write, create and append. Files get permissions 0666 and O_CLOEXEC. path has no NUL and isn't NUL-terminated, at any length |
+| `int32_t rs_close(int32_t fd)` | 0 |
+| `int32_t rs_unlink(const uint8_t *path, size_t len)` | 0 |
+| `const uint8_t *rs_stdin_fill(size_t *len)` | BufRead::fill_buf for stdin: the buffered bytes, refilling the buffer (at least 1 KiB) when it's empty. `*len` is 0 at EOF. On an error it returns NULL with `*len` set to the errno |
+| `void rs_stdin_consume(size_t n)` | BufRead::consume |
+| `int32_t rs_stdout_write(const uint8_t *p, size_t n)` | writes into print!'s line buffer, so the two interleave in order. Returns n. Never panics |
+| `int32_t rs_stdout_try_flush(void)` | 0; never panics |
+| `int32_t rs_stderr_write(const uint8_t *p, size_t n)` | n |
+| `uint32_t rs_args_len(void)` | already exists |
+| `const uint8_t *rs_arg(uint32_t i, size_t *len)` | argv[i]. This **replaces** the current `uint64_t rs_arg(uint32_t)`, which nothing in the compiler calls. C updates runtime/tests to match |
+| `const uint8_t *rs_strerror(int32_t code, size_t *len)` | musl's strerror text |
+
+**3.5.2 Intrinsics (S, src/sema/stdsrc.rs and rt.rs).** These are added
+to the end of `INTRINSICS`, in this order, so existing indexes don't move.
+Each one becomes a new `RtFn` that calls the C symbol of the same name,
+with `usize` as `size_t`:
+
+```rust
+pub unsafe fn rs_read(fd: i32, p: *mut u8, n: usize) -> i32 { loop {} }
+pub unsafe fn rs_write_fd(fd: i32, p: *const u8, n: usize) -> i32 { loop {} }
+pub unsafe fn rs_open(path: *const u8, len: usize, mode: u32) -> i32 { loop {} }
+pub fn rs_close(fd: i32) -> i32 { loop {} }
+pub unsafe fn rs_unlink(path: *const u8, len: usize) -> i32 { loop {} }
+pub unsafe fn rs_stdin_fill(len: *mut usize) -> *const u8 { loop {} }
+pub fn rs_stdin_consume(n: usize) { loop {} }
+pub unsafe fn rs_stdout_write(p: *const u8, n: usize) -> i32 { loop {} }
+pub fn rs_stdout_try_flush() -> i32 { loop {} }
+pub unsafe fn rs_stderr_write(p: *const u8, n: usize) -> i32 { loop {} }
+pub fn rs_args_len() -> usize { loop {} }
+pub unsafe fn rs_arg(i: usize, len: *mut usize) -> *const u8 { loop {} }
+pub unsafe fn rs_strerror(code: i32, len: *mut usize) -> *const u8 { loop {} }
+```
+
+L adds host versions of the same functions to std/host/intrinsics.rs,
+built on libc, for std-tests.
+
+**3.5.3 `write!`/`writeln!` into an `io::Write` (S, a hook).** Today
+sema lowers `write!(w, ...)` only when w's type implements `fmt::Write`.
+The new rule:
+- If w's type implements `fmt::Write`, nothing changes.
+- Otherwise, if it implements `std::io::Write` (found by path, like
+  `vec::Vec`), sema lowers the call as follows, and its value has type
+  `io::Result<()>`:
+
+```rust
+{ let mut a = std::io::FmtAdapter::new(&mut *w);   // or `w` when it is already `&mut W`
+  let r: fmt::Result = /* today's write! lowering, into `a` as a fmt::Write sink */;
+  a.finish(r) }
+```
+
+L writes `FmtAdapter` in std/io.rs, exactly as follows:
+`pub struct FmtAdapter<'a, W: Write> { .. }`, `pub fn new(inner: &'a mut W)
+-> Self`, `pub fn finish(self, r: fmt::Result) -> Result<()>`, and `impl
+fmt::Write for FmtAdapter<'a, W>`. Its write_str calls write_all and keeps
+the first io::Error. finish returns that error. If the format failed with
+no io error, finish returns rustc's "formatter error". The two new lang
+ids (`io::Write` and `io::FmtAdapter`) go at the end of `LANG_IDS`, and
+S bumps rmeta `FORMAT` to the next number (a one-line edit to
+src/meta/rmeta.rs, as with FORMAT 7). Explicit `.write_fmt(...)` calls
+aren't supported: there's no `fmt::Arguments`.
+
+**3.5.4 The std API (L).** New flat files: std/io.rs, fs.rs, env.rs,
+cell.rs and rc.rs. L adds their STD_FILES lines, as in 3.2. None of these
+items go in the prelude, matching rustc.
+- **`io`:**
+  - `Error`, with `kind()`, `raw_os_error()`, Display, Debug and
+    `From<ErrorKind>`. Display and Debug print exactly what rustc prints,
+    for example `Os { code: 2, kind: NotFound, message: "No such file or
+    directory" }`.
+  - `ErrorKind`: NotFound, PermissionDenied, AlreadyExists, InvalidInput,
+    InvalidData, UnexpectedEof, Interrupted, IsADirectory, Other, plus
+    Uncategorized for unmapped errnos. Derive what rustc derives.
+  - `type Result<T> = result::Result<T, Error>`.
+  - `Read`: `read`, `read_to_end`, `read_to_string`.
+  - `BufRead`: `fill_buf`, `consume`, `read_until`, `read_line`,
+    `lines`.
+  - `Write`: `write`, `write_all`, `flush`.
+  - `stdin()`: `Stdin` (`read_line`, `lines`, `lock`) and `StdinLock`
+    (BufRead and Read).
+  - `stdout()` and `stderr()`: `Stdout`, `StdoutLock` and `Stderr`, all
+    implementing Write.
+  - `BufReader<R: Read>`, with `new` and BufRead plus Read.
+  - `BufWriter<W: Write>`, with `new` and Write. It flushes on drop.
+  - `read_to_string(r)`.
+  - `Lines<B>`: an `Iterator<Item = Result<String>>` that strips `\n` and
+    `\r\n`.
+  - read_line and read_to_string return InvalidData on input that isn't
+    UTF-8 and leave the String as it was, as rustc does.
+- **`fs`:**
+  - `File` (`open`, `create`, Read, Write, Drop closes it), plus
+    `read_to_string`, `read`, `write` and `remove_file`.
+  - Path arguments take `P: AsPath`. `AsPath` is a std trait implemented
+    for `&str`, `String` and `&String`. There's no `Path`/`PathBuf` in M6,
+    because rsc has no custom DSTs. A user's own `P: AsRef<Path>` bound
+    therefore fails with "not supported"; write it in KNOWN.md.
+  - fs::write's contents take `C: AsRef<[u8]>` if std has that impl, and
+    a similar std trait if it doesn't.
+  - A path containing NUL gives rustc's InvalidInput error without calling
+    the runtime.
+- **`env`:** `args() -> Args`, which is an
+  `Iterator<Item = String>` and an `ExactSizeIterator`. An argument that
+  isn't UTF-8 panics, as rustc does.
+- **`cell`:**
+  - `UnsafeCell`: `new`, `get`, `get_mut`, `into_inner`.
+  - `Cell`: `new`, `get` (T: Copy), `set`, `replace`, `take`,
+    `into_inner`, `get_mut`.
+  - `RefCell`: `new`, `borrow`, `borrow_mut`, `try_borrow`,
+    `try_borrow_mut`, `replace`, `take`, `into_inner`, `get_mut`.
+  - `Ref` and `RefMut`, with Deref (plus DerefMut for RefMut) and Drop.
+  - `BorrowError` and `BorrowMutError`.
+  - Debug, Clone, PartialEq and Default where rustc has them. The panic
+    messages are blessed from the oracle.
+- **`rc`:**
+  - `Rc<T>` for sized T only, until 3.4: `new`, Clone, Deref, Drop,
+    `strong_count`, `weak_count`, `ptr_eq`, `get_mut`, `try_unwrap`,
+    `make_mut` (T: Clone) and `downgrade`. Debug, Display, the comparison
+    traits, Hash and Default all delegate to T.
+  - `Weak<T>`: `new`, `upgrade`, Clone, Drop.
+  - The layout is `{strong, weak, value}`, as in rustc's RcBox.
+
+**3.5.5 UnsafeCell needs no hook unless C or B finds one.** C confirms
+that no codegen optimization assumes that memory behind a `&T` stays the
+same across a call or a raw-pointer write. B confirms that borrowck
+doesn't either. Either one reports any such assumption to the coordinator
+instead of changing it.
+
+**3.5.6 Tests (the coordinator's harness).** Three run-pass changes:
+- A test may have `NAME.stdin`, which is fed to both the oracle and rsc.
+- A `//@ run-args: a b c` line passes arguments.
+- Each program runs in its own fresh, empty working directory, with argv[0]
+  set to NAME for both compilers. File tests create their own files.
+
+Test name prefixes:
+- `std_io_`, `std_fs_`, `std_env_`, `std_cell_`, `std_rc_` (L);
+- `cg_io_` (C, for the runtime);
+- S's tests for the write! hook use `io_`.
+
 ## 4. Budgets (board text)
 
 M5 left 537 KiB of the 768 KiB budget used.
@@ -220,6 +374,8 @@ M5 left 537 KiB of the 768 KiB budget used.
 | B: closures | about 3–4 KB | 5 KB |
 | C: closure layout, shims, the rmeta closure table | about 2 KB | 3 KB |
 | C: vtables, virtual calls, Box<dyn> drop | about 3 KB | set with 3.4 |
+| S: 3.5 intrinsics and the write!-into-io::Write hook | about 1.5 KB | 2 KB |
+| C: 3.5 runtime | 0 B (librsrt.a is on the SD card) | — |
 | L | 0 B (std is std.rmeta and libstd.a, on the SD card) | — |
 
 L reports std.rmeta and libstd.a growth instead. Per-fn libstd.a members
@@ -245,6 +401,10 @@ keep that cost to programs that use the code.
   - L: the phase-2 adapters, plus sort_by and retain.
   - A fuzzer worker extends gen.py to closures and iterators.
   - S drafts 3.4.
+  - 3.5 (I/O, args, Rc, the cells). L does cell and rc first, since they
+    need no hooks, then the closure adapters, then io, fs and env once S's
+    3.5.2 and C's 3.5.1 merge. S does 3.5.2 right after G1 and G2, and
+    3.5.3 after `for`. C does 3.5.1 after perf fix 2.
 - **Phase 3:** `dyn Trait` (S, C, then B for its few borrowck items).
 
 The coordinator merges and gates in batches, then runs board smoke tests.

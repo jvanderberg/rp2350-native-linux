@@ -81,7 +81,7 @@ if [[ $mode == run-pass || $mode == all ]]; then
 	# again under the same name (every other run)
 	rm -rf "$OUT"/run-* "$OUT"/res.* "$OUT/oracle" "$OUT/cand"
 	run=run-$(date +%s)-$$
-	mkdir -p "$OUT/$run/oracle" "$OUT/$run/cand"
+	mkdir -p "$OUT/$run/oracle" "$OUT/$run/cand" "$OUT/$run/in"
 	# std as the board has it (docs/rsc-m5-rmeta.md): DIR/std.rmeta for
 	# the compiles (RSC_LIB), DIR/libstd.a for the links; built with the
 	# run's flags, so -Z regalloc=off lowers std's code with v0 too
@@ -92,6 +92,10 @@ if [[ $mode == run-pass || $mode == all ]]; then
 		n=$1; src=$D/$n.rs
 		ed=$(sed -n "s,^//@ edition: *\([0-9]*\).*,--edition \1,p" "$src")
 		of=$ORACLE_FLAGS; [[ -n $ed ]] && of=${of/--edition 2021/$ed}
+		# inputs (docs/rsc-m6-plan.md 3.5.6): NAME.stdin and "//@ run-args:"
+		[[ -f $D/$n.stdin ]] && cp "$D/$n.stdin" "$OUT/in/$n.stdin"
+		ra=$(sed -n "s,^//@ run-args: *,,p" "$src")
+		[[ -n $ra ]] && printf "%s\n" "$ra" > "$OUT/in/$n.args"
 		rustc +$TC $of $LINK_FLAGS -o "$OUT/oracle/$n" "$src" 2> "$OUT/oracle/$n.cerr" || true
 		"$RSC_HOST" $RSC_FLAGS $ed --emit=obj -o "$OUT/cand/$n.o" "$src" > /dev/null 2> "$OUT/cand/$n.cerr" || rm -f "$OUT/cand/$n.o"
 	' _
