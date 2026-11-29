@@ -134,7 +134,7 @@ M6 (3.4.6).
   The receiver is autoref'd to `&dyn` or `&mut dyn` as usual. `Box<dyn>`
   derefs first: `b.m()` is `(*b).m()` through Box's Deref, which the
   builder already does for Box.
-- IR: `Callee::Virtual(k)`, `args[0]` the `&dyn`/`&mut dyn` fat
+- IR: `Callee::Virtual(k, decl)`, `args[0]` the `&dyn`/`&mut dyn` fat
   receiver, `args[1..]` the rest. That's C's shape: codegen takes the ABI
   from the operands and the destination.
   - In a body where Self is a concrete `Dyn`, the builder emits it
@@ -173,13 +173,18 @@ helper isn't needed. Rc<dyn> is not in M6 (plan 3.5's Rc is for sized T).
 - A virtual call is a call through a `&dyn`/`&mut dyn` argument: no new
   borrowck rule.
 
-Question for B: is one region per dyn enough for what B checks in M6?
+- B's answer, frozen: one region per dyn is enough. **A dyn's arguments
+  give no region slots** (`nregions(Dyn)` is exactly 1, the object
+  lifetime). `Callee::Virtual(k, decl)` carries the method's declaration
+  (its `FnId` in the trait), so borrowck relates the call's result through
+  the declared signature. **The object-lifetime defaults above are applied
+  in `let` ascriptions too** (`let b: Box<dyn Tr> = ..` is `+ 'static`).
 
 ## 3.4.9 `Box<dyn Fn*>` and `&dyn FnMut`
 
 - They fall out of 3.4.4–3.4.6. The closures note's section 7 shapes:
   `f(a, b)` on a `Box<dyn Fn(A, B) -> R>` or a `&dyn FnMut(..)` is
-  `Callee::Virtual(k)` with `[fat &dyn / &mut dyn, a, b]`, untupled, and k
+  `Callee::Virtual(k, decl)` with `[fat &dyn / &mut dyn, a, b]`, untupled, and k
   is `call` or `call_mut`'s slot.
 - A closure type's vtable has its body in the Fn and FnMut slots, since
   the body takes `&Env` (C's 2.6). FnOnce's slot is None.
