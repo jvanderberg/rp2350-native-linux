@@ -1,12 +1,9 @@
-// WORKAROUND COPY of tests/ports/aoc_maze.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P1 = G35, P2 = G36, P5 = G37, P6 = G43, P7 = G38.
-// Remove it when tests/ports/aoc_maze.rs passes as written.
+//@ milestone: M6
+// real_aoc_maze: a copy of rsc/tests/ports/aoc_maze.rs (worker P's ports; keep the two in step).
 // aoc_maze: an Advent-of-Code-style grid puzzle. Read a maze from stdin
 // ('#' wall, '.' open, 'S' start, 'E' end, digits are keys), find the
 // shortest path with BFS, then the shortest tour that collects every key.
-use std::collections::{HashMap, HashSet};
-struct VecDeque<T> { v: Vec<T>, h: usize }
-impl<T: Copy> VecDeque<T> { fn new() -> Self { VecDeque { v: Vec::new(), h: 0 } } fn from(v: Vec<T>) -> Self { VecDeque { v, h: 0 } } fn push_back(&mut self, x: T) { self.v.push(x); } fn pop_front(&mut self) -> Option<T> { if self.h < self.v.len() { self.h += 1; Some(self.v[self.h - 1]) } else { None } } }
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -16,7 +13,7 @@ struct Pos {
 }
 
 impl Pos {
-    fn neighbors(self, rows: usize, cols: usize) -> Vec<Pos> {
+    fn neighbors(self, rows: usize, cols: usize) -> impl Iterator<Item = Pos> {
         let dirs: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
         dirs.into_iter().filter_map(move |(dr, dc)| {
             let r = self.r as isize + dr;
@@ -26,7 +23,7 @@ impl Pos {
             } else {
                 None
             }
-        }).collect()
+        })
     }
 }
 
@@ -150,7 +147,7 @@ fn main() {
     let mut points: Vec<(u8, Pos)> = Vec::new();
     for (r, row) in grid.cells.iter().enumerate() {
         for (c, &b) in row.iter().enumerate() {
-            if (b >= b'0' && b <= b'9') || b == b'S' || b == b'E' {
+            if b.is_ascii_digit() || b == b'S' || b == b'E' {
                 points.push((b, Pos { r, c }));
             }
         }
@@ -169,7 +166,7 @@ fn main() {
     }
     let keys: Vec<usize> = points
         .iter()
-        .filter(|(b, _)| *b >= b'0' && *b <= b'9')
+        .filter(|(b, _)| b.is_ascii_digit())
         .map(|(b, _)| index[b])
         .collect();
     let (s, e) = (index[&b'S'], index[&b'E']);
@@ -178,7 +175,7 @@ fn main() {
         .map(|order| {
             let mut total = 0;
             let mut at = s;
-            for &k in order.iter().chain([e].iter()) {
+            for &k in order.iter().chain(std::iter::once(&e)) {
                 total += table[at][k];
                 at = k;
             }
@@ -187,5 +184,5 @@ fn main() {
         .min()
         .unwrap();
     let names: Vec<String> = best.1.iter().map(|&i| (points[i].0 as char).to_string()).collect();
-    println!("part 2: {} steps via {}", best.0, names.iter().fold(String::new(), |acc, s| if acc.is_empty() { s.clone() } else { acc + " -> " + s }));
+    println!("part 2: {} steps via {}", best.0, names.join(" -> "));
 }

@@ -1,7 +1,5 @@
 //@ milestone: M6
-// WORKAROUND COPY of tests/ports/stack_vm.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P4 = G41.
-// Remove it when tests/ports/stack_vm.rs passes as written.
+// real_stack_vm: a copy of rsc/tests/ports/stack_vm.rs (worker P's ports; keep the two in step).
 // stack_vm: an assembler and interpreter for a tiny stack machine. The
 // program text (on stdin) has labels, comments and a handful of ops; errors
 // carry line numbers and are reported through Result and `?`.
@@ -224,7 +222,7 @@ impl<'a> Vm<'a> {
                 }
                 Op::Emit => {
                     let v = self.pop(pc)?;
-                    self.out.push((v as u8) as char);
+                    self.out.push(char::from_u32(v as u32).unwrap_or('?'));
                 }
                 Op::Halt => break,
             }

@@ -1,7 +1,5 @@
 //@ milestone: M6
-// WORKAROUND COPY of tests/ports/rain.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P4 = G41, P7 = G38, K1 = G34.
-// Remove it when tests/ports/rain.rs passes as written.
+// real_rain: a copy of rsc/tests/ports/rain.rs (worker P's ports; keep the two in step).
 // rain: a port of extras/games/rain.c, the falling-glyph "digital rain".
 // The simulation is rain.c's (fixed-point drops, two per column, fading
 // trails, shimmer); output goes through a small Terminal trait. Here the
@@ -112,8 +110,7 @@ fn build_glyphs(ascii: bool) -> Vec<String> {
     if !ascii {
         // Half-width katakana, U+FF66..U+FF9D.
         for cp in 0xFF66u32..0xFF9E {
-            let b = [((cp >> 12) | 0xE0) as u8, (((cp >> 6) & 0x3F) | 0x80) as u8, ((cp & 0x3F) | 0x80) as u8];
-            glyphs.push(String::from_utf8(b.to_vec()).unwrap());
+            glyphs.push(char::from_u32(cp).unwrap().to_string());
         }
     }
     glyphs.extend(extra.chars().map(|c| c.to_string()));
@@ -297,11 +294,10 @@ fn main() {
     let active = rain.drops.iter().filter(|d| d.active).count();
     println!("{} frames: {} lit cells, {} active drops, {} stream bytes", frames, lit, active, term.stream.len());
     let sizes: Vec<String> = term.frames.iter().map(|n| n.to_string()).collect();
-    println!("bytes per frame: {}", join(&sizes, " "));
+    println!("bytes per frame: {}", sizes.join(" "));
     let hash = term.stream.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
     println!("stream fnv1a {:08x}", hash);
     for line in &term.screen {
         println!("|{}|", line.iter().collect::<String>());
     }
 }
-fn join(v: &[String], sep: &str) -> String { let mut o = String::new(); for (i, s) in v.iter().enumerate() { if i > 0 { o.push_str(sep); } o.push_str(s); } o }

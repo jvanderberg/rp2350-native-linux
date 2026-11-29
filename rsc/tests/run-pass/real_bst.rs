@@ -1,7 +1,5 @@
 //@ milestone: M6
-// WORKAROUND COPY of tests/ports/bst.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P1 = G35, P3 = G39, P26 = G59.
-// Remove it when tests/ports/bst.rs passes as written.
+// real_bst: a copy of rsc/tests/ports/bst.rs (worker P's ports; keep the two in step).
 // bst: a binary search tree map with Option<Box<Node>>, generic over
 // K: Ord and V: insert/get/remove (with the in-order successor), height,
 // an in-order iterator with an explicit stack, range queries, map-style
@@ -128,12 +126,12 @@ impl<K: Ord, V> TreeMap<K, V> {
 
     pub fn iter(&self) -> Iter<'_, K, V> {
         let mut it = Iter { stack: Vec::new() };
-        it.push_left(self.root.as_ref().map(|b| &**b));
+        it.push_left(self.root.as_deref());
         it
     }
 
-    pub fn range<'a>(&'a self, lo: &'a K, hi: &'a K) -> Vec<(&'a K, &'a V)> {
-        self.iter().skip_while(move |(k, _)| *k < lo).take_while(move |(k, _)| *k < hi).collect()
+    pub fn range<'a>(&'a self, lo: &'a K, hi: &'a K) -> impl Iterator<Item = (&'a K, &'a V)> + 'a {
+        self.iter().skip_while(move |(k, _)| *k < lo).take_while(move |(k, _)| *k < hi)
     }
 
     pub fn min(&self) -> Option<&K> {
@@ -149,7 +147,7 @@ impl<'a, K, V> Iter<'a, K, V> {
     fn push_left(&mut self, mut node: Option<&'a Node<K, V>>) {
         while let Some(n) = node {
             self.stack.push(n);
-            node = n.left.as_ref().map(|b| &**b);
+            node = n.left.as_deref();
         }
     }
 }
@@ -158,7 +156,7 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
     type Item = (&'a K, &'a V);
     fn next(&mut self) -> Option<Self::Item> {
         let n = self.stack.pop()?;
-        self.push_left(n.right.as_ref().map(|b| &**b));
+        self.push_left(n.right.as_deref());
         Some((&n.key, &n.val))
     }
 }
@@ -206,7 +204,7 @@ fn main() {
     if let Some(v) = t.get_mut(&20) {
         *v += 1;
     }
-    let r: Vec<_> = t.range(&33, &66).into_iter().map(|(k, v)| format!("{}:{}", k, v)).collect();
+    let r: Vec<_> = t.range(&33, &66).map(|(k, v)| format!("{}:{}", k, v)).collect();
     println!("range [33, 66): {:?}", r);
     for k in [30, 50, 20, 99, 70] {
         println!("remove {} -> {:?}, now {} (len {}, height {})", k, t.remove(&k), t, t.len(), t.height());
