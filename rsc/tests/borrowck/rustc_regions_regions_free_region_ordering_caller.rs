@@ -1,0 +1,24 @@
+//@ milestone: M5
+//@ expect: reject
+// From rustc's tests/ui/regions/regions-free-region-ordering-caller.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
+// with its //@ directives and //~ annotations removed.
+// Test various ways to construct a pointer with a longer lifetime
+// than the thing it points at and ensure that they result in
+// errors. See also regions-free-region-ordering-callee.rs
+
+struct Paramd<'a> { x: &'a usize }
+
+fn call2<'a, 'b>(a: &'a usize, b: &'b usize) {
+    let z: Option<&'b &'a usize> = None;
+}
+
+fn call3<'a, 'b>(a: &'a usize, b: &'b usize) {
+    let y: Paramd<'a> = Paramd { x: a };
+    let z: Option<&'b Paramd<'a>> = None;
+}
+
+fn call4<'a, 'b>(a: &'a usize, b: &'b usize) {
+    let z: Option<&'a &'b usize> = None;
+}
+
+fn main() {}

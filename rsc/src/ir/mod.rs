@@ -178,6 +178,9 @@ pub enum BinOp {
     Le,
     Gt,
     Ge,
+    /// A raw pointer plus a count of elements (`*mut T`, `usize`) ->
+    /// `*mut T` (or `*const`): `ptr_add`, std-lite only.
+    Offset,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,6 +211,17 @@ pub enum AggKind {
     Array(TyId),
     /// Variant `n` of an ADT (0 for a struct), with its generic arguments.
     Adt(AdtId, u32, Vec<TyId>),
+    /// A fat pointer of the given type (`&[T]`, `&mut [T]`, `*const [T]`,
+    /// `*mut [T]`; or `str`'s) from `[data, len]`: a thin raw pointer and
+    /// a usize. `slice_from_raw_parts`, std-lite only.
+    FatPtr(TyId),
+}
+
+/// An operation on a type alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NullOp {
+    SizeOf,
+    AlignOf,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -230,6 +244,9 @@ pub enum Rvalue {
     /// with `start <= end <= len` already checked: a fat pointer. Borrowck
     /// treats it as a borrow of the whole place.
     Subslice(BorrowKind, Place, Operand, Operand),
+    /// `size_of::<T>()` / `align_of::<T>()`, a usize. In a generic body `T`
+    /// may mention Params; instantiation makes it concrete.
+    NullaryOp(NullOp, TyId),
 }
 
 #[derive(Clone, Debug, PartialEq)]

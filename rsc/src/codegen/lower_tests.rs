@@ -1001,8 +1001,138 @@ fn drops() -> Prog {
     prog("drops", c, "7\n9\n11\nz\n3\n5\n13\nend\n", 0, None)
 }
 
+/// M5 step 4's IR: `size_of`/`align_of`, `ptr.add(n)` (element sizes 4,
+/// 12, 8 and 0; constant, variable and wrapping counts) and fat pointers
+/// built from [data, len], in a register and in memory.
+fn step4() -> Prog {
+    let mut c = Crate::new("fn main() {}\n");
+    let (unit, u8t, i32t, u32t, u64t, us, bt) =
+        (c.unit(), c.int(IntTy::U8), c.int(IntTy::I32), c.int(IntTy::U32), c.int(IntTy::U64), c.int(IntTy::Usize), c.bool());
+    let (fi32, fu32, fu64, fbool, fstr) = (c.fmt_i32, c.fmt_u32, c.fmt_u64, c.fmt_bool, c.fmt_str);
+    let t3 = c.tuple(&[i32t, i32t, i32t]);
+    let pair = c.tuple(&[u8t, u32t]);
+    let raw = |c: &mut Crate, t: TyId| c.tcx.intern(TyKind::RawPtr(Mutbl::Not, t));
+    let refd = |c: &mut Crate, t: TyId| c.tcx.intern(TyKind::Ref(Mutbl::Not, t));
+    let (pi32, pt3, pu64, punit) = (raw(&mut c, i32t), raw(&mut c, t3), raw(&mut c, u64t), raw(&mut c, unit));
+    let (ri32, rt3, ru64) = (refd(&mut c, i32t), refd(&mut c, t3), refd(&mut c, u64t));
+    let sl = c.tcx.intern(TyKind::Slice(i32t));
+    let rsl = refd(&mut c, sl);
+    let rstr = c.str_ref();
+    let held = c.tuple(&[rsl, u32t]);
+    let a5 = c.tcx.intern(TyKind::Array(i32t, 5));
+    let a3t = c.tcx.intern(TyKind::Array(t3, 3));
+    let a3w = c.tcx.intern(TyKind::Array(u64t, 3));
+    let main = c.local_fn("main", &[], unit);
+    let mut f = Fb::new(&c, main);
+    let mut b = f.bb();
+    let deref = |l: Local| Place { local: l, proj: alloc::vec![Proj::Deref] };
+    let at = |l: Local, i: Local| Place { local: l, proj: alloc::vec![Proj::Index(i)] };
+
+    // size_of / align_of
+    for (op, t) in [
+        (NullOp::SizeOf, pair),
+        (NullOp::AlignOf, pair),
+        (NullOp::SizeOf, t3),
+        (NullOp::SizeOf, u64t),
+        (NullOp::AlignOf, u8t),
+        (NullOp::SizeOf, unit),
+        (NullOp::SizeOf, a3t),
+    ] {
+        let n = f.tmp(us);
+        f.set(b, pl(n), Rvalue::NullaryOp(op, t));
+        b = f.print_with(&mut c, b, fu32, cp(n));
+    }
+
+    let zero = f.tmp(us);
+    let two = f.tmp(us);
+    f.set(b, pl(zero), Rvalue::Use(ci(us, 0)));
+    f.set(b, pl(two), Rvalue::Use(ci(us, 2)));
+
+    // i32 elements: p.add(3), p.add(n), q.add(usize::MAX) (one back)
+    let a = f.tmp(a5);
+    f.set(b, pl(a), Rvalue::Aggregate(AggKind::Array(i32t), (1..=5).map(|v| ci(i32t, 10 * v)).collect()));
+    let r = f.tmp(ri32);
+    let p = f.tmp(pi32);
+    f.set(b, pl(r), Rvalue::Ref(BorrowKind::Shared, at(a, zero)));
+    f.set(b, pl(p), Rvalue::Cast(CastKind::PtrToPtr, cp(r), pi32));
+    let q = f.tmp(pi32);
+    f.set(b, pl(q), Rvalue::BinOp(BinOp::Offset, cp(p), ci(us, 3)));
+    b = f.print_with(&mut c, b, fi32, Operand::Copy(deref(q)));
+    f.set(b, pl(q), Rvalue::BinOp(BinOp::Offset, cp(p), cp(two)));
+    b = f.print_with(&mut c, b, fi32, Operand::Copy(deref(q)));
+    f.set(b, pl(q), Rvalue::BinOp(BinOp::Offset, cp(q), ci(us, u32::MAX as u64)));
+    b = f.print_with(&mut c, b, fi32, Operand::Copy(deref(q)));
+
+    // 12-byte elements
+    let t = f.tmp(a3t);
+    let elems = (0..3).map(|k| {
+        let e = f.tmp(t3);
+        f.set(b, pl(e), Rvalue::Aggregate(AggKind::Tuple, (1..=3).map(|v| ci(i32t, 3 * k + v)).collect()));
+        cp(e)
+    });
+    let elems: Vec<Operand> = elems.collect();
+    f.set(b, pl(t), Rvalue::Aggregate(AggKind::Array(t3), elems));
+    let rt = f.tmp(rt3);
+    let pt = f.tmp(pt3);
+    f.set(b, pl(rt), Rvalue::Ref(BorrowKind::Shared, at(t, zero)));
+    f.set(b, pl(pt), Rvalue::Cast(CastKind::PtrToPtr, cp(rt), pt3));
+    let qt = f.tmp(pt3);
+    f.set(b, pl(qt), Rvalue::BinOp(BinOp::Offset, cp(pt), cp(two)));
+    b = f.print_with(&mut c, b, fi32, Operand::Copy(Place { local: qt, proj: alloc::vec![Proj::Deref, Proj::Field(1)] }));
+    f.set(b, pl(qt), Rvalue::BinOp(BinOp::Offset, cp(pt), ci(us, 1)));
+    b = f.print_with(&mut c, b, fi32, Operand::Copy(Place { local: qt, proj: alloc::vec![Proj::Deref, Proj::Field(2)] }));
+
+    // 8-byte elements
+    let w = f.tmp(a3w);
+    f.set(b, pl(w), Rvalue::Aggregate(AggKind::Array(u64t), alloc::vec![ci(u64t, 1 << 40), ci(u64t, 5), ci(u64t, 7 << 33)]));
+    let rw = f.tmp(ru64);
+    let pw = f.tmp(pu64);
+    f.set(b, pl(rw), Rvalue::Ref(BorrowKind::Shared, at(w, zero)));
+    f.set(b, pl(pw), Rvalue::Cast(CastKind::PtrToPtr, cp(rw), pu64));
+    let qw = f.tmp(pu64);
+    f.set(b, pl(qw), Rvalue::BinOp(BinOp::Offset, cp(pw), cp(two)));
+    b = f.print_with(&mut c, b, fu64, Operand::Copy(deref(qw)));
+
+    // zero-sized elements: the same pointer
+    let pu = f.tmp(punit);
+    let qu = f.tmp(punit);
+    let same = f.tmp(bt);
+    f.set(b, pl(pu), Rvalue::Cast(CastKind::PtrToPtr, cp(p), punit));
+    f.set(b, pl(qu), Rvalue::BinOp(BinOp::Offset, cp(pu), cp(two)));
+    f.set(b, pl(same), Rvalue::BinOp(BinOp::Eq, cp(pu), cp(qu)));
+    b = f.print_with(&mut c, b, fbool, cp(same));
+
+    // &[i32] from (p, 4): its length and element 3
+    let s = f.tmp(rsl);
+    let n = f.tmp(us);
+    let three = f.tmp(us);
+    f.set(b, pl(s), Rvalue::Aggregate(AggKind::FatPtr(rsl), alloc::vec![cp(p), ci(us, 4)]));
+    f.set(b, pl(n), Rvalue::Len(deref(s)));
+    b = f.print_with(&mut c, b, fu32, cp(n));
+    f.set(b, pl(three), Rvalue::Use(ci(us, 3)));
+    b = f.print_with(&mut c, b, fi32, Operand::Copy(Place { local: s, proj: alloc::vec![Proj::Deref, Proj::Index(three)] }));
+    // one held in memory (a tuple's field), from a variable length
+    let h = f.tmp(held);
+    f.set(b, field(h, 1), Rvalue::Use(ci(u32t, 99)));
+    f.set(b, field(h, 0), Rvalue::Aggregate(AggKind::FatPtr(rsl), alloc::vec![cp(q), cp(two)]));
+    f.set(b, pl(n), Rvalue::Len(Place { local: h, proj: alloc::vec![Proj::Field(0), Proj::Deref] }));
+    b = f.print_with(&mut c, b, fu32, cp(n));
+    b = f.print_with(&mut c, b, fi32, Operand::Copy(Place { local: h, proj: alloc::vec![Proj::Field(0), Proj::Deref, Proj::Index(zero)] }));
+    b = f.print_with(&mut c, b, fu32, Operand::Copy(field(h, 1)));
+    // &str from a data address and a length
+    let st = f.tmp(rstr);
+    let hello = c.tcx.add_data(DataDef::Bytes(b"hello".to_vec()));
+    let dp = c.data_addr(hello);
+    f.set(b, pl(st), Rvalue::Aggregate(AggKind::FatPtr(rstr), alloc::vec![dp, ci(us, 3)]));
+    b = f.print_with(&mut c, b, fstr, cp(st));
+    f.ret(b);
+    f.finish(&mut c);
+    c.entry(main);
+    prog("step4", c, "8\n4\n12\n8\n1\n0\n36\n40\n30\n20\n8\n6\n60129542144\ntrue\n4\n40\n2\n20\n99\nhel\n", 0, None)
+}
+
 pub(crate) fn programs() -> Vec<Prog> {
-    alloc::vec![hello(), ints(), overflow(), bounds(), loops(), calls(), more(), spill(), constidx(), drops()]
+    alloc::vec![hello(), ints(), overflow(), bounds(), loops(), calls(), more(), spill(), constidx(), drops(), step4()]
 }
 
 #[test]
@@ -1035,6 +1165,15 @@ fn lower_programs() {
 
 /// `Assign(_, Ref(Fake, _))` emits nothing and takes no address: a body
 /// with one compiles to the same code as without, in both lowerings.
+/// The step-4 program goes through the LIR whole (no fallback to v0).
+#[test]
+fn step4_through_lir() {
+    let mut p = step4();
+    let src = p.c.src.clone();
+    let (_, st) = compile(&mut p.c.tcx, &p.c.bodies, &[&src], &CgOpts { regalloc: true }).unwrap();
+    assert_eq!(st.lir_functions, st.functions);
+}
+
 #[test]
 fn fake_borrow_no_code() {
     let text = |fake: bool, ra: bool| {
@@ -1141,6 +1280,54 @@ fn foreign_fn_rust_abi() {
     }
 }
 
+/// A fn's symbol goes into the object only when a body refers to it or
+/// defines it: unreferenced Local (with no body), Foreign and Extern fns
+/// leave no symbol and no error; referenced Foreign and Extern ones are
+/// undefined globals; a referenced Local fn with no body is still an
+/// error. Both lowerings.
+#[test]
+fn symbols_only_when_used() {
+    use super::testutil::Elf;
+    for ra in [true, false] {
+        for call_local in [false, true] {
+            let mut c = Crate::new("fn main() {}\n");
+            let (unit, i32t) = (c.unit(), c.int(IntTy::I32));
+            let unused_local = c.local_fn("rs.std.unused", &[i32t], i32t);
+            let unused_foreign = c.local_fn("rs.lib.unused", &[i32t], i32t);
+            c.tcx.fns[unused_foreign.0 as usize].kind = FnKind::Foreign;
+            let _unused_extern = c.ext_fn("ext_unused", &[i32t], i32t, false);
+            let used_foreign = c.local_fn("rs.lib.used", &[i32t], i32t);
+            c.tcx.fns[used_foreign.0 as usize].kind = FnKind::Foreign;
+            let used_extern = c.ext_fn("ext_used", &[i32t], i32t, false);
+            let main = c.local_fn("main", &[], unit);
+            let mut f = Fb::new(&c, main);
+            let b = f.bb();
+            let r = f.tmp(i32t);
+            let b = f.call(b, Callee::Fn(used_foreign), alloc::vec![ci(i32t, 1)], pl(r));
+            let b = f.call(b, Callee::Fn(used_extern), alloc::vec![cp(r)], pl(r));
+            let b = if call_local { f.call(b, Callee::Fn(unused_local), alloc::vec![cp(r)], pl(r)) } else { b };
+            f.ret(b);
+            f.finish(&mut c);
+            c.entry(main);
+            let src = c.src.clone();
+            let res = compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: ra });
+            if call_local {
+                let e = res.err().expect("a referenced fn without a body compiled");
+                assert!(e.contains("no body for rs.std.unused"), "regalloc {ra}: {e}");
+                continue;
+            }
+            let obj = res.unwrap_or_else(|e| panic!("regalloc {ra}: {e}")).0;
+            let e = Elf::parse(&obj);
+            for n in ["rs.std.unused", "rs.lib.unused", "ext_unused"] {
+                assert!(e.sym_info(n).is_none(), "regalloc {ra}: a symbol for unreferenced {n}");
+            }
+            for n in ["rs.lib.used", "ext_used"] {
+                assert_eq!(e.sym_info(n).map(|(sh, i)| (sh, i >> 4)), Some((0, 1)), "regalloc {ra}: {n} is not an undefined global");
+            }
+        }
+    }
+}
+
 /// The streaming API: bodies one at a time while the Tcx grows (a
 /// callee's body before its caller exists; strings, the entry point and
 /// its body added later), and the object linked and run like the rest.
@@ -1185,10 +1372,29 @@ fn session_stream() {
             std::fs::write(d.join(format!("{}.loc", name)), "").unwrap();
         }
     }
-    // a local function without a body
-    let mut c = Crate::new("fn main() {}\n");
-    let unit = c.unit();
-    c.local_fn("nobody", &[], unit);
-    let e = Session::new(&CgOpts::default()).finish(&mut c.tcx).err().unwrap();
-    assert!(e.contains("no body for nobody"), "{}", e);
+    // a local function without a body: fine while nothing calls it, an
+    // error once a body does
+    for called in [false, true] {
+        let mut c = Crate::new("fn main() {}\n");
+        let unit = c.unit();
+        let nobody = c.local_fn("nobody", &[], unit);
+        let main = c.local_fn("main", &[], unit);
+        let mut f = Fb::new(&c, main);
+        let b = f.bb();
+        let u = f.tmp(unit);
+        let b = if called { f.call(b, Callee::Fn(nobody), Vec::new(), pl(u)) } else { b };
+        f.ret(b);
+        f.finish(&mut c);
+        let src = c.src.clone();
+        let mut s = Session::new(&CgOpts::default());
+        let mb = c.bodies.pop().unwrap();
+        s.add_body(&mut c.tcx, &mb, &[&src]).unwrap();
+        let r = s.finish(&mut c.tcx);
+        if called {
+            let e = r.err().unwrap();
+            assert!(e.contains("no body for nobody"), "{}", e);
+        } else {
+            r.unwrap();
+        }
+    }
 }

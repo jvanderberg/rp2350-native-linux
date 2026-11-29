@@ -956,7 +956,7 @@ pub fn allocate(f: &mut Func, reserve_r12: bool, s: &mut Scratch) -> R<Vec<Optio
                 order.push((r.0 as u64) << 32 | v as u64);
             }
         }
-        order.sort_unstable();
+        crate::util::sort_u64(order);
         // each register's occupants: the active interval (covering the
         // current position; at most one) and the inactive ones (in a
         // hole). The heap holds each occupant's next change: when an

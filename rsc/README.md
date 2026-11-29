@@ -103,7 +103,10 @@ The M1 demo is `rsc hello.rs -o hello` running on the board.
   or lowered); drop glue is IR that sema synthesizes, and codegen lowers a
   `Drop` as a call to the type's glue. std-lite is Rust source, embedded
   at first, then `.rmeta` on SD (moved earlier if embedded headers cost
-  hello more than 300 ms on the board).
+  hello more than 300 ms on the board). Measured 2026-11-28 (E's eed390d):
+  std-lite embedded adds about 180 ms to hello's analysis on the board
+  (209 ms against 29), 244 KiB heap peak and 42 KiB text, so embedding
+  stays and `.rmeta` keeps its place.
 - **`FnKind::Foreign`** is a Rust-ABI fn defined in another object: an
   imported library's non-generic fn. It is called exactly like `Local`
   (8-byte results in r0/r1), declared as an undefined global, with no

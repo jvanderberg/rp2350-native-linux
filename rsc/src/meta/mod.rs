@@ -13,6 +13,9 @@
 //!   or one body can be read with `pread` alone ([`Rmeta`]), and
 //!   [`Rmeta::import`] into a crate's `Tcx` and interner.
 //!
+//! - [`store`]: the generic store, sema's checked generic bodies as
+//!   blobs ([`BodyStore`]), each fetched as an owned copy.
+//!
 //! Every reader checks lengths and ranges: a corrupt or truncated blob is
 //! an [`Error`], never a panic or a large allocation.
 
@@ -23,16 +26,39 @@ use crate::ty::{AdtId, DataId, FnId, TyId};
 pub mod body;
 pub mod leb;
 pub mod rmeta;
+pub mod store;
 
 #[cfg(test)]
 mod tests;
 
 pub use body::{decode_body, encode_body};
 pub use rmeta::{Bytes, Pread, Rmeta, RmetaWriter, Sec};
+pub use store::BodyStore;
 
-/// A malformed blob: what was wrong.
+/// A malformed blob or file: what kind of wrong (one byte, so that each
+/// of the readers' many `?` stays cheap in the board's text).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Error(pub &'static str);
+pub enum Error {
+    /// shorter than what it says it holds
+    Truncated,
+    /// a value or id past what it can be (a type the writer couldn't write)
+    OutOfRange,
+    /// a tag, flag or structure that can't be
+    Corrupt,
+    /// not an .rmeta file, or its trailer doesn't add up
+    NotRmeta,
+}
+
+impl Error {
+    pub fn msg(self) -> &'static str {
+        match self {
+            Error::Truncated => "meta: truncated",
+            Error::OutOfRange => "meta: a value or id out of range",
+            Error::Corrupt => "meta: corrupt",
+            Error::NotRmeta => "meta: not an rmeta file",
+        }
+    }
+}
 
 pub type R<T> = Result<T, Error>;
 
@@ -56,7 +82,7 @@ fn map<T: Copy>(t: &[T], i: u32, id: fn(u32) -> T) -> R<T> {
     if t.is_empty() {
         return Ok(id(i));
     }
-    t.get(i as usize).copied().ok_or_else(|| leb::bad("meta: id out of range"))
+    t.get(i as usize).copied().ok_or_else(|| leb::bad(Error::OutOfRange))
 }
 
 impl Remap {
@@ -65,7 +91,7 @@ impl Remap {
     pub fn ty(&self, i: u32) -> R<TyId> {
         let t = map(&self.tys, i, TyId)?;
         if t == rmeta::DEAD_TY {
-            return Err(leb::bad("meta: a type that was not written"));
+            return Err(leb::bad(Error::OutOfRange));
         }
         Ok(t)
     }

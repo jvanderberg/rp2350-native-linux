@@ -298,7 +298,7 @@ fn each_operand(b: &mut Body, f: &mut dyn FnMut(&mut Operand)) {
                         f(y);
                     }
                     Rvalue::Aggregate(_, ops) => ops.iter_mut().for_each(&mut *f),
-                    Rvalue::Ref(..) | Rvalue::Discriminant(_) | Rvalue::Len(_) => {}
+                    Rvalue::Ref(..) | Rvalue::Discriminant(_) | Rvalue::Len(_) | Rvalue::NullaryOp(..) => {}
                 }
             }
         }
@@ -333,9 +333,10 @@ fn subst_rvalue(tcx: &mut Tcx, rv: &mut Rvalue, args: &[TyId]) {
             subst_op(tcx, o, args);
             *t = tcx.subst(*t, args);
         }
+        Rvalue::NullaryOp(_, t) => *t = tcx.subst(*t, args),
         Rvalue::Aggregate(k, ops) => {
             match k {
-                AggKind::Array(t) => *t = tcx.subst(*t, args),
+                AggKind::Array(t) | AggKind::FatPtr(t) => *t = tcx.subst(*t, args),
                 AggKind::Adt(_, _, ts) => {
                     for t in ts.iter_mut() {
                         *t = tcx.subst(*t, args);
@@ -373,6 +374,7 @@ pub fn body_bytes(b: &Body) -> usize {
                 n += place(p);
                 match rv {
                     Rvalue::Ref(_, q) | Rvalue::Discriminant(q) | Rvalue::Len(q) => n += place(q),
+                    Rvalue::NullaryOp(..) => {}
                     Rvalue::Aggregate(_, ops) => n += ops.capacity() * size_of::<Operand>() + ops.iter().map(op).sum::<usize>(),
                     Rvalue::Use(o) | Rvalue::Repeat(o, _) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) => n += op(o),
                     Rvalue::BinOp(_, a, c) | Rvalue::CheckedBinOp(_, a, c) => n += op(a) + op(c),

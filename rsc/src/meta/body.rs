@@ -18,12 +18,12 @@
 use alloc::vec::Vec;
 
 use super::leb::{self, bad, Rd};
-use super::{Remap, R};
+use super::{Error, Remap, R};
 use crate::ir::*;
 use crate::syntax::ast::Sp;
 use crate::ty::TyId;
 
-const BINOPS: [BinOp; 16] = [
+const BINOPS: [BinOp; 17] = [
     BinOp::Add,
     BinOp::Sub,
     BinOp::Mul,
@@ -40,6 +40,7 @@ const BINOPS: [BinOp; 16] = [
     BinOp::Le,
     BinOp::Gt,
     BinOp::Ge,
+    BinOp::Offset,
 ];
 const CASTS: [CastKind; 7] =
     [CastKind::IntToInt, CastKind::IntToFloat, CastKind::FloatToInt, CastKind::FloatToFloat, CastKind::Unsize, CastKind::FnToPtr, CastKind::PtrToPtr];
@@ -68,6 +69,9 @@ const RV_ADT: u8 = 13;
 const RV_DISCR: u8 = 14;
 const RV_LEN: u8 = 15;
 const RV_SUBSLICE: u8 = 16; // + borrow kind: 16..=19
+const RV_SIZEOF: u8 = 20;
+const RV_ALIGNOF: u8 = 21;
+const RV_FATPTR: u8 = 22;
 // other statements
 const ST_LIVE: u8 = 32;
 const ST_DEAD: u8 = 33;
@@ -218,6 +222,9 @@ impl Enc<'_> {
                     Rvalue::Discriminant(_) => self.byte(RV_DISCR),
                     Rvalue::Len(_) => self.byte(RV_LEN),
                     Rvalue::Subslice(bk, ..) => self.byte(RV_SUBSLICE + borrow(*bk)),
+                    Rvalue::NullaryOp(NullOp::SizeOf, _) => self.byte(RV_SIZEOF),
+                    Rvalue::NullaryOp(NullOp::AlignOf, _) => self.byte(RV_ALIGNOF),
+                    Rvalue::Aggregate(AggKind::FatPtr(_), _) => self.byte(RV_FATPTR),
                 }
                 self.place(p);
                 match rv {
@@ -237,10 +244,11 @@ impl Enc<'_> {
                         self.op(o);
                         self.u(t.0 as u64);
                     }
+                    Rvalue::NullaryOp(_, t) => self.u(t.0 as u64),
                     Rvalue::Aggregate(a, os) => {
                         match a {
                             AggKind::Tuple => {}
-                            AggKind::Array(t) => self.u(t.0 as u64),
+                            AggKind::Array(t) | AggKind::FatPtr(t) => self.u(t.0 as u64),
                             AggKind::Adt(d, v, ts) => {
                                 self.u(d.0 as u64);
                                 self.u(*v as u64);
@@ -363,7 +371,7 @@ pub fn decode_body(blob: &[u8], m: &Remap) -> R<Body> {
         let name = if f & 8 != 0 { Some(m.sym(d.r.u32()?)?) } else { None };
         let span = d.span()?;
         if f >> 4 != 0 {
-            return Err(bad("meta: bad local flags"));
+            return Err(bad(Error::Corrupt));
         }
         locals.push(LocalDecl { ty, kind: KINDS[(f & 3) as usize], mutable: f & 4 != 0, name, span });
     }
@@ -379,7 +387,7 @@ pub fn decode_body(blob: &[u8], m: &Remap) -> R<Body> {
         blocks.push(Block { stmts, term: Terminator { kind, span: d.span()? } });
     }
     if !d.r.at_end() {
-        return Err(bad("meta: bytes after the body"));
+        return Err(bad(Error::Corrupt));
     }
     Ok(Body { func, file, span, arg_count, locals, blocks })
 }
@@ -395,7 +403,7 @@ impl Dec<'_, '_> {
         let lo = self.lo as i64 + self.r.i()?;
         let hi = lo + self.r.i()?;
         if !(0..=u32::MAX as i64).contains(&lo) || !(0..=u32::MAX as i64).contains(&hi) {
-            return Err(bad("meta: bad span"));
+            return Err(bad(Error::Corrupt));
         }
         self.lo = lo as u32;
         Ok(Sp { lo: lo as u32, hi: hi as u32 })
@@ -419,7 +427,7 @@ impl Dec<'_, '_> {
         Ok(Bb(self.r.u32()?))
     }
     fn small(x: u64) -> R<u32> {
-        u32::try_from(x).map_err(|_| bad("meta: value out of range"))
+        u32::try_from(x).map_err(|_| bad(Error::OutOfRange))
     }
     fn place_from(&mut self, head: u64) -> R<Place> {
         let local = Local(Self::small(head >> 1)?);
@@ -466,11 +474,11 @@ impl Dec<'_, '_> {
                         let f = self.m.func(Self::small(v)?)?;
                         ConstKind::GenericFnAddr(f, self.tys()?)
                     }
-                    _ => return Err(bad("meta: bad constant")),
+                    _ => return Err(bad(Error::Corrupt)),
                 };
                 Ok(Operand::Const(Const { ty, kind }))
             }
-            _ => Err(bad("meta: bad operand")),
+            _ => Err(bad(Error::Corrupt)),
         }
     }
     fn ops(&mut self) -> R<Vec<Operand>> {
@@ -482,7 +490,7 @@ impl Dec<'_, '_> {
         Ok(v)
     }
     fn binop(&mut self) -> R<BinOp> {
-        BINOPS.get(self.r.byte()? as usize).copied().ok_or_else(|| bad("meta: bad operator"))
+        BINOPS.get(self.r.byte()? as usize).copied().ok_or_else(|| bad(Error::Corrupt))
     }
     fn stmt(&mut self) -> R<StmtKind> {
         let t = self.r.byte()?;
@@ -504,7 +512,7 @@ impl Dec<'_, '_> {
                 StmtKind::Ascribe(l, rs)
             }
             ST_NOP => StmtKind::Nop,
-            0..=19 => {
+            0..=22 => {
                 let p = self.place()?;
                 let rv = match t {
                     RV_USE => Rvalue::Use(self.op()?),
@@ -525,7 +533,7 @@ impl Dec<'_, '_> {
                     RV_NOT => Rvalue::UnOp(UnOp::Not, self.op()?),
                     RV_NEG => Rvalue::UnOp(UnOp::Neg, self.op()?),
                     RV_CAST => {
-                        let c = *CASTS.get(self.r.byte()? as usize).ok_or_else(|| bad("meta: bad cast"))?;
+                        let c = *CASTS.get(self.r.byte()? as usize).ok_or_else(|| bad(Error::Corrupt))?;
                         let o = self.op()?;
                         Rvalue::Cast(c, o, self.ty()?)
                     }
@@ -542,6 +550,12 @@ impl Dec<'_, '_> {
                     }
                     RV_DISCR => Rvalue::Discriminant(self.place()?),
                     RV_LEN => Rvalue::Len(self.place()?),
+                    RV_SIZEOF => Rvalue::NullaryOp(NullOp::SizeOf, self.ty()?),
+                    RV_ALIGNOF => Rvalue::NullaryOp(NullOp::AlignOf, self.ty()?),
+                    RV_FATPTR => {
+                        let t = self.ty()?;
+                        Rvalue::Aggregate(AggKind::FatPtr(t), self.ops()?)
+                    }
                     _ => {
                         let q = self.place()?;
                         let (a, b) = (self.op()?, self.op()?);
@@ -550,7 +564,7 @@ impl Dec<'_, '_> {
                 };
                 StmtKind::Assign(p, rv)
             }
-            _ => return Err(bad("meta: bad statement")),
+            _ => return Err(bad(Error::Corrupt)),
         })
     }
     fn term(&mut self) -> R<TermKind> {
@@ -583,7 +597,7 @@ impl Dec<'_, '_> {
                         let g = self.m.func(f()?)?;
                         Callee::Trait(g, self.tys()?)
                     }
-                    _ => return Err(bad("meta: bad callee")),
+                    _ => return Err(bad(Error::Corrupt)),
                 };
                 let args = self.ops()?;
                 let dest = self.place()?;
@@ -601,7 +615,7 @@ impl Dec<'_, '_> {
                     2 => AssertKind::OverflowNeg,
                     3 => AssertKind::DivByZero,
                     4 => AssertKind::RemByZero,
-                    _ => return Err(bad("meta: bad assert")),
+                    _ => return Err(bad(Error::Corrupt)),
                 };
                 TermKind::Assert { cond, expected: t == 7, msg, target: self.bb()? }
             }
@@ -609,7 +623,7 @@ impl Dec<'_, '_> {
                 let place = self.place()?;
                 TermKind::Drop { place, target: self.bb()? }
             }
-            _ => return Err(bad("meta: bad terminator")),
+            _ => return Err(bad(Error::Corrupt)),
         })
     }
 }

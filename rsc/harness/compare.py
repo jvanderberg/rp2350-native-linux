@@ -24,6 +24,9 @@ borrowck: each TESTS/NAME.rs says `//@ expect: accept` or
 --emit=metadata) must agree; the candidate (rsc-host --emit=metadata) is
 compared with it. A false reject (the oracle accepts, the candidate
 rejects) is the error that blocks (plan 8); a missed error is counted.
+A test with `//@ known: OWNER: REASON` is a known bug: a difference is
+printed as KNOWN and counted, without failing; if it passes, it prints
+FIXED and fails, so that the line is removed.
 
 Exit status: 0 if nothing failed (skips are not failures), 1 otherwise.
 """
@@ -38,6 +41,9 @@ NUM_RE = re.compile(r"-?(?:\d+(?:\.\d*)?(?:[eE][-+]?\d+)?|inf|NaN)")
 CODE_RE = re.compile(r"(?:^|: )error\[(E\d{4})\]", re.M)
 MILESTONE_RE = re.compile(r"^//@ milestone: (M\d+)", re.M)
 EXPECT_RE = re.compile(r"^//@ expect: (.*)$", re.M)
+# `//@ known: OWNER: REASON`: a borrowck test rsc is known to get wrong (a
+# bug with an owner); its difference is reported, not failed.
+KNOWN_RE = re.compile(r"^//@ known: (.*)$", re.M)
 
 
 def read(path, mode="r"):
@@ -222,7 +228,7 @@ def verdict(status, stderr):
 
 
 def borrowck(out, tdir, only):
-    fails = false_rejects = missed = skipped = passed = agreed = 0
+    fails = false_rejects = missed = skipped = passed = agreed = known = 0
     for n in tests(tdir, only):
         src = read(os.path.join(tdir, n + ".rs"))
         m = EXPECT_RE.search(src)
@@ -249,6 +255,17 @@ def borrowck(out, tdir, only):
             skipped += 1
             continue
         cv = verdict(int(cst), cerr)
+        k = KNOWN_RE.search(src)
+        if k:
+            if cv == want:
+                print("FIXED %s (%s): remove its //@ known: line (%s)" % (n, want, k.group(1)))
+                passed += 1
+                fails += 1
+            else:
+                what = "FALSE REJECT: rsc says %s" % cv if want == "accept" else "rsc says %s, rustc says %s" % (cv, want)
+                print("KNOWN %s: %s [%s]" % (n, what, k.group(1)))
+                known += 1
+            continue
         if cv == want:
             print("PASS %s (%s)" % (n, want))
             passed += 1
@@ -263,8 +280,8 @@ def borrowck(out, tdir, only):
             print("FAIL %s: rsc says %s, rustc says %s" % (n, cv, want))
             fails += 1
     print("borrowck: the oracle agrees on %d; candidate %d passed, %d failed (%d false rejects), "
-          "%d missed errors, %d skipped (rsc can't check yet)"
-          % (agreed, passed, fails, false_rejects, missed, skipped))
+          "%d missed errors, %d known, %d skipped (rsc can't check yet)"
+          % (agreed, passed, fails, false_rejects, missed, known, skipped))
     return fails
 
 
