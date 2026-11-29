@@ -193,7 +193,9 @@ class Runner:
         if link_oracle:
             cmd = ["rustc", "+" + self.tc] + ORACLE_FLAGS + LINK_FLAGS + ["-o", os.path.join(d, "oracle", name), p]
         else:
-            cmd = ["rustc", "+" + self.tc] + ORACLE_FLAGS + ["--emit=metadata", "-o", os.path.join(d, "meta", name + ".rmeta"), p]
+            # an object, not metadata: the MIR lints (arithmetic_overflow, unconditional_panic) run
+            # only in codegen, and a program they reject isn't valid
+            cmd = ["rustc", "+" + self.tc] + ORACLE_FLAGS + ["--emit=obj", "-o", os.path.join(d, "meta", name + ".o"), p]
         try:
             o = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=60)
             res["oracle_ok"] = o.returncode == 0
@@ -467,6 +469,8 @@ def main(argv):
     ap.add_argument("--clone", action="store_true", help="Clone on the Drop types: derives, impls, .clone(), dup<T: Clone> (with --drop)")
     ap.add_argument("--eq", action="store_true", help="PartialEq/Eq by hand (overriding ne), Eq, PartialEq<T>, generic and UFCS ==")
     ap.add_argument("--ord", action="store_true", help="PartialOrd/Ord: derives, by hand (overriding lt), PartialOrd<T>, cmp, max/min/clamp")
+    ap.add_argument("--compile-only", action="store_true",
+                    help="no container: rustc and rsc-host only (rejects, rsc crashes, gen-invalid)")
     ap.add_argument("--no-known", action="store_true", help="report the known bugs (KNOWN) too")
     ap.add_argument("--known-triggers", action="store_true", help="generate what triggers the known bugs")
     ap.add_argument("--no-reduce", action="store_true")
@@ -479,7 +483,8 @@ def main(argv):
     global SKIP_KNOWN
     SKIP_KNOWN = not a.no_known
     import signal
-    remove_stale()
+    if not a.compile_only:
+        remove_stale()
     runner = Runner(a.jobs, a.rsc_flags.split())
 
     def stop(signum, _frame):
@@ -491,7 +496,7 @@ def main(argv):
         signal.signal(sig, stop)
     try:
         if a.check:
-            res = runner.evaluate([("c%d" % i, open(p).read()) for i, p in enumerate(a.check)])
+            res = runner.evaluate([("c%d" % i, open(p).read()) for i, p in enumerate(a.check)], run=not a.compile_only)
             for i, p in enumerate(a.check):
                 c, s, det = classify(res["c%d" % i])
                 print("%-14s %s %s %s" % (c or "agree", p, s, det.splitlines()[0] if det else ""))
@@ -544,7 +549,7 @@ def fuzz(a, runner):
             try:
                 if shutil.disk_usage(WORK).free < 2 << 30:
                     raise EnvError("under 2 GiB free on the host for %s" % WORK)
-                res = runner.evaluate([("s%d" % s, srcs[s]) for s in seeds])
+                res = runner.evaluate([("s%d" % s, srcs[s]) for s in seeds], run=not a.compile_only)
                 break
             except EnvError as e:
                 print("environment: %s; retrying in 60 s" % e, flush=True)
