@@ -204,5 +204,15 @@ fn main() {
         assert_eq!((a.as_str(), a.capacity()), (b.as_str(), b.capacity()), "from_utf8_lossy {:?}", v);
         n += 3;
     }
+    // G41: CharExt::from_u32 against core's, near every edge and sparsely elsewhere
+    let mut i: u32 = 0;
+    loop {
+        assert_eq!(o(<char as stdlite::str::CharExt>::from_u32(i)), char::from_u32(i), "from_u32 {:x}", i);
+        n += 1;
+        if i >= 0xFFFF_FF00 {
+            break;
+        }
+        i = if i < 0x100 || (i > 0xD7F0 && i < 0xE010) || (i > 0x10_FFF0 && i < 0x11_0010) { i + 1 } else { i.saturating_add(997) };
+    }
     println!("str_check: {} cases", n);
 }

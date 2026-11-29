@@ -1014,6 +1014,7 @@ pub trait CharExt: Sized {
     fn to_ascii_lowercase(&self) -> char;
     fn len_utf8(self) -> usize;
     fn from_digit(num: u32, radix: u32) -> Option<char>;
+    fn from_u32(i: u32) -> Option<char>;
 }
 
 /// G37: u8's ASCII methods (core's are inherent), as the char ones.
@@ -1220,6 +1221,12 @@ impl CharExt for char {
     fn len_utf8(self) -> usize {
         let c = self as u32;
         if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+
+    /// G41: a scalar value (below the surrogates, or above them to
+    /// U+10FFFF), as core's.
+    fn from_u32(i: u32) -> Option<char> {
+        if i < 0xD800 || (i >= 0xE000 && i <= 0x10FFFF) { Some(unsafe { char_from_u32_unchecked(i) }) } else { None }
     }
 
     /// rustc's (`char::from_digit`), its radix panic included.
