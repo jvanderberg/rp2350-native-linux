@@ -1,9 +1,0 @@
-class: rsc-reject
-signature: error[EN]: cannot borrow because it is also borrowed
-seed: 1003457 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of 77ed908)
-detail: /Users/joshv/.t3/worktrees/rp2350-native-linux/rsc-fuzz-0192b7fffedd234b/rsc/target/harness/fuzz-95938-931570001-216/src/m.rs:26:17: error[E0502]: cannot borrow because it is also borrowed
---- rsc stderr
-/Users/joshv/.t3/worktrees/rp2350-native-linux/rsc-fuzz-0192b7fffedd234b/rsc/target/harness/fuzz-95938-931570001-216/src/m.rs:26:17: error[E0502]: cannot borrow because it is also borrowed
-/Users/joshv/.t3/worktrees/rp2350-native-linux/rsc-fuzz-0192b7fffedd234b/rsc/target/harness/fuzz-95938-931570001-216/src/m.rs:26:27: note: the other borrow occurs here
-/Users/joshv/.t3/worktrees/rp2350-native-linux/rsc-fuzz-0192b7fffedd234b/rsc/target/harness/fuzz-95938-931570001-216/src/m.rs:26:17: note: immutable borrow later used here
-

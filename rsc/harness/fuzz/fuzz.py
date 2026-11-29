@@ -318,6 +318,7 @@ def fn_source_len(lines, sym):
 
 SLOW_S = 5.0
 FN_MAX = 64 << 10  # (F: the biggest legitimate functions are well under)
+BLOAT = True  # off under -Z regalloc=off: v0 keeps every local in a frame slot (19% of programs)
 RATIO_MAX, RATIO_MIN = 6, 4 << 10  # code over 6x the fn's source, in a fn over 4 KiB
 # (on 400 generated programs: 19% have a fn over 16 KiB, 1.5% one over 64 KiB, 2.5% one
 # over 6x; no program as a whole is over 6x, the highest was 3.3x)
@@ -366,6 +367,8 @@ def slow(r):
     what = "%.1f s, largest fn %s %d KiB, %d KiB of source" % (
         tm, order[0][0] if order else "?", (order[0][1] if order else 0) >> 10, len(r["src"]) >> 10)
     tail = "\n" + passes(r.get("cand_cerr"))
+    if not BLOAT:
+        order = []
     if order and order[0][1] > FN_MAX:
         return "rsc-bloat", "fn %s over %d KiB" % (fn_shape(order[0][0]), FN_MAX >> 10), what + tail
     lines = None
@@ -568,10 +571,15 @@ def save(cls, sig, detail, seed, opts, src, minimal, runner):
         with open(os.path.join(d, "orig.rs"), "w") as f:
             f.write(src)
     if minimal is not None:
-        with open(os.path.join(d, "min.rs"), "w") as f:
-            f.write(minimal)
         # the reproducer's own results, for the report
         r = runner.evaluate([("m", minimal)], run=cls in NEEDS_RUN)["m"]
+        with open(os.path.join(d, "min.rs"), "w") as f:
+            text = sum((r.get("cand_fns") or {}).values())
+            bound = max(4096, 6 * len(minimal))
+            if cls == "rsc-bloat" and text > bound:
+                # compare.py's run-pass bound: the reproducer fails by size until the bloat is fixed
+                f.write("//@ max-text: %d\n" % bound)
+            f.write(minimal)
         c2, s2, det2 = classify(r)
         detail = det2 or detail
         extra = []
@@ -625,8 +633,9 @@ def main(argv):
     ap.add_argument("--rsc-flags", default=os.environ.get("RSC_FLAGS", ""))
     a = ap.parse_args(argv[1:])
 
-    global SKIP_KNOWN
+    global SKIP_KNOWN, BLOAT
     SKIP_KNOWN = not a.no_known
+    BLOAT = "regalloc=off" not in a.rsc_flags
     import signal
     if not a.compile_only:
         remove_stale()
