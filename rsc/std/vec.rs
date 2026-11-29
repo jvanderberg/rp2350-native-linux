@@ -317,3 +317,23 @@ impl<T: PartialEq> PartialEq for Vec<T> {
 }
 
 impl<T: Eq> Eq for Vec<T> {}
+
+/// Lexicographic, as the slices' (rustc's). In a module of its own:
+/// `Option` here is the prelude's, the one PartialOrd names (core's in the
+/// host build).
+mod ord {
+    use super::super::cmp::{Ord, Ordering, PartialOrd};
+    use super::Vec;
+
+    impl<T: PartialOrd> PartialOrd for Vec<T> {
+        fn partial_cmp(&self, other: &Vec<T>) -> Option<Ordering> {
+            PartialOrd::partial_cmp(self.as_slice(), other.as_slice())
+        }
+    }
+
+    impl<T: Ord> Ord for Vec<T> {
+        fn cmp(&self, other: &Vec<T>) -> Ordering {
+            Ord::cmp(self.as_slice(), other.as_slice())
+        }
+    }
+}

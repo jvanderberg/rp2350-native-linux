@@ -149,6 +149,25 @@ impl PartialEq for String {
 
 impl Eq for String {}
 
+/// Byte-wise, as `str`'s (rustc's). In a module of its own: `Option` here
+/// is the prelude's, the one PartialOrd names (core's in the host build).
+mod ord {
+    use super::super::cmp::{Ord, Ordering, PartialOrd};
+    use super::String;
+
+    impl PartialOrd for String {
+        fn partial_cmp(&self, other: &String) -> Option<Ordering> {
+            PartialOrd::partial_cmp(self.as_str(), other.as_str())
+        }
+    }
+
+    impl Ord for String {
+        fn cmp(&self, other: &String) -> Ordering {
+            Ord::cmp(self.as_str(), other.as_str())
+        }
+    }
+}
+
 impl PartialEq<str> for String {
     fn eq(&self, other: &str) -> bool {
         self.as_str() == other
