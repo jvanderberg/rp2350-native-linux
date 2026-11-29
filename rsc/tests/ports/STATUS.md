@@ -31,6 +31,10 @@ Columns:
 | bst | 240 | BST map with Option<Box>, remove with successor, stack iterator, range | ok | reject | reject | ok | S37, P1, P3, P26 |
 | rc_graph | 246 | Rc<RefCell> dependency graph, Weak back edges, topo sort, cycle detection, Rc/Weak counts | ok | reject | reject | ok | S37, P7, P24 |
 | heap_dijkstra | 257 | hand-written binary heap, heapsort, k-way merge with Reverse, Dijkstra | ok | reject | reject | ok | S37, P7, P9, P25 |
+| sort_uniq | 138 | sort -f/-n/-k/-r/-u, uniq -c, struct update syntax, sort_by with then | ok | reject | reject | ok | S37, P28, P29 |
+| json | 386 | JSON lexer + parser, Index impls, pretty printer, path queries | ok | reject | reject | ok | S37, P4, P6, P12, P15, P19, P27, P30, P32 |
+| aoc_crates | 159 | AoC: crate stacks (FromStr for a struct, slice patterns) and monkeys (Box<dyn Fn>) | ok | reject | reject | ok | S37, R1, R2, P5, P7, P21, P34, P35, D1 |
+| aoc_bits | 172 | AoC bit tricks: diagnostic, floating-bit masks, submasks, Gray codes, bitboard flood | ok | reject | reject | ok | S37, P7, P17, P30, P31 |
 
 ## Gaps
 
@@ -67,5 +71,16 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P24 | std | `to_vec` needs `T: Copy` (SliceCopyExt); rustc's needs Clone | `fn f(p: &Vec<String>) -> Vec<String> { p[1..].to_vec() }` | open |
 | P25 | std | `cmp::Reverse` | `heap.push(Reverse(x))`, `sort_by_key(\|x\| Reverse(*x))` | open |
 | P26 | sema diag | E0599 names a generic struct with the wrong parameter names | in bst (K, V), `no method named as_deref found for Option<Box<Node<T, E>>>` | open (minor) |
+| R2 | sema/std | `a..`, `..b`, `..` as values (outside slicing) | `v.drain(at..)` | open |
+| D1 | 3.4 | `Box<dyn Fn(u64) -> u64>` in a struct field | aoc_crates' monkeys | open (phase 3) |
+| P27 | std | `Peekable<I, T>` has two parameters (rustc: `Peekable<I>`), so a user struct can't name `Peekable<CharIndices<'a>>`: E0107. Also `next_if`, `iter::from_fn` | `struct L<'a> { c: std::iter::Peekable<std::str::CharIndices<'a>> }` | open |
+| P28 | std | `str::to_lowercase`, `to_uppercase` | `"AbC".to_lowercase()` | open |
+| P29 | std | `Vec::dedup_by` (and `dedup_by_key`) | `v.dedup_by(\|a, b\| a == b)` | open |
+| P30 | std | `trim_start_matches`, `trim_end_matches` (`trim_matches` works) | `"mem[8]".trim_start_matches("mem[")` | open |
+| P31 | std | integer bit methods past 3.6: `rotate_left/right`, `swap_bytes`, `reverse_bits`, `next_power_of_two`, `checked_next_power_of_two`, `wrapping_shl/shr`, `checked_shl/shr`, `wrapping_neg` | `0x12u32.rotate_left(8)` | open |
+| P32 | std | `f64::fract` | `2.5f64.fract()` | open |
+| P33 | std | `AsRef` (a user bound `S: AsRef<str>`): "this standard library trait … not supported" | `fn f<S: AsRef<str>>(s: S) -> usize { s.as_ref().len() }` | open |
+| P34 | std | `Vec::drain` | `v.drain(1..3).collect::<Vec<_>>()` | open |
+| P35 | std | `sort_unstable_by` (and `_by_key`; `sort_unstable` works) | `v.sort_unstable_by(\|a, b\| b.cmp(a))` | open |
 
 Plan head: c281289.
