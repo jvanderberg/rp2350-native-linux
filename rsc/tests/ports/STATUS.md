@@ -89,7 +89,7 @@ Columns:
 | 2 | P6 | G43 | std | `std::iter::once` (and `repeat`, `empty`) |
 | 2 | P9 | G42 | std | `Ordering::then_with` (`then` is there) |
 | 1 | D1 | — | 3.4 | `Box<dyn Fn(u64) -> u64>` in a struct field |
-| 1 | ICE1 | — | sema | panic at src/sema/traits.rs:650, 655 on the preview (resolve_trait_call: "range end … |
+| 1 | ICE1 | G86 | sema | panic at src/sema/traits.rs:650, 655 on the preview (resolve_trait_call: "range end … |
 | 1 | ICE2 | — | sema/codegen | `codegen: call: wrong argument count` when a `#[track_caller]` fn item goes through a … |
 | 1 | K1 | — | sema | `(LIT op x) as u8` with x: u32: the cast's target leaks into the literal ("expected … |
 | 1 | P10 | G47 | sema | a struct variant through a glob import (`use E::*;`), in a pattern or an expression: … |
@@ -133,8 +133,8 @@ Report 3 routing: P22 G58 (S, high), P26 G59 (S), bst's `-> impl
 Iterator + 'a` added to G35; P23 G60, P24 G61, P25 G62 (L); G38
 (join) moved to the front of L's queue. Report 4 routing: R2 G63 (S); D1 in the 3.4 dyn tests; L in this
 order: P27 G64 (high), P28 G65 (high), P33 G70, P34 G71 (after G63), P35
-G72, P30 G67, P29 G66, P31 G68, P32 G69. Gaps from report 5 on (K1, P36
-and later, ICE1, ICE2) are reported but not yet routed.
+G72, P30 G67, P29 G66, P31 G68, P32 G69. ICE1 is G86 (S, top of the queue). The other gaps from report 5 on
+(K1, P36 and later, ICE2) are reported but not yet routed.
 
 Status: **open** (reported, not fixed), **flight** (fixed on a worker
 branch, not yet in the plan head), **fixed** (in the plan head).
@@ -180,7 +180,7 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P33 (G70) | std | `AsRef` (a user bound `S: AsRef<str>`): "this standard library trait … not supported" | `fn f<S: AsRef<str>>(s: S) -> usize { s.as_ref().len() }` | routed (G70, L) |
 | P34 (G71) | std | `Vec::drain` | `v.drain(1..3).collect::<Vec<_>>()` | routed (G71, L; after G63) |
 | P35 (G72) | std | `sort_unstable_by` (and `_by_key`; `sort_unstable` works) | `v.sort_unstable_by(\|a, b\| b.cmp(a))` | routed (G72, L) |
-| **ICE1** | sema | panic at src/sema/traits.rs:650, 655 on the preview (resolve_trait_call: "range end index 3 out of range for slice of length 2") on an operator over a generic ADT whose impl bounds say `T: Copy + Mul<Output = T>`, used inside a generic fn | `struct W<T>(T); impl<T: Copy + Mul<Output = T>> Mul for W<T> { type Output = T; fn mul(self, o: W<T>) -> T { self.0 * o.0 } } fn f<T: Copy + Mul<Output = T>>(a: T, b: T) -> T { W(a) * W(b) }` | open (reported at once) |
+| **ICE1** (G86) | sema | panic at src/sema/traits.rs:650, 655 on the preview (resolve_trait_call: "range end index 3 out of range for slice of length 2") on an operator over a generic ADT whose impl bounds say `T: Copy + Mul<Output = T>`, used inside a generic fn | `struct W<T>(T); impl<T: Copy + Mul<Output = T>> Mul for W<T> { type Output = T; fn mul(self, o: W<T>) -> T { self.0 * o.0 } } fn f<T: Copy + Mul<Output = T>>(a: T, b: T) -> T { W(a) * W(b) }` | routed (G86, S, top of queue) |
 | **ICE2** | sema/codegen | `codegen: call: wrong argument count` when a `#[track_caller]` fn item goes through a generic `F: Fn` (so `.map(Option::unwrap)`, `.lines().map(Result::unwrap)`) | `#[track_caller] fn check(x: i32) -> i32 { x * 2 } fn apply<F: Fn(i32) -> i32>(f: F, x: i32) -> i32 { f(x) } fn main() { apply(check, 3); }` | open (reported at once) |
 | K1 | sema | `(LIT op x) as u8` with x: u32: the cast's target leaks into the literal ("expected u8, found u32"); `(x op LIT) as u8` works. The stackfall port's `(3 - d) as u8` | `let cp: u32 = 5; let b = (0xE0 \| cp) as u8;` | flight (passes on the preview: rsc6/sema ab2ba8c) |
 | P36 | sema | an associated const in a trait: "not supported" | `trait Num { const ZERO: Self; } impl Num for i64 { const ZERO: i64 = 0; }` | open |
