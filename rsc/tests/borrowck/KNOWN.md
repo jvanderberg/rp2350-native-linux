@@ -12,6 +12,10 @@ for those not imported.
 
 ### Box, Vec and String derefs lowered through raw pointers (E)
 
+(std-lite's Deref/DerefMut/Index/IndexMut impls are real calls since H's
+std-deref, and the Vec/String misses they fixed are gone from this list;
+E removes the compiler-known stopgaps next.)
+
 Box's deref is lowered as a deref of its raw field (`*_1.0`), and Vec's and
 String's deref and indexing as a fat raw pointer built from the fields
 (`_9 = *mut [T] from (copy (*_2).0, copy (*_2).2); _10 = &(*_9)`). A loan
@@ -21,8 +25,7 @@ mutability, and moves out of the Box:
 
 - E0596, a `&mut` through an immutable binding:
   `rustc_borrowck_borrow_immutable_deref_box`,
-  `rustc_borrowck_borrowck_borrow_immut_deref_of_box_as_mut`,
-  `rustc_borrowck_writing_to_immutable_vec`, and
+  `rustc_borrowck_borrowck_borrow_immut_deref_of_box_as_mut` and
   `rustc_borrowck_borrowck_issue_14498` (known, E0594).
 - E0502, E0499 and E0505, a loan of the owner that never reaches the
   result: `rustc_borrowck_borrowck_bad_nested_calls_free`,
@@ -30,23 +33,16 @@ mutability, and moves out of the Box:
   `rustc_borrowck_borrowck_borrow_from_owned_ptr`,
   `rustc_borrowck_borrowck_no_cycle_in_exchange_heap`,
   `rustc_borrowck_borrowck_unary_move`,
-  `rustc_borrowck_immutable_borrow_prevents_mut_method`,
-  `rustc_borrowck_suggest_local_var_for_vector`,
-  `rustc_borrowck_suggest_storing_local_var_for_vector`,
-  `rustc_regions_regions_adjusted_lvalue_op` and `vec_index_then_push`.
-- E0515, E0597 and E0716, a reference out of the owner that outlives it:
-  `rustc_regions_regions_infer_borrow_scope_too_big`,
-  `rustc_borrowck_borrowck_borrowed_uniq_rvalue_2`,
+  `rustc_borrowck_suggest_local_var_for_vector` and
+  `rustc_borrowck_suggest_storing_local_var_for_vector`.
+- E0515 and E0713, a reference out of the owner that outlives it:
+  `rustc_regions_regions_infer_borrow_scope_too_big` and
   `rustc_borrowck_borrowck_fn_in_const_c` (E0713: `&local.inner` as a
-  `&str` is a String deref, so the loan of `local.inner` is lost), and
-  `rustc_regions_regions_pattern_typing_issue_19552` (`[&*line]`; it also
-  needs `T: 'static`, `SigRegions.param_bounds`).
+  `&str` is a String deref, so the loan of `local.inner` is lost).
 - Moves out of a Box's contents are "not supported in rsc" (E, 38c7918)
   until M5 step 5b, so these are skipped: `rustc_borrowck_borrowck_box_sensitivity`,
   `rustc_borrowck_borrowck_move_from_subpath_of_borrowed_path`,
-  `rustc_moves_moves_based_on_type_cyclic_types_issue_4821`. Vec indexing
-  as built-in slice indexing gives E0508 for rustc's E0507 (the overloaded
-  `Index`): `rustc_binding_issue_40402_1` and `_2`.
+  `rustc_moves_moves_based_on_type_cyclic_types_issue_4821`.
 
 rustc lowers these as calls of `Deref::deref` / `DerefMut::deref_mut` /
 `Index::index` / `IndexMut::index_mut` (Box's deref built in, as a place
