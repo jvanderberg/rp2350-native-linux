@@ -1492,10 +1492,26 @@ fn lib_object_globals() {
         f.finish(&mut c);
         let src = c.src.clone();
         let obj = compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: true, lib }).unwrap().0;
-        let e = Elf::parse(&obj);
-        let bind = |n: &str| e.sym_info(n).map(|(sh, i)| (sh != 0, i >> 4));
-        assert_eq!(bind("rs.std.g"), Some((true, lib as u8)), "lib {lib}");
-        assert_eq!(bind(id), lib.then_some((true, 1)), "lib {lib}");
+        if !lib {
+            let e = Elf::parse(&obj);
+            let bind = |n: &str| e.sym_info(n).map(|(sh, i)| (sh != 0, i >> 4));
+            assert_eq!(bind("rs.std.g"), Some((true, 0)));
+            assert_eq!(bind(id), None);
+            continue;
+        }
+        // a library is an archive, a member per function (Obj::split):
+        // g's member and the build id's
+        assert!(obj.starts_with(b"!<arch>\n/ "), "an archive with an index");
+        let mut at = 8;
+        let mut defs: Vec<Vec<Vec<u8>>> = Vec::new();
+        while at + 60 <= obj.len() {
+            let size: usize = core::str::from_utf8(&obj[at + 48..at + 58]).unwrap().trim().parse().unwrap();
+            if &obj[at..at + 2] != b"/ " {
+                defs.push(crate::codegen::elf::defined_globals(&obj[at + 60..at + 60 + size]));
+            }
+            at += 60 + size + size % 2;
+        }
+        assert_eq!(defs, [vec![b"rs.std.g".to_vec()], vec![id.as_bytes().to_vec()]]);
     }
 }
 

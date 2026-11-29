@@ -16,8 +16,8 @@ the host, by `rsc-host` into two files:
   types, ADTs, fns, data, lang items, sema's trait and impl tables, and the
   IR blobs of generic and `#[inline]` fns), plus the header of section 3;
 - **`libstd.a`**: std's non-generic code. It is an ordinary object
-  archive made by tcc's `ar`, with Global symbols under the names that user
-  objects call. This needs the FnDef `exported` flag of rsc-m5-sema.md
+  archive, one member per fn (section 5), with Global symbols under the
+  names that user objects call. This needs the FnDef `exported` flag of rsc-m5-sema.md
   section 3, and stable symbol names: section 5.
 
 A user compile reads `std.rmeta`'s index with `pread` (section 3 of the
@@ -114,7 +114,33 @@ Today every symbol is local to one object (`rs.NAME`, `rs.drop.N`,
   two impls for different instantiations) are such clashes.
 - **Every fn std.o defines is Global** (`CgOpts::lib`): the non-generic
   fns, std's own instances (`rs.std.vec.Vec.push.inst`), and its glue
-  (`rs.drop.31`, `rs.str_eq`). All 78 are in libstd.a's index.
+  (`rs.drop.31`, `rs.str_eq`). All of them are in libstd.a's index.
+- **One member per fn.** tcc has no `--gc-sections`, but it loads an
+  archive member only when it defines a symbol still undefined. So
+  `libstd.a` holds one member per fn (`Obj::split`, `codegen/elf.rs`), and
+  a program links only the std fns it reaches. As built: 98 members (90
+  fns, 7 shared constants, the build id), 95958 B against 18894 B as one
+  object. Linked against the 50 run-pass programs that use std, the text
+  is 5.57 KiB smaller on average (3.3 to 6.4 KiB); programs that don't use
+  std are unchanged. The split:
+  - A *unit* is a symbol's bytes up to the next symbol in its section.
+    Each Global (a fn) is its own member. A local (a string, a constant
+    blob, an `rs_loc` record) that exactly one member references joins
+    that member, to a fixpoint. A local that several reference becomes a
+    Global `rs_std_<id>.<n>` in its own member, so the name can't clash
+    with a user symbol and changes with the id. A local that nothing
+    references is dropped.
+  - Text keeps its offset mod 4 (literal pools), padded with `nop`; data
+    keeps its alignment, up to 8.
+  - In a library compile `define_fn` keeps calls between std's fns as
+    relocations (`Obj::keep_calls`) instead of resolving them in place,
+    since caller and callee may land in different members. The flag and
+    the split are host-only (`cfg(not(feature = "board"))`): board text
+    is unchanged.
+  - `rs_std_<id>` is alone in its member, so the staleness check of
+    section 4 is the same. `driver::tests::libstd_members_resolve` checks
+    that every undefined `rs.*` name is defined once, that the id is
+    alone, and that the index is right.
 - **The user crate:** the import makes std's non-generic fns `Foreign`;
   instances of std generics are made locally, from the blobs, as local
   symbols. The import marks every std symbol used in `unique_symbol`
@@ -187,7 +213,8 @@ Board text (measured where marked, otherwise estimated):
 More came out than the source's 20.2 KiB: on the board nothing parses
 std any more, so what only that did is gone too. The host keeps the
 source (`-Z build-std` compiles it, and `-Z std=source` for one step).
-std.rmeta is 52896 B (with sema's section) and libstd.a 15888 B today.
+std.rmeta is 52896 B (with sema's section) and libstd.a 15888 B today
+(per-fn members, section 5: 95958 B; only the members used are linked).
 
 Step 4 measured +42 KiB for embedded std. That figure includes the
 compiler code that came with it (the prelude, lang items, lazy bodies),

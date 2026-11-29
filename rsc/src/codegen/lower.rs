@@ -2933,7 +2933,8 @@ pub struct Session {
 
 impl Session {
     pub fn new(opts: &CgOpts) -> Session {
-        Session {
+        #[allow(unused_mut)]
+        let mut s = Session {
             opts: *opts,
             lay: Layouts::new(),
             obj: Obj::in_memory(),
@@ -2946,7 +2947,13 @@ impl Session {
             blobs: Vec::new(),
             defined: Vec::new(),
             stats: Stats::default(),
+        };
+        // a library's calls stay relocations, for Obj::split
+        #[cfg(not(feature = "board"))]
+        {
+            s.obj.keep_calls = opts.lib;
         }
+        s
     }
 
     /// The crate context, with the session's state moved in (and back
@@ -3112,6 +3119,11 @@ impl Session {
         mulo_helpers(&mut cx);
         let mut stats = self.stats;
         stats.text = cx.obj.text_len();
+        // a library: the archive, a member per function
+        #[cfg(not(feature = "board"))]
+        if self.opts.lib {
+            return Ok((crate::codegen::elf::archive(&cx.obj.split(crate::meta::STD_ID_SYMBOL)), stats));
+        }
         Ok((cx.obj.to_vec(), stats))
     }
 }
