@@ -20,6 +20,36 @@ use super::*;
 use crate::meta::leb::{bad, Rd};
 use crate::meta::{Error, Remap, R};
 
+/// std's FnInfos (`Infos`): each record read from std.rmeta and decoded
+/// when first used.
+pub struct StdInfos {
+    recs: crate::meta::stdlib::SemaRecords,
+    m: alloc::rc::Rc<Remap>,
+    failed: core::cell::Cell<bool>,
+}
+
+impl StdInfos {
+    pub fn new(recs: crate::meta::stdlib::SemaRecords, m: alloc::rc::Rc<Remap>) -> StdInfos {
+        StdInfos { recs, m, failed: core::cell::Cell::new(false) }
+    }
+}
+
+impl LazyInfos for StdInfos {
+    fn load(&self, off: u32, len: u32) -> FnInfo {
+        let rec = self.recs.read(off, len).unwrap_or_default();
+        let mut d = De { rd: Rd::new(&rec), m: &self.m, err: None };
+        let f = d.fninfo();
+        if d.err.is_some() || rec.len() != len as usize {
+            // the placeholder: sema reports the failure (`Infos::load_failed`)
+            self.failed.set(true);
+        }
+        f
+    }
+    fn failed(&self) -> bool {
+        self.failed.get()
+    }
+}
+
 // ----------------------------------------------------------------------
 // writing (host only: `-Z build-std`)
 
@@ -103,8 +133,11 @@ impl Sema {
             crate::meta::leb::bytes(&mut e.0, m.path.as_bytes());
             e.u(m.file.0 as u64);
         }
+        // each FnInfo a length-prefixed record, so that a reader can
+        // decode one by its offset (on demand)
         e.n(self.fninfo.len());
-        for fi in &self.fninfo {
+        for fi in self.fninfo.iter() {
+            let mut r = En(Vec::new());
             let (k, a, b): (u64, u32, u32) = match fi.src {
                 FnSrc::User => (0, 0, 0),
                 FnSrc::Extern => (1, 0, 0),
@@ -125,35 +158,38 @@ impl Sema {
                 FnSrc::Op(t, k) => (15, t.0, k),
                 FnSrc::FnCall(k, n) => (16, 0, (k as u32) << 8 | n as u32),
                 FnSrc::ClosureOnce(t) => (17, t.0, 0),
+                FnSrc::ArrayIter(t) => (19, t.0, 0),
+                FnSrc::Ctor(t, v) => (20, t.0, v),
             };
-            e.u(k);
-            e.u(a as u64);
-            e.u(b as u64);
-            e.u(fi.file.0 as u64);
-            e.u(fi.scope.0 as u64);
-            e.n(fi.params.len());
+            r.u(k);
+            r.u(a as u64);
+            r.u(b as u64);
+            r.u(fi.file.0 as u64);
+            r.u(fi.scope.0 as u64);
+            r.n(fi.params.len());
             for p in &fi.params {
-                e.opt(p.name.map(|n| n.index() as u32));
-                e.u(p.mutable as u64);
+                r.opt(p.name.map(|n| n.index() as u32));
+                r.u(p.mutable as u64);
             }
-            e.opt(fi.self_ty.map(|t| t.0));
+            r.opt(fi.self_ty.map(|t| t.0));
             match &fi.lts {
                 Some(l) => {
-                    e.u(1);
-                    e.n(l.names.len());
+                    r.u(1);
+                    r.n(l.names.len());
                     for n in &l.names {
-                        e.u(n.index() as u64);
+                        r.u(n.index() as u64);
                     }
-                    e.n(l.self_slots.len());
+                    r.n(l.self_slots.len());
                     for &x in &l.self_slots {
-                        e.u(x as u64);
+                        r.u(x as u64);
                     }
-                    e.u(l.impl_lts as u64);
+                    r.u(l.impl_lts as u64);
                 }
-                None => e.u(0),
+                None => r.u(0),
             }
-            e.u(fi.parent_generics as u64);
-            e.bounds(&fi.bounds);
+            r.u(fi.parent_generics as u64);
+            r.bounds(&fi.bounds);
+            crate::meta::leb::bytes(&mut e.0, &r.0);
         }
         e.n(self.adtinfo.len());
         for a in &self.adtinfo {
@@ -232,6 +268,12 @@ impl Sema {
         for &(f, n) in &self.hidden {
             e.u(f.0 as u64);
             e.u(n as u64);
+        }
+        // the ADTs' bounds (G22), their hidden parameters' (G6)
+        e.n(self.adt_bounds.len());
+        for (a, bs) in &self.adt_bounds {
+            e.u(a.0 as u64);
+            e.bounds(bs);
         }
         e.n(self.std_mods.len());
         for m in &self.std_mods {
@@ -428,6 +470,57 @@ impl De<'_, '_> {
             }
         }
     }
+    /// A FnInfo record's head: the fn's source.
+    fn src(&mut self) -> FnSrc {
+        let (k, a, b) = (self.u(), self.u(), self.u());
+        let ta = self.ty_of(a);
+        match k {
+            0 => FnSrc::User,
+            1 => FnSrc::Extern,
+            2 => FnSrc::Debug(ta),
+            3 => FnSrc::StrEq,
+            4 => FnSrc::Eq(ta),
+            5 => FnSrc::Cmp(ta, b != 0),
+            6 => FnSrc::Display(ta),
+            7 => FnSrc::FmtImpl(ta, b != 0),
+            8 => FnSrc::DropGlue(ta),
+            9 => FnSrc::Entry,
+            10 => FnSrc::Instance,
+            11 => match stdsrc::INTRS.get(b as usize) {
+                Some(&k) => FnSrc::Intrinsic(k),
+                None => {
+                    self.fail();
+                    FnSrc::User
+                }
+            },
+            12 => FnSrc::Clone(ta),
+            18 => FnSrc::Hash(ta, self.ty_of(b)),
+            13 => FnSrc::Default(ta),
+            14 => FnSrc::From(ta, self.ty_of(b)),
+            15 => FnSrc::Op(ta, b),
+            16 => FnSrc::FnCall((b >> 8) as u8, b as u8),
+            17 => FnSrc::ClosureOnce(ta),
+            19 => FnSrc::ArrayIter(ta),
+            20 => FnSrc::Ctor(ta, b),
+            _ => {
+                self.fail();
+                FnSrc::User
+            }
+        }
+    }
+    /// A whole FnInfo record.
+    fn fninfo(&mut self) -> FnInfo {
+        let src = self.src();
+        let file = self.file();
+        let scope = ScopeId(self.u());
+        let k = self.n();
+        let params = (0..k).map(|_| ParamInfo { name: self.opt().map(|s| self.sym_of(s)), mutable: self.b(), sp: Sp::default() }).collect();
+        let self_ty = self.opt_ty();
+        let lts = self.b().then(|| alloc::boxed::Box::new(FnLts { names: self.syms(), self_slots: self.us(), impl_lts: self.u() }));
+        let parent_generics = self.u();
+        let bounds = self.bounds();
+        FnInfo { src, body: None, file, scope, params, self_ty, lts, parent_generics, bounds }
+    }
     fn self_kind(&mut self) -> SelfKind {
         [SelfKind::None, SelfKind::Value, SelfKind::Ref, SelfKind::RefMut][self.u() as usize & 3]
     }
@@ -459,50 +552,27 @@ impl Sema {
             self.mods.push(ModInfo { scope, parent, path, file });
         }
         let n = d.n();
-        for _ in 0..n {
-            let (k, a, b) = (d.u(), d.u(), d.u());
-            let ta = d.ty_of(a);
-            let src = match k {
-                0 => FnSrc::User,
-                1 => FnSrc::Extern,
-                2 => FnSrc::Debug(ta),
-                3 => FnSrc::StrEq,
-                4 => FnSrc::Eq(ta),
-                5 => FnSrc::Cmp(ta, b != 0),
-                6 => FnSrc::Display(ta),
-                7 => FnSrc::FmtImpl(ta, b != 0),
-                8 => FnSrc::DropGlue(ta),
-                9 => FnSrc::Entry,
-                10 => FnSrc::Instance,
-                11 => match stdsrc::INTRS.get(b as usize) {
-                    Some(&k) => FnSrc::Intrinsic(k),
-                    None => {
-                        d.fail();
-                        FnSrc::User
-                    }
-                },
-                12 => FnSrc::Clone(ta),
-                18 => FnSrc::Hash(ta, d.ty_of(b)),
-                13 => FnSrc::Default(ta),
-                14 => FnSrc::From(ta, d.ty_of(b)),
-                15 => FnSrc::Op(ta, b),
-                16 => FnSrc::FnCall((b >> 8) as u8, b as u8),
-                17 => FnSrc::ClosureOnce(ta),
-                _ => {
-                    d.fail();
-                    FnSrc::User
-                }
-            };
-            let file = d.file();
-            let scope = ScopeId(d.u());
-            let k = d.n();
-            let params = (0..k).map(|_| ParamInfo { name: d.opt().map(|s| d.sym_of(s)), mutable: d.b(), sp: Sp::default() }).collect();
-            let self_ty = d.opt_ty();
-            let lts = d.b().then(|| alloc::boxed::Box::new(FnLts { names: d.syms(), self_slots: d.us(), impl_lts: d.u() }));
-            let parent_generics = d.u();
-            let bounds = d.bounds();
-            self.fninfo.push(FnInfo { src, body: None, file, scope, params, self_ty, lts, parent_generics, bounds });
+        let mut ix = Vec::with_capacity(n);
+        // std's synthesized fns (built, in libstd.a) are found, not
+        // rebuilt (drop glue: through `tcx.drop_glue`, F's), and its
+        // FnCall impls: from each record's head
+        for i in 0..n {
+            let r = d.rd.bytes();
+            let rec = d.ok(r, b"");
+            ix.push(((rec.as_ptr() as usize).wrapping_sub(sec.as_ptr() as usize) as u32, rec.len() as u32));
+            let mut h = De { rd: Rd::new(rec), m, err: None };
+            let src = h.src();
+            if let Some(e) = h.err {
+                d.err.get_or_insert(e);
+            }
+            use FnSrc::*;
+            match src {
+                Debug(_) | Eq(_) | Cmp(..) | Display(_) | FmtImpl(..) | Clone(_) | Default(_) | From(..) | ClosureOnce(_) | Hash(..) => self.synth.push(FnId(i as u32)),
+                FnCall(k, n) => self.fn_calls.push((k, n, FnId(i as u32))),
+                _ => {}
+            }
         }
+        self.fninfo.set_lib(ix);
         let n = d.n();
         for _ in 0..n {
             let bits = d.u();
@@ -563,6 +633,12 @@ impl Sema {
             let x = (FnId(d.u()), d.u());
             self.hidden.push(x);
         }
+        let n = d.n();
+        for _ in 0..n {
+            let a = AdtId(d.u());
+            let bs = d.bounds();
+            self.adt_bounds.push((a, bs));
+        }
         self.std_mods = d.us().into_iter().map(ModId).collect();
         for f in d.us() {
             self.track_caller.insert(FnId(f));
@@ -576,21 +652,13 @@ impl Sema {
                 self.instances.insert(k, (g, args, f));
             }
         }
-        // std's symbols are taken (its fns are global in libstd.a); its
-        // generic fns are instantiated once needed (as embedded: `need`);
-        // its synthesized fns (built, in libstd.a) are found, not rebuilt
-        // (drop glue: through `tcx.drop_glue`, F's)
+        // std's symbols are taken (its fns are global in libstd.a:
+        // `unique_symbol` asks `Fns::lib_find`); its generic fns are
+        // instantiated once needed (as embedded: `need`). None is decoded
+        // here.
         for i in 0..self.tcx.fns.len() {
-            let s = self.tcx.fns[i].symbol.clone();
-            self.unique_symbol(&s);
-            if self.tcx.fns[i].generics > 0 {
+            if self.tcx.fns.generic(i) {
                 self.lazy.insert(FnId(i as u32));
-            }
-            use FnSrc::*;
-            match self.fninfo.get(i).map(|x| x.src) {
-                Some(Debug(_) | Eq(_) | Cmp(..) | Display(_) | FmtImpl(..) | Clone(_) | Default(_) | From(..) | ClosureOnce(_) | Hash(..)) => self.synth.push(FnId(i as u32)),
-                Some(FnCall(k, n)) => self.fn_calls.push((k, n, FnId(i as u32))),
-                _ => {}
             }
         }
         self.synth_done = self.synth.len();

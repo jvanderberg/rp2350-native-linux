@@ -1,0 +1,5 @@
+[1, 2, 2, 3, 3, 3]
+Last { it: 0..3, last: Some(9) } Some(9)
+11
+drop loud false
+drop loud true

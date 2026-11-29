@@ -15,7 +15,7 @@ use crate::syntax::ast::{
     PathId, SelfKind as AstSelf, UseKind, UseTreeId, VariantData,
 };
 use crate::syntax::intern::sym;
-use super::traits::{alias_arity, Bound, ImplInfo, TraitInfo, TraitItem, ALIAS, COPY, HOLE};
+use super::traits::{alias_arity, Bound, ImplInfo, TraitInfo, TraitItem, ALIAS, COPY, HOLE, OPAQUE};
 
 /// `Sized`, as `trait_ref` names it (implied, so ignored).
 const SIZED: u32 = u32::MAX - 1;
@@ -433,7 +433,16 @@ impl Sema {
         }
         let it = self.sy.intern(b"iter");
         if let Some(Def::Mod(m)) = self.lookup_in(std_sc, it, Ns::Type) {
-            self.bind_iter_lang(self.mods[m.0 as usize].scope);
+            let isc = self.mods[m.0 as usize].scope;
+            self.bind_iter_lang(isc);
+            // `std::ops::RangeInclusive` (3.7), RangeFrom, RangeTo and
+            // RangeFull (G63) are std::iter's, when std has them
+            for n in [&b"RangeInclusive"[..], b"RangeFrom", b"RangeTo", b"RangeFull"] {
+                let n = self.sy.intern(n);
+                if let Some(d @ Def::Adt(_)) = self.lookup_in(isc, n, Ns::Type) {
+                    self.define(ops_sc, n, Ns::Type, d, f, sp);
+                }
+            }
         }
         if let Some(Def::Fn(f)) = item(self, b"rt", b"sink_write", Ns::Value) {
             self.io_lang[2] = Some(f.0);
@@ -482,7 +491,8 @@ impl Sema {
         let (peq, eq, pord, ord) = (self.peq_trait, self.eq_trait, self.pord_trait, self.ord_trait);
         for a in a0..self.tcx.adts.len() {
             let info = &self.adtinfo[a];
-            let n = info.params;
+            // (the hidden parameters too, G6: derive's bounds on `I::Item`)
+            let n = self.tcx.adts[a].generics;
             let copy = info.copy_params;
             // (derived, its trait, the supertraits it needs of the type)
             let list = [
@@ -628,6 +638,19 @@ impl Sema {
             let file = self.scope_file(sc);
             self.use_tree(ast, u, sc, None, None, file, true);
         }
+        // the consts' types first: an alias's array length may name one
+        // (`type Row = [u8; N]`, G33; an alias is resolved on first use)
+        let consts = core::mem::take(&mut pend.consts);
+        for &(it, c, sc, self_ty) in consts.iter() {
+            let item = ast[it];
+            let ty = match item.kind {
+                ItemKind::Const(t, _) | ItemKind::Static(_, t, _) => t,
+                _ => continue,
+            };
+            let file = self.scope_file(sc);
+            let t = self.resolve_ty(ast, ty, sc, self_ty, file, None);
+            self.consts[c.0 as usize].ty = t;
+        }
         // the aliases: each resolved, then named by its type everywhere
         // (a use copied its Def)
         if !self.aliases.is_empty() {
@@ -645,23 +668,7 @@ impl Sema {
                 }
             }
         }
-        let consts = core::mem::take(&mut pend.consts);
-        for &(it, c, sc, self_ty) in consts.iter() {
-            let item = ast[it];
-            let ty = match item.kind {
-                ItemKind::Const(t, _) | ItemKind::Static(_, t, _) => t,
-                _ => continue,
-            };
-            let file = self.scope_file(sc);
-            let t = self.resolve_ty(ast, ty, sc, self_ty, file, None);
-            self.consts[c.0 as usize].ty = t;
-        }
         let adts = core::mem::take(&mut pend.adts);
-        self.in_adt = true;
-        for &(it, a, sc) in adts.iter() {
-            self.adt_header(ast, it, a, sc);
-        }
-        self.in_adt = false;
         // each trait's parameter count, `= Self` defaults and associated
         // type names first: other traits' headers may name it (a std
         // file's `trait Step: PartialOrd`, before cmp's header)
@@ -682,16 +689,30 @@ impl Sema {
             (ti.declared, ti.generics, ti.self_defaults, ti.own_assoc) = (d, d + assoc.len() as u32, defs, assoc.len() as u32);
             ti.assoc = assoc;
         }
-        // the ADTs' parameter bounds (G22), once traits' arities are known
+        // the ADTs' parameter bounds (G22), once traits' arities are known;
+        // their associated types hidden parameters after the written ones
+        // (G6: `struct P<I: Iterator> { x: Option<I::Item> }` is `P<I,
+        // I::Item>`), named in the scope the fields are resolved in
+        let mut scs = Vec::new();
         for &(it, a, sc) in adts.iter() {
-            let (ItemKind::Struct(g, _) | ItemKind::Enum(g, _)) = ast[it].kind else { continue };
+            let (ItemKind::Struct(g, _) | ItemKind::Enum(g, _)) = ast[it].kind else {
+                scs.push(sc);
+                continue;
+            };
             let file = self.scope_file(sc);
-            let (_, _, copy, bs) = self.generic_bounds(ast, g, sc, sc, 0, None, false, file);
+            let (fsc, n, copy, bs) = self.generic_bounds(ast, g, sc, sc, 0, None, true, file);
             self.adtinfo[a.0 as usize].copy_params = copy;
+            self.tcx.adts[a.0 as usize].generics = n;
             if !bs.is_empty() {
                 self.adt_bounds.push((a, bs));
             }
+            scs.push(fsc);
         }
+        self.in_adt = true;
+        for (&(it, a, _), &sc) in adts.iter().zip(scs.iter()) {
+            self.adt_header(ast, it, a, sc);
+        }
+        self.in_adt = false;
         for (it, t, sc, prefix) in core::mem::take(&mut pend.traits).into_iter() {
             self.trait_header(ast, it, t, sc, &prefix, pend);
         }
@@ -735,6 +756,16 @@ impl Sema {
         for pf in core::mem::take(&mut pend.fns).into_iter() {
             let tc = tc_decls.contains(&pf.f) || tc_impl.contains(&pf.f) || !pf.decl && self.word_attr(ast, ast[pf.it].attrs, b"track_caller");
             self.fn_header(ast, &pf, pf.il.map(|i| &impl_lts[i as usize]));
+            if matches!(self.fninfo[pf.f.0 as usize].src, FnSrc::Extern) {
+                // 3.8: scalars and raw pointers only
+                let fd = self.tcx.func(pf.f);
+                let unit = self.p.unit;
+                let scalar = |t: TyId| t == unit || matches!(self.tcx.kind(t), TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::RawPtr(..) | TyKind::Never);
+                if fd.generics > 0 || !fd.params.iter().chain([&fd.ret]).all(|&t| scalar(t)) {
+                    let f = self.fninfo[pf.f.0 as usize].file;
+                    self.unsupported(f, ast[pf.it].sp, "an `extern` fn whose parameters or result aren't scalars or raw pointers");
+                }
+            }
             if tc {
                 // the hidden location parameter
                 let loc = self.p.ptr_c;
@@ -903,7 +934,36 @@ impl Sema {
                 }
                 ItemKind::Union(..) => self.unsupported(file, sp, "a union"),
                 ItemKind::ExternCrate(_) => self.unsupported(file, sp, "`extern crate`"),
-                ItemKind::ForeignMod(..) => self.unsupported(file, sp, "an `extern` block"),
+                // contract 3.8: `extern "C" { fn f(..) -> R; }`
+                ItemKind::ForeignMod(abi, fs) if abi.is_none_or(|a| a == sym::C) && !in_body => {
+                    for &fi in ast.list(fs) {
+                        let fit = ast[fi];
+                        let ItemKind::Fn(fd) = fit.kind else {
+                            self.unsupported(file, fit.sp, "this item in an `extern` block");
+                            continue;
+                        };
+                        let name = fit.name.unwrap_or(sym::UNDERSCORE);
+                        let f = self.new_fn(ast, fi, fd, name, prefix, file, scope, None);
+                        // its symbol: the name, or `#[link_name = "sym"]`'s
+                        let mut symbol = String::from(self.sy.str(name));
+                        for a in ast.list(fit.attrs) {
+                            if let AttrKind::Normal { meta: Some(m), .. } = a.kind {
+                                if let Meta::NameValue(p, v) = ast[m] {
+                                    if self.path_is(ast, p, b"link_name") {
+                                        let t = self.lit_text(file, ast[v].sp);
+                                        symbol = String::from(core::str::from_utf8(t.get(1..t.len().saturating_sub(1)).unwrap_or(b"")).unwrap_or(""));
+                                    }
+                                }
+                            }
+                        }
+                        let fdef = &mut self.tcx.fns[f.0 as usize];
+                        (fdef.kind, fdef.symbol) = (FnKind::Extern, symbol);
+                        self.fninfo[f.0 as usize].src = FnSrc::Extern;
+                        self.define(scope, name, Ns::Value, Def::Fn(f), file, fit.sp);
+                        pend.fns.push(PendFn { it: fi, f, sc: scope, self_ty: None, il: None, ig: (0, 0), bounds: Vec::new(), decl: true });
+                    }
+                }
+                ItemKind::ForeignMod(..) => self.unsupported(file, sp, "this `extern` block"),
                 ItemKind::Macro(_) => self.unsupported(file, sp, "a macro definition or item macro"),
                 ItemKind::Err => {}
             }
@@ -969,12 +1029,19 @@ impl Sema {
         let gs = ast.generics(g);
         let mut copy = 0u64;
         let mut out = Vec::new();
-        let mut n = 0u32;
+        // the written parameters, then the bounds' associated types, each
+        // named once its bound is (`I: Iterator, F: FnMut(I::Item)`)
+        let mut n = ast.list(gs.params).iter().filter(|gp| matches!(gp.kind, GenericParamKind::Type(..))).count() as u32;
+        let mut k = 0u32;
         for gp in ast.list(gs.params) {
             if let GenericParamKind::Type(bounds, _) = gp.kind {
-                let t = self.ty(TyKind::Param(base + n));
+                let t = self.ty(TyKind::Param(base + k));
+                let from = out.len();
                 copy |= self.param_bounds(ast, bounds, t, sc, self_ty, file, gp.sp, &mut out);
-                n += 1;
+                k += 1;
+                if assoc {
+                    self.name_assoc(&mut out, from, parent, &mut sc, base, &mut n);
+                }
             }
         }
         // `where` bounds: on parameters, then (once the bounds' associated
@@ -1009,33 +1076,63 @@ impl Sema {
                     },
                     _ => continue,
                 };
+                let from = out.len();
                 copy |= self.param_bounds(ast, bounds, pt, sc, self_ty, file, sp, &mut out);
-            }
-            if !assoc {
-                continue;
-            }
-            // a bound's associated types (`T: Deref`'s Target): fresh
-            // parameters after the written ones, named `T::Target` here
-            for b in out.iter_mut() {
-                for k in 0..b.args.len() {
-                    if let TyKind::Param(h) = *self.kind(b.args[k]) {
-                        if h >= HOLE {
-                            if sc == parent {
-                                let m = self.module_of(parent);
-                                sc = self.new_scope(Some(parent), m);
-                            }
-                            let p = self.ty(TyKind::Param(base + n));
-                            n += 1;
-                            b.args[k] = p;
-                            let name = self.traits[b.tr as usize].assoc[(h - HOLE) as usize];
-                            let owner = self.assoc_owner(b, k);
-                            self.assoc_env.push((sc, owner, name, p));
-                        }
-                    }
+                if assoc {
+                    self.name_assoc(&mut out, from, parent, &mut sc, base, &mut n);
                 }
             }
         }
         (sc, n, copy, out)
+    }
+
+    /// Bounds `bs`' associated types (`T: Deref`'s Target): fresh
+    /// parameters from `base + n`, after the written ones, named `T::Target`
+    /// in `sc` (made a scope of its own under `parent` first).
+    fn name_assoc(&mut self, bs: &mut [Bound], from: usize, parent: ScopeId, sc: &mut ScopeId, base: u32, n: &mut u32) {
+        for i in from..bs.len() {
+            for k in 0..bs[i].args.len() {
+                let TyKind::Param(h @ HOLE..) = *self.kind(bs[i].args[k]) else { continue };
+                // G13: the same supertrait's associated type at another bound
+                // on the type (`I: ExactSizeIterator + DoubleEndedIterator`'s
+                // Item): its parameter, or the type written there
+                let key = self.assoc_key(&bs[i], k);
+                if let Some(t) = bs.iter().flat_map(|b| (0..b.args.len()).map(move |q| (b, q))).find(|&(b, q)| !matches!(*self.kind(b.args[q]), TyKind::Param(HOLE..)) && self.assoc_key(b, q) == key).map(|(b, q)| b.args[q]) {
+                    bs[i].args[k] = t;
+                    continue;
+                }
+                if *sc == parent {
+                    let m = self.module_of(parent);
+                    *sc = self.new_scope(Some(parent), m);
+                }
+                let p = self.ty(TyKind::Param(base + *n));
+                *n += 1;
+                bs[i].args[k] = p;
+                let name = self.traits[bs[i].tr as usize].assoc[(h - HOLE) as usize];
+                self.assoc_env.push((*sc, key.2, name, p));
+            }
+        }
+    }
+
+    /// Bound `b`'s argument `k`, an associated type, as (the trait and
+    /// position it is declared at: its own, or a Self supertrait's; the
+    /// type it is of).
+    #[inline(never)]
+    fn assoc_key(&self, b: &Bound, k0: usize) -> (u32, usize, TyId) {
+        let (mut tr, mut k) = (b.tr, k0);
+        'up: loop {
+            let ti = &self.traits[tr as usize];
+            if k >= (ti.declared + ti.own_assoc) as usize {
+                for s in ti.supers.iter() {
+                    if let (Some(j), TyKind::Param(0)) = (s.args.iter().position(|&a| *self.kind(a) == TyKind::Param(1 + k as u32)), self.kind(s.ty)) {
+                        (tr, k) = (s.tr, j);
+                        continue 'up;
+                    }
+                }
+            }
+            break;
+        }
+        (tr, k, self.assoc_owner(b, k0))
     }
 
     /// `T::Name` (ast type `t`) as a parameter's associated type, if it is one.
@@ -1118,6 +1215,41 @@ impl Sema {
         b.ty
     }
 
+    /// G6: ADT `a`'s hidden parameters (its bounds' associated types:
+    /// `Peekable<I>`'s `I::Item`) after the `args` written, each the
+    /// projection: a parameter's bound's in `scope`, an impl's for a known
+    /// type, else a fresh variable (unit outside a body).
+    pub fn adt_hidden(&mut self, a: AdtId, args: &mut Vec<TyId>, scope: ScopeId, mut inf: Option<&mut Infer>) {
+        let (n, g) = (self.adtinfo[a.0 as usize].params as usize, self.tcx.adts[a.0 as usize].generics as usize);
+        if g <= n || args.len() != n {
+            return;
+        }
+        let bs = self.adt_bounds.iter().find(|x| x.0 == a).map(|x| x.1.clone()).unwrap_or_default();
+        args.resize(g, self.p.unit);
+        for b in bs {
+            let d = self.traits[b.tr as usize].declared as usize;
+            for j in d..b.args.len() {
+                let TyKind::Param(p) = *self.kind(b.args[j]) else { continue };
+                let p = p as usize;
+                if p < n || p >= g {
+                    continue;
+                }
+                let owner = self.assoc_owner(&b, j);
+                let owner = self.tcx.subst(owner, args);
+                let name = self.traits[b.tr as usize].assoc.get(j - d).copied();
+                let v = match (matches!(self.kind(owner), TyKind::Param(_)), inf.as_ref().is_some_and(|i| i.has_vars(&self.tcx, owner))) {
+                    (true, _) => name.and_then(|x| self.assoc_named(scope, owner, x)),
+                    (_, true) => None,
+                    _ => {
+                        let pre: Vec<TyId> = b.args[..d].iter().map(|&x| self.tcx.subst(x, args)).collect();
+                        self.project(owner, b.tr, &pre, j, &[])
+                    }
+                };
+                args[p] = v.or_else(|| inf.as_deref_mut().map(|i| i.new_var(super::infer::VarKind::Gen))).unwrap_or(self.p.unit);
+            }
+        }
+    }
+
     /// An alias's type: `t` itself, or (a marker, `Param(ALIAS + k)`)
     /// alias k's, resolved now if it isn't yet: over its own parameters,
     /// `Param(0..)`.
@@ -1125,19 +1257,19 @@ impl Sema {
         let TyKind::Param(p @ ALIAS..HOLE) = *self.kind(t) else { return t };
         let k = (p - ALIAS) as usize;
         let (it, sc, done) = self.aliases[k];
+        // (resolved: std's too, whose item is in std's Ast, not this one)
+        if let Some(r) = done.filter(|&r| r != t) {
+            return r;
+        }
         let item = ast[it];
         let file = self.scope_file(sc);
         let err = self.p.unit;
         // (its own marker while it is resolved: met again, a cycle)
-        match done {
-            Some(r) if r == t => {
-                let m = cat(&["cycle detected when expanding type alias `", self.sy.str(item.name.unwrap_or(sym::UNDERSCORE)), "`"]);
-                self.error(file, item.sp, Some("E0391"), m);
-                self.aliases[k].2 = Some(err);
-                return err;
-            }
-            Some(r) => return r,
-            None => {}
+        if done.is_some() {
+            let m = cat(&["cycle detected when expanding type alias `", self.sy.str(item.name.unwrap_or(sym::UNDERSCORE)), "`"]);
+            self.error(file, item.sp, Some("E0391"), m);
+            self.aliases[k].2 = Some(err);
+            return err;
         }
         let ItemKind::TypeAlias(ta) = item.kind else { return err };
         let ta = ast[ta];
@@ -1496,10 +1628,11 @@ impl Sema {
                     }
                     Some(Def::Adt(a)) if self.tcx.adt(a).kind == AdtKind::Enum => {
                         let n = self.tcx.adt(a).variants.len();
-                        for v in 0..n {
-                            let name = self.tcx.adt(a).variants[v].name;
-                            if self.lookup_in(scope, name, Ns::Value).is_none() {
-                                self.define(scope, name, Ns::Value, Def::Variant(a, v as u32), file, tree.sp);
+                        // (both namespaces, as rustc: `B { x }` is a type path, G47)
+                        for v in 0..n * 2 {
+                            let (name, ns) = (self.tcx.adt(a).variants[v / 2].name, [Ns::Value, Ns::Type][v % 2]);
+                            if self.lookup_in(scope, name, ns).is_none() {
+                                self.define(scope, name, ns, Def::Variant(a, v as u32 / 2), file, tree.sp);
                             }
                         }
                     }
@@ -1961,7 +2094,7 @@ impl Sema {
                 let pre: Vec<TyId> = b.args[..sd].iter().map(|&t| self.tcx.subst(t, &sargs)).collect();
                 for j in sd..b.args.len() {
                     let TyKind::Param(p) = *self.kind(b.args[j]) else { continue };
-                    let v = self.project(bt, b.tr, &pre, j, &env).unwrap_or(self.p.unit);
+                    let v = self.project_in(bt, b.tr, &pre, j, &env, self.impls[i].copy_params).unwrap_or(self.p.unit);
                     self.impls[i].trait_args[p as usize - 1] = v;
                     let name = self.traits[b.tr as usize].assoc[j - sd];
                     self.assoc_env.push((isc, bt, name, v));
@@ -2119,6 +2252,9 @@ impl Sema {
         if decl.quals.is_async {
             self.unsupported(file, item.sp, "an `async fn`");
         }
+        if decl.quals.is_unsafe {
+            self.unsafe_fns.insert(f);
+        }
         if decl.quals.abi.is_some() || decl.variadic {
             self.unsupported(file, item.sp, "an `extern` function");
         }
@@ -2146,12 +2282,31 @@ impl Sema {
                     ParamInfo { name: Some(name), mutable: mutbl == Mutability::Mut, sp: pat.sp }
                 }
                 PatKind::Wild => ParamInfo { name: None, mutable: false, sp: pat.sp },
+                // G77: a pattern, parsed and bound with the body
+                _ if decl.body.is_some() => {
+                    self.param_pats.push((f, infos.len() as u32, pat.sp));
+                    ParamInfo { name: None, mutable: false, sp: pat.sp }
+                }
                 _ => {
                     self.unsupported(file, pat.sp, "a pattern in a parameter");
                     ParamInfo { name: None, mutable: false, sp: pat.sp }
                 }
             };
             infos.push(info);
+        }
+        // G35: `-> impl Tr` (a crate's fn, not a trait's): `Param(OPAQUE + k)`
+        // until its body gives its type
+        if let Some(mut t) = decl.ret.filter(|_| !pf.decl && !self.is_std_file(file) && !self.trait_decls.contains_key(&f)) {
+            while let ast::TyKind::Paren(x) = ast[t].kind {
+                t = x;
+            }
+            if let ast::TyKind::ImplTrait(bs) = ast[t].kind {
+                let m = self.ty(TyKind::Param(OPAQUE + self.opaques.len() as u32));
+                let mut ob = Vec::new();
+                self.param_bounds(ast, bs, m, sc, self_ty, file, ast[t].sp, &mut ob);
+                self.opaques.push((f, ob, 0));
+                self.impl_params.push((t, m));
+            }
         }
         let ret = match decl.ret {
             Some(t) => self.resolve_ty(ast, t, sc, self_ty, file, None),
@@ -2441,6 +2596,7 @@ impl Sema {
                                 return err;
                             }
                         }
+                        self.adt_hidden(a, &mut args, scope, inf.as_deref_mut());
                         self.ty(TyKind::Adt(a, args))
                     }
                     Some(_) => {
@@ -2894,12 +3050,10 @@ impl Sema {
     }
 
     fn lt_path(&mut self, ast: &Ast, p: PathId, ty: TyId, cx: &mut Lts, file: FileId, sp: Sp) {
-        let (a, args) = match self.kind(ty) {
-            TyKind::Adt(a, args) => (*a, args.clone()),
-            _ => return self.lt_fill(ty, cx, file, sp),
-        };
         let segs = ast.list(ast[p].segs);
         let Some(last) = segs.last().copied() else { return };
+        // `Self`: the impl's self type's slots, an ADT or not (G44: `impl<'a>
+        // D for &'a str`'s `-> Self`)
         if segs.len() == 1 && last.name == sym::SELF_UPPER && last.args.is_none() {
             let ss = cx.self_slots;
             if ss.len() as u32 == self.slot_count(ty) {
@@ -2909,6 +3063,10 @@ impl Sema {
             }
             return;
         }
+        let (a, args) = match self.kind(ty) {
+            TyKind::Adt(a, args) => (*a, args.clone()),
+            _ => return self.lt_fill(ty, cx, file, sp),
+        };
         self.lt_seg(ast, last, a, args, cx, file, sp);
     }
 

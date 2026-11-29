@@ -24,6 +24,9 @@ pub enum CVal {
     Agg(Vec<CVal>),
     /// An enum variant and its fields.
     Variant(u32, Vec<CVal>),
+    /// `&x` (G58): the address of x's own static data, with its length
+    /// for a slice (`&[1, 2]` at `&[u8]`).
+    Ref(DataId, Option<u32>),
 }
 
 /// The range of an integer type.
@@ -147,6 +150,8 @@ impl Sema {
             (CVal::Float(f), TyKind::Float(crate::ty::FloatTy::F32)) => DataVal::Float((*f as f32).to_bits() as u64),
             (CVal::Float(f), _) => DataVal::Float(f.to_bits()),
             (CVal::Str(d), _) => DataVal::Str(*d),
+            (CVal::Ref(d, None), _) => DataVal::Ref(*d),
+            (CVal::Ref(d, Some(n)), _) => DataVal::Agg(alloc::vec![DataVal::Ref(*d), DataVal::Int(*n as u64)]),
             (CVal::Agg(xs), TyKind::Tuple(ts)) => DataVal::Agg(xs.iter().zip(ts.iter()).map(|(x, &t)| self.data_val(x, t)).collect()),
             (CVal::Agg(xs), TyKind::Array(e, _)) => DataVal::Agg(xs.iter().map(|x| self.data_val(x, e)).collect()),
             (CVal::Agg(xs), TyKind::Adt(a, args)) => DataVal::Agg(xs.iter().enumerate().map(|(i, x)| {
@@ -419,12 +424,24 @@ impl Sema {
                     Some(&TyKind::Ref(_, t)) => Some(t),
                     _ => None,
                 };
-                let (v, t) = self.ev(ast, x, cx, inner)?;
+                // (`&[..]` at a slice type: an array, of the slice's elements)
+                let slice = inner.and_then(|t| match *self.kind(t) {
+                    TyKind::Slice(e) => Some(e),
+                    _ => None,
+                });
+                let hint = slice.map(|e| self.ty(TyKind::Array(e, 0))).or(inner);
+                let (v, t) = self.ev(ast, x, cx, hint)?;
                 if t == self.p.str_ref {
                     return Some((v, t));
                 }
-                self.unsupported(cx.file, sp, "a reference in a constant");
-                None
+                // G58: x's value as static data of its own
+                let val = self.data_val(&v, t);
+                let d = self.tcx.add_data(DataDef::Static { ty: t, val });
+                let (n, t) = match (slice, self.kind(t)) {
+                    (Some(e), &TyKind::Array(e2, n)) if e == e2 => (Some(n), self.ty(TyKind::Slice(e))),
+                    _ => (None, t),
+                };
+                Some((CVal::Ref(d, n), self.ty(TyKind::Ref(Mutbl::Not, t))))
             }
             ExprKind::Index(base, idx) => {
                 let (bv, bt) = self.ev(ast, base, cx, None)?;
@@ -517,7 +534,7 @@ impl Sema {
                 }
             }
         }
-        alloc::vec![self.p.never; self.adtinfo[a.0 as usize].params as usize]
+        alloc::vec![self.p.never; self.tcx.adts[a.0 as usize].generics as usize]
     }
 
     /// A literal's value; `neg`: under a unary `-`.

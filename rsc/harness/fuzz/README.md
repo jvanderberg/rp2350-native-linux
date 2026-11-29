@@ -22,7 +22,10 @@ operations; default: chosen per seed from 0 to 0.08), `--max-reduce N`
 `--rsc-flags "-Z regalloc=off"` (or `RSC_FLAGS`), `--drop 0|1` (non-Copy
 types, moves and Drop in no or every program; default half), `--m5`
 (generics and traits), `--m6` (closures), `--m7` (iterators, sorts and
-HashMap; implies `--m6`). `FUZZ_TIMEOUT` is
+HashMap; implies `--m6`), `--num` (the primitive types' methods), `--enums`
+(enum, Option and Result values and returns three times as often, and 2-4
+more enums of up to two words: a tag and one word of payload), `--io` (stdin,
+`env::args`, fs, io::Error, `process::exit`; below). `FUZZ_TIMEOUT` is
 qemu's timeout per program (default 10 s); `RSC_HOST` is the rsc-host to
 test (default `rsc/target/release/rsc-host`), to check a finding against
 another branch's build.
@@ -34,20 +37,12 @@ when the fix is merged. Now: tuple `!=` (rustc 1.97 calls each element's
 `ne`, rsc `eq`, on purpose: bug 18's fix, b6a8548, covers arrays, slices
 and Vecs): no `==`/`!=` (or `same`/`differ`, `PartialEq::eq`/`ne`) on a
 type that reaches a hand PartialEq with its own `ne` through a tuple
-(`ne_split`). From M6 (`--m6`), with their found/ entries: a generic call's result called
-in place (`keep(|x: i64| x)(1)`: `keep-call`; not generated), and `R` of
-`F: Fn(A) -> R` when F isn't a closure literal (`h.run(x) as u64`:
-`bound-output`; gen.py binds the result to a typed local). From M7 (`--m7`): the item
-of an adapter left `_` in a for loop or `it.next()` (`for x in w.iter().take(2)`:
-`for-projection`, the plan's G26; gen.py runs a `while let` over `next()` with a typed
-`let` of the item), a closure parameter after an adapter (`.take(2).map(|x| x as u8)`:
-`adapter-item`; gen.py annotates it), anything but a consumer after `copied()`/`cloned()`
-(`copied-adapter`; gen.py writes `.map(|y: &E| *y)`), and a map, filter_map or flat_map
-after a filter_map (`filtermap-map`; not generated), and Zip's extra `next()` on its first
-iterator after the second ends, where rustc's TrustedRandomAccess path makes none
-(`zip-extra-next`; no zip after a printing map; gated only, not in KNOWN: its
-output signature would hide other laziness bugs). Not yet in rsc's std,
-so made only with `--known-triggers`: `f32::max`/`min`.
+(`ne_split`). At 0ea0dd7 KNOWN is empty: keep-call, bound-output,
+for-projection, adapter-item, copied-adapter, filtermap-map, from-run,
+euclid-track-caller and zip-extra-next are fixed and retired. Still gated
+in gen.py: a wide char only as an escape (`wide-char-column`, won't fix
+for M6), and no step_by after a printing map (`stepby-fold`, G99: a
+wrong-output, which KNOWN, matching only rejects, can't hold).
 
 ## How a batch runs
 
@@ -218,6 +213,13 @@ return-position `impl Fn` and capture-free closures coerced to `fn`
 pointers (out of scope for M6: docs/rsc-m6-closures-borrowck.md
 section 7), and iterators (`--m7`).
 
+From 61fafed (std's 3.7, G34), with `--m7`: `a..=b` as a source (up to
+MAX, and empty) and as a value (Debug, `contains`, `is_empty`, `start`,
+`end`, then `count`, `rev`, `step_by`, `sum`), str's `lines`,
+`split_whitespace`, `split`, `chars().rev()`, `char_indices`, `bytes`;
+and everywhere, `(LIT op x) as T` with LIT unsuffixed (its type from x).
+Not generated: `.join` (G38).
+
 `--m7`: iterators over std-lite's `iter.rs`, each statement in a block
 of its own. Sources: ranges, `.iter()` of a slice, array or Vec local,
 `.into_iter()` of a Vec, `.iter_mut()` (then a map that assigns
@@ -248,6 +250,47 @@ Not generated: `inspect` (not in std-lite), `wrapping_add`/`wrapping_mul`
 arrays by value (`IntoIterator` for `[T; N]` needs const generics, G3),
 and rev after copied/cloned or filter_map (no DoubleEndedIterator in
 std-lite, G10, G19).
+
+`--num`: the primitive types' methods of plan 3.6 in expressions:
+wrapping, saturating, checked (`unwrap_or`, a match, `is_some`; under
+the hazard rate `unwrap`, a None panics at the user's line) and
+overflowing (`.0`, `.1`) add, sub and mul (checked div and rem too),
+`pow` on a masked base and exponent, `abs_diff`, `div_euclid` and
+`rem_euclid` (under the hazard rate by a parameter: zero, and MIN by
+-1), `count_ones`, `leading_zeros`, `trailing_zeros`, `abs` (of `x >>
+1`), `signum`, `is_positive`, `is_negative`, `is_power_of_two`; f32 and
+f64 `abs`, `floor`, `ceil`, `round`, `trunc`, `signum`, `min`, `max`,
+`powi`, `is_nan`, and NAN and the infinities; char `to_ascii_uppercase`
+and `lowercase`, `char::from_digit`, `is_digit`, `to_digit`, the Unicode
+classes (`is_alphabetic`, `is_numeric`, `is_alphanumeric`,
+`is_whitespace`, `is_uppercase`, `is_lowercase`) and the `is_ascii_*`
+family over a set of edge characters (titlecase, Roman numerals,
+non-ASCII digits and spaces, U+10FFFF; a wide char only as an escape:
+`wide-char-column`, rustc counts it as two columns in a panic's location;
+won't fix (M6): rsc counts columns in chars, rustc in display width). Not generated: what panics inside
+core (`pow` and `abs` overflow, a radix over 36), whose location is
+core's in rustc and std-lite's in rsc.
+
+`--io`: the program's input in its header, as run.sh's corpus has it:
+`//@ run-args: ..` (0-4 words) and `//@ stdin: "<JSON string>"` (empty,
+`\r\n` lines, no final newline, odd words); fuzz.py writes them to the
+batch's `in/NAME.args` and `in/NAME.stdin`, which in-container.sh's
+run() passes (each run in a fresh, empty cwd). The ordinary program is
+`main_body()`; `fn main() -> io::Result<()>` calls it, then in a random
+order: `env::args()` (collect, `skip(1)`, `nth`, `count`, parse),
+stdin (`read_line` up to EOF, `lines()` with `?`, `split_whitespace` and
+`parse::<i64>` with ParseIntError's Display, `read_to_string`; str's
+`lines()` and `split_whitespace()`: `IoGen.STR_ITER`, on since 61fafed), fs in the
+cwd (`fs::write`, `read_to_string`, `File::open` with `BufReader::lines`,
+`BufWriter` with `write!`/`writeln!` dropped then read back,
+`write_all`, `remove_file` then a read's io::Error Display, Debug and
+`kind()`), and a missing file through `?` in a helper (Display, Debug,
+`kind() == NotFound`). It ends `Ok(())`, or `process::exit(0..9)`, or
+`?` on a missing file (exit 1 and `Error: ..` on stderr). fuzz.py
+compares the exit code when both exit non-zero without a panic
+(wrong-outcome "exit status"). With `--io`, a separate random stream
+makes the io part, so the rest of the program is that of the seed
+without it.
 
 Range-fact hazards (with the hazard rate): raw checks at their edge,
 where a bounds or overflow check rsc may drop must stay: `for i in

@@ -190,7 +190,10 @@ closures).
 derives it (fields in order, and an enum's discriminant first as an isize),
 synthesized like derive(PartialEq). That's lang ids for Hash and `Hash::hash`.
 
-### 3.4 `dyn Trait` (drafted later, then frozen)
+### 3.4 `dyn Trait` (frozen 2026-11-29: docs/rsc-m6-dyn-draft.md)
+
+**Frozen** as docs/rsc-m6-dyn-draft.md (S's draft with the coordinator's
+and C's changes; budget S 4.5 KB, C 1.2 KB). The original brief:
 
 This comes after closures. S drafts its contract once closures are merged;
 the coordinator reviews it, asks C for codegen review, then freezes it here.
@@ -414,6 +417,29 @@ hit. It comes after io/fs/env, in this order:
 
 L reports the std.rmeta size for each item.
 
+### 3.8 Calling C: `extern "C"` declarations (S, C)
+
+Added 2026-11-29, so that on-device programs can reach the OS (terminal
+raw mode, poll, clocks) through a small C helper, as the stackfall port
+needs. It stays valid Rust, so the same source builds with rustc and libc.
+- **The syntax:** `extern "C" { fn name(a: T, ..) -> R; }` blocks, and
+  `unsafe extern "C" { .. }` (2024). Every parameter and the result are
+  scalars: integers, bool, char, f32, f64, raw pointers (`*const T`,
+  `*mut T`) or `()`. Other types are "unsupported" (no `#[repr(C)]`
+  structs in M6). No variadics, no statics, and no `#[link]` (ignored).
+- **Sema (S):** each one becomes a FnDef with `FnSrc::Extern`. Its symbol is
+  the name, unmangled, and `#[link_name = ".."]` overrides it. A call needs
+  `unsafe`, or it's E0133.
+- **Codegen (C):** a call to the symbol with the same AAPCS lowering that
+  runtime calls use (i64 in r0:r1, and so on), and an undefined symbol in
+  the object. The fn takes no part in mono or .rmeta.
+- **The driver (C):** `rsc prog.rs helper.c other.o -o prog` passes the extra
+  `.c` and `.o` inputs to the board's cc at link time, and rsc-host passes
+  them to the cross cc the same way.
+- **Tests:** run-pass `ffi_*` calls libc's own functions (`abs`, `strlen`
+  over a `*const u8`, `getpid` as a value only), so the oracle needs no
+  helper. The driver test links a `.c`.
+
 ## 4. Budgets (board text)
 
 M5 left 537 KiB of the 768 KiB budget used.
@@ -428,6 +454,8 @@ M5 left 537 KiB of the 768 KiB budget used.
 | C: vtables, virtual calls, Box<dyn> drop | about 3 KB | set with 3.4 |
 | S: 3.5 intrinsics, the write!-into-io::Write hook, type aliases (G21) | about 2.5 KB | 3 KB |
 | C: 3.5 runtime | 0 B (librsrt.a is on the SD card) | — |
+| S: 3.8 extern "C" | about 600 B | 1 KB |
+| C: 3.8 extern calls and the driver's extra inputs | about 300 B | 600 B |
 | L | 0 B (std is std.rmeta and libstd.a, on the SD card) | — |
 
 L reports std.rmeta and libstd.a growth instead. Per-fn libstd.a members

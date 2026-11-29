@@ -29,6 +29,9 @@ pub const COPY: u32 = u32::MAX;
 pub const HOLE: u32 = 0xFFFF_0000;
 /// `Param(ALIAS + k)`: type alias k's Def until it is resolved (G21).
 pub const ALIAS: u32 = 0xFF00_0000;
+/// `Param(OPAQUE + k)`: `Sema::opaques[k]`'s `-> impl Tr` until its fn's
+/// body gives its type (G35).
+pub const OPAQUE: u32 = 0xFE00_0000;
 
 /// A generic alias's parameter count: its type's highest `Param`, + 1.
 pub fn alias_arity(tcx: &Tcx, t: TyId) -> u32 {
@@ -216,7 +219,10 @@ fn ov(tcx: &Tcx, a: TyId, b: TyId, ba: &mut [Option<TyId>], bb: &mut [Option<TyI
             }
         }
     }
-    if a == b {
+    // (the same type with parameters is two impls' different ones, but in
+    // a second use's comparison, both one impl's: G9, `Ext<T> for V<T>`
+    // beside `Ext<&T> for V<T>`)
+    if a == b && (ba.is_empty() && bb.is_empty() || !any_param(tcx, a, &|_| true)) {
         return true;
     }
     let all = |xs: &[TyId], ys: &[TyId], ba: &mut [Option<TyId>], bb: &mut [Option<TyId>]| xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(&x, &y)| ov(tcx, x, y, ba, bb));
@@ -312,7 +318,7 @@ impl Sema {
             if binds.iter().any(|b| b.is_none()) {
                 // a parameter only an associated type binds (`impl<T: Deref>
                 // .. for W<T>`'s Target): its bound's projection
-                self.bind_projections(&bounds, &mut binds, env, depth);
+                self.bind_projections(&bounds, &mut binds, env, copy, depth);
             }
             let Some(iargs) = binds.into_iter().collect::<Option<Vec<TyId>>>() else { continue };
             let icopy = self.impls[i].copy_params;
@@ -348,6 +354,22 @@ impl Sema {
         }
         if Some(tr) == self.from_trait && args.len() == 1 && lossless(&self.tcx, args[0], ty) {
             return Some(Sel::Builtin);
+        }
+        // `Vec::from([1, 2])`, a HashMap's or HashSet's: as their
+        // FromIterator over the array's IntoIterator
+        if let (true, Some(&TyKind::Array(el, _))) = (Some(tr) == self.from_trait, args.first().map(|&a| self.tcx.kind(a))) {
+            if self.from_array_elem(ty) == Some(el) {
+                if let Some(Def::Trait(fi)) = self.std_item(b"iter", b"FromIterator", Ns::Type) {
+                    return self.select_depth(ty, fi, &[el], env, copy, depth + 1).map(|_| Sel::Builtin);
+                }
+            }
+        }
+        // an array's, by value or reference (G3a), its Item and IntoIter
+        // its equivalent's (project)
+        if Some(tr) == self.iter_lang[2] {
+            if let Some(e) = self.array_iter(ty) {
+                return self.select_depth(e, tr, args, env, copy, depth + 1).map(|_| Sel::Builtin);
+            }
         }
         if self.is_cmp_trait(tr) && (self.traits[tr as usize].generics == 0 || args == [ty]) && self.eq_builtin(ty, tr, env, copy, depth) {
             return Some(Sel::Builtin);
@@ -464,7 +486,7 @@ impl Sema {
 
     /// Binds the impl parameters in `binds` that only appear as a bound's
     /// associated type argument, from that bound's projection.
-    fn bind_projections(&mut self, bounds: &[Bound], binds: &mut [Option<TyId>], env: &[Bound], depth: u32) {
+    fn bind_projections(&mut self, bounds: &[Bound], binds: &mut [Option<TyId>], env: &[Bound], copy: u64, depth: u32) {
         let holes: Vec<TyId> = (0..binds.len()).map(|k| self.tcx.intern(TyKind::Param(HOLE + k as u32))).collect();
         for b in bounds {
             let d = self.traits[b.tr as usize].declared as usize;
@@ -478,7 +500,7 @@ impl Sema {
             // T`, FilterMap's `F: FnMut(I::Item) -> Option<B>`)
             for (k, &a) in b.args.iter().enumerate().skip(d) {
                 if any_param(&self.tcx, a, &|p| binds.get(p as usize) == Some(&None)) {
-                    if let Some(v) = self.project_depth(bt, b.tr, &pre, k, env, depth + 1) {
+                    if let Some(v) = self.project_depth(bt, b.tr, &pre, k, env, copy, depth + 1) {
                         match_ty(&self.tcx, a, v, binds);
                     }
                 }
@@ -489,22 +511,31 @@ impl Sema {
     /// The value of `ty: tr<pre..>`'s trait argument `pos` (an associated
     /// type): from a bound in `env`, or the selected impl.
     pub fn project(&mut self, ty: TyId, tr: u32, pre: &[TyId], pos: usize, env: &[Bound]) -> Option<TyId> {
-        self.project_depth(ty, tr, pre, pos, env, 0)
+        self.project_depth(ty, tr, pre, pos, env, 0, 0)
     }
 
-    fn project_depth(&mut self, ty: TyId, tr: u32, pre: &[TyId], pos: usize, env: &[Bound], depth: u32) -> Option<TyId> {
+    /// `project` in a body with Copy bits `copy` (G10: Copied's `T: Copy`).
+    pub fn project_in(&mut self, ty: TyId, tr: u32, pre: &[TyId], pos: usize, env: &[Bound], copy: u64) -> Option<TyId> {
+        self.project_depth(ty, tr, pre, pos, env, copy, 0)
+    }
+
+    fn project_depth(&mut self, ty: TyId, tr: u32, pre: &[TyId], pos: usize, env: &[Bound], copy: u64, depth: u32) -> Option<TyId> {
         if let Some(b) = env.iter().find(|b| b.ty == ty && b.tr == tr && b.args.get(..pre.len()) == Some(pre)) {
             return b.args.get(pos).copied();
         }
-        match self.select_depth(ty, tr, pre, env, 0, depth)? {
+        match self.select_depth(ty, tr, pre, env, copy, depth)? {
             Sel::Impl(i, iargs) => {
                 let a = *self.impls[i as usize].trait_args.get(pos)?;
                 Some(self.tcx.subst(a, &iargs))
             }
             // a compiler-known operator's Output
             Sel::Builtin if self.op_k(tr).is_some() => Some(ty),
+            Sel::Builtin if Some(tr) == self.iter_lang[2] => {
+                let e = self.array_iter(ty)?;
+                self.project_depth(e, tr, pre, pos, env, copy, depth + 1)
+            }
             // a callable's Output
-            Sel::Builtin => self.fn_kind(tr).and_then(|b| self.fn_sig(ty, b, env, 0, depth)).map(|x| x.1),
+            Sel::Builtin => self.fn_kind(tr).and_then(|b| self.fn_sig(ty, b, env, copy, depth)).map(|x| x.1),
             _ => None,
         }
     }
@@ -636,6 +667,7 @@ impl Sema {
             Sel::Builtin if Some(tr) == self.clone_trait => Some((crate::ir::build::clone_fn(self, self_ty), Vec::new())),
             Sel::Builtin if Some(tr) == self.hash_lang[0] => Some((crate::ir::build::hash_fn(self, self_ty, *own.first()?), Vec::new())),
             Sel::Builtin if Some(tr) == self.from_trait => Some((crate::ir::build::from_fn(self, targs[0], self_ty), Vec::new())),
+            Sel::Builtin if Some(tr) == self.iter_lang[2] => Some((crate::ir::build::array_iter_fn(self, self_ty)?, Vec::new())),
             Sel::Builtin if Some(tr) == self.default_trait => Some((crate::ir::build::default_fn(self, self_ty), Vec::new())),
             // `eq`: `rs.eq.N`; `ne`: the default body
             Sel::Builtin if Some(tr) == self.peq_trait && item == 0 => Some((crate::ir::build::eq_fn(self, self_ty), Vec::new())),

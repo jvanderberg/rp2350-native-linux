@@ -985,6 +985,9 @@ impl<'c, 't> Fx<'c, 't> {
                                 let k = es.trailing_zeros() as u8;
                                 self.a.dp(Dp::Add, ANY, rd, rd, Op2::Reg(R12, Shift { kind: ShiftKind::Lsl, amt: k }));
                             } else {
+                                if rd == LR {
+                                    return Err(err("fn pointer call through an index of a non-power-of-two element"));
+                                }
                                 self.a.mov32(ANY, LR, es);
                                 self.a.mla(rd, R12, LR, rd);
                             }
@@ -1017,6 +1020,9 @@ impl<'c, 't> Fx<'c, 't> {
                         let k = es.trailing_zeros() as u8;
                         self.a.dp(Dp::Add, ANY, rd, rd, Op2::Reg(ir, Shift { kind: ShiftKind::Lsl, amt: k }));
                     } else {
+                        if rd == LR {
+                            return Err(err("fn pointer call through an index of a non-power-of-two element"));
+                        }
                         self.a.mov32(ANY, LR, es);
                         self.a.mla(rd, ir, LR, rd);
                     }
@@ -2442,10 +2448,21 @@ impl<'c, 't> Fx<'c, 't> {
                     let s = self.fn_sym(*f)?;
                     self.a.bl(s);
                 } else {
-                    let Some(l) = plain_local(op) else {
-                        return Err(err("fn pointer call: not a local"));
+                    // a local, or any place (a field, through a deref): the
+                    // arguments are in r0-r3; lr is saved (this fn calls)
+                    // and free until the blx, r12 is addr_of's scratch
+                    let (b, o) = match op {
+                        Operand::Copy(p) | Operand::Move(p) if !p.proj.is_empty() => {
+                            let (b, o, _) = self.addr_of(p, LR)?;
+                            (b, o)
+                        }
+                        _ => {
+                            let Some(l) = plain_local(op) else {
+                                return Err(err("fn pointer call: not a place"));
+                            };
+                            self.local_base(l, R12)?
+                        }
                     };
-                    let (b, o) = self.local_base(l, R12)?;
                     self.ld(Mem::W, R12, b, o);
                     self.a.blx(R12);
                 }
@@ -3061,11 +3078,14 @@ impl Session {
     pub fn finish(mut self, tcx: &mut Tcx) -> Result<(Vec<u8>, Stats), String> {
         let mut cx = self.take(tcx, &[]);
         Self::declare_new(&mut cx)?;
-        for (i, f) in cx.tcx.fns.iter().enumerate() {
+        for i in 0..cx.tcx.fns.len() {
             // a fn some body refers to (a generic one has no symbol: only
-            // its instances have code)
-            let used = cx.fns[i] != UNDECL;
-            if f.kind == FnKind::Local && used && !self.defined.get(i).copied().unwrap_or(false) {
+            // its instances have code); std's unused stay undecoded
+            if cx.fns[i] == UNDECL {
+                continue;
+            }
+            let f = &cx.tcx.fns[i];
+            if f.kind == FnKind::Local && !self.defined.get(i).copied().unwrap_or(false) {
                 let mut e = err("no body for ");
                 e.push_str(&f.symbol);
                 return Err(e);

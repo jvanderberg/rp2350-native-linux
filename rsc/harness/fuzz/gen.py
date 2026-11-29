@@ -243,8 +243,12 @@ def wrap(line):
 
 class Gen:
     def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False, known_triggers=False,
-                 clone=False, eq=False, ord=False, heap=False, conv=False, node_max=None, m6=False, m7=False):
+                 clone=False, eq=False, ord=False, heap=False, conv=False, node_max=None, m6=False, m7=False,
+                 num=False, enums=False, io=False):
         self.r = random.Random(seed)
+        self.io = io  # stdin (NAME.stdin), env::args (//@ run-args), fs in the fresh cwd, io::Error, process::exit
+        self.enums = enums  # more enum, Option and Result values and returns; enums of up to two words (registers)
+        self.num = num  # the primitive types' methods (plan 3.6): wrapping/checked/saturating/overflowing, pow, euclid, bit counts, float rounding, char classes
         self.m7 = m7  # iterators: for over IntoIterator, adapters, consumers, sorts, HashMap, drops through adapters
         m6 = m6 or m7
         self.m6 = m6  # closures: captures, the Fn traits through generics, impl Fn, fn items, drop order
@@ -318,7 +322,8 @@ class Gen:
         """A Copy value type for a local, a field or a return."""
         if depth > 1:
             return self.scalar_ty()
-        c = self.wpick([(10, "scalar"), (2, "tup"), (2, "arr"), (2, "st"), (2, "en"), (2, "opt"), (1, "res"), (1, "str")] +
+        c = self.wpick([(10, "scalar"), (2, "tup"), (2, "arr"), (2, "st"), (7 if self.enums else 2, "en"),
+                        (6 if self.enums else 2, "opt"), (4 if self.enums else 1, "res"), (1, "str")] +
                        ([(2, "pair")] if self.m5 else []))
         if c == "scalar":
             return self.scalar_ty()
@@ -333,12 +338,16 @@ class Gen:
         if c == "en" and self.p.enums:
             return ("en", self.pick(sorted(self.p.enums)))
         if c == "opt":
-            return ("opt", self.value_ty(depth + 1))
+            return ("opt", self.small_ty() if self.enums and self.chance(0.6) else self.value_ty(depth + 1))
         if c == "res":
-            return ("res", self.value_ty(depth + 1), self.err_ty())
+            return ("res", self.small_ty() if self.enums and self.chance(0.6) else self.value_ty(depth + 1), self.err_ty())
         if c == "pair":
             return ("pair", self.value_ty(depth + 1))
         return self.scalar_ty()
+
+    def small_ty(self):
+        """A scalar of one word or less."""
+        return self.pick(["u8", "i8", "u16", "i16", "u32", "i32", "bool", "char", "f32", "usize", "isize"])
 
     def err_ty(self):
         return self.wpick([(3, "i32"), (2, "u8"), (2, "str"), (1, "u64")] +
@@ -378,6 +387,18 @@ class Gen:
                         payload.append(("%d" % q if k == "tup" else "x%d" % q, t))
                 vs.append(("V%d" % j, k, payload))
             self.p.enums[name] = vs
+        if self.enums:
+            # up to two words: a tag and one word of payload (codegen's enums in registers)
+            for i in range(ne, ne + self.r.randint(2, 4)):
+                vs = []
+                for j in range(self.r.randint(1, 4)):
+                    k = self.wpick([(2, "unit"), (4, "tup"), (1, "rec")])
+                    payload = []
+                    if k != "unit":
+                        ts = [self.small_ty()] if self.chance(0.7) else [self.pick(["u8", "i8", "bool"]), self.pick(["u16", "i16", "u8"])]
+                        payload = [("%d" % q if k == "tup" else "x%d" % q, t) for q, t in enumerate(ts)]
+                    vs.append(("V%d" % j, k, payload))
+                self.p.enums["E%d" % i] = vs
         # fieldless enums, some with explicit discriminants: `as` casts
         self.p.discs = {}
         for i in range(self.r.randint(0, 2)):
@@ -1561,9 +1582,8 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             r = self._m6_expr(t, env, ctx, d)
         finally:
             ctx.no_move -= 1
-        if r and r[0].startswith(self.M6_OUTPUT) and not self.known_triggers:
-            # R of `F: Fn(A) -> R` with F from an argument or self, not a closure literal: rsc
-            # leaves it open (known bug bound-output), and `as` or {:x} then fix it wrongly
+        if r and r[0].startswith(self.M6_OUTPUT) and self.chance(0.3):
+            # R of `F: Fn(A) -> R` bound to a typed local (and open otherwise, for `as` and {:x})
             v = ctx.fresh("r")
             return "{ let %s: %s = %s; %s }" % (v, self.p.rs(t), r[0], v), r[1]
         return r
@@ -1665,8 +1685,8 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             x, _ = self.expr(a, env, ctx, d + 1, True)
             body, _ = self.m6_body(t, env, ctx, d + 1, [(p, a)])
             return "(Holder { f: |%s: %s| %s, n: %du32 }).run(%s)" % (p, self.p.rs(a), body, self.r.randint(0, 99), x), True
-        if c == "keep" and self.known_triggers:
-            # (known bug keep-call: a generic call's result called in place)
+        if c == "keep":
+            # a generic call's result called in place
             a = self.m6_ptys(t)
             p = ctx.fresh("c")
             x, _ = self.expr(a, env, ctx, d + 1, True)
@@ -1940,8 +1960,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                                                                      self.r.randint(0, 99))]
         x, y = self.expr(a, env, ctx, 2, True)[0], self.expr(a, env, ctx, 2, True)[0]
         run = "%s.run(%s)" % (h, x)
-        if not self.known_triggers:
-            # (known bug bound-output)
+        if self.chance(0.3):
             v = ctx.fresh("r")
             out.append("%slet %s: %s = %s;" % (pad, v, self.p.rs(t), run))
             run = v
@@ -2030,7 +2049,10 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         n = self.r.randint(0, 8) if n is None else n
         v = ctx.fresh("w")
         es = [self.m7_lit(t) if self.chance(0.6) else self.expr(t, env, ctx, 2, True)[0] for _ in range(n)]
-        out.append("%slet mut %s: Vec<%s> = vec![%s];" % (pad, v, t, ", ".join(es)))
+        if n and self.chance(0.2):
+            out.append("%slet mut %s: Vec<%s> = Vec::from([%s]);" % (pad, v, t, ", ".join(es)))
+        else:
+            out.append("%slet mut %s: Vec<%s> = vec![%s];" % (pad, v, t, ", ".join(es)))
         return v, n
 
     def m7_source(self, env, ctx, out, pad, t=None, item=None):
@@ -2041,16 +2063,24 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
 
     def _m7_source(self, env, ctx, out, pad, t=None, item=None):
         t = t or self.m7_ty()
-        opts = [(3, "range"), (3, "iter"), (2, "into"), (1, "copied"), (1, "arr")]
+        opts = [(3, "range"), (3, "iter"), (2, "into"), (1, "copied"), (1, "arr"), (2, "rangei")]
         envs = [v for v in env.vars() if kind(v.ty) in ("sl", "msl", "arr", "hv") and v.ty[1] == t
                 and (kind(v.ty) != "arr" or v.ty[2] <= 64)]
         if envs:
             opts.append((2, "env"))
         if item == "v":
-            opts = [o for o in opts if o[1] in ("range", "into", "copied")]
+            opts = [o for o in opts if o[1] in ("range", "into", "copied", "rangei")]
         elif item == "r":
             opts = [o for o in opts if o[1] in ("iter", "arr", "env")]
         c = self.wpick(opts)
+        if c == "rangei":
+            # RangeInclusive (3.7): up to MAX, and empty (hi < lo)
+            lo = self.r.randint(max(imin(t), -20), 20) if signed(t) else self.r.randint(0, 20)
+            n = self.r.randint(-1, 7)
+            hi = imax(t) if self.chance(0.1) else max(imin(t), min(imax(t), lo + n))
+            lo = max(lo, hi - 8)
+            ex = t in ("u8", "i8", "u16", "i16")
+            return self.It("(%s..=%s)" % (self.int_lit(t, lo), self.int_lit(t, hi)), ("v", t), True, ex, max(0, hi - lo + 1))
         if c == "range":
             lo = self.r.randint(max(imin(t), -20), 20) if signed(t) else self.r.randint(0, 20)
             n = self.r.randint(0, 8)
@@ -2065,6 +2095,8 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             n = self.r.randint(1, 6)
             a = ctx.fresh("w")
             out.append("%slet mut %s: [%s; %d] = [%s];" % (pad, a, t, n, ", ".join(self.m7_lit(t) for _ in range(n))))
+            if item != "r" and self.chance(0.4):  # by value
+                return self.It("%s.into_iter()" % a, ("v", t), True, True, n)
             it = self.It("%s.iter()" % a, ("r", t), True, True, n)
             it.own = True
             return it
@@ -2079,12 +2111,11 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
 
     def m7_param(self, item, by_ref, ctx, bare=False, direct=False):
         """A closure parameter for an Item (by_ref: the closure gets &Item): (pattern, [(name, ty)]).
-        The parameter is annotated unless --known-triggers or the closure is on a source
-        (direct): known bug adapter-item, rsc leaves it `_` after any adapter but peekable;
+        The parameter is annotated 30% of the time (direct: unused since adapter-item's fix);
         bare: no annotation (a tuple pattern's element: m7_tuple annotates)."""
         k, t = item
         x = ctx.fresh("x")
-        ann = not direct and not self.known_triggers and not bare
+        ann = not bare and self.chance(0.3)
         if k == "m":
             return (x + ": &mut " + t if ann else x), [(x, ("mut", t))]
         depth = (1 if k == "r" else 0) + (1 if by_ref else 0)
@@ -2096,25 +2127,18 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         return "&" * depth + x + (": " + ty if ann else ""), [(x, t)]
 
     def m7_tuple(self, pats, tys):
-        """A tuple pattern, annotated (adapter-item: enumerate and zip are adapters)."""
+        """A tuple pattern, sometimes annotated."""
         p = "(%s)" % ", ".join(pats)
-        if not self.known_triggers:
+        if self.chance(0.3):
             p += ": (%s)" % ", ".join(tys)
         return p
 
     def m7_item_ty(self, item):
         return {"v": "", "r": "&", "m": "&mut "}[item[0]] + item[1]
 
-    def m7_fix(self, code, tail_ok):
-        """Copied/Cloned markers: rsc can't take another adapter, a for loop or a by_ref after
-        them (known bug copied-adapter), so unless --known-triggers each is .map(|y: &E| *y)
-        but a trailing one before a consumer that calls nothing else (tail_ok)."""
-        def sub(m):
-            real = ".%s()" % m.group(1)
-            if self.known_triggers or tail_ok and m.end() == len(code):
-                return real
-            return ".map(|y: &%s| *y)" % m.group(2) if m.group(1) == "copied" else ".map(|y: &%s| y.clone())" % m.group(2)
-        return re.sub(r"\.@(copied|cloned)<([a-z0-9]+)>\(\)", sub, code)
+    def m7_fix(self, code, tail_ok=False):
+        """The code of a chain: its copied()/cloned() markers (`@`: not direct) made real."""
+        return re.sub(r"\.@(copied|cloned)<([a-z0-9]+)>\(\)", r".\1()", code)
 
     def m7_cl(self, t, item, by_ref, env, ctx, n, ann=False, direct=False):
         """|p| body of type t over one Item."""
@@ -2136,18 +2160,15 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                 (1, "flat_map"), (2 if k == "r" else 0, "copied"), (1, "peekable"), (1, "sidefx")]
         if k == "m":
             opts = [(1, "mutmap")]
-        elif ".filter_map(" in it.code and not self.known_triggers:
-            # known bug filtermap-map: rsc rejects a map, filter_map or flat_map anywhere after a filter_map
-            opts = [o for o in opts if o[1] not in ("map", "filter_map", "enumerate", "zip", "flat_map", "sidefx")]
         if ' fx {:?}", ' in it.code and not self.known_triggers:
-            # known bug zip-extra-next: std-lite's Zip pulls an extra item from the first iterator
-            # when the second ends, rustc's doesn't over TrustedRandomAccess ones
-            opts = [o for o in opts if o[1] != "zip"]
+            # known bug stepby-fold (G99): std-lite's StepBy has no fold, so its consumers take the
+            # first item by nth(0), core's by next(); only a printing map before it shows that
+            opts = [o for o in opts if o[1] != "step_by"]
         c = self.wpick(opts)
         if c == "mutmap":
             x = ctx.fresh("x")
             e, _ = self.m6_body(t, env, ctx, 2, [(x, ("mut", t))], mult=max(1, n), ret=False, focus=0.7)
-            xa = x if self.known_triggers else "%s: &mut %s" % (x, t)
+            xa = "%s: &mut %s" % (x, t) if self.chance(0.3) else x
             return self.It("%s.map(|%s| { *%s = %s; *%s })" % (it.code, xa, x, e, x), ("v", t), it.de, it.exact, n)
         if c == "map":
             t2 = self.m7_ty() if self.chance(0.6) else t
@@ -2157,7 +2178,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             if not self.m6_say(ctx, n):
                 return None
             x = ctx.fresh("x")
-            xa = x + ": " + self.m7_item_ty(it.item) if not it.direct and not self.known_triggers else x
+            xa = x + ": " + self.m7_item_ty(it.item) if self.chance(0.3) else x
             return self.It('%s.map(|%s| { println!("%s fx {:?}", %s); %s })' % (it.code, xa, ctx.fn.name, x, x),
                            it.item, it.de, it.exact, n)
         if c == "filter":
@@ -2234,7 +2255,8 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
 
     def s_m7(self, env, ctx, ind):
         """An iterator, sort or HashMap statement in a block of its own."""
-        c = self.wpick([(6, "consume"), (4, "for"), (2, "sort"), (3, "map"), (3, "drop"), (1, "peek")])
+        c = self.wpick([(6, "consume"), (4, "for"), (2, "sort"), (3, "map"), (3, "drop"), (1, "peek"), (1, "rangei"),
+                        (1, "str")])
         pad = "    " * ind
         env.push()
         st = env.copy_state()
@@ -2255,16 +2277,14 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         k, t = it.item
         n = max(1, it.n)
         fname = ctx.fn.name
-        fm = ".filter_map(" in it.code and not self.known_triggers  # filtermap-map: no map of our own
         c = self.wpick([(2, "count"), (2, "last"), (2, "nth"), (2, "minmax"), (2, "bykey"), (2, "position"), (2, "find"),
-                        (2, "anyall"), (3, "fold"), (0 if fm else 3, "sum"), (0 if fm else 1, "product"), (3, "collect"),
-                        (0 if fm else 1, "string"), (0 if fm else 1, "hashmap"), (0 if fm else 1, "hashset"),
-                        (1, "for_each"), (1, "byref")])
+                        (2, "anyall"), (3, "fold"), (3, "sum"), (1, "product"), (3, "collect"), (1, "string"),
+                        (1, "hashmap"), (1, "hashset"), (1, "for_each"), (1, "byref")])
         it.code = self.m7_fix(it.code, c in ("count", "last", "nth", "minmax", "bykey", "position", "find", "anyall",
                                              "fold", "collect"))
-        # a closure the consumer adds itself, over the Item (annotated: adapter-item)
+        # a closure the consumer adds itself, over the Item (sometimes annotated)
         xn = ctx.fresh("x")
-        xa = xn + ": " + self.m7_item_ty(it.item) if not it.direct and not self.known_triggers else xn
+        xa = xn + ": " + self.m7_item_ty(it.item) if self.chance(0.3) else xn
         if c == "count":
             e = "%s.count()" % it.code
         elif c == "last":
@@ -2293,7 +2313,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             st = self.pick(["i64", "u64"])
             e = "%s.map(|%s| (%s as %s) & 0xffff).sum::<%s>()" % (it.code, xa, self.m7_val(it) % xn, st, st)
         elif c == "product":
-            xa = xn if self.known_triggers else xn + ": " + self.m7_item_ty(it.item)  # after take(4): adapter-item
+            xa = xn + ": " + self.m7_item_ty(it.item) if self.chance(0.3) else xn
             e = "%s.take(4).map(|%s| (%s as u64) & 7 | 1).product::<u64>()" % (it.code, xa, self.m7_val(it) % xn)
         elif c == "collect":
             if k == "m":
@@ -2334,6 +2354,63 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         out.append('%sprintln!("%s it {:?}", %s);' % (pad, fname, e))
         return out
 
+    def m7_s_rangei(self, env, ctx, pad, ind):
+        """a..=b as a value: Debug, contains, is_empty, start/end, then consumed."""
+        if not self.m6_say(ctx, 3):
+            return None
+        t = self.pick(self.M7_INTS)
+        a, _ = self.expr(t, env, ctx, 2, True)
+        b, _ = self.expr(t, env, ctx, 2, True)
+        k, _ = self.expr(t, env, ctx, 2, True)
+        r, fname = ctx.fresh("r"), ctx.fn.name
+        lo = "(%s & 15)" % a if not signed(t) else "(%s & 15)" % a
+        out = ["%slet %s = %s..=(%s + (%s & 7));" % (pad, r, lo, lo, b) if self.chance(0.7) else
+               "%slet %s = %s..=%s;" % (pad, r, a, b)]
+        out.append('%sprintln!("%s ri {:?} {} {} {:?} {:?}", %s, %s.contains(&%s), %s.is_empty(), %s.start(), %s.end());' % (
+            pad, fname, r, r, k, r, r, r))
+        c = self.r.randint(0, 3)
+        if c == 0:
+            out.append('%sprintln!("%s ri {}", %s.clone().count());' % (pad, fname, r))
+        elif c == 1:
+            out.append('%sprintln!("%s ri {:?}", %s.clone().rev().take(4).collect::<Vec<%s>>());' % (pad, fname, r, t))
+        elif c == 2:
+            out.append('%sprintln!("%s ri {:?}", %s.clone().step_by(3).take(4).collect::<Vec<%s>>());' % (pad, fname, r, t))
+        else:
+            out.append('%sprintln!("%s ri {}", %s.clone().take(5).map(|v| (v as i64) & 0xff).sum::<i64>());' % (pad, fname, r))
+        out.append('%sprintln!("%s ri {:?}", %s);' % (pad, fname, r))
+        return out
+
+    STRS7 = ['" a b\\n c\\r\\nd "', '""', '"one"', '"x,y,,z"', '"\\n\\n"', '"caf\\u{e9} \\u{4e2d}x"', '"  "',
+             '"a\\tb c"', '"line1\\nline2"', '"k=v;k2=v2"']
+
+    def m7_s_str(self, env, ctx, pad, ind):
+        """str iteration and splitting (3.7): lines, split_whitespace, split, chars, char_indices, bytes."""
+        if not self.m6_say(ctx, 2):
+            return None
+        sv, fname = ctx.fresh("st"), ctx.fn.name
+        out = ["%slet %s: String = String::from(%s);" % (pad, sv, self.pick(self.STRS7))]
+        for _ in range(self.r.randint(1, 3)):
+            c = self.r.randint(0, 7)
+            if c == 0:
+                out.append('%sprintln!("%s sl {:?}", %s.lines().collect::<Vec<&str>>());' % (pad, fname, sv))
+            elif c == 1:
+                out.append('%sprintln!("%s sw {:?}", %s.split_whitespace().collect::<Vec<&str>>());' % (pad, fname, sv))
+            elif c == 2:
+                out.append('%sprintln!("%s sp {:?}", %s.split(%s).collect::<Vec<&str>>());' % (pad, fname, sv, self.pick(['","', '" "', '";"', '"="', "','", "' '"])))
+            elif c == 3:
+                out.append('%sprintln!("%s ch {:?}", %s.chars().rev().collect::<String>());' % (pad, fname, sv))
+            elif c == 4:
+                out.append('%sprintln!("%s ci {:?}", %s.char_indices().filter(|(_, c)| !c.is_whitespace()).map(|(i, _)| i).collect::<Vec<usize>>());' % (pad, fname, sv))
+            elif c == 5:
+                out.append('%sprintln!("%s by {}", %s.bytes().map(|b| b as u32).sum::<u32>());' % (pad, fname, sv))
+            elif c == 6:
+                out.append("%sfor (i, w) in %s.split_whitespace().enumerate() {" % (pad, sv))
+                out.append('%s    println!("%s w {} {:?} {}", i, w, w.len());' % (pad, fname))
+                out.append("%s}" % pad)
+            else:
+                out.append('%sprintln!("%s cc {} {}", %s.chars().count(), %s.lines().count());' % (pad, fname, sv, sv))
+        return out
+
     def m7_s_peek(self, env, ctx, pad, ind):
         if not self.m6_say(ctx, 3):
             return None
@@ -2371,18 +2448,25 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                 env.add(Var(i, "usize", False, True))
                 it.code += ".enumerate()"
                 pat, ty = "(%s, %s)" % (i, x), "(usize, %s)" % ty
-            if (c == "enum" or not it.direct) and not self.known_triggers:
-                # known bug for-projection: rsc leaves the item of an adapter `_` (in a for loop and
-                # in it.next() alike), so a while let over next() with the item bound by a typed let
-                j, y = ctx.fresh("it"), ctx.fresh("x")
+            if self.chance(0.25):
+                # a while let over next() in place of the for
+                j = ctx.fresh("it")
                 out.append("%slet mut %s = %s;" % (pad, j, it.code))
-                head = "%s%swhile let Some(%s) = %s.next() {" % (pad, (lab + ": ") if lab else "", y, j)
-                pre.append("%s    let %s: %s = %s;" % (pad, pat, ty, y))
+                head = "%s%swhile let Some(%s) = %s.next() {" % (pad, (lab + ": ") if lab else "", pat, j)
             else:
                 x, src = pat, it.code
         else:
-            v, n = self.m7_vec(t, env, ctx, out, pad)
+            if self.chance(0.35):  # an array: IntoIterator by value, &a, &mut a
+                n = self.r.randint(1, 6)
+                v = ctx.fresh("w")
+                out.append("%slet mut %s: [%s; %d] = [%s];" % (pad, v, t, n, ", ".join(self.m7_lit(t) for _ in range(n))))
+            else:
+                v, n = self.m7_vec(t, env, ctx, out, pad)
             src = {"ref": "&%s", "mut": "&mut %s", "val": "%s"}[c] % v
+            if c == "mut" and self.chance(0.25):  # through a &mut local
+                rv = ctx.fresh("r")
+                out.append("%slet %s = &mut %s;" % (pad, rv, v))
+                src = rv
             var = Var(x, {"ref": ("ref", t), "mut": ("mut", t), "val": t}[c], False, True)
         env.frozen |= set(w.name for w in env.vars())
         head = head or "%s%sfor %s in %s {" % (pad, (lab + ": ") if lab else "", x, src)
@@ -2412,7 +2496,8 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             elif c == "by":
                 kt = self.m7_ty()
                 ka, _ = self.m6_body(kt, env, ctx, 2, [(a, ("ref", t))], mult=n * 4, ret=False, focus=0.7)
-                kb = re.sub(r"\b%s\b" % a, b, ka)
+                # the variable, not a field of that name (`.x2`, `x2: ..` in a struct literal)
+                kb = re.sub(r"(?<![.\w])%s\b(?!\s*:(?!:))" % a, b, ka)
                 if self.chance(0.4):
                     out.append("%s%s.sort_by(|%s, %s| %s.cmp(%s));" % (pad, v, a, b, self.pick([a, b]), b if self.chance(0.5) else a))
                 else:
@@ -2454,13 +2539,12 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         xv = Var(x, it.item[1] if it.item[0] == "v" else ("ref", it.item[1]), False, True)
         key = "((%s as u8) & 7) as %s" % (self.m7_val(it) % x, kt)
         it.code = self.m7_fix(it.code, False)
-        if it.direct or self.known_triggers:
+        if self.chance(0.75):
             out.append("%sfor %s in %s {" % (pad, x, it.code))
-        else:  # for-projection (m7_s_for)
-            j, y = ctx.fresh("it"), ctx.fresh("x")
+        else:  # a while let over next()
+            j = ctx.fresh("it")
             out.append("%slet mut %s = %s;" % (pad, j, it.code))
-            out.append("%swhile let Some(%s) = %s.next() {" % (pad, y, j))
-            out.append("%s    let %s: %s = %s;" % (pad, x, self.m7_item_ty(it.item), y))
+            out.append("%swhile let Some(%s) = %s.next() {" % (pad, x, j))
         env.push()
         env.loopdepth += 1  # a loop body: nothing from outside it moves in it
         env.add(xv)
@@ -2537,7 +2621,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             out.append("%slet mut %s: Vec<Tk> = vec![%s];" % (pad, v, ", ".join(self.m6_tk_lit() for _ in range(n))))
         j = self.r.randint(0, 4)
         m = self.r.randint(0, 4)
-        c = self.r.randint(0, 16)
+        c = self.r.randint(0, 18)
         cnd = "t.id %% %d == %d" % (self.r.randint(2, 3), self.r.randint(0, 1))
         if c == 0:
             i = ctx.fresh("it")
@@ -2595,6 +2679,20 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             out.append("%slet %s: Vec<Tk> = %s.into_iter().filter_map(|t| if %s { Some(t) } else { None }).collect();" % (
                 pad, w, v, cnd))
             out.append('%sprintln!("%s dr {}", %s.len());' % (pad, fname, w))
+        elif c in (17, 18):
+            # an array of Tk by value: the rest drops with the array's IntoIter
+            ta = ctx.fresh("ta")
+            out.append("%slet %s: [Tk; %d] = [%s];" % (pad, ta, n, ", ".join(self.m6_tk_lit() for _ in range(n))))
+            if c == 17:
+                out.append("%sfor t in %s {" % (pad, ta))
+                out.append("%s    if %s {" % (pad, cnd))
+                out.append("%s        break;" % pad)
+                out.append("%s    }" % pad)
+                out.append('%s    println!("%s da {}", t.id);' % (pad, fname))
+                out.append("%s}" % pad)
+            else:
+                out.append('%sprintln!("%s da {:?}", %s.into_iter().skip(%d).take(%d).map(|t| t.id).collect::<Vec<u32>>());' % (
+                    pad, fname, ta, j, m))
         else:
             i = ctx.fresh("it")
             out.append("%slet mut %s = %s.into_iter();" % (pad, i, v))
@@ -3000,7 +3098,10 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             ops = [self.expr(t, env, ctx, d + 2, suffix) for _ in range(self.r.randint(6, 12))]
             return "(" + " ^ ".join(o for o, _ in ops) + ")", any(o for _, o in ops)
         c = self.wpick([(4, "bin_safe"), (3, "bit"), (2, "shift"), (2, "cast"), (2, "divrem"), (2, "constdiv"), (1 if self.ord else 0, "ordx"), (2 if self.heap else 0, "heapx"), (2 if self.conv else 0, "conv"), (1, "neg"),
-                        (1, "if"), (1, "match"), (2, "call"), (1, "helper"), (1, "block"), (1, "len"), (2, "hazard")])
+                        (1, "if"), (1, "match"), (2, "call"), (1, "helper"), (1, "block"), (1, "len"), (2, "hazard"),
+                        (4 if self.num else 0, "num")])
+        if c == "num":
+            return self.num_int_expr(t, env, ctx, d)
         if c == "hazard":
             if self.chance(self.hazard * 10):
                 h = self.hazard_expr(t, env, ctx, d)
@@ -3083,6 +3184,8 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         if c == "neg" and sg:
             a, ao = self.expr(t, env, ctx, d + 1, suffix)
             return "(-(%s >> 1))" % a, ao
+        if c == "cast" and self.chance(0.3):
+            return self.lit_cast(t, env, ctx, d)
         if c == "cast":
             ks = [v for v in env.vars() if kind(v.ty) == "en" and v.ty[1] in self.p.discs]
             if ks and self.chance(0.3):
@@ -3177,6 +3280,142 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             return "(%s %s %s)" % (x, c, y)
         return "(%s %s %s)" % (y, c, x)
 
+    # ---- --num: the primitive types' methods (plan 3.6) ----
+    # Not generated: what panics inside core (pow and abs overflow, from_digit/to_digit/is_digit
+    # with a radix over 36): rustc reports core's location, std-lite its own.
+    NUM_CHARS = ["'a'", "'Z'", "'0'", "'7'", "'f'", "'G'", "' '", "'\\t'", "'\\n'", "'_'", "'~'", "'\\u{7f}'",
+                 "'\\u{0}'", "'ß'", "'Σ'", "'σ'", "'ǅ'", "'Ⅻ'", "'ⅻ'", "'①'", "'٣'", "'\\u{a0}'", "'\\u{2028}'",
+                 "'\\u{3000}'", "'İ'", "'é'", "'中'", "'\\u{1F600}'", "'\\u{10FFFF}'", "'ᾈ'", "'\\u{2160}'"]
+
+    def num_recv(self, t, env, ctx, d):
+        a, ao = self.expr(t, env, ctx, d + 1, True)
+        return "(%s)" % a, ao
+
+    def num_int_expr(self, t, env, ctx, d):
+        n, sg = bits(t), signed(t)
+        a, ao = self.num_recv(t, env, ctx, d)
+        b, bo = self.expr(t, env, ctx, d + 1, True)
+        o = ao or bo
+        c = self.wpick([(3, "wrapping"), (2, "saturating"), (3, "checked"), (2, "overflowing"), (2, "pow"),
+                        (1, "abs_diff"), (2, "euclid"), (2, "bits"), (2 if sg else 0, "abs"), (1 if sg else 0, "signum")])
+        if c in ("wrapping", "saturating"):
+            return "%s.%s_%s(%s)" % (a, c, self.pick(["add", "sub", "mul"]), b), o
+        if c == "checked":
+            op = self.pick(["add", "sub", "mul", "div", "rem"])
+            if self.chance(self.hazard * 5):  # None: a panic at the unwrap, the user's line
+                return "%s.checked_%s(%s).unwrap()" % (a, op, b), o
+            if self.chance(0.3):
+                return "(match %s.checked_%s(%s) { Some(x) => x, None => %s })" % (a, op, b, self.int_lit(t)), o
+            return "%s.checked_%s(%s).unwrap_or(%s)" % (a, op, b, self.int_lit(t)), o
+        if c == "overflowing":
+            return "%s.overflowing_%s(%s).0" % (a, self.pick(["add", "sub", "mul"]), b), o
+        if c == "pow":
+            # in range for every base and exponent (an overflow panics in core)
+            m, em = {8: (3, 3), 16: (15, 3), 32: (255, 3), 64: (255, 7)}[n]
+            e, eo = self.expr("u32", env, ctx, d + 1, True)
+            return "(%s & %s).pow((%s) & %d)" % (a, self.mask(t, m), e, em), o or eo
+        if c == "abs_diff":
+            return "(%s.abs_diff(%s) as %s)" % (a, b, t), o
+        if c == "euclid":
+            op = self.pick(["div_euclid", "rem_euclid"])
+            if self.chance(self.hazard * 10):
+                x = self.opaque_operand(t, env, ctx)
+                if x:  # zero, or MIN by -1: the panic is at the call (track_caller)
+                    return "%s.%s(%s)" % ("%s::MIN" % t if sg and self.chance(0.3) else a, op, x), True
+            if sg:
+                return "%s.%s((%s & %s) + 1)" % (a, op, b, self.mask(t, (1 << (n - 2)) - 1)), o
+            return "%s.%s(%s | 1)" % (a, op, b), o
+        if c == "bits":
+            return "(%s.%s() as %s)" % (a, self.pick(["count_ones", "leading_zeros", "trailing_zeros"]), t), o
+        if c == "abs":
+            return "(%s >> 1).abs()" % a, ao
+        return "%s.signum()" % a, ao
+
+    def num_float_expr(self, t, env, ctx, d):
+        c = self.wpick([(4, "round"), (2, "minmax"), (1, "powi"), (1, "special")])
+        if c == "special":
+            return "%s::%s" % (t, self.pick(["NAN", "INFINITY", "NEG_INFINITY", "NAN"])), False
+        a, ao = self.num_recv(t, env, ctx, d)
+        if c == "round":
+            return "%s.%s()" % (a, self.pick(["abs", "floor", "ceil", "round", "trunc", "signum"])), ao
+        if c == "minmax":
+            b, bo = self.expr(t, env, ctx, d + 1, True)
+            return "%s.%s(%s)" % (a, self.pick(["min", "max"]), b), ao or bo
+        e, eo = self.expr("i32", env, ctx, d + 1, True)
+        return "%s.powi(((%s) %% 5))" % (a, e), ao or eo
+
+    def num_radix(self):
+        return self.pick([2, 8, 10, 16, 36, self.r.randint(2, 36)])
+
+    def num_char_leaf(self, env, ctx, d):
+        if self.chance(0.5):
+            ch = self.pick(self.NUM_CHARS)
+            if ch == "'中'" and not self.known_triggers:
+                # known bug wide-char-column: rustc counts a wide char as two columns in a panic's
+                # location, rsc one; written as an escape the line has none
+                ch = "'\\u{4e2d}'"
+            return ch, False
+        return self.num_recv("char", env, ctx, d)
+
+    def num_char_expr(self, env, ctx, d):
+        c = self.wpick([(3, "case"), (2, "from_digit")])
+        if c == "case":
+            a, ao = self.num_char_leaf(env, ctx, d)
+            return "%s.%s()" % (a, self.pick(["to_ascii_uppercase", "to_ascii_lowercase"])), ao
+        r = self.num_radix()
+        x, xo = self.expr("u32", env, ctx, d + 1, True)
+        return "char::from_digit((%s) %% %d, %d).unwrap_or('?')" % (x, r + self.pick([0, 0, 2]), r), xo
+
+    CHAR_PREDS = ["is_alphabetic", "is_numeric", "is_alphanumeric", "is_whitespace", "is_uppercase", "is_lowercase",
+                  "is_ascii", "is_ascii_alphabetic", "is_ascii_digit", "is_ascii_hexdigit", "is_ascii_uppercase",
+                  "is_ascii_lowercase", "is_ascii_alphanumeric", "is_ascii_whitespace", "is_ascii_punctuation",
+                  "is_ascii_graphic", "is_ascii_control"]
+
+    def num_bool_expr(self, env, ctx, d):
+        c = self.wpick([(4, "char"), (2, "int"), (1, "float"), (1, "digit")])
+        if c == "char":
+            a, ao = self.num_char_leaf(env, ctx, d)
+            return "%s.%s()" % (a, self.pick(self.CHAR_PREDS)), ao
+        if c == "digit":
+            a, ao = self.num_char_leaf(env, ctx, d)
+            r = self.num_radix()
+            if self.chance(0.5):
+                return "%s.is_digit(%d)" % (a, r), ao
+            return "(%s.to_digit(%d) == Some(%d))" % (a, r, self.r.randint(0, r - 1)), ao
+        if c == "float":
+            t = self.pick(list(FLOATS))
+            a, ao = self.num_recv(t, env, ctx, d)
+            return "%s.is_nan()" % a, ao
+        t = self.pick(list(INTS))
+        a, ao = self.num_recv(t, env, ctx, d)
+        if signed(t) and self.chance(0.4):
+            return "%s.%s()" % (a, self.pick(["is_positive", "is_negative"])), ao
+        if not signed(t) and self.chance(0.3):
+            return "%s.is_power_of_two()" % a, ao
+        b, bo = self.expr(t, env, ctx, d + 1, True)
+        if self.chance(0.5):
+            return "%s.overflowing_%s(%s).1" % (a, self.pick(["add", "sub", "mul"]), b), ao or bo
+        return "%s.checked_%s(%s).is_some()" % (a, self.pick(["add", "sub", "mul", "div", "rem"]), b), ao or bo
+
+    def lit_cast(self, t, env, ctx, d):
+        """`(LIT op x) as t`, LIT unsuffixed: its type comes from x (G34), never overflowing."""
+        st = self.pick(list(INTS))
+        a, ao = self.expr(st, env, ctx, d + 1, True)
+        n, sg = bits(st), signed(st)
+        op = self.pick(["&", "|", "^", "+", "-", "*"])
+        if op in ("&", "|", "^"):
+            lo = -(1 << (n - 1)) if sg else 0
+            v = self.r.randint(max(lo, -100000), min((1 << (n - 1)) - 1 if sg else (1 << n) - 1, 1 << 20))
+            lit = str(v) if v >= 0 else "(%d)" % v
+            return "((%s %s %s) as %s)" % (lit, op, a, t), ao
+        m = 255 if n > 8 else 15
+        top = ((1 << (n - 1)) - 1 if sg else (1 << n) - 1)
+        if op == "+":
+            return "((%d + (%s & %d)) as %s)" % (self.r.randint(0, top - m), a, m, t), ao
+        if op == "-":
+            return "((%d - (%s & %d)) as %s)" % (self.r.randint(m, top), a, m, t), ao
+        return "((%d * (%s & %d)) as %s)" % (self.r.randint(0, top // m), a, m, t), ao
+
     def places_kind(self, env, ctx, kinds, elem):
         out = []
         for v in env.vars():
@@ -3192,12 +3431,14 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             ops = [self.expr(t, env, ctx, d + 2, suffix) for _ in range(self.r.randint(6, 12))]
             return "(" + " + ".join(o for o, _ in ops) + ")", any(o for _, o in ops)
         c = self.wpick([(5, "bin"), (2, "cast"), (1, "neg"), (1, "if"), (2, "call"), (1, "match"),
-                        (1 if self.ord else 0, "ordx")])
+                        (1 if self.ord else 0, "ordx"), (3 if self.num else 0, "num")])
+        if c == "num":
+            return self.num_float_expr(t, env, ctx, d)
         if c == "ordx":
             # f64::max/min ignore a NaN; largest (PartialOrd) doesn't
             a, ao = self.expr(t, env, ctx, d + 1, True)
             b, bo = self.expr(t, env, ctx, d + 1, True)
-            if self.chance(0.5) or not self.known_triggers:  # f32/f64::max and min aren't in rsc's std yet
+            if self.chance(0.5):
                 return "largest(%s, %s)" % (a, b), ao or bo
             return "(%s).%s(%s)" % (a, self.pick(["max", "min"]), b), ao or bo
         if c == "call":
@@ -3234,7 +3475,9 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         if d >= self.edepth or self.nodes > self.NODE_MAX or self.total > self.TOTAL_MAX:
             return self.leaf("bool", env, ctx, True)
         c = self.wpick([(5, "cmp"), (2, "logic"), (1, "not"), (1, "eq_compound"), (1, "call"), (1, "leaf"), (1, "matches"),
-                        (1, "remzero"), (2 if self.ord else 0, "ord")])
+                        (1, "remzero"), (2 if self.ord else 0, "ord"), (3 if self.num else 0, "num")])
+        if c == "num":
+            return self.num_bool_expr(env, ctx, d)
         if c == "call":
             r = self.call_expr("bool", env, ctx, d)
             if r:
@@ -3292,7 +3535,9 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         return self.leaf("bool", env, ctx, True)
 
     def char_expr(self, env, ctx, d):
-        c = self.wpick([(2, "leaf"), (2, "u8cast"), (1, "if"), (1, "call")])
+        c = self.wpick([(2, "leaf"), (2, "u8cast"), (1, "if"), (1, "call"), (3 if self.num else 0, "num")])
+        if c == "num":
+            return self.num_char_expr(env, ctx, d)
         if c == "u8cast":
             a, ao = self.expr("u8", env, ctx, d + 1, True)
             return "(%s as char)" % a, ao
@@ -4547,7 +4792,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         params = []
         for i in range(nparams):
             params.append(("a%d" % i, self.param_ty()))
-        ret = self.wpick([(1, None), (6, "value"), (2, "opt"), (1, "res")])
+        ret = self.wpick([(1, None), (6, "value"), (5 if self.enums else 2, "opt"), (4 if self.enums else 1, "res")])
         if ret == "value":
             ret = self.value_ty() if not (self.drop and self.chance(0.2)) else self.nc_ty()
         elif ret == "opt":
@@ -4723,8 +4968,206 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                 o.append("")
             o[-1] = "}"
             o.append("")
-        o += main.src
+        if self.io:
+            head, src = IoGen(random.Random(self.seed ^ 0x10C0)).source()
+            o = o[:1] + head + o[1:]
+            main.src[0] = "fn main_body() {"
+            o += main.src + [""] + src
+        else:
+            o += main.src
         return "\n".join(wrap(l) for l in "\n".join(o).split("\n")) + "\n"
+
+
+class IoGen:
+    """--io: a program's input (//@ run-args, //@ stdin: a JSON string that fuzz.py writes to
+    in/NAME.stdin, as run.sh's NAME.stdin) and the code reading it, plus fs in the fresh cwd.
+    main_body() is the ordinary program; main returns io::Result<()>."""
+    WORDS = ["abc", "12", "-7", "x", "0", "007", "+5", "4294967296", "-2147483648", "café", "a,b",
+             "--flag=3", "-q", "99999999999", "ß", "1e3", "", " pad ", "b\\s", 'q"t']
+    ARGS = ["abc", "12", "-7", "x", "0", "--flag=3", "-q", "007", "+5", "4294967296", "café", "a,b", "-", "--"]
+
+    # str's lines() and split_whitespace() (std's plan 3.7, not in 0ea0dd7): off until it merges
+    STR_ITER = True
+
+    def __init__(self, r):
+        self.r = r
+        self.n = 0
+
+    def chance(self, p):
+        return self.r.random() < p
+
+    def pick(self, xs):
+        return self.r.choice(xs)
+
+    def fresh(self, p):
+        self.n += 1
+        return "%s%d" % (p, self.n)
+
+    def stdin_text(self):
+        c = self.r.random()
+        if c < 0.12:
+            return ""
+        nl = "\r\n" if self.chance(0.2) else "\n"
+        lines = []
+        for _ in range(self.r.randint(1, 6)):
+            k = self.r.randint(0, 3)
+            lines.append(" ".join(self.pick(self.WORDS) for _ in range(k)))
+        t = nl.join(lines)
+        if not self.chance(0.25):  # else no final newline
+            t += nl
+        return t
+
+    def lit(self):
+        return '"%s"' % self.pick(["", "one", "two words", "line\\n", "a\\nb\\n", "a\\r\\nb", "tab\\there", "caf\\u{e9}",
+                                   "12\\n-3\\nx\\n", "\\n\\n", "end"])
+
+    def source(self):
+        args = [self.pick(self.ARGS) for _ in range(self.r.randint(0, 4))]
+        stdin = self.stdin_text()
+        import json
+        head = ["//@ run-args: %s" % " ".join(args) if args else "//@ run-args:",
+                "//@ stdin: %s" % json.dumps(stdin, ensure_ascii=False)]
+        o = ["use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};", "use std::fs::{self, File};", ""]
+        o += self.args_fn() + [""] + self.stdin_fn() + [""] + self.fs_fn() + [""] + self.err_fn() + [""]
+        o.append("fn main() -> io::Result<()> {")
+        o.append("    main_body();")
+        steps = ["io_args();", "io_stdin()?;", "io_fs()?;", "io_err();"]
+        self.r.shuffle(steps)
+        for st in steps:
+            o.append("    " + st)
+        c = self.r.random()
+        if c < 0.12:
+            o.append('    println!("exit");')
+            o.append("    std::process::exit(%d);" % self.r.randint(0, 9))
+        elif c < 0.2:
+            o.append('    println!("err out");')
+            o.append('    File::open("no_such_dir/x")?;')
+        o.append("    Ok(())")
+        o.append("}")
+        return head, o
+
+    def args_fn(self):
+        o = ["fn io_args() {", "    let args: Vec<String> = std::env::args().collect();",
+             '    println!("args {} {:?}", args.len(), &args[1..]);']
+        c = self.r.randint(0, 3)
+        if c == 0:
+            o.append('    println!("argsum {}", std::env::args().skip(1).map(|a| a.len()).sum::<usize>());')
+        elif c == 1:
+            o.append("    for a in std::env::args().skip(1) {")
+            o.append('        match a.parse::<i32>() { Ok(v) => println!("arg int {}", v), Err(e) => println!("arg {:?}: {}", a, e) }')
+            o.append("    }")
+        elif c == 2:
+            o.append('    println!("nth {:?} {:?}", std::env::args().nth(1), std::env::args().nth(%d));' % self.r.randint(2, 5))
+        else:
+            o.append('    println!("count {}", std::env::args().count());')
+        o.append("}")
+        return o
+
+    def stdin_fn(self):
+        o = ["fn io_stdin() -> io::Result<()> {"]
+        c = self.r.randint(0, 3)
+        if c in (0, 1):
+            # read_line a few times (0 at EOF), then the rest
+            for _ in range(self.r.randint(1, 3)):
+                v = self.fresh("s")
+                o.append("    let mut %s = String::new();" % v)
+                o.append("    let n = io::stdin().read_line(&mut %s)?;" % v)
+                o.append('    println!("rl {} {:?} {:?}", n, %s, %s.trim_end());' % (v, v))
+        if c in (1, 2):
+            o.append("    for (i, line) in io::stdin().lines().enumerate() {")
+            o.append("        let line = line?;")
+            if self.chance(0.5) or not self.STR_ITER:
+                if self.chance(0.5):
+                    o.append('        println!("ln {} {:?} {}", i, line, line.len());')
+                else:
+                    o.append('        match line.trim().parse::<i64>() { Ok(v) => println!("ln {} int {}", i, v), Err(e) => println!("ln {} {:?} {}", i, line, e) }')
+            else:
+                o.append("        for w in line.split_whitespace() {")
+                o.append('            match w.parse::<i64>() { Ok(v) => println!("w {} int {}", i, v), Err(e) => println!("w {} {:?} {}", i, w, e) }')
+                o.append("        }")
+            o.append("    }")
+        if c == 3:
+            o.append("    let mut all = String::new();")
+            o.append("    let n = io::stdin().read_to_string(&mut all)?;")
+            if self.STR_ITER:
+                o.append('    println!("all {} {:?} {}", n, all, all.lines().count());')
+                o.append("    for l in all.lines() {")
+                o.append('        println!("al {:?}", l);')
+                o.append("    }")
+            else:
+                o.append('    println!("all {} {:?} {:?}", n, all, all.trim_end());')
+        o.append("    Ok(())")
+        o.append("}")
+        return o
+
+    def fs_fn(self):
+        o = ["fn io_fs() -> io::Result<()> {"]
+        a, b = self.fresh("f") + ".txt", self.fresh("g") + ".txt"
+        o.append('    fs::write("%s", %s)?;' % (a, self.lit()))
+        for _ in range(self.r.randint(1, 4)):
+            c = self.r.randint(0, 5)
+            if c == 0:
+                o.append('    let t = fs::read_to_string("%s")?;' % a)
+                o.append('    println!("rd {:?} {}", t, t.len());')
+            elif c == 1:
+                o.append('    let f = File::open("%s")?;' % a)
+                o.append("    for l in BufReader::new(f).lines() {")
+                o.append('        println!("fl {:?}", l?);')
+                o.append("    }")
+            elif c == 2:
+                o.append("    {")
+                o.append('        let mut w = BufWriter::new(File::create("%s")?);' % b)
+                for _ in range(self.r.randint(1, 3)):
+                    if self.chance(0.5):
+                        o.append('        write!(w, "{}-{} ", %d, %s)?;' % (self.r.randint(-99, 99), self.lit()))
+                    else:
+                        o.append('        writeln!(w, "{:>4}|{:?}", %d, %s)?;' % (self.r.randint(0, 999), self.lit()))
+                o.append("    }")
+                o.append('    println!("bw {:?}", fs::read_to_string("%s")?);' % b)
+            elif c == 3:
+                o.append('    fs::write("%s", %s)?;' % (a, self.lit()))
+                o.append('    println!("rw {:?}", fs::read_to_string("%s")?);' % a)
+            elif c == 4:
+                o.append('    let mut f = File::create("%s")?;' % b)
+                o.append('    f.write_all(%s.as_bytes())?;' % self.lit())
+                o.append("    drop(f);")
+                o.append('    let mut s = String::new();')
+                o.append('    let n = File::open("%s")?.read_to_string(&mut s)?;' % b)
+                o.append('    println!("wa {} {:?}", n, s);')
+            else:
+                o.append('    fs::remove_file("%s")?;' % a)
+                o.append('    match fs::read_to_string("%s") {' % a)
+                o.append('        Ok(t) => println!("still {:?}", t),')
+                o.append('        Err(e) => println!("gone {} | {:?} | {:?}", e, e, e.kind()),')
+                o.append("    }")
+                o.append('    fs::write("%s", %s)?;' % (a, self.lit()))
+        o.append("    Ok(())")
+        o.append("}")
+        return o
+
+    def err_fn(self):
+        o = ["fn io_open(p: &str) -> io::Result<String> {",
+             "    let mut s = String::new();",
+             "    File::open(p)?.read_to_string(&mut s)?;",
+             "    Ok(s)",
+             "}",
+             "",
+             "fn io_err() {"]
+        p = self.pick(["missing.txt", "no_such_dir/x.txt", ""])
+        o.append('    match io_open("%s") {' % p)
+        c = self.r.randint(0, 2)
+        if c == 0:
+            o.append('        Err(e) => println!("e {}", e),')
+        elif c == 1:
+            o.append('        Err(e) => println!("e {:?}", e),')
+        else:
+            o.append('        Err(e) => println!("e {:?} {}", e.kind(), e.kind() == io::ErrorKind::NotFound),')
+        o.append('        Ok(s) => println!("ok {:?}", s),')
+        o.append("    }")
+        if self.chance(0.4):
+            o.append('    println!("rm {:?}", fs::remove_file("missing.txt").is_err());')
+        o.append("}")
+        return o
 
 
 def main(argv):
@@ -4745,10 +5188,13 @@ def main(argv):
     ap.add_argument("--node-max", type=int, default=None, help="nodes in one expression (NODE_MAX); 0: no bound")
     ap.add_argument("--m6", action="store_true", help="closures: captures, Fn/FnMut/FnOnce through generics, drop order")
     ap.add_argument("--m7", action="store_true", help="iterators, sorts, HashMap (implies --m6)")
+    ap.add_argument("--num", action="store_true", help="the primitive types' methods (wrapping, checked, pow, char classes, ..)")
+    ap.add_argument("--enums", action="store_true", help="more enums, Options and Results; enums of up to two words")
+    ap.add_argument("--io", action="store_true", help="stdin, env::args, fs in the cwd, io::Error, process::exit")
     a = ap.parse_args(argv[1:])
     sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
                          a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv,
-                         node_max=a.node_max, m6=a.m6, m7=a.m7).generate())
+                         node_max=a.node_max, m6=a.m6, m7=a.m7, num=a.num, enums=a.enums, io=a.io).generate())
 
 
 if __name__ == "__main__":

@@ -144,7 +144,7 @@ impl Sema {
     fn rt_decl(&mut self, f: RtFn, name: &str, params: Vec<TyId>, ret: TyId) -> FnId {
         let p = self.p;
         // std's own (imported from std.rmeta), under the same symbol
-        if let Some(i) = self.std_lib.as_ref().and_then(|_| self.tcx.fns.iter().position(|g| g.kind == FnKind::Extern && g.symbol == name)) {
+        if let Some(i) = self.std_lib.as_ref().and_then(|_| self.tcx.fns.lib_find(name).filter(|g| self.tcx.func(*g).kind == FnKind::Extern).map(|g| g.0 as usize)) {
             let id = FnId(i as u32);
             self.rt.fns.push((f, id));
             return id;

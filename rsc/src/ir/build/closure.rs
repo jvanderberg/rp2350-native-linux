@@ -281,7 +281,7 @@ fn borrow_use(bk: BorrowKind) -> u8 {
 /// deref; its kind; and the kind of the use (for
 /// the closure's kind).
 #[inline(never)]
-fn capture_of(s: &mut Sema, b: &Body, p: &Place, how: u8, is_move: bool) -> (Vec<Proj>, u8) {
+fn capture_of(s: &mut Sema, b: &Body, p: &Place, how: u8, is_move: bool) -> (Vec<Proj>, u8, u8) {
     let by_value = how == MOVE || is_move;
     let mut t = b.locals[p.local.0 as usize].ty;
     // whether the place can be mutated without a unique borrow (the
@@ -291,6 +291,7 @@ fn capture_of(s: &mut Sema, b: &Body, p: &Place, how: u8, is_move: bool) -> (Vec
     let mut out = Vec::new();
     // (a single-variant enum's downcast is a place too, 1.1.1)
     let mut var = None;
+    let mut raw = false;
     for &x in p.proj.iter() {
         t = match (x, s.tcx.kind(t).clone()) {
             (Proj::Deref, TyKind::Ref(m, i)) if !by_value => {
@@ -305,6 +306,11 @@ fn capture_of(s: &mut Sema, b: &Body, p: &Place, how: u8, is_move: bool) -> (Vec
             }
             (Proj::Field(n), TyKind::Tuple(ts)) => ts[n as usize],
             (Proj::Field(n), TyKind::Adt(a, args)) if s.tcx.adt(a).kind == AdtKind::Struct || var.is_some() => s.tcx.field_ty(a, &args, var.take().unwrap_or(0), n),
+            // (G74, rustc's truncation: `&mut (*p).s` captures `&p`)
+            (Proj::Deref, TyKind::RawPtr(..)) => {
+                raw = true;
+                break;
+            }
             _ => break,
         };
         out.push(x);
@@ -313,12 +319,14 @@ fn capture_of(s: &mut Sema, b: &Body, p: &Place, how: u8, is_move: bool) -> (Vec
     if var.is_some() {
         out.pop();
     }
+    // (cut at a raw pointer's deref, the use only reads the pointer)
+    let how = if raw { READ } else { how };
     let kind = match how {
         _ if by_value => MOVE,
         MUT if !mutable => UNIQ,
         k => k,
     };
-    (out, kind)
+    (out, kind, how)
 }
 
 /// The capture analysis of closure body `b` (its outer variables' stand-ins
@@ -334,7 +342,6 @@ fn captures(s: &mut Sema, b: &mut Body, roots: &[(VarId, Local, u32)], ct: &Clos
         &mut |p, how, sp| {
             if let Some(r) = roots.iter().position(|x| x.1 == p.local) {
                 if how != u8::MAX {
-                    used = used.max(how);
                     list.push((r, p.clone(), how, sp));
                 }
             }
@@ -345,7 +352,8 @@ fn captures(s: &mut Sema, b: &mut Body, roots: &[(VarId, Local, u32)], ct: &Clos
     // stronger kind
     let mut caps: Vec<Cap> = Vec::new();
     for (r, p, how, span) in list {
-        let (proj, k) = capture_of(s, b, &p, how, ct.is_move);
+        let (proj, k, how) = capture_of(s, b, &p, how, ct.is_move);
+        used = used.max(how);
         if let Some(c) = caps.iter_mut().find(|c| c.root == r && proj.starts_with(&c.proj)) {
             c.kind = c.kind.max(k);
             continue;
@@ -521,6 +529,67 @@ pub fn build_once_shim(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ct: TyId) -
     let callee = b.s.callee(bf, pa);
     b.call_into(callee, ops, Place::local(RETURN_PLACE), false, sp);
     b.drop_place(Place::local(env), sp);
+    b.term(TermKind::Return, sp);
+    b.finish()
+}
+
+/// G3a: `IntoIterator::into_iter` of array type `ty` (`[T; N]`, `&[T;
+/// N]`, `&mut [T; N]`), `rs.arr_iter.N`: its equivalent's
+/// (Sema::array_iter) at T, whose IntoIter it returns. None without std.
+#[inline(never)]
+pub fn array_iter_fn(s: &mut Sema, ty: TyId) -> Option<FnId> {
+    if let Some(f) = super::fmt::cached(s, FnSrc::ArrayIter(ty)) {
+        return Some(f);
+    }
+    let (tr, e) = (s.iter_lang[2]?, s.array_iter(ty)?);
+    let ret = s.project(e, tr, &[], 1, &[])?;
+    // (`rs.arr_iter`, `rs.arr_iter.1`, ..: unique_symbol numbers them)
+    let f = super::fmt::new_synth(s, "rs.arr_iter", alloc::vec![ty], ret, FnSrc::ArrayIter(ty));
+    // the result's slots are the input's, in order (G73): `&'1 [T; N]` to
+    // `Iter<'1, T>` (Iter's lifetime the `&`'s, then T's), `[T; N]` to
+    // `IntoIter<T>` (T's), as rs.eq.N shares Self's
+    if let Some(r) = s.tcx.fns[f.0 as usize].regions.as_mut() {
+        let n = r.refs.len() / 2;
+        if r.refs.len() == 2 * n {
+            let (inp, out) = r.refs.split_at_mut(n);
+            out.copy_from_slice(inp);
+        }
+    }
+    Some(f)
+}
+
+/// `rs.arr_iter.N`'s body: by value, `vec::__from_array(&a as *const T,
+/// N)` (the array moved out, not dropped); by reference, the unsized
+/// `&[T]` (`&mut [T]`); then its into_iter.
+#[inline(never)]
+pub fn build_array_iter(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId) -> Body {
+    let sp = Sp::default();
+    let ret = s.tcx.func(f).ret;
+    let e = s.array_iter(ty).unwrap_or(ty);
+    let tr = s.iter_lang[2].unwrap_or(0);
+    let item = s.project(e, tr, &[], 0, &[]).unwrap_or(ret);
+    let decl = FnId(s.iter_lang[3].unwrap_or(0));
+    let mut b = B::new(s, ast, t, f, FileId(0), sp, ret);
+    let a = b.new_local(ty, LocalKind::Arg, false, None, sp);
+    b.body.arg_count = 1;
+    let recv = match *b.s.tcx.kind(ty) {
+        TyKind::Array(el, n) => {
+            let (rt, pt) = (b.ty(TyKind::Ref(Mutbl::Not, ty)), b.ty(TyKind::RawPtr(Mutbl::Not, el)));
+            let r = b.rv_temp(Rvalue::Ref(BorrowKind::Shared, Place::local(a)), rt, sp);
+            let p = b.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Move(Place::local(r)), pt), pt, sp);
+            let usz = b.s.p.usize_;
+            let v = b.temp(e, sp);
+            if let Some(crate::sema::Def::Fn(fa)) = b.s.std_item(b"vec", b"__from_array", crate::sema::Ns::Value) {
+                let callee = b.s.callee(fa, alloc::vec![el]);
+                let n = b.c_int(usz, n as u64);
+                b.call_into(callee, alloc::vec![Operand::Move(Place::local(p)), n], Place::local(v), false, sp);
+            }
+            v
+        }
+        _ => b.rv_temp(Rvalue::Cast(CastKind::Unsize, Operand::Move(Place::local(a)), e), e, sp),
+    };
+    let callee = b.s.callee(decl, alloc::vec![e, item, ret]);
+    b.call_into(callee, alloc::vec![Operand::Move(Place::local(recv))], Place::local(RETURN_PLACE), false, sp);
     b.term(TermKind::Return, sp);
     b.finish()
 }

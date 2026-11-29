@@ -1,0 +1,43 @@
+=== run: exit
+--- stdout
+partial [atexit ran]
+
+--- end
+--- stderr
+
+--- end
+--- combined: as stdout
+--- status: 4
+=== run: panic
+--- stdout
+before
+buffered [atexit ran]
+
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/cg_io_atexit.rs:28:13:
+boom
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before
+
+thread 'main' (TID) panicked at cases/cg_io_atexit.rs:28:13:
+boom
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+buffered [atexit ran]
+
+--- end
+--- status: 101
+=== run: return
+--- stdout
+returned [atexit ran]
+
+--- end
+--- stderr
+
+--- end
+--- combined: as stdout
+--- status: 0

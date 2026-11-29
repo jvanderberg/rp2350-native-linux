@@ -307,6 +307,12 @@ pub enum FnSrc {
     FnCall(u8, u8),
     /// `rs.closure_once.N`, the FnOnce shim of an Fn or FnMut closure type.
     ClosureOnce(TyId),
+    /// `rs.arr_iter.N`, the compiler-known `IntoIterator::into_iter` of an
+    /// array type, or a reference to one (G3a: Sema::array_iter).
+    ArrayIter(TyId),
+    /// `rs.ctor.N`, a tuple struct's or variant's constructor as a fn value
+    /// (G48): generic over the ADT `Adt(a, Param(0..))`, at variant u32.
+    Ctor(TyId, u32),
 }
 
 /// The std::ops trait (Sema::op_trait's `which`) of binary operator `op`
@@ -372,6 +378,84 @@ impl DeclMap {
             self.0.resize(i + 1, (u32::MAX, 0));
         }
         self.0[i] = v;
+    }
+}
+
+/// Decodes an imported library's FnInfo record (std.rmeta's sema section).
+pub trait LazyInfos {
+    /// The record at `off`, `len` bytes. A read error gives a placeholder
+    /// and makes [`failed`](LazyInfos::failed) true.
+    fn load(&self, off: u32, len: u32) -> FnInfo;
+    fn failed(&self) -> bool;
+}
+
+/// `Sema::fninfo`, by fn id: a `Vec<FnInfo>`'s indexing, `get`, `len`,
+/// `push` and `iter`, with the library's FnInfos (ids `0..lib`, std's)
+/// decoded from their records on first access (a compile uses ~60 of
+/// std's ~900). `iter` decodes every one (tests).
+#[derive(Default)]
+pub struct Infos {
+    lib: Vec<core::cell::OnceCell<alloc::boxed::Box<FnInfo>>>,
+    /// Each library record's (offset, length) in the section
+    ix: Vec<(u32, u32)>,
+    own: Vec<FnInfo>,
+    src: Option<alloc::rc::Rc<dyn LazyInfos>>,
+}
+
+impl Infos {
+    /// Make ids `0..ix.len()` the library's, their records at `ix`; they
+    /// decode once [`attach`](Infos::attach) gives the reader.
+    pub fn set_lib(&mut self, ix: Vec<(u32, u32)>) {
+        self.lib = (0..ix.len()).map(|_| core::cell::OnceCell::new()).collect();
+        self.ix = ix;
+    }
+    pub fn attach(&mut self, src: alloc::rc::Rc<dyn LazyInfos>) {
+        self.src = Some(src);
+    }
+    pub fn len(&self) -> usize {
+        self.lib.len() + self.own.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn push(&mut self, f: FnInfo) {
+        self.own.push(f)
+    }
+    pub fn get(&self, i: usize) -> Option<&FnInfo> {
+        match self.lib.get(i) {
+            Some(c) => Some(c.get_or_init(|| {
+                let (o, l) = self.ix[i];
+                alloc::boxed::Box::new(self.src.as_ref().expect("std's FnInfos without their reader").load(o, l))
+            })),
+            None => self.own.get(i - self.lib.len()),
+        }
+    }
+    pub fn get_mut(&mut self, i: usize) -> Option<&mut FnInfo> {
+        if i < self.lib.len() {
+            self.get(i);
+            return self.lib[i].get_mut().map(|b| &mut **b);
+        }
+        self.own.get_mut(i - self.lib.len())
+    }
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &FnInfo> + ExactSizeIterator + '_ {
+        (0..self.len()).map(|i| &self[i])
+    }
+    /// A read error decoding a library FnInfo.
+    pub fn load_failed(&self) -> bool {
+        self.src.as_ref().is_some_and(|s| s.failed())
+    }
+}
+
+impl core::ops::Index<usize> for Infos {
+    type Output = FnInfo;
+    fn index(&self, i: usize) -> &FnInfo {
+        self.get(i).expect("fn id out of range")
+    }
+}
+
+impl core::ops::IndexMut<usize> for Infos {
+    fn index_mut(&mut self, i: usize) -> &mut FnInfo {
+        self.get_mut(i).expect("fn id out of range")
     }
 }
 
@@ -470,7 +554,7 @@ pub struct Sema {
     pub scopes: Vec<Scope>,
     pub mods: Vec<ModInfo>,
     /// Parallel to `tcx.fns`.
-    pub fninfo: Vec<FnInfo>,
+    pub fninfo: Infos,
     /// Parallel to `tcx.adts`.
     pub adtinfo: Vec<AdtInfo>,
     pub consts: Vec<ConstInfo>,
@@ -546,6 +630,15 @@ pub struct Sema {
     /// The body's obligations on closures not analyzed yet (typeck's
     /// check_obligations), checked once its IR is built.
     pub closure_obligs: Vec<(FileId, Sp, TyId, u32, Vec<TyId>)>,
+    /// G35: each fn returning `impl Tr`, its bounds (on `Param(OPAQUE +
+    /// k)`) and its body's state: 0 not checked, 1 checking, 2 done.
+    pub opaques: Vec<(FnId, Vec<traits::Bound>, u8)>,
+    /// The fn whose body is being checked: its parameters' names in
+    /// diagnostics (G59).
+    pub cur_fn: Option<FnId>,
+    /// G77: each fn parameter that is a pattern: (fn, its index among the
+    /// params (`self` counted), the pattern's span).
+    pub param_pats: Vec<(FnId, u32, Sp)>,
     /// `std::cmp::PartialOrd`, `Ord` and `Ordering`.
     pub pord_trait: Option<u32>,
     pub ord_trait: Option<u32>,
@@ -566,6 +659,10 @@ pub struct Sema {
     /// The `#[track_caller]` fns (free fns and inherent methods): their
     /// last parameter, hidden from the source, is the caller's location.
     pub track_caller: FnSet,
+    /// std's HashSet and HashMap (from_array_elem's), once looked up.
+    pub coll_adts: Option<(u32, u32)>,
+    /// `unsafe fn`s: their bodies are unsafe contexts (E0133).
+    pub unsafe_fns: FnSet,
     pub mod_files: Vec<(crate::syntax::ast::ItemId, crate::syntax::ast::List<crate::syntax::ast::ItemId>, FileId)>,
     pub fmt_error: Option<AdtId>,
     pub fmt_result: TyId,
@@ -657,7 +754,7 @@ impl Sema {
             diags: Vec::new(),
             scopes: Vec::new(),
             mods: Vec::new(),
-            fninfo: Vec::new(),
+            fninfo: Infos::default(),
             adtinfo: Vec::new(),
             consts: Vec::new(),
             methods: Vec::new(),
@@ -691,6 +788,9 @@ impl Sema {
             fn_traits: None,
             fn_calls: Vec::new(),
             closure_obligs: Vec::new(),
+            opaques: Vec::new(),
+            cur_fn: None,
+            param_pats: Vec::new(),
             impl_params: Vec::new(),
             aliases: Vec::new(),
             adt_bounds: Vec::new(),
@@ -710,6 +810,8 @@ impl Sema {
             std_mods: Vec::new(),
             mod_files: Vec::new(),
             track_caller: FnSet::default(),
+            unsafe_fns: FnSet::default(),
+            coll_adts: None,
             fmt_error: None,
             fmt_result: TyId(0),
             spec_adt: None,
@@ -910,12 +1012,56 @@ impl Sema {
     /// `#[track_caller]` fn's location).
     /// The source signature of `f` (its params and result) under `args`.
     pub fn sig_of(&mut self, f: FnId, args: &[TyId]) -> (Vec<TyId>, TyId) {
-        let (ps, r) = (self.src_params(f).to_vec(), self.tcx.func(f).ret);
+        let (ps, mut r) = (self.src_params(f).to_vec(), self.tcx.func(f).ret);
+        if let TyKind::Param(k @ traits::OPAQUE..traits::ALIAS) = *self.tcx.kind(r) {
+            r = self.reveal(f, (k - traits::OPAQUE) as usize);
+        }
         if args.is_empty() {
             return (ps, r);
         }
         let ps = ps.iter().map(|&p| self.tcx.subst(p, args)).collect();
         (ps, self.tcx.subst(r, args))
+    }
+
+    /// G35: `f`'s hidden type (it returns `impl Tr`): its body checked
+    /// now if it isn't yet, for a caller.
+    #[inline(never)]
+    fn reveal(&mut self, f: FnId, k: usize) -> TyId {
+        match self.opaques[k].2 {
+            0 => {
+                let saved = (core::mem::take(&mut self.closure_obligs), core::mem::take(&mut self.local_head));
+                self.check_fn(f, &mut crate::syntax::ast::Ast::new());
+                (self.closure_obligs, self.local_head) = saved;
+            }
+            1 => {
+                let fi = &self.fninfo[f.0 as usize];
+                let (file, sp) = (fi.file, fi.body.unwrap_or_default());
+                self.unsupported(file, sp, "a recursive fn returning `impl Trait`");
+                self.opaques[k].2 = 3;
+            }
+            _ => {}
+        }
+        let r = self.tcx.func(f).ret;
+        if matches!(self.tcx.kind(r), TyKind::Param(traits::OPAQUE..)) { self.p.unit } else { r }
+    }
+
+    /// G35: `-> impl Tr`'s type is `h`.
+    pub fn set_hidden(&mut self, f: FnId, k: usize, h: TyId) {
+        self.opaques[k].2 = 2;
+        self.tcx.fns[f.0 as usize].ret = h;
+    }
+
+    /// G35: the hidden type's region slots (its closures' captures known
+    /// once its body's IR is built): a lifetime of its own that every
+    /// other one outlives (rustc 2024's capture of all).
+    pub fn hidden_regions(&mut self, f: FnId) {
+        let n = self.slot_count(self.tcx.func(f).ret) as usize;
+        if let Some(r) = self.tcx.fns[f.0 as usize].regions.as_mut().filter(|_| n > 0) {
+            r.count += 1;
+            let c = r.count;
+            r.bounds.extend((1..c).map(|i| (i, c)));
+            r.refs.extend(core::iter::repeat_n(c, n));
+        }
     }
 
     pub fn src_params(&self, f: FnId) -> &[TyId] {
@@ -1033,7 +1179,8 @@ impl Sema {
             if s >= self.syms_used.len() {
                 self.syms_used.resize(s + 1, false);
             }
-            if !self.syms_used[s] {
+            // (a library's symbols are taken too)
+            if !self.syms_used[s] && self.tcx.fns.lib_find(&name).is_none() {
                 self.syms_used[s] = true;
                 return name;
             }
@@ -1159,6 +1306,8 @@ impl Sema {
             }
             TyKind::Adt(a, args) => {
                 out.push_str(self.sy.str(self.tcx.adt(*a).name));
+                // (as written: not the hidden parameters, G6)
+                let args = &args[..args.len().min(self.adtinfo.get(a.0 as usize).map_or(args.len(), |i| i.params as usize))];
                 if !args.is_empty() {
                     out.push('<');
                     for (i, &x) in args.iter().enumerate() {
@@ -1190,6 +1339,20 @@ impl Sema {
                 }
             }
             TyKind::Param(n) => {
+                // its name in the checked fn's scopes (G59), or a bound's
+                // associated type there (`T::Item`), else a stand-in
+                let mut sc = self.cur_fn.map(|f| self.fninfo[f.0 as usize].scope);
+                while let Some(s) = sc {
+                    if let Some(&(name, ..)) = self.scopes[s.0 as usize].names.iter().find(|x| matches!(x.2, Def::Prim(p) if p == t)) {
+                        return out.push_str(self.sy.str(name));
+                    }
+                    if let Some(&(_, owner, name, _)) = self.assoc_env.iter().find(|x| x.0 == s && x.3 == t && x.1 != t) {
+                        self.ty_str_into(owner, out);
+                        out.push_str("::");
+                        return out.push_str(self.sy.str(name));
+                    }
+                    sc = self.scopes[s.0 as usize].parent;
+                }
                 out.push_str(["T", "E", "U", "V"][(*n as usize).min(3)]);
             }
         }
@@ -1288,6 +1451,53 @@ impl Sema {
     }
 
     /// io::FmtAdapter's inherent fn `name` (`new`, `finish`), contract 3.5.3.
+    /// G3a: the type whose IntoIterator a `[T; N]`, `&[T; N]` or `&mut [T;
+    /// N]` has, at any N (compiler-known): `Vec<T>`'s (through
+    /// `vec::__from_array`), `&[T]`'s, `&mut [T]`'s.
+    pub fn array_iter(&mut self, ty: TyId) -> Option<TyId> {
+        let (m, a) = match *self.tcx.kind(ty) {
+            TyKind::Ref(m, a) => (Some(m), a),
+            _ => (None, ty),
+        };
+        let TyKind::Array(t, _) = *self.tcx.kind(a) else { return None };
+        let k = match m {
+            Some(m) => TyKind::Ref(m, self.tcx.intern(TyKind::Slice(t))),
+            None => TyKind::Adt(self.lang_vec?, alloc::vec![t]),
+        };
+        Some(self.tcx.intern(k))
+    }
+
+    /// The element type of a compiler-known `From<[T; N]>` for `ty`:
+    /// Vec<T>'s and HashSet<T>'s T, HashMap<K, V>'s `(K, V)`.
+    pub fn from_array_elem(&mut self, ty: TyId) -> Option<TyId> {
+        let TyKind::Adt(a, xs) = self.tcx.kind(ty) else { return None };
+        let (a, xs) = (*a, xs.clone());
+        // std's HashSet and HashMap, looked up once
+        if self.coll_adts.is_none() {
+            let mut f = |n: &[u8]| match self.std_item(b"collections", n, Ns::Type) {
+                Some(Def::Adt(x)) => x.0,
+                _ => u32::MAX,
+            };
+            self.coll_adts = Some((f(b"HashSet"), f(b"HashMap")));
+        }
+        let (set, map) = self.coll_adts.unwrap_or_default();
+        match xs[..] {
+            [t] if Some(a) == self.lang_vec || a.0 == set => Some(t),
+            [_, _] if a.0 == map => Some(self.tcx.intern(TyKind::Tuple(xs))),
+            _ => None,
+        }
+    }
+
+    /// std's item `m::n`, looked up when it is needed.
+    pub fn std_item(&mut self, m: &[u8], n: &[u8], ns: Ns) -> Option<Def> {
+        let root = self.mods[self.std_mods.first()?.0 as usize].scope;
+        let (m, n) = (self.sy.intern(m), self.sy.intern(n));
+        match self.lookup_in(root, m, Ns::Type)? {
+            Def::Mod(x) => self.lookup_in(self.mods[x.0 as usize].scope, n, ns),
+            _ => None,
+        }
+    }
+
     pub fn adapter_fn(&self, name: &[u8]) -> Option<FnId> {
         let a = AdtId(self.io_lang[1]?);
         self.methods.iter().find(|m| m.adt == a && self.sy.get(m.name) == name).and_then(|m| match m.def {
@@ -1327,6 +1537,8 @@ impl Sema {
         // embedded source, after the crate's own files
         if let Some(mut lib) = self.std_lib.take() {
             let r = lib.import(&mut self.tcx, &mut self.sy).and_then(|_| lib.sema()).and_then(|sec| self.import_std(&sec, &lib.remap));
+            // std's FnInfos decode from the file, on demand
+            self.fninfo.attach(alloc::rc::Rc::new(stdmeta::StdInfos::new(lib.sema_records(), lib.remap.clone())));
             self.std_lib = Some(lib);
             if let Err(e) = r {
                 self.error(file, crate::syntax::ast::Sp::default(), None, cat(&["std.rmeta: ", e.msg()]));
@@ -1363,6 +1575,11 @@ impl Sema {
             crate::ir::build::finish_synthesized_fns(self, sink);
         }
         self.flush_all(sink);
+        // a std FnInfo decoded on demand that could not be read: a
+        // placeholder was used
+        if self.fninfo.load_failed() {
+            self.error(file, crate::syntax::ast::Sp::default(), None, String::from("std.rmeta: a read failed during the compile"));
+        }
         self.errors == 0
     }
 }

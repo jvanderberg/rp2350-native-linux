@@ -14,6 +14,16 @@ pub const ENOENT: Errno = Errno(2);
 pub const EIO: Errno = Errno(5);
 pub const ENOMEM: Errno = Errno(12);
 pub const EINVAL: Errno = Errno(22);
+pub const ENOSYS: Errno = Errno(38);
+
+/// A file open for reading at offsets (std.rmeta, read on demand rather
+/// than kept whole in memory). Closed when dropped.
+pub trait FileAt {
+    /// Its size in bytes, when it was opened.
+    fn len(&mut self) -> u64;
+    /// Fill `buf` from offset `off`; a short read is an error (EIO).
+    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), Errno>;
+}
 
 pub trait Sys {
     /// The whole file.
@@ -30,6 +40,12 @@ pub trait Sys {
     /// 128 + the signal that ended it. `argv[0]` is the path to execute.
     /// The child gets this process's environment plus `env` on top.
     fn spawn_wait(&mut self, argv: &[&str], env: &[(&str, &str)]) -> Result<i32, Errno>;
+    /// Replace this process with `argv` (as [`spawn_wait`](Sys::spawn_wait)
+    /// runs it): returns only on failure, ENOSYS where there is no exec
+    /// (the caller spawns instead).
+    fn exec(&mut self, _argv: &[&str], _env: &[(&str, &str)]) -> Errno {
+        ENOSYS
+    }
     /// Peak memory in KiB (getrusage `ru_maxrss` on Linux), for
     /// `-Z time-passes`; 0 when unknown.
     fn peak_kib(&mut self) -> u32;
@@ -46,6 +62,11 @@ pub trait Sys {
     /// Make a directory (mode 0755); one that already exists is fine.
     fn mkdir(&mut self, _path: &str) -> Result<(), Errno> {
         Err(EINVAL)
+    }
+    /// Open a file to read at offsets ([`FileAt`]); ENOSYS where there is
+    /// none (the caller reads the whole file instead).
+    fn open_at(&mut self, _path: &str) -> Result<alloc::boxed::Box<dyn FileAt>, Errno> {
+        Err(ENOSYS)
     }
 }
 

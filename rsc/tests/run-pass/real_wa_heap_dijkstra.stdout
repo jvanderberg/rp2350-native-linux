@@ -1,0 +1,15 @@
+len 7 peek Some(9)
+popped [9, 8, 7, 5, 3, 2, 1], empty true
+heapsort ok: true first [37, 65, 71, 71, 76] last [873, 914, 916, 987, 995]
+longest first: banana(6) apple(5) pear(4) kiwi(4) fig(3)
+min Some(-2)
+merged [0, 1, 2, 3, 4, 5, 9, 10, 11]
+  (7 pops)
+    home   0  home
+  school   2  home > school
+  market   3  home > school > market
+    park   8  home > school > market > park
+ library  10  home > school > library
+   river  11  home > school > market > park > river
+   ferry   -  unreachable
+  island   -  unreachable

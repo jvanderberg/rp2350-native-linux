@@ -72,13 +72,35 @@ impl<'a> Rd<'a> {
         }
     }
 
+    /// A u32: one byte without a loop, else up to five (the fifth's high
+    /// bits clear), in 32-bit arithmetic. Most of what a reader decodes
+    /// is these, and most of them one byte (std.rmeta's import was a
+    /// fifth LEB128).
     #[inline(never)]
     pub fn u32(&mut self) -> R<u32> {
-        let v = self.u()?;
-        if v > u32::MAX as u64 {
-            return Err(bad(Error::OutOfRange));
+        let b = self.b;
+        let mut p = self.pos;
+        let x = *b.get(p).ok_or_else(|| bad(Error::Truncated))?;
+        p += 1;
+        if x < 0x80 {
+            self.pos = p;
+            return Ok(x as u32);
         }
-        Ok(v as u32)
+        let mut v = (x & 0x7f) as u32;
+        let mut sh = 7;
+        loop {
+            let x = *b.get(p).ok_or_else(|| bad(Error::Truncated))?;
+            p += 1;
+            if sh == 28 && x > 0x0f {
+                return Err(bad(Error::OutOfRange));
+            }
+            v |= ((x & 0x7f) as u32) << sh;
+            if x < 0x80 {
+                self.pos = p;
+                return Ok(v);
+            }
+            sh += 7;
+        }
     }
 
     #[inline(never)]
@@ -89,7 +111,7 @@ impl<'a> Rd<'a> {
 
     #[inline(never)]
     pub fn bytes(&mut self) -> R<&'a [u8]> {
-        let n = self.u()? as usize;
+        let n = self.u32()? as usize;
         let end = self.pos.checked_add(n).filter(|&e| e <= self.b.len()).ok_or_else(|| bad(Error::Truncated))?;
         let s = &self.b[self.pos..end];
         self.pos = end;
@@ -100,7 +122,7 @@ impl<'a> Rd<'a> {
     /// bytes left (a corrupt count can't make the reader allocate much).
     #[inline(never)]
     pub fn count(&mut self) -> R<usize> {
-        let n = self.u()? as usize;
+        let n = self.u32()? as usize;
         if n > self.b.len() - self.pos {
             return Err(bad(Error::Truncated));
         }

@@ -31,6 +31,6 @@ fi
 cp "$R/runtime/librsrt.a" "$S/rsc/lib/"
 "$R/target/release/rsc-host" -Z build-std -o "$S/rsc/lib"
 cp "$H/board-run.sh" "$S/rsc/tests/"
-cp "$R"/tests/run-pass/*.rs "$R"/tests/run-pass/*.stdout "$R"/tests/run-pass/*.outcome "$S/rsc/tests/run-pass/"
+cp "$R"/tests/run-pass/*.rs "$R"/tests/run-pass/*.stdout "$R"/tests/run-pass/*.outcome "$R"/tests/run-pass/*.stdin "$S/rsc/tests/run-pass/"
 tar -C "$S" -cf "$R/target/rsc-board.tar" rsc
 echo "pack-board: $R/target/rsc-board.tar"

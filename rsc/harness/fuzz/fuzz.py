@@ -42,6 +42,7 @@ import argparse
 import concurrent.futures as cf
 import hashlib
 import importlib.util
+import json
 import os
 import re
 import struct
@@ -190,6 +191,7 @@ class Runner:
         self.rsc = os.environ.get("RSC_HOST") or os.path.join(R, "target", "release", "rsc-host")
         self.rsc_flags = list(rsc_flags)
         self.rsrt = os.environ.get("RSRT", os.path.join(R, "runtime", "librsrt.a"))
+        self.rsrt_checked = False
         self.container = None
         self.n = 0
         # std as the board has it (docs/rsc-m5-rmeta.md): std.rmeta for the
@@ -215,6 +217,7 @@ class Runner:
         p = os.path.join(d, "src", name + ".rs")
         with open(p, "w") as f:
             f.write(src)
+        write_inputs(d, name, src)
         res = {"name": name, "src": src}
         if link_oracle:
             cmd = ["rustc", "+" + self.tc] + ORACLE_FLAGS + LINK_FLAGS + ["-o", os.path.join(d, "oracle", name), p]
@@ -254,11 +257,26 @@ class Runner:
                     pass
         return res
 
+    def check_rsrt(self):
+        """librsrt.a is a build output (runtime/build.sh gcc, in the container), not tracked: one
+        older than runtime/'s sources fails every link (rs_close, ..) after a merge."""
+        if self.rsrt_checked or "RSRT" in os.environ:
+            return
+        rt = os.path.join(R, "runtime")
+        if not os.path.exists(self.rsrt):
+            raise EnvError("no %s: build it with rsc/runtime/build.sh gcc (in the rp2350-native-tcc image)" % self.rsrt)
+        t = os.path.getmtime(self.rsrt)
+        newer = [f for f in os.listdir(rt) if f.endswith((".c", ".h")) and os.path.getmtime(os.path.join(rt, f)) > t]
+        if newer:
+            raise EnvError("%s is older than runtime/%s: rebuild it (rsc/runtime/build.sh gcc, in the "
+                           "rp2350-native-tcc image)" % (self.rsrt, ", ".join(sorted(newer)[:3])))
+        self.rsrt_checked = True
+
     def evaluate(self, sources, run=True, cand=True):
         """sources: [(name, text)] -> {name: result}. run=False: compile only (no container)."""
         self.n += 1
         d = os.path.join(WORK, "fuzz-%d-%d-%d" % (os.getpid(), int(time.time() * 1000) % 10 ** 9, self.n))
-        for s in ("src", "oracle", "cand", "meta", "std"):
+        for s in ("src", "oracle", "cand", "meta", "std", "in"):
             os.makedirs(os.path.join(d, s))
         shutil.copy(os.path.join(self.std, "libstd.a"), os.path.join(d, "std"))
         try:
@@ -266,6 +284,7 @@ class Runner:
                 futs = [ex.submit(self._build, d, n, s, run, cand) for n, s in sources]
                 results = {f.result()["name"]: f.result() for f in futs}
             if run and any(r["oracle_ok"] for r in results.values()):
+                self.check_rsrt()
                 self.start()
                 self.container.run(d, self.rsrt)
                 bad = 0
@@ -496,6 +515,9 @@ def classify_outcome(r):
         m1, m2 = re.search(r"panic=(\d+):", ok), re.search(r"panic=(\d+):", oc)
         where = " same-line" if m1 and m2 and m1.group(1) == m2.group(1) else ""
         return "wrong-outcome", "%s vs %s%s" % (ok.split()[0], oc.split()[0], where), "want %s, got %s" % (o[1], c[1])
+    if ok.startswith("class=other") and o[1] != c[1]:
+        # both exited non-zero, not by a panic: process::exit(n) or main's Err (--io); the code matters
+        return "wrong-outcome", "exit status", "want %s, got %s" % (o[1], c[1])
     why = compare.stdout_equal(o[0], c[0])
     if why:
         m = re.match(r"line \d+: (?:want )?(.*?),? (?:vs|got) (.*)$", why)
@@ -516,25 +538,26 @@ def eval_str(r):
 # reported, unfixed bugs that would hide others (gen.py also stops making their
 # triggers unless --known-triggers): name -> (class, signature regex); --no-known keeps them
 KNOWN = {
-    # (M6, found/rsc-reject-keep-call) keep(|x: T| ..)(y): only with --known-triggers
-    "keep-call": ("rsc-reject", r"`U`"),
-    # (M6, found/rsc-reject-bound-output) R of `F: Fn(A) -> R` with F not a closure literal;
-    # gen.py binds those results to a typed local unless --known-triggers
-    "bound-output": ("rsc-reject", r"trait bound `(\{closure\}|fn item \{[^}]*\}): Fn<|trait bound `_: fmt::"),
-    # (M7, found/rsc-reject-filtermap-map) a map, filter_map or flat_map after a filter_map
-    "filtermap-map": ("rsc-reject", r"trait bound `(Map|FlatMap|FilterMap)<.*FilterMap<.*: Iterator<"),
-    # (M7, found/rsc-reject-copied-adapter) an adapter, for or next() after copied()/cloned()
-    "copied-adapter": ("rsc-reject", r"no method named `\w+` found for `\w+<_>`"),
-    # (M7, found/rsc-reject-for-projection, G26) an adapter's item `_` in a for loop or it.next()
-    "for-projection": ("rsc-reject", r"`\w+<.*>` is not an iterator|type `_` cannot be dereferenced|: IntoIterator<"),
-    # (M7, found/rsc-reject-adapter-item) a closure parameter after an adapter
-    "adapter-item": ("rsc-reject", r"trait bound `\w+<.*: Iterator<|expected `_`, found a reference"
-                                   r"|no method named `\w+` found for `\w+<"),
+    # (name: (class, signature regex)): reported, unfixed bugs common enough to hide others
 }
 SKIP_KNOWN = True
 # rsc's documented limits, not bugs: counted, never reported
 LIMITS = [r"nesting too deep: rsc allows N levels"]
 SEEDS_KEPT = 20
+
+
+def write_inputs(d, name, src):
+    """--io: the program's input as in-container.sh's run() takes it (run.sh's way):
+    in/NAME.args from `//@ run-args:` and in/NAME.stdin from `//@ stdin: <JSON string>`."""
+    for line in src.split("\n", 8)[:8]:
+        if line.startswith("//@ run-args:"):
+            a = line[len("//@ run-args:"):].strip()
+            if a:
+                with open(os.path.join(d, "in", name + ".args"), "w") as f:
+                    f.write(a + "\n")
+        elif line.startswith("//@ stdin:"):
+            with open(os.path.join(d, "in", name + ".stdin"), "w", encoding="utf-8", newline="") as f:
+                f.write(json.loads(line[len("//@ stdin:"):]))
 
 
 NEEDS_RUN = ("link-fail", "cand-crash", "wrong-outcome", "wrong-output")
@@ -645,6 +668,9 @@ def main(argv):
     ap.add_argument("--conv", action="store_true", help="Default, From/Into, ? through a From error conversion")
     ap.add_argument("--m6", action="store_true", help="closures: captures, Fn/FnMut/FnOnce through generics, drop order")
     ap.add_argument("--m7", action="store_true", help="iterators, sorts, HashMap (implies --m6)")
+    ap.add_argument("--num", action="store_true", help="the primitive types' methods: wrapping, checked, pow, euclid, floats, chars")
+    ap.add_argument("--enums", action="store_true", help="more enums, Options and Results (values and returns); enums of up to two words")
+    ap.add_argument("--io", action="store_true", help="stdin (in/NAME.stdin), env::args (in/NAME.args), fs in the fresh cwd, io::Error, process::exit")
     ap.add_argument("--node-max", type=int, default=None,
                     help="nodes in one expression (gen.py NODE_MAX, 400); 0: no bound, huge functions")
     ap.add_argument("--compile-only", action="store_true",
@@ -716,16 +742,17 @@ def fuzz(a, runner):
         b = a.batch if a.n is None else min(a.batch, a.n - done)
         seeds = list(range(seed, seed + b))
         seed += b
-        opts = "--size %s%s%s%s%s%s%s%s%s%s%s%s%s (gen.py of %s)" % (
+        opts = "--size %s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s (gen.py of %s)" % (
             a.size, "" if a.hazard is None else " --hazard %s" % a.hazard, " --m5" if a.m5 else "",
             "" if a.drop is None else " --drop %d" % a.drop, " --qpath" if a.qpath else "",
             " --clone" if a.clone else "", " --eq" if a.eq else "", " --ord" if a.ord else "", " --heap" if a.heap else "", " --conv" if a.conv else "",
-            " --m6" if a.m6 else "", " --m7" if a.m7 else "", " --known-triggers" if a.known_triggers else "", rev)
+            " --m6" if a.m6 else "", " --m7" if a.m7 else "", " --num" if a.num else "", " --enums" if a.enums else "", " --io" if a.io else "",
+            " --known-triggers" if a.known_triggers else "", rev)
         if a.node_max is not None:
             opts = opts.replace(" (gen.py", " --node-max %d (gen.py" % a.node_max)
         srcs = {s: gen.Gen(s, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
                            a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv,
-                           node_max=a.node_max, m6=a.m6, m7=a.m7).generate() for s in seeds}
+                           node_max=a.node_max, m6=a.m6, m7=a.m7, num=a.num, enums=a.enums, io=a.io).generate() for s in seeds}
         tb = time.time()
         for attempt in range(4):
             try:

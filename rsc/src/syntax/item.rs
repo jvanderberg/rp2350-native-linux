@@ -65,7 +65,9 @@ impl Parser {
             match r {
                 Ok(id) => {
                     self.unsave(save);
-                    self.spush(id);
+                    if self.cfg_on(self.ast[id].attrs) {
+                        self.spush(id);
+                    }
                 }
                 Err(_) => {
                     self.restore(save);
@@ -84,6 +86,58 @@ impl Parser {
             }
         }
         self.finish(m)
+    }
+
+    /// Whether attributes `attrs` keep their item or statement: each
+    /// `#[cfg(..)]` holds (G83), as rustc's cfg-stripping before name
+    /// resolution, for the board's target (linux, arm, 32-bit, little
+    /// endian, unix, debug_assertions); `test`, a `feature` and the rest
+    /// don't.
+    pub(super) fn cfg_on(&self, attrs: List<Attr>) -> bool {
+        !self.strip_cfg || self.ast.list(attrs).iter().all(|a| match a.kind {
+            AttrKind::Normal { path, meta: Some(m), .. } if self.path_word(path) == Some(b"cfg") => match self.ast[m] {
+                Meta::List(_, l) if l.len == 1 => self.cfg_pred(self.ast.list(l)[0]),
+                _ => true,
+            },
+            _ => true,
+        })
+    }
+
+    fn cfg_pred(&self, m: MetaId) -> bool {
+        match self.ast[m] {
+            Meta::Word(p) => matches!(self.path_word(p), Some(b"unix" | b"debug_assertions")),
+            Meta::NameValue(p, v) => {
+                let sp = self.ast[v].sp;
+                let t = self.lx.text(sp.lo, sp.hi);
+                let want: &[u8] = match self.path_word(p) {
+                    Some(b"target_os") => b"\"linux\"",
+                    Some(b"target_arch") => b"\"arm\"",
+                    Some(b"target_pointer_width") => b"\"32\"",
+                    Some(b"target_endian") => b"\"little\"",
+                    Some(b"target_family") => b"\"unix\"",
+                    _ => return false,
+                };
+                t == want
+            }
+            Meta::List(p, l) => {
+                let xs = self.ast.list(l);
+                match self.path_word(p) {
+                    Some(b"not") => xs.len() == 1 && !self.cfg_pred(xs[0]),
+                    Some(b"all") => xs.iter().all(|&x| self.cfg_pred(x)),
+                    Some(b"any") => xs.iter().any(|&x| self.cfg_pred(x)),
+                    _ => false,
+                }
+            }
+            Meta::Lit(_) => false,
+        }
+    }
+
+    /// A one-segment path's name.
+    fn path_word(&self, p: PathId) -> Option<&[u8]> {
+        match self.ast.list(self.ast[p].segs) {
+            [s] => Some(self.sy.get(s.name)),
+            _ => None,
+        }
     }
 
     /// An item after its outer attributes (`lo` is where they start).

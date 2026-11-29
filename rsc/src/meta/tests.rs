@@ -294,6 +294,24 @@ fn leb128() {
     // an 11-byte varint is an error
     let mut r = Rd::new(&[0xff; 11]);
     assert!(r.u().is_err());
+    // u32's fast path and its loop: every width, the largest, and what
+    // doesn't fit (a fifth byte over 0x0f, a sixth) or is cut short
+    let mut v = Vec::new();
+    let ws = [0u32, 0x7f, 0x80, 0x3fff, 0x4000, 0x1f_ffff, 0x20_0000, 0xfff_ffff, 0x1000_0000, u32::MAX];
+    for &w in &ws {
+        leb::u(&mut v, w as u64);
+    }
+    let mut r = Rd::new(&v);
+    for &w in &ws {
+        assert_eq!(r.u32().unwrap(), w);
+    }
+    assert!(r.at_end());
+    let mut big = Vec::new();
+    leb::u(&mut big, u32::MAX as u64 + 1);
+    assert!(Rd::new(&big).u32().is_err());
+    assert!(Rd::new(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x00]).u32().is_err());
+    assert!(Rd::new(&[0x80, 0x80]).u32().is_err());
+    assert!(Rd::new(&[]).u32().is_err());
 }
 
 /// SigRegions.self_ty (and param_bounds) survive the fn record: put on a
@@ -321,7 +339,7 @@ fn self_ty_round_trip() {
     let mut r = Rmeta::open(Bytes(&file)).unwrap();
     let m = r.import(&mut tcx, &mut sy).unwrap();
     for k in [i, j] {
-        let f = rmeta::decode_fn(&r.fn_record(k as u32).unwrap(), &m, &sy).unwrap();
+        let f = rmeta::decode_fn(&r.fn_record(k as u32).unwrap(), &m).unwrap();
         let want = c.tcx.fns[k].regions.clone().map(|mut x| {
             x.self_ty = x.self_ty.map(|(t, s)| (m.ty(t.0).unwrap(), s));
             x
@@ -386,7 +404,7 @@ fn rmeta_import() {
                 assert_eq!(print_body(&c.tcx, &c.sy, b), print_body(&tcx, &sy, &d), "{name} (into a crate: {into_base})");
             }
             for i in 0..c.tcx.fns.len() as u32 {
-                let f = rmeta::decode_fn(&r.fn_record(i).unwrap(), &m, &sy).unwrap();
+                let f = rmeta::decode_fn(&r.fn_record(i).unwrap(), &m).unwrap();
                 let g = &tcx.fns[(f0 + i) as usize];
                 assert_eq!((&f.symbol, f.params.clone(), f.ret, f.kind), (&g.symbol, g.params.clone(), g.ret, g.kind), "{name}");
                 // the writer's Local fns: Foreign here unless generic
@@ -518,7 +536,7 @@ fn rmeta_static_data() {
 /// DIGEST; a change to irb's programs updates DIGEST alone.
 #[test]
 fn format_pinned() {
-    const DIGEST: u64 = 0x329f_e70f_c0a5_3a20;
+    const DIGEST: u64 = 0x84f4_51eb_fbfe_ab9d;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut n = 0;
     for p in crate::codegen::test_programs() {
@@ -534,7 +552,7 @@ fn format_pinned() {
         n += 1;
     }
     assert!(n > 10);
-    assert_eq!((rmeta::FORMAT, h), (11, DIGEST), "the .rmeta encoding changed: bump FORMAT (and DIGEST)");
+    assert_eq!((rmeta::FORMAT, h), (14, DIGEST), "the .rmeta encoding changed: bump FORMAT (and DIGEST)");
 }
 
 /// The closure table (M6, contract 3.1.8): codegen's closures program
@@ -656,3 +674,22 @@ fn rmeta_lang_boxed() {
     assert_eq!(t2.lang.boxed, Some(AdtId(2)));
 }
 
+
+/// Interner::reserve (for std.rmeta's strings): what it made room for is
+/// interned without growing anything, and lookups still find each symbol.
+#[test]
+fn interner_reserve() {
+    use crate::syntax::intern::Interner;
+    for mut it in [Interner::new(), Interner::empty()] {
+        let names: Vec<String> = (0..1500).map(|i| std::format!("std_name_{i}")).collect();
+        let bytes: usize = names.iter().map(|n| n.len()).sum();
+        it.reserve(names.len(), bytes);
+        let room = it.heap_bytes();
+        let syms: Vec<_> = names.iter().map(|n| it.intern(n.as_bytes())).collect();
+        assert_eq!(it.heap_bytes(), room);
+        for (n, s) in names.iter().zip(&syms) {
+            assert_eq!(it.lookup(n.as_bytes()), Some(*s));
+            assert_eq!(it.str(*s), n.as_str());
+        }
+    }
+}

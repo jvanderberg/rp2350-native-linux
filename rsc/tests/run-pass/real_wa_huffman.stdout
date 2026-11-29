@@ -1,0 +1,24 @@
+   stdin: 813 bytes -> 3456 bits of code (432 bytes), 53.1% ; base64 924 chars ; round trip true
+   empty: 0 bytes -> 0 bits of code (0 bytes), 0.0% ; base64 348 chars ; round trip true
+one byte: 8 bytes -> 8 bits of code (1 bytes), 12.5% ; base64 348 chars ; round trip true
+  binary: 8 bytes -> 16 bits of code (2 bytes), 25.0% ; base64 352 chars ; round trip true
+' ' x152  00
+'e' x91   010
+'t' x59   1010
+'i' x52   0111
+'o' x51   1000
+'a' x48   0110
+'s' x43   1001
+'r' x37   11001
+38 symbols, 4.247 bits/byte
+""                  Ok("")
+"f"      Zg==       Ok("f")
+"fo"     Zm8=       Ok("fo")
+"foo"    Zm9v       Ok("foo")
+"foob"   Zm9vYg==   Ok("foob")
+"fooba"  Zm9vYmE=   Ok("fooba")
+"foobar" Zm9vYmFy   Ok("foobar")
+Err("length 3 is not a multiple of 4")
+Err("bad base64 byte '!'")
+Err("truncated header")
+Err("short data: 13 of 17")

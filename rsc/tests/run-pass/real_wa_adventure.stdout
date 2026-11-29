@@ -1,0 +1,69 @@
+== Entrance ==
+A draughty hall. Stairs lead down.
+Exits: east, down
+You see: lamp
+> look
+== Entrance ==
+A draughty hall. Stairs lead down.
+Exits: east, down
+You see: lamp
+> take lamp
+Taken: lamp.
+> east
+== Library ==
+Shelves of mouldering books.
+Exits: west
+You see: book, candle
+> take book
+Taken: book.
+> take sword
+There is no sword here.
+> inventory
+You carry: book, lamp
+> west
+== Entrance ==
+A draughty hall. Stairs lead down.
+Exits: east, down
+> down
+It is pitch dark. You might be eaten by something.
+> take key
+You fumble for the key in the dark.
+> use lamp
+The lamp glows.
+> take the key
+Taken: key.
+> east
+== Tunnel ==
+A low tunnel running east.
+Exits: east, west
+> north
+You can't go north from here.
+> e
+== Antechamber ==
+A heavy vault door fills the east wall.
+Exits: east, west
+> use key on door
+The key turns. The vault door swings open.
+> use key
+Nothing happens when you use the key.
+> drop book
+Dropped.
+> i
+You carry: key, lamp
+> 
+> east
+== Vault ==
+Gold glitters everywhere.
+Exits: west
+You see: crown
+You found the treasure vault!
+--
+Won after 19 turns carrying 2 items; turns per room: [("Antechamber", 6), ("Cellar", 4), ("Entrance", 4), ("Library", 4), ("Tunnel", 2)]
+"go north"           => Go(North)
+"N"                  => Go(North)
+"take the lamp"      => Take("lamp")
+"use key on the door" => Use { item: "key", on: Some("door") }
+"use lamp"           => Use { item: "lamp", on: None }
+"xyzzy"              => Unknown("xyzzy")
+"walk to west"       => Go(West)
+"  "                 => Unknown("")

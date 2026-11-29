@@ -1,7 +1,0 @@
-class: rsc-reject
-signature: error[EN]: the trait bound `Map<FilterMap<Range<T>, {closure}>, {closure}>: Iterator<T>` is not satisfied (and the other sigs.txt lines)
-seed: 7400131 --size 1.0 --clone --eq --ord --heap --conv --m7 --known-triggers (gen.py of 05985f1)
-detail: (0u64..3).filter_map(|x| Some(x)).map(|y: u64| y).count(): error[E0277]
-Hand-reduced (repro.rs). gen.py generates no map, filter_map, flat_map, enumerate().map,
-zip().map or printing map after a filter_map, and no consumer that adds its own map, unless
---known-triggers. Known bug filtermap-map.

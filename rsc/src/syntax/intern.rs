@@ -106,6 +106,19 @@ impl Interner {
         self.ends.len()
     }
 
+    /// Room for `n` more symbols of at most `bytes` bytes in all, so that
+    /// interning them grows nothing (std.rmeta's strings, all at once).
+    pub fn reserve(&mut self, n: usize, bytes: usize) {
+        self.bytes.reserve(bytes);
+        self.ends.reserve(n);
+        if self.table.is_empty() {
+            self.table.resize(512, 0);
+        }
+        while (self.ends.len() + n) * 2 > self.table.len() {
+            self.grow();
+        }
+    }
+
     /// Bytes of heap the interner holds (for the memory measurements).
     pub fn heap_bytes(&self) -> usize {
         self.bytes.capacity() + 4 * self.ends.capacity() + 4 * self.table.capacity()

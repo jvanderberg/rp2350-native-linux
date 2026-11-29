@@ -3,16 +3,36 @@
 //! `rsc` (src/driver.rs). Owner: the infra workstream.
 
 use rsc::driver;
-use rsc::sys::{Errno, Sys, EIO};
+use rsc::sys::{Errno, FileAt, Sys, EIO};
 use std::io::Write;
 
 struct HostSys;
+
+/// An open file read at offsets.
+struct HostFile(std::fs::File, u64);
+
+impl FileAt for HostFile {
+    fn len(&mut self) -> u64 {
+        self.1
+    }
+
+    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), Errno> {
+        use std::os::unix::fs::FileExt;
+        self.0.read_exact_at(buf, off).map_err(errno)
+    }
+}
 
 fn errno(e: std::io::Error) -> Errno {
     Errno(e.raw_os_error().unwrap_or(EIO.0))
 }
 
 impl Sys for HostSys {
+    fn open_at(&mut self, path: &str) -> Result<Box<dyn FileAt>, Errno> {
+        let f = std::fs::File::open(path).map_err(errno)?;
+        let n = f.metadata().map_err(errno)?.len();
+        Ok(Box::new(HostFile(f, n)))
+    }
+
     fn read_file(&mut self, path: &str) -> Result<Vec<u8>, Errno> {
         std::fs::read(path).map_err(errno)
     }
