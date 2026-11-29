@@ -1,0 +1,21 @@
+2?5 8?2 8?5 2?2 9?2 9?2 9?5 9?8 1?2 
+sort_by [9, 8, 5, 2, 2, 1]
+kb ka kc ka kd kc kd ka kd kb ke kc ke ka ke kd ke kb 
+sort_by_key [(1, 'b'), (1, 'e'), (2, 'd'), (3, 'a'), (3, 'c')]
+by name, reversed [(1, 'e'), (2, 'd'), (3, 'c'), (1, 'b'), (3, 'a')]
+["fig", "kiwi", "pear", "banana"]
+[] 3
+r1 r2 r3 r4 r5 r6 r7 
+retain [1, 2, 4, 5, 7] 5
+ask1 drop1 ask2 ask3 drop3 ask4 
+kept 2
+drop2 drop4 
+Some(12) None
+Some(1) None None
+called 4 -1
+Ok(4) Err("missing")
+Ok(8) Err("bad input")
+Ok(7) Err(9)
+new a new b new c 
+a=3 b=2 c=1 len=3
+[0, 3, 6] [1, 4] Some([2, 5])
