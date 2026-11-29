@@ -125,6 +125,74 @@ pub fn has_param(tcx: &Tcx, t: TyId) -> bool {
     }
 }
 
+/// `t` with `Param(n)` replaced by `args[n]`, as `Tcx::subst`, if that
+/// type is interned (borrowck can't intern one).
+fn subst_ro(tcx: &Tcx, t: TyId, args: &[TyId]) -> Option<TyId> {
+    let all = |ts: &[TyId]| ts.iter().map(|&x| subst_ro(tcx, x, args)).collect::<Option<Vec<TyId>>>();
+    let k = match tcx.kind(t) {
+        TyKind::Param(n) => return args.get(*n as usize).copied(),
+        TyKind::Tuple(ts) => TyKind::Tuple(all(ts)?),
+        TyKind::Ref(m, x) => TyKind::Ref(*m, subst_ro(tcx, *x, args)?),
+        TyKind::RawPtr(m, x) => TyKind::RawPtr(*m, subst_ro(tcx, *x, args)?),
+        TyKind::Array(x, n) => TyKind::Array(subst_ro(tcx, *x, args)?, *n),
+        TyKind::Slice(x) => TyKind::Slice(subst_ro(tcx, *x, args)?),
+        TyKind::Adt(a, ts) => TyKind::Adt(*a, all(ts)?),
+        TyKind::FnDef(f, ts) => TyKind::FnDef(*f, all(ts)?),
+        TyKind::FnPtr(ps, r) => TyKind::FnPtr(all(ps)?, subst_ro(tcx, *r, args)?),
+        _ => return Some(t),
+    };
+    tcx.lookup(&k)
+}
+
+/// The ADT slot (None: 'static) of each slot of field type `t` with
+/// `args` substituted, in slot order: a slot of the declared type is the
+/// lifetime `ls` names for it (`idx` counts them), `Param(k)` argument k's
+/// slots (after the ADT's `lt` lifetimes and the earlier arguments').
+fn field_slots(tcx: &Tcx, t: TyId, args: &[TyId], ls: &[u32], lt: u32, idx: &mut usize, out: &mut Vec<Option<u32>>) {
+    match tcx.kind(t) {
+        TyKind::Param(k) => {
+            let k = (*k as usize).min(args.len());
+            let start = lt + args[..k].iter().map(|&x| nregions(tcx, x)).sum::<u32>();
+            let n = args.get(k).map_or(0, |&x| nregions(tcx, x));
+            out.extend((start..start + n).map(Some));
+        }
+        TyKind::Ref(_, x) => {
+            let l = ls.get(*idx).copied().unwrap_or(0);
+            *idx += 1;
+            out.push(if l > 0 { Some(l - 1) } else { None });
+            field_slots(tcx, *x, args, ls, lt, idx, out);
+        }
+        TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => field_slots(tcx, *x, args, ls, lt, idx, out),
+        TyKind::Tuple(ts) => {
+            for &x in ts {
+                field_slots(tcx, x, args, ls, lt, idx, out);
+            }
+        }
+        TyKind::Adt(b, ts) => {
+            for _ in 0..lifetimes(tcx, *b) {
+                let l = ls.get(*idx).copied().unwrap_or(0);
+                *idx += 1;
+                out.push(if l > 0 { Some(l - 1) } else { None });
+            }
+            for &x in ts {
+                field_slots(tcx, x, args, ls, lt, idx, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `field_run` over ADT slots: none or all 'static, a run from slot l, or
+/// anything else.
+fn slot_run(slots: &[Option<u32>]) -> Run {
+    match slots.first() {
+        None => Run::Static,
+        Some(None) if slots.iter().all(|s| s.is_none()) => Run::Static,
+        Some(&Some(l)) if slots.iter().enumerate().all(|(i, &x)| x == Some(l + i as u32)) => Run::From(l),
+        _ => Run::Mixed,
+    }
+}
+
 /// Whether `args` are `Param(0), Param(1), ...`: substituting them
 /// changes nothing.
 fn identity(tcx: &Tcx, args: &[TyId]) -> bool {
@@ -207,9 +275,21 @@ pub fn project(tcx: &Tcx, pt: PlaceTy, p: Proj) -> Option<PlaceTy> {
                 let off = r.off + lt + args[..k].iter().map(|&x| nregions(tcx, x)).sum::<u32>();
                 Some(PlaceTy { r: r.at(arg, off), variant: None })
             } else if has_param(tcx, fty) && !identity(tcx, args) {
-                // The field's type with `args` substituted may not exist
-                // yet, and borrowck can't make it (no `&mut Tcx` here).
-                None
+                // The field's type with `args` substituted (interned by
+                // sema if the body has a place of it; None: give up), and
+                // where its slots are among the ADT's: the declared
+                // type's own slots name the ADT's lifetimes, a `Param(k)`
+                // brings argument k's slots.
+                let sty = subst_ro(tcx, fty, args)?;
+                let ls: &[u32] = if lt > 0 { tcx.adt_regions(*a)?.fields.get(v)?.get(n as usize)? } else { &[] };
+                let mut slots = Vec::new();
+                field_slots(tcx, fty, args, ls, lt, &mut 0, &mut slots);
+                let r = match slot_run(&slots) {
+                    Run::Static => Rty { ty: sty, src: Src::Static, off: 0 },
+                    Run::From(l) => r.at(sty, r.off + l),
+                    Run::Mixed => Rty { ty: sty, src: Src::Unknown, off: 0 },
+                };
+                Some(PlaceTy { r, variant: None })
             } else if lt == 0 {
                 // (With `args` the ADT's own parameters, as in its methods
                 // (`self.ptr` in `impl<T> Box<T>`), the field's type is
