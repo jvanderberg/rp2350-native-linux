@@ -3,7 +3,7 @@
 // and extend_reserve, against core's and alloc's, by path. Built and run
 // by ../run.sh.
 
-use stdlite::iter::{DoubleEndedIterator as SDe, ExactSizeIterator as SEs, Extend as SExtend, IntoIterator as SInto, Iterator as SIter};
+use stdlite::iter::{DoubleEndedIterator as SDe, ExactSizeIterator as SEs, Extend as SExtend, FromIterator as SFromIter, IntoIterator as SInto, Iterator as SIter};
 use stdlite::option::Option as SOption;
 use stdlite::result::Result as SResult;
 
@@ -12,6 +12,10 @@ fn o<T>(x: SOption<T>) -> Option<T> {
         SOption::Some(v) => Some(v),
         SOption::None => None,
     }
+}
+
+fn so_<T>(x: Option<T>) -> SOption<T> {
+    so(x)
 }
 
 fn so<T>(x: Option<T>) -> SOption<T> {
@@ -208,6 +212,42 @@ fn main() {
         b.extend(std::iter::once(1u32));
         assert_eq!((a.len(), a.capacity()), (b.len(), b.capacity()));
         n += 2;
+    }
+    // G53: collect into Result and Option against core's: the value or the
+    // first error, how many items were pulled, the Vec's capacity
+    for len in 0..7usize {
+        for bad in 0..len + 1 {
+            let items: Vec<Result<u32, u8>> = (0..len).map(|i| if i == bad { Err(i as u8) } else { Ok(i as u32) }).collect();
+            let mut sv = stdlite::vec::Vec::new();
+            for x in &items {
+                sv.push(match x {
+                    Ok(v) => SResult::Ok(*v),
+                    Err(e) => SResult::Err(*e),
+                });
+            }
+            let mut pa = 0;
+            // (from slices: core's in-place collect from a vec::IntoIter,
+            // which std-lite doesn't do, would change the capacity)
+            let a: SResult<stdlite::vec::Vec<u32>, u8> =
+                SFromIter::from_iter(SIter::inspect(SIter::cloned(stdlite::slice::SliceExt::iter(sv.as_slice())), |_: &SResult<u32, u8>| pa += 1));
+            let mut pb = 0;
+            let b: Result<Vec<u32>, u8> = items.iter().cloned().inspect(|_| pb += 1).collect();
+            let a = match a {
+                SResult::Ok(v) => Ok((v.as_slice().to_vec(), v.capacity())),
+                SResult::Err(e) => Err(e),
+            };
+            let b = b.map(|v| (v.clone(), v.capacity()));
+            assert_eq!((a, pa), (b, pb), "collect Result {} {}", len, bad);
+            let oi: Vec<Option<u32>> = items.iter().map(|x| x.ok()).collect();
+            let mut so = stdlite::vec::Vec::new();
+            for x in &oi {
+                so.push(so_(*x));
+            }
+            let a: SOption<stdlite::vec::Vec<u32>> = SFromIter::from_iter(SIter::copied(stdlite::slice::SliceExt::iter(so.as_slice())));
+            let b: Option<Vec<u32>> = oi.iter().copied().collect();
+            assert_eq!(o(a).map(|v| (v.as_slice().to_vec(), v.capacity())), b.map(|v| (v.clone(), v.capacity())));
+            n += 2;
+        }
     }
     println!("iter37_check: {} cases", n);
 }

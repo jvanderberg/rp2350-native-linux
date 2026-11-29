@@ -8,7 +8,7 @@ use super::result::Result::{self, Err, Ok};
 use super::default::Default;
 use super::ops::{Deref, DerefMut};
 use super::clone::Clone;
-use super::iter::{DoubleEndedIterator, ExactSizeIterator, IntoIterator, Iterator};
+use super::iter::{DoubleEndedIterator, ExactSizeIterator, FromIterator, IntoIterator, Iterator};
 use self::Option::{None, Some};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -379,5 +379,39 @@ impl<'a, T> IntoIterator for &'a mut Option<T> {
     type IntoIter = IterMut<'a, T>;
     fn into_iter(self) -> IterMut<'a, T> {
         self.iter_mut()
+    }
+}
+
+/// G53: `collect::<Option<V>>()`, as core's try_process (see Result's).
+impl<A, V: FromIterator<A>> FromIterator<Option<A>> for Option<V> {
+    fn from_iter<I: IntoIterator<Item = Option<A>>>(iter: I) -> Option<V> {
+        let mut failed = false;
+        let v = V::from_iter(OptionShunt { iter: iter.into_iter(), failed: &mut failed });
+        if failed { None } else { Some(v) }
+    }
+}
+
+struct OptionShunt<'a, I> {
+    iter: I,
+    failed: &'a mut bool,
+}
+
+impl<'a, A, I: Iterator<Item = Option<A>>> Iterator for OptionShunt<'a, I> {
+    type Item = A;
+    fn next(&mut self) -> Option<A> {
+        match self.iter.next() {
+            Some(Some(x)) => Some(x),
+            Some(None) => {
+                *self.failed = true;
+                None
+            }
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if *self.failed {
+            return (0, Some(0));
+        }
+        (0, self.iter.size_hint().1)
     }
 }

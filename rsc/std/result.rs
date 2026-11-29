@@ -8,7 +8,7 @@ use super::default::Default;
 /// Result's iterators are Option's, over the Ok value if any (core's
 /// are their own types).
 pub use super::option::{IntoIter, Iter, IterMut};
-use super::iter::IntoIterator;
+use super::iter::{FromIterator, IntoIterator, Iterator};
 use self::Result::{Err, Ok};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -202,5 +202,44 @@ impl<'a, T, E> IntoIterator for &'a mut Result<T, E> {
     type IntoIter = IterMut<'a, T>;
     fn into_iter(self) -> IterMut<'a, T> {
         self.iter_mut()
+    }
+}
+
+/// G53: `collect::<Result<V, E>>()`, as core's try_process: V collects
+/// the Ok values through a shunt that stops at the first Err and keeps
+/// it (size_hint `(0, upper)`, `(0, Some(0))` after an Err, as core's).
+impl<A, E, V: FromIterator<A>> FromIterator<Result<A, E>> for Result<V, E> {
+    fn from_iter<I: IntoIterator<Item = Result<A, E>>>(iter: I) -> Result<V, E> {
+        let mut err: Option<E> = None;
+        let v = V::from_iter(ResultShunt { iter: iter.into_iter(), err: &mut err });
+        match err {
+            Some(e) => Err(e),
+            None => Ok(v),
+        }
+    }
+}
+
+struct ResultShunt<'a, I, E> {
+    iter: I,
+    err: &'a mut Option<E>,
+}
+
+impl<'a, A, E, I: Iterator<Item = Result<A, E>>> Iterator for ResultShunt<'a, I, E> {
+    type Item = A;
+    fn next(&mut self) -> Option<A> {
+        match self.iter.next() {
+            Some(Ok(x)) => Some(x),
+            Some(Err(e)) => {
+                *self.err = Some(e);
+                None
+            }
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.err.is_some() {
+            return (0, Some(0));
+        }
+        (0, self.iter.size_hint().1)
     }
 }
