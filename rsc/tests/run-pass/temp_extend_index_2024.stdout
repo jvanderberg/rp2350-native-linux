@@ -1,0 +1,48 @@
+swap 1 0
+slice 11 2
+range 4
+index 7
+block end
+drop 6
+drop 7
+drop 3
+drop 4
+drop 5
+drop 11
+drop 2
+after block
+field 20
+tuple 21
+mut field 6
+copy field 8
+block end
+drop 24
+drop 23
+drop 21
+drop 22
+drop 20
+after block
+drop 30
+value 30
+drop 31
+call 31
+drop 32
+index operand 1
+drop 35
+range operand 1
+block end
+drop 33
+drop 34
+after block
+forms 41 42
+block end
+drop 42
+drop 40
+drop 41
+after block
+forms 41 43
+block end
+drop 43
+drop 40
+drop 41
+after block
