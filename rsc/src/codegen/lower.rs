@@ -73,7 +73,7 @@ use crate::codegen::Sym;
 use crate::diag::FileId;
 use crate::ir::*;
 use crate::syntax::ast::Sp;
-use crate::ty::{DataDef, FloatTy, FnId, FnKind, IntTy, TyId, TyKind, Tcx};
+use crate::ty::{DataDef, DataId, DataVal, FloatTy, FnId, FnKind, IntTy, TyId, TyKind, Tcx};
 
 mod isel;
 mod lir;
@@ -384,6 +384,91 @@ impl<'t> Cx<'t> {
                 Ok(self.tcx.field_ty(a, &args, v, n))
             }
             _ => Err(err("field of a type without fields")),
+        }
+    }
+
+    /// A static's value of type `t` into `buf` at `off`, laid out as an
+    /// aggregate store lays it out (padding stays zero); `rels`: the
+    /// offsets of the words that are another data item's address.
+    fn static_val(&mut self, t: TyId, v: &DataVal, off: u32, buf: &mut [u8], rels: &mut Vec<(u32, DataId)>) -> R<()> {
+        let bad = || err("a static's value doesn't fit its type");
+        let l = self.lay.of(self.tcx, t);
+        let (size, tag, fat) = (l.size, l.tag, l.class == Class::Pair);
+        let put = |buf: &mut [u8], at: u32, n: u32, bits: u64| -> R<()> {
+            let dst = buf.get_mut(at as usize..(at + n) as usize).ok_or_else(bad)?;
+            dst.copy_from_slice(&bits.to_le_bytes()[..n as usize]);
+            Ok(())
+        };
+        match v {
+            DataVal::Zst => Ok(()),
+            DataVal::Int(b) | DataVal::Float(b) if size <= 8 && !fat => put(buf, off, size, *b),
+            DataVal::Ref(d) if size == 4 => {
+                rels.push((off, *d));
+                Ok(())
+            }
+            DataVal::Str(d) if fat => {
+                let n = match self.tcx.data.get(d.0 as usize) {
+                    Some(DataDef::Bytes(b)) => b.len() as u64,
+                    _ => return Err(err("a static &str whose data is not bytes")),
+                };
+                rels.push((off, *d));
+                put(buf, off + 4, 4, n)
+            }
+            // a fat pointer: [data, len]
+            DataVal::Agg(vs) if fat => match &vs[..] {
+                [DataVal::Ref(d), DataVal::Int(n)] => {
+                    rels.push((off, *d));
+                    put(buf, off + 4, 4, *n)
+                }
+                _ => Err(bad()),
+            },
+            DataVal::Agg(vs) => {
+                if let TyKind::Array(e, n) = *self.tcx.kind(t) {
+                    if vs.len() != n as usize {
+                        return Err(bad());
+                    }
+                    let es = self.lay.of(self.tcx, e).size;
+                    for (i, x) in vs.iter().enumerate() {
+                        self.static_val(e, x, off + es * i as u32, buf, rels)?;
+                    }
+                    return Ok(());
+                }
+                if self.nfields(t, 0) != Some(vs.len()) {
+                    return Err(bad());
+                }
+                for (i, x) in vs.iter().enumerate() {
+                    let ft = self.field_ty(t, None, i as u32)?;
+                    let fo = self.field_off(t, None, i as u32)?;
+                    self.static_val(ft, x, off + fo, buf, rels)?;
+                }
+                Ok(())
+            }
+            DataVal::Variant(k, vs) => {
+                let TyKind::Adt(a, _) = *self.tcx.kind(t) else { return Err(bad()) };
+                let discr = self.tcx.adt(a).variants.get(*k as usize).ok_or_else(bad)?.discr;
+                if self.nfields(t, *k) != Some(vs.len()) {
+                    return Err(bad());
+                }
+                if let Some((ts, _)) = tag {
+                    put(buf, off, ts as u32, discr as u64)?;
+                }
+                for (i, x) in vs.iter().enumerate() {
+                    let ft = self.field_ty(t, Some(*k), i as u32)?;
+                    let fo = self.field_off(t, Some(*k), i as u32)?;
+                    self.static_val(ft, x, off + fo, buf, rels)?;
+                }
+                Ok(())
+            }
+            _ => Err(bad()),
+        }
+    }
+
+    /// The fields of a tuple, or of variant `v` of an ADT.
+    fn nfields(&self, t: TyId, v: u32) -> Option<usize> {
+        match self.tcx.kind(t) {
+            TyKind::Tuple(ts) => Some(ts.len()),
+            TyKind::Adt(a, _) => self.tcx.adt(*a).variants.get(v as usize).map(|vd| vd.fields.len()),
+            _ => None,
         }
     }
 
@@ -2832,8 +2917,11 @@ impl Session {
     /// Take in the functions and data added to the Tcx since last time:
     /// the data declared, the functions' symbols left for first use
     /// ([`Cx::fn_sym`]).
-    fn declare_new(cx: &mut Cx) {
+    fn declare_new(cx: &mut Cx) -> R<()> {
         cx.fns.resize(cx.tcx.fns.len(), UNDECL);
+        // statics are filled in once every data item has its symbol (a
+        // value may refer to a later item)
+        let mut statics = Vec::new();
         while cx.data.len() < cx.tcx.data.len() {
             let d = cx.tcx.data[cx.data.len()].clone();
             let s = match d {
@@ -2856,12 +2944,27 @@ impl Session {
                     s
                 }
                 DataDef::Extern(name) => cx.ext(&name),
-                // (contract only, until codegen lays statics out: an
-                // undefined symbol, so a link fails rather than miscompiles)
-                DataDef::Static { .. } => cx.ext("rs_static_not_lowered_yet"),
+                DataDef::Static { ty, val } => {
+                    let s = cx.obj.declare(b"", Bind::Local);
+                    statics.push((s, ty, val));
+                    s
+                }
             };
             cx.data.push(s);
         }
+        for (s, ty, val) in statics {
+            let l = cx.lay.of(cx.tcx, ty);
+            let (size, align) = (l.size, l.align);
+            let mut buf = alloc::vec![0u8; size as usize];
+            let mut rels = Vec::new();
+            cx.static_val(ty, &val, 0, &mut buf, &mut rels)?;
+            let off = cx.obj.define_data(s, Sec::Rodata, &buf, align.max(1));
+            for (o, d) in rels {
+                let sym = *cx.data.get(d.0 as usize).ok_or_else(|| err("a static refers to data out of range"))?;
+                cx.obj.reloc(Sec::Rodata, off + o, sym);
+            }
+        }
+        Ok(())
     }
 
     /// Lower one body into the object. `srcs[i]` is the text of
@@ -2869,8 +2972,7 @@ impl Session {
     pub fn add_body(&mut self, tcx: &mut Tcx, body: &Body, srcs: &[&[u8]]) -> Result<(), String> {
         let opts = self.opts;
         let mut cx = self.take(tcx, srcs);
-        Self::declare_new(&mut cx);
-        let r = Self::lower_one(&mut cx, body, &opts, &mut self.defined, &mut self.stats);
+        let r = Self::declare_new(&mut cx).and_then(|_| Self::lower_one(&mut cx, body, &opts, &mut self.defined, &mut self.stats));
         self.put(cx);
         r
     }
@@ -2915,7 +3017,7 @@ impl Session {
     /// code uses, and write the object.
     pub fn finish(mut self, tcx: &mut Tcx) -> Result<(Vec<u8>, Stats), String> {
         let mut cx = self.take(tcx, &[]);
-        Self::declare_new(&mut cx);
+        Self::declare_new(&mut cx)?;
         for (i, f) in cx.tcx.fns.iter().enumerate() {
             // a fn some body refers to (a generic one has no symbol: only
             // its instances have code)
