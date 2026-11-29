@@ -890,7 +890,7 @@ fn build(sys: &mut dyn Sys, opts: &Options, r: Result<(Vec<u8>, crate::codegen::
     }
     let big = obj.len() > LINK_SCRATCH_OVER;
     drop(obj); // release the object's memory before the spawn
-    let st = link(sys, opts, &obj_path, out, if big { Some(&scratch) } else { None });
+    let st = link(sys, opts, &obj_path, out, if big { Some(&scratch) } else { None }, (!keep).then_some(obj_path.as_str()));
     if !keep {
         let _ = sys.remove_file(&obj_path);
     }
@@ -986,9 +986,17 @@ fn write_out(sys: &mut dyn Sys, path: &str, data: &[u8]) -> i32 {
     }
 }
 
+/// The link as rsc's last act (where the system can exec): `$@` is cc's
+/// argv, `$0` the scratch object to remove (or empty), and the failure
+/// message is the spawned link's.
+const LINK_SH: &str = "\"$@\"; s=$?; [ -z \"$0\" ] || rm -f \"$0\"; [ $s = 0 ] || echo \"rsc: error: linking with $1 failed (status $s)\" >&2; exit $s";
+
 /// `cc -o OUT OBJ [FILE.c|FILE.o..] RUNTIME/libstd.a RUNTIME/librsrt.a [-g]` (RSC_CC: another cc), with
-/// TCC_LINK_SCRATCH for a big object.
-fn link(sys: &mut dyn Sys, opts: &Options, obj: &str, out: &str, scratch: Option<&str>) -> i32 {
+/// TCC_LINK_SCRATCH for a big object. Without -Z time-passes, rsc execs
+/// `/bin/sh -c LINK_SH` to run it (removing `rm`, the scratch object, after),
+/// so that none of rsc (its text, stack and heap) is resident while cc
+/// runs; where exec fails, it spawns cc and waits.
+fn link(sys: &mut dyn Sys, opts: &Options, obj: &str, out: &str, scratch: Option<&str>, rm: Option<&str>) -> i32 {
     let cc = sys.getenv("RSC_CC").filter(|c| !c.is_empty()).unwrap_or_else(|| String::from("/usr/bin/cc"));
     let dir = runtime_dir(sys);
     let (std, lib) = (join(&dir, "libstd.a"), join(&dir, "librsrt.a"));
@@ -1006,6 +1014,12 @@ fn link(sys: &mut dyn Sys, opts: &Options, obj: &str, out: &str, scratch: Option
         Some(d) => alloc::vec![("TCC_LINK_SCRATCH", d)],
         None => Vec::new(),
     };
+    if !opts.time_passes {
+        let mut sh: Vec<&str> = alloc::vec!["/bin/sh", "-c", LINK_SH, rm.unwrap_or("")];
+        sh.extend_from_slice(&argv);
+        // only returns on failure: spawn instead
+        sys.exec(&sh, &env);
+    }
     match sys.spawn_wait(&argv, &env) {
         Ok(0) => EXIT_OK,
         Ok(st) => {
@@ -1087,6 +1101,8 @@ mod tests {
         removed: Vec<String>,
         spawned: Vec<String>,
         spawn_env: Vec<String>,
+        /// the argv of a (failed: the fake can't) exec
+        execd: Vec<String>,
         mounts: Option<&'static str>,
         mkdirs: Vec<String>,
         /// no RUNTIME/std.rmeta
@@ -1140,6 +1156,10 @@ mod tests {
                 return Ok(0);
             }
             Ok(7)
+        }
+        fn exec(&mut self, argv: &[&str], _env: &[(&str, &str)]) -> Errno {
+            self.execd = argv.iter().map(|a| String::from(*a)).collect();
+            crate::sys::ENOSYS
         }
         fn exe_path(&mut self) -> Option<String> {
             Some(String::from("/mnt/sd/extras/rsc/rsc"))
@@ -1257,6 +1277,10 @@ mod tests {
         );
         assert!(f.spawn_env.is_empty());
         assert_eq!(f.removed, ["/mnt/sd/.rsc-tmp/.rsc-hello.o"]);
+        // first the exec of sh, which runs cc and removes the object (the
+        // fake's fails, so the spawn above ran)
+        assert_eq!(f.execd[..4], ["/bin/sh", "-c", LINK_SH, "/mnt/sd/.rsc-tmp/.rsc-hello.o"]);
+        assert_eq!(f.execd[4..], f.spawned[..]);
         // --emit=obj,link keeps OUT.o; RSC_CC, RSC_LIB
         let mut f = Fake::default();
         f.env.push((String::from("RSC_CC"), String::from("/opt/tcc")));
@@ -1264,6 +1288,13 @@ mod tests {
         assert_eq!(build(&mut f, &opts(EMIT_OBJ | EMIT_LINK, false), hello(), 0, "hello"), EXIT_OK);
         assert_eq!(f.spawned, ["/opt/tcc", "-o", "hello", "hello.o", "/l/libstd.a", "/l/librsrt.a"]);
         assert!(f.removed.is_empty());
+        assert_eq!(f.execd[3], "", "OUT.o kept: nothing to remove");
+        // -Z time-passes times the link: spawned, no exec
+        let mut f = Fake::default();
+        let mut o = opts(0, false);
+        o.time_passes = true;
+        assert_eq!(build(&mut f, &o, hello(), 0, "hello"), EXIT_OK);
+        assert!(f.execd.is_empty() && !f.spawned.is_empty());
         // extra .c and .o inputs: to cc after the object, before std
         let mut f = Fake::default();
         f.env.push((String::from("RSC_LIB"), String::from("/l")));
