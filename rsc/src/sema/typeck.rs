@@ -2112,6 +2112,12 @@ impl<'a> Ck<'a> {
                 }
             }
         }
+        // its inputs normalized first, as rustc's deduce_closure_signature:
+        // `F: FnMut(Self::Item)` after an adapter is still `?A` (G26c)
+        if let Some(a) = &sig {
+            let a0 = a[0];
+            self.settle(a0);
+        }
         let want = match sig.as_ref().and_then(|a| self.kind_of(a[0])) {
             Some(TyKind::Tuple(ts)) => ts,
             _ => Vec::new(),
