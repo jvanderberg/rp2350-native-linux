@@ -200,6 +200,7 @@ class Ctx:
         self.budget = budget
         self.no_move = 0  # >0: no moves (format arguments, guards)
         self.local_fns = []  # fn items in this body
+        self.in_guard = 0
 
     def fresh(self, p="v"):
         self.n += 1
@@ -207,9 +208,10 @@ class Ctx:
 
 
 class Gen:
-    def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False):
+    def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False, known_triggers=False):
         self.r = random.Random(seed)
         self.qpath = qpath  # <T as Trait>::f (rsc: "a qualified path is not supported")
+        self.known_triggers = known_triggers  # generate what triggers the reported, unfixed bugs
         self.drop = random.Random(seed ^ 0x5eed).random() < 0.5 if drop is None else drop
         # nesting: expression depth, loop nesting (a separate stream keeps the other choices per seed)
         dr = random.Random(seed ^ 0xdee9)
@@ -787,6 +789,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
                 self.const_ok(x) for _, vk, p in self.p.enums[t[1]] if vk != "rec" for _, x in p)
         if k == "tup":
             return all(self.const_ok(x) for x in t[1:])
+        if k == "pair" and not self.known_triggers:
+            return False  # bug 7: a generic struct literal in a const is rejected
         if k in ("arr", "opt", "pair"):
             return self.const_ok(t[1])
         if k == "res":
@@ -1196,6 +1200,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             b, bo = self.expr(t, env, ctx, d + 1, True)
             op = self.pick(["add", "sub", "mul", "div"])
             return "%s(%s, %s)" % (self.helper(op, t), a, b), ao or bo
+        if c == "block" and ctx.in_guard and not self.known_triggers:
+            c = "bit"  # bug 6: a let in a guard in a loop is rejected (E0384)
         if c == "block":
             v = ctx.fresh("b")
             a, ao = self.expr(t, env, ctx, d + 1, True)
@@ -1428,7 +1434,9 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         for b in binds:
             env.add(b)
         ctx.no_move += 1
+        ctx.in_guard += 1
         g = self.bool_expr(env, ctx, 2)
+        ctx.in_guard -= 1
         ctx.no_move -= 1
         env.pop()
         return g
@@ -2627,8 +2635,10 @@ def main(argv):
     ap.add_argument("--m5", action="store_true")
     ap.add_argument("--drop", type=int, default=None, help="1: non-Copy types and moves, 0: none (default: per seed)")
     ap.add_argument("--qpath", action="store_true", help="with --m5: qualified paths <T as Trait>::f")
+    ap.add_argument("--known-triggers", action="store_true", help="also what triggers known, unfixed rsc bugs")
     a = ap.parse_args(argv[1:])
-    sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath).generate())
+    sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
+                         a.known_triggers).generate())
 
 
 if __name__ == "__main__":
