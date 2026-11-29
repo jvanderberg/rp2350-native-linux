@@ -170,7 +170,19 @@ impl Sema {
     /// A panic location record for byte offset `at` of `file`.
     pub fn loc_data(&mut self, file: FileId, at: u32) -> DataId {
         let sf = &self.tcx.files[file.0 as usize];
-        let (line, col) = sf.line_col(&self.srcs[file.0 as usize], at);
+        let src = &self.srcs[file.0 as usize];
+        // (std.rmeta's files: their line starts, not their text; a
+        // generic std body's instance calls a `#[track_caller]` impl)
+        let (line, col) = if src.is_empty() {
+            // (columns as bytes)
+            let mut l = 1;
+            while sf.line_starts.get(l).is_some_and(|&s| s <= at) {
+                l += 1;
+            }
+            (l as u32, at - sf.line_starts[l - 1] + 1)
+        } else {
+            sf.line_col(src, at)
+        };
         if let Some(&(_, _, _, d)) = self.rt.locs.iter().find(|&&(f, l, c, _)| f == file && l == line && c == col) {
             return d;
         }

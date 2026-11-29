@@ -121,6 +121,7 @@ impl Sema {
                 FnSrc::Clone(t) => (12, t.0, 0),
                 FnSrc::Default(t) => (13, t.0, 0),
                 FnSrc::From(t, u) => (14, t.0, u.0),
+                FnSrc::Op(t, k) => (15, t.0, k),
             };
             e.u(k);
             e.u(a as u64);
@@ -465,6 +466,7 @@ impl Sema {
                 12 => FnSrc::Clone(ta),
                 13 => FnSrc::Default(ta),
                 14 => FnSrc::From(ta, d.ty_of(b)),
+                15 => FnSrc::Op(ta, b),
                 _ => {
                     d.fail();
                     FnSrc::User

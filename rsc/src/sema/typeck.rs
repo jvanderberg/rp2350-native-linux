@@ -3316,11 +3316,14 @@ impl<'a> Ck<'a> {
                 // arguments (`PartialEq::eq(&a, &None)`: Rhs `Option<?T>`)
                 let hits = self.impls_for(tr, st, &args);
                 let hits = self.unifying(hits, t, &args);
-                if hits.is_empty() && Some(tr) == self.s.peq_trait && args.len() == 1 && !has_vars {
-                    // the compiler-known `PartialEq<Self>` (derived, tuples, ..)
+                if hits.is_empty() && (Some(tr) == self.s.peq_trait && args.len() == 1 || self.s.op_k(tr).is_some()) && !has_vars {
+                    // the compiler-known `PartialEq<Self>` (derived, tuples,
+                    // ..), a primitive's operators (`Rhs = Output = Self`)
                     let rt = self.inf.resolve(&mut self.s.tcx, st, st);
-                    if self.s.implements(rt, tr, &[rt], &self.env, self.copy) {
-                        self.unify(args[0], t);
+                    if args.len() <= 2 && self.s.implements(rt, tr, &[rt, rt][..args.len()], &self.env, self.copy) {
+                        for &a in args.iter() {
+                            self.unify(a, t);
+                        }
                         progress = true;
                     }
                     continue;
@@ -3443,7 +3446,7 @@ impl<'a> Ck<'a> {
             }
             let mut hit = self.s.impls.iter().any(|im| im.tr == tr && self.may_match(im.self_ty, st));
             let cmp = self.s.is_cmp_trait(tr);
-            let known = cmp || Some(tr) == self.s.clone_trait || Some(tr) == self.s.default_trait;
+            let known = cmp || Some(tr) == self.s.clone_trait || Some(tr) == self.s.default_trait || self.s.op_k(tr).is_some();
             let mut hint = None;
             if !hit && (self.s.traits[tr as usize].fmt.is_some() || known) && !self.inf.has_vars(&self.s.tcx, st) {
                 let t = self.inf.resolve(&mut self.s.tcx, st, st);
@@ -3543,15 +3546,21 @@ impl<'a> Ck<'a> {
                 Some(ga) => self.angle_types_upto(ga, declared, segs[0].sp)?,
                 None => Vec::new(),
             };
-            // missing trailing arguments: their `= Self` defaults, else inferred
-            let hint = if tg == 0 {
-                None
-            } else if (given.len()..tg).all(|j| defaults >> j & 1 != 0) {
-                Some((0..tg).map(|j| given.get(j).copied().unwrap_or(ty)).collect())
-            } else if given.is_empty() {
+            // missing trailing arguments: their `= Self` defaults (`<i32 as
+            // Mul>`: Rhs i32), else (and the associated types) inferred
+            let all = (given.len()..declared).all(|j| defaults >> j & 1 != 0);
+            let hint = if tg == 0 || given.is_empty() && !all {
                 None
             } else {
-                Some((0..tg).map(|j| given.get(j).copied().unwrap_or_else(|| self.inf.new_var(VarKind::Gen))).collect())
+                let mut h = Vec::with_capacity(tg);
+                for j in 0..tg {
+                    h.push(match given.get(j) {
+                        Some(&t) => t,
+                        None if all && j < declared => ty,
+                        None => self.inf.new_var(VarKind::Gen),
+                    });
+                }
+                Some(h)
             };
             return self.trait_item_value(e, ty, item, alloc::vec![(tr, idx as u32, hint)]);
         }

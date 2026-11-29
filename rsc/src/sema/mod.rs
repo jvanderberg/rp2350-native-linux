@@ -291,6 +291,11 @@ pub enum FnSrc {
     Default(TyId),
     /// `rs.from.N`, a compiler-known `From::from`: `fn(A) -> B`, a cast.
     From(TyId, TyId),
+    /// `rs.op.K.N`, the compiler-known std::ops impl K (Sema::op_k) of a
+    /// primitive: `fn(T, T) -> T`, `fn(T) -> T` or `fn(&mut T, T)`, with a
+    /// caller location (its panics are its caller's, as core's
+    /// `#[track_caller]` impls).
+    Op(TyId, u32),
 }
 
 /// A set of FnIds: a bitset (a BTreeSet's insert and remove are ~2.5 KiB
@@ -717,6 +722,13 @@ impl Sema {
     /// std::ops trait `which`: Deref, DerefMut, Index, IndexMut (0-3), the
     /// operators Add, Sub, Mul, Div, Rem (4-8, `AB::Add as usize + 4`), Neg,
     /// Not (9, 10) and AddAssign .. RemAssign (11-15).
+    /// The std::ops operator trait `tr`'s index from Add: Add..Rem 0-4, Neg
+    /// 5, Not 6, AddAssign..RemAssign 7-11 (op_trait's `which` - 4).
+    pub fn op_k(&self, tr: u32) -> Option<u32> {
+        let k = tr.wrapping_sub(self.arith_base?);
+        (k < 12).then_some(k)
+    }
+
     pub fn op_trait(&self, which: usize) -> Option<u32> {
         match self.ops_traits.get(which) {
             Some(&t) => t,

@@ -57,20 +57,70 @@ pub fn from_fn(s: &mut Sema, a: TyId, b: TyId) -> FnId {
     f
 }
 
-pub fn build_from(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, a: TyId, ty: TyId) -> Body {
+/// The compiler-known std::ops impl `k` (Sema::op_k) of primitive `ty`:
+/// `rs.op.K.N`, taking its caller's location last, as a `#[track_caller]`
+/// fn (mono passes a generic body's; its checks panic there).
+#[inline(never)]
+pub fn op_fn(s: &mut Sema, ty: TyId, k: u32) -> FnId {
+    if let Some(f) = super::fmt::cached(s, FnSrc::Op(ty, k)) {
+        return f;
+    }
+    let p = s.p;
+    // `(T, T) -> T`, `(T) -> T`, `(&mut T, T)`; the location last
+    let mut params = alloc::vec![ty, ty, p.ptr_c];
+    let mut ret = ty;
+    if k == 5 || k == 6 {
+        params.remove(0);
+    } else if k > 6 {
+        params[0] = s.tcx.intern(TyKind::Ref(Mutbl::Mut, ty));
+        ret = p.unit;
+    }
+    // (`rs.op`, `rs.op.1`, ..: unique_symbol numbers them)
+    let f = new_synth(s, "rs.op", params, ret, FnSrc::Op(ty, k));
+    s.track_caller.insert(f);
+    f
+}
+
+/// The body of a compiler-known scalar fn: `From::from` (a cast) or
+/// operator `k` (with its caller's location last: `_1`, `_2` the
+/// operands).
+pub fn build_prim(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, src: FnSrc) -> Body {
     let sp = Sp::default();
-    let mut b = B::new(s, ast, t, f, FileId(0), sp, ty);
-    let x = b.new_local(a, LocalKind::Arg, false, None, sp);
-    b.body.arg_count = 1;
-    b.push_scope();
-    // (lossless: int/bool/char to int/char, int to float, f32 to f64)
-    let kind = match (b.s.tcx.kind(a), b.s.tcx.kind(ty)) {
-        (TyKind::Float(_), _) => CastKind::FloatToFloat,
-        (_, TyKind::Float(_)) => CastKind::IntToFloat,
-        _ => CastKind::IntToInt,
+    let ps = s.tcx.func(f).params.clone();
+    let ret = s.tcx.func(f).ret;
+    let mut b = B::new(s, ast, t, f, FileId(0), sp, ret);
+    for &pt in &ps {
+        b.new_local(pt, LocalKind::Arg, false, None, sp);
+    }
+    let n = ps.len() as u32;
+    b.body.arg_count = n;
+    let x = Place::local(Local(1));
+    let (dest, rv) = match src {
+        FnSrc::Op(ty, k) => {
+            b.caller_loc = Some(Local(n));
+            let y = Operand::Copy(Place::local(Local(2)));
+            if k == 5 || k == 6 {
+                (Place::local(RETURN_PLACE), b.unop(if k == 5 { AU::Neg } else { AU::Not }, Operand::Copy(x), ty, sp))
+            } else {
+                // `*_1 op= _2` (k 7..): the place `*_1`
+                let d = if k < 5 { Place::local(RETURN_PLACE) } else { proj(&x, Proj::Deref) };
+                let a = if k < 5 { x } else { d.clone() };
+                let op = [AB::Add, AB::Sub, AB::Mul, AB::Div, AB::Rem][(k % 7) as usize];
+                (d, b.binop(op, Operand::Copy(a), y, ty, sp))
+            }
+        }
+        _ => {
+            // From: lossless, int/bool/char to int/char, int to float, f32
+            // to f64
+            let kind = match (b.s.tcx.kind(ps[0]), b.s.tcx.kind(ret)) {
+                (TyKind::Float(_), _) => CastKind::FloatToFloat,
+                (_, TyKind::Float(_)) => CastKind::IntToFloat,
+                _ => CastKind::IntToInt,
+            };
+            (Place::local(RETURN_PLACE), Rvalue::Cast(kind, Operand::Move(x), ret))
+        }
     };
-    b.assign(Place::local(RETURN_PLACE), Rvalue::Cast(kind, Operand::Move(Place::local(x)), ty), sp);
-    b.pop_scope(sp);
+    b.assign(dest, rv, sp);
     b.term(TermKind::Return, sp);
     b.finish()
 }

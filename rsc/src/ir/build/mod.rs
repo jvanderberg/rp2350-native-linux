@@ -16,7 +16,7 @@ mod intrinsics;
 mod matches;
 mod ord;
 
-pub use clone::{clone_fn, default_fn, from_fn};
+pub use clone::{clone_fn, default_fn, from_fn, op_fn};
 pub use eq::eq_fn;
 pub use ord::cmp_fn;
 pub use drop::{drop_glue, drops_to_calls};
@@ -868,12 +868,13 @@ impl<'a> B<'a> {
             let op = self.operand_raw(e);
             let TyKind::FnDef(f, targs) = self.s.tcx.kind(ty).clone() else { return op };
             let _ = op;
-            if self.s.is_track_caller(f) {
-                let sp = self.sp(e);
-                self.s.unsupported(self.file, sp, "the address of a `#[track_caller]` fn");
-            }
             let fp = self.fn_ptr_ty(f, &targs);
-            let kind = match self.s.callee(f, targs) {
+            let c = self.s.callee(f, targs);
+            // (a trait's declaration may land on a compiler-known operator)
+            if self.s.is_track_caller(f) || matches!(c, Callee::Fn(x) if self.s.is_track_caller(x)) {
+                self.s.unsupported(self.file, span, "the address of a `#[track_caller]` fn");
+            }
+            let kind = match c {
                 Callee::Fn(f) => ConstKind::FnAddr(f),
                 Callee::Generic(f, a) | Callee::Trait(f, a) => ConstKind::GenericFnAddr(f, a),
                 Callee::Ptr(_) => ConstKind::Zst,
@@ -2277,7 +2278,7 @@ impl<'a> B<'a> {
                 self.ascribe_call(e, mc.args_generic, f, &targs, span);
                 let c = self.s.callee(f, targs);
                 // rustc's caller location of a method call is its name
-                let cs = if self.s.is_track_caller(f) { Sp { lo: mc.name_sp.lo, hi: span.hi } } else { span };
+                let cs = if matches!(c, Callee::Fn(x) | Callee::Generic(x, _) | Callee::Trait(x, _) if self.s.is_track_caller(x)) { Sp { lo: mc.name_sp.lo, hi: span.hi } } else { span };
                 self.call_into(c, ops, dest, div, cs);
             }
             Res::Builtin(b @ (Builtin::WriteStr | Builtin::Pad)) => {

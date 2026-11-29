@@ -1928,3 +1928,18 @@ fn wild_let_fn_ptr() {
     let t = ir("fn id<T>(x: T) -> T { x }\nfn main() { let _: fn(u8) -> u8 = id; let _: fn(i8) -> i8 = id::<i8>; }");
     assert!(t.contains("let _1: fn(u8) -> u8;") && t.contains("let _2: fn(i8) -> i8;"), "{t}");
 }
+
+/// The compiler-known operator impls of the primitives (option c): a
+/// generic `a + b` at i32 calls an `rs.op` (synthesized), passing that `a + b`'s
+/// location (its checks panic there); `<i32 as Mul>::mul` takes Rhs's
+/// `= Self` default; bool has no Add; a fn pointer to one is unsupported.
+#[test]
+fn ops_prim() {
+    let g = "use std::ops::{Add, Mul};\nfn sum<T: Add<Output = T>>(a: T, b: T) -> T { a + b }\n";
+    let t = ir(&std::format!("{g}fn main() {{ let _ = sum(1i32, 2); let _ = <i32 as Mul>::mul(2, 3); let _ = 4u8.add(5); }}"));
+    for x in ["(move _1, move _2, const &loc(t.rs:2:47))", "(const 2_i32, const 3_i32, const &loc(t.rs:3:43))", "(_1: i32, _2: i32, _3: *const u8) -> i32 {", "(_1: u8, _2: u8, _3: *const u8) -> u8 {"] {
+        assert!(t.contains(x), "{x}:\n{t}");
+    }
+    assert_eq!(codes(&std::format!("{g}fn main() {{ let _ = sum(true, false); }}")), ["E0277"]);
+    assert_eq!(codes(&std::format!("{g}fn main() {{ let _: fn(i32, i32) -> i32 = <i32 as Add>::add; }}")), ["-"]);
+}
