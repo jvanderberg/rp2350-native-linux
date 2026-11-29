@@ -569,6 +569,8 @@ pub struct Sema {
     /// The `#[track_caller]` fns (free fns and inherent methods): their
     /// last parameter, hidden from the source, is the caller's location.
     pub track_caller: FnSet,
+    /// `unsafe fn`s: their bodies are unsafe contexts (E0133).
+    pub unsafe_fns: FnSet,
     pub mod_files: Vec<(crate::syntax::ast::ItemId, crate::syntax::ast::List<crate::syntax::ast::ItemId>, FileId)>,
     pub fmt_error: Option<AdtId>,
     pub fmt_result: TyId,
@@ -713,6 +715,7 @@ impl Sema {
             std_mods: Vec::new(),
             mod_files: Vec::new(),
             track_caller: FnSet::default(),
+            unsafe_fns: FnSet::default(),
             fmt_error: None,
             fmt_result: TyId(0),
             spec_adt: None,

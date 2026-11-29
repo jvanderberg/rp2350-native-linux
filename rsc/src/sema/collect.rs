@@ -735,6 +735,15 @@ impl Sema {
         for pf in core::mem::take(&mut pend.fns).into_iter() {
             let tc = tc_decls.contains(&pf.f) || tc_impl.contains(&pf.f) || !pf.decl && self.word_attr(ast, ast[pf.it].attrs, b"track_caller");
             self.fn_header(ast, &pf, pf.il.map(|i| &impl_lts[i as usize]));
+            if self.fninfo[pf.f.0 as usize].src == FnSrc::Extern {
+                // 3.8: scalars and raw pointers only
+                let fd = self.tcx.func(pf.f);
+                let scalar = |t: &TyKind| matches!(t, TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::RawPtr(..) | TyKind::Never) || *t == TyKind::Tuple(Vec::new());
+                if fd.generics > 0 || !fd.params.iter().chain([&fd.ret]).all(|&t| scalar(self.tcx.kind(t))) {
+                    let f = self.fninfo[pf.f.0 as usize].file;
+                    self.unsupported(f, ast[pf.it].sp, "an `extern` fn whose parameters or result aren't scalars or raw pointers");
+                }
+            }
             if tc {
                 // the hidden location parameter
                 let loc = self.p.ptr_c;
@@ -903,7 +912,36 @@ impl Sema {
                 }
                 ItemKind::Union(..) => self.unsupported(file, sp, "a union"),
                 ItemKind::ExternCrate(_) => self.unsupported(file, sp, "`extern crate`"),
-                ItemKind::ForeignMod(..) => self.unsupported(file, sp, "an `extern` block"),
+                // contract 3.8: `extern "C" { fn f(..) -> R; }`
+                ItemKind::ForeignMod(abi, fs) if abi.is_none_or(|a| a == sym::C) && !in_body => {
+                    for &fi in ast.list(fs) {
+                        let fit = ast[fi];
+                        let ItemKind::Fn(fd) = fit.kind else {
+                            self.unsupported(file, fit.sp, "this item in an `extern` block");
+                            continue;
+                        };
+                        let name = fit.name.unwrap_or(sym::UNDERSCORE);
+                        let f = self.new_fn(ast, fi, fd, name, prefix, file, scope, None);
+                        // its symbol: the name, or `#[link_name = "sym"]`'s
+                        let mut symbol = String::from(self.sy.str(name));
+                        for a in ast.list(fit.attrs) {
+                            if let AttrKind::Normal { meta: Some(m), .. } = a.kind {
+                                if let Meta::NameValue(p, v) = ast[m] {
+                                    if self.path_is(ast, p, b"link_name") {
+                                        let t = self.lit_text(file, ast[v].sp);
+                                        symbol = String::from(core::str::from_utf8(t.get(1..t.len().saturating_sub(1)).unwrap_or(b"")).unwrap_or(""));
+                                    }
+                                }
+                            }
+                        }
+                        let fdef = &mut self.tcx.fns[f.0 as usize];
+                        (fdef.kind, fdef.symbol) = (FnKind::Extern, symbol);
+                        self.fninfo[f.0 as usize].src = FnSrc::Extern;
+                        self.define(scope, name, Ns::Value, Def::Fn(f), file, fit.sp);
+                        pend.fns.push(PendFn { it: fi, f, sc: scope, self_ty: None, il: None, ig: (0, 0), bounds: Vec::new(), decl: true });
+                    }
+                }
+                ItemKind::ForeignMod(..) => self.unsupported(file, sp, "this `extern` block"),
                 ItemKind::Macro(_) => self.unsupported(file, sp, "a macro definition or item macro"),
                 ItemKind::Err => {}
             }
@@ -2130,6 +2168,9 @@ impl Sema {
         }
         if decl.quals.is_async {
             self.unsupported(file, item.sp, "an `async fn`");
+        }
+        if decl.quals.is_unsafe {
+            self.unsafe_fns.insert(f);
         }
         if decl.quals.abi.is_some() || decl.variadic {
             self.unsupported(file, item.sp, "an `extern` function");

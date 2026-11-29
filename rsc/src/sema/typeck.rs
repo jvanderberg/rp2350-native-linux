@@ -259,6 +259,8 @@ pub struct Ck<'a> {
     prefix: String,
     loops: Vec<LoopCx>,
     neg_lits: Vec<ExprId>,
+    /// Inside `unsafe` (a block, an `unsafe fn`'s body): E0133's.
+    unsafe_depth: u32,
     lits: Vec<ExprId>,
     errors0: u32,
     /// Checking a call's arguments (reborrows there are two-phase).
@@ -418,6 +420,7 @@ impl<'a> Ck<'a> {
         let bounds = s.fninfo[f.0 as usize].bounds.clone();
         let env = s.bound_closure(&bounds);
         let copy = s.tcx.func(f).copy_params;
+        let in_unsafe = s.unsafe_fns.contains(&f) as u32;
         let own_trait = s.trait_decls.get(&f).map(|x| x.0).or_else(|| s.impls.iter().find(|im| im.methods.contains(&Some(f))).map(|im| im.tr));
         Ck {
             s,
@@ -432,6 +435,7 @@ impl<'a> Ck<'a> {
             prefix,
             loops: Vec::new(),
             neg_lits: Vec::new(),
+            unsafe_depth: in_unsafe,
             lits: Vec::new(),
             errors0,
             in_args: false,
@@ -2031,6 +2035,13 @@ impl<'a> Ck<'a> {
         let p = self.peel(f);
         // `keep(c)(1)`: the inner call's Res is its own callee's, not this one's
         let res = if matches!(self.ast[p].kind, ExprKind::Call(..)) { Res::None } else { self.t.res[p.index()] };
+        // an `extern "C"` fn (3.8; rustc's E0133 for any unsafe fn)
+        if let Res::Fn(fid) = res {
+            if self.s.fninfo[fid.0 as usize].src == FnSrc::Extern && self.unsafe_depth == 0 {
+                let m = cat(&["call to unsafe function `", self.s.name(self.s.tcx.func(fid).name), "` is unsafe and requires unsafe block"]);
+                self.err(self.ast[e].sp, "E0133", m);
+            }
+        }
         match res {
             Res::Fn(fid) => {
                 self.t.res[e.index()] = Res::Fn(fid);
@@ -2779,6 +2790,14 @@ impl<'a> Ck<'a> {
 
     /// `coerce`: the tail is coerced to `exp` (which must then be Some).
     fn block(&mut self, b: BlockId, exp: Option<TyId>, coerce: bool) -> TyId {
+        let u = (self.ast[b].kind == ast::BlockKind::Unsafe) as u32;
+        self.unsafe_depth += u;
+        let t = self.block_in(b, exp, coerce);
+        self.unsafe_depth -= u;
+        t
+    }
+
+    fn block_in(&mut self, b: BlockId, exp: Option<TyId>, coerce: bool) -> TyId {
         let blk = self.ast[b];
         let p = self.s.p;
         if blk.kind == ast::BlockKind::Async {

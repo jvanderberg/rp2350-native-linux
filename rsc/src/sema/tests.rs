@@ -2327,6 +2327,22 @@ fn ref_to_ptr_coercion() {
     }
 }
 
+/// Contract 3.8: `extern "C"` fns are FnSrc::Extern under their plain
+/// name (or `#[link_name]`'s); a call needs `unsafe` (E0133); only
+/// scalars and raw pointers.
+#[test]
+fn extern_c_decls() {
+    let src = "extern \"C\" { fn abs(x: i32) -> i32; #[link_name = \"getpid\"] fn pid() -> i32; }\nunsafe fn u() -> i32 { abs(1) }\nfn main() { let _ = unsafe { abs(-1) + pid() + u() }; }";
+    let (s, d) = run(src);
+    assert!(d.is_empty(), "{}", show(&d));
+    let s = s.unwrap();
+    let ext = |n: &str| s.tcx.fns.iter().any(|f| f.kind == crate::ty::FnKind::Extern && f.symbol == n);
+    assert!(ext("abs") && ext("getpid") && !ext("pid"));
+    assert_eq!(codes("extern \"C\" { fn abs(x: i32) -> i32; }\nfn main() { let _ = abs(1); }"), ["E0133"]);
+    let (_, d) = run("extern \"C\" { fn f(s: &str); }\nfn main() {}");
+    assert!(show(&d).contains("not supported"), "{}", show(&d));
+}
+
 /// G3a: an array's IntoIterator, by value (Item T) and by reference
 /// (Item `&T`, `&mut T`), in `for`, a method call and a generic bound.
 #[test]
