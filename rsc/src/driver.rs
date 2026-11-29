@@ -498,7 +498,15 @@ pub fn run(sys: &mut dyn Sys, args: &[&str]) -> i32 {
         let mut tcx = fe.tcx;
         let t0 = sys.now_us();
         let r = fe.cg_err.map_or_else(|| session.finish(&mut tcx), Err);
-        drop(tcx);
+        if opts.emit & (EMIT_OBJ | EMIT_LINK) == EMIT_OBJ {
+            // nothing runs after the object is written: the process's
+            // exit frees the tables (std's: about 1.3M instructions to
+            // free one by one)
+            core::mem::forget(tcx);
+        } else {
+            // a link spawns cc: freed chunks go back to the system first
+            drop(tcx);
+        }
         let cg_us = fe.cg_us + (sys.now_us() - t0);
         return build(sys, &opts, r, cg_us, &out);
     }
