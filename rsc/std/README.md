@@ -2,10 +2,9 @@
 
 The standard library rsc ships (plan section 7; M5 design note
 `docs/rsc-m5-sema.md` on `rsc/sema`, section 3). It is Rust source in
-rsc's subset. `lib.rs` is the crate root for both rsc and rustc. Each
-other `NAME.rs` here is the module `std::NAME`, and the files reach each
-other only through `super::` paths. rsc embeds `std/*.rs` and never reads
-`host/`. Owner: workstream H; the interface was agreed with E
+rsc's subset. Each `NAME.rs` here is the module `std::NAME`, and the
+files reach each other only through `super::` paths. `prelude.rs` is the
+implicit prelude. rsc embeds `std/*.rs` and never reads `host/`. Owner: workstream H; the interface was agreed with E
 (2026-11-28).
 
 | File | Contents |
@@ -18,9 +17,8 @@ other only through `super::` paths. rsc embeds `std/*.rs` and never reads
 | `mem.rs` | `drop`, `replace`, `swap`; `size_of`, `align_of` and `forget` re-exported |
 | `slice.rs` | `SliceExt<T>` for `[T]`: `first`, `last`, `first_mut`, `last_mut`, `get`, `get_mut`, `swap`, `reverse`, `split_at`. `SliceCopyExt<T>` (`T: Copy`): `to_vec`, `fill`, `copy_from_slice` |
 | `str.rs` | `StrExt` for `str`: `is_char_boundary`, `starts_with`, `ends_with`, `find`, `contains`, `trim`, `trim_start`, `trim_end`, `eq_ignore_ascii_case`, `to_ascii_uppercase`, `to_ascii_lowercase`, `repeat`, `to_owned`, `to_string` (`&str` patterns only); UTF-8 helpers |
-| `lib.rs` | the root: `#![no_std]` and `extern crate alloc` (rsc ignores both), the modules, and the two compiler-bound modules `intrinsics` and `fmt`, whose `#[path]` points into `host/` (rsc binds its own instead) |
 | `prelude.rs` | `Box`, `Vec`, `String`, `Option`/`Some`/`None`, `Result`/`Ok`/`Err`, `drop`, the extension traits |
-| `host/` | rustc only, never embedded: `intrinsics.rs` (the shim), `fmt.rs` (core::fmt), `impls.rs` (host trait impls) |
+| `host/` | rustc only, never embedded: `lib.rs` (the `stdlite` crate root), `intrinsics.rs` (the shim), `fmt.rs` (core::fmt), `impls.rs` (host trait impls) |
 
 Behaviour follows std 1.97, including the observable details: panic
 messages and caller locations, drop order, and `capacity()` (RawVec's
@@ -105,7 +103,7 @@ this, the panic tests report a location inside std-lite, not the user's
 
 The corpus is `../tests/run-pass/std_*.rs` (milestone M5), plus
 `../std-tests/str_slice_methods.rs`, which runs as the oracle only.
-`../std-tests/run.sh` builds `lib.rs` as the `no_std` + `alloc` crate
+`../std-tests/run.sh` builds `host/lib.rs` as the `no_std` + `alloc` crate
 `stdlite` with the pinned rustc. It runs each program against real std (the oracle) and against std-lite, with a
 wrapper that glob-imports `stdlite::prelude` over std's. It compares
 stdout, status, and the panic location and message. It also checks that

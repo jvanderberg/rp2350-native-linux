@@ -9,7 +9,7 @@
 # twice with the pinned rustc (rust-toolchain.toml), edition 2021,
 # overflow checks on, panic=unwind:
 #   1. the oracle: as it is, against real std;
-#   2. the candidate: against std-lite (rsc/std/lib.rs, the crate
+#   2. the candidate: against std-lite (rsc/std/host/lib.rs, the crate
 #      `stdlite`), through a wrapper that glob-imports stdlite::prelude
 #      (which shadows std's prelude: Vec, String, Box, Option, Result,
 #      drop) and include!s the program. The wrapper also checks at exit
@@ -46,7 +46,7 @@ mkdir -p "$W"
 [[ $keep -eq 1 ]] || trap 'rm -rf "$W"' EXIT
 RUSTC=(rustc "+$TC" --edition 2021 -C overflow-checks=on -C panic=unwind)
 
-"${RUSTC[@]}" --crate-type rlib --crate-name stdlite -D warnings "$R/std/lib.rs" --out-dir "$W"
+"${RUSTC[@]}" --crate-type rlib --crate-name stdlite -D warnings "$R/std/host/lib.rs" --out-dir "$W"
 
 # outcome ERRFILE STATUS: rsc/tests/run-pass's NAME.outcome line
 outcome() {

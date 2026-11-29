@@ -4,10 +4,6 @@
 //! (through `live_blocks`) leaks.
 
 use crate::fmt::Debug;
-
-/// Host-only impls of core traits standing in for what rsc does itself.
-#[path = "impls.rs"]
-mod impls;
 use alloc::alloc::{alloc, dealloc, Layout};
 
 pub fn size_of<T>() -> usize {
