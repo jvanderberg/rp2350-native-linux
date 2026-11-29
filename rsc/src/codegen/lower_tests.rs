@@ -1638,3 +1638,32 @@ fn box_deref_is_its_pointer() {
         assert_eq!(b, r, "regalloc {ra}: a Box deref differs from a raw pointer's");
     }
 }
+
+/// A checked 64-bit multiply calls rsrt's `rs_mulo_u64` / `rs_mulo_i64`
+/// for the overflow (the product is computed inline), in both lowerings;
+/// the object defines no helper of its own.
+#[test]
+fn mulo_from_rsrt() {
+    use super::testutil::Elf;
+    for (regalloc, signed) in [(true, false), (true, true), (false, false), (false, true)] {
+        if !regalloc && !cfg!(feature = "v0") {
+            continue;
+        }
+        let mut c = Crate::new("fn main() {}\n");
+        let t = c.int(if signed { IntTy::I64 } else { IntTy::U64 });
+        let g = c.local_fn("rs.g", &[t, t], t);
+        let mut f = Fb::new(&c, g);
+        let b = f.bb();
+        let (x, y) = (cp(f.arg(0)), cp(f.arg(1)));
+        let next = f.checked(&mut c, b, pl(RETURN_PLACE), BinOp::Mul, x, y, t, Sp::default());
+        f.ret(next);
+        f.finish(&mut c);
+        let src = c.src.clone();
+        let obj = compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc, lib: false }).unwrap().0;
+        let e = Elf::parse(&obj);
+        let (want, other) = if signed { ("rs_mulo_i64", "rs_mulo_u64") } else { ("rs_mulo_u64", "rs_mulo_i64") };
+        assert_eq!(e.sym_info(want).map(|(sh, i)| (sh, i >> 4)), Some((0, 1)), "{want} undefined, global (regalloc {regalloc})");
+        assert_eq!(e.sym_info(other), None);
+        assert_eq!(e.sym_info("__rsc_mulo_u64"), None);
+    }
+}

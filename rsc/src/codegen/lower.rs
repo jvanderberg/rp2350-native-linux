@@ -65,14 +65,13 @@ use alloc::vec::Vec;
 use crate::codegen::elf::{Bind, Obj, Sec};
 use crate::codegen::layout::{Class, Layouts};
 use crate::codegen::regalloc::{stmt_events, successors, term_events, Ev};
-use crate::codegen::thumb::asm::Asm;
 #[cfg(feature = "v0")]
-use crate::codegen::thumb::asm::Label;
-use crate::codegen::thumb::enc::{Dp, Mull};
+use crate::codegen::thumb::asm::{Asm, Label};
 #[cfg(feature = "v0")]
-use crate::codegen::thumb::enc::{self, Addr, Ext, Mem, Test};
+use crate::codegen::thumb::enc::{self, Addr, Dp, Ext, Mem, Mull, Test};
 #[cfg(feature = "v0")]
 use crate::codegen::thumb::frame::Frame;
+#[cfg(feature = "v0")]
 use crate::codegen::thumb::{Cond, Flags, Op2, Reg};
 #[cfg(feature = "v0")]
 use crate::codegen::thumb::{Shift, ShiftKind};
@@ -89,17 +88,22 @@ mod lir;
 
 type R<T> = Result<T, String>;
 
+// lowering v0's registers
+#[cfg(feature = "v0")]
 const R0: Reg = Reg::R0;
+#[cfg(feature = "v0")]
 const R1: Reg = Reg::R1;
+#[cfg(feature = "v0")]
 const R2: Reg = Reg::R2;
+#[cfg(feature = "v0")]
 const R3: Reg = Reg::R3;
-const R4: Reg = Reg::R4;
-const R5: Reg = Reg::R5;
-const R6: Reg = Reg::R6;
+#[cfg(feature = "v0")]
 const R12: Reg = Reg::R12;
+#[cfg(feature = "v0")]
 const LR: Reg = Reg::LR;
 #[cfg(feature = "v0")]
 const SP: Reg = Reg::SP;
+#[cfg(feature = "v0")]
 const ANY: Flags = Flags::Any;
 
 /// Copies of more bytes than this call memcpy.
@@ -254,11 +258,6 @@ impl<'t> Cx<'t> {
                 s
             }
         }
-    }
-
-    /// An external symbol already declared.
-    fn ext_get(&self, name: &str) -> Option<Sym> {
-        self.ext.binary_search_by(|e| e.0.as_str().cmp(name)).ok().map(|i| self.ext[i].1)
     }
 
     /// A local .rodata object holding `bytes` (word-aligned), one per
@@ -1757,10 +1756,17 @@ impl<'c, 't> Fx<'c, 't> {
             BinOp::Mul => {
                 self.load_op(a, R0, R1)?;
                 self.load_op(b, R2, R3)?;
-                self.call_ext(if s { "__rsc_mulo_i64" } else { "__rsc_mulo_u64" });
-                // r0:r1 = the product, r2 = overflowed
-                self.a.cmp(R2, Op2::Imm(0));
+                self.call_ext(if s { "rs_mulo_i64" } else { "rs_mulo_u64" });
+                // r0 = overflowed (rsrt.h); then the wrapping product,
+                // a in r0:r1 and b in r2:r12 (r3 holds an unfused flag)
+                self.a.cmp(R0, Op2::Imm(0));
                 self.ovf_at(Cond::Ne, ovf);
+                self.load_op(a, R0, R1)?;
+                self.load_op(b, R2, R12)?;
+                self.a.mul(ANY, LR, R1, R2);
+                self.a.mla(LR, R0, R12, LR);
+                self.a.mull(Mull::Umull, R0, R1, R0, R2);
+                self.a.dp(Dp::Add, ANY, R1, R1, Op2::r(LR));
             }
             BinOp::Shl | BinOp::Shr => {
                 let bt = self.op_ty(b)?;
@@ -2753,107 +2759,6 @@ fn lower_body(cx: &mut Cx, body: &Body) -> R<crate::codegen::thumb::asm::Code> {
     Ok(fx.a.finish())
 }
 
-/// The 64-bit multiply-with-overflow helpers `__rsc_mulo_u64` and
-/// `__rsc_mulo_i64`: r0:r1 * r2:r3 -> r0:r1 the product, r2 = 1 when it
-/// overflowed. Emitted into the object when used.
-fn mulo_helpers(cx: &mut Cx) {
-    let Some(us) = cx.ext_get("__rsc_mulo_u64") else {
-        if let Some(is) = cx.ext_get("__rsc_mulo_i64") {
-            let us = cx.obj.declare(b"__rsc_mulo_u64", Bind::Local);
-            emit_mulo_u64(cx, us);
-            emit_mulo_i64(cx, is, us);
-        }
-        return;
-    };
-    emit_mulo_u64(cx, us);
-    if let Some(is) = cx.ext_get("__rsc_mulo_i64") {
-        emit_mulo_i64(cx, is, us);
-    }
-}
-
-fn emit_mulo_u64(cx: &mut Cx, sym: Sym) {
-    // a = ah:al, b = bh:bl. Overflow if ah && bh, or ah*bl or al*bh has a
-    // high word, or adding the cross terms to hi(al*bl) carries.
-    let mut a = Asm::new();
-    let ovf = a.label();
-    let done = a.label();
-    a.push(R4.bit() | R5.bit() | R6.bit() | LR.bit());
-    a.mov(ANY, R6, Op2::Imm(0)); // flag
-    // ah && bh
-    a.cmp(R1, Op2::Imm(0));
-    a.it(Cond::Ne, &[]);
-    a.cmp(R3, Op2::Imm(0));
-    a.bcond(Cond::Ne, ovf);
-    // r4:r5 = ah*bl ; overflow if r5
-    a.mull(Mull::Umull, R4, R5, R1, R2);
-    a.cbz(true, R5, ovf);
-    // r12:lr = al*bh ; overflow if lr
-    a.mull(Mull::Umull, R12, LR, R0, R3);
-    a.cmp(LR, Op2::Imm(0));
-    a.bcond(Cond::Ne, ovf);
-    a.dp(Dp::Add, Flags::Set, R4, R4, Op2::r(R12));
-    a.bcond(Cond::Hs, ovf);
-    // r0:r1 = al*bl; hi += cross
-    a.mull(Mull::Umull, R0, R1, R0, R2);
-    a.dp(Dp::Add, Flags::Set, R1, R1, Op2::r(R4));
-    a.bcond(Cond::Lo, done);
-    a.bind(ovf);
-    // r0:r1 is not the product here: the caller panics
-    a.mov(ANY, R6, Op2::Imm(1));
-    a.bind(done);
-    a.mov(ANY, R2, Op2::r(R6));
-    a.pop(R4.bit() | R5.bit() | R6.bit() | Reg::PC.bit());
-    cx.obj.define_fn(sym, a.finish(), 4);
-}
-
-fn emit_mulo_i64(cx: &mut Cx, sym: Sym, u: Sym) {
-    // |a| * |b| unsigned with overflow, then the sign; the result fits
-    // when it is < 2^63, or == 2^63 and negative.
-    let mut a = Asm::new();
-    let pa = a.label();
-    let pb = a.label();
-    let pos = a.label();
-    let out = a.label();
-    a.push(R4.bit() | R5.bit() | R6.bit() | LR.bit());
-    a.dp(Dp::Eor, ANY, R4, R1, Op2::r(R3)); // sign of the result in bit 31
-    a.cmp(R1, Op2::Imm(0));
-    a.bcond(Cond::Ge, pa);
-    a.dp(Dp::Rsb, Flags::Set, R0, R0, Op2::Imm(0));
-    a.mov(Flags::Keep, R12, Op2::Imm(0));
-    a.dp(Dp::Sbc, ANY, R1, R12, Op2::r(R1));
-    a.bind(pa);
-    a.cmp(R3, Op2::Imm(0));
-    a.bcond(Cond::Ge, pb);
-    a.dp(Dp::Rsb, Flags::Set, R2, R2, Op2::Imm(0));
-    a.mov(Flags::Keep, R12, Op2::Imm(0));
-    a.dp(Dp::Sbc, ANY, R3, R12, Op2::r(R3));
-    a.bind(pb);
-    a.bl(u);
-    a.mov(ANY, R5, Op2::r(R2)); // unsigned overflow
-    // negate the product when the sign is negative
-    a.cmp(R4, Op2::Imm(0));
-    a.bcond(Cond::Ge, pos);
-    a.dp(Dp::Rsb, Flags::Set, R0, R0, Op2::Imm(0));
-    a.mov(Flags::Keep, R12, Op2::Imm(0));
-    a.dp(Dp::Sbc, ANY, R1, R12, Op2::r(R1));
-    // negative result: must be <= 0 (sign bit set, or zero)
-    a.dp(Dp::Orr, ANY, R6, R0, Op2::r(R1));
-    a.cbz(false, R6, out);
-    a.cmp(R1, Op2::Imm(0));
-    a.it(Cond::Ge, &[]);
-    a.mov(ANY, R5, Op2::Imm(1));
-    a.b(out);
-    a.bind(pos);
-    // positive result: sign bit clear
-    a.cmp(R1, Op2::Imm(0));
-    a.it(Cond::Lt, &[]);
-    a.mov(ANY, R5, Op2::Imm(1));
-    a.bind(out);
-    a.mov(ANY, R2, Op2::r(R5));
-    a.pop(R4.bit() | R5.bit() | R6.bit() | Reg::PC.bit());
-    cx.obj.define_fn(sym, a.finish(), 4);
-}
-
 /// Code generation options.
 #[derive(Clone, Copy, Debug)]
 pub struct CgOpts {
@@ -3116,7 +3021,6 @@ impl Session {
             let s = cx.obj.declare(id.as_bytes(), Bind::Global);
             cx.obj.define_data(s, Sec::Rodata, &[0; 4], 4);
         }
-        mulo_helpers(&mut cx);
         let mut stats = self.stats;
         stats.text = cx.obj.text_len();
         // a library: the archive, a member per function

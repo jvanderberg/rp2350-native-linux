@@ -2248,15 +2248,20 @@ impl<'a, 't> Sel<'a, 't> {
             BinOp::Mul => {
                 let (a0, a1) = self.reg2(a)?;
                 let (b0, b1) = self.reg2(b)?;
-                let r = self.rt_call(if s { "__rsc_mulo_i64" } else { "__rsc_mulo_u64" }, &[a0, a1, b0, b1], 3);
+                // the wrapping product here, the overflow from rsrt
+                let (lo, hi) = (self.v(), self.v());
+                self.push(I::Mull { op: Mull::Umull, lo, hi, rn: a0, rm: b0 });
+                self.push(I::Mla { rd: hi, rn: a0, rm: b1, ra: hi });
+                self.push(I::Mla { rd: hi, rn: a1, rm: b0, ra: hi });
+                let r = self.rt_call(if s { "rs_mulo_i64" } else { "rs_mulo_u64" }, &[a0, a1, b0, b1], 1);
                 let flag = match ovf {
                     Ovf::Branch(l) => {
-                        self.push(I::Cbz { nz: true, rn: r[2], l });
+                        self.push(I::Cbz { nz: true, rn: r[0], l });
                         None
                     }
-                    Ovf::Flag => Some(r[2]),
+                    Ovf::Flag => Some(r[0]),
                 };
-                Ok(Res { lo: r[0], hi: r[1], flag })
+                Ok(Res { lo, hi, flag })
             }
             BinOp::Shl | BinOp::Shr => {
                 let bt = self.op_ty(b)?;

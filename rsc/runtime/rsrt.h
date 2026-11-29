@@ -446,4 +446,14 @@ uint32_t rs_f64_to_u16(double x);
 uint32_t rs_f64_to_u32(double x);
 uint64_t rs_f64_to_u64(double x);
 
+/* ------------------------------------------------------------------ */
+/* 64-bit multiply overflow (mulo.c)                                  */
+
+/*
+ * 1 when a * b overflows u64 (i64), else 0. a in r0:r1, b in r2:r3, the
+ * answer in r0. The code generator computes the wrapping product itself.
+ */
+uint32_t rs_mulo_u64(uint64_t a, uint64_t b);
+uint32_t rs_mulo_i64(int64_t a, int64_t b);
+
 #endif

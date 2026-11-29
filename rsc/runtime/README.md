@@ -34,6 +34,7 @@ same tests; the tcc one is twice the size.
 | `panic.c`, `panic_ext.c` | panics; the second holds those that need `fmt.o` |
 | `alloc.c` | `rs_alloc` and friends over musl malloc |
 | `cast.c` | saturating float-to-int `as` |
+| `mulo.c` | whether a 64-bit multiply overflows (checked `*` on u64, i64) |
 | `main.c`, `exit.c` | `main`, `std::env::args`, `process::exit` |
 
 Objects are split so that a program pulls in only what it uses (tcc does
