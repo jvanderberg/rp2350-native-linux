@@ -41,7 +41,7 @@ pub mod validate;
 use crate::diag::FileId;
 use crate::syntax::ast::Sp;
 use crate::syntax::intern::Sym;
-use crate::ty::{AdtId, DataId, FnId, TyId};
+use crate::ty::{AdtId, ClosureId, DataId, FnId, TyId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Local(pub u32);
@@ -158,6 +158,11 @@ pub enum BorrowKind {
     /// generation emits nothing for `Assign(_, Ref(Fake, _))`, and the
     /// destination temp is used only by `FakeRead`.
     Fake,
+    /// A closure's unique immutable capture (M6, rustc's `&uniq`): it
+    /// conflicts as `Mut` does, but doesn't need the place to be mutable
+    /// (no E0596): `*r = ..` in a closure, `r` an immutable binding of a
+    /// `&mut`. Code generation takes it as `Mut`.
+    Unique,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +221,10 @@ pub enum AggKind {
     /// a usize. `slice_from_raw_parts`, std-lite only. MIR's
     /// `AggregateKind::RawPtr`.
     FatPtr(TyId),
+    /// A closure's environment (M6), with its parent's generic arguments:
+    /// the operands are its upvars in `ClosureDef::upvars` order (a
+    /// by-reference capture's borrow made just before, as `move _t`).
+    Closure(ClosureId, Vec<TyId>),
 }
 
 /// An operation on a type alone.

@@ -902,6 +902,7 @@ impl Sema {
             TyKind::Float(FloatTy::F64) => out.push_str("f64"),
             TyKind::Str => out.push_str("str"),
             TyKind::Never => out.push('!'),
+            TyKind::Closure(..) => out.push_str("{closure}"),
             TyKind::Tuple(ts) => {
                 out.push('(');
                 for (i, &x) in ts.iter().enumerate() {

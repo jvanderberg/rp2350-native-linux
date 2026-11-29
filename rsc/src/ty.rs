@@ -31,6 +31,9 @@ pub struct AdtId(pub u32);
 /// A function with a body in this crate, or an extern one: `Tcx::fns`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FnId(pub u32);
+/// A closure: an index into `Tcx::closures` (M6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ClosureId(pub u32);
 /// A constant object in .rodata (or .data): `Tcx::data`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DataId(pub u32);
@@ -102,6 +105,69 @@ pub enum TyKind {
     FnPtr(Vec<TyId>, TyId),
     /// The n-th generic parameter of the enclosing ADT (or, from M5, fn).
     Param(u32),
+    /// A closure's type (M6), with its parent fn's generic arguments (the
+    /// closure's upvar types substitute through them, as an ADT's fields
+    /// do). Its value is its environment: a tuple of its upvars
+    /// (`ClosureDef::upvars`, in order), so a capture-free closure is a
+    /// ZST. Its region slots are its upvar types' slots, in order, as a
+    /// tuple's. No `Drop` impl: its drop glue is the tuple's.
+    Closure(ClosureId, Vec<TyId>),
+}
+
+/// How a closure may be called, from its body (rustc's closure kind
+/// inference): FnOnce if it moves a by-value capture out, FnMut if it
+/// mutates or mutably borrows a capture, else Fn. `move` changes the
+/// capture kinds, not this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClosureKind {
+    Fn,
+    FnMut,
+    FnOnce,
+}
+
+/// How one place is captured (docs/rsc-m6-closures-borrowck.md 1.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CaptureKind {
+    /// Moved (or copied) into the environment: the upvar's type is the
+    /// place's, `T`.
+    ByValue,
+    /// `&'r T`.
+    Shared,
+    /// `&'r mut T`.
+    Mut,
+    /// rustc's unique immutable borrow (`*r = ..` with `r` an immutable
+    /// binding of a `&mut`): `&'r mut T` to code generation, a `&mut`
+    /// that needs no mutable place to borrowck (`BorrowKind::Unique`).
+    Unique,
+}
+
+/// One capture: a field of the environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Upvar {
+    /// The environment field's type: the captured place's type for
+    /// ByValue, a reference to it otherwise (with `Param`s of the parent).
+    pub ty: TyId,
+    pub kind: CaptureKind,
+    /// The captured place, for messages ("value moved into closure here").
+    pub span: Sp,
+}
+
+/// A closure (M6): sema's capture analysis, after the parent's typeck.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosureDef {
+    /// The fn whose body the closure expression is in (its generics are
+    /// the closure's: `TyKind::Closure`'s arguments are the parent's).
+    pub parent: FnId,
+    /// The closure's body: an ordinary FnDef with the parent's generic
+    /// count, whose first parameter `_1` is the environment, `&Env` (Fn),
+    /// `&mut Env` (FnMut) or `Env` (FnOnce), the rest the closure's own
+    /// parameters, untupled. Its SigRegions name the environment type's
+    /// slots as lifetime parameters, then `_1`'s reference, then the
+    /// parameters'. Created and called as `Callee::Generic(body,
+    /// parent_args)`.
+    pub body: FnId,
+    pub kind: ClosureKind,
+    pub upvars: Vec<Upvar>,
 }
 
 /// One field of a struct or enum variant.
@@ -359,6 +425,9 @@ pub struct Tcx {
     /// miss means the type needs no drop. Filled by semantic analysis
     /// before any body with a `Drop` of the type reaches the sink.
     pub drop_glue: Vec<(TyId, FnId)>,
+    /// The closures (M6), by `ClosureId`. Carried in `.rmeta` with the
+    /// generic fns that contain them, so a user instance can be built.
+    pub closures: Vec<ClosureDef>,
     /// `intern`'s hash table: open addressing, 0 = empty, else index + 1.
     /// Private to `intern`.
     #[doc(hidden)]
@@ -460,6 +529,16 @@ impl Tcx {
         &self.fns[f.0 as usize]
     }
     /// `t` with `Param(n)` replaced by `args[n]`.
+    /// A closure type's environment field types (its upvars'), with its
+    /// parent's arguments substituted: its layout and drop glue are those
+    /// of the tuple of them.
+    pub fn upvar_tys(&mut self, c: ClosureId, args: &[TyId]) -> Vec<TyId> {
+        let n = self.closures[c.0 as usize].upvars.len();
+        (0..n).map(|i| {
+            let t = self.closures[c.0 as usize].upvars[i].ty;
+            self.subst(t, args)
+        }).collect()
+    }
     pub fn subst(&mut self, t: TyId, args: &[TyId]) -> TyId {
         if args.is_empty() {
             return t;
@@ -478,6 +557,7 @@ impl Tcx {
                 let ps = self.subst_all(&ps, args);
                 TyKind::FnPtr(ps, self.subst(r, args))
             }
+            TyKind::Closure(c, ts) => TyKind::Closure(c, self.subst_all(&ts, args)),
             _ => return t,
         };
         self.intern(k)
@@ -494,13 +574,24 @@ impl Tcx {
     /// Copy (until M5's bounds say otherwise); `str` and slices are unsized
     /// and never values.
     pub fn is_copy(&self, t: TyId) -> bool {
+        self.copy(t, &[], 0)
+    }
+    /// `t` Copy, with `Param(n)` standing for `args[n]` (a closure's upvar
+    /// types are in its parent's generics) or, past `args`, Copy iff bit n
+    /// of `cp` is set.
+    fn copy(&self, t: TyId, args: &[TyId], cp: u64) -> bool {
         match self.kind(t) {
+            TyKind::Param(n) if (*n as usize) < args.len() => self.copy(args[*n as usize], &[], cp),
+            TyKind::Param(n) => *n < 64 && cp & (1u64 << *n) != 0,
+            // A closure is Copy when every capture is (rustc's): no
+            // `&mut` or unique capture, every by-value one Copy.
+            TyKind::Closure(c, xs) => self.closures[c.0 as usize].upvars.iter().all(|u| self.copy(u.ty, xs, cp)),
             TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Never => true,
             TyKind::Ref(Mutbl::Not, _) | TyKind::RawPtr(..) | TyKind::FnDef(..) | TyKind::FnPtr(..) => true,
-            TyKind::Ref(Mutbl::Mut, _) | TyKind::Str | TyKind::Slice(_) | TyKind::Param(_) => false,
-            TyKind::Tuple(ts) => ts.iter().all(|&x| self.is_copy(x)),
-            TyKind::Array(x, _) => self.is_copy(*x),
-            TyKind::Adt(a, args) => self.adt(*a).is_copy && args.iter().all(|&x| self.is_copy(x)),
+            TyKind::Ref(Mutbl::Mut, _) | TyKind::Str | TyKind::Slice(_) => false,
+            TyKind::Tuple(ts) => ts.iter().all(|&x| self.copy(x, args, cp)),
+            TyKind::Array(x, _) => self.copy(*x, args, cp),
+            TyKind::Adt(a, xs) => self.adt(*a).is_copy && xs.iter().all(|&x| self.copy(x, args, cp)),
         }
     }
     /// Whether dropping a value of `t` runs code: an ADT with an `impl
@@ -568,6 +659,24 @@ impl Tcx {
                 frames.truncate(k);
                 r
             }
+            // A closure's drop is its upvars' (a tuple's of them).
+            TyKind::Closure(c, xs) => {
+                frames.push((xs.clone(), cx));
+                let k = frames.len() - 1;
+                let mut r = Some(false);
+                for u in self.closures[c.0 as usize].upvars.iter() {
+                    match self.needs_drop_in(u.ty, frames, k) {
+                        Some(true) => {
+                            r = Some(true);
+                            break;
+                        }
+                        None => r = None,
+                        Some(false) => {}
+                    }
+                }
+                frames.truncate(k);
+                r
+            }
             _ => Some(false),
         }
     }
@@ -578,16 +687,67 @@ impl Tcx {
     /// `is_copy` inside a generic item, where `Param(n)` is Copy iff bit
     /// n of `copy_params` is set (`FnDef::copy_params`).
     pub fn is_copy_in(&self, t: TyId, copy_params: u64) -> bool {
-        match self.kind(t) {
-            TyKind::Param(n) => *n < 64 && copy_params & (1u64 << *n) != 0,
-            TyKind::Tuple(ts) => ts.iter().all(|&x| self.is_copy_in(x, copy_params)),
-            TyKind::Array(x, _) => self.is_copy_in(*x, copy_params),
-            TyKind::Adt(a, args) => self.adt(*a).is_copy && args.iter().all(|&x| self.is_copy_in(x, copy_params)),
-            _ => self.is_copy(t),
-        }
+        self.copy(t, &[], copy_params)
     }
     pub fn add_data(&mut self, d: DataDef) -> DataId {
         self.data.push(d);
         DataId(self.data.len() as u32 - 1)
+    }
+}
+
+#[cfg(test)]
+mod closure_tests {
+    use super::*;
+
+    /// A Drop ADT `D`, and closure 0 of a parent with one type parameter:
+    /// upvars `T` (by value) and `&i32` (shared).
+    fn tcx() -> (Tcx, TyId, TyId) {
+        let mut t = Tcx::new();
+        let sym = Sym::from_index(0);
+        t.adts.push(AdtDef {
+            name: sym,
+            kind: AdtKind::Struct,
+            variants: vec![VariantDef { name: sym, fields: Vec::new(), discr: 0 }],
+            is_copy: false,
+            has_drop: true,
+            drop_fn: None,
+            span: Sp::default(),
+            file: FileId(0),
+            generics: 0,
+        });
+        let d = t.intern(TyKind::Adt(AdtId(0), Vec::new()));
+        let i32t = t.intern(TyKind::Int(IntTy::I32));
+        let p0 = t.intern(TyKind::Param(0));
+        let r = t.intern(TyKind::Ref(Mutbl::Not, i32t));
+        t.closures.push(ClosureDef {
+            parent: FnId(0),
+            body: FnId(1),
+            kind: ClosureKind::Fn,
+            upvars: vec![Upvar { ty: p0, kind: CaptureKind::ByValue, span: Sp::default() }, Upvar { ty: r, kind: CaptureKind::Shared, span: Sp::default() }],
+        });
+        (t, d, i32t)
+    }
+
+    #[test]
+    fn closure_types() {
+        let (mut t, d, i32t) = tcx();
+        let p0 = t.intern(TyKind::Param(0));
+        let c_i32 = t.intern(TyKind::Closure(ClosureId(0), vec![i32t]));
+        let c_d = t.intern(TyKind::Closure(ClosureId(0), vec![d]));
+        let c_p = t.intern(TyKind::Closure(ClosureId(0), vec![p0]));
+        // Copy iff every capture is: T = i32 yes, T = D no, T = Param(0)
+        // as its bound says.
+        assert!(t.is_copy(c_i32));
+        assert!(!t.is_copy(c_d));
+        assert!(!t.is_copy(c_p));
+        assert!(t.is_copy_in(c_p, 1));
+        // A drop iff a capture needs one; unknown through a bare Param.
+        assert_eq!(t.needs_drop(c_i32), Some(false));
+        assert_eq!(t.needs_drop(c_d), Some(true));
+        assert_eq!(t.needs_drop(c_p), None);
+        // The environment's types, substituted; the type substitutes too.
+        let r = t.intern(TyKind::Ref(Mutbl::Not, i32t));
+        assert_eq!(t.upvar_tys(ClosureId(0), &[d]), vec![d, r]);
+        assert_eq!(t.subst(c_p, &[d]), c_d);
     }
 }

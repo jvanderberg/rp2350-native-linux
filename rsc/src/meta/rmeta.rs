@@ -242,6 +242,10 @@ fn put_tys(o: &mut Vec<u8>, tcx: &Tcx) {
             TyKind::Adt(a, ts) => (a.0 as usize) < tcx.adts.len() && ts.iter().all(ok),
             TyKind::FnDef(f, ts) => (f.0 as usize) < tcx.fns.len() && ts.iter().all(ok),
             TyKind::FnPtr(ps, r) => ps.iter().all(ok) && ok(r),
+            // Not in the format yet: the closure table (upvars, kind, body)
+            // comes with it (M6, F), so that a std generic fn containing a
+            // closure can be instantiated in a user crate.
+            TyKind::Closure(..) => false,
             _ => true,
         };
         live[i] = good;
@@ -295,6 +299,7 @@ fn put_tys(o: &mut Vec<u8>, tcx: &Tcx) {
                 tys(o, ps);
                 leb::u(o, r.0 as u64);
             }
+            TyKind::Closure(..) => unreachable!("not live"),
             TyKind::Param(n) => {
                 o.push(14);
                 leb::u(o, *n as u64);

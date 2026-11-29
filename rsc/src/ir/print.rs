@@ -101,6 +101,11 @@ impl<'a> Printer<'a> {
                 self.ty(x);
                 self.s("]");
             }
+            TyKind::Closure(c, _) => {
+                self.s("{closure#");
+                self.s(&num(c.0 as u64));
+                self.s("}");
+            }
             TyKind::Adt(a, args) => {
                 self.s(self.sy.str(self.tcx.adt(a).name));
                 if !args.is_empty() {
@@ -500,6 +505,7 @@ impl<'a> Printer<'a> {
             BorrowKind::Mut => "&mut ",
             BorrowKind::TwoPhaseMut => "&two-phase mut ",
             BorrowKind::Fake => "&fake ",
+            BorrowKind::Unique => "&uniq ",
         });
     }
 
@@ -568,6 +574,12 @@ impl<'a> Printer<'a> {
                     AggKind::Array(_) | AggKind::FatPtr(_) => {
                         self.s("[");
                         ("", "]")
+                    }
+                    AggKind::Closure(c, _) => {
+                        self.s("{closure#");
+                        self.s(&num(c.0 as u64));
+                        self.s("} {");
+                        (" ", " }")
                     }
                     AggKind::Adt(a, v, args) => {
                         let ad = self.tcx.adt(*a);

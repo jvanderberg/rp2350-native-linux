@@ -405,7 +405,7 @@ impl Checker<'_, '_> {
                             self.place_reads(s, q, sp);
                             let (acc, depth) = match k {
                                 BorrowKind::Shared => (Access::ReadBorrow, Depth::Deep),
-                                BorrowKind::Mut => (Access::MutBorrow, Depth::Deep),
+                                BorrowKind::Mut | BorrowKind::Unique => (Access::MutBorrow, Depth::Deep),
                                 BorrowKind::TwoPhaseMut => (Access::Reservation, Depth::Deep),
                                 // A shallow fake borrow conflicts with no loan, not
                                 // even a live `&mut` (rustc's check_access_for_conflict):
