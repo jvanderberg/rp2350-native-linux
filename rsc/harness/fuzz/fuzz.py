@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""fuzz.py: the differential fuzzer (plan section 8, "Fuzzing").
+
+    rsc/harness/fuzz.sh [--n N | --minutes M] [--seed S] [--batch B] [--jobs J]
+                        [--size X] [--hazard P] [--no-reduce] [--keep] [--m5]
+    rsc/harness/fuzz.sh --reduce FILE.rs      reduce one saved program again
+    rsc/harness/fuzz.sh --check FILE.rs...    classify programs (no reduction)
+
+Each program comes from gen.py (seeded: seed S, S+1, ...). As run.sh does
+for run-pass, the oracle is host rustc for armv7-unknown-linux-musleabi,
+the candidate rsc-host --emit=obj; in the rp2350-native-tcc image
+harness/in-container.sh runs the oracle under qemu-arm, links each
+candidate with the board's cross tcc and librsrt.a and runs it, and
+compare.py's rules decide: stdout (floats as values), the status class
+and a panic's LINE:COL.
+
+A batch of B programs is one `docker exec` in one container that lives
+as long as the fuzzer. Each batch has its own work directory under
+rsc/target/harness/ (removed after), so concurrent fuzzers are fine.
+
+A mismatch is classified:
+  rsc-reject     rsc reports an error on a program rustc accepts (the worst)
+  rsc-crash      rsc-host panics or dies
+  link-fail      rsc's object doesn't link (the cross tcc and librsrt.a)
+  cand-crash     the candidate dies (a signal, a timeout) where the oracle doesn't
+  wrong-outcome  the status class or the panic location differs
+  wrong-output   stdout differs
+and reduced (reduce.py: blocks, then lines, keeping the same class and,
+for the first three, the same message) to harness/fuzz/found/CLASS-SIG/:
+min.rs (the reproducer), orig.rs, info.txt (seed, options, the
+difference) and seeds.txt (every seed that showed the same signature).
+gen-invalid (rustc rejects the program: a generator bug) goes to
+found/gen-invalid/.
+"""
+import argparse
+import concurrent.futures as cf
+import hashlib
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+H = os.path.dirname(HERE)
+R = os.path.dirname(H)
+REPO = os.path.dirname(R)
+FOUND = os.path.join(HERE, "found")
+WORK = os.path.join(R, "target", "harness")
+T = "armv7-unknown-linux-musleabi"
+ORACLE_FLAGS = ["--edition", "2021", "--target", T, "-C", "overflow-checks=on", "-C", "debuginfo=0", "-A", "warnings"]
+LINK_FLAGS = ["-C", "linker=rust-lld", "-C", "linker-flavor=ld.lld", "-C", "link-self-contained=yes", "-C", "target-feature=+crt-static"]
+
+sys.path.insert(0, HERE)
+import gen  # noqa: E402
+import reduce as reducer  # noqa: E402
+
+
+def load_compare():
+    spec = importlib.util.spec_from_file_location("compare", os.path.join(H, "compare.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+compare = load_compare()
+
+
+def toolchain():
+    with open(os.path.join(REPO, "rust-toolchain.toml")) as f:
+        m = re.search(r'^channel *= *"(.*)"', f.read(), re.M)
+    return m.group(1)
+
+
+class Container:
+    """One rp2350-native-tcc container for the whole session; batches are docker execs."""
+
+    def __init__(self):
+        self.name = "rsc-fuzz-%d-%d" % (os.getpid(), int(time.time()))
+        vol = os.environ.get("WORK_VOLUME", "rp2350-native-work")
+        subprocess.run(["docker", "run", "-d", "--rm", "--name", self.name, "-v", "%s:/native" % REPO,
+                        "-v", "%s:/work" % vol, "rp2350-native-tcc", "sleep", "infinity"],
+                       check=True, stdout=subprocess.DEVNULL)
+
+    def run(self, out_dir, rsrt):
+        cdir = "/native/" + os.path.relpath(out_dir, REPO)
+        crt = "/native/" + os.path.relpath(rsrt, REPO)
+        p = subprocess.run(["docker", "exec", "-e", "TIMEOUT=%s" % os.environ.get("FUZZ_TIMEOUT", "10"), self.name,
+                            "bash", "/native/rsc/harness/in-container.sh", cdir, crt],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if p.returncode != 0:
+            raise RuntimeError("in-container.sh failed: " + p.stdout)
+
+    def close(self):
+        subprocess.run(["docker", "rm", "-f", self.name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class Runner:
+    """Builds and runs batches of programs: oracle and candidate."""
+
+    def __init__(self, jobs, rsc_flags=()):
+        self.tc = toolchain()
+        self.jobs = jobs
+        self.rsc = os.path.join(R, "target", "release", "rsc-host")
+        self.rsc_flags = list(rsc_flags)
+        self.rsrt = os.environ.get("RSRT", os.path.join(R, "runtime", "librsrt.a"))
+        self.container = None
+        self.n = 0
+
+    def start(self):
+        if self.container is None:
+            self.container = Container()
+
+    def close(self):
+        if self.container:
+            self.container.close()
+            self.container = None
+
+    def _build(self, d, name, src, link_oracle, cand):
+        p = os.path.join(d, "src", name + ".rs")
+        with open(p, "w") as f:
+            f.write(src)
+        res = {"name": name, "src": src}
+        if link_oracle:
+            o = subprocess.run(["rustc", "+" + self.tc] + ORACLE_FLAGS + LINK_FLAGS + ["-o", os.path.join(d, "oracle", name), p],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        else:
+            o = subprocess.run(["rustc", "+" + self.tc] + ORACLE_FLAGS + ["--emit=metadata", "-o", os.path.join(d, "meta", name + ".rmeta"), p],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        res["oracle_ok"] = o.returncode == 0
+        res["oracle_cerr"] = o.stderr
+        if cand and res["oracle_ok"]:
+            try:
+                c = subprocess.run([self.rsc] + self.rsc_flags + ["--emit=obj", "-o", os.path.join(d, "cand", name + ".o"), p],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=60)
+                res["cand_status"] = c.returncode
+                res["cand_cerr"] = c.stderr
+            except subprocess.TimeoutExpired:
+                res["cand_status"] = 124
+                res["cand_cerr"] = "rsc-host: timeout (60 s)"
+            if res["cand_status"] != 0:
+                try:
+                    os.remove(os.path.join(d, "cand", name + ".o"))
+                except FileNotFoundError:
+                    pass
+        return res
+
+    def evaluate(self, sources, run=True, cand=True):
+        """sources: [(name, text)] -> {name: result}. run=False: compile only (no container)."""
+        self.n += 1
+        d = os.path.join(WORK, "fuzz-%d-%d-%d" % (os.getpid(), int(time.time() * 1000) % 10 ** 9, self.n))
+        for s in ("src", "oracle", "cand", "meta"):
+            os.makedirs(os.path.join(d, s))
+        try:
+            with cf.ThreadPoolExecutor(self.jobs) as ex:
+                futs = [ex.submit(self._build, d, n, s, run, cand) for n, s in sources]
+                results = {f.result()["name"]: f.result() for f in futs}
+            if run and any(r["oracle_ok"] for r in results.values()):
+                self.start()
+                self.container.run(d, self.rsrt)
+                for name, r in results.items():
+                    r["oracle_run"] = compare.run_result(os.path.join(d, "oracle", name)) if r["oracle_ok"] else None
+                    base = os.path.join(d, "cand", name)
+                    r["cand_run"] = compare.run_result(base)
+                    r["cand_lerr"] = compare.read(base + ".lerr")
+            return results
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def norm_msg(s):
+    """A message without the program's specifics: backticked text, numbers, paths."""
+    s = re.sub(r"`[^`]*`", "`_`", s)
+    s = re.sub(r"\b0x[0-9a-f]+\b", "N", s)
+    s = re.sub(r"\d+", "N", s)
+    return s.strip()
+
+
+def first_error(cerr):
+    for l in (cerr or "").splitlines():
+        if "error" in l:
+            return l
+    lines = [l for l in (cerr or "").splitlines() if l.strip()]
+    return lines[-1] if lines else ""
+
+
+def classify(r):
+    """(class, signature, detail) of one result, or (None, ...) when the outcomes agree."""
+    if not r["oracle_ok"]:
+        return "gen-invalid", norm_msg(first_error(r["oracle_cerr"]))[:120], first_error(r["oracle_cerr"])
+    if "cand_status" not in r:
+        return None, "", ""
+    cerr = r.get("cand_cerr") or ""
+    if r["cand_status"] != 0:
+        m = re.search(r"panicked at ([^\n]*?:\d+:\d+):\n([^\n]*)", cerr)
+        if m:
+            loc = re.sub(r":\d+$", "", m.group(1))
+            return "rsc-crash", "%s %s" % (loc, norm_msg(m.group(2))[:80]), m.group(0)
+        if r["cand_status"] > 128 or r["cand_status"] == 124 or "error" not in cerr:
+            return "rsc-crash", "status %d" % r["cand_status"], cerr.strip()[-300:]
+        e = first_error(cerr)
+        e2 = re.sub(r"^.*?: (error)", r"\1", e)
+        cls = "rsc-unsupported" if ("not supported" in e or "not implemented" in e) else "rsc-reject"
+        return cls, norm_msg(e2)[:120], e
+    if "oracle_run" not in r:
+        return None, "", ""
+    o = r["oracle_run"]
+    if o is None:
+        return "skip", "oracle did not run", ""
+    if "status=124" in o[1]:
+        return "skip", "oracle timeout", ""
+    c = r["cand_run"]
+    if c is None:
+        lerr = (r.get("cand_lerr") or "").strip()
+        return "link-fail", norm_msg(lerr.splitlines()[-1] if lerr else "no candidate run")[:120], lerr[-300:]
+    ok, oc = compare.outcome_key(o[1]), compare.outcome_key(c[1])
+    if ok != oc and SKIP_KNOWN:
+        k = known_bug(r, ok, oc)
+        if k:
+            return "known", k, "want %s, got %s" % (o[1], c[1])
+    if ok != oc:
+        if oc.startswith("class=other") and not ok.startswith("class=other"):
+            return "cand-crash", "%s vs %s" % (ok.split()[0], c[1]), "want %s, got %s" % (o[1], c[1])
+        return "wrong-outcome", "%s vs %s" % (ok.split()[0], oc.split()[0]), "want %s, got %s" % (o[1], c[1])
+    why = compare.stdout_equal(o[0], c[0])
+    if why:
+        return "wrong-output", "", why
+    return None, "", ""
+
+
+SKIP_KNOWN = True
+
+
+def known_bug(r, ok, oc):
+    """A reported bug that would hide others: its name, or None (fuzz.py --no-known keeps them)."""
+    m1 = re.search(r"panic=(\d+):(\d+)", ok)
+    m2 = re.search(r"panic=(\d+):(\d+)", oc)
+    if m1 and m2 and m1.group(1) == m2.group(1):
+        line = r["src"].split("\n")[int(m1.group(1)) - 1]
+        c1, c2 = int(m1.group(2)), int(m2.group(2))
+        # rustc's span of a parenthesized expression includes the parentheses; rsc's doesn't
+        if c2 > c1 and set(line[c1 - 1:c2 - 1]) == {"("}:
+            return "paren-col"
+    return None
+
+
+NEEDS_RUN = ("link-fail", "cand-crash", "wrong-outcome", "wrong-output")
+
+
+def interesting_fn(runner, cls, sig):
+    """A batch predicate for reduce.py: same class (and signature where it is a message)."""
+    run = cls in NEEDS_RUN
+
+    def pred(srcs):
+        res = runner.evaluate([("r%d" % i, s) for i, s in enumerate(srcs)], run=run)
+        out = []
+        for i in range(len(srcs)):
+            c, s, _ = classify(res["r%d" % i])
+            if c != cls:
+                out.append(False)
+            elif cls in ("rsc-reject", "rsc-crash", "rsc-unsupported", "link-fail", "cand-crash", "wrong-outcome"):
+                out.append(s == sig)
+            else:
+                out.append(True)
+        return out
+    return pred
+
+
+def slug(cls, sig):
+    h = hashlib.sha1(sig.encode()).hexdigest()[:8]
+    return "%s-%s" % (cls, h)
+
+
+def save(cls, sig, detail, seed, opts, src, minimal, runner):
+    d = os.path.join(FOUND, slug(cls, sig) if cls in ("rsc-reject", "rsc-crash", "rsc-unsupported", "link-fail", "gen-invalid")
+                     else "%s-%s" % (cls, seed))
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "seeds.txt"), "a") as f:
+        f.write("%s %s\n" % (seed, opts))
+    if minimal is None and os.path.exists(os.path.join(d, "min.rs")):
+        return d
+    with open(os.path.join(d, "orig.rs"), "w") as f:
+        f.write(src)
+    if minimal is not None:
+        with open(os.path.join(d, "min.rs"), "w") as f:
+            f.write(minimal)
+        # the reproducer's own results, for the report
+        r = runner.evaluate([("m", minimal)], run=cls in NEEDS_RUN)["m"]
+        c2, s2, det2 = classify(r)
+        detail = det2 or detail
+        extra = []
+        if r.get("oracle_run"):
+            extra.append("--- oracle (%s)\n%s" % (r["oracle_run"][1], r["oracle_run"][0][-2000:]))
+        if r.get("cand_run"):
+            extra.append("--- rsc (%s)\n%s" % (r["cand_run"][1], r["cand_run"][0][-2000:]))
+        if r.get("cand_cerr") and r.get("cand_status"):
+            extra.append("--- rsc stderr\n" + r["cand_cerr"][-2000:])
+    else:
+        extra = []
+    with open(os.path.join(d, "info.txt"), "w") as f:
+        f.write("class: %s\nsignature: %s\nseed: %s %s\ndetail: %s\n%s\n" % (cls, sig, seed, opts, detail, "\n".join(extra)))
+    return d
+
+
+def known(cls, sig):
+    if cls not in ("rsc-reject", "rsc-crash", "rsc-unsupported", "link-fail", "gen-invalid"):
+        return False
+    return os.path.exists(os.path.join(FOUND, slug(cls, sig), "min.rs"))
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--n", type=int, default=None, help="programs to run (default: until --minutes)")
+    ap.add_argument("--minutes", type=float, default=None)
+    ap.add_argument("--seed", type=int, default=None, help="first seed (default: from the clock)")
+    ap.add_argument("--batch", type=int, default=48)
+    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
+    ap.add_argument("--size", type=float, default=1.0)
+    ap.add_argument("--hazard", type=float, default=None)
+    ap.add_argument("--m5", action="store_true")
+    ap.add_argument("--no-reduce", action="store_true")
+    ap.add_argument("--max-reduce", type=int, default=20, help="reductions per session")
+    ap.add_argument("--reduce", metavar="FILE")
+    ap.add_argument("--check", nargs="+", metavar="FILE")
+    ap.add_argument("--no-known", action="store_true", help="don't filter the known bugs (known_bug)")
+    ap.add_argument("--rsc-flags", default=os.environ.get("RSC_FLAGS", ""))
+    a = ap.parse_args(argv[1:])
+
+    global SKIP_KNOWN
+    SKIP_KNOWN = not a.no_known
+    runner = Runner(a.jobs, a.rsc_flags.split())
+    try:
+        if a.check:
+            res = runner.evaluate([("c%d" % i, open(p).read()) for i, p in enumerate(a.check)])
+            for i, p in enumerate(a.check):
+                c, s, det = classify(res["c%d" % i])
+                print("%-14s %s %s %s" % (c or "agree", p, s, det.splitlines()[0] if det else ""))
+            return 0
+        if a.reduce:
+            src = open(a.reduce).read()
+            r = runner.evaluate([("x", src)])["x"]
+            c, s, det = classify(r)
+            print("class %s: %s %s" % (c, s, det))
+            if c in (None, "gen-invalid", "skip"):
+                return 1
+            m = reducer.reduce(src, interesting_fn(runner, c, s), log=lambda x: print("  " + x, flush=True))
+            out = a.reduce[:-3] + ".min.rs"
+            with open(out, "w") as f:
+                f.write(m)
+            print("wrote %s (%d lines)" % (out, m.count("\n")))
+            return 0
+        return fuzz(a, runner)
+    finally:
+        runner.close()
+
+
+def fuzz(a, runner):
+    seed = a.seed if a.seed is not None else int(time.time()) % 10 ** 7 * 1000
+    t0 = time.time()
+    done = 0
+    counts = {}
+    reduced = 0
+    stop = lambda: (a.n is not None and done >= a.n) or (a.minutes is not None and time.time() - t0 > a.minutes * 60)
+    if a.n is None and a.minutes is None:
+        a.n = a.batch
+    os.makedirs(FOUND, exist_ok=True)
+    while not stop():
+        b = a.batch if a.n is None else min(a.batch, a.n - done)
+        seeds = list(range(seed, seed + b))
+        seed += b
+        opts = "--size %s%s%s" % (a.size, "" if a.hazard is None else " --hazard %s" % a.hazard, " --m5" if a.m5 else "")
+        srcs = {s: gen.Gen(s, a.size, a.hazard, a.m5).generate() for s in seeds}
+        tb = time.time()
+        res = runner.evaluate([("s%d" % s, srcs[s]) for s in seeds])
+        for s in seeds:
+            c, sig, det = classify(res["s%d" % s])
+            counts[c or "agree"] = counts.get(c or "agree", 0) + 1
+            if c is None or c in ("skip", "known"):
+                continue
+            print("seed %d: %s %s | %s" % (s, c, sig, (det.splitlines() or [""])[0][:160]), flush=True)
+            if c == "gen-invalid":
+                save(c, sig, det, s, opts, srcs[s], None, runner)
+                continue
+            if known(c, sig):
+                save(c, sig, det, s, opts, srcs[s], None, runner)
+                print("  known: %s" % slug(c, sig))
+                continue
+            minimal = None
+            if not a.no_reduce and reduced < a.max_reduce:
+                reduced += 1
+                tr = time.time()
+                minimal = reducer.reduce(srcs[s], interesting_fn(runner, c, sig), log=lambda x: print("  " + x, flush=True))
+                print("  reduced to %d lines in %.0f s" % (minimal.count("\n"), time.time() - tr), flush=True)
+            d = save(c, sig, det, s, opts, srcs[s], minimal, runner)
+            print("  saved %s" % os.path.relpath(d, REPO), flush=True)
+        done += b
+        el = time.time() - t0
+        print("[%d programs, %.0f s, %.1f/min; batch %.1f s] %s" % (
+            done, el, done / el * 60, time.time() - tb, " ".join("%s=%d" % kv for kv in sorted(counts.items()))), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
