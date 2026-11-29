@@ -59,7 +59,11 @@ fn build_id() {
         eat(&text);
     }
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("build_id.rs");
-    let s = format!("/// FNV-1a of src/ and std/*.rs (build.rs).\npub const BUILD_ID: u64 = {h:#018x};\n");
+    let s = format!(
+        "/// FNV-1a of src/ and std/*.rs (build.rs).\npub const BUILD_ID: u64 = {h:#018x};\n\
+         /// `rs_std_` and BUILD_ID in hex: std.o's symbol (codegen::lower::CgOpts::lib).\n\
+         pub const STD_ID_SYMBOL: &str = \"rs_std_{h:016x}\";\n"
+    );
     if std::fs::read_to_string(&out).ok().as_deref() != Some(s.as_str()) {
         std::fs::write(&out, s).unwrap();
     }

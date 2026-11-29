@@ -519,7 +519,7 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
     let keep = src.clone();
     let only_ir = opts.emit & !EMIT_IR == 0;
     let ir_to_file = opts.emit & EMIT_IR != 0 && only_ir && opts.output.is_some();
-    let cg = crate::codegen::lower::CgOpts { regalloc: opts.regalloc };
+    let cg = crate::codegen::lower::CgOpts { regalloc: opts.regalloc, lib: false };
     let mut front = Front {
         sys,
         emit_ir: opts.emit & EMIT_IR != 0,
