@@ -71,6 +71,18 @@ E).
 
 ### Type annotations sema doesn't ascribe (E)
 
+`rustc_regions_regions_variance_contravariant_use_covariant`,
+`_contravariant_use_covariant_in_second_position`,
+`_invariant_use_contravariant` and `_invariant_use_covariant` (rustc
+rejects; these were filed under fn pointers before, wrongly):
+`let _: T<'x> = place;` is lowered as `FakeRead(place)` alone, so the
+annotation never reaches borrowck. rustc ascribes the place covariantly
+(its type a subtype of the one written; a `let x: T` local's ascription
+is invariant, which is what `Ascribe` does). Waiting for sema to emit
+`StmtKind::AscribePlace(place, slots)` for them: the contract (07cd7f7)
+and borrowck's use (the place's type a subtype of the one written, by
+variance, plus the written type's WF) are in.
+
 `rustc_nll_user_annotations_inherent_associated_constants` and
 `rustc_nll_user_annotations_wf_self_type`: rustc rejects.
 `rustc_nll_issue_55401`: `let (ref y, _z): (&'a u32, u32) = (&22, 44);`
@@ -131,12 +143,6 @@ those impls.
   say per occurrence, locals' inferred types included. Treating them all
   as free would be a false reject (one slot for every call through the
   pointer), so they stay misses.
-- `let _: T<'x> = place;` (`rustc_regions_regions_variance_*`, four): a
-  wildcard with a type annotation is lowered as `FakeRead(place)` alone,
-  so the annotation never reaches borrowck. rustc ascribes the place
-  covariantly (its type a subtype of the one written, where a `let x: T`
-  local's ascription is invariant): a contract change (an ascription of
-  a place with variance), proposed to the coordinator; sema emits it.
 - `rustc_lifetimes_lifetime_errors_ex1_return_one_existing_name_if_else_using_impl`
   (known): rsc E0621, rustc the general error. rustc gives no E0621 in a
   method of a trait impl; `FnDef` doesn't say a fn is one (not wanted for

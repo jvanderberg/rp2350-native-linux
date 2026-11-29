@@ -2597,6 +2597,59 @@ fn f<'a>(&'a i32) -> () {{
 }
 
 #[test]
+fn ascribe_place() {
+    // `let _: &'b i32 = x;` with x: &'a i32 (AscribePlace): x's type a
+    // subtype of the one written, so 'a: 'b, proven by the where clause;
+    // the other way it isn't (the general error, as rustc's). Invariant
+    // under `&mut`: `let _: &'b mut &'b i32 = m` with m: &'b mut &'a i32
+    // needs 'a == 'b. Unwritten slots, and a slot list that doesn't fit,
+    // relate to nothing.
+    let src = format!(
+        "{PRELUDE}
+fn co_ok<'a, 'b>(&'a i32, &'b i32) -> () where 'a: 'b {{
+    bb0: {{
+        AscribePlace(_1, 2);
+        FakeRead(_1);
+        _0 = const ();
+        return;
+    }}
+}}
+fn co_bad<'a, 'b>(&'a i32, &'b i32) -> () where 'a: 'b {{
+    bb0: {{
+        AscribePlace(_2, 1);
+        FakeRead(_2);
+        _0 = const ();
+        return;
+    }}
+}}
+fn inv_bad<'a, 'b>(&'b mut &'a i32) -> () where 'a: 'b {{
+    bb0: {{
+        AscribePlace(_1, 1, 1);
+        FakeRead(_1);
+        _0 = const ();
+        return;
+    }}
+}}
+fn none_or_misfit<'a, 'b>(&'a i32, &'b i32) -> () {{
+    bb0: {{
+        AscribePlace(_2, none);
+        AscribePlace(_2, 1, 1);
+        FakeRead(_2);
+        _0 = const ();
+        return;
+    }}
+}}"
+    );
+    let c = parse(&src);
+    let mut out = Vec::new();
+    for b in &c.bodies {
+        let n = check(&c.tcx, b, &Config::default()).diags.iter().filter(|d| d.level == Level::Error).count();
+        out.push(n);
+    }
+    assert_eq!(out, [0, 1, 1, 0]);
+}
+
+#[test]
 fn drop_use_label() {
     // let w = W(&mut x); x = 2; (w dropped): E0506, the loan live only
     // for the drop, labelled there as rustc's "borrow might be used here,

@@ -279,6 +279,14 @@ pub enum StmtKind {
     /// Borrowck only; no code. Emitted only when something is named;
     /// instantiation strips it, like `Ascribe`.
     AscribeCall { lts: Vec<u32>, targs: Vec<Vec<u32>> },
+    /// A type written for a place that no local takes (`let _: T<'a> =
+    /// place;`, a `let` pattern that isn't a plain binding): the place's
+    /// type is a subtype of the type written (rustc's AscribeUserType with
+    /// Covariant, where `Ascribe` of a `let x: T` local is invariant).
+    /// The slots are Ascribe's (the slot rule over the place's type, 0
+    /// `'static`, n the signature lifetime n, u32::MAX none). Borrowck
+    /// only; no code, not a use of the place. Instantiation strips it.
+    AscribePlace(Place, Vec<u32>),
     Nop,
 }
 

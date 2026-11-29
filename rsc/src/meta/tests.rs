@@ -119,6 +119,32 @@ fn ascribe_call_round_trip() {
 }
 
 #[test]
+fn ascribe_place_round_trip() {
+    // Sema doesn't emit AscribePlace yet: one put in, of a projected place,
+    // with 'static, a signature lifetime and none.
+    use crate::ir::{Place, Proj, Stmt, StmtKind};
+    let (c, mut b) = corpus()
+        .into_iter()
+        .filter_map(|(_, c, bs)| Some((c?, bs)))
+        .find_map(|(c, bs)| bs.into_iter().find(|b| b.locals.len() > 1).map(|b| (c, b)))
+        .expect("a body with a local");
+    let span = b.blocks[0].term.span;
+    let p = Place { local: crate::ir::Local(1), proj: Vec::new() };
+    b.blocks[0].stmts.insert(0, Stmt { kind: StmtKind::AscribePlace(p, vec![0, 1, u32::MAX]), span });
+    assert_eq!(crate::ir::validate::validate(&c.tcx, &b), Ok(()));
+    let pr = print_body(&c.tcx, &c.sy, &b);
+    assert!(pr.contains("AscribePlace(_1, '0, '1, _);"), "{pr}");
+    let mut buf = Vec::new();
+    encode_body(&b, &mut buf);
+    let d = decode_body(&buf, &Remap::default()).expect("decodes");
+    assert_eq!(format!("{b:?}"), format!("{d:?}"));
+    // A place that doesn't type: invalid.
+    let bad = Place { local: crate::ir::Local(1), proj: vec![Proj::Field(99)] };
+    b.blocks[0].stmts[0].kind = StmtKind::AscribePlace(bad, Vec::new());
+    assert!(crate::ir::validate::validate(&c.tcx, &b).is_err());
+}
+
+#[test]
 fn corpus_round_trip() {
     let (mut bodies, mut stmts, mut enc, mut inmem) = (0usize, 0usize, 0usize, 0usize);
     let mut buf = Vec::new();
