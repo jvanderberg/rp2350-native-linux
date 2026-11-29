@@ -22,7 +22,8 @@ implicit prelude. rsc embeds `std/*.rs` and never reads `host/`. Owner: workstre
 | `result.rs` | `Result<T, E>`: `is_ok`, `is_err`, `ok`, `err`, `as_ref`, `as_mut`, `unwrap_or`, `and`, `or`, `map`, `map_err`; `unwrap`, `expect` (`E: Debug`); `unwrap_err`, `expect_err` (`T: Debug`) |
 | `mem.rs` | `drop`, `replace`, `swap`; `size_of`, `align_of` and `forget` re-exported |
 | `slice.rs` | `SliceExt<T>` for `[T]`: `first`, `last`, `first_mut`, `last_mut`, `get`, `get_mut`, `swap`, `reverse`, `split_at`, `sort_by`, `sort_by_key`, `iter`, `iter_mut` (`std::slice::{Iter, IterMut}`, rustc's (ptr, end) pairs, and IntoIterator for `&[T]`, `&mut [T]`). `SliceCopyExt<T>` (`T: Copy`): `to_vec`, `fill`, `copy_from_slice` |
-| `str.rs` | `StrExt` for `str`: `is_char_boundary`, `starts_with`, `ends_with`, `find`, `contains`, `trim`, `trim_start`, `trim_end`, `eq_ignore_ascii_case`, `to_ascii_uppercase`, `to_ascii_lowercase`, `repeat`, `to_owned` (`&str` patterns only); UTF-8 helpers |
+| `num.rs` | `FromStr` for the ints and `ParseIntError`; 3.6's integer methods: `IntExt` (all ten types: `pow`, `abs_diff`, the `checked_`/`wrapping_`/`saturating_`/`overflowing_` add, sub and mul, `checked_div`, `checked_rem`, `div_euclid`, `rem_euclid`, `count_ones`, `leading_zeros`, `trailing_zeros`), `SignedExt` (`abs`, `signum`, `is_positive`, `is_negative`), `UnsignedExt` (`is_power_of_two`), one body each over a u64 "raw" form; `FloatExt` for f32 and f64 (`abs`, `min`, `max` as libm's fmin/fmax, `floor`, `ceil`, `round`, `trunc` on the bits, `signum`, `is_nan`, `powi` as compiler-rt's); overflow and divide panics with rustc's messages |
+| `str.rs` | `StrExt` for `str`: `is_char_boundary`, `starts_with`, `ends_with`, `find`, `contains`, `trim`, `trim_start`, `trim_end`, `eq_ignore_ascii_case`, `to_ascii_uppercase`, `to_ascii_lowercase`, `repeat`, `to_owned` (`&str` patterns only); UTF-8 helpers. `CharExt` for `char` (3.6): `is_digit`, `to_digit`, `from_digit`, `is_alphabetic`, `is_numeric`, `is_alphanumeric`, `is_whitespace`, `is_uppercase`, `is_lowercase` (rustc 1.97's Unicode tables, as runs), the `is_ascii_*` family, `to_ascii_uppercase`/`lowercase`, `len_utf8` |
 | `prelude.rs` | `Box`, `Vec`, `String`, `Option`/`Some`/`None`, `Result`/`Ok`/`Err`, `drop`, `ToString`, the extension traits |
 | `host/` | rustc only, never embedded: `lib.rs` (the `stdlite` crate root, core's trait modules, `vec!` as rsc lowers it, and `format!` into std-lite's String), `intrinsics.rs` (the shim), `fmt.rs` (core::fmt), `impls.rs` (host trait impls, String as `format!`'s sink) |
 
@@ -55,20 +56,18 @@ differences:
   comparisons than driftsort's. An ended flat_map inner iterator drops at
   once, as core's `next` does; core's `nth` and try_fold-based methods
   (`any`, `find`, ..) keep it until the next one replaces it.
+- `impl Iterator for &mut I` is over `I: Iterator`, not core's `I:
+  Iterator + ?Sized`: it passes on TrustedLen through `I::__rsc_spec()`,
+  which needs `I: Sized`, and rsc has no unsized iterators.
 - A panic inside std-lite (a sum's overflow, `map[&k]` without the key,
   `step_by(0)`) reports std-lite's location, where rustc's is in core.
 - Not yet, for rsc gaps (docs/rsc-m6-plan.md's G-numbers, marked at each
-  site): IntoIterator's `IntoIter` has no bound (G1), so FromIterator and
-  Extend take an Iterator; `Peekable<I, I::Item>` (G6); Chain's impl is
+  site): `Peekable<I, I::Item>` (G6); Chain's impl is
   over a third parameter (G5); no DoubleEndedIterator or
-  ExactSizeIterator for Copied and Cloned (G10); `&mut I`
-  isn't an Iterator, and `by_ref()` returns an `iter::ByRef` over it, not
-  `&mut Self` (G11); `Extend<&T> for Vec<T>` (G9); `Hash for [T; N]` (G3, no
-  const generics); Step isn't `Copy + PartialOrd` (G8, G12); `&mut H` isn't a
-  Hasher (G11); flat_map's closure returns an Iterator, not any
+  ExactSizeIterator for Copied and Cloned (G10); `Extend<&T> for Vec<T>` (G9); `Hash for [T; N]` (G3, no
+  const generics); flat_map's closure returns an Iterator, not any
   IntoIterator, and FlatMap's second parameter is the inner iterator's
-  type (G2, G18, G6); no DoubleEndedIterator for FilterMap (G19). std's own bodies make no
-  closures (G23): the sorts take an `IsLess` comparator.
+  type (G2, G18, G6); no DoubleEndedIterator for FilterMap (G19).
 
 ## The subset it uses
 
@@ -97,8 +96,8 @@ differences:
   Sized` provided methods, and `?` in fmt impls. `?Sized` bounds,
   `Add`/`Mul` bounds (`Add::add` by path), pointer `==`, and slice to
   thin-pointer casts (`s as *const [T] as *const T`).
-- Closures (M6, phase 2): FnMut/FnOnce bounds, called as `(self.f)(x)`;
-  no closure expressions (G23).
+- Closures (M6, phase 2): FnMut/FnOnce bounds, called as `(self.f)(x)`,
+  and closure expressions (the sorts' comparators).
 - Not used: trait objects, `impl Trait`, `macro_rules`,
   associated consts, `const` items (std.rmeta has none: G14), `mod
   NAME;`, `extern` blocks.
@@ -174,6 +173,7 @@ do under rustc: `ext_check.rs` the extension traits, `iter_check.rs` the
 iterators (thousands of random scenarios over a logging source, ZSTs,
 capacities), `hash_check.rs` Hash streams, FNV-1a and HashMap/HashSet
 against std's, `rc_check.rs` Rc/Weak counts and drop order against std's,
+`num_check.rs` the integer, float and char methods against core's,
 `closure_check.rs` the closure methods' calls, and their order, against
 core's and std's. `../std-tests/measure.py` gives the size. Hello's analysis
 heap peak: 363,725 bytes with std-lite at the Deref/Index impls (on plan

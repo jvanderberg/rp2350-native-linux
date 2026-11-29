@@ -249,8 +249,7 @@ impl<T: Default> RefCell<T> {
 impl<T: Clone> Clone for RefCell<T> {
     #[track_caller]
     fn clone(&self) -> RefCell<T> {
-        // (by path: rsc stops at Ref's associated `clone`, G15)
-        RefCell::new(Clone::clone(&*self.borrow()))
+        RefCell::new(self.borrow().clone())
     }
 }
 

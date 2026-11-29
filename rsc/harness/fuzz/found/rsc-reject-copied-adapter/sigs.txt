@@ -1,0 +1,12 @@
+rsc-reject|error[EN]: no method named `chain` found for `Take<_>` in the current scope
+rsc-reject|error[EN]: no method named `filter` found for `StepBy<_>` in the current scope
+rsc-reject|error[EN]: no method named `find` found for `Take<_>` in the current scope
+rsc-reject|error[EN]: no method named `map` found for `Enumerate<_>` in the current scope
+rsc-reject|error[EN]: no method named `map` found for `Take<_>` in the current scope
+rsc-reject|error[EN]: no method named `peekable` found for `Take<_>` in the current scope
+rsc-reject|error[EN]: no method named `skip` found for `Skip<_>` in the current scope
+rsc-reject|error[EN]: no method named `skip` found for `Take<_>` in the current scope
+rsc-reject|error[EN]: no method named `take_while` found for `Skip<_>` in the current scope
+rsc-reject|error[EN]: no method named `take_while` found for `Take<_>` in the current scope
+rsc-reject|error[EN]: no method named `take` found for `StepBy<_>` in the current scope
+rsc-reject|error[EN]: no method named `take` found for `Take<_>` in the current scope

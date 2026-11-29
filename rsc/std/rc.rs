@@ -118,8 +118,7 @@ impl<T: Clone> Rc<T> {
             inner(p).strong.set(0);
             drop_weak(p);
             let fresh = Rc::new(value);
-            // (`&mut *this`: rsc counts `this as *mut _` as a move, G16)
-            unsafe { super::intrinsics::ptr_write(&mut *this as *mut Rc<T>, fresh) }
+            unsafe { super::intrinsics::ptr_write(this as *mut Rc<T>, fresh) }
         }
         unsafe { &mut (*this.ptr).value }
     }

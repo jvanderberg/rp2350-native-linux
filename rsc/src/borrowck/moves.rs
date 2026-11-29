@@ -798,10 +798,15 @@ impl Checker<'_, '_> {
                 }
                 _ => {
                     if let Some(mp) = self.mp.exact(&base) {
+                        let r = self.mp.root[p.local.0 as usize];
                         if self.path_uninit(s, mp, sp) {
-                            // (initializing part of an uninitialized
-                            // value: that error, not E0594 too)
-                            return;
+                            // (initializing part of a never-initialized
+                            // value: that error, not E0594 too; a moved-out
+                            // one gets both, like rustc)
+                            if r == NO_PATH || !s.contains(3 * self.n + r as usize) {
+                                return;
+                            }
+                            break;
                         }
                     }
                 }

@@ -88,8 +88,6 @@ pub trait Iterator {
         StepBy { iter: self, step_minus_one: step - 1, first_take: true }
     }
 
-    /// `other`'s IntoIter is an Iterator of the same items only through
-    /// Chain's impl (G1: IntoIterator's IntoIter can't carry its bound).
     fn chain<U: IntoIterator<Item = Self::Item>>(self, other: U) -> Chain<Self, U::IntoIter>
     where
         Self: Sized,
@@ -133,12 +131,11 @@ pub trait Iterator {
         Take { iter: self, n }
     }
 
-    /// G11: a ByRef (core's returns `&mut Self`).
-    fn by_ref(&mut self) -> ByRef<'_, Self>
+    fn by_ref(&mut self) -> &mut Self
     where
         Self: Sized,
     {
-        ByRef { it: self }
+        self
     }
 
     fn sum<S: Sum<Self::Item>>(self) -> S
@@ -398,13 +395,9 @@ pub trait ExactSizeIterator: Iterator {
 
 }
 
-/// G1: core's is `type IntoIter: Iterator<Item = Self::Item>;`. rsc
-/// can't bound an associated type yet, so code generic over an
-/// IntoIterator can't call `next` on its IntoIter: FromIterator and
-/// Extend take an Iterator instead, for now.
 pub trait IntoIterator {
     type Item;
-    type IntoIter;
+    type IntoIter: Iterator<Item = Self::Item>;
     fn into_iter(self) -> Self::IntoIter;
 }
 
@@ -416,52 +409,41 @@ impl<I: Iterator> IntoIterator for I {
     }
 }
 
-/// G11: core's `by_ref` returns `&mut Self`, through `impl<I: Iterator +
-/// ?Sized> Iterator for &mut I`. With that impl, rsc's method lookup
-/// stops at an Iterator method for any `&mut` receiver (`a.last()` on a
-/// `&mut A` with its own `last`) and reports an error where rustc goes on
-/// to the inherent method. So for now `by_ref` returns this, which is an
-/// Iterator (and DoubleEnded, ExactSize) over the `&mut I` it holds, and
-/// `&mut I` itself isn't one.
-pub struct ByRef<'a, I> {
-    it: &'a mut I,
-}
-
-impl<'a, I: Iterator> Iterator for ByRef<'a, I> {
+/// core's is over `I: Iterator + ?Sized`; this one needs `I: Sized` to
+/// pass on TrustedLen (`__rsc_spec`), and rsc has no unsized iterators.
+impl<I: Iterator> Iterator for &mut I {
     type Item = I::Item;
     fn __rsc_spec() -> u8 {
         I::__rsc_spec() & 1
     }
     fn next(&mut self) -> Option<I::Item> {
-        self.it.next()
+        (**self).next()
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.it.size_hint()
+        (**self).size_hint()
     }
     fn nth(&mut self, n: usize) -> Option<I::Item> {
-        self.it.nth(n)
+        (**self).nth(n)
     }
 }
 
-impl<'a, I: DoubleEndedIterator> DoubleEndedIterator for ByRef<'a, I> {
+impl<I: DoubleEndedIterator> DoubleEndedIterator for &mut I {
     fn next_back(&mut self) -> Option<I::Item> {
-        self.it.next_back()
+        (**self).next_back()
     }
     fn nth_back(&mut self, n: usize) -> Option<I::Item> {
-        self.it.nth_back(n)
+        (**self).nth_back(n)
     }
 }
 
-impl<'a, I: ExactSizeIterator> ExactSizeIterator for ByRef<'a, I> {}
+impl<I: ExactSizeIterator> ExactSizeIterator for &mut I {}
 
-/// G1: core's takes `T: IntoIterator<Item = A>`.
 pub trait FromIterator<A>: Sized {
-    fn from_iter<T: Iterator<Item = A>>(iter: T) -> Self;
+    fn from_iter<T: IntoIterator<Item = A>>(iter: T) -> Self;
 }
 
-/// G1: core's takes `T: IntoIterator<Item = A>`.
 pub trait Extend<A> {
-    fn extend<T: Iterator<Item = A>>(&mut self, iter: T);
+    fn extend<T: IntoIterator<Item = A>>(&mut self, iter: T);
 }
 
 // (literals, not consts: std.rmeta has no consts yet, G14)
@@ -1477,10 +1459,8 @@ mod private {
 
 /// The integer types a Range iterates (sealed). Each maps, in order, onto
 /// a span of u64 (`bits`: signed ones offset by 2^63), where the steps are
-/// counted and the ends compared. (Not `: Copy + PartialOrd`, core's: rsc
-/// can't yet give a std trait a compiler-bound supertrait with parameters,
-/// G8, and a Copy supertrait isn't seen in a generic body, G12.)
-pub trait Step: Sized + private::Sealed {
+/// counted and the ends compared.
+pub trait Step: Clone + PartialOrd + Sized + private::Sealed {
     fn bits(&self) -> u64;
     fn from_bits(b: u64) -> Self;
 

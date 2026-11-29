@@ -1,0 +1,6 @@
+rsc-reject|error[EN]: the trait bound `Map<FilterMap<IntoIter<T>, {closure}>, {closure}>: Iterator<T>` is not satisfied
+rsc-reject|error[EN]: the trait bound `Map<FilterMap<Iter<T>, {closure}>, {closure}>: Iterator<T>` is not satisfied
+rsc-reject|error[EN]: the trait bound `Map<FilterMap<Range<T>, {closure}>, {closure}>: Iterator<T>` is not satisfied
+rsc-reject|error[EN]: the trait bound `Map<Take<FilterMap<Range<T>, {closure}>>, {closure}>: Iterator<T>` is not satisfied
+rsc-reject|error[EN]: the trait bound `Map<Zip<Filter<FilterMap<Range<T>, {closure}>, {closure}>, Range<T>>, {closure}>: Iterator<T
+rsc-reject|error[EN]: the trait bound `Map<Zip<FilterMap<Iter<T>, {closure}>, IntoIter<T>>, {closure}>: Iterator<T>` is not satisfi

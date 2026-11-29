@@ -395,6 +395,25 @@ method, one generic helper does the work, to keep std.rmeta small.
   primitive. If rsc rejects them, that's a gap for S, not a reason to
   change std's shape.
 
+### 3.7 Filling in the common API (L)
+
+Added 2026-11-29, after B's and Z's hunts found gaps that real programs
+hit. It comes after io/fs/env, in this order:
+1. **str:** chars, char_indices, bytes, lines, split_whitespace; split,
+   splitn, rsplit and split_once with Pattern (char, &str, &String and &&str;
+   closures after G25); strip_prefix and strip_suffix, trim_matches,
+   replace. String gets the same methods, plus retain and from_utf8.
+   PartialEq works across String, &str, str and &String, as in rustc.
+2. **Option and Result:** the rest of the common combinators (map_or,
+   filter, zip, is_some_and, get_or_insert_with, iter; is_ok, is_err, ok,
+   err, and_then, or_else, unwrap_err and the rest).
+3. **Iterator:** inspect, plus any of zip, chain, step_by, skip, nth, last,
+   unzip, and sum, product, min and max over references, that are missing.
+4. **RangeInclusive** in iter.rs, with rustc's `exhausted` semantics. `a..=b`
+   as a value needs an S hook shaped like 3.2.3's (`RangeInclusive::new`).
+
+L reports the std.rmeta size for each item.
+
 ## 4. Budgets (board text)
 
 M5 left 537 KiB of the 768 KiB budget used.

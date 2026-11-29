@@ -95,49 +95,13 @@ impl<T> SliceExt<T> for [T] {
         IterMut::new(self)
     }
 
-    fn sort_by<F: FnMut(&T, &T) -> Ordering>(&mut self, compare: F) {
-        insertion_sort(self, ByCmp { f: compare })
+    fn sort_by<F: FnMut(&T, &T) -> Ordering>(&mut self, mut compare: F) {
+        insertion_sort(self, |a: &T, b: &T| compare(a, b) == Ordering::Less)
     }
 
     /// `f` twice per comparison, `f(a) < f(b)`, as rustc's.
-    fn sort_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, f: F) {
-        insertion_sort(self, ByKey { f })
-    }
-}
-
-/// insertion_sort's `is_less`. (G23: a trait, not a closure: a closure in
-/// std makes rsc number a program's closures differently with std
-/// imported than with std embedded.)
-trait IsLess<T> {
-    fn is_less(&mut self, a: &T, b: &T) -> bool;
-}
-
-/// `a < b` (rustc's `T::lt`).
-struct Lt {}
-
-impl<T: PartialOrd> IsLess<T> for Lt {
-    fn is_less(&mut self, a: &T, b: &T) -> bool {
-        a < b
-    }
-}
-
-struct ByCmp<F> {
-    f: F,
-}
-
-impl<T, F: FnMut(&T, &T) -> Ordering> IsLess<T> for ByCmp<F> {
-    fn is_less(&mut self, a: &T, b: &T) -> bool {
-        (self.f)(a, b) == Ordering::Less
-    }
-}
-
-struct ByKey<F> {
-    f: F,
-}
-
-impl<T, K: Ord, F: FnMut(&T) -> K> IsLess<T> for ByKey<F> {
-    fn is_less(&mut self, a: &T, b: &T) -> bool {
-        (self.f)(a) < (self.f)(b)
+    fn sort_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, mut f: F) {
+        insertion_sort(self, |a: &T, b: &T| f(a) < f(b))
     }
 }
 
@@ -146,14 +110,13 @@ impl<T, K: Ord, F: FnMut(&T) -> K> IsLess<T> for ByKey<F> {
 /// comparisons in the same order. rustc sorts a longer slice with
 /// driftsort, to the same order but by other comparisons. As rustc's, a
 /// zero-sized T isn't compared at all.
-fn insertion_sort<T, L: IsLess<T>>(v: &mut [T], is_less: L) {
+fn insertion_sort<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], mut is_less: F) {
     if size_of::<T>() == 0 {
         return;
     }
-    let mut is_less = is_less;
     for i in 1..v.len() {
         let mut j = i;
-        while j > 0 && is_less.is_less(&v[j], &v[j - 1]) {
+        while j > 0 && is_less(&v[j], &v[j - 1]) {
             SliceExt::swap(v, j, j - 1);
             j -= 1;
         }
@@ -455,7 +418,7 @@ pub trait SliceOrdExt<T> {
 impl<T: Ord> SliceOrdExt<T> for [T] {
     /// Stable, by `<` (rustc's `T::lt`); see insertion_sort.
     fn sort(&mut self) {
-        insertion_sort(self, Lt {})
+        insertion_sort(self, |a: &T, b: &T| a < b)
     }
 
     fn sort_unstable(&mut self) {
