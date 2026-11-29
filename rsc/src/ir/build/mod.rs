@@ -1719,8 +1719,18 @@ impl<'a> B<'a> {
                 self.assign(dest, Rvalue::Use(self.c_unit()), span);
             }
             ExprKind::Cast(x, at) => {
-                let from = self.adjusted_ty(x, self.ety(x));
-                let o = self.operand(x);
+                let mut from = self.adjusted_ty(x, self.ety(x));
+                let o = match (self.s.tcx.kind(from).clone(), self.s.tcx.kind(ty).clone()) {
+                    // `r as *mut T` (r: &mut T, a place): rustc's `&raw mut
+                    // *r`, a reborrow, so `r` isn't moved (G16)
+                    (TyKind::Ref(Mutbl::Mut, inner), TyKind::RawPtr(m, _)) if crate::sema::typeck::is_place(self.ast, x) => {
+                        let pl = proj(&self.place_adj(x), Proj::Deref);
+                        from = self.ty(TyKind::Ref(m, inner));
+                        let bk = if m == Mutbl::Mut { BorrowKind::Mut } else { BorrowKind::Shared };
+                        Operand::Move(Place::local(self.rv_temp(Rvalue::Ref(bk, pl), from, span)))
+                    }
+                    _ => self.operand(x),
+                };
                 let rv = self.cast(o, from, ty, span);
                 // `x as &'static T`: the lifetimes it names, for borrowck
                 // (rustc's AscribeUserType on the cast's value)
