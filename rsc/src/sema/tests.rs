@@ -1247,7 +1247,8 @@ struct N(u8);
 
 /// Fuzz bug 13: Clone keeps the lifetimes. A reference's clone is a copy
 /// (`&&'static str` gives the `&'static str`), and the generated clone of
-/// a type with lifetimes is `fn(&'1 T<'a>) -> T<'a>`, not `T<'static>`.
+/// a type with lifetimes is `fn(&'1 T<'a>) -> T<'a>`, not `T<'static>`
+/// (a generic one's over references too: `Option<(&'static str, N)>`).
 #[test]
 fn clone_keeps_regions() {
     let src = "fn f(s: &&'static str) -> &'static str { s.clone() }
@@ -1256,7 +1257,10 @@ fn g(o: &Option<&'static str>) -> Option<&'static str> { o.clone() }
 #[derive(Clone)] struct W<'a>(&'a str, N);
 fn w<'a>(x: &W<'a>) -> W<'a> { x.clone() }
 fn bad<'a>(x: &W<'a>) -> W<'static> { x.clone() }
-fn main() { let _ = (f(&\"a\"), g(&None), w(&W(\"b\", N(1)))); }";
+#[derive(Clone)] struct P<T>(T, N);
+fn h(o: &Option<(&'static str, N)>) -> Option<(&'static str, N)> { o.clone() }
+fn p<'a>(o: &Option<P<&'a str>>) -> Option<P<&'a str>> { o.clone() }
+fn main() { let _ = (f(&\"a\"), g(&None), w(&W(\"b\", N(1))), h(&None), p(&None)); }";
     let (c, d) = run(src);
     let c = c.unwrap_or_else(|| panic!("{}", show(&d)));
     let mut bad = Vec::new();
@@ -1266,6 +1270,23 @@ fn main() { let _ = (f(&\"a\"), g(&None), w(&W(\"b\", N(1)))); }";
         }
     }
     assert_eq!(bad, ["rs.bad"]);
+}
+
+/// A generic impl's supertrait at the impl's own type: `impl<T: Eq> Eq
+/// for W<T>` finds `impl<T: PartialEq> PartialEq for W<T>` (matching
+/// `W<T>` against itself binds the impl's `T`), as does `W<T> == W<T>` in
+/// a generic body. Without the bound or the impl: E0277.
+#[test]
+fn generic_impl_supertraits() {
+    let w = "struct W<T> { v: T }
+impl<T: PartialEq> PartialEq for W<T> { fn eq(&self, o: &W<T>) -> bool { self.v == o.v } }
+";
+    let ok = cat(&[w, "impl<T: Eq> Eq for W<T> {}
+fn f<T: Eq>(a: W<T>, b: W<T>) -> bool { a == b }
+fn main() { let _ = f(W { v: 1u8 }, W { v: 2u8 }); }"]);
+    assert_eq!(codes(&ok), Vec::<String>::new());
+    assert_eq!(codes(&cat(&[w, "impl<T> Eq for W<T> {}\nfn main() {}"])), ["E0277"]);
+    assert_eq!(codes("struct W<T> { v: T }\nimpl<T> Eq for W<T> {}\nfn main() {}"), ["E0277"]);
 }
 
 /// Match lowering's false edges (rustc's lower_match_tree): from each

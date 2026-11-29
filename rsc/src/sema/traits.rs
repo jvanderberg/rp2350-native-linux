@@ -121,7 +121,9 @@ pub fn match_ty(tcx: &Tcx, pat: TyId, t: TyId, binds: &mut [Option<TyId>]) -> bo
             };
         }
     }
-    if pat == t {
+    // (not with parameters to bind: `W<Param(0)>` is the impl's own
+    // `W<T>` when a generic body asks at its `T`)
+    if pat == t && binds.is_empty() {
         return true;
     }
     match (tcx.kind(pat), tcx.kind(t)) {
@@ -134,7 +136,7 @@ pub fn match_ty(tcx: &Tcx, pat: TyId, t: TyId, binds: &mut [Option<TyId>]) -> bo
             let (r, s) = (*r, *s);
             xs.len() == ys.len() && match_all(tcx, &xs.clone(), &ys.clone(), binds) && match_ty(tcx, r, s, binds)
         }
-        _ => false,
+        _ => pat == t,
     }
 }
 
