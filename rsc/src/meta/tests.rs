@@ -84,6 +84,41 @@ fn false_edge_round_trip() {
 }
 
 #[test]
+fn ascribe_call_round_trip() {
+    // Sema doesn't emit AscribeCall yet: one put in, before a call, with
+    // none, 'static, a signature lifetime and an empty type argument.
+    use crate::ir::{Stmt, StmtKind, TermKind};
+    let calls = |b: &Body| b.blocks.iter().position(|bl| matches!(bl.term.kind, TermKind::Call { .. }));
+    let (c, mut b) = corpus()
+        .into_iter()
+        .filter_map(|(_, c, bs)| Some((c?, bs)))
+        .find_map(|(c, bs)| bs.into_iter().find(|b| calls(b).is_some()).map(|b| (c, b)))
+        .expect("a body with a call");
+    let bi = calls(&b).unwrap();
+    let span = b.blocks[bi].term.span;
+    let kind = StmtKind::AscribeCall { lts: vec![u32::MAX, 0, 1], targs: vec![vec![], vec![2, u32::MAX]] };
+    b.blocks[bi].stmts.push(Stmt { kind: kind.clone(), span });
+    assert_eq!(crate::ir::validate::validate(&c.tcx, &b), Ok(()));
+    let p = print_body(&c.tcx, &c.sy, &b);
+    assert!(p.contains("AscribeCall([_, '0, '1], [[], ['2, _]]);"), "{p}");
+    let mut buf = Vec::new();
+    encode_body(&b, &mut buf);
+    let d = decode_body(&buf, &Remap::default()).expect("decodes");
+    assert_eq!(format!("{b:?}"), format!("{d:?}"));
+    for cut in [buf.len() - 1, buf.len() / 2] {
+        assert!(decode_body(&buf[..cut], &Remap::default()).is_err(), "a {cut}-byte prefix decoded");
+    }
+    // Two in one block, or one in a block not ending in a call: invalid.
+    b.blocks[bi].stmts.push(Stmt { kind: kind.clone(), span });
+    assert!(crate::ir::validate::validate(&c.tcx, &b).is_err());
+    b.blocks[bi].stmts.pop();
+    if let Some(bj) = b.blocks.iter().position(|bl| !matches!(bl.term.kind, TermKind::Call { .. })) {
+        b.blocks[bj].stmts.push(Stmt { kind, span });
+        assert!(crate::ir::validate::validate(&c.tcx, &b).is_err());
+    }
+}
+
+#[test]
 fn corpus_round_trip() {
     let (mut bodies, mut stmts, mut enc, mut inmem) = (0usize, 0usize, 0usize, 0usize);
     let mut buf = Vec::new();
