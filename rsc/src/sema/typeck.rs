@@ -3265,10 +3265,13 @@ impl<'a> Ck<'a> {
     fn derived_head(&self, tr: u32, t: TyId) -> bool {
         let Some(TyKind::Adt(a, _)) = self.kind_of(t) else { return false };
         let info = &self.s.adtinfo[a.0 as usize];
-        let s = &self.s;
-        [(s.clone_trait, info.derive_clone), (s.peq_trait, info.derive_eq), (s.eq_trait, info.derive_total_eq), (s.pord_trait, info.derive_pord), (s.ord_trait, info.derive_ord), (s.default_trait, info.derive_default.is_some())]
-            .iter()
-            .any(|&(x, on)| on && x == Some(tr))
+        let (s, t) = (&self.s, Some(tr));
+        t == s.clone_trait && info.derive_clone
+            || t == s.peq_trait && info.derive_eq
+            || t == s.eq_trait && info.derive_total_eq
+            || t == s.pord_trait && info.derive_pord
+            || t == s.ord_trait && info.derive_ord
+            || t == s.default_trait && info.derive_default.is_some()
     }
 
     /// Fresh type arguments `[Self, trait args, own]` for trait item

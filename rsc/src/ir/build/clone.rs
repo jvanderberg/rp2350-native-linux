@@ -20,7 +20,7 @@ const UNROLL: u32 = 16;
 
 /// The synthesized `Clone::clone` of `ty`: `fn(&T) -> T`.
 pub fn clone_fn(s: &mut Sema, ty: TyId) -> FnId {
-    if let Some(&(_, f)) = s.clone_fns.iter().find(|(t, _)| *t == ty) {
+    if let Some(f) = super::fmt::cached(s, FnSrc::Clone(ty)) {
         return f;
     }
     let r = s.tcx.intern(TyKind::Ref(Mutbl::Not, ty));
@@ -34,29 +34,26 @@ pub fn clone_fn(s: &mut Sema, ty: TyId) -> FnId {
             sr.refs[1 + k + j] = sr.refs[1 + j];
         }
     }
-    s.clone_fns.push((ty, f));
     f
 }
 
 /// The synthesized `Default::default` of `ty`: `fn() -> T`.
 pub fn default_fn(s: &mut Sema, ty: TyId) -> FnId {
-    if let Some(&(_, f)) = s.default_fns.iter().find(|(t, _)| *t == ty) {
+    if let Some(f) = super::fmt::cached(s, FnSrc::Default(ty)) {
         return f;
     }
     let name = cat(&["rs.default.", &crate::sema::num(ty.0 as u64)]);
     let f = new_synth(s, &name, Vec::new(), ty, FnSrc::Default(ty));
-    s.default_fns.push((ty, f));
     f
 }
 
 /// The compiler-known `From::from` of scalar `a` to `b`: `fn(A) -> B`.
 pub fn from_fn(s: &mut Sema, a: TyId, b: TyId) -> FnId {
-    if let Some(&(_, _, f)) = s.from_fns.iter().find(|x| x.0 == a && x.1 == b) {
+    if let Some(f) = super::fmt::cached(s, FnSrc::From(a, b)) {
         return f;
     }
     let name = cat(&["rs.from.", &crate::sema::num(a.0 as u64), ".", &crate::sema::num(b.0 as u64)]);
     let f = new_synth(s, &name, alloc::vec![a], b, FnSrc::From(a, b));
-    s.from_fns.push((a, b, f));
     f
 }
 
@@ -215,12 +212,9 @@ impl<'a> B<'a> {
             TyKind::Float(_) => Rvalue::Use(Operand::Const(Const { ty, kind: ConstKind::Float(0) })),
             TyKind::Ref(..) => Rvalue::Use(self.c_str(b"")),
             TyKind::Tuple(ts) => Rvalue::Aggregate(AggKind::Tuple, ts.iter().map(|&t| self.default_val(t, span)).collect()),
+            // (core's Default for arrays: up to 32 elements)
             TyKind::Array(el, n) if self.s.tcx.is_copy_in(el, 0) && n > 0 => Rvalue::Repeat(self.default_val(el, span), n),
-            TyKind::Array(el, n) if n <= UNROLL => Rvalue::Aggregate(AggKind::Array(el), (0..n).map(|_| self.default_val(el, span)).collect()),
-            TyKind::Array(..) => {
-                self.s.unsupported(self.file, span, "the default of an array of more than 16 elements that aren't Copy");
-                return;
-            }
+            TyKind::Array(el, n) => Rvalue::Aggregate(AggKind::Array(el), (0..n).map(|_| self.default_val(el, span)).collect()),
             TyKind::Adt(a, args) if Some(a) == self.s.tcx.lang.option || top && self.s.adtinfo[a.0 as usize].derive_default.is_some() => {
                 let def = self.s.tcx.adt(a);
                 // Option's None; a struct's fields, an enum's unit variant

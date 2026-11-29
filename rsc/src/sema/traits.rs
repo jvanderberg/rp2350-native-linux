@@ -426,7 +426,7 @@ impl Sema {
             TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char => true,
             TyKind::Ref(Mutbl::Not, x) => *self.tcx.kind(x) == TyKind::Str,
             TyKind::Tuple(ts) => ts.iter().all(|&t| sub(self, t)),
-            TyKind::Array(e, n) => n == 0 || sub(self, e),
+            TyKind::Array(e, n) => n == 0 || n <= 32 && sub(self, e),
             TyKind::Adt(a, _) if Some(a) == self.tcx.lang.option => true,
             TyKind::Adt(a, args) => {
                 let enm = self.tcx.adt(a).kind == crate::ty::AdtKind::Enum;

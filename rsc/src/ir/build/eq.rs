@@ -13,14 +13,13 @@ use crate::sema::FnSrc;
 
 /// The generated `PartialEq::eq` of `ty`: `fn(&T, &T) -> bool`.
 pub fn eq_fn(s: &mut Sema, ty: TyId) -> FnId {
-    if let Some(&(_, f)) = s.eq_fns.iter().find(|(t, _)| *t == ty) {
+    if let Some(f) = super::fmt::cached(s, FnSrc::Eq(ty)) {
         return f;
     }
     let p = s.p;
     let r = s.tcx.intern(TyKind::Ref(Mutbl::Not, ty));
     let name = cat(&["rs.eq.", &crate::sema::num(ty.0 as u64)]);
     let f = new_synth(s, &name, alloc::vec![r, r], p.bool_, FnSrc::Eq(ty));
-    s.eq_fns.push((ty, f));
     f
 }
 
