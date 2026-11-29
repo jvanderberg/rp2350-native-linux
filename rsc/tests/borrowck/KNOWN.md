@@ -114,12 +114,6 @@ makes the call's instantiated lifetime k equal to the region written,
 `targs[n]` relates Param(n)'s fresh lifetimes to the slots written, as
 `Ascribe` does.
 
-### Temporary scopes (H)
-
-`rustc_borrowck_array_disjoint_borrows_issue_135671` (known, a false
-reject): rsc E0716 at 25:22 for `let slice = &mut [(0, 0)][..];`, whose
-temporary rustc extends to the enclosing block.
-
 ### std-lite impls a derive needs (H)
 
 A false reject since derive requirements are checked where the type is
@@ -131,15 +125,19 @@ those impls.
 
 - Casts of fn items and fn pointers (`rustc_nll_mir_check_cast_reify`,
   `rustc_nll_mir_check_cast_unsafe_fn`): fn pointer types have no region
-  slots, like the variance misses below.
-
+  slots. Giving them slots needs to know which of a fn pointer's regions
+  are bound (`for<'r> fn(&'r u32)`, fresh at each call) and which are
+  free (`fn(&'a u32)`): types are region-erased, so sema would have to
+  say per occurrence, locals' inferred types included. Treating them all
+  as free would be a false reject (one slot for every call through the
+  pointer), so they stay misses.
+- `let _: T<'x> = place;` (`rustc_regions_regions_variance_*`, four): a
+  wildcard with a type annotation is lowered as `FakeRead(place)` alone,
+  so the annotation never reaches borrowck. rustc ascribes the place
+  covariantly (its type a subtype of the one written, where a `let x: T`
+  local's ascription is invariant): a contract change (an ascription of
+  a place with variance), proposed to the coordinator; sema emits it.
 - `rustc_lifetimes_lifetime_errors_ex1_return_one_existing_name_if_else_using_impl`
   (known): rsc E0621, rustc the general error. rustc gives no E0621 in a
   method of a trait impl; `FnDef` doesn't say a fn is one (not wanted for
   now: a wrong code only).
-- Misses, borrowck's: variance through fn-pointer fields (fn pointer types
-  have no region slots: `rustc_regions_regions_variance_*`, four, staying
-  misses); well-formedness requirements of callee types (an impl's self
-  type's bounds, `regions_creating_enums3/4`,
-  `regions_free_region_ordering_caller`). `T: 'a` at calls is in borrowck
-  (`SigRegions.param_bounds`, b91e797), waiting for sema to fill it.
