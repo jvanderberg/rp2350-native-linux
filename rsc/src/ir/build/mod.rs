@@ -1673,7 +1673,15 @@ impl<'a> B<'a> {
                     let mut ops = self.operands_in_order(&[a, b]).into_iter();
                     (ops.next().unwrap(), ops.next().unwrap())
                 };
-                // `a == b` of different types (a user `PartialEq<B> for A`)
+                // `a == b` of different types (a user `PartialEq<B> for A`),
+                // `&A == &B` as `*a == *b` (core's blanket impls, G28)
+                let (mut oa, mut ob) = (oa, ob);
+                while at != bt {
+                    let (&TyKind::Ref(_, x), &TyKind::Ref(_, y)) = (self.s.tcx.kind(at), self.s.tcx.kind(bt)) else { break };
+                    oa = Operand::Copy(proj(&self.op_place(oa, at, span), Proj::Deref));
+                    ob = Operand::Copy(proj(&self.op_place(ob, bt, span), Proj::Deref));
+                    (at, bt) = (x, y);
+                }
                 let rv = if matches!(op, AB::Eq | AB::Ne) && at != bt && !self.is_slice_ref_ty(at) && !self.is_slice_ref_ty(bt) {
                     self.peq_call(op == AB::Ne, oa, ob, at, bt, span)
                 } else if matches!(op, AB::Lt | AB::Le | AB::Gt | AB::Ge) && at != bt {

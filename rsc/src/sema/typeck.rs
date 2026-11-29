@@ -1644,8 +1644,14 @@ impl<'a> Ck<'a> {
             s.err(sp, "E0369", m);
         };
         if !mixed && !self.unify(ta, tb) {
+            // `&s == t` (String, str): core's `PartialEq<&B> for &A` (and
+            // PartialOrd's), as `A: PartialEq<B>` past equal references
+            let (mut pa, mut pb) = (ta, tb);
+            while let (Some(TyKind::Ref(_, x)), Some(TyKind::Ref(_, y))) = (self.kind_of(pa), self.kind_of(pb)) {
+                (pa, pb) = (x, y);
+            }
             // `s == "abc"`: a user `impl PartialEq<B> for A`
-            if self.cmp_impl(tr, ta, tb) || self.cmp_cross(tr, ta, tb) {
+            if self.cmp_impl(tr, ta, tb) || pa != ta && self.cmp_impl(tr, pa, pb) || self.cmp_cross(tr, ta, tb) {
                 return (ta, tb);
             }
             // no `PartialEq<_>` for the left side at all: rustc's E0369

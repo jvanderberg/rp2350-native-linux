@@ -2426,3 +2426,12 @@ fn closure_if_without_else() {
     }
     assert!(!codes("fn main() { let x: i32 = if true { 1 }; }").is_empty());
 }
+
+/// G28 (L): `&A == &B` through `A: PartialEq<B>` past equal references;
+/// pointees with no such impl are still rejected.
+#[test]
+fn ref_eq_mixed_pointees() {
+    let ok = "fn main() { let s = String::from(\"a\"); let t: &str = \"a\"; let _ = (&s == t, &s == &t, \"a\" == &s, &s != \"b\"); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    assert!(!codes("fn main() { let a = 1u8; let b = \"x\"; let _ = &a == &b; }").is_empty());
+}
