@@ -11,6 +11,8 @@ use super::result::Result::{self, Err, Ok};
 use super::cmp::{Ord, Ordering, PartialEq};
 use super::vec::Vec;
 use super::iter::Range;
+use super::borrow::Borrow;
+use super::string::String;
 
 /// The methods are provided, over `__rsc_s`/`__rsc_m` (the slice
 /// itself): one fn each, `impl SliceExt<T> for [T]` only those two.
@@ -417,6 +419,99 @@ impl<'a, T> IntoIterator for &'a mut [T] {
     fn into_iter(self) -> IterMut<'a, T> {
         IterMut::new(self)
     }
+}
+
+/// G38: `[S].join(sep)` for string-like S (alloc's: the exact length
+/// reserved first). Core's join and concat are one generic `Join` and
+/// `Concat`, which need G32 here.
+pub trait StrJoinExt {
+    fn join(&self, sep: &str) -> String;
+}
+
+impl<S: Borrow<str>> StrJoinExt for [S] {
+    fn join(&self, sep: &str) -> String {
+        let n = self.len();
+        if n == 0 {
+            return String::new();
+        }
+        let mut len = sep.len() * (n - 1);
+        for x in self.iter() {
+            len += Borrow::<str>::borrow(x).len();
+        }
+        let mut out = String::with_capacity(len);
+        for i in 0..n {
+            if i > 0 {
+                out.push_str(sep);
+            }
+            out.push_str(Borrow::<str>::borrow(&self[i]));
+        }
+        out
+    }
+}
+
+/// G38: `[S].concat()`: a String for String and &str items, a Vec<T> for
+/// Vec<T> and &[T] ones (alloc's, exact capacity). One trait, the item
+/// type choosing (`Concatable`): with two traits rsc calls
+/// `[Vec<T>].concat()` ambiguous (E0034, a method candidate whose impl
+/// bound fails isn't dropped).
+pub trait SliceConcatExt {
+    type Output;
+    fn concat(&self) -> Self::Output;
+}
+
+impl<S: Concatable> SliceConcatExt for [S] {
+    type Output = S::Output;
+    fn concat(&self) -> S::Output {
+        S::__rsc_concat(self)
+    }
+}
+
+#[doc(hidden)]
+pub trait Concatable: Sized {
+    type Output;
+    fn __rsc_concat(v: &[Self]) -> Self::Output;
+}
+
+impl Concatable for String {
+    type Output = String;
+    fn __rsc_concat(v: &[String]) -> String {
+        StrJoinExt::join(v, "")
+    }
+}
+
+impl<'a> Concatable for &'a str {
+    type Output = String;
+    fn __rsc_concat(v: &[&'a str]) -> String {
+        StrJoinExt::join(v, "")
+    }
+}
+
+impl<T: Clone> Concatable for Vec<T> {
+    type Output = Vec<T>;
+    fn __rsc_concat(v: &[Vec<T>]) -> Vec<T> {
+        concat_slices(v)
+    }
+}
+
+impl<'a, T: Clone> Concatable for &'a [T] {
+    type Output = Vec<T>;
+    fn __rsc_concat(v: &[&'a [T]]) -> Vec<T> {
+        concat_slices(v)
+    }
+}
+
+fn concat_slices<T: Clone, V: Borrow<[T]>>(v: &[V]) -> Vec<T> {
+    let mut len = 0;
+    for x in v.iter() {
+        len += Borrow::<[T]>::borrow(x).len();
+    }
+    let mut out = Vec::with_capacity(len);
+    for x in v.iter() {
+        for e in Borrow::<[T]>::borrow(x).iter() {
+            out.push(e.clone());
+        }
+    }
+    out
 }
 
 pub trait SliceCopyExt<T> {

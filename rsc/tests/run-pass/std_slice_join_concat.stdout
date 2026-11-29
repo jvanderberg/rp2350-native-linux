@@ -1,0 +1,7 @@
+alpha, beta, gamma 18 | alphabetagamma 14
+"a-bb--ccc" 9 "abbccc"
+"" 0 ""
+"solo"
+[1, 2, 3, 4, 5, 6] 6
+["x", "y", "z"] 3
+1 2 3 4
