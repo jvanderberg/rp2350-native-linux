@@ -1564,9 +1564,27 @@ impl<'a> B<'a> {
             ExprKind::Path(_) => match self.t.res(e) {
                 // a tuple ctor as a value (not called): it would need a
                 // synthesized ctor fn to take the address of
-                Res::Ctor(..) if matches!(self.s.tcx.kind(ty), TyKind::FnPtr(..)) => {
-                    self.s.unsupported(self.file, span, "a tuple constructor used as a function value");
-                    self.assign(dest, Rvalue::Use(Operand::Const(Const { ty, kind: ConstKind::Zst })), span);
+                // G48: a tuple ctor as a value: its synthesized fn's address
+                Res::Ctor(a, v) if matches!(self.s.tcx.kind(ty), TyKind::FnPtr(..)) => {
+                    let kind = match self.s.tcx.kind(ty).clone() {
+                        TyKind::FnPtr(_, r) if self.s.adtinfo[a.0 as usize].lifetimes == 0 => {
+                            let targs = match self.s.tcx.kind(r) {
+                                TyKind::Adt(_, xs) => xs.clone(),
+                                _ => Vec::new(),
+                            };
+                            let f = clone::ctor_fn(self.s, a, v);
+                            match self.s.callee(f, targs) {
+                                Callee::Fn(f) => ConstKind::FnAddr(f),
+                                Callee::Generic(f, a) | Callee::Trait(f, a) => ConstKind::GenericFnAddr(f, a),
+                                Callee::Ptr(_) => ConstKind::Zst,
+                            }
+                        }
+                        _ => {
+                            self.s.unsupported(self.file, span, "a constructor of a type with lifetimes used as a function value");
+                            ConstKind::Zst
+                        }
+                    };
+                    self.assign(dest, Rvalue::Use(Operand::Const(Const { ty, kind })), span);
                 }
                 Res::Ctor(a, v) => {
                     let args = match self.s.tcx.kind(ty) {

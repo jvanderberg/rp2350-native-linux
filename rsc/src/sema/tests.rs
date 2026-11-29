@@ -1097,9 +1097,12 @@ fn main() { let _ = Get::get(&S); }";
 #[test]
 fn rustc_import_crashes() {
     // (G's rustc import; both were invalid IR in the debug build)
-    // a tuple ctor as a fn value: not supported, not an empty aggregate
+    // a tuple ctor as a fn value (G48: its synthesized fn); of a type with
+    // lifetimes, not supported (not an empty aggregate)
     let (_, d) = run("struct S<T>(T);\nfn main() { let c = 66; let f = S; let _ = f(&c); }");
-    assert!(d.iter().any(|x| x.msg.contains("a tuple constructor used as a function value")), "{}", show(&d));
+    assert!(!d.iter().any(|x| x.level == crate::diag::Level::Error), "{}", show(&d));
+    let (_, d) = run("struct S<'a>(&'a u8);\nfn main() { let c = 66; let f = S; let _ = f(&c); }");
+    assert!(d.iter().any(|x| x.msg.contains("a constructor of a type with lifetimes used as a function value")), "{}", show(&d));
     // a compound assignment through a generic struct's `&mut [T]` field
     let ok = "struct MutSlice<'a, T: 'a> { data: &'a mut [T] }
 fn main() { let mut data = [1, 2, 3]; let slice = MutSlice { data: &mut data }; slice.data[0] += 4; println!(\"{}\", slice.data[0]); }";

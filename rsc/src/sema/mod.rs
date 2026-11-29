@@ -310,6 +310,9 @@ pub enum FnSrc {
     /// `rs.arr_iter.N`, the compiler-known `IntoIterator::into_iter` of an
     /// array type, or a reference to one (G3a: Sema::array_iter).
     ArrayIter(TyId),
+    /// `rs.ctor.N`, a tuple struct's or variant's constructor as a fn value
+    /// (G48): generic over the ADT `Adt(a, Param(0..))`, at variant u32.
+    Ctor(TyId, u32),
 }
 
 /// The std::ops trait (Sema::op_trait's `which`) of binary operator `op`
