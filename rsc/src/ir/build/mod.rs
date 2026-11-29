@@ -802,11 +802,17 @@ impl<'a> B<'a> {
     fn call_operands(&mut self, es: &[ExprId]) -> Vec<Operand> {
         let mut ops = self.operands_in_order(es);
         for (o, &e) in ops.iter_mut().zip(es.iter()) {
-            if matches!(o, Operand::Copy(p) | Operand::Move(p) if p.proj.contains(&Proj::Deref)) {
-                *o = self.pin_operand(o.clone(), e);
-            }
+            *o = self.pin_deref(o.clone(), e);
         }
         ops
+    }
+
+    /// `o` (operand `e`'s) in a temporary if it reads through a deref.
+    fn pin_deref(&mut self, o: Operand, e: ExprId) -> Operand {
+        if matches!(&o, Operand::Copy(p) | Operand::Move(p) if p.proj.contains(&Proj::Deref)) {
+            return self.pin_operand(o, e);
+        }
+        o
     }
 
     /// `o` (operand `e`'s), in a temporary of its own if it reads a place
@@ -1017,10 +1023,9 @@ impl<'a> B<'a> {
                 let it = self.ety(idx);
                 if let Some(out) = self.overloaded_target(bt, 2, &[it]) {
                     let bp = self.place_adj(base);
-                    let iop = self.operand(idx);
                     let at = Sp { lo: self.sp(base).hi, hi: span.hi };
                     let m = self.t.is_mut(e) && self.mut_impl(bt, 3, &[it]);
-                    return self.ops_call(if m { 3 } else { 2 }, bp, bt, &[it], alloc::vec![out], alloc::vec![iop], m, at);
+                    return self.ops_call(if m { 3 } else { 2 }, bp, bt, &[it], alloc::vec![out], Some(idx), m, at);
                 }
                 if matches!(self.ast[self.peel(idx)].kind, ExprKind::Range(..)) {
                     // `a[r]` as a place: `*(&a[r])`
@@ -1095,7 +1100,7 @@ impl<'a> B<'a> {
         if let Some(target) = self.overloaded_target(ty, 0, &[]) {
             // `*Deref::deref(&place)`, `*DerefMut::deref_mut(&mut place)`
             let m = m && self.mut_impl(ty, 1, &[]);
-            let p = self.ops_call(if m { 1 } else { 0 }, place, ty, &[], alloc::vec![target], Vec::new(), m, span);
+            let p = self.ops_call(if m { 1 } else { 0 }, place, ty, &[], alloc::vec![target], None, m, span);
             return (p, target);
         }
         match self.s.tcx.kind(ty).clone() {
@@ -1134,10 +1139,12 @@ impl<'a> B<'a> {
         self.s.select(ty, tr, pre, &env, 0).is_some()
     }
 
-    /// `*Trait::method(&place, extra..)` of std::ops trait `which`'s first
-    /// method (`&mut place` if `m`), at `[ty, pre.., assoc..]`.
+    /// `*Trait::method(&place, idx)` of std::ops trait `which`'s first
+    /// method (`&mut place` if `m`), at `[ty, pre.., assoc..]`. The index
+    /// is evaluated after the autoref, as rustc's (not two-phase: in
+    /// `v[v.len() - 1] = x` the `len` borrows `v` while `&mut v` lives).
     #[allow(clippy::too_many_arguments)]
-    fn ops_call(&mut self, which: usize, place: Place, ty: TyId, pre: &[TyId], assoc: Vec<TyId>, extra: Vec<Operand>, m: bool, span: Sp) -> Place {
+    fn ops_call(&mut self, which: usize, place: Place, ty: TyId, pre: &[TyId], assoc: Vec<TyId>, idx: Option<ExprId>, m: bool, span: Sp) -> Place {
         let Some(tr) = self.s.ops_traits[which] else { return place };
         let decl = self.s.traits[tr as usize].items[0].decl;
         let out = assoc[0];
@@ -1151,7 +1158,7 @@ impl<'a> B<'a> {
         let ot = self.ty(TyKind::Ref(mu, out));
         let l = self.temp(ot, span);
         let mut ops = alloc::vec![Operand::Move(Place::local(r))];
-        ops.extend(extra);
+        ops.extend(idx.map(|i| self.operand(i)));
         self.call_into(c, ops, Place::local(l), false, span);
         proj(&Place::local(l), Proj::Deref)
     }
@@ -1620,7 +1627,12 @@ impl<'a> B<'a> {
                         return;
                     }
                 }
+                // the value is read before the place is evaluated (a read
+                // through a deref, `*Index::index(&v, j)`, in a temporary,
+                // as call arguments: `v[i] = v[j]` reads `v` before
+                // IndexMut's `&mut v`)
                 let v = self.operand(rhs);
+                let v = self.pin_deref(v, rhs);
                 let pl = self.place(lhs);
                 // the old value is dropped first (elaboration removes the
                 // Drop of a place not initialized yet)
@@ -1629,7 +1641,9 @@ impl<'a> B<'a> {
                 self.assign(dest, Rvalue::Use(self.c_unit()), span);
             }
             ExprKind::AssignOp(op, lhs, rhs) => {
+                // as Assign's: `v[i] += v[j]`
                 let v = self.operand(rhs);
+                let v = self.pin_deref(v, rhs);
                 let pl = self.place(lhs);
                 let lt = self.place_ty(&pl);
                 let rv = self.binop(op, Operand::Copy(pl.clone()), v, lt, span);

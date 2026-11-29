@@ -10,19 +10,6 @@ for those not imported.
 
 ## Missed errors (sema's IR)
 
-### IndexMut's autoref after the index (E)
-
-(The Box, Vec and String deref misses are gone: std's Deref/Index impls are
-real calls since H's std-deref, and a Box's contents are `(*_b)` since M5
-step 5b, f4f6efd.)
-
-`rustc_borrowck_suggest_local_var_for_vector` and
-`rustc_borrowck_suggest_storing_local_var_for_vector` (E0502):
-`vec[vec.len() - 1] = 123`. Sema evaluates the index, `vec.len() - 1`, and
-then takes `&mut vec` for `IndexMut::index_mut`. rustc takes the `&mut`
-first (no two-phase for an index autoref), so its `vec.len()` borrows
-`vec` while that `&mut` lives.
-
 ### Patterns and type annotations (E)
 
 `rustc_pattern_move_ref_patterns_move_ref_patterns_default_binding_modes`

@@ -89,6 +89,12 @@ impl<'a> B<'a> {
     /// both), a tuple's fields and a reference's target as the tuple or
     /// reference is, an ADT by its `PartialEq::ne` (a user impl's may
     /// disagree with its `eq`; a derived or std one's is `!eq`).
+    ///
+    /// Known divergence: a tuple's own `!=` (and a `&T`'s, a generic `T`'s
+    /// at a tuple or reference) is `!rs.eq.N`, so a user `ne` inside it is
+    /// not called; rustc's is the fields' `ne`. It needs a second
+    /// synthesized fn (`rs.ne.N`), +452 B of board text: kept on the local
+    /// branch rsc/sema-tuple-ne (b9640b8), left out (2026-11-29).
     fn eq_inline(&mut self, x: Place, y: Place, ty: TyId, no: Bb, top: bool, ne: bool, span: Sp) {
         let p = self.s.p;
         match self.s.tcx.kind(ty).clone() {
