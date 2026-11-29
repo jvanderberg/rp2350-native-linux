@@ -3937,7 +3937,12 @@ impl<'a> Ck<'a> {
                 if b.ty != st || b.tr == super::traits::COPY {
                     continue;
                 }
-                if out.iter().any(|c| c.0 == b.tr) {
+                if let Some(k) = out.iter().position(|c| c.0 == b.tr) {
+                    // a method's `where Self: It<Item = (A, B)>` restating
+                    // its own trait: its arguments, not the trait's own (G32)
+                    if self.own_trait == Some(b.tr) && Some(st) == self.self_ty {
+                        out[k].2 = Some(b.args.clone());
+                    }
                     continue;
                 }
                 if let Some(i) = self.s.traits[b.tr as usize].items.iter().position(|x| x.name == name) {
