@@ -1349,9 +1349,12 @@ fn push_succs(body: &Body, bb: usize, idx: usize, stack: &mut Vec<(u32, u32)>) {
 /// (its captures' slots, its environment reference, its parameters',
 /// `'static`) are rustc's closure region requirements, propagated to the
 /// creator. rsc accepts them instead (docs/rsc-m6-closures-borrowck.md 3):
-/// a missed error, never a false reject.
+/// a missed error, never a false reject. A closure's body is known by its
+/// `_1`, the environment (`C`, `&C` or `&mut C`): no other fn can name a
+/// closure type, and a body sema builds twice (a match guard's closure)
+/// is caught too.
 pub fn check_universal(cx: &Cx, v: &Values, rep: &mut Report) {
-    if !cx.own_sig || cx.tcx.closures.iter().any(|d| d.body == cx.body.func) {
+    if !cx.own_sig || is_closure_body(cx) {
         return;
     }
     let u = cx.univ as usize;
@@ -1422,6 +1425,16 @@ pub fn check_universal(cx: &Cx, v: &Values, rep: &mut Report) {
             }
         }
     }
+}
+
+fn is_closure_body(cx: &Cx) -> bool {
+    let tcx = cx.tcx;
+    let Some(l) = cx.body.locals.get(1).filter(|_| cx.body.arg_count > 0) else { return false };
+    let t = match tcx.kind(l.ty) {
+        TyKind::Ref(_, t) => *t,
+        _ => l.ty,
+    };
+    matches!(tcx.kind(t), TyKind::Closure(..))
 }
 
 /// The first parameter (its local) whose type has universal region `r`.

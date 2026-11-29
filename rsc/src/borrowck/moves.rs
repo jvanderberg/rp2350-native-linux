@@ -835,8 +835,12 @@ impl Checker<'_, '_> {
                         Rvalue::Ref(k, q) | Rvalue::Subslice(k, q, _, _) => {
                             self.check_use(s, q, Use::Deep, sp);
                             // A unique capture (`&uniq *r`, r an immutable
-                            // binding of a `&mut`) needs no `mut` binding.
-                            if !matches!(k, crate::ir::BorrowKind::Shared | crate::ir::BorrowKind::Unique) {
+                            // binding of a `&mut`) needs no `mut` binding,
+                            // which is_mutable already allows through a
+                            // deref; through a `&`, or of a bare immutable
+                            // local (which rustc never captures uniquely),
+                            // it is E0596 as a `&mut`.
+                            if *k != crate::ir::BorrowKind::Shared {
                                 self.borrow_mut(q, sp);
                             }
                         }

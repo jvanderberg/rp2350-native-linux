@@ -938,6 +938,58 @@ fn binds(code: &[I], l: Lab) -> bool {
     code.iter().take_while(|x| matches!(x, I::Bind(_))).any(|x| matches!(x, I::Bind(m) if *m == l))
 }
 
+/// Drop the instructions whose only effect is a virtual register that
+/// nothing reads (a fat pointer's unused word, a value computed for a
+/// path that doesn't need it), to a fixpoint: their operands may die
+/// with them. Flag setters, stores, calls and the physical registers'
+/// definitions stay.
+fn dce(f: &mut Func, s: &mut Scratch) -> bool {
+    let mut any = false;
+    loop {
+        let uses = &mut s.nx;
+        reg_counts(&f.code, f.nv as usize, uses);
+        let mut more = false;
+        for ins in f.code.iter_mut() {
+            let pure = matches!(
+                ins,
+                I::Dp { s: false, .. }
+                    | I::Mvn { .. }
+                    | I::Shift { s: false, .. }
+                    | I::ShiftReg { s: false, .. }
+                    | I::Imm { .. }
+                    | I::Addr { .. }
+                    | I::Lea { .. }
+                    | I::Mul { .. }
+                    | I::Mla { .. }
+                    | I::Mls { .. }
+                    | I::Mull { .. }
+                    | I::Ext { .. }
+                    | I::Ld { .. }
+                    | I::LdX { .. }
+                    | I::Copy { .. }
+                    | I::SetCond { .. }
+            );
+            if !pure || matches!(*ins, I::Copy { rd, rs } if rd == rs) {
+                continue;
+            }
+            let mut dead = true;
+            ins.regs(&mut |v, def| {
+                if def && (v.0 < NPHYS || uses[v.0 as usize] & 0xffff != 0) {
+                    dead = false;
+                }
+            });
+            if dead {
+                *ins = GONE;
+                more = true;
+            }
+        }
+        if !more {
+            return any;
+        }
+        any = true;
+    }
+}
+
 /// Per register: its definitions (<< 16) plus its uses.
 fn reg_counts(code: &[I], n: usize, out: &mut Vec<u32>) {
     out.clear();
@@ -1032,6 +1084,7 @@ pub fn allocate(f: &mut Func, reserve_r12: bool, s: &mut Scratch) -> R<Vec<Optio
     }
     let pool = &pool[..np];
     let g = tidy(f, s);
+    let g = dce(f, s) | g;
     let g = fuse_index(f, s) | g;
     coalesce(f, s, g);
     f.code.shrink_to_fit();
