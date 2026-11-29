@@ -645,7 +645,7 @@ impl<P: Pread> Rmeta<P> {
                 line_starts.push(at);
             }
             m.files.push(FileId(tcx.files.len() as u32));
-            tcx.files.push(SourceFile { name, line_starts });
+            tcx.files.push(SourceFile { name, line_starts, cont: Vec::new() });
         }
         // ids first: the types name ADTs and fns, and they name types
         let (a0, f0, d0) = (tcx.adts.len() as u32, tcx.fns.len() as u32, tcx.data.len() as u32);
