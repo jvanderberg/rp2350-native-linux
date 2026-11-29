@@ -4895,6 +4895,9 @@ class IoGen:
              "--flag=3", "-q", "99999999999", "ß", "1e3", "", " pad ", "b\\s", 'q"t']
     ARGS = ["abc", "12", "-7", "x", "0", "--flag=3", "-q", "007", "+5", "4294967296", "café", "a,b", "-", "--"]
 
+    # str's lines() and split_whitespace() (std's plan 3.7, not in 0ea0dd7): off until it merges
+    STR_ITER = False
+
     def __init__(self, r):
         self.r = r
         self.n = 0
@@ -4982,8 +4985,11 @@ class IoGen:
         if c in (1, 2):
             o.append("    for (i, line) in io::stdin().lines().enumerate() {")
             o.append("        let line = line?;")
-            if self.chance(0.5):
-                o.append('        println!("ln {} {:?} {}", i, line, line.len());')
+            if self.chance(0.5) or not self.STR_ITER:
+                if self.chance(0.5):
+                    o.append('        println!("ln {} {:?} {}", i, line, line.len());')
+                else:
+                    o.append('        match line.trim().parse::<i64>() { Ok(v) => println!("ln {} int {}", i, v), Err(e) => println!("ln {} {:?} {}", i, line, e) }')
             else:
                 o.append("        for w in line.split_whitespace() {")
                 o.append('            match w.parse::<i64>() { Ok(v) => println!("w {} int {}", i, v), Err(e) => println!("w {} {:?} {}", i, w, e) }')
@@ -4992,10 +4998,13 @@ class IoGen:
         if c == 3:
             o.append("    let mut all = String::new();")
             o.append("    let n = io::stdin().read_to_string(&mut all)?;")
-            o.append('    println!("all {} {:?} {}", n, all, all.lines().count());')
-            o.append("    for l in all.lines() {")
-            o.append('        println!("al {:?}", l);')
-            o.append("    }")
+            if self.STR_ITER:
+                o.append('    println!("all {} {:?} {}", n, all, all.lines().count());')
+                o.append("    for l in all.lines() {")
+                o.append('        println!("al {:?}", l);')
+                o.append("    }")
+            else:
+                o.append('    println!("all {} {:?} {:?}", n, all, all.trim_end());')
         o.append("    Ok(())")
         o.append("}")
         return o

@@ -271,7 +271,8 @@ run() passes (each run in a fresh, empty cwd). The ordinary program is
 `main_body()`; `fn main() -> io::Result<()>` calls it, then in a random
 order: `env::args()` (collect, `skip(1)`, `nth`, `count`, parse),
 stdin (`read_line` up to EOF, `lines()` with `?`, `split_whitespace` and
-`parse::<i64>` with ParseIntError's Display, `read_to_string`), fs in the
+`parse::<i64>` with ParseIntError's Display, `read_to_string`; str's
+`lines()` and `split_whitespace()` off until std's 3.7 merges: `IoGen.STR_ITER`), fs in the
 cwd (`fs::write`, `read_to_string`, `File::open` with `BufReader::lines`,
 `BufWriter` with `write!`/`writeln!` dropped then read back,
 `write_all`, `remove_file` then a read's io::Error Display, Debug and
