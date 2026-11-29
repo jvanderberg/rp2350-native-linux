@@ -1,0 +1,11 @@
+class: wrong-outcome
+signature: class=101 vs class=101
+seed: 8200161 --size 1.0 --drop 1 --clone --eq --ord --heap --conv --m7 --num --enums (gen.py of 9fe2e70)
+detail: want class=101 panic=61:1148, got class=101 panic=297:1
+Hand-written repro.rs (the min.rs is the reducer's, seed 8200161). 20 of 22 wrong-outcomes in
+the four --num --enums runs of 9fe2e70. gen.py makes no panicking div_euclid/rem_euclid
+unless --known-triggers. Known bug euclid-track-caller (no KNOWN: its signature is generic).
+--- oracle (class=101 panic=61:1148)
+
+--- rsc (class=101 panic=297:1)
+

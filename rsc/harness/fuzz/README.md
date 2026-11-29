@@ -255,8 +255,8 @@ wrapping, saturating, checked (`unwrap_or`, a match, `is_some`; under
 the hazard rate `unwrap`, a None panics at the user's line) and
 overflowing (`.0`, `.1`) add, sub and mul (checked div and rem too),
 `pow` on a masked base and exponent, `abs_diff`, `div_euclid` and
-`rem_euclid` (under the hazard rate by a parameter: zero, and MIN by
--1), `count_ones`, `leading_zeros`, `trailing_zeros`, `abs` (of `x >>
+`rem_euclid` (by a parameter, zero and MIN by -1, only with
+`--known-triggers`: `euclid-track-caller`), `count_ones`, `leading_zeros`, `trailing_zeros`, `abs` (of `x >>
 1`), `signum`, `is_positive`, `is_negative`, `is_power_of_two`; f32 and
 f64 `abs`, `floor`, `ceil`, `round`, `trunc`, `signum`, `min`, `max`,
 `powi`, `is_nan`, and NAN and the infinities; char `to_ascii_uppercase`
@@ -264,7 +264,8 @@ and `lowercase`, `char::from_digit`, `is_digit`, `to_digit`, the Unicode
 classes (`is_alphabetic`, `is_numeric`, `is_alphanumeric`,
 `is_whitespace`, `is_uppercase`, `is_lowercase`) and the `is_ascii_*`
 family over a set of edge characters (titlecase, Roman numerals,
-non-ASCII digits and spaces, U+10FFFF). Not generated: what panics inside
+non-ASCII digits and spaces, U+10FFFF; a wide char only as an escape:
+`wide-char-column`, rustc counts it as two columns in a panic's location). Not generated: what panics inside
 core (`pow` and `abs` overflow, a radix over 36), whose location is
 core's in rustc and std-lite's in rsc.
 

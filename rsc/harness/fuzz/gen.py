@@ -3226,7 +3226,8 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             return "(%s.abs_diff(%s) as %s)" % (a, b, t), o
         if c == "euclid":
             op = self.pick(["div_euclid", "rem_euclid"])
-            if self.chance(self.hazard * 10):
+            # known bug euclid-track-caller: std-lite's div_euclid/rem_euclid panic at their own location
+            if self.chance(self.hazard * 10) and self.known_triggers:
                 x = self.opaque_operand(t, env, ctx)
                 if x:  # zero, or MIN by -1: the panic is at the call (track_caller)
                     return "%s.%s(%s)" % ("%s::MIN" % t if sg and self.chance(0.3) else a, op, x), True
@@ -3257,7 +3258,12 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
 
     def num_char_leaf(self, env, ctx, d):
         if self.chance(0.5):
-            return self.pick(self.NUM_CHARS), False
+            ch = self.pick(self.NUM_CHARS)
+            if ch == "'中'" and not self.known_triggers:
+                # known bug wide-char-column: rustc counts a wide char as two columns in a panic's
+                # location, rsc one; written as an escape the line has none
+                ch = "'\\u{4e2d}'"
+            return ch, False
         return self.num_recv("char", env, ctx, d)
 
     def num_char_expr(self, env, ctx, d):
