@@ -773,3 +773,21 @@ fn std_files_listed() {
     let listed: Vec<String> = stdsrc::STD_FILES.iter().map(|f| String::from(f.0)).collect();
     assert_eq!(listed, on_disk, "src/sema/stdsrc.rs's STD_FILES and rsc/std/*.rs differ");
 }
+
+#[test]
+fn vec_macro_and_lazy_std() {
+    // `vec!` is with_capacity plus pushes; the std-lite bodies it uses
+    // (and only those) are built
+    let t = ir("fn main() {
+    let v = vec![1u8, 2, 3];
+    let w: Vec<u32> = vec![7; 4];
+    let e: Vec<i32> = vec![];
+    println!(\"{} {} {}\", v.len(), w.len(), e.len());
+}");
+    for f in ["fn rs.std.vec.Vec.with_capacity.inst", "fn rs.std.vec.Vec.push.inst", "fn rs.std.vec.Vec.len.inst"] {
+        assert!(t.contains(f), "no {f} in:\n{t}");
+    }
+    assert!(!t.contains("fn rs.std.vec.Vec.pop"), "an unused std fn was built:\n{t}");
+    assert_eq!(codes("fn main() { let s = vec![String::new(); 3]; }"), ["-"]);
+    assert_eq!(codes("fn main() { let v: Vec<u8> = vec![1u16]; }"), ["E0308"]);
+}

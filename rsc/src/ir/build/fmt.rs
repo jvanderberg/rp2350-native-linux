@@ -157,14 +157,16 @@ pub fn finish_synthesized_fns(s: &mut Sema, sink: &mut dyn crate::sema::BodySink
     let ast = Ast::new();
     let t = Tables::default();
     // the instances these need may need more synthesized fns, and so on
+    // (and std-lite bodies they need, checked here)
     loop {
         build_synthesized(s, sink, &ast, &t);
-        if s.errors > 0 || s.inst_queue.is_empty() {
+        if s.errors > 0 || (s.inst_queue.is_empty() && s.queue_done == s.queue.len()) {
             break;
         }
-        let (n, built) = (s.synth.len(), s.instances_built);
+        let (n, built, q) = (s.synth.len(), s.instances_built, s.queue_done);
+        s.check_queued(sink);
         s.flush_all(sink);
-        if s.synth.len() == n && s.instances_built == built {
+        if s.synth.len() == n && s.instances_built == built && s.queue_done == q {
             break;
         }
     }
@@ -697,6 +699,9 @@ impl<'a> B<'a> {
         let mc = self.ast[m];
         let span = mc.sp;
         let p = self.s.p;
+        if let MacArgs::Exprs(_) | MacArgs::Repeat(..) = mc.args {
+            return self.vec_macro(dest, e, mc.args, span);
+        }
         let segs = self.ast.list(self.ast[mc.path].segs);
         let name = segs.last().map(|s| s.name);
         let name: Vec<u8> = name.map(|n| self.s.sy.get(n).to_vec()).unwrap_or_default();

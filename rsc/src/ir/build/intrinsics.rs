@@ -115,3 +115,78 @@ impl B<'_> {
         }
     }
 }
+
+impl B<'_> {
+    /// `vec![a, b]` (`vec![x; n]`, x Copy): `Vec::with_capacity(n)`, then
+    /// a push of each element, as rustc's exact capacity.
+    pub(super) fn vec_macro(&mut self, dest: Place, e: ExprId, args: crate::syntax::ast::MacArgs, span: Sp) {
+        use crate::syntax::ast::MacArgs;
+        let p = self.s.p;
+        let vt = self.ety(e);
+        let TyKind::Adt(va, targs) = self.s.tcx.kind(vt).clone() else { return };
+        let method = |b: &Self, n: &[u8]| {
+            b.s.methods.iter().find(|m| m.adt == va && b.s.sy.get(m.name) == n).and_then(|m| match m.def {
+                crate::sema::Def::Fn(f) => Some(f),
+                _ => None,
+            })
+        };
+        let (Some(wc), Some(push)) = (method(self, b"with_capacity"), method(self, b"push")) else {
+            self.s.unsupported(self.file, span, "`vec!` (std-lite's Vec has no with_capacity/push)");
+            return;
+        };
+        let el = targs[0];
+        let (elems, rep): (Vec<ExprId>, Option<(ExprId, ExprId)>) = match args {
+            MacArgs::Exprs(l) => (self.ast.list(l).to_vec(), None),
+            MacArgs::Repeat(x, n) => (Vec::new(), Some((x, n))),
+            _ => return,
+        };
+        // the repeated value and the count, first (as rustc's from_elem)
+        let rep = rep.map(|(x, n)| {
+            let cp = self.s.tcx.func(self.body.func).copy_params;
+            if !self.s.tcx.is_copy_in(el, cp) {
+                self.s.unsupported(self.file, self.sp(x), "`vec![x; n]` of a type that isn't Copy (Clone is step 5)");
+            }
+            let xo = self.operand(x);
+            let xl = self.to_temp(xo, el, span);
+            let no = self.operand(n);
+            (xl, self.to_temp(no, p.usize_, span))
+        });
+        let cap = match rep {
+            Some((_, nl)) => Operand::Copy(Place::local(nl)),
+            None => self.c_usize(elems.len() as u64),
+        };
+        let v = self.temp(vt, span);
+        let c = self.s.callee(wc, targs.clone());
+        self.call_into(c, alloc::vec![cap], Place::local(v), false, span);
+        let rt = self.ty(TyKind::Ref(Mutbl::Mut, vt));
+        let push_one = |b: &mut Self, val: Operand| {
+            let r = b.rv_temp(Rvalue::Ref(BorrowKind::TwoPhaseMut, Place::local(v)), rt, span);
+            let u = b.temp(p.unit, span);
+            let c = b.s.callee(push, targs.clone());
+            b.call_into(c, alloc::vec![Operand::Move(Place::local(r)), val], Place::local(u), false, span);
+        };
+        for x in elems {
+            let o = self.operand(x);
+            push_one(self, o);
+        }
+        if let Some((xl, nl)) = rep {
+            // for _ in 0..n { v.push(x) }
+            let i = self.temp(p.usize_, span);
+            self.assign(Place::local(i), Rvalue::Use(self.c_usize(0)), span);
+            let head = self.new_block();
+            let body = self.new_block();
+            let exit = self.new_block();
+            self.goto(head, span);
+            self.cur = head;
+            let lt = self.rv_temp(Rvalue::BinOp(BinOp::Lt, Operand::Copy(Place::local(i)), Operand::Copy(Place::local(nl))), p.bool_, span);
+            self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(lt)), targets: alloc::vec![(0, exit)], otherwise: body }, span);
+            self.cur = body;
+            push_one(self, Operand::Copy(Place::local(xl)));
+            let one = self.c_usize(1);
+            self.assign(Place::local(i), Rvalue::BinOp(BinOp::Add, Operand::Copy(Place::local(i)), one), span);
+            self.goto(head, span);
+            self.cur = exit;
+        }
+        self.assign(dest, Rvalue::Use(Operand::Move(Place::local(v))), span);
+    }
+}
