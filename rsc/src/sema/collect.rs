@@ -490,12 +490,15 @@ impl Sema {
 
     /// Statics and consts from `c0` on, evaluated (and their errors
     /// reported) used or not, as rustc does; a static's data is made on
-    /// first use. Associated consts (with a Self type) wait for a use.
+    /// first use. Associated consts (with a Self type) wait for a use, and
+    /// so does one rsc can't evaluate (its "not supported" waits for it).
     fn eval_new_consts(&mut self, c0: usize) {
         for c in c0..self.consts.len() {
             let ci = &self.consts[c];
-            if ci.body.is_some() && (ci.is_static || ci.self_ty.is_none()) {
+            if ci.body.is_some() && (ci.is_static || ci.self_ty.is_none()) && matches!(ci.val, CState::Todo) {
+                self.const_defer = 1;
                 self.const_value(ConstId(c as u32));
+                self.const_defer = 0;
             }
         }
     }

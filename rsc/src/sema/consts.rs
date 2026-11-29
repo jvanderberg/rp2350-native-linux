@@ -109,6 +109,11 @@ impl Sema {
         let e = crate::syntax::parse_body(&src, body, file, self.opts.edition, &mut ast, &mut self.sy, &mut self.diags);
         self.srcs[file.0 as usize] = src;
         let v = self.eval_in(&ast, e, scope, self_ty, file, ty);
+        if self.const_defer == 2 {
+            // unsupported, unused so far: evaluated again (and reported) on a use
+            self.consts[c.0 as usize].val = CState::Todo;
+            return None;
+        }
         if !matches!(self.consts[c.0 as usize].val, CState::Failed) {
             self.consts[c.0 as usize].val = match &v {
                 Some(v) => CState::Done(v.clone()),
