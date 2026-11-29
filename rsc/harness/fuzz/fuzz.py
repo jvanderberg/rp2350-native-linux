@@ -90,7 +90,8 @@ class Container:
     def __init__(self):
         self.name = "rsc-fuzz-%d-%d" % (os.getpid(), int(time.time()))
         vol = os.environ.get("WORK_VOLUME", "rp2350-native-work")
-        subprocess.run(["docker", "run", "-d", "--rm", "--name", self.name, "-v", "%s:/native" % REPO,
+        # as root: another job changing /work's owner mid-run made in-container.sh's mktemp fail
+        subprocess.run(["docker", "run", "-d", "--rm", "--user", "0", "--name", self.name, "-v", "%s:/native" % REPO,
                         "-v", "%s:/work" % vol, "rp2350-native-tcc", "sleep", "infinity"],
                        check=True, stdout=subprocess.DEVNULL)
 

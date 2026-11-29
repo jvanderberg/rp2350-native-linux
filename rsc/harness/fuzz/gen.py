@@ -207,6 +207,11 @@ class Gen:
     def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None):
         self.r = random.Random(seed)
         self.drop = random.Random(seed ^ 0x5eed).random() < 0.5 if drop is None else drop
+        # nesting: expression depth, loop nesting (a separate stream keeps the other choices per seed)
+        dr = random.Random(seed ^ 0xdee9)
+        self.edepth = dr.choice([3, 3, 3, 4, 5, 7])
+        self.sdepth = dr.choice([3, 3, 4, 5])
+        self.wide = dr.random() < 0.3
         self.did = 0
         self.seed = seed
         self.size = size
@@ -786,7 +791,7 @@ class Gen:
             return self.lit_expr(t, env, ctx, suffix), False
         if is_nc(t):
             return self.nc_expr(t, env, ctx, d), True
-        if d >= 3 or self.chance(0.25 + 0.15 * d):
+        if d >= self.edepth or self.chance(0.25 + 0.15 * d * 3 / self.edepth):
             return self.leaf(t, env, ctx, suffix)
         if is_int(t):
             return self.int_expr(t, env, ctx, d, suffix)
@@ -820,6 +825,10 @@ class Gen:
     def int_expr(self, t, env, ctx, d, suffix):
         n = bits(t)
         sg = signed(t)
+        if self.wide and d <= 1 and self.chance(0.15):
+            # many operands live at once: register pressure
+            ops = [self.expr(t, env, ctx, d + 2, suffix) for _ in range(self.r.randint(6, 12))]
+            return "(" + " ^ ".join(o for o, _ in ops) + ")", any(o for _, o in ops)
         c = self.wpick([(4, "bin_safe"), (3, "bit"), (2, "shift"), (2, "cast"), (2, "divrem"), (1, "neg"),
                         (1, "if"), (1, "match"), (2, "call"), (1, "helper"), (1, "block"), (1, "len"), (2, "hazard")])
         if c == "hazard":
@@ -959,6 +968,9 @@ class Gen:
         return out
 
     def float_expr(self, t, env, ctx, d, suffix):
+        if self.wide and d <= 1 and self.chance(0.15):
+            ops = [self.expr(t, env, ctx, d + 2, suffix) for _ in range(self.r.randint(6, 12))]
+            return "(" + " + ".join(o for o, _ in ops) + ")", any(o for _, o in ops)
         c = self.wpick([(5, "bin"), (2, "cast"), (1, "neg"), (1, "if"), (2, "call"), (1, "match")])
         if c == "call":
             r = self.call_expr(t, env, ctx, d)
@@ -989,7 +1001,7 @@ class Gen:
         return self.wpick([(10, "s"), (1, "c")])
 
     def bool_expr(self, env, ctx, d):
-        if d >= 3:
+        if d >= self.edepth:
             return self.leaf("bool", env, ctx, True)
         c = self.wpick([(5, "cmp"), (2, "logic"), (1, "not"), (1, "eq_compound"), (1, "call"), (1, "leaf"), (1, "matches")])
         if c == "call":
@@ -1442,7 +1454,7 @@ class Gen:
         ctx.budget[2] += 1
         ctx.budget[0] += ctx.mult
         pad = "    " * ind
-        deep = ctx.depth >= 3
+        deep = ctx.depth >= self.sdepth
         c = self.wpick([(6, "let"), (4, "assign"), (3, "print"), (2, "if"), (0 if deep else 2, "for"),
                         (0 if deep else 1, "while"), (0 if deep else 1, "loop"), (2, "match"),
                         (1, "iflet"), (1, "letelse"), (2, "callstmt"), (1, "brk"), (1, "ret"), (1, "q"),
