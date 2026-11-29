@@ -11,6 +11,7 @@ use super::option::Option::{self, None, Some};
 use super::clone::Clone;
 use super::cmp::{Eq, PartialEq};
 use super::ops::{Deref, DerefMut, Index, IndexMut};
+use super::default::Default;
 
 pub struct Vec<T> {
     ptr: *mut T,
@@ -284,6 +285,12 @@ impl<T> Drop for Vec<T> {
     fn drop(&mut self) {
         self.truncate(0);
         unsafe { rs_dealloc(self.ptr as *mut u8, self.cap * size_of::<T>(), align_of::<T>()) }
+    }
+}
+
+impl<T> Default for Vec<T> {
+    fn default() -> Vec<T> {
+        Vec::new()
     }
 }
 
