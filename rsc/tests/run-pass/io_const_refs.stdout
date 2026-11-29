@@ -1,0 +1,8 @@
+3 yy [1, 2, 3]
+0 7 -3 four
+13
+add 1 ["a", "b"]
+neg 2 ["a"]
+nop 0 []
+jmp ["t"]
+Some("x") None

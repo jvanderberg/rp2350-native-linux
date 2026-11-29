@@ -1495,6 +1495,23 @@ impl<'a> B<'a> {
             (CVal::Char(c), _) => self.c_int(ty, *c as u64),
             (CVal::Float(f), TyKind::Float(ft)) => float_const(ty, ft, *f),
             (CVal::Str(d), _) => Operand::Const(Const { ty, kind: ConstKind::Str(*d) }),
+            // G58: a constant's reference, to its static data (a slice's:
+            // the array's address, unsized)
+            (CVal::Ref(d, n), TyKind::Ref(m, x)) => {
+                let at = match (n, self.s.tcx.kind(x)) {
+                    (Some(n), &TyKind::Slice(e)) => {
+                        let a = self.ty(TyKind::Array(e, *n));
+                        self.ty(TyKind::Ref(m, a))
+                    }
+                    _ => ty,
+                };
+                let c = Operand::Const(Const { ty: at, kind: ConstKind::DataAddr(*d) });
+                if at == ty {
+                    return c;
+                }
+                let l = self.rv_temp(Rvalue::Cast(CastKind::Unsize, c, ty), ty, span);
+                Operand::Move(Place::local(l))
+            }
             (CVal::Agg(xs), TyKind::Tuple(_)) if xs.is_empty() => self.c_unit(),
             _ => {
                 let l = self.temp(ty, span);

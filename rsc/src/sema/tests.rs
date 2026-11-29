@@ -2414,6 +2414,15 @@ fn unmet_bound_over_annotations() {
     assert_eq!(codes("fn main() { let v = Vec::new(); let _ = v.len(); }"), ["E0282"]);
 }
 
+/// G58: `&x` in a const or static is x's own static data (a slice's,
+/// with its length); the element type still has to match.
+#[test]
+fn const_refs() {
+    let ok = "const A: &[u8] = &[1, 2];\nconst B: &[&str] = &[\"x\"];\nconst C: &u32 = &3;\nstatic E: &[i8] = &[];\nfn main() { let _ = (A.len(), B[0], *C, E.len()); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    assert!(!codes("const A: &[u8] = &[1, 'c'];\nfn main() { let _ = A; }").is_empty());
+}
+
 /// `as` between an integer and a thin raw pointer, both ways; a fat one
 /// (`*const [u8]`) is E0606, as in rustc.
 #[test]
