@@ -325,6 +325,9 @@ impl Extend<char> for String {
         self.reserve(lower);
         it.for_each(|c: char| self.push(c));
     }
+    fn extend_reserve(&mut self, additional: usize) {
+        self.reserve(additional);
+    }
 }
 
 impl<'a> Extend<&'a char> for String {
@@ -333,6 +336,9 @@ impl<'a> Extend<&'a char> for String {
         let (lower, _) = it.size_hint();
         self.reserve(lower);
         it.for_each(|c: &'a char| self.push(*c));
+    }
+    fn extend_reserve(&mut self, additional: usize) {
+        self.reserve(additional);
     }
 }
 

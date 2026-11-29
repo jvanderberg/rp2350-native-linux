@@ -11,6 +11,7 @@
 
 use super::cmp::{Ord, Ordering, PartialOrd};
 use super::clone::Clone;
+use super::default::Default;
 use super::fmt;
 use super::mem::{drop, size_of};
 use super::ops::{Add, Mul};
@@ -240,6 +241,19 @@ pub trait Iterator {
         FlatMap { iter: Some(Map { iter: self, f }), front: None, back: None }
     }
 
+    fn inspect<F: FnMut(&Self::Item)>(self, f: F) -> Inspect<Self, F>
+    where
+        Self: Sized,
+    {
+        Inspect { iter: self, f }
+    }
+
+    // unzip is left out: rsc doesn't use a method's
+    // `where Self: Iterator<Item = (A, B)>` for Self::Item (E0308), nor
+    // a call through a free fn with that bound (E0282). Reported to the
+    // coordinator with a repro.
+
+
     fn fold<B, F: FnMut(B, Self::Item) -> B>(self, init: B, f: F) -> B
     where
         Self: Sized,
@@ -409,6 +423,16 @@ pub trait FromIterator<A>: Sized {
 
 pub trait Extend<A> {
     fn extend<T: IntoIterator<Item = A>>(&mut self, iter: T);
+
+    /// core's (unstable) hooks, which `unzip` uses: one item, and room
+    /// for `additional` more first.
+    fn extend_one(&mut self, item: A) {
+        self.extend(Some(item));
+    }
+
+    fn extend_reserve(&mut self, additional: usize) {
+        let _ = additional;
+    }
 }
 
 // (literals, not consts: std.rmeta has no consts yet, G14)
@@ -1151,6 +1175,47 @@ impl<A, B, I: DoubleEndedIterator<Item = A>, F: FnMut(A) -> B> DoubleEndedIterat
 }
 
 impl<A, B, I: ExactSizeIterator<Item = A>, F: FnMut(A) -> B> ExactSizeIterator for Map<I, F> {}
+
+/// `f` on a reference to each item as it passes (not TrustedLen, as
+/// core's).
+pub struct Inspect<I, F> {
+    iter: I,
+    f: F,
+}
+
+impl<A, I: Iterator<Item = A>, F: FnMut(&A)> Iterator for Inspect<I, F> {
+    type Item = A;
+    fn next(&mut self) -> Option<A> {
+        let x = self.iter.next();
+        if let Some(a) = &x {
+            (self.f)(a);
+        }
+        x
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
+    fn fold<Acc, G: FnMut(Acc, A) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut f = self.f;
+        let mut g = g;
+        self.iter.fold(init, |acc: Acc, x: A| {
+            f(&x);
+            g(acc, x)
+        })
+    }
+}
+
+impl<A, I: DoubleEndedIterator<Item = A>, F: FnMut(&A)> DoubleEndedIterator for Inspect<I, F> {
+    fn next_back(&mut self) -> Option<A> {
+        let x = self.iter.next_back();
+        if let Some(a) = &x {
+            (self.f)(a);
+        }
+        x
+    }
+}
+
+impl<A, I: ExactSizeIterator<Item = A>, F: FnMut(&A)> ExactSizeIterator for Inspect<I, F> {}
 
 /// The items the predicate is true of.
 pub struct Filter<I, P> {

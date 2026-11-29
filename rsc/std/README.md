@@ -14,12 +14,12 @@ implicit prelude. rsc embeds `std/*.rs` and never reads `host/`. Owner: workstre
 | `cell.rs` | `UnsafeCell` (`new`, `get`, `get_mut`, `into_inner`), `Cell` (`new`, `get`, `set`, `replace`, `take`, `swap`, `into_inner`, `get_mut`, `as_ptr`), `RefCell` (`new`, `borrow`, `borrow_mut`, `try_borrow`, `try_borrow_mut`, `replace`, `take`, `swap`, `into_inner`, `get_mut`, `as_ptr`), `Ref` (`Ref::clone`), `RefMut`, `BorrowError`, `BorrowMutError`; Debug, Clone, PartialEq, Eq, Default as rustc's; rustc's panic messages |
 | `collections.rs` | `HashMap<K, V>` (open addressing, linear probing, backward-shift removal, hashbrown's table sizes; FNV-1a): `new`, `with_capacity`, `insert`, `get`, `get_mut`, `get_key_value`, `contains_key`, `remove`, `remove_entry`, `len`, `is_empty`, `clear`, `reserve`, `entry` (`or_insert`, `or_insert_with`, `or_default`, `and_modify`, `key`; Occupied `get`, `get_mut`, `into_mut`, `insert`, `remove`, `remove_entry`; Vacant `insert`, `into_key`), `iter`, `iter_mut`, `keys`, `values`, `values_mut`, `into_iter`, `into_keys`, `into_values`; `Index<&Q>`, Debug `{k: v}`, Clone, PartialEq/Eq, Default, FromIterator, Extend. `HashSet<T>` (a `HashMap<T, ()>`): `insert`, `replace`, `contains`, `get`, `remove`, `take`, `is_subset`, `is_superset`, `is_disjoint`, `iter`, `into_iter` and the rest as HashMap's. `std::collections::hash_map::{Entry, Iter, ..}`, `hash_set::{Iter, IntoIter}` |
 | `hash.rs` | `Hash` (`hash`, `hash_slice`) and `Hasher` in core's shapes, with core's impls: the ints (a slice of them in one write), bool, char, str, String, `&T`, `&mut T`, tuples to 4, `[T]`, Vec, Box, Option, Result, Ordering, Range; `DefaultHasher` (FNV-1a 64, fixed basis) |
-| `iter.rs` | `Iterator` (next, size_hint, count, last, nth, step_by, chain, zip, enumerate, peekable, skip, take, by_ref, sum, product, collect, max, min, rev, copied, cloned; with closures: map, filter, filter_map, take_while, skip_while, flat_map, fold, for_each, any, all, find, position, max_by_key, min_by_key), `DoubleEndedIterator`, `ExactSizeIterator`, `IntoIterator` (the blanket impl for every Iterator), `FromIterator`, `Extend`, `Sum`, `Product` (every int and float, by value and by reference); the adapters; `Range<Idx>` (std::ops re-exports it) with Iterator over a sealed `Step` for every int type |
+| `iter.rs` | `Iterator` (next, size_hint, count, last, nth, step_by, chain, zip, enumerate, peekable, skip, take, by_ref, sum, product, collect, max, min, rev, copied, cloned; with closures: map, filter, filter_map, take_while, skip_while, flat_map, inspect, fold, for_each, any, all, find, position, max_by_key, min_by_key), `DoubleEndedIterator`, `ExactSizeIterator`, `IntoIterator` (the blanket impl for every Iterator), `FromIterator`, `Extend`, `Sum`, `Product` (every int and float, by value and by reference); the adapters; `Range<Idx>` (std::ops re-exports it) with Iterator over a sealed `Step` for every int type |
 | `vec.rs` | `Vec<T>` `{ptr, cap, len}`: `new`, `with_capacity`, `push`, `pop`, `len`, `is_empty`, `capacity`, `reserve`, `reserve_exact`, `clear`, `truncate`, `get`, `get_mut`, `first`, `last`, `insert`, `remove`, `swap_remove`, `split_off`, `retain`, `as_slice`, `as_mut_slice`, `as_ptr`, `as_mut_ptr`; `Deref`/`DerefMut` to `[T]`, `Index`/`IndexMut<usize>`; `extend_from_slice` for `T: Copy`; `Drop`; `IntoIter<T>` and IntoIterator for `Vec<T>`, `&Vec<T>`, `&mut Vec<T>`; FromIterator, Extend |
 | `string.rs` | `String` (a `Vec<u8>`): `new`, `with_capacity`, `from(&str)`, `push`, `push_str`, `pop`, `truncate`, `as_str`, `as_bytes`, `into_bytes`, `as_mut_vec`, `len`, `is_empty`, `capacity`, `reserve`, `clear`; `Deref` to `str`. `ToString` for every `Display` type (`format!("{}", self)`) |
-| `option.rs` | `Option<T>`: `is_some`, `is_none`, `unwrap`, `expect`, `unwrap_or`, `ok_or`, `as_ref`, `as_mut`, `take`, `replace`, `insert`, `get_or_insert`, `and`, `or`, `xor`, `map`, `and_then`, `unwrap_or_else`, `ok_or_else`; `copied` on `Option<&T>` |
+| `option.rs` | `Option<T>`: `is_some`, `is_none`, `unwrap`, `expect`, `unwrap_or`, `ok_or`, `as_ref`, `as_mut`, `take`, `replace`, `insert`, `get_or_insert`, `and`, `or`, `xor`, `map`, `and_then`, `unwrap_or_else`, `ok_or_else`, `map_or`, `map_or_else`, `filter`, `zip`, `is_some_and`, `get_or_insert_with`, `iter`, `iter_mut`; `copied` on `Option<&T>`; `IntoIterator` for `Option<T>`, `&Option<T>`, `&mut Option<T>` (`option::{Iter, IterMut, IntoIter}`, TrustedLen as core's) |
 | `rc.rs` | `Rc<T>` (`{strong, weak, value}`, as rustc's RcBox): `new`, Clone, Deref, Drop, `strong_count`, `weak_count`, `ptr_eq`, `as_ptr`, `get_mut`, `try_unwrap`, `into_inner`, `make_mut`, `downgrade`; Debug, Display, PartialEq/Eq, PartialOrd/Ord, Hash, Default through T. `Weak<T>`: `new`, `upgrade`, `strong_count`, `weak_count`, `ptr_eq`, Clone, Drop, Default, Debug `(Weak)` |
-| `result.rs` | `Result<T, E>`: `is_ok`, `is_err`, `ok`, `err`, `as_ref`, `as_mut`, `unwrap_or`, `and`, `or`, `map`, `map_err`; `unwrap`, `expect` (`E: Debug`); `unwrap_err`, `expect_err` (`T: Debug`) |
+| `result.rs` | `Result<T, E>`: `is_ok`, `is_err`, `ok`, `err`, `as_ref`, `as_mut`, `unwrap_or`, `and`, `or`, `map`, `map_err`; `unwrap`, `expect` (`E: Debug`); `unwrap_err`, `expect_err` (`T: Debug`); `map_or`, `and_then`, `or_else`, `unwrap_or_else`, `iter`, `iter_mut`; `IntoIterator` for `Result<T, E>`, `&Result`, `&mut Result` (result's Iter, IterMut and IntoIter are Option's, over the Ok value) |
 | `mem.rs` | `drop`, `replace`, `swap`; `size_of`, `align_of` and `forget` re-exported |
 | `slice.rs` | `SliceExt<T>` for `[T]`: `first`, `last`, `first_mut`, `last_mut`, `get`, `get_mut`, `swap`, `reverse`, `split_at`, `sort_by`, `sort_by_key`, `iter`, `iter_mut` (`std::slice::{Iter, IterMut}`, rustc's (ptr, end) pairs, and IntoIterator for `&[T]`, `&mut [T]`). `SliceCopyExt<T>` (`T: Copy`): `to_vec`, `fill`, `copy_from_slice` |
 | `num.rs` | `FromStr` for the ints and `ParseIntError`; 3.6's integer methods: `IntExt` (all ten types: `pow`, `abs_diff`, the `checked_`/`wrapping_`/`saturating_`/`overflowing_` add, sub and mul, `checked_div`, `checked_rem`, `div_euclid`, `rem_euclid`, `count_ones`, `leading_zeros`, `trailing_zeros`), `SignedExt` (`abs`, `signum`, `is_positive`, `is_negative`), `UnsignedExt` (`is_power_of_two`), one body each over a u64 "raw" form; `FloatExt` for f32 and f64 (`abs`, `min`, `max` as libm's fmin/fmax, `floor`, `ceil`, `round`, `trunc` on the bits, `signum`, `is_nan`, `powi` as compiler-rt's); overflow and divide panics with rustc's messages |
@@ -76,8 +76,10 @@ Zip's calls over side kinds, lengths and consumers). Known differences:
   generics, G3).
 - `write!`/`writeln!` into an io::Write needs contract 3.5.3's hook
   (FmtAdapter is ready for it); until then rsc reports it not supported.
-- A panic inside std-lite (a sum's overflow, `map[&k]` without the key,
-  `step_by(0)`) reports std-lite's location, where rustc's is in core.
+- A panic that rustc reports inside core (a sum's, `pow`'s or `abs`'s
+  overflow, `step_by(0)`, `from_digit`'s radix) reports std-lite's
+  location. The `#[track_caller]` ones (`unwrap`, `div_euclid`,
+  `split_at`, `map[&k]`, ..) report the caller's, as rustc's.
 - Not yet, for rsc gaps (docs/rsc-m6-plan.md's G-numbers, marked at each
   site): `Peekable<I, I::Item>` (G6); Chain's impl is
   over a third parameter (G5); no DoubleEndedIterator or
@@ -85,7 +87,10 @@ Zip's calls over side kinds, lengths and consumers). Known differences:
   const generics); flat_map's closure returns an Iterator, not any
   IntoIterator, and FlatMap's second parameter is the inner iterator's
   type (G2, G18, G6); no `FnMut(char) -> bool` str pattern (G25:
-  coherence rejects the blanket impl beside the direct ones).
+  coherence rejects the blanket impl beside the direct ones); no `unzip`
+  (reported, not yet numbered: a method's `where Self: Iterator<Item = (A, B)>` doesn't give
+  `Self::Item`). `Extend` has core's `extend_one` and `extend_reserve`
+  (Vec, String, HashMap and HashSet override them), for unzip.
 
 ## The subset it uses
 
