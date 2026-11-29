@@ -1,0 +1,7 @@
+class: rsc-reject
+signature: error[EN]: mismatched types: expected `T`, found `T`
+seed: 8000010 --size 1.0 --clone --eq --ord --heap --conv --m7 (gen.py of cd99145)
+detail: i32::from({ let r: u16 = h.run(1u8); r }): error[E0308]: mismatched types: expected `i32`, found `u16`
+Reduced (exred.py) and by hand (repro.rs). A regression at 20f1deb, from 83d4142 (bisected over
+the merges since d64af73). gen.py writes <T as From<S>>::from(..) for an argument calling
+.run( unless --known-triggers. Known bug from-run (gated only: its signature is too broad for KNOWN).

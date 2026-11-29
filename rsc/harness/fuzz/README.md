@@ -22,7 +22,9 @@ operations; default: chosen per seed from 0 to 0.08), `--max-reduce N`
 `--rsc-flags "-Z regalloc=off"` (or `RSC_FLAGS`), `--drop 0|1` (non-Copy
 types, moves and Drop in no or every program; default half), `--m5`
 (generics and traits), `--m6` (closures), `--m7` (iterators, sorts and
-HashMap; implies `--m6`). `FUZZ_TIMEOUT` is
+HashMap; implies `--m6`), `--num` (the primitive types' methods), `--enums`
+(enum, Option and Result values and returns three times as often, and 2-4
+more enums of up to two words: a tag and one word of payload). `FUZZ_TIMEOUT` is
 qemu's timeout per program (default 10 s); `RSC_HOST` is the rsc-host to
 test (default `rsc/target/release/rsc-host`), to check a finding against
 another branch's build.
@@ -37,17 +39,16 @@ type that reaches a hand PartialEq with its own `ne` through a tuple
 (`ne_split`). From M6 (`--m6`), with their found/ entries: a generic call's result called
 in place (`keep(|x: i64| x)(1)`: `keep-call`; not generated), and `R` of
 `F: Fn(A) -> R` when F isn't a closure literal (`h.run(x) as u64`:
-`bound-output`; gen.py binds the result to a typed local). From M7 (`--m7`): the item
-of an adapter left `_` in a for loop or `it.next()` (`for x in w.iter().take(2)`:
-`for-projection`, the plan's G26; gen.py runs a `while let` over `next()` with a typed
-`let` of the item), a closure parameter after an adapter (`.take(2).map(|x| x as u8)`:
-`adapter-item`; gen.py annotates it), anything but a consumer after `copied()`/`cloned()`
-(`copied-adapter`; gen.py writes `.map(|y: &E| *y)`), and a map, filter_map or flat_map
-after a filter_map (`filtermap-map`; not generated), and Zip's extra `next()` on its first
-iterator after the second ends, where rustc's TrustedRandomAccess path makes none
+`bound-output`; gen.py binds the result to a typed local). From M7 (`--m7`): a for loop over an adapter holding a closure
+(`for x in w.iter().map(f)`: `for-projection`; gen.py runs a `while let` over `next()`
+for those), a closure parameter after an adapter that is dereferenced or bound by a
+reference pattern (`.take(2).map(|x| *x)`: `adapter-item`; gen.py annotates it), and
+Zip's extra `next()` on its first iterator after the second ends, where rustc's
+TrustedRandomAccess path makes none
 (`zip-extra-next`; no zip after a printing map; gated only, not in KNOWN: its
-output signature would hide other laziness bugs). Not yet in rsc's std,
-so made only with `--known-triggers`: `f32::max`/`min`.
+output signature would hide other laziness bugs). At 20f1deb: `T::from(..)` of an argument
+calling `Holder::run` (`from-run`, a regression; gen.py writes `<T as From<S>>::from`),
+and `for x in &mut v` (`for-mut-vec`, KNOWN only).
 
 ## How a batch runs
 
@@ -248,6 +249,24 @@ Not generated: `inspect` (not in std-lite), `wrapping_add`/`wrapping_mul`
 arrays by value (`IntoIterator` for `[T; N]` needs const generics, G3),
 and rev after copied/cloned or filter_map (no DoubleEndedIterator in
 std-lite, G10, G19).
+
+`--num`: the primitive types' methods of plan 3.6 in expressions:
+wrapping, saturating, checked (`unwrap_or`, a match, `is_some`; under
+the hazard rate `unwrap`, a None panics at the user's line) and
+overflowing (`.0`, `.1`) add, sub and mul (checked div and rem too),
+`pow` on a masked base and exponent, `abs_diff`, `div_euclid` and
+`rem_euclid` (under the hazard rate by a parameter: zero, and MIN by
+-1), `count_ones`, `leading_zeros`, `trailing_zeros`, `abs` (of `x >>
+1`), `signum`, `is_positive`, `is_negative`, `is_power_of_two`; f32 and
+f64 `abs`, `floor`, `ceil`, `round`, `trunc`, `signum`, `min`, `max`,
+`powi`, `is_nan`, and NAN and the infinities; char `to_ascii_uppercase`
+and `lowercase`, `char::from_digit`, `is_digit`, `to_digit`, the Unicode
+classes (`is_alphabetic`, `is_numeric`, `is_alphanumeric`,
+`is_whitespace`, `is_uppercase`, `is_lowercase`) and the `is_ascii_*`
+family over a set of edge characters (titlecase, Roman numerals,
+non-ASCII digits and spaces, U+10FFFF). Not generated: what panics inside
+core (`pow` and `abs` overflow, a radix over 36), whose location is
+core's in rustc and std-lite's in rsc.
 
 Range-fact hazards (with the hazard rate): raw checks at their edge,
 where a bounds or overflow check rsc may drop must stay: `for i in
