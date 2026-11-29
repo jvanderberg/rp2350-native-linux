@@ -142,21 +142,18 @@ static int buf_write(const char *p, size_t n)
 	return 0;
 }
 
-/* LineWriterShim::write_all */
-static int stdout_write(rs_sink *self, const char *p, size_t n)
+/* LineWriterShim::write_all: 0 or the errno */
+static int line_write(const char *p, size_t n)
 {
 	size_t i = n;
 	int e;
-	(void)self;
 	while (i && p[i - 1] != '\n')
 		i--;
 	if (i == 0) {
 		/* no newline: flush a completed line first, then buffer */
 		if (out_len && out_buf[out_len - 1] == '\n' && (e = flush_buf()))
-			stdout_failed(e);
-		if ((e = buf_write(p, n)))
-			stdout_failed(e);
-		return 0;
+			return e;
+		return buf_write(p, n);
 	}
 	if (out_len == 0) {
 		e = raw_out(p, i);
@@ -167,9 +164,29 @@ static int stdout_write(rs_sink *self, const char *p, size_t n)
 	}
 	if (!e)
 		e = buf_write(p + i, n - i);
+	return e;
+}
+
+/* print!: a failure panics */
+static int stdout_write(rs_sink *self, const char *p, size_t n)
+{
+	int e = line_write(p, n);
+	(void)self;
 	if (e)
 		stdout_failed(e);
 	return 0;
+}
+
+/* io::Stdout's write_all and flush: the same buffer, errors returned */
+int32_t rs_stdout_write(const uint8_t *p, size_t n)
+{
+	int e = line_write((const char *)p, n);
+	return e ? -e : (int32_t)n;
+}
+
+int32_t rs_stdout_try_flush(void)
+{
+	return -flush_buf();
 }
 
 rs_sink rs_stdout = { stdout_write };

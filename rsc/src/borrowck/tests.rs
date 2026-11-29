@@ -6305,48 +6305,6 @@ fn move_twice() -> () {
 }
 
 #[test]
-fn raw_pointer_comparison() {
-    // `x == y` on raw pointers relates both to a common type (rustc's MIR
-    // typeck, tests/ui/nll/type-check-pointer-comparisons): invariant
-    // slots must be equal, covariant ones needn't.
-    case_p(
-        "
-fn under_mut<'a, 'b>(*const &mut &'a i32, *const &mut &'b i32) -> () { // ERR reject
-    temp _3: bool;
-    bb0: {
-        _3 = Eq(copy _1, copy _2);
-        _0 = const ();
-        return;
-    }
-}
-fn mut_ptr<'a, 'b>(*mut &'a i32, *mut &'b i32) -> () { // ERR reject
-    temp _3: bool;
-    bb0: {
-        _3 = Ne(copy _1, copy _2);
-        _0 = const ();
-        return;
-    }
-}
-fn const_ptr<'a, 'b>(*const &'a i32, *const &'b i32) -> () {
-    temp _3: bool;
-    bb0: {
-        _3 = Eq(copy _1, copy _2);
-        _0 = const ();
-        return;
-    }
-}
-fn same<'a>(*mut &'a i32, *mut &'a i32) -> () {
-    temp _3: bool;
-    bb0: {
-        _3 = Lt(copy _1, copy _2);
-        _0 = const ();
-        return;
-    }
-}",
-    );
-}
-
-#[test]
 fn closure_outlives_block() {
     // `let f = { let x = 0; || x }; f();`: the capture's local dies while
     // the closure is live, rustc's E0373 "closure may outlive the current

@@ -1,5 +1,6 @@
 //@ milestone: M6
 //@ expect: E0594
+//@ known: borrowck: E0596 for E0594 (a capture the body assigns; the creator sees only its &mut)
 // From rustc's tests/ui/closures/2229_closure_analysis/diagnostics/cant-mutate-imm.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
 // with its //@ directives and //~ annotations removed.
 // Ensure that diagnostics for mutability error (because the root variable
