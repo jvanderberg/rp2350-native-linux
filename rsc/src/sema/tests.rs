@@ -773,3 +773,25 @@ fn std_files_listed() {
     let listed: Vec<String> = stdsrc::STD_FILES.iter().map(|f| String::from(f.0)).collect();
     assert_eq!(listed, on_disk, "src/sema/stdsrc.rs's STD_FILES and rsc/std/*.rs differ");
 }
+
+/// rustc's tests/ui/pattern/complexity_limit.rs, without its unstable
+/// limit attribute (stable rustc then runs for minutes): 30 independent
+/// bool fields. rsc stops at its own limit with rustc's message.
+#[test]
+fn pattern_complexity_limit() {
+    let mut src = String::from("struct S {");
+    for i in 0..30 {
+        src.push_str(&format!(" f{:02}: bool,", i));
+    }
+    src.push_str(" }\nfn f(s: S) {\n    match s {\n");
+    for v in ["true", "false"] {
+        for i in 0..30 {
+            src.push_str(&format!("        S {{ f{:02}: {}, .. }} => {{}}\n", i, v));
+        }
+    }
+    src.push_str("    }\n}\nfn main() {}\n");
+    let (_, d) = run(&src);
+    let msgs: Vec<&str> = d.iter().map(|x| x.msg.as_str()).collect();
+    assert_eq!(msgs, ["reached pattern complexity limit"], "{}", show(&d));
+    assert_eq!(d[0].code, None);
+}
