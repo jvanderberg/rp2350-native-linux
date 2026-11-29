@@ -26,8 +26,13 @@ test = false
 bench = false
 
 [features]
+default = ["v0"]
 # selects the board binary (no_std, no_main: it builds for thumbv7m-none-eabi only)
 board = []
+# lowering v0 (every local in a frame slot): `-Z regalloc=off`, the reference
+# path, and the fallback for a body the LIR doesn't take. Without it those
+# are errors ("not in this build"); the board keeps it for now.
+v0 = []
 
 [dependencies]
 

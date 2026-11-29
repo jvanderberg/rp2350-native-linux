@@ -258,11 +258,12 @@ macro_rules! walk {
 
 impl I {
     /// Visit the registers: (reg, is a definition). Uses come first.
-    pub fn visit<F: FnMut(&mut V, bool)>(&mut self, f: &mut F) {
+    /// (Through `dyn`: one copy of the match, not one per caller.)
+    pub fn visit(&mut self, f: &mut dyn FnMut(&mut V, bool)) {
         walk!(self, f, mut)
     }
 
-    fn regs<F: FnMut(V, bool)>(&self, f: &mut F) {
+    fn regs(&self, f: &mut dyn FnMut(V, bool)) {
         let mut g = |v: &V, d: bool| f(*v, d);
         walk!(self, g)
     }
@@ -883,6 +884,10 @@ fn tidy(f: &mut Func, s: &mut Scratch) -> bool {
 }
 
 /// An instruction to delete: a copy to itself, which [`coalesce`] drops.
+/// The error that asks for an allocation with r12 reserved (a frame too
+/// large for an immediate offset, or a far store): the caller retries.
+pub const NO_R12: &str = "lir: needs r12 reserved";
+
 const GONE: I = I::Copy { rd: V(0), rs: V(0) };
 
 /// Whether `l` is among the labels bound at the start of `code`.
@@ -1118,7 +1123,7 @@ pub fn allocate(f: &mut Func, reserve_r12: bool, s: &mut Scratch) -> R<Vec<Optio
         }
         spill(f, &s.spilled, &s.ndef, &mut slot_of);
     }
-    Err(err("lir: the allocation does not converge"))
+    Err(err("lir: allocation diverges"))
 }
 
 /// The interval the scan is at, for [`spill_choice`].
@@ -1194,7 +1199,7 @@ fn spill_choice(
         }
         _ => {
             if tiny {
-                return Err(err("lir: out of registers for spill code"));
+                return Err(err("lir: no registers for spill code"));
             }
             spilled.push(cur);
             Ok(())
@@ -1354,7 +1359,7 @@ fn spill_rewrite(f: &mut Func, spilled: &[usize], slot_of: &[Option<u32>], remat
 
 /// Lay out the frame and encode `f` with the registers from [`allocate`].
 pub fn emit(cx: &mut Cx, f: &Func, reg: &[Option<Reg>], reserve_r12: bool) -> R<Code> {
-    let r = |v: V| -> R<Reg> { reg.get(v.0 as usize).copied().flatten().ok_or_else(|| err("lir: a register without an allocation")) };
+    let r = |v: V| -> R<Reg> { reg.get(v.0 as usize).copied().flatten().ok_or_else(|| err("lir: unallocated register")) };
     let mut saved = 0u16;
     for x in reg.iter().skip(NPHYS as usize).flatten() {
         if (4..=11).contains(&x.0) {
@@ -1392,7 +1397,7 @@ pub fn emit(cx: &mut Cx, f: &Func, reg: &[Option<Reg>], reserve_r12: bool) -> R<
     }
     let frame = Frame::new(saved, off - f.out, f.out, calls);
     if !reserve_r12 && frame.size + 4 * frame.pushed.count_ones() > 4000 {
-        return Err(err("lir: a frame too large without a reserved r12"));
+        return Err(err(NO_R12));
     }
     let base = |b: Base| -> R<(Reg, i32)> {
         Ok(match b {
@@ -1497,7 +1502,7 @@ pub fn emit(cx: &mut Cx, f: &Func, reg: &[Option<Reg>], reserve_r12: bool) -> R<
                     // the address in rt (a load) or r12 (a store)
                     let t = if load { rt } else { Reg::R12 };
                     if !load && !reserve_r12 {
-                        return Err(err("lir: a far store without a reserved r12"));
+                        return Err(err(NO_R12));
                     }
                     lea(&mut a, Flags::Keep, t, rb, o & !0xfff)?;
                     if load {
@@ -1596,7 +1601,7 @@ pub fn emit(cx: &mut Cx, f: &Func, reg: &[Option<Reg>], reserve_r12: bool) -> R<
             }
         };
         if !ok {
-            return Err(err("lir: an instruction without an encoding"));
+            return Err(err("lir: no encoding"));
         }
     }
     Ok(a.finish())
@@ -1662,7 +1667,7 @@ fn lea(a: &mut Asm, fl: Flags, rd: Reg, rb: Reg, o: i32) -> R<()> {
     if ok {
         Ok(())
     } else {
-        Err(err("lir: no encoding for an address offset"))
+        Err(err("lir: address offset not encodable"))
     }
 }
 

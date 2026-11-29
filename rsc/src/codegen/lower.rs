@@ -65,13 +65,21 @@ use alloc::vec::Vec;
 use crate::codegen::elf::{Bind, Obj, Sec};
 use crate::codegen::layout::{Class, Layouts};
 use crate::codegen::regalloc::{stmt_events, successors, term_events, Ev};
-use crate::codegen::thumb::asm::{Asm, Label};
-use crate::codegen::thumb::enc::{self, Addr, Dp, Ext, Mem, Mull, Test};
+use crate::codegen::thumb::asm::Asm;
+#[cfg(feature = "v0")]
+use crate::codegen::thumb::asm::Label;
+use crate::codegen::thumb::enc::{Dp, Mull};
+#[cfg(feature = "v0")]
+use crate::codegen::thumb::enc::{self, Addr, Ext, Mem, Test};
+#[cfg(feature = "v0")]
 use crate::codegen::thumb::frame::Frame;
-use crate::codegen::thumb::{Cond, Flags, Op2, Reg, Shift, ShiftKind};
+use crate::codegen::thumb::{Cond, Flags, Op2, Reg};
+#[cfg(feature = "v0")]
+use crate::codegen::thumb::{Shift, ShiftKind};
 use crate::codegen::Sym;
 use crate::diag::FileId;
 use crate::ir::*;
+#[cfg(feature = "v0")]
 use crate::syntax::ast::Sp;
 use crate::ty::{DataDef, DataId, DataVal, FloatTy, FnId, FnKind, IntTy, TyId, TyKind, Tcx};
 
@@ -90,6 +98,7 @@ const R5: Reg = Reg::R5;
 const R6: Reg = Reg::R6;
 const R12: Reg = Reg::R12;
 const LR: Reg = Reg::LR;
+#[cfg(feature = "v0")]
 const SP: Reg = Reg::SP;
 const ANY: Flags = Flags::Any;
 
@@ -364,7 +373,7 @@ impl<'t> Cx<'t> {
                 let t = op_ty(self, body, op)?;
                 match self.tcx.kind(t) {
                     TyKind::FnPtr(ps, r) => Ok((ps.clone(), *r, false, false)),
-                    _ => Err(err("call through a value that is not a fn pointer")),
+                    _ => Err(err("call through a non-fn-pointer")),
                 }
             }
             Callee::Generic(..) | Callee::Trait(..) => Err(err("a generic call reached codegen")),
@@ -392,7 +401,7 @@ impl<'t> Cx<'t> {
     /// aggregate store lays it out (padding stays zero); `rels`: the
     /// offsets of the words that are another data item's address.
     fn static_val(&mut self, t: TyId, v: &DataVal, off: u32, buf: &mut [u8], rels: &mut Vec<(u32, DataId)>) -> R<()> {
-        let bad = || err("a static's value doesn't fit its type");
+        let bad = || err("static value doesn't fit its type");
         let l = self.lay.of(self.tcx, t);
         let (size, tag, fat) = (l.size, l.tag, l.class == Class::Pair);
         let put = |buf: &mut [u8], at: u32, n: u32, bits: u64| -> R<()> {
@@ -410,7 +419,7 @@ impl<'t> Cx<'t> {
             DataVal::Str(d) if fat => {
                 let n = match self.tcx.data.get(d.0 as usize) {
                     Some(DataDef::Bytes(b)) => b.len() as u64,
-                    _ => return Err(err("a static &str whose data is not bytes")),
+                    _ => return Err(err("static &str: data not bytes")),
                 };
                 rels.push((off, *d));
                 put(buf, off + 4, 4, n)
@@ -506,7 +515,7 @@ fn op_ty(cx: &mut Cx, body: &Body, op: &Operand) -> R<TyId> {
 fn pointee(cx: &Cx, t: TyId) -> R<TyId> {
     match cx.tcx.kind(t) {
         TyKind::Ref(_, p) | TyKind::RawPtr(_, p) => Ok(*p),
-        _ => Err(err("deref of a type that is not a pointer")),
+        _ => Err(err("deref of a non-pointer")),
     }
 }
 
@@ -514,7 +523,7 @@ fn elem_ty(cx: &mut Cx, t: TyId) -> R<TyId> {
     match cx.tcx.kind(t) {
         TyKind::Array(e, _) | TyKind::Slice(e) => Ok(*e),
         TyKind::Str => Ok(cx.tcx.intern(TyKind::Int(IntTy::U8))),
-        _ => Err(err("index of a type that is not an array or slice")),
+        _ => Err(err("index of a non-array, non-slice")),
     }
 }
 
@@ -549,12 +558,14 @@ fn place_ty(cx: &mut Cx, body: &Body, p: &Place) -> R<TyId> {
 
 /// How an overflow is reported: a branch to a cold block, or the flag
 /// materialized in r3.
+#[cfg(feature = "v0")]
 #[derive(Clone, Copy)]
 enum Ovf {
     Branch(Label),
     Flag,
 }
 
+#[cfg(feature = "v0")]
 enum ColdKind {
     /// r0 = index, r1 = len already
     Bounds,
@@ -563,6 +574,7 @@ enum ColdKind {
     Overflow(u32),
 }
 
+#[cfg(feature = "v0")]
 struct Cold {
     label: Label,
     kind: ColdKind,
@@ -570,6 +582,7 @@ struct Cold {
 }
 
 /// One function being lowered.
+#[cfg(feature = "v0")]
 struct Fx<'c, 't> {
     cx: &'c mut Cx<'t>,
     body: &'c Body,
@@ -595,6 +608,7 @@ struct Fx<'c, 't> {
 }
 
 /// A constant's value in words.
+#[cfg(feature = "v0")]
 enum CVal {
     None,
     Words(u32, u32),
@@ -626,6 +640,7 @@ fn ovf_kind(op: BinOp) -> u32 {
     }
 }
 
+#[cfg(feature = "v0")]
 fn reg(n: u8) -> Reg {
     Reg(n)
 }
@@ -643,6 +658,7 @@ fn plain_local(op: &Operand) -> Option<Local> {
 }
 
 /// The operand's second register, or a junk one when it has none.
+#[cfg(feature = "v0")]
 fn hi_or(locs: &[WLoc], w: usize) -> Reg {
     match locs.get(w) {
         Some(WLoc::Reg(r)) => reg(*r),
@@ -650,6 +666,7 @@ fn hi_or(locs: &[WLoc], w: usize) -> Reg {
     }
 }
 
+#[cfg(feature = "v0")]
 impl<'c, 't> Fx<'c, 't> {
     // ------------------------------------------------------------------
     // memory helpers
@@ -878,7 +895,7 @@ impl<'c, 't> Fx<'c, 't> {
                         (false, _) => off += (offset * es) as i32,
                         (true, Some(n)) => off += (n.wrapping_sub(offset) * es) as i32,
                         (true, None) => {
-                            let len = fat.take().ok_or_else(|| err("ConstIndex from the end of a slice without its length"))?;
+                            let len = fat.take().ok_or_else(|| err("ConstIndex from end: no slice len"))?;
                             // rd = base + off + (len - offset) * es
                             self.add_imm(rd, base, off);
                             self.add_imm(R12, len, -(offset as i32));
@@ -952,13 +969,13 @@ impl<'c, 't> Fx<'c, 't> {
             ConstKind::Str(d) => {
                 let len = match self.cx.tcx.data.get(d.0 as usize) {
                     Some(DataDef::Bytes(b)) => b.len() as u32,
-                    _ => return Err(err("a Str constant whose data is not bytes")),
+                    _ => return Err(err("Str constant: data not bytes")),
                 };
                 CVal::Addr(self.data_sym(d.0)?, Some(len))
             }
             ConstKind::DataAddr(d) => CVal::Addr(self.data_sym(d.0)?, None),
             ConstKind::FnAddr(f) => CVal::Addr(self.fn_sym(*f)?, None),
-            ConstKind::GenericFnAddr(..) => return Err(err("a generic fn address reached codegen")),
+            ConstKind::GenericFnAddr(..) => return Err(err("generic fn address in codegen")),
         })
     }
 
@@ -1018,7 +1035,7 @@ impl<'c, 't> Fx<'c, 't> {
                         self.load_word(b, o, l.size, l.align, 0, lo);
                         return Ok(());
                     }
-                    return Err(err("an aggregate operand where a scalar was expected"));
+                    return Err(err("aggregate where a scalar was wanted"));
                 }
                 self.load_scalar(l, b, o, lo, hi);
             }
@@ -1049,7 +1066,7 @@ impl<'c, 't> Fx<'c, 't> {
                 self.store_word(b, o, l.size, l.align, 1, hi);
             }
         } else {
-            return Err(err("storing registers into a large aggregate"));
+            return Err(err("registers into a large aggregate"));
         }
         Ok(())
     }
@@ -1107,7 +1124,7 @@ impl<'c, 't> Fx<'c, 't> {
                 TyKind::Adt(a, _) => {
                     self.cx.tcx.adt(*a).variants.get(v as usize).ok_or_else(|| err("variant out of range"))?.discr
                 }
-                _ => return Err(err("SetDiscriminant on a type that is not an enum")),
+                _ => return Err(err("SetDiscriminant of a non-enum")),
             };
             self.a.mov32(ANY, R0, d as u32);
             self.st(Self::scalar_mem(ts as u32, false), R0, b, o);
@@ -1201,7 +1218,7 @@ impl<'c, 't> Fx<'c, 't> {
                 self.add_imm(R1, R1, -((from + to) as i32));
                 Ok(())
             }
-            _ => Err(err("an unsized place that is neither a deref nor a subslice of one")),
+            _ => Err(err("unsized place: not a deref or subslice")),
         }
     }
 
@@ -1218,7 +1235,7 @@ impl<'c, 't> Fx<'c, 't> {
             return Ok(());
         }
         let Some((Proj::Deref, pre)) = q.proj.split_last() else {
-            return Err(err("Len of a place that is neither an array nor a deref of a slice"));
+            return Err(err("Len: not an array or slice deref"));
         };
         let pre = Place { local: q.local, proj: pre.to_vec() };
         let (b, o, _) = self.addr_of(&pre, R0)?;
@@ -1247,7 +1264,7 @@ impl<'c, 't> Fx<'c, 't> {
 
     fn repeat(&mut self, p: &Place, dl: L, op: &Operand, n: u32) -> R<()> {
         let Some((e, es)) = dl.elem else {
-            return Err(err("Repeat into a place that is not an array"));
+            return Err(err("Repeat into a non-array"));
         };
         let el = self.l(e);
         if n == 0 || el.zst() {
@@ -1287,7 +1304,7 @@ impl<'c, 't> Fx<'c, 't> {
 
     fn aggregate(&mut self, p: &Place, dt: TyId, k: &AggKind, ops: &[Operand]) -> R<()> {
         if let AggKind::FatPtr(_) = k {
-            let [d, n] = ops else { return Err(err("a fat pointer from other than [data, len]")) };
+            let [d, n] = ops else { return Err(err("fat pointer not from [data, len]")) };
             self.load_op(d, R0, R12)?;
             self.load_op(n, R1, R12)?;
             return self.store_place(p, R0, R1);
@@ -1339,7 +1356,7 @@ impl<'c, 't> Fx<'c, 't> {
             None => {
                 let d = match self.cx.tcx.kind(t) {
                     TyKind::Adt(a, _) => self.cx.tcx.adt(*a).variants.first().map_or(0, |v| v.discr),
-                    _ => return Err(err("Discriminant of a type that is not an enum")),
+                    _ => return Err(err("Discriminant of a non-enum")),
                 };
                 self.a.mov32(ANY, rd, d as u32);
             }
@@ -1635,7 +1652,7 @@ impl<'c, 't> Fx<'c, 't> {
             (BinOp::Mul, true) => "__aeabi_dmul",
             (BinOp::Div, true) => "__aeabi_ddiv",
             (BinOp::Rem, true) => "fmod",
-            _ => return Err(err("a float operation that floats don't have")),
+            _ => return Err(err("float op floats lack")),
         };
         self.call_ext(name);
         Ok(())
@@ -1762,7 +1779,7 @@ impl<'c, 't> Fx<'c, 't> {
                     self.ovf_at(Cond::Hs, ovf);
                 }
             }
-            _ => return Err(err("CheckedBinOp of an operation that isn't checked")),
+            _ => return Err(err("CheckedBinOp of an unchecked op")),
         }
         Ok(())
     }
@@ -1850,7 +1867,7 @@ impl<'c, 't> Fx<'c, 't> {
                     TyKind::Int(i) => *i,
                     TyKind::Char => IntTy::U32,
                     TyKind::Bool => IntTy::U8,
-                    _ => return Err(err("FloatToInt to a type that is not an integer")),
+                    _ => return Err(err("FloatToInt to a non-integer")),
                 };
                 let suffix = match it {
                     IntTy::I8 => "i8",
@@ -1880,7 +1897,7 @@ impl<'c, 't> Fx<'c, 't> {
                     let pt = pointee(self.cx, ft)?;
                     let n = match self.cx.tcx.kind(pt) {
                         TyKind::Array(_, n) => *n,
-                        _ => return Err(err("Unsize of a pointer to something that is not an array")),
+                        _ => return Err(err("Unsize of a non-array pointee")),
                     };
                     self.a.mov32(ANY, R1, n);
                 }
@@ -2246,7 +2263,7 @@ impl<'c, 't> Fx<'c, 't> {
     fn call(&mut self, func: &Callee, args: &[Operand], dest: &Place) -> R<()> {
         let (params, ret, ext, _div) = self.cx.sig(self.body, func)?;
         if params.len() != args.len() {
-            return Err(err("call with the wrong number of arguments"));
+            return Err(err("call: wrong argument count"));
         }
         let abi = self.cx.abi(&params, ret, ext);
         // where each aggregate argument's words come from: unaligned ones
@@ -2338,7 +2355,7 @@ impl<'c, 't> Fx<'c, 't> {
                     self.a.bl(s);
                 } else {
                     let Some(l) = plain_local(op) else {
-                        return Err(err("a call through a fn pointer that is not in a local"));
+                        return Err(err("fn pointer call: not a local"));
                     };
                     let (b, o) = self.local_base(l, R12)?;
                     self.ld(Mem::W, R12, b, o);
@@ -2438,6 +2455,7 @@ fn use_counts(body: &Body) -> Vec<u32> {
 /// B's only predecessor this block and B starting `z = t.0`, t used
 /// nowhere else, becomes `z = CheckedOp(a, b); assert -> B` (B without
 /// its first statement). The flags: which blocks were rewritten.
+#[cfg(feature = "v0")]
 fn forward_checked(body: &mut Body, uses: &[u32]) -> Vec<bool> {
     let plan = forward_plan(body, uses);
     for (i, f) in plan.iter().enumerate() {
@@ -2616,6 +2634,7 @@ fn hoist_plan(cx: &mut Cx, body: &Body) -> Vec<(Const, u32)> {
 }
 
 /// Lower one body to code (lowering v0).
+#[cfg(feature = "v0")]
 fn lower_body(cx: &mut Cx, body: &Body) -> R<crate::codegen::thumb::asm::Code> {
     let mut body = body.clone();
     let uses0 = use_counts(&body);
@@ -2823,6 +2842,13 @@ impl Default for CgOpts {
 }
 
 /// Lower one body through the LIR: None when it isn't handled yet.
+/// Lowering v0 is left out of this build (no `v0` feature): what would
+/// use it (`-Z regalloc=off`, a body the LIR doesn't take) is an error.
+#[cfg(not(feature = "v0"))]
+fn lower_body(_: &mut Cx, _: &Body) -> R<crate::codegen::thumb::asm::Code> {
+    Err(err("lowering v0 (-Z regalloc=off) is not in this build"))
+}
+
 fn lower_body_lir(cx: &mut Cx, body: &Body) -> R<Option<crate::codegen::thumb::asm::Code>> {
     let mut f = match isel::select(cx, body) {
         Ok(f) => f,
@@ -2835,7 +2861,7 @@ fn lower_body_lir(cx: &mut Cx, body: &Body) -> R<Option<crate::codegen::thumb::a
         cx.scratch.trim();
         let regs = regs?;
         match lir::emit(cx, &f, &regs, reserve) {
-            Err(e) if !reserve && e.contains("reserved r12") => reserve = true,
+            Err(e) if !reserve && e.ends_with(lir::NO_R12) => reserve = true,
             r => return r.map(Some),
         }
     }
@@ -2961,7 +2987,7 @@ impl Session {
             cx.static_val(ty, &val, 0, &mut buf, &mut rels)?;
             let off = cx.obj.define_data(s, Sec::Rodata, &buf, align.max(1));
             for (o, d) in rels {
-                let sym = *cx.data.get(d.0 as usize).ok_or_else(|| err("a static refers to data out of range"))?;
+                let sym = *cx.data.get(d.0 as usize).ok_or_else(|| err("static refers past the data"))?;
                 cx.obj.reloc(Sec::Rodata, off + o, sym);
             }
         }
@@ -2981,7 +3007,7 @@ impl Session {
     fn lower_one(cx: &mut Cx, b: &Body, opts: &CgOpts, defined: &mut Vec<bool>, stats: &mut Stats) -> R<()> {
         let i = b.func.0 as usize;
         if i >= cx.fns.len() || cx.tcx.fns[i].kind != FnKind::Local {
-            return Err(err("a body for a function that is not local"));
+            return Err(err("body for a non-local fn"));
         }
         if defined.len() <= i {
             defined.resize(i + 1, false);
