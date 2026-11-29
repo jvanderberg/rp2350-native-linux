@@ -2686,11 +2686,15 @@ impl<'a> Ck<'a> {
                 return self.method_found(e, &mc, &args, i, st, decl, sk, Some((tr, idx, hint)), None);
             }
             // G90: then autoref'd, `&X` and `&mut X`: a by-value `self` of
-            // an impl for a reference (`impl Mul for &M`: `a.mul(&b)`)
+            // an impl for a reference (`impl Mul for &M`: `a.mul(&b)`) that
+            // holds (not std's `Iterator for &mut I` of a non-iterator)
             for (m, ar) in [(Mutbl::Not, 1u8), (Mutbl::Mut, 2)] {
+                if self.inf.has_vars(&self.s.tcx, st) {
+                    break;
+                }
                 let rt = self.mk(TyKind::Ref(m, st));
                 let mut cands = self.trait_cands(rt, mc.name);
-                cands.retain(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind == SelfKind::Value);
+                cands.retain(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind == SelfKind::Value && self.s.select(rt, c.0, &[], &self.env, self.copy).is_some());
                 if let [(tr, idx, _)] = cands[..] {
                     let decl = self.s.traits[tr as usize].items[idx as usize].decl;
                     let hint = cands.pop().and_then(|c| c.2);
