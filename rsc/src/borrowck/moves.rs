@@ -200,7 +200,7 @@ impl MovePaths {
         id
     }
 
-    #[inline(always)]
+    #[inline]
     fn child(&self, mp: u32, e: Proj) -> Option<u32> {
         let mut c = self.paths[mp as usize].first_child;
         while c != NO_PATH {
@@ -321,7 +321,7 @@ pub fn rv_operands<'a>(rv: &'a Rvalue, mut f: impl FnMut(&'a Operand)) {
 /// Whether `Move(p)` really moves: a move of a `Copy` value (or of a value
 /// whose type borrowck can't find) is treated as a copy, the permissive
 /// reading.
-#[inline(always)]
+#[inline]
 pub fn moves(cx: &Cx, p: &Place) -> bool {
     if p.proj.is_empty() {
         return cx.local_moves.contains(p.local.0 as usize);
@@ -340,7 +340,7 @@ pub struct InitAnalysis<'a, 'c> {
 }
 
 impl InitAnalysis<'_, '_> {
-    #[inline(always)]
+    #[inline]
     fn init<S: Sink>(&self, place: &Place, s: &mut S) {
         let Some(mp) = self.mp.exact(place) else {
             return;
@@ -354,7 +354,7 @@ impl InitAnalysis<'_, '_> {
             s.gen(3 * n + d);
         });
     }
-    #[inline(always)]
+    #[inline]
     fn moved<S: Sink>(&self, place: &Place, s: &mut S) {
         let n = self.n;
         self.mp.targets(place, |mp| {
@@ -380,7 +380,7 @@ impl InitAnalysis<'_, '_> {
             s.kill(3 * n + d);
         });
     }
-    #[inline(always)]
+    #[inline]
     fn operand<S: Sink>(&self, o: &Operand, s: &mut S) {
         // Untracked locals (most temporaries) first: no type walk.
         if let Operand::Move(p) = o {
