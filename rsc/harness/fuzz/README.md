@@ -156,6 +156,14 @@ program's structs, called as methods, `Val::val(&x)` and
 trait `Make` with an associated fn called as `T::make`, `u8::make` and
 `build::<Pair<u16>>(n)`.
 
+Constant divisors (always on): `x / C` and `x % C` with C a power of
+two up to 2^(w-1) (negated for signed types), a small odd constant, -1
+or MIN, and `x % C == 0` (`!=`, `<`, `>`) compares; x is
+parameter-derived where possible, so edge values (MIN, MAX, ±2^k±1, 0,
+-1, which call sites pass often) arrive at run time. Under -1 the
+dividend is usually `x >> 1`, so `MIN / -1` panics only now and then,
+and never where rustc's lints can see it.
+
 `--clone` (with `--drop`): most Drop types are Clone, derived or by a
 hand-written impl that prints `clone NAME` (and adds 1000 to a D's id,
 so the drops show which copy went); `P.clone()` of any readable place

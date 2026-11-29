@@ -1019,6 +1019,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         elif c == 1:
             b = self.r.randint(0, bits(t) - 1)
             v = (1 << b) + self.pick([-1, 0, 1])
+            if signed(t) and self.chance(0.4):
+                v = -v
         elif c <= 5:
             v = self.r.randint(-20 if signed(t) else 0, 100)
         else:
@@ -1307,7 +1309,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             # many operands live at once: register pressure
             ops = [self.expr(t, env, ctx, d + 2, suffix) for _ in range(self.r.randint(6, 12))]
             return "(" + " ^ ".join(o for o, _ in ops) + ")", any(o for _, o in ops)
-        c = self.wpick([(4, "bin_safe"), (3, "bit"), (2, "shift"), (2, "cast"), (2, "divrem"), (1, "neg"),
+        c = self.wpick([(4, "bin_safe"), (3, "bit"), (2, "shift"), (2, "cast"), (2, "divrem"), (2, "constdiv"), (1, "neg"),
                         (1, "if"), (1, "match"), (2, "call"), (1, "helper"), (1, "block"), (1, "len"), (2, "hazard")])
         if c == "hazard":
             if self.chance(self.hazard * 10):
@@ -1371,6 +1373,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
                 m = (1 << (n - 2)) - 1
                 return "(%s %s ((%s & %s) + 1))" % (a, op, b, self.mask(t, m)), ao or bo
             return "(%s %s (%s | 1))" % (a, op, b), ao or bo
+        if c == "constdiv":
+            return self.constdiv_expr(t, env, ctx, d, self.pick(["/", "%"]))
         if c == "neg" and sg:
             a, ao = self.expr(t, env, ctx, d + 1, suffix)
             return "(-(%s >> 1))" % a, ao
@@ -1402,6 +1406,36 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             b, bo = self.expr(t, env, ctx, d + 1, True)
             return "{ let %s: %s = %s; (%s ^ %s) }" % (v, t, a, v, b), ao or bo
         return self.leaf(t, env, ctx, suffix)
+
+    ODD_DIVISORS = [3, 5, 7, 9, 10, 11, 13, 15, 17, 25, 31, 100, 127, 255, 1000, 65535]
+
+    def const_divisor(self, t):
+        """A nonzero constant divisor: 2^k (and -2^k), small odd ones, -1, MIN."""
+        n, sg = bits(t), signed(t)
+        c = self.wpick([(5, "pow2"), (3, "odd"), (1, "m1" if sg else "pow2"), (1, "min" if sg else "top")])
+        if c == "pow2":
+            v = 1 << self.r.randint(0, n - 2 if sg else n - 1)
+            return -v if sg and self.chance(0.3) else v
+        if c == "odd":
+            v = self.pick([x for x in self.ODD_DIVISORS if x <= imax(t)])
+            return -v if sg and self.chance(0.25) else v
+        if c == "m1":
+            return -1
+        if c == "min":
+            return imin(t)
+        return 1 << (n - 1)
+
+    def constdiv_expr(self, t, env, ctx, d, op):
+        """x / C or x % C, C a constant (strength-reduced by rsc: shifts, masks, no zero check);
+        x from a parameter where there is one, so the edges come at run time."""
+        x = self.opaque_operand(t, env, ctx)
+        xo = True
+        if x is None:
+            x, xo = self.expr(t, env, ctx, d + 1, True)
+        v = self.const_divisor(t)
+        if v == -1 and (not xo or self.chance(0.9)):
+            x = "(%s >> 1)" % x  # MIN / -1 panics: now and then only, and never where rustc can see it
+        return "(%s %s %s)" % (x, op, self.int_lit(t, v, suffix=True)), xo
 
     def mask(self, t, m):
         return self.int_lit(t, m, suffix=False) if self.chance(0.5) else str(m)
@@ -1481,7 +1515,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
     def bool_expr(self, env, ctx, d):
         if d >= self.edepth:
             return self.leaf("bool", env, ctx, True)
-        c = self.wpick([(5, "cmp"), (2, "logic"), (1, "not"), (1, "eq_compound"), (1, "call"), (1, "leaf"), (1, "matches")])
+        c = self.wpick([(5, "cmp"), (2, "logic"), (1, "not"), (1, "eq_compound"), (1, "call"), (1, "leaf"), (1, "matches"),
+                        (1, "remzero")])
         if c == "call":
             r = self.call_expr("bool", env, ctx, d)
             if r:
@@ -1516,6 +1551,10 @@ fn build<T: Make + Val>(n: u32) -> i64 {
                 v = self.pick(vs)
                 b, bo = self.expr(v.ty, env, ctx, d + 1, True)
                 return "(%s %s %s)" % (v.name, self.pick(["==", "!="]), b), True
+        if c == "remzero":
+            t = self.pick(list(INTS))
+            e, eo = self.constdiv_expr(t, env, ctx, d, "%")
+            return "(%s %s 0)" % (e, self.pick(["==", "!=", "==", "<", ">"] if signed(t) else ["==", "!="])), eo
         if c == "matches":
             vs = [v for v in env.vars() if kind(v.ty) in ("en", "opt", "res") or is_int(v.ty)]
             if vs:
