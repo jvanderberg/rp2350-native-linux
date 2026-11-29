@@ -1,1 +1,0 @@
-rsc-unsupported|error: an enum struct variant in a constant is not supported in rsc

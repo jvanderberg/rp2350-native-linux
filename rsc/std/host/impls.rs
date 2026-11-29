@@ -1,7 +1,8 @@
 //! Host-only impls of core traits: what rsc provides as compiler-known
-//! formatting (Display/Debug of String, Vec, Box).
+//! formatting (Display/Debug of String, Vec, Box) and Option's Default.
 
 use crate::boxed::Box;
+use crate::option::Option;
 use crate::string::String;
 use crate::vec::Vec;
 use core::fmt;
@@ -36,3 +37,8 @@ impl<T: fmt::Debug> fmt::Debug for Box<T> {
     }
 }
 
+impl<T> Default for Option<T> {
+    fn default() -> Option<T> {
+        Option::None
+    }
+}

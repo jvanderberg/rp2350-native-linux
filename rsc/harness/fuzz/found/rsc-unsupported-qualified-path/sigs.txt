@@ -1,1 +1,0 @@
-rsc-unsupported|error: a qualified path is not supported in rsc

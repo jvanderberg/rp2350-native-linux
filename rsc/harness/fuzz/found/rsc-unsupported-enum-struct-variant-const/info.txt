@@ -1,7 +1,0 @@
-class: rsc-unsupported
-signature: error: an enum struct variant in a constant is not supported in rsc
-seed: 200018 --size 1.0
-detail: /Users/joshv/.t3/worktrees/rp2350-native-linux/rsc-fuzz-0192b7fffedd234b/rsc/target/harness/fuzz-8815-911923002-517/src/m.rs:7:16: error: an enum struct variant in a constant is not supported in rsc
---- rsc stderr
-/Users/joshv/.t3/worktrees/rp2350-native-linux/rsc-fuzz-0192b7fffedd234b/rsc/target/harness/fuzz-8815-911923002-517/src/m.rs:7:16: error: an enum struct variant in a constant is not supported in rsc
-
