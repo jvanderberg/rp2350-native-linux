@@ -2205,7 +2205,15 @@ impl<'a> B<'a> {
                 self.call_into(Callee::Fn(fid), ops, dest, true, span);
             }
             _ => {
-                let fo = self.operand(f);
+                // the pointer in a local of its own, read before the
+                // arguments, as rustc's (`(w.write)(&mut w.inner, ..)`)
+                let fo = match self.operand(f) {
+                    Operand::Copy(p) | Operand::Move(p) if !p.proj.is_empty() => {
+                        let ft = self.ety(f);
+                        Operand::Move(Place::local(self.to_temp(Operand::Copy(p), ft, span)))
+                    }
+                    o => o,
+                };
                 let ops = self.operands_in_order(args);
                 let div = self.ety(e) == self.s.p.never;
                 self.call_into(Callee::Ptr(fo), ops, dest, div, span);
