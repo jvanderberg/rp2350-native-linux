@@ -2,7 +2,8 @@
 
 use super::intrinsics::{char_from_u32_unchecked, str_from_utf8_unchecked};
 use super::option::Option::{self, None, Some};
-use super::str::{decode_at, decode_before, is_char_boundary};
+use super::result::Result;
+use super::str::{decode_at, decode_before, is_char_boundary, utf8_error, Utf8Error};
 use super::vec::Vec;
 use super::clone::Clone;
 use super::cmp::{Eq, PartialEq};
@@ -14,6 +15,33 @@ use super::iter::{Extend, FromIterator, IntoIterator, Iterator};
 
 pub struct String {
     vec: Vec<u8>,
+}
+
+/// `String::from_utf8`'s error: the bytes, and why they aren't UTF-8.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FromUtf8Error {
+    bytes: Vec<u8>,
+    error: Utf8Error,
+}
+
+impl FromUtf8Error {
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    pub fn utf8_error(&self) -> Utf8Error {
+        self.error
+    }
+}
+
+impl super::fmt::Display for FromUtf8Error {
+    fn fmt(&self, f: &mut super::fmt::Formatter<'_>) -> super::fmt::Result {
+        super::fmt::Display::fmt(&self.error, f)
+    }
 }
 
 /// `c` as UTF-8 into `b`: its length.
@@ -90,6 +118,33 @@ impl String {
 
     pub unsafe fn as_mut_vec(&mut self) -> &mut Vec<u8> {
         &mut self.vec
+    }
+
+    /// alloc's: each char in order, the kept ones moved down over the
+    /// dropped.
+    pub fn retain<F: FnMut(char) -> bool>(&mut self, mut f: F) {
+        let len = self.vec.len();
+        let (mut i, mut del) = (0, 0);
+        while i < len {
+            let (c, n) = decode_at(self.vec.as_slice(), i);
+            if !f(unsafe { char_from_u32_unchecked(c) }) {
+                del += n;
+            } else if del > 0 {
+                let v = self.vec.as_mut_slice();
+                for k in 0..n {
+                    v[i - del + k] = v[i + k];
+                }
+            }
+            i += n;
+        }
+        self.vec.truncate(len - del);
+    }
+
+    pub fn from_utf8(vec: Vec<u8>) -> Result<String, FromUtf8Error> {
+        match utf8_error(vec.as_slice()) {
+            None => Result::Ok(String { vec }),
+            Some(error) => Result::Err(FromUtf8Error { bytes: vec, error }),
+        }
     }
 
     pub fn push_str(&mut self, s: &str) {

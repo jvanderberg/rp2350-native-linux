@@ -21,7 +21,7 @@ fn main() {
         "", " ", "a", "  hello  ", "\t\n x \r\n", "héllo wörld", "\u{a0}\u{3000}mid\u{2029}\u{85}", "€uro€", "🦀crab🦀",
         "abcabc", "ABCdef", "\u{200b}zero-width", "x\u{1680}",
     ];
-    let pats = ["", "a", "bc", "abc", "l", "llo", "€", "🦀", "crab", "zzz", " ", "é"];
+    let pats = ["", "a", "bc", "abc", "l", "llo", "€", "🦀", "crab", "zzz", " ", "é", "bcabc", "abcabc", "€uro€", "o€"];
     for s in strs {
         let s: &str = s;
         assert_eq!(StrExt::trim(s), s.trim(), "trim {:?}", s);
@@ -44,6 +44,30 @@ fn main() {
             assert_eq!(StrExt::contains(s, p), s.contains(p));
             assert_eq!(StrExt::starts_with(s, p), s.starts_with(p));
             assert_eq!(StrExt::ends_with(s, p), s.ends_with(p));
+            let r = match StrExt::rfind(s, p) {
+                SOption::Some(i) => Some(i),
+                SOption::None => None,
+            };
+            assert_eq!(r, s.rfind(p), "rfind {:?} {:?}", s, p);
+            // &String and &&str, as rustc's Pattern takes them
+            let o = stdlite::string::String::from(p);
+            let (a, b) = (match StrExt::find(s, &o) { SOption::Some(i) => Some(i), SOption::None => None }, s.find(&String::from(p)));
+            assert_eq!(a, b, "find &String {:?} {:?}", s, p);
+            assert_eq!(StrExt::rfind(s, &&*p).is_some(), s.rfind(&p).is_some());
+            assert_eq!(StrExt::starts_with(s, &o), s.starts_with(p));
+            assert_eq!(StrExt::ends_with(s, &&*p), s.ends_with(&p));
+        }
+        // char patterns: every char of every test string, and some absent
+        let mut cs: Vec<char> = strs.iter().flat_map(|t| t.chars()).collect();
+        cs.extend(['q', '\0', '\u{10ffff}', 'é']);
+        for c in cs {
+            let f = match StrExt::find(s, c) { SOption::Some(i) => Some(i), SOption::None => None };
+            assert_eq!(f, s.find(c), "find {:?} {:?}", s, c);
+            let r = match StrExt::rfind(s, c) { SOption::Some(i) => Some(i), SOption::None => None };
+            assert_eq!(r, s.rfind(c), "rfind {:?} {:?}", s, c);
+            assert_eq!(StrExt::contains(s, c), s.contains(c), "contains {:?} {:?}", s, c);
+            assert_eq!(StrExt::starts_with(s, c), s.starts_with(c), "starts_with {:?} {:?}", s, c);
+            assert_eq!(StrExt::ends_with(s, c), s.ends_with(c), "ends_with {:?} {:?}", s, c);
         }
         for t in strs {
             assert_eq!(StrExt::eq_ignore_ascii_case(s, t), s.eq_ignore_ascii_case(t));
