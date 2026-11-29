@@ -106,11 +106,10 @@ impl Sema {
             self.mods[0].file = pf.file;
             ScopeId(1)
         } else {
-            self.init_prelude();
-            let root_scope = self.new_scope(None, ModId(0));
-            self.mods.push(ModInfo { scope: root_scope, parent: None, path: String::new(), file: pf.file });
-            self.init_std(ast);
-            root_scope
+            match self.std_from_source(ast, pf) {
+                Some(sc) => sc,
+                None => return,
+            }
         };
         // `#![allow(overflowing_literals)]`, last in its list (the only lint
         // level rsc reads; an item's or block's `allow` is not, nor another
@@ -136,7 +135,29 @@ impl Sema {
         }
     }
 
+    /// std from the embedded source (host only: `-Z std=source`, `-Z
+    /// build-std` and the tests): the prelude, the crate's root scope and
+    /// std's items.
+    #[cfg(not(feature = "board"))]
+    fn std_from_source(&mut self, ast: &Ast, pf: &crate::syntax::ParsedFile) -> Option<ScopeId> {
+        self.init_prelude();
+        let root_scope = self.new_scope(None, ModId(0));
+        self.mods.push(ModInfo { scope: root_scope, parent: None, path: String::new(), file: pf.file });
+        self.init_std(ast);
+        Some(root_scope)
+    }
+
+    /// The board's std is always std.rmeta's (the driver's open_std names
+    /// a missing RUNTIME/std.rmeta), so the embedded std's collection is
+    /// not in its build.
+    #[cfg(feature = "board")]
+    fn std_from_source(&mut self, _: &Ast, pf: &crate::syntax::ParsedFile) -> Option<ScopeId> {
+        self.error(pf.file, Sp::default(), None, String::from("std.rmeta: not imported"));
+        None
+    }
+
     /// Option, Result and the primitive types, in the prelude scope.
+    #[cfg(not(feature = "board"))]
     fn init_prelude(&mut self) {
         let pre = self.new_scope(None, ModId(0));
         self.prelude = pre;
@@ -175,6 +196,7 @@ impl Sema {
     /// `core`, the same module) with `fmt::{Display, Debug, Formatter,
     /// Result, Error}` and `process::exit`. Everything else under `std` is
     /// "not supported".
+    #[cfg(not(feature = "board"))]
     fn init_std(&mut self, ast: &Ast) {
         let f = FileId(0);
         let sp = Sp::default();
