@@ -157,14 +157,16 @@ pub fn finish_synthesized_fns(s: &mut Sema, sink: &mut dyn crate::sema::BodySink
     let ast = Ast::new();
     let t = Tables::default();
     // the instances these need may need more synthesized fns, and so on
+    // (and std-lite bodies they need, checked here)
     loop {
         build_synthesized(s, sink, &ast, &t);
-        if s.errors > 0 || s.inst_queue.is_empty() {
+        if s.errors > 0 || (s.inst_queue.is_empty() && s.queue_done == s.queue.len()) {
             break;
         }
-        let (n, built) = (s.synth.len(), s.instances_built);
+        let (n, built, q) = (s.synth.len(), s.instances_built, s.queue_done);
+        s.check_queued(sink);
         s.flush_all(sink);
-        if s.synth.len() == n && s.instances_built == built {
+        if s.synth.len() == n && s.instances_built == built && s.queue_done == q {
             break;
         }
     }
@@ -460,6 +462,9 @@ impl<'a> B<'a> {
                 Tgt::Fmtr(g) => b.fmtr_parts(g.clone(), span),
             }
         };
+        if let Some((pl, t)) = self.lang_fmt_place(&place, ty, span) {
+            return self.fmt_value(tgt, pl, t, debug, ret, span);
+        }
         let r = match k {
             TyKind::Ref(_, inner) if *self.s.tcx.kind(inner) == TyKind::Str => {
                 let (w, s) = scalar(self, &tgt);
@@ -541,9 +546,28 @@ impl<'a> B<'a> {
         Callee::Fn(if debug { debug_fn(self.s, ty) } else { display_fn(self.s, ty) })
     }
 
+    /// String, Vec<T> and Box<T> format as their str, `&[T]` and T
+    /// (compiler-known, rsc/std/README.md): that place and type.
+    fn lang_fmt_place(&mut self, place: &Place, ty: TyId, span: Sp) -> Option<(Place, TyId)> {
+        let TyKind::Adt(a, _) = *self.s.tcx.kind(ty) else { return None };
+        if Some(a) != self.s.lang_string && Some(a) != self.s.lang_vec && Some(a) != self.s.lang_box {
+            return None;
+        }
+        let (pl, t) = self.deref_place(place.clone(), ty, span);
+        if Some(a) == self.s.lang_vec {
+            let rt = self.ty(TyKind::Ref(Mutbl::Not, t));
+            let r = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, pl), rt, span);
+            return Some((Place::local(r), rt));
+        }
+        Some((pl, t))
+    }
+
     /// The body of Debug::fmt for the value at `val` of type `ty`.
     fn debug_body(&mut self, val: Place, ty: TyId, g: Operand, ret: Place) {
         let sp = Sp::default();
+        if let Some((pl, t)) = self.lang_fmt_place(&val, ty, sp) {
+            return self.fmt_value(Tgt::Fmtr(g), pl, t, true, Some(ret), sp);
+        }
         let p = self.s.p;
         let k = self.s.tcx.kind(ty).clone();
         let dbg_ty = self.ty(TyKind::Array(p.u32_, 8));
@@ -675,6 +699,9 @@ impl<'a> B<'a> {
         let mc = self.ast[m];
         let span = mc.sp;
         let p = self.s.p;
+        if let MacArgs::Exprs(_) | MacArgs::Repeat(..) = mc.args {
+            return self.vec_macro(dest, e, mc.args, span);
+        }
         let segs = self.ast.list(self.ast[mc.path].segs);
         let name = segs.last().map(|s| s.name);
         let name: Vec<u8> = name.map(|n| self.s.sy.get(n).to_vec()).unwrap_or_default();

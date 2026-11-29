@@ -3,7 +3,9 @@
 The standard library rsc ships (plan section 7; M5 design note
 `docs/rsc-m5-sema.md` on `rsc/sema`, section 3). It is Rust source in
 rsc's subset. Each `NAME.rs` here is the module `std::NAME`, and the
-files reach each other only through `super::` paths. Owner: workstream H.
+files reach each other only through `super::` paths. `prelude.rs` is the
+implicit prelude. rsc embeds `std/*.rs` and never reads `host/`. Owner: workstream H; the interface was agreed with E
+(2026-11-28).
 
 | File | Contents |
 |---|---|
@@ -16,7 +18,7 @@ files reach each other only through `super::` paths. Owner: workstream H.
 | `slice.rs` | `SliceExt<T>` for `[T]`: `first`, `last`, `first_mut`, `last_mut`, `get`, `get_mut`, `swap`, `reverse`, `split_at`. `SliceCopyExt<T>` (`T: Copy`): `to_vec`, `fill`, `copy_from_slice` |
 | `str.rs` | `StrExt` for `str`: `is_char_boundary`, `starts_with`, `ends_with`, `find`, `contains`, `trim`, `trim_start`, `trim_end`, `eq_ignore_ascii_case`, `to_ascii_uppercase`, `to_ascii_lowercase`, `repeat`, `to_owned`, `to_string` (`&str` patterns only); UTF-8 helpers |
 | `prelude.rs` | `Box`, `Vec`, `String`, `Option`/`Some`/`None`, `Result`/`Ok`/`Err`, `drop`, the extension traits |
-| `host/` | the host build only (not embedded): crate root, intrinsics shim, host trait impls |
+| `host/` | rustc only, never embedded: `lib.rs` (the `stdlite` crate root), `intrinsics.rs` (the shim), `fmt.rs` (core::fmt), `impls.rs` (host trait impls) |
 
 Behaviour follows std 1.97, including the observable details: panic
 messages and caller locations, drop order, and `capacity()` (RawVec's
@@ -45,8 +47,9 @@ zero-sized `T`).
 ## What rsc provides
 
 **`std::intrinsics`** is compiler-provided, std-only, and can't be named
-by user code. The names below are a proposal to agree with E.
-`host/intrinsics.rs` maps each one for rustc.
+by user code. These names and signatures were agreed with E.
+`host/intrinsics.rs` maps each one for rustc. **`std::fmt`** is rsc's
+built-in fmt module (Display, Debug, Formatter, Result, Error).
 
 | Intrinsic | Lowers to |
 |---|---|
@@ -71,7 +74,8 @@ needs no integer-to-pointer cast.
 
 **`#[track_caller]`.** The panic intrinsics, `panic!`, and `[]` on slices
 inside a `#[track_caller]` fn take the location of that fn's caller
-(transitively, as in rustc). The fns marked are Option/Result
+(transitively, as in rustc; rsc passes a hidden location argument). The
+fns marked are Option/Result
 `unwrap`/`expect`, Vec `insert`/`remove`/`split_off`/`index`/`index_mut`,
 String `truncate` and slice `swap`/`split_at`/`copy_from_slice`. Without
 this, the panic tests report a location inside std-lite, not the user's
@@ -79,25 +83,28 @@ this, the panic tests report a location inside std-lite, not the user's
 
 **Also needed from the compiler:**
 
-- **Option and Result.** `option.rs` and `result.rs` declare the enums,
-  which the host build needs and rsc may bind its lang items to. If rsc
-  keeps them built in, it should skip those declarations and their
-  derives, and accept std's inherent `impl<T> Option<T>`.
+- **Option and Result.** rsc binds its lang items to the declarations in
+  `option.rs` and `result.rs`, so there is one source of truth. Keep the
+  variant order None, Some and Ok, Err. Until step 5 has derives, rsc
+  gives their `#[derive]`s the built-in behaviour.
 - **Deref.** The lang Deref for `Box` is `Box::deref`/`deref_mut`, or
   field 0. Until rsc has Deref, `Vec` → `[T]` (`as_slice`/`as_mut_slice`)
   and `String` → `str` (`as_str`) are needed for `&v[a..b]`, `&*s`, and
   slice and `str` methods called on a Vec or String.
-- **Indexing.** `v[i]` on a Vec is `Vec::index`/`index_mut` until rsc has
-  `Index`/`IndexMut`.
+- **Indexing.** rsc lowers `v[i]` on a Vec to `*v.index(i)` or
+  `*v.index_mut(i)` until step 5 brings `Index`/`IndexMut`.
+- **Deref coercions** (also a stopgap): `&Box<T>` → `&T`,
+  `&String` → `&str` and `&Vec<T>` → `&[T]`.
 - **Formatting.** Display and Debug for `String` (as `str`), Debug for
   `Vec<T>` (as a list) and Display and Debug for `Box<T>` (as `T`) are
   compiler-known. `host/impls.rs` has the rustc equivalents.
 
 ## Testing on the host
 
-`../std-tests/run.sh` builds `host/lib.rs` as the `no_std` + `alloc`
-crate `stdlite` with the pinned rustc. It runs each program in
-`../std-tests/` against real std (the oracle) and against std-lite, with a
+The corpus is `../tests/run-pass/std_*.rs` (milestone M5), plus
+`../std-tests/str_slice_methods.rs`, which runs as the oracle only.
+`../std-tests/run.sh` builds `host/lib.rs` as the `no_std` + `alloc` crate
+`stdlite` with the pinned rustc. It runs each program against real std (the oracle) and against std-lite, with a
 wrapper that glob-imports `stdlite::prelude` over std's. It compares
 stdout, status, and the panic location and message. It also checks that
 no heap block leaks; the shim catches double frees and size mismatches.

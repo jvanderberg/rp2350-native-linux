@@ -561,8 +561,20 @@ impl<'a> B<'a> {
                             self.assign(Place::local(fl), Rvalue::Ref(BorrowKind::Fake, fp), cx.span);
                         }
                         let no = self.new_block();
+                        // A guard is lowered once per row that reaches it
+                        // (a range arm is a row in each segment it covers):
+                        // the variables its own `let`s declare get fresh
+                        // locals in each copy, so every copy has their
+                        // StorageLive, scope and drops (`var` makes them
+                        // only on first use).
+                        let declared: Vec<bool> = self.var_local.iter().map(|x| x.is_some()).collect();
                         self.push_scope();
                         self.cond(g, no);
+                        for i in 0..self.var_local.len() {
+                            if !declared.get(i).copied().unwrap_or(false) {
+                                self.var_local[i] = None;
+                            }
+                        }
                         self.guard_refs.truncate(g0);
                         // the guard passed: the fake borrows end here, and
                         // the by-value bindings' guard references are read
