@@ -1618,7 +1618,8 @@ fn unused_consts_evaluated() {
         // a form rsc can't evaluate is reported on a use only
         ("const C: i32 = { let y = 1; y };\nfn main() {}", &[]),
         ("fn main() { static A: &char = &'A'; }", &[]),
-        ("static A: &char = &'A';\nfn main() {}", &["-"]),
+        // (a reference in a static: its own data, G58)
+        ("static A: &char = &'A';\nfn main() {}", &[]),
         ("const N: usize = { let y = 1; y };\nfn main() { let _ = [0u8; N]; }", &["-"]),
     ];
     for (src, want) in cases {
