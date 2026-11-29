@@ -707,6 +707,90 @@ impl<'a, P: CharPattern> DoubleEndedIterator for RSplit<'a, P> {
     }
 }
 
+/// G55: `str::escape_default`'s: each char as `char::escape_default`
+/// (`\t \r \n \\ \' \"` escaped, 0x20..=0x7e as is, the rest as
+/// `\u{hex}`), as an iterator of chars and as Display (core's FlatMap:
+/// its size_hint, and Display one char at a time).
+#[derive(Clone)]
+pub struct EscapeDefault<'a> {
+    chars: Chars<'a>,
+    buf: [u8; 10],
+    pos: usize,
+    len: usize,
+}
+
+/// `c`'s escape into `buf`, its length.
+fn escape_char(c: char, buf: &mut [u8; 10]) -> usize {
+    let x = c as u32;
+    let e = match c {
+        '\t' => b't',
+        '\r' => b'r',
+        '\n' => b'n',
+        '\\' | '\'' | '"' => x as u8,
+        _ => 0,
+    };
+    if e != 0 {
+        buf[0] = b'\\';
+        buf[1] = e;
+        return 2;
+    }
+    if x >= 0x20 && x <= 0x7e {
+        buf[0] = x as u8;
+        return 1;
+    }
+    buf[0] = b'\\';
+    buf[1] = b'u';
+    buf[2] = b'{';
+    let mut n = 3;
+    let mut sh = 20;
+    while sh > 0 && (x >> sh) & 0xF == 0 {
+        sh -= 4;
+    }
+    loop {
+        let d = ((x >> sh) & 0xF) as u8;
+        buf[n] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+        n += 1;
+        if sh == 0 {
+            break;
+        }
+        sh -= 4;
+    }
+    buf[n] = b'}';
+    n + 1
+}
+
+impl<'a> Iterator for EscapeDefault<'a> {
+    type Item = char;
+    fn next(&mut self) -> Option<char> {
+        if self.pos == self.len {
+            match self.chars.next() {
+                Some(c) => {
+                    self.len = escape_char(c, &mut self.buf);
+                    self.pos = 0;
+                }
+                None => return None,
+            }
+        }
+        self.pos += 1;
+        Some(self.buf[self.pos - 1] as char)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let r = self.len - self.pos;
+        if self.chars.as_str().len() == 0 { (r, Some(r)) } else { (r, None) }
+    }
+}
+
+impl<'a> fmt::Display for EscapeDefault<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut it = self.clone();
+        while let Some(c) = it.next() {
+            let b = [c as u8];
+            f.write_str(unsafe { str_from_utf8_unchecked(&b) })?;
+        }
+        fmt::Result::Ok(())
+    }
+}
+
 /// `str::split_inclusive`'s.
 pub struct SplitInclusive<'a, P> {
     inner: Split<'a, P>,
@@ -845,6 +929,12 @@ pub trait StrExt: StrLike {
     fn split_inclusive<P: Pattern>(&self, pat: P) -> SplitInclusive<'_, P> {
         let s = self.__rsc_str();
         SplitInclusive { inner: Split { start: 0, end: s.len(), m: Search::new(s, pat), finished: false, trailing: false, inclusive: true } }
+    }
+
+    /// G55: as `char::escape_default`, char by char.
+    fn escape_default(&self) -> EscapeDefault<'_> {
+        let s = self.__rsc_str();
+        EscapeDefault { chars: Chars { s }, buf: [0u8; 10], pos: 0, len: 0 }
     }
 
     /// G40: each match.
