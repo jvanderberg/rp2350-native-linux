@@ -1983,8 +1983,9 @@ fn intrs_by_discriminant() {
     for (i, &k) in INTRS.iter().enumerate() {
         assert_eq!(k as usize, i, "{:?}", k);
         let last = match k {
-            SizeOf | AlignOf | Forget | PtrRead | PtrWrite | PtrAdd | SliceFromRawParts | SliceFromRawPartsMut | StrFromUtf8Unchecked | CharFromU32Unchecked | Alloc | Realloc | Dealloc | PanicStr | PanicBounds | PanicUnwrapNone | PanicUnwrapErr | PanicUnwrapErrOk => false,
-            PanicExpectErr => true,
+            SizeOf | AlignOf | Forget | PtrRead | PtrWrite | PtrAdd | SliceFromRawParts | SliceFromRawPartsMut | StrFromUtf8Unchecked | CharFromU32Unchecked | Alloc | Realloc | Dealloc | PanicStr | PanicBounds | PanicUnwrapNone | PanicUnwrapErr | PanicUnwrapErrOk | PanicExpectErr => false,
+            Read | WriteFd | Open | Close | Unlink | StdinFill | StdinConsume | StdoutWrite | StdoutTryFlush | StderrWrite | ArgsLen | Arg => false,
+            Strerror => true,
         };
         assert_eq!(last, i == INTRS.len() - 1, "{:?}", k);
     }
@@ -2111,4 +2112,28 @@ fn copy_supertrait() {
     let ok = "trait Step: Copy {}\nimpl Step for u32 {}\nstruct R<A> { lo: A }\nimpl<A: Step> R<A> { fn lo(&self) -> A { self.lo } }\nfn main() { R { lo: 1u32 }.lo(); }";
     assert!(codes(ok).is_empty(), "{:?}", codes(ok));
     assert_eq!(codes("trait Step: Copy {}\nimpl Step for String {}\nfn main() {}"), ["E0277"]);
+}
+
+/// Contract 3.5.2: the I/O intrinsics are calls of the runtime functions
+/// of their names, with their own signatures.
+#[test]
+fn sys_intrinsics() {
+    let src = "fn main() { let mut n = 0usize; unsafe { let p = std::intrinsics::rs_arg(0, &mut n as *mut usize); let _ = std::intrinsics::rs_read(0, p as *mut u8, n); } let _ = std::intrinsics::rs_close(3); std::intrinsics::rs_stdin_consume(1); let _ = std::intrinsics::rs_args_len(); }";
+    let (c, d) = run(src);
+    assert!(d.is_empty(), "{}", show(&d));
+    let c = c.unwrap();
+    let mut called = Vec::new();
+    for b in c.bodies.iter() {
+        for bl in b.blocks.iter() {
+            if let crate::ir::TermKind::Call { func: crate::ir::Callee::Fn(f), .. } = &bl.term.kind {
+                let fd = c.tcx.func(*f);
+                if fd.kind == crate::ty::FnKind::Extern {
+                    called.push((fd.symbol.clone(), fd.params.len()));
+                }
+            }
+        }
+    }
+    for (sym, n) in [("rs_arg", 2), ("rs_read", 3), ("rs_close", 1), ("rs_stdin_consume", 1), ("rs_args_len", 0)] {
+        assert!(called.iter().any(|x| x.0 == sym && x.1 == n), "{sym}: {called:?}");
+    }
 }
