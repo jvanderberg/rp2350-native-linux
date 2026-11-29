@@ -2,7 +2,7 @@
 
 use super::intrinsics::{char_from_u32_unchecked, str_from_utf8_unchecked};
 use super::option::Option::{self, None, Some};
-use super::str::{decode_before, is_char_boundary};
+use super::str::{decode_at, decode_before, is_char_boundary};
 use super::vec::Vec;
 use super::clone::Clone;
 use super::cmp::{Eq, PartialEq};
@@ -12,6 +12,29 @@ use super::convert::From;
 
 pub struct String {
     vec: Vec<u8>,
+}
+
+/// `c` as UTF-8 into `b`: its length.
+fn encode_utf8(c: u32, b: &mut [u8; 4]) -> usize {
+    if c < 0x80 {
+        b[0] = c as u8;
+        return 1;
+    }
+    let n = if c < 0x800 {
+        b[0] = 0xC0 | (c >> 6) as u8;
+        2
+    } else if c < 0x10000 {
+        b[0] = 0xE0 | (c >> 12) as u8;
+        b[1] = 0x80 | ((c >> 6) & 0x3F) as u8;
+        3
+    } else {
+        b[0] = 0xF0 | (c >> 18) as u8;
+        b[1] = 0x80 | ((c >> 12) & 0x3F) as u8;
+        b[2] = 0x80 | ((c >> 6) & 0x3F) as u8;
+        4
+    };
+    b[n - 1] = 0x80 | (c & 0x3F) as u8;
+    n
 }
 
 impl String {
@@ -78,21 +101,48 @@ impl String {
             return;
         }
         let mut b = [0u8; 4];
-        let n = if c < 0x800 {
-            b[0] = 0xC0 | (c >> 6) as u8;
-            2
-        } else if c < 0x10000 {
-            b[0] = 0xE0 | (c >> 12) as u8;
-            b[1] = 0x80 | ((c >> 6) & 0x3F) as u8;
-            3
-        } else {
-            b[0] = 0xF0 | (c >> 18) as u8;
-            b[1] = 0x80 | ((c >> 12) & 0x3F) as u8;
-            b[2] = 0x80 | ((c >> 6) & 0x3F) as u8;
-            4
-        };
-        b[n - 1] = 0x80 | (c & 0x3F) as u8;
+        let n = encode_utf8(c, &mut b);
         self.vec.extend_from_slice(&b[..n]);
+    }
+
+    /// Inserts `ch` at byte `idx` (a char boundary, as rustc's assert).
+    #[track_caller]
+    pub fn insert(&mut self, idx: usize, ch: char) {
+        if !is_char_boundary(self.as_str(), idx) {
+            panic!("assertion failed: self.is_char_boundary(idx)");
+        }
+        let mut b = [0u8; 4];
+        let n = encode_utf8(ch as u32, &mut b);
+        self.insert_bytes(idx, &b[..n]);
+    }
+
+    /// Inserts `string` at byte `idx` (a char boundary, as rustc's assert).
+    #[track_caller]
+    pub fn insert_str(&mut self, idx: usize, string: &str) {
+        if !is_char_boundary(self.as_str(), idx) {
+            panic!("assertion failed: self.is_char_boundary(idx)");
+        }
+        self.insert_bytes(idx, string.as_bytes());
+    }
+
+    fn insert_bytes(&mut self, idx: usize, bytes: &[u8]) {
+        let tail = self.vec.split_off(idx);
+        self.vec.extend_from_slice(bytes);
+        self.vec.extend_from_slice(tail.as_slice());
+    }
+
+    /// Removes and returns the char at byte `idx`: as rustc's, `self[idx..]`
+    /// first (its out-of-bounds or char-boundary panic), then a char.
+    #[track_caller]
+    pub fn remove(&mut self, idx: usize) -> char {
+        if self.as_str()[idx..].len() == 0 {
+            panic!("cannot remove a char from the end of a string");
+        }
+        let (c, n) = decode_at(self.vec.as_slice(), idx);
+        for _ in 0..n {
+            self.vec.remove(idx);
+        }
+        unsafe { char_from_u32_unchecked(c) }
     }
 
     pub fn pop(&mut self) -> Option<char> {
