@@ -318,12 +318,14 @@ impl Sema {
             }
         }
         // the compiler-bound traits, in the prelude
-        for (m, n) in [(&b"clone"[..], &b"Clone"[..]), (b"cmp", b"PartialEq"), (b"cmp", b"Eq")] {
+        for (m, n) in [(&b"clone"[..], &b"Clone"[..]), (b"cmp", b"PartialEq"), (b"cmp", b"Eq"), (b"cmp", b"PartialOrd"), (b"cmp", b"Ord")] {
             if let Some(Def::Trait(t)) = item(self, m, n, Ns::Type) {
                 match n {
                     b"Clone" => self.clone_trait = Some(t),
                     b"PartialEq" => self.peq_trait = Some(t),
-                    _ => self.eq_trait = Some(t),
+                    b"Eq" => self.eq_trait = Some(t),
+                    b"PartialOrd" => self.pord_trait = Some(t),
+                    _ => self.ord_trait = Some(t),
                 }
                 let s = self.sy.intern(n);
                 self.define(pre, s, Ns::Type, Def::Trait(t), f, sp);
@@ -338,6 +340,9 @@ impl Sema {
                 }
             }
         }
+        if let Some(Def::Adt(a)) = item(self, b"cmp", b"Ordering", Ns::Type) {
+            self.ordering = Some(a);
+        }
         // `drop(x)` is a builder intrinsic (std::mem::drop's body is `{}`)
         if let Some(Def::Fn(md)) = item(self, b"mem", b"drop", Ns::Value) {
             self.mem_drop = Some(md);
@@ -345,25 +350,31 @@ impl Sema {
     }
 
     /// The derived impls' requirements, as rustc checks them where the
-    /// type is defined: each field's type implements the trait, the
-    /// ADT's parameters assumed to (derive's bounds). Clone and Eq: E0277;
-    /// PartialEq: E0369.
+    /// type is defined: each field's type implements the trait, and the
+    /// type its supertraits (PartialOrd and Eq: PartialEq; Ord: Eq and
+    /// PartialOrd), the ADT's parameters assumed to (derive's bounds).
+    /// PartialEq's fields: E0369; the rest E0277.
     fn check_derives(&mut self, a0: usize) {
+        let (peq, eq, pord, ord) = (self.peq_trait, self.eq_trait, self.pord_trait, self.ord_trait);
         for a in a0..self.tcx.adts.len() {
             let info = &self.adtinfo[a];
             let n = info.params;
             let copy = info.copy_params;
-            let mut want: Vec<(u32, bool)> = Vec::new();
-            for (on, tr, peq) in [(info.derive_clone, self.clone_trait, false), (info.derive_eq, self.peq_trait, true), (info.derive_total_eq, self.eq_trait, false)] {
-                if let (true, Some(tr)) = (on, tr) {
-                    want.push((tr, peq));
-                }
-            }
+            // (derived, its trait, the supertraits it needs of the type)
+            let list = [
+                (info.derive_clone, self.clone_trait, [None, None]),
+                (info.derive_eq, peq, [None, None]),
+                (info.derive_total_eq, eq, [peq, None]),
+                (info.derive_pord, pord, [peq, None]),
+                (info.derive_ord, ord, [eq, pord]),
+            ];
+            let want: Vec<(u32, [Option<u32>; 2])> = list.iter().filter_map(|&(on, tr, sup)| if on { tr.map(|t| (t, sup)) } else { None }).collect();
             if want.is_empty() {
                 continue;
             }
             let (file, sp) = (self.tcx.adts[a].file, self.tcx.adts[a].span);
             let args: Vec<TyId> = (0..n).map(|i| self.ty(TyKind::Param(i))).collect();
+            let me = self.ty(TyKind::Adt(AdtId(a as u32), args.clone()));
             let fts: Vec<TyId> = {
                 let def = &self.tcx.adts[a];
                 let mut out = Vec::new();
@@ -374,24 +385,51 @@ impl Sema {
                 }
                 out.into_iter().map(|(v, i)| self.tcx.field_ty(AdtId(a as u32), &args, v, i)).collect()
             };
-            for (tr, peq) in want {
-                let env: Vec<Bound> = args.iter().map(|&p| Bound { ty: p, tr, args: if peq { alloc::vec![p] } else { Vec::new() } }).collect();
+            for (tr, sup) in want {
+                // derive's `T: Trait` bounds (and their supertraits)
+                let mut env: Vec<Bound> = Vec::new();
+                for &p in args.iter() {
+                    for t in core::iter::once(tr).chain(sup.into_iter().flatten()) {
+                        env.push(Bound { ty: p, tr: t, args: self.rhs_self(t, p) });
+                    }
+                }
+                for st in sup.into_iter().flatten() {
+                    let sa = self.rhs_self(st, me);
+                    if self.select(me, st, &sa, &env, copy).is_none() {
+                        let m = self.unmet(me, st);
+                        self.error(file, sp, Some("E0277"), m);
+                    }
+                }
                 for &ft in fts.iter() {
-                    let fa: Vec<TyId> = if peq { alloc::vec![ft] } else { Vec::new() };
+                    let fa = self.rhs_self(tr, ft);
                     if self.select(ft, tr, &fa, &env, copy).is_some() {
                         continue;
                     }
-                    let ts = self.ty_str(ft);
-                    let m = if peq {
-                        cat(&["binary operation `==` cannot be applied to type `", &ts, "`"])
+                    if Some(tr) == peq {
+                        let m = cat(&["binary operation `==` cannot be applied to type `", &self.ty_str(ft), "`"]);
+                        self.error(file, sp, Some("E0369"), m);
                     } else {
-                        cat(&["the trait bound `", &ts, ": ", self.sy.str(self.traits[tr as usize].name), "` is not satisfied"])
-                    };
-                    self.error(file, sp, Some(if peq { "E0369" } else { "E0277" }), m);
+                        let m = self.unmet(ft, tr);
+                        self.error(file, sp, Some("E0277"), m);
+                    }
                     break;
                 }
             }
         }
+    }
+
+    /// A comparison trait's `Rhs = Self` argument (`[t]`), else none.
+    fn rhs_self(&self, tr: u32, t: TyId) -> Vec<TyId> {
+        if self.traits[tr as usize].generics == 1 { alloc::vec![t] } else { Vec::new() }
+    }
+
+    /// rustc's E0277 message for `t: tr` unmet.
+    fn unmet(&mut self, t: TyId, tr: u32) -> String {
+        let ts = self.ty_str(t);
+        if Some(tr) == self.peq_trait || Some(tr) == self.pord_trait {
+            return cat(&["can't compare `", &ts, "` with `", &ts, "`"]);
+        }
+        cat(&["the trait bound `", &ts, ": ", self.sy.str(self.traits[tr as usize].name), "` is not satisfied"])
     }
 
     /// A synthetic struct for the runtime records the IR builds.
@@ -409,7 +447,7 @@ impl Sema {
             file: FileId(0),
             generics: 0,
         });
-        self.adtinfo.push(AdtInfo { derive_debug: false, derive_eq: false, derive_clone: false, derive_total_eq: false, ctors: alloc::vec![CtorKind::Named], params: 0, lifetimes: 0, copy_params: 0 });
+        self.adtinfo.push(AdtInfo { derive_debug: false, derive_eq: false, derive_clone: false, derive_total_eq: false, derive_pord: false, derive_ord: false, ctors: alloc::vec![CtorKind::Named], params: 0, lifetimes: 0, copy_params: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }
 
@@ -882,7 +920,7 @@ impl Sema {
     #[allow(clippy::too_many_arguments)]
     fn new_adt(&mut self, ast: &Ast, it: ItemId, name: Sym, kind: AdtKind, vs: Vec<(Sym, i64)>, ctors: Vec<CtorKind>, file: FileId) -> AdtId {
         let item = ast[it];
-        let (mut debug, mut copy, mut eq, mut clone, mut total) = (false, false, false, false, false);
+        let (mut debug, mut copy, mut eq, mut clone, mut total, mut pord, mut ord) = (false, false, false, false, false, false, false);
         for a in ast.list(item.attrs) {
             if let AttrKind::Normal { meta: Some(m), .. } = a.kind {
                 if let Meta::List(p, list) = ast[m] {
@@ -897,6 +935,8 @@ impl Sema {
                                         b"PartialEq" => eq = true,
                                         b"Clone" => clone = true,
                                         b"Eq" => total = true,
+                                        b"PartialOrd" => pord = true,
+                                        b"Ord" => ord = true,
                                         _ => {}
                                     }
                                 }
@@ -908,7 +948,7 @@ impl Sema {
         }
         let variants = vs.into_iter().map(|(n, d)| VariantDef { name: n, fields: Vec::new(), discr: d }).collect();
         self.tcx.adts.push(AdtDef { name, kind, variants, is_copy: copy, has_drop: false, drop_fn: None, span: item.sp, file, generics: 0 });
-        self.adtinfo.push(AdtInfo { derive_debug: debug, derive_eq: eq, derive_clone: clone, derive_total_eq: total, ctors, params: 0, lifetimes: 0, copy_params: 0 });
+        self.adtinfo.push(AdtInfo { derive_debug: debug, derive_eq: eq, derive_clone: clone, derive_total_eq: total, derive_pord: pord, derive_ord: ord, ctors, params: 0, lifetimes: 0, copy_params: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }
 

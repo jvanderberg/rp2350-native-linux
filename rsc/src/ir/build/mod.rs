@@ -14,9 +14,11 @@ mod eq;
 mod fmt;
 mod intrinsics;
 mod matches;
+mod ord;
 
 pub use clone::clone_fn;
 pub use eq::eq_fn;
+pub use ord::cmp_fn;
 pub use drop::{drop_glue, drops_to_calls};
 pub use fmt::{debug_fn, display_fn, finish_synthesized_fns, fmt_impl_fn, str_eq_fn};
 
@@ -1489,6 +1491,8 @@ impl<'a> B<'a> {
                 // `a == b` of different types (a user `PartialEq<B> for A`)
                 let rv = if matches!(op, AB::Eq | AB::Ne) && at != bt && !self.is_slice_ref_ty(at) && !self.is_slice_ref_ty(bt) {
                     self.peq_call(op == AB::Ne, oa, ob, at, bt, span)
+                } else if matches!(op, AB::Lt | AB::Le | AB::Gt | AB::Ge) && at != bt {
+                    self.pord_call(op, oa, ob, at, bt, span)
                 } else {
                     self.binop(op, oa, ob, at, span)
                 };
@@ -1765,8 +1769,7 @@ impl<'a> B<'a> {
             if let TyKind::Ref(_, inner) = k {
                 if *self.s.tcx.kind(inner) == TyKind::Str {
                     if !matches!(bop, BinOp::Eq | BinOp::Ne) {
-                        self.s.unsupported(self.file, span, "ordering of `&str`");
-                        return Rvalue::Use(self.c_bool(false));
+                        return self.pord_call(op, a, b, ty, ty, span);
                     }
                     let f = self.str_eq_fn();
                     let r = self.call(f, alloc::vec![a, b], span);
@@ -1787,8 +1790,7 @@ impl<'a> B<'a> {
                     }
                 }
                 if !matches!(bop, BinOp::Eq | BinOp::Ne) {
-                    self.s.unsupported(self.file, span, "this comparison");
-                    return Rvalue::Use(self.c_bool(false));
+                    return self.pord_call(op, a, b, ty, ty, span);
                 }
                 return self.peq_call(bop == BinOp::Ne, a, b, ty, ty, span);
             }
@@ -2033,6 +2035,29 @@ impl<'a> B<'a> {
         } else {
             Rvalue::Use(Operand::Move(Place::local(r)))
         }
+    }
+
+    /// `a < b` (and `<=`, `>`, `>=`) through `PartialOrd::lt` (`le`, ..)
+    /// with `a: at`, `b: bt`, borrowed: a user impl's, or the default
+    /// body over the compiler-known `rs.pcmp.N`.
+    fn pord_call(&mut self, op: AB, a: Operand, b: Operand, at: TyId, bt: TyId, span: Sp) -> Rvalue {
+        let x = self.op_place(a, at, span);
+        let y = self.op_place(b, bt, span);
+        let Some(tr) = self.s.pord_trait else { return Rvalue::Use(self.c_bool(false)) };
+        let item = match op {
+            AB::Lt => 1,
+            AB::Le => 2,
+            AB::Gt => 3,
+            _ => 4,
+        };
+        let decl = self.s.traits[tr as usize].items[item].decl;
+        let c = self.s.callee(decl, alloc::vec![at, bt]);
+        let (ra, rb) = (self.ty(TyKind::Ref(Mutbl::Not, at)), self.ty(TyKind::Ref(Mutbl::Not, bt)));
+        let pa = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, x), ra, span);
+        let pb = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, y), rb, span);
+        let r = self.temp(self.s.p.bool_, span);
+        self.call_into(c, alloc::vec![Operand::Move(Place::local(pa)), Operand::Move(Place::local(pb))], Place::local(r), false, span);
+        Rvalue::Use(Operand::Move(Place::local(r)))
     }
 
     fn method_call(&mut self, dest: Place, e: ExprId, mc: ast::MethodCallId) {

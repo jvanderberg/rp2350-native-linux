@@ -192,6 +192,7 @@ fn build_synthesized(s: &mut Sema, sink: &mut dyn crate::sema::BodySink, ast: &A
             FnSrc::DropGlue(ty) => super::drop::build_drop_glue(s, ast, t, f, ty),
             FnSrc::StrEq => build_str_eq(s, ast, t, f),
             FnSrc::Eq(ty) => super::eq::build_eq(s, ast, t, f, ty),
+            FnSrc::Cmp(ty, partial) => super::ord::build_cmp(s, ast, t, f, ty, partial),
             FnSrc::Clone(ty) => super::clone::build_clone(s, ast, t, f, ty),
             _ => continue,
         };
