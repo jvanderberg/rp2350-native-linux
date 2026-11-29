@@ -232,7 +232,10 @@ pub static CMP: &[u8] = squeezed!(CMP_SRC);
 /// autoderef of a type with a Deref impl call `deref` (`deref_mut` where
 /// the place is used mutably); `x[i]` of a type with an Index impl calls
 /// `index` (`index_mut`). References, raw pointers, arrays and slices are
-/// built in; Box's deref is its pointer's.
+/// built in; Box's deref is its pointer's. The operator traits (Add, Sub,
+/// Mul, Div, Rem, Neg, Not and the *Assign ones), in core's shapes; each
+/// one's method is its only item (called by path or method syntax until
+/// typeck dispatches the operators to them).
 const OPS_SRC: &[u8] = b"
 pub trait Deref {
     type Target: ?Sized;
@@ -249,6 +252,49 @@ pub trait Index<Idx: ?Sized> {
 pub trait IndexMut<Idx: ?Sized>: Index<Idx> {
     #[track_caller]
     fn index_mut(&mut self, index: Idx) -> &mut Self::Output;
+}
+pub trait Add<Rhs = Self> {
+    type Output;
+    fn add(self, rhs: Rhs) -> Self::Output;
+}
+pub trait Sub<Rhs = Self> {
+    type Output;
+    fn sub(self, rhs: Rhs) -> Self::Output;
+}
+pub trait Mul<Rhs = Self> {
+    type Output;
+    fn mul(self, rhs: Rhs) -> Self::Output;
+}
+pub trait Div<Rhs = Self> {
+    type Output;
+    fn div(self, rhs: Rhs) -> Self::Output;
+}
+pub trait Rem<Rhs = Self> {
+    type Output;
+    fn rem(self, rhs: Rhs) -> Self::Output;
+}
+pub trait Neg {
+    type Output;
+    fn neg(self) -> Self::Output;
+}
+pub trait Not {
+    type Output;
+    fn not(self) -> Self::Output;
+}
+pub trait AddAssign<Rhs = Self> {
+    fn add_assign(&mut self, rhs: Rhs);
+}
+pub trait SubAssign<Rhs = Self> {
+    fn sub_assign(&mut self, rhs: Rhs);
+}
+pub trait MulAssign<Rhs = Self> {
+    fn mul_assign(&mut self, rhs: Rhs);
+}
+pub trait DivAssign<Rhs = Self> {
+    fn div_assign(&mut self, rhs: Rhs);
+}
+pub trait RemAssign<Rhs = Self> {
+    fn rem_assign(&mut self, rhs: Rhs);
 }
 ";
 
