@@ -919,6 +919,29 @@ fn std_refs_have_bodies() {
     }
 }
 
+/// A guard is lowered once, not once per literal case of the arms after
+/// it (fuzz rsc-bloat-match-guard-dup): the rows from the first that
+/// doesn't test the switch's place are compiled where the earlier ones
+/// fail (with a catch-all among them, so no exhaustiveness error can come
+/// from them); without one, each case keeps its copy.
+#[test]
+fn match_guard_once() {
+    let src = |tail: &str| std::format!("fn g(x: i8) -> bool {{ x > 3 }}
+fn late(x: i8) -> u64 {{
+    match x {{ 1 => 1, p if g(p) => 2, 9 | 10 | 11 | 12 => 4, {tail} }}
+}}
+fn main() {{ late(5); }}");
+    let calls = |t: &str| {
+        let at = t.find("fn rs.late(").unwrap_or_else(|| panic!("no late in:\n{t}"));
+        let f = &t[at..at + t[at..].find("\n}\n").unwrap()];
+        f.matches("rs.g(").count()
+    };
+    assert_eq!(calls(&ir(&src("_ => 3"))), 1);
+    // `i8::MIN..=0 | 2..=8 | 13..` with no catch-all: the guard's copies
+    // stay (the tail's tree must know what `1` matched)
+    assert!(calls(&ir(&src("i8::MIN..=0 => 5, 2..=8 => 6, 13.. => 7"))) > 1);
+}
+
 /// rustc's tests/ui/pattern/complexity_limit.rs, without its unstable
 /// limit attribute (stable rustc then runs for minutes): 30 independent
 /// bool fields. rsc stops at its own limit with rustc's message.
