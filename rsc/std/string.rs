@@ -10,7 +10,7 @@ use super::ops::{Add, AddAssign, Deref};
 use super::default::Default;
 use super::convert::From;
 use super::fmt::Display;
-use super::iter::{Extend, FromIterator, Iterator};
+use super::iter::{Extend, FromIterator, IntoIterator, Iterator};
 
 pub struct String {
     vec: Vec<u8>,
@@ -264,8 +264,8 @@ impl<'a> AddAssign<&'a str> for String {
 /// Room for size_hint's lower bound (in bytes, as alloc's), then a push
 /// of each char.
 impl Extend<char> for String {
-    fn extend<I: Iterator<Item = char>>(&mut self, iter: I) {
-        let mut it = iter;
+    fn extend<I: IntoIterator<Item = char>>(&mut self, iter: I) {
+        let mut it = iter.into_iter();
         let (lower, _) = it.size_hint();
         self.reserve(lower);
         while let Some(c) = it.next() {
@@ -275,8 +275,8 @@ impl Extend<char> for String {
 }
 
 impl<'a> Extend<&'a char> for String {
-    fn extend<I: Iterator<Item = &'a char>>(&mut self, iter: I) {
-        let mut it = iter;
+    fn extend<I: IntoIterator<Item = &'a char>>(&mut self, iter: I) {
+        let mut it = iter.into_iter();
         let (lower, _) = it.size_hint();
         self.reserve(lower);
         while let Some(c) = it.next() {
@@ -286,8 +286,8 @@ impl<'a> Extend<&'a char> for String {
 }
 
 impl<'a> Extend<&'a str> for String {
-    fn extend<I: Iterator<Item = &'a str>>(&mut self, iter: I) {
-        let mut it = iter;
+    fn extend<I: IntoIterator<Item = &'a str>>(&mut self, iter: I) {
+        let mut it = iter.into_iter();
         while let Some(s) = it.next() {
             self.push_str(s);
         }
@@ -295,8 +295,8 @@ impl<'a> Extend<&'a str> for String {
 }
 
 impl Extend<String> for String {
-    fn extend<I: Iterator<Item = String>>(&mut self, iter: I) {
-        let mut it = iter;
+    fn extend<I: IntoIterator<Item = String>>(&mut self, iter: I) {
+        let mut it = iter.into_iter();
         while let Some(s) = it.next() {
             self.push_str(s.as_str());
         }
@@ -304,7 +304,7 @@ impl Extend<String> for String {
 }
 
 impl FromIterator<char> for String {
-    fn from_iter<I: Iterator<Item = char>>(iter: I) -> String {
+    fn from_iter<I: IntoIterator<Item = char>>(iter: I) -> String {
         let mut buf = String::new();
         buf.extend(iter);
         buf
@@ -312,7 +312,7 @@ impl FromIterator<char> for String {
 }
 
 impl<'a> FromIterator<&'a char> for String {
-    fn from_iter<I: Iterator<Item = &'a char>>(iter: I) -> String {
+    fn from_iter<I: IntoIterator<Item = &'a char>>(iter: I) -> String {
         let mut buf = String::new();
         buf.extend(iter);
         buf
@@ -320,7 +320,7 @@ impl<'a> FromIterator<&'a char> for String {
 }
 
 impl<'a> FromIterator<&'a str> for String {
-    fn from_iter<I: Iterator<Item = &'a str>>(iter: I) -> String {
+    fn from_iter<I: IntoIterator<Item = &'a str>>(iter: I) -> String {
         let mut buf = String::new();
         buf.extend(iter);
         buf
@@ -329,8 +329,8 @@ impl<'a> FromIterator<&'a str> for String {
 
 /// The first String's buffer, with the rest appended (alloc's).
 impl FromIterator<String> for String {
-    fn from_iter<I: Iterator<Item = String>>(iter: I) -> String {
-        let mut it = iter;
+    fn from_iter<I: IntoIterator<Item = String>>(iter: I) -> String {
+        let mut it = iter.into_iter();
         match it.next() {
             None => String::new(),
             Some(mut buf) => {
