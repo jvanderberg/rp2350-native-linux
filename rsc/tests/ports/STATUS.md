@@ -18,6 +18,18 @@ Columns:
   tests/ports/run.sh NAME`); each one's header names the gaps it works
   around.
 
+## Summary (plan head c281289, preview = + rsc6/std 46e0e1d, rsc6/sema b8f3fd4, rsc6/codegen e0a91b6)
+
+- 23 programs, 3,500 lines. All 23 compile under rustc with deterministic output.
+- **"A simple program just works": 0 of 23 at the plan head, 1 of 23 on
+  the preview (asteroids).**
+- With their gaps worked around (wa/), **23 of 23 match the oracle**
+  byte for byte and in exit status. There's no wrong output yet; every
+  failure is a reject or an internal error (ICE1, ICE2).
+- Most-hit gaps (number of programs): S37 str methods 23 (fixed in
+  flight), P7 join/concat 10, R1 `a..=b` as a value 5, P12 FromStr for
+  f64 4, then P4, P5, P20, P23 at 3 each.
+
 | Program | Lines | Kind | rustc | rsc (plan) | rsc (preview) | wa | Gaps |
 |---|---|---|---|---|---|---|---|
 | wc | 83 | text tool, stdin, args | ok | reject | reject | ok | S37, P8 |
