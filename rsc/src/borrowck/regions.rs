@@ -409,12 +409,35 @@ impl<'a> Gen<'_, 'a> {
                 self.out.cons.push((target, ri));
             }
         }
-        // The type written must be well-formed (rustc proves the user
-        // type's WF): in each `&'x T`, T's regions written outlive the 'x
-        // written (`Option<&'b &'a u32>` needs 'a: 'b). Between written
-        // regions only: inferred slots are left to the relations above.
+        self.wf_written(r.ty, slots);
+    }
+
+    /// `let _: T = place;` (AscribePlace): the place's type is a subtype
+    /// of the type written, slot by slot by variance (rustc's
+    /// AscribeUserType with Covariant). Unwritten slots relate to nothing.
+    fn ascribe_place(&mut self, p: &Place, slots: &[u32]) {
+        let Some(r) = self.pty(p) else { return };
+        if slots.len() != places::nregions(self.cx.tcx, r.ty) as usize {
+            self.rep.unchecked(UNCHECKED_TYPE, self.cx.body.span, "unchecked: a type annotation borrowck can't follow");
+            return;
+        }
+        let start = self.cx.pool.len() as u32;
+        for &u in slots {
+            let x = self.written(u).unwrap_or(NONE);
+            self.cx.pool.push(x);
+        }
+        let w = Rty { ty: r.ty, src: Src::Pool(start), off: 0 };
+        self.rel(Some(r), Some(w), Variance::Co);
+        self.wf_written(r.ty, slots);
+    }
+
+    /// The type written must be well-formed (rustc proves the user type's
+    /// WF): in each `&'x T`, T's regions written outlive the 'x written
+    /// (`Option<&'b &'a u32>` needs 'a: 'b). Between written regions only:
+    /// inferred slots are left to the relations.
+    fn wf_written(&mut self, ty: crate::ty::TyId, slots: &[u32]) {
         let mut refs = Vec::new();
-        places::ref_outlives(self.cx.tcx, r.ty, 0, &mut refs);
+        places::ref_outlives(self.cx.tcx, ty, 0, &mut refs);
         for (x, lo, hi) in refs {
             let Some(outer) = self.written(slots[x as usize]) else { continue };
             for j in lo..hi {
@@ -636,6 +659,7 @@ pub fn constraints<'a>(cx: &mut Cx<'a>, rep: &mut Report) -> Constraints<'a> {
                 StmtKind::Assign(p, rv) => g.assign(point, p, rv),
                 StmtKind::Ascribe(l, slots) => g.ascribe(*l, slots),
                 StmtKind::AscribeCall { lts, targs } => asc = Some((&lts[..], &targs[..])),
+                StmtKind::AscribePlace(p, slots) => g.ascribe_place(p, slots),
                 _ => {}
             }
             col.point(body, &lrow, bb, idx, point);

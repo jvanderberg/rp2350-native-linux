@@ -786,6 +786,18 @@ impl Parser {
             self.expect(")");
             return StmtKind::Ascribe(l, slots);
         }
+        if self.eat("AscribePlace") {
+            // `AscribePlace(_1.0, 0, 2, none)`: a place, then Ascribe's
+            // slots.
+            self.expect("(");
+            let p = self.place();
+            let mut slots = Vec::new();
+            while self.eat(",") {
+                slots.push(if self.eat("none") { u32::MAX } else { self.num() as u32 });
+            }
+            self.expect(")");
+            return StmtKind::AscribePlace(p, slots);
+        }
         if self.eat("AscribeCall") {
             // `AscribeCall([none, 0], [[], [2]])`: the lifetimes written,
             // then each type argument's region slots, as Ascribe's.

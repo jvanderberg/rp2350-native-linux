@@ -78,9 +78,10 @@ rejects; these were filed under fn pointers before, wrongly):
 `let _: T<'x> = place;` is lowered as `FakeRead(place)` alone, so the
 annotation never reaches borrowck. rustc ascribes the place covariantly
 (its type a subtype of the one written; a `let x: T` local's ascription
-is invariant, which is what `Ascribe` does). Needs an ascription of a
-place with variance (proposed: `StmtKind::AscribePlace(Place,
-Vec<u32>)`; contract and borrowck's use G, emitting it E).
+is invariant, which is what `Ascribe` does). Waiting for sema to emit
+`StmtKind::AscribePlace(place, slots)` for them: the contract (07cd7f7)
+and borrowck's use (the place's type a subtype of the one written, by
+variance, plus the written type's WF) are in.
 
 `rustc_nll_user_annotations_inherent_associated_constants` and
 `rustc_nll_user_annotations_wf_self_type`: rustc rejects.
