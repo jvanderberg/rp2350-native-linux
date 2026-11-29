@@ -387,6 +387,18 @@ impl<'t> Cx<'t> {
         }
     }
 
+    /// `size_of::<t>()` or `align_of::<t>()`.
+    fn null_op(&mut self, op: NullOp, t: TyId) -> R<u32> {
+        let l = self.lay.of(self.tcx, t);
+        if l.class == Class::Unsized {
+            return Err(err("size_of or align_of an unsized type"));
+        }
+        Ok(match op {
+            NullOp::SizeOf => l.size,
+            NullOp::AlignOf => l.align,
+        })
+    }
+
     fn field_off(&mut self, t: TyId, v: Option<u32>, n: u32) -> R<u32> {
         let l = self.lay.of(self.tcx, t);
         let offs = if l.tag.is_some() {
@@ -1024,7 +1036,12 @@ impl<'c, 't> Fx<'c, 't> {
             return Ok(());
         }
         match rv {
-            Rvalue::NullaryOp(..) => Err(err("NullaryOp: not lowered yet")),
+            Rvalue::NullaryOp(op, t) => {
+                let v = self.cx.null_op(*op, *t)?;
+                let rd = self.dst(p);
+                self.a.mov32(ANY, rd, v);
+                self.store_place(p, rd, R1)
+            }
             Rvalue::Use(op) => {
                 if dl.in_regs() {
                     self.load_op(op, R0, R1)?;
@@ -1183,6 +1200,12 @@ impl<'c, 't> Fx<'c, 't> {
     }
 
     fn aggregate(&mut self, p: &Place, dt: TyId, k: &AggKind, ops: &[Operand]) -> R<()> {
+        if let AggKind::FatPtr(_) = k {
+            let [d, n] = ops else { return Err(err("a fat pointer from other than [data, len]")) };
+            self.load_op(d, R0, R12)?;
+            self.load_op(n, R1, R12)?;
+            return self.store_place(p, R0, R1);
+        }
         let v = match k {
             AggKind::Adt(_, v, _) => Some(*v),
             _ => None,
@@ -1361,8 +1384,36 @@ impl<'c, 't> Fx<'c, 't> {
         self.a.mov(ANY, rd, Op2::Imm(0));
     }
 
+    /// p = a.add(b): a raw pointer plus a count of its pointee.
+    fn offset(&mut self, p: &Place, a: &Operand, b: &Operand) -> R<()> {
+        let t = self.op_ty(a)?;
+        let e = pointee(self.cx, t)?;
+        let es = self.l(e).size;
+        let rd = self.dst(p);
+        let ra = self.src(a, R0)?;
+        match self.imm_of(b)? {
+            Some(n) => self.add_imm(rd, ra, n.wrapping_mul(es) as i32),
+            None => {
+                let rb = self.src(b, R2)?;
+                if es == 0 {
+                    self.mov(rd, ra);
+                } else if is_pow2(es) {
+                    let sh = Shift { kind: ShiftKind::Lsl, amt: es.trailing_zeros() as u8 };
+                    self.a.dp(Dp::Add, ANY, rd, ra, Op2::Reg(rb, sh));
+                } else {
+                    self.a.mov32(ANY, R3, es);
+                    self.a.mla(rd, rb, R3, ra);
+                }
+            }
+        }
+        self.store_place(p, rd, R1)
+    }
+
     /// p = a op b (wrapping).
     fn binop(&mut self, p: &Place, op: BinOp, a: &Operand, b: &Operand) -> R<()> {
+        if op == BinOp::Offset {
+            return self.offset(p, a, b);
+        }
         if is_cmp(op) {
             let rd = self.dst(p);
             match self.compare(op, a, b)? {
