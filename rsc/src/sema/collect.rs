@@ -122,7 +122,8 @@ impl Sema {
         // fn main
         let main = self.sy.intern(b"main");
         match self.lookup_in(root_scope, main, Ns::Value) {
-            Some(Def::Fn(f)) => self.tcx.lang.main = Some(f),
+            Some(Def::Fn(f)) if !self.opts.lib => self.tcx.lang.main = Some(f),
+            _ if self.opts.lib => {}
             _ => self.error(pf.file, Sp::default(), Some("E0601"), String::from("`main` function not found in crate")),
         }
     }

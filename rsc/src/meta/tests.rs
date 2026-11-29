@@ -30,7 +30,7 @@ fn corpus() -> Vec<(String, Option<crate::sema::Crate>, Vec<Body>)> {
             let src = std::fs::read(&p).unwrap();
             let mut diags = Vec::new();
             let mut sink = Collect::default();
-            let opts = Options { edition: Edition::E2021, overflow_checks: true, probe: None, all_std: false };
+            let opts = Options { edition: Edition::E2021, overflow_checks: true, probe: None, all_std: false, lib: false };
             let name = format!("{}/{}", dir, p.file_name().unwrap().to_str().unwrap());
             let c = analyze(&name, src, opts, &mut diags, &mut sink);
             out.push((name, c, sink.0));
@@ -250,7 +250,7 @@ fn self_ty_round_trip() {
     use crate::syntax::intern::Interner;
     use crate::ty::Tcx;
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/borrowck/ok_field_repeated_lifetime.rs");
-    let opts = Options { edition: Edition::E2021, overflow_checks: true, probe: None, all_std: false };
+    let opts = Options { edition: Edition::E2021, overflow_checks: true, probe: None, all_std: false, lib: false };
     let mut c = analyze("x.rs", std::fs::read(p).unwrap(), opts, &mut Vec::new(), &mut Collect::default()).unwrap();
     let i = c.tcx.fns.iter().position(|f| f.regions.as_ref().is_some_and(|r| r.count >= 2)).expect("a fn of two lifetimes");
     let t = c.tcx.fns[i].params[0];
@@ -292,7 +292,7 @@ fn rmeta_import() {
     // each time: the interner doesn't clone)
     let base = || {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/run-pass/hello.rs");
-        let opts = Options { edition: Edition::E2021, overflow_checks: true, probe: None, all_std: false };
+        let opts = Options { edition: Edition::E2021, overflow_checks: true, probe: None, all_std: false, lib: false };
         analyze("hello.rs", std::fs::read(p).unwrap(), opts, &mut Vec::new(), &mut Collect::default()).unwrap()
     };
     for (name, c, bs) in &all {
@@ -497,4 +497,23 @@ fn rmeta_header() {
     f3[0] = b'X';
     assert_eq!(Rmeta::open(Bytes(&f3)).err(), Some(Error::NotRmeta));
     assert!(Rmeta::open(Bytes(&file[..20])).is_err());
+}
+
+/// Options::lib: an empty root and all of std, with no `fn main` asked
+/// for and no entry point made (the `-Z build-std` crate).
+#[test]
+fn lib_crate_no_main() {
+    let mut opts = Options::new(Edition::E2021);
+    opts.all_std = true;
+    opts.lib = true;
+    let mut diags = Vec::new();
+    let c = analyze("std.rs", Vec::new(), opts, &mut diags, &mut Collect::default());
+    assert!(diags.iter().all(|d| d.level != crate::diag::Level::Error), "{diags:?}");
+    let c = c.expect("the std crate");
+    assert!(c.tcx.lang.main.is_none() && c.tcx.lang.entry.is_none());
+    assert!(c.tcx.fns.iter().all(|f| f.symbol != "rs_user_main"));
+    // without lib, the same crate wants a main
+    let mut diags = Vec::new();
+    let _ = analyze("std.rs", Vec::new(), Options::new(Edition::E2021), &mut diags, &mut Collect::default());
+    assert!(diags.iter().any(|d| d.code == Some("E0601")), "{diags:?}");
 }

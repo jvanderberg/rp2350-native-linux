@@ -65,12 +65,15 @@ pub struct Options {
     /// Check every std-lite fn, used or not (tests: borrowck over all of
     /// std); normally one is checked once something needs it.
     pub all_std: bool,
+    /// A library crate (`-Z build-std`, docs/rsc-m5-rmeta.md section 6):
+    /// no `fn main` wanted, and no entry point (`rs_user_main`) made.
+    pub lib: bool,
 }
 
 impl Options {
     /// Overflow checks on, no probe.
     pub fn new(edition: Edition) -> Options {
-        Options { edition, overflow_checks: true, probe: None, all_std: false }
+        Options { edition, overflow_checks: true, probe: None, all_std: false, lib: false }
     }
 }
 
