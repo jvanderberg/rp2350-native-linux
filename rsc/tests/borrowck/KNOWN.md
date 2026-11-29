@@ -20,16 +20,14 @@ is lowered as an inlined constant, so `FOO = 6` assigns a fresh temporary
 and a move out of `BAR` moves a copy. Borrowck needs statics as places
 (rustc: `*&STATIC`, an immutable place unless `static mut`).
 
-### Type annotations without Ascribe (E)
+### Type annotations sema doesn't ascribe (E)
 
-`rustc_nll_user_annotations_pattern_substs_on_{brace,tuple}_{struct,enum_variant}`,
-`rustc_nll_user_annotations_method_ufcs_inherent_{1,2}`,
-`rustc_nll_user_annotations_cast_static_lifetime`,
-`rustc_nll_user_annotations_inherent_associated_constants`,
-`rustc_nll_user_annotations_wf_self_type`: rustc says E0597 (or the general
-error); the lifetimes written in patterns (`Foo::<'static> { .. }`), UFCS
-paths (`A::<'a>::new`) and casts (`x as &'static u32`) reach borrowck only
-through `StmtKind::Ascribe`, which sema emits for `let` annotations only.
+`rustc_nll_user_annotations_inherent_associated_constants` and
+`rustc_nll_user_annotations_wf_self_type`: rustc rejects. Lifetimes written
+in casts, pattern paths and UFCS paths are ascribed now (`StmtKind::Ascribe`);
+these two need well-formedness of an inherent associated const's impl
+(`A::<'a>::IC` with `impl A<'static>`) and the implied bounds of a
+`Self` type's where clause.
 
 ### No false edges between match arms
 
@@ -50,17 +48,6 @@ if { b = &true; false } => (), &b => () }`) is in a guard rsc never builds,
 because the first arm is irrefutable and the decision tree drops the arms
 after it. With false edges every arm, guard included, is lowered and
 reachable for borrowck.
-
-## Sema crashes (E)
-
-In the debug build (IR validation); the release build compiles them anyway:
-
-- `rustc tests/ui/borrowck/borrowck-freeze-frozen-mut.rs`: "invalid IR for
-  rs.main: bb1[0]: type mismatch: checked operands". `slice.data[0] += 4`
-  with `slice: MutSlice<'_, i32>` (a generic struct's `&mut [T]` field):
-  the checked add's operand keeps `T` unsubstituted.
-- `rustc tests/ui/nll/user-annotations/adt-tuple-struct-calls.rs`: "an
-  aggregate with the wrong number of fields".
 
 ## Borrowck's own
 

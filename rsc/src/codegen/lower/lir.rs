@@ -112,6 +112,9 @@ pub enum I {
     /// off: what enc::off_ok accepts when the base is a register
     Ld { m: Mem, rt: V, base: Base, off: i32 },
     St { m: Mem, rt: V, base: Base, off: i32 },
+    /// at `[rn, rm, lsl #sh]` (sh 0..=3): an element of an array
+    LdX { m: Mem, rt: V, rn: V, rm: V, sh: u8 },
+    StX { m: Mem, rt: V, rn: V, rm: V, sh: u8 },
     /// ldm (`load`) or stm: n words (1..=4) at rn to or from rs[..n],
     /// in the order of their physical registers, as ldm/stm list them;
     /// `wb`: rn moves past them (and is defined too). Only for a copy,
@@ -197,6 +200,16 @@ macro_rules! walk {
                 if let Base::R(v) = b {
                     $f(v, false);
                 }
+            }
+            I::LdX { rt, rn, rm, .. } => {
+                $f(rn, false);
+                $f(rm, false);
+                $f(rt, true);
+            }
+            I::StX { rt, rn, rm, .. } => {
+                $f(rt, false);
+                $f(rn, false);
+                $f(rm, false);
             }
             I::Copy { rd, rs } => {
                 $f(rs, false);
@@ -794,7 +807,7 @@ pub const POOL: [Reg; 13] = [
 /// instruction goes (control falls through), and so do labels nothing
 /// branches to and code nothing reaches. Fewer, longer blocks for
 /// liveness, and the forwarding blocks' own branches leave the code.
-fn tidy(f: &mut Func, s: &mut Scratch) {
+fn tidy(f: &mut Func, s: &mut Scratch) -> bool {
     let nl = f.nlab as usize;
     // where a block that is only `Bind(l); B(m)` sends control
     let fwd = &mut s.lab_at;
@@ -823,8 +836,8 @@ fn tidy(f: &mut Func, s: &mut Scratch) {
             refs[l.0 as usize] += 1;
         });
     }
-    // compact in place: what stays moves down to `out`
     let code = &mut f.code;
+    // compact in place: what stays moves down to `out`
     let mut out = 0;
     let mut dead = false;
     for i in 0..code.len() {
@@ -838,7 +851,7 @@ fn tidy(f: &mut Func, s: &mut Scratch) {
                 }
             }
             _ if dead => false,
-            I::B(l) if matches!(code.get(i + 1), Some(I::Bind(m)) if *m == l) => {
+            I::B(l) if binds(&code[i + 1..], l) => {
                 refs[l.0 as usize] -= 1;
                 false
             }
@@ -853,6 +866,67 @@ fn tidy(f: &mut Func, s: &mut Scratch) {
         }
     }
     code.truncate(out);
+    // a conditional branch over an unconditional one (adjacent now that
+    // the forwarding blocks are out): the opposite condition to the far
+    // label, falling through to the near one
+    let mut any = false;
+    for i in 0..code.len().saturating_sub(2) {
+        if let (&I::Bc(c, l1), &I::B(l2)) = (&code[i], &code[i + 1]) {
+            if c != Cond::Al && binds(&code[i + 2..], l1) {
+                code[i] = I::Bc(c.invert(), l2);
+                code[i + 1] = GONE;
+                any = true;
+            }
+        }
+    }
+    any
+}
+
+/// An instruction to delete: a copy to itself, which [`coalesce`] drops.
+const GONE: I = I::Copy { rd: V(0), rs: V(0) };
+
+/// Whether `l` is among the labels bound at the start of `code`.
+fn binds(code: &[I], l: Lab) -> bool {
+    code.iter().take_while(|x| matches!(x, I::Bind(_))).any(|x| matches!(x, I::Bind(m) if *m == l))
+}
+
+/// Per register: its definitions (<< 16) plus its uses.
+fn reg_counts(code: &[I], n: usize, out: &mut Vec<u32>) {
+    out.clear();
+    out.resize(n, 0);
+    for ins in code {
+        ins.regs(&mut |v, def| out[v.0 as usize] += if def { 1 << 16 } else { 1 });
+    }
+}
+
+/// `t = rn + (rm << sh); ldr/str rt, [t]` with t used nowhere else: one
+/// `ldr/str rt, [rn, rm, lsl #sh]` (an array element at a variable index).
+fn fuse_index(f: &mut Func, s: &mut Scratch) -> bool {
+    let uses = &mut s.nx;
+    reg_counts(&f.code, f.nv as usize, uses);
+    let code = &mut f.code;
+    let mut any = false;
+    for i in 0..code.len().saturating_sub(1) {
+        let I::Dp { op: Dp::Add, s: false, rd: t, rn, b } = code[i] else { continue };
+        let (rm, sh) = match b {
+            B2::R(rm) => (rm, 0),
+            B2::Sh(rm, Shift { kind: ShiftKind::Lsl, amt }) if amt <= 3 => (rm, amt),
+            _ => continue,
+        };
+        // t: one definition and one use, the access's base
+        if t.0 < 16 || uses[t.0 as usize] != 1 << 16 | 1 || rn == t || rm == t || rm.0 < 16 && rm.0 > 12 {
+            continue;
+        }
+        let x = match code[i + 1] {
+            I::Ld { m, rt, base: Base::R(b), off: 0 } if b == t => I::LdX { m, rt, rn, rm, sh },
+            I::St { m, rt, base: Base::R(b), off: 0 } if b == t && rt != t => I::StX { m, rt, rn, rm, sh },
+            _ => continue,
+        };
+        code[i] = x;
+        code[i + 1] = GONE;
+        any = true;
+    }
+    any
 }
 
 /// Fold copies between virtual registers that are each defined once:
@@ -861,31 +935,24 @@ fn tidy(f: &mut Func, s: &mut Scratch) {
 /// copy's destination is renamed to its source and the copy goes. A
 /// register defined more than once (a loop variable) keeps its copies:
 /// they may be snapshots of an earlier value.
-fn coalesce(f: &mut Func, s: &mut Scratch) {
+/// `gone`: there are [`GONE`] copies to drop in any case.
+fn coalesce(f: &mut Func, s: &mut Scratch, gone: bool) {
     let n = f.nv as usize;
     let defs = &mut s.nx;
-    defs.clear();
-    defs.resize(n, 0);
-    for ins in &f.code {
-        ins.regs(&mut |v, def| {
-            if def {
-                defs[v.0 as usize] += 1;
-            }
-        });
-    }
+    reg_counts(&f.code, n, defs);
     let alias = &mut s.at;
     alias.clear();
     alias.extend(0..n as u32);
     let mut any = false;
     for ins in &f.code {
         if let I::Copy { rd, rs } = *ins {
-            if rd.0 >= NPHYS && rs.0 >= NPHYS && rd != rs && defs[rd.0 as usize] == 1 && defs[rs.0 as usize] == 1 {
+            if rd.0 >= NPHYS && rs.0 >= NPHYS && rd != rs && defs[rd.0 as usize] >> 16 == 1 && defs[rs.0 as usize] >> 16 == 1 {
                 alias[rd.0 as usize] = rs.0;
                 any = true;
             }
         }
     }
-    if !any {
+    if !any && !gone {
         return;
     }
     // to the root (chains are acyclic: each link goes to an earlier def)
@@ -916,8 +983,9 @@ pub fn allocate(f: &mut Func, reserve_r12: bool, s: &mut Scratch) -> R<Vec<Optio
         }
     }
     let pool = &pool[..np];
-    tidy(f, s);
-    coalesce(f, s);
+    let g = tidy(f, s);
+    let g = fuse_index(f, s) | g;
+    coalesce(f, s, g);
     f.code.shrink_to_fit();
     for _round in 0..32 {
         depths(s, &f.code, f.nlab);
@@ -1439,6 +1507,8 @@ pub fn emit(cx: &mut Cx, f: &Func, reg: &[Option<Reg>], reserve_r12: bool) -> R<
                     }
                 }
             }
+            I::LdX { m, rt, rn, rm, sh } => a.ldr(m, r(rt)?, Addr::Idx(r(rn)?, r(rm)?, sh)),
+            I::StX { m, rt, rn, rm, sh } => a.str(m, r(rt)?, Addr::Idx(r(rn)?, r(rm)?, sh)),
             I::Ldstm { load, rn, rs, n, wb } => {
                 let mut list = 0u16;
                 for &v in &rs[..n as usize] {

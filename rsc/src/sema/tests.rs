@@ -934,3 +934,29 @@ impl Get<u16> for S { fn get(&self) -> u16 { 8 } }
 fn main() { let _ = Get::get(&S); }";
     assert_eq!(codes(amb), ["E0282"]);
 }
+
+#[test]
+fn rustc_import_crashes() {
+    // (G's rustc import; both were invalid IR in the debug build)
+    // a tuple ctor as a fn value: not supported, not an empty aggregate
+    let (_, d) = run("struct S<T>(T);\nfn main() { let c = 66; let f = S; let _ = f(&c); }");
+    assert!(d.iter().any(|x| x.msg.contains("a tuple constructor used as a function value")), "{}", show(&d));
+    // a compound assignment through a generic struct's `&mut [T]` field
+    let ok = "struct MutSlice<'a, T: 'a> { data: &'a mut [T] }
+fn main() { let mut data = [1, 2, 3]; let slice = MutSlice { data: &mut data }; slice.data[0] += 4; println!(\"{}\", slice.data[0]); }";
+    assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
+}
+
+#[test]
+fn ascribe_paths_and_casts() {
+    // lifetimes written in a cast, a pattern path and a UFCS path reach
+    // borrowck as Ascribe (rustc's AscribeUserType), as `let` annotations do
+    let n = |src: &str| ir(src).matches("Ascribe(").count();
+    let foo = "struct Foo<'a> { field: &'a u32 }\n";
+    assert_eq!(n("fn main() { let x = 1u32; let y: &u32 = (&x) as &'static u32; let _ = y; }"), 1);
+    assert_eq!(n(&std::format!("{foo}fn main() {{ let y = 2; let f = Foo {{ field: &y }}; let Foo::<'static> {{ field: _z }} = f; }}")), 1);
+    assert_eq!(n(&std::format!("{foo}fn main() {{ let y = 2; let f = Foo {{ field: &y }}; match f {{ Foo::<'static> {{ field: _z }} => {{}} }} }}")), 1);
+    assert_eq!(n(&std::format!("{foo}impl<'a> Foo<'a> {{ fn new(x: &'a u32) -> Self {{ Foo {{ field: x }} }} }}\nfn g<'a>(x: &'a u32) -> Foo<'a> {{ Foo::<'a>::new(x) }}\nfn main() {{}}")), 1);
+    // nothing named: none
+    assert_eq!(n(&std::format!("{foo}fn main() {{ let y = 2; let f = Foo {{ field: &y }}; let Foo {{ field: _z }} = f; let _ = 1u8 as u32; }}")), 0);
+}

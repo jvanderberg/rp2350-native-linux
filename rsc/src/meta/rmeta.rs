@@ -369,6 +369,45 @@ fn put_data(o: &mut Vec<u8>, d: &DataDef) {
             o.push(3);
             leb::bytes(o, s.as_bytes());
         }
+        DataDef::Static { ty, val } => {
+            o.push(4);
+            leb::u(o, ty.0 as u64);
+            put_data_val(o, val);
+        }
+    }
+}
+
+fn put_data_val(o: &mut Vec<u8>, v: &crate::ty::DataVal) {
+    use crate::ty::DataVal;
+    match v {
+        DataVal::Int(x) => {
+            o.push(0);
+            leb::u(o, *x);
+        }
+        DataVal::Float(x) => {
+            o.push(1);
+            leb::u(o, *x);
+        }
+        DataVal::Zst => o.push(2),
+        DataVal::Str(d) => {
+            o.push(3);
+            leb::u(o, d.0 as u64);
+        }
+        DataVal::Ref(d) => {
+            o.push(4);
+            leb::u(o, d.0 as u64);
+        }
+        DataVal::Agg(xs) => {
+            o.push(5);
+            leb::u(o, xs.len() as u64);
+            xs.iter().for_each(|x| put_data_val(o, x));
+        }
+        DataVal::Variant(n, xs) => {
+            o.push(6);
+            leb::u(o, *n as u64);
+            leb::u(o, xs.len() as u64);
+            xs.iter().for_each(|x| put_data_val(o, x));
+        }
     }
 }
 
@@ -597,10 +636,14 @@ impl<P: Pread> Rmeta<P> {
         let s = self.section(Sec::Data)?;
         let mut r = Rd::new(&s);
         let n = r.count()?;
+        // the whole table's ids first: a static's value may refer to a
+        // later data item
         for i in 0..n as u32 {
+            m.data.push(DataId(d0 + i));
+        }
+        for _ in 0..n {
             let d = get_data(&mut r, &m)?;
             tcx.data.push(d);
-            m.data.push(DataId(d0 + i));
         }
         let s = self.section(Sec::Lang)?;
         let mut r = Rd::new(&s);
@@ -819,6 +862,35 @@ fn get_data(r: &mut Rd, m: &Remap) -> R<DataDef> {
             DataDef::Spec { fill, width, precision, flags, align, ty }
         }
         3 => DataDef::Extern(utf8(r.bytes()?)?),
+        4 => {
+            let ty = m.ty(r.u32()?)?;
+            DataDef::Static { ty, val: get_data_val(r, m)? }
+        }
+        _ => return Err(bad(Error::Corrupt)),
+    })
+}
+
+fn get_data_val(r: &mut Rd, m: &Remap) -> R<crate::ty::DataVal> {
+    use crate::ty::DataVal;
+    let tag = r.byte()?;
+    Ok(match tag {
+        0 => DataVal::Int(r.u()?),
+        1 => DataVal::Float(r.u()?),
+        2 => DataVal::Zst,
+        3 => DataVal::Str(m.data(r.u32()?)?),
+        4 => DataVal::Ref(m.data(r.u32()?)?),
+        5 | 6 => {
+            let n = if tag == 6 { Some(r.u32()?) } else { None };
+            let k = r.count()?;
+            let mut xs = Vec::with_capacity(k);
+            for _ in 0..k {
+                xs.push(get_data_val(r, m)?);
+            }
+            match n {
+                Some(n) => DataVal::Variant(n, xs),
+                None => DataVal::Agg(xs),
+            }
+        }
         _ => return Err(bad(Error::Corrupt)),
     })
 }

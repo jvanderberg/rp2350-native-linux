@@ -329,3 +329,32 @@ fn body_store() {
     assert!(st.get(FnId(10 * n)).unwrap().is_none());
     std::eprintln!("body store: {} bodies, {} B of blobs, {} B in memory", st.len(), st.bytes(), inmem);
 }
+
+/// DataDef::Static round-trips through `.rmeta`, including a value that
+/// refers to a later data item (the import's data ids are all known first).
+#[test]
+fn rmeta_static_data() {
+    use crate::syntax::intern::Interner;
+    use crate::ty::{DataDef, DataId, DataVal, Tcx, TyKind};
+    let mut tcx = Tcx::new();
+    let sy = Interner::new();
+    let u32_ = tcx.intern(TyKind::Int(crate::ty::IntTy::U32));
+    let r = tcx.intern(TyKind::Ref(crate::ty::Mutbl::Not, u32_));
+    let tup = tcx.intern(TyKind::Tuple(alloc::vec![r, u32_]));
+    // data 0 refers to data 2, declared after it
+    let a = tcx.add_data(DataDef::Static { ty: tup, val: DataVal::Agg(alloc::vec![DataVal::Ref(DataId(2)), DataVal::Variant(1, alloc::vec![DataVal::Int(7), DataVal::Zst])]) });
+    let s = tcx.add_data(DataDef::Bytes(b"hi".to_vec()));
+    let b = tcx.add_data(DataDef::Static { ty: u32_, val: DataVal::Int(5) });
+    let _ = (a, s, b);
+    let file = RmetaWriter::new().finish(&tcx, &sy, b"");
+    let (mut t2, mut sy2) = (Tcx::new(), Interner::new());
+    // something already there, so ids move
+    t2.add_data(DataDef::Bytes(b"x".to_vec()));
+    let mut rd = Rmeta::open(Bytes(&file)).unwrap();
+    let m = rd.import(&mut t2, &mut sy2).unwrap();
+    let d0 = m.data(0).unwrap();
+    let DataDef::Static { ty, val } = &t2.data[d0.0 as usize] else { panic!("{:?}", t2.data[d0.0 as usize]) };
+    assert_eq!(*ty, m.ty(tup.0).unwrap());
+    assert_eq!(*val, DataVal::Agg(alloc::vec![DataVal::Ref(m.data(2).unwrap()), DataVal::Variant(1, alloc::vec![DataVal::Int(7), DataVal::Zst])]));
+    assert!(matches!(t2.data[m.data(2).unwrap().0 as usize], DataDef::Static { val: DataVal::Int(5), .. }));
+}

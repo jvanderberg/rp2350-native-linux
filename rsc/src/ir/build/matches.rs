@@ -84,9 +84,13 @@ impl<'a> B<'a> {
         } else {
             let l = self.temp(sty, span);
             self.expr_into(Place::local(l), scrut);
+            self.initialized(l);
             Place::local(l)
         };
         self.stmt(StmtKind_::FakeRead(place.clone()), span);
+        for a in arms.iter() {
+            self.ascribe_pat(a.pat, &place, span);
+        }
         // with guards: the shallow fake borrows taken before each guard, so
         // a guard can't write what the match tests (E0510): rustc's
         // collect_fake_borrows, over every arm

@@ -315,6 +315,8 @@ def classify(r):
         e2 = re.sub(r"^.*?: (error)", r"\1", e)
         cls = "rsc-unsupported" if ("not supported" in e or "not implemented" in e) else "rsc-reject"
         sig = norm_msg(e2)[:120]
+        if any(re.search(p, sig) for p in LIMITS):
+            return "limit", sig, e
         for name, (kc, kre) in KNOWN.items():
             if SKIP_KNOWN and kc == cls and re.search(kre, sig):
                 return "known", name, e
@@ -360,6 +362,8 @@ def eval_str(r):
 KNOWN = {
 }
 SKIP_KNOWN = True
+# rsc's documented limits, not bugs: counted, never reported
+LIMITS = [r"nesting too deep: rsc allows N levels"]
 SEEDS_KEPT = 20
 
 
@@ -537,7 +541,7 @@ def fuzz(a, runner):
         for s in seeds:
             c, sig, det = classify(res["s%d" % s])
             counts[c or "agree"] = counts.get(c or "agree", 0) + 1
-            if c is None or c in ("skip", "known"):
+            if c is None or c in ("skip", "known", "limit"):
                 continue
             print("seed %d: %s %s | %s" % (s, c, sig, (det.splitlines() or [""])[0][:160]), flush=True)
             if known(c, sig):
