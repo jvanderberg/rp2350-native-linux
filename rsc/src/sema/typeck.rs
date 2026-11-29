@@ -4044,11 +4044,29 @@ impl<'a> Ck<'a> {
             };
             return self.trait_item_value(e, ty, item, alloc::vec![(tr, idx as u32, hint)]);
         }
-        let [s0, s1] = segs[..] else { return None };
-        let ty = if s0.name == sym::SELF_UPPER {
+        let n = segs.len();
+        if n < 2 {
+            return None;
+        }
+        let (s0, s1) = (segs[n - 2], segs[n - 1]);
+        // `m::S::from`, `std::io::Error::from`: the modules first (G31)
+        let mut sc = self.scope;
+        for (i, seg) in segs[..n - 2].iter().enumerate() {
+            let m = match seg.name {
+                sym::CRATE if i == 0 => ModId(0),
+                sym::SELF_LOWER if i == 0 => self.s.module_of(sc),
+                sym::SUPER => self.s.mods[self.s.module_of(sc).0 as usize].parent?,
+                x => match if i == 0 { self.s.lookup(sc, x, Ns::Type) } else { self.s.lookup_in(sc, x, Ns::Type) }? {
+                    Def::Mod(m) => m,
+                    _ => return None,
+                },
+            };
+            sc = self.s.mods[m.0 as usize].scope;
+        }
+        let ty = if s0.name == sym::SELF_UPPER && n == 2 {
             self.self_ty?
         } else {
-            match self.s.lookup(self.scope, s0.name, Ns::Type)? {
+            match if n == 2 { self.s.lookup(sc, s0.name, Ns::Type) } else { self.s.lookup_in(sc, s0.name, Ns::Type) }? {
                 Def::Prim(t) => t,
                 // a generic alias's arguments: given, or inferred
                 Def::TyAlias(t) => {
