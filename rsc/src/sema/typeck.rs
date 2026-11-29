@@ -658,17 +658,19 @@ impl<'a> Ck<'a> {
                 }
                 let lt = self.expr(lhs, None);
                 self.mark_mut(lhs);
-                if matches!(op, AB::Shl | AB::Shr) {
-                    let rt = self.expr(rhs, None);
-                    self.need_int(lhs, lt);
-                    self.need_int(rhs, rt);
-                } else if op as usize <= AB::Rem as usize && self.overloadable(lt) {
+                let w = super::bin_which(op, true);
+                if w.is_some() && self.overloadable(lt) {
                     // `a += b`: `AddAssign<B>::add_assign(&mut a, b)`
-                    if let Err(rt) = self.op_rhs(rhs, 11 + op as usize, lt) {
-                        if self.op_args(lt, 11 + op as usize, &[rt]).is_none() {
+                    let w = w.unwrap_or_default();
+                    if let Err(rt) = self.op_rhs(rhs, w, lt) {
+                        if self.op_args(lt, w, &[rt]).is_none() {
                             self.op_err(sp, op, lt, rt);
                         }
                     }
+                } else if matches!(op, AB::Shl | AB::Shr) {
+                    let rt = self.expr(rhs, None);
+                    self.need_int(lhs, lt);
+                    self.need_int(rhs, rt);
                 } else {
                     let rt = self.expr(rhs, Some(lt));
                     if !self.unify(lt, rt) {
@@ -1371,24 +1373,25 @@ impl<'a> Ck<'a> {
                 self.compare(sp, op, a, b);
                 p.bool_
             }
-            AB::Shl | AB::Shr => {
-                let ta = self.expr(a, exp);
-                let tb = self.expr(b, None);
-                let ta = self.deref_scalar(a, ta);
-                let tb = self.deref_scalar(b, tb);
-                self.need_int(a, ta);
-                self.need_int(b, tb);
-                ta
-            }
             _ => {
                 let ta = self.expr(a, exp);
                 let ta = self.deref_scalar(a, ta);
-                if op as usize <= AB::Rem as usize && self.overloadable(ta) {
-                    // `a + b`: `<A as Add<B>>::Output`
-                    return match self.op_rhs(b, 4 + op as usize, ta) {
-                        Ok(args) => args[1],
-                        Err(tb) => self.op_output(sp, op, 4 + op as usize, ta, &[tb]),
-                    };
+                match super::bin_which(op, false) {
+                    Some(w) if self.overloadable(ta) => {
+                        // `a + b`: `<A as Add<B>>::Output`
+                        return match self.op_rhs(b, w, ta) {
+                            Ok(args) => args[1],
+                            Err(tb) => self.op_output(sp, op, w, ta, &[tb]),
+                        };
+                    }
+                    _ => {}
+                }
+                if matches!(op, AB::Shl | AB::Shr) {
+                    let tb = self.expr(b, None);
+                    let tb = self.deref_scalar(b, tb);
+                    self.need_int(a, ta);
+                    self.need_int(b, tb);
+                    return ta;
                 }
                 let tb = self.expr(b, Some(ta));
                 let tb = self.deref_scalar(b, tb);
@@ -3316,12 +3319,15 @@ impl<'a> Ck<'a> {
                 // arguments (`PartialEq::eq(&a, &None)`: Rhs `Option<?T>`)
                 let hits = self.impls_for(tr, st, &args);
                 let hits = self.unifying(hits, t, &args);
-                if hits.is_empty() && (Some(tr) == self.s.peq_trait && args.len() == 1 || self.s.op_k(tr).is_some()) && !has_vars {
+                let ok = self.s.op_k(tr);
+                if hits.is_empty() && (Some(tr) == self.s.peq_trait && args.len() == 1 || ok.is_some()) && !has_vars {
                     // the compiler-known `PartialEq<Self>` (derived, tuples,
-                    // ..), a primitive's operators (`Rhs = Output = Self`)
+                    // ..), a primitive's operators (`Rhs = Output = Self`; a
+                    // shift's Output only, at an integer)
                     let rt = self.inf.resolve(&mut self.s.tcx, st, st);
-                    if args.len() <= 2 && self.s.implements(rt, tr, &[rt, rt][..args.len()], &self.env, self.copy) {
-                        for &a in args.iter() {
+                    let sh = ok.is_some_and(|k| matches!(k, 15 | 16 | 20 | 21));
+                    if if sh { matches!(self.s.tcx.kind(rt), TyKind::Int(_)) } else { args.len() <= 2 && self.s.implements(rt, tr, &[rt, rt][..args.len()], &self.env, self.copy) } {
+                        for &a in args.iter().skip(sh as usize) {
                             self.unify(a, t);
                         }
                         progress = true;

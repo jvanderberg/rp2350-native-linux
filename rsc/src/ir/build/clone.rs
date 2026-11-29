@@ -61,22 +61,23 @@ pub fn from_fn(s: &mut Sema, a: TyId, b: TyId) -> FnId {
 /// `rs.op.K.N`, taking its caller's location last, as a `#[track_caller]`
 /// fn (mono passes a generic body's; its checks panic there).
 #[inline(never)]
-pub fn op_fn(s: &mut Sema, ty: TyId, k: u32) -> FnId {
-    if let Some(f) = super::fmt::cached(s, FnSrc::Op(ty, k)) {
+pub fn op_fn(s: &mut Sema, ty: TyId, rhs: TyId, k: u32) -> FnId {
+    let src = FnSrc::Op(ty, rhs.0 << 5 | k);
+    if let Some(f) = super::fmt::cached(s, src) {
         return f;
     }
     let p = s.p;
-    // `(T, T) -> T`, `(T) -> T`, `(&mut T, T)`; the location last
-    let mut params = alloc::vec![ty, ty, p.ptr_c];
+    // `(T, R) -> T`, `(T) -> T`, `(&mut T, R)`; the location last
+    let mut params = alloc::vec![ty, rhs, p.ptr_c];
     let mut ret = ty;
     if k == 5 || k == 6 {
         params.remove(0);
-    } else if k > 6 {
+    } else if (7..12).contains(&k) || k >= 17 {
         params[0] = s.tcx.intern(TyKind::Ref(Mutbl::Mut, ty));
         ret = p.unit;
     }
     // (`rs.op`, `rs.op.1`, ..: unique_symbol numbers them)
-    let f = new_synth(s, "rs.op", params, ret, FnSrc::Op(ty, k));
+    let f = new_synth(s, "rs.op", params, ret, src);
     s.track_caller.insert(f);
     f
 }
@@ -96,7 +97,8 @@ pub fn build_prim(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, src: FnSrc) -> B
     b.body.arg_count = n;
     let x = Place::local(Local(1));
     let (dest, rv) = match src {
-        FnSrc::Op(ty, k) => {
+        FnSrc::Op(ty, rk) => {
+            let k = rk & 31;
             b.caller_loc = Some(Local(n));
             let y = Operand::Copy(Place::local(Local(2)));
             if k == 6 || k == 5 && !matches!(b.s.tcx.kind(ty), TyKind::Int(_)) {
@@ -108,10 +110,14 @@ pub fn build_prim(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, src: FnSrc) -> B
                 let z = b.c_int(ty, 0);
                 (Place::local(RETURN_PLACE), b.binop(AB::Sub, z, Operand::Copy(x), ty, sp))
             } else {
-                // `*_1 op= _2` (k 7..): the place `*_1`
-                let d = if k < 5 { Place::local(RETURN_PLACE) } else { proj(&x, Proj::Deref) };
-                let a = if k < 5 { x } else { d.clone() };
-                let op = [AB::Add, AB::Sub, AB::Mul, AB::Div, AB::Rem][(k % 7) as usize];
+                // `*_1 op= _2` (k 7..12, 17..): the place `*_1`
+                let asg = (7..12).contains(&k) || k >= 17;
+                let d = if asg { proj(&x, Proj::Deref) } else { Place::local(RETURN_PLACE) };
+                let a = if asg { d.clone() } else { x };
+                // (k's operator; Neg and Not's slots unused)
+                use AB::*;
+                const OPS: [AB; 22] = [Add, Sub, Mul, Div, Rem, Add, Add, Add, Sub, Mul, Div, Rem, BitXor, BitAnd, BitOr, Shl, Shr, BitXor, BitAnd, BitOr, Shl, Shr];
+                let op = OPS[k as usize % 22];
                 (d, b.binop(op, Operand::Copy(a), y, ty, sp))
             }
         }

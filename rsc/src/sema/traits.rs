@@ -320,14 +320,16 @@ impl Sema {
             return Some(Sel::Builtin);
         }
         // the operators at the primitives, by value: `Rhs = Output = Self`
+        // (a shift's Rhs any integer type); the bit ones at bool too
         if let Some(k) = self.op_k(tr) {
+            let shift = matches!(k, 15 | 16 | 20 | 21);
             let ok = match *self.tcx.kind(ty) {
                 TyKind::Int(it) => k != 5 || it.signed(),
-                TyKind::Float(_) => k != 6,
-                TyKind::Bool => k == 6,
+                TyKind::Float(_) => k < 12 && k != 6,
+                TyKind::Bool => k == 6 || k >= 12 && !shift,
                 _ => false,
             };
-            if ok && args.iter().all(|&a| a == ty) {
+            if ok && args.iter().enumerate().all(|(i, &a)| a == ty || shift && i == 0 && matches!(self.tcx.kind(a), TyKind::Int(_))) {
                 return Some(Sel::Builtin);
             }
         }
@@ -513,7 +515,8 @@ impl Sema {
                 Some((crate::ir::build::cmp_fn(self, self_ty, Some(tr) == self.pord_trait), Vec::new()))
             }
             Sel::Builtin if Some(tr) == self.pord_trait || Some(tr) == self.ord_trait => Some((decl, args.to_vec())),
-            Sel::Builtin if self.op_k(tr).is_some() => Some((crate::ir::build::op_fn(self, self_ty, tr - self.arith_base?), Vec::new())),
+            // (the Rhs: Self's, or a shift's own)
+            Sel::Builtin if self.op_k(tr).is_some() => Some((crate::ir::build::op_fn(self, self_ty, targs.first().copied().unwrap_or(self_ty), tr - self.arith_base?), Vec::new())),
             Sel::Builtin => {
                 let fmt = self.traits[tr as usize].fmt?;
                 Some((crate::ir::build::fmt_impl_fn(self, self_ty, fmt == FmtTrait::Debug), Vec::new()))

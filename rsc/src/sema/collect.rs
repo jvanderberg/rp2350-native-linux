@@ -372,7 +372,7 @@ impl Sema {
             self.ordering = Some(a);
         }
         // (Sema::ops_traits' order; then the operators', from Add on)
-        let ops = b"Deref DerefMut Index IndexMut Add Sub Mul Div Rem Neg Not AddAssign SubAssign MulAssign DivAssign RemAssign";
+        let ops = b"Deref DerefMut Index IndexMut Add Sub Mul Div Rem Neg Not AddAssign SubAssign MulAssign DivAssign RemAssign BitXor BitAnd BitOr Shl Shr BitXorAssign BitAndAssign BitOrAssign ShlAssign ShrAssign";
         for (i, n) in ops.split(|&c| c == b' ').enumerate() {
             let Some(Def::Trait(t)) = item(self, b"ops", n, Ns::Type) else { continue };
             if i < 4 {

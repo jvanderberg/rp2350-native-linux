@@ -1617,10 +1617,11 @@ impl<'a> B<'a> {
             ExprKind::Binary(op, a, b) => {
                 let mut at = self.adjusted_ty(a, self.ety(a));
                 let mut bt = self.adjusted_ty(b, self.ety(b));
-                if op as usize <= AB::Rem as usize && self.op_overloaded(at) {
+                let w = crate::sema::bin_which(op, false);
+                if w.is_some() && self.op_overloaded(at) {
                     // `Add::add(a, b)`
                     let ops = self.call_operands(&[a, b]);
-                    self.op_call(dest, 4 + op as usize, at, &[bt], ops, span);
+                    self.op_call(dest, w.unwrap_or_default(), at, &[bt], ops, span);
                     return;
                 }
                 // a comparison through PartialEq/PartialOrd borrows its
@@ -1678,7 +1679,8 @@ impl<'a> B<'a> {
             }
             ExprKind::AssignOp(op, lhs, rhs) => {
                 let lt = self.adjusted_ty(lhs, self.ety(lhs));
-                if op as usize <= AB::Rem as usize && self.op_overloaded(lt) {
+                let w = crate::sema::bin_which(op, true);
+                if w.is_some() && self.op_overloaded(lt) {
                     // `AddAssign::add_assign(&mut a, b)`: the place and its
                     // (two-phase) borrow first, as rustc's for non-scalars
                     let pl = self.place(lhs);
@@ -1687,7 +1689,7 @@ impl<'a> B<'a> {
                     let bt = self.adjusted_ty(rhs, self.ety(rhs));
                     let mut ops = self.call_operands(&[rhs]);
                     ops.insert(0, Operand::Move(Place::local(r)));
-                    self.op_call(dest, 11 + op as usize, lt, &[bt], ops, span);
+                    self.op_call(dest, w.unwrap_or_default(), lt, &[bt], ops, span);
                     return;
                 }
                 // as Assign's: `v[i] += v[j]`

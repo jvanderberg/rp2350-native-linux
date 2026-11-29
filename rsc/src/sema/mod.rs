@@ -291,11 +291,24 @@ pub enum FnSrc {
     Default(TyId),
     /// `rs.from.N`, a compiler-known `From::from`: `fn(A) -> B`, a cast.
     From(TyId, TyId),
-    /// `rs.op.K.N`, the compiler-known std::ops impl K (Sema::op_k) of a
-    /// primitive: `fn(T, T) -> T`, `fn(T) -> T` or `fn(&mut T, T)`, with a
+    /// `rs.op`, the compiler-known std::ops impl K (Sema::op_k) of a
+    /// primitive: `fn(T, R) -> T`, `fn(T) -> T` or `fn(&mut T, R)`, with a
     /// caller location (its panics are its caller's, as core's
-    /// `#[track_caller]` impls).
+    /// `#[track_caller]` impls). The u32: `R.0 << 5 | K` (R is T but for a
+    /// shift).
     Op(TyId, u32),
+}
+
+/// The std::ops trait (Sema::op_trait's `which`) of binary operator `op`
+/// (`op=` with `assign`); none for `&&`, `||` and the comparisons.
+pub fn bin_which(op: crate::syntax::ast::BinOp, assign: bool) -> Option<usize> {
+    let o = op as usize;
+    let w = match o {
+        0..=4 => 4 + o,
+        7..=11 => 9 + o,
+        _ => return None,
+    };
+    Some(w + if !assign { 0 } else if o <= 4 { 7 } else { 5 })
 }
 
 /// A set of FnIds: a bitset (a BTreeSet's insert and remove are ~2.5 KiB
@@ -723,10 +736,11 @@ impl Sema {
     /// operators Add, Sub, Mul, Div, Rem (4-8, `AB::Add as usize + 4`), Neg,
     /// Not (9, 10) and AddAssign .. RemAssign (11-15).
     /// The std::ops operator trait `tr`'s index from Add: Add..Rem 0-4, Neg
-    /// 5, Not 6, AddAssign..RemAssign 7-11 (op_trait's `which` - 4).
+    /// 5, Not 6, AddAssign..RemAssign 7-11, BitXor BitAnd BitOr Shl Shr
+    /// 12-16, their Assigns 17-21 (op_trait's `which` - 4).
     pub fn op_k(&self, tr: u32) -> Option<u32> {
         let k = tr.wrapping_sub(self.arith_base?);
-        (k < 12).then_some(k)
+        (k < 22).then_some(k)
     }
 
     pub fn op_trait(&self, which: usize) -> Option<u32> {
