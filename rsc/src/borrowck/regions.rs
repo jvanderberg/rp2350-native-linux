@@ -204,6 +204,9 @@ fn promotable(cx: &Cx) -> BitSet {
                 }
             };
             let konst = match rv {
+                // `&&0`: a shared borrow of a promoted temporary is itself
+                // a constant (rustc promotes the whole chain).
+                Rvalue::Ref(BorrowKind::Shared, q) => q.proj.is_empty() && ok.contains(q.local.0 as usize),
                 Rvalue::Use(o) | Rvalue::Repeat(o, _) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) => c(o),
                 Rvalue::BinOp(_, a, b) | Rvalue::CheckedBinOp(_, a, b) => c(a) && c(b),
                 Rvalue::Aggregate(_, os) => os.iter().all(c),
