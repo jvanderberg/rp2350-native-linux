@@ -177,7 +177,7 @@ fn errors_have_codes() {
     assert_eq!(codes("fn f() -> i32 { return; } fn main() {}"), ["E0069"]);
     // generics are M5's; a trait bound other than Copy is step 2's
     assert_eq!(codes("fn f<T>(x: T) {} fn main() {}"), Vec::<String>::new());
-    assert_eq!(codes("fn f<T: Default>(x: T) {} fn main() {}"), ["-"]);
+    assert_eq!(codes("fn f<T: Hash>(x: T) {} fn main() {}"), ["-"]);
     assert_eq!(codes("fn main() { let o = Some(1); let Some(x) = o; }"), ["E0005"]);
     assert_eq!(codes("fn f() -> Option<i32> { let r: Result<i32, i32> = Ok(1); let x = r?; Some(x) } fn main() {}"), ["E0277"]);
     assert_eq!(codes("struct S; fn main() { println!(\"{}\", S); }"), ["E0277"]);
@@ -277,6 +277,40 @@ fn sig_regions() {
     assert_eq!(codes("fn bad(x: &'b i32) {} fn main() {}"), ["E0261"]);
     assert_eq!(codes("fn same<'a>(x: &'a i32, y: &'a i32) -> &i32 { x } fn main() {}"), ["E0106"]);
     assert_eq!(codes("fn hr(f: for<'a> fn(&'a i32)) {} fn main() {}"), ["-"]);
+}
+
+/// SigRegions.self_ty: an impl method's self type and its slots in the
+/// method's numbering; None for free fns and trait methods.
+#[test]
+fn sig_regions_self_ty() {
+    let src = "struct F<'a, 'b>(&'a &'b ()); struct S; struct W<T>(T); trait Tr { fn d(&self) -> u8 { 0 } fn r(&self); } \
+               impl<'a, 'b> F<'a, 'b> { fn f<'c>(&self, x: &'c u8) {} } impl<'a> F<'a, 'static> { fn g() {} } impl F<'_, '_> { fn h(self) {} } \
+               impl S { fn s() {} } impl<T> W<T> { fn w(&self) {} } impl<'a> Tr for F<'a, 'a> { fn r(&self) {} } fn free(x: &u8) {} fn main() {}";
+    let (c, d) = run(src);
+    let c = c.unwrap_or_else(|| panic!("errors:\n{}", show(&d)));
+    let st = |name: &str| {
+        let f = c.tcx.fns.iter().find(|f| f.symbol == name).unwrap_or_else(|| panic!("no {}", name));
+        f.regions.as_ref().unwrap().self_ty.as_ref().map(|(t, slots)| {
+            let n = match c.tcx.kind(*t) {
+                crate::ty::TyKind::Adt(a, _) => c.sy.str(c.tcx.adts[a.0 as usize].name).to_string(),
+                k => std::format!("{:?}", k),
+            };
+            (n, slots.clone())
+        })
+    };
+    let some = |n: &str, v: &[u32]| Some((n.to_string(), v.to_vec()));
+    assert_eq!(st("rs.F.f"), some("F", &[1, 2]));
+    assert_eq!(st("rs.F.g"), some("F", &[1, 0]));
+    assert_eq!(st("rs.F.h"), some("F", &[1, 2]));
+    assert_eq!(st("rs.S.s"), some("S", &[]));
+    assert_eq!(st("rs.W.w"), some("W", &[]));
+    assert_eq!(st("rs.free"), None);
+    // a trait impl's method; a trait's default method and declaration
+    assert_eq!(st("rs.F.Tr.r"), some("F", &[1, 1]));
+    assert_eq!(st("rs.Tr.d"), None);
+    if c.tcx.fns.iter().any(|f| f.symbol == "rs.Tr.r") {
+        assert_eq!(st("rs.Tr.r"), None);
+    }
 }
 
 fn adt_regions_of(src: &str, name: &str) -> crate::ty::AdtRegions {
@@ -1116,37 +1150,37 @@ fn main() { let _ = (a(1, 2), b('a', 'b'), c(&(1, 2), &(1, 3)), a(\"x\", \"y\"))
     assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
 }
 
-/// Match lowering's false edges (rustc's lower_match_tree): from each
-/// leaf's pre-binding block, and from its guard's failure, to the next
-/// leaf's start (or-alternatives are leaves); an `if let`'s last leaf to
-/// its else; a `match`'s last none. The arms after one without a guard
-/// are lowered too (reached by false edges only), and a failure there is
-/// no E0004.
+/// AscribeCall: the lifetimes and type arguments written at a call, in
+/// the callee's numbering (an impl's lifetimes first, left free), the
+/// caller's lifetimes as Ascribe's; none when nothing is named.
 #[test]
-fn match_false_edges() {
-    let t = ir("fn f(x: Option<i32>) -> i32 { match x { None => 0, Some(1) => 1, Some(n) => n } }
-fn g(b: bool) -> i32 { match b { _ => 0, true if b => 1, false => 2 } }
-fn h(x: u8) -> u8 { match x { 0 | 1 => 1, _ => 2 } }
-fn i(x: u8) -> u8 { if let 3 = x { 1 } else { 0 } }
-fn main() { let _ = f(None) + g(true); let _ = h(0) + i(1); }");
-    let body = |name: &str| -> String {
-        let start = t.find(&cat(&["fn rs.", name, "("])).unwrap_or_else(|| panic!("no {}", name));
-        let rest = &t[start..];
-        String::from(&rest[..rest.find("\n}\n").map_or(rest.len(), |e| e + 3)])
-    };
-    let edges = |b: &str| b.matches("falseEdge").count();
-    // three arms, one leaf each: an edge from the first two
-    assert_eq!(edges(&body("f")), 2, "{}", body("f"));
-    // `_`'s leaf, the guarded arm's (pre-binding and failure): its guard is
-    // lowered though the first arm always matches
-    let g = body("g");
-    assert_eq!(edges(&g), 3, "{}", g);
-    assert!(g.contains("Fake"), "{}", g);
-    // `0 | 1` is two leaves
-    assert_eq!(edges(&body("h")), 2, "{}", body("h"));
-    // if-let: its leaf to the else
-    assert_eq!(edges(&body("i")), 1, "{}", body("i"));
-    assert_eq!(codes("fn f(b: bool) -> i32 { match b { _ => 0, true => 1 } } fn main() { let _ = f(true); }"), Vec::<String>::new());
+fn ascribe_call() {
+    let t = ir("struct P<'p>(&'p u8);
+impl<'p> P<'p> { fn m<'q, U>(&self, u: U) -> u8 { 0 } }
+fn f<'x, 'y: 'x, T>(t: T) -> u8 { 0 }
+fn g<'a>(r: &'a u8) -> u8 {
+    let p = P(r);
+    f::<'a, 'static, &'a u8>(r) + p.m::<&'a u8>(r) + f::<'_, '_, _>(r) + f(r) + P::m::<'a, u8>(&p, 1)
+}
+fn main() { let _ = g(&1); }");
+    let start = t.find("fn rs.g(").unwrap();
+    let body = &t[start..start + t[start..].find("\n}\n").unwrap()];
+    let asc: Vec<&str> = body.lines().map(|l| l.trim()).filter(|l| l.starts_with("AscribeCall")).collect();
+    assert_eq!(asc, ["AscribeCall(['1, '0], [['1]]);", "AscribeCall([_], [['1]]);", "AscribeCall([_, '1], [[]]);"], "{}", body);
+}
+
+/// `let PAT: T = ..` with PAT not a plain binding: AscribePlace on the
+/// place, nothing when T names no lifetime (and no per-binding Ascribe).
+#[test]
+fn ascribe_place() {
+    let t = ir("fn f<'a>(x: &'a u32, y: &'static u32) -> u32 { let _: &'a u32 = y; let (a, ref b): (&'a u32, u32) = (x, 1); let (c, _): (&u32, u8) = (x, 2); *a + *b + *c }
+fn main() { let _ = f(&1, &2); }");
+    let start = t.find("fn rs.f(").unwrap();
+    let body = &t[start..start + t[start..].find("\n}\n").unwrap()];
+    // `_` and the tuple: the place; `(&u32, u8)` names none
+    let asc: Vec<&str> = body.lines().map(|l| l.trim()).filter(|l| l.starts_with("Ascribe")).collect();
+    assert_eq!(asc.len(), 2, "{}", body);
+    assert!(asc.iter().all(|l| l.starts_with("AscribePlace(") && l.ends_with(", '1);")), "{}", body);
 }
 
 #[test]
@@ -1196,4 +1230,240 @@ fn std_sources_squeezed() {
     }
     let cmp = core::str::from_utf8(super::stdsrc::CMP).unwrap();
     assert!(cmp.contains("\nfn partial_cmp(&self, other: &Rhs) -> Option<Ordering>;\n"), "{cmp}");
+}
+
+#[test]
+fn assoc_deref_index_errors() {
+    // associated types (as hidden trait parameters) and std::ops, with
+    // rustc's codes
+    let w = "use std::ops::{Deref, Index}; struct W(u8); impl Deref for W { type Target = u8; fn deref(&self) -> &u8 { &self.0 } }
+struct G; impl Index<usize> for G { type Output = u8; fn index(&self, _: usize) -> &u8 { &0 } }";
+    let with = |m: &str| std::format!("{w} fn main() {{ {m} }}");
+    assert!(codes(&with("let w = W(1); let _ = *w + 1; let g = G; let _ = g[0];")).is_empty());
+    // without DerefMut (IndexMut) a mutable use is through `deref`: borrowck's
+    let bck = |src: &str| -> Vec<String> {
+        let (c, d) = run(src);
+        let c = c.unwrap_or_else(|| panic!("{}", show(&d)));
+        let mut out = Vec::new();
+        for b in c.bodies.iter() {
+            for d in crate::borrowck::check_body(&c.tcx, b) {
+                if d.level == crate::diag::Level::Error {
+                    out.push(String::from(d.code.unwrap_or("-")));
+                }
+            }
+        }
+        out
+    };
+    assert_eq!(bck(&with("let mut w = W(1); *w = 2;")), ["E0594"]);
+    assert_eq!(bck(&with("let mut g = G; let r = &mut g[0]; *r = 1;")), ["E0596"]);
+    assert_eq!(codes(&with("let g = G; let _ = g[1u8];")), ["E0308"]);
+    assert_eq!(codes("use std::ops::Deref; struct W; impl Deref for W { fn deref(&self) -> &u8 { &0 } } fn main() {}"), ["E0046"]);
+    assert_eq!(codes("use std::ops::Deref; struct W; impl Deref for W { type Target = u8; type X = u8; fn deref(&self) -> &u8 { &0 } } fn main() {}"), ["E0437"]);
+    assert_eq!(codes("fn f<T: Clone>(_: T::Missing) {} fn main() {}"), ["E0220"]);
+    assert_eq!(codes("struct W; fn main() { let _ = *W; }"), ["E0614"]);
+    // a bound's associated type is a parameter of the fn, not in a turbofish
+    let ok = "use std::ops::Deref; struct W(u8); impl Deref for W { type Target = u8; fn deref(&self) -> &u8 { &self.0 } }
+fn get<T: Deref<Target = u8>>(t: &T) -> u8 { **t } fn tgt<T: Deref>(t: &T) -> &T::Target { &**t }
+fn main() { let _ = get::<W>(&W(1)) + *tgt(&W(2)); }";
+    assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
+}
+
+#[test]
+fn clone_of_copy_is_a_copy() {
+    // `x.clone()` of a Copy type is a copy, here and in an instance of a
+    // generic body; a non-Copy type's calls its rs.clone.N; and the
+    // compiler-bound traits are in scope inside std-lite's own modules
+    let t = ir("fn f<T: Clone>(x: &T) -> T { x.clone() }
+#[derive(Clone)] struct S(u32);
+fn main() { let x = 5u8; let _y = x.clone(); let _w = f(&7u16); let _s = f(&S(4)); }");
+    let body = |name: &str| -> &str {
+        let at = t.find(name).unwrap_or_else(|| panic!("no {name} in:\n{t}"));
+        &t[at..at + t[at..].find("\n}\n").unwrap()]
+    };
+    assert!(!body("fn rs.main(").contains("rs.clone"), "{t}");
+    assert!(!body("fn rs.f.inst(").contains("rs.clone"), "{t}");
+    assert!(body("fn rs.f.inst.2(").contains("rs.clone."), "{t}");
+}
+
+/// Fuzz bug 12: a derived `PartialEq` (Rhs = Self) beside a user
+/// `impl PartialEq<i32>`: the argument's type selects, for a method call
+/// and an operator (an unsuffixed integer takes the i32 impl). Without an
+/// impl for the right side: rustc's "can't compare" (E0277) with several
+/// impls, E0308 against the Rhs with one, E0369 with none.
+#[test]
+fn cross_impl_selection() {
+    let pre = "#[derive(PartialEq, PartialOrd)] struct S { a: i32 }
+impl PartialEq<i32> for S { fn eq(&self, o: &i32) -> bool { self.a == *o } }
+impl PartialOrd<i32> for S { fn partial_cmp(&self, o: &i32) -> Option<std::cmp::Ordering> { self.a.partial_cmp(o) } }
+struct M(u8);
+impl PartialEq<u8> for M { fn eq(&self, o: &u8) -> bool { self.0 == *o } }
+struct N(u8);
+";
+    let t = ir(&cat(&[pre, "fn main() { let s = S { a: 1 }; let t = S { a: 2 }; let _ = (s.eq(&t), s.eq(&5), s == 0, s == t, s < 0, s.lt(&t), M(1) == 2); }"]));
+    let at = t.find("fn rs.main(").unwrap();
+    let main = &t[at..at + t[at..].find("\n}\n").unwrap()];
+    assert_eq!(main.matches("rs.S.PartialEq.eq(").count(), 2, "{t}");
+    assert!(main.contains("rs.eq."), "{t}");
+    // `s < 0`, `s.lt(&t)`: PartialOrd::lt's default, at Rhs i32 and at S
+    assert!(main.contains("PartialOrd.lt.inst(") && main.contains("PartialOrd.lt.inst.2(") && main.contains("rs.M.PartialEq.eq("), "{t}");
+    assert!(t.contains("rs.S.PartialOrd.partial_cmp("), "{t}");
+    for (e, code) in [("s == true", "E0277"), ("s < 1.5", "E0277"), ("s.eq(&true)", "E0277"), ("M(1) == M(1)", "E0308"), ("M(1) == 1u16", "E0308"), ("N(1) == N(1)", "E0369")] {
+        let src = cat(&[pre, "fn main() { let s = S { a: 1 }; let _ = ", e, "; let _ = s.a; }"]);
+        assert_eq!(codes(&src), [code], "{e}");
+    }
+}
+
+/// Fuzz bug 13: Clone keeps the lifetimes. A reference's clone is a copy
+/// (`&&'static str` gives the `&'static str`), and the generated clone of
+/// a type with lifetimes is `fn(&'1 T<'a>) -> T<'a>`, not `T<'static>`
+/// (a generic one's over references too: `Option<(&'static str, N)>`).
+#[test]
+fn clone_keeps_regions() {
+    let src = "fn f(s: &&'static str) -> &'static str { s.clone() }
+fn g(o: &Option<&'static str>) -> Option<&'static str> { o.clone() }
+#[derive(Clone)] struct N(u8);
+#[derive(Clone)] struct W<'a>(&'a str, N);
+fn w<'a>(x: &W<'a>) -> W<'a> { x.clone() }
+fn bad<'a>(x: &W<'a>) -> W<'static> { x.clone() }
+#[derive(Clone)] struct P<T>(T, N);
+fn h(o: &Option<(&'static str, N)>) -> Option<(&'static str, N)> { o.clone() }
+fn p<'a>(o: &Option<P<&'a str>>) -> Option<P<&'a str>> { o.clone() }
+fn main() { let _ = (f(&\"a\"), g(&None), w(&W(\"b\", N(1))), h(&None), p(&None)); }";
+    let (c, d) = run(src);
+    let c = c.unwrap_or_else(|| panic!("{}", show(&d)));
+    let mut bad = Vec::new();
+    for b in c.bodies.iter().filter(|b| c.tcx.func(b.func).instance_of.is_none()) {
+        if crate::borrowck::check_body(&c.tcx, b).iter().any(|d| d.level == crate::diag::Level::Error) {
+            bad.push(c.tcx.func(b.func).symbol.clone());
+        }
+    }
+    assert_eq!(bad, ["rs.bad"]);
+}
+
+/// A generic impl's supertrait at the impl's own type: `impl<T: Eq> Eq
+/// for W<T>` finds `impl<T: PartialEq> PartialEq for W<T>` (matching
+/// `W<T>` against itself binds the impl's `T`), as does `W<T> == W<T>` in
+/// a generic body. Without the bound or the impl: E0277.
+#[test]
+fn generic_impl_supertraits() {
+    let w = "struct W<T> { v: T }
+impl<T: PartialEq> PartialEq for W<T> { fn eq(&self, o: &W<T>) -> bool { self.v == o.v } }
+";
+    let ok = cat(&[w, "impl<T: Eq> Eq for W<T> {}
+fn f<T: Eq>(a: W<T>, b: W<T>) -> bool { a == b }
+fn main() { let _ = f(W { v: 1u8 }, W { v: 2u8 }); }"]);
+    assert_eq!(codes(&ok), Vec::<String>::new());
+    assert_eq!(codes(&cat(&[w, "impl<T> Eq for W<T> {}\nfn main() {}"])), ["E0277"]);
+    assert_eq!(codes("struct W<T> { v: T }\nimpl<T> Eq for W<T> {}\nfn main() {}"), ["E0277"]);
+}
+
+/// Default: `rs.default.N` builds a derived struct from its fields'
+/// defaults (a scalar's zero inline, a field type's own rs.default.M or
+/// user impl called) and an enum's `#[default]` variant; rustc's errors.
+#[test]
+fn default_trait() {
+    let t = ir("#[derive(Default)] struct P { x: i32, o: Option<u8>, k: K, q: Q }
+#[derive(Default)] enum E { A, #[default] B }
+#[derive(Default)] struct Q(E);
+struct K(u8);
+impl Default for K { fn default() -> K { K(1) } }
+fn f<T: Default>() -> T { T::default() }
+fn main() { let p: P = Default::default(); let _: (u8, E) = f(); let _ = (p.x, p.o, p.k.0, p.q.0, E::A); }");
+    let body = |name: &str| -> &str {
+        let at = t.find(name).unwrap_or_else(|| panic!("no {name} in:\n{t}"));
+        &t[at..at + t[at..].find("\n}\n").unwrap()]
+    };
+    let p = body("-> P {");
+    assert!(p.contains("const 0_i32") && p.contains("None") && p.contains("rs.K.Default.default()") && p.contains("rs.default."), "{t}");
+    assert!(body("-> E {").contains("E::B {}"), "{t}");
+    let cases: [(&str, &[&str]); 6] = [
+        ("#[derive(Default)] enum E { A, B }", &["E0665"]),
+        ("#[derive(Default)] enum E { #[default] A(u8), B }", &["-"]),
+        ("#[derive(Default)] enum E { #[default] A, #[default] B }", &["-"]),
+        ("struct N; #[derive(Default)] struct S { n: N }", &["E0277"]),
+        ("struct N; fn g() -> N { Default::default() }", &["E0277"]),
+        ("struct N; fn g() -> N { N::default() }", &["E0599"]),
+    ];
+    for (src, want) in cases {
+        assert_eq!(codes(&cat(&[src, "\nfn main() {}"])), want, "{src}");
+    }
+}
+
+/// From/Into: the lossless scalar conversions are a cast (`rs.from.N`),
+/// `x.into()` the blanket impl's instance, a user From beside the
+/// reflexive one isn't a conflict (`impl<T> From<T> for W<T>` neither),
+/// and `?` converts the error; rustc's errors.
+#[test]
+fn from_into() {
+    let t = ir("struct W<T>(T);
+impl<T> From<T> for W<T> { fn from(t: T) -> W<T> { W(t) } }
+struct E(u8);
+impl From<u8> for E { fn from(c: u8) -> E { E(c) } }
+fn f(r: Result<u8, u8>) -> Result<u8, E> { Ok(r?) }
+fn main() { let a: u32 = 5u8.into(); let w: W<i8> = W::from(1i8); let _ = (a, w.0, u64::from('a'), f(Ok(1))); }");
+    assert!(t.contains("as u32 (IntToInt)") && t.contains("Into.into.inst(") && t.contains("rs.E.From.from("), "{t}");
+    let cases: [(&str, &str); 5] = [
+        ("fn g() { let _x: u8 = 300u16.into(); }", "E0277"),
+        ("fn g() { let _ = u32::from(5i8); }", "E0277"),
+        ("struct M; impl From<M> for M { fn from(m: M) -> M { m } }", "E0119"),
+        ("struct A; fn g() -> Result<u8, A> { let r: Result<u8, u16> = Ok(1); Ok(r?) }", "E0277"),
+        ("fn g() { let x = 5u8; let _y = x.into(); }", "E0282"),
+    ];
+    for (src, want) in cases {
+        assert_eq!(codes(&cat(&[src, "\nfn main() {}"])), [want], "{src}");
+    }
+}
+
+/// H's reports: a comparison through PartialEq borrows its operands (`a
+/// == W { .. }` twice: no E0382), and assert_eq!/assert_ne! compare as
+/// `==` does (a user impl, another type on the right), each side Debug.
+#[test]
+fn cmp_operands_and_assert_eq() {
+    let src = "#[derive(Debug)] struct W<T> { v: T }
+impl<T: PartialEq> PartialEq for W<T> { fn eq(&self, o: &W<T>) -> bool { self.v == o.v } }
+impl PartialEq<u8> for W<u8> { fn eq(&self, o: &u8) -> bool { self.v == *o } }
+fn main() { let a = W { v: 1u8 }; let _ = a == W { v: 2 }; let _ = a != W { v: 1 };
+assert_eq!(a, W { v: 1 }); assert_eq!(a, 1u8); assert_ne!(a, 2); let _ = a.v; }";
+    let (c, d) = run(src);
+    let c = c.unwrap_or_else(|| panic!("{}", show(&d)));
+    for b in c.bodies.iter().filter(|b| c.tcx.func(b.func).instance_of.is_none()) {
+        let ds = crate::borrowck::check_body(&c.tcx, b);
+        assert!(!ds.iter().any(|d| d.level == crate::diag::Level::Error), "{}", show(&ds));
+    }
+    assert_eq!(codes("struct N; fn main() { assert_eq!(N, N); }"), ["E0369"]);
+    assert_eq!(codes("#[derive(PartialEq)] struct N; fn main() { assert_eq!(N, N); }"), ["E0277"]);
+    assert_eq!(codes("fn main() { assert_eq!(1u8, 2u16); }"), ["E0308"]);
+}
+
+/// Match lowering's false edges (rustc's lower_match_tree): from each
+/// leaf's pre-binding block, and from its guard's failure, to the next
+/// leaf's start (or-alternatives are leaves); an `if let`'s last leaf to
+/// its else; a `match`'s last none. The arms after one without a guard
+/// are lowered too (reached by false edges only), and a failure there is
+/// no E0004.
+#[test]
+fn match_false_edges() {
+    let t = ir("fn f(x: Option<i32>) -> i32 { match x { None => 0, Some(1) => 1, Some(n) => n } }
+fn g(b: bool) -> i32 { match b { _ => 0, true if b => 1, false => 2 } }
+fn h(x: u8) -> u8 { match x { 0 | 1 => 1, _ => 2 } }
+fn i(x: u8) -> u8 { if let 3 = x { 1 } else { 0 } }
+fn main() { let _ = f(None) + g(true); let _ = h(0) + i(1); }");
+    let body = |name: &str| -> String {
+        let start = t.find(&cat(&["fn rs.", name, "("])).unwrap_or_else(|| panic!("no {}", name));
+        let rest = &t[start..];
+        String::from(&rest[..rest.find("\n}\n").map_or(rest.len(), |e| e + 3)])
+    };
+    let edges = |b: &str| b.matches("falseEdge").count();
+    // three arms, one leaf each: an edge from the first two
+    assert_eq!(edges(&body("f")), 2, "{}", body("f"));
+    // `_`'s leaf, the guarded arm's (pre-binding and failure): its guard is
+    // lowered though the first arm always matches
+    let g = body("g");
+    assert_eq!(edges(&g), 3, "{}", g);
+    assert!(g.contains("Fake"), "{}", g);
+    // `0 | 1` is two leaves
+    assert_eq!(edges(&body("h")), 2, "{}", body("h"));
+    // if-let: its leaf to the else
+    assert_eq!(edges(&body("i")), 1, "{}", body("i"));
+    assert_eq!(codes("fn f(b: bool) -> i32 { match b { _ => 0, true => 1 } } fn main() { let _ = f(true); }"), Vec::<String>::new());
 }

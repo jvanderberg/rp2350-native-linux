@@ -71,54 +71,26 @@ E).
 
 ### Type annotations sema doesn't ascribe (E)
 
-`rustc_nll_user_annotations_inherent_associated_constants` and
-`rustc_nll_user_annotations_wf_self_type`: rustc rejects.
-`rustc_nll_issue_55401`: `let (ref y, _z): (&'a u32, u32) = (&22, 44);`
-then `*y` returned as `&'static u32`; the annotation on a pattern with a
-`ref` binding isn't ascribed. Lifetimes written
-in casts, pattern paths and UFCS paths are ascribed now (`StmtKind::Ascribe`);
-these two need well-formedness of an inherent associated const's impl
-(`A::<'a>::IC` with `impl A<'static>`) and the implied bounds of a
-`Self` type's where clause.
+`rustc_nll_user_annotations_inherent_associated_constants`: rustc rejects.
+Lifetimes written in casts, pattern paths, UFCS paths and `let` patterns
+are ascribed now (`StmtKind::Ascribe`, `AscribePlace`); this one needs
+well-formedness of an inherent associated const's impl (`A::<'a>::IC`
+with `impl A<'static>`).
 
-### Lifetimes written at a call (deferred until after M5 step 5)
+`rustc_nll_issue_55401` (rustc rejects): `let (ref y, _z): (&'a u32,
+u32) = (&22, 44);` then `*y` returned as `&'static u32`. The place's
+AscribePlace (covariant) doesn't catch it: rustc also relates each
+binding's type to its projection of the annotation, invariantly (`ref
+y`'s under its reference). Per-binding user-type projections, dropped
+for text (~800 B; H's tuple-pattern walk, 09b7933).
 
-`rustc_nll_issue_54943` (`foo::<&'a u32>()`, `fn foo<T: 'static>()`),
-`rustc_regions_regions_bounded_method_type_parameters`
-(`Foo.some_method::<&'a isize>()`, `A: 'static`),
-`rustc_regions_multiple_sources_for_outlives_requirement`
-(`outlives_indir::<'_, 'b, _>(&mut 1u32)` with `'a: 'b, T: 'a`, E0716) and
-`rustc_regions_issue_28848` (`Foo::<'a, 'b>::xmute(u)`): rustc rejects. The
-lifetimes written in a call's generic arguments never reach borrowck:
-`Callee::Generic(f, args)` has region-erased types. (A call whose result
-is `Self`, `A::<'a>::new(..)`, is ascribed on the result since 3416ef1:
-`method_ufcs_inherent_1` and `_2` pass.) The first three need
-`SigRegions.param_bounds` too (borrowck uses it since b91e797; sema fills
-it after statics); 28848 also needs the impl's self type's bounds
-(`Foo<'a, 'b>` with `'b: 'a`).
+### Code after a `return` (E)
 
-The agreed shape (coordinator, E and G), a statement just before the
-call, in the same block, applying to that block's `Call` terminator:
-
-```rust
-StmtKind::AscribeCall {
-    lts: Vec<u32>,         // per callee lifetime param (its SigRegions numbering 1..=count): the caller's region written (0 'static, n the caller's lifetime n, u32::MAX none, `'_` or elided)
-    targs: Vec<Vec<u32>>,  // per callee type param: its argument's region slots in Ascribe's slot rule (empty = none written)
-}
-```
-
-Emitted only when something is named; instantiation strips it, like
-`Ascribe`. Contract commit (ir/mod.rs, print, validate, meta): G; sema
-fills it (`ascribe_slots`, `ascribe_path_slots`): E; borrowck: `lts[k]`
-makes the call's instantiated lifetime k equal to the region written,
-`targs[n]` relates Param(n)'s fresh lifetimes to the slots written, as
-`Ascribe` does.
-
-### Temporary scopes (H)
-
-`rustc_borrowck_array_disjoint_borrows_issue_135671` (known, a false
-reject): rsc E0716 at 25:22 for `let slice = &mut [(0, 0)][..];`, whose
-temporary rustc extends to the enclosing block.
+`rustc_nll_issue_54943` (rustc rejects): `return; let x = foo::<&'a
+u32>();` with `fn foo<T: 'static>()`. rustc builds MIR for unreachable
+code and borrowck checks it; rsc's builder lowers nothing after a
+`return`, so the call (and its AscribeCall, which catches the same call
+when reachable) never reaches borrowck.
 
 ### std-lite impls a derive needs (H)
 
@@ -131,15 +103,13 @@ those impls.
 
 - Casts of fn items and fn pointers (`rustc_nll_mir_check_cast_reify`,
   `rustc_nll_mir_check_cast_unsafe_fn`): fn pointer types have no region
-  slots, like the variance misses below.
-
+  slots. Giving them slots needs to know which of a fn pointer's regions
+  are bound (`for<'r> fn(&'r u32)`, fresh at each call) and which are
+  free (`fn(&'a u32)`): types are region-erased, so sema would have to
+  say per occurrence, locals' inferred types included. Treating them all
+  as free would be a false reject (one slot for every call through the
+  pointer), so they stay misses.
 - `rustc_lifetimes_lifetime_errors_ex1_return_one_existing_name_if_else_using_impl`
   (known): rsc E0621, rustc the general error. rustc gives no E0621 in a
   method of a trait impl; `FnDef` doesn't say a fn is one (not wanted for
   now: a wrong code only).
-- Misses, borrowck's: variance through fn-pointer fields (fn pointer types
-  have no region slots: `rustc_regions_regions_variance_*`, four, staying
-  misses); well-formedness requirements of callee types (an impl's self
-  type's bounds, `regions_creating_enums3/4`,
-  `regions_free_region_ordering_caller`). `T: 'a` at calls is in borrowck
-  (`SigRegions.param_bounds`, b91e797), waiting for sema to fill it.

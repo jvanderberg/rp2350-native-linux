@@ -29,14 +29,77 @@ const NO_LOCAL: Local = Local(u32::MAX);
 pub fn elaborate(tcx: &mut Tcx, body: &mut Body, el: &DropElab) {
     // Borrowck's false edges go (rustc's CleanupPostBorrowck): what runs
     // takes the real one.
+    let mut false_edges = false;
     for b in body.blocks.iter_mut() {
         if let TermKind::FalseEdge { real, .. } = b.term.kind {
             b.term.kind = TermKind::Goto(real);
+            false_edges = true;
         }
     }
-    if el.drops.is_empty() {
+    if !el.drops.is_empty() {
+        drops(tcx, body, el);
+    }
+    // The blocks only an imaginary edge reached (the arms after an
+    // irrefutable one, a guard's other arms) go: after elaboration, whose
+    // drop sites are numbered by the blocks as borrowck saw them.
+    if false_edges {
+        prune(body);
+    }
+}
+
+/// Removes the blocks not reachable from the entry, renumbering the rest
+/// in order.
+fn prune(body: &mut Body) {
+    let n = body.blocks.len();
+    let mut seen = vec![false; n];
+    let mut stack = vec![0usize];
+    seen[0] = true;
+    while let Some(b) = stack.pop() {
+        crate::ir::build::for_succs(&body.blocks[b].term.kind, |s| {
+            let s = s.0 as usize;
+            if !seen[s] {
+                seen[s] = true;
+                stack.push(s);
+            }
+        });
+    }
+    if seen.iter().all(|&x| x) {
         return;
     }
+    let mut map = vec![u32::MAX; n];
+    let mut k = 0;
+    for (i, &live) in seen.iter().enumerate() {
+        if live {
+            map[i] = k;
+            k += 1;
+        }
+    }
+    let old = core::mem::take(&mut body.blocks);
+    for (i, mut b) in old.into_iter().enumerate() {
+        if seen[i] {
+            succs_mut(&mut b.term.kind, |t| t.0 = map[t.0 as usize]);
+            body.blocks.push(b);
+        }
+    }
+}
+
+fn succs_mut(t: &mut TermKind, mut f: impl FnMut(&mut Bb)) {
+    match t {
+        TermKind::Goto(b) | TermKind::Drop { target: b, .. } | TermKind::Assert { target: b, .. } => f(b),
+        TermKind::FalseEdge { real, imaginary } => {
+            f(real);
+            f(imaginary);
+        }
+        TermKind::SwitchInt { targets, otherwise, .. } => {
+            targets.iter_mut().for_each(|(_, b)| f(b));
+            f(otherwise);
+        }
+        TermKind::Call { target: Some(b), .. } => f(b),
+        TermKind::Call { target: None, .. } | TermKind::Return | TermKind::Unreachable => {}
+    }
+}
+
+fn drops(tcx: &mut Tcx, body: &mut Body, el: &DropElab) {
     let mp = &el.paths;
     let span = body.span;
     let u8t = tcx.intern(TyKind::Int(IntTy::U8));
@@ -166,24 +229,11 @@ fn test(flag: Local, then: Bb, otherwise: Bb) -> TermKind {
 
 /// Jumps to block 0 go to `n` instead.
 fn retarget(t: &mut TermKind, n: Bb) {
-    let f = |b: &mut Bb| {
+    succs_mut(t, |b| {
         if b.0 == 0 {
             *b = n
         }
-    };
-    match t {
-        TermKind::Goto(b) | TermKind::Drop { target: b, .. } | TermKind::Assert { target: b, .. } => f(b),
-        TermKind::FalseEdge { real, imaginary } => {
-            f(real);
-            f(imaginary);
-        }
-        TermKind::SwitchInt { targets, otherwise, .. } => {
-            targets.iter_mut().for_each(|(_, b)| f(b));
-            f(otherwise);
-        }
-        TermKind::Call { target: Some(b), .. } => f(b),
-        _ => {}
-    }
+    });
 }
 
 struct Lower<'a> {
@@ -940,6 +990,46 @@ fn a() -> () {{
         elaborate(&mut c.tcx, &mut el, &out.drops);
         assert!(!el.blocks.iter().any(|b| matches!(b.term.kind, TermKind::FalseEdge { .. })));
         assert!(matches!(el.blocks[2].term.kind, TermKind::Goto(Bb(4))));
+    }
+
+    #[test]
+    fn false_edge_only_pruned() {
+        // A block reached only by an imaginary edge (an arm after an
+        // irrefutable one): borrowck sees its move (the drop after is
+        // conditional), elaboration removes it, and the drop is then of a
+        // value always there; the blocks after it are renumbered.
+        let src = format!(
+            "{DECLS}
+fn a() -> () {{
+    user mut _1: D;
+    temp _2: ();
+    bb0: {{
+        _1 = D {{ const 1 }};
+        falseEdge -> [real: bb2, imaginary: bb1];
+    }}
+    bb1: {{
+        _2 = sink(move _1) -> bb2;
+    }}
+    bb2: {{
+        drop(_1) -> bb3;
+    }}
+    bb3: {{
+        _0 = const ();
+        return;
+    }}
+}}"
+        );
+        let mut c = parse(&src);
+        let out = check(&c.tcx, &c.bodies[0], &Config::default());
+        let mut el = c.bodies[0].clone();
+        elaborate(&mut c.tcx, &mut el, &out.drops);
+        let n = el.blocks.len();
+        assert!(!el.blocks.iter().any(|b| matches!(&b.term.kind, TermKind::Call { func: crate::ir::Callee::Fn(_), args, .. } if !args.is_empty())), "the imaginary arm is gone");
+        for b in &el.blocks {
+            crate::ir::build::for_succs(&b.term.kind, |s| assert!((s.0 as usize) < n, "a successor out of range"));
+        }
+        assert!(matches!(el.blocks[0].term.kind, TermKind::Goto(Bb(1))));
+        assert_eq!(case(&src), [1]);
     }
 
     #[test]

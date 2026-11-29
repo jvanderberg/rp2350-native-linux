@@ -683,6 +683,21 @@ impl<'a> Printer<'a> {
                 }
                 self.s(")");
             }
+            StmtKind::AscribePlace(p, rs) => {
+                // `AscribePlace(_1.0, '1, _)`
+                self.s("AscribePlace(");
+                self.place(b, p);
+                for r in rs {
+                    self.s(", ");
+                    if *r == u32::MAX {
+                        self.s("_");
+                    } else {
+                        self.s("'");
+                        self.s(&num(*r as u64));
+                    }
+                }
+                self.s(")");
+            }
             StmtKind::AscribeCall { lts, targs } => {
                 // `AscribeCall(['1, _], [['0], []])`
                 self.s("AscribeCall(");

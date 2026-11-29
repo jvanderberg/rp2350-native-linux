@@ -1,0 +1,7 @@
+200 70000 -5 255 1.5 7 65 B 300 1
+Meters(2.5) Meters(3.0) Meters(2.5) true
+Small(5) Big(9)
+6 1
+3 Meters(1.0)
+Ok(17) Err(Parse(120)) Err(Io("closed"))
+Ok(3) Err(500)

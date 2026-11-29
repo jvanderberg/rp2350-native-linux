@@ -88,6 +88,40 @@ pub trait Clone {
 }
 ";
 
+/// `std::default`: compiler-bound. Default of the scalars (zero, false,
+/// '\0'), `()`, `&str` (""), Option (None), tuples and arrays of Default,
+/// and a `#[derive(Default)]` ADT is compiler-known (`rs.default.N`).
+pub static DEFAULT: &[u8] = b"
+pub trait Default {
+    fn default() -> Self;
+}
+";
+
+/// `std::convert`: compiler-bound. Into is From's (the blanket impl);
+/// From is reflexive, and compiler-known for the lossless scalar
+/// conversions (`u32: From<u8>`, `f64: From<i32>`, `u32: From<char>`, ..):
+/// `rs.from.N`, a cast.
+const CONVERT_SRC: &[u8] = b"
+pub trait From<T> {
+    fn from(value: T) -> Self;
+}
+pub trait Into<T> {
+    fn into(self) -> T;
+}
+impl<T, U: From<T>> Into<U> for T {
+    fn into(self) -> U {
+        U::from(self)
+    }
+}
+impl<T> From<T> for T {
+    fn from(t: T) -> T {
+        t
+    }
+}
+";
+
+pub static CONVERT: &[u8] = squeezed!(CONVERT_SRC);
+
 /// `std::cmp`: compiler-bound, in core's shape (`Rhs = Self`). `==` on
 /// scalars and `&str` is built in; on other types it is `PartialEq::eq`,
 /// compiler-known for tuples, arrays, slices and `#[derive(PartialEq)]`
@@ -189,8 +223,34 @@ pub fn min<T: Ord>(v1: T, v2: T) -> T {
 /// `std::cmp`, as embedded (squeezed).
 pub static CMP: &[u8] = squeezed!(CMP_SRC);
 
+/// `std::ops`: compiler-bound (with the compiler's `Drop`). `*x` and
+/// autoderef of a type with a Deref impl call `deref` (`deref_mut` where
+/// the place is used mutably); `x[i]` of a type with an Index impl calls
+/// `index` (`index_mut`). References, raw pointers, arrays and slices are
+/// built in; Box's deref is its pointer's.
+const OPS_SRC: &[u8] = b"
+pub trait Deref {
+    type Target: ?Sized;
+    fn deref(&self) -> &Self::Target;
+}
+pub trait DerefMut: Deref {
+    fn deref_mut(&mut self) -> &mut Self::Target;
+}
+pub trait Index<Idx: ?Sized> {
+    type Output: ?Sized;
+    #[track_caller]
+    fn index(&self, index: Idx) -> &Self::Output;
+}
+pub trait IndexMut<Idx: ?Sized>: Index<Idx> {
+    #[track_caller]
+    fn index_mut(&mut self, index: Idx) -> &mut Self::Output;
+}
+";
+
+pub static OPS: &[u8] = squeezed!(OPS_SRC);
+
 /// The compiler-bound modules parsed as std source after STD_FILES.
-pub static COMPILER_MODS: &[(&str, &[u8])] = &[("intrinsics", INTRINSICS), ("clone", CLONE), ("cmp", CMP)];
+pub static COMPILER_MODS: &[(&str, &[u8])] = &[("intrinsics", INTRINSICS), ("clone", CLONE), ("cmp", CMP), ("default", DEFAULT), ("convert", CONVERT), ("ops", OPS)];
 
 /// `std::intrinsics` (rsc/std/README.md's table, agreed with H): the
 /// signatures only. The builder lowers each call in place (FnSrc::Intrinsic);

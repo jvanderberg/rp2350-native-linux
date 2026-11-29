@@ -41,6 +41,12 @@ directory that builds nothing.
   the rest of M5 (associated types, Deref/Index, Default, From/Into, Box
   moves) gets about 25 KiB; M6 gets the remaining ~170 KiB. Reserves: v0 off
   the board build (~21 KiB) and a second text audit at the end of M5.
+  Of that 25 KiB, M4's gap 2 (range facts: codegen leaves out the bounds
+  and overflow checks that can't fail) took 3.5 KiB (2026-11-28), against
+  a 1 KiB target. It cuts 10-17% of the instructions on the matrix, life
+  and sort benchmarks and makes compiled programs 2-31% smaller. Its isel
+  glue and inlined `Facts::new` (0.6 KiB) are the first stop of the end-of-M5
+  audit. Gap 5 (constant hoisting) has a hard 1 KiB.
 
 ## 1. Recommendation: the backend
 
