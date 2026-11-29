@@ -161,6 +161,16 @@ program's structs, called as methods, `Val::val(&x)` and
 trait `Make` with an associated fn called as `T::make`, `u8::make` and
 `build::<Pair<u16>>(n)`.
 
+Range-fact hazards (with the hazard rate): raw checks at their edge,
+where a bounds or overflow check rsc may drop must stay: `for i in
+0..=a.len()` and `while i <= a.len()` indexing `a[i]`, an index bumped
+after the loop test (`i += 2`, `bump(&mut i)`), a bound that grows in
+the loop, a slice that shrinks in it (`s = &s[1..]`), another slice's
+length or `&a[..a.len() / 2]` indexed to `a.len()`, `a[x % C]` and
+`a[x & M]` past the length, `j - 1` after `j >= 0`, `j != 1`, `j > 0
+|| flag`, and u8/u16 `x + 1` after `x <= MAX` or `x & MAX`. Each
+prints a checksum (`f rf N`).
+
 Constant divisors (always on): `x / C` and `x % C` with C a power of
 two up to 2^(w-1) (negated for signed types), a small odd constant, -1
 or MIN, and `x % C == 0` (`!=`, `<`, `>`) compares; x is
