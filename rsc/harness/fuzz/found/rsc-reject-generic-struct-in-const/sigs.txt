@@ -1,2 +1,0 @@
-rsc-reject|error[EN]: mismatched types: expected `_`, found `_`
-rsc-reject|error[EN]: mismatched types: expected `Pair<T>`, found `Pair`
