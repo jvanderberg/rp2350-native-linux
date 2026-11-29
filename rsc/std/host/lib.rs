@@ -38,6 +38,9 @@ pub mod clone {
 pub mod cmp {
     pub use core::cmp::*;
 }
+pub mod ops {
+    pub use core::ops::*;
+}
 
 /// Host-only impls of core traits standing in for what rsc does itself.
 mod impls;

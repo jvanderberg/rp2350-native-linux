@@ -9,7 +9,8 @@ use super::intrinsics::{slice_from_raw_parts, slice_from_raw_parts_mut};
 use super::mem::drop;
 use super::option::Option::{self, None, Some};
 use super::clone::Clone;
-use super::cmp::PartialEq;
+use super::cmp::{Eq, PartialEq};
+use super::ops::{Deref, DerefMut, Index, IndexMut};
 
 pub struct Vec<T> {
     ptr: *mut T,
@@ -213,24 +214,6 @@ impl<T> Vec<T> {
         if self.len == 0 { None } else { self.get(self.len - 1) }
     }
 
-    /// `v[index]` (Index), until rsc has the operator traits.
-    #[track_caller]
-    pub fn index(&self, index: usize) -> &T {
-        if index >= self.len {
-            panic_bounds(index, self.len);
-        }
-        unsafe { &*self.at(index) }
-    }
-
-    /// `v[index]` as a place (IndexMut).
-    #[track_caller]
-    pub fn index_mut(&mut self, index: usize) -> &mut T {
-        if index >= self.len {
-            panic_bounds(index, self.len);
-        }
-        unsafe { &mut *self.at(index) }
-    }
-
     /// Deref to `[T]`.
     pub fn as_slice(&self) -> &[T] {
         unsafe { slice_from_raw_parts(self.ptr as *const T, self.len) }
@@ -247,6 +230,41 @@ impl<T> Vec<T> {
 
     pub fn as_mut_ptr(&mut self) -> *mut T {
         self.ptr
+    }
+}
+
+impl<T> Deref for Vec<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> DerefMut for Vec<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+impl<T> Index<usize> for Vec<T> {
+    type Output = T;
+    /// Panics at the caller's `[` past the end.
+    #[track_caller]
+    fn index(&self, index: usize) -> &T {
+        if index >= self.len {
+            panic_bounds(index, self.len);
+        }
+        unsafe { &*self.at(index) }
+    }
+}
+
+impl<T> IndexMut<usize> for Vec<T> {
+    #[track_caller]
+    fn index_mut(&mut self, index: usize) -> &mut T {
+        if index >= self.len {
+            panic_bounds(index, self.len);
+        }
+        unsafe { &mut *self.at(index) }
     }
 }
 
@@ -291,5 +309,4 @@ impl<T: PartialEq> PartialEq for Vec<T> {
     }
 }
 
-// `impl<T: Eq> Eq for Vec<T> {}` waits for rsc: its supertrait check of a
-// generic impl rejects it (E0277), rustc doesn't.
+impl<T: Eq> Eq for Vec<T> {}
