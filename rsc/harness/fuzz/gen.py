@@ -200,7 +200,6 @@ class Ctx:
         self.budget = budget
         self.no_move = 0  # >0: no moves (format arguments, guards)
         self.local_fns = []  # fn items in this body
-        self.temps = 0  # `&D {..}` temporaries made so far
 
     def fresh(self, p="v"):
         self.n += 1
@@ -440,9 +439,8 @@ class Gen:
         if c == "if":
             cnd, _ = self.bool_expr(env, ctx, 2)
             a = self.nc_expr(t, env, ctx, d + 1)
-            t0 = ctx.temps
             b = self.nc_expr(t, env, ctx, d + 1)
-            return self.if_text(cnd, a, b, ctx.temps > t0)[1:-1]
+            return "if %s { %s } else { %s }" % (cnd, a, b)
         return self.nc_lit(t, env, ctx)
 
     def s_nc_let(self, env, ctx, ind):
@@ -1204,9 +1202,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         if c == "if":
             cnd, co = self.bool_expr(env, ctx, d + 1)
             a, ao = self.expr(t, env, ctx, d + 1, True)
-            t0 = ctx.temps
             b, bo = self.expr(t, env, ctx, d + 1, True)
-            return self.if_text(cnd, a, b, ctx.temps > t0), co or ao or bo
+            return "(if %s { %s } else { %s })" % (cnd, a, b), co or ao or bo
         if c == "match":
             return self.match_expr(t, env, ctx, d)
         if c == "helper":
@@ -1289,9 +1286,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         if c == "if":
             cnd, co = self.bool_expr(env, ctx, d + 1)
             a, ao = self.expr(t, env, ctx, d + 1, True)
-            t0 = ctx.temps
             b, bo = self.expr(t, env, ctx, d + 1, True)
-            return self.if_text(cnd, a, b, ctx.temps > t0), co or ao or bo
+            return "(if %s { %s } else { %s })" % (cnd, a, b), co or ao or bo
         return self.match_expr(t, env, ctx, d)
 
     def cmp_ty(self):
@@ -1352,9 +1348,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         if c == "if":
             cnd, co = self.bool_expr(env, ctx, d + 1)
             a, ao = self.expr("char", env, ctx, d + 1)
-            t0 = ctx.temps
             b, bo = self.expr("char", env, ctx, d + 1)
-            return self.if_text(cnd, a, b, ctx.temps > t0), co or ao or bo
+            return "(if %s { %s } else { %s })" % (cnd, a, b), co or ao or bo
         if c == "call":
             r = self.call_expr("char", env, ctx, d)
             if r:
@@ -1372,9 +1367,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         if c == "if":
             cnd, co = self.bool_expr(env, ctx, d + 1)
             a, ao = self.expr(t, env, ctx, d + 1, True)
-            t0 = ctx.temps
             b, bo = self.expr(t, env, ctx, d + 1, True)
-            return self.if_text(cnd, a, b, ctx.temps > t0), co or ao or bo
+            return "(if %s { %s } else { %s })" % (cnd, a, b), co or ao or bo
         if c == "match" and t != "str":
             return self.match_expr(t, env, ctx, d)
         if t == "str" and c == "match":
@@ -1723,13 +1717,6 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             return None, None
         return self.pick(cands)
 
-    def if_text(self, cnd, a, b, temp_in_b):
-        """An if expression; with a temporary in the else branch, a match (bug 9: rsc drops
-        an else block's tail temporaries at the end of the statement)."""
-        if temp_in_b and not self.known_triggers:
-            return "(match %s { true => %s, false => %s })" % (cnd, a, b)
-        return "(if %s { %s } else { %s })" % (cnd, a, b)
-
     def ref_arg(self, pt, env, ctx):
         k = kind(pt)
         inner = pt[1]
@@ -1742,7 +1729,6 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             if ps and self.chance(0.85):
                 return self.pick(ps)
             if is_nc(inner):
-                ctx.temps += 1
                 return "&%s" % self.nc_lit(inner, env, ctx)
             return "&%s" % self.expr(inner, env, ctx, 2, True)[0] if kind(inner) not in ("en", "opt", "res", "st", "tup", "arr") \
                 else "&%s" % self.lit_expr(inner, env, ctx, True)

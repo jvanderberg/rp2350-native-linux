@@ -29,9 +29,7 @@ another branch's build.
 Known bugs: `KNOWN` in fuzz.py lists reported, unfixed bugs common
 enough to hide others (name, class, signature regex), and gen.py stops
 generating their triggers unless `--known-triggers`. Both are retired
-when the fix is merged. So far: an `if` expression whose `else` branch makes a
-`&D {..}` temporary becomes `match c { true => a, false => b }` (bug 9:
-rsc drops the else block's tail temporaries at the end of the statement).
+when the fix is merged.
 
 ## How a batch runs
 
