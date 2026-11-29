@@ -55,7 +55,7 @@ pub enum RtData {
 pub struct Rt {
     fns: Vec<(RtFn, FnId)>,
     data: Vec<(RtData, DataId)>,
-    locs: Vec<(u32, u32, DataId)>,
+    locs: Vec<(FileId, u32, u32, DataId)>,
     specs: Vec<(DataDef, DataId)>,
 }
 
@@ -145,11 +145,11 @@ impl Sema {
     pub fn loc_data(&mut self, file: FileId, at: u32) -> DataId {
         let sf = &self.tcx.files[file.0 as usize];
         let (line, col) = sf.line_col(&self.srcs[file.0 as usize], at);
-        if let Some(&(_, _, d)) = self.rt.locs.iter().find(|&&(l, c, _)| l == line && c == col) {
+        if let Some(&(_, _, _, d)) = self.rt.locs.iter().find(|&&(f, l, c, _)| f == file && l == line && c == col) {
             return d;
         }
         let d = self.tcx.add_data(DataDef::Loc { file, line, col });
-        self.rt.locs.push((line, col, d));
+        self.rt.locs.push((file, line, col, d));
         d
     }
 
