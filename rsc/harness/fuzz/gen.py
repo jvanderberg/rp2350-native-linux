@@ -790,6 +790,12 @@ fn conv_err(x: i32) -> u32 {
             v = self.pick(vs)
             ps = [p for p, _ in self.places(env, v.ty, ctx)]
             p = self.pick(ps) if ps else v.name
+            if kind(v.ty) in HEAP and self.m5 and self.chance(0.2):
+                # T: PartialEq / T: Eq over Vec, Box and String
+                f = "differ" if (v.ty == ("hs", "String") or not is_float(v.ty[1])) and self.chance(0.5) else "same"
+                return "%s(&%s, &%s)" % (f, v.name, p)
+            if v.ty == ("hs", "String") and self.chance(0.2):
+                return "(&*%s %s %s)" % (v.name, self.pick(["==", "!="]), self.pick(self.STRS))  # Deref to str
             if kind(v.ty) in HEAP and self.chance(0.4):
                 # against a temporary (or, for a String, a &str)
                 p = self.pick(self.STRS) if v.ty == ("hs", "String") and self.chance(0.5) else self.nc_lit(v.ty, env, ctx)
@@ -822,6 +828,15 @@ fn conv_err(x: i32) -> u32 {
         for ht in hts:
             for p, _ in self.places(env, ht, ctx):
                 q = "(%s)" % p if p.startswith("*") else p
+                if kind(ht) == "hv" and ht[1] == t:
+                    # Index: an element, guarded (or raw: a hazard)
+                    ix = self.pick(["0", "%s.len() - 1" % q, "%s.len() / 2" % q])
+                    if self.hazard and self.chance(self.hazard * 5):
+                        cands.append("%s[%s]" % (q, ix))
+                    else:
+                        cands.append("(if %s.is_empty() { %s } else { %s[%s] })" % (q, self.lit(t), q, ix))
+                if kind(ht) == "hv" and self.chance(0.3):
+                    cands.append("((*%s).len() as %s)" % (q, t))  # Deref to the slice
                 if kind(ht) in ("hv", "hs"):
                     cands.append("(%s.len() as %s)" % (q, t) if t != "usize" else "%s.len()" % q)
                 elif ht[1] == t:
@@ -989,7 +1004,21 @@ fn conv_err(x: i32) -> u32 {
         pad = "    " * ind
         nvs = [v for v in env.vars() if is_nc(v.ty)]
         c = self.wpick([(2, "drop"), (2, "rename"), (1, "let_"), (3, "assign"), (3, "match"),
-                        (3 if self.heap else 0, "push"), (3 if self.heap else 0, "show")])
+                        (3 if self.heap else 0, "push"), (3 if self.heap else 0, "show"), (3 if self.heap else 0, "vset")])
+        if c == "vset":
+            # IndexMut on a Vec, DerefMut on a Box
+            ps = [(p, t) for t in self.heap_tys(env, ("hv", "hb"))
+                  for p, _ in self.places(env, t, ctx, mutable=True) if self._assignable(p, env)]
+            if not ps:
+                return None
+            p, t = self.pick(ps)
+            q = "(%s)" % p if p.startswith("*") else p
+            e = self.expr(t[1], env, ctx, 2, True)[0]
+            if kind(t) == "hb":
+                return ["%s*%s = %s;" % (pad, q, e)]
+            n = ctx.fresh("n")
+            return ["%sif !%s.is_empty() {" % (pad, q), "%s    let %s = %s.len();" % (pad, n, q),
+                    "%s    %s[%s / 2] = %s;" % (pad, q, n, e), "%s}" % pad]
         if c == "push":
             ps = [(p, t) for t in self.heap_tys(env, ("hv", "hs"))
                   for p, _ in self.places(env, t, ctx, mutable=True) if self._assignable(p, env)]
@@ -2388,6 +2417,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
                     cands.append("&%s[%s..%s]" % (v.name, lo, hi) if self.chance(0.7) else "&%s[%s..=%s]" % (v.name, lo, hi - 1))
             elif vk in ("ref", "mut") and kind(v.ty[1]) == "arr" and v.ty[1][1] == inner:
                 cands.append("&%s[..]" % v.name)
+            elif vk == "hv" and v.ty[1] == inner:
+                cands.append(self.pick(["&%s[..]", "&%s", "&*%s"]) % v.name)  # Index / deref coercion / Deref
         if cands and self.chance(0.9):
             return self.pick(cands)
         n = self.r.randint(1, 4)

@@ -192,7 +192,11 @@ by `String::from`, `.to_string()`, `String::new()`, `vec![..]`,
 `vec![x; n]`, `Vec::new()` and `Box::new`, moved, cloned (with
 `--clone`), compared (with `--eq`) to places, temporaries and, for a String, `&str`
 literals, in `assert_eq!` too, `push`ed and `push_str`ed, measured (`len()`),
-dereferenced (`*b`) and printed with `{:?}`.
+dereferenced (`*b`), assigned through DerefMut (`*b = x`) and
+IndexMut (`v[n / 2] = x`), indexed (guarded by `is_empty()`, or raw as
+a hazard), passed as slices (`&v[..]`, `&v`, `&*v`), `(*v).len()`,
+`&*s == "lit"`, `same`/`differ` (`T: Eq`) over them with `--m5`, and
+printed with `{:?}`.
 
 `--conv`: value types derive `Default` where they can (an enum's first
 unit variant is `#[default]`; `Pair<T>` conditionally), with
