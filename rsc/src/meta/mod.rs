@@ -7,6 +7,12 @@
 //!   ADTs, data, files and names are indexes into the writing crate's
 //!   tables, which a [`Remap`] turns into the reading crate's.
 //!
+//! - [`rmeta`]: the `.rmeta` file, a library's tables (strings, files,
+//!   the type graph, ADTs, fns, data, lang items, drop glue, sema's own
+//!   section) and its blobs, with a trailer index so that one fn record
+//!   or one body can be read with `pread` alone ([`Rmeta`]), and
+//!   [`Rmeta::import`] into a crate's `Tcx` and interner.
+//!
 //! Every reader checks lengths and ranges: a corrupt or truncated blob is
 //! an [`Error`], never a panic or a large allocation.
 
@@ -16,11 +22,13 @@ use crate::ty::{AdtId, DataId, FnId, TyId};
 
 pub mod body;
 pub mod leb;
+pub mod rmeta;
 
 #[cfg(test)]
 mod tests;
 
 pub use body::{decode_body, encode_body};
+pub use rmeta::{Bytes, Pread, Rmeta, RmetaWriter, Sec};
 
 /// A malformed blob: what was wrong.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,21 +60,32 @@ fn map<T: Copy>(t: &[T], i: u32, id: fn(u32) -> T) -> R<T> {
 }
 
 impl Remap {
+    /// A type; one the writer couldn't write ([`rmeta::DEAD_TY`]) is an error.
+    #[inline(never)]
     pub fn ty(&self, i: u32) -> R<TyId> {
-        map(&self.tys, i, TyId)
+        let t = map(&self.tys, i, TyId)?;
+        if t == rmeta::DEAD_TY {
+            return Err(leb::bad("meta: a type that was not written"));
+        }
+        Ok(t)
     }
+    #[inline(never)]
     pub fn func(&self, i: u32) -> R<FnId> {
         map(&self.fns, i, FnId)
     }
+    #[inline(never)]
     pub fn adt(&self, i: u32) -> R<AdtId> {
         map(&self.adts, i, AdtId)
     }
+    #[inline(never)]
     pub fn data(&self, i: u32) -> R<DataId> {
         map(&self.data, i, DataId)
     }
+    #[inline(never)]
     pub fn file(&self, i: u32) -> R<FileId> {
         map(&self.files, i, FileId)
     }
+    #[inline(never)]
     pub fn sym(&self, i: u32) -> R<Sym> {
         map(&self.syms, i, Sym::from_index)
     }

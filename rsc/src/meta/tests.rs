@@ -168,3 +168,123 @@ fn leb128() {
     let mut r = Rd::new(&[0xff; 11]);
     assert!(r.u().is_err());
 }
+
+/// Each corpus crate as an `.rmeta` with all its bodies, imported into a
+/// fresh Tcx and interner and into one holding another crate already
+/// (every id shifted): each body, fetched through the index alone and
+/// decoded through the import's Remap, prints the same `--emit=ir` text;
+/// each fn record read by itself is the imported fn.
+#[test]
+fn rmeta_import() {
+    use crate::syntax::intern::Interner;
+    use crate::ty::Tcx;
+    let all = corpus();
+    let (mut files, mut tables, mut blobs, mut crates, mut glue) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    // the crate already there for the second import (analyzed afresh
+    // each time: the interner doesn't clone)
+    let base = || {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/run-pass/hello.rs");
+        let opts = Options { edition: Edition::E2021, overflow_checks: true, probe: None };
+        analyze("hello.rs", std::fs::read(p).unwrap(), opts, &mut Vec::new(), &mut Collect::default()).unwrap()
+    };
+    for (name, c, bs) in &all {
+        let Some(c) = c else { continue };
+        let mut w = RmetaWriter::new();
+        for b in bs {
+            w.body(b);
+        }
+        let blob_bytes: usize = bs.iter().map(|b| {
+            let mut v = Vec::new();
+            encode_body(b, &mut v);
+            v.len()
+        }).sum();
+        let file = w.finish(&c.tcx, &c.sy, b"sema!");
+        files += file.len();
+        blobs += blob_bytes;
+        tables += file.len() - blob_bytes;
+        crates += 1;
+        for into_base in [false, true] {
+            let (mut tcx, mut sy) = if into_base {
+                let b = base();
+                (b.tcx, b.sy)
+            } else {
+                (Tcx::new(), Interner::new())
+            };
+            let f0 = tcx.fns.len() as u32;
+            let mut r = Rmeta::open(Bytes(&file)).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let m = r.import(&mut tcx, &mut sy).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_eq!(r.sema().unwrap(), b"sema!");
+            assert_eq!(tcx.fns.len() as u32, f0 + c.tcx.fns.len() as u32);
+            for b in bs {
+                let blob = r.body_blob(b.func.0).unwrap().unwrap_or_else(|| panic!("{name}: no blob for fn {}", b.func.0));
+                let d = decode_body(&blob, &m).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                assert_eq!(d.func.0, f0 + b.func.0);
+                assert_eq!(print_body(&c.tcx, &c.sy, b), print_body(&tcx, &sy, &d), "{name} (into a crate: {into_base})");
+            }
+            for i in 0..c.tcx.fns.len() as u32 {
+                let f = rmeta::decode_fn(&r.fn_record(i).unwrap(), &m).unwrap();
+                let g = &tcx.fns[(f0 + i) as usize];
+                assert_eq!((&f.symbol, f.params.clone(), f.ret, f.kind), (&g.symbol, g.params.clone(), g.ret, g.kind), "{name}");
+                // the writer's Local fns: Foreign here unless generic
+                let w = &c.tcx.fns[i as usize];
+                let want = match (w.kind, w.generics) {
+                    (crate::ty::FnKind::Extern, _) => crate::ty::FnKind::Extern,
+                    (_, 0) => crate::ty::FnKind::Foreign,
+                    _ => crate::ty::FnKind::Local,
+                };
+                assert_eq!(g.kind, want, "{name}: {}", g.symbol);
+            }
+            assert_eq!(r.body_blob(u32::MAX).unwrap(), None);
+            // the drop glue, and the generic ADTs' drop fns, come across
+            for &(t, g) in &c.tcx.drop_glue {
+                assert_eq!(tcx.drop_glue_of(m.ty(t.0).unwrap()), Some(m.func(g.0).unwrap()), "{name}");
+                glue += 1;
+            }
+            for (i, a) in c.tcx.adts.iter().enumerate() {
+                let b = &tcx.adts[m.adt(i as u32).unwrap().0 as usize];
+                assert_eq!(b.drop_fn, a.drop_fn.map(|f| m.func(f.0).unwrap()), "{name}");
+            }
+        }
+        // a cut file doesn't open
+        assert!(Rmeta::open(Bytes(&file[..file.len() - 1])).is_err());
+    }
+    assert!(crates > 300, "{crates} crates");
+    assert!(glue > 0, "no drop glue in the corpus");
+    std::eprintln!("meta: {crates} .rmeta files, {files} bytes: tables {tables}, blobs {blobs}");
+}
+
+/// The time to open and import each corpus crate's `.rmeta` (tables only:
+/// no blob decoded) into a fresh Tcx, on the host; the largest alone.
+#[test]
+fn rmeta_load_time() {
+    use crate::syntax::intern::Interner;
+    use crate::ty::Tcx;
+    // tables only: the import reads nothing else
+    let files: Vec<Vec<u8>> = corpus().into_iter().filter_map(|(_, c, _)| c.map(|c| RmetaWriter::new().finish(&c.tcx, &c.sy, &[]))).collect();
+    let load = |f: &[u8]| {
+        let (mut tcx, mut sy) = (Tcx::new(), Interner::new());
+        let mut r = Rmeta::open(Bytes(f)).unwrap();
+        core::hint::black_box(r.import(&mut tcx, &mut sy).unwrap());
+    };
+    let best = |f: &dyn Fn()| {
+        (0..5)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                f();
+                t.elapsed().as_secs_f64()
+            })
+            .fold(f64::MAX, f64::min)
+    };
+    let tables: usize = files.iter().map(|f| f.len()).sum();
+    let all = best(&|| files.iter().for_each(|f| load(f)));
+    let big = files.iter().max_by_key(|f| f.len()).unwrap();
+    let one = best(&|| load(big));
+    std::eprintln!(
+        "meta: import the tables of {} crates, {} bytes: {:.2} ms; the largest, {} bytes: {:.3} ms",
+        files.len(),
+        tables,
+        all * 1e3,
+        big.len(),
+        one * 1e3
+    );
+}
