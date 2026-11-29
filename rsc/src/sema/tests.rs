@@ -2103,3 +2103,12 @@ fn trait_header_order() {
     let src = "pub trait Step: Copy + Le + Src {}\npub trait Le<Rhs = Self> { fn le_(&self, o: &Rhs) -> bool; }\npub trait Src { type Item; fn get(&self) -> Self::Item; }\nimpl Le for u32 { fn le_(&self, o: &u32) -> bool { *self <= *o } }\nimpl Src for u32 { type Item = u8; fn get(&self) -> u8 { *self as u8 } }\nimpl Step for u32 {}\nfn lt<T: Step>(a: T, b: T) -> bool { a.le_(&b) }\nfn g<T: Step>(a: T) -> T::Item { a.get() }\nfn main() { lt(1u32, 2); g(3u32); }";
     assert!(codes(src).is_empty(), "{:?}", codes(src));
 }
+
+/// A Copy supertrait (G12): `T: Step` copies in generic bodies, and an
+/// impl for a type that isn't Copy is an error.
+#[test]
+fn copy_supertrait() {
+    let ok = "trait Step: Copy {}\nimpl Step for u32 {}\nstruct R<A> { lo: A }\nimpl<A: Step> R<A> { fn lo(&self) -> A { self.lo } }\nfn main() { R { lo: 1u32 }.lo(); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    assert_eq!(codes("trait Step: Copy {}\nimpl Step for String {}\nfn main() {}"), ["E0277"]);
+}

@@ -1043,6 +1043,11 @@ impl Sema {
                 }
                 Some((tr, _)) if tr == SIZED => {}
                 Some((tr, args)) => {
+                    if let TyKind::Param(n @ 0..64) = *self.kind(t) {
+                        if self.copy_implied(tr, 0) {
+                            bits |= 1u64 << n;
+                        }
+                    }
                     if traits_ok {
                         let b = Bound { ty: t, tr, args };
                         if !out.contains(&b) {
@@ -1056,6 +1061,11 @@ impl Sema {
             }
         }
         bits
+    }
+
+    /// Whether `Self: tr` implies `Self: Copy` (a supertrait's).
+    fn copy_implied(&self, tr: u32, depth: u32) -> bool {
+        depth < 16 && self.traits[tr as usize].supers.iter().any(|s| *self.kind(s.ty) == TyKind::Param(0) && (s.tr == COPY || self.copy_implied(s.tr, depth + 1)))
     }
 
     /// The trait a bound or an impl names, with its arguments: `COPY` and
@@ -1521,6 +1531,10 @@ impl Sema {
         }
         let mut supers = Vec::new();
         let mut scopy = self.param_bounds(ast, td.supertraits, self_t, tsc, Some(self_t), true, file, item.sp, &mut supers);
+        // `trait Step: Copy`: a supertrait bound too (`T: Step` copies)
+        if scopy & 1 != 0 {
+            supers.push(Bound { ty: self_t, tr: COPY, args: Vec::new() });
+        }
         // the associated types' own bounds (`type I: It<Item = Self::Item>`):
         // supertrait bounds of `Self::I`, implied where `Self: Tr` is
         for (k, bs, sp) in abounds {
@@ -1785,6 +1799,9 @@ impl Sema {
             let env = self.bound_closure(&env);
             for s in 0..self.traits[tr as usize].supers.len() {
                 let b = self.traits[tr as usize].supers[s].clone();
+                if b.tr == COPY {
+                    continue;
+                }
                 let mut sargs = alloc::vec![st];
                 sargs.extend_from_slice(&self.impls[i].trait_args);
                 let bt = self.tcx.subst(b.ty, &sargs);
