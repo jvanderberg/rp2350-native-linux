@@ -37,19 +37,11 @@ when the fix is merged. Now: tuple `!=` (rustc 1.97 calls each element's
 `ne`, rsc `eq`, on purpose: bug 18's fix, b6a8548, covers arrays, slices
 and Vecs): no `==`/`!=` (or `same`/`differ`, `PartialEq::eq`/`ne`) on a
 type that reaches a hand PartialEq with its own `ne` through a tuple
-(`ne_split`). From M6 (`--m6`), with their found/ entries: a generic call's result called
-in place (`keep(|x: i64| x)(1)`: `keep-call`; not generated), and `R` of
-`F: Fn(A) -> R` when F isn't a closure literal (`h.run(x) as u64`:
-`bound-output`; gen.py binds the result to a typed local). From M7 (`--m7`): a for loop over an adapter holding a closure
-(`for x in w.iter().map(f)`: `for-projection`; gen.py runs a `while let` over `next()`
-for those), a closure parameter after an adapter that is dereferenced or bound by a
-reference pattern (`.take(2).map(|x| *x)`: `adapter-item`; gen.py annotates it), and
-Zip's extra `next()` on its first iterator after the second ends, where rustc's
-TrustedRandomAccess path makes none
-(`zip-extra-next`; no zip after a printing map; gated only, not in KNOWN: its
-output signature would hide other laziness bugs). At 20f1deb: `T::from(..)` of an argument
-calling `Holder::run` (`from-run`, a regression; gen.py writes `<T as From<S>>::from`),
-and `for x in &mut v` (`for-mut-vec`, KNOWN only).
+(`ne_split`). At 0ea0dd7 KNOWN is empty: keep-call, bound-output,
+for-projection, adapter-item, copied-adapter, filtermap-map, from-run,
+euclid-track-caller and zip-extra-next are fixed and retired. Still gated
+in gen.py: a wide char only as an escape (`wide-char-column`, won't fix
+for M6).
 
 ## How a batch runs
 
@@ -256,8 +248,8 @@ wrapping, saturating, checked (`unwrap_or`, a match, `is_some`; under
 the hazard rate `unwrap`, a None panics at the user's line) and
 overflowing (`.0`, `.1`) add, sub and mul (checked div and rem too),
 `pow` on a masked base and exponent, `abs_diff`, `div_euclid` and
-`rem_euclid` (by a parameter, zero and MIN by -1, only with
-`--known-triggers`: `euclid-track-caller`), `count_ones`, `leading_zeros`, `trailing_zeros`, `abs` (of `x >>
+`rem_euclid` (under the hazard rate by a parameter: zero, and MIN by
+-1), `count_ones`, `leading_zeros`, `trailing_zeros`, `abs` (of `x >>
 1`), `signum`, `is_positive`, `is_negative`, `is_power_of_two`; f32 and
 f64 `abs`, `floor`, `ceil`, `round`, `trunc`, `signum`, `min`, `max`,
 `powi`, `is_nan`, and NAN and the infinities; char `to_ascii_uppercase`

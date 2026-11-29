@@ -615,9 +615,7 @@ fn conv_err(x: i32) -> u32 {
         if c == "from":
             src = self.pick(self.INT_FROM[t])
             a, ao = self.expr(src, env, ctx, d + 1, True)
-            # known bug from-run: rsc takes T::from's argument as T when it calls a method with a
-            # `where F: Fn(A) -> R` clause (Holder::run); the qualified form is fine
-            if self.chance(0.3) or ".run(" in a and not self.known_triggers:
+            if self.chance(0.3):
                 return "<%s as From<%s>>::from(%s)" % (t, src, a), ao
             return "%s::from(%s)" % (t, a), ao
         return "%s::default()" % t, False
@@ -1584,9 +1582,8 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             r = self._m6_expr(t, env, ctx, d)
         finally:
             ctx.no_move -= 1
-        if r and r[0].startswith(self.M6_OUTPUT) and not self.known_triggers:
-            # R of `F: Fn(A) -> R` with F from an argument or self, not a closure literal: rsc
-            # leaves it open (known bug bound-output), and `as` or {:x} then fix it wrongly
+        if r and r[0].startswith(self.M6_OUTPUT) and self.chance(0.3):
+            # R of `F: Fn(A) -> R` bound to a typed local (and open otherwise, for `as` and {:x})
             v = ctx.fresh("r")
             return "{ let %s: %s = %s; %s }" % (v, self.p.rs(t), r[0], v), r[1]
         return r
@@ -1688,8 +1685,8 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             x, _ = self.expr(a, env, ctx, d + 1, True)
             body, _ = self.m6_body(t, env, ctx, d + 1, [(p, a)])
             return "(Holder { f: |%s: %s| %s, n: %du32 }).run(%s)" % (p, self.p.rs(a), body, self.r.randint(0, 99), x), True
-        if c == "keep" and self.known_triggers:
-            # (known bug keep-call: a generic call's result called in place)
+        if c == "keep":
+            # a generic call's result called in place
             a = self.m6_ptys(t)
             p = ctx.fresh("c")
             x, _ = self.expr(a, env, ctx, d + 1, True)
@@ -1963,8 +1960,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                                                                      self.r.randint(0, 99))]
         x, y = self.expr(a, env, ctx, 2, True)[0], self.expr(a, env, ctx, 2, True)[0]
         run = "%s.run(%s)" % (h, x)
-        if not self.known_triggers:
-            # (known bug bound-output)
+        if self.chance(0.3):
             v = ctx.fresh("r")
             out.append("%slet %s: %s = %s;" % (pad, v, self.p.rs(t), run))
             run = v
@@ -2053,7 +2049,10 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         n = self.r.randint(0, 8) if n is None else n
         v = ctx.fresh("w")
         es = [self.m7_lit(t) if self.chance(0.6) else self.expr(t, env, ctx, 2, True)[0] for _ in range(n)]
-        out.append("%slet mut %s: Vec<%s> = vec![%s];" % (pad, v, t, ", ".join(es)))
+        if n and self.chance(0.2):
+            out.append("%slet mut %s: Vec<%s> = Vec::from([%s]);" % (pad, v, t, ", ".join(es)))
+        else:
+            out.append("%slet mut %s: Vec<%s> = vec![%s];" % (pad, v, t, ", ".join(es)))
         return v, n
 
     def m7_source(self, env, ctx, out, pad, t=None, item=None):
@@ -2088,6 +2087,8 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             n = self.r.randint(1, 6)
             a = ctx.fresh("w")
             out.append("%slet mut %s: [%s; %d] = [%s];" % (pad, a, t, n, ", ".join(self.m7_lit(t) for _ in range(n))))
+            if item != "r" and self.chance(0.4):  # by value
+                return self.It("%s.into_iter()" % a, ("v", t), True, True, n)
             it = self.It("%s.iter()" % a, ("r", t), True, True, n)
             it.own = True
             return it
@@ -2102,12 +2103,11 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
 
     def m7_param(self, item, by_ref, ctx, bare=False, direct=False):
         """A closure parameter for an Item (by_ref: the closure gets &Item): (pattern, [(name, ty)]).
-        The parameter is annotated unless --known-triggers or the closure is on a source
-        (direct): known bug adapter-item, rsc leaves it `_` after any adapter but peekable;
+        The parameter is annotated 30% of the time (direct: unused since adapter-item's fix);
         bare: no annotation (a tuple pattern's element: m7_tuple annotates)."""
         k, t = item
         x = ctx.fresh("x")
-        ann = not direct and not self.known_triggers and not bare
+        ann = not bare and self.chance(0.3)
         if k == "m":
             return (x + ": &mut " + t if ann else x), [(x, ("mut", t))]
         depth = (1 if k == "r" else 0) + (1 if by_ref else 0)
@@ -2119,9 +2119,9 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         return "&" * depth + x + (": " + ty if ann else ""), [(x, t)]
 
     def m7_tuple(self, pats, tys):
-        """A tuple pattern, annotated (adapter-item: enumerate and zip are adapters)."""
+        """A tuple pattern, sometimes annotated."""
         p = "(%s)" % ", ".join(pats)
-        if not self.known_triggers:
+        if self.chance(0.3):
             p += ": (%s)" % ", ".join(tys)
         return p
 
@@ -2152,15 +2152,11 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                 (1, "flat_map"), (2 if k == "r" else 0, "copied"), (1, "peekable"), (1, "sidefx")]
         if k == "m":
             opts = [(1, "mutmap")]
-        if ' fx {:?}", ' in it.code and not self.known_triggers:
-            # known bug zip-extra-next: std-lite's Zip pulls an extra item from the first iterator
-            # when the second ends, rustc's doesn't over TrustedRandomAccess ones
-            opts = [o for o in opts if o[1] != "zip"]
         c = self.wpick(opts)
         if c == "mutmap":
             x = ctx.fresh("x")
             e, _ = self.m6_body(t, env, ctx, 2, [(x, ("mut", t))], mult=max(1, n), ret=False, focus=0.7)
-            xa = x if self.known_triggers else "%s: &mut %s" % (x, t)
+            xa = "%s: &mut %s" % (x, t) if self.chance(0.3) else x
             return self.It("%s.map(|%s| { *%s = %s; *%s })" % (it.code, xa, x, e, x), ("v", t), it.de, it.exact, n)
         if c == "map":
             t2 = self.m7_ty() if self.chance(0.6) else t
@@ -2170,7 +2166,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             if not self.m6_say(ctx, n):
                 return None
             x = ctx.fresh("x")
-            xa = x + ": " + self.m7_item_ty(it.item) if not it.direct and not self.known_triggers else x
+            xa = x + ": " + self.m7_item_ty(it.item) if self.chance(0.3) else x
             return self.It('%s.map(|%s| { println!("%s fx {:?}", %s); %s })' % (it.code, xa, ctx.fn.name, x, x),
                            it.item, it.de, it.exact, n)
         if c == "filter":
@@ -2273,9 +2269,9 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                         (1, "hashmap"), (1, "hashset"), (1, "for_each"), (1, "byref")])
         it.code = self.m7_fix(it.code, c in ("count", "last", "nth", "minmax", "bykey", "position", "find", "anyall",
                                              "fold", "collect"))
-        # a closure the consumer adds itself, over the Item (annotated: adapter-item)
+        # a closure the consumer adds itself, over the Item (sometimes annotated)
         xn = ctx.fresh("x")
-        xa = xn + ": " + self.m7_item_ty(it.item) if not it.direct and not self.known_triggers else xn
+        xa = xn + ": " + self.m7_item_ty(it.item) if self.chance(0.3) else xn
         if c == "count":
             e = "%s.count()" % it.code
         elif c == "last":
@@ -2304,7 +2300,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             st = self.pick(["i64", "u64"])
             e = "%s.map(|%s| (%s as %s) & 0xffff).sum::<%s>()" % (it.code, xa, self.m7_val(it) % xn, st, st)
         elif c == "product":
-            xa = xn if self.known_triggers else xn + ": " + self.m7_item_ty(it.item)  # after take(4): adapter-item
+            xa = xn + ": " + self.m7_item_ty(it.item) if self.chance(0.3) else xn
             e = "%s.take(4).map(|%s| (%s as u64) & 7 | 1).product::<u64>()" % (it.code, xa, self.m7_val(it) % xn)
         elif c == "collect":
             if k == "m":
@@ -2382,17 +2378,25 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                 env.add(Var(i, "usize", False, True))
                 it.code += ".enumerate()"
                 pat, ty = "(%s, %s)" % (i, x), "(usize, %s)" % ty
-            if "|" in it.code and not self.known_triggers:
-                # known bug for-projection: rsc's for loop takes no adapter holding a closure,
-                # so a while let over next() instead
+            if self.chance(0.25):
+                # a while let over next() in place of the for
                 j = ctx.fresh("it")
                 out.append("%slet mut %s = %s;" % (pad, j, it.code))
                 head = "%s%swhile let Some(%s) = %s.next() {" % (pad, (lab + ": ") if lab else "", pat, j)
             else:
                 x, src = pat, it.code
         else:
-            v, n = self.m7_vec(t, env, ctx, out, pad)
+            if self.chance(0.35):  # an array: IntoIterator by value, &a, &mut a
+                n = self.r.randint(1, 6)
+                v = ctx.fresh("w")
+                out.append("%slet mut %s: [%s; %d] = [%s];" % (pad, v, t, n, ", ".join(self.m7_lit(t) for _ in range(n))))
+            else:
+                v, n = self.m7_vec(t, env, ctx, out, pad)
             src = {"ref": "&%s", "mut": "&mut %s", "val": "%s"}[c] % v
+            if c == "mut" and self.chance(0.25):  # through a &mut local
+                rv = ctx.fresh("r")
+                out.append("%slet %s = &mut %s;" % (pad, rv, v))
+                src = rv
             var = Var(x, {"ref": ("ref", t), "mut": ("mut", t), "val": t}[c], False, True)
         env.frozen |= set(w.name for w in env.vars())
         head = head or "%s%sfor %s in %s {" % (pad, (lab + ": ") if lab else "", x, src)
@@ -2422,7 +2426,8 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             elif c == "by":
                 kt = self.m7_ty()
                 ka, _ = self.m6_body(kt, env, ctx, 2, [(a, ("ref", t))], mult=n * 4, ret=False, focus=0.7)
-                kb = re.sub(r"\b%s\b" % a, b, ka)
+                # the variable, not a field of that name (`.x2`, `x2: ..` in a struct literal)
+                kb = re.sub(r"(?<![.\w])%s\b(?!\s*:(?!:))" % a, b, ka)
                 if self.chance(0.4):
                     out.append("%s%s.sort_by(|%s, %s| %s.cmp(%s));" % (pad, v, a, b, self.pick([a, b]), b if self.chance(0.5) else a))
                 else:
@@ -2464,9 +2469,9 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         xv = Var(x, it.item[1] if it.item[0] == "v" else ("ref", it.item[1]), False, True)
         key = "((%s as u8) & 7) as %s" % (self.m7_val(it) % x, kt)
         it.code = self.m7_fix(it.code, False)
-        if "|" not in it.code or self.known_triggers:
+        if self.chance(0.75):
             out.append("%sfor %s in %s {" % (pad, x, it.code))
-        else:  # for-projection (m7_s_for)
+        else:  # a while let over next()
             j = ctx.fresh("it")
             out.append("%slet mut %s = %s;" % (pad, j, it.code))
             out.append("%swhile let Some(%s) = %s.next() {" % (pad, x, j))
@@ -2546,7 +2551,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             out.append("%slet mut %s: Vec<Tk> = vec![%s];" % (pad, v, ", ".join(self.m6_tk_lit() for _ in range(n))))
         j = self.r.randint(0, 4)
         m = self.r.randint(0, 4)
-        c = self.r.randint(0, 16)
+        c = self.r.randint(0, 18)
         cnd = "t.id %% %d == %d" % (self.r.randint(2, 3), self.r.randint(0, 1))
         if c == 0:
             i = ctx.fresh("it")
@@ -2604,6 +2609,20 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             out.append("%slet %s: Vec<Tk> = %s.into_iter().filter_map(|t| if %s { Some(t) } else { None }).collect();" % (
                 pad, w, v, cnd))
             out.append('%sprintln!("%s dr {}", %s.len());' % (pad, fname, w))
+        elif c in (17, 18):
+            # an array of Tk by value: the rest drops with the array's IntoIter
+            ta = ctx.fresh("ta")
+            out.append("%slet %s: [Tk; %d] = [%s];" % (pad, ta, n, ", ".join(self.m6_tk_lit() for _ in range(n))))
+            if c == 17:
+                out.append("%sfor t in %s {" % (pad, ta))
+                out.append("%s    if %s {" % (pad, cnd))
+                out.append("%s        break;" % pad)
+                out.append("%s    }" % pad)
+                out.append('%s    println!("%s da {}", t.id);' % (pad, fname))
+                out.append("%s}" % pad)
+            else:
+                out.append('%sprintln!("%s da {:?}", %s.into_iter().skip(%d).take(%d).map(|t| t.id).collect::<Vec<u32>>());' % (
+                    pad, fname, ta, j, m))
         else:
             i = ctx.fresh("it")
             out.append("%slet mut %s = %s.into_iter();" % (pad, i, v))
@@ -3227,8 +3246,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             return "(%s.abs_diff(%s) as %s)" % (a, b, t), o
         if c == "euclid":
             op = self.pick(["div_euclid", "rem_euclid"])
-            # known bug euclid-track-caller: std-lite's div_euclid/rem_euclid panic at their own location
-            if self.chance(self.hazard * 10) and self.known_triggers:
+            if self.chance(self.hazard * 10):
                 x = self.opaque_operand(t, env, ctx)
                 if x:  # zero, or MIN by -1: the panic is at the call (track_caller)
                     return "%s.%s(%s)" % ("%s::MIN" % t if sg and self.chance(0.3) else a, op, x), True
