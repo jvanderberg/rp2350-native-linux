@@ -69,6 +69,9 @@ pub struct ImplLts {
     tbounds: Vec<(u32, u32)>,
     /// The region slots of the self type, for `self` and `Self`.
     self_slots: Vec<u32>,
+    /// A trait impl's associated types as written (`type Item = &'a T`),
+    /// for `Self::Item` in its methods' signatures (G100).
+    assoc: Vec<(Sym, ast::TyId)>,
 }
 
 /// How `lt_slot` resolves an elided lifetime.
@@ -93,6 +96,8 @@ struct Lts<'n> {
     inputs: Vec<u32>,
     mode: LtMode,
     self_slots: &'n [u32],
+    /// the impl's associated types as written (ImplLts::assoc)
+    assoc: &'n [(Sym, ast::TyId)],
 }
 
 pub fn mutbl(m: Mutability) -> Mutbl {
@@ -2050,6 +2055,13 @@ impl Sema {
         let mut methods: Vec<Option<FnId>> = alloc::vec![None; nitems];
         let mut own: Vec<(usize, ConstId)> = Vec::new();
         let il = self.impl_lts(ast, im.generics, im.self_ty, self_ty, isc, file, pend);
+        if let Some(i) = il {
+            for &sub in ast.list(im.items) {
+                if let (ItemKind::TypeAlias(ta), Some(n)) = (ast[sub].kind, ast[sub].name) {
+                    pend.impl_lts[i as usize].assoc.extend(ast[ta].ty.map(|t| (n, t)));
+                }
+            }
+        }
         let mut dargs = alloc::vec![self_ty];
         dargs.extend_from_slice(&targs);
         for &sub in ast.list(im.items) {
@@ -2791,14 +2803,14 @@ impl Sema {
         let mut names = Vec::new();
         let bounds = self.lt_params(ast, g, &mut names, file);
         let tbounds = self.type_outlives(ast, g, &names, sc, file);
-        let mut cx = Lts { names: &names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Input, self_slots: &[] };
+        let mut cx = Lts { names: &names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Input, self_slots: &[], assoc: &[] };
         self.lt_walk(ast, ast_self, self_ty, &mut cx, file);
         if cx.count == 0 && cx.refs.is_empty() && tbounds.is_empty() {
             return None;
         }
         let (count, self_slots) = (cx.count, cx.refs);
         names.resize(count as usize, sym::ANON_LT);
-        pend.impl_lts.push(ImplLts { names, bounds, tbounds, self_slots });
+        pend.impl_lts.push(ImplLts { names, bounds, tbounds, self_slots, assoc: Vec::new() });
         Some(pend.impl_lts.len() as u32 - 1)
     }
 
@@ -2824,7 +2836,8 @@ impl Sema {
             }
         }
         let self_slots: &[u32] = il.map(|i| &i.self_slots[..]).unwrap_or(&[]);
-        let mut cx = Lts { names: &names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Input, self_slots };
+        let assoc = il.map_or(&[][..], |i| &i.assoc[..]);
+        let mut cx = Lts { names: &names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Input, self_slots, assoc };
         // `self` and `Self` carry the impl's lifetimes, which (as in rustc)
         // are not candidates for an elided output lifetime; `&self`'s is
         let mut self_lt: Option<u32> = None;
@@ -2939,7 +2952,7 @@ impl Sema {
         for v in fields {
             let mut vs = Vec::new();
             for &(at, t) in v {
-                let mut cx = Lts { names: &names, count, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Field, self_slots: &[] };
+                let mut cx = Lts { names: &names, count, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Field, self_slots: &[], assoc: &[] };
                 self.lt_walk(ast, at, t, &mut cx, file);
                 vs.push(cx.refs);
             }
@@ -2974,7 +2987,7 @@ impl Sema {
             Some(b) => (&b.names, &b.self_slots),
             None => (&[], &[]),
         };
-        let mut cx = Lts { names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Ascribe, self_slots: ss };
+        let mut cx = Lts { names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Ascribe, self_slots: ss, assoc: &[] };
         self.lt_walk(ast, t, ty, &mut cx, file);
         let refs = cx.refs;
         self.fninfo[f.0 as usize].lts = lts;
@@ -3004,7 +3017,7 @@ impl Sema {
             Some(b) => (&b.names, &b.self_slots),
             None => (&[], &[]),
         };
-        let mut cx = Lts { names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Ascribe, self_slots: ss };
+        let mut cx = Lts { names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Ascribe, self_slots: ss, assoc: &[] };
         self.lt_seg(ast, s, a, args, &mut cx, file, s.sp);
         let refs = cx.refs;
         self.fninfo[f.0 as usize].lts = lts;
@@ -3157,6 +3170,13 @@ impl Sema {
                 self.lt_fill(ty, cx, file, sp);
             }
             return;
+        }
+        // G100: `Self::Item`, the impl's `type Item = &'a T`: its lifetimes
+        // the impl's, not the elided ones
+        if let ([s0, _], Some(&(_, t))) = (segs, cx.assoc.iter().find(|x| x.0 == last.name)) {
+            if s0.name == sym::SELF_UPPER {
+                return self.lt_walk(ast, t, ty, cx, file);
+            }
         }
         let (a, args) = match self.kind(ty) {
             TyKind::Adt(a, args) => (*a, args.clone()),
