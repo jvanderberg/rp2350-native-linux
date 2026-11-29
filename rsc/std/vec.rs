@@ -269,6 +269,61 @@ impl<T> IndexMut<usize> for Vec<T> {
     }
 }
 
+impl<T> Vec<T> {
+    /// Moves every element of `other` to the end, in order; `other` is
+    /// left empty (its capacity kept).
+    pub fn append(&mut self, other: &mut Vec<T>) {
+        let n = other.len;
+        self.reserve(n);
+        for i in 0..n {
+            unsafe { ptr_write(self.at(self.len + i), ptr_read(other.at(i) as *const T)) }
+        }
+        other.len = 0;
+        self.len += n;
+    }
+}
+
+impl<T: Clone> Vec<T> {
+    /// Grows with clones of `value`, then `value` itself last (as
+    /// rustc's); or truncates, `value` dropped after the elements.
+    pub fn resize(&mut self, new_len: usize, value: T) {
+        let len = self.len;
+        if new_len > len {
+            let n = new_len - len;
+            self.reserve(n);
+            for _ in 1..n {
+                self.push(value.clone());
+            }
+            self.push(value);
+        } else {
+            self.truncate(new_len);
+        }
+    }
+}
+
+impl<T: PartialEq> Vec<T> {
+    /// Removes consecutive repeats: each element is compared (`==`) with
+    /// the last one kept, a repeat dropped at once (rustc's order).
+    pub fn dedup(&mut self) {
+        let len = self.len;
+        if len <= 1 {
+            return;
+        }
+        let mut w = 1;
+        for r in 1..len {
+            if unsafe { *self.at(r) == *self.at(w - 1) } {
+                drop(unsafe { ptr_read(self.at(r) as *const T) });
+            } else {
+                if r != w {
+                    unsafe { ptr_write(self.at(w), ptr_read(self.at(r) as *const T)) }
+                }
+                w += 1;
+            }
+        }
+        self.len = w;
+    }
+}
+
 impl<T: Copy> Vec<T> {
     /// (std's bound is Clone; rsc has Copy first.)
     pub fn extend_from_slice(&mut self, other: &[T]) {
