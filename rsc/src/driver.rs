@@ -992,9 +992,10 @@ fn write_out(sys: &mut dyn Sys, path: &str, data: &[u8]) -> i32 {
 }
 
 /// The link as rsc's last act (where the system can exec): `$@` is cc's
-/// argv, `$0` the scratch object to remove (or empty), and the failure
+/// argv, `$0` the scratch object to remove (or empty: `rm -f ""` does
+/// nothing), and the failure
 /// message is the spawned link's.
-const LINK_SH: &str = "\"$@\"; s=$?; [ -z \"$0\" ] || rm -f \"$0\"; [ $s = 0 ] || echo \"rsc: error: linking with $1 failed (status $s)\" >&2; exit $s";
+const LINK_SH: &str = "\"$@\";s=$?;rm -f \"$0\";[ $s = 0 ]||echo \"rsc: error: linking with $1 failed (status $s)\">&2;exit $s";
 
 /// `cc -o OUT OBJ [FILE.c|FILE.o..] RUNTIME/libstd.a RUNTIME/librsrt.a [-g]` (RSC_CC: another cc), with
 /// TCC_LINK_SCRATCH for a big object. Without -Z time-passes, rsc execs
@@ -1005,7 +1006,8 @@ fn link(sys: &mut dyn Sys, opts: &Options, obj: &str, out: &str, scratch: Option
     let cc = sys.getenv("RSC_CC").filter(|c| !c.is_empty()).unwrap_or_else(|| String::from("/usr/bin/cc"));
     let dir = runtime_dir(sys);
     let (std, lib) = (join(&dir, "libstd.a"), join(&dir, "librsrt.a"));
-    let mut argv: Vec<&str> = alloc::vec![&cc, "-o", out, obj];
+    // sh's argv, then cc's (argv[4..])
+    let mut argv: Vec<&str> = alloc::vec!["/bin/sh", "-c", LINK_SH, rm.unwrap_or(""), &cc, "-o", out, obj];
     argv.extend_from_slice(&opts.link_inputs);
     // std's code before the runtime it calls (a one-pass archive search)
     if !opts.std_source {
@@ -1020,12 +1022,10 @@ fn link(sys: &mut dyn Sys, opts: &Options, obj: &str, out: &str, scratch: Option
         None => Vec::new(),
     };
     if !opts.time_passes {
-        let mut sh: Vec<&str> = alloc::vec!["/bin/sh", "-c", LINK_SH, rm.unwrap_or("")];
-        sh.extend_from_slice(&argv);
         // only returns on failure: spawn instead
-        sys.exec(&sh, &env);
+        sys.exec(&argv, &env);
     }
-    match sys.spawn_wait(&argv, &env) {
+    match sys.spawn_wait(&argv[4..], &env) {
         Ok(0) => EXIT_OK,
         Ok(st) => {
             let mut o = Out::new();
