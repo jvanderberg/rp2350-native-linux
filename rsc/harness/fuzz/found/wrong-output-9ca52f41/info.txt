@@ -1,0 +1,11 @@
+class: wrong-output
+signature: drop DN N / fN -> Ok(N)
+seed: 610142 --size 1.0 --m5 (gen.py of e64515c)
+detail: line 2: want 'drop D0 7 0', got ''
+--- oracle (class=0)
+drop D0 19 2281173667
+drop D0 7 0
+
+--- rsc (class=0)
+drop D0 19 2281173667
+

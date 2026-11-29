@@ -1,0 +1,9 @@
+class: wrong-output
+signature: drop DN N / drop HN
+seed: 610707 --size 1.0 --m5 (gen.py of e64515c)
+detail: line 1: want 'drop D1 3613004124 -1017163201', got ''
+--- oracle (class=0)
+drop D1 3613004124 -1017163201
+
+--- rsc (class=0)
+
