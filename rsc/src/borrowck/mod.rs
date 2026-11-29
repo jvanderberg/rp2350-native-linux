@@ -156,9 +156,15 @@ impl Report {
     pub fn warn(&mut self, sp: Sp, msg: &str) {
         self.push(Level::Warning, None, sp, msg);
     }
-    pub fn unchecked(&mut self, kind: u32, sp: Sp, msg: &str) {
+    /// One short note per kind (the call sites say what each covers).
+    pub fn unchecked(&mut self, kind: u32, sp: Sp) {
         if self.noted & kind == 0 {
             self.noted |= kind;
+            let msg = match kind {
+                UNCHECKED_SIG => "unchecked: signature lifetimes unknown",
+                UNCHECKED_FNPTR => "unchecked: a call through a fn pointer",
+                _ => "unchecked: a type borrowck can't follow",
+            };
             self.push(Level::Note, None, sp, msg);
         }
     }
