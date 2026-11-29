@@ -1872,7 +1872,8 @@ impl<'a> Ck<'a> {
         let args: Vec<ExprId> = self.ast.list(mc.args).to_vec();
         let rt = self.expr(mc.recv, None);
         // a receiver still inferred (`Deref::deref(x).m()`: `&?Target`):
-        // the pending obligations first (a projection fixes it)
+        // the pending obligations first (a projection fixes it); a field's
+        // base too
         if self.inf.has_vars(&self.s.tcx, rt) && !self.obligs.is_empty() {
             self.select_pending();
         }
@@ -2049,6 +2050,10 @@ impl<'a> Ck<'a> {
 
     fn field(&mut self, e: ExprId, base: ExprId, m: Member) -> TyId {
         let bt = self.expr(base, None);
+        // as a method's receiver (`Deref::deref(&w).x`)
+        if self.inf.has_vars(&self.s.tcx, bt) && !self.obligs.is_empty() {
+            self.select_pending();
+        }
         let steps = self.autoderef(bt);
         for (i, &st) in steps.iter().enumerate() {
             let found = match (self.kind_of(st), m) {
