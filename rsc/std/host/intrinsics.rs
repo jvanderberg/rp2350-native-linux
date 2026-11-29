@@ -4,6 +4,10 @@
 //! (through `live_blocks`) leaks.
 
 use crate::fmt::Debug;
+
+/// Host-only impls of core traits standing in for what rsc does itself.
+#[path = "impls.rs"]
+mod impls;
 use alloc::alloc::{alloc, dealloc, Layout};
 
 pub fn size_of<T>() -> usize {
@@ -38,7 +42,7 @@ pub unsafe fn slice_from_raw_parts_mut<'a, T>(p: *mut T, len: usize) -> &'a mut 
     unsafe { core::slice::from_raw_parts_mut(p, len) }
 }
 
-pub unsafe fn str_from_utf8_unchecked(b: &[u8]) -> &str {
+pub unsafe fn str_from_utf8_unchecked<'a>(b: &'a [u8]) -> &'a str {
     debug_assert!(core::str::from_utf8(b).is_ok());
     unsafe { core::str::from_utf8_unchecked(b) }
 }
