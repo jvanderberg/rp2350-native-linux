@@ -214,8 +214,11 @@ class Ctx:
 
 class Gen:
     def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False, known_triggers=False,
-                 clone=False, eq=False):
+                 clone=False, eq=False, ord=False):
         self.r = random.Random(seed)
+        self.ord = ord  # PartialOrd/Ord: derives, an impl by hand (overriding lt), PartialOrd<T>, cmp, max/min/clamp
+        self.ord_impl = set()  # value structs with a hand-written PartialOrd
+        self.ord_types = set()  # value structs and enums deriving Ord
         self.eq = eq  # PartialEq/Eq: impls by hand (an overriding ne), Eq, PartialEq<T>, generic and UFCS ==
         self.eq_impl = set()  # value structs with a hand-written PartialEq
         self.eq_types = set()  # value structs and enums that are Eq too
@@ -396,6 +399,13 @@ class Gen:
                 self.eq_impl.add(name)
             if is_int(fields[0][1]) and er.random() < 0.3:
                 self.eq_cross[name] = fields[0][1]
+        self.compute_eq_types()
+        for name in sorted(self.p.ncs) + sorted(self.p.ncenums):
+            if er.random() < 0.7:
+                self.nc_eq.add(name)
+        self.nc_eq_fix()
+
+    def compute_eq_types(self):
         changed = True
         while changed:  # Eq: no floats anywhere, and every part Eq
             changed = False
@@ -407,9 +417,8 @@ class Gen:
                 if all(self.is_eq(t) for t in parts):
                     self.eq_types.add(name)
                     changed = True
-        for name in sorted(self.p.ncs) + sorted(self.p.ncenums):
-            if er.random() < 0.7:
-                self.nc_eq.add(name)
+
+    def nc_eq_fix(self):
         for name in sorted(self.p.ncs):  # an H's D parts must be PartialEq too
             parts = [ft[1] for _, ft in self.p.ncs[name][1] if is_nc(ft)]
             if not all(p in self.nc_eq for p in parts):
@@ -418,6 +427,139 @@ class Gen:
             parts = [pt[1] for _, _, payload in self.p.ncenums[name] for _, pt in payload if is_nc(pt)]
             if not all(p in self.nc_eq for p in parts):
                 self.nc_eq.discard(name)
+
+    def pick_ord(self):
+        """Every value type is PartialOrd (derived, or by hand for some structs); Ord where Eq."""
+        orr = random.Random(self.seed ^ 0x0d0d)
+        if not self.eq:
+            self.compute_eq_types()
+        for name in sorted(self.p.structs):
+            if orr.random() < 0.25:
+                self.ord_impl.add(name)
+        changed = True
+        while changed:
+            changed = False
+            for name in sorted(self.p.structs) + sorted(self.p.enums):
+                if name in self.ord_types or name not in self.eq_types or name in self.ord_impl:
+                    continue
+                parts = [ft for _, ft in self.p.structs[name][1]] if name in self.p.structs else \
+                    [pt for _, _, payload in self.p.enums[name] for _, pt in payload]
+                if all(self.is_ord(t) for t in parts):
+                    self.ord_types.add(name)
+                    changed = True
+
+    def is_ord(self, t):
+        if isinstance(t, str):
+            return t not in ("f32", "f64")
+        k = kind(t)
+        if k in ("st", "en"):
+            return t[1] in self.ord_types
+        if k == "tup":
+            return all(self.is_ord(x) for x in t[1:])
+        if k in ("arr", "opt", "pair"):
+            return self.is_ord(t[1])
+        if k == "res":
+            return self.is_ord(t[1]) and self.is_ord(t[2])
+        return False
+
+    def value_derives(self, name, struct):
+        ds = ["Clone", "Copy", "Debug"]
+        if not (struct and name in self.eq_impl):
+            ds.append("PartialEq")
+            if name in self.eq_types and (self.eq or self.ord):
+                ds.append("Eq")
+        if self.ord and not (struct and name in self.ord_impl):
+            ds.append("PartialOrd")
+        if name in self.ord_types:
+            ds.append("Ord")
+        return "#[derive(%s)]" % ", ".join(ds)
+
+    def ord_source(self):
+        o = ["use std::cmp::Ordering;", ""]
+        for name in sorted(self.ord_impl):
+            fa = [f for f, _ in self.p.structs[name][1]]
+            # partial_cmp looks at the first field, the overriding lt at the last
+            o.append("impl PartialOrd for %s {" % name)
+            o.append("    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {")
+            o.append("        self.%s.partial_cmp(&other.%s)" % (fa[0], fa[0]))
+            o.append("    }")
+            if len(fa) > 1:
+                o.append("    fn lt(&self, other: &Self) -> bool {")
+                o.append("        self.%s < other.%s" % (fa[-1], fa[-1]))
+                o.append("    }")
+            o.append("}")
+            o.append("")
+        for name in sorted(self.eq_cross):
+            t = self.eq_cross[name]
+            f = self.p.structs[name][1][0][0]
+            o.append("impl PartialOrd<%s> for %s {" % (t, name))
+            o.append("    fn partial_cmp(&self, other: &%s) -> Option<Ordering> {" % t)
+            o.append("        self.%s.partial_cmp(other)" % f)
+            o.append("    }")
+            o.append("}")
+            o.append("")
+        if self.m5:
+            o.append("fn less<T: PartialOrd>(a: &T, b: &T) -> bool {\n    a < b\n}\n")
+            o.append("fn order<T: Ord>(a: &T, b: &T) -> i32 {\n    match a.cmp(b) {\n        Ordering::Less => -1,\n"
+                     "        Ordering::Equal => 0,\n        Ordering::Greater => 1,\n    }\n}\n")
+            o.append("fn top<T: Ord + Copy>(a: T, b: T) -> T {\n    a.max(b)\n}\n")
+        return o
+
+    ORD_VALUE = ("tup", "arr", "st", "en", "opt", "res", "pair")
+
+    def ord_expr(self, env, ctx, d):
+        """A bool from the --ord shapes, or None."""
+        vs = [v for v in env.vars() if not is_nc(v.ty) and (kind(v.ty) in self.ORD_VALUE or isinstance(v.ty, str))]
+        if not vs:
+            return None
+        v = self.pick(vs)
+        b, _ = self.expr(v.ty, env, ctx, d + 1, True)
+        ordt = self.is_ord(v.ty)
+        c = self.wpick([(4, "rel"), (3 if ordt else 0, "cmp"), (2, "pcmp"), (1 if ordt else 0, "then"),
+                        (2 if self.m5 else 0, "generic"), (2 if v.ty[1:] and kind(v.ty) == "st" and v.ty[1] in self.eq_cross else 0, "cross")])
+        if c == "cross":
+            b, _ = self.expr(self.eq_cross[v.ty[1]], env, ctx, d + 1, True)
+            return "(%s %s %s)" % (v.name, self.pick(["<", "<=", ">", ">="]), b)
+        if c == "cmp":
+            m = self.pick(["is_lt", "is_le", "is_gt", "is_ge", "is_eq", "is_ne"])
+            if self.chance(0.3):
+                return "%s.cmp(&%s).reverse().%s()" % (v.name, b, m)
+            if self.chance(0.4):
+                return "(%s.cmp(&%s) == Ordering::%s)" % (v.name, b, self.pick(["Less", "Equal", "Greater"]))
+            return "%s.cmp(&%s).%s()" % (v.name, b, m)
+        if c == "pcmp":
+            if self.chance(0.3):
+                return "%s.partial_cmp(&%s).is_none()" % (v.name, b)
+            return "(%s.partial_cmp(&%s) %s Some(Ordering::%s))" % (v.name, b, self.pick(["==", "!="]),
+                                                                    self.pick(["Less", "Equal", "Greater"]))
+        if c == "then":
+            b2, _ = self.expr(v.ty, env, ctx, d + 1, True)
+            return "%s.cmp(&%s).then(%s.cmp(&%s)).%s()" % (v.name, b, v.name, b2, self.pick(["is_lt", "is_ge", "is_eq"]))
+        if c == "generic":
+            if ordt and self.chance(0.4):
+                return "(order(&%s, &%s) %s 0)" % (v.name, b, self.pick(["==", "<", ">"]))
+            return "less(&%s, &%s)" % (v.name, b)
+        return "(%s %s %s)" % (v.name, self.pick(["<", "<=", ">", ">="]), b)
+
+    def ord_scalar_expr(self, t, env, ctx, d):
+        """max/min/clamp/std::cmp on an int, char or bool, or a match on a cmp; or None."""
+        a, ao = self.expr(t, env, ctx, d + 1, True)
+        b, bo = self.expr(t, env, ctx, d + 1, True)
+        c = self.wpick([(3, "maxmin"), (2, "std"), (2 if is_int(t) else 0, "clamp"), (2 if is_int(t) else 0, "match"),
+                        (1 if self.m5 else 0, "top")])
+        if c == "clamp":
+            lo, hi = sorted([self.int_value(t), self.int_value(t)])
+            return "(%s).clamp(%s, %s)" % (a, self.int_lit(t, lo), self.int_lit(t, hi)), ao
+        if c == "match":
+            x, _ = self.expr(t, env, ctx, d + 1, True)
+            y, _ = self.expr(t, env, ctx, d + 1, True)
+            return "(match (%s).cmp(&%s) { Ordering::Less => %s, Ordering::Equal => %s, Ordering::Greater => %s })" % (
+                a, b, x, y, self.int_lit(t)), ao or bo
+        if c == "std":
+            return "std::cmp::%s(%s, %s)" % (self.pick(["max", "min"]), a, b), ao or bo
+        if c == "top":
+            return "top(%s, %s)" % (a, b), ao or bo
+        return "(%s).%s(%s)" % (a, self.pick(["max", "min"]), b), ao or bo
 
     def is_eq(self, t):
         """t is Eq (decided types only: see pick_eq)."""
@@ -816,8 +958,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
 """
 
     def m5_source(self):
-        o = [self.M5_SRC.replace("#[derive(Clone, Copy, Debug, PartialEq)]\nstruct Pair",
-                                 "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nstruct Pair", 1) if self.eq else self.M5_SRC]
+        pd = "Clone, Copy, Debug, PartialEq" + (", Eq" if self.eq or self.ord else "") + (", PartialOrd, Ord" if self.ord else "")
+        o = [self.M5_SRC.replace("#[derive(Clone, Copy, Debug, PartialEq)]\nstruct Pair", "#[derive(%s)]\nstruct Pair" % pd, 1)]
         if self.clone:
             o.append("fn dup<T: Clone>(x: &T) -> T {\n    x.clone()\n}\n")
         for t in INTS:
@@ -985,8 +1127,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         o = []
         for name in sorted(self.p.structs):
             ts, fields = self.p.structs[name]
-            o.append("#[derive(Clone, Copy, Debug%s)]" % ("" if name in self.eq_impl else
-                                                           ", PartialEq, Eq" if name in self.eq_types else ", PartialEq"))
+            o.append(self.value_derives(name, True))
             if ts:
                 o.append("struct %s(%s);" % (name, ", ".join(self.p.rs(t) for _, t in fields)))
             else:
@@ -996,7 +1137,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
                 o.append("}")
             o.append("")
         for name in sorted(self.p.enums):
-            o.append("#[derive(Clone, Copy, Debug, PartialEq%s)]" % (", Eq" if name in self.eq_types else ""))
+            o.append(self.value_derives(name, False))
             o.append("enum %s {" % name)
             ds = self.p.discs.get(name)
             for j, (v, k, payload) in enumerate(self.p.enums[name]):
@@ -1309,7 +1450,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             # many operands live at once: register pressure
             ops = [self.expr(t, env, ctx, d + 2, suffix) for _ in range(self.r.randint(6, 12))]
             return "(" + " ^ ".join(o for o, _ in ops) + ")", any(o for _, o in ops)
-        c = self.wpick([(4, "bin_safe"), (3, "bit"), (2, "shift"), (2, "cast"), (2, "divrem"), (2, "constdiv"), (1, "neg"),
+        c = self.wpick([(4, "bin_safe"), (3, "bit"), (2, "shift"), (2, "cast"), (2, "divrem"), (2, "constdiv"), (1 if self.ord else 0, "ordx"), (1, "neg"),
                         (1, "if"), (1, "match"), (2, "call"), (1, "helper"), (1, "block"), (1, "len"), (2, "hazard")])
         if c == "hazard":
             if self.chance(self.hazard * 10):
@@ -1373,6 +1514,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
                 m = (1 << (n - 2)) - 1
                 return "(%s %s ((%s & %s) + 1))" % (a, op, b, self.mask(t, m)), ao or bo
             return "(%s %s (%s | 1))" % (a, op, b), ao or bo
+        if c == "ordx":
+            return self.ord_scalar_expr(t, env, ctx, d)
         if c == "constdiv":
             if self.chance(0.2):
                 # a remainder only matched against 0 (a mask in rsc)
@@ -1525,7 +1668,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         if d >= self.edepth:
             return self.leaf("bool", env, ctx, True)
         c = self.wpick([(5, "cmp"), (2, "logic"), (1, "not"), (1, "eq_compound"), (1, "call"), (1, "leaf"), (1, "matches"),
-                        (1, "remzero")])
+                        (1, "remzero"), (2 if self.ord else 0, "ord")])
         if c == "call":
             r = self.call_expr("bool", env, ctx, d)
             if r:
@@ -1560,6 +1703,11 @@ fn build<T: Make + Val>(n: u32) -> i64 {
                 v = self.pick(vs)
                 b, bo = self.expr(v.ty, env, ctx, d + 1, True)
                 return "(%s %s %s)" % (v.name, self.pick(["==", "!="]), b), True
+        if c == "ord":
+            r = self.ord_expr(env, ctx, d)
+            if r:
+                return r, True
+            c = "cmp"
         if c == "remzero":
             t = self.pick(list(INTS))
             e, eo = self.constdiv_expr(t, env, ctx, d, "%")
@@ -2857,6 +3005,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             self.gen_nc_types()
         if self.eq:
             self.pick_eq()
+        if self.ord:
+            self.pick_ord()
         self.gen_globals()
         self.val_structs = set()
         if self.m5:
@@ -2874,6 +3024,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             o += self.m5_source()
         if self.eq:
             o += self.eq_source()
+        if self.ord:
+            o += self.ord_source()
         o += self.global_src
         for name in sorted(self.helpers):
             o.append(self.helpers[name])
@@ -2909,9 +3061,10 @@ def main(argv):
     ap.add_argument("--known-triggers", action="store_true", help="also what triggers known, unfixed rsc bugs")
     ap.add_argument("--clone", action="store_true", help="Clone on the Drop types (with --drop)")
     ap.add_argument("--eq", action="store_true", help="PartialEq/Eq by hand, PartialEq<T>, generic and UFCS ==")
+    ap.add_argument("--ord", action="store_true", help="PartialOrd/Ord: derives, by hand, cmp, max/min/clamp")
     a = ap.parse_args(argv[1:])
     sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
-                         a.known_triggers, clone=a.clone, eq=a.eq).generate())
+                         a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord).generate())
 
 
 if __name__ == "__main__":

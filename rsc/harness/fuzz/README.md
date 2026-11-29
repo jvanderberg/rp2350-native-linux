@@ -182,6 +182,17 @@ structs have `impl PartialEq<T>` for their first field's type
 generic `same<T: PartialEq>` and `differ<T: Eq>`, and with `--drop`
 `==` on Drop types deriving `PartialEq`.
 
+`--ord`: every value type derives `PartialOrd` (and `Ord` when it is
+`Eq`, `Pair<T>` conditionally), except some structs with a
+hand-written `impl PartialOrd` whose `partial_cmp` compares the first
+field and whose overriding `lt` the last; with `--eq`, `impl
+PartialOrd<T>` beside `PartialEq<T>`. Expressions: `<`, `<=`, `>`, `>=`
+on compound values and `&str`, `a.cmp(&b)` with `Ordering::X`,
+`.reverse()`, `.then(..)` and `.is_lt()` etc., `partial_cmp` (floats
+too), `max`/`min`/`clamp` and `std::cmp::max`/`min` on integers, a
+`match` on `cmp`, and with `--m5` generic `less<T: PartialOrd>`,
+`order<T: Ord>` and `top<T: Ord + Copy>`.
+
 Hand-reduced reproducers, where the reducer's `min.rs` still carries
 noise, are `repro.rs` beside it, with a comment saying what differs.
 `fuzz.sh --no-known --check found/*/repro.rs` reruns them all.
