@@ -3,7 +3,8 @@
 #
 #   rsc/std-tests/run.sh [--bless] [--keep] [NAME...]
 #
-# Each NAME.rs here is an ordinary Rust program (no inner attributes, no
+# The programs are rsc's M5 std corpus, rsc/tests/run-pass/std_*.rs, plus
+# the oracle-only ones here. Each NAME.rs is an ordinary Rust program (no inner attributes, no
 # `?`, `vec!`, `format!` or iterators: what M5's rsc will have). It is built
 # twice with the pinned rustc (rust-toolchain.toml), edition 2021,
 # overflow checks on, panic=unwind:
@@ -37,7 +38,7 @@ for a in "$@"; do
 	esac
 done
 if [[ ${#names[@]} -eq 0 ]]; then
-	for f in "$D"/*.rs; do names+=("$(basename "$f" .rs)"); done
+	for f in "$R"/tests/run-pass/std_*.rs "$D"/*.rs; do names+=("$(basename "$f" .rs)"); done
 	all=1
 fi
 rm -rf "$W"
@@ -64,7 +65,9 @@ message() {
 
 pass=0 fail=0
 for n in "${names[@]}"; do
-	src=$D/$n.rs
+	dir=$D
+	[[ -f $dir/$n.rs ]] || dir=$R/tests/run-pass
+	src=$dir/$n.rs
 	cat >"$W/${n}_wrap.rs" <<WRAP
 extern crate stdlite;
 #[allow(unused_imports)]
@@ -101,9 +104,9 @@ WRAP
 		set -e
 		oo=$(outcome "$W/$n.o.err" $os)
 		if [[ $bless -eq 1 ]]; then
-			cp "$W/$n.o.out" "$D/$n.stdout"
-			echo "$oo" >"$D/$n.outcome"
-		elif [[ ! -f $D/$n.outcome ]] || ! cmp -s "$W/$n.o.out" "$D/$n.stdout" || [[ "$(cat "$D/$n.outcome")" != "$oo" ]]; then
+			cp "$W/$n.o.out" "$dir/$n.stdout"
+			echo "$oo" >"$dir/$n.outcome"
+		elif [[ ! -f $dir/$n.outcome ]] || ! cmp -s "$W/$n.o.out" "$dir/$n.stdout" || [[ "$(cat "$dir/$n.outcome")" != "$oo" ]]; then
 			why="the oracle doesn't match $n.stdout/$n.outcome (--bless?)"
 		fi
 		[[ -n $why ]] || n="$n (oracle only)"
@@ -124,10 +127,10 @@ WRAP
 			why="panic message differs"; diff <(message "$W/$n.o.err") <(message "$W/$n.c.err") >&2
 		fi
 		if [[ $bless -eq 1 ]]; then
-			cp "$W/$n.o.out" "$D/$n.stdout"
-			echo "$oo" >"$D/$n.outcome"
-		elif [[ -z $why && -f $D/$n.outcome ]]; then
-			if ! cmp -s "$W/$n.o.out" "$D/$n.stdout" || [[ "$(cat "$D/$n.outcome")" != "$oo" ]]; then
+			cp "$W/$n.o.out" "$dir/$n.stdout"
+			echo "$oo" >"$dir/$n.outcome"
+		elif [[ -z $why && -f $dir/$n.outcome ]]; then
+			if ! cmp -s "$W/$n.o.out" "$dir/$n.stdout" || [[ "$(cat "$dir/$n.outcome")" != "$oo" ]]; then
 				why="the oracle no longer matches $n.stdout/$n.outcome (--bless?)"
 			fi
 		fi

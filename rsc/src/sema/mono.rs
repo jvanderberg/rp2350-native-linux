@@ -251,6 +251,30 @@ impl Sema {
     }
 }
 
+impl Sema {
+    /// `need` every fn `b` calls or takes the address of (a std-lite
+    /// one's body is checked then), an instance's generic for it.
+    pub fn need_refs(&mut self, b: &mut Body) {
+        let mut fs: Vec<FnId> = Vec::new();
+        for bl in b.blocks.iter() {
+            if let TermKind::Call { func: Callee::Fn(h) | Callee::Generic(h, _) | Callee::Trait(h, _), .. } = &bl.term.kind {
+                fs.push(*h);
+            }
+        }
+        each_operand(b, &mut |o| {
+            if let Operand::Const(c) = o {
+                if let ConstKind::FnAddr(h) | ConstKind::GenericFnAddr(h, _) = &c.kind {
+                    fs.push(*h);
+                }
+            }
+        });
+        for f in fs {
+            let g = self.tcx.func(f).instance_of.as_ref().map_or(f, |x| x.0);
+            self.need(g);
+        }
+    }
+}
+
 /// The type of place `p` in body `b`.
 pub fn place_ty(tcx: &mut Tcx, b: &Body, p: &crate::ir::Place) -> TyId {
     use crate::ir::Proj;
