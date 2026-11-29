@@ -471,6 +471,19 @@ impl<'a> B<'a> {
         }
     }
 
+    /// `l`'s value is now initialized: its drop is scheduled here, after
+    /// the temporaries made while computing it (rustc's as_temp schedules
+    /// the value drop after `expr_into_dest`), so they drop after it. `l`
+    /// moves to the end of its scope's locals.
+    pub fn initialized(&mut self, l: Local) {
+        let Some(i) = self.scope_locals.iter().rposition(|&x| x == l) else { return };
+        let end = self.scope_marks.iter().map(|&m| m as usize).filter(|&m| m > i).min().unwrap_or(self.scope_locals.len());
+        if i + 1 < end {
+            self.scope_locals.remove(i);
+            self.scope_locals.insert(end - 1, l);
+        }
+    }
+
     /// Marks the extending borrows of `let` initializer `e` (rustc's
     /// temporary lifetime extension): `&e`, and through tuples, arrays,
     /// struct literals and constructor calls, casts, parentheses, block
@@ -846,6 +859,7 @@ impl<'a> B<'a> {
             None => self.temp(ty, span),
         };
         self.into_raw(Place::local(l), e);
+        self.initialized(l);
         l
     }
 
@@ -2106,6 +2120,7 @@ impl<'a> B<'a> {
                 let never = ty == self.s.p.never;
                 let t = self.temp(if never { self.s.p.unit } else { ty }, span);
                 self.expr_into(Place::local(t), x);
+                self.initialized(t);
                 self.pop_scope(span);
             }
             StmtKind::Item(_) | StmtKind::Empty | StmtKind::Err => {}
@@ -2177,6 +2192,7 @@ impl<'a> B<'a> {
             // to the block (rustc's extending patterns)
             let l = if self.has_ref_binding(pat) { self.temp_in(ty, bd.unwrap_or(0), span) } else { self.temp(ty, span) };
             self.expr_into(Place::local(l), init);
+            self.initialized(l);
             Place::local(l)
         };
         self.ascribe_pat(pat, &place, span);
@@ -2254,6 +2270,7 @@ impl<'a> B<'a> {
                 } else {
                     let l = self.temp(ty, span);
                     self.expr_into(Place::local(l), scrut);
+                    self.initialized(l);
                     Place::local(l)
                 };
                 self.refutable(pat, place, else_bb, span);
