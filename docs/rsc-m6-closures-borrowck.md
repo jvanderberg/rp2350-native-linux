@@ -1,6 +1,10 @@
 # rsc M6: borrowck of closures (design note)
 
 Workstream G, for review by E (sema) and F (lowering) before M6 starts.
+E's review (2026-11-28) is folded in: the truncation rules spelled out
+(1.1), two bodies from one typeck (4.2), the Fn/FnMut-as-FnOnce shims (4.4),
+`BorrowKind::Unique` kept, the env autoref two-phase, and what is out of
+scope (section 7).
 Scope: plan section 5.3 and M6's "closures (Fn, FnMut, FnOnce, captures,
 borrowck of captures)". It follows rustc's MIR model, so that the existing
 machinery (loans, moves, liveness, drop elaboration) does most of the work,
@@ -29,12 +33,10 @@ _0 = S::len(copy ((*_1).1));
   Copy value), by shared reference, by mutable reference, or by *unique
   immutable* reference (rustc's `&uniq`: `*r = 1` in a closure, with `r: &mut
   i32` an immutable binding, needs `r` unique but not mutable).
-- **Rust 2021 disjoint captures.** The captured place is the most precise
-  one the body uses: `x.a.b`, not `x`, truncated as rustc does (at a deref
-  of a raw pointer, at a field of a packed struct, at a deref of a `&mut`
-  for a by-value capture: a `move` closure using `*r` captures `r`). When
-  both a place and one under it are used, the ancestor is kept, with the
-  stronger kind (rustc's min-capture).
+- **Rust 2021 disjoint captures** (required, not an option: capturing whole
+  locals would reject `x.a` used while a closure holds `x.b`, a false
+  reject). The captured place is the most precise one the body uses, with
+  rustc's truncation and min-capture (1.1).
 - **The closure kind** comes from the body (rustc's inference). It is
   FnOnce if a by-value capture is moved out, FnMut if anything captured is
   mutated or mutably borrowed, and Fn otherwise. `move` changes the capture
@@ -42,6 +44,60 @@ _0 = S::len(copy ((*_1).1));
 - **The body's `_1`** is `&Env` (Fn), `&mut Env` (FnMut) or `Env` (FnOnce).
   An upvar is `(*_1).k` (or `_1.k` for FnOnce). A by-reference upvar adds a
   deref: `*(*_1).k`.
+
+### 1.1 The capture rules (rustc's, as sema implements them)
+
+A captured place is a local and a projection of fields (`.f`, `.0`) and
+derefs (`*`), cut back by these rules, in this order:
+
+1. **Only fields and derefs.** An index (`a[i]`), a subslice, or a
+   downcast of an enum with more than one variant ends the place: `a[0] +=
+   1` captures `a`.
+2. **Unsafe places end it:** a deref of a raw pointer, a field of a union,
+   a field of a `#[repr(packed)]` struct (where a reference could be
+   misaligned): the place is cut before them.
+3. **By value through a reference.** A `move` closure (and any by-value
+   capture) is cut at the first deref: `move || (*r).0 += 1` captures `r`
+   itself, by value (so `r` is moved: probe 3). A by-value use through a
+   `&mut` in a non-move closure captures the reference by value the same
+   way.
+4. **The capture kind** is the strongest use of the place in the body:
+   moved (by value, unless the type is Copy: then by shared reference in a
+   non-move closure, by value in a `move` one), mutated or `&mut`-borrowed
+   (by mutable reference; through `*r` with `r` an immutable binding of a
+   `&mut`, by unique reference), read (by shared reference).
+5. **`let _ = x` captures nothing** (2021: a wildcard binds no place).
+6. **Min-capture:** of a place and a place under it, only the ancestor is
+   kept, with the strongest of their kinds (`x.n += 1; &x` captures `x` by
+   mutable reference: probe 13).
+7. **A shared borrow through a `&`** (rustc's
+   truncate_capture_for_optimization): `|| r.a.0` with `r: &T` may capture
+   `r` itself by shared reference; borrowck sees no difference, both are
+   shared.
+
+The probes, each checked with rustc (2021):
+
+| # | Program (after `let`s of `x`, `r`) | rustc |
+|---|---|---|
+| 1 | `let mut c = \|\| x.1 += 1; x.0 = 5; c();` | accepts |
+| 2 | `let mut c = \|\| a[0] += 1; let r = &a[1]; c();` | E0502 (captures `a`) |
+| 3 | `r = &mut x; let mut c = move \|\| (*r).0 += 1; &(*r).1; c();` | E0382 (`r` moved) |
+| 4 | the same without `move` | accepts |
+| 5 | `let c = \|\| { let _ = x; }; let m = &mut x; c();` | accepts |
+| 6 | `let c = \|\| x.0 + 1; x.0 = 3; c();` | E0506 |
+| 7 | `let c = \|\| drop(x.a); &x.b; c();` | accepts |
+| 8 | `let c = \|\| drop(x.a); &x.a; c();` | E0382 |
+| 9 | `r = &mut x` (not `mut r`); `let mut c = \|\| *r = (3, 4); c();` | accepts (unique) |
+| 10 | `let mut c = \|\| (*r).0 = 3; &(*r).1; c();` | accepts |
+| 12 | `\|\| { &x.a; &mut x.n }` with `&x.b` held | accepts |
+| 13 | `\|\| { x.n += 1; &x }` with `&x.b` held | E0502 |
+| 14 | `move \|\| x.n` (Copy field) with `&x.a` held | accepts |
+| 16 | `let mut c = \|\| *r = (3, 4); &r; c();` | E0501 |
+| 17 | `let c = \|\| v.len(); v.push(2); c();` | E0502 |
+| 18 | two closures doing `x += 1` | E0499 |
+| 19 | two closures writing `(*r).0` and `(*r).1` | accepts |
+
+They become `ok_closure_*` / `err_closure_*` programs.
 
 ## 2. Borrowck in the creator
 
@@ -128,19 +184,35 @@ are the coordinator's to approve.
    `BorrowKind::Unique`: it conflicts as `Mut` does but doesn't require the
    place to be mutable (no E0596); codegen takes it as `&mut`.
 3. **The body**: an ordinary IR body whose `_1` is the environment, typed by
-   the kind, with upvar accesses as section 1's places. Its `SigRegions`
+   the kind, with upvar accesses as section 1's places. A closure body is
+   type-checked in its parent's inference context (its parameter and return
+   types are inferred from use), so sema builds two IR bodies from one set
+   of typeck tables; the capture list and the kind are decided after the
+   parent's typeck (rustc's upvar analysis), before the parent's IR is
+   built. Its `SigRegions`
    name the closure type's slots as lifetime parameters (so a call relates
    the closure value's regions to what the body returns: `|| &x` returns a
    reference with the capture's lifetime), then the env reference's, then
    the parameters' (fresh).
-4. **Calls**: `Call { func: Callee::Fn(body fn), args: [env, a, ..] }`, the
-   env operand made by a borrow statement before the call for Fn and FnMut
-   (`_t = &c` / `&mut c`), `move c` for FnOnce; `Callee::Trait` on
-   `Fn*::call*` through generics, which monomorphization turns into the
-   direct call.
+4. **Calls**: `Call { func: Callee::Fn(body fn), args: [env, a, ..] }`
+   (the arguments flattened, not rustc's tuple), the env operand made by a
+   borrow statement before the call for Fn and FnMut (`_t = &c`, or `&mut c`
+   as `TwoPhaseMut`, as method receivers are), `move c` for FnOnce;
+   `Callee::Trait` on `Fn*::call*` through generics. Monomorphization
+   resolves that to the body or to a **shim**: an Fn closure called as
+   FnOnce or FnMut, or an FnMut one as FnOnce, takes its environment by
+   value or `&mut` where the body takes `&Env` (`&mut Env`). Sema
+   synthesizes `rs.closure_once.N(env, args..)` (call the body with `&env`
+   / `&mut env`, then drop `env`) and `rs.closure_mut.N(&mut env, args..)`
+   (call it with `&*env`), as `rs.clone.N`; codegen (F) sees them as
+   ordinary fns. Borrowck skips them (synthesized, like the other `rs.*`
+   bodies).
 5. **Generic closures** (inside a generic fn): the closure type carries the
-   parent's arguments, and its body is checked once, with the parent's, as
-   a generic body.
+   parent's arguments and substitutes like an ADT; the body's FnDef has the
+   parent's generic count, its body is borrow-checked once as a generic
+   body, and it gets an instance per parent instance.
+6. **Drop glue**: a closure's is a tuple's of its upvars (sema, drop
+   glue's tuple arm); its layout (F) is the same tuple's.
 
 Borrowck's own changes for M6, given that: the `Closure` arms in places.rs
 (slots, projection, drop_slots), `BorrowKind::Unique`, the
@@ -162,13 +234,21 @@ relations between its own universal regions.
   run-pass programs for the drop order of environments.
 - The fuzzer (I) with closures, once sema has them.
 
-## 6. Open questions
+## 6. Decided (E's review)
 
-- Is the unique-immutable capture worth a `BorrowKind`, or can sema capture
-  such a `&mut` by mutable reference when the binding is `mut` and report
-  rustc's code otherwise? (The kind exists only for `*r = ..` through an
-  immutable `r: &mut T`, which is common in callbacks.)
-- Closure region requirements: accept (as planned) or propagate? Accepting
-  costs misses like E0521-in-closure; the corpus import will count them.
-- Two-phase borrows for `c(c.len())`-like calls (rustc: the env autoref of an
-  FnMut call is two-phase): needed only if the corpus shows it.
+- **`BorrowKind::Unique` stays**: capturing `*r` (r an immutable binding of
+  a `&mut`) by mutable reference would be E0596, a false reject (probe 9),
+  and callbacks do it often; sema knows exactly when it applies.
+- **Closure region requirements are accepted**, not propagated, for now
+  (the permissive side); the corpus import counts what it misses.
+- **The FnMut env autoref is two-phase** (`TwoPhaseMut`), as rustc's, at no
+  cost.
+
+## 7. Out of scope here
+
+- `Box<dyn Fn()>` and `&dyn FnMut` need trait objects (vtables, a dyn type,
+  unsizing), M6's own feature; the E0373 path above applies once they
+  exist.
+- Non-capturing closures as `fn` pointers: easy, later.
+- The Fn traits' parenthesized sugar (`F: Fn(i32) -> u8`) and their `Output`
+  come with step 5's associated types (E).
