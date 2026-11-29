@@ -1128,6 +1128,22 @@ fn main() {
     assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
 }
 
+/// Fuzz bug 15: a call's arguments that read through a deref (`w[0]`,
+/// Index's reference) are copied to a temporary first, as rustc's
+/// as_operand does, so the shared loan ends before the call activates the
+/// receiver's two-phase `&mut` (else a false E0502).
+#[test]
+fn call_args_through_deref_in_temps() {
+    let t = ir("fn add(v: &mut Vec<u32>, a: u32) { v.push(a); }
+fn main() { let mut w: Vec<u32> = Vec::new(); w.push(7); w.push(w[0]); w.insert(0, w[1]); let r = &mut w; add(r, 3); }");
+    let calls: Vec<&str> = t.lines().filter(|l| l.contains(".push.inst(") || l.contains(".insert.inst(")).collect();
+    assert!(calls.len() >= 3, "{t}");
+    for c in calls {
+        let args = &c[c.find('(').unwrap()..];
+        assert!(!args.contains("(*"), "a deref place passed as an argument: {c}\n{t}");
+    }
+}
+
 #[test]
 fn box_moves_unsupported() {
     // moving out of `*b` (rustc's built-in Box allows it) is step 5b; not

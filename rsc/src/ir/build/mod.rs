@@ -785,6 +785,20 @@ impl<'a> B<'a> {
         ops
     }
 
+    /// A call's arguments: as `operands_in_order`, and each that reads through
+    /// a deref in a temporary too, as rustc's `as_operand` does (every place
+    /// argument): `w.push(w[0])`'s shared loan of `w` (Index's) then ends
+    /// before the call activates the two-phase `&mut w` (bug 15).
+    fn call_operands(&mut self, es: &[ExprId]) -> Vec<Operand> {
+        let mut ops = self.operands_in_order(es);
+        for (o, &e) in ops.iter_mut().zip(es.iter()) {
+            if matches!(o, Operand::Copy(p) | Operand::Move(p) if p.proj.contains(&Proj::Deref)) {
+                *o = self.pin_operand(o.clone(), e);
+            }
+        }
+        ops
+    }
+
     /// `o` (operand `e`'s), in a temporary of its own if it reads a place
     /// someone else could write.
     fn pin_operand(&mut self, o: Operand, e: ExprId) -> Operand {
@@ -2005,7 +2019,7 @@ impl<'a> B<'a> {
                 self.assign(dest, Rvalue::Use(self.c_unit()), span);
             }
             Res::Fn(fid) => {
-                let ops = self.operands_in_order(args);
+                let ops = self.call_operands(args);
                 let div = self.s.tcx.func(fid).diverges;
                 let targs = match self.s.tcx.kind(self.ety(f)) {
                     TyKind::FnDef(_, a) => a.clone(),
@@ -2175,7 +2189,7 @@ impl<'a> B<'a> {
             Res::Method(f) => {
                 let mut es = alloc::vec![mc.recv];
                 es.extend_from_slice(args);
-                let ops = self.operands_in_order(&es);
+                let ops = self.call_operands(&es);
                 let div = self.s.tcx.func(f).diverges;
                 let targs = self.t.margs(e).to_vec();
                 self.ascribe_call(e, mc.args_generic, f, &targs, span);
