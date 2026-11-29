@@ -774,6 +774,93 @@ fn std_files_listed() {
     assert_eq!(listed, on_disk, "src/sema/stdsrc.rs's STD_FILES and rsc/std/*.rs differ");
 }
 
+#[test]
+fn vec_macro_and_lazy_std() {
+    // `vec!` is with_capacity plus pushes; the std-lite bodies it uses
+    // (and only those) are built
+    let t = ir("fn main() {
+    let v = vec![1u8, 2, 3];
+    let w: Vec<u32> = vec![7; 4];
+    let e: Vec<i32> = vec![];
+    println!(\"{} {} {}\", v.len(), w.len(), e.len());
+}");
+    for f in ["fn rs.std.vec.Vec.with_capacity.inst", "fn rs.std.vec.Vec.push.inst", "fn rs.std.vec.Vec.len.inst"] {
+        assert!(t.contains(f), "no {f} in:\n{t}");
+    }
+    assert!(!t.contains("fn rs.std.vec.Vec.pop"), "an unused std fn was built:\n{t}");
+    assert_eq!(codes("fn main() { let s = vec![String::new(); 3]; }"), ["-"]);
+    assert_eq!(codes("fn main() { let v: Vec<u8> = vec![1u16]; }"), ["E0308"]);
+}
+
+#[test]
+fn ptr_write_drops_nothing() {
+    // ptr_write is a plain store: Vec's push into uninitialized capacity,
+    // and insert's shifts over slots already read out, drop nothing
+    let t = ir("struct N(i32);
+impl Drop for N { fn drop(&mut self) { println!(\"drop {}\", self.0); } }
+fn main() { let mut v = Vec::new(); v.push(N(1)); v.insert(0, N(2)); }");
+    for f in ["fn rs.std.vec.Vec.push.inst(", "fn rs.std.vec.Vec.insert.inst("] {
+        let at = t.find(f).unwrap_or_else(|| panic!("no {f} in:\n{t}"));
+        let body = &t[at..at + t[at..].find("\n}\n").unwrap()];
+        // (the moved-from param's scope-end drop goes at elaboration)
+        assert!(!body.contains("drop((*"), "a drop through a pointer in {f}:\n{body}");
+        assert!(body.contains(") = move _"), "no store in {f}:\n{body}");
+    }
+}
+
+#[test]
+fn std_refs_have_bodies() {
+    // Over the std_* corpus: a concrete body makes no generic call, every
+    // fn it calls or takes the address of (not extern) has a body, so
+    // codegen's "no body" never fires; and no intrinsic is ever referenced
+    // (the builder lowers them in place)
+    use crate::ir::{Callee, ConstKind, Operand, Rvalue, StmtKind, TermKind};
+    let progs: Vec<_> = corpus(&["M5"]).into_iter().filter(|(n, _)| n.starts_with("std_")).collect();
+    assert!(progs.len() >= 20, "the std_* corpus has {} programs", progs.len());
+    for (name, src) in progs.iter() {
+        let (c, d) = run(src);
+        let c = c.unwrap_or_else(|| panic!("{name}:\n{}", show(&d)));
+        let have: std::collections::BTreeSet<FnId> = c.bodies.iter().map(|b| b.func).collect();
+        let mut refs: Vec<FnId> = Vec::new();
+        let mut op = |o: &Operand, refs: &mut Vec<FnId>| {
+            if let Operand::Const(k) = o {
+                if let ConstKind::FnAddr(f) | ConstKind::GenericFnAddr(f, _) = k.kind {
+                    refs.push(f);
+                }
+            }
+        };
+        // (a generic body's references are resolved per instance)
+        for b in c.bodies.iter().filter(|b| c.tcx.func(b.func).generics == 0) {
+            for bl in b.blocks.iter() {
+                for s in bl.stmts.iter() {
+                    if let StmtKind::Assign(_, rv) = &s.kind {
+                        match rv {
+                            Rvalue::Use(o) | Rvalue::Repeat(o, _) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) => op(o, &mut refs),
+                            Rvalue::Aggregate(_, os) => os.iter().for_each(|o| op(o, &mut refs)),
+                            _ => {}
+                        }
+                    }
+                }
+                if let TermKind::Call { func, args, .. } = &bl.term.kind {
+                    // (codegen's "a generic call reached codegen")
+                    assert!(!matches!(func, Callee::Generic(..) | Callee::Trait(..)), "{name}: a generic call in {}", c.tcx.func(b.func).symbol);
+                    if let Callee::Fn(f) = func {
+                        refs.push(*f);
+                    }
+                    args.iter().for_each(|o| op(o, &mut refs));
+                }
+            }
+        }
+        for f in refs {
+            let fd = c.tcx.func(f);
+            assert!(!fd.symbol.contains(".intrinsics."), "{name}: a reference to intrinsic {}", fd.symbol);
+            if fd.kind != crate::ty::FnKind::Extern {
+                assert!(have.contains(&f), "{name}: {} is referenced and has no body", fd.symbol);
+            }
+        }
+    }
+}
+
 /// rustc's tests/ui/pattern/complexity_limit.rs, without its unstable
 /// limit attribute (stable rustc then runs for minutes): 30 independent
 /// bool fields. rsc stops at its own limit with rustc's message.
@@ -794,4 +881,14 @@ fn pattern_complexity_limit() {
     let msgs: Vec<&str> = d.iter().map(|x| x.msg.as_str()).collect();
     assert_eq!(msgs, ["reached pattern complexity limit"], "{}", show(&d));
     assert_eq!(d[0].code, None);
+}
+
+#[test]
+fn const_generic_struct_errors() {
+    // a generic literal in a const takes its arguments from the declared
+    // type; a field of another type is still E0308
+    let pair = "struct Pair<T> { a: T, b: T }\n";
+    assert_eq!(codes(&std::format!("{pair}const C: Pair<u8> = Pair {{ a: 1u16, b: 2 }};\nfn main() {{ let _ = C.a; }}")), ["E0308"]);
+    assert_eq!(codes(&std::format!("{pair}const C: Option<Pair<u8>> = Some(Pair {{ a: 1, b: 2u32 }});\nfn main() {{ let _ = C; }}")), ["E0308"]);
+    assert_eq!(codes(&std::format!("{pair}const C: Pair<u8> = Pair {{ a: 1, b: 2 }};\nfn main() {{ let x: u8 = C.a + C.b; let _ = x; }}")), Vec::<String>::new());
 }

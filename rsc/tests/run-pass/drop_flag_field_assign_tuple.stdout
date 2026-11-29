@@ -1,0 +1,18 @@
+drop 5
+drop 3
+end f 0 4
+drop 3
+end f 1 4
+drop 5
+end f 2 4
+drop 5
+drop 6
+end f 3 4
+drop 5
+drop 3
+end g
+drop 9
+drop 8
+drop 9
+drop 8
+end g

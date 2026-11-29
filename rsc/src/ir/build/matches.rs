@@ -428,7 +428,11 @@ impl<'a> B<'a> {
                 }
             }
             LitKind::Int | LitKind::Float => {
-                let f = lit::float_value(&text, l.suffix);
+                // an f32 pattern is rounded once, to f32
+                let f = match self.s.tcx.kind(self.ety(e)) {
+                    TyKind::Float(FloatTy::F32) => lit::float_value_f32(&text, l.suffix) as f64,
+                    _ => lit::float_value(&text, l.suffix),
+                };
                 Head::Float(if neg { -f } else { f })
             }
             LitKind::Bool(b) => Head::Range(b as i128, b as i128),
@@ -561,8 +565,20 @@ impl<'a> B<'a> {
                             self.assign(Place::local(fl), Rvalue::Ref(BorrowKind::Fake, fp), cx.span);
                         }
                         let no = self.new_block();
+                        // A guard is lowered once per row that reaches it
+                        // (a range arm is a row in each segment it covers):
+                        // the variables its own `let`s declare get fresh
+                        // locals in each copy, so every copy has their
+                        // StorageLive, scope and drops (`var` makes them
+                        // only on first use).
+                        let declared: Vec<bool> = self.var_local.iter().map(|x| x.is_some()).collect();
                         self.push_scope();
                         self.cond(g, no);
+                        for i in 0..self.var_local.len() {
+                            if !declared.get(i).copied().unwrap_or(false) {
+                                self.var_local[i] = None;
+                            }
+                        }
                         self.guard_refs.truncate(g0);
                         // the guard passed: the fake borrows end here, and
                         // the by-value bindings' guard references are read

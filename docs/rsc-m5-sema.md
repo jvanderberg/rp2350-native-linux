@@ -212,6 +212,23 @@ embedded std adds more than 300 ms, `.rmeta` moves ahead of derives. Either
 way, collect takes std's headers from either source (source items or an
 `.rmeta` index) behind one interface.
 
+**Measured at step 4** (coordinator, on the board: eed390d merged with plan
+b82d372; std-lite is 9 files, about 1,030 lines):
+
+| hello | Without std | Embedded std |
+|---|---|---|
+| Analysis | 29 ms | 209–210 ms (**+180 ms**, under the 300 ms rule) |
+| Peak memory | 1,008 KiB | 1,564 KiB |
+| Heap peak | 324 KiB | 568 KiB |
+| rsc text | 496 KiB | 538 KiB of 768 (+42 KiB) |
+| Link | 571–643 ms | 655–698 ms (within run-to-run noise) |
+
+On the host, hello's analysis goes from 0.020 ms to 0.687 ms (std parse
+0.406 ms, collect 0.229 ms). **Decision:** std stays embedded as source,
+and `.rmeta` does not move earlier. Skipping fn bodies' braces in the std
+parse and a faster collect are left for when std grows. Text is the budget
+to watch: 230 KiB is left for M5 and M6.
+
 **Contents for M5.**
 - `Box<T>`, `Vec<T>` (new, push, pop, len, index, get, clear, extend_from_slice),
   `String` (new, from, push, push_str, as_str, len, `format!` into String),

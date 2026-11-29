@@ -1,0 +1,16 @@
+end d
+drop D 6 2
+drop D 6 2
+end d
+drop E 5
+drop E 3
+end w 0
+drop E 3
+end w 1
+drop E 5
+drop E 5
+end w 2
+drop E 6
+end w 3
+drop E 5
+drop E 3

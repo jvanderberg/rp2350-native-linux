@@ -1,9 +1,8 @@
 //! The host build of std-lite: the same files as a `no_std` + `alloc`
 //! crate (`stdlite`) for rustc, so they can be tested before rsc compiles
-//! them. Only this directory is host-specific: rsc embeds `std/*.rs` and
-//! provides `intrinsics` and `fmt` itself.
+//! them. rsc embeds each `std/NAME.rs` as `std::NAME` itself and never
+//! reads this directory. It provides `intrinsics` and `fmt` itself.
 #![no_std]
-#![allow(clippy::all)]
 
 extern crate alloc;
 
@@ -26,14 +25,11 @@ pub mod string;
 #[path = "../vec.rs"]
 pub mod vec;
 
-/// rsc's compiler-provided intrinsics, mapped to core and alloc.
+/// rsc's compiler-provided `std::intrinsics`, mapped to core and alloc.
 pub mod intrinsics;
 
-/// `std::fmt` as std-lite sees it: rsc's is compiler-known.
-pub mod fmt {
-    pub use core::fmt::*;
-}
+/// `std::fmt` as std-lite sees it (rsc's is compiler-known).
+pub mod fmt;
 
-/// Host-only trait impls standing in for what rsc does itself
-/// (formatting, Deref, Index).
+/// Host-only impls of core traits standing in for what rsc does itself.
 mod impls;
