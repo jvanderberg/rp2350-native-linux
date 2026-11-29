@@ -1,10 +1,10 @@
 probe	rank	class	detail	errors
-advanced/extern_c	4	reject-c	error: an `extern` block is not supported in rsc	4:1: error: an `extern` block is not supported in rsc
+advanced/extern_c	4	works		
 advanced/never_type	3	works		
 advanced/raw_ptr	4	reject-c	error[E0614]: type `_` cannot be dereferenced	14:32: error[E0614]: type `_` cannot be dereferenced | 14:35: error[E0599]: no method named `add` found for `*const _` in the current scope | 14:43: error[E0614]: type `_` cannot be dereferenced | 14:46: error[E0599]: no method named `offset` found for `*const _` in the current scope | 15:23: error[E0599]: no method named `is_null` found for `*const i32` in the current scope
 advanced/static_mut	4	reject-c	error: `static mut` is not supported in rsc	4:1: error: `static mut` is not supported in rsc
 advanced/union	4	reject-c	error: a union is not supported in rsc	4:1: error: a union is not supported in rsc
-advanced/unsafe_fn	4	reject-l	error[E0599]: no method named `as_mut_ptr` found for `&mut [i32]` in the current scope	9:15: error[E0599]: no method named `as_mut_ptr` found for `&mut [i32]` in the current scope | 10:15: error: this part of the standard library is not supported in rsc | 10:55: error: this part of the standard library is not supported in rsc
+advanced/unsafe_fn	4	reject-l	error: this part of the standard library is not supported in rsc	10:15: error: this part of the standard library is not supported in rsc | 10:55: error: this part of the standard library is not supported in rsc | 10:88: error[E0599]: no method named `add` found for `*mut _` in the current scope
 basics/arrays	1	reject-c	error: lifetime may not live long enough	1:1: error: lifetime may not live long enough
 basics/blocks	1	works		
 basics/bool_char	1	works		
@@ -47,7 +47,7 @@ coll/linkedlist	4	reject-l	error: this part of the standard library is not suppo
 coll/vecdeque	2	reject-l	error: this part of the standard library is not supported in rsc	4:23: error: this part of the standard library is not supported in rsc
 control/early_return	2	works		
 control/for_range	1	works		
-control/for_step	2	reject-c	error: this range outside `for` and slicing (only `a..b` is a value) is not supported in rsc	8:14: error: this range outside `for` and slicing (only `a..b` is a value) is not supported in rsc
+control/for_step	2	works		
 control/if_else	1	works		
 control/if_expr	1	works		
 control/labeled_block	3	works		
@@ -98,11 +98,11 @@ fmt/width_align	2	works
 fmt/width_arg	3	works		
 fmt/write_string	2	works		
 fmt/zero_pad	2	works		
-hash/entry_count	1	reject-l	error[E0599]: no method named `split_whitespace` found for `&str` in the current scope	8:22: error[E0599]: no method named `split_whitespace` found for `&str` in the current scope | 16:23: error[E0599]: no method named `chars` found for `&str` in the current scope
+hash/entry_count	1	works		
 hash/entry_more	2	works		
 hash/from_iter	2	works		
 hash/get_mut	2	works		
-hash/group_vec	2	reject-l	error[E0599]: no method named `chars` found for `&str` in the current scope	9:27: error[E0599]: no method named `chars` found for `&str` in the current scope
+hash/group_vec	2	works		
 hash/iterate_sorted	1	works		
 hash/keys_values	2	works		
 hash/map_basic	1	works		
@@ -111,8 +111,8 @@ hash/set_basic	1	works
 hash/set_ops	2	reject-l	error[E0599]: no method named `union` found for `HashSet<i32>` in the current scope	13:31: error[E0599]: no method named `union` found for `HashSet<i32>` in the current scope | 14:31: error[E0599]: no method named `intersection` found for `HashSet<i32>` in the current scope | 15:31: error[E0599]: no method named `difference` found for `HashSet<i32>` in the current scope | 16:31: error[E0599]: no method named `symmetric_difference` found for `HashSet<i32>` in the current scope
 hash/string_keys	1	works		
 hash/struct_key	2	works		
-hash/tuple_key	2	reject-l	error[E0599]: no method named `chars` found for `&_` in the current scope	8:28: error[E0599]: no method named `chars` found for `&_` in the current scope
-io/bufread_lock	2	reject-l	error[E0599]: no method named `split_whitespace` found for `String` in the current scope	10:23: error[E0599]: no method named `split_whitespace` found for `String` in the current scope
+hash/tuple_key	2	works		
+io/bufread_lock	2	works		
 io/bufwriter	2	works		
 io/env_args	2	works		
 io/env_var	3	reject-l	error: this part of the standard library is not supported in rsc	6:11: error: this part of the standard library is not supported in rsc | 10:20: error: this part of the standard library is not supported in rsc | 11:23: error: this part of the standard library is not supported in rsc
@@ -120,45 +120,45 @@ io/file_lines	3	works
 io/file_write	3	works		
 io/flush	2	works		
 io/fs_errors	3	works		
-io/fs_rw	2	reject-l	error[E0599]: no method named `lines` found for `String` in the current scope	8:30: error[E0599]: no method named `lines` found for `String` in the current scope
+io/fs_rw	2	works		
 io/open_options	3	reject-l	error: this part of the standard library is not supported in rsc	4:21: error: this part of the standard library is not supported in rsc
-io/parse_input	1	reject-l	error[E0599]: no method named `lines` found for `String` in the current scope	8:27: error[E0599]: no method named `lines` found for `String` in the current scope
+io/parse_input	1	works		
 io/path	3	reject-l	error: this part of the standard library is not supported in rsc	4:10: error: this part of the standard library is not supported in rsc
 io/process_exit	2	works		
 io/read_line	1	works		
-io/read_to_string	2	reject-l	error[E0599]: no method named `lines` found for `String` in the current scope	8:26: error[E0599]: no method named `lines` found for `String` in the current scope
+io/read_to_string	2	works		
 io/stdin_lines	1	works		
 io/write_stdout	2	works		
-iter/any_all	2	reject-l	error[E0599]: no method named `chars` found for `&str` in the current scope	7:26: error[E0599]: no method named `chars` found for `&str` in the current scope
-iter/chars_filter	1	reject-l	error[E0599]: no method named `chars` found for `&str` in the current scope	6:20: error[E0599]: no method named `chars` found for `&str` in the current scope | 6:61: error[E0614]: type `_` cannot be dereferenced | 7:20: error[E0599]: no method named `chars` found for `&str` in the current scope | 8:19: error[E0599]: no method named `chars` found for `&str` in the current scope
-iter/collect_hashmap	2	reject-l	error[E0599]: no method named `chars` found for `&str` in the current scope	7:36: error[E0599]: no method named `chars` found for `&str` in the current scope | 8:43: error[E0599]: no method named `chars` found for `&str` in the current scope
-iter/collect_result	3	reject-l	error[E0599]: no method named `chars` found for `&str` in the current scope	8:37: error[E0599]: no method named `chars` found for `&str` in the current scope | 9:36: error[E0599]: no method named `chars` found for `&str` in the current scope
-iter/collect_string	2	reject-l	error[E0599]: no method named `to_uppercase` found for `&_` in the current scope	6:54: error[E0599]: no method named `to_uppercase` found for `&_` in the current scope | 8:19: error[E0599]: no method named `split` found for `&str` in the current scope
+iter/any_all	2	works		
+iter/chars_filter	1	works		
+iter/collect_hashmap	2	works		
+iter/collect_result	3	reject-c	error[E0282]: type annotations needed	5:37: error[E0282]: type annotations needed
+iter/collect_string	2	reject-l	error[E0599]: no method named `to_uppercase` found for `&_` in the current scope	6:54: error[E0599]: no method named `to_uppercase` found for `&_` in the current scope
 iter/copied_cloned	2	reject-l	error[E0599]: no method named `cloned` found for `Option<&_>` in the current scope	10:27: error[E0599]: no method named `cloned` found for `Option<&_>` in the current scope
 iter/custom_iter	2	works		
-iter/cycle	3	reject-l	error[E0599]: no method named `cycle` found for `Iter<_>` in the current scope	5:40: error[E0599]: no method named `cycle` found for `Iter<_>` in the current scope | 7:26: error[E0599]: no method named `chars` found for `&str` in the current scope
-iter/enumerate	1	reject-l	error[E0599]: no method named `chars` found for `&str` in the current scope	10:41: error[E0599]: no method named `chars` found for `&str` in the current scope
+iter/cycle	3	reject-l	error[E0599]: no method named `cycle` found for `Iter<_>` in the current scope	5:40: error[E0599]: no method named `cycle` found for `Iter<_>` in the current scope | 7:34: error[E0599]: no method named `cycle` found for `Chars` in the current scope
+iter/enumerate	1	works		
 iter/filter_map	2	reject-l	error[E0599]: no method named `flatten` found for `IntoIter<_>` in the current scope	9:43: error[E0599]: no method named `flatten` found for `IntoIter<_>` in the current scope
 iter/filter	1	works		
 iter/find_position	2	reject-l	error[E0599]: no method named `find_map` found for `Iter<_>` in the current scope	9:35: error[E0599]: no method named `find_map` found for `Iter<_>` in the current scope | 9:50: error[E0282]: no method named `parse` found for `_` in the current scope
-iter/flat_map	2	reject-l	error[E0599]: no method named `split` found for `&_` in the current scope	6:56: error[E0599]: no method named `split` found for `&_` in the current scope | 9:41: error[E0599]: no method named `flatten` found for `IntoIter<_>` in the current scope
+iter/flat_map	2	reject-l	error[E0599]: no method named `flatten` found for `IntoIter<_>` in the current scope	9:41: error[E0599]: no method named `flatten` found for `IntoIter<_>` in the current scope
 iter/fold	2	works		
 iter/for_each	2	works		
 iter/into_iter_mut	1	works		
 iter/iter_fns	4	reject-l	error: this part of the standard library is not supported in rsc	6:23: error: this part of the standard library is not supported in rsc | 7:23: error: this part of the standard library is not supported in rsc | 7:43: error: this part of the standard library is not supported in rsc | 9:23: error: this part of the standard library is not supported in rsc | 10:23: error: this part of the standard library is not supported in rsc | 10:59: error[E0614]: type `_` cannot be dereferenced | 12:26: error: this part of the standard library is not supported in rsc
 iter/iter_ref_sum	2	works		
-iter/last_nth	3	reject-l	error[E0599]: no method named `split` found for `&str` in the current scope	11:30: error[E0599]: no method named `split` found for `&str` in the current scope
+iter/last_nth	3	works		
 iter/map_collect	1	works		
 iter/max_by_key	2	reject-l	error[E0599]: no method named `max_by` found for `Iter<_>` in the current scope	8:32: error[E0599]: no method named `max_by` found for `Iter<_>` in the current scope | 8:48: error[E0282]: no method named `partial_cmp` found for `_` in the current scope | 9:32: error[E0599]: no method named `min_by` found for `Iter<_>` in the current scope
 iter/partition_unzip	3	reject-l	error[E0599]: no method named `partition` found for `Iter<_>` in the current scope	6:54: error[E0599]: no method named `partition` found for `Iter<_>` in the current scope | 6:65: error[E0308]: mismatched types: expected `_`, found a reference | 6:70: error[E0425]: cannot find value `x` in this scope | 9:66: error[E0599]: no method named `unzip` found for `IntoIter<_>` in the current scope
-iter/peekable	3	reject-l	error[E0599]: no method named `chars` found for `&str` in the current scope	6:20: error[E0599]: no method named `chars` found for `&str` in the current scope | 8:20: error[E0308]: mismatched types: expected `_`, found a reference | 9:12: error[E0425]: cannot find value `c` in this scope | 16:25: error[E0425]: cannot find value `c` in this scope
-iter/range_map	1	reject-c	error: this range outside `for` and slicing (only `a..b` is a value) is not supported in rsc	5:29: error: this range outside `for` and slicing (only `a..b` is a value) is not supported in rsc
-iter/rev_skip_take	2	reject-c	error: this range outside `for` and slicing (only `a..b` is a value) is not supported in rsc	5:23: error: this range outside `for` and slicing (only `a..b` is a value) is not supported in rsc
-iter/scan_inspect	4	reject-l	error[E0599]: no method named `scan` found for `Iter<_>` in the current scope	5:49: error[E0599]: no method named `scan` found for `Iter<_>` in the current scope | 5:63: error[E0308]: mismatched types: expected `_`, found a reference | 5:69: error[E0614]: type `_` cannot be dereferenced | 5:77: error[E0425]: cannot find value `x` in this scope | 5:85: error[E0614]: type `_` cannot be dereferenced | 7:32: error[E0599]: no method named `inspect` found for `Iter<_>` in the current scope | 9:52: error[E0599]: no method named `map_while` found for `Iter<_>` in the current scope
-iter/sum_count	1	reject-c	error: this range outside `for` and slicing (only `a..b` is a value) is not supported in rsc	9:18: error: this range outside `for` and slicing (only `a..b` is a value) is not supported in rsc | 10:18: error: this range outside `for` and slicing (only `a..b` is a value) is not supported in rsc
+iter/peekable	3	reject-l	error[E0599]: no method named `next_if` found for `Peekable<_, _>` in the current scope	11:36: error[E0599]: no method named `next_if` found for `Peekable<_, _>` in the current scope | 11:50: error[E0282]: no method named `is_ascii_digit` found for `_` in the current scope
+iter/range_map	1	works		
+iter/rev_skip_take	2	works		
+iter/scan_inspect	4	reject-l	error[E0599]: no method named `scan` found for `Iter<_>` in the current scope	5:49: error[E0599]: no method named `scan` found for `Iter<_>` in the current scope | 5:63: error[E0308]: mismatched types: expected `_`, found a reference | 5:69: error[E0614]: type `_` cannot be dereferenced | 5:77: error[E0425]: cannot find value `x` in this scope | 5:85: error[E0614]: type `_` cannot be dereferenced | 9:52: error[E0599]: no method named `map_while` found for `Iter<_>` in the current scope
+iter/sum_count	1	works		
 iter/sum_float	2	works		
-iter/take_while	3	reject-l	error[E0599]: no method named `chars` found for `&str` in the current scope	9:35: error[E0599]: no method named `chars` found for `&str` in the current scope
-iter/zip	2	reject-l	error[E0599]: no method named `chars` found for `&str` in the current scope	12:40: error[E0599]: no method named `chars` found for `&str` in the current scope | 12:52: error: this range outside `for` and slicing (only `a..b` is a value) is not supported in rsc
+iter/take_while	3	works		
+iter/zip	2	reject-c	error: this range outside `for` and slicing (only `a..b` and `a..=b` are values) is not supported in rsc	12:52: error: this range outside `for` and slicing (only `a..b` and `a..=b` are values) is not supported in rsc
 macros/multi_arm	3	design	macro_rules (out of scope; decided 2026-11-29): error: a macro definition or item macro is not supported in rsc	5:1: error: a macro definition or item macro is not supported in rsc | 11:1: error: a macro definition or item macro is not supported in rsc | 16:1: error: a macro definition or item macro is not supported in rsc
 macros/recursive	4	design	macro_rules (out of scope; decided 2026-11-29): error: a macro definition or item macro is not supported in rsc	5:1: error: a macro definition or item macro is not supported in rsc
 macros/repetition	3	design	macro_rules (out of scope; decided 2026-11-29): error: a macro definition or item macro is not supported in rsc	5:1: error: a macro definition or item macro is not supported in rsc | 14:1: error: a macro definition or item macro is not supported in rsc
@@ -197,18 +197,18 @@ num/to_bytes	4	reject-l	error[E0599]: no method named `to_le_bytes` found for `u
 num/wrapping_types	3	reject-l	error: this part of the standard library is not supported in rsc	4:15: error: this part of the standard library is not supported in rsc
 optres/is_some_ok	1	works		
 optres/option_cmp	3	works		
-optres/option_combine	2	reject-l	error[E0599]: no method named `map_or` found for `Option<_>` in the current scope	7:25: error[E0599]: no method named `map_or` found for `Option<_>` in the current scope | 7:49: error[E0599]: no method named `map_or` found for `Option<i32>` in the current scope | 8:29: error[E0599]: no method named `zip` found for `Option<_>` in the current scope | 8:47: error[E0599]: no method named `zip` found for `Option<_>` in the current scope | 10:25: error[E0599]: no method named `is_some_and` found for `Option<_>` in the current scope | 10:51: error[E0599]: no method named `is_some_and` found for `Option<i32>` in the current scope | 12:29: error[E0599]: no method named `flatten` found for `Option<Option<i32>>` in the current scope
-optres/option_iter	2	reject-l	error[E0599]: no method named `iter` found for `Option<_>` in the current scope	7:24: error[E0599]: no method named `iter` found for `Option<_>` in the current scope | 9:27: error[E0599]: no method named `flatten` found for `Iter<_>` in the current scope
+optres/option_combine	2	reject-l	error[E0599]: no method named `flatten` found for `Option<Option<i32>>` in the current scope	12:29: error[E0599]: no method named `flatten` found for `Option<Option<i32>>` in the current scope
+optres/option_iter	2	reject-l	error[E0599]: no method named `flatten` found for `Iter<_>` in the current scope	9:27: error[E0599]: no method named `flatten` found for `Iter<_>` in the current scope
 optres/option_map	1	reject-l	error[E0599]: no method named `to_uppercase` found for `&str` in the current scope	11:34: error[E0599]: no method named `to_uppercase` found for `&str` in the current scope
-optres/option_more	2	reject-l	error[E0599]: no method named `filter` found for `Option<_>` in the current scope	7:29: error[E0599]: no method named `filter` found for `Option<_>` in the current scope | 7:55: error[E0599]: no method named `filter` found for `Option<_>` in the current scope | 16:24: error[E0599]: no method named `as_deref` found for `Option<_>` in the current scope | 18:7: error[E0599]: no method named `get_or_insert_with` found for `Option<Vec<i32>>` in the current scope
-optres/question_option	3	reject-c	error[E0277]: the `?` operator can only be applied to values of type `Option` or `Result`, not `_`	5:5: error[E0277]: the `?` operator can only be applied to values of type `Option` or `Result`, not `_` | 5:10: error[E0599]: no method named `lines` found for `&str` in the current scope
-optres/result_map	2	reject-l	error[E0599]: no method named `and_then` found for `Result<i32, String>` in the current scope	9:34: error[E0599]: no method named `and_then` found for `Result<i32, String>` in the current scope
-optres/result_more	2	reject-l	error[E0599]: no method named `unwrap_or_else` found for `Result<i32, String>` in the current scope	7:30: error[E0599]: no method named `unwrap_or_else` found for `Result<i32, String>` in the current scope | 7:51: error[E0282]: no method named `len` found for `_` in the current scope | 8:32: error[E0599]: no method named `or_else` found for `Result<i32, String>` in the current scope | 10:33: error[E0599]: no method named `is_ok_and` found for `Result<i32, String>` in the current scope | 10:57: error[E0599]: no method named `is_err_and` found for `Result<i32, String>` in the current scope
+optres/option_more	2	reject-l	error[E0599]: no method named `as_deref` found for `Option<_>` in the current scope	16:24: error[E0599]: no method named `as_deref` found for `Option<_>` in the current scope
+optres/question_option	3	works		
+optres/result_map	2	works		
+optres/result_more	2	reject-l	error[E0599]: no method named `is_ok_and` found for `Result<i32, String>` in the current scope	10:33: error[E0599]: no method named `is_ok_and` found for `Result<i32, String>` in the current scope | 10:57: error[E0599]: no method named `is_err_and` found for `Result<i32, String>` in the current scope
 optres/unwrap_or	1	works		
 own/array_slices	1	works		
 own/copy_types	1	works		
 own/lifetime_fn	2	works		
-own/lifetime_struct	2	reject-l	error[E0599]: no method named `split` found for `String` in the current scope	18:32: error[E0599]: no method named `split` found for `String` in the current scope
+own/lifetime_struct	2	works		
 own/move_clone	1	works		
 own/mut_ref_fields	2	works		
 own/refs	1	works		
@@ -217,7 +217,7 @@ own/static_str	2	works
 own/str_slices	1	works		
 patterns/binding_at	3	works		
 patterns/c_like_enum	3	works		
-patterns/char_ranges	2	reject-l	error[E0599]: no method named `chars` found for `&str` in the current scope	14:22: error[E0599]: no method named `chars` found for `&str` in the current scope
+patterns/char_ranges	2	works		
 patterns/destructure	1	works		
 patterns/enum_data	1	works		
 patterns/enum_impl	2	works		
@@ -225,7 +225,7 @@ patterns/enum_unit	1	works
 patterns/fn_param_pat	2	reject-c	error: a pattern in a parameter is not supported in rsc	4:22: error: a pattern in a parameter is not supported in rsc | 8:8: error: a pattern in a parameter is not supported in rsc
 patterns/if_let	1	works		
 patterns/ignore_rest	2	works		
-patterns/let_else	3	reject-l	error[E0599]: no method named `split_once` found for `&str` in the current scope	5:26: error[E0599]: no method named `split_once` found for `&str` in the current scope
+patterns/let_else	3	works		
 patterns/match_arms	1	works		
 patterns/match_guard	2	works		
 patterns/match_ref	2	works		
@@ -239,11 +239,11 @@ patterns/slice_pat	3	works
 patterns/while_let	2	works		
 ptr/box_basic	2	reject-l	error[E0599]: no method named `into_boxed_slice` found for `Vec<_>` in the current scope	9:36: error[E0599]: no method named `into_boxed_slice` found for `Vec<_>` in the current scope
 ptr/box_recursive	2	works		
-ptr/box_tree	3	reject-l	error[E0599]: no method named `map_or` found for `Option<&_>` in the current scope	21:32: error[E0599]: no method named `map_or` found for `Option<&_>` in the current scope | 21:48: error[E0282]: no method named `depth` found for `_` in the current scope | 21:81: error[E0599]: no method named `map_or` found for `Option<&_>` in the current scope
+ptr/box_tree	3	works		
 ptr/cell	3	works		
 ptr/drop_early	2	works		
 ptr/linked_list	2	works		
-ptr/mem_swap	2	reject-l	error: this part of the standard library is not supported in rsc	12:13: error: this part of the standard library is not supported in rsc | 15:13: error: this part of the standard library is not supported in rsc
+ptr/mem_swap	2	works		
 ptr/rc_basic	2	works		
 ptr/rc_graph	3	works		
 ptr/rc_refcell	2	works		
@@ -251,35 +251,35 @@ ptr/refcell	2	works
 ptr/size_of	4	wrong	line 2: want '4 10', got '8 10'	
 ptr/weak_tree	3	works		
 str/ascii_case	2	reject-l	error[E0599]: no method named `make_ascii_uppercase` found for `String` in the current scope	9:7: error[E0599]: no method named `make_ascii_uppercase` found for `String` in the current scope
-str/byte_slice	2	reject-c	error[E0308]: mismatched types: expected `&str`, found `char`	9:22: error[E0308]: mismatched types: expected `&str`, found `char`
+str/byte_slice	2	works		
 str/byte_strings	3	works		
-str/bytes_utf8	3	reject-c	error[E0599]: no function or associated item named `from_utf8` found	9:21: error[E0599]: no function or associated item named `from_utf8` found | 11:23: error[E0599]: no function or associated item named `from_utf8` found | 13:13: error: this part of the standard library is not supported in rsc | 14:32: error[E0599]: no function or associated item named `from_utf8_lossy` found
+str/bytes_utf8	3	works		
 str/case	2	reject-l	error[E0599]: no method named `to_uppercase` found for `&str` in the current scope	6:25: error[E0599]: no method named `to_uppercase` found for `&str` in the current scope | 6:43: error[E0599]: no method named `to_lowercase` found for `&str` in the current scope | 8:23: error[E0599]: no method named `to_uppercase` found for `String` in the current scope
-str/char_arith	2	reject-c	error[E0599]: no function or associated item named `from_u32` found	11:33: error[E0599]: no function or associated item named `from_u32` found | 11:55: error[E0599]: no function or associated item named `from_u32` found | 13:33: error[E0599]: no method named `chars` found for `&str` in the current scope
-str/char_indices	2	reject-l	error[E0599]: no method named `char_indices` found for `&str` in the current scope	5:30: error[E0599]: no method named `char_indices` found for `&str` in the current scope | 10:29: error[E0599]: no method named `char_indices` found for `&str` in the current scope | 10:60: error[E0614]: type `_` cannot be dereferenced
+str/char_arith	2	reject-c	error[E0599]: no function or associated item named `from_u32` found	11:33: error[E0599]: no function or associated item named `from_u32` found | 11:55: error[E0599]: no function or associated item named `from_u32` found
+str/char_indices	2	works		
 str/char_methods	2	works		
 str/char_to_string	3	reject-c	error[E0308]: mismatched types: expected `&str`, found `char`	7:26: error[E0308]: mismatched types: expected `&str`, found `char` | 9:73: error[E0599]: no method named `to_uppercase` found for `char` in the current scope
-str/chars	1	reject-l	error[E0599]: no method named `chars` found for `&str` in the current scope	6:16: error[E0599]: no method named `chars` found for `&str` in the current scope | 10:20: error[E0599]: no method named `bytes` found for `&str` in the current scope | 14:30: error[E0599]: no method named `chars` found for `&str` in the current scope | 15:36: error[E0599]: no method named `chars` found for `&str` in the current scope
+str/chars	1	works		
 str/compare	1	works		
 str/cow	4	reject-l	error: this part of the standard library is not supported in rsc	4:18: error: this part of the standard library is not supported in rsc | 5:26: error[E0412]: cannot find type `Cow` in this scope
 str/escapes	2	works		
-str/from_chars	2	reject-l	error[E0599]: no method named `chars` found for `&str` in the current scope	9:28: error[E0599]: no method named `chars` found for `&str` in the current scope | 10:28: error[E0599]: no method named `chars` found for `&str` in the current scope
+str/from_chars	2	works		
 str/join	1	reject-l	error[E0599]: no method named `join` found for `Vec<_>` in the current scope	6:22: error[E0599]: no method named `join` found for `Vec<_>` in the current scope | 8:22: error[E0599]: no method named `join` found for `Vec<String>` in the current scope | 9:31: error[E0599]: no method named `concat` found for `[_; 2]` in the current scope | 11:24: error[E0599]: no method named `join` found for `Vec<&str>` in the current scope
-str/len_empty	1	reject-l	error[E0599]: no method named `chars` found for `String` in the current scope	7:40: error[E0599]: no method named `chars` found for `String` in the current scope
-str/lines	1	reject-l	error[E0599]: no method named `lines` found for `&str` in the current scope	6:27: error[E0599]: no method named `lines` found for `&str` in the current scope | 9:25: error[E0599]: no method named `lines` found for `&str` in the current scope
+str/len_empty	1	works		
+str/lines	1	works		
 str/matches_count	3	reject-l	error[E0599]: no method named `matches` found for `&str` in the current scope	6:22: error[E0599]: no method named `matches` found for `&str` in the current scope | 7:33: error[E0599]: no method named `split_terminator` found for `&str` in the current scope | 9:35: error[E0599]: no method named `match_indices` found for `&str` in the current scope
 str/parse	1	reject-c	error[E0282]: type annotations needed	7:18: error[E0282]: type annotations needed
 str/repeat	3	works		
-str/replace	2	reject-l	error[E0599]: no method named `replace` found for `&str` in the current scope	6:22: error[E0599]: no method named `replace` found for `&str` in the current scope | 7:22: error[E0599]: no method named `replacen` found for `&str` in the current scope | 8:28: error[E0599]: no method named `replace` found for `&str` in the current scope
-str/rev_collect	2	reject-l	error[E0599]: no method named `chars` found for `&str` in the current scope	6:23: error[E0599]: no method named `chars` found for `&str` in the current scope | 8:30: error[E0599]: no method named `chars` found for `&str` in the current scope | 8:43: error[E0599]: no method named `chars` found for `&str` in the current scope
-str/search	1	reject-c	error[E0308]: mismatched types: expected `&str`, found `char`	6:55: error[E0308]: mismatched types: expected `&str`, found `char` | 8:51: error[E0599]: no method named `rfind` found for `&str` in the current scope | 8:74: error[E0308]: mismatched types: expected `&str`, found `char` | 9:29: error[E0308]: mismatched types: expected `&str`, found `fn item {is_whitespace}`
-str/split_ws	1	reject-l	error[E0599]: no method named `split_whitespace` found for `&str` in the current scope	6:33: error[E0599]: no method named `split_whitespace` found for `&str` in the current scope | 9:24: error[E0599]: no method named `split_whitespace` found for `&str` in the current scope
-str/split	1	reject-l	error[E0599]: no method named `split` found for `&str` in the current scope	6:33: error[E0599]: no method named `split` found for `&str` in the current scope | 8:39: error[E0599]: no method named `split` found for `&str` in the current scope | 10:34: error[E0599]: no method named `split` found for `&str` in the current scope | 12:24: error[E0599]: no method named `split` found for `&str` in the current scope
-str/splitn_once	2	reject-l	error[E0599]: no method named `splitn` found for `&str` in the current scope	6:26: error[E0599]: no method named `splitn` found for `&str` in the current scope | 8:32: error[E0599]: no method named `rsplit` found for `&str` in the current scope | 10:29: error[E0599]: no method named `split_once` found for `&str` in the current scope | 10:48: error[E0599]: no method named `rsplit_once` found for `&str` in the current scope | 11:32: error[E0599]: no method named `split_once` found for `&str` in the current scope | 12:39: error[E0599]: no method named `split_once` found for `&str` in the current scope
+str/replace	2	reject-l	error[E0599]: no method named `replacen` found for `&str` in the current scope	7:22: error[E0599]: no method named `replacen` found for `&str` in the current scope
+str/rev_collect	2	reject-l	error[E0599]: no method named `eq` found for `Chars` in the current scope	8:38: error[E0599]: no method named `eq` found for `Chars` in the current scope
+str/search	1	reject-l	error[E0277]: the trait bound `fn item {is_whitespace}: Pattern` is not satisfied	9:22: error[E0277]: the trait bound `fn item {is_whitespace}: Pattern` is not satisfied
+str/split_ws	1	works		
+str/split	1	works		
+str/splitn_once	2	reject-l	error[E0599]: no method named `rsplit_once` found for `&str` in the current scope	10:48: error[E0599]: no method named `rsplit_once` found for `&str` in the current scope
 str/string_build	1	works		
 str/string_concat	1	works		
-str/string_mut	2	reject-l	error[E0599]: no method named `retain` found for `String` in the current scope	15:7: error[E0599]: no method named `retain` found for `String` in the current scope | 15:20: error[E0282]: no method named `is_alphabetic` found for `_` in the current scope
-str/strip	2	reject-l	error[E0599]: no method named `strip_prefix` found for `&str` in the current scope	6:29: error[E0599]: no method named `strip_prefix` found for `&str` in the current scope | 6:56: error[E0599]: no method named `strip_prefix` found for `&str` in the current scope | 7:24: error[E0599]: no method named `strip_suffix` found for `&str` in the current scope | 8:29: error[E0599]: no method named `trim_matches` found for `&str` in the current scope | 9:29: error[E0599]: no method named `trim_start_matches` found for `&str` in the current scope | 10:29: error[E0599]: no method named `trim_end_matches` found for `&str` in the current scope
+str/string_mut	2	works		
+str/strip	2	reject-l	error[E0599]: no method named `trim_start_matches` found for `&str` in the current scope	9:29: error[E0599]: no method named `trim_start_matches` found for `&str` in the current scope | 10:29: error[E0599]: no method named `trim_end_matches` found for `&str` in the current scope
 str/trim	1	works		
 structs/assoc_fn	1	works		
 structs/basic	1	works		
@@ -305,8 +305,8 @@ traits/derive_ord	2	works
 traits/dyn_box_vec	2	reject-c	error: a trait object (Tier 2) is not supported in rsc	9:37: error: a trait object (Tier 2) is not supported in rsc
 traits/dyn_generic_mix	3	reject-c	error: a trait object (Tier 2) is not supported in rsc	9:26: error: a trait object (Tier 2) is not supported in rsc
 traits/dyn_ref	2	reject-c	error: a trait object (Tier 2) is not supported in rsc	9:17: error: a trait object (Tier 2) is not supported in rsc
-traits/from_into	2	reject-l	error[E0599]: no method named `split` found for `&str` in the current scope	12:42: error[E0599]: no method named `split` found for `&str` in the current scope
-traits/from_str	2	reject-l	error[E0599]: no method named `split` found for `&str` in the current scope	10:34: error[E0599]: no method named `split` found for `&str` in the current scope
+traits/from_into	2	works		
+traits/from_str	2	works		
 traits/generic_enum	2	works		
 traits/generic_fn	1	works		
 traits/generic_struct	1	works		
@@ -332,13 +332,13 @@ traits/trait_impl	1	works
 traits/try_from	2	reject-l	error: this part of the standard library is not supported in rsc	4:19: error: this part of the standard library is not supported in rsc | 7:6: error[E0405]: cannot find trait `TryFrom` in this scope
 traits/turbofish	2	works		
 vec/basics	1	works		
-vec/binary_search	3	reject-l	error[E0599]: no method named `unwrap_or_else` found for `Result<usize, usize>` in the current scope	7:35: error[E0599]: no method named `unwrap_or_else` found for `Result<usize, usize>` in the current scope | 11:24: error[E0599]: no method named `binary_search_by` found for `Vec<_>` in the current scope | 12:22: error[E0599]: no method named `partition_point` found for `Vec<_>` in the current scope | 12:39: error[E0308]: mismatched types: expected `_`, found a reference | 12:43: error[E0425]: cannot find value `x` in this scope
+vec/binary_search	3	reject-l	error[E0599]: no method named `binary_search_by` found for `Vec<_>` in the current scope	11:24: error[E0599]: no method named `binary_search_by` found for `Vec<_>` in the current scope | 11:47: error[E0282]: no method named `cmp` found for `_` in the current scope | 12:22: error[E0599]: no method named `partition_point` found for `Vec<_>` in the current scope | 12:39: error[E0308]: mismatched types: expected `_`, found a reference | 12:43: error[E0425]: cannot find value `x` in this scope
 vec/capacity	3	reject-l	error[E0599]: no method named `shrink_to_fit` found for `Vec<i32>` in the current scope	11:7: error[E0599]: no method named `shrink_to_fit` found for `Vec<i32>` in the current scope
 vec/concat_join	2	reject-l	error[E0599]: no method named `concat` found for `Vec<_>` in the current scope	6:29: error[E0599]: no method named `concat` found for `Vec<_>` in the current scope | 8:21: error[E0599]: no method named `join` found for `Vec<_>` in the current scope | 11:25: error[E0599]: no method named `concat` found for `Vec<_>` in the current scope
 vec/contains	1	works		
 vec/debug_print	1	works		
 vec/dedup_retain	2	works		
-vec/drain	3	reject-l	error[E0599]: no method named `drain` found for `Vec<_>` in the current scope	6:25: error[E0599]: no method named `drain` found for `Vec<_>` in the current scope | 8:27: error[E0599]: no method named `drain` found for `Vec<_>` in the current scope | 8:33: error: this range outside `for` and slicing (only `a..b` is a value) is not supported in rsc
+vec/drain	3	reject-l	error[E0599]: no method named `drain` found for `Vec<_>` in the current scope	6:25: error[E0599]: no method named `drain` found for `Vec<_>` in the current scope | 8:27: error[E0599]: no method named `drain` found for `Vec<_>` in the current scope | 8:33: error: this range outside `for` and slicing (only `a..b` and `a..=b` are values) is not supported in rsc
 vec/extend	2	reject-l	error[E0277]: the trait bound `Iter<i32>: IntoIterator<i32, Iter<i32>>` is not satisfied	8:5: error[E0277]: the trait bound `Iter<i32>: IntoIterator<i32, Iter<i32>>` is not satisfied
 vec/fill	3	works		
 vec/get	1	reject-c	error[E0308]: mismatched types: expected `usize`, found `Range<_>`	13:36: error[E0308]: mismatched types: expected `usize`, found `Range<_>`
@@ -352,7 +352,7 @@ vec/sort_by	1	reject-l	error: this part of the standard library is not supported
 vec/sort_float	2	reject-l	error[E0599]: no method named `total_cmp` found for `&_` in the current scope	8:24: error[E0599]: no method named `total_cmp` found for `&_` in the current scope
 vec/sort	1	reject-l	error[E0599]: no method named `is_sorted` found for `Vec<_>` in the current scope	15:30: error[E0599]: no method named `is_sorted` found for `Vec<_>` in the current scope
 vec/splice_dedup_key	4	reject-l	error[E0599]: no method named `dedup_by_key` found for `Vec<_>` in the current scope	6:7: error[E0599]: no method named `dedup_by_key` found for `Vec<_>` in the current scope | 6:24: error[E0614]: type `_` cannot be dereferenced | 9:31: error[E0599]: no method named `splice` found for `Vec<_>` in the current scope
-vec/split_at	2	reject-l	error[E0599]: no method named `split_first` found for `[_; 5]` in the current scope	8:36: error[E0599]: no method named `split_first` found for `[_; 5]` in the current scope | 9:35: error[E0599]: no method named `split_last` found for `[_; 5]` in the current scope | 11:20: error[E0599]: no method named `split_at_mut` found for `[_; 4]` in the current scope | 12:5: error[E0282]: cannot index into a value of type `_` | 12:12: error[E0282]: cannot index into a value of type `_`
+vec/split_at	2	works		
 vec/swap	2	works		
 vec/to_vec_clone	2	reject-c	error[E0308]: mismatched types: expected `Vec<T>`, found `[_; 3]`	12:25: error[E0308]: mismatched types: expected `Vec<T>`, found `[_; 3]`
 vec/vec_of_structs	2	reject-l	error[E0599]: no method named `then_with` found for `Ordering` in the current scope	12:44: error[E0599]: no method named `then_with` found for `Ordering` in the current scope
