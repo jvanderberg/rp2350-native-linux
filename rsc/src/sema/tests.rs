@@ -1880,7 +1880,8 @@ fn std_import_cut_is_an_error() {
     assert_eq!(s.import_std(&sec, &lib.remap), Ok(()));
 }
 
-/// std's lang ids: found in std's build, and set back as given.
+/// std's lang ids: found in std's build, set back as given, and the same
+/// in a crate that imports std.
 #[test]
 fn std_lang_ids_round_trip() {
     let mut s = Sema::new(Options { all_std: true, lib: true, ..opts() }, Interner::new());
@@ -1891,6 +1892,12 @@ fn std_lang_ids_round_trip() {
     let mut t = Sema::new(opts(), Interner::new());
     t.set_lang_ids(ids);
     assert_eq!(t.lang_ids(), ids);
+    // and a crate importing std from its .rmeta has the same (std's ids
+    // are the writer's)
+    let mut u = Sema::new(opts(), Interner::new());
+    u.std_lib = Some(crate::meta::StdLib::open(std_rmeta()).unwrap());
+    assert!(u.run("t.rs", b"fn main() {}".to_vec(), &mut Collect::default()), "{}", show(&u.diags));
+    assert_eq!(u.lang_ids(), ids);
 }
 
 /// With std imported: a move out of a Box frees it through std's
