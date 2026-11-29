@@ -882,3 +882,13 @@ fn pattern_complexity_limit() {
     assert_eq!(msgs, ["reached pattern complexity limit"], "{}", show(&d));
     assert_eq!(d[0].code, None);
 }
+
+#[test]
+fn const_generic_struct_errors() {
+    // a generic literal in a const takes its arguments from the declared
+    // type; a field of another type is still E0308
+    let pair = "struct Pair<T> { a: T, b: T }\n";
+    assert_eq!(codes(&std::format!("{pair}const C: Pair<u8> = Pair {{ a: 1u16, b: 2 }};\nfn main() {{ let _ = C.a; }}")), ["E0308"]);
+    assert_eq!(codes(&std::format!("{pair}const C: Option<Pair<u8>> = Some(Pair {{ a: 1, b: 2u32 }});\nfn main() {{ let _ = C; }}")), ["E0308"]);
+    assert_eq!(codes(&std::format!("{pair}const C: Pair<u8> = Pair {{ a: 1, b: 2 }};\nfn main() {{ let x: u8 = C.a + C.b; let _ = x; }}")), Vec::<String>::new());
+}
