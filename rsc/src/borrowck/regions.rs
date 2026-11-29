@@ -1080,6 +1080,9 @@ pub struct Scopes {
     /// Loans whose region outlives a universal region of the return type
     /// (an error on such a loan's local dying is E0515).
     pub to_ret: BitSet,
+    /// Loans whose region outlives any universal region, `'static`
+    /// included: they hold every point, the unwind paths' too.
+    pub univ: BitSet,
 }
 
 pub fn scopes(cx: &Cx, v: &Values, nloans: usize) -> Scopes {
@@ -1087,6 +1090,7 @@ pub fn scopes(cx: &Cx, v: &Values, nloans: usize) -> Scopes {
     let cfg = &cx.cfg;
     let mut exits = Vec::new();
     let mut to_ret = BitSet::new(nloans);
+    let mut univ = BitSet::new(nloans);
     // A block is entered at its start (from a predecessor) or, for the
     // borrow's own block, just after the borrow: so a stamp per block, and
     // within a block a word scan for the first point outside the region.
@@ -1095,6 +1099,9 @@ pub fn scopes(cx: &Cx, v: &Values, nloans: usize) -> Scopes {
     for i in 0..nloans {
         if cx.ret_univ.iter().any(|&u| v.outlives_univ(i, u)) {
             to_ret.insert(i);
+        }
+        if (0..cx.univ).any(|u| v.outlives_univ(i, u)) {
+            univ.insert(i);
         }
         let mark = i as u32 + 1;
         let row = v.m.row(i);
@@ -1126,7 +1133,7 @@ pub fn scopes(cx: &Cx, v: &Values, nloans: usize) -> Scopes {
     if super::tests::CROSSCHECK.with(|c| c.get()) {
         assert_eq!(exits, scopes_by_point(cx, v, nloans), "scopes");
     }
-    Scopes { exits, to_ret }
+    Scopes { exits, to_ret, univ }
 }
 
 /// The first column in [lo, hi) of `w` that is clear.

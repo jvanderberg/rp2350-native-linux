@@ -1,6 +1,5 @@
 //@ milestone: M5
 //@ expect: E0509,E0713
-//@ known: borrowck: E0713 (a borrow out of a Drop type's field returned past its destructor) not implemented
 // From rustc's tests/ui/nll/issue-52059-report-when-borrow-and-drop-conflict.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
 // with its //@ directives and //~ annotations removed.
 // rust-lang/rust#52059: Regardless of whether you are moving out of a
