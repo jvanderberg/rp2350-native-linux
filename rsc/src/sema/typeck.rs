@@ -526,6 +526,13 @@ impl<'a> Ck<'a> {
         let p = self.s.p;
         self.select_pending();
         self.inf.apply_defaults(p.i32_, p.f64_, p.unit);
+        // what the fallback decided selects in turn, as rustc selects again
+        // after it: `(0..3).len()`'s `Range<i32>: ExactSizeIterator` gives
+        // the `Item` its impl was ambiguous on (G30)
+        if !self.obligs.is_empty() {
+            self.select_pending();
+            self.inf.apply_defaults(p.i32_, p.f64_, p.unit);
+        }
         let had_errors = self.s.errors != self.errors0;
         let fallback = p.unit;
         let mut unresolved: Option<Sp> = None;
