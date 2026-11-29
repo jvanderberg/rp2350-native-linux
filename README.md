@@ -206,7 +206,9 @@ The project's own code is MIT ([LICENSE](LICENSE)), with these exceptions:
   Each file says where it came from, with its copyright and an SPDX line,
   and the license texts are next to it:
   - `boot/`: the cyw43-pio port in `wifi.rs`
-    ([boot/LICENSE-cyw43-pio](boot/LICENSE-cyw43-pio)), rp-hal's `memory.x`
+    ([boot/LICENSE-cyw43-pio](boot/LICENSE-cyw43-pio)), the patched copy of
+    embassy's cyw43 crate in `boot/cyw43`
+    ([boot/cyw43/LICENSE-MIT](boot/cyw43/LICENSE-MIT)), rp-hal's `memory.x`
     ([boot/LICENSE-rp-hal](boot/LICENSE-rp-hal)), the pico-sdk's
     `vreg_set_voltage` in `board.rs`
     ([boot/LICENSE-BSD-3-Clause](boot/LICENSE-BSD-3-Clause)). `board.rs`'s

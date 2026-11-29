@@ -606,11 +606,24 @@ async fn run(pwr: Pwr, spi: PioSpi, creds: Option<Creds>) {
                     REJOINING.store(false, Ordering::Relaxed);
                 }
                 Err(e) => {
+                    // Leave before trying again, as the Pico SDK does: a
+                    // failed join can leave the interface up, and the next
+                    // join's first commands need it down (the chip refused
+                    // them with BCME_NOTDOWN, -5; cyw43 then panicked).
+                    if e != 1002 {
+                        control.leave().await;
+                    }
                     io::wr(io::NET_JOIN_FAILS, io::rd(io::NET_JOIN_FAILS) + 1);
                     // 1000 not found, 1001 authentication, 1002 timed out,
                     // else the chip's status
                     io::wr(io::DBG_JOIN_ERR, e);
-                    rprintln!("[wifi] join {:?} failed ({}); again in {} s", c.ssid, e, wait_s);
+                    rprintln!(
+                        "[wifi] join {:?} failed ({}); again in {} s ({} commands refused so far)",
+                        c.ssid,
+                        e,
+                        wait_s,
+                        cyw43::IOCTL_ERRORS.load(Ordering::Relaxed)
+                    );
                     embassy_time::Timer::after_secs(wait_s.into()).await;
                     wait_s = (wait_s * 2).min(JOIN_RETRY_MAX_S);
                     continue;

@@ -41,3 +41,9 @@ opt-level = "s"
 debug = true
 lto = true
 codegen-units = 1
+
+# cyw43 0.7.0 with one change (cyw43/src/runner.rs): a command the chip
+# refuses is counted, not a panic that stops core 1 (and with it the
+# keyboard, the network and the SD card).
+[patch.crates-io]
+cyw43 = { path = "cyw43" }
