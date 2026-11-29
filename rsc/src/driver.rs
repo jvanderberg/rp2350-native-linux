@@ -64,6 +64,9 @@ pub struct Options<'a> {
     /// the LIR (the default); `-Z regalloc=off`: every local in a frame
     /// slot (lowering v0)
     pub regalloc: bool,
+    /// `-Z build-std -o BASE`: std-lite as a library, BASE.o and
+    /// BASE.rmeta, with no input (host only)
+    pub build_std: bool,
     pub help: bool,
     pub version: bool,
 }
@@ -155,6 +158,7 @@ pub fn parse<'a>(sys: &mut dyn Sys, args: &'a [&'a str]) -> Result<Options<'a>, 
         spawn: None,
         alloc_stress: false,
         regalloc: true,
+        build_std: false,
         help: false,
         version: false,
     };
@@ -224,6 +228,7 @@ pub fn parse<'a>(sys: &mut dyn Sys, args: &'a [&'a str]) -> Result<Options<'a>, 
                 Some("time-passes") => o.time_passes = true,
                 Some("alloc-stress") => o.alloc_stress = true,
                 Some("regalloc=off") => o.regalloc = false,
+                Some("build-std") if cfg!(not(feature = "board")) => o.build_std = true,
                 // the LIR, the default (`lir` from when it wasn't)
                 Some("regalloc=on" | "regalloc=lir") => o.regalloc = true,
                 Some("spawn") => {
@@ -403,6 +408,9 @@ pub fn run(sys: &mut dyn Sys, args: &[&str]) -> i32 {
     if opts.alloc_stress {
         return alloc_stress(sys);
     }
+    if cfg!(not(feature = "board")) && opts.build_std {
+        return build_std(sys, &opts);
+    }
     let Some(input) = opts.input else {
         err(sys, "no input file");
         sys.stderr(USAGE);
@@ -502,6 +510,8 @@ struct FrontEnd {
     cg_err: Option<String>,
     /// Time spent lowering bodies.
     cg_us: u64,
+    /// `-Z build-std`: the library's `.rmeta`.
+    rmeta: Option<Vec<u8>>,
 }
 
 /// Source to checked IR to code, one body at a time (plan 4): semantic
@@ -513,13 +523,15 @@ struct FrontEnd {
 /// diagnostics, analysis's before borrowck's (as rustc).
 fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codegen: bool) -> Option<FrontEnd> {
     let t0 = sys.now_us();
-    let sopts = crate::sema::Options { edition: opts.edition, overflow_checks: opts.overflow_checks, probe: None, all_std: false, lib: false };
+    // (no library builds on the board: none of the writer is there)
+    let lib = cfg!(not(feature = "board")) && opts.build_std;
+    let sopts = crate::sema::Options { edition: opts.edition, overflow_checks: opts.overflow_checks, probe: None, all_std: lib, lib };
     let mut diags = Vec::new();
     // the source for diagnostics and panic columns (sema owns `src`)
     let keep = src.clone();
     let only_ir = opts.emit & !EMIT_IR == 0;
     let ir_to_file = opts.emit & EMIT_IR != 0 && only_ir && opts.output.is_some();
-    let cg = crate::codegen::lower::CgOpts { regalloc: opts.regalloc, lib: false };
+    let cg = crate::codegen::lower::CgOpts { regalloc: opts.regalloc, lib };
     let mut front = Front {
         sys,
         emit_ir: opts.emit & EMIT_IR != 0,
@@ -536,9 +548,10 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
         warn_unchecked: opts.warn_unchecked,
         loaded: Vec::new(),
         files: Vec::new(),
+        rmeta: lib_writer(lib),
     };
     let krate = crate::sema::analyze(input, src, sopts, &mut diags, &mut front);
-    let Front { sys, ir_text, session, cg_err, cg_us, bc_diags, bc_errors, bc_us, loaded, files, .. } = front;
+    let Front { sys, ir_text, session, cg_err, cg_us, bc_diags, bc_errors, bc_us, loaded, files, rmeta, .. } = front;
     let t1 = sys.now_us();
     let srcs = DiagFiles { input, root: &keep, loaded: &loaded, files: &files };
     print_diags(sys, &srcs, &diags);
@@ -558,7 +571,8 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
         return None;
     }
     let session = if codegen { session.or_else(|| Some(crate::codegen::lower::Session::new(&cg))) } else { None };
-    Some(FrontEnd { tcx: krate.tcx, session, cg_err, cg_us })
+    let rmeta = lib_finish(rmeta, &krate);
+    Some(FrontEnd { tcx: krate.tcx, session, cg_err, cg_us, rmeta })
 }
 
 /// The driver's `BodySink`.
@@ -584,6 +598,10 @@ struct Front<'a> {
     loaded: Vec<(String, Vec<u8>)>,
     /// Analysis's file table (for the diagnostics' file names).
     files: Vec<crate::ty::SourceFile>,
+    /// `-Z build-std`: the `.rmeta` being written, with each generic
+    /// body as borrowck leaves it (its drops elaborated). Never on the
+    /// board, where `lib_body` and `lib_finish` do nothing.
+    rmeta: Option<LibMeta>,
 }
 
 impl Front<'_> {
@@ -664,6 +682,9 @@ impl crate::sema::BodySink for Front<'_> {
     fn generic_body(&mut self, tcx: &mut crate::ty::Tcx, sy: &crate::syntax::intern::Interner, body: &mut crate::ir::Body) {
         self.print_ir(tcx, sy, body);
         self.borrowck(tcx, body);
+        if !self.failed {
+            lib_body(&mut self.rmeta, body);
+        }
     }
 
     fn failed(&mut self) {
@@ -854,6 +875,79 @@ fn build(sys: &mut dyn Sys, opts: &Options, r: Result<(Vec<u8>, crate::codegen::
     st
 }
 
+// `-Z build-std`'s `.rmeta` writer. Not on the board: no library builds
+// there, and none of the writer (LibMeta is `()`, and these do nothing).
+#[cfg(not(feature = "board"))]
+type LibMeta = crate::meta::RmetaWriter;
+#[cfg(feature = "board")]
+type LibMeta = ();
+
+#[cfg(not(feature = "board"))]
+fn lib_writer(lib: bool) -> Option<LibMeta> {
+    lib.then(|| crate::meta::RmetaWriter::new(crate::meta::rmeta::STD))
+}
+#[cfg(feature = "board")]
+fn lib_writer(_: bool) -> Option<LibMeta> {
+    None
+}
+
+/// A generic body into the `.rmeta`.
+#[cfg(not(feature = "board"))]
+fn lib_body(w: &mut Option<LibMeta>, body: &crate::ir::Body) {
+    if let Some(w) = w {
+        w.body(body);
+    }
+}
+#[cfg(feature = "board")]
+fn lib_body(_: &mut Option<LibMeta>, _: &crate::ir::Body) {}
+
+/// The `.rmeta`'s tables (sema's section: H's, to come).
+#[cfg(not(feature = "board"))]
+fn lib_finish(w: Option<LibMeta>, k: &crate::sema::Crate) -> Option<Vec<u8>> {
+    w.map(|w| w.finish(&k.tcx, &k.sy, &[]))
+}
+#[cfg(feature = "board")]
+fn lib_finish(_: Option<LibMeta>, _: &crate::sema::Crate) -> Option<Vec<u8>> {
+    None
+}
+
+/// `-Z build-std -o BASE`: std-lite as a library (docs/rsc-m5-rmeta.md
+/// section 6): an empty root crate and every std fn checked, BASE.o with
+/// each fn a global (for libstd.a) and BASE.rmeta with the tables and the
+/// generic bodies.
+fn build_std(sys: &mut dyn Sys, opts: &Options) -> i32 {
+    let Some(base) = opts.output else {
+        err(sys, "-Z build-std needs -o BASE");
+        return EXIT_USAGE;
+    };
+    let Some(fe) = front_end(sys, opts, "std.rs", Vec::new(), true) else {
+        return EXIT_ERROR;
+    };
+    let (mut tcx, rmeta) = (fe.tcx, fe.rmeta.unwrap_or_default());
+    let r = match (fe.cg_err, fe.session) {
+        (Some(e), _) => Err(e),
+        (None, Some(s)) => s.finish(&mut tcx),
+        (None, None) => Err(String::from("no code generation")),
+    };
+    let obj = match r {
+        Ok((o, _)) => o,
+        Err(e) => {
+            err(sys, &e);
+            return EXIT_ERROR;
+        }
+    };
+    let path = |ext: &str| {
+        let mut p = String::from(base);
+        p.push_str(ext);
+        p
+    };
+    let st = write_out(sys, &path(".o"), &obj);
+    if st != EXIT_OK {
+        return st;
+    }
+    write_out(sys, &path(".rmeta"), &rmeta)
+}
+
 fn write_out(sys: &mut dyn Sys, path: &str, data: &[u8]) -> i32 {
     match sys.write_file(path, data) {
         Ok(()) => EXIT_OK,
@@ -955,6 +1049,8 @@ mod tests {
         /// for the link tests: env, written files, the spawned argv and env
         env: Vec<(String, String)>,
         written: Vec<(String, usize)>,
+        /// the written files' contents, in order
+        data: Vec<Vec<u8>>,
         removed: Vec<String>,
         spawned: Vec<String>,
         spawn_env: Vec<String>,
@@ -973,6 +1069,7 @@ mod tests {
         }
         fn write_file(&mut self, p: &str, d: &[u8]) -> Result<(), Errno> {
             self.written.push((String::from(p), d.len()));
+            self.data.push(d.to_vec());
             Ok(())
         }
         fn remove_file(&mut self, p: &str) -> Result<(), Errno> {
@@ -1131,5 +1228,32 @@ mod tests {
         let mut o = Out::new();
         o.u(0).s(" ").u(u64::MAX).s(" ").i(i64::MIN).s(" ").i(-5);
         assert_eq!(o.as_str(), "0 18446744073709551615 -9223372036854775808 -5");
+    }
+
+    /// `-Z build-std -o BASE`: BASE.o, which defines the build id symbol,
+    /// and BASE.rmeta, std's, of this build, with the generic fns' bodies;
+    /// without -o, a usage error.
+    #[test]
+    fn build_std_writes_the_library() {
+        use crate::meta::{rmeta, Bytes, Rmeta};
+        let mut f = Fake::default();
+        assert_eq!(run(&mut f, &["-Z", "build-std", "-o", "out/std"]), EXIT_OK, "{}", f.err);
+        let names: Vec<&str> = f.written.iter().map(|w| w.0.as_str()).collect();
+        assert_eq!(names, ["out/std.o", "out/std.rmeta"]);
+        let id = crate::meta::STD_ID_SYMBOL.as_bytes();
+        assert!(f.data[0].windows(id.len()).any(|w| w == id), "std.o has no build id symbol");
+        let mut r = Rmeta::open(Bytes(&f.data[1])).unwrap();
+        assert_eq!((r.flags(), r.build()), (rmeta::STD, crate::meta::BUILD_ID));
+        let (mut tcx, mut sy) = (crate::ty::Tcx::new(), crate::syntax::intern::Interner::new());
+        r.import(&mut tcx, &mut sy).unwrap();
+        let at = |s: &str| tcx.fns.iter().position(|g| g.symbol == s).unwrap_or_else(|| panic!("no {s}"));
+        let push = at("rs.std.vec.Vec.push");
+        assert!(tcx.fns[push].generics > 0 && r.body_blob(push as u32).unwrap().is_some(), "Vec::push: generic, with a body");
+        let spush = at("rs.std.string.String.push");
+        assert_eq!(tcx.fns[spush].kind, crate::ty::FnKind::Foreign);
+        assert!(r.body_blob(spush as u32).unwrap().is_none());
+        assert!(tcx.fns.iter().all(|g| g.symbol != "rs_user_main"));
+        let mut f = Fake::default();
+        assert_eq!(run(&mut f, &["-Z", "build-std"]), EXIT_USAGE);
     }
 }
