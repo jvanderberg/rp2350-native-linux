@@ -259,6 +259,10 @@ pub struct Ck<'a> {
     prefix: String,
     loops: Vec<LoopCx>,
     neg_lits: Vec<ExprId>,
+    /// `?`s whose operand's error type was unknown (G75: `parse()?`'s
+    /// `<F as FromStr>::Err`): (span, the fn's error type, the operand's),
+    /// related once selection decides it.
+    try_errs: Vec<(Sp, TyId, TyId)>,
     /// Inside `unsafe` (a block, an `unsafe fn`'s body): E0133's.
     unsafe_depth: u32,
     /// The target of the `as` whose operand is being checked (G34).
@@ -453,6 +457,7 @@ impl<'a> Ck<'a> {
             prefix,
             loops: Vec::new(),
             neg_lits: Vec::new(),
+            try_errs: Vec::new(),
             unsafe_depth: in_unsafe,
             cast_to: None,
             lits: Vec::new(),
@@ -563,6 +568,13 @@ impl<'a> Ck<'a> {
     fn finish(&mut self) {
         let p = self.s.p;
         self.select_pending();
+        // G75: a `?`'s error type selection left unknown is the fn's
+        if !self.try_errs.is_empty() {
+            for (sp, f, x) in core::mem::take(&mut self.try_errs) {
+                self.try_err(sp, f, x);
+            }
+            self.select_pending();
+        }
         self.inf.apply_defaults(p.i32_, p.f64_, p.unit);
         // what the fallback decided selects in turn, as rustc selects again
         // after it: `(0..3).len()`'s `Range<i32>: ExactSizeIterator` gives
@@ -2801,11 +2813,10 @@ impl<'a> Ck<'a> {
                 if !self.unify(ret, want) {
                     let m = cat(&["the `?` operator can only be used on `Result`s in a function that returns `Result`, not `", &self.tys(ret), "`"]);
                     self.err(sp, "E0277", m);
-                } else if !self.unify(f, args[1]) {
-                    // another error type: `From::from(e)` (the builder's)
-                    if let Some(tr) = self.s.from_trait {
-                        self.obligs.push((sp, f, tr, alloc::vec![args[1]]));
-                    }
+                } else if super::infer::is_var(self.inf.shallow(args[1])) {
+                    self.try_errs.push((sp, f, args[1]));
+                } else {
+                    self.try_err(sp, f, args[1]);
                 }
                 args[0]
             }
@@ -2813,6 +2824,16 @@ impl<'a> Ck<'a> {
                 let m = cat(&["the `?` operator can only be applied to values of type `Option` or `Result`, not `", &self.tys(t), "`"]);
                 self.err(sp, "E0277", m);
                 self.err_ty()
+            }
+        }
+    }
+
+    /// `?`'s error conversion: the same type, or `From::from(e)` (the
+    /// builder's), an obligation.
+    fn try_err(&mut self, sp: Sp, f: TyId, x: TyId) {
+        if !self.unify(f, x) {
+            if let Some(tr) = self.s.from_trait {
+                self.obligs.push((sp, f, tr, alloc::vec![x]));
             }
         }
     }

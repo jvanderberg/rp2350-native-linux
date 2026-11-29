@@ -2456,6 +2456,16 @@ fn impl_trait_closure_borrows() {
     assert!(codes_bck(&ok).is_empty(), "{:?}", codes_bck(&ok));
 }
 
+/// G75: `?` on `parse()` whose error type is still selection's (`<i64
+/// as FromStr>::Err`) converts by From, not unifying it with the fn's.
+#[test]
+fn try_parse_from() {
+    let ok = "use std::num::ParseIntError;\nstruct E;\nimpl From<ParseIntError> for E { fn from(_: ParseIntError) -> E { E } }\nfn f(s: &str) -> Result<i64, E> { let n: i64 = s.parse()?; Ok(n) }\nfn main() { let _ = f(\"1\"); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    let bad = "struct E;\nfn f(s: &str) -> Result<i64, E> { let n: i64 = s.parse()?; Ok(n) }\nfn main() { let _ = f(\"1\"); }";
+    assert_eq!(codes(bad), ["E0277"]);
+}
+
 /// `as` between an integer and a thin raw pointer, both ways; a fat one
 /// (`*const [u8]`) is E0606, as in rustc.
 #[test]
