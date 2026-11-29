@@ -1849,6 +1849,8 @@ impl<'a> Ck<'a> {
             _ => None,
         };
         let from = self.expr(x, hint);
+        // `h.run(5u8) as u64`: a bound's projection decides `?R` first
+        self.settle(from);
         let f = self.sh(from);
         let ok = match (self.inf.var_kind(f), self.kind_of(f), self.kind_of(to)) {
             (Some(VarKind::Int), _, Some(TyKind::Int(_) | TyKind::Float(_))) => true,
@@ -3475,6 +3477,7 @@ impl<'a> Ck<'a> {
                     FmtSrc::Var(v) => (self.t.vars[v as usize].ty, fsp),
                     FmtSrc::Const(c) => (self.s.consts[c.0 as usize].ty, fsp),
                 };
+                self.settle(t);
                 self.need_fmt(asp, t, spec.ty == b'?');
                 if matches!(spec.ty, b'x' | b'X' | b'o' | b'b') && !self.is_int(t) {
                     let m = cat(&["the trait bound `", &self.tys(t), ": fmt::LowerHex` is not satisfied"]);
@@ -3573,6 +3576,13 @@ impl<'a> Ck<'a> {
     /// which decides `?T`), for inference only (the obligations are
     /// checked as a whole later). Each obligation is tried once; a round
     /// that decided something tries the rest again.
+    /// select_pending when `t` still has variables to decide.
+    fn settle(&mut self, t: TyId) {
+        if !self.obligs.is_empty() && self.inf.has_vars(&self.s.tcx, t) {
+            self.select_pending();
+        }
+    }
+
     fn select_pending(&mut self) {
         let mut list: Vec<(TyId, u32, Vec<TyId>)> = self.obligs.iter().map(|o| (o.1, o.2, o.3.clone())).collect();
         let mut tried = alloc::vec![false; list.len()];
