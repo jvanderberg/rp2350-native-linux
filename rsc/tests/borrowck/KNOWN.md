@@ -55,6 +55,28 @@ code and borrowck checks it; rsc's builder lowers nothing after a
 `return`, so the call (and its AscribeCall, which catches the same call
 when reachable) never reaches borrowck.
 
+### Deref and constants in places (S)
+
+`rustc_nll_issue_30104` (false reject, E0596): `let (ref mut _head, ref
+mut _tail) = **v;` with `v: &mut Wrap<_>` and `Wrap: DerefMut`. The
+scrutinee's overloaded deref is `Deref::deref` (`_2 = &(*_1); _3 =
+deref(move _2)`), then `&mut (*_3).0`; rustc picks `deref_mut` because
+the bindings borrow the place mutably. The same holds for `&mut **v` in
+rustc's own cases (fine in rsc); only the pattern's `ref mut` misses it.
+
+`rustc_borrowck_suggestions_overloaded_index_without_indexmut` (an extra
+E0515 at line 11, beside rustc's E0596): `const { &String::new() }`, an
+inline const, is lowered as a plain block, so the reference is to a
+temporary of the fn; rustc evaluates it at compile time, `&'static`.
+
+### Associated types in annotations (S)
+
+`rustc_nll_user_annotations_normalization` (E0597) and
+`rustc_nll_user_annotations_ascribed_type_wf` (rustc rejects): a `let`
+annotation or turbofish naming `<T as Trait>::Out`, whose `'static` is
+visible only after normalization, or whose well-formedness needs the
+impl's `&'static ()`. The annotation's lifetimes don't reach borrowck.
+
 ## Borrowck's own
 
 - Casts of fn items and fn pointers (`rustc_nll_mir_check_cast_reify`,
@@ -69,3 +91,18 @@ when reachable) never reaches borrowck.
   (known): rsc E0621, rustc the general error. rustc gives no E0621 in a
   method of a trait impl; `FnDef` doesn't say a fn is one (not wanted for
   now: a wrong code only).
+- `rustc_nll_type_check_pointer_comparisons` (rustc rejects): `x == y`
+  on `*const &mut &'a i32` and `*const &mut &'b i32` needs a common type,
+  so `'a == 'b`; borrowck relates no BinOp operands. A miss.
+- Closures (docs/rsc-m6-closures-borrowck.md 3), by decision misses:
+  - closure region requirements are accepted in the closure's body, not
+    propagated to the creator: storing a parameter into a captured
+    `&mut &T` (rustc's E0521, "borrowed data escapes outside of
+    closure"), returning a reference into an Fn closure's own
+    environment ("lifetime may not live long enough");
+  - the FnMut env autoref is two-phase (`TwoPhaseMut`), as sema emits
+    it; rustc takes no two-phase borrow for an overloaded call, so
+    `c(f(&c))` is E0502 there and accepted here;
+  - assigning to a by-value capture in a `move` closure whose variable
+    isn't `mut` (rustc's E0594): the body sees only `(*_1).k`, and the
+    closure table doesn't say whether the variable was `mut`.

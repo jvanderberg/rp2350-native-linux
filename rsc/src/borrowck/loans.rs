@@ -523,8 +523,10 @@ impl Checker<'_, '_> {
     }
 }
 
-/// The capture loans: those whose reference (`dest`) is moved or copied
-/// whole into a closure aggregate. Empty for a body with no closure.
+/// The capture loans: those whose reference (`dest`) is a temporary moved
+/// whole into a closure aggregate (sema's `_t = &x.f; C(move _t)`; a
+/// user's `let r = &x;` captured by value is an ordinary loan, E0597 or
+/// E0515 as rustc's). Empty for a body with no closure.
 fn captures(body: &Body, loans: &[Loan<'_>]) -> BitSet {
     let mut out = BitSet::new(loans.len());
     let mut into = BitSet::new(body.locals.len());
@@ -533,8 +535,8 @@ fn captures(body: &Body, loans: &[Loan<'_>]) -> BitSet {
         for st in &b.stmts {
             if let StmtKind::Assign(_, Rvalue::Aggregate(crate::ir::AggKind::Closure(..), ops)) = &st.kind {
                 for o in ops {
-                    if let Operand::Move(p) | Operand::Copy(p) = o {
-                        if p.proj.is_empty() {
+                    if let Operand::Move(p) = o {
+                        if p.proj.is_empty() && body.local(p.local).kind == LocalKind::Temp {
                             into.insert(p.local.0 as usize);
                             any = true;
                         }
