@@ -38,6 +38,7 @@ pub mod infer;
 pub mod mono;
 pub mod traits;
 pub mod rt;
+pub mod stdmeta;
 pub mod stdsrc;
 pub mod typeck;
 
@@ -65,12 +66,15 @@ pub struct Options {
     /// Check every std-lite fn, used or not (tests: borrowck over all of
     /// std); normally one is checked once something needs it.
     pub all_std: bool,
+    /// A library crate (`-Z build-std`, docs/rsc-m5-rmeta.md section 6):
+    /// no `fn main` wanted, and no entry point (`rs_user_main`) made.
+    pub lib: bool,
 }
 
 impl Options {
     /// Overflow checks on, no probe.
     pub fn new(edition: Edition) -> Options {
-        Options { edition, overflow_checks: true, probe: None, all_std: false }
+        Options { edition, overflow_checks: true, probe: None, all_std: false, lib: false }
     }
 }
 
@@ -133,6 +137,8 @@ pub enum Phase {
 pub struct Crate {
     pub tcx: Tcx,
     pub sy: Interner,
+    /// With `Options::lib` (std's build): std.rmeta's sema section.
+    pub std_sema: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,6 +293,60 @@ pub enum FnSrc {
     From(TyId, TyId),
 }
 
+/// A set of FnIds: a bitset (a BTreeSet's insert and remove are ~2.5 KiB
+/// of the board's text).
+#[derive(Default)]
+pub struct FnSet {
+    bits: Vec<u32>,
+    n: u32,
+}
+
+impl FnSet {
+    pub fn contains(&self, f: &FnId) -> bool {
+        self.bits.get(f.0 as usize / 32).is_some_and(|w| w & (1 << (f.0 % 32)) != 0)
+    }
+    pub fn insert(&mut self, f: FnId) {
+        let w = f.0 as usize / 32;
+        if self.bits.len() <= w {
+            self.bits.resize(w + 1, 0);
+        }
+        self.n += !self.contains(&f) as u32;
+        self.bits[w] |= 1 << (f.0 % 32);
+    }
+    pub fn remove(&mut self, f: &FnId) -> bool {
+        let had = self.contains(f);
+        if had {
+            self.bits[f.0 as usize / 32] &= !(1 << (f.0 % 32));
+            self.n -= 1;
+        }
+        had
+    }
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+}
+
+/// Trait method declarations: FnId to (trait, item). A Vec indexed by
+/// FnId (a BTreeMap's insert is ~0.7 KiB of text).
+#[derive(Default)]
+pub struct DeclMap(Vec<(u32, u32)>);
+
+impl DeclMap {
+    pub fn get(&self, f: &FnId) -> Option<&(u32, u32)> {
+        self.0.get(f.0 as usize).filter(|x| x.0 != u32::MAX)
+    }
+    pub fn contains_key(&self, f: &FnId) -> bool {
+        self.get(f).is_some()
+    }
+    pub fn insert(&mut self, f: FnId, v: (u32, u32)) {
+        let i = f.0 as usize;
+        if self.0.len() <= i {
+            self.0.resize(i + 1, (u32::MAX, 0));
+        }
+        self.0[i] = v;
+    }
+}
+
 pub struct FnInfo {
     pub src: FnSrc,
     /// The body's span in `file` (User only).
@@ -393,7 +453,7 @@ pub struct Sema {
     pub queue_done: usize,
     /// std-lite's fns with bodies that nothing has needed yet (checked
     /// only once something calls, instantiates or takes the address of one).
-    pub lazy: alloc::collections::BTreeSet<FnId>,
+    pub lazy: FnSet,
     /// std-lite's files, as parsed: (items, file), in `STD_FILES` order.
     pub std_src: Vec<(&'static str, crate::syntax::ast::List<crate::syntax::ast::ItemId>, FileId)>,
     pub prelude: ScopeId,
@@ -403,19 +463,15 @@ pub struct Sema {
     strs: Vec<u32>,
     /// Symbols taken, by the interned symbol of the name.
     syms_used: Vec<bool>,
-    /// Generated Debug functions, by type.
-    pub debug_fns: Vec<(TyId, FnId)>,
     pub str_eq: Option<FnId>,
-    pub eq_fns: Vec<(TyId, FnId)>,
-    /// The `rs.clone.N` made, by type.
-    pub clone_fns: Vec<(TyId, FnId)>,
     /// `std::clone::Clone`.
     pub clone_trait: Option<u32>,
     pub default_trait: Option<u32>,
-    pub default_fns: Vec<(TyId, FnId)>,
     pub from_trait: Option<u32>,
     pub into_trait: Option<u32>,
-    pub from_fns: Vec<(TyId, TyId, FnId)>,
+    /// Evaluating the consts no one used yet: 1, and 2 once one of them
+    /// reached a form rsc doesn't support (reported only on a use).
+    pub const_defer: u8,
     /// `std::cmp::PartialEq` and `Eq`.
     pub peq_trait: Option<u32>,
     pub eq_trait: Option<u32>,
@@ -432,13 +488,8 @@ pub struct Sema {
     pub pord_trait: Option<u32>,
     pub ord_trait: Option<u32>,
     pub ordering: Option<AdtId>,
-    /// The `rs.pcmp.N` / `rs.cmp.N` made, by (type, partial).
-    pub cmp_fns: Vec<(TyId, bool, FnId)>,
     /// `std::prelude`'s scope, once std-lite's items are defined.
     pub std_prelude: Option<ScopeId>,
-    pub display_fns: Vec<(TyId, FnId)>,
-    /// `fmt_impl_fn`s: (type, debug, fn).
-    pub fmt_impl_fns: Vec<(TyId, bool, FnId)>,
     /// The synthetic `rs_formatter` struct (rsrt.h): `{out, spec}`.
     pub formatter: Option<AdtId>,
     /// std-lite's Box, Vec and String: their compiler-known Deref (to `T`,
@@ -452,7 +503,7 @@ pub struct Sema {
     /// Each `mod NAME;` item with its file's items and file.
     /// The `#[track_caller]` fns (free fns and inherent methods): their
     /// last parameter, hidden from the source, is the caller's location.
-    pub track_caller: alloc::collections::BTreeSet<FnId>,
+    pub track_caller: FnSet,
     pub mod_files: Vec<(crate::syntax::ast::ItemId, crate::syntax::ast::List<crate::syntax::ast::ItemId>, FileId)>,
     pub fmt_error: Option<AdtId>,
     pub fmt_result: TyId,
@@ -476,10 +527,14 @@ pub struct Sema {
     pub synth: Vec<FnId>,
     pub synth_done: usize,
     /// Instances made, by (generic fn, type arguments).
-    pub instances: alloc::collections::BTreeMap<(FnId, Vec<TyId>), FnId>,
+    /// (sorted by (generic, arguments): binary search, no BTreeMap)
+    pub instances: Vec<(FnId, Vec<TyId>, FnId)>,
     /// The IR of each generic fn, borrow-checked, kept (encoded) to
     /// instantiate.
     pub generic_store: crate::meta::BodyStore,
+    /// std, imported from `std.rmeta` (its generic bodies on demand), if
+    /// not collected from embedded source.
+    pub std_lib: Option<crate::meta::StdLib>,
     /// Instances whose bodies are still to be built, with their depth.
     pub inst_queue: Vec<(FnId, u32)>,
     /// The depth of the instance being built (0: none).
@@ -490,7 +545,7 @@ pub struct Sema {
     pub traits: Vec<traits::TraitInfo>,
     pub impls: Vec<traits::ImplInfo>,
     /// Trait method declarations: (trait, item).
-    pub trait_decls: alloc::collections::BTreeMap<FnId, (u32, u32)>,
+    pub trait_decls: DeclMap,
     /// std's `Display`, `Debug` and `Drop`; `mem::drop`.
     pub display_trait: u32,
     pub debug_trait: u32,
@@ -541,7 +596,7 @@ impl Sema {
             methods: Vec::new(),
             queue: Vec::new(),
             queue_done: 0,
-            lazy: alloc::collections::BTreeSet::new(),
+            lazy: FnSet::default(),
             std_src: Vec::new(),
             prelude: ScopeId(0),
             p: Prims {
@@ -553,16 +608,12 @@ impl Sema {
             rt: rt::Rt::default(),
             strs: Vec::new(),
             syms_used: Vec::new(),
-            debug_fns: Vec::new(),
             str_eq: None,
-            eq_fns: Vec::new(),
-            clone_fns: Vec::new(),
             clone_trait: None,
             default_trait: None,
-            default_fns: Vec::new(),
             from_trait: None,
             into_trait: None,
-            from_fns: Vec::new(),
+            const_defer: 0,
             peq_trait: None,
             eq_trait: None,
             assoc_env: Vec::new(),
@@ -571,17 +622,14 @@ impl Sema {
             pord_trait: None,
             ord_trait: None,
             ordering: None,
-            cmp_fns: Vec::new(),
             std_prelude: None,
-            display_fns: Vec::new(),
-            fmt_impl_fns: Vec::new(),
             formatter: None,
             lang_box: None,
             lang_vec: None,
             lang_string: None,
             std_mods: Vec::new(),
             mod_files: Vec::new(),
-            track_caller: alloc::collections::BTreeSet::new(),
+            track_caller: FnSet::default(),
             fmt_error: None,
             fmt_result: TyId(0),
             spec_adt: None,
@@ -596,6 +644,7 @@ impl Sema {
             synth_done: 0,
             instances: Default::default(),
             generic_store: crate::meta::BodyStore::new(),
+            std_lib: None,
             inst_queue: Vec::new(),
             inst_depth: 0,
             inst_overflow: false,
@@ -661,6 +710,10 @@ impl Sema {
     }
 
     pub fn unsupported(&mut self, file: FileId, sp: Sp, what: &str) {
+        if self.const_defer != 0 {
+            self.const_defer = 2;
+            return;
+        }
         self.error(file, sp, None, cat(&[what, " is not supported in rsc"]));
     }
 
@@ -1024,7 +1077,14 @@ pub fn int_name(i: IntTy) -> &'static str {
 /// `diags` gets every diagnostic (parse errors included), sorted. None if
 /// there were errors.
 pub fn analyze(name: &str, src: Vec<u8>, opts: Options, diags: &mut Vec<Diag>, sink: &mut dyn BodySink) -> Option<Crate> {
+    analyze_with_std(name, src, opts, None, diags, sink)
+}
+
+/// As `analyze`, with std imported from `std.rmeta` (`std`) instead of
+/// collected from the embedded source.
+pub fn analyze_with_std(name: &str, src: Vec<u8>, opts: Options, std: Option<crate::meta::StdLib>, diags: &mut Vec<Diag>, sink: &mut dyn BodySink) -> Option<Crate> {
     let mut s = Sema::new(opts, Interner::new());
+    s.std_lib = std;
     let ok = s.run(name, src, sink);
     sink.files(&s.tcx.files);
     let mut d = core::mem::take(&mut s.diags);
@@ -1033,7 +1093,11 @@ pub fn analyze(name: &str, src: Vec<u8>, opts: Options, diags: &mut Vec<Diag>, s
     if !ok {
         return None;
     }
-    Some(Crate { tcx: s.tcx, sy: s.sy })
+    #[cfg(not(feature = "board"))]
+    let std_sema = if s.opts.lib { s.encode_std() } else { Vec::new() };
+    #[cfg(feature = "board")]
+    let std_sema = Vec::new();
+    Some(Crate { tcx: s.tcx, sy: s.sy, std_sema })
 }
 
 impl Sema {
@@ -1077,9 +1141,10 @@ impl Sema {
         }
     }
 
-    /// `f` is used: if it is a std-lite fn not checked yet, queue it.
+    /// `f` is used: if it is a std-lite fn not checked yet, queue it (an
+    /// imported one's checked: its instances can be built).
     pub fn need(&mut self, f: FnId) {
-        if !self.lazy.is_empty() && self.lazy.remove(&f) {
+        if !self.lazy.is_empty() && self.lazy.remove(&f) && self.std_lib.is_none() {
             self.queue.push(f);
         }
     }
@@ -1111,8 +1176,22 @@ impl Sema {
         }
         let items: Vec<crate::syntax::ast::ItemId> = hdr.list(pf.items).to_vec();
         self.load_mod_files(&mut hdr, &items, name, file, false, sink);
-        // std-lite, after the crate's own files
+        // std-lite: imported (before anything is declared), or its
+        // embedded source, after the crate's own files
+        if let Some(mut lib) = self.std_lib.take() {
+            let r = lib.import(&mut self.tcx, &mut self.sy).and_then(|_| lib.sema()).and_then(|sec| self.import_std(&sec, &lib.remap));
+            self.std_lib = Some(lib);
+            if let Err(e) = r {
+                self.error(file, crate::syntax::ast::Sp::default(), None, cat(&["std.rmeta: ", e.msg()]));
+                self.flush(sink);
+                return false;
+            }
+            self.srcs.resize(self.tcx.files.len(), Vec::new());
+        }
         for &(n, text) in stdsrc::STD_FILES.iter().chain(stdsrc::COMPILER_MODS.iter()) {
+            if self.std_lib.is_some() {
+                break;
+            }
             let f = FileId(self.srcs.len() as u32);
             let (spf, src) = crate::syntax::parse_items(text.to_vec(), f, self.opts.edition, &mut hdr, &mut self.sy, &mut self.diags);
             self.tcx.files.push(crate::ty::SourceFile::new(cat(&["std/", n, ".rs"]), &src));

@@ -266,9 +266,13 @@ impl Parser {
                 return Ok(self.mk(ExprKind::Ref(m, e), lo));
             }
             T::Pound if self.peek_kind(1) == T::OpenBracket => {
-                // attributes on an expression: parsed, not kept
-                self.outer_attrs()?;
-                return self.prefix(r);
+                // attributes on an expression: kept beside it
+                let attrs = self.outer_attrs()?;
+                let e = self.prefix(r)?;
+                if !attrs.is_empty() {
+                    self.ast.expr_attrs.push((e, attrs));
+                }
+                return Ok(e);
             }
             _ => {
                 let e = self.primary(r)?;
@@ -600,7 +604,7 @@ impl Parser {
         let m = self.mark::<FieldInit>();
         let mut base = None;
         while !self.is(T::CloseBrace) {
-            self.outer_attrs()?;
+            let attrs = self.outer_attrs()?;
             if self.eat(T::DotDot) {
                 if !self.is(T::CloseBrace) {
                     base = Some(self.expr()?);
@@ -630,7 +634,7 @@ impl Parser {
                 (self.ast.push(Expr { kind: ExprKind::Path(p), sp: sp_of(t) }), true)
             };
             let sp = self.sp_from(t.lo);
-            self.spush(FieldInit { name, expr, shorthand, sp });
+            self.spush(FieldInit { attrs, name, expr, shorthand, sp });
             if !self.eat(T::Comma) {
                 break;
             }
@@ -864,6 +868,10 @@ impl Parser {
         let kind = if self.eat(T::Semi) {
             StmtKind::Semi(e)
         } else if self.is(T::CloseBrace) {
+            // the tail's attributes, kept beside it
+            if !attrs.is_empty() {
+                self.ast.expr_attrs.push((e, attrs));
+            }
             *tail = Some(e);
             return Ok(None);
         } else if self.is_block_like(e) {

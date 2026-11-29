@@ -63,6 +63,9 @@ impl Crate {
         c
     }
 
+    pub fn sy(&self) -> &Interner {
+        &self.sy
+    }
     pub fn int(&mut self, i: IntTy) -> TyId {
         self.tcx.intern(TyKind::Int(i))
     }
@@ -281,6 +284,7 @@ impl Fb {
             arg_count: self.arg_count,
             locals: self.locals,
             blocks,
+            box_frees: Vec::new(),
         });
     }
 }

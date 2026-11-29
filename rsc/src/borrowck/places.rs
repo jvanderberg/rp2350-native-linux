@@ -107,6 +107,13 @@ fn adt_bounds(tcx: &Tcx, t: TyId, off: u32, out: &mut Vec<(u32, u32)>) {
     }
 }
 
+/// Whether `t` is std's `Box<T>`, whose `Deref` projection is its owned
+/// contents (M5 5b: `(*b)` moves, partial moves, drops through it).
+#[inline]
+pub fn is_box(tcx: &Tcx, t: TyId) -> bool {
+    tcx.lang.boxed.is_some() && matches!(tcx.kind(t), TyKind::Adt(a, _) if tcx.lang.boxed == Some(*a))
+}
+
 /// The number of lifetime parameters of an ADT (its first slots).
 #[inline(always)]
 pub fn lifetimes(tcx: &Tcx, a: crate::ty::AdtId) -> u32 {
@@ -354,6 +361,11 @@ pub fn project_in(tcx: &Tcx, pool: Option<&mut Vec<u32>>, pt: PlaceTy, p: Proj) 
     match (p, tcx.kind(r.ty)) {
         (Proj::Deref, TyKind::Ref(_, x)) => Some(PlaceTy { r: r.at(*x, r.off + 1), variant: None }),
         (Proj::Deref, TyKind::RawPtr(_, x)) => Some(PlaceTy { r: r.at(*x, r.off), variant: None }),
+        // A Box's contents (M5 5b): owned, its argument's slots (Box has
+        // no lifetimes of its own).
+        (Proj::Deref, TyKind::Adt(a, ts)) if tcx.lang.boxed == Some(*a) && ts.len() == 1 => {
+            Some(PlaceTy { r: r.at(ts[0], r.off), variant: None })
+        }
         (Proj::Index(_) | Proj::ConstIndex { .. }, TyKind::Array(x, _) | TyKind::Slice(x)) => {
             Some(PlaceTy { r: r.at(*x, r.off), variant: None })
         }
@@ -439,7 +451,8 @@ pub fn place_ty(tcx: &Tcx, base: Rty, proj: &[Proj]) -> Option<PlaceTy> {
 pub fn deref_kinds(tcx: &Tcx, base: Rty, proj: &[Proj], mut f: impl FnMut(usize, &TyKind, &PlaceTy) -> bool) {
     let mut pt = PlaceTy { r: base, variant: None };
     for (i, &p) in proj.iter().enumerate() {
-        if p == Proj::Deref && !f(i, tcx.kind(pt.r.ty), &pt) {
+        // A Box's deref is ownership, not a pointer: not reported.
+        if p == Proj::Deref && !is_box(tcx, pt.r.ty) && !f(i, tcx.kind(pt.r.ty), &pt) {
             return;
         }
         match project(tcx, pt, p) {
@@ -724,7 +737,8 @@ pub fn conflicts(borrow: &Place, access: &Place, depth: Depth) -> bool {
         }
         for &p in &b[a.len()..] {
             // A shallow access, StorageDead or drop doesn't reach behind a
-            // reference (Box derefs, which it would, come with M5).
+            // deref here (no types: a Box's contents, which a drop does
+            // reach, are the loans checker's, through `Loan::owned`).
             if p == Proj::Deref && matches!(depth, Depth::Shallow | Depth::Drop) {
                 return false;
             }
@@ -807,7 +821,8 @@ pub fn is_mutable(tcx: &Tcx, body: &Body, base: Rty, place: &Place) -> bool {
     let mut blocked = false;
     let mut pt = PlaceTy { r: base, variant: None };
     for &p in &place.proj {
-        if p == Proj::Deref {
+        // A Box's contents are as mutable as the Box.
+        if p == Proj::Deref && !is_box(tcx, pt.r.ty) {
             any_deref = true;
             match tcx.kind(pt.r.ty) {
                 TyKind::Ref(Mutbl::Mut, _) => {}
@@ -891,7 +906,12 @@ fn may_dangle(tcx: &Tcx, a: crate::ty::AdtId) -> bool {
 pub fn drop_slots(tcx: &Tcx, t: TyId, out: &mut Vec<u32>) {
     let env = DEnv { slots: Slots::Pos(0), params: &[] };
     walk_drop(tcx, t, &env, &mut 0, Seen::Owned, 6, out);
-    out.sort_unstable();
+    // Through the shared u64 heapsort: core's u32 sort_unstable would be
+    // ~2.5 KiB of board text for this one caller.
+    let mut k: Vec<u64> = out.iter().map(|&x| x as u64).collect();
+    crate::util::sort_u64(&mut k);
+    out.clear();
+    out.extend(k.iter().map(|&x| x as u32));
     out.dedup();
 }
 

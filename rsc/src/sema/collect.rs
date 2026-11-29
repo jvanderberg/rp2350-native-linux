@@ -101,10 +101,17 @@ pub fn mutbl(m: Mutability) -> Mutbl {
 
 impl Sema {
     pub fn collect_crate(&mut self, ast: &Ast, pf: &crate::syntax::ParsedFile) {
-        self.init_prelude();
-        let root_scope = self.new_scope(None, ModId(0));
-        self.mods.push(ModInfo { scope: root_scope, parent: None, path: String::new(), file: pf.file });
-        self.init_std(ast);
+        let root_scope = if self.std_lib.is_some() {
+            // std imported: the prelude (0) and the empty root (1) came with it
+            self.mods[0].file = pf.file;
+            ScopeId(1)
+        } else {
+            self.init_prelude();
+            let root_scope = self.new_scope(None, ModId(0));
+            self.mods.push(ModInfo { scope: root_scope, parent: None, path: String::new(), file: pf.file });
+            self.init_std(ast);
+            root_scope
+        };
         let mut pend = Pending::default();
         let items: Vec<ItemId> = ast.list(pf.items).to_vec();
         let a0 = self.tcx.adts.len();
@@ -112,17 +119,12 @@ impl Sema {
         self.define_items(ast, &items, root_scope, "", pf.file, false, &mut pend);
         self.finish_items(ast, &mut pend);
         self.check_derives(a0);
-        // a static is evaluated (and its errors reported) used or not, as
-        // rustc does; its data is made on first use
-        for c in c0..self.consts.len() {
-            if self.consts[c].is_static {
-                self.const_value(ConstId(c as u32));
-            }
-        }
+        self.eval_new_consts(c0, true);
         // fn main
         let main = self.sy.intern(b"main");
         match self.lookup_in(root_scope, main, Ns::Value) {
-            Some(Def::Fn(f)) => self.tcx.lang.main = Some(f),
+            Some(Def::Fn(f)) if !self.opts.lib => self.tcx.lang.main = Some(f),
+            _ if self.opts.lib => {}
             _ => self.error(pf.file, Sp::default(), Some("E0601"), String::from("`main` function not found in crate")),
         }
     }
@@ -210,7 +212,10 @@ impl Sema {
         for (m, n) in [(&b"boxed"[..], &b"Box"[..]), (b"vec", b"Vec"), (b"string", b"String")] {
             if let Some(Def::Adt(a)) = item(self, m, n, Ns::Type) {
                 match m {
-                    b"boxed" => self.lang_box = Some(a),
+                    b"boxed" => {
+                        self.lang_box = Some(a);
+                        self.tcx.lang.boxed = Some(a);
+                    }
                     b"vec" => self.lang_vec = Some(a),
                     _ => self.lang_string = Some(a),
                 }
@@ -487,9 +492,27 @@ impl Sema {
         let m = self.module_of(parent);
         let sc = self.new_scope(Some(parent), m);
         let mut pend = Pending::default();
+        let c0 = self.consts.len();
         self.define_items(ast, items, sc, prefix, file, true, &mut pend);
         self.finish_items(ast, &mut pend);
+        self.eval_new_consts(c0, false);
         sc
+    }
+
+    /// Statics and consts from `c0` on, evaluated (and their errors
+    /// reported) used or not, as rustc does; a static's data is made on
+    /// first use. Associated consts (with a Self type) wait for a use, and
+    /// so does one rsc can't evaluate (its "not supported" waits for it),
+    /// but for a `root` static (always evaluated so, as before).
+    fn eval_new_consts(&mut self, c0: usize, root: bool) {
+        for c in c0..self.consts.len() {
+            let ci = &self.consts[c];
+            if ci.body.is_some() && (ci.is_static || ci.self_ty.is_none()) && matches!(ci.val, CState::Todo) {
+                self.const_defer = !(root && ci.is_static) as u8;
+                self.const_value(ConstId(c as u32));
+                self.const_defer = 0;
+            }
+        }
     }
 
     fn finish_items(&mut self, ast: &Ast, pend: &mut Pending) {
@@ -544,20 +567,24 @@ impl Sema {
         // `#[track_caller]` on a trait method's declaration is its impls'
         // too (their callers go through the declaration); on an impl's
         // method alone it is ignored
-        let in_trait_impl: alloc::collections::BTreeSet<FnId> = self.impls.iter().flat_map(|im| im.methods.iter().flatten().copied()).collect();
-        let tc_decls: alloc::collections::BTreeSet<FnId> = pend.fns.iter().filter(|pf| pf.decl && self.has_word_attr(ast, pf.it, b"track_caller")).map(|pf| pf.f).collect();
-        let mut tc_impl = alloc::collections::BTreeSet::new();
+        // (Vecs, not sets: few, and a BTreeSet's bulk build is ~0.7 KiB)
+        let mut in_trait_impl: Vec<FnId> = Vec::new();
+        let tc_decls: Vec<FnId> = pend.fns.iter().filter(|pf| pf.decl && self.word_attr(ast, ast[pf.it].attrs, b"track_caller")).map(|pf| pf.f).collect();
+        let mut tc_impl = Vec::new();
         for im in self.impls.iter() {
             for (k, m) in im.methods.iter().enumerate() {
-                if let (Some(m), Some(it)) = (m, self.traits[im.tr as usize].items.get(k)) {
-                    if tc_decls.contains(&it.decl) || self.track_caller.contains(&it.decl) {
-                        tc_impl.insert(*m);
+                if let Some(m) = m {
+                    in_trait_impl.push(*m);
+                    if let Some(it) = self.traits[im.tr as usize].items.get(k) {
+                        if tc_decls.contains(&it.decl) || self.track_caller.contains(&it.decl) {
+                            tc_impl.push(*m);
+                        }
                     }
                 }
             }
         }
         for pf in core::mem::take(&mut pend.fns).into_iter() {
-            let tc = tc_decls.contains(&pf.f) || tc_impl.contains(&pf.f) || !pf.decl && !in_trait_impl.contains(&pf.f) && self.has_word_attr(ast, pf.it, b"track_caller");
+            let tc = tc_decls.contains(&pf.f) || tc_impl.contains(&pf.f) || !pf.decl && !in_trait_impl.contains(&pf.f) && self.word_attr(ast, ast[pf.it].attrs, b"track_caller");
             self.fn_header(ast, &pf, pf.il.map(|i| &impl_lts[i as usize]));
             if tc {
                 // the hidden location parameter
@@ -1107,13 +1134,22 @@ impl Sema {
         // an enum's Default: its one `#[default]` variant, a unit one
         if let (Some(_), ItemKind::Enum(_, evs)) = (dflt, item.kind) {
             let evs = ast.list(evs);
-            let ds: Vec<usize> = (0..evs.len()).filter(|&i| self.word_attr(ast, evs[i].attrs, b"default")).collect();
-            dflt = ds.first().map(|&i| i as u32);
-            match ds[..] {
-                [] => self.error(file, item.sp, Some("E0665"), String::from("`#[derive(Default)]` on enum with no `#[default]`")),
-                [i] if !matches!(evs[i].data, VariantData::Unit) => self.error(file, evs[i].sp, None, String::from("the `#[default]` attribute may only be used on unit enum variants")),
-                [_] => {}
-                _ => self.error(file, item.sp, None, String::from("multiple declared defaults")),
+            let (mut n, mut first) = (0, 0);
+            for (i, v) in evs.iter().enumerate().rev() {
+                if self.word_attr(ast, v.attrs, b"default") {
+                    n += 1;
+                    first = i;
+                }
+            }
+            dflt = Some(first as u32);
+            let (sp, code, m) = match n {
+                0 => (item.sp, Some("E0665"), "`#[derive(Default)]` on enum with no `#[default]`"),
+                1 if !matches!(evs[first].data, VariantData::Unit) => (evs[first].sp, None, "the `#[default]` attribute may only be used on unit enum variants"),
+                1 => (item.sp, None, ""),
+                _ => (item.sp, None, "multiple declared defaults"),
+            };
+            if !m.is_empty() {
+                self.error(file, sp, code, String::from(m));
             }
         }
         let variants = vs.into_iter().map(|(n, d)| VariantDef { name: n, fields: Vec::new(), discr: d }).collect();
@@ -1140,10 +1176,6 @@ impl Sema {
     }
 
     /// Whether item `it` has the attribute `#[name]`.
-    fn has_word_attr(&self, ast: &Ast, it: ItemId, name: &[u8]) -> bool {
-        self.word_attr(ast, ast[it].attrs, name)
-    }
-
     fn word_attr(&self, ast: &Ast, attrs: ast::List<ast::Attr>, name: &[u8]) -> bool {
         ast.list(attrs).iter().any(|a| match a.kind {
             AttrKind::Normal { meta: Some(m), .. } => matches!(ast[m], Meta::Word(w) if self.path_is(ast, w, name)),

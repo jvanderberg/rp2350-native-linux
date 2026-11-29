@@ -1,7 +1,8 @@
 //! Move paths, initialization, and the move and initialization errors
 //! (plan 5.1), plus what drop elaboration (plan 5.4) needs.
 //!
-//! A move path is a local plus `Field`/`Downcast` projections. Paths exist
+//! A move path is a local plus `Field`/`Downcast` projections (and a
+//! Box's `Deref`, its owned contents: M5 5b). Paths exist
 //! for the places that are moved from, assigned or dropped (and their
 //! prefixes), as in rustc; a use of any place is checked against the
 //! closest path at or above it, and a deep use also against the paths
@@ -48,6 +49,9 @@ pub struct MovePaths {
     pub paths: Vec<MovePath>,
     /// Each local's root path, NO_PATH for an untracked local.
     pub root: Vec<u32>,
+    /// Some path is a Box's contents (a `Deref` step): only then does
+    /// `closest` look for one.
+    pub boxes: bool,
 }
 
 /// The move-path step for a projection, if it has one. A `ConstIndex`
@@ -58,7 +62,9 @@ pub struct MovePaths {
 #[inline(always)]
 fn path_elem(p: Proj) -> Option<Proj> {
     match p {
-        Proj::Field(_) | Proj::Downcast(_) => Some(p),
+        // A Deref has a path only under a Box (`add`): elsewhere no child
+        // matches it and the walk stops there, as before.
+        Proj::Field(_) | Proj::Downcast(_) | Proj::Deref => Some(p),
         Proj::ConstIndex { offset, min_length, from_end } => {
             let offset = if from_end { min_length.wrapping_sub(offset) } else { offset };
             Some(Proj::ConstIndex { offset, min_length: 0, from_end: false })
@@ -74,7 +80,7 @@ impl MovePaths {
     /// them out keeps the sets small (plan 4.3) and can only miss errors.
     pub fn build(cx: &Cx) -> MovePaths {
         let body = cx.body;
-        let mut mp = MovePaths { paths: Vec::new(), root: alloc::vec![NO_PATH; body.locals.len()] };
+        let mut mp = MovePaths { paths: Vec::new(), root: alloc::vec![NO_PATH; body.locals.len()], boxes: false };
         // Temporaries that are dropped, moved from in parts (a scrutinee or
         // a `let` initializer destructured by value), or moved more than
         // once: each of those can be used after a move.
@@ -164,14 +170,20 @@ impl MovePaths {
         }
         let mut pt = Some(places::PlaceTy { r: cx.local_rty[p.local.0 as usize], variant: None });
         for (i, &e) in p.proj.iter().enumerate() {
+            // A Box has a Drop impl, but its contents can be moved out.
+            let boxed = e == Proj::Deref && pt.is_some_and(|t| places::is_box(cx.tcx, t.r.ty));
             if let Some(t) = pt {
                 if let TyKind::Adt(a, _) = cx.tcx.kind(t.r.ty) {
-                    if cx.tcx.adt(*a).has_drop {
+                    if cx.tcx.adt(*a).has_drop && !boxed {
                         return;
                     }
                 }
                 pt = places::project(cx.tcx, t, e);
             }
+            if e == Proj::Deref && !boxed {
+                return;
+            }
+            self.boxes |= boxed;
             // A by-value subslice of an array moves its elements: give
             // them paths (a long one goes untracked: errors missed only).
             if let Proj::Subslice { from, to, from_end: false } = e {
@@ -200,7 +212,7 @@ impl MovePaths {
         id
     }
 
-    #[inline(always)]
+    #[inline]
     fn child(&self, mp: u32, e: Proj) -> Option<u32> {
         let mut c = self.paths[mp as usize].first_child;
         while c != NO_PATH {
@@ -228,7 +240,7 @@ impl MovePaths {
             return None;
         }
         for &e in proj {
-            let Some(e) = path_elem(e) else {
+            let Some(e) = path_elem(e).filter(|&e| e != Proj::Deref || self.boxes) else {
                 return Some((cur, false));
             };
             match self.child(cur, e) {
@@ -321,7 +333,7 @@ pub fn rv_operands<'a>(rv: &'a Rvalue, mut f: impl FnMut(&'a Operand)) {
 /// Whether `Move(p)` really moves: a move of a `Copy` value (or of a value
 /// whose type borrowck can't find) is treated as a copy, the permissive
 /// reading.
-#[inline(always)]
+#[inline]
 pub fn moves(cx: &Cx, p: &Place) -> bool {
     if p.proj.is_empty() {
         return cx.local_moves.contains(p.local.0 as usize);
@@ -340,7 +352,7 @@ pub struct InitAnalysis<'a, 'c> {
 }
 
 impl InitAnalysis<'_, '_> {
-    #[inline(always)]
+    #[inline]
     fn init<S: Sink>(&self, place: &Place, s: &mut S) {
         let Some(mp) = self.mp.exact(place) else {
             return;
@@ -354,7 +366,7 @@ impl InitAnalysis<'_, '_> {
             s.gen(3 * n + d);
         });
     }
-    #[inline(always)]
+    #[inline]
     fn moved<S: Sink>(&self, place: &Place, s: &mut S) {
         let n = self.n;
         self.mp.targets(place, |mp| {
@@ -380,7 +392,7 @@ impl InitAnalysis<'_, '_> {
             s.kill(3 * n + d);
         });
     }
-    #[inline(always)]
+    #[inline]
     fn operand<S: Sink>(&self, o: &Operand, s: &mut S) {
         // Untracked locals (most temporaries) first: no type walk.
         if let Operand::Move(p) = o {
@@ -719,6 +731,8 @@ impl Checker<'_, '_> {
         let mut drop_field = false;
         for &e in &p.proj {
             match e {
+                // Out of a Box: allowed (its contents are owned).
+                Proj::Deref if places::is_box(tcx, pt.r.ty) => {}
                 Proj::Deref => {
                     let target = places::project(tcx, pt, e).map(|t| tcx.kind(t.r.ty));
                     if matches!(target, Some(TyKind::Array(..) | TyKind::Slice(_))) {
@@ -903,7 +917,7 @@ pub fn check(cx: &Cx, rep: &mut Report, cfg: &Config) -> DropElab {
     let mut t = ();
     let mp = MovePaths::build(cx);
     let n = mp.len();
-    let mut out = DropElab { paths: MovePaths { paths: Vec::new(), root: Vec::new() }, drops: Vec::new(), flagged: BitSet::new(n), events: Vec::new() };
+    let mut out = DropElab { paths: MovePaths { paths: Vec::new(), root: Vec::new(), boxes: false }, drops: Vec::new(), flagged: BitSet::new(n), events: Vec::new() };
     rep.stats.move_paths = n as u32;
     let flow = dataflow::flow_bytes(cx.body.blocks.len(), 4 * n);
     if flow > cfg.max_flow_bytes {

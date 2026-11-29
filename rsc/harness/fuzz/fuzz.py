@@ -182,6 +182,14 @@ class Runner:
         self.rsrt = os.environ.get("RSRT", os.path.join(R, "runtime", "librsrt.a"))
         self.container = None
         self.n = 0
+        # std as the board has it (docs/rsc-m5-rmeta.md): std.rmeta for the
+        # candidates' compiles (RSC_LIB), libstd.a copied into each batch
+        # for in-container.sh's links; built with the candidates' flags
+        self.std = os.path.join(WORK, "fuzz-std-%d" % os.getpid())
+        os.makedirs(self.std, exist_ok=True)
+        subprocess.run([self.rsc] + self.rsc_flags + ["-Z", "build-std", "-o", self.std],
+                       stdout=subprocess.DEVNULL, check=True)
+        os.environ["RSC_LIB"] = self.std
 
     def start(self):
         if self.container is None:
@@ -239,8 +247,9 @@ class Runner:
         """sources: [(name, text)] -> {name: result}. run=False: compile only (no container)."""
         self.n += 1
         d = os.path.join(WORK, "fuzz-%d-%d-%d" % (os.getpid(), int(time.time() * 1000) % 10 ** 9, self.n))
-        for s in ("src", "oracle", "cand", "meta"):
+        for s in ("src", "oracle", "cand", "meta", "std"):
             os.makedirs(os.path.join(d, s))
+        shutil.copy(os.path.join(self.std, "libstd.a"), os.path.join(d, "std"))
         try:
             with cf.ThreadPoolExecutor(self.jobs) as ex:
                 futs = [ex.submit(self._build, d, n, s, run, cand) for n, s in sources]

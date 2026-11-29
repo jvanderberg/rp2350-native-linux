@@ -184,7 +184,7 @@ impl<'a> B<'a> {
         sc.borrowed.clear();
         let mut locals = core::mem::take(&mut sc.locals);
         locals.clear();
-        let body = Body { func: f, file, span, arg_count: 0, locals, blocks: Vec::new() };
+        let body = Body { func: f, file, span, arg_count: 0, locals, blocks: Vec::new(), box_frees: Vec::new() };
         let mut b = B {
             s,
             ast,
@@ -1080,22 +1080,6 @@ impl<'a> B<'a> {
                 let f = self.field_named(a, b"ptr");
                 (proj(&proj(&place, Proj::Field(f)), Proj::Deref), args[0])
             }
-            TyKind::Adt(a, args) if Some(a) == self.s.lang_vec || Some(a) == self.s.lang_string => {
-                // `*(v.ptr, v.len) as *mut [T]` (a String's through its Vec<u8>)
-                let (vplace, va, to) = if Some(a) == self.s.lang_vec {
-                    (place, a, self.ty(TyKind::Slice(args[0])))
-                } else {
-                    let f = self.field_named(a, b"vec");
-                    let vt = self.s.tcx.field_ty(a, &args, 0, f);
-                    let TyKind::Adt(va, _) = *self.s.tcx.kind(vt) else { return (place, ty) };
-                    (proj(&place, Proj::Field(f)), va, self.s.p.str_)
-                };
-                let (fp, fl) = (self.field_named(va, b"ptr"), self.field_named(va, b"len"));
-                let fat = self.ty(TyKind::RawPtr(Mutbl::Mut, to));
-                let ops = alloc::vec![Operand::Copy(proj(&vplace, Proj::Field(fp))), Operand::Copy(proj(&vplace, Proj::Field(fl)))];
-                let l = self.rv_temp(Rvalue::Aggregate(AggKind::FatPtr(fat), ops), fat, span);
-                (proj(&Place::local(l), Proj::Deref), to)
-            }
             _ => (proj(&place, Proj::Deref), ty),
         }
     }
@@ -1105,10 +1089,8 @@ impl<'a> B<'a> {
     /// the built-in or compiler-known derefs).
     fn overloaded_target(&mut self, ty: TyId, which: usize, pre: &[TyId]) -> Option<TyId> {
         match self.s.tcx.kind(ty) {
-            // Box's deref is built in (its Deref impl's body is `&**self`);
-            // Vec's and String's compiler-known until std-lite has the impls
+            // Box's deref is built in (its Deref impl's body is `&**self`)
             TyKind::Adt(a, _) if Some(*a) == self.s.lang_box && which == 0 => return None,
-            TyKind::Adt(a, _) if [self.s.lang_vec, self.s.lang_string].contains(&Some(*a)) && which == 0 && !self.has_ops_impl(ty, 0) => return None,
             TyKind::Adt(..) | TyKind::Param(_) => {}
             _ => return None,
         }
@@ -1127,11 +1109,6 @@ impl<'a> B<'a> {
         let bounds = self.s.fninfo[self.body.func.0 as usize].bounds.clone();
         let env = self.s.bound_closure(&bounds);
         self.s.select(ty, tr, pre, &env, 0).is_some()
-    }
-
-    fn has_ops_impl(&self, ty: TyId, which: usize) -> bool {
-        let Some(tr) = self.s.ops_traits[which] else { return false };
-        self.s.impls.iter().any(|im| im.tr == tr && crate::sema::traits::match_ty(&self.s.tcx, im.self_ty, ty, &mut alloc::vec![None; im.generics as usize]))
     }
 
     /// `*Trait::method(&place, extra..)` of std::ops trait `which`'s first
@@ -1164,8 +1141,6 @@ impl<'a> B<'a> {
         match self.s.tcx.kind(ty).clone() {
             TyKind::Ref(_, i) | TyKind::RawPtr(_, i) => i,
             TyKind::Adt(a, args) if Some(a) == self.s.lang_box => args[0],
-            TyKind::Adt(a, args) if Some(a) == self.s.lang_vec => self.ty(TyKind::Slice(args[0])),
-            TyKind::Adt(a, _) if Some(a) == self.s.lang_string => self.s.p.str_,
             _ => ty,
         }
     }
@@ -1561,7 +1536,9 @@ impl<'a> B<'a> {
             }
             ExprKind::Binary(AB::And, a, b) | ExprKind::Binary(AB::Or, a, b) => {
                 let is_and = matches!(ex.kind, ExprKind::Binary(AB::And, ..));
-                let ca = self.operand(a);
+                // both operands are terminating scopes (rustc): `a`'s
+                // temporaries are dropped before `b` runs
+                let ca = self.terminating_bool(a, span);
                 let rhs = self.new_block();
                 let short = self.new_block();
                 let join = self.new_block();
@@ -1977,7 +1954,7 @@ impl<'a> B<'a> {
         self.use_place(proj(&place, Proj::Deref), inner)
     }
 
-    pub(super) fn cast(&mut self, o: Operand, from: TyId, to: TyId, span: Sp) -> Rvalue {
+    fn cast(&mut self, o: Operand, from: TyId, to: TyId, span: Sp) -> Rvalue {
         let fk = self.s.tcx.kind(from).clone();
         let tk = self.s.tcx.kind(to).clone();
         let kind = match (&fk, &tk) {
@@ -2525,6 +2502,26 @@ impl<'a> B<'a> {
 
     /// An `if`/`while` condition: falls through when true, jumps to
     /// `else_bb` when false. `let` bindings stay in the current scope.
+    /// Bool `c` in a terminating scope (a condition, a lazy boolean's
+    /// operand): its temporaries that need a drop are dropped at its end
+    /// (the others just stay in the scope).
+    fn terminating_bool(&mut self, c: ExprId, span: Sp) -> Operand {
+        self.push_scope();
+        let start = *self.scope_marks.last().unwrap_or(&0) as usize;
+        let o = self.operand(c);
+        let drops = self.scope_locals[start..].iter().any(|&l| self.s.tcx.needs_drop(self.body.locals[l.0 as usize].ty) != Some(false));
+        if drops {
+            let b = self.s.p.bool_;
+            let l = self.new_local(b, LocalKind::Temp, true, None, span);
+            self.assign(Place::local(l), Rvalue::Use(o), span);
+            self.pop_scope(span);
+            Operand::Move(Place::local(l))
+        } else {
+            self.scope_marks.pop();
+            o
+        }
+    }
+
     pub fn cond(&mut self, c: ExprId, else_bb: Bb) {
         let span = self.sp(c);
         match self.ast[c].kind {
@@ -2546,22 +2543,7 @@ impl<'a> B<'a> {
             }
             ExprKind::Paren(x) if self.has_let(x) => self.cond(x, else_bb),
             _ => {
-                // a condition's temporaries that need a drop are dropped
-                // before the branch (the others just stay in the scope)
-                self.push_scope();
-                let start = *self.scope_marks.last().unwrap_or(&0) as usize;
-                let o = self.operand(c);
-                let drops = self.scope_locals[start..].iter().any(|&l| self.s.tcx.needs_drop(self.body.locals[l.0 as usize].ty) != Some(false));
-                let o = if drops {
-                    let b = self.s.p.bool_;
-                    let l = self.new_local(b, LocalKind::Temp, true, None, span);
-                    self.assign(Place::local(l), Rvalue::Use(o), span);
-                    self.pop_scope(span);
-                    Operand::Move(Place::local(l))
-                } else {
-                    self.scope_marks.pop();
-                    o
-                };
+                let o = self.terminating_bool(c, span);
                 let then = self.new_block();
                 self.term(TermKind::SwitchInt { discr: o, targets: alloc::vec![(0, else_bb)], otherwise: then }, span);
                 self.cur = then;

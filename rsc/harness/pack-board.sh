@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # pack-board.sh: the board's test tree, target/rsc-board.tar, to unpack in
 # /mnt/sd/extras/ on the SD card (it makes rsc/ there):
-#   rsc/rsc  rsc/lib/librsrt.a  rsc/tests/board-run.sh  rsc/tests/run-pass/*
+#   rsc/rsc  rsc/lib/{librsrt.a,libstd.a,std.rmeta}  rsc/tests/board-run.sh
+#   rsc/tests/run-pass/*
 # Then, on the board: /mnt/sd/extras/rsc/tests/board-run.sh
-# Builds the board binary first (build.sh --board).
+# Builds the board binary and rsc-host first (build.sh); rsc-host, of the
+# same tree (one BUILD_ID), makes std.rmeta and libstd.a.
 set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd)
 R=$(dirname "$H")
-"$R/build.sh" --board
+"$R/build.sh"
 S=$R/target/board-tree
 rm -rf "$S"
 mkdir -p "$S/rsc/tests/run-pass" "$S/rsc/lib"
@@ -19,6 +21,7 @@ if [ ! -f "$R/runtime/librsrt.a" ]; then
 	exit 1
 fi
 cp "$R/runtime/librsrt.a" "$S/rsc/lib/"
+"$R/target/release/rsc-host" -Z build-std -o "$S/rsc/lib"
 cp "$H/board-run.sh" "$S/rsc/tests/"
 cp "$R"/tests/run-pass/*.rs "$R"/tests/run-pass/*.stdout "$R"/tests/run-pass/*.outcome "$S/rsc/tests/run-pass/"
 tar -C "$S" -cf "$R/target/rsc-board.tar" rsc

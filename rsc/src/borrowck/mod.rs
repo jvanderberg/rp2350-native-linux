@@ -197,11 +197,11 @@ pub struct Cx<'a> {
 }
 
 impl<'a> Cx<'a> {
-    #[inline(always)]
+    #[inline]
     pub fn place_ty(&self, p: &Place) -> Option<PlaceTy> {
         places::place_ty(self.tcx, self.local_rty[p.local.0 as usize], &p.proj)
     }
-    #[inline(always)]
+    #[inline]
     pub fn span(&self, bb: usize, idx: usize) -> Sp {
         let b = &self.body.blocks[bb];
         if idx < b.stmts.len() {
@@ -238,9 +238,13 @@ pub fn check_body(tcx: &Tcx, body: &Body) -> Vec<Diag> {
 /// from the same init analysis: afterwards each `Drop` finds its place
 /// initialized. The driver's sink runs this on every body it checks.
 pub fn check_and_elaborate(tcx: &mut Tcx, body: &mut Body) -> Vec<Diag> {
-    let out = check(tcx, body, &Config::default());
+    let mut out = check(tcx, body, &Config::default());
     if !out.diags.iter().any(|d| d.level == Level::Error) {
-        elab::elaborate(tcx, body, &out.drops);
+        if let Some(sp) = elab::elaborate(tcx, body, &out.drops) {
+            let mut rep = Report::new(body.file);
+            rep.err_nocode(sp, "internal: no box_free for a moved-out Box");
+            out.diags.append(&mut rep.diags);
+        }
     }
     out.diags
 }
@@ -253,7 +257,9 @@ pub fn elaborate(tcx: &mut Tcx, body: &mut Body) {
         let cx = regions::renumber(tcx, body, true, &mut rep);
         moves::check(&cx, &mut rep, &Config::default())
     };
-    elab::elaborate(tcx, body, &drops);
+    // (Unchecked: a missing box_free can't be reported here; sema
+    // provides one for every Box it moves out of.)
+    let _ = elab::elaborate(tcx, body, &drops);
 }
 
 /// Check one body.

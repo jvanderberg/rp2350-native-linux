@@ -11,7 +11,7 @@ use super::*;
 use crate::syntax::Edition;
 
 fn opts() -> Options {
-    Options { edition: Edition::E2021, overflow_checks: true, probe: None, all_std: false }
+    Options { edition: Edition::E2021, overflow_checks: true, probe: None, all_std: false, lib: false }
 }
 
 /// A crate with its bodies (collected from the sink).
@@ -1108,6 +1108,26 @@ fn ufcs_trait_args_inferred() {
     assert_eq!(codes("fn main() { let _ = <u8 as PartialEq>::nope(&1, &2); }"), ["E0576"]);
 }
 
+/// A field of a UFCS Deref/Index call's result (H's report): its base is
+/// `&?Target` until the pending projection is selected, as a method
+/// receiver's is.
+#[test]
+fn ufcs_projection_field() {
+    let ok = "use std::ops::{Deref, Index};
+#[derive(Clone)]
+struct P { x: i32, y: i32 }
+struct W<T> { i: T }
+impl<T> Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.i } }
+struct Row { ps: Vec<P> }
+impl Index<usize> for Row { type Output = P; fn index(&self, k: usize) -> &P { &self.ps[k] } }
+fn main() {
+    let w = W { i: P { x: 1, y: 2 } };
+    let r = Row { ps: Vec::new() };
+    let _ = (Deref::deref(&w).x, <W<P> as Deref>::deref(&w).y, Index::index(&r, 1).x, Index::index(&r, 0).clone().y);
+}";
+    assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
+}
+
 #[test]
 fn box_moves_unsupported() {
     // moving out of `*b` (rustc's built-in Box allows it) is step 5b; not
@@ -1148,39 +1168,6 @@ fn b<T: Ord>(x: T, y: T) -> T { if x <= y { x.max(y) } else { max(x, y) } }
 fn c<T: Ord>(x: &T, y: &T) -> bool { x.cmp(y) == Ordering::Less && x.partial_cmp(y) == Some(Ordering::Less) }
 fn main() { let _ = (a(1, 2), b('a', 'b'), c(&(1, 2), &(1, 3)), a(\"x\", \"y\")); }";
     assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
-}
-
-/// AscribeCall: the lifetimes and type arguments written at a call, in
-/// the callee's numbering (an impl's lifetimes first, left free), the
-/// caller's lifetimes as Ascribe's; none when nothing is named.
-#[test]
-fn ascribe_call() {
-    let t = ir("struct P<'p>(&'p u8);
-impl<'p> P<'p> { fn m<'q, U>(&self, u: U) -> u8 { 0 } }
-fn f<'x, 'y: 'x, T>(t: T) -> u8 { 0 }
-fn g<'a>(r: &'a u8) -> u8 {
-    let p = P(r);
-    f::<'a, 'static, &'a u8>(r) + p.m::<&'a u8>(r) + f::<'_, '_, _>(r) + f(r) + P::m::<'a, u8>(&p, 1)
-}
-fn main() { let _ = g(&1); }");
-    let start = t.find("fn rs.g(").unwrap();
-    let body = &t[start..start + t[start..].find("\n}\n").unwrap()];
-    let asc: Vec<&str> = body.lines().map(|l| l.trim()).filter(|l| l.starts_with("AscribeCall")).collect();
-    assert_eq!(asc, ["AscribeCall(['1, '0], [['1]]);", "AscribeCall([_], [['1]]);", "AscribeCall([_, '1], [[]]);"], "{}", body);
-}
-
-/// `let PAT: T = ..` with PAT not a plain binding: AscribePlace on the
-/// place, nothing when T names no lifetime (and no per-binding Ascribe).
-#[test]
-fn ascribe_place() {
-    let t = ir("fn f<'a>(x: &'a u32, y: &'static u32) -> u32 { let _: &'a u32 = y; let (a, ref b): (&'a u32, u32) = (x, 1); let (c, _): (&u32, u8) = (x, 2); *a + *b + *c }
-fn main() { let _ = f(&1, &2); }");
-    let start = t.find("fn rs.f(").unwrap();
-    let body = &t[start..start + t[start..].find("\n}\n").unwrap()];
-    // `_` and the tuple: the place; `(&u32, u8)` names none
-    let asc: Vec<&str> = body.lines().map(|l| l.trim()).filter(|l| l.starts_with("Ascribe")).collect();
-    assert_eq!(asc.len(), 2, "{}", body);
-    assert!(asc.iter().all(|l| l.starts_with("AscribePlace(") && l.ends_with(", '1);")), "{}", body);
 }
 
 #[test]
@@ -1376,7 +1363,8 @@ fn main() { let p: P = Default::default(); let _: (u8, E) = f(); let _ = (p.x, p
     let p = body("-> P {");
     assert!(p.contains("const 0_i32") && p.contains("None") && p.contains("rs.K.Default.default()") && p.contains("rs.default."), "{t}");
     assert!(body("-> E {").contains("E::B {}"), "{t}");
-    let cases: [(&str, &[&str]); 6] = [
+    let cases: [(&str, &[&str]); 7] = [
+        ("fn g() -> [u8; 33] { Default::default() }", &["E0277"]),
         ("#[derive(Default)] enum E { A, B }", &["E0665"]),
         ("#[derive(Default)] enum E { #[default] A(u8), B }", &["-"]),
         ("#[derive(Default)] enum E { #[default] A, #[default] B }", &["-"]),
@@ -1386,6 +1374,54 @@ fn main() { let p: P = Default::default(); let _: (u8, E) = f(); let _ = (p.x, p
     ];
     for (src, want) in cases {
         assert_eq!(codes(&cat(&[src, "\nfn main() {}"])), want, "{src}");
+    }
+}
+
+/// From/Into at a partly known source (fuzzer bug 14): the one impl whose
+/// header unifies is selected (not the reflexive `impl<T> From<T> for T`,
+/// whose T can't be both), through the blanket Into's `U: From<T>`, before
+/// the literal defaults (`Some(3)` is `Option<u8>`).
+#[test]
+fn from_into_partly_known() {
+    let t = ir("struct S(Option<u8>);
+impl From<Option<u8>> for S { fn from(o: Option<u8>) -> S { S(o) } }
+struct R(Result<f64, &'static str>);
+impl From<Result<f64, &'static str>> for R { fn from(r: Result<f64, &'static str>) -> R { R(r) } }
+fn main() {
+    let a: S = None.into();
+    let b: R = Ok(1.5).into();
+    let c = S::from(None);
+    let d: S = Some(3).into();
+    let e: S = From::from(None);
+    let _ = (a.0, b.0, c.0, d.0, e.0);
+}");
+    assert!(t.contains("const 3_u8") && !t.contains("3_i32"), "{t}");
+    // still an error when no impl's source unifies
+    assert_eq!(codes("struct S(Option<u8>);
+impl From<Option<u8>> for S { fn from(o: Option<u8>) -> S { S(o) } }
+fn main() { let d: S = Some(\"x\").into(); let _ = d.0; }"), ["E0277"]);
+}
+
+/// Free and block-local consts are evaluated used or not, as rustc does
+/// (statics already were); an associated const waits for a use, and so
+/// does a form rsc can't evaluate (but in a static at the crate root).
+#[test]
+fn unused_consts_evaluated() {
+    let cases: [(&str, &[&str]); 10] = [
+        ("const C: i32 = \"no\";\nfn main() {}", &["E0308"]),
+        ("const C: i32 = 1 / 0;\nfn main() {}", &["E0080"]),
+        ("fn main() { const D: i32 = 1 / 0; }", &["E0080"]),
+        ("fn main() { if true { const D: u8 = 1 % 0; } }", &["E0080"]),
+        ("const C: i32 = 1;\nconst D: i32 = C + 1;\nfn main() {}", &[]),
+        ("struct S;\nimpl S { const K: u8 = 1; }\nfn main() {}", &[]),
+        // a form rsc can't evaluate is reported on a use only
+        ("const C: i32 = { let y = 1; y };\nfn main() {}", &[]),
+        ("fn main() { static A: &char = &'A'; }", &[]),
+        ("static A: &char = &'A';\nfn main() {}", &["-"]),
+        ("const N: usize = { let y = 1; y };\nfn main() { let _ = [0u8; N]; }", &["-"]),
+    ];
+    for (src, want) in cases {
+        assert_eq!(codes(src), want, "{src}");
     }
 }
 
@@ -1435,12 +1471,67 @@ assert_eq!(a, W { v: 1 }); assert_eq!(a, 1u8); assert_ne!(a, 2); let _ = a.v; }"
     assert_eq!(codes("fn main() { assert_eq!(1u8, 2u16); }"), ["E0308"]);
 }
 
+/// AscribeCall: the lifetimes and type arguments written at a call, in
+/// the callee's numbering (an impl's lifetimes first, left free), the
+/// caller's lifetimes as Ascribe's; none when nothing is named.
+#[test]
+fn ascribe_call() {
+    let t = ir("struct P<'p>(&'p u8);
+impl<'p> P<'p> { fn m<'q, U>(&self, u: U) -> u8 { 0 } }
+fn f<'x, 'y: 'x, T>(t: T) -> u8 { 0 }
+fn g<'a>(r: &'a u8) -> u8 {
+    let p = P(r);
+    f::<'a, 'static, &'a u8>(r) + p.m::<&'a u8>(r) + f::<'_, '_, _>(r) + f(r) + P::m::<'a, u8>(&p, 1)
+}
+fn main() { let _ = g(&1); }");
+    let start = t.find("fn rs.g(").unwrap();
+    let body = &t[start..start + t[start..].find("\n}\n").unwrap()];
+    let asc: Vec<&str> = body.lines().map(|l| l.trim()).filter(|l| l.starts_with("AscribeCall")).collect();
+    assert_eq!(asc, ["AscribeCall(['1, '0], [['1]]);", "AscribeCall([_], [['1]]);", "AscribeCall([_, '1], [[]]);"], "{}", body);
+}
+
+/// `let PAT: T = ..` with PAT not a plain binding: AscribePlace on the
+/// place, nothing when T names no lifetime (and no per-binding Ascribe).
+#[test]
+fn ascribe_place() {
+    let t = ir("fn f<'a>(x: &'a u32, y: &'static u32) -> u32 { let _: &'a u32 = y; let (a, ref b): (&'a u32, u32) = (x, 1); let (c, _): (&u32, u8) = (x, 2); *a + *b + *c }
+fn main() { let _ = f(&1, &2); }");
+    let start = t.find("fn rs.f(").unwrap();
+    let body = &t[start..start + t[start..].find("\n}\n").unwrap()];
+    // `_` and the tuple: the place; `(&u32, u8)` names none
+    let asc: Vec<&str> = body.lines().map(|l| l.trim()).filter(|l| l.starts_with("Ascribe")).collect();
+    assert_eq!(asc.len(), 2, "{}", body);
+    assert!(asc.iter().all(|l| l.starts_with("AscribePlace(") && l.ends_with(", '1);")), "{}", body);
+}
+
+
 /// Match lowering's false edges (rustc's lower_match_tree): from each
 /// leaf's pre-binding block, and from its guard's failure, to the next
 /// leaf's start (or-alternatives are leaves); an `if let`'s last leaf to
 /// its else; a `match`'s last none. The arms after one without a guard
 /// are lowered too (reached by false edges only), and a failure there is
 /// no E0004.
+/// Under a by-reference default binding mode (a non-reference pattern
+/// against a reference), `mut x` binds by value in 2021 (a copy, or a
+/// move out of the place: E0507); 2024 rejects it and an explicit `ref`.
+#[test]
+fn binding_mode_mut_reset() {
+    let src = "fn f(p: &(u8, u8), q: &Option<u8>) -> u8 { let (a, mut b) = p; b += 1; let mut n = 0; if let Some(mut c) = q { c += 1; n = c; } *a + b + n }
+fn main() { let _ = f(&(1, 2), &Some(3)); }";
+    assert_eq!(codes(src), Vec::<String>::new());
+    // (a non-Copy `mut b` is borrowck's E0507: rustc_pattern_move_ref_patterns_*)
+    let e24 = |src: &str| {
+        let mut diags = Vec::new();
+        let mut sink = Collect::default();
+        let o = Options { edition: Edition::E2024, ..opts() };
+        analyze("t.rs", src.as_bytes().to_vec(), o, &mut diags, &mut sink);
+        diags.iter().map(|d| String::from(d.code.unwrap_or("-"))).collect::<Vec<String>>()
+    };
+    assert_eq!(e24(src), ["-", "-"]);
+    assert_eq!(e24("fn main() { let p = (1u8, 2u8); let (ref a, b) = &p; let _ = *a + *b; }"), ["-"]);
+    assert_eq!(e24("fn main() { let p = (1u8, 2u8); let (a, ref b) = p; let (c, d) = &p; let _ = a + *b + *c + *d; }"), Vec::<String>::new());
+}
+
 #[test]
 fn match_false_edges() {
     let t = ir("fn f(x: Option<i32>) -> i32 { match x { None => 0, Some(1) => 1, Some(n) => n } }
@@ -1466,4 +1557,129 @@ fn main() { let _ = f(None) + g(true); let _ = h(0) + i(1); }");
     // if-let: its leaf to the else
     assert_eq!(edges(&body("i")), 1, "{}", body("i"));
     assert_eq!(codes("fn f(b: bool) -> i32 { match b { _ => 0, true => 1 } } fn main() { let _ = f(true); }"), Vec::<String>::new());
+}
+
+/// std-lite as a library (lib, all_std) into a `.rmeta` with sema's
+/// section and each generic body as analysis leaves it.
+fn std_rmeta() -> Vec<u8> {
+    struct Lib(crate::meta::RmetaWriter);
+    impl BodySink for Lib {
+        fn body(&mut self, _: &mut Tcx, _: &Interner, _: Body) {}
+        fn generic_body(&mut self, _: &mut Tcx, _: &Interner, b: &mut Body) {
+            self.0.body(b);
+        }
+    }
+    let mut sink = Lib(crate::meta::RmetaWriter::new(crate::meta::rmeta::STD));
+    let mut diags = Vec::new();
+    let o = Options { all_std: true, lib: true, ..opts() };
+    let c = analyze("std.rs", Vec::new(), o, &mut diags, &mut sink).unwrap_or_else(|| panic!("std:\n{}", show(&diags)));
+    assert!(!c.std_sema.is_empty());
+    sink.0.finish(&c.tcx, &c.sy, &c.std_sema)
+}
+
+/// `rs.`'s symbols unnumbered (`rs.dbg.N` by type, `.inst.N`): ids and
+/// the symbols taken differ between std embedded and imported.
+fn unnumber(s: &str) -> String {
+    let (b, mut out, mut i) = (s.as_bytes(), String::new(), 0);
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'.';
+    while i < b.len() {
+        if word(b[i]) && (i == 0 || !word(b[i - 1])) {
+            let j = (i..b.len()).find(|&j| !word(b[j])).unwrap_or(b.len());
+            let w = &s[i..j];
+            if w.starts_with("rs.") {
+                let parts: Vec<&str> = w.split('.').filter(|p| p.is_empty() || !p.bytes().all(|c| c.is_ascii_digit())).collect();
+                out.push_str(&parts.join("."));
+            } else {
+                out.push_str(w);
+            }
+            i = j;
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The user's bodies and std's instances, printed (unnumbered), with
+/// their fns' symbols.
+fn printed(c: &Crate, bodies: &[Body]) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = bodies.iter().filter(|b| c.tcx.func(b.func).file == crate::diag::FileId(0) || c.tcx.func(b.func).instance_of.is_some()).map(|b| (unnumber(&c.tcx.func(b.func).symbol), unnumber(&crate::ir::print::print_body(&c.tcx, &c.sy, b)))).collect();
+    v.sort();
+    v
+}
+
+/// run-pass and borrowck with std imported from its `.rmeta` analyze as
+/// with std embedded: the same diagnostics, the same IR (but for the bodies std.o
+/// has: glue and shims of std's types, Foreign in the import).
+#[test]
+fn std_import_matches_embedded() {
+    let rm = std_rmeta();
+    let mut failed = Vec::new();
+    let mut progs = Vec::new();
+    for d in ["tests/run-pass", "tests/borrowck"] {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(d);
+        let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "rs")).collect();
+        names.sort();
+        progs.extend(names.into_iter().map(|p| (p.display().to_string(), std::fs::read_to_string(&p).unwrap())));
+    }
+    for (name, src) in progs.iter() {
+        let r = std::panic::catch_unwind(|| {
+            let (mut d0, mut s0) = (Vec::new(), Collect::default());
+            let c0 = analyze("t.rs", src.as_bytes().to_vec(), opts(), &mut d0, &mut s0);
+            let (mut d1, mut s1) = (Vec::new(), Collect::default());
+            let lib = crate::meta::StdLib::open(rm.clone()).unwrap();
+            let c1 = analyze_with_std("t.rs", src.as_bytes().to_vec(), opts(), Some(lib), &mut d1, &mut s1);
+            if show(&d0) != show(&d1) {
+                return std::format!("diagnostics:\n{}---\n{}", show(&d0), show(&d1));
+            }
+            match (c0, c1) {
+                (Some(a), Some(b)) => {
+                    let (x, mut y) = (printed(&a, &s0.0), printed(&b, &s1.0));
+                    let foreign: Vec<String> = b.tcx.fns.iter().filter(|g| g.kind == crate::ty::FnKind::Foreign).map(|g| unnumber(&g.symbol)).collect();
+                    let mut out = String::new();
+                    for e in x {
+                        match y.iter().position(|f| *f == e) {
+                            Some(k) => {
+                                y.remove(k);
+                            }
+                            None if foreign.contains(&e.0) => {}
+                            None => out.push_str(&std::format!("embedded only:\n{}\n", e.1)),
+                        }
+                    }
+                    for e in y {
+                        out.push_str(&std::format!("imported only:\n{}\n", e.1));
+                    }
+                    out
+                }
+                (None, None) => String::new(),
+                _ => String::from("one analyzed, the other not"),
+            }
+        });
+        match r {
+            Ok(s) if s.is_empty() => {}
+            Ok(s) => failed.push(std::format!("{}: {}", name, s)),
+            Err(_) => failed.push(std::format!("{}: panicked", name)),
+        }
+    }
+    assert!(failed.is_empty(), "{} of {} differ:\n{}", failed.len(), progs.len(), failed.join("\n"));
+}
+
+/// A cut sema section is an error, not a panic (nor a hang).
+#[test]
+fn std_import_cut_is_an_error() {
+    let rm = std_rmeta();
+    let mut lib = crate::meta::StdLib::open(rm).unwrap();
+    let (mut tcx, mut sy) = (Tcx::new(), Interner::new());
+    lib.import(&mut tcx, &mut sy).unwrap();
+    let sec = lib.sema().unwrap();
+    for k in 0..16 {
+        let cut = sec.len() * k / 16;
+        let mut s = Sema::new(opts(), Interner::new());
+        lib.import(&mut s.tcx, &mut s.sy).unwrap();
+        assert!(s.import_std(&sec[..cut], &lib.remap).is_err(), "{cut} of {} bytes", sec.len());
+    }
+    let mut s = Sema::new(opts(), Interner::new());
+    lib.import(&mut s.tcx, &mut s.sy).unwrap();
+    assert_eq!(s.import_std(&sec, &lib.remap), Ok(()));
 }

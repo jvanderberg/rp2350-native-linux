@@ -35,10 +35,9 @@ mutability, and moves out of the Box:
   `rustc_borrowck_borrowck_unary_move`,
   `rustc_borrowck_suggest_local_var_for_vector` and
   `rustc_borrowck_suggest_storing_local_var_for_vector`.
-- E0515 and E0713, a reference out of the owner that outlives it:
-  `rustc_regions_regions_infer_borrow_scope_too_big` and
-  `rustc_borrowck_borrowck_fn_in_const_c` (E0713: `&local.inner` as a
-  `&str` is a String deref, so the loan of `local.inner` is lost).
+- E0515, a reference out of the owner that outlives it:
+  `rustc_regions_regions_infer_borrow_scope_too_big` (`&*p` on a Box is
+  `&(*_1.0)`; with 5b's `(*_b)` lowering the loan dies with the Box).
 - Moves out of a Box's contents are "not supported in rsc" (E, 38c7918)
   until M5 step 5b, so these are skipped: `rustc_borrowck_borrowck_box_sensitivity`,
   `rustc_borrowck_borrowck_move_from_subpath_of_borrowed_path`,
@@ -79,6 +78,14 @@ AscribePlace (covariant) doesn't catch it: rustc also relates each
 binding's type to its projection of the annotation, invariantly (`ref
 y`'s under its reference). Per-binding user-type projections, dropped
 for text (~800 B; H's tuple-pattern walk, 09b7933).
+
+### A const's block initializer (E)
+
+`rustc_borrowck_borrowck_fn_in_const_c` (E0713, `return &local.inner;`
+with `DropString: Drop`): the fn is declared inside `const LOCAL_REF: fn()
+-> &'static str = { fn broken() .. broken };`. The const's block
+initializer isn't supported and the const is unused, so `broken` is never
+built or checked. (Its String deref, the earlier reason, is fixed.)
 
 ### Code after a `return` (E)
 

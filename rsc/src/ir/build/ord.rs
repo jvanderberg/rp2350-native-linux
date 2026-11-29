@@ -20,14 +20,13 @@ const GREATER: u32 = 2;
 
 /// `rs.pcmp.N` (`partial`) or `rs.cmp.N` of `ty`.
 pub fn cmp_fn(s: &mut Sema, ty: TyId, partial: bool) -> FnId {
-    if let Some(&(_, _, f)) = s.cmp_fns.iter().find(|x| x.0 == ty && x.1 == partial) {
+    if let Some(f) = super::fmt::cached(s, FnSrc::Cmp(ty, partial)) {
         return f;
     }
     let r = s.tcx.intern(TyKind::Ref(Mutbl::Not, ty));
     let ret = ord_ty(s, partial);
     let name = cat(&[if partial { "rs.pcmp." } else { "rs.cmp." }, &crate::sema::num(ty.0 as u64)]);
     let f = new_synth(s, &name, alloc::vec![r, r], ret, FnSrc::Cmp(ty, partial));
-    s.cmp_fns.push((ty, partial, f));
     f
 }
 

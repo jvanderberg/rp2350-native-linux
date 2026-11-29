@@ -178,6 +178,13 @@ impl<'a> Printer<'a> {
             }
             self.s("\n");
         }
+        for (t, c) in &b.box_frees {
+            self.s("    box_free ");
+            self.ty(*t);
+            self.s(" = ");
+            self.callee(b, c);
+            self.s(";\n");
+        }
         for (i, blk) in b.blocks.iter().enumerate() {
             self.s("\n    bb");
             self.s(&num(i as u64));
@@ -737,6 +744,31 @@ impl<'a> Printer<'a> {
         self.s(&num(x.0 as u64));
     }
 
+    fn callee(&mut self, b: &Body, func: &Callee) {
+        match func {
+            Callee::Fn(f) => {
+                let sym = self.tcx.func(*f).symbol.clone();
+                self.s(&sym);
+            }
+            Callee::Ptr(o) => {
+                self.s("(");
+                self.operand(b, o);
+                self.s(")");
+            }
+            Callee::Generic(f, targs) => {
+                let sym = self.tcx.func(*f).symbol.clone();
+                self.s(&sym);
+                self.targs(targs);
+            }
+            Callee::Trait(f, targs) => {
+                self.s("trait ");
+                let sym = self.tcx.func(*f).symbol.clone();
+                self.s(&sym);
+                self.targs(targs);
+            }
+        }
+    }
+
     fn term(&mut self, b: &Body, k: &TermKind) {
         match k {
             TermKind::Goto(t) => {
@@ -769,28 +801,7 @@ impl<'a> Printer<'a> {
             TermKind::Call { func, args, dest, target } => {
                 self.place(b, dest);
                 self.s(" = ");
-                match func {
-                    Callee::Fn(f) => {
-                        let sym = self.tcx.func(*f).symbol.clone();
-                        self.s(&sym);
-                    }
-                    Callee::Ptr(o) => {
-                        self.s("(");
-                        self.operand(b, o);
-                        self.s(")");
-                    }
-                    Callee::Generic(f, targs) => {
-                        let sym = self.tcx.func(*f).symbol.clone();
-                        self.s(&sym);
-                        self.targs(targs);
-                    }
-                    Callee::Trait(f, targs) => {
-                        self.s("trait ");
-                        let sym = self.tcx.func(*f).symbol.clone();
-                        self.s(&sym);
-                        self.targs(targs);
-                    }
-                }
+                self.callee(b, func);
                 self.s("(");
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {

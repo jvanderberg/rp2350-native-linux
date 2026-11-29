@@ -46,6 +46,12 @@ rm -rf "$OUT"/run-*
 run=run-$(date +%s)-$$
 W=$OUT/$run
 mkdir -p "$W/rsc" "$W/rustc" "$W/tcc"
+# std as the board has it (docs/rsc-m5-rmeta.md): DIR/std.rmeta for
+# the compiles (RSC_LIB), DIR/libstd.a for the links; built with the
+# run's flags, so -Z regalloc=off lowers std's code with v0 too
+mkdir -p "$W/std"
+"$RSC_HOST" $RSC_FLAGS -Z build-std -o "$W/std" > /dev/null || echo "bench.sh: rsc-host -Z build-std failed" >&2
+export RSC_LIB=$W/std
 RUSTC_FLAGS="--edition 2021 --target $T -C opt-level=z -C overflow-checks=on -C panic=abort -C codegen-units=1
 	-C target-feature=+thumb-mode,+hwdiv -C debuginfo=0 -A warnings
 	-C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes -C target-feature=+crt-static"

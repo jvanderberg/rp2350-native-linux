@@ -33,6 +33,14 @@ impl<T> Box<T> {
     }
 }
 
+/// Frees a Box's allocation without dropping its contents: drop
+/// elaboration calls it where a Box is dropped after its contents (or
+/// part of them) were moved out (`Body.box_frees`, M5 step 5b), with the
+/// Box's `ptr`.
+pub unsafe fn box_free<T>(ptr: *mut T) {
+    rs_dealloc(ptr as *mut u8, size_of::<T>(), align_of::<T>());
+}
+
 impl<T> Drop for Box<T> {
     fn drop(&mut self) {
         unsafe {

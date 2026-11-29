@@ -123,6 +123,12 @@ impl Sema {
             RtFn::MainErr => ("rs_main_err", alloc::vec![c, ff], p.never),
             RtFn::Exit => ("rs_exit", alloc::vec![p.i32_], p.never),
         };
+        // std's own (imported from std.rmeta), under the same symbol
+        if let Some(i) = self.std_lib.as_ref().and_then(|_| self.tcx.fns.iter().position(|g| g.kind == FnKind::Extern && g.symbol == name)) {
+            let id = FnId(i as u32);
+            self.rt.fns.push((f, id));
+            return id;
+        }
         let sym = self.sy.intern(name.as_bytes());
         let symbol = self.unique_symbol(name);
         let regions = fresh_regions(&self.tcx, &params, ret);

@@ -57,12 +57,15 @@ The M1 demo is `rsc hello.rs -o hello` running on the board.
 
 | What | Where |
 |---|---|
-| Runtime archive | `RSC_LIB/librsrt.a` if `RSC_LIB` is set. Otherwise, for `PREFIX/bin/rsc`, `PREFIX/lib/rsc/librsrt.a` (`/usr/bin/rsc` → `/usr/lib/rsc/`); for `rsc` anywhere else, `lib/librsrt.a` beside it (`/mnt/sd/extras/rsc/lib/`). Without its own path, `/mnt/sd/extras/rsc/lib/`. |
-| Linker | `/usr/bin/cc` (tcc), or `RSC_CC`: `cc -o OUT OBJ LIB/librsrt.a [-g]` |
+| Runtime and std | `std.rmeta`, `libstd.a` and `librsrt.a`, all from one directory: `RSC_LIB/` if `RSC_LIB` is set. Otherwise, for `PREFIX/bin/rsc`, `PREFIX/lib/rsc/librsrt.a` (`/usr/bin/rsc` → `/usr/lib/rsc/`); for `rsc` anywhere else, `lib/librsrt.a` beside it (`/mnt/sd/extras/rsc/lib/`). Without its own path, `/mnt/sd/extras/rsc/lib/`. |
+| std | `LIB/std.rmeta`, read at every compile (an error if it is missing or from another rsc build: `rsc-host -Z build-std -o LIB` makes it and `libstd.a`; `-Z std=source` uses the std embedded in rsc, for one step: docs/rsc-m5-rmeta.md) |
+| Linker | `/usr/bin/cc` (tcc), or `RSC_CC`: `cc -o OUT OBJ LIB/libstd.a LIB/librsrt.a [-g]` |
 | Scratch (the object before linking) | `RSC_TMP`; then `/mnt/sd/.rsc-tmp` (created) when `/mnt/sd` is mounted; then the output's directory. Never `/tmp` (a 512 KiB RAM tmpfs). |
 | Big links | `TCC_LINK_SCRATCH` is set to the scratch directory when the object is over 256 KiB |
 
-`harness/pack-board.sh` packs `rsc/` for `/mnt/sd/extras/` with `lib/librsrt.a`.
+`harness/pack-board.sh` packs `rsc/` for `/mnt/sd/extras/` with `lib/librsrt.a`, and
+`lib/std.rmeta` and `lib/libstd.a` from the same tree's rsc-host. The harness
+(`run.sh`, `bench.sh`, the fuzzer) builds std into each run's `std/`.
 
 ## Interface decisions from phase 1
 

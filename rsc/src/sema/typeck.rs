@@ -1457,17 +1457,52 @@ impl<'a> Ck<'a> {
         if !self.inf.has_vars(&self.s.tcx, b) {
             return false;
         }
-        let hits: Vec<usize> = (0..self.s.impls.len())
+        let [i] = self.impls_for(tr, a, &[b])[..] else { return false };
+        self.impl_at(i, a, &[b]).2
+    }
+
+    /// The impls of `tr` that may apply to `t`, by Self and by the trait
+    /// arguments `args` (a prefix; none: any).
+    fn impls_for(&self, tr: u32, t: TyId, args: &[TyId]) -> Vec<usize> {
+        (0..self.s.impls.len())
             .filter(|&i| {
                 let im = &self.s.impls[i];
-                im.tr == tr && im.trait_args.len() == 1 && self.may_match(im.self_ty, a) && self.may_match(im.trait_args[0], b)
+                im.tr == tr && self.may_match(im.self_ty, t) && im.trait_args.iter().zip(args.iter()).all(|(&p, &a)| self.may_match(p, a))
             })
-            .collect();
-        let [i] = hits[..] else { return false };
+            .collect()
+    }
+
+    /// Of several `hits`, the impls whose whole header unifies with `t` and
+    /// `args`, each tried on a copy of the variables (`impls_for` matches
+    /// each position alone: `impl<T> From<T> for T` may match `S:
+    /// From<Option<_>>`, but doesn't unify).
+    fn unifying(&mut self, hits: Vec<usize>, t: TyId, args: &[TyId]) -> Vec<usize> {
+        if hits.len() < 2 {
+            return hits;
+        }
+        let saved = self.inf.clone();
+        let mut out = Vec::new();
+        for i in hits {
+            if self.impl_at(i, t, args).2 {
+                out.push(i);
+            }
+            self.inf = saved.clone();
+        }
+        out
+    }
+
+    /// Impl `i` at fresh variables: its self type unified with `t`, its
+    /// trait arguments with `args` (as many as there are). The variables,
+    /// the trait arguments, and whether all unified.
+    fn impl_at(&mut self, i: usize, t: TyId, args: &[TyId]) -> (Vec<TyId>, Vec<TyId>, bool) {
         let iv: Vec<TyId> = (0..self.s.impls[i].generics).map(|_| self.inf.new_var(VarKind::Gen)).collect();
         let st = self.s.tcx.subst(self.s.impls[i].self_ty, &iv);
-        let rhs = self.s.tcx.subst(self.s.impls[i].trait_args[0], &iv);
-        self.unify(st, a) && self.unify(rhs, b)
+        let mut ok = self.unify(st, t);
+        let ta: Vec<TyId> = self.s.impls[i].trait_args.clone().iter().map(|&x| self.s.tcx.subst(x, &iv)).collect();
+        for (&a, &x) in args.iter().zip(ta.iter()) {
+            ok &= self.unify(a, x);
+        }
+        (iv, ta, ok)
     }
 
     /// `a tr b` without an impl, rustc's errors when `a` has some (user
@@ -1475,7 +1510,7 @@ impl<'a> Ck<'a> {
     /// one user impl, E0308 against its Rhs. False when neither applies.
     fn cmp_mismatch(&mut self, tr: Option<u32>, sp: Sp, b: ExprId, ta: TyId, tb: TyId, derived: bool) -> bool {
         let Some(tr) = tr else { return false };
-        let us: Vec<usize> = (0..self.s.impls.len()).filter(|&i| self.s.impls[i].tr == tr && self.may_match(self.s.impls[i].self_ty, ta)).collect();
+        let us = self.impls_for(tr, ta, &[]);
         let n = us.len() + (derived && self.derived_head(tr, ta)) as usize;
         if n > 1 {
             let m = cat(&["can't compare `", &self.tys(ta), "` with `", &self.tys(tb), "`"]);
@@ -1497,7 +1532,7 @@ impl<'a> Ck<'a> {
         if self.inf.has_vars(&self.s.tcx, st) || self.cmp_ok(tr, Sp::default(), st) {
             return true;
         }
-        (0..self.s.impls.len()).any(|i| self.s.impls[i].tr == trr && self.may_match(self.s.impls[i].self_ty, st))
+        !self.impls_for(trr, st, &[]).is_empty()
     }
 
     /// Whether `==` (or `<`) is defined on `t` in the subset.
@@ -1782,19 +1817,13 @@ impl<'a> Ck<'a> {
         out
     }
 
-    /// `*t`'s type, for a reference or (compiler-known Deref) Box<T>,
-    /// Vec<T> or String; None if `t` doesn't deref so.
+    /// `*t`'s type, for a reference, Box<T> (built in), or a Deref impl
+    /// (std-lite's Vec and String among them); None if `t` doesn't deref.
     fn deref_once(&mut self, t: TyId) -> Option<TyId> {
         match self.kind_of(t)? {
             TyKind::Ref(_, x) => Some(x),
             TyKind::Adt(a, args) if Some(a) == self.s.lang_box => args.first().copied(),
-            TyKind::Adt(a, args) if Some(a) == self.s.lang_vec => {
-                let el = *args.first()?;
-                Some(self.mk(TyKind::Slice(el)))
-            }
-            TyKind::Adt(a, _) if Some(a) == self.s.lang_string => Some(self.s.p.str_),
             TyKind::RawPtr(..) => None,
-            // (Box's is built in: see above)
             _ => self.overloaded(t, 0, &[]),
         }
     }
@@ -1823,19 +1852,12 @@ impl<'a> Ck<'a> {
             }
             return Some(b.args);
         }
-        let mut hits: Vec<usize> = (0..self.s.impls.len()).filter(|&i| self.s.impls[i].tr == tr && self.may_match(self.s.impls[i].self_ty, st)).collect();
+        let mut hits = self.impls_for(tr, st, &[]);
         if hits.len() > 1 {
-            hits.retain(|&i| self.s.impls[i].trait_args.iter().zip(pre.iter()).all(|(&p, &a)| self.may_match(p, a)));
+            hits = self.impls_for(tr, st, pre);
         }
         let [i] = hits[..] else { return None };
-        let n = self.s.impls[i].generics;
-        let iv: Vec<TyId> = (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect();
-        let ist = self.s.tcx.subst(self.s.impls[i].self_ty, &iv);
-        self.unify(ist, st);
-        let ta: Vec<TyId> = self.s.impls[i].trait_args.iter().map(|&x| self.s.tcx.subst(x, &iv)).collect();
-        for (&x, &y) in pre.iter().zip(ta.iter()) {
-            self.unify(x, y);
-        }
+        let (iv, ta, _) = self.impl_at(i, st, pre);
         let sp = Sp::default();
         for b in self.s.impls[i].bounds.clone() {
             let bt = self.s.tcx.subst(b.ty, &iv);
@@ -1849,6 +1871,12 @@ impl<'a> Ck<'a> {
         let mc = self.ast[mc];
         let args: Vec<ExprId> = self.ast.list(mc.args).to_vec();
         let rt = self.expr(mc.recv, None);
+        // a receiver still inferred (`Deref::deref(x).m()`: `&?Target`):
+        // the pending obligations first (a projection fixes it); a field's
+        // base too
+        if self.inf.has_vars(&self.s.tcx, rt) && !self.obligs.is_empty() {
+            self.select_pending();
+        }
         let steps = self.autoderef(rt);
         let p = self.s.p;
         for (i, &st) in steps.iter().enumerate() {
@@ -2022,6 +2050,10 @@ impl<'a> Ck<'a> {
 
     fn field(&mut self, e: ExprId, base: ExprId, m: Member) -> TyId {
         let bt = self.expr(base, None);
+        // as a method's receiver (`Deref::deref(&w).x`)
+        if self.inf.has_vars(&self.s.tcx, bt) && !self.obligs.is_empty() {
+            self.select_pending();
+        }
         let steps = self.autoderef(bt);
         for (i, &st) in steps.iter().enumerate() {
             let found = match (self.kind_of(st), m) {
@@ -2516,19 +2548,22 @@ impl<'a> Ck<'a> {
                         return;
                     }
                 }
+                let mutable = !by_ref && m == ast::Mutability::Mut;
+                // under a by-reference default binding mode, `mut x` resets
+                // it to by-value (a move or copy out of the place); 2024
+                // rejects that and an explicit `ref` there
+                if bm.is_some() && (mutable || by_ref) && self.s.opts.edition != crate::syntax::Edition::E2021 {
+                    self.err(sp, "", String::from("binding modifier `mut` or `ref` within an implicitly-borrowing pattern"));
+                }
                 let (vty, by) = if by_ref {
                     let mm = if m == ast::Mutability::Mut { Mutbl::Mut } else { Mutbl::Not };
                     (self.mk(TyKind::Ref(mm, t)), Some(mm))
                 } else {
                     match bm {
-                        Some(mm) => (self.mk(TyKind::Ref(mm, t)), Some(mm)),
-                        None => (t, None),
+                        Some(mm) if !mutable => (self.mk(TyKind::Ref(mm, t)), Some(mm)),
+                        _ => (t, None),
                     }
                 };
-                let mutable = !by_ref && m == ast::Mutability::Mut;
-                if mutable && bm.is_some() && self.s.opts.edition == crate::syntax::Edition::E2021 {
-                    // `mut x` resets the binding mode to by-value (2021)
-                }
                 let v = if in_or {
                     match binds.iter().find(|(n, _)| *n == name) {
                         Some(&(_, v)) => {
@@ -3083,30 +3118,38 @@ impl<'a> Ck<'a> {
     }
 
     /// The bounds of generic `f` at `args`, as obligations of this call.
-    /// Trait arguments still unknown in an obligation whose Self is known
-    /// (`Tr::m(x, ..)`, where Self comes from the argument): from the one
-    /// where-clause bound on that Self, else from the one impl that may
-    /// match, as rustc's selection. Each obligation is tried once; a
-    /// round that decided something tries the rest again.
+    /// Types still unknown in an obligation whose Self is known (at its
+    /// head): from the one where-clause bound on that Self, else from the
+    /// one impl that unifies, as rustc's selection; a selected impl's own
+    /// where-clauses are selected in turn (`None.into()`: the blanket
+    /// `impl<T, U: From<T>> Into<U> for T` gives `S: From<Option<?T>>`,
+    /// which decides `?T`), for inference only (the obligations are
+    /// checked as a whole later). Each obligation is tried once; a round
+    /// that decided something tries the rest again.
     fn select_pending(&mut self) {
-        let mut tried = alloc::vec![false; self.obligs.len()];
+        let mut list: Vec<(TyId, u32, Vec<TyId>)> = self.obligs.iter().map(|o| (o.1, o.2, o.3.clone())).collect();
+        let mut tried = alloc::vec![false; list.len()];
         loop {
             let mut progress = false;
-            for k in 0..self.obligs.len() {
+            let mut k = 0;
+            while k < list.len() {
+                let (t, tr, args) = list[k].clone();
                 if tried[k] {
-                    continue;
-                }
-                let (_, t, tr, args) = self.obligs[k].clone();
-                if !args.iter().any(|&a| self.inf.has_vars(&self.s.tcx, a)) {
-                    tried[k] = true;
+                    k += 1;
                     continue;
                 }
                 let st = self.sh(t);
                 if is_var(st) {
+                    k += 1;
                     continue;
                 }
                 tried[k] = true;
-                if !self.inf.has_vars(&self.s.tcx, st) {
+                k += 1;
+                let has_vars = self.inf.has_vars(&self.s.tcx, st);
+                if !has_vars && !args.iter().any(|&a| self.inf.has_vars(&self.s.tcx, a)) {
+                    continue;
+                }
+                if !has_vars {
                     let rt = self.inf.resolve(&mut self.s.tcx, st, st);
                     let envs: Vec<Vec<TyId>> = self.env.iter().filter(|b| b.tr == tr && b.ty == rt).map(|b| b.args.clone()).collect();
                     if let [ea] = &envs[..] {
@@ -3122,13 +3165,9 @@ impl<'a> Ck<'a> {
                 }
                 // the impls that may apply, by Self and by the trait's
                 // arguments (`PartialEq::eq(&a, &None)`: Rhs `Option<?T>`)
-                let hits: Vec<usize> = (0..self.s.impls.len())
-                    .filter(|&i| {
-                        let im = &self.s.impls[i];
-                        im.tr == tr && self.may_match(im.self_ty, st) && im.trait_args.iter().zip(args.iter()).all(|(&p, &a)| self.may_match(p, a))
-                    })
-                    .collect();
-                if hits.is_empty() && Some(tr) == self.s.peq_trait && args.len() == 1 && !self.inf.has_vars(&self.s.tcx, st) {
+                let hits = self.impls_for(tr, st, &args);
+                let hits = self.unifying(hits, t, &args);
+                if hits.is_empty() && Some(tr) == self.s.peq_trait && args.len() == 1 && !has_vars {
                     // the compiler-known `PartialEq<Self>` (derived, tuples, ..)
                     let rt = self.inf.resolve(&mut self.s.tcx, st, st);
                     if self.s.implements(rt, tr, &[rt], &self.env, self.copy) {
@@ -3138,14 +3177,11 @@ impl<'a> Ck<'a> {
                     continue;
                 }
                 if let [i] = hits[..] {
-                    let n = self.s.impls[i].generics;
-                    let iv: Vec<TyId> = (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect();
-                    let ist = self.s.tcx.subst(self.s.impls[i].self_ty, &iv);
-                    self.unify(ist, t);
-                    let ta = self.s.impls[i].trait_args.clone();
-                    for (&a, &x) in args.iter().zip(ta.iter()) {
-                        let x = self.s.tcx.subst(x, &iv);
-                        self.unify(a, x);
+                    let iv = self.impl_at(i, t, &args).0;
+                    for b in self.s.impls[i].bounds.clone() {
+                        let a = b.args.iter().map(|&x| self.s.tcx.subst(x, &iv)).collect();
+                        list.push((self.s.tcx.subst(b.ty, &iv), b.tr, a));
+                        tried.push(false);
                     }
                     progress = true;
                 }
@@ -3269,10 +3305,13 @@ impl<'a> Ck<'a> {
     fn derived_head(&self, tr: u32, t: TyId) -> bool {
         let Some(TyKind::Adt(a, _)) = self.kind_of(t) else { return false };
         let info = &self.s.adtinfo[a.0 as usize];
-        let s = &self.s;
-        [(s.clone_trait, info.derive_clone), (s.peq_trait, info.derive_eq), (s.eq_trait, info.derive_total_eq), (s.pord_trait, info.derive_pord), (s.ord_trait, info.derive_ord), (s.default_trait, info.derive_default.is_some())]
-            .iter()
-            .any(|&(x, on)| on && x == Some(tr))
+        let (s, t) = (&self.s, Some(tr));
+        t == s.clone_trait && info.derive_clone
+            || t == s.peq_trait && info.derive_eq
+            || t == s.eq_trait && info.derive_total_eq
+            || t == s.pord_trait && info.derive_pord
+            || t == s.ord_trait && info.derive_ord
+            || t == s.default_trait && info.derive_default.is_some()
     }
 
     /// Fresh type arguments `[Self, trait args, own]` for trait item
@@ -3291,22 +3330,13 @@ impl<'a> Ck<'a> {
                 }
             }
             None if tg > 0 => {
-                let hits: Vec<usize> = (0..self.s.impls.len()).filter(|&i| self.s.impls[i].tr == tr && self.may_match(self.s.impls[i].self_ty, t)).collect();
+                let hits = self.impls_for(tr, t, &[]);
                 // a derived `Rhs = Self` beside the one user impl: the
                 // argument's type selects (`s.eq(&t)`, `s.eq(&5)`)
                 let derived = self.s.is_cmp_trait(tr) && self.derived_head(tr, t) || Some(tr) == self.s.from_trait;
                 if let ([i], false) = (&hits[..], derived) {
-                    let i = *i;
-                    let n = self.s.impls[i].generics;
-                    let iv: Vec<TyId> = (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect();
-                    let st = self.s.impls[i].self_ty;
-                    let st = self.s.tcx.subst(st, &iv);
-                    self.unify(st, t);
-                    let ta = self.s.impls[i].trait_args.clone();
-                    for (j, &x) in ta.iter().enumerate() {
-                        let x = self.s.tcx.subst(x, &iv);
-                        self.unify(args[1 + j], x);
-                    }
+                    let a1 = args[1..].to_vec();
+                    self.impl_at(*i, t, &a1);
                 }
             }
             None => {}

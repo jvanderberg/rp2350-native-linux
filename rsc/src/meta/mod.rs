@@ -26,6 +26,7 @@ use crate::ty::{AdtId, DataId, FnId, TyId};
 pub mod body;
 pub mod leb;
 pub mod rmeta;
+pub mod stdlib;
 pub mod store;
 
 #[cfg(test)]
@@ -33,7 +34,10 @@ mod tests;
 
 pub use body::{decode_body, encode_body};
 pub use rmeta::{Bytes, Pread, Rmeta, RmetaWriter, Sec};
+pub use stdlib::StdLib;
 pub use store::BodyStore;
+
+include!(concat!(env!("OUT_DIR"), "/build_id.rs"));
 
 /// A malformed blob or file: what kind of wrong (one byte, so that each
 /// of the readers' many `?` stays cheap in the board's text).
@@ -47,6 +51,10 @@ pub enum Error {
     Corrupt,
     /// not an .rmeta file, or its trailer doesn't add up
     NotRmeta,
+    /// an .rmeta of another format version ([`rmeta::FORMAT`])
+    Format,
+    /// not std, or a std from another rsc build ([`BUILD_ID`])
+    Stale,
 }
 
 impl Error {
@@ -56,6 +64,8 @@ impl Error {
             Error::OutOfRange => "meta: a value or id out of range",
             Error::Corrupt => "meta: corrupt",
             Error::NotRmeta => "meta: not an rmeta file",
+            Error::Format => "meta: another format version: rebuild it",
+            Error::Stale => "meta: not this rsc's std: rebuild std",
         }
     }
 }
