@@ -98,12 +98,12 @@ impl Sema {
     pub fn collect_crate(&mut self, ast: &Ast, pf: &crate::syntax::ParsedFile) {
         self.init_prelude();
         let root_scope = self.new_scope(None, ModId(0));
-        self.mods.push(ModInfo { scope: root_scope, parent: None, path: String::new() });
+        self.mods.push(ModInfo { scope: root_scope, parent: None, path: String::new(), file: pf.file });
         self.init_std();
         let mut pend = Pending::default();
         let items: Vec<ItemId> = ast.list(pf.items).to_vec();
         self.define_items(ast, &items, root_scope, "", pf.file, false, &mut pend);
-        self.finish_items(ast, pf.file, &mut pend);
+        self.finish_items(ast, &mut pend);
         // fn main
         let main = self.sy.intern(b"main");
         match self.lookup_in(root_scope, main, Ns::Value) {
@@ -170,7 +170,7 @@ impl Sema {
         let pre = self.prelude;
         let new_mod = |s: &mut Sema, parent: Option<ModId>| -> (ModId, ScopeId) {
             let sc = s.new_scope(None, ModId(s.mods.len() as u32));
-            s.mods.push(ModInfo { scope: sc, parent, path: String::from("std.") });
+            s.mods.push(ModInfo { scope: sc, parent, path: String::from("std."), file: FileId(0) });
             let m = ModId(s.mods.len() as u32 - 1);
             s.std_mods.push(m);
             (m, sc)
@@ -330,20 +330,22 @@ impl Sema {
         let sc = self.new_scope(Some(parent), m);
         let mut pend = Pending::default();
         self.define_items(ast, items, sc, prefix, file, true, &mut pend);
-        self.finish_items(ast, file, &mut pend);
+        self.finish_items(ast, &mut pend);
         sc
     }
 
-    fn finish_items(&mut self, ast: &Ast, file: FileId, pend: &mut Pending) {
+    fn finish_items(&mut self, ast: &Ast, pend: &mut Pending) {
         // uses: twice, so a use of a name another use brings in resolves
         let uses = core::mem::take(&mut pend.uses);
         let mut left = Vec::new();
         for &(u, sc) in uses.iter() {
+            let file = self.scope_file(sc);
             if !self.use_tree(ast, u, sc, None, None, file, false) {
                 left.push((u, sc));
             }
         }
         for &(u, sc) in left.iter() {
+            let file = self.scope_file(sc);
             self.use_tree(ast, u, sc, None, None, file, true);
         }
         let consts = core::mem::take(&mut pend.consts);
@@ -353,6 +355,7 @@ impl Sema {
                 ItemKind::Const(t, _) | ItemKind::Static(_, t, _) => t,
                 _ => continue,
             };
+            let file = self.scope_file(sc);
             let t = self.resolve_ty(ast, ty, sc, self_ty, file, None);
             self.consts[c.0 as usize].ty = t;
         }
@@ -374,6 +377,7 @@ impl Sema {
                 ItemKind::Const(t, _) | ItemKind::Static(_, t, _) => t,
                 _ => continue,
             };
+            let file = self.scope_file(sc);
             let t = self.resolve_ty(ast, ty, sc, self_ty, file, None);
             self.consts[c.0 as usize].ty = t;
         }
@@ -490,22 +494,29 @@ impl Sema {
                     pend.consts.push((it, c, scope, None));
                 }
                 ItemKind::Static(Mutability::Mut, ..) => self.unsupported(file, sp, "`static mut`"),
-                ItemKind::Mod(Some(list)) => {
+                ItemKind::Mod(m) => {
                     if in_body {
                         self.unsupported(file, sp, "a module inside a function body");
                         continue;
                     }
+                    // `mod NAME;`: the file `load_mod_files` parsed
+                    let (list, mfile) = match m {
+                        Some(list) => (list, file),
+                        None => match self.mod_files.iter().find(|x| x.0 == it) {
+                            Some(&(_, list, f)) => (list, f),
+                            None => continue,
+                        },
+                    };
                     let name = item.name.unwrap_or(sym::UNDERSCORE);
                     let parent = self.module_of(scope);
                     let m = ModId(self.mods.len() as u32);
                     let sc = self.new_scope(None, m);
                     let path = cat(&[prefix, self.sy.str(name), "."]);
-                    self.mods.push(ModInfo { scope: sc, parent: Some(parent), path: path.clone() });
+                    self.mods.push(ModInfo { scope: sc, parent: Some(parent), path: path.clone(), file: mfile });
                     self.define(scope, name, Ns::Type, Def::Mod(m), file, sp);
                     let items: Vec<ItemId> = ast.list(list).to_vec();
-                    self.define_items(ast, &items, sc, &path, file, false, pend);
+                    self.define_items(ast, &items, sc, &path, mfile, false, pend);
                 }
-                ItemKind::Mod(None) => self.unsupported(file, sp, "`mod NAME;` (a module in its own file, Tier 2)"),
                 ItemKind::Use(u) => pend.uses.push((u, scope)),
                 ItemKind::Impl(im) => {
                     if in_body {
@@ -823,7 +834,9 @@ impl Sema {
                     let mut found = false;
                     for ns in [Ns::Type, Ns::Value] {
                         if let Some(d) = self.use_step(cur, seg.name, scope, ns) {
-                            if name != sym::UNDERSCORE {
+                            // (a nested import retried in the second round
+                            // finds its own earlier bindings)
+                            if name != sym::UNDERSCORE && self.lookup_in(scope, name, ns) != Some(d) {
                                 self.define(scope, name, ns, d, file, tree.sp);
                             }
                             found = true;
@@ -924,6 +937,8 @@ impl Sema {
                 }
                 self.lookup_in(self.mods[m.0 as usize].scope, name, ns)
             }
+            // `use e::Enum::{self, A}`: `self` is the enum (a type)
+            Some(d @ Def::Adt(_)) if name == sym::SELF_LOWER => (ns == Ns::Type).then_some(d),
             Some(Def::Adt(a)) => {
                 let ad = self.tcx.adt(a);
                 if ad.kind != AdtKind::Enum {

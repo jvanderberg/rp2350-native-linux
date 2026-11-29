@@ -85,6 +85,14 @@ pub trait BodySink {
     /// (and printed) but not compiled: analysis keeps it, to instantiate.
     /// Its instances come later through `body`, `instance_of` set.
     fn generic_body(&mut self, _tcx: &mut Tcx, _sy: &Interner, _body: &mut Body) {}
+    /// The contents of source file `path` (a `mod NAME;`), None if there
+    /// is none.
+    fn load_file(&mut self, _path: &str) -> Option<Vec<u8>> {
+        None
+    }
+    /// The crate's source files (`FileId` n is `files[n]`), once analysis
+    /// is done, with or without errors: for printing diagnostics.
+    fn files(&mut self, _files: &[crate::ty::SourceFile]) {}
 }
 
 /// A sink that keeps every body (tests, and tools that want them all).
@@ -176,6 +184,8 @@ pub struct ModInfo {
     pub parent: Option<ModId>,
     /// For symbols: "" for the crate root, "geom." for `mod geom`.
     pub path: String,
+    /// The source file its items are in.
+    pub file: FileId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,6 +375,8 @@ pub struct Sema {
     /// The virtual `std` (also `core`) module and its `fmt`; `fmt::Error`
     /// and `fmt::Result`.
     pub std_mods: Vec<ModId>,
+    /// Each `mod NAME;` item with its file's items and file.
+    pub mod_files: Vec<(crate::syntax::ast::ItemId, crate::syntax::ast::List<crate::syntax::ast::ItemId>, FileId)>,
     pub fmt_error: Option<AdtId>,
     pub fmt_result: TyId,
     /// The synthetic `rs_spec` struct, for specs filled in at run time.
@@ -467,6 +479,7 @@ impl Sema {
             fmt_impl_fns: Vec::new(),
             formatter: None,
             std_mods: Vec::new(),
+            mod_files: Vec::new(),
             fmt_error: None,
             fmt_result: TyId(0),
             spec_adt: None,
@@ -582,6 +595,64 @@ impl Sema {
 
     pub fn module_of(&self, scope: ScopeId) -> ModId {
         self.scopes[scope.0 as usize].module
+    }
+
+    /// The source file of the items in `scope`.
+    pub fn scope_file(&self, scope: ScopeId) -> FileId {
+        self.mods[self.module_of(scope).0 as usize].file
+    }
+
+    /// Loads and parses the file of each `mod NAME;` in `items` (and in
+    /// their inline modules and files, recursively), into `ast`. `path`
+    /// is the file the items are in; `own_dir`: its modules' files are
+    /// in a directory named after it (`a.rs`'s `mod b;` is `a/b.rs`; the
+    /// crate root's and `mod.rs`'s are beside them). E0583 if missing.
+    pub fn load_mod_files(&mut self, ast: &mut crate::syntax::ast::Ast, items: &[crate::syntax::ast::ItemId], path: &str, file: FileId, own_dir: bool, sink: &mut dyn BodySink) {
+        let dir = match path.rfind('/') {
+            Some(i) => &path[..i + 1],
+            None => "",
+        };
+        let base = if own_dir { cat(&[dir, path[dir.len()..].strip_suffix(".rs").unwrap_or(&path[dir.len()..]), "/"]) } else { String::from(dir) };
+        self.load_mods_in(ast, items, &base, file, sink);
+    }
+
+    fn load_mods_in(&mut self, ast: &mut crate::syntax::ast::Ast, items: &[crate::syntax::ast::ItemId], base: &str, file: FileId, sink: &mut dyn BodySink) {
+        use crate::syntax::ast::ItemKind;
+        for &it in items {
+            let item = ast[it];
+            let Some(name) = item.name else { continue };
+            let n = String::from(self.sy.str(name));
+            match item.kind {
+                ItemKind::Mod(Some(list)) => {
+                    let sub: Vec<_> = ast.list(list).to_vec();
+                    let b = cat(&[base, &n, "/"]);
+                    self.load_mods_in(ast, &sub, &b, file, sink);
+                }
+                ItemKind::Mod(None) => {
+                    let flat = cat(&[base, &n, ".rs"]);
+                    let nested = cat(&[base, &n, "/mod.rs"]);
+                    let (p, src, own) = match sink.load_file(&flat) {
+                        Some(s) => (flat, s, true),
+                        None => match sink.load_file(&nested) {
+                            Some(s) => (nested, s, false),
+                            None => {
+                                let m = cat(&["file not found for module `", &n, "`"]);
+                                self.error(file, item.sp, Some("E0583"), m);
+                                continue;
+                            }
+                        },
+                    };
+                    let f = FileId(self.srcs.len() as u32);
+                    let (pf, src) = crate::syntax::parse_items(src, f, self.opts.edition, ast, &mut self.sy, &mut self.diags);
+                    self.tcx.files.push(crate::ty::SourceFile::new(p.clone(), &src));
+                    self.srcs.push(src);
+                    self.mod_files.push((it, pf.items, f));
+                    let sub: Vec<_> = ast.list(pf.items).to_vec();
+                    self.load_mod_files(ast, &sub, &p, f, own, sink);
+                }
+                _ => {}
+            }
+        }
     }
 
     // ------------------------------------------------------------ tables
@@ -813,6 +884,7 @@ pub fn int_name(i: IntTy) -> &'static str {
 pub fn analyze(name: &str, src: Vec<u8>, opts: Options, diags: &mut Vec<Diag>, sink: &mut dyn BodySink) -> Option<Crate> {
     let mut s = Sema::new(opts, Interner::new());
     let ok = s.run(name, src, sink);
+    sink.files(&s.tcx.files);
     let mut d = core::mem::take(&mut s.diags);
     crate::syntax::sort_diags(&mut d);
     diags.extend(d);
@@ -863,6 +935,13 @@ impl Sema {
         self.tcx.files.push(crate::ty::SourceFile::new(String::from(name), &src));
         self.srcs.push(src);
         if crate::syntax::has_errors(&self.diags) {
+            self.errors += 1;
+            self.flush(sink);
+            return false;
+        }
+        let items: Vec<crate::syntax::ast::ItemId> = hdr.list(pf.items).to_vec();
+        self.load_mod_files(&mut hdr, &items, name, file, false, sink);
+        if crate::syntax::has_errors(&self.diags) || self.errors > 0 {
             self.errors += 1;
             self.flush(sink);
             return false;
