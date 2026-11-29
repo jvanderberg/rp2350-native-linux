@@ -1,0 +1,22 @@
+a (2 rows):
+  1 8 5
+  4 1 8
+b (3 rows):
+  4 1
+  7 4
+  0 7
+a^T (3 rows):
+  1 4
+  8 1
+  5 8
+a*b (2 rows):
+  60 68
+  23 64
+jag (4 rows):
+  -1
+  0
+  0 2
+  0 99 4
+popped row of 3
+reachable 10
+0

@@ -908,6 +908,8 @@ impl<'a> Ck<'a> {
         }
         if !self.unify(ta, tb) {
             let m = cat(&["`if` and `else` have incompatible types: expected `", &self.tys(ta), "`, found `", &self.tys(tb), "`"]);
+            // at the else expression (a block: its `{`); rustc points at the
+            // block's tail expression. Same code, and spans aren't gated.
             self.err(self.ast[b].sp, "E0308", m);
         }
         ta

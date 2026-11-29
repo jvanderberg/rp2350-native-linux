@@ -640,7 +640,110 @@ impl Graph {
     }
 }
 
-pub fn solve(cx: &Cx, c: &Constraints, cfg: &Config, rep: &mut Report) -> Option<Values> {
+/// Drop-liveness (rustc's drop-live points and dropck): for each local
+/// with a region a later drop of it can see, those regions (`regions`,
+/// its row in `dreach`) and the def/drop events its drop-liveness walks
+/// back from.
+struct DropLive {
+    /// Each region's drop row (NOTHING: none); empty when no local has one.
+    owner: Vec<u32>,
+    /// Per drop row: the events, in point order (as liveness::Events).
+    ev: Vec<Vec<u32>>,
+}
+
+/// The drop rows of a body: a local gets one when a drop of it (or of a
+/// part), maybe initialized there (not `Dead`), can see one of its
+/// regions (places::drop_slots). It is drop-live backward from each such
+/// drop until it is assigned whole, moved whole, or its storage starts or
+/// ends (rustc stops where it isn't maybe initialized; stopping at a whole
+/// move as well can only miss errors).
+fn drop_live(cx: &Cx, lrow: &[u32], drops: &[super::moves::DropSite]) -> DropLive {
+    let body = cx.body;
+    let nr = cx.nregions as usize;
+    let univ = cx.univ;
+    let mut out = DropLive { owner: Vec::new(), ev: Vec::new() };
+    let mut drow: Vec<u32> = Vec::new();
+    let mut live_drop = BitSet::new(body.blocks.len());
+    let mut slots = Vec::new();
+    for site in drops {
+        if site.style == super::moves::DropStyle::Dead {
+            continue;
+        }
+        let TermKind::Drop { place, .. } = &body.blocks[site.bb.0 as usize].term.kind else { continue };
+        let l = place.local.0 as usize;
+        if lrow[l] == NOTHING {
+            continue;
+        }
+        let Some(pt) = cx.place_ty(place) else { continue };
+        let Src::Vars(base) = pt.r.src else { continue };
+        slots.clear();
+        places::drop_slots(cx.tcx, pt.r.ty, &mut slots);
+        if slots.is_empty() {
+            continue;
+        }
+        if out.owner.is_empty() {
+            out.owner = vec![NOTHING; nr];
+            drow = vec![NOTHING; body.locals.len()];
+        }
+        if drow[l] == NOTHING {
+            drow[l] = out.ev.len() as u32;
+            out.ev.push(Vec::new());
+        }
+        for &s in &slots {
+            let r = (base + pt.r.off + s) as usize;
+            if r >= univ as usize && r < nr {
+                out.owner[r] = drow[l];
+            }
+        }
+        live_drop.insert(site.bb.0 as usize);
+    }
+    if out.ev.is_empty() {
+        return out;
+    }
+    let row = |p: &Place| if p.proj.is_empty() { drow[p.local.0 as usize] } else { NOTHING };
+    let push = |ev: &mut Vec<Vec<u32>>, r: u32, point: u32, gen: bool| {
+        if r != NOTHING {
+            let e = &mut ev[r as usize];
+            let x = point << 1 | gen as u32;
+            if e.last().is_none_or(|&y| y >> 1 != point) {
+                e.push(x);
+            }
+        }
+    };
+    for (bb, b) in body.blocks.iter().enumerate() {
+        for (idx, st) in b.stmts.iter().enumerate() {
+            let point = cx.cfg.point(bb, idx) as u32;
+            match &st.kind {
+                StmtKind::Assign(p, rv) => {
+                    super::moves::rv_operands(rv, |o| {
+                        if let Operand::Move(q) = o {
+                            push(&mut out.ev, row(q), point, false);
+                        }
+                    });
+                    push(&mut out.ev, row(p), point, false);
+                }
+                StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => push(&mut out.ev, drow[l.0 as usize], point, false),
+                _ => {}
+            }
+        }
+        let point = cx.cfg.point(bb, b.stmts.len()) as u32;
+        match &b.term.kind {
+            TermKind::Drop { place, .. } if live_drop.contains(bb) => push(&mut out.ev, drow[place.local.0 as usize], point, true),
+            TermKind::Call { args, dest, .. } => {
+                for o in args {
+                    if let Operand::Move(q) = o {
+                        push(&mut out.ev, row(q), point, false);
+                    }
+                }
+                push(&mut out.ev, row(dest), point, false);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn solve(cx: &Cx, c: &Constraints, cfg: &Config, rep: &mut Report, drops: &[super::moves::DropSite]) -> Option<Values> {
     #[cfg(test)]
     let mut t = std::time::Instant::now();
     #[cfg(not(test))]
@@ -676,6 +779,8 @@ pub fn solve(cx: &Cx, c: &Constraints, cfg: &Config, rep: &mut Report) -> Option
     for (i, l) in c.loans.iter().enumerate() {
         loan_of[l.region as usize] = i as u32;
     }
+    let dl = drop_live(cx, lrow, drops);
+    let mut dreach = BitMatrix::new(dl.ev.len(), nl);
     super::loans::lap(12, &mut t);
     let g = Graph::new(nr, &c.cons);
     let mut reach = BitMatrix::new(nrows as usize, nl);
@@ -690,6 +795,9 @@ pub fn solve(cx: &Cx, c: &Constraints, cfg: &Config, rep: &mut Report) -> Option
                 m.insert(i, points + ru);
             } else if owner[ru] != NOTHING {
                 reach.insert(lrow[owner[ru] as usize] as usize, i);
+                if !dl.owner.is_empty() && dl.owner[ru] != NOTHING {
+                    dreach.insert(dl.owner[ru] as usize, i);
+                }
             } else if loan_of[ru] != NOTHING && loan_of[ru] != i as u32 {
                 // A loan reached through a reborrow: the region holds its
                 // point. Not the loan's own point, though: there the
@@ -748,6 +856,29 @@ pub fn solve(cx: &Cx, c: &Constraints, cfg: &Config, rep: &mut Report) -> Option
             live.clear();
             liveness::walk(body, &cx.cfg, c.ev.of(row), &mut live, &mut dead, &mut busy, &mut stack);
             for (w, &bits) in reach.row(row).iter().enumerate() {
+                let mut b = bits;
+                while b != 0 {
+                    let i = w * 32 + b.trailing_zeros() as usize;
+                    b &= b - 1;
+                    m.union_row_prefix(i, live.raw());
+                }
+            }
+        }
+    }
+    // Drop-liveness: where a local is drop-live, the loans reaching the
+    // regions its drop can see.
+    if !dl.ev.is_empty() {
+        let mut live = BitSet::new(points);
+        let mut dead = BitSet::new(points);
+        let mut busy = BitSet::new(body.blocks.len());
+        let mut stack = Vec::new();
+        for (k, ev) in dl.ev.iter().enumerate() {
+            if dreach.row(k).iter().all(|&w| w == 0) {
+                continue;
+            }
+            live.clear();
+            liveness::walk(body, &cx.cfg, ev, &mut live, &mut dead, &mut busy, &mut stack);
+            for (w, &bits) in dreach.row(k).iter().enumerate() {
                 let mut b = bits;
                 while b != 0 {
                     let i = w * 32 + b.trailing_zeros() as usize;

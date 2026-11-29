@@ -265,6 +265,6 @@ pub fn check(tcx: &Tcx, body: &Body, cfg: &Config) -> Outcome {
     rep.stats.locals = body.locals.len() as u32;
     rep.stats.hold(cx.cfg.bytes() + cx.local_rty.len() * core::mem::size_of::<Rty>() + cx.pool.len() * 4);
     let drops = moves::check(&cx, &mut rep, cfg);
-    loans::check(cx, &mut rep, cfg);
+    loans::check(cx, &mut rep, cfg, &drops.drops);
     Outcome { diags: rep.diags, drops, stats: rep.stats }
 }

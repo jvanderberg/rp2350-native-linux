@@ -3929,9 +3929,30 @@ fn analyze_file(f: &str) -> Option<Bk> {
     Some(Bk { tcx: k.tcx, sy: k.sy, bodies: sink.0 })
 }
 
+/// `Tcx::lookup` finds the types sema interned and nothing else.
+#[test]
+fn tcx_lookup() {
+    use crate::ty::{IntTy, Mutbl, TyKind};
+    let src = b"struct W<T> { p: Option<T> }\nfn main() {\n    let w = W { p: Some(1u16) };\n    let _ = w.p;\n}\n".to_vec();
+    let mut diags = Vec::new();
+    let mut sink = crate::sema::Collect::default();
+    let k = crate::sema::analyze("main.rs", src, crate::sema::Options::new(crate::syntax::Edition::E2021), &mut diags, &mut sink).expect("sema");
+    let tcx = &k.tcx;
+    let u16t = tcx.lookup(&TyKind::Int(IntTy::U16)).expect("u16 interned");
+    assert_eq!(tcx.kind(u16t), &TyKind::Int(IntTy::U16));
+    let opt = tcx.lang.option.expect("Option");
+    let o = tcx.lookup(&TyKind::Adt(opt, vec![u16t])).expect("Option<u16> interned");
+    assert_eq!(tcx.kind(o), &TyKind::Adt(opt, vec![u16t]));
+    // Nothing in the program makes these.
+    assert_eq!(tcx.lookup(&TyKind::Array(u16t, 12345)), None);
+    assert_eq!(tcx.lookup(&TyKind::Ref(Mutbl::Mut, o)), None);
+    assert_eq!(crate::ty::Tcx::default().lookup(&TyKind::Bool), None);
+}
+
 /// std-lite's own bodies, every one (used or not), through borrowck and
 /// drop elaboration as the driver runs them (in the sink, generic bodies
-/// included): no errors, no warnings, no unchecked notes.
+/// included): no errors (sema's or borrowck's), no warnings, no unchecked
+/// notes.
 #[test]
 fn std_bodies() {
     struct Bc {
@@ -3966,7 +3987,8 @@ fn std_bodies() {
     let mut sink = Bc { n: 0, bad: Vec::new() };
     crate::sema::analyze("main.rs", b"fn main() {}\n".to_vec(), opts, &mut diags, &mut sink);
     let sema: Vec<String> = diags.iter().filter(|d| d.level == Level::Error).map(|d| format!("{:?}", d)).collect();
-    std::println!("{} bodies; sema errors: {:?}", sink.n, sema);
+    assert!(sema.is_empty(), "sema errors in std-lite: {:?}", sema);
+    std::println!("{} std-lite bodies", sink.n);
     assert!(sink.n > 20, "only {} bodies: std-lite not all checked?", sink.n);
     assert!(sink.bad.is_empty(), "{} bodies; std-lite rejects:\n{}", sink.n, sink.bad.join("\n"));
 }
@@ -4035,11 +4057,11 @@ fn profile_file() {
             tm[0] += t.elapsed().as_secs_f64();
             na[0] += allocs() - a;
             let (t, a) = (std::time::Instant::now(), allocs());
-            moves::check(&cx, &mut rep, &cfg);
+            let drops = moves::check(&cx, &mut rep, &cfg);
             tm[1] += t.elapsed().as_secs_f64();
             na[1] += allocs() - a;
             let (t, a) = (std::time::Instant::now(), allocs());
-            loans::check(cx, &mut rep, &cfg);
+            loans::check(cx, &mut rep, &cfg, &drops.drops);
             tm[2] += t.elapsed().as_secs_f64();
             na[2] += allocs() - a;
         }
