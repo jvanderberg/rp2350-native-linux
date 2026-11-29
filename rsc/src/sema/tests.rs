@@ -953,7 +953,8 @@ fn format_macro() {
 /// Operator overloading: `a + b`, `-a` on an ADT are its std::ops impl's
 /// calls by value, `a += b` the `*Assign` one on a two-phase `&mut a`; in a
 /// generic body the trait's method (resolved per instance); a scalar's
-/// operator stays built in; no impl is E0369 (E0600 unary).
+/// operator stays built in; no impl is E0369 (E0600 unary); with one impl
+/// the right operand is coerced to its Rhs (`s + &t`: `&String` to `&str`).
 #[test]
 fn ops_overload() {
     let t = ir("use std::ops::{Add, AddAssign, Neg};
@@ -974,7 +975,10 @@ fn main() { let a = V(1); let mut b = -(a + a); b += a; let _ = g(a, b); let _ =
     }
     assert!(body("fn rs.g(").contains("trait rs.std.ops.Add.add::<T0, T0, T0>(move _1, move _2)"), "{t}");
     let v = "use std::ops::Add;\nstruct V;\nstruct W;\nimpl Add for V { type Output = V; fn add(self, o: V) -> V { o } }\n";
-    assert_eq!(codes(&std::format!("{v}fn main() {{ let _ = V + W; }}")), ["E0369"]);
+    // one impl: the right operand is coerced to its Rhs (E0308, as rustc's)
+    assert_eq!(codes(&std::format!("{v}fn main() {{ let _ = V + W; }}")), ["E0308"]);
+    let s = "struct S;\nimpl Add<&str> for S { type Output = S; fn add(self, _o: &str) -> S { self } }\n";
+    assert_eq!(codes(&std::format!("{v}{s}fn main() {{ let t = String::new(); let _ = S + &t; let _ = S + \"x\"; }}")), [] as [&str; 0]);
     assert_eq!(codes(&std::format!("{v}fn main() {{ let _ = W - W; let mut w = W; w *= W; }}")), ["E0369", "E0369"]);
     assert_eq!(codes(&std::format!("{v}fn main() {{ let _ = -V; let _ = !W; }}")), ["E0600", "E0600"]);
 }

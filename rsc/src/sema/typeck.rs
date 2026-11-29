@@ -664,9 +664,10 @@ impl<'a> Ck<'a> {
                     self.need_int(rhs, rt);
                 } else if op as usize <= AB::Rem as usize && self.overloadable(lt) {
                     // `a += b`: `AddAssign<B>::add_assign(&mut a, b)`
-                    let rt = self.expr(rhs, None);
-                    if self.op_args(lt, 11 + op as usize, &[rt]).is_none() {
-                        self.op_err(sp, op, lt, rt);
+                    if let Err(rt) = self.op_rhs(rhs, 11 + op as usize, lt) {
+                        if self.op_args(lt, 11 + op as usize, &[rt]).is_none() {
+                            self.op_err(sp, op, lt, rt);
+                        }
                     }
                 } else {
                     let rt = self.expr(rhs, Some(lt));
@@ -1384,8 +1385,10 @@ impl<'a> Ck<'a> {
                 let ta = self.deref_scalar(a, ta);
                 if op as usize <= AB::Rem as usize && self.overloadable(ta) {
                     // `a + b`: `<A as Add<B>>::Output`
-                    let tb = self.expr(b, None);
-                    return self.op_output(sp, op, 4 + op as usize, ta, &[tb]);
+                    return match self.op_rhs(b, 4 + op as usize, ta) {
+                        Ok(args) => args[1],
+                        Err(tb) => self.op_output(sp, op, 4 + op as usize, ta, &[tb]),
+                    };
                 }
                 let tb = self.expr(b, Some(ta));
                 let tb = self.deref_scalar(b, tb);
@@ -1404,6 +1407,21 @@ impl<'a> Ck<'a> {
     /// scalar, nor an inference variable).
     fn overloadable(&mut self, t: TyId) -> bool {
         matches!(self.kind_of(t), Some(TyKind::Adt(..) | TyKind::Param(_) | TyKind::Ref(..)))
+    }
+
+    /// The right operand `b` of std::ops trait `which` on `t`: with one impl
+    /// (or bound) that may apply, a coercion to its Rhs (rustc's: `s + &t`,
+    /// `&String` to `&str`), and its arguments; else `b`'s own type, for
+    /// `op_args` to choose by.
+    fn op_rhs(&mut self, b: ExprId, which: usize, t: TyId) -> Result<Vec<TyId>, TyId> {
+        let rv = self.inf.new_var(VarKind::Gen);
+        match self.ops_args(t, which, &[rv]) {
+            Some(args) => {
+                self.expr_coerce(b, rv);
+                Ok(args)
+            }
+            None => Err(self.expr(b, None)),
+        }
     }
 
     /// std::ops trait `which`'s arguments for `t` when its Rhs is `pre`
