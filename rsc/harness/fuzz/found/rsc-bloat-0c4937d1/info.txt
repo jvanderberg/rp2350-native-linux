@@ -1,0 +1,8 @@
+class: rsc-bloat
+signature: fn rs.fN over 6x its source
+seed: 1040024 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of 48d33ca)
+detail: rs.f1: 29596 bytes of code, 518 of source (57.1x); 0.0 s, largest fn rs.f1 28 KiB, 0 KiB of source
+time: read 0 ms; peak memory 0 KiB
+time: analysis 0 ms, borrowck 0 ms; peak memory 0 KiB
+time: codegen 5 ms; 6 functions (6 through the LIR), text 35136 bytes, object 37452 bytes; peak memory 0 KiB
+
