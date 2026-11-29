@@ -89,6 +89,8 @@ fn main() {
             let p: &str = p;
             assert_eq!(fwd_s(StrExt::split(s, p)), s.split(p).collect::<Vec<_>>(), "split {:?} {:?}", s, p);
             assert_eq!(fwd_s(StrExt::rsplit(s, p)), s.rsplit(p).collect::<Vec<_>>(), "rsplit {:?} {:?}", s, p);
+            assert_eq!(fwd_s(StrExt::split_inclusive(s, p)), s.split_inclusive(p).collect::<Vec<_>>(), "split_inclusive {:?} {:?}", s, p);
+            assert_eq!(fwd_s(StrExt::matches(s, p)), s.matches(p).collect::<Vec<_>>(), "matches {:?} {:?}", s, p);
             for k in 0..4 {
                 assert_eq!(fwd_s(StrExt::splitn(s, k, p)), s.splitn(k, p).collect::<Vec<_>>(), "splitn {:?} {} {:?}", s, k, p);
             }
@@ -104,13 +106,15 @@ fn main() {
             let ps = stdlite::string::String::from(p);
             assert_eq!(fwd_s(StrExt::split(s, &ps)), s.split(p).collect::<Vec<_>>());
             assert_eq!(o(StrExt::split_once(s, &&*p)), s.split_once(&p));
-            n += 12;
+            n += 14;
         }
         for c in chars {
             for sched in SCHEDS {
                 assert_eq!(drain_s(StrExt::split(s, c), sched), drain_c(s.split(c), sched), "split {:?} {:?} {:x}", s, c, sched);
                 assert_eq!(drain_s(StrExt::rsplit(s, c), sched), drain_c(s.rsplit(c), sched), "rsplit {:?} {:?} {:x}", s, c, sched);
-                n += 2;
+                assert_eq!(drain_s(StrExt::split_inclusive(s, c), sched), drain_c(s.split_inclusive(c), sched), "split_inclusive {:?} {:?} {:x}", s, c, sched);
+                assert_eq!(drain_s(StrExt::matches(s, c), sched), drain_c(s.matches(c), sched), "matches {:?} {:?} {:x}", s, c, sched);
+                n += 4;
             }
             for k in 0..4 {
                 assert_eq!(fwd_s(StrExt::splitn(s, k, c)), s.splitn(k, c).collect::<Vec<_>>(), "splitn {:?} {} {:?}", s, k, c);
