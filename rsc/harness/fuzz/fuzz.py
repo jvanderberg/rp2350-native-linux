@@ -2,7 +2,7 @@
 """fuzz.py: the differential fuzzer (plan section 8, "Fuzzing").
 
     rsc/harness/fuzz.sh [--n N | --minutes M] [--seed S] [--batch B] [--jobs J]
-                        [--size X] [--hazard P] [--no-reduce] [--keep] [--m5] [--m6]
+                        [--size X] [--hazard P] [--no-reduce] [--keep] [--m5] [--m6] [--m7]
     rsc/harness/fuzz.sh --reduce FILE.rs      reduce one saved program again
     rsc/harness/fuzz.sh --check FILE.rs...    classify programs (no reduction)
 
@@ -638,6 +638,7 @@ def main(argv):
     ap.add_argument("--heap", action="store_true", help="String, Vec<T>, Box<T> as Drop types (with --drop)")
     ap.add_argument("--conv", action="store_true", help="Default, From/Into, ? through a From error conversion")
     ap.add_argument("--m6", action="store_true", help="closures: captures, Fn/FnMut/FnOnce through generics, drop order")
+    ap.add_argument("--m7", action="store_true", help="iterators, sorts, HashMap (implies --m6)")
     ap.add_argument("--node-max", type=int, default=None,
                     help="nodes in one expression (gen.py NODE_MAX, 400); 0: no bound, huge functions")
     ap.add_argument("--compile-only", action="store_true",
@@ -709,16 +710,16 @@ def fuzz(a, runner):
         b = a.batch if a.n is None else min(a.batch, a.n - done)
         seeds = list(range(seed, seed + b))
         seed += b
-        opts = "--size %s%s%s%s%s%s%s%s%s%s%s%s (gen.py of %s)" % (
+        opts = "--size %s%s%s%s%s%s%s%s%s%s%s%s%s (gen.py of %s)" % (
             a.size, "" if a.hazard is None else " --hazard %s" % a.hazard, " --m5" if a.m5 else "",
             "" if a.drop is None else " --drop %d" % a.drop, " --qpath" if a.qpath else "",
             " --clone" if a.clone else "", " --eq" if a.eq else "", " --ord" if a.ord else "", " --heap" if a.heap else "", " --conv" if a.conv else "",
-            " --m6" if a.m6 else "", " --known-triggers" if a.known_triggers else "", rev)
+            " --m6" if a.m6 else "", " --m7" if a.m7 else "", " --known-triggers" if a.known_triggers else "", rev)
         if a.node_max is not None:
             opts = opts.replace(" (gen.py", " --node-max %d (gen.py" % a.node_max)
         srcs = {s: gen.Gen(s, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
                            a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv,
-                           node_max=a.node_max, m6=a.m6).generate() for s in seeds}
+                           node_max=a.node_max, m6=a.m6, m7=a.m7).generate() for s in seeds}
         tb = time.time()
         for attempt in range(4):
             try:

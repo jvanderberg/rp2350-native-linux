@@ -243,8 +243,10 @@ def wrap(line):
 
 class Gen:
     def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False, known_triggers=False,
-                 clone=False, eq=False, ord=False, heap=False, conv=False, node_max=None, m6=False):
+                 clone=False, eq=False, ord=False, heap=False, conv=False, node_max=None, m6=False, m7=False):
         self.r = random.Random(seed)
+        self.m7 = m7  # iterators: for over IntoIterator, adapters, consumers, sorts, HashMap, drops through adapters
+        m6 = m6 or m7
         self.m6 = m6  # closures: captures, the Fn traits through generics, impl Fn, fn items, drop order
         self.tkid = 0  # Tk ids (--m6)
         if node_max is not None:
@@ -1502,7 +1504,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             if is_nc(v.ty) or kind(v.ty) in ("mut", "msl") or v.name == "self" and kind(v.ty) != "st":
                 env.locked.add(v.name)
 
-    def m6_body(self, t, env, ctx, d, params, move=False, mult=1, lock=(), ret=True):
+    def m6_body(self, t, env, ctx, d, params, move=False, mult=1, lock=(), ret=True, focus=0.35):
         """A closure body of type t over params [(name, ty)]: (code, opaque). Nothing in it
         moves; a move closure sees only what it can copy in."""
         st = env.copy_state()
@@ -1514,7 +1516,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             if move:
                 self.m6_lock_move(env)
             env.locked |= set(lock)
-            if params and self.chance(0.35):
+            if params and self.chance(focus):
                 # only the parameters (and the globals): no captures
                 gl = set(v.name for v in self.globals)
                 env.locked |= set(v.name for v in env.vars() if v.name not in gl)
@@ -1999,6 +2001,582 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         elif c == 1:
             out.append('%sprintln!("%s mv {:?}", call_once(%s));' % (pad, fname, cl))
         out.append('%sprintln!("%s mv end");' % (pad, fname))
+        return out
+
+    # -- M7: iterators, sorts, HashMap ----------------------------------
+    # An iterator under construction: code, its Item (('v', E) a value, ('r', E) &E,
+    # ('m', E) &mut E; E an integer type), whether it is DoubleEnded and ExactSize in rustc
+    # AND in std-lite (G10: not Copied/Cloned; G19: not FilterMap), and a bound on its length.
+    M7_INTS = ("i32", "u32", "u8", "u16", "i64", "u64", "usize", "i16", "i8")
+    M7_EXACT = ("i32", "u32", "u8", "u16", "usize", "i16", "i8")  # Range<T>: ExactSizeIterator
+
+    class It:
+        def __init__(self, code, item, de, exact, n):
+            self.code, self.item, self.de, self.exact, self.n = code, item, de, exact, n
+            self.own = False  # an iter() of the statement's own array or Vec: iter_mut() works too
+
+    def m7_ty(self):
+        return self.wpick([(4, "i32"), (3, "u32"), (2, "u8"), (2, "u16"), (2, "i64"), (2, "u64"), (2, "usize"),
+                           (1, "i16"), (1, "i8")])
+
+    def m7_lit(self, t, small=False):
+        if small or self.chance(0.6):
+            lo = max(imin(t), -50) if signed(t) else 0
+            return self.int_lit(t, self.r.randint(lo, min(imax(t), 60)))
+        return self.int_lit(t)
+
+    def m7_vec(self, t, env, ctx, out, pad, n=None):
+        """A fresh `let mut vN: Vec<t> = vec![..];` (elements: expressions); its name and length."""
+        n = self.r.randint(0, 8) if n is None else n
+        v = ctx.fresh("w")
+        es = [self.m7_lit(t) if self.chance(0.6) else self.expr(t, env, ctx, 2, True)[0] for _ in range(n)]
+        out.append("%slet mut %s: Vec<%s> = vec![%s];" % (pad, v, t, ", ".join(es)))
+        return v, n
+
+    def m7_source(self, env, ctx, out, pad, t=None, item=None):
+        """A source iterator (setup lines appended to out); t / item: what it must yield."""
+        t = t or self.m7_ty()
+        opts = [(3, "range"), (3, "iter"), (2, "into"), (1, "copied"), (1, "arr")]
+        envs = [v for v in env.vars() if kind(v.ty) in ("sl", "msl", "arr", "hv") and v.ty[1] == t
+                and (kind(v.ty) != "arr" or v.ty[2] <= 64)]
+        if envs:
+            opts.append((2, "env"))
+        if item == "v":
+            opts = [o for o in opts if o[1] in ("range", "into", "copied")]
+        elif item == "r":
+            opts = [o for o in opts if o[1] in ("iter", "arr", "env")]
+        c = self.wpick(opts)
+        if c == "range":
+            lo = self.r.randint(max(imin(t), -20), 20) if signed(t) else self.r.randint(0, 20)
+            n = self.r.randint(0, 8)
+            hi = min(imax(t), lo + n)
+            return self.It("(%s..%s)" % (self.int_lit(t, lo), self.int_lit(t, hi)), ("v", t), True, t in self.M7_EXACT, hi - lo)
+        if c == "env":
+            v = self.pick(envs)
+            n = v.ty[2] if kind(v.ty) == "arr" else 8
+            ctx.budget[0] += n * ctx.mult
+            return self.It("%s.iter()" % v.name, ("r", t), True, True, n)
+        if c == "arr":
+            n = self.r.randint(1, 6)
+            a = ctx.fresh("w")
+            out.append("%slet mut %s: [%s; %d] = [%s];" % (pad, a, t, n, ", ".join(self.m7_lit(t) for _ in range(n))))
+            it = self.It("%s.iter()" % a, ("r", t), True, True, n)
+            it.own = True
+            return it
+        v, n = self.m7_vec(t, env, ctx, out, pad)
+        if c == "iter":
+            it = self.It("%s.iter()" % v, ("r", t), True, True, n)
+            it.own = True
+            return it
+        if c == "into":
+            return self.It("%s.into_iter()" % v, ("v", t), True, True, n)
+        return self.It("%s.iter().@%s<%s>()" % (v, self.pick(["copied", "cloned"]), t), ("v", t), False, False, n)
+
+    def m7_param(self, item, by_ref, ctx, bare=False):
+        """A closure parameter for an Item (by_ref: the closure gets &Item): (pattern, [(name, ty)]).
+        A reference Item's parameter is annotated unless --known-triggers (known bug
+        adapter-item: after take, skip, rev, chain, .. on a slice iterator it is `_`);
+        bare: no annotation (a tuple pattern's element: m7_tuple annotates)."""
+        k, t = item
+        x = ctx.fresh("x")
+        ann = k in ("r", "m") and not self.known_triggers and not bare
+        if k == "m":
+            return (x + ": &mut " + t if ann else x), [(x, ("mut", t))]
+        depth = (1 if k == "r" else 0) + (1 if by_ref else 0)
+        ty = "&" * depth + t
+        if depth == 0:
+            return x, [(x, t)]
+        if depth == 1 and self.chance(0.5):
+            return (x + ": " + ty if ann else x), [(x, ("ref", t))]
+        return "&" * depth + x + (": " + ty if ann else ""), [(x, t)]
+
+    def m7_tuple(self, pats, tys):
+        """A tuple pattern, annotated when an element is a reference (adapter-item)."""
+        p = "(%s)" % ", ".join(pats)
+        if any(t.startswith("&") for t in tys) and not self.known_triggers:
+            p += ": (%s)" % ", ".join(tys)
+        return p
+
+    def m7_item_ty(self, item):
+        return {"v": "", "r": "&", "m": "&mut "}[item[0]] + item[1]
+
+    def m7_fix(self, code, tail_ok):
+        """Copied/Cloned markers: rsc can't take another adapter, a for loop or a by_ref after
+        them (known bug copied-adapter), so unless --known-triggers each is .map(|y: &E| *y)
+        but a trailing one before a consumer that calls nothing else (tail_ok)."""
+        def sub(m):
+            real = ".%s()" % m.group(1)
+            if self.known_triggers or tail_ok and m.end() == len(code):
+                return real
+            return ".map(|y: &%s| *y)" % m.group(2) if m.group(1) == "copied" else ".map(|y: &%s| y.clone())" % m.group(2)
+        return re.sub(r"\.@(copied|cloned)<([a-z0-9]+)>\(\)", sub, code)
+
+    def m7_cl(self, t, item, by_ref, env, ctx, n, ann=False):
+        """|p| body of type t over one Item."""
+        pat, ps = self.m7_param(item, by_ref, ctx)
+        body, _ = self.m6_body(t, env, ctx, 2, ps, mult=max(1, n), ret=False, focus=0.7)
+        if ann and pat == ps[0][0]:
+            pat = "%s: %s" % (pat, self.p.rs(ps[0][1]))
+        return "|%s| %s" % (pat, body)
+
+    def m7_bool_cl(self, item, by_ref, env, ctx, n):
+        return self.m7_cl("bool", item, by_ref, env, ctx, n)
+
+    def m7_adapt(self, it, env, ctx, out, pad):
+        """One adapter on it, or None."""
+        k, t = it.item
+        n = it.n
+        opts = [(4, "map"), (3, "filter"), (1, "filter_map"), (1, "enumerate"), (1, "zip"), (2 if it.de else 0, "rev"),
+                (2, "take"), (2, "skip"), (1, "step_by"), (1, "chain"), (1, "take_while"), (1, "skip_while"),
+                (1, "flat_map"), (2 if k == "r" else 0, "copied"), (1, "peekable"), (1, "sidefx")]
+        if k == "m":
+            opts = [(1, "mutmap")]
+        c = self.wpick(opts)
+        if c == "mutmap":
+            x = ctx.fresh("x")
+            e, _ = self.m6_body(t, env, ctx, 2, [(x, ("mut", t))], mult=max(1, n), ret=False, focus=0.7)
+            xa = x if self.known_triggers else "%s: &mut %s" % (x, t)
+            return self.It("%s.map(|%s| { *%s = %s; *%s })" % (it.code, xa, x, e, x), ("v", t), it.de, it.exact, n)
+        if c == "map":
+            t2 = self.m7_ty() if self.chance(0.6) else t
+            return self.It("%s.map(%s)" % (it.code, self.m7_cl(t2, it.item, False, env, ctx, n)), ("v", t2), it.de, it.exact, n)
+        if c == "sidefx":
+            # a printing map: the calls' order against rustc's (laziness, rev, take, ..)
+            if not self.m6_say(ctx, n):
+                return None
+            x = ctx.fresh("x")
+            xa = x + ": " + self.m7_item_ty(it.item) if k != "v" and not self.known_triggers else x
+            return self.It('%s.map(|%s| { println!("%s fx {:?}", %s); %s })' % (it.code, xa, ctx.fn.name, x, x),
+                           it.item, it.de, it.exact, n)
+        if c == "filter":
+            return self.It("%s.filter(%s)" % (it.code, self.m7_bool_cl(it.item, True, env, ctx, n)), it.item, it.de, False, n)
+        if c == "take_while":
+            return self.It("%s.take_while(%s)" % (it.code, self.m7_bool_cl(it.item, True, env, ctx, n)), it.item, False, False, n)
+        if c == "skip_while":
+            return self.It("%s.skip_while(%s)" % (it.code, self.m7_bool_cl(it.item, True, env, ctx, n)), it.item, False, False, n)
+        if c == "filter_map":
+            t2 = self.m7_ty()
+            pat, ps = self.m7_param(it.item, False, ctx)
+            st = env.copy_state()
+            cnd, _ = self.m6_body("bool", env, ctx, 2, ps, mult=max(1, n), ret=False, focus=0.7)
+            e, _ = self.m6_body(t2, env, ctx, 2, ps, mult=max(1, n), ret=False, focus=0.7)
+            return self.It("%s.filter_map(|%s| if %s { Some(%s) } else { None })" % (it.code, pat, cnd, e),
+                           ("v", t2), False, False, n)
+        if c == "enumerate":
+            t2 = self.m7_ty()
+            i = ctx.fresh("i")
+            pat, ps = self.m7_param(it.item, False, ctx, bare=True)
+            e, _ = self.m6_body(t2, env, ctx, 2, [(i, "usize")] + ps, mult=max(1, n), ret=False, focus=0.7)
+            tp = self.m7_tuple([i, pat], ["usize", self.m7_item_ty(it.item)])
+            return self.It("%s.enumerate().map(|%s| %s)" % (it.code, tp, e), ("v", t2), it.de and it.exact, it.exact, n)
+        if c == "zip":
+            o = self.m7_source(env, ctx, out, pad)
+            t2 = self.m7_ty()
+            pa, psa = self.m7_param(it.item, False, ctx, bare=True)
+            pb, psb = self.m7_param(o.item, False, ctx, bare=True)
+            e, _ = self.m6_body(t2, env, ctx, 2, psa + psb, mult=max(1, n), ret=False, focus=0.7)
+            de = it.de and it.exact and o.de and o.exact
+            tp = self.m7_tuple([pa, pb], [self.m7_item_ty(it.item), self.m7_item_ty(o.item)])
+            return self.It("%s.zip(%s).map(|%s| %s)" % (it.code, o.code, tp, e), ("v", t2), de,
+                           it.exact and o.exact, min(n, o.n))
+        if c == "rev":
+            return self.It("%s.rev()" % it.code, it.item, True, it.exact, n)
+        if c in ("take", "skip"):
+            j = self.r.randint(0, 5)
+            return self.It("%s.%s(%d)" % (it.code, c, j), it.item, it.de and it.exact, it.exact, min(n, j) if c == "take" else n)
+        if c == "step_by":
+            j = self.r.randint(1, 3)
+            return self.It("%s.step_by(%d)" % (it.code, j), it.item, it.de and it.exact, it.exact, n)
+        if c == "chain":
+            if k not in ("v", "r"):
+                return None
+            o = self.m7_source(env, ctx, out, pad, t, k)
+            return self.It("%s.chain(%s)" % (it.code, o.code), it.item, it.de and o.de, False, n + o.n)
+        if c == "flat_map":
+            pat, ps = self.m7_param(it.item, False, ctx)
+            e, _ = self.m6_body("u32", env, ctx, 2, ps, mult=max(1, n), ret=False, focus=0.7)
+            return self.It("%s.flat_map(|%s| 0u32..((%s) & 3))" % (it.code, pat, e), ("v", "u32"), it.de, False, n * 3)
+        if c == "copied":
+            return self.It("%s.@%s<%s>()" % (it.code, self.pick(["copied", "cloned"]), t), ("v", t), False, False, n)
+        if c == "peekable":
+            return self.It("%s.peekable()" % it.code, it.item, it.de, it.exact, n)
+        return None
+
+    def m7_chain(self, env, ctx, out, pad, nmax=4):
+        it = self.m7_source(env, ctx, out, pad)
+        if it.own and self.chance(0.2):
+            it = self.It(it.code[:-len(".iter()")] + ".iter_mut()", ("m", it.item[1]), it.de, it.exact, it.n)
+        for _ in range(self.r.randint(0, nmax) if it.item[0] != "m" else max(1, self.r.randint(0, nmax))):
+            a = self.m7_adapt(it, env, ctx, out, pad)
+            if a:
+                it = a
+        if it.item[0] == "m":
+            it = self.m7_adapt(it, env, ctx, out, pad)
+        return it
+
+    def m7_for_src(self, it):
+        """The iterator a for loop runs over: rsc can't use one holding a closure (known bug
+        for-closure-iter), so unless --known-triggers such a chain is collected first."""
+        it.code = self.m7_fix(it.code, False)
+        if "|" not in it.code or self.known_triggers:
+            return it.code
+        return "%s.collect::<Vec<%s>>()" % (it.code, ("&" if it.item[0] == "r" else "") + it.item[1])
+
+    def m7_val(self, it):
+        """An expression of the Item's value (E) for the code naming it."""
+        return {"v": "%s", "r": "*%s", "m": "*%s"}[it.item[0]]
+
+    def s_m7(self, env, ctx, ind):
+        """An iterator, sort or HashMap statement in a block of its own."""
+        c = self.wpick([(6, "consume"), (4, "for"), (2, "sort"), (3, "map"), (3, "drop"), (1, "peek")])
+        pad = "    " * ind
+        env.push()
+        st = env.copy_state()
+        try:
+            body = getattr(self, "m7_s_" + c)(env, ctx, pad + "    ", ind + 1)
+        finally:
+            env.restore(st)
+            env.pop()
+        if not body:
+            return None
+        return [pad + "{"] + body + [pad + "}"]
+
+    def m7_s_consume(self, env, ctx, pad, ind):
+        if not self.m6_say(ctx, 1):
+            return None
+        out = []
+        it = self.m7_chain(env, ctx, out, pad)
+        k, t = it.item
+        n = max(1, it.n)
+        fname = ctx.fn.name
+        c = self.wpick([(2, "count"), (2, "last"), (2, "nth"), (2, "minmax"), (2, "bykey"), (2, "position"), (2, "find"),
+                        (2, "anyall"), (3, "fold"), (3, "sum"), (1, "product"), (3, "collect"), (1, "string"),
+                        (1, "hashmap"), (1, "hashset"), (1, "for_each"), (1, "byref")])
+        it.code = self.m7_fix(it.code, c in ("count", "last", "nth", "minmax", "bykey", "position", "find", "anyall",
+                                             "fold", "collect"))
+        # a closure the consumer adds itself, over the Item (annotated: adapter-item)
+        xn = ctx.fresh("x")
+        xa = xn + ": " + self.m7_item_ty(it.item) if k != "v" and not self.known_triggers else xn
+        if c == "count":
+            e = "%s.count()" % it.code
+        elif c == "last":
+            e = "%s.last()" % it.code
+        elif c == "nth":
+            e = "%s.nth(%d)" % (it.code, self.r.randint(0, 6))
+        elif c == "minmax":
+            e = "%s.%s()" % (it.code, self.pick(["min", "max"]))
+        elif c == "bykey":
+            kt = self.m7_ty()
+            e = "%s.%s(%s)" % (it.code, self.pick(["min_by_key", "max_by_key"]), self.m7_cl(kt, it.item, True, env, ctx, n))
+        elif c == "position":
+            e = "%s.position(%s)" % (it.code, self.m7_bool_cl(it.item, False, env, ctx, n))
+        elif c == "find":
+            e = "%s.find(%s)" % (it.code, self.m7_bool_cl(it.item, True, env, ctx, n))
+        elif c == "anyall":
+            e = "%s.%s(%s)" % (it.code, self.pick(["any", "all"]), self.m7_bool_cl(it.item, False, env, ctx, n))
+        elif c == "fold":
+            at = self.m7_ty()
+            acc = ctx.fresh("x")
+            pat, ps = self.m7_param(it.item, False, ctx)
+            body, _ = self.m6_body(at, env, ctx, 2, [(acc, at)] + ps, mult=n, ret=False, focus=0.7)
+            e = "%s.fold(%s, |%s, %s| %s)" % (it.code, self.m7_lit(at), acc, pat, body)
+        elif c == "sum":
+            # bounded: std-lite's overflow panic is at its own location, not core's
+            st = self.pick(["i64", "u64"])
+            e = "%s.map(|%s| (%s as %s) & 0xffff).sum::<%s>()" % (it.code, xa, self.m7_val(it) % xn, st, st)
+        elif c == "product":
+            e = "%s.take(4).map(|%s| (%s as u64) & 7 | 1).product::<u64>()" % (it.code, xa, self.m7_val(it) % xn)
+        elif c == "collect":
+            if k == "m":
+                return None
+            e = "%s.collect::<Vec<%s>>()" % (it.code, "_" if self.chance(0.5) else ("&" + t if k == "r" else t))
+        elif c == "string":
+            e = "%s.map(|%s| (b'a' + ((%s as u8) %% 26)) as char).collect::<String>()" % (it.code, xa, self.m7_val(it) % xn)
+        elif c == "hashmap":
+            m, ps = ctx.fresh("hm"), ctx.fresh("w")
+            out.append("%slet %s: HashMap<u8, %s> = %s.map(|%s| (((%s as u8) & 7), %s)).collect();" % (
+                pad, m, t, it.code, xa, self.m7_val(it) % xn, self.m7_val(it) % xn))
+            out.append("%slet mut %s: Vec<(u8, %s)> = %s.iter().map(|(a, b)| (*a, *b)).collect();" % (pad, ps, t, m))
+            out.append("%s%s.sort();" % (pad, ps))
+            out.append('%sprintln!("%s hm {} {:?}", %s.len(), %s);' % (pad, fname, m, ps))
+            return out
+        elif c == "hashset":
+            s, ps = ctx.fresh("hs"), ctx.fresh("w")
+            out.append("%slet %s: HashSet<%s> = %s.map(|%s| %s).collect();" % (pad, s, t, it.code, xa, self.m7_val(it) % xn))
+            out.append("%slet mut %s: Vec<%s> = %s.into_iter().collect();" % (pad, ps, t, s))
+            out.append("%s%s.sort();" % (pad, ps))
+            out.append('%sprintln!("%s hs {:?}", %s);' % (pad, fname, ps))
+            return out
+        elif c == "for_each":
+            if not self.m6_say(ctx, it.n):
+                return None
+            pat, ps = self.m7_param(it.item, False, ctx)
+            body, _ = self.m6_body(self.m7_ty(), env, ctx, 2, ps, mult=n, ret=False, focus=0.7)
+            out.append('%s%s.for_each(|%s| println!("%s fe {:?}", %s));' % (pad, it.code, pat, fname, body))
+            return out
+        else:  # byref: part of it through by_ref(), then the rest
+            if k == "m":
+                return None
+            i = ctx.fresh("it")
+            out.append("%slet mut %s = %s;" % (pad, i, it.code))
+            out.append("%slet %s: Vec<_> = %s.by_ref().take(%d).collect();" % (pad, i + "a", i, self.r.randint(0, 3)))
+            out.append('%sprintln!("%s br {:?} {}", %s, %s.count());' % (pad, fname, i + "a", i))
+            return out
+        out.append('%sprintln!("%s it {:?}", %s);' % (pad, fname, e))
+        return out
+
+    def m7_s_peek(self, env, ctx, pad, ind):
+        if not self.m6_say(ctx, 3):
+            return None
+        out = []
+        it = self.m7_chain(env, ctx, out, pad, 2)
+        if it.item[0] == "m":
+            return None
+        p = ctx.fresh("it")
+        out.append("%slet mut %s = %s.peekable();" % (pad, p, self.m7_fix(it.code, False)))
+        out.append('%sprintln!("%s pk {:?}", %s.peek());' % (pad, ctx.fn.name, p))
+        out.append('%sprintln!("%s pk {:?} {:?}", %s.next(), %s.peek());' % (pad, ctx.fn.name, p, p))
+        out.append('%sprintln!("%s pk {}", %s.count());' % (pad, ctx.fn.name, p))
+        return out
+
+    def m7_s_for(self, env, ctx, pad, ind):
+        """for over an iterator, &v, &mut v or v; the body is ordinary statements, with every
+        outer local read only (the iterator's closures may borrow them)."""
+        out = []
+        c = self.wpick([(4, "chain"), (2, "ref"), (2, "mut"), (2, "val"), (1, "enum")])
+        lab = self.loop_label(ctx)
+        x = ctx.fresh("x")
+        t = self.m7_ty()
+        v = None
+        if c == "chain":
+            it = self.m7_chain(env, ctx, out, pad, 3)
+            if it.item[0] == "m":
+                return None
+            src, var, n = self.m7_for_src(it), Var(x, it.item[1] if it.item[0] == "v" else ("ref", it.item[1]), False, True), it.n
+        elif c == "enum":
+            it = self.m7_chain(env, ctx, out, pad, 2)
+            if it.item[0] == "m":
+                return None
+            i = ctx.fresh("i")
+            env.add(Var(i, "usize", False, True))
+            it.code = self.m7_fix(it.code, False)
+            src, n = "%s.into_iter().enumerate()" % self.m7_for_src(it) if "|" in it.code and not self.known_triggers \
+                else "%s.enumerate()" % it.code, it.n
+            var = Var(x, it.item[1] if it.item[0] == "v" else ("ref", it.item[1]), False, True)
+            x = "(%s, %s)" % (i, x)
+        else:
+            v, n = self.m7_vec(t, env, ctx, out, pad)
+            src = {"ref": "&%s", "mut": "&mut %s", "val": "%s"}[c] % v
+            var = Var(x, {"ref": ("ref", t), "mut": ("mut", t), "val": t}[c], False, True)
+        env.frozen |= set(w.name for w in env.vars())
+        head = "%s%sfor %s in %s {" % (pad, (lab + ": ") if lab else "", x, src)
+        pre = []
+        if c == "mut":
+            pre.append("%s    *%s = %s;" % (pad, var.name, self.m6_body(t, env, ctx, 2, [(var.name, ("mut", t))], mult=max(1, n),
+                                                                    ret=False, focus=0.7)[0]))
+        out += self.loop_body(env, ctx, ind, head, n, var, lab, "for", pre)
+        if v and c != "val" and self.m6_say(ctx):
+            out.append('%sprintln!("%s fv {:?}", %s);' % (pad, ctx.fn.name, v))
+        return out
+
+    def m7_s_sort(self, env, ctx, pad, ind):
+        """sort, sort_unstable, sort_by, sort_by_key, retain, dedup, reverse on a Vec."""
+        if not self.m6_say(ctx, 2):
+            return None
+        out = []
+        t = self.m7_ty()
+        v, n = self.m7_vec(t, env, ctx, out, pad, self.r.randint(0, 12))
+        a, b = ctx.fresh("x"), ctx.fresh("x")
+        for _ in range(self.r.randint(1, 3)):
+            c = self.wpick([(2, "sort"), (1, "unstable"), (2, "by"), (2, "bykey"), (2, "retain"), (1, "dedup"),
+                            (1, "reverse"), (1, "count")])
+            if c == "sort":
+                out.append("%s%s.sort();" % (pad, v))
+            elif c == "unstable":
+                out.append("%s%s.sort_unstable();" % (pad, v))
+            elif c == "by":
+                kt = self.m7_ty()
+                ka, _ = self.m6_body(kt, env, ctx, 2, [(a, ("ref", t))], mult=n * 4, ret=False, focus=0.7)
+                kb = re.sub(r"\b%s\b" % a, b, ka)
+                if self.chance(0.4):
+                    out.append("%s%s.sort_by(|%s, %s| %s.cmp(%s));" % (pad, v, a, b, self.pick([a, b]), b if self.chance(0.5) else a))
+                else:
+                    out.append("%s%s.sort_by(|%s, %s| (%s).cmp(&(%s)));" % (pad, v, a, b, ka, kb))
+            elif c == "bykey":
+                kt = self.m7_ty()
+                out.append("%s%s.sort_by_key(%s);" % (pad, v, self.m7_cl(kt, ("r", t), False, env, ctx, n * 4)))
+            elif c == "retain":
+                out.append("%s%s.retain(%s);" % (pad, v, self.m7_bool_cl(("v", t), True, env, ctx, n)))
+            elif c == "dedup":
+                out.append("%s%s.dedup();" % (pad, v))
+            elif c == "reverse":
+                out.append("%s%s.reverse();" % (pad, v))
+            elif n <= 20:
+                # comparisons as rustc's, in its order, up to 20 elements (std/README.md)
+                cn = ctx.fresh("x")
+                out.append("%slet mut %s = 0u32;" % (pad, cn))
+                out.append("%s%s.sort_by(|%s, %s| { %s += 1; %s.cmp(%s) });" % (pad, v, a, b, cn, b, a))
+                out.append('%sprintln!("%s cmp {}", %s);' % (pad, ctx.fn.name, cn))
+        out.append('%sprintln!("%s so {:?}", %s);' % (pad, ctx.fn.name, v))
+        return out
+
+    def m7_s_map(self, env, ctx, pad, ind):
+        """A HashMap filled by insert, entry().or_insert(_with), and_modify, read by get,
+        contains_key, remove and iteration; printed only sorted or as order-free sums."""
+        if not self.m6_say(ctx, 4):
+            return None
+        out = []
+        fname = ctx.fn.name
+        kt = self.pick(["u8", "i32", "u32", "usize"])
+        vt = self.pick(["i32", "u64", "u16"])
+        msk = {"i32": "0x3fff_ffff", "u64": "0x3fff_ffff_ffff_ffff", "u16": "0x3fff"}[vt]  # (rsc has no wrapping_add)
+        m = ctx.fresh("hm")
+        out.append("%slet mut %s: HashMap<%s, %s> = HashMap::new();" % (pad, m, kt, vt))
+        it = self.m7_chain(env, ctx, out, pad, 2)
+        if it.item[0] == "m":
+            return None
+        x = ctx.fresh("x")
+        xv = Var(x, it.item[1] if it.item[0] == "v" else ("ref", it.item[1]), False, True)
+        key = "((%s as u8) & 7) as %s" % (self.m7_val(it) % x, kt)
+        out.append("%sfor %s in %s {" % (pad, x, self.m7_for_src(it)))
+        env.push()
+        env.add(xv)
+        ctx.mult *= max(1, it.n)
+        for _ in range(self.r.randint(1, 3)):
+            c = self.wpick([(2, "insert"), (2, "entry"), (1, "with"), (1, "modify"), (1, "remove")])
+            val, _ = self.expr(vt, env, ctx, 2, True)
+            if c == "insert":
+                if self.m6_say(ctx):
+                    out.append('%s    println!("%s ins {:?}", %s.insert(%s, %s));' % (pad, fname, m, key, val))
+            elif c == "entry":
+                e = ctx.fresh("x")
+                out.append("%s    let %s = %s.entry(%s).or_insert(%s);" % (pad, e, m, key, self.m7_lit(vt)))
+                out.append("%s    *%s = (*%s & %s) + ((%s) & %s);" % (pad, e, e, msk, val, msk))
+            elif c == "with":
+                body, _ = self.m6_body(vt, env, ctx, 2, [], ret=False, focus=0.7)
+                out.append("%s    %s.entry(%s).or_insert_with(|| %s);" % (pad, m, key, body))
+            elif c == "modify":
+                y = ctx.fresh("x")
+                out.append("%s    %s.entry(%s).and_modify(|%s| *%s = (*%s & (%s >> 2)) * 3).or_insert(%s);" % (
+                    pad, m, key, y, y, y, msk, val))
+            else:
+                if self.m6_say(ctx):
+                    out.append('%s    println!("%s rm {:?}", %s.remove(&(%s)));' % (pad, fname, m, key))
+        ctx.mult //= max(1, it.n)
+        env.pop()
+        out.append("%s}" % pad)
+        q = self.int_lit(kt, self.r.randint(0, 7))
+        out.append('%sprintln!("%s hm {} {:?} {}", %s.len(), %s.get(&%s), %s.contains_key(&%s));' % (pad, fname, m, m, q, m, q))
+        ps = ctx.fresh("w")
+        c = self.r.randint(0, 3)
+        if c == 0:
+            out.append("%slet mut %s: Vec<(%s, %s)> = %s.iter().map(|(a, b)| (*a, *b)).collect();" % (pad, ps, kt, vt, m))
+        elif c == 1:
+            out.append("%sfor (_, v) in %s.iter_mut() {" % (pad, m))
+            out.append("%s    *v = (*v & %s) + 1;" % (pad, msk))
+            out.append("%s}" % pad)
+            out.append("%slet mut %s: Vec<(%s, %s)> = %s.into_iter().collect();" % (pad, ps, kt, vt, m))
+        elif c == 2:
+            out.append("%slet mut %s: Vec<%s> = %s.keys().copied().collect();" % (pad, ps, kt, m))
+        else:
+            s = ctx.fresh("x")
+            out.append("%slet mut %s = 0u64;" % (pad, s))
+            out.append("%sfor (k, v) in &%s {" % (pad, m))
+            out.append("%s    %s += *k as u64 * 1000 + (*v as u64 & 0xffff);" % (pad, s))
+            out.append("%s}" % pad)
+            out.append("%slet mut %s: Vec<u64> = vec![%s, %s.values().map(|v| *v as u64 & 0xffff).sum::<u64>()];" % (pad, ps, s, m))
+        out.append("%s%s.sort();" % (pad, ps))
+        out.append('%sprintln!("%s hm {:?}", %s);' % (pad, fname, ps))
+        return out
+
+    def m7_s_drop(self, env, ctx, pad, ind):
+        """Tk (and Tw) values in a Vec, consumed partway through adapters: which drop when."""
+        if not self.m6_say(ctx, 14):
+            return None
+        out = []
+        fname = ctx.fn.name
+        n = self.r.randint(0, 6)
+        v = ctx.fresh("w")
+        if self.chance(0.15):
+            ws = ["Tw { a: Tk { id: %d }, b: Tk { id: %d }, n: %d }" % (self.m6_tk(), self.m6_tk(), self.r.randint(0, 9))
+                  for _ in range(n)]
+            out.append("%slet %s: Vec<Tw> = vec![%s];" % (pad, v, ", ".join(ws)))
+            f = self.pick(["a", "b"])
+            out.append("%slet %s: Vec<Tk> = %s.into_iter().map(|w| w.%s).collect();" % (pad, v + "k", v, f))
+            out.append('%sprintln!("%s tw {:?}", %s.iter().map(|t| t.id).collect::<Vec<u32>>());' % (pad, fname, v + "k"))
+            return out
+        if self.chance(0.5):
+            base = self.m6_tk()
+            self.tkid += n
+            out.append("%slet mut %s: Vec<Tk> = (%du32..%du32).map(|i| Tk { id: i }).collect();" % (pad, v, base, base + n))
+        else:
+            out.append("%slet mut %s: Vec<Tk> = vec![%s];" % (pad, v, ", ".join(self.m6_tk_lit() for _ in range(n))))
+        j = self.r.randint(0, 4)
+        m = self.r.randint(0, 4)
+        c = self.r.randint(0, 16)
+        cnd = "t.id %% %d == %d" % (self.r.randint(2, 3), self.r.randint(0, 1))
+        if c == 0:
+            i = ctx.fresh("it")
+            out.append("%slet mut %s = %s.into_iter();" % (pad, i, v))
+            out.append('%sprintln!("%s dr {:?}", %s.next().map(|t| t.id));' % (pad, fname, i))
+            out.append("%sdrop(%s);" % (pad, i))
+        elif c == 1:
+            out.append('%sprintln!("%s dr {}", %s.into_iter().filter(|t| %s).count());' % (pad, fname, v, cnd))
+        elif c == 2:
+            out.append("%slet f = %s.into_iter().find(|t| %s);" % (pad, v, cnd))
+            out.append('%sprintln!("%s dr {:?}", match &f { Some(t) => t.id, None => 0 });' % (pad, fname))
+        elif c == 3:
+            out.append('%sprintln!("%s dr {:?}", %s.into_iter().nth(%d).map(|t| t.id));' % (pad, fname, v, j))
+        elif c == 4:
+            out.append('%sprintln!("%s dr {:?}", %s.into_iter().skip(%d).take(%d).map(|t| t.id).collect::<Vec<u32>>());' % (
+                pad, fname, v, j, m))
+        elif c == 5:
+            out.append('%s%s.into_iter().rev().take(%d).for_each(|t| println!("%s dr {}", t.id));' % (pad, v, j, fname))
+        elif c == 6:
+            out.append("%s%s.retain(|t| %s);" % (pad, v, cnd))
+            out.append('%sprintln!("%s dr {}", %s.len());' % (pad, fname, v))
+        elif c == 7:
+            out.append("%s%s.sort_by_key(|t| (t.id * 7) %% 5);" % (pad, v))
+            out.append('%sprintln!("%s dr {:?}", %s.iter().map(|t| t.id).collect::<Vec<u32>>());' % (pad, fname, v))
+        elif c == 8:
+            w = ctx.fresh("w")
+            out.append("%slet %s: Vec<Tk> = vec![%s];" % (pad, w, ", ".join(self.m6_tk_lit() for _ in range(self.r.randint(0, 4)))))
+            out.append('%sprintln!("%s dr {}", %s.into_iter().zip(%s.into_iter()).take(%d).count());' % (pad, fname, v, w, j))
+        elif c == 9:
+            w = ctx.fresh("w")
+            out.append("%slet %s: Vec<Tk> = vec![%s];" % (pad, w, ", ".join(self.m6_tk_lit() for _ in range(self.r.randint(0, 4)))))
+            out.append('%sprintln!("%s dr {}", %s.into_iter().chain(%s.into_iter()).skip(%d).take(%d).map(|t| t.id).sum::<u32>());' % (
+                pad, fname, v, w, j, m))
+        elif c == 10:
+            i = ctx.fresh("it")
+            out.append("%slet mut %s = %s.into_iter().peekable();" % (pad, i, v))
+            out.append('%sprintln!("%s dr {:?}", %s.peek().map(|t| t.id));' % (pad, fname, i))
+            out.append("%sdrop(%s);" % (pad, i))
+        elif c == 11:
+            out.append("%sfor t in %s {" % (pad, v))
+            out.append("%s    if %s {" % (pad, cnd))
+            out.append("%s        break;" % pad)
+            out.append("%s    }" % pad)
+            out.append('%s    println!("%s dr {}", t.id);' % (pad, fname))
+            out.append("%s}" % pad)
+        elif c == 12:
+            out.append('%sprintln!("%s dr {:?}", %s.into_iter().last().map(|t| t.id));' % (pad, fname, v))
+        elif c == 13:
+            out.append('%sprintln!("%s dr {:?}", %s.into_iter().%s(|t| t.id %% 3).map(|t| t.id));' % (
+                pad, fname, v, self.pick(["max_by_key", "min_by_key"])))
+        elif c == 14:
+            out.append('%sprintln!("%s dr {:?}", %s.into_iter().map(|t| t.id + 1).collect::<Vec<u32>>());' % (pad, fname, v))
+        elif c == 15:
+            w = ctx.fresh("w")
+            out.append("%slet %s: Vec<Tk> = %s.into_iter().filter_map(|t| if %s { Some(t) } else { None }).collect();" % (
+                pad, w, v, cnd))
+            out.append('%sprintln!("%s dr {}", %s.len());' % (pad, fname, w))
+        else:
+            i = ctx.fresh("it")
+            out.append("%slet mut %s = %s.into_iter();" % (pad, i, v))
+            out.append("%slet %s: Vec<Tk> = %s.by_ref().take(%d).collect();" % (pad, i + "a", i, j))
+            out.append('%sprintln!("%s dr {} {}", %s.len(), %s.count());' % (pad, fname, i + "a", i))
+        out.append('%sprintln!("%s dr end");' % (pad, fname))
         return out
 
     def gen_globals(self):
@@ -3137,7 +3715,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                         (1, "iflet"), (1, "letelse"), (2, "callstmt"), (1, "brk"), (1, "ret"), (1, "q"),
                         (1, "assert"), (1, "slice_match"), (0 if deep else 1, "whilelet"), (1 if ctx.depth == 0 else 0, "nested_fn"),
                         (1, "rem"), (1, "rangehaz"), (2 if self.conv else 0, "into")] +
-                       ([(4, "nc_let"), (4, "nc_use")] if self.drop else []) + ([(4, "m6")] if self.m6 else []))
+                       ([(4, "nc_let"), (4, "nc_use")] if self.drop else []) + ([(4, "m6")] if self.m6 else []) + ([(6, "m7")] if self.m7 else []))
         try:
             m = getattr(self, "s_" + c)
         except AttributeError:
@@ -4088,6 +4666,8 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             self.gen_fn(i)
         main = self.gen_main()
         o = ["// fuzz seed %s hazard %s" % (self.seed, self.hazard)]
+        if self.m7:
+            o.append("use std::collections::HashMap;\nuse std::collections::HashSet;\n")
         o += self.emit_types()
         o += self.emit_nc_types()
         if self.m5:
@@ -4140,10 +4720,11 @@ def main(argv):
     ap.add_argument("--conv", action="store_true", help="Default, From/Into, ? through a From error conversion")
     ap.add_argument("--node-max", type=int, default=None, help="nodes in one expression (NODE_MAX); 0: no bound")
     ap.add_argument("--m6", action="store_true", help="closures: captures, Fn/FnMut/FnOnce through generics, drop order")
+    ap.add_argument("--m7", action="store_true", help="iterators, sorts, HashMap (implies --m6)")
     a = ap.parse_args(argv[1:])
     sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
                          a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv,
-                         node_max=a.node_max, m6=a.m6).generate())
+                         node_max=a.node_max, m6=a.m6, m7=a.m7).generate())
 
 
 if __name__ == "__main__":
