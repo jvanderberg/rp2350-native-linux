@@ -22,7 +22,7 @@ so a reduction can't make a loop infinite.
 import re
 
 BATCH = 24
-COUNTER = re.compile(r"^\s*k\d+ \+= 1;$")
+COUNTER = re.compile(r"^\s*(?:k\d+ \+= 1|o\d+ = if n\d+ == 0 \{ None \} else \{ Some\(n\d+ - 1\) \});$")
 GUARD = re.compile(r"^\s*if k\d+ > \d+ \{$")
 HEADER = re.compile(r"^\s*(?:'l\d+: )?(?:if |for |while |loop \{|\} else if |else )")
 
