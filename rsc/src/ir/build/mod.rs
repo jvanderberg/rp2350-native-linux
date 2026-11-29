@@ -1452,11 +1452,21 @@ impl<'a> B<'a> {
             ExprKind::MethodCall(mc) => self.method_call(dest, e, mc),
             ExprKind::Block(b, label) => {
                 if label.is_some() {
+                    // a `break` goes through `brk`: the tail's temporaries
+                    // that outlive the block (edition 2021) are live after
+                    // it on every path, so a break makes their storage live
+                    // (they are uninitialized there: no drop)
+                    let brk = self.new_block();
                     let exit = self.new_block();
                     let depth = self.scope_depth();
-                    self.loops.push(LoopFrame { expr: e, brk: exit, cont: None, dest: dest.clone(), depth });
-                    self.block_into(dest, b);
+                    self.loops.push(LoopFrame { expr: e, brk, cont: None, dest: dest.clone(), depth });
+                    let moved = self.block_into(dest, b);
                     self.loops.pop();
+                    self.goto(exit, span);
+                    self.cur = brk;
+                    for l in moved {
+                        self.stmt(StmtKind_::StorageLive(l), span);
+                    }
                     self.goto(exit, span);
                     self.cur = exit;
                 } else {
@@ -1466,9 +1476,10 @@ impl<'a> B<'a> {
             ExprKind::If(c, then, els) => {
                 let else_bb = self.new_block();
                 let join = self.new_block();
-                // Edition 2021: an `if let`'s scrutinee temporaries live to
-                // the end of the whole `if`, else branch included (2024:
-                // they are dropped before it)
+                // Edition 2021: an `if let`'s scrutinee temporaries live
+                // through the whole `if`, else branch included, to the end
+                // of the enclosing terminating scope (2024: they are
+                // dropped before the else branch)
                 let long = self.s.opts.edition == crate::syntax::Edition::E2021 && self.has_let(c);
                 let d0 = self.scope_depth();
                 let m0 = self.ext_made.len();
@@ -1496,14 +1507,24 @@ impl<'a> B<'a> {
                 let then_end = (self.cur, m0, self.ext_made.len());
                 self.cur = else_bb;
                 match els {
-                    Some(x) => self.expr_into(dest, x),
+                    // the `else` branch is a terminating scope, as `then`:
+                    // its tail's temporaries are dropped at its end, not at
+                    // the end of the enclosing statement
+                    Some(x) => {
+                        self.push_scope();
+                        self.expr_into(dest, x);
+                        self.pop_scope(span);
+                    }
                     None => self.assign(dest, Rvalue::Use(self.c_unit()), span),
                 }
                 let else_end = (self.cur, then_end.2, self.ext_made.len());
                 self.join_branches(&[then_end, else_end], join, span);
                 self.cur = join;
                 if long {
-                    self.pop_scope(span);
+                    // the `if` itself is no terminating scope: as a match
+                    // scrutinee's, the temporaries live on in the enclosing
+                    // one (to the end of the statement)
+                    self.scope_marks.pop();
                 }
             }
             ExprKind::Match(scrut, arms) => self.match_expr(dest, e, scrut, arms),
@@ -1975,7 +1996,8 @@ impl<'a> B<'a> {
 
     // ------------------------------------------------------------ blocks and statements
 
-    pub fn block_into(&mut self, dest: Place, b: BlockId) {
+    /// Returns the tail's temporaries that outlive the block (2021).
+    pub fn block_into(&mut self, dest: Place, b: BlockId) -> Vec<Local> {
         let blk = self.ast[b];
         let end = Sp { lo: blk.sp.hi.saturating_sub(1), hi: blk.sp.hi };
         self.push_scope();
@@ -1996,7 +2018,8 @@ impl<'a> B<'a> {
             Vec::new()
         };
         self.pop_scope(end);
-        self.scope_locals.extend(moved);
+        self.scope_locals.extend(moved.iter().copied());
+        moved
     }
 
     /// A block whose value is `()` and unused (loop bodies).
