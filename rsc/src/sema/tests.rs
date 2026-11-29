@@ -2446,3 +2446,39 @@ fn closure_if_without_else() {
     }
     assert!(!codes("fn main() { let x: i32 = if true { 1 }; }").is_empty());
 }
+
+/// G28 (L): `&A == &B` through `A: PartialEq<B>` past equal references;
+/// pointees with no such impl are still rejected.
+#[test]
+fn ref_eq_mixed_pointees() {
+    let ok = "fn main() { let s = String::from(\"a\"); let t: &str = \"a\"; let _ = (&s == t, &s == &t, \"a\" == &s, &s != \"b\"); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    assert!(!codes("fn main() { let a = 1u8; let b = \"x\"; let _ = &a == &b; }").is_empty());
+}
+
+/// G9 (L): coherence compares two impls' headers with each impl's own
+/// parameters: `Ext<T> for V<T>` beside `Ext<&T> for V<T>` don't overlap
+/// (T = &T can't hold); `Tr for V<T>` beside `Tr for V<u8>` do.
+#[test]
+fn coherence_params_apart() {
+    let ok = "trait Ext<A> { fn ext(&mut self, a: A); }\nstruct V<T>(T);\nimpl<T> Ext<T> for V<T> { fn ext(&mut self, a: T) {} }\nimpl<'a, T: Copy + 'a> Ext<&'a T> for V<T> { fn ext(&mut self, a: &'a T) {} }\nfn main() { let mut v = V(1u8); v.ext(2u8); v.ext(&3u8); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    for bad in ["trait Tr {}\nstruct V<T>(T);\nimpl<T> Tr for V<T> {}\nimpl Tr for V<u8> {}\nfn main() {}", "trait Tr {}\nimpl<T> Tr for (T, T) {}\nimpl<U> Tr for (U, u8) {}\nfn main() {}"] {
+        assert_eq!(codes(bad), ["E0119"], "{}", bad);
+    }
+}
+
+/// `&mut Vec<{integer}>: IntoIterator` beside std's blanket impl for an
+/// Iterator: `impl Iterator for &mut I` needs `Vec<_>: Iterator`, which
+/// fails, so the blanket impl is no candidate (rustc's nested evaluation;
+/// a regression once std restored that impl).
+#[test]
+fn for_mut_ref_beside_blanket() {
+    for src in [
+        "fn main() { let mut v = vec![1]; for x in &mut v { *x += 10; } }",
+        "fn f(v: &mut Vec<i32>) { for x in v { *x += 1; } }\nfn main() {}",
+        "fn main() { let mut v = vec![1]; for x in &mut v { assert_eq!(x, &mut 1); } }",
+    ] {
+        assert!(codes(src).is_empty(), "{}: {:?}", src, codes(src));
+    }
+}
