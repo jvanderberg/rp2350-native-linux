@@ -71,12 +71,23 @@ def kind(t):
     return t if isinstance(t, str) else t[0]
 
 
+# non-Copy kinds (--drop): ('d', D) a struct with a Drop impl, ('h', H) a struct
+# holding them, ('od', D) Option<D>, ('m', M) an enum with D payloads
+NC = ("d", "h", "od", "m")
+
+
+def is_nc(t):
+    return not isinstance(t, str) and t[0] in NC
+
+
 class Prog:
     """The user types: structs {name: (tuple_struct, [(field, ty)])}, enums {name: [(variant, kind, payload)]}."""
 
     def __init__(self):
         self.structs = {}
         self.enums = {}
+        self.ncs = {}  # name -> (kind 'd'|'h', [(field, ty)], has_drop)
+        self.ncenums = {}  # name -> [(variant, kind, payload)]
 
     def rs(self, t):
         k = kind(t)
@@ -87,8 +98,10 @@ class Prog:
             return "(" + inner[0] + ",)" if len(inner) == 1 else "(" + ", ".join(inner) + ")"
         if k == "arr":
             return "[%s; %d]" % (self.rs(t[1]), t[2])
-        if k in ("st", "en"):
+        if k in ("st", "en", "d", "h", "m"):
             return t[1]
+        if k == "od":
+            return "Option<%s>" % t[1]
         if k == "opt":
             return "Option<%s>" % self.rs(t[1])
         if k == "res":
@@ -124,6 +137,7 @@ class Prog:
 class Var:
     def __init__(self, name, ty, mut=False, opaque=True):
         self.name, self.ty, self.mut, self.opaque = name, ty, mut, opaque
+        self.loopdepth = None
 
 
 class Fn:
@@ -142,6 +156,8 @@ class Env:
         self.frames = [list(globals_)]
         self.frozen = set()
         self.locked = set()
+        self.dead = set()  # moved non-Copy locals (a move is never undone)
+        self.loopdepth = 0
 
     def push(self):
         self.frames.append([])
@@ -151,6 +167,9 @@ class Env:
 
     def add(self, v):
         # shadowing: the newest wins
+        if getattr(v, "loopdepth", None) is None:
+            v.loopdepth = self.loopdepth
+        self.dead.discard(v.name)
         self.frames[-1].append(v)
 
     def vars(self):
@@ -158,7 +177,7 @@ class Env:
         for fr in self.frames:
             for v in fr:
                 seen[v.name] = v
-        return [v for v in seen.values() if v.name not in self.locked]
+        return [v for v in seen.values() if v.name not in self.locked and v.name not in self.dead]
 
     def copy_state(self):
         return (set(self.frozen), set(self.locked))
@@ -177,6 +196,7 @@ class Ctx:
         self.n = 0
         self.depth = 0
         self.budget = budget
+        self.no_move = 0  # >0: no moves (format arguments, guards)
 
     def fresh(self, p="v"):
         self.n += 1
@@ -184,8 +204,10 @@ class Ctx:
 
 
 class Gen:
-    def __init__(self, seed, size=1.0, hazard=None, m5=False):
+    def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None):
         self.r = random.Random(seed)
+        self.drop = random.Random(seed ^ 0x5eed).random() < 0.5 if drop is None else drop
+        self.did = 0
         self.seed = seed
         self.size = size
         self.hazard = hazard if hazard is not None else self.r.choice([0.0, 0.0, 0.01, 0.03, 0.08])
@@ -251,6 +273,8 @@ class Gen:
     def param_ty(self):
         c = self.wpick([(12, "val"), (2, "ref"), (2, "mut"), (2, "sl"), (1, "msl")])
         t = self.value_ty()
+        if self.drop and self.chance(0.25):
+            t = self.nc_ty()
         if c == "val":
             return t
         if c in ("sl", "msl"):
@@ -296,6 +320,206 @@ class Gen:
                 vs.append(("V%d" % j, "unit", []))
             self.p.enums[name] = vs
             self.p.discs[name] = ds
+
+    def gen_nc_types(self):
+        """Drop types: D (id, v, a Drop impl that prints), H holding D, Option<D>, M with D payloads."""
+        for i in range(self.r.randint(1, 3)):
+            self.p.ncs["D%d" % i] = ("d", [("id", "u32"), ("v", self.scalar_ty())], True)
+        ds = sorted(self.p.ncs)
+        for i in range(self.r.randint(0, 2)):
+            fields = []
+            for j in range(self.r.randint(1, 4)):
+                c = self.r.randint(0, 3)
+                t = ("d", self.pick(ds)) if c == 0 else ("od", self.pick(ds)) if c == 1 else self.scalar_ty() if c == 2 else self.value_ty(1)
+                fields.append(("g%d" % j, t))
+            if not any(is_nc(t) for _, t in fields):
+                fields.append(("g%d" % len(fields), ("d", self.pick(ds))))
+            self.p.ncs["H%d" % i] = ("h", fields, self.chance(0.4))
+        for i in range(self.r.randint(0, 2)):
+            vs = [("A", "tup", [("0", ("d", self.pick(ds)))]), ("B", "tup", [("0", "u32")]), ("C", "unit", [])]
+            if self.chance(0.5):
+                vs.append(("R", "rec", [("d", ("d", self.pick(ds))), ("x", "i32")]))
+            self.p.ncenums["M%d" % i] = vs
+
+    def nc_ty(self):
+        c = self.wpick([(4, "d"), (2, "od"), (2, "h"), (1, "m")])
+        if c == "h":
+            hs = [n for n in self.p.ncs if self.p.ncs[n][0] == "h"]
+            if hs:
+                return ("h", self.pick(sorted(hs)))
+        if c == "m" and self.p.ncenums:
+            return ("m", self.pick(sorted(self.p.ncenums)))
+        ds = sorted(n for n in self.p.ncs if self.p.ncs[n][0] == "d")
+        return ("od" if c == "od" else "d", self.pick(ds))
+
+    def emit_nc_types(self):
+        o = []
+        for name in sorted(self.p.ncs):
+            k, fields, has_drop = self.p.ncs[name]
+            o.append("struct %s {" % name)
+            for f, t in fields:
+                o.append("    %s: %s," % (f, self.p.rs(t)))
+            o.append("}")
+            o.append("")
+            if has_drop:
+                scal = [f for f, t in fields if isinstance(t, str)]
+                o.append("impl Drop for %s {" % name)
+                o.append("    fn drop(&mut self) {")
+                o.append('        println!("drop %s%s"%s);' % (name, " {}" * len(scal), "".join(", self.%s" % f for f in scal)))
+                o.append("    }")
+                o.append("}")
+                o.append("")
+        for name in sorted(self.p.ncenums):
+            o.append("enum %s {" % name)
+            for v, k, payload in self.p.ncenums[name]:
+                if k == "unit":
+                    o.append("    %s," % v)
+                elif k == "tup":
+                    o.append("    %s(%s)," % (v, ", ".join(self.p.rs(t) for _, t in payload)))
+                else:
+                    o.append("    %s { %s }," % (v, ", ".join("%s: %s" % (f, self.p.rs(t)) for f, t in payload)))
+            o.append("}")
+            o.append("")
+        return o
+
+    def nc_lit(self, t, env, ctx):
+        """A constructor of a non-Copy type (its D parts get fresh ids: the drops say which)."""
+        k = kind(t)
+        if ctx is not None:
+            ctx.budget[1] += ctx.mult
+        if k == "d":
+            self.did += 1
+            vt = self.p.ncs[t[1]][1][1][1]
+            return "%s { id: %d, v: %s }" % (t[1], self.did, self.expr(vt, env, ctx, 2, False)[0] if ctx else self.lit(vt, False))
+        if k == "od":
+            if self.chance(0.3):
+                return "None"
+            return "Some(%s)" % self.nc_expr(("d", t[1]), env, ctx, 2)
+        if k == "h":
+            return "%s { %s }" % (t[1], ", ".join("%s: %s" % (f, self.expr(ft, env, ctx, 2, False)[0]) for f, ft in self.p.ncs[t[1]][1]))
+        v, vk, payload = self.pick(self.p.ncenums[t[1]])
+        if vk == "unit":
+            return "%s::%s" % (t[1], v)
+        if vk == "tup":
+            return "%s::%s(%s)" % (t[1], v, ", ".join(self.expr(pt, env, ctx, 2, False)[0] for _, pt in payload))
+        return "%s::%s { %s }" % (t[1], v, ", ".join("%s: %s" % (f, self.expr(pt, env, ctx, 2, False)[0]) for f, pt in payload))
+
+    def movable(self, env, ctx, t):
+        """Locals of type t that may be moved here: not in a loop deeper than their declaration."""
+        if ctx.no_move:
+            return []
+        return [v for v in env.vars() if v.ty == t and v.loopdepth == env.loopdepth and v.name not in env.frozen]
+
+    def nc_expr(self, t, env, ctx, d):
+        c = self.wpick([(4, "lit"), (3, "move"), (2, "call"), (1 if d < 2 else 0, "if")])
+        if c == "move":
+            vs = self.movable(env, ctx, t)
+            if vs:
+                v = self.pick(vs)
+                env.dead.add(v.name)
+                return v.name
+        if c == "call":
+            r = self.call_expr(t, env, ctx, d)
+            if r:
+                return r
+        if c == "if":
+            cnd, _ = self.bool_expr(env, ctx, 2)
+            a = self.nc_expr(t, env, ctx, d + 1)
+            b = self.nc_expr(t, env, ctx, d + 1)
+            return "if %s { %s } else { %s }" % (cnd, a, b)
+        return self.nc_lit(t, env, ctx)
+
+    def s_nc_let(self, env, ctx, ind):
+        pad = "    " * ind
+        t = self.nc_ty()
+        e = self.nc_expr(t, env, ctx, 0)
+        name = ctx.fresh()
+        mut = self.chance(0.5)
+        env.add(Var(name, t, mut, False))
+        return ["%slet %s%s: %s = %s;" % (pad, "mut " if mut else "", name, self.p.rs(t), e)]
+
+    def s_nc_use(self, env, ctx, ind):
+        """A move, a reassignment (dropping the old value), or a match on a non-Copy local."""
+        pad = "    " * ind
+        nvs = [v for v in env.vars() if is_nc(v.ty)]
+        c = self.wpick([(2, "drop"), (2, "rename"), (1, "let_"), (3, "assign"), (3, "match")])
+        if c in ("drop", "rename"):
+            vs = [v for v in self.movable(env, ctx, None) if False] or [v for v in nvs if v in self.movable(env, ctx, v.ty)]
+            if not vs:
+                return None
+            v = self.pick(vs)
+            env.dead.add(v.name)
+            if c == "drop":
+                return ["%sdrop(%s);" % (pad, v.name)]
+            name = ctx.fresh()
+            mut = self.chance(0.4)
+            env.add(Var(name, v.ty, mut, False))
+            return ["%slet %s%s: %s = %s;" % (pad, "mut " if mut else "", name, self.p.rs(v.ty), v.name)]
+        if c == "let_" and nvs:
+            # `let _ = x;` moves nothing
+            return ["%slet _ = %s;" % (pad, self.pick(nvs).name)]
+        if c == "assign":
+            t = self.nc_ty()
+            e = self.nc_expr(t, env, ctx, 0)  # first: what it moves can't be the place
+            ps = [p for p, _ in self.places(env, t, ctx, mutable=True) if self._assignable(p, env)]
+            if not ps:
+                return None
+            return ["%s%s = %s;" % (pad, self.pick(ps), e)]
+        # match on Option<D> or M: by reference (the root is locked in the arms) or by value (a move)
+        vs = [v for v in nvs if kind(v.ty) in ("od", "m")]
+        if not vs:
+            return None
+        v = self.pick(vs)
+        by_value = v in self.movable(env, ctx, v.ty) and self.chance(0.5)
+        st = env.copy_state()
+        if by_value:
+            env.dead.add(v.name)
+            scrut = v.name
+        else:
+            env.locked.add(v.name)
+            scrut = "&" + v.name
+        arms = []
+        if kind(v.ty) == "od":
+            alts = [("Some", ("d", v.ty[1])), ("None", None)]
+            for name, bt in alts:
+                if bt is None:
+                    arms.append(("None", []))
+                else:
+                    b = ctx.fresh("p")
+                    arms.append(("Some(%s)" % b, [Var(b, bt if by_value else ("ref", bt), False, False)]))
+        else:
+            for vn, vk, payload in self.p.ncenums[v.ty[1]]:
+                if vk == "unit":
+                    arms.append(("%s::%s" % (v.ty[1], vn), []))
+                elif self.chance(0.2):
+                    arms.append(("%s::%s %s" % (v.ty[1], vn, "(..)" if vk == "tup" else "{ .. }"), []))
+                else:
+                    bs, parts = [], []
+                    for f, pt in payload:
+                        b = ctx.fresh("p")
+                        bs.append(Var(b, pt if by_value or not is_nc(pt) and False else ("ref", pt), False, False))
+                        parts.append(b if vk == "tup" else "%s: %s" % (f, b))
+                    if by_value:
+                        for x in bs:
+                            x.ty = x.ty[1] if kind(x.ty) == "ref" else x.ty
+                    arms.append(("%s::%s%s" % (v.ty[1], vn, "(%s)" % ", ".join(parts) if vk == "tup" else " { %s }" % ", ".join(parts)), bs))
+            if self.chance(0.3) and len(arms) > 1:
+                arms = arms[:-1] + [("_", [])]
+        lines = ["%smatch %s {" % (pad, scrut)]
+        ctx.depth += 1
+        for pat, bs in arms:
+            env.push()
+            for b in bs:
+                env.add(b)
+            body = self.block(env, ctx, self.r.randint(0, 2), ind + 2)
+            env.pop()
+            lines.append("%s    %s => {" % (pad, pat))
+            lines += body
+            lines.append("%s    }" % pad)
+        ctx.depth -= 1
+        lines.append("%s}" % pad)
+        env.restore(st)
+        return lines
 
     def gen_globals(self):
         """consts and statics of literal values: read-only, not parameter-derived."""
@@ -448,7 +672,7 @@ class Gen:
             dcode = "(*%s)" % code if d == 0 and self.chance(0.3) else code
             if inner == t:
                 res.append(("*" + code if d == 0 else "(*%s)" % code, v.opaque))
-            if kind(inner) in ("st", "tup", "arr"):
+            if kind(inner) in ("st", "tup", "arr", "d", "h"):
                 self._fields(dcode, inner, v, t, res, mutable or k == "mut", env, ctx, d + 1, through_ref=True, can_write=(k == "mut"))
             return
         if k in ("sl", "msl"):
@@ -463,7 +687,7 @@ class Gen:
                     if d < 2:
                         self._fields(ic, vt[1], v, t, res, mutable, env, ctx, d + 1, through_ref=True, can_write=(k == "msl"))
             return
-        if k in ("st", "tup", "arr"):
+        if k in ("st", "tup", "arr", "d", "h"):
             self._fields(code, vt, v, t, res, mutable, env, ctx, d + 1, through_ref=False, can_write=v.mut)
 
     def _fields(self, code, vt, v, t, res, mutable, env, ctx, d, through_ref, can_write):
@@ -476,6 +700,8 @@ class Gen:
             subs = [("%s.%s" % (code, f), ft) for f, ft in fields]
         elif k == "tup":
             subs = [("%s.%d" % (code, i), ft) for i, ft in enumerate(vt[1:])]
+        elif k in ("d", "h"):
+            subs = [("%s.%s" % (code, f), ft) for f, ft in self.p.ncs[vt[1]][1]]
         elif k == "arr":
             if d > 2:
                 return
@@ -486,7 +712,7 @@ class Gen:
         for sc, st in subs:
             if st == t:
                 res.append((sc, v.opaque))
-            if kind(st) in ("st", "tup", "arr") and d < 3:
+            if kind(st) in ("st", "tup", "arr", "d", "h") and d < 3:
                 self._fields(sc, st, v, t, res, mutable, env, ctx, d + 1, through_ref, can_write)
 
     def index_expr(self, env, ctx, len_code, n, exclude=None):
@@ -513,6 +739,8 @@ class Gen:
         k = kind(t)
         if isinstance(t, str):
             return self.lit(t, suffix)
+        if is_nc(t):
+            return self.nc_lit(t, env, ctx)
         if k == "tup":
             items = [self.expr(x, env, ctx, 3, True)[0] for x in t[1:]]
             return "(" + items[0] + ",)" if len(items) == 1 else "(" + ", ".join(items) + ")"
@@ -556,6 +784,8 @@ class Gen:
         """An expression of type t. suffix: literal leaves need a type suffix."""
         if self.const_mode:
             return self.lit_expr(t, env, ctx, suffix), False
+        if is_nc(t):
+            return self.nc_expr(t, env, ctx, d), True
         if d >= 3 or self.chance(0.25 + 0.15 * d):
             return self.leaf(t, env, ctx, suffix)
         if is_int(t):
@@ -902,7 +1132,9 @@ class Gen:
         env.push()
         for b in binds:
             env.add(b)
+        ctx.no_move += 1
         g = self.bool_expr(env, ctx, 2)
+        ctx.no_move -= 1
         env.pop()
         return g
 
@@ -1047,7 +1279,8 @@ class Gen:
         mut_roots = []
         argv = [None] * len(params)
         # &mut arguments first: choose their roots
-        order = sorted(range(len(params)), key=lambda i: 0 if kind(params[i][1]) in ("mut", "msl") else 1)
+        # (moves of non-Copy values next: no later argument can mention what they move)
+        order = sorted(range(len(params)), key=lambda i: 0 if kind(params[i][1]) in ("mut", "msl") else 1 if is_nc(params[i][1]) else 2)
         for i in order:
             pn, pt = params[i]
             k = kind(pt)
@@ -1131,12 +1364,12 @@ class Gen:
                     cands.append(("%s" % v.name if self.chance(0.6) else "&mut *%s" % v.name, v.name))
                 elif v.mut and v.ty == inner:
                     cands.append(("&mut %s" % v.name, v.name))
-                elif v.mut and vk in ("st", "tup", "arr"):
+                elif v.mut and vk in ("st", "tup", "arr", "h"):
                     res = []
                     self._fields(v.name, v.ty, v, inner, res, True, env, ctx, 1, False, True)
                     for c, _ in res:
                         cands.append(("&mut " + c, v.name))
-                elif vk == "mut" and kind(v.ty[1]) in ("st", "tup", "arr"):
+                elif vk == "mut" and kind(v.ty[1]) in ("st", "tup", "arr", "h"):
                     res = []
                     self._fields(v.name, v.ty[1], v, inner, res, True, env, ctx, 1, True, True)
                     for c, _ in res:
@@ -1169,6 +1402,8 @@ class Gen:
             ps += ["&" + c for c, _ in self.places(env, inner, ctx) if not c.startswith("*")]
             if ps and self.chance(0.85):
                 return self.pick(ps)
+            if is_nc(inner):
+                return "&%s" % self.nc_lit(inner, env, ctx)
             return "&%s" % self.expr(inner, env, ctx, 2, True)[0] if kind(inner) not in ("en", "opt", "res", "st", "tup", "arr") \
                 else "&%s" % self.lit_expr(inner, env, ctx, True)
         # &[T]
@@ -1211,7 +1446,8 @@ class Gen:
         c = self.wpick([(6, "let"), (4, "assign"), (3, "print"), (2, "if"), (0 if deep else 2, "for"),
                         (0 if deep else 1, "while"), (0 if deep else 1, "loop"), (2, "match"),
                         (1, "iflet"), (1, "letelse"), (2, "callstmt"), (1, "brk"), (1, "ret"), (1, "q"),
-                        (1, "assert"), (1, "slice_match")])
+                        (1, "assert"), (1, "slice_match")] +
+                       ([(4, "nc_let"), (4, "nc_use")] if self.drop else []))
         try:
             m = getattr(self, "s_" + c)
         except AttributeError:
@@ -1334,7 +1570,8 @@ class Gen:
         pre = []
         args = []
         named = []
-        vs = env.vars()
+        vs = [v for v in env.vars() if not is_nc(v.ty) and not (kind(v.ty) in ("ref", "mut") and is_nc(v.ty[1]))]
+        ctx.no_move += 1
         for i in range(n):
             if vs and self.chance(0.7):
                 v = self.pick(vs)
@@ -1385,6 +1622,7 @@ class Gen:
                 piece = piece.replace("0$", "%d$" % (pos + len(extra)))
                 extra.append(w + "usize" if self.chance(0.3) else w)
             final.append(piece)
+        ctx.no_move -= 1
         sep = self.pick([" ", ", ", " | ", ""])
         text = sep.join(final)
         mac = self.pick(["println!", "println!", "println!", "print!"]) if ctx.fn.name != "main" or True else "println!"
@@ -1506,12 +1744,14 @@ class Gen:
         ctx.mult *= max(1, n)
         ctx.depth += 1
         ctx.loops.append((lab, kind_))
+        env.loopdepth += 1
         env.push()
         if var:
             env.add(var)
         lines = [head] + (pre or [])
         lines += self.block(env, ctx, self.r.randint(1, 4), ind + 1)
         env.pop()
+        env.loopdepth -= 1
         ctx.loops.pop()
         ctx.depth -= 1
         ctx.mult //= max(1, n)
@@ -1540,7 +1780,9 @@ class Gen:
         v = ctx.fresh()
         lines = ["%slet mut %s: u32 = 0;" % (pad, k)]
         env.add(Var(k, "u32", False, False))
+        env.loopdepth += 1  # the break value is evaluated in the loop
         e, _ = self.expr(t, env, ctx, 1, True)
+        env.loopdepth -= 1
         brk = "break %s%s" % ((lab + " ") if lab else "", e)
         pre = ["%s    %s += 1;" % (pad, k), "%s    if %s > %d {" % (pad, k, n), "%s        %s;" % (pad, brk), "%s    }" % pad]
         head = "%slet %s: %s = %sloop {" % (pad, v, t, (lab + ": ") if lab else "")
@@ -1851,7 +2093,7 @@ class Gen:
             params.append(("a%d" % i, self.param_ty()))
         ret = self.wpick([(1, None), (6, "value"), (2, "opt"), (1, "res")])
         if ret == "value":
-            ret = self.value_ty()
+            ret = self.value_ty() if not (self.drop and self.chance(0.2)) else self.nc_ty()
         elif ret == "opt":
             ret = ("opt", self.value_ty(1))
         elif ret == "res":
@@ -1959,6 +2201,8 @@ class Gen:
             name = ctx.fresh("r")
             out.append("    let %s: %s = %s;" % (name, self.p.rs(g.ret), c))
             env.add(Var(name, g.ret, False, True))
+            if is_nc(g.ret):
+                return out
             spec = self.spec(g.ret) if isinstance(g.ret, str) else ":?"
             if "$" in spec or "*" in spec:
                 spec = ""
@@ -1971,6 +2215,8 @@ class Gen:
         self.line_cap = int(400 * self.size)
         self.stmt_cap = int(60 * self.size)
         self.gen_types()
+        if self.drop:
+            self.gen_nc_types()
         self.gen_globals()
         nf = max(1, int(self.r.randint(3, 9) * self.size))
         for i in range(nf):
@@ -1978,6 +2224,7 @@ class Gen:
         main = self.gen_main()
         o = ["// fuzz seed %s hazard %s" % (self.seed, self.hazard)]
         o += self.emit_types()
+        o += self.emit_nc_types()
         o += self.global_src
         for name in sorted(self.helpers):
             o.append(self.helpers[name])
@@ -2008,8 +2255,9 @@ def main(argv):
     ap.add_argument("--size", type=float, default=1.0)
     ap.add_argument("--hazard", type=float, default=None)
     ap.add_argument("--m5", action="store_true")
+    ap.add_argument("--drop", type=int, default=None, help="1: non-Copy types and moves, 0: none (default: per seed)")
     a = ap.parse_args(argv[1:])
-    sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5).generate())
+    sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop)).generate())
 
 
 if __name__ == "__main__":
