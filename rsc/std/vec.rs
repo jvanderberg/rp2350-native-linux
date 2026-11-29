@@ -8,6 +8,8 @@ use super::intrinsics::{align_of, panic_bounds, ptr_add, ptr_read, ptr_write, rs
 use super::intrinsics::{slice_from_raw_parts, slice_from_raw_parts_mut};
 use super::mem::drop;
 use super::option::Option::{self, None, Some};
+use super::clone::Clone;
+use super::cmp::PartialEq;
 
 pub struct Vec<T> {
     ptr: *mut T,
@@ -266,3 +268,28 @@ impl<T> Drop for Vec<T> {
         unsafe { rs_dealloc(self.ptr as *mut u8, self.cap * size_of::<T>(), align_of::<T>()) }
     }
 }
+
+impl<T: Clone> Clone for Vec<T> {
+    /// Each element cloned in order, into a Vec of capacity `len` (std's
+    /// `<[T]>::to_vec`).
+    fn clone(&self) -> Vec<T> {
+        let mut v = Vec::with_capacity(self.len);
+        let mut i = 0;
+        while i < self.len {
+            let x = unsafe { &*self.at(i) };
+            v.push(x.clone());
+            i += 1;
+        }
+        v
+    }
+}
+
+impl<T: PartialEq> PartialEq for Vec<T> {
+    /// Lengths first, then element by element (the slices').
+    fn eq(&self, other: &Vec<T>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+// `impl<T: Eq> Eq for Vec<T> {}` waits for rsc: its supertrait check of a
+// generic impl rejects it (E0277), rustc doesn't.
