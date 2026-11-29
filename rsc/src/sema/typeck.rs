@@ -3620,7 +3620,10 @@ impl<'a> Ck<'a> {
                     out.push((b.tr, i as u32, Some(b.args.clone())));
                 }
             }
-            return out;
+            // none: a blanket impl's, below (`impl<I: It> IntoIt for I`)
+            if !out.is_empty() {
+                return out;
+            }
         }
         if is_var(st) {
             // an integer or float literal's type: Clone, PartialEq and
