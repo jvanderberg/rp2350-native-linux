@@ -2063,16 +2063,24 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
 
     def _m7_source(self, env, ctx, out, pad, t=None, item=None):
         t = t or self.m7_ty()
-        opts = [(3, "range"), (3, "iter"), (2, "into"), (1, "copied"), (1, "arr")]
+        opts = [(3, "range"), (3, "iter"), (2, "into"), (1, "copied"), (1, "arr"), (2, "rangei")]
         envs = [v for v in env.vars() if kind(v.ty) in ("sl", "msl", "arr", "hv") and v.ty[1] == t
                 and (kind(v.ty) != "arr" or v.ty[2] <= 64)]
         if envs:
             opts.append((2, "env"))
         if item == "v":
-            opts = [o for o in opts if o[1] in ("range", "into", "copied")]
+            opts = [o for o in opts if o[1] in ("range", "into", "copied", "rangei")]
         elif item == "r":
             opts = [o for o in opts if o[1] in ("iter", "arr", "env")]
         c = self.wpick(opts)
+        if c == "rangei":
+            # RangeInclusive (3.7): up to MAX, and empty (hi < lo)
+            lo = self.r.randint(max(imin(t), -20), 20) if signed(t) else self.r.randint(0, 20)
+            n = self.r.randint(-1, 7)
+            hi = imax(t) if self.chance(0.1) else max(imin(t), min(imax(t), lo + n))
+            lo = max(lo, hi - 8)
+            ex = t in ("u8", "i8", "u16", "i16")
+            return self.It("(%s..=%s)" % (self.int_lit(t, lo), self.int_lit(t, hi)), ("v", t), True, ex, max(0, hi - lo + 1))
         if c == "range":
             lo = self.r.randint(max(imin(t), -20), 20) if signed(t) else self.r.randint(0, 20)
             n = self.r.randint(0, 8)
@@ -2247,7 +2255,8 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
 
     def s_m7(self, env, ctx, ind):
         """An iterator, sort or HashMap statement in a block of its own."""
-        c = self.wpick([(6, "consume"), (4, "for"), (2, "sort"), (3, "map"), (3, "drop"), (1, "peek")])
+        c = self.wpick([(6, "consume"), (4, "for"), (2, "sort"), (3, "map"), (3, "drop"), (1, "peek"), (1, "rangei"),
+                        (1, "str")])
         pad = "    " * ind
         env.push()
         st = env.copy_state()
@@ -2343,6 +2352,63 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             out.append('%sprintln!("%s br {:?} {}", %s, %s.count());' % (pad, fname, i + "a", i))
             return out
         out.append('%sprintln!("%s it {:?}", %s);' % (pad, fname, e))
+        return out
+
+    def m7_s_rangei(self, env, ctx, pad, ind):
+        """a..=b as a value: Debug, contains, is_empty, start/end, then consumed."""
+        if not self.m6_say(ctx, 3):
+            return None
+        t = self.pick(self.M7_INTS)
+        a, _ = self.expr(t, env, ctx, 2, True)
+        b, _ = self.expr(t, env, ctx, 2, True)
+        k, _ = self.expr(t, env, ctx, 2, True)
+        r, fname = ctx.fresh("r"), ctx.fn.name
+        lo = "(%s & 15)" % a if not signed(t) else "(%s & 15)" % a
+        out = ["%slet %s = %s..=(%s + (%s & 7));" % (pad, r, lo, lo, b) if self.chance(0.7) else
+               "%slet %s = %s..=%s;" % (pad, r, a, b)]
+        out.append('%sprintln!("%s ri {:?} {} {} {:?} {:?}", %s, %s.contains(&%s), %s.is_empty(), %s.start(), %s.end());' % (
+            pad, fname, r, r, k, r, r, r))
+        c = self.r.randint(0, 3)
+        if c == 0:
+            out.append('%sprintln!("%s ri {}", %s.clone().count());' % (pad, fname, r))
+        elif c == 1:
+            out.append('%sprintln!("%s ri {:?}", %s.clone().rev().take(4).collect::<Vec<%s>>());' % (pad, fname, r, t))
+        elif c == 2:
+            out.append('%sprintln!("%s ri {:?}", %s.clone().step_by(3).take(4).collect::<Vec<%s>>());' % (pad, fname, r, t))
+        else:
+            out.append('%sprintln!("%s ri {}", %s.clone().take(5).map(|v| (v as i64) & 0xff).sum::<i64>());' % (pad, fname, r))
+        out.append('%sprintln!("%s ri {:?}", %s);' % (pad, fname, r))
+        return out
+
+    STRS7 = ['" a b\\n c\\r\\nd "', '""', '"one"', '"x,y,,z"', '"\\n\\n"', '"caf\\u{e9} \\u{4e2d}x"', '"  "',
+             '"a\\tb c"', '"line1\\nline2"', '"k=v;k2=v2"']
+
+    def m7_s_str(self, env, ctx, pad, ind):
+        """str iteration and splitting (3.7): lines, split_whitespace, split, chars, char_indices, bytes."""
+        if not self.m6_say(ctx, 2):
+            return None
+        sv, fname = ctx.fresh("st"), ctx.fn.name
+        out = ["%slet %s: String = String::from(%s);" % (pad, sv, self.pick(self.STRS7))]
+        for _ in range(self.r.randint(1, 3)):
+            c = self.r.randint(0, 7)
+            if c == 0:
+                out.append('%sprintln!("%s sl {:?}", %s.lines().collect::<Vec<&str>>());' % (pad, fname, sv))
+            elif c == 1:
+                out.append('%sprintln!("%s sw {:?}", %s.split_whitespace().collect::<Vec<&str>>());' % (pad, fname, sv))
+            elif c == 2:
+                out.append('%sprintln!("%s sp {:?}", %s.split(%s).collect::<Vec<&str>>());' % (pad, fname, sv, self.pick(['","', '" "', '";"', '"="', "','", "' '"])))
+            elif c == 3:
+                out.append('%sprintln!("%s ch {:?}", %s.chars().rev().collect::<String>());' % (pad, fname, sv))
+            elif c == 4:
+                out.append('%sprintln!("%s ci {:?}", %s.char_indices().filter(|(_, c)| !c.is_whitespace()).map(|(i, _)| i).collect::<Vec<usize>>());' % (pad, fname, sv))
+            elif c == 5:
+                out.append('%sprintln!("%s by {}", %s.bytes().map(|b| b as u32).sum::<u32>());' % (pad, fname, sv))
+            elif c == 6:
+                out.append("%sfor (i, w) in %s.split_whitespace().enumerate() {" % (pad, sv))
+                out.append('%s    println!("%s w {} {:?} {}", i, w, w.len());' % (pad, fname))
+                out.append("%s}" % pad)
+            else:
+                out.append('%sprintln!("%s cc {} {}", %s.chars().count(), %s.lines().count());' % (pad, fname, sv, sv))
         return out
 
     def m7_s_peek(self, env, ctx, pad, ind):
@@ -3118,6 +3184,8 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         if c == "neg" and sg:
             a, ao = self.expr(t, env, ctx, d + 1, suffix)
             return "(-(%s >> 1))" % a, ao
+        if c == "cast" and self.chance(0.3):
+            return self.lit_cast(t, env, ctx, d)
         if c == "cast":
             ks = [v for v in env.vars() if kind(v.ty) == "en" and v.ty[1] in self.p.discs]
             if ks and self.chance(0.3):
@@ -3328,6 +3396,25 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         if self.chance(0.5):
             return "%s.overflowing_%s(%s).1" % (a, self.pick(["add", "sub", "mul"]), b), ao or bo
         return "%s.checked_%s(%s).is_some()" % (a, self.pick(["add", "sub", "mul", "div", "rem"]), b), ao or bo
+
+    def lit_cast(self, t, env, ctx, d):
+        """`(LIT op x) as t`, LIT unsuffixed: its type comes from x (G34), never overflowing."""
+        st = self.pick(list(INTS))
+        a, ao = self.expr(st, env, ctx, d + 1, True)
+        n, sg = bits(st), signed(st)
+        op = self.pick(["&", "|", "^", "+", "-", "*"])
+        if op in ("&", "|", "^"):
+            lo = -(1 << (n - 1)) if sg else 0
+            v = self.r.randint(max(lo, -100000), min((1 << (n - 1)) - 1 if sg else (1 << n) - 1, 1 << 20))
+            lit = str(v) if v >= 0 else "(%d)" % v
+            return "((%s %s %s) as %s)" % (lit, op, a, t), ao
+        m = 255 if n > 8 else 15
+        top = ((1 << (n - 1)) - 1 if sg else (1 << n) - 1)
+        if op == "+":
+            return "((%d + (%s & %d)) as %s)" % (self.r.randint(0, top - m), a, m, t), ao
+        if op == "-":
+            return "((%d - (%s & %d)) as %s)" % (self.r.randint(m, top), a, m, t), ao
+        return "((%d * (%s & %d)) as %s)" % (self.r.randint(0, top // m), a, m, t), ao
 
     def places_kind(self, env, ctx, kinds, elem):
         out = []
@@ -4900,7 +4987,7 @@ class IoGen:
     ARGS = ["abc", "12", "-7", "x", "0", "--flag=3", "-q", "007", "+5", "4294967296", "café", "a,b", "-", "--"]
 
     # str's lines() and split_whitespace() (std's plan 3.7, not in 0ea0dd7): off until it merges
-    STR_ITER = False
+    STR_ITER = True
 
     def __init__(self, r):
         self.r = r

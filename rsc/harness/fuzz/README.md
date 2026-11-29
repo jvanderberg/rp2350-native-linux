@@ -213,6 +213,13 @@ return-position `impl Fn` and capture-free closures coerced to `fn`
 pointers (out of scope for M6: docs/rsc-m6-closures-borrowck.md
 section 7), and iterators (`--m7`).
 
+From 61fafed (std's 3.7, G34), with `--m7`: `a..=b` as a source (up to
+MAX, and empty) and as a value (Debug, `contains`, `is_empty`, `start`,
+`end`, then `count`, `rev`, `step_by`, `sum`), str's `lines`,
+`split_whitespace`, `split`, `chars().rev()`, `char_indices`, `bytes`;
+and everywhere, `(LIT op x) as T` with LIT unsuffixed (its type from x).
+Not generated: `.join` (G38).
+
 `--m7`: iterators over std-lite's `iter.rs`, each statement in a block
 of its own. Sources: ranges, `.iter()` of a slice, array or Vec local,
 `.into_iter()` of a Vec, `.iter_mut()` (then a map that assigns
@@ -273,7 +280,7 @@ run() passes (each run in a fresh, empty cwd). The ordinary program is
 order: `env::args()` (collect, `skip(1)`, `nth`, `count`, parse),
 stdin (`read_line` up to EOF, `lines()` with `?`, `split_whitespace` and
 `parse::<i64>` with ParseIntError's Display, `read_to_string`; str's
-`lines()` and `split_whitespace()` off until std's 3.7 merges: `IoGen.STR_ITER`), fs in the
+`lines()` and `split_whitespace()`: `IoGen.STR_ITER`, on since 61fafed), fs in the
 cwd (`fs::write`, `read_to_string`, `File::open` with `BufReader::lines`,
 `BufWriter` with `write!`/`writeln!` dropped then read back,
 `write_all`, `remove_file` then a read's io::Error Display, Debug and
