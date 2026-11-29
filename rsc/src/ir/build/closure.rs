@@ -528,14 +528,15 @@ pub fn build_once_shim(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ct: TyId) -
 /// G3a: `IntoIterator::into_iter` of array type `ty` (`[T; N]`, `&[T;
 /// N]`, `&mut [T; N]`), `rs.arr_iter.N`: its equivalent's
 /// (Sema::array_iter) at T, whose IntoIter it returns. None without std.
+#[inline(never)]
 pub fn array_iter_fn(s: &mut Sema, ty: TyId) -> Option<FnId> {
     if let Some(f) = super::fmt::cached(s, FnSrc::ArrayIter(ty)) {
         return Some(f);
     }
     let (tr, e) = (s.iter_lang[2]?, s.array_iter(ty)?);
     let ret = s.project(e, tr, &[], 1, &[])?;
-    let name = cat(&["rs.arr_iter.", &crate::sema::num(ty.0 as u64)]);
-    let f = super::fmt::new_synth(s, &name, alloc::vec![ty], ret, FnSrc::ArrayIter(ty));
+    // (`rs.arr_iter`, `rs.arr_iter.1`, ..: unique_symbol numbers them)
+    let f = super::fmt::new_synth(s, "rs.arr_iter", alloc::vec![ty], ret, FnSrc::ArrayIter(ty));
     // elided: the result borrows for the one input lifetime (`&'a [T; N]`'s)
     if let Some(r) = s.tcx.fns[f.0 as usize].regions.as_mut().filter(|r| r.count == 1) {
         r.refs.iter_mut().for_each(|x| *x = 1);
@@ -546,6 +547,7 @@ pub fn array_iter_fn(s: &mut Sema, ty: TyId) -> Option<FnId> {
 /// `rs.arr_iter.N`'s body: by value, `vec::__from_array(&a as *const T,
 /// N)` (the array moved out, not dropped); by reference, the unsized
 /// `&[T]` (`&mut [T]`); then its into_iter.
+#[inline(never)]
 pub fn build_array_iter(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId) -> Body {
     let sp = Sp::default();
     let ret = s.tcx.func(f).ret;
@@ -556,7 +558,7 @@ pub fn build_array_iter(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId) 
     let mut b = B::new(s, ast, t, f, FileId(0), sp, ret);
     let a = b.new_local(ty, LocalKind::Arg, false, None, sp);
     b.body.arg_count = 1;
-    let recv = match b.s.tcx.kind(ty).clone() {
+    let recv = match *b.s.tcx.kind(ty) {
         TyKind::Array(el, n) => {
             let (rt, pt) = (b.ty(TyKind::Ref(Mutbl::Not, ty)), b.ty(TyKind::RawPtr(Mutbl::Not, el)));
             let r = b.rv_temp(Rvalue::Ref(BorrowKind::Shared, Place::local(a)), rt, sp);

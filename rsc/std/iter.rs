@@ -11,6 +11,7 @@
 
 use super::cmp::{Ord, Ordering, PartialOrd};
 use super::clone::Clone;
+use super::default::Default;
 use super::fmt;
 use super::mem::{drop, size_of};
 use super::ops::{Add, Mul};
@@ -240,6 +241,18 @@ pub trait Iterator {
         FlatMap { iter: Some(Map { iter: self, f }), front: None, back: None }
     }
 
+    fn inspect<F: FnMut(&Self::Item)>(self, f: F) -> Inspect<Self, F>
+    where
+        Self: Sized,
+    {
+        Inspect { iter: self, f }
+    }
+
+    // G32: unzip is left out: rsc doesn't use a method's
+    // `where Self: Iterator<Item = (A, B)>` for Self::Item (E0308), nor
+    // a call through a free fn with that bound (E0282).
+
+
     fn fold<B, F: FnMut(B, Self::Item) -> B>(self, init: B, f: F) -> B
     where
         Self: Sized,
@@ -409,6 +422,16 @@ pub trait FromIterator<A>: Sized {
 
 pub trait Extend<A> {
     fn extend<T: IntoIterator<Item = A>>(&mut self, iter: T);
+
+    /// core's (unstable) hooks, which `unzip` uses: one item, and room
+    /// for `additional` more first.
+    fn extend_one(&mut self, item: A) {
+        self.extend(Some(item));
+    }
+
+    fn extend_reserve(&mut self, additional: usize) {
+        let _ = additional;
+    }
 }
 
 // (literals, not consts: std.rmeta has no consts yet, G14)
@@ -1152,6 +1175,47 @@ impl<A, B, I: DoubleEndedIterator<Item = A>, F: FnMut(A) -> B> DoubleEndedIterat
 
 impl<A, B, I: ExactSizeIterator<Item = A>, F: FnMut(A) -> B> ExactSizeIterator for Map<I, F> {}
 
+/// `f` on a reference to each item as it passes (not TrustedLen, as
+/// core's).
+pub struct Inspect<I, F> {
+    iter: I,
+    f: F,
+}
+
+impl<A, I: Iterator<Item = A>, F: FnMut(&A)> Iterator for Inspect<I, F> {
+    type Item = A;
+    fn next(&mut self) -> Option<A> {
+        let x = self.iter.next();
+        if let Some(a) = &x {
+            (self.f)(a);
+        }
+        x
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
+    fn fold<Acc, G: FnMut(Acc, A) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut f = self.f;
+        let mut g = g;
+        self.iter.fold(init, |acc: Acc, x: A| {
+            f(&x);
+            g(acc, x)
+        })
+    }
+}
+
+impl<A, I: DoubleEndedIterator<Item = A>, F: FnMut(&A)> DoubleEndedIterator for Inspect<I, F> {
+    fn next_back(&mut self) -> Option<A> {
+        let x = self.iter.next_back();
+        if let Some(a) = &x {
+            (self.f)(a);
+        }
+        x
+    }
+}
+
+impl<A, I: ExactSizeIterator<Item = A>, F: FnMut(&A)> ExactSizeIterator for Inspect<I, F> {}
+
 /// The items the predicate is true of.
 pub struct Filter<I, P> {
     iter: I,
@@ -1686,3 +1750,133 @@ impl<A: Step> DoubleEndedIterator for Range<A> {
 // rsc doesn't fall back to i32 for `(0..3).len()`; until it does, one impl
 // for every Step type (so Range<u64> and Range<i64> are ExactSize here).
 impl<A: Step> ExactSizeIterator for Range<A> {}
+
+/// `a..=b` (rsc builds one with `RangeInclusive::new`). `exhausted` as
+/// core 1.97's: set by the item at `end`, after which the range is empty
+/// and `contains` leaves `end` out.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RangeInclusive<Idx> {
+    pub(crate) start: Idx,
+    pub(crate) end: Idx,
+    pub(crate) exhausted: bool,
+}
+
+impl<Idx> RangeInclusive<Idx> {
+    pub fn new(start: Idx, end: Idx) -> Self {
+        RangeInclusive { start, end, exhausted: false }
+    }
+
+    pub fn start(&self) -> &Idx {
+        &self.start
+    }
+
+    pub fn end(&self) -> &Idx {
+        &self.end
+    }
+
+    pub fn into_inner(self) -> (Idx, Idx) {
+        (self.start, self.end)
+    }
+}
+
+impl<Idx: PartialOrd> RangeInclusive<Idx> {
+    pub fn contains(&self, item: &Idx) -> bool {
+        self.start <= *item && if self.exhausted { *item < self.end } else { *item <= self.end }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.exhausted || !(self.start <= self.end)
+    }
+}
+
+/// `start..=end`, and ` (exhausted)` once it is, as core's.
+impl<Idx: fmt::Debug> fmt::Debug for RangeInclusive<Idx> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.start, f)?;
+        f.write_str("..=")?;
+        fmt::Debug::fmt(&self.end, f)?;
+        if self.exhausted {
+            f.write_str(" (exhausted)")?;
+        }
+        fmt::Result::Ok(())
+    }
+}
+
+/// TrustedLen (not TrustedRandomAccess), as core's.
+impl<A: Step> Iterator for RangeInclusive<A> {
+    type Item = A;
+    fn __rsc_spec() -> u8 {
+        1
+    }
+    fn next(&mut self) -> Option<A> {
+        let (b, e) = (self.start.bits(), self.end.bits());
+        if self.exhausted || b > e {
+            return None;
+        }
+        if b < e {
+            self.start = A::from_bits(b + 1);
+        } else {
+            self.exhausted = true;
+        }
+        Some(A::from_bits(b))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.exhausted || self.start.bits() > self.end.bits() {
+            return (0, Some(0));
+        }
+        let (lo, hi) = A::steps_between(&self.start, &self.end);
+        let hi = match hi {
+            Some(h) if h < usize::MAX => Some(h + 1),
+            _ => None,
+        };
+        (sat_add(lo, 1), hi)
+    }
+    fn nth(&mut self, n: usize) -> Option<A> {
+        let (b, e) = (self.start.bits(), self.end.bits());
+        if self.exhausted || b > e {
+            return None;
+        }
+        // core's: start + n, below end or at it
+        if (n as u64) < e - b {
+            self.start = A::from_bits(b + n as u64 + 1);
+            return Some(A::from_bits(b + n as u64));
+        }
+        self.start = A::from_bits(e);
+        self.exhausted = true;
+        if n as u64 == e - b { Some(A::from_bits(e)) } else { None }
+    }
+}
+
+impl<A: Step> DoubleEndedIterator for RangeInclusive<A> {
+    fn next_back(&mut self) -> Option<A> {
+        let (b, e) = (self.start.bits(), self.end.bits());
+        if self.exhausted || b > e {
+            return None;
+        }
+        if b < e {
+            self.end = A::from_bits(e - 1);
+        } else {
+            self.exhausted = true;
+        }
+        Some(A::from_bits(e))
+    }
+    fn nth_back(&mut self, n: usize) -> Option<A> {
+        let (b, e) = (self.start.bits(), self.end.bits());
+        if self.exhausted || b > e {
+            return None;
+        }
+        if (n as u64) < e - b {
+            self.end = A::from_bits(e - n as u64 - 1);
+            return Some(A::from_bits(e - n as u64));
+        }
+        self.end = A::from_bits(b);
+        self.exhausted = true;
+        if n as u64 == e - b { Some(A::from_bits(b)) } else { None }
+    }
+}
+
+// core's: the types whose every range has a usize length.
+impl ExactSizeIterator for RangeInclusive<u8> {}
+impl ExactSizeIterator for RangeInclusive<i8> {}
+impl ExactSizeIterator for RangeInclusive<u16> {}
+impl ExactSizeIterator for RangeInclusive<i16> {}

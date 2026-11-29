@@ -414,12 +414,13 @@ impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for HashMap<K, V> {
 impl<K: Eq + Hash, V> Extend<(K, V)> for HashMap<K, V> {
     fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, iter: I) {
         let it = iter.into_iter();
-        let (lower, _) = it.size_hint();
-        let reserve = if self.is_empty() { lower } else { (lower + 1) / 2 };
-        self.reserve(reserve);
+        self.extend_reserve(it.size_hint().0);
         it.for_each(|kv: (K, V)| {
             self.insert(kv.0, kv.1);
         });
+    }
+    fn extend_reserve(&mut self, additional: usize) {
+        self.reserve(if self.is_empty() { additional } else { (additional + 1) / 2 });
     }
 }
 
@@ -960,12 +961,13 @@ pub mod hash_set {
     impl<T: Eq + Hash> Extend<T> for HashSet<T> {
         fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
             let it = iter.into_iter();
-            let (lower, _) = it.size_hint();
-            let reserve = if self.is_empty() { lower } else { (lower + 1) / 2 };
-            self.map.reserve(reserve);
+            self.extend_reserve(it.size_hint().0);
             it.for_each(|x: T| {
                 self.insert(x);
             });
+        }
+        fn extend_reserve(&mut self, additional: usize) {
+            self.map.extend_reserve(additional);
         }
     }
 

@@ -433,7 +433,13 @@ impl Sema {
         }
         let it = self.sy.intern(b"iter");
         if let Some(Def::Mod(m)) = self.lookup_in(std_sc, it, Ns::Type) {
-            self.bind_iter_lang(self.mods[m.0 as usize].scope);
+            let isc = self.mods[m.0 as usize].scope;
+            self.bind_iter_lang(isc);
+            // `std::ops::RangeInclusive` is std::iter's (3.7), when std has it
+            let ri = self.sy.intern(b"RangeInclusive");
+            if let Some(d @ Def::Adt(_)) = self.lookup_in(isc, ri, Ns::Type) {
+                self.define(ops_sc, ri, Ns::Type, d, f, sp);
+            }
         }
         if let Some(Def::Fn(f)) = item(self, b"rt", b"sink_write", Ns::Value) {
             self.io_lang[2] = Some(f.0);
@@ -482,7 +488,8 @@ impl Sema {
         let (peq, eq, pord, ord) = (self.peq_trait, self.eq_trait, self.pord_trait, self.ord_trait);
         for a in a0..self.tcx.adts.len() {
             let info = &self.adtinfo[a];
-            let n = info.params;
+            // (the hidden parameters too, G6: derive's bounds on `I::Item`)
+            let n = self.tcx.adts[a].generics;
             let copy = info.copy_params;
             // (derived, its trait, the supertraits it needs of the type)
             let list = [
@@ -628,6 +635,19 @@ impl Sema {
             let file = self.scope_file(sc);
             self.use_tree(ast, u, sc, None, None, file, true);
         }
+        // the consts' types first: an alias's array length may name one
+        // (`type Row = [u8; N]`, G33; an alias is resolved on first use)
+        let consts = core::mem::take(&mut pend.consts);
+        for &(it, c, sc, self_ty) in consts.iter() {
+            let item = ast[it];
+            let ty = match item.kind {
+                ItemKind::Const(t, _) | ItemKind::Static(_, t, _) => t,
+                _ => continue,
+            };
+            let file = self.scope_file(sc);
+            let t = self.resolve_ty(ast, ty, sc, self_ty, file, None);
+            self.consts[c.0 as usize].ty = t;
+        }
         // the aliases: each resolved, then named by its type everywhere
         // (a use copied its Def)
         if !self.aliases.is_empty() {
@@ -645,23 +665,7 @@ impl Sema {
                 }
             }
         }
-        let consts = core::mem::take(&mut pend.consts);
-        for &(it, c, sc, self_ty) in consts.iter() {
-            let item = ast[it];
-            let ty = match item.kind {
-                ItemKind::Const(t, _) | ItemKind::Static(_, t, _) => t,
-                _ => continue,
-            };
-            let file = self.scope_file(sc);
-            let t = self.resolve_ty(ast, ty, sc, self_ty, file, None);
-            self.consts[c.0 as usize].ty = t;
-        }
         let adts = core::mem::take(&mut pend.adts);
-        self.in_adt = true;
-        for &(it, a, sc) in adts.iter() {
-            self.adt_header(ast, it, a, sc);
-        }
-        self.in_adt = false;
         // each trait's parameter count, `= Self` defaults and associated
         // type names first: other traits' headers may name it (a std
         // file's `trait Step: PartialOrd`, before cmp's header)
@@ -682,16 +686,30 @@ impl Sema {
             (ti.declared, ti.generics, ti.self_defaults, ti.own_assoc) = (d, d + assoc.len() as u32, defs, assoc.len() as u32);
             ti.assoc = assoc;
         }
-        // the ADTs' parameter bounds (G22), once traits' arities are known
+        // the ADTs' parameter bounds (G22), once traits' arities are known;
+        // their associated types hidden parameters after the written ones
+        // (G6: `struct P<I: Iterator> { x: Option<I::Item> }` is `P<I,
+        // I::Item>`), named in the scope the fields are resolved in
+        let mut scs = Vec::new();
         for &(it, a, sc) in adts.iter() {
-            let (ItemKind::Struct(g, _) | ItemKind::Enum(g, _)) = ast[it].kind else { continue };
+            let (ItemKind::Struct(g, _) | ItemKind::Enum(g, _)) = ast[it].kind else {
+                scs.push(sc);
+                continue;
+            };
             let file = self.scope_file(sc);
-            let (_, _, copy, bs) = self.generic_bounds(ast, g, sc, sc, 0, None, false, file);
+            let (fsc, n, copy, bs) = self.generic_bounds(ast, g, sc, sc, 0, None, true, file);
             self.adtinfo[a.0 as usize].copy_params = copy;
+            self.tcx.adts[a.0 as usize].generics = n;
             if !bs.is_empty() {
                 self.adt_bounds.push((a, bs));
             }
+            scs.push(fsc);
         }
+        self.in_adt = true;
+        for (&(it, a, _), &sc) in adts.iter().zip(scs.iter()) {
+            self.adt_header(ast, it, a, sc);
+        }
+        self.in_adt = false;
         for (it, t, sc, prefix) in core::mem::take(&mut pend.traits).into_iter() {
             self.trait_header(ast, it, t, sc, &prefix, pend);
         }
@@ -735,6 +753,15 @@ impl Sema {
         for pf in core::mem::take(&mut pend.fns).into_iter() {
             let tc = tc_decls.contains(&pf.f) || tc_impl.contains(&pf.f) || !pf.decl && self.word_attr(ast, ast[pf.it].attrs, b"track_caller");
             self.fn_header(ast, &pf, pf.il.map(|i| &impl_lts[i as usize]));
+            if self.fninfo[pf.f.0 as usize].src == FnSrc::Extern {
+                // 3.8: scalars and raw pointers only
+                let fd = self.tcx.func(pf.f);
+                let scalar = |t: &TyKind| matches!(t, TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::RawPtr(..) | TyKind::Never) || *t == TyKind::Tuple(Vec::new());
+                if fd.generics > 0 || !fd.params.iter().chain([&fd.ret]).all(|&t| scalar(self.tcx.kind(t))) {
+                    let f = self.fninfo[pf.f.0 as usize].file;
+                    self.unsupported(f, ast[pf.it].sp, "an `extern` fn whose parameters or result aren't scalars or raw pointers");
+                }
+            }
             if tc {
                 // the hidden location parameter
                 let loc = self.p.ptr_c;
@@ -903,7 +930,36 @@ impl Sema {
                 }
                 ItemKind::Union(..) => self.unsupported(file, sp, "a union"),
                 ItemKind::ExternCrate(_) => self.unsupported(file, sp, "`extern crate`"),
-                ItemKind::ForeignMod(..) => self.unsupported(file, sp, "an `extern` block"),
+                // contract 3.8: `extern "C" { fn f(..) -> R; }`
+                ItemKind::ForeignMod(abi, fs) if abi.is_none_or(|a| a == sym::C) && !in_body => {
+                    for &fi in ast.list(fs) {
+                        let fit = ast[fi];
+                        let ItemKind::Fn(fd) = fit.kind else {
+                            self.unsupported(file, fit.sp, "this item in an `extern` block");
+                            continue;
+                        };
+                        let name = fit.name.unwrap_or(sym::UNDERSCORE);
+                        let f = self.new_fn(ast, fi, fd, name, prefix, file, scope, None);
+                        // its symbol: the name, or `#[link_name = "sym"]`'s
+                        let mut symbol = String::from(self.sy.str(name));
+                        for a in ast.list(fit.attrs) {
+                            if let AttrKind::Normal { meta: Some(m), .. } = a.kind {
+                                if let Meta::NameValue(p, v) = ast[m] {
+                                    if self.path_is(ast, p, b"link_name") {
+                                        let t = self.lit_text(file, ast[v].sp);
+                                        symbol = String::from(core::str::from_utf8(t.get(1..t.len().saturating_sub(1)).unwrap_or(b"")).unwrap_or(""));
+                                    }
+                                }
+                            }
+                        }
+                        let fdef = &mut self.tcx.fns[f.0 as usize];
+                        (fdef.kind, fdef.symbol) = (FnKind::Extern, symbol);
+                        self.fninfo[f.0 as usize].src = FnSrc::Extern;
+                        self.define(scope, name, Ns::Value, Def::Fn(f), file, fit.sp);
+                        pend.fns.push(PendFn { it: fi, f, sc: scope, self_ty: None, il: None, ig: (0, 0), bounds: Vec::new(), decl: true });
+                    }
+                }
+                ItemKind::ForeignMod(..) => self.unsupported(file, sp, "this `extern` block"),
                 ItemKind::Macro(_) => self.unsupported(file, sp, "a macro definition or item macro"),
                 ItemKind::Err => {}
             }
@@ -1128,6 +1184,41 @@ impl Sema {
             }
         }
         b.ty
+    }
+
+    /// G6: ADT `a`'s hidden parameters (its bounds' associated types:
+    /// `Peekable<I>`'s `I::Item`) after the `args` written, each the
+    /// projection: a parameter's bound's in `scope`, an impl's for a known
+    /// type, else a fresh variable (unit outside a body).
+    pub fn adt_hidden(&mut self, a: AdtId, args: &mut Vec<TyId>, scope: ScopeId, mut inf: Option<&mut Infer>) {
+        let (n, g) = (self.adtinfo[a.0 as usize].params as usize, self.tcx.adts[a.0 as usize].generics as usize);
+        if g <= n || args.len() != n {
+            return;
+        }
+        let bs = self.adt_bounds.iter().find(|x| x.0 == a).map(|x| x.1.clone()).unwrap_or_default();
+        args.resize(g, self.p.unit);
+        for b in bs {
+            let d = self.traits[b.tr as usize].declared as usize;
+            for j in d..b.args.len() {
+                let TyKind::Param(p) = *self.kind(b.args[j]) else { continue };
+                let p = p as usize;
+                if p < n || p >= g {
+                    continue;
+                }
+                let owner = self.assoc_owner(&b, j);
+                let owner = self.tcx.subst(owner, args);
+                let name = self.traits[b.tr as usize].assoc.get(j - d).copied();
+                let v = match (matches!(self.kind(owner), TyKind::Param(_)), inf.as_ref().is_some_and(|i| i.has_vars(&self.tcx, owner))) {
+                    (true, _) => name.and_then(|x| self.assoc_named(scope, owner, x)),
+                    (_, true) => None,
+                    _ => {
+                        let pre: Vec<TyId> = b.args[..d].iter().map(|&x| self.tcx.subst(x, args)).collect();
+                        self.project(owner, b.tr, &pre, j, &[])
+                    }
+                };
+                args[p] = v.or_else(|| inf.as_deref_mut().map(|i| i.new_var(super::infer::VarKind::Gen))).unwrap_or(self.p.unit);
+            }
+        }
     }
 
     /// An alias's type: `t` itself, or (a marker, `Param(ALIAS + k)`)
@@ -2131,6 +2222,9 @@ impl Sema {
         if decl.quals.is_async {
             self.unsupported(file, item.sp, "an `async fn`");
         }
+        if decl.quals.is_unsafe {
+            self.unsafe_fns.insert(f);
+        }
         if decl.quals.abi.is_some() || decl.variadic {
             self.unsupported(file, item.sp, "an `extern` function");
         }
@@ -2453,6 +2547,7 @@ impl Sema {
                                 return err;
                             }
                         }
+                        self.adt_hidden(a, &mut args, scope, inf.as_deref_mut());
                         self.ty(TyKind::Adt(a, args))
                     }
                     Some(_) => {
