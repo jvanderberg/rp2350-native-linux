@@ -618,6 +618,34 @@ impl<'a> B<'a> {
         self.s.tcx.intern(k)
     }
 
+    /// `use_place` of a value the user wrote: a move out of a Box's
+    /// contents (`*b`, `b.field`, a by-value binding in `match *b`) is
+    /// not supported (rustc's built-in Box allows it; M5 step 5b).
+    pub fn use_place_sp(&mut self, p: Place, ty: TyId, span: Sp) -> Operand {
+        let op = self.use_place(p, ty);
+        if let Operand::Move(p) = &op {
+            if self.through_box(p) {
+                self.s.unsupported(self.file, span, "moving out of a `Box`'s contents");
+                // (not E0507 too: the crate fails anyway)
+                return Operand::Copy(p.clone());
+            }
+        }
+        op
+    }
+
+    /// Whether `p` goes through a Box's deref (`*b.ptr`).
+    fn through_box(&mut self, p: &Place) -> bool {
+        let Some(bx) = self.s.lang_box else { return false };
+        // the Box is the place before a `.ptr` and its deref
+        (0..p.proj.len().saturating_sub(1)).any(|k| {
+            matches!((p.proj[k], p.proj[k + 1]), (Proj::Field(_), Proj::Deref)) && {
+                let q = Place { local: p.local, proj: p.proj[..k].to_vec() };
+                let t = self.place_ty(&q);
+                matches!(self.s.tcx.kind(t), TyKind::Adt(a, _) if *a == bx)
+            }
+        })
+    }
+
     pub fn use_place(&self, p: Place, ty: TyId) -> Operand {
         // in a generic body, a `T: Copy` param is copied too
         let cp = self.s.tcx.func(self.body.func).copy_params;
@@ -651,6 +679,22 @@ impl<'a> B<'a> {
 
     pub fn c_data(&self, d: DataId, ty: TyId) -> Operand {
         Operand::Const(Const { ty, kind: ConstKind::DataAddr(d) })
+    }
+
+    /// Whether `c` is a `static` (a place, not an inlined value).
+    pub fn is_static(&self, c: crate::sema::ConstId) -> bool {
+        self.s.consts[c.0 as usize].is_static
+    }
+
+    /// A use of static `c`: the place `*_t`, `_t = const` its data's
+    /// address, typed `&'static T` (rustc's `*&STATIC`).
+    pub fn static_place(&mut self, c: crate::sema::ConstId, span: Sp) -> Place {
+        let d = self.s.static_data(c);
+        let ty = self.s.consts[c.0 as usize].ty;
+        let rt = self.ty(TyKind::Ref(Mutbl::Not, ty));
+        let op = self.c_data(d, rt);
+        let l = self.to_temp(op, rt, span);
+        proj(&Place::local(l), Proj::Deref)
     }
 
     /// An operand held in a fresh temporary (for `Index`, which needs a local).
@@ -826,7 +870,7 @@ impl<'a> B<'a> {
             let l = self.rv_temp(Rvalue::Ref(bk, place), ty, span);
             Operand::Move(Place::local(l))
         } else {
-            self.use_place(place, ty)
+            self.use_place_sp(place, ty, span)
         };
         if adj.unsize {
             let r = self.unsize(op, ty, true, span);
@@ -888,6 +932,10 @@ impl<'a> B<'a> {
                     let p = self.var_place(v, ex.sp);
                     self.use_place(p, ty)
                 }
+                Res::Const(c) if self.is_static(c) => {
+                    let p = self.static_place(c, ex.sp);
+                    self.use_place(p, ty)
+                }
                 Res::Const(c) => self.const_operand(c, ty, ex.sp),
                 Res::Fn(_) => Operand::Const(Const { ty, kind: ConstKind::Zst }),
                 _ => {
@@ -897,7 +945,7 @@ impl<'a> B<'a> {
             },
             ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Unary(AU::Deref, _) => {
                 let p = self.place(e);
-                self.use_place(p, ty)
+                self.use_place_sp(p, ty, ex.sp)
             }
             _ => {
                 if self.is_zst_unit(ty) && self.produces_nothing(e) {
@@ -926,6 +974,7 @@ impl<'a> B<'a> {
             ExprKind::Paren(x) => self.place_adj(x),
             ExprKind::Path(_) => match self.t.res(e) {
                 Res::Local(v) => self.var_place(v, span),
+                Res::Const(c) if self.is_static(c) => self.static_place(c, span),
                 _ => Place::local(self.to_temp_e(e)),
             },
             ExprKind::Field(base, _) => {
@@ -1377,7 +1426,7 @@ impl<'a> B<'a> {
                     };
                     self.assign(dest, Rvalue::Aggregate(AggKind::Adt(a, v, args), Vec::new()), span);
                 }
-                Res::Const(c) => {
+                Res::Const(c) if !self.is_static(c) => {
                     let v = self.s.const_value(c).unwrap_or(CVal::Agg(Vec::new()));
                     self.cval_into(dest, &v, ty, span);
                 }

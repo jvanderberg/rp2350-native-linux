@@ -681,7 +681,7 @@ impl<'a> B<'a> {
             let rv = match vi.by_ref {
                 Some(Mutbl::Mut) => Rvalue::Ref(BorrowKind::Mut, sp),
                 Some(Mutbl::Not) => Rvalue::Ref(BorrowKind::Shared, sp),
-                None => Rvalue::Use(self.use_place(sp, vi.ty)),
+                None => Rvalue::Use(self.use_place_sp(sp, vi.ty, vi.sp)),
             };
             self.assign(Place::local(l), rv, vi.sp);
             out.push(l);
@@ -697,7 +697,7 @@ impl<'a> B<'a> {
         let rv = match vi.by_ref {
             Some(Mutbl::Mut) => Rvalue::Ref(BorrowKind::Mut, place.clone()),
             Some(Mutbl::Not) => Rvalue::Ref(BorrowKind::Shared, place.clone()),
-            None => Rvalue::Use(self.use_place(place, vi.ty)),
+            None => Rvalue::Use(self.use_place_sp(place, vi.ty, vi.sp)),
         };
         self.assign(Place::local(l), rv, vi.sp);
         l

@@ -10,16 +10,6 @@ for those not imported.
 
 ## Missed errors (sema's IR)
 
-### Statics (E)
-
-`rustc_borrowck_borrowck_assign_to_constants` (E0594),
-`rustc_borrowck_borrowck_move_out_of_static_item`,
-`rustc_borrowck_issue_17718_static_move`,
-`rustc_borrowck_move_in_static_initializer_issue_38520` (E0507): a `static`
-is lowered as an inlined constant, so `FOO = 6` assigns a fresh temporary
-and a move out of `BAR` moves a copy. Borrowck needs statics as places
-(rustc: `*&STATIC`, an immutable place unless `static mut`).
-
 ### Box, Vec and String derefs lowered through raw pointers (E)
 
 Box's deref is lowered as a deref of its raw field (`*_1.0`), and Vec's and
@@ -49,9 +39,8 @@ mutability, and moves out of the Box:
   `rustc_borrowck_borrowck_borrowed_uniq_rvalue_2`, and
   `rustc_regions_regions_pattern_typing_issue_19552` (`[&*line]`; it also
   needs `T: 'static`, `SigRegions.param_bounds`).
-- Wrong codes (known): a move out of a Box's contents is E0507 through
-  the raw deref, where it should be "not supported in rsc" until Box moves
-  are designed: `rustc_borrowck_borrowck_box_sensitivity`,
+- Moves out of a Box's contents are "not supported in rsc" (E, 38c7918)
+  until M5 step 5b, so these are skipped: `rustc_borrowck_borrowck_box_sensitivity`,
   `rustc_borrowck_borrowck_move_from_subpath_of_borrowed_path`,
   `rustc_moves_moves_based_on_type_cyclic_types_issue_4821`. Vec indexing
   as built-in slice indexing gives E0508 for rustc's E0507 (the overloaded

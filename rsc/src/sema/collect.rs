@@ -103,9 +103,17 @@ impl Sema {
         let mut pend = Pending::default();
         let items: Vec<ItemId> = ast.list(pf.items).to_vec();
         let a0 = self.tcx.adts.len();
+        let c0 = self.consts.len();
         self.define_items(ast, &items, root_scope, "", pf.file, false, &mut pend);
         self.finish_items(ast, &mut pend);
         self.check_derives(a0);
+        // a static is evaluated (and its errors reported) used or not, as
+        // rustc does; its data is made on first use
+        for c in c0..self.consts.len() {
+            if self.consts[c].is_static {
+                self.const_value(ConstId(c as u32));
+            }
+        }
         // fn main
         let main = self.sy.intern(b"main");
         match self.lookup_in(root_scope, main, Ns::Value) {
@@ -585,6 +593,7 @@ impl Sema {
                 ItemKind::Const(_, body) | ItemKind::Static(Mutability::Not, _, body) => {
                     let name = item.name.unwrap_or(sym::UNDERSCORE);
                     let c = self.new_const(ast, name, body, file, scope, None, sp);
+                    self.consts[c.0 as usize].is_static = matches!(item.kind, ItemKind::Static(..));
                     self.define(scope, name, Ns::Value, Def::Const(c), file, sp);
                     pend.consts.push((it, c, scope, None));
                 }
@@ -916,7 +925,7 @@ impl Sema {
             self.error(file, sp, None, String::from("a constant needs a value"));
         }
         let unit = self.p.unit;
-        self.consts.push(ConstInfo { name, ty: unit, body, file, scope, self_ty, val: CState::Todo, sp });
+        self.consts.push(ConstInfo { name, ty: unit, body, file, scope, self_ty, val: CState::Todo, sp, is_static: false, data: None });
         ConstId(self.consts.len() as u32 - 1)
     }
 
