@@ -28,7 +28,8 @@ Columns:
   failure is a reject or an internal error (ICE1, ICE2).
 - Most-hit gaps (number of programs): S37 str methods 27 (in the next
   merge batch), P7 join/concat 12, R1 `a..=b` as a value 6, P23 chunks/windows
-  5, P3 as_deref 4, P12 FromStr for f64 4, then P4, P5, P20 at 3 each.
+  5, P3 as_deref 4, P5 u8 ASCII 4, P12 FromStr for f64 4, then P4
+  and P20 at 3 each.
 
 | Program | Lines | Kind | rustc | rsc (plan) | rsc (preview) | wa | Gaps |
 |---|---|---|---|---|---|---|---|
