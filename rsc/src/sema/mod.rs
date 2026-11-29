@@ -569,6 +569,8 @@ pub struct Sema {
     /// The `#[track_caller]` fns (free fns and inherent methods): their
     /// last parameter, hidden from the source, is the caller's location.
     pub track_caller: FnSet,
+    /// std's HashSet and HashMap (from_array_elem's), once looked up.
+    pub coll_adts: Option<(u32, u32)>,
     /// `unsafe fn`s: their bodies are unsafe contexts (E0133).
     pub unsafe_fns: FnSet,
     pub mod_files: Vec<(crate::syntax::ast::ItemId, crate::syntax::ast::List<crate::syntax::ast::ItemId>, FileId)>,
@@ -716,6 +718,7 @@ impl Sema {
             mod_files: Vec::new(),
             track_caller: FnSet::default(),
             unsafe_fns: FnSet::default(),
+            coll_adts: None,
             fmt_error: None,
             fmt_result: TyId(0),
             spec_adt: None,
@@ -1298,31 +1301,37 @@ impl Sema {
     /// N]` has, at any N (compiler-known): `Vec<T>`'s (through
     /// `vec::__from_array`), `&[T]`'s, `&mut [T]`'s.
     pub fn array_iter(&mut self, ty: TyId) -> Option<TyId> {
-        match self.tcx.kind(ty).clone() {
-            TyKind::Array(t, _) => {
-                let v = self.lang_vec?;
-                Some(self.tcx.intern(TyKind::Adt(v, alloc::vec![t])))
-            }
-            TyKind::Ref(m, a) => match self.tcx.kind(a).clone() {
-                TyKind::Array(t, _) => {
-                    let s = self.tcx.intern(TyKind::Slice(t));
-                    Some(self.tcx.intern(TyKind::Ref(m, s)))
-                }
-                _ => None,
-            },
-            _ => None,
-        }
+        let (m, a) = match *self.tcx.kind(ty) {
+            TyKind::Ref(m, a) => (Some(m), a),
+            _ => (None, ty),
+        };
+        let TyKind::Array(t, _) = *self.tcx.kind(a) else { return None };
+        let k = match m {
+            Some(m) => TyKind::Ref(m, self.tcx.intern(TyKind::Slice(t))),
+            None => TyKind::Adt(self.lang_vec?, alloc::vec![t]),
+        };
+        Some(self.tcx.intern(k))
     }
 
     /// The element type of a compiler-known `From<[T; N]>` for `ty`:
     /// Vec<T>'s and HashSet<T>'s T, HashMap<K, V>'s `(K, V)`.
     pub fn from_array_elem(&mut self, ty: TyId) -> Option<TyId> {
-        let TyKind::Adt(a, xs) = self.tcx.kind(ty).clone() else { return None };
-        let set = self.std_item(b"collections", b"HashSet", Ns::Type) == Some(Def::Adt(a));
-        if Some(a) == self.lang_vec || set {
-            return xs.first().copied();
+        let TyKind::Adt(a, xs) = self.tcx.kind(ty) else { return None };
+        let (a, xs) = (*a, xs.clone());
+        // std's HashSet and HashMap, looked up once
+        if self.coll_adts.is_none() {
+            let mut f = |n: &[u8]| match self.std_item(b"collections", n, Ns::Type) {
+                Some(Def::Adt(x)) => x.0,
+                _ => u32::MAX,
+            };
+            self.coll_adts = Some((f(b"HashSet"), f(b"HashMap")));
         }
-        (self.std_item(b"collections", b"HashMap", Ns::Type) == Some(Def::Adt(a)) && xs.len() == 2).then(|| self.tcx.intern(TyKind::Tuple(xs)))
+        let (set, map) = self.coll_adts.unwrap_or_default();
+        match xs[..] {
+            [t] if Some(a) == self.lang_vec || a.0 == set => Some(t),
+            [_, _] if a.0 == map => Some(self.tcx.intern(TyKind::Tuple(xs))),
+            _ => None,
+        }
     }
 
     /// std's item `m::n`, looked up when it is needed.

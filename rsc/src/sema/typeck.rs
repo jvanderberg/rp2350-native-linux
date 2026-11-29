@@ -4000,12 +4000,16 @@ impl<'a> Ck<'a> {
     /// Whether `t` is an ADT deriving `tr` (Clone or a comparison trait).
     /// Sema::array_iter of `t`, its referent resolved as far as known.
     fn array_equiv(&mut self, t: TyId) -> Option<TyId> {
-        let t = match self.kind_of(t)? {
+        let t = self.sh(t);
+        if is_var(t) {
+            return None;
+        }
+        let t = match *self.s.tcx.kind(t) {
             TyKind::Ref(m, a) => {
                 let a = self.sh(a);
                 self.mk(TyKind::Ref(m, a))
             }
-            _ => self.sh(t),
+            _ => t,
         };
         self.s.array_iter(t)
     }
