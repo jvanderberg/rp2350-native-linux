@@ -349,6 +349,10 @@ impl<'a> Gen<'_, 'a> {
                     }
                 }
             }
+            // `slice_from_raw_parts` (std-lite): a fat pointer made from a
+            // thin raw pointer and a length; its regions, if any (`&[T]`),
+            // get no constraints, as rustc's (raw pointers carry none).
+            Rvalue::Aggregate(AggKind::FatPtr(_), _) => {}
             Rvalue::Aggregate(kind, ops) => {
                 let Some(d) = self.pty(p) else {
                     return;

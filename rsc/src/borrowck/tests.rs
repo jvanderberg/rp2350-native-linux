@@ -3929,6 +3929,48 @@ fn analyze_file(f: &str) -> Option<Bk> {
     Some(Bk { tcx: k.tcx, sy: k.sy, bodies: sink.0 })
 }
 
+/// std-lite's own bodies, every one (used or not), through borrowck and
+/// drop elaboration as the driver runs them (in the sink, generic bodies
+/// included): no errors, no warnings, no unchecked notes.
+#[test]
+fn std_bodies() {
+    struct Bc {
+        n: usize,
+        bad: Vec<String>,
+    }
+    impl Bc {
+        fn run(&mut self, tcx: &mut crate::ty::Tcx, body: &mut crate::ir::Body) {
+            if tcx.func(body.func).instance_of.is_some() {
+                return;
+            }
+            self.n += 1;
+            let name = tcx.func(body.func).symbol.clone();
+            for d in crate::borrowck::check_and_elaborate(tcx, body) {
+                if d.level == Level::Error || d.level == Level::Warning || d.msg.starts_with("unchecked:") {
+                    self.bad.push(format!("{}: {:?} {:?} {}", name, d.level, d.code, d.msg));
+                }
+            }
+        }
+    }
+    impl crate::sema::BodySink for Bc {
+        fn body(&mut self, tcx: &mut crate::ty::Tcx, _sy: &crate::syntax::intern::Interner, mut body: crate::ir::Body) {
+            self.run(tcx, &mut body);
+        }
+        fn generic_body(&mut self, tcx: &mut crate::ty::Tcx, _sy: &crate::syntax::intern::Interner, body: &mut crate::ir::Body) {
+            self.run(tcx, body);
+        }
+    }
+    let mut diags = Vec::new();
+    let mut opts = crate::sema::Options::new(crate::syntax::Edition::E2021);
+    opts.all_std = true;
+    let mut sink = Bc { n: 0, bad: Vec::new() };
+    crate::sema::analyze("main.rs", b"fn main() {}\n".to_vec(), opts, &mut diags, &mut sink);
+    let sema: Vec<String> = diags.iter().filter(|d| d.level == Level::Error).map(|d| format!("{:?}", d)).collect();
+    std::println!("{} bodies; sema errors: {:?}", sink.n, sema);
+    assert!(sink.n > 20, "only {} bodies: std-lite not all checked?", sink.n);
+    assert!(sink.bad.is_empty(), "{} bodies; std-lite rejects:\n{}", sink.n, sink.bad.join("\n"));
+}
+
 /// cargo test --release --lib borrowck::tests::measure_files -- --ignored --nocapture
 #[test]
 #[ignore]

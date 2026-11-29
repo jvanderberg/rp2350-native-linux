@@ -1385,7 +1385,7 @@ impl Sema {
         fdef.diverges = ret == self.p.never;
         self.fninfo[f.0 as usize].params = infos;
         if self.fninfo[f.0 as usize].body.is_some() {
-            if self.is_std_file(file) {
+            if self.is_std_file(file) && !self.opts.all_std {
                 // checked once something needs it (`Sema::need`)
                 self.lazy.insert(f);
             } else {
