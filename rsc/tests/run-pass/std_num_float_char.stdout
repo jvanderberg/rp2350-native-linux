@@ -1,0 +1,12 @@
+2.5 -3 -2 -3 -2 -1
+2 1024 0.25 1.3310001
+1 -0 0 true
+3 -0 1 -1
+true -1.0 2
+true true true true 2
+true true true 4
+Some(7) Some(15) Some(35) false
+Some('7') Some('b') None
+Q q é true
+true true false true
+10 6 HELLO, WöRLD 42
