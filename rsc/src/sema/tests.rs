@@ -2327,6 +2327,28 @@ fn ref_to_ptr_coercion() {
     }
 }
 
+/// G3a: an array's IntoIterator, by value (Item T) and by reference
+/// (Item `&T`, `&mut T`), in `for`, a method call and a generic bound.
+#[test]
+fn array_into_iter() {
+    let ok = "fn n<I: IntoIterator<Item = u8>>(_: I) {}\nfn main() { for x in [1u8] { let _: u8 = x; } let a = [2u8]; for x in &a { let _: &u8 = x; } let mut b = [3u8]; for x in &mut b { let _: &mut u8 = x; } let _: Option<u8> = a.into_iter().next(); n([4]); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    for s in ["fn main() { for x in [1u8] { let _: &u8 = x; } }", "fn main() { let a = [1u8]; for x in &a { let _: u8 = x; } }"] {
+        assert_eq!(codes(s), ["E0308"], "{}", s);
+    }
+}
+
+/// `as` between an integer and a thin raw pointer, both ways; a fat one
+/// (`*const [u8]`) is E0606, as in rustc.
+#[test]
+fn int_ptr_casts() {
+    let ok = "fn main() { let x = 1u8; let p = &x as *const u8; let a = p as usize; let _ = a as *mut i32; let _ = 0 as *const u8; let _ = p as u8; }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    for s in ["fn main() { let s = [1u8]; let p = &s[..] as *const [u8]; let _ = p as usize; }", "fn main() { let _ = 0usize as *const [u8]; }", "fn main() { let _ = 0 as *const str; }"] {
+        assert_eq!(codes(s), ["E0606"], "{}", s);
+    }
+}
+
 /// G25 (L): a blanket impl beside a direct one doesn't overlap when its
 /// bound fails at the direct one's type and no other crate could add the
 /// impl (a local trait or type, an Fn trait); `T: Copy` beside char does.
@@ -2351,38 +2373,12 @@ fn coherence_negative_bounds() {
     }
 }
 
-/// Contract 3.5.3's stand-in std::io (a unit test's own `mod io`, bound
-/// as std's would be): Write, FmtAdapter (no `W: Write` on the struct).
-const IO_STUB: &str = "mod io {
-    use std::fmt;
-    pub struct Error { pub code: i32 }
-    pub type Result<T> = core::result::Result<T, Error>;
-    pub trait Write {
-        fn write(&mut self, buf: &[u8]) -> Result<usize>;
-        fn write_all(&mut self, buf: &[u8]) -> Result<()> { match self.write(buf) { Ok(_) => Ok(()), Err(e) => Err(e) } }
-    }
-    pub struct FmtAdapter<'a, W> { inner: &'a mut W, error: Option<Error> }
-    impl<'a, W: Write> FmtAdapter<'a, W> {
-        pub fn new(inner: &'a mut W) -> Self { FmtAdapter { inner, error: None } }
-        pub fn finish(self, r: fmt::Result) -> Result<()> {
-            match self.error {
-                Some(e) => Err(e),
-                None => match r { Ok(()) => Ok(()), Err(_) => panic!(\"a formatting trait implementation returned an error when the underlying stream did not\") },
-            }
-        }
-    }
-    impl<'a, W: Write> fmt::Write for FmtAdapter<'a, W> {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            match self.inner.write_all(s.as_bytes()) {
-                Ok(()) => Ok(()),
-                Err(e) => { if self.error.is_none() { self.error = Some(e); } Err(fmt::Error) }
-            }
-        }
-    }
-}
+/// A writer for the io tests: std's io::Write (std/io.rs).
+const IO_STUB: &str = "use std::io;
 struct Buf(Vec<u8>);
 impl io::Write for Buf {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> { let mut i = 0; while i < b.len() { self.0.push(b[i]); i += 1; } Ok(b.len()) }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 ";
 

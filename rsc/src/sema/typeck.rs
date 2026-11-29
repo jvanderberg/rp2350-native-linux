@@ -526,6 +526,13 @@ impl<'a> Ck<'a> {
         let p = self.s.p;
         self.select_pending();
         self.inf.apply_defaults(p.i32_, p.f64_, p.unit);
+        // what the fallback decided selects in turn, as rustc selects again
+        // after it: `(0..3).len()`'s `Range<i32>: ExactSizeIterator` gives
+        // the `Item` its impl was ambiguous on (G30)
+        if !self.obligs.is_empty() {
+            self.select_pending();
+            self.inf.apply_defaults(p.i32_, p.f64_, p.unit);
+        }
         let had_errors = self.s.errors != self.errors0;
         let fallback = p.unit;
         let mut unresolved: Option<Sp> = None;
@@ -1947,6 +1954,9 @@ impl<'a> Ck<'a> {
                 ad.kind == AdtKind::Enum && ad.variants.iter().all(|v| v.fields.is_empty())
             }
             (_, Some(TyKind::Ref(_, _) | TyKind::RawPtr(..)), Some(TyKind::RawPtr(..))) => true,
+            // `0usize as *const T` and back: thin pointers only (E0606 for `*const [T]`)
+            (Some(VarKind::Int), _, Some(TyKind::RawPtr(_, p))) | (_, Some(TyKind::Int(_)), Some(TyKind::RawPtr(_, p))) => self.thin(p),
+            (_, Some(TyKind::RawPtr(_, p)), Some(TyKind::Int(_))) => self.thin(p),
             (_, Some(TyKind::FnDef(..)), Some(TyKind::FnPtr(..))) => true,
             _ => {
                 if self.unify(f, to) {
@@ -1958,7 +1968,7 @@ impl<'a> Ck<'a> {
         };
         if !ok {
             let (code, m) = match self.kind_of(f) {
-                Some(TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char) | None => {
+                Some(TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::RawPtr(..)) | None => {
                     ("E0606", cat(&["casting `", &self.tys(from), "` as `", &self.tys(to), "` is invalid"]))
                 }
                 _ => ("E0605", cat(&["non-primitive cast: `", &self.tys(from), "` as `", &self.tys(to), "`"])),
@@ -1970,6 +1980,10 @@ impl<'a> Ck<'a> {
             }
         }
         to
+    }
+
+    fn thin(&self, p: TyId) -> bool {
+        !matches!(self.kind_of(p), Some(TyKind::Str | TyKind::Slice(_)))
     }
 
     fn args(&mut self, call: ExprId, params: &[TyId], args: &[ExprId], what: &str) {
@@ -2098,6 +2112,12 @@ impl<'a> Ck<'a> {
                 }
             }
         }
+        // its inputs normalized first, as rustc's deduce_closure_signature:
+        // `F: FnMut(Self::Item)` after an adapter is still `?A` (G26c)
+        if let Some(a) = &sig {
+            let a0 = a[0];
+            self.settle(a0);
+        }
         let want = match sig.as_ref().and_then(|a| self.kind_of(a[0])) {
             Some(TyKind::Tuple(ts)) => ts,
             _ => Vec::new(),
@@ -2225,7 +2245,9 @@ impl<'a> Ck<'a> {
         };
         let sp = self.ast[e].sp;
         let known = (!self.inf.has_vars(&self.s.tcx, te)).then(|| self.inf.resolve(&mut self.s.tcx, te, te));
-        if known.is_some_and(|t| self.s.select(t, ii, &[], &self.env, self.copy).is_none()) {
+        // (not with a closure in it, whose signature is in these tables:
+        // `w.iter().map(|y| *y + 1)`, selected below as a method's, G26b)
+        if known.is_some_and(|t| !self.s.mentions_pending(t) && self.s.select(t, ii, &[], &self.env, self.copy).is_none()) {
             let m = cat(&["`", &self.tys(te), "` is not an iterator"]);
             self.err(self.ast[iter].sp, "E0277", m);
             return self.err_ty();
@@ -3717,6 +3739,16 @@ impl<'a> Ck<'a> {
                 }
                 tried[k] = true;
                 k += 1;
+                // an array's IntoIterator is its equivalent's (G3a): `[{integer}; 3]`
+                // as `Vec<{integer}>`
+                if Some(tr) == self.s.iter_lang[2] {
+                    if let Some(e) = self.array_equiv(st) {
+                        list.push((e, tr, args));
+                        tried.push(false);
+                        progress = true;
+                        continue;
+                    }
+                }
                 // `C: FnOnce<A, O>` of a callable: its signature
                 if self.s.fn_kind(tr).is_some() {
                     if let Some((ps, r)) = self.fn_sig_of(st) {
@@ -3762,6 +3794,24 @@ impl<'a> Ck<'a> {
                         }
                         progress = true;
                     }
+                    continue;
+                }
+                // `i32::from(x)` or `s.partial_cmp(&x)` with x's type
+                // pending: a compiler-known impl (the lossless conversions; a
+                // derived `PartialOrd<S>`) is beside the one written impl
+                // (`From<T> for T`, `PartialOrd<u16> for S`), so that one
+                // isn't the only one (from-run)
+                let scalar = matches!(self.kind_of(st), Some(TyKind::Int(_) | TyKind::Float(_) | TyKind::Char));
+                let from = Some(tr) == self.s.from_trait;
+                // `Vec::from([1, 2])`: the array's element is the Vec's T
+                let elem = if from { self.s.from_array_elem(st) } else { None };
+                if let (Some(x), Some(TyKind::Array(el, _))) = (elem, args.first().and_then(|&a| self.kind_of(a))) {
+                    self.unify(el, x);
+                    progress = true;
+                    continue;
+                }
+                let known = (scalar || elem.is_some()) && from || self.s.is_cmp_trait(tr) && self.derived_head(tr, st);
+                if known && args.first().is_some_and(|&a| is_var(self.sh(a))) {
                     continue;
                 }
                 if let [i] = hits[..] {
@@ -3896,6 +3946,12 @@ impl<'a> Ck<'a> {
                     break;
                 }
             }
+            if !hit && Some(tr) == self.s.iter_lang[2] {
+                hit = self.array_equiv(st).is_some();
+            }
+            if !hit && Some(tr) == self.s.from_trait {
+                hit = self.s.from_array_elem(st).is_some();
+            }
             let cmp = self.s.is_cmp_trait(tr);
             let known = cmp || Some(tr) == self.s.clone_trait || Some(tr) == self.s.default_trait || self.s.op_k(tr).is_some() || Some(tr) == self.s.hash_lang[0];
             let mut hint = None;
@@ -3923,6 +3979,18 @@ impl<'a> Ck<'a> {
     }
 
     /// Whether `t` is an ADT deriving `tr` (Clone or a comparison trait).
+    /// Sema::array_iter of `t`, its referent resolved as far as known.
+    fn array_equiv(&mut self, t: TyId) -> Option<TyId> {
+        let t = match self.kind_of(t)? {
+            TyKind::Ref(m, a) => {
+                let a = self.sh(a);
+                self.mk(TyKind::Ref(m, a))
+            }
+            _ => self.sh(t),
+        };
+        self.s.array_iter(t)
+    }
+
     fn derived_head(&self, tr: u32, t: TyId) -> bool {
         let Some(TyKind::Adt(a, _)) = self.kind_of(t) else { return false };
         let info = &self.s.adtinfo[a.0 as usize];
@@ -4015,11 +4083,29 @@ impl<'a> Ck<'a> {
             };
             return self.trait_item_value(e, ty, item, alloc::vec![(tr, idx as u32, hint)]);
         }
-        let [s0, s1] = segs[..] else { return None };
-        let ty = if s0.name == sym::SELF_UPPER {
+        let n = segs.len();
+        if n < 2 {
+            return None;
+        }
+        let (s0, s1) = (segs[n - 2], segs[n - 1]);
+        // `m::S::from`, `std::io::Error::from`: the modules first (G31)
+        let mut sc = self.scope;
+        for (i, seg) in segs[..n - 2].iter().enumerate() {
+            let m = match seg.name {
+                sym::CRATE if i == 0 => ModId(0),
+                sym::SELF_LOWER if i == 0 => self.s.module_of(sc),
+                sym::SUPER => self.s.mods[self.s.module_of(sc).0 as usize].parent?,
+                x => match if i == 0 { self.s.lookup(sc, x, Ns::Type) } else { self.s.lookup_in(sc, x, Ns::Type) }? {
+                    Def::Mod(m) => m,
+                    _ => return None,
+                },
+            };
+            sc = self.s.mods[m.0 as usize].scope;
+        }
+        let ty = if s0.name == sym::SELF_UPPER && n == 2 {
             self.self_ty?
         } else {
-            match self.s.lookup(self.scope, s0.name, Ns::Type)? {
+            match if n == 2 { self.s.lookup(sc, s0.name, Ns::Type) } else { self.s.lookup_in(sc, s0.name, Ns::Type) }? {
                 Def::Prim(t) => t,
                 // a generic alias's arguments: given, or inferred
                 Def::TyAlias(t) => {

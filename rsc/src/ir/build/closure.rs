@@ -524,3 +524,56 @@ pub fn build_once_shim(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ct: TyId) -
     b.term(TermKind::Return, sp);
     b.finish()
 }
+
+/// G3a: `IntoIterator::into_iter` of array type `ty` (`[T; N]`, `&[T;
+/// N]`, `&mut [T; N]`), `rs.arr_iter.N`: its equivalent's
+/// (Sema::array_iter) at T, whose IntoIter it returns. None without std.
+pub fn array_iter_fn(s: &mut Sema, ty: TyId) -> Option<FnId> {
+    if let Some(f) = super::fmt::cached(s, FnSrc::ArrayIter(ty)) {
+        return Some(f);
+    }
+    let (tr, e) = (s.iter_lang[2]?, s.array_iter(ty)?);
+    let ret = s.project(e, tr, &[], 1, &[])?;
+    let name = cat(&["rs.arr_iter.", &crate::sema::num(ty.0 as u64)]);
+    let f = super::fmt::new_synth(s, &name, alloc::vec![ty], ret, FnSrc::ArrayIter(ty));
+    // elided: the result borrows for the one input lifetime (`&'a [T; N]`'s)
+    if let Some(r) = s.tcx.fns[f.0 as usize].regions.as_mut().filter(|r| r.count == 1) {
+        r.refs.iter_mut().for_each(|x| *x = 1);
+    }
+    Some(f)
+}
+
+/// `rs.arr_iter.N`'s body: by value, `vec::__from_array(&a as *const T,
+/// N)` (the array moved out, not dropped); by reference, the unsized
+/// `&[T]` (`&mut [T]`); then its into_iter.
+pub fn build_array_iter(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId) -> Body {
+    let sp = Sp::default();
+    let ret = s.tcx.func(f).ret;
+    let e = s.array_iter(ty).unwrap_or(ty);
+    let tr = s.iter_lang[2].unwrap_or(0);
+    let item = s.project(e, tr, &[], 0, &[]).unwrap_or(ret);
+    let decl = FnId(s.iter_lang[3].unwrap_or(0));
+    let mut b = B::new(s, ast, t, f, FileId(0), sp, ret);
+    let a = b.new_local(ty, LocalKind::Arg, false, None, sp);
+    b.body.arg_count = 1;
+    let recv = match b.s.tcx.kind(ty).clone() {
+        TyKind::Array(el, n) => {
+            let (rt, pt) = (b.ty(TyKind::Ref(Mutbl::Not, ty)), b.ty(TyKind::RawPtr(Mutbl::Not, el)));
+            let r = b.rv_temp(Rvalue::Ref(BorrowKind::Shared, Place::local(a)), rt, sp);
+            let p = b.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Move(Place::local(r)), pt), pt, sp);
+            let usz = b.s.p.usize_;
+            let v = b.temp(e, sp);
+            if let Some(crate::sema::Def::Fn(fa)) = b.s.std_item(b"vec", b"__from_array", crate::sema::Ns::Value) {
+                let callee = b.s.callee(fa, alloc::vec![el]);
+                let n = b.c_int(usz, n as u64);
+                b.call_into(callee, alloc::vec![Operand::Move(Place::local(p)), n], Place::local(v), false, sp);
+            }
+            v
+        }
+        _ => b.rv_temp(Rvalue::Cast(CastKind::Unsize, Operand::Move(Place::local(a)), e), e, sp),
+    };
+    let callee = b.s.callee(decl, alloc::vec![e, item, ret]);
+    b.call_into(callee, alloc::vec![Operand::Move(Place::local(recv))], Place::local(RETURN_PLACE), false, sp);
+    b.term(TermKind::Return, sp);
+    b.finish()
+}

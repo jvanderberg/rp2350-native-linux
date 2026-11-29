@@ -969,12 +969,19 @@ impl Sema {
         let gs = ast.generics(g);
         let mut copy = 0u64;
         let mut out = Vec::new();
-        let mut n = 0u32;
+        // the written parameters, then the bounds' associated types, each
+        // named once its bound is (`I: Iterator, F: FnMut(I::Item)`)
+        let mut n = ast.list(gs.params).iter().filter(|gp| matches!(gp.kind, GenericParamKind::Type(..))).count() as u32;
+        let mut k = 0u32;
         for gp in ast.list(gs.params) {
             if let GenericParamKind::Type(bounds, _) = gp.kind {
-                let t = self.ty(TyKind::Param(base + n));
+                let t = self.ty(TyKind::Param(base + k));
+                let from = out.len();
                 copy |= self.param_bounds(ast, bounds, t, sc, self_ty, file, gp.sp, &mut out);
-                n += 1;
+                k += 1;
+                if assoc {
+                    self.name_assoc(&mut out[from..], parent, &mut sc, base, &mut n);
+                }
             }
         }
         // `where` bounds: on parameters, then (once the bounds' associated
@@ -1009,33 +1016,38 @@ impl Sema {
                     },
                     _ => continue,
                 };
+                let from = out.len();
                 copy |= self.param_bounds(ast, bounds, pt, sc, self_ty, file, sp, &mut out);
-            }
-            if !assoc {
-                continue;
-            }
-            // a bound's associated types (`T: Deref`'s Target): fresh
-            // parameters after the written ones, named `T::Target` here
-            for b in out.iter_mut() {
-                for k in 0..b.args.len() {
-                    if let TyKind::Param(h) = *self.kind(b.args[k]) {
-                        if h >= HOLE {
-                            if sc == parent {
-                                let m = self.module_of(parent);
-                                sc = self.new_scope(Some(parent), m);
-                            }
-                            let p = self.ty(TyKind::Param(base + n));
-                            n += 1;
-                            b.args[k] = p;
-                            let name = self.traits[b.tr as usize].assoc[(h - HOLE) as usize];
-                            let owner = self.assoc_owner(b, k);
-                            self.assoc_env.push((sc, owner, name, p));
-                        }
-                    }
+                if assoc {
+                    self.name_assoc(&mut out[from..], parent, &mut sc, base, &mut n);
                 }
             }
         }
         (sc, n, copy, out)
+    }
+
+    /// Bounds `bs`' associated types (`T: Deref`'s Target): fresh
+    /// parameters from `base + n`, after the written ones, named `T::Target`
+    /// in `sc` (made a scope of its own under `parent` first).
+    fn name_assoc(&mut self, bs: &mut [Bound], parent: ScopeId, sc: &mut ScopeId, base: u32, n: &mut u32) {
+        for b in bs.iter_mut() {
+            for k in 0..b.args.len() {
+                if let TyKind::Param(h) = *self.kind(b.args[k]) {
+                    if h >= HOLE {
+                        if *sc == parent {
+                            let m = self.module_of(parent);
+                            *sc = self.new_scope(Some(parent), m);
+                        }
+                        let p = self.ty(TyKind::Param(base + *n));
+                        *n += 1;
+                        b.args[k] = p;
+                        let name = self.traits[b.tr as usize].assoc[(h - HOLE) as usize];
+                        let owner = self.assoc_owner(b, k);
+                        self.assoc_env.push((*sc, owner, name, p));
+                    }
+                }
+            }
+        }
     }
 
     /// `T::Name` (ast type `t`) as a parameter's associated type, if it is one.
@@ -1125,19 +1137,19 @@ impl Sema {
         let TyKind::Param(p @ ALIAS..HOLE) = *self.kind(t) else { return t };
         let k = (p - ALIAS) as usize;
         let (it, sc, done) = self.aliases[k];
+        // (resolved: std's too, whose item is in std's Ast, not this one)
+        if let Some(r) = done.filter(|&r| r != t) {
+            return r;
+        }
         let item = ast[it];
         let file = self.scope_file(sc);
         let err = self.p.unit;
         // (its own marker while it is resolved: met again, a cycle)
-        match done {
-            Some(r) if r == t => {
-                let m = cat(&["cycle detected when expanding type alias `", self.sy.str(item.name.unwrap_or(sym::UNDERSCORE)), "`"]);
-                self.error(file, item.sp, Some("E0391"), m);
-                self.aliases[k].2 = Some(err);
-                return err;
-            }
-            Some(r) => return r,
-            None => {}
+        if done.is_some() {
+            let m = cat(&["cycle detected when expanding type alias `", self.sy.str(item.name.unwrap_or(sym::UNDERSCORE)), "`"]);
+            self.error(file, item.sp, Some("E0391"), m);
+            self.aliases[k].2 = Some(err);
+            return err;
         }
         let ItemKind::TypeAlias(ta) = item.kind else { return err };
         let ta = ast[ta];

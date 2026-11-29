@@ -307,6 +307,9 @@ pub enum FnSrc {
     FnCall(u8, u8),
     /// `rs.closure_once.N`, the FnOnce shim of an Fn or FnMut closure type.
     ClosureOnce(TyId),
+    /// `rs.arr_iter.N`, the compiler-known `IntoIterator::into_iter` of an
+    /// array type, or a reference to one (G3a: Sema::array_iter).
+    ArrayIter(TyId),
 }
 
 /// The std::ops trait (Sema::op_trait's `which`) of binary operator `op`
@@ -1288,6 +1291,47 @@ impl Sema {
     }
 
     /// io::FmtAdapter's inherent fn `name` (`new`, `finish`), contract 3.5.3.
+    /// G3a: the type whose IntoIterator a `[T; N]`, `&[T; N]` or `&mut [T;
+    /// N]` has, at any N (compiler-known): `Vec<T>`'s (through
+    /// `vec::__from_array`), `&[T]`'s, `&mut [T]`'s.
+    pub fn array_iter(&mut self, ty: TyId) -> Option<TyId> {
+        match self.tcx.kind(ty).clone() {
+            TyKind::Array(t, _) => {
+                let v = self.lang_vec?;
+                Some(self.tcx.intern(TyKind::Adt(v, alloc::vec![t])))
+            }
+            TyKind::Ref(m, a) => match self.tcx.kind(a).clone() {
+                TyKind::Array(t, _) => {
+                    let s = self.tcx.intern(TyKind::Slice(t));
+                    Some(self.tcx.intern(TyKind::Ref(m, s)))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The element type of a compiler-known `From<[T; N]>` for `ty`:
+    /// Vec<T>'s and HashSet<T>'s T, HashMap<K, V>'s `(K, V)`.
+    pub fn from_array_elem(&mut self, ty: TyId) -> Option<TyId> {
+        let TyKind::Adt(a, xs) = self.tcx.kind(ty).clone() else { return None };
+        let set = self.std_item(b"collections", b"HashSet", Ns::Type) == Some(Def::Adt(a));
+        if Some(a) == self.lang_vec || set {
+            return xs.first().copied();
+        }
+        (self.std_item(b"collections", b"HashMap", Ns::Type) == Some(Def::Adt(a)) && xs.len() == 2).then(|| self.tcx.intern(TyKind::Tuple(xs)))
+    }
+
+    /// std's item `m::n`, looked up when it is needed.
+    pub fn std_item(&mut self, m: &[u8], n: &[u8], ns: Ns) -> Option<Def> {
+        let root = self.mods[self.std_mods.first()?.0 as usize].scope;
+        let (m, n) = (self.sy.intern(m), self.sy.intern(n));
+        match self.lookup_in(root, m, Ns::Type)? {
+            Def::Mod(x) => self.lookup_in(self.mods[x.0 as usize].scope, n, ns),
+            _ => None,
+        }
+    }
+
     pub fn adapter_fn(&self, name: &[u8]) -> Option<FnId> {
         let a = AdtId(self.io_lang[1]?);
         self.methods.iter().find(|m| m.adt == a && self.sy.get(m.name) == name).and_then(|m| match m.def {

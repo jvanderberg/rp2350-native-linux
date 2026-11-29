@@ -18,7 +18,7 @@ mod matches;
 mod ord;
 
 pub use clone::{clone_fn, default_fn, from_fn, hash_fn, op_fn};
-pub use closure::{fn_call_decl, once_shim};
+pub use closure::{array_iter_fn, fn_call_decl, once_shim};
 pub use eq::eq_fn;
 pub use ord::cmp_fn;
 pub use drop::{drop_glue, drops_to_calls};
@@ -2126,6 +2126,8 @@ impl<'a> B<'a> {
             (TyKind::Float(_), TyKind::Int(_)) => CastKind::FloatToInt,
             (TyKind::Float(_), TyKind::Float(_)) => CastKind::FloatToFloat,
             (TyKind::FnDef(..), TyKind::FnPtr(..)) => CastKind::FnToPtr,
+            // a thin pointer is a usize to codegen
+            (TyKind::Int(_), TyKind::RawPtr(..)) | (TyKind::RawPtr(..), TyKind::Int(_)) => CastKind::IntToInt,
             (TyKind::Adt(..), TyKind::Int(_)) => {
                 // `as` consumes a non-Copy enum: move it out first (rustc's
                 // MIR does the same), so a second cast is E0382
@@ -2203,7 +2205,15 @@ impl<'a> B<'a> {
                 self.call_into(Callee::Fn(fid), ops, dest, true, span);
             }
             _ => {
-                let fo = self.operand(f);
+                // the pointer in a local of its own, read before the
+                // arguments, as rustc's (`(w.write)(&mut w.inner, ..)`)
+                let fo = match self.operand(f) {
+                    Operand::Copy(p) | Operand::Move(p) if !p.proj.is_empty() => {
+                        let ft = self.ety(f);
+                        Operand::Move(Place::local(self.to_temp(Operand::Copy(p), ft, span)))
+                    }
+                    o => o,
+                };
                 let ops = self.operands_in_order(args);
                 let div = self.ety(e) == self.s.p.never;
                 self.call_into(Callee::Ptr(fo), ops, dest, div, span);
