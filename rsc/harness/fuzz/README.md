@@ -265,7 +265,8 @@ classes (`is_alphabetic`, `is_numeric`, `is_alphanumeric`,
 `is_whitespace`, `is_uppercase`, `is_lowercase`) and the `is_ascii_*`
 family over a set of edge characters (titlecase, Roman numerals,
 non-ASCII digits and spaces, U+10FFFF; a wide char only as an escape:
-`wide-char-column`, rustc counts it as two columns in a panic's location). Not generated: what panics inside
+`wide-char-column`, rustc counts it as two columns in a panic's location;
+won't fix (M6): rsc counts columns in chars, rustc in display width). Not generated: what panics inside
 core (`pow` and `abs` overflow, a radix over 36), whose location is
 core's in rustc and std-lite's in rsc.
 
