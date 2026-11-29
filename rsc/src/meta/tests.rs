@@ -30,7 +30,7 @@ fn corpus() -> Vec<(String, Option<crate::sema::Crate>, Vec<Body>)> {
             let src = std::fs::read(&p).unwrap();
             let mut diags = Vec::new();
             let mut sink = Collect::default();
-            let opts = Options { edition: Edition::E2021, overflow_checks: true, probe: None };
+            let opts = Options { edition: Edition::E2021, overflow_checks: true, probe: None, all_std: false };
             let name = format!("{}/{}", dir, p.file_name().unwrap().to_str().unwrap());
             let c = analyze(&name, src, opts, &mut diags, &mut sink);
             out.push((name, c, sink.0));
@@ -185,7 +185,7 @@ fn rmeta_import() {
     // each time: the interner doesn't clone)
     let base = || {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/run-pass/hello.rs");
-        let opts = Options { edition: Edition::E2021, overflow_checks: true, probe: None };
+        let opts = Options { edition: Edition::E2021, overflow_checks: true, probe: None, all_std: false };
         analyze("hello.rs", std::fs::read(p).unwrap(), opts, &mut Vec::new(), &mut Collect::default()).unwrap()
     };
     for (name, c, bs) in &all {

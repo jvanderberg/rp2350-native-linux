@@ -62,12 +62,15 @@ pub struct Options {
     pub overflow_checks: bool,
     /// Called at each `Phase` (memory measurement; None normally).
     pub probe: Option<fn(Phase)>,
+    /// Check every std-lite fn, used or not (tests: borrowck over all of
+    /// std); normally one is checked once something needs it.
+    pub all_std: bool,
 }
 
 impl Options {
     /// Overflow checks on, no probe.
     pub fn new(edition: Edition) -> Options {
-        Options { edition, overflow_checks: true, probe: None }
+        Options { edition, overflow_checks: true, probe: None, all_std: false }
     }
 }
 
