@@ -1199,3 +1199,20 @@ fn get<T: Deref<Target = u8>>(t: &T) -> u8 { **t } fn tgt<T: Deref>(t: &T) -> &T
 fn main() { let _ = get::<W>(&W(1)) + *tgt(&W(2)); }";
     assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
 }
+
+#[test]
+fn clone_of_copy_is_a_copy() {
+    // `x.clone()` of a Copy type is a copy, here and in an instance of a
+    // generic body; a non-Copy type's calls its rs.clone.N; and the
+    // compiler-bound traits are in scope inside std-lite's own modules
+    let t = ir("fn f<T: Clone>(x: &T) -> T { x.clone() }
+#[derive(Clone)] struct S(u32);
+fn main() { let x = 5u8; let _y = x.clone(); let _w = f(&7u16); let _s = f(&S(4)); }");
+    let body = |name: &str| -> &str {
+        let at = t.find(name).unwrap_or_else(|| panic!("no {name} in:\n{t}"));
+        &t[at..at + t[at..].find("\n}\n").unwrap()]
+    };
+    assert!(!body("fn rs.main(").contains("rs.clone"), "{t}");
+    assert!(!body("fn rs.f.inst(").contains("rs.clone"), "{t}");
+    assert!(body("fn rs.f.inst.2(").contains("rs.clone."), "{t}");
+}

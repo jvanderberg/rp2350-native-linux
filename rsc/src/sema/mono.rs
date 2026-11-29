@@ -94,6 +94,12 @@ impl Sema {
     /// method declaration goes to the selected impl's method (or its
     /// default body), or stays `Callee::Trait`; a formatting marker goes to
     /// the type's `rs_fmt_fn`.
+    /// Whether `f` at `args` is `Clone::clone` of a concrete Copy type.
+    pub fn is_copy_clone(&self, f: FnId, args: &[TyId]) -> bool {
+        let Some(tr) = self.clone_trait else { return false };
+        self.traits[tr as usize].items.first().is_some_and(|it| it.decl == f) && args.len() == 1 && !has_param(&self.tcx, args[0]) && self.tcx.is_copy_in(args[0], 0)
+    }
+
     pub fn callee(&mut self, f: FnId, args: Vec<TyId>) -> Callee {
         if args.is_empty() {
             return Callee::Fn(f);
@@ -228,6 +234,18 @@ impl Sema {
             }
         }
         for (bi, h, targs) in calls {
+            // `Clone::clone` of a Copy type: a copy, not a call
+            if self.is_copy_clone(h, &targs) {
+                let bl = &mut b.blocks[bi];
+                if let TermKind::Call { args: ops, dest, target: Some(t), .. } = &bl.term.kind {
+                    if let [Operand::Copy(p) | Operand::Move(p)] = &ops[..] {
+                        let rv = Rvalue::Use(Operand::Copy(crate::ir::build::proj(p, crate::ir::Proj::Deref)));
+                        bl.stmts.push(crate::ir::Stmt { kind: StmtKind::Assign(dest.clone(), rv), span: bl.term.span });
+                        bl.term.kind = TermKind::Goto(*t);
+                        continue;
+                    }
+                }
+            }
             let c = self.callee(h, targs);
             if let TermKind::Call { func, .. } = &mut b.blocks[bi].term.kind {
                 *func = c;

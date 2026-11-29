@@ -314,6 +314,21 @@ impl Sema {
         let decl = FnId(self.tcx.fns.len() as u32 - 1);
         self.traits[t as usize].items.push(TraitItem { name: dropn, decl, has_default: false, self_kind: SelfKind::RefMut });
         self.trait_decls.insert(decl, (t, 0));
+        // the compiler-bound traits, in the prelude (std-lite's own
+        // headers name them too: `impl Clone for String`)
+        for (m, n) in [(&b"clone"[..], &b"Clone"[..]), (b"cmp", b"PartialEq"), (b"cmp", b"Eq"), (b"cmp", b"PartialOrd"), (b"cmp", b"Ord")] {
+            if let Some(Def::Trait(t)) = item(self, m, n, Ns::Type) {
+                match n {
+                    b"Clone" => self.clone_trait = Some(t),
+                    b"PartialEq" => self.peq_trait = Some(t),
+                    b"Eq" => self.eq_trait = Some(t),
+                    b"PartialOrd" => self.pord_trait = Some(t),
+                    _ => self.ord_trait = Some(t),
+                }
+                let s = self.sy.intern(n);
+                self.define(pre, s, Ns::Type, Def::Trait(t), f, sp);
+            }
+        }
         // std-lite's headers, then its prelude in every crate's
         self.finish_items(ast, &mut pend);
         // std::intrinsics: lowered in place, never checked
@@ -327,20 +342,6 @@ impl Sema {
                         self.fninfo[fid.0 as usize].body = None;
                     }
                 }
-            }
-        }
-        // the compiler-bound traits, in the prelude
-        for (m, n) in [(&b"clone"[..], &b"Clone"[..]), (b"cmp", b"PartialEq"), (b"cmp", b"Eq"), (b"cmp", b"PartialOrd"), (b"cmp", b"Ord")] {
-            if let Some(Def::Trait(t)) = item(self, m, n, Ns::Type) {
-                match n {
-                    b"Clone" => self.clone_trait = Some(t),
-                    b"PartialEq" => self.peq_trait = Some(t),
-                    b"Eq" => self.eq_trait = Some(t),
-                    b"PartialOrd" => self.pord_trait = Some(t),
-                    _ => self.ord_trait = Some(t),
-                }
-                let s = self.sy.intern(n);
-                self.define(pre, s, Ns::Type, Def::Trait(t), f, sp);
             }
         }
         let pn = self.sy.intern(b"prelude");

@@ -2152,6 +2152,13 @@ impl<'a> B<'a> {
         let args: &'a [ExprId] = { let a: &'a Ast = self.ast; a.list(mc.args) };
         let p = self.s.p;
         match self.t.res(e) {
+            Res::Method(f) if self.s.is_copy_clone(f, self.t.margs(e)) => {
+                // `x.clone()` of a Copy type: a copy
+                let r = self.operand(mc.recv);
+                let rt = self.adjusted_ty(mc.recv, self.ety(mc.recv));
+                let o = self.deref_op(r, rt, span);
+                self.assign(dest, Rvalue::Use(o), span);
+            }
             Res::Method(f) => {
                 let mut es = alloc::vec![mc.recv];
                 es.extend_from_slice(args);
