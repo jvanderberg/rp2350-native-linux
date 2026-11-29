@@ -1,0 +1,11 @@
+//! What every crate sees without a `use` (with the compiler's own:
+//! primitives, `Copy`, `Sized`, the built-in macros).
+
+pub use super::boxed::Box;
+pub use super::mem::drop;
+pub use super::option::Option::{self, None, Some};
+pub use super::result::Result::{self, Err, Ok};
+pub use super::slice::{SliceCopyExt, SliceExt};
+pub use super::str::StrExt;
+pub use super::string::String;
+pub use super::vec::Vec;
