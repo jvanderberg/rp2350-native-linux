@@ -1765,19 +1765,29 @@ impl<'a> B<'a> {
                     Operand::Const(_) => b,
                     _ => Operand::Copy(Place::local(self.to_temp(b, ty, span))),
                 };
+                // a constant divisor: its checks are decided now (0 and -1
+                // keep theirs; the others can't fail)
+                let bc = match &b {
+                    Operand::Const(Const { kind: ConstKind::Int(v), .. }) => Some(*v),
+                    _ => None,
+                };
+                let m1 = int_bits(-1, it);
                 let a = match a {
                     Operand::Const(_) => a,
                     Operand::Copy(ref pl) if pl.proj.is_empty() => a,
-                    _ => Operand::Copy(Place::local(self.to_temp(a, ty, span))),
+                    // the overflow check reads it too
+                    _ if it.signed() && bc.is_none_or(|v| v == m1) => Operand::Copy(Place::local(self.to_temp(a, ty, span))),
+                    _ => a,
                 };
-                let zero = self.rv_temp(Rvalue::BinOp(BinOp::Eq, b.clone(), self.c_int(ty, 0)), p.bool_, span);
-                let next = self.new_block();
-                let msg = if bop == BinOp::Div { AssertKind::DivByZero } else { AssertKind::RemByZero };
-                self.term(TermKind::Assert { cond: Operand::Move(Place::local(zero)), expected: false, msg, target: next }, span);
-                self.cur = next;
-                if it.signed() {
+                if bc.is_none_or(|v| v == 0) {
+                    let zero = self.rv_temp(Rvalue::BinOp(BinOp::Eq, b.clone(), self.c_int(ty, 0)), p.bool_, span);
+                    let next = self.new_block();
+                    let msg = if bop == BinOp::Div { AssertKind::DivByZero } else { AssertKind::RemByZero };
+                    self.term(TermKind::Assert { cond: Operand::Move(Place::local(zero)), expected: false, msg, target: next }, span);
+                    self.cur = next;
+                }
+                if it.signed() && bc.is_none_or(|v| v == m1) {
                     let min = int_bits(crate::sema::consts::int_range(it).0, it);
-                    let m1 = int_bits(-1, it);
                     let is_m1 = self.rv_temp(Rvalue::BinOp(BinOp::Eq, b.clone(), self.c_int(ty, m1)), p.bool_, span);
                     let is_min = self.rv_temp(Rvalue::BinOp(BinOp::Eq, a.clone(), self.c_int(ty, min)), p.bool_, span);
                     let both = self.rv_temp(
