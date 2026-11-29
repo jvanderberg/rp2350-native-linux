@@ -6,6 +6,18 @@
 
 extern crate alloc;
 
+/// rsc's compiler-provided `format!`, into std-lite's String (through
+/// core's `fmt::Write`, host/impls.rs). Here, before the modules, so their
+/// files see it; the test wrapper imports it over std's.
+#[macro_export]
+macro_rules! format {
+    ($($t:tt)*) => {{
+        let mut s = $crate::string::String::new();
+        let _ = core::fmt::Write::write_fmt(&mut s, format_args!($($t)*));
+        s
+    }};
+}
+
 #[path = "../boxed.rs"]
 pub mod boxed;
 #[path = "../mem.rs"]

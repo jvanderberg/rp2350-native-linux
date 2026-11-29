@@ -9,6 +9,7 @@ use super::cmp::{Eq, PartialEq};
 use super::ops::{Add, AddAssign, Deref};
 use super::default::Default;
 use super::convert::From;
+use super::fmt::Display;
 
 pub struct String {
     vec: Vec<u8>,
@@ -256,5 +257,18 @@ impl<'a> Add<&'a str> for String {
 impl<'a> AddAssign<&'a str> for String {
     fn add_assign(&mut self, other: &'a str) {
         self.push_str(other);
+    }
+}
+
+/// `x.to_string()` for every Display type: ints, floats, bool, char, str,
+/// String, a user's (alloc's blanket impl; its str and String
+/// specializations only copy, with the same result).
+pub trait ToString {
+    fn to_string(&self) -> String;
+}
+
+impl<T: Display + ?Sized> ToString for T {
+    fn to_string(&self) -> String {
+        format!("{}", self)
     }
 }
