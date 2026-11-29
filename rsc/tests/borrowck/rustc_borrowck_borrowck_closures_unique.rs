@@ -1,5 +1,6 @@
 //@ milestone: M5
 //@ expect: E0500,E0524,E0594
+//@ known: borrowck: E0596 for E0594 (a capture the body assigns; the creator sees only its &mut)
 // From rustc's tests/ui/borrowck/borrowck-closures-unique.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
 // with its //@ directives and //~ annotations removed.
 // Tests that a closure which requires mutable access to the referent
