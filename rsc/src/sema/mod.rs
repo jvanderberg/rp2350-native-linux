@@ -38,6 +38,7 @@ pub mod infer;
 pub mod mono;
 pub mod traits;
 pub mod rt;
+pub mod stdsrc;
 pub mod typeck;
 
 #[cfg(test)]
@@ -258,6 +259,8 @@ pub enum FnSrc {
     /// An instance of a generic fn (`FnDef::instance_of`), its body a
     /// substituted copy of the generic one.
     Instance,
+    /// A `std::intrinsics` fn: the builder lowers its calls in place.
+    Intrinsic(stdsrc::Intr),
 }
 
 pub struct FnInfo {
@@ -356,6 +359,13 @@ pub struct Sema {
     pub methods: Vec<Method>,
     /// Functions whose bodies pass 2 has still to check, in order.
     pub queue: Vec<FnId>,
+    /// How much of `queue` is checked.
+    pub queue_done: usize,
+    /// std-lite's fns with bodies that nothing has needed yet (checked
+    /// only once something calls, instantiates or takes the address of one).
+    pub lazy: alloc::collections::BTreeSet<FnId>,
+    /// std-lite's files, as parsed: (items, file), in `STD_FILES` order.
+    pub std_src: Vec<(&'static str, crate::syntax::ast::List<crate::syntax::ast::ItemId>, FileId)>,
     pub prelude: ScopeId,
     pub p: Prims,
     pub rt: rt::Rt,
@@ -465,6 +475,9 @@ impl Sema {
             consts: Vec::new(),
             methods: Vec::new(),
             queue: Vec::new(),
+            queue_done: 0,
+            lazy: alloc::collections::BTreeSet::new(),
+            std_src: Vec::new(),
             prelude: ScopeId(0),
             p: Prims {
                 bool_: TyId(0), char_: TyId(0), str_: TyId(0), unit: TyId(0), never: TyId(0), i8_: TyId(0),
@@ -947,6 +960,32 @@ impl Sema {
         }
     }
 
+    /// Checks the bodies queued and not checked yet.
+    pub fn check_queued(&mut self, sink: &mut dyn BodySink) {
+        let mut body_ast = crate::syntax::ast::Ast::new();
+        while self.queue_done < self.queue.len() {
+            let f = self.queue[self.queue_done];
+            self.queue_done += 1;
+            body_ast.clear();
+            self.probe(Phase::BodyStart(f));
+            self.check_fn(f, &mut body_ast);
+            self.flush_all(sink);
+            self.probe(Phase::BodyEnd(f));
+        }
+    }
+
+    /// `f` is used: if it is a std-lite fn not checked yet, queue it.
+    pub fn need(&mut self, f: FnId) {
+        if !self.lazy.is_empty() && self.lazy.remove(&f) {
+            self.queue.push(f);
+        }
+    }
+
+    /// Whether `file` is one of std-lite's.
+    pub fn is_std_file(&self, file: FileId) -> bool {
+        self.std_src.iter().any(|x| x.2 == file)
+    }
+
     /// `flush`, then the instances that can be built now.
     pub fn flush_all(&mut self, sink: &mut dyn BodySink) {
         self.flush(sink);
@@ -969,6 +1008,14 @@ impl Sema {
         }
         let items: Vec<crate::syntax::ast::ItemId> = hdr.list(pf.items).to_vec();
         self.load_mod_files(&mut hdr, &items, name, file, false, sink);
+        // std-lite, after the crate's own files
+        for &(n, text) in stdsrc::STD_FILES.iter().chain(core::iter::once(&("intrinsics", stdsrc::INTRINSICS))) {
+            let f = FileId(self.srcs.len() as u32);
+            let (spf, src) = crate::syntax::parse_items(text.to_vec(), f, self.opts.edition, &mut hdr, &mut self.sy, &mut self.diags);
+            self.tcx.files.push(crate::ty::SourceFile::new(cat(&["std/", n, ".rs"]), &src));
+            self.srcs.push(src);
+            self.std_src.push((n, spf.items, f));
+        }
         if crate::syntax::has_errors(&self.diags) || self.errors > 0 {
             self.errors += 1;
             self.flush(sink);
@@ -982,21 +1029,22 @@ impl Sema {
             self.flush(sink);
             return false;
         }
-        let mut body_ast = Ast::new();
-        let mut i = 0;
-        while i < self.queue.len() {
-            let f = self.queue[i];
-            i += 1;
-            body_ast.clear();
-            self.probe(Phase::BodyStart(f));
-            self.check_fn(f, &mut body_ast);
-            self.flush_all(sink);
-            self.probe(Phase::BodyEnd(f));
-        }
+        self.check_queued(sink);
         if self.errors == 0 {
             crate::ir::build::finish_synthesized_fns(self, sink);
         }
         self.flush_all(sink);
+        // std-lite's fns nothing needed, and the intrinsics, have no code
+        for f in core::mem::take(&mut self.lazy) {
+            if self.tcx.fns[f.0 as usize].generics == 0 {
+                self.tcx.fns[f.0 as usize].kind = crate::ty::FnKind::Foreign;
+            }
+        }
+        for i in 0..self.fninfo.len() {
+            if matches!(self.fninfo[i].src, FnSrc::Intrinsic(_)) && self.tcx.fns[i].generics == 0 {
+                self.tcx.fns[i].kind = crate::ty::FnKind::Foreign;
+            }
+        }
         self.errors == 0
     }
 }
