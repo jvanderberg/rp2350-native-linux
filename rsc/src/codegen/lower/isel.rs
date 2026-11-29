@@ -241,6 +241,31 @@ struct Sel<'a, 't> {
     /// statements define ([`thread_plan`]): (the bool, where true goes,
     /// where false goes)
     thread: Vec<Option<(Local, Bb, Bb)>>,
+    /// per local: compared with 0 somewhere ([`zero_tested`])
+    ztest: Vec<bool>,
+}
+
+/// The locals that a statement compares with 0 (`t == 0`, `t != 0`) or a
+/// switch tests for 0 alone: a `t = x % 2^k` used only there can be a
+/// mask, whatever x's sign.
+fn zero_tested(body: &Body) -> Vec<bool> {
+    let mut z = alloc::vec![false; body.locals.len()];
+    let zero = |o: &Operand| matches!(o, Operand::Const(c) if matches!(c.kind, ConstKind::Int(0)));
+    for b in &body.blocks {
+        for s in &b.stmts {
+            if let StmtKind::Assign(_, Rvalue::BinOp(BinOp::Eq | BinOp::Ne, a, c)) = &s.kind {
+                if let (Some(l), true) = (plain_local(a), zero(c)) {
+                    z[l.0 as usize] = true;
+                }
+            }
+        }
+        if let TermKind::SwitchInt { discr, targets, .. } = &b.term.kind {
+            if let (Some(l), [(0, _)]) = (plain_local(discr), &targets[..]) {
+                z[l.0 as usize] = true;
+            }
+        }
+    }
+    z
 }
 
 /// The blocks that are just `switchInt(t)` on a bool t whose every
@@ -365,6 +390,7 @@ pub fn select(cx: &mut Cx, body: &Body) -> R<Func> {
         skip,
         hoist,
         thread,
+        ztest: zero_tested(body),
     };
     for i in 0..s.ltys.len() {
         let ty = s.ltys[i];
@@ -1358,7 +1384,7 @@ impl<'a, 't> Sel<'a, 't> {
                 Pl::Mem { base, off, ty, .. } => self.set_discr(base, off, ty, *v),
                 Pl::Regs(_) => Ok(()),
             },
-            StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::FakeRead(_) | StmtKind::Ascribe(..) | StmtKind::Nop => Ok(()),
+            StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::FakeRead(_) | StmtKind::Ascribe(..) | StmtKind::AscribeCall { .. } | StmtKind::Nop => Ok(()),
         }
     }
 
@@ -1749,7 +1775,12 @@ impl<'a, 't> Sel<'a, 't> {
         if l.size <= 4 {
             let ra = self.reg(a)?;
             let b2 = self.cmp_b2(b)?;
-            self.push(I::Test { op: Test::Cmp, rn: ra, b: b2 });
+            // `t = x & m` just made, then t == 0 or t != 0: `ands` (Z is
+            // the result's)
+            match self.f.code.last_mut() {
+                Some(I::Dp { op: Dp::And, s, rd, .. }) if *rd == ra && matches!(b2, B2::Imm(0)) && matches!(op, BinOp::Eq | BinOp::Ne) => *s = true,
+                _ => self.push(I::Test { op: Test::Cmp, rn: ra, b: b2 }),
+            }
             return Ok(CmpRes::Cond(match op {
                 BinOp::Eq => Cond::Eq,
                 BinOp::Ne => Cond::Ne,
@@ -1867,6 +1898,7 @@ impl<'a, 't> Sel<'a, 't> {
         let bits = l.size * 8;
         let rd = self.dst(p);
         let mut norm = false;
+        let zt = op == BinOp::Rem && p.proj.is_empty() && self.uses[p.local.0 as usize] == 2 && self.ztest[p.local.0 as usize];
         match op {
             BinOp::Add | BinOp::Sub | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
                 let mut dop = match op {
@@ -1894,8 +1926,33 @@ impl<'a, 't> Sel<'a, 't> {
                 self.push(I::Mul { rd, rn: ra, rm: rb });
                 norm = true;
             }
-            // unsigned, by a power of two: a shift, a mask
-            BinOp::Div | BinOp::Rem if !s && self.imm_of(b).is_some_and(is_pow2) => {
+            // signed, by 2^k (k >= 1, 2^k positive): an arithmetic shift of
+            // x biased by 2^k - 1 when negative (rounding toward zero), and
+            // x less that shifted back; a remainder only tested for zero is
+            // a mask (x is a multiple of 2^k either way)
+            BinOp::Div | BinOp::Rem if s && !zt && self.imm_of(b).is_some_and(|n| n > 1 && is_pow2(n) && n >> (bits - 1) == 0) => {
+                let k = self.imm_of(b).unwrap_or(2).trailing_zeros() as u8;
+                let ra = self.reg(a)?;
+                let sign = if k == 1 {
+                    ra
+                } else {
+                    let m = self.v();
+                    self.push(I::Shift { k: ShiftKind::Asr, s: false, rd: m, rm: ra, n: 31 });
+                    m
+                };
+                let t = self.v();
+                self.push(I::Dp { op: Dp::Add, s: false, rd: t, rn: ra, b: B2::Sh(sign, Shift { kind: ShiftKind::Lsr, amt: 32 - k }) });
+                if op == BinOp::Div {
+                    self.push(I::Shift { k: ShiftKind::Asr, s: false, rd, rm: t, n: k });
+                } else {
+                    let q = self.v();
+                    self.push(I::Shift { k: ShiftKind::Lsr, s: false, rd: q, rm: t, n: k });
+                    self.push(I::Dp { op: Dp::Sub, s: false, rd, rn: ra, b: B2::Sh(q, Shift { kind: ShiftKind::Lsl, amt: k }) });
+                }
+            }
+            // unsigned, by a power of two: a shift, a mask (and by 1, and a
+            // signed remainder only tested for zero)
+            BinOp::Div | BinOp::Rem if self.imm_of(b).is_some_and(|n| is_pow2(n) && (!s || zt || n == 1)) => {
                 let n = self.imm_of(b).unwrap_or(1);
                 let ra = self.reg(a)?;
                 if op == BinOp::Div && n == 1 {

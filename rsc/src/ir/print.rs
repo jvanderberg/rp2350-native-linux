@@ -683,8 +683,38 @@ impl<'a> Printer<'a> {
                 }
                 self.s(")");
             }
+            StmtKind::AscribeCall { lts, targs } => {
+                // `AscribeCall(['1, _], [['0], []])`
+                self.s("AscribeCall(");
+                self.regions(lts);
+                self.s(", [");
+                for (i, t) in targs.iter().enumerate() {
+                    if i > 0 {
+                        self.s(", ");
+                    }
+                    self.regions(t);
+                }
+                self.s("])");
+            }
             StmtKind::Nop => self.s("nop"),
         }
+    }
+
+    /// `['1, _]`: regions in Ascribe's encoding.
+    fn regions(&mut self, rs: &[u32]) {
+        self.s("[");
+        for (i, r) in rs.iter().enumerate() {
+            if i > 0 {
+                self.s(", ");
+            }
+            if *r == u32::MAX {
+                self.s("_");
+            } else {
+                self.s("'");
+                self.s(&num(*r as u64));
+            }
+        }
+        self.s("]");
     }
 
     fn bb(&mut self, x: Bb) {

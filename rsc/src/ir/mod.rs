@@ -265,6 +265,20 @@ pub enum StmtKind {
     /// (SigRegions numbering), u32::MAX for `'_`, elided or none. Borrowck
     /// only; no code. Emitted only when some slot is not u32::MAX.
     Ascribe(Local, Vec<u32>),
+    /// The lifetimes and type arguments written at a call (`f::<'a,
+    /// &'b T>(..)`, `Foo::<'a>::new(..)`), for borrowck, as rustc's
+    /// user type annotation on the callee. It applies to its block's `Call`
+    /// terminator (at most one per block, just before it):
+    /// - `lts[k]`: the region written for the callee's lifetime parameter
+    ///   k + 1 (its SigRegions numbering), in Ascribe's encoding (0
+    ///   `'static`, n the caller's signature lifetime n, u32::MAX for `'_`,
+    ///   elided or none);
+    /// - `targs[n]`: the region slots written in the callee's type
+    ///   parameter n's argument (Ascribe's slot rule and encoding), empty
+    ///   when nothing is written.
+    /// Borrowck only; no code. Emitted only when something is named;
+    /// instantiation strips it, like `Ascribe`.
+    AscribeCall { lts: Vec<u32>, targs: Vec<Vec<u32>> },
     Nop,
 }
 

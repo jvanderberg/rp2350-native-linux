@@ -204,6 +204,9 @@ fn promotable(cx: &Cx) -> BitSet {
                 }
             };
             let konst = match rv {
+                // `&&0`: a shared borrow of a promoted temporary is itself
+                // a constant (rustc promotes the whole chain).
+                Rvalue::Ref(BorrowKind::Shared, q) => q.proj.is_empty() && ok.contains(q.local.0 as usize),
                 Rvalue::Use(o) | Rvalue::Repeat(o, _) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) => c(o),
                 Rvalue::BinOp(_, a, b) | Rvalue::CheckedBinOp(_, a, b) => c(a) && c(b),
                 Rvalue::Aggregate(_, os) => os.iter().all(c),
@@ -406,7 +409,30 @@ impl<'a> Gen<'_, 'a> {
         }
     }
 
-    fn call(&mut self, func: &Callee, args: &[Operand], dest: &Place) {
+    /// A region written in Ascribe's encoding, as a region of this body:
+    /// None for none written, or a lifetime borrowck doesn't know here.
+    fn written(&self, u: u32) -> Option<u32> {
+        match u {
+            0 => Some(STATIC),
+            u if u != u32::MAX && self.cx.own_sig && u < self.cx.univ => Some(u),
+            _ => None,
+        }
+    }
+
+    /// Region `r` made equal to the region written (`'static`: outlives
+    /// it, which is all `'static` can be).
+    fn equate(&mut self, r: u32, target: u32) {
+        if r == NONE || r == target {
+            return;
+        }
+        self.out.cons.push((r, target));
+        if target != STATIC {
+            self.out.cons.push((target, r));
+        }
+    }
+
+    /// `asc`: the call's AscribeCall, (lts, targs), if any.
+    fn call(&mut self, func: &Callee, args: &[Operand], dest: &Place, asc: Option<(&[u32], &[Vec<u32>])>) {
         let tcx = self.cx.tcx;
         // A generic callee (from a generic body), a trait method (its
         // declaration: `Self` is Param(0)), or an instance: the generic
@@ -434,7 +460,7 @@ impl<'a> Gen<'_, 'a> {
         let nparams = slots_of(tcx, &fd.params);
         let nslots = nparams + places::nregions(tcx, fd.ret);
         let generic = fd.params.iter().chain([&fd.ret]).any(|&t| places::has_param(tcx, t));
-        if nslots == 0 && !generic {
+        if nslots == 0 && !generic && asc.is_none() {
             return;
         }
         let Some(sig) = self.cx.sig(*f).filter(|s| s.refs.len() == nslots as usize && s.refs.iter().all(|&l| l <= s.count))
@@ -516,12 +542,47 @@ impl<'a> Gen<'_, 'a> {
                 self.out.to_static.push(a);
             }
         }
+        // What the call names (AscribeCall): each lifetime written is the
+        // callee's lifetime as instantiated here, and each region slot
+        // written in a type argument is that slot of the type parameter's
+        // fresh lifetimes (rustc's user type annotation on the callee).
+        let (lts, targs) = asc.unwrap_or((&[], &[]));
+        for (k, &u) in lts.iter().enumerate() {
+            let l = k as u32 + 1;
+            if let (true, Some(t)) = (l <= sig.count, self.written(u)) {
+                self.equate(inst(l), t);
+            }
+        }
+        for (n, slots) in targs.iter().enumerate() {
+            let Some(&Some((first, len))) = fresh.get(n) else { continue };
+            if slots.len() != len as usize {
+                self.rep.unchecked(UNCHECKED_TYPE, self.cx.body.span, "unchecked: a type argument borrowck can't follow");
+                continue;
+            }
+            for (j, &u) in slots.iter().enumerate() {
+                if let Some(t) = self.written(u) {
+                    self.equate(inst(first + j as u32), t);
+                }
+            }
+        }
         // `T: 'a`: every region of T's instantiation here outlives 'a.
         for &(n, a) in &sig.param_bounds {
-            let Some(&Some((first, len))) = fresh.get(n as usize) else { continue };
             if a > sig.count {
                 continue;
             }
+            let Some(&Some((first, len))) = fresh.get(n as usize) else {
+                // T not in the signature: the regions written in its
+                // argument are all there is of it (`foo::<&'a u32>()` with
+                // `T: 'static`). The general error, as rustc's, so not an
+                // escape.
+                let b = inst(a);
+                for &u in targs.get(n as usize).map_or(&[][..], |v| &v[..]) {
+                    if let Some(t) = self.written(u) {
+                        self.out.cons.push((t, b));
+                    }
+                }
+                continue;
+            };
             let b = inst(a);
             for l in first..first + len {
                 self.out.cons.push((inst(l), b));
@@ -550,17 +611,19 @@ pub fn constraints<'a>(cx: &mut Cx<'a>, rep: &mut Report) -> Constraints<'a> {
     let mut g = Gen { cx, rep, out, promoted };
     let body = g.cx.body;
     for (bb, b) in body.blocks.iter().enumerate() {
+        let mut asc = None;
         for (idx, s) in b.stmts.iter().enumerate() {
             let point = g.cx.cfg.point(bb, idx) as u32;
             match &s.kind {
                 StmtKind::Assign(p, rv) => g.assign(point, p, rv),
                 StmtKind::Ascribe(l, slots) => g.ascribe(*l, slots),
+                StmtKind::AscribeCall { lts, targs } => asc = Some((&lts[..], &targs[..])),
                 _ => {}
             }
             col.point(body, &lrow, bb, idx, point);
         }
         if let TermKind::Call { func, args, dest, .. } = &b.term.kind {
-            g.call(func, args, dest);
+            g.call(func, args, dest, asc);
         }
         let idx = b.stmts.len();
         col.point(body, &lrow, bb, idx, g.cx.cfg.point(bb, idx) as u32);
@@ -1077,6 +1140,9 @@ pub struct Scopes {
     /// Loans whose region outlives a universal region of the return type
     /// (an error on such a loan's local dying is E0515).
     pub to_ret: BitSet,
+    /// Loans whose region outlives any universal region, `'static`
+    /// included: they hold every point, the unwind paths' too.
+    pub univ: BitSet,
 }
 
 pub fn scopes(cx: &Cx, v: &Values, nloans: usize) -> Scopes {
@@ -1084,6 +1150,7 @@ pub fn scopes(cx: &Cx, v: &Values, nloans: usize) -> Scopes {
     let cfg = &cx.cfg;
     let mut exits = Vec::new();
     let mut to_ret = BitSet::new(nloans);
+    let mut univ = BitSet::new(nloans);
     // A block is entered at its start (from a predecessor) or, for the
     // borrow's own block, just after the borrow: so a stamp per block, and
     // within a block a word scan for the first point outside the region.
@@ -1092,6 +1159,9 @@ pub fn scopes(cx: &Cx, v: &Values, nloans: usize) -> Scopes {
     for i in 0..nloans {
         if cx.ret_univ.iter().any(|&u| v.outlives_univ(i, u)) {
             to_ret.insert(i);
+        }
+        if (0..cx.univ).any(|u| v.outlives_univ(i, u)) {
+            univ.insert(i);
         }
         let mark = i as u32 + 1;
         let row = v.m.row(i);
@@ -1123,7 +1193,7 @@ pub fn scopes(cx: &Cx, v: &Values, nloans: usize) -> Scopes {
     if super::tests::CROSSCHECK.with(|c| c.get()) {
         assert_eq!(exits, scopes_by_point(cx, v, nloans), "scopes");
     }
-    Scopes { exits, to_ret }
+    Scopes { exits, to_ret, univ }
 }
 
 /// The first column in [lo, hi) of `w` that is clear.

@@ -36,6 +36,8 @@ struct Loans<'a, 'c> {
     issuing: BitSet,
     /// The drops (for the label of an error a drop causes).
     drops: &'a [super::moves::DropSite],
+    /// Whether any loan holds every point (`Scopes::univ`).
+    any_univ: bool,
 }
 
 impl Loans<'_, '_> {
@@ -149,6 +151,16 @@ struct Checker<'a, 'c> {
     /// occurrence of such a place has its own field type (fresh regions),
     /// so two accesses never match and both are reported.
     reported: Vec<(Place, Sp)>,
+    /// Loans reported as outliving their local: one error per loan
+    /// (rustc's `access_place_error_reported` keyed by the root local and
+    /// the borrow's span).
+    dead_done: BitSet,
+    /// Loans that hold every point (`Scopes::univ`), of a local, in scope
+    /// at a point that may unwind, with the first such point: rustc's
+    /// unwind edge reaches `Resume`, where the local is gone (E0597 even
+    /// with no return reachable: `panic!()` or `loop {}` after the borrow).
+    unwinds: Vec<(u32, Sp)>,
+    unwound: BitSet,
 }
 
 impl Checker<'_, '_> {
@@ -187,8 +199,20 @@ impl Checker<'_, '_> {
                 continue;
             }
             let l = &self.la.loans[i];
-            if l.ignored || skip == Some(i) || !conflicts(&l.place, place, depth) {
+            if l.ignored || skip == Some(i) {
                 continue;
+            }
+            if !conflicts(&l.place, place, depth) {
+                // A drop runs the destructor of each type with one under
+                // the place, which may use anything its fields reach, even
+                // through a reference (rustc's places_conflict at
+                // AccessDepth::Drop): `*s.url` with `S: Drop`.
+                let through = depth == Depth::Drop
+                    && conflicts(&l.place, place, Depth::Deep)
+                    && self.dtor_field(&l.place).is_some_and(|k| k >= place.proj.len());
+                if !through {
+                    continue;
+                }
             }
             if l.kind == BorrowKind::Fake {
                 // A match guard's shallow fake borrow (rustc's `&fake
@@ -225,7 +249,7 @@ impl Checker<'_, '_> {
                 Access::Mutate => "E0506",
                 Access::Move => "E0505",
                 Access::Dead => {
-                    self.dead(i, sp);
+                    self.dead(i, sp, place);
                     return;
                 }
             };
@@ -243,14 +267,52 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// A borrowed local dies (plan 5.2 item 8): E0515 when the loan flows
-    /// into the return value, else E0716 for a temporary, E0597 for a
-    /// variable. Reported at the borrow, as rustc does.
-    fn dead(&mut self, i: usize, at: Sp) {
+    /// The first projection of `p`, before any deref, that is a field or
+    /// variant of an ADT with a `Drop` impl: from there on, the place is
+    /// something a destructor can see. None if there is none, or the type
+    /// isn't known (permissive).
+    fn dtor_field(&self, p: &Place) -> Option<usize> {
+        let cx = self.la.cx;
+        let mut pt = places::PlaceTy { r: cx.local_rty[p.local.0 as usize], variant: None };
+        for (k, &e) in p.proj.iter().enumerate() {
+            match e {
+                Proj::Deref => return None,
+                Proj::Field(_) | Proj::Downcast(_) => {
+                    if let crate::ty::TyKind::Adt(a, _) = cx.tcx.kind(pt.r.ty) {
+                        if cx.tcx.adt(*a).has_drop {
+                            return Some(k);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            pt = places::project(cx.tcx, pt, e)?;
+        }
+        None
+    }
+
+    /// A borrowed local dies (plan 5.2 item 8), `dropped` being what dies
+    /// (the place dropped, or the local): E0713 when the loan is of a field
+    /// of a type with a destructor that runs (rustc's
+    /// `report_borrow_conflicts_with_destructor`), else E0515 when the loan
+    /// flows into the return value, E0716 for a temporary, E0597 for a
+    /// variable. Reported at the borrow, as rustc does, once per loan.
+    fn dead(&mut self, i: usize, at: Sp, dropped: &Place) {
+        if self.dead_done.contains(i) {
+            return;
+        }
+        self.dead_done.insert(i);
         let cx = self.la.cx;
         let l = &self.la.loans[i];
         let (bb, idx) = cx.cfg.locate(l.point as usize);
         let sp = cx.span(bb, idx);
+        let prefix = l.place.local == dropped.local && dropped.proj.starts_with(&l.place.proj);
+        if !prefix && self.dtor_field(&l.place).is_some() {
+            let (use_at, later) = self.later_use(i, "borrow later used here");
+            let code = "E0713";
+            self.rep.err_labels(sp, code, msg(code), &[(Some(at), "here, the drop needs exclusive access to the borrowed place, because its type implements the `Drop` trait"), (use_at, later)]);
+            return;
+        }
         let code = if self.la.scopes.to_ret.contains(i) {
             "E0515"
         } else if cx.body.local(l.place.local).kind == LocalKind::Temp {
@@ -368,6 +430,29 @@ impl Checker<'_, '_> {
             }
             return;
         }
+        // A point that may unwind: a call, an assertion, a drop, or a loop
+        // head (rustc's FalseUnwind; here, a jump back).
+        let unwinds = self.la.any_univ
+            && match &b.term.kind {
+                TermKind::Call { .. } | TermKind::Assert { .. } | TermKind::Drop { .. } => true,
+                _ => {
+                    let mut back = false;
+                    dataflow::for_each_succ(&b.term, |x| back |= x <= bb);
+                    back
+                }
+            };
+        if unwinds {
+            for i in s.iter() {
+                if i >= self.la.n() {
+                    break;
+                }
+                let l = &self.la.loans[i];
+                if self.la.scopes.univ.contains(i) && !self.unwound.contains(i) && !l.ignored && l.kind != BorrowKind::Fake && !l.place.proj.contains(&Proj::Deref) {
+                    self.unwound.insert(i);
+                    self.unwinds.push((i as u32, sp));
+                }
+            }
+        }
         match &b.term.kind {
             TermKind::SwitchInt { discr, .. } => self.operand(s, discr, sp),
             TermKind::Assert { cond, .. } => self.operand(s, cond, sp),
@@ -398,7 +483,8 @@ impl Checker<'_, '_> {
                     }
                     let l = &self.la.loans[i];
                     if !l.ignored && l.kind != BorrowKind::Fake && !l.place.proj.contains(&Proj::Deref) {
-                        self.dead(i, sp);
+                        let root = Place::local(l.place.local);
+                        self.dead(i, sp, &root);
                     }
                 }
             }
@@ -416,6 +502,7 @@ fn msg(code: &str) -> &'static str {
         "E0506" => "cannot assign because it is borrowed",
         "E0515" => "cannot return a reference to data owned by the current function",
         "E0716" => "temporary value dropped while borrowed",
+        "E0713" => "borrow may still be in use when destructor runs",
         _ => "borrowed value does not live long enough",
     }
 }
@@ -502,7 +589,7 @@ pub fn check(mut cx: Cx, rep: &mut Report, cfg: &Config, drops: &[super::moves::
     let scopes = regions::scopes(&cx, &vals, n);
     drop(vals);
     lap(2, &mut t);
-    rep.stats.hold(scopes.exits.len() * 8 + scopes.to_ret.bytes());
+    rep.stats.hold(scopes.exits.len() * 8 + scopes.to_ret.bytes() + scopes.univ.bytes());
     let flow = dataflow::flow_bytes(cx.body.blocks.len(), 2 * n);
     if flow > cfg.max_flow_bytes {
         rep.warn(cx.body.span, "function too large for borrow checking; accepted unchecked");
@@ -534,11 +621,11 @@ pub fn check(mut cx: Cx, rep: &mut Report, cfg: &Config, drops: &[super::moves::
     for l in &c.loans {
         issuing.insert(cx.cfg.locate(l.point as usize).0);
     }
-    let la = Loans { cx: &cx, c: &c, loans: &c.loans, scopes: &scopes, acts: &acts, off, by_local, marked, issuing, drops };
+    let la = Loans { cx: &cx, c: &c, loans: &c.loans, scopes: &scopes, acts: &acts, off, by_local, marked, issuing, drops, any_univ: !scopes.univ.is_empty() };
     let res = dataflow::iterate(&la, cx.body, &cx.cfg);
     lap(4, &mut t);
     let mut state = BitSet::new(2 * n);
-    let mut ck = Checker { la: &la, rep, at: 0, reported: Vec::new() };
+    let mut ck = Checker { la: &la, rep, at: 0, reported: Vec::new(), dead_done: BitSet::new(n), unwinds: Vec::new(), unwound: BitSet::new(n) };
     for bb in 0..cx.body.blocks.len() {
         // No loan in scope on entry and none issued: nothing to report.
         if la.quiet(bb) && res.at.row(bb).iter().all(|&w| w == 0) {
@@ -547,6 +634,12 @@ pub fn check(mut cx: Cx, rep: &mut Report, cfg: &Config, drops: &[super::moves::
         #[cfg(test)]
         PHASE_US.with(|p| p.borrow_mut()[14] += 1.0);
         dataflow::visit_forward(&la, cx.body, &res, bb, &mut state, |idx, s| ck.point(s, bb, idx));
+    }
+    // A loan that holds every point and was in scope where the function
+    // may unwind but at no return: its local dies on the unwind path.
+    for (i, sp) in core::mem::take(&mut ck.unwinds) {
+        let root = Place::local(c.loans[i as usize].place.local);
+        ck.dead(i as usize, sp, &root);
     }
     lap(5, &mut t);
 }
