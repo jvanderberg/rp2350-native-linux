@@ -1947,6 +1947,9 @@ impl<'a> Ck<'a> {
                 ad.kind == AdtKind::Enum && ad.variants.iter().all(|v| v.fields.is_empty())
             }
             (_, Some(TyKind::Ref(_, _) | TyKind::RawPtr(..)), Some(TyKind::RawPtr(..))) => true,
+            // `0usize as *const T` and back: thin pointers only (E0606 for `*const [T]`)
+            (Some(VarKind::Int), _, Some(TyKind::RawPtr(_, p))) | (_, Some(TyKind::Int(_)), Some(TyKind::RawPtr(_, p))) => self.thin(p),
+            (_, Some(TyKind::RawPtr(_, p)), Some(TyKind::Int(_))) => self.thin(p),
             (_, Some(TyKind::FnDef(..)), Some(TyKind::FnPtr(..))) => true,
             _ => {
                 if self.unify(f, to) {
@@ -1958,7 +1961,7 @@ impl<'a> Ck<'a> {
         };
         if !ok {
             let (code, m) = match self.kind_of(f) {
-                Some(TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char) | None => {
+                Some(TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::RawPtr(..)) | None => {
                     ("E0606", cat(&["casting `", &self.tys(from), "` as `", &self.tys(to), "` is invalid"]))
                 }
                 _ => ("E0605", cat(&["non-primitive cast: `", &self.tys(from), "` as `", &self.tys(to), "`"])),
@@ -1970,6 +1973,10 @@ impl<'a> Ck<'a> {
             }
         }
         to
+    }
+
+    fn thin(&self, p: TyId) -> bool {
+        !matches!(self.kind_of(p), Some(TyKind::Str | TyKind::Slice(_)))
     }
 
     fn args(&mut self, call: ExprId, params: &[TyId], args: &[ExprId], what: &str) {

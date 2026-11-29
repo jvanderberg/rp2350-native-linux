@@ -2126,6 +2126,8 @@ impl<'a> B<'a> {
             (TyKind::Float(_), TyKind::Int(_)) => CastKind::FloatToInt,
             (TyKind::Float(_), TyKind::Float(_)) => CastKind::FloatToFloat,
             (TyKind::FnDef(..), TyKind::FnPtr(..)) => CastKind::FnToPtr,
+            // a thin pointer is a usize to codegen
+            (TyKind::Int(_), TyKind::RawPtr(..)) | (TyKind::RawPtr(..), TyKind::Int(_)) => CastKind::IntToInt,
             (TyKind::Adt(..), TyKind::Int(_)) => {
                 // `as` consumes a non-Copy enum: move it out first (rustc's
                 // MIR does the same), so a second cast is E0382

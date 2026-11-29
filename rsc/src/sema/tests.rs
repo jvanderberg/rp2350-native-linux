@@ -2327,6 +2327,17 @@ fn ref_to_ptr_coercion() {
     }
 }
 
+/// `as` between an integer and a thin raw pointer, both ways; a fat one
+/// (`*const [u8]`) is E0606, as in rustc.
+#[test]
+fn int_ptr_casts() {
+    let ok = "fn main() { let x = 1u8; let p = &x as *const u8; let a = p as usize; let _ = a as *mut i32; let _ = 0 as *const u8; let _ = p as u8; }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    for s in ["fn main() { let s = [1u8]; let p = &s[..] as *const [u8]; let _ = p as usize; }", "fn main() { let _ = 0usize as *const [u8]; }", "fn main() { let _ = 0 as *const str; }"] {
+        assert_eq!(codes(s), ["E0606"], "{}", s);
+    }
+}
+
 /// G25 (L): a blanket impl beside a direct one doesn't overlap when its
 /// bound fails at the direct one's type and no other crate could add the
 /// impl (a local trait or type, an Fn trait); `T: Copy` beside char does.
