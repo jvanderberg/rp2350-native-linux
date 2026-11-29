@@ -29,10 +29,11 @@ another branch's build.
 Known bugs: `KNOWN` in fuzz.py lists reported, unfixed bugs common
 enough to hide others (name, class, signature regex), and gen.py stops
 generating their triggers unless `--known-triggers`. Both are retired
-when the fix is merged. Now: bug 18 (rustc 1.97's `[T; N]` `==`/`!=` and tuple `!=` call each
-element's `ne`, rsc's call `eq`): no `==`/`!=` (or `same`/`differ`,
-`PartialEq::eq`/`ne`) on a type that reaches a hand PartialEq with its
-own `ne` through an array, tuple or Vec (`ne_split`). Not yet in rsc's std,
+when the fix is merged. Now: tuple `!=` (rustc 1.97 calls each element's
+`ne`, rsc `eq`, on purpose: bug 18's fix, b6a8548, covers arrays, slices
+and Vecs): no `==`/`!=` (or `same`/`differ`, `PartialEq::eq`/`ne`) on a
+type that reaches a hand PartialEq with its own `ne` through a tuple
+(`ne_split`). Not yet in rsc's std,
 so made only with `--known-triggers`: `f32::max`/`min`.
 
 ## How a batch runs
@@ -159,7 +160,10 @@ bounded recursion (`n`, at most 7 deep), destructuring lets, shadowing,
 expressions nested (`NEST_MAX`) and 400 nodes in one outermost expression
 (`NODE_MAX`; `--node-max N`, 0 for no bound: before it, one seed in a few
 thousand made a 600 KB line, and rsc's codegen is superlinear in function
-size: 4 MB of code took 70 s).
+size: 4 MB of code took 70 s, since fixed). At most 20000 nodes in the
+whole program (`TOTAL_MAX`, even with `--node-max 0`: that seed is 250 KB
+now, no ordinary program has over 7100), and lines over 4 KiB are wrapped
+after a `, ` outside literals (`wrap`, to about 2 KiB a line).
 
 `--m5`: a generic `Pair<T>` (derives, inherent methods, patterns),
 generic fns (`pick`, `first`, `swap2`, `apply` with fn pointers to the
