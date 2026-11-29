@@ -447,6 +447,7 @@ impl<'a> Gen<'_, 'a> {
         // return type).
         let (count, refs, ptys, rty);
         let inst;
+        let mut fresh: &[Option<(u32, u32)>] = &[];
         if generic {
             let mut ctys = Vec::with_capacity(args.len() + 1);
             for o in args.iter().chain([&Operand::Move(dest.clone())]) {
@@ -465,8 +466,9 @@ impl<'a> Gen<'_, 'a> {
                 return;
             };
             inst = s;
-            count = inst.0;
-            refs = &inst.1[..];
+            count = inst.count;
+            refs = &inst.refs[..];
+            fresh = &inst.params[..];
             rty = ctys.pop().unwrap();
             ptys = ctys;
         } else {
@@ -512,6 +514,20 @@ impl<'a> Gen<'_, 'a> {
             self.out.cons.push((a, b));
             if b == STATIC {
                 self.out.to_static.push(a);
+            }
+        }
+        // `T: 'a`: every region of T's instantiation here outlives 'a.
+        for &(n, a) in &sig.param_bounds {
+            let Some(&Some((first, len))) = fresh.get(n as usize) else { continue };
+            if a > sig.count {
+                continue;
+            }
+            let b = inst(a);
+            for l in first..first + len {
+                self.out.cons.push((inst(l), b));
+                if b == STATIC {
+                    self.out.to_static.push(inst(l));
+                }
             }
         }
     }

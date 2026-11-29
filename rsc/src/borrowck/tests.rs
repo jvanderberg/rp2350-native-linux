@@ -2421,6 +2421,60 @@ fn f(&mut (bool, bool)) -> () {{
 }
 
 #[test]
+fn param_bounds_at_calls() {
+    // fn need<'a, T: 'a>(&'a i32, T) -> &'a i32; r = need(&long, &short);
+    // short dies; use(r): `T: 'a` makes &short outlive 'a, which r needs
+    // after short's storage ends (E0597, as rustc). Without the bound (or
+    // with `T: 'static`, the other way: 'static is longer than every
+    // local) the result is the same as without any.
+    let src = "
+fn need<'a>(&'a i32, T) -> &'a i32;
+fn main() -> () {
+    user _1: i32;
+    user _2: &i32;
+    user _3: i32;
+    temp _4: &i32;
+    temp _5: &i32;
+    temp _6: ();
+    bb0: {
+        _1 = const 1;
+        StorageLive(_3);
+        _3 = const 2;
+        _4 = &_1;
+        _5 = &_3;
+        _2 = need(move _4, move _5) -> bb1;
+    }
+    bb1: {
+        StorageDead(_3);
+        _6 = use_ref(copy _2) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}";
+    let src = format!("{PRELUDE}{src}");
+    let run = |pb: &[(u32, u32)]| {
+        let mut c = parse(&src);
+        let f = c.tcx.fns.iter().position(|f| f.symbol == "need").expect("need");
+        c.tcx.fns[f].regions.as_mut().expect("regions").param_bounds = pb.to_vec();
+        let mut out = Vec::new();
+        for b in &c.bodies {
+            for d in check(&c.tcx, b, &Config::default()).diags {
+                if d.level == Level::Error {
+                    out.push(format!("{}@{}", d.code.unwrap_or("reject"), d.span.lo));
+                }
+            }
+        }
+        out
+    };
+    assert!(run(&[]).is_empty());
+    assert_eq!(run(&[(0, 1)]), ["E0597@20"]);
+    // T: 'static: the borrow of a local can't be 'static.
+    assert_eq!(run(&[(0, 0)]), ["E0597@20"]);
+}
+
+#[test]
 fn drop_use_label() {
     // let w = W(&mut x); x = 2; (w dropped): E0506, the loan live only
     // for the drop, labelled there as rustc's "borrow might be used here,

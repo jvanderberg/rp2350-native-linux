@@ -1778,7 +1778,8 @@ impl Sema {
             let self_slots = self_slots.to_vec();
             self.fninfo[f.0 as usize].lts = Some(alloc::boxed::Box::new(FnLts { names, self_slots }));
         }
-        Some(crate::ty::SigRegions { count, refs, bounds, elided })
+        // param_bounds: sema fills them (E, after statics)
+        Some(crate::ty::SigRegions { count, refs, bounds, elided, param_bounds: Vec::new() })
     }
 
     /// The field types of a struct or enum: E0106 for an elided lifetime,
