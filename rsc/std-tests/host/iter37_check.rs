@@ -249,5 +249,32 @@ fn main() {
             n += 2;
         }
     }
+    // G56: find_map and try_fold against core's: the result, and where the
+    // iterator was left
+    for len in 0..8usize {
+        let v: Vec<u8> = (0..len as u8).map(|i| i * 30).collect();
+        let mut sv = stdlite::vec::Vec::new();
+        for x in &v {
+            sv.push(*x);
+        }
+        for t in [0u8, 100, 200] {
+            let mut a = stdlite::slice::SliceExt::iter(sv.as_slice());
+            let mut b = v.iter();
+            let fa = o(SIter::find_map(&mut a, |x: &u8| if *x > t { SOption::Some(*x as u32 * 2) } else { SOption::None }));
+            let fb = b.find_map(|x| if *x > t { Some(*x as u32 * 2) } else { None });
+            assert_eq!((fa, o(a.next()).copied()), (fb, b.next().copied()));
+            let mut a = stdlite::slice::SliceExt::iter(sv.as_slice());
+            let mut b = v.iter();
+            let ta = o(SIter::try_fold(&mut a, t, |acc: u8, x: &u8| so(acc.checked_add(*x))));
+            let tb = b.try_fold(t, |acc, x| acc.checked_add(*x));
+            assert_eq!((ta, o(a.next()).copied()), (tb, b.next().copied()), "try_fold {} {}", len, t);
+            let mut a = stdlite::slice::SliceExt::iter(sv.as_slice());
+            let mut b = v.iter();
+            let ra = r(SIter::try_fold(&mut a, 0u32, |acc: u32, x: &u8| if *x == 120 { SResult::Err(acc) } else { SResult::Ok(acc + *x as u32) }));
+            let rb = b.try_fold(0u32, |acc, x| if *x == 120 { Err(acc) } else { Ok(acc + *x as u32) });
+            assert_eq!((ra, o(a.next()).copied()), (rb, b.next().copied()));
+            n += 3;
+        }
+    }
     println!("iter37_check: {} cases", n);
 }

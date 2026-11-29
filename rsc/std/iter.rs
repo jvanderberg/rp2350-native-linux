@@ -16,6 +16,7 @@ use super::fmt;
 use super::mem::{drop, size_of};
 use super::ops::{Add, Mul};
 use super::option::Option::{self, None, Some};
+use super::result::Result;
 
 pub trait Iterator {
     type Item;
@@ -312,6 +313,37 @@ pub trait Iterator {
             }
         }
         None
+    }
+
+    /// G56: the first `Some(f(x))`.
+    fn find_map<B, F: FnMut(Self::Item) -> Option<B>>(&mut self, f: F) -> Option<B>
+    where
+        Self: Sized,
+    {
+        let mut f = f;
+        while let Some(x) = self.next() {
+            if let Some(b) = f(x) {
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    /// G56: core's, by `next` (R is an Option or a Result: `RscTry`
+    /// stands in for core's unstable Try).
+    fn try_fold<B, F: FnMut(B, Self::Item) -> R, R: RscTry<B>>(&mut self, init: B, f: F) -> R
+    where
+        Self: Sized,
+    {
+        let mut f = f;
+        let mut acc = init;
+        while let Some(x) = self.next() {
+            match f(acc, x).__rsc_branch() {
+                Result::Ok(b) => acc = b,
+                Result::Err(r) => return r,
+            }
+        }
+        R::__rsc_output(acc)
     }
 
     fn position<P: FnMut(Self::Item) -> bool>(&mut self, predicate: P) -> Option<usize>
@@ -1456,6 +1488,40 @@ fn by_key<T, B: Ord, I: Iterator<Item = T>, F: FnMut(&T) -> B>(iter: I, f: F, ma
     }
     drop(it);
     Some(best)
+}
+
+// ---- try_fold's Try ----
+
+/// What `try_fold`'s closure may return: core's Try, for Option and
+/// Result. `__rsc_branch` is Ok(value) to go on, Err(self) to stop.
+#[doc(hidden)]
+pub trait RscTry<B>: Sized {
+    fn __rsc_branch(self) -> Result<B, Self>;
+    fn __rsc_output(b: B) -> Self;
+}
+
+impl<B> RscTry<B> for Option<B> {
+    fn __rsc_branch(self) -> Result<B, Option<B>> {
+        match self {
+            Some(b) => Result::Ok(b),
+            None => Result::Err(None),
+        }
+    }
+    fn __rsc_output(b: B) -> Option<B> {
+        Some(b)
+    }
+}
+
+impl<B, E> RscTry<B> for Result<B, E> {
+    fn __rsc_branch(self) -> Result<B, Result<B, E>> {
+        match self {
+            Result::Ok(b) => Result::Ok(b),
+            Result::Err(e) => Result::Err(Result::Err(e)),
+        }
+    }
+    fn __rsc_output(b: B) -> Result<B, E> {
+        Result::Ok(b)
+    }
 }
 
 // ---- Sum and Product ----
