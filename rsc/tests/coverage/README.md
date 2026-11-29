@@ -1,0 +1,28 @@
+# rsc/tests/coverage: the coverage audit
+
+Probes of common Rust, one per checklist item in
+[docs/rsc-coverage.md](../../../docs/rsc-coverage.md), which also holds the
+matrix and the ranked gap list. Owner: worker A (M6), branch `rsc6/coverage`.
+
+```sh
+rsc/tests/coverage/run.sh                      # every probe; writes results.tsv and results.md
+rsc/tests/coverage/run.sh --only str iter/zip  # an area or single probes (results not saved)
+python3 rsc/tests/coverage/counts.py docs/rsc-coverage.md   # the checklist's counts table
+```
+
+- `AREA/NAME.rs` is a probe when it has a `//@ rank: N` line; other `.rs`
+  files are helpers (a `mod foo;` file). `//@ item:` and `//@ src:` say
+  what it covers, `//@ by-design: WHY` marks what rsc leaves out on purpose,
+  and `//@ run-args:` and `NAME.stdin` are its inputs, as in run-pass.
+- A probe is valid under rustc 2021 and prints something deterministic. It
+  doesn't print HashMap order or addresses.
+- `run.sh` builds each probe with the harness's oracle
+  (rustc, armv7-unknown-linux-musleabi, under qemu-arm) and with rsc-host
+  (the M6 std via `-Z build-std`), runs both through
+  `rsc/harness/in-container.sh`, and `classify.py` sorts them into
+  `works`, `wrong`, `reject-c`, `reject-l`, `design`, `crash`, plus
+  `probe-error` (fix the probe) and `not-run`.
+- `results.tsv` has one line per probe: probe, rank, class, and the first
+  error or difference.
+- Rebuild `rsc/runtime/librsrt.a` before a run:
+  `ROOT=/work/rsc-spike/root tcc/run-host.sh sh /native/rsc/runtime/build.sh gcc /work/rsc6-coverage-rt`.
