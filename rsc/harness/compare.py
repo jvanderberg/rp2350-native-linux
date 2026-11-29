@@ -17,7 +17,10 @@ corpus directory. What is compared is the operating outcome, not bytes:
 run-pass: each TESTS/NAME.rs has NAME.stdout and NAME.outcome, the oracle's
 results (written by --bless). The oracle's fresh run must still agree with
 them (a toolchain change shows up here), and the candidate's run (rsc-host,
-linked by the cross tcc) is compared with them.
+linked by the cross tcc) is compared with them. A test with `//@ max-text:
+BYTES` fails if the text of rsc's object (its executable sections) is
+larger; `//@ max-text-v0: BYTES` is the bound under -Z regalloc=off (in
+RSC_FLAGS, as run.sh passes it), the default's otherwise.
 
 borrowck: each TESTS/NAME.rs says `//@ expect: accept` or
 `//@ expect: E0502` (codes separated by commas). The oracle (rustc
@@ -44,6 +47,8 @@ EXPECT_RE = re.compile(r"^//@ expect: (.*)$", re.M)
 # `//@ known: OWNER: REASON`: a borrowck test rsc is known to get wrong (a
 # bug with an owner); its difference is reported, not failed.
 KNOWN_RE = re.compile(r"^//@ known: (.*)$", re.M)
+MAX_TEXT_RE = re.compile(r"^//@ max-text: (\d+)", re.M)
+MAX_TEXT_V0_RE = re.compile(r"^//@ max-text-v0: (\d+)", re.M)
 
 
 def read(path, mode="r"):
@@ -142,6 +147,28 @@ def check(want, got):
     return stdout_equal(ws, gs)
 
 
+def text_size(path):
+    """The bytes of an ELF32 object's executable sections, or None."""
+    data = read(path, "rb")
+    if data is None or data[:4] != b"\x7fELF" or data[4] != 1:
+        return None
+    shoff, = struct.unpack_from("<I", data, 0x20)
+    shentsize, shnum = struct.unpack_from("<HH", data, 0x2e)
+    total = 0
+    for i in range(shnum):
+        _, _, flags, _, _, size = struct.unpack_from("<IIIIII", data, shoff + i * shentsize)
+        if flags & 0x4:  # SHF_EXECINSTR
+            total += size
+    return total
+
+
+def max_text(src):
+    """The test's text bound for this run's lowering, or None."""
+    v0 = "regalloc=off" in os.environ.get("RSC_FLAGS", "")
+    m = (MAX_TEXT_V0_RE if v0 else MAX_TEXT_RE).search(src)
+    return int(m.group(1)) if m else None
+
+
 def tests(tdir, only):
     names = sorted(f[:-3] for f in os.listdir(tdir) if f.endswith(".rs"))
     return [n for n in names if not only or n in only]
@@ -202,6 +229,13 @@ def run_pass(out, tdir, bless, milestone, only):
             c["fail"] += 1
             continue
         why = check(want, got)
+        bound = max_text(src)
+        if not why and bound is not None:
+            size = text_size(cand + ".o")
+            if size is None:
+                why = "max-text: no object to measure"
+            elif size > bound:
+                why = "text %d bytes, over the bound of %d" % (size, bound)
         if why:
             print("FAIL %s [%s]: %s" % (n, ms, why))
             fails += 1
