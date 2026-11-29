@@ -29,7 +29,12 @@ another branch's build.
 Known bugs: `KNOWN` in fuzz.py lists reported, unfixed bugs common
 enough to hide others (name, class, signature regex), and gen.py stops
 generating their triggers unless `--known-triggers`. Both are retired
-when the fix is merged.
+when the fix is merged. Now: bug 12 (rsc picks the wrong one of
+`PartialEq`/`PartialOrd` for Self and for an int): no `impl
+PartialEq<T>`/`PartialOrd<T>`, and its signatures are filtered; bug 13
+(`.clone()` of a `&'static str` keeps the borrow's lifetime): the
+hand-written Clone impls copy their Copy fields. Not yet in rsc's std,
+so made only with `--known-triggers`: `f32::max`/`min`.
 
 ## How a batch runs
 
@@ -155,6 +160,16 @@ program's structs, called as methods, `Val::val(&x)` and
 `<T as Val>::twice(&x)`, generic `total`/`both` over `T: Val`, and a
 trait `Make` with an associated fn called as `T::make`, `u8::make` and
 `build::<Pair<u16>>(n)`.
+
+Range-fact hazards (with the hazard rate): raw checks at their edge,
+where a bounds or overflow check rsc may drop must stay: `for i in
+0..=a.len()` and `while i <= a.len()` indexing `a[i]`, an index bumped
+after the loop test (`i += 2`, `bump(&mut i)`), a bound that grows in
+the loop, a slice that shrinks in it (`s = &s[1..]`), another slice's
+length or `&a[..a.len() / 2]` indexed to `a.len()`, `a[x % C]` and
+`a[x & M]` past the length, `j - 1` after `j >= 0`, `j != 1`, `j > 0
+|| flag`, and u8/u16 `x + 1` after `x <= MAX` or `x & MAX`. Each
+prints a checksum (`f rf N`).
 
 Constant divisors (always on): `x / C` and `x % C` with C a power of
 two up to 2^(w-1) (negated for signed types), a small odd constant, -1
