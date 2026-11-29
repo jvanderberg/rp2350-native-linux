@@ -358,7 +358,7 @@ fn window(ls: &[Leaf], lo: u32, hi: u32) -> Lv {
 
 /// A struct, enum, tuple or array: its words may hold padding.
 fn is_agg(cx: &Cx, t: TyId) -> bool {
-    matches!(cx.tcx.kind(t), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..))
+    matches!(cx.tcx.kind(t), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..) | TyKind::Closure(..))
 }
 
 /// Select instructions for one body.
@@ -639,6 +639,8 @@ impl<'a, 't> Sel<'a, 't> {
                 }
                 let n = match self.cx.tcx.kind(t).clone() {
                     TyKind::Tuple(ts) => ts.len(),
+                    // an environment, as the tuple of its upvars
+                    TyKind::Closure(c, _) => self.cx.tcx.closures[c.0 as usize].upvars.len(),
                     TyKind::Adt(a, _) => {
                         let d = self.cx.tcx.adt(a);
                         if d.variants.len() != 1 {

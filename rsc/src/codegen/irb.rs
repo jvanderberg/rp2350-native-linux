@@ -128,6 +128,31 @@ impl Crate {
         self.tcx.intern(TyKind::Adt(a, Vec::new()))
     }
 
+    /// A closure of `parent` with these upvars (types in the parent's
+    /// generics): its id; the body is set later ([`Crate::closure_body`]),
+    /// since the body's `_1` needs the closure's type.
+    pub fn closure(&mut self, parent: FnId, kind: ClosureKind, upvars: &[(TyId, CaptureKind)]) -> ClosureId {
+        let upvars = upvars.iter().map(|&(ty, kind)| Upvar { ty, kind, span: Sp::default() }).collect();
+        self.tcx.closures.push(ClosureDef { parent, body: FnId(u32::MAX), kind, upvars, pending: false });
+        ClosureId(self.tcx.closures.len() as u32 - 1)
+    }
+    /// The body fn of closure `c`, as `TyKind::Closure(c, args)` called
+    /// with its kind's environment (`&Env`, `&mut Env`, `Env`), then
+    /// `params`: (the fn, the environment's type).
+    pub fn closure_body(&mut self, c: ClosureId, args: &[TyId], params: &[TyId], ret: TyId) -> (FnId, TyId) {
+        let env = self.tcx.intern(TyKind::Closure(c, args.to_vec()));
+        let e = match self.tcx.closures[c.0 as usize].kind {
+            ClosureKind::Fn => self.tcx.intern(TyKind::Ref(Mutbl::Not, env)),
+            ClosureKind::FnMut => self.tcx.intern(TyKind::Ref(Mutbl::Mut, env)),
+            ClosureKind::FnOnce => env,
+        };
+        let mut ps = alloc::vec![e];
+        ps.extend_from_slice(params);
+        let f = self.local_fn(&alloc::format!("rs.closure.{}", c.0), &ps, ret);
+        self.tcx.closures[c.0 as usize].body = f;
+        (f, env)
+    }
+
     pub fn str_const(&mut self, s: &str) -> Operand {
         let d = self.tcx.add_data(DataDef::Bytes(s.as_bytes().to_vec()));
         let t = self.str_ref();
