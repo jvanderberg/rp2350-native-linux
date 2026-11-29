@@ -1,0 +1,58 @@
+{"name":"cluster \"east\"","version":4,"ratio":-1.25,"enabled":true,"owner":null,"tags":["a","b\u0009c","?t?"],"servers":[{"host":"alpha","ports":[80,443],"load":0.7500000000000001},{"host":"beta","ports":[8080],"load":0.015},{"host":"gamma","ports":[],"load":0}],"empty":{}}
+{
+  "name": "cluster \"east\"",
+  "version": 4,
+  "ratio": -1.25,
+  "enabled": true,
+  "owner": null,
+  "tags": [
+    "a",
+    "b\u0009c",
+    "?t?"
+  ],
+  "servers": [
+    {
+      "host": "alpha",
+      "ports": [
+        80,
+        443
+      ],
+      "load": 0.7500000000000001
+    },
+    {
+      "host": "beta",
+      "ports": [
+        8080
+      ],
+      "load": 0.015
+    },
+    {
+      "host": "gamma",
+      "ports": [],
+      "load": 0
+    }
+  ],
+  "empty": {}
+}
+name                   => "cluster \"east\""
+version                => 4
+servers[1].ports[0]    => 8080
+servers[0].load        => 0.7500000000000001
+tags[2]                => "?t?"
+servers[2].ports       => []
+nope.deeper[3]         => null
+tags[9]                => null
+hosts ["\"alpha\"", "\"beta\"", "\"gamma\""], total load 0.7650000000000001
+round trip equal: Ok(false)
+"[1, 2" => at byte 5: unexpected end
+"{\"a\" 1}" => at byte 5: expected :
+"[1,]" => at byte 3: unexpected token RBracket
+"\"abc" => at byte 0: unterminated string
+"tru" => at byte 0: unknown word "tru"
+"[\"\\x\"]" => at byte 3: unknown escape \x
+"{} {}" => at byte 3: trailing LBrace
+"-" => at byte 0: bad number "-"
+"[\"\u{1}\"]" => at byte 2: control character in string
+"" => at byte 0: unexpected end
+"{\"k\": [1, {\"z\": nul}]}" => at byte 16: unknown word "nul"
+deep: Some("too deep")
