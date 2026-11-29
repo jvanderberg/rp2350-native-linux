@@ -146,3 +146,28 @@ The M1 demo is `rsc hello.rs -o hello` running on the board.
   `mcp:6000273a-405e-45b1-9ba0-f950ae26f7c5`, mode `queue`) with: branch,
   head SHA, what works, the tests you ran with their results, any change
   you need in a shared file, and open questions.
+
+## Known differences from rustc (accepted)
+
+Places where rsc's observable behaviour differs from rustc's on purpose,
+because matching it would cost more board text than it's worth. Each has a
+fuzz gate or a test note pointing here.
+- **Panic location column with wide characters.** rsc counts a
+  location's column in chars; rustc counts display width, so an East Asian
+  Wide character earlier on the same line moves rustc's column by 2 and
+  rsc's by 1. Matching it needs a Unicode width table (1 KB or more of
+  text). Fuzz: found/rsc-wrong-outcome-wide-char-column (M6).
+- **Range<u64>/Range<i64> `.len()` is accepted** (std-lite, G30's
+  workaround, until sema's integer fallback lands). rustc rejects it on
+  32-bit targets.
+- **`array.into_iter()` and `for x in array` (once G3a lands) go through a
+  `vec::IntoIter`**, one heap allocation. The output and drop order are
+  rustc's; only the type's name and the allocation differ.
+- **HashMap and HashSet iterate in a different order** (FNV-1a and open
+  addressing, not SipHash). rustc's order is randomized anyway.
+- **No niche layout for Option yet** (G57, until it lands). `Option<Box<T>>`,
+  `Option<&T>`, `Option<Vec<T>>`, `Option<String>`, `Option<bool>` and
+  `Option<char>` carry a separate tag, so `size_of` reports 8/8/16/16/2/8 on
+  the board where rustc reports 4/4/12/12/1/4. Only `size_of` shows it in
+  output; it also costs heap per link in Box-linked lists and trees.
+  Coverage: tests/coverage (size_of probe).

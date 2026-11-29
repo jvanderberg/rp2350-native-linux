@@ -307,6 +307,9 @@ pub enum FnSrc {
     FnCall(u8, u8),
     /// `rs.closure_once.N`, the FnOnce shim of an Fn or FnMut closure type.
     ClosureOnce(TyId),
+    /// `rs.arr_iter.N`, the compiler-known `IntoIterator::into_iter` of an
+    /// array type, or a reference to one (G3a: Sema::array_iter).
+    ArrayIter(TyId),
 }
 
 /// The std::ops trait (Sema::op_trait's `which`) of binary operator `op`
@@ -644,6 +647,10 @@ pub struct Sema {
     /// The `#[track_caller]` fns (free fns and inherent methods): their
     /// last parameter, hidden from the source, is the caller's location.
     pub track_caller: FnSet,
+    /// std's HashSet and HashMap (from_array_elem's), once looked up.
+    pub coll_adts: Option<(u32, u32)>,
+    /// `unsafe fn`s: their bodies are unsafe contexts (E0133).
+    pub unsafe_fns: FnSet,
     pub mod_files: Vec<(crate::syntax::ast::ItemId, crate::syntax::ast::List<crate::syntax::ast::ItemId>, FileId)>,
     pub fmt_error: Option<AdtId>,
     pub fmt_result: TyId,
@@ -788,6 +795,8 @@ impl Sema {
             std_mods: Vec::new(),
             mod_files: Vec::new(),
             track_caller: FnSet::default(),
+            unsafe_fns: FnSet::default(),
+            coll_adts: None,
             fmt_error: None,
             fmt_result: TyId(0),
             spec_adt: None,
@@ -1238,6 +1247,8 @@ impl Sema {
             }
             TyKind::Adt(a, args) => {
                 out.push_str(self.sy.str(self.tcx.adt(*a).name));
+                // (as written: not the hidden parameters, G6)
+                let args = &args[..args.len().min(self.adtinfo.get(a.0 as usize).map_or(args.len(), |i| i.params as usize))];
                 if !args.is_empty() {
                     out.push('<');
                     for (i, &x) in args.iter().enumerate() {
@@ -1367,6 +1378,53 @@ impl Sema {
     }
 
     /// io::FmtAdapter's inherent fn `name` (`new`, `finish`), contract 3.5.3.
+    /// G3a: the type whose IntoIterator a `[T; N]`, `&[T; N]` or `&mut [T;
+    /// N]` has, at any N (compiler-known): `Vec<T>`'s (through
+    /// `vec::__from_array`), `&[T]`'s, `&mut [T]`'s.
+    pub fn array_iter(&mut self, ty: TyId) -> Option<TyId> {
+        let (m, a) = match *self.tcx.kind(ty) {
+            TyKind::Ref(m, a) => (Some(m), a),
+            _ => (None, ty),
+        };
+        let TyKind::Array(t, _) = *self.tcx.kind(a) else { return None };
+        let k = match m {
+            Some(m) => TyKind::Ref(m, self.tcx.intern(TyKind::Slice(t))),
+            None => TyKind::Adt(self.lang_vec?, alloc::vec![t]),
+        };
+        Some(self.tcx.intern(k))
+    }
+
+    /// The element type of a compiler-known `From<[T; N]>` for `ty`:
+    /// Vec<T>'s and HashSet<T>'s T, HashMap<K, V>'s `(K, V)`.
+    pub fn from_array_elem(&mut self, ty: TyId) -> Option<TyId> {
+        let TyKind::Adt(a, xs) = self.tcx.kind(ty) else { return None };
+        let (a, xs) = (*a, xs.clone());
+        // std's HashSet and HashMap, looked up once
+        if self.coll_adts.is_none() {
+            let mut f = |n: &[u8]| match self.std_item(b"collections", n, Ns::Type) {
+                Some(Def::Adt(x)) => x.0,
+                _ => u32::MAX,
+            };
+            self.coll_adts = Some((f(b"HashSet"), f(b"HashMap")));
+        }
+        let (set, map) = self.coll_adts.unwrap_or_default();
+        match xs[..] {
+            [t] if Some(a) == self.lang_vec || a.0 == set => Some(t),
+            [_, _] if a.0 == map => Some(self.tcx.intern(TyKind::Tuple(xs))),
+            _ => None,
+        }
+    }
+
+    /// std's item `m::n`, looked up when it is needed.
+    pub fn std_item(&mut self, m: &[u8], n: &[u8], ns: Ns) -> Option<Def> {
+        let root = self.mods[self.std_mods.first()?.0 as usize].scope;
+        let (m, n) = (self.sy.intern(m), self.sy.intern(n));
+        match self.lookup_in(root, m, Ns::Type)? {
+            Def::Mod(x) => self.lookup_in(self.mods[x.0 as usize].scope, n, ns),
+            _ => None,
+        }
+    }
+
     pub fn adapter_fn(&self, name: &[u8]) -> Option<FnId> {
         let a = AdtId(self.io_lang[1]?);
         self.methods.iter().find(|m| m.adt == a && self.sy.get(m.name) == name).and_then(|m| match m.def {

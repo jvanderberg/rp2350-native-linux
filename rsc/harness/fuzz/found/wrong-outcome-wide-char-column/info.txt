@@ -1,0 +1,11 @@
+class: wrong-outcome
+signature: class=101 vs class=101 same-line
+seed: 8200768 --size 1.0 --drop 1 --clone --eq --ord --heap --conv --m7 --num --enums (gen.py of 9fe2e70)
+detail: want class=101 panic=22:139, got class=101 panic=22:138
+Hand-written repro.rs (min.rs: the reducer's, seed 8200768). gen.py writes '中' as '\u{4e2d}'
+unless --known-triggers. Known bug wide-char-column (no KNOWN: its signature is generic).
+won't fix (M6): rsc counts columns in chars, rustc in display width.
+--- oracle (class=101 panic=22:139)
+
+--- rsc (class=101 panic=22:138)
+

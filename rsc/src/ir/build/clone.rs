@@ -158,6 +158,11 @@ pub fn op_fn(s: &mut Sema, ty: TyId, rhs: TyId, k: u32) -> FnId {
 /// operands).
 pub fn build_prim(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, src: FnSrc) -> Body {
     let sp = Sp::default();
+    if let FnSrc::From(a, ty) = src {
+        if let TyKind::Array(el, _) = *s.tcx.kind(a) {
+            return build_array_from(s, ast, t, f, a, el, ty);
+        }
+    }
     let ps = s.tcx.func(f).params.clone();
     let ret = s.tcx.func(f).ret;
     let mut b = B::new(s, ast, t, f, FileId(0), sp, ret);
@@ -379,4 +384,27 @@ impl<'a> B<'a> {
         self.default_into(Place::local(l), ty, false, span);
         Operand::Move(Place::local(l))
     }
+}
+
+/// The compiler-known `From<[T; N]>` of a Vec, HashMap or HashSet
+/// (Sema::from_array_elem): `FromIterator::from_iter(a)`, over the
+/// array's IntoIterator (G3a).
+fn build_array_from(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, arr: TyId, el: TyId, ty: TyId) -> Body {
+    let sp = Sp::default();
+    let mut b = B::new(s, ast, t, f, FileId(0), sp, ty);
+    let a = b.new_local(arr, LocalKind::Arg, false, None, sp);
+    b.body.arg_count = 1;
+    if let Some(crate::sema::Def::Trait(fi)) = b.s.std_item(b"iter", b"FromIterator", crate::sema::Ns::Type) {
+        let decl = b.s.traits[fi as usize].items[0].decl;
+        // `[Self, A, T]`, then T's bound's hidden IntoIter
+        let mut args = alloc::vec![ty, el, arr];
+        if let (Some(ii), true) = (b.s.iter_lang[2], b.s.tcx.func(decl).generics > 3) {
+            let it = b.s.project(arr, ii, &[], 1, &[]).unwrap_or(arr);
+            args.push(it);
+        }
+        let callee = b.s.callee(decl, args);
+        b.call_into(callee, alloc::vec![Operand::Move(Place::local(a))], Place::local(RETURN_PLACE), false, sp);
+    }
+    b.term(TermKind::Return, sp);
+    b.finish()
 }

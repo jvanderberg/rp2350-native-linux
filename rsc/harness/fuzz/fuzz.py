@@ -42,6 +42,7 @@ import argparse
 import concurrent.futures as cf
 import hashlib
 import importlib.util
+import json
 import os
 import re
 import struct
@@ -215,6 +216,7 @@ class Runner:
         p = os.path.join(d, "src", name + ".rs")
         with open(p, "w") as f:
             f.write(src)
+        write_inputs(d, name, src)
         res = {"name": name, "src": src}
         if link_oracle:
             cmd = ["rustc", "+" + self.tc] + ORACLE_FLAGS + LINK_FLAGS + ["-o", os.path.join(d, "oracle", name), p]
@@ -258,7 +260,7 @@ class Runner:
         """sources: [(name, text)] -> {name: result}. run=False: compile only (no container)."""
         self.n += 1
         d = os.path.join(WORK, "fuzz-%d-%d-%d" % (os.getpid(), int(time.time() * 1000) % 10 ** 9, self.n))
-        for s in ("src", "oracle", "cand", "meta", "std"):
+        for s in ("src", "oracle", "cand", "meta", "std", "in"):
             os.makedirs(os.path.join(d, s))
         shutil.copy(os.path.join(self.std, "libstd.a"), os.path.join(d, "std"))
         try:
@@ -496,6 +498,9 @@ def classify_outcome(r):
         m1, m2 = re.search(r"panic=(\d+):", ok), re.search(r"panic=(\d+):", oc)
         where = " same-line" if m1 and m2 and m1.group(1) == m2.group(1) else ""
         return "wrong-outcome", "%s vs %s%s" % (ok.split()[0], oc.split()[0], where), "want %s, got %s" % (o[1], c[1])
+    if ok.startswith("class=other") and o[1] != c[1]:
+        # both exited non-zero, not by a panic: process::exit(n) or main's Err (--io); the code matters
+        return "wrong-outcome", "exit status", "want %s, got %s" % (o[1], c[1])
     why = compare.stdout_equal(o[0], c[0])
     if why:
         m = re.match(r"line \d+: (?:want )?(.*?),? (?:vs|got) (.*)$", why)
@@ -533,6 +538,20 @@ SKIP_KNOWN = True
 # rsc's documented limits, not bugs: counted, never reported
 LIMITS = [r"nesting too deep: rsc allows N levels"]
 SEEDS_KEPT = 20
+
+
+def write_inputs(d, name, src):
+    """--io: the program's input as in-container.sh's run() takes it (run.sh's way):
+    in/NAME.args from `//@ run-args:` and in/NAME.stdin from `//@ stdin: <JSON string>`."""
+    for line in src.split("\n", 8)[:8]:
+        if line.startswith("//@ run-args:"):
+            a = line[len("//@ run-args:"):].strip()
+            if a:
+                with open(os.path.join(d, "in", name + ".args"), "w") as f:
+                    f.write(a + "\n")
+        elif line.startswith("//@ stdin:"):
+            with open(os.path.join(d, "in", name + ".stdin"), "w", encoding="utf-8", newline="") as f:
+                f.write(json.loads(line[len("//@ stdin:"):]))
 
 
 NEEDS_RUN = ("link-fail", "cand-crash", "wrong-outcome", "wrong-output")
@@ -645,6 +664,7 @@ def main(argv):
     ap.add_argument("--m7", action="store_true", help="iterators, sorts, HashMap (implies --m6)")
     ap.add_argument("--num", action="store_true", help="the primitive types' methods: wrapping, checked, pow, euclid, floats, chars")
     ap.add_argument("--enums", action="store_true", help="more enums, Options and Results (values and returns); enums of up to two words")
+    ap.add_argument("--io", action="store_true", help="stdin (in/NAME.stdin), env::args (in/NAME.args), fs in the fresh cwd, io::Error, process::exit")
     ap.add_argument("--node-max", type=int, default=None,
                     help="nodes in one expression (gen.py NODE_MAX, 400); 0: no bound, huge functions")
     ap.add_argument("--compile-only", action="store_true",
@@ -716,17 +736,17 @@ def fuzz(a, runner):
         b = a.batch if a.n is None else min(a.batch, a.n - done)
         seeds = list(range(seed, seed + b))
         seed += b
-        opts = "--size %s%s%s%s%s%s%s%s%s%s%s%s%s%s%s (gen.py of %s)" % (
+        opts = "--size %s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s (gen.py of %s)" % (
             a.size, "" if a.hazard is None else " --hazard %s" % a.hazard, " --m5" if a.m5 else "",
             "" if a.drop is None else " --drop %d" % a.drop, " --qpath" if a.qpath else "",
             " --clone" if a.clone else "", " --eq" if a.eq else "", " --ord" if a.ord else "", " --heap" if a.heap else "", " --conv" if a.conv else "",
-            " --m6" if a.m6 else "", " --m7" if a.m7 else "", " --num" if a.num else "", " --enums" if a.enums else "",
+            " --m6" if a.m6 else "", " --m7" if a.m7 else "", " --num" if a.num else "", " --enums" if a.enums else "", " --io" if a.io else "",
             " --known-triggers" if a.known_triggers else "", rev)
         if a.node_max is not None:
             opts = opts.replace(" (gen.py", " --node-max %d (gen.py" % a.node_max)
         srcs = {s: gen.Gen(s, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
                            a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv,
-                           node_max=a.node_max, m6=a.m6, m7=a.m7, num=a.num, enums=a.enums).generate() for s in seeds}
+                           node_max=a.node_max, m6=a.m6, m7=a.m7, num=a.num, enums=a.enums, io=a.io).generate() for s in seeds}
         tb = time.time()
         for attempt in range(4):
             try:

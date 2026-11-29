@@ -158,6 +158,7 @@ impl Sema {
                 FnSrc::Op(t, k) => (15, t.0, k),
                 FnSrc::FnCall(k, n) => (16, 0, (k as u32) << 8 | n as u32),
                 FnSrc::ClosureOnce(t) => (17, t.0, 0),
+                FnSrc::ArrayIter(t) => (19, t.0, 0),
             };
             r.u(k);
             r.u(a as u64);
@@ -266,6 +267,12 @@ impl Sema {
         for &(f, n) in &self.hidden {
             e.u(f.0 as u64);
             e.u(n as u64);
+        }
+        // the ADTs' bounds (G22), their hidden parameters' (G6)
+        e.n(self.adt_bounds.len());
+        for (a, bs) in &self.adt_bounds {
+            e.u(a.0 as u64);
+            e.bounds(bs);
         }
         e.n(self.std_mods.len());
         for m in &self.std_mods {
@@ -492,6 +499,7 @@ impl De<'_, '_> {
             15 => FnSrc::Op(ta, b),
             16 => FnSrc::FnCall((b >> 8) as u8, b as u8),
             17 => FnSrc::ClosureOnce(ta),
+            19 => FnSrc::ArrayIter(ta),
             _ => {
                 self.fail();
                 FnSrc::User
@@ -622,6 +630,12 @@ impl Sema {
         for _ in 0..n {
             let x = (FnId(d.u()), d.u());
             self.hidden.push(x);
+        }
+        let n = d.n();
+        for _ in 0..n {
+            let a = AdtId(d.u());
+            let bs = d.bounds();
+            self.adt_bounds.push((a, bs));
         }
         self.std_mods = d.us().into_iter().map(ModId).collect();
         for f in d.us() {

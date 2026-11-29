@@ -11,7 +11,7 @@ struct Fails;
 
 impl Write for Fails {
     fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-        // (imported: `io::Error::from` by path is a gap sent to the coordinator)
+        // (imported: `io::Error::from` by path is G31)
         Err(Error::from(ErrorKind::BrokenPipe))
     }
     fn flush(&mut self) -> io::Result<()> {
