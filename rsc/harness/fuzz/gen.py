@@ -1374,6 +1374,12 @@ fn build<T: Make + Val>(n: u32) -> i64 {
                 return "(%s %s ((%s & %s) + 1))" % (a, op, b, self.mask(t, m)), ao or bo
             return "(%s %s (%s | 1))" % (a, op, b), ao or bo
         if c == "constdiv":
+            if self.chance(0.2):
+                # a remainder only matched against 0 (a mask in rsc)
+                e, eo = self.constdiv_expr(self.pick(list(INTS)), env, ctx, d, "%")
+                a, ao = self.expr(t, env, ctx, d + 1, True)
+                b, bo = self.expr(t, env, ctx, d + 1, True)
+                return "(match %s { 0 => %s, _ => %s })" % (e, a, b), eo or ao or bo
             return self.constdiv_expr(t, env, ctx, d, self.pick(["/", "%"]))
         if c == "neg" and sg:
             a, ao = self.expr(t, env, ctx, d + 1, suffix)
@@ -1463,7 +1469,10 @@ fn build<T: Make + Val>(n: u32) -> i64 {
                 return "%s[%s]" % (a, ix)
             c = "+"
         if c in ("/", "%"):
-            # a constant divisor (zero, or -1 under MIN) is a const-lint error
+            # a constant divisor (zero, or -1 under MIN) is a const-lint error; MIN over a
+            # parameter: the zero and MIN / -1 checks rsc keeps for a variable divisor
+            if signed(t) and self.chance(0.3):
+                y = "%s::MIN" % t
             return "(%s %s %s)" % (y, c, x)
         if self.chance(0.5):
             return "(%s %s %s)" % (x, c, y)
@@ -2008,7 +2017,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         c = self.wpick([(6, "let"), (4, "assign"), (3, "print"), (2, "if"), (0 if deep else 2, "for"),
                         (0 if deep else 1, "while"), (0 if deep else 1, "loop"), (2, "match"),
                         (1, "iflet"), (1, "letelse"), (2, "callstmt"), (1, "brk"), (1, "ret"), (1, "q"),
-                        (1, "assert"), (1, "slice_match"), (0 if deep else 1, "whilelet"), (1 if ctx.depth == 0 else 0, "nested_fn")] +
+                        (1, "assert"), (1, "slice_match"), (0 if deep else 1, "whilelet"), (1 if ctx.depth == 0 else 0, "nested_fn"),
+                        (1, "rem")] +
                        ([(4, "nc_let"), (4, "nc_use")] if self.drop else []))
         try:
             m = getattr(self, "s_" + c)
@@ -2018,6 +2028,20 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         if out is None:
             out = self.s_let(env, ctx, ind)
         return out
+
+    def s_rem(self, env, ctx, ind):
+        """let r = x % C; r for its value and r == 0 (rsc mustn't make it a mask)."""
+        if ctx.budget[1] + 2 * ctx.mult > self.line_cap:
+            return None
+        ctx.budget[1] += 2 * ctx.mult
+        ctx.fn.lines += 2 * ctx.mult
+        pad = "    " * ind
+        t = self.pick(list(INTS))
+        e, eo = self.constdiv_expr(t, env, ctx, 1, "%")
+        name = ctx.fresh("r")
+        env.add(Var(name, t, False, eo))
+        return ["%slet %s: %s = %s;" % (pad, name, t, e),
+                '%sprintln!("%s rem {} {}", %s, %s %s 0);' % (pad, ctx.fn.name, name, name, self.pick(["==", "!="]))]
 
     def s_let(self, env, ctx, ind):
         pad = "    " * ind
