@@ -64,8 +64,8 @@ pub struct Options<'a> {
     /// the LIR (the default); `-Z regalloc=off`: every local in a frame
     /// slot (lowering v0)
     pub regalloc: bool,
-    /// `-Z build-std -o BASE`: std-lite as a library, BASE.o and
-    /// BASE.rmeta, with no input (host only)
+    /// `-Z build-std -o DIR`: std-lite as a library, DIR/libstd.a and
+    /// DIR/std.rmeta, with no input (host only)
     pub build_std: bool,
     pub help: bool,
     pub version: bool,
@@ -911,13 +911,13 @@ fn lib_finish(_: Option<LibMeta>, _: &crate::sema::Crate) -> Option<Vec<u8>> {
     None
 }
 
-/// `-Z build-std -o BASE`: std-lite as a library (docs/rsc-m5-rmeta.md
-/// section 6): an empty root crate and every std fn checked, BASE.o with
-/// each fn a global (for libstd.a) and BASE.rmeta with the tables and the
-/// generic bodies.
+/// `-Z build-std -o DIR`: std-lite as a library (docs/rsc-m5-rmeta.md
+/// section 6): an empty root crate and every std fn checked; DIR/libstd.a,
+/// std.o with each fn a global, and DIR/std.rmeta, the tables and the
+/// generic bodies. Where `runtime_dir` looks: next to librsrt.a.
 fn build_std(sys: &mut dyn Sys, opts: &Options) -> i32 {
-    let Some(base) = opts.output else {
-        err(sys, "-Z build-std needs -o BASE");
+    let Some(dir) = opts.output else {
+        err(sys, "-Z build-std needs -o DIR");
         return EXIT_USAGE;
     };
     let Some(fe) = front_end(sys, opts, "std.rs", Vec::new(), true) else {
@@ -936,16 +936,11 @@ fn build_std(sys: &mut dyn Sys, opts: &Options) -> i32 {
             return EXIT_ERROR;
         }
     };
-    let path = |ext: &str| {
-        let mut p = String::from(base);
-        p.push_str(ext);
-        p
-    };
-    let st = write_out(sys, &path(".o"), &obj);
+    let st = write_out(sys, &join(dir, "libstd.a"), &crate::codegen::elf::archive("std.o", &obj));
     if st != EXIT_OK {
         return st;
     }
-    write_out(sys, &path(".rmeta"), &rmeta)
+    write_out(sys, &join(dir, "std.rmeta"), &rmeta)
 }
 
 fn write_out(sys: &mut dyn Sys, path: &str, data: &[u8]) -> i32 {
@@ -1230,18 +1225,25 @@ mod tests {
         assert_eq!(o.as_str(), "0 18446744073709551615 -9223372036854775808 -5");
     }
 
-    /// `-Z build-std -o BASE`: BASE.o, which defines the build id symbol,
-    /// and BASE.rmeta, std's, of this build, with the generic fns' bodies;
-    /// without -o, a usage error.
+    /// `-Z build-std -o DIR`: DIR/libstd.a, whose std.o defines the build
+    /// id symbol (in the archive's index), and DIR/std.rmeta, std's, of
+    /// this build, with the generic fns' bodies; without -o, a usage error.
     #[test]
     fn build_std_writes_the_library() {
         use crate::meta::{rmeta, Bytes, Rmeta};
         let mut f = Fake::default();
-        assert_eq!(run(&mut f, &["-Z", "build-std", "-o", "out/std"]), EXIT_OK, "{}", f.err);
+        assert_eq!(run(&mut f, &["-Z", "build-std", "-o", "out"]), EXIT_OK, "{}", f.err);
         let names: Vec<&str> = f.written.iter().map(|w| w.0.as_str()).collect();
-        assert_eq!(names, ["out/std.o", "out/std.rmeta"]);
-        let id = crate::meta::STD_ID_SYMBOL.as_bytes();
-        assert!(f.data[0].windows(id.len()).any(|w| w == id), "std.o has no build id symbol");
+        assert_eq!(names, ["out/libstd.a", "out/std.rmeta"]);
+        // the index (the archive's first member) names the id and String::push
+        let a = &f.data[0];
+        assert!(a.starts_with(b"!<arch>\n/ "), "not an archive with an index");
+        let n = u32::from_be_bytes([a[68], a[69], a[70], a[71]]) as usize;
+        let names = &a[72 + 4 * n..];
+        for want in [crate::meta::STD_ID_SYMBOL, "rs.std.string.String.push"] {
+            let w = want.as_bytes();
+            assert!(names.windows(w.len() + 1).any(|x| &x[..w.len()] == w && x[w.len()] == 0), "{want} not in the index");
+        }
         let mut r = Rmeta::open(Bytes(&f.data[1])).unwrap();
         assert_eq!((r.flags(), r.build()), (rmeta::STD, crate::meta::BUILD_ID));
         let (mut tcx, mut sy) = (crate::ty::Tcx::new(), crate::syntax::intern::Interner::new());
