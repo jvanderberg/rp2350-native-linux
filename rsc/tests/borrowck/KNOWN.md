@@ -118,7 +118,7 @@ false reject, G17: reverted.)
 
 ### Annotations on paths (S)
 
-`rustc_nll_user_annotations_adt_brace_enums`, `_adt_brace_structs`,
+`rustc_nll_user_annotations_adt_brace_enums`, `_adt_brace_structs`, `_adt_nullary_enums`,
 `_adt_tuple_enums`, `_adt_tuple_struct` (`SomeStruct::<&'static u32> {
 t: &c }`) and `_method_ufcs_1`, `_2` (`<&'static u32 as
 Bazoom<_>>::method`): E0597, the lifetimes written in a struct
@@ -182,3 +182,10 @@ expression's or a UFCS path's type arguments aren't ascribed.
     from a block whose value is the closure (E0373 there).
 - `rustc_borrowck_fn_ptr_lifetime_mismatch_with_impl_trait_arg`: a fn
   pointer's lifetimes (no slots), as the casts above.
+- `rustc_nll_where_clauses_in_structs` (rustc rejects): `Foo { x, y }`
+  with `struct Foo<'a: 'b, 'b>`: an aggregate's type isn't checked
+  against its ADT's declared bounds (well-formedness at construction; a
+  call's self type is). About 60 B; a miss, left for board text.
+- `rustc_nll_issue_95272` (rustc rejects): `let f = check; f(x, y)` with
+  `fn check<'a, 'b>(..) where 'a: 'b`: the bound isn't proven when a fn
+  item is called through a variable.
