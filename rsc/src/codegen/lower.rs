@@ -2740,7 +2740,8 @@ impl Session {
             let i = cx.fns.len();
             let f = &cx.tcx.fns[i];
             let s = match f.kind {
-                FnKind::Extern => {
+                // defined in another object: an undefined global
+                FnKind::Extern | FnKind::Foreign => {
                     let name = f.symbol.clone();
                     cx.ext(&name)
                 }
