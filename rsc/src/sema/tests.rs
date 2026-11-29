@@ -1917,3 +1917,12 @@ fn std_import_box_move_and_clone() {
         assert!(fs.iter().all(|g| g.kind == crate::ty::FnKind::Foreign || g.generics > 0 || g.instance_of.is_some()), "{s}: built again");
     }
 }
+
+/// `let _: fn(..) = f;` of a generic fn (or a trait's method): the
+/// statement's temporary is the fn pointer at the item's arguments, not
+/// its generic signature (an invalid-IR panic before).
+#[test]
+fn wild_let_fn_ptr() {
+    let t = ir("fn id<T>(x: T) -> T { x }\nfn main() { let _: fn(u8) -> u8 = id; let _: fn(i8) -> i8 = id::<i8>; }");
+    assert!(t.contains("let _1: fn(u8) -> u8;") && t.contains("let _2: fn(i8) -> i8;"), "{t}");
+}

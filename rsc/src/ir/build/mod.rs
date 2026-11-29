@@ -852,6 +852,15 @@ impl<'a> B<'a> {
         self.adjusted(e, adj)
     }
 
+    /// The fn pointer type of `f` at `targs`: its signature at them.
+    fn fn_ptr_ty(&mut self, f: FnId, targs: &[TyId]) -> TyId {
+        let fd = self.s.tcx.func(f);
+        let (ps, r) = (fd.params.clone(), fd.ret);
+        let ps = ps.iter().map(|&t| self.s.tcx.subst(t, targs)).collect();
+        let r = self.s.tcx.subst(r, targs);
+        self.ty(TyKind::FnPtr(ps, r))
+    }
+
     fn adjusted(&mut self, e: ExprId, adj: Adjust) -> Operand {
         let span = self.sp(e);
         let mut ty = self.ety(e);
@@ -859,16 +868,11 @@ impl<'a> B<'a> {
             let op = self.operand_raw(e);
             let TyKind::FnDef(f, targs) = self.s.tcx.kind(ty).clone() else { return op };
             let _ = op;
-            // the fn pointer type: the signature at these arguments
             if self.s.is_track_caller(f) {
                 let sp = self.sp(e);
                 self.s.unsupported(self.file, sp, "the address of a `#[track_caller]` fn");
             }
-            let fd = self.s.tcx.func(f);
-            let (ps, r) = (fd.params.clone(), fd.ret);
-            let ps = ps.iter().map(|&t| self.s.tcx.subst(t, &targs)).collect();
-            let r = self.s.tcx.subst(r, &targs);
-            let fp = self.ty(TyKind::FnPtr(ps, r));
+            let fp = self.fn_ptr_ty(f, &targs);
             let kind = match self.s.callee(f, targs) {
                 Callee::Fn(f) => ConstKind::FnAddr(f),
                 Callee::Generic(f, a) | Callee::Trait(f, a) => ConstKind::GenericFnAddr(f, a),
@@ -1220,10 +1224,8 @@ impl<'a> B<'a> {
             }
         }
         if adj.reify {
-            if let TyKind::FnDef(f, _) = *self.s.tcx.kind(ty) {
-                let fd = self.s.tcx.func(f);
-                let fp = TyKind::FnPtr(fd.params.clone(), fd.ret);
-                ty = self.ty(fp);
+            if let TyKind::FnDef(f, targs) = self.s.tcx.kind(ty).clone() {
+                ty = self.fn_ptr_ty(f, &targs);
             }
         }
         ty
