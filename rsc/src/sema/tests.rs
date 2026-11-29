@@ -572,6 +572,11 @@ fn generic_instances() {
 fn generic_errors() {
     assert_eq!(codes("fn main<T>() {}"), ["E0131"]);
     assert_eq!(codes("fn id<T>(x: T) -> T { x }\nfn main() { id::<i32, u8>(1); }"), ["E0107"]);
+    // a method turbofish counts the method's own parameters, not those
+    // `F::E` in its signature adds (inherent and trait methods)
+    let proj = "trait T { type E; }\nimpl T for i32 { type E = u8; }\nstruct W;\nimpl W { fn g<F: T>(&self) -> Option<F::E> { None } }\ntrait G { fn k<F: T>(&self) -> Option<F::E> { None } }\nimpl G for W {}\n";
+    assert_eq!(codes(&std::format!("{proj}fn main() {{ let _ = W.g::<i32>(); let _ = W.k::<i32>(); }}")), [] as [&str; 0]);
+    assert_eq!(codes(&std::format!("{proj}fn main() {{ let _ = W.g::<i32, u8>(); }}")), ["E0107"]);
     assert_eq!(codes("fn n<T>() -> Option<T> { None }\nfn main() { let _x = n(); }"), ["E0282"]);
     assert_eq!(codes("fn f<T>(x: T, y: T) -> bool { x == y }\nfn main() {}"), ["E0369"]);
     assert_eq!(codes("fn f<T>(x: T) { println!(\"{}\", x); }\nfn main() {}"), ["E0277"]);
