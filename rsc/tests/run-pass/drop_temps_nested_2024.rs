@@ -128,6 +128,61 @@ fn formats() {
     println!("formats {} {}", f(&H(f(&H(1)) + 1)), H(f(&H(3)) + 1).0);
 }
 
+// a call's result is a temporary made after its arguments' temporaries, so
+// it drops first (fuzz: bug 10's repro_call and its variants)
+struct D(u32);
+
+impl Drop for D {
+    fn drop(&mut self) {
+        println!("drop D {}", self.0);
+    }
+}
+
+fn gd(a: &H) -> D {
+    D(a.0 + 1)
+}
+
+fn od(a: &H) -> Option<D> {
+    Some(D(a.0 + 10))
+}
+
+fn kd(d: &D) -> u32 {
+    d.0
+}
+
+fn pd(a: &H) -> (D, u32) {
+    (D(a.0 + 20), a.0)
+}
+
+fn results() {
+    gd(&H(1));
+    println!("results a");
+    od(&H(2));
+    println!("results b");
+    let x = pd(&H(3)).1;
+    println!("results c {}", x);
+    let y = kd(&gd(&H(4)));
+    println!("results d {}", y);
+    let mut i = 0;
+    while i < 2 {
+        gd(&H(5 + i));
+        i += 1;
+    }
+    println!("results e");
+    let z = f(&H(f(&H(1)) + 1)) + f(&H(5));
+    println!("results f {}", z);
+    let w = kd(&gd(&H(f(&H(7)) + 1))) + kd(&gd(&H(9)));
+    println!("results g {}", w);
+    let _ = gd(&H(11));
+    println!("results h");
+    let v = gd(&H(12)).0
+        + match od(&H(13)) {
+            Some(d) => d.0,
+            None => 0,
+        };
+    println!("results i {}", v);
+}
+
 fn main() {
     calls();
     structs();
@@ -139,4 +194,5 @@ fn main() {
     blocks();
     lets();
     formats();
+    results();
 }
