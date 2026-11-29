@@ -29,9 +29,7 @@ another branch's build.
 Known bugs: `KNOWN` in fuzz.py lists reported, unfixed bugs common
 enough to hide others (name, class, signature regex), and gen.py stops
 generating their triggers unless `--known-triggers`. Both are retired
-when the fix is merged. Now: bug 14 (rsc can't infer `None`/`Ok(x)` through a
-From impl): no `impl From<T>` with T an Option or Result (or holding
-one). Bug 18 (rustc 1.97's `[T; N]` `==`/`!=` and tuple `!=` call each
+when the fix is merged. Now: bug 18 (rustc 1.97's `[T; N]` `==`/`!=` and tuple `!=` call each
 element's `ne`, rsc's call `eq`): no `==`/`!=` (or `same`/`differ`,
 `PartialEq::eq`/`ne`) on a type that reaches a hand PartialEq with its
 own `ne` through an array, tuple or Vec (`ne_split`). Not yet in rsc's std,

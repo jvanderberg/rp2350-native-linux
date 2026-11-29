@@ -493,22 +493,9 @@ class Gen:
                     changed = True
         for name in sorted(self.p.structs):
             ft = self.p.structs[name][1][0][1]
-            # bug 14: rsc can't infer `None`/`Ok(x)` through a From impl (`let s: S = None.into();`)
-            if cr.random() < 0.5 and (self.known_triggers or not self.needs_infer(ft)):
+            # (`let s: S = None.into();` too: bug 14, fixed by 7674aa2)
+            if cr.random() < 0.5:
                 self.from_impls[name] = ft
-
-    def needs_infer(self, t):
-        """t's literals can leave a type to infer (None, Ok(x), Err(e))."""
-        if isinstance(t, str):
-            return False
-        k = kind(t)
-        if k in ("opt", "res"):
-            return True
-        if k == "tup":
-            return any(self.needs_infer(x) for x in t[1:])
-        if k in ("arr", "pair"):
-            return self.needs_infer(t[1])
-        return False
 
     def is_default(self, t):
         if isinstance(t, str):
