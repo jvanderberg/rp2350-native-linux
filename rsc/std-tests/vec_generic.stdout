@@ -1,0 +1,13 @@
+Some(8) Some(6) 4
+220 Some(1)
+12 Some(3)
+0 None
+3 1.5 3
+0 true
+popped true
+drop stack inner b with 0
+end
+drop stack outer with 1
+drop stack inner a with 1
+drop stack cards with 3
+drop stack ints with 4

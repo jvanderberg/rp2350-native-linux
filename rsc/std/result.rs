@@ -1,0 +1,111 @@
+//! `Result<T, E>` and its methods that need no closures. Compiler-known
+//! in rsc, as Option is (see option.rs).
+
+use super::fmt::Debug;
+use super::intrinsics::{panic_expect_err, panic_unwrap_err, panic_unwrap_err_ok};
+use super::option::Option::{self, None, Some};
+use self::Result::{Err, Ok};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+impl<T, E> Result<T, E> {
+    pub fn is_ok(&self) -> bool {
+        match self {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    pub fn is_err(&self) -> bool {
+        !self.is_ok()
+    }
+
+    pub fn ok(self) -> Option<T> {
+        match self {
+            Ok(x) => Some(x),
+            Err(_) => None,
+        }
+    }
+
+    pub fn err(self) -> Option<E> {
+        match self {
+            Ok(_) => None,
+            Err(e) => Some(e),
+        }
+    }
+
+    pub fn as_ref(&self) -> Result<&T, &E> {
+        match self {
+            Ok(x) => Ok(x),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn as_mut(&mut self) -> Result<&mut T, &mut E> {
+        match self {
+            Ok(x) => Ok(x),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn unwrap_or(self, default: T) -> T {
+        match self {
+            Ok(x) => x,
+            Err(_) => default,
+        }
+    }
+
+    pub fn and<U>(self, res: Result<U, E>) -> Result<U, E> {
+        match self {
+            Ok(_) => res,
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn or<F>(self, res: Result<T, F>) -> Result<T, F> {
+        match self {
+            Ok(x) => Ok(x),
+            Err(_) => res,
+        }
+    }
+}
+
+impl<T, E: Debug> Result<T, E> {
+    #[track_caller]
+    pub fn unwrap(self) -> T {
+        match self {
+            Ok(x) => x,
+            Err(e) => panic_unwrap_err(&e),
+        }
+    }
+
+    #[track_caller]
+    pub fn expect(self, msg: &str) -> T {
+        match self {
+            Ok(x) => x,
+            Err(e) => panic_expect_err(msg, &e),
+        }
+    }
+}
+
+impl<T: Debug, E> Result<T, E> {
+    #[track_caller]
+    pub fn unwrap_err(self) -> E {
+        match self {
+            Ok(x) => panic_unwrap_err_ok(&x),
+            Err(e) => e,
+        }
+    }
+
+    #[track_caller]
+    pub fn expect_err(self, msg: &str) -> E {
+        match self {
+            Ok(x) => panic_expect_err(msg, &x),
+            Err(e) => e,
+        }
+    }
+}
