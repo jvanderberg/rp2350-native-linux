@@ -23,10 +23,10 @@ Columns:
 | aoc_maze | 186 | AoC grid BFS, HashMap/HashSet, derive(Hash, Ord) | ok | reject | reject | ok | S37, P1, P2, P5, P6, P7 |
 | linked_list | 220 | Box list, iterators, Drop, FromIterator | ok | reject | reject | ok | S37, P3, R1 |
 | stack_vm | 254 | assembler + VM, enum ops, Result and `?` | ok | reject | reject | ok | S37, P4 |
-| grep_lite | 243 | grep with a tiny regex engine, flags, fs + stdin, exit codes | ok | reject | reject | ok | S37, R1, P20 |
-| csv_sum | 185 | CSV with quotes, column stats, group-by, Box<dyn Error> | ok | reject | reject | ok | S37, P12, P13, P14, P20, P21 |
-| ini_parse | 268 | INI parser, typed values, interpolation, Display | ok | reject | reject | ok | S37, P7, P11, P12, P17, P18, P19, P20 |
-| calc | 317 | calculator REPL: tokenizer, recursive descent, Box'd AST | ok | reject | reject | ok | S37, P5, P7, P10, P12, P15, P16 |
+| grep_lite | 255 | grep with a tiny regex engine, flags, fs + stdin, exit codes | ok | reject | reject | ok | S37, R1, P20 |
+| csv_sum | 183 | CSV with quotes, column stats, group-by, Box<dyn Error> | ok | reject | reject | ok | S37, P12, P13, P14, P20, P21 |
+| ini_parse | 242 | INI parser, typed values, interpolation, Display | ok | reject | reject | ok | S37, P7, P11, P12, P17, P18, P19, P20 |
+| calc | 310 | calculator REPL: tokenizer, recursive descent, Box'd AST | ok | reject | reject | ok | S37, P5, P7, P10, P12, P15, P16 |
 
 ## Gaps
 
