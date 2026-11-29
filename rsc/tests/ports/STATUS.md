@@ -20,15 +20,15 @@ Columns:
 
 ## Summary (plan head c281289, preview = + rsc6/std 46e0e1d, rsc6/sema b8f3fd4, rsc6/codegen e0a91b6)
 
-- 23 programs, 5,411 lines (50–390 each). All 23 compile under rustc with deterministic output.
-- **"A simple program just works": 0 of 23 at the plan head, 1 of 23 on
+- 27 programs, 6,307 lines (60–390 each). All 27 compile under rustc with deterministic output.
+- **"A simple program just works": 0 of 27 at the plan head, 1 of 27 on
   the preview (asteroids).**
-- With their gaps worked around (wa/), **23 of 23 match the oracle**
+- With their gaps worked around (wa/), **27 of 27 match the oracle**
   byte for byte and in exit status. There's no wrong output yet; every
   failure is a reject or an internal error (ICE1, ICE2).
-- Most-hit gaps (number of programs): S37 str methods 23 (fixed in
-  flight), P7 join/concat 10, R1 `a..=b` as a value 5, P12 FromStr for
-  f64 4, then P4, P5, P20, P23 at 3 each.
+- Most-hit gaps (number of programs): S37 str methods 27 (in the next
+  merge batch), P7 join/concat 12, R1 `a..=b` as a value 6, P23 chunks/windows
+  5, P3 as_deref 4, P12 FromStr for f64 4, then P4, P5, P20 at 3 each.
 
 | Program | Lines | Kind | rustc | rsc (plan) | rsc (preview) | wa | Gaps |
 |---|---|---|---|---|---|---|---|
@@ -55,25 +55,35 @@ Columns:
 | asteroids | 438 | port of extras/games/asteroids.c's game: 16.16 physics, Vec + retain, let-else, autopilot | ok | reject | **ok** | — | S37 |
 | aoc_cards | 137 | AoC camel cards: lines into structs, HashMap counting, sort by derived Ord keys | ok | reject | reject | ok | S37, P23, P35, **ICE2** |
 | aoc_sand | 188 | AoC falling sand: nested collect into Result, windows, labeled continue/break, HashSet sim | ok | reject | reject | ok | S37, R1, P16, P23 |
+| fmt_report | 177 | report formatting: {:^w$}, {:+}, {:08.3}, radix on negatives, {:e}, NaN/inf, f64::MAX, {:#?}, f.pad | ok | reject | reject | ok | S37, P43, P44, P45 |
+| cal | 210 | `cal -3` and `cal YEAR`, civil-date arithmetic, ISO weeks, let-else on a slice | ok | reject | reject | ok | S37, P7, P23 |
+| huffman | 253 | Huffman coder: Box'd tree, canonical codes, bit I/O, base64, a custom Iterator | ok | reject | reject | ok | S37, R1, P3, P5, P22, P23, P46, P47 |
+| adventure | 256 | text adventure over stdin: slice patterns with or and guards, closures in a generic struct | ok | reject | reject | ok | S37, P3, P7 |
 
 ## Gaps
+
+Coordinator routing (2026-11-29): P1 is G35 (S, high priority, after G6
+and G34). P2–P9 are G36–G43 (L), in L's order: VecDeque, u8 ASCII,
+join/concat, as_deref, matches/split_inclusive, char::from_u32,
+then_with, iter::once/repeat/empty. S37 and R1 are in the next merge
+batch. Gaps P10 and later are reported but not yet routed.
 
 Status: **open** (reported, not fixed), **flight** (fixed on a worker
 branch, not yet in the plan head), **fixed** (in the plan head).
 
 | Id | Area | Gap | Repro (rustc accepts) | Status |
 |---|---|---|---|---|
-| S37 | std (L 3.7.1) | str::chars, lines, split, split_whitespace, trim_matches, bytes … | `"a b".split(' ').count()` | flight (rsc6/std 1ce0b21, 46e0e1d) |
-| R1 | std/sema (L 3.7.4) | `a..=b` as a value | `(1..=6u64).map(\|x\| x * x).sum::<u64>()` | open (planned) |
-| P1 | sema | `impl Trait` in return position | `fn evens(n: u32) -> impl Iterator<Item = u32> { (0..n).filter(\|x\| x % 2 == 0) }` | open |
-| P2 | std | `collections::VecDeque` | `let mut q = VecDeque::new(); q.push_back(1); q.pop_front()` | open |
-| P3 | std | `Option::as_deref`, `as_deref_mut` | `Some(Box::new(3)).as_deref()` | open |
-| P4 | std | `char::from_u32` | `char::from_u32(65)` | open |
-| P5 | std | the u8 ASCII methods (`is_ascii_digit` …) | `b'7'.is_ascii_digit()` | open |
-| P6 | std | `std::iter::once` (and `repeat`, `empty`) | `std::iter::once(5).count()` | open |
-| P7 | std | `join` and `concat` on slices of strings | `vec!["a".to_string()].join("-")`, `["x", "y"].concat()` | open |
-| P8 | std | `str::matches`, `str::split_inclusive` | `"a,b".matches(',').count()` | open |
-| P9 | std | `Ordering::then_with` (`then` is there) | `1.cmp(&1).then_with(\|\| 2.cmp(&1))` | open |
+| S37 | std (L 3.7.1) | str::chars, lines, split, split_whitespace, trim_matches, bytes … | `"a b".split(' ').count()` | flight (rsc6/std 1ce0b21, 46e0e1d); next merge batch |
+| R1 | std/sema (L 3.7.4) | `a..=b` as a value | `(1..=6u64).map(\|x\| x * x).sum::<u64>()` | open (planned); next merge batch |
+| P1 (G35) | sema | `impl Trait` in return position | `fn evens(n: u32) -> impl Iterator<Item = u32> { (0..n).filter(\|x\| x % 2 == 0) }` | routed (G35, S) |
+| P2 (G36–43) | std | `collections::VecDeque` | `let mut q = VecDeque::new(); q.push_back(1); q.pop_front()` | routed (G36–43, L) |
+| P3 (G36–43) | std | `Option::as_deref`, `as_deref_mut` (and `Result::as_deref`) | `Some(Box::new(3)).as_deref()` | routed (G36–43, L) |
+| P4 (G36–43) | std | `char::from_u32` | `char::from_u32(65)` | routed (G36–43, L) |
+| P5 (G36–43) | std | the u8 ASCII methods (`is_ascii_digit` …) | `b'7'.is_ascii_digit()` | routed (G36–43, L) |
+| P6 (G36–43) | std | `std::iter::once` (and `repeat`, `empty`) | `std::iter::once(5).count()` | routed (G36–43, L) |
+| P7 (G36–43) | std | `join` and `concat` on slices of strings | `vec!["a".to_string()].join("-")`, `["x", "y"].concat()` | routed (G36–43, L) |
+| P8 (G36–43) | std | `str::matches`, `str::split_inclusive` | `"a,b".matches(',').count()` | routed (G36–43, L) |
+| P9 (G36–43) | std | `Ordering::then_with` (`then` is there) | `1.cmp(&1).then_with(\|\| 2.cmp(&1))` | routed (G36–43, L) |
 | P10 | sema | a struct variant through a glob import (`use E::*;`), in a pattern or an expression: E0412 "cannot find type `B`" (tuple and unit variants work) | `enum E { A(u8), B { x: u8 } } use E::*; fn main() { let e = B { x: 2 }; if let B { x } = e { println!("{}", x); } }` | open |
 | P11 | sema | a tuple struct or variant constructor as a function value: "not supported" | `Some(3).map(V::I)`, `.map(Some)`, `.map(W)` | open |
 | P12 | std (+ sema diag) | no `FromStr` for f32/f64; and rsc reports the missing impl as E0282 "type annotations needed", not E0277 | `let x: f64 = "2.5".parse().unwrap();` | open |
@@ -86,7 +96,7 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P19 | std (G25) | a closure or a fn item as a `Pattern` | `s.contains(\|c: char\| c.is_ascii_digit())`, `s.starts_with(char::is_whitespace)` | open (planned) |
 | P20 | std | Iterator `find_map`, `flatten`, `try_fold` | `(0..9).find_map(\|i\| if i > 3 { Some(i) } else { None })` | open |
 | P21 | std | `mem::take` (`replace` and `swap` work) | `std::mem::take(&mut s)` | open |
-| P22 | sema | a reference in a constant or static: "not supported" | `const ONE: &[u8] = &[1, 2, 3];`, `const ROWS: &[&str] = &["x"];`, a `&'static [&str]` field in a static's struct literal (`[&str; 2]` by value works) | open |
+| P22 | sema | a reference in a constant or static: "not supported"; also a byte string in a constant (`const B64: &[u8; 64] = b"..";`) | `const ONE: &[u8] = &[1, 2, 3];`, `const ROWS: &[&str] = &["x"];`, a `&'static [&str]` field in a static's struct literal (`[&str; 2]` by value works) | open |
 | P23 | std | slice `chunks` (and probably `windows`, `chunks_exact`) | `for c in v.chunks(2) {}` | open |
 | P24 | std | `to_vec` needs `T: Copy` (SliceCopyExt); rustc's needs Clone | `fn f(p: &Vec<String>) -> Vec<String> { p[1..].to_vec() }` | open |
 | P25 | std | `cmp::Reverse` | `heap.push(Reverse(x))`, `sort_by_key(\|x\| Reverse(*x))` | open |
@@ -112,5 +122,10 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P40 | sema | method lookup doesn't autoref to a trait impl on `&T` | `impl<'a> Mul for &'a M {..}` then `a.mul(&a)` gives E0599 (`&a * &a` and `Mul::mul(&a, &a)` work) | open |
 | P41 | std | `fs::OpenOptions` (append) | `OpenOptions::new().create(true).append(true).open("log")` | open |
 | P42 | std (minor) | `str::len` as a path (`.map(str::len)`); `str::to_string` works | `vec!["ab"].into_iter().map(str::len)` | open |
+| P43 | std | `Formatter::width`, `precision`, `alternate` (and `fill`, `sign_plus`): a Display impl that honours `{:10}` or `{:#}` can't. The E0599 also names the type `rs_formatter`, not `Formatter` | `fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { let w = f.width().unwrap_or(10); .. }` | open |
+| P44 | std | `f64::clamp` (and f32) | `x.clamp(0.0, 1.0)` | open |
+| P45 | std | `std::f64::consts` (PI, E, ..): "not supported" | `std::f64::consts::PI` | open |
+| P46 | std | `to_be_bytes`/`from_be_bytes` (and the `le`/`ne` forms) | `(n as u32).to_be_bytes()`, `u32::from_be_bytes([a, b, c, d])` | open |
+| P47 | std | slice `binary_search_by` (and `_by_key`) | `v.binary_search_by(\|x\| x.cmp(&k))` | open |
 
 Plan head: c281289.
