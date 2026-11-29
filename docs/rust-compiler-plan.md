@@ -40,7 +40,9 @@ directory that builds nothing.
 - Board text budget (2026-11-28, at 570 KiB of 768 after PartialOrd/Ord):
   the rest of M5 (associated types, Deref/Index, Default, From/Into, Box
   moves) gets about 25 KiB; M6 gets the remaining ~170 KiB. Reserves: v0 off
-  the board build (~21 KiB) and a second text audit at the end of M5.
+  the board build (~21 KiB; taken 2026-11-29, -24436 B: the board compiles
+  through the LIR only, `-Z regalloc=off` is host only) and a second text
+  audit at the end of M5.
   Of that 25 KiB, M4's gap 2 (range facts: codegen leaves out the bounds
   and overflow checks that can't fail) took 3.5 KiB (2026-11-28), against
   a 1 KiB target. It cuts 10-17% of the instructions on the matrix, life

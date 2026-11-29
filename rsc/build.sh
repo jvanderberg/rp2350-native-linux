@@ -14,7 +14,9 @@ cd "$(dirname "$0")"
 what=${1:-all}
 rustup target list --installed | grep -qx thumbv7m-none-eabi || rustup target add thumbv7m-none-eabi
 if [[ $what != --host ]]; then
-  cargo build --release --locked --target thumbv7m-none-eabi --features board --bin rsc
+  # without lowering v0 (the `v0` feature, a default): the board compiles
+  # through the LIR only (Cargo.toml)
+  cargo build --release --locked --target thumbv7m-none-eabi --no-default-features --features board --bin rsc
   B=target/thumbv7m-none-eabi/release/rsc
   OBJDUMP=${OBJDUMP:-$(command -v arm-none-eabi-objdump || true)}
   READELF=${READELF:-$(command -v arm-none-eabi-readelf || true)}

@@ -1633,6 +1633,9 @@ impl<'a, 't> Sel<'a, 't> {
             let dl = self.l(dt);
             return self.put(p, dl, d, n);
         }
+        if self.const_agg(p, k, ops)? {
+            return Ok(());
+        }
         let var = match k {
             AggKind::Adt(_, v, _) => Some(*v),
             _ => None,
@@ -1701,6 +1704,42 @@ impl<'a, 't> Sel<'a, 't> {
             }
         }
         Ok(())
+    }
+
+    /// An array of constants over INLINE_COPY bytes (a const's value at a
+    /// use, a literal): its bytes once in .rodata ([`Cx::blob`]), copied
+    /// in, where storing element by element is ~8 bytes of code a word.
+    /// Whether it was one.
+    ///
+    /// Still a copy per use (and a frame local for it): sema gives each
+    /// use of a const array its value as an Aggregate into a fresh local.
+    /// rustc's MIR instead refers to the const's one allocation, which a
+    /// read like `C[i]` indexes in place; the IR could do the same with a
+    /// promoted static (a `DataDef` the place derefs), leaving this for
+    /// literals only.
+    #[inline(never)]
+    fn const_agg(&mut self, p: &Place, k: &AggKind, ops: &[Operand]) -> R<bool> {
+        let AggKind::Array(e) = k else { return Ok(false) };
+        let size = match self.l(*e).class {
+            Class::Int { size, .. } => size as usize,
+            _ => return Ok(false),
+        };
+        if size * ops.len() <= INLINE_COPY as usize {
+            return Ok(false);
+        }
+        let mut b = Vec::with_capacity(size * ops.len());
+        for op in ops {
+            let Operand::Const(Const { kind: ConstKind::Int(v) | ConstKind::Float(v), .. }) = op else { return Ok(false) };
+            for k in 0..size {
+                b.push((v >> (8 * k)) as u8);
+            }
+        }
+        let Pl::Mem { base, off, .. } = self.place(p)? else { return Err(unsup("an array in registers")) };
+        let s = self.cx.blob(&b);
+        let a = self.v();
+        self.push(I::Addr { rd: a, a: AddrK::Sym(s, 0) });
+        self.copy_mem((base, off), (Base::R(a), 0), b.len() as u32, 4);
+        Ok(true)
     }
 
     fn repeat(&mut self, p: &Place, dl: L, op: &Operand, n: u32) -> R<()> {
@@ -2209,15 +2248,20 @@ impl<'a, 't> Sel<'a, 't> {
             BinOp::Mul => {
                 let (a0, a1) = self.reg2(a)?;
                 let (b0, b1) = self.reg2(b)?;
-                let r = self.rt_call(if s { "__rsc_mulo_i64" } else { "__rsc_mulo_u64" }, &[a0, a1, b0, b1], 3);
+                // the wrapping product here, the overflow from rsrt
+                let (lo, hi) = (self.v(), self.v());
+                self.push(I::Mull { op: Mull::Umull, lo, hi, rn: a0, rm: b0 });
+                self.push(I::Mla { rd: hi, rn: a0, rm: b1, ra: hi });
+                self.push(I::Mla { rd: hi, rn: a1, rm: b0, ra: hi });
+                let r = self.rt_call(if s { "rs_mulo_i64" } else { "rs_mulo_u64" }, &[a0, a1, b0, b1], 1);
                 let flag = match ovf {
                     Ovf::Branch(l) => {
-                        self.push(I::Cbz { nz: true, rn: r[2], l });
+                        self.push(I::Cbz { nz: true, rn: r[0], l });
                         None
                     }
-                    Ovf::Flag => Some(r[2]),
+                    Ovf::Flag => Some(r[0]),
                 };
-                Ok(Res { lo: r[0], hi: r[1], flag })
+                Ok(Res { lo, hi, flag })
             }
             BinOp::Shl | BinOp::Shr => {
                 let bt = self.op_ty(b)?;

@@ -33,7 +33,7 @@ const USAGE: &str = "usage: rsc [OPTIONS] INPUT.rs
   -Z time-passes          pass times and peak memory, to stderr
   -Z spawn -- PROG ARG..  run PROG, wait, report its status (a test of spawn)
   -Z alloc-stress         exercise the allocator, check it, report (a test)
-  -Z regalloc=off         lowering v0: every local in a frame slot (the reference)
+  -Z regalloc=off         lowering v0: every local in a frame slot (the reference; host only)
   -V, --version
   -h, --help
 ";
@@ -935,7 +935,8 @@ fn build_std(sys: &mut dyn Sys, opts: &Options) -> i32 {
             return EXIT_ERROR;
         }
     };
-    let st = write_out(sys, &join(dir, "libstd.a"), &crate::codegen::elf::archive("std.o", &obj));
+    // (a library's object is the archive: Session::finish)
+    let st = write_out(sys, &join(dir, "libstd.a"), &obj);
     if st != EXIT_OK {
         return st;
     }
@@ -1248,6 +1249,75 @@ mod tests {
     /// `-Z build-std -o DIR`: DIR/libstd.a, whose std.o defines the build
     /// id symbol (in the archive's index), and DIR/std.rmeta, std's, of
     /// this build, with the generic fns' bodies; without -o, a usage error.
+    #[test]
+    fn libstd_members_resolve() {
+        use crate::codegen::elf::syms_of;
+        let mut f = Fake::default();
+        assert_eq!(run(&mut f, &["-Z", "build-std", "-o", "out"]), EXIT_OK, "{}", f.err);
+        let a = &f.data[0];
+        // the members after the index, by offset
+        let mut members: Vec<(usize, &[u8])> = Vec::new();
+        let mut at = 8;
+        let mut index: &[u8] = &[];
+        while at + 60 <= a.len() {
+            let size: usize = core::str::from_utf8(&a[at + 48..at + 58]).unwrap().trim().parse().unwrap();
+            let body = &a[at + 60..at + 60 + size];
+            if &a[at..at + 2] == b"/ " {
+                index = body;
+            } else {
+                members.push((at, body));
+            }
+            at += 60 + size + size % 2;
+        }
+        assert!(members.len() > 20, "one member per function: {}", members.len());
+        let id = crate::meta::STD_ID_SYMBOL.as_bytes();
+        let ours = |n: &[u8]| n.starts_with(b"rs.") || n.starts_with(id);
+        // who defines what: each global once
+        let mut def: Vec<(Vec<u8>, usize)> = Vec::new();
+        for (k, (_, m)) in members.iter().enumerate() {
+            for (n, global, defined) in syms_of(m) {
+                if global && defined {
+                    assert!(!def.iter().any(|d| d.0 == n), "{} defined twice", String::from_utf8_lossy(&n));
+                    def.push((n, k));
+                }
+            }
+        }
+        // every reference to std (or a shared object) is defined by a member
+        for (_, m) in &members {
+            for (n, _, defined) in syms_of(m) {
+                if !defined && ours(&n) {
+                    assert!(def.iter().any(|d| d.0 == n), "{} undefined", String::from_utf8_lossy(&n));
+                }
+            }
+        }
+        // the build id's symbol is alone in its member
+        let k = def.iter().find(|d| d.0 == id).expect("the build id's symbol").1;
+        assert_eq!(def.iter().filter(|d| d.1 == k).count(), 1, "the build id's member defines more");
+        // the index: each name at its member's offset
+        let n = u32::from_be_bytes([index[0], index[1], index[2], index[3]]) as usize;
+        assert_eq!(n, def.len());
+        let mut names = index[4 + 4 * n..].split(|&b| b == 0);
+        for i in 0..n {
+            let off = u32::from_be_bytes([index[4 + 4 * i], index[5 + 4 * i], index[6 + 4 * i], index[7 + 4 * i]]) as usize;
+            let name = names.next().unwrap();
+            let k = def.iter().find(|d| d.0 == name).unwrap().1;
+            assert_eq!(off, members[k].0, "{}", String::from_utf8_lossy(name));
+        }
+        // a program calling String::push links a few members, not all:
+        // load what defines an undefined name until none does (tcc's way)
+        let mut need: Vec<Vec<u8>> = alloc::vec![b"rs.std.string.String.push".to_vec(), id.to_vec()];
+        let mut loaded = alloc::vec![false; members.len()];
+        while let Some(x) = need.pop() {
+            let Some(&(_, k)) = def.iter().find(|d| d.0 == x) else { continue };
+            if !loaded[k] {
+                loaded[k] = true;
+                need.extend(syms_of(members[k].1).into_iter().filter(|s| !s.2 && ours(&s.0)).map(|s| s.0));
+            }
+        }
+        let n = loaded.iter().filter(|&&l| l).count();
+        assert!(n >= 2 && n < members.len() / 2, "String::push pulls {n} of {} members", members.len());
+    }
+
     #[test]
     fn build_std_writes_the_library() {
         use crate::meta::{rmeta, Bytes, Rmeta};

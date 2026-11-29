@@ -20,6 +20,14 @@ if [ ! -f "$R/runtime/librsrt.a" ]; then
 	echo "  ROOT=/work/rsc-spike/root tcc/run-host.sh sh /native/rsc/runtime/build.sh gcc" >&2
 	exit 1
 fi
+# and of these sources: a runtime source newer than the library means it
+# was not rebuilt (a symbol rsc now calls may be missing from it)
+stale=$(find "$R/runtime" -maxdepth 1 \( -name '*.c' -o -name '*.h' -o -name build.sh \) -newer "$R/runtime/librsrt.a" | sort)
+if [ -n "$stale" ]; then
+	echo "pack-board: runtime/librsrt.a is older than:" $stale >&2
+	echo "  rebuild it: ROOT=/work/rsc-spike/root tcc/run-host.sh sh /native/rsc/runtime/build.sh gcc" >&2
+	exit 1
+fi
 cp "$R/runtime/librsrt.a" "$S/rsc/lib/"
 "$R/target/release/rsc-host" -Z build-std -o "$S/rsc/lib"
 cp "$H/board-run.sh" "$S/rsc/tests/"

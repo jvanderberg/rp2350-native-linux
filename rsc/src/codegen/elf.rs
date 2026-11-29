@@ -113,6 +113,10 @@ pub struct Obj<T: TextStore = Vec<u8>> {
     maps: Vec<(u32, bool)>,
     /// relocations of .text, .rodata, .data
     rels: [Vec<RelRec>; 3],
+    /// A library's object ([`Obj::split`]): calls between its functions
+    /// stay relocations, so that each can go in its own archive member.
+    #[cfg(not(feature = "board"))]
+    pub keep_calls: bool,
 }
 
 impl Obj<Vec<u8>> {
@@ -135,6 +139,8 @@ impl<T: TextStore> Obj<T> {
             strtab: b"\0$t\0$d\0".to_vec(),
             maps: Vec::new(),
             rels: [Vec::new(), Vec::new(), Vec::new()],
+            #[cfg(not(feature = "board"))]
+            keep_calls: false,
         }
     }
 
@@ -214,9 +220,13 @@ impl<T: TextStore> Obj<T> {
                 self.text_data = true;
             }
         }
+        #[cfg(not(feature = "board"))]
+        let resolve = !self.keep_calls;
+        #[cfg(feature = "board")]
+        let resolve = true;
         for f in code.fixups.iter() {
             let target = self.syms[f.sym.0 as usize];
-            if target.sec == Sec::Text {
+            if target.sec == Sec::Text && resolve {
                 let off = (target.value & !1) as i32 - (start + f.off + 4) as i32;
                 let ins = match f.rel {
                     Rel::Call => Some(enc::bl(off)),
@@ -504,32 +514,205 @@ impl Writer<'_> {
     }
 }
 
-/// A one-object `ar` archive (`libstd.a`) with the GNU symbol index that
-/// tcc's linker reads (the `/` member: each global symbol `obj` defines,
-/// and the offset of the member that defines it). Host only (`-Z
-/// build-std`; unreachable on the board). `name`: the member's name, at
-/// most 15 bytes.
-pub fn archive(name: &str, obj: &[u8]) -> Vec<u8> {
-    let w16 = |o: usize| u16::from_le_bytes([obj[o], obj[o + 1]]) as usize;
-    let w32 = |o: usize| u32::from_le_bytes([obj[o], obj[o + 1], obj[o + 2], obj[o + 3]]) as usize;
-    // the global, defined symbols of the object's symbol table
-    let mut names: Vec<&[u8]> = Vec::new();
-    let (shoff, shnum) = (w32(0x20), w16(0x30));
-    for i in 0..shnum {
-        let sh = shoff + 40 * i;
-        if w32(sh + 4) != SHT_SYMTAB as usize {
-            continue;
-        }
-        let (off, size, link) = (w32(sh + 16), w32(sh + 20), w32(sh + 24));
-        let strs = w32(shoff + 40 * link + 16);
-        for s in (off..off + size).step_by(16) {
-            let (info, shndx) = (obj[s + 12], w16(s + 14));
-            if info >> 4 == STB_GLOBAL && shndx != 0 {
-                let n = &obj[strs + w32(s)..];
-                names.push(&n[..n.iter().position(|&b| b == 0).unwrap_or(n.len())]);
+#[cfg(not(feature = "board"))]
+impl Obj<Vec<u8>> {
+    /// A library's object as `ar` members, so that a program links only
+    /// the code it uses (tcc has no --gc-sections; it loads a member when
+    /// it defines a symbol still undefined, until none does). Each global
+    /// symbol's bytes (its function or object, up to the next symbol) are
+    /// a member; a local referred to from one place goes with it, one
+    /// referred to from more is made global (`prefix.N`, the build id's
+    /// symbol as the prefix: no other object has those names) in a member
+    /// of its own, and one nothing refers to is left out. A function's
+    /// offset mod 4 is kept (its literal pools' alignment), an object's
+    /// alignment is what its offset had, and a function's calls
+    /// must be relocations ([`Obj::keep_calls`]). Host only (`-Z
+    /// build-std`).
+    pub fn split(&self, prefix: &str) -> Vec<Vec<u8>> {
+        let lens = [self.text.len() as u32, self.rodata.len() as u32, self.data.len() as u32, self.bss];
+        // units: (section, start, end, symbols), by section and start
+        let mut starts: Vec<(Sec, u32, usize)> = Vec::new();
+        for (i, s) in self.syms.iter().enumerate() {
+            if s.sec != Sec::Undef {
+                starts.push((s.sec, if s.sec == Sec::Text { s.value & !1 } else { s.value }, i));
             }
         }
+        starts.sort_by_key(|u| (u.0 as u8, u.1, u.2));
+        let mut units: Vec<(Sec, u32, u32, Vec<usize>)> = Vec::new();
+        for (sec, at, i) in starts {
+            match units.last_mut() {
+                Some(u) if u.0 == sec && u.1 == at => u.3.push(i),
+                // the first of a section takes what lies before it too
+                Some(u) if u.0 == sec => units.push((sec, at, 0, alloc::vec![i])),
+                _ => units.push((sec, 0, 0, alloc::vec![i])),
+            }
+        }
+        for k in 0..units.len() {
+            let sec = units[k].0;
+            units[k].2 = match units.get(k + 1) {
+                Some(n) if n.0 == sec => n.1,
+                _ => lens[sec as usize - 1],
+            };
+        }
+        let mut unit_of = alloc::vec![usize::MAX; self.syms.len()];
+        for (k, u) in units.iter().enumerate() {
+            for &i in &u.3 {
+                unit_of[i] = k;
+            }
+        }
+        let find = |sec: Sec, off: u32| units.iter().position(|u| u.0 == sec && u.1 <= off && off < u.2);
+        // each relocation's unit, and who refers to whom
+        let mut rels: Vec<(usize, RelRec)> = Vec::new();
+        for (r, sec) in self.rels.iter().zip([Sec::Text, Sec::Rodata, Sec::Data]) {
+            for x in r {
+                if let Some(k) = find(sec, x.off) {
+                    rels.push((k, *x));
+                }
+            }
+        }
+        let mut refs: Vec<Vec<usize>> = alloc::vec![Vec::new(); units.len()];
+        for (k, r) in &rels {
+            let t = unit_of[r.sym.0 as usize];
+            if t != usize::MAX && t != *k && !refs[t].contains(k) {
+                refs[t].push(*k);
+            }
+        }
+        // members: a unit with a global is one; a local joins its one
+        // referrer's; a local with more referrers is promoted
+        let mut home = alloc::vec![usize::MAX; units.len()];
+        let mut promoted = alloc::vec![false; self.syms.len()];
+        for (k, u) in units.iter().enumerate() {
+            if u.3.iter().any(|&i| self.syms[i].global) {
+                home[k] = k;
+            }
+        }
+        loop {
+            let mut changed = false;
+            for k in 0..units.len() {
+                if home[k] == usize::MAX {
+                    if let [r] = refs[k][..] {
+                        if home[r] != usize::MAX {
+                            home[k] = home[r];
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                let shared: Vec<usize> = (0..units.len()).filter(|&k| home[k] == usize::MAX && refs[k].len() > 1).collect();
+                if shared.is_empty() {
+                    break;
+                }
+                for k in shared {
+                    home[k] = k;
+                    for &i in &units[k].3 {
+                        promoted[i] = true;
+                    }
+                }
+            }
+        }
+        let name = |i: usize| -> Vec<u8> {
+            if promoted[i] {
+                return alloc::format!("{prefix}.{i}").into_bytes();
+            }
+            let n = &self.strtab[self.syms[i].name as usize..];
+            n[..n.iter().position(|&b| b == 0).unwrap_or(0)].to_vec()
+        };
+        let mut members = Vec::new();
+        for root in 0..units.len() {
+            if home[root] != root {
+                continue;
+            }
+            let mut m = Obj::in_memory();
+            m.align = self.align;
+            m.text_data = false;
+            let mut map = alloc::vec![None; self.syms.len()];
+            // where each of the member's units went
+            let mut base = alloc::vec![0u32; units.len()];
+            for (k, u) in units.iter().enumerate() {
+                if home[k] != root {
+                    continue;
+                }
+                let (start, end) = (u.1, u.2);
+                // data: the alignment its offset had (at most 8)
+                let align = if start == 0 { 8 } else { (1 << start.trailing_zeros()).min(8) };
+                let at = match u.0 {
+                    Sec::Text => {
+                        while m.text.len() % 4 != start as usize % 4 {
+                            m.text.extend_from_slice(&0xBF00u16.to_le_bytes());
+                        }
+                        let at = m.text.len() as u32;
+                        // the mapping symbols: the state at the start, then
+                        // the changes inside
+                        let d = self.maps.iter().rev().find(|x| x.0 <= start).is_some_and(|x| x.1);
+                        m.maps.push((at, d));
+                        for &(o, d) in self.maps.iter().filter(|x| x.0 > start && x.0 < end) {
+                            m.maps.push((at + o - start, d));
+                        }
+                        m.text.extend_from_slice(&self.text[start as usize..end as usize]);
+                        at
+                    }
+                    Sec::Bss => {
+                        while m.bss % align != 0 {
+                            m.bss += 1;
+                        }
+                        m.bss += end - start;
+                        m.bss - (end - start)
+                    }
+                    sec => {
+                        let src = if sec == Sec::Rodata { &self.rodata } else { &self.data };
+                        let b = m.sec_buf(sec);
+                        while b.len() as u32 % align != 0 {
+                            b.push(0);
+                        }
+                        let at = b.len() as u32;
+                        b.extend_from_slice(&src[start as usize..end as usize]);
+                        at
+                    }
+                };
+                base[k] = at;
+                for &i in &u.3 {
+                    let s = self.syms[i];
+                    let n = m.declare(&name(i), if s.global || promoted[i] { Bind::Global } else { Bind::Local });
+                    // (a function's value has the Thumb bit)
+                    let t = if s.sec == Sec::Text { s.value & 1 } else { 0 };
+                    m.define(n, s.sec, (at + (s.value - t) - start) | t, s.size, s.kind);
+                    map[i] = Some(n);
+                }
+            }
+            for (k, r) in &rels {
+                if home[*k] != root {
+                    continue;
+                }
+                let t = r.sym.0 as usize;
+                let sym = match map[t] {
+                    Some(n) => n,
+                    None => {
+                        let n = m.declare(&name(t), Bind::Global);
+                        map[t] = Some(n);
+                        n
+                    }
+                };
+                let u = &units[*k];
+                let i = match u.0 {
+                    Sec::Text => 0,
+                    Sec::Rodata => 1,
+                    _ => 2,
+                };
+                m.rels[i].push(RelRec { off: base[*k] + r.off - u.1, sym, rel: r.rel });
+            }
+            members.push(m.to_vec());
+        }
+        members
     }
+}
+
+/// An `ar` archive (`libstd.a`) of `members` (objects), with the GNU
+/// symbol index that tcc's linker reads (the `/` member: each global
+/// symbol a member defines, and that member's offset). Host only (`-Z
+/// build-std`).
+#[cfg(not(feature = "board"))]
+pub fn archive(members: &[Vec<u8>]) -> Vec<u8> {
     let header = |out: &mut Vec<u8>, name: &str, size: usize| {
         let mut h = [b' '; 60];
         h[..name.len()].copy_from_slice(name.as_bytes());
@@ -541,16 +724,21 @@ pub fn archive(name: &str, obj: &[u8]) -> Vec<u8> {
         h[58..].copy_from_slice(b"`\n");
         out.extend_from_slice(&h);
     };
-    let mut index = Vec::new();
-    index.extend_from_slice(&(names.len() as u32).to_be_bytes());
-    let strs: usize = names.iter().map(|n| n.len() + 1).sum();
-    let isize = 4 + 4 * names.len() + strs;
-    // the object's header: after the magic, the index's header and the index
-    let at = 8 + 60 + isize + isize % 2;
-    for _ in &names {
-        index.extend_from_slice(&(at as u32).to_be_bytes());
+    let names: Vec<Vec<Vec<u8>>> = members.iter().map(|m| defined_globals(m)).collect();
+    let count: usize = names.iter().map(|n| n.len()).sum();
+    let strs: usize = names.iter().flatten().map(|n| n.len() + 1).sum();
+    let isize = 4 + 4 * count + strs;
+    let mut index = Vec::with_capacity(isize);
+    index.extend_from_slice(&(count as u32).to_be_bytes());
+    // each member's offset: after the magic and the index, in order
+    let mut at = 8 + 60 + isize + isize % 2;
+    for (m, n) in members.iter().zip(&names) {
+        for _ in n {
+            index.extend_from_slice(&(at as u32).to_be_bytes());
+        }
+        at += 60 + m.len() + m.len() % 2;
     }
-    for n in &names {
+    for n in names.iter().flatten() {
         index.extend_from_slice(n);
         index.push(0);
     }
@@ -560,13 +748,44 @@ pub fn archive(name: &str, obj: &[u8]) -> Vec<u8> {
     if out.len() % 2 != 0 {
         out.push(b'\n');
     }
-    debug_assert_eq!(out.len(), at);
-    let mut m = alloc::string::String::from(name);
-    m.push('/');
-    header(&mut out, &m, obj.len());
-    out.extend_from_slice(obj);
-    if out.len() % 2 != 0 {
-        out.push(b'\n');
+    for (k, m) in members.iter().enumerate() {
+        header(&mut out, &alloc::format!("{k}.o/"), m.len());
+        out.extend_from_slice(m);
+        if out.len() % 2 != 0 {
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+/// The global symbols an object defines (its `.symtab`'s).
+#[cfg(not(feature = "board"))]
+pub fn defined_globals(obj: &[u8]) -> Vec<Vec<u8>> {
+    syms_of(obj).into_iter().filter(|s| s.1 && s.2).map(|s| s.0).collect()
+}
+
+/// An object's named symbols: (name, global, defined).
+#[cfg(not(feature = "board"))]
+pub fn syms_of(obj: &[u8]) -> Vec<(Vec<u8>, bool, bool)> {
+    let w16 = |o: usize| u16::from_le_bytes([obj[o], obj[o + 1]]) as usize;
+    let w32 = |o: usize| u32::from_le_bytes([obj[o], obj[o + 1], obj[o + 2], obj[o + 3]]) as usize;
+    let mut out = Vec::new();
+    let (shoff, shnum) = (w32(0x20), w16(0x30));
+    for i in 0..shnum {
+        let sh = shoff + 40 * i;
+        if w32(sh + 4) != SHT_SYMTAB as usize {
+            continue;
+        }
+        let (off, size, link) = (w32(sh + 16), w32(sh + 20), w32(sh + 24));
+        let strs = w32(shoff + 40 * link + 16);
+        for s in (off..off + size).step_by(16) {
+            let (name, info, shndx) = (w32(s), obj[s + 12], w16(s + 14));
+            let n = &obj[strs + name..];
+            let n = &n[..n.iter().position(|&b| b == 0).unwrap_or(n.len())];
+            if !n.is_empty() && info & 15 != STT_SECTION {
+                out.push((n.to_vec(), info >> 4 == STB_GLOBAL, shndx != 0));
+            }
+        }
     }
     out
 }

@@ -310,30 +310,36 @@ pub struct SourceFile {
     pub name: String,
     /// Byte offset of the start of each line.
     pub line_starts: Vec<u32>,
+    /// Byte offset of each continuation byte of a multi-byte char, so
+    /// that a column (in chars) needn't count its line (empty for a
+    /// file without its source, an imported one).
+    pub cont: Vec<u32>,
 }
 
 impl SourceFile {
     pub fn new(name: String, src: &[u8]) -> SourceFile {
-        let mut line_starts = Vec::new();
+        let (mut line_starts, mut cont) = (Vec::new(), Vec::new());
         line_starts.push(0);
         for (i, &b) in src.iter().enumerate() {
             if b == b'\n' {
                 line_starts.push(i as u32 + 1);
+            } else if b & 0xc0 == 0x80 {
+                cont.push(i as u32);
             }
         }
-        SourceFile { name, line_starts }
+        SourceFile { name, line_starts, cont }
     }
     /// 1-based line and column (columns count chars, as rustc's do;
-    /// callers pass the line's bytes when they need that).
+    /// `src` is the file's source, which `new` was given).
     pub fn line_col(&self, src: &[u8], at: u32) -> (u32, u32) {
         let line = match self.line_starts.binary_search(&at) {
             Ok(i) => i,
             Err(i) => i - 1,
         };
-        let start = self.line_starts[line] as usize;
-        let at = (at as usize).min(src.len());
-        let col = src[start..at].iter().filter(|&&b| b & 0xc0 != 0x80).count();
-        (line as u32 + 1, col as u32 + 1)
+        let start = self.line_starts[line];
+        let at = at.min(src.len() as u32);
+        let before = |x: u32| self.cont.partition_point(|&p| p < x) as u32;
+        (line as u32 + 1, at - start - (before(at) - before(start)) + 1)
     }
 }
 

@@ -17,7 +17,7 @@ name = "rsc-host"
 path = "src/bin/host.rs"
 
 # the board binary: an ATRANS v3 program (build.rs links it with link-arm.x).
-# rsc/build.sh: cargo build --release --target thumbv7m-none-eabi --features board --bin rsc
+# rsc/build.sh: cargo build --release --target thumbv7m-none-eabi --no-default-features --features board --bin rsc
 [[bin]]
 name = "rsc"
 path = "src/bin/rsc/main.rs"
@@ -31,7 +31,10 @@ default = ["v0"]
 board = []
 # lowering v0 (every local in a frame slot): `-Z regalloc=off`, the reference
 # path, and the fallback for a body the LIR doesn't take. Without it those
-# are errors ("not in this build"); the board keeps it for now.
+# are errors ("not in this build"). Host only: the board build leaves it out
+# (2026-11-29, -24 KiB of text; no run-pass, fuzz-found, std-tests or
+# borrowck program needs the fallback), and `board` turns it off even when
+# it is given, so `--features board` alone builds the same binary.
 v0 = []
 
 [dependencies]
