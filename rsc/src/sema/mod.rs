@@ -558,6 +558,9 @@ pub struct Sema {
     /// The fn whose body is being checked: its parameters' names in
     /// diagnostics (G59).
     pub cur_fn: Option<FnId>,
+    /// G77: each fn parameter that is a pattern: (fn, its index among the
+    /// params (`self` counted), the pattern's span).
+    pub param_pats: Vec<(FnId, u32, Sp)>,
     /// `std::cmp::PartialOrd`, `Ord` and `Ordering`.
     pub pord_trait: Option<u32>,
     pub ord_trait: Option<u32>,
@@ -709,6 +712,7 @@ impl Sema {
             closure_obligs: Vec::new(),
             opaques: Vec::new(),
             cur_fn: None,
+            param_pats: Vec::new(),
             impl_params: Vec::new(),
             aliases: Vec::new(),
             adt_bounds: Vec::new(),

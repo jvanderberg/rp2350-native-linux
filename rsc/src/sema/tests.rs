@@ -2466,6 +2466,15 @@ fn try_parse_from() {
     assert_eq!(codes(bad), ["E0277"]);
 }
 
+/// G77: patterns in fn parameters bind as a closure's; a mismatched
+/// one is E0308.
+#[test]
+fn fn_param_patterns() {
+    let ok = "struct P { x: i32 }\nfn f(&(a, b): &(i32, i32), P { x }: P) -> i32 { a + b + x }\nfn main() { let _ = f(&(1, 2), P { x: 3 }); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    assert_eq!(codes("fn f((a, b): u8) -> u8 { a }\nfn main() {}").first().map(|s| s.as_str()), Some("E0308"));
+}
+
 /// `as` between an integer and a thin raw pointer, both ways; a fat one
 /// (`*const [u8]`) is E0606, as in rustc.
 #[test]

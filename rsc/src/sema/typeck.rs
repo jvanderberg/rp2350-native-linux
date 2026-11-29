@@ -122,8 +122,10 @@ pub struct Tables {
     pub vars: Vec<VarInfo>,
     /// By macro index.
     pub fmts: Vec<(u32, FmtPlan)>,
-    /// Variables of the parameters, in order (None for `_`).
+    /// Variables of the parameters, in order (None for `_` and a pattern).
     pub params: Vec<Option<VarId>>,
+    /// G77: the parameters that are patterns, (index, pattern).
+    pub param_pats: Vec<(u32, PatId)>,
     /// Labels and loops: for each break/continue expr, the loop expr.
     pub targets: Vec<(u32, ExprId)>,
     /// The type arguments of each call of a generic method, by the method
@@ -190,6 +192,7 @@ impl Tables {
         self.vars.clear();
         self.fmts.clear();
         self.params.clear();
+        self.param_pats.clear();
         self.targets.clear();
         self.margs.clear();
         self.muts.clear();
@@ -324,6 +327,13 @@ impl Sema {
         let ed = self.opts.edition;
         let d0 = self.diags.len();
         let e = crate::syntax::parse_body(&self.srcs[file.0 as usize], sp, file, ed, ast, &mut self.sy, &mut self.diags);
+        // G77: its parameters' patterns, into the body's Ast
+        let mut pats = Vec::new();
+        for (_, i, psp) in self.param_pats.iter().filter(|x| x.0 == f).copied().collect::<Vec<_>>() {
+            if let Some(p) = crate::syntax::parse_pat(&self.srcs[file.0 as usize], psp, file, ed, ast, &mut self.sy, &mut self.diags) {
+                pats.push((i, p));
+            }
+        }
         // this body's parse errors (earlier bodies' errors don't stop it)
         if crate::syntax::has_errors(&self.diags[d0..]) {
             self.errors += 1;
@@ -335,6 +345,7 @@ impl Sema {
         let errors0 = self.errors;
         {
             let mut ck = Ck::new(self, ast, &mut tables, f);
+            ck.t.param_pats = pats;
             ck.check_body(f, e);
             let mut inf = core::mem::take(&mut ck.inf);
             inf.trim();
@@ -548,6 +559,10 @@ impl<'a> Ck<'a> {
             let bs = self.s.opaques[k].1.clone();
             self.bound_obligs(self.ast[body].sp, Some(v), &bs, &[]);
             self.ret = v;
+        }
+        // G77: the patterns, bound as a closure's
+        for (i, p) in self.t.param_pats.clone() {
+            self.pat_top(p, params[i as usize], false);
         }
         let ret = self.ret;
         self.expr_coerce(body, ret);

@@ -164,6 +164,10 @@ pub fn build_fn(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, e: ExprId) -> Body
     }
     b.body.arg_count = params.len() as u32;
     b.push_scope();
+    // G77: the parameters that are patterns, bound from their locals
+    for &(i, p) in t.param_pats.iter() {
+        b.irrefutable(p, Place::local(Local(1 + i)), span);
+    }
     b.expr_into(Place::local(RETURN_PLACE), e);
     let end = Sp { lo: span.hi.saturating_sub(1), hi: span.hi };
     b.pop_scope(end);

@@ -2282,6 +2282,11 @@ impl Sema {
                     ParamInfo { name: Some(name), mutable: mutbl == Mutability::Mut, sp: pat.sp }
                 }
                 PatKind::Wild => ParamInfo { name: None, mutable: false, sp: pat.sp },
+                // G77: a pattern, parsed and bound with the body
+                _ if decl.body.is_some() => {
+                    self.param_pats.push((f, infos.len() as u32, pat.sp));
+                    ParamInfo { name: None, mutable: false, sp: pat.sp }
+                }
                 _ => {
                     self.unsupported(file, pat.sp, "a pattern in a parameter");
                     ParamInfo { name: None, mutable: false, sp: pat.sp }
