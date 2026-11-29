@@ -16,7 +16,7 @@ pub struct String {
 }
 
 /// `c` as UTF-8 into `b`: its length.
-fn encode_utf8(c: u32, b: &mut [u8; 4]) -> usize {
+pub(crate) fn encode_utf8(c: u32, b: &mut [u8; 4]) -> usize {
     if c < 0x80 {
         b[0] = c as u8;
         return 1;

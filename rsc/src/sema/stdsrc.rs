@@ -74,6 +74,7 @@ pub static STD_FILES: &[(&str, &[u8])] = &[];
 #[cfg(not(feature = "board"))]
 pub static STD_FILES: &[(&str, &[u8])] = &[
     ("boxed", squeezed!(include_bytes!("../../std/boxed.rs"))),
+    ("fmt", squeezed!(include_bytes!("../../std/fmt.rs"))),
     ("mem", squeezed!(include_bytes!("../../std/mem.rs"))),
     ("option", squeezed!(include_bytes!("../../std/option.rs"))),
     ("prelude", squeezed!(include_bytes!("../../std/prelude.rs"))),

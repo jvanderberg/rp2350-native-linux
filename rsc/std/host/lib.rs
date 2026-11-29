@@ -20,6 +20,7 @@ macro_rules! format {
 
 #[path = "../boxed.rs"]
 pub mod boxed;
+// (`fmt.rs` is rsc-only: this crate's fmt is core's, fmt.rs below.)
 #[path = "../mem.rs"]
 pub mod mem;
 #[path = "../option.rs"]
