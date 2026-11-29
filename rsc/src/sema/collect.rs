@@ -1950,7 +1950,8 @@ impl Sema {
         let self_ty = impl_self.filter(|&t| self.slot_count(t) as usize == self_slots.len()).map(|t| (t, self_slots.to_vec()));
         if !names.is_empty() || !self_slots.is_empty() {
             let self_slots = self_slots.to_vec();
-            self.fninfo[f.0 as usize].lts = Some(alloc::boxed::Box::new(FnLts { names, self_slots }));
+            let impl_lts = il.map_or(0, |i| i.names.len() as u32);
+            self.fninfo[f.0 as usize].lts = Some(alloc::boxed::Box::new(FnLts { names, self_slots, impl_lts }));
         }
         Some(crate::ty::SigRegions { count, refs, bounds, elided, param_bounds, self_ty })
     }
@@ -2096,6 +2097,44 @@ impl Sema {
         } else {
             Some(refs)
         }
+    }
+
+    /// What a call's generic arguments `ga` (`f::<'a, &'b T>`, `x.m::<T>()`)
+    /// name, for `callee` instantiated at `targs` (all its type
+    /// parameters, the impl's first): AscribeCall's `lts` (per callee
+    /// lifetime up to the last written: the impl's free, then the ones
+    /// written, its own) and `targs` (per type parameter, its slots;
+    /// u32::MAX where none is written). None if no lifetime is named.
+    pub fn ascribe_call(&mut self, ast: &Ast, ga: Option<ast::GenericArgsId>, callee: FnId, targs: &[TyId], f: FnId, file: FileId) -> Option<(Vec<u32>, Vec<Vec<u32>>)> {
+        let GenericArgs::Angle(l) = ast[ga?] else { return None };
+        // the impl's lifetimes free; borrowck ignores any past its count
+        let k = self.fninfo[callee.0 as usize].lts.as_ref().map_or(0, |b| b.impl_lts) as usize;
+        let mut n = self.fninfo[callee.0 as usize].parent_generics as usize;
+        let mut out = alloc::vec![u32::MAX; k];
+        let mut ta: Vec<Vec<u32>> = targs.iter().map(|&t| alloc::vec![u32::MAX; self.slot_count(t) as usize]).collect();
+        let mut named = false;
+        for g in ast.list(l) {
+            match *g {
+                GenericArg::Lifetime(x) => {
+                    // the caller's lifetime written: 0 `'static`, n its n-th
+                    let names = self.fninfo[f.0 as usize].lts.as_ref().map_or(&[][..], |b| &b.names[..]);
+                    let v = if x == sym::STATIC_LT { Some(0) } else { names.iter().rposition(|&y| y == x).map(|i| i as u32 + 1) };
+                    named |= v.is_some();
+                    out.push(v.unwrap_or(u32::MAX));
+                }
+                GenericArg::Type(x) => {
+                    if let Some(&t) = targs.get(n) {
+                        if let Some(s) = self.ascribe_slots(ast, x, t, f, file) {
+                            ta[n] = s;
+                            named = true;
+                        }
+                    }
+                    n += 1;
+                }
+                _ => {}
+            }
+        }
+        if named { Some((out, ta)) } else { None }
     }
 
     fn undeclared_lt(&mut self, file: FileId, sp: Sp, l: Sym) {

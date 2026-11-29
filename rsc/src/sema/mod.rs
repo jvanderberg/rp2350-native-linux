@@ -308,6 +308,8 @@ pub struct FnInfo {
 pub struct FnLts {
     pub names: Vec<Sym>,
     pub self_slots: Vec<u32>,
+    /// How many of `names` are the impl's (they come first).
+    pub impl_lts: u32,
 }
 
 #[derive(Clone, Debug)]
