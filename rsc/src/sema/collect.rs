@@ -112,13 +112,7 @@ impl Sema {
         self.define_items(ast, &items, root_scope, "", pf.file, false, &mut pend);
         self.finish_items(ast, &mut pend);
         self.check_derives(a0);
-        // a static is evaluated (and its errors reported) used or not, as
-        // rustc does; its data is made on first use
-        for c in c0..self.consts.len() {
-            if self.consts[c].is_static {
-                self.const_value(ConstId(c as u32));
-            }
-        }
+        self.eval_new_consts(c0, true);
         // fn main
         let main = self.sy.intern(b"main");
         match self.lookup_in(root_scope, main, Ns::Value) {
@@ -488,9 +482,27 @@ impl Sema {
         let m = self.module_of(parent);
         let sc = self.new_scope(Some(parent), m);
         let mut pend = Pending::default();
+        let c0 = self.consts.len();
         self.define_items(ast, items, sc, prefix, file, true, &mut pend);
         self.finish_items(ast, &mut pend);
+        self.eval_new_consts(c0, false);
         sc
+    }
+
+    /// Statics and consts from `c0` on, evaluated (and their errors
+    /// reported) used or not, as rustc does; a static's data is made on
+    /// first use. Associated consts (with a Self type) wait for a use, and
+    /// so does one rsc can't evaluate (its "not supported" waits for it),
+    /// but for a `root` static (always evaluated so, as before).
+    fn eval_new_consts(&mut self, c0: usize, root: bool) {
+        for c in c0..self.consts.len() {
+            let ci = &self.consts[c];
+            if ci.body.is_some() && (ci.is_static || ci.self_ty.is_none()) && matches!(ci.val, CState::Todo) {
+                self.const_defer = !(root && ci.is_static) as u8;
+                self.const_value(ConstId(c as u32));
+                self.const_defer = 0;
+            }
+        }
     }
 
     fn finish_items(&mut self, ast: &Ast, pend: &mut Pending) {

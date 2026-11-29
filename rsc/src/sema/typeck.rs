@@ -1472,6 +1472,25 @@ impl<'a> Ck<'a> {
             .collect()
     }
 
+    /// Of several `hits`, the impls whose whole header unifies with `t` and
+    /// `args`, each tried on a copy of the variables (`impls_for` matches
+    /// each position alone: `impl<T> From<T> for T` may match `S:
+    /// From<Option<_>>`, but doesn't unify).
+    fn unifying(&mut self, hits: Vec<usize>, t: TyId, args: &[TyId]) -> Vec<usize> {
+        if hits.len() < 2 {
+            return hits;
+        }
+        let saved = self.inf.clone();
+        let mut out = Vec::new();
+        for i in hits {
+            if self.impl_at(i, t, args).2 {
+                out.push(i);
+            }
+            self.inf = saved.clone();
+        }
+        out
+    }
+
     /// Impl `i` at fresh variables: its self type unified with `t`, its
     /// trait arguments with `args` (as many as there are). The variables,
     /// the trait arguments, and whether all unified.
@@ -1853,7 +1872,8 @@ impl<'a> Ck<'a> {
         let args: Vec<ExprId> = self.ast.list(mc.args).to_vec();
         let rt = self.expr(mc.recv, None);
         // a receiver still inferred (`Deref::deref(x).m()`: `&?Target`):
-        // the pending obligations first (a projection fixes it)
+        // the pending obligations first (a projection fixes it); a field's
+        // base too
         if self.inf.has_vars(&self.s.tcx, rt) && !self.obligs.is_empty() {
             self.select_pending();
         }
@@ -2030,6 +2050,10 @@ impl<'a> Ck<'a> {
 
     fn field(&mut self, e: ExprId, base: ExprId, m: Member) -> TyId {
         let bt = self.expr(base, None);
+        // as a method's receiver (`Deref::deref(&w).x`)
+        if self.inf.has_vars(&self.s.tcx, bt) && !self.obligs.is_empty() {
+            self.select_pending();
+        }
         let steps = self.autoderef(bt);
         for (i, &st) in steps.iter().enumerate() {
             let found = match (self.kind_of(st), m) {
@@ -3094,30 +3118,38 @@ impl<'a> Ck<'a> {
     }
 
     /// The bounds of generic `f` at `args`, as obligations of this call.
-    /// Trait arguments still unknown in an obligation whose Self is known
-    /// (`Tr::m(x, ..)`, where Self comes from the argument): from the one
-    /// where-clause bound on that Self, else from the one impl that may
-    /// match, as rustc's selection. Each obligation is tried once; a
-    /// round that decided something tries the rest again.
+    /// Types still unknown in an obligation whose Self is known (at its
+    /// head): from the one where-clause bound on that Self, else from the
+    /// one impl that unifies, as rustc's selection; a selected impl's own
+    /// where-clauses are selected in turn (`None.into()`: the blanket
+    /// `impl<T, U: From<T>> Into<U> for T` gives `S: From<Option<?T>>`,
+    /// which decides `?T`), for inference only (the obligations are
+    /// checked as a whole later). Each obligation is tried once; a round
+    /// that decided something tries the rest again.
     fn select_pending(&mut self) {
-        let mut tried = alloc::vec![false; self.obligs.len()];
+        let mut list: Vec<(TyId, u32, Vec<TyId>)> = self.obligs.iter().map(|o| (o.1, o.2, o.3.clone())).collect();
+        let mut tried = alloc::vec![false; list.len()];
         loop {
             let mut progress = false;
-            for k in 0..self.obligs.len() {
+            let mut k = 0;
+            while k < list.len() {
+                let (t, tr, args) = list[k].clone();
                 if tried[k] {
-                    continue;
-                }
-                let (_, t, tr, args) = self.obligs[k].clone();
-                if !args.iter().any(|&a| self.inf.has_vars(&self.s.tcx, a)) {
-                    tried[k] = true;
+                    k += 1;
                     continue;
                 }
                 let st = self.sh(t);
                 if is_var(st) {
+                    k += 1;
                     continue;
                 }
                 tried[k] = true;
-                if !self.inf.has_vars(&self.s.tcx, st) {
+                k += 1;
+                let has_vars = self.inf.has_vars(&self.s.tcx, st);
+                if !has_vars && !args.iter().any(|&a| self.inf.has_vars(&self.s.tcx, a)) {
+                    continue;
+                }
+                if !has_vars {
                     let rt = self.inf.resolve(&mut self.s.tcx, st, st);
                     let envs: Vec<Vec<TyId>> = self.env.iter().filter(|b| b.tr == tr && b.ty == rt).map(|b| b.args.clone()).collect();
                     if let [ea] = &envs[..] {
@@ -3134,7 +3166,8 @@ impl<'a> Ck<'a> {
                 // the impls that may apply, by Self and by the trait's
                 // arguments (`PartialEq::eq(&a, &None)`: Rhs `Option<?T>`)
                 let hits = self.impls_for(tr, st, &args);
-                if hits.is_empty() && Some(tr) == self.s.peq_trait && args.len() == 1 && !self.inf.has_vars(&self.s.tcx, st) {
+                let hits = self.unifying(hits, t, &args);
+                if hits.is_empty() && Some(tr) == self.s.peq_trait && args.len() == 1 && !has_vars {
                     // the compiler-known `PartialEq<Self>` (derived, tuples, ..)
                     let rt = self.inf.resolve(&mut self.s.tcx, st, st);
                     if self.s.implements(rt, tr, &[rt], &self.env, self.copy) {
@@ -3144,7 +3177,12 @@ impl<'a> Ck<'a> {
                     continue;
                 }
                 if let [i] = hits[..] {
-                    self.impl_at(i, t, &args);
+                    let iv = self.impl_at(i, t, &args).0;
+                    for b in self.s.impls[i].bounds.clone() {
+                        let a = b.args.iter().map(|&x| self.s.tcx.subst(x, &iv)).collect();
+                        list.push((self.s.tcx.subst(b.ty, &iv), b.tr, a));
+                        tried.push(false);
+                    }
                     progress = true;
                 }
             }

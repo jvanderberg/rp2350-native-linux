@@ -35,7 +35,7 @@ struct Var {
     val: Option<TyId>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Infer {
     vars: Vec<Var>,
 }

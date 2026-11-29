@@ -466,6 +466,9 @@ pub struct Sema {
     pub default_trait: Option<u32>,
     pub from_trait: Option<u32>,
     pub into_trait: Option<u32>,
+    /// Evaluating the consts no one used yet: 1, and 2 once one of them
+    /// reached a form rsc doesn't support (reported only on a use).
+    pub const_defer: u8,
     /// `std::cmp::PartialEq` and `Eq`.
     pub peq_trait: Option<u32>,
     pub eq_trait: Option<u32>,
@@ -604,6 +607,7 @@ impl Sema {
             default_trait: None,
             from_trait: None,
             into_trait: None,
+            const_defer: 0,
             peq_trait: None,
             eq_trait: None,
             assoc_env: Vec::new(),
@@ -699,6 +703,10 @@ impl Sema {
     }
 
     pub fn unsupported(&mut self, file: FileId, sp: Sp, what: &str) {
+        if self.const_defer != 0 {
+            self.const_defer = 2;
+            return;
+        }
         self.error(file, sp, None, cat(&[what, " is not supported in rsc"]));
     }
 
