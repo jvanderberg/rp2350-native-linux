@@ -191,7 +191,7 @@ pub enum UnOp {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CastKind {
-    /// Between integer types (and bool/char to integer, u8 to char).
+    /// Between integer types (and bool/char to integer, u8 or u32 to char).
     IntToInt,
     IntToFloat,
     /// Saturating, NaN to 0 (rsrt.h's rs_f*_to_* helpers).
