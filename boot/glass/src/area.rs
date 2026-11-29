@@ -26,7 +26,8 @@
 //! | 0x100 | the grid: `GRID_CELLS` u16 cells, row by row | Linux |
 //! | 0x4100 | the font: `FONT_GLYPHS` glyphs of `FONT_ROWS` u16 rows | Linux |
 //! | 0x8100 | the colour pairs: `PAIRS` u32s, fg << 16 \| bg, RGB565 | Linux |
-//! | 0x8500 | core 1's: its vector table, the DMA list, the blanking lines, the stream | core 1 |
+//! | 0x8500 | nothing: core 1's part starts on the next page, past what /dev/glass maps | |
+//! | 0x9000 | core 1's: its vector table, the DMA list, the blanking lines, the stream | core 1 |
 //!
 //! "Linux" is the kernel's console driver, or a program that has the
 //! console in graphics mode and the area mapped (/dev/glass).
@@ -93,28 +94,33 @@ const _: () = assert!(PAIRS_OFF + 4 * PAIRS == SHARED as usize);
 
 // ---- core 1's part -----------------------------------------------------------------
 
+/// Where core 1's part starts: the page after the shared part, so a
+/// program's mapping of the shared part (/dev/glass, whole pages) can't
+/// reach it.
+pub const CORE1: usize = 0x9000;
 /// Core 1's vector table while the display runs (512-byte aligned: 68
 /// entries round up to 128).
-pub const VTOR: usize = 0x8600;
+pub const VTOR: usize = CORE1;
 pub const VTOR_WORDS: usize = 16 + 52;
 /// The DMA control list (`list`): 16 bytes a block.
-pub const LIST: usize = 0x8800;
+pub const LIST: usize = 0x9200;
 pub const LIST_MAX_BLOCKS: usize = 128;
 /// The blanking lines: `BLANK_OFF_LINES` copies of the line outside the
 /// vertical sync, then `BLANK_ON_LINES` of the line inside it.
-pub const BLANK: usize = 0x9000;
+pub const BLANK: usize = 0x9a00;
 pub const BLANK_OFF_LINES: usize = 40;
 pub const BLANK_ON_LINES: usize = 10;
 /// The list's start address, which the last block copies back into the
 /// control channel's read address.
-pub const WRAP: usize = 0x9600;
+pub const WRAP: usize = 0xa000;
 /// The ring of stream words (`pio`) that a DMA channel feeds the PIO:
 /// aligned to its size, for the DMA's read ring.
 pub const STREAM: usize = 0xc000;
 pub const STREAM_BITS: u32 = 14;
 pub const STREAM_BYTES: usize = 1 << STREAM_BITS;
 
-const _: () = assert!(VTOR.is_multiple_of(512) && VTOR >= SHARED as usize && VTOR + 4 * VTOR_WORDS <= LIST);
+const _: () = assert!(CORE1.is_multiple_of(4096) && CORE1 >= SHARED as usize);
+const _: () = assert!(VTOR.is_multiple_of(512) && VTOR >= CORE1 && VTOR + 4 * VTOR_WORDS <= LIST);
 const _: () = assert!(LIST + 16 * LIST_MAX_BLOCKS <= BLANK);
 const _: () = assert!(BLANK + 4 * crate::hstx::BLANK_WORDS * (BLANK_OFF_LINES + BLANK_ON_LINES) <= WRAP);
 const _: () = assert!(WRAP + 4 <= STREAM && STREAM.is_multiple_of(STREAM_BYTES) && STREAM + STREAM_BYTES == SIZE as usize);

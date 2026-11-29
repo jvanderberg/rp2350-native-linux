@@ -188,7 +188,8 @@ Linux's: a header (the mode, the modes there are, a mode change and its
 acknowledgement, the grid's shape and cell size, the cursor, a blank
 flag), the grid (each cell a glyph and a colour pair: the console's VGA
 cells as they are), the font and the 256 colour pairs (foreground and
-background, RGB565). The rest is core 1's: its vector table, the DMA list,
+background, RGB565). Core 1's part starts on the next page, 0x9000, out
+of reach of a program's mapping: its vector table, the DMA list,
 the blanking lines and a ring of words for the PIO. While a program has
 the console in graphics mode (KDSETMODE), the console driver leaves the
 area alone and the program writes it, through `/dev/glass` (mmap): that is

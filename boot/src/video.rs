@@ -26,7 +26,7 @@
 //! again (`poll`): all the modes have the same CPU speed.
 
 use core::ptr::{addr_of, addr_of_mut};
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicBool, Ordering, fence};
 
 use crate::io::{rd, wr};
 use crate::pins;
@@ -144,6 +144,10 @@ static mut SYS_HZ: u32 = 0;
 static mut RUNNING: bool = false;
 /// Frames shown, kept here and copied to the area's header.
 static mut FRAMES: u32 = 0;
+/// The NMI found a frame out of step: core 1's loop (`poll`) restarts the
+/// display. Not the NMI itself: `stop` and `run` are in flash, which the
+/// NMI may not touch (it runs while Linux writes flash).
+static RESTART: AtomicBool = AtomicBool::new(false);
 /// The block the last NMI drew for (`usize::MAX`: none yet).
 static mut LAST_TARGET: usize = usize::MAX;
 /// How many times the NMI reads the control channel waiting for it to
@@ -372,17 +376,14 @@ fn pio_nmi(m: &'static Mode, target: usize, dbg: &mut [u32; 10], list_addr: u32)
         // No line of the PIO's is being sent. A frame that came out short
         // (the FIFO read empty) or long (words left over) sent the HSTX
         // words out of step, which it doesn't recover from (core 1 missed
-        // its blocks: a debugger's halt, say): start the display again.
+        // its blocks: a debugger's halt, say): core 1's loop starts the
+        // display again (`poll`).
         let under = rd(p::FDEBUG) & p::FDEBUG_RXUNDER1 != 0;
         let left = rd(p::FSTAT) & p::FSTAT_RXEMPTY1 == 0;
         wr(p::FDEBUG, p::FDEBUG_RXUNDER1);
-        if under || left {
+        if (under || left) && !RESTART.swap(true, Ordering::Relaxed) {
             dbg[8] += 1;
             dbg_put(dbg, 8);
-            let display = rd(BASE + area::MODE_OFF) as u8;
-            stop();
-            run(m, display, true);
-            return;
         }
         // start the stream over, with the cell width of the frame to come
         y_stop();
@@ -393,10 +394,11 @@ fn pio_nmi(m: &'static Mode, target: usize, dbg: &mut [u32; 10], list_addr: u32)
         return;
     }
     let Some(k) = list::active_part(m, target) else { return };
-    // a font change mid-frame: black until the next frame sets SM1 up for it
-    let same_cw = screen.text.is_none_or(|t| t.cw == st.cw);
-    let cols = screen.text.map_or(0, |t| t.cols).max(w / 4);
-    let need = pio::max_line_words(cols) + 4;
+    // a font change mid-frame: black until the next frame sets SM1 up for
+    // it; a font too narrow for the mode's speed: black (`pio::keeps_up`)
+    let fits = screen.text.is_none_or(|t| t.cw == st.cw && pio::keeps_up(t.cw, m.hstx_div));
+    // the most words a line can take, and the halt
+    let need = screen.text.map_or(pio::PATTERN_LINE_WORDS, |t| pio::max_line_words(t.cols)) + 1;
     let ring = BASE + area::STREAM;
     let mut out = Out { buf: ring as *mut u32, mask: p::RING_WORDS - 1, pos: st.pos };
     let t0 = rd(TIMERAWL);
@@ -415,7 +417,7 @@ fn pio_nmi(m: &'static Mode, target: usize, dbg: &mut [u32; 10], list_addr: u32)
         let room = p::RING_WORDS - 1 - unread;
         over = over || rd(TIMERAWL).wrapping_sub(t0) > budget;
         short = short || room < need;
-        if over || short || !same_cw {
+        if over || short || !fits {
             pio::black_line(w, &st.hdr, &mut out);
         } else {
             screen.stream_line(w, h, k * LINES_PER_BLOCK + i, &st.hdr, &mut out);
@@ -488,9 +490,22 @@ fn stop() {
 /// (`glass::area`), done between two blocks.
 #[inline(always)]
 pub fn poll() {
+    if RESTART.swap(false, Ordering::Relaxed) {
+        restart();
+    }
     let req = rd(BASE + area::REQUEST_OFF);
     if req >> 16 != rd(BASE + area::ACK_OFF) >> 16 {
         change(req);
+    }
+}
+
+/// The display started again in its mode, after a frame out of step.
+#[inline(never)]
+fn restart() {
+    let display = rd(BASE + area::MODE_OFF) as u8;
+    if let Some(m) = glass::mode::by_config(display) {
+        stop();
+        run(m, display, true);
     }
 }
 

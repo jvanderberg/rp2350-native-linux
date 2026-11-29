@@ -610,8 +610,11 @@ async fn run(pwr: Pwr, spi: PioSpi, creds: Option<Creds>) {
                     // failed join can leave the interface up, and the next
                     // join's first commands need it down (the chip refused
                     // them with BCME_NOTDOWN, -5; cyw43 then panicked).
+                    // Bounded: a chip that doesn't answer mustn't stop the
+                    // retries.
                     if e != 1002 {
-                        control.leave().await;
+                        let leave = control.leave();
+                        let _ = embassy_time::with_timeout(embassy_time::Duration::from_secs(2), leave).await;
                     }
                     io::wr(io::NET_JOIN_FAILS, io::rd(io::NET_JOIN_FAILS) + 1);
                     // 1000 not found, 1001 authentication, 1002 timed out,

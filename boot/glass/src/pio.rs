@@ -69,15 +69,33 @@ pub const HALT: u32 = 19 << 16;
 
 /// SHIFTCTRL for cells `cw` pixels wide: pull threshold 16 + cw, push
 /// threshold 32 with autopush, OUT shifting left (MSB first), IN right.
+/// (Inlined: core 1's NMI calls it, and it must not run from flash.)
+#[inline(always)]
 pub const fn shiftctrl(cw: usize) -> u32 {
     ((16 + cw as u32) & 31) << 25 | 1 << 18 | 1 << 16
 }
 
-/// The most words one line's stream takes, for `cols` cells.
+/// The most words one line's stream takes, for `cols` cells (inlined, as
+/// `shiftctrl`).
+#[inline(always)]
 pub const fn max_line_words(cols: usize) -> usize {
     // header, margins (colours and a run each), each cell's colours and glyph
     1 + crate::hstx::HEADER_WORDS + 3 + 3 + 3 * cols
 }
+
+/// Whether the state machine keeps up with cells `cw` wide when clk_hstx
+/// is clk_sys / `hstx_div`, at worst (new colours at every cell). A cell
+/// takes it 3 + 3 * cw cycles (its glyph word, a pixel each), new colours
+/// 7 more, plus 2 to spare; the HSTX takes a pixel each 5 * hstx_div
+/// cycles. So 6 pixels or more at hstx_div 1, 2 or more at 2.
+#[inline(always)]
+pub const fn keeps_up(cw: usize, hstx_div: u8) -> bool {
+    12 + 3 * cw <= 5 * hstx_div as usize * cw
+}
+
+/// The most words a line of the test pattern takes: a run for each of
+/// the 16 bars and the frame's two edges, and the header.
+pub const PATTERN_LINE_WORDS: usize = 1 + crate::hstx::HEADER_WORDS + 3 * 18;
 
 /// RGB332 as RGB565, the low bits of each channel zero: the HSTX's lanes
 /// then get the same bytes, and send the same TMDS symbols, as from RGB332
@@ -348,7 +366,8 @@ mod tests {
         for y in 0..height {
             let p = out.pos;
             s.stream_line(width, height, y, hdr, &mut out);
-            assert!(out.pos - p <= max_line_words(cols.max(width / 4)), "line {y}: {} words", out.pos - p);
+            let most = if s.text.is_some() { max_line_words(cols) } else { PATTERN_LINE_WORDS };
+            assert!(out.pos - p <= most, "line {y}: {} words", out.pos - p);
         }
         out.put(HALT);
         // what a halted machine was still given changes nothing
@@ -495,6 +514,12 @@ mod tests {
         let px = reference(&s, 640, 480);
         assert_eq!(px[0], rgb565_of_332(VGA_PALETTE[15]));
         assert_eq!(px[640 + 7], rgb565_of_332(VGA_PALETTE[1]));
+    }
+
+    #[test]
+    fn keeping_up() {
+        assert!(!keeps_up(5, 1) && keeps_up(6, 1) && keeps_up(8, 1));
+        assert!(!keeps_up(1, 2) && keeps_up(2, 2) && keeps_up(1, 3));
     }
 
     #[test]

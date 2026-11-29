@@ -697,7 +697,7 @@ static void console_restore(void)
     memset(&m, 0, sizeof m);
     m.mode = VT_AUTO;
     ioctl(tty, VT_SETMODE, &m);
-    ioctl(tty, KDSETMODE, saved_kd);
+    ioctl(tty, KDSETMODE, KD_TEXT);     /* never leave the console dark */
     tcsetattr(tty, TCSAFLUSH, &saved_tio);
 }
 
@@ -856,7 +856,7 @@ static int run(char **cmd, int console)
     sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
-    vt_init(&vt, rows, cols, NULL, 0, 256 * 1024);
+    vt_init(&vt, rows, cols, NULL, 0, 0);  /* no scrollback: RAM */
     vt.reply = reply;
     if (start(cmd) != 0) {
         perror("glassterm: pseudo-terminal");
@@ -896,7 +896,8 @@ static int run(char **cmd, int console)
         }
         if (got_winch) {
             got_winch = 0;
-            redraw();
+            if (active)                 /* another console has the display */
+                redraw();
         }
         if (p[0].revents & POLLIN) {
             ssize_t r = read(tty, buf, sizeof buf);
