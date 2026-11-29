@@ -155,6 +155,14 @@ reachable for borrowck.
 reject): rsc E0716 at 25:22 for `let slice = &mut [(0, 0)][..];`, whose
 temporary rustc extends to the enclosing block.
 
+### std-lite impls a derive needs (H)
+
+Two false rejects since derive requirements are checked where the type is
+defined (E, 8d5b207): `rustc_borrowck_borrowck_multiple_borrows_interior_boxes`
+(derive(Clone) over `Option<Box<Foo>>` needs `impl<T: Clone> Clone for Box<T>`)
+and `rustc_pattern_issue_110508` (derive(PartialEq, Eq) over `Vec<()>` needs
+PartialEq/Eq for `Vec<T>`). Both go when std-lite has those impls.
+
 ## Borrowck's own
 
 - E0713 (a borrow that is returned, or must outlive the function, out of a
