@@ -966,6 +966,10 @@ fn write_string() {
     // write_char provided
     assert_eq!(codes("use std::fmt::Write;\nstruct C;\nimpl Write for C { fn write_str(&mut self, _s: &str) -> std::fmt::Result { Ok(()) } }\nfn main() { let _ = C.write_char('x'); }"), [] as [&str; 0]);
     assert_eq!(codes("use std::fmt::Write;\nstruct C;\nimpl Write for C {}\nfn main() {}"), ["E0046"]);
+    // String's impl (std/fmt.rs), by path, by method and through a bound
+    let by_path = "fn g<W: std::fmt::Write>(w: &mut W) -> std::fmt::Result { w.write_str(\"x\") }\nfn main() { let mut s = String::new(); let _ = std::fmt::Write::write_str(&mut s, \"a\"); let _ = std::fmt::Write::write_char(&mut s, 'b'); let _ = g(&mut s); }";
+    assert_eq!(codes(by_path), [] as [&str; 0]);
+    assert_eq!(codes(&std::format!("{w}fn main() {{ let mut s = String::new(); let _ = s.write_str(\"a\"); let _ = s.write_char('é'); }}")), [] as [&str; 0]);
     // (known divergence: no `Write` in scope is accepted, rustc's E0599)
     assert_eq!(codes("fn main() { let mut s = String::new(); let _ = write!(s, \"x\"); }"), [] as [&str; 0]);
     assert_eq!(codes(&std::format!("{w}fn main() {{ let mut n = 1; let _ = write!(n, \"x\"); }}")), ["-"]);
