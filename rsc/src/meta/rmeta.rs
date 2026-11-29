@@ -514,6 +514,16 @@ pub trait Pread {
     fn pread(&mut self, off: u64, buf: &mut [u8]) -> R<()>;
 }
 
+/// A reader behind a pointer (std.rmeta's: the file, or its bytes).
+impl<P: Pread + ?Sized> Pread for alloc::boxed::Box<P> {
+    fn len(&mut self) -> R<u64> {
+        (**self).len()
+    }
+    fn pread(&mut self, off: u64, buf: &mut [u8]) -> R<()> {
+        (**self).pread(off, buf)
+    }
+}
+
 /// A whole file in memory, owned.
 pub struct Owned(pub Vec<u8>);
 
@@ -667,8 +677,11 @@ impl<P: Pread> Rmeta<P> {
         if f >= self.nfns {
             return Ok(None);
         }
-        let e = self.body_ix + 4 * f as u64;
-        let (a, b) = (self.word(e)?, self.word(e + 4)?);
+        // both offsets in one read (one pread on the board)
+        let mut w = [0u8; 8];
+        self.p.pread(self.body_ix + 4 * f as u64, &mut w)?;
+        let a = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        let b = u32::from_le_bytes([w[4], w[5], w[6], w[7]]);
         if a == b {
             return Ok(None);
         }
@@ -686,6 +699,7 @@ impl<P: Pread> Rmeta<P> {
     /// for the blobs.
     pub fn import(&mut self, tcx: &mut Tcx, sy: &mut Interner) -> R<Remap> {
         let mut m = Remap::default();
+        // each section is dropped once decoded: the next is read only then
         let s = self.section(Sec::Strings)?;
         let mut r = Rd::new(&s);
         let n = r.count()?;
@@ -701,6 +715,7 @@ impl<P: Pread> Rmeta<P> {
             p.push_str(&utf8(r.bytes()?)?);
             m.prefixes.push(p);
         }
+        drop(s);
         let s = self.section(Sec::Files)?;
         let mut r = Rd::new(&s);
         let n = r.count()?;
@@ -725,14 +740,17 @@ impl<P: Pread> Rmeta<P> {
         let nc = cr.count()?;
         let c0 = tcx.closures.len() as u32;
         m.closures = (0..nc as u32).map(|i| ClosureId(c0 + i)).collect();
+        drop(s);
         let s = self.section(Sec::Tys)?;
         intern_tys(&s, tcx, &mut m)?;
+        drop(s);
         let s = self.section(Sec::Adts)?;
         let mut r = Rd::new(&s);
         for _ in 0..self.nadts {
             let a = get_adt(&mut r, &m)?;
             tcx.adts.push(a);
         }
+        drop(s);
         let s = self.section(Sec::AdtRegions)?;
         let mut r = Rd::new(&s);
         let n = r.count()?;
@@ -752,6 +770,7 @@ impl<P: Pread> Rmeta<P> {
             let bounds = get_pairs(&mut r)?;
             tcx.adt_regions.push(AdtRegions { adt, count, fields, bounds });
         }
+        drop(s);
         let s = self.section(Sec::Fns)?;
         let mut r = Rd::new(&s);
         for _ in 0..self.nfns {
@@ -782,6 +801,7 @@ impl<P: Pread> Rmeta<P> {
             }
             tcx.closures.push(ClosureDef { parent, body, kind, upvars, pending: false });
         }
+        drop((s, cs));
         let s = self.section(Sec::Data)?;
         let mut r = Rd::new(&s);
         let n = r.count()?;
@@ -794,6 +814,7 @@ impl<P: Pread> Rmeta<P> {
             let d = get_data(&mut r, &m)?;
             tcx.data.push(d);
         }
+        drop(s);
         let s = self.section(Sec::Lang)?;
         let mut r = Rd::new(&s);
         let mut l = [None; 5];

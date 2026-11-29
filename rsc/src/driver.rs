@@ -898,13 +898,32 @@ fn build(sys: &mut dyn Sys, opts: &Options, r: Result<(Vec<u8>, crate::codegen::
     st
 }
 
+/// std.rmeta, open: a read that fails (the file changed or went away
+/// mid-compile) is a truncated .rmeta.
+struct StdFile(alloc::boxed::Box<dyn crate::sys::FileAt>);
+
+impl crate::meta::Pread for StdFile {
+    fn len(&mut self) -> crate::meta::R<u64> {
+        Ok(self.0.len())
+    }
+    fn pread(&mut self, off: u64, buf: &mut [u8]) -> crate::meta::R<()> {
+        self.0.read_at(off, buf).map_err(|_| crate::meta::Error::Truncated)
+    }
+}
+
 /// std from RUNTIME/std.rmeta (docs/rsc-m5-rmeta.md section 2): this rsc
 /// build's, or an error naming the file (no fallback to the embedded std:
 /// that is `-Z std=source`).
 fn open_std(sys: &mut dyn Sys) -> Option<crate::meta::StdLib> {
     let p = join(&runtime_dir(sys), "std.rmeta");
-    let r = match sys.read_file(&p) {
-        Ok(b) => crate::meta::StdLib::open(b).map_err(|e| e.msg()),
+    // read at offsets where the system can (only what is decoded is in
+    // memory, and only while it is), else whole
+    let r = match sys.open_at(&p) {
+        Ok(f) => crate::meta::StdLib::open_reader(alloc::boxed::Box::new(StdFile(f))).map_err(|e| e.msg()),
+        Err(crate::sys::ENOSYS) => match sys.read_file(&p) {
+            Ok(b) => crate::meta::StdLib::open(b).map_err(|e| e.msg()),
+            Err(e) => Err(errno_text(e)),
+        },
         Err(e) => Err(errno_text(e)),
     };
     match r {

@@ -1,6 +1,8 @@
-//! std as a library (docs/rsc-m5-rmeta.md): `std.rmeta`, read whole, its
-//! tables imported into the user crate's `Tcx` and interner, and its
-//! generic bodies fetched by the reader's fn ids as mono needs them.
+//! std as a library (docs/rsc-m5-rmeta.md): `std.rmeta`, read through a
+//! [`Pread`] (the open file on the board: only the trailer, the sections
+//! while they are imported, and each body blob when mono needs it are in
+//! memory), its tables imported into the user crate's `Tcx` and
+//! interner, and its generic bodies fetched by the reader's fn ids.
 //! Workstream F; sema's side (the sema section, `Sema::import_std`) is H's.
 //!
 //! The import appends std's files, ADTs, fns and data after what the crate
@@ -10,16 +12,17 @@
 //! libstd.a), generic ones as `Local` (instantiated from their blobs), the
 //! runtime's as the `Extern`s std declared, under their own symbols.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use super::rmeta::{Owned, Rmeta, STD};
+use super::rmeta::{Owned, Pread, Rmeta, STD};
 use super::{decode_body, Error, Remap, R};
 use crate::ir::Body;
 use crate::syntax::intern::Interner;
 use crate::ty::{FnId, Tcx};
 
 pub struct StdLib {
-    rm: Rmeta<Owned>,
+    rm: Rmeta<Box<dyn Pread>>,
     /// std's ids (the writer's) to the crate's, once imported
     pub remap: Remap,
 }
@@ -29,7 +32,12 @@ impl StdLib {
     /// ([`Error::Format`]), marked std and written by this rsc build
     /// ([`Error::Stale`]).
     pub fn open(bytes: Vec<u8>) -> R<StdLib> {
-        let rm = Rmeta::open(Owned(bytes))?;
+        StdLib::open_reader(Box::new(Owned(bytes)))
+    }
+
+    /// Open `std.rmeta` through a reader (the file itself), as [`open`](StdLib::open).
+    pub fn open_reader(p: Box<dyn Pread>) -> R<StdLib> {
+        let rm = Rmeta::open(p)?;
         if rm.flags() & STD == 0 || rm.build() != super::BUILD_ID {
             return Err(Error::Stale);
         }
