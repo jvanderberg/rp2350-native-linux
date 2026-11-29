@@ -11,7 +11,7 @@ use super::*;
 use crate::syntax::Edition;
 
 fn opts() -> Options {
-    Options { edition: Edition::E2021, overflow_checks: true, probe: None }
+    Options { edition: Edition::E2021, overflow_checks: true, probe: None, all_std: false }
 }
 
 /// A crate with its bodies (collected from the sink).
