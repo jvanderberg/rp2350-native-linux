@@ -114,12 +114,6 @@ makes the call's instantiated lifetime k equal to the region written,
 `targs[n]` relates Param(n)'s fresh lifetimes to the slots written, as
 `Ascribe` does.
 
-### Temporary scopes (H)
-
-`rustc_borrowck_array_disjoint_borrows_issue_135671` (known, a false
-reject): rsc E0716 at 25:22 for `let slice = &mut [(0, 0)][..];`, whose
-temporary rustc extends to the enclosing block.
-
 ### std-lite impls a derive needs (H)
 
 A false reject since derive requirements are checked where the type is
