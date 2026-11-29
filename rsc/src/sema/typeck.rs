@@ -3232,8 +3232,9 @@ impl<'a> Ck<'a> {
             }
             let mut hit = self.s.impls.iter().any(|im| im.tr == tr && self.may_match(im.self_ty, st));
             let cmp = self.s.is_cmp_trait(tr);
+            let known = cmp || Some(tr) == self.s.clone_trait || Some(tr) == self.s.default_trait;
             let mut hint = None;
-            if !hit && (self.s.traits[tr as usize].fmt.is_some() || Some(tr) == self.s.clone_trait || cmp) && !self.inf.has_vars(&self.s.tcx, st) {
+            if !hit && (self.s.traits[tr as usize].fmt.is_some() || known) && !self.inf.has_vars(&self.s.tcx, st) {
                 let t = self.inf.resolve(&mut self.s.tcx, st, st);
                 // PartialEq and PartialOrd at `Rhs = Self`
                 let args: Vec<TyId> = if self.s.traits[tr as usize].generics == 1 { alloc::vec![t] } else { Vec::new() };
@@ -3241,7 +3242,7 @@ impl<'a> Ck<'a> {
                 if hit && !args.is_empty() {
                     hint = Some(args);
                 }
-            } else if !hit && (cmp || Some(tr) == self.s.clone_trait) && self.derived_head(tr, st) {
+            } else if !hit && known && self.derived_head(tr, st) {
                 // `Some(1).cmp(&None)`: a derived ADT, its arguments still
                 // inferred (the obligation checks them)
                 hit = true;
@@ -3261,7 +3262,7 @@ impl<'a> Ck<'a> {
         let Some(TyKind::Adt(a, _)) = self.kind_of(t) else { return false };
         let info = &self.s.adtinfo[a.0 as usize];
         let s = &self.s;
-        [(s.clone_trait, info.derive_clone), (s.peq_trait, info.derive_eq), (s.eq_trait, info.derive_total_eq), (s.pord_trait, info.derive_pord), (s.ord_trait, info.derive_ord)]
+        [(s.clone_trait, info.derive_clone), (s.peq_trait, info.derive_eq), (s.eq_trait, info.derive_total_eq), (s.pord_trait, info.derive_pord), (s.ord_trait, info.derive_ord), (s.default_trait, info.derive_default.is_some())]
             .iter()
             .any(|&(x, on)| on && x == Some(tr))
     }

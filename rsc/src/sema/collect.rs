@@ -316,10 +316,11 @@ impl Sema {
         self.trait_decls.insert(decl, (t, 0));
         // the compiler-bound traits, in the prelude (std-lite's own
         // headers name them too: `impl Clone for String`)
-        for (m, n) in [(&b"clone"[..], &b"Clone"[..]), (b"cmp", b"PartialEq"), (b"cmp", b"Eq"), (b"cmp", b"PartialOrd"), (b"cmp", b"Ord")] {
+        for (m, n) in [(&b"clone"[..], &b"Clone"[..]), (b"cmp", b"PartialEq"), (b"cmp", b"Eq"), (b"cmp", b"PartialOrd"), (b"cmp", b"Ord"), (b"default", b"Default")] {
             if let Some(Def::Trait(t)) = item(self, m, n, Ns::Type) {
                 match n {
                     b"Clone" => self.clone_trait = Some(t),
+                    b"Default" => self.default_trait = Some(t),
                     b"PartialEq" => self.peq_trait = Some(t),
                     b"Eq" => self.eq_trait = Some(t),
                     b"PartialOrd" => self.pord_trait = Some(t),
@@ -385,6 +386,7 @@ impl Sema {
                 (info.derive_total_eq, eq, [peq, None]),
                 (info.derive_pord, pord, [peq, None]),
                 (info.derive_ord, ord, [eq, pord]),
+                (info.derive_default.is_some(), self.default_trait, [None, None]),
             ];
             let want: Vec<(u32, [Option<u32>; 2])> = list.iter().filter_map(|&(on, tr, sup)| if on { tr.map(|t| (t, sup)) } else { None }).collect();
             if want.is_empty() {
@@ -403,7 +405,12 @@ impl Sema {
                 }
                 out.into_iter().map(|(v, i)| self.tcx.field_ty(AdtId(a as u32), &args, v, i)).collect()
             };
+            let is_enum = self.tcx.adts[a].kind == AdtKind::Enum;
             for (tr, sup) in want {
+                // (an enum's Default: a unit variant, no bounds)
+                if is_enum && Some(tr) == self.default_trait {
+                    continue;
+                }
                 // derive's `T: Trait` bounds (and their supertraits)
                 let mut env: Vec<Bound> = Vec::new();
                 for &p in args.iter() {
@@ -465,7 +472,7 @@ impl Sema {
             file: FileId(0),
             generics: 0,
         });
-        self.adtinfo.push(AdtInfo { derive_debug: false, derive_eq: false, derive_clone: false, derive_total_eq: false, derive_pord: false, derive_ord: false, ctors: alloc::vec![CtorKind::Named], params: 0, lifetimes: 0, copy_params: 0 });
+        self.adtinfo.push(AdtInfo { derive_debug: false, derive_eq: false, derive_clone: false, derive_total_eq: false, derive_pord: false, derive_ord: false, derive_default: None, ctors: alloc::vec![CtorKind::Named], params: 0, lifetimes: 0, copy_params: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }
 
@@ -1068,7 +1075,7 @@ impl Sema {
     #[allow(clippy::too_many_arguments)]
     fn new_adt(&mut self, ast: &Ast, it: ItemId, name: Sym, kind: AdtKind, vs: Vec<(Sym, i64)>, ctors: Vec<CtorKind>, file: FileId) -> AdtId {
         let item = ast[it];
-        let (mut debug, mut copy, mut eq, mut clone, mut total, mut pord, mut ord) = (false, false, false, false, false, false, false);
+        let (mut debug, mut copy, mut eq, mut clone, mut total, mut pord, mut ord, mut dflt) = (false, false, false, false, false, false, false, None);
         for a in ast.list(item.attrs) {
             if let AttrKind::Normal { meta: Some(m), .. } = a.kind {
                 if let Meta::List(p, list) = ast[m] {
@@ -1085,6 +1092,7 @@ impl Sema {
                                         b"Eq" => total = true,
                                         b"PartialOrd" => pord = true,
                                         b"Ord" => ord = true,
+                                        b"Default" => dflt = Some(0),
                                         _ => {}
                                     }
                                 }
@@ -1094,9 +1102,21 @@ impl Sema {
                 }
             }
         }
+        // an enum's Default: its one `#[default]` variant, a unit one
+        if let (Some(_), ItemKind::Enum(_, evs)) = (dflt, item.kind) {
+            let evs = ast.list(evs);
+            let ds: Vec<usize> = (0..evs.len()).filter(|&i| self.word_attr(ast, evs[i].attrs, b"default")).collect();
+            dflt = ds.first().map(|&i| i as u32);
+            match ds[..] {
+                [] => self.error(file, item.sp, Some("E0665"), String::from("`#[derive(Default)]` on enum with no `#[default]`")),
+                [i] if !matches!(evs[i].data, VariantData::Unit) => self.error(file, evs[i].sp, None, String::from("the `#[default]` attribute may only be used on unit enum variants")),
+                [_] => {}
+                _ => self.error(file, item.sp, None, String::from("multiple declared defaults")),
+            }
+        }
         let variants = vs.into_iter().map(|(n, d)| VariantDef { name: n, fields: Vec::new(), discr: d }).collect();
         self.tcx.adts.push(AdtDef { name, kind, variants, is_copy: copy, has_drop: false, drop_fn: None, span: item.sp, file, generics: 0 });
-        self.adtinfo.push(AdtInfo { derive_debug: debug, derive_eq: eq, derive_clone: clone, derive_total_eq: total, derive_pord: pord, derive_ord: ord, ctors, params: 0, lifetimes: 0, copy_params: 0 });
+        self.adtinfo.push(AdtInfo { derive_debug: debug, derive_eq: eq, derive_clone: clone, derive_total_eq: total, derive_pord: pord, derive_ord: ord, derive_default: dflt, ctors, params: 0, lifetimes: 0, copy_params: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }
 
@@ -1119,7 +1139,11 @@ impl Sema {
 
     /// Whether item `it` has the attribute `#[name]`.
     fn has_word_attr(&self, ast: &Ast, it: ItemId, name: &[u8]) -> bool {
-        ast.list(ast[it].attrs).iter().any(|a| match a.kind {
+        self.word_attr(ast, ast[it].attrs, name)
+    }
+
+    fn word_attr(&self, ast: &Ast, attrs: ast::List<ast::Attr>, name: &[u8]) -> bool {
+        ast.list(attrs).iter().any(|a| match a.kind {
             AttrKind::Normal { meta: Some(m), .. } => matches!(ast[m], Meta::Word(w) if self.path_is(ast, w, name)),
             _ => false,
         })

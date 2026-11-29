@@ -177,7 +177,7 @@ fn errors_have_codes() {
     assert_eq!(codes("fn f() -> i32 { return; } fn main() {}"), ["E0069"]);
     // generics are M5's; a trait bound other than Copy is step 2's
     assert_eq!(codes("fn f<T>(x: T) {} fn main() {}"), Vec::<String>::new());
-    assert_eq!(codes("fn f<T: Default>(x: T) {} fn main() {}"), ["-"]);
+    assert_eq!(codes("fn f<T: Hash>(x: T) {} fn main() {}"), ["-"]);
     assert_eq!(codes("fn main() { let o = Some(1); let Some(x) = o; }"), ["E0005"]);
     assert_eq!(codes("fn f() -> Option<i32> { let r: Result<i32, i32> = Ok(1); let x = r?; Some(x) } fn main() {}"), ["E0277"]);
     assert_eq!(codes("struct S; fn main() { println!(\"{}\", S); }"), ["E0277"]);
@@ -1287,6 +1287,38 @@ fn main() { let _ = f(W { v: 1u8 }, W { v: 2u8 }); }"]);
     assert_eq!(codes(&ok), Vec::<String>::new());
     assert_eq!(codes(&cat(&[w, "impl<T> Eq for W<T> {}\nfn main() {}"])), ["E0277"]);
     assert_eq!(codes("struct W<T> { v: T }\nimpl<T> Eq for W<T> {}\nfn main() {}"), ["E0277"]);
+}
+
+/// Default: `rs.default.N` builds a derived struct from its fields'
+/// defaults (a scalar's zero inline, a field type's own rs.default.M or
+/// user impl called) and an enum's `#[default]` variant; rustc's errors.
+#[test]
+fn default_trait() {
+    let t = ir("#[derive(Default)] struct P { x: i32, o: Option<u8>, k: K, q: Q }
+#[derive(Default)] enum E { A, #[default] B }
+#[derive(Default)] struct Q(E);
+struct K(u8);
+impl Default for K { fn default() -> K { K(1) } }
+fn f<T: Default>() -> T { T::default() }
+fn main() { let p: P = Default::default(); let _: (u8, E) = f(); let _ = (p.x, p.o, p.k.0, p.q.0, E::A); }");
+    let body = |name: &str| -> &str {
+        let at = t.find(name).unwrap_or_else(|| panic!("no {name} in:\n{t}"));
+        &t[at..at + t[at..].find("\n}\n").unwrap()]
+    };
+    let p = body("-> P {");
+    assert!(p.contains("const 0_i32") && p.contains("None") && p.contains("rs.K.Default.default()") && p.contains("rs.default."), "{t}");
+    assert!(body("-> E {").contains("E::B {}"), "{t}");
+    let cases: [(&str, &[&str]); 6] = [
+        ("#[derive(Default)] enum E { A, B }", &["E0665"]),
+        ("#[derive(Default)] enum E { #[default] A(u8), B }", &["-"]),
+        ("#[derive(Default)] enum E { #[default] A, #[default] B }", &["-"]),
+        ("struct N; #[derive(Default)] struct S { n: N }", &["E0277"]),
+        ("struct N; fn g() -> N { Default::default() }", &["E0277"]),
+        ("struct N; fn g() -> N { N::default() }", &["E0599"]),
+    ];
+    for (src, want) in cases {
+        assert_eq!(codes(&cat(&[src, "\nfn main() {}"])), want, "{src}");
+    }
 }
 
 /// Match lowering's false edges (rustc's lower_match_tree): from each

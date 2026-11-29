@@ -3,6 +3,11 @@
 //! a tuple, array, struct or enum (`#[derive(Clone)]`) is rebuilt from its
 //! fields' clones, each a copy or a `Clone::clone` call (a user impl, or
 //! the field type's own `rs.clone.M`).
+//!
+//! Likewise `Default::default` (traits::default_builtin): `rs.default.N()
+//! -> T`, zero for a scalar, `""`, None, a tuple or array of defaults, a
+//! `#[derive(Default)]` struct of its fields' defaults (each a value or a
+//! `Default::default` call) or enum's `#[default]` variant.
 
 use alloc::vec::Vec;
 
@@ -31,6 +36,27 @@ pub fn clone_fn(s: &mut Sema, ty: TyId) -> FnId {
     }
     s.clone_fns.push((ty, f));
     f
+}
+
+/// The synthesized `Default::default` of `ty`: `fn() -> T`.
+pub fn default_fn(s: &mut Sema, ty: TyId) -> FnId {
+    if let Some(&(_, f)) = s.default_fns.iter().find(|(t, _)| *t == ty) {
+        return f;
+    }
+    let name = cat(&["rs.default.", &crate::sema::num(ty.0 as u64)]);
+    let f = new_synth(s, &name, Vec::new(), ty, FnSrc::Default(ty));
+    s.default_fns.push((ty, f));
+    f
+}
+
+pub fn build_default(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId) -> Body {
+    let sp = Sp::default();
+    let mut b = B::new(s, ast, t, f, FileId(0), sp, ty);
+    b.push_scope();
+    b.default_into(Place::local(RETURN_PLACE), ty, true, sp);
+    b.pop_scope(sp);
+    b.term(TermKind::Return, sp);
+    b.finish()
 }
 
 pub fn build_clone(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId) -> Body {
@@ -148,5 +174,53 @@ impl<'a> B<'a> {
             self.goto(join, span);
         }
         self.cur = join;
+    }
+}
+
+impl<'a> B<'a> {
+    /// `dest = <ty as Default>::default()`. `top`: a derived ADT is built
+    /// here (not by a call to its own `rs.default.N`).
+    fn default_into(&mut self, dest: Place, ty: TyId, top: bool, span: Sp) {
+        let rv = match self.s.tcx.kind(ty).clone() {
+            TyKind::Int(_) | TyKind::Bool | TyKind::Char => Rvalue::Use(self.c_int(ty, 0)),
+            TyKind::Float(_) => Rvalue::Use(Operand::Const(Const { ty, kind: ConstKind::Float(0) })),
+            TyKind::Ref(..) => Rvalue::Use(self.c_str(b"")),
+            TyKind::Tuple(ts) => Rvalue::Aggregate(AggKind::Tuple, ts.iter().map(|&t| self.default_val(t, span)).collect()),
+            TyKind::Array(el, n) if self.s.tcx.is_copy_in(el, 0) && n > 0 => Rvalue::Repeat(self.default_val(el, span), n),
+            TyKind::Array(el, n) if n <= UNROLL => Rvalue::Aggregate(AggKind::Array(el), (0..n).map(|_| self.default_val(el, span)).collect()),
+            TyKind::Array(..) => {
+                self.s.unsupported(self.file, span, "the default of an array of more than 16 elements that aren't Copy");
+                return;
+            }
+            TyKind::Adt(a, args) if Some(a) == self.s.tcx.lang.option || top && self.s.adtinfo[a.0 as usize].derive_default.is_some() => {
+                let def = self.s.tcx.adt(a);
+                // Option's None; a struct's fields, an enum's unit variant
+                let v = match self.s.adtinfo[a.0 as usize].derive_default {
+                    Some(v) => v,
+                    None => def.variants.iter().position(|v| v.fields.is_empty()).unwrap_or(0) as u32,
+                };
+                let n = if def.kind == AdtKind::Enum { 0 } else { def.variants.first().map_or(0, |v| v.fields.len()) as u32 };
+                let ops = (0..n).map(|i| {
+                    let ft = self.s.tcx.field_ty(a, &args, v, i);
+                    self.default_val(ft, span)
+                }).collect();
+                Rvalue::Aggregate(AggKind::Adt(a, v, args), ops)
+            }
+            _ => {
+                // a user impl, or a field type's own rs.default.M
+                let Some(tr) = self.s.default_trait else { return };
+                let decl = self.s.traits[tr as usize].items[0].decl;
+                let c = self.s.callee(decl, alloc::vec![ty]);
+                self.call_into(c, Vec::new(), dest, false, span);
+                return;
+            }
+        };
+        self.assign(dest, rv, span);
+    }
+
+    fn default_val(&mut self, ty: TyId, span: Sp) -> Operand {
+        let l = self.temp(ty, span);
+        self.default_into(Place::local(l), ty, false, span);
+        Operand::Move(Place::local(l))
     }
 }

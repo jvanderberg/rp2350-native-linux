@@ -16,7 +16,7 @@ mod intrinsics;
 mod matches;
 mod ord;
 
-pub use clone::clone_fn;
+pub use clone::{clone_fn, default_fn};
 pub use eq::eq_fn;
 pub use ord::cmp_fn;
 pub use drop::{drop_glue, drops_to_calls};

@@ -262,6 +262,9 @@ impl Sema {
         if Some(tr) == self.clone_trait && self.clone_builtin(ty, env, copy, depth) {
             return Some(Sel::Builtin);
         }
+        if Some(tr) == self.default_trait && self.default_builtin(ty, tr, env, copy, depth) {
+            return Some(Sel::Builtin);
+        }
         if self.is_cmp_trait(tr) && (self.traits[tr as usize].generics == 0 || args == [ty]) && self.eq_builtin(ty, tr, env, copy, depth) {
             return Some(Sel::Builtin);
         }
@@ -363,6 +366,25 @@ impl Sema {
         }
     }
 
+    /// The compiler-known Default impls: scalars, `&str`, Option, tuples
+    /// and arrays of Default, and `#[derive(Default)]` ADTs (a struct's
+    /// arguments Default; an enum's unbounded).
+    fn default_builtin(&mut self, ty: TyId, tr: u32, env: &[Bound], copy: u64, depth: u32) -> bool {
+        let sub = |s: &mut Sema, t: TyId| s.select_depth(t, tr, &[], env, copy, depth + 1).is_some();
+        match self.tcx.kind(ty).clone() {
+            TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char => true,
+            TyKind::Ref(Mutbl::Not, x) => *self.tcx.kind(x) == TyKind::Str,
+            TyKind::Tuple(ts) => ts.iter().all(|&t| sub(self, t)),
+            TyKind::Array(e, n) => n == 0 || sub(self, e),
+            TyKind::Adt(a, _) if Some(a) == self.tcx.lang.option => true,
+            TyKind::Adt(a, args) => {
+                let enm = self.tcx.adt(a).kind == crate::ty::AdtKind::Enum;
+                self.adtinfo[a.0 as usize].derive_default.is_some() && (enm || args.iter().all(|&t| sub(self, t)))
+            }
+            _ => false,
+        }
+    }
+
     /// The compiler-known Display/Debug impls: primitives and `str`
     /// (through references), and for Debug tuples, arrays, slices and
     /// ADTs with `#[derive(Debug)]` (whose parameters must be Debug).
@@ -415,6 +437,7 @@ impl Sema {
                 None => Some((decl, args.to_vec())),
             },
             Sel::Builtin if Some(tr) == self.clone_trait => Some((crate::ir::build::clone_fn(self, self_ty), Vec::new())),
+            Sel::Builtin if Some(tr) == self.default_trait => Some((crate::ir::build::default_fn(self, self_ty), Vec::new())),
             // `eq`: `rs.eq.N`; `ne`: the default body
             Sel::Builtin if Some(tr) == self.peq_trait && item == 0 => Some((crate::ir::build::eq_fn(self, self_ty), Vec::new())),
             Sel::Builtin if Some(tr) == self.peq_trait => Some((decl, args.to_vec())),

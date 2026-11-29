@@ -210,6 +210,9 @@ pub struct AdtInfo {
     /// `#[derive(PartialOrd)]`, `#[derive(Ord)]`.
     pub derive_pord: bool,
     pub derive_ord: bool,
+    /// `#[derive(Default)]`: the variant built (a struct's 0, an enum's
+    /// `#[default]` one); compiler-known (`rs.default.N`).
+    pub derive_default: Option<u32>,
     pub ctors: Vec<CtorKind>,
     /// Generic parameter count (Option 1, Result 2, user ADTs 0).
     pub params: u32,
@@ -278,6 +281,8 @@ pub enum FnSrc {
     /// `rs.clone.N`, the compiler-known `Clone::clone` of a type:
     /// `fn(&T) -> T`.
     Clone(TyId),
+    /// `rs.default.N`, the compiler-known `Default::default`: `fn() -> T`.
+    Default(TyId),
 }
 
 pub struct FnInfo {
@@ -402,6 +407,8 @@ pub struct Sema {
     pub clone_fns: Vec<(TyId, FnId)>,
     /// `std::clone::Clone`.
     pub clone_trait: Option<u32>,
+    pub default_trait: Option<u32>,
+    pub default_fns: Vec<(TyId, FnId)>,
     /// `std::cmp::PartialEq` and `Eq`.
     pub peq_trait: Option<u32>,
     pub eq_trait: Option<u32>,
@@ -544,6 +551,8 @@ impl Sema {
             eq_fns: Vec::new(),
             clone_fns: Vec::new(),
             clone_trait: None,
+            default_trait: None,
+            default_fns: Vec::new(),
             peq_trait: None,
             eq_trait: None,
             assoc_env: Vec::new(),
