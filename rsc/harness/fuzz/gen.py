@@ -2364,11 +2364,16 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         k, _ = self.expr(t, env, ctx, 2, True)
         r, fname = ctx.fresh("r"), ctx.fn.name
         lo = "(%s & 15)" % a if not signed(t) else "(%s & 15)" % a
-        out = ["%slet %s = %s..=(%s + (%s & 7));" % (pad, r, lo, lo, b) if self.chance(0.7) else
+        masked = self.chance(0.7)
+        out = ["%slet %s = %s..=(%s + (%s & 7));" % (pad, r, lo, lo, b) if masked else
                "%slet %s = %s..=%s;" % (pad, r, a, b)]
         out.append('%sprintln!("%s ri {:?} {} {} {:?} {:?}", %s, %s.contains(&%s), %s.is_empty(), %s.start(), %s.end());' % (
             pad, fname, r, r, k, r, r, r))
         c = self.r.randint(0, 3)
+        if c == 0 and not masked and not self.known_triggers:
+            # known bug rangei-count: std-lite's Range/RangeInclusive count, last and nth step
+            # through every item (core's are O(1)): a span of 4e9 times out
+            c = 1
         if c == 0:
             out.append('%sprintln!("%s ri {}", %s.clone().count());' % (pad, fname, r))
         elif c == 1:

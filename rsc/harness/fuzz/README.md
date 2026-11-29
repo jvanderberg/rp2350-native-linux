@@ -42,7 +42,9 @@ for-projection, adapter-item, copied-adapter, filtermap-map, from-run,
 euclid-track-caller and zip-extra-next are fixed and retired. Still gated
 in gen.py: a wide char only as an escape (`wide-char-column`, won't fix
 for M6), and no step_by after a printing map (`stepby-fold`, G99: a
-wrong-output, which KNOWN, matching only rejects, can't hold).
+wrong-output, which KNOWN, matching only rejects, can't hold), and no
+`count()` of an unmasked `a..=b` (`rangei-count`: std-lite's Range count,
+last and nth are O(n), a 4e9 span times out).
 
 ## How a batch runs
 
