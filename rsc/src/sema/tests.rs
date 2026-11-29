@@ -2258,3 +2258,11 @@ fn type_alias_errors() {
     let (_, d) = run("fn main() { type L = u8; let _: L = 1; }");
     assert!(show(&d).contains("not supported"), "{}", show(&d));
 }
+
+/// G18's kin (B): `sum_iter(v.clone().into_iter())`, a bound's Item
+/// matched through std's IntoIterator beside its blanket impl.
+#[test]
+fn into_iter_as_argument() {
+    let src = "fn sum_iter<I: Iterator<Item = i32>>(it: I) -> i32 { let mut s = 0; for x in it { s += x; } s }\nfn main() { let v = vec![1, 2]; let _ = sum_iter(v.clone().into_iter()); }";
+    assert!(codes(src).is_empty(), "{:?}", codes(src));
+}
