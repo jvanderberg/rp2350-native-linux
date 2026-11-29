@@ -4,7 +4,11 @@ Workstream G, for review by E (sema) and F (lowering) before M6 starts.
 E's review (2026-11-28) is folded in: the truncation rules spelled out
 (1.1), two bodies from one typeck (4.2), the Fn/FnMut-as-FnOnce shims (4.4),
 `BorrowKind::Unique` kept, the env autoref two-phase, and what is out of
-scope (section 7).
+scope (section 7). F's review (2026-11-28, from the codegen side) is folded
+in too: one FnOnce shim only (4.4), untupled arguments through the Fn traits
+(4.4), the body as a plain generic fn called by `Callee::Generic` (4.3, 4.5),
+codegen's own items (4.7), the closure table in `.rmeta` (4.8), and
+`Box<dyn Fn*>` moved into M6 (section 7).
 Scope: plan section 5.3 and M6's "closures (Fn, FnMut, FnOnce, captures,
 borrowck of captures)". It follows rustc's MIR model, so that the existing
 machinery (loans, moves, liveness, drop elaboration) does most of the work,
@@ -189,30 +193,42 @@ are the coordinator's to approve.
    types are inferred from use), so sema builds two IR bodies from one set
    of typeck tables; the capture list and the kind are decided after the
    parent's typeck (rustc's upvar analysis), before the parent's IR is
-   built. Its `SigRegions`
+   built. The body is a plain generic fn with the parent's generics (5).
+   Its `SigRegions`
    name the closure type's slots as lifetime parameters (so a call relates
    the closure value's regions to what the body returns: `|| &x` returns a
    reference with the capture's lifetime), then the env reference's, then
    the parameters' (fresh).
-4. **Calls**: `Call { func: Callee::Fn(body fn), args: [env, a, ..] }`
-   (the arguments flattened, not rustc's tuple), the env operand made by a
-   borrow statement before the call for Fn and FnMut (`_t = &c`, or `&mut c`
-   as `TwoPhaseMut`, as method receivers are), `move c` for FnOnce;
-   `Callee::Trait` on `Fn*::call*` through generics. Monomorphization
-   resolves that to the body or to a **shim**: an Fn closure called as
-   FnOnce or FnMut, or an FnMut one as FnOnce, takes its environment by
-   value or `&mut` where the body takes `&Env` (`&mut Env`). Sema
-   synthesizes `rs.closure_once.N(env, args..)` (call the body with `&env`
-   / `&mut env`, then drop `env`) and `rs.closure_mut.N(&mut env, args..)`
-   (call it with `&*env`), as `rs.clone.N`; codegen (F) sees them as
-   ordinary fns. Borrowck skips them (synthesized, like the other `rs.*`
-   bodies).
+4. **Calls**: `Call { func: Callee::Generic(body, parent_args), args:
+   [env, a1, .., an] }` (the arguments untupled, not rustc's rust-call
+   tuple), the env operand made by a borrow statement before the call for
+   Fn and FnMut (`_t = &c`, or `&mut c` as `TwoPhaseMut`, as method
+   receivers are), `move c` for FnOnce. Through generics the call is
+   `Callee::Trait` on `Fn*::call*` with the same argument shape, `[env, a1,
+   .., an]`; monomorphization rewrites only the callee, to the body or to a
+   **shim**. The one shim is FnOnce's: an Fn or FnMut closure called as
+   FnOnce takes its environment by value where the body takes a reference,
+   so sema (mono) synthesizes its `call_once` as an ordinary IR body, `_2 =
+   &mut _1; _0 = body(move _2, args..); drop(_1)` (named `rs.closure_once.N`,
+   as `rs.clone.N`). An Fn closure under an FnMut bound needs no shim:
+   `&Env` and `&mut Env` are the same pointer, so the call goes to the body
+   itself. Codegen (F) sees the shim as an ordinary fn; borrowck skips it
+   (synthesized, like the other `rs.*` bodies).
 5. **Generic closures** (inside a generic fn): the closure type carries the
-   parent's arguments and substitutes like an ADT; the body's FnDef has the
-   parent's generic count, its body is borrow-checked once as a generic
-   body, and it gets an instance per parent instance.
+   parent's arguments and substitutes like an ADT (the upvar types
+   substitute through them); the body's FnDef has the parent's generic
+   count, its body is borrow-checked once as a generic body, and it gets an
+   instance per parent instance. Creation and calls name it as
+   `Callee::Generic(body, parent_args)`, so instances, symbols and the
+   instance store work unchanged.
 6. **Drop glue**: a closure's is a tuple's of its upvars (sema, drop
-   glue's tuple arm); its layout (F) is the same tuple's.
+   glue's tuple arm).
+7. **Codegen's own items** (F): the layout and `place_ty` of
+   `TyKind::Closure` as the tuple of its upvar types, `drop_glue_of`'s
+   Closure arm, and a capture-free closure being a ZST.
+8. **`.rmeta`**: a std generic fn that contains a closure carries the
+   closure's table (upvars, kind, body `FnId`) in the format, so a user
+   instance of it can be built.
 
 Borrowck's own changes for M6, given that: the `Closure` arms in places.rs
 (slots, projection, drop_slots), `BorrowKind::Unique`, the
@@ -244,11 +260,18 @@ relations between its own universal regions.
 - **The FnMut env autoref is two-phase** (`TwoPhaseMut`), as rustc's, at no
   cost.
 
-## 7. Out of scope here
+## 7. Later in M6, and out of scope
 
-- `Box<dyn Fn()>` and `&dyn FnMut` need trait objects (vtables, a dyn type,
-  unsizing), M6's own feature; the E0373 path above applies once they
-  exist.
-- Non-capturing closures as `fn` pointers: easy, later.
+Later in M6, once `dyn Trait` lands (plan section 9):
+
+- **`Box<dyn Fn*>` and `&dyn FnMut`.** The vtable of a closure holds
+  `call` / `call_mut` and the environment's drop (F). A boxed FnOnce needs
+  by-value unsized `self`, which can stay unsupported. The E0373 path of
+  section 2 applies to them as written.
+
+Out of scope for now:
+
+- A capture-free closure coerced to a `fn` pointer (a shim like 4.4's, if
+  wanted).
 - The Fn traits' parenthesized sugar (`F: Fn(i32) -> u8`) and their `Output`
   come with step 5's associated types (E).
