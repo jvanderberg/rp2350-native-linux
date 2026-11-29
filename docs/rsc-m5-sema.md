@@ -229,6 +229,55 @@ and `.rmeta` does not move earlier. Skipping fn bodies' braces in the std
 parse and a faster collect are left for when std grows. Text is the budget
 to watch: 230 KiB is left for M5 and M6.
 
+**Std-lite, as built (step 4).**
+- **Embedding:** every `rsc/std/NAME.rs` is the module `std::NAME`
+  (`src/sema/stdsrc.rs`'s STD_FILES; a test checks the list against the
+  directory). `std::prelude` is the implicit prelude. `std/host/` (the
+  rustc shims) is never read. `std::intrinsics` and `std::fmt` are bound by
+  the compiler.
+- **Lazy bodies:** a std fn's body is checked only once some body calls it
+  or takes its address (`Sema::need_refs` in `push_body`; an instance needs
+  its generic). The synthesized-fn fixpoint drains that queue too. An
+  unreferenced fn is never emitted (F's lazy symbols), so std fns carry no
+  special FnKind.
+- **Lang items:** Option and Result are std's own enums (variant order
+  None, Some and Ok, Err). Box, Vec and String are `lang_box`, `lang_vec`
+  and `lang_string`. Their `#[derive(..)]` gets the built-in behaviour.
+- **Intrinsics** (`FnSrc::Intrinsic`, no body) are lowered in place by the
+  builder (`ir/build/intrinsics.rs`): size_of/align_of as `NullaryOp`,
+  ptr_add as `Offset`, slice_from_raw_parts as `FatPtr`, ptr_read as a copy
+  through the pointer, ptr_write as a plain store with no drop of the old
+  value, forget as a move into an unscoped local, and the rest as RtFn calls.
+  No body ever refers to an intrinsic (a test checks this).
+- **`#[track_caller]`:** a hidden last parameter, the caller's location,
+  appended at each call and passed on by nested track_caller calls. Panics,
+  `panic!` and bounds or overflow checks inside such a fn use it, and a
+  method call's location is its name. A Vec index panics at its `[`, as
+  rustc's `Index::index`.
+- **Stopgaps until the real traits (step 5):** compiler-known Deref for
+  Box (`*b.ptr`), Vec (to `[T]`) and String (to `str`), through autoderef,
+  unary `*` and deref coercions at call and let sites. `v[i]` goes through
+  Vec's slice. Display and Debug for String, Vec<T> and Box<T> are
+  compiler-known, with width and `{:#?}`.
+- **`vec!`:** `vec![a, b]` and `vec![x; n]` become `Vec::with_capacity(n)`
+  plus pushes. `vec![x; n]` needs x: Copy until Clone.
+- **Operands are evaluated in order** (fuzzer bug 4): an operand that reads
+  a place moves to a temporary as it is reached, when a later operand isn't
+  inert. That covers call arguments, receivers, aggregate fields and binary
+  operands. Compound assignment stays rhs-first, as in rustc.
+- **The generic store** is `meta::BodyStore`: encoded bodies, about a
+  seventeenth of a `Body`, decoded per instantiation.
+
+**Known limitations (step 4).**
+- Box and Vec deref through raw pointers: borrowck sees `*ptr`, so some
+  errors through a Box or Vec are missed until Deref is a trait.
+- A failing let-chain edge may leak a temporary of an earlier `let`.
+- In a track_caller fn, bounds and overflow asserts are explicit branches
+  to the panic, not `Assert` terminators.
+- `vec![x; n]` with a non-Copy x is "not supported".
+- Taking a track_caller fn's address is not supported. The attribute is
+  ignored on trait methods.
+
 **Contents for M5.**
 - `Box<T>`, `Vec<T>` (new, push, pop, len, index, get, clear, extend_from_slice),
   `String` (new, from, push, push_str, as_str, len, `format!` into String),

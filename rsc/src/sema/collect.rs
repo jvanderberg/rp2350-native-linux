@@ -1845,6 +1845,36 @@ impl Sema {
         }
     }
 
+    /// As `ascribe_slots`, for the lifetimes written on segment `seg` of
+    /// a value or pattern path (`Foo::<'static> { .. }`, `A::<'a>::new`),
+    /// `ty` being that segment's ADT type. None if the segment names none.
+    pub fn ascribe_path_slots(&mut self, ast: &Ast, path: PathId, seg: usize, ty: TyId, f: FnId, file: FileId) -> Option<Vec<u32>> {
+        let s = *ast.list(ast[path].segs).get(seg)?;
+        let ga = s.args?;
+        let GenericArgs::Angle(l) = ast[ga] else { return None };
+        if !ast.list(l).iter().any(|g| matches!(g, GenericArg::Lifetime(_))) {
+            return None;
+        }
+        let TyKind::Adt(a, args) = self.kind(ty).clone() else { return None };
+        if self.slot_count(ty) == 0 {
+            return None;
+        }
+        let lts = self.fninfo[f.0 as usize].lts.take();
+        let (names, ss): (&[Sym], &[u32]) = match &lts {
+            Some(b) => (&b.names, &b.self_slots),
+            None => (&[], &[]),
+        };
+        let mut cx = Lts { names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Ascribe, self_slots: ss };
+        self.lt_seg(ast, s, a, args, &mut cx, file, s.sp);
+        let refs = cx.refs;
+        self.fninfo[f.0 as usize].lts = lts;
+        if refs.iter().all(|&x| x == u32::MAX) {
+            None
+        } else {
+            Some(refs)
+        }
+    }
+
     fn undeclared_lt(&mut self, file: FileId, sp: Sp, l: Sym) {
         let m = cat(&["use of undeclared lifetime name `", self.sy.str(l), "`"]);
         self.error(file, sp, Some("E0261"), m);
@@ -1952,6 +1982,13 @@ impl Sema {
             }
             return;
         }
+        self.lt_seg(ast, last, a, args, cx, file, sp);
+    }
+
+    /// The region slots of ADT `a` at `args`, from the generic arguments
+    /// written on path segment `seg`.
+    #[allow(clippy::too_many_arguments)]
+    fn lt_seg(&mut self, ast: &Ast, last: ast::PathSeg, a: AdtId, args: Vec<TyId>, cx: &mut Lts, file: FileId, sp: Sp) {
         let mut lts: Vec<Sym> = Vec::new();
         let mut tys: Vec<ast::TyId> = Vec::new();
         if let Some(ga) = last.args {

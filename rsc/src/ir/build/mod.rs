@@ -1348,6 +1348,12 @@ impl<'a> B<'a> {
                 self.assign(dest, Rvalue::Use(op), span);
             }
             ExprKind::Path(_) => match self.t.res(e) {
+                // a tuple ctor as a value (not called): it would need a
+                // synthesized ctor fn to take the address of
+                Res::Ctor(..) if matches!(self.s.tcx.kind(ty), TyKind::FnPtr(..)) => {
+                    self.s.unsupported(self.file, span, "a tuple constructor used as a function value");
+                    self.assign(dest, Rvalue::Use(Operand::Const(Const { ty, kind: ConstKind::Zst })), span);
+                }
                 Res::Ctor(a, v) => {
                     let args = match self.s.tcx.kind(ty) {
                         TyKind::Adt(_, args) => args.clone(),
@@ -1442,11 +1448,20 @@ impl<'a> B<'a> {
                 self.assign(pl, rv, span);
                 self.assign(dest, Rvalue::Use(self.c_unit()), span);
             }
-            ExprKind::Cast(x, _) => {
+            ExprKind::Cast(x, at) => {
                 let from = self.adjusted_ty(x, self.ety(x));
                 let o = self.operand(x);
                 let rv = self.cast(o, from, ty, span);
-                self.assign(dest, rv, span);
+                // `x as &'static T`: the lifetimes it names, for borrowck
+                // (rustc's AscribeUserType on the cast's value)
+                match self.s.ascribe_slots(self.ast, at, ty, self.body.func, self.file) {
+                    Some(slots) => {
+                        let l = self.rv_temp(rv, ty, span);
+                        self.stmt(StmtKind_::Ascribe(l, slots), span);
+                        self.assign(dest, Rvalue::Use(Operand::Move(Place::local(l))), span);
+                    }
+                    None => self.assign(dest, rv, span),
+                }
             }
             ExprKind::Call(f, args) => self.call_expr(dest, e, f, args),
             ExprKind::MethodCall(mc) => self.method_call(dest, e, mc),
@@ -1843,6 +1858,16 @@ impl<'a> B<'a> {
                     _ => Vec::new(),
                 };
                 let c = self.s.callee(fid, targs);
+                // `A::<'a>::new(..)` returning that A: the lifetimes the
+                // path names, on the result (rustc's user type of the path)
+                if let Some(slots) = self.path_self_slots(f, self.ety(e)) {
+                    let rt = self.ety(e);
+                    let l = self.temp(rt, span);
+                    self.call_into(c, ops, Place::local(l), div, span);
+                    self.stmt(StmtKind_::Ascribe(l, slots), span);
+                    self.assign(dest, Rvalue::Use(Operand::Move(Place::local(l))), span);
+                    return;
+                }
                 self.call_into(c, ops, dest, div, span);
             }
             Res::Ctor(a, v) => {
@@ -1863,6 +1888,44 @@ impl<'a> B<'a> {
                 let ops = self.operands_in_order(args);
                 let div = self.ety(e) == self.s.p.never;
                 self.call_into(Callee::Ptr(fo), ops, dest, div, span);
+            }
+        }
+    }
+
+    /// For a call through path `f` = `A::<'a>::item` whose result `rt` is
+    /// an `A`: the region slots the first segment names.
+    fn path_self_slots(&mut self, f: ExprId, rt: TyId) -> Option<Vec<u32>> {
+        let ExprKind::Path(p) = self.ast[self.peel(f)].kind else { return None };
+        let segs = self.ast.list(self.ast[p].segs);
+        if segs.len() != 2 || segs[0].args.is_none() {
+            return None;
+        }
+        let TyKind::Adt(a, _) = *self.s.tcx.kind(rt) else { return None };
+        if self.s.tcx.adt(a).name != segs[0].name {
+            return None;
+        }
+        self.s.ascribe_path_slots(self.ast, p, 0, rt, self.body.func, self.file)
+    }
+
+    /// `Foo::<'static> { .. }` (or `Foo::<'a>(..)`) matched against a
+    /// local: the lifetimes the pattern's path names, on that local.
+    pub fn ascribe_pat(&mut self, pat: ast::PatId, place: &Place, span: Sp) {
+        let mut q = pat;
+        while let PatKind::Paren(x) = self.ast[q].kind {
+            q = x;
+        }
+        let (PatKind::Struct(p, ..) | PatKind::TupleStruct(p, _) | PatKind::Path(p)) = self.ast[q].kind else { return };
+        if !place.proj.is_empty() {
+            return;
+        }
+        let ty = self.body.locals[place.local.0 as usize].ty;
+        let n = self.ast.list(self.ast[p].segs).len();
+        // the type's own segment: the last of a struct path, the one
+        // before a variant (`Foo::<'a>::Bar`), or a variant's own args
+        for seg in [n.wrapping_sub(1), n.wrapping_sub(2)] {
+            if let Some(slots) = self.s.ascribe_path_slots(self.ast, p, seg, ty, self.body.func, self.file) {
+                self.stmt(StmtKind_::Ascribe(place.local, slots), span);
+                return;
             }
         }
     }
@@ -2116,6 +2179,7 @@ impl<'a> B<'a> {
             self.expr_into(Place::local(l), init);
             Place::local(l)
         };
+        self.ascribe_pat(pat, &place, span);
         match els {
             None => {
                 self.bind_scope = bd;
