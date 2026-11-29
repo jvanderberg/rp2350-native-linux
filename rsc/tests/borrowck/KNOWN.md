@@ -114,32 +114,6 @@ makes the call's instantiated lifetime k equal to the region written,
 `targs[n]` relates Param(n)'s fresh lifetimes to the slots written, as
 `Ascribe` does.
 
-### No false edges between match arms (H)
-
-`rustc_nll_match_cfg_fake_edges` (known: E0381 at 74, 81, 88 and E0382 at
-18, 26, 34, 40, 101, 116, where rsc gives only 32 and 38) and
-`rustc_borrowck_borrowck_drop_from_guard` (E0382: `drop(my_str)` in a
-guard that fails, then `foo(my_str)` in a later arm) need the same false
-edges as the two below.
-
-`rustc_nll_match_cfg_fake_edges2` (a MISS: rustc says E0503 at 12:5, the
-`match`). `let r = &mut y.1; match y { (false, true) => {} (true, _) =>
-drop(r), (false, _) => {} }`: rsc's decision tree reads `y.1` only when
-`y.0` is false, and from there `drop(r)` can't be reached, so the read
-doesn't conflict with a live loan. rustc's match lowering adds a FalseEdge
-from each arm's pre-binding block to the next arm's, so borrowck doesn't
-depend on the order the patterns are tested in: `drop(r)` is reachable
-after the read of `y.1`. The IR has no FalseEdge terminator (`TermKind`
-would need one: a goto for code generation, both targets for borrowck); a
-contract change, then sema emits it in `ir/build/matches.rs`.
-
-The same gap, per line, in `rustc_nll_match_guards_partially_borrow` (its
-code set matches): rustc's E0510 at 316 and 327 (`match b { &_ => (), &_
-if { b = &true; false } => (), &b => () }`) is in a guard rsc never builds,
-because the first arm is irrefutable and the decision tree drops the arms
-after it. With false edges every arm, guard included, is lowered and
-reachable for borrowck.
-
 ### Temporary scopes (H)
 
 `rustc_borrowck_array_disjoint_borrows_issue_135671` (known, a false

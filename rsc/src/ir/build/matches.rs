@@ -36,6 +36,11 @@ struct Row {
     subs: Vec<(VarId, Place, u32, u32)>,
     arm: usize,
     guard: Option<ExprId>,
+    /// The row's place in rustc's leaf order: its arm, then the index of
+    /// the alternative taken at each or-pattern (lexicographic).
+    key: Vec<u32>,
+    /// An alternative of one of its or-patterns comes after it.
+    more: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +69,18 @@ struct Cx {
     fakes: Vec<(Local, Place)>,
     /// The rows `compile` has seen, against PATTERN_COMPLEXITY_LIMIT.
     work: u64,
+    /// Per row key, the block where that row is first the first row
+    /// (rustc's `false_edge_start_block`): the target of the false edges
+    /// from the leaf before it.
+    starts: alloc::collections::BTreeMap<Vec<u32>, Bb>,
+    /// The false edges made so far (from a leaf's pre-binding block, and
+    /// from its guard's failure), their imaginary targets set once every
+    /// start is known: the block and the leaf's key.
+    edges: Vec<(Bb, Vec<u32>)>,
+    /// Inside the rows after an arm without a guard: reached only by
+    /// false edges (rustc lowers them all the same), so a failure there
+    /// is no exhaustiveness error.
+    shadow: u32,
 }
 
 /// rustc counts the rows of each matrix its usefulness check visits and
@@ -107,15 +124,16 @@ impl<'a> B<'a> {
                 fakes.push((l, p));
             }
         }
-        let mut cx = Cx { arm_bbs: Vec::new(), arm_locals: Vec::new(), fail: Fail::Error("E0004"), span: self.sp(scrut), fakes, work: 0 };
+        let mut cx = Cx { arm_bbs: Vec::new(), arm_locals: Vec::new(), fail: Fail::Error("E0004"), span: self.sp(scrut), fakes, work: 0, starts: alloc::collections::BTreeMap::new(), edges: Vec::new(), shadow: 0 };
         let mut rows = Vec::new();
         for (i, a) in arms.iter().enumerate() {
             cx.arm_bbs.push(self.new_block());
             cx.arm_locals.push(None);
-            rows.push(Row { tests: alloc::vec![Test { place: place.clone(), pat: a.pat, norm: false }], binds: Vec::new(), subs: Vec::new(), arm: i, guard: a.guard });
+            rows.push(Row { tests: alloc::vec![Test { place: place.clone(), pat: a.pat, norm: false }], binds: Vec::new(), subs: Vec::new(), arm: i, guard: a.guard, key: alloc::vec![i as u32], more: false });
         }
         self.match_failed = false;
         self.compile(rows, &mut cx);
+        self.false_edge_targets(&cx);
         let join = self.new_block();
         let mut ends = Vec::new();
         for (i, a) in arms.iter().enumerate() {
@@ -138,10 +156,11 @@ impl<'a> B<'a> {
     /// A destructuring `let` (and `for`'s pattern): must not fail.
     pub fn irrefutable(&mut self, pat: PatId, place: Place, span: Sp) {
         let ok = self.new_block();
-        let mut cx = Cx { arm_bbs: alloc::vec![ok], arm_locals: alloc::vec![None], fail: Fail::Error("E0005"), span, fakes: Vec::new(), work: 0 };
+        let mut cx = Cx { arm_bbs: alloc::vec![ok], arm_locals: alloc::vec![None], fail: Fail::Error("E0005"), span, fakes: Vec::new(), work: 0, starts: alloc::collections::BTreeMap::new(), edges: Vec::new(), shadow: 0 };
         self.match_failed = false;
-        let rows = alloc::vec![Row { tests: alloc::vec![Test { place, pat, norm: false }], binds: Vec::new(), subs: Vec::new(), arm: 0, guard: None }];
+        let rows = alloc::vec![Row { tests: alloc::vec![Test { place, pat, norm: false }], binds: Vec::new(), subs: Vec::new(), arm: 0, guard: None, key: alloc::vec![0], more: false }];
         self.compile(rows, &mut cx);
+        self.false_edge_targets(&cx);
         self.cur = ok;
         if let Some(ls) = cx.arm_locals[0].take() {
             for &l in ls.iter() {
@@ -164,9 +183,10 @@ impl<'a> B<'a> {
     /// in a scope (`let`-`else`: not before its `else` block).
     pub fn refutable_binds(&mut self, pat: PatId, place: Place, else_bb: Bb, span: Sp) -> Vec<Local> {
         let ok = self.new_block();
-        let mut cx = Cx { arm_bbs: alloc::vec![ok], arm_locals: alloc::vec![None], fail: Fail::Goto(else_bb), span, fakes: Vec::new(), work: 0 };
-        let rows = alloc::vec![Row { tests: alloc::vec![Test { place, pat, norm: false }], binds: Vec::new(), subs: Vec::new(), arm: 0, guard: None }];
+        let mut cx = Cx { arm_bbs: alloc::vec![ok], arm_locals: alloc::vec![None], fail: Fail::Goto(else_bb), span, fakes: Vec::new(), work: 0, starts: alloc::collections::BTreeMap::new(), edges: Vec::new(), shadow: 0 };
+        let rows = alloc::vec![Row { tests: alloc::vec![Test { place, pat, norm: false }], binds: Vec::new(), subs: Vec::new(), arm: 0, guard: None, key: alloc::vec![0], more: false }];
         self.compile(rows, &mut cx);
+        self.false_edge_targets(&cx);
         self.cur = ok;
         cx.arm_locals[0].take().unwrap_or_default()
     }
@@ -243,9 +263,11 @@ impl<'a> B<'a> {
                 PatKind::Ref(_, x) => repl.push(Test { place: proj(&place, Proj::Deref), pat: x, norm: false }),
                 PatKind::Or(alts) => {
                     let alts: &'a [PatId] = { let a: &'a Ast = self.ast; a.list(alts) };
-                    for &alt in alts.iter() {
+                    for (k, &alt) in alts.iter().enumerate() {
                         let mut r2 = r.clone();
                         r2.tests[i] = Test { place: place.clone(), pat: alt, norm: false };
+                        r2.key.push(k as u32);
+                        r2.more |= k + 1 < alts.len();
                         self.expand(r2, out);
                     }
                     return;
@@ -520,6 +542,51 @@ impl<'a> B<'a> {
     // ------------------------------------------------------------ the tree
 
     fn compile(&mut self, rows: Vec<Row>, cx: &mut Cx) {
+        let shadow = cx.shadow;
+        self.compile_rows(rows, cx);
+        cx.shadow = shadow;
+    }
+
+    /// The imaginary targets of the false edges, as rustc's
+    /// lower_match_tree: a leaf's go to the next leaf's start (its
+    /// next_candidate_start_block: the first start after its key that
+    /// isn't an alternative inside it); the last leaf's, of an `if let` or
+    /// `let else`, to the failure block, of a `match` or `let`, nowhere.
+    fn false_edge_targets(&mut self, cx: &Cx) {
+        use core::ops::Bound::{Excluded, Unbounded};
+        for (b, key) in cx.edges.iter() {
+            let next = cx.starts.range::<Vec<u32>, _>((Excluded(key), Unbounded)).find(|(k, _)| !k.starts_with(key)).map(|(_, &b)| b);
+            let next = next.or(match cx.fail {
+                Fail::Goto(f) => Some(f),
+                Fail::Error(_) => None,
+            });
+            let t = &mut self.sc.terms[b.0 as usize].kind;
+            if let TermKind::FalseEdge { real, .. } = *t {
+                *t = match next {
+                    Some(imaginary) => TermKind::FalseEdge { real, imaginary },
+                    None => TermKind::Goto(real),
+                };
+            }
+        }
+    }
+
+    /// A false edge from the current block, its imaginary target set later
+    /// (`false_edge_targets`); the code goes on in its real one. None when
+    /// no leaf can follow row `r` (the last arm's last alternative, of a
+    /// `match` or `let`): the code that runs has no extra block.
+    fn false_edge(&mut self, r: &Row, cx: &mut Cx) {
+        if r.arm + 1 >= cx.arm_bbs.len() && !r.more && matches!(cx.fail, Fail::Error(_)) {
+            return;
+        }
+        let key = &r.key;
+        let from = self.cur;
+        let real = self.new_block();
+        self.term(TermKind::FalseEdge { real, imaginary: real }, cx.span);
+        cx.edges.push((from, key.to_vec()));
+        self.cur = real;
+    }
+
+    fn compile_rows(&mut self, rows: Vec<Row>, cx: &mut Cx) {
         cx.work += rows.len() as u64;
         if cx.work > PATTERN_COMPLEXITY_LIMIT {
             if cx.work - (rows.len() as u64) <= PATTERN_COMPLEXITY_LIMIT {
@@ -538,8 +605,24 @@ impl<'a> B<'a> {
                 self.fail(cx, "_");
                 return;
             }
+            // the first time this row is the first: its start, an empty
+            // block for the false edges into it (the current one when
+            // nothing is in it yet). The very first row's is never a
+            // target.
+            if rows[0].key.iter().any(|&k| k != 0) && !cx.starts.contains_key(&rows[0].key) {
+                if self.sc.heads[self.cur.0 as usize].2 != 0 {
+                    let b = self.new_block();
+                    self.goto(b, cx.span);
+                    self.cur = b;
+                }
+                cx.starts.insert(rows[0].key.clone(), self.cur);
+            }
             if rows[0].tests.is_empty() {
                 let r = rows.remove(0);
+                // the pre-binding block: a false edge to the next leaf's
+                // start, so borrowck sees the later arms' tests (and
+                // guards and bodies) as reachable from here
+                self.false_edge(&r, cx);
                 let (locals, deferred) = self.bind_row(&r);
                 if cx.arm_locals[r.arm].is_none() {
                     cx.arm_locals[r.arm] = Some(locals.clone());
@@ -548,7 +631,14 @@ impl<'a> B<'a> {
                     None => {
                         let target = cx.arm_bbs[r.arm];
                         self.goto(target, cx.span);
-                        return;
+                        // the rows after it never run, but rustc lowers
+                        // them (from an unreachable block) for the false
+                        // edges into them
+                        if rows.is_empty() {
+                            return;
+                        }
+                        cx.shadow += 1;
+                        continue;
                     }
                     Some(g) => {
                         // the deferred by-value bindings, by reference in
@@ -611,6 +701,9 @@ impl<'a> B<'a> {
                                 self.stmt(StmtKind_::StorageDead(l), cx.span);
                             }
                         }
+                        // the guard failed: a false edge to the next leaf's
+                        // start too (rustc's new_otherwise)
+                        self.false_edge(&r, cx);
                         continue;
                     }
                 }
@@ -633,6 +726,10 @@ impl<'a> B<'a> {
     }
 
     fn fail(&mut self, cx: &Cx, witness: &str) {
+        if cx.shadow > 0 {
+            self.term(TermKind::Unreachable, cx.span);
+            return;
+        }
         match cx.fail {
             Fail::Goto(b) => self.goto(b, cx.span),
             Fail::Error(code) => {
