@@ -24,7 +24,7 @@ The reject-c / reject-l split is a heuristic on rsc's first error; the
 gap list in docs/rsc-coverage.md is checked by hand.
 
 Prints a summary. --save writes PROBES/results.tsv (probe, rank, class,
-detail) and PROBES/results.md (the matrix by area).
+detail, and every rsc error as LINE:COL: MESSAGE) and PROBES/results.md (the matrix by area).
 """
 import os
 import re
@@ -58,6 +58,16 @@ def read(path):
             return f.read()
     except FileNotFoundError:
         return None
+
+
+def all_errors(text):
+    """Every distinct error line, in order, as LINE:COL: MESSAGE."""
+    out = []
+    for m in re.finditer(r"^(?:.*?\.rs:(\d+):(\d+): )(error.*)$", text or "", re.M):
+        e = "%s:%s: %s" % (m.group(1), m.group(2), m.group(3).strip())
+        if e not in out:
+            out.append(e)
+    return out
 
 
 def first_error(text):
@@ -145,21 +155,22 @@ def main():
         src = read(os.path.join(pdir, pid + ".rs"))
         rank = int(RANK_RE.search(src).group(1))
         cls, detail = classify(work, pdir, pid)
-        rows.append((pid, rank, cls, detail.replace("\t", " ").replace("\n", " ")))
+        errs = all_errors(read(os.path.join(work, "cand", pid.replace("/", "__") + ".cerr"))) if cls.startswith("reject") or cls == "design" else []
+        rows.append((pid, rank, cls, detail.replace("\t", " ").replace("\n", " "), " | ".join(errs).replace("\t", " ")))
     areas = {}
-    for pid, rank, cls, _ in rows:
+    for pid, rank, cls, _, _ in rows:
         a = areas.setdefault(pid.split("/")[0], {c: 0 for c in CLASSES})
         a[cls] += 1
-    for pid, rank, cls, detail in rows:
+    for pid, rank, cls, detail, _ in rows:
         if cls != "works":
             print("%-12s r%d %-34s %s" % (cls, rank, pid, detail[:150]))
     tot = {c: sum(a[c] for a in areas.values()) for c in CLASSES}
     print("total: " + ", ".join("%s %d" % (c, tot[c]) for c in CLASSES if tot[c]))
     if save:
         with open(os.path.join(pdir, "results.tsv"), "w") as f:
-            f.write("probe\trank\tclass\tdetail\n")
+            f.write("probe\trank\tclass\tdetail\terrors\n")
             for r in rows:
-                f.write("%s\t%d\t%s\t%s\n" % r)
+                f.write("%s\t%d\t%s\t%s\t%s\n" % r)
         used = [c for c in CLASSES if tot[c]]
         with open(os.path.join(pdir, "results.md"), "w") as f:
             f.write("| Area | Probes | " + " | ".join(TITLES[c] for c in used) + " |\n")

@@ -26,3 +26,7 @@ python3 rsc/tests/coverage/counts.py docs/rsc-coverage.md   # the checklist's co
   error or difference.
 - Rebuild `rsc/runtime/librsrt.a` before a run:
   `ROOT=/work/rsc-spike/root tcc/run-host.sh sh /native/rsc/runtime/build.sh gcc /work/rsc6-coverage-rt`.
+- `gaps.py` groups every error in `results.tsv` into gap keys (a missing
+  `T::method`, a std path, or the message) and weights each one by the
+  probes it blocks (8 / 4 / 2 / 1 for ranks 1–4). docs/rsc-coverage.md's
+  top-30 list is made from it by hand.

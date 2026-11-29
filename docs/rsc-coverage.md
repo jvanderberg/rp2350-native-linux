@@ -8,10 +8,8 @@ This note answers "what common Rust does rsc still not handle?" with a list,
 so the gaps can be worked as a list. It has three parts:
 
 1. **The checklist** (section 1): common Rust usage, ranked by how common it is.
-2. **The matrix** (section 2): each probe's result, counted by area. Not
-   filled in yet: it comes from the first full run.
-3. **The gaps** (section 3): the top 30, ranked by commonness × effort. Not
-   filled in yet either.
+2. **The matrix** (section 2): each probe's result, counted by area.
+3. **The gaps** (section 3): the top 30, ranked by commonness × effort.
 
 ## 1. The checklist
 
@@ -567,9 +565,180 @@ Probed so they're ranked with the rest; each carries `//@ by-design:`.
 
 ## 2. The matrix
 
-Not filled in yet: it comes from the first full run of
-`rsc/tests/coverage/run.sh`.
+The run is from plan head c281289, with rsc-host and std built from that
+head and librsrt.a rebuilt. All 358 probes run in about 20 seconds.
+`rsc/tests/coverage/results.tsv` has each probe's class, its first error and
+every other error rsc reported.
+
+### 2.1 By area
+
+The areas are sorted by name here; section 1.3 gives their order by commonness.
+
+| Area | Probes | works | wrong output | rejects (compiler) | rejects (std missing) | unsupported by design |
+|---|---|---|---|---|---|---|
+| advanced | 6 | 1 | 0 | 4 | 1 | 0 |
+| basics | 22 | 20 | 0 | 2 | 0 | 0 |
+| closures | 12 | 7 | 0 | 5 | 0 | 0 |
+| coll | 6 | 0 | 0 | 0 | 6 | 0 |
+| control | 10 | 9 | 0 | 1 | 0 | 0 |
+| design | 7 | 0 | 0 | 0 | 0 | 7 |
+| errors | 16 | 11 | 0 | 2 | 3 | 0 |
+| fmt | 20 | 16 | 0 | 0 | 4 | 0 |
+| hash | 14 | 9 | 0 | 0 | 5 | 0 |
+| io | 17 | 10 | 0 | 0 | 7 | 0 |
+| iter | 30 | 8 | 0 | 3 | 19 | 0 |
+| macros | 4 | 0 | 0 | 4 | 0 | 0 |
+| modules | 10 | 8 | 0 | 2 | 0 | 0 |
+| num | 22 | 6 | 0 | 2 | 14 | 0 |
+| optres | 10 | 3 | 0 | 1 | 6 | 0 |
+| own | 10 | 9 | 0 | 0 | 1 | 0 |
+| patterns | 22 | 19 | 0 | 1 | 2 | 0 |
+| ptr | 13 | 9 | 1 | 0 | 3 | 0 |
+| str | 31 | 8 | 0 | 6 | 17 | 0 |
+| structs | 10 | 10 | 0 | 0 | 0 | 0 |
+| traits | 40 | 23 | 0 | 9 | 8 | 0 |
+| vec | 26 | 10 | 0 | 2 | 14 | 0 |
+| **total** | **358** | **196** | **1** | **44** | **110** | **7** |
+
+### 2.2 By rank
+
+| Rank | Probes | works | wrong | rejects (compiler) | rejects (std) | by design | works, % |
+|---|---|---|---|---|---|---|---|
+| 1 | 96 | 75 | 0 | 7 | 14 | 0 | 78% |
+| 2 | 157 | 82 | 0 | 14 | 59 | 2 | 52% |
+| 3 | 82 | 35 | 0 | 16 | 27 | 4 | 43% |
+| 4 | 23 | 4 | 1 | 7 | 10 | 1 | 17% |
+| **all** | **358** | **196** | **1** | **44** | **110** | **7** | **55%** |
+
+### 2.3 Reading it
+
+- **The core language is in good shape.** structs works 10 of 10; basics 20
+  of 22; patterns 19 of 22; control 9 of 10; ownership 9 of 10; fmt 16 of 20.
+- **Most failures are std surface, not the compiler.**
+  - 110 rejects are std items that are missing.
+  - The biggest single hole is `str`'s iteration and splitting methods: 36
+    probes in nine areas, nine of them rank 1. That's 3.7.1, still to land.
+  - Most of the iter, num, optres and vec failures are missing methods too.
+- **No crashes.** rsc-host didn't panic or hang on any probe, every object
+  linked, and every program that ran exited as the oracle did.
+- **One wrong output:** Option has no niche layout (section 3, gap W1).
+- **The class split is a heuristic.** classify.py puts a missing
+  method, a missing trait impl or an unsupported std path down as "std". A
+  few land in the wrong column. For example, `"3.25".parse::<f64>()` shows
+  as a compiler reject (E0282, "type annotations needed"), but the cause is a
+  missing `FromStr for f64`. Section 3 gives each gap's owner, checked by
+  hand.
+- **Cascades.** A missing method early in a probe can cause later errors.
+  Two examples: a closure `|&x|` whose argument type is unknown gives
+  "cannot find value `x`", and `*c` on an unknown type gives E0614. These are
+  left out of section 3.
+- **How to rerun:** `rsc/tests/coverage/run.sh`, then
+  `python3 rsc/tests/coverage/gaps.py` for the ranked error keys.
+  `gaps.py` weights each gap by the probes it appears in: 8, 4, 2 or 1 for
+  rank 1, 2, 3 or 4. It counts every error in a probe, so a gap that hides
+  behind another probe's first error still counts.
 
 ## 3. The top 30 gaps
 
-Not filled in yet.
+**How it's ranked:** commonness × effort.
+- **Commonness** is the gaps.py weight: the probes blocked, weighted by
+  rank. It's adjusted by hand where one probe stands for an idiom that's
+  much more common than one item. For example, `let n: i32 = s.parse()?`
+  appears in most programs that read input.
+- **Effort** is the size: S (small, under a day), M (medium), L (large).
+- **False rejects** (the policy's worst case) move up.
+
+**Owners:** S = sema, B = borrowck, C = codegen/runtime, L = std-lite.
+These are my best guess. "Planned" means a docs/rsc-m6-plan.md item already
+covers it.
+
+| # | Gap | Minimal repro | Class | Owner | Size | Probes (rank 1) | Note |
+|---|---|---|---|---|---|---|---|
+| 1 | str iteration and splitting: `chars`, `bytes`, `char_indices`, `split`, `split_whitespace`, `lines`, `splitn`, `rsplit`, `split_once`, `matches` | `fn main() { println!("{}", "a b".split(' ').count()); }` | std | L | M | 36 (9) | planned 3.7.1. Blocks most input parsing: hash, io, iter and patterns probes all hit it |
+| 2 | `join`/`concat` on `[&str]`, `[String]`, `[Vec<T>]` | `fn main() { println!("{}", vec!["a", "b"].join(",")); }` | std | L | S | 5 (1) | `Vec<String>` joined by `", "` is in most Display impls |
+| 3 | `for x in &arr` false reject when the array's elements are references | `fn main() { let a = ["x", "y"]; for m in &a { let _ = m; } }` → "lifetime may not live long enough" at 1:1 | compiler (false reject) | B (src/borrowck/regions.rs), or S if the `&[T; N]` IntoIterator lowering hands B a bad constraint | S–M | 1 (1) | `[i32; N]`, `Vec<&str>`, `.iter()` and a `&[&str]` slice all work. The Book's chapter 3 arrays are `["Jan", ..]` |
+| 4 | str search with char and closure patterns: `contains('z')`, `find(' ')`, `find(char::is_whitespace)`, `rfind` | `fn main() { println!("{:?}", "a b".find(' ')); }` | std | L | S | 3 (1) | planned 3.7.1 (Pattern). Today `find` takes `&str` only |
+| 5 | float `FromStr`: `"3.25".parse::<f64>()`, `f32` | `fn main() { let x: f64 = "1.5".parse().unwrap(); println!("{x}"); }` | std | L (+S for the message) | M | 2 (1) | rsc says E0282 "type annotations needed", which doesn't point at the missing impl. Correct rounding needs care (Eisel-Lemire or a big-decimal fallback) |
+| 6 | `?` converting through From when the value's type comes from the binding | `let n: i64 = s.parse()?;` in a fn returning `Result<i64, E>`, with `impl From<ParseIntError> for E` → E0277 "`i64: FromStr<E>`" | compiler (false reject) | S | S–M | 1 (0) | `"5".parse::<i64>()?` works, and so does a `?` with no conversion. The `?` seems to push the fn's error type into parse's inference. Common in every program that has its own error enum |
+| 7 | RangeInclusive, RangeFrom and RangeFull as values: `(1..=n).sum()`, `(1..=5).map(..)`, `(0..=20).rev()`, `zip(1..)`, `drain(..)` | `fn main() { let s: i32 = (1..=100).sum(); println!("{s}"); }` | compiler + std | S (hook) + L | M | 6 (2) | planned 3.7.4 (RangeInclusive). RangeFrom and RangeFull aren't planned yet |
+| 8 | case conversion and edits: `to_uppercase`/`to_lowercase` (str, String, char), `replace`, `replacen`, `strip_prefix`/`strip_suffix`, `trim_matches`, `String::retain`, `make_ascii_uppercase` | `fn main() { println!("{}", "ab".to_uppercase()); }` | std | L | M | 10 (2) | `replace`, `strip_*` and `retain` are planned 3.7.1. Unicode `to_uppercase` needs case tables (rustc's 1.97, as `is_alphabetic` has) |
+| 9 | float math needing libm: `sqrt`, `powf`, `sin`/`cos`/`tan`/`asin`/`atan2`, `exp`, `ln`, `log10`/`log2`, `hypot`, `cbrt`, `mul_add` | `fn main() { println!("{}", 2.0f64.sqrt()); }` | std + runtime | L + C | M | 3 (1) | known gap (3.6). `sqrt` alone is small and correctly rounded (VSQRT, or a soft routine), and it's the rank-1 one |
+| 10 | Option/Result combinators: `map_or`, `filter`, `zip`, `xor`, `is_some_and`, `flatten`, `iter`, `cloned`, `as_deref`, `get_or_insert_with`; Result `and_then`, `unwrap_or_else`, `or_else`, `is_ok_and` | `fn main() { println!("{}", Some(2).map_or(0, \|x\| x * 3)); }` | std | L | S | 8 (0) | planned 3.7.2 |
+| 11 | slice methods: `windows`, `chunks`, `chunks_exact`, `split_first`/`split_last`, `split_at_mut`, `get(a..b)`, `rotate_left`/`right`, `binary_search_by`, `partition_point`, `is_sorted`, `drain`, `splice`, `dedup_by_key`, `shrink_to_fit`, `into_boxed_slice` | `fn main() { println!("{}", [1, 2, 3].windows(2).count()); }` | std | L | S–M | 10 (1) | `windows` and `chunks` are everyday Advent-of-Code tools. `get(range)` needs SliceIndex or a second `get` |
+| 12 | `Ordering::then_with` and `then`; `cmp::Reverse` | `fn main() { println!("{:?}", 1.cmp(&1).then_with(\|\| 2.cmp(&3))); }` | std | L | S | 5 (0) | the usual sort-by-two-keys idiom, and min-heaps |
+| 13 | `Vec<T> == [T; N]`, `assert_eq!(v, [1, 2])` | `fn main() { assert_eq!(vec![1, 2], [1, 2]); }` → E0308 | std (needs const generics) | L, or S for a compiler-known impl | M | 2 (1) | rustc's impl is `PartialEq<[U; N]> for Vec<T>` (G3). Tests compare a Vec with an array literal all the time |
+| 14 | `dyn Trait`: `&dyn`, `Box<dyn Trait>` in a Vec, `Box<dyn Fn>`, `Box<dyn Error>` | `trait A { fn f(&self) -> i32; } struct B; impl A for B { fn f(&self) -> i32 { 1 } } fn main() { let b: Box<dyn A> = Box::new(B); println!("{}", b.f()); }` | compiler | S + C | L | 6 (0) | in progress (3.4) |
+| 15 | Iterator adapters: `flatten`, `find_map`, `max_by`/`min_by`, `rposition`, `cycle`, `partition`, `unzip`, `scan`, `inspect`, `map_while`; `iter::{repeat, once, empty, from_fn, successors, repeat_with}` | `fn main() { let v: Vec<i32> = vec![Some(1), None].into_iter().flatten().collect(); println!("{:?}", v); }` | std | L | S each | 10 (0) | `inspect` and `unzip` are planned 3.7.3 |
+| 16 | return-position `impl Trait` (closures and iterators) | `fn evens() -> impl Iterator<Item = u32> { (0..10).filter(\|x\| x % 2 == 0) } fn main() { println!("{}", evens().count()); }` | compiler | S | M–L | 3 (0) | known gap |
+| 17 | std conversions: `TryFrom`/`TryInto` (2021 prelude), `From<char> for String`, `Into<Vec<u8>>`/`Box<str>`/`Option<T>`, `char::from_u32`, `from_str_radix`, `String::from_utf8`, `str::from_utf8`, `from_utf8_lossy` | `fn main() { println!("{:?}", u8::try_from(300i32).is_err()); }` | std | L | S | 5 (0) | `String::from_utf8` is planned 3.7.1 |
+| 18 | patterns in fn parameters | `fn f(&(x, y): &(i32, i32)) -> i32 { x + y } fn main() { println!("{}", f(&(1, 2))); }` | compiler | S | S–M | 2 (0) | closures already take them (`\|&(a, b)\|` works). The Book's 18.1 example, and `Index<(usize, usize)>` impls |
+| 19 | float and int methods: float `rem_euclid`, `clamp`, `total_cmp`, `is_finite`, `is_sign_*`; int `unsigned_abs`, `count_zeros`, `rotate_*`, `swap_bytes`, `next_power_of_two`, `isqrt`, `ilog*`, `to/from_le/be_bytes` | `fn main() { println!("{}", 2.5f64.clamp(0.0, 1.0)); }` | std | L | S | 9 (0) | the byte-array ones need `[u8; N]` returns (fine) and `from_*_bytes([..])` params |
+| 20 | `std::error::Error` | `use std::error::Error; #[derive(Debug)] struct E; impl std::fmt::Display for E { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "e") } } impl Error for E {} fn main() {}` | std | L (+S: "this standard library trait is not supported") | S | 2 (0) | `Box<dyn Error>` also needs gap 14. `?` into a Box<dyn Error> needs `From<E: Error>` |
+| 21 | `VecDeque` | `use std::collections::VecDeque; fn main() { let mut q = VecDeque::new(); q.push_back(1); println!("{:?}", q.pop_front()); }` | std | L | M | 1 (0) | every BFS |
+| 22 | `mem::take`; `f64::consts` (`PI`, `E`, `TAU`) | `fn main() { println!("{}", std::f64::consts::PI); }` | std | L (+C/S: std consts in .rmeta, G14) | S | 3 (0) | `mem::swap` and `mem::replace` work |
+| 23 | `BTreeMap` / `BTreeSet` (`range`, `first_key_value`, ordered iteration) | `use std::collections::BTreeMap; fn main() { let mut m = BTreeMap::new(); m.insert(2, 'b'); m.insert(1, 'a'); println!("{:?}", m); }` | std | L | L (M as a sorted Vec) | 4 (0) | a sorted-Vec version matches rustc's observable behaviour; it's only slower |
+| 24 | `macro_rules!` | `macro_rules! sq { ($x:expr) => { $x * $x }; } fn main() { println!("{}", sq!(3)); }` | compiler | S | L | 4 (0) | known gap: parsed, not expanded |
+| 25 | HashSet set operations: `union`, `intersection`, `difference`, `symmetric_difference`; `HashMap::retain`, `HashSet::drain` | `use std::collections::HashSet; fn main() { let a: HashSet<i32> = [1, 2].into_iter().collect(); let b: HashSet<i32> = [2].into_iter().collect(); println!("{}", a.intersection(&b).count()); }` | std | L | S | 2 (0) | |
+| 26 | `BinaryHeap` | `use std::collections::BinaryHeap; fn main() { let mut h = BinaryHeap::new(); h.push(3); h.push(5); println!("{:?}", h.pop()); }` | std | L | S–M | 1 (0) | with gap 12's `Reverse`, Dijkstra |
+| 27 | fn pointers: calling through `&fn`, a non-capturing closure coerced to `fn` | `fn inc(x: i32) -> i32 { x + 1 } fn main() { let t = [inc]; for f in t.iter() { println!("{}", f(1)); } let g: fn(i32) -> i32 = \|x\| x * 2; println!("{}", g(2)); }` | compiler | S | S | 1 (0) | E0618 "expected function, found `&fn(i32) -> i32`"; E0308 on the coercion |
+| 28 | Formatter API in user impls: `f.pad`, `f.alternate()`, `f.width()`, `f.precision()`, `debug_struct`, `debug_list` | `use std::fmt; struct N; impl fmt::Display for N { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.pad("n") } } fn main() { println!("[{:>3}]", N); }` | compiler (built-in fmt) | S (+C runtime) | M | 2 (0) | a user Display that's printed with a width (`{:>10}` on a struct) needs `pad` |
+| 29 | associated consts in traits | `trait T { const N: u32; } struct A; impl T for A { const N: u32 = 3; } fn main() { println!("{}", A::N); }` | compiler | S | M | 1 (0) | inherent associated consts work |
+| 30 | `#[cfg(..)]` on items | `#[cfg(target_pointer_width = "32")] fn w() -> u32 { 32 } #[cfg(target_pointer_width = "64")] fn w() -> u32 { 64 } fn main() { println!("{}", w()); }` → E0428 | compiler | S | S | 1 (0) | `#[cfg(test)] mod tests` already works, and so does `cfg!(..)` |
+
+### 3.1 Wrong output
+
+| # | Gap | Repro | Owner | Size |
+|---|---|---|---|---|
+| W1 | No niche layout for Option: `size_of::<Option<Box<i32>>>()` is 8 (rustc 4). The same goes for `Option<&T>`, `Option<bool>` (2, rustc 1), `Option<char>`, and `Option<Vec<T>>`/`Option<String>` (16, rustc 12) | `fn main() { println!("{}", std::mem::size_of::<Option<Box<i32>>>()); }` | C (layout), S if Option's lang item needs a hook | M |
+
+Only `size_of` shows it in output, so it's rank 4 as output. As memory it
+matters more: every `Option<Box<Node>>` link in a list or tree is twice the
+size, on the board's heap.
+
+### 3.2 Below the top 30
+
+These are in rough order. Each one blocks a single probe of rank 3 or 4,
+or is by design.
+- **`impl` blocks inside fn bodies** (S, S). The local struct is accepted;
+  its impl isn't.
+- **`static mut`** (S/C, S).
+- **`AsRef<str>`, `AsRef<[T]>` bounds** (L+S, S). `impl Into<String>`
+  params work.
+- **`env::var`** (L+C, S).
+- **`Path`/`PathBuf`** (known: no custom DSTs).
+- **`OpenOptions`, `fs::create_dir`, `read_dir`** (L+C, M).
+- **`std::num::Wrapping`** (L, S).
+- **`Cow`** (L, M).
+- **`PhantomData`** (L+S, S).
+- **`LinkedList`** (L, M).
+- **i128/u128** (S+C, L).
+- **`extern "C"`** (planned 3.8).
+- **`union`** (S+C, M).
+- **Qualified paths `<T as Trait>::f`** (S, M).
+- **Raw-pointer methods** `add`, `offset`, `is_null`; `slice::as_mut_ptr`
+  and `from_raw_parts_mut` (L, S).
+- **By design** (`design/`): threads, mpsc, Arc/Mutex, `Instant`, async,
+  `Command`, const generics. Each fails with a plain "not supported".
+
+### 3.3 Already working
+
+These are worth knowing before anyone files them as gaps.
+- **The language:** shadowing, labeled loops and labeled blocks, slice
+  patterns, `@` bindings, `matches!`.
+- **Traits and generics:** derive (Debug, Clone, Copy, PartialEq, Eq,
+  PartialOrd, Ord, Default including `#[default]`, Hash), `impl Add`,
+  blanket impls,
+  supertraits, generic traits, default generic params, `impl Deref`,
+  `impl Drop` and drop order.
+- **Closures:** FnMut, FnOnce and move closures, closures in struct fields,
+  `impl Fn` and `impl Into<String>` parameters.
+- **Smart pointers:** `Rc`/`Weak` trees, `Rc<RefCell<..>>` graphs, `Cell`.
+- **io:** stdin `read_line` and `lines()`; `BufWriter`; `writeln!` to
+  stdout and to Files; `File::open` + `BufReader::lines`; `ErrorKind`
+  matching; `env::args`; `process::exit`. The `read_to_string`,
+  `lock().lines()` and `fs::read_to_string` probes stop at gap 1 first.
+- **fmt:** width, fill, alignment, `+`, `#x`/`#b`, `{:e}`, named,
+  positional and `$` arguments, `{:#?}`, and the float edge cases.
+- **HashMap and HashSet** apart from gap 25.
+- **Panics:** messages, `expect`, the RefCell double borrow, overflow, and
+  division by zero, each with the oracle's location.
