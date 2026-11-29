@@ -2293,3 +2293,14 @@ fn adt_param_bounds() {
         assert!(c.iter().any(|x| x == "E0277" || x == "E0367"), "{}: {:?}", s, c);
     }
 }
+
+/// G24: a reference to a raw pointer without `as`, and `*mut` to
+/// `*const`; never `&T` or `*const T` to `*mut T`.
+#[test]
+fn ref_to_ptr_coercion() {
+    let ok = "fn f(_: *mut u8, _: *const u8) {}\nfn main() { let mut x = 1u8; let r = &mut x; f(r, r); let p: *mut u8 = r; let _: *const u8 = p; let _: *const u8 = &x; }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    for s in ["fn main() { let x = 1u8; let _: *mut u8 = &x; }", "fn main() { let x = 1u8; let p: *const u8 = &x; let _: *mut u8 = p; }"] {
+        assert_eq!(codes(s), ["E0308"], "{}", s);
+    }
+}

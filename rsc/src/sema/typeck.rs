@@ -69,7 +69,8 @@ pub enum Res {
 
 /// An adjustment applied to an expression's value: `derefs` derefs, then
 /// an autoref, then an unsize (`&[T; N]` to `&[T]`) or a reify (fn item
-/// to fn pointer).
+/// to fn pointer), then `ptr`: a reference (or `*mut T`) to a raw
+/// pointer, of the autoref's mutability (a `*mut`'s: `*const`), G24.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Adjust {
     pub derefs: u8,
@@ -77,6 +78,7 @@ pub struct Adjust {
     pub autoref: u8,
     pub unsize: bool,
     pub reify: bool,
+    pub ptr: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -676,6 +678,20 @@ impl<'a> Ck<'a> {
                         }
                         inner = z;
                     }
+                }
+                // &mut T -> *mut T, &T -> *const T (a reborrow, then the
+                // pointer), *mut T -> *const T
+                (TyKind::Ref(ma, x) | TyKind::RawPtr(ma, x), TyKind::RawPtr(mt, y)) if (if matches!(ka, TyKind::Ref(..)) { *ma == Mutbl::Mut || *mt == Mutbl::Not } else { *ma == Mutbl::Mut && *mt == Mutbl::Not }) && self.unify(*x, *y) => {
+                    let mt = *mt;
+                    let mut adj = Adjust { ptr: true, ..Adjust::default() };
+                    if matches!(ka, TyKind::Ref(..)) {
+                        (adj.derefs, adj.autoref) = (1, 1 + (mt == Mutbl::Mut) as u8);
+                        if mt == Mutbl::Mut {
+                            self.mark_mut(e);
+                        }
+                    }
+                    self.t.adj[e.index()] = adj;
+                    return true;
                 }
                 (TyKind::FnDef(f, args), TyKind::FnPtr(..)) => {
                     let (ps, r) = self.sig_of(*f, args);
@@ -2362,7 +2378,7 @@ impl<'a> Ck<'a> {
                     };
                     if let Some(b) = b {
                         let unsize = matches!(self.kind_of(st), Some(TyKind::Array(..)));
-                        self.t.adj[mc.recv.index()] = Adjust { derefs: i as u8, autoref: 1, unsize, reify: false };
+                        self.t.adj[mc.recv.index()] = Adjust { derefs: i as u8, autoref: 1, unsize, ..Adjust::default() };
                         self.t.res[e.index()] = Res::Builtin(b);
                         self.args(e, &[], &args, "method");
                         return match b {
