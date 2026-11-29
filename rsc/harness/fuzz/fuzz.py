@@ -521,6 +521,8 @@ KNOWN = {
     # (M6, found/rsc-reject-bound-output) R of `F: Fn(A) -> R` with F not a closure literal;
     # gen.py binds those results to a typed local unless --known-triggers
     "bound-output": ("rsc-reject", r"trait bound `(\{closure\}|fn item \{[^}]*\}): Fn<|trait bound `_: fmt::"),
+    # (M7 at 20f1deb, not reduced: the coordinator's) for x in &mut v / v: &mut Vec, &mut [T; N]
+    "for-mut-vec": ("rsc-reject", r"`&mut [^`]*` is not an iterator"),
     # (M7, found/rsc-reject-for-projection) a for loop over an adapter holding a closure
     "for-projection": ("rsc-reject", r"`\w+<.*>` is not an iterator|: IntoIterator<"),
     # (M7, found/rsc-reject-adapter-item) a closure parameter after an adapter, dereferenced or

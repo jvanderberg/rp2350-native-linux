@@ -594,7 +594,9 @@ fn conv_err(x: i32) -> u32 {
         if c == "from":
             src = self.pick(self.INT_FROM[t])
             a, ao = self.expr(src, env, ctx, d + 1, True)
-            if self.chance(0.3):
+            # known bug from-run: rsc takes T::from's argument as T when it calls a method with a
+            # `where F: Fn(A) -> R` clause (Holder::run); the qualified form is fine
+            if self.chance(0.3) or ".run(" in a and not self.known_triggers:
                 return "<%s as From<%s>>::from(%s)" % (t, src, a), ao
             return "%s::from(%s)" % (t, a), ao
         return "%s::default()" % t, False
