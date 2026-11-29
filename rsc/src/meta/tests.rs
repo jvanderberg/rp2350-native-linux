@@ -339,7 +339,7 @@ fn self_ty_round_trip() {
     let mut r = Rmeta::open(Bytes(&file)).unwrap();
     let m = r.import(&mut tcx, &mut sy).unwrap();
     for k in [i, j] {
-        let f = rmeta::decode_fn(&r.fn_record(k as u32).unwrap(), &m, &sy).unwrap();
+        let f = rmeta::decode_fn(&r.fn_record(k as u32).unwrap(), &m).unwrap();
         let want = c.tcx.fns[k].regions.clone().map(|mut x| {
             x.self_ty = x.self_ty.map(|(t, s)| (m.ty(t.0).unwrap(), s));
             x
@@ -404,7 +404,7 @@ fn rmeta_import() {
                 assert_eq!(print_body(&c.tcx, &c.sy, b), print_body(&tcx, &sy, &d), "{name} (into a crate: {into_base})");
             }
             for i in 0..c.tcx.fns.len() as u32 {
-                let f = rmeta::decode_fn(&r.fn_record(i).unwrap(), &m, &sy).unwrap();
+                let f = rmeta::decode_fn(&r.fn_record(i).unwrap(), &m).unwrap();
                 let g = &tcx.fns[(f0 + i) as usize];
                 assert_eq!((&f.symbol, f.params.clone(), f.ret, f.kind), (&g.symbol, g.params.clone(), g.ret, g.kind), "{name}");
                 // the writer's Local fns: Foreign here unless generic
@@ -536,7 +536,7 @@ fn rmeta_static_data() {
 /// DIGEST; a change to irb's programs updates DIGEST alone.
 #[test]
 fn format_pinned() {
-    const DIGEST: u64 = 0x1ff9_7e2c_29fd_805a;
+    const DIGEST: u64 = 0xe110_f9f7_2cf6_6b29;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut n = 0;
     for p in crate::codegen::test_programs() {
@@ -552,7 +552,7 @@ fn format_pinned() {
         n += 1;
     }
     assert!(n > 10);
-    assert_eq!((rmeta::FORMAT, h), (11, DIGEST), "the .rmeta encoding changed: bump FORMAT (and DIGEST)");
+    assert_eq!((rmeta::FORMAT, h), (13, DIGEST), "the .rmeta encoding changed: bump FORMAT (and DIGEST)");
 }
 
 /// The closure table (M6, contract 3.1.8): codegen's closures program

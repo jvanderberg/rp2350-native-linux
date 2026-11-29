@@ -576,14 +576,13 @@ impl Sema {
                 self.instances.insert(k, (g, args, f));
             }
         }
-        // std's symbols are taken (its fns are global in libstd.a); its
-        // generic fns are instantiated once needed (as embedded: `need`);
-        // its synthesized fns (built, in libstd.a) are found, not rebuilt
-        // (drop glue: through `tcx.drop_glue`, F's)
+        // std's symbols are taken (its fns are global in libstd.a:
+        // `unique_symbol` asks `Fns::lib_find`); its generic fns are
+        // instantiated once needed (as embedded: `need`); its synthesized
+        // fns (built, in libstd.a) are found, not rebuilt (drop glue:
+        // through `tcx.drop_glue`, F's). None is decoded here.
         for i in 0..self.tcx.fns.len() {
-            let s = self.tcx.fns[i].symbol.clone();
-            self.unique_symbol(&s);
-            if self.tcx.fns[i].generics > 0 {
+            if self.tcx.fns.generic(i) {
                 self.lazy.insert(FnId(i as u32));
             }
             use FnSrc::*;

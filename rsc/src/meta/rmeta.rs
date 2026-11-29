@@ -54,7 +54,7 @@ const FOOT: &[u8; 4] = b"RSCM";
 /// The encoding's version: bump it with any change to what the writer
 /// puts in a section, a record or a blob (`meta::body` included), and
 /// update `meta::tests::format_pinned`.
-pub const FORMAT: u32 = 11;
+pub const FORMAT: u32 = 13;
 /// Header flag: this is std.
 pub const STD: u32 = 1;
 const HDR: usize = 24;
@@ -134,9 +134,10 @@ impl RmetaWriter {
         let o = &mut self.out;
         let mut secs = [(0u32, 0u32); NSEC];
         let mut fn_ix = Vec::with_capacity(tcx.fns.len() + 1);
-        // each fn's symbol as prefix + its name + tail: the distinct
-        // prefixes once, after the strings (`rs.std.vec.Vec.`; std has a
-        // couple of hundred), and per fn the prefix's number and the tail
+        // each fn's symbol as prefix + the rest (its name and a tail): the
+        // distinct prefixes once, after the strings (`rs.std.vec.Vec.`; std
+        // has a couple of hundred), and per fn the prefix's number and the
+        // rest, so that one fn decodes without the interner
         let mut prefixes: Vec<&[u8]> = Vec::new();
         let split: Vec<(u32, &[u8])> = tcx
             .fns
@@ -150,7 +151,7 @@ impl RmetaWriter {
                             prefixes.push(p);
                             prefixes.len() - 1
                         });
-                        (k as u32 + 1, &s[i + name.len()..])
+                        (k as u32 + 1, &s[i..])
                     }
                     None => (0, s),
                 }
@@ -211,7 +212,7 @@ impl RmetaWriter {
                     }
                 }
                 5 => {
-                    for f in &tcx.fns {
+                    for f in tcx.fns.iter() {
                         fn_ix.push(o.len() as u32);
                         put_fn(o, f, split[fn_ix.len() - 1]);
                     }
@@ -248,6 +249,13 @@ impl RmetaWriter {
                         leb::u(o, t.0 as u64);
                         leb::u(o, f.0 as u64);
                     }
+                    // the fn summary, for a reader that decodes fns on
+                    // demand: which are generic, and (symbol hash, fn) by hash
+                    let g: Vec<u8> = tcx.fns.iter().map(|f| (f.generics > 0) as u8).collect();
+                    leb::bytes(o, &g);
+                    let mut h: Vec<(u32, u32)> = tcx.fns.iter().enumerate().map(|(i, f)| (crate::ty::sym_hash(f.symbol.as_bytes()), i as u32)).collect();
+                    h.sort_unstable();
+                    pairs(o, &h);
                 }
                 _ => o.extend_from_slice(sema),
             }
@@ -698,6 +706,20 @@ impl<P: Pread> Rmeta<P> {
     /// where `tcx` has none. The `Remap` from the writer's ids to these,
     /// for the blobs.
     pub fn import(&mut self, tcx: &mut Tcx, sy: &mut Interner) -> R<Remap> {
+        self.import_with(tcx, sy, true).map(|x| x.0)
+    }
+
+    /// [`import`](Rmeta::import), less the fns: their ids are `0..nfns`
+    /// (`tcx` has none yet), to be decoded on demand (`Fns::set_lib`) with
+    /// the summary this returns.
+    pub fn import_lazy(&mut self, tcx: &mut Tcx, sy: &mut Interner) -> R<(Remap, FnSum)> {
+        if !tcx.fns.is_empty() {
+            return Err(bad(Error::Corrupt));
+        }
+        self.import_with(tcx, sy, false)
+    }
+
+    fn import_with(&mut self, tcx: &mut Tcx, sy: &mut Interner, eager: bool) -> R<(Remap, FnSum)> {
         let mut m = Remap::default();
         // each section is dropped once decoded: the next is read only then
         let s = self.section(Sec::Strings)?;
@@ -771,11 +793,13 @@ impl<P: Pread> Rmeta<P> {
             tcx.adt_regions.push(AdtRegions { adt, count, fields, bounds });
         }
         drop(s);
-        let s = self.section(Sec::Fns)?;
-        let mut r = Rd::new(&s);
-        for _ in 0..self.nfns {
-            let f = get_fn(&mut r, &m, sy)?;
-            tcx.fns.push(f);
+        if eager {
+            let s = self.section(Sec::Fns)?;
+            let mut r = Rd::new(&s);
+            for _ in 0..self.nfns {
+                let f = get_fn(&mut r, &m)?;
+                tcx.fns.push(f);
+            }
         }
         for _ in 0..nc {
             let parent = m.func(cr.u32()?)?;
@@ -801,7 +825,7 @@ impl<P: Pread> Rmeta<P> {
             }
             tcx.closures.push(ClosureDef { parent, body, kind, upvars, pending: false });
         }
-        drop((s, cs));
+        drop(cs);
         let s = self.section(Sec::Data)?;
         let mut r = Rd::new(&s);
         let n = r.count()?;
@@ -839,8 +863,22 @@ impl<P: Pread> Rmeta<P> {
                 tcx.drop_glue.insert(k, (t, f));
             }
         }
-        Ok(m)
+        let generic = r.bytes()?.to_vec();
+        let by_hash = get_pairs(&mut r)?;
+        if generic.len() != self.nfns as usize || by_hash.len() != generic.len() {
+            return Err(bad(Error::Corrupt));
+        }
+        Ok((m, FnSum { generic, by_hash }))
     }
+}
+
+/// What a reader that decodes fns on demand needs of all of them.
+#[derive(Debug, Default)]
+pub struct FnSum {
+    /// Per fn: 1 if generic
+    pub generic: Vec<u8>,
+    /// (symbol hash, fn), sorted
+    pub by_hash: Vec<(u32, u32)>,
 }
 
 fn utf8(b: &[u8]) -> R<String> {
@@ -985,17 +1023,16 @@ fn get_adt(r: &mut Rd, m: &Remap) -> R<AdtDef> {
 
 /// One fn record, its ids through `m`, as [`Rmeta::import`] makes it.
 /// `sy`: the interner [`Rmeta::import`] read the strings into.
-pub fn decode_fn(rec: &[u8], m: &Remap, sy: &Interner) -> R<FnDef> {
-    get_fn(&mut Rd::new(rec), m, sy)
+pub fn decode_fn(rec: &[u8], m: &Remap) -> R<FnDef> {
+    get_fn(&mut Rd::new(rec), m)
 }
 
-fn get_fn(r: &mut Rd, m: &Remap, sy: &Interner) -> R<FnDef> {
+fn get_fn(r: &mut Rd, m: &Remap) -> R<FnDef> {
     let name = m.sym(r.u32()?)?;
     let k = r.u32()?;
     let mut symbol = String::new();
     if k > 0 {
         symbol.push_str(m.prefixes.get(k as usize - 1).ok_or_else(|| bad(Error::Corrupt))?);
-        symbol.push_str(sy.str(name));
     }
     symbol.push_str(&utf8(r.bytes()?)?);
     let fl = r.byte()?;

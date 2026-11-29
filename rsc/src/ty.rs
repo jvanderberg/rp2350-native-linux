@@ -434,12 +434,113 @@ pub struct Lang {
     pub entry: Option<FnId>,
 }
 
+/// A library's fns, decoded one at a time, on first use (contract 3.x:
+/// std's 901 FnDefs would be ~360 KiB in memory, and a compile uses ~60).
+pub trait LazyFns {
+    /// Library fn `i`'s def. A read error (the file went away) gives a
+    /// placeholder and makes [`failed`](LazyFns::failed) true.
+    fn load(&self, i: u32) -> FnDef;
+    fn failed(&self) -> bool;
+    /// The (symbol hash, library fn) pairs with hash `h` ([`sym_hash`]).
+    fn by_hash(&self, h: u32) -> &[(u32, u32)];
+    /// Whether library fn `i` is generic, without decoding it.
+    fn generic(&self, i: u32) -> bool;
+}
+
+/// FNV-1a of a symbol (`LazyFns::by_hash`; .rmeta's fn summary).
+pub fn sym_hash(s: &[u8]) -> u32 {
+    s.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+}
+
+/// The fn table (`Tcx::fns`): `Vec<FnDef>`'s indexing, `get`, `len`,
+/// `push` and `iter`, with a library's fns (ids `0..lib_len`) decoded on
+/// first access. `iter` decodes every one: tests and the library writer.
+#[derive(Clone, Default)]
+pub struct Fns {
+    lib: Vec<core::cell::OnceCell<alloc::boxed::Box<FnDef>>>,
+    own: Vec<FnDef>,
+    src: Option<alloc::rc::Rc<dyn LazyFns>>,
+}
+
+impl core::fmt::Debug for Fns {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl Fns {
+    /// Make ids `0..n` the library's, decoded through `src`; the table
+    /// must be empty.
+    pub fn set_lib(&mut self, n: u32, src: alloc::rc::Rc<dyn LazyFns>) {
+        assert!(self.len() == 0);
+        self.lib = (0..n).map(|_| core::cell::OnceCell::new()).collect();
+        self.src = Some(src);
+    }
+    pub fn len(&self) -> usize {
+        self.lib.len() + self.own.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn push(&mut self, f: FnDef) {
+        self.own.push(f)
+    }
+    pub fn get(&self, i: usize) -> Option<&FnDef> {
+        match self.lib.get(i) {
+            Some(c) => Some(c.get_or_init(|| alloc::boxed::Box::new(self.src.as_ref().unwrap().load(i as u32)))),
+            None => self.own.get(i - self.lib.len()),
+        }
+    }
+    pub fn get_mut(&mut self, i: usize) -> Option<&mut FnDef> {
+        if i < self.lib.len() {
+            self.get(i);
+            return self.lib[i].get_mut().map(|b| &mut **b);
+        }
+        self.own.get_mut(i - self.lib.len())
+    }
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &FnDef> + ExactSizeIterator + '_ {
+        (0..self.len()).map(|i| &self[i])
+    }
+    /// A read error decoding a library fn (the driver reports it).
+    pub fn load_failed(&self) -> bool {
+        self.src.as_ref().is_some_and(|s| s.failed())
+    }
+    /// The library fn with symbol `s` (decoding only those whose symbol
+    /// hashes the same).
+    pub fn lib_find(&self, s: &str) -> Option<FnId> {
+        let src = self.src.as_ref()?;
+        src.by_hash(sym_hash(s.as_bytes())).iter().map(|x| x.1).find(|&i| self[i as usize].symbol == s).map(FnId)
+    }
+    /// Whether fn `i` is generic; a library fn's without decoding it.
+    pub fn generic(&self, i: usize) -> bool {
+        match (&self.src, i < self.lib.len()) {
+            (Some(s), true) => s.generic(i as u32),
+            _ => self.own[i - self.lib.len()].generics > 0,
+        }
+    }
+}
+
+impl core::ops::Index<usize> for Fns {
+    type Output = FnDef;
+    fn index(&self, i: usize) -> &FnDef {
+        self.get(i).expect("fn id out of range")
+    }
+}
+
+impl core::ops::IndexMut<usize> for Fns {
+    fn index_mut(&mut self, i: usize) -> &mut FnDef {
+        self.get_mut(i).expect("fn id out of range")
+    }
+}
+
 /// The crate's tables. Built by semantic analysis; read by everything after.
 #[derive(Clone, Debug, Default)]
 pub struct Tcx {
     pub tys: Vec<TyKind>,
     pub adts: Vec<AdtDef>,
-    pub fns: Vec<FnDef>,
+    /// The fns, by `FnId`: a library's (std's, imported first, decoded
+    /// from its .rmeta when first used), then the crate's.
+    pub fns: Fns,
     pub data: Vec<DataDef>,
     pub files: Vec<SourceFile>,
     pub lang: Lang,

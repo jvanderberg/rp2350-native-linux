@@ -501,7 +501,12 @@ pub fn run(sys: &mut dyn Sys, args: &[&str]) -> i32 {
         };
         let mut tcx = fe.tcx;
         let t0 = sys.now_us();
-        let r = fe.cg_err.map_or_else(|| session.finish(&mut tcx), Err);
+        let mut r = fe.cg_err.map_or_else(|| session.finish(&mut tcx), Err);
+        // a std fn decoded on demand that could not be read (the file
+        // changed or went away mid-compile): a placeholder was used
+        if tcx.fns.load_failed() {
+            r = Err(String::from("std.rmeta: a read failed during the compile"));
+        }
         if opts.emit & (EMIT_OBJ | EMIT_LINK) == EMIT_OBJ {
             // nothing runs after the object is written: the process's
             // exit frees the tables (std's: about 1.3M instructions to
@@ -1417,6 +1422,19 @@ mod tests {
         assert_eq!(tcx.fns[spush].kind, crate::ty::FnKind::Foreign);
         assert!(r.body_blob(spush as u32).unwrap().is_none());
         assert!(tcx.fns.iter().all(|g| g.symbol != "rs_user_main"));
+        // meta::StdLib into an empty crate (as sema imports std): the fns
+        // decoded on demand, the same as all at once
+        let mut lazy = crate::meta::StdLib::open(f.data[1].clone()).unwrap();
+        let (mut t2, mut s2) = (crate::ty::Tcx::new(), crate::syntax::intern::Interner::new());
+        lazy.import(&mut t2, &mut s2).unwrap();
+        assert_eq!(t2.fns.lib_find("rs.std.vec.Vec.push"), Some(crate::ty::FnId(push as u32)));
+        assert_eq!(t2.fns.lib_find("rs.std.no.such"), None);
+        assert!(t2.fns.generic(push) && !t2.fns.generic(spush));
+        assert_eq!(t2.fns.len(), tcx.fns.len());
+        for i in 0..tcx.fns.len() {
+            assert_eq!(alloc::format!("{:?}", t2.fns[i]), alloc::format!("{:?}", tcx.fns[i]));
+        }
+        assert!(!t2.fns.load_failed());
         // meta::StdLib over it, into a crate that has a fn already (ids move)
         let mut lib = crate::meta::StdLib::open(f.data[1].clone()).unwrap();
         let (mut tcx, mut sy) = (crate::ty::Tcx::new(), crate::syntax::intern::Interner::new());

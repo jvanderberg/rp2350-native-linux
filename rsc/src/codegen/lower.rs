@@ -3078,11 +3078,14 @@ impl Session {
     pub fn finish(mut self, tcx: &mut Tcx) -> Result<(Vec<u8>, Stats), String> {
         let mut cx = self.take(tcx, &[]);
         Self::declare_new(&mut cx)?;
-        for (i, f) in cx.tcx.fns.iter().enumerate() {
+        for i in 0..cx.tcx.fns.len() {
             // a fn some body refers to (a generic one has no symbol: only
-            // its instances have code)
-            let used = cx.fns[i] != UNDECL;
-            if f.kind == FnKind::Local && used && !self.defined.get(i).copied().unwrap_or(false) {
+            // its instances have code); std's unused stay undecoded
+            if cx.fns[i] == UNDECL {
+                continue;
+            }
+            let f = &cx.tcx.fns[i];
+            if f.kind == FnKind::Local && !self.defined.get(i).copied().unwrap_or(false) {
                 let mut e = err("no body for ");
                 e.push_str(&f.symbol);
                 return Err(e);

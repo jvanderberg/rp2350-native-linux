@@ -1033,7 +1033,8 @@ impl Sema {
             if s >= self.syms_used.len() {
                 self.syms_used.resize(s + 1, false);
             }
-            if !self.syms_used[s] {
+            // (a library's symbols are taken too)
+            if !self.syms_used[s] && self.tcx.fns.lib_find(&name).is_none() {
                 self.syms_used[s] = true;
                 return name;
             }
