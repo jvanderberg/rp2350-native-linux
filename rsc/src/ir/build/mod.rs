@@ -8,12 +8,14 @@
 //! something that diverges goes into a fresh block with no predecessors;
 //! such blocks are removed at the end.
 
+mod clone;
 mod drop;
 mod eq;
 mod fmt;
 mod intrinsics;
 mod matches;
 
+pub use clone::clone_fn;
 pub use eq::eq_fn;
 pub use drop::{drop_glue, drops_to_calls};
 pub use fmt::{debug_fn, display_fn, finish_synthesized_fns, fmt_impl_fn, str_eq_fn};

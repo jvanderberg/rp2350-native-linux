@@ -2546,6 +2546,10 @@ impl<'a> Ck<'a> {
                 MacArgs::Repeat(x, n) => {
                     self.expr_coerce(x, el);
                     self.expr_coerce(n, p.usize_);
+                    // `vec![x; n]` clones x (std's `T: Clone`)
+                    if let Some(tr) = self.s.clone_trait {
+                        self.obligs.push((self.ast[x].sp, el, tr, Vec::new()));
+                    }
                 }
                 _ => {}
             }
@@ -2949,6 +2953,15 @@ impl<'a> Ck<'a> {
             return out;
         }
         if is_var(st) {
+            // an integer or float literal's type: every such type is Copy,
+            // so Clone is compiler-known for it (`let x = 5; x.clone()`)
+            if matches!(self.inf.var_kind(st), Some(VarKind::Int | VarKind::Float)) {
+                if let Some(tr) = self.s.clone_trait {
+                    if let Some(i) = self.s.traits[tr as usize].items.iter().position(|x| x.name == name) {
+                        out.push((tr, i as u32, None));
+                    }
+                }
+            }
             return out;
         }
         for tr in 0..self.s.traits.len() as u32 {
@@ -2958,7 +2971,7 @@ impl<'a> Ck<'a> {
                 continue;
             }
             let mut hit = self.s.impls.iter().any(|im| im.tr == tr && self.may_match(im.self_ty, st));
-            if !hit && self.s.traits[tr as usize].fmt.is_some() && !self.inf.has_vars(&self.s.tcx, st) {
+            if !hit && (self.s.traits[tr as usize].fmt.is_some() || Some(tr) == self.s.clone_trait) && !self.inf.has_vars(&self.s.tcx, st) {
                 let t = self.inf.resolve(&mut self.s.tcx, st, st);
                 hit = self.s.select(t, tr, &[], &self.env, self.copy) == Some(super::traits::Sel::Builtin);
             }

@@ -16,6 +16,18 @@ pub static STD_FILES: &[(&str, &[u8])] = &[
     ("vec", include_bytes!("../../std/vec.rs")),
 ];
 
+/// `std::clone`: compiler-bound (the host build has core's). Clone of a
+/// Copy type, a tuple or array of Clone, or a `#[derive(Clone)]` ADT is
+/// compiler-known (`rs.clone.N`); other types need an `impl Clone`.
+pub static CLONE: &[u8] = b"
+pub trait Clone {
+    fn clone(&self) -> Self;
+}
+";
+
+/// The compiler-bound modules parsed as std source after STD_FILES.
+pub static COMPILER_MODS: &[(&str, &[u8])] = &[("intrinsics", INTRINSICS), ("clone", CLONE)];
+
 /// `std::intrinsics` (rsc/std/README.md's table, agreed with H): the
 /// signatures only. The builder lowers each call in place (FnSrc::Intrinsic);
 /// the bodies are never checked.
