@@ -1,0 +1,343 @@
+i8 -128: -64 -32 -16 -8 -4 -2
+  % 0 0 0 0 0 0
+  0? true false true true
+i8 -127: -63 -31 -15 -7 -3 -1
+  % -1 -3 -7 -15 -31 -63
+  0? false true false false
+i8 -65: -32 -16 -8 -4 -2 -1
+  % -1 -1 -1 -1 -1 -1
+  0? false true false false
+i8 -64: -32 -16 -8 -4 -2 -1
+  % 0 0 0 0 0 0
+  0? true false true false
+i8 -63: -31 -15 -7 -3 -1 0
+  % -1 -3 -7 -15 -31 -63
+  0? false true false false
+i8 -33: -16 -8 -4 -2 -1 0
+  % -1 -1 -1 -1 -1 -33
+  0? false true false false
+i8 -32: -16 -8 -4 -2 -1 0
+  % 0 0 0 0 0 -32
+  0? true false false false
+i8 -31: -15 -7 -3 -1 0 0
+  % -1 -3 -7 -15 -31 -31
+  0? false true false false
+i8 -17: -8 -4 -2 -1 0 0
+  % -1 -1 -1 -1 -17 -17
+  0? false true false false
+i8 -16: -8 -4 -2 -1 0 0
+  % 0 0 0 0 -16 -16
+  0? true false false false
+i8 -15: -7 -3 -1 0 0 0
+  % -1 -3 -7 -15 -15 -15
+  0? false true false false
+i8 -9: -4 -2 -1 0 0 0
+  % -1 -1 -1 -9 -9 -9
+  0? false true false false
+i8 -8: -4 -2 -1 0 0 0
+  % 0 0 0 -8 -8 -8
+  0? true false false false
+i8 -7: -3 -1 0 0 0 0
+  % -1 -3 -7 -7 -7 -7
+  0? false true false false
+i8 -5: -2 -1 0 0 0 0
+  % -1 -1 -5 -5 -5 -5
+  0? false true false false
+i8 -4: -2 -1 0 0 0 0
+  % 0 0 -4 -4 -4 -4
+  0? true true false false
+i8 -3: -1 0 0 0 0 0
+  % -1 -3 -3 -3 -3 -3
+  0? false true false false
+i8 -2: -1 0 0 0 0 0
+  % 0 -2 -2 -2 -2 -2
+  0? true true false false
+i8 -1: 0 0 0 0 0 0
+  % -1 -1 -1 -1 -1 -1
+  0? false true false false
+i8 0: 0 0 0 0 0 0
+  % 0 0 0 0 0 0
+  0? true false true true
+i8 1: 0 0 0 0 0 0
+  % 1 1 1 1 1 1
+  0? false true false false
+i8 2: 1 0 0 0 0 0
+  % 0 2 2 2 2 2
+  0? true true false false
+i8 3: 1 0 0 0 0 0
+  % 1 3 3 3 3 3
+  0? false true false false
+i8 7: 3 1 0 0 0 0
+  % 1 3 7 7 7 7
+  0? false true false false
+i8 8: 4 2 1 0 0 0
+  % 0 0 0 8 8 8
+  0? true false false false
+i8 9: 4 2 1 0 0 0
+  % 1 1 1 9 9 9
+  0? false true false false
+i8 63: 31 15 7 3 1 0
+  % 1 3 7 15 31 63
+  0? false true false false
+i8 64: 32 16 8 4 2 1
+  % 0 0 0 0 0 0
+  0? true false true false
+i8 65: 32 16 8 4 2 1
+  % 1 1 1 1 1 1
+  0? false true false false
+i8 126: 63 31 15 7 3 1
+  % 0 2 6 14 30 62
+  0? true true false false
+i8 127: 63 31 15 7 3 1
+  % 1 3 7 15 31 63
+  0? false true false false
+i16 -32768: -16384 -8192 -256 -128 -2
+  % 0 0 0 0 0
+  0? true false true
+i16 -32767: -16383 -8191 -255 -127 -1
+  % -1 -3 -127 -255 -16383
+  0? false true false
+i16 -16385: -8192 -4096 -128 -64 -1
+  % -1 -1 -1 -1 -1
+  0? false true false
+i16 -16384: -8192 -4096 -128 -64 -1
+  % 0 0 0 0 0
+  0? true false true
+i16 -16383: -8191 -4095 -127 -63 0
+  % -1 -3 -127 -255 -16383
+  0? false true false
+i16 -257: -128 -64 -2 -1 0
+  % -1 -1 -1 -1 -257
+  0? false true false
+i16 -256: -128 -64 -2 -1 0
+  % 0 0 0 0 -256
+  0? true false false
+i16 -255: -127 -63 -1 0 0
+  % -1 -3 -127 -255 -255
+  0? false true false
+i16 -129: -64 -32 -1 0 0
+  % -1 -1 -1 -129 -129
+  0? false true false
+i16 -128: -64 -32 -1 0 0
+  % 0 0 0 -128 -128
+  0? true true false
+i16 -127: -63 -31 0 0 0
+  % -1 -3 -127 -127 -127
+  0? false true false
+i16 -5: -2 -1 0 0 0
+  % -1 -1 -5 -5 -5
+  0? false true false
+i16 -4: -2 -1 0 0 0
+  % 0 0 -4 -4 -4
+  0? true true false
+i16 -3: -1 0 0 0 0
+  % -1 -3 -3 -3 -3
+  0? false true false
+i16 -2: -1 0 0 0 0
+  % 0 -2 -2 -2 -2
+  0? false true false
+i16 -1: 0 0 0 0 0
+  % -1 -1 -1 -1 -1
+  0? false true false
+i16 0: 0 0 0 0 0
+  % 0 0 0 0 0
+  0? true false true
+i16 1: 0 0 0 0 0
+  % 1 1 1 1 1
+  0? false true false
+i16 3: 1 0 0 0 0
+  % 1 3 3 3 3
+  0? false true false
+i16 4: 2 1 0 0 0
+  % 0 0 4 4 4
+  0? true true false
+i16 255: 127 63 1 0 0
+  % 1 3 127 255 255
+  0? false true false
+i16 256: 128 64 2 1 0
+  % 0 0 0 0 256
+  0? true false false
+i16 16384: 8192 4096 128 64 1
+  % 0 0 0 0 0
+  0? true false true
+i16 32767: 16383 8191 255 127 1
+  % 1 3 127 255 16383
+  0? false true false
+i32 -2147483648: -1073741824 -536870912 -268435456 -2097152 -32768 -2
+  % 0 0 0 0 0 0
+  MIN 1 0
+  0? true false true true
+  even true 0
+i32 -2147483647: -1073741823 -536870911 -268435455 -2097151 -32767 -1
+  % -1 -3 -7 -1023 -65535 -1073741823
+  MIN 0 -2147483647
+  0? false true false false
+  odd false -7
+i32 -1073741825: -536870912 -268435456 -134217728 -1048576 -16384 -1
+  % -1 -1 -1 -1 -1 -1
+  MIN 0 -1073741825
+  0? false true false false
+  odd false -1
+i32 -1073741824: -536870912 -268435456 -134217728 -1048576 -16384 -1
+  % 0 0 0 0 0 0
+  MIN 0 -1073741824
+  0? true false true false
+  even true 0
+i32 -1073741823: -536870911 -268435455 -134217727 -1048575 -16383 0
+  % -1 -3 -7 -1023 -65535 -1073741823
+  MIN 0 -1073741823
+  0? false true false false
+  odd false -7
+i32 -65537: -32768 -16384 -8192 -64 -1 0
+  % -1 -1 -1 -1 -1 -65537
+  MIN 0 -65537
+  0? false true false false
+  odd false -1
+i32 -65536: -32768 -16384 -8192 -64 -1 0
+  % 0 0 0 0 0 -65536
+  MIN 0 -65536
+  0? true false false false
+  even true 0
+i32 -65535: -32767 -16383 -8191 -63 0 0
+  % -1 -3 -7 -1023 -65535 -65535
+  MIN 0 -65535
+  0? false true false false
+  odd false -7
+i32 -1025: -512 -256 -128 -1 0 0
+  % -1 -1 -1 -1 -1025 -1025
+  MIN 0 -1025
+  0? false true false false
+  odd false -1
+i32 -1024: -512 -256 -128 -1 0 0
+  % 0 0 0 0 -1024 -1024
+  MIN 0 -1024
+  0? true false false false
+  even true 0
+i32 -1023: -511 -255 -127 0 0 0
+  % -1 -3 -7 -1023 -1023 -1023
+  MIN 0 -1023
+  0? false true false false
+  odd false -7
+i32 -17: -8 -4 -2 0 0 0
+  % -1 -1 -1 -17 -17 -17
+  MIN 0 -17
+  0? false true false false
+  odd false -1
+i32 -16: -8 -4 -2 0 0 0
+  % 0 0 0 -16 -16 -16
+  MIN 0 -16
+  0? true false false false
+  even true 0
+i32 -15: -7 -3 -1 0 0 0
+  % -1 -3 -7 -15 -15 -15
+  MIN 0 -15
+  0? false true false false
+  odd false -7
+i32 -9: -4 -2 -1 0 0 0
+  % -1 -1 -1 -9 -9 -9
+  MIN 0 -9
+  0? false true false false
+  odd false -1
+i32 -8: -4 -2 -1 0 0 0
+  % 0 0 0 -8 -8 -8
+  MIN 0 -8
+  0? true true false false
+  even true 0
+i32 -7: -3 -1 0 0 0 0
+  % -1 -3 -7 -7 -7 -7
+  MIN 0 -7
+  0? false true false false
+  odd false -7
+i32 -5: -2 -1 0 0 0 0
+  % -1 -1 -5 -5 -5 -5
+  MIN 0 -5
+  0? false true false false
+  odd false -5
+i32 -4: -2 -1 0 0 0 0
+  % 0 0 -4 -4 -4 -4
+  MIN 0 -4
+  0? true true false false
+  even false -4
+i32 -3: -1 0 0 0 0 0
+  % -1 -3 -3 -3 -3 -3
+  MIN 0 -3
+  0? false true false false
+  odd false -3
+i32 -2: -1 0 0 0 0 0
+  % 0 -2 -2 -2 -2 -2
+  MIN 0 -2
+  0? true true false false
+  even false -2
+i32 -1: 0 0 0 0 0 0
+  % -1 -1 -1 -1 -1 -1
+  MIN 0 -1
+  0? false true false false
+  odd false -1
+i32 0: 0 0 0 0 0 0
+  % 0 0 0 0 0 0
+  MIN 0 0
+  0? true false true true
+  even true 0
+i32 1: 0 0 0 0 0 0
+  % 1 1 1 1 1 1
+  MIN 0 1
+  0? false true false false
+  odd false 1
+i32 2: 1 0 0 0 0 0
+  % 0 2 2 2 2 2
+  MIN 0 2
+  0? true true false false
+  even false 2
+i32 3: 1 0 0 0 0 0
+  % 1 3 3 3 3 3
+  MIN 0 3
+  0? false true false false
+  odd false 3
+i32 7: 3 1 0 0 0 0
+  % 1 3 7 7 7 7
+  MIN 0 7
+  0? false true false false
+  odd false 7
+i32 8: 4 2 1 0 0 0
+  % 0 0 0 8 8 8
+  MIN 0 8
+  0? true true false false
+  even true 0
+i32 9: 4 2 1 0 0 0
+  % 1 1 1 9 9 9
+  MIN 0 9
+  0? false true false false
+  odd false 1
+i32 1023: 511 255 127 0 0 0
+  % 1 3 7 1023 1023 1023
+  MIN 0 1023
+  0? false true false false
+  odd false 7
+i32 1024: 512 256 128 1 0 0
+  % 0 0 0 0 1024 1024
+  MIN 0 1024
+  0? true false false false
+  even true 0
+i32 65536: 32768 16384 8192 64 1 0
+  % 0 0 0 0 0 65536
+  MIN 0 65536
+  0? true false false false
+  even true 0
+i32 1073741824: 536870912 268435456 134217728 1048576 16384 1
+  % 0 0 0 0 0 0
+  MIN 0 1073741824
+  0? true false true false
+  even true 0
+i32 2147483646: 1073741823 536870911 268435455 2097151 32767 1
+  % 0 2 6 1022 65534 1073741822
+  MIN 0 2147483646
+  0? true true false false
+  even false 6
+i32 2147483647: 1073741823 536870911 268435455 2097151 32767 1
+  % 1 3 7 1023 65535 1073741823
+  MIN 0 2147483647
+  0? false true false false
+  odd false 7
+every k: 505230421
+all i16: 2382327126
+all i8: 3366720659
