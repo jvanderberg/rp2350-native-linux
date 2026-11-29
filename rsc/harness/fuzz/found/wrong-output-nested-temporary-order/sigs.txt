@@ -1,1 +1,3 @@
+wrong-output|drop DN N / drop DN N
+wrong-output|drop DN N / drop HN N
 wrong-output|drop HN N / drop HN N
