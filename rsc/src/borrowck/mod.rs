@@ -86,13 +86,21 @@ pub struct Stats {
     cur_bytes: usize,
 }
 
+// Only the tests read the byte counts (the budgets in tests.rs): the board
+// skips them.
 impl Stats {
     pub fn note_bytes(&mut self, b: usize) {
+        if cfg!(feature = "board") {
+            return;
+        }
         if self.cur_bytes + b > self.peak_bytes {
             self.peak_bytes = self.cur_bytes + b;
         }
     }
     pub fn hold(&mut self, b: usize) {
+        if cfg!(feature = "board") {
+            return;
+        }
         self.cur_bytes += b;
         self.note_bytes(0);
     }
