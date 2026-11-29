@@ -1,0 +1,7 @@
+rsc-reject|error[EN]: cannot index into a value of type `_`
+rsc-reject|error[EN]: no field `N` on type `_`
+rsc-reject|error[EN]: no field `a` on type `_`
+rsc-reject|error[EN]: no field `b` on type `_`
+rsc-reject|error[EN]: no field `fN` on type `_`
+rsc-reject|error[EN]: no method named `cmp` found for `_` in the current scope
+rsc-reject|error[EN]: no method named `partial_cmp` found for `_` in the current scope
