@@ -2027,8 +2027,11 @@ impl<'a> Ck<'a> {
             }
         }
         if let Some(ga) = mc.args_generic {
-            if g > pg {
-                if let Some(own) = self.angle_types(ga, (g - pg) as usize, mc.name_sp) {
+            // (not the parameters its bounds' associated types added, as
+            // fn_type_args)
+            let hidden = self.s.hidden.iter().find(|x| x.0 == f).map_or(0, |x| x.1);
+            if g > pg + hidden {
+                if let Some(own) = self.angle_types(ga, (g - pg - hidden) as usize, mc.name_sp) {
                     for (j, t) in own.into_iter().enumerate() {
                         self.unify(targs[pg as usize + j], t);
                     }
