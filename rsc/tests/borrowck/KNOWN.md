@@ -43,6 +43,9 @@ for text (~800 B; H's tuple-pattern walk, 09b7933).
 DoubleCell<_> = make_cell(&b)` with `type DoubleCell<A> = Cell<(A,
 A)>`: the alias's `_` used twice makes the two lifetimes one (with
 `'static`), but the annotation with an inference hole isn't ascribed.
+`rustc_nll_ty_outlives_wf_unreachable` (rustc rejects) likewise: `let x:
+&'static &'a _;` needs `'a: 'static` for well-formedness; its other
+functions put the annotation after a `return` (below).
 
 ### A const's block initializer (E)
 
@@ -144,7 +147,30 @@ t: &c }`) and `_method_ufcs_1`, `_2` (`<&'static u32 as
 Bazoom<_>>::method`): E0597, the lifetimes written in a struct
 expression's or a UFCS path's type arguments aren't ascribed.
 
+### False rejects, routed (S)
+
+- G73: `for x in &a` (`&mut a`) over an array whose elements hold
+  references (`["x", "y"]`): `rs.arr_iter.N` (`array_iter_fn`) keeps
+  `fresh_regions`' `'static` output slots unless the signature has one
+  lifetime, so its own body fails "lifetime may not live long enough".
+  `ok_for_array_of_refs`, `rustc_borrowck_issue_7573` (which is then a
+  miss: closure params, below).
+- G74: `|| unsafe { &mut (*p).s }` with `p: *mut S` captures `&uniq p`
+  and makes the closure FnMut (E0596 on `p` and on `c()`); rustc
+  truncates at the raw deref with an immutable capture (`&p`, Fn).
+  `rustc_closures_2229_closure_analysis_run_pass_unsafe_ptr`.
+
 ## Borrowck's own
+
+- Type-argument variance: every ADT type argument is taken as covariant
+  (places.rs `AdtVariance`: only lifetime parameters get computed
+  variances). rustc makes `V` in `Entry<'a, K, V>` invariant (its
+  `&'a mut HashMap<K, V>`), so `m.entry(k).or_insert(&local)` on a
+  `HashMap<u32, &'static i32>` is E0597 there and accepted here
+  (`rustc_borrowck_return_local_binding_from_desugaring`, E0515, through
+  `entry(key).or_insert(..).push(x)`). Computing it from std's fields
+  would make rsc's `Vec<T>` and `HashMap<K, V>` (raw pointers inside)
+  invariant where rustc's are covariant: false rejects. A miss only.
 
 - Casts of fn items and fn pointers (`rustc_nll_mir_check_cast_reify`,
   `rustc_nll_mir_check_cast_unsafe_fn`): fn pointer types have no region
@@ -194,7 +220,8 @@ expression's or a UFCS path's type arguments aren't ascribed.
     `_escape_via_trait_or_not`, `_infer_call_3`, `_ret_borrowed`,
     `rustc_nll_issue_52534`, `rustc_nll_issue_58053`,
     `rustc_closures_return_value_lifetime_error`'s `max_by_key(|(_, v)|
-    v)`), and one `|y| y`
+    v)`; `rustc_closures_issue_113087`, a closure defined outside a loop
+    whose parameter takes one lifetime across the iterations), and one `|y| y`
     called with two lifetimes (`rustc_nll_issue_48697`,
     `rustc_nll_promoted_closure_pair`, E0515);
   - codes: E0596 where rustc says E0594 for a capture that the body
