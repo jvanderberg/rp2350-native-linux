@@ -13,3 +13,8 @@
 1046218 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of 48d33ca)
 1046464 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of 48d33ca)
 1046704 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of 48d33ca)
+1060400 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of aae7e52)
+1060596 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of aae7e52)
+1060651 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of aae7e52)
+1061412 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of aae7e52)
+1061484 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of aae7e52)

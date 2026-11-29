@@ -138,11 +138,17 @@ class Container:
         self.name = "rsc-fuzz-%d-%d" % (os.getpid(), int(time.time() * 1000) % 10 ** 9)
         vol = os.environ.get("WORK_VOLUME", "rp2350-native-work")
         # as root: another job changing /work's owner mid-run made in-container.sh's mktemp fail
-        subprocess.run(["docker", "run", "-d", "--rm", "--user", "0", "--ulimit", "core=0", "--name", self.name,
-                        "-v", "%s:/native" % REPO, "-v", "%s:/work" % vol, "rp2350-native-tcc", "sleep", "infinity"],
-                       check=True, stdout=subprocess.DEVNULL)
+        p = subprocess.run(["docker", "run", "-d", "--rm", "--user", "0", "--ulimit", "core=0", "--name", self.name,
+                            "-v", "%s:/native" % REPO, "-v", "%s:/work" % vol, "rp2350-native-tcc", "sleep", "infinity"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if p.returncode != 0:
+            self.name = None
+            raise EnvError("docker run failed: " + p.stderr.strip()[-300:])
 
     def run(self, out_dir, rsrt):
+        if self.name is None:  # (the last one failed)
+            self._start()
+            self.batches = 0
         if self.batches >= self.RECYCLE:
             self.close()
             self._start()
@@ -159,7 +165,10 @@ class Container:
         if p.returncode == 99:
             raise EnvError("could not make %s in the container" % cwd)
         if p.returncode != 0:
-            raise RuntimeError("in-container.sh failed: " + p.stdout)
+            # (Docker going away mid-batch: qemu-arm aborts, docker exec fails) a fresh
+            # container on the retry; the fuzz loop gives up after a few
+            self.close()
+            raise EnvError("in-container.sh failed (%d): %s" % (p.returncode, p.stdout.strip()[-300:]))
 
     def size(self):
         p = subprocess.run(["docker", "ps", "-s", "--filter", "name=" + self.name, "--format", "{{.Size}}"],
