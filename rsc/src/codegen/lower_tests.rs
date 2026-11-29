@@ -1131,8 +1131,126 @@ fn step4() -> Prog {
     prog("step4", c, "8\n4\n12\n8\n1\n0\n36\n40\n30\n20\n8\n6\n60129542144\ntrue\n4\n40\n2\n20\n99\nhel\n", 0, None)
 }
 
+/// M5 step 5: statics (DataDef::Static), read through their addresses:
+/// an Option<&u32> both ways, an enum variant with two fields, a nested
+/// struct (a tuple, an array, an f64, a bool), a &str in a struct, a
+/// chain of references, and a slice reference to an array that comes
+/// later in the data table.
+fn statics() -> Prog {
+    let mut c = Crate::new("fn main() {}\n");
+    let (unit, u8t, u16t, i32t, u32t, us, bt, f64t) =
+        (c.unit(), c.int(IntTy::U8), c.int(IntTy::U16), c.int(IntTy::I32), c.int(IntTy::U32), c.int(IntTy::Usize), c.bool(), c.f64());
+    let (fi32, fu32, fbool, ff64, fstr) = (c.fmt_i32, c.fmt_u32, c.fmt_bool, c.fmt_f64, c.fmt_str);
+    let refd = |c: &mut Crate, t: TyId| c.tcx.intern(TyKind::Ref(Mutbl::Not, t));
+    let ru32 = refd(&mut c, u32t);
+    let rru32 = refd(&mut c, ru32);
+    let opt = c.adt("O", AdtKind::Enum, &[(0, &[]), (1, &[ru32])]);
+    let en = c.adt("E", AdtKind::Enum, &[(0, &[u8t]), (1, &[u32t, u16t])]);
+    let pair = c.tuple(&[u16t, i32t]);
+    let a3 = c.tcx.intern(TyKind::Array(i32t, 3));
+    let st = c.adt("P", AdtKind::Struct, &[(0, &[u8t, pair, a3, f64t, bt])]);
+    let rstr = c.str_ref();
+    let named = c.adt("N", AdtKind::Struct, &[(0, &[u32t, rstr])]);
+    let a4 = c.tcx.intern(TyKind::Array(u16t, 4));
+    let sl = c.tcx.intern(TyKind::Slice(u16t));
+    let rsl = refd(&mut c, sl);
+    let stat = |c: &mut Crate, ty: TyId, val: DataVal| c.tcx.add_data(DataDef::Static { ty, val });
+    let b77 = stat(&mut c, u32t, DataVal::Int(77));
+    let o1 = stat(&mut c, opt, DataVal::Variant(1, alloc::vec![DataVal::Ref(b77)]));
+    let o0 = stat(&mut c, opt, DataVal::Variant(0, alloc::vec![]));
+    let e1 = stat(&mut c, en, DataVal::Variant(1, alloc::vec![DataVal::Int(123456), DataVal::Int(7)]));
+    let p = stat(
+        &mut c,
+        st,
+        DataVal::Agg(alloc::vec![
+            DataVal::Int(200),
+            DataVal::Agg(alloc::vec![DataVal::Int(60000), DataVal::Int((-7i64) as u64)]),
+            DataVal::Agg(alloc::vec![DataVal::Int(1), DataVal::Int(2), DataVal::Int(3)]),
+            DataVal::Float(2.5f64.to_bits()),
+            DataVal::Int(1),
+        ]),
+    );
+    let hello = c.tcx.add_data(DataDef::Bytes(b"hello".to_vec()));
+    let n = stat(&mut c, named, DataVal::Agg(alloc::vec![DataVal::Int(9), DataVal::Str(hello)]));
+    let a5 = stat(&mut c, u32t, DataVal::Int(5));
+    let ra = stat(&mut c, ru32, DataVal::Ref(a5));
+    let rra = stat(&mut c, rru32, DataVal::Ref(ra));
+    // the slice's array is the next item (a forward reference)
+    let next = DataId(c.tcx.data.len() as u32 + 1);
+    let s = stat(&mut c, rsl, DataVal::Agg(alloc::vec![DataVal::Ref(next), DataVal::Int(4)]));
+    let arr = stat(&mut c, a4, DataVal::Agg([10u64, 20, 30, 40].iter().map(|&v| DataVal::Int(v)).collect()));
+    assert_eq!(arr.0, s.0 + 1);
+    let main = c.local_fn("main", &[], unit);
+    let mut f = Fb::new(&c, main);
+    let sp = Sp::default();
+    let mut b = f.bb();
+    let at = |c: &mut Crate, f: &mut Fb, b: Bb, d: DataId, ty: TyId| {
+        let rt = c.tcx.intern(TyKind::Ref(Mutbl::Not, ty));
+        let l = f.tmp(rt);
+        f.set(b, pl(l), Rvalue::Use(Operand::Const(Const { ty: rt, kind: ConstKind::DataAddr(d) })));
+        l
+    };
+    let place = |l: Local, proj: &[Proj]| {
+        let mut v = alloc::vec![Proj::Deref];
+        v.extend_from_slice(proj);
+        Place { local: l, proj: v }
+    };
+    // to u32 and print
+    let show = |c: &mut Crate, f: &mut Fb, b: Bb, q: Place| {
+        let w = f.tmp(c.int(IntTy::U32));
+        f.set(b, pl(w), Rvalue::Cast(CastKind::IntToInt, Operand::Copy(q), c.int(IntTy::U32)));
+        f.print_with(c, b, c.fmt_u32, cp(w))
+    };
+    let isz = Isize(&mut c);
+    for (d, want_payload) in [(o1, true), (o0, false)] {
+        let l = at(&mut c, &mut f, b, d, opt);
+        let dv = f.tmp(isz);
+        f.set(b, pl(dv), Rvalue::Discriminant(place(l, &[])));
+        let dw = f.tmp(i32t);
+        f.set(b, pl(dw), Rvalue::Cast(CastKind::IntToInt, cp(dv), i32t));
+        b = f.print_with(&mut c, b, fi32, cp(dw));
+        if want_payload {
+            b = f.print_with(&mut c, b, fu32, Operand::Copy(place(l, &[Proj::Downcast(1), Proj::Field(0), Proj::Deref])));
+        }
+    }
+    let l = at(&mut c, &mut f, b, e1, en);
+    let dv = f.tmp(isz);
+    f.set(b, pl(dv), Rvalue::Discriminant(place(l, &[])));
+    let dw = f.tmp(i32t);
+    f.set(b, pl(dw), Rvalue::Cast(CastKind::IntToInt, cp(dv), i32t));
+    b = f.print_with(&mut c, b, fi32, cp(dw));
+    b = f.print_with(&mut c, b, fu32, Operand::Copy(place(l, &[Proj::Downcast(1), Proj::Field(0)])));
+    b = show(&mut c, &mut f, b, place(l, &[Proj::Downcast(1), Proj::Field(1)]));
+    let l = at(&mut c, &mut f, b, p, st);
+    b = show(&mut c, &mut f, b, place(l, &[Proj::Field(0)]));
+    b = show(&mut c, &mut f, b, place(l, &[Proj::Field(1), Proj::Field(0)]));
+    b = f.print_with(&mut c, b, fi32, Operand::Copy(place(l, &[Proj::Field(1), Proj::Field(1)])));
+    let two = f.tmp(us);
+    f.set(b, pl(two), Rvalue::Use(ci(us, 2)));
+    b = f.print_with(&mut c, b, fi32, Operand::Copy(place(l, &[Proj::Field(2), Proj::Index(two)])));
+    b = f.print_with(&mut c, b, ff64, Operand::Copy(place(l, &[Proj::Field(3)])));
+    b = f.print_with(&mut c, b, fbool, Operand::Copy(place(l, &[Proj::Field(4)])));
+    let l = at(&mut c, &mut f, b, n, named);
+    b = f.print_with(&mut c, b, fu32, Operand::Copy(place(l, &[Proj::Field(0)])));
+    b = f.print_with(&mut c, b, fstr, Operand::Copy(place(l, &[Proj::Field(1)])));
+    let l = at(&mut c, &mut f, b, rra, rru32);
+    b = f.print_with(&mut c, b, fu32, Operand::Copy(place(l, &[Proj::Deref, Proj::Deref])));
+    let l = at(&mut c, &mut f, b, s, rsl);
+    let len = f.tmp(us);
+    f.set(b, pl(len), Rvalue::Len(place(l, &[Proj::Deref])));
+    b = f.print_with(&mut c, b, fu32, cp(len));
+    let three = f.tmp(us);
+    f.set(b, pl(three), Rvalue::Use(ci(us, 3)));
+    b = show(&mut c, &mut f, b, place(l, &[Proj::Deref, Proj::Index(three)]));
+    let _ = (u8t, sp);
+    f.ret(b);
+    f.finish(&mut c);
+    c.entry(main);
+    prog("statics", c, "1\n77\n0\n1\n123456\n7\n200\n60000\n-7\n3\n2.5\ntrue\n9\nhello\n5\n4\n40\n", 0, None)
+}
+
 pub(crate) fn programs() -> Vec<Prog> {
-    alloc::vec![hello(), ints(), overflow(), bounds(), loops(), calls(), more(), spill(), constidx(), drops(), step4()]
+    alloc::vec![hello(), ints(), overflow(), bounds(), loops(), calls(), more(), spill(), constidx(), drops(), step4(), statics()]
 }
 
 #[test]
@@ -1165,6 +1283,32 @@ fn lower_programs() {
 
 /// `Assign(_, Ref(Fake, _))` emits nothing and takes no address: a body
 /// with one compiles to the same code as without, in both lowerings.
+/// A static whose value doesn't fit its type is an error, not bytes.
+#[test]
+fn static_bad_shape() {
+    for val in [
+        DataVal::Int(1),
+        DataVal::Agg(alloc::vec![DataVal::Int(1)]),
+        DataVal::Agg(alloc::vec![DataVal::Int(1), DataVal::Int(2), DataVal::Int(3)]),
+        DataVal::Variant(0, alloc::vec![]),
+    ] {
+        let mut c = Crate::new("fn main() {}\n");
+        let (unit, u32t) = (c.unit(), c.int(IntTy::U32));
+        let a2 = c.tcx.intern(TyKind::Array(u32t, 2));
+        let st = c.tuple(&[u32t, a2]);
+        c.tcx.add_data(DataDef::Static { ty: st, val });
+        let main = c.local_fn("main", &[], unit);
+        let mut f = Fb::new(&c, main);
+        let b = f.bb();
+        f.ret(b);
+        f.finish(&mut c);
+        c.entry(main);
+        let src = c.src.clone();
+        let r = compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: true });
+        assert!(r.is_err(), "a mis-shaped static compiled");
+    }
+}
+
 /// The step-4 program goes through the LIR whole (no fallback to v0).
 #[test]
 fn step4_through_lir() {
