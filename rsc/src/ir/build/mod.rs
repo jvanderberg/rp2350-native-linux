@@ -618,6 +618,34 @@ impl<'a> B<'a> {
         self.s.tcx.intern(k)
     }
 
+    /// `use_place` of a value the user wrote: a move out of a Box's
+    /// contents (`*b`, `b.field`, a by-value binding in `match *b`) is
+    /// not supported (rustc's built-in Box allows it; M5 step 5b).
+    pub fn use_place_sp(&mut self, p: Place, ty: TyId, span: Sp) -> Operand {
+        let op = self.use_place(p, ty);
+        if let Operand::Move(p) = &op {
+            if self.through_box(p) {
+                self.s.unsupported(self.file, span, "moving out of a `Box`'s contents");
+                // (not E0507 too: the crate fails anyway)
+                return Operand::Copy(p.clone());
+            }
+        }
+        op
+    }
+
+    /// Whether `p` goes through a Box's deref (`*b.ptr`).
+    fn through_box(&mut self, p: &Place) -> bool {
+        let Some(bx) = self.s.lang_box else { return false };
+        // the Box is the place before a `.ptr` and its deref
+        (0..p.proj.len().saturating_sub(1)).any(|k| {
+            matches!((p.proj[k], p.proj[k + 1]), (Proj::Field(_), Proj::Deref)) && {
+                let q = Place { local: p.local, proj: p.proj[..k].to_vec() };
+                let t = self.place_ty(&q);
+                matches!(self.s.tcx.kind(t), TyKind::Adt(a, _) if *a == bx)
+            }
+        })
+    }
+
     pub fn use_place(&self, p: Place, ty: TyId) -> Operand {
         // in a generic body, a `T: Copy` param is copied too
         let cp = self.s.tcx.func(self.body.func).copy_params;
@@ -842,7 +870,7 @@ impl<'a> B<'a> {
             let l = self.rv_temp(Rvalue::Ref(bk, place), ty, span);
             Operand::Move(Place::local(l))
         } else {
-            self.use_place(place, ty)
+            self.use_place_sp(place, ty, span)
         };
         if adj.unsize {
             let r = self.unsize(op, ty, true, span);
@@ -917,7 +945,7 @@ impl<'a> B<'a> {
             },
             ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Unary(AU::Deref, _) => {
                 let p = self.place(e);
-                self.use_place(p, ty)
+                self.use_place_sp(p, ty, ex.sp)
             }
             _ => {
                 if self.is_zst_unit(ty) && self.produces_nothing(e) {

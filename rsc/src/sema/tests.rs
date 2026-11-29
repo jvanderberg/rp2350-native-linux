@@ -1057,3 +1057,35 @@ fn main() { let _ = &X.a; let _ = &Y; let _ = &Z; }");
     assert_eq!(codes("static U: u8 = 255 + 1; fn main() {}"), ["E0080"]);
     assert_eq!(codes("static S: u8 = 1; fn main() { match 1u8 { S => {} _ => {} } }"), ["E0530"]);
 }
+
+#[test]
+fn ufcs_trait_args_inferred() {
+    // fuzz bug 11: Rhs is a variable; the one impl that may apply (here the
+    // compiler-known `PartialEq<Option<u8>>`) fixes it
+    let ok = "fn main() {
+    let a: Option<u8> = Some(1);
+    let r: Result<i64, u8> = Ok(2);
+    let _ = (PartialEq::eq(&a, &None), PartialEq::ne(&r, &Ok(2)));
+    let _ = <Option<u8> as PartialEq>::eq(&a, &None);
+    let _ = <u8>::clone(&3);
+}";
+    assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
+    assert_eq!(codes("fn main() { let _ = <u8 as PartialEq>::nope(&1, &2); }"), ["E0576"]);
+}
+
+#[test]
+fn box_moves_unsupported() {
+    // moving out of `*b` (rustc's built-in Box allows it) is step 5b; not
+    // E0507. Copy reads, borrows and ref bindings through a Box work.
+    let unsup = |src: &str| {
+        let (_, d) = run(src);
+        assert!(d.len() == 1 && d[0].msg.contains("moving out of a `Box`'s contents is not supported"), "{}", show(&d));
+    };
+    unsup("struct A { x: String, n: u32 } fn main() { let a: Box<A> = Box::new(A { x: String::new(), n: 3 }); let _n = a.n; let _x = a.x; }");
+    unsup("fn main() { let b = Box::new(String::new()); let _s = *b; }");
+    unsup("enum L { N(u32, Box<L>), E } fn main() { let b = Box::new(L::N(1, Box::new(L::E))); match *b { L::N(_, next) => { let _ = next; } L::E => {} } }");
+    let ok = "struct A { x: u32, s: String } fn main() { let a = Box::new(A { x: 1, s: String::new() });
+let v = a.x + 1; let r = &a.s; let k = *Box::new(5u8); println!(\"{} {} {}\", v, r, k);
+match *a { A { x, ref s } => { let _ = (x, s); } } }";
+    assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
+}
