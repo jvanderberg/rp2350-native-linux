@@ -266,7 +266,7 @@ pub fn rv_operands<'a>(rv: &'a Rvalue, mut f: impl FnMut(&'a Operand)) {
             f(b)
         }
         Rvalue::Aggregate(_, os) => os.iter().for_each(f),
-        Rvalue::Ref(..) | Rvalue::Discriminant(_) | Rvalue::Len(_) => {}
+        Rvalue::Ref(..) | Rvalue::Discriminant(_) | Rvalue::Len(_) | Rvalue::NullaryOp(..) => {}
     }
 }
 

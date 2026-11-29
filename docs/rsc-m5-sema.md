@@ -256,6 +256,8 @@ GenericFnAddr(FnId, Vec<TyId>), // the address of a generic fn or trait method a
 NullaryOp(NullOp, TyId),    // NullOp::{SizeOf, AlignOf}: of a concrete type after instantiation
 // BinOp
 Offset,                     // raw pointer + count (elements), std-lite only
+// AggKind
+FatPtr(TyId),               // a fat pointer of that type (&[T], &mut [T], *const/*mut [T]) from [data, len]
 ```
 
 **When.** Step 1 adds FnDef `generics`, `copy_params` and `instance_of`,

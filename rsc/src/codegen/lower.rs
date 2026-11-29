@@ -1015,6 +1015,7 @@ impl<'c, 't> Fx<'c, 't> {
             return Ok(());
         }
         match rv {
+            Rvalue::NullaryOp(..) => Err(err("NullaryOp: not lowered yet")),
             Rvalue::Use(op) => {
                 if dl.in_regs() {
                     self.load_op(op, R0, R1)?;
@@ -2421,7 +2422,7 @@ fn operands(body: &Body, f: &mut dyn FnMut(&Operand)) {
                         f(c);
                     }
                     Rvalue::Aggregate(_, os) => os.iter().for_each(|o| f(o)),
-                    Rvalue::Ref(..) | Rvalue::Discriminant(_) | Rvalue::Len(_) => {}
+                    Rvalue::Ref(..) | Rvalue::Discriminant(_) | Rvalue::Len(_) | Rvalue::NullaryOp(..) => {}
                 }
             }
         }
