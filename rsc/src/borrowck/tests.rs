@@ -2684,6 +2684,56 @@ fn r(&mut (i32, i32)) -> &mut i32 {
     );
 }
 
+// A callee's declared bounds hold between its lifetimes as instantiated
+// at the call (`where 'a: 'static`: the argument must be 'static, E0521);
+// and a borrow `&'r T` needs `T: 'r` (rustc's well-formedness), so in
+// `&(&y)` y's loan outlives the outer reference's.
+#[test]
+fn callee_bounds_and_borrow_wf() {
+    case(
+        "
+fn need_static<'a>(&'a i32) -> () where 'a: 'static;
+fn need_order<'a, 'b>(&'a i32, &'b i32) -> () where 'a: 'b;
+fn bound_static(&i32) -> () {                       // ERR E0521
+    temp _2: ();
+    bb0: {
+        _2 = need_static(copy _1) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn bound_order_ok<'x>(&'x i32, &i32) -> () {
+    temp _3: ();
+    bb0: {
+        _3 = need_order(copy _1, copy _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn wf<'a>(&'a i32) -> () {
+    user _2: i32;
+    user _3: &'a &i32;
+    temp _4: &i32;
+    bb0: {
+        StorageLive(_2);
+        _2 = const 3;
+        StorageLive(_4);
+        _4 = &_2;                                    // ERR E0597
+        _3 = &_4;                                    // ERR E0716
+        Ascribe(_3, 1, none);
+        StorageDead(_4);
+        StorageDead(_2);
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
 // ---- a loan back at its own borrow, around a loop ----
 //
 // With no StorageLive before it, a borrow can be the first point of its
