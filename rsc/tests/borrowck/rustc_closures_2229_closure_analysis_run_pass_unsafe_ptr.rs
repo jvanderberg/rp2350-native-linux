@@ -1,6 +1,5 @@
 //@ milestone: M6
 //@ expect: accept
-//@ known: S: G74 (a borrow through a raw-pointer deref captures `&uniq p` and makes the closure FnMut; rustc: `&p`, Fn)
 // From rustc's tests/ui/closures/2229_closure_analysis/run_pass/unsafe_ptr.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
 // with its //@ directives and //~ annotations removed.
 // Test that we can use raw ptrs when using `capture_disjoint_fields`.

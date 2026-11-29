@@ -1,6 +1,5 @@
 //@ milestone: M6
 //@ expect: accept
-//@ known: S: G73 (rs.arr_iter.N's output slots are 'static when the array's elements hold references)
 // `for` over an array whose elements hold references, by reference, by
 // `&mut` and by value.
 
