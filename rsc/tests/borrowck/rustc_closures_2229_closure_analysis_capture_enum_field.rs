@@ -1,6 +1,5 @@
 //@ milestone: M6
 //@ expect: accept
-//@ known: S: a single-variant enum's field captured whole, not `(color as RGB).0` (closures note 1.1.1; E0499)
 // From rustc's tests/ui/closures/2229_closure_analysis/capture-enum-field.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
 // with its //@ directives and //~ annotations removed.
 #[derive(Debug, PartialEq, Eq)]

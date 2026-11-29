@@ -2143,13 +2143,8 @@ fn sys_intrinsics() {
     }
 }
 
-/// Contract 3.2's stand-ins for std::iter (bound from the crate root in
-/// unit tests until std has them).
-const ITER_STUB: &str = "trait Iterator { type Item; fn next(&mut self) -> Option<Self::Item>; }
-trait IntoIterator { type Item; type IntoIter: Iterator<Item = Self::Item>; fn into_iter(self) -> Self::IntoIter; }
-impl<I: Iterator> IntoIterator for I { type Item = I::Item; type IntoIter = I; fn into_iter(self) -> I { self } }
-struct Range<A> { start: A, end: A }
-struct Down(u32);
+/// Iterator and IntoIterator types for contract 3.2's tests (std's traits).
+const ITER_STUB: &str = "struct Down(u32);
 impl Iterator for Down { type Item = u32; fn next(&mut self) -> Option<u32> { if self.0 == 0 { None } else { self.0 -= 1; Some(self.0) } } }
 struct Strs { v: Vec<String> }
 struct StrsIter { v: Vec<String> }
@@ -2175,11 +2170,13 @@ fn iter_codes(src: &str) -> Vec<String> {
 }
 
 /// `for` over IntoIterator (contract 3.2.2): an iterator, an IntoIterator
-/// by value (moved, its items owned), through a generic bound, with
-/// labels, break and continue; a range loop unchanged.
+/// by value (moved, its items owned), a Vec and `&Vec`, through a generic
+/// bound, with labels, break and continue; a range loop unchanged.
 #[test]
 fn for_into_iter() {
-    let ok = "fn sum<I: IntoIterator<Item = u32>>(i: I) -> u32 { let mut s = 0; for x in i { s += x; } s }
+    // (`I: IntoIterator<Item = u32>` too, once std's IntoIter has its
+    // `Iterator<Item = Self::Item>` bound)
+    let ok = "fn sum<I: Iterator<Item = u32>>(i: I) -> u32 { let mut s = 0; for x in i { s += x; } s }
 fn gen<T: Iterator>(t: T) -> Option<T::Item> { let mut l = None; for x in t { l = Some(x); } l }
 fn main() {
     let mut n = 0;
@@ -2188,12 +2185,14 @@ fn main() {
     let mut all = String::new();
     for t in s { all.push_str(&t); }
     let mut d = Down(3);
-    for _ in &mut d {}
+    for _ in d.by_ref() {}
     let _ = sum(Down(4)) + n;
     let _ = gen(Down(2));
     for i in 0..3u8 { let _ = i; }
-}
-impl<I: Iterator> Iterator for &mut I { type Item = I::Item; fn next(&mut self) -> Option<I::Item> { (**self).next() } }";
+    let v = vec![1, 2];
+    for x in &v { let _: &i32 = x; }
+    for x in v { let _: i32 = x; }
+}";
     assert!(iter_codes(ok).is_empty(), "{:?}", iter_codes(ok));
     // the iterable is moved; the element type is the Item
     assert_eq!(iter_codes("fn main() { let s = Strs { v: Vec::new() }; for _ in s {} let _t = s; }"), ["E0382"]);
@@ -2206,11 +2205,10 @@ impl<I: Iterator> Iterator for &mut I { type Item = I::Item; fn next(&mut self) 
 /// open ranges as values stay unsupported.
 #[test]
 fn range_values() {
-    let ok = "impl Iterator for Range<u32> { type Item = u32; fn next(&mut self) -> Option<u32> { if self.start < self.end { self.start += 1; Some(self.start - 1) } else { None } } }
-fn main() {
+    let ok = "fn main() {
     let r = 2..5u32;
     let _ = r.start + r.end;
-    let v: Range<u8> = 1..2;
+    let v: std::ops::Range<u8> = 1..2;
     let _ = v.end;
     let mut n = 0;
     for x in (0..3u32) { n += x; }
@@ -2223,15 +2221,17 @@ fn main() {
     assert!(show(&d).contains("not supported"), "{}", show(&d));
 }
 
+/// G18: a projection of a parameter inferred at the call is normalized
+/// beside a blanket impl (`h(V(4))` is `<V as IntoIt>::Iter`, C: V's own
+/// impl, the blanket one's bound failing for V).
 #[test]
-#[ignore]
-fn zz_ir() {
-    extern crate std;
-    let src = std::fs::read_to_string(std::env::var("RSC_SCRATCH").unwrap()).unwrap();
-    let (c, d) = run(&src);
-    std::println!("DIAGS:\n{}", show(&d));
-    let c = c.unwrap();
-    for b in c.bodies.iter() {
-        std::println!("{}", crate::ir::print::print_body(&c.tcx, &c.sy, b));
-    }
+fn projection_beside_blanket() {
+    let src = "trait It { type Item; fn nx(&mut self) -> Option<Self::Item>; }
+trait IntoIt { type Iter; fn into_it(self) -> Self::Iter; }
+impl<I: It> IntoIt for I { type Iter = I; fn into_it(self) -> I { self } }
+struct C(u8); impl It for C { type Item = u8; fn nx(&mut self) -> Option<u8> { Some(self.0) } }
+struct V(u8); impl IntoIt for V { type Iter = C; fn into_it(self) -> C { C(self.0) } }
+fn h<X: IntoIt>(x: X) -> X::Iter { x.into_it() }
+fn main() { let mut b = h(V(4)); let _ = b.nx(); let mut c = h(C(1)); let _: Option<u8> = c.nx(); }";
+    assert!(codes(src).is_empty(), "{:?}", codes(src));
 }

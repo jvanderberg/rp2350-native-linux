@@ -1893,15 +1893,7 @@ impl<'a> B<'a> {
                 self.term(TermKind::Return, span);
             }
             // `a..b` as a value: `Range { start: a, end: b }` (3.2.3)
-            ExprKind::Range(Some(a), Some(b), _) => {
-                let TyKind::Adt(r, args) = self.s.tcx.kind(ty).clone() else { return };
-                let mut ops = self.operands_in_order(&[a, b]);
-                let s0 = self.s.sy.intern(b"start");
-                if self.s.tcx.adt(r).variants[0].fields.first().is_some_and(|f| f.name != Some(s0)) {
-                    ops.swap(0, 1);
-                }
-                self.assign(dest, Rvalue::Aggregate(AggKind::Adt(r, 0, args), ops), span);
-            }
+            ExprKind::Range(Some(a), Some(b), _) => self.range_value(dest, a, b, ty, span),
             ExprKind::Tuple(l) => {
                 let xs: &'a [ExprId] = { let a: &'a Ast = self.ast; a.list(l) };
                 if xs.is_empty() {
@@ -2804,6 +2796,18 @@ impl<'a> B<'a> {
         self.cur = exit;
         self.pop_scope(span);
         self.assign(dest, Rvalue::Use(self.c_unit()), span);
+    }
+
+    /// `a..b` as a value (3.2.3): `Range { start: a, end: b }`.
+    #[inline(never)]
+    fn range_value(&mut self, dest: Place, a: ExprId, b: ExprId, ty: TyId, span: Sp) {
+        let TyKind::Adt(r, args) = self.s.tcx.kind(ty).clone() else { return };
+        let mut ops = self.operands_in_order(&[a, b]);
+        let s0 = self.s.sy.intern(b"start");
+        if self.s.tcx.adt(r).variants[0].fields.first().is_some_and(|f| f.name != Some(s0)) {
+            ops.swap(0, 1);
+        }
+        self.assign(dest, Rvalue::Aggregate(AggKind::Adt(r, 0, args), ops), span);
     }
 
     /// `for pat in iter { body }` (contract 3.2.2): rustc's `match

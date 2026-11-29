@@ -1006,19 +1006,7 @@ impl<'a> Ck<'a> {
             ExprKind::Struct(path, fields, base) => self.struct_lit(e, path, fields, base),
             ExprKind::Macro(m) => self.macro_expr(e, m),
             // `a..b` as a value: std's `Range { start, end }` (3.2.3)
-            ExprKind::Range(Some(a), Some(b), ast::RangeLimits::HalfOpen) if self.s.iter_lang[4].is_some() => {
-                let r = crate::ty::AdtId(self.s.iter_lang[4].unwrap_or(0));
-                let hint = match exp.and_then(|t| self.kind_of(t)) {
-                    Some(TyKind::Adt(x, xs)) if x == r => xs.first().copied(),
-                    _ => None,
-                };
-                let ta = self.expr(a, hint);
-                let tb = self.expr(b, Some(ta));
-                if !self.unify(ta, tb) {
-                    self.mismatch(self.ast[b].sp, ta, tb);
-                }
-                self.mk(TyKind::Adt(r, alloc::vec![ta]))
-            }
+            ExprKind::Range(Some(a), Some(b), ast::RangeLimits::HalfOpen) if self.s.iter_lang[4].is_some() => self.range_value(a, b, exp),
             ExprKind::Range(..) => {
                 self.s.unsupported(self.file, sp, "this range outside `for` and slicing (only `a..b` is a value)");
                 self.err_ty()
@@ -1665,8 +1653,23 @@ impl<'a> Ck<'a> {
         if !self.inf.has_vars(&self.s.tcx, t) {
             let t = self.inf.resolve(&mut self.s.tcx, t, t);
             v.retain(|&i| !self.s.impl_fails(i, t, &self.env, self.copy));
+        } else if !is_var(self.sh(t)) {
+            // `Vec<{integer}>`: a blanket `impl<I: Iterator> .. for I`
+            // can't apply when no impl of its bound's trait may be for
+            // the type (and no builtin or bound supplies it)
+            v.retain(|&i| !self.blanket_fails(i, t));
         }
         v
+    }
+
+    fn blanket_fails(&self, i: usize, t: TyId) -> bool {
+        let s = &*self.s;
+        let im = &s.impls[i];
+        let TyKind::Param(p) = *s.tcx.kind(im.self_ty) else { return false };
+        im.bounds.iter().any(|b| {
+            let builtin = s.traits[b.tr as usize].fmt.is_some() || s.fn_kind(b.tr).is_some() || s.op_k(b.tr).is_some() || s.is_cmp_trait(b.tr) || [s.clone_trait, s.default_trait, s.from_trait].contains(&Some(b.tr));
+            *s.tcx.kind(b.ty) == TyKind::Param(p) && !builtin && !self.env.iter().any(|e| e.tr == b.tr) && !s.impls.iter().any(|j| j.tr == b.tr && self.may_match(j.self_ty, t))
+        })
     }
 
     /// Of several `hits`, the impls whose whole header unifies with `t` and
@@ -2100,9 +2103,26 @@ impl<'a> Ck<'a> {
         }
     }
 
+    /// `a..b` as a value: `Range<T>` (3.2.3).
+    #[inline(never)]
+    fn range_value(&mut self, a: ExprId, b: ExprId, exp: Option<TyId>) -> TyId {
+        let r = crate::ty::AdtId(self.s.iter_lang[4].unwrap_or(0));
+        let hint = match exp.and_then(|t| self.kind_of(t)) {
+            Some(TyKind::Adt(x, xs)) if x == r => xs.first().copied(),
+            _ => None,
+        };
+        let ta = self.expr(a, hint);
+        let tb = self.expr(b, Some(ta));
+        if !self.unify(ta, tb) {
+            self.mismatch(self.ast[b].sp, ta, tb);
+        }
+        self.mk(TyKind::Adt(r, alloc::vec![ta]))
+    }
+
     /// `for _ in iter` (contract 3.2.2): `IntoIterator::into_iter(iter)`,
     /// then `Iterator::next(&mut it)` (their margs at the loop, NEXT_KEY);
     /// the element type.
+    #[inline(never)]
     fn for_iter(&mut self, e: ExprId, iter: ExprId) -> TyId {
         let te = self.expr(iter, None);
         let [Some(it), Some(next), Some(ii), Some(into), _] = self.s.iter_lang else {
