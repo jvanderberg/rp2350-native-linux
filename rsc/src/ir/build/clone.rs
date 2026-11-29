@@ -47,6 +47,77 @@ pub fn default_fn(s: &mut Sema, ty: TyId) -> FnId {
     f
 }
 
+/// The derived `Hash::hash::<H>` of `ty` (contract 3.3): `fn(&T, &mut H)`.
+pub fn hash_fn(s: &mut Sema, ty: TyId, h: TyId) -> FnId {
+    if let Some(f) = super::fmt::cached(s, FnSrc::Hash(ty, h)) {
+        return f;
+    }
+    let r = s.tcx.intern(TyKind::Ref(Mutbl::Not, ty));
+    let m = s.tcx.intern(TyKind::Ref(Mutbl::Mut, h));
+    let name = cat(&["rs.hash.", &crate::sema::num(ty.0 as u64)]);
+    new_synth(s, &name, alloc::vec![r, m], s.p.unit, FnSrc::Hash(ty, h))
+}
+
+/// The body of `rs.hash.N` (`_1: &T`, `_2: &mut H`), as rustc derives it:
+/// an enum's discriminant first (an isize), then the fields in order,
+/// each `Hash::hash(&field, &mut *_2)`.
+pub fn build_hash(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId, h: TyId) -> Body {
+    let sp = Sp::default();
+    let p = s.p;
+    let mut b = B::new(s, ast, t, f, FileId(0), sp, p.unit);
+    let rt = b.ty(TyKind::Ref(Mutbl::Not, ty));
+    let mt = b.ty(TyKind::Ref(Mutbl::Mut, h));
+    b.new_local(rt, LocalKind::Arg, false, None, sp);
+    b.new_local(mt, LocalKind::Arg, false, None, sp);
+    b.body.arg_count = 2;
+    let me = proj(&Place::local(Local(1)), Proj::Deref);
+    let TyKind::Adt(a, args) = b.s.tcx.kind(ty).clone() else { unreachable!() };
+    let def = b.s.tcx.adt(a);
+    let enm = def.kind == AdtKind::Enum;
+    let shapes: Vec<(u64, u32)> = def.variants.iter().map(|v| (v.discr as u64, v.fields.len() as u32)).collect();
+    let hash = |b: &mut B, pl: Place, ft: TyId| {
+        let Some(decl) = b.s.hash_lang[1] else { return };
+        let c = b.s.callee(FnId(decl), alloc::vec![ft, h]);
+        let r = b.ty(TyKind::Ref(Mutbl::Not, ft));
+        let x = b.rv_temp(Rvalue::Ref(BorrowKind::Shared, pl), r, sp);
+        let st = b.rv_temp(Rvalue::Ref(BorrowKind::Mut, proj(&Place::local(Local(2)), Proj::Deref)), mt, sp);
+        let u = b.temp(p.unit, sp);
+        b.call_into(c, alloc::vec![Operand::Move(Place::local(x)), Operand::Move(Place::local(st))], Place::local(u), false, sp);
+    };
+    let join = b.new_block();
+    if enm {
+        let d = b.rv_temp(Rvalue::Discriminant(me.clone()), p.isize_, sp);
+        hash(&mut b, Place::local(d), p.isize_);
+        let mut targets = Vec::new();
+        let mut arms = Vec::new();
+        for &(discr, _) in shapes.iter() {
+            let bb = b.new_block();
+            targets.push((discr, bb));
+            arms.push(bb);
+        }
+        let otherwise = targets.pop().map_or(join, |x| x.1);
+        b.term(TermKind::SwitchInt { discr: Operand::Copy(Place::local(d)), targets, otherwise }, sp);
+        for (v, bb) in arms.into_iter().enumerate() {
+            b.cur = bb;
+            for i in 0..shapes[v].1 {
+                let ft = b.s.tcx.field_ty(a, &args, v as u32, i);
+                hash(&mut b, proj(&proj(&me, Proj::Downcast(v as u32)), Proj::Field(i)), ft);
+            }
+            b.goto(join, sp);
+        }
+    } else {
+        for i in 0..shapes.first().map_or(0, |x| x.1) {
+            let ft = b.s.tcx.field_ty(a, &args, 0, i);
+            hash(&mut b, proj(&me, Proj::Field(i)), ft);
+        }
+        b.goto(join, sp);
+    }
+    b.cur = join;
+    b.assign(Place::local(RETURN_PLACE), Rvalue::Use(b.c_unit()), sp);
+    b.term(TermKind::Return, sp);
+    b.finish()
+}
+
 /// The compiler-known `From::from` of scalar `a` to `b`: `fn(A) -> B`.
 pub fn from_fn(s: &mut Sema, a: TyId, b: TyId) -> FnId {
     if let Some(f) = super::fmt::cached(s, FnSrc::From(a, b)) {

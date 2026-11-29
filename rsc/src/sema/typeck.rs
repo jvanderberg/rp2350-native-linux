@@ -3784,7 +3784,7 @@ impl<'a> Ck<'a> {
                 }
             }
             let cmp = self.s.is_cmp_trait(tr);
-            let known = cmp || Some(tr) == self.s.clone_trait || Some(tr) == self.s.default_trait || self.s.op_k(tr).is_some();
+            let known = cmp || Some(tr) == self.s.clone_trait || Some(tr) == self.s.default_trait || self.s.op_k(tr).is_some() || Some(tr) == self.s.hash_lang[0];
             let mut hint = None;
             if !hit && (self.s.traits[tr as usize].fmt.is_some() || known) && !self.inf.has_vars(&self.s.tcx, st) {
                 let t = self.inf.resolve(&mut self.s.tcx, st, st);

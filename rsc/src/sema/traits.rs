@@ -313,6 +313,12 @@ impl Sema {
                 return Some(Sel::Impl(i as u32, iargs));
             }
         }
+        // `#[derive(Hash)]`: its arguments Hash (derive's bounds)
+        if let TyKind::Adt(a, xs) = self.tcx.kind(ty).clone() {
+            if Some(tr) == self.hash_lang[0] && self.adtinfo[a.0 as usize].derive_hash && xs.iter().all(|&x| self.select_depth(x, tr, &[], env, copy, depth + 1).is_some()) {
+                return Some(Sel::Builtin);
+            }
+        }
         if Some(tr) == self.clone_trait && self.clone_builtin(ty, env, copy, depth) {
             return Some(Sel::Builtin);
         }
@@ -574,6 +580,7 @@ impl Sema {
                 None => Some((decl, args.to_vec())),
             },
             Sel::Builtin if Some(tr) == self.clone_trait => Some((crate::ir::build::clone_fn(self, self_ty), Vec::new())),
+            Sel::Builtin if Some(tr) == self.hash_lang[0] => Some((crate::ir::build::hash_fn(self, self_ty, *own.first()?), Vec::new())),
             Sel::Builtin if Some(tr) == self.from_trait => Some((crate::ir::build::from_fn(self, targs[0], self_ty), Vec::new())),
             Sel::Builtin if Some(tr) == self.default_trait => Some((crate::ir::build::default_fn(self, self_ty), Vec::new())),
             // `eq`: `rs.eq.N`; `ne`: the default body

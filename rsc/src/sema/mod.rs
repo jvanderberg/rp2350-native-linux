@@ -219,6 +219,8 @@ pub struct AdtInfo {
     /// `#[derive(Default)]`: the variant built (a struct's 0, an enum's
     /// `#[default]` one); compiler-known (`rs.default.N`).
     pub derive_default: Option<u32>,
+    /// `#[derive(Hash)]`: compiler-known (`rs.hash.N`, contract 3.3).
+    pub derive_hash: bool,
     pub ctors: Vec<CtorKind>,
     /// Generic parameter count (Option 1, Result 2, user ADTs 0).
     pub params: u32,
@@ -284,6 +286,9 @@ pub enum FnSrc {
     Instance,
     /// A `std::intrinsics` fn: the builder lowers its calls in place.
     Intrinsic(stdsrc::Intr),
+    /// `rs.hash.N`, the derived `Hash::hash::<H>` of a type (the second):
+    /// `fn(&T, &mut H)`.
+    Hash(TyId, TyId),
     /// `rs.clone.N`, the compiler-known `Clone::clone` of a type:
     /// `fn(&T) -> T`.
     Clone(TyId),
@@ -522,6 +527,8 @@ pub struct Sema {
     /// Contract 3.2.1: Iterator, `Iterator::next`, IntoIterator,
     /// `IntoIterator::into_iter` (FnIds) and Range (an AdtId).
     pub iter_lang: [Option<u32>; 5],
+    /// Contract 3.3: std::hash's Hash and `Hash::hash` (a FnId).
+    pub hash_lang: [Option<u32>; 2],
     /// The `impl Trait` parameter types of the fn header being collected.
     pub impl_params: Vec<(crate::syntax::ast::TyId, TyId)>,
     /// The body's obligations on closures not analyzed yet (typeck's
@@ -674,6 +681,7 @@ impl Sema {
             closure_obligs: Vec::new(),
             impl_params: Vec::new(),
             iter_lang: [None; 5],
+            hash_lang: [None; 2],
             hidden: Vec::new(),
             pord_trait: None,
             ord_trait: None,

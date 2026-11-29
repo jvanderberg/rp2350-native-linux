@@ -2235,3 +2235,14 @@ fn h<X: IntoIt>(x: X) -> X::Iter { x.into_it() }
 fn main() { let mut b = h(V(4)); let _ = b.nx(); let mut c = h(C(1)); let _: Option<u8> = c.nx(); }";
     assert!(codes(src).is_empty(), "{:?}", codes(src));
 }
+
+/// `#[derive(Hash)]` (contract 3.3): a field that isn't Hash is E0277;
+/// a generic one needs its arguments Hash.
+#[test]
+fn derive_hash_checks() {
+    assert_eq!(codes("#[derive(Hash)]\nstruct F(f32);\nfn main() {}"), ["E0277"]);
+    let need = "use std::hash::{Hash, Hasher};\n#[derive(Hash)]\nstruct W<T>(T);\nstruct N;\nfn h<T: Hash, H: Hasher>(t: &T, s: &mut H) { t.hash(s) }\nfn f<H: Hasher>(s: &mut H) { h(&W(N), s) }\nfn main() {}";
+    assert_eq!(codes(need), ["E0277"]);
+    let ok = "use std::hash::{Hash, Hasher};\n#[derive(Hash)]\nenum E { A, B(u8, String) }\nfn f<H: Hasher>(s: &mut H) { E::B(1, String::new()).hash(s); E::A.hash(s) }\nfn main() {}";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+}

@@ -421,6 +421,10 @@ impl Sema {
         if let Some(Def::Fn(bf)) = item(self, b"boxed", b"box_free", Ns::Value) {
             self.box_free = Some(bf);
         }
+        if let Some(Def::Trait(t)) = item(self, b"hash", b"Hash", Ns::Type) {
+            let h = self.sy.intern(b"hash");
+            self.hash_lang = [Some(t), self.traits[t as usize].items.iter().find(|x| x.name == h).map(|x| x.decl.0)];
+        }
         let it = self.sy.intern(b"iter");
         if let Some(Def::Mod(m)) = self.lookup_in(std_sc, it, Ns::Type) {
             self.bind_iter_lang(self.mods[m.0 as usize].scope);
@@ -463,6 +467,7 @@ impl Sema {
                 (info.derive_pord, pord, [peq, None]),
                 (info.derive_ord, ord, [eq, pord]),
                 (info.derive_default.is_some(), self.default_trait, [None, None]),
+                (info.derive_hash, self.hash_lang[0], [None, None]),
             ];
             let want: Vec<(u32, [Option<u32>; 2])> = list.iter().filter_map(|&(on, tr, sup)| if on { tr.map(|t| (t, sup)) } else { None }).collect();
             if want.is_empty() {
@@ -548,7 +553,7 @@ impl Sema {
             file: FileId(0),
             generics: 0,
         });
-        self.adtinfo.push(AdtInfo { derive_debug: false, derive_eq: false, derive_clone: false, derive_total_eq: false, derive_pord: false, derive_ord: false, derive_default: None, ctors: alloc::vec![CtorKind::Named], params: 0, lifetimes: 0, copy_params: 0 });
+        self.adtinfo.push(AdtInfo { derive_debug: false, derive_eq: false, derive_clone: false, derive_total_eq: false, derive_pord: false, derive_ord: false, derive_default: None, derive_hash: false, ctors: alloc::vec![CtorKind::Named], params: 0, lifetimes: 0, copy_params: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }
 
@@ -1231,6 +1236,7 @@ impl Sema {
     fn new_adt(&mut self, ast: &Ast, it: ItemId, name: Sym, kind: AdtKind, vs: Vec<(Sym, i64)>, ctors: Vec<CtorKind>, file: FileId) -> AdtId {
         let item = ast[it];
         let (mut debug, mut copy, mut eq, mut clone, mut total, mut pord, mut ord, mut dflt) = (false, false, false, false, false, false, false, None);
+        let mut hash = false;
         for a in ast.list(item.attrs) {
             if let AttrKind::Normal { meta: Some(m), .. } = a.kind {
                 if let Meta::List(p, list) = ast[m] {
@@ -1248,6 +1254,7 @@ impl Sema {
                                         b"PartialOrd" => pord = true,
                                         b"Ord" => ord = true,
                                         b"Default" => dflt = Some(0),
+                                        b"Hash" => hash = true,
                                         _ => {}
                                     }
                                 }
@@ -1280,7 +1287,7 @@ impl Sema {
         }
         let variants = vs.into_iter().map(|(n, d)| VariantDef { name: n, fields: Vec::new(), discr: d }).collect();
         self.tcx.adts.push(AdtDef { name, kind, variants, is_copy: copy, has_drop: false, drop_fn: None, span: item.sp, file, generics: 0 });
-        self.adtinfo.push(AdtInfo { derive_debug: debug, derive_eq: eq, derive_clone: clone, derive_total_eq: total, derive_pord: pord, derive_ord: ord, derive_default: dflt, ctors, params: 0, lifetimes: 0, copy_params: 0 });
+        self.adtinfo.push(AdtInfo { derive_debug: debug, derive_eq: eq, derive_clone: clone, derive_total_eq: total, derive_pord: pord, derive_ord: ord, derive_default: dflt, derive_hash: hash, ctors, params: 0, lifetimes: 0, copy_params: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }
 
