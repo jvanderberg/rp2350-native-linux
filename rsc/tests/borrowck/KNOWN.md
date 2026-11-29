@@ -91,9 +91,6 @@ impl's `&'static ()`. The annotation's lifetimes don't reach borrowck.
   (known): rsc E0621, rustc the general error. rustc gives no E0621 in a
   method of a trait impl; `FnDef` doesn't say a fn is one (not wanted for
   now: a wrong code only).
-- `rustc_nll_type_check_pointer_comparisons` (rustc rejects): `x == y`
-  on `*const &mut &'a i32` and `*const &mut &'b i32` needs a common type,
-  so `'a == 'b`; borrowck relates no BinOp operands. A miss.
 - Closures (docs/rsc-m6-closures-borrowck.md 3), by decision misses:
   - closure region requirements are accepted in the closure's body, not
     propagated to the creator: storing a parameter into a captured
