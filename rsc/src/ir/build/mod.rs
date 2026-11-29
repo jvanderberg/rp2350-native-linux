@@ -1181,7 +1181,9 @@ impl<'a> B<'a> {
         let d = self.s.traits[tr as usize].declared as usize;
         let bounds = self.s.fninfo[self.body.func.0 as usize].bounds.clone();
         let env = self.s.bound_closure(&bounds);
-        self.s.project(ty, tr, pre, d, &env)
+        // (G86: with the body's `T: Copy` bits, for an impl bounded by one)
+        let copy = self.s.tcx.func(self.body.func).copy_params;
+        self.s.project_in(ty, tr, pre, d, &env, copy)
     }
 
     /// Whether `ty` has DerefMut (`which` 1) or IndexMut (3) at `pre`. If
@@ -1191,7 +1193,8 @@ impl<'a> B<'a> {
         let Some(tr) = self.s.op_trait(which) else { return false };
         let bounds = self.s.fninfo[self.body.func.0 as usize].bounds.clone();
         let env = self.s.bound_closure(&bounds);
-        self.s.select(ty, tr, pre, &env, 0).is_some()
+        let copy = self.s.tcx.func(self.body.func).copy_params;
+        self.s.select(ty, tr, pre, &env, copy).is_some()
     }
 
     /// `*Trait::method(&place, idx)` of std::ops trait `which`'s first
