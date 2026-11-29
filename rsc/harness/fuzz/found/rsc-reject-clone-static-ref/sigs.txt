@@ -1,0 +1,1 @@
+rsc-reject|error: lifetime may not live long enough

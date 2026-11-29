@@ -1115,3 +1115,36 @@ fn c<T: Ord>(x: &T, y: &T) -> bool { x.cmp(y) == Ordering::Less && x.partial_cmp
 fn main() { let _ = (a(1, 2), b('a', 'b'), c(&(1, 2), &(1, 3)), a(\"x\", \"y\")); }";
     assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
 }
+
+/// Match lowering's false edges (rustc's lower_match_tree): from each
+/// leaf's pre-binding block, and from its guard's failure, to the next
+/// leaf's start (or-alternatives are leaves); an `if let`'s last leaf to
+/// its else; a `match`'s last none. The arms after one without a guard
+/// are lowered too (reached by false edges only), and a failure there is
+/// no E0004.
+#[test]
+fn match_false_edges() {
+    let t = ir("fn f(x: Option<i32>) -> i32 { match x { None => 0, Some(1) => 1, Some(n) => n } }
+fn g(b: bool) -> i32 { match b { _ => 0, true if b => 1, false => 2 } }
+fn h(x: u8) -> u8 { match x { 0 | 1 => 1, _ => 2 } }
+fn i(x: u8) -> u8 { if let 3 = x { 1 } else { 0 } }
+fn main() { let _ = f(None) + g(true); let _ = h(0) + i(1); }");
+    let body = |name: &str| -> String {
+        let start = t.find(&cat(&["fn rs.", name, "("])).unwrap_or_else(|| panic!("no {}", name));
+        let rest = &t[start..];
+        String::from(&rest[..rest.find("\n}\n").map_or(rest.len(), |e| e + 3)])
+    };
+    let edges = |b: &str| b.matches("falseEdge").count();
+    // three arms, one leaf each: an edge from the first two
+    assert_eq!(edges(&body("f")), 2, "{}", body("f"));
+    // `_`'s leaf, the guarded arm's (pre-binding and failure): its guard is
+    // lowered though the first arm always matches
+    let g = body("g");
+    assert_eq!(edges(&g), 3, "{}", g);
+    assert!(g.contains("Fake"), "{}", g);
+    // `0 | 1` is two leaves
+    assert_eq!(edges(&body("h")), 2, "{}", body("h"));
+    // if-let: its leaf to the else
+    assert_eq!(edges(&body("i")), 1, "{}", body("i"));
+    assert_eq!(codes("fn f(b: bool) -> i32 { match b { _ => 0, true => 1 } } fn main() { let _ = f(true); }"), Vec::<String>::new());
+}
