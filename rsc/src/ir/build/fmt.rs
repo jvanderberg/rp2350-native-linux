@@ -947,6 +947,10 @@ impl<'a> B<'a> {
                     tys.push(self.t.vars[v as usize].ty);
                     places.push(self.var_place(v, span));
                 }
+                crate::sema::typeck::FmtSrc::Const(c) if self.is_static(c) => {
+                    tys.push(self.s.consts[c.0 as usize].ty);
+                    places.push(self.static_place(c, span));
+                }
                 crate::sema::typeck::FmtSrc::Const(c) => {
                     let ty = self.s.consts[c.0 as usize].ty;
                     let l = self.temp(ty, span);

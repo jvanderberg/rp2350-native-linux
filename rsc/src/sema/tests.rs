@@ -1028,3 +1028,32 @@ fn main() { let _ = half(1) + rem2(1) + neg(1) + var(1, 1); let _ = uhalf(1); le
     let b = fn_ir(&t, "uvar");
     assert!(b.contains("RemByZero") && !b.contains("Overflow(Rem)"), "uvar:\n{}", b);
 }
+
+#[test]
+fn statics_are_places() {
+    // a use is `*_t`, `_t` the static's data address (DataDef::Static)
+    let t = ir("struct B { a: u32, s: &'static str }
+static X: B = B { a: 5, s: \"hi\" };
+enum E { P { w: u8 }, Q(u16) }
+static Y: E = E::P { w: 3 };
+static Z: E = E::Q(9);
+fn main() { let r: &'static u32 = &X.a; let _ = *r + X.a; let _ = &Y; let _ = &Z; }");
+    assert!(t.contains("_2 = const &static B = (0x5, \"hi\");\n        _1 = &(*_2).0;"), "{t}");
+    let (c, d) = run("struct B { a: u32, s: &'static str }
+static X: B = B { a: 5, s: \"hi\" };
+enum E { P { w: u8 }, Q(u16) }
+static Y: E = E::P { w: 3 };
+static Z: E = E::Q(9);
+static UNUSED: u8 = 1;
+fn main() { let _ = &X.a; let _ = &Y; let _ = &Z; }");
+    let c = c.unwrap_or_else(|| panic!("{}", show(&d)));
+    use crate::ty::{DataDef, DataVal};
+    let vals: Vec<&DataVal> = c.tcx.data.iter().filter_map(|x| match x { DataDef::Static { val, .. } => Some(val), _ => None }).collect();
+    assert_eq!(vals.len(), 3, "{vals:?}");
+    assert!(matches!(vals[0], DataVal::Agg(v) if v[0] == DataVal::Int(5) && matches!(v[1], DataVal::Str(_))), "{vals:?}");
+    assert_eq!(*vals[1], DataVal::Variant(0, alloc::vec![DataVal::Int(3)]));
+    assert_eq!(*vals[2], DataVal::Variant(1, alloc::vec![DataVal::Int(9)]));
+    // statics are evaluated used or not; not patterns; not assignable
+    assert_eq!(codes("static U: u8 = 255 + 1; fn main() {}"), ["E0080"]);
+    assert_eq!(codes("static S: u8 = 1; fn main() { match 1u8 { S => {} _ => {} } }"), ["E0530"]);
+}

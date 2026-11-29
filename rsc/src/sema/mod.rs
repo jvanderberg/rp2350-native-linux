@@ -322,6 +322,10 @@ pub struct ConstInfo {
     pub self_ty: Option<TyId>,
     pub val: CState,
     pub sp: Sp,
+    /// A `static`: used as the place `*_t`, `_t` its DataDef::Static's
+    /// address (`data`, made on first use).
+    pub is_static: bool,
+    pub data: Option<DataId>,
 }
 
 /// Interned primitive types, for quick comparisons.
@@ -854,6 +858,8 @@ impl Sema {
             self_ty: None,
             val: CState::Done(v),
             sp: Sp::default(),
+            is_static: false,
+            data: None,
         });
         let c = ConstId(self.consts.len() as u32 - 1);
         self.prim_consts.push((t, name, c));

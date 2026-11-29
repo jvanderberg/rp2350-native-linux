@@ -653,6 +653,22 @@ impl<'a> B<'a> {
         Operand::Const(Const { ty, kind: ConstKind::DataAddr(d) })
     }
 
+    /// Whether `c` is a `static` (a place, not an inlined value).
+    pub fn is_static(&self, c: crate::sema::ConstId) -> bool {
+        self.s.consts[c.0 as usize].is_static
+    }
+
+    /// A use of static `c`: the place `*_t`, `_t = const` its data's
+    /// address, typed `&'static T` (rustc's `*&STATIC`).
+    pub fn static_place(&mut self, c: crate::sema::ConstId, span: Sp) -> Place {
+        let d = self.s.static_data(c);
+        let ty = self.s.consts[c.0 as usize].ty;
+        let rt = self.ty(TyKind::Ref(Mutbl::Not, ty));
+        let op = self.c_data(d, rt);
+        let l = self.to_temp(op, rt, span);
+        proj(&Place::local(l), Proj::Deref)
+    }
+
     /// An operand held in a fresh temporary (for `Index`, which needs a local).
     pub fn to_temp(&mut self, op: Operand, ty: TyId, span: Sp) -> Local {
         if let Operand::Copy(p) | Operand::Move(p) = &op {
@@ -888,6 +904,10 @@ impl<'a> B<'a> {
                     let p = self.var_place(v, ex.sp);
                     self.use_place(p, ty)
                 }
+                Res::Const(c) if self.is_static(c) => {
+                    let p = self.static_place(c, ex.sp);
+                    self.use_place(p, ty)
+                }
                 Res::Const(c) => self.const_operand(c, ty, ex.sp),
                 Res::Fn(_) => Operand::Const(Const { ty, kind: ConstKind::Zst }),
                 _ => {
@@ -926,6 +946,7 @@ impl<'a> B<'a> {
             ExprKind::Paren(x) => self.place_adj(x),
             ExprKind::Path(_) => match self.t.res(e) {
                 Res::Local(v) => self.var_place(v, span),
+                Res::Const(c) if self.is_static(c) => self.static_place(c, span),
                 _ => Place::local(self.to_temp_e(e)),
             },
             ExprKind::Field(base, _) => {
@@ -1377,7 +1398,7 @@ impl<'a> B<'a> {
                     };
                     self.assign(dest, Rvalue::Aggregate(AggKind::Adt(a, v, args), Vec::new()), span);
                 }
-                Res::Const(c) => {
+                Res::Const(c) if !self.is_static(c) => {
                     let v = self.s.const_value(c).unwrap_or(CVal::Agg(Vec::new()));
                     self.cval_into(dest, &v, ty, span);
                 }

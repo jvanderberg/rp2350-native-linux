@@ -2540,6 +2540,9 @@ impl<'a> Ck<'a> {
                     self.mismatch(sp, t, at);
                 }
             }
+            Def::Const(c) if self.s.consts[c.0 as usize].is_static => {
+                self.err(sp, "E0530", String::from("match bindings cannot shadow statics"));
+            }
             Def::Const(c) => {
                 self.t.pat_res[p.index()] = PRes::Const(c);
                 self.s.const_value(c);

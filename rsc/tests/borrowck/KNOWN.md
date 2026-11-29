@@ -10,16 +10,6 @@ for those not imported.
 
 ## Missed errors (sema's IR)
 
-### Statics (E)
-
-`rustc_borrowck_borrowck_assign_to_constants` (E0594),
-`rustc_borrowck_borrowck_move_out_of_static_item`,
-`rustc_borrowck_issue_17718_static_move`,
-`rustc_borrowck_move_in_static_initializer_issue_38520` (E0507): a `static`
-is lowered as an inlined constant, so `FOO = 6` assigns a fresh temporary
-and a move out of `BAR` moves a copy. Borrowck needs statics as places
-(rustc: `*&STATIC`, an immutable place unless `static mut`).
-
 ### Type annotations sema doesn't ascribe (E)
 
 `rustc_nll_user_annotations_inherent_associated_constants` and
