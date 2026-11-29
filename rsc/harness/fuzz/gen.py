@@ -244,8 +244,9 @@ def wrap(line):
 class Gen:
     def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False, known_triggers=False,
                  clone=False, eq=False, ord=False, heap=False, conv=False, node_max=None, m6=False, m7=False,
-                 num=False):
+                 num=False, enums=False):
         self.r = random.Random(seed)
+        self.enums = enums  # more enum, Option and Result values and returns; enums of up to two words (registers)
         self.num = num  # the primitive types' methods (plan 3.6): wrapping/checked/saturating/overflowing, pow, euclid, bit counts, float rounding, char classes
         self.m7 = m7  # iterators: for over IntoIterator, adapters, consumers, sorts, HashMap, drops through adapters
         m6 = m6 or m7
@@ -320,7 +321,8 @@ class Gen:
         """A Copy value type for a local, a field or a return."""
         if depth > 1:
             return self.scalar_ty()
-        c = self.wpick([(10, "scalar"), (2, "tup"), (2, "arr"), (2, "st"), (2, "en"), (2, "opt"), (1, "res"), (1, "str")] +
+        c = self.wpick([(10, "scalar"), (2, "tup"), (2, "arr"), (2, "st"), (7 if self.enums else 2, "en"),
+                        (6 if self.enums else 2, "opt"), (4 if self.enums else 1, "res"), (1, "str")] +
                        ([(2, "pair")] if self.m5 else []))
         if c == "scalar":
             return self.scalar_ty()
@@ -335,12 +337,16 @@ class Gen:
         if c == "en" and self.p.enums:
             return ("en", self.pick(sorted(self.p.enums)))
         if c == "opt":
-            return ("opt", self.value_ty(depth + 1))
+            return ("opt", self.small_ty() if self.enums and self.chance(0.6) else self.value_ty(depth + 1))
         if c == "res":
-            return ("res", self.value_ty(depth + 1), self.err_ty())
+            return ("res", self.small_ty() if self.enums and self.chance(0.6) else self.value_ty(depth + 1), self.err_ty())
         if c == "pair":
             return ("pair", self.value_ty(depth + 1))
         return self.scalar_ty()
+
+    def small_ty(self):
+        """A scalar of one word or less."""
+        return self.pick(["u8", "i8", "u16", "i16", "u32", "i32", "bool", "char", "f32", "usize", "isize"])
 
     def err_ty(self):
         return self.wpick([(3, "i32"), (2, "u8"), (2, "str"), (1, "u64")] +
@@ -380,6 +386,18 @@ class Gen:
                         payload.append(("%d" % q if k == "tup" else "x%d" % q, t))
                 vs.append(("V%d" % j, k, payload))
             self.p.enums[name] = vs
+        if self.enums:
+            # up to two words: a tag and one word of payload (codegen's enums in registers)
+            for i in range(ne, ne + self.r.randint(2, 4)):
+                vs = []
+                for j in range(self.r.randint(1, 4)):
+                    k = self.wpick([(2, "unit"), (4, "tup"), (1, "rec")])
+                    payload = []
+                    if k != "unit":
+                        ts = [self.small_ty()] if self.chance(0.7) else [self.pick(["u8", "i8", "bool"]), self.pick(["u16", "i16", "u8"])]
+                        payload = [("%d" % q if k == "tup" else "x%d" % q, t) for q, t in enumerate(ts)]
+                    vs.append(("V%d" % j, k, payload))
+                self.p.enums["E%d" % i] = vs
         # fieldless enums, some with explicit discriminants: `as` casts
         self.p.discs = {}
         for i in range(self.r.randint(0, 2)):
@@ -4658,7 +4676,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         params = []
         for i in range(nparams):
             params.append(("a%d" % i, self.param_ty()))
-        ret = self.wpick([(1, None), (6, "value"), (2, "opt"), (1, "res")])
+        ret = self.wpick([(1, None), (6, "value"), (5 if self.enums else 2, "opt"), (4 if self.enums else 1, "res")])
         if ret == "value":
             ret = self.value_ty() if not (self.drop and self.chance(0.2)) else self.nc_ty()
         elif ret == "opt":
@@ -4857,10 +4875,11 @@ def main(argv):
     ap.add_argument("--m6", action="store_true", help="closures: captures, Fn/FnMut/FnOnce through generics, drop order")
     ap.add_argument("--m7", action="store_true", help="iterators, sorts, HashMap (implies --m6)")
     ap.add_argument("--num", action="store_true", help="the primitive types' methods (wrapping, checked, pow, char classes, ..)")
+    ap.add_argument("--enums", action="store_true", help="more enums, Options and Results; enums of up to two words")
     a = ap.parse_args(argv[1:])
     sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
                          a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv,
-                         node_max=a.node_max, m6=a.m6, m7=a.m7, num=a.num).generate())
+                         node_max=a.node_max, m6=a.m6, m7=a.m7, num=a.num, enums=a.enums).generate())
 
 
 if __name__ == "__main__":

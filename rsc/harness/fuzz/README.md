@@ -22,7 +22,9 @@ operations; default: chosen per seed from 0 to 0.08), `--max-reduce N`
 `--rsc-flags "-Z regalloc=off"` (or `RSC_FLAGS`), `--drop 0|1` (non-Copy
 types, moves and Drop in no or every program; default half), `--m5`
 (generics and traits), `--m6` (closures), `--m7` (iterators, sorts and
-HashMap; implies `--m6`), `--num` (the primitive types' methods). `FUZZ_TIMEOUT` is
+HashMap; implies `--m6`), `--num` (the primitive types' methods), `--enums`
+(enum, Option and Result values and returns three times as often, and 2-4
+more enums of up to two words: a tag and one word of payload). `FUZZ_TIMEOUT` is
 qemu's timeout per program (default 10 s); `RSC_HOST` is the rsc-host to
 test (default `rsc/target/release/rsc-host`), to check a finding against
 another branch's build.
