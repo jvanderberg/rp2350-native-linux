@@ -2980,10 +2980,7 @@ impl<'a> Ck<'a> {
                     return self.err_ty();
                 };
                 let t = self.expr(dst, None);
-                if !self.is_formatter_ref(t) {
-                    let m = cat(&["`write!` to `", &self.tys(t), "` (only a `&mut fmt::Formatter` until M5)"]);
-                    self.s.unsupported(self.file, self.ast[dst].sp, &m);
-                }
+                self.write_dst(dst, t);
                 if let Some(f) = fmt {
                     self.fmt_plan(m, f, args);
                 } else if n == b"write" {
@@ -3166,6 +3163,27 @@ impl<'a> Ck<'a> {
             t = self.sh(x);
         }
         t
+    }
+
+    /// `write!`'s destination `dst` of type `t`: a `&mut fmt::Formatter`, or
+    /// a String (or `&mut` of one) with `fmt::Write` in scope (its
+    /// write_fmt), `s` by its autoref `&mut s`.
+    fn write_dst(&mut self, dst: ExprId, t: TyId) {
+        let mut x = t;
+        while let Some(TyKind::Ref(Mutbl::Mut, y)) = self.kind_of(x) {
+            x = y;
+        }
+        if matches!(self.kind_of(x), Some(TyKind::Adt(a, _)) if Some(a) == self.s.lang_string) {
+            let w = self.s.write_trait;
+            if self.s.lookup(self.scope, self.s.traits[w as usize].name, Ns::Type) != Some(Def::Trait(w)) {
+                self.err(self.ast[dst].sp, "E0599", String::from("cannot write into `String`"));
+            } else if x == t {
+                self.mark_mut(dst);
+            }
+        } else if !self.is_formatter_ref(t) {
+            let m = cat(&["`write!` to `", &self.tys(t), "` (a `&mut fmt::Formatter` or a String)"]);
+            self.s.unsupported(self.file, self.ast[dst].sp, &m);
+        }
     }
 
     /// E0277 unless `t` implements Display (or Debug).
