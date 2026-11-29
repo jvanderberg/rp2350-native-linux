@@ -1391,16 +1391,24 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         v = self.pick(vs)
         arms = []
         st = env.copy_state()
+        opaque = False
+        first_irref = None
         for pat, binds, irref in self.arms(v.ty, env, ctx):
+            if first_irref is None:
+                first_irref = irref
             env.push()
             for b in binds:
                 b.opaque = v.opaque  # a binding is as opaque as its scrutinee
                 env.add(b)
-            e, _ = self.expr(t, env, ctx, d + 2, True)
+            e, eo = self.expr(t, env, ctx, d + 2, True)
             env.pop()
+            opaque = opaque or eo
             arms.append("%s => %s" % (pat, e))
         env.restore(st)
-        return "(match %s { %s })" % (v.name, ", ".join(arms)), v.opaque
+        # opaque if an arm's value is, or if the arm taken depends on an opaque scrutinee;
+        # not when the first arm always matches (rustc then knows the value: seed 730011)
+        opaque = opaque or (v.opaque and not first_irref)
+        return "(match %s { %s })" % (v.name, ", ".join(arms)), opaque
 
     def matchable(self, t):
         k = kind(t)
