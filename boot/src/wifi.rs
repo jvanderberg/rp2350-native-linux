@@ -177,6 +177,13 @@ impl PioSpi {
 
             ".wrap"
         );
+        // at the top of the instruction memory: the display's PIO text path
+        // has 0-19 (video.rs, glass::pio, which must sit at 0)
+        let program = {
+            let mut p = program;
+            p.program.origin = Some(24);
+            p
+        };
         let (mut pio, sm0, _, _, _) = pio0.split(resets);
         let installed = pio.install(&program.program).unwrap();
         let wrap_target = installed.wrap_target();

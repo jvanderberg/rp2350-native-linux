@@ -525,6 +525,9 @@ dependencies = [
 [[package]]
 name = "glass"
 version = "0.1.0"
+dependencies = [
+ "pio",
+]
 
 [[package]]
 name = "hash32"

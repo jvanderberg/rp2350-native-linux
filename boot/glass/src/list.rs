@@ -8,14 +8,15 @@
 //!   DREQ) and, when done, chains back to `CH_CTRL` for the next block.
 //! - A frame: the vertical front porch, the sync, the back porch (copies
 //!   of the blanking line, `area::BLANK`), then the active lines eight at a
-//!   time from the ring's two halves in turn, then a last block that copies
-//!   the list's address back into `CH_CTRL`'s READ_ADDR.
+//!   time, headers and pixels, from the PIO's RX FIFO (`crate::pio`; no
+//!   read increment), then a last block that copies the list's address
+//!   back into `CH_CTRL`'s READ_ADDR.
 //!
-//! The blocks of the sync, the back porch and every active part raise
-//! DMA_IRQ_0 when done (core 1's `video::isr`). By then `CH_CTRL` has
-//! loaded the next block, so its READ_ADDR points at the block after that
-//! (`target`): the active part due two blocks on, whose half of the ring the
-//! block just done has freed. That one is drawn now.
+//! Every block but the last raises DMA_IRQ_0 when done (core 1's
+//! `video::nmi`). By then `CH_CTRL` has loaded the next block, so its
+//! READ_ADDR points at the block after that (`target`): the active part
+//! due two blocks on, whose stream core 1 writes now. The front porch's
+//! IRQ is between frames: core 1 checks and restarts the stream there.
 
 use crate::hstx::BLANK_WORDS;
 use crate::mode::Mode;
@@ -62,7 +63,6 @@ pub struct Addrs {
     pub list: u32,
     pub blank: u32,
     pub wrap: u32,
-    pub ring: u32,
     pub hstx_fifo: u32,
     /// `CH_CTRL`'s READ_ADDR register.
     pub ctrl_read_addr: u32,
@@ -79,21 +79,20 @@ pub const fn blocks(m: &Mode) -> usize {
     FIRST_ACTIVE + active_blocks(m) + 1
 }
 
-/// The list for `m` into `out` (at least `blocks(m)` long); the word for
-/// `Addrs::wrap` is `a.list`.
-pub fn build(m: &Mode, a: &Addrs, out: &mut [[u32; 4]]) {
+/// The list for `m` into `out` (at least `blocks(m)` long), the lines
+/// from the PIO's RX FIFO at `rx`; the word for `Addrs::wrap` is `a.list`.
+pub fn build(m: &Mode, a: &Addrs, rx: u32, out: &mut [[u32; 4]]) {
     let w = BLANK_WORDS as u32;
     let line = |n: u16| u32::from(n) * w;
-    let slot = crate::area::slot_bytes(m.width()) as u32;
     let fifo = a.hstx_fifo;
-    out[0] = [DATA | IRQ_QUIET, a.blank, fifo, line(m.v.front)];
+    out[0] = [DATA, a.blank, fifo, line(m.v.front)];
     let on = a.blank + 4 * w * crate::area::BLANK_OFF_LINES as u32;
     out[1] = [DATA, on, fifo, line(m.v.sync)];
     out[2] = [DATA, a.blank, fifo, line(m.v.back)];
     let n = active_blocks(m);
+    let words = (LINES_PER_BLOCK * (crate::hstx::HEADER_WORDS + m.width() / 2)) as u32;
     for k in 0..n {
-        let half = (k % 2) as u32 * LINES_PER_BLOCK as u32 * slot;
-        out[FIRST_ACTIVE + k] = [DATA, a.ring + half, fifo, LINES_PER_BLOCK as u32 * slot / 4];
+        out[FIRST_ACTIVE + k] = [DATA & !INCR_READ, rx, fifo, words];
     }
     out[FIRST_ACTIVE + n] = [WRAP_CTRL, a.wrap, a.ctrl_read_addr, 1];
 }
@@ -111,28 +110,33 @@ pub fn active_part(m: &Mode, b: usize) -> Option<usize> {
     (k < active_blocks(m)).then_some(k)
 }
 
-/// Byte offset in the ring of the slot for line `i` of active part `k`.
-#[inline(always)]
-pub fn slot_offset(m: &Mode, k: usize, i: usize) -> usize {
-    ((k % 2) * LINES_PER_BLOCK + i) * crate::area::slot_bytes(m.width())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::area;
     use crate::hstx::{self, CMD_NOP, CMD_RAW_REPEAT, CMD_TMDS};
     use crate::mode::MODES;
+    use core::cell::Cell;
     use std::vec;
     use std::vec::Vec;
 
-    /// A memory of words at fake addresses, for the simulated DMA.
+    const RX: u32 = 0x5020_0024;
+
+    /// A memory of words at fake addresses, for the simulated DMA; `RX`
+    /// reads the next word of `stream`, as the PIO's FIFO would.
     struct Mem {
         base: u32,
         words: Vec<u32>,
+        stream: Vec<u32>,
+        next: Cell<usize>,
     }
     impl Mem {
         fn rd(&self, a: u32) -> u32 {
+            if a == RX {
+                let i = self.next.get();
+                self.next.set(i + 1);
+                return self.stream[i % self.stream.len()];
+            }
             self.words[((a - self.base) / 4) as usize]
         }
     }
@@ -176,13 +180,13 @@ mod tests {
     }
 
     /// One frame's lines from the FIFO words: per line, whether VSYNC was
-    /// in its pulse and the ring slot its pixels came from (None: blank).
-    fn lines(m: &crate::mode::Mode, words: &[u32], ring: u32, slots: &[u32]) -> Vec<(bool, Option<usize>)> {
+    /// in its pulse and the active line it was (its pixels' tag; None: blank).
+    fn lines(m: &crate::mode::Mode, words: &[u32]) -> Vec<(bool, Option<u32>)> {
         let mut out = Vec::new();
         let mut i = 0;
         let mut px = 0;
         let mut vs = false;
-        let mut slot = None;
+        let mut tag = None;
         let pulse_v = |w: u32| ((w & 0x3ff) == 0x154 || (w & 0x3ff) == 0x2ab) == m.v.positive;
         while i < words.len() {
             let w = words[i];
@@ -195,19 +199,19 @@ mod tests {
                     i += 2;
                 }
                 CMD_TMDS => {
+                    // RGB565: two pixels a word, every word the line's tag
                     let n = (w & 0xfff) as usize;
-                    // the slot is told by its first pixel word, which holds its address
-                    let tag = words[i + 1];
-                    slot = slots.iter().position(|&s| s == tag);
-                    assert!(slot.is_some(), "pixels not from a slot: {tag:#x} (ring {ring:#x})");
+                    let t = words[i + 1];
+                    assert!(words[i + 1..i + 1 + n / 2].iter().all(|&p| p == t));
+                    tag = Some(t);
                     px += n as u32;
-                    i += 1 + n / 4;
+                    i += 1 + n / 2;
                 }
                 CMD_NOP => i += 1,
                 c => panic!("command {c:#x}"),
             }
             if px == m.h.total() {
-                out.push((vs, slot.take()));
+                out.push((vs, tag.take()));
                 px = 0;
             }
             assert!(px < m.h.total() || px == 0);
@@ -224,12 +228,18 @@ mod tests {
                 list: base + area::LIST as u32,
                 blank: base + area::BLANK as u32,
                 wrap: base + area::WRAP as u32,
-                ring: base + area::RING as u32,
                 hstx_fifo: 0x5060_0004,
                 ctrl_read_addr: 0x5000_0000,
             };
             let mut list = vec![[0u32; 4]; blocks(m)];
-            build(m, &a, &mut list);
+            build(m, &a, RX, &mut list);
+            // every block but the wrap raises the IRQ; the active ones read the FIFO
+            for (k, b) in list.iter().enumerate() {
+                assert_eq!(b[0] & IRQ_QUIET != 0, k == blocks(m) - 1, "{} block {k}", m.name);
+            }
+            for b in &list[FIRST_ACTIVE..FIRST_ACTIVE + active_blocks(m)] {
+                assert_eq!((b[1], b[2], b[0] & INCR_READ), (RX, a.hstx_fifo, 0));
+            }
             for (k, b) in list.iter().enumerate() {
                 for (j, &v) in b.iter().enumerate() {
                     words[area::LIST / 4 + 4 * k + j] = v;
@@ -242,35 +252,30 @@ mod tests {
             for l in 0..area::BLANK_ON_LINES {
                 words[area::BLANK / 4 + (area::BLANK_OFF_LINES + l) * 7..][..7].copy_from_slice(&hstx::blank_line(m, true));
             }
-            let mut slots = Vec::new();
-            for s in 0..2 * LINES_PER_BLOCK {
-                let off = area::RING + s * area::slot_bytes(m.width());
-                words[off / 4..][..7].copy_from_slice(&hstx::active_header(m));
-                // each slot's first pixel word: its own address
-                let tag = base + off as u32;
-                words[off / 4 + 7] = tag;
-                slots.push(tag);
+            // the PIO's lines: the header (TMDS width, as RGB565 has it), then pixel words tagged by line
+            let mut hdr = hstx::active_header(m);
+            hdr[hstx::HEADER_WORDS - 1] = CMD_TMDS | m.width() as u32;
+            let mut stream = Vec::new();
+            for l in 0..m.height() as u32 {
+                stream.extend_from_slice(&hdr);
+                stream.extend(core::iter::repeat_n(0xa000_0000 | l, m.width() / 2));
             }
-            let mem = Mem { base, words };
-            let per_frame: usize = (m.v.total() - u32::from(m.v.active)) as usize * 7
-                + m.height() * area::slot_bytes(m.width()) / 4;
+            let mem = Mem { base, words, stream, next: Cell::new(0) };
+            let per_frame: usize =
+                (m.v.total() - u32::from(m.v.active)) as usize * 7 + m.height() * (hstx::HEADER_WORDS + m.width() / 2);
             let (fifo, irqs) = run(&mem, &a, 2 * per_frame);
             assert_eq!(fifo.len(), 2 * per_frame, "{}", m.name);
-            let ls = lines(m, &fifo, a.ring, &slots);
+            let ls = lines(m, &fifo);
             assert_eq!(ls.len() as u32, 2 * m.v.total(), "{}", m.name);
             let (front, sync, back) = (usize::from(m.v.front), usize::from(m.v.sync), usize::from(m.v.back));
-            for (n, &(vs, slot)) in ls.iter().enumerate() {
+            for (n, &(vs, tag)) in ls.iter().enumerate() {
                 let y = n % m.v.total() as usize;
                 assert_eq!(vs, (front..front + sync).contains(&y), "{} line {}", m.name, y);
                 let blank = front + sync + back;
-                if y < blank {
-                    assert_eq!(slot, None, "{} line {}", m.name, y);
-                } else {
-                    let l = y - blank;
-                    assert_eq!(slot, Some(((l / LINES_PER_BLOCK) % 2) * LINES_PER_BLOCK + l % LINES_PER_BLOCK));
-                }
+                let want = (y >= blank).then(|| 0xa000_0000 | (y - blank) as u32);
+                assert_eq!(tag, want, "{} line {}", m.name, y);
             }
-            // the handler draws each active part once, while the other half shows
+            // the handler writes each active part's stream once, two blocks ahead
             let mut drawn = Vec::new();
             for &(done, ctrl_read) in &irqs[..irqs.len() / 2] {
                 let t = target(ctrl_read, a.list);

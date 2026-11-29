@@ -5,9 +5,18 @@
  *
  * The VT layer keeps each console's screen buffer in RAM; this driver
  * mirrors the console on view into the display area's grid, cell for
- * cell (a VT cell is already what core 1 draws: glyph, VGA colours,
- * blink), and loads the font into the area. Core 1 turns grid and font
- * into scanlines 60-odd times a second; nothing here waits for it.
+ * cell, and loads the font into the area. A grid cell is a glyph and one
+ * of 256 colour pairs; this driver makes pair a VGA attribute a's colours,
+ * so a VT cell goes in as it is. Core 1 turns grid and font into lines 60-
+ * odd times a second; nothing here waits for it.
+ *
+ * Graphics mode: while the console on view is in KD_GRAPHICS (KDSETMODE,
+ * as an X server sets it), this driver leaves the area alone, and the
+ * program that set it draws there instead, through /dev/glass (mmap: the
+ * area's shared part, rp2350-glass.h): any of the 65536 colours in the
+ * pairs, its own grid. Back in KD_TEXT the console takes the area back
+ * and redraws. glassterm (extras/glassterm) is such a program: a terminal
+ * with 256 colours.
  *
  * The font: one for all consoles, at most 16x32 and 256 glyphs, from the
  * kernel's compiled-in fonts (lib/fonts: VGA8x16 by default) by name, or
@@ -35,6 +44,9 @@
 #include <linux/font.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
+#include <linux/kd.h>
+#include <linux/miscdevice.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -48,6 +60,7 @@ static const struct consw glass_con;
 
 static struct glass {
 	void *base;		/* the shared part of the area (normal SRAM) */
+	phys_addr_t phys;
 	u16 *grid;
 	u16 *font;
 	unsigned int width, height;	/* the mode, pixels */
@@ -58,6 +71,7 @@ static struct glass {
 	unsigned int mode, boot_mode;	/* setup's numbers; 0 off */
 	unsigned int nmodes;
 	bool up;
+	struct miscdevice misc;
 } g;
 
 /*
@@ -100,13 +114,31 @@ static u32 glass_rd(unsigned int off)
 	return READ_ONCE(*(u32 *)(g.base + off));
 }
 
+/*
+ * RGB332 as RGB565, each channel's low bits zero: the HDMI lines then send
+ * what they did from RGB332, and radiate no more into the Wi-Fi band
+ * (boot/glass/src/pio.rs, rgb565_of_332).
+ */
+static u32 rgb565_of_332(u8 c)
+{
+	return (c >> 5) << 13 | (c >> 2 & 7) << 8 | (c & 3) << 3;
+}
+
+/* the pairs: pair a is attribute a's colours, foreground a & 15 on a >> 4 */
 static void glass_put_palette(void)
 {
-	int i;
+	int a;
 
-	for (i = 0; i < 4; i++)
-		glass_wr(RP_GLASS_PALETTE_OFF + 4 * i, g.palette[4 * i] | g.palette[4 * i + 1] << 8 |
-			 g.palette[4 * i + 2] << 16 | g.palette[4 * i + 3] << 24);
+	for (a = 0; a < RP_GLASS_NPAIRS; a++)
+		glass_wr(RP_GLASS_PAIRS + 4 * a,
+			 rgb565_of_332(g.palette[a & 15]) << 16 | rgb565_of_332(g.palette[a >> 4]));
+}
+
+/* The grid is the console's: on view, and not in graphics mode (a program
+ * draws in the area then, through /dev/glass). */
+static bool glass_draws(struct vc_data *vc)
+{
+	return con_is_visible(vc) && vc->vc_mode == KD_TEXT;
 }
 
 /* the grid for a cell of cw x ch: as many as fit, at most the area's */
@@ -125,8 +157,10 @@ static void glass_refit(void)
 	unsigned int i;
 
 	glass_fit(g.cw, g.ch, &g.cols, &g.rows);
-	for (i = 0; i < RP_GLASS_GRID_CELLS; i++)
-		WRITE_ONCE(g.grid[i], 0x0720);
+	/* a program in graphics mode redraws its grid itself (SIGWINCH) */
+	if (!g.fg || g.fg->vc_mode == KD_TEXT)
+		for (i = 0; i < RP_GLASS_GRID_CELLS; i++)
+			WRITE_ONCE(g.grid[i], 0x0720);
 	glass_wr(RP_GLASS_GRID_SIZE_OFF, g.cols | g.rows << 16);
 	glass_wr(RP_GLASS_CELL_OFF, g.cw | g.ch << 8);
 	glass_wr(RP_GLASS_OWNER_OFF, 1);
@@ -258,7 +292,7 @@ static void glass_clear(struct vc_data *vc, unsigned int y, unsigned int x, unsi
 	u16 *p = glass_cell(y, x);
 	u16 *end = g.grid + g.cols * g.rows;
 
-	if (!con_is_visible(vc) || !p)
+	if (!glass_draws(vc) || !p)
 		return;
 	while (count-- && p < end)
 		WRITE_ONCE(*p++, vc->vc_video_erase_char);
@@ -269,7 +303,7 @@ static void glass_putcs(struct vc_data *vc, const u16 *s, unsigned int count, un
 {
 	u16 *p = glass_cell(y, x);
 
-	if (!con_is_visible(vc) || !p)
+	if (!glass_draws(vc) || !p)
 		return;
 	if (count > g.cols - x)
 		count = g.cols - x;
@@ -286,7 +320,7 @@ static void glass_cursor(struct vc_data *vc, bool enable)
 {
 	unsigned int h = g.ch, first;
 
-	if (!con_is_visible(vc))
+	if (!glass_draws(vc))
 		return;
 	if (!enable || CUR_SIZE(vc->vc_cursor_type) == CUR_NONE) {
 		glass_wr(RP_GLASS_CURSOR_SHAPE_OFF, 0);
@@ -320,7 +354,7 @@ static bool glass_scroll(struct vc_data *vc, unsigned int t, unsigned int b, enu
 	unsigned int cols = g.cols, i;
 	u16 *clear;
 
-	if (!con_is_visible(vc) || b > g.rows || t >= b || !lines)
+	if (!glass_draws(vc) || b > g.rows || t >= b || !lines)
 		return false;
 	if (lines > b - t)
 		lines = b - t;
@@ -341,10 +375,25 @@ static bool glass_switch(struct vc_data *vc)
 	return true;	/* redraw it all */
 }
 
+/*
+ * Blanking, or (mode_switch) the console going into graphics mode (blank)
+ * or back out of it. Into it: the display on, the area the program's.
+ * Out: the console's grid, pairs and cursor back, and a redraw.
+ */
 static bool glass_blank(struct vc_data *vc, enum vesa_blank_mode blank, bool mode_switch)
 {
-	glass_wr(RP_GLASS_FLAGS_OFF, blank ? RP_GLASS_FLAG_BLANK : 0);
-	return false;
+	if (!mode_switch) {
+		glass_wr(RP_GLASS_FLAGS_OFF, blank ? RP_GLASS_FLAG_BLANK : 0);
+		return false;
+	}
+	glass_wr(RP_GLASS_FLAGS_OFF, 0);
+	if (blank)
+		return false;
+	glass_wr(RP_GLASS_GRID_SIZE_OFF, g.cols | g.rows << 16);
+	glass_wr(RP_GLASS_CELL_OFF, g.cw | g.ch << 8);
+	glass_wr(RP_GLASS_OWNER_OFF, 1);
+	glass_put_palette();
+	return true;
 }
 
 static int glass_font_set(struct vc_data *vc, const struct console_font *font, unsigned int vpitch,
@@ -412,7 +461,8 @@ static void glass_set_palette(struct vc_data *vc, const unsigned char *table)
 	for (i = 0; i < 16; i++)
 		g.palette[table[i] & 15] = RGB332(vc->vc_palette[3 * i], vc->vc_palette[3 * i + 1],
 						  vc->vc_palette[3 * i + 2]);
-	glass_put_palette();
+	if (vc->vc_mode == KD_TEXT)
+		glass_put_palette();	/* else when the console takes the area back */
 }
 
 static const struct consw glass_con = {
@@ -620,6 +670,44 @@ static const struct kernel_param_ops boot_mode_param_ops = {
 module_param_cb(boot_mode, &boot_mode_param_ops, NULL, 0444);
 MODULE_PARM_DESC(boot_mode, "the mode setup chose, which the display started in");
 
+/* ---- /dev/glass: the area for a program in graphics mode ------------------- */
+
+/*
+ * nommu: a mapping is direct, the area where it is (rp2350-pio.c does the
+ * same; rp2350-atrans-dev.c opens it in the MPU for ATRANS processes). The
+ * shared part, page-rounded: core 1's vector table and DMA list are in
+ * the rest of that page, so a program writes only below RP_GLASS_SHARED.
+ */
+static unsigned long glass_get_unmapped_area(struct file *f, unsigned long addr, unsigned long len,
+					     unsigned long pgoff, unsigned long flags)
+{
+	if (pgoff || len > PAGE_ALIGN(RP_GLASS_SHARED))
+		return -EINVAL;
+	return g.phys;
+}
+
+static int glass_mmap(struct file *f, struct vm_area_struct *vma)
+{
+	unsigned long size = vma->vm_end - vma->vm_start;
+
+	if (!(vma->vm_flags & VM_SHARED) || vma->vm_pgoff || size > PAGE_ALIGN(RP_GLASS_SHARED))
+		return -EINVAL;
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+	return remap_pfn_range(vma, vma->vm_start, g.phys >> PAGE_SHIFT, size, vma->vm_page_prot);
+}
+
+static unsigned int glass_mmap_capabilities(struct file *f)
+{
+	return NOMMU_MAP_DIRECT | NOMMU_MAP_READ | NOMMU_MAP_WRITE;
+}
+
+static const struct file_operations glass_fops = {
+	.owner = THIS_MODULE,
+	.mmap = glass_mmap,
+	.get_unmapped_area = glass_get_unmapped_area,
+	.mmap_capabilities = glass_mmap_capabilities,
+};
+
 /* ---- probe ----------------------------------------------------------------- */
 
 static int glass_probe(struct platform_device *pdev)
@@ -631,6 +719,7 @@ static int glass_probe(struct platform_device *pdev)
 
 	if (!res || resource_size(res) < RP_GLASS_SHARED)
 		return -EINVAL;
+	g.phys = res->start;
 	g.base = devm_memremap(&pdev->dev, res->start, resource_size(res), MEMREMAP_WB);
 	if (IS_ERR(g.base))
 		return PTR_ERR(g.base);
@@ -669,6 +758,14 @@ static int glass_probe(struct platform_device *pdev)
 	}
 	strscpy(font_name, f->name, sizeof(font_name));
 	g.up = true;
+	g.misc.minor = MISC_DYNAMIC_MINOR;
+	g.misc.name = "glass";
+	g.misc.fops = &glass_fops;
+	g.misc.mode = 0600;
+	g.misc.parent = &pdev->dev;
+	rc = misc_register(&g.misc);
+	if (rc)
+		dev_warn(&pdev->dev, "no /dev/glass: %d\n", rc);
 	dev_info(&pdev->dev, "%ux%u, %ux%u text in %s (mode %u)\n", g.width, g.height, g.cols, g.rows,
 		 font_name, glass_rd(RP_GLASS_MODE_OFF));
 	return 0;

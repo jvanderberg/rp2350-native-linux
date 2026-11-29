@@ -3,7 +3,9 @@
  * RP2350 HDMI glass terminal: the display area core 1 draws from
  * (boot/glass/src/area.rs: keep the two in step). 64 KiB of SRAM at
  * 0x20058000; Linux maps and writes the first RP_GLASS_SHARED bytes (the
- * device tree node's reg), the rest is core 1's.
+ * device tree node's reg), the rest is core 1's. "Linux" is the console
+ * driver, or a program that has the console in graphics mode (KDSETMODE
+ * KD_GRAPHICS) and the area mapped (/dev/glass).
  *
  * Little-endian u32 header fields; each side writes only its own:
  *   0x000 magic "GLAS" (core 1, once the display runs)
@@ -17,21 +19,22 @@
  *   0x030 cursor column | row << 16
  *   0x034 cursor first line | last line << 8 | shown << 16
  *   0x038 a mode change: its number (the last done + 1) << 16 | the mode
- *   0x040 palette: 16 RGB332 bytes, by VGA attribute colour (blue bit 0)
  *   0x050 how many modes there are (core 1), at most RP_GLASS_MODES_MAX
  *   0x054 each mode, 8 bytes: width | height << 16, refresh in mHz (core 1)
- *   0x100 the grid: 8192 u16 cells, row by row: a VT screen buffer's
- *         cells as they are (glyph 7:0, foreground 11:8, background 14:12,
- *         blink 15)
+ *   0x100 the grid: 8192 u16 cells, row by row: the glyph in 7:0, its
+ *         colour pair in 15:8
  *   0x4100 the font: 256 glyphs of 32 u16 rows, the leftmost pixel in
  *         bit 15
+ *   0x8100 the colour pairs: 256 u32s, foreground << 16 | background,
+ *         RGB565. The console's are VGA's attributes (pair a: colour a & 15
+ *         on colour a >> 4), so a VT screen buffer's cells go in as they are.
  */
 #ifndef RP2350_GLASS_H
 #define RP2350_GLASS_H
 
 #define RP_GLASS_MAGIC		0x53414c47	/* "GLAS" */
-#define RP_GLASS_VERSION	2
-#define RP_GLASS_SHARED		0x8100
+#define RP_GLASS_VERSION	3
+#define RP_GLASS_SHARED		0x8500
 
 #define RP_GLASS_MAGIC_OFF	0x000
 #define RP_GLASS_VERSION_OFF	0x004
@@ -51,7 +54,6 @@
 #define RP_GLASS_CURSOR_SHAPE_OFF 0x034
 #define  RP_GLASS_CURSOR_SHOWN	BIT(16)
 #define RP_GLASS_REQUEST_OFF	0x038
-#define RP_GLASS_PALETTE_OFF	0x040
 #define RP_GLASS_MODES_OFF	0x050
 #define RP_GLASS_MODES_MAX	8
 
@@ -62,5 +64,7 @@
 #define RP_GLASS_FONT_ROWS	32
 #define RP_GLASS_CELL_W_MAX	16
 #define RP_GLASS_CELL_H_MAX	32
+#define RP_GLASS_PAIRS		0x8100
+#define RP_GLASS_NPAIRS		256
 
 #endif

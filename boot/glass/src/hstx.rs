@@ -1,13 +1,12 @@
 //! What the HSTX is told: its register values and the command lists of a
-//! line (RP2350 datasheet, 12.11, "HSTX"; the TMDS words and the RGB332
-//! encoder settings are those of the Pico SDK's dvi_out_hstx_encoder
-//! example).
+//! line (RP2350 datasheet, 12.11, "HSTX"; the TMDS words are those of the
+//! Pico SDK's dvi_out_hstx_encoder example).
 //!
 //! The command expander reads 32-bit words: a command (bits 15:12) with a
 //! count (11:0), then its data. `RAW_REPEAT n, w` sends the raw 30-bit
 //! word w (three 10-bit TMDS control symbols) for n pixels; `TMDS n`
-//! encodes the next n pixels from the words that follow, four RGB332
-//! bytes to a word, the leftmost pixel in the low byte.
+//! encodes the next n pixels from the words that follow, two RGB565
+//! pixels to a word, the leftmost in the low half.
 //!
 //! A line starts with its front porch: front porch, sync, back porch, then
 //! the active pixels (or more blanking).
@@ -72,13 +71,12 @@ pub const fn active_header(m: &Mode) -> [u32; HEADER_WORDS] {
 /// CSR: the command expander on, 2 bits out per clk_hstx (DDR), 5 shifts
 /// of 2 per 10-bit symbol, and the clock pair at one period per pixel.
 pub const CSR: u32 = 1 << 0 | 1 << 1 | 2 << 8 | 5 << 16 | 5 << 28;
-/// EXPAND_SHIFT: TMDS data four pixels to a word, 8 bits apart; raw data
-/// one word at a time.
-pub const EXPAND_SHIFT: u32 = 4 << 24 | 8 << 16 | 1 << 8;
-/// EXPAND_TMDS: RGB332. Lane 2 (red) bits 7:5, lane 1 (green) bits 4:2
-/// (rotated right by 29), lane 0 (blue) bits 1:0 (rotated right by 26).
-#[allow(clippy::identity_op)] // lane 2 rotated by 0, spelled out
-pub const EXPAND_TMDS: u32 = 2 << 21 | 0 << 16 | 2 << 13 | 29 << 8 | 1 << 5 | 26;
+/// EXPAND_SHIFT for RGB565: two pixels to a word, 16 bits apart, the
+/// first in the low half; raw data one word at a time.
+pub const EXPAND_SHIFT: u32 = 2 << 24 | 16 << 16 | 1 << 8;
+/// EXPAND_TMDS for RGB565: lane 2 (red) bits 15:11 (rotated right by 8),
+/// lane 1 (green) 10:5 (by 3), lane 0 (blue) 4:0 (by 29, left by 3).
+pub const EXPAND_TMDS: u32 = 4 << 21 | 8 << 16 | 5 << 13 | 3 << 8 | 4 << 5 | 29;
 
 /// BITn: SEL_P (4:0), SEL_N (12:8), INV (16), CLK (17).
 const BIT_INV: u32 = 1 << 16;
@@ -203,9 +201,23 @@ mod tests {
 
     #[test]
     fn registers_match_the_sdk_example() {
-        // dvi_out_hstx_encoder.c, RGB332
-        assert_eq!(EXPAND_TMDS, 0x0040_5d3a);
-        assert_eq!(EXPAND_SHIFT, 0x0408_0100);
+        // dvi_out_hstx_encoder.c
         assert_eq!(CSR, 0x5005_0203);
+    }
+
+    /// Each lane's TMDS encoder takes the top NBITS of its 8 bits, after
+    /// the pixel word is rotated right by ROT: red, green and blue of an
+    /// RGB565 pixel there.
+    #[test]
+    fn rgb565_lanes() {
+        let lane = |l: u32, px: u32| {
+            let f = EXPAND_TMDS >> (8 * l);
+            let (rot, nbits) = (f & 31, (f >> 5 & 7) + 1);
+            (px.rotate_right(rot) & 0xff) >> (8 - nbits)
+        };
+        let px = 0b10101_110011_01101;
+        assert_eq!((lane(2, px), lane(1, px), lane(0, px)), (0b10101, 0b110011, 0b01101));
+        // two pixels a word, the first in the low half
+        assert_eq!((EXPAND_SHIFT >> 24 & 31, EXPAND_SHIFT >> 16 & 31), (2, 16));
     }
 }

@@ -142,7 +142,7 @@
 		 */
 		display@20058000 {
 			compatible = "raspberrypi,rp2350-glass";
-			reg = <0x20058000 0x8100>;
+			reg = <0x20058000 0x8500>;
 			status = "disabled";
 		};
 
