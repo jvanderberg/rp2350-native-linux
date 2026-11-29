@@ -1858,6 +1858,11 @@ impl<'a> Ck<'a> {
         let mc = self.ast[mc];
         let args: Vec<ExprId> = self.ast.list(mc.args).to_vec();
         let rt = self.expr(mc.recv, None);
+        // a receiver still inferred (`Deref::deref(x).m()`: `&?Target`):
+        // the pending obligations first (a projection fixes it)
+        if self.inf.has_vars(&self.s.tcx, rt) && !self.obligs.is_empty() {
+            self.select_pending();
+        }
         let steps = self.autoderef(rt);
         let p = self.s.p;
         for (i, &st) in steps.iter().enumerate() {
