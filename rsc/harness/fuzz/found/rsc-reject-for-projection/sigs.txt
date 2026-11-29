@@ -1,0 +1,15 @@
+rsc-reject|error[EN]: `Cloned<_>` is not an iterator
+rsc-reject|error[EN]: `Copied<_>` is not an iterator
+rsc-reject|error[EN]: `Enumerate<_>` is not an iterator
+rsc-reject|error[EN]: `Filter<_, _>` is not an iterator
+rsc-reject|error[EN]: `FilterMap<_, _>` is not an iterator
+rsc-reject|error[EN]: `FlatMap<_, _, _>` is not an iterator
+rsc-reject|error[EN]: `Map<_, _>` is not an iterator
+rsc-reject|error[EN]: `Rev<_>` is not an iterator
+rsc-reject|error[EN]: `Skip<_>` is not an iterator
+rsc-reject|error[EN]: `SkipWhile<_, _>` is not an iterator
+rsc-reject|error[EN]: `StepBy<_>` is not an iterator
+rsc-reject|error[EN]: `Take<_>` is not an iterator
+rsc-reject|error[EN]: `TakeWhile<_, _>` is not an iterator
+rsc-reject|error[EN]: the trait bound `Peekable<Map<Range<T>, {closure}>, T>: IntoIterator<T, Peekable<Map<Range<T>, {closure}>, T>
+rsc-reject|error[EN]: type `_` cannot be dereferenced

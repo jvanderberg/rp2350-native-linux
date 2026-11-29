@@ -21,7 +21,8 @@ operations; default: chosen per seed from 0 to 0.08), `--max-reduce N`
 `--known-triggers` (also generate what triggers them),
 `--rsc-flags "-Z regalloc=off"` (or `RSC_FLAGS`), `--drop 0|1` (non-Copy
 types, moves and Drop in no or every program; default half), `--m5`
-(generics and traits), `--m6` (closures). `FUZZ_TIMEOUT` is
+(generics and traits), `--m6` (closures), `--m7` (iterators, sorts and
+HashMap; implies `--m6`). `FUZZ_TIMEOUT` is
 qemu's timeout per program (default 10 s); `RSC_HOST` is the rsc-host to
 test (default `rsc/target/release/rsc-host`), to check a finding against
 another branch's build.
@@ -36,7 +37,13 @@ type that reaches a hand PartialEq with its own `ne` through a tuple
 (`ne_split`). From M6 (`--m6`), with their found/ entries: a generic call's result called
 in place (`keep(|x: i64| x)(1)`: `keep-call`; not generated), and `R` of
 `F: Fn(A) -> R` when F isn't a closure literal (`h.run(x) as u64`:
-`bound-output`; gen.py binds the result to a typed local). Not yet in rsc's std,
+`bound-output`; gen.py binds the result to a typed local). From M7 (`--m7`): the item
+of an adapter left `_` in a for loop or `it.next()` (`for x in w.iter().take(2)`:
+`for-projection`, the plan's G26; gen.py runs a `while let` over `next()` with a typed
+`let` of the item), a closure parameter after an adapter (`.take(2).map(|x| x as u8)`:
+`adapter-item`; gen.py annotates it), anything but a consumer after `copied()`/`cloned()`
+(`copied-adapter`; gen.py writes `.map(|y: &E| *y)`), and a map, filter_map or flat_map
+after a filter_map (`filtermap-map`; not generated). Not yet in rsc's std,
 so made only with `--known-triggers`: `f32::max`/`min`.
 
 ## How a batch runs
@@ -206,7 +213,38 @@ bodies see only their parameters (no captures). Nothing in a closure
 body moves, so every closure is Fn unless it assigns. Not generated:
 return-position `impl Fn` and capture-free closures coerced to `fn`
 pointers (out of scope for M6: docs/rsc-m6-closures-borrowck.md
-section 7), and iterators (they come with std's `iter.rs`).
+section 7), and iterators (`--m7`).
+
+`--m7`: iterators over std-lite's `iter.rs`, each statement in a block
+of its own. Sources: ranges, `.iter()` of a slice, array or Vec local,
+`.into_iter()` of a Vec, `.iter_mut()` (then a map that assigns
+through it), `.iter().copied()`/`.cloned()`. Adapters, up to four:
+map (changing the item type or not), a printing map (laziness and order
+against rustc's under rev, take, ..), filter, filter_map, enumerate and
+zip (each with a map over the tuple), rev (only when the chain is
+double-ended as std-lite has it), take, skip, step_by, chain, take_while,
+skip_while, flat_map (a closure returning `0u32..n`), peekable.
+Consumers: count, last, nth, min, max, min_by_key, max_by_key,
+position, find, any, all, fold, sum and product (bounded by masks:
+std-lite's overflow panic has its own location), collect into a Vec,
+a String or a HashMap/HashSet (printed sorted), for_each, by_ref then
+the rest, peek/next/count on a peekable. `for` over a chain, `&v`,
+`&mut v` (assigning) and `v`, with ordinary statements in the body,
+labels, break and continue. Vec sort, sort_unstable, sort_by (with a
+comparison counter up to 20 elements, as std/README.md promises
+rustc's order), sort_by_key, retain, dedup, reverse. HashMap insert,
+entry().or_insert, or_insert_with, and_modify, remove, get,
+contains_key, iteration: only sorted output or order-free sums (the
+order differs from rustc's on purpose). Drop tracking: `Tk` values in a
+Vec consumed partway (next then drop, filter().count(), find, nth,
+skip/take, rev().take().for_each, retain, sort_by_key, zip, chain,
+peekable then drop, a for with break, last, max_by_key, map, filter_map
+collect, by_ref().take()) and a `Tw` partial move (`map(|w| w.a)`).
+Not generated: `inspect` (not in std-lite), `wrapping_add`/`wrapping_mul`
+(not in rsc's std; masks instead), `RangeInclusive` as an iterator and
+arrays by value (`IntoIterator` for `[T; N]` needs const generics, G3),
+and rev after copied/cloned or filter_map (no DoubleEndedIterator in
+std-lite, G10, G19).
 
 Range-fact hazards (with the hazard rate): raw checks at their edge,
 where a bounds or overflow check rsc may drop must stay: `for i in
