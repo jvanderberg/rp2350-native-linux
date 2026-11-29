@@ -33,7 +33,12 @@ when the fix is merged. Now: tuple `!=` (rustc 1.97 calls each element's
 `ne`, rsc `eq`, on purpose: bug 18's fix, b6a8548, covers arrays, slices
 and Vecs): no `==`/`!=` (or `same`/`differ`, `PartialEq::eq`/`ne`) on a
 type that reaches a hand PartialEq with its own `ne` through a tuple
-(`ne_split`). Not yet in rsc's std,
+(`ne_split`). From M6 (`--m6`), with their found/ entries: an unannotated
+closure parameter fixed by a later argument (`call1(|c| c.f1, s)`:
+`closure-arg-order`; gen.py annotates it), a generic call's result called
+in place (`keep(|x: i64| x)(1)`: `keep-call`; not generated), and `R` of
+`F: Fn(A) -> R` when F isn't a closure literal (`h.run(x) as u64`:
+`bound-output`; gen.py binds the result to a typed local). Not yet in rsc's std,
 so made only with `--known-triggers`: `f32::max`/`min`.
 
 ## How a batch runs

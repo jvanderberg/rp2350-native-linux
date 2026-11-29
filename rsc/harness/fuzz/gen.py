@@ -1557,9 +1557,18 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             return None
         ctx.no_move += 1
         try:
-            return self._m6_expr(t, env, ctx, d)
+            r = self._m6_expr(t, env, ctx, d)
         finally:
             ctx.no_move -= 1
+        if r and r[0].startswith(self.M6_OUTPUT) and not self.known_triggers:
+            # R of `F: Fn(A) -> R` with F from an argument or self, not a closure literal: rsc
+            # leaves it open (known bug bound-output), and `as` or {:x} then fix it wrongly
+            v = ctx.fresh("r")
+            return "{ let %s: %s = %s; %s }" % (v, self.p.rs(t), r[0], v), r[1]
+        return r
+
+    M6_OUTPUT = ("(Holder", "call1(f", "call2(f", "once1(f", "call1((", "call2((", "once1((", "call1(S", "call2(S",
+                 "once1(S", "by_ref(")
 
     def _m6_expr(self, t, env, ctx, d):
         ts = self.p.rs(t)
@@ -1929,7 +1938,13 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         out = ["%slet %s = Holder { f: %s|%s: %s| %s, n: %du32 };" % (pad, h, "move " if mv else "", p, self.p.rs(a), body,
                                                                      self.r.randint(0, 99))]
         x, y = self.expr(a, env, ctx, 2, True)[0], self.expr(a, env, ctx, 2, True)[0]
-        out.append('%sprintln!("%s holder {:?} {:?} {}", %s.run(%s), (%s.f)(%s), %s.n);' % (pad, fname, h, x, h, y, h))
+        run = "%s.run(%s)" % (h, x)
+        if not self.known_triggers:
+            # (known bug bound-output)
+            v = ctx.fresh("r")
+            out.append("%slet %s: %s = %s;" % (pad, v, self.p.rs(t), run))
+            run = v
+        out.append('%sprintln!("%s holder {:?} {:?} {}", %s, (%s.f)(%s), %s.n);' % (pad, fname, run, h, y, h))
         return out
 
     def m6_copy(self, env, ctx, pad):

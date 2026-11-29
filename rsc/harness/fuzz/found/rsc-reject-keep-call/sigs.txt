@@ -1,0 +1,62 @@
+rsc-reject|error[EN]: binary operation `!=` cannot be applied to type `U`
+rsc-reject|error[EN]: binary operation `<=` cannot be applied to type `U`
+rsc-reject|error[EN]: binary operation `<` cannot be applied to type `U`
+rsc-reject|error[EN]: binary operation `==` cannot be applied to type `U`
+rsc-reject|error[EN]: binary operation `>=` cannot be applied to type `U`
+rsc-reject|error[EN]: binary operation `>` cannot be applied to type `U`
+rsc-reject|error[EN]: cannot add `T` and `U`
+rsc-reject|error[EN]: cannot add `U` and `{float}`
+rsc-reject|error[EN]: cannot apply a bitwise operator to `T` and `U`
+rsc-reject|error[EN]: cannot apply a bitwise operator to `U` and `T`
+rsc-reject|error[EN]: cannot apply a bitwise operator to `U` and `{integer}`
+rsc-reject|error[EN]: cannot calculate the remainder of `T` and `U`
+rsc-reject|error[EN]: cannot calculate the remainder of `U` and `T`
+rsc-reject|error[EN]: cannot calculate the remainder of `U` and `{integer}`
+rsc-reject|error[EN]: cannot divide `U` and `T`
+rsc-reject|error[EN]: cannot divide `U` and `{float}`
+rsc-reject|error[EN]: cannot multiply `T` and `U`
+rsc-reject|error[EN]: cannot multiply `U` and `T`
+rsc-reject|error[EN]: cannot shift `U` and `T`
+rsc-reject|error[EN]: cannot subtract `T` and `U`
+rsc-reject|error[EN]: cannot subtract `U` and `T`
+rsc-reject|error[EN]: mismatched types: expected `&str`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `(Option<T>, T, T)`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `(Option<T>,)`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `(T, (T,))`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `(T, S, Pair<_>)`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `(T, T)`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `(T, T, T)`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `(T,)`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `([T; N],)`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `E`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `K`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `Option<E>`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `Option<Result<T, T>>`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `Option<S>`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `Option<T>`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `Pair<&str>`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `Pair<(T, T)>`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `Pair<K>`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `Pair<Pair<T>>`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `Pair<S>`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `Pair<T>`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `Pair<[T; N]>`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `Pair<_>`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `Result<(T, T), T>`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `Result<Result<T, K>, T>`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `Result<T, E>`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `Result<T, T>`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `S`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `T`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `U`, found `&str`
+rsc-reject|error[EN]: mismatched types: expected `U`, found `(T, T)`
+rsc-reject|error[EN]: mismatched types: expected `U`, found `E`
+rsc-reject|error[EN]: mismatched types: expected `U`, found `Option<_>`
+rsc-reject|error[EN]: mismatched types: expected `U`, found `Pair<_>`
+rsc-reject|error[EN]: mismatched types: expected `U`, found `Result<_, _>`
+rsc-reject|error[EN]: mismatched types: expected `U`, found `S`
+rsc-reject|error[EN]: mismatched types: expected `U`, found `T`
+rsc-reject|error[EN]: mismatched types: expected `U`, found `[_; N]`
+rsc-reject|error[EN]: mismatched types: expected `[T; N]`, found `U`
+rsc-reject|error[EN]: mismatched types: expected `[_; N]`, found `U`
+rsc-reject|error[EN]: non-primitive cast: `U` as `T`

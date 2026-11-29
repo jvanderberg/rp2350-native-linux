@@ -1,0 +1,8 @@
+class: rsc-reject
+signature: error: lifetime may not live long enough
+seed: 6110809 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv --m6 (gen.py of 9bab367)
+detail: repro.rs:31:182: error: lifetime may not live long enough (rustc accepts)
+Hand-reduced (repro.rs) from seed 6110809: a closure returning a captured
+Result<i32, &'static str> by copy, inside a match guard, inside the closure
+passed to compose. Reduction is fragile (see the comment in repro.rs), which
+suggests region bookkeeping rather than a real constraint.

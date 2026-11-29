@@ -516,6 +516,14 @@ def eval_str(r):
 # reported, unfixed bugs that would hide others (gen.py also stops making their
 # triggers unless --known-triggers): name -> (class, signature regex); --no-known keeps them
 KNOWN = {
+    # (M6, found/rsc-reject-closure-arg-order) an unannotated closure parameter fixed by a later
+    # argument is `_` in the body; gen.py writes the type unless --known-triggers
+    "closure-arg-order": ("rsc-reject", r"(on|of) type `_`|found for `_`|type annotations needed"),
+    # (M6, found/rsc-reject-keep-call) keep(|x: T| ..)(y): only with --known-triggers
+    "keep-call": ("rsc-reject", r"`U`"),
+    # (M6, found/rsc-reject-bound-output) R of `F: Fn(A) -> R` with F not a closure literal;
+    # gen.py binds those results to a typed local unless --known-triggers
+    "bound-output": ("rsc-reject", r"trait bound `(\{closure\}|fn item \{[^}]*\}): Fn<|trait bound `_: fmt::"),
 }
 SKIP_KNOWN = True
 # rsc's documented limits, not bugs: counted, never reported
