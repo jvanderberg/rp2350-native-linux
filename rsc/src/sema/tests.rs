@@ -810,9 +810,10 @@ fn main() { let mut v = Vec::new(); v.push(N(1)); v.insert(0, N(2)); }");
 
 #[test]
 fn std_refs_have_bodies() {
-    // Over the std_* corpus: every fn a body calls or takes the address
-    // of (not extern) has a body, so codegen's "no body" never fires; and
-    // no intrinsic is ever referenced (the builder lowers them in place)
+    // Over the std_* corpus: a concrete body makes no generic call, every
+    // fn it calls or takes the address of (not extern) has a body, so
+    // codegen's "no body" never fires; and no intrinsic is ever referenced
+    // (the builder lowers them in place)
     use crate::ir::{Callee, ConstKind, Operand, Rvalue, StmtKind, TermKind};
     let progs: Vec<_> = corpus(&["M5"]).into_iter().filter(|(n, _)| n.starts_with("std_")).collect();
     assert!(progs.len() >= 20, "the std_* corpus has {} programs", progs.len());
@@ -841,7 +842,9 @@ fn std_refs_have_bodies() {
                     }
                 }
                 if let TermKind::Call { func, args, .. } = &bl.term.kind {
-                    if let Callee::Fn(f) | Callee::Generic(f, _) = func {
+                    // (codegen's "a generic call reached codegen")
+                    assert!(!matches!(func, Callee::Generic(..) | Callee::Trait(..)), "{name}: a generic call in {}", c.tcx.func(b.func).symbol);
+                    if let Callee::Fn(f) = func {
                         refs.push(*f);
                     }
                     args.iter().for_each(|o| op(o, &mut refs));

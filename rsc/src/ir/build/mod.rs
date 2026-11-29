@@ -928,7 +928,17 @@ impl<'a> B<'a> {
                 let iop = self.operand(idx);
                 let usz = self.s.p.usize_;
                 let il = self.to_temp(iop, usz, self.sp(idx));
-                self.bounds_check(&bp, il, span);
+                // a Vec's index is rustc's `Index::index` call, located at
+                // its `[` (an array's or slice's, at the expression)
+                let mut bt = self.ety(base);
+                while let TyKind::Ref(_, i) = *self.s.tcx.kind(bt) {
+                    bt = i;
+                }
+                let at = match *self.s.tcx.kind(bt) {
+                    TyKind::Adt(a, _) if Some(a) == self.s.lang_vec => Sp { lo: self.sp(base).hi, hi: span.hi },
+                    _ => span,
+                };
+                self.bounds_check(&bp, il, at);
                 proj(&bp, Proj::Index(il))
             }
             ExprKind::Unary(AU::Deref, x) => {
