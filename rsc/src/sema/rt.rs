@@ -50,6 +50,7 @@ pub enum RtFn {
     Dealloc,
     MainErr,
     Exit,
+    StringSinkInit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +123,7 @@ impl Sema {
             RtFn::Dealloc => ("rs_dealloc", alloc::vec![m, usz, usz], p.unit),
             RtFn::MainErr => ("rs_main_err", alloc::vec![c, ff], p.never),
             RtFn::Exit => ("rs_exit", alloc::vec![p.i32_], p.never),
+            RtFn::StringSinkInit => ("rs_string_sink_init", alloc::vec![m, m], p.unit),
         };
         // std's own (imported from std.rmeta), under the same symbol
         if let Some(i) = self.std_lib.as_ref().and_then(|_| self.tcx.fns.iter().position(|g| g.kind == FnKind::Extern && g.symbol == name)) {

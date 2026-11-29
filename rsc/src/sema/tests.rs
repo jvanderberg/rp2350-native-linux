@@ -919,6 +919,21 @@ fn std_refs_have_bodies() {
     }
 }
 
+/// `format!`: a String, built by std's String::new and written through an
+/// `rs_string_sink` (rs_string_sink_init, then the pieces on the sink, one
+/// pointer for all), then moved out; no format string is an error.
+#[test]
+fn format_macro() {
+    let t = ir("fn main() { let n = 1; let s = format!(\"a{}b{:x}\", n, 255); let _ = s; }");
+    let at = t.find("fn rs.main(").unwrap();
+    let m = &t[at..at + t[at..].find("\n}\n").unwrap()];
+    for x in ["= rs.std.string.String.new()", "rs_string_sink_init(move _", "rs_fmt_i32(copy _", "rs_write(copy _"] {
+        assert!(m.contains(x), "{x}:\n{m}");
+    }
+    assert_eq!(codes("fn main() { let _ = format!(); }"), ["-"]);
+    assert_eq!(codes("fn main() { let _: i32 = format!(\"x\"); }"), ["E0308"]);
+}
+
 /// Operator overloading: `a + b`, `-a` on an ADT are its std::ops impl's
 /// calls by value, `a += b` the `*Assign` one on a two-phase `&mut a`; in a
 /// generic body the trait's method (resolved per instance); a scalar's

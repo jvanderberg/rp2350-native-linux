@@ -765,6 +765,30 @@ impl<'a> B<'a> {
                 let rv = self.fmt_ok();
                 self.assign(dest, rv, span);
             }
+            b"format" => {
+                // `format!(..)` (docs/rsc-m5-format.md 2): `String::new()`,
+                // an `rs_string_sink` (`[usize; 2]`) over it, the pieces
+                // written to the sink, then the String moved out
+                let st = self.ety(e);
+                let Some(new) = self.s.methods.iter().find(|x| Some(x.adt) == self.s.lang_string && self.s.sy.get(x.name) == b"new").and_then(|x| match x.def {
+                    crate::sema::Def::Fn(f) => Some(f),
+                    _ => None,
+                }) else {
+                    return;
+                };
+                let s = self.temp(st, span);
+                let c = self.s.callee(new, Vec::new());
+                self.call_into(c, Vec::new(), Place::local(s), false, span);
+                let kt = self.ty(TyKind::Array(p.usize_, 2));
+                let k = self.temp(kt, span);
+                let kp = self.ptr_of(Place::local(k), kt, Mutbl::Mut, span);
+                let sp = self.ptr_of(Place::local(s), st, Mutbl::Mut, span);
+                self.rt(RtFn::StringSinkInit, alloc::vec![kp, sp], span);
+                // (one pointer for every piece: write_fmt reuses it)
+                let Operand::Move(kp) = self.ptr_of(Place::local(k), kt, Mutbl::Mut, span) else { return };
+                self.write_fmt(Operand::Copy(kp), &plan.unwrap_or_default(), false, span);
+                self.assign(dest, Rvalue::Use(Operand::Move(Place::local(s))), span);
+            }
             b"panic" | b"unreachable" | b"todo" | b"unimplemented" => {
                 let (base, sep): (&[u8], &[u8]) = match &name[..] {
                     b"panic" => (b"explicit panic", b""),

@@ -2944,6 +2944,16 @@ impl<'a> Ck<'a> {
                 }
                 p.never
             }
+            b"format" => {
+                match fmt {
+                    Some(f) => self.fmt_plan(m, f, args),
+                    None => self.err(sp, "", String::from("requires at least a format string argument")),
+                }
+                match self.s.lang_string {
+                    Some(a) => self.mk(TyKind::Adt(a, Vec::new())),
+                    None => self.err_ty(),
+                }
+            }
             b"write" | b"writeln" => {
                 // `write!(f, ...)` on a `&mut fmt::Formatter` (a String or an
                 // io::Write is M5)
