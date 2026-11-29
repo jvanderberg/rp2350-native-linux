@@ -184,6 +184,22 @@ fn errors_have_codes() {
     assert_eq!(codes("fn main() { let x = 300u8; }"), ["-"]);
 }
 
+/// An `as` operand's expected type is only a hint (rustc's
+/// ExpectCastableToType): a labeled block's or a `loop`'s `break` values and
+/// tail have their own type, and a mismatch among them is still an error.
+#[test]
+fn labeled_block_under_cast() {
+    let none = Vec::<String>::new();
+    assert_eq!(codes("fn f(c: bool) -> u32 { ('b: { if c { break 'b 'x'; } 'y' }) as u32 } fn main() {}"), none);
+    assert_eq!(codes("fn f(c: bool) -> u32 { -('b: { if c { break 'b 5i8; } 6i8 }) as u32 } fn main() {}"), none);
+    assert_eq!(codes("fn f(c: bool) -> u32 { (loop { if c { break 1u8; } }) as u32 } fn main() {}"), none);
+    assert_eq!(codes("fn f(c: bool) -> u32 { ('b: { if c { break 'b 'x'; } 5u8 }) as u32 } fn main() {}"), ["E0308"]);
+    assert_eq!(codes("fn f(c: bool) -> u32 { ('b: { if c { break 'b 1u8; } }) as u32 } fn main() {}"), ["E0308"]);
+    assert_eq!(codes("fn f() -> u32 { (loop { break; }) as u32 } fn main() {}"), ["E0605"]);
+    // a required type still coerces each break value and the tail
+    assert_eq!(codes("fn f(c: bool) -> usize { let s: &[i32] = 'b: { if c { break 'b &[1, 2]; } &[3] }; s.len() } fn main() {}"), none);
+}
+
 /// An error in one body doesn't stop the checking of the next.
 #[test]
 fn errors_in_every_body() {

@@ -17,11 +17,19 @@ Options: `--batch B` (programs per container run, default 48), `--jobs J`
 (parallel compiles), `--size X` (scales functions, statements and the
 run-time budget), `--hazard P` (the rate of raw, possibly panicking
 operations; default: chosen per seed from 0 to 0.08), `--max-reduce N`
-(reductions per session), `--no-known` (don't filter known bugs),
+(reductions per session), `--no-known` (report the known bugs too),
+`--known-triggers` (also generate what triggers them),
 `--rsc-flags "-Z regalloc=off"` (or `RSC_FLAGS`), `--drop 0|1` (non-Copy
 types, moves and Drop in no or every program; default half), `--m5`
 (generics and traits). `FUZZ_TIMEOUT` is
-qemu's timeout per program (default 10 s).
+qemu's timeout per program (default 10 s); `RSC_HOST` is the rsc-host to
+test (default `rsc/target/release/rsc-host`), to check a finding against
+another branch's build.
+
+Known bugs: `KNOWN` in fuzz.py lists reported, unfixed bugs common
+enough to hide others (name, class, signature regex), and gen.py stops
+generating their triggers unless `--known-triggers`. Both are retired
+when the fix is merged.
 
 ## How a batch runs
 
@@ -29,9 +37,10 @@ qemu's timeout per program (default 10 s).
 2. On the host, in parallel: `rustc +1.97.1 --target
    armv7-unknown-linux-musleabi -C overflow-checks=on` (static, rust-lld:
    the run.sh oracle flags) and `rsc-host --emit=obj`.
-3. One `docker exec` into a container (`rp2350-native-tcc`, started once
-   for the session and removed at exit) runs `harness/in-container.sh`
-   on the batch: the oracle under qemu-arm, each candidate linked by the
+3. One `docker exec` into a container (`rp2350-native-tcc`, started with
+   `--rm`, replaced every 25 batches and removed at exit) runs
+   `harness/in-container.sh` on the batch, in its own `/work/rsc-fuzz-…`
+   directory that is removed afterwards: the oracle under qemu-arm, each candidate linked by the
    board's cross tcc with `librsrt.a` and run under qemu-arm.
 4. `compare.py`'s rules: stdout (floats as values), the status class
    (0, 101, other), a panic's `LINE:COL`.
@@ -39,7 +48,11 @@ qemu's timeout per program (default 10 s).
 The oracle is built with `-C panic=abort` (otherwise run.sh's flags):
 rsc doesn't unwind, so a panic runs no destructors, and under unwind
 rustc would print the drops of everything live at the panic. Its SIGABRT
-after a panic message counts as class 101.
+after a panic message counts as class 101. Core dumps are off
+(`--ulimit core=0` and `ulimit -c 0`): qemu-arm as root wrote a 155 MB
+core and an 8 MB guest core for every aborting oracle, into the
+container's writable layer. The layer stays at a few kB. At start the
+fuzzer removes containers and batch directories whose fuzzer is gone.
 
 A failure of the environment (a full volume, `/work` not writable, under
 2 GiB free on the host) retries the batch a minute later, three times,
@@ -78,7 +91,9 @@ panic location (crashes), the status classes (outcomes) or the shape of
 the first differing stdout line (output): a seed whose signature has a
 reduced reproducer is only appended to `seeds.txt`. An unreduced
 finding keeps its `orig.rs`. A directory may be renamed by hand; its
-`sigs.txt` keeps the dedupe working.
+`sigs.txt` keeps the dedupe working. `seeds.txt` keeps the first 20.
+When a fix is merged and the reproducers agree, the directory is removed
+(git history keeps it), so `found/` holds the open findings.
 
 ## The reducer (reduce.py)
 

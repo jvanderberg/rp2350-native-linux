@@ -207,9 +207,10 @@ class Ctx:
 
 
 class Gen:
-    def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False):
+    def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False, known_triggers=False):
         self.r = random.Random(seed)
         self.qpath = qpath  # <T as Trait>::f (rsc: "a qualified path is not supported")
+        self.known_triggers = known_triggers  # generate what triggers the reported, unfixed bugs
         self.drop = random.Random(seed ^ 0x5eed).random() < 0.5 if drop is None else drop
         # nesting: expression depth, loop nesting (a separate stream keeps the other choices per seed)
         dr = random.Random(seed ^ 0xdee9)
@@ -2627,8 +2628,10 @@ def main(argv):
     ap.add_argument("--m5", action="store_true")
     ap.add_argument("--drop", type=int, default=None, help="1: non-Copy types and moves, 0: none (default: per seed)")
     ap.add_argument("--qpath", action="store_true", help="with --m5: qualified paths <T as Trait>::f")
+    ap.add_argument("--known-triggers", action="store_true", help="also what triggers known, unfixed rsc bugs")
     a = ap.parse_args(argv[1:])
-    sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath).generate())
+    sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
+                         a.known_triggers).generate())
 
 
 if __name__ == "__main__":

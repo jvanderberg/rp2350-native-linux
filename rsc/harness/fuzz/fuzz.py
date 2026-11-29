@@ -86,28 +86,82 @@ ENV_ERR = re.compile(r"could not write|No space left|Permission denied|Read-only
 QEMU_ERR = re.compile(r"^qemu-arm: |Error while loading|Exec format error|cannot execute", re.M)
 
 
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def remove_stale():
+    """rsc-fuzz-PID-* containers and WORK/fuzz-PID-* batch dirs whose fuzzer is gone (killed with -9, say)."""
+    p = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}"], stdout=subprocess.PIPE, text=True)
+    for name in p.stdout.split():
+        m = re.match(r"rsc-fuzz-(\d+)-\d+$", name)
+        if m and not alive(int(m.group(1))):
+            subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if os.path.isdir(WORK):
+        for name in os.listdir(WORK):
+            m = re.match(r"fuzz-(\d+)-\d+-\d+$", name)
+            if m and not alive(int(m.group(1))):
+                shutil.rmtree(os.path.join(WORK, name), ignore_errors=True)
+
+
 class Container:
-    """One rp2350-native-tcc container for the whole session; batches are docker execs."""
+    """An rp2350-native-tcc container; batches are docker execs, and it is replaced every
+    RECYCLE batches so nothing can pile up in its writable layer.
+
+    No core files: with panic=abort every panicking oracle dies of SIGABRT, and qemu-arm
+    (as root) left a 155 MB core and an 8 MB guest core in the cwd for each. The container
+    runs with --ulimit core=0, each exec with ulimit -c 0, in a /work/rsc-fuzz-* directory of
+    its own that is removed after the batch."""
+
+    RECYCLE = 25
 
     def __init__(self):
-        self.name = "rsc-fuzz-%d-%d" % (os.getpid(), int(time.time()))
+        self.batches = 0
+        self.name = None
+        self._start()
+
+    def _start(self):
+        self.name = "rsc-fuzz-%d-%d" % (os.getpid(), int(time.time() * 1000) % 10 ** 9)
         vol = os.environ.get("WORK_VOLUME", "rp2350-native-work")
         # as root: another job changing /work's owner mid-run made in-container.sh's mktemp fail
-        subprocess.run(["docker", "run", "-d", "--rm", "--user", "0", "--name", self.name, "-v", "%s:/native" % REPO,
-                        "-v", "%s:/work" % vol, "rp2350-native-tcc", "sleep", "infinity"],
+        subprocess.run(["docker", "run", "-d", "--rm", "--user", "0", "--ulimit", "core=0", "--name", self.name,
+                        "-v", "%s:/native" % REPO, "-v", "%s:/work" % vol, "rp2350-native-tcc", "sleep", "infinity"],
                        check=True, stdout=subprocess.DEVNULL)
 
     def run(self, out_dir, rsrt):
+        if self.batches >= self.RECYCLE:
+            self.close()
+            self._start()
+            self.batches = 0
+        self.batches += 1
         cdir = "/native/" + os.path.relpath(out_dir, REPO)
         crt = "/native/" + os.path.relpath(rsrt, REPO)
+        cwd = "/work/rsc-fuzz-%s-%d" % (self.name.split("-", 2)[2], self.batches)
+        script = ('ulimit -c 0; mkdir -p "$1" && cd "$1" || exit 99; bash /native/rsc/harness/in-container.sh "$2" "$3"; '
+                  's=$?; cd /; rm -rf "$1"; exit $s')
         p = subprocess.run(["docker", "exec", "-e", "TIMEOUT=%s" % os.environ.get("FUZZ_TIMEOUT", "10"), self.name,
-                            "bash", "/native/rsc/harness/in-container.sh", cdir, crt],
+                            "bash", "-c", script, "_", cwd, cdir, crt],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if p.returncode == 99:
+            raise EnvError("could not make %s in the container" % cwd)
         if p.returncode != 0:
             raise RuntimeError("in-container.sh failed: " + p.stdout)
 
+    def size(self):
+        p = subprocess.run(["docker", "ps", "-s", "--filter", "name=" + self.name, "--format", "{{.Size}}"],
+                           stdout=subprocess.PIPE, text=True)
+        return p.stdout.strip()
+
     def close(self):
-        subprocess.run(["docker", "rm", "-f", self.name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if self.name:
+            subprocess.run(["docker", "rm", "-f", self.name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.name = None
 
 
 class Runner:
@@ -116,7 +170,7 @@ class Runner:
     def __init__(self, jobs, rsc_flags=()):
         self.tc = toolchain()
         self.jobs = jobs
-        self.rsc = os.path.join(R, "target", "release", "rsc-host")
+        self.rsc = os.environ.get("RSC_HOST") or os.path.join(R, "target", "release", "rsc-host")
         self.rsc_flags = list(rsc_flags)
         self.rsrt = os.environ.get("RSRT", os.path.join(R, "runtime", "librsrt.a"))
         self.container = None
@@ -218,9 +272,18 @@ def shape(line):
     return " ".join(line.split()[:3])
 
 
+def norm_type(m):
+    """A type in a message, its scalars and the program's own names generalized: `Pair<T>`."""
+    t = m.group(0)
+    t = re.sub(r"\b(?:[iu](?:8|16|32|64|size)|f32|f64|bool|char)\b", "T", t)
+    t = re.sub(r"\b([SEDHMK])\d+\b", r"\1", t)
+    t = re.sub(r"\d+", "N", t)
+    return t
+
+
 def norm_msg(s):
-    """A message without the program's specifics: backticked text, numbers, paths."""
-    s = re.sub(r"`[^`]*`", "`_`", s)
+    """A message without the program's specifics: types generalized, numbers, paths."""
+    s = re.sub(r"`[^`]*`", norm_type, s)
     s = re.sub(r"\b0x[0-9a-f]+\b", "N", s)
     s = re.sub(r"\d+", "N", s)
     return s.strip()
@@ -251,7 +314,11 @@ def classify(r):
         e = first_error(cerr)
         e2 = re.sub(r"^.*?: (error)", r"\1", e)
         cls = "rsc-unsupported" if ("not supported" in e or "not implemented" in e) else "rsc-reject"
-        return cls, norm_msg(e2)[:120], e
+        sig = norm_msg(e2)[:120]
+        for name, (kc, kre) in KNOWN.items():
+            if SKIP_KNOWN and kc == cls and re.search(kre, sig):
+                return "known", name, e
+        return cls, sig, e
     if "oracle_run" not in r:
         return None, "", ""
     o = r["oracle_run"]
@@ -286,6 +353,14 @@ def eval_str(r):
         return ast.literal_eval(r)
     except (ValueError, SyntaxError):
         return r
+
+
+# reported, unfixed bugs that would hide others (gen.py also stops making their
+# triggers unless --known-triggers): name -> (class, signature regex); --no-known keeps them
+KNOWN = {
+}
+SKIP_KNOWN = True
+SEEDS_KEPT = 20
 
 
 NEEDS_RUN = ("link-fail", "cand-crash", "wrong-outcome", "wrong-output")
@@ -332,8 +407,11 @@ def save(cls, sig, detail, seed, opts, src, minimal, runner):
         os.makedirs(d)
         with open(os.path.join(d, "sigs.txt"), "w") as f:
             f.write("%s|%s\n" % (cls, sig))
-    with open(os.path.join(d, "seeds.txt"), "a") as f:
-        f.write("%s %s\n" % (seed, opts))
+    sp = os.path.join(d, "seeds.txt")
+    n = sum(1 for _ in open(sp)) if os.path.exists(sp) else 0
+    if n < SEEDS_KEPT:  # (a few seeds are enough to regenerate it; found/ stays small)
+        with open(sp, "a") as f:
+            f.write("%s %s\n" % (seed, opts))
     if minimal is None and (os.path.exists(os.path.join(d, "min.rs")) or os.path.exists(os.path.join(d, "repro.rs"))):
         return d
     if minimal is None:
@@ -380,6 +458,8 @@ def main(argv):
     ap.add_argument("--m5", action="store_true")
     ap.add_argument("--drop", type=int, default=None, help="1: non-Copy types, moves and Drop in every program, 0: none (default: half)")
     ap.add_argument("--qpath", action="store_true", help="with --m5: qualified paths (unsupported in rsc so far)")
+    ap.add_argument("--no-known", action="store_true", help="report the known bugs (KNOWN) too")
+    ap.add_argument("--known-triggers", action="store_true", help="generate what triggers the known bugs")
     ap.add_argument("--no-reduce", action="store_true")
     ap.add_argument("--max-reduce", type=int, default=20, help="reductions per session")
     ap.add_argument("--reduce", metavar="FILE")
@@ -387,6 +467,12 @@ def main(argv):
     ap.add_argument("--rsc-flags", default=os.environ.get("RSC_FLAGS", ""))
     a = ap.parse_args(argv[1:])
 
+    global SKIP_KNOWN
+    SKIP_KNOWN = not a.no_known
+    import signal
+    # SIGTERM (kill, timeout) unwinds like Ctrl-C, so the finally below removes the container
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    remove_stale()
     runner = Runner(a.jobs, a.rsc_flags.split())
     try:
         if a.check:
@@ -433,7 +519,8 @@ def fuzz(a, runner):
         seed += b
         opts = "--size %s%s%s%s%s (gen.py of %s)" % (a.size, "" if a.hazard is None else " --hazard %s" % a.hazard, " --m5" if a.m5 else "",
                                                    "" if a.drop is None else " --drop %d" % a.drop, " --qpath" if a.qpath else "", rev)
-        srcs = {s: gen.Gen(s, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath).generate() for s in seeds}
+        srcs = {s: gen.Gen(s, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
+                           a.known_triggers).generate() for s in seeds}
         tb = time.time()
         for attempt in range(4):
             try:
@@ -450,7 +537,7 @@ def fuzz(a, runner):
         for s in seeds:
             c, sig, det = classify(res["s%d" % s])
             counts[c or "agree"] = counts.get(c or "agree", 0) + 1
-            if c is None or c == "skip":
+            if c is None or c in ("skip", "known"):
                 continue
             print("seed %d: %s %s | %s" % (s, c, sig, (det.splitlines() or [""])[0][:160]), flush=True)
             if known(c, sig):
@@ -467,8 +554,9 @@ def fuzz(a, runner):
             print("  saved %s" % os.path.relpath(d, REPO), flush=True)
         done += b
         el = time.time() - t0
-        print("[%d programs, %.0f s, %.1f/min; batch %.1f s] %s" % (
-            done, el, done / el * 60, time.time() - tb, " ".join("%s=%d" % kv for kv in sorted(counts.items()))), flush=True)
+        print("[%d programs, %.0f s, %.1f/min; batch %.1f s; container %s] %s" % (
+            done, el, done / el * 60, time.time() - tb, runner.container.size() if runner.container else "-",
+            " ".join("%s=%d" % kv for kv in sorted(counts.items()))), flush=True)
     return 0
 
 
