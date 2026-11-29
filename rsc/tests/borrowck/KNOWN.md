@@ -71,25 +71,18 @@ E).
 
 ### Type annotations sema doesn't ascribe (E)
 
-`rustc_regions_regions_variance_contravariant_use_covariant`,
-`_contravariant_use_covariant_in_second_position`,
-`_invariant_use_contravariant` and `_invariant_use_covariant` (rustc
-rejects; these were filed under fn pointers before, wrongly):
-`let _: T<'x> = place;` is lowered as `FakeRead(place)` alone, so the
-annotation never reaches borrowck. rustc ascribes the place covariantly
-(its type a subtype of the one written; a `let x: T` local's ascription
-is invariant, which is what `Ascribe` does). Waiting for sema to emit
-`StmtKind::AscribePlace(place, slots)` for them: the contract (07cd7f7)
-and borrowck's use (the place's type a subtype of the one written, by
-variance, plus the written type's WF) are in.
-
 `rustc_nll_user_annotations_inherent_associated_constants`: rustc rejects.
-`rustc_nll_issue_55401`: `let (ref y, _z): (&'a u32, u32) = (&22, 44);`
-then `*y` returned as `&'static u32`; the annotation on a pattern with a
-`ref` binding isn't ascribed. Lifetimes written
-in casts, pattern paths and UFCS paths are ascribed now (`StmtKind::Ascribe`);
-the first needs well-formedness of an inherent associated const's impl
-(`A::<'a>::IC` with `impl A<'static>`).
+Lifetimes written in casts, pattern paths, UFCS paths and `let` patterns
+are ascribed now (`StmtKind::Ascribe`, `AscribePlace`); this one needs
+well-formedness of an inherent associated const's impl (`A::<'a>::IC`
+with `impl A<'static>`).
+
+`rustc_nll_issue_55401` (rustc rejects): `let (ref y, _z): (&'a u32,
+u32) = (&22, 44);` then `*y` returned as `&'static u32`. The place's
+AscribePlace (covariant) doesn't catch it: rustc also relates each
+binding's type to its projection of the annotation, invariantly (`ref
+y`'s under its reference). Per-binding user-type projections, dropped
+for text (~800 B; H's tuple-pattern walk, 09b7933).
 
 ### Lifetimes written at a call (deferred until after M5 step 5)
 

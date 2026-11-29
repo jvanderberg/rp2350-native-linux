@@ -2320,6 +2320,16 @@ impl<'a> B<'a> {
             Place::local(l)
         };
         self.ascribe_pat(pat, &place, span);
+        // `let PAT: T = ..;` with no local taking T: the lifetimes T names,
+        // on the place (the place's type a subtype of T)
+        if let Some(t) = ann {
+            let pt = self.t.pat_ty[pat.index()];
+            if self.place_ty(&place) == pt {
+                if let Some(slots) = self.s.ascribe_slots(self.ast, t, pt, self.body.func, self.file) {
+                    self.stmt(StmtKind_::AscribePlace(place.clone(), slots), span);
+                }
+            }
+        }
         match els {
             None => {
                 self.bind_scope = bd;
