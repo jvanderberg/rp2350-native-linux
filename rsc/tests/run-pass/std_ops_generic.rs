@@ -109,7 +109,7 @@ fn main() {
         not(5u16),
         not(0u32),
         not(1u64),
-        not(0usize),
+        not(0usize) as u32, // usize::MAX differs by target: compare its low 32 bits
         not(true),
         not(false)
     );
