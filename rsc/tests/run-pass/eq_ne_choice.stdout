@@ -1,0 +1,34 @@
+ne
+ne
+arr == false
+ne
+ne
+arr != true
+ne
+self == true
+eq
+tuple == true
+ne
+ne
+arr tuple == false
+ne
+arr tuple != false
+ne
+ne
+slice == false
+ne
+slice != false
+ne
+vec == false
+ne
+vec != true
+ne
+ref != true
+eq
+option != false
+eq
+derived != false
+ne
+generic != true
+ne
+generic arr != true

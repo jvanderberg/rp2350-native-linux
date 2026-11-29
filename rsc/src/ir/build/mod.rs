@@ -2150,7 +2150,7 @@ impl<'a> B<'a> {
         let x = self.op_place(a, at, span);
         let y = self.op_place(b, bt, span);
         let Some(tr) = self.s.peq_trait else {
-            let r = self.eq_call(x, y, at, span);
+            let r = self.eq_call(x, y, at, false, span);
             return Rvalue::Use(Operand::Move(Place::local(r)));
         };
         let generic = crate::sema::mono::has_param(&self.s.tcx, at) || crate::sema::mono::has_param(&self.s.tcx, bt);

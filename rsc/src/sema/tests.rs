@@ -1144,6 +1144,24 @@ fn main() { let mut w: Vec<u32> = Vec::new(); w.push(7); w.push(w[0]); w.insert(
     }
 }
 
+/// Bug 18: with a user PartialEq, an array's `==` compares the elements
+/// by `ne` (rustc's `!any(x != y)`), through a tuple element too; a
+/// tuple's `==` calls `eq`.
+#[test]
+fn eq_ne_choice() {
+    let t = ir("struct P(i32);
+impl PartialEq for P { fn eq(&self, o: &Self) -> bool { self.0 == o.0 } fn ne(&self, o: &Self) -> bool { self.0 != o.0 } }
+fn main() { let a = [P(1)]; let _x = a == a; let b = [(P(1), 0)]; let _y = b == b; let t = (P(1), 0); let _z = t == t; }");
+    let eq = |sig: &str| -> &str {
+        t.split("\nfn ").find(|f| f.starts_with("rs.eq.") && f.contains(sig)).unwrap_or_else(|| panic!("no {sig} eq in:\n{t}"))
+    };
+    for arr in [eq("(_1: &[P; 1]"), eq("(_1: &[(P, i32); 1]")] {
+        assert!(arr.contains("rs.P.PartialEq.ne(") && !arr.contains("PartialEq.eq("), "{arr}\n{t}");
+    }
+    let tup = eq("(_1: &(P, i32)");
+    assert!(tup.contains("rs.P.PartialEq.eq(") && !tup.contains("PartialEq.ne("), "{tup}\n{t}");
+}
+
 /// Moves out of a Box's contents (M5 step 5b; rustc's built-in Box allows
 /// them): `move (*_b)` on the Box place itself, and a `box_frees` entry
 /// per T moved out of (whole or partly, through nested Boxes too), a
