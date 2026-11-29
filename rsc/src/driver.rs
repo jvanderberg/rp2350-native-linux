@@ -67,6 +67,9 @@ pub struct Options<'a> {
     /// `-Z build-std -o DIR`: std-lite as a library, DIR/libstd.a and
     /// DIR/std.rmeta, with no input (host only)
     pub build_std: bool,
+    /// `-Z std=source`: std from the source embedded in rsc, not from
+    /// RUNTIME/std.rmeta and libstd.a (for one step: docs/rsc-m5-rmeta.md)
+    pub std_source: bool,
     pub help: bool,
     pub version: bool,
 }
@@ -159,6 +162,7 @@ pub fn parse<'a>(sys: &mut dyn Sys, args: &'a [&'a str]) -> Result<Options<'a>, 
         alloc_stress: false,
         regalloc: true,
         build_std: false,
+        std_source: false,
         help: false,
         version: false,
     };
@@ -229,6 +233,7 @@ pub fn parse<'a>(sys: &mut dyn Sys, args: &'a [&'a str]) -> Result<Options<'a>, 
                 Some("alloc-stress") => o.alloc_stress = true,
                 Some("regalloc=off") => o.regalloc = false,
                 Some("build-std") if cfg!(not(feature = "board")) => o.build_std = true,
+                Some("std=source") => o.std_source = true,
                 // the LIR, the default (`lir` from when it wasn't)
                 Some("regalloc=on" | "regalloc=lir") => o.regalloc = true,
                 Some("spawn") => {
@@ -532,6 +537,7 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
     let only_ir = opts.emit & !EMIT_IR == 0;
     let ir_to_file = opts.emit & EMIT_IR != 0 && only_ir && opts.output.is_some();
     let cg = crate::codegen::lower::CgOpts { regalloc: opts.regalloc, lib };
+    let std = if lib || opts.std_source { None } else { Some(open_std(sys)?) };
     let mut front = Front {
         sys,
         emit_ir: opts.emit & EMIT_IR != 0,
@@ -550,7 +556,7 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
         files: Vec::new(),
         rmeta: lib_writer(lib),
     };
-    let krate = crate::sema::analyze(input, src, sopts, &mut diags, &mut front);
+    let krate = crate::sema::analyze_with_std(input, src, sopts, std, &mut diags, &mut front);
     let Front { sys, ir_text, session, cg_err, cg_us, bc_diags, bc_errors, bc_us, loaded, files, rmeta, .. } = front;
     let t1 = sys.now_us();
     let srcs = DiagFiles { input, root: &keep, loaded: &loaded, files: &files };
@@ -901,14 +907,34 @@ fn lib_body(w: &mut Option<LibMeta>, body: &crate::ir::Body) {
 #[cfg(feature = "board")]
 fn lib_body(_: &mut Option<LibMeta>, _: &crate::ir::Body) {}
 
-/// The `.rmeta`'s tables (sema's section: H's, to come).
+/// The `.rmeta`'s tables, and sema's section (`Crate::std_sema`).
 #[cfg(not(feature = "board"))]
 fn lib_finish(w: Option<LibMeta>, k: &crate::sema::Crate) -> Option<Vec<u8>> {
-    w.map(|w| w.finish(&k.tcx, &k.sy, &[]))
+    w.map(|w| w.finish(&k.tcx, &k.sy, &k.std_sema))
 }
 #[cfg(feature = "board")]
 fn lib_finish(_: Option<LibMeta>, _: &crate::sema::Crate) -> Option<Vec<u8>> {
     None
+}
+
+/// std from RUNTIME/std.rmeta (docs/rsc-m5-rmeta.md section 2): this rsc
+/// build's, or an error naming the file (no fallback to the embedded std:
+/// that is `-Z std=source`).
+fn open_std(sys: &mut dyn Sys) -> Option<crate::meta::StdLib> {
+    let p = join(&runtime_dir(sys), "std.rmeta");
+    let r = match sys.read_file(&p) {
+        Ok(b) => crate::meta::StdLib::open(b).map_err(|e| e.msg()),
+        Err(e) => Err(errno_text(e)),
+    };
+    match r {
+        Ok(l) => Some(l),
+        Err(m) => {
+            let mut o = Out::new();
+            o.s(&p).s(": ").s(m);
+            err(sys, o.as_str());
+            None
+        }
+    }
 }
 
 /// `-Z build-std -o DIR`: std-lite as a library (docs/rsc-m5-rmeta.md
@@ -959,8 +985,14 @@ fn write_out(sys: &mut dyn Sys, path: &str, data: &[u8]) -> i32 {
 /// TCC_LINK_SCRATCH for a big object.
 fn link(sys: &mut dyn Sys, opts: &Options, obj: &str, out: &str, scratch: Option<&str>) -> i32 {
     let cc = sys.getenv("RSC_CC").filter(|c| !c.is_empty()).unwrap_or_else(|| String::from("/usr/bin/cc"));
-    let lib = join(&runtime_dir(sys), "librsrt.a");
-    let mut argv: Vec<&str> = alloc::vec![&cc, "-o", out, obj, &lib];
+    let dir = runtime_dir(sys);
+    let (std, lib) = (join(&dir, "libstd.a"), join(&dir, "librsrt.a"));
+    let mut argv: Vec<&str> = alloc::vec![&cc, "-o", out, obj];
+    // std's code before the runtime it calls (a one-pass archive search)
+    if !opts.std_source {
+        argv.push(&std);
+    }
+    argv.push(&lib);
     if opts.debug {
         argv.push("-g");
     }
@@ -1051,14 +1083,29 @@ mod tests {
         spawn_env: Vec<String>,
         mounts: Option<&'static str>,
         mkdirs: Vec<String>,
+        /// no RUNTIME/std.rmeta
+        no_std: bool,
+    }
+
+    /// This build's std.rmeta (`-Z build-std`), made once.
+    fn std_rmeta() -> Vec<u8> {
+        static STD: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        STD.get_or_init(|| {
+            let mut f = Fake::default();
+            assert_eq!(run(&mut f, &["-Z", "build-std", "-o", "out"]), EXIT_OK, "{}", f.err);
+            f.data.pop().unwrap()
+        })
+        .clone()
     }
 
     impl Sys for Fake {
         fn read_file(&mut self, path: &str) -> Result<Vec<u8>, Errno> {
             match path {
                 "a.rs" => Ok(b"fn main() {}\nfn f() {}".to_vec()),
+                "s.rs" => Ok(b"fn main() {\n    let mut s = String::new();\n    s.push('a');\n    let v: Vec<u8> = Vec::new();\n    println!(\"{} {}\", s.len(), v.len());\n}\n".to_vec()),
                 "fp.rs" => Ok(b"fn id(x: &i32) -> &i32 { x }\nfn main() {\n    let f: fn(&i32) -> &i32 = id;\n    let v = 3;\n    let _r = f(&v);\n}\n".to_vec()),
                 "/proc/mounts" if self.mounts.is_some() => Ok(self.mounts.unwrap().as_bytes().to_vec()),
+                _ if path.ends_with("/std.rmeta") && !self.no_std => Ok(std_rmeta()),
                 _ => Err(ENOENT),
             }
         }
@@ -1198,7 +1245,7 @@ mod tests {
         assert_eq!(f.written[0].0, "/mnt/sd/.rsc-tmp/.rsc-hello.o");
         assert_eq!(
             f.spawned,
-            ["/usr/bin/cc", "-o", "bin/hello", "/mnt/sd/.rsc-tmp/.rsc-hello.o", "/mnt/sd/extras/rsc/lib/librsrt.a", "-g"]
+            ["/usr/bin/cc", "-o", "bin/hello", "/mnt/sd/.rsc-tmp/.rsc-hello.o", "/mnt/sd/extras/rsc/lib/libstd.a", "/mnt/sd/extras/rsc/lib/librsrt.a", "-g"]
         );
         assert!(f.spawn_env.is_empty());
         assert_eq!(f.removed, ["/mnt/sd/.rsc-tmp/.rsc-hello.o"]);
@@ -1207,7 +1254,7 @@ mod tests {
         f.env.push((String::from("RSC_CC"), String::from("/opt/tcc")));
         f.env.push((String::from("RSC_LIB"), String::from("/l")));
         assert_eq!(build(&mut f, &opts(EMIT_OBJ | EMIT_LINK, false), hello(), 0, "hello"), EXIT_OK);
-        assert_eq!(f.spawned, ["/opt/tcc", "-o", "hello", "hello.o", "/l/librsrt.a"]);
+        assert_eq!(f.spawned, ["/opt/tcc", "-o", "hello", "hello.o", "/l/libstd.a", "/l/librsrt.a"]);
         assert!(f.removed.is_empty());
         // a failed link
         let mut f = Fake::default();
@@ -1277,5 +1324,25 @@ mod tests {
         assert_eq!(crate::meta::StdLib::open(not_std).err(), Some(crate::meta::Error::Stale));
         let mut f = Fake::default();
         assert_eq!(run(&mut f, &["-Z", "build-std"]), EXIT_USAGE);
+    }
+
+    /// std from RUNTIME/std.rmeta: a program using String and Vec compiles
+    /// against it and calls String::push in libstd.a (a Foreign fn, so the
+    /// object refers to the build id symbol); a missing or stale std.rmeta
+    /// is an error naming it; -Z std=source needs none.
+    #[test]
+    fn std_from_rmeta() {
+        let obj = |f: &Fake| f.data.last().unwrap().clone();
+        let has = |o: &[u8], s: &str| o.windows(s.len()).any(|w| w == s.as_bytes());
+        let mut f = Fake::default();
+        assert_eq!(run(&mut f, &["-c", "-o", "s.o", "s.rs"]), EXIT_OK, "{}", f.err);
+        let o = obj(&f);
+        assert!(has(&o, "rs.std.string.String.push") && has(&o, crate::meta::STD_ID_SYMBOL), "no call into libstd.a");
+        let mut f = Fake { no_std: true, ..Fake::default() };
+        assert_eq!(run(&mut f, &["-c", "-o", "s.o", "s.rs"]), EXIT_ERROR);
+        assert!(f.err.contains("/mnt/sd/extras/rsc/lib/std.rmeta: "), "{}", f.err);
+        let mut f = Fake { no_std: true, ..Fake::default() };
+        assert_eq!(run(&mut f, &["-c", "-Z", "std=source", "-o", "s.o", "s.rs"]), EXIT_OK, "{}", f.err);
+        assert!(!has(&obj(&f), crate::meta::STD_ID_SYMBOL), "embedded std calls into libstd.a");
     }
 }

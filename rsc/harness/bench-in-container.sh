@@ -12,9 +12,12 @@ XTCC="$XB/armv7m-tcc -B$XB/B"
 RSRT=${2:-/native/rsc/runtime/librsrt.a}
 TIMEOUT=${TIMEOUT:-600}
 
+# std's code (D/std/libstd.a, rsc-host -Z build-std) before librsrt.a
+libstd=
+[ -f "$D/std/libstd.a" ] && libstd=$D/std/libstd.a
 for obj in "$D"/rsc/*.o; do
 	[ -f "$obj" ] || continue
-	$XTCC -g -o "${obj%.o}" "$obj" "$RSRT" 2> "${obj%.o}.lerr" || echo "bench: link failed: $obj"
+	$XTCC -g -o "${obj%.o}" "$obj" $libstd "$RSRT" 2> "${obj%.o}.lerr" || echo "bench: link failed: $obj"
 done
 for c in "$D"/tcc/*.c; do
 	[ -f "$c" ] || continue
