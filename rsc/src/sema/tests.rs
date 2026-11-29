@@ -2107,7 +2107,9 @@ fn closure_errors() {
     // `impl Trait` arguments: a turbofish names only the written parameters
     assert!(codes("fn g<T: Copy>(t: T, f: impl FnOnce(T) -> T) -> T { f(t) }\nfn main() { let _ = g::<u8>(1, |x| x); }").is_empty());
     assert_eq!(codes("fn g(f: impl Fn()) { f() }\nfn main() { g::<u8>(|| {}); }"), ["E0107"]);
-    let (_, d) = run("fn g() -> impl Copy { 1 }\nfn main() { g(); }");
+    // a return's: top-level only (G35)
+    assert!(codes("fn g() -> impl Copy { 1 }\nfn main() { g(); }").is_empty());
+    let (_, d) = run("fn g() -> Option<impl Copy> { Some(1) }\nfn main() { g(); }");
     assert!(show(&d).contains("`impl Trait` outside a parameter"), "{}", show(&d));
 }
 
