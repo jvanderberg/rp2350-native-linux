@@ -65,13 +65,21 @@ use alloc::vec::Vec;
 use crate::codegen::elf::{Bind, Obj, Sec};
 use crate::codegen::layout::{Class, Layouts};
 use crate::codegen::regalloc::{stmt_events, successors, term_events, Ev};
-use crate::codegen::thumb::asm::{Asm, Label};
-use crate::codegen::thumb::enc::{self, Addr, Dp, Ext, Mem, Mull, Test};
+use crate::codegen::thumb::asm::Asm;
+#[cfg(feature = "v0")]
+use crate::codegen::thumb::asm::Label;
+use crate::codegen::thumb::enc::{Dp, Mull};
+#[cfg(feature = "v0")]
+use crate::codegen::thumb::enc::{self, Addr, Ext, Mem, Test};
+#[cfg(feature = "v0")]
 use crate::codegen::thumb::frame::Frame;
-use crate::codegen::thumb::{Cond, Flags, Op2, Reg, Shift, ShiftKind};
+use crate::codegen::thumb::{Cond, Flags, Op2, Reg};
+#[cfg(feature = "v0")]
+use crate::codegen::thumb::{Shift, ShiftKind};
 use crate::codegen::Sym;
 use crate::diag::FileId;
 use crate::ir::*;
+#[cfg(feature = "v0")]
 use crate::syntax::ast::Sp;
 use crate::ty::{DataDef, DataId, DataVal, FloatTy, FnId, FnKind, IntTy, TyId, TyKind, Tcx};
 
@@ -90,6 +98,7 @@ const R5: Reg = Reg::R5;
 const R6: Reg = Reg::R6;
 const R12: Reg = Reg::R12;
 const LR: Reg = Reg::LR;
+#[cfg(feature = "v0")]
 const SP: Reg = Reg::SP;
 const ANY: Flags = Flags::Any;
 
@@ -549,12 +558,14 @@ fn place_ty(cx: &mut Cx, body: &Body, p: &Place) -> R<TyId> {
 
 /// How an overflow is reported: a branch to a cold block, or the flag
 /// materialized in r3.
+#[cfg(feature = "v0")]
 #[derive(Clone, Copy)]
 enum Ovf {
     Branch(Label),
     Flag,
 }
 
+#[cfg(feature = "v0")]
 enum ColdKind {
     /// r0 = index, r1 = len already
     Bounds,
@@ -563,6 +574,7 @@ enum ColdKind {
     Overflow(u32),
 }
 
+#[cfg(feature = "v0")]
 struct Cold {
     label: Label,
     kind: ColdKind,
@@ -570,6 +582,7 @@ struct Cold {
 }
 
 /// One function being lowered.
+#[cfg(feature = "v0")]
 struct Fx<'c, 't> {
     cx: &'c mut Cx<'t>,
     body: &'c Body,
@@ -595,6 +608,7 @@ struct Fx<'c, 't> {
 }
 
 /// A constant's value in words.
+#[cfg(feature = "v0")]
 enum CVal {
     None,
     Words(u32, u32),
@@ -626,6 +640,7 @@ fn ovf_kind(op: BinOp) -> u32 {
     }
 }
 
+#[cfg(feature = "v0")]
 fn reg(n: u8) -> Reg {
     Reg(n)
 }
@@ -643,6 +658,7 @@ fn plain_local(op: &Operand) -> Option<Local> {
 }
 
 /// The operand's second register, or a junk one when it has none.
+#[cfg(feature = "v0")]
 fn hi_or(locs: &[WLoc], w: usize) -> Reg {
     match locs.get(w) {
         Some(WLoc::Reg(r)) => reg(*r),
@@ -650,6 +666,7 @@ fn hi_or(locs: &[WLoc], w: usize) -> Reg {
     }
 }
 
+#[cfg(feature = "v0")]
 impl<'c, 't> Fx<'c, 't> {
     // ------------------------------------------------------------------
     // memory helpers
@@ -2438,6 +2455,7 @@ fn use_counts(body: &Body) -> Vec<u32> {
 /// B's only predecessor this block and B starting `z = t.0`, t used
 /// nowhere else, becomes `z = CheckedOp(a, b); assert -> B` (B without
 /// its first statement). The flags: which blocks were rewritten.
+#[cfg(feature = "v0")]
 fn forward_checked(body: &mut Body, uses: &[u32]) -> Vec<bool> {
     let plan = forward_plan(body, uses);
     for (i, f) in plan.iter().enumerate() {
@@ -2616,6 +2634,7 @@ fn hoist_plan(cx: &mut Cx, body: &Body) -> Vec<(Const, u32)> {
 }
 
 /// Lower one body to code (lowering v0).
+#[cfg(feature = "v0")]
 fn lower_body(cx: &mut Cx, body: &Body) -> R<crate::codegen::thumb::asm::Code> {
     let mut body = body.clone();
     let uses0 = use_counts(&body);
@@ -2823,6 +2842,13 @@ impl Default for CgOpts {
 }
 
 /// Lower one body through the LIR: None when it isn't handled yet.
+/// Lowering v0 is left out of this build (no `v0` feature): what would
+/// use it (`-Z regalloc=off`, a body the LIR doesn't take) is an error.
+#[cfg(not(feature = "v0"))]
+fn lower_body(_: &mut Cx, _: &Body) -> R<crate::codegen::thumb::asm::Code> {
+    Err(err("lowering v0 (-Z regalloc=off) is not in this build"))
+}
+
 fn lower_body_lir(cx: &mut Cx, body: &Body) -> R<Option<crate::codegen::thumb::asm::Code>> {
     let mut f = match isel::select(cx, body) {
         Ok(f) => f,
