@@ -205,6 +205,8 @@ pub struct AdtInfo {
     /// `#[derive(Clone)]`: Clone is compiler-known (`rs.clone.N`) when
     /// every argument is Clone.
     pub derive_clone: bool,
+    /// `#[derive(Eq)]` (with PartialEq's `derive_eq`).
+    pub derive_total_eq: bool,
     pub ctors: Vec<CtorKind>,
     /// Generic parameter count (Option 1, Result 2, user ADTs 0).
     pub params: u32,
@@ -390,6 +392,11 @@ pub struct Sema {
     pub clone_fns: Vec<(TyId, FnId)>,
     /// `std::clone::Clone`.
     pub clone_trait: Option<u32>,
+    /// `std::cmp::PartialEq` and `Eq`.
+    pub peq_trait: Option<u32>,
+    pub eq_trait: Option<u32>,
+    /// `std::prelude`'s scope, once std-lite's items are defined.
+    pub std_prelude: Option<ScopeId>,
     pub display_fns: Vec<(TyId, FnId)>,
     /// `fmt_impl_fn`s: (type, debug, fn).
     pub fmt_impl_fns: Vec<(TyId, bool, FnId)>,
@@ -512,6 +519,9 @@ impl Sema {
             eq_fns: Vec::new(),
             clone_fns: Vec::new(),
             clone_trait: None,
+            peq_trait: None,
+            eq_trait: None,
+            std_prelude: None,
             display_fns: Vec::new(),
             fmt_impl_fns: Vec::new(),
             formatter: None,
@@ -639,7 +649,13 @@ impl Sema {
             }
             s = self.scopes[id.0 as usize].parent;
         }
-        self.lookup_in(self.prelude, name, ns)
+        self.lookup_in(self.prelude, name, ns).or_else(|| {
+            // std's prelude before it is copied into the crate's: std-lite's
+            // own signatures (finished first) see it too, as rustc's
+            // implicit prelude in core
+            let sc = self.std_prelude?;
+            self.lookup_in(sc, name, ns)
+        })
     }
 
     pub fn module_of(&self, scope: ScopeId) -> ModId {

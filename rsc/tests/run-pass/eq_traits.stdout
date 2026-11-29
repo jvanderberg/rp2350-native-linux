@@ -1,0 +1,19 @@
+true false
+Tagged::eq 1 1
+Tagged::eq 1 1
+true false x
+Loud::ne
+true
+Tagged::eq 2 2
+true
+true false
+false true
+Loud::ne
+false true
+true false
+Tagged::eq 5 5
+Tagged::eq 6 7
+false
+true
+true false
+true

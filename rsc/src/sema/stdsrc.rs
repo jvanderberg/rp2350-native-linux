@@ -25,8 +25,22 @@ pub trait Clone {
 }
 ";
 
+/// `std::cmp`: compiler-bound, in core's shape (`Rhs = Self`). `==` on
+/// scalars and `&str` is built in; on other types it is `PartialEq::eq`,
+/// compiler-known for tuples, arrays, slices and `#[derive(PartialEq)]`
+/// ADTs (`rs.eq.N`). Floats are PartialEq but not Eq.
+pub static CMP: &[u8] = b"
+pub trait PartialEq<Rhs: ?Sized = Self> {
+    fn eq(&self, other: &Rhs) -> bool;
+    fn ne(&self, other: &Rhs) -> bool {
+        !self.eq(other)
+    }
+}
+pub trait Eq: PartialEq {}
+";
+
 /// The compiler-bound modules parsed as std source after STD_FILES.
-pub static COMPILER_MODS: &[(&str, &[u8])] = &[("intrinsics", INTRINSICS), ("clone", CLONE)];
+pub static COMPILER_MODS: &[(&str, &[u8])] = &[("intrinsics", INTRINSICS), ("clone", CLONE), ("cmp", CMP)];
 
 /// `std::intrinsics` (rsc/std/README.md's table, agreed with H): the
 /// signatures only. The builder lowers each call in place (FnSrc::Intrinsic);

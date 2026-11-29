@@ -1315,9 +1315,27 @@ impl<'a> Ck<'a> {
                         false
                     }
                 };
+                let is_eq = matches!(op, AB::Eq | AB::Ne);
                 if !mixed && !self.unify(ta, tb) {
+                    // `s == "abc"`: a user `impl PartialEq<B> for A`
+                    if is_eq && self.peq_impl(ta, tb) {
+                        return p.bool_;
+                    }
+                    // no `PartialEq<_>` for the left side at all: rustc's E0369
+                    if is_eq && !self.peq_any(ta) {
+                        let m = cat(&["binary operation `==` cannot be applied to type `", &self.tys(ta), "`"]);
+                        self.err(sp, "E0369", m);
+                        return p.bool_;
+                    }
                     let m = cat(&["mismatched types: expected `", &self.tys(ta), "`, found `", &self.tys(tb), "`"]);
                     self.err(self.ast[b].sp, "E0308", m);
+                    return p.bool_;
+                }
+                if is_eq && !mixed {
+                    if !self.peq_ok(sp, ta) {
+                        let m = cat(&["binary operation `==` cannot be applied to type `", &self.tys(ta), "`"]);
+                        self.err(sp, "E0369", m);
+                    }
                     return p.bool_;
                 }
                 if !self.comparable(ta, op) {
@@ -1354,6 +1372,44 @@ impl<'a> Ck<'a> {
                 ta
             }
         }
+    }
+
+    /// Whether `t == t` is defined: a scalar, else `t: PartialEq` (an impl,
+    /// a bound, or compiler-known). With inference variables left, an
+    /// obligation, checked at the end.
+    fn peq_ok(&mut self, sp: Sp, t: TyId) -> bool {
+        let st = self.sh(t);
+        if is_var(st) || matches!(self.kind_of(st), Some(TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char)) {
+            return true;
+        }
+        let Some(tr) = self.s.peq_trait else { return self.comparable(t, AB::Eq) };
+        if self.inf.has_vars(&self.s.tcx, st) {
+            self.obligs.push((sp, t, tr, alloc::vec![t]));
+            return true;
+        }
+        let rt = self.inf.resolve(&mut self.s.tcx, st, st);
+        self.s.implements(rt, tr, &[rt], &self.env, self.copy)
+    }
+
+    /// Whether `a == b` (different types) has an impl: `A: PartialEq<B>`.
+    fn peq_impl(&mut self, a: TyId, b: TyId) -> bool {
+        let Some(tr) = self.s.peq_trait else { return false };
+        if self.inf.has_vars(&self.s.tcx, a) || self.inf.has_vars(&self.s.tcx, b) {
+            return false;
+        }
+        let (ra, rb) = (self.inf.resolve(&mut self.s.tcx, a, a), self.inf.resolve(&mut self.s.tcx, b, b));
+        self.s.implements(ra, tr, &[rb], &self.env, self.copy)
+    }
+
+    /// Whether `t` may be `PartialEq<_>` for some right side: `t == t`, or
+    /// a user impl whose Self may be `t`.
+    fn peq_any(&mut self, t: TyId) -> bool {
+        let Some(tr) = self.s.peq_trait else { return true };
+        let st = self.sh(t);
+        if self.inf.has_vars(&self.s.tcx, st) || self.peq_ok(Sp::default(), st) {
+            return true;
+        }
+        (0..self.s.impls.len()).any(|i| self.s.impls[i].tr == tr && self.may_match(self.s.impls[i].self_ty, st))
     }
 
     /// Whether `==` (or `<`) is defined on `t` in the subset.
