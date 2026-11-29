@@ -5109,7 +5109,38 @@ fn unique_ok(&mut i32) -> () {
     temp _3: &mut i32;
     temp _4: ();
     bb0: {
-        _3 = &uniq _1;
+        _3 = &uniq (*_1);
+        _2 = Q(move _3);
+        _4 = use_q(move _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+// A unique capture is still checked as a `&mut` but for the binding
+// (rustc's LocalMutationIsAllowed::Yes): through a `&` (`|| set(&mut
+// *x)`, x: &i32), and of a bare immutable local (`|| x = 1`), E0596.
+fn through_shared(&i32) -> () {
+    user _2: Q;
+    temp _3: &mut i32;
+    temp _4: ();
+    bb0: {
+        _3 = &uniq (*_1);                        // ERR E0596
+        _2 = Q(move _3);
+        _4 = use_q(move _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn bare_local(i32) -> () {
+    user _2: Q;
+    temp _3: &mut i32;
+    temp _4: ();
+    bb0: {
+        _3 = &uniq _1;                           // ERR E0596
         _2 = Q(move _3);
         _4 = use_q(move _2) -> bb1;
     }
@@ -6116,7 +6147,8 @@ fn closure_body_regions() {
     // closure region requirements: accepted, not propagated (the note's
     // 3). Storing the parameter into a captured `&mut &i32` is rustc's
     // E0521 ("borrowed data escapes outside of closure"), a miss here;
-    // the same body as a plain fn is still checked (E0621). A local's
+    // the same store in a plain fn is still checked (E0621). (A closure
+    // body is known by its `_1`, the environment: no user fn names one.) A local's
     // loan escaping into a capture is still E0597.
     case_c(
         "
@@ -6128,9 +6160,9 @@ fn store<'o, 'b>(&mut Store<'o, 'b>, &i32) -> () {
         return;
     }
 }
-fn plain<'o, 'b>(&mut Store<'o, 'b>, &i32) -> () { // ERR E0621
+fn plain<'o, 'b>(&'o mut &'b i32, &i32) -> () { // ERR E0621
     bb0: {
-        (*(*_1).0) = copy _2;
+        (*_1) = copy _2;
         _0 = const ();
         return;
     }
@@ -6307,6 +6339,52 @@ fn same<'a>(*mut &'a i32, *mut &'a i32) -> () {
     temp _3: bool;
     bb0: {
         _3 = Lt(copy _1, copy _2);
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn closure_outlives_block() {
+    // `let f = { let x = 0; || x }; f();`: the capture's local dies while
+    // the closure is live, rustc's E0373 "closure may outlive the current
+    // block" (not E0597); a plain reference out of the block stays E0597.
+    case_c(
+        "
+fn capture() -> () {
+    user _1: Read;
+    user _2: i32;
+    temp _3: &i32;
+    temp _4: &Read;
+    temp _5: i32;
+    bb0: {
+        StorageLive(_2);
+        _2 = const 0;
+        _3 = &_2;                                // ERR E0373
+        _1 = Read(move _3);
+        StorageDead(_2);
+        _4 = &_1;
+        _5 = read(move _4) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn plain() -> () {
+    user _1: &i32;
+    user _2: i32;
+    temp _3: ();
+    bb0: {
+        StorageLive(_2);
+        _2 = const 0;
+        _1 = &_2;                                // ERR E0597
+        StorageDead(_2);
+        _3 = use_ref(copy _1) -> bb1;
+    }
+    bb1: {
         _0 = const ();
         return;
     }
