@@ -6,7 +6,7 @@
 use super::intrinsics::{align_of, forget, ptr_read, ptr_write, rs_alloc, rs_dealloc, size_of};
 use super::mem::drop;
 use super::clone::Clone;
-use super::cmp::PartialEq;
+use super::cmp::{Eq, PartialEq};
 use super::ops::{Deref, DerefMut};
 
 pub struct Box<T> {
@@ -69,5 +69,4 @@ impl<T: PartialEq> PartialEq for Box<T> {
     }
 }
 
-// `impl<T: Eq> Eq for Box<T> {}` waits for rsc: its supertrait check of a
-// generic impl rejects it (E0277), rustc doesn't.
+impl<T: Eq> Eq for Box<T> {}

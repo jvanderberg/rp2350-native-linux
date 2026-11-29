@@ -34,10 +34,9 @@ zero-sized `T`).
   (`impl<T> SliceExt<T> for [T]`, `impl StrExt for str`).
 - `impl<T> Drop`; Clone for String, `Vec<T: Clone>` and `Box<T: Clone>`;
   PartialEq for String (with `str` and `&str`, both ways), `Vec<T:
-  PartialEq>` and `Box<T: PartialEq>`, and Eq for String. The traits are
-  rsc's compiler-bound `std::clone` and `std::cmp`, named
-  `super::clone::Clone` and `super::cmp::PartialEq`. (Eq for Vec and Box
-  waits for rsc's supertrait check of a generic impl.)
+  PartialEq>` and `Box<T: PartialEq>`; Eq for String, `Vec<T: Eq>` and
+  `Box<T: Eq>`. The traits are rsc's compiler-bound `std::clone` and
+  `std::cmp`, named `super::clone::Clone` and `super::cmp::PartialEq`.
 - Deref and DerefMut for Vec (`[T]`) and Box, Deref for String (`str`),
   Index and IndexMut at `usize` for Vec: `std::ops`, with associated
   types (`type Target = [T];`).
