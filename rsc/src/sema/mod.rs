@@ -1168,6 +1168,8 @@ impl Sema {
             }
             TyKind::Adt(a, args) => {
                 out.push_str(self.sy.str(self.tcx.adt(*a).name));
+                // (as written: not the hidden parameters, G6)
+                let args = &args[..args.len().min(self.adtinfo.get(a.0 as usize).map_or(args.len(), |i| i.params as usize))];
                 if !args.is_empty() {
                     out.push('<');
                     for (i, &x) in args.iter().enumerate() {

@@ -482,7 +482,8 @@ impl Sema {
         let (peq, eq, pord, ord) = (self.peq_trait, self.eq_trait, self.pord_trait, self.ord_trait);
         for a in a0..self.tcx.adts.len() {
             let info = &self.adtinfo[a];
-            let n = info.params;
+            // (the hidden parameters too, G6: derive's bounds on `I::Item`)
+            let n = self.tcx.adts[a].generics;
             let copy = info.copy_params;
             // (derived, its trait, the supertraits it needs of the type)
             let list = [
@@ -657,11 +658,6 @@ impl Sema {
             self.consts[c.0 as usize].ty = t;
         }
         let adts = core::mem::take(&mut pend.adts);
-        self.in_adt = true;
-        for &(it, a, sc) in adts.iter() {
-            self.adt_header(ast, it, a, sc);
-        }
-        self.in_adt = false;
         // each trait's parameter count, `= Self` defaults and associated
         // type names first: other traits' headers may name it (a std
         // file's `trait Step: PartialOrd`, before cmp's header)
@@ -682,16 +678,30 @@ impl Sema {
             (ti.declared, ti.generics, ti.self_defaults, ti.own_assoc) = (d, d + assoc.len() as u32, defs, assoc.len() as u32);
             ti.assoc = assoc;
         }
-        // the ADTs' parameter bounds (G22), once traits' arities are known
+        // the ADTs' parameter bounds (G22), once traits' arities are known;
+        // their associated types hidden parameters after the written ones
+        // (G6: `struct P<I: Iterator> { x: Option<I::Item> }` is `P<I,
+        // I::Item>`), named in the scope the fields are resolved in
+        let mut scs = Vec::new();
         for &(it, a, sc) in adts.iter() {
-            let (ItemKind::Struct(g, _) | ItemKind::Enum(g, _)) = ast[it].kind else { continue };
+            let (ItemKind::Struct(g, _) | ItemKind::Enum(g, _)) = ast[it].kind else {
+                scs.push(sc);
+                continue;
+            };
             let file = self.scope_file(sc);
-            let (_, _, copy, bs) = self.generic_bounds(ast, g, sc, sc, 0, None, false, file);
+            let (fsc, n, copy, bs) = self.generic_bounds(ast, g, sc, sc, 0, None, true, file);
             self.adtinfo[a.0 as usize].copy_params = copy;
+            self.tcx.adts[a.0 as usize].generics = n;
             if !bs.is_empty() {
                 self.adt_bounds.push((a, bs));
             }
+            scs.push(fsc);
         }
+        self.in_adt = true;
+        for (&(it, a, _), &sc) in adts.iter().zip(scs.iter()) {
+            self.adt_header(ast, it, a, sc);
+        }
+        self.in_adt = false;
         for (it, t, sc, prefix) in core::mem::take(&mut pend.traits).into_iter() {
             self.trait_header(ast, it, t, sc, &prefix, pend);
         }
@@ -1166,6 +1176,41 @@ impl Sema {
             }
         }
         b.ty
+    }
+
+    /// G6: ADT `a`'s hidden parameters (its bounds' associated types:
+    /// `Peekable<I>`'s `I::Item`) after the `args` written, each the
+    /// projection: a parameter's bound's in `scope`, an impl's for a known
+    /// type, else a fresh variable (unit outside a body).
+    pub fn adt_hidden(&mut self, a: AdtId, args: &mut Vec<TyId>, scope: ScopeId, mut inf: Option<&mut Infer>) {
+        let (n, g) = (self.adtinfo[a.0 as usize].params as usize, self.tcx.adts[a.0 as usize].generics as usize);
+        if g <= n || args.len() != n {
+            return;
+        }
+        let bs = self.adt_bounds.iter().find(|x| x.0 == a).map(|x| x.1.clone()).unwrap_or_default();
+        args.resize(g, self.p.unit);
+        for b in bs {
+            let d = self.traits[b.tr as usize].declared as usize;
+            for j in d..b.args.len() {
+                let TyKind::Param(p) = *self.kind(b.args[j]) else { continue };
+                let p = p as usize;
+                if p < n || p >= g {
+                    continue;
+                }
+                let owner = self.assoc_owner(&b, j);
+                let owner = self.tcx.subst(owner, args);
+                let name = self.traits[b.tr as usize].assoc.get(j - d).copied();
+                let v = match (matches!(self.kind(owner), TyKind::Param(_)), inf.as_ref().is_some_and(|i| i.has_vars(&self.tcx, owner))) {
+                    (true, _) => name.and_then(|x| self.assoc_named(scope, owner, x)),
+                    (_, true) => None,
+                    _ => {
+                        let pre: Vec<TyId> = b.args[..d].iter().map(|&x| self.tcx.subst(x, args)).collect();
+                        self.project(owner, b.tr, &pre, j, &[])
+                    }
+                };
+                args[p] = v.or_else(|| inf.as_deref_mut().map(|i| i.new_var(super::infer::VarKind::Gen))).unwrap_or(self.p.unit);
+            }
+        }
     }
 
     /// An alias's type: `t` itself, or (a marker, `Param(ALIAS + k)`)
@@ -2494,6 +2539,7 @@ impl Sema {
                                 return err;
                             }
                         }
+                        self.adt_hidden(a, &mut args, scope, inf.as_deref_mut());
                         self.ty(TyKind::Adt(a, args))
                     }
                     Some(_) => {

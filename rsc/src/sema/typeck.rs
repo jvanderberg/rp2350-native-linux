@@ -1210,8 +1210,17 @@ impl<'a> Ck<'a> {
         (t, args)
     }
 
+    /// `Adt(a, args)`, the written `args` followed by fresh variables for
+    /// its hidden parameters (G6; its bounds decide them).
+    fn adt_ty(&mut self, a: AdtId, mut args: Vec<TyId>) -> TyId {
+        while args.len() < self.s.tcx.adts[a.0 as usize].generics as usize {
+            args.push(self.inf.new_var(VarKind::Gen));
+        }
+        self.mk(TyKind::Adt(a, args))
+    }
+
     fn adt_fresh(&mut self, a: AdtId) -> (TyId, Vec<TyId>) {
-        let n = self.s.adtinfo[a.0 as usize].params;
+        let n = self.s.tcx.adts[a.0 as usize].generics;
         let args: Vec<TyId> = (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect();
         let t = self.mk(TyKind::Adt(a, args.clone()));
         (t, args)
@@ -1257,7 +1266,7 @@ impl<'a> Ck<'a> {
         if let Def::Variant(a, _) = d {
             let n = self.s.adtinfo[a.0 as usize].params as usize;
             if let Some(args) = self.path_type_args(path, n) {
-                let want = self.mk(TyKind::Adt(a, args));
+                let want = self.adt_ty(a, args);
                 let got = match self.kind_of(ty) {
                     Some(TyKind::FnPtr(_, r)) => r,
                     _ => ty,
@@ -1327,7 +1336,7 @@ impl<'a> Ck<'a> {
                 match (segs[k - 2].args, impl_self.map(|t| self.s.tcx.kind(t).clone())) {
                     (Some(ga), Some(TyKind::Adt(a, _))) => {
                         let n = self.s.adtinfo[a.0 as usize].params as usize;
-                        self.angle_types(ga, n, segs[k - 2].sp).map(|args| self.mk(TyKind::Adt(a, args)))
+                        self.angle_types(ga, n, segs[k - 2].sp).map(|args| self.adt_ty(a, args))
                     }
                     _ => None,
                 }
@@ -4149,7 +4158,7 @@ impl<'a> Ck<'a> {
                         Some(ga) => self.angle_types(ga, n, s0.sp)?,
                         None => (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect(),
                     };
-                    self.mk(TyKind::Adt(a, args))
+                    self.adt_ty(a, args)
                 }
                 _ => return None,
             }

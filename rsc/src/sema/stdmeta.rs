@@ -234,6 +234,12 @@ impl Sema {
             e.u(f.0 as u64);
             e.u(n as u64);
         }
+        // the ADTs' bounds (G22), their hidden parameters' (G6)
+        e.n(self.adt_bounds.len());
+        for (a, bs) in &self.adt_bounds {
+            e.u(a.0 as u64);
+            e.bounds(bs);
+        }
         e.n(self.std_mods.len());
         for m in &self.std_mods {
             e.u(m.0 as u64);
@@ -564,6 +570,12 @@ impl Sema {
         for _ in 0..n {
             let x = (FnId(d.u()), d.u());
             self.hidden.push(x);
+        }
+        let n = d.n();
+        for _ in 0..n {
+            let a = AdtId(d.u());
+            let bs = d.bounds();
+            self.adt_bounds.push((a, bs));
         }
         self.std_mods = d.us().into_iter().map(ModId).collect();
         for f in d.us() {
