@@ -43,7 +43,10 @@ of an adapter left `_` in a for loop or `it.next()` (`for x in w.iter().take(2)`
 `let` of the item), a closure parameter after an adapter (`.take(2).map(|x| x as u8)`:
 `adapter-item`; gen.py annotates it), anything but a consumer after `copied()`/`cloned()`
 (`copied-adapter`; gen.py writes `.map(|y: &E| *y)`), and a map, filter_map or flat_map
-after a filter_map (`filtermap-map`; not generated). Not yet in rsc's std,
+after a filter_map (`filtermap-map`; not generated), and Zip's extra `next()` on its first
+iterator after the second ends, where rustc's TrustedRandomAccess path makes none
+(`zip-extra-next`; no zip after a printing map; gated only, not in KNOWN: its
+output signature would hide other laziness bugs). Not yet in rsc's std,
 so made only with `--known-triggers`: `f32::max`/`min`.
 
 ## How a batch runs

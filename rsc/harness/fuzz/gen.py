@@ -2139,6 +2139,10 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         elif ".filter_map(" in it.code and not self.known_triggers:
             # known bug filtermap-map: rsc rejects a map, filter_map or flat_map anywhere after a filter_map
             opts = [o for o in opts if o[1] not in ("map", "filter_map", "enumerate", "zip", "flat_map", "sidefx")]
+        if ' fx {:?}", ' in it.code and not self.known_triggers:
+            # known bug zip-extra-next: std-lite's Zip pulls an extra item from the first iterator
+            # when the second ends, rustc's doesn't over TrustedRandomAccess ones
+            opts = [o for o in opts if o[1] != "zip"]
         c = self.wpick(opts)
         if c == "mutmap":
             x = ctx.fresh("x")
