@@ -105,7 +105,8 @@ pub fn renumber<'a>(tcx: &'a Tcx, body: &'a Body, use_sigs: bool, rep: &mut Repo
             cx.univ += n;
         }
         if any {
-            rep.unchecked(UNCHECKED_SIG, body.span, "unchecked: signature lifetimes unknown; relations between them not checked");
+            // signature lifetimes unknown; relations between them not checked
+            rep.unchecked(UNCHECKED_SIG, body.span);
         }
     }
     cx.nregions = cx.univ;
@@ -261,7 +262,8 @@ impl<'a> Gen<'_, 'a> {
         let cx = &mut *self.cx;
         let r = places::place_ty_in(cx.tcx, &mut cx.pool, cx.local_rty[p.local.0 as usize], &p.proj).map(|pt| pt.r);
         if r.is_none() {
-            self.rep.unchecked(UNCHECKED_TYPE, self.cx.body.span, "unchecked: a place of a type borrowck can't follow");
+            // a place of a type borrowck can't follow
+            self.rep.unchecked(UNCHECKED_TYPE, self.cx.body.span);
         }
         r
     }
@@ -396,7 +398,8 @@ impl<'a> Gen<'_, 'a> {
     fn ascribe(&mut self, l: Local, slots: &[u32]) {
         let r = self.cx.local_rty[l.0 as usize];
         if slots.len() != places::nregions(self.cx.tcx, r.ty) as usize {
-            self.rep.unchecked(UNCHECKED_TYPE, self.cx.body.span, "unchecked: a type annotation borrowck can't follow");
+            // a type annotation borrowck can't follow
+            self.rep.unchecked(UNCHECKED_TYPE, self.cx.body.span);
             return;
         }
         for (i, &u) in slots.iter().enumerate() {
@@ -424,7 +427,8 @@ impl<'a> Gen<'_, 'a> {
     fn ascribe_place(&mut self, p: &Place, slots: &[u32]) {
         let Some(r) = self.pty(p) else { return };
         if slots.len() != places::nregions(self.cx.tcx, r.ty) as usize {
-            self.rep.unchecked(UNCHECKED_TYPE, self.cx.body.span, "unchecked: a type annotation borrowck can't follow");
+            // a type annotation borrowck can't follow
+            self.rep.unchecked(UNCHECKED_TYPE, self.cx.body.span);
             return;
         }
         let start = self.cx.pool.len() as u32;
@@ -497,7 +501,8 @@ impl<'a> Gen<'_, 'a> {
                 Operand::Const(_) => false,
             });
             if refs {
-                self.rep.unchecked(super::UNCHECKED_FNPTR, self.cx.body.span, "unchecked: a call through a fn pointer; its lifetimes are not related");
+                // a call through a fn pointer; its lifetimes are not related
+                self.rep.unchecked(super::UNCHECKED_FNPTR, self.cx.body.span);
             }
             return;
         };
@@ -514,7 +519,8 @@ impl<'a> Gen<'_, 'a> {
         }
         let Some(sig) = self.cx.sig(*f).filter(|s| s.refs.len() == nslots as usize && s.refs.iter().all(|&l| l <= s.count))
         else {
-            self.rep.unchecked(UNCHECKED_SIG, self.cx.body.span, "unchecked: a call to a function whose signature lifetimes are unknown");
+            // a call to a function whose signature lifetimes are unknown
+            self.rep.unchecked(UNCHECKED_SIG, self.cx.body.span);
             return;
         };
         // A generic callee: its signature for these argument types, which
@@ -537,7 +543,8 @@ impl<'a> Gen<'_, 'a> {
             let mut gtys = fd.params.clone();
             gtys.push(fd.ret);
             let Some(s) = places::subst_sig(tcx, sig.count, &sig.refs, &gtys, &ctys) else {
-                self.rep.unchecked(UNCHECKED_SIG, self.cx.body.span, "unchecked: a generic call whose types borrowck can't line up");
+                // a generic call whose types borrowck can't line up
+                self.rep.unchecked(UNCHECKED_SIG, self.cx.body.span);
                 return;
             };
             inst = s;
@@ -605,7 +612,8 @@ impl<'a> Gen<'_, 'a> {
         for (n, slots) in targs.iter().enumerate() {
             let Some(&Some((first, len))) = fresh.get(n) else { continue };
             if slots.len() != len as usize {
-                self.rep.unchecked(UNCHECKED_TYPE, self.cx.body.span, "unchecked: a type argument borrowck can't follow");
+                // a type argument borrowck can't follow
+                self.rep.unchecked(UNCHECKED_TYPE, self.cx.body.span);
                 continue;
             }
             for (j, &u) in slots.iter().enumerate() {

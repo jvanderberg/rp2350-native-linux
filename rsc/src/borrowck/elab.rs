@@ -373,9 +373,19 @@ impl Lower<'_> {
                             }
                         }
                     }
+                    // No entry: nothing moved out of the contents (sema
+                    // makes one for each such move), so they are there
+                    // exactly when the Box is (a `*b = v` gave them a path
+                    // of their own: bug 19). The Box goes whole, by its
+                    // own state.
                     None => {
-                        self.missing.get_or_insert(span);
-                        succ
+                        let own = self.state(p);
+                        let mut same = true;
+                        self.mp.each_desc(c, |d| same &= self.state(d) == own);
+                        if !same {
+                            self.missing.get_or_insert(span);
+                        }
+                        return self.shallow(place, p, succ, span);
                     }
                 };
                 let mut q = place;
@@ -589,7 +599,7 @@ mod tests {
                     // A move of a value with parts leaves its place
                     // uninitialized; of a scalar, a copy.
                     let v = self.get(p);
-                    if matches!(v, V::Agg(..) | V::Obj(_)) {
+                    if matches!(v, V::Agg(..) | V::Obj(_) | V::Box(..)) {
                         *Run::at(&mut self.locals[p.local.0 as usize], &p.proj) = V::Un;
                     }
                     v
@@ -752,7 +762,7 @@ mod tests {
                 let out = check(&c.tcx, &orig, &cfg);
                 assert!(!out.diags.iter().any(|d| d.level == Level::Error), "body {}: {:?}", i, out.diags);
                 let mut el = orig.clone();
-                elaborate(&mut c.tcx, &mut el, &out.drops);
+                assert!(elaborate(&mut c.tcx, &mut el, &out.drops).is_none(), "body {}: no box_free", i);
                 for k in 0..=6usize {
                     for bits in 0..1u32 << k {
                         let ch: Vec<bool> = (0..k).map(|j| bits >> j & 1 != 0).collect();
@@ -898,6 +908,45 @@ fn kept() -> () {{
         // conditional whole drop and the other field, reinit and kept the
         // whole Box.
         assert_eq!(case(&src), [0, 1, 2, 1, 1]);
+    }
+
+    #[test]
+    fn box_contents_assigned() {
+        // Bug 19: `*b = 7`, then `b` moved on one branch. The contents have
+        // a path of their own (the assignment) and the drop of `b` opens,
+        // but nothing was moved out of them (no box_free): the Box goes
+        // whole, by its flag.
+        let src = format!(
+            "{BOX_DECLS}
+fn new_boxi() -> Box<i32>;
+fn assigned() -> () {{
+    user mut _1: Box<i32>;
+    user _2: Box<i32>;
+    temp _3: bool;
+    bb0: {{
+        _1 = new_boxi() -> bb1;
+    }}
+    bb1: {{
+        (*_1) = const 7;
+        _3 = cond() -> bb2;
+    }}
+    bb2: {{
+        switchInt(copy _3) -> [0: bb4, otherwise: bb3];
+    }}
+    bb3: {{
+        _2 = move _1;
+        drop(_2) -> bb4;
+    }}
+    bb4: {{
+        drop(_1) -> bb5;
+    }}
+    bb5: {{
+        _0 = const ();
+        return;
+    }}
+}}"
+        );
+        assert_eq!(case(&src), [2]);
     }
 
     #[test]
