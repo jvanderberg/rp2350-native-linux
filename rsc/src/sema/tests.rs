@@ -2381,6 +2381,16 @@ fn self_ref_impl_lifetimes() {
     assert!(codes(ok).is_empty(), "{:?}", codes(ok));
 }
 
+/// G13: `I: ExactSizeIterator + DoubleEndedIterator` has one Item (their
+/// supertrait's); two unrelated traits' `Item`s stay apart (E0308).
+#[test]
+fn shared_super_assoc() {
+    let ok = "fn f<I: ExactSizeIterator + DoubleEndedIterator>(mut i: I) -> Option<I::Item> { let a = i.next_back(); if i.len() > 0 { i.next() } else { a } }\nfn g<I: ExactSizeIterator<Item = u8> + DoubleEndedIterator>(mut i: I) -> u8 { i.next_back().unwrap() }\nfn main() {}";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    let bad = "trait A { type Item; fn a(&self) -> Self::Item; }\ntrait B { type Item; fn b(&self) -> Self::Item; }\nfn g<T: A + B>(t: &T) { let mut x = t.a(); x = t.b(); }\nfn main() {}";
+    assert_eq!(codes(bad), ["E0308"]);
+}
+
 /// `as` between an integer and a thin raw pointer, both ways; a fat one
 /// (`*const [u8]`) is E0606, as in rustc.
 #[test]

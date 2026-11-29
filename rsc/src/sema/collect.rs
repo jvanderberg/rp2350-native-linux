@@ -1037,7 +1037,7 @@ impl Sema {
                 copy |= self.param_bounds(ast, bounds, t, sc, self_ty, file, gp.sp, &mut out);
                 k += 1;
                 if assoc {
-                    self.name_assoc(&mut out[from..], parent, &mut sc, base, &mut n);
+                    self.name_assoc(&mut out, from, parent, &mut sc, base, &mut n);
                 }
             }
         }
@@ -1076,7 +1076,7 @@ impl Sema {
                 let from = out.len();
                 copy |= self.param_bounds(ast, bounds, pt, sc, self_ty, file, sp, &mut out);
                 if assoc {
-                    self.name_assoc(&mut out[from..], parent, &mut sc, base, &mut n);
+                    self.name_assoc(&mut out, from, parent, &mut sc, base, &mut n);
                 }
             }
         }
@@ -1086,25 +1086,47 @@ impl Sema {
     /// Bounds `bs`' associated types (`T: Deref`'s Target): fresh
     /// parameters from `base + n`, after the written ones, named `T::Target`
     /// in `sc` (made a scope of its own under `parent` first).
-    fn name_assoc(&mut self, bs: &mut [Bound], parent: ScopeId, sc: &mut ScopeId, base: u32, n: &mut u32) {
-        for b in bs.iter_mut() {
-            for k in 0..b.args.len() {
-                if let TyKind::Param(h) = *self.kind(b.args[k]) {
-                    if h >= HOLE {
-                        if *sc == parent {
-                            let m = self.module_of(parent);
-                            *sc = self.new_scope(Some(parent), m);
-                        }
-                        let p = self.ty(TyKind::Param(base + *n));
-                        *n += 1;
-                        b.args[k] = p;
-                        let name = self.traits[b.tr as usize].assoc[(h - HOLE) as usize];
-                        let owner = self.assoc_owner(b, k);
-                        self.assoc_env.push((*sc, owner, name, p));
-                    }
+    fn name_assoc(&mut self, bs: &mut [Bound], from: usize, parent: ScopeId, sc: &mut ScopeId, base: u32, n: &mut u32) {
+        for i in from..bs.len() {
+            for k in 0..bs[i].args.len() {
+                let TyKind::Param(h @ HOLE..) = *self.kind(bs[i].args[k]) else { continue };
+                // G13: the same supertrait's associated type at another bound
+                // on the type (`I: ExactSizeIterator + DoubleEndedIterator`'s
+                // Item): its parameter, or the type written there
+                let key = (self.assoc_origin(bs[i].tr, k), self.assoc_owner(&bs[i], k));
+                let same = (0..bs.len()).flat_map(|j| (0..bs[j].args.len()).map(move |q| (j, q))).find(|&(j, q)| {
+                    !matches!(*self.kind(bs[j].args[q]), TyKind::Param(HOLE..)) && (self.assoc_origin(bs[j].tr, q), self.assoc_owner(&bs[j], q)) == key
+                });
+                if let Some((j, q)) = same {
+                    bs[i].args[k] = bs[j].args[q];
+                    continue;
+                }
+                if *sc == parent {
+                    let m = self.module_of(parent);
+                    *sc = self.new_scope(Some(parent), m);
+                }
+                let p = self.ty(TyKind::Param(base + *n));
+                *n += 1;
+                bs[i].args[k] = p;
+                let name = self.traits[bs[i].tr as usize].assoc[(h - HOLE) as usize];
+                self.assoc_env.push((*sc, key.1, name, p));
+            }
+        }
+    }
+
+    /// The trait and argument position that trait argument `k` of `tr`, an
+    /// associated type, is declared at: its own, or a supertrait's.
+    fn assoc_origin(&self, tr: u32, k: usize) -> (u32, usize) {
+        let ti = &self.traits[tr as usize];
+        let want = TyKind::Param(1 + k as u32);
+        if k >= (ti.declared + ti.own_assoc) as usize {
+            for s in ti.supers.iter() {
+                if let (Some(j), TyKind::Param(0)) = (s.args.iter().position(|&a| *self.kind(a) == want), self.kind(s.ty)) {
+                    return self.assoc_origin(s.tr, j);
                 }
             }
         }
+        (tr, k)
     }
 
     /// `T::Name` (ast type `t`) as a parameter's associated type, if it is one.
