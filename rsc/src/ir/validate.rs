@@ -137,6 +137,29 @@ impl<'a> V<'a> {
         }
     }
 
+    /// A move out of a Box's contents (through its `Proj::Deref`) needs that
+    /// Box's `box_frees` entry (sema provides one per T). Not checked in an
+    /// instance: mono clears its entries (the generic body had them).
+    fn box_moved(&mut self, p: &Place) {
+        let Some(bx) = self.tcx.lang.boxed else { return };
+        if self.tcx.fns.get(self.b.func.0 as usize).is_some_and(|f| f.instance_of.is_some()) {
+            return;
+        }
+        for k in 0..p.proj.len() {
+            if p.proj[k] != Proj::Deref {
+                continue;
+            }
+            let q = Place { local: p.local, proj: p.proj[..k].to_vec() };
+            if let Some(t) = self.place_ty(&q) {
+                if let TyKind::Adt(a, args) = self.tcx.kind(t) {
+                    if *a == bx && !self.b.box_frees.iter().any(|(u, _)| Some(u) == args.first()) {
+                        self.fail("a move out of a Box's contents with no box_frees entry");
+                    }
+                }
+            }
+        }
+    }
+
     /// The type of a place, checking each projection.
     fn place_ty(&mut self, p: &Place) -> Option<TyId> {
         let b = self.b;
@@ -151,6 +174,8 @@ impl<'a> V<'a> {
             let k = tcx.kind(t).clone();
             match (*x, k) {
                 (Proj::Deref, TyKind::Ref(_, i)) | (Proj::Deref, TyKind::RawPtr(_, i)) => t = i,
+                // a Box's contents (Lang::boxed)
+                (Proj::Deref, TyKind::Adt(a, args)) if Some(a) == tcx.lang.boxed && args.len() == 1 => t = args[0],
                 (Proj::Field(n), TyKind::Tuple(ts)) if var.is_none() => match ts.get(n as usize) {
                     Some(&x) => t = x,
                     None => {
@@ -243,6 +268,9 @@ impl<'a> V<'a> {
     }
 
     fn op_ty(&mut self, o: &Operand) -> Option<TyId> {
+        if let Operand::Move(p) = o {
+            self.box_moved(p);
+        }
         match o {
             Operand::Copy(p) | Operand::Move(p) => self.place_ty(p),
             Operand::Const(c) => {

@@ -211,6 +211,10 @@ impl<'a> Printer<'a> {
                     t = *i;
                     var = None;
                 }
+                (Proj::Deref, TyKind::Adt(a, args)) if Some(*a) == self.tcx.lang.boxed => {
+                    t = args[0];
+                    var = None;
+                }
                 (Proj::Field(n), TyKind::Tuple(ts)) => {
                     t = ts[n as usize];
                     var = None;

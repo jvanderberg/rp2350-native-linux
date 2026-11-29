@@ -312,6 +312,7 @@ pub fn place_ty(tcx: &mut Tcx, b: &Body, p: &crate::ir::Place) -> TyId {
     for x in p.proj.iter() {
         t = match (*x, tcx.kind(t).clone()) {
             (Proj::Deref, TyKind::Ref(_, i)) | (Proj::Deref, TyKind::RawPtr(_, i)) => i,
+            (Proj::Deref, TyKind::Adt(a, args)) if Some(a) == tcx.lang.boxed => args[0],
             (Proj::Field(n), TyKind::Tuple(ts)) => ts[n as usize],
             (Proj::Field(n), TyKind::Adt(a, args)) => tcx.field_ty(a, &args, variant, n),
             (Proj::Index(_) | Proj::ConstIndex { .. }, TyKind::Array(e, _) | TyKind::Slice(e)) => e,
