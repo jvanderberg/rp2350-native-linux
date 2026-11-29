@@ -50,7 +50,10 @@ REPO = os.path.dirname(R)
 FOUND = os.path.join(HERE, "found")
 WORK = os.path.join(R, "target", "harness")
 T = "armv7-unknown-linux-musleabi"
-ORACLE_FLAGS = ["--edition", "2021", "--target", T, "-C", "overflow-checks=on", "-C", "debuginfo=0", "-A", "warnings"]
+# panic=abort: rsc doesn't unwind, so a panic runs no destructors; with
+# unwind the oracle would print the drops of everything live at the panic
+ORACLE_FLAGS = ["--edition", "2021", "--target", T, "-C", "overflow-checks=on", "-C", "debuginfo=0", "-A", "warnings",
+                "-C", "panic=abort"]
 LINK_FLAGS = ["-C", "linker=rust-lld", "-C", "linker-flavor=ld.lld", "-C", "link-self-contained=yes", "-C", "target-feature=+crt-static"]
 
 sys.path.insert(0, HERE)
@@ -72,6 +75,13 @@ def toolchain():
     with open(os.path.join(REPO, "rust-toolchain.toml")) as f:
         m = re.search(r'^channel *= *"(.*)"', f.read(), re.M)
     return m.group(1)
+
+
+class EnvError(Exception):
+    """The container or the volume failed (full disk, permissions): not rsc's fault."""
+
+
+ENV_ERR = re.compile(r"could not write|No space left|Permission denied|Read-only file system")
 
 
 class Container:
@@ -167,14 +177,38 @@ class Runner:
             if run and any(r["oracle_ok"] for r in results.values()):
                 self.start()
                 self.container.run(d, self.rsrt)
+                bad = 0
                 for name, r in results.items():
-                    r["oracle_run"] = compare.run_result(os.path.join(d, "oracle", name)) if r["oracle_ok"] else None
+                    r["oracle_run"] = oracle_result(os.path.join(d, "oracle", name)) if r["oracle_ok"] else None
                     base = os.path.join(d, "cand", name)
                     r["cand_run"] = compare.run_result(base)
                     r["cand_lerr"] = compare.read(base + ".lerr")
+                    if r["cand_lerr"] and ENV_ERR.search(r["cand_lerr"]):
+                        bad += 1
+                if bad:
+                    raise EnvError("%d links failed in the container: %s" % (bad, next(
+                        r["cand_lerr"] for r in results.values() if r.get("cand_lerr") and ENV_ERR.search(r["cand_lerr"])).strip()))
             return results
         finally:
             shutil.rmtree(d, ignore_errors=True)
+
+
+def oracle_result(base):
+    """compare.run_result, with panic=abort's SIGABRT after a panic message counted as 101."""
+    st = compare.read(base + ".status")
+    if st is None:
+        return None
+    err = (compare.read(base + ".stderr", "rb") or b"").decode("utf-8", "replace")
+    if int(st.strip()) == 134 and compare.PANIC_RE.search(err):
+        out = (compare.read(base + ".stdout", "rb") or b"").decode("utf-8", "replace")
+        return out, compare.outcome(101, err)
+    return compare.run_result(base)
+
+
+def shape(line):
+    """A stdout line's shape: its first words, numbers as N."""
+    line = re.sub(r"-?\d+(?:\.\d+)?(?:e-?\d+)?|inf|NaN", "N", line or "")
+    return " ".join(line.split()[:3])
 
 
 def norm_msg(s):
@@ -223,34 +257,28 @@ def classify(r):
         lerr = (r.get("cand_lerr") or "").strip()
         return "link-fail", norm_msg(lerr.splitlines()[-1] if lerr else "no candidate run")[:120], lerr[-300:]
     ok, oc = compare.outcome_key(o[1]), compare.outcome_key(c[1])
-    if ok != oc and SKIP_KNOWN:
-        k = known_bug(r, ok, oc)
-        if k:
-            return "known", k, "want %s, got %s" % (o[1], c[1])
     if ok != oc:
         if oc.startswith("class=other") and not ok.startswith("class=other"):
             return "cand-crash", "%s vs %s" % (ok.split()[0], c[1]), "want %s, got %s" % (o[1], c[1])
-        return "wrong-outcome", "%s vs %s" % (ok.split()[0], oc.split()[0]), "want %s, got %s" % (o[1], c[1])
+        # the signature: the classes, and whether a panic moved within its line
+        m1, m2 = re.search(r"panic=(\d+):", ok), re.search(r"panic=(\d+):", oc)
+        where = " same-line" if m1 and m2 and m1.group(1) == m2.group(1) else ""
+        return "wrong-outcome", "%s vs %s%s" % (ok.split()[0], oc.split()[0], where), "want %s, got %s" % (o[1], c[1])
     why = compare.stdout_equal(o[0], c[0])
     if why:
-        return "wrong-output", "", why
+        m = re.match(r"line \d+: (?:want )?(.*?),? (?:vs|got) (.*)$", why)
+        sig = "%s / %s" % (shape(eval_str(m.group(1))), shape(eval_str(m.group(2)))) if m else ""
+        return "wrong-output", sig, why
     return None, "", ""
 
 
-SKIP_KNOWN = True
-
-
-def known_bug(r, ok, oc):
-    """A reported bug that would hide others: its name, or None (fuzz.py --no-known keeps them)."""
-    m1 = re.search(r"panic=(\d+):(\d+)", ok)
-    m2 = re.search(r"panic=(\d+):(\d+)", oc)
-    if m1 and m2 and m1.group(1) == m2.group(1):
-        line = r["src"].split("\n")[int(m1.group(1)) - 1]
-        c1, c2 = int(m1.group(2)), int(m2.group(2))
-        # rustc's span of a parenthesized expression includes the parentheses; rsc's doesn't
-        if c2 > c1 and set(line[c1 - 1:c2 - 1]) == {"("}:
-            return "paren-col"
-    return None
+def eval_str(r):
+    """A repr()'d string from compare.stdout_equal's message (None for a missing line)."""
+    try:
+        import ast
+        return ast.literal_eval(r)
+    except (ValueError, SyntaxError):
+        return r
 
 
 NEEDS_RUN = ("link-fail", "cand-crash", "wrong-outcome", "wrong-output")
@@ -281,15 +309,16 @@ def slug(cls, sig):
 
 
 def save(cls, sig, detail, seed, opts, src, minimal, runner):
-    d = os.path.join(FOUND, slug(cls, sig) if cls in ("rsc-reject", "rsc-crash", "rsc-unsupported", "link-fail", "gen-invalid")
-                     else "%s-%s" % (cls, seed))
+    d = os.path.join(FOUND, slug(cls, sig))
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "seeds.txt"), "a") as f:
         f.write("%s %s\n" % (seed, opts))
     if minimal is None and os.path.exists(os.path.join(d, "min.rs")):
         return d
-    with open(os.path.join(d, "orig.rs"), "w") as f:
-        f.write(src)
+    if minimal is None:
+        # (with a reduction the seed regenerates it: only min.rs is kept)
+        with open(os.path.join(d, "orig.rs"), "w") as f:
+            f.write(src)
     if minimal is not None:
         with open(os.path.join(d, "min.rs"), "w") as f:
             f.write(minimal)
@@ -312,9 +341,9 @@ def save(cls, sig, detail, seed, opts, src, minimal, runner):
 
 
 def known(cls, sig):
-    if cls not in ("rsc-reject", "rsc-crash", "rsc-unsupported", "link-fail", "gen-invalid"):
-        return False
-    return os.path.exists(os.path.join(FOUND, slug(cls, sig), "min.rs"))
+    """Already reduced (or, for gen-invalid, saved): only its seed is recorded."""
+    d = os.path.join(FOUND, slug(cls, sig))
+    return os.path.exists(os.path.join(d, "min.rs")) or (cls == "gen-invalid" and os.path.exists(os.path.join(d, "orig.rs")))
 
 
 def main(argv):
@@ -327,16 +356,14 @@ def main(argv):
     ap.add_argument("--size", type=float, default=1.0)
     ap.add_argument("--hazard", type=float, default=None)
     ap.add_argument("--m5", action="store_true")
+    ap.add_argument("--drop", type=int, default=None, help="1: non-Copy types, moves and Drop in every program, 0: none (default: half)")
     ap.add_argument("--no-reduce", action="store_true")
     ap.add_argument("--max-reduce", type=int, default=20, help="reductions per session")
     ap.add_argument("--reduce", metavar="FILE")
     ap.add_argument("--check", nargs="+", metavar="FILE")
-    ap.add_argument("--no-known", action="store_true", help="don't filter the known bugs (known_bug)")
     ap.add_argument("--rsc-flags", default=os.environ.get("RSC_FLAGS", ""))
     a = ap.parse_args(argv[1:])
 
-    global SKIP_KNOWN
-    SKIP_KNOWN = not a.no_known
     runner = Runner(a.jobs, a.rsc_flags.split())
     try:
         if a.check:
@@ -359,11 +386,15 @@ def main(argv):
             print("wrote %s (%d lines)" % (out, m.count("\n")))
             return 0
         return fuzz(a, runner)
+    except EnvError as e:
+        print("environment: %s: stopping" % e, flush=True)
+        return 3
     finally:
         runner.close()
 
 
 def fuzz(a, runner):
+    rev = subprocess.run(["git", "-C", HERE, "log", "-1", "--format=%h", "--", "gen.py"], stdout=subprocess.PIPE, text=True).stdout.strip()
     seed = a.seed if a.seed is not None else int(time.time()) % 10 ** 7 * 1000
     t0 = time.time()
     done = 0
@@ -377,25 +408,34 @@ def fuzz(a, runner):
         b = a.batch if a.n is None else min(a.batch, a.n - done)
         seeds = list(range(seed, seed + b))
         seed += b
-        opts = "--size %s%s%s" % (a.size, "" if a.hazard is None else " --hazard %s" % a.hazard, " --m5" if a.m5 else "")
-        srcs = {s: gen.Gen(s, a.size, a.hazard, a.m5).generate() for s in seeds}
+        opts = "--size %s%s%s%s (gen.py of %s)" % (a.size, "" if a.hazard is None else " --hazard %s" % a.hazard, " --m5" if a.m5 else "",
+                                                 "" if a.drop is None else " --drop %d" % a.drop, rev)
+        srcs = {s: gen.Gen(s, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop)).generate() for s in seeds}
         tb = time.time()
-        res = runner.evaluate([("s%d" % s, srcs[s]) for s in seeds])
+        for attempt in range(4):
+            try:
+                if shutil.disk_usage(WORK).free < 2 << 30:
+                    raise EnvError("under 2 GiB free on the host for %s" % WORK)
+                res = runner.evaluate([("s%d" % s, srcs[s]) for s in seeds])
+                break
+            except EnvError as e:
+                print("environment: %s; retrying in 60 s" % e, flush=True)
+                if attempt == 3:
+                    print("environment: giving up", flush=True)
+                    return 3
+                time.sleep(60)
         for s in seeds:
             c, sig, det = classify(res["s%d" % s])
             counts[c or "agree"] = counts.get(c or "agree", 0) + 1
-            if c is None or c in ("skip", "known"):
+            if c is None or c == "skip":
                 continue
             print("seed %d: %s %s | %s" % (s, c, sig, (det.splitlines() or [""])[0][:160]), flush=True)
-            if c == "gen-invalid":
-                save(c, sig, det, s, opts, srcs[s], None, runner)
-                continue
             if known(c, sig):
                 save(c, sig, det, s, opts, srcs[s], None, runner)
                 print("  known: %s" % slug(c, sig))
                 continue
             minimal = None
-            if not a.no_reduce and reduced < a.max_reduce:
+            if c != "gen-invalid" and not a.no_reduce and reduced < a.max_reduce:
                 reduced += 1
                 tr = time.time()
                 minimal = reducer.reduce(srcs[s], interesting_fn(runner, c, sig), log=lambda x: print("  " + x, flush=True))
