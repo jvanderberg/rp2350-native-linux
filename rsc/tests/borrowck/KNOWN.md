@@ -39,6 +39,11 @@ binding's type to its projection of the annotation, invariantly (`ref
 y`'s under its reference). Per-binding user-type projections, dropped
 for text (~800 B; H's tuple-pattern walk, 09b7933).
 
+`rustc_nll_relate_tys_var_appears_twice` (E0597): `let x:
+DoubleCell<_> = make_cell(&b)` with `type DoubleCell<A> = Cell<(A,
+A)>`: the alias's `_` used twice makes the two lifetimes one (with
+`'static`), but the annotation with an inference hole isn't ascribed.
+
 ### A const's block initializer (E)
 
 `rustc_borrowck_borrowck_fn_in_const_c` (E0713, `return &local.inner;`
@@ -88,7 +93,9 @@ impl's `&'static ()`. The annotation's lifetimes don't reach borrowck.
   SigRegions give the result fresh lifetimes, not the environment's slots
   (contract 4.3: `|| &x` returns the capture's lifetime). `let c = || &g;
   let r = c(); g = 2; r;` is accepted (rustc E0506), and so is
-  `rustc_borrowck_issue_58776_borrowck_scans_children`.
+  `rustc_borrowck_issue_58776_borrowck_scans_children`, and so is
+  `rustc_lifetimes_return_reference_local_variable_13497`
+  (`local.iter().map(|l| l.trim()).collect()` returned: E0515).
 - Capture kinds: `&uniq` for a deref of a `&T` (`|| set(&mut *x)`, x:
   `&isize`) and for a bare immutable local (`|| x = 1`); rustc's is a
   `&mut` (E0596/E0594). Borrowck checks a unique capture's place as a
@@ -115,6 +122,19 @@ Self's slots shared, the call relates the operands (invariantly under
 operands of a pointer BinOp, 4dc0e2e, fired only inside `rs.eq.N`, where
 those unrelated lifetimes made every `==` on a pointer to a reference a
 false reject, G17: reverted.)
+
+### Trait calls on a generic Self (S)
+
+`rustc_borrowck_clone_on_ref` (`fn foo<T>`: `for v in list.iter() {
+cloned_items.push(v.clone()) } list.push(..)`): E0502. In a generic
+body a trait method call whose Self has a type parameter stays
+`Callee::Trait` of the declaration even when the impl is already
+selectable (`Iter<T>: Iterator`), so `next` returns `Option<Self::Item>`
+with `Item`'s lifetimes fresh, not the impl's `&'a T` tied to `Iter<'a,
+T>`: what `next` yields borrows nothing. Borrowck has no impl table
+(Tcx), so the fix is sema's: give the selected impl method (as
+`Callee::Generic`) when Self's impl is known. A miss only. The same
+loop over a concrete `Vec<i32>` is caught.
 
 ### Annotations on paths (S)
 
@@ -172,13 +192,16 @@ expression's or a UFCS path's type arguments aren't ascribed.
     higher-ranked or not: a closure returning its parameter where the
     bound says the result can't name it (`rustc_regions_regions_escape_method`,
     `_escape_via_trait_or_not`, `_infer_call_3`, `_ret_borrowed`,
-    `rustc_nll_issue_52534`, `rustc_nll_issue_58053`), and one `|y| y`
+    `rustc_nll_issue_52534`, `rustc_nll_issue_58053`,
+    `rustc_closures_return_value_lifetime_error`'s `max_by_key(|(_, v)|
+    v)`), and one `|y| y`
     called with two lifetimes (`rustc_nll_issue_48697`,
     `rustc_nll_promoted_closure_pair`, E0515);
   - codes: E0596 where rustc says E0594 for a capture that the body
     assigns (rather than borrows); and E0373 for a closure assigned to an
-    outer variable in a block (`f = || x;`), where rustc says E0597
-    (`rustc_nll_closure_borrow_spans`), since the IR doesn't tell that
+    outer variable in a block (`f = || x;`) or pushed out of a loop body
+    (`fs.push(|| y)`), where rustc says E0597
+    (`rustc_nll_closure_borrow_spans`, `err_for_closure_captures_item`), since the IR doesn't tell that
     from a block whose value is the closure (E0373 there).
 - `rustc_borrowck_fn_ptr_lifetime_mismatch_with_impl_trait_arg`: a fn
   pointer's lifetimes (no slots), as the casts above.
