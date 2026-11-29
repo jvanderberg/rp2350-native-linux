@@ -531,10 +531,8 @@ impl<'a> Ck<'a> {
         };
         if let Some(k) = op {
             let v = self.inf.new_var(VarKind::Gen);
-            for b in self.s.opaques[k].1.clone() {
-                let ba = b.args.iter().map(|&x| if matches!(self.s.tcx.kind(x), TyKind::Param(super::traits::HOLE..)) { self.inf.new_var(VarKind::Gen) } else { x }).collect();
-                self.obligs.push((self.ast[body].sp, v, b.tr, ba));
-            }
+            let bs = self.s.opaques[k].1.clone();
+            self.bound_obligs(self.ast[body].sp, Some(v), &bs, &[]);
             self.ret = v;
         }
         let ret = self.ret;
@@ -1234,11 +1232,8 @@ impl<'a> Ck<'a> {
     fn adt_new(&mut self, sp: Sp, a: AdtId) -> (TyId, Vec<TyId>) {
         let (t, args) = self.adt_fresh(a);
         if let Some(k) = self.s.adt_bounds.iter().position(|x| x.0 == a) {
-            for b in self.s.adt_bounds[k].1.clone() {
-                let bt = self.s.tcx.subst(b.ty, &args);
-                let ba = b.args.iter().map(|&x| if matches!(self.s.tcx.kind(x), TyKind::Param(super::traits::HOLE..)) { self.inf.new_var(VarKind::Gen) } else { self.s.tcx.subst(x, &args) }).collect();
-                self.obligs.push((sp, bt, b.tr, ba));
-            }
+            let bs = self.s.adt_bounds[k].1.clone();
+            self.bound_obligs(sp, None, &bs, &args);
         }
         let cp = self.s.adtinfo[a.0 as usize].copy_params;
         for (k, &x) in args.iter().enumerate() {
@@ -1247,6 +1242,17 @@ impl<'a> Ck<'a> {
             }
         }
         (t, args)
+    }
+
+    /// Bounds `bs` at `args` as obligations (on `on` instead of each
+    /// bound's type, if given); an associated type a bound leaves open
+    /// (a hole) is a fresh variable.
+    fn bound_obligs(&mut self, sp: Sp, on: Option<TyId>, bs: &[super::traits::Bound], args: &[TyId]) {
+        for b in bs {
+            let bt = on.unwrap_or_else(|| self.s.tcx.subst(b.ty, args));
+            let ba = b.args.iter().map(|&x| if matches!(self.s.tcx.kind(x), TyKind::Param(super::traits::HOLE..)) { self.inf.new_var(VarKind::Gen) } else { self.s.tcx.subst(x, args) }).collect();
+            self.obligs.push((sp, bt, b.tr, ba));
+        }
     }
 
     /// `Adt(a, args)`, the written `args` followed by fresh variables for
