@@ -1,0 +1,7 @@
+1060302 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of aae7e52)
+1060472 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of aae7e52)
+1060505 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of aae7e52)
+1061065 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of aae7e52)
+1061134 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of aae7e52)
+1061505 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of aae7e52)
+1061631 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of aae7e52)
