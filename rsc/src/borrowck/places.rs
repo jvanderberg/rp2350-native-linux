@@ -67,6 +67,46 @@ pub fn ref_outlives(tcx: &Tcx, t: TyId, off: u32, out: &mut Vec<(u32, u32, u32)>
     }
 }
 
+/// The outlives a type's well-formedness declares, as slot pairs (sup,
+/// sub) from `off` (u32::MAX for 'static): each `&'x T`'s (T's slots
+/// outlive x, as `ref_outlives`) and each ADT's declared bounds (`struct
+/// Foo<'a, 'b: 'a>`), not what its fields would imply.
+pub fn declared_wf(tcx: &Tcx, t: TyId, off: u32, out: &mut Vec<(u32, u32)>) {
+    let mut refs = Vec::new();
+    ref_outlives(tcx, t, off, &mut refs);
+    for (x, lo, hi) in refs {
+        out.extend((lo..hi).map(|j| (j, x)));
+    }
+    adt_bounds(tcx, t, off, out);
+}
+
+fn adt_bounds(tcx: &Tcx, t: TyId, off: u32, out: &mut Vec<(u32, u32)>) {
+    match tcx.kind(t) {
+        TyKind::Ref(_, x) => adt_bounds(tcx, *x, off + 1, out),
+        TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => adt_bounds(tcx, *x, off, out),
+        TyKind::Tuple(ts) => {
+            let mut o = off;
+            for &x in ts {
+                adt_bounds(tcx, x, o, out);
+                o += nregions(tcx, x);
+            }
+        }
+        TyKind::Adt(a, ts) => {
+            let lt = lifetimes(tcx, *a);
+            if let Some(ar) = tcx.adt_regions(*a).filter(|_| lt > 0) {
+                let slot = |l: u32| if l == 0 { u32::MAX } else { off + l - 1 };
+                out.extend(ar.bounds.iter().map(|&(x, y)| (slot(x), slot(y))));
+            }
+            let mut o = off + lt;
+            for &x in ts {
+                adt_bounds(tcx, x, o, out);
+                o += nregions(tcx, x);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The number of lifetime parameters of an ADT (its first slots).
 #[inline(always)]
 pub fn lifetimes(tcx: &Tcx, a: crate::ty::AdtId) -> u32 {

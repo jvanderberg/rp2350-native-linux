@@ -501,7 +501,7 @@ impl<'a> Gen<'_, 'a> {
         let nparams = slots_of(tcx, &fd.params);
         let nslots = nparams + places::nregions(tcx, fd.ret);
         let generic = fd.params.iter().chain([&fd.ret]).any(|&t| places::has_param(tcx, t));
-        if nslots == 0 && !generic && asc.is_none() {
+        if nslots == 0 && !generic && asc.is_none() && self.cx.sig(*f).is_none_or(|s| s.self_ty.is_none()) {
             return;
         }
         let Some(sig) = self.cx.sig(*f).filter(|s| s.refs.len() == nslots as usize && s.refs.iter().all(|&l| l <= s.count))
@@ -603,6 +603,27 @@ impl<'a> Gen<'_, 'a> {
             for (j, &u) in slots.iter().enumerate() {
                 if let Some(t) = self.written(u) {
                     self.equate(inst(first + j as u32), t);
+                }
+            }
+        }
+        // A method's impl self type must be well-formed for the lifetimes
+        // instantiated here (`Foo::xmute(u)` with `Foo<'a, 'b: 'a>`): its
+        // ADTs' declared bounds and its references' outlives, nothing a
+        // field would imply (conservative: no constraint rustc might not
+        // have on these inference variables).
+        if let Some((t, slots)) = &sig.self_ty {
+            if slots.len() == places::nregions(tcx, *t) as usize && slots.iter().all(|&l| l <= sig.count) {
+                let mut wf = Vec::new();
+                places::declared_wf(tcx, *t, 0, &mut wf);
+                let at = |s: u32| if s == u32::MAX { STATIC } else { inst(slots[s as usize]) };
+                for (a, b) in wf {
+                    let (a, b) = (at(a), at(b));
+                    if a != b && a != STATIC {
+                        self.out.cons.push((a, b));
+                        if b == STATIC {
+                            self.out.to_static.push(a);
+                        }
+                    }
                 }
             }
         }
@@ -1315,6 +1336,14 @@ pub fn check_universal(cx: &Cx, v: &Values, rep: &mut Report) {
         implied(tcx, &cx.pool, cx.local_rty[i], &mut known, cx.univ, IMPLIED_DEPTH);
     }
     implied(tcx, &cx.pool, cx.local_rty[0], &mut known, cx.univ, IMPLIED_DEPTH);
+    // A method's: its impl's self type, as a parameter's (`impl<'a, 'b>
+    // Foo<'a, 'b>` with `Foo`'s `'b: 'a`, declared or from its fields).
+    if let Some((t, slots)) = &sig.self_ty {
+        if slots.len() == places::nregions(tcx, *t) as usize {
+            let pool: Vec<u32> = slots.iter().map(|&l| if l == 0 { STATIC } else if l < cx.univ { l } else { NONE }).collect();
+            implied(tcx, &pool, Rty { ty: *t, src: Src::Pool(0), off: 0 }, &mut known, cx.univ, IMPLIED_DEPTH);
+        }
+    }
     // Transitive closure (u is small).
     for k in 0..u {
         for a in 0..u {
