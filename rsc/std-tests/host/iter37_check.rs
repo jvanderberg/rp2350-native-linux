@@ -184,5 +184,30 @@ fn main() {
         assert_eq!(r(s.or_else(|e| if e > 0 { SResult::Ok(e as i32) } else { SResult::Err("zero") })), x.or_else(|e| if e > 0 { Ok(e as i32) } else { Err("zero") }));
         n += 6;
     }
+    // G43: once, repeat, empty against core's
+    for sched in [0u32, 0xffff, 0x5555] {
+        assert_eq!(drain_s(stdlite::iter::once(5u8), sched), drain_c(std::iter::once(5u8), sched));
+        assert_eq!(drain_s(stdlite::iter::empty::<u8>(), sched), drain_c(std::iter::empty::<u8>(), sched));
+        n += 2;
+    }
+    let mut ra = stdlite::iter::repeat(3u16);
+    let mut rb = std::iter::repeat(3u16);
+    for k in 0..5 {
+        assert_eq!((o(ra.next()), o(ra.nth(k * 1000)), o(SDe::next_back(&mut ra))), (rb.next(), rb.nth(k * 1000), rb.next_back()));
+        let (lo, hi) = SIter::size_hint(&ra);
+        assert_eq!((lo, o(hi)), rb.size_hint());
+        n += 1;
+    }
+    for len in 0..9usize {
+        let a: stdlite::vec::Vec<u32> = SIter::collect(SIter::take(stdlite::iter::repeat(9u32), len));
+        let b: Vec<u32> = std::iter::repeat(9u32).take(len).collect();
+        assert_eq!((a.as_slice(), a.capacity()), (&b[..], b.capacity()));
+        let mut a = stdlite::vec::Vec::new();
+        SExtend::extend(&mut a, stdlite::iter::once(1u32));
+        let mut b = Vec::new();
+        b.extend(std::iter::once(1u32));
+        assert_eq!((a.len(), a.capacity()), (b.len(), b.capacity()));
+        n += 2;
+    }
     println!("iter37_check: {} cases", n);
 }

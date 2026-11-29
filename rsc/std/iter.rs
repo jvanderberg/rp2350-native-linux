@@ -1532,6 +1532,104 @@ impl<'a> Sum<&'a f64> for f64 { fn sum<I: Iterator<Item = &'a f64>>(iter: I) -> 
 impl Product for f64 { fn product<I: Iterator<Item = f64>>(iter: I) -> f64 { product_of(iter, 1.0) } }
 impl<'a> Product<&'a f64> for f64 { fn product<I: Iterator<Item = &'a f64>>(iter: I) -> f64 { product_of(Copied { it: iter }, 1.0) } }
 
+// ---- G43: once, repeat, empty ----
+
+/// `iter::once(x)`: x, once (TrustedLen, DE and ExactSize, as core's).
+pub fn once<T>(value: T) -> Once<T> {
+    Once { inner: Option::Some(value) }
+}
+
+pub struct Once<T> {
+    inner: Option<T>,
+}
+
+impl<T> Iterator for Once<T> {
+    type Item = T;
+    fn __rsc_spec() -> u8 {
+        1
+    }
+    fn next(&mut self) -> Option<T> {
+        self.inner.take()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = if self.inner.is_some() { 1 } else { 0 };
+        (n, Some(n))
+    }
+}
+
+impl<T> DoubleEndedIterator for Once<T> {
+    fn next_back(&mut self) -> Option<T> {
+        self.inner.take()
+    }
+}
+
+impl<T> ExactSizeIterator for Once<T> {}
+
+/// `iter::repeat(x)`: clones of x, without end (TrustedLen with no upper
+/// bound, as core's: so `repeat(x).take(n)` collects to exactly n).
+pub fn repeat<T: Clone>(elt: T) -> Repeat<T> {
+    Repeat { element: elt }
+}
+
+pub struct Repeat<A> {
+    element: A,
+}
+
+impl<A: Clone> Iterator for Repeat<A> {
+    type Item = A;
+    fn __rsc_spec() -> u8 {
+        1
+    }
+    fn next(&mut self) -> Option<A> {
+        Some(self.element.clone())
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (usize::MAX, None)
+    }
+    /// core's: one clone, whatever n is.
+    fn nth(&mut self, n: usize) -> Option<A> {
+        let _ = n;
+        Some(self.element.clone())
+    }
+}
+
+impl<A: Clone> DoubleEndedIterator for Repeat<A> {
+    fn next_back(&mut self) -> Option<A> {
+        Some(self.element.clone())
+    }
+}
+
+/// `iter::empty()`: nothing. (rsc has no PhantomData: an always-None
+/// Option holds T.)
+pub fn empty<T>() -> Empty<T> {
+    Empty { _t: None }
+}
+
+pub struct Empty<T> {
+    _t: Option<T>,
+}
+
+impl<T> Iterator for Empty<T> {
+    type Item = T;
+    fn __rsc_spec() -> u8 {
+        1
+    }
+    fn next(&mut self) -> Option<T> {
+        None
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(0))
+    }
+}
+
+impl<T> DoubleEndedIterator for Empty<T> {
+    fn next_back(&mut self) -> Option<T> {
+        None
+    }
+}
+
+impl<T> ExactSizeIterator for Empty<T> {}
+
 // ---- Range and Step ----
 
 /// `a..b`. rsc's `for` over a range expression is compiler-lowered (no
