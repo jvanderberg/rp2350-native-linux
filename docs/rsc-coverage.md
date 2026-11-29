@@ -533,6 +533,10 @@ Areas are listed by how common their items are overall.
 
 #### 20. macro_rules (`macros/`)
 
+Out of scope (the user's decision, 2026-11-29): these 4 probes are
+`//@ by-design:` and count as unsupported by design. Built-in macros stay
+in their own areas.
+
 | Probe | Rank | Item | Source |
 |---|---|---|---|
 | simple | 3 | a `macro_rules!` with one `$x:expr` arm | Book 19.5 |
@@ -608,10 +612,10 @@ the plan head.
 | ptr | 13 | 9 | 1 | 0 | 3 | 0 | 11 | 1 |
 | coll | 6 | 0 | 0 | 0 | 6 | 0 | 0 | 6 |
 | modules | 10 | 8 | 0 | 2 | 0 | 0 | 8 | 2 |
-| macros | 4 | 0 | 0 | 4 | 0 | 0 | 0 | 4 |
+| macros | 4 | 0 | 0 | 0 | 0 | 4 | 0 | 0 |
 | advanced | 6 | 1 | 0 | 4 | 1 | 0 | 2 | 4 |
 | design | 7 | 0 | 0 | 0 | 0 | 7 | 0 | 0 |
-| **total** | **358** | **196** | **1** | **44** | **110** | **7** | **234** | **116** |
+| **total** | **358** | **196** | **1** | **40** | **110** | **11** | **234** | **112** |
 
 ### 2.2 By rank
 
@@ -619,9 +623,9 @@ the plan head.
 |---|---|---|---|---|---|---|---|---|---|
 | 1 | 98 | 75 | 0 | 7 | 16 | 0 | 77% | 86 | 88% |
 | 2 | 155 | 82 | 0 | 14 | 57 | 2 | 53% | 102 | 66% |
-| 3 | 82 | 35 | 0 | 16 | 27 | 4 | 43% | 41 | 50% |
-| 4 | 23 | 4 | 1 | 7 | 10 | 1 | 17% | 5 | 22% |
-| **all** | **358** | **196** | **1** | **44** | **110** | **7** | **55%** | **234** | **65%** |
+| 3 | 82 | 35 | 0 | 13 | 27 | 7 | 43% | 41 | 50% |
+| 4 | 23 | 4 | 1 | 6 | 10 | 2 | 17% | 5 | 22% |
+| **all** | **358** | **196** | **1** | **40** | **110** | **11** | **55%** | **234** | **65%** |
 
 ### 2.3 Reading it
 
@@ -629,7 +633,7 @@ the plan head.
   of 10, basics 20 of 22, patterns 19 of 22, control 9 of 10, ownership 9
   of 10 and fmt 16 of 20.
 - **Most failures are std surface, not the compiler.**
-  - 110 of the plan head's 154 rejects are missing std items.
+  - 110 of the plan head's 150 rejects are missing std items.
   - The biggest hole was `str`'s iteration and splitting methods (36
     probes, nine of them rank 1). Section 3.7.1 on rsc6/std closes most of
     it: the preview works on 38 more probes than the head, and makes none
@@ -706,13 +710,13 @@ probes in brackets. Preview is what's left in the preview.
 | 21 | `std::error::Error` | `use std::error::Error; #[derive(Debug)] struct E; impl std::fmt::Display for E { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "e") } } impl Error for E {} fn main() {}` | std | L (+S: "this standard library trait is not supported") | S | 2 (0) | open | `Box<dyn Error>` also needs 3.4 |
 | 22 | **G36**: `VecDeque` | `use std::collections::VecDeque; fn main() { let mut q = VecDeque::new(); q.push_back(1); println!("{:?}", q.pop_front()); }` | std | L | M | 1 (0) | open | routed. Every BFS |
 | 23 | `BTreeMap` / `BTreeSet` (`range`, `first_key_value`, ordered iteration) | `use std::collections::BTreeMap; fn main() { let mut m = BTreeMap::new(); m.insert(2, 'b'); m.insert(1, 'a'); println!("{:?}", m); }` | std | L | L (M as a sorted Vec) | 4 (0) | open | a sorted Vec matches rustc's observable behaviour |
-| 24 | `macro_rules!` | `macro_rules! sq { ($x:expr) => { $x * $x }; } fn main() { println!("{}", sq!(3)); }` | compiler | S (size estimate only, for now) | L | 4 (0) | open | known gap: parsed, not expanded |
-| 25 | **G78**: HashSet set operations: `union`, `intersection`, `difference`, `symmetric_difference`; `HashMap::retain`, `HashSet::drain` | `use std::collections::HashSet; fn main() { let a: HashSet<i32> = [1, 2].into_iter().collect(); println!("{}", a.union(&a).count()); }` | std | L | S | 2 (0) | open | |
-| 26 | **G79**: `BinaryHeap` | `use std::collections::BinaryHeap; fn main() { let mut h = BinaryHeap::new(); h.push(3); h.push(5); println!("{:?}", h.pop()); }` | std | L | S–M | 1 (0) | open | with gap 3's `Reverse`, Dijkstra |
-| 27 | **G80**: fn pointers: calling through `&fn`, a non-capturing closure coerced to `fn` | `fn inc(x: i32) -> i32 { x + 1 } fn main() { let t = [inc]; for f in t.iter() { println!("{}", f(1)); } let g: fn(i32) -> i32 = \|x\| x * 2; println!("{}", g(2)); }` | compiler | S | S | 1 (0) | open | E0618 "expected function, found `&fn(i32) -> i32`"; E0308 on the coercion |
-| 28 | **G81**: Formatter API in user impls: `f.pad`, `f.alternate()`, `f.width()`, `f.precision()`, `debug_struct`, `debug_list` | `use std::fmt; struct N; impl fmt::Display for N { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.pad("n") } } fn main() { println!("[{:>3}]", N); }` | compiler (built-in fmt) | L | M | 2 (0) | open | a struct's Display printed with a width needs `pad` |
-| 29 | **G82**: associated consts in traits | `trait T { const N: u32; } struct A; impl T for A { const N: u32 = 3; } fn main() { println!("{}", A::N); }` | compiler | S | M | 1 (0) | open | inherent associated consts work |
-| 30 | **G83**: `#[cfg(..)]` on items | `#[cfg(target_pointer_width = "32")] fn w() -> u32 { 32 } #[cfg(target_pointer_width = "64")] fn w() -> u32 { 64 } fn main() { println!("{}", w()); }` → E0428 | compiler | S | S | 1 (0) | open | `#[cfg(test)] mod tests` and `cfg!(..)` work |
+| 24 | **G78**: HashSet set operations: `union`, `intersection`, `difference`, `symmetric_difference`; `HashMap::retain`, `HashSet::drain` | `use std::collections::HashSet; fn main() { let a: HashSet<i32> = [1, 2].into_iter().collect(); println!("{}", a.union(&a).count()); }` | std | L | S | 2 (0) | open | |
+| 25 | **G79**: `BinaryHeap` | `use std::collections::BinaryHeap; fn main() { let mut h = BinaryHeap::new(); h.push(3); h.push(5); println!("{:?}", h.pop()); }` | std | L | S–M | 1 (0) | open | with gap 3's `Reverse`, Dijkstra |
+| 26 | **G80**: fn pointers: calling through `&fn`, a non-capturing closure coerced to `fn` | `fn inc(x: i32) -> i32 { x + 1 } fn main() { let t = [inc]; for f in t.iter() { println!("{}", f(1)); } let g: fn(i32) -> i32 = \|x\| x * 2; println!("{}", g(2)); }` | compiler | S | S | 1 (0) | open | E0618 "expected function, found `&fn(i32) -> i32`"; E0308 on the coercion |
+| 27 | **G81**: Formatter API in user impls: `f.pad`, `f.alternate()`, `f.width()`, `f.precision()`, `debug_struct`, `debug_list` | `use std::fmt; struct N; impl fmt::Display for N { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.pad("n") } } fn main() { println!("[{:>3}]", N); }` | compiler (built-in fmt) | L | M | 2 (0) | open | a struct's Display printed with a width needs `pad` |
+| 28 | **G82**: associated consts in traits | `trait T { const N: u32; } struct A; impl T for A { const N: u32 = 3; } fn main() { println!("{}", A::N); }` | compiler | S | M | 1 (0) | open | inherent associated consts work |
+| 29 | **G83**: `#[cfg(..)]` on items | `#[cfg(target_pointer_width = "32")] fn w() -> u32 { 32 } #[cfg(target_pointer_width = "64")] fn w() -> u32 { 64 } fn main() { println!("{}", w()); }` → E0428 | compiler | S | S | 1 (0) | open | `#[cfg(test)] mod tests` and `cfg!(..)` work |
+| 30 | `impl` blocks inside fn bodies | `fn main() { struct X; impl X { fn f(&self) -> i32 { 1 } } println!("{}", X.f()); }` → "an `impl` inside a function body is not supported" | compiler | S | S | 1 (0) | open | the local struct is accepted; its impl isn't. Moved up when macro_rules left the list |
 
 ### 3.1 Wrong output
 
@@ -745,8 +749,6 @@ The plan head misses these; the preview has them. Don't route them again.
 
 In rough order. Each one blocks a single rank-3 or rank-4 probe, or is by
 design.
-- **`impl` blocks inside fn bodies** (S, S). The local struct is accepted;
-  its impl isn't.
 - **`static mut`** (S/C, S).
 - **`std::time::Instant` / `Duration`, by design for now** (rank 3; L+C,
   S–M). This is the only one of the by-design items besides const generics
@@ -768,7 +770,9 @@ design.
 - **Raw-pointer methods** `add`, `offset`, `is_null`, and
   `slice::from_raw_parts_mut` (L, S).
 - **`std::process::Command`, by design** (rank 4).
-- **By design, all of them rank 3–4:** threads, mpsc, Arc/Mutex, async.
+- **By design, all of them rank 3–4:** threads, mpsc, Arc/Mutex, async,
+  and `macro_rules!` (out of scope, decided 2026-11-29; its 4 probes carry
+  `//@ by-design:`).
 - **G33 and G34** (a const array length in a type alias; an `as` cast's
   target leaking into operand inference) didn't show up in any probe.
 
@@ -792,6 +796,6 @@ These are worth knowing before anyone files them as gaps.
   stops at the missing str methods first.
 - **fmt:** width, fill, alignment, `+`, `#x`/`#b`, `{:e}`, named,
   positional and `$` arguments, `{:#?}`, and the float edge cases.
-- **HashMap and HashSet,** apart from gap 25.
+- **HashMap and HashSet,** apart from gap 24.
 - **Panics:** messages, `expect`, the RefCell double borrow, overflow, and
   division by zero, each with the oracle's location.

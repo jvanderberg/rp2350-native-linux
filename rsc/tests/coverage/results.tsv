@@ -159,10 +159,10 @@ iter/sum_count	1	reject-c	error: this range outside `for` and slicing (only `a..
 iter/sum_float	2	works		
 iter/take_while	3	reject-l	error[E0599]: no method named `chars` found for `&str` in the current scope	9:35: error[E0599]: no method named `chars` found for `&str` in the current scope
 iter/zip	2	reject-l	error[E0599]: no method named `chars` found for `&str` in the current scope	12:40: error[E0599]: no method named `chars` found for `&str` in the current scope | 12:52: error: this range outside `for` and slicing (only `a..b` is a value) is not supported in rsc
-macros/multi_arm	3	reject-c	error: a macro definition or item macro is not supported in rsc	4:1: error: a macro definition or item macro is not supported in rsc | 10:1: error: a macro definition or item macro is not supported in rsc | 15:1: error: a macro definition or item macro is not supported in rsc
-macros/recursive	4	reject-c	error: a macro definition or item macro is not supported in rsc	4:1: error: a macro definition or item macro is not supported in rsc
-macros/repetition	3	reject-c	error: a macro definition or item macro is not supported in rsc	4:1: error: a macro definition or item macro is not supported in rsc | 13:1: error: a macro definition or item macro is not supported in rsc
-macros/simple	3	reject-c	error: a macro definition or item macro is not supported in rsc	4:1: error: a macro definition or item macro is not supported in rsc
+macros/multi_arm	3	design	macro_rules (out of scope; decided 2026-11-29): error: a macro definition or item macro is not supported in rsc	5:1: error: a macro definition or item macro is not supported in rsc | 11:1: error: a macro definition or item macro is not supported in rsc | 16:1: error: a macro definition or item macro is not supported in rsc
+macros/recursive	4	design	macro_rules (out of scope; decided 2026-11-29): error: a macro definition or item macro is not supported in rsc	5:1: error: a macro definition or item macro is not supported in rsc
+macros/repetition	3	design	macro_rules (out of scope; decided 2026-11-29): error: a macro definition or item macro is not supported in rsc	5:1: error: a macro definition or item macro is not supported in rsc | 14:1: error: a macro definition or item macro is not supported in rsc
+macros/simple	3	design	macro_rules (out of scope; decided 2026-11-29): error: a macro definition or item macro is not supported in rsc	5:1: error: a macro definition or item macro is not supported in rsc
 modules/attributes	2	works		
 modules/cfg_macro	3	reject-c	error[E0428]: the name `width` is defined multiple times	6:1: error[E0428]: the name `width` is defined multiple times | 10:1: error[E0428]: the name `os` is defined multiple times
 modules/inline_mod	2	works		

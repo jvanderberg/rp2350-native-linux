@@ -1,6 +1,7 @@
 //@ rank: 3
 //@ item: several arms, ident, ty, tt designators
 //@ src: RBE 17.1
+//@ by-design: macro_rules (out of scope; decided 2026-11-29)
 macro_rules! make_struct {
     ($name:ident { $($field:ident : $ty:ty),* }) => {
         #[derive(Debug)]

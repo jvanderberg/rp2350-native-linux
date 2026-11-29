@@ -1,6 +1,7 @@
 //@ rank: 3
 //@ item: $($x:expr),* repetition (a vec!-like macro)
 //@ src: Book 19.5
+//@ by-design: macro_rules (out of scope; decided 2026-11-29)
 macro_rules! my_vec {
     ( $( $x:expr ),* $(,)? ) => {
         {
