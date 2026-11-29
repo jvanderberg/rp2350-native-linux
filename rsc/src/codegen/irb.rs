@@ -284,6 +284,7 @@ impl Fb {
             arg_count: self.arg_count,
             locals: self.locals,
             blocks,
+            box_frees: Vec::new(),
         });
     }
 }

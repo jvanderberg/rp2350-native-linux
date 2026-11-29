@@ -373,6 +373,23 @@ pub struct Body {
     pub locals: Vec<LocalDecl>,
     /// Block 0 is the entry.
     pub blocks: Vec<Block>,
+    /// For each `Box<T>` whose contents this body moves out of (`move
+    /// (*_b)`, or a partial move of `(*_b).f`, on any path): `T` as the
+    /// Box's place type in this body names it (the same interned TyId),
+    /// and the callee that frees such a Box's allocation without dropping
+    /// its contents, a `fn(*mut T)` (std's `box_free<T>`):
+    /// `Callee::Fn` of its instance in a concrete body, `Callee::Generic(
+    /// box_free, [T])` in a generic one. At most one entry per `T`.
+    ///
+    /// Drop elaboration uses it where the Box is dropped with its contents
+    /// moved out: `_p = copy (_b.0)` (the Box's `ptr`, `*mut T`), then
+    /// `_ = callee(move _p)`, after dropping whatever of `*_b` is still
+    /// initialized (partial moves); with a drop flag where it may be
+    /// either. Sema provides an entry for every such Box: one missing is an
+    /// error (borrowck rejects), never a double drop. Mono clears it in an
+    /// instance: instances aren't elaborated (the generic body was, and its
+    /// box_free calls are ordinary calls mono substitutes).
+    pub box_frees: Vec<(TyId, Callee)>,
 }
 
 impl Body {

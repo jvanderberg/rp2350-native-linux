@@ -290,6 +290,39 @@ pub enum FnSrc {
     From(TyId, TyId),
 }
 
+/// A set of FnIds: a bitset (a BTreeSet's insert and remove are ~2.5 KiB
+/// of the board's text).
+#[derive(Default)]
+pub struct FnSet {
+    bits: Vec<u32>,
+    n: u32,
+}
+
+impl FnSet {
+    pub fn contains(&self, f: &FnId) -> bool {
+        self.bits.get(f.0 as usize / 32).is_some_and(|w| w & (1 << (f.0 % 32)) != 0)
+    }
+    pub fn insert(&mut self, f: FnId) {
+        let w = f.0 as usize / 32;
+        if self.bits.len() <= w {
+            self.bits.resize(w + 1, 0);
+        }
+        self.n += !self.contains(&f) as u32;
+        self.bits[w] |= 1 << (f.0 % 32);
+    }
+    pub fn remove(&mut self, f: &FnId) -> bool {
+        let had = self.contains(f);
+        if had {
+            self.bits[f.0 as usize / 32] &= !(1 << (f.0 % 32));
+            self.n -= 1;
+        }
+        had
+    }
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+}
+
 /// Trait method declarations: FnId to (trait, item). A Vec indexed by
 /// FnId (a BTreeMap's insert is ~0.7 KiB of text).
 #[derive(Default)]
@@ -417,7 +450,7 @@ pub struct Sema {
     pub queue_done: usize,
     /// std-lite's fns with bodies that nothing has needed yet (checked
     /// only once something calls, instantiates or takes the address of one).
-    pub lazy: alloc::collections::BTreeSet<FnId>,
+    pub lazy: FnSet,
     /// std-lite's files, as parsed: (items, file), in `STD_FILES` order.
     pub std_src: Vec<(&'static str, crate::syntax::ast::List<crate::syntax::ast::ItemId>, FileId)>,
     pub prelude: ScopeId,
@@ -464,7 +497,7 @@ pub struct Sema {
     /// Each `mod NAME;` item with its file's items and file.
     /// The `#[track_caller]` fns (free fns and inherent methods): their
     /// last parameter, hidden from the source, is the caller's location.
-    pub track_caller: alloc::collections::BTreeSet<FnId>,
+    pub track_caller: FnSet,
     pub mod_files: Vec<(crate::syntax::ast::ItemId, crate::syntax::ast::List<crate::syntax::ast::ItemId>, FileId)>,
     pub fmt_error: Option<AdtId>,
     pub fmt_result: TyId,
@@ -488,7 +521,8 @@ pub struct Sema {
     pub synth: Vec<FnId>,
     pub synth_done: usize,
     /// Instances made, by (generic fn, type arguments).
-    pub instances: alloc::collections::BTreeMap<(FnId, Vec<TyId>), FnId>,
+    /// (sorted by (generic, arguments): binary search, no BTreeMap)
+    pub instances: Vec<(FnId, Vec<TyId>, FnId)>,
     /// The IR of each generic fn, borrow-checked, kept (encoded) to
     /// instantiate.
     pub generic_store: crate::meta::BodyStore,
@@ -553,7 +587,7 @@ impl Sema {
             methods: Vec::new(),
             queue: Vec::new(),
             queue_done: 0,
-            lazy: alloc::collections::BTreeSet::new(),
+            lazy: FnSet::default(),
             std_src: Vec::new(),
             prelude: ScopeId(0),
             p: Prims {
@@ -585,7 +619,7 @@ impl Sema {
             lang_string: None,
             std_mods: Vec::new(),
             mod_files: Vec::new(),
-            track_caller: alloc::collections::BTreeSet::new(),
+            track_caller: FnSet::default(),
             fmt_error: None,
             fmt_result: TyId(0),
             spec_adt: None,

@@ -1798,19 +1798,13 @@ impl<'a> Ck<'a> {
         out
     }
 
-    /// `*t`'s type, for a reference or (compiler-known Deref) Box<T>,
-    /// Vec<T> or String; None if `t` doesn't deref so.
+    /// `*t`'s type, for a reference, Box<T> (built in), or a Deref impl
+    /// (std-lite's Vec and String among them); None if `t` doesn't deref.
     fn deref_once(&mut self, t: TyId) -> Option<TyId> {
         match self.kind_of(t)? {
             TyKind::Ref(_, x) => Some(x),
             TyKind::Adt(a, args) if Some(a) == self.s.lang_box => args.first().copied(),
-            TyKind::Adt(a, args) if Some(a) == self.s.lang_vec => {
-                let el = *args.first()?;
-                Some(self.mk(TyKind::Slice(el)))
-            }
-            TyKind::Adt(a, _) if Some(a) == self.s.lang_string => Some(self.s.p.str_),
             TyKind::RawPtr(..) => None,
-            // (Box's is built in: see above)
             _ => self.overloaded(t, 0, &[]),
         }
     }
@@ -1858,6 +1852,11 @@ impl<'a> Ck<'a> {
         let mc = self.ast[mc];
         let args: Vec<ExprId> = self.ast.list(mc.args).to_vec();
         let rt = self.expr(mc.recv, None);
+        // a receiver still inferred (`Deref::deref(x).m()`: `&?Target`):
+        // the pending obligations first (a projection fixes it)
+        if self.inf.has_vars(&self.s.tcx, rt) && !self.obligs.is_empty() {
+            self.select_pending();
+        }
         let steps = self.autoderef(rt);
         let p = self.s.p;
         for (i, &st) in steps.iter().enumerate() {
@@ -2525,19 +2524,22 @@ impl<'a> Ck<'a> {
                         return;
                     }
                 }
+                let mutable = !by_ref && m == ast::Mutability::Mut;
+                // under a by-reference default binding mode, `mut x` resets
+                // it to by-value (a move or copy out of the place); 2024
+                // rejects that and an explicit `ref` there
+                if bm.is_some() && (mutable || by_ref) && self.s.opts.edition != crate::syntax::Edition::E2021 {
+                    self.err(sp, "", String::from("binding modifier `mut` or `ref` within an implicitly-borrowing pattern"));
+                }
                 let (vty, by) = if by_ref {
                     let mm = if m == ast::Mutability::Mut { Mutbl::Mut } else { Mutbl::Not };
                     (self.mk(TyKind::Ref(mm, t)), Some(mm))
                 } else {
                     match bm {
-                        Some(mm) => (self.mk(TyKind::Ref(mm, t)), Some(mm)),
-                        None => (t, None),
+                        Some(mm) if !mutable => (self.mk(TyKind::Ref(mm, t)), Some(mm)),
+                        _ => (t, None),
                     }
                 };
-                let mutable = !by_ref && m == ast::Mutability::Mut;
-                if mutable && bm.is_some() && self.s.opts.edition == crate::syntax::Edition::E2021 {
-                    // `mut x` resets the binding mode to by-value (2021)
-                }
                 let v = if in_or {
                     match binds.iter().find(|(n, _)| *n == name) {
                         Some(&(_, v)) => {

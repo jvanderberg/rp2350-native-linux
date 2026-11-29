@@ -93,6 +93,16 @@ impl<'a> V<'a> {
                 self.fail("an argument's type is not the parameter's");
             }
         }
+        // box_frees: one entry per T, each a direct call of a one-parameter fn.
+        for (k, (t, c)) in b.box_frees.iter().enumerate() {
+            let g = match c {
+                Callee::Fn(g) | Callee::Generic(g, _) => tcx.fns.get(g.0 as usize),
+                _ => None,
+            };
+            if g.is_none_or(|g| g.params.len() != 1) || b.box_frees[..k].iter().any(|(u, _)| u == t) {
+                self.fail("a box_frees entry is not one direct call of a fn(*mut T) per T");
+            }
+        }
         for d in b.locals.iter() {
             if has_var(tcx, d.ty) {
                 self.fail("a local's type holds an inference variable");

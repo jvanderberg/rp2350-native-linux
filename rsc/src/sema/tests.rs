@@ -1150,39 +1150,6 @@ fn main() { let _ = (a(1, 2), b('a', 'b'), c(&(1, 2), &(1, 3)), a(\"x\", \"y\"))
     assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
 }
 
-/// AscribeCall: the lifetimes and type arguments written at a call, in
-/// the callee's numbering (an impl's lifetimes first, left free), the
-/// caller's lifetimes as Ascribe's; none when nothing is named.
-#[test]
-fn ascribe_call() {
-    let t = ir("struct P<'p>(&'p u8);
-impl<'p> P<'p> { fn m<'q, U>(&self, u: U) -> u8 { 0 } }
-fn f<'x, 'y: 'x, T>(t: T) -> u8 { 0 }
-fn g<'a>(r: &'a u8) -> u8 {
-    let p = P(r);
-    f::<'a, 'static, &'a u8>(r) + p.m::<&'a u8>(r) + f::<'_, '_, _>(r) + f(r) + P::m::<'a, u8>(&p, 1)
-}
-fn main() { let _ = g(&1); }");
-    let start = t.find("fn rs.g(").unwrap();
-    let body = &t[start..start + t[start..].find("\n}\n").unwrap()];
-    let asc: Vec<&str> = body.lines().map(|l| l.trim()).filter(|l| l.starts_with("AscribeCall")).collect();
-    assert_eq!(asc, ["AscribeCall(['1, '0], [['1]]);", "AscribeCall([_], [['1]]);", "AscribeCall([_, '1], [[]]);"], "{}", body);
-}
-
-/// `let PAT: T = ..` with PAT not a plain binding: AscribePlace on the
-/// place, nothing when T names no lifetime (and no per-binding Ascribe).
-#[test]
-fn ascribe_place() {
-    let t = ir("fn f<'a>(x: &'a u32, y: &'static u32) -> u32 { let _: &'a u32 = y; let (a, ref b): (&'a u32, u32) = (x, 1); let (c, _): (&u32, u8) = (x, 2); *a + *b + *c }
-fn main() { let _ = f(&1, &2); }");
-    let start = t.find("fn rs.f(").unwrap();
-    let body = &t[start..start + t[start..].find("\n}\n").unwrap()];
-    // `_` and the tuple: the place; `(&u32, u8)` names none
-    let asc: Vec<&str> = body.lines().map(|l| l.trim()).filter(|l| l.starts_with("Ascribe")).collect();
-    assert_eq!(asc.len(), 2, "{}", body);
-    assert!(asc.iter().all(|l| l.starts_with("AscribePlace(") && l.ends_with(", '1);")), "{}", body);
-}
-
 #[test]
 fn param_bounds_filled() {
     // `T: 'a` as (n, a): n the parameter (the impl's first), a the
@@ -1436,12 +1403,67 @@ assert_eq!(a, W { v: 1 }); assert_eq!(a, 1u8); assert_ne!(a, 2); let _ = a.v; }"
     assert_eq!(codes("fn main() { assert_eq!(1u8, 2u16); }"), ["E0308"]);
 }
 
+/// AscribeCall: the lifetimes and type arguments written at a call, in
+/// the callee's numbering (an impl's lifetimes first, left free), the
+/// caller's lifetimes as Ascribe's; none when nothing is named.
+#[test]
+fn ascribe_call() {
+    let t = ir("struct P<'p>(&'p u8);
+impl<'p> P<'p> { fn m<'q, U>(&self, u: U) -> u8 { 0 } }
+fn f<'x, 'y: 'x, T>(t: T) -> u8 { 0 }
+fn g<'a>(r: &'a u8) -> u8 {
+    let p = P(r);
+    f::<'a, 'static, &'a u8>(r) + p.m::<&'a u8>(r) + f::<'_, '_, _>(r) + f(r) + P::m::<'a, u8>(&p, 1)
+}
+fn main() { let _ = g(&1); }");
+    let start = t.find("fn rs.g(").unwrap();
+    let body = &t[start..start + t[start..].find("\n}\n").unwrap()];
+    let asc: Vec<&str> = body.lines().map(|l| l.trim()).filter(|l| l.starts_with("AscribeCall")).collect();
+    assert_eq!(asc, ["AscribeCall(['1, '0], [['1]]);", "AscribeCall([_], [['1]]);", "AscribeCall([_, '1], [[]]);"], "{}", body);
+}
+
+/// `let PAT: T = ..` with PAT not a plain binding: AscribePlace on the
+/// place, nothing when T names no lifetime (and no per-binding Ascribe).
+#[test]
+fn ascribe_place() {
+    let t = ir("fn f<'a>(x: &'a u32, y: &'static u32) -> u32 { let _: &'a u32 = y; let (a, ref b): (&'a u32, u32) = (x, 1); let (c, _): (&u32, u8) = (x, 2); *a + *b + *c }
+fn main() { let _ = f(&1, &2); }");
+    let start = t.find("fn rs.f(").unwrap();
+    let body = &t[start..start + t[start..].find("\n}\n").unwrap()];
+    // `_` and the tuple: the place; `(&u32, u8)` names none
+    let asc: Vec<&str> = body.lines().map(|l| l.trim()).filter(|l| l.starts_with("Ascribe")).collect();
+    assert_eq!(asc.len(), 2, "{}", body);
+    assert!(asc.iter().all(|l| l.starts_with("AscribePlace(") && l.ends_with(", '1);")), "{}", body);
+}
+
+
 /// Match lowering's false edges (rustc's lower_match_tree): from each
 /// leaf's pre-binding block, and from its guard's failure, to the next
 /// leaf's start (or-alternatives are leaves); an `if let`'s last leaf to
 /// its else; a `match`'s last none. The arms after one without a guard
 /// are lowered too (reached by false edges only), and a failure there is
 /// no E0004.
+/// Under a by-reference default binding mode (a non-reference pattern
+/// against a reference), `mut x` binds by value in 2021 (a copy, or a
+/// move out of the place: E0507); 2024 rejects it and an explicit `ref`.
+#[test]
+fn binding_mode_mut_reset() {
+    let src = "fn f(p: &(u8, u8), q: &Option<u8>) -> u8 { let (a, mut b) = p; b += 1; let mut n = 0; if let Some(mut c) = q { c += 1; n = c; } *a + b + n }
+fn main() { let _ = f(&(1, 2), &Some(3)); }";
+    assert_eq!(codes(src), Vec::<String>::new());
+    // (a non-Copy `mut b` is borrowck's E0507: rustc_pattern_move_ref_patterns_*)
+    let e24 = |src: &str| {
+        let mut diags = Vec::new();
+        let mut sink = Collect::default();
+        let o = Options { edition: Edition::E2024, ..opts() };
+        analyze("t.rs", src.as_bytes().to_vec(), o, &mut diags, &mut sink);
+        diags.iter().map(|d| String::from(d.code.unwrap_or("-"))).collect::<Vec<String>>()
+    };
+    assert_eq!(e24(src), ["-", "-"]);
+    assert_eq!(e24("fn main() { let p = (1u8, 2u8); let (ref a, b) = &p; let _ = *a + *b; }"), ["-"]);
+    assert_eq!(e24("fn main() { let p = (1u8, 2u8); let (a, ref b) = p; let (c, d) = &p; let _ = a + *b + *c + *d; }"), Vec::<String>::new());
+}
+
 #[test]
 fn match_false_edges() {
     let t = ir("fn f(x: Option<i32>) -> i32 { match x { None => 0, Some(1) => 1, Some(n) => n } }
