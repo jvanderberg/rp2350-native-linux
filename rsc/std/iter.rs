@@ -1,0 +1,1248 @@
+//! `std::iter`: Iterator and IntoIterator (docs/rsc-m6-plan.md 3.2, in
+//! core's shapes), the adapters that need no closures, Sum, Product,
+//! FromIterator and Extend, and `std::ops::Range` (re-exported by the
+//! compiler's std::ops) with its Iterator impl over a sealed Step.
+//!
+//! Each method visits the elements rustc's does, in the same order, and
+//! is as lazy: an adapter calls its inner iterator only from its own
+//! `next`/`next_back`/`nth`. Workarounds for rsc gaps are marked with the
+//! gap's name (G1, G5, G6: docs/rsc-m6-plan.md), to undo when they close.
+
+use super::cmp::{Ord, Ordering, PartialOrd};
+use super::clone::Clone;
+use super::fmt;
+use super::ops::{Add, Mul};
+use super::option::Option::{self, None, Some};
+
+pub trait Iterator {
+    type Item;
+
+    fn next(&mut self) -> Option<Self::Item>;
+
+    /// The bounds on the number of items left (core's default).
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, None)
+    }
+
+    /// Not core's: what core's specializations know of the type. Bit 0
+    /// (TL) is core's TrustedLen (size_hint's upper bound is exact), bit 1
+    /// (TRA) its TrustedRandomAccess. They pick Vec's capacity in
+    /// `collect` and `extend`, as in rustc. An iterator outside std has
+    /// neither.
+    fn __rsc_spec() -> u8
+    where
+        Self: Sized,
+    {
+        0
+    }
+
+    /// Every item, then their number.
+    fn count(self) -> usize
+    where
+        Self: Sized,
+    {
+        let mut it = self;
+        let mut n = 0;
+        loop {
+            match it.next() {
+                Some(_) => n += 1,
+                None => return n,
+            }
+        }
+    }
+
+    fn last(self) -> Option<Self::Item>
+    where
+        Self: Sized,
+    {
+        let mut it = self;
+        let mut last = None;
+        loop {
+            match it.next() {
+                Some(x) => last = Some(x),
+                None => return last,
+            }
+        }
+    }
+
+    /// `n` items skipped (fewer when it ends), then the next.
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let mut k = n;
+        while k > 0 {
+            match self.next() {
+                Some(_) => k -= 1,
+                None => return None,
+            }
+        }
+        self.next()
+    }
+
+    /// The first item, then every `step`th: `nth(step - 1)` each time.
+    fn step_by(self, step: usize) -> StepBy<Self>
+    where
+        Self: Sized,
+    {
+        assert!(step != 0);
+        StepBy { iter: self, step_minus_one: step - 1, first_take: true }
+    }
+
+    /// `other`'s IntoIter is an Iterator of the same items only through
+    /// Chain's impl (G1: IntoIterator's IntoIter can't carry its bound).
+    fn chain<U: IntoIterator<Item = Self::Item>>(self, other: U) -> Chain<Self, U::IntoIter>
+    where
+        Self: Sized,
+    {
+        Chain { a: Some(self), b: Some(other.into_iter()) }
+    }
+
+    fn zip<U: IntoIterator>(self, other: U) -> Zip<Self, U::IntoIter>
+    where
+        Self: Sized,
+    {
+        Zip { a: self, b: other.into_iter() }
+    }
+
+    fn enumerate(self) -> Enumerate<Self>
+    where
+        Self: Sized,
+    {
+        Enumerate { iter: self, count: 0 }
+    }
+
+    /// G6: `Peekable<Self, Self::Item>` (core's is `Peekable<Self>`).
+    fn peekable(self) -> Peekable<Self, Self::Item>
+    where
+        Self: Sized,
+    {
+        Peekable { iter: self, peeked: None }
+    }
+
+    fn skip(self, n: usize) -> Skip<Self>
+    where
+        Self: Sized,
+    {
+        Skip { iter: self, n }
+    }
+
+    fn take(self, n: usize) -> Take<Self>
+    where
+        Self: Sized,
+    {
+        Take { iter: self, n }
+    }
+
+    /// G11: a ByRef (core's returns `&mut Self`).
+    fn by_ref(&mut self) -> ByRef<'_, Self>
+    where
+        Self: Sized,
+    {
+        ByRef { it: self }
+    }
+
+    fn sum<S: Sum<Self::Item>>(self) -> S
+    where
+        Self: Sized,
+    {
+        S::sum(self)
+    }
+
+    fn product<P: Product<Self::Item>>(self) -> P
+    where
+        Self: Sized,
+    {
+        P::product(self)
+    }
+
+    fn collect<B: FromIterator<Self::Item>>(self) -> B
+    where
+        Self: Sized,
+    {
+        B::from_iter(self)
+    }
+
+    /// The last of the greatest (core's `max_by(Ord::cmp)`).
+    fn max(self) -> Option<Self::Item>
+    where
+        Self: Sized,
+        Self::Item: Ord,
+    {
+        let mut it = self;
+        let mut m = match it.next() {
+            Some(x) => x,
+            None => return None,
+        };
+        loop {
+            match it.next() {
+                Some(x) => {
+                    if Ord::cmp(&m, &x) != Ordering::Greater {
+                        m = x;
+                    }
+                }
+                None => return Some(m),
+            }
+        }
+    }
+
+    /// The first of the least.
+    fn min(self) -> Option<Self::Item>
+    where
+        Self: Sized,
+        Self::Item: Ord,
+    {
+        let mut it = self;
+        let mut m = match it.next() {
+            Some(x) => x,
+            None => return None,
+        };
+        loop {
+            match it.next() {
+                Some(x) => {
+                    if Ord::cmp(&m, &x) == Ordering::Greater {
+                        m = x;
+                    }
+                }
+                None => return Some(m),
+            }
+        }
+    }
+
+    fn rev(self) -> Rev<Self>
+    where
+        Self: Sized + DoubleEndedIterator,
+    {
+        Rev { iter: self }
+    }
+
+    fn copied(self) -> Copied<Self>
+    where
+        Self: Sized,
+    {
+        Copied { it: self }
+    }
+
+    fn cloned(self) -> Cloned<Self>
+    where
+        Self: Sized,
+    {
+        Cloned { it: self }
+    }
+}
+
+pub trait DoubleEndedIterator: Iterator {
+    fn next_back(&mut self) -> Option<Self::Item>;
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let mut k = n;
+        while k > 0 {
+            match self.next_back() {
+                Some(_) => k -= 1,
+                None => return None,
+            }
+        }
+        self.next_back()
+    }
+}
+
+pub trait ExactSizeIterator: Iterator {
+    fn len(&self) -> usize {
+        let (lower, upper) = self.size_hint();
+        match upper {
+            Some(u) => assert!(u == lower),
+            None => assert!(false),
+        }
+        lower
+    }
+
+}
+
+/// G1: core's is `type IntoIter: Iterator<Item = Self::Item>;`. rsc
+/// can't bound an associated type yet, so code generic over an
+/// IntoIterator can't call `next` on its IntoIter: FromIterator and
+/// Extend take an Iterator instead, for now.
+pub trait IntoIterator {
+    type Item;
+    type IntoIter;
+    fn into_iter(self) -> Self::IntoIter;
+}
+
+impl<I: Iterator> IntoIterator for I {
+    type Item = I::Item;
+    type IntoIter = I;
+    fn into_iter(self) -> I {
+        self
+    }
+}
+
+/// G11: core's `by_ref` returns `&mut Self`, through `impl<I: Iterator +
+/// ?Sized> Iterator for &mut I`. With that impl, rsc's method lookup
+/// stops at an Iterator method for any `&mut` receiver (`a.last()` on a
+/// `&mut A` with its own `last`) and reports an error where rustc goes on
+/// to the inherent method. So for now `by_ref` returns this, which is an
+/// Iterator (and DoubleEnded, ExactSize) over the `&mut I` it holds, and
+/// `&mut I` itself isn't one.
+pub struct ByRef<'a, I> {
+    it: &'a mut I,
+}
+
+impl<'a, I: Iterator> Iterator for ByRef<'a, I> {
+    type Item = I::Item;
+    fn __rsc_spec() -> u8 {
+        I::__rsc_spec() & 1
+    }
+    fn next(&mut self) -> Option<I::Item> {
+        self.it.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.it.size_hint()
+    }
+    fn nth(&mut self, n: usize) -> Option<I::Item> {
+        self.it.nth(n)
+    }
+}
+
+impl<'a, I: DoubleEndedIterator> DoubleEndedIterator for ByRef<'a, I> {
+    fn next_back(&mut self) -> Option<I::Item> {
+        self.it.next_back()
+    }
+    fn nth_back(&mut self, n: usize) -> Option<I::Item> {
+        self.it.nth_back(n)
+    }
+}
+
+impl<'a, I: ExactSizeIterator> ExactSizeIterator for ByRef<'a, I> {}
+
+/// G1: core's takes `T: IntoIterator<Item = A>`.
+pub trait FromIterator<A>: Sized {
+    fn from_iter<T: Iterator<Item = A>>(iter: T) -> Self;
+}
+
+/// G1: core's takes `T: IntoIterator<Item = A>`.
+pub trait Extend<A> {
+    fn extend<T: Iterator<Item = A>>(&mut self, iter: T);
+}
+
+// (literals, not consts: std.rmeta has no consts yet, G14)
+// TL = 1, TRA = 2
+
+// ---- size_hint arithmetic (core's, saturating) ----
+
+fn sat_add(a: usize, b: usize) -> usize {
+    if a > usize::MAX - b { usize::MAX } else { a + b }
+}
+
+fn sat_sub(a: usize, b: usize) -> usize {
+    if a > b { a - b } else { 0 }
+}
+
+fn min_usize(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
+// ---- the adapters ----
+
+#[derive(Clone)]
+pub struct Rev<I> {
+    iter: I,
+}
+
+impl<I: DoubleEndedIterator> Iterator for Rev<I> {
+    type Item = I::Item;
+    fn __rsc_spec() -> u8 {
+        I::__rsc_spec() & 1
+    }
+    fn next(&mut self) -> Option<I::Item> {
+        self.iter.next_back()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
+    fn nth(&mut self, n: usize) -> Option<I::Item> {
+        self.iter.nth_back(n)
+    }
+}
+
+impl<I: DoubleEndedIterator> DoubleEndedIterator for Rev<I> {
+    fn next_back(&mut self) -> Option<I::Item> {
+        self.iter.next()
+    }
+    fn nth_back(&mut self, n: usize) -> Option<I::Item> {
+        self.iter.nth(n)
+    }
+}
+
+impl<I: DoubleEndedIterator + ExactSizeIterator> ExactSizeIterator for Rev<I> {}
+
+#[derive(Clone)]
+pub struct Enumerate<I> {
+    iter: I,
+    count: usize,
+}
+
+impl<I: Iterator> Iterator for Enumerate<I> {
+    type Item = (usize, I::Item);
+    fn __rsc_spec() -> u8 {
+        I::__rsc_spec()
+    }
+    fn next(&mut self) -> Option<(usize, I::Item)> {
+        match self.iter.next() {
+            Some(a) => {
+                let i = self.count;
+                self.count += 1;
+                Some((i, a))
+            }
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
+    fn nth(&mut self, n: usize) -> Option<(usize, I::Item)> {
+        match self.iter.nth(n) {
+            Some(a) => {
+                let i = self.count + n;
+                self.count = i + 1;
+                Some((i, a))
+            }
+            None => None,
+        }
+    }
+}
+
+impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Enumerate<I> {
+    fn next_back(&mut self) -> Option<(usize, I::Item)> {
+        match self.iter.next_back() {
+            Some(a) => {
+                let len = ExactSizeIterator::len(&self.iter);
+                Some((self.count + len, a))
+            }
+            None => None,
+        }
+    }
+    fn nth_back(&mut self, n: usize) -> Option<(usize, I::Item)> {
+        match self.iter.nth_back(n) {
+            Some(a) => {
+                let len = ExactSizeIterator::len(&self.iter);
+                Some((self.count + len, a))
+            }
+            None => None,
+        }
+    }
+}
+
+impl<I: ExactSizeIterator> ExactSizeIterator for Enumerate<I> {}
+
+/// `a` is dropped (fused) once it ends; `b` isn't (core's Chain).
+#[derive(Clone)]
+pub struct Chain<A, B> {
+    a: Option<A>,
+    b: Option<B>,
+}
+
+/// G5: core's is `impl<A: Iterator, B: Iterator<Item = A::Item>>`.
+impl<T, A: Iterator<Item = T>, B: Iterator<Item = T>> Iterator for Chain<A, B> {
+    type Item = T;
+    fn __rsc_spec() -> u8 {
+        A::__rsc_spec() & B::__rsc_spec() & 1
+    }
+    fn next(&mut self) -> Option<T> {
+        if let Some(a) = &mut self.a {
+            match a.next() {
+                Some(x) => return Some(x),
+                None => self.a = None,
+            }
+        }
+        match &mut self.b {
+            Some(b) => b.next(),
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match (&self.a, &self.b) {
+            (Some(a), Some(b)) => {
+                let (al, ah) = a.size_hint();
+                let (bl, bh) = b.size_hint();
+                let hi = match (ah, bh) {
+                    (Some(x), Some(y)) => {
+                        if x > usize::MAX - y { None } else { Some(x + y) }
+                    }
+                    _ => None,
+                };
+                (sat_add(al, bl), hi)
+            }
+            (Some(a), None) => a.size_hint(),
+            (None, Some(b)) => b.size_hint(),
+            (None, None) => (0, Some(0)),
+        }
+    }
+}
+
+impl<T, A: DoubleEndedIterator<Item = T>, B: DoubleEndedIterator<Item = T>> DoubleEndedIterator for Chain<A, B> {
+    fn next_back(&mut self) -> Option<T> {
+        if let Some(b) = &mut self.b {
+            match b.next_back() {
+                Some(x) => return Some(x),
+                None => self.b = None,
+            }
+        }
+        match &mut self.a {
+            Some(a) => a.next_back(),
+            None => None,
+        }
+    }
+}
+
+/// Stops at the first of the two to end (`a` is asked first, and its item
+/// dropped if `b` has none).
+#[derive(Clone)]
+pub struct Zip<A, B> {
+    a: A,
+    b: B,
+}
+
+impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> {
+    type Item = (A::Item, B::Item);
+    fn __rsc_spec() -> u8 {
+        A::__rsc_spec() & B::__rsc_spec()
+    }
+    fn next(&mut self) -> Option<(A::Item, B::Item)> {
+        let x = match self.a.next() {
+            Some(x) => x,
+            None => return None,
+        };
+        match self.b.next() {
+            Some(y) => Some((x, y)),
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (al, ah) = self.a.size_hint();
+        let (bl, bh) = self.b.size_hint();
+        let hi = match (ah, bh) {
+            (Some(x), Some(y)) => Some(min_usize(x, y)),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        };
+        (min_usize(al, bl), hi)
+    }
+}
+
+/// The longer one is trimmed from the back first (core's general Zip).
+impl<A: DoubleEndedIterator + ExactSizeIterator, B: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Zip<A, B> {
+    fn next_back(&mut self) -> Option<(A::Item, B::Item)> {
+        let a_sz = ExactSizeIterator::len(&self.a);
+        let b_sz = ExactSizeIterator::len(&self.b);
+        if a_sz > b_sz {
+            let mut k = a_sz - b_sz;
+            while k > 0 {
+                self.a.next_back();
+                k -= 1;
+            }
+        } else if b_sz > a_sz {
+            let mut k = b_sz - a_sz;
+            while k > 0 {
+                self.b.next_back();
+                k -= 1;
+            }
+        }
+        match (self.a.next_back(), self.b.next_back()) {
+            (Some(x), Some(y)) => Some((x, y)),
+            _ => None,
+        }
+    }
+}
+
+impl<A: ExactSizeIterator, B: ExactSizeIterator> ExactSizeIterator for Zip<A, B> {}
+
+/// The first `n` items are skipped (by one `nth`) at the first `next`.
+#[derive(Clone)]
+pub struct Skip<I> {
+    iter: I,
+    n: usize,
+}
+
+impl<I: Iterator> Iterator for Skip<I> {
+    type Item = I::Item;
+    fn __rsc_spec() -> u8 {
+        if I::__rsc_spec() & 2 != 0 { 3 } else { 0 }
+    }
+    fn next(&mut self) -> Option<I::Item> {
+        if self.n > 0 {
+            let n = self.n;
+            self.n = 0;
+            self.iter.nth(n)
+        } else {
+            self.iter.next()
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (lower, upper) = self.iter.size_hint();
+        let hi = match upper {
+            Some(x) => Some(sat_sub(x, self.n)),
+            None => None,
+        };
+        (sat_sub(lower, self.n), hi)
+    }
+    fn nth(&mut self, n: usize) -> Option<I::Item> {
+        if self.n > 0 {
+            let skip = self.n;
+            self.n = 0;
+            let k = if n > usize::MAX - skip {
+                if self.iter.nth(skip - 1).is_none() {
+                    return None;
+                }
+                n
+            } else {
+                skip + n
+            };
+            self.iter.nth(k)
+        } else {
+            self.iter.nth(n)
+        }
+    }
+}
+
+impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Skip<I> {
+    fn next_back(&mut self) -> Option<I::Item> {
+        if ExactSizeIterator::len(self) > 0 { self.iter.next_back() } else { None }
+    }
+    fn nth_back(&mut self, n: usize) -> Option<I::Item> {
+        let len = ExactSizeIterator::len(self);
+        if n < len {
+            self.iter.nth_back(n)
+        } else {
+            if len > 0 {
+                self.iter.nth_back(len - 1);
+            }
+            None
+        }
+    }
+}
+
+impl<I: ExactSizeIterator> ExactSizeIterator for Skip<I> {}
+
+#[derive(Clone)]
+pub struct Take<I> {
+    iter: I,
+    n: usize,
+}
+
+impl<I: Iterator> Iterator for Take<I> {
+    type Item = I::Item;
+    fn __rsc_spec() -> u8 {
+        I::__rsc_spec() & 1
+    }
+    fn next(&mut self) -> Option<I::Item> {
+        if self.n != 0 {
+            self.n -= 1;
+            self.iter.next()
+        } else {
+            None
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.n == 0 {
+            return (0, Some(0));
+        }
+        let (lower, upper) = self.iter.size_hint();
+        let hi = match upper {
+            Some(x) => {
+                if x < self.n { Some(x) } else { Some(self.n) }
+            }
+            None => Some(self.n),
+        };
+        (min_usize(lower, self.n), hi)
+    }
+    fn nth(&mut self, n: usize) -> Option<I::Item> {
+        if self.n > n {
+            self.n -= n + 1;
+            self.iter.nth(n)
+        } else {
+            if self.n > 0 {
+                self.iter.nth(self.n - 1);
+                self.n = 0;
+            }
+            None
+        }
+    }
+}
+
+impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Take<I> {
+    fn next_back(&mut self) -> Option<I::Item> {
+        if self.n == 0 {
+            None
+        } else {
+            let n = self.n;
+            self.n -= 1;
+            let len = ExactSizeIterator::len(&self.iter);
+            self.iter.nth_back(sat_sub(len, n))
+        }
+    }
+    fn nth_back(&mut self, n: usize) -> Option<I::Item> {
+        let len = ExactSizeIterator::len(&self.iter);
+        if self.n > n {
+            let m = sat_sub(len, self.n) + n;
+            self.n -= n + 1;
+            self.iter.nth_back(m)
+        } else {
+            if len > 0 {
+                self.iter.nth_back(len - 1);
+            }
+            None
+        }
+    }
+}
+
+impl<I: ExactSizeIterator> ExactSizeIterator for Take<I> {}
+
+#[derive(Clone)]
+pub struct StepBy<I> {
+    iter: I,
+    step_minus_one: usize,
+    first_take: bool,
+}
+
+impl<I: Iterator> Iterator for StepBy<I> {
+    type Item = I::Item;
+    fn __rsc_spec() -> u8 {
+        if I::__rsc_spec() & 2 != 0 { 1 } else { 0 }
+    }
+    fn next(&mut self) -> Option<I::Item> {
+        let step = if self.first_take { 0 } else { self.step_minus_one };
+        self.first_take = false;
+        self.iter.nth(step)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (low, high) = self.iter.size_hint();
+        let first = self.first_take;
+        let step = self.step_minus_one;
+        let hi = match high {
+            Some(h) => Some(step_size(h, step, first)),
+            None => None,
+        };
+        (step_size(low, step, first), hi)
+    }
+    /// core's: the first item if not yet taken, then one `nth` over the
+    /// `n` steps (more than one only when `n * step` overflows).
+    fn nth(&mut self, n: usize) -> Option<I::Item> {
+        let mut n = n;
+        if self.first_take {
+            self.first_take = false;
+            let first = self.iter.next();
+            if n == 0 {
+                return first;
+            }
+            n -= 1;
+        }
+        let mut step = self.step_minus_one + 1;
+        if n == usize::MAX {
+            self.iter.nth(step - 1);
+        } else {
+            n += 1;
+        }
+        loop {
+            if n <= usize::MAX / step {
+                return self.iter.nth(n * step - 1);
+            }
+            let div_n = usize::MAX / n;
+            let div_step = usize::MAX / step;
+            let nth_n = div_n * n;
+            let nth_step = div_step * step;
+            let nth = if nth_n > nth_step {
+                step -= div_n;
+                nth_n
+            } else {
+                n -= div_step;
+                nth_step
+            };
+            self.iter.nth(nth - 1);
+        }
+    }
+}
+
+impl<I: DoubleEndedIterator + ExactSizeIterator> StepBy<I> {
+    /// core's: how far from the back the last item to yield is.
+    fn next_back_index(&self) -> usize {
+        let rem = ExactSizeIterator::len(&self.iter) % (self.step_minus_one + 1);
+        if self.first_take {
+            if rem == 0 { self.step_minus_one } else { rem - 1 }
+        } else {
+            rem
+        }
+    }
+}
+
+impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for StepBy<I> {
+    fn next_back(&mut self) -> Option<I::Item> {
+        let k = self.next_back_index();
+        self.iter.nth_back(k)
+    }
+    fn nth_back(&mut self, n: usize) -> Option<I::Item> {
+        // core's: n steps past the next back item, saturating
+        let step = self.step_minus_one + 1;
+        let k = self.next_back_index();
+        let skip = if n > (usize::MAX - k) / step { usize::MAX } else { n * step + k };
+        self.iter.nth_back(skip)
+    }
+}
+
+/// How many of `n` items a StepBy yields.
+fn step_size(n: usize, step_minus_one: usize, first: bool) -> usize {
+    if first {
+        if n == 0 { 0 } else { 1 + (n - 1) / (step_minus_one + 1) }
+    } else {
+        n / (step_minus_one + 1)
+    }
+}
+
+impl<I: ExactSizeIterator> ExactSizeIterator for StepBy<I> {}
+
+/// G6: core's is `Peekable<I: Iterator>`, whose `peeked` is
+/// `Option<Option<I::Item>>`; rsc can't bound a struct's parameter, so
+/// the item type is a second parameter, always `I::Item`.
+#[derive(Clone)]
+pub struct Peekable<I, T> {
+    iter: I,
+    peeked: Option<Option<T>>,
+}
+
+impl<I: Iterator> Iterator for Peekable<I, I::Item> {
+    type Item = I::Item;
+    fn __rsc_spec() -> u8 {
+        I::__rsc_spec() & 1
+    }
+    fn next(&mut self) -> Option<I::Item> {
+        match self.peeked.take() {
+            Some(v) => v,
+            None => self.iter.next(),
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let peek_len = match &self.peeked {
+            Some(None) => return (0, Some(0)),
+            Some(Some(_)) => 1,
+            None => 0,
+        };
+        let (lo, hi) = self.iter.size_hint();
+        let hi = match hi {
+            Some(h) => {
+                if h > usize::MAX - peek_len { None } else { Some(h + peek_len) }
+            }
+            None => None,
+        };
+        (sat_add(lo, peek_len), hi)
+    }
+    fn nth(&mut self, n: usize) -> Option<I::Item> {
+        match self.peeked.take() {
+            Some(None) => None,
+            Some(Some(x)) => {
+                if n == 0 { Some(x) } else { self.iter.nth(n - 1) }
+            }
+            None => self.iter.nth(n),
+        }
+    }
+}
+
+impl<I: DoubleEndedIterator> DoubleEndedIterator for Peekable<I, I::Item> {
+    fn next_back(&mut self) -> Option<I::Item> {
+        match &mut self.peeked {
+            Some(None) => None,
+            Some(v) => match self.iter.next_back() {
+                Some(x) => Some(x),
+                None => v.take(),
+            },
+            None => self.iter.next_back(),
+        }
+    }
+}
+
+impl<I: ExactSizeIterator> ExactSizeIterator for Peekable<I, I::Item> {}
+
+impl<I: Iterator> Peekable<I, I::Item> {
+    /// The next item, kept for the next `next`.
+    pub fn peek(&mut self) -> Option<&I::Item> {
+        if self.peeked.is_none() {
+            self.peeked = Some(self.iter.next());
+        }
+        match &self.peeked {
+            Some(Some(x)) => Some(x),
+            _ => None,
+        }
+    }
+
+    pub fn peek_mut(&mut self) -> Option<&mut I::Item> {
+        if self.peeked.is_none() {
+            self.peeked = Some(self.iter.next());
+        }
+        match &mut self.peeked {
+            Some(Some(x)) => Some(x),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Copied<I> {
+    it: I,
+}
+
+impl<'a, T: Copy + 'a, I: Iterator<Item = &'a T>> Iterator for Copied<I> {
+    type Item = T;
+    fn __rsc_spec() -> u8 {
+        I::__rsc_spec()
+    }
+    fn next(&mut self) -> Option<T> {
+        match self.it.next() {
+            Some(x) => Some(*x),
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.it.size_hint()
+    }
+    fn nth(&mut self, n: usize) -> Option<T> {
+        match self.it.nth(n) {
+            Some(x) => Some(*x),
+            None => None,
+        }
+    }
+}
+
+// G10: core's DoubleEndedIterator and ExactSizeIterator for Copied are
+// left out for now: rsc can't show `Copied<I>: Iterator` inside them.
+
+#[derive(Clone)]
+pub struct Cloned<I> {
+    it: I,
+}
+
+impl<'a, T: Clone + 'a, I: Iterator<Item = &'a T>> Iterator for Cloned<I> {
+    type Item = T;
+    fn __rsc_spec() -> u8 {
+        I::__rsc_spec()
+    }
+    fn next(&mut self) -> Option<T> {
+        match self.it.next() {
+            Some(x) => Some(x.clone()),
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.it.size_hint()
+    }
+    fn nth(&mut self, n: usize) -> Option<T> {
+        match self.it.nth(n) {
+            Some(x) => Some(x.clone()),
+            None => None,
+        }
+    }
+}
+
+// G10: core's DoubleEndedIterator and ExactSizeIterator for Cloned are
+// left out for now: rsc can't show `Cloned<I>: Iterator` inside them.
+
+// ---- Sum and Product ----
+
+/// `iter.sum()`'s target. The ints add with overflow checks (a panic in
+/// std-lite; rustc's is in core); the floats start from -0.0, as core's.
+pub trait Sum<A = Self>: Sized {
+    fn sum<I: Iterator<Item = A>>(iter: I) -> Self;
+}
+
+pub trait Product<A = Self>: Sized {
+    fn product<I: Iterator<Item = A>>(iter: I) -> Self;
+}
+
+/// The fold every Sum impl forwards to (`Add::add`: overflow-checked
+/// for the ints, as `+`).
+fn sum_of<T: Add<Output = T>, I: Iterator<Item = T>>(iter: I, zero: T) -> T {
+    let mut it = iter;
+    let mut s = zero;
+    while let Some(x) = it.next() {
+        s = Add::add(s, x);
+    }
+    s
+}
+
+fn product_of<T: Mul<Output = T>, I: Iterator<Item = T>>(iter: I, one: T) -> T {
+    let mut it = iter;
+    let mut p = one;
+    while let Some(x) = it.next() {
+        p = Mul::mul(p, x);
+    }
+    p
+}
+
+// Each type's Sum and Product, by value and by reference, forward to
+// those (a reference's items copied).
+
+impl Sum for i8 { fn sum<I: Iterator<Item = i8>>(iter: I) -> i8 { sum_of(iter, 0) } }
+impl<'a> Sum<&'a i8> for i8 { fn sum<I: Iterator<Item = &'a i8>>(iter: I) -> i8 { sum_of(Copied { it: iter }, 0) } }
+impl Product for i8 { fn product<I: Iterator<Item = i8>>(iter: I) -> i8 { product_of(iter, 1) } }
+impl<'a> Product<&'a i8> for i8 { fn product<I: Iterator<Item = &'a i8>>(iter: I) -> i8 { product_of(Copied { it: iter }, 1) } }
+impl Sum for i16 { fn sum<I: Iterator<Item = i16>>(iter: I) -> i16 { sum_of(iter, 0) } }
+impl<'a> Sum<&'a i16> for i16 { fn sum<I: Iterator<Item = &'a i16>>(iter: I) -> i16 { sum_of(Copied { it: iter }, 0) } }
+impl Product for i16 { fn product<I: Iterator<Item = i16>>(iter: I) -> i16 { product_of(iter, 1) } }
+impl<'a> Product<&'a i16> for i16 { fn product<I: Iterator<Item = &'a i16>>(iter: I) -> i16 { product_of(Copied { it: iter }, 1) } }
+impl Sum for i32 { fn sum<I: Iterator<Item = i32>>(iter: I) -> i32 { sum_of(iter, 0) } }
+impl<'a> Sum<&'a i32> for i32 { fn sum<I: Iterator<Item = &'a i32>>(iter: I) -> i32 { sum_of(Copied { it: iter }, 0) } }
+impl Product for i32 { fn product<I: Iterator<Item = i32>>(iter: I) -> i32 { product_of(iter, 1) } }
+impl<'a> Product<&'a i32> for i32 { fn product<I: Iterator<Item = &'a i32>>(iter: I) -> i32 { product_of(Copied { it: iter }, 1) } }
+impl Sum for i64 { fn sum<I: Iterator<Item = i64>>(iter: I) -> i64 { sum_of(iter, 0) } }
+impl<'a> Sum<&'a i64> for i64 { fn sum<I: Iterator<Item = &'a i64>>(iter: I) -> i64 { sum_of(Copied { it: iter }, 0) } }
+impl Product for i64 { fn product<I: Iterator<Item = i64>>(iter: I) -> i64 { product_of(iter, 1) } }
+impl<'a> Product<&'a i64> for i64 { fn product<I: Iterator<Item = &'a i64>>(iter: I) -> i64 { product_of(Copied { it: iter }, 1) } }
+impl Sum for isize { fn sum<I: Iterator<Item = isize>>(iter: I) -> isize { sum_of(iter, 0) } }
+impl<'a> Sum<&'a isize> for isize { fn sum<I: Iterator<Item = &'a isize>>(iter: I) -> isize { sum_of(Copied { it: iter }, 0) } }
+impl Product for isize { fn product<I: Iterator<Item = isize>>(iter: I) -> isize { product_of(iter, 1) } }
+impl<'a> Product<&'a isize> for isize { fn product<I: Iterator<Item = &'a isize>>(iter: I) -> isize { product_of(Copied { it: iter }, 1) } }
+impl Sum for u8 { fn sum<I: Iterator<Item = u8>>(iter: I) -> u8 { sum_of(iter, 0) } }
+impl<'a> Sum<&'a u8> for u8 { fn sum<I: Iterator<Item = &'a u8>>(iter: I) -> u8 { sum_of(Copied { it: iter }, 0) } }
+impl Product for u8 { fn product<I: Iterator<Item = u8>>(iter: I) -> u8 { product_of(iter, 1) } }
+impl<'a> Product<&'a u8> for u8 { fn product<I: Iterator<Item = &'a u8>>(iter: I) -> u8 { product_of(Copied { it: iter }, 1) } }
+impl Sum for u16 { fn sum<I: Iterator<Item = u16>>(iter: I) -> u16 { sum_of(iter, 0) } }
+impl<'a> Sum<&'a u16> for u16 { fn sum<I: Iterator<Item = &'a u16>>(iter: I) -> u16 { sum_of(Copied { it: iter }, 0) } }
+impl Product for u16 { fn product<I: Iterator<Item = u16>>(iter: I) -> u16 { product_of(iter, 1) } }
+impl<'a> Product<&'a u16> for u16 { fn product<I: Iterator<Item = &'a u16>>(iter: I) -> u16 { product_of(Copied { it: iter }, 1) } }
+impl Sum for u32 { fn sum<I: Iterator<Item = u32>>(iter: I) -> u32 { sum_of(iter, 0) } }
+impl<'a> Sum<&'a u32> for u32 { fn sum<I: Iterator<Item = &'a u32>>(iter: I) -> u32 { sum_of(Copied { it: iter }, 0) } }
+impl Product for u32 { fn product<I: Iterator<Item = u32>>(iter: I) -> u32 { product_of(iter, 1) } }
+impl<'a> Product<&'a u32> for u32 { fn product<I: Iterator<Item = &'a u32>>(iter: I) -> u32 { product_of(Copied { it: iter }, 1) } }
+impl Sum for u64 { fn sum<I: Iterator<Item = u64>>(iter: I) -> u64 { sum_of(iter, 0) } }
+impl<'a> Sum<&'a u64> for u64 { fn sum<I: Iterator<Item = &'a u64>>(iter: I) -> u64 { sum_of(Copied { it: iter }, 0) } }
+impl Product for u64 { fn product<I: Iterator<Item = u64>>(iter: I) -> u64 { product_of(iter, 1) } }
+impl<'a> Product<&'a u64> for u64 { fn product<I: Iterator<Item = &'a u64>>(iter: I) -> u64 { product_of(Copied { it: iter }, 1) } }
+impl Sum for usize { fn sum<I: Iterator<Item = usize>>(iter: I) -> usize { sum_of(iter, 0) } }
+impl<'a> Sum<&'a usize> for usize { fn sum<I: Iterator<Item = &'a usize>>(iter: I) -> usize { sum_of(Copied { it: iter }, 0) } }
+impl Product for usize { fn product<I: Iterator<Item = usize>>(iter: I) -> usize { product_of(iter, 1) } }
+impl<'a> Product<&'a usize> for usize { fn product<I: Iterator<Item = &'a usize>>(iter: I) -> usize { product_of(Copied { it: iter }, 1) } }
+impl Sum for f32 { fn sum<I: Iterator<Item = f32>>(iter: I) -> f32 { sum_of(iter, -0.0) } }
+impl<'a> Sum<&'a f32> for f32 { fn sum<I: Iterator<Item = &'a f32>>(iter: I) -> f32 { sum_of(Copied { it: iter }, -0.0) } }
+impl Product for f32 { fn product<I: Iterator<Item = f32>>(iter: I) -> f32 { product_of(iter, 1.0) } }
+impl<'a> Product<&'a f32> for f32 { fn product<I: Iterator<Item = &'a f32>>(iter: I) -> f32 { product_of(Copied { it: iter }, 1.0) } }
+impl Sum for f64 { fn sum<I: Iterator<Item = f64>>(iter: I) -> f64 { sum_of(iter, -0.0) } }
+impl<'a> Sum<&'a f64> for f64 { fn sum<I: Iterator<Item = &'a f64>>(iter: I) -> f64 { sum_of(Copied { it: iter }, -0.0) } }
+impl Product for f64 { fn product<I: Iterator<Item = f64>>(iter: I) -> f64 { product_of(iter, 1.0) } }
+impl<'a> Product<&'a f64> for f64 { fn product<I: Iterator<Item = &'a f64>>(iter: I) -> f64 { product_of(Copied { it: iter }, 1.0) } }
+
+// ---- Range and Step ----
+
+/// `a..b`. rsc's `for` over a range expression is compiler-lowered (no
+/// std calls); a range anywhere else is this struct.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct Range<Idx> {
+    pub start: Idx,
+    pub end: Idx,
+}
+
+impl<Idx: PartialOrd> Range<Idx> {
+    pub fn contains(&self, item: &Idx) -> bool {
+        self.start <= *item && *item < self.end
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !(self.start < self.end)
+    }
+}
+
+/// `start..end`, each as Debug.
+impl<Idx: fmt::Debug> fmt::Debug for Range<Idx> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.start, f)?;
+        f.write_str("..")?;
+        fmt::Debug::fmt(&self.end, f)
+    }
+}
+
+mod private {
+    pub trait Sealed {}
+    impl Sealed for i8 {}
+    impl Sealed for i16 {}
+    impl Sealed for i32 {}
+    impl Sealed for i64 {}
+    impl Sealed for isize {}
+    impl Sealed for u8 {}
+    impl Sealed for u16 {}
+    impl Sealed for u32 {}
+    impl Sealed for u64 {}
+    impl Sealed for usize {}
+}
+
+
+/// The integer types a Range iterates (sealed). Each maps, in order, onto
+/// a span of u64 (`bits`: signed ones offset by 2^63), where the steps are
+/// counted and the ends compared. (Not `: Copy + PartialOrd`, core's: rsc
+/// can't yet give a std trait a compiler-bound supertrait with parameters,
+/// G8, and a Copy supertrait isn't seen in a generic body, G12.)
+pub trait Step: Sized + private::Sealed {
+    fn bits(&self) -> u64;
+    fn from_bits(b: u64) -> Self;
+
+    /// core's: the steps from `start` to `end`, `(usize::MAX, None)` when
+    /// more than a usize.
+    fn steps_between(start: &Self, end: &Self) -> (usize, Option<usize>) {
+        if start.bits() < end.bits() {
+            let d = end.bits() - start.bits();
+            if d > usize::MAX as u64 { (usize::MAX, None) } else { (d as usize, Some(d as usize)) }
+        } else {
+            (0, Some(0))
+        }
+    }
+}
+
+impl Step for i8 {
+    fn bits(&self) -> u64 {
+        (*self as i64 as u64) ^ 0x8000_0000_0000_0000
+    }
+    fn from_bits(b: u64) -> i8 {
+        (b ^ 0x8000_0000_0000_0000) as i64 as i8
+    }
+}
+
+impl Step for i16 {
+    fn bits(&self) -> u64 {
+        (*self as i64 as u64) ^ 0x8000_0000_0000_0000
+    }
+    fn from_bits(b: u64) -> i16 {
+        (b ^ 0x8000_0000_0000_0000) as i64 as i16
+    }
+}
+
+impl Step for i32 {
+    fn bits(&self) -> u64 {
+        (*self as i64 as u64) ^ 0x8000_0000_0000_0000
+    }
+    fn from_bits(b: u64) -> i32 {
+        (b ^ 0x8000_0000_0000_0000) as i64 as i32
+    }
+}
+
+impl Step for i64 {
+    fn bits(&self) -> u64 {
+        (*self as i64 as u64) ^ 0x8000_0000_0000_0000
+    }
+    fn from_bits(b: u64) -> i64 {
+        (b ^ 0x8000_0000_0000_0000) as i64 as i64
+    }
+}
+
+impl Step for isize {
+    fn bits(&self) -> u64 {
+        (*self as i64 as u64) ^ 0x8000_0000_0000_0000
+    }
+    fn from_bits(b: u64) -> isize {
+        (b ^ 0x8000_0000_0000_0000) as i64 as isize
+    }
+}
+
+impl Step for u8 {
+    fn bits(&self) -> u64 {
+        *self as u64
+    }
+    fn from_bits(b: u64) -> u8 {
+        b as u8
+    }
+}
+
+impl Step for u16 {
+    fn bits(&self) -> u64 {
+        *self as u64
+    }
+    fn from_bits(b: u64) -> u16 {
+        b as u16
+    }
+}
+
+impl Step for u32 {
+    fn bits(&self) -> u64 {
+        *self as u64
+    }
+    fn from_bits(b: u64) -> u32 {
+        b as u32
+    }
+}
+
+impl Step for u64 {
+    fn bits(&self) -> u64 {
+        *self as u64
+    }
+    fn from_bits(b: u64) -> u64 {
+        b as u64
+    }
+}
+
+impl Step for usize {
+    fn bits(&self) -> u64 {
+        *self as u64
+    }
+    fn from_bits(b: u64) -> usize {
+        b as usize
+    }
+}
+
+/// Each new value is made from its bits, so no item is copied.
+impl<A: Step> Iterator for Range<A> {
+    type Item = A;
+    fn __rsc_spec() -> u8 {
+        3
+    }
+    fn next(&mut self) -> Option<A> {
+        let b = self.start.bits();
+        if b < self.end.bits() {
+            self.start = A::from_bits(b + 1);
+            Some(A::from_bits(b))
+        } else {
+            None
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        A::steps_between(&self.start, &self.end)
+    }
+    fn nth(&mut self, n: usize) -> Option<A> {
+        let b = self.start.bits();
+        let e = self.end.bits();
+        // core's: start + n, if it is below end
+        if b < e && (n as u64) < e - b {
+            let at = b + n as u64;
+            self.start = A::from_bits(at + 1);
+            return Some(A::from_bits(at));
+        }
+        self.start = A::from_bits(e);
+        None
+    }
+}
+
+impl<A: Step> DoubleEndedIterator for Range<A> {
+    fn next_back(&mut self) -> Option<A> {
+        let e = self.end.bits();
+        if self.start.bits() < e {
+            self.end = A::from_bits(e - 1);
+            Some(A::from_bits(e - 1))
+        } else {
+            None
+        }
+    }
+    fn nth_back(&mut self, n: usize) -> Option<A> {
+        let b = self.start.bits();
+        let e = self.end.bits();
+        // core's: end - n, if it is above start
+        if b < e && (n as u64) < e - b {
+            let at = e - n as u64 - 1;
+            self.end = A::from_bits(at);
+            return Some(A::from_bits(at));
+        }
+        self.end = A::from_bits(b);
+        None
+    }
+}
+
+// core's: the ranges whose length always fits a usize (on 32 bits:
+// not i64 or u64).
+impl ExactSizeIterator for Range<i8> {}
+impl ExactSizeIterator for Range<i16> {}
+impl ExactSizeIterator for Range<i32> {}
+impl ExactSizeIterator for Range<isize> {}
+impl ExactSizeIterator for Range<u8> {}
+impl ExactSizeIterator for Range<u16> {}
+impl ExactSizeIterator for Range<u32> {}
+impl ExactSizeIterator for Range<usize> {}

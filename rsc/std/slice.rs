@@ -1,7 +1,10 @@
-//! `[T]` methods that need no closures or iterators, as traits in the
-//! prelude (rsc has `len` and `is_empty` built in).
+//! `[T]` methods that need no closures, as traits in the prelude (rsc has
+//! `len` and `is_empty` built in), and the slice iterators `Iter` and
+//! `IterMut` (std::slice's), with IntoIterator for `&[T]` and `&mut [T]`.
 
-use super::intrinsics::{panic_bounds, ptr_read, ptr_write};
+use super::intrinsics::{panic_bounds, ptr_add, ptr_read, ptr_write, size_of, slice_from_raw_parts, slice_from_raw_parts_mut};
+use super::clone::Clone;
+use super::iter::{DoubleEndedIterator, ExactSizeIterator, IntoIterator, Iterator};
 use super::option::Option::{self, None, Some};
 use super::result::Result::{self, Err, Ok};
 use super::cmp::{Ord, Ordering, PartialEq};
@@ -17,6 +20,8 @@ pub trait SliceExt<T> {
     fn swap(&mut self, a: usize, b: usize);
     fn reverse(&mut self);
     fn split_at(&self, mid: usize) -> (&[T], &[T]);
+    fn iter(&self) -> Iter<'_, T>;
+    fn iter_mut(&mut self) -> IterMut<'_, T>;
 }
 
 impl<T> SliceExt<T> for [T] {
@@ -77,6 +82,240 @@ impl<T> SliceExt<T> for [T] {
             panic!("mid > len");
         }
         (&self[..mid], &self[mid..])
+    }
+
+    fn iter(&self) -> Iter<'_, T> {
+        Iter::new(self)
+    }
+
+    fn iter_mut(&mut self) -> IterMut<'_, T> {
+        IterMut::new(self)
+    }
+}
+
+// ---- the slice iterators: rustc's (ptr, end) pairs ----
+//
+// `ptr` is the next item and `end` one past the last, so `next` is a
+// compare, a load and an add, with no index or bounds check. For a
+// zero-sized T, which has no addresses to walk, `ptr` stays put and `end`
+// is `ptr` plus the items left in bytes (rustc's representation too).
+// `_life` holds the borrow's lifetime (rsc has no PhantomData yet); it is
+// always None.
+
+/// `p`'s address. (rsc has no pointer-to-integer cast: the pointer's bits,
+/// read as a usize.)
+pub(crate) fn addr<T>(p: *mut T) -> usize {
+    unsafe { ptr_read(&p as *const *mut T as *const usize) }
+}
+
+/// `p` plus `n` bytes, wrapping (`n` as usize::MAX - k is minus k + 1).
+pub(crate) fn byte_add<T>(p: *mut T, n: usize) -> *mut T {
+    unsafe { ptr_add(p as *mut u8, n) as *mut T }
+}
+
+/// The items from `ptr` to `end`.
+pub(crate) fn items_between<T>(ptr: *mut T, end: *mut T) -> usize {
+    let d = addr(end) - addr(ptr);
+    if size_of::<T>() == 0 { d } else { d / size_of::<T>() }
+}
+
+/// One past `p`'s `len` items (in bytes for a zero-sized T).
+pub(crate) fn end_of<T>(p: *mut T, len: usize) -> *mut T {
+    if size_of::<T>() == 0 { byte_add(p, len) } else { unsafe { ptr_add(p, len) } }
+}
+
+/// `<[T]>::iter`'s.
+pub struct Iter<'a, T> {
+    ptr: *mut T,
+    end: *mut T,
+    _life: Option<&'a T>,
+}
+
+impl<'a, T> Iter<'a, T> {
+    fn new(s: &'a [T]) -> Iter<'a, T> {
+        let p = s as *const [T] as *const T as *mut T;
+        Iter { ptr: p, end: end_of(p, s.len()), _life: None }
+    }
+
+    /// What is left.
+    pub fn as_slice(&self) -> &'a [T] {
+        unsafe { slice_from_raw_parts(self.ptr as *const T, items_between(self.ptr, self.end)) }
+    }
+}
+
+impl<'a, T> Clone for Iter<'a, T> {
+    fn clone(&self) -> Iter<'a, T> {
+        Iter { ptr: self.ptr, end: self.end, _life: None }
+    }
+}
+
+impl<'a, T> Iterator for Iter<'a, T> {
+    type Item = &'a T;
+    fn __rsc_spec() -> u8 {
+        3
+    }
+    fn next(&mut self) -> Option<&'a T> {
+        let r = self.ptr;
+        if r == self.end {
+            return None;
+        }
+        if size_of::<T>() == 0 {
+            self.end = byte_add(self.end, usize::MAX);
+        } else {
+            self.ptr = unsafe { ptr_add(r, 1) };
+        }
+        Some(unsafe { &*r })
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = items_between(self.ptr, self.end);
+        (n, Some(n))
+    }
+    fn count(self) -> usize {
+        items_between(self.ptr, self.end)
+    }
+    fn nth(&mut self, n: usize) -> Option<&'a T> {
+        if n >= items_between(self.ptr, self.end) {
+            if size_of::<T>() == 0 { self.end = self.ptr } else { self.ptr = self.end }
+            return None;
+        }
+        if size_of::<T>() == 0 {
+            self.end = byte_add(self.end, usize::MAX - n);
+            return Some(unsafe { &*self.ptr });
+        }
+        let r = unsafe { ptr_add(self.ptr, n) };
+        self.ptr = unsafe { ptr_add(r, 1) };
+        Some(unsafe { &*r })
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
+    fn next_back(&mut self) -> Option<&'a T> {
+        if self.ptr == self.end {
+            return None;
+        }
+        if size_of::<T>() == 0 {
+            self.end = byte_add(self.end, usize::MAX);
+            return Some(unsafe { &*self.ptr });
+        }
+        self.end = unsafe { ptr_add(self.end, usize::MAX) };
+        Some(unsafe { &*self.end })
+    }
+    fn nth_back(&mut self, n: usize) -> Option<&'a T> {
+        if n >= items_between(self.ptr, self.end) {
+            self.end = self.ptr;
+            return None;
+        }
+        if size_of::<T>() == 0 {
+            self.end = byte_add(self.end, usize::MAX - n);
+            return Some(unsafe { &*self.ptr });
+        }
+        self.end = unsafe { ptr_add(self.end, usize::MAX - n) };
+        Some(unsafe { &*self.end })
+    }
+}
+
+impl<'a, T> ExactSizeIterator for Iter<'a, T> {}
+
+/// `<[T]>::iter_mut`'s: as Iter (each item is handed out once).
+pub struct IterMut<'a, T> {
+    ptr: *mut T,
+    end: *mut T,
+    _life: Option<&'a mut T>,
+}
+
+impl<'a, T> IterMut<'a, T> {
+    fn new(s: &'a mut [T]) -> IterMut<'a, T> {
+        let n = s.len();
+        let p = s as *mut [T] as *mut T;
+        IterMut { ptr: p, end: end_of(p, n), _life: None }
+    }
+
+    /// What is left, for `'a`.
+    pub fn into_slice(self) -> &'a mut [T] {
+        unsafe { slice_from_raw_parts_mut(self.ptr, items_between(self.ptr, self.end)) }
+    }
+}
+
+impl<'a, T> Iterator for IterMut<'a, T> {
+    type Item = &'a mut T;
+    fn __rsc_spec() -> u8 {
+        3
+    }
+    fn next(&mut self) -> Option<&'a mut T> {
+        let r = self.ptr;
+        if r == self.end {
+            return None;
+        }
+        if size_of::<T>() == 0 {
+            self.end = byte_add(self.end, usize::MAX);
+        } else {
+            self.ptr = unsafe { ptr_add(r, 1) };
+        }
+        Some(unsafe { &mut *r })
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = items_between(self.ptr, self.end);
+        (n, Some(n))
+    }
+    fn count(self) -> usize {
+        items_between(self.ptr, self.end)
+    }
+    fn nth(&mut self, n: usize) -> Option<&'a mut T> {
+        if n >= items_between(self.ptr, self.end) {
+            if size_of::<T>() == 0 { self.end = self.ptr } else { self.ptr = self.end }
+            return None;
+        }
+        if size_of::<T>() == 0 {
+            self.end = byte_add(self.end, usize::MAX - n);
+            return Some(unsafe { &mut *self.ptr });
+        }
+        let r = unsafe { ptr_add(self.ptr, n) };
+        self.ptr = unsafe { ptr_add(r, 1) };
+        Some(unsafe { &mut *r })
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for IterMut<'a, T> {
+    fn next_back(&mut self) -> Option<&'a mut T> {
+        if self.ptr == self.end {
+            return None;
+        }
+        if size_of::<T>() == 0 {
+            self.end = byte_add(self.end, usize::MAX);
+            return Some(unsafe { &mut *self.ptr });
+        }
+        self.end = unsafe { ptr_add(self.end, usize::MAX) };
+        Some(unsafe { &mut *self.end })
+    }
+    fn nth_back(&mut self, n: usize) -> Option<&'a mut T> {
+        if n >= items_between(self.ptr, self.end) {
+            self.end = self.ptr;
+            return None;
+        }
+        if size_of::<T>() == 0 {
+            self.end = byte_add(self.end, usize::MAX - n);
+            return Some(unsafe { &mut *self.ptr });
+        }
+        self.end = unsafe { ptr_add(self.end, usize::MAX - n) };
+        Some(unsafe { &mut *self.end })
+    }
+}
+
+impl<'a, T> ExactSizeIterator for IterMut<'a, T> {}
+
+impl<'a, T> IntoIterator for &'a [T] {
+    type Item = &'a T;
+    type IntoIter = Iter<'a, T>;
+    fn into_iter(self) -> Iter<'a, T> {
+        Iter::new(self)
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut [T] {
+    type Item = &'a mut T;
+    type IntoIter = IterMut<'a, T>;
+    fn into_iter(self) -> IterMut<'a, T> {
+        IterMut::new(self)
     }
 }
 

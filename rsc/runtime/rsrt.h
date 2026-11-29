@@ -434,11 +434,46 @@ RS_NORETURN void rs_exit(int32_t code);
  * Termination for Result. r0 err, r1 dbg. */
 RS_NORETURN void rs_main_err(const void *err, rs_fmt_fn dbg);
 
-/* std::env::args: the count, and argument i as (r0 ptr, r1 len) packed in
- * a uint64_t (ptr is the low word). The bytes are argv's, not copied and
- * not checked for UTF-8. Out of range gives (NULL, 0). */
+/* std::env::args: the count, and argument i: its bytes (argv's, not
+ * copied and not checked for UTF-8) with the length in *len. Out of range
+ * gives NULL and 0. */
 uint32_t rs_args_len(void);
-uint64_t rs_arg(uint32_t i); /* r0 i -> r0 ptr, r1 len */
+const uint8_t *rs_arg(uint32_t i, size_t *len); /* r0 i, r1 len */
+
+/* ------------------------------------------------------------------ */
+/* I/O for std's io, fs and env (contract 3.5.1; sys.c, io.c)         */
+/*
+ * Each returns >= 0 for success or -errno, and retries EINTR. Paths are
+ * not NUL-terminated and may be any length (std rejects a path with a
+ * NUL before calling).
+ */
+/* bytes read, 0 at EOF. r0 fd, r1 p, r2 n */
+int32_t rs_read(int32_t fd, uint8_t *p, size_t n);
+/* writes all n bytes (retrying short writes): n. r0 fd, r1 p, r2 n */
+int32_t rs_write_fd(int32_t fd, const uint8_t *p, size_t n);
+/* a new fd (O_CLOEXEC, permissions 0666). mode 0: read (File::open); 1:
+ * write, create, truncate (File::create); 2: write, create, append.
+ * r0 path, r1 len, r2 mode */
+int32_t rs_open(const uint8_t *path, size_t len, uint32_t mode);
+/* 0. An EINTR counts as success (Linux has freed the fd). r0 fd */
+int32_t rs_close(int32_t fd);
+/* 0. r0 path, r1 len */
+int32_t rs_unlink(const uint8_t *path, size_t len);
+/* BufRead::fill_buf for stdin: the buffered bytes (*len of them), read
+ * into the buffer (4 KiB) when it is empty; *len 0 at EOF (and when stdin
+ * is closed). An error gives NULL with the errno in *len. r0 len */
+const uint8_t *rs_stdin_fill(size_t *len);
+/* BufRead::consume: n bytes of what fill gave (at most all of it). r0 n */
+void rs_stdin_consume(size_t n);
+/* into print!'s line buffer, so the two keep their order: n. Errors are
+ * returned, never a panic. r0 p, r1 n */
+int32_t rs_stdout_write(const uint8_t *p, size_t n);
+/* flush print!'s buffer: 0. Never panics */
+int32_t rs_stdout_try_flush(void);
+/* unbuffered: n. A closed stderr (EBADF) counts as success. r0 p, r1 n */
+int32_t rs_stderr_write(const uint8_t *p, size_t n);
+/* musl's strerror text for an errno, its length in *len. r0 code, r1 len */
+const uint8_t *rs_strerror(int32_t code, size_t *len);
 
 /* ------------------------------------------------------------------ */
 /* Float-to-int `as` casts: saturating, NaN -> 0, truncating toward zero */

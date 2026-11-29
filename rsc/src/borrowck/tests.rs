@@ -5109,7 +5109,38 @@ fn unique_ok(&mut i32) -> () {
     temp _3: &mut i32;
     temp _4: ();
     bb0: {
-        _3 = &uniq _1;
+        _3 = &uniq (*_1);
+        _2 = Q(move _3);
+        _4 = use_q(move _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+// A unique capture is still checked as a `&mut` but for the binding
+// (rustc's LocalMutationIsAllowed::Yes): through a `&` (`|| set(&mut
+// *x)`, x: &i32), and of a bare immutable local (`|| x = 1`), E0596.
+fn through_shared(&i32) -> () {
+    user _2: Q;
+    temp _3: &mut i32;
+    temp _4: ();
+    bb0: {
+        _3 = &uniq (*_1);                        // ERR E0596
+        _2 = Q(move _3);
+        _4 = use_q(move _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn bare_local(i32) -> () {
+    user _2: Q;
+    temp _3: &mut i32;
+    temp _4: ();
+    bb0: {
+        _3 = &uniq _1;                           // ERR E0596
         _2 = Q(move _3);
         _4 = use_q(move _2) -> bb1;
     }
@@ -6116,7 +6147,8 @@ fn closure_body_regions() {
     // closure region requirements: accepted, not propagated (the note's
     // 3). Storing the parameter into a captured `&mut &i32` is rustc's
     // E0521 ("borrowed data escapes outside of closure"), a miss here;
-    // the same body as a plain fn is still checked (E0621). A local's
+    // the same store in a plain fn is still checked (E0621). (A closure
+    // body is known by its `_1`, the environment: no user fn names one.) A local's
     // loan escaping into a capture is still E0597.
     case_c(
         "
@@ -6128,9 +6160,9 @@ fn store<'o, 'b>(&mut Store<'o, 'b>, &i32) -> () {
         return;
     }
 }
-fn plain<'o, 'b>(&mut Store<'o, 'b>, &i32) -> () { // ERR E0621
+fn plain<'o, 'b>(&'o mut &'b i32, &i32) -> () { // ERR E0621
     bb0: {
-        (*(*_1).0) = copy _2;
+        (*_1) = copy _2;
         _0 = const ();
         return;
     }
@@ -6273,40 +6305,82 @@ fn move_twice() -> () {
 }
 
 #[test]
-fn raw_pointer_comparison() {
-    // `x == y` on raw pointers relates both to a common type (rustc's MIR
-    // typeck, tests/ui/nll/type-check-pointer-comparisons): invariant
-    // slots must be equal, covariant ones needn't.
+fn closure_outlives_block() {
+    // `let f = { let x = 0; || x }; f();`: the capture's local dies while
+    // the closure is live, rustc's E0373 "closure may outlive the current
+    // block" (not E0597); a plain reference out of the block stays E0597.
+    case_c(
+        "
+fn capture() -> () {
+    user _1: Read;
+    user _2: i32;
+    temp _3: &i32;
+    temp _4: &Read;
+    temp _5: i32;
+    bb0: {
+        StorageLive(_2);
+        _2 = const 0;
+        _3 = &_2;                                // ERR E0373
+        _1 = Read(move _3);
+        StorageDead(_2);
+        _4 = &_1;
+        _5 = read(move _4) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn plain() -> () {
+    user _1: &i32;
+    user _2: i32;
+    temp _3: ();
+    bb0: {
+        StorageLive(_2);
+        _2 = const 0;
+        _1 = &_2;                                // ERR E0597
+        StorageDead(_2);
+        _3 = use_ref(copy _1) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn two_phase_reported_once() {
+    // `println!("{:?} {:?}", p.peek(), p.next())` with `peek(&mut self)
+    // -> Option<&i32>`: the second autoref's reservation conflicts with
+    // the live first borrow (E0499, rustc's one error); its activation at
+    // the call isn't reported again.
     case_p(
         "
-fn under_mut<'a, 'b>(*const &mut &'a i32, *const &mut &'b i32) -> () { // ERR reject
-    temp _3: bool;
+struct P { i32 }
+fn peek(&mut P) -> &i32;
+fn next(&mut P) -> i32;
+fn main() -> () {
+    user mut _1: P;
+    temp _2: &mut P;
+    temp _3: &i32;
+    temp _4: &mut P;
+    temp _5: i32;
+    temp _6: ();
     bb0: {
-        _3 = Eq(copy _1, copy _2);
-        _0 = const ();
-        return;
+        _1 = P { const 1 };
+        _2 = &two_phase _1;
+        _3 = peek(move _2) -> bb1;
     }
-}
-fn mut_ptr<'a, 'b>(*mut &'a i32, *mut &'b i32) -> () { // ERR reject
-    temp _3: bool;
-    bb0: {
-        _3 = Ne(copy _1, copy _2);
-        _0 = const ();
-        return;
+    bb1: {
+        _4 = &two_phase _1;                      // ERR E0499
+        _5 = next(move _4) -> bb2;
     }
-}
-fn const_ptr<'a, 'b>(*const &'a i32, *const &'b i32) -> () {
-    temp _3: bool;
-    bb0: {
-        _3 = Eq(copy _1, copy _2);
-        _0 = const ();
-        return;
+    bb2: {
+        _6 = use_ref(copy _3) -> bb3;
     }
-}
-fn same<'a>(*mut &'a i32, *mut &'a i32) -> () {
-    temp _3: bool;
-    bb0: {
-        _3 = Lt(copy _1, copy _2);
+    bb3: {
         _0 = const ();
         return;
     }

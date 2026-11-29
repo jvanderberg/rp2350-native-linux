@@ -18,9 +18,19 @@ macro_rules! format {
     }};
 }
 
+#[path = "../borrow.rs"]
+pub mod borrow;
 #[path = "../boxed.rs"]
 pub mod boxed;
+#[path = "../cell.rs"]
+pub mod cell;
+#[path = "../collections.rs"]
+pub mod collections;
 // (`fmt.rs` is rsc-only: this crate's fmt is core's, fmt.rs below.)
+#[path = "../hash.rs"]
+pub mod hash;
+#[path = "../iter.rs"]
+pub mod iter;
 #[path = "../mem.rs"]
 pub mod mem;
 #[path = "../num.rs"]
@@ -29,6 +39,8 @@ pub mod num;
 pub mod option;
 #[path = "../prelude.rs"]
 pub mod prelude;
+#[path = "../rc.rs"]
+pub mod rc;
 #[path = "../result.rs"]
 pub mod result;
 #[path = "../slice.rs"]
@@ -55,6 +67,8 @@ pub mod cmp {
 }
 pub mod ops {
     pub use core::ops::*;
+    /// std-lite's (rsc's std::ops re-exports it the same way).
+    pub use crate::iter::Range;
 }
 pub mod default {
     pub use core::default::*;
