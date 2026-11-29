@@ -444,6 +444,18 @@ pub trait Pread {
     fn pread(&mut self, off: u64, buf: &mut [u8]) -> R<()>;
 }
 
+/// A whole file in memory, owned.
+pub struct Owned(pub Vec<u8>);
+
+impl Pread for Owned {
+    fn len(&mut self) -> R<u64> {
+        Ok(self.0.len() as u64)
+    }
+    fn pread(&mut self, off: u64, buf: &mut [u8]) -> R<()> {
+        Bytes(&self.0).pread(off, buf)
+    }
+}
+
 /// A whole file in memory.
 pub struct Bytes<'a>(pub &'a [u8]);
 

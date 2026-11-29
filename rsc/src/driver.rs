@@ -1253,6 +1253,26 @@ mod tests {
         assert_eq!(tcx.fns[spush].kind, crate::ty::FnKind::Foreign);
         assert!(r.body_blob(spush as u32).unwrap().is_none());
         assert!(tcx.fns.iter().all(|g| g.symbol != "rs_user_main"));
+        // meta::StdLib over it, into a crate that has a fn already (ids move)
+        let mut lib = crate::meta::StdLib::open(f.data[1].clone()).unwrap();
+        let (mut tcx, mut sy) = (crate::ty::Tcx::new(), crate::syntax::intern::Interner::new());
+        let unit = tcx.intern(crate::ty::TyKind::Tuple(Vec::new()));
+        tcx.fns.push(crate::ty::FnDef { name: sy.intern(b"x"), symbol: String::from("x"), kind: crate::ty::FnKind::Extern, params: Vec::new(), ret: unit, diverges: false, regions: None, span: Default::default(), file: crate::diag::FileId(0), generics: 0, copy_params: 0, instance_of: None });
+        lib.import(&mut tcx, &mut sy).unwrap();
+        let at = |s: &str| crate::ty::FnId(tcx.fns.iter().position(|g| g.symbol == s).unwrap() as u32);
+        let (push, spush) = (at("rs.std.vec.Vec.push"), at("rs.std.string.String.push"));
+        assert_eq!(lib.std_fn(push), Some(push.0 - 1));
+        assert_eq!(lib.std_fn(crate::ty::FnId(0)), None);
+        let b = lib.body(push).unwrap().expect("Vec::push's body");
+        assert_eq!(b.func, push);
+        assert!(lib.body(spush).unwrap().is_none() && lib.body(crate::ty::FnId(0)).unwrap().is_none());
+        // a std of another build, or not std, is stale
+        let mut other = f.data[1].clone();
+        other[16] ^= 1;
+        assert_eq!(crate::meta::StdLib::open(other).err(), Some(crate::meta::Error::Stale));
+        let mut not_std = f.data[1].clone();
+        not_std[12] = 0;
+        assert_eq!(crate::meta::StdLib::open(not_std).err(), Some(crate::meta::Error::Stale));
         let mut f = Fake::default();
         assert_eq!(run(&mut f, &["-Z", "build-std"]), EXIT_USAGE);
     }
