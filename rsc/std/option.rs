@@ -248,6 +248,27 @@ impl<'a, T: Copy> Option<&'a T> {
     }
 }
 
+/// G52: core's.
+impl<'a, T: Clone> Option<&'a T> {
+    pub fn cloned(self) -> Option<T> {
+        match self {
+            Some(x) => Some(x.clone()),
+            None => None,
+        }
+    }
+}
+
+// G52's `Option<&mut T>::cloned` waits on an rsc gap: it calls inherent
+// impls for `Option<&T>` and `Option<&mut T>` duplicates (E0592).
+// impl<'a, T: Clone> Option<&'a mut T> {
+//     pub fn cloned(self) -> Option<T> {
+//         match self {
+//             Some(x) => Some(x.clone()),
+//             None => None,
+//         }
+//     }
+// }
+
 /// `Option::iter`'s (and `Result::iter`'s, as result::Iter): the one
 /// value, if any. TrustedLen as core's.
 pub struct Iter<'a, T> {
