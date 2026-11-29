@@ -1041,9 +1041,17 @@ impl<'a> Ck<'a> {
             ExprKind::Struct(path, fields, base) => self.struct_lit(e, path, fields, base),
             ExprKind::Macro(m) => self.macro_expr(e, m),
             // `a..b` as a value: std's `Range { start, end }` (3.2.3)
-            ExprKind::Range(Some(a), Some(b), ast::RangeLimits::HalfOpen) if self.s.iter_lang[4].is_some() => self.range_value(a, b, exp),
+            ExprKind::Range(Some(a), Some(b), ast::RangeLimits::HalfOpen) if self.s.iter_lang[4].is_some() => {
+                let r = crate::ty::AdtId(self.s.iter_lang[4].unwrap_or(0));
+                self.range_value(a, b, exp, r)
+            }
+            // `a..=b`: std's `RangeInclusive::new(a, b)` (3.7, the builder's)
+            ExprKind::Range(Some(a), Some(b), ast::RangeLimits::Closed) if matches!(self.s.std_item(b"iter", b"RangeInclusive", Ns::Type), Some(Def::Adt(_))) => {
+                let Some(Def::Adt(r)) = self.s.std_item(b"iter", b"RangeInclusive", Ns::Type) else { return self.err_ty() };
+                self.range_value(a, b, exp, r)
+            }
             ExprKind::Range(..) => {
-                self.s.unsupported(self.file, sp, "this range outside `for` and slicing (only `a..b` is a value)");
+                self.s.unsupported(self.file, sp, "this range outside `for` and slicing (only `a..b` and `a..=b` are values)");
                 self.err_ty()
             }
             ExprKind::Closure(c) => self.closure(e, c, exp),
@@ -2247,8 +2255,7 @@ impl<'a> Ck<'a> {
 
     /// `a..b` as a value: `Range<T>` (3.2.3).
     #[inline(never)]
-    fn range_value(&mut self, a: ExprId, b: ExprId, exp: Option<TyId>) -> TyId {
-        let r = crate::ty::AdtId(self.s.iter_lang[4].unwrap_or(0));
+    fn range_value(&mut self, a: ExprId, b: ExprId, exp: Option<TyId>, r: AdtId) -> TyId {
         let hint = match exp.and_then(|t| self.kind_of(t)) {
             Some(TyKind::Adt(x, xs)) if x == r => xs.first().copied(),
             _ => None,

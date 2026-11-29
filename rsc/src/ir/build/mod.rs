@@ -2844,6 +2844,15 @@ impl<'a> B<'a> {
     fn range_value(&mut self, dest: Place, a: ExprId, b: ExprId, ty: TyId, span: Sp) {
         let TyKind::Adt(r, args) = self.s.tcx.kind(ty).clone() else { return };
         let mut ops = self.operands_in_order(&[a, b]);
+        // `a..=b`: `RangeInclusive::new(a, b)`
+        if Some(r.0) != self.s.iter_lang[4] {
+            let new = self.s.sy.intern(b"new");
+            if let Some(crate::sema::Def::Fn(f)) = self.s.methods.iter().find(|m| m.adt == r && m.name == new).map(|m| m.def) {
+                let callee = self.s.callee(f, args);
+                self.call_into(callee, ops, dest, false, span);
+            }
+            return;
+        }
         let s0 = self.s.sy.intern(b"start");
         if self.s.tcx.adt(r).variants[0].fields.first().is_some_and(|f| f.name != Some(s0)) {
             ops.swap(0, 1);

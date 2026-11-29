@@ -433,7 +433,13 @@ impl Sema {
         }
         let it = self.sy.intern(b"iter");
         if let Some(Def::Mod(m)) = self.lookup_in(std_sc, it, Ns::Type) {
-            self.bind_iter_lang(self.mods[m.0 as usize].scope);
+            let isc = self.mods[m.0 as usize].scope;
+            self.bind_iter_lang(isc);
+            // `std::ops::RangeInclusive` is std::iter's (3.7), when std has it
+            let ri = self.sy.intern(b"RangeInclusive");
+            if let Some(d @ Def::Adt(_)) = self.lookup_in(isc, ri, Ns::Type) {
+                self.define(ops_sc, ri, Ns::Type, d, f, sp);
+            }
         }
         if let Some(Def::Fn(f)) = item(self, b"rt", b"sink_write", Ns::Value) {
             self.io_lang[2] = Some(f.0);
