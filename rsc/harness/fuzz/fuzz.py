@@ -124,13 +124,20 @@ class Runner:
             f.write(src)
         res = {"name": name, "src": src}
         if link_oracle:
-            o = subprocess.run(["rustc", "+" + self.tc] + ORACLE_FLAGS + LINK_FLAGS + ["-o", os.path.join(d, "oracle", name), p],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            cmd = ["rustc", "+" + self.tc] + ORACLE_FLAGS + LINK_FLAGS + ["-o", os.path.join(d, "oracle", name), p]
         else:
-            o = subprocess.run(["rustc", "+" + self.tc] + ORACLE_FLAGS + ["--emit=metadata", "-o", os.path.join(d, "meta", name + ".rmeta"), p],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        res["oracle_ok"] = o.returncode == 0
-        res["oracle_cerr"] = o.stderr
+            cmd = ["rustc", "+" + self.tc] + ORACLE_FLAGS + ["--emit=metadata", "-o", os.path.join(d, "meta", name + ".rmeta"), p]
+        try:
+            o = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=60)
+            res["oracle_ok"] = o.returncode == 0
+            res["oracle_cerr"] = o.stderr
+        except subprocess.TimeoutExpired:
+            res["oracle_ok"] = False
+            res["oracle_cerr"] = "error: rustc timeout (60 s)"
+            try:
+                os.remove(os.path.join(d, "oracle", name))
+            except FileNotFoundError:
+                pass
         if cand and res["oracle_ok"]:
             try:
                 c = subprocess.run([self.rsc] + self.rsc_flags + ["--emit=obj", "-o", os.path.join(d, "cand", name + ".o"), p],

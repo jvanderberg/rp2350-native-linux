@@ -138,8 +138,8 @@ class Fn:
 class Env:
     """Scopes of variables; frozen roots (read only) and locked roots (no access)."""
 
-    def __init__(self):
-        self.frames = [[]]
+    def __init__(self, globals_=()):
+        self.frames = [list(globals_)]
         self.frozen = set()
         self.locked = set()
 
@@ -195,6 +195,9 @@ class Gen:
         self.helpers = {}  # name -> source
         self.out = []
         self.total_lines = 0
+        self.const_mode = False
+        self.globals = []
+        self.global_src = []
 
     # -- random helpers ------------------------------------------------
     def chance(self, p):
@@ -277,6 +280,37 @@ class Gen:
                         payload.append(("%d" % q if k == "tup" else "x%d" % q, t))
                 vs.append(("V%d" % j, k, payload))
             self.p.enums[name] = vs
+        # fieldless enums, some with explicit discriminants: `as` casts
+        self.p.discs = {}
+        for i in range(self.r.randint(0, 2)):
+            name = "K%d" % i
+            vs, ds = [], []
+            cur = -1
+            for j in range(self.r.randint(1, 6)):
+                if self.chance(0.4):
+                    cur = self.r.randint(-300, 300) if cur == -1 and j == 0 else cur + self.r.randint(1, 1000)
+                    ds.append(cur)
+                else:
+                    cur += 1
+                    ds.append(None)
+                vs.append(("V%d" % j, "unit", []))
+            self.p.enums[name] = vs
+            self.p.discs[name] = ds
+
+    def gen_globals(self):
+        """consts and statics of literal values: read-only, not parameter-derived."""
+        self.globals = []
+        self.global_src = []
+        self.const_mode = True
+        for i in range(self.r.randint(0, 4)):
+            t = self.value_ty(1) if self.chance(0.6) else ("arr", self.scalar_ty(), self.r.randint(2, 40))
+            name = ("C%d" if self.chance(0.6) else "G%d") % i
+            e = self.lit_expr(t, Env(), None, False) if not isinstance(t, str) else self.lit(t, False)
+            self.global_src.append("%s %s: %s = %s;" % ("const" if name[0] == "C" else "static", name, self.p.rs(t), e))
+            self.globals.append(Var(name, t, False, False))
+        self.const_mode = False
+        if self.global_src:
+            self.global_src.append("")
 
     def emit_types(self):
         o = []
@@ -294,9 +328,10 @@ class Gen:
         for name in sorted(self.p.enums):
             o.append("#[derive(Clone, Copy, Debug, PartialEq)]")
             o.append("enum %s {" % name)
-            for v, k, payload in self.p.enums[name]:
+            ds = self.p.discs.get(name)
+            for j, (v, k, payload) in enumerate(self.p.enums[name]):
                 if k == "unit":
-                    o.append("    %s," % v)
+                    o.append("    %s%s," % (v, " = %d" % ds[j] if ds and ds[j] is not None else ""))
                 elif k == "tup":
                     o.append("    %s(%s)," % (v, ", ".join(self.p.rs(t) for _, t in payload)))
                 else:
@@ -482,7 +517,7 @@ class Gen:
             items = [self.expr(x, env, ctx, 3, True)[0] for x in t[1:]]
             return "(" + items[0] + ",)" if len(items) == 1 else "(" + ", ".join(items) + ")"
         if k == "arr":
-            if self.chance(0.4):
+            if self.chance(0.4) or t[2] > 8:
                 return "[%s; %d]" % (self.expr(t[1], env, ctx, 3, True)[0], t[2])
             return "[" + ", ".join(self.expr(t[1], env, ctx, 3, True)[0] for _ in range(t[2])) + "]"
         if k == "st":
@@ -519,6 +554,8 @@ class Gen:
 
     def expr(self, t, env, ctx, d=0, suffix=True):
         """An expression of type t. suffix: literal leaves need a type suffix."""
+        if self.const_mode:
+            return self.lit_expr(t, env, ctx, suffix), False
         if d >= 3 or self.chance(0.25 + 0.15 * d):
             return self.leaf(t, env, ctx, suffix)
         if is_int(t):
@@ -566,6 +603,13 @@ class Gen:
             if r:
                 return r, True
             c = "bit"
+        if c == "len" and t == "u8":
+            strs = [v for v in env.vars() if v.ty == "str"]
+            if strs:
+                sv = self.pick(strs).name
+                ix = self.index_expr(env, ctx, "%s.len()" % sv, None)
+                if ix:
+                    return "(if %s.is_empty() { 0u8 } else { %s.as_bytes()[%s] })" % (sv, sv, ix), True
         if c == "len" and t == "usize":
             arrs = [v for v in env.vars() if kind(v.ty) in ("arr", "sl", "msl")]
             if arrs:
@@ -614,6 +658,10 @@ class Gen:
             a, ao = self.expr(t, env, ctx, d + 1, suffix)
             return "(-(%s >> 1))" % a, ao
         if c == "cast":
+            ks = [v for v in env.vars() if kind(v.ty) == "en" and v.ty[1] in self.p.discs]
+            if ks and self.chance(0.3):
+                v = self.pick(ks)
+                return "(%s as %s)" % (v.name, t), v.opaque
             st = self.pick(SCALARS)
             if st == t:
                 st = "bool"
@@ -663,6 +711,9 @@ class Gen:
                 ix = x if t == "usize" else "(%s as usize)" % x
                 return "%s[%s]" % (a, ix)
             c = "+"
+        if c in ("/", "%"):
+            # a constant divisor (zero, or -1 under MIN) is a const-lint error
+            return "(%s %s %s)" % (y, c, x)
         if self.chance(0.5):
             return "(%s %s %s)" % (x, c, y)
         return "(%s %s %s)" % (y, c, x)
@@ -728,6 +779,13 @@ class Gen:
         if c == "not":
             a, ao = self.bool_expr(env, ctx, d + 1)
             return "(!%s)" % a, ao
+        if c == "eq_compound" and self.chance(0.3):
+            strs = [v for v in env.vars() if v.ty == "str"]
+            if strs:
+                sv = self.pick(strs).name
+                if self.chance(0.3):
+                    return "%s.is_empty()" % sv, True
+                return "(%s %s %s)" % (sv, self.pick(["==", "!="]), self.pick(self.STRS + [v.name for v in strs])), True
         if c == "eq_compound":
             vs = [v for v in env.vars() if kind(v.ty) in ("tup", "arr", "st", "en", "opt", "res")]
             if vs:
@@ -773,6 +831,16 @@ class Gen:
             return "(if %s { %s } else { %s })" % (cnd, a, b), co or ao or bo
         if c == "match" and t != "str":
             return self.match_expr(t, env, ctx, d)
+        if t == "str" and c == "match":
+            strs = [v for v in env.vars() if v.ty == "str"]
+            x = self.opaque_operand("usize", env, ctx)
+            if strs and x and self.chance(self.hazard * 10):
+                # may split a character: a panic in str indexing
+                sv = self.pick(strs).name
+                return "&%s[..%s %% (%s.len() + 1)]" % (sv, x, sv), True
+            if strs:
+                sv = self.pick(strs).name
+                return self.pick(["&%s[..]" % sv, "&%s[%s.len()..]" % (sv, sv), "&%s[..0]" % sv]), True
         return self.leaf(t, env, ctx, suffix)
 
     def match_expr(self, t, env, ctx, d):
@@ -786,6 +854,7 @@ class Gen:
         for pat, binds, irref in self.arms(v.ty, env, ctx):
             env.push()
             for b in binds:
+                b.opaque = v.opaque  # a binding is as opaque as its scrutinee
                 env.add(b)
             e, _ = self.expr(t, env, ctx, d + 2, True)
             env.pop()
@@ -1009,6 +1078,12 @@ class Gen:
                     ctx.budget[1] -= f.lines * ctx.mult
                     return None
                 argv[i] = a
+            elif pn == "n" and getattr(f, "recursive", False):
+                if ctx.fn is f:
+                    argv[i] = "n - 1"
+                else:
+                    x = self.opaque_operand("u32", env, ctx)
+                    argv[i] = "(%s %% 8)" % x if x and self.chance(0.5) else str(self.r.randint(0, 7))
             else:
                 argv[i] = self.expr(pt, env, ctx, 2, False)[0]
         env.restore(st)
@@ -1149,8 +1224,21 @@ class Gen:
     def s_let(self, env, ctx, ind):
         pad = "    " * ind
         t = self.value_ty() if self.chance(0.5) else self.scalar_ty()
+        if self.chance(0.04):
+            # a big array: frames over 4 KiB
+            t = ("arr", self.scalar_ty(), self.r.randint(40, 700))
         mut = self.chance(0.5)
         name = ctx.fresh()
+        shadow = [v for v in env.vars() if v.name.startswith("v")]
+        if shadow and self.chance(0.08):
+            name = self.pick(shadow).name
+        if kind(t) in ("tup", "st") and self.chance(0.3):
+            e, op = self.expr(t, env, ctx, 0, False)
+            binds = []
+            pat = self.irr_pat(t, ctx, binds, op, 0)
+            for b in binds:
+                env.add(b)
+            return ["%slet %s: %s = %s;" % (pad, pat, self.p.rs(t), e)]
         annot = self.chance(0.8) or isinstance(t, str) and t not in ("i32", "f64", "bool", "char", "str")
         e, op = self.expr(t, env, ctx, 0, not annot)
         if not annot and kind(t) in ("opt", "res", "arr", "tup") or not annot and isinstance(t, str) and t not in ("i32", "f64", "bool", "char", "str"):
@@ -1158,6 +1246,30 @@ class Gen:
         s = "%slet %s%s%s = %s;" % (pad, "mut " if mut else "", name, ": " + self.p.rs(t) if annot else "", e)
         env.add(Var(name, t, mut, op))
         return [s]
+
+    def irr_pat(self, t, ctx, binds, op, d):
+        """An irrefutable pattern destructuring t, its bindings appended to binds."""
+        k = kind(t)
+        if d < 2 and k == "tup" and self.chance(0.7):
+            ps = [self.irr_pat(x, ctx, binds, op, d + 1) for x in t[1:]]
+            return "(%s,)" % ps[0] if len(ps) == 1 else "(%s)" % ", ".join(ps)
+        if d < 2 and k == "st" and self.chance(0.7):
+            ts, fields = self.p.structs[t[1]]
+            rest = not ts and len(fields) > 1 and self.chance(0.3)
+            if rest:
+                fields = fields[:-1]
+            ps = [(f, self.irr_pat(ft, ctx, binds, op, d + 1)) for f, ft in fields]
+            if ts:
+                return "%s(%s)" % (t[1], ", ".join(p for _, p in ps))
+            if rest:
+                return "%s { %s, .. }" % (t[1], ", ".join("%s: %s" % fp for fp in ps))
+            return "%s { %s }" % (t[1], ", ".join("%s: %s" % fp for fp in ps))
+        if self.chance(0.15):
+            return "_"
+        name = ctx.fresh()
+        mut = self.chance(0.4)
+        binds.append(Var(name, t, mut, op))
+        return ("mut " if mut else "") + name
 
     def s_assign(self, env, ctx, ind):
         pad = "    " * ind
@@ -1231,6 +1343,9 @@ class Gen:
                     a, t = ("*%s" % v.name if self.chance(0.5) else v.name), t[1]
                 elif kind(t) in ("sl", "msl"):
                     a, t = v.name, ("arr", t[1], 0)
+                elif kind(t) == "arr" and t[2] > 16:
+                    ix = self.index_expr(env, ctx, None, t[2], exclude=v.name)
+                    a, t = "%s[%s]" % (v.name, ix), t[1]
                 else:
                     a = v.name
                     if self.chance(0.15) and v.name.isidentifier() and kind(t) not in ("ref",):
@@ -1498,10 +1613,10 @@ class Gen:
         scrut = None
         if vs and self.chance(0.8):
             v = self.pick(vs)
-            t, scrut = v.ty, v.name
+            t, scrut, sop = v.ty, v.name, v.opaque
         else:
             t = self.pick(["u8", "i32", "u64", "i8", "char", "bool", "i64", "u16"])
-            scrut, _ = self.expr(t, env, ctx, 1, True)
+            scrut, sop = self.expr(t, env, ctx, 1, True)
         lines = ["%smatch %s {" % (pad, scrut)]
         dense = is_int(t) and self.chance(0.3)
         if dense:
@@ -1516,6 +1631,7 @@ class Gen:
         for pat, binds, irr in arms:
             env.push()
             for b in binds:
+                b.opaque = sop
                 env.add(b)
             body = self.block(env, ctx, self.r.randint(0, 2), ind + 2)
             env.pop()
@@ -1532,7 +1648,8 @@ class Gen:
     def s_slice_match(self, env, ctx, ind):
         """match on a slice or array reference with slice patterns."""
         pad = "    " * ind
-        cands = [v for v in env.vars() if kind(v.ty) in ("arr", "sl", "msl") and (isinstance(v.ty[1], str))]
+        cands = [v for v in env.vars() if kind(v.ty) in ("arr", "sl", "msl") and isinstance(v.ty[1], str)
+                 and (kind(v.ty) != "arr" or v.ty[2] <= 8)]  # long array patterns: exhaustiveness blows up
         if not cands:
             return None
         v = self.pick(cands)
@@ -1591,6 +1708,7 @@ class Gen:
         for pat, binds in arms:
             env.push()
             for b in binds:
+                b.opaque = v.opaque
                 env.add(b)
             body = self.block(env, ctx, self.r.randint(0, 2), ind + 2)
             if mutable:
@@ -1618,6 +1736,7 @@ class Gen:
         ctx.depth += 1
         env.push()
         for b in binds:
+            b.opaque = v.opaque
             env.add(b)
         lines += self.block(env, ctx, self.r.randint(1, 3), ind + 1)
         env.pop()
@@ -1649,6 +1768,7 @@ class Gen:
             r = ctx.fn.ret
             div = "return" if r is None else "return %s" % self.expr(r, env, ctx, 1, False)[0]
         for b in binds:
+            b.opaque = v.opaque
             env.add(b)
         return ["%slet %s = %s else { %s; };" % (pad, p, v.name, div)]
 
@@ -1737,20 +1857,38 @@ class Gen:
         elif ret == "res":
             ret = ("res", self.value_ty(1), self.err_ty())
         name = "f%d" % idx
+        rec = not method_of and self.chance(0.15)
+        if rec:
+            params = [("n", "u32")] + params
         if method_of:
             st = ("st", method_of)
             sp = {"&self": ("ref", st), "&mut self": ("mut", st), "self": st}[self_kind]
             params = [("self", sp)] + params
         f = Fn(name, params, ret, method_of, self_kind)
+        f.recursive = rec
         ctx = Ctx(f, [0, 0, 0])
         self.cur_ctx = ctx
-        env = Env()
+        env = Env(self.globals)
         for pn, pt in params:
-            mut = kind(pt) not in ("ref", "mut", "sl", "msl") and self.chance(0.3) and pn != "self"
+            mut = kind(pt) not in ("ref", "mut", "sl", "msl") and self.chance(0.3) and pn not in ("self", "n")
             env.add(Var(pn, pt, mut, True))
         lines = []
         n = max(1, int(self.r.randint(3, 14) * self.size))
-        body = self.block_top(env, ctx, n)
+        body = []
+        if rec:
+            # depth n (at most 7 from any caller): the base case, the body, one call of itself
+            e = "" if ret is None else " " + self.expr(ret, env, ctx, 1, False)[0]
+            body += ["    if n == 0 {", "        return%s;" % e, "    }"]
+        body += self.block_top(env, ctx, n)
+        if rec:
+            c = self.call(f, env, ctx)
+            if c:
+                if ret is None:
+                    body.append("    %s;" % c)
+                else:
+                    rv = ctx.fresh()
+                    body.append("    let %s: %s = %s;" % (rv, self.p.rs(ret), c))
+                    env.add(Var(rv, ret, False, True))
         if ret is not None:
             e, _ = self.expr(ret, env, ctx, 0, False)
             body.append("    " + e)
@@ -1762,8 +1900,8 @@ class Gen:
                 mut = any(v.name == pn and v.mut for v in env.frames[0])
                 sig.append("%s%s: %s" % ("mut " if mut else "", pn, self.p.rs(pt)))
         head = "fn %s(%s)%s {" % (name, ", ".join(sig), "" if ret is None else " -> " + self.p.rs(ret))
-        f.cost = max(1, ctx.budget[0])
-        f.lines = ctx.budget[1]
+        f.cost = max(1, ctx.budget[0]) * (8 if rec else 1)
+        f.lines = ctx.budget[1] * (8 if rec else 1)
         f.src = [head] + body + ["}"]
         self.fns.append(f)
 
@@ -1779,7 +1917,7 @@ class Gen:
         f = Fn("main", [], None)
         ctx = Ctx(f, [0, 0, 0])
         self.cur_ctx = ctx
-        env = Env()
+        env = Env(self.globals)
         lines = []
         # call each function at least once with fresh arguments, print the result
         for g in self.fns:
@@ -1833,12 +1971,14 @@ class Gen:
         self.line_cap = int(400 * self.size)
         self.stmt_cap = int(60 * self.size)
         self.gen_types()
+        self.gen_globals()
         nf = max(1, int(self.r.randint(3, 9) * self.size))
         for i in range(nf):
             self.gen_fn(i)
         main = self.gen_main()
         o = ["// fuzz seed %s hazard %s" % (self.seed, self.hazard)]
         o += self.emit_types()
+        o += self.global_src
         for name in sorted(self.helpers):
             o.append(self.helpers[name])
         # methods go in impl blocks, one per struct
