@@ -29,17 +29,17 @@ static void repeat(char c, size_t n)
 /* the program's fn main() -> Result<(), Bad>, returning 1 for Err */
 static int user_main(Bad *err)
 {
-	uint64_t a = rs_arg(1);
-	const char *m = (const char *)(uintptr_t)(uint32_t)a;
-	size_t n = (size_t)(a >> 32);
+	size_t n;
+	const char *m = (const char *)rs_arg(1, &n);
 	uint32_t i;
 #define IS(s) (n == sizeof s - 1 && !memcmp(m, s, n))
 	if (IS("args")) {
 		for (i = 1; i < rs_args_len(); i++) {
-			uint64_t b = rs_arg(i);
+			size_t bn;
+			const char *b = (const char *)rs_arg(i, &bn);
 			rs_fmt_u32(&rs_stdout, &rs_spec_display, i); W(" [");
-			rs_fmt_str(&rs_stdout, &rs_spec_display, (const char *)(uintptr_t)(uint32_t)b, (size_t)(b >> 32));
-			W("] "); rs_fmt_u32(&rs_stdout, &rs_spec_display, (uint32_t)(b >> 32)); W("\n");
+			rs_fmt_str(&rs_stdout, &rs_spec_display, b, bn);
+			W("] "); rs_fmt_u32(&rs_stdout, &rs_spec_display, (uint32_t)bn); W("\n");
 		}
 	} else if (IS("exit")) {
 		W("line\n"); W("partial"); rs_exit(3);
