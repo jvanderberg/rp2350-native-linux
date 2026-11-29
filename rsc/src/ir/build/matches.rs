@@ -719,7 +719,13 @@ impl<'a> B<'a> {
             // know what the earlier rows matched; rustc's check is a pass
             // of its own): a failure that goes somewhere, or a catch-all
             // row among them.
-            let split = rows.iter().position(|r| self.test_at(r, &t0.place).is_none());
+            let mut split = rows.iter().position(|r| self.test_at(r, &t0.place).is_none());
+            // and after a guarded row the switch would cut into segments
+            // (`p @ 0..=99 if g` beside `3..=53`): its guard once, the rows
+            // after it once (rustc's binary range test sorts them so)
+            if let Some(g) = self.guard_split(&rows, &t0.place) {
+                split = Some(split.map_or(g, |s| s.min(g)));
+            }
             let rest = match split {
                 Some(k) if matches!(cx.fail, Fail::Goto(_)) || rows[k..].iter().any(|r| r.tests.is_empty() && r.guard.is_none()) => {
                     let rest = rows.split_off(k);
@@ -745,6 +751,24 @@ impl<'a> B<'a> {
             self.cur = rb;
             rows = r;
         }
+    }
+
+    /// One past the first guarded row whose range at `place` (an integer,
+    /// char or bool) another row's bound cuts, if rows follow it.
+    fn guard_split(&mut self, rows: &[Row], place: &Place) -> Option<usize> {
+        let ty = self.place_ty(place);
+        if !matches!(self.s.tcx.kind(ty), TyKind::Int(_) | TyKind::Char | TyKind::Bool) || !rows.iter().any(|r| r.guard.is_some()) {
+            return None;
+        }
+        let mut rg = Vec::new();
+        for r in rows {
+            let h = self.test_at(r, place).and_then(|i| self.head(&r.tests[i], ty));
+            rg.push(match h {
+                Some(Head::Range(a, b)) => Some((a, b)),
+                _ => None,
+            });
+        }
+        (0..rows.len().saturating_sub(1)).find(|&k| rows[k].guard.is_some() && rg[k].is_some_and(|(lo, hi)| rg.iter().flatten().any(|&(a, b)| lo < a && a <= hi || lo <= b && b < hi))).map(|k| k + 1)
     }
 
     fn fail(&mut self, cx: &Cx, witness: &str) {
