@@ -213,7 +213,8 @@ pub enum AggKind {
     Adt(AdtId, u32, Vec<TyId>),
     /// A fat pointer of the given type (`&[T]`, `&mut [T]`, `*const [T]`,
     /// `*mut [T]`; or `str`'s) from `[data, len]`: a thin raw pointer and
-    /// a usize. `slice_from_raw_parts`, std-lite only.
+    /// a usize. `slice_from_raw_parts`, std-lite only. MIR's
+    /// `AggregateKind::RawPtr`.
     FatPtr(TyId),
 }
 

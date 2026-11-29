@@ -791,3 +791,19 @@ fn vec_macro_and_lazy_std() {
     assert_eq!(codes("fn main() { let s = vec![String::new(); 3]; }"), ["-"]);
     assert_eq!(codes("fn main() { let v: Vec<u8> = vec![1u16]; }"), ["E0308"]);
 }
+
+#[test]
+fn ptr_write_drops_nothing() {
+    // ptr_write is a plain store: Vec's push into uninitialized capacity,
+    // and insert's shifts over slots already read out, drop nothing
+    let t = ir("struct N(i32);
+impl Drop for N { fn drop(&mut self) { println!(\"drop {}\", self.0); } }
+fn main() { let mut v = Vec::new(); v.push(N(1)); v.insert(0, N(2)); }");
+    for f in ["fn rs.std.vec.Vec.push.inst(", "fn rs.std.vec.Vec.insert.inst("] {
+        let at = t.find(f).unwrap_or_else(|| panic!("no {f} in:\n{t}"));
+        let body = &t[at..at + t[at..].find("\n}\n").unwrap()];
+        // (the moved-from param's scope-end drop goes at elaboration)
+        assert!(!body.contains("drop((*"), "a drop through a pointer in {f}:\n{body}");
+        assert!(body.contains(") = move _"), "no store in {f}:\n{body}");
+    }
+}
