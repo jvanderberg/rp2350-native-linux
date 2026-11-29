@@ -350,9 +350,12 @@ impl Sema {
         self.trait_decls.insert(decl, (t, 0));
         // the compiler-bound traits, in the prelude (std-lite's own
         // headers name them too: `impl Clone for String`)
-        for (m, n) in [(&b"clone"[..], &b"Clone"[..]), (b"cmp", b"PartialEq"), (b"cmp", b"Eq"), (b"cmp", b"PartialOrd"), (b"cmp", b"Ord"), (b"default", b"Default"), (b"convert", b"From"), (b"convert", b"Into")] {
+        for (m, n) in [(&b"clone"[..], &b"Clone"[..]), (b"cmp", b"PartialEq"), (b"cmp", b"Eq"), (b"cmp", b"PartialOrd"), (b"cmp", b"Ord"), (b"default", b"Default"), (b"convert", b"From"), (b"convert", b"Into"), (b"ops", b"Fn"), (b"ops", b"FnMut"), (b"ops", b"FnOnce")] {
             if let Some(Def::Trait(t)) = item(self, m, n, Ns::Type) {
                 match n {
+                    // (declared FnOnce, FnMut, Fn: `fn_kind`)
+                    b"FnOnce" => self.fn_traits = Some(t),
+                    b"Fn" | b"FnMut" => {}
                     b"Clone" => self.clone_trait = Some(t),
                     b"Default" => self.default_trait = Some(t),
                     b"From" => self.from_trait = Some(t),
@@ -1083,8 +1086,14 @@ impl Sema {
                         }
                     }
                 }
+                // `Fn(A, B) -> C`: `Fn<(A, B), Output = C>`
+                GenericArgs::Paren(ps, r) if self.fn_kind(tr).is_some() => {
+                    let ts = ast.list(ps).iter().map(|&x| self.resolve_ty(ast, x, sc, self_ty, file, None)).collect();
+                    args.push(self.ty(TyKind::Tuple(ts)));
+                    bound[0] = Some(r.map_or(self.p.unit, |x| self.resolve_ty(ast, x, sc, self_ty, file, None)));
+                }
                 _ => {
-                    self.unsupported(file, psp, "parenthesized generic arguments");
+                    self.error(file, psp, Some("E0214"), String::from("parenthesized type parameters may only be used with a `Fn` trait"));
                     return None;
                 }
             }
@@ -1561,6 +1570,10 @@ impl Sema {
         let (mut isc, k, icopy, ibounds) = self.type_params(ast, im.generics, sc, 0, None, true, file);
         let self_ty = self.resolve_ty(ast, im.self_ty, isc, None, file, None);
         let Some((tr, mut targs)) = self.trait_ref(ast, tr_path, isc, Some(self_ty), file) else { return };
+        if self.fn_kind(tr).is_some() {
+            self.error(file, item.sp, Some("E0183"), String::from("manual implementations of `Fn`, `FnMut` and `FnOnce` are experimental"));
+            return;
+        }
         // `type Name = T;`: the trait's own associated types (the
         // supertraits' come from their impls, below)
         let (d, own) = (self.traits[tr as usize].declared as usize, self.traits[tr as usize].own_assoc as usize);
@@ -1831,7 +1844,44 @@ impl Sema {
         let ItemKind::Fn(fd) = item.kind else { return };
         let decl = ast[fd];
         // the fn's own type parameters, after its impl's
-        let (fsc, n, copy, own) = self.type_params(ast, decl.generics, sc, ig.0, self_ty, true, file);
+        let (mut fsc, mut n, mut copy, mut own) = self.type_params(ast, decl.generics, sc, ig.0, self_ty, true, file);
+        // `impl Trait` parameters (4.12): anonymous type parameters, after
+        // the written ones (not in a turbofish), with their bounds
+        let mut found = Vec::new();
+        for p in ast.list(decl.params) {
+            let mut t = p.ty;
+            loop {
+                match ast[t].kind {
+                    ast::TyKind::Ref(_, _, x) | ast::TyKind::Paren(x) => t = x,
+                    ast::TyKind::ImplTrait(bs) => break found.push((t, bs)),
+                    _ => break,
+                }
+            }
+        }
+        if !found.is_empty() && fsc == sc {
+            let m = self.module_of(sc);
+            fsc = self.new_scope(Some(sc), m);
+        }
+        let k0 = own.len();
+        for (at, bs) in found {
+            let t = self.ty(TyKind::Param(ig.0 + n));
+            n += 1;
+            copy |= self.param_bounds(ast, bs, t, fsc, self_ty, true, file, ast[at].sp, &mut own);
+            self.impl_params.push((at, t));
+        }
+        for b in own[k0..].iter_mut() {
+            for k in 0..b.args.len() {
+                if let TyKind::Param(h) = *self.kind(b.args[k]) {
+                    if h >= HOLE {
+                        let p = self.ty(TyKind::Param(ig.0 + n));
+                        n += 1;
+                        b.args[k] = p;
+                        let name = self.traits[b.tr as usize].assoc[(h - HOLE) as usize];
+                        self.assoc_env.push((fsc, b.ty, name, p));
+                    }
+                }
+            }
+        }
         let written = ast.list(ast.generics(decl.generics).params).iter().filter(|g| matches!(g.kind, ast::GenericParamKind::Type(..))).count() as u32;
         if n > written {
             self.hidden.push((f, n - written));
@@ -1889,6 +1939,7 @@ impl Sema {
             Some(t) => self.resolve_ty(ast, t, sc, self_ty, file, None),
             None => self.p.unit,
         };
+        self.impl_params.clear();
         let regions = self.sig_regions(ast, &decl, &params, ret, il, if pf.decl { None } else { self_ty }, f, file);
         let fdef = &mut self.tcx.fns[f.0 as usize];
         fdef.regions = regions;
@@ -2162,10 +2213,13 @@ impl Sema {
                 self.unsupported(file, ty.sp, "a trait object (Tier 2)");
                 err
             }
-            ast::TyKind::ImplTrait(_) => {
-                self.unsupported(file, ty.sp, "`impl Trait` (Tier 2)");
-                err
-            }
+            ast::TyKind::ImplTrait(_) => match self.impl_params.iter().find(|x| x.0 == t) {
+                Some(&(_, p)) => p,
+                None => {
+                    self.unsupported(file, ty.sp, "`impl Trait` outside a parameter's type");
+                    err
+                }
+            },
             ast::TyKind::Macro(_) | ast::TyKind::Err => {
                 self.unsupported(file, ty.sp, "a macro in type position");
                 err
@@ -2684,9 +2738,11 @@ impl Sema {
     }
 
     /// The number of region slots of `ty` (borrowck's count).
-    fn slot_count(&self, ty: TyId) -> u32 {
+    pub fn slot_count(&self, ty: TyId) -> u32 {
         match self.kind(ty) {
             TyKind::Ref(_, x) => 1 + self.slot_count(*x),
+            // (its upvars' in its parent's generics: right at the identity)
+            TyKind::Closure(c, _) => self.tcx.closures[c.0 as usize].upvars.iter().map(|u| self.slot_count(u.ty)).sum(),
             TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => self.slot_count(*x),
             TyKind::Tuple(ts) => ts.iter().map(|&x| self.slot_count(x)).sum(),
             TyKind::Adt(a, ts) => self.adtinfo[a.0 as usize].lifetimes + ts.iter().map(|&x| self.slot_count(x)).sum::<u32>(),

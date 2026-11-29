@@ -45,6 +45,7 @@ pub fn drop_glue(s: &mut Sema, ty: TyId) -> Option<FnId> {
 fn parts(s: &mut Sema, ty: TyId) -> Vec<TyId> {
     match s.tcx.kind(ty).clone() {
         TyKind::Tuple(ts) => ts,
+        TyKind::Closure(c, args) => s.tcx.upvar_tys(c, &args),
         TyKind::Array(e, n) if n > 0 => alloc::vec![e],
         TyKind::Adt(a, args) => {
             let mut out = Vec::new();
@@ -117,8 +118,9 @@ pub fn build_drop_glue(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId) -
                 b.cur = end;
             }
         }
-        TyKind::Tuple(ts) => {
-            for (i, ft) in ts.into_iter().enumerate() {
+        // a closure's environment: its upvars, as a tuple's fields
+        TyKind::Tuple(_) | TyKind::Closure(..) => {
+            for (i, ft) in parts(b.s, ty).into_iter().enumerate() {
                 b.drop_part(proj(&val, Proj::Field(i as u32)), ft, sp);
             }
         }

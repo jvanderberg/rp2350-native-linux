@@ -38,7 +38,7 @@ pub fn any_param(tcx: &Tcx, t: TyId, f: &dyn Fn(u32) -> bool) -> bool {
     match tcx.kind(t) {
         TyKind::Param(n) => f(*n),
         TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Slice(x) | TyKind::Array(x, _) => any_param(tcx, *x, f),
-        TyKind::Adt(_, xs) | TyKind::Tuple(xs) | TyKind::FnDef(_, xs) => xs.iter().any(|&x| any_param(tcx, x, f)),
+        TyKind::Adt(_, xs) | TyKind::Tuple(xs) | TyKind::FnDef(_, xs) | TyKind::Closure(_, xs) => xs.iter().any(|&x| any_param(tcx, x, f)),
         TyKind::FnPtr(xs, r) => any_param(tcx, *r, f) || xs.iter().any(|&x| any_param(tcx, x, f)),
         _ => false,
     }
@@ -260,11 +260,17 @@ impl Sema {
             return None;
         }
         if tr == COPY {
-            return self.tcx.is_copy_in(ty, copy).then_some(Sel::Builtin);
+            return (!self.mentions_pending(ty) && self.tcx.is_copy_in(ty, copy)).then_some(Sel::Builtin);
         }
         // (`args` may stop before the associated types: any value matches)
         if env.iter().any(|b| b.ty == ty && b.tr == tr && b.args.get(..args.len()) == Some(args)) {
             return Some(Sel::Bound);
+        }
+        // the Fn traits: compiler-known only
+        if let Some(b) = self.fn_kind(tr) {
+            let (ps, r) = self.fn_sig(ty, b, env, copy, depth)?;
+            let tup = self.tcx.intern(TyKind::Tuple(ps));
+            return (args.first().is_none_or(|&a| a == tup) && args.get(1).is_none_or(|&o| o == r)).then_some(Sel::Builtin);
         }
         if let Some(w) = self.traits[tr as usize].fmt {
             if self.fmt_builtin(ty, w == FmtTrait::Debug, env, copy, depth) {
@@ -336,6 +342,44 @@ impl Sema {
         None
     }
 
+    /// The signature of `ty` as an implementor of the Fn trait of kind
+    /// `b`: a closure of kind K <= b, a fn item or pointer, or `&F` (F:
+    /// Fn) and `&mut F` (F: FnMut; not as Fn), std's blanket impls.
+    fn fn_sig(&mut self, ty: TyId, b: crate::ty::ClosureKind, env: &[Bound], copy: u64, depth: u32) -> Option<(Vec<TyId>, TyId)> {
+        use crate::ty::ClosureKind as K;
+        match self.tcx.kind(ty).clone() {
+            TyKind::Closure(c, xs) => {
+                let cd = &self.tcx.closures[c.0 as usize];
+                if cd.pending || cd.kind as u8 > b as u8 {
+                    return None;
+                }
+                let (mut ps, r) = self.sig_of(cd.body, &xs);
+                ps.remove(0);
+                Some((ps, r))
+            }
+            TyKind::FnDef(f, xs) => Some(self.sig_of(f, &xs)),
+            TyKind::FnPtr(ps, r) => Some((ps, r)),
+            TyKind::Ref(m, x) => {
+                if m == Mutbl::Mut && b == K::Fn {
+                    return None;
+                }
+                let need = if m == Mutbl::Mut { K::FnMut } else { K::Fn };
+                // F's own (a bound's, or its kind's)
+                let tr = self.fn_trait(need);
+                if let Some(bd) = env.iter().find(|bd| bd.ty == x && bd.tr == tr) {
+                    let tup = bd.args[0];
+                    let TyKind::Tuple(ps) = self.tcx.kind(tup).clone() else { return None };
+                    return Some((ps, bd.args[1]));
+                }
+                if depth > 32 || matches!(self.tcx.kind(x), TyKind::Param(_)) {
+                    return None;
+                }
+                self.fn_sig(x, need, env, copy, depth + 1)
+            }
+            _ => None,
+        }
+    }
+
     /// Binds the impl parameters in `binds` that only appear as a bound's
     /// associated type argument, from that bound's projection.
     fn bind_projections(&mut self, bounds: &[Bound], binds: &mut [Option<TyId>], env: &[Bound], depth: u32) {
@@ -375,6 +419,8 @@ impl Sema {
             }
             // a compiler-known operator's Output
             Sel::Builtin if self.op_k(tr).is_some() => Some(ty),
+            // a callable's Output
+            Sel::Builtin => self.fn_kind(tr).and_then(|b| self.fn_sig(ty, b, env, 0, depth)).map(|x| x.1),
             _ => None,
         }
     }

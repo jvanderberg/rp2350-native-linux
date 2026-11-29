@@ -236,6 +236,11 @@ impl<'a> Printer<'a> {
                     t = *e;
                     var = None;
                 }
+                // a closure's environment field (an upvar), as declared
+                (Proj::Field(n), TyKind::Closure(c, _)) => {
+                    t = self.tcx.closures[c.0 as usize].upvars[n as usize].ty;
+                    var = None;
+                }
                 (Proj::Downcast(v), _) => var = Some(v),
                 _ => {}
             }

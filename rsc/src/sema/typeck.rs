@@ -61,6 +61,10 @@ pub enum Res {
     Builtin(Builtin),
     /// A struct or tuple field, by index.
     Field(u32),
+    /// A call through an `Fn*` trait (the callee's derefs in its Adjust):
+    /// of a closure (None: as its kind says), or of a type parameter by
+    /// its bound's kind (`margs`: `[F, args.., Output]`).
+    FnTrait(Option<crate::ty::ClosureKind>),
 }
 
 /// An adjustment applied to an expression's value: `derefs` derefs, then
@@ -127,6 +131,22 @@ pub struct Tables {
     /// `&mut self` receiver) and those inside them: an overloaded deref
     /// or index there is `deref_mut` (`index_mut`).
     pub muts: Vec<u32>,
+    /// The closure expressions (M6).
+    pub closures: Vec<ClosureTy>,
+}
+
+/// A closure expression's type-check: its signature (resolved by
+/// `finish`), the kind a bound forces on it, and its variables, `vars.0..
+/// vars.1` (its parameters' and its body's; the rest are outer).
+#[derive(Clone, Debug)]
+pub struct ClosureTy {
+    pub expr: u32,
+    pub id: crate::ty::ClosureId,
+    pub params: Vec<TyId>,
+    pub ret: TyId,
+    pub kind: Option<crate::ty::ClosureKind>,
+    pub vars: (u32, u32),
+    pub is_move: bool,
 }
 
 /// The most a reused buffer keeps between bodies (the rest is freed).
@@ -152,6 +172,7 @@ impl Tables {
         t(&mut self.targets);
         t(&mut self.margs);
         t(&mut self.muts);
+        t(&mut self.closures);
     }
 
     pub fn clear(&mut self) {
@@ -167,6 +188,7 @@ impl Tables {
         self.targets.clear();
         self.margs.clear();
         self.muts.clear();
+        self.closures.clear();
     }
 
     /// Whether place expression `e` is used mutably (`muts`).
@@ -188,6 +210,9 @@ impl Tables {
     /// The type arguments of a generic method call (empty if none).
     pub fn margs(&self, e: ExprId) -> &[TyId] {
         self.margs.iter().find(|(i, _)| *i == e.index() as u32).map(|(_, a)| &a[..]).unwrap_or(&[])
+    }
+    pub fn closure(&self, e: ExprId) -> Option<&ClosureTy> {
+        self.closures.iter().find(|c| c.expr == e.index() as u32)
     }
     pub fn target(&self, e: ExprId) -> Option<ExprId> {
         self.targets.iter().find(|(i, _)| *i == e.index() as u32).map(|(_, t)| *t)
@@ -235,6 +260,9 @@ pub struct Ck<'a> {
     /// The trait of the impl (or trait) the body's fn is in: in scope for
     /// its method calls, as rustc has it.
     own_trait: Option<u32>,
+    func: FnId,
+    /// Inside a closure's body (`break` there: E0267).
+    in_closure: bool,
 }
 
 /// Whether `e` is a place expression (assignable, borrowable in place).
@@ -283,9 +311,61 @@ impl Sema {
         if self.errors == errors0 {
             let body = crate::ir::build::build_fn(self, ast, &tables, f, e);
             self.push_body(body);
+            if !self.closure_obligs.is_empty() {
+                self.check_closure_obligs(f);
+            }
         }
+        self.closure_obligs.clear();
         tables.trim();
         self.tables_scratch = tables;
+    }
+
+    /// `t: tr<args>` doesn't hold: E0277.
+    pub fn unmet_bound(&mut self, file: FileId, sp: Sp, t: TyId, tr: u32, args: &[TyId]) {
+        let ts = self.ty_str(t);
+        let m = if tr == self.display_trait {
+            cat(&["`", &ts, "` doesn't implement `std::fmt::Display`"])
+        } else if tr == self.debug_trait {
+            cat(&["`", &ts, "` doesn't implement `Debug`"])
+        } else {
+            let mut n = String::from(self.trait_name(tr));
+            if !args.is_empty() {
+                n.push('<');
+                for (i, &a) in args.iter().enumerate() {
+                    if i > 0 {
+                        n.push_str(", ");
+                    }
+                    n.push_str(&self.ty_str(a));
+                }
+                n.push('>');
+            }
+            cat(&["the trait bound `", &ts, ": ", &n, "` is not satisfied"])
+        };
+        self.error(file, sp, Some("E0277"), m);
+    }
+
+    /// The obligations about the closures of `f`'s body, once its IR (and
+    /// so their kinds and captures) is built: a closure of kind K under a
+    /// bound of kind B needs K <= B (E0525).
+    fn check_closure_obligs(&mut self, f: FnId) {
+        let bounds = self.fninfo[f.0 as usize].bounds.clone();
+        let env = self.bound_closure(&bounds);
+        let copy = self.tcx.func(f).copy_params;
+        for (file, sp, t, tr, args) in core::mem::take(&mut self.closure_obligs) {
+            if self.mentions_pending(t) || self.implements(t, tr, &args, &env, copy) {
+                continue;
+            }
+            if let (TyKind::Closure(c, _), Some(b)) = (self.tcx.kind(t).clone(), self.fn_kind(tr)) {
+                let k = self.tcx.closures[c.0 as usize].kind;
+                if k as u8 > b as u8 {
+                    let n = |k: crate::ty::ClosureKind| ["Fn", "FnMut", "FnOnce"][k as usize];
+                    let m = cat(&["expected a closure that implements the `", n(b), "` trait, but this closure only implements `", n(k), "`"]);
+                    self.error(file, sp, Some("E0525"), m);
+                    continue;
+                }
+            }
+            self.unmet_bound(file, sp, t, tr, &args);
+        }
     }
 
     pub fn push_body(&mut self, mut body: crate::ir::Body) {
@@ -347,6 +427,8 @@ impl<'a> Ck<'a> {
             copy,
             obligs: Vec::new(),
             own_trait,
+            func: f,
+            in_closure: false,
         }
     }
 
@@ -452,6 +534,13 @@ impl<'a> Ck<'a> {
                 unresolved = Some(self.t.vars[i].sp);
             }
             self.t.vars[i].ty = self.inf.resolve(&mut self.s.tcx, t, fallback);
+        }
+        for i in 0..self.t.closures.len() {
+            let c = &mut self.t.closures[i];
+            c.ret = self.inf.resolve(&mut self.s.tcx, c.ret, fallback);
+            for j in 0..c.params.len() {
+                c.params[j] = self.inf.resolve(&mut self.s.tcx, c.params[j], fallback);
+            }
         }
         for i in 0..self.t.margs.len() {
             for j in 0..self.t.margs[i].1.len() {
@@ -911,10 +1000,7 @@ impl<'a> Ck<'a> {
                 self.s.unsupported(self.file, sp, "a range outside `for` and slicing");
                 self.err_ty()
             }
-            ExprKind::Closure(_) => {
-                self.s.unsupported(self.file, sp, "a closure (Tier 2)");
-                self.err_ty()
-            }
+            ExprKind::Closure(c) => self.closure(e, c, exp),
             ExprKind::Await(_) => {
                 self.s.unsupported(self.file, sp, "`.await`");
                 self.err_ty()
@@ -969,7 +1055,7 @@ impl<'a> Ck<'a> {
                     }
                     None => {
                         let m = if is_break { "`break` outside of a loop" } else { "`continue` outside of a loop" };
-                        self.err(sp, "E0268", String::from(m));
+                        self.err(sp, if self.in_closure { "E0267" } else { "E0268" }, String::from(m));
                     }
                 }
                 None
@@ -1146,12 +1232,7 @@ impl<'a> Ck<'a> {
 
     /// The parameter and return types of `f` at type arguments `args`.
     fn sig_of(&mut self, f: FnId, args: &[TyId]) -> (Vec<TyId>, TyId) {
-        let (ps, r) = (self.s.src_params(f).to_vec(), self.s.tcx.func(f).ret);
-        if args.is_empty() {
-            return (ps, r);
-        }
-        let ps = ps.iter().map(|&p| self.s.tcx.subst(p, args)).collect();
-        (ps, self.s.tcx.subst(r, args))
+        self.s.sig_of(f, args)
     }
 
     /// Fresh variables for the type parameters of `f`: the impl's first,
@@ -1856,6 +1937,9 @@ impl<'a> Ck<'a> {
                 r
             }
             _ => {
+                if let Some(r) = self.call_fn_trait(e, f, ft, &args) {
+                    return r;
+                }
                 for &a in args.iter() {
                     self.expr(a, None);
                 }
@@ -1865,6 +1949,124 @@ impl<'a> Ck<'a> {
                 }
                 self.err_ty()
             }
+        }
+    }
+
+    /// A closure expression (M6, docs/rsc-m6-closures-borrowck.md 4.10,
+    /// 4.13): typed here, in its parent's tables. Its signature comes from
+    /// its annotations and the pending `Fn*` bound on the expected type
+    /// (rustc's deduce_closure_signature), which also forces its kind;
+    /// `return`, `?` and labels are its own. Its captures and kind come
+    /// with its IR (`ir::build`'s capture analysis).
+    fn closure(&mut self, e: ExprId, c: ast::ClosureId, exp: Option<TyId>) -> TyId {
+        let cl = self.ast[c];
+        let ps: Vec<ast::ClosureParam> = self.ast.list(cl.params).to_vec();
+        let (mut sig, mut kind): (Option<Vec<TyId>>, Option<crate::ty::ClosureKind>) = (None, None);
+        if let Some(x) = exp.map(|x| self.sh(x)).filter(|&x| is_var(x)) {
+            for o in self.obligs.iter() {
+                let Some(k) = self.s.fn_kind(o.2) else { continue };
+                if self.inf.shallow(o.1) == x {
+                    sig.get_or_insert_with(|| o.3.clone());
+                    kind = Some(kind.map_or(k, |j| if (j as u8) < k as u8 { j } else { k }));
+                }
+            }
+        }
+        let want = match sig.as_ref().and_then(|a| self.kind_of(a[0])) {
+            Some(TyKind::Tuple(ts)) => ts,
+            _ => Vec::new(),
+        };
+        if sig.is_some() && want.len() != ps.len() {
+            let m = cat(&["closure is expected to take ", &num(want.len() as u64), " arguments, but it takes ", &num(ps.len() as u64)]);
+            self.err(self.ast[e].sp, "E0593", m);
+        }
+        let lo = self.t.vars.len() as u32;
+        let mark = self.locals.len();
+        let mut tys = Vec::new();
+        for (i, p) in ps.iter().enumerate() {
+            let t = match p.ty {
+                Some(t) => self.s.resolve_ty(self.ast, t, self.scope, self.self_ty, self.file, Some(&mut self.inf)),
+                None => self.inf.new_var(VarKind::Gen),
+            };
+            if let Some(&w) = want.get(i) {
+                if !self.unify(t, w) {
+                    self.mismatch(self.ast[p.pat].sp, w, t);
+                }
+            }
+            self.pat_top(p.pat, t, false);
+            tys.push(t);
+        }
+        let ret = match cl.ret {
+            Some(t) => self.s.resolve_ty(self.ast, t, self.scope, self.self_ty, self.file, Some(&mut self.inf)),
+            None => self.inf.new_var(VarKind::Gen),
+        };
+        if let Some(&o) = sig.as_ref().and_then(|a| a.get(1)) {
+            self.unify(ret, o);
+        }
+        let saved = (core::mem::replace(&mut self.ret, ret), core::mem::take(&mut self.loops), self.in_closure);
+        self.in_closure = true;
+        self.expr_coerce(cl.body, ret);
+        (self.ret, self.loops, self.in_closure) = saved;
+        self.truncate_locals(mark);
+        let id = crate::ty::ClosureId(self.s.tcx.closures.len() as u32);
+        let cd = crate::ty::ClosureDef { parent: self.func, body: FnId(u32::MAX), kind: crate::ty::ClosureKind::Fn, upvars: Vec::new(), pending: true };
+        self.s.tcx.closures.push(cd);
+        let vars = (lo, self.t.vars.len() as u32);
+        self.t.closures.push(ClosureTy { expr: e.index() as u32, id, params: tys, ret, kind, vars, is_move: cl.is_move });
+        let g = self.s.tcx.func(self.func).generics;
+        let args = (0..g).map(|i| self.mk(TyKind::Param(i))).collect();
+        self.mk(TyKind::Closure(id, args))
+    }
+
+    /// `f(args)` with `f` (after derefs: rustc's overloaded call) a closure
+    /// or a type parameter with an `Fn*` bound (the strongest: Fn, FnMut,
+    /// FnOnce, as rustc tries them).
+    fn call_fn_trait(&mut self, e: ExprId, f: ExprId, ft: TyId, args: &[ExprId]) -> Option<TyId> {
+        for (i, st) in self.autoderef(ft).into_iter().enumerate() {
+            let (k, ps, r) = match self.kind_of(st) {
+                Some(TyKind::Closure(c, _)) => {
+                    let ct = self.t.closures.iter().find(|x| x.id == c)?;
+                    (None, ct.params.clone(), ct.ret)
+                }
+                Some(TyKind::Param(_)) => {
+                    let mut best: Option<(u8, TyId, TyId)> = None;
+                    for b in self.env.iter() {
+                        if let (Some(k), true) = (self.s.fn_kind(b.tr), b.ty == st) {
+                            if best.is_none_or(|x| (k as u8) < x.0) {
+                                best = Some((k as u8, b.args[0], b.args[1]));
+                            }
+                        }
+                    }
+                    let Some((k, tup, out)) = best else { continue };
+                    let Some(TyKind::Tuple(ps)) = self.kind_of(tup) else { continue };
+                    let k = [crate::ty::ClosureKind::Fn, crate::ty::ClosureKind::FnMut, crate::ty::ClosureKind::FnOnce][k as usize];
+                    let mut ta = alloc::vec![st];
+                    ta.extend_from_slice(&ps);
+                    ta.push(out);
+                    self.t.margs.push((e.index() as u32, ta));
+                    (Some(k), ps, out)
+                }
+                _ => continue,
+            };
+            self.t.adj[f.index()] = Adjust { derefs: i as u8, ..Adjust::default() };
+            self.t.res[e.index()] = Res::FnTrait(k);
+            if k == Some(crate::ty::ClosureKind::FnMut) {
+                self.mark_mut(f);
+            }
+            self.args(e, &ps, args, "function");
+            return Some(r);
+        }
+        None
+    }
+
+    /// The signature of a callable type (a closure of this body, a fn item
+    /// or pointer, through references), for an `Fn*` obligation.
+    fn fn_sig_of(&mut self, t: TyId) -> Option<(Vec<TyId>, TyId)> {
+        match self.kind_of(t)? {
+            TyKind::Closure(c, _) => self.t.closures.iter().find(|x| x.id == c).map(|x| (x.params.clone(), x.ret)),
+            TyKind::FnDef(f, a) => Some(self.sig_of(f, &a)),
+            TyKind::FnPtr(ps, r) => Some((ps, r)),
+            TyKind::Ref(_, x) => self.fn_sig_of(x),
+            _ => None,
         }
     }
 
@@ -3231,29 +3433,16 @@ impl<'a> Ck<'a> {
         for (sp, t, tr, args) in obligs {
             let t = self.inf.resolve(&mut self.s.tcx, t, fallback);
             let args: Vec<TyId> = args.iter().map(|&a| self.inf.resolve(&mut self.s.tcx, a, fallback)).collect();
+            // about a closure whose kind and captures come with its IR:
+            // checked after it (Sema::closure_obligs)
+            if self.s.mentions_pending(t) || args.iter().any(|&a| self.s.mentions_pending(a)) {
+                self.s.closure_obligs.push((self.file, sp, t, tr, args));
+                continue;
+            }
             if self.s.implements(t, tr, &args, &self.env, self.copy) {
                 continue;
             }
-            let ts = self.s.ty_str(t);
-            let m = if tr == self.s.display_trait {
-                cat(&["`", &ts, "` doesn't implement `std::fmt::Display`"])
-            } else if tr == self.s.debug_trait {
-                cat(&["`", &ts, "` doesn't implement `Debug`"])
-            } else {
-                let mut n = String::from(self.s.trait_name(tr));
-                if !args.is_empty() {
-                    n.push('<');
-                    for (i, &a) in args.iter().enumerate() {
-                        if i > 0 {
-                            n.push_str(", ");
-                        }
-                        n.push_str(&self.s.ty_str(a));
-                    }
-                    n.push('>');
-                }
-                cat(&["the trait bound `", &ts, ": ", &n, "` is not satisfied"])
-            };
-            self.err(sp, "E0277", m);
+            self.s.unmet_bound(self.file, sp, t, tr, &args);
         }
     }
 
@@ -3297,6 +3486,16 @@ impl<'a> Ck<'a> {
                 }
                 tried[k] = true;
                 k += 1;
+                // `C: FnOnce<A, O>` of a callable: its signature
+                if self.s.fn_kind(tr).is_some() {
+                    if let Some((ps, r)) = self.fn_sig_of(st) {
+                        let tup = self.mk(TyKind::Tuple(ps));
+                        self.unify(args[0], tup);
+                        self.unify(args[1], r);
+                        progress = true;
+                        continue;
+                    }
+                }
                 let has_vars = self.inf.has_vars(&self.s.tcx, st);
                 if !has_vars && !args.iter().any(|&a| self.inf.has_vars(&self.s.tcx, a)) {
                     continue;

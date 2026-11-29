@@ -27,16 +27,25 @@ rm -rf "$W"
 mkdir -p "$W"
 trap 'rm -rf "$W"' EXIT
 
-run() {	# run() BASE EXE: qemu-arm EXE, its results next to BASE
-	timeout "$TIMEOUT" qemu-arm "$2" > "$1.stdout" 2> "$1.stderr" < /dev/null
+# run() BASE EXE NAME: qemu-arm EXE, its results next to BASE. Each run
+# gets a fresh, empty working directory, argv[0] NAME, stdin from
+# OUT/in/NAME.stdin (else /dev/null) and the arguments in OUT/in/NAME.args
+# (docs/rsc-m6-plan.md 3.5.6).
+run() {
+	local in=/dev/null cwd a=()
+	[ -f "$OUT/in/$3.stdin" ] && in=$OUT/in/$3.stdin
+	[ -f "$OUT/in/$3.args" ] && read -ra a < "$OUT/in/$3.args"
+	cwd=$(mktemp -d "$W/cwd.XXXXXX")
+	(cd "$cwd" && timeout "$TIMEOUT" qemu-arm -0 "$3" "$2" ${a[@]+"${a[@]}"}) > "$1.stdout" 2> "$1.stderr" < "$in"
 	echo $? > "$1.status"
+	rm -rf "$cwd"
 }
 
 n_oracle=0
 for exe in "$OUT"/oracle/*; do
 	case ${exe##*/} in *.*) continue ;; esac
 	[ -x "$exe" ] || continue
-	run "$exe" "$exe"
+	run "$exe" "$exe" "${exe##*/}"
 	n_oracle=$((n_oracle + 1))
 done
 
@@ -53,7 +62,7 @@ for obj in "$OUT"/cand/*.o; do
 	if ! $XTCC -g -o "$W/$name" "$obj" $libstd $rsrt 2> "$base.lerr"; then
 		continue
 	fi
-	run "$base" "$W/$name"
+	run "$base" "$W/$name" "$name"
 	n_cand=$((n_cand + 1))
 done
 echo "in-container: ran $n_oracle oracle and $n_cand candidate programs"

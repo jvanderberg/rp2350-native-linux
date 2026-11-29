@@ -2019,3 +2019,66 @@ fn main() { let _ = (&A, &B, &C, &D, &E, &F, &G, &H); }");
     let want = [6148914691236517205u64, 615, 18446744069414584320, 9223372036854775807, 0xc0, 0xffff_ffff, 0, 1];
     assert_eq!(vals, want.iter().map(|&v| DataVal::Int(v)).collect::<Vec<_>>().iter().collect::<Vec<_>>());
 }
+
+// ---------------------------------------------------------------- closures (M6)
+
+#[test]
+fn corpus_m6() {
+    let (n, failed) = check_corpus(&["M6"]);
+    assert!(n > 0);
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// The closures of `src` (its `main`), as (kind, [(capture kind, upvar
+/// type)]), in ClosureId order.
+fn caps(src: &str) -> Vec<(crate::ty::ClosureKind, Vec<(crate::ty::CaptureKind, String)>)> {
+    let (c, d) = run(src);
+    let c = c.unwrap_or_else(|| panic!("errors:\n{}", show(&d)));
+    let s = Sema::new(opts(), c.sy);
+    let mut s = s;
+    s.tcx = c.tcx;
+    s.tcx.closures.iter().map(|cd| (cd.kind, cd.upvars.iter().map(|u| (u.kind, s.ty_str(u.ty))).collect())).collect()
+}
+
+#[test]
+fn closure_captures() {
+    use crate::ty::{CaptureKind::*, ClosureKind::*};
+    let p = "struct P { a: i32, b: String }\nfn main() {\n";
+    let k = |body: &str| caps(&std::format!("{}{}\n}}", p, body));
+    // disjoint fields; a read by reference, a write by mutable reference
+    assert_eq!(k("let mut x = P { a: 1, b: String::new() }; let mut c = || x.a += 1; c(); let _ = &x.b;"), [(FnMut, std::vec![(Mut, String::from("&mut i32"))])]);
+    // a move out: by value, FnOnce
+    assert_eq!(k("let x = P { a: 1, b: String::new() }; let c = || drop(x.b); c();"), [(FnOnce, std::vec![(ByValue, String::from("String"))])]);
+    // min-capture: `x.a` and `x` give `x`, the stronger kind
+    assert_eq!(k("let mut x = P { a: 1, b: String::new() }; let mut c = || { x.a += 1; let _r = &x; }; c();"), [(FnMut, std::vec![(Mut, String::from("&mut P"))])]);
+    // a move closure: by value, cut at the deref; still Fn
+    assert_eq!(k("let mut v = (1, 2); let r = &mut v; let c = move || (*r).0 + 1; c();"), [(Fn, std::vec![(ByValue, String::from("&mut (i32, i32)"))])]);
+    // through `*r`, `r` an immutable binding of a `&mut`: unique
+    assert_eq!(k("let mut v = (1, 2); let r = &mut v; let mut c = || (*r).0 = 3; c();"), [(FnMut, std::vec![(Unique, String::from("&mut i32"))])]);
+    // an index ends the place; `let _ = x` captures nothing
+    assert_eq!(k("let mut a = [1, 2]; let b = 5; let mut c = || { a[0] += 1; let _ = b; }; c();"), [(FnMut, std::vec![(Mut, String::from("&mut [i32; 2]"))])]);
+    // a Copy value read: by reference (non-move), by value (move)
+    assert_eq!(k("let n = 3; let c = || n + 1; let d = move || n + 2; c(); d();"), [(Fn, std::vec![(Shared, String::from("&i32"))]), (Fn, std::vec![(ByValue, String::from("i32"))])]);
+    // an inner closure's captures are the outer one's uses
+    assert_eq!(k("let n = 3; let c = || { let d = || n; d() }; c();"), [(Fn, std::vec![(Shared, String::from("&i32"))]), (Fn, std::vec![(Shared, String::from("&i32"))])]);
+}
+
+#[test]
+fn closure_errors() {
+    // a closure's kind above its bound's
+    let e0525 = "fn f<F: Fn()>(f: F) { f() }\nfn main() { let mut n = 0; let c = || n += 1; f(c); }";
+    assert_eq!(codes(e0525), ["E0525"]);
+    // `break` inside a closure
+    assert_eq!(codes("fn main() { loop { let c = || { break; }; c(); } }"), ["E0267"]);
+    // the bound's arity
+    assert_eq!(codes("fn f<F: Fn(i32)>(f: F) { f(1) }\nfn main() { f(|a, b| {}); }"), ["E0593"]);
+    // the Fn traits are compiler-known
+    assert_eq!(codes("struct S;\nimpl Fn<()> for S {}\nfn main() {}"), ["E0183"]);
+    // a closure that needs no annotation through its bound
+    assert!(codes("fn f<F: FnMut(&mut Vec<i32>)>(mut f: F) { let mut v = Vec::new(); f(&mut v); }\nfn main() { f(|v| v.push(1)); }").is_empty());
+    // `impl Trait` arguments: a turbofish names only the written parameters
+    assert!(codes("fn g<T: Copy>(t: T, f: impl FnOnce(T) -> T) -> T { f(t) }\nfn main() { let _ = g::<u8>(1, |x| x); }").is_empty());
+    assert_eq!(codes("fn g(f: impl Fn()) { f() }\nfn main() { g::<u8>(|| {}); }"), ["E0107"]);
+    let (_, d) = run("fn g() -> impl Copy { 1 }\nfn main() { g(); }");
+    assert!(show(&d).contains("`impl Trait` outside a parameter"), "{}", show(&d));
+}
