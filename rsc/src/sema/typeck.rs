@@ -1935,11 +1935,30 @@ impl<'a> Ck<'a> {
         if is_var(st) {
             return None;
         }
-        if let Some(b) = self.env.iter().find(|b| b.ty == st && b.tr == tr).cloned() {
-            for (&x, &y) in pre.iter().zip(b.args.iter()) {
+        // the one bound whose Rhs `pre` may be (`T: Add<i32> + Add<T>`:
+        // `a + b` the second, `a + 1` the first; a fresh Rhs, either: none)
+        let mut found = None;
+        for i in 0..self.env.len() {
+            let b = &self.env[i];
+            if b.ty != st || b.tr != tr {
+                continue;
+            }
+            if let (Some(&p), Some(&a)) = (pre.first(), b.args.first()) {
+                if !self.rhs_may_be(a, p) {
+                    continue;
+                }
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i);
+        }
+        if let Some(i) = found {
+            let args = self.env[i].args.clone();
+            for (&x, &y) in pre.iter().zip(args.iter()) {
                 self.unify(x, y);
             }
-            return Some(b.args);
+            return Some(args);
         }
         let mut hits = self.impls_for(tr, st, &[]);
         if hits.len() > 1 {
@@ -3337,6 +3356,19 @@ impl<'a> Ck<'a> {
                 self.obligs.push((sp, a, super::traits::COPY, Vec::new()));
             }
         }
+    }
+
+    /// Whether a bound's (rigid) Rhs `a` may be the operand type `p`.
+    fn rhs_may_be(&mut self, a: TyId, p: TyId) -> bool {
+        let p = self.sh(p);
+        if is_var(p) {
+            return match self.inf.var_kind(p) {
+                Some(VarKind::Int) => matches!(self.s.tcx.kind(a), TyKind::Int(_)),
+                Some(VarKind::Float) => matches!(self.s.tcx.kind(a), TyKind::Float(_)),
+                _ => true,
+            };
+        }
+        self.inf.has_vars(&self.s.tcx, p) || self.inf.resolve(&mut self.s.tcx, p, p) == a
     }
 
     /// Whether impl pattern `pat` (its `Param`s wildcards) may match `t`

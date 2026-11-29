@@ -997,6 +997,8 @@ fn main() { let a = V(1); let mut b = -(a + a); b += a; let _ = g(a, b); let _ =
     let s = "struct S;\nimpl Add<&str> for S { type Output = S; fn add(self, _o: &str) -> S { self } }\n";
     assert_eq!(codes(&std::format!("{v}{s}fn main() {{ let t = String::new(); let _ = S + &t; let _ = S + \"x\"; }}")), [] as [&str; 0]);
     assert_eq!(codes(&std::format!("{v}fn main() {{ let _ = W - W; let mut w = W; w *= W; }}")), ["E0369", "E0369"]);
+    // two bounds of one operator trait: the operand's type picks (gap E)
+    assert_eq!(codes(&std::format!("{v}fn f<T: Add<i32, Output = T> + Add<T, Output = T>>(a: T, b: T) -> T {{ a + b + 1 }}\nimpl Add<i32> for V {{ type Output = V; fn add(self, _o: i32) -> V {{ self }} }}\nfn main() {{ let _ = f(V, V); }}")), [] as [&str; 0]);
     assert_eq!(codes(&std::format!("{v}fn main() {{ let _ = -V; let _ = !W; }}")), ["E0600", "E0600"]);
 }
 
