@@ -768,10 +768,13 @@ impl<'a> Ck<'a> {
                     }
                 } else if matches!(op, AB::Shl | AB::Shr) {
                     let rt = self.expr(rhs, None);
+                    let rt = self.deref_scalar(rhs, rt);
                     self.need_int(lhs, lt);
                     self.need_int(rhs, rt);
                 } else {
+                    // `n += x` with x: &i32 (core's `AddAssign<&i32> for i32`)
                     let rt = self.expr(rhs, Some(lt));
+                    let rt = self.deref_scalar(rhs, rt);
                     if !self.unify(lt, rt) {
                         self.op_err(sp, op, lt, rt);
                     } else {
