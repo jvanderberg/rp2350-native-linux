@@ -18,8 +18,10 @@ pub fn forget<T>(x: T) {
     core::mem::forget(x)
 }
 
+/// Wrapping, as rsc's BinOp::Offset (std-lite steps back by adding
+/// usize::MAX - k).
 pub unsafe fn ptr_add<T>(p: *mut T, n: usize) -> *mut T {
-    unsafe { p.add(n) }
+    p.wrapping_add(n)
 }
 
 pub unsafe fn ptr_read<T>(p: *const T) -> T {

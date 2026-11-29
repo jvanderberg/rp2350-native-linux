@@ -12,6 +12,9 @@ use super::clone::Clone;
 use super::cmp::{Eq, PartialEq};
 use super::ops::{Deref, DerefMut, Index, IndexMut};
 use super::default::Default;
+use super::intrinsics::forget;
+use super::iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator};
+use super::slice::{byte_add, end_of, items_between, Iter, IterMut, SliceExt};
 
 pub struct Vec<T> {
     ptr: *mut T,
@@ -372,6 +375,176 @@ impl<T: PartialEq> PartialEq for Vec<T> {
 }
 
 impl<T: Eq> Eq for Vec<T> {}
+
+/// `Vec<T>`'s owning iterator: the buffer, and the items not yet taken as
+/// a (ptr, end) pair, as slice::Iter's (for a zero-sized T, `end` counts
+/// them in bytes). Dropping it drops those, front to back, then frees the
+/// buffer.
+pub struct IntoIter<T> {
+    buf: *mut T,
+    cap: usize,
+    ptr: *mut T,
+    end: *mut T,
+}
+
+impl<T> IntoIter<T> {
+    /// The elements not yet taken.
+    pub fn as_slice(&self) -> &[T] {
+        unsafe { slice_from_raw_parts(self.ptr as *const T, items_between(self.ptr, self.end)) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        unsafe { slice_from_raw_parts_mut(self.ptr, items_between(self.ptr, self.end)) }
+    }
+}
+
+impl<T> Iterator for IntoIter<T> {
+    type Item = T;
+    fn __rsc_spec() -> u8 {
+        1
+    }
+    fn next(&mut self) -> Option<T> {
+        let r = self.ptr;
+        if r == self.end {
+            return None;
+        }
+        if size_of::<T>() == 0 {
+            self.end = byte_add(self.end, usize::MAX);
+        } else {
+            self.ptr = unsafe { ptr_add(r, 1) };
+        }
+        Some(unsafe { ptr_read(r as *const T) })
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = items_between(self.ptr, self.end);
+        (n, Some(n))
+    }
+}
+
+impl<T> DoubleEndedIterator for IntoIter<T> {
+    fn next_back(&mut self) -> Option<T> {
+        if self.ptr == self.end {
+            return None;
+        }
+        if size_of::<T>() == 0 {
+            self.end = byte_add(self.end, usize::MAX);
+            return Some(unsafe { ptr_read(self.ptr as *const T) });
+        }
+        self.end = unsafe { ptr_add(self.end, usize::MAX) };
+        Some(unsafe { ptr_read(self.end as *const T) })
+    }
+}
+
+impl<T> ExactSizeIterator for IntoIter<T> {}
+
+impl<T> Drop for IntoIter<T> {
+    fn drop(&mut self) {
+        while let Some(x) = self.next() {
+            drop(x);
+        }
+        unsafe { rs_dealloc(self.buf as *mut u8, self.cap * size_of::<T>(), align_of::<T>()) }
+    }
+}
+
+impl<T> IntoIterator for Vec<T> {
+    type Item = T;
+    type IntoIter = IntoIter<T>;
+    fn into_iter(self) -> IntoIter<T> {
+        let it = IntoIter { buf: self.ptr, cap: self.cap, ptr: self.ptr, end: end_of(self.ptr, self.len) };
+        forget(self);
+        it
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Vec<T> {
+    type Item = &'a T;
+    type IntoIter = Iter<'a, T>;
+    fn into_iter(self) -> Iter<'a, T> {
+        SliceExt::iter(self.as_slice())
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut Vec<T> {
+    type Item = &'a mut T;
+    type IntoIter = IterMut<'a, T>;
+    fn into_iter(self) -> IterMut<'a, T> {
+        SliceExt::iter_mut(self.as_mut_slice())
+    }
+}
+
+impl<T> Vec<T> {
+    /// RawVec's smallest non-zero capacity: 8, 4 or 1 by element size.
+    fn min_non_zero_cap() -> usize {
+        let size = size_of::<T>();
+        if size == 1 { 8 } else if size <= 1024 { 4 } else { 1 }
+    }
+
+    /// alloc's extend_desugared: a push of each item, with room for
+    /// size_hint's lower bound plus one each time it's full.
+    fn extend_desugared<I: Iterator<Item = T>>(&mut self, iter: I) {
+        let mut it = iter;
+        while let Some(x) = it.next() {
+            if self.len == self.cap {
+                let (lower, _) = it.size_hint();
+                self.reserve(if lower == usize::MAX { lower } else { lower + 1 });
+            }
+            self.push(x);
+        }
+    }
+}
+
+/// alloc's capacities: a TrustedLen iterator's exact length; any other's
+/// first item, then room for at least 4 (8 bytes, 1 over 1 KiB) or
+/// size_hint's lower bound plus one. (rustc's in-place collect, which
+/// keeps a `vec::IntoIter`'s buffer, isn't std-lite's.)
+impl<T> FromIterator<T> for Vec<T> {
+    fn from_iter<I: Iterator<Item = T>>(iter: I) -> Vec<T> {
+        let mut it = iter;
+        if I::__rsc_spec() & 1 != 0 {
+            let n = match it.size_hint().1 {
+                Some(n) => n,
+                None => capacity_overflow(),
+            };
+            let mut v = Vec::with_capacity(n);
+            while let Some(x) = it.next() {
+                v.push(x);
+            }
+            return v;
+        }
+        let first = match it.next() {
+            Some(x) => x,
+            None => return Vec::new(),
+        };
+        let (lower, _) = it.size_hint();
+        let want = if lower == usize::MAX { lower } else { lower + 1 };
+        let min = Vec::<T>::min_non_zero_cap();
+        let mut v = Vec::with_capacity(if want > min { want } else { min });
+        v.push(first);
+        v.extend_desugared(it);
+        v
+    }
+}
+
+impl<T> Extend<T> for Vec<T> {
+    fn extend<I: Iterator<Item = T>>(&mut self, iter: I) {
+        if I::__rsc_spec() & 1 != 0 {
+            let mut it = iter;
+            match it.size_hint().1 {
+                Some(n) => self.reserve(n),
+                None => capacity_overflow(),
+            }
+            while let Some(x) = it.next() {
+                self.push(x);
+            }
+        } else {
+            self.extend_desugared(iter);
+        }
+    }
+}
+
+// G9: core's `impl<'a, T: Copy + 'a> Extend<&'a T> for Vec<T>` is left
+// out for now: rsc rejects it beside Extend<T> (E0119), and has no
+// `#[cfg]` on items to keep it for the host.
 
 /// Lexicographic, as the slices' (rustc's). In a module of its own:
 /// `Option` here is the prelude's, the one PartialOrd names (core's in the
