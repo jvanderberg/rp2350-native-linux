@@ -11,13 +11,16 @@
 //! fn take(Inner) -> i32;               // a signature only
 //! fn first<'a>(&'a Buf) -> &'a u8;     // elided refs in params are fresh lifetimes
 //! fn f(mut i32) -> () { .. }           // `mut`: a mutable argument
+//! closure C(&i32, uniq &mut i32, i32);  // a closure's upvar types (`uniq`: a
+//!                                      // unique capture); `C<'a>` names its
+//!                                      // slots, `C(move _2, ..)` creates one
 //! fn main() -> () {                    // _0 and the arguments come from the header
 //!     user mut _1: i32;                // user [mut] | temp
 //!     temp _2: &mut i32;
 //!     bb0: {
 //!         StorageLive(_1);
 //!         _1 = const 1;
-//!         _2 = &mut _1;                // &, &mut, &two_phase, &fake (a match guard's)
+//!         _2 = &mut _1;                // &, &mut, &two_phase, &fake (a match guard's), &uniq
 //!         _3 = take(move _4) -> bb1;   // or `-> !` for a diverging call
 //!     }
 //! }
@@ -138,6 +141,7 @@ struct Parser {
     tcx: Tcx,
     adt_names: Vec<String>,
     fn_names: Vec<String>,
+    closure_names: Vec<String>,
     bodies: Vec<Body>,
     /// While parsing a signature: lifetime names, and the refs' lifetimes.
     lifetimes: Vec<String>,
@@ -312,6 +316,24 @@ impl Parser {
                 "f64" => TyKind::Float(FloatTy::F64),
                 "T" => TyKind::Param(0),
                 "U" => TyKind::Param(1),
+                _ if self.closure_names.contains(&n) => {
+                    let c = self.closure_names.iter().position(|x| *x == n).unwrap();
+                    let nr: u32 = self.tcx.closures[c].upvars.iter().map(|u| super::places::nregions(&self.tcx, u.ty)).sum();
+                    let mut given = 0;
+                    if self.eat("<") {
+                        while !self.eat(">") {
+                            let Tok::Life(l) = self.next() else { panic!("testmir: closure type arguments are lifetimes") };
+                            self.push_life(Some(l));
+                            given += 1;
+                            self.eat(",");
+                        }
+                    }
+                    while given < nr {
+                        self.push_life(None);
+                        given += 1;
+                    }
+                    TyKind::Closure(ClosureId(c as u32), Vec::new())
+                }
                 _ => {
                     let a = self.adt_names.iter().position(|x| *x == n).unwrap_or_else(|| panic!("testmir: unknown type {}", n));
                     let a = AdtId(a as u32);
@@ -345,6 +367,30 @@ impl Parser {
             }
         };
         self.tcx.intern(tcx_kind)
+    }
+
+    /// `closure C(ty, ..);`: its upvars (the body and parent are fn 0,
+    /// unused by borrowck).
+    fn closure(&mut self) {
+        let name = self.ident();
+        assert!(name != "T" && name != "U", "testmir: T and U are type parameters");
+        self.expect("(");
+        let mut upvars = Vec::new();
+        while !self.eat(")") {
+            let uniq = self.eat("uniq");
+            let ty = self.ty();
+            let kind = match self.tcx.kind(ty) {
+                _ if uniq => CaptureKind::Unique,
+                TyKind::Ref(Mutbl::Mut, _) => CaptureKind::Mut,
+                TyKind::Ref(Mutbl::Not, _) => CaptureKind::Shared,
+                _ => CaptureKind::ByValue,
+            };
+            upvars.push(Upvar { ty, kind, span: Sp::default() });
+            self.eat(",");
+        }
+        self.expect(";");
+        self.closure_names.push(name);
+        self.tcx.closures.push(ClosureDef { parent: FnId(0), body: FnId(0), kind: ClosureKind::Fn, upvars });
     }
 
     fn adt(&mut self, kind: AdtKind, copy: bool, drop: bool) {
@@ -529,6 +575,8 @@ impl Parser {
                 BorrowKind::TwoPhaseMut
             } else if self.eat("fake") {
                 BorrowKind::Fake
+            } else if self.eat("uniq") {
+                BorrowKind::Unique
             } else {
                 BorrowKind::Shared
             };
@@ -593,6 +641,12 @@ impl Parser {
                     }
                     _ => {}
                 }
+            }
+            if let Some(c) = self.closure_names.iter().position(|x| *x == s) {
+                self.pos += 1;
+                self.expect("(");
+                let ops = self.operands(")");
+                return Rvalue::Aggregate(AggKind::Closure(ClosureId(c as u32), Vec::new()), ops);
             }
             if let Some(a) = self.adt_names.iter().position(|x| *x == s) {
                 // `S { ops }` or `E::Variant(ops)` / `E::Variant`.
@@ -920,6 +974,7 @@ pub fn parse(src: &str) -> TestCrate {
         tcx: Tcx::new(),
         adt_names: Vec::new(),
         fn_names: Vec::new(),
+        closure_names: Vec::new(),
         bodies: Vec::new(),
         lifetimes: Vec::new(),
         refs: None,
@@ -951,6 +1006,8 @@ pub fn parse(src: &str) -> TestCrate {
             p.adt(AdtKind::Struct, copy, drop);
         } else if p.eat("enum") {
             p.adt(AdtKind::Enum, copy, drop);
+        } else if p.eat("closure") {
+            p.closure();
         } else {
             p.expect("fn");
             p.item_fn();

@@ -132,6 +132,9 @@ enum Access {
     /// A two-phase `&mut` before its activation reads like a shared borrow.
     Reservation,
     MutBorrow,
+    /// A closure's unique capture (`&uniq`): conflicts as `MutBorrow`,
+    /// with rustc's closure codes (E0500, E0524).
+    UniqueBorrow,
     Activation,
     Mutate,
     Move,
@@ -161,6 +164,9 @@ struct Checker<'a, 'c> {
     /// with no return reachable: `panic!()` or `loop {}` after the borrow).
     unwinds: Vec<(u32, Sp)>,
     unwound: BitSet,
+    /// Capture loans: their reference is an operand of a closure
+    /// aggregate (E0373 when one must outlive the function).
+    capture: BitSet,
 }
 
 impl Checker<'_, '_> {
@@ -224,7 +230,7 @@ impl Checker<'_, '_> {
                 }
                 let msg = match acc {
                     Access::Mutate => "cannot assign in match guard",
-                    Access::MutBorrow | Access::Activation => "cannot mutably borrow in match guard",
+                    Access::MutBorrow | Access::UniqueBorrow | Access::Activation => "cannot mutably borrow in match guard",
                     _ => continue,
                 };
                 let (bb, idx) = self.la.cx.cfg.locate(l.point as usize);
@@ -233,14 +239,24 @@ impl Checker<'_, '_> {
             }
             let reserved = s.contains(n + i);
             let lmut = l.kind != BorrowKind::Shared;
+            // rustc's report_conflicting_borrow: a closure's unique
+            // capture, new (E0524 against another, else E0500) or old
+            // (E0501 against a new borrow of any kind).
+            let luniq = l.kind == BorrowKind::Unique;
             let code = match acc {
                 Access::ReadCopy if lmut && !reserved => "E0503",
+                Access::ReadBorrow if luniq => "E0501",
                 Access::ReadBorrow if lmut && !reserved => "E0502",
                 Access::ReadCopy | Access::ReadBorrow => continue,
+                Access::Reservation if luniq => "E0501",
                 Access::Reservation if lmut => "E0499",
                 Access::Reservation => continue,
+                Access::UniqueBorrow if luniq => "E0524",
+                Access::UniqueBorrow => "E0500",
                 Access::MutBorrow | Access::Activation => {
-                    if lmut {
+                    if luniq {
+                        "E0501"
+                    } else if lmut {
                         "E0499"
                     } else {
                         "E0502"
@@ -258,6 +274,8 @@ impl Checker<'_, '_> {
                 "E0499" => ("first mutable borrow occurs here", "first borrow later used here"),
                 "E0502" if lmut => ("the other borrow occurs here", "mutable borrow later used here"),
                 "E0502" => ("the other borrow occurs here", "immutable borrow later used here"),
+                "E0500" => ("borrow occurs here", "first borrow later used here"),
+                "E0501" | "E0524" => ("closure construction occurs here", "first borrow later used here"),
                 _ => ("borrow occurs here", "borrow later used here"),
             };
             let at = Some(self.la.cx.span(bb, idx));
@@ -311,6 +329,14 @@ impl Checker<'_, '_> {
             let (use_at, later) = self.later_use(i, "borrow later used here");
             let code = "E0713";
             self.rep.err_labels(sp, code, msg(code), &[(Some(at), "here, the drop needs exclusive access to the borrowed place, because its type implements the `Drop` trait"), (use_at, later)]);
+            return;
+        }
+        let temp = cx.body.local(l.place.local).kind == LocalKind::Temp;
+        if self.capture.contains(i) && !temp && (self.la.scopes.to_ret.contains(i) || self.la.scopes.univ.contains(i)) {
+            // rustc's report_escaping_closure_capture: the closure is
+            // returned or passed where it must outlive the function.
+            let code = "E0373";
+            self.rep.err_label(sp, code, msg(code), None, "may outlive borrowed value");
             return;
         }
         let code = if self.la.scopes.to_ret.contains(i) {
@@ -405,7 +431,8 @@ impl Checker<'_, '_> {
                             self.place_reads(s, q, sp);
                             let (acc, depth) = match k {
                                 BorrowKind::Shared => (Access::ReadBorrow, Depth::Deep),
-                                BorrowKind::Mut | BorrowKind::Unique => (Access::MutBorrow, Depth::Deep),
+                                BorrowKind::Mut => (Access::MutBorrow, Depth::Deep),
+                                BorrowKind::Unique => (Access::UniqueBorrow, Depth::Deep),
                                 BorrowKind::TwoPhaseMut => (Access::Reservation, Depth::Deep),
                                 // A shallow fake borrow conflicts with no loan, not
                                 // even a live `&mut` (rustc's check_access_for_conflict):
@@ -493,6 +520,36 @@ impl Checker<'_, '_> {
     }
 }
 
+/// The capture loans: those whose reference (`dest`) is moved or copied
+/// whole into a closure aggregate. Empty for a body with no closure.
+fn captures(body: &Body, loans: &[Loan<'_>]) -> BitSet {
+    let mut out = BitSet::new(loans.len());
+    let mut into = BitSet::new(body.locals.len());
+    let mut any = false;
+    for b in &body.blocks {
+        for st in &b.stmts {
+            if let StmtKind::Assign(_, Rvalue::Aggregate(crate::ir::AggKind::Closure(..), ops)) = &st.kind {
+                for o in ops {
+                    if let Operand::Move(p) | Operand::Copy(p) = o {
+                        if p.proj.is_empty() {
+                            into.insert(p.local.0 as usize);
+                            any = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if any {
+        for (i, l) in loans.iter().enumerate() {
+            if l.dest.is_some_and(|d| into.contains(d.0 as usize)) {
+                out.insert(i);
+            }
+        }
+    }
+    out
+}
+
 fn msg(code: &str) -> &'static str {
     match code {
         "E0499" => "cannot borrow as mutable more than once at a time",
@@ -503,6 +560,10 @@ fn msg(code: &str) -> &'static str {
         "E0515" => "cannot return a reference to data owned by the current function",
         "E0716" => "temporary value dropped while borrowed",
         "E0713" => "borrow may still be in use when destructor runs",
+        "E0373" => "closure may outlive the current function, but it borrows a local",
+        "E0500" => "closure requires unique access but it is already borrowed",
+        "E0501" => "cannot borrow because previous closure requires unique access",
+        "E0524" => "two closures require unique access at the same time",
         _ => "borrowed value does not live long enough",
     }
 }
@@ -625,7 +686,8 @@ pub fn check(mut cx: Cx, rep: &mut Report, cfg: &Config, drops: &[super::moves::
     let res = dataflow::iterate(&la, cx.body, &cx.cfg);
     lap(4, &mut t);
     let mut state = BitSet::new(2 * n);
-    let mut ck = Checker { la: &la, rep, at: 0, reported: Vec::new(), dead_done: BitSet::new(n), unwinds: Vec::new(), unwound: BitSet::new(n) };
+    let capture = captures(cx.body, &c.loans);
+    let mut ck = Checker { la: &la, rep, at: 0, reported: Vec::new(), dead_done: BitSet::new(n), unwinds: Vec::new(), unwound: BitSet::new(n), capture };
     for bb in 0..cx.body.blocks.len() {
         // No loan in scope on entry and none issued: nothing to report.
         if la.quiet(bb) && res.at.row(bb).iter().all(|&w| w == 0) {

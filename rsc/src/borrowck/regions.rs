@@ -228,6 +228,7 @@ fn promotable(cx: &Cx) -> BitSet {
 fn no_drop(tcx: &Tcx, t: crate::ty::TyId, depth: u32, cp: u64) -> bool {
     match tcx.kind(t) {
         TyKind::Tuple(ts) => ts.iter().all(|&x| no_drop(tcx, x, depth, cp)),
+        TyKind::Closure(c, args) => places::upvar_tys(tcx, *c, args).is_some_and(|ts| ts.iter().all(|&x| no_drop(tcx, x, depth, cp))),
         TyKind::Array(x, _) | TyKind::Slice(x) => no_drop(tcx, *x, depth, cp),
         TyKind::Adt(a, args) => {
             if tcx.is_copy_in(t, cp) {
@@ -1421,6 +1422,13 @@ fn implied(tcx: &Tcx, pool: &[u32], t: Rty, known: &mut BitMatrix, u: u32, depth
         TyKind::Tuple(ts) => {
             let mut off = t.off;
             for &x in ts {
+                implied(tcx, pool, Rty { ty: x, src: t.src, off }, known, u, depth);
+                off += places::nregions(tcx, x);
+            }
+        }
+        TyKind::Closure(c, args) => {
+            let mut off = t.off;
+            for x in places::upvar_tys(tcx, *c, args).unwrap_or_default() {
                 implied(tcx, pool, Rty { ty: x, src: t.src, off }, known, u, depth);
                 off += places::nregions(tcx, x);
             }

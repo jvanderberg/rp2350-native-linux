@@ -325,6 +325,16 @@ impl Lower<'_> {
                 }
                 next
             }
+            // An FnOnce body's environment, partly moved: its upvars, as a
+            // tuple's.
+            TyKind::Closure(c, args) => {
+                let ts = self.tcx.upvar_tys(c, &args);
+                let mut next = succ;
+                for (i, &t) in ts.iter().enumerate().rev() {
+                    next = self.part(&place, p, Proj::Field(i as u32), t, next, span);
+                }
+                next
+            }
             TyKind::Array(t, n) => {
                 let mut next = succ;
                 for k in (0..n).rev() {
@@ -391,6 +401,7 @@ impl Lower<'_> {
             match (e, k) {
                 (Proj::Deref, TyKind::Ref(_, x) | TyKind::RawPtr(_, x)) => t = x,
                 (Proj::Field(i), TyKind::Tuple(ts)) => t = ts[i as usize],
+                (Proj::Field(i), TyKind::Closure(c, args)) => t = self.tcx.upvar_tys(c, &args)[i as usize],
                 (Proj::Field(i), TyKind::Adt(a, args)) => t = self.tcx.field_ty(a, &args, variant.unwrap_or(0), i),
                 (Proj::Downcast(v), _) => {
                     variant = Some(v);
