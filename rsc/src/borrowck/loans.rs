@@ -335,9 +335,11 @@ impl Checker<'_, '_> {
             return;
         }
         let temp = cx.body.local(l.place.local).kind == LocalKind::Temp;
-        if self.capture.contains(i) && !temp && (self.la.scopes.to_ret.contains(i) || self.la.scopes.univ.contains(i)) {
+        if self.capture.contains(i) && !temp {
             // rustc's report_escaping_closure_capture: the closure is
-            // returned or passed where it must outlive the function.
+            // returned or passed where it must outlive the function, or
+            // still live where the borrowed local dies ("may outlive the
+            // current block": the later use rustc finds is the capture).
             let code = "E0373";
             self.rep.err_label(sp, code, msg(code), None, "may outlive borrowed value");
             return;
@@ -565,7 +567,7 @@ fn msg(code: &str) -> &'static str {
         "E0515" => "cannot return a reference to data owned by the current function",
         "E0716" => "temporary value dropped while borrowed",
         "E0713" => "borrow may still be in use when destructor runs",
-        "E0373" => "closure may outlive the current function, but it borrows a local",
+        "E0373" => "closure may outlive the borrowed value's scope, but it borrows it",
         "E0500" => "closure requires unique access but it is already borrowed",
         "E0501" => "cannot borrow because previous closure requires unique access",
         "E0524" => "two closures require unique access at the same time",
