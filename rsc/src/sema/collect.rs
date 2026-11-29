@@ -753,11 +753,12 @@ impl Sema {
         for pf in core::mem::take(&mut pend.fns).into_iter() {
             let tc = tc_decls.contains(&pf.f) || tc_impl.contains(&pf.f) || !pf.decl && self.word_attr(ast, ast[pf.it].attrs, b"track_caller");
             self.fn_header(ast, &pf, pf.il.map(|i| &impl_lts[i as usize]));
-            if self.fninfo[pf.f.0 as usize].src == FnSrc::Extern {
+            if matches!(self.fninfo[pf.f.0 as usize].src, FnSrc::Extern) {
                 // 3.8: scalars and raw pointers only
                 let fd = self.tcx.func(pf.f);
-                let scalar = |t: &TyKind| matches!(t, TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::RawPtr(..) | TyKind::Never) || *t == TyKind::Tuple(Vec::new());
-                if fd.generics > 0 || !fd.params.iter().chain([&fd.ret]).all(|&t| scalar(self.tcx.kind(t))) {
+                let unit = self.p.unit;
+                let scalar = |t: TyId| t == unit || matches!(self.tcx.kind(t), TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::RawPtr(..) | TyKind::Never);
+                if fd.generics > 0 || !fd.params.iter().chain([&fd.ret]).all(|&t| scalar(t)) {
                     let f = self.fninfo[pf.f.0 as usize].file;
                     self.unsupported(f, ast[pf.it].sp, "an `extern` fn whose parameters or result aren't scalars or raw pointers");
                 }

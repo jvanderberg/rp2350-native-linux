@@ -2068,7 +2068,7 @@ impl<'a> Ck<'a> {
         let res = if matches!(self.ast[p].kind, ExprKind::Call(..)) { Res::None } else { self.t.res[p.index()] };
         // an `extern "C"` fn (3.8; rustc's E0133 for any unsafe fn)
         if let Res::Fn(fid) = res {
-            if self.s.fninfo[fid.0 as usize].src == FnSrc::Extern && self.unsafe_depth == 0 {
+            if matches!(self.s.fninfo[fid.0 as usize].src, FnSrc::Extern) && self.unsafe_depth == 0 {
                 let m = cat(&["call to unsafe function `", self.s.name(self.s.tcx.func(fid).name), "` is unsafe and requires unsafe block"]);
                 self.err(self.ast[e].sp, "E0133", m);
             }
