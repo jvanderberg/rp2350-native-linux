@@ -1,0 +1,9 @@
+class: wrong-output
+signature: main it None / main fx N (and the other sigs.txt lines)
+seed: 7500397 --size 1.0 --drop 1 --clone --eq --ord --heap --conv --m7 (gen.py of 05985f1)
+detail: line 4: want 'main it None', got 'main fx 4'
+Reduced (min.rs, from seed 7500397) and hand-reduced (repro.rs). std-lite's Zip calls
+the first iterator's next() once more after the second ends; rustc's TrustedRandomAccess
+Zip doesn't (rustc's general path, with a filter on either side, does, and std-lite
+agrees there). std/README.md promises each closure is called on rustc's items. gen.py
+makes no zip after a printing map unless --known-triggers. Known bug zip-extra-next.

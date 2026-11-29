@@ -1,0 +1,10 @@
+class: rsc-bloat
+signature: fn rs.fN over 6x its source
+seed: 6161481 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv --m6 (gen.py of 4181d5a)
+detail: rs.f0: 20778 bytes of code, 1606 of source (12.9x); 0.0 s, largest fn rs.f0 20 KiB, 2 KiB of source
+time: read 0 ms; peak memory 0 KiB
+time: analysis 3 ms, borrowck 1 ms; peak memory 0 KiB
+time: codegen 6 ms; 40 functions (40 through the LIR), text 22990 bytes, object 30644 bytes; peak memory 0 KiB
+
+repro.rs: hand-written, the cause (a guard built per match path, each copy of its closure a
+separate closure fn). The min.rs above is the reducer's, from seed 6161481.

@@ -2,7 +2,7 @@
 """fuzz.py: the differential fuzzer (plan section 8, "Fuzzing").
 
     rsc/harness/fuzz.sh [--n N | --minutes M] [--seed S] [--batch B] [--jobs J]
-                        [--size X] [--hazard P] [--no-reduce] [--keep] [--m5] [--m6]
+                        [--size X] [--hazard P] [--no-reduce] [--keep] [--m5] [--m6] [--m7]
     rsc/harness/fuzz.sh --reduce FILE.rs      reduce one saved program again
     rsc/harness/fuzz.sh --check FILE.rs...    classify programs (no reduction)
 
@@ -516,16 +516,20 @@ def eval_str(r):
 # reported, unfixed bugs that would hide others (gen.py also stops making their
 # triggers unless --known-triggers): name -> (class, signature regex); --no-known keeps them
 KNOWN = {
-    # (M6, found/rsc-reject-closure-arg-order) an unannotated closure parameter fixed by a later
-    # argument is `_` in the body; gen.py writes the type unless --known-triggers
-    "closure-arg-order": ("rsc-reject", r"(on|of) type `_`|found for `_`|type annotations needed"),
     # (M6, found/rsc-reject-keep-call) keep(|x: T| ..)(y): only with --known-triggers
     "keep-call": ("rsc-reject", r"`U`"),
     # (M6, found/rsc-reject-bound-output) R of `F: Fn(A) -> R` with F not a closure literal;
     # gen.py binds those results to a typed local unless --known-triggers
-    # (M6, found/rsc-reject-guard-closure) a closure in a match guard that two match paths reach
-    "guard-closure": ("rsc-reject", r"lifetime may not live long enough|borrowed data escapes outside of function"),
     "bound-output": ("rsc-reject", r"trait bound `(\{closure\}|fn item \{[^}]*\}): Fn<|trait bound `_: fmt::"),
+    # (M7, found/rsc-reject-filtermap-map) a map, filter_map or flat_map after a filter_map
+    "filtermap-map": ("rsc-reject", r"trait bound `(Map|FlatMap|FilterMap)<.*FilterMap<.*: Iterator<"),
+    # (M7, found/rsc-reject-copied-adapter) an adapter, for or next() after copied()/cloned()
+    "copied-adapter": ("rsc-reject", r"no method named `\w+` found for `\w+<_>`"),
+    # (M7, found/rsc-reject-for-projection, G26) an adapter's item `_` in a for loop or it.next()
+    "for-projection": ("rsc-reject", r"`\w+<.*>` is not an iterator|type `_` cannot be dereferenced|: IntoIterator<"),
+    # (M7, found/rsc-reject-adapter-item) a closure parameter after an adapter
+    "adapter-item": ("rsc-reject", r"trait bound `\w+<.*: Iterator<|expected `_`, found a reference"
+                                   r"|no method named `\w+` found for `\w+<"),
 }
 SKIP_KNOWN = True
 # rsc's documented limits, not bugs: counted, never reported
@@ -640,6 +644,7 @@ def main(argv):
     ap.add_argument("--heap", action="store_true", help="String, Vec<T>, Box<T> as Drop types (with --drop)")
     ap.add_argument("--conv", action="store_true", help="Default, From/Into, ? through a From error conversion")
     ap.add_argument("--m6", action="store_true", help="closures: captures, Fn/FnMut/FnOnce through generics, drop order")
+    ap.add_argument("--m7", action="store_true", help="iterators, sorts, HashMap (implies --m6)")
     ap.add_argument("--node-max", type=int, default=None,
                     help="nodes in one expression (gen.py NODE_MAX, 400); 0: no bound, huge functions")
     ap.add_argument("--compile-only", action="store_true",
@@ -711,16 +716,16 @@ def fuzz(a, runner):
         b = a.batch if a.n is None else min(a.batch, a.n - done)
         seeds = list(range(seed, seed + b))
         seed += b
-        opts = "--size %s%s%s%s%s%s%s%s%s%s%s%s (gen.py of %s)" % (
+        opts = "--size %s%s%s%s%s%s%s%s%s%s%s%s%s (gen.py of %s)" % (
             a.size, "" if a.hazard is None else " --hazard %s" % a.hazard, " --m5" if a.m5 else "",
             "" if a.drop is None else " --drop %d" % a.drop, " --qpath" if a.qpath else "",
             " --clone" if a.clone else "", " --eq" if a.eq else "", " --ord" if a.ord else "", " --heap" if a.heap else "", " --conv" if a.conv else "",
-            " --m6" if a.m6 else "", " --known-triggers" if a.known_triggers else "", rev)
+            " --m6" if a.m6 else "", " --m7" if a.m7 else "", " --known-triggers" if a.known_triggers else "", rev)
         if a.node_max is not None:
             opts = opts.replace(" (gen.py", " --node-max %d (gen.py" % a.node_max)
         srcs = {s: gen.Gen(s, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
                            a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv,
-                           node_max=a.node_max, m6=a.m6).generate() for s in seeds}
+                           node_max=a.node_max, m6=a.m6, m7=a.m7).generate() for s in seeds}
         tb = time.time()
         for attempt in range(4):
             try:

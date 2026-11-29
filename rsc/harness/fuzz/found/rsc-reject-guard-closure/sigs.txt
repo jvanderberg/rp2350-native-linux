@@ -1,2 +1,0 @@
-rsc-reject|error: lifetime may not live long enough
-rsc-reject|error[EN]: borrowed data escapes outside of function
