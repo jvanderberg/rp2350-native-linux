@@ -1744,3 +1744,30 @@ fn std_lang_ids_round_trip() {
     t.set_lang_ids(ids);
     assert_eq!(t.lang_ids(), ids);
 }
+
+/// With std imported: a move out of a Box frees it through std's
+/// `box_free` (lang id `box_free`), and a derive(Clone) over std types
+/// calls std's impls as imported (Foreign, or generic to instantiate).
+#[test]
+fn std_import_box_move_and_clone() {
+    let src = "#[derive(Clone)]\nstruct P { name: String, v: Vec<i32>, b: Box<u8> }\nfn main() {\n    let p = P { name: String::from(\"a\"), v: vec![1], b: Box::new(2) };\n    let q = p.clone();\n    let b = Box::new(String::from(\"x\"));\n    let s = *b;\n    println!(\"{} {} {} {}\", q.name, q.v.len(), q.b, s);\n}\n";
+    let lib = crate::meta::StdLib::open(std_rmeta()).unwrap();
+    let (mut diags, mut sink) = (Vec::new(), Collect::default());
+    let c = analyze_with_std("t.rs", src.as_bytes().to_vec(), opts(), Some(lib), &mut diags, &mut sink).unwrap_or_else(|| panic!("{}", show(&diags)));
+    assert!(diags.is_empty(), "{}", show(&diags));
+    let main = sink.0.iter().find(|b| c.tcx.func(b.func).symbol == "rs.main").expect("main");
+    let frees: Vec<&str> = main
+        .box_frees
+        .iter()
+        .map(|(_, cl)| match cl {
+            crate::ir::Callee::Fn(f) => c.tcx.func(*f).instance_of.as_ref().map_or("", |x| c.tcx.func(x.0).symbol.as_str()),
+            _ => "",
+        })
+        .collect();
+    assert_eq!(frees, ["rs.std.boxed.box_free"], "main's box_frees");
+    for s in ["rs.std.string.String.Clone.clone", "rs.std.boxed.Box.Clone.clone"] {
+        let fs: Vec<&crate::ty::FnDef> = c.tcx.fns.iter().filter(|g| g.symbol == s || g.instance_of.as_ref().is_some_and(|x| c.tcx.func(x.0).symbol == s)).collect();
+        assert!(!fs.is_empty(), "no {s}");
+        assert!(fs.iter().all(|g| g.kind == crate::ty::FnKind::Foreign || g.generics > 0 || g.instance_of.is_some()), "{s}: built again");
+    }
+}
