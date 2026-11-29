@@ -1,5 +1,9 @@
 //! Dense bitsets and bit matrices over `u32` words (the board's native
 //! width). Sizes are fixed at creation; nothing here grows.
+//!
+//! A bit out of range is a borrowck bug: debug builds assert, release
+//! builds ignore it (reads give false). No panic path in each inlined
+//! bit operation: smaller and faster on the board.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -23,15 +27,22 @@ impl BitSet {
     }
     #[inline(always)]
     pub fn contains(&self, i: usize) -> bool {
-        self.w[i / 32] & (1 << (i % 32)) != 0
+        debug_assert!(i / 32 < self.w.len());
+        self.w.get(i / 32).is_some_and(|w| w & (1 << (i % 32)) != 0)
     }
     #[inline(always)]
     pub fn insert(&mut self, i: usize) {
-        self.w[i / 32] |= 1 << (i % 32);
+        debug_assert!(i / 32 < self.w.len());
+        if let Some(w) = self.w.get_mut(i / 32) {
+            *w |= 1 << (i % 32);
+        }
     }
     #[inline(always)]
     pub fn remove(&mut self, i: usize) {
-        self.w[i / 32] &= !(1 << (i % 32));
+        debug_assert!(i / 32 < self.w.len());
+        if let Some(w) = self.w.get_mut(i / 32) {
+            *w &= !(1 << (i % 32));
+        }
     }
     pub fn clear(&mut self) {
         self.w.iter_mut().for_each(|x| *x = 0);
@@ -137,11 +148,15 @@ impl BitMatrix {
     }
     #[inline(always)]
     pub fn contains(&self, r: usize, c: usize) -> bool {
-        self.w[r * self.stride + c / 32] & (1 << (c % 32)) != 0
+        debug_assert!(r * self.stride + c / 32 < self.w.len());
+        self.w.get(r * self.stride + c / 32).is_some_and(|w| w & (1 << (c % 32)) != 0)
     }
     #[inline(always)]
     pub fn insert(&mut self, r: usize, c: usize) {
-        self.w[r * self.stride + c / 32] |= 1 << (c % 32);
+        debug_assert!(r * self.stride + c / 32 < self.w.len());
+        if let Some(w) = self.w.get_mut(r * self.stride + c / 32) {
+            *w |= 1 << (c % 32);
+        }
     }
     /// Set columns [lo, hi) of row `r`, a word at a time.
     pub fn insert_range(&mut self, r: usize, lo: usize, hi: usize) {
