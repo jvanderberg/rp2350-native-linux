@@ -709,6 +709,50 @@ impl<'a> B<'a> {
     // ------------------------------------------------------------ operands and places
 
     /// The value of `e`, adjustments applied.
+    /// The operands of `es`, evaluated in order. As rustc's as_operand,
+    /// an operand that reads a place is copied (or moved) to a temporary
+    /// when it is reached, so a later operand that writes, moves or
+    /// mutably borrows that place can't change what is passed; skipped
+    /// when every later operand is `inert` (the common case).
+    pub fn operands_in_order(&mut self, es: &[ExprId]) -> Vec<Operand> {
+        let last = es.iter().rposition(|&x| !self.inert(x)).unwrap_or(0);
+        let mut ops = Vec::with_capacity(es.len());
+        for (i, &x) in es.iter().enumerate() {
+            let o = self.operand(x);
+            ops.push(if i < last { self.pin_operand(o, x) } else { o });
+        }
+        ops
+    }
+
+    /// `o` (operand `e`'s), in a temporary of its own if it reads a place
+    /// someone else could write.
+    fn pin_operand(&mut self, o: Operand, e: ExprId) -> Operand {
+        match &o {
+            Operand::Copy(pl) | Operand::Move(pl) if !(pl.proj.is_empty() && self.body.locals[pl.local.0 as usize].kind == LocalKind::Temp) => {
+                let ty = self.adjusted_ty(e, self.ety(e));
+                let span = self.sp(e);
+                Operand::Move(Place::local(self.to_temp(o, ty, span)))
+            }
+            _ => o,
+        }
+    }
+
+    /// Whether evaluating `e` can't write, move or mutably borrow any
+    /// place (so an earlier operand can be read at the use).
+    fn inert(&self, e: ExprId) -> bool {
+        let adj = self.t.adj(e);
+        if adj.autoref >= 2 {
+            return false;
+        }
+        match self.ast[e].kind {
+            ExprKind::Lit(_) | ExprKind::Path(_) => true,
+            ExprKind::Paren(x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) | ExprKind::Ref(crate::syntax::ast::Mutability::Not, x) => self.inert(x),
+            ExprKind::Unary(_, x) => self.inert(x) && !matches!(self.t.res(e), Res::Method(_)),
+            ExprKind::Index(a, i) => self.inert(a) && self.inert(i),
+            _ => false,
+        }
+    }
+
     pub fn operand(&mut self, e: ExprId) -> Operand {
         let adj = self.t.adj(e);
         if adj == Adjust::default() {
@@ -1355,8 +1399,8 @@ impl<'a> B<'a> {
             }
             ExprKind::Binary(op, a, b) => {
                 let at = self.adjusted_ty(a, self.ety(a));
-                let oa = self.operand(a);
-                let ob = self.operand(b);
+                let mut ops = self.operands_in_order(&[a, b]).into_iter();
+                let (oa, ob) = (ops.next().unwrap(), ops.next().unwrap());
                 let rv = self.binop(op, oa, ob, at, span);
                 self.assign(dest, rv, span);
             }
@@ -1522,7 +1566,7 @@ impl<'a> B<'a> {
                     self.assign(dest, Rvalue::Use(self.c_unit()), span);
                     return;
                 }
-                let ops = xs.iter().map(|&x| self.operand(x)).collect();
+                let ops = self.operands_in_order(xs);
                 self.assign(dest, Rvalue::Aggregate(AggKind::Tuple, ops), span);
             }
             ExprKind::Array(l) => {
@@ -1531,7 +1575,7 @@ impl<'a> B<'a> {
                     TyKind::Array(el, _) => el,
                     _ => p.unit,
                 };
-                let ops = xs.iter().map(|&x| self.operand(x)).collect();
+                let ops = self.operands_in_order(xs);
                 self.assign(dest, Rvalue::Aggregate(AggKind::Array(el), ops), span);
             }
             ExprKind::Repeat(x, _) => {
@@ -1758,7 +1802,7 @@ impl<'a> B<'a> {
                 self.assign(dest, Rvalue::Use(self.c_unit()), span);
             }
             Res::Fn(fid) => {
-                let ops = args.iter().map(|&a| self.operand(a)).collect();
+                let ops = self.operands_in_order(args);
                 let div = self.s.tcx.func(fid).diverges;
                 let targs = match self.s.tcx.kind(self.ety(f)) {
                     TyKind::FnDef(_, a) => a.clone(),
@@ -1768,7 +1812,7 @@ impl<'a> B<'a> {
                 self.call_into(c, ops, dest, div, span);
             }
             Res::Ctor(a, v) => {
-                let ops = args.iter().map(|&a| self.operand(a)).collect();
+                let ops = self.operands_in_order(args);
                 let targs = match self.s.tcx.kind(self.ety(e)) {
                     TyKind::Adt(_, x) => x.clone(),
                     _ => Vec::new(),
@@ -1776,13 +1820,13 @@ impl<'a> B<'a> {
                 self.assign(dest, Rvalue::Aggregate(AggKind::Adt(a, v, targs), ops), span);
             }
             Res::Exit => {
-                let ops = args.iter().map(|&a| self.operand(a)).collect();
+                let ops = self.operands_in_order(args);
                 let fid = self.s.rt_fn(crate::sema::rt::RtFn::Exit);
                 self.call_into(Callee::Fn(fid), ops, dest, true, span);
             }
             _ => {
                 let fo = self.operand(f);
-                let ops = args.iter().map(|&a| self.operand(a)).collect();
+                let ops = self.operands_in_order(args);
                 let div = self.ety(e) == self.s.p.never;
                 self.call_into(Callee::Ptr(fo), ops, dest, div, span);
             }
@@ -1796,10 +1840,9 @@ impl<'a> B<'a> {
         let p = self.s.p;
         match self.t.res(e) {
             Res::Method(f) => {
-                let mut ops = alloc::vec![self.operand(mc.recv)];
-                for &a in args.iter() {
-                    ops.push(self.operand(a));
-                }
+                let mut es = alloc::vec![mc.recv];
+                es.extend_from_slice(args);
+                let ops = self.operands_in_order(&es);
                 let div = self.s.tcx.func(f).diverges;
                 let c = self.s.callee(f, self.t.margs(e).to_vec());
                 // rustc's caller location of a method call is its name
@@ -1850,14 +1893,25 @@ impl<'a> B<'a> {
         };
         let nf = self.s.tcx.adt(a).variants[v as usize].fields.len();
         let mut ops: Vec<Option<Operand>> = alloc::vec![None; nf];
-        for &f in { let a: &'a Ast = self.ast; a.list(fields) }.iter() {
+        // the field initializers in source order, then placed
+        let fis: &'a [ast::FieldInit] = { let a: &'a Ast = self.ast; a.list(fields) };
+        let mut es: Vec<ExprId> = fis.iter().map(|f| f.expr).collect();
+        es.extend(base);
+        let mut vals = self.operands_in_order(&es[..fis.len()].to_vec()).into_iter();
+        if base.is_some() && !self.inert(base.unwrap()) {
+            // (the base is read after the fields; pin any it could change)
+            let pinned: Vec<Operand> = vals.collect::<Vec<_>>().into_iter().zip(es.iter()).map(|(o, &x)| self.pin_operand(o, x)).collect();
+            vals = pinned.into_iter();
+        }
+        for f in fis.iter() {
             let fdefs = &self.s.tcx.adt(a).variants[v as usize].fields;
             let idx = match f.name {
                 ast::Member::Named(n) => fdefs.iter().position(|x| x.name == Some(n)),
                 ast::Member::Index(n) => Some(n as usize),
             };
-            if let Some(i) = idx {
-                ops[i] = Some(self.operand(f.expr));
+            let o = vals.next();
+            if let (Some(i), Some(o)) = (idx, o) {
+                ops[i] = Some(o);
             }
         }
         if let Some(b) = base {
