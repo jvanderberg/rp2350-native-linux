@@ -903,7 +903,8 @@ impl Sema {
                             n += 1;
                             b.args[k] = p;
                             let name = self.traits[b.tr as usize].assoc[(h - HOLE) as usize];
-                            self.assoc_env.push((sc, b.ty, name, p));
+                            let owner = self.assoc_owner(b, k);
+                            self.assoc_env.push((sc, owner, name, p));
                         }
                     }
                 }
@@ -964,6 +965,25 @@ impl Sema {
         let m = cat(&["associated type `", self.sy.str(name), "` not found for `", &self.ty_str(owner), "`"]);
         self.error(file, psp, Some("E0220"), m);
         Some(None)
+    }
+
+    /// The type whose associated type argument `k` of bound `b` is: b.ty,
+    /// or for one inherited from an associated type's own bound
+    /// (`type I: It;`'s Item), that associated type (its argument).
+    fn assoc_owner(&self, b: &Bound, k: usize) -> TyId {
+        let ti = &self.traits[b.tr as usize];
+        if k >= (ti.declared + ti.own_assoc) as usize {
+            let want = TyKind::Param(1 + k as u32);
+            for s in ti.supers.iter() {
+                if s.args.iter().any(|&a| *self.kind(a) == want) {
+                    if let TyKind::Param(i @ 1..) = *self.kind(s.ty) {
+                        return b.args[i as usize - 1];
+                    }
+                    break;
+                }
+            }
+        }
+        b.ty
     }
 
     /// `ty`'s associated type `name` as scope `sc` (or a parent) names it.
@@ -1449,13 +1469,15 @@ impl Sema {
         self.traits[t as usize].generics = n;
         // its associated types: `Param(1 + n + k)`, `Self::Name` here
         let mut assoc: Vec<Sym> = Vec::new();
+        let mut abounds = Vec::new();
         for &sub in ast.list(td.items) {
             let si = ast[sub];
             if let ItemKind::TypeAlias(ta) = si.kind {
                 let ta = ast[ta];
-                if ta.ty.is_some() || ta.generics.is_some() || ast.list(ta.bounds).iter().any(|b| !matches!(b, ast::Bound::Trait(_, true, _))) {
-                    self.unsupported(file, si.sp, "an associated type with a default, generics or bounds");
+                if ta.ty.is_some() || ta.generics.is_some() {
+                    self.unsupported(file, si.sp, "an associated type with a default or generics");
                 }
+                abounds.push((assoc.len() as u32, ta.bounds, si.sp));
                 assoc.push(si.name.unwrap_or(sym::UNDERSCORE));
             }
         }
@@ -1463,6 +1485,10 @@ impl Sema {
         if tsc == sc && own > 0 {
             let m = self.module_of(sc);
             tsc = self.new_scope(Some(sc), m);
+        }
+        for (k, &a) in assoc.iter().enumerate() {
+            let p = self.ty(TyKind::Param(1 + n + k as u32));
+            self.assoc_env.push((tsc, self_t, a, p));
         }
         let mut i = 0u32;
         for gp in ast.list(ast.generics(td.generics).params) {
@@ -1478,8 +1504,15 @@ impl Sema {
             i += 1;
         }
         let mut supers = Vec::new();
-        let scopy = self.param_bounds(ast, td.supertraits, self_t, tsc, Some(self_t), true, file, item.sp, &mut supers);
-        // the supertraits' associated types: parameters too (inherited)
+        let mut scopy = self.param_bounds(ast, td.supertraits, self_t, tsc, Some(self_t), true, file, item.sp, &mut supers);
+        // the associated types' own bounds (`type I: It<Item = Self::Item>`):
+        // supertrait bounds of `Self::I`, implied where `Self: Tr` is
+        for (k, bs, sp) in abounds {
+            let at = self.ty(TyKind::Param(1 + n + k));
+            scopy |= self.param_bounds(ast, bs, at, tsc, Some(self_t), true, file, sp, &mut supers);
+        }
+        // the bounds' unnamed associated types: parameters too (inherited),
+        // named under their bound's type (`Self::Target`, `Self::I::Item`)
         for b in supers.iter_mut() {
             for k in 0..b.args.len() {
                 if let TyKind::Param(h) = *self.kind(b.args[k]) {
@@ -1488,15 +1521,14 @@ impl Sema {
                             let m = self.module_of(sc);
                             tsc = self.new_scope(Some(sc), m);
                         }
-                        b.args[k] = self.ty(TyKind::Param(1 + n + assoc.len() as u32));
-                        assoc.push(self.traits[b.tr as usize].assoc[(h - HOLE) as usize]);
+                        let p = self.ty(TyKind::Param(1 + n + assoc.len() as u32));
+                        b.args[k] = p;
+                        let a = self.traits[b.tr as usize].assoc[(h - HOLE) as usize];
+                        assoc.push(a);
+                        self.assoc_env.push((tsc, b.ty, a, p));
                     }
                 }
             }
-        }
-        for (k, &a) in assoc.iter().enumerate() {
-            let p = self.ty(TyKind::Param(1 + n + k as u32));
-            self.assoc_env.push((tsc, self_t, a, p));
         }
         let n = n + assoc.len() as u32;
         let ti = &mut self.traits[t as usize];
@@ -1747,7 +1779,7 @@ impl Sema {
                     let v = self.project(bt, b.tr, &pre, j, &env).unwrap_or(self.p.unit);
                     self.impls[i].trait_args[p as usize - 1] = v;
                     let name = self.traits[b.tr as usize].assoc[j - sd];
-                    self.assoc_env.push((isc, st, name, v));
+                    self.assoc_env.push((isc, bt, name, v));
                 }
             }
         }
@@ -1877,7 +1909,8 @@ impl Sema {
                         n += 1;
                         b.args[k] = p;
                         let name = self.traits[b.tr as usize].assoc[(h - HOLE) as usize];
-                        self.assoc_env.push((fsc, b.ty, name, p));
+                        let owner = self.assoc_owner(b, k);
+                        self.assoc_env.push((fsc, owner, name, p));
                     }
                 }
             }

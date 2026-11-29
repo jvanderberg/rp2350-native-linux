@@ -2082,3 +2082,16 @@ fn closure_errors() {
     let (_, d) = run("fn g() -> impl Copy { 1 }\nfn main() { g(); }");
     assert!(show(&d).contains("`impl Trait` outside a parameter"), "{}", show(&d));
 }
+
+/// An associated type's own bounds (G1): implied where the trait's bound
+/// is, and checked at an impl.
+#[test]
+fn assoc_type_bounds() {
+    let tr = "trait It { type Item; fn next(&mut self) -> Option<Self::Item>; }\ntrait IntoIt { type Item; type IntoIter: It<Item = Self::Item>; fn into_it(self) -> Self::IntoIter; }\nstruct C;\nimpl It for C { type Item = u8; fn next(&mut self) -> Option<u8> { None } }\n";
+    let ok = alloc::format!("{tr}fn f<T: IntoIt>(t: T) -> Option<T::Item> {{ t.into_it().next() }}\nfn main() {{}}");
+    assert!(codes(&ok).is_empty(), "{:?}", codes(&ok));
+    let bad = alloc::format!("{tr}struct S;\nimpl IntoIt for S {{ type Item = u32; type IntoIter = C; fn into_it(self) -> C {{ C }} }}\nfn main() {{}}");
+    assert_eq!(codes(&bad), ["E0277"]);
+    let plain = "trait It { type Item; fn next(&mut self) -> Option<Self::Item>; }\ntrait Src { type I: It; fn src(&self) -> Self::I; }\nfn n<S: Src>(s: &S) -> bool { s.src().next().is_some() }\nfn main() {}";
+    assert!(codes(plain).is_empty(), "{:?}", codes(plain));
+}
