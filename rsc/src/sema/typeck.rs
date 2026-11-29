@@ -3620,8 +3620,11 @@ impl<'a> Ck<'a> {
                     out.push((b.tr, i as u32, Some(b.args.clone())));
                 }
             }
-            // none: a blanket impl's, below (`impl<I: It> IntoIt for I`)
-            if !out.is_empty() {
+            // none: a blanket impl's, below (`impl<I: It> IntoIt for I`);
+            // not for a trait's own Self, which is ?Sized where such an
+            // impl's T is Sized (rsc doesn't track sizedness: rustc's
+            // issue-93078 autorefs to `&mut Self` instead)
+            if !out.is_empty() || self.own_trait.is_some() && Some(st) == self.self_ty {
                 return out;
             }
         }
