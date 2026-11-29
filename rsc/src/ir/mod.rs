@@ -389,6 +389,8 @@ pub struct Body {
     /// error (borrowck rejects), never a double drop. Mono clears it in an
     /// instance: instances aren't elaborated (the generic body was, and its
     /// box_free calls are ordinary calls mono substitutes).
+    /// Cleared in instances; only generic and concrete bodies before
+    /// elaboration carry it.
     pub box_frees: Vec<(TyId, Callee)>,
 }
 

@@ -1108,6 +1108,26 @@ fn ufcs_trait_args_inferred() {
     assert_eq!(codes("fn main() { let _ = <u8 as PartialEq>::nope(&1, &2); }"), ["E0576"]);
 }
 
+/// A field of a UFCS Deref/Index call's result (H's report): its base is
+/// `&?Target` until the pending projection is selected, as a method
+/// receiver's is.
+#[test]
+fn ufcs_projection_field() {
+    let ok = "use std::ops::{Deref, Index};
+#[derive(Clone)]
+struct P { x: i32, y: i32 }
+struct W<T> { i: T }
+impl<T> Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.i } }
+struct Row { ps: Vec<P> }
+impl Index<usize> for Row { type Output = P; fn index(&self, k: usize) -> &P { &self.ps[k] } }
+fn main() {
+    let w = W { i: P { x: 1, y: 2 } };
+    let r = Row { ps: Vec::new() };
+    let _ = (Deref::deref(&w).x, <W<P> as Deref>::deref(&w).y, Index::index(&r, 1).x, Index::index(&r, 0).clone().y);
+}";
+    assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
+}
+
 #[test]
 fn box_moves_unsupported() {
     // moving out of `*b` (rustc's built-in Box allows it) is step 5b; not
@@ -1354,6 +1374,54 @@ fn main() { let p: P = Default::default(); let _: (u8, E) = f(); let _ = (p.x, p
     ];
     for (src, want) in cases {
         assert_eq!(codes(&cat(&[src, "\nfn main() {}"])), want, "{src}");
+    }
+}
+
+/// From/Into at a partly known source (fuzzer bug 14): the one impl whose
+/// header unifies is selected (not the reflexive `impl<T> From<T> for T`,
+/// whose T can't be both), through the blanket Into's `U: From<T>`, before
+/// the literal defaults (`Some(3)` is `Option<u8>`).
+#[test]
+fn from_into_partly_known() {
+    let t = ir("struct S(Option<u8>);
+impl From<Option<u8>> for S { fn from(o: Option<u8>) -> S { S(o) } }
+struct R(Result<f64, &'static str>);
+impl From<Result<f64, &'static str>> for R { fn from(r: Result<f64, &'static str>) -> R { R(r) } }
+fn main() {
+    let a: S = None.into();
+    let b: R = Ok(1.5).into();
+    let c = S::from(None);
+    let d: S = Some(3).into();
+    let e: S = From::from(None);
+    let _ = (a.0, b.0, c.0, d.0, e.0);
+}");
+    assert!(t.contains("const 3_u8") && !t.contains("3_i32"), "{t}");
+    // still an error when no impl's source unifies
+    assert_eq!(codes("struct S(Option<u8>);
+impl From<Option<u8>> for S { fn from(o: Option<u8>) -> S { S(o) } }
+fn main() { let d: S = Some(\"x\").into(); let _ = d.0; }"), ["E0277"]);
+}
+
+/// Free and block-local consts are evaluated used or not, as rustc does
+/// (statics already were); an associated const waits for a use, and so
+/// does a form rsc can't evaluate (but in a static at the crate root).
+#[test]
+fn unused_consts_evaluated() {
+    let cases: [(&str, &[&str]); 10] = [
+        ("const C: i32 = \"no\";\nfn main() {}", &["E0308"]),
+        ("const C: i32 = 1 / 0;\nfn main() {}", &["E0080"]),
+        ("fn main() { const D: i32 = 1 / 0; }", &["E0080"]),
+        ("fn main() { if true { const D: u8 = 1 % 0; } }", &["E0080"]),
+        ("const C: i32 = 1;\nconst D: i32 = C + 1;\nfn main() {}", &[]),
+        ("struct S;\nimpl S { const K: u8 = 1; }\nfn main() {}", &[]),
+        // a form rsc can't evaluate is reported on a use only
+        ("const C: i32 = { let y = 1; y };\nfn main() {}", &[]),
+        ("fn main() { static A: &char = &'A'; }", &[]),
+        ("static A: &char = &'A';\nfn main() {}", &["-"]),
+        ("const N: usize = { let y = 1; y };\nfn main() { let _ = [0u8; N]; }", &["-"]),
+    ];
+    for (src, want) in cases {
+        assert_eq!(codes(src), want, "{src}");
     }
 }
 

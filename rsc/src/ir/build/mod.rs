@@ -1536,7 +1536,9 @@ impl<'a> B<'a> {
             }
             ExprKind::Binary(AB::And, a, b) | ExprKind::Binary(AB::Or, a, b) => {
                 let is_and = matches!(ex.kind, ExprKind::Binary(AB::And, ..));
-                let ca = self.operand(a);
+                // both operands are terminating scopes (rustc): `a`'s
+                // temporaries are dropped before `b` runs
+                let ca = self.terminating_bool(a, span);
                 let rhs = self.new_block();
                 let short = self.new_block();
                 let join = self.new_block();
@@ -2500,6 +2502,26 @@ impl<'a> B<'a> {
 
     /// An `if`/`while` condition: falls through when true, jumps to
     /// `else_bb` when false. `let` bindings stay in the current scope.
+    /// Bool `c` in a terminating scope (a condition, a lazy boolean's
+    /// operand): its temporaries that need a drop are dropped at its end
+    /// (the others just stay in the scope).
+    fn terminating_bool(&mut self, c: ExprId, span: Sp) -> Operand {
+        self.push_scope();
+        let start = *self.scope_marks.last().unwrap_or(&0) as usize;
+        let o = self.operand(c);
+        let drops = self.scope_locals[start..].iter().any(|&l| self.s.tcx.needs_drop(self.body.locals[l.0 as usize].ty) != Some(false));
+        if drops {
+            let b = self.s.p.bool_;
+            let l = self.new_local(b, LocalKind::Temp, true, None, span);
+            self.assign(Place::local(l), Rvalue::Use(o), span);
+            self.pop_scope(span);
+            Operand::Move(Place::local(l))
+        } else {
+            self.scope_marks.pop();
+            o
+        }
+    }
+
     pub fn cond(&mut self, c: ExprId, else_bb: Bb) {
         let span = self.sp(c);
         match self.ast[c].kind {
@@ -2521,22 +2543,7 @@ impl<'a> B<'a> {
             }
             ExprKind::Paren(x) if self.has_let(x) => self.cond(x, else_bb),
             _ => {
-                // a condition's temporaries that need a drop are dropped
-                // before the branch (the others just stay in the scope)
-                self.push_scope();
-                let start = *self.scope_marks.last().unwrap_or(&0) as usize;
-                let o = self.operand(c);
-                let drops = self.scope_locals[start..].iter().any(|&l| self.s.tcx.needs_drop(self.body.locals[l.0 as usize].ty) != Some(false));
-                let o = if drops {
-                    let b = self.s.p.bool_;
-                    let l = self.new_local(b, LocalKind::Temp, true, None, span);
-                    self.assign(Place::local(l), Rvalue::Use(o), span);
-                    self.pop_scope(span);
-                    Operand::Move(Place::local(l))
-                } else {
-                    self.scope_marks.pop();
-                    o
-                };
+                let o = self.terminating_bool(c, span);
                 let then = self.new_block();
                 self.term(TermKind::SwitchInt { discr: o, targets: alloc::vec![(0, else_bb)], otherwise: then }, span);
                 self.cur = then;

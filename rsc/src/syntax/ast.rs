@@ -301,6 +301,7 @@ pub struct MethodCall {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FieldInit {
+    pub attrs: List<Attr>,
     pub name: Member,
     pub expr: ExprId,
     /// `S { x }` (the expr is the path `x`)
@@ -860,6 +861,9 @@ pub struct Ast {
     pub attrs: Vec<Attr>,
     pub fmt_args: Vec<FmtArg>,
     pub tokens: Vec<Token>,
+    /// Outer attributes on an expression (`#[a] e`, a block's tail
+    /// `#[cfg(x)] g()`): rare, so kept beside the expression, not in it.
+    pub expr_attrs: Vec<(ExprId, List<Attr>)>,
 }
 
 /// The vector of an [`Ast`] that holds values of type `T`, so that
@@ -978,7 +982,8 @@ impl Ast {
             + self.variants.len() * size_of::<Variant>()
             + self.attrs.len() * size_of::<Attr>()
             + self.fmt_args.len() * size_of::<FmtArg>()
-            + self.tokens.len() * size_of::<Token>();
+            + self.tokens.len() * size_of::<Token>()
+            + self.expr_attrs.len() * size_of::<(ExprId, List<Attr>)>();
         (nodes, bytes)
     }
 
@@ -1027,6 +1032,7 @@ impl Ast {
         out.push(self.attrs.len() as u32);
         out.push(self.fmt_args.len() as u32);
         out.push(self.tokens.len() as u32);
+        out.push(self.expr_attrs.len() as u32);
     }
 
     /// Truncates every vector to the lengths [`Ast::lens`] recorded.
@@ -1073,9 +1079,10 @@ impl Ast {
         self.attrs.truncate(l[39] as usize);
         self.fmt_args.truncate(l[40] as usize);
         self.tokens.truncate(l[41] as usize);
+        self.expr_attrs.truncate(l[42] as usize);
     }
 
-    pub const VECS: usize = 42;
+    pub const VECS: usize = 43;
 
     /// Empties every vector, keeping the allocations (the per-body arena is
     /// reset between bodies, plan 4.1).
@@ -1122,6 +1129,7 @@ impl Ast {
         self.attrs.clear();
         self.fmt_args.clear();
         self.tokens.clear();
+        self.expr_attrs.clear();
     }
 }
 

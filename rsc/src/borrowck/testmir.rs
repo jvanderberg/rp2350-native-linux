@@ -11,6 +11,8 @@
 //! fn take(Inner) -> i32;               // a signature only
 //! fn first<'a>(&'a Buf) -> &'a u8;     // elided refs in params are fresh lifetimes
 //! fn f(mut i32) -> () { .. }           // `mut`: a mutable argument
+//! drop struct Box { *mut T }           // std's Box (Lang::boxed): `(*_1)` its contents
+//! fn g() -> () { temp _1: Box<S>; box_free S = free; bb0: .. }  // Body::box_frees
 //! fn main() -> () {                    // _0 and the arguments come from the header
 //!     user mut _1: i32;                // user [mut] | temp
 //!     temp _2: &mut i32;
@@ -350,6 +352,10 @@ impl Parser {
     fn adt(&mut self, kind: AdtKind, copy: bool, drop: bool) {
         let name = self.ident();
         let id = self.adt_names.len();
+        if name == "Box" {
+            // `drop struct Box { *mut T }`: std's Box (Lang::boxed).
+            self.tcx.lang.boxed = Some(AdtId(id as u32));
+        }
         self.adt_names.push(name);
         self.tcx.adts.push(AdtDef {
             name: SYM,
@@ -737,6 +743,15 @@ impl Parser {
             self.expect(";");
             locals.push(LocalDecl { ty, kind, mutable, name: Some(SYM), span: sp(l) });
         }
+        let mut box_frees = Vec::new();
+        while self.eat("box_free") {
+            let t = self.ty();
+            self.expect("=");
+            let f = self.ident();
+            let f = self.fn_names.iter().position(|x| *x == f).unwrap_or_else(|| panic!("testmir: unknown fn {}", f));
+            self.expect(";");
+            box_frees.push((t, Callee::Fn(FnId(f as u32))));
+        }
         let mut blocks = Vec::new();
         while !self.eat("}") {
             let b = self.bb();
@@ -756,7 +771,7 @@ impl Parser {
             self.expect("}");
             blocks.push(Block { stmts, term });
         }
-        self.bodies.push(Body { func: id, file: FileId(0), span: sp(line), arg_count: params.len() as u32, locals, blocks, box_frees: Vec::new() });
+        self.bodies.push(Body { func: id, file: FileId(0), span: sp(line), arg_count: params.len() as u32, locals, blocks, box_frees });
     }
 
     fn statement(&mut self, locals: &[LocalDecl]) -> StmtKind {
