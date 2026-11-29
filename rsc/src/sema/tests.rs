@@ -1404,10 +1404,10 @@ fn main() { let d: S = Some(\"x\").into(); let _ = d.0; }"), ["E0277"]);
 
 /// Free and block-local consts are evaluated used or not, as rustc does
 /// (statics already were); an associated const waits for a use, and so
-/// does a form rsc can't evaluate.
+/// does a form rsc can't evaluate (but in a static at the crate root).
 #[test]
 fn unused_consts_evaluated() {
-    let cases: [(&str, &[&str]); 9] = [
+    let cases: [(&str, &[&str]); 10] = [
         ("const C: i32 = \"no\";\nfn main() {}", &["E0308"]),
         ("const C: i32 = 1 / 0;\nfn main() {}", &["E0080"]),
         ("fn main() { const D: i32 = 1 / 0; }", &["E0080"]),
@@ -1417,6 +1417,7 @@ fn unused_consts_evaluated() {
         // a form rsc can't evaluate is reported on a use only
         ("const C: i32 = { let y = 1; y };\nfn main() {}", &[]),
         ("fn main() { static A: &char = &'A'; }", &[]),
+        ("static A: &char = &'A';\nfn main() {}", &["-"]),
         ("const N: usize = { let y = 1; y };\nfn main() { let _ = [0u8; N]; }", &["-"]),
     ];
     for (src, want) in cases {
