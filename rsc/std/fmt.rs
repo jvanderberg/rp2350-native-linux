@@ -5,7 +5,8 @@
 //! No `write_fmt`: rsc has no `fmt::Arguments` to give it a signature;
 //! `write!` / `writeln!` are compiler-known and never call it.
 
-use super::intrinsics::str_from_utf8_unchecked;
+use super::default::Default;
+use super::intrinsics::{align_of, rs_alloc, slice_from_raw_parts, slice_from_raw_parts_mut, str_from_utf8_unchecked};
 use super::result::Result::Ok;
 use super::string::{encode_utf8, String};
 
@@ -29,5 +30,27 @@ impl Write for String {
     fn write_char(&mut self, c: char) -> Result {
         self.push(c);
         Ok(())
+    }
+}
+
+// ---- rsc-only impls of core traits ----
+//
+// core's own impls that rsc's compiler-built trait modules don't have.
+// They are here because fmt.rs is the one std file the host build doesn't
+// compile (there, core has them; host/impls.rs is the reverse).
+
+/// `&[]` and `&mut []`, as core's.
+impl<'a, T> Default for &'a [T] {
+    // rsc gaps: `-> Self` here is E0106 (Self's lifetime read as
+    // elided), and `&[]` isn't promoted to 'static (E0515); so the empty
+    // slice is made from Vec::new's dangling pointer.
+    fn default() -> &'a [T] {
+        unsafe { slice_from_raw_parts(rs_alloc(0, align_of::<T>()) as *const T, 0) }
+    }
+}
+
+impl<'a, T> Default for &'a mut [T] {
+    fn default() -> &'a mut [T] {
+        unsafe { slice_from_raw_parts_mut(rs_alloc(0, align_of::<T>()) as *mut T, 0) }
     }
 }
