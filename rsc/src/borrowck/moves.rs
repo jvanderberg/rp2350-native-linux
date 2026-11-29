@@ -494,6 +494,9 @@ struct Checker<'a, 'c> {
     n: usize,
     /// The point being checked.
     at: (usize, usize),
+    /// Locals an E0381 was reported for: once each, as rustc's
+    /// `uninitialized_error_reported`.
+    uninit_reported: BitSet,
 }
 
 impl Checker<'_, '_> {
@@ -505,7 +508,11 @@ impl Checker<'_, '_> {
             self.rep.err_label(sp, "E0382", "use of moved value", at, moved_label(at, sp));
             true
         } else if s.contains(2 * self.n + m) {
-            self.rep.err(sp, "E0381", "used binding isn't initialized");
+            let l = self.mp.paths[m].local.0 as usize;
+            if !self.uninit_reported.contains(l) {
+                self.uninit_reported.insert(l);
+                self.rep.err(sp, "E0381", "used binding isn't initialized");
+            }
             true
         } else {
             false
@@ -724,7 +731,9 @@ impl Checker<'_, '_> {
                 _ => {
                     if let Some(mp) = self.mp.exact(&base) {
                         if self.path_uninit(s, mp, sp) {
-                            break;
+                            // (initializing part of an uninitialized
+                            // value: that error, not E0594 too)
+                            return;
                         }
                     }
                 }
@@ -778,7 +787,11 @@ impl Checker<'_, '_> {
                     }
                     self.assign(s, p, sp);
                 }
-                StmtKind::FakeRead(p) => self.check_use(s, p, Use::Deep, sp),
+                // rustc doesn't check a FakeRead (of a match scrutinee) for
+                // initialization: `drop(m); match m { _ => {} }` and a
+                // partly moved `(_, _)` are accepted; the switch on a
+                // discriminant reads, and is checked, where there is one.
+                StmtKind::FakeRead(_) => {}
                 StmtKind::SetDiscriminant(p, _) => self.check_use(s, p, Use::Shallow, sp),
                 _ => {}
             }
@@ -878,7 +891,7 @@ pub fn check(cx: &Cx, rep: &mut Report, cfg: &Config) -> DropElab {
     super::loans::lap(6, &mut t);
     rep.stats.note_bytes(flow + mp.bytes());
     let mut state = BitSet::new(4 * n);
-    let mut ck = Checker { cx, rep, mp: &mp, n, at: (0, 0) };
+    let mut ck = Checker { cx, rep, mp: &mp, n, at: (0, 0), uninit_reported: BitSet::new(cx.body.locals.len()) };
     for bb in 0..cx.body.blocks.len() {
         dataflow::visit_forward(&a, cx.body, &res, bb, &mut state, |idx, s| ck.point(s, bb, idx, &mut out));
     }
