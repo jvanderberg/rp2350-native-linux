@@ -2105,16 +2105,9 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
     def m7_item_ty(self, item):
         return {"v": "", "r": "&", "m": "&mut "}[item[0]] + item[1]
 
-    def m7_fix(self, code, tail_ok):
-        """Copied/Cloned markers: rsc can't take another adapter, a for loop or a by_ref after
-        them (known bug copied-adapter), so unless --known-triggers each is .map(|y: &E| *y)
-        but a trailing one before a consumer that calls nothing else (tail_ok)."""
-        def sub(m):
-            real = ".%s()" % m.group(1)
-            if self.known_triggers or tail_ok and m.end() == len(code):
-                return real
-            return ".map(|y: &%s| *y)" % m.group(2) if m.group(1) == "copied" else ".map(|y: &%s| y.clone())" % m.group(2)
-        return re.sub(r"\.@(copied|cloned)<([a-z0-9]+)>\(\)", sub, code)
+    def m7_fix(self, code, tail_ok=False):
+        """The code of a chain: its copied()/cloned() markers (`@`: not direct) made real."""
+        return re.sub(r"\.@(copied|cloned)<([a-z0-9]+)>\(\)", r".\1()", code)
 
     def m7_cl(self, t, item, by_ref, env, ctx, n, ann=False, direct=False):
         """|p| body of type t over one Item."""
@@ -2136,9 +2129,6 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                 (1, "flat_map"), (2 if k == "r" else 0, "copied"), (1, "peekable"), (1, "sidefx")]
         if k == "m":
             opts = [(1, "mutmap")]
-        elif ".filter_map(" in it.code and not self.known_triggers:
-            # known bug filtermap-map: rsc rejects a map, filter_map or flat_map anywhere after a filter_map
-            opts = [o for o in opts if o[1] not in ("map", "filter_map", "enumerate", "zip", "flat_map", "sidefx")]
         if ' fx {:?}", ' in it.code and not self.known_triggers:
             # known bug zip-extra-next: std-lite's Zip pulls an extra item from the first iterator
             # when the second ends, rustc's doesn't over TrustedRandomAccess ones
@@ -2255,11 +2245,9 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         k, t = it.item
         n = max(1, it.n)
         fname = ctx.fn.name
-        fm = ".filter_map(" in it.code and not self.known_triggers  # filtermap-map: no map of our own
         c = self.wpick([(2, "count"), (2, "last"), (2, "nth"), (2, "minmax"), (2, "bykey"), (2, "position"), (2, "find"),
-                        (2, "anyall"), (3, "fold"), (0 if fm else 3, "sum"), (0 if fm else 1, "product"), (3, "collect"),
-                        (0 if fm else 1, "string"), (0 if fm else 1, "hashmap"), (0 if fm else 1, "hashset"),
-                        (1, "for_each"), (1, "byref")])
+                        (2, "anyall"), (3, "fold"), (3, "sum"), (1, "product"), (3, "collect"), (1, "string"),
+                        (1, "hashmap"), (1, "hashset"), (1, "for_each"), (1, "byref")])
         it.code = self.m7_fix(it.code, c in ("count", "last", "nth", "minmax", "bykey", "position", "find", "anyall",
                                              "fold", "collect"))
         # a closure the consumer adds itself, over the Item (annotated: adapter-item)
@@ -2371,13 +2359,12 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                 env.add(Var(i, "usize", False, True))
                 it.code += ".enumerate()"
                 pat, ty = "(%s, %s)" % (i, x), "(usize, %s)" % ty
-            if (c == "enum" or not it.direct) and not self.known_triggers:
-                # known bug for-projection: rsc leaves the item of an adapter `_` (in a for loop and
-                # in it.next() alike), so a while let over next() with the item bound by a typed let
-                j, y = ctx.fresh("it"), ctx.fresh("x")
+            if "|" in it.code and not self.known_triggers:
+                # known bug for-projection: rsc's for loop takes no adapter holding a closure,
+                # so a while let over next() instead
+                j = ctx.fresh("it")
                 out.append("%slet mut %s = %s;" % (pad, j, it.code))
-                head = "%s%swhile let Some(%s) = %s.next() {" % (pad, (lab + ": ") if lab else "", y, j)
-                pre.append("%s    let %s: %s = %s;" % (pad, pat, ty, y))
+                head = "%s%swhile let Some(%s) = %s.next() {" % (pad, (lab + ": ") if lab else "", pat, j)
             else:
                 x, src = pat, it.code
         else:
@@ -2454,13 +2441,12 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         xv = Var(x, it.item[1] if it.item[0] == "v" else ("ref", it.item[1]), False, True)
         key = "((%s as u8) & 7) as %s" % (self.m7_val(it) % x, kt)
         it.code = self.m7_fix(it.code, False)
-        if it.direct or self.known_triggers:
+        if "|" not in it.code or self.known_triggers:
             out.append("%sfor %s in %s {" % (pad, x, it.code))
         else:  # for-projection (m7_s_for)
-            j, y = ctx.fresh("it"), ctx.fresh("x")
+            j = ctx.fresh("it")
             out.append("%slet mut %s = %s;" % (pad, j, it.code))
-            out.append("%swhile let Some(%s) = %s.next() {" % (pad, y, j))
-            out.append("%s    let %s: %s = %s;" % (pad, x, self.m7_item_ty(it.item), y))
+            out.append("%swhile let Some(%s) = %s.next() {" % (pad, x, j))
         env.push()
         env.loopdepth += 1  # a loop body: nothing from outside it moves in it
         env.add(xv)

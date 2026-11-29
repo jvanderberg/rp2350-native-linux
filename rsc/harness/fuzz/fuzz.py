@@ -521,15 +521,11 @@ KNOWN = {
     # (M6, found/rsc-reject-bound-output) R of `F: Fn(A) -> R` with F not a closure literal;
     # gen.py binds those results to a typed local unless --known-triggers
     "bound-output": ("rsc-reject", r"trait bound `(\{closure\}|fn item \{[^}]*\}): Fn<|trait bound `_: fmt::"),
-    # (M7, found/rsc-reject-filtermap-map) a map, filter_map or flat_map after a filter_map
-    "filtermap-map": ("rsc-reject", r"trait bound `(Map|FlatMap|FilterMap)<.*FilterMap<.*: Iterator<"),
-    # (M7, found/rsc-reject-copied-adapter) an adapter, for or next() after copied()/cloned()
-    "copied-adapter": ("rsc-reject", r"no method named `\w+` found for `\w+<_>`"),
-    # (M7, found/rsc-reject-for-projection, G26) an adapter's item `_` in a for loop or it.next()
-    "for-projection": ("rsc-reject", r"`\w+<.*>` is not an iterator|type `_` cannot be dereferenced|: IntoIterator<"),
-    # (M7, found/rsc-reject-adapter-item) a closure parameter after an adapter
-    "adapter-item": ("rsc-reject", r"trait bound `\w+<.*: Iterator<|expected `_`, found a reference"
-                                   r"|no method named `\w+` found for `\w+<"),
+    # (M7, found/rsc-reject-for-projection) a for loop over an adapter holding a closure
+    "for-projection": ("rsc-reject", r"`\w+<.*>` is not an iterator|: IntoIterator<"),
+    # (M7, found/rsc-reject-adapter-item) a closure parameter after an adapter, dereferenced or
+    # bound by a reference pattern
+    "adapter-item": ("rsc-reject", r"type `_` cannot be dereferenced|expected `_`, found a reference"),
 }
 SKIP_KNOWN = True
 # rsc's documented limits, not bugs: counted, never reported

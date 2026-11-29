@@ -37,14 +37,12 @@ type that reaches a hand PartialEq with its own `ne` through a tuple
 (`ne_split`). From M6 (`--m6`), with their found/ entries: a generic call's result called
 in place (`keep(|x: i64| x)(1)`: `keep-call`; not generated), and `R` of
 `F: Fn(A) -> R` when F isn't a closure literal (`h.run(x) as u64`:
-`bound-output`; gen.py binds the result to a typed local). From M7 (`--m7`): the item
-of an adapter left `_` in a for loop or `it.next()` (`for x in w.iter().take(2)`:
-`for-projection`, the plan's G26; gen.py runs a `while let` over `next()` with a typed
-`let` of the item), a closure parameter after an adapter (`.take(2).map(|x| x as u8)`:
-`adapter-item`; gen.py annotates it), anything but a consumer after `copied()`/`cloned()`
-(`copied-adapter`; gen.py writes `.map(|y: &E| *y)`), and a map, filter_map or flat_map
-after a filter_map (`filtermap-map`; not generated), and Zip's extra `next()` on its first
-iterator after the second ends, where rustc's TrustedRandomAccess path makes none
+`bound-output`; gen.py binds the result to a typed local). From M7 (`--m7`): a for loop over an adapter holding a closure
+(`for x in w.iter().map(f)`: `for-projection`; gen.py runs a `while let` over `next()`
+for those), a closure parameter after an adapter that is dereferenced or bound by a
+reference pattern (`.take(2).map(|x| *x)`: `adapter-item`; gen.py annotates it), and
+Zip's extra `next()` on its first iterator after the second ends, where rustc's
+TrustedRandomAccess path makes none
 (`zip-extra-next`; no zip after a printing map; gated only, not in KNOWN: its
 output signature would hide other laziness bugs). Not yet in rsc's std,
 so made only with `--known-triggers`: `f32::max`/`min`.
