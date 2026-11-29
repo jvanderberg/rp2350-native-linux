@@ -184,7 +184,7 @@ impl<'a> B<'a> {
         sc.borrowed.clear();
         let mut locals = core::mem::take(&mut sc.locals);
         locals.clear();
-        let body = Body { func: f, file, span, arg_count: 0, locals, blocks: Vec::new() };
+        let body = Body { func: f, file, span, arg_count: 0, locals, blocks: Vec::new(), box_frees: Vec::new() };
         let mut b = B {
             s,
             ast,
