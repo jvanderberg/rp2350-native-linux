@@ -1954,3 +1954,18 @@ fn ops_prim() {
     assert_eq!(codes(&std::format!("{g}fn main() {{ let _ = sum(true, false); }}")), ["E0277"]);
     assert_eq!(codes(&std::format!("{g}fn main() {{ let _: fn(i32, i32) -> i32 = <i32 as Add>::add; }}")), ["-"]);
 }
+
+/// `#[track_caller]` on an impl's method alone: the method takes a
+/// location (its signature still matches the declaration's); a static
+/// call passes its own, a generic body's trait call its location once
+/// the instance resolves it; the method's address is unsupported.
+#[test]
+fn track_caller_impl() {
+    let v = "use std::ops::Add;\n#[derive(Clone, Copy)]\nstruct V(i32);\nimpl Add for V { type Output = V; #[track_caller] fn add(self, o: V) -> V { V(self.0 + o.0) } }\nfn g<T: Add<Output = T>>(a: T, b: T) -> T { a + b }\n";
+    let t = ir(&std::format!("{v}fn main() {{ let _ = g(V(1), V(2)) + V(3); }}"));
+    for x in ["fn rs.V.Add.add(_1: V, _2: V, _3: *const u8)", "rs_panic_overflow(const 0_u32, copy _3)", "rs.V.Add.add(move _1, move _2, const &loc(t.rs:5:45))", "const &loc(t.rs:6:21))"] {
+        assert!(t.contains(x), "{x}:\n{t}");
+    }
+    assert_eq!(codes(&std::format!("{v}fn main() {{ let _: fn(V, V) -> V = <V as Add>::add; }}")), ["-"]);
+    assert_eq!(codes(&std::format!("{v}fn main() {{ let _: fn(V, V) -> V = V::add; }}")), ["-"]);
+}

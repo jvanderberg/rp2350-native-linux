@@ -584,15 +584,15 @@ impl Sema {
         let impl_lts = core::mem::take(&mut pend.impl_lts);
         // `#[track_caller]` on a trait method's declaration is its impls'
         // too (their callers go through the declaration); on an impl's
-        // method alone it is ignored
+        // method alone, that method's: its static callers pass their
+        // location, a generic body's trait call its own once mono resolves
+        // it (mono::instantiate), as core's operator impls are
         // (Vecs, not sets: few, and a BTreeSet's bulk build is ~0.7 KiB)
-        let mut in_trait_impl: Vec<FnId> = Vec::new();
         let tc_decls: Vec<FnId> = pend.fns.iter().filter(|pf| pf.decl && self.word_attr(ast, ast[pf.it].attrs, b"track_caller")).map(|pf| pf.f).collect();
         let mut tc_impl = Vec::new();
         for im in self.impls.iter() {
             for (k, m) in im.methods.iter().enumerate() {
                 if let Some(m) = m {
-                    in_trait_impl.push(*m);
                     if let Some(it) = self.traits[im.tr as usize].items.get(k) {
                         if tc_decls.contains(&it.decl) || self.track_caller.contains(&it.decl) {
                             tc_impl.push(*m);
@@ -602,7 +602,7 @@ impl Sema {
             }
         }
         for pf in core::mem::take(&mut pend.fns).into_iter() {
-            let tc = tc_decls.contains(&pf.f) || tc_impl.contains(&pf.f) || !pf.decl && !in_trait_impl.contains(&pf.f) && self.word_attr(ast, ast[pf.it].attrs, b"track_caller");
+            let tc = tc_decls.contains(&pf.f) || tc_impl.contains(&pf.f) || !pf.decl && self.word_attr(ast, ast[pf.it].attrs, b"track_caller");
             self.fn_header(ast, &pf, pf.il.map(|i| &impl_lts[i as usize]));
             if tc {
                 // the hidden location parameter
@@ -641,8 +641,9 @@ impl Sema {
             self.error(file, sp, Some(code), msg);
             return;
         }
-        let (dp, dr) = (self.tcx.func(decl).params.clone(), self.tcx.func(decl).ret);
-        let (mp, mr) = (self.tcx.func(m).params.clone(), self.tcx.func(m).ret);
+        // (without a `#[track_caller]` method's location)
+        let (dp, dr) = (self.src_params(decl).to_vec(), self.tcx.func(decl).ret);
+        let (mp, mr) = (self.src_params(m).to_vec(), self.tcx.func(m).ret);
         if dp.len() != mp.len() {
             let msg = cat(&["method `", &nm, "` has ", &num(mp.len() as u64), " parameters but the declaration in trait has ", &num(dp.len() as u64)]);
             self.error(file, sp, Some("E0050"), msg);

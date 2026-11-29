@@ -251,9 +251,9 @@ impl Sema {
                 }
             }
             let c = self.callee(h, targs);
-            // a compiler-known operator (`rs.op.K.N`, its declaration takes
-            // no location): this call's location, or (in a
-            // `#[track_caller]` fn) its caller's, the last argument
+            // a `#[track_caller]` impl method or compiler-known operator
+            // (`rs.op`) of a declaration without it: this call's location,
+            // or (in a `#[track_caller]` fn) its caller's, the last argument
             let loc = match c {
                 Callee::Fn(x) if self.is_track_caller(x) && !self.is_track_caller(h) => Some(if self.is_track_caller(g) {
                     Operand::Copy(Place::local(Local(b.arg_count)))
