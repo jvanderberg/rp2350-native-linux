@@ -33,6 +33,16 @@ pub struct StdLib {
     pub remap: Rc<Remap>,
 }
 
+/// Reads bytes of std.rmeta's sema section by offset.
+#[derive(Clone)]
+pub struct SemaRecords(Reader);
+
+impl SemaRecords {
+    pub fn read(&self, off: u32, len: u32) -> R<Vec<u8>> {
+        self.0.borrow_mut().read_in(super::Sec::Sema, off, len)
+    }
+}
+
 /// std's fns for `ty::Fns`: one record read and decoded per fn used.
 pub struct StdFns {
     rm: Reader,
@@ -101,6 +111,12 @@ impl StdLib {
         let n = self.remap.fns.len() as u32;
         tcx.fns.set_lib(n, Rc::new(StdFns { rm: self.rm.clone(), m: self.remap.clone(), sum, failed: Cell::new(false) }));
         Ok(())
+    }
+
+    /// The sema section's records, read one at a time (sema's FnInfos,
+    /// decoded on demand).
+    pub fn sema_records(&self) -> SemaRecords {
+        SemaRecords(self.rm.clone())
     }
 
     /// The sema section's bytes (H's encoding).

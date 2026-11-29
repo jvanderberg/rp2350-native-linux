@@ -54,7 +54,7 @@ const FOOT: &[u8; 4] = b"RSCM";
 /// The encoding's version: bump it with any change to what the writer
 /// puts in a section, a record or a blob (`meta::body` included), and
 /// update `meta::tests::format_pinned`.
-pub const FORMAT: u32 = 13;
+pub const FORMAT: u32 = 14;
 /// Header flag: this is std.
 pub const STD: u32 = 1;
 const HDR: usize = 24;
@@ -649,6 +649,15 @@ impl<P: Pread> Rmeta<P> {
     pub fn section(&mut self, k: Sec) -> R<Vec<u8>> {
         let (o, l) = self.secs[k as usize];
         self.read(o as u64, l)
+    }
+
+    /// `len` bytes at `off` in section `k` (one record of it).
+    pub fn read_in(&mut self, k: Sec, off: u32, len: u32) -> R<Vec<u8>> {
+        let (o, l) = self.secs[k as usize];
+        if off.checked_add(len).is_none_or(|e| e > l) {
+            return Err(bad(Error::OutOfRange));
+        }
+        self.read(o as u64 + off as u64, len)
     }
 
     /// The opaque sema section.
