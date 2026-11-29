@@ -485,7 +485,7 @@ impl<'a> Ck<'a> {
                 self.t.ty[e.index()] = t;
                 t
             }
-            ExprKind::If(..) | ExprKind::Match(..) => {
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Loop(..) | ExprKind::Block(_, Some(_)) => {
                 let t = self.expr_inner(e, Some(target), true);
                 self.t.ty[e.index()] = t;
                 t
@@ -657,9 +657,34 @@ impl<'a> Ck<'a> {
                     return self.err_ty();
                 }
                 if label.is_some() {
-                    let ty = exp.unwrap_or_else(|| self.inf.new_var(VarKind::Gen));
+                    // rustc's coercion_target_type: the expected type only
+                    // when the context requires it (ExpectHasType); a hint,
+                    // as an `as` operand's ExpectCastableToType, gives a
+                    // fresh variable, and the tail is checked with the hint
+                    // and then coerced to it
+                    let target = if coerce_arms { exp } else { None };
+                    let ty = target.unwrap_or_else(|| self.inf.new_var(VarKind::Gen));
                     self.loops.push(LoopCx { label, kind: LoopKind::Block, expr: e, ty: Some(ty), broken: false });
-                    let t = self.block(b, Some(ty), true);
+                    let t = if target.is_some() || exp.is_none() {
+                        self.block(b, Some(ty), true)
+                    } else {
+                        let t = self.block(b, exp, false);
+                        match self.ast[b].tail {
+                            Some(x) if t != p.never => {
+                                self.coerce(x, t, ty);
+                            }
+                            None if t != p.never => {
+                                if !self.unify(ty, p.unit) {
+                                    let bs = self.ast[b].sp;
+                                    let sp = Sp { lo: bs.hi.saturating_sub(1), hi: bs.hi };
+                                    let m = cat(&["mismatched types: expected `", &self.tys(ty), "`, found `()`"]);
+                                    self.err(sp, "E0308", m);
+                                }
+                            }
+                            _ => {}
+                        }
+                        t
+                    };
                     let cx = self.loops.pop().unwrap();
                     if t == p.never && !cx.broken {
                         return p.never;
@@ -706,7 +731,7 @@ impl<'a> Ck<'a> {
                 p.unit
             }
             ExprKind::Loop(body, label) => {
-                self.loops.push(LoopCx { label, kind: LoopKind::Loop, expr: e, ty: exp, broken: false });
+                self.loops.push(LoopCx { label, kind: LoopKind::Loop, expr: e, ty: if coerce_arms { exp } else { None }, broken: false });
                 self.block(body, Some(p.unit), true);
                 let cx = self.loops.pop().unwrap();
                 if !cx.broken {
