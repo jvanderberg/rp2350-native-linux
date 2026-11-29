@@ -3,3 +3,4 @@
 6000325 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of aae7e52)
 6459 --size 1.0 (gen.py of aae7e52)
 1041625 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of 48d33ca)
+6140390 --size 1.0 --m5 --clone --eq --ord --heap --conv --m6 (gen.py of d74c7cc)

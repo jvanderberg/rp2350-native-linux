@@ -1,4 +1,4 @@
-// rsc-reject (borrowck?): rsc says "lifetime may not live long enough" at the closure
+// The first reduction (seed 6110809), kept for the fragile shape: rsc says "lifetime may not live long enough" at the closure
 // |c81: u8| v54 (line 31); rustc accepts. Fragile: dropping S0's other fields, the outer
 // match on v41, the Result return type or the big u64 range bound makes it go away.
 struct S0 {
