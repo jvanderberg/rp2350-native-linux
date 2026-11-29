@@ -433,6 +433,7 @@ impl Sema {
 
     /// Contract 3.2.1's lang ids, from scope `sc`'s Iterator, IntoIterator
     /// and Range (std::iter's; a unit test's crate root).
+    #[cfg(not(feature = "board"))]
     fn bind_iter_lang(&mut self, sc: ScopeId) {
         for (k, n, m) in [(0, &b"Iterator"[..], &b"next"[..]), (2, b"IntoIterator", b"into_iter")] {
             let n = self.sy.intern(n);
