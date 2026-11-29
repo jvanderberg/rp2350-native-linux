@@ -299,7 +299,6 @@ impl Sema {
         // sink, are not there: docs/rsc-m5-format.md 3)
         let name = self.sy.intern(b"Write");
         let t = self.traits.len() as u32;
-        self.write_trait = t;
         self.traits.push(TraitInfo { name, generics: 0, items: Vec::new(), supers: Vec::new(), fmt: None, self_defaults: 0, declared: 0, assoc: Vec::new(), own_assoc: 0, file: f, sp });
         self.define(fmt_sc, name, Ns::Type, Def::Trait(t), f, sp);
         // `trait Drop { fn drop(&mut self); }` (std::ops, and the prelude)

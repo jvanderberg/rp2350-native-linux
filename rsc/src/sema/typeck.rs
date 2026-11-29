@@ -3185,18 +3185,16 @@ impl<'a> Ck<'a> {
     }
 
     /// `write!`'s destination `dst` of type `t`: a `&mut fmt::Formatter`, or
-    /// a String (or `&mut` of one) with `fmt::Write` in scope (its
-    /// write_fmt), `s` by its autoref `&mut s`.
+    /// a String (or `&mut` of one), `s` by its autoref `&mut s`. Known
+    /// divergence: `fmt::Write` need not be in scope (rustc's E0599 without
+    /// it; real code has the import, and the check cost 176 B).
     fn write_dst(&mut self, dst: ExprId, t: TyId) {
         let mut x = t;
         while let Some(TyKind::Ref(Mutbl::Mut, y)) = self.kind_of(x) {
             x = y;
         }
         if matches!(self.kind_of(x), Some(TyKind::Adt(a, _)) if Some(a) == self.s.lang_string) {
-            let w = self.s.write_trait;
-            if self.s.lookup(self.scope, self.s.traits[w as usize].name, Ns::Type) != Some(Def::Trait(w)) {
-                self.err(self.ast[dst].sp, "E0599", String::from("cannot write into `String`"));
-            } else if x == t {
+            if x == t {
                 self.mark_mut(dst);
             }
         } else if !self.is_formatter_ref(t) {

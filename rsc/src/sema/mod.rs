@@ -557,10 +557,9 @@ pub struct Sema {
     pub impls: Vec<traits::ImplInfo>,
     /// Trait method declarations: (trait, item).
     pub trait_decls: DeclMap,
-    /// std's `Display`, `Debug`, `fmt::Write` and `Drop`; `mem::drop`.
+    /// std's `Display`, `Debug` and `Drop`; `mem::drop`.
     pub display_trait: u32,
     pub debug_trait: u32,
-    pub write_trait: u32,
     pub drop_trait: u32,
     pub mem_drop: Option<FnId>,
     /// std's `boxed::box_free<T>`: the callee of `Body.box_frees`.
@@ -672,7 +671,6 @@ impl Sema {
             trait_decls: Default::default(),
             display_trait: 0,
             debug_trait: 0,
-            write_trait: 0,
             drop_trait: 0,
             mem_drop: None,
             box_free: None,
