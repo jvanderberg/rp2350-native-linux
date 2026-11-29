@@ -12,6 +12,10 @@ for those not imported.
 
 ### Box, Vec and String derefs lowered through raw pointers (E)
 
+(std-lite's Deref/DerefMut/Index/IndexMut impls are real calls since H's
+std-deref, and the Vec/String misses they fixed are gone from this list;
+E removes the compiler-known stopgaps next.)
+
 Box's deref is lowered as a deref of its raw field (`*_1.0`), and Vec's and
 String's deref and indexing as a fat raw pointer built from the fields
 (`_9 = *mut [T] from (copy (*_2).0, copy (*_2).2); _10 = &(*_9)`). A loan
@@ -21,8 +25,7 @@ mutability, and moves out of the Box:
 
 - E0596, a `&mut` through an immutable binding:
   `rustc_borrowck_borrow_immutable_deref_box`,
-  `rustc_borrowck_borrowck_borrow_immut_deref_of_box_as_mut`,
-  `rustc_borrowck_writing_to_immutable_vec`, and
+  `rustc_borrowck_borrowck_borrow_immut_deref_of_box_as_mut` and
   `rustc_borrowck_borrowck_issue_14498` (known, E0594).
 - E0502, E0499 and E0505, a loan of the owner that never reaches the
   result: `rustc_borrowck_borrowck_bad_nested_calls_free`,
@@ -30,23 +33,16 @@ mutability, and moves out of the Box:
   `rustc_borrowck_borrowck_borrow_from_owned_ptr`,
   `rustc_borrowck_borrowck_no_cycle_in_exchange_heap`,
   `rustc_borrowck_borrowck_unary_move`,
-  `rustc_borrowck_immutable_borrow_prevents_mut_method`,
-  `rustc_borrowck_suggest_local_var_for_vector`,
-  `rustc_borrowck_suggest_storing_local_var_for_vector`,
-  `rustc_regions_regions_adjusted_lvalue_op` and `vec_index_then_push`.
-- E0515, E0597 and E0716, a reference out of the owner that outlives it:
-  `rustc_regions_regions_infer_borrow_scope_too_big`,
-  `rustc_borrowck_borrowck_borrowed_uniq_rvalue_2`,
+  `rustc_borrowck_suggest_local_var_for_vector` and
+  `rustc_borrowck_suggest_storing_local_var_for_vector`.
+- E0515 and E0713, a reference out of the owner that outlives it:
+  `rustc_regions_regions_infer_borrow_scope_too_big` and
   `rustc_borrowck_borrowck_fn_in_const_c` (E0713: `&local.inner` as a
-  `&str` is a String deref, so the loan of `local.inner` is lost), and
-  `rustc_regions_regions_pattern_typing_issue_19552` (`[&*line]`; it also
-  needs `T: 'static`, `SigRegions.param_bounds`).
+  `&str` is a String deref, so the loan of `local.inner` is lost).
 - Moves out of a Box's contents are "not supported in rsc" (E, 38c7918)
   until M5 step 5b, so these are skipped: `rustc_borrowck_borrowck_box_sensitivity`,
   `rustc_borrowck_borrowck_move_from_subpath_of_borrowed_path`,
-  `rustc_moves_moves_based_on_type_cyclic_types_issue_4821`. Vec indexing
-  as built-in slice indexing gives E0508 for rustc's E0507 (the overloaded
-  `Index`): `rustc_binding_issue_40402_1` and `_2`.
+  `rustc_moves_moves_based_on_type_cyclic_types_issue_4821`.
 
 rustc lowers these as calls of `Deref::deref` / `DerefMut::deref_mut` /
 `Index::index` / `IndexMut::index_mut` (Box's deref built in, as a place
@@ -71,63 +67,26 @@ E).
 
 ### Type annotations sema doesn't ascribe (E)
 
-`rustc_regions_regions_variance_contravariant_use_covariant`,
-`_contravariant_use_covariant_in_second_position`,
-`_invariant_use_contravariant` and `_invariant_use_covariant` (rustc
-rejects; these were filed under fn pointers before, wrongly):
-`let _: T<'x> = place;` is lowered as `FakeRead(place)` alone, so the
-annotation never reaches borrowck. rustc ascribes the place covariantly
-(its type a subtype of the one written; a `let x: T` local's ascription
-is invariant, which is what `Ascribe` does). Waiting for sema to emit
-`StmtKind::AscribePlace(place, slots)` for them: the contract (07cd7f7)
-and borrowck's use (the place's type a subtype of the one written, by
-variance, plus the written type's WF) are in.
-
 `rustc_nll_user_annotations_inherent_associated_constants`: rustc rejects.
-`rustc_nll_issue_55401`: `let (ref y, _z): (&'a u32, u32) = (&22, 44);`
-then `*y` returned as `&'static u32`; the annotation on a pattern with a
-`ref` binding isn't ascribed. Lifetimes written
-in casts, pattern paths and UFCS paths are ascribed now (`StmtKind::Ascribe`);
-the first needs well-formedness of an inherent associated const's impl
-(`A::<'a>::IC` with `impl A<'static>`).
+Lifetimes written in casts, pattern paths, UFCS paths and `let` patterns
+are ascribed now (`StmtKind::Ascribe`, `AscribePlace`); this one needs
+well-formedness of an inherent associated const's impl (`A::<'a>::IC`
+with `impl A<'static>`).
 
-### Lifetimes written at a call (deferred until after M5 step 5)
+`rustc_nll_issue_55401` (rustc rejects): `let (ref y, _z): (&'a u32,
+u32) = (&22, 44);` then `*y` returned as `&'static u32`. The place's
+AscribePlace (covariant) doesn't catch it: rustc also relates each
+binding's type to its projection of the annotation, invariantly (`ref
+y`'s under its reference). Per-binding user-type projections, dropped
+for text (~800 B; H's tuple-pattern walk, 09b7933).
 
-`rustc_nll_issue_54943` (`foo::<&'a u32>()`, `fn foo<T: 'static>()`),
-`rustc_regions_regions_bounded_method_type_parameters`
-(`Foo.some_method::<&'a isize>()`, `A: 'static`),
-`rustc_regions_multiple_sources_for_outlives_requirement`
-(`outlives_indir::<'_, 'b, _>(&mut 1u32)` with `'a: 'b, T: 'a`, E0716):
-rustc rejects. The
-lifetimes written in a call's generic arguments never reach borrowck:
-`Callee::Generic(f, args)` has region-erased types. (A call whose result
-is `Self`, `A::<'a>::new(..)`, is ascribed on the result since 3416ef1:
-`method_ufcs_inherent_1` and `_2` pass.) All three need
-`SigRegions.param_bounds` too (filled since E's 39d2746).
+### Code after a `return` (E)
 
-The agreed shape (coordinator, E and G), a statement just before the
-call, in the same block, applying to that block's `Call` terminator:
-
-```rust
-StmtKind::AscribeCall {
-    lts: Vec<u32>,         // per callee lifetime param (its SigRegions numbering 1..=count): the caller's region written (0 'static, n the caller's lifetime n, u32::MAX none, `'_` or elided)
-    targs: Vec<Vec<u32>>,  // per callee type param: its argument's region slots in Ascribe's slot rule (empty = none written)
-}
-```
-
-Emitted only when something is named; instantiation strips it, like
-`Ascribe`. Contract commit (ir/mod.rs, print, validate, meta): G; sema
-fills it (`ascribe_slots`, `ascribe_path_slots`): E; borrowck: `lts[k]`
-makes the call's instantiated lifetime k equal to the region written,
-`targs[n]` relates Param(n)'s fresh lifetimes to the slots written, as
-`Ascribe` does.
-
-### std-lite impls a derive needs (H)
-
-A false reject since derive requirements are checked where the type is
-defined (E, 8d5b207): `rustc_pattern_issue_110508` (derive(PartialEq, Eq)
-over `Vec<()>` needs PartialEq/Eq for `Vec<T>`). It goes when std-lite has
-those impls.
+`rustc_nll_issue_54943` (rustc rejects): `return; let x = foo::<&'a
+u32>();` with `fn foo<T: 'static>()`. rustc builds MIR for unreachable
+code and borrowck checks it; rsc's builder lowers nothing after a
+`return`, so the call (and its AscribeCall, which catches the same call
+when reachable) never reaches borrowck.
 
 ## Borrowck's own
 

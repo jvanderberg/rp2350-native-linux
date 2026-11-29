@@ -16,7 +16,7 @@ mod intrinsics;
 mod matches;
 mod ord;
 
-pub use clone::clone_fn;
+pub use clone::{clone_fn, default_fn, from_fn};
 pub use eq::eq_fn;
 pub use ord::cmp_fn;
 pub use drop::{drop_glue, drops_to_calls};
@@ -729,7 +729,7 @@ impl<'a> B<'a> {
 
     pub fn call_into(&mut self, func: Callee, args: Vec<Operand>, dest: Place, diverges: bool, span: Sp) {
         let mut args = args;
-        if let Callee::Fn(f) | Callee::Generic(f, _) = &func {
+        if let Callee::Fn(f) | Callee::Generic(f, _) | Callee::Trait(f, _) = &func {
             if self.s.is_track_caller(*f) {
                 let loc = self.loc(span);
                 args.push(loc);
@@ -850,7 +850,9 @@ impl<'a> B<'a> {
         let pe = self.peel(e);
         if adj.autoref > 0 && adj.derefs == 0 {
             if let ExprKind::Index(base, idx) = self.ast[pe].kind {
-                if matches!(self.ast[self.peel(idx)].kind, ExprKind::Range(..)) {
+                let bt = self.adjusted_ty(base, self.ety(base));
+                let it = self.ety(idx);
+                if matches!(self.ast[self.peel(idx)].kind, ExprKind::Range(..)) && self.overloaded_target(bt, 2, &[it]).is_none() {
                     let bk = if adj.autoref >= 2 { BorrowKind::Mut } else { BorrowKind::Shared };
                     let (op, t) = self.subslice(pe, base, idx, bk);
                     return self.unsize(op, t, adj.unsize, span);
@@ -858,8 +860,9 @@ impl<'a> B<'a> {
             }
         }
         let mut place = if adj.derefs > 0 || adj.autoref > 0 { self.place(e) } else { Place::local(self.to_temp_e(e)) };
+        let m = self.t.is_mut(e);
         for _ in 0..adj.derefs {
-            (place, ty) = self.deref_place(place, ty, span);
+            (place, ty) = self.deref_place_m(place, ty, m, span);
         }
         let mut op = if adj.autoref > 0 {
             let m = if adj.autoref >= 2 { Mutbl::Mut } else { Mutbl::Not };
@@ -985,6 +988,16 @@ impl<'a> B<'a> {
                 proj(&bp, Proj::Field(i))
             }
             ExprKind::Index(base, idx) => {
+                // `*Index::index(&base, idx)` (`index_mut`), located at its `[`
+                let bt = self.adjusted_ty(base, self.ety(base));
+                let it = self.ety(idx);
+                if let Some(out) = self.overloaded_target(bt, 2, &[it]) {
+                    let bp = self.place_adj(base);
+                    let iop = self.operand(idx);
+                    let at = Sp { lo: self.sp(base).hi, hi: span.hi };
+                    let m = self.t.is_mut(e) && self.mut_impl(bt, 3, &[it]);
+                    return self.ops_call(if m { 3 } else { 2 }, bp, bt, &[it], alloc::vec![out], alloc::vec![iop], m, at);
+                }
                 if matches!(self.ast[self.peel(idx)].kind, ExprKind::Range(..)) {
                     // `a[r]` as a place: `*(&a[r])`
                     let (op, t) = self.subslice(e, base, idx, BorrowKind::Shared);
@@ -1020,7 +1033,8 @@ impl<'a> B<'a> {
                     let op = self.operand(x);
                     Place::local(self.to_temp(op, xt, span))
                 };
-                self.deref_place(p, xt, span).0
+                let m = self.t.is_mut(e);
+                self.deref_place_m(p, xt, m, span).0
             }
             _ => Place::local(self.to_temp_e(e)),
         }
@@ -1037,8 +1051,9 @@ impl<'a> B<'a> {
         let mut p = self.place(e);
         let mut ty = self.ety(e);
         let span = self.sp(e);
+        let m = self.t.is_mut(e);
         for _ in 0..adj.derefs {
-            (p, ty) = self.deref_place(p, ty, span);
+            (p, ty) = self.deref_place_m(p, ty, m, span);
         }
         p
     }
@@ -1047,6 +1062,18 @@ impl<'a> B<'a> {
     /// compiler-known Deref of std-lite's Box (`*b.ptr`), Vec (`[T]`) and
     /// String (`str`). With its type.
     pub fn deref_place(&mut self, place: Place, ty: TyId, span: Sp) -> (Place, TyId) {
+        self.deref_place_m(place, ty, false, span)
+    }
+
+    /// As `deref_place`; `m`: the place is used mutably (an overloaded
+    /// deref is `deref_mut`).
+    pub fn deref_place_m(&mut self, place: Place, ty: TyId, m: bool, span: Sp) -> (Place, TyId) {
+        if let Some(target) = self.overloaded_target(ty, 0, &[]) {
+            // `*Deref::deref(&place)`, `*DerefMut::deref_mut(&mut place)`
+            let m = m && self.mut_impl(ty, 1, &[]);
+            let p = self.ops_call(if m { 1 } else { 0 }, place, ty, &[], alloc::vec![target], Vec::new(), m, span);
+            return (p, target);
+        }
         match self.s.tcx.kind(ty).clone() {
             TyKind::Ref(_, i) | TyKind::RawPtr(_, i) => (proj(&place, Proj::Deref), i),
             TyKind::Adt(a, args) if Some(a) == self.s.lang_box => {
@@ -1073,8 +1100,67 @@ impl<'a> B<'a> {
         }
     }
 
+    /// `ty`'s associated type for std::ops trait `which` (0 Deref, 2 Index)
+    /// at trait arguments `pre`, if `ty` has an impl or bound of it (not
+    /// the built-in or compiler-known derefs).
+    fn overloaded_target(&mut self, ty: TyId, which: usize, pre: &[TyId]) -> Option<TyId> {
+        match self.s.tcx.kind(ty) {
+            // Box's deref is built in (its Deref impl's body is `&**self`);
+            // Vec's and String's compiler-known until std-lite has the impls
+            TyKind::Adt(a, _) if Some(*a) == self.s.lang_box && which == 0 => return None,
+            TyKind::Adt(a, _) if [self.s.lang_vec, self.s.lang_string].contains(&Some(*a)) && which == 0 && !self.has_ops_impl(ty, 0) => return None,
+            TyKind::Adt(..) | TyKind::Param(_) => {}
+            _ => return None,
+        }
+        let tr = self.s.ops_traits[which]?;
+        let d = self.s.traits[tr as usize].declared as usize;
+        let bounds = self.s.fninfo[self.body.func.0 as usize].bounds.clone();
+        let env = self.s.bound_closure(&bounds);
+        self.s.project(ty, tr, pre, d, &env)
+    }
+
+    /// Whether `ty` has DerefMut (`which` 1) or IndexMut (3) at `pre`. If
+    /// not, a mutable use is through the shared `deref` (`index`), which
+    /// borrowck rejects as rustc does (E0594, E0596).
+    fn mut_impl(&mut self, ty: TyId, which: usize, pre: &[TyId]) -> bool {
+        let Some(tr) = self.s.ops_traits[which] else { return false };
+        let bounds = self.s.fninfo[self.body.func.0 as usize].bounds.clone();
+        let env = self.s.bound_closure(&bounds);
+        self.s.select(ty, tr, pre, &env, 0).is_some()
+    }
+
+    fn has_ops_impl(&self, ty: TyId, which: usize) -> bool {
+        let Some(tr) = self.s.ops_traits[which] else { return false };
+        self.s.impls.iter().any(|im| im.tr == tr && crate::sema::traits::match_ty(&self.s.tcx, im.self_ty, ty, &mut alloc::vec![None; im.generics as usize]))
+    }
+
+    /// `*Trait::method(&place, extra..)` of std::ops trait `which`'s first
+    /// method (`&mut place` if `m`), at `[ty, pre.., assoc..]`.
+    #[allow(clippy::too_many_arguments)]
+    fn ops_call(&mut self, which: usize, place: Place, ty: TyId, pre: &[TyId], assoc: Vec<TyId>, extra: Vec<Operand>, m: bool, span: Sp) -> Place {
+        let Some(tr) = self.s.ops_traits[which] else { return place };
+        let decl = self.s.traits[tr as usize].items[0].decl;
+        let out = assoc[0];
+        let mut args = alloc::vec![ty];
+        args.extend_from_slice(pre);
+        args.extend(assoc);
+        let c = self.s.callee(decl, args);
+        let (mu, bk) = if m { (Mutbl::Mut, BorrowKind::Mut) } else { (Mutbl::Not, BorrowKind::Shared) };
+        let rt = self.ty(TyKind::Ref(mu, ty));
+        let r = self.rv_temp(Rvalue::Ref(bk, place), rt, span);
+        let ot = self.ty(TyKind::Ref(mu, out));
+        let l = self.temp(ot, span);
+        let mut ops = alloc::vec![Operand::Move(Place::local(r))];
+        ops.extend(extra);
+        self.call_into(c, ops, Place::local(l), false, span);
+        proj(&Place::local(l), Proj::Deref)
+    }
+
     /// `*x`'s type for `x: ty` (as `deref_place`).
     pub fn deref_ty(&mut self, ty: TyId) -> TyId {
+        if let Some(t) = self.overloaded_target(ty, 0, &[]) {
+            return t;
+        }
         match self.s.tcx.kind(ty).clone() {
             TyKind::Ref(_, i) | TyKind::RawPtr(_, i) => i,
             TyKind::Adt(a, args) if Some(a) == self.s.lang_box => args[0],
@@ -1494,8 +1580,16 @@ impl<'a> B<'a> {
             ExprKind::Binary(op, a, b) => {
                 let at = self.adjusted_ty(a, self.ety(a));
                 let bt = self.adjusted_ty(b, self.ety(b));
-                let mut ops = self.operands_in_order(&[a, b]).into_iter();
-                let (oa, ob) = (ops.next().unwrap(), ops.next().unwrap());
+                // a comparison through PartialEq/PartialOrd borrows its
+                // operands (`a == W { .. }` doesn't move `a`)
+                let by_ref = matches!(op, AB::Eq | AB::Ne | AB::Lt | AB::Le | AB::Gt | AB::Ge) && matches!(self.s.tcx.kind(at), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..) | TyKind::Param(_));
+                let (oa, ob) = if by_ref {
+                    let pa = self.place_adj(a);
+                    (Operand::Copy(pa), Operand::Copy(self.place_adj(b)))
+                } else {
+                    let mut ops = self.operands_in_order(&[a, b]).into_iter();
+                    (ops.next().unwrap(), ops.next().unwrap())
+                };
                 // `a == b` of different types (a user `PartialEq<B> for A`)
                 let rv = if matches!(op, AB::Eq | AB::Ne) && at != bt && !self.is_slice_ref_ty(at) && !self.is_slice_ref_ty(bt) {
                     self.peq_call(op == AB::Ne, oa, ob, at, bt, span)
@@ -1883,7 +1977,7 @@ impl<'a> B<'a> {
         self.use_place(proj(&place, Proj::Deref), inner)
     }
 
-    fn cast(&mut self, o: Operand, from: TyId, to: TyId, span: Sp) -> Rvalue {
+    pub(super) fn cast(&mut self, o: Operand, from: TyId, to: TyId, span: Sp) -> Rvalue {
         let fk = self.s.tcx.kind(from).clone();
         let tk = self.s.tcx.kind(to).clone();
         let kind = match (&fk, &tk) {
@@ -1940,6 +2034,7 @@ impl<'a> B<'a> {
                     TyKind::FnDef(_, a) => a.clone(),
                     _ => Vec::new(),
                 };
+                self.ascribe_call(f, None, fid, &targs, span);
                 let c = self.s.callee(fid, targs);
                 // `A::<'a>::new(..)` returning that A: the lifetimes the
                 // path names, on the result (rustc's user type of the path)
@@ -1972,6 +2067,25 @@ impl<'a> B<'a> {
                 let div = self.ety(e) == self.s.p.never;
                 self.call_into(Callee::Ptr(fo), ops, dest, div, span);
             }
+        }
+    }
+
+    /// The lifetimes and type arguments a call names (`f::<'a, &'b T>(..)`,
+    /// `x.m::<&'a T>()`: `ga`, or the last segment of path `f`), for
+    /// borrowck: an AscribeCall just before its call.
+    fn ascribe_call(&mut self, f: ExprId, ga: Option<ast::GenericArgsId>, callee: FnId, targs: &[TyId], span: Sp) {
+        let ga = match ga {
+            Some(g) => Some(g),
+            None => match self.ast[self.peel(f)].kind {
+                ExprKind::Path(p) => self.ast.list(self.ast[p].segs).last().and_then(|s| s.args),
+                _ => None,
+            },
+        };
+        if ga.is_none() {
+            return;
+        }
+        if let Some((lts, targs)) = self.s.ascribe_call(self.ast, ga, callee, targs, self.body.func, self.file) {
+            self.stmt(StmtKind_::AscribeCall { lts, targs }, span);
         }
     }
 
@@ -2021,7 +2135,7 @@ impl<'a> B<'a> {
     /// `a == b` (`a != b`: `ne`) as `PartialEq::eq(&a, &b)`, `a: at`,
     /// `b: bt`; the operands are borrowed, not moved. A compiler-known
     /// `ne` is `!eq`.
-    fn peq_call(&mut self, ne: bool, a: Operand, b: Operand, at: TyId, bt: TyId, span: Sp) -> Rvalue {
+    pub(super) fn peq_call(&mut self, ne: bool, a: Operand, b: Operand, at: TyId, bt: TyId, span: Sp) -> Rvalue {
         let x = self.op_place(a, at, span);
         let y = self.op_place(b, bt, span);
         let Some(tr) = self.s.peq_trait else {
@@ -2074,12 +2188,21 @@ impl<'a> B<'a> {
         let args: &'a [ExprId] = { let a: &'a Ast = self.ast; a.list(mc.args) };
         let p = self.s.p;
         match self.t.res(e) {
+            Res::Method(f) if self.s.is_copy_clone(f, self.t.margs(e)) => {
+                // `x.clone()` of a Copy type: a copy
+                let r = self.operand(mc.recv);
+                let rt = self.adjusted_ty(mc.recv, self.ety(mc.recv));
+                let o = self.deref_op(r, rt, span);
+                self.assign(dest, Rvalue::Use(o), span);
+            }
             Res::Method(f) => {
                 let mut es = alloc::vec![mc.recv];
                 es.extend_from_slice(args);
                 let ops = self.operands_in_order(&es);
                 let div = self.s.tcx.func(f).diverges;
-                let c = self.s.callee(f, self.t.margs(e).to_vec());
+                let targs = self.t.margs(e).to_vec();
+                self.ascribe_call(e, mc.args_generic, f, &targs, span);
+                let c = self.s.callee(f, targs);
                 // rustc's caller location of a method call is its name
                 let cs = if self.s.is_track_caller(f) { Sp { lo: mc.name_sp.lo, hi: span.hi } } else { span };
                 self.call_into(c, ops, dest, div, cs);
@@ -2183,7 +2306,15 @@ impl<'a> B<'a> {
         } else {
             let et = args[1];
             let ep = proj(&proj(&xp, Proj::Downcast(bail_v)), Proj::Field(0));
-            let eo = self.use_place(ep, et);
+            let mut eo = self.use_place(ep, et);
+            // another error type: `From::from(e)`
+            if let (Some(tr), true) = (self.s.from_trait, rargs[1] != et) {
+                let decl = self.s.traits[tr as usize].items[0].decl;
+                let c = self.s.callee(decl, alloc::vec![rargs[1], et]);
+                let l = self.temp(rargs[1], span);
+                self.call_into(c, alloc::vec![eo], Place::local(l), false, span);
+                eo = Operand::Move(Place::local(l));
+            }
             Rvalue::Aggregate(AggKind::Adt(ra, 1, rargs), alloc::vec![eo])
         };
         self.assign(Place::local(RETURN_PLACE), rv, span);
@@ -2320,6 +2451,16 @@ impl<'a> B<'a> {
             Place::local(l)
         };
         self.ascribe_pat(pat, &place, span);
+        // `let PAT: T = ..;` with no local taking T: the lifetimes T names,
+        // on the place (the place's type a subtype of T)
+        if let Some(t) = ann {
+            let pt = self.t.pat_ty[pat.index()];
+            if self.place_ty(&place) == pt {
+                if let Some(slots) = self.s.ascribe_slots(self.ast, t, pt, self.body.func, self.file) {
+                    self.stmt(StmtKind_::AscribePlace(place.clone(), slots), span);
+                }
+            }
+        }
         match els {
             None => {
                 self.bind_scope = bd;

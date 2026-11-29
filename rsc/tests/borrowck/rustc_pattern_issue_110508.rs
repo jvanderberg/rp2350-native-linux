@@ -1,6 +1,5 @@
 //@ milestone: M5
 //@ expect: accept
-//@ known: H: derive(PartialEq, Eq) over Vec<()> needs std-lite's PartialEq/Eq for Vec<T> (step 5)
 // From rustc's tests/ui/pattern/issue-110508.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
 // with its //@ directives and //~ annotations removed.
 #![deny(dead_code)]

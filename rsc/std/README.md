@@ -9,9 +9,9 @@ implicit prelude. rsc embeds `std/*.rs` and never reads `host/`. Owner: workstre
 
 | File | Contents |
 |---|---|
-| `boxed.rs` | `Box<T>` (`T: Sized`): `new`, `into_raw`, `from_raw`; `deref`/`deref_mut` for the compiler's lang Deref |
-| `vec.rs` | `Vec<T>` `{ptr, cap, len}`: `new`, `with_capacity`, `push`, `pop`, `len`, `is_empty`, `capacity`, `reserve`, `reserve_exact`, `clear`, `truncate`, `get`, `get_mut`, `first`, `last`, `insert`, `remove`, `swap_remove`, `split_off`, `as_slice`, `as_mut_slice`, `as_ptr`, `as_mut_ptr`, `index`, `index_mut`; `extend_from_slice` for `T: Copy`; `Drop` |
-| `string.rs` | `String` (a `Vec<u8>`): `new`, `with_capacity`, `from(&str)`, `push`, `push_str`, `pop`, `truncate`, `as_str`, `as_bytes`, `into_bytes`, `as_mut_vec`, `len`, `is_empty`, `capacity`, `reserve`, `clear` |
+| `boxed.rs` | `Box<T>` (`T: Sized`): `new`, `into_raw`, `from_raw`; `Deref`/`DerefMut` (`*b` itself is built in) |
+| `vec.rs` | `Vec<T>` `{ptr, cap, len}`: `new`, `with_capacity`, `push`, `pop`, `len`, `is_empty`, `capacity`, `reserve`, `reserve_exact`, `clear`, `truncate`, `get`, `get_mut`, `first`, `last`, `insert`, `remove`, `swap_remove`, `split_off`, `as_slice`, `as_mut_slice`, `as_ptr`, `as_mut_ptr`; `Deref`/`DerefMut` to `[T]`, `Index`/`IndexMut<usize>`; `extend_from_slice` for `T: Copy`; `Drop` |
+| `string.rs` | `String` (a `Vec<u8>`): `new`, `with_capacity`, `from(&str)`, `push`, `push_str`, `pop`, `truncate`, `as_str`, `as_bytes`, `into_bytes`, `as_mut_vec`, `len`, `is_empty`, `capacity`, `reserve`, `clear`; `Deref` to `str` |
 | `option.rs` | `Option<T>`: `is_some`, `is_none`, `unwrap`, `expect`, `unwrap_or`, `ok_or`, `as_ref`, `as_mut`, `take`, `replace`, `insert`, `get_or_insert`, `and`, `or`, `xor`; `copied` on `Option<&T>` |
 | `result.rs` | `Result<T, E>`: `is_ok`, `is_err`, `ok`, `err`, `as_ref`, `as_mut`, `unwrap_or`, `and`, `or`; `unwrap`, `expect` (`E: Debug`); `unwrap_err`, `expect_err` (`T: Debug`) |
 | `mem.rs` | `drop`, `replace`, `swap`; `size_of`, `align_of` and `forget` re-exported |
@@ -34,10 +34,12 @@ zero-sized `T`).
   (`impl<T> SliceExt<T> for [T]`, `impl StrExt for str`).
 - `impl<T> Drop`; Clone for String, `Vec<T: Clone>` and `Box<T: Clone>`;
   PartialEq for String (with `str` and `&str`, both ways), `Vec<T:
-  PartialEq>` and `Box<T: PartialEq>`, and Eq for String. The traits are
-  rsc's compiler-bound `std::clone` and `std::cmp`, named
-  `super::clone::Clone` and `super::cmp::PartialEq`. (Eq for Vec and Box
-  waits for rsc's supertrait check of a generic impl.)
+  PartialEq>` and `Box<T: PartialEq>`; Eq for String, `Vec<T: Eq>` and
+  `Box<T: Eq>`. The traits are rsc's compiler-bound `std::clone` and
+  `std::cmp`, named `super::clone::Clone` and `super::cmp::PartialEq`.
+- Deref and DerefMut for Vec (`[T]`) and Box, Deref for String (`str`),
+  Index and IndexMut at `usize` for Vec: `std::ops`, with associated
+  types (`type Target = [T];`).
 - Raw pointers, with explicit casts only: `*mut u8 as *mut T`,
   `&mut T as *mut T` and `*mut T as *const T`, plus `&*p` and `&mut *p`.
   There are no integer/pointer casts.
@@ -46,8 +48,8 @@ zero-sized `T`).
 - `pub use` re-exports, `use self::Option::{None, Some}`.
 - Range patterns, tuples, and `for` over ranges.
 - Not used: closures, iterators, trait objects, `impl Trait`,
-  `macro_rules`, associated types or consts, `?`, `?Sized`, `mod NAME;`,
-  `extern` blocks, operator traits.
+  `macro_rules`, associated consts, `?`, `?Sized`, `mod NAME;`,
+  `extern` blocks, arithmetic operator traits.
 
 ## What rsc provides
 
@@ -55,7 +57,7 @@ zero-sized `T`).
 by user code. These names and signatures were agreed with E.
 `host/intrinsics.rs` maps each one for rustc. **`std::fmt`** is rsc's
 built-in fmt module (Display, Debug, Formatter, Result, Error). The trait
-modules (`std::clone` and `std::cmp` so far; `default`, `ops` and
+modules (`std::clone`, `std::cmp` and `std::ops` so far; `default` and
 `convert` to come) are compiler-bound too, with the impls for std-lite's types here;
 `host/lib.rs` maps each to core's.
 
@@ -95,14 +97,11 @@ this, the panic tests report a location inside std-lite, not the user's
   `option.rs` and `result.rs`, so there is one source of truth. Keep the
   variant order None, Some and Ok, Err. Their `#[derive]`s are the
   compiler's (Clone since step 5).
-- **Deref.** The lang Deref for `Box` is `Box::deref`/`deref_mut`, or
-  field 0. Until rsc has Deref, `Vec` → `[T]` (`as_slice`/`as_mut_slice`)
-  and `String` → `str` (`as_str`) are needed for `&v[a..b]`, `&*s`, and
-  slice and `str` methods called on a Vec or String.
-- **Indexing.** rsc lowers `v[i]` on a Vec to `*v.index(i)` or
-  `*v.index_mut(i)` until step 5 brings `Index`/`IndexMut`.
-- **Deref coercions** (also a stopgap): `&Box<T>` → `&T`,
-  `&String` → `&str` and `&Vec<T>` → `&[T]`.
+- **Deref.** `*b` of a Box is built in, a place through `ptr` (rustc's
+  too), so Box's Deref impl doesn't recurse. `*v`, autoderef, deref
+  coercion and `v[i]` of a Vec or String call the impls here (`deref_mut`
+  and `index_mut` where the place is used mutably); `v[a..b]` goes through
+  Deref to the slice.
 - **Formatting.** Display and Debug for `String` (as `str`), Debug for
   `Vec<T>` (as a list) and Display and Debug for `Box<T>` (as `T`) are
   compiler-known. `host/impls.rs` has the rustc equivalents.
@@ -119,4 +118,6 @@ no heap block leaks; the shim catches double frees and size mismatches.
 `--bless` writes `NAME.stdout`/`NAME.outcome` in `rsc/tests/run-pass`'s
 format, ready for the step-4 corpus. `../std-tests/host/ext_check.rs`
 tests the extension traits against core, which method syntax can't do
-under rustc. `../std-tests/measure.py` gives the size.
+under rustc. `../std-tests/measure.py` gives the size. Hello's analysis
+heap peak: 363,725 bytes with std-lite at the Deref/Index impls (on plan
+ef40308; 359,115 before them).

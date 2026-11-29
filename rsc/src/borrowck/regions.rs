@@ -501,7 +501,9 @@ impl<'a> Gen<'_, 'a> {
         let nparams = slots_of(tcx, &fd.params);
         let nslots = nparams + places::nregions(tcx, fd.ret);
         let generic = fd.params.iter().chain([&fd.ret]).any(|&t| places::has_param(tcx, t));
-        if nslots == 0 && !generic && asc.is_none() && self.cx.sig(*f).is_none_or(|s| s.self_ty.is_none()) {
+        // A self type without region slots (`impl Acc`, which sema gives
+        // as Some((Acc, []))) has nothing to prove at the call.
+        if nslots == 0 && !generic && asc.is_none() && self.cx.sig(*f).is_none_or(|s| s.self_ty.as_ref().is_none_or(|(_, v)| v.is_empty())) {
             return;
         }
         let Some(sig) = self.cx.sig(*f).filter(|s| s.refs.len() == nslots as usize && s.refs.iter().all(|&l| l <= s.count))

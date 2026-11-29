@@ -6,6 +6,7 @@ use super::str::{decode_before, is_char_boundary};
 use super::vec::Vec;
 use super::clone::Clone;
 use super::cmp::{Eq, PartialEq};
+use super::ops::Deref;
 
 pub struct String {
     vec: Vec<u8>,
@@ -110,6 +111,13 @@ impl String {
             }
             self.vec.truncate(new_len)
         }
+    }
+}
+
+impl Deref for String {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
     }
 }
 
