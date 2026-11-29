@@ -72,7 +72,8 @@ struct Cx {
     /// Per row key, the block where that row is first the first row
     /// (rustc's `false_edge_start_block`): the target of the false edges
     /// from the leaf before it.
-    starts: alloc::collections::BTreeMap<Vec<u32>, Bb>,
+    /// (sorted by key: a Vec, not a BTreeMap, for the board's text)
+    starts: Vec<(Vec<u32>, Bb)>,
     /// The false edges made so far (from a leaf's pre-binding block, and
     /// from its guard's failure), their imaginary targets set once every
     /// start is known: the block and the leaf's key.
@@ -124,7 +125,7 @@ impl<'a> B<'a> {
                 fakes.push((l, p));
             }
         }
-        let mut cx = Cx { arm_bbs: Vec::new(), arm_locals: Vec::new(), fail: Fail::Error("E0004"), span: self.sp(scrut), fakes, work: 0, starts: alloc::collections::BTreeMap::new(), edges: Vec::new(), shadow: 0 };
+        let mut cx = Cx { arm_bbs: Vec::new(), arm_locals: Vec::new(), fail: Fail::Error("E0004"), span: self.sp(scrut), fakes, work: 0, starts: Vec::new(), edges: Vec::new(), shadow: 0 };
         let mut rows = Vec::new();
         for (i, a) in arms.iter().enumerate() {
             cx.arm_bbs.push(self.new_block());
@@ -156,7 +157,7 @@ impl<'a> B<'a> {
     /// A destructuring `let` (and `for`'s pattern): must not fail.
     pub fn irrefutable(&mut self, pat: PatId, place: Place, span: Sp) {
         let ok = self.new_block();
-        let mut cx = Cx { arm_bbs: alloc::vec![ok], arm_locals: alloc::vec![None], fail: Fail::Error("E0005"), span, fakes: Vec::new(), work: 0, starts: alloc::collections::BTreeMap::new(), edges: Vec::new(), shadow: 0 };
+        let mut cx = Cx { arm_bbs: alloc::vec![ok], arm_locals: alloc::vec![None], fail: Fail::Error("E0005"), span, fakes: Vec::new(), work: 0, starts: Vec::new(), edges: Vec::new(), shadow: 0 };
         self.match_failed = false;
         let rows = alloc::vec![Row { tests: alloc::vec![Test { place, pat, norm: false }], binds: Vec::new(), subs: Vec::new(), arm: 0, guard: None, key: alloc::vec![0], more: false }];
         self.compile(rows, &mut cx);
@@ -183,7 +184,7 @@ impl<'a> B<'a> {
     /// in a scope (`let`-`else`: not before its `else` block).
     pub fn refutable_binds(&mut self, pat: PatId, place: Place, else_bb: Bb, span: Sp) -> Vec<Local> {
         let ok = self.new_block();
-        let mut cx = Cx { arm_bbs: alloc::vec![ok], arm_locals: alloc::vec![None], fail: Fail::Goto(else_bb), span, fakes: Vec::new(), work: 0, starts: alloc::collections::BTreeMap::new(), edges: Vec::new(), shadow: 0 };
+        let mut cx = Cx { arm_bbs: alloc::vec![ok], arm_locals: alloc::vec![None], fail: Fail::Goto(else_bb), span, fakes: Vec::new(), work: 0, starts: Vec::new(), edges: Vec::new(), shadow: 0 };
         let rows = alloc::vec![Row { tests: alloc::vec![Test { place, pat, norm: false }], binds: Vec::new(), subs: Vec::new(), arm: 0, guard: None, key: alloc::vec![0], more: false }];
         self.compile(rows, &mut cx);
         self.false_edge_targets(&cx);
@@ -553,9 +554,9 @@ impl<'a> B<'a> {
     /// isn't an alternative inside it); the last leaf's, of an `if let` or
     /// `let else`, to the failure block, of a `match` or `let`, nowhere.
     fn false_edge_targets(&mut self, cx: &Cx) {
-        use core::ops::Bound::{Excluded, Unbounded};
         for (b, key) in cx.edges.iter() {
-            let next = cx.starts.range::<Vec<u32>, _>((Excluded(key), Unbounded)).find(|(k, _)| !k.starts_with(key)).map(|(_, &b)| b);
+            let after = cx.starts.partition_point(|x| x.0 <= *key);
+            let next = cx.starts[after..].iter().find(|(k, _)| !k.starts_with(key)).map(|&(_, b)| b);
             let next = next.or(match cx.fail {
                 Fail::Goto(f) => Some(f),
                 Fail::Error(_) => None,
@@ -609,13 +610,14 @@ impl<'a> B<'a> {
             // block for the false edges into it (the current one when
             // nothing is in it yet). The very first row's is never a
             // target.
-            if rows[0].key.iter().any(|&k| k != 0) && !cx.starts.contains_key(&rows[0].key) {
+            let at = cx.starts.binary_search_by(|x| x.0.cmp(&rows[0].key));
+            if let (true, Err(at)) = (rows[0].key.iter().any(|&k| k != 0), at) {
                 if self.sc.heads[self.cur.0 as usize].2 != 0 {
                     let b = self.new_block();
                     self.goto(b, cx.span);
                     self.cur = b;
                 }
-                cx.starts.insert(rows[0].key.clone(), self.cur);
+                cx.starts.insert(at, (rows[0].key.clone(), self.cur));
             }
             if rows[0].tests.is_empty() {
                 let r = rows.remove(0);

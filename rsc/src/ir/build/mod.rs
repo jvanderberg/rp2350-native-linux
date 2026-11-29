@@ -1080,22 +1080,6 @@ impl<'a> B<'a> {
                 let f = self.field_named(a, b"ptr");
                 (proj(&proj(&place, Proj::Field(f)), Proj::Deref), args[0])
             }
-            TyKind::Adt(a, args) if Some(a) == self.s.lang_vec || Some(a) == self.s.lang_string => {
-                // `*(v.ptr, v.len) as *mut [T]` (a String's through its Vec<u8>)
-                let (vplace, va, to) = if Some(a) == self.s.lang_vec {
-                    (place, a, self.ty(TyKind::Slice(args[0])))
-                } else {
-                    let f = self.field_named(a, b"vec");
-                    let vt = self.s.tcx.field_ty(a, &args, 0, f);
-                    let TyKind::Adt(va, _) = *self.s.tcx.kind(vt) else { return (place, ty) };
-                    (proj(&place, Proj::Field(f)), va, self.s.p.str_)
-                };
-                let (fp, fl) = (self.field_named(va, b"ptr"), self.field_named(va, b"len"));
-                let fat = self.ty(TyKind::RawPtr(Mutbl::Mut, to));
-                let ops = alloc::vec![Operand::Copy(proj(&vplace, Proj::Field(fp))), Operand::Copy(proj(&vplace, Proj::Field(fl)))];
-                let l = self.rv_temp(Rvalue::Aggregate(AggKind::FatPtr(fat), ops), fat, span);
-                (proj(&Place::local(l), Proj::Deref), to)
-            }
             _ => (proj(&place, Proj::Deref), ty),
         }
     }
@@ -1105,10 +1089,8 @@ impl<'a> B<'a> {
     /// the built-in or compiler-known derefs).
     fn overloaded_target(&mut self, ty: TyId, which: usize, pre: &[TyId]) -> Option<TyId> {
         match self.s.tcx.kind(ty) {
-            // Box's deref is built in (its Deref impl's body is `&**self`);
-            // Vec's and String's compiler-known until std-lite has the impls
+            // Box's deref is built in (its Deref impl's body is `&**self`)
             TyKind::Adt(a, _) if Some(*a) == self.s.lang_box && which == 0 => return None,
-            TyKind::Adt(a, _) if [self.s.lang_vec, self.s.lang_string].contains(&Some(*a)) && which == 0 && !self.has_ops_impl(ty, 0) => return None,
             TyKind::Adt(..) | TyKind::Param(_) => {}
             _ => return None,
         }
@@ -1127,11 +1109,6 @@ impl<'a> B<'a> {
         let bounds = self.s.fninfo[self.body.func.0 as usize].bounds.clone();
         let env = self.s.bound_closure(&bounds);
         self.s.select(ty, tr, pre, &env, 0).is_some()
-    }
-
-    fn has_ops_impl(&self, ty: TyId, which: usize) -> bool {
-        let Some(tr) = self.s.ops_traits[which] else { return false };
-        self.s.impls.iter().any(|im| im.tr == tr && crate::sema::traits::match_ty(&self.s.tcx, im.self_ty, ty, &mut alloc::vec![None; im.generics as usize]))
     }
 
     /// `*Trait::method(&place, extra..)` of std::ops trait `which`'s first
@@ -1164,8 +1141,6 @@ impl<'a> B<'a> {
         match self.s.tcx.kind(ty).clone() {
             TyKind::Ref(_, i) | TyKind::RawPtr(_, i) => i,
             TyKind::Adt(a, args) if Some(a) == self.s.lang_box => args[0],
-            TyKind::Adt(a, args) if Some(a) == self.s.lang_vec => self.ty(TyKind::Slice(args[0])),
-            TyKind::Adt(a, _) if Some(a) == self.s.lang_string => self.s.p.str_,
             _ => ty,
         }
     }
