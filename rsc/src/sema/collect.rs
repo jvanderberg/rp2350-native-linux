@@ -1093,12 +1093,9 @@ impl Sema {
                 // G13: the same supertrait's associated type at another bound
                 // on the type (`I: ExactSizeIterator + DoubleEndedIterator`'s
                 // Item): its parameter, or the type written there
-                let key = (self.assoc_origin(bs[i].tr, k), self.assoc_owner(&bs[i], k));
-                let same = (0..bs.len()).flat_map(|j| (0..bs[j].args.len()).map(move |q| (j, q))).find(|&(j, q)| {
-                    !matches!(*self.kind(bs[j].args[q]), TyKind::Param(HOLE..)) && (self.assoc_origin(bs[j].tr, q), self.assoc_owner(&bs[j], q)) == key
-                });
-                if let Some((j, q)) = same {
-                    bs[i].args[k] = bs[j].args[q];
+                let key = self.assoc_key(&bs[i], k);
+                if let Some(t) = bs.iter().flat_map(|b| (0..b.args.len()).map(move |q| (b, q))).find(|&(b, q)| !matches!(*self.kind(b.args[q]), TyKind::Param(HOLE..)) && self.assoc_key(b, q) == key).map(|(b, q)| b.args[q]) {
+                    bs[i].args[k] = t;
                     continue;
                 }
                 if *sc == parent {
@@ -1109,24 +1106,30 @@ impl Sema {
                 *n += 1;
                 bs[i].args[k] = p;
                 let name = self.traits[bs[i].tr as usize].assoc[(h - HOLE) as usize];
-                self.assoc_env.push((*sc, key.1, name, p));
+                self.assoc_env.push((*sc, key.2, name, p));
             }
         }
     }
 
-    /// The trait and argument position that trait argument `k` of `tr`, an
-    /// associated type, is declared at: its own, or a supertrait's.
-    fn assoc_origin(&self, tr: u32, k: usize) -> (u32, usize) {
-        let ti = &self.traits[tr as usize];
-        let want = TyKind::Param(1 + k as u32);
-        if k >= (ti.declared + ti.own_assoc) as usize {
-            for s in ti.supers.iter() {
-                if let (Some(j), TyKind::Param(0)) = (s.args.iter().position(|&a| *self.kind(a) == want), self.kind(s.ty)) {
-                    return self.assoc_origin(s.tr, j);
+    /// Bound `b`'s argument `k`, an associated type, as (the trait and
+    /// position it is declared at: its own, or a Self supertrait's; the
+    /// type it is of).
+    #[inline(never)]
+    fn assoc_key(&self, b: &Bound, k0: usize) -> (u32, usize, TyId) {
+        let (mut tr, mut k) = (b.tr, k0);
+        'up: loop {
+            let ti = &self.traits[tr as usize];
+            if k >= (ti.declared + ti.own_assoc) as usize {
+                for s in ti.supers.iter() {
+                    if let (Some(j), TyKind::Param(0)) = (s.args.iter().position(|&a| *self.kind(a) == TyKind::Param(1 + k as u32)), self.kind(s.ty)) {
+                        (tr, k) = (s.tr, j);
+                        continue 'up;
+                    }
                 }
             }
+            break;
         }
-        (tr, k)
+        (tr, k, self.assoc_owner(b, k0))
     }
 
     /// `T::Name` (ast type `t`) as a parameter's associated type, if it is one.
