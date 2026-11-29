@@ -1,0 +1,8 @@
+class: rsc-bloat
+signature: fn rs.S.fN over 64 KiB
+seed: 1040534 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of 48d33ca)
+detail: 0.0 s, largest fn rs.S3.f0 64 KiB, 13 KiB of source
+time: read 0 ms; peak memory 0 KiB
+time: analysis 3 ms, borrowck 1 ms; peak memory 0 KiB
+time: codegen 15 ms; 78 functions (78 through the LIR), text 79854 bytes, object 92040 bytes; peak memory 0 KiB
+

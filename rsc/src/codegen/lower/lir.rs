@@ -372,10 +372,23 @@ pub struct Scratch {
     /// the block a register was first seen in, and last defined in
     seen: Vec<u32>,
     defd: Vec<u32>,
-    /// per block, one bit per global register: defined in it (kill),
-    /// live into it (gen to begin with, then the dataflow's)
-    kill: Vec<u64>,
-    live_in: Vec<u64>,
+    /// sparse liveness ([`ranges`]): per global register, the blocks that
+    /// define it (2b + 0) and those it is live into from their own uses
+    /// (2b + 1); per block, its predecessors and the registers live out
+    /// of it (lo); all as CSR (x[x_at[k]..x_at[k + 1]], [`csr`]), built
+    /// from `pairs`
+    pairs: Vec<u64>,
+    du: Vec<u32>,
+    du_at: Vec<u32>,
+    pred: Vec<u32>,
+    pred_at: Vec<u32>,
+    lo: Vec<u32>,
+    lo_at: Vec<u32>,
+    /// per block, the global register last marked live into it, live
+    /// out of it and defined in it (3b, 3b + 1, 3b + 2); the blocks still
+    /// to walk back from
+    mark: Vec<u32>,
+    wl: Vec<u32>,
     /// ranges while they are built (backward): (from, to, the next range
     /// of the same register, higher up), from each register's head
     raw: Vec<(u32, u32, u32)>,
@@ -420,8 +433,15 @@ impl Scratch {
             + cap(&self.gv)
             + cap(&self.seen)
             + cap(&self.defd)
-            + cap(&self.kill)
-            + cap(&self.live_in)
+            + cap(&self.pairs)
+            + cap(&self.du)
+            + cap(&self.du_at)
+            + cap(&self.pred)
+            + cap(&self.pred_at)
+            + cap(&self.lo)
+            + cap(&self.lo_at)
+            + cap(&self.mark)
+            + cap(&self.wl)
             + cap(&self.raw)
             + cap(&self.head)
             + cap(&self.seg)
@@ -457,8 +477,10 @@ impl Scratch {
             for v in [&mut self.gidx, &mut self.gv, &mut self.seen, &mut self.defd, &mut self.head, &mut self.dep] {
                 *v = Vec::new();
             }
-            self.kill = Vec::new();
-            self.live_in = Vec::new();
+            self.pairs = Vec::new();
+            for v in [&mut self.du, &mut self.du_at, &mut self.pred, &mut self.pred_at, &mut self.lo, &mut self.lo_at, &mut self.mark, &mut self.wl] {
+                *v = Vec::new();
+            }
             self.raw = Vec::new();
             self.dd = Vec::new();
         }
@@ -586,72 +608,76 @@ fn ranges(s: &mut Scratch, nv: u32) {
             }
         }
     }
-    let w = (s.gv.len() + 63) / 64;
-    for x in [&mut s.kill, &mut s.live_in] {
+    // liveness, sparse: each global register is live into the blocks it
+    // is read in before any definition there, and from each block it is
+    // live into, back through predecessors that don't define it. The
+    // work is what is live, not blocks times registers (a dense bitset
+    // per block grows as the square of a function: a generated 400k-line
+    // body took a minute and hundreds of MiB)
+    let ng = s.gv.len();
+    for x in [&mut s.seen, &mut s.defd] {
         x.clear();
-        x.resize(w * nb, 0);
+        x.resize(ng, NONE);
     }
+    s.pairs.clear();
     for bi in 0..nb {
         let (f, t) = s.blocks[bi];
-        let row = bi * w;
-        let (gidx, gen, kill) = (&s.gidx, &mut s.live_in, &mut s.kill);
+        let b = bi as u32;
         for &o in &s.ops[s.ops_at[f as usize] as usize..s.ops_at[t as usize] as usize] {
-            {
-                let (g, def) = (gidx[(o >> 1) as usize], o & 1 != 0);
-                if g == NONE {
-                    continue;
+            let g = s.gidx[(o >> 1) as usize];
+            if g == NONE {
+                continue;
+            }
+            let (g, key) = (g as usize, (g as u64) << 32 | 2 * b as u64);
+            if o & 1 != 0 {
+                if s.defd[g] != b {
+                    s.defd[g] = b;
+                    s.pairs.push(key);
                 }
-                let (k, bit) = (row + g as usize / 64, 1u64 << (g % 64));
-                if def {
-                    kill[k] |= bit;
-                } else if kill[k] & bit == 0 {
-                    gen[k] |= bit;
+            } else if s.defd[g] != b && s.seen[g] != b {
+                s.seen[g] = b;
+                s.pairs.push(key + 1);
+            }
+        }
+    }
+    csr(&s.pairs, ng, &mut s.du_at, &mut s.du);
+    s.pairs.clear();
+    for bi in 0..nb {
+        for &x in &s.succ[s.succ_at[bi] as usize..s.succ_at[bi + 1] as usize] {
+            s.pairs.push((x as u64) << 32 | bi as u64);
+        }
+    }
+    csr(&s.pairs, nb, &mut s.pred_at, &mut s.pred);
+    s.mark.clear();
+    s.mark.resize(3 * nb, NONE);
+    s.pairs.clear();
+    for g in 0..ng {
+        let gg = g as u32;
+        s.wl.clear();
+        for &x in &s.du[s.du_at[g] as usize..s.du_at[g + 1] as usize] {
+            // a definition marks its block; a use is live into it
+            let b = x / 2;
+            s.mark[3 * b as usize + 2 - 2 * (x as usize & 1)] = gg;
+            if x & 1 != 0 {
+                s.wl.push(b);
+            }
+        }
+        let m = &mut s.mark;
+        while let Some(b) = s.wl.pop() {
+            for &p in &s.pred[s.pred_at[b as usize] as usize..s.pred_at[b as usize + 1] as usize] {
+                let q = 3 * p as usize;
+                if m[q + 1] != gg {
+                    m[q + 1] = gg;
+                    s.pairs.push((p as u64) << 32 | s.gv[g] as u64);
+                }
+                if m[q + 2] != gg && m[q] != gg {
+                    m[q] = gg;
+                    s.wl.push(p);
                 }
             }
         }
     }
-    // live_in = gen | (live_out & !kill), to a fixed point (backward):
-    // live_in starts as gen and only grows, so gen needn't be kept; the
-    // live_out of a block is its successors' live_in
-    while w == 1 {
-        // one word a block (64 global registers or fewer): the common case
-        let mut changed = false;
-        for bi in (0..nb).rev() {
-            let mut out = 0;
-            for &x in &s.succ[s.succ_at[bi] as usize..s.succ_at[bi + 1] as usize] {
-                out |= s.live_in[x as usize];
-            }
-            let inn = s.live_in[bi] | (out & !s.kill[bi]);
-            if inn != s.live_in[bi] {
-                changed = true;
-                s.live_in[bi] = inn;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    while w > 1 {
-        let mut changed = false;
-        for bi in (0..nb).rev() {
-            let (sa, sb) = (s.succ_at[bi] as usize, s.succ_at[bi + 1] as usize);
-            for k in 0..w {
-                let mut out = 0;
-                for &x in &s.succ[sa..sb] {
-                    out |= s.live_in[x as usize * w + k];
-                }
-                let i = bi * w + k;
-                let inn = s.live_in[i] | (out & !s.kill[i]);
-                if inn != s.live_in[i] {
-                    changed = true;
-                    s.live_in[i] = inn;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    csr(&s.pairs, nb, &mut s.lo_at, &mut s.lo);
     s.raw.clear();
     s.head.clear();
     s.head.resize(n, NONE);
@@ -675,17 +701,9 @@ fn ranges(s: &mut Scratch, nv: u32) {
     for bi in (0..nb).rev() {
         let (f, t) = s.blocks[bi];
         let (bf, bt) = (2 * f, 2 * t - 1);
-        let succ = &s.succ[s.succ_at[bi] as usize..s.succ_at[bi + 1] as usize];
-        for k in 0..w {
-            let mut m = 0;
-            for &x in succ {
-                m |= s.live_in[x as usize * w + k];
-            }
-            while m != 0 {
-                let b = m.trailing_zeros() as usize;
-                m &= m - 1;
-                add(raw, head, cnt, s.gv[k * 64 + b] as usize, bf, bt);
-            }
+        // live out: the whole block, cut at a definition below
+        for &v in &s.lo[s.lo_at[bi] as usize..s.lo_at[bi + 1] as usize] {
+            add(raw, head, cnt, v as usize, bf, bt);
         }
         for i in (f..t).rev() {
             let p = 2 * i;
@@ -732,6 +750,31 @@ fn ranges(s: &mut Scratch, nv: u32) {
     }
 }
 
+
+/// `pairs` (key << 32 | value, key < n) as CSR: the values of key k are
+/// val[at[k]..at[k + 1]], in the order they came (a counting sort).
+fn csr(pairs: &[u64], n: usize, at: &mut Vec<u32>, val: &mut Vec<u32>) {
+    at.clear();
+    at.resize(n + 1, 0);
+    for &p in pairs {
+        at[(p >> 32) as usize + 1] += 1;
+    }
+    for k in 0..n {
+        at[k + 1] += at[k];
+    }
+    val.clear();
+    val.resize(pairs.len(), 0);
+    for &p in pairs {
+        let k = (p >> 32) as usize;
+        val[at[k] as usize] = p as u32;
+        at[k] += 1;
+    }
+    // each at[k] is now the next key's start: shift back
+    for k in (0..n).rev() {
+        at[k + 1] = at[k];
+    }
+    at[0] = 0;
+}
 
 /// Whether two registers' ranges share a position.
 fn meet(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {

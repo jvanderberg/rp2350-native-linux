@@ -1,0 +1,13 @@
+true false true
+true false true
+true true false
+true false
+true false
+[1, 1, 2, 3, 4, 5, 6, 9]
+[] Err(0)
+["al", "bo", "cy"]
+[K(0, 'd'), K(1, 'b'), K(1, 'e'), K(2, 'a'), K(2, 'c')]
+dbeac
+Ok(4) Ok(3) Err(5)
+Err(0) Err(7)
+Ok(1)

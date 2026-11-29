@@ -3,7 +3,8 @@
 // programs beside this file can't reach these; this calls them by path
 // over many inputs. Built and run by ../run.sh.
 use stdlite::option::Option as SOption;
-use stdlite::slice::{SliceCopyExt, SliceExt};
+use stdlite::result::Result as SResult;
+use stdlite::slice::{SliceCopyExt, SliceEqExt, SliceExt, SliceOrdExt};
 use stdlite::str::StrExt;
 
 fn opt<T: Copy + PartialEq + std::fmt::Debug>(a: SOption<&T>, b: Option<&T>, what: &str) {
@@ -119,6 +120,72 @@ fn main() {
         if let Some(ch) = char::from_u32(c) {
             assert_eq!(stdlite::str::is_whitespace(c), ch.is_whitespace(), "{:x}", c);
         }
+    }
+    // SliceEqExt and SliceOrdExt: every small slice over a 3-letter
+    // alphabet (duplicates included), against core
+    let mut all: Vec<Vec<i32>> = vec![vec![]];
+    for _ in 0..5 {
+        let mut next = Vec::new();
+        for v in &all {
+            for x in 0..3 {
+                let mut w = v.clone();
+                w.push(x);
+                next.push(w);
+            }
+        }
+        all.extend(next.into_iter().filter(|w| w.len() <= 5));
+        all.sort();
+        all.dedup();
+    }
+    for v in &all {
+        let s: &[i32] = v;
+        for x in -1..4 {
+            assert_eq!(SliceEqExt::contains(s, &x), s.contains(&x), "contains {:?} {}", s, x);
+        }
+        for w in all.iter().filter(|w| w.len() <= 3) {
+            assert_eq!(SliceEqExt::starts_with(s, w), s.starts_with(w), "starts_with {:?} {:?}", s, w);
+            assert_eq!(SliceEqExt::ends_with(s, w), s.ends_with(w), "ends_with {:?} {:?}", s, w);
+        }
+        let mut a = v.clone();
+        let mut b = v.clone();
+        SliceOrdExt::sort(&mut a[..]);
+        b.sort();
+        assert_eq!(a, b, "sort {:?}", v);
+        for x in -1..4 {
+            let r = match SliceOrdExt::binary_search(&b[..], &x) {
+                SResult::Ok(i) => Ok(i),
+                SResult::Err(i) => Err(i),
+            };
+            assert_eq!(r, b.binary_search(&x), "binary_search {:?} {}", b, x);
+        }
+    }
+    // sort is stable: (key, tag) ordered by key only, against core's
+    #[derive(Clone, Copy, Debug)]
+    struct K(i32, i32);
+    impl PartialEq for K {
+        fn eq(&self, o: &K) -> bool {
+            self.0 == o.0
+        }
+    }
+    impl Eq for K {}
+    impl PartialOrd for K {
+        fn partial_cmp(&self, o: &K) -> Option<core::cmp::Ordering> {
+            Some(self.0.cmp(&o.0))
+        }
+    }
+    impl Ord for K {
+        fn cmp(&self, o: &K) -> core::cmp::Ordering {
+            self.0.cmp(&o.0)
+        }
+    }
+    for v in all.iter().filter(|v| v.len() >= 2) {
+        let ks: Vec<K> = v.iter().enumerate().map(|(i, &x)| K(x, i as i32)).collect();
+        let mut a = ks.clone();
+        let mut b = ks.clone();
+        SliceOrdExt::sort(&mut a[..]);
+        b.sort();
+        let tags = |k: &[K]| k.iter().map(|k| (k.0, k.1)).collect::<Vec<_>>();
+        assert_eq!(tags(&a), tags(&b), "stable sort {:?}", v);
     }
     println!("ext_check ok");
 }

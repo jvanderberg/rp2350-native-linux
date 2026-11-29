@@ -5,7 +5,7 @@ pub use super::boxed::Box;
 pub use super::mem::drop;
 pub use super::option::Option::{self, None, Some};
 pub use super::result::Result::{self, Err, Ok};
-pub use super::slice::{SliceCopyExt, SliceExt};
+pub use super::slice::{SliceCopyExt, SliceEqExt, SliceExt, SliceOrdExt};
 pub use super::str::StrExt;
 pub use super::string::String;
 pub use super::vec::Vec;

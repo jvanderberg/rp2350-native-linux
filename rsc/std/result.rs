@@ -4,6 +4,7 @@
 use super::fmt::Debug;
 use super::intrinsics::{panic_expect_err, panic_unwrap_err, panic_unwrap_err_ok};
 use super::option::Option::{self, None, Some};
+use super::default::Default;
 use self::Result::{Err, Ok};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -70,6 +71,16 @@ impl<T, E> Result<T, E> {
         match self {
             Ok(x) => Ok(x),
             Err(_) => res,
+        }
+    }
+}
+
+impl<T: Default, E> Result<T, E> {
+    /// The value, or `T::default()` for an error (the error dropped).
+    pub fn unwrap_or_default(self) -> T {
+        match self {
+            Ok(x) => x,
+            Err(_) => T::default(),
         }
     }
 }

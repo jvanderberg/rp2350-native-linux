@@ -1,3 +1,4 @@
+//@ max-text: 19020
 struct S1 {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
