@@ -174,6 +174,21 @@ Board text (measured where marked, otherwise estimated):
 | embedded std source gone | **−20.2 KiB** (measured: 20239 bytes squeezed, as embedded today; raw 28451) |
 | **net** | **about −6 to −9 KiB now** |
 
+**As built** (board text, `build.sh --board`):
+
+| step | text | delta |
+|---|---:|---:|
+| before (rsc/lower 574f3a7) | 588876 | |
+| H's sema import merged (decoder 3848 B; the reader reachable) | 600084 | +11208 |
+| the driver reads std.rmeta, links libstd.a | 602584 | +2500 |
+| embedded std source out of the board build | 575828 | −26756 |
+| **net** | | **−13048 B (−12.7 KiB)** |
+
+More came out than the source's 20.2 KiB: on the board nothing parses
+std any more, so what only that did is gone too. The host keeps the
+source (`-Z build-std` compiles it, and `-Z std=source` for one step).
+std.rmeta is 52896 B (with sema's section) and libstd.a 15888 B today.
+
 Step 4 measured +42 KiB for embedded std. That figure includes the
 compiler code that came with it (the prelude, lang items, lazy bodies),
 which stays. Only the source goes, at about 0.7 bytes of board text per
