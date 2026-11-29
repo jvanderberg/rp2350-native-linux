@@ -200,6 +200,7 @@ class Ctx:
         self.budget = budget
         self.no_move = 0  # >0: no moves (format arguments, guards)
         self.local_fns = []  # fn items in this body
+        self.temps = 0  # `&D {..}` temporaries made so far
 
     def fresh(self, p="v"):
         self.n += 1
@@ -210,6 +211,7 @@ class Gen:
     def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False, known_triggers=False):
         self.r = random.Random(seed)
         self.qpath = qpath  # <T as Trait>::f (rsc: "a qualified path is not supported")
+        self.nest = 0  # expr calls in progress
         self.known_triggers = known_triggers  # generate what triggers the reported, unfixed bugs
         self.drop = random.Random(seed ^ 0x5eed).random() < 0.5 if drop is None else drop
         # nesting: expression depth, loop nesting (a separate stream keeps the other choices per seed)
@@ -438,8 +440,9 @@ class Gen:
         if c == "if":
             cnd, _ = self.bool_expr(env, ctx, 2)
             a = self.nc_expr(t, env, ctx, d + 1)
+            t0 = ctx.temps
             b = self.nc_expr(t, env, ctx, d + 1)
-            return "if %s { %s } else { %s }" % (cnd, a, b)
+            return self.if_text(cnd, a, b, ctx.temps > t0)[1:-1]
         return self.nc_lit(t, env, ctx)
 
     def s_nc_let(self, env, ctx, ind):
@@ -1054,12 +1057,25 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             return self.pick(ps)[0]
         return None
 
+    NEST_MAX = 24
+
     def expr(self, t, env, ctx, d=0, suffix=True):
         """An expression of type t. suffix: literal leaves need a type suffix."""
+        # d restarts in literal fields and call arguments, so the nesting of expr calls
+        # is bounded on its own: past NEST_MAX only leaves (rsc allows 256 levels)
+        self.nest += 1
+        try:
+            return self._expr(t, env, ctx, d, suffix)
+        finally:
+            self.nest -= 1
+
+    def _expr(self, t, env, ctx, d, suffix):
         if self.const_mode:
             return self.lit_expr(t, env, ctx, suffix), False
         if is_nc(t):
             return self.nc_expr(t, env, ctx, d), True
+        if self.nest > self.NEST_MAX:
+            return self.leaf(t, env, ctx, suffix)
         if d < self.edepth - 1 and self.chance(0.03):
             lab = ctx.fresh("'b")
             cnd, co = self.bool_expr(env, ctx, d + 1)
@@ -1188,8 +1204,9 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         if c == "if":
             cnd, co = self.bool_expr(env, ctx, d + 1)
             a, ao = self.expr(t, env, ctx, d + 1, True)
+            t0 = ctx.temps
             b, bo = self.expr(t, env, ctx, d + 1, True)
-            return "(if %s { %s } else { %s })" % (cnd, a, b), co or ao or bo
+            return self.if_text(cnd, a, b, ctx.temps > t0), co or ao or bo
         if c == "match":
             return self.match_expr(t, env, ctx, d)
         if c == "helper":
@@ -1272,8 +1289,9 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         if c == "if":
             cnd, co = self.bool_expr(env, ctx, d + 1)
             a, ao = self.expr(t, env, ctx, d + 1, True)
+            t0 = ctx.temps
             b, bo = self.expr(t, env, ctx, d + 1, True)
-            return "(if %s { %s } else { %s })" % (cnd, a, b), co or ao or bo
+            return self.if_text(cnd, a, b, ctx.temps > t0), co or ao or bo
         return self.match_expr(t, env, ctx, d)
 
     def cmp_ty(self):
@@ -1334,8 +1352,9 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         if c == "if":
             cnd, co = self.bool_expr(env, ctx, d + 1)
             a, ao = self.expr("char", env, ctx, d + 1)
+            t0 = ctx.temps
             b, bo = self.expr("char", env, ctx, d + 1)
-            return "(if %s { %s } else { %s })" % (cnd, a, b), co or ao or bo
+            return self.if_text(cnd, a, b, ctx.temps > t0), co or ao or bo
         if c == "call":
             r = self.call_expr("char", env, ctx, d)
             if r:
@@ -1353,8 +1372,9 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         if c == "if":
             cnd, co = self.bool_expr(env, ctx, d + 1)
             a, ao = self.expr(t, env, ctx, d + 1, True)
+            t0 = ctx.temps
             b, bo = self.expr(t, env, ctx, d + 1, True)
-            return "(if %s { %s } else { %s })" % (cnd, a, b), co or ao or bo
+            return self.if_text(cnd, a, b, ctx.temps > t0), co or ao or bo
         if c == "match" and t != "str":
             return self.match_expr(t, env, ctx, d)
         if t == "str" and c == "match":
@@ -1703,6 +1723,13 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             return None, None
         return self.pick(cands)
 
+    def if_text(self, cnd, a, b, temp_in_b):
+        """An if expression; with a temporary in the else branch, a match (bug 9: rsc drops
+        an else block's tail temporaries at the end of the statement)."""
+        if temp_in_b and not self.known_triggers:
+            return "(match %s { true => %s, false => %s })" % (cnd, a, b)
+        return "(if %s { %s } else { %s })" % (cnd, a, b)
+
     def ref_arg(self, pt, env, ctx):
         k = kind(pt)
         inner = pt[1]
@@ -1715,6 +1742,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             if ps and self.chance(0.85):
                 return self.pick(ps)
             if is_nc(inner):
+                ctx.temps += 1
                 return "&%s" % self.nc_lit(inner, env, ctx)
             return "&%s" % self.expr(inner, env, ctx, 2, True)[0] if kind(inner) not in ("en", "opt", "res", "st", "tup", "arr") \
                 else "&%s" % self.lit_expr(inner, env, ctx, True)

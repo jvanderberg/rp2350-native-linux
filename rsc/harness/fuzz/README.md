@@ -29,7 +29,9 @@ another branch's build.
 Known bugs: `KNOWN` in fuzz.py lists reported, unfixed bugs common
 enough to hide others (name, class, signature regex), and gen.py stops
 generating their triggers unless `--known-triggers`. Both are retired
-when the fix is merged.
+when the fix is merged. So far: an `if` expression whose `else` branch makes a
+`&D {..}` temporary becomes `match c { true => a, false => b }` (bug 9:
+rsc drops the else block's tail temporaries at the end of the statement).
 
 ## How a batch runs
 
@@ -78,6 +80,8 @@ each).
 | `wrong-outcome` | the status class or the panic location differs |
 | `wrong-output` | stdout differs |
 | `gen-invalid` | rustc rejects the program: a generator bug, saved unreduced |
+| `known` | a known, unfixed bug's signature (`KNOWN`); counted only |
+| `limit` | one of rsc's documented limits (`LIMITS`: 256 levels of nesting); counted only |
 
 ## found/
 
