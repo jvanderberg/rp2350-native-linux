@@ -261,6 +261,8 @@ pub struct Ck<'a> {
     neg_lits: Vec<ExprId>,
     /// Inside `unsafe` (a block, an `unsafe fn`'s body): E0133's.
     unsafe_depth: u32,
+    /// The target of the `as` whose operand is being checked (G34).
+    cast_to: Option<TyId>,
     lits: Vec<ExprId>,
     errors0: u32,
     /// Checking a call's arguments (reborrows there are two-phase).
@@ -436,6 +438,7 @@ impl<'a> Ck<'a> {
             loops: Vec::new(),
             neg_lits: Vec::new(),
             unsafe_depth: in_unsafe,
+            cast_to: None,
             lits: Vec::new(),
             errors0,
             in_args: false,
@@ -875,8 +878,12 @@ impl<'a> Ck<'a> {
                         }
                         // its `()` is the coercion target's (a closure's
                         // return, G27: `|x| { if x > 0 {} }`)
+                        // (E0308 when it already isn't: `'b: { if c { break 'b
+                        // 1u8; } }`)
                         if let Some(t) = target {
-                            self.unify(t, p.unit);
+                            if !self.unify(t, p.unit) {
+                                self.mismatch(sp, t, p.unit);
+                            }
                         }
                         p.unit
                     }
@@ -1538,7 +1545,8 @@ impl<'a> Ck<'a> {
                 p.bool_
             }
             _ => {
-                let ta = self.expr(a, exp);
+                // (not an `as` target's hint: G34)
+                let ta = self.expr(a, exp.filter(|&t| Some(t) != self.cast_to));
                 let ta = self.deref_scalar(a, ta);
                 match super::bin_which(op, false) {
                     Some(w) if self.overloadable(ta) => {
@@ -1951,20 +1959,18 @@ impl<'a> Ck<'a> {
 
     fn cast(&mut self, e: ExprId, x: ExprId, ty: ast::TyId) -> TyId {
         let to = self.s.resolve_ty(self.ast, ty, self.scope, self.self_ty, self.file, Some(&mut self.inf));
-        // the target is a hint to a literal operand only (`300 as u8` is a
-        // u8, `-1 as u8` E0600; rustc's ExpectCastableToType), never to an
-        // operation's
-        // operands: `(3 - d) as u8` with `d: i32` (G34)
-        let lit = match self.ast[self.peel(x)].kind {
-            ExprKind::Unary(AU::Neg, y) => self.peel(y),
-            _ => self.peel(x),
-        };
-        let hint = match (self.kind_of(to), self.ast[lit].kind) {
-            (Some(TyKind::Int(_)), ExprKind::Lit(ast::Lit { kind: LitKind::Int, .. })) => Some(to),
-            (Some(TyKind::Float(_)), ExprKind::Lit(ast::Lit { kind: LitKind::Float, .. })) => Some(to),
+        let hint = match self.kind_of(to) {
+            Some(TyKind::Int(_)) => Some(to),
+            Some(TyKind::Float(_)) if matches!(self.ast[x].kind, ExprKind::Lit(ast::Lit { kind: LitKind::Float, .. })) => Some(to),
             _ => None,
         };
+        // the target is a hint (rustc's ExpectCastableToType): to a literal
+        // (`300 as u8` is a u8, `-1 as u8` E0600), a block's tail, an arm,
+        // but not to a binary operation's operands (`binary`): `(3 - d) as
+        // u8` with `d: i32` (G34)
+        let outer = core::mem::replace(&mut self.cast_to, hint);
         let from = self.expr(x, hint);
+        self.cast_to = outer;
         // `h.run(5u8) as u64`: a bound's projection decides `?R` first
         self.settle(from);
         let f = self.sh(from);

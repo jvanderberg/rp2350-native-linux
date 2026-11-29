@@ -635,6 +635,19 @@ impl Sema {
             let file = self.scope_file(sc);
             self.use_tree(ast, u, sc, None, None, file, true);
         }
+        // the consts' types first: an alias's array length may name one
+        // (`type Row = [u8; N]`, G33; an alias is resolved on first use)
+        let consts = core::mem::take(&mut pend.consts);
+        for &(it, c, sc, self_ty) in consts.iter() {
+            let item = ast[it];
+            let ty = match item.kind {
+                ItemKind::Const(t, _) | ItemKind::Static(_, t, _) => t,
+                _ => continue,
+            };
+            let file = self.scope_file(sc);
+            let t = self.resolve_ty(ast, ty, sc, self_ty, file, None);
+            self.consts[c.0 as usize].ty = t;
+        }
         // the aliases: each resolved, then named by its type everywhere
         // (a use copied its Def)
         if !self.aliases.is_empty() {
@@ -651,17 +664,6 @@ impl Sema {
                     }
                 }
             }
-        }
-        let consts = core::mem::take(&mut pend.consts);
-        for &(it, c, sc, self_ty) in consts.iter() {
-            let item = ast[it];
-            let ty = match item.kind {
-                ItemKind::Const(t, _) | ItemKind::Static(_, t, _) => t,
-                _ => continue,
-            };
-            let file = self.scope_file(sc);
-            let t = self.resolve_ty(ast, ty, sc, self_ty, file, None);
-            self.consts[c.0 as usize].ty = t;
         }
         let adts = core::mem::take(&mut pend.adts);
         // each trait's parameter count, `= Self` defaults and associated
