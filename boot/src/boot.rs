@@ -9,7 +9,8 @@
 //!   the stock CPU speed.
 //! - SCRATCH1, a request for the next boot: `REQ_SETUP` (Linux's `reboot
 //!   config`, /proc/rp2350/next_boot) opens setup; `REQ_NO_COUNTDOWN`
-//!   (setup, after saving) skips the countdown once.
+//!   (setup, after saving) skips the countdown once; `REQ_BOOTSEL` (`reboot
+//!   bootsel`) goes to the bootrom's USB BOOTSEL mode (`bootsel_if_requested`).
 //!
 //! linux/mach-rp2350/board.c has the same values.
 //!
@@ -30,6 +31,7 @@ const BOOTS_MAGIC: u32 = 0xb007_0000;
 const BOOTS_MASK: u32 = 0xffff_0000;
 pub const REQ_SETUP: u32 = 0x5345_5455; // "UTES"
 pub const REQ_NO_COUNTDOWN: u32 = 0x534b_4950; // "PIKS"
+pub const REQ_BOOTSEL: u32 = 0x4c45_5342; // "BSEL"
 /// Failed boots in a row after which setup opens.
 pub const FAILED_BOOTS_MAX: u32 = 2;
 
@@ -61,6 +63,15 @@ pub fn failed_boots() -> u32 {
 
 pub fn set_failed_boots(n: u32) {
     wr(POWMAN_SCRATCH0, BOOTS_MAGIC | n.min(0xffff));
+}
+
+/// Linux asked for BOOTSEL (`reboot bootsel`): the bootrom's USB mass
+/// storage and picotool, from the stub's first steps.
+pub fn bootsel_if_requested() {
+    if rd(POWMAN_SCRATCH1) == REQ_BOOTSEL {
+        wr(POWMAN_SCRATCH1, 0);
+        crate::board::reboot_to_bootsel();
+    }
 }
 
 /// The request for this boot, taken (cleared) as it is read.

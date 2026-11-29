@@ -19,7 +19,8 @@ cache, tmpfs, FDPIC programs' data, and the ATRANS pool.
 | Address | Contents |
 |---|---|
 | 0x20000000–0x2003BFFF | The kernel's hot code (`.sram.text`, 236 KiB with its veneers), copied from flash at boot |
-| 0x2003C000–0x20067FFF | `sram-text` (mtd0, 176 KiB) |
+| 0x2003C000–0x20067FFF | `sram-text` (mtd0, 176 KiB), or with the HDMI display on 0x2003C000–0x20057FFF (112 KiB) |
+| 0x20058000–0x20067FFF | With the HDMI display on: its area (`boot/glass/src/area.rs`, [display.md](display.md)): Linux's text grid and font, core 1's DMA list and scanlines |
 | 0x20068000–0x2006BFFF | The I/O area shared with core 1 (`rp2350-io.h`): control blocks, the two network rings, the SD read slots, the flash page buffer and stack |
 | 0x2006C000–0x2007FFFF | The boot stub's RAM (80 KiB): its data, core 1's SRAM code, core 1's stack, core 0's stack before Linux |
 | 0x20080000–0x20081FFF | SRAM8/9: the console rings |

@@ -1,0 +1,7 @@
+[package]
+name = "usbhost"
+version = "0.1.0"
+edition = "2024"
+description = "A small USB host for the boot stub's core 1: enumeration, hubs and boot-protocol keyboards, over a bus the stub provides (../src/usb_host.rs)"
+
+[dependencies]

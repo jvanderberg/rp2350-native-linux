@@ -76,7 +76,27 @@ const PIO_GPIOBASE: usize = PIO0 + 0x168;
 /// Atomic set / clear register aliases.
 const SET: usize = 0x2000;
 const CLR: usize = 0x3000;
-const FSTAT_RXFULL0: u32 = 1 << 0;
+
+// The DMA channel that drains the state machine's RX FIFO during a read:
+// a read the CPU drains stalls the state machine with the clock high when
+// the CPU falls behind, and in high-speed mode the chip moves on a bit
+// (see `PioSpi::read`); core 1 can be away for up to a block's time in
+// the display's NMI. Channels 0 and 1 are the display's (glass::list),
+// 12-15 Linux's (rp2350-pio-dma).
+const DMA_CH: usize = 2;
+const DMA_BASE: usize = 0x5000_0000 + 0x40 * DMA_CH;
+const DMA_READ_ADDR: usize = DMA_BASE;
+const DMA_WRITE_ADDR: usize = DMA_BASE + 0x04;
+const DMA_TRANS_COUNT: usize = DMA_BASE + 0x08;
+const DMA_CTRL_TRIG: usize = DMA_BASE + 0x0c;
+const DMA_CHAN_ABORT: usize = 0x5000_0464;
+/// CTRL: enable, words, write address increments, paced by PIO0 SM0's RX
+/// FIFO (DREQ 4), chained to itself (no chain), no interrupt.
+const DMA_RX_CTRL: u32 = 1 | 2 << 2 | 1 << 6 | 4 << 17 | (DMA_CH as u32) << 13 | 1 << 23;
+const DMA_BUSY: u32 = 1 << 26;
+const RESETS: usize = 0x4002_0000;
+const RESET_DONE: usize = RESETS + 0x08;
+const RESET_DMA: u32 = 1 << 2;
 const FSTAT_RXEMPTY0: u32 = 1 << 8;
 const FSTAT_TXFULL0: u32 = 1 << 16;
 
@@ -90,12 +110,12 @@ const XFER_TIMEOUT_MS: u32 = 20;
 
 #[inline(always)]
 fn rd(a: usize) -> u32 {
-    // SAFETY: a PIO0 or SIO register.
+    // SAFETY: a PIO0, SIO, DMA or RESETS register.
     unsafe { read_volatile(a as *const u32) }
 }
 #[inline(always)]
 fn wr(a: usize, v: u32) {
-    // SAFETY: PIO0 register.
+    // SAFETY: a PIO0, DMA channel 2 or RESETS register.
     unsafe { write_volatile(a as *mut u32, v) }
 }
 
@@ -129,6 +149,10 @@ impl PioSpi {
         cs: u8,
     ) -> Self {
         let div = sys_hz.div_ceil(PIO_HZ_MAX);
+        // the DMA block, for reads (out of reset only: the display may
+        // already be using it)
+        wr(RESETS + CLR, RESET_DMA);
+        while rd(RESET_DONE) & RESET_DMA == 0 {}
         // cyw43-pio picks its program by PIO clock; below 75 MHz it is this
         // one ("low speed").
         let program = pio::pio_asm!(
@@ -299,22 +323,36 @@ impl PioSpi {
     fn read(&mut self, cmd: u32, read: &mut [u32]) -> u32 {
         self.start(31, read.len() as u32 * 32 + 32 - 1);
         let deadline = io::now_us() + self.timeout_us;
+        // the words read go by DMA, so the FIFO is drained even while core
+        // 1 is away; the status word after them, by the CPU (one word
+        // can't fill the FIFO)
+        if !read.is_empty() {
+            wr(DMA_READ_ADDR, PIO_RXF0 as u32);
+            wr(DMA_WRITE_ADDR, read.as_mut_ptr() as u32);
+            wr(DMA_TRANS_COUNT, read.len() as u32);
+            wr(DMA_CTRL_TRIG, DMA_RX_CTRL);
+        }
         if !self.push(deadline, cmd) {
+            self.dma_abort();
             return 0;
         }
-        for r in read.iter_mut() {
-            if rd(PIO_FSTAT) & FSTAT_RXFULL0 != 0 {
-                self.rx_full = self.rx_full.wrapping_add(1);
-            }
-            match self.pull(deadline) {
-                Some(w) => *r = w,
-                None => return 0,
-            }
+        if !read.is_empty() && !self.wait(deadline, || rd(DMA_CTRL_TRIG) & DMA_BUSY == 0) {
+            self.dma_abort();
+            return 0;
         }
+        // the DMA's writes to `read` before the CPU looks at it
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         self.rx_words = self.rx_words.wrapping_add(read.len() as u32);
         io::wr(io::DBG_SPI_RXFULL, self.rx_full);
         io::wr(io::DBG_SPI_WORDS, self.rx_words);
         self.pull(deadline).unwrap_or(0)
+    }
+
+    /// Stop the read DMA (a transfer that timed out).
+    #[inline(always)]
+    fn dma_abort(&mut self) {
+        wr(DMA_CHAN_ABORT, 1 << DMA_CH);
+        while rd(DMA_CHAN_ABORT) & (1 << DMA_CH) != 0 {}
     }
 }
 

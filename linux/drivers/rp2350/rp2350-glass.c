@@ -1,0 +1,690 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * RP2350 HDMI glass terminal: a VT console driver (struct consw) for the
+ * text display core 1 draws (boot/src/video.rs, boot/glass/).
+ *
+ * The VT layer keeps each console's screen buffer in RAM; this driver
+ * mirrors the console on view into the display area's grid, cell for
+ * cell (a VT cell is already what core 1 draws: glyph, VGA colours,
+ * blink), and loads the font into the area. Core 1 turns grid and font
+ * into scanlines 60-odd times a second; nothing here waits for it.
+ *
+ * The font: one for all consoles, at most 16x32 and 256 glyphs, from the
+ * kernel's compiled-in fonts (lib/fonts: VGA8x16 by default) by name, or
+ * any a program loads with KDFONTOP (setfont). The grid is as many cells
+ * of it as fit the mode, centred, at most 8192:
+ *
+ *   rp2350_glass.font=TER16x32                  (kernel command line)
+ *   echo 10x18 > /sys/module/rp2350_glass/parameters/font
+ *   cat /sys/module/rp2350_glass/parameters/fonts   (what this kernel has)
+ *
+ * The mode: setup's (boot_mode) at boot; core 1 changes it when asked (all
+ * the modes run at the one CPU speed), or turns the display off (0) and
+ * on again. The grid is refitted to the new size; off, it stays as it is.
+ *
+ *   cat /sys/module/rp2350_glass/parameters/modes   (number, size, refresh)
+ *   echo 4 > /sys/module/rp2350_glass/parameters/mode
+ *
+ * The display area: rp2350-glass.h. Core 1 writes its magic once the
+ * display runs; without it there is no display (probe fails).
+ */
+
+#include <linux/console.h>
+#include <linux/consolemap.h>
+#include <linux/delay.h>
+#include <linux/font.h>
+#include <linux/io.h>
+#include <linux/jiffies.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/vt_kern.h>
+#include <linux/selection.h>
+
+#include "rp2350-glass.h"
+
+static const struct consw glass_con;
+
+static struct glass {
+	void *base;		/* the shared part of the area (normal SRAM) */
+	u16 *grid;
+	u16 *font;
+	unsigned int width, height;	/* the mode, pixels */
+	unsigned int cw, ch;	/* the cell */
+	unsigned int cols, rows;
+	struct vc_data *fg;	/* the console on view */
+	u8 palette[16];
+	unsigned int mode, boot_mode;	/* setup's numbers; 0 off */
+	unsigned int nmodes;
+	bool up;
+} g;
+
+/*
+ * How long a new mode shows the test pattern (glass_change_mode), in ms.
+ * 1000 was enough between two settled modes, not for the mode glassmode
+ * sets at boot while the card was still taking setup's.
+ */
+static unsigned int pattern_ms = 2500;
+module_param(pattern_ms, uint, 0644);
+MODULE_PARM_DESC(pattern_ms, "how long a new mode shows the test pattern first, ms");
+
+/* one mode change at a time */
+static DEFINE_MUTEX(mode_lock);
+
+static char font_name[32] = "VGA8x16";
+
+/*
+ * The nearest RGB332 colour (boot/glass/src/render.rs, rgb332): red and
+ * green 0, 32, .. 224, blue 0, 64, 128, 192. Rounded: truncating made VGA's
+ * blue a dark navy and its greys yellow.
+ */
+#define RGB332_LEVEL(v, step, max)	((((v) + (step) / 2) / (step)) > (max) ? (max) : (((v) + (step) / 2) / (step)))
+#define RGB332(r, g, b)	(RGB332_LEVEL(r, 32, 7) << 5 | RGB332_LEVEL(g, 32, 7) << 2 | RGB332_LEVEL(b, 64, 3))
+
+/* the VGA text palette, by attribute colour (blue bit 0) */
+static const u8 vga_palette[16] = {
+	RGB332(0, 0, 0),	RGB332(0, 0, 170),	RGB332(0, 170, 0),	RGB332(0, 170, 170),
+	RGB332(170, 0, 0),	RGB332(170, 0, 170),	RGB332(170, 85, 0),	RGB332(170, 170, 170),
+	RGB332(85, 85, 85),	RGB332(85, 85, 255),	RGB332(85, 255, 85),	RGB332(85, 255, 255),
+	RGB332(255, 85, 85),	RGB332(255, 85, 255),	RGB332(255, 255, 85),	RGB332(255, 255, 255),
+};
+
+static void glass_wr(unsigned int off, u32 v)
+{
+	WRITE_ONCE(*(u32 *)(g.base + off), v);
+}
+
+static u32 glass_rd(unsigned int off)
+{
+	return READ_ONCE(*(u32 *)(g.base + off));
+}
+
+static void glass_put_palette(void)
+{
+	int i;
+
+	for (i = 0; i < 4; i++)
+		glass_wr(RP_GLASS_PALETTE_OFF + 4 * i, g.palette[4 * i] | g.palette[4 * i + 1] << 8 |
+			 g.palette[4 * i + 2] << 16 | g.palette[4 * i + 3] << 24);
+}
+
+/* the grid for a cell of cw x ch: as many as fit, at most the area's */
+static void glass_fit(unsigned int cw, unsigned int ch, unsigned int *cols, unsigned int *rows)
+{
+	*cols = g.width / cw;
+	*rows = g.height / ch;
+	if (*cols * *rows > RP_GLASS_GRID_CELLS)
+		*rows = RP_GLASS_GRID_CELLS / *cols;
+}
+
+/* The grid refitted to the font and the mode, cleared, then every console
+ * of this driver resized to it. Under console_lock. */
+static void glass_refit(void)
+{
+	unsigned int i;
+
+	glass_fit(g.cw, g.ch, &g.cols, &g.rows);
+	for (i = 0; i < RP_GLASS_GRID_CELLS; i++)
+		WRITE_ONCE(g.grid[i], 0x0720);
+	glass_wr(RP_GLASS_GRID_SIZE_OFF, g.cols | g.rows << 16);
+	glass_wr(RP_GLASS_CELL_OFF, g.cw | g.ch << 8);
+	glass_wr(RP_GLASS_OWNER_OFF, 1);
+
+	for (i = 0; i < MAX_NR_CONSOLES; i++) {
+		struct vc_data *vc = vc_cons[i].d;
+
+		if (!vc || vc->vc_sw != &glass_con)
+			continue;
+		vc->vc_font.width = g.cw;
+		vc->vc_font.height = g.ch;
+		vc->vc_font.charcount = RP_GLASS_FONT_GLYPHS;
+		vc->vc_cell_height = g.ch;
+		vc->vc_scan_lines = g.height;
+		vc_resize(vc, g.cols, g.rows);
+		/* the same size: no redraw from the resize, but the grid was cleared */
+		if (con_is_visible(vc))
+			update_screen(vc);
+	}
+}
+
+/*
+ * Font data as the VT layer and lib/fonts have it: `count` glyphs of
+ * `vpitch` rows of DIV_ROUND_UP(w, 8) bytes, the leftmost pixel in a
+ * byte's top bit.
+ */
+static int glass_check_font(unsigned int w, unsigned int h, unsigned int count)
+{
+	unsigned int cols, rows;
+
+	if (!w || w > RP_GLASS_CELL_W_MAX || !h || h > RP_GLASS_CELL_H_MAX || !count ||
+	    count > RP_GLASS_FONT_GLYPHS)
+		return -EINVAL;
+	glass_fit(w, h, &cols, &rows);
+	if (!cols || !rows)
+		return -EINVAL;
+	return 0;
+}
+
+/* The font into the area and the grid's new shape, then every console of
+ * this driver resized to it. Under console_lock. */
+static int glass_set_font(const u8 *data, unsigned int w, unsigned int h, unsigned int count,
+			  unsigned int vpitch)
+{
+	unsigned int pitch = DIV_ROUND_UP(w, 8), gl, r;
+	int rc = glass_check_font(w, h, count);
+
+	if (rc)
+		return rc;
+	for (gl = 0; gl < RP_GLASS_FONT_GLYPHS; gl++) {
+		u16 *dst = g.font + gl * RP_GLASS_FONT_ROWS;
+
+		for (r = 0; r < RP_GLASS_FONT_ROWS; r++) {
+			u16 bits = 0;
+
+			if (gl < count && r < h) {
+				const u8 *row = data + (gl * vpitch + r) * pitch;
+
+				bits = pitch > 1 ? row[0] << 8 | row[1] : row[0] << 8;
+			}
+			WRITE_ONCE(dst[r], bits);
+		}
+	}
+	g.cw = w;
+	g.ch = h;
+	glass_refit();
+	return 0;
+}
+
+static int glass_set_font_desc(const struct font_desc *f)
+{
+	if (!f)
+		return -ENOENT;
+	return glass_set_font(f->data, f->width, f->height, f->charcount ? f->charcount : 256, f->height);
+}
+
+/* ---- the console driver ------------------------------------------------------ */
+
+static const char *glass_startup(void)
+{
+	return "rp2350-glass";
+}
+
+static void glass_init(struct vc_data *vc, bool init)
+{
+	vc->vc_can_do_color = 1;
+	vc->vc_complement_mask = 0x7700;
+	vc->vc_hi_font_mask = 0;
+	vc->vc_font.width = g.cw;
+	vc->vc_font.height = g.ch;
+	vc->vc_font.charcount = RP_GLASS_FONT_GLYPHS;
+	vc->vc_cell_height = g.ch;
+	vc->vc_scan_lines = g.height;
+	vc->vc_display_fg = &g.fg;
+	if (!g.fg)
+		g.fg = vc;
+	/*
+	 * Taking a console over (visual_init) drops its Unicode map; without
+	 * one every character past ASCII, box drawing too, shows as '?'. The
+	 * font is CP437-ordered, as the default map expects (fbcon, vgacon
+	 * do the same).
+	 */
+	if (!*vc->uni_pagedict_loc)
+		con_set_default_unimap(vc);
+	if (init) {
+		vc->vc_cols = g.cols;
+		vc->vc_rows = g.rows;
+	} else {
+		vc_resize(vc, g.cols, g.rows);
+	}
+}
+
+static void glass_deinit(struct vc_data *vc)
+{
+	if (g.fg == vc)
+		g.fg = NULL;
+}
+
+/* the grid's cell for (x, y), if it has one */
+static u16 *glass_cell(unsigned int y, unsigned int x)
+{
+	if (y >= g.rows || x >= g.cols)
+		return NULL;
+	return g.grid + y * g.cols + x;
+}
+
+static void glass_clear(struct vc_data *vc, unsigned int y, unsigned int x, unsigned int count)
+{
+	u16 *p = glass_cell(y, x);
+	u16 *end = g.grid + g.cols * g.rows;
+
+	if (!con_is_visible(vc) || !p)
+		return;
+	while (count-- && p < end)
+		WRITE_ONCE(*p++, vc->vc_video_erase_char);
+}
+
+static void glass_putcs(struct vc_data *vc, const u16 *s, unsigned int count, unsigned int y,
+			unsigned int x)
+{
+	u16 *p = glass_cell(y, x);
+
+	if (!con_is_visible(vc) || !p)
+		return;
+	if (count > g.cols - x)
+		count = g.cols - x;
+	while (count--)
+		WRITE_ONCE(*p++, scr_readw(s++));
+}
+
+static void glass_putc(struct vc_data *vc, u16 ca, unsigned int y, unsigned int x)
+{
+	glass_putcs(vc, &ca, 1, y, x);
+}
+
+static void glass_cursor(struct vc_data *vc, bool enable)
+{
+	unsigned int h = g.ch, first;
+
+	if (!con_is_visible(vc))
+		return;
+	if (!enable || CUR_SIZE(vc->vc_cursor_type) == CUR_NONE) {
+		glass_wr(RP_GLASS_CURSOR_SHAPE_OFF, 0);
+		return;
+	}
+	switch (CUR_SIZE(vc->vc_cursor_type)) {
+	case CUR_LOWER_THIRD:
+		first = h * 2 / 3;
+		break;
+	case CUR_LOWER_HALF:
+		first = h / 2;
+		break;
+	case CUR_TWO_THIRDS:
+		first = h / 3;
+		break;
+	case CUR_BLOCK:
+		first = 0;
+		break;
+	default:	/* underline */
+		first = h > 8 ? h - 2 : h - 1;
+		break;
+	}
+	glass_wr(RP_GLASS_CURSOR_OFF, vc->state.x | vc->state.y << 16);
+	glass_wr(RP_GLASS_CURSOR_SHAPE_OFF, first | (h - 1) << 8 | RP_GLASS_CURSOR_SHOWN);
+}
+
+/* the grid scrolled as the VT layer then scrolls its buffer (false: it does) */
+static bool glass_scroll(struct vc_data *vc, unsigned int t, unsigned int b, enum con_scroll dir,
+			 unsigned int lines)
+{
+	unsigned int cols = g.cols, i;
+	u16 *clear;
+
+	if (!con_is_visible(vc) || b > g.rows || t >= b || !lines)
+		return false;
+	if (lines > b - t)
+		lines = b - t;
+	if (dir == SM_UP) {
+		memmove(g.grid + t * cols, g.grid + (t + lines) * cols, (b - t - lines) * cols * 2);
+		clear = g.grid + (b - lines) * cols;
+	} else {
+		memmove(g.grid + (t + lines) * cols, g.grid + t * cols, (b - t - lines) * cols * 2);
+		clear = g.grid + t * cols;
+	}
+	for (i = 0; i < lines * cols; i++)
+		WRITE_ONCE(clear[i], vc->vc_video_erase_char);
+	return false;
+}
+
+static bool glass_switch(struct vc_data *vc)
+{
+	return true;	/* redraw it all */
+}
+
+static bool glass_blank(struct vc_data *vc, enum vesa_blank_mode blank, bool mode_switch)
+{
+	glass_wr(RP_GLASS_FLAGS_OFF, blank ? RP_GLASS_FLAG_BLANK : 0);
+	return false;
+}
+
+static int glass_font_set(struct vc_data *vc, const struct console_font *font, unsigned int vpitch,
+			  unsigned int flags)
+{
+	int rc = glass_set_font(font->data, font->width, font->height, font->charcount, vpitch);
+
+	if (!rc)
+		strscpy(font_name, "(loaded)", sizeof(font_name));
+	return rc;
+}
+
+static int glass_font_get(struct vc_data *vc, struct console_font *font, unsigned int vpitch)
+{
+	unsigned int pitch = DIV_ROUND_UP(g.cw, 8), gl, r;
+
+	if (vpitch < g.ch)
+		return -EINVAL;
+	font->width = g.cw;
+	font->height = g.ch;
+	font->charcount = RP_GLASS_FONT_GLYPHS;
+	if (!font->data)
+		return 0;
+	for (gl = 0; gl < RP_GLASS_FONT_GLYPHS; gl++)
+		for (r = 0; r < g.ch; r++) {
+			u16 bits = READ_ONCE(g.font[gl * RP_GLASS_FONT_ROWS + r]);
+			u8 *row = font->data + (gl * vpitch + r) * pitch;
+
+			row[0] = bits >> 8;
+			if (pitch > 1)
+				row[1] = bits;
+		}
+	return 0;
+}
+
+static int glass_font_default(struct vc_data *vc, struct console_font *font, const char *name)
+{
+	const struct font_desc *f = name ? find_font(name) : find_font("VGA8x16");
+	int rc;
+
+	if (!f)
+		f = get_default_font(g.width, g.height, NULL, NULL);
+	rc = glass_set_font_desc(f);
+	if (rc)
+		return rc;
+	strscpy(font_name, f->name, sizeof(font_name));
+	font->width = f->width;
+	font->height = f->height;
+	return 0;
+}
+
+/* the grid's shape is the font's: no other (stty, VT_RESIZE) */
+static int glass_resize(struct vc_data *vc, unsigned int width, unsigned int height, bool from_user)
+{
+	return width == g.cols && height == g.rows ? 0 : -EINVAL;
+}
+
+/* the VT's colour map (ANSI order) onto the attribute colours, as vgacon */
+static void glass_set_palette(struct vc_data *vc, const unsigned char *table)
+{
+	int i;
+
+	if (!con_is_visible(vc))
+		return;
+	for (i = 0; i < 16; i++)
+		g.palette[table[i] & 15] = RGB332(vc->vc_palette[3 * i], vc->vc_palette[3 * i + 1],
+						  vc->vc_palette[3 * i + 2]);
+	glass_put_palette();
+}
+
+static const struct consw glass_con = {
+	.owner = THIS_MODULE,
+	.con_startup = glass_startup,
+	.con_init = glass_init,
+	.con_deinit = glass_deinit,
+	.con_clear = glass_clear,
+	.con_putc = glass_putc,
+	.con_putcs = glass_putcs,
+	.con_cursor = glass_cursor,
+	.con_scroll = glass_scroll,
+	.con_switch = glass_switch,
+	.con_blank = glass_blank,
+	.con_font_set = glass_font_set,
+	.con_font_get = glass_font_get,
+	.con_font_default = glass_font_default,
+	.con_resize = glass_resize,
+	.con_set_palette = glass_set_palette,
+};
+
+/* ---- the font by name: rp2350_glass.font -------------------------------------- */
+
+static int font_param_set(const char *val, const struct kernel_param *kp)
+{
+	char name[32];
+	const struct font_desc *f;
+	int rc;
+
+	strscpy(name, val, sizeof(name));
+	strim(name);
+	f = find_font(name);
+	if (!f)
+		return -ENOENT;
+	if (!g.up) {
+		/* at boot (the command line), before probe: just the name */
+		strscpy(font_name, f->name, sizeof(font_name));
+		return 0;
+	}
+	console_lock();
+	if (vc_cons[fg_console].d && vc_is_sel(vc_cons[fg_console].d))
+		clear_selection();
+	rc = glass_set_font_desc(f);
+	console_unlock();
+	if (!rc)
+		strscpy(font_name, f->name, sizeof(font_name));
+	return rc;
+}
+
+static int font_param_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%s\n", font_name);
+}
+
+static const struct kernel_param_ops font_param_ops = {
+	.set = font_param_set,
+	.get = font_param_get,
+};
+module_param_cb(font, &font_param_ops, NULL, 0644);
+MODULE_PARM_DESC(font, "the console font: a compiled-in font's name (see fonts)");
+
+/* the compiled-in fonts that fit a cell (read only) */
+static int fonts_param_get(char *buf, const struct kernel_param *kp)
+{
+	static const char *const names[] = {
+		"VGA8x8", "VGA8x16", "PEARL8x8", "ProFont6x11", "7x14", "10x18", "SUN8x16",
+		"SUN12x22", "Acorn8x8", "MINI4x6", "6x10", "TER16x32", "6x8",
+	};
+	int i, n = 0;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		const struct font_desc *f = find_font(names[i]);
+
+		if (f && !glass_check_font(f->width, f->height, f->charcount ? f->charcount : 256))
+			n += sysfs_emit_at(buf, n, "%s%s", n ? " " : "", f->name);
+	}
+	return n + sysfs_emit_at(buf, n, "\n");
+}
+
+static const struct kernel_param_ops fonts_param_ops = {
+	.get = fonts_param_get,
+};
+module_param_cb(fonts, &fonts_param_ops, NULL, 0444);
+MODULE_PARM_DESC(fonts, "the compiled-in fonts this display can use");
+
+/* ---- the mode: rp2350_glass.mode, modes, boot_mode ------------------------- */
+
+/* Ask core 1 for mode `n` (0: off) and wait for it: a block or two (8
+ * lines each), and its loop's next pass. */
+static int glass_change_mode(unsigned int n)
+{
+	u32 seq = (glass_rd(RP_GLASS_ACK_OFF) >> 16) + 1, ack, size;
+	unsigned long end;
+
+	/*
+	 * The new mode starts with core 1's test pattern (owner 0) for
+	 * pattern_ms: a capture card seen on a board found the
+	 * picture's area from what it showed, and after a mode change with
+	 * the console's mostly black screen it found none (no signal) in
+	 * 640x480 and 1280x720 at 60 Hz. With the pattern first it keeps the
+	 * mode once the text is back.
+	 */
+	if (n)
+		glass_wr(RP_GLASS_OWNER_OFF, 0);
+	glass_wr(RP_GLASS_REQUEST_OFF, (seq & 0xffff) << 16 | n);
+	end = jiffies + msecs_to_jiffies(500);
+	for (;;) {
+		ack = glass_rd(RP_GLASS_ACK_OFF);
+		if ((ack >> 16) == (seq & 0xffff))
+			break;
+		if (time_after(jiffies, end))
+			return -ETIMEDOUT;
+		usleep_range(1000, 2000);
+	}
+	switch (ack & 0xff) {
+	case RP_GLASS_ACK_DONE:
+		break;
+	case RP_GLASS_ACK_NO_MODE:
+		glass_wr(RP_GLASS_OWNER_OFF, 1);
+		return -EINVAL;
+	default:
+		glass_wr(RP_GLASS_OWNER_OFF, 1);
+		return -ERANGE;
+	}
+	g.mode = n;
+	if (!n)
+		return 0;	/* off: the grid stays, drawn again when it's back */
+	msleep(min(pattern_ms, 10000U));
+	size = glass_rd(RP_GLASS_SIZE_OFF);
+	console_lock();
+	if ((size & 0xffff) != g.width || size >> 16 != g.height) {
+		g.width = size & 0xffff;
+		g.height = size >> 16;
+		if (vc_cons[fg_console].d && vc_is_sel(vc_cons[fg_console].d))
+			clear_selection();
+		glass_refit();	/* the owner too */
+	} else {
+		glass_wr(RP_GLASS_OWNER_OFF, 1);
+	}
+	console_unlock();
+	return 0;
+}
+
+static int mode_param_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int n;
+	int rc = kstrtouint(val, 10, &n);
+
+	if (rc)
+		return rc;
+	if (!g.up)
+		return -ENODEV;
+	if (n > g.nmodes)
+		return -EINVAL;
+	mutex_lock(&mode_lock);
+	rc = n == g.mode ? 0 : glass_change_mode(n);
+	mutex_unlock(&mode_lock);
+	return rc;
+}
+
+static int mode_param_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%u\n", g.mode);
+}
+
+static const struct kernel_param_ops mode_param_ops = {
+	.set = mode_param_set,
+	.get = mode_param_get,
+};
+module_param_cb(mode, &mode_param_ops, NULL, 0644);
+MODULE_PARM_DESC(mode, "the display's mode: a number from modes, 0 off");
+
+/* the modes, one a line: number, width x height, refresh (Hz) */
+static int modes_param_get(char *buf, const struct kernel_param *kp)
+{
+	unsigned int i;
+	int n = 0;
+
+	if (!g.up)
+		return 0;
+	for (i = 0; i < g.nmodes; i++) {
+		u32 size = glass_rd(RP_GLASS_MODES_OFF + 4 + 8 * i);
+		u32 mhz = glass_rd(RP_GLASS_MODES_OFF + 8 + 8 * i);
+
+		n += sysfs_emit_at(buf, n, "%u %ux%u %u\n", i + 1, size & 0xffff, size >> 16,
+				   (mhz + 500) / 1000);
+	}
+	return n;
+}
+
+static const struct kernel_param_ops modes_param_ops = {
+	.get = modes_param_get,
+};
+module_param_cb(modes, &modes_param_ops, NULL, 0444);
+MODULE_PARM_DESC(modes, "the display's modes: number, size, refresh in Hz");
+
+static int boot_mode_param_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%u\n", g.boot_mode);
+}
+
+static const struct kernel_param_ops boot_mode_param_ops = {
+	.get = boot_mode_param_get,
+};
+module_param_cb(boot_mode, &boot_mode_param_ops, NULL, 0444);
+MODULE_PARM_DESC(boot_mode, "the mode setup chose, which the display started in");
+
+/* ---- probe ----------------------------------------------------------------- */
+
+static int glass_probe(struct platform_device *pdev)
+{
+	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	const struct font_desc *f;
+	u32 size;
+	int rc;
+
+	if (!res || resource_size(res) < RP_GLASS_SHARED)
+		return -EINVAL;
+	g.base = devm_memremap(&pdev->dev, res->start, resource_size(res), MEMREMAP_WB);
+	if (IS_ERR(g.base))
+		return PTR_ERR(g.base);
+	if (glass_rd(RP_GLASS_MAGIC_OFF) != RP_GLASS_MAGIC || glass_rd(RP_GLASS_VERSION_OFF) != RP_GLASS_VERSION) {
+		dev_info(&pdev->dev, "the display isn't running (core 1)\n");
+		return -ENODEV;
+	}
+	size = glass_rd(RP_GLASS_SIZE_OFF);
+	g.width = size & 0xffff;
+	g.height = size >> 16;
+	g.mode = g.boot_mode = glass_rd(RP_GLASS_MODE_OFF);
+	g.nmodes = min_t(u32, glass_rd(RP_GLASS_MODES_OFF), RP_GLASS_MODES_MAX);
+	g.grid = g.base + RP_GLASS_GRID;
+	g.font = g.base + RP_GLASS_FONT;
+	memcpy(g.palette, vga_palette, sizeof(g.palette));
+	glass_put_palette();
+	glass_wr(RP_GLASS_FLAGS_OFF, 0);
+	glass_wr(RP_GLASS_CURSOR_SHAPE_OFF, 0);
+
+	f = find_font(font_name);
+	if (!f || glass_check_font(f->width, f->height, f->charcount ? f->charcount : 256))
+		f = find_font("VGA8x16");
+	if (!f)
+		f = get_default_font(g.width, g.height, NULL, NULL);
+	if (!f)
+		return -ENOENT;
+
+	console_lock();
+	rc = glass_set_font_desc(f);
+	if (!rc)
+		rc = do_take_over_console(&glass_con, 0, MAX_NR_CONSOLES - 1, 1);
+	console_unlock();
+	if (rc) {
+		glass_wr(RP_GLASS_OWNER_OFF, 0);
+		return rc;
+	}
+	strscpy(font_name, f->name, sizeof(font_name));
+	g.up = true;
+	dev_info(&pdev->dev, "%ux%u, %ux%u text in %s (mode %u)\n", g.width, g.height, g.cols, g.rows,
+		 font_name, glass_rd(RP_GLASS_MODE_OFF));
+	return 0;
+}
+
+static const struct of_device_id glass_of_match[] = {
+	{ .compatible = "raspberrypi,rp2350-glass" },
+	{ }
+};
+
+static struct platform_driver glass_driver = {
+	.probe = glass_probe,
+	.driver = {
+		.name = "rp2350-glass",
+		.of_match_table = glass_of_match,
+		.suppress_bind_attrs = true,
+	},
+};
+builtin_platform_driver(glass_driver);

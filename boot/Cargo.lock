@@ -523,6 +523,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "glass"
+version = "0.1.0"
+
+[[package]]
 name = "hash32"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -671,6 +675,7 @@ dependencies = [
  "embassy-time-driver",
  "embedded-hal 1.0.0",
  "fugit",
+ "glass",
  "panic-rtt-target",
  "pio",
  "rp235x-hal",
@@ -678,6 +683,7 @@ dependencies = [
  "sdcard",
  "usb-device",
  "usbd-serial",
+ "usbhost",
 ]
 
 [[package]]
@@ -1239,6 +1245,10 @@ dependencies = [
  "nb 1.1.0",
  "usb-device",
 ]
+
+[[package]]
+name = "usbhost"
+version = "0.1.0"
 
 [[package]]
 name = "vcell"

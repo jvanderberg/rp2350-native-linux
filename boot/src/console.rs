@@ -84,6 +84,18 @@ pub fn terminal_open() -> bool {
     rd(FLAGS) & 1 != 0
 }
 
+/// Core 1, with the USB port a host (usb_host.rs): no terminal will take
+/// the out ring, so what Linux writes is dropped, oldest first, keeping
+/// `KEEP_FREE` bytes of room (Linux's writes wait for room) and the rest of
+/// the latest output in the ring for a debugger.
+pub fn ring_keep_room() {
+    let (head, tail) = (rd(OUT_HEAD), rd(OUT_TAIL));
+    let used = tail.wrapping_sub(head);
+    if used > OUT_SIZE - KEEP_FREE {
+        wr(OUT_HEAD, tail.wrapping_sub(OUT_SIZE - KEEP_FREE));
+    }
+}
+
 /// Whether everything written has gone to the host (or been dropped).
 pub fn out_empty() -> bool {
     rd(OUT_HEAD) == rd(OUT_TAIL)

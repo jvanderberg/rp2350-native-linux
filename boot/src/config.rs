@@ -1,6 +1,7 @@
 //! The board config: what this board has where (the PSRAM's chip select,
 //! the SD card's and the Wi-Fi radio's pins), the CPU speed, the Wi-Fi
-//! network, and how long the boot waits for a key. It is set in the setup
+//! network, how long the boot waits for a key, the HDMI display and what
+//! the USB port is while Linux runs. It is set in the setup
 //! screen (`setup`), the only place that writes it, and kept in the 4 KB
 //! flash sector at `ADDR`. Linux never writes it (flash.rs refuses the
 //! sector to Linux); the stub tells Linux what it needs through the device
@@ -19,7 +20,9 @@
 //! | 24 | SSID length, passphrase length, 0, 0 |
 //! | 28 | SSID (32 bytes) |
 //! | 60 | passphrase (64 bytes) |
-//! | 124 | reserved for options to come, zero (covered by the CRC) |
+//! | 124 | display (0: off; else `glass::mode::MODES` index + 1), USB port (`USB_*`), 0, 0 |
+//! | 128 | HDMI: the + pins of CK, D0, D1, D2 (all 0: the DVI Sock's) |
+//! | 132 | reserved for options to come, zero (covered by the CRC) |
 //! | 1024 | not used |
 //!
 //! The sector as tools/wifi.sh left it (magic "WIFI", the network only) is
@@ -41,6 +44,12 @@ const LEGACY_WIFI_MAGIC: u32 = u32::from_le_bytes(*b"WIFI");
 pub const CS_AUTO: u8 = 0xff;
 pub const COUNTDOWN_MAX: u8 = 60;
 
+/// The USB port while Linux runs: the console (CDC serial), or a host for
+/// keyboards (the console is then the HDMI display). The stub itself (its
+/// countdown and setup) always has the console there.
+pub const USB_CONSOLE: u8 = 0;
+pub const USB_KEYBOARD: u8 = 1;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     pub cpu: u8,
@@ -54,6 +63,12 @@ pub struct Config {
     pub ssid_len: u8,
     pub pass: [u8; 64],
     pub pass_len: u8,
+    /// 0: no display; else the mode, `glass::mode::MODES` index + 1.
+    pub display: u8,
+    /// `USB_CONSOLE` or `USB_KEYBOARD`.
+    pub usb: u8,
+    /// The + pins of the HDMI CK, D0, D1 and D2 pairs; all 0: the DVI Sock's.
+    pub hdmi: [u8; 4],
 }
 
 pub const SD_MISO: usize = 0;
@@ -85,7 +100,20 @@ impl Config {
         ssid_len: 0,
         pass: [0; 64],
         pass_len: 0,
+        display: 0,
+        usb: USB_CONSOLE,
+        hdmi: [0; 4],
     };
+
+    /// The display's mode, if it is on.
+    pub fn mode(&self) -> Option<&'static glass::mode::Mode> {
+        glass::mode::by_config(self.display)
+    }
+
+    /// The HDMI pairs' + pins (CK, D0, D1, D2).
+    pub fn hdmi_pins(&self) -> [u8; 4] {
+        if self.hdmi == [0; 4] { glass::hstx::DVI_SOCK } else { self.hdmi }
+    }
 
     pub fn ssid(&self) -> &[u8] {
         &self.ssid[..usize::from(self.ssid_len).min(32)]
@@ -122,6 +150,9 @@ impl Config {
             ssid_len: b(24),
             pass: [0; 64],
             pass_len: b(25),
+            display: b(124),
+            usb: b(125),
+            hdmi: [b(128), b(129), b(130), b(131)],
         };
         for i in 0..32 {
             c.ssid[i] = b(28 + i);
@@ -174,6 +205,9 @@ impl Config {
         out[25] = self.pass_len;
         out[28..60].copy_from_slice(&self.ssid);
         out[60..124].copy_from_slice(&self.pass);
+        out[124] = self.display;
+        out[125] = self.usb;
+        out[128..132].copy_from_slice(&self.hdmi);
         let crc = crc32(out[12..LEN].iter().copied());
         out[8..12].copy_from_slice(&crc.to_le_bytes());
     }
@@ -208,6 +242,23 @@ impl Config {
         }
         if self.pass_len != 0 && !(8..=63).contains(&self.pass_len) {
             return Err("a WPA passphrase is 8 to 63 characters");
+        }
+        if usize::from(self.display) > glass::mode::MODES.len() {
+            return Err("unknown display mode");
+        }
+        if let Some(m) = self.mode()
+            && crate::board::preset_for(m.cpu_khz) != Some(self.cpu)
+        {
+            return Err("the display mode sets the CPU speed: choose the mode again");
+        }
+        if self.hdmi != [0; 4] {
+            glass::hstx::check_pins(self.hdmi)?;
+        }
+        match self.usb {
+            USB_CONSOLE => {}
+            USB_KEYBOARD if self.display == 0 => return Err("a USB keyboard needs the HDMI display (it is the console then)"),
+            USB_KEYBOARD => {}
+            _ => return Err("unknown USB port setting"),
         }
         Ok(())
     }
@@ -244,6 +295,13 @@ impl Config {
         for (p, n) in self.wifi.iter().zip(["WL_ON", "WL_D", "WL_CS", "WL_CLK"]) {
             l.push(*p, n);
         }
+        if self.display != 0 {
+            let names = [["HDMI_CK+", "HDMI_CK-"], ["HDMI_D0+", "HDMI_D0-"], ["HDMI_D1+", "HDMI_D1-"], ["HDMI_D2+", "HDMI_D2-"]];
+            for (p, [np, nn]) in self.hdmi_pins().into_iter().zip(names) {
+                l.push(p, np);
+                l.push(glass::hstx::partner(p), nn);
+            }
+        }
         l
     }
 }
@@ -251,12 +309,12 @@ impl Config {
 /// A short fixed list of (pin, name), without an allocator.
 pub mod heapless_pins {
     pub struct List {
-        items: [(u8, &'static str); 9],
+        items: [(u8, &'static str); 17],
         len: usize,
     }
     impl List {
         pub const fn new() -> Self {
-            List { items: [(0, ""); 9], len: 0 }
+            List { items: [(0, ""); 17], len: 0 }
         }
         pub fn push(&mut self, p: u8, n: &'static str) {
             if self.len < self.items.len() {

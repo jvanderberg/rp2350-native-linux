@@ -69,20 +69,24 @@ if [ -x "$T/usr/bin/busybox-atrans" ]; then
   echo "post-build-devices: $n applet links to busybox-atrans"
 fi
 
-# reboot [config] [OPTION]...: BusyBox's reboot; "config" first asks the boot
-# stub for its setup screen on the next boot (/proc/rp2350/next_boot,
+# reboot [config|bootsel] [OPTION]...: BusyBox's reboot; "config" first asks
+# the boot stub for its setup screen on the next boot, "bootsel" for the
+# bootrom's USB BOOTSEL mode (/proc/rp2350/next_boot,
 # linux/mach-rp2350/board.c). Replaces the applet link. busybox-atrans has
 # no reboot applet (atrans/busybox-atrans.config), so its shell runs this
 # script; the FDPIC busybox's applet does the reboot.
 rm -f "$T/sbin/reboot"
 cat > "$T/sbin/reboot" <<S
 #!/bin/sh
-# reboot [config] [OPTION]...: BusyBox's reboot. "config" first asks the
-# boot stub to open its setup screen on the next boot.
-if [ "\${1-}" = config ]; then
-	echo config > /proc/rp2350/next_boot || exit 1
-	shift
-fi
+# reboot [config|bootsel] [OPTION]...: BusyBox's reboot. "config" first
+# asks the boot stub to open its setup screen (on the USB console) on the
+# next boot; "bootsel" to go to the bootrom's USB BOOTSEL mode, for
+# picotool or a UF2 copy.
+case "\${1-}" in
+config|bootsel)
+	echo "\$1" > /proc/rp2350/next_boot || exit 1
+	shift;;
+esac
 exec /bin/busybox reboot "\$@"
 S
 chmod 755 "$T/sbin/reboot"
@@ -434,9 +438,165 @@ fi
 mkdir -p "$T/etc/profile.d"
 cat > "$T/etc/profile.d/term.sh" <<'S'
 case "$TERM" in
-  vt100|vt102|vt220|linux|xterm) export TERM=xterm-256color ;;
+  vt100|vt102|vt220|xterm) export TERM=xterm-256color ;;
+  # "linux" is right on the HDMI display's console (console-getty)
+  linux) [ /proc/self/fd/0 -ef /dev/console ] || export TERM=xterm-256color ;;
 esac
 S
+# The console's getty (Buildroot's inittab line for "console") with the
+# terminal type of what /dev/console is: the HDMI display (the kernel's
+# last console= is tty0 when the USB port takes keyboards, boot/src/fdt.rs)
+# is a Linux VT, "linux"; the USB console is an xterm.
+cat > "$T/sbin/console-getty" <<'S'
+#!/bin/sh
+t=xterm-256color
+read -r cmdline < /proc/cmdline
+for a in $cmdline; do
+  case "$a" in
+    console=tty0|console=tty[1-9]*) t=linux ;;
+    console=*) t=xterm-256color ;;
+  esac
+done
+exec /sbin/getty -L console 0 "$t"
+S
+chmod 755 "$T/sbin/console-getty"
+sed -i 's|^console::respawn:/sbin/getty .*|console::respawn:/sbin/console-getty|' "$T/etc/inittab"
+# The HDMI display's font (docs/display.md): glassfont shows the font and
+# the ones the kernel has, glassfont NAME sets it now and for every boot
+# after (/home/glassfont, set again by S01glass before the getty).
+cat > "$T/usr/bin/glassfont" <<'S'
+#!/bin/sh
+# glassfont [NAME]: the HDMI console's font: with no NAME, the font now
+# and the compiled-in ones it can be; with one, that font from now on
+# (kept in /home/glassfont for the next boots). setfont loads others, for
+# this boot only.
+p=/sys/module/rp2350_glass/parameters
+# the display node's driver is bound only when core 1 runs the display
+if [ ! -r $p/font ] || [ ! -e /sys/bus/platform/devices/20058000.display/driver ]; then
+  echo "glassfont: the HDMI display is off (setup: Display)" >&2
+  exit 1
+fi
+if [ $# -eq 0 ]; then
+  read -r f < $p/font
+  read -r all < $p/fonts
+  echo "font: $f"
+  echo "fonts: $all"
+  exit 0
+fi
+echo "$1" > $p/font || { echo "glassfont: no font $1 (glassfont lists them)" >&2; exit 1; }
+if [ -d /home ] && echo "$1" > /home/glassfont.new; then
+  mv /home/glassfont.new /home/glassfont
+fi
+S
+chmod 755 "$T/usr/bin/glassfont"
+# The display's mode: glassmode lists the modes, glassmode MODE changes it
+# (or turns the display off), kept if Enter comes within 15 s and then for
+# the next boots (/home/glassmode, "setup's mode, the mode", while setup's
+# Display stays the same).
+cat > "$T/usr/bin/glassmode" <<'S'
+#!/bin/sh
+# glassmode [-y] [-f] [MODE]: the HDMI display's mode. With no MODE, the
+# mode now, setup's and the ones there are. MODE: a number from the list,
+# a size (1280x720), a size and refresh (1280x720@30), or off. A new mode
+# goes back to the old one unless Enter comes within 15 s (-y: kept at
+# once); kept, it is the mode at boot too, until setup's Display changes.
+# off: with the USB port taking keyboards the display is the only console
+# there, so only with -f.
+p=/sys/module/rp2350_glass/parameters
+if [ ! -r $p/mode ] || [ ! -e /sys/bus/platform/devices/20058000.display/driver ]; then
+  echo "glassmode: no display this boot: turn it on in setup (reboot config), Display" >&2
+  exit 1
+fi
+name() {
+  [ "$1" = 0 ] && { echo off; return; }
+  while read -r n s r; do
+    [ "$n" = "$1" ] && { echo "$s at $r Hz"; return; }
+  done < $p/modes
+}
+yes= force= want=
+for a; do
+  case "$a" in
+    -y) yes=1 ;;
+    -f) force=1 ;;
+    -*) echo "usage: glassmode [-y] [-f] [MODE | off]" >&2; exit 2 ;;
+    *) want=$a ;;
+  esac
+done
+read -r cur < $p/mode
+read -r boot < $p/boot_mode
+if [ -z "$want" ]; then
+  echo "mode: $(name $cur)"
+  echo "setup's: $(name $boot)"
+  while read -r n s r; do echo "  $n  $s at $r Hz"; done < $p/modes
+  echo "  off"
+  exit 0
+fi
+n=
+case "$want" in
+  off) n=0 ;;
+  *x*)
+    size=${want%@*} hz=
+    [ "$size" = "$want" ] || hz=${want#*@}
+    hz=${hz%Hz}
+    while read -r m s r; do
+      if [ "$s" = "$size" ] && { [ -z "$hz" ] || [ "$r" = "$hz" ]; }; then n=$m; break; fi
+    done < $p/modes ;;
+  *[!0-9]*) ;;
+  *) [ -n "$(name $want)" ] && n=$want ;;
+esac
+[ -n "$n" ] || { echo "glassmode: no mode $want (glassmode lists them)" >&2; exit 1; }
+if [ "$n" = 0 ] && [ -z "$force" ] && [ -e /sys/bus/platform/devices/20068140.keyboard/driver ]; then
+  echo "glassmode: the USB port takes keyboards: off leaves no console there (-f to do it anyway)" >&2
+  exit 1
+fi
+keep() {
+  if [ "$1" = "$boot" ]; then
+    rm -f /home/glassmode
+  elif [ -d /home ] && echo "$boot $1" > /home/glassmode.new; then
+    mv /home/glassmode.new /home/glassmode
+  fi
+}
+if [ "$n" = "$cur" ]; then keep "$n"; exit 0; fi
+echo "$n" > $p/mode || { echo "glassmode: core 1 couldn't run $(name $n)" >&2; exit 1; }
+if [ -n "$yes" ] || [ "$n" = 0 ]; then keep "$n"; exit 0; fi
+back() {
+  echo "$cur" > $p/mode
+  echo "glassmode: back to $(name $cur)" >&2
+  exit 1
+}
+trap back HUP INT TERM
+msg="glassmode: $(name $n): Enter within 15 s keeps it"
+echo "$msg"
+case "$(tty)" in
+  /dev/tty[0-9]*) ;;
+  *) [ "$cur" = 0 ] || printf '\n%s (on the terminal that ran glassmode)\n' "$msg" > /dev/tty0 2>/dev/null ;;
+esac
+read -t 15 _ || back
+trap - HUP INT TERM
+keep "$n"
+S
+chmod 755 "$T/usr/bin/glassmode"
+# At boot, before the getty: the mode glassmode kept (if setup's is still
+# the one it was kept with), then the font glassfont kept.
+rm -f "$T/etc/init.d/S01glassfont"
+cat > "$T/etc/init.d/S01glass" <<'S'
+#!/bin/sh
+[ "$1" = start ] || exit 0
+p=/sys/module/rp2350_glass/parameters
+[ -w $p/mode ] && [ -e /sys/bus/platform/devices/20058000.display/driver ] || exit 0
+if [ -r /home/glassmode ] && read -r b m < /home/glassmode; then
+  read -r boot < $p/boot_mode
+  if [ "$b" = "$boot" ]; then
+    echo "$m" > $p/mode 2>/dev/null || echo "glassmode: no mode $m any more" >&2
+  fi
+fi
+if [ -r /home/glassfont ]; then
+  read -r f < /home/glassfont
+  echo "$f" > $p/font 2>/dev/null || echo "glassfont: no font $f any more" >&2
+fi
+exit 0
+S
+chmod 755 "$T/etc/init.d/S01glass"
 cat > "$T/etc/profile.d/oomadj.sh" <<'S'
 echo 0 > /proc/$$/oom_score_adj 2>/dev/null
 S

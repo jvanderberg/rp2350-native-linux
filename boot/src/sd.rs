@@ -17,7 +17,7 @@
 //! that the block and the pins can be chosen at run time.
 
 use rp235x_hal as hal;
-use sdcard::{SdCard, SdError, crc16, crc16_byte};
+use sdcard::{SdCard, SdError, crc16};
 
 use crate::io::{self, *};
 use crate::pins;
@@ -43,6 +43,56 @@ const SR_RNE: u32 = 1 << 2;
 const SR_BSY: u32 = 1 << 4;
 const FIFO: usize = 8;
 
+// Data blocks go by DMA, so the card's clock keeps running while core 1 is
+// away (the display's NMI takes up to most of its time): channel TX_CH
+// feeds the SPI's TX FIFO, RX_CH drains its RX FIFO, paced by the SPI's
+// DREQs, and the sniffer takes the CRC-16 of the bytes that went through
+// (of what the card got, or sent). Channels 0 and 1 are the display's,
+// 2 the radio's (wifi.rs), 12-15 Linux's.
+const TX_CH: usize = 3;
+const RX_CH: usize = 4;
+const DMA: usize = 0x5000_0000;
+const fn dma_ch(ch: usize, off: usize) -> usize {
+    DMA + 0x40 * ch + off
+}
+const CH_READ_ADDR: usize = 0x00;
+const CH_WRITE_ADDR: usize = 0x04;
+const CH_TRANS_COUNT: usize = 0x08;
+const CH_CTRL_TRIG: usize = 0x0c;
+const DMA_CHAN_ABORT: usize = DMA + 0x464;
+const DMA_SNIFF_CTRL: usize = DMA + 0x454;
+const DMA_SNIFF_DATA: usize = DMA + 0x458;
+/// CTRL: enable, bytes, chained to itself (no chain), no interrupt.
+const fn dma_ctrl(ch: usize, treq: u32, incr_read: bool, incr_write: bool, sniff: bool) -> u32 {
+    1 | (incr_read as u32) << 4 | (incr_write as u32) << 6 | (ch as u32) << 13 | treq << 17 | 1 << 23 | (sniff as u32) << 25
+}
+const DMA_BUSY: u32 = 1 << 26;
+/// SNIFF_CTRL: on, for `ch`, CRC-16-CCITT (the SD card's).
+const fn sniff_ctrl(ch: usize) -> u32 {
+    1 | (ch as u32) << 1 | 0x2 << 5
+}
+/// DREQs: SPI0 TX, RX; SPI1 TX, RX.
+const DREQ_SPI_TX: [u32; 2] = [24, 26];
+const DREQ_SPI_RX: [u32; 2] = [25, 27];
+/// A data block that takes longer than this is abandoned (the card
+/// stopped answering mid-block: the CRC then fails).
+const BLOCK_TIMEOUT_US: u64 = 100_000;
+/// What the TX channel sends when only reading, and the RX channel's sink
+/// when only writing. Both in SRAM, as is every address a DMA channel
+/// here touches: a DMA read of flash or PSRAM goes through the XIP port,
+/// which core 0 keeps busy (the kernel runs from flash, its RAM is
+/// PSRAM), and while it waits every other channel waits behind it, the
+/// HDMI display's too, whose HSTX FIFO holds under a microsecond of pixels:
+/// the monitor loses sync. A plain `static` is `.rodata`, in flash.
+#[unsafe(link_section = ".data.sd_ff")]
+static FF: u8 = 0xff;
+static mut SINK: u8 = 0;
+/// A block for the card goes out through here, a piece at a time, copied
+/// out of Linux's buffer (PSRAM, see `FF`) by core 1 before the DMA sends
+/// it. A piece, not a block: core 1's RAM has no 512 bytes to spare.
+static mut TX_PIECE: [u8; TX_PIECE_LEN] = [0; TX_PIECE_LEN];
+const TX_PIECE_LEN: usize = 128;
+
 /// A read slot holds one data block.
 const RD_SLOT_LEN: usize = 512;
 
@@ -64,6 +114,8 @@ pub struct BoardSd {
     /// one in the slot being filled
     rd_filled: u32,
     rd_crc: u16,
+    /// The SPI block (0 or 1), for the DMA's DREQs
+    block: usize,
 }
 
 impl BoardSd {
@@ -81,7 +133,11 @@ impl BoardSd {
             SSPDR = (base + SSPDR_OFF) as *mut u32;
             SSPSR = (base + SSPSR_OFF) as *const u32;
         }
-        let mut b = BoardSd { base, cs, peri_hz, actual_hz: 0, rd_filled: rd(BLK_RD_FILLED), rd_crc: 0 };
+        let mut b = BoardSd { base, cs, peri_hz, actual_hz: 0, rd_filled: rd(BLK_RD_FILLED), rd_crc: 0, block: usize::from(block) };
+        // the DMA block, for data blocks (out of reset only: the display
+        // may already be using it)
+        resets.reset().modify(|_, w| w.dma().clear_bit());
+        while !resets.reset_done().read().dma().bit() {}
         b.actual_hz = b.set_baudrate(400_000);
         wr(base + SSPCR0, (rd(base + SSPCR0) & !0xff) | CR0_DSS_8);
         wr(base + SSPDMACR, 3);
@@ -165,6 +221,51 @@ impl BoardSd {
             while sr_reg.read_volatile() & SR_BSY != 0 {}
         }
     }
+
+    /// `n` bytes by DMA: from `tx` (or 0xFF bytes), into `rx` (or nowhere);
+    /// returns the CRC-16 of the bytes sent (`sniff_tx`) or received.
+    /// Both buffers must be in memory the DMA reads or writes coherently
+    /// with the CPUs: SRAM, or (read only) PSRAM through the XIP cache.
+    /// `seed`: the sniffer's CRC starts again (else it runs on from the
+    /// last transfer, for a block sent in pieces).
+    fn dma_block(&self, tx: Option<*const u8>, rx: Option<*mut u8>, n: usize, sniff_tx: bool, seed: bool) -> u16 {
+        // SAFETY: the SPI's data and status registers, the DMA's TX_CH and
+        // RX_CH and the sniffer (ours); the buffers are the caller's.
+        unsafe {
+            let (dr, sr_reg) = (SSPDR, SSPSR);
+            while sr_reg.read_volatile() & SR_RNE != 0 {
+                let _ = dr.read_volatile();
+            }
+            if seed {
+                wr(DMA_SNIFF_DATA, 0);
+            }
+            wr(DMA_SNIFF_CTRL, sniff_ctrl(if sniff_tx { TX_CH } else { RX_CH }));
+            let sink = core::ptr::addr_of_mut!(SINK);
+            wr(dma_ch(RX_CH, CH_READ_ADDR), dr as u32);
+            wr(dma_ch(RX_CH, CH_WRITE_ADDR), rx.unwrap_or(sink) as u32);
+            wr(dma_ch(RX_CH, CH_TRANS_COUNT), n as u32);
+            wr(dma_ch(TX_CH, CH_READ_ADDR), tx.unwrap_or(&FF) as u32);
+            wr(dma_ch(TX_CH, CH_WRITE_ADDR), dr as u32);
+            wr(dma_ch(TX_CH, CH_TRANS_COUNT), n as u32);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            // RX first, so nothing the SPI receives is missed
+            wr(dma_ch(RX_CH, CH_CTRL_TRIG), dma_ctrl(RX_CH, DREQ_SPI_RX[self.block], false, rx.is_some(), !sniff_tx));
+            wr(dma_ch(TX_CH, CH_CTRL_TRIG), dma_ctrl(TX_CH, DREQ_SPI_TX[self.block], tx.is_some(), false, sniff_tx));
+            let t0 = io::now_us();
+            while rd(dma_ch(RX_CH, CH_CTRL_TRIG)) & DMA_BUSY != 0 || rd(dma_ch(TX_CH, CH_CTRL_TRIG)) & DMA_BUSY != 0 {
+                if io::now_us() - t0 > BLOCK_TIMEOUT_US {
+                    wr(DMA_CHAN_ABORT, 1 << TX_CH | 1 << RX_CH);
+                    while rd(DMA_CHAN_ABORT) & (1 << TX_CH | 1 << RX_CH) != 0 {}
+                    break;
+                }
+            }
+            while sr_reg.read_volatile() & SR_BSY != 0 {}
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            let crc = rd(DMA_SNIFF_DATA) as u16;
+            wr(DMA_SNIFF_CTRL, 0);
+            crc
+        }
+    }
 }
 
 impl BoardSd {
@@ -193,22 +294,19 @@ impl sdcard::SdBus for BoardSd {
         xfer_end(t0);
     }
     fn send_block(&mut self, blk: &[u8]) -> u16 {
-        // the CRC of each byte as it goes out: Linux may write the buffer
-        // meanwhile (a process woken while it is swapped out), so each byte
-        // is read once (volatile), and the CRC is of what the card got
+        // Out of Linux's buffer (PSRAM) into SRAM first, so the DMA reads
+        // no PSRAM (see `FF`). The CRC is the copy's, the sniffer's as the
+        // DMA sends it: Linux may write the buffer meanwhile (a process
+        // woken while it is swapped out), and the CRC is of what the card got.
         let t0 = xfer_start(blk.len());
-        let p = blk.as_ptr();
         let mut crc = 0;
-        // SAFETY: `i` < blk.len()
-        Self::run(
-            blk.len(),
-            |i| {
-                let b = unsafe { p.add(i).read_volatile() };
-                crc = crc16_byte(crc, b);
-                b
-            },
-            |_, _| {},
-        );
+        for (i, piece) in blk.chunks(TX_PIECE_LEN).enumerate() {
+            // SAFETY: core 1's own buffer; the DMA is done with the last piece.
+            let tx = unsafe { &mut *core::ptr::addr_of_mut!(TX_PIECE) };
+            tx[..piece.len()].copy_from_slice(piece);
+            // the sniffer's CRC runs on from piece to piece
+            crc = self.dma_block(Some(tx.as_ptr()), None, piece.len(), true, i == 0);
+        }
         xfer_end(t0);
         crc
     }
@@ -240,13 +338,7 @@ impl sdcard::SdBus for BoardSd {
         }
         let slot = BLK_RD_SLOT + RD_SLOT_LEN * (self.rd_filled as usize % BLK_RD_SLOTS);
         let t0 = xfer_start(RD_SLOT_LEN);
-        let p = slot as *mut u8;
-        let mut crc = 0;
-        // SAFETY: `i` < RD_SLOT_LEN, in the slot (I/O area, SRAM)
-        Self::run(RD_SLOT_LEN, |_| 0xFF, |i, x| unsafe {
-            p.add(i).write_volatile(x);
-            crc = crc16_byte(crc, x);
-        });
+        let crc = self.dma_block(None, Some(slot as *mut u8), RD_SLOT_LEN, false, true);
         xfer_end(t0);
         self.rd_crc = crc;
         crc
@@ -367,6 +459,12 @@ impl SdService {
         if self.card.poll() {
             self.publish();
             io::ring_other(BELL_BLK);
+        }
+        // a card that won't initialise says why (core1_stats)
+        if !self.card.present() {
+            wr(DBG_SD_INITS, self.card.stats.inits);
+            wr(DBG_SD_TIMEOUTS, self.card.stats.timeouts);
+            wr(DBG_SD_LAST_ERR, err_code(self.card.stats.last_error));
         }
     }
 
