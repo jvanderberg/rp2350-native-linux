@@ -22,7 +22,7 @@ operations; default: chosen per seed from 0 to 0.08), `--max-reduce N`
 `--rsc-flags "-Z regalloc=off"` (or `RSC_FLAGS`), `--drop 0|1` (non-Copy
 types, moves and Drop in no or every program; default half), `--m5`
 (generics and traits), `--m6` (closures), `--m7` (iterators, sorts and
-HashMap; implies `--m6`). `FUZZ_TIMEOUT` is
+HashMap; implies `--m6`), `--num` (the primitive types' methods). `FUZZ_TIMEOUT` is
 qemu's timeout per program (default 10 s); `RSC_HOST` is the rsc-host to
 test (default `rsc/target/release/rsc-host`), to check a finding against
 another branch's build.
@@ -44,8 +44,9 @@ reference pattern (`.take(2).map(|x| *x)`: `adapter-item`; gen.py annotates it),
 Zip's extra `next()` on its first iterator after the second ends, where rustc's
 TrustedRandomAccess path makes none
 (`zip-extra-next`; no zip after a printing map; gated only, not in KNOWN: its
-output signature would hide other laziness bugs). Not yet in rsc's std,
-so made only with `--known-triggers`: `f32::max`/`min`.
+output signature would hide other laziness bugs). At 20f1deb: `T::from(..)` of an argument
+calling `Holder::run` (`from-run`, a regression; gen.py writes `<T as From<S>>::from`),
+and `for x in &mut v` (`for-mut-vec`, KNOWN only).
 
 ## How a batch runs
 
@@ -246,6 +247,24 @@ Not generated: `inspect` (not in std-lite), `wrapping_add`/`wrapping_mul`
 arrays by value (`IntoIterator` for `[T; N]` needs const generics, G3),
 and rev after copied/cloned or filter_map (no DoubleEndedIterator in
 std-lite, G10, G19).
+
+`--num`: the primitive types' methods of plan 3.6 in expressions:
+wrapping, saturating, checked (`unwrap_or`, a match, `is_some`; under
+the hazard rate `unwrap`, a None panics at the user's line) and
+overflowing (`.0`, `.1`) add, sub and mul (checked div and rem too),
+`pow` on a masked base and exponent, `abs_diff`, `div_euclid` and
+`rem_euclid` (under the hazard rate by a parameter: zero, and MIN by
+-1), `count_ones`, `leading_zeros`, `trailing_zeros`, `abs` (of `x >>
+1`), `signum`, `is_positive`, `is_negative`, `is_power_of_two`; f32 and
+f64 `abs`, `floor`, `ceil`, `round`, `trunc`, `signum`, `min`, `max`,
+`powi`, `is_nan`, and NAN and the infinities; char `to_ascii_uppercase`
+and `lowercase`, `char::from_digit`, `is_digit`, `to_digit`, the Unicode
+classes (`is_alphabetic`, `is_numeric`, `is_alphanumeric`,
+`is_whitespace`, `is_uppercase`, `is_lowercase`) and the `is_ascii_*`
+family over a set of edge characters (titlecase, Roman numerals,
+non-ASCII digits and spaces, U+10FFFF). Not generated: what panics inside
+core (`pow` and `abs` overflow, a radix over 36), whose location is
+core's in rustc and std-lite's in rsc.
 
 Range-fact hazards (with the hazard rate): raw checks at their edge,
 where a bounds or overflow check rsc may drop must stay: `for i in

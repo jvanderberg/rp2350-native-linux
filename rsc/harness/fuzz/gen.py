@@ -243,8 +243,10 @@ def wrap(line):
 
 class Gen:
     def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False, known_triggers=False,
-                 clone=False, eq=False, ord=False, heap=False, conv=False, node_max=None, m6=False, m7=False):
+                 clone=False, eq=False, ord=False, heap=False, conv=False, node_max=None, m6=False, m7=False,
+                 num=False):
         self.r = random.Random(seed)
+        self.num = num  # the primitive types' methods (plan 3.6): wrapping/checked/saturating/overflowing, pow, euclid, bit counts, float rounding, char classes
         self.m7 = m7  # iterators: for over IntoIterator, adapters, consumers, sorts, HashMap, drops through adapters
         m6 = m6 or m7
         self.m6 = m6  # closures: captures, the Fn traits through generics, impl Fn, fn items, drop order
@@ -2988,7 +2990,10 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             ops = [self.expr(t, env, ctx, d + 2, suffix) for _ in range(self.r.randint(6, 12))]
             return "(" + " ^ ".join(o for o, _ in ops) + ")", any(o for _, o in ops)
         c = self.wpick([(4, "bin_safe"), (3, "bit"), (2, "shift"), (2, "cast"), (2, "divrem"), (2, "constdiv"), (1 if self.ord else 0, "ordx"), (2 if self.heap else 0, "heapx"), (2 if self.conv else 0, "conv"), (1, "neg"),
-                        (1, "if"), (1, "match"), (2, "call"), (1, "helper"), (1, "block"), (1, "len"), (2, "hazard")])
+                        (1, "if"), (1, "match"), (2, "call"), (1, "helper"), (1, "block"), (1, "len"), (2, "hazard"),
+                        (4 if self.num else 0, "num")])
+        if c == "num":
+            return self.num_int_expr(t, env, ctx, d)
         if c == "hazard":
             if self.chance(self.hazard * 10):
                 h = self.hazard_expr(t, env, ctx, d)
@@ -3165,6 +3170,118 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             return "(%s %s %s)" % (x, c, y)
         return "(%s %s %s)" % (y, c, x)
 
+    # ---- --num: the primitive types' methods (plan 3.6) ----
+    # Not generated: what panics inside core (pow and abs overflow, from_digit/to_digit/is_digit
+    # with a radix over 36): rustc reports core's location, std-lite its own.
+    NUM_CHARS = ["'a'", "'Z'", "'0'", "'7'", "'f'", "'G'", "' '", "'\\t'", "'\\n'", "'_'", "'~'", "'\\u{7f}'",
+                 "'\\u{0}'", "'ß'", "'Σ'", "'σ'", "'ǅ'", "'Ⅻ'", "'ⅻ'", "'①'", "'٣'", "'\\u{a0}'", "'\\u{2028}'",
+                 "'\\u{3000}'", "'İ'", "'é'", "'中'", "'\\u{1F600}'", "'\\u{10FFFF}'", "'ᾈ'", "'\\u{2160}'"]
+
+    def num_recv(self, t, env, ctx, d):
+        a, ao = self.expr(t, env, ctx, d + 1, True)
+        return "(%s)" % a, ao
+
+    def num_int_expr(self, t, env, ctx, d):
+        n, sg = bits(t), signed(t)
+        a, ao = self.num_recv(t, env, ctx, d)
+        b, bo = self.expr(t, env, ctx, d + 1, True)
+        o = ao or bo
+        c = self.wpick([(3, "wrapping"), (2, "saturating"), (3, "checked"), (2, "overflowing"), (2, "pow"),
+                        (1, "abs_diff"), (2, "euclid"), (2, "bits"), (2 if sg else 0, "abs"), (1 if sg else 0, "signum")])
+        if c in ("wrapping", "saturating"):
+            return "%s.%s_%s(%s)" % (a, c, self.pick(["add", "sub", "mul"]), b), o
+        if c == "checked":
+            op = self.pick(["add", "sub", "mul", "div", "rem"])
+            if self.chance(self.hazard * 5):  # None: a panic at the unwrap, the user's line
+                return "%s.checked_%s(%s).unwrap()" % (a, op, b), o
+            if self.chance(0.3):
+                return "(match %s.checked_%s(%s) { Some(x) => x, None => %s })" % (a, op, b, self.int_lit(t)), o
+            return "%s.checked_%s(%s).unwrap_or(%s)" % (a, op, b, self.int_lit(t)), o
+        if c == "overflowing":
+            return "%s.overflowing_%s(%s).0" % (a, self.pick(["add", "sub", "mul"]), b), o
+        if c == "pow":
+            # in range for every base and exponent (an overflow panics in core)
+            m, em = {8: (3, 3), 16: (15, 3), 32: (255, 3), 64: (255, 7)}[n]
+            e, eo = self.expr("u32", env, ctx, d + 1, True)
+            return "(%s & %s).pow((%s) & %d)" % (a, self.mask(t, m), e, em), o or eo
+        if c == "abs_diff":
+            return "(%s.abs_diff(%s) as %s)" % (a, b, t), o
+        if c == "euclid":
+            op = self.pick(["div_euclid", "rem_euclid"])
+            if self.chance(self.hazard * 10):
+                x = self.opaque_operand(t, env, ctx)
+                if x:  # zero, or MIN by -1: the panic is at the call (track_caller)
+                    return "%s.%s(%s)" % ("%s::MIN" % t if sg and self.chance(0.3) else a, op, x), True
+            if sg:
+                return "%s.%s((%s & %s) + 1)" % (a, op, b, self.mask(t, (1 << (n - 2)) - 1)), o
+            return "%s.%s(%s | 1)" % (a, op, b), o
+        if c == "bits":
+            return "(%s.%s() as %s)" % (a, self.pick(["count_ones", "leading_zeros", "trailing_zeros"]), t), o
+        if c == "abs":
+            return "(%s >> 1).abs()" % a, ao
+        return "%s.signum()" % a, ao
+
+    def num_float_expr(self, t, env, ctx, d):
+        c = self.wpick([(4, "round"), (2, "minmax"), (1, "powi"), (1, "special")])
+        if c == "special":
+            return "%s::%s" % (t, self.pick(["NAN", "INFINITY", "NEG_INFINITY", "NAN"])), False
+        a, ao = self.num_recv(t, env, ctx, d)
+        if c == "round":
+            return "%s.%s()" % (a, self.pick(["abs", "floor", "ceil", "round", "trunc", "signum"])), ao
+        if c == "minmax":
+            b, bo = self.expr(t, env, ctx, d + 1, True)
+            return "%s.%s(%s)" % (a, self.pick(["min", "max"]), b), ao or bo
+        e, eo = self.expr("i32", env, ctx, d + 1, True)
+        return "%s.powi(((%s) %% 5))" % (a, e), ao or eo
+
+    def num_radix(self):
+        return self.pick([2, 8, 10, 16, 36, self.r.randint(2, 36)])
+
+    def num_char_leaf(self, env, ctx, d):
+        if self.chance(0.5):
+            return self.pick(self.NUM_CHARS), False
+        return self.num_recv("char", env, ctx, d)
+
+    def num_char_expr(self, env, ctx, d):
+        c = self.wpick([(3, "case"), (2, "from_digit")])
+        if c == "case":
+            a, ao = self.num_char_leaf(env, ctx, d)
+            return "%s.%s()" % (a, self.pick(["to_ascii_uppercase", "to_ascii_lowercase"])), ao
+        r = self.num_radix()
+        x, xo = self.expr("u32", env, ctx, d + 1, True)
+        return "char::from_digit((%s) %% %d, %d).unwrap_or('?')" % (x, r + self.pick([0, 0, 2]), r), xo
+
+    CHAR_PREDS = ["is_alphabetic", "is_numeric", "is_alphanumeric", "is_whitespace", "is_uppercase", "is_lowercase",
+                  "is_ascii", "is_ascii_alphabetic", "is_ascii_digit", "is_ascii_hexdigit", "is_ascii_uppercase",
+                  "is_ascii_lowercase", "is_ascii_alphanumeric", "is_ascii_whitespace", "is_ascii_punctuation",
+                  "is_ascii_graphic", "is_ascii_control"]
+
+    def num_bool_expr(self, env, ctx, d):
+        c = self.wpick([(4, "char"), (2, "int"), (1, "float"), (1, "digit")])
+        if c == "char":
+            a, ao = self.num_char_leaf(env, ctx, d)
+            return "%s.%s()" % (a, self.pick(self.CHAR_PREDS)), ao
+        if c == "digit":
+            a, ao = self.num_char_leaf(env, ctx, d)
+            r = self.num_radix()
+            if self.chance(0.5):
+                return "%s.is_digit(%d)" % (a, r), ao
+            return "(%s.to_digit(%d) == Some(%d))" % (a, r, self.r.randint(0, r - 1)), ao
+        if c == "float":
+            t = self.pick(list(FLOATS))
+            a, ao = self.num_recv(t, env, ctx, d)
+            return "%s.is_nan()" % a, ao
+        t = self.pick(list(INTS))
+        a, ao = self.num_recv(t, env, ctx, d)
+        if signed(t) and self.chance(0.4):
+            return "%s.%s()" % (a, self.pick(["is_positive", "is_negative"])), ao
+        if not signed(t) and self.chance(0.3):
+            return "%s.is_power_of_two()" % a, ao
+        b, bo = self.expr(t, env, ctx, d + 1, True)
+        if self.chance(0.5):
+            return "%s.overflowing_%s(%s).1" % (a, self.pick(["add", "sub", "mul"]), b), ao or bo
+        return "%s.checked_%s(%s).is_some()" % (a, self.pick(["add", "sub", "mul", "div", "rem"]), b), ao or bo
+
     def places_kind(self, env, ctx, kinds, elem):
         out = []
         for v in env.vars():
@@ -3180,12 +3297,14 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             ops = [self.expr(t, env, ctx, d + 2, suffix) for _ in range(self.r.randint(6, 12))]
             return "(" + " + ".join(o for o, _ in ops) + ")", any(o for _, o in ops)
         c = self.wpick([(5, "bin"), (2, "cast"), (1, "neg"), (1, "if"), (2, "call"), (1, "match"),
-                        (1 if self.ord else 0, "ordx")])
+                        (1 if self.ord else 0, "ordx"), (3 if self.num else 0, "num")])
+        if c == "num":
+            return self.num_float_expr(t, env, ctx, d)
         if c == "ordx":
             # f64::max/min ignore a NaN; largest (PartialOrd) doesn't
             a, ao = self.expr(t, env, ctx, d + 1, True)
             b, bo = self.expr(t, env, ctx, d + 1, True)
-            if self.chance(0.5) or not self.known_triggers:  # f32/f64::max and min aren't in rsc's std yet
+            if self.chance(0.5):
                 return "largest(%s, %s)" % (a, b), ao or bo
             return "(%s).%s(%s)" % (a, self.pick(["max", "min"]), b), ao or bo
         if c == "call":
@@ -3222,7 +3341,9 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         if d >= self.edepth or self.nodes > self.NODE_MAX or self.total > self.TOTAL_MAX:
             return self.leaf("bool", env, ctx, True)
         c = self.wpick([(5, "cmp"), (2, "logic"), (1, "not"), (1, "eq_compound"), (1, "call"), (1, "leaf"), (1, "matches"),
-                        (1, "remzero"), (2 if self.ord else 0, "ord")])
+                        (1, "remzero"), (2 if self.ord else 0, "ord"), (3 if self.num else 0, "num")])
+        if c == "num":
+            return self.num_bool_expr(env, ctx, d)
         if c == "call":
             r = self.call_expr("bool", env, ctx, d)
             if r:
@@ -3280,7 +3401,9 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         return self.leaf("bool", env, ctx, True)
 
     def char_expr(self, env, ctx, d):
-        c = self.wpick([(2, "leaf"), (2, "u8cast"), (1, "if"), (1, "call")])
+        c = self.wpick([(2, "leaf"), (2, "u8cast"), (1, "if"), (1, "call"), (3 if self.num else 0, "num")])
+        if c == "num":
+            return self.num_char_expr(env, ctx, d)
         if c == "u8cast":
             a, ao = self.expr("u8", env, ctx, d + 1, True)
             return "(%s as char)" % a, ao
@@ -4733,10 +4856,11 @@ def main(argv):
     ap.add_argument("--node-max", type=int, default=None, help="nodes in one expression (NODE_MAX); 0: no bound")
     ap.add_argument("--m6", action="store_true", help="closures: captures, Fn/FnMut/FnOnce through generics, drop order")
     ap.add_argument("--m7", action="store_true", help="iterators, sorts, HashMap (implies --m6)")
+    ap.add_argument("--num", action="store_true", help="the primitive types' methods (wrapping, checked, pow, char classes, ..)")
     a = ap.parse_args(argv[1:])
     sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
                          a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv,
-                         node_max=a.node_max, m6=a.m6, m7=a.m7).generate())
+                         node_max=a.node_max, m6=a.m6, m7=a.m7, num=a.num).generate())
 
 
 if __name__ == "__main__":
