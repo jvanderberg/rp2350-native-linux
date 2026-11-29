@@ -64,14 +64,6 @@ In the debug build (IR validation); the release build compiles them anyway:
 
 ## Borrowck's own
 
-- `rustc_pattern_bindings_after_at_copy_and_move_mixed` (a MISS: rustc says
-  E0382 at 16:9). `let a @ NC(b, c @ NC(d, e)) = NC(C, NC(C, C));`: the IR
-  is now rustc's order (`_9 = move _1.1; _10 = move _1;`, sema binds a
-  subpattern's bindings first), but `_1` is the initializer's temporary,
-  and `MovePaths::build` tracks a temporary only when it is dropped, so the
-  move of the partly moved `_1` isn't seen. With a variable (`let x = ..;
-  let a @ .. = x;`) rsc gives the E0382.
-
 - `rustc_borrowck_borrowck_assign_to_andmut_in_borrowed_loc` (known): rsc
   E0503, rustc E0503 and E0506 for `*y.pointer += 1` (y mutably borrowed).
   rsc reports one access error per (place, span), as rustc's
