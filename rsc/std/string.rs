@@ -5,6 +5,7 @@ use super::option::Option::{self, None, Some};
 use super::str::{decode_before, is_char_boundary};
 use super::vec::Vec;
 use super::clone::Clone;
+use super::cmp::{Eq, PartialEq};
 
 pub struct String {
     vec: Vec<u8>,
@@ -115,5 +116,37 @@ impl String {
 impl Clone for String {
     fn clone(&self) -> String {
         String::from(self.as_str())
+    }
+}
+
+impl PartialEq for String {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for String {}
+
+impl PartialEq<str> for String {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl<'a> PartialEq<&'a str> for String {
+    fn eq(&self, other: &&'a str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for str {
+    fn eq(&self, other: &String) -> bool {
+        self == other.as_str()
+    }
+}
+
+impl<'a> PartialEq<String> for &'a str {
+    fn eq(&self, other: &String) -> bool {
+        *self == other.as_str()
     }
 }
