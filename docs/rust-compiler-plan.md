@@ -578,6 +578,9 @@ Partial moves drop the remaining fields one by one.
   trait bounds, lifetime bounds on `dyn` objects (`dyn Trait + 'a` is not
   checked), `impl Trait` capture rules, and code that only Polonius
   accepts.
+- **Out, decided 2026-11-29: `macro_rules`.** Only the built-in macros
+  (section 3.1) are supported. A program with `macro_rules!` is rejected
+  with "not supported"; the coverage audit counts it as by design.
 
 ## 6. Code, tools and debugging
 

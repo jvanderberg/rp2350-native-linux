@@ -1,6 +1,7 @@
 //! `std::mem`.
 
 use super::intrinsics::{ptr_read, ptr_write};
+use super::default::Default;
 
 pub use super::intrinsics::{align_of, forget, size_of};
 
@@ -13,6 +14,11 @@ pub fn replace<T>(dest: &mut T, src: T) -> T {
         ptr_write(p, src);
         old
     }
+}
+
+/// core's: `replace(dest, T::default())`.
+pub fn take<T: Default>(dest: &mut T) -> T {
+    replace(dest, T::default())
 }
 
 pub fn swap<T>(x: &mut T, y: &mut T) {
