@@ -16,7 +16,7 @@ mod intrinsics;
 mod matches;
 mod ord;
 
-pub use clone::{clone_fn, default_fn};
+pub use clone::{clone_fn, default_fn, from_fn};
 pub use eq::eq_fn;
 pub use ord::cmp_fn;
 pub use drop::{drop_glue, drops_to_calls};
@@ -1961,7 +1961,7 @@ impl<'a> B<'a> {
         self.use_place(proj(&place, Proj::Deref), inner)
     }
 
-    fn cast(&mut self, o: Operand, from: TyId, to: TyId, span: Sp) -> Rvalue {
+    pub(super) fn cast(&mut self, o: Operand, from: TyId, to: TyId, span: Sp) -> Rvalue {
         let fk = self.s.tcx.kind(from).clone();
         let tk = self.s.tcx.kind(to).clone();
         let kind = match (&fk, &tk) {
@@ -2268,7 +2268,15 @@ impl<'a> B<'a> {
         } else {
             let et = args[1];
             let ep = proj(&proj(&xp, Proj::Downcast(bail_v)), Proj::Field(0));
-            let eo = self.use_place(ep, et);
+            let mut eo = self.use_place(ep, et);
+            // another error type: `From::from(e)`
+            if let (Some(tr), true) = (self.s.from_trait, rargs[1] != et) {
+                let decl = self.s.traits[tr as usize].items[0].decl;
+                let c = self.s.callee(decl, alloc::vec![rargs[1], et]);
+                let l = self.temp(rargs[1], span);
+                self.call_into(c, alloc::vec![eo], Place::local(l), false, span);
+                eo = Operand::Move(Place::local(l));
+            }
             Rvalue::Aggregate(AggKind::Adt(ra, 1, rargs), alloc::vec![eo])
         };
         self.assign(Place::local(RETURN_PLACE), rv, span);

@@ -283,6 +283,8 @@ pub enum FnSrc {
     Clone(TyId),
     /// `rs.default.N`, the compiler-known `Default::default`: `fn() -> T`.
     Default(TyId),
+    /// `rs.from.N`, a compiler-known `From::from`: `fn(A) -> B`, a cast.
+    From(TyId, TyId),
 }
 
 pub struct FnInfo {
@@ -409,6 +411,9 @@ pub struct Sema {
     pub clone_trait: Option<u32>,
     pub default_trait: Option<u32>,
     pub default_fns: Vec<(TyId, FnId)>,
+    pub from_trait: Option<u32>,
+    pub into_trait: Option<u32>,
+    pub from_fns: Vec<(TyId, TyId, FnId)>,
     /// `std::cmp::PartialEq` and `Eq`.
     pub peq_trait: Option<u32>,
     pub eq_trait: Option<u32>,
@@ -553,6 +558,9 @@ impl Sema {
             clone_trait: None,
             default_trait: None,
             default_fns: Vec::new(),
+            from_trait: None,
+            into_trait: None,
+            from_fns: Vec::new(),
             peq_trait: None,
             eq_trait: None,
             assoc_env: Vec::new(),

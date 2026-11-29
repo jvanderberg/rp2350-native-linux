@@ -21,13 +21,7 @@ pub const MAX_DEPTH: u32 = 64;
 
 /// Whether `t` mentions a type parameter.
 pub fn has_param(tcx: &Tcx, t: TyId) -> bool {
-    match tcx.kind(t) {
-        TyKind::Param(_) => true,
-        TyKind::Tuple(xs) | TyKind::Adt(_, xs) | TyKind::FnDef(_, xs) => xs.iter().any(|&x| has_param(tcx, x)),
-        TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => has_param(tcx, *x),
-        TyKind::FnPtr(xs, r) => xs.iter().any(|&x| has_param(tcx, x)) || has_param(tcx, *r),
-        _ => false,
-    }
+    super::traits::any_param(tcx, t, &|_| true)
 }
 
 impl Sema {

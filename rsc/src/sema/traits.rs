@@ -30,11 +30,16 @@ pub const HOLE: u32 = 0xFFFF_0000;
 
 /// Whether `t` mentions a HOLE parameter.
 pub fn has_hole(tcx: &Tcx, t: TyId) -> bool {
+    any_param(tcx, t, &|n| n >= HOLE)
+}
+
+/// Whether `t` mentions a `Param(n)` with `f(n)`.
+pub fn any_param(tcx: &Tcx, t: TyId, f: &dyn Fn(u32) -> bool) -> bool {
     match tcx.kind(t) {
-        TyKind::Param(n) => *n >= HOLE,
-        TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Slice(x) | TyKind::Array(x, _) => has_hole(tcx, *x),
-        TyKind::Adt(_, xs) | TyKind::Tuple(xs) => xs.iter().any(|&x| has_hole(tcx, x)),
-        TyKind::FnPtr(xs, r) => has_hole(tcx, *r) || xs.iter().any(|&x| has_hole(tcx, x)),
+        TyKind::Param(n) => f(*n),
+        TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Slice(x) | TyKind::Array(x, _) => any_param(tcx, *x, f),
+        TyKind::Adt(_, xs) | TyKind::Tuple(xs) | TyKind::FnDef(_, xs) => xs.iter().any(|&x| any_param(tcx, x, f)),
+        TyKind::FnPtr(xs, r) => any_param(tcx, *r, f) || xs.iter().any(|&x| any_param(tcx, x, f)),
         _ => false,
     }
 }
@@ -106,6 +111,28 @@ pub enum Sel {
     Builtin,
 }
 
+/// `b: From<a>` for scalars, as core's lossless conversions: a wider
+/// integer of the same signedness or a wider signed one; usize from u8,
+/// u16; isize from u8, i8, i16; an integer from bool; u32, u64 from char;
+/// char from u8; f64 from f32 and integers to 32 bits, f32 to 16.
+pub fn lossless(tcx: &Tcx, a: TyId, b: TyId) -> bool {
+    use crate::ty::{FloatTy, IntTy::*};
+    match (tcx.kind(a), tcx.kind(b)) {
+        (TyKind::Int(x), TyKind::Int(y)) => match (*x, *y) {
+            (Usize | Isize, _) => false,
+            (x, Usize) => matches!(x, U8 | U16),
+            (x, Isize) => matches!(x, U8 | I8 | I16),
+            (x, y) => y.size() > x.size() && (y.signed() || !x.signed()),
+        },
+        (TyKind::Bool, TyKind::Int(_)) => true,
+        (TyKind::Char, TyKind::Int(y)) => matches!(y, U32 | U64),
+        (TyKind::Int(U8), TyKind::Char) => true,
+        (TyKind::Float(FloatTy::F32), TyKind::Float(FloatTy::F64)) => true,
+        (TyKind::Int(x), TyKind::Float(f)) => !matches!(x, Usize | Isize) && x.size() <= if *f == FloatTy::F64 { 4 } else { 2 },
+        _ => false,
+    }
+}
+
 /// One-way matching: binds `pat`'s `Param(n)` (n < binds.len()) so that
 /// `pat` becomes `t`.
 pub fn match_ty(tcx: &Tcx, pat: TyId, t: TyId, binds: &mut [Option<TyId>]) -> bool {
@@ -144,26 +171,47 @@ pub fn match_all(tcx: &Tcx, ps: &[TyId], ts: &[TyId], binds: &mut [Option<TyId>]
     ps.len() == ts.len() && ps.iter().zip(ts.iter()).all(|(&p, &t)| match_ty(tcx, p, t, binds))
 }
 
-/// Whether two impl headers can name one type, their `Param`s as
-/// wildcards (coherence, E0119; conservative for repeated parameters).
-pub fn overlap(tcx: &Tcx, a: TyId, b: TyId) -> bool {
+/// Whether two impl headers (self type, then trait arguments) may unify:
+/// each side's `Param`s (impl `a`'s below `na`, `b`'s below `nb`) bound
+/// consistently (`impl<T> From<T> for T` and `impl From<f64> for M` don't).
+pub fn overlap(tcx: &Tcx, xs: &[TyId], ys: &[TyId], na: u32, nb: u32) -> bool {
+    let mut ba = alloc::vec![None; na as usize];
+    let mut bb = alloc::vec![None; nb as usize];
+    xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(&x, &y)| ov(tcx, x, y, &mut ba, &mut bb))
+}
+
+fn ov(tcx: &Tcx, a: TyId, b: TyId, ba: &mut [Option<TyId>], bb: &mut [Option<TyId>]) -> bool {
+    for (t, u, bs) in [(a, b, &mut *ba), (b, a, &mut *bb)] {
+        if let TyKind::Param(n) = *tcx.kind(t) {
+            if let Some(slot) = bs.get_mut(n as usize) {
+                // a second use: against the first binding (no more bindings)
+                return match *slot {
+                    Some(v) => ov(tcx, v, u, &mut [], &mut []),
+                    None => {
+                        *slot = Some(u);
+                        true
+                    }
+                };
+            }
+        }
+    }
     if a == b {
         return true;
     }
+    let all = |xs: &[TyId], ys: &[TyId], ba: &mut [Option<TyId>], bb: &mut [Option<TyId>]| xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(&x, &y)| ov(tcx, x, y, ba, bb));
     match (tcx.kind(a), tcx.kind(b)) {
-        (TyKind::Param(_), _) | (_, TyKind::Param(_)) => true,
-        (TyKind::Ref(m, x), TyKind::Ref(n, y)) | (TyKind::RawPtr(m, x), TyKind::RawPtr(n, y)) => m == n && overlap(tcx, *x, *y),
-        (TyKind::Array(x, n), TyKind::Array(y, k)) => n == k && overlap(tcx, *x, *y),
-        (TyKind::Slice(x), TyKind::Slice(y)) => overlap(tcx, *x, *y),
-        (TyKind::Tuple(xs), TyKind::Tuple(ys)) | (TyKind::Adt(_, xs), TyKind::Adt(_, ys)) if xs.len() == ys.len() => {
-            let same_head = match (tcx.kind(a), tcx.kind(b)) {
-                (TyKind::Adt(p, _), TyKind::Adt(q, _)) => p == q,
-                _ => true,
-            };
-            same_head && xs.iter().zip(ys.iter()).all(|(&x, &y)| overlap(tcx, x, y))
-        }
-        (TyKind::FnPtr(xs, r), TyKind::FnPtr(ys, s)) if xs.len() == ys.len() => {
-            xs.iter().zip(ys.iter()).all(|(&x, &y)| overlap(tcx, x, y)) && overlap(tcx, *r, *s)
+        // (a parameter not bound here: outer, or a second use's; never a
+        // type that mentions it: `T` and `Wrap<T>`)
+        (TyKind::Param(n), _) => !any_param(tcx, b, &|m| m == *n),
+        (_, TyKind::Param(n)) => !any_param(tcx, a, &|m| m == *n),
+        (TyKind::Ref(m, x), TyKind::Ref(n, y)) | (TyKind::RawPtr(m, x), TyKind::RawPtr(n, y)) => m == n && ov(tcx, *x, *y, ba, bb),
+        (TyKind::Array(x, n), TyKind::Array(y, k)) => n == k && ov(tcx, *x, *y, ba, bb),
+        (TyKind::Slice(x), TyKind::Slice(y)) => ov(tcx, *x, *y, ba, bb),
+        (TyKind::Tuple(xs), TyKind::Tuple(ys)) => all(&xs.clone(), &ys.clone(), ba, bb),
+        (TyKind::Adt(p, xs), TyKind::Adt(q, ys)) => p == q && all(&xs.clone(), &ys.clone(), ba, bb),
+        (TyKind::FnPtr(xs, r), TyKind::FnPtr(ys, s)) => {
+            let (r, s) = (*r, *s);
+            all(&xs.clone(), &ys.clone(), ba, bb) && ov(tcx, r, s, ba, bb)
         }
         _ => false,
     }
@@ -263,6 +311,9 @@ impl Sema {
             return Some(Sel::Builtin);
         }
         if Some(tr) == self.default_trait && self.default_builtin(ty, tr, env, copy, depth) {
+            return Some(Sel::Builtin);
+        }
+        if Some(tr) == self.from_trait && args.len() == 1 && lossless(&self.tcx, args[0], ty) {
             return Some(Sel::Builtin);
         }
         if self.is_cmp_trait(tr) && (self.traits[tr as usize].generics == 0 || args == [ty]) && self.eq_builtin(ty, tr, env, copy, depth) {
@@ -437,6 +488,7 @@ impl Sema {
                 None => Some((decl, args.to_vec())),
             },
             Sel::Builtin if Some(tr) == self.clone_trait => Some((crate::ir::build::clone_fn(self, self_ty), Vec::new())),
+            Sel::Builtin if Some(tr) == self.from_trait => Some((crate::ir::build::from_fn(self, targs[0], self_ty), Vec::new())),
             Sel::Builtin if Some(tr) == self.default_trait => Some((crate::ir::build::default_fn(self, self_ty), Vec::new())),
             // `eq`: `rs.eq.N`; `ne`: the default body
             Sel::Builtin if Some(tr) == self.peq_trait && item == 0 => Some((crate::ir::build::eq_fn(self, self_ty), Vec::new())),

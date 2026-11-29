@@ -316,11 +316,13 @@ impl Sema {
         self.trait_decls.insert(decl, (t, 0));
         // the compiler-bound traits, in the prelude (std-lite's own
         // headers name them too: `impl Clone for String`)
-        for (m, n) in [(&b"clone"[..], &b"Clone"[..]), (b"cmp", b"PartialEq"), (b"cmp", b"Eq"), (b"cmp", b"PartialOrd"), (b"cmp", b"Ord"), (b"default", b"Default")] {
+        for (m, n) in [(&b"clone"[..], &b"Clone"[..]), (b"cmp", b"PartialEq"), (b"cmp", b"Eq"), (b"cmp", b"PartialOrd"), (b"cmp", b"Ord"), (b"default", b"Default"), (b"convert", b"From"), (b"convert", b"Into")] {
             if let Some(Def::Trait(t)) = item(self, m, n, Ns::Type) {
                 match n {
                     b"Clone" => self.clone_trait = Some(t),
                     b"Default" => self.default_trait = Some(t),
+                    b"From" => self.from_trait = Some(t),
+                    b"Into" => self.into_trait = Some(t),
                     b"PartialEq" => self.peq_trait = Some(t),
                     b"Eq" => self.eq_trait = Some(t),
                     b"PartialOrd" => self.pord_trait = Some(t),
@@ -1537,9 +1539,13 @@ impl Sema {
         }
         let derived = fmt == Some(FmtTrait::Debug) && matches!(*self.kind(self_ty), TyKind::Adt(a, _) if self.adtinfo[a.0 as usize].derive_debug);
         let clash = derived
-            || self.impls.iter().any(|o| {
-                o.tr == tr && super::traits::overlap(&self.tcx, o.self_ty, self_ty) && o.trait_args.iter().zip(targs.iter()).all(|(&x, &y)| super::traits::overlap(&self.tcx, x, y))
-            });
+            || {
+                let mine: Vec<TyId> = core::iter::once(self_ty).chain(targs.iter().copied()).collect();
+                self.impls.iter().any(|o| {
+                    let theirs: Vec<TyId> = core::iter::once(o.self_ty).chain(o.trait_args.iter().copied()).collect();
+                    o.tr == tr && super::traits::overlap(&self.tcx, &theirs, &mine[..theirs.len().min(mine.len())], o.generics, k)
+                })
+            };
         if clash {
             let m = cat(&["conflicting implementations of trait `", &tname, "` for type `", &self.ty_str(self_ty), "`"]);
             self.error(file, item.sp, Some("E0119"), m);

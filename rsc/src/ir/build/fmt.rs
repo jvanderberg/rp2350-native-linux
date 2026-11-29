@@ -195,6 +195,7 @@ fn build_synthesized(s: &mut Sema, sink: &mut dyn crate::sema::BodySink, ast: &A
             FnSrc::Cmp(ty, partial) => super::ord::build_cmp(s, ast, t, f, ty, partial),
             FnSrc::Clone(ty) => super::clone::build_clone(s, ast, t, f, ty),
             FnSrc::Default(ty) => super::clone::build_default(s, ast, t, f, ty),
+            FnSrc::From(a, b) => super::clone::build_from(s, ast, t, f, a, b),
             _ => continue,
         };
         s.push_body(body);

@@ -49,6 +49,30 @@ pub fn default_fn(s: &mut Sema, ty: TyId) -> FnId {
     f
 }
 
+/// The compiler-known `From::from` of scalar `a` to `b`: `fn(A) -> B`.
+pub fn from_fn(s: &mut Sema, a: TyId, b: TyId) -> FnId {
+    if let Some(&(_, _, f)) = s.from_fns.iter().find(|x| x.0 == a && x.1 == b) {
+        return f;
+    }
+    let name = cat(&["rs.from.", &crate::sema::num(a.0 as u64), ".", &crate::sema::num(b.0 as u64)]);
+    let f = new_synth(s, &name, alloc::vec![a], b, FnSrc::From(a, b));
+    s.from_fns.push((a, b, f));
+    f
+}
+
+pub fn build_from(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, a: TyId, ty: TyId) -> Body {
+    let sp = Sp::default();
+    let mut b = B::new(s, ast, t, f, FileId(0), sp, ty);
+    let x = b.new_local(a, LocalKind::Arg, false, None, sp);
+    b.body.arg_count = 1;
+    b.push_scope();
+    let rv = b.cast(Operand::Move(Place::local(x)), a, ty, sp);
+    b.assign(Place::local(RETURN_PLACE), rv, sp);
+    b.pop_scope(sp);
+    b.term(TermKind::Return, sp);
+    b.finish()
+}
+
 pub fn build_default(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId) -> Body {
     let sp = Sp::default();
     let mut b = B::new(s, ast, t, f, FileId(0), sp, ty);

@@ -2121,12 +2121,17 @@ impl<'a> Ck<'a> {
                 args[0]
             }
             Some(TyKind::Adt(a, args)) if Some(a) == lang.result => {
-                let v = self.inf.new_var(VarKind::Gen);
-                let want = self.mk(TyKind::Adt(a, alloc::vec![v, args[1]]));
+                let (v, f) = (self.inf.new_var(VarKind::Gen), self.inf.new_var(VarKind::Gen));
+                let want = self.mk(TyKind::Adt(a, alloc::vec![v, f]));
                 let ret = self.ret;
                 if !self.unify(ret, want) {
-                    let m = cat(&["`?` couldn't convert the error: the function returns `", &self.tys(ret), "`, the operand is `", &self.tys(t), "`"]);
+                    let m = cat(&["the `?` operator can only be used on `Result`s in a function that returns `Result`, not `", &self.tys(ret), "`"]);
                     self.err(sp, "E0277", m);
+                } else if !self.unify(f, args[1]) {
+                    // another error type: `From::from(e)` (the builder's)
+                    if let Some(tr) = self.s.from_trait {
+                        self.obligs.push((sp, f, tr, alloc::vec![args[1]]));
+                    }
                 }
                 args[0]
             }
@@ -3212,10 +3217,11 @@ impl<'a> Ck<'a> {
         if is_var(st) {
             // an integer or float literal's type: Clone, PartialEq and
             // PartialOrd are compiler-known for every such type, Eq and Ord
-            // for the integers (`let x = 5; x.clone()`, `x.max(3)`)
+            // for the integers (`let x = 5; x.clone()`, `x.max(3)`); Into
+            // the blanket impl's (`let m: M = 2.5.into()`)
             let int = self.inf.var_kind(st) == Some(VarKind::Int);
             if int || self.inf.var_kind(st) == Some(VarKind::Float) {
-                for (tr, rhs) in [(self.s.clone_trait, false), (self.s.peq_trait, true), (self.s.pord_trait, true), (if int { self.s.ord_trait } else { None }, false)] {
+                for (tr, rhs) in [(self.s.clone_trait, false), (self.s.peq_trait, true), (self.s.pord_trait, true), (if int { self.s.ord_trait } else { None }, false), (self.s.into_trait, false)] {
                     let Some(tr) = tr else { continue };
                     if let Some(i) = self.s.traits[tr as usize].items.iter().position(|x| x.name == name) {
                         out.push((tr, i as u32, if rhs { Some(alloc::vec![st]) } else { None }));
@@ -3286,7 +3292,7 @@ impl<'a> Ck<'a> {
                 let hits: Vec<usize> = (0..self.s.impls.len()).filter(|&i| self.s.impls[i].tr == tr && self.may_match(self.s.impls[i].self_ty, t)).collect();
                 // a derived `Rhs = Self` beside the one user impl: the
                 // argument's type selects (`s.eq(&t)`, `s.eq(&5)`)
-                let derived = self.s.is_cmp_trait(tr) && self.derived_head(tr, t);
+                let derived = self.s.is_cmp_trait(tr) && self.derived_head(tr, t) || Some(tr) == self.s.from_trait;
                 if let ([i], false) = (&hits[..], derived) {
                     let i = *i;
                     let n = self.s.impls[i].generics;

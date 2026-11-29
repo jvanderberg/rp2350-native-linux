@@ -97,6 +97,31 @@ pub trait Default {
 }
 ";
 
+/// `std::convert`: compiler-bound. Into is From's (the blanket impl);
+/// From is reflexive, and compiler-known for the lossless scalar
+/// conversions (`u32: From<u8>`, `f64: From<i32>`, `u32: From<char>`, ..):
+/// `rs.from.N`, a cast.
+const CONVERT_SRC: &[u8] = b"
+pub trait From<T> {
+    fn from(value: T) -> Self;
+}
+pub trait Into<T> {
+    fn into(self) -> T;
+}
+impl<T, U: From<T>> Into<U> for T {
+    fn into(self) -> U {
+        U::from(self)
+    }
+}
+impl<T> From<T> for T {
+    fn from(t: T) -> T {
+        t
+    }
+}
+";
+
+pub static CONVERT: &[u8] = squeezed!(CONVERT_SRC);
+
 /// `std::cmp`: compiler-bound, in core's shape (`Rhs = Self`). `==` on
 /// scalars and `&str` is built in; on other types it is `PartialEq::eq`,
 /// compiler-known for tuples, arrays, slices and `#[derive(PartialEq)]`
@@ -225,7 +250,7 @@ pub trait IndexMut<Idx: ?Sized>: Index<Idx> {
 pub static OPS: &[u8] = squeezed!(OPS_SRC);
 
 /// The compiler-bound modules parsed as std source after STD_FILES.
-pub static COMPILER_MODS: &[(&str, &[u8])] = &[("intrinsics", INTRINSICS), ("clone", CLONE), ("cmp", CMP), ("default", DEFAULT), ("ops", OPS)];
+pub static COMPILER_MODS: &[(&str, &[u8])] = &[("intrinsics", INTRINSICS), ("clone", CLONE), ("cmp", CMP), ("default", DEFAULT), ("convert", CONVERT), ("ops", OPS)];
 
 /// `std::intrinsics` (rsc/std/README.md's table, agreed with H): the
 /// signatures only. The builder lowers each call in place (FnSrc::Intrinsic);

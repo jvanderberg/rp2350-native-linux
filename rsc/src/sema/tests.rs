@@ -1321,6 +1321,31 @@ fn main() { let p: P = Default::default(); let _: (u8, E) = f(); let _ = (p.x, p
     }
 }
 
+/// From/Into: the lossless scalar conversions are a cast (`rs.from.N`),
+/// `x.into()` the blanket impl's instance, a user From beside the
+/// reflexive one isn't a conflict (`impl<T> From<T> for W<T>` neither),
+/// and `?` converts the error; rustc's errors.
+#[test]
+fn from_into() {
+    let t = ir("struct W<T>(T);
+impl<T> From<T> for W<T> { fn from(t: T) -> W<T> { W(t) } }
+struct E(u8);
+impl From<u8> for E { fn from(c: u8) -> E { E(c) } }
+fn f(r: Result<u8, u8>) -> Result<u8, E> { Ok(r?) }
+fn main() { let a: u32 = 5u8.into(); let w: W<i8> = W::from(1i8); let _ = (a, w.0, u64::from('a'), f(Ok(1))); }");
+    assert!(t.contains("as u32 (IntToInt)") && t.contains("Into.into.inst(") && t.contains("rs.E.From.from("), "{t}");
+    let cases: [(&str, &str); 5] = [
+        ("fn g() { let _x: u8 = 300u16.into(); }", "E0277"),
+        ("fn g() { let _ = u32::from(5i8); }", "E0277"),
+        ("struct M; impl From<M> for M { fn from(m: M) -> M { m } }", "E0119"),
+        ("struct A; fn g() -> Result<u8, A> { let r: Result<u8, u16> = Ok(1); Ok(r?) }", "E0277"),
+        ("fn g() { let x = 5u8; let _y = x.into(); }", "E0282"),
+    ];
+    for (src, want) in cases {
+        assert_eq!(codes(&cat(&[src, "\nfn main() {}"])), [want], "{src}");
+    }
+}
+
 /// Match lowering's false edges (rustc's lower_match_tree): from each
 /// leaf's pre-binding block, and from its guard's failure, to the next
 /// leaf's start (or-alternatives are leaves); an `if let`'s last leaf to
