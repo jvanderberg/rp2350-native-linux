@@ -64,12 +64,6 @@ In the debug build (IR validation); the release build compiles them anyway:
 
 ## Borrowck's own
 
-- `rustc_borrowck_borrowck_assign_to_andmut_in_borrowed_loc` (known): rsc
-  E0503, rustc E0503 and E0506 for `*y.pointer += 1` (y mutably borrowed).
-  rsc reports one access error per (place, span), as rustc's
-  `access_place_error_reported`, which matches `x += 1`, `x.0 += 1` and
-  `*r += 1` (one error each in rustc); for a deref after a field rustc gives
-  both, with the same place and span in its MIR. The rule is not found.
 - `rustc_lifetimes_lifetime_errors_ex1_return_one_existing_name_if_else_using_impl`
   (known): rsc E0621, rustc the general error. rustc gives no E0621 in a
   method of a trait impl; `FnDef` doesn't say a fn is one (not wanted for
