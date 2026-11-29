@@ -18,3 +18,4 @@
 8000488 --size 1.0 --clone --eq --ord --heap --conv --m7 (gen.py of cd99145)
 8000495 --size 1.0 --clone --eq --ord --heap --conv --m7 (gen.py of cd99145)
 8000498 --size 1.0 --clone --eq --ord --heap --conv --m7 (gen.py of cd99145)
+8700064 --size 1.0 --m5 --clone --eq --ord --heap --conv --m7 --num --enums (gen.py of 94ed56d)
