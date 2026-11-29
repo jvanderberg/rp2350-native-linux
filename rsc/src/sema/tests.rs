@@ -1799,10 +1799,30 @@ fn unnumber(s: &str) -> String {
     out
 }
 
+/// `{closure#N}` as `{closure#K}`, K its index among its parent's
+/// closures: ids are global, and std's (imported first, or built when
+/// reached) shift the user's.
+fn per_parent(c: &Crate, s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("{closure#") {
+        let (head, tail) = rest.split_at(i + 9);
+        let n = tail.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let id: usize = tail[..n].parse().unwrap();
+        let parent = c.tcx.closures[id].parent;
+        let k = c.tcx.closures[..id].iter().filter(|d| d.parent == parent).count();
+        out.push_str(head);
+        out.push_str(&std::format!("{}", k));
+        rest = &tail[n..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The user's bodies and std's instances, printed (unnumbered), with
 /// their fns' symbols.
 fn printed(c: &Crate, bodies: &[Body]) -> Vec<(String, String)> {
-    let mut v: Vec<(String, String)> = bodies.iter().filter(|b| c.tcx.func(b.func).file == crate::diag::FileId(0) || c.tcx.func(b.func).instance_of.is_some()).map(|b| (unnumber(&c.tcx.func(b.func).symbol), unnumber(&crate::ir::print::print_body(&c.tcx, &c.sy, b)))).collect();
+    let mut v: Vec<(String, String)> = bodies.iter().filter(|b| c.tcx.func(b.func).file == crate::diag::FileId(0) || c.tcx.func(b.func).instance_of.is_some()).map(|b| (unnumber(&c.tcx.func(b.func).symbol), unnumber(&per_parent(c, &crate::ir::print::print_body(&c.tcx, &c.sy, b))))).collect();
     v.sort();
     v
 }
