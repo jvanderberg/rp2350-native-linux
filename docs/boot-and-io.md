@@ -43,11 +43,14 @@ writes it: Linux's flash routine refuses that sector.
 
 | Setting | Values |
 |---|---|
-| CPU speed | one of the five below |
+| CPU speed | one of those below (set by the display's mode while the display is on) |
 | PSRAM chip select | GP0, GP8, GP19 or GP47 (the pins QMI CS1 can be on), or found at boot |
 | SD card | a block of four pins in the SPI order, MISO, CS, SCK, MOSI (GP0–3, GP4–7, ... GP44–47); the block decides SPI0 or SPI1 (GP8–11, SPI1, by default) |
 | Wi-Fi radio | WL_ON, DIO, CS, CLK: any pins, with DIO and CLK both in GP0–31 or both in GP16–47 (PIO0 sees 32 at a time) |
 | Wi-Fi network | name and WPA passphrase (none for an open network) |
+| Display | off, or an HDMI mode ([HDMI display and USB keyboards](display.md)) |
+| HDMI pins | the + pins of the CK, D0, D1 and D2 pairs in GP12–19 (the DVI Sock's by default) |
+| USB port (Linux) | the console, or a host for keyboards (only with the display on) |
 | Setup countdown | 0–60 s, 10 by default |
 
 The sector has space reserved for options to come; it is zero now and
@@ -63,10 +66,10 @@ network, as before, so a board without a terminal keeps booting; save in
 setup to replace it.
 
 **The screen.** Up and down choose a line, and left and right change its
-value. Enter on CPU speed, PSRAM chip select or SD card pins opens a list
-of the choices (up and down, Enter to take one; a choice whose pins
-something else uses says so). On the Wi-Fi lines and the countdown, Enter
-types a value. On an action, it runs it. Esc cancels, and Ctrl-L draws the
+value. Enter on CPU speed, PSRAM chip select, SD card pins, Display or USB
+port opens a list of the choices (up and down, Enter to take one; a choice
+whose pins something else uses says so). On the Wi-Fi lines, the HDMI pins
+and the countdown, Enter types a value. On an action, it runs it. Esc cancels, and Ctrl-L draws the
 screen again. The actions find the PSRAM, test the SD
 card (it reports the card's size; pins the radio or the PSRAM has are
 refused) and the radio (it powers the chip and reads its bus test word,
@@ -92,7 +95,9 @@ booting the saved settings) goes back to the saved speed.
 **`reboot config`.** `/sbin/reboot` is a script that writes `config` to
 `/proc/rp2350/next_boot` before it runs BusyBox's reboot; the next boot
 opens setup. `reboot(2)` with `LINUX_REBOOT_CMD_RESTART2` and `"config"`
-does the same.
+does the same. Setup is always on the USB console, even when the USB port
+takes keyboards under Linux. `reboot bootsel` (or `"bootsel"`) asks the
+stub to go straight to the bootrom's USB BOOTSEL mode instead.
 
 **What Linux is told.** The stub copies the device tree from flash into
 the top 16 KiB of the PSRAM, which the memory node then leaves out
@@ -102,7 +107,10 @@ and `gpio-line-names` to core 1's pins (`PSRAM_CS`, `SD_MISO`, ..., `WL_CLK`)
 and those of the Linux peripherals that stay on; and `status = "disabled"`
 on i2c0, i2c1, spi0 or the ADC when core 1 has one of their pins, or SPI0
 for the SD card. On an RP2350A, GP30–47 are reserved and the ADC is off.
-The boot banner lists what was turned off.
+The boot banner lists what was turned off. With the HDMI display on, it
+also turns on the display (and keyboard) nodes, takes the display's 64 KiB
+from `sram-text`, and adds `tty0` to the kernel's consoles
+([display.md](display.md#what-linux-sees)).
 
 ### CPU speed
 
@@ -113,10 +121,16 @@ The boot banner lists what was turned off.
 | 250 MHz | 1.15 V | 83 MHz |
 | 300 MHz | 1.15 V | 100 MHz |
 | 348 MHz | 1.20 V | 116 MHz |
+| 336 MHz (HDMI) | 1.20 V | 112 MHz |
+
+336 MHz is the display's (every mode's pixel clock is 336 MHz over the
+HSTX's divider and 5): setup lists it between 300 and 348 MHz, marked "for
+HDMI". It has booted Linux to login on the board in each display mode,
+with the radio and the SD card in use.
 
 The flash and the PSRAM run at clk_sys over the smallest divider that
 gives at most 116 MHz; the flash's read delay is at least 5.7 ns at each
-speed (`board.rs`). Each setting was tested on the board, set and saved
+speed (`board.rs`). Each of the first five settings was tested on the board, set and saved
 through the setup screen: Linux booted to login with the SD card, swap
 and Wi-Fi up, and:
 
@@ -148,6 +162,12 @@ area they share is `linux/drivers/rp2350/rp2350-io.h`, mirrored in
 A PIO interrupt is not a wake source: the cyw43 driver leaves PIO0's IRQ
 pending, which would keep core 1 spinning.
 
+With the HDMI display on, core 1 also takes DMA_IRQ_0 as its NMI and draws
+scanlines in it, whatever the loop is doing (asleep, parked or in the
+radio's driver); a wake from the NMI alone goes back to sleep. With the USB
+port taking keyboards, the loop polls a USB host in place of the console
+once the boot messages are out ([display.md](display.md)).
+
 With the feature `core1-sram` (the default), core 1's hot code runs from
 SRAM instead of through the XIP cache: the SD path, the USB stack, the loop,
 `mem*` and the radio's poll (with the cyw43 driver's runner inlined into
@@ -170,7 +190,9 @@ of core 1's code in flash.
 The console is a USB CDC-ACM port (`/dev/cu.usbmodemnative1` on a Mac), and
 the kernel's tty, console and earlycon over the SRAM rings
 (`rp2350-ringcon.c`, `ttyRC0`). Opening the port at 1200 baud and then
-closing it reboots the board into BOOTSEL; `load.sh` uses this.
+closing it reboots the board into BOOTSEL; `load.sh` uses this. When the
+USB port takes keyboards there is no console there under Linux (the HDMI
+display is the console): `reboot bootsel` or `reboot config` brings it back.
 
 ### Wi-Fi
 

@@ -12,6 +12,7 @@
 //! | 0x040 | network control (`NET_*`) |
 //! | 0x080 | SD card control (`BLK_*`), its segment list at 0x0c0 |
 //! | 0x100 | flash control (`FL_*`) |
+//! | 0x140 | keyboards (`KBD_*`, the USB port's in keyboard mode), their ring at 0x160 |
 //! | 0x200 | flash page buffer (256 bytes) |
 //! | 0x400 | the flash routine's stack (1 KiB, top at 0x800) |
 //! | 0x800 | network receive ring (core 1 to Linux), `NET_SLOTS` slots |
@@ -20,7 +21,7 @@
 //! | 0x3900 | SD read slots' control (`BLK_RD_*`), the slots at 0x3a00 |
 //!
 //! Doorbells: core 1 rings core 0's (`ring_core0`, SIO_IRQ_BELL, IRQ 26
-//! on core 0) with `BELL_NET` or `BELL_BLK` when it hands Linux something;
+//! on core 0) with `BELL_NET`, `BELL_BLK` or `BELL_KBD` when it hands Linux something;
 //! Linux rings core 1's with `BELL1_*` when it queues work, which wakes
 //! core 1 from `wfi`.
 
@@ -86,6 +87,23 @@ pub const FL_PAGES: usize = FL + 0x10;
 pub const FL_STALL_MAX_US: usize = FL + 0x14;
 pub const FL_STALL_TOTAL_MS: usize = FL + 0x18;
 pub const FL_PAGE_BUF: usize = IO + 0x200;
+
+// keyboards (usb_host.rs; linux/drivers/rp2350/rp2350-kbd.c): a ring of
+// events, core 1 to Linux. A slot: u32 keyboard (from 1) | kind << 8,
+// then the 8-byte boot report (kind KBD_REPORT) or nothing (KBD_GONE: its
+// keys are all up).
+pub const KBD: usize = IO + 0x140;
+pub const KBD_HEAD: usize = KBD; // Linux: events taken
+pub const KBD_TAIL: usize = KBD + 0x04; // core 1: events put
+pub const KBD_LEDS: usize = KBD + 0x08; // Linux: the LEDs (the boot output report)
+pub const KBD_ATTACHED: usize = KBD + 0x0c; // core 1: keyboards attached now
+pub const KBD_DROPS: usize = KBD + 0x10; // core 1: events dropped (the ring was full)
+pub const KBD_RING: usize = IO + 0x160;
+pub const KBD_SLOTS: u32 = 8;
+pub const KBD_SLOT: usize = 16;
+pub const KBD_REPORT: u32 = 0;
+pub const KBD_GONE: u32 = 1;
+const _: () = assert!(KBD_RING + KBD_SLOTS as usize * KBD_SLOT <= FL_PAGE_BUF);
 pub const FL_STACK_TOP: usize = IO + 0x800;
 
 // core 1's counters (diagnostics; rp2350-net shows them as core1_stats)
@@ -128,6 +146,7 @@ pub const BLK_RD_SLOTS: usize = 3;
 // doorbells (bit numbers are the same on both sides)
 pub const BELL_NET: u32 = 1 << 0;
 pub const BELL_BLK: u32 = 1 << 1;
+pub const BELL_KBD: u32 = 1 << 2;
 #[allow(dead_code)]
 pub const BELL1_NET: u32 = 1 << 0;
 #[allow(dead_code)]

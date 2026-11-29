@@ -132,6 +132,27 @@
 			interrupts = <26>;
 		};
 
+		/*
+		 * The HDMI text display (rp2350-glass.c): core 1 draws its
+		 * text grid and font, in the top 64 KiB of SRAM0-7, which
+		 * sram-text then doesn't have; the reg is the part Linux
+		 * writes (boot/glass/src/area.rs). The stub sets both "okay"
+		 * when the display is on (setup), the keyboard when the USB
+		 * port takes keyboards (rp2350-kbd.c, through the I/O area).
+		 */
+		display@20058000 {
+			compatible = "raspberrypi,rp2350-glass";
+			reg = <0x20058000 0x8500>;
+			status = "disabled";
+		};
+
+		keyboard@20068140 {
+			compatible = "raspberrypi,rp2350-kbd";
+			reg = <0x20068000 0x4000>;
+			interrupts = <26>;
+			status = "disabled";
+		};
+
 		/* SRAM8/SRAM9: the console rings shared with core 1 */
 		rcon: console@20080000 {
 			compatible = "raspberrypi,rp2350-ringcon";

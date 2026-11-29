@@ -9,7 +9,8 @@
  *
  *   0x000 magic "RPIO", version
  *   0x040 network control         0x080 SD card control (segments at 0x0c0)
- *   0x100 flash control           0x200 flash page buffer (256 bytes)
+ *   0x100 flash control           0x140 keyboards (ring at 0x160)
+ *   0x200 flash page buffer (256 bytes)
  *   0x400 flash routine's stack   0x800 network receive ring
  *   0x2000 network transmit ring
  *
@@ -82,6 +83,22 @@
 #define RPIO_FL_OP_ERASE	1	/* the 4 KiB sector at addr */
 #define RPIO_FL_OP_PROGRAM	2	/* the 256-byte page at addr, from PAGE_BUF */
 
+/* keyboards (0x140): the USB port's in keyboard mode (boot/src/usb_host.rs).
+ * A ring of events, core 1 to Linux; a slot is a u32 keyboard (from 1) |
+ * kind << 8, then for RPIO_KBD_REPORT the 8-byte boot report (RPIO_KBD_GONE:
+ * that keyboard went away). Linux writes the LEDs (the boot output report:
+ * bit 0 Num Lock, 1 Caps Lock, 2 Scroll Lock, 3 Compose, 4 Kana). */
+#define RPIO_KBD_HEAD		0x140	/* Linux: events taken */
+#define RPIO_KBD_TAIL		0x144	/* core 1: events put */
+#define RPIO_KBD_LEDS		0x148	/* Linux */
+#define RPIO_KBD_ATTACHED	0x14c	/* core 1: keyboards attached now */
+#define RPIO_KBD_DROPS		0x150	/* core 1: events dropped, ring full */
+#define RPIO_KBD_RING		0x160
+#define RPIO_KBD_SLOTS		8
+#define RPIO_KBD_SLOT		16
+#define RPIO_KBD_REPORT		0
+#define RPIO_KBD_GONE		1
+
 /* core 1's counters: passes, passes with USB / PIO0 / doorbell / tick
  * pending, the last failed join's status, gSPI timeouts, ... */
 #define RPIO_DBG		0x3800
@@ -128,6 +145,7 @@
 /* doorbell bits: core 1 to core 0 */
 #define RPIO_BELL_NET		BIT(0)
 #define RPIO_BELL_BLK		BIT(1)
+#define RPIO_BELL_KBD		BIT(2)
 /* core 0 to core 1 */
 #define RPIO_BELL1_NET		BIT(0)
 #define RPIO_BELL1_BLK		BIT(1)

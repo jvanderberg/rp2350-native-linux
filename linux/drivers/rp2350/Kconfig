@@ -29,6 +29,24 @@ config RP2350_SD
 	  A block device, mmcblk0, whose requests core 1 carries out on the
 	  card over SPI1. No MMC layer.
 
+config RP2350_GLASS
+	bool "RP2350 HDMI text console (drawn by core 1)"
+	depends on OF && HAS_IOMEM && VT
+	select FONT_SUPPORT
+	help
+	  A VT console on the HDMI display core 1 runs (boot/src/video.rs):
+	  the console's cells and the font go to core 1's display area in
+	  SRAM, which it turns into scanlines. The font is any compiled-in
+	  one (FONTS) or loaded with setfont; rp2350_glass.font names it.
+
+config RP2350_KBD
+	bool "RP2350 USB keyboards (USB host run by core 1)"
+	depends on OF && HAS_IOMEM && INPUT
+	help
+	  Key events from the keyboards on the board's USB port when core 1
+	  runs it as a host (setup's "USB port: keyboards"), through hubs
+	  too.
+
 config RP2350_FLASH
 	bool "RP2350 flash regions as NOR MTD devices (/home)"
 	depends on OF && HAS_IOMEM && MTD

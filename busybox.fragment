@@ -36,3 +36,7 @@ CONFIG_HEXDUMP=y
 CONFIG_TAR=y
 CONFIG_GUNZIP=y
 CONFIG_GZIP=y
+# the HDMI console (docs/display.md): fonts from PSF files (glassfont picks
+# the kernel's own), and switching consoles
+CONFIG_SETFONT=y
+CONFIG_CHVT=y

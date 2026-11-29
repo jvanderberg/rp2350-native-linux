@@ -191,8 +191,6 @@ dependencies = [
 [[package]]
 name = "cyw43"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "033e856bf6f38c96fee3e3f398cceff0ca2c2fae5db255bcd23495216c7047da"
 dependencies = [
  "aligned",
  "cortex-m",
@@ -523,6 +521,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "glass"
+version = "0.1.0"
+dependencies = [
+ "pio",
+]
+
+[[package]]
 name = "hash32"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -671,6 +676,7 @@ dependencies = [
  "embassy-time-driver",
  "embedded-hal 1.0.0",
  "fugit",
+ "glass",
  "panic-rtt-target",
  "pio",
  "rp235x-hal",
@@ -678,6 +684,7 @@ dependencies = [
  "sdcard",
  "usb-device",
  "usbd-serial",
+ "usbhost",
 ]
 
 [[package]]
@@ -1239,6 +1246,10 @@ dependencies = [
  "nb 1.1.0",
  "usb-device",
 ]
+
+[[package]]
+name = "usbhost"
+version = "0.1.0"
 
 [[package]]
 name = "vcell"

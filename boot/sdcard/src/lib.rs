@@ -252,8 +252,9 @@ impl<B: SdBus> SdCard<B> {
 
     /// One command (chip select on), after the card is ready; its R1.
     fn command(&mut self, idx: u8, arg: u32) -> Result<u8, SdError> {
-        // (CMD12 interrupts a multi-block read: DO is the card's data)
-        if idx != 12 {
+        // (CMD12 interrupts a multi-block read: DO is the card's data; CMD0
+        // resets a card whatever it is doing)
+        if idx != 12 && idx != 0 {
             self.ready(BUSY_US)?;
         }
         let a = arg.to_be_bytes();
@@ -327,14 +328,22 @@ impl<B: SdBus> SdCard<B> {
     }
 
     /// Bring a card from power-up (or any state) to transfer state at `hz`.
+    // cold (at boot, then while no card answers): in flash, not core 1's
+    // SRAM (nativeboot's core1.x takes the crate's other code)
+    #[inline(never)]
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.sd_cold"))]
     fn init(&mut self) -> Result<(), SdError> {
         self.busy = false;
         self.bus.set_hz(INIT_HZ);
         self.bus.select(false);
         // at least 74 clocks with chip select off
         self.bus.send(&[0xFF; 10]);
+        self.unstick();
         let r = self.init_steps();
         self.deselect();
+        if let Err(e) = &r {
+            self.stats.last_error = Some(*e);
+        }
         let (info, high) = r?;
         self.run_hz = if high { self.hz } else { self.hz.min(DEFAULT_HZ) };
         self.bus.set_hz(self.run_hz);
@@ -343,6 +352,31 @@ impl<B: SdBus> SdCard<B> {
         Ok(())
     }
 
+    /// Ends a transfer a reset left the card in (a warm reboot doesn't power
+    /// it off): in a multi-block write it takes every byte as data until the
+    /// stop token, in a multi-block read it sends blocks until CMD12, and
+    /// neither answers CMD0 until then. On a card doing neither, the token
+    /// is ignored and CMD12 is an illegal command: no harm.
+    // cold (at boot, then while no card answers): in flash, not core 1's
+    // SRAM (nativeboot's core1.x takes the crate's other code)
+    #[inline(never)]
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.sd_cold"))]
+    fn unstick(&mut self) {
+        self.bus.select(true);
+        self.bus.send(&[TOKEN_STOP, 0xFF]);
+        // the end of a write: its busy time (a read's data has 0xFF bytes,
+        // so this comes back soon there too)
+        let _ = self.ready(BUSY_US);
+        let _ = self.command(12, 0);
+        let _ = self.ready(BUSY_US);
+        self.bus.select(false);
+        self.bus.send(&[0xFF; 10]);
+    }
+
+    // cold (at boot, then while no card answers): in flash, not core 1's
+    // SRAM (nativeboot's core1.x takes the crate's other code)
+    #[inline(never)]
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.sd_cold"))]
     fn init_steps(&mut self) -> Result<(CardInfo, bool), SdError> {
         self.bus.select(true);
         // CMD0 with chip select on: SPI mode, idle state

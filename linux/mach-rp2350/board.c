@@ -30,6 +30,7 @@
 #define RP_POWMAN_SCRATCH1	((void __iomem *)0x401000b4)
 #define BOOTS_MAGIC		0xb0070000
 #define REQ_SETUP		0x53455455
+#define REQ_BOOTSEL		0x4c455342	/* the bootrom's USB BOOTSEL mode */
 /* every PSM domain but the ring and crystal oscillators (bits 2, 3) */
 #define WDSEL_ALL_BUT_OSC	(GENMASK(24, 0) & ~(BIT(2) | BIT(3)))
 #define WATCHDOG_TRIGGER	BIT(31)
@@ -48,9 +49,12 @@ static void rp2350_restart(enum reboot_mode mode, const char *cmd)
 {
 	int ms;
 
-	/* reboot(2) with RESTART2 "config": the boot stub's setup screen next */
+	/* reboot(2) with RESTART2 "config": the boot stub's setup screen next;
+	 * "bootsel": the bootrom's USB BOOTSEL mode (picotool, mass storage) */
 	if (cmd && !strcmp(cmd, "config"))
 		writel(REQ_SETUP, RP_POWMAN_SCRATCH1);
+	else if (cmd && !strcmp(cmd, "bootsel"))
+		writel(REQ_BOOTSEL, RP_POWMAN_SCRATCH1);
 
 	/* the reset stops core 1 too: let it send the console's last lines
 	 * ("reboot: Restarting system") first, for up to 100 ms (it may have
@@ -121,7 +125,9 @@ static const struct proc_ops boot_ok_ops = {
 	.proc_write = boot_ok_write,
 };
 
-/* "config": the next boot opens the stub's setup screen (`reboot config`) */
+/* "config": the next boot opens the stub's setup screen (`reboot config`);
+ * "bootsel": the boot stub goes to the bootrom's USB BOOTSEL mode
+ * (`reboot bootsel`); "normal": neither */
 static ssize_t next_boot_write(struct file *f, const char __user *buf, size_t n, loff_t *pos)
 {
 	char k[16];
@@ -133,6 +139,8 @@ static ssize_t next_boot_write(struct file *f, const char __user *buf, size_t n,
 	strim(k);
 	if (!strcmp(k, "config"))
 		writel(REQ_SETUP, RP_POWMAN_SCRATCH1);
+	else if (!strcmp(k, "bootsel"))
+		writel(REQ_BOOTSEL, RP_POWMAN_SCRATCH1);
 	else if (!strcmp(k, "normal"))
 		writel(0, RP_POWMAN_SCRATCH1);
 	else
@@ -142,7 +150,9 @@ static ssize_t next_boot_write(struct file *f, const char __user *buf, size_t n,
 
 static int next_boot_show(struct seq_file *m, void *v)
 {
-	seq_puts(m, readl(RP_POWMAN_SCRATCH1) == REQ_SETUP ? "config\n" : "normal\n");
+	u32 r = readl(RP_POWMAN_SCRATCH1);
+
+	seq_puts(m, r == REQ_SETUP ? "config\n" : r == REQ_BOOTSEL ? "bootsel\n" : "normal\n");
 	return 0;
 }
 

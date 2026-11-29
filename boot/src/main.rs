@@ -15,14 +15,18 @@
 //! 5. the peripherals core 1 runs (the SD card on SPI0 or SPI1, the Wi-Fi
 //!    radio on PIO0, on the config's pins), then core 1;
 //! 6. the device tree for Linux (`fdt`: the one in flash at `DTB` with the
-//!    config applied), the boot watchdog (`boot`), and a jump to the XIP
-//!    kernel at `KERNEL` (Thumb), r0 = 0, r1 = ~0, r2 = that tree.
+//!    config applied), the HDMI display if it is on (`video`), the boot
+//!    watchdog (`boot`), and a jump to the XIP kernel at `KERNEL` (Thumb),
+//!    r0 = 0, r1 = ~0, r2 = that tree.
 //!
 //! Core 1 is the I/O processor (`core1_loop`): the USB
-//! console (`console`), Wi-Fi (`wifi`: frames for Linux's eth0) and the SD
-//! card (`sd`), in a loop that sleeps in `wfi` until USB, the radio, a
-//! doorbell from Linux or a 1 ms SysTick wakes it. It parks in SRAM while
-//! Linux writes flash (`io::serve_park`, `flash`). Its code runs from flash
+//! console (`console`), or with the USB port taking keyboards a USB host
+//! (`usb_host`) once the boot messages are out, Wi-Fi (`wifi`: frames for
+//! Linux's eth0) and the SD card (`sd`), in a loop that sleeps in `wfi`
+//! until USB, the radio, a doorbell from Linux or a 1 ms SysTick wakes it.
+//! The display's scanlines are drawn in its NMI (`video`), whatever the loop
+//! is doing. It parks in SRAM while Linux writes flash (`io::serve_park`,
+//! `flash`). Its hot code runs from SRAM (core1.x), the rest from flash
 //! (XIP); its data and stack are in the stub's SRAM (memory.x).
 //!
 //! The console ring layout is in linux/drivers/rp2350/rp2350-ringcon.c,
@@ -40,6 +44,8 @@ mod io;
 mod pins;
 mod sd;
 mod setup;
+mod usb_host;
+mod video;
 mod wifi;
 
 use core::mem::MaybeUninit;
@@ -66,6 +72,10 @@ const XIP_MAINT: usize = 0x1800_0000;
 const TIMERAWL: usize = 0x400b_0028;
 /// How long the radio may take to come up before eth0 is reported absent.
 const RADIO_BRING_UP_MS: u32 = 10_000;
+/// With the USB port taking keyboards: how long core 1 keeps the console
+/// for the boot messages, and longer if a terminal is still reading them.
+const CONSOLE_KEEP_US: u64 = 1_000_000;
+const CONSOLE_KEEP_MAX_US: u64 = 3_000_000;
 
 // ---- core 1: the I/O processor ----------------------------------------------------
 
@@ -95,17 +105,27 @@ struct Io {
     con: console::Console,
     radio: wifi::Radio,
     sd: sd::SdService,
+    /// The display runs (`video::start`): core 1 takes its NMI and the
+    /// mode changes Linux asks for (`video::poll`).
+    display: bool,
+    /// The USB port takes keyboards once the boot messages are out.
+    keyboard: bool,
 }
 // SAFETY: built on core 0 before core 1 starts, then core 1's alone.
 unsafe impl Send for Io {}
 
 fn core1_loop(io: Io, sys_hz: u32) -> ! {
     flash::CORE1_UP.store(true, Ordering::SeqCst);
-    let mut con = io.con;
+    if io.display {
+        video::core1_start();
+    }
+    let mut con = Some(io.con);
     // the radio's service (and its driver future) stays in this frame
     let mut radio = wifi::RadioService::new(io.radio.run(), RADIO_BRING_UP_MS);
     let mut sd = io.sd;
-    // wake sources for wfi; nothing is taken (PRIMASK stays set)
+    let started = io::now_us();
+    // wake sources for wfi; nothing is taken (PRIMASK stays set), but for
+    // the display's NMI, which PRIMASK doesn't mask
     cortex_m::interrupt::disable();
     // Not the radio's PIO interrupt (the chip's data-ready line): it can
     // stay up while the driver has nothing to do, which would keep core 1 spinning
@@ -131,12 +151,67 @@ fn core1_loop(io: Io, sys_hz: u32) -> ! {
         wr(io::DOORBELL_IN_CLR, !0);
         wr(NVIC_ICPR0, !0);
         wr(ICSR, ICSR_PENDSTCLR);
-        con.poll();
+        if let Some(c) = con.as_mut() {
+            c.poll();
+        }
         radio.poll();
         sd.poll();
-        con.poll();
-        if !io::PARK_REQ.load(Ordering::Relaxed) {
-            cortex_m::asm::wfi();
+        if io.display {
+            video::poll();
+        }
+        if let Some(c) = con.as_mut() {
+            c.poll();
+            let t = io::now_us() - started;
+            if io.keyboard && t > CONSOLE_KEEP_US && (console::out_empty() || t > CONSOLE_KEEP_MAX_US) {
+                // the console's done: the port is a host from here
+                drop(con.take());
+                keyboard_loop(&mut radio, &mut sd);
+            }
+        }
+        sleep(io.display);
+    }
+}
+
+/// Keyboard mode, for good: core 1's loop with the USB host in place of the
+/// console. In flash (not core1.x's `core1_loop`): the host isn't a hot path.
+#[inline(never)]
+fn keyboard_loop<F: core::future::Future<Output = ()>>(radio: &mut wifi::RadioService<F>, sd: &mut sd::SdService) -> ! {
+    let mut host = usbhost::Host::new();
+    let mut keys = usb_host::IoKeys::new();
+    let mut bus = usb_host::RpBus::new();
+    let mut run = core::pin::pin!(host.run(&mut bus, &mut keys));
+    loop {
+        io::serve_park();
+        let tick = rd(ICSR) & ICSR_PENDSTSET != 0;
+        wr(io::DBG_PASSES, rd(io::DBG_PASSES).wrapping_add(1));
+        if tick {
+            wr(io::DBG_WAKE_TICK, rd(io::DBG_WAKE_TICK).wrapping_add(1));
+        }
+        wr(io::DOORBELL_IN_CLR, !0);
+        wr(NVIC_ICPR0, !0);
+        wr(ICSR, ICSR_PENDSTCLR);
+        usb_host::poll_once(run.as_mut());
+        console::ring_keep_room();
+        radio.poll();
+        sd.poll();
+        video::poll();
+        sleep(true);
+    }
+}
+
+/// Core 1 waits for its next wake (USB, the doorbell, the tick), unless core
+/// 0 is waiting for it to park. With the display on, the NMI ends a `wfi`
+/// too, every eight lines: that alone goes back to sleep.
+#[inline(always)]
+fn sleep(display: bool) {
+    loop {
+        if io::PARK_REQ.load(Ordering::Relaxed) {
+            return;
+        }
+        cortex_m::asm::wfi();
+        let woken = rd(NVIC_ISPR0) & (1 << IRQ_USBCTRL | 1 << IRQ_SIO_BELL) != 0 || rd(ICSR) & ICSR_PENDSTSET != 0;
+        if !display || woken {
+            return;
         }
     }
 }
@@ -269,6 +344,7 @@ fn main() -> ! {
     #[cfg(feature = "core1-sram")]
     copy_core1_text();
     board::bootsel_if_requested();
+    boot::bootsel_if_requested();
     boot::watchdog_off();
     rtt_init_print!();
     let mut pac = hal::pac::Peripherals::take().unwrap();
@@ -408,9 +484,18 @@ fn main() -> ! {
             con.poll();
         }
     }
-    let tree = fdt::patch(DTB, cfg, ps.cs, mem, sys_hz);
+    // the display: its mode must be the CPU speed (not after failed boots,
+    // at the stock speed), and the tree must have room for its area
+    let mode = cfg.mode().filter(|m| m.cpu_khz * 1000 == sys_hz);
+    let want = fdt::Want { display: mode.is_some(), keyboard: cfg.usb == config::USB_KEYBOARD };
+    let tree = fdt::patch(DTB, cfg, ps.cs, mem, sys_hz, want);
+    let display = match mode {
+        Some(m) if tree.display => video::start(m, cfg.display, cfg.hdmi_pins(), sys_hz),
+        _ => false,
+    };
+    let keyboard = display && tree.keyboard;
 
-    let io = Io { con, radio, sd };
+    let io = Io { con, radio, sd, display, keyboard };
     let mut mc = hal::multicore::Multicore::new(&mut pac.PSM, &mut pac.PPB, &mut sio.fifo);
     mc.cores()[1].spawn(CORE1_STACK.take().unwrap(), move || core1_loop(io, sys_hz)).unwrap();
 
@@ -431,6 +516,24 @@ fn main() -> ! {
             let _ = core::fmt::write(&mut m, format_args!(" {}", n));
         }
         say(format_args!("{}\n", m.as_str()));
+    }
+    if let Some(m) = cfg.mode() {
+        let [ck, d0, d1, d2] = cfg.hdmi_pins();
+        if display {
+            say(format_args!(
+                "nativeboot: HDMI {} (CK+ GP{}, D0+ GP{}, D1+ GP{}, D2+ GP{}): Linux's console tty0\n",
+                m.name, ck, d0, d1, d2
+            ));
+        } else if mode.is_none() {
+            say(format_args!("nativeboot: HDMI off: {} needs the CPU at {} MHz\n", m.name, board::Mhz(m.cpu_khz)));
+        } else {
+            say(format_args!("nativeboot: HDMI off: no room in SRAM for it (or no display node in the tree)\n"));
+        }
+    }
+    if keyboard {
+        say(format_args!(
+            "nativeboot: the USB port takes keyboards from Linux's start: no console here until `reboot config`\n"
+        ));
     }
     let (used, size) = stack_used();
     say(format_args!("nativeboot: core 0 stack: {} of {} bytes used\n", used, size));
@@ -472,5 +575,5 @@ impl core::fmt::Write for Msg {
 #[used]
 pub static PICOTOOL_ENTRIES: [hal::binary_info::EntryAddr; 2] = [
     hal::binary_info::rp_cargo_bin_name!(),
-    hal::binary_info::rp_program_description!(c"Boot stub + I/O core (USB console, Wi-Fi, SD, flash) for native Linux (Cortex-M33)"),
+    hal::binary_info::rp_program_description!(c"Boot stub + I/O core (USB console or keyboards, Wi-Fi, SD, flash, HDMI text) for native Linux (Cortex-M33)"),
 ];
