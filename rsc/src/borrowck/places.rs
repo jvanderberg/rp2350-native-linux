@@ -891,7 +891,12 @@ fn may_dangle(tcx: &Tcx, a: crate::ty::AdtId) -> bool {
 pub fn drop_slots(tcx: &Tcx, t: TyId, out: &mut Vec<u32>) {
     let env = DEnv { slots: Slots::Pos(0), params: &[] };
     walk_drop(tcx, t, &env, &mut 0, Seen::Owned, 6, out);
-    out.sort_unstable();
+    // Through the shared u64 heapsort: core's u32 sort_unstable would be
+    // ~2.5 KiB of board text for this one caller.
+    let mut k: Vec<u64> = out.iter().map(|&x| x as u64).collect();
+    crate::util::sort_u64(&mut k);
+    out.clear();
+    out.extend(k.iter().map(|&x| x as u32));
     out.dedup();
 }
 
