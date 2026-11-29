@@ -72,7 +72,10 @@ then_with, iter::once/repeat/empty. S37 and R1 are in the next merge
 batch. Report 2 routing: P10 G47, P11 G48 (S, high); P12's diagnostic
 G49 (S); P12 G50 (L, high), P13 G51, P15 G52, P16 G53, P17 G54, P18 G55,
 P20 G56 (L); P14 after 3.4; P19 is G25; P21 done on rsc6/std 65d0f9f.
-Gaps P22 and later are reported but not yet routed.
+Report 3 routing: P22 G58 (S, high), P26 G59 (S), bst's `-> impl
+Iterator + 'a` added to G35; P23 G60, P24 G61, P25 G62 (L); G38
+(join) moved to the front of L's queue. Gaps P27 and later are reported
+but not yet routed.
 
 Status: **open** (reported, not fixed), **flight** (fixed on a worker
 branch, not yet in the plan head), **fixed** (in the plan head).
@@ -102,11 +105,11 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P19 (G25) | std (G25) | a closure or a fn item as a `Pattern` | `s.contains(\|c: char\| c.is_ascii_digit())`, `s.starts_with(char::is_whitespace)` | routed (G25) |
 | P20 (G56) | std | Iterator `find_map`, `flatten`, `try_fold` | `(0..9).find_map(\|i\| if i > 3 { Some(i) } else { None })` | routed (G56, L) |
 | P21 | std | `mem::take` (`replace` and `swap` work) | `std::mem::take(&mut s)` | flight (rsc6/std 65d0f9f) |
-| P22 | sema | a reference in a constant or static: "not supported"; also a byte string in a constant (`const B64: &[u8; 64] = b"..";`) | `const ONE: &[u8] = &[1, 2, 3];`, `const ROWS: &[&str] = &["x"];`, a `&'static [&str]` field in a static's struct literal (`[&str; 2]` by value works) | open |
-| P23 | std | slice `chunks` (and probably `windows`, `chunks_exact`) | `for c in v.chunks(2) {}` | open |
-| P24 | std | `to_vec` needs `T: Copy` (SliceCopyExt); rustc's needs Clone | `fn f(p: &Vec<String>) -> Vec<String> { p[1..].to_vec() }` | open |
-| P25 | std | `cmp::Reverse` | `heap.push(Reverse(x))`, `sort_by_key(\|x\| Reverse(*x))` | open |
-| P26 | sema diag | E0599 names a generic struct with the wrong parameter names | in bst (K, V), `no method named as_deref found for Option<Box<Node<T, E>>>` | open (minor) |
+| P22 (G58) | sema | a reference in a constant or static: "not supported"; also a byte string in a constant (`const B64: &[u8; 64] = b"..";`) | `const ONE: &[u8] = &[1, 2, 3];`, `const ROWS: &[&str] = &["x"];`, a `&'static [&str]` field in a static's struct literal (`[&str; 2]` by value works) | routed (G58, S, high) |
+| P23 (G60) | std | slice `chunks` (and probably `windows`, `chunks_exact`) | `for c in v.chunks(2) {}` | routed (G60, L) |
+| P24 (G61) | std | `to_vec` needs `T: Copy` (SliceCopyExt); rustc's needs Clone | `fn f(p: &Vec<String>) -> Vec<String> { p[1..].to_vec() }` | routed (G61, L) |
+| P25 (G62) | std | `cmp::Reverse` | `heap.push(Reverse(x))`, `sort_by_key(\|x\| Reverse(*x))` | routed (G62, L) |
+| P26 (G59) | sema diag | E0599 names a generic struct with the wrong parameter names | in bst (K, V), `no method named as_deref found for Option<Box<Node<T, E>>>` | routed (G59, S) |
 | R2 | sema/std | `a..`, `..b`, `..` as values (outside slicing) | `v.drain(at..)` | open |
 | D1 | 3.4 | `Box<dyn Fn(u64) -> u64>` in a struct field | aoc_crates' monkeys | open (phase 3) |
 | P27 | std | `Peekable<I, T>` has two parameters (rustc: `Peekable<I>`), so a user struct can't name `Peekable<CharIndices<'a>>`: E0107. Also `next_if`, `iter::from_fn` | `struct L<'a> { c: std::iter::Peekable<std::str::CharIndices<'a>> }` | open |
