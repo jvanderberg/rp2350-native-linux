@@ -1062,6 +1062,9 @@ impl Sema {
                 return Some(Some(v));
             }
         }
+        // Known (G22): an ADT's bound's associated types are holes, so a
+        // field can't name one (`struct P<I: Iterator> { x: Option<I::Item> }`,
+        // std's Peekable); rustc accepts it.
         if self.in_adt {
             self.unsupported(file, psp, "an associated type of a struct's or enum's parameter");
         } else {
