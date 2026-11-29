@@ -1,9 +1,0 @@
-class: rsc-reject
-signature: error: internal: no box_free for a moved-out Box
-seed: 1060302 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of aae7e52)
-detail: /Users/joshv/.t3/worktrees/rp2350-native-linux/rsc-fuzz-0192b7fffedd234b/rsc/target/harness/fuzz-40484-939049877-177/src/m.rs:24:1: error: internal: no box_free for a moved-out Box
---- rsc stderr
-time: read 0 ms; peak memory 0 KiB
-/Users/joshv/.t3/worktrees/rp2350-native-linux/rsc-fuzz-0192b7fffedd234b/rsc/target/harness/fuzz-40484-939049877-177/src/m.rs:24:1: error: internal: no box_free for a moved-out Box
-time: analysis 0 ms, borrowck 0 ms; peak memory 0 KiB
-

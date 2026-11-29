@@ -75,6 +75,7 @@ pub static STD_FILES: &[(&str, &[u8])] = &[];
 pub static STD_FILES: &[(&str, &[u8])] = &[
     ("borrow", squeezed!(include_bytes!("../../std/borrow.rs"))),
     ("boxed", squeezed!(include_bytes!("../../std/boxed.rs"))),
+    ("cell", squeezed!(include_bytes!("../../std/cell.rs"))),
     ("collections", squeezed!(include_bytes!("../../std/collections.rs"))),
     ("fmt", squeezed!(include_bytes!("../../std/fmt.rs"))),
     ("hash", squeezed!(include_bytes!("../../std/hash.rs"))),
@@ -83,6 +84,7 @@ pub static STD_FILES: &[(&str, &[u8])] = &[
     ("num", squeezed!(include_bytes!("../../std/num.rs"))),
     ("option", squeezed!(include_bytes!("../../std/option.rs"))),
     ("prelude", squeezed!(include_bytes!("../../std/prelude.rs"))),
+    ("rc", squeezed!(include_bytes!("../../std/rc.rs"))),
     ("result", squeezed!(include_bytes!("../../std/result.rs"))),
     ("slice", squeezed!(include_bytes!("../../std/slice.rs"))),
     ("str", squeezed!(include_bytes!("../../std/str.rs"))),

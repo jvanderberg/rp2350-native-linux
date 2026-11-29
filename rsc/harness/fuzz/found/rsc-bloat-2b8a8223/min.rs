@@ -1,8 +1,34 @@
-struct S2 {
+struct S0 {
+    f0: f64,
+    f1: (i32, i8, f64),
+    f2: [usize; 2],
+    f3: u32,
+    f4: u32,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum E1 {
-    V0 { x0: i16, x1: i8 },
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+struct S1 {
+    f0: u32,
+    f1: i8,
+    f2: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+struct S2 {
+    f0: u16,
+    f1: Option<i32>,
+}
+#[derive(Clone, Copy, Debug, PartialOrd, Ord, Default)]
+struct S3 {
+    f0: usize,
+    f1: i16,
+    f2: Option<i16>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+enum E0 {
+    #[default] V0,
+}
+struct D1 {
+    id: u32,
+    v: i32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 struct Pair<T> {
@@ -23,13 +49,15 @@ fn pick<T: Copy>(c: bool, a: T, b: T) -> T {
 fn first<T: Copy>(xs: &[T], d: T) -> T {
     if xs.is_empty() { d } else { xs[0] }
 }
-fn apply<T, U>(f: fn(T) -> U, x: T) -> U {
-    f(x)
-}
 trait Val {
     fn val(&self) -> i64;
     fn twice(&self) -> i64 {
         self.val() + self.val()
+    }
+}
+impl Val for bool {
+    fn val(&self) -> i64 {
+        if *self { 1 } else { 0 }
     }
 }
 fn total<T: Val>(xs: &[T]) -> i64 {
@@ -42,12 +70,9 @@ fn both<A: Val, B: Val>(a: &A, b: &B) -> i64 {
 trait Make {
     fn make(n: u32) -> Self;
 }
-fn build<T: Make + Val>(n: u32) -> i64 {
-    T::make(n).val() + T::make(n).twice()
-}
-impl Make for i8 {
-    fn make(n: u32) -> i8 {
-        n as i8
+impl Val for i8 {
+    fn val(&self) -> i64 {
+        (*self as i64) & 0xffff_ffff
     }
 }
 impl Val for i16 {
@@ -60,14 +85,14 @@ impl Make for i16 {
         n as i16
     }
 }
-impl Val for i32 {
-    fn val(&self) -> i64 {
-        (*self as i64) & 0xffff_ffff
-    }
-}
 impl Make for i32 {
     fn make(n: u32) -> i32 {
         n as i32
+    }
+}
+impl Val for i64 {
+    fn val(&self) -> i64 {
+        (*self as i64) & 0xffff_ffff
     }
 }
 impl Make for i64 {
@@ -75,34 +100,19 @@ impl Make for i64 {
         n as i64
     }
 }
+impl Val for isize {
+    fn val(&self) -> i64 {
+        (*self as i64) & 0xffff_ffff
+    }
+}
 impl Make for isize {
     fn make(n: u32) -> isize {
         n as isize
     }
 }
-impl Val for u8 {
-    fn val(&self) -> i64 {
-        (*self as i64) & 0xffff_ffff
-    }
-}
-impl Make for u8 {
-    fn make(n: u32) -> u8 {
-        n as u8
-    }
-}
 impl Make for u16 {
     fn make(n: u32) -> u16 {
         n as u16
-    }
-}
-impl Val for u32 {
-    fn val(&self) -> i64 {
-        (*self as i64) & 0xffff_ffff
-    }
-}
-impl Make for u32 {
-    fn make(n: u32) -> u32 {
-        n as u32
     }
 }
 impl Val for u64 {
@@ -115,12 +125,43 @@ impl Make for u64 {
         n as u64
     }
 }
+impl Val for usize {
+    fn val(&self) -> i64 {
+        (*self as i64) & 0xffff_ffff
+    }
+}
 impl Make for usize {
     fn make(n: u32) -> usize {
         n as usize
     }
 }
+impl Val for S3 {
+    fn val(&self) -> i64 {
+        self.f0.val() + self.f1.val()
+    }
+}
+impl PartialEq for S0 {
+    fn eq(&self, other: &Self) -> bool {
+        self.f0 == other.f0 && self.f1 == other.f1 && self.f2 == other.f2 && self.f3 == other.f3
+    }
+}
+impl PartialEq for S3 {
+    fn eq(&self, other: &Self) -> bool {
+        self.f0 == other.f0 && self.f1 == other.f1
+    }
+}
+impl Eq for S3 {}
+fn differ<T: Eq>(a: &T, b: &T) -> bool {
+    a != b
+}
 use std::cmp::Ordering;
+fn largest<T: PartialOrd + Copy>(a: T, b: T) -> T {
+    if a > b { a } else { b }
+}
+fn largest_of<T: PartialOrd + Copy>(xs: &[T]) -> T {
+    let mut m = xs[0];
+    m
+}
 fn less<T: PartialOrd>(a: &T, b: &T) -> bool {
     a < b
 }
@@ -152,49 +193,83 @@ fn conv_err(x: i32) -> u32 {
         Err(ErrB(c)) => c,
     }
 }
-static G0: u32 = 349_438_032;
-const C1: [u64; 37] = [17_121_665_169_500_881_784u64; 37];
+impl From<u32> for S1 {
+    fn from(x: u32) -> S1 {
+        S1 { f0: x, f1: 0b1111110i8, f2: 10_835_176_348_086_819_036u64 }
+    }
+}
+const C0: [u16; 30] = [13u16; 30];
 impl S2 {
-    const K2: i16 = i16::MAX;
+    const K1: u32 = 0b11001001100001000001110101100011u32;
 }
-fn add_i8(a: i8, b: i8) -> i8 {
-    if (b > 0 && a > i8::MAX - b) || (b < 0 && a < i8::MIN - b) { a } else { a + b }
+impl S3 {
+    const K2: i64 = 4_236_604_281_742_462_532;
 }
-fn add_u64(a: u64, b: u64) -> u64 {
-    if a > u64::MAX - b { a } else { a + b }
+fn add_i64(a: i64, b: i64) -> i64 {
+    if (b > 0 && a > i64::MAX - b) || (b < 0 && a < i64::MIN - b) { a } else { a + b }
 }
-fn div_i32(a: i32, b: i32) -> i32 {
-    if b == 0 || (a == i32::MIN && b == -1) { a } else { a / b }
+fn div_i64(a: i64, b: i64) -> i64 {
+    if b == 0 || (a == i64::MIN && b == -1) { a } else { a / b }
 }
-fn div_i8(a: i8, b: i8) -> i8 {
-    if b == 0 || (a == i8::MIN && b == -1) { a } else { a / b }
+fn mul_i32(a: i32, b: i32) -> i32 {
+    let p = a as i64 * b as i64;
+    if p > i32::MAX as i64 || p < i32::MIN as i64 { a } else { a * b }
 }
-fn sub_i8(a: i8, b: i8) -> i8 {
-    if (b < 0 && a > i8::MAX + b) || (b > 0 && a < i8::MIN + b) { a } else { a - b }
+fn mul_u32(a: u32, b: u32) -> u32 {
+    let p = a as u64 * b as u64;
+    if p > u32::MAX as u64 || p < u32::MIN as u64 { a } else { a * b }
 }
-fn f0(mut a0: (Pair<i16>,), a1: (Pair<i64>, Pair<i32>, i8), mut a2: E1) -> Pair<i32> {
-    a1.1
+fn sub_u32(a: u32, b: u32) -> u32 {
+    if a < b { b - a } else { a - b }
 }
-fn f2(a0: ((u8, i32, i32), Option<i16>, Pair<i8>)) -> E1 {
-    let v17: i16 = i16::make(54961);
-    let mut v28: String = String::from("hello");
-    let mut v32: u64 = (v28.len() as u64);
-    E1::V0 { x0: S2::K2, x1: ('b35: { if v32.cmp(&first(&C1[..], C1[(v17 as usize) % 37])).is_le() { break 'b35 (-1); } 81i8 }) }
+fn f1(a0: &mut Pair<Pair<i64>>, a1: &i32, a2: i32, a3: f32, mut a4: D1, a5: &[bool], a6: &S3, a7: &[u64], mut a8: Vec<u32>) -> D1 {
+    D1 { id: 8, v: mul_i32({ let b111: i32 = a2; b111 }, (match a2 { -2147483648 | -1191361796 | 257 => *a1, _ => *a1 })) }
+}
+fn f4(a0: &mut [f64], mut a1: E0, a2: Option<Result<u64, i32>>) -> u64 {
+    let mut k11: u32 = 0;
+    let v53: S1 = (sub_u32(k11, k11)).into();
+    ('b62: { if (S2::K1 >= k11) { break 'b62 <u64 as Make>::make(v53.f0); } <u64 as Make>::make(v53.f0) })
 }
 fn main() {
-    let r18: Pair<i32> = f0((pick((order(&G0, &(match S2::K2 { -24_025i16..-24_004 => G0, _ => G0 })) > 0), Pair { a: (S2::K2 & (i16::from((0b1000111i8 % 2i8)) / -4i16)), b: S2::K2 }, Pair { a: (<i16 as Make>::make(12219) ^ ('b1: { if (C1[(S2::K2 as usize) % 37] != pick(true, 37u64, 0x4663b87374a7c20du64)) { break 'b1 S2::K2; } S2::K2 })), b: (((if (pick::<i32>(false, 16i32, -1322216037i32) <= pick(true, 32i32, 59i32)) { S2::K2 } else { S2::K2 }) & 16383) + (S2::K2 & 0x3fffi16)) }),), (Pair::new((-(18i64 >> 1)), ((57i64 & 0x3fffffffffffffff) + (0x35i64 & 4611686018427387903))), f0(((match G0 { 6 | 128 | 65536 | 1_347_879_275 if matches!(S2::K2, i16::MIN..32281) => Pair::new(((((S2::K2 & 127) * (65i16 & 127)) & 16383) - ((!S2::K2) & 0x3fff)), S2::K2), 0xe14777a8 if (G0 <= <u32 as Make>::make(60481)) => Pair { a: ((S2::K2 & 127) * ((!0x42i16) & 127)), b: (S2::K2 & S2::K2) }, _ => Pair::new(<i16 as Make>::make(59037), ((((1_637_072_168_425_078_169u64 / 16777216u64) & 256u64) != 18446744073709551614u64) as i16)) }),), pick((S2::K2.partial_cmp(&((S2::K2 >> 1) / -1i16)) == Some(Ordering::Equal)), (match G0 { 0..0xfc5dd9f4 if false => (Pair::new((0x0i64 << ((45u8 | 7u8) & 63)), 62i64), Pair { a: <i32 as Make>::make(47253), b: 0b111111i32 }, -42i8), _ => ((match G0 { 4013729413 => (if true { Pair::new((('b6: { if (C1 < [u64::make(33495); 37]) { break 'b6 0x3ei64; } (pick(false, false, true) as i64) }) << (4058902883720764198i64 & 63)), both(&G0, &G0)) } else { Pair { a: ((conv_err((((-1330871675i32 & 32767) * (-2119729808i32 & 32767))).min(8i32)) as i64) << ((43u16 | ('b7: { if (6_160_458_751_947_558_718i64 >= -6_718_519_038_913_529_086i64) { break 'b7 (0x17u16 ^ 7124u16); } pick(false, 13u16, 9923u16) })) & 63)), b: Val::val(&S2::K2) } }), 87 => Pair { a: <i64 as Make>::make(55994), b: (if (order(&G0, &u32::from((conv_err(-1031645226i32) as u8))) > 0) { ('b8: { if (true < true) { break 'b8 -369795125830897097i64; } 0b1100001i64 }) } else { -8589934592i64 }) }, p4 @ 2337184048..=4119659239 => (match p4 { 97 if (isize::MIN > 1017868931) => Pair { a: 49i64, b: ((-367817513253927230i64 & 4611686018427387903) + ((conv_err((((i32::MIN & 32_767i32) * (0b1011101101000111110000100001101i32 & 32767)) & pick::<i32>(true, 4i32, 63i32))) as i64) & 4611686018427387903)) }, w9 => Pair::new(4552759066579549364i64, ((((-1984829746821026758i64 / 67108864i64) & 4611686018427387903) + (-5426252867141876849i64 & 4611686018427387903)) ^ build::<u8>(163))) }), 0x0 | 0b111001u32 | u32::MAX => Pair::new(-2i64, (('b10: { if (pick(false, 0x2i32, 51i32) > -16) { break 'b10 87i64; } 15i64 }) << (1u8 & 63))), w5 => Pair::new(-1_216_780_423_217_101_512i64, (-2i64 | (!-88_479_460_231_470_273i64))) }), Pair { a: 2_132_137_612i32, b: (if ((36i32 < 1_055_822_587) && PartialEq::ne(&C1, &[C1[(G0 as usize) % 37]; 37])) { 236_890_080i32 } else { -806_132_580i32 }) }, 24i8) }), pick((G0 <= 79u32), (Pair { a: build::<i32>(707), b: 11i64 }, pick(false, Pair { a: 10i32, b: 5i32 }, f0((Pair::new(S2::K2, (if (match S2::K2 { -59 => true, _ => false }) { (!<i16 as Make>::make(75153)) } else { S2::K2 })),), (Pair { a: ((!-9_223_372_036_854_775_808i64) ^ (-28273385456388643i64 & -6501062881367796181i64)), b: total(&C1[..]) }, ('b11: { if ((!(-5i64 <= 0x38)) ^ ((C1[28] / (5303872827334739579u64 | 1)) == (C1[(S2::K2 as usize) % 37] ^ C1[(G0 as usize) % 37]))) { break 'b11 Pair { a: 31i32, b: -247_508_522i32 }; } Pair::new(30i32, 150_932_408i32) }), -2i8), pick::<E1>((C1 == pick::<[u64; 37]>((!(81isize != -165_937_773isize)), C1, C1)), E1::V0 { x0: (S2::K2 >> (-2048i32 & 15)), x1: i8::make(40133) }, apply(f2, (pick::<(u8, i32, i32)>((C1 == [(match ((match (pick::<i8>((!false), pick::<i8>(false, 49i8, -91i8), 101i8) % i8::MAX) { 0 => ('b12: { if (1usize >= 49) { break 'b12 -1i32; } 2068300182i32 }), _ => 2018165285i32 }) % -2_147_483_648i32) { 0 => 56u64, _ => C1[(G0 as usize) % 37] }); 37]), (32u8, 331_820_868i32, (pick((C1.partial_cmp(&C1) != Some(Ordering::Equal)), 1e10f64, -33.935f64) as i32)), (1u8, (((pick::<i32>((94usize != 1749702454usize), (35i32 % ((-256i32 & 1073741823) + 1)), -19i32) >> (std::cmp::min((0b10100010101011u16 >> (C1[(S2::K2 as usize) % 37] & 15)), 1u16) & 31)) & 1_073_741_823) - ((match G0 { 131_073u32..=0x7ea8b489u32 => -11902822i32, 95..=3_831_492_511 if ({ let b13: u8 = 53u8; (b13 ^ ((30u8 << (84isize & 7)) << (S2::K2 & 7))) } > u8::make(16303)) => 1_230_466_336i32, p14 @ 67..=4216618222u32 if ((-88i8 / ((i8::from(((15u8 as f64) >= 38.210)) & 63) + 1)) != ((0x18i8 & 7) * (-8 & 7))) => -8388609i32, 0u32 | 31 | 0x36e5648b | 1279832884u32 => -2147483648i32, w15 => 285475022i32 }) & 1073741823)), (-1i32 / ((-1247810553i32 & 1073741823) + 1)))), (match S2::K2 { 2..=100 => Some(S2::K2), _ if true => Some(<i16 as From<i8>>::from(('b17: { if ((match S2::K2 { 511i16..513 => true, _ => false }) ^ (0u32 <= G0)) { break 'b17 i8::from(true); } 89i8 }))), p16 => pick((-246815.0f32 >= -1256.535642), Some((match ((((C1[30] & 9223372036854775807) + (1u64 & 9223372036854775807)) / 8796093022208u64) % 0x4000000u64) { 0 => -25684i16, _ => (14230i16 % ((p16 & 16_383) + 1)) })), Some(S2::K2)) }), pick((((1627821187i32 & 1_073_741_823) + (<i32 as Make>::make(19374) & 1073741823i32)) == 747689031), Pair { a: (52i8 ^ ((if (C1[(G0 as usize) % 37] >= C1[(G0 as usize) % 37]) { 0x0i8 } else { 97i8 }) & (0b100111i8 % ((1i8 & 63) + 1)))), b: (-128i8 | ((76i8 >> 1) % -1i8)) }, Pair::new((127u16 as i8), 66i8))))))), (add_i8((((-(105i8 >> 1)) & 7) * (38i8 & 7i8)), -55i8) & 107i8)), (Pair::new(-3i64, 1i64), Pair::new(74i32, 68i32), -32i8))), E1::V0 { x0: S2::K2, x1: -93 }), 80i8), E1::V0 { x0: S2::K2, x1: <i8 as Make>::make(70937) });
-    let r19: Pair<i32> = f0((Pair::new(44i16, S2::K2),), (Pair { a: (!(!-1_955_631_599_340_433_687i64)), b: 7821796393253956334i64 }, r18, 7i8), E1::V0 { x0: S2::K2, x1: -3 });
-    for i20 in 0..C1.len() {
-        let mut k21: u32 = 0;
-            k21 += 1;
-            let v23: f64 = (('b24: { if (42_345u16 != { let b25: u16 = (0x5fu16 >> (C1[14] & C1[i20 % 37])); b25 }) { break 'b24 18.822f64; } ('b26: { if (-1i16 <= S2::K2) { break 'b26 pick((8.564f64 != (0i8 as f64)), -114825.0f64, pick((21i8 > pick(true, -64i8, 44i8)), -71.331f64, 73.303f64)); } 32.666f64 }) }) * (match i20 { 1 | 2942590370 => 22.407f64, 22usize | 536870913 | 4165399471 => -86.819f64, 0xaffcbb36..2952575826 => -1.0f64, 0..64 if (C1 == C1) => 3.14159f64, _ => 43.463f64 }));
-            let v29: i64 = pick(((pick::<u16>((!(128u8 != 0)), 61_526u16, <u16 as Make>::make(10271)) ^ pick((((match (C1[(k21 as usize) % 37]).cmp(&C1[(G0 as usize) % 37]) { Ordering::Less => 9774610626632757047u64, Ordering::Equal => C1[32], Ordering::Greater => 7881588476587238223u64 }) % 32_768u64) != 0), 45u16, 60u16)) >= 22020), (match i20 { 0 => (match ((50u16 ^ ((!r19.a) as u16)) % 127u16) { 0 => (33i64 & 4611686018427387903), _ => <i64 as Make>::make(65806) }), _ => (conv_err(((r19.a & 1073741823) - ((r19.a | r18.b) & 1073741823))) as i64) }), (&G0).val());
-    }
-    let r35: E1 = f2(pick::<((u8, i32, i32), Option<i16>, Pair<i8>)>((1939397681isize >= <isize as Make>::make(7393)), (((0b101000u8 << ((match (((C1[(G0 as usize) % 37] & 2147483647) * (C1[(G0 as usize) % 37] & 2147483647)) % 4611686018427387904u64) { 0 => u16::make(23643), _ => 48u16 }) & 7)), i32::make(50215), i32::from(20546u16)), Some(S2::K2), pick(((((S2::K2 & 16_383) + (0b1001001i16 & 16383)) <= S2::K2) & (!(89usize <= 61))), Pair { a: ((-57i8 & (-1i8 | pick(false, 33i8, -9i8))) | (((76i8 >> (i8::make(3232) & 7)) & 63) - ((41i8 & (!1i8)) & 63))), b: sub_i8((68i8 / (((G0 as i8) & 63) + 1)), (div_i8(-20i8, 0x21i8) / (((div_i8(-98i8, 8i8) ^ i8::make(46768)) & 63) + 1))) }, Pair::new(97i8, -1i8))), (((C1[(S2::K2 as usize) % 37] as u8), (r18.b % ((<i32 as Make>::make(94924) & 1073741823) + 1)), r19.get(less(&G0, &G0))), Some((S2::K2 % ((S2::K2 & 16_383) + 1))), Pair { a: i8::make(81540), b: (pick(r19.cmp(&r18).reverse().is_ge(), (conv_err(r18.b) as i8), ((-38i8 & 63) + (69i8 & 63))) ^ (((3i8 & 7) * (-96i8 & 7)) & (((0b11001i8 & 7) * (68i8 & 7)) % -100i8))) })));
-    let r42: E1 = f2(pick((!((<i8 as Make>::make(77887) >> (0b1000011i64 & 7)) == 0)), ((pick::<u8>(((6.72e-9f32 + 339449.105f32) <= -276676.85), 9u8, 38u8), (r18.b & (r19.a % ((19i32 & 1073741823) + 1))), ('b36: { if (usize::make(47186) >= ('b37: { if (!false) { break 'b37 usize::from(2u8); } <usize as Make>::make(2272) })) { break 'b36 r19.a; } { let b38: i32 = r19.a; (b38 ^ r18.b) } })), Some(S2::K2), Pair::new(((pick((61usize >= 0usize), -6i8, 97i8) & 63) + (86i8 & 63)), pick::<i8>((((C1[(G0 as usize) % 37] & C1[(S2::K2 as usize) % 37]) % 9223372036854775808u64) == 0), 95i8, (match r35 { E1::V0 { x0: _, x1: p39 } => i8::make(41030) })))), ((15u8, ('b40: { if ((G0 % 25u32) == 0) { break 'b40 r18.a; } 1765403395i32 }), (r19.b / -7i32)), Some(i16::make(83312)), ('b41: { if (-32_767i16 < pick(((42u64 % 137438953472u64) != 0), S2::K2, -1i16)) { break 'b41 Pair::new((if (i32::from(pick(true, true, false)) <= r18.a) { 65i8 } else { i8::make(32448) }), 79i8); } Pair::new((77i8 << (pick(false, 1usize, 0b1100100usize) & 7)), ((-18i8 & 34i8) << ((95u8 >> ((S2::K2 as u32) & 7)) & 7))) }))));
-    let mut v43: u64 = u64::make(82393);
-    'l45: for i44 in 8usize..9 {
-        let v46: char = (if (r42 != ('b47: { if less(&r19, &pick::<Pair<i32>>((((98i8 % 3i8) > 0) ^ i44.cmp(&i44).then(i44.cmp(&i44)).is_lt()), r18, r19)) { break 'b47 apply(f2, (match i44 { 1024usize..=1017390480 => (((('b49: { if (!(r18 <= r19)) { break 'b49 207u8; } 19u8 }) & 132u8), r19.a, ((pick((1i64 > i64::MIN), pick((' ' < '\u{10ffff}'), r19.b, -2147483648i32), i32::make(21495)) & 32767) * ((94i32 & ((pick::<i32>(false, -1212819055i32, 37i32) & 32767) * ((r19.a >> (r18.a & 31)) & 32767))) & 32767))), Some(S2::K2), Pair { a: -91i8, b: (if (r42 == apply(f2, ((252u8, <i32 as From<u8>>::from(0x26u8), ('b50: { if r18.cmp(&('b51: { if matches!(i44, 0b11111111111111111111111111111110 if (((61u32 & G0) % 2u32) != 0)) { break 'b51 r18; } (if true { Pair { a: i32::make(1085), b: div_i32((((r19.b % (((r19.b / 15i32) & 0x3fffffff) + 1)) & 32767) * (r19.a & 32767)), r19.a) } } else { Pair { a: r19.b, b: (210u8 as i32) } }) })).is_ne() { break 'b50 ((r18.a & 32767) * (r18.a & 32767i32)); } -1223958963i32 })), Some((((1i8 & 63) - (<i8 as From<bool>>::from(false) & 63)) as i16)), Pair::new(i8::make(41613), (match (11i8).cmp(&add_i8((0x60i8 & -13i8), 0b101i8)) { Ordering::Less => 0x42i8, Ordering::Equal => ((49i8 >> (-3i8 & 7)) ^ 5i8), Ordering::Greater => 16i8 }))))) { (((((51i8 & 63) + (0b100101i8 & 63)) % 4i8) & 63) + ((((5i8 / ((23i8 & 63) + 1)) & 63i8) - (6i8 & 63)) & 63)) } else { i8::make(84549) }) }), 0x15..25 if (r35.cmp(&E1::V0 { x0: S2::K2, x1: <i8 as From<bool>>::from(true) }) == Ordering::Equal) => (((169u8 % 16u8), r18.b, i32::make(93813)), pick((((0b100010u8 % 128u8) >> (((7i64 & 4_611_686_018_427_387_903) - (-5459656280333924126i64 & 4611686018427387903)) & 7)) >= 67), Some(((77i16 % ((S2::K2 & 16383) + 1)) | 29_412i16)), pick(S2::K2.cmp(&S2::K2).then(S2::K2.cmp(&26i16)).is_ge(), None, Some((S2::K2 << (r18.b & 15))))), Pair::new((-112i8 & (pick::<i8>((!false), -35i8, 85i8) & 0b111010i8)), 13i8)), 0usize..1 => (pick(false, (100u8, r19.a, (pick(((-9_223_372_036_854_775_807i64 / ((51i64 & 4611686018427387903) + 1)) != 23), 51851u16, (44u16 >> (8u8 & 15))) as i32)), (((pick(matches!(v43, _ if ((pick::<u32>(((87i64 % i64::MIN) < 0), 37u32, (match (i44 % 536870912usize) { 0 => pick::<u32>(PartialEq::ne(&r18, &r18), pick(true, G0, 0x3466dd1bu32), pick::<u32>(true, 3_669_259_707u32, 1561572710u32)), _ => G0 })) % 16u32) != 0)), ((119u8 | 128) - (154u8 & 0x7fu8)), 57u8) ^ ('\\' as u8)) ^ 0u8), r19.a, pick::<i32>(((G0 > G0) ^ (r19.cmp(&r18).is_eq() || (match r42 { _ => true, _ => false }))), ((match (G0).cmp(&G0) { Ordering::Less => G0, Ordering::Equal => 3359687079u32, Ordering::Greater => 9u32 }) as i32), pick(((-13i64 % 0x80000000000000i64) < ((-7193949163447363746i64 & 4611686018427387903) + (7515723759860920551 & 4611686018427387903))), r19.get(matches!(v43, 14_784_312_278_152_880_004..=18446744073709551614 if ((47i32 >= (((1004963333 >> (78i8 & 31)) << (-3706155344573235235i64 & 31)) << (i44 & 31))) | (u64::make(4813) < pick(((conv_err(r19.a) as i32) == (r18.a & 21)), v43, ((0b1111000001001000110100000111011100100100000011001110101111111101u64 | 9223372036854775808) - (18446744073709551615u64 & 0x7fffffffffffffff))))))), ((((58i32 & 1073741823) - (r18.a & 1_073_741_823)) & 1073741823i32) + ((r18.a | r19.b) & 1073741823)))))), Some(i16::make(37216)), Pair::new(-74i8, ((-6i8 / ((-17i8 & 63) + 1)) % (((-59i8 | 127i8) & 63) + 1)))), 3_973_701_946 => ((93u8, pick(((!(C1 < [(match (('b52: { if false { break 'b52 (conv_err(r19.a) as u8); } u8::make(23332) }) % 100u8) { 0 => C1[(S2::K2 as usize) % 37], _ => ('b53: { if matches!(S2::K2, 29_420..29_421) { break 'b53 (if (99i16 >= S2::K2) { v43 } else { pick(false, C1[1], v43) }); } ('b54: { if (!false) { break 'b54 11467389842892334733u64; } pick(false, v43, 0u64) }) }) }); 37])) | (S2::K2 > i16::make(32537))), r18.a, <i32 as Make>::make(7832)), r18.a), Some(S2::K2), Pair { a: -78i8, b: -118i8 }), _ => ((pick((isize::make(3651) != (<isize as Make>::make(53143) ^ isize::make(14595))), (((((108u8 & 127) + (2u8 & 127)) / 128u8) & 127) + (((v43 as u8) % 4u8) & 127)), ((4u8 & 7) * (111u8 & 7))), r18.b, pick::<i32>(((if (r18.a >= -1427781051) { 51i16 } else { S2::K2 }) <= S2::K2), (G0 as i32), (((r18.b / 255i32) & 1073741823) + (((r19.a & 32767) * ((false as i32) & 32767)) & 1_073_741_823)))), (match i44 { 0..88 if (((<i8 as Make>::make(62699) << (G0 & 7)) % 2i8) >= -59) => (if (r19 == r19) { pick::<Option<i16>>(true, Some(i16::from((if (!(true != true)) { -32i8 } else { 82i8 }))), None) } else { Some((S2::K2 / 256i16)) }), p55 @ 183792104usize..=2531253330usize => pick::<Option<i16>>(r42.partial_cmp(&r42).is_none(), Some({ let b57: i16 = S2::K2; (b57 ^ pick::<i16>((G0 <= G0), S2::K2, (((!S2::K2) & 16383) + (((S2::K2 & 16383i16) - (S2::K2 & 16_383)) & 16_383)))) }), Some(S2::K2)), 14 => None, 829164997 => Some(S2::K2), w56 => Some(S2::K2) }), Pair::new(0i8, 53i8)) })); } r42 })) { '\r' } else { '0' });
-        let mut v58: u64 = pick((match v43 { 131064..131_071u64 => true, _ => false }), ((if (r19.a > pick::<i32>((r19.cmp(&r19).reverse().is_le() ^ (true || false)), r18.a, r18.b)) { C1[i44 % 37] } else { C1[(v43 as usize) % 37] }) & add_u64(pick::<u64>((i44 > i44), C1[35], 94u64), (C1[i44 % 37] >> (1u32 & 63)))), first(&C1[..], ((v43 & 2147483647) * (v43 & 2147483647))));
-    }
+    let mut m1: S2 = S2 { f0: C0[(S2::K1 as usize) % 30], f1: Some(64i32) };
+    let mut m2: [S1; 3] = [S1 { f0: S2::K1, f1: -1, f2: 0x1c }, S1 { f0: S2::K1, f1: 58, f2: 0x7a1d312c16c8bb8 }, S1 { f2: pick::<u64>(matches!(S3::K2, 45), 13_875_774_263_809_668_741u64, 0x1u64), ..Default::default() }];
+    let v8: isize = pick::<isize>(m2.partial_cmp(&(if (15u64 <= m2[(S3::K2 as usize) % 3].f2) { [m2[(S2::K1 as usize) % 3], m2[0], m2[(S3::K2 as usize) % 3]] } else { [S1::from(m2[2].f0); 3] })).is_none(), (-1), (conv_err(((m1 >= pick((29.526f64 >= 48.425), S2::default(), m1)) as i32)) as isize));
+    let mut m10: Pair<Pair<i64>> = Pair::new(Pair::new({ let b11: i64 = S3::K2; b11 }, S3::K2), pick::<Pair<i64>>((match S2::K1 { 15 | 37 | 2803624204 => true, _ => false }), Pair { a: S3::K2, b: S3::K2 }, ('b12: { if (1i8 > 0) { break 'b12 Pair::new(S3::K2, S3::K2); } Pair::new(S3::K2, S3::K2) })));
+    let mut m13: i32 = 0x3fffffff;
+    let mut m19: [bool; 4] = [true, false, false, false];
+    let mut m20: S3 = S3 { f0: usize::make(94948), f1: 16383, f2: None };
+    let mut m22: [u64; 4] = [(if (!matches!(m13, i32::MIN..-1 if S3::K2.cmp(&(!m10.a.b)).reverse().is_le())) { m2[(S3::K2 as usize) % 3].f2 } else { m2[(m13 as usize) % 3].f2 }); 4];
+    let r26: D1 = f1(&mut m10, &m13, m13, 988172.6f32, D1 { id: 22, v: -1073741825 }, &m19, &m20, &[('b25: { if (pick((539927252i32 <= m13), m13, pick(false, m13, m13)) >= pick(false, m13, i32::from(m20.f1))) { break 'b25 m2[(v8 as usize) % 3].f2; } m22[(m13 as usize) % 4] }), first(&m22[..], 9223372036854775807)], vec![(<u64 as Make>::make(83487) as u32), 2235893690u32]);
+    let mut m27: Pair<Pair<i64>> = Pair { a: m10.a, b: (match S3::K2 { _ => ('b28: { if m19[3] { break 'b28 m10.b; } m10.a }) }) };
+    let mut m29: i32 = m13;
+    let mut m30: [u64; 5] = [9_223_372_036_854_775_807, m2[2].f2, m22[(S2::K1 as usize) % 4], m2[(v8 as usize) % 3].f2, m2[(m13 as usize) % 3].f2];
+    let r32: D1 = f1(&mut m10, &m13, m29, pick(v8.cmp(&pick((79i64 <= m27.b.b), <isize as Make>::make(45202), v8)).reverse().is_ge(), (match S3::K2 { 20 => (-72.745f32), p31 => 97.759f32 }), pick(m13.cmp(&m13).reverse().is_le(), (pick::<isize>((-7546031341199967040i64 > m27.a.b), v8, -2_147_483_648isize) as f32), pick::<f32>((m20.f0 == m20.f0), 4294967296.0f32, pick((67i64 == 0), (C0[(v8 as usize) % 30] as f32), largest(506974.63f32, -68.119f32))))), r26, &m19[0..1], &m20, &m22[2..4], vec![(S3::K2 as u32); 5]);
+    let mut m33: S0 = S0 { f0: (-(73u8 as f64)), f1: ('b34: { if less(&m13, &m13) { break 'b34 (m29, m2[2].f1, 503330.21f64); } (91i32, 0b1101i8, 4294967296.0f64) }), f2: [m20.f0; 2], f3: r32.id, f4: m2[2].f0 };
+    let mut m36: f32 = 46.618;
+    let mut m38: [u32; 4] = [1301500054u32; 4];
+    let mut m39: [f32; 4] = [m36, m36, m36, largest(m36, m36)];
+    let mut m40: [u8; 1] = [24u8; 1];
+    let mut m41: S0 = S0 { f0: largest(pick((r32.id == 0), (-818523.0467f64), m33.f1.2), m33.f0), f1: m33.f1, f3: mul_u32(2u32, 3316649090u32), f4: 15, ..m33 };
+    let mut m44: [f32; 6] = [m39[(m13 as usize) % 4], (m39[(m13 as usize) % 4] % -46.125f32), (match m29 { 2 => ((m39[(m13 as usize) % 4] - 50.117f32) + largest(m39[0], m36)), p45 @ -1332296807..=41 if ('\u{1F600}' != '_') => m36, 308183658 => m36, 0x4723411c => (m40[(v8 as usize) % 1] as f32), _ => (m36 * first(&m39[..], -51.401f32)) }), (m36 + ('b47: { if ((-683_329_288_174_838_269i64 != m27.b.b) >= false) { break 'b47 pick((0u16 != m1.f0), 276536.0182f32, largest(m36, m36)); } pick((m20.f1 == -18_944), (if m19[(m29 as usize) % 4] { 1.12e23f32 } else { m36 }), m39[(S2::K1 as usize) % 4]) })), (first(&m39[..], m36) * first(&m39[..], ((if m19[(S2::K1 as usize) % 4] { m36 } else { m36 }) * (9.18e-27f32 % m36)))), (-99.694f32 * first(&m39[..], (m36 + 997786.23f32)))];
+    let mut m48: [u8; 5] = [(m40[0]).clamp(5u8, 6u8); 5];
+    let mut m49: [[u16; 6]; 2] = [[2u16; 6], pick(matches!(m13, -15 | 1 | 32i32 | 1233544974), [C0[(m13 as usize) % 30], 1, { let b51: u16 = C0[(m13 as usize) % 30]; b51 }, 23_834u16, std::cmp::max(C0[(S2::K1 as usize) % 30], m1.f0), 128u16], [127, 0x7332u16, 48u16, m1.f0, ('b52: { if (m13.partial_cmp(&(-1)) != Some(Ordering::Less)) { break 'b52 C0[(S2::K1 as usize) % 30]; } u16::make(r32.id) }), m1.f0])];
+    let mut m53: Option<f32> = Some(-234461.32f32);
+    let mut m54: [[u64; 2]; 1] = [[9223372036854775807; 2]];
+    let mut m55: i8 = m33.f1.1;
+    let mut m58: [i64; 5] = [m27.a.b, S3::K2, m10.a.a, i64::make(r32.id), m10.b.a];
+    let mut m59: [[u16; 6]; 6] = [m49[(S2::K1 as usize) % 2]; 6];
+    let mut m60: [[u64; 2]; 6] = [m54[0], m54[(m55 as usize) % 1], m54[(m55 as usize) % 1], first(&m54[..], (match m53 { _ if (r32.v != r32.v) => m54[(m55 as usize) % 1], Some(p61) => [('b63: { if false { break 'b63 m54[0][(m55 as usize) % 2]; } 0x8000000000000000u64 }), ('b64: { if (m48[(m29 as usize) % 5] == m48[(S3::K2 as usize) % 5]) { break 'b64 m54[(S3::K2 as usize) % 1][(S3::K2 as usize) % 2]; } m2[(m29 as usize) % 3].f2 })], _ => m54[(S2::K1 as usize) % 1] })), m54[(v8 as usize) % 1], m54[(S3::K2 as usize) % 1]];
+    let mut m65: i8 = m41.f1.1;
+    let mut m66: [i64; 3] = [total(&m19[..]); 3];
+    let mut m67: [f64; 3] = [m41.f0; 3];
+    let r68: u64 = f4(&mut m67, E0::V0, Some(Ok((conv_err(<i32 as Make>::make(68614)) as u64))));
+    let mut m69: [f64; 5] = [largest(-55.639f64, (match S2::K1 { p70 => pick::<f64>(m19[(v8 as usize) % 4], m41.f1.2, m67[(p70 as usize) % 3]) })), m67[1], first(&m67[..], (match S2::K1 { p71 @ 0b1..=76u32 => -50.20f64, 2_178_167_459 => -895387.178f64, 2563159597 => m67[2], 13..44 => m41.f1.2, _ => m33.f0 })), (pick::<u8>((match m13 { -2_147_483_648 | -1996897902 | 2147483647 => true, _ => false }), 78u8, m40[(m55 as usize) % 1]) as f64), m41.f1.2];
+    let r75: u64 = f4(&mut m69[3..5], (match m65 { 75..115 if ((if (0b100000000000000000000000000000i32 > m29) { m41.f1.1 } else { 1 }) > (!m33.f1.1)) => E0::V0, -63 => pick((largest(m41.f2[(S3::K2 as usize) % 2], 1395751661usize) <= m20.f0), E0::V0, E0::V0), 12 => E0::V0, _ => E0::V0 }), pick((m38[(m55 as usize) % 4] != m33.f4), None, Some(Ok(9223372036854775807u64))));
+            match r68 {
+                0..0x1bu64 if (m49.partial_cmp(&[('b81: { if differ(&m22, &[m30[3], pick::<u64>(v8.cmp(&(v8 % 1isize)).is_eq(), (((m19[1] as u64) | 9223372036854775808) - (r68 & 9223372036854775807)), 0xacc46cb7fdaf4281u64), (match r75 { 18_014_398_509_481_984 if (!((largest((m41.f1.2 * m41.f0), m41.f0) % m41.f0) < pick::<f64>(less(&m13, &m13), (m41.f1.2 + m41.f1.2), (m55 as f64)))) => 16_071_313_207_831_569_339u64, 8 | 8_275_903_656_147_573_795 | 11026394547091840901 => largest_of(&m22), 1..=5292701740845100555u64 if m27.cmp(&Pair { a: (if (!matches!(m13, -364081546..=28)) { m27.get((!(m19[(m65 as usize) % 4] ^ m19[1]))) } else { (match S2::K1 { 24 | 0b10001000011011010100010011110111 => m10.a, 15 | 31 | 3740935981 if false => (if m19[(r68 as usize) % 4] { Pair { a: 9223372036854775806i64, b: m27.b.b } } else { Pair::new(both(&v8, &m20), ((m27.b.a & 2147483647i64) * (S3::K2 & 2147483647))) }), 45u32 if ((m55 % 0x9i8) == 0) => m27.b, 41 | 75 | 1631127609u32 if (m19[1] == (m19[0] >= ((-(m48[(m65 as usize) % 5] as f64)) < m33.f0))) => Pair { a: ((m27.b.a & 2147483647i64) * (m27.a.b & 2_147_483_647)), b: total(&m30[..]) }, w82 => m27.a }) }), b: Pair { a: (&m55).val(), b: 57i64 } }).reverse().is_eq() => 0b0u64, 85u64 | 88 | 13_338_091_365_247_449_970 | 15789302873241731114 if (order(&m59, &m59) == 0) => (m27.a.a as u64), 0x0 | 0x782e63b23e45d6c4 if (((match v8 { -2 | 73 | 529766515 if (pick((pick((m22[(r68 as usize) % 4] >= 74u64), (m48[(m29 as usize) % 5] as f64), 149584.68f64) <= pick(less(&m27, &Pair::new((match m53 { Some(_) => m27.b, Some(p83) if (div_i64(add_i64(i64::from((if false { m20.f1 } else { m20.f1 })), 27i64), m27.b.b) <= m27.a.b) => m27.a, _ => (match v8 { 1 | 427814818 => m10.b, -1568272326..=-12isize => Pair { a: pick::<i64>((m19 == m19), (m10.a.a >> (2_455_654_771usize & 63)), ((48179u16 as i64) | (m27.b.a ^ m10.a.b))), b: first(&m66[..], (conv_err(m29) as i64)) }, -2147483647..=100isize if m19[(S2::K1 as usize) % 4] => m27.b, p85 @ 51..=4194304 if (6_213_057_241_672_538_606i64 == (conv_err((match v8 { p86 if (m20.f1 <= m20.f1) => m29, -1 | 0x38c6ccf5 => m13, w87 => m33.f1.0 })) as i64)) => Pair { a: ((((m10.a.b & 2147483647) * (m58[2] & 2147483647)) & 4611686018427387903) - (total(&m58[..]) & 4611686018427387903)), b: (conv_err((!((i32::make(88040) & 32767i32) * (m13 & 32767i32)))) as i64) }, _ => m10.b }) }), ('b89: { if (v8 <= v8) { break 'b89 ('b90: { if (!(true && m19[(v8 as usize) % 4])) { break 'b90 m27.a; } m27.b }); } pick::<Pair<i64>>((m44 == m44), m27.b, Pair { a: ((-(m27.a.b >> 1)) & 4611686018427387903i64), b: pick((m20 != S3::default()), m27.a.a, first(&m58[..], <i64 as Make>::make(78427))) }) }))), m69[2], (m41.f0 * m33.f0))), m20.f0, <usize as From<u16>>::from(m59[4][3])) > m41.f2[(m55 as usize) % 2]) => (m33.f0 / m41.f0), w92 => first(&m67[..], m33.f1.2) }) as i16) == (if (r68.cmp(&pick::<u64>((m20.f1 == m20.f1), pick::<u64>(false, m22[3], r68), (if m19[2] { m60[3][(r68 as usize) % 2] } else { r75 }))) == Ordering::Less) { ((m20.f1 & 16383) - (30i16 & 16383)) } else { (-(i16::make(61684) >> 1)) })) => r68, w93 => u64::make(88931) }), 50u64]) { break 'b81 [(if (m19[(S2::K1 as usize) % 4] > m19[3]) { (match (('b94: { if (m19 != m19) { break 'b94 <u16 as Make>::make(69496); } ((m1.f0 & 32767) + (42_623u16 & 32767u16)) })).cmp(&C0[(m29 as usize) % 30]) { Ordering::Less => largest_of(&C0), Ordering::Equal => 19327u16, Ordering::Greater => 92u16 }) } else { 65_534u16 }), <u16 as Make>::make(79182), m1.f0, 40466u16, first(&C0[..], C0[(m29 as usize) % 30]), ('b95: { if (m38 >= m38) { break 'b95 first(&C0[..], ((m59[(S2::K1 as usize) % 6][(m13 as usize) % 6] | m59[5][(r75 as usize) % 6]) | ((C0[(r75 as usize) % 30] & 32767u16) + (5u16 & 32767)))); } C0[7] })]; } (if (m29.partial_cmp(&(m33.f1.0).clamp(-63219253i32, 68_214_562i32)) == Some(Ordering::Less)) { ('b96: { if (m19[0] > m19[0]) { break 'b96 first(&m59[..], [m1.f0; 6]); } (if m19[(r75 as usize) % 4] { m49[(v8 as usize) % 2] } else { m49[(S2::K1 as usize) % 2] }) }) } else { m49[(m55 as usize) % 2] }) }); 2]) == Some(Ordering::Greater)) => {
+                }
+                22u64 if (m33 != m33) => {
+                }
+                _ => {}
+            }
 }

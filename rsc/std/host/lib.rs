@@ -22,6 +22,8 @@ macro_rules! format {
 pub mod borrow;
 #[path = "../boxed.rs"]
 pub mod boxed;
+#[path = "../cell.rs"]
+pub mod cell;
 #[path = "../collections.rs"]
 pub mod collections;
 // (`fmt.rs` is rsc-only: this crate's fmt is core's, fmt.rs below.)
@@ -37,6 +39,8 @@ pub mod num;
 pub mod option;
 #[path = "../prelude.rs"]
 pub mod prelude;
+#[path = "../rc.rs"]
+pub mod rc;
 #[path = "../result.rs"]
 pub mod result;
 #[path = "../slice.rs"]
