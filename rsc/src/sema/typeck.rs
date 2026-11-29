@@ -1001,6 +1001,9 @@ impl<'a> Ck<'a> {
         };
         let mut ty = self.def_value(e, d);
         if let Def::Fn(f) = d {
+            if self.s.trait_decls.get(&f).is_some_and(|x| x.0 == self.s.drop_trait) {
+                self.err(self.ast[e].sp, "E0040", String::from("explicit use of destructor method"));
+            }
             if self.s.tcx.func(f).generics > 0 {
                 let args = self.fn_type_args(path, f);
                 self.push_obligations(self.ast[e].sp, f, &args);
@@ -1688,6 +1691,11 @@ impl<'a> Ck<'a> {
                 self.expr(a, None);
             }
             return self.err_ty();
+        }
+        if let Some((t, _, _)) = &tr {
+            if *t == self.s.drop_trait {
+                self.err(mc.name_sp, "E0040", String::from("explicit use of destructor method"));
+            }
         }
         let autoref = autoref.unwrap_or(match sk {
             SelfKind::Ref => 1,
@@ -2903,6 +2911,9 @@ impl<'a> Ck<'a> {
                     self.unify(args[(1 + tg) as usize + j], t);
                 }
             }
+        }
+        if tr == self.s.drop_trait {
+            self.err(self.ast[e].sp, "E0040", String::from("explicit use of destructor method"));
         }
         self.push_obligations(self.ast[e].sp, decl, &args);
         self.t.res[e.index()] = Res::Fn(decl);

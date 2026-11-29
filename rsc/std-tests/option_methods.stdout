@@ -1,0 +1,19 @@
+true false false true
+3 3
+3 9
+Ok(3) Err("none")
+Some(3) None
+Some(11)
+Some(11) None
+None Some(5)
+Some(5) Some(6)
+Some(21)
+Some(3)
+Some("x") None
+Some(3) Some(4) None
+Some(3) Some(1) None None
+Some(7)
+owned
+owned
+true
+true later

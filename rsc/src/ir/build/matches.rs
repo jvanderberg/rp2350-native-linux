@@ -105,7 +105,9 @@ impl<'a> B<'a> {
         self.match_failed = false;
         self.compile(rows, &mut cx);
         let join = self.new_block();
+        let mut ends = Vec::new();
         for (i, a) in arms.iter().enumerate() {
+            let m = self.ext_made_len();
             self.cur = cx.arm_bbs[i];
             self.push_scope();
             if let Some(ls) = &cx.arm_locals[i] {
@@ -115,8 +117,9 @@ impl<'a> B<'a> {
             }
             self.expr_into(dest.clone(), a.body);
             self.pop_scope(self.sp(a.body));
-            self.goto(join, span);
+            ends.push((self.cur, m, self.ext_made_len()));
         }
+        self.join_branches(&ends, join, span);
         self.cur = join;
     }
 
@@ -130,7 +133,10 @@ impl<'a> B<'a> {
         self.cur = ok;
         if let Some(ls) = cx.arm_locals[0].take() {
             for &l in ls.iter() {
-                self.in_scope(l);
+                match self.bind_scope {
+                    Some(d) => self.in_scope_at(l, d),
+                    None => self.in_scope(l),
+                }
             }
         }
     }
@@ -138,14 +144,27 @@ impl<'a> B<'a> {
     /// `if let` / `while let` / `let else`: falls through on a match (the
     /// bindings made), jumps to `else_bb` otherwise.
     pub fn refutable(&mut self, pat: PatId, place: Place, else_bb: Bb, span: Sp) {
+        let ls = self.refutable_binds(pat, place, else_bb, span);
+        self.scope_binds(&ls);
+    }
+
+    /// `refutable`, but the bindings' locals are returned instead of put
+    /// in a scope (`let`-`else`: not before its `else` block).
+    pub fn refutable_binds(&mut self, pat: PatId, place: Place, else_bb: Bb, span: Sp) -> Vec<Local> {
         let ok = self.new_block();
         let mut cx = Cx { arm_bbs: alloc::vec![ok], arm_locals: alloc::vec![None], fail: Fail::Goto(else_bb), span, fakes: Vec::new() };
         let rows = alloc::vec![Row { tests: alloc::vec![Test { place, pat, norm: false }], binds: Vec::new(), subs: Vec::new(), arm: 0, guard: None }];
         self.compile(rows, &mut cx);
         self.cur = ok;
-        if let Some(ls) = cx.arm_locals[0].take() {
-            for &l in ls.iter() {
-                self.in_scope(l);
+        cx.arm_locals[0].take().unwrap_or_default()
+    }
+
+    /// Bindings' locals into `bind_scope` (or the innermost scope).
+    pub fn scope_binds(&mut self, ls: &[Local]) {
+        for &l in ls.iter() {
+            match self.bind_scope {
+                Some(d) => self.in_scope_at(l, d),
+                None => self.in_scope(l),
             }
         }
     }
@@ -413,7 +432,7 @@ impl<'a> B<'a> {
             }
             if rows[0].tests.is_empty() {
                 let r = rows.remove(0);
-                let locals = self.bind_row(&r);
+                let (locals, deferred) = self.bind_row(&r);
                 if cx.arm_locals[r.arm].is_none() {
                     cx.arm_locals[r.arm] = Some(locals.clone());
                 }
@@ -424,19 +443,44 @@ impl<'a> B<'a> {
                         return;
                     }
                     Some(g) => {
+                        // the deferred by-value bindings, by reference in
+                        // the guard
+                        let g0 = self.guard_refs.len();
+                        let mut refs = Vec::new();
+                        for (v, place) in deferred.iter() {
+                            let vt = self.t.vars[*v as usize].ty;
+                            let rt = self.ty(TyKind::Ref(Mutbl::Not, vt));
+                            let rl = self.new_local(rt, LocalKind::Temp, false, None, cx.span);
+                            self.stmt(StmtKind_::StorageLive(rl), cx.span);
+                            self.assign(Place::local(rl), Rvalue::Ref(BorrowKind::Shared, place.clone()), cx.span);
+                            self.guard_refs.push((*v, rl));
+                            refs.push(rl);
+                        }
                         let no = self.new_block();
                         self.push_scope();
                         self.cond(g, no);
+                        self.guard_refs.truncate(g0);
                         // the guard passed: the fake borrows end here
                         for i in 0..cx.fakes.len() {
                             self.stmt(StmtKind_::FakeRead(Place::local(cx.fakes[i])), cx.span);
                         }
                         self.pop_scope(cx.span);
+                        for &rl in refs.iter().rev() {
+                            self.stmt(StmtKind_::StorageDead(rl), cx.span);
+                        }
+                        for (v, place) in deferred.iter() {
+                            self.bind_one(*v, place.clone());
+                        }
                         let target = cx.arm_bbs[r.arm];
                         self.goto(target, cx.span);
                         self.cur = no;
+                        for &rl in refs.iter().rev() {
+                            self.stmt(StmtKind_::StorageDead(rl), cx.span);
+                        }
                         for &l in locals.iter().rev() {
-                            self.stmt(StmtKind_::StorageDead(l), cx.span);
+                            if !deferred.iter().any(|d| self.var_local[d.0 as usize] == Some(l)) {
+                                self.stmt(StmtKind_::StorageDead(l), cx.span);
+                            }
                         }
                         continue;
                     }
@@ -478,19 +522,21 @@ impl<'a> B<'a> {
     }
 
     /// Makes the row's bindings; returns their locals.
-    fn bind_row(&mut self, r: &Row) -> Vec<Local> {
+    /// Binds row `r`'s variables, all but (with a guard) its by-value
+    /// bindings of a type that isn't Copy: those are returned, for after
+    /// the guard. The locals are all of the row's.
+    fn bind_row(&mut self, r: &Row) -> (Vec<Local>, Vec<(VarId, Place)>) {
         let mut out = Vec::new();
+        let mut deferred = Vec::new();
+        let cp = self.s.tcx.func(self.body.func).copy_params;
         for (v, place) in r.binds.iter() {
-            let l = self.var_decl(*v);
-            self.stmt(StmtKind_::StorageLive(l), self.body.locals[l.0 as usize].span);
             let vi = self.t.vars[*v as usize];
-            let rv = match vi.by_ref {
-                Some(Mutbl::Mut) => Rvalue::Ref(BorrowKind::Mut, place.clone()),
-                Some(Mutbl::Not) => Rvalue::Ref(BorrowKind::Shared, place.clone()),
-                None => Rvalue::Use(self.use_place(place.clone(), vi.ty)),
-            };
-            self.assign(Place::local(l), rv, vi.sp);
-            out.push(l);
+            if r.guard.is_some() && vi.by_ref.is_none() && !self.s.tcx.is_copy_in(vi.ty, cp) {
+                out.push(self.var_decl(*v));
+                deferred.push((*v, place.clone()));
+                continue;
+            }
+            out.push(self.bind_one(*v, place.clone()));
         }
         for (v, place, pre, suf) in r.subs.iter() {
             let l = self.var_decl(*v);
@@ -512,7 +558,21 @@ impl<'a> B<'a> {
             self.assign(Place::local(l), rv, vi.sp);
             out.push(l);
         }
-        out
+        (out, deferred)
+    }
+
+    /// StorageLive and the binding of variable `v` to `place`.
+    fn bind_one(&mut self, v: VarId, place: Place) -> Local {
+        let l = self.var_decl(v);
+        self.stmt(StmtKind_::StorageLive(l), self.body.locals[l.0 as usize].span);
+        let vi = self.t.vars[v as usize];
+        let rv = match vi.by_ref {
+            Some(Mutbl::Mut) => Rvalue::Ref(BorrowKind::Mut, place.clone()),
+            Some(Mutbl::Not) => Rvalue::Ref(BorrowKind::Shared, place.clone()),
+            None => Rvalue::Use(self.use_place(place, vi.ty)),
+        };
+        self.assign(Place::local(l), rv, vi.sp);
+        l
     }
 
     /// Splits `rows` on the test of `place`: for each row, None if it has

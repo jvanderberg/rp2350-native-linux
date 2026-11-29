@@ -42,13 +42,20 @@ after rounding both to f32. It doesn't know a number's type, so an f64
 printed with only f32 precision passes too: a known leniency, accepted.
 The status is compared by class and a panic by `LINE:COL`, not wording.
 
-The programs keep to what Tier 1 will have: no generics, traits,
+The M1 to M3 programs keep to what Tier 1 will have: no generics, traits,
 closures, iterators other than ranges, `Vec` or `String`, no derives, and
 no structs with lifetime parameters (indexes instead). From `&str`: `len`,
 `is_empty`, `as_bytes`, slicing and `==`. Primitive associated consts
 (`i32::MAX`) are used; primitive methods (`wrapping_mul`, `abs`) are not.
 `debug_compound` prints tuples, arrays, slices, Option and Result with
 `{:?}`, which needs built-in Debug for them.
+
+The M5 programs add generics, traits and `impl Drop` (trait_*, generic_*,
+drop_*). The `std_*` group, from std-lite's workstream (rsc/std,
+rsc/std-tests), uses std-lite: `Box`, `Vec`, `String`, `Option`/`Result`
+methods, and panics from inside std (their `LINE:COL` is the caller's,
+through `#[track_caller]`). rsc/std-tests/run.sh also runs them against
+std-lite under rustc.
 
 Values that rustc would reject at compile time (`i32::MAX + 1`, a
 constant index out of bounds) come in through function parameters.

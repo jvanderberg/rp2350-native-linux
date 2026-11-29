@@ -194,6 +194,8 @@ pub struct AdtInfo {
     /// Lifetime parameter count (`struct Parser<'a>`: 1); their region
     /// slots are in `Tcx::adt_regions`.
     pub lifetimes: u32,
+    /// The parameters declared `T: Copy` (bit n: parameter n).
+    pub copy_params: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,6 +241,8 @@ pub enum FnSrc {
     /// `<T as Display>::fmt` (or Debug's, the bool) of a type whose impl
     /// is compiler-known: `fn(&T, &mut Formatter) -> fmt::Result`.
     FmtImpl(TyId, bool),
+    /// `rs.drop.N`, the drop glue of a type.
+    DropGlue(TyId),
     /// `rs_user_main`.
     Entry,
     /// An instance of a generic fn (`FnDef::instance_of`), its body a
@@ -397,9 +401,11 @@ pub struct Sema {
     pub impls: Vec<traits::ImplInfo>,
     /// Trait method declarations: (trait, item).
     pub trait_decls: alloc::collections::BTreeMap<FnId, (u32, u32)>,
-    /// std's `Display` and `Debug`.
+    /// std's `Display`, `Debug` and `Drop`; `mem::drop`.
     pub display_trait: u32,
     pub debug_trait: u32,
+    pub drop_trait: u32,
+    pub mem_drop: Option<FnId>,
     /// The generic stand-ins for `display_fn(T)` / `debug_fn(T)` in generic
     /// bodies (`Callee::Generic(marker, [T])`), resolved at instantiation.
     pub fmt_markers: Option<(FnId, FnId)>,
@@ -484,6 +490,8 @@ impl Sema {
             trait_decls: Default::default(),
             display_trait: 0,
             debug_trait: 0,
+            drop_trait: 0,
+            mem_drop: None,
             fmt_markers: None,
         };
         s.init_prims();

@@ -482,6 +482,42 @@ fn paths_and_generics_in_exprs() {
 }
 
 #[test]
+fn paren_spans() {
+    // As rustc's HIR: the expression inside parens takes their span (the
+    // outermost of nested parens), and panic locations use it. Literals
+    // keep their own (sema reads their text from the span).
+    let p = ok("fn f() { (((b + 1)) * 2) + (x)[0] + (1) + g((c - 1)) + (o.m()) }");
+    let mut got = Vec::new();
+    for e in &p.ast.exprs {
+        let text = std::str::from_utf8(&p.src[e.sp.lo as usize..e.sp.hi as usize]).unwrap();
+        let kind = match e.kind {
+            ExprKind::Binary(..) => "bin",
+            ExprKind::Path(_) => "path",
+            ExprKind::Lit(_) => "lit",
+            ExprKind::Index(..) => "index",
+            ExprKind::Paren(_) => "paren",
+            ExprKind::MethodCall(_) => "method",
+            _ => continue,
+        };
+        got.push(format!("{} {}", kind, text));
+    }
+    got.sort();
+    let mut want = vec![
+        "bin ((b + 1))", "path b", "lit 1", "paren ((b + 1))", "paren ((b + 1))",
+        "bin (((b + 1)) * 2)", "lit 2", "paren (((b + 1)) * 2)",
+        "index (x)[0]", "path (x)", "paren (x)", "lit 0",
+        "lit 1", "paren (1)",
+        "path g", "bin (c - 1)", "path c", "lit 1", "paren (c - 1)",
+        "method (o.m())", "path o", "paren (o.m())",
+        "bin (((b + 1)) * 2) + (x)[0]", "bin (((b + 1)) * 2) + (x)[0] + (1)",
+        "bin (((b + 1)) * 2) + (x)[0] + (1) + g((c - 1))",
+        "bin (((b + 1)) * 2) + (x)[0] + (1) + g((c - 1)) + (o.m())",
+    ];
+    want.sort();
+    assert_eq!(got, want);
+}
+
+#[test]
 fn literal_exprs() {
     let p = ok("fn f() { 1u8; 2.5f32; 'c'; b'c'; \"s\"; b\"s\"; r#\"s\"#; true; c\"x\"; 3f32; }");
     let b = body_block(&p);

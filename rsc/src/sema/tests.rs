@@ -597,3 +597,61 @@ fn trait_errors() {
     assert_eq!(codes(&with("struct W<T>(T); impl<T: std::fmt::Display> std::fmt::Display for W<T> { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) } } fn g() { println!(\"{}\", W(S)); }")), ["E0277"]);
     assert_eq!(codes(&with("#[derive(Debug)] struct P<T>(T); fn f<T>(x: P<T>) { println!(\"{:?}\", x); }")), ["E0277"]);
 }
+
+#[test]
+fn drop_errors() {
+    let t = "struct D(u32);\nimpl Drop for D { fn drop(&mut self) {} }\nstruct W<T>(T);\n";
+    let with = |s: &str| std::format!("{}{}\nfn main() {{}}", t, s);
+    assert_eq!(codes(&with("")), Vec::<String>::new());
+    assert_eq!(codes(&with("fn g(mut d: D) { d.drop(); }")), ["E0040"]);
+    assert_eq!(codes(&with("fn g(mut d: D) { Drop::drop(&mut d); }")), ["E0040"]);
+    assert_eq!(codes(&with("fn g(mut d: D) { D::drop(&mut d); }")), ["E0040"]);
+    assert_eq!(codes(&with("impl Drop for u32 { fn drop(&mut self) {} }")), ["E0120"]);
+    assert_eq!(codes(&with("impl Drop for W<u32> { fn drop(&mut self) {} }")), ["E0366"]);
+    assert_eq!(codes(&with("impl<T: Copy> Drop for W<T> { fn drop(&mut self) {} }")), ["E0367"]);
+    assert_eq!(codes(&with("struct C<T: Copy>(T); impl<T: Copy> Drop for C<T> { fn drop(&mut self) {} }")), Vec::<String>::new());
+    assert_eq!(codes(&with("#[derive(Clone, Copy)] struct C; impl Drop for C { fn drop(&mut self) {} }")), ["E0184"]);
+    assert_eq!(codes(&with("impl Drop for D { fn drop(&mut self) {} }")), ["E0119"]);
+    assert_eq!(codes(&with("struct P { d: D } fn g(p: P) -> D { p.d }")), Vec::<String>::new());
+}
+
+#[test]
+fn drop_glue() {
+    let src = "struct D(u32);\nimpl Drop for D { fn drop(&mut self) {} }\n\
+        struct P { a: D, n: u32 }\nstruct N { n: u32 }\nenum E { A(P), B(u32) }\n\
+        struct W<T>(T);\nimpl<T> Drop for W<T> { fn drop(&mut self) {} }\n\
+        fn g<T>(x: T) { let _y = x; }\n\
+        fn main() { let _e = E::B(1); let _n = N { n: 1 }; let _a = [Some(D(1)), None]; g(W(2u8)); g(3u8); }";
+    let (c, d) = run(src);
+    let c = c.unwrap_or_else(|| panic!("errors:\n{}", show(&d)));
+    let tcx = &c.tcx;
+    let body_of = |f| c.bodies.iter().find(|b| b.func == f);
+    // each glue's header, `fn rs.drop.N(_1: &mut T) -> ()`
+    let mut glue: Vec<String> = Vec::new();
+    for &(t, f) in &tcx.drop_glue {
+        assert_eq!(tcx.needs_drop(t), Some(true));
+        assert_eq!(tcx.drop_glue_of(t), Some(f));
+        let b = body_of(f).unwrap_or_else(|| panic!("no glue body"));
+        let text = crate::ir::print::print_body(tcx, &c.sy, b);
+        let head = text.lines().next().unwrap();
+        let a = head.find("&mut ").unwrap() + 5;
+        let e = head.rfind(") -> ").unwrap();
+        glue.push(String::from(&head[a..e]));
+    }
+    assert!(tcx.drop_glue.windows(2).all(|w| w[0].0 < w[1].0));
+    glue.sort();
+    // every concrete type that needs a drop, parts included
+    assert_eq!(glue, ["D", "E", "Option<D>", "P", "W<u8>", "[Option<D>; 2]"]);
+    // instantiation keeps g::<W<u8>>'s Drops and removes g::<u8>'s (the
+    // sink here doesn't elaborate the generic body: both of its Drops stay)
+    let count = |b: &Body| crate::ir::print::print_body(tcx, &c.sy, b).matches("drop(").count();
+    let generic = c.bodies.iter().filter(|b| tcx.func(b.func).symbol == "rs.g").map(count).next();
+    let mut drops: Vec<usize> = c
+        .bodies
+        .iter()
+        .filter(|b| tcx.func(b.func).instance_of.is_some() && tcx.func(b.func).symbol.starts_with("rs.g.inst"))
+        .map(count)
+        .collect();
+    drops.sort();
+    assert_eq!((generic, drops), (Some(2), alloc::vec![0, 2]));
+}

@@ -263,6 +263,11 @@ fn addressed(cx: &Cx, body: &Body) -> Vec<bool> {
     a
 }
 
+/// A struct, enum, tuple or array: its words may hold padding.
+fn is_agg(cx: &Cx, t: TyId) -> bool {
+    matches!(cx.tcx.kind(t), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..))
+}
+
 /// Select instructions for one body.
 pub fn select(cx: &mut Cx, body: &Body) -> R<Func> {
     // the forwarding rewrites and the hoisted constants, as overlays on
@@ -399,8 +404,10 @@ pub fn select(cx: &mut Cx, body: &Body) -> R<Func> {
                 continue;
             }
         };
+        let padded = is_agg(s.cx, body.locals[i + 1].ty);
         if let [lf] = &home[..] {
-            if lf.off == 0 && lf.words() == locs.len() {
+            // a scalar, or an aggregate with one word-sized leaf
+            if lf.off == 0 && lf.words() == locs.len() && (lf.l.size >= 4 || !padded) {
                 for (k, loc) in locs.iter().enumerate() {
                     match *loc {
                         WLoc::Reg(r) => s.f.push(I::Copy { rd: lf.w[k], rs: V(r as u32) }),
@@ -421,7 +428,7 @@ pub fn select(cx: &mut Cx, body: &Body) -> R<Func> {
                 }
             });
         }
-        s.unpack(&words, &home);
+        s.unpack(&words, &home, padded);
     }
     // constant addresses used more than once, defined at entry
     for (i, k) in konst.iter().enumerate() {
@@ -560,8 +567,12 @@ impl<'a, 't> Sel<'a, 't> {
     // ------------------------------------------------------------------
     // words
 
-    /// Unpack words (the layout's) into the leaves' registers.
-    fn unpack(&mut self, words: &[V], leaves: &[Leaf]) {
+    /// Unpack words (the layout's) into the leaves' registers. `padded`:
+    /// the words are an aggregate's, whose padding is anyone's (AAPCS
+    /// leaves it unspecified, and a value copied in from memory brings
+    /// whatever its padding bytes held): a narrow leaf is extended even
+    /// alone in its word. A scalar's words come extended already.
+    fn unpack(&mut self, words: &[V], leaves: &[Leaf], padded: bool) {
         for (i, lf) in leaves.iter().enumerate() {
             let k = (lf.off / 4) as usize;
             let Some(&w) = words.get(k) else { continue };
@@ -576,7 +587,7 @@ impl<'a, 't> Sel<'a, 't> {
             let s = 8 * (lf.off % 4);
             let alone = !leaves.iter().enumerate().any(|(j, o)| j != i && o.off / 4 == lf.off / 4);
             let signed = lf.l.signed();
-            if size == 4 || (alone && s == 0) {
+            if size == 4 || (alone && s == 0 && !padded) {
                 self.push(I::Copy { rd: lf.w[0], rs: w });
             } else if s + 8 * size == 32 {
                 let k = if signed { ShiftKind::Asr } else { ShiftKind::Lsr };
@@ -2744,7 +2755,8 @@ impl<'a, 't> Sel<'a, 't> {
             let words: Vec<V> = (0..n).map(V).collect();
             match self.place(dest)? {
                 Pl::Regs(ls) => {
-                    self.unpack(&words, &ls);
+                    let padded = is_agg(self.cx, rt);
+                    self.unpack(&words, &ls, padded);
                     if ext {
                         if let [lf] = &ls[..] {
                             if lf.l.size < 4 {

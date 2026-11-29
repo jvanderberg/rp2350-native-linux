@@ -1,0 +1,26 @@
+//! `std::mem`.
+
+use super::intrinsics::{ptr_read, ptr_write};
+
+pub use super::intrinsics::{align_of, forget, size_of};
+
+pub fn drop<T>(_x: T) {}
+
+pub fn replace<T>(dest: &mut T, src: T) -> T {
+    unsafe {
+        let p = dest as *mut T;
+        let old = ptr_read(p as *const T);
+        ptr_write(p, src);
+        old
+    }
+}
+
+pub fn swap<T>(x: &mut T, y: &mut T) {
+    unsafe {
+        let a = x as *mut T;
+        let b = y as *mut T;
+        let t = ptr_read(a as *const T);
+        ptr_write(a, ptr_read(b as *const T));
+        ptr_write(b, t);
+    }
+}

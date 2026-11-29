@@ -234,6 +234,44 @@ impl Sema {
                 FmtTrait::Debug => self.debug_trait = t,
             }
         }
+        // `trait Drop { fn drop(&mut self); }` (std::ops, and the prelude)
+        // and `fn drop<T>(_x: T)` (std::mem, and the prelude)
+        let (ops_m, ops_sc) = new_mod(self, Some(std_m));
+        let (mem_m, mem_sc) = new_mod(self, Some(std_m));
+        for (n, m) in [(&b"ops"[..], ops_m), (b"mem", mem_m)] {
+            let s = self.sy.intern(n);
+            self.define(std_sc, s, Ns::Type, Def::Mod(m), f, sp);
+        }
+        let dname = self.sy.intern(b"Drop");
+        let dropn = self.sy.intern(b"drop");
+        let t = self.traits.len() as u32;
+        self.traits.push(TraitInfo { name: dname, generics: 0, items: Vec::new(), supers: Vec::new(), fmt: None, file: f, sp });
+        self.drop_trait = t;
+        for sc in [ops_sc, pre] {
+            self.define(sc, dname, Ns::Type, Def::Trait(t), f, sp);
+        }
+        let self_t = self.ty(TyKind::Param(0));
+        let params = alloc::vec![self.ty(TyKind::Ref(Mutbl::Mut, self_t))];
+        let unit = p.unit;
+        let symbol = self.unique_symbol("rs.std.ops.Drop.drop");
+        let regions = super::rt::fresh_regions(&self.tcx, &params, unit);
+        self.tcx.fns.push(FnDef { name: dropn, symbol, kind: FnKind::Local, params, ret: unit, diverges: false, regions, span: sp, file: f, generics: 1, copy_params: 0, instance_of: None });
+        let pinfo = alloc::vec![ParamInfo { name: Some(sym::SELF_LOWER), mutable: false, sp }];
+        let bounds = alloc::vec![Bound { ty: self_t, tr: t, args: Vec::new() }];
+        self.fninfo.push(FnInfo { src: FnSrc::User, body: None, file: f, scope: ops_sc, params: pinfo, self_ty: Some(self_t), lts: None, parent_generics: 1, bounds });
+        let decl = FnId(self.tcx.fns.len() as u32 - 1);
+        self.traits[t as usize].items.push(TraitItem { name: dropn, decl, has_default: false, self_kind: SelfKind::RefMut });
+        self.trait_decls.insert(decl, (t, 0));
+        let symbol = self.unique_symbol("rs.std.mem.drop");
+        let params = alloc::vec![self_t];
+        self.tcx.fns.push(FnDef { name: dropn, symbol, kind: FnKind::Local, params, ret: unit, diverges: false, regions: None, span: sp, file: f, generics: 1, copy_params: 0, instance_of: None });
+        let xn = self.sy.intern(b"_x");
+        self.fninfo.push(FnInfo { src: FnSrc::User, body: None, file: f, scope: mem_sc, params: alloc::vec![ParamInfo { name: Some(xn), mutable: false, sp }], self_ty: None, lts: None, parent_generics: 0, bounds: Vec::new() });
+        let md = FnId(self.tcx.fns.len() as u32 - 1);
+        self.mem_drop = Some(md);
+        for sc in [mem_sc, pre] {
+            self.define(sc, dropn, Ns::Value, Def::Fn(md), f, sp);
+        }
     }
 
     fn builtin_enum(&mut self, name: &[u8], vs: &[(&[u8], Option<TyId>)], params: u32) -> AdtId {
@@ -259,7 +297,7 @@ impl Sema {
             file: FileId(0),
             generics: params,
         });
-        self.adtinfo.push(AdtInfo { derive_debug: true, derive_eq: true, ctors, params, lifetimes: 0 });
+        self.adtinfo.push(AdtInfo { derive_debug: true, derive_eq: true, ctors, params, lifetimes: 0, copy_params: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }
 
@@ -278,7 +316,7 @@ impl Sema {
             file: FileId(0),
             generics: 0,
         });
-        self.adtinfo.push(AdtInfo { derive_debug: false, derive_eq: false, ctors: alloc::vec![CtorKind::Named], params: 0, lifetimes: 0 });
+        self.adtinfo.push(AdtInfo { derive_debug: false, derive_eq: false, ctors: alloc::vec![CtorKind::Named], params: 0, lifetimes: 0, copy_params: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }
 
@@ -407,7 +445,7 @@ impl Sema {
                 }
                 ItemKind::Struct(g, data) => {
                     let name = item.name.unwrap_or(sym::UNDERSCORE);
-                    let (gsc, ng, _, _) = self.type_params(ast, g, scope, 0, None, false, file);
+                    let (gsc, ng, gcopy, _) = self.type_params(ast, g, scope, 0, None, false, file);
                     let ctor = match data {
                         VariantData::Unit => CtorKind::Unit,
                         VariantData::Tuple(_) => CtorKind::Tuple,
@@ -416,6 +454,7 @@ impl Sema {
                     let a = self.new_adt(ast, it, name, AdtKind::Struct, alloc::vec![(name, 0)], alloc::vec![ctor], file);
                     self.adtinfo[a.0 as usize].lifetimes = self.lifetime_count(ast, g);
                     self.adtinfo[a.0 as usize].params = ng;
+                    self.adtinfo[a.0 as usize].copy_params = gcopy;
                     self.tcx.adts[a.0 as usize].generics = ng;
                     self.define(scope, name, Ns::Type, Def::Adt(a), file, sp);
                     if ctor != CtorKind::Named {
@@ -425,7 +464,7 @@ impl Sema {
                 }
                 ItemKind::Enum(g, vs) => {
                     let name = item.name.unwrap_or(sym::UNDERSCORE);
-                    let (gsc, ng, _, _) = self.type_params(ast, g, scope, 0, None, false, file);
+                    let (gsc, ng, gcopy, _) = self.type_params(ast, g, scope, 0, None, false, file);
                     let mut names = Vec::new();
                     let mut ctors = Vec::new();
                     for (i, v) in ast.list(vs).iter().enumerate() {
@@ -439,6 +478,7 @@ impl Sema {
                     let a = self.new_adt(ast, it, name, AdtKind::Enum, names, ctors, file);
                     self.adtinfo[a.0 as usize].lifetimes = self.lifetime_count(ast, g);
                     self.adtinfo[a.0 as usize].params = ng;
+                    self.adtinfo[a.0 as usize].copy_params = gcopy;
                     self.tcx.adts[a.0 as usize].generics = ng;
                     self.define(scope, name, Ns::Type, Def::Adt(a), file, sp);
                     pend.adts.push((it, a, gsc));
@@ -633,7 +673,7 @@ impl Sema {
                     return Some((SIZED, Vec::new()));
                 }
                 const STD: &[&[u8]] = &[
-                    b"Clone", b"PartialEq", b"Eq", b"PartialOrd", b"Ord", b"Default", b"Hash", b"Iterator", b"IntoIterator", b"Drop",
+                    b"Clone", b"PartialEq", b"Eq", b"PartialOrd", b"Ord", b"Default", b"Hash", b"Iterator", b"IntoIterator",
                     b"From", b"Into", b"AsRef", b"AsMut", b"Add", b"Sub", b"Mul", b"Div", b"Rem", b"Neg", b"Not", b"Deref", b"DerefMut",
                     b"Index", b"IndexMut", b"Fn", b"FnMut", b"FnOnce", b"Send", b"Sync", b"Unpin", b"ToString", b"Error",
                 ];
@@ -735,7 +775,7 @@ impl Sema {
         }
         let variants = vs.into_iter().map(|(n, d)| VariantDef { name: n, fields: Vec::new(), discr: d }).collect();
         self.tcx.adts.push(AdtDef { name, kind, variants, is_copy: copy, has_drop: false, drop_fn: None, span: item.sp, file, generics: 0 });
-        self.adtinfo.push(AdtInfo { derive_debug: debug, derive_eq: eq, ctors, params: 0, lifetimes: 0 });
+        self.adtinfo.push(AdtInfo { derive_debug: debug, derive_eq: eq, ctors, params: 0, lifetimes: 0, copy_params: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }
 
@@ -1045,6 +1085,9 @@ impl Sema {
                 return;
             }
         }
+        if tr == self.drop_trait && !self.drop_impl_ok(self_ty, k, icopy, &ibounds, file, item.sp) {
+            return;
+        }
         let derived = fmt == Some(FmtTrait::Debug) && matches!(*self.kind(self_ty), TyKind::Adt(a, _) if self.adtinfo[a.0 as usize].derive_debug);
         let clash = derived
             || self.impls.iter().any(|o| {
@@ -1104,7 +1147,46 @@ impl Sema {
             let m = cat(&["not all trait items implemented, missing: ", &missing.join(", ")]);
             self.error(file, item.sp, Some("E0046"), m);
         }
+        if tr == self.drop_trait {
+            if let (TyKind::Adt(a, _), Some(Some(f))) = (self.kind(self_ty).clone(), methods.first()) {
+                let ad = &mut self.tcx.adts[a.0 as usize];
+                ad.has_drop = true;
+                ad.drop_fn = Some(*f);
+            }
+        }
         self.impls.push(ImplInfo { tr, trait_args: targs, self_ty, generics: k, copy_params: icopy, bounds: ibounds, methods, file, sp: item.sp });
+    }
+
+    /// `impl Drop` is for a struct or enum of the crate (E0120), for all
+    /// of its parameters (`impl<T> Drop for S<T>`, E0366), with no bounds
+    /// of its own beyond the ADT's `T: Copy` (E0367), and not for a Copy
+    /// type (E0184).
+    fn drop_impl_ok(&mut self, self_ty: TyId, k: u32, copy: u64, bounds: &[Bound], file: FileId, sp: Sp) -> bool {
+        let TyKind::Adt(a, args) = self.kind(self_ty).clone() else {
+            let m = cat(&["the `Drop` trait may only be implemented for local structs, enums, and unions: `", &self.ty_str(self_ty), "`"]);
+            self.error(file, sp, Some("E0120"), m);
+            return false;
+        };
+        if self.is_std_adt(a) {
+            let m = cat(&["only traits defined in the current crate can be implemented for types defined outside of the crate: `", &self.ty_str(self_ty), "`"]);
+            self.error(file, sp, Some("E0117"), m);
+            return false;
+        }
+        let generic = args.len() == k as usize && args.iter().enumerate().all(|(i, &t)| *self.kind(t) == TyKind::Param(i as u32));
+        if !generic {
+            self.error(file, sp, Some("E0366"), String::from("`Drop` impls cannot be specialized"));
+            return false;
+        }
+        if !bounds.is_empty() || copy & !self.adtinfo[a.0 as usize].copy_params != 0 {
+            self.error(file, sp, Some("E0367"), String::from("`Drop` impl requires bounds the struct does not have"));
+            return false;
+        }
+        if self.tcx.adt(a).is_copy {
+            let m = String::from("the trait `Copy` cannot be implemented for this type; the type has a destructor");
+            self.error(file, sp, Some("E0184"), m);
+            return false;
+        }
+        true
     }
 
     /// Each impl's supertraits hold for its self type (E0277).

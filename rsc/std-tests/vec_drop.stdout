@@ -1,0 +1,34 @@
+scope end
+drop 0
+drop 1
+drop 2
+truncate
+drop 4
+drop 5
+pop
+popped 3
+drop 3
+remove
+removed 0
+insert
+overwrite
+drop 1
+clear
+drop 20
+drop 10
+drop 2
+push after clear
+drop r
+drop 0
+a 51 b 50
+old 51
+main end
+drop 51
+drop 50
+drop 52
+drop 0
+drop 1
+drop 0
+drop 40
+drop 41
+drop 30

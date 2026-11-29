@@ -226,6 +226,16 @@ impl Sema {
                 *func = c;
             }
         }
+        // Drops: of a type that turns out to need none, a goto; else its
+        // glue is registered
+        for bi in 0..b.blocks.len() {
+            let TermKind::Drop { place, target } = &b.blocks[bi].term.kind else { continue };
+            let (place, target) = (place.clone(), *target);
+            let t = place_ty(&mut self.tcx, &b, &place);
+            if crate::ir::build::drop_glue(self, t).is_none() {
+                b.blocks[bi].term.kind = TermKind::Goto(target);
+            }
+        }
         // generic fn addresses (their arguments substituted above)
         each_operand(&mut b, &mut |o| {
             if let Operand::Const(c) = o {
@@ -239,6 +249,30 @@ impl Sema {
         });
         b
     }
+}
+
+/// The type of place `p` in body `b`.
+pub fn place_ty(tcx: &mut Tcx, b: &Body, p: &crate::ir::Place) -> TyId {
+    use crate::ir::Proj;
+    let mut t = b.locals[p.local.0 as usize].ty;
+    let mut variant = 0u32;
+    for x in p.proj.iter() {
+        t = match (*x, tcx.kind(t).clone()) {
+            (Proj::Deref, TyKind::Ref(_, i)) | (Proj::Deref, TyKind::RawPtr(_, i)) => i,
+            (Proj::Field(n), TyKind::Tuple(ts)) => ts[n as usize],
+            (Proj::Field(n), TyKind::Adt(a, args)) => tcx.field_ty(a, &args, variant, n),
+            (Proj::Index(_) | Proj::ConstIndex { .. }, TyKind::Array(e, _) | TyKind::Slice(e)) => e,
+            (Proj::Subslice { from, to, from_end: false }, TyKind::Array(e, _)) => tcx.intern(TyKind::Array(e, to.saturating_sub(from))),
+            (Proj::Subslice { .. }, TyKind::Slice(e)) => tcx.intern(TyKind::Slice(e)),
+            (Proj::Downcast(v), _) => {
+                variant = v;
+                continue;
+            }
+            _ => t,
+        };
+        variant = 0;
+    }
+    t
 }
 
 fn subst_op(tcx: &mut Tcx, o: &mut Operand, args: &[TyId]) {
