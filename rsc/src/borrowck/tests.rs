@@ -4085,6 +4085,46 @@ fn unborrowed_temp_markers_dont_matter() {
     assert!(bodies > 100 && added > 1000, "{bodies} bodies, {added} markers");
 }
 
+/// Drop elaboration on the real corpus: how many drops of each style,
+/// and the flags they need.
+/// cargo test --release --lib borrowck::tests::drop_census -- --ignored --nocapture
+#[test]
+#[ignore]
+fn drop_census() {
+    let mut styles = [0usize; 4];
+    let (mut flags, mut bodies, mut with) = (0, 0, Vec::new());
+    for dir in ["tests/borrowck", "tests/run-pass"] {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        names.sort();
+        for f in names {
+            if f.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let Some(k) = analyze_file(f.to_str().unwrap()) else {
+                continue;
+            };
+            for b in &k.bodies {
+                if k.tcx.func(b.func).instance_of.is_some() {
+                    continue;
+                }
+                bodies += 1;
+                let r = check(&k.tcx, b, &Config::default());
+                for d in &r.drops.drops {
+                    styles[d.style as usize] += 1;
+                    if matches!(d.style, DropStyle::Conditional | DropStyle::Open) {
+                        with.push(format!("{} {} {:?}", f.display(), k.tcx.func(b.func).symbol, d.style));
+                    }
+                }
+                flags += r.drops.flagged.iter().count();
+            }
+        }
+    }
+    std::println!("{bodies} bodies: dead {} static {} conditional {} open {}; {flags} flags", styles[0], styles[1], styles[2], styles[3]);
+    for w in with.iter().take(20) {
+        std::println!("  {w}");
+    }
+}
+
 /// How often borrowck gives up on part of the real corpus: the
 /// `-W unchecked` notes and the size warnings, by message.
 /// cargo test --release --lib borrowck::tests::unchecked_census -- --ignored --nocapture
