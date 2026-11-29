@@ -9,7 +9,8 @@
 //!     (off, len) of each section
 //!     fn record offsets   [nfns + 1]   (record i is [off[i], off[i+1]))
 //!     adt record offsets  [nadts + 1]
-//!     bodies              [nbodies] x (writer's fn id, off, len), by fn id
+//!     body offsets        [nfns + 1]   (fn i's blob is [off[i], off[i+1]),
+//!                                       empty for none: the blobs are in fn order)
 //! footer: trailer offset u32, trailer length u32, "RSCM"
 //! ```
 //!
@@ -114,12 +115,28 @@ impl RmetaWriter {
     /// The tables, the trailer and the footer: the whole file. `sema`:
     /// the opaque sema section.
     pub fn finish(mut self, tcx: &Tcx, sy: &Interner, sema: &[u8]) -> Vec<u8> {
+        // the blobs in fn order (a body for a fn twice: the first), so
+        // that one offset per fn bounds each fn's blob
+        self.bodies.sort_by_key(|b| b.0);
+        self.bodies.dedup_by_key(|b| b.0);
+        let mut blobs = self.out[..HDR].to_vec();
+        let mut body_ix = Vec::with_capacity(tcx.fns.len() + 1);
+        let mut next = self.bodies.iter().peekable();
+        for i in 0..tcx.fns.len() as u32 {
+            body_ix.push(blobs.len() as u32);
+            if let Some(&&(_, a, l)) = next.peek().filter(|b| b.0 == i) {
+                blobs.extend_from_slice(&self.out[a as usize..(a + l) as usize]);
+                next.next();
+            }
+        }
+        body_ix.push(blobs.len() as u32);
+        self.out = blobs;
         let o = &mut self.out;
         let mut secs = [(0u32, 0u32); NSEC];
         let mut fn_ix = Vec::with_capacity(tcx.fns.len() + 1);
         // each fn's symbol as prefix + its name + tail: the distinct
-        // prefixes once, after the strings (a std's are a few dozen:
-        // `rs.std.vec.Vec.`), and per fn the prefix's number and the tail
+        // prefixes once, after the strings (`rs.std.vec.Vec.`; std has a
+        // couple of hundred), and per fn the prefix's number and the tail
         let mut prefixes: Vec<&[u8]> = Vec::new();
         let split: Vec<(u32, &[u8])> = tcx
             .fns
@@ -148,9 +165,14 @@ impl RmetaWriter {
                     for i in 0..sy.len() {
                         leb::bytes(o, sy.get(Sym::from_index(i as u32)));
                     }
+                    // front-coded: the bytes shared with the one before
                     leb::u(o, prefixes.len() as u64);
+                    let mut prev: &[u8] = &[];
                     for p in &prefixes {
-                        leb::bytes(o, p);
+                        let k = p.iter().zip(prev).take_while(|(a, b)| a == b).count();
+                        leb::u(o, k as u64);
+                        leb::bytes(o, &p[k..]);
+                        prev = p;
                     }
                 }
                 1 => {
@@ -232,7 +254,6 @@ impl RmetaWriter {
             *sec = (start as u32, (o.len() - start) as u32);
         }
         // the trailer
-        self.bodies.sort_unstable_by_key(|b| b.0);
         let t = o.len();
         let w = |o: &mut Vec<u8>, x: u32| o.extend_from_slice(&x.to_le_bytes());
         for x in [NSEC as u32, tcx.fns.len() as u32, tcx.adts.len() as u32, self.bodies.len() as u32] {
@@ -242,13 +263,8 @@ impl RmetaWriter {
             w(o, a);
             w(o, b);
         }
-        for &x in fn_ix.iter().chain(&adt_ix) {
+        for &x in fn_ix.iter().chain(&adt_ix).chain(&body_ix) {
             w(o, x);
-        }
-        for &(f, a, b) in &self.bodies {
-            w(o, f);
-            w(o, a);
-            w(o, b);
         }
         let tl = o.len() - t;
         w(o, t as u32);
@@ -532,7 +548,6 @@ pub struct Rmeta<P: Pread> {
     secs: [(u32, u32); NSEC],
     nfns: u32,
     nadts: u32,
-    nbodies: u32,
     /// file offsets of the trailer's arrays
     fn_ix: u64,
     adt_ix: u64,
@@ -569,7 +584,7 @@ impl<P: Pread> Rmeta<P> {
         if w(0) != NSEC as u32 {
             return Err(bad(Error::NotRmeta));
         }
-        let (nfns, nadts, nbodies) = (w(1), w(2), w(3));
+        let (nfns, nadts) = (w(1), w(2));
         let mut secs = [(0, 0); NSEC];
         for (k, s) in secs.iter_mut().enumerate() {
             *s = (w(4 + 2 * k), w(5 + 2 * k));
@@ -580,10 +595,10 @@ impl<P: Pread> Rmeta<P> {
         let fn_ix = t + h.len() as u64;
         let adt_ix = fn_ix + 4 * (nfns as u64 + 1);
         let body_ix = adt_ix + 4 * (nadts as u64 + 1);
-        if body_ix + 12 * nbodies as u64 != t + tl {
+        if body_ix + 4 * (nfns as u64 + 1) != t + tl {
             return Err(bad(Error::NotRmeta));
         }
-        Ok(Rmeta { p, flags, build, secs, nfns, nadts, nbodies, fn_ix, adt_ix, body_ix })
+        Ok(Rmeta { p, flags, build, secs, nfns, nadts, fn_ix, adt_ix, body_ix })
     }
 
     /// The header's flags ([`STD`]).
@@ -646,29 +661,21 @@ impl<P: Pread> Rmeta<P> {
         self.read(a as u64, b - a)
     }
 
-    /// The blob of the writer's fn `f`, if it has one (a binary search of
-    /// the trailer's body index, a few small reads).
+    /// The blob of the writer's fn `f`, if it has one (two words of the
+    /// trailer's body offsets, then the blob).
     pub fn body_blob(&mut self, f: u32) -> R<Option<Vec<u8>>> {
-        let (mut lo, mut hi) = (0u32, self.nbodies);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let e = self.body_ix + 12 * mid as u64;
-            let g = self.word(e)?;
-            if g == f {
-                let off = self.word(e + 4)?;
-                let len = self.word(e + 8)?;
-                if off as u64 + len as u64 > self.secs[0].0 as u64 {
-                    return Err(bad(Error::NotRmeta));
-                }
-                return self.read(off as u64, len).map(Some);
-            }
-            if g < f {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
+        if f >= self.nfns {
+            return Ok(None);
         }
-        Ok(None)
+        let e = self.body_ix + 4 * f as u64;
+        let (a, b) = (self.word(e)?, self.word(e + 4)?);
+        if a == b {
+            return Ok(None);
+        }
+        if a > b || b > self.secs[0].0 {
+            return Err(bad(Error::NotRmeta));
+        }
+        self.read(a as u64, b - a).map(Some)
     }
 
     /// Read every table into `tcx` and `sy`: the strings interned, the
@@ -688,7 +695,10 @@ impl<P: Pread> Rmeta<P> {
         }
         let n = r.count()?;
         for _ in 0..n {
-            m.prefixes.push(utf8(r.bytes()?)?);
+            let k = r.u32()? as usize;
+            let mut p = String::from(m.prefixes.last().map_or("", |x| x.as_str()).get(..k).ok_or_else(|| bad(Error::Corrupt))?);
+            p.push_str(&utf8(r.bytes()?)?);
+            m.prefixes.push(p);
         }
         let s = self.section(Sec::Files)?;
         let mut r = Rd::new(&s);

@@ -518,7 +518,7 @@ fn rmeta_static_data() {
 /// DIGEST; a change to irb's programs updates DIGEST alone.
 #[test]
 fn format_pinned() {
-    const DIGEST: u64 = 0x0ce0_c34c_f2c8_f558;
+    const DIGEST: u64 = 0xa43d_8c14_b125_ef52;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut n = 0;
     for p in crate::codegen::test_programs() {
@@ -655,3 +655,4 @@ fn rmeta_lang_boxed() {
     assert_eq!(t2.lang.boxed, Some(m.adt(1).unwrap()));
     assert_eq!(t2.lang.boxed, Some(AdtId(2)));
 }
+
