@@ -2685,6 +2685,18 @@ impl<'a> Ck<'a> {
                 let (decl, sk) = (it.decl, it.self_kind);
                 return self.method_found(e, &mc, &args, i, st, decl, sk, Some((tr, idx, hint)), None);
             }
+            // G90: then autoref'd, `&X` and `&mut X`: a by-value `self` of
+            // an impl for a reference (`impl Mul for &M`: `a.mul(&b)`)
+            for (m, ar) in [(Mutbl::Not, 1u8), (Mutbl::Mut, 2)] {
+                let rt = self.mk(TyKind::Ref(m, st));
+                let mut cands = self.trait_cands(rt, mc.name);
+                cands.retain(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind == SelfKind::Value);
+                if let [(tr, idx, _)] = cands[..] {
+                    let decl = self.s.traits[tr as usize].items[idx as usize].decl;
+                    let hint = cands.pop().and_then(|c| c.2);
+                    return self.method_found(e, &mc, &args, i, rt, decl, SelfKind::Value, Some((tr, idx, hint)), Some(ar));
+                }
+            }
         }
         // an array's last step: `[T]`, unsized behind the autoref (rustc's)
         if let Some(&last) = steps.last() {
