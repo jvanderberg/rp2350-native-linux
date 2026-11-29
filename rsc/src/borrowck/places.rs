@@ -51,11 +51,12 @@ pub fn lifetimes(tcx: &Tcx, a: crate::ty::AdtId) -> u32 {
 /// declared types takes its lifetime from `refs`; at `Param(n)`, the
 /// caller type's slots get fresh lifetimes (numbered after `count`), the
 /// same ones at every occurrence of `Param(n)`, as rustc instantiates `T`
-/// with a type of fresh region variables. Returns the lifetime count and
-/// the slots' lifetimes, or None when the types don't line up (a
+/// with a type of fresh region variables. Returns the lifetime count,
+/// the slots' lifetimes and each parameter's fresh ones, or None when the
+/// types don't line up (a
 /// coercion, say: the call is then left unrelated, which can only miss
 /// errors).
-pub fn subst_sig(tcx: &Tcx, count: u32, refs: &[u32], gtys: &[TyId], ctys: &[TyId]) -> Option<(u32, Vec<u32>)> {
+pub fn subst_sig(tcx: &Tcx, count: u32, refs: &[u32], gtys: &[TyId], ctys: &[TyId]) -> Option<SubstSig> {
     struct W<'a> {
         tcx: &'a Tcx,
         refs: &'a [u32],
@@ -113,7 +114,18 @@ pub fn subst_sig(tcx: &Tcx, count: u32, refs: &[u32], gtys: &[TyId], ctys: &[TyI
     for (&g, &c) in gtys.iter().zip(ctys) {
         w.walk(g, c)?;
     }
-    (w.k == refs.len()).then(|| (w.next - 1, w.out))
+    (w.k == refs.len()).then(|| SubstSig { count: w.next - 1, refs: w.out, params: w.fresh })
+}
+
+/// A generic signature as instantiated for one call (`subst_sig`).
+pub struct SubstSig {
+    /// Its lifetimes: the declared ones, then the fresh ones.
+    pub count: u32,
+    /// Each slot's lifetime.
+    pub refs: Vec<u32>,
+    /// Each type parameter's fresh lifetimes, (first, how many), if it
+    /// occurs in the signature.
+    pub params: Vec<Option<(u32, u32)>>,
 }
 
 pub fn has_param(tcx: &Tcx, t: TyId) -> bool {

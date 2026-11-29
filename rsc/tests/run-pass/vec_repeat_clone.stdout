@@ -1,0 +1,16 @@
+clone 1
+clone 1
+len 3
+drop 2
+empty 0
+one 3
+P { a: 1, b: (2, 3) }
+clone 4
+generic 14 4
+end
+drop 14
+drop 4
+drop 3
+drop 11
+drop 11
+drop 1

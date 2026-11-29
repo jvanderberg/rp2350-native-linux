@@ -202,6 +202,9 @@ pub enum CtorKind {
 pub struct AdtInfo {
     pub derive_debug: bool,
     pub derive_eq: bool,
+    /// `#[derive(Clone)]`: Clone is compiler-known (`rs.clone.N`) when
+    /// every argument is Clone.
+    pub derive_clone: bool,
     pub ctors: Vec<CtorKind>,
     /// Generic parameter count (Option 1, Result 2, user ADTs 0).
     pub params: u32,
@@ -264,6 +267,9 @@ pub enum FnSrc {
     Instance,
     /// A `std::intrinsics` fn: the builder lowers its calls in place.
     Intrinsic(stdsrc::Intr),
+    /// `rs.clone.N`, the compiler-known `Clone::clone` of a type:
+    /// `fn(&T) -> T`.
+    Clone(TyId),
 }
 
 pub struct FnInfo {
@@ -380,6 +386,10 @@ pub struct Sema {
     pub debug_fns: Vec<(TyId, FnId)>,
     pub str_eq: Option<FnId>,
     pub eq_fns: Vec<(TyId, FnId)>,
+    /// The `rs.clone.N` made, by type.
+    pub clone_fns: Vec<(TyId, FnId)>,
+    /// `std::clone::Clone`.
+    pub clone_trait: Option<u32>,
     pub display_fns: Vec<(TyId, FnId)>,
     /// `fmt_impl_fn`s: (type, debug, fn).
     pub fmt_impl_fns: Vec<(TyId, bool, FnId)>,
@@ -500,6 +510,8 @@ impl Sema {
             debug_fns: Vec::new(),
             str_eq: None,
             eq_fns: Vec::new(),
+            clone_fns: Vec::new(),
+            clone_trait: None,
             display_fns: Vec::new(),
             fmt_impl_fns: Vec::new(),
             formatter: None,
@@ -1031,7 +1043,7 @@ impl Sema {
         let items: Vec<crate::syntax::ast::ItemId> = hdr.list(pf.items).to_vec();
         self.load_mod_files(&mut hdr, &items, name, file, false, sink);
         // std-lite, after the crate's own files
-        for &(n, text) in stdsrc::STD_FILES.iter().chain(core::iter::once(&("intrinsics", stdsrc::INTRINSICS))) {
+        for &(n, text) in stdsrc::STD_FILES.iter().chain(stdsrc::COMPILER_MODS.iter()) {
             let f = FileId(self.srcs.len() as u32);
             let (spf, src) = crate::syntax::parse_items(text.to_vec(), f, self.opts.edition, &mut hdr, &mut self.sy, &mut self.diags);
             self.tcx.files.push(crate::ty::SourceFile::new(cat(&["std/", n, ".rs"]), &src));
