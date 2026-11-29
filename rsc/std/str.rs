@@ -943,6 +943,72 @@ pub trait CharExt: Sized {
     fn from_digit(num: u32, radix: u32) -> Option<char>;
 }
 
+/// G37: u8's ASCII methods (core's are inherent), as the char ones.
+pub trait U8Ext {
+    fn is_ascii(&self) -> bool;
+    fn is_ascii_alphabetic(&self) -> bool;
+    fn is_ascii_uppercase(&self) -> bool;
+    fn is_ascii_lowercase(&self) -> bool;
+    fn is_ascii_alphanumeric(&self) -> bool;
+    fn is_ascii_digit(&self) -> bool;
+    fn is_ascii_hexdigit(&self) -> bool;
+    fn is_ascii_punctuation(&self) -> bool;
+    fn is_ascii_whitespace(&self) -> bool;
+    fn to_ascii_uppercase(&self) -> u8;
+    fn to_ascii_lowercase(&self) -> u8;
+    fn eq_ignore_ascii_case(&self, other: &u8) -> bool;
+}
+
+impl U8Ext for u8 {
+    fn is_ascii(&self) -> bool {
+        CharExt::is_ascii(&(*self as char))
+    }
+
+    fn is_ascii_alphabetic(&self) -> bool {
+        CharExt::is_ascii_alphabetic(&(*self as char))
+    }
+
+    fn is_ascii_uppercase(&self) -> bool {
+        CharExt::is_ascii_uppercase(&(*self as char))
+    }
+
+    fn is_ascii_lowercase(&self) -> bool {
+        CharExt::is_ascii_lowercase(&(*self as char))
+    }
+
+    fn is_ascii_alphanumeric(&self) -> bool {
+        CharExt::is_ascii_alphanumeric(&(*self as char))
+    }
+
+    fn is_ascii_digit(&self) -> bool {
+        CharExt::is_ascii_digit(&(*self as char))
+    }
+
+    fn is_ascii_hexdigit(&self) -> bool {
+        CharExt::is_ascii_hexdigit(&(*self as char))
+    }
+
+    fn is_ascii_punctuation(&self) -> bool {
+        CharExt::is_ascii_punctuation(&(*self as char))
+    }
+
+    fn is_ascii_whitespace(&self) -> bool {
+        CharExt::is_ascii_whitespace(&(*self as char))
+    }
+
+    fn to_ascii_uppercase(&self) -> u8 {
+        CharExt::to_ascii_uppercase(&(*self as char)) as u8
+    }
+
+    fn to_ascii_lowercase(&self) -> u8 {
+        CharExt::to_ascii_lowercase(&(*self as char)) as u8
+    }
+
+    fn eq_ignore_ascii_case(&self, other: &u8) -> bool {
+        U8Ext::to_ascii_lowercase(self) == U8Ext::to_ascii_lowercase(other)
+    }
+}
+
 /// Whether `c` (>= U+0080) is in the property `runs` encodes.
 fn in_runs(c: u32, runs: &[u8]) -> bool {
     let mut pos = 0x80;
