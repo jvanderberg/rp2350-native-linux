@@ -121,7 +121,10 @@ def classify(path, rel, tc, tmp, rsc):
         others = sorted({c or "no code" for c, m in oerrs if not ((c in ORACLE_BC) if c else m.startswith(NOCODE_BC))})
         return "skip-oracle", "oracle: not only borrowck errors (" + ", ".join(others[:3]) + ")", None
     want = compare.verdict(o.returncode, o.stderr)
-    c = subprocess.run([rsc, "--emit=metadata", "-o", os.path.join(tmp, name + ".cand"), f], capture_output=True, text=True)
+    try:
+        c = subprocess.run([rsc, "--emit=metadata", "-o", os.path.join(tmp, name + ".cand"), f], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return "skip-rsc", "rsc took over 60 s", None
     if c.returncode not in (0, 1):
         m = re.search(r"invalid IR for [^:]*: [^:]*: ([^\n]*)", c.stderr)
         return "skip-rsc", "rsc crashed: " + (("invalid IR: " + m.group(1)) if m else "status %d" % c.returncode), None

@@ -2734,6 +2734,47 @@ fn wf<'a>(&'a i32) -> () {
     );
 }
 
+// std-lite's ptr::read: a Copy of a non-Copy place through a raw pointer
+// is a bitwise read, neither a move nor a use after one; moving out
+// through it is E0507 as rustc; a raw pointer's pointee holds no loan.
+#[test]
+fn raw_pointer_reads() {
+    case(
+        "
+drop struct D { i32 }
+fn sink(D);
+fn ptr_read(*const D) -> D {
+    bb0: {
+        _0 = copy (*_1);
+        return;
+    }
+}
+fn read_twice(*const D) -> () {
+    user _2: D;
+    user _3: D;
+    temp _4: ();
+    bb0: {
+        _2 = copy (*_1);
+        _3 = copy (*_1);
+        _4 = sink(move _2) -> bb1;
+    }
+    bb1: {
+        _4 = sink(move _3) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+fn move_out(*const D) -> D {
+    bb0: {
+        _0 = move (*_1);                             // ERR E0507
+        return;
+    }
+}",
+    );
+}
+
 // ---- a loan back at its own borrow, around a loop ----
 //
 // With no StorageLive before it, a borrow can be the first point of its
