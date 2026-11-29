@@ -42,4 +42,21 @@ fn main() {
         out.push(g(k, &m));
     }
     println!("{:?} {}", out, m.get());
+    check_h();
+}
+
+// Z's seed 7600771: an or-pattern's literal alternatives under one guard
+fn h(t: (usize, u32, u64), n: &Cell<u32>) -> u32 {
+    match t {
+        (78 | 6689585usize | 459389047usize, 77..81, 16383 | 3_431_815_255_706_215_902u64) if { n.set(n.get() + 1); t.1 % 2 == 0 } => 1,
+        (_, 77..81, _) => 2,
+        _ => 3,
+    }
+}
+
+#[allow(dead_code)]
+fn check_h() {
+    let n = Cell::new(0);
+    let r = [h((78, 78, 16383), &n), h((78, 79, 16383), &n), h((6689585, 80, 3_431_815_255_706_215_902), &n), h((5, 78, 1), &n), h((78, 90, 16383), &n)];
+    println!("{:?} {}", r, n.get());
 }

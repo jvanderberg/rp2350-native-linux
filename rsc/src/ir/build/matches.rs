@@ -264,6 +264,17 @@ impl<'a> B<'a> {
                 PatKind::Ref(_, x) => repl.push(Test { place: proj(&place, Proj::Deref), pat: x, norm: false }),
                 PatKind::Or(alts) => {
                     let alts: &'a [PatId] = { let a: &'a Ast = self.ast; a.list(alts) };
+                    // literals and ranges at an integer, under a guard: one
+                    // test of the set (rustc's merged trivial subcandidates),
+                    // so the guard is built once, not per alternative
+                    let int = matches!(self.s.tcx.kind(self.t.pat_ty[pat.index()]), TyKind::Int(_) | TyKind::Char | TyKind::Bool);
+                    if r.guard.is_some() && int && alts.iter().all(|&x| matches!(self.ast[x].kind, PatKind::Lit(_) | PatKind::Range(..))) {
+                        repl.push(Test { place, pat, norm: true });
+                        let n = repl.len();
+                        r.tests.splice(i..i + 1, repl);
+                        i += n;
+                        continue;
+                    }
                     for (k, &alt) in alts.iter().enumerate() {
                         let mut r2 = r.clone();
                         r2.tests[i] = Test { place: place.clone(), pat: alt, norm: false };
@@ -762,13 +773,13 @@ impl<'a> B<'a> {
         }
         let mut rg = Vec::new();
         for r in rows {
-            let h = self.test_at(r, place).and_then(|i| self.head(&r.tests[i], ty));
-            rg.push(match h {
-                Some(Head::Range(a, b)) => Some((a, b)),
-                _ => None,
-            });
+            let h = match self.test_at(r, place) {
+                Some(i) => self.ranges(&r.tests[i], ty),
+                None => Vec::new(),
+            };
+            rg.push(h);
         }
-        (0..rows.len().saturating_sub(1)).find(|&k| rows[k].guard.is_some() && rg[k].is_some_and(|(lo, hi)| rg.iter().flatten().any(|&(a, b)| lo < a && a <= hi || lo <= b && b < hi))).map(|k| k + 1)
+        (0..rows.len().saturating_sub(1)).find(|&k| rows[k].guard.is_some() && rg[k].iter().any(|&(lo, hi)| rg.iter().flatten().any(|&(a, b)| lo < a && a <= hi || lo <= b && b < hi))).map(|k| k + 1)
     }
 
     fn fail(&mut self, cx: &Cx, witness: &str) {
@@ -955,23 +966,39 @@ impl<'a> B<'a> {
         w
     }
 
+    /// The ranges test `t` (at an integer, char or bool `ty`) matches: one,
+    /// or a merged or-pattern's (expand), clamped to the domain.
+    fn ranges(&mut self, t: &Test, ty: TyId) -> Vec<(i128, i128)> {
+        let (dmin, dmax) = self.int_domain(ty);
+        let alts: Vec<PatId> = match self.ast[t.pat].kind {
+            PatKind::Or(l) => self.ast.list(l).to_vec(),
+            _ => alloc::vec![t.pat],
+        };
+        let mut out = Vec::new();
+        for p in alts {
+            if let Some(Head::Range(lo, hi)) = self.head(&Test { place: t.place.clone(), pat: p, norm: true }, ty) {
+                if lo.max(dmin) <= hi.min(dmax) {
+                    out.push((lo.max(dmin), hi.min(dmax)));
+                }
+            }
+        }
+        out
+    }
+
     fn switch_int(&mut self, rows: Vec<Row>, place: &Place, ty: TyId, cx: &mut Cx) {
         let span = cx.span;
         let (dmin, dmax) = self.int_domain(ty);
-        let mut heads: Vec<Option<(usize, i128, i128)>> = Vec::new();
+        let mut heads: Vec<Option<(usize, Vec<(i128, i128)>)>> = Vec::new();
         let mut bounds: Vec<i128> = alloc::vec![dmin, dmax + 1];
         for r in rows.iter() {
             match self.test_at(r, place) {
                 Some(i) => {
-                    let (lo, hi) = match self.head(&r.tests[i], ty) {
-                        Some(Head::Range(lo, hi)) => (lo.max(dmin), hi.min(dmax)),
-                        _ => (1, 0),
-                    };
-                    if lo <= hi {
+                    let rs = self.ranges(&r.tests[i], ty);
+                    for &(lo, hi) in rs.iter() {
                         bounds.push(lo);
                         bounds.push(hi + 1);
                     }
-                    heads.push(Some((i, lo, hi)));
+                    heads.push(Some((i, rs)));
                 }
                 None => heads.push(None),
             }
@@ -985,7 +1012,7 @@ impl<'a> B<'a> {
             for (k, h) in heads.iter().enumerate() {
                 match h {
                     None => set.push(k as u32),
-                    Some((_, a, b)) if *a <= lo && hi <= *b => set.push(k as u32),
+                    Some((_, rs)) if rs.iter().any(|&(a, b)| a <= lo && hi <= b) => set.push(k as u32),
                     _ => {}
                 }
             }
@@ -1014,7 +1041,7 @@ impl<'a> B<'a> {
             let mut out = Vec::new();
             for &k in set {
                 let mut r = rows[k as usize].clone();
-                if let Some((i, _, _)) = heads[k as usize] {
+                if let Some((i, _)) = heads[k as usize] {
                     r.tests.remove(i);
                 }
                 out.push(r);
