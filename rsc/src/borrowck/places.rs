@@ -26,13 +26,41 @@ pub const STATIC: u32 = 0;
 pub const NONE: u32 = u32::MAX;
 
 pub fn nregions(tcx: &Tcx, t: TyId) -> u32 {
+    nregions_in(tcx, t, &[])
+}
+
+/// `nregions` of `t` where `Param(n)` stands for `frames.last()[n]`, a
+/// type of the frames before it (a closure's upvar types are in its
+/// parent's generics, given by the closure type's arguments): exact
+/// without interning the substituted types. A closure's slots are its
+/// upvar types', in order, as a tuple's.
+fn nregions_in(tcx: &Tcx, t: TyId, frames: &[&[TyId]]) -> u32 {
     match tcx.kind(t) {
-        TyKind::Ref(_, x) => 1 + nregions(tcx, *x),
-        TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => nregions(tcx, *x),
-        TyKind::Tuple(ts) => ts.iter().map(|&x| nregions(tcx, x)).sum(),
-        TyKind::Adt(a, ts) => lifetimes(tcx, *a) + ts.iter().map(|&x| nregions(tcx, x)).sum::<u32>(),
+        TyKind::Ref(_, x) => 1 + nregions_in(tcx, *x, frames),
+        TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => nregions_in(tcx, *x, frames),
+        TyKind::Tuple(ts) => ts.iter().map(|&x| nregions_in(tcx, x, frames)).sum(),
+        TyKind::Adt(a, ts) => lifetimes(tcx, *a) + ts.iter().map(|&x| nregions_in(tcx, x, frames)).sum::<u32>(),
+        TyKind::Param(n) => match frames.split_last() {
+            Some((top, rest)) => top.get(*n as usize).map_or(0, |&x| nregions_in(tcx, x, rest)),
+            None => 0,
+        },
+        TyKind::Closure(c, ts) => {
+            let Some(d) = tcx.closures.get(c.0 as usize) else { return 0 };
+            let mut fs: Vec<&[TyId]> = frames.to_vec();
+            fs.push(ts);
+            d.upvars.iter().map(|u| nregions_in(tcx, u.ty, &fs)).sum()
+        }
         _ => 0,
     }
+}
+
+/// A closure's environment field types (its upvars'), with its parent's
+/// arguments substituted. None if a substituted type isn't interned
+/// (borrowck can't intern): callers are then permissive.
+pub fn upvar_tys(tcx: &Tcx, c: crate::ty::ClosureId, args: &[TyId]) -> Option<Vec<TyId>> {
+    let d = tcx.closures.get(c.0 as usize)?;
+    let id = identity(tcx, args);
+    d.upvars.iter().map(|u| if id { Some(u.ty) } else { subst_ro(tcx, u.ty, args) }).collect()
 }
 
 /// Each `&'x T` in `t`, as (x's slot, the slots of T): T's regions must
@@ -52,6 +80,13 @@ pub fn ref_outlives(tcx: &Tcx, t: TyId, off: u32, out: &mut Vec<(u32, u32, u32)>
         TyKind::Tuple(ts) => {
             let mut o = off;
             for &x in ts {
+                ref_outlives(tcx, x, o, out);
+                o += nregions(tcx, x);
+            }
+        }
+        TyKind::Closure(c, args) => {
+            let mut o = off;
+            for x in upvar_tys(tcx, *c, args).unwrap_or_default() {
                 ref_outlives(tcx, x, o, out);
                 o += nregions(tcx, x);
             }
@@ -87,6 +122,13 @@ fn adt_bounds(tcx: &Tcx, t: TyId, off: u32, out: &mut Vec<(u32, u32)>) {
         TyKind::Tuple(ts) => {
             let mut o = off;
             for &x in ts {
+                adt_bounds(tcx, x, o, out);
+                o += nregions(tcx, x);
+            }
+        }
+        TyKind::Closure(c, args) => {
+            let mut o = off;
+            for x in upvar_tys(tcx, *c, args).unwrap_or_default() {
                 adt_bounds(tcx, x, o, out);
                 o += nregions(tcx, x);
             }
@@ -176,6 +218,13 @@ pub fn subst_sig(tcx: &Tcx, count: u32, refs: &[u32], gtys: &[TyId], ctys: &[TyI
                 (TyKind::Tuple(gs), TyKind::Tuple(cs)) if gs.len() == cs.len() => {
                     gs.iter().zip(cs).try_for_each(|(&g, &c)| self.walk(g, c))
                 }
+                // A closure's upvars, each side under its own arguments
+                // (the body's own signature names the closure type with
+                // the parent's parameters).
+                (TyKind::Closure(a, gs), TyKind::Closure(b, cs)) if a == b => {
+                    let (g, c) = (upvar_tys(tcx, *a, gs)?, upvar_tys(tcx, *b, cs)?);
+                    g.iter().zip(&c).try_for_each(|(&g, &c)| self.walk(g, c))
+                }
                 (TyKind::Adt(a, gs), TyKind::Adt(b, cs)) if a == b && gs.len() == cs.len() => {
                     for _ in 0..lifetimes(tcx, *a) {
                         self.sig()?;
@@ -211,7 +260,7 @@ pub fn has_param(tcx: &Tcx, t: TyId) -> bool {
     match tcx.kind(t) {
         TyKind::Param(_) => true,
         TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => has_param(tcx, *x),
-        TyKind::Tuple(ts) | TyKind::Adt(_, ts) => ts.iter().any(|&x| has_param(tcx, x)),
+        TyKind::Tuple(ts) | TyKind::Adt(_, ts) | TyKind::Closure(_, ts) => ts.iter().any(|&x| has_param(tcx, x)),
         _ => false,
     }
 }
@@ -230,6 +279,7 @@ fn subst_ro(tcx: &Tcx, t: TyId, args: &[TyId]) -> Option<TyId> {
         TyKind::Adt(a, ts) => TyKind::Adt(*a, all(ts)?),
         TyKind::FnDef(f, ts) => TyKind::FnDef(*f, all(ts)?),
         TyKind::FnPtr(ps, r) => TyKind::FnPtr(all(ps)?, subst_ro(tcx, *r, args)?),
+        TyKind::Closure(c, ts) => TyKind::Closure(*c, all(ts)?),
         _ => return Some(t),
     };
     tcx.lookup(&k)
@@ -374,6 +424,14 @@ pub fn project_in(tcx: &Tcx, pool: Option<&mut Vec<u32>>, pt: PlaceTy, p: Proj) 
         // (an array's length matters to none of them).
         (Proj::Subslice { .. }, TyKind::Array(..) | TyKind::Slice(_)) => Some(PlaceTy { r, variant: None }),
         (Proj::Downcast(v), TyKind::Adt(..)) => Some(PlaceTy { r, variant: Some(v) }),
+        // A closure's environment: the tuple of its upvars.
+        (Proj::Field(n), TyKind::Closure(c, args)) => {
+            let ts = upvar_tys(tcx, *c, args)?;
+            let n = n as usize;
+            let x = *ts.get(n)?;
+            let off = r.off + ts[..n].iter().map(|&x| nregions(tcx, x)).sum::<u32>();
+            Some(PlaceTy { r: r.at(x, off), variant: None })
+        }
         (Proj::Field(n), TyKind::Tuple(ts)) => {
             let ts = ts.as_slice();
             let n = n as usize;
@@ -635,6 +693,18 @@ pub fn relate(tcx: &Tcx, pool: &[u32], var: &AdtVariance, a: Rty, b: Rty, v: Var
                 }
             }
             let (mut oa, mut ob) = (a.off + lt, b.off + lt);
+            for (&xa, &xb) in ta.iter().zip(tb.iter()) {
+                relate(tcx, pool, var, a.at(xa, oa), b.at(xb, ob), v, out);
+                oa += nregions(tcx, xa);
+                ob += nregions(tcx, xb);
+            }
+        }
+        // One closure type: its upvars, as a tuple's (rustc relates a
+        // closure's arguments invariantly; borrowck relates its upvars by
+        // `v`, the permissive side, docs/rsc-m6-closures-borrowck.md 4.1).
+        (TyKind::Closure(x, xa), TyKind::Closure(y, xb)) if x == y => {
+            let (Some(ta), Some(tb)) = (upvar_tys(tcx, *x, xa), upvar_tys(tcx, *y, xb)) else { return };
+            let (mut oa, mut ob) = (a.off, b.off);
             for (&xa, &xb) in ta.iter().zip(tb.iter()) {
                 relate(tcx, pool, var, a.at(xa, oa), b.at(xb, ob), v, out);
                 oa += nregions(tcx, xa);
@@ -932,6 +1002,16 @@ fn walk_drop(tcx: &Tcx, t: TyId, env: &DEnv, pos: &mut u32, seen: Seen, depth: u
                 walk_drop(tcx, x, env, pos, seen, depth, out);
             }
         }
+        // No Drop impl: its drop is its upvars' (a by-value capture's),
+        // as a tuple's. Types not found: their slots skipped (a miss).
+        TyKind::Closure(c, args) => match upvar_tys(tcx, *c, args) {
+            Some(ts) => {
+                for x in ts {
+                    walk_drop(tcx, x, env, pos, seen, depth, out);
+                }
+            }
+            None => *pos += nregions(tcx, t),
+        },
         TyKind::Param(k) => {
             if let Some(&(pt, penv, start)) = env.params.get(*k as usize) {
                 walk_drop(tcx, pt, penv, &mut start.clone(), seen, depth, out);

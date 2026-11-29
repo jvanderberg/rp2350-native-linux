@@ -176,6 +176,12 @@ impl Layouts {
                 Layout { size, align: ea, class, elem: Some((e, es)), ..Layout::zst() }
             }
             TyKind::Tuple(fs) => self.record(tcx, &fs),
+            // The environment: a tuple of the upvars (a capture-free
+            // closure is a ZST).
+            TyKind::Closure(c, args) => {
+                let fs = tcx.upvar_tys(c, &args);
+                self.record(tcx, &fs)
+            }
             TyKind::Adt(a, args) => {
                 let def = tcx.adt(a);
                 let (kind, nv) = (def.kind, def.variants.len());

@@ -410,7 +410,7 @@ fn subst_rvalue(tcx: &mut Tcx, rv: &mut Rvalue, args: &[TyId]) {
         Rvalue::Aggregate(k, ops) => {
             match k {
                 AggKind::Array(t) | AggKind::FatPtr(t) => *t = tcx.subst(*t, args),
-                AggKind::Adt(_, _, ts) => {
+                AggKind::Adt(_, _, ts) | AggKind::Closure(_, ts) => {
                     for t in ts.iter_mut() {
                         *t = tcx.subst(*t, args);
                     }

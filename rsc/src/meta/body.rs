@@ -72,6 +72,8 @@ const RV_SUBSLICE: u8 = 16; // + borrow kind: 16..=19
 const RV_SIZEOF: u8 = 20;
 const RV_ALIGNOF: u8 = 21;
 const RV_FATPTR: u8 = 22;
+const RV_CLOSURE: u8 = 23;
+const RV_REF_UNIQUE: u8 = 24;
 // other statements
 const ST_LIVE: u8 = 32;
 const ST_DEAD: u8 = 33;
@@ -230,6 +232,7 @@ impl Enc<'_> {
             StmtKind::Assign(p, rv) => {
                 match rv {
                     Rvalue::Use(_) => self.byte(RV_USE),
+                    Rvalue::Ref(BorrowKind::Unique, _) => self.byte(RV_REF_UNIQUE),
                     Rvalue::Ref(bk, _) => self.byte(RV_REF + borrow(*bk)),
                     Rvalue::Repeat(..) => self.byte(RV_REPEAT),
                     Rvalue::BinOp(..) => self.byte(RV_BIN),
@@ -246,6 +249,7 @@ impl Enc<'_> {
                     Rvalue::NullaryOp(NullOp::SizeOf, _) => self.byte(RV_SIZEOF),
                     Rvalue::NullaryOp(NullOp::AlignOf, _) => self.byte(RV_ALIGNOF),
                     Rvalue::Aggregate(AggKind::FatPtr(_), _) => self.byte(RV_FATPTR),
+                    Rvalue::Aggregate(AggKind::Closure(..), _) => self.byte(RV_CLOSURE),
                 }
                 self.place(p);
                 match rv {
@@ -273,6 +277,12 @@ impl Enc<'_> {
                             AggKind::Adt(d, v, ts) => {
                                 self.u(d.0 as u64);
                                 self.u(*v as u64);
+                                self.tys(ts);
+                            }
+                            // The ClosureId as is: the closure table isn't
+                            // in the format yet (M6, F), so no remap.
+                            AggKind::Closure(c, ts) => {
+                                self.u(c.0 as u64);
                                 self.tys(ts);
                             }
                         }
@@ -592,7 +602,7 @@ impl Dec<'_, '_> {
                 StmtKind::AscribeCall { lts, targs }
             }
             ST_NOP => StmtKind::Nop,
-            0..=22 => {
+            0..=24 => {
                 let p = self.place()?;
                 let rv = match t {
                     RV_USE => Rvalue::Use(self.op()?),
@@ -636,6 +646,12 @@ impl Dec<'_, '_> {
                         let t = self.ty()?;
                         Rvalue::Aggregate(AggKind::FatPtr(t), self.ops()?)
                     }
+                    RV_CLOSURE => {
+                        let c = crate::ty::ClosureId(self.u32()?);
+                        let ts = self.tys()?;
+                        Rvalue::Aggregate(AggKind::Closure(c, ts), self.ops()?)
+                    }
+                    RV_REF_UNIQUE => Rvalue::Ref(BorrowKind::Unique, self.place()?),
                     _ => {
                         let q = self.place()?;
                         let (a, b) = (self.op()?, self.op()?);

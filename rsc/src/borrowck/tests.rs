@@ -4943,3 +4943,312 @@ fn through_ref(&Box<S>) -> () {{
 }}"
     ));
 }
+
+// ---- closures (M6 prep: docs/rsc-m6-closures-borrowck.md) ----
+
+#[test]
+fn closure_env_slots() {
+    // A closure's slots are its upvars', as a tuple's: a capture loan
+    // lives while the closure value is live (E0506), and a reference read
+    // out of the environment (`_3.1`, after an i32 upvar with none) keeps
+    // the loan behind its slot, not the other upvar's.
+    case_p(
+        "
+closure C(i32, &i32, &mut i32);
+fn use_c(C);
+fn main() -> () {
+    user mut _1: i32;
+    user mut _2: i32;
+    user _3: C;
+    temp _4: &i32;
+    temp _5: &mut i32;
+    temp _6: &i32;
+    temp _7: ();
+    bb0: {
+        _1 = const 1;
+        _2 = const 2;
+        _4 = &_1;
+        _5 = &mut _2;
+        _3 = C(const 0, move _4, move _5);
+        _6 = copy _3.1;
+        _2 = const 3;                            // ERR E0506
+        _1 = const 4;                            // ERR E0506
+        _7 = use_ref(copy _6) -> bb1;
+    }
+    bb1: {
+        _7 = use_c(move _3) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+fn proj() -> () {
+    user mut _1: i32;
+    user mut _2: i32;
+    user _3: C;
+    temp _4: &i32;
+    temp _5: &mut i32;
+    temp _6: &i32;
+    temp _7: ();
+    bb0: {
+        _1 = const 1;
+        _2 = const 2;
+        _4 = &_1;
+        _5 = &mut _2;
+        _3 = C(const 0, move _4, move _5);
+        _6 = copy _3.1;
+        _2 = const 3;
+        _1 = const 4;                            // ERR E0506
+        _7 = use_ref(copy _6) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn closure_unique_codes() {
+    // rustc's report_conflicting_borrow for a unique capture (`&uniq
+    // *r`, r an immutable binding of a `&mut`, which needs no `mut`):
+    // E0524 two unique, E0500 a new unique against a borrow, E0501 a new
+    // borrow against a unique. Ordinary `&mut` captures stay E0499.
+    case_p(
+        "
+closure Q(uniq &mut i32);
+closure M(&mut i32);
+fn use_q(Q);
+fn use_m(M);
+fn two(&mut i32) -> () {
+    user _2: Q;
+    user _3: Q;
+    temp _4: &mut i32;
+    temp _5: &mut i32;
+    temp _6: ();
+    bb0: {
+        _4 = &uniq (*_1);
+        _2 = Q(move _4);
+        _5 = &uniq (*_1);                        // ERR E0524
+        _3 = Q(move _5);
+        _6 = use_q(move _2) -> bb1;
+    }
+    bb1: {
+        _6 = use_q(move _3) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+fn after_borrow(&mut i32) -> () {
+    user _2: Q;
+    temp _3: &i32;
+    temp _4: &mut i32;
+    temp _5: ();
+    bb0: {
+        _3 = &(*_1);
+        _4 = &uniq (*_1);                        // ERR E0500
+        _2 = Q(move _4);
+        _5 = use_ref(copy _3) -> bb1;
+    }
+    bb1: {
+        _5 = use_q(move _2) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+fn borrow_after(&mut i32) -> () {
+    user _2: Q;
+    temp _3: &i32;
+    temp _4: &mut i32;
+    temp _5: ();
+    bb0: {
+        _4 = &uniq (*_1);
+        _2 = Q(move _4);
+        _3 = &(*_1);                             // ERR E0501
+        _5 = use_ref(copy _3) -> bb1;
+    }
+    bb1: {
+        _5 = use_q(move _2) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+fn ordinary() -> () {
+    user mut _1: i32;
+    user _2: M;
+    user _3: M;
+    temp _4: &mut i32;
+    temp _5: &mut i32;
+    temp _6: ();
+    bb0: {
+        _1 = const 1;
+        _4 = &mut _1;
+        _2 = M(move _4);
+        _5 = &mut _1;                            // ERR E0499
+        _3 = M(move _5);
+        _6 = use_m(move _2) -> bb1;
+    }
+    bb1: {
+        _6 = use_m(move _3) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+fn unique_ok(&mut i32) -> () {
+    user _2: Q;
+    temp _3: &mut i32;
+    temp _4: ();
+    bb0: {
+        _3 = &uniq _1;
+        _2 = Q(move _3);
+        _4 = use_q(move _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn closure_escapes() {
+    // A returned closure that borrows a local: E0373 (rustc's
+    // report_escaping_closure_capture), not E0515; one that borrows
+    // through the argument is fine. A plain reference returned stays
+    // E0515.
+    case_p(
+        "
+closure C(&i32);
+fn local() -> C<'static> {
+    user _1: i32;
+    temp _2: &i32;
+    bb0: {
+        StorageLive(_1);
+        _1 = const 5;
+        _2 = &_1;                                // ERR E0373
+        _0 = C(move _2);
+        StorageDead(_1);
+        return;
+    }
+}
+fn arg(i32) -> C<'static> {
+    temp _2: &i32;
+    bb0: {
+        _2 = &_1;                                // ERR E0373
+        _0 = C(move _2);
+        return;
+    }
+}
+fn through<'a>(&'a i32) -> C<'a> {
+    temp _2: &i32;
+    bb0: {
+        _2 = &(*_1);
+        _0 = C(move _2);
+        return;
+    }
+}
+fn plain() -> &'static i32 {
+    user _1: i32;
+    temp _2: &i32;
+    bb0: {
+        StorageLive(_1);
+        _1 = const 5;
+        _2 = &_1;                                // ERR E0515
+        _0 = copy _2;
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn closure_env_drop() {
+    // A by-value capture with a destructor: dropping the closure drops
+    // it, which uses its borrow (E0597 when the borrowed local dies
+    // first); without a destructor nothing is used at the drop.
+    case_p(
+        "
+drop struct G<'a> { &'a i32 }
+struct P<'a> { &'a i32 }
+closure D(G);
+closure E(P);
+fn with_dtor() -> () {
+    user _1: i32;
+    temp _2: &i32;
+    temp _3: G;
+    user _4: D;
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        _2 = &_1;                                // ERR E0597
+        _3 = G { move _2 };
+        StorageLive(_4);
+        _4 = D(move _3);
+        StorageDead(_1);
+        drop(_4) -> bb1;
+    }
+    bb1: {
+        StorageDead(_4);
+        _0 = const ();
+        return;
+    }
+}
+fn without() -> () {
+    user _1: i32;
+    temp _2: &i32;
+    temp _3: P;
+    user _4: E;
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        _2 = &_1;
+        _3 = P { move _2 };
+        StorageLive(_4);
+        _4 = E(move _3);
+        StorageDead(_1);
+        drop(_4) -> bb1;
+    }
+    bb1: {
+        StorageDead(_4);
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn closure_generic_slots() {
+    // A generic closure's upvar `T` takes its slots from the closure
+    // type's arguments (the parent's), also through a closure nested in
+    // another's arguments; projection and the upvar types follow.
+    let mut c = parse("closure G(T, &i32);\nclosure H(T);\n");
+    let tcx = &mut c.tcx;
+    let i = tcx.intern(crate::ty::TyKind::Int(crate::ty::IntTy::I32));
+    let r = tcx.intern(crate::ty::TyKind::Ref(crate::ty::Mutbl::Not, i));
+    let rr = tcx.intern(crate::ty::TyKind::Ref(crate::ty::Mutbl::Not, r));
+    let g = tcx.intern(crate::ty::TyKind::Closure(crate::ty::ClosureId(0), alloc::vec![rr]));
+    let h = tcx.intern(crate::ty::TyKind::Closure(crate::ty::ClosureId(1), alloc::vec![g]));
+    let p = tcx.intern(crate::ty::TyKind::Param(0));
+    let gp = tcx.intern(crate::ty::TyKind::Closure(crate::ty::ClosureId(0), alloc::vec![p]));
+    let tcx = &c.tcx;
+    assert_eq!(places::nregions(tcx, g), 3);
+    assert_eq!(places::nregions(tcx, h), 3);
+    assert_eq!(places::nregions(tcx, gp), 1);
+    assert_eq!(places::upvar_tys(tcx, crate::ty::ClosureId(0), &[rr]), Some(alloc::vec![rr, r]));
+    let pt = places::PlaceTy { r: places::Rty { ty: g, src: places::Src::Vars(10), off: 0 }, variant: None };
+    let f1 = places::project(tcx, pt, crate::ir::Proj::Field(1)).unwrap();
+    assert_eq!((f1.r.ty, f1.r.off), (r, 2));
+}

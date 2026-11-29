@@ -387,6 +387,13 @@ impl<'a> V<'a> {
                         }
                         Some(*t)
                     }
+                    AggKind::Closure(c, args) => {
+                        match tcx.closures.get(c.0 as usize) {
+                            Some(d) if d.upvars.len() == ops.len() => {}
+                            _ => self.fail("a closure aggregate with the wrong number of upvars"),
+                        }
+                        self.find(TyKind::Closure(*c, args.clone()))
+                    }
                 }
             }
             Rvalue::NullaryOp(..) => self.find(TyKind::Int(crate::ty::IntTy::Usize)),

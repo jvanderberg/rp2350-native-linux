@@ -119,6 +119,25 @@ fn ascribe_call_round_trip() {
 }
 
 #[test]
+fn closure_rvalues_round_trip() {
+    // M6's rvalues (no source makes them yet): a unique borrow and a
+    // closure aggregate, encoded and decoded.
+    use crate::ir::{AggKind, BorrowKind, Operand, Place, Rvalue, Stmt, StmtKind};
+    let (_, _, bs) = corpus().into_iter().find(|(_, _, bs)| !bs.is_empty()).expect("a body");
+    let mut b = bs.into_iter().next().unwrap();
+    let span = b.blocks[0].term.span;
+    let l = Place::local(crate::ir::Local(0));
+    let agg = Rvalue::Aggregate(AggKind::Closure(crate::ty::ClosureId(3), vec![crate::ty::TyId(1)]), vec![Operand::Copy(l.clone())]);
+    for rv in [Rvalue::Ref(BorrowKind::Unique, l.clone()), agg] {
+        b.blocks[0].stmts.push(Stmt { kind: StmtKind::Assign(l.clone(), rv), span });
+    }
+    let mut buf = Vec::new();
+    encode_body(&b, &mut buf);
+    let d = decode_body(&buf, &Remap::default()).expect("decodes");
+    assert_eq!(format!("{b:?}"), format!("{d:?}"));
+}
+
+#[test]
 fn ascribe_place_round_trip() {
     // Sema doesn't emit AscribePlace yet: one put in, of a projected place,
     // with 'static, a signature lifetime and none.
