@@ -22,6 +22,28 @@ use super::*;
 /// obligation.
 pub const COPY: u32 = u32::MAX;
 
+/// `Param(HOLE + k)`: a placeholder for an associated type's argument
+/// not known yet (a bound's, until its fresh parameter; an impl's
+/// inherited one, until its supertrait's impl is known). Never escapes
+/// collection.
+pub const HOLE: u32 = 0xFFFF_0000;
+
+/// Whether `t` mentions a HOLE parameter.
+pub fn has_hole(tcx: &Tcx, t: TyId) -> bool {
+    any_param(tcx, t, &|n| n >= HOLE)
+}
+
+/// Whether `t` mentions a `Param(n)` with `f(n)`.
+pub fn any_param(tcx: &Tcx, t: TyId, f: &dyn Fn(u32) -> bool) -> bool {
+    match tcx.kind(t) {
+        TyKind::Param(n) => f(*n),
+        TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Slice(x) | TyKind::Array(x, _) => any_param(tcx, *x, f),
+        TyKind::Adt(_, xs) | TyKind::Tuple(xs) | TyKind::FnDef(_, xs) => xs.iter().any(|&x| any_param(tcx, x, f)),
+        TyKind::FnPtr(xs, r) => any_param(tcx, *r, f) || xs.iter().any(|&x| any_param(tcx, x, f)),
+        _ => false,
+    }
+}
+
 /// `ty: Trait<args>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bound {
@@ -50,6 +72,16 @@ pub struct TraitInfo {
     /// Bit i: the trait's parameter i (Self not counted) defaults to Self
     /// (`PartialEq<Rhs = Self>`).
     pub self_defaults: u64,
+    /// Its written parameters; the rest of `generics` are its associated
+    /// types (`assoc`, in order: its own, then its supertraits'), each a
+    /// trait parameter internally (`Deref<Target>`): an impl's `type
+    /// Target = X` is that argument, a bound `T: Deref` gets a fresh
+    /// parameter of the item for it, and `T::Target` names it.
+    pub declared: u32,
+    pub assoc: Vec<Sym>,
+    /// How many of `assoc` are its own (an impl gives them; the rest are
+    /// its supertraits', from their impls).
+    pub own_assoc: u32,
     pub file: FileId,
     pub sp: Sp,
 }
@@ -79,6 +111,28 @@ pub enum Sel {
     Builtin,
 }
 
+/// `b: From<a>` for scalars, as core's lossless conversions: a wider
+/// integer of the same signedness or a wider signed one; usize from u8,
+/// u16; isize from u8, i8, i16; an integer from bool; u32, u64 from char;
+/// char from u8; f64 from f32 and integers to 32 bits, f32 to 16.
+pub fn lossless(tcx: &Tcx, a: TyId, b: TyId) -> bool {
+    use crate::ty::{FloatTy, IntTy::*};
+    match (tcx.kind(a), tcx.kind(b)) {
+        (TyKind::Int(x), TyKind::Int(y)) => match (*x, *y) {
+            (Usize | Isize, _) => false,
+            (x, Usize) => matches!(x, U8 | U16),
+            (x, Isize) => matches!(x, U8 | I8 | I16),
+            (x, y) => y.size() > x.size() && (y.signed() || !x.signed()),
+        },
+        (TyKind::Bool, TyKind::Int(_)) => true,
+        (TyKind::Char, TyKind::Int(y)) => matches!(y, U32 | U64),
+        (TyKind::Int(U8), TyKind::Char) => true,
+        (TyKind::Float(FloatTy::F32), TyKind::Float(FloatTy::F64)) => true,
+        (TyKind::Int(x), TyKind::Float(f)) => !matches!(x, Usize | Isize) && x.size() <= if *f == FloatTy::F64 { 4 } else { 2 },
+        _ => false,
+    }
+}
+
 /// One-way matching: binds `pat`'s `Param(n)` (n < binds.len()) so that
 /// `pat` becomes `t`.
 pub fn match_ty(tcx: &Tcx, pat: TyId, t: TyId, binds: &mut [Option<TyId>]) -> bool {
@@ -94,7 +148,9 @@ pub fn match_ty(tcx: &Tcx, pat: TyId, t: TyId, binds: &mut [Option<TyId>]) -> bo
             };
         }
     }
-    if pat == t {
+    // (not with parameters to bind: `W<Param(0)>` is the impl's own
+    // `W<T>` when a generic body asks at its `T`)
+    if pat == t && binds.is_empty() {
         return true;
     }
     match (tcx.kind(pat), tcx.kind(t)) {
@@ -107,7 +163,7 @@ pub fn match_ty(tcx: &Tcx, pat: TyId, t: TyId, binds: &mut [Option<TyId>]) -> bo
             let (r, s) = (*r, *s);
             xs.len() == ys.len() && match_all(tcx, &xs.clone(), &ys.clone(), binds) && match_ty(tcx, r, s, binds)
         }
-        _ => false,
+        _ => pat == t,
     }
 }
 
@@ -115,26 +171,47 @@ pub fn match_all(tcx: &Tcx, ps: &[TyId], ts: &[TyId], binds: &mut [Option<TyId>]
     ps.len() == ts.len() && ps.iter().zip(ts.iter()).all(|(&p, &t)| match_ty(tcx, p, t, binds))
 }
 
-/// Whether two impl headers can name one type, their `Param`s as
-/// wildcards (coherence, E0119; conservative for repeated parameters).
-pub fn overlap(tcx: &Tcx, a: TyId, b: TyId) -> bool {
+/// Whether two impl headers (self type, then trait arguments) may unify:
+/// each side's `Param`s (impl `a`'s below `na`, `b`'s below `nb`) bound
+/// consistently (`impl<T> From<T> for T` and `impl From<f64> for M` don't).
+pub fn overlap(tcx: &Tcx, xs: &[TyId], ys: &[TyId], na: u32, nb: u32) -> bool {
+    let mut ba = alloc::vec![None; na as usize];
+    let mut bb = alloc::vec![None; nb as usize];
+    xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(&x, &y)| ov(tcx, x, y, &mut ba, &mut bb))
+}
+
+fn ov(tcx: &Tcx, a: TyId, b: TyId, ba: &mut [Option<TyId>], bb: &mut [Option<TyId>]) -> bool {
+    for (t, u, bs) in [(a, b, &mut *ba), (b, a, &mut *bb)] {
+        if let TyKind::Param(n) = *tcx.kind(t) {
+            if let Some(slot) = bs.get_mut(n as usize) {
+                // a second use: against the first binding (no more bindings)
+                return match *slot {
+                    Some(v) => ov(tcx, v, u, &mut [], &mut []),
+                    None => {
+                        *slot = Some(u);
+                        true
+                    }
+                };
+            }
+        }
+    }
     if a == b {
         return true;
     }
+    let all = |xs: &[TyId], ys: &[TyId], ba: &mut [Option<TyId>], bb: &mut [Option<TyId>]| xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(&x, &y)| ov(tcx, x, y, ba, bb));
     match (tcx.kind(a), tcx.kind(b)) {
-        (TyKind::Param(_), _) | (_, TyKind::Param(_)) => true,
-        (TyKind::Ref(m, x), TyKind::Ref(n, y)) | (TyKind::RawPtr(m, x), TyKind::RawPtr(n, y)) => m == n && overlap(tcx, *x, *y),
-        (TyKind::Array(x, n), TyKind::Array(y, k)) => n == k && overlap(tcx, *x, *y),
-        (TyKind::Slice(x), TyKind::Slice(y)) => overlap(tcx, *x, *y),
-        (TyKind::Tuple(xs), TyKind::Tuple(ys)) | (TyKind::Adt(_, xs), TyKind::Adt(_, ys)) if xs.len() == ys.len() => {
-            let same_head = match (tcx.kind(a), tcx.kind(b)) {
-                (TyKind::Adt(p, _), TyKind::Adt(q, _)) => p == q,
-                _ => true,
-            };
-            same_head && xs.iter().zip(ys.iter()).all(|(&x, &y)| overlap(tcx, x, y))
-        }
-        (TyKind::FnPtr(xs, r), TyKind::FnPtr(ys, s)) if xs.len() == ys.len() => {
-            xs.iter().zip(ys.iter()).all(|(&x, &y)| overlap(tcx, x, y)) && overlap(tcx, *r, *s)
+        // (a parameter not bound here: outer, or a second use's; never a
+        // type that mentions it: `T` and `Wrap<T>`)
+        (TyKind::Param(n), _) => !any_param(tcx, b, &|m| m == *n),
+        (_, TyKind::Param(n)) => !any_param(tcx, a, &|m| m == *n),
+        (TyKind::Ref(m, x), TyKind::Ref(n, y)) | (TyKind::RawPtr(m, x), TyKind::RawPtr(n, y)) => m == n && ov(tcx, *x, *y, ba, bb),
+        (TyKind::Array(x, n), TyKind::Array(y, k)) => n == k && ov(tcx, *x, *y, ba, bb),
+        (TyKind::Slice(x), TyKind::Slice(y)) => ov(tcx, *x, *y, ba, bb),
+        (TyKind::Tuple(xs), TyKind::Tuple(ys)) => all(&xs.clone(), &ys.clone(), ba, bb),
+        (TyKind::Adt(p, xs), TyKind::Adt(q, ys)) => p == q && all(&xs.clone(), &ys.clone(), ba, bb),
+        (TyKind::FnPtr(xs, r), TyKind::FnPtr(ys, s)) => {
+            let (r, s) = (*r, *s);
+            all(&xs.clone(), &ys.clone(), ba, bb) && ov(tcx, r, s, ba, bb)
         }
         _ => false,
     }
@@ -185,7 +262,8 @@ impl Sema {
         if tr == COPY {
             return self.tcx.is_copy_in(ty, copy).then_some(Sel::Builtin);
         }
-        if env.iter().any(|b| b.ty == ty && b.tr == tr && b.args == args) {
+        // (`args` may stop before the associated types: any value matches)
+        if env.iter().any(|b| b.ty == ty && b.tr == tr && b.args.get(..args.len()) == Some(args)) {
             return Some(Sel::Bound);
         }
         if let Some(w) = self.traits[tr as usize].fmt {
@@ -200,11 +278,16 @@ impl Sema {
             let n = self.impls[i].generics as usize;
             let mut binds = alloc::vec![None; n];
             let (st, ta) = (self.impls[i].self_ty, self.impls[i].trait_args.clone());
-            if !match_ty(&self.tcx, st, ty, &mut binds) || !match_all(&self.tcx, &ta, args, &mut binds) {
+            if !match_ty(&self.tcx, st, ty, &mut binds) || !match_all(&self.tcx, &ta[..args.len().min(ta.len())], args, &mut binds) {
                 continue;
             }
-            let Some(iargs) = binds.into_iter().collect::<Option<Vec<TyId>>>() else { continue };
             let bounds = self.impls[i].bounds.clone();
+            if binds.iter().any(|b| b.is_none()) {
+                // a parameter only an associated type binds (`impl<T: Deref>
+                // .. for W<T>`'s Target): its bound's projection
+                self.bind_projections(&bounds, &mut binds, env, depth);
+            }
+            let Some(iargs) = binds.into_iter().collect::<Option<Vec<TyId>>>() else { continue };
             let icopy = self.impls[i].copy_params;
             let mut ok = true;
             for b in bounds {
@@ -227,10 +310,57 @@ impl Sema {
         if Some(tr) == self.clone_trait && self.clone_builtin(ty, env, copy, depth) {
             return Some(Sel::Builtin);
         }
+        if Some(tr) == self.default_trait && self.default_builtin(ty, tr, env, copy, depth) {
+            return Some(Sel::Builtin);
+        }
+        if Some(tr) == self.from_trait && args.len() == 1 && lossless(&self.tcx, args[0], ty) {
+            return Some(Sel::Builtin);
+        }
         if self.is_cmp_trait(tr) && (self.traits[tr as usize].generics == 0 || args == [ty]) && self.eq_builtin(ty, tr, env, copy, depth) {
             return Some(Sel::Builtin);
         }
         None
+    }
+
+    /// Binds the impl parameters in `binds` that only appear as a bound's
+    /// associated type argument, from that bound's projection.
+    fn bind_projections(&mut self, bounds: &[Bound], binds: &mut [Option<TyId>], env: &[Bound], depth: u32) {
+        let holes: Vec<TyId> = (0..binds.len()).map(|k| self.tcx.intern(TyKind::Param(HOLE + k as u32))).collect();
+        for b in bounds {
+            let d = self.traits[b.tr as usize].declared as usize;
+            let cur: Vec<TyId> = binds.iter().zip(holes.iter()).map(|(b, &h)| b.unwrap_or(h)).collect();
+            let bt = self.tcx.subst(b.ty, &cur);
+            let pre: Vec<TyId> = b.args.iter().take(d).map(|&t| self.tcx.subst(t, &cur)).collect();
+            if has_hole(&self.tcx, bt) || pre.iter().any(|&t| has_hole(&self.tcx, t)) {
+                continue;
+            }
+            for (k, &a) in b.args.iter().enumerate().skip(d) {
+                if let TyKind::Param(p) = *self.tcx.kind(a) {
+                    if binds.get(p as usize) == Some(&None) {
+                        binds[p as usize] = self.project_depth(bt, b.tr, &pre, k, env, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The value of `ty: tr<pre..>`'s trait argument `pos` (an associated
+    /// type): from a bound in `env`, or the selected impl.
+    pub fn project(&mut self, ty: TyId, tr: u32, pre: &[TyId], pos: usize, env: &[Bound]) -> Option<TyId> {
+        self.project_depth(ty, tr, pre, pos, env, 0)
+    }
+
+    fn project_depth(&mut self, ty: TyId, tr: u32, pre: &[TyId], pos: usize, env: &[Bound], depth: u32) -> Option<TyId> {
+        if let Some(b) = env.iter().find(|b| b.ty == ty && b.tr == tr && b.args.get(..pre.len()) == Some(pre)) {
+            return b.args.get(pos).copied();
+        }
+        match self.select_depth(ty, tr, pre, env, 0, depth)? {
+            Sel::Impl(i, iargs) => {
+                let a = *self.impls[i as usize].trait_args.get(pos)?;
+                Some(self.tcx.subst(a, &iargs))
+            }
+            _ => None,
+        }
     }
 
     /// PartialEq, Eq, PartialOrd or Ord.
@@ -287,6 +417,25 @@ impl Sema {
         }
     }
 
+    /// The compiler-known Default impls: scalars, `&str`, Option, tuples
+    /// and arrays of Default, and `#[derive(Default)]` ADTs (a struct's
+    /// arguments Default; an enum's unbounded).
+    fn default_builtin(&mut self, ty: TyId, tr: u32, env: &[Bound], copy: u64, depth: u32) -> bool {
+        let sub = |s: &mut Sema, t: TyId| s.select_depth(t, tr, &[], env, copy, depth + 1).is_some();
+        match self.tcx.kind(ty).clone() {
+            TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char => true,
+            TyKind::Ref(Mutbl::Not, x) => *self.tcx.kind(x) == TyKind::Str,
+            TyKind::Tuple(ts) => ts.iter().all(|&t| sub(self, t)),
+            TyKind::Array(e, n) => n == 0 || sub(self, e),
+            TyKind::Adt(a, _) if Some(a) == self.tcx.lang.option => true,
+            TyKind::Adt(a, args) => {
+                let enm = self.tcx.adt(a).kind == crate::ty::AdtKind::Enum;
+                self.adtinfo[a.0 as usize].derive_default.is_some() && (enm || args.iter().all(|&t| sub(self, t)))
+            }
+            _ => false,
+        }
+    }
+
     /// The compiler-known Display/Debug impls: primitives and `str`
     /// (through references), and for Debug tuples, arrays, slices and
     /// ADTs with `#[derive(Debug)]` (whose parameters must be Debug).
@@ -339,6 +488,8 @@ impl Sema {
                 None => Some((decl, args.to_vec())),
             },
             Sel::Builtin if Some(tr) == self.clone_trait => Some((crate::ir::build::clone_fn(self, self_ty), Vec::new())),
+            Sel::Builtin if Some(tr) == self.from_trait => Some((crate::ir::build::from_fn(self, targs[0], self_ty), Vec::new())),
+            Sel::Builtin if Some(tr) == self.default_trait => Some((crate::ir::build::default_fn(self, self_ty), Vec::new())),
             // `eq`: `rs.eq.N`; `ne`: the default body
             Sel::Builtin if Some(tr) == self.peq_trait && item == 0 => Some((crate::ir::build::eq_fn(self, self_ty), Vec::new())),
             Sel::Builtin if Some(tr) == self.peq_trait => Some((decl, args.to_vec())),

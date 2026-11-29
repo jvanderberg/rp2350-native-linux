@@ -210,6 +210,9 @@ pub struct AdtInfo {
     /// `#[derive(PartialOrd)]`, `#[derive(Ord)]`.
     pub derive_pord: bool,
     pub derive_ord: bool,
+    /// `#[derive(Default)]`: the variant built (a struct's 0, an enum's
+    /// `#[default]` one); compiler-known (`rs.default.N`).
+    pub derive_default: Option<u32>,
     pub ctors: Vec<CtorKind>,
     /// Generic parameter count (Option 1, Result 2, user ADTs 0).
     pub params: u32,
@@ -278,6 +281,10 @@ pub enum FnSrc {
     /// `rs.clone.N`, the compiler-known `Clone::clone` of a type:
     /// `fn(&T) -> T`.
     Clone(TyId),
+    /// `rs.default.N`, the compiler-known `Default::default`: `fn() -> T`.
+    Default(TyId),
+    /// `rs.from.N`, a compiler-known `From::from`: `fn(A) -> B`, a cast.
+    From(TyId, TyId),
 }
 
 pub struct FnInfo {
@@ -404,9 +411,23 @@ pub struct Sema {
     pub clone_fns: Vec<(TyId, FnId)>,
     /// `std::clone::Clone`.
     pub clone_trait: Option<u32>,
+    pub default_trait: Option<u32>,
+    pub default_fns: Vec<(TyId, FnId)>,
+    pub from_trait: Option<u32>,
+    pub into_trait: Option<u32>,
+    pub from_fns: Vec<(TyId, TyId, FnId)>,
     /// `std::cmp::PartialEq` and `Eq`.
     pub peq_trait: Option<u32>,
     pub eq_trait: Option<u32>,
+    /// Associated types by name: (scope, type, name, value), found along
+    /// a scope's parents (`T::Target` in a body of a fn with `T: Deref`,
+    /// `Self::Target` in a trait or an impl).
+    pub assoc_env: Vec<(ScopeId, TyId, Sym, TyId)>,
+    /// Fns with parameters their bounds' associated types added (after
+    /// the written ones; not in a turbofish): (fn, how many).
+    pub hidden: Vec<(FnId, u32)>,
+    /// `std::ops::{Deref, DerefMut, Index, IndexMut}`.
+    pub ops_traits: [Option<u32>; 4],
     /// `std::cmp::PartialOrd`, `Ord` and `Ordering`.
     pub pord_trait: Option<u32>,
     pub ord_trait: Option<u32>,
@@ -537,8 +558,16 @@ impl Sema {
             eq_fns: Vec::new(),
             clone_fns: Vec::new(),
             clone_trait: None,
+            default_trait: None,
+            default_fns: Vec::new(),
+            from_trait: None,
+            into_trait: None,
+            from_fns: Vec::new(),
             peq_trait: None,
             eq_trait: None,
+            assoc_env: Vec::new(),
+            ops_traits: [None; 4],
+            hidden: Vec::new(),
             pord_trait: None,
             ord_trait: None,
             ordering: None,
