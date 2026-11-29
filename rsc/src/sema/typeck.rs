@@ -825,15 +825,9 @@ impl<'a> Ck<'a> {
                     Some(TyKind::Ref(_, i)) => Some(i),
                     _ => None,
                 });
-                // `&[1, 2]` against `&[T]`: the array's elements expect T
-                let inner = match inner.and_then(|i| self.kind_of(i)) {
-                    Some(TyKind::Slice(el)) if matches!(self.ast[x].kind, ExprKind::Array(_)) => {
-                        let v = self.inf.new_var(VarKind::Gen);
-                        let _ = el;
-                        Some(v)
-                    }
-                    _ => inner,
-                };
+                // `&[1, 2]` against `&[T]`: the array's elements are coerced
+                // to T (G89: `&[&[1, 1], &[1]]` against `&[&[i64]]`, as
+                // rustc's check_expr_array); the array unsizes after
                 let t = self.expr(x, inner);
                 if m == ast::Mutability::Mut {
                     self.mark_mut(x);
