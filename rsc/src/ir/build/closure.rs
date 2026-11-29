@@ -533,6 +533,45 @@ pub fn build_once_shim(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ct: TyId) -
     b.finish()
 }
 
+/// G80: `rs.closure_fn.N`, non-capturing closure type `ct` (at its
+/// parent's parameters) as a fn: `fn(A1, .., An) -> O { body(&C {}, args..) }`.
+pub fn closure_fn(s: &mut Sema, ct: TyId, params: Vec<TyId>, ret: TyId) -> FnId {
+    if let Some(f) = super::fmt::cached(s, FnSrc::ClosureFn(ct)) {
+        return f;
+    }
+    let TyKind::Closure(_, pa) = s.tcx.kind(ct) else { unreachable!() };
+    let g = pa.len() as u32;
+    let f = super::fmt::new_synth(s, "rs.closure_fn", params, ret, FnSrc::ClosureFn(ct));
+    s.tcx.fns[f.0 as usize].generics = g;
+    f
+}
+
+/// The body of `rs.closure_fn.N`: the empty environment, then the call.
+pub fn build_closure_fn(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ct: TyId) -> Body {
+    let sp = Sp::default();
+    let TyKind::Closure(c, pa) = s.tcx.kind(ct).clone() else { unreachable!() };
+    let (bf, kind) = (s.tcx.closures[c.0 as usize].body, s.tcx.closures[c.0 as usize].kind);
+    let fd = s.tcx.func(f);
+    let (params, ret) = (fd.params.clone(), fd.ret);
+    let mut b = B::new(s, ast, t, f, FileId(0), sp, ret);
+    let args: Vec<Local> = params.iter().map(|&t| b.new_local(t, LocalKind::Arg, false, None, sp)).collect();
+    b.body.arg_count = params.len() as u32;
+    let env = b.rv_temp(Rvalue::Aggregate(AggKind::Closure(c, pa.clone()), Vec::new()), ct, sp);
+    let env = if kind == ClosureKind::FnOnce {
+        Operand::Move(Place::local(env))
+    } else {
+        let (m, bk) = if kind == ClosureKind::Fn { (Mutbl::Not, BorrowKind::Shared) } else { (Mutbl::Mut, BorrowKind::Mut) };
+        let rt = b.ty(TyKind::Ref(m, ct));
+        Operand::Move(Place::local(b.rv_temp(Rvalue::Ref(bk, Place::local(env)), rt, sp)))
+    };
+    let mut ops = alloc::vec![env];
+    ops.extend(args.iter().map(|&l| Operand::Move(Place::local(l))));
+    let callee = b.s.callee(bf, pa);
+    b.call_into(callee, ops, Place::local(RETURN_PLACE), false, sp);
+    b.term(TermKind::Return, sp);
+    b.finish()
+}
+
 /// G3a: `IntoIterator::into_iter` of array type `ty` (`[T; N]`, `&[T;
 /// N]`, `&mut [T; N]`), `rs.arr_iter.N`: its equivalent's
 /// (Sema::array_iter) at T, whose IntoIter it returns. None without std.

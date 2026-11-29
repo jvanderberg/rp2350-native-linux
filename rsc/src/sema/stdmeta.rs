@@ -127,6 +127,7 @@ impl Sema {
                 FnSrc::ClosureOnce(t) => (17, t.0, 0),
                 FnSrc::ArrayIter(t) => (19, t.0, 0),
                 FnSrc::Ctor(t, v) => (20, t.0, v),
+                FnSrc::ClosureFn(t) => (21, t.0, 0),
             };
             e.u(k);
             e.u(a as u64);
@@ -498,6 +499,7 @@ impl Sema {
                 17 => FnSrc::ClosureOnce(ta),
                 19 => FnSrc::ArrayIter(ta),
                 20 => FnSrc::Ctor(ta, b),
+                21 => FnSrc::ClosureFn(ta),
                 _ => {
                     d.fail();
                     FnSrc::User

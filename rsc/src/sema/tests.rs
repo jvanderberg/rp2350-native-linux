@@ -2475,6 +2475,16 @@ fn fn_param_patterns() {
     assert_eq!(codes("fn f((a, b): u8) -> u8 { a }\nfn main() {}").first().map(|s| s.as_str()), Some("E0308"));
 }
 
+/// G80: calls through `&fn`, a non-capturing closure as a fn pointer, and
+/// fn items meeting at one; a capturing closure is E0308 (from its IR).
+#[test]
+fn fn_ptr_coercions() {
+    let ok = "fn a(x: u8) -> u8 { x }\nfn b(x: u8) -> u8 { x + 1 }\nfn ap(f: &fn(u8) -> u8) -> u8 { f(1) }\nfn main() { let f: fn(u8) -> u8 = |x| x * 2; let v = [a, b, |x| x]; let _ = ap(&f) + v[2](3) + (&v[0])(1); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    assert_eq!(codes("fn main() { let k = 1u8; let f: fn(u8) -> u8 = |x| x + k; let _ = f(1); }"), ["E0308"]);
+    assert_eq!(codes("fn main() { let r = &3u8; r(1); }"), ["E0618"]);
+}
+
 /// G83: `#[cfg]` on items and statements is evaluated: `cfg(test)` and
 /// `cfg(not(test))` twins are not E0428, a test module isn't checked.
 #[test]

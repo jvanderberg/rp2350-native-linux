@@ -313,6 +313,9 @@ pub enum FnSrc {
     /// `rs.ctor.N`, a tuple struct's or variant's constructor as a fn value
     /// (G48): generic over the ADT `Adt(a, Param(0..))`, at variant u32.
     Ctor(TyId, u32),
+    /// `rs.closure_fn.N`, a non-capturing closure as a fn pointer (G80):
+    /// generic over its parent's parameters, `Closure(c, Param(0..))`.
+    ClosureFn(TyId),
 }
 
 /// The std::ops trait (Sema::op_trait's `which`) of binary operator `op`

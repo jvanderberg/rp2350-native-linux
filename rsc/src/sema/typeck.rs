@@ -769,6 +769,18 @@ impl<'a> Ck<'a> {
                     self.t.adj[e.index()] = adj;
                     return true;
                 }
+                // G80: a closure of this body (its captures are checked
+                // with its IR: E0308 if it has any)
+                (TyKind::Closure(c, xs), TyKind::FnPtr(..)) if self.t.closures.iter().any(|x| x.id == *c) => {
+                    let (c, xs) = (*c, xs.clone());
+                    if let Some((ps, r)) = self.closure_sig(c, &xs) {
+                        let fp = self.mk(TyKind::FnPtr(ps, r));
+                        if self.unify(fp, t) {
+                            self.t.adj[e.index()] = Adjust { reify: true, ..Adjust::default() };
+                            return true;
+                        }
+                    }
+                }
                 (TyKind::FnDef(f, args), TyKind::FnPtr(..)) => {
                     let (ps, r) = self.sig_of(*f, args);
                     let fp = self.mk(TyKind::FnPtr(ps, r));
@@ -954,7 +966,8 @@ impl<'a> Ck<'a> {
                             Some(t) => self.expr_coerce(x, t),
                             None => self.expr(x, exp.or(Some(tt))),
                         };
-                        self.join(x, tt, et, target)
+                        let tail = self.ast[then].tail;
+                        self.join(x, tail, tt, et, target)
                     }
                 }
             }
@@ -1084,13 +1097,11 @@ impl<'a> Ck<'a> {
             }
             ExprKind::Array(l) => {
                 let xs: Vec<ExprId> = self.ast.list(l).to_vec();
-                let el = match exp.and_then(|t| self.kind_of(t)) {
-                    Some(TyKind::Array(t, _)) | Some(TyKind::Slice(t)) => t,
-                    _ => self.inf.new_var(VarKind::Gen),
+                let (el, known) = match exp.and_then(|t| self.kind_of(t)) {
+                    Some(TyKind::Array(t, _)) | Some(TyKind::Slice(t)) => (t, true),
+                    _ => (self.inf.new_var(VarKind::Gen), false),
                 };
-                for &x in xs.iter() {
-                    self.expr_coerce(x, el);
-                }
+                let el = self.elems(&xs, el, known);
                 self.mk(TyKind::Array(el, xs.len() as u32))
             }
             ExprKind::Repeat(x, n) => {
@@ -1108,7 +1119,7 @@ impl<'a> Ck<'a> {
                 self.mk(TyKind::Array(el, len))
             }
             ExprKind::Struct(path, fields, base) => self.struct_lit(e, path, fields, base),
-            ExprKind::Macro(m) => self.macro_expr(e, m),
+            ExprKind::Macro(m) => self.macro_expr(e, m, exp),
             // `a..b` as a value: std's `Range { start, end }` (3.2.3)
             ExprKind::Range(Some(a), Some(b), ast::RangeLimits::HalfOpen) if self.s.iter_lang[4].is_some() => {
                 let r = crate::ty::AdtId(self.s.iter_lang[4].unwrap_or(0));
@@ -1151,8 +1162,53 @@ impl<'a> Ck<'a> {
         }
     }
 
+    /// Array or `vec!` elements coerced to `el`. Without an expected
+    /// element type, two different fn items or closures meet at a fn
+    /// pointer (G80: rustc's CoerceMany LUB), the earlier ones reified.
+    fn elems(&mut self, xs: &[ExprId], mut el: TyId, known: bool) -> TyId {
+        for (i, &x) in xs.iter().enumerate() {
+            if known || i == 0 {
+                self.expr_coerce(x, el);
+                continue;
+            }
+            let tx = self.expr(x, Some(el));
+            match self.fn_lub(el, tx) {
+                Some(fp) => {
+                    for &y in &xs[..=i] {
+                        let ty = self.t.ty[y.index()];
+                        self.coerce(y, ty, fp);
+                    }
+                    el = fp;
+                }
+                None => {
+                    self.coerce(x, tx, el);
+                }
+            }
+        }
+        el
+    }
+
+    /// The fn pointer two different callables meet at: fn items, closures
+    /// of this body, or one a fn pointer; None if they don't.
+    fn fn_lub(&mut self, a: TyId, b: TyId) -> Option<TyId> {
+        let (a, b) = (self.sh(a), self.sh(b));
+        let item = |k: &Option<TyKind>| matches!(k, Some(TyKind::FnDef(..) | TyKind::Closure(..)));
+        let (ka, kb) = (self.kind_of(a), self.kind_of(b));
+        if a == b || !(item(&ka) && (item(&kb) || matches!(kb, Some(TyKind::FnPtr(..)))) || item(&kb) && matches!(ka, Some(TyKind::FnPtr(..)))) {
+            return None;
+        }
+        let (ps, r) = self.fn_sig_of(a)?;
+        let (qs, s) = self.fn_sig_of(b)?;
+        if ps.len() != qs.len() {
+            return None;
+        }
+        let fp = self.mk(TyKind::FnPtr(ps, r));
+        let fq = self.mk(TyKind::FnPtr(qs, s));
+        self.unify(fp, fq).then_some(fp)
+    }
+
     /// The result type of two branches: either may diverge.
-    fn join(&mut self, b: ExprId, ta: TyId, tb: TyId, target: Option<TyId>) -> TyId {
+    fn join(&mut self, b: ExprId, a: Option<ExprId>, ta: TyId, tb: TyId, target: Option<TyId>) -> TyId {
         let p = self.s.p;
         if let Some(t) = target {
             if ta == p.never && tb == p.never {
@@ -1165,6 +1221,12 @@ impl<'a> Ck<'a> {
         }
         if tb == p.never {
             return ta;
+        }
+        // G80: two fn items or closures, at a fn pointer
+        if let (Some(a), Some(fp)) = (a, self.fn_lub(ta, tb)) {
+            self.coerce(a, ta, fp);
+            self.coerce(b, tb, fp);
+            return fp;
         }
         if !self.unify(ta, tb) {
             let m = cat(&["`if` and `else` have incompatible types: expected `", &self.tys(ta), "`, found `", &self.tys(tb), "`"]);
@@ -2205,6 +2267,21 @@ impl<'a> Ck<'a> {
                 r
             }
             _ => {
+                // G80: through references (`f: &fn(u64) -> u64`, `for f in fs.iter()`)
+                self.settle(ft);
+                for (i, st) in self.autoderef(ft).into_iter().enumerate().skip(1) {
+                    let (ps, r) = match self.kind_of(st) {
+                        Some(TyKind::FnPtr(ps, r)) => (ps, r),
+                        Some(TyKind::FnDef(fid, targs)) => {
+                            self.t.res[e.index()] = Res::Fn(fid);
+                            self.sig_of(fid, &targs)
+                        }
+                        _ => continue,
+                    };
+                    self.t.adj[f.index()] = Adjust { derefs: i as u8, ..Adjust::default() };
+                    self.args(e, &ps, &args, "function");
+                    return r;
+                }
                 if let Some(r) = self.call_fn_trait(e, f, ft, &args) {
                     return r;
                 }
@@ -2238,6 +2315,10 @@ impl<'a> Ck<'a> {
                     kind = Some(kind.map_or(k, |j| if (j as u8) < k as u8 { j } else { k }));
                 }
             }
+        }
+        // G80: an expected fn pointer's (rustc's deduce_sig_from_fn_ptr)
+        if let Some(TyKind::FnPtr(ps, r)) = exp.and_then(|x| self.kind_of(x)) {
+            sig = Some(alloc::vec![self.mk(TyKind::Tuple(ps)), r]);
         }
         // its inputs normalized first, as rustc's deduce_closure_signature:
         // `F: FnMut(Self::Item)` after an adapter is still `?A` (G26c)
@@ -3101,6 +3182,7 @@ impl<'a> Ck<'a> {
         let target = if coerce { exp } else { None };
         let mut result: Option<TyId> = None;
         let mut all_never = true;
+        let mut bodies = Vec::new();
         for arm in arms.iter() {
             let mark = self.locals.len();
             self.pat_top(arm.pat, st, true);
@@ -3120,10 +3202,18 @@ impl<'a> Ck<'a> {
                 continue;
             }
             all_never = false;
+            bodies.push(arm.body);
             match result {
                 None => result = Some(t),
                 Some(r) => {
-                    if target.is_none() && !self.unify(r, t) {
+                    // G80: two fn items or closures, at a fn pointer
+                    if let Some(fp) = self.fn_lub(r, t).filter(|_| target.is_none()) {
+                        for &y in bodies.iter() {
+                            let ty = self.t.ty[y.index()];
+                            self.coerce(y, ty, fp);
+                        }
+                        result = Some(fp);
+                    } else if target.is_none() && !self.unify(r, t) {
                         let m = cat(&["`match` arms have incompatible types: expected `", &self.tys(r), "`, found `", &self.tys(t), "`"]);
                         self.err(self.ast[arm.body].sp, "E0308", m);
                     }
@@ -3512,17 +3602,20 @@ impl<'a> Ck<'a> {
 
     // ------------------------------------------------------------ macros
 
-    fn macro_expr(&mut self, e: ExprId, m: ast::MacroId) -> TyId {
+    fn macro_expr(&mut self, e: ExprId, m: ast::MacroId, exp: Option<TyId>) -> TyId {
         let mc = self.ast[m];
         let p = self.s.p;
         // `vec![a, b]`, `vec![x; n]`: a Vec<T> (std-lite's)
         if let (MacArgs::Exprs(_) | MacArgs::Repeat(..), Some(va)) = (mc.args, self.s.lang_vec) {
-            let el = self.inf.new_var(VarKind::Gen);
+            let known = match exp.and_then(|t| self.kind_of(t)) {
+                Some(TyKind::Adt(a, x)) if a == va => x.first().copied(),
+                _ => None,
+            };
+            let mut el = known.unwrap_or_else(|| self.inf.new_var(VarKind::Gen));
             match mc.args {
                 MacArgs::Exprs(l) => {
-                    for &x in self.ast.list(l).to_vec().iter() {
-                        self.expr_coerce(x, el);
-                    }
+                    let xs = self.ast.list(l).to_vec();
+                    el = self.elems(&xs, el, known.is_some());
                 }
                 MacArgs::Repeat(x, n) => {
                     self.expr_coerce(x, el);
