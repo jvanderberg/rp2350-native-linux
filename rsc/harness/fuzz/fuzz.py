@@ -25,6 +25,12 @@ A mismatch is classified:
   cand-crash     the candidate dies (a signal, a timeout) where the oracle doesn't
   wrong-outcome  the status class or the panic location differs
   wrong-output   stdout differs
+  rsc-bloat      a function in rsc's object has over FN_MAX bytes of code, or over
+                 RATIO_MIN bytes at over RATIO_MAX times its source's
+  rsc-slow       rsc-host took over SLOW_S seconds (confirmed alone; the signature names
+                 the slowest pass of -Z time-passes), or it timed out (60 s)
+                 (both: even when the outcomes agree, and a mismatch wins; reduced
+                 without a container, except a timeout)
 and reduced (reduce.py: blocks, then lines, keeping the same class and,
 for the first three, the same message) to harness/fuzz/found/CLASS-SIG/:
 min.rs (the reproducer), orig.rs, info.txt (seed, options, the
@@ -38,6 +44,7 @@ import hashlib
 import importlib.util
 import os
 import re
+import struct
 import shutil
 import subprocess
 import sys
@@ -216,11 +223,16 @@ class Runner:
             except FileNotFoundError:
                 pass
         if cand and res["oracle_ok"]:
+            obj = os.path.join(d, "cand", name + ".o")
             try:
-                c = subprocess.run([self.rsc] + self.rsc_flags + ["--emit=obj", "-o", os.path.join(d, "cand", name + ".o"), p],
+                t0 = time.monotonic()
+                c = subprocess.run([self.rsc] + self.rsc_flags + ["-Z", "time-passes", "--emit=obj", "-o", obj, p],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=60)
+                res["cand_time"] = time.monotonic() - t0
                 res["cand_status"] = c.returncode
                 res["cand_cerr"] = c.stderr
+                if c.returncode == 0:
+                    res["cand_fns"] = fn_sizes(obj)
             except subprocess.TimeoutExpired:
                 res["cand_status"] = 124
                 res["cand_cerr"] = "rsc-host: timeout (60 s)"
@@ -263,6 +275,111 @@ class Runner:
             return results
         finally:
             shutil.rmtree(d, ignore_errors=True)
+
+
+def fn_sizes(obj):
+    """{name: bytes} of the STT_FUNC symbols in an ELF32 little-endian object, or None."""
+    try:
+        with open(obj, "rb") as f:
+            b = f.read()
+        if b[:5] != b"\x7fELF\x01":
+            return None
+        shoff, = struct.unpack_from("<I", b, 0x20)
+        shentsize, shnum = struct.unpack_from("<HH", b, 0x2e)
+        secs = [struct.unpack_from("<IIIIIIIIII", b, shoff + i * shentsize) for i in range(shnum)]
+        out = {}
+        for sec in secs:
+            if sec[1] != 2:  # SHT_SYMTAB
+                continue
+            strtab = secs[sec[6]][4]
+            for o in range(sec[4], sec[4] + sec[5], 16):
+                name, _, size, info, _, _ = struct.unpack_from("<IIIBBH", b, o)
+                if info & 0xf == 2:  # STT_FUNC
+                    out[b[strtab + name:b.index(b"\0", strtab + name)].decode("utf-8", "replace")] = size
+        return out
+    except (OSError, struct.error, ValueError, IndexError):
+        return None
+
+
+def fn_source_len(lines, sym):
+    """Source bytes of the fn a symbol (rs.f4, rs.S3.f8) names, by gen.py's layout; 0 if not found."""
+    short = sym.split(".")[-1]
+    for i, l in enumerate(lines):
+        m = re.match(r"^(\s*)fn %s[(<]" % re.escape(short), l)
+        if m:
+            end = m.group(1) + "}"
+            for j in range(i + 1, len(lines)):
+                if lines[j] == end:
+                    return sum(len(x) + 1 for x in lines[i:j + 1])
+    return 0
+
+
+SLOW_S = 5.0
+FN_MAX = 64 << 10  # (F: the biggest legitimate functions are well under)
+RATIO_MAX, RATIO_MIN = 6, 4 << 10  # code over 6x the fn's source, in a fn over 4 KiB
+# (on 400 generated programs: 19% have a fn over 16 KiB, 1.5% one over 64 KiB, 2.5% one
+# over 6x; no program as a whole is over 6x, the highest was 3.3x)
+
+
+def retime(runner, src):
+    """rsc-host on src alone, with -Z time-passes: (seconds, stderr's time: lines)."""
+    d = os.path.join(WORK, "fuzz-%d-%d-t" % (os.getpid(), int(time.time() * 1000) % 10 ** 9))
+    os.makedirs(d)
+    try:
+        p = os.path.join(d, "x.rs")
+        with open(p, "w") as f:
+            f.write(src)
+        t0 = time.monotonic()
+        try:
+            c = subprocess.run([runner.rsc] + runner.rsc_flags + ["-Z", "time-passes", "--emit=obj", "-o", os.path.join(d, "x.o"), p],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=120)
+            err = c.stderr
+        except subprocess.TimeoutExpired:
+            err = "rsc-host: timeout (120 s)"
+        return time.monotonic() - t0, passes(err)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def passes(cerr):
+    return "\n".join(l for l in (cerr or "").splitlines() if l.startswith("time:") or "timeout" in l)
+
+
+def slowest_pass(cerr):
+    ps = re.findall(r"([a-z][a-z ]*?) (\d+) ms", passes(cerr))
+    return max(ps, key=lambda p: int(p[1]))[0].split()[-1] if ps else "?"
+
+
+def fn_shape(name):
+    """rs.S0.f7 -> rs.S.fN: the reducer keeps the blow-up in a function of the same kind."""
+    return re.sub(r"\d+", "N", re.sub(r"\b([SEDHMK])\d+\b", r"\1", name))
+
+
+def slow(r):
+    """(rsc-bloat | rsc-slow, signature, detail) for a compile too big or too slow, else None."""
+    if r.get("cand_status") != 0:
+        return None
+    fns, tm = r.get("cand_fns") or {}, r.get("cand_time", 0)
+    order = sorted(fns.items(), key=lambda kv: -kv[1])
+    what = "%.1f s, largest fn %s %d KiB, %d KiB of source" % (
+        tm, order[0][0] if order else "?", (order[0][1] if order else 0) >> 10, len(r["src"]) >> 10)
+    tail = "\n" + passes(r.get("cand_cerr"))
+    if order and order[0][1] > FN_MAX:
+        return "rsc-bloat", "fn %s over %d KiB" % (fn_shape(order[0][0]), FN_MAX >> 10), what + tail
+    lines = None
+    for name, size in order:
+        if size <= RATIO_MIN:
+            break
+        if ".inst" in name or not name.startswith("rs."):
+            continue
+        lines = lines or r["src"].split("\n")
+        sl = fn_source_len(lines, name)
+        if sl and size > RATIO_MAX * sl:
+            return "rsc-bloat", "fn %s over %dx its source" % (fn_shape(name), RATIO_MAX), \
+                "%s: %d bytes of code, %d of source (%.1fx); %s%s" % (name, size, sl, size / sl, what, tail)
+    if tm > SLOW_S:
+        return "rsc-slow", "time %s" % slowest_pass(r.get("cand_cerr")), what + tail
+    return None
 
 
 def oracle_result(base):
@@ -309,7 +426,19 @@ def first_error(cerr):
 
 
 def classify(r):
-    """(class, signature, detail) of one result, or (None, ...) when the outcomes agree."""
+    """(class, signature, detail) of one result, or (None, ...) when the outcomes agree.
+
+    A mismatch wins over rsc-bloat and rsc-slow (they go in its detail)."""
+    c = classify_outcome(r)
+    s = slow(r)
+    if s and c[0] in (None, "skip"):
+        return s
+    if s:
+        return c[0], c[1], "%s (and %s %s: %s)" % (c[2], s[0], s[1], s[2])
+    return c
+
+
+def classify_outcome(r):
     if not r["oracle_ok"]:
         return "gen-invalid", norm_msg(first_error(r["oracle_cerr"]))[:120], first_error(r["oracle_cerr"])
     if "cand_status" not in r:
@@ -320,7 +449,9 @@ def classify(r):
         if m:
             loc = re.sub(r":\d+$", "", m.group(1))
             return "rsc-crash", "%s %s" % (loc, norm_msg(m.group(2))[:80]), m.group(0)
-        if r["cand_status"] > 128 or r["cand_status"] == 124 or "error" not in cerr:
+        if r["cand_status"] == 124:
+            return "rsc-slow", "timeout", cerr.strip()
+        if r["cand_status"] > 128 or "error" not in cerr:
             return "rsc-crash", "status %d" % r["cand_status"], cerr.strip()[-300:]
         e = first_error(cerr)
         e2 = re.sub(r"^.*?: (error)", r"\1", e)
@@ -392,7 +523,8 @@ def interesting_fn(runner, cls, sig):
             c, s, _ = classify(res["r%d" % i])
             if c != cls:
                 out.append(False)
-            elif cls in ("rsc-reject", "rsc-crash", "rsc-unsupported", "link-fail", "cand-crash", "wrong-outcome"):
+            elif cls in ("rsc-reject", "rsc-crash", "rsc-unsupported", "link-fail", "cand-crash", "wrong-outcome",
+                         "rsc-bloat", "rsc-slow"):
                 out.append(s == sig)
             else:
                 out.append(True)
@@ -458,7 +590,7 @@ def known(cls, sig):
     """Already reduced (or, for gen-invalid, saved): only its seed is recorded."""
     d = find_dir(cls, sig)
     return any(os.path.exists(os.path.join(d, f)) for f in ("min.rs", "repro.rs")) or \
-        (cls == "gen-invalid" and os.path.exists(os.path.join(d, "orig.rs")))
+        (cls in ("gen-invalid", "rsc-slow") and os.path.exists(os.path.join(d, "orig.rs")))
 
 
 def main(argv):
@@ -478,6 +610,8 @@ def main(argv):
     ap.add_argument("--ord", action="store_true", help="PartialOrd/Ord: derives, by hand (overriding lt), PartialOrd<T>, cmp, max/min/clamp")
     ap.add_argument("--heap", action="store_true", help="String, Vec<T>, Box<T> as Drop types (with --drop)")
     ap.add_argument("--conv", action="store_true", help="Default, From/Into, ? through a From error conversion")
+    ap.add_argument("--node-max", type=int, default=None,
+                    help="nodes in one expression (gen.py NODE_MAX, 400); 0: no bound, huge functions")
     ap.add_argument("--compile-only", action="store_true",
                     help="no container: rustc and rsc-host only (rejects, rsc crashes, gen-invalid)")
     ap.add_argument("--no-known", action="store_true", help="report the known bugs (KNOWN) too")
@@ -551,8 +685,11 @@ def fuzz(a, runner):
             "" if a.drop is None else " --drop %d" % a.drop, " --qpath" if a.qpath else "",
             " --clone" if a.clone else "", " --eq" if a.eq else "", " --ord" if a.ord else "", " --heap" if a.heap else "", " --conv" if a.conv else "",
             " --known-triggers" if a.known_triggers else "", rev)
+        if a.node_max is not None:
+            opts = opts.replace(" (gen.py", " --node-max %d (gen.py" % a.node_max)
         srcs = {s: gen.Gen(s, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
-                           a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv).generate() for s in seeds}
+                           a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv,
+                           node_max=a.node_max).generate() for s in seeds}
         tb = time.time()
         for attempt in range(4):
             try:
@@ -569,6 +706,14 @@ def fuzz(a, runner):
         for s in seeds:
             c, sig, det = classify(res["s%d" % s])
             counts[c or "agree"] = counts.get(c or "agree", 0) + 1
+            if c == "rsc-slow":
+                # alone (the batch's compiles run in parallel), with the pass times for the report
+                tm, ps = retime(runner, srcs[s])
+                if sig.startswith("time") and tm <= SLOW_S:
+                    counts["rsc-slow"] -= 1
+                    counts["agree"] = counts.get("agree", 0) + 1
+                    continue
+                det = "%s; alone %.1f s\n%s" % (det, tm, ps)
             if c is None or c in ("skip", "known", "limit"):
                 continue
             print("seed %d: %s %s | %s" % (s, c, sig, (det.splitlines() or [""])[0][:160]), flush=True)
@@ -577,7 +722,7 @@ def fuzz(a, runner):
                 print("  known: %s" % slug(c, sig))
                 continue
             minimal = None
-            if c != "gen-invalid" and not a.no_reduce and reduced < a.max_reduce:
+            if c != "gen-invalid" and (c, sig) != ("rsc-slow", "timeout") and not a.no_reduce and reduced < a.max_reduce:
                 reduced += 1
                 tr = time.time()
                 minimal = reducer.reduce(srcs[s], interesting_fn(runner, c, sig), log=lambda x: print("  " + x, flush=True))

@@ -1,7 +1,8 @@
 //! `Box<T>`: one pointer to a heap `T` (`T: Sized`; no `?Sized` in M5).
-//! `*b`, `b.field` and method autoderef are built in (a place through
-//! `ptr`); the Deref/DerefMut impls are for bounds and coercions. Moving
-//! out with `let x = *b;` is not supported in M5.
+//! `*b`, `b.field` and method autoderef are built in (`*b` is a deref of
+//! the Box place itself, its `ptr`'s in codegen); the Deref/DerefMut impls
+//! are for bounds and coercions. Moving out with `let x = *b;` (or a
+//! field, `(*b).f`) frees the Box with `box_free` instead of dropping it.
 
 use super::intrinsics::{align_of, forget, ptr_read, ptr_write, rs_alloc, rs_dealloc, size_of};
 use super::mem::drop;
