@@ -7,6 +7,12 @@
 //!   ADTs, data, files and names are indexes into the writing crate's
 //!   tables, which a [`Remap`] turns into the reading crate's.
 //!
+//! - [`rmeta`]: the `.rmeta` file, a library's tables (strings, files,
+//!   the type graph, ADTs, fns, data, lang items, drop glue, sema's own
+//!   section) and its blobs, with a trailer index so that one fn record
+//!   or one body can be read with `pread` alone ([`Rmeta`]), and
+//!   [`Rmeta::import`] into a crate's `Tcx` and interner.
+//!
 //! Every reader checks lengths and ranges: a corrupt or truncated blob is
 //! an [`Error`], never a panic or a large allocation.
 
@@ -16,15 +22,38 @@ use crate::ty::{AdtId, DataId, FnId, TyId};
 
 pub mod body;
 pub mod leb;
+pub mod rmeta;
 
 #[cfg(test)]
 mod tests;
 
 pub use body::{decode_body, encode_body};
+pub use rmeta::{Bytes, Pread, Rmeta, RmetaWriter, Sec};
 
-/// A malformed blob: what was wrong.
+/// A malformed blob or file: what kind of wrong (one byte, so that each
+/// of the readers' many `?` stays cheap in the board's text).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Error(pub &'static str);
+pub enum Error {
+    /// shorter than what it says it holds
+    Truncated,
+    /// a value or id past what it can be (a type the writer couldn't write)
+    OutOfRange,
+    /// a tag, flag or structure that can't be
+    Corrupt,
+    /// not an .rmeta file, or its trailer doesn't add up
+    NotRmeta,
+}
+
+impl Error {
+    pub fn msg(self) -> &'static str {
+        match self {
+            Error::Truncated => "meta: truncated",
+            Error::OutOfRange => "meta: a value or id out of range",
+            Error::Corrupt => "meta: corrupt",
+            Error::NotRmeta => "meta: not an rmeta file",
+        }
+    }
+}
 
 pub type R<T> = Result<T, Error>;
 
@@ -48,25 +77,36 @@ fn map<T: Copy>(t: &[T], i: u32, id: fn(u32) -> T) -> R<T> {
     if t.is_empty() {
         return Ok(id(i));
     }
-    t.get(i as usize).copied().ok_or_else(|| leb::bad("meta: id out of range"))
+    t.get(i as usize).copied().ok_or_else(|| leb::bad(Error::OutOfRange))
 }
 
 impl Remap {
+    /// A type; one the writer couldn't write ([`rmeta::DEAD_TY`]) is an error.
+    #[inline(never)]
     pub fn ty(&self, i: u32) -> R<TyId> {
-        map(&self.tys, i, TyId)
+        let t = map(&self.tys, i, TyId)?;
+        if t == rmeta::DEAD_TY {
+            return Err(leb::bad(Error::OutOfRange));
+        }
+        Ok(t)
     }
+    #[inline(never)]
     pub fn func(&self, i: u32) -> R<FnId> {
         map(&self.fns, i, FnId)
     }
+    #[inline(never)]
     pub fn adt(&self, i: u32) -> R<AdtId> {
         map(&self.adts, i, AdtId)
     }
+    #[inline(never)]
     pub fn data(&self, i: u32) -> R<DataId> {
         map(&self.data, i, DataId)
     }
+    #[inline(never)]
     pub fn file(&self, i: u32) -> R<FileId> {
         map(&self.files, i, FileId)
     }
+    #[inline(never)]
     pub fn sym(&self, i: u32) -> R<Sym> {
         map(&self.syms, i, Sym::from_index)
     }

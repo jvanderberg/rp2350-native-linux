@@ -18,7 +18,7 @@
 use alloc::vec::Vec;
 
 use super::leb::{self, bad, Rd};
-use super::{Remap, R};
+use super::{Error, Remap, R};
 use crate::ir::*;
 use crate::syntax::ast::Sp;
 use crate::ty::TyId;
@@ -363,7 +363,7 @@ pub fn decode_body(blob: &[u8], m: &Remap) -> R<Body> {
         let name = if f & 8 != 0 { Some(m.sym(d.r.u32()?)?) } else { None };
         let span = d.span()?;
         if f >> 4 != 0 {
-            return Err(bad("meta: bad local flags"));
+            return Err(bad(Error::Corrupt));
         }
         locals.push(LocalDecl { ty, kind: KINDS[(f & 3) as usize], mutable: f & 4 != 0, name, span });
     }
@@ -379,7 +379,7 @@ pub fn decode_body(blob: &[u8], m: &Remap) -> R<Body> {
         blocks.push(Block { stmts, term: Terminator { kind, span: d.span()? } });
     }
     if !d.r.at_end() {
-        return Err(bad("meta: bytes after the body"));
+        return Err(bad(Error::Corrupt));
     }
     Ok(Body { func, file, span, arg_count, locals, blocks })
 }
@@ -395,7 +395,7 @@ impl Dec<'_, '_> {
         let lo = self.lo as i64 + self.r.i()?;
         let hi = lo + self.r.i()?;
         if !(0..=u32::MAX as i64).contains(&lo) || !(0..=u32::MAX as i64).contains(&hi) {
-            return Err(bad("meta: bad span"));
+            return Err(bad(Error::Corrupt));
         }
         self.lo = lo as u32;
         Ok(Sp { lo: lo as u32, hi: hi as u32 })
@@ -419,7 +419,7 @@ impl Dec<'_, '_> {
         Ok(Bb(self.r.u32()?))
     }
     fn small(x: u64) -> R<u32> {
-        u32::try_from(x).map_err(|_| bad("meta: value out of range"))
+        u32::try_from(x).map_err(|_| bad(Error::OutOfRange))
     }
     fn place_from(&mut self, head: u64) -> R<Place> {
         let local = Local(Self::small(head >> 1)?);
@@ -466,11 +466,11 @@ impl Dec<'_, '_> {
                         let f = self.m.func(Self::small(v)?)?;
                         ConstKind::GenericFnAddr(f, self.tys()?)
                     }
-                    _ => return Err(bad("meta: bad constant")),
+                    _ => return Err(bad(Error::Corrupt)),
                 };
                 Ok(Operand::Const(Const { ty, kind }))
             }
-            _ => Err(bad("meta: bad operand")),
+            _ => Err(bad(Error::Corrupt)),
         }
     }
     fn ops(&mut self) -> R<Vec<Operand>> {
@@ -482,7 +482,7 @@ impl Dec<'_, '_> {
         Ok(v)
     }
     fn binop(&mut self) -> R<BinOp> {
-        BINOPS.get(self.r.byte()? as usize).copied().ok_or_else(|| bad("meta: bad operator"))
+        BINOPS.get(self.r.byte()? as usize).copied().ok_or_else(|| bad(Error::Corrupt))
     }
     fn stmt(&mut self) -> R<StmtKind> {
         let t = self.r.byte()?;
@@ -525,7 +525,7 @@ impl Dec<'_, '_> {
                     RV_NOT => Rvalue::UnOp(UnOp::Not, self.op()?),
                     RV_NEG => Rvalue::UnOp(UnOp::Neg, self.op()?),
                     RV_CAST => {
-                        let c = *CASTS.get(self.r.byte()? as usize).ok_or_else(|| bad("meta: bad cast"))?;
+                        let c = *CASTS.get(self.r.byte()? as usize).ok_or_else(|| bad(Error::Corrupt))?;
                         let o = self.op()?;
                         Rvalue::Cast(c, o, self.ty()?)
                     }
@@ -550,7 +550,7 @@ impl Dec<'_, '_> {
                 };
                 StmtKind::Assign(p, rv)
             }
-            _ => return Err(bad("meta: bad statement")),
+            _ => return Err(bad(Error::Corrupt)),
         })
     }
     fn term(&mut self) -> R<TermKind> {
@@ -583,7 +583,7 @@ impl Dec<'_, '_> {
                         let g = self.m.func(f()?)?;
                         Callee::Trait(g, self.tys()?)
                     }
-                    _ => return Err(bad("meta: bad callee")),
+                    _ => return Err(bad(Error::Corrupt)),
                 };
                 let args = self.ops()?;
                 let dest = self.place()?;
@@ -601,7 +601,7 @@ impl Dec<'_, '_> {
                     2 => AssertKind::OverflowNeg,
                     3 => AssertKind::DivByZero,
                     4 => AssertKind::RemByZero,
-                    _ => return Err(bad("meta: bad assert")),
+                    _ => return Err(bad(Error::Corrupt)),
                 };
                 TermKind::Assert { cond, expected: t == 7, msg, target: self.bb()? }
             }
@@ -609,7 +609,7 @@ impl Dec<'_, '_> {
                 let place = self.place()?;
                 TermKind::Drop { place, target: self.bb()? }
             }
-            _ => return Err(bad("meta: bad terminator")),
+            _ => return Err(bad(Error::Corrupt)),
         })
     }
 }

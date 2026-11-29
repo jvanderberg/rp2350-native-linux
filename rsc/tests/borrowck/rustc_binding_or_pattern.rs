@@ -1,0 +1,17 @@
+//@ milestone: M5
+//@ expect: accept
+// From rustc's tests/ui/binding/or-pattern.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
+// with its //@ directives and //~ annotations removed.
+#![allow(non_camel_case_types)]
+
+enum blah { a(isize, isize, #[allow(dead_code)] usize), b(isize, isize), c, }
+
+fn or_alt(q: blah) -> isize {
+    match q { blah::a(x, y, _) | blah::b(x, y) => { return x + y; } blah::c => { return 0; } }
+}
+
+pub fn main() {
+    assert_eq!(or_alt(blah::c), 0);
+    assert_eq!(or_alt(blah::a(10, 100, 0)), 110);
+    assert_eq!(or_alt(blah::b(20, 200)), 220);
+}

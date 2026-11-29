@@ -183,17 +183,39 @@ struct Cx<'t> {
     scratch: lir::Scratch,
 }
 
-/// The symbol of a generic fn: it has none (only its instances have code).
-const NO_SYM: Sym = Sym(u32::MAX);
+/// A fn whose symbol is not in the object (yet): it goes in when a body
+/// refers to the fn or defines it, so a fn nothing uses (most of
+/// std-lite's, in a given program) leaves no undefined symbol behind.
+const UNDECL: Sym = Sym(u32::MAX);
 
 impl<'t> Cx<'t> {
-    /// The symbol of a fn; a generic one has none.
-    fn fn_sym(&self, f: FnId) -> R<Sym> {
+    /// The symbol of a fn, declared on first use; a generic one has none
+    /// (only its instances have code).
+    fn fn_sym(&mut self, f: FnId) -> R<Sym> {
         match self.fns.get(f.0 as usize).copied() {
-            Some(NO_SYM) => Err(err("a generic fn reached codegen")),
+            Some(UNDECL) => self.declare_fn(f.0 as usize),
             Some(s) => Ok(s),
             None => Err(err("fn id out of range")),
         }
+    }
+
+    #[inline(never)]
+    fn declare_fn(&mut self, i: usize) -> R<Sym> {
+        let f = &self.tcx.fns[i];
+        let s = match f.kind {
+            // defined in another object: an undefined global
+            FnKind::Extern | FnKind::Foreign => {
+                let name = f.symbol.clone();
+                self.ext(&name)
+            }
+            FnKind::Local if f.generics > 0 => return Err(err("a generic fn reached codegen")),
+            FnKind::Local => {
+                let global = self.tcx.lang.entry == Some(FnId(i as u32));
+                self.obj.declare(f.symbol.as_bytes(), if global { Bind::Global } else { Bind::Local })
+            }
+        };
+        self.fns[i] = s;
+        Ok(s)
     }
 
     fn l(&mut self, t: TyId) -> L {
@@ -837,7 +859,7 @@ impl<'c, 't> Fx<'c, 't> {
         self.cx.data.get(d as usize).copied().ok_or_else(|| err("data id out of range"))
     }
 
-    fn fn_sym(&self, f: FnId) -> R<Sym> {
+    fn fn_sym(&mut self, f: FnId) -> R<Sym> {
         self.cx.fn_sym(f)
     }
 
@@ -2734,26 +2756,11 @@ impl Session {
         self.scratch = cx.scratch;
     }
 
-    /// Declare the functions and data added to the Tcx since last time.
+    /// Take in the functions and data added to the Tcx since last time:
+    /// the data declared, the functions' symbols left for first use
+    /// ([`Cx::fn_sym`]).
     fn declare_new(cx: &mut Cx) {
-        while cx.fns.len() < cx.tcx.fns.len() {
-            let i = cx.fns.len();
-            let f = &cx.tcx.fns[i];
-            let s = match f.kind {
-                // defined in another object: an undefined global
-                FnKind::Extern | FnKind::Foreign => {
-                    let name = f.symbol.clone();
-                    cx.ext(&name)
-                }
-                // a generic fn: no symbol (only its instances have code)
-                FnKind::Local if f.generics > 0 => NO_SYM,
-                FnKind::Local => {
-                    let global = cx.tcx.lang.entry == Some(FnId(i as u32));
-                    cx.obj.declare(f.symbol.as_bytes(), if global { Bind::Global } else { Bind::Local })
-                }
-            };
-            cx.fns.push(s);
-        }
+        cx.fns.resize(cx.tcx.fns.len(), UNDECL);
         while cx.data.len() < cx.tcx.data.len() {
             let d = cx.tcx.data[cx.data.len()].clone();
             let s = match d {
@@ -2803,7 +2810,7 @@ impl Session {
         if defined[i] {
             return Err(err("two bodies for one function"));
         }
-        if cx.fns[i] == NO_SYM {
+        if cx.tcx.fns[i].generics > 0 {
             return Err(err("a body for a generic fn"));
         }
         let lir = if opts.regalloc { lower_body_lir(cx, b) } else { Ok(None) };
@@ -2821,7 +2828,7 @@ impl Session {
                 e.push(')');
                 e
             })?;
-        let sym = cx.fns[i];
+        let sym = cx.fn_sym(b.func)?;
         cx.obj.define_fn(sym, code, 2);
         defined[i] = true;
         stats.functions += 1;
@@ -2834,15 +2841,17 @@ impl Session {
         let mut cx = self.take(tcx, &[]);
         Self::declare_new(&mut cx);
         for (i, f) in cx.tcx.fns.iter().enumerate() {
-            // a generic fn has no body here: only its instances do
-            if f.kind == FnKind::Local && f.generics == 0 && !self.defined.get(i).copied().unwrap_or(false) {
+            // a fn some body refers to (a generic one has no symbol: only
+            // its instances have code)
+            let used = cx.fns[i] != UNDECL;
+            if f.kind == FnKind::Local && used && !self.defined.get(i).copied().unwrap_or(false) {
                 let mut e = err("no body for ");
                 e.push_str(&f.symbol);
                 return Err(e);
             }
         }
         if let Some(e) = cx.tcx.lang.entry {
-            if let Some(&s) = cx.fns.get(e.0 as usize) {
+            if let Some(&s) = cx.fns.get(e.0 as usize).filter(|&&s| s != UNDECL) {
                 cx.obj.set_bind(s, Bind::Global);
             }
         }

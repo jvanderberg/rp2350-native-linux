@@ -1,0 +1,824 @@
+//! The `.rmeta` file: a library crate's tables and IR blobs (plan 4.2).
+//!
+//! ```text
+//! "RSCMETA1"
+//! body blobs, appended as the bodies come             (meta::body)
+//! sections: strings files tys adts adt_regions fns data lang sema
+//! trailer (u32 little-endian, fixed width, for pread):
+//!     NSEC  nfns  nadts  nbodies
+//!     (off, len) of each section
+//!     fn record offsets   [nfns + 1]   (record i is [off[i], off[i+1]))
+//!     adt record offsets  [nadts + 1]
+//!     bodies              [nbodies] x (writer's fn id, off, len), by fn id
+//! footer: trailer offset u32, trailer length u32, "RSCM"
+//! ```
+//!
+//! Inside the sections everything is LEB128, ids are the writer's (a
+//! [`Remap`] turns them into the reader's), and symbols are indexes into
+//! the strings section, which is the writer's whole interner in order (so
+//! a body blob's names need no translation). A reader can `pread` the
+//! footer and trailer, then one fn record or one body blob on demand
+//! ([`Rmeta::fn_record`], [`Rmeta::body_blob`]); [`Rmeta::import`] reads
+//! the tables into a crate's `Tcx` and interner.
+//!
+//! Types are a graph: each entry names its components by earlier entries'
+//! ids, and the reader interns them in order. An entry that refers to one
+//! of semantic analysis's inference variables (bit 31), or to an entry
+//! after it, is dead: written as such, and an error if a blob uses it.
+//!
+//! The sema section is opaque here: sema's trait and impl tables, written
+//! and read by sema ([`RmetaWriter::finish`] takes it, [`Rmeta::sema`]
+//! gives it back).
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use super::leb::{self, bad, Rd};
+use super::{encode_body, Error, Remap, R};
+use crate::diag::FileId;
+use crate::ir::Body;
+use crate::syntax::ast::Sp;
+use crate::syntax::intern::{Interner, Sym};
+use crate::ty::*;
+
+const MAGIC: &[u8; 8] = b"RSCMETA1";
+const FOOT: &[u8; 4] = b"RSCM";
+
+/// The sections, in file order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sec {
+    Strings,
+    Files,
+    Tys,
+    Adts,
+    AdtRegions,
+    Fns,
+    Data,
+    Lang,
+    Sema,
+}
+const NSEC: usize = 9;
+
+/// A type entry that can't be read (it refers to an inference variable).
+pub const DEAD_TY: TyId = TyId(u32::MAX);
+
+const INTS: [IntTy; 10] =
+    [IntTy::I8, IntTy::I16, IntTy::I32, IntTy::I64, IntTy::Isize, IntTy::U8, IntTy::U16, IntTy::U32, IntTy::U64, IntTy::Usize];
+
+// ----------------------------------------------------------------------
+// writing
+
+/// Writes one `.rmeta`: bodies as they come, then the tables.
+pub struct RmetaWriter {
+    out: Vec<u8>,
+    /// (writer's fn id, offset, length)
+    bodies: Vec<(u32, u32, u32)>,
+}
+
+impl Default for RmetaWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RmetaWriter {
+    pub fn new() -> RmetaWriter {
+        RmetaWriter { out: MAGIC.to_vec(), bodies: Vec::new() }
+    }
+
+    /// Append a body's blob (the IR of a generic or `#[inline]` fn).
+    pub fn body(&mut self, b: &Body) {
+        let off = self.out.len();
+        encode_body(b, &mut self.out);
+        self.bodies.push((b.func.0, off as u32, (self.out.len() - off) as u32));
+    }
+
+    /// The tables, the trailer and the footer: the whole file. `sema`:
+    /// the opaque sema section.
+    pub fn finish(mut self, tcx: &Tcx, sy: &Interner, sema: &[u8]) -> Vec<u8> {
+        let o = &mut self.out;
+        let mut secs = [(0u32, 0u32); NSEC];
+        let mut fn_ix = Vec::with_capacity(tcx.fns.len() + 1);
+        let mut adt_ix = Vec::with_capacity(tcx.adts.len() + 1);
+        for (k, sec) in secs.iter_mut().enumerate() {
+            let start = o.len();
+            match k {
+                0 => {
+                    leb::u(o, sy.len() as u64);
+                    for i in 0..sy.len() {
+                        leb::bytes(o, sy.get(Sym::from_index(i as u32)));
+                    }
+                }
+                1 => {
+                    leb::u(o, tcx.files.len() as u64);
+                    for f in &tcx.files {
+                        leb::bytes(o, f.name.as_bytes());
+                        leb::u(o, f.line_starts.len() as u64);
+                        let mut prev = 0;
+                        for &s in &f.line_starts {
+                            leb::u(o, (s - prev) as u64);
+                            prev = s;
+                        }
+                    }
+                }
+                2 => put_tys(o, tcx),
+                3 => {
+                    for a in &tcx.adts {
+                        adt_ix.push(o.len() as u32);
+                        put_adt(o, a);
+                    }
+                    adt_ix.push(o.len() as u32);
+                }
+                4 => {
+                    leb::u(o, tcx.adt_regions.len() as u64);
+                    for r in &tcx.adt_regions {
+                        leb::u(o, r.adt.0 as u64);
+                        leb::u(o, r.count as u64);
+                        leb::u(o, r.fields.len() as u64);
+                        for v in &r.fields {
+                            leb::u(o, v.len() as u64);
+                            for f in v {
+                                u32s(o, f);
+                            }
+                        }
+                        pairs(o, &r.bounds);
+                    }
+                }
+                5 => {
+                    for f in &tcx.fns {
+                        fn_ix.push(o.len() as u32);
+                        put_fn(o, f);
+                    }
+                    fn_ix.push(o.len() as u32);
+                }
+                6 => {
+                    leb::u(o, tcx.data.len() as u64);
+                    for d in &tcx.data {
+                        put_data(o, d);
+                    }
+                }
+                7 => {
+                    let l = &tcx.lang;
+                    for x in [l.option.map(|a| a.0), l.result.map(|a| a.0), l.main.map(|f| f.0), l.entry.map(|f| f.0)] {
+                        opt(o, x);
+                    }
+                    leb::u(o, tcx.drop_glue.len() as u64);
+                    for &(t, f) in &tcx.drop_glue {
+                        leb::u(o, t.0 as u64);
+                        leb::u(o, f.0 as u64);
+                    }
+                }
+                _ => o.extend_from_slice(sema),
+            }
+            *sec = (start as u32, (o.len() - start) as u32);
+        }
+        // the trailer
+        self.bodies.sort_unstable_by_key(|b| b.0);
+        let t = o.len();
+        let w = |o: &mut Vec<u8>, x: u32| o.extend_from_slice(&x.to_le_bytes());
+        for x in [NSEC as u32, tcx.fns.len() as u32, tcx.adts.len() as u32, self.bodies.len() as u32] {
+            w(o, x);
+        }
+        for (a, b) in secs {
+            w(o, a);
+            w(o, b);
+        }
+        for &x in fn_ix.iter().chain(&adt_ix) {
+            w(o, x);
+        }
+        for &(f, a, b) in &self.bodies {
+            w(o, f);
+            w(o, a);
+            w(o, b);
+        }
+        let tl = o.len() - t;
+        w(o, t as u32);
+        w(o, tl as u32);
+        o.extend_from_slice(FOOT);
+        self.out
+    }
+}
+
+fn opt(o: &mut Vec<u8>, x: Option<u32>) {
+    leb::u(o, x.map_or(0, |x| x as u64 + 1));
+}
+fn u32s(o: &mut Vec<u8>, xs: &[u32]) {
+    leb::u(o, xs.len() as u64);
+    for &x in xs {
+        leb::u(o, x as u64);
+    }
+}
+fn pairs(o: &mut Vec<u8>, xs: &[(u32, u32)]) {
+    leb::u(o, xs.len() as u64);
+    for &(a, b) in xs {
+        leb::u(o, a as u64);
+        leb::u(o, b as u64);
+    }
+}
+fn tys(o: &mut Vec<u8>, ts: &[TyId]) {
+    leb::u(o, ts.len() as u64);
+    for t in ts {
+        leb::u(o, t.0 as u64);
+    }
+}
+fn span(o: &mut Vec<u8>, s: Sp) {
+    leb::u(o, s.lo as u64);
+    leb::i(o, s.hi as i64 - s.lo as i64);
+}
+
+/// The type graph: each entry's tag and components; dead entries (an
+/// inference variable, or a component that isn't an earlier live entry)
+/// as tag 255.
+fn put_tys(o: &mut Vec<u8>, tcx: &Tcx) {
+    let n = tcx.tys.len();
+    leb::u(o, n as u64);
+    let mut live = vec![false; n];
+    for (i, k) in tcx.tys.iter().enumerate() {
+        let ok = |t: &TyId| (t.0 as usize) < i && live[t.0 as usize];
+        let good = match k {
+            TyKind::Tuple(ts) => ts.iter().all(ok),
+            TyKind::Ref(_, t) | TyKind::RawPtr(_, t) | TyKind::Array(t, _) | TyKind::Slice(t) => ok(t),
+            TyKind::Adt(a, ts) => (a.0 as usize) < tcx.adts.len() && ts.iter().all(ok),
+            TyKind::FnDef(f, ts) => (f.0 as usize) < tcx.fns.len() && ts.iter().all(ok),
+            TyKind::FnPtr(ps, r) => ps.iter().all(ok) && ok(r),
+            _ => true,
+        };
+        live[i] = good;
+        if !good {
+            o.push(255);
+            continue;
+        }
+        match k {
+            TyKind::Bool => o.push(0),
+            TyKind::Char => o.push(1),
+            TyKind::Int(t) => {
+                o.push(2);
+                o.push(INTS.iter().position(|x| x == t).unwrap_or(0) as u8);
+            }
+            TyKind::Float(f) => {
+                o.push(3);
+                o.push(*f as u8);
+            }
+            TyKind::Str => o.push(4),
+            TyKind::Never => o.push(5),
+            TyKind::Tuple(ts) => {
+                o.push(6);
+                tys(o, ts);
+            }
+            TyKind::Ref(m, t) | TyKind::RawPtr(m, t) => {
+                o.push(if matches!(k, TyKind::Ref(..)) { 7 } else { 8 });
+                o.push(*m as u8);
+                leb::u(o, t.0 as u64);
+            }
+            TyKind::Array(t, n) => {
+                o.push(9);
+                leb::u(o, t.0 as u64);
+                leb::u(o, *n as u64);
+            }
+            TyKind::Slice(t) => {
+                o.push(10);
+                leb::u(o, t.0 as u64);
+            }
+            TyKind::Adt(a, ts) => {
+                o.push(11);
+                leb::u(o, a.0 as u64);
+                tys(o, ts);
+            }
+            TyKind::FnDef(f, ts) => {
+                o.push(12);
+                leb::u(o, f.0 as u64);
+                tys(o, ts);
+            }
+            TyKind::FnPtr(ps, r) => {
+                o.push(13);
+                tys(o, ps);
+                leb::u(o, r.0 as u64);
+            }
+            TyKind::Param(n) => {
+                o.push(14);
+                leb::u(o, *n as u64);
+            }
+        }
+    }
+}
+
+fn put_adt(o: &mut Vec<u8>, a: &AdtDef) {
+    leb::u(o, a.name.index() as u64);
+    o.push(matches!(a.kind, AdtKind::Enum) as u8 | (a.is_copy as u8) << 1 | (a.has_drop as u8) << 2);
+    opt(o, a.drop_fn.map(|f| f.0));
+    span(o, a.span);
+    leb::u(o, a.file.0 as u64);
+    leb::u(o, a.generics as u64);
+    leb::u(o, a.variants.len() as u64);
+    for v in &a.variants {
+        leb::u(o, v.name.index() as u64);
+        leb::i(o, v.discr);
+        leb::u(o, v.fields.len() as u64);
+        for f in &v.fields {
+            opt(o, f.name.map(|s| s.index() as u32));
+            leb::u(o, f.ty.0 as u64);
+        }
+    }
+}
+
+fn put_fn(o: &mut Vec<u8>, f: &FnDef) {
+    leb::u(o, f.name.index() as u64);
+    leb::bytes(o, f.symbol.as_bytes());
+    // (a Foreign fn, re-exported, is written as the Local it is to its
+    // own library's readers)
+    o.push(matches!(f.kind, FnKind::Extern) as u8 | (f.diverges as u8) << 1 | (f.regions.is_some() as u8) << 2 | (f.instance_of.is_some() as u8) << 3);
+    tys(o, &f.params);
+    leb::u(o, f.ret.0 as u64);
+    if let Some(r) = &f.regions {
+        leb::u(o, r.count as u64);
+        u32s(o, &r.refs);
+        pairs(o, &r.bounds);
+        u32s(o, &r.elided);
+    }
+    span(o, f.span);
+    leb::u(o, f.file.0 as u64);
+    leb::u(o, f.generics as u64);
+    leb::u(o, f.copy_params);
+    if let Some((g, ts)) = &f.instance_of {
+        leb::u(o, g.0 as u64);
+        tys(o, ts);
+    }
+}
+
+fn put_data(o: &mut Vec<u8>, d: &DataDef) {
+    match d {
+        DataDef::Bytes(b) => {
+            o.push(0);
+            leb::bytes(o, b);
+        }
+        DataDef::Loc { file, line, col } => {
+            o.push(1);
+            for x in [file.0, *line, *col] {
+                leb::u(o, x as u64);
+            }
+        }
+        DataDef::Spec { fill, width, precision, flags, align, ty } => {
+            o.push(2);
+            for x in [*fill, *width, *precision] {
+                leb::u(o, x as u64);
+            }
+            o.extend_from_slice(&[*flags, *align, *ty]);
+        }
+        DataDef::Extern(s) => {
+            o.push(3);
+            leb::bytes(o, s.as_bytes());
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// reading
+
+/// Where a reader gets the file's bytes: `pread` from a file on the
+/// board, a slice on the host.
+pub trait Pread {
+    fn len(&mut self) -> R<u64>;
+    /// Fill `buf` from offset `off`; a short read is an error.
+    fn pread(&mut self, off: u64, buf: &mut [u8]) -> R<()>;
+}
+
+/// A whole file in memory.
+pub struct Bytes<'a>(pub &'a [u8]);
+
+impl Pread for Bytes<'_> {
+    fn len(&mut self) -> R<u64> {
+        Ok(self.0.len() as u64)
+    }
+    fn pread(&mut self, off: u64, buf: &mut [u8]) -> R<()> {
+        let s = usize::try_from(off).ok().and_then(|o| self.0.get(o..o.checked_add(buf.len())?)).ok_or_else(|| bad(Error::Truncated))?;
+        buf.copy_from_slice(s);
+        Ok(())
+    }
+}
+
+/// An open `.rmeta`: its trailer, and the file behind it.
+pub struct Rmeta<P: Pread> {
+    p: P,
+    secs: [(u32, u32); NSEC],
+    nfns: u32,
+    nadts: u32,
+    nbodies: u32,
+    /// file offsets of the trailer's arrays
+    fn_ix: u64,
+    adt_ix: u64,
+    body_ix: u64,
+}
+
+impl<P: Pread> Rmeta<P> {
+    /// Read the footer and the trailer's fixed part.
+    pub fn open(mut p: P) -> R<Rmeta<P>> {
+        let len = p.len()?;
+        if len < (MAGIC.len() + 12) as u64 {
+            return Err(bad(Error::NotRmeta));
+        }
+        let mut m = [0u8; 8];
+        p.pread(0, &mut m)?;
+        let mut foot = [0u8; 12];
+        p.pread(len - 12, &mut foot)?;
+        if &m != MAGIC || &foot[8..] != FOOT {
+            return Err(bad(Error::NotRmeta));
+        }
+        let t = u32::from_le_bytes([foot[0], foot[1], foot[2], foot[3]]) as u64;
+        let tl = u32::from_le_bytes([foot[4], foot[5], foot[6], foot[7]]) as u64;
+        if t + tl != len - 12 || tl < 16 + 8 * NSEC as u64 {
+            return Err(bad(Error::NotRmeta));
+        }
+        let mut h = [0u8; 16 + 8 * NSEC];
+        p.pread(t, &mut h)?;
+        let w = |i: usize| u32::from_le_bytes([h[4 * i], h[4 * i + 1], h[4 * i + 2], h[4 * i + 3]]);
+        if w(0) != NSEC as u32 {
+            return Err(bad(Error::NotRmeta));
+        }
+        let (nfns, nadts, nbodies) = (w(1), w(2), w(3));
+        let mut secs = [(0, 0); NSEC];
+        for (k, s) in secs.iter_mut().enumerate() {
+            *s = (w(4 + 2 * k), w(5 + 2 * k));
+            if s.0 as u64 + s.1 as u64 > t {
+                return Err(bad(Error::NotRmeta));
+            }
+        }
+        let fn_ix = t + h.len() as u64;
+        let adt_ix = fn_ix + 4 * (nfns as u64 + 1);
+        let body_ix = adt_ix + 4 * (nadts as u64 + 1);
+        if body_ix + 12 * nbodies as u64 != t + tl {
+            return Err(bad(Error::NotRmeta));
+        }
+        Ok(Rmeta { p, secs, nfns, nadts, nbodies, fn_ix, adt_ix, body_ix })
+    }
+
+    pub fn nfns(&self) -> u32 {
+        self.nfns
+    }
+
+    fn read(&mut self, off: u64, len: u32) -> R<Vec<u8>> {
+        let mut v = vec![0u8; len as usize];
+        self.p.pread(off, &mut v)?;
+        Ok(v)
+    }
+
+    fn word(&mut self, off: u64) -> R<u32> {
+        let mut b = [0u8; 4];
+        self.p.pread(off, &mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    /// One whole section.
+    pub fn section(&mut self, k: Sec) -> R<Vec<u8>> {
+        let (o, l) = self.secs[k as usize];
+        self.read(o as u64, l)
+    }
+
+    /// The opaque sema section.
+    pub fn sema(&mut self) -> R<Vec<u8>> {
+        self.section(Sec::Sema)
+    }
+
+    /// The record of the writer's fn `i` (decode with [`decode_fn`]).
+    pub fn fn_record(&mut self, i: u32) -> R<Vec<u8>> {
+        self.record(self.fn_ix, i, self.nfns, Sec::Fns)
+    }
+
+    /// The record of the writer's ADT `i` (decode with [`decode_adt`]).
+    pub fn adt_record(&mut self, i: u32) -> R<Vec<u8>> {
+        self.record(self.adt_ix, i, self.nadts, Sec::Adts)
+    }
+
+    fn record(&mut self, ix: u64, i: u32, n: u32, s: Sec) -> R<Vec<u8>> {
+        if i >= n {
+            return Err(bad(Error::OutOfRange));
+        }
+        let a = self.word(ix + 4 * i as u64)?;
+        let b = self.word(ix + 4 * i as u64 + 4)?;
+        let (so, sl) = self.secs[s as usize];
+        if a > b || a < so || b > so + sl {
+            return Err(bad(Error::NotRmeta));
+        }
+        self.read(a as u64, b - a)
+    }
+
+    /// The blob of the writer's fn `f`, if it has one (a binary search of
+    /// the trailer's body index, a few small reads).
+    pub fn body_blob(&mut self, f: u32) -> R<Option<Vec<u8>>> {
+        let (mut lo, mut hi) = (0u32, self.nbodies);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let e = self.body_ix + 12 * mid as u64;
+            let g = self.word(e)?;
+            if g == f {
+                let off = self.word(e + 4)?;
+                let len = self.word(e + 8)?;
+                if off as u64 + len as u64 > self.secs[0].0 as u64 {
+                    return Err(bad(Error::NotRmeta));
+                }
+                return self.read(off as u64, len).map(Some);
+            }
+            if g < f {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read every table into `tcx` and `sy`: the strings interned, the
+    /// files, ADTs, fns and data appended (the library's non-generic Rust
+    /// fns as `Foreign`: their code is in its `.a`), the types re-interned, the drop
+    /// glue merged and the library's lang ADTs (Option, Result) taken
+    /// where `tcx` has none. The `Remap` from the writer's ids to these,
+    /// for the blobs.
+    pub fn import(&mut self, tcx: &mut Tcx, sy: &mut Interner) -> R<Remap> {
+        let mut m = Remap::default();
+        let s = self.section(Sec::Strings)?;
+        let mut r = Rd::new(&s);
+        let n = r.count()?;
+        m.syms.reserve_exact(n);
+        for _ in 0..n {
+            m.syms.push(sy.intern(r.bytes()?));
+        }
+        let s = self.section(Sec::Files)?;
+        let mut r = Rd::new(&s);
+        let n = r.count()?;
+        for _ in 0..n {
+            let name = utf8(r.bytes()?)?;
+            let k = r.count()?;
+            let mut line_starts = Vec::with_capacity(k);
+            let mut at = 0u32;
+            for _ in 0..k {
+                at = at.checked_add(r.u32()?).ok_or_else(|| bad(Error::Corrupt))?;
+                line_starts.push(at);
+            }
+            m.files.push(FileId(tcx.files.len() as u32));
+            tcx.files.push(SourceFile { name, line_starts });
+        }
+        // ids first: the types name ADTs and fns, and they name types
+        let (a0, f0, d0) = (tcx.adts.len() as u32, tcx.fns.len() as u32, tcx.data.len() as u32);
+        m.adts = (0..self.nadts).map(|i| AdtId(a0 + i)).collect();
+        m.fns = (0..self.nfns).map(|i| FnId(f0 + i)).collect();
+        let s = self.section(Sec::Tys)?;
+        intern_tys(&s, tcx, &mut m)?;
+        let s = self.section(Sec::Adts)?;
+        let mut r = Rd::new(&s);
+        for _ in 0..self.nadts {
+            let a = get_adt(&mut r, &m)?;
+            tcx.adts.push(a);
+        }
+        let s = self.section(Sec::AdtRegions)?;
+        let mut r = Rd::new(&s);
+        let n = r.count()?;
+        for _ in 0..n {
+            let adt = m.adt(r.u32()?)?;
+            let count = r.u32()?;
+            let nv = r.count()?;
+            let mut fields = Vec::with_capacity(nv);
+            for _ in 0..nv {
+                let nf = r.count()?;
+                let mut v = Vec::with_capacity(nf);
+                for _ in 0..nf {
+                    v.push(get_u32s(&mut r)?);
+                }
+                fields.push(v);
+            }
+            let bounds = get_pairs(&mut r)?;
+            tcx.adt_regions.push(AdtRegions { adt, count, fields, bounds });
+        }
+        let s = self.section(Sec::Fns)?;
+        let mut r = Rd::new(&s);
+        for _ in 0..self.nfns {
+            let f = get_fn(&mut r, &m)?;
+            tcx.fns.push(f);
+        }
+        let s = self.section(Sec::Data)?;
+        let mut r = Rd::new(&s);
+        let n = r.count()?;
+        for i in 0..n as u32 {
+            let d = get_data(&mut r, &m)?;
+            tcx.data.push(d);
+            m.data.push(DataId(d0 + i));
+        }
+        let s = self.section(Sec::Lang)?;
+        let mut r = Rd::new(&s);
+        let mut l = [None; 4];
+        for x in &mut l {
+            *x = get_opt(&mut r)?;
+        }
+        if tcx.lang.option.is_none() {
+            tcx.lang.option = l[0].map(|a| m.adt(a)).transpose()?;
+        }
+        if tcx.lang.result.is_none() {
+            tcx.lang.result = l[1].map(|a| m.adt(a)).transpose()?;
+        }
+        let n = r.count()?;
+        for _ in 0..n {
+            let t = m.ty(r.u32()?)?;
+            let f = m.func(r.u32()?)?;
+            // in order (a type with glue here already keeps it)
+            if let Err(k) = tcx.drop_glue.binary_search_by_key(&t, |g| g.0) {
+                tcx.drop_glue.insert(k, (t, f));
+            }
+        }
+        Ok(m)
+    }
+}
+
+fn utf8(b: &[u8]) -> R<String> {
+    core::str::from_utf8(b).map(String::from).map_err(|_| bad(Error::Corrupt))
+}
+fn get_opt(r: &mut Rd) -> R<Option<u32>> {
+    let x = r.u32()?;
+    Ok(x.checked_sub(1))
+}
+fn get_u32s(r: &mut Rd) -> R<Vec<u32>> {
+    let n = r.count()?;
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        v.push(r.u32()?);
+    }
+    Ok(v)
+}
+fn get_pairs(r: &mut Rd) -> R<Vec<(u32, u32)>> {
+    let n = r.count()?;
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        let a = r.u32()?;
+        v.push((a, r.u32()?));
+    }
+    Ok(v)
+}
+fn get_tys(r: &mut Rd, m: &Remap) -> R<Vec<TyId>> {
+    let n = r.count()?;
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        v.push(m.ty(r.u32()?)?);
+    }
+    Ok(v)
+}
+fn get_span(r: &mut Rd) -> R<Sp> {
+    let lo = r.u32()?;
+    let hi = lo as i64 + r.i()?;
+    let hi = u32::try_from(hi).map_err(|_| bad(Error::Corrupt))?;
+    Ok(Sp { lo, hi })
+}
+
+/// Re-intern the type graph into `tcx`, filling `m.tys`. ADT and fn ids
+/// map through `m` already.
+fn intern_tys(s: &[u8], tcx: &mut Tcx, m: &mut Remap) -> R<()> {
+    let mut r = Rd::new(s);
+    let n = r.count()?;
+    m.tys.reserve_exact(n);
+    for i in 0..n {
+        let tag = r.byte()?;
+        // a component: an earlier live entry
+        let t = |r: &mut Rd, m: &Remap| -> R<Option<TyId>> {
+            let x = r.u32()? as usize;
+            Ok(if x < i { Some(m.tys[x]).filter(|&t| t != DEAD_TY) } else { None })
+        };
+        let ts = |r: &mut Rd, m: &Remap| -> R<Option<Vec<TyId>>> {
+            let k = r.count()?;
+            let mut v = Vec::with_capacity(k);
+            let mut ok = true;
+            for _ in 0..k {
+                match t(r, m)? {
+                    Some(x) => v.push(x),
+                    None => ok = false,
+                }
+            }
+            Ok(ok.then_some(v))
+        };
+        let k = match tag {
+            0 => Some(TyKind::Bool),
+            1 => Some(TyKind::Char),
+            2 => Some(TyKind::Int(*INTS.get(r.byte()? as usize).ok_or_else(|| bad(Error::Corrupt))?)),
+            3 => Some(TyKind::Float(if r.byte()? == 0 { FloatTy::F32 } else { FloatTy::F64 })),
+            4 => Some(TyKind::Str),
+            5 => Some(TyKind::Never),
+            6 => ts(&mut r, m)?.map(TyKind::Tuple),
+            7 | 8 => {
+                let mu = if r.byte()? == 0 { Mutbl::Not } else { Mutbl::Mut };
+                t(&mut r, m)?.map(|x| if tag == 7 { TyKind::Ref(mu, x) } else { TyKind::RawPtr(mu, x) })
+            }
+            9 => {
+                let x = t(&mut r, m)?;
+                let len = r.u32()?;
+                x.map(|x| TyKind::Array(x, len))
+            }
+            10 => t(&mut r, m)?.map(TyKind::Slice),
+            11 => {
+                let a = m.adt(r.u32()?)?;
+                ts(&mut r, m)?.map(|v| TyKind::Adt(a, v))
+            }
+            12 => {
+                let f = m.func(r.u32()?)?;
+                ts(&mut r, m)?.map(|v| TyKind::FnDef(f, v))
+            }
+            13 => {
+                let ps = ts(&mut r, m)?;
+                let ret = t(&mut r, m)?;
+                ps.zip(ret).map(|(p, x)| TyKind::FnPtr(p, x))
+            }
+            14 => Some(TyKind::Param(r.u32()?)),
+            255 => None,
+            _ => return Err(bad(Error::Corrupt)),
+        };
+        m.tys.push(match k {
+            Some(k) => tcx.intern(k),
+            None => DEAD_TY,
+        });
+    }
+    Ok(())
+}
+
+/// One ADT record, its ids through `m`.
+pub fn decode_adt(rec: &[u8], m: &Remap) -> R<AdtDef> {
+    get_adt(&mut Rd::new(rec), m)
+}
+
+fn get_adt(r: &mut Rd, m: &Remap) -> R<AdtDef> {
+    let name = m.sym(r.u32()?)?;
+    let fl = r.byte()?;
+    let drop_fn = get_opt(r)?.map(|f| m.func(f)).transpose()?;
+    let span = get_span(r)?;
+    let file = m.file(r.u32()?)?;
+    let generics = r.u32()?;
+    let nv = r.count()?;
+    let mut variants = Vec::with_capacity(nv);
+    for _ in 0..nv {
+        let vname = m.sym(r.u32()?)?;
+        let discr = r.i()?;
+        let nf = r.count()?;
+        let mut fields = Vec::with_capacity(nf);
+        for _ in 0..nf {
+            let fname = get_opt(r)?.map(|s| m.sym(s)).transpose()?;
+            fields.push(FieldDef { name: fname, ty: m.ty(r.u32()?)? });
+        }
+        variants.push(VariantDef { name: vname, fields, discr });
+    }
+    let kind = if fl & 1 != 0 { AdtKind::Enum } else { AdtKind::Struct };
+    Ok(AdtDef { name, kind, variants, is_copy: fl & 2 != 0, has_drop: fl & 4 != 0, drop_fn, span, file, generics })
+}
+
+/// One fn record, its ids through `m`, as [`Rmeta::import`] makes it.
+pub fn decode_fn(rec: &[u8], m: &Remap) -> R<FnDef> {
+    get_fn(&mut Rd::new(rec), m)
+}
+
+fn get_fn(r: &mut Rd, m: &Remap) -> R<FnDef> {
+    let name = m.sym(r.u32()?)?;
+    let symbol = utf8(r.bytes()?)?;
+    let fl = r.byte()?;
+    let params = get_tys(r, m)?;
+    let ret = m.ty(r.u32()?)?;
+    let regions = if fl & 4 != 0 {
+        let count = r.u32()?;
+        let refs = get_u32s(r)?;
+        let bounds = get_pairs(r)?;
+        let elided = get_u32s(r)?;
+        Some(SigRegions { count, refs, bounds, elided })
+    } else {
+        None
+    };
+    let span = get_span(r)?;
+    let file = m.file(r.u32()?)?;
+    let generics = r.u32()?;
+    let copy_params = r.u()?;
+    let instance_of = if fl & 8 != 0 {
+        let g = m.func(r.u32()?)?;
+        Some((g, get_tys(r, m)?))
+    } else {
+        None
+    };
+    // the library's own code is in its .a: a non-generic Rust fn there
+    // is Foreign here; a generic one stays Local, instantiated from its blob
+    let kind = if fl & 1 != 0 {
+        FnKind::Extern
+    } else if generics == 0 {
+        FnKind::Foreign
+    } else {
+        FnKind::Local
+    };
+    Ok(FnDef { name, symbol, kind, params, ret, diverges: fl & 2 != 0, regions, span, file, generics, copy_params, instance_of })
+}
+
+fn get_data(r: &mut Rd, m: &Remap) -> R<DataDef> {
+    Ok(match r.byte()? {
+        0 => DataDef::Bytes(r.bytes()?.to_vec()),
+        1 => {
+            let file = m.file(r.u32()?)?;
+            let line = r.u32()?;
+            DataDef::Loc { file, line, col: r.u32()? }
+        }
+        2 => {
+            let (fill, width, precision) = (r.u32()?, r.u32()?, r.u32()?);
+            let (flags, align, ty) = (r.byte()?, r.byte()?, r.byte()?);
+            DataDef::Spec { fill, width, precision, flags, align, ty }
+        }
+        3 => DataDef::Extern(utf8(r.bytes()?)?),
+        _ => return Err(bad(Error::Corrupt)),
+    })
+}
