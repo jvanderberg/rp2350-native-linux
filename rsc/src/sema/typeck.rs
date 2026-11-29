@@ -2239,7 +2239,9 @@ impl<'a> Ck<'a> {
         };
         let sp = self.ast[e].sp;
         let known = (!self.inf.has_vars(&self.s.tcx, te)).then(|| self.inf.resolve(&mut self.s.tcx, te, te));
-        if known.is_some_and(|t| self.s.select(t, ii, &[], &self.env, self.copy).is_none()) {
+        // (not with a closure in it, whose signature is in these tables:
+        // `w.iter().map(|y| *y + 1)`, selected below as a method's, G26b)
+        if known.is_some_and(|t| !self.s.mentions_pending(t) && self.s.select(t, ii, &[], &self.env, self.copy).is_none()) {
             let m = cat(&["`", &self.tys(te), "` is not an iterator"]);
             self.err(self.ast[iter].sp, "E0277", m);
             return self.err_ty();
