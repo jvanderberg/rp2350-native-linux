@@ -84,6 +84,7 @@ impl<'a> B<'a> {
         } else {
             let l = self.temp(sty, span);
             self.expr_into(Place::local(l), scrut);
+            self.initialized(l);
             Place::local(l)
         };
         self.stmt(StmtKind_::FakeRead(place.clone()), span);
