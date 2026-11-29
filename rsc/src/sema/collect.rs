@@ -212,7 +212,10 @@ impl Sema {
         for (m, n) in [(&b"boxed"[..], &b"Box"[..]), (b"vec", b"Vec"), (b"string", b"String")] {
             if let Some(Def::Adt(a)) = item(self, m, n, Ns::Type) {
                 match m {
-                    b"boxed" => self.lang_box = Some(a),
+                    b"boxed" => {
+                        self.lang_box = Some(a);
+                        self.tcx.lang.boxed = Some(a);
+                    }
                     b"vec" => self.lang_vec = Some(a),
                     _ => self.lang_string = Some(a),
                 }
