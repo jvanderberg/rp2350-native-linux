@@ -36,6 +36,16 @@ class=other status=N
 Regenerate them with `harness/run.sh run-pass --bless` after changing a
 test, and check the diff.
 
+A test can also bound the text of rsc's object (its executable
+sections), so that a lowering that grows faster than the program fails:
+
+```rust
+//@ max-text: 65536
+//@ max-text-v0: 131072
+```
+
+the first for the default lowering, the second under `-Z regalloc=off`.
+
 The comparison is of outcomes (`harness/compare.py`): stdout with
 integers and text exact but floats compared as values, equal as f64 or
 after rounding both to f32. It doesn't know a number's type, so an f64

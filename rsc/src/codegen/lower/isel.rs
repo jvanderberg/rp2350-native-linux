@@ -204,6 +204,9 @@ struct Cold {
 /// (`x + 1`, `x - c`: they go through `ovf_at` alone, which leaves it out).
 const NEVER: u32 = u32::MAX;
 
+/// An empty slot of `Sel::ovf_ix` (no check has that span and kind).
+const EMPTY: (u64, Lab) = (u64::MAX, Lab(u32::MAX));
+
 /// How a checked operation reports overflow.
 #[derive(Clone, Copy)]
 enum Ovf {
@@ -230,6 +233,12 @@ struct Sel<'a, 't> {
     labs: Vec<Lab>,
     ret: Lab,
     cold: Vec<Cold>,
+    /// the overflow cold blocks by check and span start (one per check
+    /// site, shared): open addressing, `EMPTY` or (key, label), made on
+    /// the first check, a power of two at least twice the blocks (each
+    /// check is an `Assert`, a block's terminator); a scan of `cold` per
+    /// check is quadratic in a long body
+    ovf_ix: Vec<(u64, Lab)>,
     uses: Vec<u32>,
     fwd: Vec<bool>,
     elided: Vec<bool>,
@@ -397,6 +406,7 @@ pub fn select(cx: &mut Cx, body: &Body) -> R<Func> {
         labs: Vec::new(),
         ret: Lab(0),
         cold: Vec::new(),
+        ovf_ix: Vec::new(),
         uses,
         fwd,
         elided: el,
@@ -2500,17 +2510,25 @@ impl<'a, 't> Sel<'a, 't> {
     }
 
     fn cold_ovf(&mut self, k: u32, sp: Sp) -> Lab {
-        let loc = self.loc_of(sp);
-        for c in &self.cold {
-            if let Ck::Ovf(ck) = c.kind {
-                if ck == k && c.loc == loc {
-                    return c.lab;
-                }
-            }
+        // a body's spans are in one file, where the start determines the
+        // line and column
+        let key = (sp.lo as u64) << 32 | k as u64;
+        if self.ovf_ix.is_empty() {
+            self.ovf_ix.resize((2 * self.body.blocks.len()).next_power_of_two(), EMPTY);
         }
-        let lab = self.f.lab();
-        self.cold.push(Cold { lab, kind: Ck::Ovf(k), loc });
-        lab
+        let m = self.ovf_ix.len() - 1;
+        let mut h = (key as u32 ^ (key >> 32) as u32).wrapping_mul(0x9e37_79b1) as usize >> 7 & m;
+        while self.ovf_ix[h].0 != key {
+            if self.ovf_ix[h].0 == EMPTY.0 {
+                let lab = self.f.lab();
+                self.ovf_ix[h] = (key, lab);
+                let loc = self.loc_of(sp);
+                self.cold.push(Cold { lab, kind: Ck::Ovf(k), loc });
+                return lab;
+            }
+            h = (h + 1) & m;
+        }
+        self.ovf_ix[h].1
     }
 
     fn cold_bounds(&mut self, index: V, len: V, sp: Sp) -> Lab {

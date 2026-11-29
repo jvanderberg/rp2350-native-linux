@@ -1,0 +1,12 @@
+ne 1 1
+ne 2 3
+== false
+ne 1 1
+ne 2 3
+!= true
+len false
+ne 1 1
+ne 2 2
+ne 5 5
+same true
+empty true

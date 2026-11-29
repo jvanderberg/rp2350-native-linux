@@ -347,7 +347,10 @@ fn rmeta_import() {
         crates += 1;
         for into_base in [false, true] {
             let (mut tcx, mut sy) = if into_base {
-                let b = base();
+                let mut b = base();
+                // two stds (both crates analyzed with embedded std): only the
+                // imported crate's bodies are printed, so its Box is lang's
+                b.tcx.lang.boxed = None;
                 (b.tcx, b.sy)
             } else {
                 (Tcx::new(), Interner::new())

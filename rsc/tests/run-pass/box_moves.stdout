@@ -1,0 +1,23 @@
+moved D1
+took D2
+drop D2
+drop D3
+p gone
+moved D4, now D5
+moved D30
+drop D30
+end cond true
+end cond false
+drop D30
+moved D6
+inner D7
+took D8
+len 2
+9 D10
+drop D10
+drop D8
+drop D7
+drop D6
+drop D4
+drop D5
+drop D1

@@ -1128,21 +1128,78 @@ fn main() {
     assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
 }
 
+/// Fuzz bug 15: a call's arguments that read through a deref (`w[0]`,
+/// Index's reference) are copied to a temporary first, as rustc's
+/// as_operand does, so the shared loan ends before the call activates the
+/// receiver's two-phase `&mut` (else a false E0502).
 #[test]
-fn box_moves_unsupported() {
-    // moving out of `*b` (rustc's built-in Box allows it) is step 5b; not
-    // E0507. Copy reads, borrows and ref bindings through a Box work.
-    let unsup = |src: &str| {
-        let (_, d) = run(src);
-        assert!(d.len() == 1 && d[0].msg.contains("moving out of a `Box`'s contents is not supported"), "{}", show(&d));
+fn call_args_through_deref_in_temps() {
+    let t = ir("fn add(v: &mut Vec<u32>, a: u32) { v.push(a); }
+fn main() { let mut w: Vec<u32> = Vec::new(); w.push(7); w.push(w[0]); w.insert(0, w[1]); let r = &mut w; add(r, 3); }");
+    let calls: Vec<&str> = t.lines().filter(|l| l.contains(".push.inst(") || l.contains(".insert.inst(")).collect();
+    assert!(calls.len() >= 3, "{t}");
+    for c in calls {
+        let args = &c[c.find('(').unwrap()..];
+        assert!(!args.contains("(*"), "a deref place passed as an argument: {c}\n{t}");
+    }
+}
+
+/// Bug 18: with a user PartialEq, an array's `==` compares the elements
+/// by `ne` (rustc's `!any(x != y)`), through a tuple element too; a
+/// tuple's `==` calls `eq`.
+#[test]
+fn eq_ne_choice() {
+    let t = ir("struct P(i32);
+impl PartialEq for P { fn eq(&self, o: &Self) -> bool { self.0 == o.0 } fn ne(&self, o: &Self) -> bool { self.0 != o.0 } }
+fn main() { let a = [P(1)]; let _x = a == a; let b = [(P(1), 0)]; let _y = b == b; let t = (P(1), 0); let _z = t == t; }");
+    let eq = |sig: &str| -> &str {
+        t.split("\nfn ").find(|f| f.starts_with("rs.eq.") && f.contains(sig)).unwrap_or_else(|| panic!("no {sig} eq in:\n{t}"))
     };
-    unsup("struct A { x: String, n: u32 } fn main() { let a: Box<A> = Box::new(A { x: String::new(), n: 3 }); let _n = a.n; let _x = a.x; }");
-    unsup("fn main() { let b = Box::new(String::new()); let _s = *b; }");
-    unsup("enum L { N(u32, Box<L>), E } fn main() { let b = Box::new(L::N(1, Box::new(L::E))); match *b { L::N(_, next) => { let _ = next; } L::E => {} } }");
+    for arr in [eq("(_1: &[P; 1]"), eq("(_1: &[(P, i32); 1]")] {
+        assert!(arr.contains("rs.P.PartialEq.ne(") && !arr.contains("PartialEq.eq("), "{arr}\n{t}");
+    }
+    let tup = eq("(_1: &(P, i32)");
+    assert!(tup.contains("rs.P.PartialEq.eq(") && !tup.contains("PartialEq.ne("), "{tup}\n{t}");
+}
+
+/// Moves out of a Box's contents (M5 step 5b; rustc's built-in Box allows
+/// them): `move (*_b)` on the Box place itself, and a `box_frees` entry
+/// per T moved out of (whole or partly, through nested Boxes too), a
+/// box_free instance in a concrete body and `box_free<T>` in a generic one.
+/// Copy reads, borrows and ref bindings through a Box record none.
+#[test]
+fn box_moves() {
+    let body = |t: &str, name: &str| -> String {
+        let at = t.find(name).unwrap_or_else(|| panic!("no {name} in:\n{t}"));
+        String::from(&t[at..at + t[at..].find("\n}\n").unwrap()])
+    };
+    let t = ir("struct A { x: String, n: u32 }
+enum L { N(u32, Box<L>), E }
+fn main() {
+    let a: Box<A> = Box::new(A { x: String::new(), n: 3 });
+    let _n = a.n;
+    let _x = a.x;
+    let b = Box::new(String::new());
+    let _s = *b;
+    let l = Box::new(L::N(1, Box::new(L::E)));
+    match *l { L::N(_, next) => { let _ = next; } L::E => {} }
+    let bb = Box::new(Box::new(String::new()));
+    let _t = **bb;
+}
+fn take<T>(b: Box<T>) -> T { *b }");
+    let m = body(&t, "fn rs.main(");
+    assert!(m.contains("= move (*_") && !m.contains(".0)"), "{m}");
+    for want in ["box_free A = rs.std.boxed.box_free.inst", "box_free String = ", "box_free L = ", "box_free Box<String> = "] {
+        assert!(m.contains(want), "{want}: {m}");
+    }
+    assert_eq!(m.matches("box_free String = ").count(), 1, "{m}");
+    let g = body(&t, "fn rs.take(");
+    assert!(g.contains("box_free T0 = rs.std.boxed.box_free::<T0>;"), "{g}");
     let ok = "struct A { x: u32, s: String } fn main() { let a = Box::new(A { x: 1, s: String::new() });
 let v = a.x + 1; let r = &a.s; let k = *Box::new(5u8); println!(\"{} {} {}\", v, r, k);
 match *a { A { x, ref s } => { let _ = (x, s); } } }";
     assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
+    assert!(!ir(ok).contains("box_free "), "{}", ir(ok));
 }
 
 #[test]
@@ -1627,9 +1684,18 @@ fn std_import_matches_embedded() {
         let r = std::panic::catch_unwind(|| {
             let (mut d0, mut s0) = (Vec::new(), Collect::default());
             let c0 = analyze("t.rs", src.as_bytes().to_vec(), opts(), &mut d0, &mut s0);
-            let (mut d1, mut s1) = (Vec::new(), Collect::default());
-            let lib = crate::meta::StdLib::open(rm.clone()).unwrap();
-            let c1 = analyze_with_std("t.rs", src.as_bytes().to_vec(), opts(), Some(lib), &mut d1, &mut s1);
+            let mut s1 = Collect::default();
+            let mut s = Sema::new(opts(), Interner::new());
+            s.std_lib = Some(crate::meta::StdLib::open(rm.clone()).unwrap());
+            let ok = s.run("t.rs", src.as_bytes().to_vec(), &mut s1);
+            let mut d1 = core::mem::take(&mut s.diags);
+            crate::syntax::sort_diags(&mut d1);
+            // std's synthesized fns are found, not built again
+            let synth: Vec<&FnSrc> = s.fninfo.iter().map(|i| &i.src).filter(|x| matches!(x, FnSrc::Debug(_) | FnSrc::Eq(_) | FnSrc::Cmp(..) | FnSrc::Display(_) | FnSrc::FmtImpl(..) | FnSrc::Clone(_) | FnSrc::Default(_) | FnSrc::From(..))).collect();
+            if let Some(x) = synth.iter().enumerate().find(|(i, x)| synth[..*i].contains(x)) {
+                return std::format!("synthesized twice: {:?}", x.1);
+            }
+            let c1 = ok.then(|| Crate { tcx: s.tcx, sy: s.sy, std_sema: Vec::new() });
             if show(&d0) != show(&d1) {
                 return std::format!("diagnostics:\n{}---\n{}", show(&d0), show(&d1));
             }
@@ -1682,4 +1748,44 @@ fn std_import_cut_is_an_error() {
     let mut s = Sema::new(opts(), Interner::new());
     lib.import(&mut s.tcx, &mut s.sy).unwrap();
     assert_eq!(s.import_std(&sec, &lib.remap), Ok(()));
+}
+
+/// std's lang ids: found in std's build, and set back as given.
+#[test]
+fn std_lang_ids_round_trip() {
+    let mut s = Sema::new(Options { all_std: true, lib: true, ..opts() }, Interner::new());
+    assert!(s.run("std.rs", Vec::new(), &mut Collect::default()), "{}", show(&s.diags));
+    let ids = s.lang_ids();
+    // (but spec_adt, made when a body needs it)
+    assert!(ids.iter().enumerate().all(|(i, x)| x.is_some() || i == 20), "{:?}", ids);
+    let mut t = Sema::new(opts(), Interner::new());
+    t.set_lang_ids(ids);
+    assert_eq!(t.lang_ids(), ids);
+}
+
+/// With std imported: a move out of a Box frees it through std's
+/// `box_free` (lang id `box_free`), and a derive(Clone) over std types
+/// calls std's impls as imported (Foreign, or generic to instantiate).
+#[test]
+fn std_import_box_move_and_clone() {
+    let src = "#[derive(Clone)]\nstruct P { name: String, v: Vec<i32>, b: Box<u8> }\nfn main() {\n    let p = P { name: String::from(\"a\"), v: vec![1], b: Box::new(2) };\n    let q = p.clone();\n    let b = Box::new(String::from(\"x\"));\n    let s = *b;\n    println!(\"{} {} {} {}\", q.name, q.v.len(), q.b, s);\n}\n";
+    let lib = crate::meta::StdLib::open(std_rmeta()).unwrap();
+    let (mut diags, mut sink) = (Vec::new(), Collect::default());
+    let c = analyze_with_std("t.rs", src.as_bytes().to_vec(), opts(), Some(lib), &mut diags, &mut sink).unwrap_or_else(|| panic!("{}", show(&diags)));
+    assert!(diags.is_empty(), "{}", show(&diags));
+    let main = sink.0.iter().find(|b| c.tcx.func(b.func).symbol == "rs.main").expect("main");
+    let frees: Vec<&str> = main
+        .box_frees
+        .iter()
+        .map(|(_, cl)| match cl {
+            crate::ir::Callee::Fn(f) => c.tcx.func(*f).instance_of.as_ref().map_or("", |x| c.tcx.func(x.0).symbol.as_str()),
+            _ => "",
+        })
+        .collect();
+    assert_eq!(frees, ["rs.std.boxed.box_free"], "main's box_frees");
+    for s in ["rs.std.string.String.Clone.clone", "rs.std.boxed.Box.Clone.clone"] {
+        let fs: Vec<&crate::ty::FnDef> = c.tcx.fns.iter().filter(|g| g.symbol == s || g.instance_of.as_ref().is_some_and(|x| c.tcx.func(x.0).symbol == s)).collect();
+        assert!(!fs.is_empty(), "no {s}");
+        assert!(fs.iter().all(|g| g.kind == crate::ty::FnKind::Foreign || g.generics > 0 || g.instance_of.is_some()), "{s}: built again");
+    }
 }
