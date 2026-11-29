@@ -216,7 +216,10 @@ fn ov(tcx: &Tcx, a: TyId, b: TyId, ba: &mut [Option<TyId>], bb: &mut [Option<TyI
             }
         }
     }
-    if a == b {
+    // (the same type with parameters is two impls' different ones, but in
+    // a second use's comparison, both one impl's: G9, `Ext<T> for V<T>`
+    // beside `Ext<&T> for V<T>`)
+    if a == b && (ba.is_empty() && bb.is_empty() || !any_param(tcx, a, &|_| true)) {
         return true;
     }
     let all = |xs: &[TyId], ys: &[TyId], ba: &mut [Option<TyId>], bb: &mut [Option<TyId>]| xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(&x, &y)| ov(tcx, x, y, ba, bb));
