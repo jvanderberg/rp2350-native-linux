@@ -227,18 +227,23 @@ impl Sema {
         if Some(tr) == self.clone_trait && self.clone_builtin(ty, env, copy, depth) {
             return Some(Sel::Builtin);
         }
-        if (Some(tr) == self.peq_trait && args == [ty] || Some(tr) == self.eq_trait) && self.eq_builtin(ty, tr, env, copy, depth) {
+        if self.is_cmp_trait(tr) && (self.traits[tr as usize].generics == 0 || args == [ty]) && self.eq_builtin(ty, tr, env, copy, depth) {
             return Some(Sel::Builtin);
         }
         None
     }
 
-    /// The compiler-known PartialEq (at `Rhs = Self`) and Eq impls:
-    /// scalars, `str`, raw and fn pointers, and tuples, arrays, slices,
-    /// references and `#[derive(PartialEq)]` (`#[derive(Eq)]`) ADTs of
-    /// such. Floats are PartialEq only.
+    /// PartialEq, Eq, PartialOrd or Ord.
+    pub fn is_cmp_trait(&self, tr: u32) -> bool {
+        [self.peq_trait, self.eq_trait, self.pord_trait, self.ord_trait].contains(&Some(tr))
+    }
+
+    /// The compiler-known PartialEq, Eq, PartialOrd and Ord impls (the
+    /// partial ones at `Rhs = Self`): scalars, `str`, raw and fn pointers,
+    /// and tuples, arrays, slices, references and ADTs deriving the trait
+    /// of such. Floats are PartialEq and PartialOrd only.
     fn eq_builtin(&mut self, ty: TyId, tr: u32, env: &[Bound], copy: u64, depth: u32) -> bool {
-        let total = Some(tr) == self.eq_trait;
+        let total = Some(tr) == self.eq_trait || Some(tr) == self.ord_trait;
         let sub = |s: &mut Sema, t: TyId| {
             let a: Vec<TyId> = if total { Vec::new() } else { alloc::vec![t] };
             s.select_depth(t, tr, &a, env, copy, depth + 1).is_some()
@@ -250,7 +255,16 @@ impl Sema {
             TyKind::Array(e, _) | TyKind::Slice(e) | TyKind::Ref(_, e) => sub(self, e),
             TyKind::Adt(a, args) => {
                 let info = &self.adtinfo[a.0 as usize];
-                (if total { info.derive_total_eq } else { info.derive_eq }) && args.iter().all(|&t| sub(self, t))
+                let derived = if Some(tr) == self.peq_trait {
+                    info.derive_eq
+                } else if Some(tr) == self.eq_trait {
+                    info.derive_total_eq
+                } else if Some(tr) == self.pord_trait {
+                    info.derive_pord
+                } else {
+                    info.derive_ord
+                };
+                derived && args.iter().all(|&t| sub(self, t))
             }
             _ => false,
         }
@@ -328,6 +342,12 @@ impl Sema {
             // `eq`: `rs.eq.N`; `ne`: the default body
             Sel::Builtin if Some(tr) == self.peq_trait && item == 0 => Some((crate::ir::build::eq_fn(self, self_ty), Vec::new())),
             Sel::Builtin if Some(tr) == self.peq_trait => Some((decl, args.to_vec())),
+            // `partial_cmp`, `cmp`: `rs.pcmp.N`, `rs.cmp.N`; the rest
+            // (`lt`, `max`, ..) the default bodies
+            Sel::Builtin if (Some(tr) == self.pord_trait || Some(tr) == self.ord_trait) && item == 0 => {
+                Some((crate::ir::build::cmp_fn(self, self_ty, Some(tr) == self.pord_trait), Vec::new()))
+            }
+            Sel::Builtin if Some(tr) == self.pord_trait || Some(tr) == self.ord_trait => Some((decl, args.to_vec())),
             Sel::Builtin => {
                 let fmt = self.traits[tr as usize].fmt?;
                 Some((crate::ir::build::fmt_impl_fn(self, self_ty, fmt == FmtTrait::Debug), Vec::new()))

@@ -28,7 +28,9 @@ pub trait Clone {
 /// `std::cmp`: compiler-bound, in core's shape (`Rhs = Self`). `==` on
 /// scalars and `&str` is built in; on other types it is `PartialEq::eq`,
 /// compiler-known for tuples, arrays, slices and `#[derive(PartialEq)]`
-/// ADTs (`rs.eq.N`). Floats are PartialEq but not Eq.
+/// ADTs (`rs.eq.N`). Floats are PartialEq but not Eq. PartialOrd and Ord
+/// likewise (`rs.pcmp.N`, `rs.cmp.N`): lexicographic for tuples, arrays,
+/// slices, `str` and structs; an enum by discriminant, then fields.
 pub static CMP: &[u8] = b"
 pub trait PartialEq<Rhs: ?Sized = Self> {
     fn eq(&self, other: &Rhs) -> bool;
@@ -37,6 +39,88 @@ pub trait PartialEq<Rhs: ?Sized = Self> {
     }
 }
 pub trait Eq: PartialEq {}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Ordering {
+    Less = -1,
+    Equal = 0,
+    Greater = 1,
+}
+
+impl Ordering {
+    pub fn is_eq(self) -> bool {
+        match self { Ordering::Equal => true, _ => false }
+    }
+    pub fn is_ne(self) -> bool {
+        match self { Ordering::Equal => false, _ => true }
+    }
+    pub fn is_lt(self) -> bool {
+        match self { Ordering::Less => true, _ => false }
+    }
+    pub fn is_gt(self) -> bool {
+        match self { Ordering::Greater => true, _ => false }
+    }
+    pub fn is_le(self) -> bool {
+        match self { Ordering::Greater => false, _ => true }
+    }
+    pub fn is_ge(self) -> bool {
+        match self { Ordering::Less => false, _ => true }
+    }
+    pub fn reverse(self) -> Ordering {
+        match self {
+            Ordering::Less => Ordering::Greater,
+            Ordering::Equal => Ordering::Equal,
+            Ordering::Greater => Ordering::Less,
+        }
+    }
+    pub fn then(self, other: Ordering) -> Ordering {
+        match self { Ordering::Equal => other, _ => self }
+    }
+}
+
+pub trait PartialOrd<Rhs: ?Sized = Self>: PartialEq<Rhs> {
+    fn partial_cmp(&self, other: &Rhs) -> Option<Ordering>;
+    fn lt(&self, other: &Rhs) -> bool {
+        match self.partial_cmp(other) { Some(Ordering::Less) => true, _ => false }
+    }
+    fn le(&self, other: &Rhs) -> bool {
+        match self.partial_cmp(other) { Some(Ordering::Less) | Some(Ordering::Equal) => true, _ => false }
+    }
+    fn gt(&self, other: &Rhs) -> bool {
+        match self.partial_cmp(other) { Some(Ordering::Greater) => true, _ => false }
+    }
+    fn ge(&self, other: &Rhs) -> bool {
+        match self.partial_cmp(other) { Some(Ordering::Greater) | Some(Ordering::Equal) => true, _ => false }
+    }
+}
+
+pub trait Ord: Eq + PartialOrd {
+    fn cmp(&self, other: &Self) -> Ordering;
+    fn max(self, other: Self) -> Self {
+        match self.cmp(&other) { Ordering::Greater => self, _ => other }
+    }
+    fn min(self, other: Self) -> Self {
+        match self.cmp(&other) { Ordering::Greater => other, _ => self }
+    }
+    fn clamp(self, min: Self, max: Self) -> Self {
+        assert!(min <= max);
+        if self < min {
+            min
+        } else if self > max {
+            max
+        } else {
+            self
+        }
+    }
+}
+
+pub fn max<T: Ord>(v1: T, v2: T) -> T {
+    v1.max(v2)
+}
+
+pub fn min<T: Ord>(v1: T, v2: T) -> T {
+    v1.min(v2)
+}
 ";
 
 /// The compiler-bound modules parsed as std source after STD_FILES.

@@ -207,6 +207,9 @@ pub struct AdtInfo {
     pub derive_clone: bool,
     /// `#[derive(Eq)]` (with PartialEq's `derive_eq`).
     pub derive_total_eq: bool,
+    /// `#[derive(PartialOrd)]`, `#[derive(Ord)]`.
+    pub derive_pord: bool,
+    pub derive_ord: bool,
     pub ctors: Vec<CtorKind>,
     /// Generic parameter count (Option 1, Result 2, user ADTs 0).
     pub params: u32,
@@ -254,6 +257,9 @@ pub enum FnSrc {
     StrEq,
     /// The generated PartialEq::eq of a type (`rs.eq.N`).
     Eq(TyId),
+    /// The compiler-known `PartialOrd::partial_cmp` (true: `rs.pcmp.N`)
+    /// or `Ord::cmp` (`rs.cmp.N`) of a type.
+    Cmp(TyId, bool),
     /// The `rs_fmt_fn` of a type with `impl fmt::Display` (`rs.disp.N`),
     /// calling the user's `fmt`.
     Display(TyId),
@@ -399,6 +405,12 @@ pub struct Sema {
     /// `std::cmp::PartialEq` and `Eq`.
     pub peq_trait: Option<u32>,
     pub eq_trait: Option<u32>,
+    /// `std::cmp::PartialOrd`, `Ord` and `Ordering`.
+    pub pord_trait: Option<u32>,
+    pub ord_trait: Option<u32>,
+    pub ordering: Option<AdtId>,
+    /// The `rs.pcmp.N` / `rs.cmp.N` made, by (type, partial).
+    pub cmp_fns: Vec<(TyId, bool, FnId)>,
     /// `std::prelude`'s scope, once std-lite's items are defined.
     pub std_prelude: Option<ScopeId>,
     pub display_fns: Vec<(TyId, FnId)>,
@@ -525,6 +537,10 @@ impl Sema {
             clone_trait: None,
             peq_trait: None,
             eq_trait: None,
+            pord_trait: None,
+            ord_trait: None,
+            ordering: None,
+            cmp_fns: Vec::new(),
             std_prelude: None,
             display_fns: Vec::new(),
             fmt_impl_fns: Vec::new(),
