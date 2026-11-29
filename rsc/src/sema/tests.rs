@@ -1442,6 +1442,27 @@ assert_eq!(a, W { v: 1 }); assert_eq!(a, 1u8); assert_ne!(a, 2); let _ = a.v; }"
 /// its else; a `match`'s last none. The arms after one without a guard
 /// are lowered too (reached by false edges only), and a failure there is
 /// no E0004.
+/// Under a by-reference default binding mode (a non-reference pattern
+/// against a reference), `mut x` binds by value in 2021 (a copy, or a
+/// move out of the place: E0507); 2024 rejects it and an explicit `ref`.
+#[test]
+fn binding_mode_mut_reset() {
+    let src = "fn f(p: &(u8, u8), q: &Option<u8>) -> u8 { let (a, mut b) = p; b += 1; let mut n = 0; if let Some(mut c) = q { c += 1; n = c; } *a + b + n }
+fn main() { let _ = f(&(1, 2), &Some(3)); }";
+    assert_eq!(codes(src), Vec::<String>::new());
+    // (a non-Copy `mut b` is borrowck's E0507: rustc_pattern_move_ref_patterns_*)
+    let e24 = |src: &str| {
+        let mut diags = Vec::new();
+        let mut sink = Collect::default();
+        let o = Options { edition: Edition::E2024, ..opts() };
+        analyze("t.rs", src.as_bytes().to_vec(), o, &mut diags, &mut sink);
+        diags.iter().map(|d| String::from(d.code.unwrap_or("-"))).collect::<Vec<String>>()
+    };
+    assert_eq!(e24(src), ["-", "-"]);
+    assert_eq!(e24("fn main() { let p = (1u8, 2u8); let (ref a, b) = &p; let _ = *a + *b; }"), ["-"]);
+    assert_eq!(e24("fn main() { let p = (1u8, 2u8); let (a, ref b) = p; let (c, d) = &p; let _ = a + *b + *c + *d; }"), Vec::<String>::new());
+}
+
 #[test]
 fn match_false_edges() {
     let t = ir("fn f(x: Option<i32>) -> i32 { match x { None => 0, Some(1) => 1, Some(n) => n } }
