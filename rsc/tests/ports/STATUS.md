@@ -23,6 +23,10 @@ Columns:
 | aoc_maze | 186 | AoC grid BFS, HashMap/HashSet, derive(Hash, Ord) | ok | reject | reject | ok | S37, P1, P2, P5, P6, P7 |
 | linked_list | 220 | Box list, iterators, Drop, FromIterator | ok | reject | reject | ok | S37, P3, R1 |
 | stack_vm | 254 | assembler + VM, enum ops, Result and `?` | ok | reject | reject | ok | S37, P4 |
+| grep_lite | 243 | grep with a tiny regex engine, flags, fs + stdin, exit codes | ok | reject | reject | ok | S37, R1, P20 |
+| csv_sum | 185 | CSV with quotes, column stats, group-by, Box<dyn Error> | ok | reject | reject | ok | S37, P12, P13, P14, P20, P21 |
+| ini_parse | 268 | INI parser, typed values, interpolation, Display | ok | reject | reject | ok | S37, P7, P11, P12, P17, P18, P19, P20 |
+| calc | 317 | calculator REPL: tokenizer, recursive descent, Box'd AST | ok | reject | reject | ok | S37, P5, P7, P10, P12, P15, P16 |
 
 ## Gaps
 
@@ -42,5 +46,17 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P7 | std | `join` and `concat` on slices of strings | `vec!["a".to_string()].join("-")`, `["x", "y"].concat()` | open |
 | P8 | std | `str::matches`, `str::split_inclusive` | `"a,b".matches(',').count()` | open |
 | P9 | std | `Ordering::then_with` (`then` is there) | `1.cmp(&1).then_with(\|\| 2.cmp(&1))` | open |
+| P10 | sema | a struct variant through a glob import (`use E::*;`), in a pattern or an expression: E0412 "cannot find type `B`" (tuple and unit variants work) | `enum E { A(u8), B { x: u8 } } use E::*; fn main() { let e = B { x: 2 }; if let B { x } = e { println!("{}", x); } }` | open |
+| P11 | sema | a tuple struct or variant constructor as a function value: "not supported" | `Some(3).map(V::I)`, `.map(Some)`, `.map(W)` | open |
+| P12 | std (+ sema diag) | no `FromStr` for f32/f64; and rsc reports the missing impl as E0282 "type annotations needed", not E0277 | `let x: f64 = "2.5".parse().unwrap();` | open |
+| P13 | std | `collections::BTreeMap` (and BTreeSet) | `let mut m = BTreeMap::new(); m.insert(2, 'b');` | open |
+| P14 | std (+ 3.4) | `std::error::Error`; then `Box<dyn Error>` and `?` into it, `"msg".into()` (needs dyn, phase 3) | `impl std::error::Error for MyErr {}` | open |
+| P15 | std | `Option<&T>::cloned` (`copied` works) | `[1, 2].first().cloned()` | open |
+| P16 | std | `FromIterator` for `Result<V, E>` and `Option<V>` (collect stops at the first Err/None) | `iter.map(\|s\| s.parse::<i32>()).collect::<Result<Vec<_>, _>>()` | open |
+| P17 | std | `from_str_radix` on the integers | `i64::from_str_radix("ff", 16)` | open |
+| P18 | std | `str::escape_default` (and `escape_debug`) | `"a\"b".escape_default().to_string()` | open |
+| P19 | std (G25) | a closure or a fn item as a `Pattern` | `s.contains(\|c: char\| c.is_ascii_digit())`, `s.starts_with(char::is_whitespace)` | open (planned) |
+| P20 | std | Iterator `find_map`, `flatten`, `try_fold` | `(0..9).find_map(\|i\| if i > 3 { Some(i) } else { None })` | open |
+| P21 | std | `mem::take` (`replace` and `swap` work) | `std::mem::take(&mut s)` | open |
 
 Plan head: c281289.
