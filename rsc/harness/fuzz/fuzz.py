@@ -521,15 +521,13 @@ KNOWN = {
     # (M6, found/rsc-reject-bound-output) R of `F: Fn(A) -> R` with F not a closure literal;
     # gen.py binds those results to a typed local unless --known-triggers
     "bound-output": ("rsc-reject", r"trait bound `(\{closure\}|fn item \{[^}]*\}): Fn<|trait bound `_: fmt::"),
-    # (M7, found/rsc-reject-filtermap-map) a map, filter_map or flat_map after a filter_map
-    "filtermap-map": ("rsc-reject", r"trait bound `(Map|FlatMap|FilterMap)<.*FilterMap<.*: Iterator<"),
-    # (M7, found/rsc-reject-copied-adapter) an adapter, for or next() after copied()/cloned()
-    "copied-adapter": ("rsc-reject", r"no method named `\w+` found for `\w+<_>`"),
-    # (M7, found/rsc-reject-for-projection, G26) an adapter's item `_` in a for loop or it.next()
-    "for-projection": ("rsc-reject", r"`\w+<.*>` is not an iterator|type `_` cannot be dereferenced|: IntoIterator<"),
-    # (M7, found/rsc-reject-adapter-item) a closure parameter after an adapter
-    "adapter-item": ("rsc-reject", r"trait bound `\w+<.*: Iterator<|expected `_`, found a reference"
-                                   r"|no method named `\w+` found for `\w+<"),
+    # (M7 at 20f1deb, not reduced: the coordinator's) for x in &mut v / v: &mut Vec, &mut [T; N]
+    "for-mut-vec": ("rsc-reject", r"`&mut [^`]*` is not an iterator"),
+    # (M7, found/rsc-reject-for-projection) a for loop over an adapter holding a closure
+    "for-projection": ("rsc-reject", r"`\w+<.*>` is not an iterator|: IntoIterator<"),
+    # (M7, found/rsc-reject-adapter-item) a closure parameter after an adapter, dereferenced or
+    # bound by a reference pattern
+    "adapter-item": ("rsc-reject", r"type `_` cannot be dereferenced|expected `_`, found a reference"),
 }
 SKIP_KNOWN = True
 # rsc's documented limits, not bugs: counted, never reported
@@ -645,6 +643,8 @@ def main(argv):
     ap.add_argument("--conv", action="store_true", help="Default, From/Into, ? through a From error conversion")
     ap.add_argument("--m6", action="store_true", help="closures: captures, Fn/FnMut/FnOnce through generics, drop order")
     ap.add_argument("--m7", action="store_true", help="iterators, sorts, HashMap (implies --m6)")
+    ap.add_argument("--num", action="store_true", help="the primitive types' methods: wrapping, checked, pow, euclid, floats, chars")
+    ap.add_argument("--enums", action="store_true", help="more enums, Options and Results (values and returns); enums of up to two words")
     ap.add_argument("--node-max", type=int, default=None,
                     help="nodes in one expression (gen.py NODE_MAX, 400); 0: no bound, huge functions")
     ap.add_argument("--compile-only", action="store_true",
@@ -716,16 +716,17 @@ def fuzz(a, runner):
         b = a.batch if a.n is None else min(a.batch, a.n - done)
         seeds = list(range(seed, seed + b))
         seed += b
-        opts = "--size %s%s%s%s%s%s%s%s%s%s%s%s%s (gen.py of %s)" % (
+        opts = "--size %s%s%s%s%s%s%s%s%s%s%s%s%s%s%s (gen.py of %s)" % (
             a.size, "" if a.hazard is None else " --hazard %s" % a.hazard, " --m5" if a.m5 else "",
             "" if a.drop is None else " --drop %d" % a.drop, " --qpath" if a.qpath else "",
             " --clone" if a.clone else "", " --eq" if a.eq else "", " --ord" if a.ord else "", " --heap" if a.heap else "", " --conv" if a.conv else "",
-            " --m6" if a.m6 else "", " --m7" if a.m7 else "", " --known-triggers" if a.known_triggers else "", rev)
+            " --m6" if a.m6 else "", " --m7" if a.m7 else "", " --num" if a.num else "", " --enums" if a.enums else "",
+            " --known-triggers" if a.known_triggers else "", rev)
         if a.node_max is not None:
             opts = opts.replace(" (gen.py", " --node-max %d (gen.py" % a.node_max)
         srcs = {s: gen.Gen(s, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
                            a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv,
-                           node_max=a.node_max, m6=a.m6, m7=a.m7).generate() for s in seeds}
+                           node_max=a.node_max, m6=a.m6, m7=a.m7, num=a.num, enums=a.enums).generate() for s in seeds}
         tb = time.time()
         for attempt in range(4):
             try:

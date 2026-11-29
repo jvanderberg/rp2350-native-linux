@@ -399,10 +399,184 @@ macro_rules! scenarios {
     };
 }
 
+
+/// Drops with a log (vec IntoIter's drop order in a Zip).
+pub struct D(pub u32);
+impl Drop for D {
+    fn drop(&mut self) {
+        log(format!("d{}", self.0));
+    }
+}
+
+/// Zip's laziness, against core's TrustedRandomAccess and TrustedLen
+/// specializations: each side's kind (`side!`), length and consumer; the
+/// sides log each item they make, so an extra `next` on the longer side
+/// shows. (Z's fuzz repro: wrong-output-zip-extra-next.)
+macro_rules! zips {
+    () => {
+        pub fn lg(t: char, x: u32) -> u32 {
+            super::log(format!("{}{}", t, x));
+            x
+        }
+
+        pub fn vecu(lo: u32, n: u32) -> Vec<u32> {
+            let mut v = Vec::new();
+            for i in 0..n {
+                v.push(lo + i);
+            }
+            v
+        }
+
+        pub fn vecd(lo: u32, n: u32) -> Vec<super::D> {
+            let mut v = Vec::new();
+            for i in 0..n {
+                v.push(super::D(lo + i));
+            }
+            v
+        }
+
+        macro_rules! side {
+            ($k:expr, $lo:expr, $n:expr, $t:expr, |$it:ident| $body:expr) => {
+                match $k {
+                    0 => { let $it = rng($lo, $lo + $n); $body }
+                    1 => { let $it = rng($lo, $lo + $n).map(move |x: u32| lg($t, x)); $body }
+                    2 => { let d = vecu($lo, $n); let $it = sl(&d).map(move |x: &u32| lg($t, *x)); $body }
+                    3 => { let $it = vecu($lo, $n).into_iter().map(move |x: u32| lg($t, x)); $body }
+                    4 => { let $it = vecd($lo, $n).into_iter().map(move |d: super::D| lg($t, d.0)); $body }
+                    5 => { let $it = rng($lo, $lo + $n).map(move |x: u32| lg($t, x)).enumerate().map(|p: (usize, u32)| p.1 + p.0 as u32); $body }
+                    6 => { let $it = rng($lo, $lo + $n + 2).map(move |x: u32| lg($t, x)).skip(2); $body }
+                    7 => { let $it = rng($lo, $lo + $n + 2).map(move |x: u32| lg($t, x)).take($n as usize); $body }
+                    8 => { let $it = rng($lo, $lo + 1).chain(rng($lo + 1, $lo + $n)).map(move |x: u32| lg($t, x)); $body }
+                    9 => { let $it = rng($lo, $lo + $n + 1).map(move |x: u32| lg($t, x)).filter(|x: &u32| *x % 5 != 4); $body }
+                    10 => { let $it = rng64($lo as u64, ($lo + $n) as u64).map(move |x: u64| lg($t, x as u32)); $body }
+                    _ => { let d = vecu($lo, $n); let $it = sl(&d).copied().map(move |x: u32| lg($t, x)); $body }
+                }
+            };
+        }
+
+        /// The kinds that are DoubleEnded and ExactSize (no chain, filter
+        /// or Range<u64>).
+        macro_rules! side_de {
+            ($k:expr, $lo:expr, $n:expr, $t:expr, |$it:ident| $body:expr) => {
+                match $k {
+                    0 => { let $it = rng($lo, $lo + $n); $body }
+                    1 => { let $it = rng($lo, $lo + $n).map(move |x: u32| lg($t, x)); $body }
+                    2 => { let d = vecu($lo, $n); let $it = sl(&d).map(move |x: &u32| lg($t, *x)); $body }
+                    3 => { let $it = vecu($lo, $n).into_iter().map(move |x: u32| lg($t, x)); $body }
+                    4 => { let $it = vecd($lo, $n).into_iter().map(move |d: super::D| lg($t, d.0)); $body }
+                    5 => { let $it = rng($lo, $lo + $n).map(move |x: u32| lg($t, x)).enumerate().map(|p: (usize, u32)| p.1 + p.0 as u32); $body }
+                    6 => { let $it = rng($lo, $lo + $n + 2).map(move |x: u32| lg($t, x)).skip(2); $body }
+                    7 => { let $it = rng($lo, $lo + $n + 2).map(move |x: u32| lg($t, x)).take($n as usize); $body }
+                    // (no Copied: std-lite's isn't DoubleEnded, G10)
+                    _ => { let d = vecu($lo, $n + 1); let $it = sl(&d).map(move |x: &u32| lg($t, *x)).skip(1); $body }
+                }
+            };
+        }
+
+        pub fn consume<A: Iterator<Item = u32>, B: Iterator<Item = u32>>(c: u32, a: A, b: B) -> String {
+            let mut z = a.zip(b);
+            let r = match c {
+                0 => {
+                    let mut s = String::new();
+                    while let Some(p) = z.next() {
+                        s.push_str(&format!("{:?}", p));
+                    }
+                    s
+                }
+                1 => format!("{:?}", z.nth(1)),
+                2 => format!("{:?}", z.nth(5)),
+                3 => format!("{:?}", z.last()),
+                4 => format!("{}", z.fold(0, |s: u32, p: (u32, u32)| s + p.0 * 10 + p.1)),
+                5 => format!("{}", z.count()),
+                6 => {
+                    z.for_each(|p: (u32, u32)| super::log(format!("p{}:{}", p.0, p.1)));
+                    String::new()
+                }
+                7 => format!("{}", z.map(|p: (u32, u32)| p.0 + p.1).sum::<u32>()),
+                8 => format!("{:?}", z.map(|p: (u32, u32)| p.0 + p.1).max()),
+                9 => format!("{:?}", z.collect::<Vec<(u32, u32)>>()),
+                10 => {
+                    let x = z.next();
+                    format!("{:?} {:?}", x, z.size_hint())
+                }
+                11 => format!("{}", z.map(|p: (u32, u32)| p.0).count()),
+                12 => format!("{}", z.enumerate().count()),
+                13 => format!("{}", z.filter(|p: &(u32, u32)| p.0 % 2 == 0).count()),
+                14 => format!("{:?}", z.position(|p: (u32, u32)| p.1 == 99)),
+                15 => format!("{}", z.skip(1).count()),
+                _ => format!("{:?}", z.min()),
+            };
+            format!("{} [{}]", r, super::take_log())
+        }
+
+        pub fn consume_back<A: DoubleEndedIterator<Item = u32> + ExactSizeIterator, B: DoubleEndedIterator<Item = u32> + ExactSizeIterator>(c: u32, a: A, b: B) -> String {
+            let mut z = a.zip(b);
+            let r = match c {
+                0 => {
+                    let x = z.next_back();
+                    let y = z.next_back();
+                    format!("{:?} {:?} {:?}", x, y, z.size_hint())
+                }
+                1 => format!("{:?}", z.rev().next()),
+                2 => {
+                    let x = z.next();
+                    let y = z.next_back();
+                    let w = z.next();
+                    format!("{:?} {:?} {:?}", x, y, w)
+                }
+                3 => {
+                    while z.next().is_some() {}
+                    format!("{:?}", z.next_back())
+                }
+                _ => format!("{}", z.rev().count()),
+            };
+            format!("{} [{}]", r, super::take_log())
+        }
+
+        pub fn zip_runs() -> Vec<String> {
+            let mut out = Vec::new();
+            let lens = [0u32, 3, 7];
+            for ka in 0..12u32 {
+                for kb in 0..12u32 {
+                    for la in lens {
+                        for lb in lens {
+                            for c in 0..17u32 {
+                                let r = side!(ka, 1, la, 'a', |a| side!(kb, 10, lb, 'b', |b| consume(c, a, b)));
+                                out.push(format!("{} {} {} {} {}: {} end[{}]", ka, kb, la, lb, c, r, super::take_log()));
+                            }
+                            if ka < 9 && kb < 9 {
+                                for c in 0..5u32 {
+                                    let r = side_de!(ka, 1, la, 'a', |a| side_de!(kb, 10, lb, 'b', |b| consume_back(c, a, b)));
+                                    out.push(format!("{} {} {} {} back{}: {} end[{}]", ka, kb, la, lb, c, r, super::take_log()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Z's repro
+            let r = rng(1, 8).map(|x: u32| lg('f', x)).zip(rng(10, 13)).count();
+            out.push(format!("repro {} [{}]", r, super::take_log()));
+            out
+        }
+    };
+}
+
 /// Over core's and std's.
 mod c {
     use std::collections::HashMap;
     scenarios!();
+
+    pub fn rng(a: u32, b: u32) -> std::ops::Range<u32> {
+        a..b
+    }
+    pub fn rng64(a: u64, b: u64) -> std::ops::Range<u64> {
+        a..b
+    }
+    pub fn sl(v: &[u32]) -> std::slice::Iter<'_, u32> {
+        v.iter()
+    }
+    zips!();
 }
 
 /// Over std-lite's: its traits, Option, Result, Vec, HashMap and the slice
@@ -416,7 +590,20 @@ mod s {
     #[allow(unused_imports)]
     use stdlite::slice::SliceExt;
     use stdlite::vec::Vec;
+    #[allow(unused_imports)]
+    use stdlite::iter::IntoIterator;
     scenarios!();
+
+    pub fn rng(a: u32, b: u32) -> stdlite::iter::Range<u32> {
+        stdlite::iter::Range { start: a, end: b }
+    }
+    pub fn rng64(a: u64, b: u64) -> stdlite::iter::Range<u64> {
+        stdlite::iter::Range { start: a, end: b }
+    }
+    pub fn sl(v: &[u32]) -> stdlite::slice::Iter<'_, u32> {
+        stdlite::slice::SliceExt::iter(v)
+    }
+    zips!();
 }
 
 fn main() {
@@ -467,5 +654,12 @@ fn main() {
         std::cmp::Ordering::Less
     });
     assert_eq!(take_log(), "");
+    // Zip's laziness
+    let (a, b) = (c::zip_runs(), s::zip_runs());
+    assert_eq!(a.len(), b.len());
+    for i in 0..a.len() {
+        assert_eq!(a[i], b[i], "zip case {}", i);
+        n += 1;
+    }
     println!("closure_check: {} cases", n);
 }

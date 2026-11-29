@@ -5,6 +5,8 @@
 #![no_std]
 
 extern crate alloc;
+/// For the 3.5.2 intrinsics' host shim (stdin, stdout, args) only.
+extern crate std;
 
 /// rsc's compiler-provided `format!`, into std-lite's String (through
 /// core's `fmt::Write`, host/impls.rs). Here, before the modules, so their
@@ -27,8 +29,14 @@ pub mod cell;
 #[path = "../collections.rs"]
 pub mod collections;
 // (`fmt.rs` is rsc-only: this crate's fmt is core's, fmt.rs below.)
+#[path = "../env.rs"]
+pub mod env;
+#[path = "../fs.rs"]
+pub mod fs;
 #[path = "../hash.rs"]
 pub mod hash;
+#[path = "../io.rs"]
+pub mod io;
 #[path = "../iter.rs"]
 pub mod iter;
 #[path = "../mem.rs"]

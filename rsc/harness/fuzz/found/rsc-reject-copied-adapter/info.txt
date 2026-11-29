@@ -1,6 +1,0 @@
-class: rsc-reject
-signature: error[EN]: no method named `take` found for `Take<_>` in the current scope (and the other sigs.txt lines)
-seed: 7400048 --size 1.0 --clone --eq --ord --heap --conv --m7 --known-triggers (gen.py of 05985f1)
-detail: w.iter().copied().take(2).count(): error[E0599]: no method named `count` found for `Take<_>` in the current scope
-Hand-reduced (repro.rs). gen.py keeps copied()/cloned() only right before a consumer
-and writes .map(|y: &E| *y) elsewhere unless --known-triggers. Known bug copied-adapter.

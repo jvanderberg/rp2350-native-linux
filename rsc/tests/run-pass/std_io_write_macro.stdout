@@ -1,0 +1,8 @@
+"1-two\n007\nn=5   10|ab |Some(5)\n"
+lock 1 stdout 2
+[0][1][2]
+line 1
+n=9   18|ab |Some(9)
+err BrokenPipe broken pipe
+err WriteZero failed to write whole buffer
+left 0

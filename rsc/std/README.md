@@ -24,6 +24,9 @@ implicit prelude. rsc embeds `std/*.rs` and never reads `host/`. Owner: workstre
 | `slice.rs` | `SliceExt<T>` for `[T]`: `first`, `last`, `first_mut`, `last_mut`, `get`, `get_mut`, `swap`, `reverse`, `split_at`, `sort_by`, `sort_by_key`, `iter`, `iter_mut` (`std::slice::{Iter, IterMut}`, rustc's (ptr, end) pairs, and IntoIterator for `&[T]`, `&mut [T]`). `SliceCopyExt<T>` (`T: Copy`): `to_vec`, `fill`, `copy_from_slice` |
 | `num.rs` | `FromStr` for the ints and `ParseIntError`; 3.6's integer methods: `IntExt` (all ten types: `pow`, `abs_diff`, the `checked_`/`wrapping_`/`saturating_`/`overflowing_` add, sub and mul, `checked_div`, `checked_rem`, `div_euclid`, `rem_euclid`, `count_ones`, `leading_zeros`, `trailing_zeros`), `SignedExt` (`abs`, `signum`, `is_positive`, `is_negative`), `UnsignedExt` (`is_power_of_two`), one body each over a u64 "raw" form; `FloatExt` for f32 and f64 (`abs`, `min`, `max` as libm's fmin/fmax, `floor`, `ceil`, `round`, `trunc` on the bits, `signum`, `is_nan`, `powi` as compiler-rt's); overflow and divide panics with rustc's messages |
 | `str.rs` | `StrExt` for `str`: `is_char_boundary`, `starts_with`, `ends_with`, `find`, `contains`, `trim`, `trim_start`, `trim_end`, `eq_ignore_ascii_case`, `to_ascii_uppercase`, `to_ascii_lowercase`, `repeat`, `to_owned` (`&str` patterns only); UTF-8 helpers. `CharExt` for `char` (3.6): `is_digit`, `to_digit`, `from_digit`, `is_alphabetic`, `is_numeric`, `is_alphanumeric`, `is_whitespace`, `is_uppercase`, `is_lowercase` (rustc 1.97's Unicode tables, as runs), the `is_ascii_*` family, `to_ascii_uppercase`/`lowercase`, `len_utf8` |
+| `io.rs` | `Error` (`from_raw_os_error`, `raw_os_error`, `kind`, `From<ErrorKind>`, Display and Debug as rustc's), `ErrorKind` (rustc 1.97's 42 variants and Linux errno mapping), `Result<T>`; `Read` (`read`, `read_to_end`, `read_to_string`), `BufRead` (`fill_buf`, `consume`, `read_until`, `read_line`, `lines`), `Write` (`write`, `flush`, `write_all`), each also for `&mut` (core's forwards); Read and BufRead for `&[u8]`, Write for `Vec<u8>`; `Lines`; `stdin()` (`Stdin`: `read_line`, `lines`, `lock`; `StdinLock`), `stdout()` (`Stdout`, `lock`, `StdoutLock`), `stderr()`; `BufReader` (8 KiB), `BufWriter` (8 KiB, flushes on drop); `read_to_string(r)`; `FmtAdapter` for contract 3.5.3's `write!` hook |
+| `fs.rs` | `File` (`open`, `create`, Read, Write, Drop closes), `read_to_string`, `read`, `write`, `remove_file`; paths take `P: AsPath` (`&str`, `String`, `&String`) and contents `C: AsBytes` (`&str`, `String`, `&String`, `&[u8]`, `Vec<u8>`, `&Vec<u8>`); a NUL in a path is rustc's InvalidInput, without a call |
+| `env.rs` | `args()`: `Args`, an Iterator (DoubleEnded, ExactSize) of `String`s; one that isn't UTF-8 panics as rustc's |
 | `prelude.rs` | `Box`, `Vec`, `String`, `Option`/`Some`/`None`, `Result`/`Ok`/`Err`, `drop`, `ToString`, the extension traits |
 | `host/` | rustc only, never embedded: `lib.rs` (the `stdlite` crate root, core's trait modules, `vec!` as rsc lowers it, and `format!` into std-lite's String), `intrinsics.rs` (the shim), `fmt.rs` (core::fmt), `impls.rs` (host trait impls, String as `format!`'s sink) |
 
@@ -39,8 +42,13 @@ Each iterator method visits the elements rustc's does, in the same order,
 and is as lazy (std-tests/host/iter_check.rs compares every next/next_back
 call a logging source sees). Vec's capacity after `collect` and `extend`
 is rustc's too: `Iterator::__rsc_spec()` (not core's) stands in for
-core's TrustedLen and TrustedRandomAccess specializations. Known
-differences:
+core's TrustedLen and TrustedRandomAccess specializations. So does Zip's
+laziness (rustc 1.97's set: slice iterators, ranges no wider than usize,
+and Map, Enumerate, Skip, Copied, Cloned and Zip over them are TRA; two TRA
+sides stop at the shorter's length, two TrustedLen sides fold exactly that
+many pairs), and count, last, for_each, max, min, sum, product and the
+collections' extend go through fold as core's do (closure_check compares
+Zip's calls over side kinds, lengths and consumers). Known differences:
 
 - Iteration order of HashMap and HashSet is std-lite's (FNV-1a, its own
   table), as is any hash value; there is no `capacity()`. Debug ignores
@@ -56,9 +64,18 @@ differences:
   comparisons than driftsort's. An ended flat_map inner iterator drops at
   once, as core's `next` does; core's `nth` and try_fold-based methods
   (`any`, `find`, ..) keep it until the next one replaces it.
+- `Range<u64>` and `Range<i64>` are ExactSizeIterators here (rustc's
+  aren't): one impl over every Step type until rsc falls back to i32 for
+  `(0..3).len()` (G30).
 - `impl Iterator for &mut I` is over `I: Iterator`, not core's `I:
   Iterator + ?Sized`: it passes on TrustedLen through `I::__rsc_spec()`,
   which needs `I: Sized`, and rsc has no unsized iterators.
+- No `Path`/`PathBuf` (rsc has no custom DSTs): fs's paths take std's
+  `AsPath`, so a user's own `P: AsRef<Path>` bound is "not supported"; and
+  no arrays as fs::write contents (`AsBytes for [u8; N]` needs const
+  generics, G3).
+- `write!`/`writeln!` into an io::Write needs contract 3.5.3's hook
+  (FmtAdapter is ready for it); until then rsc reports it not supported.
 - A panic inside std-lite (a sum's overflow, `map[&k]` without the key,
   `step_by(0)`) reports std-lite's location, where rustc's is in core.
 - Not yet, for rsc gaps (docs/rsc-m6-plan.md's G-numbers, marked at each
@@ -67,7 +84,7 @@ differences:
   ExactSizeIterator for Copied and Cloned (G10); `Extend<&T> for Vec<T>` (G9); `Hash for [T; N]` (G3, no
   const generics); flat_map's closure returns an Iterator, not any
   IntoIterator, and FlatMap's second parameter is the inner iterator's
-  type (G2, G18, G6); no DoubleEndedIterator for FilterMap (G19).
+  type (G2, G18, G6).
 
 ## The subset it uses
 
@@ -167,14 +184,20 @@ wrapper that glob-imports `stdlite::prelude` over std's. It compares
 stdout, status, and the panic location and message. It also checks that
 no heap block leaks; the shim catches double frees and size mismatches.
 `--bless` writes `NAME.stdout`/`NAME.outcome` in `rsc/tests/run-pass`'s
-format, ready for the step-4 corpus. `../std-tests/host/*.rs`
+format, ready for the step-4 corpus. Inputs are the harness's: `NAME.stdin`
+and `//@ run-args:`, each run in a fresh directory. Two directives:
+`//@ std-lite: oracle-only` runs a program as the oracle only (under rustc
+it would reach core's methods; a host check covers std-lite's), and
+`//@ std-lite: 32-bit-only` skips it (its output depends on usize's width,
+and the harness blesses it on 32 bits). `../std-tests/host/*.rs`
 test std-lite's methods against core's by path, which method syntax can't
-do under rustc: `ext_check.rs` the extension traits, `iter_check.rs` the
+do under rustc: `ext_check.rs` the extension traits (and `vec::__from_array`), `iter_check.rs` the
 iterators (thousands of random scenarios over a logging source, ZSTs,
 capacities), `hash_check.rs` Hash streams, FNV-1a and HashMap/HashSet
 against std's, `rc_check.rs` Rc/Weak counts and drop order against std's,
 `num_check.rs` the integer, float and char methods against core's,
 `closure_check.rs` the closure methods' calls, and their order, against
-core's and std's. `../std-tests/measure.py` gives the size. Hello's analysis
+core's and std's (and Zip's over its specializations), `io_check.rs` io,
+fs and env against std's. `../std-tests/measure.py` gives the size. Hello's analysis
 heap peak: 363,725 bytes with std-lite at the Deref/Index impls (on plan
 ef40308; 359,115 before them).

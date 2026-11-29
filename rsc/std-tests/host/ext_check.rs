@@ -259,4 +259,32 @@ fn main() {
     }
     check_parse!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
     println!("ext_check ok");
+    // vec::__from_array (G3a's by-value array IntoIterator): the items
+    // moved, each dropped once, by the Vec
+    let a = [String::from("x"), String::from("yy"), String::from("zzz")];
+    let v = unsafe { stdlite::vec::__from_array(a.as_ptr(), 3) };
+    std::mem::forget(a);
+    assert_eq!((v.len(), v.capacity()), (3, 3));
+    assert_eq!((v[0].as_str(), v[1].as_str(), v[2].as_str()), ("x", "yy", "zzz"));
+    drop(v);
+    let e: [u8; 0] = [];
+    let v = unsafe { stdlite::vec::__from_array(e.as_ptr(), 0) };
+    assert_eq!((v.len(), v.capacity()), (0, 0));
+    let z = [(), (), ()];
+    let v = unsafe { stdlite::vec::__from_array(z.as_ptr(), 3) };
+    assert_eq!(v.len(), 3);
+    let drops = std::rc::Rc::new(std::cell::Cell::new(0));
+    struct Dr(std::rc::Rc<std::cell::Cell<u32>>);
+    impl Drop for Dr {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+    let d = [Dr(drops.clone()), Dr(drops.clone())];
+    let v = unsafe { stdlite::vec::__from_array(d.as_ptr(), 2) };
+    std::mem::forget(d);
+    assert_eq!(drops.get(), 0);
+    drop(v);
+    assert_eq!(drops.get(), 2);
+
 }
