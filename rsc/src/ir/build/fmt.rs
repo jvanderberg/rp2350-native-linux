@@ -495,7 +495,10 @@ impl<'a> B<'a> {
                 let sr = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, place), p.str_ref, span);
                 self.rt(RtFn::FmtStr, alloc::vec![w, s, Operand::Move(Place::local(sr))], span)
             }
-            TyKind::Ref(_, inner) if !matches!(self.s.tcx.kind(inner), TyKind::Slice(_)) => {
+            // `&T` (T a parameter, maybe `?Sized`) is formatted as itself:
+            // a thin pointer to the reference, the marker at `&T`, since a
+            // pointer to `*x` would lose an unsized T's metadata (bug 20)
+            TyKind::Ref(_, inner) if !matches!(self.s.tcx.kind(inner), TyKind::Slice(_) | TyKind::Param(_)) => {
                 return self.fmt_value(tgt, proj(&place, Proj::Deref), inner, debug, ret, span);
             }
             TyKind::Int(it) => {
