@@ -1,0 +1,4 @@
+790018 --size 1.0 --m5 --drop 1 --clone --eq --ord (gen.py of 4771f51)
+790023 --size 1.0 --m5 --drop 1 --clone --eq --ord (gen.py of 4771f51)
+790052 --size 1.0 --m5 --drop 1 --clone --eq --ord (gen.py of 4771f51)
+790072 --size 1.0 --m5 --drop 1 --clone --eq --ord (gen.py of 4771f51)
