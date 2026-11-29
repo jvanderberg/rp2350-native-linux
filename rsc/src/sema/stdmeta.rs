@@ -117,7 +117,7 @@ impl Sema {
                 FnSrc::DropGlue(t) => (8, t.0, 0),
                 FnSrc::Entry => (9, 0, 0),
                 FnSrc::Instance => (10, 0, 0),
-                FnSrc::Intrinsic(_) => (11, 0, 0),
+                FnSrc::Intrinsic(k) => (11, 0, k as u32),
                 FnSrc::Clone(t) => (12, t.0, 0),
                 FnSrc::Default(t) => (13, t.0, 0),
                 FnSrc::From(t, u) => (14, t.0, u.0),
@@ -441,7 +441,7 @@ impl Sema {
             self.mods.push(ModInfo { scope, parent, path, file });
         }
         let n = d.n();
-        for i in 0..n {
+        for _ in 0..n {
             let (k, a, b) = (d.u(), d.u(), d.u());
             let ta = d.ty_of(a);
             let src = match k {
@@ -456,8 +456,8 @@ impl Sema {
                 8 => FnSrc::DropGlue(ta),
                 9 => FnSrc::Entry,
                 10 => FnSrc::Instance,
-                11 => match self.tcx.fns.get(i).and_then(|f| stdsrc::intr_of(self.sy.get(f.name))) {
-                    Some(k) => FnSrc::Intrinsic(k),
+                11 => match stdsrc::INTRS.get(b as usize) {
+                    Some(&k) => FnSrc::Intrinsic(k),
                     None => {
                         d.fail();
                         FnSrc::User

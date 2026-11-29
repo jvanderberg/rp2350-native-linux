@@ -388,7 +388,8 @@ pub fn panic_unwrap_err_ok<T: Debug>(t: &T) -> ! { loop {} }
 pub fn panic_expect_err<E: Debug>(msg: &str, e: &E) -> ! { loop {} }
 ";
 
-/// The intrinsics, by name.
+/// The intrinsics, by name (`intr_of`); std.rmeta has each by its index
+/// in `INTRS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intr {
     SizeOf,
@@ -412,6 +413,13 @@ pub enum Intr {
     PanicExpectErr,
 }
 
+/// Every `Intr`, at its discriminant.
+pub static INTRS: [Intr; 19] = {
+    use Intr::*;
+    [SizeOf, AlignOf, Forget, PtrRead, PtrWrite, PtrAdd, SliceFromRawParts, SliceFromRawPartsMut, StrFromUtf8Unchecked, CharFromU32Unchecked, Alloc, Realloc, Dealloc, PanicStr, PanicBounds, PanicUnwrapNone, PanicUnwrapErr, PanicUnwrapErrOk, PanicExpectErr]
+};
+
+#[cfg(not(feature = "board"))]
 pub fn intr_of(name: &[u8]) -> Option<Intr> {
     Some(match name {
         b"size_of" => Intr::SizeOf,

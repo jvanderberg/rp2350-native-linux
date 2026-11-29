@@ -1969,3 +1969,13 @@ fn track_caller_impl() {
     assert_eq!(codes(&std::format!("{v}fn main() {{ let _: fn(V, V) -> V = <V as Add>::add; }}")), ["-"]);
     assert_eq!(codes(&std::format!("{v}fn main() {{ let _: fn(V, V) -> V = V::add; }}")), ["-"]);
 }
+
+/// std.rmeta has each intrinsic by its index in INTRS: every one there, at
+/// its discriminant.
+#[test]
+fn intrs_by_discriminant() {
+    for (i, &k) in super::stdsrc::INTRS.iter().enumerate() {
+        assert_eq!(k as usize, i, "{:?}", k);
+    }
+    assert_eq!(super::stdsrc::Intr::PanicExpectErr as usize, super::stdsrc::INTRS.len() - 1);
+}
