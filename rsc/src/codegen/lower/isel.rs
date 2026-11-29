@@ -1848,6 +1848,22 @@ impl<'a, 't> Sel<'a, 't> {
                 self.push(I::Mul { rd, rn: ra, rm: rb });
                 norm = true;
             }
+            // unsigned, by a power of two: a shift, a mask
+            BinOp::Div | BinOp::Rem if !s && self.imm_of(b).is_some_and(is_pow2) => {
+                let n = self.imm_of(b).unwrap_or(1);
+                let ra = self.reg(a)?;
+                if op == BinOp::Div && n == 1 {
+                    self.push(I::Copy { rd, rs: ra });
+                } else if op == BinOp::Div {
+                    self.push(I::Shift { k: ShiftKind::Lsr, s: false, rd, rm: ra, n: n.trailing_zeros() as u8 });
+                } else if enc::dp_imm_ok(Dp::And, Flags::Keep, n - 1) {
+                    self.push(I::Dp { op: Dp::And, s: false, rd, rn: ra, b: B2::Imm(n - 1) });
+                } else {
+                    let m = self.v();
+                    self.push(I::Imm { rd: m, v: n - 1 });
+                    self.push(I::Dp { op: Dp::And, s: false, rd, rn: ra, b: B2::R(m) });
+                }
+            }
             BinOp::Div | BinOp::Rem => {
                 let ra = self.reg(a)?;
                 let rb = self.reg(b)?;
@@ -2097,6 +2113,33 @@ impl<'a, 't> Sel<'a, 't> {
                     (_, true) => ShiftKind::Asr,
                     _ => ShiftKind::Lsr,
                 };
+                // a constant amount below the width: no check, no mask
+                if let Some(n) = self.imm_of(b).filter(|&n| n < bits) {
+                    let flag = match ovf {
+                        Ovf::Branch(_) => None,
+                        Ovf::Flag => {
+                            let z = self.v();
+                            self.push(I::Imm { rd: z, v: 0 });
+                            Some(z)
+                        }
+                    };
+                    if size <= 4 {
+                        let ra = self.reg(a)?;
+                        let rd = self.v();
+                        if n == 0 {
+                            self.push(I::Copy { rd, rs: ra });
+                        } else {
+                            self.push(I::Shift { k, s: false, rd, rm: ra, n: n as u8 });
+                        }
+                        if k == ShiftKind::Lsl {
+                            self.norm(rd, t);
+                        }
+                        return Ok(Res { lo: rd, hi: rd, flag });
+                    }
+                    let (a0, a1) = self.reg2(a)?;
+                    let (lo, hi) = self.shift64_const(k, a0, a1, n);
+                    return Ok(Res { lo, hi, flag });
+                }
                 let (b0, b1) = self.reg2(b)?;
                 // the amount's check first
                 let flag = match ovf {
