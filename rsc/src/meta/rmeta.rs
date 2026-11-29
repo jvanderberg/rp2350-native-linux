@@ -336,6 +336,14 @@ fn put_fn(o: &mut Vec<u8>, f: &FnDef) {
         pairs(o, &r.bounds);
         u32s(o, &r.elided);
         pairs(o, &r.param_bounds);
+        match &r.self_ty {
+            None => o.push(0),
+            Some((t, slots)) => {
+                o.push(1);
+                leb::u(o, t.0 as u64);
+                u32s(o, slots);
+            }
+        }
     }
     span(o, f.span);
     leb::u(o, f.file.0 as u64);
@@ -824,7 +832,15 @@ fn get_fn(r: &mut Rd, m: &Remap) -> R<FnDef> {
         let bounds = get_pairs(r)?;
         let elided = get_u32s(r)?;
         let param_bounds = get_pairs(r)?;
-        Some(SigRegions { count, refs, bounds, elided, param_bounds })
+        let self_ty = match r.byte()? {
+            0 => None,
+            1 => {
+                let t = m.ty(r.u32()?)?;
+                Some((t, get_u32s(r)?))
+            }
+            _ => return Err(bad(Error::Corrupt)),
+        };
+        Some(SigRegions { count, refs, bounds, elided, param_bounds, self_ty })
     } else {
         None
     };
