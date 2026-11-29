@@ -206,8 +206,9 @@ class Ctx:
 
 
 class Gen:
-    def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None):
+    def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False):
         self.r = random.Random(seed)
+        self.qpath = qpath  # <T as Trait>::f (rsc: "a qualified path is not supported")
         self.drop = random.Random(seed ^ 0x5eed).random() < 0.5 if drop is None else drop
         # nesting: expression depth, loop nesting (a separate stream keeps the other choices per seed)
         dr = random.Random(seed ^ 0xdee9)
@@ -701,7 +702,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
                 return "%s.twice()" % v.name, v.opaque
             if form == 2:
                 return "Val::val(&%s)" % v.name, v.opaque
-            if form == 3:
+            if form == 3 and self.qpath:
                 return "<%s as Val>::twice(&%s)" % (self.p.rs(v.ty), v.name), v.opaque
             return "(&%s).val()" % v.name, v.opaque
         if c == "total":
@@ -747,7 +748,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         if c == "make":
             x = self.opaque_operand("u32", env, ctx)
             n = x if x else str(self.r.randint(0, 99999))
-            return ("<%s as Make>::make(%s)" % (ts, n) if self.chance(0.5) else "%s::make(%s)" % (ts, n)), bool(x)
+            return ("<%s as Make>::make(%s)" % (ts, n) if self.qpath and self.chance(0.5) else "%s::make(%s)" % (ts, n)), bool(x)
         return None
 
     def gen_globals(self):
@@ -2524,8 +2525,9 @@ def main(argv):
     ap.add_argument("--hazard", type=float, default=None)
     ap.add_argument("--m5", action="store_true")
     ap.add_argument("--drop", type=int, default=None, help="1: non-Copy types and moves, 0: none (default: per seed)")
+    ap.add_argument("--qpath", action="store_true", help="with --m5: qualified paths <T as Trait>::f")
     a = ap.parse_args(argv[1:])
-    sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop)).generate())
+    sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath).generate())
 
 
 if __name__ == "__main__":

@@ -1,0 +1,7 @@
+class: rsc-unsupported
+signature: error: a qualified path is not supported in rsc
+seed: 600000 --size 1.0 --m5 --drop 0 (gen.py of 59515ed)
+detail: /Users/joshv/.t3/worktrees/rp2350-native-linux/rsc-fuzz-0192b7fffedd234b/rsc/target/harness/fuzz-13456-913294043-109/src/m.rs:16:101: error: a qualified path is not supported in rsc
+--- rsc stderr
+/Users/joshv/.t3/worktrees/rp2350-native-linux/rsc-fuzz-0192b7fffedd234b/rsc/target/harness/fuzz-13456-913294043-109/src/m.rs:16:101: error: a qualified path is not supported in rsc
+

@@ -82,6 +82,8 @@ class EnvError(Exception):
 
 
 ENV_ERR = re.compile(r"could not write|No space left|Permission denied|Read-only file system")
+# qemu itself failing (a truncated executable from a full disk), not the program
+QEMU_ERR = re.compile(r"^qemu-arm: |Error while loading|Exec format error|cannot execute", re.M)
 
 
 class Container:
@@ -185,6 +187,10 @@ class Runner:
                     r["cand_run"] = compare.run_result(base)
                     r["cand_lerr"] = compare.read(base + ".lerr")
                     if r["cand_lerr"] and ENV_ERR.search(r["cand_lerr"]):
+                        bad += 1
+                    cerr = compare.read(base + ".stderr") or ""
+                    if r["cand_run"] and (ENV_ERR.search(cerr) or QEMU_ERR.search(cerr)):
+                        r["cand_lerr"] = cerr
                         bad += 1
                 if bad:
                     raise EnvError("%d links failed in the container: %s" % (bad, next(
@@ -373,6 +379,7 @@ def main(argv):
     ap.add_argument("--hazard", type=float, default=None)
     ap.add_argument("--m5", action="store_true")
     ap.add_argument("--drop", type=int, default=None, help="1: non-Copy types, moves and Drop in every program, 0: none (default: half)")
+    ap.add_argument("--qpath", action="store_true", help="with --m5: qualified paths (unsupported in rsc so far)")
     ap.add_argument("--no-reduce", action="store_true")
     ap.add_argument("--max-reduce", type=int, default=20, help="reductions per session")
     ap.add_argument("--reduce", metavar="FILE")
@@ -424,9 +431,9 @@ def fuzz(a, runner):
         b = a.batch if a.n is None else min(a.batch, a.n - done)
         seeds = list(range(seed, seed + b))
         seed += b
-        opts = "--size %s%s%s%s (gen.py of %s)" % (a.size, "" if a.hazard is None else " --hazard %s" % a.hazard, " --m5" if a.m5 else "",
-                                                 "" if a.drop is None else " --drop %d" % a.drop, rev)
-        srcs = {s: gen.Gen(s, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop)).generate() for s in seeds}
+        opts = "--size %s%s%s%s%s (gen.py of %s)" % (a.size, "" if a.hazard is None else " --hazard %s" % a.hazard, " --m5" if a.m5 else "",
+                                                   "" if a.drop is None else " --drop %d" % a.drop, " --qpath" if a.qpath else "", rev)
+        srcs = {s: gen.Gen(s, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath).generate() for s in seeds}
         tb = time.time()
         for attempt in range(4):
             try:
