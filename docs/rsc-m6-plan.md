@@ -367,6 +367,34 @@ Test name prefixes:
 - `cg_io_` (C, for the runtime);
 - S's tests for the write! hook use `io_`.
 
+### 3.6 Methods on the primitive types (G4, L)
+
+Added 2026-11-29. Integer, char and float methods (`x.abs()`, `n.pow(2)`,
+`a.checked_add(b)`, `c.is_digit(10)`) go in std the way `str`'s already
+do: as prelude extension traits (see `StrExt` in std/str.rs), not as
+inherent impls. That needs no compiler hook. Where several types share a
+method, one generic helper does the work, to keep std.rmeta small.
+- **Integers, all ten types:**
+  - abs (signed), pow, signum, is_positive and is_negative, abs_diff;
+  - checked_, wrapping_, saturating_ and overflowing_ forms of add, sub
+    and mul, plus checked_div and checked_rem;
+  - rem_euclid and div_euclid;
+  - count_ones, leading_zeros, trailing_zeros, is_power_of_two;
+  - min, max and clamp, if Ord doesn't already provide them.
+- **char:** is_digit, to_digit, is_alphabetic, is_numeric,
+  is_alphanumeric, is_whitespace, is_uppercase and is_lowercase, the
+  is_ascii_* family, to_ascii_uppercase and to_ascii_lowercase, len_utf8.
+- **f32 and f64:** whatever can be written exactly in Rust: abs, min, max,
+  floor, ceil, round, trunc, signum, powi, is_nan. sqrt, powf and the
+  transcendental functions need libm in the runtime, so they're a later
+  item.
+- **The rule:** each method's results, including overflow and NaN
+  behaviour, match rustc's, checked by a host comparison.
+- **For S, if needed:** associated-fn paths such as `i32::abs(x)` and
+  `char::from_digit(d, 10)` need path resolution through a trait on a
+  primitive. If rsc rejects them, that's a gap for S, not a reason to
+  change std's shape.
+
 ## 4. Budgets (board text)
 
 M5 left 537 KiB of the 768 KiB budget used.
