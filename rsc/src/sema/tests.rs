@@ -1163,3 +1163,39 @@ fn std_sources_squeezed() {
     let cmp = core::str::from_utf8(super::stdsrc::CMP).unwrap();
     assert!(cmp.contains("\nfn partial_cmp(&self, other: &Rhs) -> Option<Ordering>;\n"), "{cmp}");
 }
+
+#[test]
+fn assoc_deref_index_errors() {
+    // associated types (as hidden trait parameters) and std::ops, with
+    // rustc's codes
+    let w = "use std::ops::{Deref, Index}; struct W(u8); impl Deref for W { type Target = u8; fn deref(&self) -> &u8 { &self.0 } }
+struct G; impl Index<usize> for G { type Output = u8; fn index(&self, _: usize) -> &u8 { &0 } }";
+    let with = |m: &str| std::format!("{w} fn main() {{ {m} }}");
+    assert!(codes(&with("let w = W(1); let _ = *w + 1; let g = G; let _ = g[0];")).is_empty());
+    // without DerefMut (IndexMut) a mutable use is through `deref`: borrowck's
+    let bck = |src: &str| -> Vec<String> {
+        let (c, d) = run(src);
+        let c = c.unwrap_or_else(|| panic!("{}", show(&d)));
+        let mut out = Vec::new();
+        for b in c.bodies.iter() {
+            for d in crate::borrowck::check_body(&c.tcx, b) {
+                if d.level == crate::diag::Level::Error {
+                    out.push(String::from(d.code.unwrap_or("-")));
+                }
+            }
+        }
+        out
+    };
+    assert_eq!(bck(&with("let mut w = W(1); *w = 2;")), ["E0594"]);
+    assert_eq!(bck(&with("let mut g = G; let r = &mut g[0]; *r = 1;")), ["E0596"]);
+    assert_eq!(codes(&with("let g = G; let _ = g[1u8];")), ["E0308"]);
+    assert_eq!(codes("use std::ops::Deref; struct W; impl Deref for W { fn deref(&self) -> &u8 { &0 } } fn main() {}"), ["E0046"]);
+    assert_eq!(codes("use std::ops::Deref; struct W; impl Deref for W { type Target = u8; type X = u8; fn deref(&self) -> &u8 { &0 } } fn main() {}"), ["E0437"]);
+    assert_eq!(codes("fn f<T: Clone>(_: T::Missing) {} fn main() {}"), ["E0220"]);
+    assert_eq!(codes("struct W; fn main() { let _ = *W; }"), ["E0614"]);
+    // a bound's associated type is a parameter of the fn, not in a turbofish
+    let ok = "use std::ops::Deref; struct W(u8); impl Deref for W { type Target = u8; fn deref(&self) -> &u8 { &self.0 } }
+fn get<T: Deref<Target = u8>>(t: &T) -> u8 { **t } fn tgt<T: Deref>(t: &T) -> &T::Target { &**t }
+fn main() { let _ = get::<W>(&W(1)) + *tgt(&W(2)); }";
+    assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
+}

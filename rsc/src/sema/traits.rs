@@ -22,6 +22,23 @@ use super::*;
 /// obligation.
 pub const COPY: u32 = u32::MAX;
 
+/// `Param(HOLE + k)`: a placeholder for an associated type's argument
+/// not known yet (a bound's, until its fresh parameter; an impl's
+/// inherited one, until its supertrait's impl is known). Never escapes
+/// collection.
+pub const HOLE: u32 = 0xFFFF_0000;
+
+/// Whether `t` mentions a HOLE parameter.
+pub fn has_hole(tcx: &Tcx, t: TyId) -> bool {
+    match tcx.kind(t) {
+        TyKind::Param(n) => *n >= HOLE,
+        TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Slice(x) | TyKind::Array(x, _) => has_hole(tcx, *x),
+        TyKind::Adt(_, xs) | TyKind::Tuple(xs) => xs.iter().any(|&x| has_hole(tcx, x)),
+        TyKind::FnPtr(xs, r) => has_hole(tcx, *r) || xs.iter().any(|&x| has_hole(tcx, x)),
+        _ => false,
+    }
+}
+
 /// `ty: Trait<args>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bound {
@@ -50,6 +67,16 @@ pub struct TraitInfo {
     /// Bit i: the trait's parameter i (Self not counted) defaults to Self
     /// (`PartialEq<Rhs = Self>`).
     pub self_defaults: u64,
+    /// Its written parameters; the rest of `generics` are its associated
+    /// types (`assoc`, in order: its own, then its supertraits'), each a
+    /// trait parameter internally (`Deref<Target>`): an impl's `type
+    /// Target = X` is that argument, a bound `T: Deref` gets a fresh
+    /// parameter of the item for it, and `T::Target` names it.
+    pub declared: u32,
+    pub assoc: Vec<Sym>,
+    /// How many of `assoc` are its own (an impl gives them; the rest are
+    /// its supertraits', from their impls).
+    pub own_assoc: u32,
     pub file: FileId,
     pub sp: Sp,
 }
@@ -185,7 +212,8 @@ impl Sema {
         if tr == COPY {
             return self.tcx.is_copy_in(ty, copy).then_some(Sel::Builtin);
         }
-        if env.iter().any(|b| b.ty == ty && b.tr == tr && b.args == args) {
+        // (`args` may stop before the associated types: any value matches)
+        if env.iter().any(|b| b.ty == ty && b.tr == tr && b.args.get(..args.len()) == Some(args)) {
             return Some(Sel::Bound);
         }
         if let Some(w) = self.traits[tr as usize].fmt {
@@ -200,11 +228,16 @@ impl Sema {
             let n = self.impls[i].generics as usize;
             let mut binds = alloc::vec![None; n];
             let (st, ta) = (self.impls[i].self_ty, self.impls[i].trait_args.clone());
-            if !match_ty(&self.tcx, st, ty, &mut binds) || !match_all(&self.tcx, &ta, args, &mut binds) {
+            if !match_ty(&self.tcx, st, ty, &mut binds) || !match_all(&self.tcx, &ta[..args.len().min(ta.len())], args, &mut binds) {
                 continue;
             }
-            let Some(iargs) = binds.into_iter().collect::<Option<Vec<TyId>>>() else { continue };
             let bounds = self.impls[i].bounds.clone();
+            if binds.iter().any(|b| b.is_none()) {
+                // a parameter only an associated type binds (`impl<T: Deref>
+                // .. for W<T>`'s Target): its bound's projection
+                self.bind_projections(&bounds, &mut binds, env, depth);
+            }
+            let Some(iargs) = binds.into_iter().collect::<Option<Vec<TyId>>>() else { continue };
             let icopy = self.impls[i].copy_params;
             let mut ok = true;
             for b in bounds {
@@ -231,6 +264,47 @@ impl Sema {
             return Some(Sel::Builtin);
         }
         None
+    }
+
+    /// Binds the impl parameters in `binds` that only appear as a bound's
+    /// associated type argument, from that bound's projection.
+    fn bind_projections(&mut self, bounds: &[Bound], binds: &mut [Option<TyId>], env: &[Bound], depth: u32) {
+        let holes: Vec<TyId> = (0..binds.len()).map(|k| self.tcx.intern(TyKind::Param(HOLE + k as u32))).collect();
+        for b in bounds {
+            let d = self.traits[b.tr as usize].declared as usize;
+            let cur: Vec<TyId> = binds.iter().zip(holes.iter()).map(|(b, &h)| b.unwrap_or(h)).collect();
+            let bt = self.tcx.subst(b.ty, &cur);
+            let pre: Vec<TyId> = b.args.iter().take(d).map(|&t| self.tcx.subst(t, &cur)).collect();
+            if has_hole(&self.tcx, bt) || pre.iter().any(|&t| has_hole(&self.tcx, t)) {
+                continue;
+            }
+            for (k, &a) in b.args.iter().enumerate().skip(d) {
+                if let TyKind::Param(p) = *self.tcx.kind(a) {
+                    if binds.get(p as usize) == Some(&None) {
+                        binds[p as usize] = self.project_depth(bt, b.tr, &pre, k, env, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The value of `ty: tr<pre..>`'s trait argument `pos` (an associated
+    /// type): from a bound in `env`, or the selected impl.
+    pub fn project(&mut self, ty: TyId, tr: u32, pre: &[TyId], pos: usize, env: &[Bound]) -> Option<TyId> {
+        self.project_depth(ty, tr, pre, pos, env, 0)
+    }
+
+    fn project_depth(&mut self, ty: TyId, tr: u32, pre: &[TyId], pos: usize, env: &[Bound], depth: u32) -> Option<TyId> {
+        if let Some(b) = env.iter().find(|b| b.ty == ty && b.tr == tr && b.args.get(..pre.len()) == Some(pre)) {
+            return b.args.get(pos).copied();
+        }
+        match self.select_depth(ty, tr, pre, env, 0, depth)? {
+            Sel::Impl(i, iargs) => {
+                let a = *self.impls[i as usize].trait_args.get(pos)?;
+                Some(self.tcx.subst(a, &iargs))
+            }
+            _ => None,
+        }
     }
 
     /// PartialEq, Eq, PartialOrd or Ord.

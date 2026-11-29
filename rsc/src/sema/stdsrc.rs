@@ -189,8 +189,34 @@ pub fn min<T: Ord>(v1: T, v2: T) -> T {
 /// `std::cmp`, as embedded (squeezed).
 pub static CMP: &[u8] = squeezed!(CMP_SRC);
 
+/// `std::ops`: compiler-bound (with the compiler's `Drop`). `*x` and
+/// autoderef of a type with a Deref impl call `deref` (`deref_mut` where
+/// the place is used mutably); `x[i]` of a type with an Index impl calls
+/// `index` (`index_mut`). References, raw pointers, arrays and slices are
+/// built in; Box's deref is its pointer's.
+const OPS_SRC: &[u8] = b"
+pub trait Deref {
+    type Target: ?Sized;
+    fn deref(&self) -> &Self::Target;
+}
+pub trait DerefMut: Deref {
+    fn deref_mut(&mut self) -> &mut Self::Target;
+}
+pub trait Index<Idx: ?Sized> {
+    type Output: ?Sized;
+    #[track_caller]
+    fn index(&self, index: Idx) -> &Self::Output;
+}
+pub trait IndexMut<Idx: ?Sized>: Index<Idx> {
+    #[track_caller]
+    fn index_mut(&mut self, index: Idx) -> &mut Self::Output;
+}
+";
+
+pub static OPS: &[u8] = squeezed!(OPS_SRC);
+
 /// The compiler-bound modules parsed as std source after STD_FILES.
-pub static COMPILER_MODS: &[(&str, &[u8])] = &[("intrinsics", INTRINSICS), ("clone", CLONE), ("cmp", CMP)];
+pub static COMPILER_MODS: &[(&str, &[u8])] = &[("intrinsics", INTRINSICS), ("clone", CLONE), ("cmp", CMP), ("ops", OPS)];
 
 /// `std::intrinsics` (rsc/std/README.md's table, agreed with H): the
 /// signatures only. The builder lowers each call in place (FnSrc::Intrinsic);

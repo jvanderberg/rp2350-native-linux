@@ -120,6 +120,10 @@ pub struct Tables {
     /// The type arguments of each call of a generic method, by the method
     /// call expr's index (a path call's are in its callee's `FnDef` type).
     pub margs: Vec<(u32, Vec<TyId>)>,
+    /// The place expressions used mutably (assigned, `&mut`-borrowed, a
+    /// `&mut self` receiver) and those inside them: an overloaded deref
+    /// or index there is `deref_mut` (`index_mut`).
+    pub muts: Vec<u32>,
 }
 
 /// The most a reused buffer keeps between bodies (the rest is freed).
@@ -144,6 +148,7 @@ impl Tables {
         t(&mut self.params);
         t(&mut self.targets);
         t(&mut self.margs);
+        t(&mut self.muts);
     }
 
     pub fn clear(&mut self) {
@@ -158,6 +163,12 @@ impl Tables {
         self.params.clear();
         self.targets.clear();
         self.margs.clear();
+        self.muts.clear();
+    }
+
+    /// Whether place expression `e` is used mutably (`muts`).
+    pub fn is_mut(&self, e: ExprId) -> bool {
+        self.muts.contains(&(e.index() as u32))
     }
     pub fn ty(&self, e: ExprId) -> TyId {
         self.ty[e.index()]
@@ -511,6 +522,7 @@ impl<'a> Ck<'a> {
                 if is_place(self.ast, e) {
                     let autoref = if self.in_args { 3 } else { 2 };
                     self.t.adj[e.index()] = Adjust { derefs: 1, autoref, ..Adjust::default() };
+                    self.mark_mut(e);
                 }
             }
             return true;
@@ -538,6 +550,9 @@ impl<'a> Ck<'a> {
                     if ma == Mutbl::Mut && self.unify(x, y) {
                         let m = if mt == Mutbl::Not { 1 } else if self.in_args { 3 } else { 2 };
                         self.t.adj[e.index()] = Adjust { derefs: 1, autoref: m, ..Adjust::default() };
+                        if m >= 2 {
+                            self.mark_mut(e);
+                        }
                         return true;
                     }
                     if ma == mt && self.unify(x, y) {
@@ -551,6 +566,9 @@ impl<'a> Ck<'a> {
                         n += 1;
                         if self.unify(z, y) {
                             self.t.adj[e.index()] = Adjust { derefs: n + 1, autoref: if mt == Mutbl::Mut { 2 } else { 1 }, ..Adjust::default() };
+                            if mt == Mutbl::Mut {
+                                self.mark_mut(e);
+                            }
                             return true;
                         }
                         inner = z;
@@ -607,6 +625,9 @@ impl<'a> Ck<'a> {
                     _ => inner,
                 };
                 let t = self.expr(x, inner);
+                if m == ast::Mutability::Mut {
+                    self.mark_mut(x);
+                }
                 self.mk(TyKind::Ref(mutbl(m), t))
             }
             ExprKind::Binary(op, a, b) => self.binary(e, op, a, b, exp),
@@ -623,6 +644,7 @@ impl<'a> Ck<'a> {
                     self.err(self.ast[lhs].sp, "E0070", String::from("invalid left-hand side of assignment"));
                 }
                 let lt = self.expr(lhs, None);
+                self.mark_mut(lhs);
                 self.expr_coerce(rhs, lt);
                 p.unit
             }
@@ -631,6 +653,7 @@ impl<'a> Ck<'a> {
                     self.err(self.ast[lhs].sp, "E0067", String::from("invalid left-hand side of assignment"));
                 }
                 let lt = self.expr(lhs, None);
+                self.mark_mut(lhs);
                 if matches!(op, AB::Shl | AB::Shr) {
                     let rt = self.expr(rhs, None);
                     self.need_int(lhs, lt);
@@ -1104,8 +1127,10 @@ impl<'a> Ck<'a> {
         let vars: Vec<TyId> = (0..g).map(|_| self.inf.new_var(VarKind::Gen)).collect();
         let segs: Vec<ast::PathSeg> = self.ast.list(self.ast[path].segs).to_vec();
         let k = segs.len();
+        // (not the parameters its bounds' associated types added)
+        let hidden = self.s.hidden.iter().find(|x| x.0 == f).map_or(0, |x| x.1);
         if let Some(ga) = segs[k - 1].args {
-            if let Some(own) = self.angle_types(ga, (g - pg) as usize, segs[k - 1].sp) {
+            if let Some(own) = self.angle_types(ga, (g - pg - hidden) as usize, segs[k - 1].sp) {
                 for (i, t) in own.into_iter().enumerate() {
                     self.unify(vars[pg as usize + i], t);
                 }
@@ -1470,10 +1495,14 @@ impl<'a> Ck<'a> {
         match op {
             AU::Deref => {
                 let t = self.expr(x, None);
-                match self.kind_of(t) {
-                    Some(TyKind::Ref(_, i)) | Some(TyKind::RawPtr(_, i)) => i,
-                    Some(TyKind::Adt(..)) if self.deref_once(t).is_some() => self.deref_once(t).unwrap(),
-                    _ => {
+                let d = match self.kind_of(t) {
+                    Some(TyKind::RawPtr(_, i)) => Some(i),
+                    Some(_) => self.deref_once(t),
+                    None => None,
+                };
+                match d {
+                    Some(i) => i,
+                    None => {
                         let m = cat(&["type `", &self.tys(t), "` cannot be dereferenced"]);
                         self.err(sp, "E0614", m);
                         self.err_ty()
@@ -1670,6 +1699,26 @@ impl<'a> Ck<'a> {
         e
     }
 
+    /// Whether some impl of `tr`, or a bound, may be for `t`.
+    fn has_impl_of(&self, tr: u32, t: TyId) -> bool {
+        self.env.iter().any(|b| b.ty == t && b.tr == tr) || self.s.impls.iter().any(|im| im.tr == tr && self.may_match(im.self_ty, t))
+    }
+
+    /// `e` (a place) is used mutably, and so are the places it is made of
+    /// (`v[i].x = 1`: `v[i]` and `v` too; `*b` and `b`).
+    fn mark_mut(&mut self, mut e: ExprId) {
+        loop {
+            self.t.muts.push(e.index() as u32);
+            e = match self.ast[e].kind {
+                ExprKind::Paren(x) | ExprKind::Field(x, _) | ExprKind::Index(x, _) => x,
+                // through a reference the referent's place isn't the
+                // reference's (`*r = 1` doesn't need `r` mutable)
+                ExprKind::Unary(AU::Deref, x) if !matches!(self.kind_of(self.t.ty[x.index()]), Some(TyKind::Ref(..) | TyKind::RawPtr(..))) => x,
+                _ => return,
+            };
+        }
+    }
+
     /// The autoderef steps of `t`: `t`, `*t`, `**t`, ...
     fn autoderef(&mut self, t: TyId) -> Vec<TyId> {
         let mut out = Vec::new();
@@ -1695,8 +1744,56 @@ impl<'a> Ck<'a> {
                 Some(self.mk(TyKind::Slice(el)))
             }
             TyKind::Adt(a, _) if Some(a) == self.s.lang_string => Some(self.s.p.str_),
-            _ => None,
+            TyKind::RawPtr(..) => None,
+            // (Box's is built in: see above)
+            _ => self.overloaded(t, 0, &[]),
         }
+    }
+
+    /// `t`'s associated type for std::ops trait `which` (0 Deref, 2
+    /// Index) with the trait's written arguments `pre` (Index's Idx): from
+    /// a bound, or the one impl that may apply (its parameters inferred,
+    /// its bounds obligations).
+    fn overloaded(&mut self, t: TyId, which: usize, pre: &[TyId]) -> Option<TyId> {
+        let tr = self.s.ops_traits[which]?;
+        let d = self.s.traits[tr as usize].declared as usize;
+        self.ops_args(t, which, pre)?.get(d).copied()
+    }
+
+    /// `overloaded`'s trait arguments (all of them): `pre` only chooses
+    /// between impls for `t` (one is unified with them).
+    fn ops_args(&mut self, t: TyId, which: usize, pre: &[TyId]) -> Option<Vec<TyId>> {
+        let tr = self.s.ops_traits[which]?;
+        let st = self.sh(t);
+        if is_var(st) {
+            return None;
+        }
+        if let Some(b) = self.env.iter().find(|b| b.ty == st && b.tr == tr).cloned() {
+            for (&x, &y) in pre.iter().zip(b.args.iter()) {
+                self.unify(x, y);
+            }
+            return Some(b.args);
+        }
+        let mut hits: Vec<usize> = (0..self.s.impls.len()).filter(|&i| self.s.impls[i].tr == tr && self.may_match(self.s.impls[i].self_ty, st)).collect();
+        if hits.len() > 1 {
+            hits.retain(|&i| self.s.impls[i].trait_args.iter().zip(pre.iter()).all(|(&p, &a)| self.may_match(p, a)));
+        }
+        let [i] = hits[..] else { return None };
+        let n = self.s.impls[i].generics;
+        let iv: Vec<TyId> = (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect();
+        let ist = self.s.tcx.subst(self.s.impls[i].self_ty, &iv);
+        self.unify(ist, st);
+        let ta: Vec<TyId> = self.s.impls[i].trait_args.iter().map(|&x| self.s.tcx.subst(x, &iv)).collect();
+        for (&x, &y) in pre.iter().zip(ta.iter()) {
+            self.unify(x, y);
+        }
+        let sp = Sp::default();
+        for b in self.s.impls[i].bounds.clone() {
+            let bt = self.s.tcx.subst(b.ty, &iv);
+            let ba = b.args.iter().map(|&x| self.s.tcx.subst(x, &iv)).collect();
+            self.obligs.push((sp, bt, b.tr, ba));
+        }
+        Some(ta)
     }
 
     fn method_call(&mut self, e: ExprId, mc: ast::MethodCallId) -> TyId {
@@ -1835,6 +1932,9 @@ impl<'a> Ck<'a> {
             _ => 0,
         });
         self.t.adj[mc.recv.index()] = Adjust { derefs: i as u8, autoref, ..Adjust::default() };
+        if autoref >= 2 {
+            self.mark_mut(mc.recv);
+        }
         self.t.res[e.index()] = Res::Method(f);
         let g = self.s.tcx.func(f).generics;
         let pg = self.s.fninfo[f.0 as usize].parent_generics;
@@ -1912,6 +2012,24 @@ impl<'a> Ck<'a> {
             let (el, is_str) = match k {
                 Some(TyKind::Array(el, _)) | Some(TyKind::Slice(el)) => (el, false),
                 Some(TyKind::Str) => (p.str_, true),
+                // `Index<Idx>`: `*Index::index(&base, idx)`
+                // (a range: the built-in slicing, after a deref)
+                Some(TyKind::Adt(..) | TyKind::Param(_)) if !range && self.s.ops_traits[2].is_some_and(|t| self.has_impl_of(t, st)) => {
+                    self.t.adj[base.index()] = Adjust { derefs: i as u8, ..Adjust::default() };
+                    // the one impl's Idx (E0308 against it, as rustc), else by
+                    // the index's type
+                    if let Some(ta) = self.ops_args(st, 2, &[]) {
+                        self.expr_coerce(idx, ta[0]);
+                        return ta[1];
+                    }
+                    let it = self.expr(idx, None);
+                    if let Some(out) = self.overloaded(st, 2, &[it]) {
+                        return out;
+                    }
+                    let m = cat(&["the type `", &self.tys(st), "` cannot be indexed by `", &self.tys(it), "`"]);
+                    self.err(self.ast[e].sp, "E0277", m);
+                    return self.err_ty();
+                }
                 _ => continue,
             };
             self.t.adj[base.index()] = Adjust { derefs: i as u8, ..Adjust::default() };
@@ -3160,8 +3278,9 @@ impl<'a> Ck<'a> {
             };
             let tg = self.s.traits[tr as usize].generics as usize;
             let defaults = self.s.traits[tr as usize].self_defaults;
+            let declared = self.s.traits[tr as usize].declared as usize;
             let given = match segs[0].args {
-                Some(ga) => self.angle_types_upto(ga, tg, segs[0].sp)?,
+                Some(ga) => self.angle_types_upto(ga, declared, segs[0].sp)?,
                 None => Vec::new(),
             };
             // missing trailing arguments: their `= Self` defaults, else inferred
