@@ -2223,8 +2223,8 @@ fn main() {
 }
 
 /// A range as a value (contract 3.2.3): `Range { start, end }`, an
-/// iterator through its impl (`(0..3)` in a `for` too); `a..=b` and
-/// open ranges as values stay unsupported.
+/// iterator through its impl (`(0..3)` in a `for` too); `a..=b` is std's
+/// RangeInclusive; open ranges as values stay unsupported.
 #[test]
 fn range_values() {
     let ok = "fn main() {
@@ -2239,8 +2239,10 @@ fn range_values() {
 }";
     assert!(iter_codes(ok).is_empty(), "{:?}", iter_codes(ok));
     assert_eq!(iter_codes("fn main() { let _ = 1u8..2u16; }"), ["E0308"]);
+    // `a..=b` is std's RangeInclusive since 3.7.4 (6d3c463, with std-lite's
+    // dec2ea2); open ranges as values stay unsupported (G63).
     let (_, d) = run(&std::format!("{ITER_STUB}fn main() {{ let _ = 0..=3; }}"));
-    assert!(show(&d).contains("not supported"), "{}", show(&d));
+    assert!(d.is_empty(), "{}", show(&d));
 }
 
 /// G18: a projection of a parameter inferred at the call is normalized
@@ -2327,6 +2329,22 @@ fn ref_to_ptr_coercion() {
     }
 }
 
+/// Contract 3.8: `extern "C"` fns are FnSrc::Extern under their plain
+/// name (or `#[link_name]`'s); a call needs `unsafe` (E0133); only
+/// scalars and raw pointers.
+#[test]
+fn extern_c_decls() {
+    let src = "extern \"C\" { fn abs(x: i32) -> i32; #[link_name = \"getpid\"] fn pid() -> i32; }\nunsafe fn u() -> i32 { abs(1) }\nfn main() { let _ = unsafe { abs(-1) + pid() + u() }; }";
+    let (s, d) = run(src);
+    assert!(d.is_empty(), "{}", show(&d));
+    let s = s.unwrap();
+    let ext = |n: &str| s.tcx.fns.iter().any(|f| f.kind == crate::ty::FnKind::Extern && f.symbol == n);
+    assert!(ext("abs") && ext("getpid") && !ext("pid"));
+    assert_eq!(codes("extern \"C\" { fn abs(x: i32) -> i32; }\nfn main() { let _ = abs(1); }"), ["E0133"]);
+    let (_, d) = run("extern \"C\" { fn f(s: &str); }\nfn main() {}");
+    assert!(show(&d).contains("not supported"), "{}", show(&d));
+}
+
 /// G3a: an array's IntoIterator, by value (Item T) and by reference
 /// (Item `&T`, `&mut T`), in `for`, a method call and a generic bound.
 #[test]
@@ -2336,6 +2354,15 @@ fn array_into_iter() {
     for s in ["fn main() { for x in [1u8] { let _: &u8 = x; } }", "fn main() { let a = [1u8]; for x in &a { let _: u8 = x; } }"] {
         assert_eq!(codes(s), ["E0308"], "{}", s);
     }
+}
+
+/// G34: an `as` target reaches a literal operand (or a negated one) only,
+/// not an operation's operands.
+#[test]
+fn cast_hint_literal_only() {
+    let ok = "fn main() { let d: i32 = 1; let _ = (3 - d) as u8; let mut e = 1; let _ = (e + 1) as u8; let l: i32 = 2; if e < l { e += 1; } }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    assert_eq!(codes("fn main() { let _ = -1 as u8; }"), ["E0600"]);
 }
 
 /// `as` between an integer and a thin raw pointer, both ways; a fat one

@@ -10,7 +10,7 @@
 use super::boxed::Box;
 use super::cmp::Ordering;
 use super::intrinsics::{size_of, slice_from_raw_parts};
-use super::iter::Range;
+use super::iter::{Range, RangeInclusive};
 use super::option::Option::{self, None, Some};
 use super::result::Result::{self, Err, Ok};
 use super::string::String;
@@ -363,6 +363,15 @@ impl<Idx: Hash> Hash for Range<Idx> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.start.hash(state);
         self.end.hash(state);
+    }
+}
+
+/// As its derive would: start, end, exhausted.
+impl<Idx: Hash> Hash for RangeInclusive<Idx> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.start.hash(state);
+        self.end.hash(state);
+        self.exhausted.hash(state);
     }
 }
 
