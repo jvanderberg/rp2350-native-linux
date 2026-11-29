@@ -2373,6 +2373,14 @@ fn impl_trait_return() {
     assert_eq!(codes("fn f() -> impl Iterator<Item = u32> { 0u8..3 }\nfn main() { f(); }"), ["E0277"]);
 }
 
+/// G44: `-> Self` at `impl<'a> D for &'a str` is `&'a str`, not an elided
+/// output lifetime (E0106). (An escape through it is borrowck's E0515.)
+#[test]
+fn self_ref_impl_lifetimes() {
+    let ok = "trait D { fn d() -> Self; }\nimpl<'a> D for &'a str { fn d() -> Self { \"x\" } }\nfn main() { let _: &str = D::d(); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+}
+
 /// `as` between an integer and a thin raw pointer, both ways; a fat one
 /// (`*const [u8]`) is E0606, as in rustc.
 #[test]

@@ -3016,12 +3016,10 @@ impl Sema {
     }
 
     fn lt_path(&mut self, ast: &Ast, p: PathId, ty: TyId, cx: &mut Lts, file: FileId, sp: Sp) {
-        let (a, args) = match self.kind(ty) {
-            TyKind::Adt(a, args) => (*a, args.clone()),
-            _ => return self.lt_fill(ty, cx, file, sp),
-        };
         let segs = ast.list(ast[p].segs);
         let Some(last) = segs.last().copied() else { return };
+        // `Self`: the impl's self type's slots, an ADT or not (G44: `impl<'a>
+        // D for &'a str`'s `-> Self`)
         if segs.len() == 1 && last.name == sym::SELF_UPPER && last.args.is_none() {
             let ss = cx.self_slots;
             if ss.len() as u32 == self.slot_count(ty) {
@@ -3031,6 +3029,10 @@ impl Sema {
             }
             return;
         }
+        let (a, args) = match self.kind(ty) {
+            TyKind::Adt(a, args) => (*a, args.clone()),
+            _ => return self.lt_fill(ty, cx, file, sp),
+        };
         self.lt_seg(ast, last, a, args, cx, file, sp);
     }
 
