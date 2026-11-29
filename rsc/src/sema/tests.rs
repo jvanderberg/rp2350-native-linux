@@ -2391,3 +2391,23 @@ fn main() {
     let c = codes(&cat(&[IO_STUB, "fn f(b: &mut Buf) -> std::fmt::Result { write!(b, \"a\")?; Ok(()) }\nfn main() {}"]));
     assert_eq!(c, ["E0277"]);
 }
+
+/// G26: an adapter's Item through a bound's pattern (Copied's `Item = &T`,
+/// FilterMap's `Option<B>`), and a method call's projected result known
+/// before what follows is checked (Z's adapter-item, copied-adapter,
+/// filtermap-map; B's rev().next()).
+#[test]
+fn adapter_items() {
+    for src in [
+        "fn main() { let n = (0u32..5).take(2).map(|x| x as u8).count(); }",
+        "fn main() { let n = (0u32..5).map(|x| x).map(|y| y as u8).count(); }",
+        "fn main() { let w: Vec<u64> = vec![1, 2, 3]; let n = w.iter().copied().take(2).count(); }",
+        "fn main() { let w: Vec<u64> = vec![1, 2, 3]; let n = w.iter().cloned().map(|x| x + 1).count(); }",
+        "fn main() { let n = (0u64..3).filter_map(|x| Some(x)).map(|y| y as u8).count(); }",
+        "fn main() { let v = vec![1, 2]; let x = v.iter().rev().next(); }",
+        "fn main() { for x in (0u8..3).rev() { let _ = x as u16; } }",
+        "fn main() { let w = vec![1, 2]; let mut it = w.iter().take(2); while let Some(x) = it.next() { let _ = *x; } }",
+    ] {
+        assert!(codes(src).is_empty(), "{}: {:?}", src, codes(src));
+    }
+}

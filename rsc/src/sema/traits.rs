@@ -474,10 +474,12 @@ impl Sema {
             if has_hole(&self.tcx, bt) || pre.iter().any(|&t| has_hole(&self.tcx, t)) {
                 continue;
             }
+            // `Item = T`, and through a pattern (G26: Copied's `Item = &'a
+            // T`, FilterMap's `F: FnMut(I::Item) -> Option<B>`)
             for (k, &a) in b.args.iter().enumerate().skip(d) {
-                if let TyKind::Param(p) = *self.tcx.kind(a) {
-                    if binds.get(p as usize) == Some(&None) {
-                        binds[p as usize] = self.project_depth(bt, b.tr, &pre, k, env, depth + 1);
+                if any_param(&self.tcx, a, &|p| binds.get(p as usize) == Some(&None)) {
+                    if let Some(v) = self.project_depth(bt, b.tr, &pre, k, env, depth + 1) {
+                        match_ty(&self.tcx, a, v, binds);
                     }
                 }
             }

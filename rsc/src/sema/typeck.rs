@@ -2194,7 +2194,9 @@ impl<'a> Ck<'a> {
             self.push_obligations(sp, d, &a);
             let r = self.sig_of(d, &a).1;
             self.t.margs.push((k, a));
-            // into_iter's result; next's `Option<Item>`
+            // into_iter's result; next's `Option<Item>`, its projection
+            // decided before the body is checked (G26)
+            self.settle(r);
             ty = r;
             if let Some(TyKind::Adt(_, xs)) = self.kind_of(r) {
                 el = xs.first().copied().unwrap_or(el);
@@ -2497,6 +2499,9 @@ impl<'a> Ck<'a> {
             self.t.margs.push((e.index() as u32, targs));
         }
         self.args(e, &ps[1..], args, "method");
+        // a projection's value (`it.next()`'s `Option<Item>`), as rustc's
+        // normalized signature (G26)
+        self.settle(r);
         r
     }
 
