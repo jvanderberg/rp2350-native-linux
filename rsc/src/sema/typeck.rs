@@ -387,7 +387,7 @@ impl<'a> Ck<'a> {
     // ------------------------------------------------------------ the body
 
     fn check_body(&mut self, f: FnId, body: ExprId) {
-        let params = self.s.tcx.func(f).params.clone();
+        let params = self.s.src_params(f).to_vec();
         let infos = self.s.fninfo[f.0 as usize].params.clone();
         for (i, p) in infos.iter().enumerate() {
             match p.name {
@@ -1055,8 +1055,7 @@ impl<'a> Ck<'a> {
 
     /// The parameter and return types of `f` at type arguments `args`.
     fn sig_of(&mut self, f: FnId, args: &[TyId]) -> (Vec<TyId>, TyId) {
-        let fd = self.s.tcx.func(f);
-        let (ps, r) = (fd.params.clone(), fd.ret);
+        let (ps, r) = (self.s.src_params(f).to_vec(), self.s.tcx.func(f).ret);
         if args.is_empty() {
             return (ps, r);
         }

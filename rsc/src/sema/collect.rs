@@ -382,8 +382,18 @@ impl Sema {
             self.consts[c.0 as usize].ty = t;
         }
         let impl_lts = core::mem::take(&mut pend.impl_lts);
+        // trait impls' methods: `#[track_caller]` there is not supported
+        // (their callers go through the trait's declaration); it is ignored
+        let in_trait_impl: alloc::collections::BTreeSet<FnId> = self.impls.iter().flat_map(|im| im.methods.iter().flatten().copied()).collect();
         for pf in core::mem::take(&mut pend.fns).into_iter() {
+            let tc = !pf.decl && !in_trait_impl.contains(&pf.f) && self.has_word_attr(ast, pf.it, b"track_caller");
             self.fn_header(ast, &pf, pf.il.map(|i| &impl_lts[i as usize]));
+            if tc {
+                // the hidden location parameter
+                let loc = self.p.ptr_c;
+                self.tcx.fns[pf.f.0 as usize].params.push(loc);
+                self.track_caller.insert(pf.f);
+            }
         }
         for (m, decl, dargs, k) in core::mem::take(&mut pend.sig_checks) {
             self.check_impl_sig(m, decl, &dargs, k);
@@ -805,6 +815,14 @@ impl Sema {
         let unit = self.p.unit;
         self.consts.push(ConstInfo { name, ty: unit, body, file, scope, self_ty, val: CState::Todo, sp });
         ConstId(self.consts.len() as u32 - 1)
+    }
+
+    /// Whether item `it` has the attribute `#[name]`.
+    fn has_word_attr(&self, ast: &Ast, it: ItemId, name: &[u8]) -> bool {
+        ast.list(ast[it].attrs).iter().any(|a| match a.kind {
+            AttrKind::Normal { meta: Some(m), .. } => matches!(ast[m], Meta::Word(w) if self.path_is(ast, w, name)),
+            _ => false,
+        })
     }
 
     fn path_is(&self, ast: &Ast, p: PathId, name: &[u8]) -> bool {

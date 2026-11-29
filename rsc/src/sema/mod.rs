@@ -376,6 +376,9 @@ pub struct Sema {
     /// and `fmt::Result`.
     pub std_mods: Vec<ModId>,
     /// Each `mod NAME;` item with its file's items and file.
+    /// The `#[track_caller]` fns (free fns and inherent methods): their
+    /// last parameter, hidden from the source, is the caller's location.
+    pub track_caller: alloc::collections::BTreeSet<FnId>,
     pub mod_files: Vec<(crate::syntax::ast::ItemId, crate::syntax::ast::List<crate::syntax::ast::ItemId>, FileId)>,
     pub fmt_error: Option<AdtId>,
     pub fmt_result: TyId,
@@ -480,6 +483,7 @@ impl Sema {
             formatter: None,
             std_mods: Vec::new(),
             mod_files: Vec::new(),
+            track_caller: alloc::collections::BTreeSet::new(),
             fmt_error: None,
             fmt_result: TyId(0),
             spec_adt: None,
@@ -595,6 +599,30 @@ impl Sema {
 
     pub fn module_of(&self, scope: ScopeId) -> ModId {
         self.scopes[scope.0 as usize].module
+    }
+
+    /// Whether `f` (or the generic fn it is an instance of) is
+    /// `#[track_caller]`: it takes its caller's location, last.
+    pub fn is_track_caller(&self, f: FnId) -> bool {
+        if self.track_caller.is_empty() {
+            return false;
+        }
+        let base = match &self.tcx.func(f).instance_of {
+            Some((g, _)) => *g,
+            None => f,
+        };
+        self.track_caller.contains(&base)
+    }
+
+    /// `f`'s parameter types as the source has them (without a
+    /// `#[track_caller]` fn's location).
+    pub fn src_params(&self, f: FnId) -> &[TyId] {
+        let ps = &self.tcx.func(f).params;
+        if self.is_track_caller(f) {
+            &ps[..ps.len() - 1]
+        } else {
+            ps
+        }
     }
 
     /// The source file of the items in `scope`.

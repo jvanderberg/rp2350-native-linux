@@ -66,6 +66,8 @@ pub struct B<'a> {
     pub guard_refs: Vec<(VarId, Local)>,
     /// E0004/E0005 reported for the current match already.
     pub match_failed: bool,
+    /// A `#[track_caller]` fn's hidden location argument.
+    pub caller_loc: Option<Local>,
     /// The blocks' terminators and every statement in emission order
     /// (with its block), made into `body.blocks` by `finish`.
     sc: Scratch,
@@ -135,7 +137,12 @@ pub fn build_fn(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, e: ExprId) -> Body
     // the arguments' scope, around the body's: they are dropped last
     b.push_scope();
     for (i, &pt) in params.iter().enumerate() {
-        let info = b.s.fninfo[f.0 as usize].params[i];
+        let Some(&info) = b.s.fninfo[f.0 as usize].params.get(i) else {
+            // `#[track_caller]`: the caller's location
+            let l = b.new_local(pt, LocalKind::Arg, false, None, span);
+            b.caller_loc = Some(l);
+            continue;
+        };
         let l = b.new_local(pt, LocalKind::Arg, info.mutable, info.name, info.sp);
         b.in_scope(l);
         if let Some(Some(v)) = t.params.get(i) {
@@ -191,6 +198,7 @@ impl<'a> B<'a> {
             bind_scope: None,
             guard_refs: Vec::new(),
             match_failed: false,
+            caller_loc: None,
             sc,
         };
         b.new_local(ret, LocalKind::ReturnPlace, true, None, span);
@@ -383,6 +391,20 @@ impl<'a> B<'a> {
 
     /// Ends the current block; code that follows goes to a fresh block.
     pub fn term(&mut self, kind: TermKind, span: Sp) {
+        // in a `#[track_caller]` fn a check panics at the caller's location
+        let kind = match kind {
+            TermKind::Assert { cond, expected, msg, target } if self.caller_loc.is_some() => {
+                let fail = self.new_block();
+                let targets = alloc::vec![(expected as u64, target)];
+                let b = self.cur.0 as usize;
+                self.sc.terms[b] = Terminator { kind: TermKind::SwitchInt { discr: cond, targets, otherwise: fail }, span };
+                self.seal(b);
+                self.cur = fail;
+                self.panic_check(msg, span);
+                return;
+            }
+            k => k,
+        };
         let b = self.cur.0 as usize;
         self.sc.terms[b] = Terminator { kind, span };
         self.seal(b);
@@ -644,6 +666,13 @@ impl<'a> B<'a> {
     }
 
     pub fn call_into(&mut self, func: Callee, args: Vec<Operand>, dest: Place, diverges: bool, span: Sp) {
+        let mut args = args;
+        if let Callee::Fn(f) | Callee::Generic(f, _) = &func {
+            if self.s.is_track_caller(*f) {
+                let loc = self.loc(span);
+                args.push(loc);
+            }
+        }
         if diverges {
             // the destination of a call that never returns has type `!`
             let dest = match &func {
@@ -695,6 +724,10 @@ impl<'a> B<'a> {
             let TyKind::FnDef(f, targs) = self.s.tcx.kind(ty).clone() else { return op };
             let _ = op;
             // the fn pointer type: the signature at these arguments
+            if self.s.is_track_caller(f) {
+                let sp = self.sp(e);
+                self.s.unsupported(self.file, sp, "the address of a `#[track_caller]` fn");
+            }
             let fd = self.s.tcx.func(f);
             let (ps, r) = (fd.params.clone(), fd.ret);
             let ps = ps.iter().map(|&t| self.s.tcx.subst(t, &targs)).collect();
@@ -1005,8 +1038,8 @@ impl<'a> B<'a> {
             end = Operand::Copy(Place::local(self.rv_temp(Rvalue::Use(Operand::Copy(proj(&Place::local(c), Proj::Field(0)))), p.usize_, span)));
         }
         // rustc's location for a range index is the `[`
-        let loc = self.s.loc_data(self.file, self.sp(base).hi);
-        let locop = self.c_data(loc, p.ptr_c);
+        let at = self.sp(base).hi;
+        let locop = self.loc(Sp { lo: at, hi: at });
         if is_str {
             // order, end, then char boundaries: rs_panic_str_slice picks the message
             let sref = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, bp.clone()), p.str_ref, span);
@@ -1718,7 +1751,9 @@ impl<'a> B<'a> {
                 }
                 let div = self.s.tcx.func(f).diverges;
                 let c = self.s.callee(f, self.t.margs(e).to_vec());
-                self.call_into(c, ops, dest, div, span);
+                // rustc's caller location of a method call is its name
+                let cs = if self.s.is_track_caller(f) { Sp { lo: mc.name_sp.lo, hi: span.hi } } else { span };
+                self.call_into(c, ops, dest, div, cs);
             }
             Res::Builtin(b @ (Builtin::WriteStr | Builtin::Pad)) => {
                 let r = self.operand(mc.recv);
