@@ -75,10 +75,42 @@ impl MovePaths {
     pub fn build(cx: &Cx) -> MovePaths {
         let body = cx.body;
         let mut mp = MovePaths { paths: Vec::new(), root: alloc::vec![NO_PATH; body.locals.len()] };
-        let mut dropped = BitSet::new(body.locals.len());
+        // Temporaries that are dropped, moved from in parts (a scrutinee or
+        // a `let` initializer destructured by value), or moved more than
+        // once: each of those can be used after a move.
+        let nl = body.locals.len();
+        let mut dropped = BitSet::new(nl);
+        let mut moved = BitSet::new(nl);
+        let mut mv = |p: &Place, dropped: &mut BitSet| {
+            let l = p.local.0 as usize;
+            if body.locals[l].kind != LocalKind::Temp || dropped.contains(l) || !moves(cx, p) {
+                return;
+            }
+            if !p.proj.is_empty() || moved.contains(l) {
+                dropped.insert(l);
+            }
+            moved.insert(l);
+        };
         for b in &body.blocks {
-            if let TermKind::Drop { place, .. } = &b.term.kind {
-                dropped.insert(place.local.0 as usize);
+            for s in &b.stmts {
+                if let StmtKind::Assign(_, rv) = &s.kind {
+                    rv_operands(rv, |o| {
+                        if let Operand::Move(p) = o {
+                            mv(p, &mut dropped)
+                        }
+                    });
+                }
+            }
+            match &b.term.kind {
+                TermKind::Drop { place, .. } => dropped.insert(place.local.0 as usize),
+                TermKind::Call { args, .. } => {
+                    for o in args {
+                        if let Operand::Move(p) = o {
+                            mv(p, &mut dropped)
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         for (i, d) in body.locals.iter().enumerate() {
