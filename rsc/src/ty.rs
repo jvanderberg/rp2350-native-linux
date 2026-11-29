@@ -206,6 +206,10 @@ pub enum FnKind {
     Local,
     /// A runtime or C function (runtime/rsrt.h), called with AAPCS exactly.
     Extern,
+    /// A Rust-ABI function defined in another object (an imported
+    /// library's non-generic fn): called exactly like Local, declared as
+    /// an undefined global symbol, no body here.
+    Foreign,
 }
 
 #[derive(Clone, Debug)]
