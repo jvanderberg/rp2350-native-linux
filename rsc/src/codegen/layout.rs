@@ -112,10 +112,12 @@ pub fn tag_for(discrs: impl Iterator<Item = i64>) -> (u8, bool) {
     }
 }
 
-/// Layouts by type id, computed on first use.
+/// Layouts by type id, computed on first use. The table spans every type
+/// (std's included), but a compile lays out only a few hundred of them: a
+/// slot is a pointer (4 bytes), not a `Layout` (56).
 #[derive(Default)]
 pub struct Layouts {
-    cache: Vec<Option<Layout>>,
+    cache: Vec<Option<alloc::boxed::Box<Layout>>>,
 }
 
 impl Layouts {
@@ -130,7 +132,7 @@ impl Layouts {
         }
         if self.cache[i].is_none() {
             let l = self.compute(tcx, t);
-            self.cache[i] = Some(l);
+            self.cache[i] = Some(alloc::boxed::Box::new(l));
         }
         self.cache[i].as_ref().unwrap()
     }
