@@ -5,7 +5,8 @@
 # harness/in-container.sh, so NAME.stdin and "//@ run-args:" work as in
 # run-pass. No NAME: every port. Results: rsc/target/ports/last/.
 # RSC_TREE=DIR builds and uses DIR's rsc-host instead (another checkout's
-# rsc/, e.g. a preview merge of unmerged branches).
+# rsc/, e.g. a preview merge of unmerged branches). RSRT=path (under the
+# repository) links with another librsrt.a; default rsc/runtime/librsrt.a.
 #
 #   ok    NAME             same stdout and exit status
 #   DIFF  NAME             both ran, the output or status differs
@@ -41,8 +42,11 @@ printf '%s\n' "${names[@]}" | xargs -P 8 -n 1 bash -c '
 	rustc +$TC $OF $LF -o "$W/oracle/$n" "$src" 2> "$W/oracle/$n.cerr" || true
 	"$RSC" --emit=obj -o "$W/cand/$n.o" "$src" > /dev/null 2> "$W/cand/$n.cerr" || rm -f "$W/cand/$n.o"
 ' _
+RSRT=${RSRT:-$R/runtime/librsrt.a}
+RSRT=$(cd "$(dirname "$RSRT")" && pwd)/$(basename "$RSRT")
+case $RSRT in "$REPO"/*) ;; *) echo "RSRT must be under $REPO" >&2; exit 2 ;; esac
 docker run --rm -v "$REPO:/native" -v "${WORK_VOLUME:-rp2350-native-work}:/work" rp2350-native-tcc \
-	bash /native/rsc/harness/in-container.sh /native/rsc/target/ports/$run /native/rsc/runtime/librsrt.a > /dev/null
+	bash /native/rsc/harness/in-container.sh /native/rsc/target/ports/$run "/native/${RSRT#"$REPO"/}" > /dev/null
 ln -sfn "$run" "$OUT/last"
 fail=0
 for n in "${names[@]}"; do

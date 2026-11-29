@@ -12,13 +12,15 @@ Columns:
 - **rsc (preview)**: the plan head with the unmerged worker branches
   (rsc6/std, rsc6/sema, rsc6/codegen) merged on top, in a scratch
   worktree; advisory only, it shows which gaps are already fixed in flight.
+  The preview's SHAs are in the summary below; `RSC_TREE=DIR RSRT=LIB
+  run.sh` runs against one.
 - **wa**: with the gaps worked around (a scratch copy), does the rest of
   the program match rustc? That's how deeper bugs are found behind the
   first rejects. The copies are in wa/ (`PORTS_DIR=tests/ports/wa
   tests/ports/run.sh NAME`); each one's header names the gaps it works
   around.
 
-## Summary (plan head c281289, preview = + rsc6/std 46e0e1d, rsc6/sema b8f3fd4, rsc6/codegen e0a91b6)
+## Summary (plan head c281289; preview = c281289 + rsc6/std 445c484, rsc6/sema ab2ba8c, rsc6/codegen ca0f619, with librsrt.a rebuilt from it)
 
 - 27 programs, 6,307 lines (60–390 each). All 27 compile under rustc with deterministic output.
 - **"A simple program just works": 0 of 27 at the plan head, 1 of 27 on
@@ -67,7 +69,10 @@ Coordinator routing (2026-11-29): P1 is G35 (S, high priority, after G6
 and G34). P2–P9 are G36–G43 (L), in L's order: VecDeque, u8 ASCII,
 join/concat, as_deref, matches/split_inclusive, char::from_u32,
 then_with, iter::once/repeat/empty. S37 and R1 are in the next merge
-batch. Gaps P10 and later are reported but not yet routed.
+batch. Report 2 routing: P10 G47, P11 G48 (S, high); P12's diagnostic
+G49 (S); P12 G50 (L, high), P13 G51, P15 G52, P16 G53, P17 G54, P18 G55,
+P20 G56 (L); P14 after 3.4; P19 is G25; P21 done on rsc6/std 65d0f9f.
+Gaps P22 and later are reported but not yet routed.
 
 Status: **open** (reported, not fixed), **flight** (fixed on a worker
 branch, not yet in the plan head), **fixed** (in the plan head).
@@ -85,18 +90,18 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P7 (G36–43) | std | `join` and `concat` on slices of strings | `vec!["a".to_string()].join("-")`, `["x", "y"].concat()` | routed (G36–43, L) |
 | P8 (G36–43) | std | `str::matches`, `str::split_inclusive` | `"a,b".matches(',').count()` | routed (G36–43, L) |
 | P9 (G36–43) | std | `Ordering::then_with` (`then` is there) | `1.cmp(&1).then_with(\|\| 2.cmp(&1))` | routed (G36–43, L) |
-| P10 | sema | a struct variant through a glob import (`use E::*;`), in a pattern or an expression: E0412 "cannot find type `B`" (tuple and unit variants work) | `enum E { A(u8), B { x: u8 } } use E::*; fn main() { let e = B { x: 2 }; if let B { x } = e { println!("{}", x); } }` | open |
-| P11 | sema | a tuple struct or variant constructor as a function value: "not supported" | `Some(3).map(V::I)`, `.map(Some)`, `.map(W)` | open |
-| P12 | std (+ sema diag) | no `FromStr` for f32/f64; and rsc reports the missing impl as E0282 "type annotations needed", not E0277 | `let x: f64 = "2.5".parse().unwrap();` | open |
-| P13 | std | `collections::BTreeMap` (and BTreeSet) | `let mut m = BTreeMap::new(); m.insert(2, 'b');` | open |
-| P14 | std (+ 3.4) | `std::error::Error`; then `Box<dyn Error>` and `?` into it, `"msg".into()` (needs dyn, phase 3) | `impl std::error::Error for MyErr {}` | open |
-| P15 | std | `Option<&T>::cloned` (`copied` works) | `[1, 2].first().cloned()` | open |
-| P16 | std | `FromIterator` for `Result<V, E>` and `Option<V>` (collect stops at the first Err/None) | `iter.map(\|s\| s.parse::<i32>()).collect::<Result<Vec<_>, _>>()` | open |
-| P17 | std | `from_str_radix` on the integers | `i64::from_str_radix("ff", 16)` | open |
-| P18 | std | `str::escape_default` (and `escape_debug`) | `"a\"b".escape_default().to_string()` | open |
-| P19 | std (G25) | a closure or a fn item as a `Pattern` | `s.contains(\|c: char\| c.is_ascii_digit())`, `s.starts_with(char::is_whitespace)` | open (planned) |
-| P20 | std | Iterator `find_map`, `flatten`, `try_fold` | `(0..9).find_map(\|i\| if i > 3 { Some(i) } else { None })` | open |
-| P21 | std | `mem::take` (`replace` and `swap` work) | `std::mem::take(&mut s)` | open |
+| P10 (G47) | sema | a struct variant through a glob import (`use E::*;`), in a pattern or an expression: E0412 "cannot find type `B`" (tuple and unit variants work) | `enum E { A(u8), B { x: u8 } } use E::*; fn main() { let e = B { x: 2 }; if let B { x } = e { println!("{}", x); } }` | routed (G47, S) |
+| P11 (G48) | sema | a tuple struct or variant constructor as a function value: "not supported" | `Some(3).map(V::I)`, `.map(Some)`, `.map(W)` | routed (G48, S) |
+| P12 (G50, G49) | std (+ sema diag) | no `FromStr` for f32/f64; and rsc reports the missing impl as E0282 "type annotations needed", not E0277 | `let x: f64 = "2.5".parse().unwrap();` | routed (G50 std, L; G49 diagnostic, S) |
+| P13 (G51) | std | `collections::BTreeMap` (and BTreeSet) | `let mut m = BTreeMap::new(); m.insert(2, 'b');` | routed (G51, L) |
+| P14 | std (+ 3.4) | `std::error::Error`; then `Box<dyn Error>` and `?` into it, `"msg".into()` (needs dyn, phase 3) | `impl std::error::Error for MyErr {}` | queued after 3.4 dyn |
+| P15 (G52) | std | `Option<&T>::cloned` (`copied` works) | `[1, 2].first().cloned()` | routed (G52, L) |
+| P16 (G53) | std | `FromIterator` for `Result<V, E>` and `Option<V>` (collect stops at the first Err/None) | `iter.map(\|s\| s.parse::<i32>()).collect::<Result<Vec<_>, _>>()` | routed (G53, L) |
+| P17 (G54) | std | `from_str_radix` on the integers | `i64::from_str_radix("ff", 16)` | routed (G54, L) |
+| P18 (G55) | std | `str::escape_default` (and `escape_debug`) | `"a\"b".escape_default().to_string()` | routed (G55, L) |
+| P19 (G25) | std (G25) | a closure or a fn item as a `Pattern` | `s.contains(\|c: char\| c.is_ascii_digit())`, `s.starts_with(char::is_whitespace)` | routed (G25) |
+| P20 (G56) | std | Iterator `find_map`, `flatten`, `try_fold` | `(0..9).find_map(\|i\| if i > 3 { Some(i) } else { None })` | routed (G56, L) |
+| P21 | std | `mem::take` (`replace` and `swap` work) | `std::mem::take(&mut s)` | flight (rsc6/std 65d0f9f) |
 | P22 | sema | a reference in a constant or static: "not supported"; also a byte string in a constant (`const B64: &[u8; 64] = b"..";`) | `const ONE: &[u8] = &[1, 2, 3];`, `const ROWS: &[&str] = &["x"];`, a `&'static [&str]` field in a static's struct literal (`[&str; 2]` by value works) | open |
 | P23 | std | slice `chunks` (and probably `windows`, `chunks_exact`) | `for c in v.chunks(2) {}` | open |
 | P24 | std | `to_vec` needs `T: Copy` (SliceCopyExt); rustc's needs Clone | `fn f(p: &Vec<String>) -> Vec<String> { p[1..].to_vec() }` | open |
@@ -113,9 +118,9 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P33 | std | `AsRef` (a user bound `S: AsRef<str>`): "this standard library trait … not supported" | `fn f<S: AsRef<str>>(s: S) -> usize { s.as_ref().len() }` | open |
 | P34 | std | `Vec::drain` | `v.drain(1..3).collect::<Vec<_>>()` | open |
 | P35 | std | `sort_unstable_by` (and `_by_key`; `sort_unstable` works) | `v.sort_unstable_by(\|a, b\| b.cmp(a))` | open |
-| **ICE1** | sema | panic at src/sema/traits.rs:650 (resolve_trait_call: "range end index 3 out of range for slice of length 2") on an operator over a generic ADT whose impl bounds say `T: Copy + Mul<Output = T>`, used inside a generic fn | `struct W<T>(T); impl<T: Copy + Mul<Output = T>> Mul for W<T> { type Output = T; fn mul(self, o: W<T>) -> T { self.0 * o.0 } } fn f<T: Copy + Mul<Output = T>>(a: T, b: T) -> T { W(a) * W(b) }` | open (reported at once) |
+| **ICE1** | sema | panic at src/sema/traits.rs:650, 655 on the preview (resolve_trait_call: "range end index 3 out of range for slice of length 2") on an operator over a generic ADT whose impl bounds say `T: Copy + Mul<Output = T>`, used inside a generic fn | `struct W<T>(T); impl<T: Copy + Mul<Output = T>> Mul for W<T> { type Output = T; fn mul(self, o: W<T>) -> T { self.0 * o.0 } } fn f<T: Copy + Mul<Output = T>>(a: T, b: T) -> T { W(a) * W(b) }` | open (reported at once) |
 | **ICE2** | sema/codegen | `codegen: call: wrong argument count` when a `#[track_caller]` fn item goes through a generic `F: Fn` (so `.map(Option::unwrap)`, `.lines().map(Result::unwrap)`) | `#[track_caller] fn check(x: i32) -> i32 { x * 2 } fn apply<F: Fn(i32) -> i32>(f: F, x: i32) -> i32 { f(x) } fn main() { apply(check, 3); }` | open (reported at once) |
-| K1 | sema | `(LIT op x) as u8` with x: u32: the cast's target leaks into the literal ("expected u8, found u32"); `(x op LIT) as u8` works. The stackfall port's `(3 - d) as u8` | `let cp: u32 = 5; let b = (0xE0 \| cp) as u8;` | open (known from stackfall) |
+| K1 | sema | `(LIT op x) as u8` with x: u32: the cast's target leaks into the literal ("expected u8, found u32"); `(x op LIT) as u8` works. The stackfall port's `(3 - d) as u8` | `let cp: u32 = 5; let b = (0xE0 \| cp) as u8;` | flight (passes on the preview: rsc6/sema ab2ba8c) |
 | P36 | sema | an associated const in a trait: "not supported" | `trait Num { const ZERO: Self; } impl Num for i64 { const ZERO: i64 = 0; }` | open |
 | P37 | sema | a pattern in a fn parameter: "not supported" (closure parameters work) | `fn index(&self, (r, c): (usize, usize)) -> &T` | open |
 | P38 | sema | an array of array refs doesn't coerce to `&[&[T]]` at a call or a typed let | `fn total(rows: &[&[i64]]) -> i64 {..} total(&[&[1, 1], &[1, 0]]);` | open |
