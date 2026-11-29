@@ -79,7 +79,12 @@ each).
 | `rsc-reject` | rsc reports an error on a program rustc accepts (the worst) |
 | `rsc-unsupported` | rsc says "not supported" / "not implemented" |
 | `rsc-crash` | rsc-host panics or dies |
-| `rsc-slow` | rsc-host takes over 5 s (`SLOW_S`, confirmed alone, with `-Z time-passes` in info.txt), its object has over 256 KiB of code (`TEXT_MAX`, the SHF_EXECINSTR sections), or it times out (60 s); counted even when the outcomes agree (a mismatch wins, noting the slowness); saved with orig.rs, not reduced |
+| `rsc-bloat` | one function in rsc's object is over 64 KiB (`FN_MAX`: the biggest STT_FUNC symbol); signature: the function's name shape (`rs.S.fN`) |
+| `rsc-slow` | rsc-host takes over 5 s (`SLOW_S`, confirmed alone), signature: the slowest pass of `-Z time-passes`; or it times out (60 s: saved with orig.rs, not reduced) |
+
+`rsc-bloat` and `rsc-slow` count even when the outcomes agree (a mismatch
+wins, noting them in its detail), and reduce without a container. Every
+candidate compile runs with `-Z time-passes`; info.txt has the pass times.
 | `link-fail` | rsc's object doesn't link with the cross tcc and librsrt.a |
 | `cand-crash` | the candidate dies (signal, timeout) where the oracle doesn't |
 | `wrong-outcome` | the status class or the panic location differs |
