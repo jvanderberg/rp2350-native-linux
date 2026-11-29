@@ -207,9 +207,12 @@ impl Checker<'_, '_> {
                 // the place, which may use anything its fields reach, even
                 // through a reference (rustc's places_conflict at
                 // AccessDepth::Drop): `*s.url` with `S: Drop`.
+                // A Box's drop drops its contents: a loan of `*b` (or
+                // inside it) conflicts with dropping `b`, as rustc's
+                // places_conflict (only a reference's deref stops a drop).
                 let through = depth == Depth::Drop
                     && conflicts(&l.place, place, Depth::Deep)
-                    && self.dtor_field(&l.place).is_some_and(|k| k >= place.proj.len());
+                    && (self.dtor_field(&l.place).is_some_and(|k| k >= place.proj.len()) || l.owned);
                 if !through {
                     continue;
                 }
@@ -447,7 +450,7 @@ impl Checker<'_, '_> {
                     break;
                 }
                 let l = &self.la.loans[i];
-                if self.la.scopes.univ.contains(i) && !self.unwound.contains(i) && !l.ignored && l.kind != BorrowKind::Fake && !l.place.proj.contains(&Proj::Deref) {
+                if self.la.scopes.univ.contains(i) && !self.unwound.contains(i) && !l.ignored && l.kind != BorrowKind::Fake && l.owned {
                     self.unwound.insert(i);
                     self.unwinds.push((i as u32, sp));
                 }
@@ -482,7 +485,7 @@ impl Checker<'_, '_> {
                         break;
                     }
                     let l = &self.la.loans[i];
-                    if !l.ignored && l.kind != BorrowKind::Fake && !l.place.proj.contains(&Proj::Deref) {
+                    if !l.ignored && l.kind != BorrowKind::Fake && l.owned {
                         let root = Place::local(l.place.local);
                         self.dead(i, sp, &root);
                     }

@@ -130,6 +130,9 @@ pub struct Loan<'b> {
     /// Behind a shared reference or a raw pointer: such a loan never
     /// conflicts (rustc's `ignore_borrow`), but its region still counts.
     pub ignored: bool,
+    /// Its place dies with its local: no deref of a reference or raw
+    /// pointer on the way (a Box's contents do die with it).
+    pub owned: bool,
 }
 
 const NOTHING: u32 = u32::MAX;
@@ -333,7 +336,10 @@ impl<'a> Gen<'_, 'a> {
             ignored = true;
         }
         let dest_local = if dest.proj.is_empty() { Some(dest.local) } else { None };
-        self.out.loans.push(Loan { place: q, kind: k, region, point, dest: dest_local, ignored });
+        // deref_kinds reports every deref but a Box's; one it can't type
+        // makes the loan ignored above.
+        let owned = nfound == 0;
+        self.out.loans.push(Loan { place: q, kind: k, region, point, dest: dest_local, ignored, owned });
     }
 
     fn assign(&mut self, point: u32, p: &Place, rv: &'a Rvalue) {
