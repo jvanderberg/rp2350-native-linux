@@ -5,7 +5,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::asm;
-use rsc::sys::{Errno, Sys, EINVAL, ENOMEM};
+use rsc::sys::{Errno, FileAt, Sys, EINVAL, EIO, ENOMEM};
 
 const AT_FDCWD: isize = -100;
 const O_RDONLY: usize = 0;
@@ -17,6 +17,7 @@ const EINTR: i32 = 4;
 
 mod nr {
     pub const READ: usize = 3;
+    pub const PREAD64: usize = 180;
     pub const WRITE: usize = 4;
     pub const CLOSE: usize = 6;
     pub const GETRUSAGE: usize = 77;
@@ -104,6 +105,41 @@ fn fd_size(fd: i32) -> Result<usize, i32> {
     sc(nr::STATX, [fd as usize, b"\0".as_ptr() as usize, AT_EMPTY_PATH, STATX_SIZE, buf.as_mut_ptr() as usize, 0])?;
     // stx_size is at byte 0x28
     Ok(buf[5] as usize)
+}
+
+/// An open file read at offsets (pread64; the EABI puts the 64-bit offset
+/// in an even register pair, r4:r5).
+struct Fd {
+    fd: i32,
+    len: u64,
+}
+
+impl FileAt for Fd {
+    fn len(&mut self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&mut self, mut off: u64, mut buf: &mut [u8]) -> Result<(), Errno> {
+        while !buf.is_empty() {
+            let a = [self.fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0, off as usize, (off >> 32) as usize];
+            match sc(nr::PREAD64, a) {
+                Ok(0) => return Err(EIO),
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    off += n as u64;
+                }
+                Err(EINTR) => {}
+                Err(e) => return Err(Errno(e)),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Fd {
+    fn drop(&mut self) {
+        close(self.fd);
+    }
 }
 
 fn read_fd(fd: i32) -> Result<Vec<u8>, i32> {
@@ -212,6 +248,14 @@ impl ArmSys {
 }
 
 impl Sys for ArmSys {
+    fn open_at(&mut self, path: &str) -> Result<alloc::boxed::Box<dyn FileAt>, Errno> {
+        let fd = open(path, O_RDONLY, 0).map_err(Errno)?;
+        // the Fd closes it on an error too
+        let mut f = Fd { fd, len: 0 };
+        f.len = fd_size(fd).map_err(Errno)? as u64;
+        Ok(alloc::boxed::Box::new(f))
+    }
+
     fn read_file(&mut self, path: &str) -> Result<Vec<u8>, Errno> {
         let fd = open(path, O_RDONLY, 0).map_err(Errno)?;
         let r = read_fd(fd);

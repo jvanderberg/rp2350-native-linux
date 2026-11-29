@@ -5,6 +5,10 @@ use super::fmt::Debug;
 use super::intrinsics::{panic_expect_err, panic_unwrap_err, panic_unwrap_err_ok};
 use super::option::Option::{self, None, Some};
 use super::default::Default;
+/// Result's iterators are Option's, over the Ok value if any (core's
+/// are their own types).
+pub use super::option::{IntoIter, Iter, IterMut};
+use super::iter::IntoIterator;
 use self::Result::{Err, Ok};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -87,6 +91,48 @@ impl<T, E> Result<T, E> {
             Err(e) => Err(op(e)),
         }
     }
+
+    pub fn map_or<U, F: FnOnce(T) -> U>(self, default: U, f: F) -> U {
+        match self {
+            Ok(x) => f(x),
+            Err(_) => default,
+        }
+    }
+
+    pub fn and_then<U, F: FnOnce(T) -> Result<U, E>>(self, op: F) -> Result<U, E> {
+        match self {
+            Ok(x) => op(x),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn or_else<F, O: FnOnce(E) -> Result<T, F>>(self, op: O) -> Result<T, F> {
+        match self {
+            Ok(x) => Ok(x),
+            Err(e) => op(e),
+        }
+    }
+
+    pub fn unwrap_or_else<F: FnOnce(E) -> T>(self, op: F) -> T {
+        match self {
+            Ok(x) => x,
+            Err(e) => op(e),
+        }
+    }
+
+    pub fn iter(&self) -> Iter<'_, T> {
+        Iter { inner: match self {
+            Ok(x) => Some(x),
+            Err(_) => None,
+        } }
+    }
+
+    pub fn iter_mut(&mut self) -> IterMut<'_, T> {
+        IterMut { inner: match self {
+            Ok(x) => Some(x),
+            Err(_) => None,
+        } }
+    }
 }
 
 impl<T: Default, E> Result<T, E> {
@@ -132,5 +178,29 @@ impl<T: Debug, E> Result<T, E> {
             Ok(x) => panic_expect_err(msg, &x),
             Err(e) => e,
         }
+    }
+}
+
+impl<T, E> IntoIterator for Result<T, E> {
+    type Item = T;
+    type IntoIter = IntoIter<T>;
+    fn into_iter(self) -> IntoIter<T> {
+        IntoIter { inner: self.ok() }
+    }
+}
+
+impl<'a, T, E> IntoIterator for &'a Result<T, E> {
+    type Item = &'a T;
+    type IntoIter = Iter<'a, T>;
+    fn into_iter(self) -> Iter<'a, T> {
+        self.iter()
+    }
+}
+
+impl<'a, T, E> IntoIterator for &'a mut Result<T, E> {
+    type Item = &'a mut T;
+    type IntoIter = IterMut<'a, T>;
+    fn into_iter(self) -> IterMut<'a, T> {
+        self.iter_mut()
     }
 }

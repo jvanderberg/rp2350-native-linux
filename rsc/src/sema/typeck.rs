@@ -259,6 +259,10 @@ pub struct Ck<'a> {
     prefix: String,
     loops: Vec<LoopCx>,
     neg_lits: Vec<ExprId>,
+    /// Inside `unsafe` (a block, an `unsafe fn`'s body): E0133's.
+    unsafe_depth: u32,
+    /// The target of the `as` whose operand is being checked (G34).
+    cast_to: Option<TyId>,
     lits: Vec<ExprId>,
     errors0: u32,
     /// Checking a call's arguments (reborrows there are two-phase).
@@ -418,6 +422,7 @@ impl<'a> Ck<'a> {
         let bounds = s.fninfo[f.0 as usize].bounds.clone();
         let env = s.bound_closure(&bounds);
         let copy = s.tcx.func(f).copy_params;
+        let in_unsafe = s.unsafe_fns.contains(&f) as u32;
         let own_trait = s.trait_decls.get(&f).map(|x| x.0).or_else(|| s.impls.iter().find(|im| im.methods.contains(&Some(f))).map(|im| im.tr));
         Ck {
             s,
@@ -432,6 +437,8 @@ impl<'a> Ck<'a> {
             prefix,
             loops: Vec::new(),
             neg_lits: Vec::new(),
+            unsafe_depth: in_unsafe,
+            cast_to: None,
             lits: Vec::new(),
             errors0,
             in_args: false,
@@ -871,8 +878,12 @@ impl<'a> Ck<'a> {
                         }
                         // its `()` is the coercion target's (a closure's
                         // return, G27: `|x| { if x > 0 {} }`)
+                        // (E0308 when it already isn't: `'b: { if c { break 'b
+                        // 1u8; } }`)
                         if let Some(t) = target {
-                            self.unify(t, p.unit);
+                            if !self.unify(t, p.unit) {
+                                self.mismatch(sp, t, p.unit);
+                            }
                         }
                         p.unit
                     }
@@ -1037,9 +1048,17 @@ impl<'a> Ck<'a> {
             ExprKind::Struct(path, fields, base) => self.struct_lit(e, path, fields, base),
             ExprKind::Macro(m) => self.macro_expr(e, m),
             // `a..b` as a value: std's `Range { start, end }` (3.2.3)
-            ExprKind::Range(Some(a), Some(b), ast::RangeLimits::HalfOpen) if self.s.iter_lang[4].is_some() => self.range_value(a, b, exp),
+            ExprKind::Range(Some(a), Some(b), ast::RangeLimits::HalfOpen) if self.s.iter_lang[4].is_some() => {
+                let r = crate::ty::AdtId(self.s.iter_lang[4].unwrap_or(0));
+                self.range_value(a, b, exp, r)
+            }
+            // `a..=b`: std's `RangeInclusive::new(a, b)` (3.7, the builder's)
+            ExprKind::Range(Some(a), Some(b), ast::RangeLimits::Closed) if matches!(self.s.std_item(b"iter", b"RangeInclusive", Ns::Type), Some(Def::Adt(_))) => {
+                let Some(Def::Adt(r)) = self.s.std_item(b"iter", b"RangeInclusive", Ns::Type) else { return self.err_ty() };
+                self.range_value(a, b, exp, r)
+            }
             ExprKind::Range(..) => {
-                self.s.unsupported(self.file, sp, "this range outside `for` and slicing (only `a..b` is a value)");
+                self.s.unsupported(self.file, sp, "this range outside `for` and slicing (only `a..b` and `a..=b` are values)");
                 self.err_ty()
             }
             ExprKind::Closure(c) => self.closure(e, c, exp),
@@ -1206,8 +1225,17 @@ impl<'a> Ck<'a> {
         (t, args)
     }
 
+    /// `Adt(a, args)`, the written `args` followed by fresh variables for
+    /// its hidden parameters (G6; its bounds decide them).
+    fn adt_ty(&mut self, a: AdtId, mut args: Vec<TyId>) -> TyId {
+        while args.len() < self.s.tcx.adts[a.0 as usize].generics as usize {
+            args.push(self.inf.new_var(VarKind::Gen));
+        }
+        self.mk(TyKind::Adt(a, args))
+    }
+
     fn adt_fresh(&mut self, a: AdtId) -> (TyId, Vec<TyId>) {
-        let n = self.s.adtinfo[a.0 as usize].params;
+        let n = self.s.tcx.adts[a.0 as usize].generics;
         let args: Vec<TyId> = (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect();
         let t = self.mk(TyKind::Adt(a, args.clone()));
         (t, args)
@@ -1253,7 +1281,7 @@ impl<'a> Ck<'a> {
         if let Def::Variant(a, _) = d {
             let n = self.s.adtinfo[a.0 as usize].params as usize;
             if let Some(args) = self.path_type_args(path, n) {
-                let want = self.mk(TyKind::Adt(a, args));
+                let want = self.adt_ty(a, args);
                 let got = match self.kind_of(ty) {
                     Some(TyKind::FnPtr(_, r)) => r,
                     _ => ty,
@@ -1323,7 +1351,7 @@ impl<'a> Ck<'a> {
                 match (segs[k - 2].args, impl_self.map(|t| self.s.tcx.kind(t).clone())) {
                     (Some(ga), Some(TyKind::Adt(a, _))) => {
                         let n = self.s.adtinfo[a.0 as usize].params as usize;
-                        self.angle_types(ga, n, segs[k - 2].sp).map(|args| self.mk(TyKind::Adt(a, args)))
+                        self.angle_types(ga, n, segs[k - 2].sp).map(|args| self.adt_ty(a, args))
                     }
                     _ => None,
                 }
@@ -1517,7 +1545,8 @@ impl<'a> Ck<'a> {
                 p.bool_
             }
             _ => {
-                let ta = self.expr(a, exp);
+                // (not an `as` target's hint: G34)
+                let ta = self.expr(a, exp.filter(|&t| Some(t) != self.cast_to));
                 let ta = self.deref_scalar(a, ta);
                 match super::bin_which(op, false) {
                     Some(w) if self.overloadable(ta) => {
@@ -1935,7 +1964,13 @@ impl<'a> Ck<'a> {
             Some(TyKind::Float(_)) if matches!(self.ast[x].kind, ExprKind::Lit(ast::Lit { kind: LitKind::Float, .. })) => Some(to),
             _ => None,
         };
+        // the target is a hint (rustc's ExpectCastableToType): to a literal
+        // (`300 as u8` is a u8, `-1 as u8` E0600), a block's tail, an arm,
+        // but not to a binary operation's operands (`binary`): `(3 - d) as
+        // u8` with `d: i32` (G34)
+        let outer = core::mem::replace(&mut self.cast_to, hint);
         let from = self.expr(x, hint);
+        self.cast_to = outer;
         // `h.run(5u8) as u64`: a bound's projection decides `?R` first
         self.settle(from);
         let f = self.sh(from);
@@ -2031,6 +2066,13 @@ impl<'a> Ck<'a> {
         let p = self.peel(f);
         // `keep(c)(1)`: the inner call's Res is its own callee's, not this one's
         let res = if matches!(self.ast[p].kind, ExprKind::Call(..)) { Res::None } else { self.t.res[p.index()] };
+        // an `extern "C"` fn (3.8; rustc's E0133 for any unsafe fn)
+        if let Res::Fn(fid) = res {
+            if self.s.fninfo[fid.0 as usize].src == FnSrc::Extern && self.unsafe_depth == 0 {
+                let m = cat(&["call to unsafe function `", self.s.name(self.s.tcx.func(fid).name), "` is unsafe and requires unsafe block"]);
+                self.err(self.ast[e].sp, "E0133", m);
+            }
+        }
         match res {
             Res::Fn(fid) => {
                 self.t.res[e.index()] = Res::Fn(fid);
@@ -2219,8 +2261,7 @@ impl<'a> Ck<'a> {
 
     /// `a..b` as a value: `Range<T>` (3.2.3).
     #[inline(never)]
-    fn range_value(&mut self, a: ExprId, b: ExprId, exp: Option<TyId>) -> TyId {
-        let r = crate::ty::AdtId(self.s.iter_lang[4].unwrap_or(0));
+    fn range_value(&mut self, a: ExprId, b: ExprId, exp: Option<TyId>, r: AdtId) -> TyId {
         let hint = match exp.and_then(|t| self.kind_of(t)) {
             Some(TyKind::Adt(x, xs)) if x == r => xs.first().copied(),
             _ => None,
@@ -2779,6 +2820,14 @@ impl<'a> Ck<'a> {
 
     /// `coerce`: the tail is coerced to `exp` (which must then be Some).
     fn block(&mut self, b: BlockId, exp: Option<TyId>, coerce: bool) -> TyId {
+        let u = (self.ast[b].kind == ast::BlockKind::Unsafe) as u32;
+        self.unsafe_depth += u;
+        let t = self.block_in(b, exp, coerce);
+        self.unsafe_depth -= u;
+        t
+    }
+
+    fn block_in(&mut self, b: BlockId, exp: Option<TyId>, coerce: bool) -> TyId {
         let blk = self.ast[b];
         let p = self.s.p;
         if blk.kind == ast::BlockKind::Async {
@@ -3894,7 +3943,12 @@ impl<'a> Ck<'a> {
                 if b.ty != st || b.tr == super::traits::COPY {
                     continue;
                 }
-                if out.iter().any(|c| c.0 == b.tr) {
+                if let Some(k) = out.iter().position(|c| c.0 == b.tr) {
+                    // a method's `where Self: It<Item = (A, B)>` restating
+                    // its own trait: its arguments, not the trait's own (G32)
+                    if self.own_trait == Some(b.tr) && Some(st) == self.self_ty {
+                        out[k].2 = Some(b.args.clone());
+                    }
                     continue;
                 }
                 if let Some(i) = self.s.traits[b.tr as usize].items.iter().position(|x| x.name == name) {
@@ -3981,12 +4035,16 @@ impl<'a> Ck<'a> {
     /// Whether `t` is an ADT deriving `tr` (Clone or a comparison trait).
     /// Sema::array_iter of `t`, its referent resolved as far as known.
     fn array_equiv(&mut self, t: TyId) -> Option<TyId> {
-        let t = match self.kind_of(t)? {
+        let t = self.sh(t);
+        if is_var(t) {
+            return None;
+        }
+        let t = match *self.s.tcx.kind(t) {
             TyKind::Ref(m, a) => {
                 let a = self.sh(a);
                 self.mk(TyKind::Ref(m, a))
             }
-            _ => self.sh(t),
+            _ => t,
         };
         self.s.array_iter(t)
     }
@@ -4126,7 +4184,7 @@ impl<'a> Ck<'a> {
                         Some(ga) => self.angle_types(ga, n, s0.sp)?,
                         None => (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect(),
                     };
-                    self.mk(TyKind::Adt(a, args))
+                    self.adt_ty(a, args)
                 }
                 _ => return None,
             }

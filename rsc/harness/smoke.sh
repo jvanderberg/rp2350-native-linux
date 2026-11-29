@@ -23,7 +23,8 @@ check() {	# check NAME WANT-STATUS WANT-SUBSTRING CMD...
 OBJDUMP=arm-none-eabi-objdump READELF=arm-none-eabi-readelf check check-atrans 0 "ok   $B" python3 /native/atrans/check-atrans.py $B
 check version 0 "rsc 0.0.1" qemu-arm $B --version
 check report 0 "src/sys.rs: " qemu-arm $B src/sys.rs
-check not-implemented 1 "not implemented" qemu-arm $B -c src/sys.rs
+# without std.rmeta beside the binary, a compile stops at the import (M5 on)
+check no-std 1 "std.rmeta" qemu-arm $B -c src/sys.rs
 check missing-file 1 "no such file or directory" qemu-arm $B nope.rs
 check usage 2 "unknown option" qemu-arm $B --bogus
 check spawn 0 "spawn: /bin/sh: status 7" qemu-arm $B -Z spawn -- /bin/sh -c 'test "$RSC_SPAWN_TEST" = 1 && exit 7'

@@ -572,6 +572,12 @@ impl<T> Extend<T> for Vec<T> {
             self.extend_desugared(iter.into_iter());
         }
     }
+    fn extend_one(&mut self, item: T) {
+        self.push(item);
+    }
+    fn extend_reserve(&mut self, additional: usize) {
+        self.reserve(additional);
+    }
 }
 
 // G9: core's `impl<'a, T: Copy + 'a> Extend<&'a T> for Vec<T>` is left
