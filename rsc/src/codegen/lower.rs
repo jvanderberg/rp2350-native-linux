@@ -2854,6 +2854,9 @@ impl Session {
                     s
                 }
                 DataDef::Extern(name) => cx.ext(&name),
+                // (contract only, until codegen lays statics out: an
+                // undefined symbol, so a link fails rather than miscompiles)
+                DataDef::Static { .. } => cx.ext("rs_static_not_lowered_yet"),
             };
             cx.data.push(s);
         }
