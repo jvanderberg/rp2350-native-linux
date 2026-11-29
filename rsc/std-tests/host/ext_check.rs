@@ -222,5 +222,41 @@ fn main() {
     ts(&P(3, -4));
     ts(&stdlite::string::String::from("héllo"));
     ts("");
+    // str::parse (StrExt::parse, FromStr in std-lite's num.rs) against
+    // core's, for every integer type: the value, or the error's kind and
+    // its Display
+    let mut inputs: Vec<String> = [
+        "", "+", "-", "0", "-0", "+0", "00", "007", " 1", "1 ", "1_0", "12a", "a12", "--1", "+-1", "-+1", "١",
+        "99999999999999999999x", "x99999999999999999999", "-99999999999999999999", "340282366920938463463374607431768211456",
+    ]
+    .iter()
+    .map(|x| String::from(*x))
+    .collect();
+    for v in [0i128, 1, 7, 9, 10, 99, 100, 127, 128, 255, 256, 32767, 32768, 65535, 65536, 2147483647, 2147483648, 4294967295, 4294967296] {
+        for d in [-1i128, 0, 1] {
+            for sign in ["", "+", "-"] {
+                inputs.push(format!("{}{}", sign, v + d));
+            }
+        }
+    }
+    for v in [i64::MAX as i128, u64::MAX as i128] {
+        for d in [-1i128, 0, 1] {
+            inputs.push(format!("{}", v + d));
+            inputs.push(format!("-{}", v + d));
+        }
+    }
+    macro_rules! check_parse {
+        ($($t:ty),*) => {$(
+            for x in &inputs {
+                let ours = match StrExt::parse::<$t>(x.as_str()) {
+                    SResult::Ok(n) => Ok(n),
+                    SResult::Err(e) => Err(format!("{:?} {}", e.kind(), e)),
+                };
+                let core = x.parse::<$t>().map_err(|e| format!("{:?} {}", e.kind(), e));
+                assert_eq!(ours, core, "parse::<{}>({:?})", stringify!($t), x);
+            }
+        )*};
+    }
+    check_parse!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
     println!("ext_check ok");
 }

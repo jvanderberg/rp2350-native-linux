@@ -2,7 +2,15 @@
 //! prelude (rsc has `len`, `is_empty` and `as_bytes` built in).
 
 use super::option::Option::{self, None, Some};
+use super::result::Result;
 use super::string::String;
+
+/// A type parsed from a string (`str::parse`); the integers' are in
+/// std::num.
+pub trait FromStr: Sized {
+    type Err;
+    fn from_str(s: &str) -> Result<Self, Self::Err>;
+}
 
 /// The char ending at byte `end` of valid UTF-8, and its length.
 pub fn decode_before(b: &[u8], end: usize) -> (u32, usize) {
@@ -150,6 +158,7 @@ pub trait StrExt {
     fn to_ascii_lowercase(&self) -> String;
     fn repeat(&self, n: usize) -> String;
     fn to_owned(&self) -> String;
+    fn parse<F: FromStr>(&self) -> Result<F, F::Err>;
 }
 
 impl StrExt for str {
@@ -205,5 +214,9 @@ impl StrExt for str {
 
     fn to_owned(&self) -> String {
         String::from(self)
+    }
+
+    fn parse<F: FromStr>(&self) -> Result<F, F::Err> {
+        F::from_str(self)
     }
 }

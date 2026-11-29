@@ -23,6 +23,8 @@ pub mod boxed;
 // (`fmt.rs` is rsc-only: this crate's fmt is core's, fmt.rs below.)
 #[path = "../mem.rs"]
 pub mod mem;
+#[path = "../num.rs"]
+pub mod num;
 #[path = "../option.rs"]
 pub mod option;
 #[path = "../prelude.rs"]
