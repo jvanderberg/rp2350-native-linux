@@ -115,9 +115,17 @@ L also provides:
 - `std::slice::{Iter, IterMut}`, with `<[T]>::iter` and `iter_mut`, and
   IntoIterator for `&[T]`, `&mut [T]`, `&Vec<T>` and `&mut Vec<T>`;
 - `std::vec::IntoIter<T>`, with IntoIterator for `Vec<T>`;
-- `std::ops::Range<T>`, an `{ start, end }` struct with Iterator for the
-  integer types, written as one generic impl over a sealed `Step` trait in
-  std. `RangeInclusive` comes later, if the corpus needs it.
+- `Range<T>`, an `{ start, end }` struct with Iterator for the integer
+  types, written as one generic impl over a sealed `Step` trait in std.
+  It's defined in std/iter.rs, and the compiler-bound `std::ops` source
+  re-exports it as `std::ops::Range` with `pub use super::iter::Range;`.
+  The Range lang id names that item. `RangeInclusive` comes later, if the
+  corpus needs it. (Decided 2026-11-29, L's H2.)
+
+std's files are flat: rsc embeds `std/*.rs` (stdsrc.rs STD_FILES), so the
+new modules are std/iter.rs, std/hash.rs, std/borrow.rs and
+std/collections.rs. L adds their four STD_FILES lines and the one OPS_SRC
+line itself; that's its only exception to section 2.
 
 **Compiler side (S):**
 1. Lang ids for Iterator, `Iterator::next`, IntoIterator,
@@ -156,12 +164,13 @@ closures).
 
 ### 3.3 HashMap (frozen)
 
-**std (L), in `std/collections/hash.rs`, as `std::collections::HashMap`
-(and HashSet):**
+**std (L), in std/collections.rs, std/hash.rs and std/borrow.rs, as
+`std::collections::HashMap` (and HashSet):**
 - `std::hash::{Hash, Hasher}`, in core's shapes: `fn hash<H: Hasher>(&self,
   state: &mut H)`, `write`, `write_u8` … `write_usize`, `finish`.
 - Hash impls for the ints, bool, char, str, String, `&T`, tuples up to 4,
-  arrays, slices, Vec, Option and Box.
+  slices, Vec, Option and Box. Arrays wait for const generics, which are
+  out of M6. `&a[..]` hashes as rustc's array does.
 - One hasher, FNV-1a 64-bit with a fixed seed. Iteration order is not
   rustc's, so tests must not print it (plan section 7).
 - HashMap with open addressing:
