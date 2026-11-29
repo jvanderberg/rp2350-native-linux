@@ -1971,11 +1971,17 @@ fn track_caller_impl() {
 }
 
 /// std.rmeta has each intrinsic by its index in INTRS: every one there, at
-/// its discriminant.
+/// its discriminant. The match has no wildcard, so a new `Intr` fails to
+/// compile here until INTRS (and `last`) has it.
 #[test]
 fn intrs_by_discriminant() {
-    for (i, &k) in super::stdsrc::INTRS.iter().enumerate() {
+    use super::stdsrc::{Intr::*, INTRS};
+    for (i, &k) in INTRS.iter().enumerate() {
         assert_eq!(k as usize, i, "{:?}", k);
+        let last = match k {
+            SizeOf | AlignOf | Forget | PtrRead | PtrWrite | PtrAdd | SliceFromRawParts | SliceFromRawPartsMut | StrFromUtf8Unchecked | CharFromU32Unchecked | Alloc | Realloc | Dealloc | PanicStr | PanicBounds | PanicUnwrapNone | PanicUnwrapErr | PanicUnwrapErrOk => false,
+            PanicExpectErr => true,
+        };
+        assert_eq!(last, i == INTRS.len() - 1, "{:?}", k);
     }
-    assert_eq!(super::stdsrc::Intr::PanicExpectErr as usize, super::stdsrc::INTRS.len() - 1);
 }
