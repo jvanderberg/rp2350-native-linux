@@ -600,6 +600,8 @@ impl<'a> B<'a> {
         for x in p.proj.iter() {
             t = match (*x, self.s.tcx.kind(t).clone()) {
                 (Proj::Deref, TyKind::Ref(_, i)) | (Proj::Deref, TyKind::RawPtr(_, i)) => i,
+                // a Box's contents (Lang::boxed)
+                (Proj::Deref, TyKind::Adt(a, args)) if Some(a) == self.s.tcx.lang.boxed => args[0],
                 (Proj::Field(n), TyKind::Tuple(ts)) => ts[n as usize],
                 (Proj::Field(n), TyKind::Adt(a, args)) => self.s.tcx.field_ty(a, &args, variant, n),
                 (Proj::Index(_) | Proj::ConstIndex { .. }, TyKind::Array(e, _)) | (Proj::Index(_) | Proj::ConstIndex { .. }, TyKind::Slice(e)) => e,
@@ -620,32 +622,40 @@ impl<'a> B<'a> {
         self.s.tcx.intern(k)
     }
 
-    /// `use_place` of a value the user wrote: a move out of a Box's
-    /// contents (`*b`, `b.field`, a by-value binding in `match *b`) is
-    /// not supported (rustc's built-in Box allows it; M5 step 5b).
-    pub fn use_place_sp(&mut self, p: Place, ty: TyId, span: Sp) -> Operand {
+    /// `use_place` of a value the user wrote. A move out of a Box's
+    /// contents (`*b`, `(*b).f`, a by-value binding in `match *b`; rustc's
+    /// built-in Box allows it) records each Box it goes through in
+    /// `box_frees` (M5 step 5b): drop elaboration frees such a Box with
+    /// `box_free` instead of dropping it.
+    pub fn use_place_sp(&mut self, p: Place, ty: TyId, _span: Sp) -> Operand {
         let op = self.use_place(p, ty);
         if let Operand::Move(p) = &op {
-            if self.through_box(p) {
-                self.s.unsupported(self.file, span, "moving out of a `Box`'s contents");
-                // (not E0507 too: the crate fails anyway)
-                return Operand::Copy(p.clone());
+            for k in 0..p.proj.len() {
+                if p.proj[k] == Proj::Deref {
+                    let q = Place { local: p.local, proj: p.proj[..k].to_vec() };
+                    let t = self.place_ty(&q);
+                    if let TyKind::Adt(a, args) = self.s.tcx.kind(t) {
+                        if Some(*a) == self.s.lang_box {
+                            let t = args[0];
+                            self.box_free_for(t);
+                        }
+                    }
+                }
             }
         }
         op
     }
 
-    /// Whether `p` goes through a Box's deref (`*b.ptr`).
-    fn through_box(&mut self, p: &Place) -> bool {
-        let Some(bx) = self.s.lang_box else { return false };
-        // the Box is the place before a `.ptr` and its deref
-        (0..p.proj.len().saturating_sub(1)).any(|k| {
-            matches!((p.proj[k], p.proj[k + 1]), (Proj::Field(_), Proj::Deref)) && {
-                let q = Place { local: p.local, proj: p.proj[..k].to_vec() };
-                let t = self.place_ty(&q);
-                matches!(self.s.tcx.kind(t), TyKind::Adt(a, _) if *a == bx)
-            }
-        })
+    /// The `box_frees` entry for a Box of `t` (`box_free::<t>`), made once.
+    fn box_free_for(&mut self, t: TyId) {
+        let Some(bf) = self.s.box_free else { return };
+        if self.body.box_frees.iter().any(|(u, _)| *u == t) {
+            return;
+        }
+        // elaboration adds the call, after need_refs saw the body
+        self.s.need(bf);
+        let c = self.s.callee(bf, alloc::vec![t]);
+        self.body.box_frees.push((t, c));
     }
 
     pub fn use_place(&self, p: Place, ty: TyId) -> Operand {
@@ -1072,9 +1082,9 @@ impl<'a> B<'a> {
         p
     }
 
-    /// `*place` of type `ty`: a reference's or raw pointer's deref, or the
-    /// compiler-known Deref of std-lite's Box (`*b.ptr`), Vec (`[T]`) and
-    /// String (`str`). With its type.
+    /// `*place` of type `ty`: a reference's or raw pointer's deref, Box's
+    /// built-in one (`*b`, the Box place's own), or an overloaded `Deref`
+    /// (Vec's, String's, a user type's). With its type.
     pub fn deref_place(&mut self, place: Place, ty: TyId, span: Sp) -> (Place, TyId) {
         self.deref_place_m(place, ty, false, span)
     }
@@ -1090,10 +1100,9 @@ impl<'a> B<'a> {
         }
         match self.s.tcx.kind(ty).clone() {
             TyKind::Ref(_, i) | TyKind::RawPtr(_, i) => (proj(&place, Proj::Deref), i),
-            TyKind::Adt(a, args) if Some(a) == self.s.lang_box => {
-                let f = self.field_named(a, b"ptr");
-                (proj(&proj(&place, Proj::Field(f)), Proj::Deref), args[0])
-            }
+            // a Box's contents: a deref of the Box place itself (Lang::boxed;
+            // codegen's is its `ptr`'s)
+            TyKind::Adt(a, args) if Some(a) == self.s.lang_box => (proj(&place, Proj::Deref), args[0]),
             _ => (proj(&place, Proj::Deref), ty),
         }
     }

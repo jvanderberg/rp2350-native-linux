@@ -219,6 +219,7 @@ impl Sema {
             .chain([self.lang_box, self.lang_vec, self.lang_string, self.fmt_error, self.spec_adt].map(|a| a.map(|a| a.0)))
             .chain([Some(self.display_trait), Some(self.debug_trait), Some(self.drop_trait), self.mem_drop.map(|f| f.0)])
             .chain([self.fmt_markers.map(|m| m.0 .0), self.fmt_markers.map(|m| m.1 .0)])
+            .chain([self.box_free.map(|f| f.0)])
         {
             e.opt(x);
         }
@@ -471,7 +472,7 @@ impl Sema {
         }
         let n = d.n();
         self.trait_decls.0 = (0..n).map(|_| (d.u(), d.u())).collect();
-        let ids: [Option<u32>; 27] = core::array::from_fn(|_| d.opt());
+        let ids: [Option<u32>; 28] = core::array::from_fn(|_| d.opt());
         let fnid = |x: Option<u32>| x.map(FnId);
         let adt = |x: Option<u32>| x.map(AdtId);
         self.str_eq = fnid(ids[0]);
@@ -483,6 +484,7 @@ impl Sema {
         (self.display_trait, self.debug_trait, self.drop_trait) = (ids[21].unwrap_or(0), ids[22].unwrap_or(0), ids[23].unwrap_or(0));
         self.mem_drop = fnid(ids[24]);
         self.fmt_markers = ids[25].zip(ids[26]).map(|(a, b)| (FnId(a), FnId(b)));
+        self.box_free = fnid(ids[27]);
         self.prelude = ScopeId(d.u());
         self.fmt_result = d.ty();
         let n = d.n();

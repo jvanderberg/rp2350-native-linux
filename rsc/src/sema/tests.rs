@@ -1144,21 +1144,44 @@ fn main() { let mut w: Vec<u32> = Vec::new(); w.push(7); w.push(w[0]); w.insert(
     }
 }
 
+/// Moves out of a Box's contents (M5 step 5b; rustc's built-in Box allows
+/// them): `move (*_b)` on the Box place itself, and a `box_frees` entry
+/// per T moved out of (whole or partly, through nested Boxes too), a
+/// box_free instance in a concrete body and `box_free<T>` in a generic one.
+/// Copy reads, borrows and ref bindings through a Box record none.
 #[test]
-fn box_moves_unsupported() {
-    // moving out of `*b` (rustc's built-in Box allows it) is step 5b; not
-    // E0507. Copy reads, borrows and ref bindings through a Box work.
-    let unsup = |src: &str| {
-        let (_, d) = run(src);
-        assert!(d.len() == 1 && d[0].msg.contains("moving out of a `Box`'s contents is not supported"), "{}", show(&d));
+fn box_moves() {
+    let body = |t: &str, name: &str| -> String {
+        let at = t.find(name).unwrap_or_else(|| panic!("no {name} in:\n{t}"));
+        String::from(&t[at..at + t[at..].find("\n}\n").unwrap()])
     };
-    unsup("struct A { x: String, n: u32 } fn main() { let a: Box<A> = Box::new(A { x: String::new(), n: 3 }); let _n = a.n; let _x = a.x; }");
-    unsup("fn main() { let b = Box::new(String::new()); let _s = *b; }");
-    unsup("enum L { N(u32, Box<L>), E } fn main() { let b = Box::new(L::N(1, Box::new(L::E))); match *b { L::N(_, next) => { let _ = next; } L::E => {} } }");
+    let t = ir("struct A { x: String, n: u32 }
+enum L { N(u32, Box<L>), E }
+fn main() {
+    let a: Box<A> = Box::new(A { x: String::new(), n: 3 });
+    let _n = a.n;
+    let _x = a.x;
+    let b = Box::new(String::new());
+    let _s = *b;
+    let l = Box::new(L::N(1, Box::new(L::E)));
+    match *l { L::N(_, next) => { let _ = next; } L::E => {} }
+    let bb = Box::new(Box::new(String::new()));
+    let _t = **bb;
+}
+fn take<T>(b: Box<T>) -> T { *b }");
+    let m = body(&t, "fn rs.main(");
+    assert!(m.contains("= move (*_") && !m.contains(".0)"), "{m}");
+    for want in ["box_free A = rs.std.boxed.box_free.inst", "box_free String = ", "box_free L = ", "box_free Box<String> = "] {
+        assert!(m.contains(want), "{want}: {m}");
+    }
+    assert_eq!(m.matches("box_free String = ").count(), 1, "{m}");
+    let g = body(&t, "fn rs.take(");
+    assert!(g.contains("box_free T0 = rs.std.boxed.box_free::<T0>;"), "{g}");
     let ok = "struct A { x: u32, s: String } fn main() { let a = Box::new(A { x: 1, s: String::new() });
 let v = a.x + 1; let r = &a.s; let k = *Box::new(5u8); println!(\"{} {} {}\", v, r, k);
 match *a { A { x, ref s } => { let _ = (x, s); } } }";
     assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
+    assert!(!ir(ok).contains("box_free "), "{}", ir(ok));
 }
 
 #[test]

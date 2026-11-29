@@ -551,6 +551,8 @@ pub struct Sema {
     pub debug_trait: u32,
     pub drop_trait: u32,
     pub mem_drop: Option<FnId>,
+    /// std's `boxed::box_free<T>`: the callee of `Body.box_frees`.
+    pub box_free: Option<FnId>,
     /// The generic stand-ins for `display_fn(T)` / `debug_fn(T)` in generic
     /// bodies (`Callee::Generic(marker, [T])`), resolved at instantiation.
     pub fmt_markers: Option<(FnId, FnId)>,
@@ -656,6 +658,7 @@ impl Sema {
             debug_trait: 0,
             drop_trait: 0,
             mem_drop: None,
+            box_free: None,
             fmt_markers: None,
         };
         s.init_prims();
