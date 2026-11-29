@@ -1,0 +1,7 @@
+S(None)
+R(Ok(1.5))
+R(Err(no))
+S(None)
+S(Some(255))
+S(Some(7))
+W len 0

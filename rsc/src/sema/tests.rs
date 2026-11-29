@@ -1357,6 +1357,31 @@ fn main() { let p: P = Default::default(); let _: (u8, E) = f(); let _ = (p.x, p
     }
 }
 
+/// From/Into at a partly known source (fuzzer bug 14): the one impl whose
+/// header unifies is selected (not the reflexive `impl<T> From<T> for T`,
+/// whose T can't be both), through the blanket Into's `U: From<T>`, before
+/// the literal defaults (`Some(3)` is `Option<u8>`).
+#[test]
+fn from_into_partly_known() {
+    let t = ir("struct S(Option<u8>);
+impl From<Option<u8>> for S { fn from(o: Option<u8>) -> S { S(o) } }
+struct R(Result<f64, &'static str>);
+impl From<Result<f64, &'static str>> for R { fn from(r: Result<f64, &'static str>) -> R { R(r) } }
+fn main() {
+    let a: S = None.into();
+    let b: R = Ok(1.5).into();
+    let c = S::from(None);
+    let d: S = Some(3).into();
+    let e: S = From::from(None);
+    let _ = (a.0, b.0, c.0, d.0, e.0);
+}");
+    assert!(t.contains("const 3_u8") && !t.contains("3_i32"), "{t}");
+    // still an error when no impl's source unifies
+    assert_eq!(codes("struct S(Option<u8>);
+impl From<Option<u8>> for S { fn from(o: Option<u8>) -> S { S(o) } }
+fn main() { let d: S = Some(\"x\").into(); let _ = d.0; }"), ["E0277"]);
+}
+
 /// Free and block-local consts are evaluated used or not, as rustc does
 /// (statics already were); an associated const waits for a use, and so
 /// does a form rsc can't evaluate.
