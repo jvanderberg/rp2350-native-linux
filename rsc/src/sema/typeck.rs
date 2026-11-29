@@ -3786,11 +3786,14 @@ impl<'a> Ck<'a> {
                     }
                     continue;
                 }
-                // `i32::from(x)` with x's type pending: the lossless
-                // conversions are compiler-known beside the one written impl
-                // (`From<T> for T`), so it isn't the only one (from-run)
+                // `i32::from(x)` or `s.partial_cmp(&x)` with x's type
+                // pending: a compiler-known impl (the lossless conversions; a
+                // derived `PartialOrd<S>`) is beside the one written impl
+                // (`From<T> for T`, `PartialOrd<u16> for S`), so that one
+                // isn't the only one (from-run)
                 let scalar = matches!(self.kind_of(st), Some(TyKind::Int(_) | TyKind::Float(_) | TyKind::Char));
-                if scalar && Some(tr) == self.s.from_trait && args.first().is_some_and(|&a| is_var(self.sh(a))) {
+                let known = scalar && Some(tr) == self.s.from_trait || self.s.is_cmp_trait(tr) && self.derived_head(tr, st);
+                if known && args.first().is_some_and(|&a| is_var(self.sh(a))) {
                     continue;
                 }
                 if let [i] = hits[..] {
