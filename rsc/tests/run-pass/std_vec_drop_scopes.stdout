@@ -1,0 +1,40 @@
+pop until empty
+got 5
+  drop 5
+got 4
+  drop 4
+got 3
+  drop 3
+got 2
+  drop 2
+got 1
+  drop 1
+refill, truncate to 2, then clear
+  drop 12
+  drop 13
+len 2
+  drop 10
+  drop 11
+len 0 cap true
+reassign
+  drop 20
+  drop 21
+after reassign 0
+explicit drop
+  drop 30
+  drop 31
+  drop 32
+a bag
+took 40
+  drop 40
+  drop bag b (2 items)
+  drop 41
+  drop 42
+options
+took true left true
+  drop 52
+set 2 to None
+  drop 50
+end of main
+  drop 60
+  drop 61

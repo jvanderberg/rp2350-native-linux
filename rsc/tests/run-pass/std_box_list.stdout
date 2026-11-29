@@ -1,0 +1,16 @@
+[50 40 30 20 10] len 5
+peek Some(50) sum 150
+  drop node 50
+pop Some(50)
+[40 30 20 10] len 4
+[10 20 30 40] len 4
+[11 20 30 40] len 4
+  drop node 11
+pop Some(11)
+empty pop None peek None sum 0
+[] len 0
+drop the list
+  drop node 20
+  drop node 30
+  drop node 40
+end
