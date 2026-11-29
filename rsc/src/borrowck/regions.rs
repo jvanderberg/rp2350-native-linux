@@ -1331,8 +1331,14 @@ fn push_succs(body: &Body, bb: usize, idx: usize, stack: &mut Vec<(u32, u32)>) {
 
 /// Plan 5.2 item 7: a universal region may outlive another only if a
 /// declared or implied bound says so.
+///
+/// Not in a closure's body: what it needs between its universal regions
+/// (its captures' slots, its environment reference, its parameters',
+/// `'static`) are rustc's closure region requirements, propagated to the
+/// creator. rsc accepts them instead (docs/rsc-m6-closures-borrowck.md 3):
+/// a missed error, never a false reject.
 pub fn check_universal(cx: &Cx, v: &Values, rep: &mut Report) {
-    if !cx.own_sig {
+    if !cx.own_sig || cx.tcx.closures.iter().any(|d| d.body == cx.body.func) {
         return;
     }
     let u = cx.univ as usize;

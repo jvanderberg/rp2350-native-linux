@@ -531,11 +531,14 @@ impl Sink for FlagSink<'_> {
     }
 }
 
-fn moved_label(at: Option<Sp>, sp: Sp) -> &'static str {
-    if at == Some(sp) {
-        "value moved here, in previous iteration of loop"
-    } else {
-        "value moved here"
+/// The label of a move site found by `move_site` (`(span, into a
+/// closure)`): rustc's "value moved into closure here" for a by-value
+/// capture.
+fn moved_label(at: Option<(Sp, bool)>, sp: Sp) -> &'static str {
+    match at {
+        Some((_, true)) => "value moved into closure here",
+        Some((a, _)) if a == sp => "value moved here, in previous iteration of loop",
+        _ => "value moved here",
     }
 }
 
@@ -565,7 +568,7 @@ impl Checker<'_, '_> {
         let m = mp as usize;
         if s.contains(self.n + m) {
             let at = self.move_site(mp);
-            self.rep.err_label(sp, "E0382", "use of moved value", at, moved_label(at, sp));
+            self.rep.err_label(sp, "E0382", "use of moved value", at.map(|a| a.0), moved_label(at, sp));
             true
         } else if s.contains(2 * self.n + m) {
             let l = self.mp.paths[m].local.0 as usize;
@@ -623,8 +626,9 @@ impl Checker<'_, '_> {
     }
 
     /// The nearest move of `mp` before the current point, searching the CFG
-    /// backwards (only when reporting E0382, for its label).
-    fn move_site(&self, mp: u32) -> Option<Sp> {
+    /// backwards (only when reporting E0382, for its label), and whether
+    /// it moves into a closure's environment.
+    fn move_site(&self, mp: u32) -> Option<(Sp, bool)> {
         let cfg = &self.cx.cfg;
         let mut seen = BitSet::new(cfg.points());
         let mut work: Vec<(usize, usize)> = Vec::new();
@@ -646,7 +650,9 @@ impl Checker<'_, '_> {
             }
             seen.insert(p);
             if self.moves_at(bb, idx, mp) {
-                return Some(self.cx.span(bb, idx));
+                let b = &self.cx.body.blocks[bb];
+                let closure = b.stmts.get(idx).is_some_and(|st| matches!(&st.kind, StmtKind::Assign(_, Rvalue::Aggregate(crate::ir::AggKind::Closure(..), _))));
+                return Some((self.cx.span(bb, idx), closure));
             }
             back(bb, idx, &mut work);
         }
@@ -675,7 +681,7 @@ impl Checker<'_, '_> {
             });
             if moved {
                 let at = self.move_site(mp);
-                self.rep.err_label(sp, "E0382", "use of partly moved value", at, moved_label(at, sp));
+                self.rep.err_label(sp, "E0382", "use of partly moved value", at.map(|a| a.0), moved_label(at, sp));
             } else if uninit {
                 self.rep.err(sp, "E0381", "used binding is partly uninitialized");
             }
