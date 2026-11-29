@@ -67,6 +67,11 @@ const fn squeeze_at(s: &[u8], i: usize) -> (usize, bool) {
 }
 
 /// (module name, source), in a fixed order: their FileIds follow it.
+/// Host only (`-Z build-std`, `-Z std=source`): the board's rsc imports
+/// std from std.rmeta (docs/rsc-m5-rmeta.md), so none of it is there.
+#[cfg(feature = "board")]
+pub static STD_FILES: &[(&str, &[u8])] = &[];
+#[cfg(not(feature = "board"))]
 pub static STD_FILES: &[(&str, &[u8])] = &[
     ("boxed", squeezed!(include_bytes!("../../std/boxed.rs"))),
     ("mem", squeezed!(include_bytes!("../../std/mem.rs"))),
@@ -249,7 +254,11 @@ pub trait IndexMut<Idx: ?Sized>: Index<Idx> {
 
 pub static OPS: &[u8] = squeezed!(OPS_SRC);
 
-/// The compiler-bound modules parsed as std source after STD_FILES.
+/// The compiler-bound modules parsed as std source after STD_FILES (host
+/// only, as STD_FILES).
+#[cfg(feature = "board")]
+pub static COMPILER_MODS: &[(&str, &[u8])] = &[];
+#[cfg(not(feature = "board"))]
 pub static COMPILER_MODS: &[(&str, &[u8])] = &[("intrinsics", INTRINSICS), ("clone", CLONE), ("cmp", CMP), ("default", DEFAULT), ("convert", CONVERT), ("ops", OPS)];
 
 /// `std::intrinsics` (rsc/std/README.md's table, agreed with H): the

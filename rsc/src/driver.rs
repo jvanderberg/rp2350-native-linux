@@ -67,8 +67,9 @@ pub struct Options<'a> {
     /// `-Z build-std -o DIR`: std-lite as a library, DIR/libstd.a and
     /// DIR/std.rmeta, with no input (host only)
     pub build_std: bool,
-    /// `-Z std=source`: std from the source embedded in rsc, not from
-    /// RUNTIME/std.rmeta and libstd.a (for one step: docs/rsc-m5-rmeta.md)
+    /// `-Z std=source`: std from the source embedded in rsc-host, not from
+    /// RUNTIME/std.rmeta and libstd.a (host only; for one step:
+    /// docs/rsc-m5-rmeta.md)
     pub std_source: bool,
     pub help: bool,
     pub version: bool,
@@ -233,7 +234,8 @@ pub fn parse<'a>(sys: &mut dyn Sys, args: &'a [&'a str]) -> Result<Options<'a>, 
                 Some("alloc-stress") => o.alloc_stress = true,
                 Some("regalloc=off") => o.regalloc = false,
                 Some("build-std") if cfg!(not(feature = "board")) => o.build_std = true,
-                Some("std=source") => o.std_source = true,
+                // (the board has no embedded std)
+                Some("std=source") if cfg!(not(feature = "board")) => o.std_source = true,
                 // the LIR, the default (`lir` from when it wasn't)
                 Some("regalloc=on" | "regalloc=lir") => o.regalloc = true,
                 Some("spawn") => {
