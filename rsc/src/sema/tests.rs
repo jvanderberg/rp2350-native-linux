@@ -229,7 +229,7 @@ fn main() { println!(\"{} {:?} {:>4}\", P(1), P(2), P(3)); }";
     assert_eq!(codes(&with("#[derive(Debug)] struct S; impl fmt::Debug for S { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Ok(()) } }")), ["E0119"]);
     assert_eq!(codes(&with("struct S; impl Display for S { fn fmt(&self, f: &mut Formatter) -> i32 { 0 } }")), ["E0053"]);
     assert_eq!(codes(&with("struct S; impl Clone for S { fn clone(&self) -> S { S } }")), Vec::<String>::new());
-    assert_eq!(codes(&with("struct S; impl PartialOrd for S {}")), ["-"]);
+    assert_eq!(codes(&with("struct S; impl PartialOrd for S {}")), ["E0046", "E0277"]);
     assert_eq!(codes(&with("fn f(x: i32) { write!(x, \"a\"); }")), ["-"]);
     assert_eq!(codes("use std::collections::HashMap; fn main() {}"), ["-"]);
     assert_eq!(codes("struct S; fn main() { println!(\"{}\", S); }"), ["E0277"]);
@@ -452,7 +452,7 @@ fn main() {
         assert!(errs.is_empty(), "{}:\n{}{}", c.tcx.func(b.func).symbol, show(&errs), crate::ir::print::print_body(&c.tcx, &c.sy, b));
     }
     assert_eq!(codes("struct N; #[derive(PartialEq)] struct S { n: N } fn main() { let a = S { n: N }; let b = a == S { n: N }; }"), ["E0369"]);
-    assert_eq!(codes("fn main() { let a = (1, 2); let b = a < (1, 3); }"), ["-"]);
+    assert!(codes("fn main() { let a = (1, 2); let b = a < (1, 3); }").is_empty());
     // slices against arrays, either way round
     assert_eq!(codes("fn main() { let v = [1, 2]; let b = &v[..0] == &[]; let c = &[1, 2] != &v[..]; }"), Vec::<String>::new());
     // turbofish on variants
@@ -1088,5 +1088,30 @@ fn box_moves_unsupported() {
     let ok = "struct A { x: u32, s: String } fn main() { let a = Box::new(A { x: 1, s: String::new() });
 let v = a.x + 1; let r = &a.s; let k = *Box::new(5u8); println!(\"{} {} {}\", v, r, k);
 match *a { A { x, ref s } => { let _ = (x, s); } } }";
+    assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
+}
+
+#[test]
+fn ord_traits_errors() {
+    // derive's requirements, at the definition (rustc's codes and counts)
+    assert_eq!(codes("#[derive(PartialEq)] struct N; #[derive(PartialEq, PartialOrd)] struct S { n: N } fn main() {}"), ["E0277"]);
+    assert_eq!(codes("#[derive(PartialOrd)] struct S; fn main() {}"), ["E0277"]);
+    assert_eq!(codes("#[derive(PartialEq, PartialOrd, Ord)] struct S; fn main() {}"), ["E0277"]);
+    assert_eq!(codes("#[derive(PartialEq, Eq, Ord)] struct S; fn main() {}"), ["E0277"]);
+    assert_eq!(codes("#[derive(PartialEq, Eq, PartialOrd, Ord)] struct S { x: f32 } fn main() {}"), ["E0277", "E0277"]);
+    let (_, d) = run("#[derive(PartialOrd)] struct S; fn main() {}");
+    assert_eq!(d[0].msg, "can't compare `S` with `S`");
+    // `<` needs PartialOrd; floats aren't Ord
+    assert_eq!(codes("struct S; fn main() { let _ = S < S; }"), ["E0369"]);
+    assert_eq!(codes("fn f<T>(a: T, b: T) -> bool { a < b } fn main() {}"), ["E0369"]);
+    assert_eq!(codes("fn main() { let _ = 1.0f32.cmp(&2.0); }"), ["E0599"]);
+    assert_eq!(codes("fn f<T: Ord>(_: T) {} fn main() { f(1.5); }"), ["E0277"]);
+    assert_eq!(codes("fn main() { let _ = 1u8 < 2u16; }"), ["E0308"]);
+    // bounds, supertraits and the impl-less std fns
+    let ok = "use std::cmp::{max, Ordering};
+fn a<T: PartialOrd>(x: T, y: T) -> bool { x < y }
+fn b<T: Ord>(x: T, y: T) -> T { if x <= y { x.max(y) } else { max(x, y) } }
+fn c<T: Ord>(x: &T, y: &T) -> bool { x.cmp(y) == Ordering::Less && x.partial_cmp(y) == Some(Ordering::Less) }
+fn main() { let _ = (a(1, 2), b('a', 'b'), c(&(1, 2), &(1, 3)), a(\"x\", \"y\")); }";
     assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
 }

@@ -6,7 +6,7 @@ use super::intrinsics::{panic_expect_err, panic_unwrap_err, panic_unwrap_err_ok}
 use super::option::Option::{self, None, Some};
 use self::Result::{Err, Ok};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Result<T, E> {
     Ok(T),
     Err(E),

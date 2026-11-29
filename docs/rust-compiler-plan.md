@@ -37,6 +37,10 @@ directory that builds nothing.
   (2026-11-28): `*b` becomes a real place, with move paths, drop
   elaboration for a partly moved Box, and a free-only glue. Until then rsc
   reports them as not supported.
+- Board text budget (2026-11-28, at 570 KiB of 768 after PartialOrd/Ord):
+  the rest of M5 (associated types, Deref/Index, Default, From/Into, Box
+  moves) gets about 25 KiB; M6 gets the remaining ~170 KiB. Reserves: v0 off
+  the board build (~21 KiB) and a second text audit at the end of M5.
 
 ## 1. Recommendation: the backend
 

@@ -110,6 +110,11 @@ impl<'a> V<'a> {
             }
             self.at = (i, blk.stmts.len());
             self.term(&blk.term.kind);
+            // An AscribeCall applies to its block's call: one at most.
+            let n = blk.stmts.iter().filter(|s| matches!(s.kind, StmtKind::AscribeCall { .. })).count();
+            if n > 1 || n == 1 && !matches!(blk.term.kind, TermKind::Call { .. }) {
+                self.fail("AscribeCall not in a block ending in its call, or two of them");
+            }
         }
         if self.err.is_none() {
             self.storage();
@@ -270,7 +275,8 @@ impl<'a> V<'a> {
                     self.fail("Ascribe of a local out of range");
                 }
             }
-            StmtKind::Nop => {}
+            // Checked per block (`ascribe_calls`).
+            StmtKind::AscribeCall { .. } | StmtKind::Nop => {}
         }
     }
 
@@ -550,7 +556,7 @@ impl<'a> V<'a> {
                     StmtKind::StorageLive(l) => s[l.0 as usize / 64] |= 1 << (l.0 % 64),
                     StmtKind::StorageDead(l) => s[l.0 as usize / 64] &= !(1 << (l.0 % 64)),
                     StmtKind::SetDiscriminant(p, _) | StmtKind::FakeRead(p) => place_locals(p, &mut used),
-                    StmtKind::Ascribe(..) | StmtKind::Nop => {}
+                    StmtKind::Ascribe(..) | StmtKind::AscribeCall { .. } | StmtKind::Nop => {}
                 }
                 for l in used {
                     if !live(&s, l) {
