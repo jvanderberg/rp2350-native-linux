@@ -263,7 +263,7 @@ fn self_ty_round_trip() {
     if j == i {
         j = c.tcx.fns.iter().rposition(|f| f.regions.is_some()).unwrap();
     }
-    let file = RmetaWriter::new().finish(&c.tcx, &c.sy, b"");
+    let file = RmetaWriter::new(0).finish(&c.tcx, &c.sy, b"");
     let (mut tcx, mut sy) = (Tcx::new(), Interner::new());
     let mut r = Rmeta::open(Bytes(&file)).unwrap();
     let m = r.import(&mut tcx, &mut sy).unwrap();
@@ -297,7 +297,7 @@ fn rmeta_import() {
     };
     for (name, c, bs) in &all {
         let Some(c) = c else { continue };
-        let mut w = RmetaWriter::new();
+        let mut w = RmetaWriter::new(0);
         for b in bs {
             w.body(b);
         }
@@ -368,7 +368,7 @@ fn rmeta_load_time() {
     use crate::syntax::intern::Interner;
     use crate::ty::Tcx;
     // tables only: the import reads nothing else
-    let files: Vec<Vec<u8>> = corpus().into_iter().filter_map(|(_, c, _)| c.map(|c| RmetaWriter::new().finish(&c.tcx, &c.sy, &[]))).collect();
+    let files: Vec<Vec<u8>> = corpus().into_iter().filter_map(|(_, c, _)| c.map(|c| RmetaWriter::new(0).finish(&c.tcx, &c.sy, &[]))).collect();
     let load = |f: &[u8]| {
         let (mut tcx, mut sy) = (Tcx::new(), Interner::new());
         let mut r = Rmeta::open(Bytes(f)).unwrap();
@@ -441,7 +441,7 @@ fn rmeta_static_data() {
     let s = tcx.add_data(DataDef::Bytes(b"hi".to_vec()));
     let b = tcx.add_data(DataDef::Static { ty: u32_, val: DataVal::Int(5) });
     let _ = (a, s, b);
-    let file = RmetaWriter::new().finish(&tcx, &sy, b"");
+    let file = RmetaWriter::new(0).finish(&tcx, &sy, b"");
     let (mut t2, mut sy2) = (Tcx::new(), Interner::new());
     // something already there, so ids move
     t2.add_data(DataDef::Bytes(b"x".to_vec()));
@@ -452,4 +452,49 @@ fn rmeta_static_data() {
     assert_eq!(*ty, m.ty(tup.0).unwrap());
     assert_eq!(*val, DataVal::Agg(alloc::vec![DataVal::Ref(m.data(2).unwrap()), DataVal::Variant(1, alloc::vec![DataVal::Int(7), DataVal::Zst])]));
     assert!(matches!(t2.data[m.data(2).unwrap().0 as usize], DataDef::Static { val: DataVal::Int(5), .. }));
+}
+
+/// The encoding is pinned to rmeta::FORMAT: the lowering tests' hand-built
+/// crates (no sema, no std: they change only with codegen's irb), each
+/// written with all its bodies, hash to DIGEST with the header's build id
+/// zeroed. An encoding change that fails this bumps FORMAT and updates
+/// DIGEST; a change to irb's programs updates DIGEST alone.
+#[test]
+fn format_pinned() {
+    const DIGEST: u64 = 0x83f15e5ed821f462;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut n = 0;
+    for p in crate::codegen::test_programs() {
+        let mut w = RmetaWriter::new(rmeta::STD);
+        for b in &p.c.bodies {
+            w.body(b);
+        }
+        let mut file = w.finish(&p.c.tcx, p.c.sy(), b"sema");
+        file[16..24].fill(0);
+        for x in file {
+            h = (h ^ x as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        n += 1;
+    }
+    assert!(n > 10);
+    assert_eq!((rmeta::FORMAT, h), (1, DIGEST), "the .rmeta encoding changed: bump FORMAT (and DIGEST)");
+}
+
+/// The header: flags and build id read back; another format, or a cut
+/// header, doesn't open.
+#[test]
+fn rmeta_header() {
+    use crate::ty::Tcx;
+    let sy = crate::syntax::intern::Interner::new();
+    let file = RmetaWriter::new(rmeta::STD).finish(&Tcx::new(), &sy, b"");
+    let r = Rmeta::open(Bytes(&file)).unwrap();
+    assert_eq!((r.flags(), r.build()), (rmeta::STD, BUILD_ID));
+    assert_eq!(&file[..8], b"RSCMETA1");
+    let mut f2 = file.clone();
+    f2[8] ^= 0x40;
+    assert_eq!(Rmeta::open(Bytes(&f2)).err(), Some(Error::Format));
+    let mut f3 = file.clone();
+    f3[0] = b'X';
+    assert_eq!(Rmeta::open(Bytes(&f3)).err(), Some(Error::NotRmeta));
+    assert!(Rmeta::open(Bytes(&file[..20])).is_err());
 }

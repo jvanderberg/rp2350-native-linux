@@ -63,6 +63,9 @@ impl Crate {
         c
     }
 
+    pub fn sy(&self) -> &Interner {
+        &self.sy
+    }
     pub fn int(&mut self, i: IntTy) -> TyId {
         self.tcx.intern(TyKind::Int(i))
     }
