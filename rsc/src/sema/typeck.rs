@@ -152,6 +152,9 @@ pub struct ClosureTy {
 /// The most a reused buffer keeps between bodies (the rest is freed).
 pub const SCRATCH_MAX: usize = 64 * 1024;
 
+/// The `margs` key bit of a `for` loop's `Iterator::next` call.
+pub const NEXT_KEY: u32 = 1 << 31;
+
 impl Tables {
     /// Drops the buffers grown big (one big body's), keeping small ones.
     pub fn trim(&mut self) {
@@ -209,7 +212,14 @@ impl Tables {
     }
     /// The type arguments of a generic method call (empty if none).
     pub fn margs(&self, e: ExprId) -> &[TyId] {
-        self.margs.iter().find(|(i, _)| *i == e.index() as u32).map(|(_, a)| &a[..]).unwrap_or(&[])
+        self.margs_at(e.index() as u32)
+    }
+
+    /// `margs` by key: an expression's index, or a `for` loop's with
+    /// NEXT_KEY (its `Iterator::next` call's; the loop's own is its
+    /// `IntoIterator::into_iter` call's).
+    pub fn margs_at(&self, k: u32) -> &[TyId] {
+        self.margs.iter().find(|(i, _)| *i == k).map(|(_, a)| &a[..]).unwrap_or(&[])
     }
     pub fn closure(&self, e: ExprId) -> Option<&ClosureTy> {
         self.closures.iter().find(|c| c.expr == e.index() as u32)
@@ -546,7 +556,7 @@ impl<'a> Ck<'a> {
             for j in 0..self.t.margs[i].1.len() {
                 let t = self.t.margs[i].1[j];
                 if !had_errors && unresolved.is_none() && self.inf.has_vars(&self.s.tcx, t) {
-                    unresolved = Some(self.ast.exprs[self.t.margs[i].0 as usize].sp);
+                    unresolved = Some(self.ast.exprs[(self.t.margs[i].0 & !NEXT_KEY) as usize].sp);
                 }
                 self.t.margs[i].1[j] = self.inf.resolve(&mut self.s.tcx, t, fallback);
             }
@@ -881,10 +891,7 @@ impl<'a> Ck<'a> {
                         self.t.ty[iter.index()] = p.unit;
                         ta
                     }
-                    _ => {
-                        self.s.unsupported(self.file, self.ast[iter].sp, "a `for` loop over anything but a range `a..b` (iterators are Tier 2)");
-                        self.err_ty()
-                    }
+                    _ => self.for_iter(e, iter),
                 };
                 let mark = self.locals.len();
                 self.pat_top(pat, el, false);
@@ -1630,13 +1637,20 @@ impl<'a> Ck<'a> {
 
     /// The impls of `tr` that may apply to `t`, by Self and by the trait
     /// arguments `args` (a prefix; none: any).
-    fn impls_for(&self, tr: u32, t: TyId, args: &[TyId]) -> Vec<usize> {
-        (0..self.s.impls.len())
+    fn impls_for(&mut self, tr: u32, t: TyId, args: &[TyId]) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..self.s.impls.len())
             .filter(|&i| {
                 let im = &self.s.impls[i];
                 im.tr == tr && self.may_match(im.self_ty, t) && im.trait_args.iter().zip(args.iter()).all(|(&p, &a)| self.may_match(p, a))
             })
-            .collect()
+            .collect();
+        // (not one whose bounds fail for a known `t`: a blanket impl
+        // beside a type's own, or beside a parameter's bound)
+        if !self.inf.has_vars(&self.s.tcx, t) {
+            let t = self.inf.resolve(&mut self.s.tcx, t, t);
+            v.retain(|&i| !self.s.impl_fails(i, t, &self.env, self.copy));
+        }
+        v
     }
 
     /// Of several `hits`, the impls whose whole header unifies with `t` and
@@ -2068,6 +2082,39 @@ impl<'a> Ck<'a> {
             TyKind::Ref(_, x) => self.fn_sig_of(x),
             _ => None,
         }
+    }
+
+    /// `for _ in iter` (contract 3.2.2): `IntoIterator::into_iter(iter)`,
+    /// then `Iterator::next(&mut it)` (their margs at the loop, NEXT_KEY);
+    /// the element type.
+    fn for_iter(&mut self, e: ExprId, iter: ExprId) -> TyId {
+        let te = self.expr(iter, None);
+        let [Some(it), Some(next), Some(ii), Some(into), _] = self.s.iter_lang else {
+            self.s.unsupported(self.file, self.ast[iter].sp, "a `for` loop over anything but a range `a..b` without std's Iterator");
+            return self.err_ty();
+        };
+        let sp = self.ast[e].sp;
+        let known = (!self.inf.has_vars(&self.s.tcx, te)).then(|| self.inf.resolve(&mut self.s.tcx, te, te));
+        if known.is_some_and(|t| self.s.select(t, ii, &[], &self.env, self.copy).is_none()) {
+            let m = cat(&["`", &self.tys(te), "` is not an iterator"]);
+            self.err(self.ast[iter].sp, "E0277", m);
+            return self.err_ty();
+        }
+        let mut ty = te;
+        let mut el = self.err_ty();
+        for (k, tr, f) in [(e.index() as u32, ii, into), (e.index() as u32 | NEXT_KEY, it, next)] {
+            let idx = self.s.traits[tr as usize].items.iter().position(|x| x.decl.0 == f).unwrap_or(0) as u32;
+            let (d, a) = self.trait_item_args(tr, idx, ty, None);
+            self.push_obligations(sp, d, &a);
+            let r = self.sig_of(d, &a).1;
+            self.t.margs.push((k, a));
+            // into_iter's result; next's `Option<Item>`
+            ty = r;
+            if let Some(TyKind::Adt(_, xs)) = self.kind_of(r) {
+                el = xs.first().copied().unwrap_or(el);
+            }
+        }
+        el
     }
 
     fn peel(&self, mut e: ExprId) -> ExprId {

@@ -254,7 +254,7 @@ impl Sema {
 }
 
 /// How many of std's ids sema keeps by name (`Sema::lang_ids`).
-pub const LANG_IDS: usize = 30;
+pub const LANG_IDS: usize = 35;
 
 impl Sema {
     /// std's ids that sema keeps by name, in the section's order: a new
@@ -294,6 +294,11 @@ impl Sema {
             f(self.box_free),
             self.arith_base,
             self.fn_traits,
+            self.iter_lang[0],
+            self.iter_lang[1],
+            self.iter_lang[2],
+            self.iter_lang[3],
+            self.iter_lang[4],
         ];
         ids
     }
@@ -307,6 +312,7 @@ impl Sema {
         self.ops_traits = [ids[7], ids[8], ids[9], ids[10]];
         self.arith_base = ids[28];
         self.fn_traits = ids[29];
+        self.iter_lang = [ids[30], ids[31], ids[32], ids[33], ids[34]];
         (self.pord_trait, self.ord_trait, self.ordering) = (ids[11], ids[12], adt(ids[13]));
         (self.std_prelude, self.formatter) = (ids[14].map(ScopeId), adt(ids[15]));
         [self.lang_box, self.lang_vec, self.lang_string, self.fmt_error, self.spec_adt] = [adt(ids[16]), adt(ids[17]), adt(ids[18]), adt(ids[19]), adt(ids[20])];

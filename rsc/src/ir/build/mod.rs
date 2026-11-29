@@ -1843,7 +1843,10 @@ impl<'a> B<'a> {
                 self.cur = exit;
                 self.assign(dest, Rvalue::Use(self.c_unit()), span);
             }
-            ExprKind::For(pat, iter, body, _) => self.for_range(dest, e, pat, iter, body),
+            ExprKind::For(pat, iter, body, _) => match self.ast[iter].kind {
+                ExprKind::Range(Some(_), Some(_), _) => self.for_range(dest, e, pat, iter, body),
+                _ => self.for_iter(dest, e, pat, iter, body),
+            },
             ExprKind::Break(_, val) => {
                 let Some(target) = self.t.target(e) else {
                     self.term(TermKind::Unreachable, span);
@@ -2777,6 +2780,50 @@ impl<'a> B<'a> {
             let rv = self.step(i, ty, is_char, span);
             self.assign(Place::local(i), rv, span);
         }
+        self.goto(head, span);
+        self.cur = exit;
+        self.pop_scope(span);
+        self.assign(dest, Rvalue::Use(self.c_unit()), span);
+    }
+
+    /// `for pat in iter { body }` (contract 3.2.2): rustc's `match
+    /// IntoIterator::into_iter(iter) { mut it => loop { match
+    /// Iterator::next(&mut it) { Some(pat) => body, None => break } } }`.
+    #[inline(never)]
+    fn for_iter(&mut self, dest: Place, e: ExprId, pat: ast::PatId, iter: ExprId, body: BlockId) {
+        let span = self.sp(e);
+        let [_, Some(next), _, Some(into), _] = self.s.iter_lang else { return };
+        let k = e.index() as u32;
+        let (a1, a2) = (self.t.margs_at(k).to_vec(), self.t.margs_at(k | crate::sema::typeck::NEXT_KEY).to_vec());
+        let (into, next) = (FnId(into), FnId(next));
+        self.push_scope();
+        let op = self.operand(iter);
+        let it_ty = self.s.sig_of(into, &a1).1;
+        let it = self.temp(it_ty, span);
+        let c = self.s.callee(into, a1);
+        self.call_into(c, alloc::vec![op], Place::local(it), false, span);
+        let head = self.new_block();
+        let exit = self.new_block();
+        self.goto(head, span);
+        self.cur = head;
+        let depth = self.scope_depth();
+        self.push_scope();
+        let rt = self.ty(TyKind::Ref(Mutbl::Mut, it_ty));
+        let r = self.rv_temp(Rvalue::Ref(BorrowKind::Mut, Place::local(it)), rt, span);
+        let ot = self.s.sig_of(next, &a2).1;
+        let nx = self.temp(ot, span);
+        let c = self.s.callee(next, a2);
+        self.call_into(c, alloc::vec![Operand::Move(Place::local(r))], Place::local(nx), false, span);
+        let d = self.rv_temp(Rvalue::Discriminant(Place::local(nx)), self.s.p.isize_, span);
+        let (go, fail) = (self.new_block(), self.new_block());
+        self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(d)), targets: alloc::vec![(0, fail)], otherwise: go }, span);
+        self.cur = go;
+        self.irrefutable(pat, proj(&proj(&Place::local(nx), Proj::Downcast(1)), Proj::Field(0)), span);
+        self.loops.push(LoopFrame { expr: e, brk: exit, cont: Some(head), dest: dest.clone(), depth });
+        self.block_discard(body);
+        self.loops.pop();
+        self.leave_on(fail, exit, depth, span);
+        self.pop_scope(span);
         self.goto(head, span);
         self.cur = exit;
         self.pop_scope(span);

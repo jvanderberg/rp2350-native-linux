@@ -1895,8 +1895,10 @@ fn std_lang_ids_round_trip() {
     let mut s = Sema::new(Options { all_std: true, lib: true, ..opts() }, Interner::new());
     assert!(s.run("std.rs", Vec::new(), &mut Collect::default()), "{}", show(&s.diags));
     let ids = s.lang_ids();
-    // (but spec_adt, made when a body needs it)
-    assert!(ids.iter().enumerate().all(|(i, x)| x.is_some() || i == 20), "{:?}", ids);
+    // (but spec_adt, made when a body needs it; and contract 3.2's, 30..35,
+    // until std has std::iter: then only when std has it)
+    let has_iter = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/std/iter.rs")).exists();
+    assert!(ids.iter().enumerate().all(|(i, x)| x.is_some() || i == 20 || (30..35).contains(&i) && !has_iter), "{:?}", ids);
     let mut t = Sema::new(opts(), Interner::new());
     t.set_lang_ids(ids);
     assert_eq!(t.lang_ids(), ids);
@@ -2136,4 +2138,62 @@ fn sys_intrinsics() {
     for (sym, n) in [("rs_arg", 2), ("rs_read", 3), ("rs_close", 1), ("rs_stdin_consume", 1), ("rs_args_len", 0)] {
         assert!(called.iter().any(|x| x.0 == sym && x.1 == n), "{sym}: {called:?}");
     }
+}
+
+/// Contract 3.2's stand-ins for std::iter (bound from the crate root in
+/// unit tests until std has them).
+const ITER_STUB: &str = "trait Iterator { type Item; fn next(&mut self) -> Option<Self::Item>; }
+trait IntoIterator { type Item; type IntoIter: Iterator<Item = Self::Item>; fn into_iter(self) -> Self::IntoIter; }
+impl<I: Iterator> IntoIterator for I { type Item = I::Item; type IntoIter = I; fn into_iter(self) -> I { self } }
+struct Range<A> { start: A, end: A }
+struct Down(u32);
+impl Iterator for Down { type Item = u32; fn next(&mut self) -> Option<u32> { if self.0 == 0 { None } else { self.0 -= 1; Some(self.0) } } }
+struct Strs { v: Vec<String> }
+struct StrsIter { v: Vec<String> }
+impl Iterator for StrsIter { type Item = String; fn next(&mut self) -> Option<String> { self.v.pop() } }
+impl IntoIterator for Strs { type Item = String; type IntoIter = StrsIter; fn into_iter(self) -> StrsIter { StrsIter { v: self.v } } }
+";
+
+/// The sema diagnostics and the borrowck errors of `src` (after the stub).
+fn iter_codes(src: &str) -> Vec<String> {
+    let src = std::format!("{ITER_STUB}{src}");
+    let (c, d) = run(&src);
+    let mut out: Vec<String> = d.iter().map(|d| String::from(d.code.unwrap_or("-"))).collect();
+    if let (Some(c), true) = (c, out.is_empty()) {
+        for b in c.bodies.iter() {
+            for d in crate::borrowck::check_body(&c.tcx, b) {
+                if d.level == crate::diag::Level::Error {
+                    out.push(String::from(d.code.unwrap_or("-")));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `for` over IntoIterator (contract 3.2.2): an iterator, an IntoIterator
+/// by value (moved, its items owned), through a generic bound, with
+/// labels, break and continue; a range loop unchanged.
+#[test]
+fn for_into_iter() {
+    let ok = "fn sum<I: IntoIterator<Item = u32>>(i: I) -> u32 { let mut s = 0; for x in i { s += x; } s }
+fn gen<T: Iterator>(t: T) -> Option<T::Item> { let mut l = None; for x in t { l = Some(x); } l }
+fn main() {
+    let mut n = 0;
+    'o: for x in Down(5) { for y in Down(x) { if y == 2 { continue 'o; } if x == 4 { break 'o; } n += y; } }
+    let s = Strs { v: Vec::new() };
+    let mut all = String::new();
+    for t in s { all.push_str(&t); }
+    let mut d = Down(3);
+    for _ in &mut d {}
+    let _ = sum(Down(4)) + n;
+    let _ = gen(Down(2));
+    for i in 0..3u8 { let _ = i; }
+}
+impl<I: Iterator> Iterator for &mut I { type Item = I::Item; fn next(&mut self) -> Option<I::Item> { (**self).next() } }";
+    assert!(iter_codes(ok).is_empty(), "{:?}", iter_codes(ok));
+    // the iterable is moved; the element type is the Item
+    assert_eq!(iter_codes("fn main() { let s = Strs { v: Vec::new() }; for _ in s {} let _t = s; }"), ["E0382"]);
+    assert_eq!(iter_codes("fn main() { for x in Down(2) { let _: bool = x; } }"), ["E0308"]);
+    assert_eq!(iter_codes("fn main() { for _ in 5u8 {} }"), ["E0277"]);
 }

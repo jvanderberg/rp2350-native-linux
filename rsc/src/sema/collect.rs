@@ -124,6 +124,11 @@ impl Sema {
         let c0 = self.consts.len();
         self.define_items(ast, &items, root_scope, "", pf.file, false, &mut pend);
         self.finish_items(ast, &mut pend);
+        // (until std has std::iter: a unit test's own stand-ins)
+        #[cfg(test)]
+        if self.iter_lang[0].is_none() {
+            self.bind_iter_lang(root_scope);
+        }
         self.check_derives(a0);
         self.eval_new_consts(c0, true);
         // fn main
@@ -415,6 +420,27 @@ impl Sema {
         }
         if let Some(Def::Fn(bf)) = item(self, b"boxed", b"box_free", Ns::Value) {
             self.box_free = Some(bf);
+        }
+        let it = self.sy.intern(b"iter");
+        if let Some(Def::Mod(m)) = self.lookup_in(std_sc, it, Ns::Type) {
+            self.bind_iter_lang(self.mods[m.0 as usize].scope);
+        }
+    }
+
+    /// Contract 3.2.1's lang ids, from scope `sc`'s Iterator, IntoIterator
+    /// and Range (std::iter's; a unit test's crate root).
+    fn bind_iter_lang(&mut self, sc: ScopeId) {
+        for (k, n, m) in [(0, &b"Iterator"[..], &b"next"[..]), (2, b"IntoIterator", b"into_iter")] {
+            let n = self.sy.intern(n);
+            if let Some(Def::Trait(t)) = self.lookup_in(sc, n, Ns::Type) {
+                let m = self.sy.intern(m);
+                self.iter_lang[k] = Some(t);
+                self.iter_lang[k + 1] = self.traits[t as usize].items.iter().find(|x| x.name == m).map(|x| x.decl.0);
+            }
+        }
+        let r = self.sy.intern(b"Range");
+        if let Some(Def::Adt(a)) = self.lookup_in(sc, r, Ns::Type) {
+            self.iter_lang[4] = Some(a.0);
         }
     }
 

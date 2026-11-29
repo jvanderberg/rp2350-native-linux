@@ -519,6 +519,9 @@ pub struct Sema {
     pub fn_traits: Option<u32>,
     /// The `call*` of the Fn traits (`rs.call.K.N`), by (kind, arity).
     pub fn_calls: Vec<(u8, u8, FnId)>,
+    /// Contract 3.2.1: Iterator, `Iterator::next`, IntoIterator,
+    /// `IntoIterator::into_iter` (FnIds) and Range (an AdtId).
+    pub iter_lang: [Option<u32>; 5],
     /// The `impl Trait` parameter types of the fn header being collected.
     pub impl_params: Vec<(crate::syntax::ast::TyId, TyId)>,
     /// The body's obligations on closures not analyzed yet (typeck's
@@ -670,6 +673,7 @@ impl Sema {
             fn_calls: Vec::new(),
             closure_obligs: Vec::new(),
             impl_params: Vec::new(),
+            iter_lang: [None; 5],
             hidden: Vec::new(),
             pord_trait: None,
             ord_trait: None,
