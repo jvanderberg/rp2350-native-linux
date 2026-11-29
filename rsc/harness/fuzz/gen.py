@@ -2462,6 +2462,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             out.append("%swhile let Some(%s) = %s.next() {" % (pad, y, j))
             out.append("%s    let %s: %s = %s;" % (pad, x, self.m7_item_ty(it.item), y))
         env.push()
+        env.loopdepth += 1  # a loop body: nothing from outside it moves in it
         env.add(xv)
         ctx.mult *= max(1, it.n)
         for _ in range(self.r.randint(1, 3)):
@@ -2485,6 +2486,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                 if self.m6_say(ctx):
                     out.append('%s    println!("%s rm {:?}", %s.remove(&(%s)));' % (pad, fname, m, key))
         ctx.mult //= max(1, it.n)
+        env.loopdepth -= 1
         env.pop()
         out.append("%s}" % pad)
         q = self.int_lit(kt, self.r.randint(0, 7))
