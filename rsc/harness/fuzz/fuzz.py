@@ -523,6 +523,8 @@ KNOWN = {
     "keep-call": ("rsc-reject", r"`U`"),
     # (M6, found/rsc-reject-bound-output) R of `F: Fn(A) -> R` with F not a closure literal;
     # gen.py binds those results to a typed local unless --known-triggers
+    # (M6, found/rsc-reject-guard-closure) a closure in a match guard that two match paths reach
+    "guard-closure": ("rsc-reject", r"lifetime may not live long enough|borrowed data escapes outside of function"),
     "bound-output": ("rsc-reject", r"trait bound `(\{closure\}|fn item \{[^}]*\}): Fn<|trait bound `_: fmt::"),
 }
 SKIP_KNOWN = True

@@ -38,7 +38,9 @@ closure parameter fixed by a later argument (`call1(|c| c.f1, s)`:
 `closure-arg-order`; gen.py annotates it), a generic call's result called
 in place (`keep(|x: i64| x)(1)`: `keep-call`; not generated), and `R` of
 `F: Fn(A) -> R` when F isn't a closure literal (`h.run(x) as u64`:
-`bound-output`; gen.py binds the result to a typed local). Not yet in rsc's std,
+`bound-output`; gen.py binds the result to a typed local), and a
+closure in a match guard that two match paths reach (`3 | 4 if
+call0(|| need(a5))`: `guard-closure`; gen.py puts no closures in guards). Not yet in rsc's std,
 so made only with `--known-triggers`: `f32::max`/`min`.
 
 ## How a batch runs

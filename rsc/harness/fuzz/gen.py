@@ -212,6 +212,7 @@ class Ctx:
         self.depth = 0
         self.budget = budget
         self.no_move = 0  # >0: no moves (format arguments, guards)
+        self.in_guard = 0  # >0: in a match guard
         self.local_fns = []  # fn items in this body
 
     def fresh(self, p="v"):
@@ -1555,6 +1556,10 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         """A closure (or fn item) through a generic fn or called in place, producing t, or None."""
         if is_nc(t) or kind(t) in ("ref", "mut", "sl", "msl"):
             return None
+        if ctx.in_guard and not self.known_triggers:
+            # a closure in a guard reached by two paths (an | or an overlapping later arm):
+            # known bug guard-closure
+            return None
         ctx.no_move += 1
         try:
             r = self._m6_expr(t, env, ctx, d)
@@ -2804,7 +2809,9 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         for b in binds:
             env.add(b)
         ctx.no_move += 1
+        ctx.in_guard += 1
         g = self.bool_expr(env, ctx, 2)
+        ctx.in_guard -= 1
         ctx.no_move -= 1
         env.pop()
         return g
