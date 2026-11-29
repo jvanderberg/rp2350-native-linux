@@ -978,3 +978,24 @@ fn main() { let x = 5; let _y = x.clone(); let d = D { w: W { v: 1 }, t: (2, 'c'
   let _a = [d.clone(), e]; let _v = vec![W { v: 2u16 }; 3]; let _c = std::clone::Clone::clone(&3u8); }";
     assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
 }
+
+#[test]
+fn eq_traits_errors() {
+    // derive's requirements are checked where the type is defined
+    assert_eq!(codes("#[derive(PartialEq, Eq)] struct S { x: f32 } fn main() {}"), ["E0277"]);
+    assert_eq!(codes("struct N; #[derive(PartialEq)] struct S { n: N } fn main() {}"), ["E0369"]);
+    assert_eq!(codes("struct N; #[derive(Clone)] enum E { A(N) } fn main() {}"), ["E0277"]);
+    assert!(codes("#[derive(PartialEq, Eq, Clone)] struct P<T> { a: T, b: (T, u8), c: [T; 2] } fn main() {}").is_empty());
+    // `==` needs PartialEq; Eq is never implemented for floats
+    assert_eq!(codes("struct S; fn main() { let _ = S == S; }"), ["E0369"]);
+    assert_eq!(codes("fn f<T: Eq>(_: T) {} fn main() { f(1.0f64); }"), ["E0277"]);
+    assert_eq!(codes("fn f<T>(a: T, b: T) -> bool { a == b } fn main() {}"), ["E0369"]);
+    assert!(codes("fn f<T: PartialEq>(a: T, b: T) -> bool { a == b } fn main() { f((1u8, 2.5f32), (1, 2.5)); }").is_empty());
+    // cross-type: `PartialEq<Rhs>` with Rhs other than Self
+    let cross = "struct M(u32); struct F(u32);
+impl PartialEq<F> for M { fn eq(&self, o: &F) -> bool { self.0 == o.0 * 3 } }
+fn main() { let _ = M(3) == F(1); ";
+    assert!(codes(&[cross, "}"].concat()).is_empty());
+    assert_eq!(codes(&[cross, "let _ = F(1) == M(3); }"].concat()), ["E0369"]);
+    assert_eq!(codes("#[derive(PartialEq)] struct F(u32); struct M(u32); fn main() { let _ = F(1) == M(3); }"), ["E0308"]);
+}

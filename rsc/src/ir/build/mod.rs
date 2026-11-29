@@ -1420,9 +1420,15 @@ impl<'a> B<'a> {
             }
             ExprKind::Binary(op, a, b) => {
                 let at = self.adjusted_ty(a, self.ety(a));
+                let bt = self.adjusted_ty(b, self.ety(b));
                 let mut ops = self.operands_in_order(&[a, b]).into_iter();
                 let (oa, ob) = (ops.next().unwrap(), ops.next().unwrap());
-                let rv = self.binop(op, oa, ob, at, span);
+                // `a == b` of different types (a user `PartialEq<B> for A`)
+                let rv = if matches!(op, AB::Eq | AB::Ne) && at != bt && !self.is_slice_ref_ty(at) && !self.is_slice_ref_ty(bt) {
+                    self.peq_call(op == AB::Ne, oa, ob, at, bt, span)
+                } else {
+                    self.binop(op, oa, ob, at, span)
+                };
                 self.assign(dest, rv, span);
             }
             ExprKind::Assign(lhs, rhs) => {
@@ -1717,19 +1723,11 @@ impl<'a> B<'a> {
                         return Rvalue::Use(self.c_bool(matches!(bop, BinOp::Eq | BinOp::Le | BinOp::Ge)));
                     }
                 }
-                if !matches!(bop, BinOp::Eq | BinOp::Ne) || !eq::is_compound(&self.s.tcx, ty) {
+                if !matches!(bop, BinOp::Eq | BinOp::Ne) {
                     self.s.unsupported(self.file, span, "this comparison");
                     return Rvalue::Use(self.c_bool(false));
                 }
-                // `PartialEq::eq(&a, &b)`: the operands are borrowed, not moved
-                let x = self.op_place(a, ty, span);
-                let y = self.op_place(b, ty, span);
-                let r = self.eq_call(x, y, ty, span);
-                return if bop == BinOp::Eq {
-                    Rvalue::Use(Operand::Move(Place::local(r)))
-                } else {
-                    Rvalue::UnOp(UnOp::Not, Operand::Move(Place::local(r)))
-                };
+                return self.peq_call(bop == BinOp::Ne, a, b, ty, ty, span);
             }
             return Rvalue::BinOp(bop, a, b);
         }
@@ -1929,6 +1927,38 @@ impl<'a> B<'a> {
                 self.stmt(StmtKind_::Ascribe(place.local, slots), span);
                 return;
             }
+        }
+    }
+
+    /// Whether `t` is `&[T]` (or `&mut`): `==` against an array unsizes.
+    fn is_slice_ref_ty(&self, t: TyId) -> bool {
+        matches!(*self.s.tcx.kind(t), TyKind::Ref(_, i) if matches!(self.s.tcx.kind(i), TyKind::Slice(_)))
+    }
+
+    /// `a == b` (`a != b`: `ne`) as `PartialEq::eq(&a, &b)`, `a: at`,
+    /// `b: bt`; the operands are borrowed, not moved. A compiler-known
+    /// `ne` is `!eq`.
+    fn peq_call(&mut self, ne: bool, a: Operand, b: Operand, at: TyId, bt: TyId, span: Sp) -> Rvalue {
+        let x = self.op_place(a, at, span);
+        let y = self.op_place(b, bt, span);
+        let Some(tr) = self.s.peq_trait else {
+            let r = self.eq_call(x, y, at, span);
+            return Rvalue::Use(Operand::Move(Place::local(r)));
+        };
+        let generic = crate::sema::mono::has_param(&self.s.tcx, at) || crate::sema::mono::has_param(&self.s.tcx, bt);
+        let user = !generic && matches!(self.s.select(at, tr, &[bt], &[], 0), Some(crate::sema::traits::Sel::Impl(..)));
+        let item = if ne && (generic || user) { 1 } else { 0 };
+        let decl = self.s.traits[tr as usize].items[item].decl;
+        let c = self.s.callee(decl, alloc::vec![at, bt]);
+        let (ra, rb) = (self.ty(TyKind::Ref(Mutbl::Not, at)), self.ty(TyKind::Ref(Mutbl::Not, bt)));
+        let pa = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, x), ra, span);
+        let pb = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, y), rb, span);
+        let r = self.temp(self.s.p.bool_, span);
+        self.call_into(c, alloc::vec![Operand::Move(Place::local(pa)), Operand::Move(Place::local(pb))], Place::local(r), false, span);
+        if ne && item == 0 {
+            Rvalue::UnOp(UnOp::Not, Operand::Move(Place::local(r)))
+        } else {
+            Rvalue::Use(Operand::Move(Place::local(r)))
         }
     }
 

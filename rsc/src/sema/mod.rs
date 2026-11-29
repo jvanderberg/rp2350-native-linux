@@ -205,6 +205,8 @@ pub struct AdtInfo {
     /// `#[derive(Clone)]`: Clone is compiler-known (`rs.clone.N`) when
     /// every argument is Clone.
     pub derive_clone: bool,
+    /// `#[derive(Eq)]` (with PartialEq's `derive_eq`).
+    pub derive_total_eq: bool,
     pub ctors: Vec<CtorKind>,
     /// Generic parameter count (Option 1, Result 2, user ADTs 0).
     pub params: u32,
@@ -390,6 +392,9 @@ pub struct Sema {
     pub clone_fns: Vec<(TyId, FnId)>,
     /// `std::clone::Clone`.
     pub clone_trait: Option<u32>,
+    /// `std::cmp::PartialEq` and `Eq`.
+    pub peq_trait: Option<u32>,
+    pub eq_trait: Option<u32>,
     /// `std::prelude`'s scope, once std-lite's items are defined.
     pub std_prelude: Option<ScopeId>,
     pub display_fns: Vec<(TyId, FnId)>,
@@ -514,6 +519,8 @@ impl Sema {
             eq_fns: Vec::new(),
             clone_fns: Vec::new(),
             clone_trait: None,
+            peq_trait: None,
+            eq_trait: None,
             std_prelude: None,
             display_fns: Vec::new(),
             fmt_impl_fns: Vec::new(),

@@ -24,15 +24,6 @@ pub fn eq_fn(s: &mut Sema, ty: TyId) -> FnId {
     f
 }
 
-/// Whether `==` on `ty` needs an `rs.eq.N` rather than a `BinOp`.
-pub fn is_compound(tcx: &crate::ty::Tcx, ty: TyId) -> bool {
-    match tcx.kind(ty) {
-        TyKind::Tuple(ts) => !ts.is_empty(),
-        TyKind::Array(..) | TyKind::Slice(_) | TyKind::Adt(..) => true,
-        _ => false,
-    }
-}
-
 pub fn build_eq(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId) -> Body {
     let p = s.p;
     let sp = Sp::default();
@@ -59,13 +50,22 @@ pub fn build_eq(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId) -> Body 
 }
 
 impl<'a> B<'a> {
-    /// `x == y` (both of type `ty`) by a call to `rs.eq.N`.
+    /// `x == y` (both of type `ty`): `PartialEq::eq`, a user impl's or
+    /// the compiler-known `rs.eq.N`.
     pub fn eq_call(&mut self, x: Place, y: Place, ty: TyId, span: Sp) -> Local {
-        let f = eq_fn(self.s, ty);
+        let c = match self.s.peq_trait {
+            Some(tr) => {
+                let decl = self.s.traits[tr as usize].items[0].decl;
+                self.s.callee(decl, alloc::vec![ty, ty])
+            }
+            None => Callee::Fn(eq_fn(self.s, ty)),
+        };
         let rt = self.ty(TyKind::Ref(Mutbl::Not, ty));
         let ra = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, x), rt, span);
         let rb = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, y), rt, span);
-        self.call(f, alloc::vec![Operand::Move(Place::local(ra)), Operand::Move(Place::local(rb))], span)
+        let r = self.temp(self.s.p.bool_, span);
+        self.call_into(c, alloc::vec![Operand::Move(Place::local(ra)), Operand::Move(Place::local(rb))], Place::local(r), false, span);
+        r
     }
 
     /// Goes to `no` unless `flag` is true.
@@ -100,6 +100,14 @@ impl<'a> B<'a> {
                 } else {
                     self.eq_inline(proj(&x, Proj::Deref), proj(&y, Proj::Deref), inner, no, false, span);
                 }
+            }
+            TyKind::Str => {
+                let sr = p.str_ref;
+                let ra = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, x), sr, span);
+                let rb = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, y), sr, span);
+                let f = self.str_eq_fn();
+                let r = self.call(f, alloc::vec![Operand::Move(Place::local(ra)), Operand::Move(Place::local(rb))], span);
+                self.unless(r, no, span);
             }
             TyKind::Tuple(ts) => {
                 for (i, &t) in ts.iter().enumerate() {
