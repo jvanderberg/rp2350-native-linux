@@ -3224,6 +3224,18 @@ impl<'a> Ck<'a> {
                 }
                 let st = self.sh(t);
                 if is_var(st) {
+                    // `{integer}: Tr` with Tr's one impl that may apply for
+                    // an integer type (rustc's: `let y = 7; y.twice()`, impl
+                    // for i64 only, makes y an i64); then as any other
+                    if self.inf.var_kind(st).is_some_and(|v| matches!(v, VarKind::Int | VarKind::Float)) {
+                        let hits = self.impls_for(tr, st, &args);
+                        if let [i] = self.unifying(hits, t, &args)[..] {
+                            if !matches!(self.s.tcx.kind(self.s.impls[i].self_ty), TyKind::Param(_)) {
+                                self.impl_at(i, t, &args);
+                                progress = true;
+                            }
+                        }
+                    }
                     k += 1;
                     continue;
                 }
@@ -3340,19 +3352,24 @@ impl<'a> Ck<'a> {
             // an integer or float literal's type: Clone, PartialEq and
             // PartialOrd are compiler-known for every such type, Eq and Ord
             // for the integers (`let x = 5; x.clone()`, `x.max(3)`); Into
-            // the blanket impl's (`let m: M = 2.5.into()`)
+            // the blanket impl's (`let m: M = 2.5.into()`); then, below, the
+            // traits in scope with an impl that may apply (a blanket one,
+            // `5.to_string()`, or one for an integer type)
             let int = self.inf.var_kind(st) == Some(VarKind::Int);
-            if int || self.inf.var_kind(st) == Some(VarKind::Float) {
-                for (tr, rhs) in [(self.s.clone_trait, false), (self.s.peq_trait, true), (self.s.pord_trait, true), (if int { self.s.ord_trait } else { None }, false), (self.s.into_trait, false)] {
-                    let Some(tr) = tr else { continue };
-                    if let Some(i) = self.s.traits[tr as usize].items.iter().position(|x| x.name == name) {
-                        out.push((tr, i as u32, if rhs { Some(alloc::vec![st]) } else { None }));
-                    }
+            if !int && self.inf.var_kind(st) != Some(VarKind::Float) {
+                return out;
+            }
+            for (tr, rhs) in [(self.s.clone_trait, false), (self.s.peq_trait, true), (self.s.pord_trait, true), (if int { self.s.ord_trait } else { None }, false), (self.s.into_trait, false)] {
+                let Some(tr) = tr else { continue };
+                if let Some(i) = self.s.traits[tr as usize].items.iter().position(|x| x.name == name) {
+                    out.push((tr, i as u32, if rhs { Some(alloc::vec![st]) } else { None }));
                 }
             }
-            return out;
         }
         for tr in 0..self.s.traits.len() as u32 {
+            if out.iter().any(|c| c.0 == tr) {
+                continue;
+            }
             let Some(i) = self.s.traits[tr as usize].items.iter().position(|x| x.name == name) else { continue };
             let tname = self.s.traits[tr as usize].name;
             if self.own_trait != Some(tr) && self.s.lookup(self.scope, tname, Ns::Type) != Some(Def::Trait(tr)) {

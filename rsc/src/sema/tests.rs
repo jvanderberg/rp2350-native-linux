@@ -919,6 +919,22 @@ fn std_refs_have_bodies() {
     }
 }
 
+/// A method on an integer or float literal's type through a trait in
+/// scope with an impl that may apply (docs/rsc-m5-format.md gap C): a
+/// blanket one (`5.show()`, then i32), or the one impl for an integer type,
+/// which makes the literal that type; two such impls: i32, E0277.
+#[test]
+fn literal_receiver_methods() {
+    let pre = "use std::fmt::Display;\ntrait Show { fn show(&self) -> u8; }\nimpl<T: Display> Show for T { fn show(&self) -> u8 { 1 } }\ntrait Bits { fn bits(&self) -> u32; }\nimpl Bits for u8 { fn bits(&self) -> u32 { 8 } }\n";
+    let t = ir(&std::format!("{pre}fn main() {{ let x = 5; let _ = x.show(); let _ = 2.5.show(); let y = 7; let _ = y.bits(); }}"));
+    let at = t.find("fn rs.main(").unwrap();
+    let m = &t[at..at + t[at..].find("\n}\n").unwrap()];
+    assert_eq!(m.matches("rs.impl.Show.show.inst").count(), 2, "{m}");
+    assert!(m.contains("rs.impl.Bits.bits(") && m.contains(": u8; // y"), "{m}");
+    let two = "impl Bits for u16 { fn bits(&self) -> u32 { 16 } }\nfn main() { let z = 5; let _ = z.bits(); }";
+    assert_eq!(codes(&std::format!("{pre}{two}")), ["E0277"]);
+}
+
 /// `format!`: a String, built by std's String::new and written through an
 /// `rs_string_sink` (rs_string_sink_init, then the pieces on the sink, one
 /// pointer for all), then moved out; no format string is an error.
