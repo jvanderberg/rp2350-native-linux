@@ -10,6 +10,8 @@ extern crate alloc;
 pub mod boxed;
 #[path = "../mem.rs"]
 pub mod mem;
+#[path = "../num.rs"]
+pub mod num;
 #[path = "../option.rs"]
 pub mod option;
 #[path = "../prelude.rs"]
