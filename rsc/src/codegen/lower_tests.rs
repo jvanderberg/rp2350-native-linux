@@ -1098,6 +1098,49 @@ fn generic_fn_no_code() {
     }
 }
 
+/// A `FnKind::Foreign` fn (Rust ABI, defined in another object) returning
+/// `&str`: an undefined global symbol, and called as a Rust fn: the
+/// argument in r0 and the fat pointer back in r0, r1, with no hidden
+/// result pointer, where the same signature as `Extern` (AAPCS) passes
+/// one (the argument in r1). Both lowerings.
+#[test]
+fn foreign_fn_rust_abi() {
+    use super::testutil::Elf;
+    let obj = |kind: FnKind, ra: bool| {
+        let mut c = Crate::new("fn main() {}\n");
+        let (unit, i32t, st) = (c.unit(), c.int(IntTy::I32), c.str_ref());
+        let g = c.local_fn("rs.lib.g", &[i32t], st);
+        c.tcx.fns[g.0 as usize].kind = kind;
+        let main = c.local_fn("main", &[], unit);
+        let mut f = Fb::new(&c, main);
+        let b = f.bb();
+        let s = f.tmp(st);
+        let b = f.call(b, Callee::Fn(g), alloc::vec![ci(i32t, 5)], pl(s));
+        let r = f.tmp(i32t);
+        let out = c.data_addr(c.stdout);
+        let b = f.call(b, Callee::Fn(c.rs_write), alloc::vec![out, cp(s)], pl(r));
+        f.ret(b);
+        f.finish(&mut c);
+        c.entry(main);
+        let src = c.src.clone();
+        compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: ra }).unwrap().0
+    };
+    for ra in [true, false] {
+        let fo = obj(FnKind::Foreign, ra);
+        if let Some(d) = std::env::var_os("RSC_FOREIGN_OUT") {
+            std::fs::write(std::path::Path::new(&d).join(format!("foreign-{ra}.o")), &fo).unwrap();
+        }
+        let e = Elf::parse(&fo);
+        let (shndx, info) = e.sym_info("rs.lib.g").expect("no symbol for the foreign fn");
+        assert_eq!((shndx, info >> 4), (0, 1), "regalloc {ra}: not an undefined global");
+        // movs r0, #5 before the call; the AAPCS one moves 5 into r1
+        let has = |o: &[u8], ins: [u8; 2]| Elf::parse(o).section(".text").windows(2).any(|w| w == ins);
+        assert!(has(&fo, [0x05, 0x20]) && !has(&fo, [0x05, 0x21]), "regalloc {ra}: the argument is not in r0");
+        let ex = obj(FnKind::Extern, ra);
+        assert!(has(&ex, [0x05, 0x21]), "regalloc {ra}: the Extern call has no hidden result pointer (the check is wrong)");
+    }
+}
+
 /// The streaming API: bodies one at a time while the Tcx grows (a
 /// callee's body before its caller exists; strings, the entry point and
 /// its body added later), and the object linked and run like the rest.
