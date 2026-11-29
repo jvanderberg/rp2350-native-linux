@@ -513,13 +513,13 @@ struct FrontEnd {
 /// diagnostics, analysis's before borrowck's (as rustc).
 fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codegen: bool) -> Option<FrontEnd> {
     let t0 = sys.now_us();
-    let sopts = crate::sema::Options { edition: opts.edition, overflow_checks: opts.overflow_checks, probe: None, all_std: false };
+    let sopts = crate::sema::Options { edition: opts.edition, overflow_checks: opts.overflow_checks, probe: None, all_std: false, lib: false };
     let mut diags = Vec::new();
     // the source for diagnostics and panic columns (sema owns `src`)
     let keep = src.clone();
     let only_ir = opts.emit & !EMIT_IR == 0;
     let ir_to_file = opts.emit & EMIT_IR != 0 && only_ir && opts.output.is_some();
-    let cg = crate::codegen::lower::CgOpts { regalloc: opts.regalloc };
+    let cg = crate::codegen::lower::CgOpts { regalloc: opts.regalloc, lib: false };
     let mut front = Front {
         sys,
         emit_ir: opts.emit & EMIT_IR != 0,

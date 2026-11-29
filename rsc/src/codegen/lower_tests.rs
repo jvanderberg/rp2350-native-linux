@@ -1263,7 +1263,7 @@ fn lower_programs() {
     for (ra, suffix) in [(true, ""), (false, "-ra0")] {
         for mut p in programs() {
             let src = p.c.src.clone();
-            let opts = CgOpts { regalloc: ra };
+            let opts = CgOpts { regalloc: ra, lib: false };
             let (obj, st) =
                 compile(&mut p.c.tcx, &p.c.bodies, &[&src], &opts).unwrap_or_else(|e| panic!("{}{}: {}", p.name, suffix, e));
             assert!(st.text > 0);
@@ -1304,7 +1304,7 @@ fn static_bad_shape() {
         f.finish(&mut c);
         c.entry(main);
         let src = c.src.clone();
-        let r = compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: true });
+        let r = compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: true, lib: false });
         assert!(r.is_err(), "a mis-shaped static compiled");
     }
 }
@@ -1314,7 +1314,7 @@ fn static_bad_shape() {
 fn step4_through_lir() {
     let mut p = step4();
     let src = p.c.src.clone();
-    let (_, st) = compile(&mut p.c.tcx, &p.c.bodies, &[&src], &CgOpts { regalloc: true }).unwrap();
+    let (_, st) = compile(&mut p.c.tcx, &p.c.bodies, &[&src], &CgOpts { regalloc: true, lib: false }).unwrap();
     assert_eq!(st.lir_functions, st.functions);
 }
 
@@ -1338,7 +1338,7 @@ fn fake_borrow_no_code() {
         f.ret(b);
         f.finish(&mut c);
         let src = c.src.clone();
-        compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: ra }).unwrap().1.text
+        compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: ra, lib: false }).unwrap().1.text
     };
     assert_eq!(text(true, true), text(false, true));
     assert_eq!(text(true, false), text(false, false));
@@ -1372,7 +1372,7 @@ fn generic_fn_no_code() {
             f.ret(b);
             f.finish(&mut c);
             let src = c.src.clone();
-            let r = compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: ra });
+            let r = compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: ra, lib: false });
             match r {
                 Ok(_) => assert!(!call && !addr, "regalloc {ra}: a generic fn's use compiled"),
                 Err(e) => assert!((call || addr) && e.contains("a generic fn reached codegen"), "regalloc {ra}: {e}"),
@@ -1406,7 +1406,7 @@ fn foreign_fn_rust_abi() {
         f.finish(&mut c);
         c.entry(main);
         let src = c.src.clone();
-        compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: ra }).unwrap().0
+        compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: ra, lib: false }).unwrap().0
     };
     for ra in [true, false] {
         let fo = obj(FnKind::Foreign, ra);
@@ -1454,7 +1454,7 @@ fn symbols_only_when_used() {
             f.finish(&mut c);
             c.entry(main);
             let src = c.src.clone();
-            let res = compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: ra });
+            let res = compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: ra, lib: false });
             if call_local {
                 let e = res.err().expect("a referenced fn without a body compiled");
                 assert!(e.contains("no body for rs.std.unused"), "regalloc {ra}: {e}");
@@ -1465,10 +1465,37 @@ fn symbols_only_when_used() {
             for n in ["rs.std.unused", "rs.lib.unused", "ext_unused"] {
                 assert!(e.sym_info(n).is_none(), "regalloc {ra}: a symbol for unreferenced {n}");
             }
-            for n in ["rs.lib.used", "ext_used"] {
+            for n in ["rs.lib.used", "ext_used", crate::meta::STD_ID_SYMBOL] {
                 assert_eq!(e.sym_info(n).map(|(sh, i)| (sh, i >> 4)), Some((0, 1)), "regalloc {ra}: {n} is not an undefined global");
             }
         }
+    }
+}
+
+/// A library's object (`CgOpts::lib`, std.o): each fn it defines is a
+/// global, and so is the build id symbol, which an object calling a
+/// Foreign fn refers to (symbols_only_when_used) and one calling none
+/// doesn't.
+#[test]
+fn lib_object_globals() {
+    use super::testutil::Elf;
+    let id = crate::meta::STD_ID_SYMBOL;
+    assert!(id.len() == 23 && id.starts_with("rs_std_") && id.ends_with(&format!("{:016x}", crate::meta::BUILD_ID)), "{id}");
+    for lib in [false, true] {
+        let mut c = Crate::new("fn main() {}\n");
+        let i32t = c.int(IntTy::I32);
+        let g = c.local_fn("rs.std.g", &[i32t], i32t);
+        let mut f = Fb::new(&c, g);
+        let b = f.bb();
+        f.set(b, pl(RETURN_PLACE), Rvalue::Use(cp(f.arg(0))));
+        f.ret(b);
+        f.finish(&mut c);
+        let src = c.src.clone();
+        let obj = compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: true, lib }).unwrap().0;
+        let e = Elf::parse(&obj);
+        let bind = |n: &str| e.sym_info(n).map(|(sh, i)| (sh != 0, i >> 4));
+        assert_eq!(bind("rs.std.g"), Some((true, lib as u8)), "lib {lib}");
+        assert_eq!(bind(id), lib.then_some((true, 1)), "lib {lib}");
     }
 }
 
@@ -1483,7 +1510,7 @@ fn session_stream() {
         let (unit, i32t) = (c.unit(), c.int(IntTy::I32));
         let fi32 = c.fmt_i32;
         let src = c.src.clone();
-        let mut s = Session::new(&CgOpts { regalloc: ra });
+        let mut s = Session::new(&CgOpts { regalloc: ra, lib: false });
         let g = c.local_fn("g", &[i32t], i32t);
         let mut f = Fb::new(&c, g);
         let b = f.bb();
