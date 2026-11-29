@@ -393,6 +393,25 @@ void rs_dealloc(void *p, size_t size, size_t align); /* r0 ptr, r1 size, r2 alig
 RS_NORETURN void rs_oom(size_t size, size_t align);
 
 /* ------------------------------------------------------------------ */
+/* dyn Trait (plan 3.4)                                               */
+/*
+ * A vtable, in .rodata: the type's drop glue (fn(&mut T); 0 when it has
+ * none), its size and alignment, then the trait's methods in order
+ * (rsc's codegen: Cx::vtable). A `&dyn Trait` is two words, the data
+ * pointer then the vtable's address.
+ */
+typedef struct rs_vtable {
+	void (*drop)(void *);
+	size_t size;
+	size_t align;
+	/* the methods follow */
+} rs_vtable;
+/* Drop a Box<dyn Trait>: the vtable's drop on p (if any), then
+ * rs_dealloc(p, size, align) (nothing for a zero-sized type).
+ * r0 p, r1 vtable. */
+void rs_box_dyn_drop(void *p, const rs_vtable *vt);
+
+/* ------------------------------------------------------------------ */
 /* Process                                                            */
 /*
  * The runtime defines main(argc, argv). It saves the arguments, ignores
