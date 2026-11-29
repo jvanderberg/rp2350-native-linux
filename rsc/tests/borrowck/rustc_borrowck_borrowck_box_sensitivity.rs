@@ -1,6 +1,5 @@
 //@ milestone: M5
 //@ expect: accept
-//@ known: E: a move out of a Box's contents is lowered through Box::deref (E0507); should be "not supported" until Box moves are designed
 // From rustc's tests/ui/borrowck/borrowck-box-sensitivity.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
 // with its //@ directives and //~ annotations removed.
 // Test that `Box<T>` is treated specially by borrow checking. This is the case

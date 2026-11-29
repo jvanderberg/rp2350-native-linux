@@ -373,6 +373,9 @@ impl Sema {
         if let Some(Def::Fn(md)) = item(self, b"mem", b"drop", Ns::Value) {
             self.mem_drop = Some(md);
         }
+        if let Some(Def::Fn(bf)) = item(self, b"boxed", b"box_free", Ns::Value) {
+            self.box_free = Some(bf);
+        }
     }
 
     /// The derived impls' requirements, as rustc checks them where the

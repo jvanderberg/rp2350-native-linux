@@ -251,7 +251,7 @@ impl Sema {
 }
 
 /// How many of std's ids sema keeps by name (`Sema::lang_ids`).
-pub const LANG_IDS: usize = 27;
+pub const LANG_IDS: usize = 28;
 
 impl Sema {
     /// std's ids that sema keeps by name, in the section's order: a new
@@ -288,6 +288,7 @@ impl Sema {
             f(self.mem_drop),
             self.fmt_markers.map(|m| m.0 .0),
             self.fmt_markers.map(|m| m.1 .0),
+            f(self.box_free),
         ]
     }
 
@@ -304,6 +305,7 @@ impl Sema {
         (self.display_trait, self.debug_trait, self.drop_trait) = (ids[21].unwrap_or(0), ids[22].unwrap_or(0), ids[23].unwrap_or(0));
         self.mem_drop = fnid(ids[24]);
         self.fmt_markers = ids[25].zip(ids[26]).map(|(a, b)| (FnId(a), FnId(b)));
+        self.box_free = fnid(ids[27]);
     }
 }
 
