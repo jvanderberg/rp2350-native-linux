@@ -418,8 +418,9 @@ pub struct Sema {
     pub synth_done: usize,
     /// Instances made, by (generic fn, type arguments).
     pub instances: alloc::collections::BTreeMap<(FnId, Vec<TyId>), FnId>,
-    /// The IR of each generic fn, borrow-checked, kept to instantiate.
-    pub generic_store: alloc::collections::BTreeMap<FnId, Body>,
+    /// The IR of each generic fn, borrow-checked, kept (encoded) to
+    /// instantiate.
+    pub generic_store: crate::meta::BodyStore,
     /// Instances whose bodies are still to be built, with their depth.
     pub inst_queue: Vec<(FnId, u32)>,
     /// The depth of the instance being built (0: none).
@@ -518,7 +519,7 @@ impl Sema {
             synth: Vec::new(),
             synth_done: 0,
             instances: Default::default(),
-            generic_store: Default::default(),
+            generic_store: crate::meta::BodyStore::new(),
             inst_queue: Vec::new(),
             inst_depth: 0,
             inst_overflow: false,
@@ -573,6 +574,14 @@ impl Sema {
     pub fn error(&mut self, file: FileId, sp: Sp, code: Option<&'static str>, msg: String) {
         self.errors += 1;
         self.diags.push(Diag { level: Level::Error, code, msg, span: sp.with_file(file) });
+    }
+
+    /// A generic store failure (a bug): an error at the fn.
+    pub fn store_error(&mut self, f: FnId, er: crate::meta::Error) {
+        let fd = self.tcx.func(f);
+        let (file, sp) = (fd.file, fd.span);
+        let m = cat(&["internal error: the generic store of `", &fd.symbol.clone(), "`: ", er.msg()]);
+        self.error(file, sp, None, m);
     }
 
     pub fn unsupported(&mut self, file: FileId, sp: Sp, what: &str) {
@@ -961,7 +970,9 @@ impl Sema {
         for mut b in core::mem::take(&mut self.bodies) {
             if self.tcx.func(b.func).generics > 0 {
                 sink.generic_body(&mut self.tcx, &self.sy, &mut b);
-                self.generic_store.insert(b.func, b);
+                if let Err(er) = self.generic_store.insert(b.func, &b) {
+                    self.store_error(b.func, er);
+                }
             } else {
                 sink.body(&mut self.tcx, &self.sy, b);
             }

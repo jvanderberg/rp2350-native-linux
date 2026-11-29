@@ -541,7 +541,7 @@ fn generic_store_report() {
         let mut s = Sema::new(opts(), Interner::new());
         let mut sink = Collect::default();
         let ok = s.run("t.rs", src, &mut sink);
-        let store: usize = s.generic_store.values().map(mono::body_bytes).sum();
+        let store = s.generic_store.bytes();
         let all: usize = sink.0.iter().map(mono::body_bytes).sum();
         std::println!(
             "{}: ok {}, fns {}, generic bodies {}, instances {}, generic store {} B, all bodies {} B",
