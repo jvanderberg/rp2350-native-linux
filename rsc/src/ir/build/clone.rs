@@ -99,8 +99,14 @@ pub fn build_prim(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, src: FnSrc) -> B
         FnSrc::Op(ty, k) => {
             b.caller_loc = Some(Local(n));
             let y = Operand::Copy(Place::local(Local(2)));
-            if k == 5 || k == 6 {
-                (Place::local(RETURN_PLACE), b.unop(if k == 5 { AU::Neg } else { AU::Not }, Operand::Copy(x), ty, sp))
+            if k == 6 || k == 5 && !matches!(b.s.tcx.kind(ty), TyKind::Int(_)) {
+                (Place::local(RETURN_PLACE), Rvalue::UnOp(if k == 5 { UnOp::Neg } else { UnOp::Not }, Operand::Copy(x)))
+            } else if k == 5 {
+                // an int's `-x` as a checked `0 - x` (its overflow panic
+                // worded as a subtraction's: the plan's section 7 needn't
+                // match rustc's wording; unop stays inline in its one caller)
+                let z = b.c_int(ty, 0);
+                (Place::local(RETURN_PLACE), b.binop(AB::Sub, z, Operand::Copy(x), ty, sp))
             } else {
                 // `*_1 op= _2` (k 7..): the place `*_1`
                 let d = if k < 5 { Place::local(RETURN_PLACE) } else { proj(&x, Proj::Deref) };
