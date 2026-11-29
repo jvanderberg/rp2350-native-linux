@@ -168,6 +168,13 @@ pub struct ClosureDef {
     pub body: FnId,
     pub kind: ClosureKind,
     pub upvars: Vec<Upvar>,
+    /// Set from the closure expression until the parent's capture
+    /// analysis fills `upvars` (and `body`, `kind`): is_copy and
+    /// needs_drop of the closure type assert it is clear (debug builds),
+    /// instead of answering from an empty capture list. A `F: Copy` or
+    /// `Clone` bound on a closure is a deferred obligation (rustc's).
+    /// Never set in `.rmeta`.
+    pub pending: bool,
 }
 
 /// One field of a struct or enum variant.
@@ -537,7 +544,6 @@ impl Tcx {
     pub fn func(&self, f: FnId) -> &FnDef {
         &self.fns[f.0 as usize]
     }
-    /// `t` with `Param(n)` replaced by `args[n]`.
     /// A closure type's environment field types (its upvars'), with its
     /// parent's arguments substituted: its layout and drop glue are those
     /// of the tuple of them.
@@ -548,6 +554,7 @@ impl Tcx {
             self.subst(t, args)
         }).collect()
     }
+    /// `t` with `Param(n)` replaced by `args[n]`.
     pub fn subst(&mut self, t: TyId, args: &[TyId]) -> TyId {
         if args.is_empty() {
             return t;
@@ -583,24 +590,33 @@ impl Tcx {
     /// Copy (until M5's bounds say otherwise); `str` and slices are unsized
     /// and never values.
     pub fn is_copy(&self, t: TyId) -> bool {
-        self.copy(t, &[], 0)
+        self.copy(t, 0)
     }
-    /// `t` Copy, with `Param(n)` standing for `args[n]` (a closure's upvar
-    /// types are in its parent's generics) or, past `args`, Copy iff bit n
-    /// of `cp` is set.
-    fn copy(&self, t: TyId, args: &[TyId], cp: u64) -> bool {
+    /// `t` Copy, with `Param(n)` Copy iff bit n of `cp` is set.
+    fn copy(&self, t: TyId, cp: u64) -> bool {
         match self.kind(t) {
-            TyKind::Param(n) if (*n as usize) < args.len() => self.copy(args[*n as usize], &[], cp),
             TyKind::Param(n) => *n < 64 && cp & (1u64 << *n) != 0,
             // A closure is Copy when every capture is (rustc's): no
-            // `&mut` or unique capture, every by-value one Copy.
-            TyKind::Closure(c, xs) => self.closures[c.0 as usize].upvars.iter().all(|u| self.copy(u.ty, xs, cp)),
+            // `&mut` or unique capture, every by-value one Copy. Its upvar
+            // types are in its parent's generics: Param(i) there is Copy
+            // iff the argument `xs[i]` is, here.
+            TyKind::Closure(c, xs) => {
+                let cd = &self.closures[c.0 as usize];
+                debug_assert!(!cd.pending, "is_copy of a closure before its capture analysis");
+                let mut cp2 = 0u64;
+                for (i, &x) in xs.iter().enumerate().take(64) {
+                    if self.copy(x, cp) {
+                        cp2 |= 1 << i;
+                    }
+                }
+                cd.upvars.iter().all(|u| self.copy(u.ty, cp2))
+            }
             TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Never => true,
             TyKind::Ref(Mutbl::Not, _) | TyKind::RawPtr(..) | TyKind::FnDef(..) | TyKind::FnPtr(..) => true,
             TyKind::Ref(Mutbl::Mut, _) | TyKind::Str | TyKind::Slice(_) => false,
-            TyKind::Tuple(ts) => ts.iter().all(|&x| self.copy(x, args, cp)),
-            TyKind::Array(x, _) => self.copy(*x, args, cp),
-            TyKind::Adt(a, xs) => self.adt(*a).is_copy && xs.iter().all(|&x| self.copy(x, args, cp)),
+            TyKind::Tuple(ts) => ts.iter().all(|&x| self.copy(x, cp)),
+            TyKind::Array(x, _) => self.copy(*x, cp),
+            TyKind::Adt(a, xs) => self.adt(*a).is_copy && xs.iter().all(|&x| self.copy(x, cp)),
         }
     }
     /// Whether dropping a value of `t` runs code: an ADT with an `impl
@@ -670,6 +686,7 @@ impl Tcx {
             }
             // A closure's drop is its upvars' (a tuple's of them).
             TyKind::Closure(c, xs) => {
+                debug_assert!(!self.closures[c.0 as usize].pending, "needs_drop of a closure before its capture analysis");
                 frames.push((xs.clone(), cx));
                 let k = frames.len() - 1;
                 let mut r = Some(false);
@@ -696,7 +713,7 @@ impl Tcx {
     /// `is_copy` inside a generic item, where `Param(n)` is Copy iff bit
     /// n of `copy_params` is set (`FnDef::copy_params`).
     pub fn is_copy_in(&self, t: TyId, copy_params: u64) -> bool {
-        self.copy(t, &[], copy_params)
+        self.copy(t, copy_params)
     }
     pub fn add_data(&mut self, d: DataDef) -> DataId {
         self.data.push(d);
@@ -733,6 +750,7 @@ mod closure_tests {
             body: FnId(1),
             kind: ClosureKind::Fn,
             upvars: vec![Upvar { ty: p0, kind: CaptureKind::ByValue, span: Sp::default() }, Upvar { ty: r, kind: CaptureKind::Shared, span: Sp::default() }],
+            pending: false,
         });
         (t, d, i32t)
     }
@@ -758,5 +776,42 @@ mod closure_tests {
         let r = t.intern(TyKind::Ref(Mutbl::Not, i32t));
         assert_eq!(t.upvar_tys(ClosureId(0), &[d]), vec![d, r]);
         assert_eq!(t.subst(c_p, &[d]), c_d);
+    }
+
+    #[test]
+    fn nested_closure_copy() {
+        // Closure 1, in the same generic parent, captures closure 0 by
+        // value: its upvar's type is Closure(0, [Param(0)]), in the
+        // parent's generics. With T = i32 both are Copy (E's review: the
+        // inner Param resolved through the outer arguments).
+        let (mut t, d, i32t) = tcx();
+        let p0 = t.intern(TyKind::Param(0));
+        let inner = t.intern(TyKind::Closure(ClosureId(0), vec![p0]));
+        t.closures.push(ClosureDef {
+            parent: FnId(0),
+            body: FnId(2),
+            kind: ClosureKind::Fn,
+            upvars: vec![Upvar { ty: inner, kind: CaptureKind::ByValue, span: Sp::default() }],
+            pending: false,
+        });
+        let c_i32 = t.intern(TyKind::Closure(ClosureId(1), vec![i32t]));
+        let c_d = t.intern(TyKind::Closure(ClosureId(1), vec![d]));
+        let c_p = t.intern(TyKind::Closure(ClosureId(1), vec![p0]));
+        assert!(t.is_copy(c_i32));
+        assert!(!t.is_copy(c_d));
+        assert!(!t.is_copy(c_p));
+        assert!(t.is_copy_in(c_p, 1));
+        assert_eq!(t.needs_drop(c_i32), Some(false));
+        assert_eq!(t.needs_drop(c_d), Some(true));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "before its capture analysis")]
+    fn pending_closure_asserts() {
+        let (mut t, _, i32t) = tcx();
+        t.closures[0].pending = true;
+        let c = t.intern(TyKind::Closure(ClosureId(0), vec![i32t]));
+        t.is_copy(c);
     }
 }

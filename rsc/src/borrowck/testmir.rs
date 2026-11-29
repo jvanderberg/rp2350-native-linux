@@ -390,7 +390,7 @@ impl Parser {
         }
         self.expect(";");
         self.closure_names.push(name);
-        self.tcx.closures.push(ClosureDef { parent: FnId(0), body: FnId(0), kind: ClosureKind::Fn, upvars });
+        self.tcx.closures.push(ClosureDef { parent: FnId(0), body: FnId(0), kind: ClosureKind::Fn, upvars, pending: false });
     }
 
     fn adt(&mut self, kind: AdtKind, copy: bool, drop: bool) {
