@@ -36,7 +36,9 @@ mutability, and moves out of the Box:
   `rustc_regions_regions_adjusted_lvalue_op` and `vec_index_then_push`.
 - E0515, E0597 and E0716, a reference out of the owner that outlives it:
   `rustc_regions_regions_infer_borrow_scope_too_big`,
-  `rustc_borrowck_borrowck_borrowed_uniq_rvalue_2`, and
+  `rustc_borrowck_borrowck_borrowed_uniq_rvalue_2`,
+  `rustc_borrowck_borrowck_fn_in_const_c` (E0713: `&local.inner` as a
+  `&str` is a String deref, so the loan of `local.inner` is lost), and
   `rustc_regions_regions_pattern_typing_issue_19552` (`[&*line]`; it also
   needs `T: 'static`, `SigRegions.param_bounds`).
 - Moves out of a Box's contents are "not supported in rsc" (E, 38c7918)
@@ -154,20 +156,6 @@ PartialEq/Eq for `Vec<T>`). Both go when std-lite has those impls.
 
 ## Borrowck's own
 
-- E0713 (a borrow that is returned, or must outlive the function, out of a
-  field of a value whose `Drop` runs at the end of the function) is not
-  implemented: `rustc_nll_issue_52059_report_when_borrow_and_drop_conflict`
-  (known: rsc gives its E0509 but not the E0713 at 15:5, 19:13, 23:21),
-  `rustc_borrowck_borrowck_fn_in_const_c`, `rustc_nll_enum_drop_access`,
-  `rustc_nll_issue_31567`. The parameter's drop at the exit is a use of the
-  loan; drop-liveness has it for locals with a StorageDead, not for a loan
-  that must outlive a universal region.
-- A loan that must outlive a universal region when the function has no
-  exit (`panic!()` or `loop {}` after it): rustc E0597, rsc nothing, since
-  rsc checks it at a StorageDead or the return, neither reached.
-  `rustc_borrowck_borrowck_local_borrow_with_panic_outlives_fn` (rustc's
-  error is on the unwind path, which rsc doesn't have: panic=abort) and
-  `rustc_nll_issue_46036` (`loop {}`).
 - Casts of fn items and fn pointers (`rustc_nll_mir_check_cast_reify`,
   `rustc_nll_mir_check_cast_unsafe_fn`): fn pointer types have no region
   slots, like the variance misses below.
