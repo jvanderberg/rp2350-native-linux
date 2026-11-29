@@ -228,7 +228,8 @@ fn main() { println!(\"{} {:?} {:>4}\", P(1), P(2), P(3)); }";
     assert_eq!(codes(&with("struct S; impl Display for S {}")), ["E0046"]);
     assert_eq!(codes(&with("#[derive(Debug)] struct S; impl fmt::Debug for S { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Ok(()) } }")), ["E0119"]);
     assert_eq!(codes(&with("struct S; impl Display for S { fn fmt(&self, f: &mut Formatter) -> i32 { 0 } }")), ["E0053"]);
-    assert_eq!(codes(&with("struct S; impl Clone for S { fn clone(&self) -> S { S } }")), ["-"]);
+    assert_eq!(codes(&with("struct S; impl Clone for S { fn clone(&self) -> S { S } }")), Vec::<String>::new());
+    assert_eq!(codes(&with("struct S; impl PartialOrd for S {}")), ["-"]);
     assert_eq!(codes(&with("fn f(x: i32) { write!(x, \"a\"); }")), ["-"]);
     assert_eq!(codes("use std::collections::HashMap; fn main() {}"), ["-"]);
     assert_eq!(codes("struct S; fn main() { println!(\"{}\", S); }"), ["E0277"]);
@@ -804,7 +805,8 @@ fn vec_macro_and_lazy_std() {
         assert!(t.contains(f), "no {f} in:\n{t}");
     }
     assert!(!t.contains("fn rs.std.vec.Vec.pop"), "an unused std fn was built:\n{t}");
-    assert_eq!(codes("fn main() { let s = vec![String::new(); 3]; }"), ["-"]);
+    // (String is Clone once std-lite has its impl)
+    assert_eq!(codes("fn main() { let s = vec![String::new(); 3]; }"), ["E0277"]);
     assert_eq!(codes("fn main() { let v: Vec<u8> = vec![1u16]; }"), ["E0308"]);
 }
 
@@ -959,4 +961,20 @@ fn ascribe_paths_and_casts() {
     assert_eq!(n(&std::format!("{foo}impl<'a> Foo<'a> {{ fn new(x: &'a u32) -> Self {{ Foo {{ field: x }} }} }}\nfn g<'a>(x: &'a u32) -> Foo<'a> {{ Foo::<'a>::new(x) }}\nfn main() {{}}")), 1);
     // nothing named: none
     assert_eq!(n(&std::format!("{foo}fn main() {{ let y = 2; let f = Foo {{ field: &y }}; let Foo {{ field: _z }} = f; let _ = 1u8 as u32; }}")), 0);
+}
+
+#[test]
+fn clone_trait() {
+    // Clone is std::clone's trait, in the prelude: compiler-known for Copy
+    // types, tuples, arrays and derived ADTs; user impls, generic ones too
+    assert_eq!(codes("struct N; fn main() { let n = N; let _m = n.clone(); }"), ["E0599"]);
+    assert_eq!(codes("struct N; fn g<T: Clone>(x: &T) -> T { x.clone() } fn main() { let _ = g(&N); }"), ["E0277"]);
+    assert_eq!(codes("struct N; fn main() { let _v = vec![N; 2]; }"), ["E0277"]);
+    assert_eq!(codes("#[derive(Clone)] struct P<T>(T); struct N; fn main() { let p = P(N); let _q = p.clone(); }"), ["E0599"]);
+    let ok = "struct W<T> { v: T }
+impl<T: Clone> Clone for W<T> { fn clone(&self) -> W<T> { W { v: self.v.clone() } } }
+#[derive(Clone)] struct D { w: W<u8>, t: (u8, char) }
+fn main() { let x = 5; let _y = x.clone(); let d = D { w: W { v: 1 }, t: (2, 'c') }; let e = d.clone(); let _ = e.w.v;
+  let _a = [d.clone(), e]; let _v = vec![W { v: 2u16 }; 3]; let _c = std::clone::Clone::clone(&3u8); }";
+    assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
 }

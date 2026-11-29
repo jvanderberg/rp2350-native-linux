@@ -1,0 +1,144 @@
+//! The compiler-known `Clone::clone` (traits::clone_builtin): each such
+//! type gets a synthesized `rs.clone.N(&T) -> T`. A Copy value is copied;
+//! a tuple, array, struct or enum (`#[derive(Clone)]`) is rebuilt from its
+//! fields' clones, each a copy or a `Clone::clone` call (a user impl, or
+//! the field type's own `rs.clone.M`).
+
+use alloc::vec::Vec;
+
+use super::fmt::new_synth;
+use super::*;
+use crate::sema::FnSrc;
+
+/// Arrays longer than this are cloned with a loop rather than unrolled.
+const UNROLL: u32 = 16;
+
+/// The synthesized `Clone::clone` of `ty`: `fn(&T) -> T`.
+pub fn clone_fn(s: &mut Sema, ty: TyId) -> FnId {
+    if let Some(&(_, f)) = s.clone_fns.iter().find(|(t, _)| *t == ty) {
+        return f;
+    }
+    let r = s.tcx.intern(TyKind::Ref(Mutbl::Not, ty));
+    let name = cat(&["rs.clone.", &crate::sema::num(ty.0 as u64)]);
+    let f = new_synth(s, &name, alloc::vec![r], ty, FnSrc::Clone(ty));
+    s.clone_fns.push((ty, f));
+    f
+}
+
+pub fn build_clone(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId) -> Body {
+    let sp = Sp::default();
+    let r = s.tcx.intern(TyKind::Ref(Mutbl::Not, ty));
+    let mut b = B::new(s, ast, t, f, FileId(0), sp, ty);
+    let a = b.new_local(r, LocalKind::Arg, false, None, sp);
+    b.body.arg_count = 1;
+    b.push_scope();
+    let src = proj(&Place::local(a), Proj::Deref);
+    b.clone_into(Place::local(RETURN_PLACE), src, ty, true, sp);
+    b.pop_scope(sp);
+    b.term(TermKind::Return, sp);
+    b.finish()
+}
+
+impl<'a> B<'a> {
+    /// `dest = src.clone()`, `src` of type `ty`. `top`: an ADT is rebuilt
+    /// here (not by a call to its own `rs.clone.N`).
+    fn clone_into(&mut self, dest: Place, src: Place, ty: TyId, top: bool, span: Sp) {
+        if self.s.tcx.is_copy_in(ty, 0) {
+            self.assign(dest, Rvalue::Use(Operand::Copy(src)), span);
+            return;
+        }
+        match self.s.tcx.kind(ty).clone() {
+            TyKind::Tuple(ts) => {
+                let ops = ts.iter().enumerate().map(|(i, &t)| self.clone_val(proj(&src, Proj::Field(i as u32)), t, span)).collect();
+                self.assign(dest, Rvalue::Aggregate(AggKind::Tuple, ops), span);
+            }
+            TyKind::Array(el, n) if n <= UNROLL => {
+                let ops = (0..n).map(|k| self.clone_val(proj(&src, Proj::ConstIndex { offset: k, min_length: n, from_end: false }), el, span)).collect();
+                self.assign(dest, Rvalue::Aggregate(AggKind::Array(el), ops), span);
+            }
+            TyKind::Array(..) => {
+                self.s.unsupported(self.file, span, "cloning an array of more than 16 elements that aren't Copy");
+            }
+            TyKind::Adt(a, args) if top => self.clone_adt(dest, src, a, &args, span),
+            _ => {
+                let o = self.clone_call(src, ty, span);
+                self.assign(dest, Rvalue::Use(o), span);
+            }
+        }
+    }
+
+    /// The clone of `src` (type `ty`) as an operand.
+    fn clone_val(&mut self, src: Place, ty: TyId, span: Sp) -> Operand {
+        if self.s.tcx.is_copy_in(ty, 0) {
+            return Operand::Copy(src);
+        }
+        let l = self.temp(ty, span);
+        self.clone_into(Place::local(l), src, ty, false, span);
+        Operand::Move(Place::local(l))
+    }
+
+    /// `src.clone()` as an operand (`vec![x; n]`): a copy, or a
+    /// `Clone::clone` call (an instance's, in a generic body).
+    pub(super) fn clone_of(&mut self, src: Place, ty: TyId, span: Sp) -> Operand {
+        let cp = self.s.tcx.func(self.body.func).copy_params;
+        if self.s.tcx.is_copy_in(ty, cp) {
+            return Operand::Copy(src);
+        }
+        self.clone_call(src, ty, span)
+    }
+
+    /// `Clone::clone(&src)`: a user impl, or `ty`'s own `rs.clone.N`.
+    fn clone_call(&mut self, src: Place, ty: TyId, span: Sp) -> Operand {
+        let Some(tr) = self.s.clone_trait else { return Operand::Copy(src) };
+        let decl = self.s.traits[tr as usize].items[0].decl;
+        let c = self.s.callee(decl, alloc::vec![ty]);
+        let rt = self.ty(TyKind::Ref(Mutbl::Not, ty));
+        let r = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, src), rt, span);
+        let l = self.temp(ty, span);
+        self.call_into(c, alloc::vec![Operand::Move(Place::local(r))], Place::local(l), false, span);
+        Operand::Move(Place::local(l))
+    }
+
+    /// A struct from its fields' clones; an enum by discriminant, each
+    /// variant from its fields' clones.
+    fn clone_adt(&mut self, dest: Place, src: Place, a: crate::ty::AdtId, args: &[TyId], span: Sp) {
+        let p = self.s.p;
+        let def = self.s.tcx.adt(a);
+        let kind = def.kind;
+        let shapes: Vec<(u64, usize)> = def.variants.iter().map(|v| (v.discr as u64, v.fields.len())).collect();
+        let fields = |b: &mut Self, from: Place, v: u32, n: usize| -> Vec<Operand> {
+            (0..n as u32).map(|i| {
+                let ft = b.s.tcx.field_ty(a, args, v, i);
+                b.clone_val(proj(&from, Proj::Field(i)), ft, span)
+            }).collect()
+        };
+        if kind != AdtKind::Enum {
+            let n = shapes.first().map(|s| s.1).unwrap_or(0);
+            let ops = fields(self, src, 0, n);
+            self.assign(dest, Rvalue::Aggregate(AggKind::Adt(a, 0, args.to_vec()), ops), span);
+            return;
+        }
+        if shapes.is_empty() {
+            return;
+        }
+        let d = self.rv_temp(Rvalue::Discriminant(src.clone()), p.isize_, span);
+        let join = self.new_block();
+        let mut targets = Vec::new();
+        let mut arms = Vec::new();
+        for (v, &(discr, n)) in shapes.iter().enumerate() {
+            let bb = self.new_block();
+            targets.push((discr, bb));
+            arms.push((v as u32, n, bb));
+        }
+        // the last variant is the otherwise target
+        let (_, last) = targets.pop().unwrap_or((0, join));
+        self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(d)), targets, otherwise: last }, span);
+        for (v, n, bb) in arms {
+            self.cur = bb;
+            let ops = fields(self, proj(&src, Proj::Downcast(v)), v, n);
+            self.assign(dest.clone(), Rvalue::Aggregate(AggKind::Adt(a, v, args.to_vec()), ops), span);
+            self.goto(join, span);
+        }
+        self.cur = join;
+    }
+}

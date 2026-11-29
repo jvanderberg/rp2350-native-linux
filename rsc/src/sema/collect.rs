@@ -304,6 +304,12 @@ impl Sema {
                 }
             }
         }
+        // std::clone::Clone, in the prelude
+        if let Some(Def::Trait(t)) = item(self, b"clone", b"Clone", Ns::Type) {
+            self.clone_trait = Some(t);
+            let n = self.sy.intern(b"Clone");
+            self.define(pre, n, Ns::Type, Def::Trait(t), f, sp);
+        }
         let pn = self.sy.intern(b"prelude");
         if let Some(Def::Mod(pm)) = self.lookup_in(std_sc, pn, Ns::Type) {
             let names = self.scopes[self.mods[pm.0 as usize].scope.0 as usize].names.clone();
@@ -334,7 +340,7 @@ impl Sema {
             file: FileId(0),
             generics: 0,
         });
-        self.adtinfo.push(AdtInfo { derive_debug: false, derive_eq: false, ctors: alloc::vec![CtorKind::Named], params: 0, lifetimes: 0, copy_params: 0 });
+        self.adtinfo.push(AdtInfo { derive_debug: false, derive_eq: false, derive_clone: false, ctors: alloc::vec![CtorKind::Named], params: 0, lifetimes: 0, copy_params: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }
 
@@ -790,7 +796,7 @@ impl Sema {
     #[allow(clippy::too_many_arguments)]
     fn new_adt(&mut self, ast: &Ast, it: ItemId, name: Sym, kind: AdtKind, vs: Vec<(Sym, i64)>, ctors: Vec<CtorKind>, file: FileId) -> AdtId {
         let item = ast[it];
-        let (mut debug, mut copy, mut eq) = (false, false, false);
+        let (mut debug, mut copy, mut eq, mut clone) = (false, false, false, false);
         for a in ast.list(item.attrs) {
             if let AttrKind::Normal { meta: Some(m), .. } = a.kind {
                 if let Meta::List(p, list) = ast[m] {
@@ -803,6 +809,7 @@ impl Sema {
                                         b"Debug" => debug = true,
                                         b"Copy" => copy = true,
                                         b"PartialEq" => eq = true,
+                                        b"Clone" => clone = true,
                                         _ => {}
                                     }
                                 }
@@ -814,7 +821,7 @@ impl Sema {
         }
         let variants = vs.into_iter().map(|(n, d)| VariantDef { name: n, fields: Vec::new(), discr: d }).collect();
         self.tcx.adts.push(AdtDef { name, kind, variants, is_copy: copy, has_drop: false, drop_fn: None, span: item.sp, file, generics: 0 });
-        self.adtinfo.push(AdtInfo { derive_debug: debug, derive_eq: eq, ctors, params: 0, lifetimes: 0, copy_params: 0 });
+        self.adtinfo.push(AdtInfo { derive_debug: debug, derive_eq: eq, derive_clone: clone, ctors, params: 0, lifetimes: 0, copy_params: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }
 
