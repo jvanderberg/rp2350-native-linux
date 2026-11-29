@@ -737,6 +737,34 @@ fn conv_err(x: i32) -> u32 {
             return self.is_eq(t[1]) and self.is_eq(t[2])
         return False
 
+    def ne_split(self, t, under=False):
+        """Comparing t reaches a hand-written ne (eq_source) through an array, tuple or Vec.
+
+        rustc 1.97's [T; N] == and != and (..) != call each element's ne; rsc calls eq
+        (bug 18), and the hand impls' ne disagrees with eq on purpose. Avoided unless
+        known_triggers."""
+        if isinstance(t, str):
+            return False
+        k = kind(t)
+        if k == "st":
+            if under and t[1] in self.eq_impl and len(self.p.structs[t[1]][1]) > 1:
+                return True
+            return any(self.ne_split(ft) for _, ft in self.p.structs[t[1]][1])
+        if k == "en":
+            return any(self.ne_split(pt) for _, _, payload in self.p.enums[t[1]] for _, pt in payload)
+        if k in ("arr", "hv"):
+            return self.ne_split(t[1], True)
+        if k == "tup":
+            return any(self.ne_split(x, True) for x in t[1:])
+        if k in ("opt", "pair", "hb"):
+            return self.ne_split(t[1])
+        if k == "res":
+            return self.ne_split(t[1]) or self.ne_split(t[2])
+        return False
+
+    def eq_ok(self, t):
+        return self.known_triggers or not self.ne_split(t)
+
     def eq_source(self):
         """The hand-written impls."""
         o = []
@@ -800,7 +828,8 @@ fn conv_err(x: i32) -> u32 {
                 # against a temporary (or, for a String, a &str)
                 p = self.pick(self.STRS) if v.ty == ("hs", "String") and self.chance(0.5) else self.nc_lit(v.ty, env, ctx)
             return "(%s %s %s)" % (v.name, self.pick(["==", "!="]), p)
-        vs = [v for v in env.vars() if kind(v.ty) in ("tup", "arr", "st", "en", "opt", "res", "pair") or v.ty in INTS]
+        vs = [v for v in env.vars() if (kind(v.ty) in ("tup", "arr", "st", "en", "opt", "res", "pair") or v.ty in INTS)
+              and self.eq_ok(v.ty)]
         if not vs:
             return None
         v = self.pick(vs)
@@ -1970,7 +1999,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             if r:
                 return r, True
         if c == "eq_compound":
-            vs = [v for v in env.vars() if kind(v.ty) in ("tup", "arr", "st", "en", "opt", "res", "pair")]
+            vs = [v for v in env.vars() if kind(v.ty) in ("tup", "arr", "st", "en", "opt", "res", "pair") and self.eq_ok(v.ty)]
             if vs:
                 v = self.pick(vs)
                 b, bo = self.expr(v.ty, env, ctx, d + 1, True)
