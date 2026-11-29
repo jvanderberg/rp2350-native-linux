@@ -3,6 +3,7 @@
 //! digit loop.
 
 use super::fmt;
+use super::intrinsics::ptr_read;
 use super::option::Option::{self, None, Some};
 use super::result::Result::{self, Err, Ok};
 use super::str::FromStr;
@@ -764,4 +765,407 @@ impl FloatExt for f32 {
         }
         if n < 0 { 1.0 / r } else { r }
     }
+}
+
+// ---- G50: FromStr for f64 and f32 ----
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FloatErrorKind {
+    Empty,
+    Invalid,
+}
+
+/// Why a float didn't parse (rustc's messages and Debug).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ParseFloatError {
+    kind: FloatErrorKind,
+}
+
+impl fmt::Display for ParseFloatError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.pad(match self.kind {
+            FloatErrorKind::Empty => "cannot parse float from empty string",
+            FloatErrorKind::Invalid => "invalid float literal",
+        })
+    }
+}
+
+impl FromStr for f64 {
+    type Err = ParseFloatError;
+    fn from_str(s: &str) -> Result<f64, ParseFloatError> {
+        match parse_float(s, 52, -1023, 0x7FF) {
+            Ok(bits) => Ok(unsafe { ptr_read(&bits as *const u64 as *const f64) }),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl FromStr for f32 {
+    type Err = ParseFloatError;
+    fn from_str(s: &str) -> Result<f32, ParseFloatError> {
+        match parse_float(s, 23, -127, 0xFF) {
+            Ok(bits) => {
+                let b = bits as u32;
+                Ok(unsafe { ptr_read(&b as *const u32 as *const f32) })
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// `b` is `t` (lowercase ASCII letters), ignoring case.
+fn eq_ci(b: &[u8], t: &[u8]) -> bool {
+    if b.len() != t.len() {
+        return false;
+    }
+    for i in 0..b.len() {
+        if (b[i] | 0x20) != t[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// core 1.97's dec2flt: its grammar (a sign; inf, infinity or nan in any
+/// case; digits with at most one dot, at least one digit; an exponent
+/// with at least one digit), and its exact value by core's slow path
+/// (a big decimal shifted to binary, rounded half to even), which gives
+/// the same bits as core's faster paths. The float's bits, by its
+/// explicit mantissa bits, minimum exponent and infinite power.
+fn parse_float(s: &str, mbits: u32, min_exp: i32, inf_power: i32) -> Result<u64, ParseFloatError> {
+    let all = s.as_bytes();
+    if all.len() == 0 {
+        return Err(ParseFloatError { kind: FloatErrorKind::Empty });
+    }
+    let neg = all[0] == b'-';
+    let b = if neg || all[0] == b'+' { &all[1..] } else { all };
+    let sign: u64 = if neg { 1u64 << (mbits + if mbits == 52 { 11 } else { 8 }) } else { 0 };
+    let inf = (inf_power as u64) << mbits;
+    let invalid = ParseFloatError { kind: FloatErrorKind::Invalid };
+    if b.len() == 0 {
+        return Err(invalid);
+    }
+    // the grammar
+    let n = b.len();
+    let mut i = 0;
+    let mut digits = 0;
+    while i < n && b[i] >= b'0' && b[i] <= b'9' {
+        i += 1;
+        digits += 1;
+    }
+    if i < n && b[i] == b'.' {
+        i += 1;
+        while i < n && b[i] >= b'0' && b[i] <= b'9' {
+            i += 1;
+            digits += 1;
+        }
+    }
+    let mut ok = digits > 0;
+    if ok && i < n && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        if i < n && (b[i] == b'+' || b[i] == b'-') {
+            i += 1;
+        }
+        let e0 = i;
+        while i < n && b[i] >= b'0' && b[i] <= b'9' {
+            i += 1;
+        }
+        ok = i > e0;
+    }
+    if !ok || i != n {
+        if eq_ci(b, b"inf") || eq_ci(b, b"infinity") {
+            return Ok(sign | inf);
+        }
+        if eq_ci(b, b"nan") {
+            return Ok(sign | inf | (1u64 << (mbits - 1)));
+        }
+        return Err(invalid);
+    }
+    // core's parse_long_mantissa
+    let mut d = parse_decimal(b);
+    if d.num_digits == 0 || d.decimal_point < -324 {
+        return Ok(sign);
+    } else if d.decimal_point >= 310 {
+        return Ok(sign | inf);
+    }
+    let mut exp2: i32 = 0;
+    while d.decimal_point > 0 {
+        let sh = get_shift(d.decimal_point as usize);
+        right_shift(&mut d, sh);
+        if d.decimal_point < -2047 {
+            return Ok(sign);
+        }
+        exp2 += sh as i32;
+    }
+    while d.decimal_point <= 0 {
+        let sh = if d.decimal_point == 0 {
+            let x = d.digits[0];
+            if x >= 5 {
+                break;
+            }
+            if x < 2 { 2 } else { 1 }
+        } else {
+            get_shift((-d.decimal_point) as usize)
+        };
+        left_shift(&mut d, sh);
+        if d.decimal_point > 2047 {
+            return Ok(sign | inf);
+        }
+        exp2 -= sh as i32;
+    }
+    exp2 -= 1;
+    while min_exp + 1 > exp2 {
+        let mut k = (min_exp + 1 - exp2) as usize;
+        if k > 60 {
+            k = 60;
+        }
+        right_shift(&mut d, k);
+        exp2 += k as i32;
+    }
+    if exp2 - min_exp >= inf_power {
+        return Ok(sign | inf);
+    }
+    left_shift(&mut d, mbits as usize + 1);
+    let mut m = round(&d);
+    if m >= (1u64 << (mbits + 1)) {
+        right_shift(&mut d, 1);
+        exp2 += 1;
+        m = round(&d);
+        if exp2 - min_exp >= inf_power {
+            return Ok(sign | inf);
+        }
+    }
+    let mut power2 = exp2 - min_exp;
+    if m < (1u64 << mbits) {
+        power2 -= 1;
+    }
+    m &= (1u64 << mbits) - 1;
+    Ok(sign | ((power2 as u64) << mbits) | m)
+}
+
+/// core's dec2flt Decimal: up to 768 significant digits (more than any
+/// float needs), the value `0.d1 d2 .. * 10^decimal_point`.
+struct Decimal {
+    num_digits: usize,
+    decimal_point: i32,
+    truncated: bool,
+    digits: [u8; 768],
+}
+
+/// core's shift for a decimal point `n` places out (at most 60).
+fn get_shift(n: usize) -> usize {
+    if n < 19 { b"\x00\x03\x06\x09\x0d\x10\x13\x17\x1a\x1d\x21\x24\x27\x2b\x2e\x31\x35\x38\x3b"[n] as usize } else { 60 }
+}
+
+fn add_digit(d: &mut Decimal, digit: u8) {
+    if d.num_digits < 768 {
+        d.digits[d.num_digits] = digit;
+    }
+    d.num_digits += 1;
+}
+
+fn trim(d: &mut Decimal) {
+    while d.num_digits != 0 && d.digits[d.num_digits - 1] == 0 {
+        d.num_digits -= 1;
+    }
+}
+
+/// core's parse_decimal, over bytes the grammar has checked.
+fn parse_decimal(b: &[u8]) -> Decimal {
+    let mut d = Decimal { num_digits: 0, decimal_point: 0, truncated: false, digits: [0u8; 768] };
+    let n = b.len();
+    let mut i = 0;
+    while i < n && b[i] == b'0' {
+        i += 1;
+    }
+    while i < n && b[i] >= b'0' && b[i] <= b'9' {
+        add_digit(&mut d, b[i] - b'0');
+        i += 1;
+    }
+    if i < n && b[i] == b'.' {
+        i += 1;
+        let first = i;
+        if d.num_digits == 0 {
+            while i < n && b[i] == b'0' {
+                i += 1;
+            }
+        }
+        while i < n && b[i] >= b'0' && b[i] <= b'9' {
+            add_digit(&mut d, b[i] - b'0');
+            i += 1;
+        }
+        d.decimal_point = first as i32 - i as i32;
+    }
+    if d.num_digits != 0 {
+        let mut tz = 0;
+        let mut k = i;
+        while k > 0 {
+            k -= 1;
+            if b[k] == b'0' {
+                tz += 1;
+            } else if b[k] != b'.' {
+                break;
+            }
+        }
+        d.decimal_point += tz as i32;
+        d.num_digits -= tz;
+        d.decimal_point += d.num_digits as i32;
+        if d.num_digits > 768 {
+            d.truncated = true;
+            d.num_digits = 768;
+        }
+    }
+    if i < n && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        let mut neg = false;
+        if i < n && (b[i] == b'-' || b[i] == b'+') {
+            neg = b[i] == b'-';
+            i += 1;
+        }
+        let mut e: i32 = 0;
+        while i < n && b[i] >= b'0' && b[i] <= b'9' {
+            if e < 0x10000 {
+                e = 10 * e + (b[i] - b'0') as i32;
+            }
+            i += 1;
+        }
+        d.decimal_point += if neg { -e } else { e };
+    }
+    d
+}
+
+/// The integer part, rounded half to even (core's Decimal::round).
+fn round(d: &Decimal) -> u64 {
+    if d.num_digits == 0 || d.decimal_point < 0 {
+        return 0;
+    } else if d.decimal_point > 18 {
+        return 0xFFFF_FFFF_FFFF_FFFF;
+    }
+    let dp = d.decimal_point as usize;
+    let mut n: u64 = 0;
+    for i in 0..dp {
+        n *= 10;
+        if i < d.num_digits {
+            n += d.digits[i] as u64;
+        }
+    }
+    let mut up = false;
+    if dp < d.num_digits {
+        up = d.digits[dp] >= 5;
+        if d.digits[dp] == 5 && dp + 1 == d.num_digits {
+            up = d.truncated || (dp != 0 && (d.digits[dp - 1] & 1) != 0);
+        }
+    }
+    if up { n + 1 } else { n }
+}
+
+/// How many digits a left shift adds (core's, by its tables: each
+/// shift's digit count and offset into the digits of 5^1, 5^2 .. 5^60).
+fn new_digits(d: &Decimal, shift: usize) -> usize {
+    let t: &[u8] = b"\x00\x00\x00\x08\x01\x08\x03\x08\x06\x10\x09\x10\x0d\x10\x12\x18\x17\x18\x1d\x18\x24\x20\x2b\x20\x33\x20\x3c\x20\x46\x28\x50\x28\x5b\x28\x67\x30\x73\x30\x80\x30\x8e\x38\x9c\x38\xab\x38\xbb\x38\xcc\x40\xdd\x40\xef\x40\x02\x49\x15\x49\x29\x49\x3e\x51\x53\x51\x69\x51\x80\x51\x98\x59\xb0\x59\xc9\x59\xe3\x61\xfd\x61\x18\x62\x34\x6a\x50\x6a\x6d\x6a\x8b\x6a\xaa\x72\xc9\x72\xe9\x72\x0a\x7b\x2b\x7b\x4d\x7b\x70\x83\x93\x83\xb7\x83\xdc\x83\x02\x8c\x28\x8c\x4f\x8c\x77\x94\x9f\x94\xc8\x94\xf2\x9c\x1c\x05\x1c\x05\x1c\x05\x1c\x05";
+    let p5: &[u8] = b"\x05\x02\x05\x01\x02\x05\x06\x02\x05\x03\x01\x02\x05\x01\x05\x06\x02\x05\x07\x08\x01\x02\x05\x03\x09\x00\x06\x02\x05\x01\x09\x05\x03\x01\x02\x05\x09\x07\x06\x05\x06\x02\x05\x04\x08\x08\x02\x08\x01\x02\x05\x02\x04\x04\x01\x04\x00\x06\x02\x05\x01\x02\x02\x00\x07\x00\x03\x01\x02\x05\x06\x01\x00\x03\x05\x01\x05\x06\x02\x05\x03\x00\x05\x01\x07\x05\x07\x08\x01\x02\x05\x01\x05\x02\x05\x08\x07\x08\x09\x00\x06\x02\x05\x07\x06\x02\x09\x03\x09\x04\x05\x03\x01\x02\x05\x03\x08\x01\x04\x06\x09\x07\x02\x06\x05\x06\x02\x05\x01\x09\x00\x07\x03\x04\x08\x06\x03\x02\x08\x01\x02\x05\x09\x05\x03\x06\x07\x04\x03\x01\x06\x04\x00\x06\x02\x05\x04\x07\x06\x08\x03\x07\x01\x05\x08\x02\x00\x03\x01\x02\x05\x02\x03\x08\x04\x01\x08\x05\x07\x09\x01\x00\x01\x05\x06\x02\x05\x01\x01\x09\x02\x00\x09\x02\x08\x09\x05\x05\x00\x07\x08\x01\x02\x05\x05\x09\x06\x00\x04\x06\x04\x04\x07\x07\x05\x03\x09\x00\x06\x02\x05\x02\x09\x08\x00\x02\x03\x02\x02\x03\x08\x07\x06\x09\x05\x03\x01\x02\x05\x01\x04\x09\x00\x01\x01\x06\x01\x01\x09\x03\x08\x04\x07\x06\x05\x06\x02\x05\x07\x04\x05\x00\x05\x08\x00\x05\x09\x06\x09\x02\x03\x08\x02\x08\x01\x02\x05\x03\x07\x02\x05\x02\x09\x00\x02\x09\x08\x04\x06\x01\x09\x01\x04\x00\x06\x02\x05\x01\x08\x06\x02\x06\x04\x05\x01\x04\x09\x02\x03\x00\x09\x05\x07\x00\x03\x01\x02\x05\x09\x03\x01\x03\x02\x02\x05\x07\x04\x06\x01\x05\x04\x07\x08\x05\x01\x05\x06\x02\x05\x04\x06\x05\x06\x06\x01\x02\x08\x07\x03\x00\x07\x07\x03\x09\x02\x05\x07\x08\x01\x02\x05\x02\x03\x02\x08\x03\x00\x06\x04\x03\x06\x05\x03\x08\x06\x09\x06\x02\x08\x09\x00\x06\x02\x05\x01\x01\x06\x04\x01\x05\x03\x02\x01\x08\x02\x06\x09\x03\x04\x08\x01\x04\x04\x05\x03\x01\x02\x05\x05\x08\x02\x00\x07\x06\x06\x00\x09\x01\x03\x04\x06\x07\x04\x00\x07\x02\x02\x06\x05\x06\x02\x05\x02\x09\x01\x00\x03\x08\x03\x00\x04\x05\x06\x07\x03\x03\x07\x00\x03\x06\x01\x03\x02\x08\x01\x02\x05\x01\x04\x05\x05\x01\x09\x01\x05\x02\x02\x08\x03\x06\x06\x08\x05\x01\x08\x00\x06\x06\x04\x00\x06\x02\x05\x07\x02\x07\x05\x09\x05\x07\x06\x01\x04\x01\x08\x03\x04\x02\x05\x09\x00\x03\x03\x02\x00\x03\x01\x02\x05\x03\x06\x03\x07\x09\x07\x08\x08\x00\x07\x00\x09\x01\x07\x01\x02\x09\x05\x01\x06\x06\x00\x01\x05\x06\x02\x05\x01\x08\x01\x08\x09\x08\x09\x04\x00\x03\x05\x04\x05\x08\x05\x06\x04\x07\x05\x08\x03\x00\x00\x07\x08\x01\x02\x05\x09\x00\x09\x04\x09\x04\x07\x00\x01\x07\x07\x02\x09\x02\x08\x02\x03\x07\x09\x01\x05\x00\x03\x09\x00\x06\x02\x05\x04\x05\x04\x07\x04\x07\x03\x05\x00\x08\x08\x06\x04\x06\x04\x01\x01\x08\x09\x05\x07\x05\x01\x09\x05\x03\x01\x02\x05\x02\x02\x07\x03\x07\x03\x06\x07\x05\x04\x04\x03\x02\x03\x02\x00\x05\x09\x04\x07\x08\x07\x05\x09\x07\x06\x05\x06\x02\x05\x01\x01\x03\x06\x08\x06\x08\x03\x07\x07\x02\x01\x06\x01\x06\x00\x02\x09\x07\x03\x09\x03\x07\x09\x08\x08\x02\x08\x01\x02\x05\x05\x06\x08\x04\x03\x04\x01\x08\x08\x06\x00\x08\x00\x08\x00\x01\x04\x08\x06\x09\x06\x08\x09\x09\x04\x01\x04\x00\x06\x02\x05\x02\x08\x04\x02\x01\x07\x00\x09\x04\x03\x00\x04\x00\x04\x00\x00\x07\x04\x03\x04\x08\x04\x04\x09\x07\x00\x07\x00\x03\x01\x02\x05\x01\x04\x02\x01\x00\x08\x05\x04\x07\x01\x05\x02\x00\x02\x00\x00\x03\x07\x01\x07\x04\x02\x02\x04\x08\x05\x03\x05\x01\x05\x06\x02\x05\x07\x01\x00\x05\x04\x02\x07\x03\x05\x07\x06\x00\x01\x00\x00\x01\x08\x05\x08\x07\x01\x01\x02\x04\x02\x06\x07\x05\x07\x08\x01\x02\x05\x03\x05\x05\x02\x07\x01\x03\x06\x07\x08\x08\x00\x00\x05\x00\x00\x09\x02\x09\x03\x05\x05\x06\x02\x01\x03\x03\x07\x08\x09\x00\x06\x02\x05\x01\x07\x07\x06\x03\x05\x06\x08\x03\x09\x04\x00\x00\x02\x05\x00\x04\x06\x04\x06\x07\x07\x08\x01\x00\x06\x06\x08\x09\x04\x05\x03\x01\x02\x05\x08\x08\x08\x01\x07\x08\x04\x01\x09\x07\x00\x00\x01\x02\x05\x02\x03\x02\x03\x03\x08\x09\x00\x05\x03\x03\x04\x04\x07\x02\x06\x05\x06\x02\x05\x04\x04\x04\x00\x08\x09\x02\x00\x09\x08\x05\x00\x00\x06\x02\x06\x01\x06\x01\x06\x09\x04\x05\x02\x06\x06\x07\x02\x03\x06\x03\x02\x08\x01\x02\x05\x02\x02\x02\x00\x04\x04\x06\x00\x04\x09\x02\x05\x00\x03\x01\x03\x00\x08\x00\x08\x04\x07\x02\x06\x03\x03\x03\x06\x01\x08\x01\x06\x04\x00\x06\x02\x05\x01\x01\x01\x00\x02\x02\x03\x00\x02\x04\x06\x02\x05\x01\x05\x06\x05\x04\x00\x04\x02\x03\x06\x03\x01\x06\x06\x08\x00\x09\x00\x08\x02\x00\x03\x01\x02\x05\x05\x05\x05\x01\x01\x01\x05\x01\x02\x03\x01\x02\x05\x07\x08\x02\x07\x00\x02\x01\x01\x08\x01\x05\x08\x03\x04\x00\x04\x05\x04\x01\x00\x01\x05\x06\x02\x05\x02\x07\x07\x05\x05\x05\x07\x05\x06\x01\x05\x06\x02\x08\x09\x01\x03\x05\x01\x00\x05\x09\x00\x07\x09\x01\x07\x00\x02\x02\x07\x00\x05\x00\x07\x08\x01\x02\x05\x01\x03\x08\x07\x07\x07\x08\x07\x08\x00\x07\x08\x01\x04\x04\x05\x06\x07\x05\x05\x02\x09\x05\x03\x09\x05\x08\x05\x01\x01\x03\x05\x02\x05\x03\x09\x00\x06\x02\x05\x06\x09\x03\x08\x08\x09\x03\x09\x00\x03\x09\x00\x07\x02\x02\x08\x03\x07\x07\x06\x04\x07\x06\x09\x07\x09\x02\x05\x05\x06\x07\x06\x02\x06\x09\x05\x03\x01\x02\x05\x03\x04\x06\x09\x04\x04\x06\x09\x05\x01\x09\x05\x03\x06\x01\x04\x01\x08\x08\x08\x02\x03\x08\x04\x08\x09\x06\x02\x07\x08\x03\x08\x01\x03\x04\x07\x06\x05\x06\x02\x05\x01\x07\x03\x04\x07\x02\x03\x04\x07\x05\x09\x07\x06\x08\x00\x07\x00\x09\x04\x04\x01\x01\x09\x02\x04\x04\x08\x01\x03\x09\x01\x09\x00\x06\x07\x03\x08\x02\x08\x01\x02\x05\x08\x06\x07\x03\x06\x01\x07\x03\x07\x09\x08\x08\x04\x00\x03\x05\x04\x07\x02\x00\x05\x09\x06\x02\x02\x04\x00\x06\x09\x05\x09\x05\x03\x03\x06\x09\x01\x04\x00\x06\x02\x05";
+    let xa = t[2 * shift] as usize | (t[2 * shift + 1] as usize) << 8;
+    let xb = t[2 * shift + 2] as usize | (t[2 * shift + 3] as usize) << 8;
+    let nd = xa >> 11;
+    let a = xa & 0x7FF;
+    let b = xb & 0x7FF;
+    for i in 0..b - a {
+        if i >= d.num_digits {
+            return nd - 1;
+        }
+        let p = p5[a + i];
+        if d.digits[i] < p {
+            return nd - 1;
+        } else if d.digits[i] > p {
+            return nd;
+        }
+    }
+    nd
+}
+
+fn left_shift(d: &mut Decimal, shift: usize) {
+    if d.num_digits == 0 {
+        return;
+    }
+    let extra = new_digits(d, shift);
+    let mut r = d.num_digits;
+    let mut w = d.num_digits + extra;
+    let mut n: u64 = 0;
+    while r != 0 {
+        r -= 1;
+        w -= 1;
+        n += (d.digits[r] as u64) << shift;
+        let q = n / 10;
+        let rem = n - 10 * q;
+        if w < 768 {
+            d.digits[w] = rem as u8;
+        } else if rem > 0 {
+            d.truncated = true;
+        }
+        n = q;
+    }
+    while n > 0 {
+        w -= 1;
+        let q = n / 10;
+        let rem = n - 10 * q;
+        if w < 768 {
+            d.digits[w] = rem as u8;
+        } else if rem > 0 {
+            d.truncated = true;
+        }
+        n = q;
+    }
+    d.num_digits += extra;
+    if d.num_digits > 768 {
+        d.num_digits = 768;
+    }
+    d.decimal_point += extra as i32;
+    trim(d);
+}
+
+fn right_shift(d: &mut Decimal, shift: usize) {
+    let mut r = 0;
+    let mut w = 0;
+    let mut n: u64 = 0;
+    while (n >> shift) == 0 {
+        if r < d.num_digits {
+            n = 10 * n + d.digits[r] as u64;
+            r += 1;
+        } else if n == 0 {
+            return;
+        } else {
+            while (n >> shift) == 0 {
+                n *= 10;
+                r += 1;
+            }
+            break;
+        }
+    }
+    d.decimal_point -= r as i32 - 1;
+    if d.decimal_point < -2047 {
+        d.num_digits = 0;
+        d.decimal_point = 0;
+        d.truncated = false;
+        return;
+    }
+    let mask = (1u64 << shift) - 1;
+    while r < d.num_digits {
+        let nd = (n >> shift) as u8;
+        n = 10 * (n & mask) + d.digits[r] as u64;
+        r += 1;
+        d.digits[w] = nd;
+        w += 1;
+    }
+    while n > 0 {
+        let nd = (n >> shift) as u8;
+        n = 10 * (n & mask);
+        if w < 768 {
+            d.digits[w] = nd;
+            w += 1;
+        } else if nd > 0 {
+            d.truncated = true;
+        }
+    }
+    d.num_digits = w;
+    trim(d);
 }
