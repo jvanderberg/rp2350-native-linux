@@ -2,6 +2,7 @@
 //! primitives, `Copy`, `Sized`, the built-in macros).
 
 pub use super::boxed::Box;
+pub use super::iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator};
 pub use super::mem::drop;
 pub use super::option::Option::{self, None, Some};
 pub use super::result::Result::{self, Err, Ok};

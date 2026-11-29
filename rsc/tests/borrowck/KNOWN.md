@@ -77,6 +77,53 @@ annotation or turbofish naming `<T as Trait>::Out`, whose `'static` is
 visible only after normalization, or whose well-formedness needs the
 impl's `&'static ()`. The annotation's lifetimes don't reach borrowck.
 
+### Closures (S)
+
+- `rustc_closures_2229_closure_analysis_capture_enum_field` (false
+  reject, known, E0499): `let Color::RGB(ref mut r, _, _) = color;` in
+  three closures. `Color` has one variant, so rule 1.1.1 keeps the
+  downcast: each captures `(color as RGB).k`, disjoint. Sema captures
+  `color` whole (`&mut _1`).
+- The result of a closure call isn't tied to its captures: the body's
+  SigRegions give the result fresh lifetimes, not the environment's slots
+  (contract 4.3: `|| &x` returns the capture's lifetime). `let c = || &g;
+  let r = c(); g = 2; r;` is accepted (rustc E0506), and so is
+  `rustc_borrowck_issue_58776_borrowck_scans_children`.
+- Capture kinds: `&uniq` for a deref of a `&T` (`|| set(&mut *x)`, x:
+  `&isize`) and for a bare immutable local (`|| x = 1`); rustc's is a
+  `&mut` (E0596/E0594). Borrowck checks a unique capture's place as a
+  `&mut`'s but for the binding, so these are caught (E0596) whatever the
+  kind.
+- A closure in a match guard is built twice (two bodies, one in
+  `ClosureDef::body`); borrowck knows a closure body by its `_1`, so the
+  copy is fine there.
+- Guard bindings: in a guard, rustc binds by reference, so moving
+  (`let bar = foo;` in a closure) or mutably reborrowing one is E0507 /
+  E0596 ("in pattern guard"); sema binds `_6 = &mut _1` directly.
+  `rustc_nll_issue_27282_move_ref_mut_into_guard`, `_mutation_in_guard`,
+  `_reborrow_ref_mut_in_guard`, `rustc_nll_match_guards_always_borrow`.
+
+### Raw-pointer `==` (S)
+
+`rustc_nll_type_check_pointer_comparisons` (rustc rejects): `x == y` on
+`*mut &'a i32` and `*mut &'b i32` needs one type, so `'a == 'b`. rsc
+lowers it to a call of the synthesized `rs.eq.N(&Self, &Self)`, whose
+SigRegions (`fresh_regions`) give the two arguments' inner lifetimes
+fresh and unrelated; rustc's `eq(&self, other: &Self)` shares Self's. With
+Self's slots shared, the call relates the operands (invariantly under
+`*mut`) and this is caught at the call. (Borrowck's own relation of the
+operands of a pointer BinOp, 4dc0e2e, fired only inside `rs.eq.N`, where
+those unrelated lifetimes made every `==` on a pointer to a reference a
+false reject, G17: reverted.)
+
+### Annotations on paths (S)
+
+`rustc_nll_user_annotations_adt_brace_enums`, `_adt_brace_structs`,
+`_adt_tuple_enums`, `_adt_tuple_struct` (`SomeStruct::<&'static u32> {
+t: &c }`) and `_method_ufcs_1`, `_2` (`<&'static u32 as
+Bazoom<_>>::method`): E0597, the lifetimes written in a struct
+expression's or a UFCS path's type arguments aren't ascribed.
+
 ## Borrowck's own
 
 - Casts of fn items and fn pointers (`rustc_nll_mir_check_cast_reify`,
@@ -102,4 +149,35 @@ impl's `&'static ()`. The annotation's lifetimes don't reach borrowck.
     `c(f(&c))` is E0502 there and accepted here;
   - assigning to a by-value capture in a `move` closure whose variable
     isn't `mut` (rustc's E0594): the body sees only `(*_1).k`, and the
-    closure table doesn't say whether the variable was `mut`.
+    closure table doesn't say whether the variable was `mut`
+    (`rustc_nll_issue_46023`, part of `rustc_nll_closure_captures`,
+    `rustc_unboxed_closures_unboxed_closure_immutable_capture`,
+    `..._diagnostics_cant_mutate_imm`, `rustc_borrowck_borrowck_closures_unique`);
+  - closure region requirements, in full: E0521 "borrowed data escapes
+    outside of closure" (`rustc_borrowck_borrowed_data_escapes_closure_148392`,
+    `rustc_borrowck_regions_escape_bound_fn`, `_2`,
+    `rustc_closures_closure_expected_type_expect_region_supply_region`),
+    "captured variable cannot escape `FnMut` closure body"
+    (`rustc_closures_nested_closure_escape_borrow`, `rustc_nll_issue_40510_1`,
+    `_3`, `rustc_nll_issue_53040`,
+    `rustc_regions_regions_return_ref_to_upvar_issue_17403`), and
+    "lifetime may not live long enough" from a closure's body
+    (`rustc_borrowck_issue_53432_nested_closure_outlives_borrowed_value`,
+    `..._unique_borrows_are_invariant_1`,
+    `..._expect_region_supply_region_2`, `rustc_nll_issue_42574_*`,
+    `rustc_nll_issue_48238`, `rustc_nll_user_annotations_closure_substs`,
+    `rustc_regions_regions_addr_of_upvar_self`);
+  - a closure's elided parameter lifetimes are fresh and unrelated,
+    higher-ranked or not: a closure returning its parameter where the
+    bound says the result can't name it (`rustc_regions_regions_escape_method`,
+    `_escape_via_trait_or_not`, `_infer_call_3`, `_ret_borrowed`,
+    `rustc_nll_issue_52534`, `rustc_nll_issue_58053`), and one `|y| y`
+    called with two lifetimes (`rustc_nll_issue_48697`,
+    `rustc_nll_promoted_closure_pair`, E0515);
+  - codes: E0596 where rustc says E0594 for a capture that the body
+    assigns (rather than borrows); and E0373 for a closure assigned to an
+    outer variable in a block (`f = || x;`), where rustc says E0597
+    (`rustc_nll_closure_borrow_spans`), since the IR doesn't tell that
+    from a block whose value is the closure (E0373 there).
+- `rustc_borrowck_fn_ptr_lifetime_mismatch_with_impl_trait_arg`: a fn
+  pointer's lifetimes (no slots), as the casts above.

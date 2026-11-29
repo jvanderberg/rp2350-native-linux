@@ -1,0 +1,64 @@
+skip(2) made
+  a.next -> Some(1)
+  a.next -> Some(2)
+  a.next -> Some(3)
+first: Some(3)
+take(2)
+  b.next -> Some(1)
+  b.next -> Some(2)
+Some(1) Some(2) None
+step_by(2)
+  c.next -> Some(1)
+Some(1)
+  c.next -> Some(2)
+  c.next -> Some(3)
+Some(3)
+  c.next -> Some(4)
+  c.next -> Some(5)
+  c.next -> Some(6)
+  c.next -> None
+None
+zip
+  d.next -> Some(1)
+  e.next -> Some(1)
+Some((1, 1))
+  d.next -> Some(2)
+  e.next -> None
+None
+chain
+  f.next -> Some(1)
+  f.next -> None
+  g.next -> Some(1)
+Some(1)
+  g.next -> Some(2)
+Some(2)
+rev
+  h.back -> Some(3)
+  h.back -> Some(2)
+Some(3) Some(2)
+peekable
+  i.next -> Some(1)
+Some(1)
+Some(1)
+Some(1)
+  j.next -> Some(1)
+  j.next -> Some(2)
+  j.next -> Some(3)
+  j.next -> None
+count 3
+  k.next -> Some(1)
+  k.next -> Some(2)
+  k.next -> None
+last Some(2)
+  l.next -> Some(1)
+  l.next -> Some(2)
+  l.next -> Some(3)
+  l.next -> None
+max Some(3)
+enumerate.skip
+  m.next -> Some(1)
+  m.next -> Some(2)
+Some((1, 2))
+[0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89]
+7430
+[0, 1, 1] then Some(2)

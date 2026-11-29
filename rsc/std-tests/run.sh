@@ -144,13 +144,18 @@ WRAP
 		fail=$((fail + 1)); echo "FAIL $n: $why"
 	fi
 done
-# host-only: the extension traits against core (see host/ext_check.rs)
+# host-only: std-lite's methods against core's, by path (host/*.rs:
+# ext_check the extension traits, iter_check the iterators, hash_check
+# Hash, Hasher and the collections)
 if [[ $all -eq 1 ]]; then
-	if "${RUSTC[@]}" -L "$W" --extern "stdlite=$W/libstdlite.rlib" -o "$W/ext_check" "$D/host/ext_check.rs" && "$W/ext_check"; then
-		pass=$((pass + 1)); echo "ok   host/ext_check"
-	else
-		fail=$((fail + 1)); echo "FAIL host/ext_check"
-	fi
+	for f in "$D"/host/*.rs; do
+		h=$(basename "$f" .rs)
+		if "${RUSTC[@]}" -L "$W" --extern "stdlite=$W/libstdlite.rlib" -o "$W/$h" "$f" && "$W/$h"; then
+			pass=$((pass + 1)); echo "ok   host/$h"
+		else
+			fail=$((fail + 1)); echo "FAIL host/$h"
+		fi
+	done
 fi
 echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
