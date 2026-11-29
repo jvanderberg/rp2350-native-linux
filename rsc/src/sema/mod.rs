@@ -533,6 +533,11 @@ pub struct Sema {
     /// its type once resolved (over `Param(0..)`, its own parameters);
     /// until then its Def is `TyAlias(Param(ALIAS + k))`.
     pub aliases: Vec<(crate::syntax::ast::ItemId, ScopeId, Option<TyId>)>,
+    /// A struct's or enum's parameter bounds (G22), over its parameters
+    /// (an associated type a hole): obligations where one is built.
+    pub adt_bounds: Vec<(AdtId, Vec<traits::Bound>)>,
+    /// Collecting structs' and enums' fields: `T::Item` is unsupported.
+    pub in_adt: bool,
     /// The `impl Trait` parameter types of the fn header being collected.
     pub impl_params: Vec<(crate::syntax::ast::TyId, TyId)>,
     /// The body's obligations on closures not analyzed yet (typeck's
@@ -685,6 +690,8 @@ impl Sema {
             closure_obligs: Vec::new(),
             impl_params: Vec::new(),
             aliases: Vec::new(),
+            adt_bounds: Vec::new(),
+            in_adt: false,
             iter_lang: [None; 5],
             hash_lang: [None; 2],
             hidden: Vec::new(),

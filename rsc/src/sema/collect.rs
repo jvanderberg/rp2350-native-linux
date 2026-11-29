@@ -631,9 +631,12 @@ impl Sema {
             let t = self.resolve_ty(ast, ty, sc, self_ty, file, None);
             self.consts[c.0 as usize].ty = t;
         }
-        for &(it, a, sc) in core::mem::take(&mut pend.adts).iter() {
+        let adts = core::mem::take(&mut pend.adts);
+        self.in_adt = true;
+        for &(it, a, sc) in adts.iter() {
             self.adt_header(ast, it, a, sc);
         }
+        self.in_adt = false;
         // each trait's parameter count, `= Self` defaults and associated
         // type names first: other traits' headers may name it (a std
         // file's `trait Step: PartialOrd`, before cmp's header)
@@ -653,6 +656,16 @@ impl Sema {
             let ti = &mut self.traits[t as usize];
             (ti.declared, ti.generics, ti.self_defaults, ti.own_assoc) = (d, d + assoc.len() as u32, defs, assoc.len() as u32);
             ti.assoc = assoc;
+        }
+        // the ADTs' parameter bounds (G22), once traits' arities are known
+        for &(it, a, sc) in adts.iter() {
+            let (ItemKind::Struct(g, _) | ItemKind::Enum(g, _)) = ast[it].kind else { continue };
+            let file = self.scope_file(sc);
+            let (_, _, copy, bs) = self.generic_bounds(ast, g, sc, sc, 0, None, false, file);
+            self.adtinfo[a.0 as usize].copy_params = copy;
+            if !bs.is_empty() {
+                self.adt_bounds.push((a, bs));
+            }
         }
         for (it, t, sc, prefix) in core::mem::take(&mut pend.traits).into_iter() {
             self.trait_header(ast, it, t, sc, &prefix, pend);
@@ -769,7 +782,7 @@ impl Sema {
                 }
                 ItemKind::Struct(g, data) => {
                     let name = item.name.unwrap_or(sym::UNDERSCORE);
-                    let (gsc, ng, gcopy, _) = self.type_params(ast, g, scope, 0, None, false, file);
+                    let (gsc, ng, _, _) = self.type_params(ast, g, scope, 0, None, false, file);
                     let ctor = match data {
                         VariantData::Unit => CtorKind::Unit,
                         VariantData::Tuple(_) => CtorKind::Tuple,
@@ -778,7 +791,6 @@ impl Sema {
                     let a = self.new_adt(ast, it, name, AdtKind::Struct, alloc::vec![(name, 0)], alloc::vec![ctor], file);
                     self.adtinfo[a.0 as usize].lifetimes = self.lifetime_count(ast, g);
                     self.adtinfo[a.0 as usize].params = ng;
-                    self.adtinfo[a.0 as usize].copy_params = gcopy;
                     self.tcx.adts[a.0 as usize].generics = ng;
                     self.define(scope, name, Ns::Type, Def::Adt(a), file, sp);
                     if ctor != CtorKind::Named {
@@ -788,7 +800,7 @@ impl Sema {
                 }
                 ItemKind::Enum(g, vs) => {
                     let name = item.name.unwrap_or(sym::UNDERSCORE);
-                    let (gsc, ng, gcopy, _) = self.type_params(ast, g, scope, 0, None, false, file);
+                    let (gsc, ng, _, _) = self.type_params(ast, g, scope, 0, None, false, file);
                     let mut names = Vec::new();
                     let mut ctors = Vec::new();
                     for (i, v) in ast.list(vs).iter().enumerate() {
@@ -802,7 +814,6 @@ impl Sema {
                     let a = self.new_adt(ast, it, name, AdtKind::Enum, names, ctors, file);
                     self.adtinfo[a.0 as usize].lifetimes = self.lifetime_count(ast, g);
                     self.adtinfo[a.0 as usize].params = ng;
-                    self.adtinfo[a.0 as usize].copy_params = gcopy;
                     self.tcx.adts[a.0 as usize].generics = ng;
                     self.define(scope, name, Ns::Type, Def::Adt(a), file, sp);
                     pend.adts.push((it, a, gsc));
@@ -883,17 +894,17 @@ impl Sema {
     /// trait's come first): a child scope of `parent` that names them
     /// (`parent` itself if there are none), their count, the bits of those
     /// bounded by Copy, and their trait bounds (inline and `where`). With
-    /// `traits_ok` false (a struct or enum), a trait bound is unsupported.
+    /// `bounds` false (a struct's or enum's, an alias's), the names only:
+    /// an ADT's bounds come later (generic_bounds, from finish_items).
     #[allow(clippy::too_many_arguments)]
-    fn type_params(&mut self, ast: &Ast, g: Option<ast::GenericsId>, parent: ScopeId, base: u32, self_ty: Option<TyId>, traits_ok: bool, file: FileId) -> (ScopeId, u32, u64, Vec<Bound>) {
-        use crate::syntax::ast::{GenericParamKind, WherePred};
+    fn type_params(&mut self, ast: &Ast, g: Option<ast::GenericsId>, parent: ScopeId, base: u32, self_ty: Option<TyId>, bounds: bool, file: FileId) -> (ScopeId, u32, u64, Vec<Bound>) {
+        use crate::syntax::ast::GenericParamKind;
         let gs = ast.generics(g);
         let mut sc = parent;
         let mut names: Vec<(Sym, u32)> = Vec::new();
-        let mut pending: Vec<(u32, ast::List<ast::Bound>, Sp)> = Vec::new();
         for gp in ast.list(gs.params) {
             match gp.kind {
-                GenericParamKind::Type(bounds, default) => {
+                GenericParamKind::Type(_, default) => {
                     if sc == parent {
                         let m = self.module_of(parent);
                         sc = self.new_scope(Some(parent), m);
@@ -908,26 +919,41 @@ impl Sema {
                     }
                     names.push((gp.name, idx));
                     // (a trait's own `= Self` defaults: trait_header's)
-                    let trait_own = base == 1 && traits_ok && self_ty.is_some_and(|t| matches!(*self.kind(t), TyKind::Param(0)));
+                    let trait_own = base == 1 && bounds && self_ty.is_some_and(|t| matches!(*self.kind(t), TyKind::Param(0)));
                     if default.is_some() && !trait_own {
                         self.unsupported(file, gp.sp, "a default for a type parameter");
                     }
-                    pending.push((idx, bounds, gp.sp));
                 }
                 GenericParamKind::Const(..) => self.unsupported(file, gp.sp, "a const generic parameter"),
                 GenericParamKind::Lifetime(_) => {}
             }
         }
-        // the bounds, once every parameter is named (`T: Tr<U>`)
+        if !bounds {
+            return (sc, names.len() as u32, 0, Vec::new());
+        }
+        self.generic_bounds(ast, g, parent, sc, base, self_ty, true, file)
+    }
+
+    /// The bounds of `g`'s parameters (named in `sc`, from `base`), once
+    /// every one is named (`T: Tr<U>`): as type_params. With `assoc` false
+    /// (an ADT's), a bound's associated types stay holes (`F: FnOnce()`'s
+    /// Output is open; `I::Item` names nothing).
+    #[allow(clippy::too_many_arguments)]
+    fn generic_bounds(&mut self, ast: &Ast, g: Option<ast::GenericsId>, parent: ScopeId, mut sc: ScopeId, base: u32, self_ty: Option<TyId>, assoc: bool, file: FileId) -> (ScopeId, u32, u64, Vec<Bound>) {
+        use crate::syntax::ast::{GenericParamKind, WherePred};
+        let gs = ast.generics(g);
         let mut copy = 0u64;
         let mut out = Vec::new();
-        for (idx, bounds, sp) in pending {
-            let t = self.ty(TyKind::Param(idx));
-            copy |= self.param_bounds(ast, bounds, t, sc, self_ty, traits_ok, file, sp, &mut out);
+        let mut n = 0u32;
+        for gp in ast.list(gs.params) {
+            if let GenericParamKind::Type(bounds, _) = gp.kind {
+                let t = self.ty(TyKind::Param(base + n));
+                copy |= self.param_bounds(ast, bounds, t, sc, self_ty, file, gp.sp, &mut out);
+                n += 1;
+            }
         }
         // `where` bounds: on parameters, then (once the bounds' associated
         // types are parameters) on associated types (`where T::Item: Copy`)
-        let mut n = names.len() as u32;
         for pass in 0..2 {
             for wp in ast.list(gs.preds) {
                 let WherePred::Bound(_, t, bounds, sp) = *wp else { continue };
@@ -937,13 +963,10 @@ impl Sema {
                         let segs = ast.list(ast[p].segs);
                         match segs {
                             [s] if s.args.is_none() && s.name == sym::SELF_UPPER => self_ty.filter(|&st| matches!(*self.kind(st), TyKind::Param(_))),
-                            [s] if s.args.is_none() => match names.iter().find(|x| x.0 == s.name) {
-                                Some(x) => Some(self.ty(TyKind::Param(x.1))),
-                                // an enclosing impl's parameter (`where A: 'static`)
-                                None => match self.lookup(sc, s.name, Ns::Type) {
-                                    Some(Def::Prim(t)) if matches!(*self.kind(t), TyKind::Param(_)) => Some(t),
-                                    _ => None,
-                                },
+                            // (or an enclosing impl's: `where A: 'static`)
+                            [s] if s.args.is_none() => match self.lookup(sc, s.name, Ns::Type) {
+                                Some(Def::Prim(t)) if matches!(*self.kind(t), TyKind::Param(_)) => Some(t),
+                                _ => None,
                             },
                             _ => None,
                         }
@@ -961,7 +984,10 @@ impl Sema {
                     },
                     _ => continue,
                 };
-                copy |= self.param_bounds(ast, bounds, pt, sc, self_ty, traits_ok, file, sp, &mut out);
+                copy |= self.param_bounds(ast, bounds, pt, sc, self_ty, file, sp, &mut out);
+            }
+            if !assoc {
+                continue;
             }
             // a bound's associated types (`T: Deref`'s Target): fresh
             // parameters after the written ones, named `T::Target` here
@@ -1036,8 +1062,12 @@ impl Sema {
                 return Some(Some(v));
             }
         }
-        let m = cat(&["associated type `", self.sy.str(name), "` not found for `", &self.ty_str(owner), "`"]);
-        self.error(file, psp, Some("E0220"), m);
+        if self.in_adt {
+            self.unsupported(file, psp, "an associated type of a struct's or enum's parameter");
+        } else {
+            let m = cat(&["associated type `", self.sy.str(name), "` not found for `", &self.ty_str(owner), "`"]);
+            self.error(file, psp, Some("E0220"), m);
+        }
         Some(None)
     }
 
@@ -1110,7 +1140,7 @@ impl Sema {
     /// The bounds on type `t` (a `Param`): its Copy bit (the return value;
     /// `Sized` is implied) and its trait bounds, into `out`.
     #[allow(clippy::too_many_arguments)]
-    fn param_bounds(&mut self, ast: &Ast, bounds: ast::List<ast::Bound>, t: TyId, sc: ScopeId, self_ty: Option<TyId>, traits_ok: bool, file: FileId, _sp: Sp, out: &mut Vec<Bound>) -> u64 {
+    fn param_bounds(&mut self, ast: &Ast, bounds: ast::List<ast::Bound>, t: TyId, sc: ScopeId, self_ty: Option<TyId>, file: FileId, _sp: Sp, out: &mut Vec<Bound>) -> u64 {
         let mut bits = 0u64;
         for b in ast.list(bounds).to_vec() {
             let ast::Bound::Trait(hr, maybe, path) = b else { continue };
@@ -1137,13 +1167,9 @@ impl Sema {
                             bits |= 1u64 << n;
                         }
                     }
-                    if traits_ok {
-                        let b = Bound { ty: t, tr, args };
-                        if !out.contains(&b) {
-                            out.push(b);
-                        }
-                    } else {
-                        self.unsupported(file, ast.path_sp(path), "a trait bound on a struct or enum parameter");
+                    let b = Bound { ty: t, tr, args };
+                    if !out.contains(&b) {
+                        out.push(b);
                     }
                 }
                 None => {}
@@ -1621,7 +1647,7 @@ impl Sema {
             i += 1;
         }
         let mut supers = Vec::new();
-        let mut scopy = self.param_bounds(ast, td.supertraits, self_t, tsc, Some(self_t), true, file, item.sp, &mut supers);
+        let mut scopy = self.param_bounds(ast, td.supertraits, self_t, tsc, Some(self_t), file, item.sp, &mut supers);
         // `trait Step: Copy`: a supertrait bound too (`T: Step` copies)
         if scopy & 1 != 0 {
             supers.push(Bound { ty: self_t, tr: COPY, args: Vec::new() });
@@ -1630,7 +1656,7 @@ impl Sema {
         // supertrait bounds of `Self::I`, implied where `Self: Tr` is
         for (k, bs, sp) in abounds {
             let at = self.ty(TyKind::Param(1 + n + k));
-            scopy |= self.param_bounds(ast, bs, at, tsc, Some(self_t), true, file, sp, &mut supers);
+            scopy |= self.param_bounds(ast, bs, at, tsc, Some(self_t), file, sp, &mut supers);
         }
         // the bounds' unnamed associated types: parameters too (inherited),
         // named under their bound's type (`Self::Target`, `Self::I::Item`)
@@ -1863,12 +1889,16 @@ impl Sema {
             self.error(file, sp, Some("E0117"), m);
             return false;
         }
-        let generic = args.len() == k as usize && args.iter().enumerate().all(|(i, &t)| *self.kind(t) == TyKind::Param(i as u32));
+        // (k counts the bounds' associated types too)
+        let generic = args.len() <= k as usize && args.iter().enumerate().all(|(i, &t)| *self.kind(t) == TyKind::Param(i as u32));
         if !generic {
             self.error(file, sp, Some("E0366"), String::from("`Drop` impls cannot be specialized"));
             return false;
         }
-        if !bounds.is_empty() || copy & !self.adtinfo[a.0 as usize].copy_params != 0 {
+        let ab = self.adt_bounds.iter().find(|x| x.0 == a).map_or(&[][..], |x| &x.1[..]);
+        // the struct's own bounds (a hole: the impl's associated type)
+        let same = |b: &Bound, x: &Bound| b.ty == x.ty && b.tr == x.tr && b.args.iter().zip(x.args.iter()).all(|(&p, &q)| p == q || matches!(self.tcx.kind(q), TyKind::Param(HOLE..)));
+        if bounds.iter().any(|b| !ab.iter().any(|x| same(b, x))) || copy & !self.adtinfo[a.0 as usize].copy_params != 0 {
             self.error(file, sp, Some("E0367"), String::from("`Drop` impl requires bounds the struct does not have"));
             return false;
         }
@@ -2022,7 +2052,7 @@ impl Sema {
         for (at, bs) in found {
             let t = self.ty(TyKind::Param(ig.0 + n));
             n += 1;
-            copy |= self.param_bounds(ast, bs, t, fsc, self_ty, true, file, ast[at].sp, &mut own);
+            copy |= self.param_bounds(ast, bs, t, fsc, self_ty, file, ast[at].sp, &mut own);
             self.impl_params.push((at, t));
         }
         for b in own[k0..].iter_mut() {

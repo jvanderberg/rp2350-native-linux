@@ -2266,3 +2266,30 @@ fn into_iter_as_argument() {
     let src = "fn sum_iter<I: Iterator<Item = i32>>(it: I) -> i32 { let mut s = 0; for x in it { s += x; } s }\nfn main() { let v = vec![1, 2]; let _ = sum_iter(v.clone().into_iter()); }";
     assert!(codes(src).is_empty(), "{:?}", codes(src));
 }
+
+/// G22: a bound on a struct's or enum's parameter, checked where a value
+/// is built (Copy too); a closure field's signature from the bound; a
+/// Drop impl may repeat the bounds.
+#[test]
+fn adt_param_bounds() {
+    let b = "struct B<F: Fn(i32) -> i32> { f: F }\nstruct C<T: Copy>(T);\nenum E<T: Clone> { A(T), N }\n";
+    let ok = [
+        "fn main() { let b = B { f: |x| x + 1 }; let _ = (b.f)(1); let _ = C(1u8); let _: E<u8> = E::N; }",
+        "struct W<I: Iterator>(I);\nimpl<I: Iterator> Drop for W<I> { fn drop(&mut self) {} }\nfn main() { let _ = W(0..2); }",
+    ];
+    for s in ok {
+        let src = cat(&[b, s]);
+        assert!(codes(&src).is_empty(), "{}: {:?}", s, codes(&src));
+    }
+    let bad = [
+        "fn main() { let _ = B { f: 5 }; }",
+        "fn main() { let _ = C(String::new()); }",
+        "struct S;\nfn main() { let _ = E::A(S); }",
+        "struct W<I: Iterator>(I);\nimpl<I: Iterator + Clone> Drop for W<I> { fn drop(&mut self) {} }\nfn main() {}",
+    ];
+    for s in bad {
+        let src = cat(&[b, s]);
+        let c = codes(&src);
+        assert!(c.iter().any(|x| x == "E0277" || x == "E0367"), "{}: {:?}", s, c);
+    }
+}

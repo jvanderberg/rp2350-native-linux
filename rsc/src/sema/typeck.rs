@@ -1158,6 +1158,26 @@ impl<'a> Ck<'a> {
     }
 
     /// The type of `Adt(a, fresh vars)`.
+    /// adt_fresh for a value being built: its parameters' bounds (G22)
+    /// become obligations (a hole, a bound's associated type: a variable).
+    fn adt_new(&mut self, sp: Sp, a: AdtId) -> (TyId, Vec<TyId>) {
+        let (t, args) = self.adt_fresh(a);
+        if let Some(k) = self.s.adt_bounds.iter().position(|x| x.0 == a) {
+            for b in self.s.adt_bounds[k].1.clone() {
+                let bt = self.s.tcx.subst(b.ty, &args);
+                let ba = b.args.iter().map(|&x| if matches!(self.s.tcx.kind(x), TyKind::Param(super::traits::HOLE..)) { self.inf.new_var(VarKind::Gen) } else { self.s.tcx.subst(x, &args) }).collect();
+                self.obligs.push((sp, bt, b.tr, ba));
+            }
+        }
+        let cp = self.s.adtinfo[a.0 as usize].copy_params;
+        for (k, &x) in args.iter().enumerate() {
+            if k < 64 && cp & (1u64 << k) != 0 {
+                self.obligs.push((sp, x, super::traits::COPY, Vec::new()));
+            }
+        }
+        (t, args)
+    }
+
     fn adt_fresh(&mut self, a: AdtId) -> (TyId, Vec<TyId>) {
         let n = self.s.adtinfo[a.0 as usize].params;
         let args: Vec<TyId> = (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect();
@@ -1345,7 +1365,7 @@ impl<'a> Ck<'a> {
             }
             Def::Variant(a, v) => {
                 self.t.res[e.index()] = Res::Ctor(a, v);
-                let (t, args) = self.adt_fresh(a);
+                let (t, args) = self.adt_new(sp, a);
                 match self.s.adtinfo[a.0 as usize].ctors[v as usize] {
                     CtorKind::Unit => t,
                     CtorKind::Tuple => {
@@ -2616,7 +2636,7 @@ impl<'a> Ck<'a> {
             }
         };
         self.t.res[e.index()] = Res::Ctor(a, v);
-        let (t, args) = self.adt_fresh(a);
+        let (t, args) = self.adt_new(sp, a);
         let nf = self.s.tcx.adt(a).variants[v as usize].fields.len();
         let mut seen = alloc::vec![false; nf];
         for f in self.ast.list(fields).to_vec() {
