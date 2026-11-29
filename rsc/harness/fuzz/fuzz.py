@@ -25,7 +25,8 @@ A mismatch is classified:
   cand-crash     the candidate dies (a signal, a timeout) where the oracle doesn't
   wrong-outcome  the status class or the panic location differs
   wrong-output   stdout differs
-  rsc-bloat      one function in rsc's object has over FN_MAX bytes of code
+  rsc-bloat      a function in rsc's object has over FN_MAX bytes of code, or over
+                 RATIO_MIN bytes at over RATIO_MAX times its source's
   rsc-slow       rsc-host took over SLOW_S seconds (confirmed alone; the signature names
                  the slowest pass of -Z time-passes), or it timed out (60 s)
                  (both: even when the outcomes agree, and a mismatch wins; reduced
@@ -223,7 +224,7 @@ class Runner:
                 res["cand_status"] = c.returncode
                 res["cand_cerr"] = c.stderr
                 if c.returncode == 0:
-                    res["cand_fn"] = largest_fn(obj)
+                    res["cand_fns"] = fn_sizes(obj)
             except subprocess.TimeoutExpired:
                 res["cand_status"] = 124
                 res["cand_cerr"] = "rsc-host: timeout (60 s)"
@@ -267,8 +268,8 @@ class Runner:
             shutil.rmtree(d, ignore_errors=True)
 
 
-def largest_fn(obj):
-    """(bytes, name) of the biggest STT_FUNC symbol in an ELF32 little-endian object, or None."""
+def fn_sizes(obj):
+    """{name: bytes} of the STT_FUNC symbols in an ELF32 little-endian object, or None."""
     try:
         with open(obj, "rb") as f:
             b = f.read()
@@ -277,22 +278,38 @@ def largest_fn(obj):
         shoff, = struct.unpack_from("<I", b, 0x20)
         shentsize, shnum = struct.unpack_from("<HH", b, 0x2e)
         secs = [struct.unpack_from("<IIIIIIIIII", b, shoff + i * shentsize) for i in range(shnum)]
-        best = None
+        out = {}
         for sec in secs:
             if sec[1] != 2:  # SHT_SYMTAB
                 continue
             strtab = secs[sec[6]][4]
             for o in range(sec[4], sec[4] + sec[5], 16):
                 name, _, size, info, _, _ = struct.unpack_from("<IIIBBH", b, o)
-                if info & 0xf == 2 and (best is None or size > best[0]):  # STT_FUNC
-                    best = (size, b[strtab + name:b.index(b"\0", strtab + name)].decode("utf-8", "replace"))
-        return best
+                if info & 0xf == 2:  # STT_FUNC
+                    out[b[strtab + name:b.index(b"\0", strtab + name)].decode("utf-8", "replace")] = size
+        return out
     except (OSError, struct.error, ValueError, IndexError):
         return None
 
 
+def fn_source_len(lines, sym):
+    """Source bytes of the fn a symbol (rs.f4, rs.S3.f8) names, by gen.py's layout; 0 if not found."""
+    short = sym.split(".")[-1]
+    for i, l in enumerate(lines):
+        m = re.match(r"^(\s*)fn %s[(<]" % re.escape(short), l)
+        if m:
+            end = m.group(1) + "}"
+            for j in range(i + 1, len(lines)):
+                if lines[j] == end:
+                    return sum(len(x) + 1 for x in lines[i:j + 1])
+    return 0
+
+
 SLOW_S = 5.0
 FN_MAX = 64 << 10  # (F: the biggest legitimate functions are well under)
+RATIO_MAX, RATIO_MIN = 6, 4 << 10  # code over 6x the fn's source, in a fn over 4 KiB
+# (on 400 generated programs: 19% have a fn over 16 KiB, 1.5% one over 64 KiB, 2.5% one
+# over 6x; no program as a whole is over 6x, the highest was 3.3x)
 
 
 def retime(runner, src):
@@ -333,13 +350,26 @@ def slow(r):
     """(rsc-bloat | rsc-slow, signature, detail) for a compile too big or too slow, else None."""
     if r.get("cand_status") != 0:
         return None
-    fn, tm = r.get("cand_fn"), r.get("cand_time", 0)
-    what = "%.1f s, largest fn %s %d KiB, %d KiB of source\n%s" % (
-        tm, fn[1] if fn else "?", (fn[0] if fn else 0) >> 10, len(r["src"]) >> 10, passes(r.get("cand_cerr")))
-    if fn and fn[0] > FN_MAX:
-        return "rsc-bloat", "fn %s over %d KiB" % (fn_shape(fn[1]), FN_MAX >> 10), what
+    fns, tm = r.get("cand_fns") or {}, r.get("cand_time", 0)
+    order = sorted(fns.items(), key=lambda kv: -kv[1])
+    what = "%.1f s, largest fn %s %d KiB, %d KiB of source" % (
+        tm, order[0][0] if order else "?", (order[0][1] if order else 0) >> 10, len(r["src"]) >> 10)
+    tail = "\n" + passes(r.get("cand_cerr"))
+    if order and order[0][1] > FN_MAX:
+        return "rsc-bloat", "fn %s over %d KiB" % (fn_shape(order[0][0]), FN_MAX >> 10), what + tail
+    lines = None
+    for name, size in order:
+        if size <= RATIO_MIN:
+            break
+        if ".inst" in name or not name.startswith("rs."):
+            continue
+        lines = lines or r["src"].split("\n")
+        sl = fn_source_len(lines, name)
+        if sl and size > RATIO_MAX * sl:
+            return "rsc-bloat", "fn %s over %dx its source" % (fn_shape(name), RATIO_MAX), \
+                "%s: %d bytes of code, %d of source (%.1fx); %s%s" % (name, size, sl, size / sl, what, tail)
     if tm > SLOW_S:
-        return "rsc-slow", "time %s" % slowest_pass(r.get("cand_cerr")), what
+        return "rsc-slow", "time %s" % slowest_pass(r.get("cand_cerr")), what + tail
     return None
 
 
