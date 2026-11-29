@@ -55,6 +55,11 @@ fn main() {
     }
     println!("{:?}", w);
 
+    // items that are references (pointers to them compared: gap G17)
+    let words = vec!["a", "bc", "def"];
+    let mut it = words.iter();
+    println!("{:?} {:?} {:?} {:?}", it.next(), it.next_back(), it.next(), it.next());
+
     // zero-sized items
     let u = vec![(), (), ()];
     let mut it = u.iter();

@@ -66,16 +66,10 @@ pub trait Hasher {
     }
 }
 
-/// (core's forwards every write_*; this, `finish` and `write`, so the
-/// inner hasher's own write_* overrides aren't reached through `&mut`.)
-impl<H: Hasher + ?Sized> Hasher for &mut H {
-    fn finish(&self) -> u64 {
-        (**self).finish()
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        (**self).write(bytes)
-    }
-}
+// G11: core's `impl<H: Hasher + ?Sized> Hasher for &mut H` is left out for
+// now: with it, rsc's method lookup stops at Hasher's methods for any
+// `&mut` receiver (`f.write_str(..)` on a `&mut Formatter` while Hasher is
+// in scope) where rustc goes on to the inherent method.
 
 pub trait Hash {
     fn hash<H: Hasher>(&self, state: &mut H);
