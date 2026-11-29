@@ -919,6 +919,35 @@ fn std_refs_have_bodies() {
     }
 }
 
+/// Operator overloading: `a + b`, `-a` on an ADT are its std::ops impl's
+/// calls by value, `a += b` the `*Assign` one on a two-phase `&mut a`; in a
+/// generic body the trait's method (resolved per instance); a scalar's
+/// operator stays built in; no impl is E0369 (E0600 unary).
+#[test]
+fn ops_overload() {
+    let t = ir("use std::ops::{Add, AddAssign, Neg};
+#[derive(Clone, Copy)]
+struct V(i32);
+impl Add for V { type Output = V; fn add(self, o: V) -> V { V(self.0 + o.0) } }
+impl AddAssign for V { fn add_assign(&mut self, o: V) { self.0 += o.0; } }
+impl Neg for V { type Output = V; fn neg(self) -> V { V(-self.0) } }
+fn g<T: Add<Output = T>>(a: T, b: T) -> T { a + b }
+fn main() { let a = V(1); let mut b = -(a + a); b += a; let _ = g(a, b); let _ = 1 + 2; }");
+    let body = |name: &str| -> String {
+        let at = t.find(name).unwrap_or_else(|| panic!("no {name} in:\n{t}"));
+        String::from(&t[at..at + t[at..].find("\n}\n").unwrap()])
+    };
+    let m = body("fn rs.main(");
+    for x in ["= rs.V.Add.add(copy _1, copy _1)", "rs.V.Neg.neg(", "= &two-phase mut _2;", "rs.V.AddAssign.add_assign(move _", "CheckedAdd(const 1_i32, const 2_i32)"] {
+        assert!(m.contains(x), "{x}:\n{m}");
+    }
+    assert!(body("fn rs.g(").contains("trait rs.std.ops.Add.add::<T0, T0, T0>(move _1, move _2)"), "{t}");
+    let v = "use std::ops::Add;\nstruct V;\nstruct W;\nimpl Add for V { type Output = V; fn add(self, o: V) -> V { o } }\n";
+    assert_eq!(codes(&std::format!("{v}fn main() {{ let _ = V + W; }}")), ["E0369"]);
+    assert_eq!(codes(&std::format!("{v}fn main() {{ let _ = W - W; let mut w = W; w *= W; }}")), ["E0369", "E0369"]);
+    assert_eq!(codes(&std::format!("{v}fn main() {{ let _ = -V; let _ = !W; }}")), ["E0600", "E0600"]);
+}
+
 /// A guard is lowered once, not once per literal case of the arms after
 /// it (fuzz rsc-bloat-match-guard-dup): the rows from the first that
 /// doesn't test the switch's place are compiled where the earlier ones

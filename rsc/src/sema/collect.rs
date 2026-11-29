@@ -371,7 +371,9 @@ impl Sema {
         if let Some(Def::Adt(a)) = item(self, b"cmp", b"Ordering", Ns::Type) {
             self.ordering = Some(a);
         }
-        for (i, n) in [&b"Deref"[..], b"DerefMut", b"Index", b"IndexMut"].into_iter().enumerate() {
+        // (Sema::ops_traits' order)
+        let ops = b"Deref DerefMut Index IndexMut Add Sub Mul Div Rem Neg Not AddAssign SubAssign MulAssign DivAssign RemAssign";
+        for (i, n) in ops.split(|&c| c == b' ').enumerate() {
             if let Some(Def::Trait(t)) = item(self, b"ops", n, Ns::Type) {
                 self.ops_traits[i] = Some(t);
             }

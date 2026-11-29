@@ -251,7 +251,7 @@ impl Sema {
 }
 
 /// How many of std's ids sema keeps by name (`Sema::lang_ids`).
-pub const LANG_IDS: usize = 28;
+pub const LANG_IDS: usize = 40;
 
 impl Sema {
     /// std's ids that sema keeps by name, in the section's order: a new
@@ -259,8 +259,8 @@ impl Sema {
     #[cfg(not(feature = "board"))]
     pub fn lang_ids(&self) -> [Option<u32>; LANG_IDS] {
         let (a, f) = (|x: Option<AdtId>| x.map(|a| a.0), |x: Option<FnId>| x.map(|f| f.0));
-        let [o0, o1, o2, o3] = self.ops_traits;
-        [
+        let [o0, o1, o2, o3, ..] = self.ops_traits;
+        let mut ids = [
             f(self.str_eq),
             self.clone_trait,
             self.default_trait,
@@ -289,7 +289,21 @@ impl Sema {
             self.fmt_markers.map(|m| m.0 .0),
             self.fmt_markers.map(|m| m.1 .0),
             f(self.box_free),
-        ]
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ];
+        ids[28..].copy_from_slice(&self.ops_traits[4..]);
+        ids
     }
 
     /// Sets the ids `lang_ids` gives.
@@ -298,7 +312,8 @@ impl Sema {
         let adt = |x: Option<u32>| x.map(AdtId);
         self.str_eq = fnid(ids[0]);
         [self.clone_trait, self.default_trait, self.from_trait, self.into_trait, self.peq_trait, self.eq_trait] = [ids[1], ids[2], ids[3], ids[4], ids[5], ids[6]];
-        self.ops_traits = [ids[7], ids[8], ids[9], ids[10]];
+        self.ops_traits[..4].copy_from_slice(&ids[7..11]);
+        self.ops_traits[4..].copy_from_slice(&ids[28..]);
         (self.pord_trait, self.ord_trait, self.ordering) = (ids[11], ids[12], adt(ids[13]));
         (self.std_prelude, self.formatter) = (ids[14].map(ScopeId), adt(ids[15]));
         [self.lang_box, self.lang_vec, self.lang_string, self.fmt_error, self.spec_adt] = [adt(ids[16]), adt(ids[17]), adt(ids[18]), adt(ids[19]), adt(ids[20])];

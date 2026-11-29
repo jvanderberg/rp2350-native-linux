@@ -662,6 +662,12 @@ impl<'a> Ck<'a> {
                     let rt = self.expr(rhs, None);
                     self.need_int(lhs, lt);
                     self.need_int(rhs, rt);
+                } else if op as usize <= AB::Rem as usize && self.overloadable(lt) {
+                    // `a += b`: `AddAssign<B>::add_assign(&mut a, b)`
+                    let rt = self.expr(rhs, None);
+                    if self.op_args(lt, 11 + op as usize, &[rt]).is_none() {
+                        self.op_err(sp, op, lt, rt);
+                    }
                 } else {
                     let rt = self.expr(rhs, Some(lt));
                     if !self.unify(lt, rt) {
@@ -1376,6 +1382,11 @@ impl<'a> Ck<'a> {
             _ => {
                 let ta = self.expr(a, exp);
                 let ta = self.deref_scalar(a, ta);
+                if op as usize <= AB::Rem as usize && self.overloadable(ta) {
+                    // `a + b`: `<A as Add<B>>::Output`
+                    let tb = self.expr(b, None);
+                    return self.op_output(sp, op, 4 + op as usize, ta, &[tb]);
+                }
                 let tb = self.expr(b, Some(ta));
                 let tb = self.deref_scalar(b, tb);
                 if !self.unify(ta, tb) {
@@ -1386,6 +1397,33 @@ impl<'a> Ck<'a> {
                 ta
             }
         }
+    }
+
+    /// Whether an operator on `t` goes through its std::ops trait: an ADT,
+    /// a type parameter, a reference left after `deref_scalar` (not a
+    /// scalar, nor an inference variable).
+    fn overloadable(&mut self, t: TyId) -> bool {
+        matches!(self.kind_of(t), Some(TyKind::Adt(..) | TyKind::Param(_) | TyKind::Ref(..)))
+    }
+
+    /// std::ops trait `which`'s arguments for `t` when its Rhs is `pre`
+    /// (`ops_args` takes the one impl for `t` whatever its Rhs).
+    fn op_args(&mut self, t: TyId, which: usize, pre: &[TyId]) -> Option<Vec<TyId>> {
+        let args = self.ops_args(t, which, pre)?;
+        pre.iter().zip(args.iter()).all(|(&x, &y)| self.unify(x, y)).then_some(args)
+    }
+
+    /// The Output of std::ops trait `which` for `t` with Rhs `pre`; with no
+    /// impl or bound, E0369 (E0600 for a unary operator, `pre` empty).
+    fn op_output(&mut self, sp: Sp, op: AB, which: usize, t: TyId, pre: &[TyId]) -> TyId {
+        if let Some(out) = self.op_args(t, which, pre).and_then(|a| a.get(pre.len()).copied()) {
+            return out;
+        }
+        match pre.first() {
+            Some(&b) => self.op_err(sp, op, t, b),
+            None => self.err(sp, "E0600", String::from("cannot apply this unary operator")),
+        }
+        self.err_ty()
     }
 
     /// Whether `t tr t` is defined (`tr` PartialEq or PartialOrd): a
@@ -1626,6 +1664,9 @@ impl<'a> Ck<'a> {
                 }
                 let t = self.expr(x, exp);
                 let t = self.deref_scalar(x, t);
+                if self.overloadable(t) {
+                    return self.op_output(sp, AB::Sub, 9, t, &[]);
+                }
                 let ts = self.sh(t);
                 let ok = match self.inf.var_kind(ts) {
                     Some(_) => true,
@@ -1644,6 +1685,9 @@ impl<'a> Ck<'a> {
             AU::Not => {
                 let t = self.expr(x, exp);
                 let t = self.deref_scalar(x, t);
+                if self.overloadable(t) {
+                    return self.op_output(sp, AB::Sub, 10, t, &[]);
+                }
                 let ts = self.sh(t);
                 let ok = match self.inf.var_kind(ts) {
                     Some(VarKind::Float) => false,

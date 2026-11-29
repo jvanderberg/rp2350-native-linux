@@ -1120,6 +1120,8 @@ impl<'a> B<'a> {
             // Box's deref is built in (its Deref impl's body is `&**self`)
             TyKind::Adt(a, _) if Some(*a) == self.s.lang_box && which == 0 => return None,
             TyKind::Adt(..) | TyKind::Param(_) => {}
+            // `&a + &b` (a reference's deref and index are built in)
+            TyKind::Ref(..) if which >= 4 => {}
             _ => return None,
         }
         let tr = self.s.ops_traits[which]?;
@@ -1161,6 +1163,24 @@ impl<'a> B<'a> {
         ops.extend(idx.map(|i| self.operand(i)));
         self.call_into(c, ops, Place::local(l), false, span);
         proj(&Place::local(l), Proj::Deref)
+    }
+
+    /// Whether an operator on `t` is its std::ops trait's call (typeck's
+    /// `overloadable`).
+    fn op_overloaded(&self, t: TyId) -> bool {
+        matches!(self.s.tcx.kind(t), TyKind::Adt(..) | TyKind::Param(_) | TyKind::Ref(..))
+    }
+
+    /// `Trait::method(args)` of std::ops trait `which`'s method at
+    /// `[t, pre.., Output]` (no Output for the `*Assign`s), into `dest`.
+    fn op_call(&mut self, dest: Place, which: usize, t: TyId, pre: &[TyId], args: Vec<Operand>, span: Sp) {
+        let Some(tr) = self.s.ops_traits[which] else { return };
+        let decl = self.s.traits[tr as usize].items[0].decl;
+        let mut targs = alloc::vec![t];
+        targs.extend_from_slice(pre);
+        targs.extend(self.overloaded_target(t, which, pre));
+        let c = self.s.callee(decl, targs);
+        self.call_into(c, args, dest, false, span);
     }
 
     /// `*x`'s type for `x: ty` (as `deref_place`).
@@ -1539,6 +1559,13 @@ impl<'a> B<'a> {
                     self.assign(dest, Rvalue::Use(o), span);
                     return;
                 }
+                let xt = self.adjusted_ty(x, self.ety(x));
+                if op != AU::Deref && self.op_overloaded(xt) {
+                    // `Neg::neg(x)`, `Not::not(x)`
+                    let ops = self.call_operands(&[x]);
+                    self.op_call(dest, 9 + (op == AU::Not) as usize, xt, &[], ops, span);
+                    return;
+                }
                 let o = self.operand(x);
                 let rv = self.unop(op, o, ty, span);
                 self.assign(dest, rv, span);
@@ -1587,6 +1614,12 @@ impl<'a> B<'a> {
             ExprKind::Binary(op, a, b) => {
                 let mut at = self.adjusted_ty(a, self.ety(a));
                 let mut bt = self.adjusted_ty(b, self.ety(b));
+                if op as usize <= AB::Rem as usize && self.op_overloaded(at) {
+                    // `Add::add(a, b)`
+                    let ops = self.call_operands(&[a, b]);
+                    self.op_call(dest, 4 + op as usize, at, &[bt], ops, span);
+                    return;
+                }
                 // a comparison through PartialEq/PartialOrd borrows its
                 // operands (`a == W { .. }` doesn't move `a`; nor `a[..] ==
                 // b[..]`, unsized places)
@@ -1641,6 +1674,19 @@ impl<'a> B<'a> {
                 self.assign(dest, Rvalue::Use(self.c_unit()), span);
             }
             ExprKind::AssignOp(op, lhs, rhs) => {
+                let lt = self.adjusted_ty(lhs, self.ety(lhs));
+                if op as usize <= AB::Rem as usize && self.op_overloaded(lt) {
+                    // `AddAssign::add_assign(&mut a, b)`: the place and its
+                    // (two-phase) borrow first, as rustc's for non-scalars
+                    let pl = self.place(lhs);
+                    let mt = self.ty(TyKind::Ref(Mutbl::Mut, lt));
+                    let r = self.rv_temp(Rvalue::Ref(BorrowKind::TwoPhaseMut, pl), mt, span);
+                    let bt = self.adjusted_ty(rhs, self.ety(rhs));
+                    let mut ops = self.call_operands(&[rhs]);
+                    ops.insert(0, Operand::Move(Place::local(r)));
+                    self.op_call(dest, 11 + op as usize, lt, &[bt], ops, span);
+                    return;
+                }
                 // as Assign's: `v[i] += v[j]`
                 let v = self.operand(rhs);
                 let v = self.pin_deref(v, rhs);
