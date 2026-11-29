@@ -81,6 +81,32 @@ error); the lifetimes written in patterns (`Foo::<'static> { .. }`), UFCS
 paths (`A::<'a>::new`) and casts (`x as &'static u32`) reach borrowck only
 through `StmtKind::Ascribe`, which sema emits for `let` annotations only.
 
+### `let _ = place` emits nothing
+
+`rustc_match_privately_uninhabited_issue_137999` (a MISS: rustc says E0503
+at 26:30 and 37:11, both this). In `f2`, `let r = &mut *x; match x {
+Test::A(_, _) => {} _ => {} } let _ = r;`: the IR has no statement for
+`let _ = r;`, so `r` is dead before `discriminant((*_1))` is read and the
+loan has ended. rustc emits `PlaceMention(r)` there, a use for liveness
+(and no init or access check). In `f1`, `let _ = *r1;` likewise. With `let
+_u = *r1;` and `drop(r)` instead, rsc gives both of rustc's errors. Fix in
+sema: lower `let _ = PLACE;` (and `_ = PLACE;`) to `FakeRead(PLACE)`,
+which borrowck already treats that way (a use for liveness, no init check
+since 31398b9).
+
+### No false edges between match arms
+
+`rustc_nll_match_cfg_fake_edges2` (a MISS: rustc says E0503 at 12:5, the
+`match`). `let r = &mut y.1; match y { (false, true) => {} (true, _) =>
+drop(r), (false, _) => {} }`: rsc's decision tree reads `y.1` only when
+`y.0` is false, and from there `drop(r)` can't be reached, so the read
+doesn't conflict with a live loan. rustc's match lowering adds a FalseEdge
+from each arm's pre-binding block to the next arm's, so borrowck doesn't
+depend on the order the patterns are tested in: `drop(r)` is reachable
+after the read of `y.1`. The IR has no FalseEdge terminator (`TermKind`
+would need one: a goto for code generation, both targets for borrowck); a
+contract change, then sema emits it in `ir/build/matches.rs`.
+
 ## Sema crashes (E)
 
 In the debug build (IR validation); the release build compiles them anyway:
