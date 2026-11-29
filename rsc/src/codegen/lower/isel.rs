@@ -339,6 +339,14 @@ fn addressed(cx: &Cx, body: &Body) -> Vec<bool> {
     a
 }
 
+/// The leaves in [lo, hi), at offsets from lo.
+fn window(ls: &[Leaf], lo: u32, hi: u32) -> Lv {
+    ls.iter()
+        .filter(|lf| lf.off >= lo && lf.off < hi)
+        .map(|&lf| Leaf { off: lf.off - lo, ..lf })
+        .collect()
+}
+
 /// A struct, enum, tuple or array: its words may hold padding.
 fn is_agg(cx: &Cx, t: TyId) -> bool {
     matches!(cx.tcx.kind(t), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..))
@@ -789,7 +797,7 @@ impl<'a, 't> Sel<'a, 't> {
             ConstKind::Str(d) => {
                 let len = match self.cx.tcx.data.get(d.0 as usize) {
                     Some(DataDef::Bytes(b)) => b.len() as u32,
-                    _ => return Err(err("a Str constant whose data is not bytes")),
+                    _ => return Err(err("Str constant: data not bytes")),
                 };
                 let s = *self.cx.data.get(d.0 as usize).ok_or_else(|| err("data id out of range"))?;
                 let (w0, w1) = (self.v(), self.v());
@@ -809,7 +817,7 @@ impl<'a, 't> Sel<'a, 't> {
                 self.push(I::Addr { rd: w0, a: AddrK::Sym(s, 0) });
                 Ok(Self::leaf(l, w0, w0))
             }
-            ConstKind::GenericFnAddr(..) => Err(err("a generic fn address reached codegen")),
+            ConstKind::GenericFnAddr(..) => Err(err("generic fn address in codegen")),
         }
     }
 
@@ -843,14 +851,14 @@ impl<'a, 't> Sel<'a, 't> {
     /// A 32-bit operand's register.
     fn reg(&mut self, op: &Operand) -> R<V> {
         let v = self.operand(op)?;
-        v.first().map(|l| l.w[0]).ok_or_else(|| err("lir: a scalar operand without a value"))
+        v.first().map(|l| l.w[0]).ok_or_else(|| err("lir: scalar operand, no value"))
     }
 
     /// An operand's two words (for a one-word value, the second is the
     /// first).
     fn reg2(&mut self, op: &Operand) -> R<(V, V)> {
         let v = self.operand(op)?;
-        let l = v.first().ok_or_else(|| err("lir: a scalar operand without a value"))?;
+        let l = v.first().ok_or_else(|| err("lir: scalar operand, no value"))?;
         Ok((l.w[0], l.w[1]))
     }
 
@@ -947,16 +955,7 @@ impl<'a, 't> Sel<'a, 't> {
                 if k0 == 0 {
                     Pl::Regs(ls.clone())
                 } else {
-                    Pl::Regs(
-                        ls.iter()
-                            .copied()
-                            .filter(|lf| lf.off >= lo && lf.off < hi)
-                            .map(|mut lf| {
-                                lf.off -= lo;
-                                lf
-                            })
-                            .collect(),
-                    )
+                    Pl::Regs(window(&ls, lo, hi))
                 }
             }
             Some(Some(Home::Mem(b))) => Pl::Mem { base: *b, off: 0, ty, v: None },
@@ -974,16 +973,7 @@ impl<'a, 't> Sel<'a, 't> {
                     let fs = self.l(ft).size;
                     ty = ft;
                     var = None;
-                    Pl::Regs(
-                        ls.iter()
-                            .copied()
-                            .filter(|lf| lf.off >= fo && lf.off < fo + fs)
-                            .map(|mut lf| {
-                                lf.off -= fo;
-                                lf
-                            })
-                            .collect(),
-                    )
+                    Pl::Regs(window(&ls, fo, fo + fs))
                 }
                 (Pl::Regs(ls), Proj::Downcast(d)) => {
                     var = Some(d);
@@ -1025,7 +1015,7 @@ impl<'a, 't> Sel<'a, 't> {
                         (false, _) => Pl::Mem { base, off: off + (offset * es) as i32, ty, v: None },
                         (true, Some(n)) => Pl::Mem { base, off: off + (n.wrapping_sub(offset) * es) as i32, ty, v: None },
                         (true, None) => {
-                            let len = fat.take().ok_or_else(|| err("ConstIndex from the end of a slice without its length"))?;
+                            let len = fat.take().ok_or_else(|| err("ConstIndex from end: no slice len"))?;
                             let b = self.addr(base, off);
                             let ix = self.v();
                             let o = if enc::dp_imm_ok(Dp::Sub, Flags::Keep, offset) {
@@ -1401,7 +1391,7 @@ impl<'a, 't> Sel<'a, 't> {
         if let Some((ts, _)) = l.tag {
             let d = match self.cx.tcx.kind(t) {
                 TyKind::Adt(a, _) => self.cx.tcx.adt(*a).variants.get(v as usize).ok_or_else(|| err("variant out of range"))?.discr,
-                _ => return Err(err("SetDiscriminant on a type that is not an enum")),
+                _ => return Err(err("SetDiscriminant of a non-enum")),
             };
             let r = self.v();
             self.push(I::Imm { rd: r, v: d as u32 });
@@ -1579,7 +1569,7 @@ impl<'a, 't> Sel<'a, 't> {
                 self.push(I::Dp { op: Dp::Sub, s: false, rd: nn, rn: n, b });
                 Ok((np, nn))
             }
-            _ => Err(err("an unsized place that is neither a deref nor a subslice of one")),
+            _ => Err(err("unsized place: not a deref or subslice")),
         }
     }
 
@@ -1595,11 +1585,11 @@ impl<'a, 't> Sel<'a, 't> {
             return Ok(self.slice_parts(q)?.1);
         }
         let Some((Proj::Deref, pre)) = q.proj.split_last() else {
-            return Err(err("Len of a place that is neither an array nor a deref of a slice"));
+            return Err(err("Len: not an array or slice deref"));
         };
         let pre = Place { local: q.local, proj: pre.to_vec() };
         let v = self.read(&pre)?;
-        v.first().map(|l| l.w[1]).ok_or_else(|| err("lir: Len of a pointer without a value"))
+        v.first().map(|l| l.w[1]).ok_or_else(|| err("lir: Len of a valueless pointer"))
     }
 
     fn discriminant(&mut self, q: &Place) -> R<V> {
@@ -1611,11 +1601,11 @@ impl<'a, 't> Sel<'a, 't> {
                 let (b, o) = self.reach(base, off, 4);
                 self.push(I::Ld { m: scalar_mem(ts as u32, signed), rt: rd, base: b, off: o });
             }
-            (Some(_), Pl::Regs(_)) => return Err(err("lir: an enum with a tag in registers")),
+            (Some(_), Pl::Regs(_)) => return Err(err("lir: tagged enum in registers")),
             (None, _) => {
                 let d = match self.cx.tcx.kind(qt) {
                     TyKind::Adt(a, _) => self.cx.tcx.adt(*a).variants.first().map_or(0, |v| v.discr),
-                    _ => return Err(err("Discriminant of a type that is not an enum")),
+                    _ => return Err(err("Discriminant of a non-enum")),
                 };
                 self.push(I::Imm { rd, v: d as u32 });
             }
@@ -1625,7 +1615,7 @@ impl<'a, 't> Sel<'a, 't> {
 
     fn aggregate(&mut self, p: &Place, dt: TyId, k: &AggKind, ops: &[Operand]) -> R<()> {
         if let AggKind::FatPtr(_) = k {
-            let [d, n] = ops else { return Err(err("a fat pointer from other than [data, len]")) };
+            let [d, n] = ops else { return Err(err("fat pointer not from [data, len]")) };
             let d = self.reg(d)?;
             let n = self.reg(n)?;
             let dl = self.l(dt);
@@ -1668,7 +1658,7 @@ impl<'a, 't> Sel<'a, 't> {
                     };
                     let dst: Vec<Leaf> = ls.iter().copied().filter(|lf| lf.off >= fo && lf.off < fo + fs).collect();
                     if dst.len() != v.len() {
-                        return Err(err("lir: an aggregate field of another shape"));
+                        return Err(err("lir: aggregate field shape"));
                     }
                     for (d, s) in dst.iter().zip(v.iter()) {
                         for w in 0..d.words() {
@@ -1703,7 +1693,7 @@ impl<'a, 't> Sel<'a, 't> {
 
     fn repeat(&mut self, p: &Place, dl: L, op: &Operand, n: u32) -> R<()> {
         let Some((e, es)) = dl.elem else {
-            return Err(err("Repeat into a place that is not an array"));
+            return Err(err("Repeat into a non-array"));
         };
         let el = self.l(e);
         if n == 0 || el.zst() {
@@ -1889,7 +1879,7 @@ impl<'a, 't> Sel<'a, 't> {
                 (BinOp::Mul, true) => "__aeabi_dmul",
                 (BinOp::Div, true) => "__aeabi_ddiv",
                 (BinOp::Rem, true) => "fmod",
-                _ => return Err(err("a float operation that floats don't have")),
+                _ => return Err(err("float op floats lack")),
             };
             if d {
                 let r = self.rt_call(name, &[a0, a1, b0, b1], 2);
@@ -2007,7 +1997,7 @@ impl<'a, 't> Sel<'a, 't> {
                 }
                 norm = op == BinOp::Shl;
             }
-            _ => return Err(err("lir: a binary operation that isn't one")),
+            _ => return Err(err("lir: not a binary op")),
         }
         if norm {
             let t = self.op_ty(a)?;
@@ -2071,7 +2061,7 @@ impl<'a, 't> Sel<'a, 't> {
                 let r = self.rt_call(if s { "__aeabi_ldivmod" } else { "__aeabi_uldivmod" }, &[a0, a1, b0, b1], 4);
                 return Ok(if op == BinOp::Div { (r[0], r[1]) } else { (r[2], r[3]) });
             }
-            _ => return Err(err("lir: a binary operation that isn't one")),
+            _ => return Err(err("lir: not a binary op")),
         }
         Ok((lo, hi))
     }
@@ -2307,7 +2297,7 @@ impl<'a, 't> Sel<'a, 't> {
                 let r = self.rt_call(name, &[a0, a1, m], 2);
                 Ok(Res { lo: r[0], hi: r[1], flag })
             }
-            _ => Err(err("CheckedBinOp of an operation that isn't checked")),
+            _ => Err(err("CheckedBinOp of an unchecked op")),
         }
     }
 
@@ -2387,7 +2377,7 @@ impl<'a, 't> Sel<'a, 't> {
                     return self.put(p, tl, a0, a0);
                 }
                 let rd = self.dst(p);
-                let e = ext_for(tl.size, ts).ok_or_else(|| err("lir: an extension to a size that has none"))?;
+                let e = ext_for(tl.size, ts).ok_or_else(|| err("lir: extension to an odd size"))?;
                 self.push(I::Ext { op: e, rd, rm: a0 });
                 self.put(p, tl, rd, rd)
             }
@@ -2415,7 +2405,7 @@ impl<'a, 't> Sel<'a, 't> {
                     TyKind::Int(i) => *i,
                     TyKind::Char => IntTy::U32,
                     TyKind::Bool => IntTy::U8,
-                    _ => return Err(err("FloatToInt to a type that is not an integer")),
+                    _ => return Err(err("FloatToInt to a non-integer")),
                 };
                 let d = fl.size > 4;
                 let name = match (d, it) {
@@ -2467,7 +2457,7 @@ impl<'a, 't> Sel<'a, 't> {
                 let pt = pointee(self.cx, ft)?;
                 let n = match self.cx.tcx.kind(pt) {
                     TyKind::Array(_, n) => *n,
-                    _ => return Err(err("Unsize of a pointer to something that is not an array")),
+                    _ => return Err(err("Unsize of a non-array pointee")),
                 };
                 let len = self.v();
                 self.push(I::Imm { rd: len, v: n });
@@ -2929,7 +2919,7 @@ impl<'a, 't> Sel<'a, 't> {
     fn call(&mut self, func: &Callee, args: &[Operand], dest: &Place, target: Option<Bb>) -> R<()> {
         let (params, ret, ext, _) = self.cx.sig(self.body, func)?;
         if params.len() != args.len() {
-            return Err(err("call with the wrong number of arguments"));
+            return Err(err("call: wrong argument count"));
         }
         let abi = self.cx.abi(&params, ret, ext);
         let dead = dest.proj.is_empty() && self.elided[dest.local.0 as usize];

@@ -88,13 +88,6 @@ code and borrowck checks it; rsc's builder lowers nothing after a
 `return`, so the call (and its AscribeCall, which catches the same call
 when reachable) never reaches borrowck.
 
-### std-lite impls a derive needs (H)
-
-A false reject since derive requirements are checked where the type is
-defined (E, 8d5b207): `rustc_pattern_issue_110508` (derive(PartialEq, Eq)
-over `Vec<()>` needs PartialEq/Eq for `Vec<T>`). It goes when std-lite has
-those impls.
-
 ## Borrowck's own
 
 - Casts of fn items and fn pointers (`rustc_nll_mir_check_cast_reify`,

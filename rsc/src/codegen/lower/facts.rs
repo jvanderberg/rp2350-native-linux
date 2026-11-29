@@ -84,6 +84,7 @@ fn konst(o: &Operand) -> Option<u64> {
 }
 
 impl<'a> Facts<'a> {
+    #[inline(never)]
     pub fn new(body: &'a Body) -> Facts<'a> {
         let mut def = vec![(NONE, 0); body.locals.len()];
         let mut pred = vec![NONE; body.blocks.len()];
