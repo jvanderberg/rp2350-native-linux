@@ -173,6 +173,18 @@ pub fn ctor_fn(s: &mut Sema, a: AdtId, v: u32) -> FnId {
     f
 }
 
+/// G82: the body of an impl's associated const fn: its value.
+pub fn build_const_fn(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, c: crate::sema::ConstId) -> Body {
+    let sp = Sp::default();
+    let ret = s.tcx.func(f).ret;
+    let file = s.tcx.func(f).file;
+    let mut b = B::new(s, ast, t, f, file, sp, ret);
+    let v = b.s.const_value(c).unwrap_or(CVal::Agg(Vec::new()));
+    b.cval_into(Place::local(RETURN_PLACE), &v, ret, sp);
+    b.term(TermKind::Return, sp);
+    b.finish()
+}
+
 /// The body of a compiler-known scalar fn: `From::from` (a cast) or
 /// operator `k` (with its caller's location last: `_1`, `_2` the
 /// operands).

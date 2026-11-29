@@ -65,6 +65,9 @@ pub enum Res {
     /// of a closure (None: as its kind says), or of a type parameter by
     /// its bound's kind (`margs`: `[F, args.., Output]`).
     FnTrait(Option<crate::ty::ClosureKind>),
+    /// G82: an associated const read through its trait's declaration (a
+    /// call, `margs` its arguments: mono picks the impl's).
+    ConstFn(FnId),
 }
 
 /// An adjustment applied to an expression's value: `derefs` derefs, then
@@ -4434,6 +4437,12 @@ impl<'a> Ck<'a> {
             self.err(self.ast[e].sp, "E0040", String::from("explicit use of destructor method"));
         }
         self.push_obligations(self.ast[e].sp, decl, &args);
+        if let FnSrc::AssocConst(_) = self.s.fninfo[decl.0 as usize].src {
+            self.t.res[e.index()] = Res::ConstFn(decl);
+            let r = self.sig_of(decl, &args).1;
+            self.t.margs.push((e.index() as u32, args));
+            return Some(r);
+        }
         self.t.res[e.index()] = Res::Fn(decl);
         Some(self.mk(TyKind::FnDef(decl, args)))
     }

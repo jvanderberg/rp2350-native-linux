@@ -1647,6 +1647,10 @@ impl<'a> B<'a> {
                     let v = self.s.const_value(c).unwrap_or(CVal::Agg(Vec::new()));
                     self.cval_into(dest, &v, ty, span);
                 }
+                Res::ConstFn(f) => {
+                    let c = self.s.callee(f, self.t.margs(e).to_vec());
+                    self.call_into(c, Vec::new(), dest, false, span);
+                }
                 _ => {
                     let op = self.operand_raw(e);
                     self.assign(dest, Rvalue::Use(op), span);

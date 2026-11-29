@@ -316,6 +316,9 @@ pub enum FnSrc {
     /// `rs.closure_fn.N`, a non-capturing closure as a fn pointer (G80):
     /// generic over its parent's parameters, `Closure(c, Param(0..))`.
     ClosureFn(TyId),
+    /// G82: an associated const's fn: a trait's declaration, or an impl's
+    /// (its body the const's value).
+    AssocConst(ConstId),
 }
 
 /// The std::ops trait (Sema::op_trait's `which`) of binary operator `op`

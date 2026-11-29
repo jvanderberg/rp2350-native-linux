@@ -2475,6 +2475,25 @@ fn fn_param_patterns() {
     assert_eq!(codes("fn f((a, b): u8) -> u8 { a }\nfn main() {}").first().map(|s| s.as_str()), Some("E0308"));
 }
 
+/// G82: associated consts in traits: declared, defaulted, read through
+/// a bound, `Self` or a concrete type; rustc's codes for a missing, extra
+/// or duplicate one.
+#[test]
+fn trait_consts() {
+    let ok = "trait T { const N: u32 = 5; fn g(&self) -> u32 { Self::N + 1 } }\nstruct A; struct B<X>(X);\nimpl T for A { const N: u32 = 1; }\nimpl<X> T for B<X> {}\nfn h<Y: T>(y: &Y) -> u32 { Y::N + y.g() }\nfn main() { let a = [0u8; A::N as usize]; let _ = h(&A) + h(&B(1u8)) + <B<u8> as T>::N + a.len() as u32; }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    let pre = "trait T { const N: u32; }\nstruct A;\n";
+    for (src, want) in [
+        ("impl T for A {}\nfn main() {}", "E0046"),
+        ("impl T for A { const N: u32 = 1; const M: u8 = 2; }\nfn main() {}", "E0407"),
+        ("impl T for A { const N: u32 = 1; const N: u32 = 2; }\nfn main() {}", "E0201"),
+        ("impl T for A { const N: u32 = 1; }\nfn f<X>() -> u32 { X::N }\nfn main() {}", "E0599"),
+        ("impl T for A { const N: u32 = 1; }\nfn main() { let _: u8 = A::N; }", "E0308"),
+    ] {
+        assert_eq!(codes(&cat(&[pre, src])), [want], "{}", src);
+    }
+}
+
 /// G80: calls through `&fn`, a non-capturing closure as a fn pointer, and
 /// fn items meeting at one; a capturing closure is E0308 (from its IR).
 #[test]

@@ -201,6 +201,7 @@ fn build_synthesized(s: &mut Sema, sink: &mut dyn crate::sema::BodySink, ast: &A
             FnSrc::From(..) | FnSrc::Op(..) | FnSrc::Ctor(..) => super::clone::build_prim(s, ast, t, f, src),
             FnSrc::ClosureOnce(ty) => super::closure::build_once_shim(s, ast, t, f, ty),
             FnSrc::ClosureFn(ty) => super::closure::build_closure_fn(s, ast, t, f, ty),
+            FnSrc::AssocConst(c) => super::clone::build_const_fn(s, ast, t, f, c),
             FnSrc::ArrayIter(ty) => super::closure::build_array_iter(s, ast, t, f, ty),
             FnSrc::Hash(ty, h) => super::clone::build_hash(s, ast, t, f, ty, h),
             _ => continue,

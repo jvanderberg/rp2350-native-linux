@@ -128,6 +128,8 @@ impl Sema {
                 FnSrc::ArrayIter(t) => (19, t.0, 0),
                 FnSrc::Ctor(t, v) => (20, t.0, v),
                 FnSrc::ClosureFn(t) => (21, t.0, 0),
+                // (std has no consts)
+                FnSrc::AssocConst(_) => (0, 0, 0),
             };
             e.u(k);
             e.u(a as u64);

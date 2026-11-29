@@ -52,6 +52,9 @@ pub struct Pending {
     impl_lts: Vec<ImplLts>,
     adts: Vec<(ItemId, AdtId, ScopeId)>,
     consts: Vec<(ItemId, ConstId, ScopeId, Option<TyId>)>,
+    /// G82: associated consts' fns, typed once their consts are: (fn, const,
+    /// for an impl's copy of a default: (the default, [Self, trait args])).
+    const_fns: Vec<(FnId, ConstId, Option<(ConstId, Vec<TyId>)>)>,
     uses: Vec<(UseTreeId, ScopeId)>,
     impls: Vec<(ItemId, ScopeId, String)>,
 }
@@ -733,6 +736,18 @@ impl Sema {
             let t = self.resolve_ty(ast, ty, sc, self_ty, file, None);
             self.consts[c.0 as usize].ty = t;
         }
+        for (f, c, from) in core::mem::take(&mut pend.const_fns) {
+            if let Some((d, args)) = from {
+                let t = self.tcx.subst(self.consts[d.0 as usize].ty, &args);
+                self.consts[c.0 as usize].ty = t;
+            }
+            let t = self.consts[c.0 as usize].ty;
+            // its references `'static` (ctor_fn's)
+            let n = crate::sema::rt::fresh_regions(&self.tcx, &[], t).map_or(0, |r| r.refs.len());
+            let fd = &mut self.tcx.fns[f.0 as usize];
+            fd.ret = t;
+            fd.regions = Some(crate::ty::SigRegions { refs: alloc::vec![0; n], ..Default::default() });
+        }
         let impl_lts = core::mem::take(&mut pend.impl_lts);
         // `#[track_caller]` on a trait method's declaration is its impls'
         // too (their callers go through the declaration); on an impl's
@@ -876,7 +891,7 @@ impl Sema {
                 }
                 ItemKind::Const(_, body) | ItemKind::Static(Mutability::Not, _, body) => {
                     let name = item.name.unwrap_or(sym::UNDERSCORE);
-                    let c = self.new_const(ast, name, body, file, scope, None, sp);
+                    let c = self.new_const(ast, name, body, file, scope, None, sp, true);
                     self.consts[c.0 as usize].is_static = matches!(item.kind, ItemKind::Static(..));
                     self.define(scope, name, Ns::Value, Def::Const(c), file, sp);
                     pend.consts.push((it, c, scope, None));
@@ -1536,7 +1551,7 @@ impl Sema {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new_const(&mut self, ast: &Ast, name: Sym, body: Option<ast::BodyId>, file: FileId, scope: ScopeId, self_ty: Option<TyId>, sp: Sp) -> ConstId {
+    fn new_const(&mut self, ast: &Ast, name: Sym, body: Option<ast::BodyId>, file: FileId, scope: ScopeId, self_ty: Option<TyId>, sp: Sp, need: bool) -> ConstId {
         let body = match body {
             Some(b) => match ast[b] {
                 AstBody::Lazy(s) => Some(s),
@@ -1544,12 +1559,48 @@ impl Sema {
             },
             None => None,
         };
-        if body.is_none() {
+        if body.is_none() && need {
             self.error(file, sp, None, String::from("a constant needs a value"));
         }
         let unit = self.p.unit;
         self.consts.push(ConstInfo { name, ty: unit, body, file, scope, self_ty, val: CState::Todo, sp, is_static: false, data: None });
         ConstId(self.consts.len() as u32 - 1)
+    }
+
+    /// G82: an associated const's fn: a trait's declaration (no body) or an
+    /// impl's (synthesized: the const's value), generic as its trait or
+    /// impl, its `'static` references the caller's.
+    #[allow(clippy::too_many_arguments)]
+    fn const_fn(&mut self, name: Sym, prefix: &str, c: ConstId, g: u32, copy: u64, file: FileId, scope: ScopeId, self_ty: Option<TyId>, bounds: Vec<Bound>, span: Sp, body: bool) -> FnId {
+        let symbol = self.unique_symbol(&cat(&["rs.", prefix, self.sy.str(name)]));
+        let ret = self.p.unit;
+        let regions = Some(crate::ty::SigRegions::default());
+        self.tcx.fns.push(FnDef { name, symbol, kind: FnKind::Local, params: Vec::new(), ret, diverges: false, regions, span, file, generics: g, copy_params: copy, instance_of: None });
+        self.fninfo.push(FnInfo { src: FnSrc::AssocConst(c), body: None, file, scope, params: Vec::new(), self_ty, lts: None, parent_generics: g, bounds });
+        let f = FnId(self.tcx.fns.len() as u32 - 1);
+        if body {
+            self.synth.push(f);
+        }
+        f
+    }
+
+    /// G82: the one trait impl const named `name` of ADT `a` (`Tri::N`),
+    /// as a const; None if none or several (a call then, picked by type).
+    fn impl_const(&self, a: AdtId, name: Sym) -> Option<Def> {
+        let mut hit = None;
+        for im in self.impls.iter() {
+            if !matches!(*self.kind(im.self_ty), TyKind::Adt(b, _) if b == a) {
+                continue;
+            }
+            let Some(k) = self.traits[im.tr as usize].items.iter().position(|x| x.name == name) else { continue };
+            if let Some(FnSrc::AssocConst(c)) = im.methods[k].map(|f| self.fninfo[f.0 as usize].src) {
+                if hit.is_some() {
+                    return None;
+                }
+                hit = Some(Def::Const(c));
+            }
+        }
+        hit
     }
 
     /// Whether item `it` has the attribute `#[name]`.
@@ -1873,7 +1924,17 @@ impl Sema {
                     pend.fns.push(PendFn { it: sub, f, sc: tsc, self_ty: Some(self_t), il: None, ig: (1 + n, tcopy | scopy), bounds: bounds.clone(), decl: true });
                 }
                 ItemKind::TypeAlias(_) => {}
-                ItemKind::Const(..) => self.unsupported(file, si.sp, "an associated const in a trait"),
+                // G82: its declaration a fn (`T::N` in a generic body calls
+                // it, mono picks the impl's), its default a const
+                ItemKind::Const(_, body) => {
+                    let c = self.new_const(ast, name, body, file, tsc, Some(self_t), si.sp, false);
+                    let f = self.const_fn(name, &pre, c, 1 + n, tcopy | scopy, file, tsc, Some(self_t), bounds.clone(), si.sp, false);
+                    let idx = self.traits[t as usize].items.len() as u32;
+                    self.traits[t as usize].items.push(TraitItem { name, decl: f, has_default: body.is_some(), self_kind: SelfKind::None });
+                    self.trait_decls.insert(f, (t, idx));
+                    pend.consts.push((sub, c, tsc, Some(self_t)));
+                    pend.const_fns.push((f, c, None));
+                }
                 _ => self.unsupported(file, si.sp, "this item in a trait"),
             }
         }
@@ -2012,11 +2073,42 @@ impl Sema {
                     pend.sig_checks.push((f, decl, dargs.clone(), k));
                 }
                 ItemKind::TypeAlias(_) => {}
+                ItemKind::Const(_, body) if self.traits[tr as usize].items.iter().any(|x| x.name == name && matches!(self.fninfo[x.decl.0 as usize].src, FnSrc::AssocConst(_))) => {
+                    let i = self.traits[tr as usize].items.iter().position(|x| x.name == name).unwrap_or(0);
+                    if methods[i].is_some() {
+                        let m = cat(&["duplicate definitions with name `", self.sy.str(name), "`"]);
+                        self.error(file, si.sp, Some("E0201"), m);
+                        continue;
+                    }
+                    let c = self.new_const(ast, name, body, file, isc, Some(self_ty), si.sp, true);
+                    let f = self.const_fn(name, &pre, c, k, icopy, file, isc, Some(self_ty), ibounds.clone(), si.sp, true);
+                    methods[i] = Some(f);
+                    pend.consts.push((sub, c, isc, Some(self_ty)));
+                    pend.const_fns.push((f, c, None));
+                }
                 _ => {
                     let m = cat(&["`", self.sy.str(name), "` is not a member of trait `", &tname, "`"]);
                     self.error(file, si.sp, Some("E0407"), m);
                 }
             }
+        }
+        // G82: a missing const's default, as this impl's own (its `Self`
+        // this impl's)
+        for i in 0..nitems {
+            let it = &self.traits[tr as usize].items[i];
+            let (name, has, decl) = (it.name, it.has_default, it.decl);
+            let FnSrc::AssocConst(d) = self.fninfo[decl.0 as usize].src else { continue };
+            if methods[i].is_some() || !has {
+                continue;
+            }
+            let ci = &self.consts[d.0 as usize];
+            let (body, cfile, csc, csp) = (ci.body, ci.file, ci.scope, ci.sp);
+            let unit = self.p.unit;
+            self.consts.push(ConstInfo { name, ty: unit, body, file: cfile, scope: csc, self_ty: Some(self_ty), val: CState::Todo, sp: csp, is_static: false, data: None });
+            let c = ConstId(self.consts.len() as u32 - 1);
+            let f = self.const_fn(name, &pre, c, k, icopy, file, isc, Some(self_ty), ibounds.clone(), csp, true);
+            methods[i] = Some(f);
+            pend.const_fns.push((f, c, Some((d, dargs.clone()))));
         }
         if !amissing.is_empty() {
             // (its methods' signatures mention the missing types)
@@ -2177,7 +2269,7 @@ impl Sema {
                     pend.fns.push(PendFn { it: sub, f, sc, self_ty: Some(self_ty), il, ig: (k, icopy), bounds: ibounds.clone(), decl: false });
                 }
                 ItemKind::Const(_, body) => {
-                    let c = self.new_const(ast, name, body, file, sc, Some(self_ty), si.sp);
+                    let c = self.new_const(ast, name, body, file, sc, Some(self_ty), si.sp, true);
                     self.methods.push(Method { adt, name, def: Def::Const(c), self_kind: SelfKind::None });
                     pend.consts.push((sub, c, sc, Some(self_ty)));
                 }
@@ -2413,7 +2505,7 @@ impl Sema {
                     match v {
                         Some(v) => Some(Def::Variant(a, v as u32)),
                         None if want == Ns::Value || !last => {
-                            self.methods.iter().find(|m| m.adt == a && m.name == seg.name).map(|m| m.def)
+                            self.methods.iter().find(|m| m.adt == a && m.name == seg.name).map(|m| m.def).or_else(|| self.impl_const(a, seg.name))
                         }
                         None => None,
                     }
