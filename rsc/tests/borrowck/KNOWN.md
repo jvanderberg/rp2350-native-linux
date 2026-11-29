@@ -91,32 +91,19 @@ in casts, pattern paths and UFCS paths are ascribed now (`StmtKind::Ascribe`);
 the first needs well-formedness of an inherent associated const's impl
 (`A::<'a>::IC` with `impl A<'static>`).
 
-### An impl's self type (E: fill `SigRegions.self_ty`)
-
-`ok_impl_self_implied` (known, a **false reject** until then): a method
-of `impl<'a, 'b> Foo<'a, 'b>`, `Foo`'s `'b: 'a` declared or implied by a
-field, may assume it (`fn shorten(x: &'b ()) -> &'a () { x }`); borrowck
-takes the self type's implied bounds from `SigRegions.self_ty` (9a09335)
-as for a parameter, and sema leaves it None so far. The same field gives
-the calls: `rustc_nll_user_annotations_wf_self_type` and
-`err_impl_self_bounds_at_call` (`Foo::xmute(u)`: the caller proves the
-self type's declared bounds and its references' outlives, nothing a field
-would imply) and `rustc_regions_issue_28848` (with AscribeCall too).
-
 ### Lifetimes written at a call (deferred until after M5 step 5)
 
 `rustc_nll_issue_54943` (`foo::<&'a u32>()`, `fn foo<T: 'static>()`),
 `rustc_regions_regions_bounded_method_type_parameters`
 (`Foo.some_method::<&'a isize>()`, `A: 'static`),
 `rustc_regions_multiple_sources_for_outlives_requirement`
-(`outlives_indir::<'_, 'b, _>(&mut 1u32)` with `'a: 'b, T: 'a`, E0716) and
-`rustc_regions_issue_28848` (`Foo::<'a, 'b>::xmute(u)`): rustc rejects. The
+(`outlives_indir::<'_, 'b, _>(&mut 1u32)` with `'a: 'b, T: 'a`, E0716):
+rustc rejects. The
 lifetimes written in a call's generic arguments never reach borrowck:
 `Callee::Generic(f, args)` has region-erased types. (A call whose result
 is `Self`, `A::<'a>::new(..)`, is ascribed on the result since 3416ef1:
-`method_ufcs_inherent_1` and `_2` pass.) The first three need
-`SigRegions.param_bounds` too (filled since E's 39d2746); 28848 also
-needs the impl's self type's bounds (`SigRegions.self_ty`, above).
+`method_ufcs_inherent_1` and `_2` pass.) All three need
+`SigRegions.param_bounds` too (filled since E's 39d2746).
 
 The agreed shape (coordinator, E and G), a statement just before the
 call, in the same block, applying to that block's `Call` terminator:

@@ -1820,7 +1820,7 @@ impl Sema {
             Some(t) => self.resolve_ty(ast, t, sc, self_ty, file, None),
             None => self.p.unit,
         };
-        let regions = self.sig_regions(ast, &decl, &params, ret, il, f, file);
+        let regions = self.sig_regions(ast, &decl, &params, ret, il, if pf.decl { None } else { self_ty }, f, file);
         let fdef = &mut self.tcx.fns[f.0 as usize];
         fdef.regions = regions;
         fdef.params = params;
@@ -2178,9 +2178,11 @@ impl Sema {
     }
 
     /// The lifetimes of a signature, with elision resolved (ty::SigRegions):
-    /// `params` and `ret` are its resolved types, `il` its impl's lifetimes.
+    /// `params` and `ret` are its resolved types, `il` its impl's lifetimes,
+    /// `impl_self` its impl's self type (None for a free fn or a trait's
+    /// method).
     #[allow(clippy::too_many_arguments)]
-    fn sig_regions(&mut self, ast: &Ast, decl: &ast::FnDecl, params: &[TyId], ret: TyId, il: Option<&ImplLts>, f: FnId, file: FileId) -> Option<crate::ty::SigRegions> {
+    fn sig_regions(&mut self, ast: &Ast, decl: &ast::FnDecl, params: &[TyId], ret: TyId, il: Option<&ImplLts>, impl_self: Option<TyId>, f: FnId, file: FileId) -> Option<crate::ty::SigRegions> {
         let mut names: Vec<Sym> = il.map(|i| i.names.clone()).unwrap_or_default();
         let mut bounds = il.map(|i| i.bounds.clone()).unwrap_or_default();
         let own = self.lt_params(ast, decl.generics, &mut names, file);
@@ -2234,13 +2236,14 @@ impl Sema {
         let mut elided: Vec<u32> = names.iter().enumerate().filter(|(_, &n)| n == sym::ANON_LT).map(|(i, _)| i as u32 + 1).collect();
         elided.extend(named + 1..=cx.count);
         let (count, refs) = (cx.count, cx.refs);
+        // the impl's self type, with its slots in the impl's numbering
+        // (which the method's starts with)
+        let self_ty = impl_self.filter(|&t| self.slot_count(t) as usize == self_slots.len()).map(|t| (t, self_slots.to_vec()));
         if !names.is_empty() || !self_slots.is_empty() {
             let self_slots = self_slots.to_vec();
             self.fninfo[f.0 as usize].lts = Some(alloc::boxed::Box::new(FnLts { names, self_slots }));
         }
-        // self_ty: sema fills it (E, from Lts.self_slots and the impl's
-        // self type)
-        Some(crate::ty::SigRegions { count, refs, bounds, elided, param_bounds, self_ty: None })
+        Some(crate::ty::SigRegions { count, refs, bounds, elided, param_bounds, self_ty })
     }
 
     /// The `T: 'a` bounds of generics `g` (on the parameters and in `where`

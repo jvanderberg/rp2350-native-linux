@@ -1,6 +1,5 @@
 //@ milestone: M5
 //@ expect: accept
-//@ known: E: SigRegions.self_ty not filled yet (borrowck takes the self type's implied bounds once it is)
 // A method may assume its impl's self type is well-formed (rustc's implied
 // bounds): `Foo<'a, 'b>` with `'b: 'a`, declared or implied by a field
 // `&'a &'b ()`, even where no parameter mentions `Self`.
