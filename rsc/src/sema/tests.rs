@@ -946,3 +946,17 @@ fn rustc_import_crashes() {
 fn main() { let mut data = [1, 2, 3]; let slice = MutSlice { data: &mut data }; slice.data[0] += 4; println!(\"{}\", slice.data[0]); }";
     assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
 }
+
+#[test]
+fn ascribe_paths_and_casts() {
+    // lifetimes written in a cast, a pattern path and a UFCS path reach
+    // borrowck as Ascribe (rustc's AscribeUserType), as `let` annotations do
+    let n = |src: &str| ir(src).matches("Ascribe(").count();
+    let foo = "struct Foo<'a> { field: &'a u32 }\n";
+    assert_eq!(n("fn main() { let x = 1u32; let y: &u32 = (&x) as &'static u32; let _ = y; }"), 1);
+    assert_eq!(n(&std::format!("{foo}fn main() {{ let y = 2; let f = Foo {{ field: &y }}; let Foo::<'static> {{ field: _z }} = f; }}")), 1);
+    assert_eq!(n(&std::format!("{foo}fn main() {{ let y = 2; let f = Foo {{ field: &y }}; match f {{ Foo::<'static> {{ field: _z }} => {{}} }} }}")), 1);
+    assert_eq!(n(&std::format!("{foo}impl<'a> Foo<'a> {{ fn new(x: &'a u32) -> Self {{ Foo {{ field: x }} }} }}\nfn g<'a>(x: &'a u32) -> Foo<'a> {{ Foo::<'a>::new(x) }}\nfn main() {{}}")), 1);
+    // nothing named: none
+    assert_eq!(n(&std::format!("{foo}fn main() {{ let y = 2; let f = Foo {{ field: &y }}; let Foo {{ field: _z }} = f; let _ = 1u8 as u32; }}")), 0);
+}
