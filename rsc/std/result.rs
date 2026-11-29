@@ -1,4 +1,4 @@
-//! `Result<T, E>` and its methods that need no closures. Compiler-known
+//! `Result<T, E>` and its methods. Compiler-known
 //! in rsc, as Option is (see option.rs).
 
 use super::fmt::Debug;
@@ -71,6 +71,20 @@ impl<T, E> Result<T, E> {
         match self {
             Ok(x) => Ok(x),
             Err(_) => res,
+        }
+    }
+
+    pub fn map<U, F: FnOnce(T) -> U>(self, op: F) -> Result<U, E> {
+        match self {
+            Ok(x) => Ok(op(x)),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn map_err<F, O: FnOnce(E) -> F>(self, op: O) -> Result<T, F> {
+        match self {
+            Ok(x) => Ok(x),
+            Err(e) => Err(op(e)),
         }
     }
 }

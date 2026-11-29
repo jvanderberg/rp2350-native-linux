@@ -1,0 +1,18 @@
+//@ milestone: M6
+//@ expect: accept
+// From rustc's tests/ui/for-loop-while/while-label.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
+// with its //@ directives and //~ annotations removed.
+#![allow(unreachable_code)]
+
+
+pub fn main() {
+    let mut i = 100;
+    'w: while 1 + 1 == 2 {
+        i -= 1;
+        if i == 95 {
+            break 'w;
+            panic!("Should have broken out of loop");
+        }
+    }
+    assert_eq!(i, 95);
+}

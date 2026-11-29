@@ -1,0 +1,15 @@
+5 5 7
+1 9 Cell { value: 1 } false
+"x" ""
+4
+2 ["a", "b"]
+3 1 true
+RefCell { value: [1, 2, 3] }
+RefCell { value: <borrowed> } true
+RefCell already mutably borrowed / BorrowError
+RefCell already borrowed / BorrowMutError
+[1, 2, 3, 4]
+[9] RefCell { value: [] }
+hi hi! false
+2
+RefCell { value: Cell { value: 2 } }

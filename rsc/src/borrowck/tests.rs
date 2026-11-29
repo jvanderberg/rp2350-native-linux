@@ -6182,9 +6182,10 @@ fn store_local<'o, 'b>(&mut StoreLocal<'o, 'b>) -> () {
     }
 }
 // Returning a reference into an Fn closure's own environment (`move ||
-// &x`): rustc's \"lifetime may not live long enough\", a miss here.
+// &x`): rustc's \"lifetime may not live long enough\" (the environment
+// reference outliving another universal region).
 closure Own(i32) body own;
-fn own(&Own) -> &'static i32 {
+fn own(&Own) -> &'static i32 { // ERR reject
     bb0: {
         _0 = &(*_1).0;
         return;
@@ -6343,6 +6344,97 @@ fn plain() -> () {
         _3 = use_ref(copy _1) -> bb1;
     }
     bb1: {
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn two_phase_reported_once() {
+    // `println!("{:?} {:?}", p.peek(), p.next())` with `peek(&mut self)
+    // -> Option<&i32>`: the second autoref's reservation conflicts with
+    // the live first borrow (E0499, rustc's one error); its activation at
+    // the call isn't reported again.
+    case_p(
+        "
+struct P { i32 }
+fn peek(&mut P) -> &i32;
+fn next(&mut P) -> i32;
+fn main() -> () {
+    user mut _1: P;
+    temp _2: &mut P;
+    temp _3: &i32;
+    temp _4: &mut P;
+    temp _5: i32;
+    temp _6: ();
+    bb0: {
+        _1 = P { const 1 };
+        _2 = &two_phase _1;
+        _3 = peek(move _2) -> bb1;
+    }
+    bb1: {
+        _4 = &two_phase _1;                      // ERR E0499
+        _5 = next(move _4) -> bb2;
+    }
+    bb2: {
+        _6 = use_ref(copy _3) -> bb3;
+    }
+    bb3: {
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn closure_env_ref_escapes() {
+    // In a closure's body the environment reference's lifetime is the
+    // call's: outliving another universal region is rustc's error too.
+    // An FnMut returning `&mut *x` of its `&mut` capture ("captured
+    // variable cannot escape"), an Fn returning `&x` of a by-value one. A
+    // reborrow through a by-reference capture of a `&T` stops at that `&`
+    // (accepted), as does a call through a captured `&mut` whose result
+    // stays local.
+    case_c(
+        "
+closure MutR(&mut i32) body mut_r;
+fn mut_r<'s, 'r>(&mut MutR<'s>) -> &'r mut i32 { // ERR reject
+    bb0: {
+        _0 = &mut (*(*_1).0);
+        return;
+    }
+}
+closure Own2(i32) body own2;
+fn own2<'r>(&Own2) -> &'r i32 { // ERR reject
+    bb0: {
+        _0 = &(*_1).0;
+        return;
+    }
+}
+closure Shr(&&i32) body shr;
+fn shr<'s, 't, 'r>(&Shr<'s, 't>) -> &'r i32 {
+    bb0: {
+        _0 = &(*(*(*_1).0));
+        return;
+    }
+}
+fn bump(&mut i32) -> &i32;
+closure Push(&mut i32) body push;
+fn push<'s>(&mut Push<'s>) -> () {
+    temp _2: &mut i32;
+    temp _3: &i32;
+    temp _4: ();
+    bb0: {
+        _2 = &two_phase (*(*_1).0);
+        _3 = bump(move _2) -> bb1;
+    }
+    bb1: {
+        _4 = use_ref(copy _3) -> bb2;
+    }
+    bb2: {
         _0 = const ();
         return;
     }

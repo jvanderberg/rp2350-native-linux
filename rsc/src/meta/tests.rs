@@ -321,7 +321,7 @@ fn self_ty_round_trip() {
     let mut r = Rmeta::open(Bytes(&file)).unwrap();
     let m = r.import(&mut tcx, &mut sy).unwrap();
     for k in [i, j] {
-        let f = rmeta::decode_fn(&r.fn_record(k as u32).unwrap(), &m).unwrap();
+        let f = rmeta::decode_fn(&r.fn_record(k as u32).unwrap(), &m, &sy).unwrap();
         let want = c.tcx.fns[k].regions.clone().map(|mut x| {
             x.self_ty = x.self_ty.map(|(t, s)| (m.ty(t.0).unwrap(), s));
             x
@@ -386,11 +386,12 @@ fn rmeta_import() {
                 assert_eq!(print_body(&c.tcx, &c.sy, b), print_body(&tcx, &sy, &d), "{name} (into a crate: {into_base})");
             }
             for i in 0..c.tcx.fns.len() as u32 {
-                let f = rmeta::decode_fn(&r.fn_record(i).unwrap(), &m).unwrap();
+                let f = rmeta::decode_fn(&r.fn_record(i).unwrap(), &m, &sy).unwrap();
                 let g = &tcx.fns[(f0 + i) as usize];
                 assert_eq!((&f.symbol, f.params.clone(), f.ret, f.kind), (&g.symbol, g.params.clone(), g.ret, g.kind), "{name}");
                 // the writer's Local fns: Foreign here unless generic
                 let w = &c.tcx.fns[i as usize];
+                assert_eq!(g.symbol, w.symbol, "{name}: a symbol rebuilt differently");
                 let want = match (w.kind, w.generics) {
                     (crate::ty::FnKind::Extern, _) => crate::ty::FnKind::Extern,
                     (_, 0) => crate::ty::FnKind::Foreign,
@@ -517,7 +518,7 @@ fn rmeta_static_data() {
 /// DIGEST; a change to irb's programs updates DIGEST alone.
 #[test]
 fn format_pinned() {
-    const DIGEST: u64 = 0x27a6_c90c_4688_9d96;
+    const DIGEST: u64 = 0xcec9_8a1a_1790_eb3b;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut n = 0;
     for p in crate::codegen::test_programs() {
@@ -533,7 +534,7 @@ fn format_pinned() {
         n += 1;
     }
     assert!(n > 10);
-    assert_eq!((rmeta::FORMAT, h), (9, DIGEST), "the .rmeta encoding changed: bump FORMAT (and DIGEST)");
+    assert_eq!((rmeta::FORMAT, h), (10, DIGEST), "the .rmeta encoding changed: bump FORMAT (and DIGEST)");
 }
 
 /// The closure table (M6, contract 3.1.8): codegen's closures program
@@ -654,3 +655,4 @@ fn rmeta_lang_boxed() {
     assert_eq!(t2.lang.boxed, Some(m.adt(1).unwrap()));
     assert_eq!(t2.lang.boxed, Some(AdtId(2)));
 }
+
