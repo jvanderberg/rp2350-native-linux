@@ -2391,6 +2391,16 @@ fn shared_super_assoc() {
     assert_eq!(codes(bad), ["E0308"]);
 }
 
+/// G47: `use E::*` imports a struct variant for `B { x }` (a type path),
+/// in an expression and a pattern; an explicit struct still shadows it.
+#[test]
+fn glob_struct_variant() {
+    let ok = "enum E { A(u8), B { x: u8, y: u8 } }\nuse E::*;\nfn main() { let e = B { x: 2, y: 3 }; let _ = match e { A(v) => v, B { x, y } => x + y }; }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    let shadow = "enum E { B { x: u8 } }\nuse E::*;\nstruct B { y: u16 }\nfn main() { let b = B { y: 1 }; let _ = b.y; let _ = E::B { x: 1 }; }";
+    assert!(codes(shadow).is_empty(), "{:?}", codes(shadow));
+}
+
 /// `as` between an integer and a thin raw pointer, both ways; a fat one
 /// (`*const [u8]`) is E0606, as in rustc.
 #[test]

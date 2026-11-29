@@ -1622,10 +1622,11 @@ impl Sema {
                     }
                     Some(Def::Adt(a)) if self.tcx.adt(a).kind == AdtKind::Enum => {
                         let n = self.tcx.adt(a).variants.len();
-                        for v in 0..n {
-                            let name = self.tcx.adt(a).variants[v].name;
-                            if self.lookup_in(scope, name, Ns::Value).is_none() {
-                                self.define(scope, name, Ns::Value, Def::Variant(a, v as u32), file, tree.sp);
+                        // (both namespaces, as rustc: `B { x }` is a type path, G47)
+                        for v in 0..n * 2 {
+                            let (name, ns) = (self.tcx.adt(a).variants[v / 2].name, [Ns::Value, Ns::Type][v % 2]);
+                            if self.lookup_in(scope, name, ns).is_none() {
+                                self.define(scope, name, ns, Def::Variant(a, v as u32 / 2), file, tree.sp);
                             }
                         }
                     }
