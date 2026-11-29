@@ -140,10 +140,25 @@ expression's or a UFCS path's type arguments aren't ascribed.
   now: a wrong code only).
 - Closures (docs/rsc-m6-closures-borrowck.md 3), by decision misses:
   - closure region requirements are accepted in the closure's body, not
-    propagated to the creator: storing a parameter into a captured
-    `&mut &T` (rustc's E0521, "borrowed data escapes outside of
-    closure"), returning a reference into an Fn closure's own
-    environment ("lifetime may not live long enough");
+    propagated to the creator, but for the environment reference: its
+    lifetime is the call's own, so its outliving another universal region
+    is an error there as in rustc (E0521 into a capture, "captured variable
+    cannot escape `FnMut` closure body" or the general error into the
+    result or 'static). Left as misses for M6, each needing more than
+    borrowck has:
+    - a parameter's borrow escaping into a capture (E0521, `|x: &i32|
+      cell.set(x)`, `rustc_borrowck_regions_escape_bound_fn`, `_2`,
+      `rustc_closures_closure_expected_type_expect_region_supply_region`, `_2`,
+      `rustc_nll_user_annotations_closure_substs`): an error only when the
+      parameter's lifetime is higher-ranked (written `&T`, or from the
+      expected `Fn` bound), not when it's inferred (`|x| v.push(x)` with
+      `f(&a)`, fine in rustc); sema's SigRegions marks them all fresh, so
+      telling them apart needs that from sema;
+    - requirements between the captures' own regions, or a capture's and
+      `'static` (`rustc_closures_2229_closure_analysis_unique_borrows_are_invariant_1`):
+      propagated to the creator they relate its regions at the closure
+      expression; that needs the body's results while the creator is
+      checked, and borrowck checks bodies one at a time;
   - the FnMut env autoref is two-phase (`TwoPhaseMut`), as sema emits
     it; rustc takes no two-phase borrow for an overloaded call, so
     `c(f(&c))` is E0502 there and accepted here;
@@ -153,20 +168,6 @@ expression's or a UFCS path's type arguments aren't ascribed.
     (`rustc_nll_issue_46023`, part of `rustc_nll_closure_captures`,
     `rustc_unboxed_closures_unboxed_closure_immutable_capture`,
     `..._diagnostics_cant_mutate_imm`, `rustc_borrowck_borrowck_closures_unique`);
-  - closure region requirements, in full: E0521 "borrowed data escapes
-    outside of closure" (`rustc_borrowck_borrowed_data_escapes_closure_148392`,
-    `rustc_borrowck_regions_escape_bound_fn`, `_2`,
-    `rustc_closures_closure_expected_type_expect_region_supply_region`),
-    "captured variable cannot escape `FnMut` closure body"
-    (`rustc_closures_nested_closure_escape_borrow`, `rustc_nll_issue_40510_1`,
-    `_3`, `rustc_nll_issue_53040`,
-    `rustc_regions_regions_return_ref_to_upvar_issue_17403`), and
-    "lifetime may not live long enough" from a closure's body
-    (`rustc_borrowck_issue_53432_nested_closure_outlives_borrowed_value`,
-    `..._unique_borrows_are_invariant_1`,
-    `..._expect_region_supply_region_2`, `rustc_nll_issue_42574_*`,
-    `rustc_nll_issue_48238`, `rustc_nll_user_annotations_closure_substs`,
-    `rustc_regions_regions_addr_of_upvar_self`);
   - a closure's elided parameter lifetimes are fresh and unrelated,
     higher-ranked or not: a closure returning its parameter where the
     bound says the result can't name it (`rustc_regions_regions_escape_method`,

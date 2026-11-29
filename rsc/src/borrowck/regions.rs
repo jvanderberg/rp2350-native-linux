@@ -1336,14 +1336,20 @@ fn push_succs(body: &Body, bb: usize, idx: usize, stack: &mut Vec<(u32, u32)>) {
 /// (its captures' slots, its environment reference, its parameters',
 /// `'static`) are rustc's closure region requirements, propagated to the
 /// creator. rsc accepts them instead (docs/rsc-m6-closures-borrowck.md 3):
-/// a missed error, never a false reject. A closure's body is known by its
-/// `_1`, the environment (`C`, `&C` or `&mut C`): no other fn can name a
-/// closure type, and a body sema builds twice (a match guard's closure)
-/// is caught too.
+/// a missed error, never a false reject. But for one: the environment
+/// reference's lifetime is the call's own, so outliving any other
+/// universal region is rustc's error too ("captured variable cannot escape
+/// `FnMut` closure body", or the general one for an Fn). A closure's body
+/// is known by its `_1`, the environment (`C`, `&C` or `&mut C`): no other
+/// fn can name a closure type, and a body sema builds twice (a match
+/// guard's closure) is caught too.
 pub fn check_universal(cx: &Cx, v: &Values, rep: &mut Report) {
-    if !cx.own_sig || is_closure_body(cx) {
+    if !cx.own_sig {
         return;
     }
+    // In a closure's body: Some(the environment reference's region, if a
+    // reference, and whether it is `&mut`).
+    let closure = closure_env(cx);
     let u = cx.univ as usize;
     let mut known = BitMatrix::new(u, u);
     for a in 0..u {
@@ -1389,6 +1395,18 @@ pub fn check_universal(cx: &Cx, v: &Values, rep: &mut Report) {
     for a in 1..u as u32 {
         for b in 0..u as u32 {
             if a != b && v.univ.contains(a as usize, b as usize) && !known.contains(a as usize, b as usize) {
+                if let Some(env) = closure {
+                    // rustc's: into a capture (or a parameter), E0521;
+                    // into the result, "cannot escape" for an FnMut.
+                    if let Some((_, m)) = env.filter(|e| e.0 == a) {
+                        if b != STATIC && !cx.ret_univ.contains(&b) {
+                            rep.err(cx.body.span, "E0521", "borrowed data escapes outside of closure");
+                        } else {
+                            rep.err_nocode(cx.body.span, if m { "captured variable cannot escape `FnMut` closure body" } else { "lifetime may not live long enough" });
+                        }
+                    }
+                    continue;
+                }
                 let anon = if elided(a) && named(b) {
                     Some(a)
                 } else if named(a) && elided(b) {
@@ -1414,14 +1432,14 @@ pub fn check_universal(cx: &Cx, v: &Values, rep: &mut Report) {
     }
 }
 
-fn is_closure_body(cx: &Cx) -> bool {
+fn closure_env(cx: &Cx) -> Option<Option<(u32, bool)>> {
     let tcx = cx.tcx;
-    let Some(l) = cx.body.locals.get(1).filter(|_| cx.body.arg_count > 0) else { return false };
-    let t = match tcx.kind(l.ty) {
-        TyKind::Ref(_, t) => *t,
-        _ => l.ty,
+    let l = cx.body.locals.get(1).filter(|_| cx.body.arg_count > 0)?;
+    let (t, env) = match tcx.kind(l.ty) {
+        TyKind::Ref(m, t) => (*t, Some((cx.local_rty[1].region(&cx.pool, 0), *m == crate::ty::Mutbl::Mut))),
+        _ => (l.ty, None),
     };
-    matches!(tcx.kind(t), TyKind::Closure(..))
+    matches!(tcx.kind(t), TyKind::Closure(..)).then_some(env)
 }
 
 /// The first parameter (its local) whose type has universal region `r`.
