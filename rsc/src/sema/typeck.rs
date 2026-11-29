@@ -152,6 +152,9 @@ pub struct ClosureTy {
 /// The most a reused buffer keeps between bodies (the rest is freed).
 pub const SCRATCH_MAX: usize = 64 * 1024;
 
+/// The `margs` key bit of a `for` loop's `Iterator::next` call.
+pub const NEXT_KEY: u32 = 1 << 31;
+
 impl Tables {
     /// Drops the buffers grown big (one big body's), keeping small ones.
     pub fn trim(&mut self) {
@@ -209,7 +212,14 @@ impl Tables {
     }
     /// The type arguments of a generic method call (empty if none).
     pub fn margs(&self, e: ExprId) -> &[TyId] {
-        self.margs.iter().find(|(i, _)| *i == e.index() as u32).map(|(_, a)| &a[..]).unwrap_or(&[])
+        self.margs_at(e.index() as u32)
+    }
+
+    /// `margs` by key: an expression's index, or a `for` loop's with
+    /// NEXT_KEY (its `Iterator::next` call's; the loop's own is its
+    /// `IntoIterator::into_iter` call's).
+    pub fn margs_at(&self, k: u32) -> &[TyId] {
+        self.margs.iter().find(|(i, _)| *i == k).map(|(_, a)| &a[..]).unwrap_or(&[])
     }
     pub fn closure(&self, e: ExprId) -> Option<&ClosureTy> {
         self.closures.iter().find(|c| c.expr == e.index() as u32)
@@ -546,7 +556,7 @@ impl<'a> Ck<'a> {
             for j in 0..self.t.margs[i].1.len() {
                 let t = self.t.margs[i].1[j];
                 if !had_errors && unresolved.is_none() && self.inf.has_vars(&self.s.tcx, t) {
-                    unresolved = Some(self.ast.exprs[self.t.margs[i].0 as usize].sp);
+                    unresolved = Some(self.ast.exprs[(self.t.margs[i].0 & !NEXT_KEY) as usize].sp);
                 }
                 self.t.margs[i].1[j] = self.inf.resolve(&mut self.s.tcx, t, fallback);
             }
@@ -758,10 +768,13 @@ impl<'a> Ck<'a> {
                     }
                 } else if matches!(op, AB::Shl | AB::Shr) {
                     let rt = self.expr(rhs, None);
+                    let rt = self.deref_scalar(rhs, rt);
                     self.need_int(lhs, lt);
                     self.need_int(rhs, rt);
                 } else {
+                    // `n += x` with x: &i32 (core's `AddAssign<&i32> for i32`)
                     let rt = self.expr(rhs, Some(lt));
+                    let rt = self.deref_scalar(rhs, rt);
                     if !self.unify(lt, rt) {
                         self.op_err(sp, op, lt, rt);
                     } else {
@@ -778,8 +791,10 @@ impl<'a> Ck<'a> {
             ExprKind::Try(x) => self.try_expr(e, x),
             ExprKind::Block(b, label) => {
                 let kind = self.ast[b].kind;
-                if kind == ast::BlockKind::Async {
-                    self.s.unsupported(self.file, sp, "an `async` block");
+                if kind == ast::BlockKind::Async || kind == ast::BlockKind::Const {
+                    // (an inline const isn't evaluated: as a block, `const {
+                    // &String::new() }` would be no 'static borrow)
+                    self.s.unsupported(self.file, sp, if kind == ast::BlockKind::Async { "an `async` block" } else { "an inline `const` block" });
                     return self.err_ty();
                 }
                 if label.is_some() {
@@ -881,10 +896,7 @@ impl<'a> Ck<'a> {
                         self.t.ty[iter.index()] = p.unit;
                         ta
                     }
-                    _ => {
-                        self.s.unsupported(self.file, self.ast[iter].sp, "a `for` loop over anything but a range `a..b` (iterators are Tier 2)");
-                        self.err_ty()
-                    }
+                    _ => self.for_iter(e, iter),
                 };
                 let mark = self.locals.len();
                 self.pat_top(pat, el, false);
@@ -996,8 +1008,10 @@ impl<'a> Ck<'a> {
             }
             ExprKind::Struct(path, fields, base) => self.struct_lit(e, path, fields, base),
             ExprKind::Macro(m) => self.macro_expr(e, m),
+            // `a..b` as a value: std's `Range { start, end }` (3.2.3)
+            ExprKind::Range(Some(a), Some(b), ast::RangeLimits::HalfOpen) if self.s.iter_lang[4].is_some() => self.range_value(a, b, exp),
             ExprKind::Range(..) => {
-                self.s.unsupported(self.file, sp, "a range outside `for` and slicing");
+                self.s.unsupported(self.file, sp, "this range outside `for` and slicing (only `a..b` is a value)");
                 self.err_ty()
             }
             ExprKind::Closure(c) => self.closure(e, c, exp),
@@ -1630,13 +1644,35 @@ impl<'a> Ck<'a> {
 
     /// The impls of `tr` that may apply to `t`, by Self and by the trait
     /// arguments `args` (a prefix; none: any).
-    fn impls_for(&self, tr: u32, t: TyId, args: &[TyId]) -> Vec<usize> {
-        (0..self.s.impls.len())
+    fn impls_for(&mut self, tr: u32, t: TyId, args: &[TyId]) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..self.s.impls.len())
             .filter(|&i| {
                 let im = &self.s.impls[i];
                 im.tr == tr && self.may_match(im.self_ty, t) && im.trait_args.iter().zip(args.iter()).all(|(&p, &a)| self.may_match(p, a))
             })
-            .collect()
+            .collect();
+        // (not one whose bounds fail for a known `t`: a blanket impl
+        // beside a type's own, or beside a parameter's bound)
+        if !self.inf.has_vars(&self.s.tcx, t) {
+            let t = self.inf.resolve(&mut self.s.tcx, t, t);
+            v.retain(|&i| !self.s.impl_fails(i, t, &self.env, self.copy));
+        } else if !is_var(self.sh(t)) {
+            // `Vec<{integer}>`: a blanket `impl<I: Iterator> .. for I`
+            // can't apply when no impl of its bound's trait may be for
+            // the type (and no builtin or bound supplies it)
+            v.retain(|&i| !self.blanket_fails(i, t));
+        }
+        v
+    }
+
+    fn blanket_fails(&self, i: usize, t: TyId) -> bool {
+        let s = &*self.s;
+        let im = &s.impls[i];
+        let TyKind::Param(p) = *s.tcx.kind(im.self_ty) else { return false };
+        im.bounds.iter().any(|b| {
+            let builtin = s.traits[b.tr as usize].fmt.is_some() || s.fn_kind(b.tr).is_some() || s.op_k(b.tr).is_some() || s.is_cmp_trait(b.tr) || [s.clone_trait, s.default_trait, s.from_trait].contains(&Some(b.tr));
+            *s.tcx.kind(b.ty) == TyKind::Param(p) && !builtin && !self.env.iter().any(|e| e.tr == b.tr) && !s.impls.iter().any(|j| j.tr == b.tr && self.may_match(j.self_ty, t))
+        })
     }
 
     /// Of several `hits`, the impls whose whole header unifies with `t` and
@@ -1870,7 +1906,14 @@ impl<'a> Ck<'a> {
             ]);
             self.err(self.ast[call].sp, "E0061", m);
         }
-        for (i, &a) in args.iter().enumerate() {
+        // closure literals last (rustc's check_argument_types, two passes):
+        // `call1(|c| c.f1, s)` knows c's type from `s`
+        let mut order: Vec<usize> = Vec::with_capacity(args.len());
+        for clo in [false, true] {
+            order.extend((0..args.len()).filter(|&i| matches!(self.ast[self.peel(args[i])].kind, ExprKind::Closure(_)) == clo));
+        }
+        for i in order {
+            let a = args[i];
             match params.get(i) {
                 Some(&pt) => {
                     let outer = self.in_args;
@@ -2070,6 +2113,56 @@ impl<'a> Ck<'a> {
         }
     }
 
+    /// `a..b` as a value: `Range<T>` (3.2.3).
+    #[inline(never)]
+    fn range_value(&mut self, a: ExprId, b: ExprId, exp: Option<TyId>) -> TyId {
+        let r = crate::ty::AdtId(self.s.iter_lang[4].unwrap_or(0));
+        let hint = match exp.and_then(|t| self.kind_of(t)) {
+            Some(TyKind::Adt(x, xs)) if x == r => xs.first().copied(),
+            _ => None,
+        };
+        let ta = self.expr(a, hint);
+        let tb = self.expr(b, Some(ta));
+        if !self.unify(ta, tb) {
+            self.mismatch(self.ast[b].sp, ta, tb);
+        }
+        self.mk(TyKind::Adt(r, alloc::vec![ta]))
+    }
+
+    /// `for _ in iter` (contract 3.2.2): `IntoIterator::into_iter(iter)`,
+    /// then `Iterator::next(&mut it)` (their margs at the loop, NEXT_KEY);
+    /// the element type.
+    #[inline(never)]
+    fn for_iter(&mut self, e: ExprId, iter: ExprId) -> TyId {
+        let te = self.expr(iter, None);
+        let [Some(it), Some(next), Some(ii), Some(into), _] = self.s.iter_lang else {
+            self.s.unsupported(self.file, self.ast[iter].sp, "a `for` loop over anything but a range `a..b` without std's Iterator");
+            return self.err_ty();
+        };
+        let sp = self.ast[e].sp;
+        let known = (!self.inf.has_vars(&self.s.tcx, te)).then(|| self.inf.resolve(&mut self.s.tcx, te, te));
+        if known.is_some_and(|t| self.s.select(t, ii, &[], &self.env, self.copy).is_none()) {
+            let m = cat(&["`", &self.tys(te), "` is not an iterator"]);
+            self.err(self.ast[iter].sp, "E0277", m);
+            return self.err_ty();
+        }
+        let mut ty = te;
+        let mut el = self.err_ty();
+        for (k, tr, f) in [(e.index() as u32, ii, into), (e.index() as u32 | NEXT_KEY, it, next)] {
+            let idx = self.s.traits[tr as usize].items.iter().position(|x| x.decl.0 == f).unwrap_or(0) as u32;
+            let (d, a) = self.trait_item_args(tr, idx, ty, None);
+            self.push_obligations(sp, d, &a);
+            let r = self.sig_of(d, &a).1;
+            self.t.margs.push((k, a));
+            // into_iter's result; next's `Option<Item>`
+            ty = r;
+            if let Some(TyKind::Adt(_, xs)) = self.kind_of(r) {
+                el = xs.first().copied().unwrap_or(el);
+            }
+        }
+        el
+    }
+
     fn peel(&self, mut e: ExprId) -> ExprId {
         while let ExprKind::Paren(x) = self.ast[e].kind {
             e = x;
@@ -2227,8 +2320,10 @@ impl<'a> Ck<'a> {
                     self.args(e, &[p.str_ref], &args, "method");
                     return self.s.fmt_result;
                 }
+                // (an associated fn without `self` is no method: the probe
+                // goes on, `W::clone(orig)` beside a Deref to a Clone type)
                 Some(TyKind::Adt(a, _)) => {
-                    let m = self.s.methods.iter().find(|m| m.adt == a && m.name == mc.name).map(|m| (m.def, m.self_kind));
+                    let m = self.s.methods.iter().find(|m| m.adt == a && m.name == mc.name && m.self_kind != SelfKind::None).map(|m| (m.def, m.self_kind));
                     if let Some((Def::Fn(f), sk)) = m {
                         return self.method_found(e, &mc, &args, i, st, f, sk, None, None);
                     }
@@ -2256,7 +2351,8 @@ impl<'a> Ck<'a> {
                 _ => {}
             }
             // the traits' methods, after the inherent ones
-            let cands = self.trait_cands(st, mc.name);
+            let mut cands = self.trait_cands(st, mc.name);
+            cands.retain(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind != SelfKind::None);
             if cands.len() > 1 {
                 let m = cat(&["multiple applicable items in scope: `", self.s.name(mc.name), "`"]);
                 self.err(mc.name_sp, "E0034", m);
@@ -2622,6 +2718,9 @@ impl<'a> Ck<'a> {
                         }
                     }
                     self.pat_top(pat, t, els.is_some());
+                    if let Some(i) = init {
+                        self.ref_mut_on(pat, i);
+                    }
                     if init.is_none() && els.is_some() {
                         self.err(st.sp, "", String::from("`let...else` needs an initializer"));
                     }
@@ -2677,6 +2776,23 @@ impl<'a> Ck<'a> {
         t
     }
 
+    /// A `ref mut` binding of `pat` (not under a `&` pattern) borrows
+    /// place `scrut` mutably: `let (ref mut a, _) = **v` is `deref_mut`.
+    fn ref_mut_on(&mut self, pat: PatId, scrut: ExprId) {
+        fn has(ast: &Ast, p: PatId) -> bool {
+            match ast[p].kind {
+                PatKind::Ident { by_ref, mutbl, sub, .. } => by_ref && mutbl == ast::Mutability::Mut || sub.is_some_and(|x| has(ast, x)),
+                PatKind::TupleStruct(_, l) | PatKind::Tuple(l) | PatKind::Slice(l) | PatKind::Or(l) => ast.list(l).iter().any(|&x| has(ast, x)),
+                PatKind::Struct(_, fs, _) => ast.list(fs).iter().any(|f| has(ast, f.pat)),
+                PatKind::Paren(x) => has(ast, x),
+                _ => false,
+            }
+        }
+        if has(self.ast, pat) && is_place(self.ast, scrut) {
+            self.mark_mut(scrut);
+        }
+    }
+
     /// An `if`/`while` condition: a bool, or `let` (chains with `&&`).
     fn cond(&mut self, c: ExprId) {
         let p = self.s.p;
@@ -2684,6 +2800,7 @@ impl<'a> Ck<'a> {
             ExprKind::Let(pat, scrut) => {
                 let t = self.expr(scrut, None);
                 self.pat_top(pat, t, true);
+                self.ref_mut_on(pat, scrut);
                 self.t.ty[c.index()] = p.bool_;
             }
             ExprKind::Binary(AB::And, a, b) if self.has_let(c) => {
@@ -2720,6 +2837,7 @@ impl<'a> Ck<'a> {
         for arm in arms.iter() {
             let mark = self.locals.len();
             self.pat_top(arm.pat, st, true);
+            self.ref_mut_on(arm.pat, scrut);
             if let Some(g) = arm.guard {
                 self.cond(g);
             }
@@ -3620,7 +3738,13 @@ impl<'a> Ck<'a> {
                     out.push((b.tr, i as u32, Some(b.args.clone())));
                 }
             }
-            return out;
+            // none: a blanket impl's, below (`impl<I: It> IntoIt for I`);
+            // not for a trait's own Self, which is ?Sized where such an
+            // impl's T is Sized (rsc doesn't track sizedness: rustc's
+            // issue-93078 autorefs to `&mut Self` instead)
+            if !out.is_empty() || self.own_trait.is_some() && Some(st) == self.self_ty {
+                return out;
+            }
         }
         if is_var(st) {
             // an integer or float literal's type: Clone, PartialEq and
@@ -3649,9 +3773,18 @@ impl<'a> Ck<'a> {
             if self.own_trait != Some(tr) && self.s.lookup(self.scope, tname, Ns::Type) != Some(Def::Trait(tr)) {
                 continue;
             }
-            let mut hit = self.s.impls.iter().any(|im| im.tr == tr && self.may_match(im.self_ty, st));
+            // (an impl whose bounds fail for a known `st` is no candidate:
+            // `impl<I: Tr> Tr for &mut I` at `&mut [T]`)
+            let known_st = (!self.inf.has_vars(&self.s.tcx, st)).then(|| self.inf.resolve(&mut self.s.tcx, st, st));
+            let mut hit = false;
+            for k in 0..self.s.impls.len() {
+                if self.s.impls[k].tr == tr && self.may_match(self.s.impls[k].self_ty, st) && !known_st.is_some_and(|t| self.s.impl_fails(k, t, &self.env, self.copy)) {
+                    hit = true;
+                    break;
+                }
+            }
             let cmp = self.s.is_cmp_trait(tr);
-            let known = cmp || Some(tr) == self.s.clone_trait || Some(tr) == self.s.default_trait || self.s.op_k(tr).is_some();
+            let known = cmp || Some(tr) == self.s.clone_trait || Some(tr) == self.s.default_trait || self.s.op_k(tr).is_some() || Some(tr) == self.s.hash_lang[0];
             let mut hint = None;
             if !hit && (self.s.traits[tr as usize].fmt.is_some() || known) && !self.inf.has_vars(&self.s.tcx, st) {
                 let t = self.inf.resolve(&mut self.s.tcx, st, st);
@@ -3774,7 +3907,20 @@ impl<'a> Ck<'a> {
             self.self_ty?
         } else {
             match self.s.lookup(self.scope, s0.name, Ns::Type)? {
-                Def::Prim(t) | Def::TyAlias(t) => t,
+                Def::Prim(t) => t,
+                // a generic alias's arguments: given, or inferred
+                Def::TyAlias(t) => {
+                    let n = super::traits::alias_arity(&self.s.tcx, t) as usize;
+                    if n == 0 {
+                        t
+                    } else {
+                        let args = match s0.args {
+                            Some(ga) => self.angle_types(ga, n, s0.sp)?,
+                            None => (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect(),
+                        };
+                        self.s.tcx.subst(t, &args)
+                    }
+                }
                 Def::Adt(a) => {
                     let n = self.s.adtinfo[a.0 as usize].params as usize;
                     let args = match s0.args {

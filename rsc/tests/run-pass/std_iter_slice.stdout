@@ -6,6 +6,7 @@ None 0
 None None 0
 Some(40) [10, 20, 30]
 [10, 22, 30, 41]
+Some("a") Some("def") Some("bc") None
 Some(()) Some(()) 1 None
 took 0 4 left 3
 drop 4

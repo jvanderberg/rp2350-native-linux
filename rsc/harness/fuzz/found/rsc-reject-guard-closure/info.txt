@@ -1,0 +1,7 @@
+class: rsc-reject
+signature: error: lifetime may not live long enough (and E0521 borrowed data escapes outside of function)
+seed: 6110809 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv --m6 (gen.py of 9bab367)
+detail: a closure in a match guard reached by two match paths; repro.rs (hand-reduced),
+repro-orig.rs (the first reduction of 6110809, before the cause was clear). Seeds
+6130540 (gen.py of d74c7cc) is the E0521 form. Known bug guard-closure: gen.py makes
+no closures in guards unless --known-triggers.

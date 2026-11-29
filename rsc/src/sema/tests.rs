@@ -1918,8 +1918,10 @@ fn std_lang_ids_round_trip() {
     let mut s = Sema::new(Options { all_std: true, lib: true, ..opts() }, Interner::new());
     assert!(s.run("std.rs", Vec::new(), &mut Collect::default()), "{}", show(&s.diags));
     let ids = s.lang_ids();
-    // (but spec_adt, made when a body needs it)
-    assert!(ids.iter().enumerate().all(|(i, x)| x.is_some() || i == 20), "{:?}", ids);
+    // (but spec_adt, made when a body needs it; and contract 3.2's, 30..35,
+    // until std has std::iter: then only when std has it)
+    let has_iter = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/std/iter.rs")).exists();
+    assert!(ids.iter().enumerate().all(|(i, x)| x.is_some() || i == 20 || (30..35).contains(&i) && !has_iter), "{:?}", ids);
     let mut t = Sema::new(opts(), Interner::new());
     t.set_lang_ids(ids);
     assert_eq!(t.lang_ids(), ids);
@@ -2006,8 +2008,9 @@ fn intrs_by_discriminant() {
     for (i, &k) in INTRS.iter().enumerate() {
         assert_eq!(k as usize, i, "{:?}", k);
         let last = match k {
-            SizeOf | AlignOf | Forget | PtrRead | PtrWrite | PtrAdd | SliceFromRawParts | SliceFromRawPartsMut | StrFromUtf8Unchecked | CharFromU32Unchecked | Alloc | Realloc | Dealloc | PanicStr | PanicBounds | PanicUnwrapNone | PanicUnwrapErr | PanicUnwrapErrOk => false,
-            PanicExpectErr => true,
+            SizeOf | AlignOf | Forget | PtrRead | PtrWrite | PtrAdd | SliceFromRawParts | SliceFromRawPartsMut | StrFromUtf8Unchecked | CharFromU32Unchecked | Alloc | Realloc | Dealloc | PanicStr | PanicBounds | PanicUnwrapNone | PanicUnwrapErr | PanicUnwrapErrOk | PanicExpectErr => false,
+            Read | WriteFd | Open | Close | Unlink | StdinFill | StdinConsume | StdoutWrite | StdoutTryFlush | StderrWrite | ArgsLen | Arg => false,
+            Strerror => true,
         };
         assert_eq!(last, i == INTRS.len() - 1, "{:?}", k);
     }
@@ -2104,4 +2107,182 @@ fn closure_errors() {
     assert_eq!(codes("fn g(f: impl Fn()) { f() }\nfn main() { g::<u8>(|| {}); }"), ["E0107"]);
     let (_, d) = run("fn g() -> impl Copy { 1 }\nfn main() { g(); }");
     assert!(show(&d).contains("`impl Trait` outside a parameter"), "{}", show(&d));
+}
+
+/// An associated type's own bounds (G1): implied where the trait's bound
+/// is, and checked at an impl.
+#[test]
+fn assoc_type_bounds() {
+    let tr = "trait It { type Item; fn next(&mut self) -> Option<Self::Item>; }\ntrait IntoIt { type Item; type IntoIter: It<Item = Self::Item>; fn into_it(self) -> Self::IntoIter; }\nstruct C;\nimpl It for C { type Item = u8; fn next(&mut self) -> Option<u8> { None } }\n";
+    let ok = alloc::format!("{tr}fn f<T: IntoIt>(t: T) -> Option<T::Item> {{ t.into_it().next() }}\nfn main() {{}}");
+    assert!(codes(&ok).is_empty(), "{:?}", codes(&ok));
+    let bad = alloc::format!("{tr}struct S;\nimpl IntoIt for S {{ type Item = u32; type IntoIter = C; fn into_it(self) -> C {{ C }} }}\nfn main() {{}}");
+    assert_eq!(codes(&bad), ["E0277"]);
+    let plain = "trait It { type Item; fn next(&mut self) -> Option<Self::Item>; }\ntrait Src { type I: It; fn src(&self) -> Self::I; }\nfn n<S: Src>(s: &S) -> bool { s.src().next().is_some() }\nfn main() {}";
+    assert!(codes(plain).is_empty(), "{:?}", codes(plain));
+}
+
+/// A trait's supertraits named before their headers (G8): an `Rhs = Self`
+/// default and an associated type are known from the start.
+#[test]
+fn trait_header_order() {
+    let src = "pub trait Step: Copy + Le + Src {}\npub trait Le<Rhs = Self> { fn le_(&self, o: &Rhs) -> bool; }\npub trait Src { type Item; fn get(&self) -> Self::Item; }\nimpl Le for u32 { fn le_(&self, o: &u32) -> bool { *self <= *o } }\nimpl Src for u32 { type Item = u8; fn get(&self) -> u8 { *self as u8 } }\nimpl Step for u32 {}\nfn lt<T: Step>(a: T, b: T) -> bool { a.le_(&b) }\nfn g<T: Step>(a: T) -> T::Item { a.get() }\nfn main() { lt(1u32, 2); g(3u32); }";
+    assert!(codes(src).is_empty(), "{:?}", codes(src));
+}
+
+/// A Copy supertrait (G12): `T: Step` copies in generic bodies, and an
+/// impl for a type that isn't Copy is an error.
+#[test]
+fn copy_supertrait() {
+    let ok = "trait Step: Copy {}\nimpl Step for u32 {}\nstruct R<A> { lo: A }\nimpl<A: Step> R<A> { fn lo(&self) -> A { self.lo } }\nfn main() { R { lo: 1u32 }.lo(); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    assert_eq!(codes("trait Step: Copy {}\nimpl Step for String {}\nfn main() {}"), ["E0277"]);
+}
+
+/// Contract 3.5.2: the I/O intrinsics are calls of the runtime functions
+/// of their names, with their own signatures.
+#[test]
+fn sys_intrinsics() {
+    let src = "fn main() { let mut n = 0usize; unsafe { let p = std::intrinsics::rs_arg(0, &mut n as *mut usize); let _ = std::intrinsics::rs_read(0, p as *mut u8, n); } let _ = std::intrinsics::rs_close(3); std::intrinsics::rs_stdin_consume(1); let _ = std::intrinsics::rs_args_len(); }";
+    let (c, d) = run(src);
+    assert!(d.is_empty(), "{}", show(&d));
+    let c = c.unwrap();
+    let mut called = Vec::new();
+    for b in c.bodies.iter() {
+        for bl in b.blocks.iter() {
+            if let crate::ir::TermKind::Call { func: crate::ir::Callee::Fn(f), .. } = &bl.term.kind {
+                let fd = c.tcx.func(*f);
+                if fd.kind == crate::ty::FnKind::Extern {
+                    called.push((fd.symbol.clone(), fd.params.len()));
+                }
+            }
+        }
+    }
+    for (sym, n) in [("rs_arg", 2), ("rs_read", 3), ("rs_close", 1), ("rs_stdin_consume", 1), ("rs_args_len", 0)] {
+        assert!(called.iter().any(|x| x.0 == sym && x.1 == n), "{sym}: {called:?}");
+    }
+}
+
+/// Iterator and IntoIterator types for contract 3.2's tests (std's traits).
+const ITER_STUB: &str = "struct Down(u32);
+impl Iterator for Down { type Item = u32; fn next(&mut self) -> Option<u32> { if self.0 == 0 { None } else { self.0 -= 1; Some(self.0) } } }
+struct Strs { v: Vec<String> }
+struct StrsIter { v: Vec<String> }
+impl Iterator for StrsIter { type Item = String; fn next(&mut self) -> Option<String> { self.v.pop() } }
+impl IntoIterator for Strs { type Item = String; type IntoIter = StrsIter; fn into_iter(self) -> StrsIter { StrsIter { v: self.v } } }
+";
+
+/// The sema diagnostics and the borrowck errors of `src` (after the stub).
+fn iter_codes(src: &str) -> Vec<String> {
+    let src = std::format!("{ITER_STUB}{src}");
+    let (c, d) = run(&src);
+    let mut out: Vec<String> = d.iter().map(|d| String::from(d.code.unwrap_or("-"))).collect();
+    if let (Some(c), true) = (c, out.is_empty()) {
+        for b in c.bodies.iter() {
+            for d in crate::borrowck::check_body(&c.tcx, b) {
+                if d.level == crate::diag::Level::Error {
+                    out.push(String::from(d.code.unwrap_or("-")));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `for` over IntoIterator (contract 3.2.2): an iterator, an IntoIterator
+/// by value (moved, its items owned), a Vec and `&Vec`, through a generic
+/// bound, with labels, break and continue; a range loop unchanged.
+#[test]
+fn for_into_iter() {
+    // (`I: IntoIterator<Item = u32>` too, once std's IntoIter has its
+    // `Iterator<Item = Self::Item>` bound)
+    let ok = "fn sum<I: Iterator<Item = u32>>(i: I) -> u32 { let mut s = 0; for x in i { s += x; } s }
+fn gen<T: Iterator>(t: T) -> Option<T::Item> { let mut l = None; for x in t { l = Some(x); } l }
+fn main() {
+    let mut n = 0;
+    'o: for x in Down(5) { for y in Down(x) { if y == 2 { continue 'o; } if x == 4 { break 'o; } n += y; } }
+    let s = Strs { v: Vec::new() };
+    let mut all = String::new();
+    for t in s { all.push_str(&t); }
+    let mut d = Down(3);
+    for _ in d.by_ref() {}
+    let _ = sum(Down(4)) + n;
+    let _ = gen(Down(2));
+    for i in 0..3u8 { let _ = i; }
+    let v = vec![1, 2];
+    for x in &v { let _: &i32 = x; }
+    for x in v { let _: i32 = x; }
+}";
+    assert!(iter_codes(ok).is_empty(), "{:?}", iter_codes(ok));
+    // the iterable is moved; the element type is the Item
+    assert_eq!(iter_codes("fn main() { let s = Strs { v: Vec::new() }; for _ in s {} let _t = s; }"), ["E0382"]);
+    assert_eq!(iter_codes("fn main() { for x in Down(2) { let _: bool = x; } }"), ["E0308"]);
+    assert_eq!(iter_codes("fn main() { for _ in 5u8 {} }"), ["E0277"]);
+}
+
+/// A range as a value (contract 3.2.3): `Range { start, end }`, an
+/// iterator through its impl (`(0..3)` in a `for` too); `a..=b` and
+/// open ranges as values stay unsupported.
+#[test]
+fn range_values() {
+    let ok = "fn main() {
+    let r = 2..5u32;
+    let _ = r.start + r.end;
+    let v: std::ops::Range<u8> = 1..2;
+    let _ = v.end;
+    let mut n = 0;
+    for x in (0..3u32) { n += x; }
+    let _ = (0..3u32).next();
+    let _ = n;
+}";
+    assert!(iter_codes(ok).is_empty(), "{:?}", iter_codes(ok));
+    assert_eq!(iter_codes("fn main() { let _ = 1u8..2u16; }"), ["E0308"]);
+    let (_, d) = run(&std::format!("{ITER_STUB}fn main() {{ let _ = 0..=3; }}"));
+    assert!(show(&d).contains("not supported"), "{}", show(&d));
+}
+
+/// G18: a projection of a parameter inferred at the call is normalized
+/// beside a blanket impl (`h(V(4))` is `<V as IntoIt>::Iter`, C: V's own
+/// impl, the blanket one's bound failing for V).
+#[test]
+fn projection_beside_blanket() {
+    let src = "trait It { type Item; fn nx(&mut self) -> Option<Self::Item>; }
+trait IntoIt { type Iter; fn into_it(self) -> Self::Iter; }
+impl<I: It> IntoIt for I { type Iter = I; fn into_it(self) -> I { self } }
+struct C(u8); impl It for C { type Item = u8; fn nx(&mut self) -> Option<u8> { Some(self.0) } }
+struct V(u8); impl IntoIt for V { type Iter = C; fn into_it(self) -> C { C(self.0) } }
+fn h<X: IntoIt>(x: X) -> X::Iter { x.into_it() }
+fn main() { let mut b = h(V(4)); let _ = b.nx(); let mut c = h(C(1)); let _: Option<u8> = c.nx(); }";
+    assert!(codes(src).is_empty(), "{:?}", codes(src));
+}
+
+/// `#[derive(Hash)]` (contract 3.3): a field that isn't Hash is E0277;
+/// a generic one needs its arguments Hash.
+#[test]
+fn derive_hash_checks() {
+    assert_eq!(codes("#[derive(Hash)]\nstruct F(f32);\nfn main() {}"), ["E0277"]);
+    let need = "use std::hash::{Hash, Hasher};\n#[derive(Hash)]\nstruct W<T>(T);\nstruct N;\nfn h<T: Hash, H: Hasher>(t: &T, s: &mut H) { t.hash(s) }\nfn f<H: Hasher>(s: &mut H) { h(&W(N), s) }\nfn main() {}";
+    assert_eq!(codes(need), ["E0277"]);
+    let ok = "use std::hash::{Hash, Hasher};\n#[derive(Hash)]\nenum E { A, B(u8, String) }\nfn f<H: Hasher>(s: &mut H) { E::B(1, String::new()).hash(s); E::A.hash(s) }\nfn main() {}";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+}
+
+/// Type aliases (G21): a cycle is E0391; a generic one without its
+/// arguments where nothing infers them is E0107; inside a fn body,
+/// unsupported.
+#[test]
+fn type_alias_errors() {
+    assert!(codes("type A = B;\ntype B = A;\nfn main() {}").contains(&String::from("E0391")), "{:?}", codes("type A = B;\ntype B = A;\nfn main() {}"));
+    assert_eq!(codes("type R<T> = Result<T, u8>;\nfn f(_: R) {}\nfn main() {}"), ["E0107"]);
+    assert!(codes("type R<T> = Option<T>;\nfn main() { let x: R<u8> = None; let _: R = x; }").is_empty());
+    let (_, d) = run("fn main() { type L = u8; let _: L = 1; }");
+    assert!(show(&d).contains("not supported"), "{}", show(&d));
+}
+
+/// G18's kin (B): `sum_iter(v.clone().into_iter())`, a bound's Item
+/// matched through std's IntoIterator beside its blanket impl.
+#[test]
+fn into_iter_as_argument() {
+    let src = "fn sum_iter<I: Iterator<Item = i32>>(it: I) -> i32 { let mut s = 0; for x in it { s += x; } s }\nfn main() { let v = vec![1, 2]; let _ = sum_iter(v.clone().into_iter()); }";
+    assert!(codes(src).is_empty(), "{:?}", codes(src));
 }

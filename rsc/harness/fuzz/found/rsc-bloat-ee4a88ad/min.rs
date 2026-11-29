@@ -1,39 +1,73 @@
-//@ max-text: 6732
-#[derive(Clone, Copy, Debug, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 struct S0 {
-    f0: Result<i8, i32>,
-    f1: usize,
-    f2: (i64, u64),
-    f3: i64,
-    f4: i8,
+    f0: u64,
+    f1: u8,
+    f2: i64,
+    f3: Option<u32>,
+    f4: &'static str,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+struct S1 {
+    f0: S0,
+    f1: &'static str,
+    f2: (bool, i32, i32),
+    f3: S0,
 }
 struct S2 {
+    f0: u64,
+    f1: bool,
+    f2: S1,
+    f3: u32,
+    f4: &'static str,
 }
-fn pick<T: Copy>(c: bool, a: T, b: T) -> T {
-    if c { a } else { b }
+struct S3 {
+    f0: [u32; 4],
+    f1: Option<i64>,
+    f2: (u8, bool, u64),
+    f3: isize,
+    f4: f32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+struct Pair<T> {
+    a: T,
+    b: T,
 }
 trait Make {
     fn make(n: u32) -> Self;
 }
-impl Make for usize {
-    fn make(n: u32) -> usize {
-        n as usize
+impl Make for u16 {
+    fn make(n: u32) -> u16 {
+        n as u16
     }
 }
-impl PartialEq for S0 {
-    fn eq(&self, other: &Self) -> bool {
-        self.f0 == other.f0 && self.f1 == other.f1 && self.f2 == other.f2 && self.f3 == other.f3
+struct ErrA(u32);
+struct ErrB(u32);
+impl From<ErrA> for ErrB {
+    fn from(e: ErrA) -> ErrB {
+        ErrB(e.0 ^ 1000)
     }
 }
-impl Eq for S0 {}
-fn same<T: PartialEq>(a: &T, b: &T) -> bool {
-    a == b
+fn step(x: i32) -> Result<i32, ErrA> {
+    if x % 3 == 0 { Err(ErrA(x as u32)) } else { Ok(x / 2 + 1) }
 }
-impl S2 {
-    const K0: u32 = 1898980151u32;
+fn chain(x: i32) -> Result<i32, ErrB> {
+    let a = step(x)?;
+    let b = step(a)?;
+    Ok(a ^ b)
+}
+fn conv_err(x: i32) -> u32 {
+    match chain(x) {
+        Ok(v) => v as u32,
+        Err(ErrB(c)) => c,
+    }
+}
+const C0: S2 = S2 { f0: 16605645737866573839, f1: true, f2: S1 { f0: S0 { f0: 0x16, f1: 0x3b, f2: 3067578237896620796i64, f3: None, f4: "rsc" }, f1: "0123456789", f2: (false, 4i32, 60i32), f3: S0 { f0: 14282543711704617503u64, f1: 188, f2: 84, f3: Some(46u32), f4: "tab\there" } }, f3: 0xedaf4a10, f4: "a" };
+static G1: Pair<isize> = Pair { a: 64isize, b: 0b100001101011011110111110110101isize };
+fn f5(a0: String, mut a1: [u32; 5], mut a2: S2, a3: &'static str, a4: S3) -> u16 {
+    (conv_err(131072i32) as u16)
 }
 fn main() {
-    let mut m3: [i32; 5] = [372_275_605i32; 5];
-    let mut v9: S0 = pick::<S0>((89usize > <usize as Make>::make(85257)), S0 { f0: Ok(-53i8), f1: 81usize, f2: (3870203017347849311i64, 0b111u64), f3: 7311132840020963956, f4: 35 }, S0 { f0: Err(m3[(S2::K0 as usize) % 5]), f1: 218_596_432, f2: (0x51i64, 0x0u64), f3: 81i64, f4: 72i8 });
-    let v22: [bool; 394] = pick((3.75e10f32 <= -64.173), [false; 394], pick(same(&v9, &v9), [false; 394], [false; 394]));
+    let mut m1: Vec<u16> = vec![48u16, u16::make(15574), u16::from(C0.f2.f0.f1), 3267u16];
+    let mut m6: Option<&'static str> = Some(C0.f4);
+    let r20: u16 = f5(String::new(), [C0.f3, C0.f3, C0.f3, C0.f3, 0b11000100010111000111111100111011u32], S2 { ..C0 }, "ABCdef", S3 { f0: [C0.f3, C0.f3, C0.f3, 87u32], f1: None, f2: (C0.f2.f3.f1, false, C0.f2.f0.f0), f3: G1.b, f4: 748820.129295f32 });
 }

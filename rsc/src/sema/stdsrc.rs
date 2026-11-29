@@ -75,6 +75,7 @@ pub static STD_FILES: &[(&str, &[u8])] = &[];
 pub static STD_FILES: &[(&str, &[u8])] = &[
     ("borrow", squeezed!(include_bytes!("../../std/borrow.rs"))),
     ("boxed", squeezed!(include_bytes!("../../std/boxed.rs"))),
+    ("cell", squeezed!(include_bytes!("../../std/cell.rs"))),
     ("collections", squeezed!(include_bytes!("../../std/collections.rs"))),
     ("fmt", squeezed!(include_bytes!("../../std/fmt.rs"))),
     ("hash", squeezed!(include_bytes!("../../std/hash.rs"))),
@@ -83,6 +84,7 @@ pub static STD_FILES: &[(&str, &[u8])] = &[
     ("num", squeezed!(include_bytes!("../../std/num.rs"))),
     ("option", squeezed!(include_bytes!("../../std/option.rs"))),
     ("prelude", squeezed!(include_bytes!("../../std/prelude.rs"))),
+    ("rc", squeezed!(include_bytes!("../../std/rc.rs"))),
     ("result", squeezed!(include_bytes!("../../std/result.rs"))),
     ("slice", squeezed!(include_bytes!("../../std/slice.rs"))),
     ("str", squeezed!(include_bytes!("../../std/str.rs"))),
@@ -381,7 +383,26 @@ pub fn panic_unwrap_none() -> ! { loop {} }
 pub fn panic_unwrap_err<E: Debug>(e: &E) -> ! { loop {} }
 pub fn panic_unwrap_err_ok<T: Debug>(t: &T) -> ! { loop {} }
 pub fn panic_expect_err<E: Debug>(msg: &str, e: &E) -> ! { loop {} }
+pub unsafe fn rs_read(fd: i32, p: *mut u8, n: usize) -> i32 { loop {} }
+pub unsafe fn rs_write_fd(fd: i32, p: *const u8, n: usize) -> i32 { loop {} }
+pub unsafe fn rs_open(path: *const u8, len: usize, mode: u32) -> i32 { loop {} }
+pub fn rs_close(fd: i32) -> i32 { loop {} }
+pub unsafe fn rs_unlink(path: *const u8, len: usize) -> i32 { loop {} }
+pub unsafe fn rs_stdin_fill(len: *mut usize) -> *const u8 { loop {} }
+pub fn rs_stdin_consume(n: usize) { loop {} }
+pub unsafe fn rs_stdout_write(p: *const u8, n: usize) -> i32 { loop {} }
+pub fn rs_stdout_try_flush() -> i32 { loop {} }
+pub unsafe fn rs_stderr_write(p: *const u8, n: usize) -> i32 { loop {} }
+pub fn rs_args_len() -> usize { loop {} }
+pub unsafe fn rs_arg(i: usize, len: *mut usize) -> *const u8 { loop {} }
+pub unsafe fn rs_strerror(code: i32, len: *mut usize) -> *const u8 { loop {} }
 ";
+
+/// The intrinsics from `Intr::Read` on (contract 3.5.2): each a call of
+/// the runtime function of the same name, in `Intr` order.
+pub static SYS_NAMES: [&str; 13] = [
+    "rs_read", "rs_write_fd", "rs_open", "rs_close", "rs_unlink", "rs_stdin_fill", "rs_stdin_consume", "rs_stdout_write", "rs_stdout_try_flush", "rs_stderr_write", "rs_args_len", "rs_arg", "rs_strerror",
+];
 
 /// The intrinsics, by name (`intr_of`); std.rmeta has each by its index
 /// in `INTRS`.
@@ -406,12 +427,28 @@ pub enum Intr {
     PanicUnwrapErr,
     PanicUnwrapErrOk,
     PanicExpectErr,
+    Read,
+    WriteFd,
+    Open,
+    Close,
+    Unlink,
+    StdinFill,
+    StdinConsume,
+    StdoutWrite,
+    StdoutTryFlush,
+    StderrWrite,
+    ArgsLen,
+    Arg,
+    Strerror,
 }
 
 /// Every `Intr`, at its discriminant.
-pub static INTRS: [Intr; 19] = {
+pub static INTRS: [Intr; 32] = {
     use Intr::*;
-    [SizeOf, AlignOf, Forget, PtrRead, PtrWrite, PtrAdd, SliceFromRawParts, SliceFromRawPartsMut, StrFromUtf8Unchecked, CharFromU32Unchecked, Alloc, Realloc, Dealloc, PanicStr, PanicBounds, PanicUnwrapNone, PanicUnwrapErr, PanicUnwrapErrOk, PanicExpectErr]
+    [
+        SizeOf, AlignOf, Forget, PtrRead, PtrWrite, PtrAdd, SliceFromRawParts, SliceFromRawPartsMut, StrFromUtf8Unchecked, CharFromU32Unchecked, Alloc, Realloc, Dealloc, PanicStr, PanicBounds, PanicUnwrapNone, PanicUnwrapErr, PanicUnwrapErrOk, PanicExpectErr, Read, WriteFd, Open, Close, Unlink, StdinFill,
+        StdinConsume, StdoutWrite, StdoutTryFlush, StderrWrite, ArgsLen, Arg, Strerror,
+    ]
 };
 
 #[cfg(not(feature = "board"))]
@@ -436,6 +473,6 @@ pub fn intr_of(name: &[u8]) -> Option<Intr> {
         b"panic_unwrap_err" => Intr::PanicUnwrapErr,
         b"panic_unwrap_err_ok" => Intr::PanicUnwrapErrOk,
         b"panic_expect_err" => Intr::PanicExpectErr,
-        _ => return None,
+        _ => return SYS_NAMES.iter().position(|s| s.as_bytes() == name).map(|i| INTRS[Intr::Read as usize + i]),
     })
 }

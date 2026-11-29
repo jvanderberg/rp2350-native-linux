@@ -276,15 +276,21 @@ The new rule:
 ```
 
 L writes `FmtAdapter` in std/io.rs, exactly as follows:
-`pub struct FmtAdapter<'a, W: Write> { .. }`, `pub fn new(inner: &'a mut W)
+`pub struct FmtAdapter<'a, W> { .. }` (the `W: Write` bound sits on its
+impls, not the struct), `pub fn new(inner: &'a mut W)
 -> Self`, `pub fn finish(self, r: fmt::Result) -> Result<()>`, and `impl
 fmt::Write for FmtAdapter<'a, W>`. Its write_str calls write_all and keeps
 the first io::Error. finish returns that error. If the format failed with
-no io error, finish returns rustc's "formatter error". The two new lang
+no io error, finish panics, as rustc 1.97 does: "a formatting trait
+implementation returned an error when the underlying stream did not". The two new lang
 ids (`io::Write` and `io::FmtAdapter`) go at the end of `LANG_IDS`, and
 S bumps rmeta `FORMAT` to the next number (a one-line edit to
 src/meta/rmeta.rs, as with FORMAT 7). Explicit `.write_fmt(...)` calls
 aren't supported: there's no `fmt::Arguments`.
+
+**3.5.3a Type aliases (S, G21).** `type Name<P..> = Ty;` is expanded where
+it's used, for std's `io::Result<T>` and for user aliases. No new type kind
+is needed. io.rs joins STD_FILES once this is in.
 
 **3.5.4 The std API (L).** New flat files: std/io.rs, fs.rs, env.rs,
 cell.rs and rc.rs. L adds their STD_FILES lines, as in 3.2. None of these
@@ -294,9 +300,8 @@ items go in the prelude, matching rustc.
     `From<ErrorKind>`. Display and Debug print exactly what rustc prints,
     for example `Os { code: 2, kind: NotFound, message: "No such file or
     directory" }`.
-  - `ErrorKind`: NotFound, PermissionDenied, AlreadyExists, InvalidInput,
-    InvalidData, UnexpectedEof, Interrupted, IsADirectory, Other, plus
-    Uncategorized for unmapped errnos. Derive what rustc derives.
+  - `ErrorKind`: all 42 of rustc 1.97's variants, in rustc's order, with
+    rustc's errno mapping. Derive what rustc derives.
   - `type Result<T> = result::Result<T, Error>`.
   - `Read`: `read`, `read_to_end`, `read_to_string`.
   - `BufRead`: `fill_buf`, `consume`, `read_until`, `read_line`,
@@ -362,6 +367,34 @@ Test name prefixes:
 - `cg_io_` (C, for the runtime);
 - S's tests for the write! hook use `io_`.
 
+### 3.6 Methods on the primitive types (G4, L)
+
+Added 2026-11-29. Integer, char and float methods (`x.abs()`, `n.pow(2)`,
+`a.checked_add(b)`, `c.is_digit(10)`) go in std the way `str`'s already
+do: as prelude extension traits (see `StrExt` in std/str.rs), not as
+inherent impls. That needs no compiler hook. Where several types share a
+method, one generic helper does the work, to keep std.rmeta small.
+- **Integers, all ten types:**
+  - abs (signed), pow, signum, is_positive and is_negative, abs_diff;
+  - checked_, wrapping_, saturating_ and overflowing_ forms of add, sub
+    and mul, plus checked_div and checked_rem;
+  - rem_euclid and div_euclid;
+  - count_ones, leading_zeros, trailing_zeros, is_power_of_two;
+  - min, max and clamp, if Ord doesn't already provide them.
+- **char:** is_digit, to_digit, is_alphabetic, is_numeric,
+  is_alphanumeric, is_whitespace, is_uppercase and is_lowercase, the
+  is_ascii_* family, to_ascii_uppercase and to_ascii_lowercase, len_utf8.
+- **f32 and f64:** whatever can be written exactly in Rust: abs, min, max,
+  floor, ceil, round, trunc, signum, powi, is_nan. sqrt, powf and the
+  transcendental functions need libm in the runtime, so they're a later
+  item.
+- **The rule:** each method's results, including overflow and NaN
+  behaviour, match rustc's, checked by a host comparison.
+- **For S, if needed:** associated-fn paths such as `i32::abs(x)` and
+  `char::from_digit(d, 10)` need path resolution through a trait on a
+  primitive. If rsc rejects them, that's a gap for S, not a reason to
+  change std's shape.
+
 ## 4. Budgets (board text)
 
 M5 left 537 KiB of the 768 KiB budget used.
@@ -374,7 +407,7 @@ M5 left 537 KiB of the 768 KiB budget used.
 | B: closures | about 3–4 KB | 5 KB |
 | C: closure layout, shims, the rmeta closure table | about 2 KB | 3 KB |
 | C: vtables, virtual calls, Box<dyn> drop | about 3 KB | set with 3.4 |
-| S: 3.5 intrinsics and the write!-into-io::Write hook | about 1.5 KB | 2 KB |
+| S: 3.5 intrinsics, the write!-into-io::Write hook, type aliases (G21) | about 2.5 KB | 3 KB |
 | C: 3.5 runtime | 0 B (librsrt.a is on the SD card) | — |
 | L | 0 B (std is std.rmeta and libstd.a, on the SD card) | — |
 

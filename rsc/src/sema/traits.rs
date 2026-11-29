@@ -27,6 +27,27 @@ pub const COPY: u32 = u32::MAX;
 /// inherited one, until its supertrait's impl is known). Never escapes
 /// collection.
 pub const HOLE: u32 = 0xFFFF_0000;
+/// `Param(ALIAS + k)`: type alias k's Def until it is resolved (G21).
+pub const ALIAS: u32 = 0xFF00_0000;
+
+/// A generic alias's parameter count: its type's highest `Param`, + 1.
+pub fn alias_arity(tcx: &Tcx, t: TyId) -> u32 {
+    let mut n = 0;
+    let mut stack = alloc::vec![t];
+    while let Some(x) = stack.pop() {
+        match tcx.kind(x) {
+            TyKind::Param(p) if *p < ALIAS => n = n.max(p + 1),
+            TyKind::Ref(_, y) | TyKind::RawPtr(_, y) | TyKind::Slice(y) | TyKind::Array(y, _) => stack.push(*y),
+            TyKind::Adt(_, xs) | TyKind::Tuple(xs) | TyKind::FnDef(_, xs) | TyKind::Closure(_, xs) => stack.extend_from_slice(xs),
+            TyKind::FnPtr(xs, r) => {
+                stack.extend_from_slice(xs);
+                stack.push(*r);
+            }
+            _ => {}
+        }
+    }
+    n
+}
 
 /// Whether `t` mentions a HOLE parameter.
 pub fn has_hole(tcx: &Tcx, t: TyId) -> bool {
@@ -313,6 +334,12 @@ impl Sema {
                 return Some(Sel::Impl(i as u32, iargs));
             }
         }
+        // `#[derive(Hash)]`: its arguments Hash (derive's bounds)
+        if let TyKind::Adt(a, xs) = self.tcx.kind(ty).clone() {
+            if Some(tr) == self.hash_lang[0] && self.adtinfo[a.0 as usize].derive_hash && xs.iter().all(|&x| self.select_depth(x, tr, &[], env, copy, depth + 1).is_some()) {
+                return Some(Sel::Builtin);
+            }
+        }
         if Some(tr) == self.clone_trait && self.clone_builtin(ty, env, copy, depth) {
             return Some(Sel::Builtin);
         }
@@ -340,6 +367,31 @@ impl Sema {
             }
         }
         None
+    }
+
+    /// Whether impl `i` surely doesn't apply to `ty`: its self type doesn't
+    /// match, or a bound of it, its type and written arguments bound by
+    /// the self type, fails (at any associated types: `impl<I: It> It for
+    /// &mut I`'s `I: It<Item = _>` at `&mut Acc`).
+    pub fn impl_fails(&mut self, i: usize, ty: TyId, env: &[Bound], copy: u64) -> bool {
+        let mut binds = alloc::vec![None; self.impls[i].generics as usize];
+        if !match_ty(&self.tcx, self.impls[i].self_ty, ty, &mut binds) {
+            return true;
+        }
+        let iargs: Vec<TyId> = binds.iter().enumerate().map(|(k, b)| b.unwrap_or_else(|| self.tcx.intern(TyKind::Param(HOLE + k as u32)))).collect();
+        for b in self.impls[i].bounds.clone() {
+            let d = self.traits[b.tr as usize].declared as usize;
+            let bt = self.tcx.subst(b.ty, &iargs);
+            let ba: Vec<TyId> = b.args[..d.min(b.args.len())].iter().map(|&t| self.tcx.subst(t, &iargs)).collect();
+            // (unknown yet: a closure not analyzed, its kind not known)
+            if has_hole(&self.tcx, bt) || ba.iter().any(|&t| has_hole(&self.tcx, t)) || self.mentions_pending(bt) {
+                continue;
+            }
+            if self.select(bt, b.tr, &ba, env, copy).is_none() {
+                return true;
+            }
+        }
+        false
     }
 
     /// The signature of `ty` as an implementor of the Fn trait of kind
@@ -550,6 +602,7 @@ impl Sema {
                 None => Some((decl, args.to_vec())),
             },
             Sel::Builtin if Some(tr) == self.clone_trait => Some((crate::ir::build::clone_fn(self, self_ty), Vec::new())),
+            Sel::Builtin if Some(tr) == self.hash_lang[0] => Some((crate::ir::build::hash_fn(self, self_ty, *own.first()?), Vec::new())),
             Sel::Builtin if Some(tr) == self.from_trait => Some((crate::ir::build::from_fn(self, targs[0], self_ty), Vec::new())),
             Sel::Builtin if Some(tr) == self.default_trait => Some((crate::ir::build::default_fn(self, self_ty), Vec::new())),
             // `eq`: `rs.eq.N`; `ne`: the default body

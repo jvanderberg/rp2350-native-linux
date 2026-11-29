@@ -1,6 +1,5 @@
 //@ milestone: M5
 //@ expect: accept
-//@ known: S: `**v` under `ref mut` bindings goes through Deref::deref, not deref_mut (E0596)
 // From rustc's tests/ui/nll/issue-30104.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
 // with its //@ directives and //~ annotations removed.
 // Regression test for #30104
