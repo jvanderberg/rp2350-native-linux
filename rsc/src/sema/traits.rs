@@ -362,7 +362,8 @@ impl Sema {
             let d = self.traits[b.tr as usize].declared as usize;
             let bt = self.tcx.subst(b.ty, &iargs);
             let ba: Vec<TyId> = b.args[..d.min(b.args.len())].iter().map(|&t| self.tcx.subst(t, &iargs)).collect();
-            if has_hole(&self.tcx, bt) || ba.iter().any(|&t| has_hole(&self.tcx, t)) {
+            // (unknown yet: a closure not analyzed, its kind not known)
+            if has_hole(&self.tcx, bt) || ba.iter().any(|&t| has_hole(&self.tcx, t)) || self.mentions_pending(bt) {
                 continue;
             }
             if self.select(bt, b.tr, &ba, env, copy).is_none() {
