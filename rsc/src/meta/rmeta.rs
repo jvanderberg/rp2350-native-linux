@@ -335,6 +335,7 @@ fn put_fn(o: &mut Vec<u8>, f: &FnDef) {
         u32s(o, &r.refs);
         pairs(o, &r.bounds);
         u32s(o, &r.elided);
+        pairs(o, &r.param_bounds);
     }
     span(o, f.span);
     leb::u(o, f.file.0 as u64);
@@ -822,7 +823,8 @@ fn get_fn(r: &mut Rd, m: &Remap) -> R<FnDef> {
         let refs = get_u32s(r)?;
         let bounds = get_pairs(r)?;
         let elided = get_u32s(r)?;
-        Some(SigRegions { count, refs, bounds, elided })
+        let param_bounds = get_pairs(r)?;
+        Some(SigRegions { count, refs, bounds, elided, param_bounds })
     } else {
         None
     };
