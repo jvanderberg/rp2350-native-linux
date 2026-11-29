@@ -318,6 +318,16 @@ pub enum TermKind {
     Assert { cond: Operand, expected: bool, msg: AssertKind, target: Bb },
     /// Run drop glue for `place` (if its type needs it), then go on.
     Drop { place: Place, target: Bb },
+    /// Go to `real`; `imaginary` is an edge for borrow checking only, never
+    /// taken (rustc's `FalseEdge`). Match lowering adds one from each
+    /// arm's pre-binding block to the next arm's candidate, so borrowck
+    /// doesn't depend on the order the patterns are tested in: what a
+    /// later arm's test reads conflicts with a loan an earlier arm's body
+    /// uses, whether or not the decision tree reads it on that path.
+    /// Borrowck's CFG has both edges; drop elaboration replaces it by
+    /// `Goto(real)` (rustc's CleanupPostBorrowck), and code generation
+    /// treats any left as that.
+    FalseEdge { real: Bb, imaginary: Bb },
 }
 
 #[derive(Clone, Debug, PartialEq)]

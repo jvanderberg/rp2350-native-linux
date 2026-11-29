@@ -27,6 +27,13 @@ const NO_LOCAL: Local = Local(u32::MAX);
 
 /// Rewrite `body`'s drops by `el` (from `moves::check` on the same body).
 pub fn elaborate(tcx: &mut Tcx, body: &mut Body, el: &DropElab) {
+    // Borrowck's false edges go (rustc's CleanupPostBorrowck): what runs
+    // takes the real one.
+    for b in body.blocks.iter_mut() {
+        if let TermKind::FalseEdge { real, .. } = b.term.kind {
+            b.term.kind = TermKind::Goto(real);
+        }
+    }
     if el.drops.is_empty() {
         return;
     }
@@ -166,6 +173,10 @@ fn retarget(t: &mut TermKind, n: Bb) {
     };
     match t {
         TermKind::Goto(b) | TermKind::Drop { target: b, .. } | TermKind::Assert { target: b, .. } => f(b),
+        TermKind::FalseEdge { real, imaginary } => {
+            f(real);
+            f(imaginary);
+        }
         TermKind::SwitchInt { targets, otherwise, .. } => {
             targets.iter_mut().for_each(|(_, b)| f(b));
             f(otherwise);
@@ -507,7 +518,7 @@ mod tests {
                     }
                 }
                 bb = match &b.term.kind {
-                    TermKind::Goto(t) | TermKind::Assert { target: t, .. } => t.0 as usize,
+                    TermKind::Goto(t) | TermKind::Assert { target: t, .. } | TermKind::FalseEdge { real: t, .. } => t.0 as usize,
                     TermKind::SwitchInt { discr, targets, otherwise } => {
                         let k = match self.operand(discr) {
                             V::Int(k) => k,
@@ -888,6 +899,47 @@ fn e() -> () {{
         // whole enum otherwise. d: elements 0 and 2. e: two conditional
         // drops, one jumping back to block 0.
         assert_eq!(case(&src), [3, 2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn false_edges() {
+        // A false edge into a block that drops: the original runs take
+        // the real edge; after elaboration none is left.
+        let src = format!(
+            "{DECLS}
+fn a() -> () {{
+    user mut _1: D;
+    temp _2: bool;
+    temp _3: ();
+    bb0: {{
+        _1 = D {{ const 1 }};
+        _2 = cond() -> bb1;
+    }}
+    bb1: {{
+        switchInt(copy _2) -> [0: bb2, otherwise: bb3];
+    }}
+    bb2: {{
+        falseEdge -> [real: bb4, imaginary: bb3];
+    }}
+    bb3: {{
+        _3 = sink(move _1) -> bb4;
+    }}
+    bb4: {{
+        drop(_1) -> bb5;
+    }}
+    bb5: {{
+        _0 = const ();
+        return;
+    }}
+}}"
+        );
+        assert_eq!(case(&src), [1]);
+        let mut c = parse(&src);
+        let out = check(&c.tcx, &c.bodies[0], &Config::default());
+        let mut el = c.bodies[0].clone();
+        elaborate(&mut c.tcx, &mut el, &out.drops);
+        assert!(!el.blocks.iter().any(|b| matches!(b.term.kind, TermKind::FalseEdge { .. })));
+        assert!(matches!(el.blocks[2].term.kind, TermKind::Goto(Bb(4))));
     }
 
     #[test]

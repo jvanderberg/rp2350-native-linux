@@ -2029,6 +2029,8 @@ impl<'c, 't> Fx<'c, 't> {
     fn term(&mut self, t: &Terminator) -> R<()> {
         match &t.kind {
             TermKind::Goto(b) => self.goto(*b),
+            // borrowck's edge only (drop elaboration removes them)
+            TermKind::FalseEdge { real, .. } => self.goto(*real),
             TermKind::Drop { place, target } => {
                 // the glue of the place's type, if it has one, with its
                 // address (a fat pointer for an unsized place)

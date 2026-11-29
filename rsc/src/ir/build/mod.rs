@@ -2375,6 +2375,10 @@ pub fn float_const(ty: TyId, ft: FloatTy, f: f64) -> Operand {
 pub fn for_succs(t: &TermKind, mut f: impl FnMut(Bb)) {
     match t {
         TermKind::Goto(b) => f(*b),
+        TermKind::FalseEdge { real, imaginary } => {
+            f(*real);
+            f(*imaginary);
+        }
         TermKind::SwitchInt { targets, otherwise, .. } => {
             for &(_, b) in targets.iter() {
                 f(b);
@@ -2394,6 +2398,7 @@ pub fn for_succs(t: &TermKind, mut f: impl FnMut(Bb)) {
 pub fn succs(t: &TermKind) -> Vec<Bb> {
     match t {
         TermKind::Goto(b) => alloc::vec![*b],
+        TermKind::FalseEdge { real, imaginary } => alloc::vec![*real, *imaginary],
         TermKind::SwitchInt { targets, otherwise, .. } => {
             let mut v: Vec<Bb> = targets.iter().map(|&(_, b)| b).collect();
             v.push(*otherwise);
@@ -2409,6 +2414,10 @@ fn remap(t: &mut TermKind, map: &[u32]) {
     let m = |b: &mut Bb| b.0 = map[b.0 as usize];
     match t {
         TermKind::Goto(b) => m(b),
+        TermKind::FalseEdge { real, imaginary } => {
+            m(real);
+            m(imaginary);
+        }
         TermKind::SwitchInt { targets, otherwise, .. } => {
             for (_, b) in targets.iter_mut() {
                 m(b);

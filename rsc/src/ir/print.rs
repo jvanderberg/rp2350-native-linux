@@ -662,6 +662,13 @@ impl<'a> Printer<'a> {
                 self.s("goto -> ");
                 self.bb(*t);
             }
+            TermKind::FalseEdge { real, imaginary } => {
+                self.s("falseEdge -> [real: ");
+                self.bb(*real);
+                self.s(", imaginary: ");
+                self.bb(*imaginary);
+                self.s("]");
+            }
             TermKind::SwitchInt { discr, targets, otherwise } => {
                 self.s("switchInt(");
                 self.operand(b, discr);

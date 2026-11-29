@@ -79,7 +79,7 @@ pub fn stmt_events(s: &Stmt, f: &mut dyn FnMut(Local, Ev)) {
 
 pub fn term_events(t: &Terminator, f: &mut dyn FnMut(Local, Ev)) {
     match &t.kind {
-        TermKind::Goto(_) | TermKind::Unreachable => {}
+        TermKind::Goto(_) | TermKind::FalseEdge { .. } | TermKind::Unreachable => {}
         TermKind::Return => f(RETURN_PLACE, Ev::Use),
         TermKind::SwitchInt { discr, .. } => operand(discr, f),
         TermKind::Call { func, args, dest, .. } => {
@@ -106,6 +106,7 @@ pub fn term_events(t: &Terminator, f: &mut dyn FnMut(Local, Ev)) {
 pub fn successors(t: &Terminator) -> Vec<Bb> {
     match &t.kind {
         TermKind::Goto(b) | TermKind::Drop { target: b, .. } | TermKind::Assert { target: b, .. } => vec![*b],
+        TermKind::FalseEdge { real, .. } => vec![*real],
         TermKind::SwitchInt { targets, otherwise, .. } => {
             let mut v: Vec<Bb> = targets.iter().map(|&(_, b)| b).collect();
             v.push(*otherwise);

@@ -789,6 +789,18 @@ impl Parser {
         let t = if self.eat("goto") {
             self.expect("->");
             TermKind::Goto(self.bb())
+        } else if self.eat("falseEdge") {
+            self.expect("->");
+            self.expect("[");
+            self.expect("real");
+            self.expect(":");
+            let real = self.bb();
+            self.expect(",");
+            self.expect("imaginary");
+            self.expect(":");
+            let imaginary = self.bb();
+            self.expect("]");
+            TermKind::FalseEdge { real, imaginary }
         } else if self.eat("return") {
             TermKind::Return
         } else if self.eat("unreachable") {

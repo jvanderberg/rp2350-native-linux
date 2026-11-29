@@ -2574,6 +2574,8 @@ impl<'a, 't> Sel<'a, 't> {
     fn term(&mut self, t: &Terminator) -> R<()> {
         match &t.kind {
             TermKind::Goto(b) => self.goto(*b),
+            // borrowck's edge only (drop elaboration removes them)
+            TermKind::FalseEdge { real, .. } => self.goto(*real),
             TermKind::Drop { place, target } => {
                 self.drop_place(place)?;
                 self.goto(*target)
