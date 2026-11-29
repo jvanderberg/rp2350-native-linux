@@ -72,6 +72,18 @@ fn mem(b: &Body) -> usize {
 }
 
 #[test]
+fn false_edge_round_trip() {
+    // No source makes a FalseEdge yet (match lowering will): one put in.
+    let (_, _, bs) = corpus().into_iter().find(|(_, _, bs)| bs.iter().any(|b| b.blocks.len() > 2)).expect("a body");
+    let mut b = bs.into_iter().find(|b| b.blocks.len() > 2).unwrap();
+    b.blocks[0].term.kind = crate::ir::TermKind::FalseEdge { real: crate::ir::Bb(2), imaginary: crate::ir::Bb(1) };
+    let mut buf = Vec::new();
+    encode_body(&b, &mut buf);
+    let d = decode_body(&buf, &Remap::default()).expect("decodes");
+    assert_eq!(format!("{b:?}"), format!("{d:?}"));
+}
+
+#[test]
 fn corpus_round_trip() {
     let (mut bodies, mut stmts, mut enc, mut inmem) = (0usize, 0usize, 0usize, 0usize);
     let mut buf = Vec::new();

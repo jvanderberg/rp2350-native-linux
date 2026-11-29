@@ -2373,6 +2373,83 @@ fn c() -> () {
     );
 }
 
+#[test]
+fn false_edges() {
+    // match_cfg_fake_edges2: `let r = &mut y.1; match y { (false, true) =>
+    // {} (true, _) => drop(r), (false, _) => {} }`. The decision tree reads
+    // `y.1` only on the `y.0 == false` path, where `drop(r)` can't be
+    // reached; the false edge from arm 1's pre-binding block to arm 2's
+    // makes it reachable, so the read is E0503 (as rustc). Without the
+    // edge (`goto` instead): accepted.
+    let src = |edge: &str| {
+        format!(
+            "
+fn take(&mut bool);
+fn f(&mut (bool, bool)) -> () {{
+    user _2: &mut bool;
+    temp _3: ();
+    bb0: {{
+        _2 = &mut (*_1).1;
+        switchInt(copy (*_1).0) -> [0: bb1, otherwise: bb3];
+    }}
+    bb1: {{
+        switchInt(copy (*_1).1) -> [1: bb2, otherwise: bb5];      // READ
+    }}
+    bb2: {{
+        {edge}
+    }}
+    bb3: {{
+        _3 = take(move _2) -> bb6;
+    }}
+    bb4: {{
+        goto -> bb6;
+    }}
+    bb5: {{
+        goto -> bb6;
+    }}
+    bb6: {{
+        _0 = const ();
+        return;
+    }}
+}}"
+        )
+    };
+    let with = src("falseEdge -> [real: bb4, imaginary: bb3];");
+    assert_eq!(errors(&with, true).0, ["E0503@11"]);
+    let without = src("goto -> bb4;");
+    assert!(errors(&without, true).0.is_empty());
+}
+
+#[test]
+fn drop_use_label() {
+    // let w = W(&mut x); x = 2; (w dropped): E0506, the loan live only
+    // for the drop, labelled there as rustc's "borrow might be used here,
+    // when `w` is dropped ...".
+    let src = "
+drop struct W<'a> { &'a mut i32 }
+fn e() -> () {
+    user mut _1: i32;
+    user _2: W;
+    temp _3: &mut i32;
+    bb0: {
+        _1 = const 1;
+        _3 = &mut _1;
+        _2 = W { move _3 };
+        _1 = const 2;
+        drop(_2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}";
+    assert_eq!(errors(src, true).0, ["E0506@11"]);
+    assert_eq!(
+        notes(src),
+        ["borrow occurs here@9", "borrow might be used here, when the value is dropped and runs the `Drop` code for its type@12"]
+    );
+}
+
 // ---- generic bodies: `Param` types (M5) ----
 //
 // A generic body is checked once with its type parameters opaque: a `T`

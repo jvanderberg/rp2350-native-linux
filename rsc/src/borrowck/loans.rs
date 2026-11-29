@@ -34,6 +34,8 @@ struct Loans<'a, 'c> {
     marked: BitSet,
     /// The blocks that issue a loan.
     issuing: BitSet,
+    /// The drops (for the label of an error a drop causes).
+    drops: &'a [super::moves::DropSite],
 }
 
 impl Loans<'_, '_> {
@@ -263,6 +265,9 @@ impl Checker<'_, '_> {
             if let Some(q) = regions::return_use(cx, self.la.c, i) {
                 return (span(q), "returning this value requires that the borrow lasts for the function's lifetime");
             }
+        }
+        if let Some(q) = regions::drop_use(cx, self.la.c, &self.la.scopes.exits, self.la.drops, i, self.at) {
+            return (span(q), "borrow might be used here, when the value is dropped and runs the `Drop` code for its type");
         }
         (None, label)
     }
@@ -512,7 +517,7 @@ pub fn check(mut cx: Cx, rep: &mut Report, cfg: &Config, drops: &[super::moves::
     for l in &c.loans {
         issuing.insert(cx.cfg.locate(l.point as usize).0);
     }
-    let la = Loans { cx: &cx, c: &c, loans: &c.loans, scopes: &scopes, acts: &acts, off, by_local, marked, issuing };
+    let la = Loans { cx: &cx, c: &c, loans: &c.loans, scopes: &scopes, acts: &acts, off, by_local, marked, issuing, drops };
     let res = dataflow::iterate(&la, cx.body, &cx.cfg);
     lap(4, &mut t);
     let mut state = BitSet::new(2 * n);
