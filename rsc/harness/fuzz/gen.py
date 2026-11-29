@@ -2152,6 +2152,10 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                 (1, "flat_map"), (2 if k == "r" else 0, "copied"), (1, "peekable"), (1, "sidefx")]
         if k == "m":
             opts = [(1, "mutmap")]
+        if ' fx {:?}", ' in it.code and not self.known_triggers:
+            # known bug stepby-fold (G99): std-lite's StepBy has no fold, so its consumers take the
+            # first item by nth(0), core's by next(); only a printing map before it shows that
+            opts = [o for o in opts if o[1] != "step_by"]
         c = self.wpick(opts)
         if c == "mutmap":
             x = ctx.fresh("x")

@@ -2,7 +2,7 @@ class: wrong-output
 signature: fN it None / fN fx N
 seed: 9500383 --size 1.0 --m5 --clone --eq --ord --heap --conv --m7 --num --enums --io (gen.py of b119a9f)
 detail: line 1: want 'f0 it None', got 'f0 fx 23'
-Reduced (min.rs, seed 9500383) and by hand (repro.rs). Not gated: 1 in 1920.
+Reduced (min.rs, seed 9500383) and by hand (repro.rs). G99. gen.py makes no step_by after a printing map unless --known-triggers.
 --- oracle (class=0)
 f0 it None
 
