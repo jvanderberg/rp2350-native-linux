@@ -1137,6 +1137,15 @@ impl<'a> Ck<'a> {
 
     /// The types of `<..>` (lifetimes skipped), checked against `n`.
     fn angle_types(&mut self, ga: ast::GenericArgsId, n: usize, sp: Sp) -> Option<Vec<TyId>> {
+        self.angle_types_n(ga, n, sp, true)
+    }
+
+    /// As `angle_types`, at most `n` (a trait's, its defaults left out).
+    fn angle_types_upto(&mut self, ga: ast::GenericArgsId, n: usize, sp: Sp) -> Option<Vec<TyId>> {
+        self.angle_types_n(ga, n, sp, false)
+    }
+
+    fn angle_types_n(&mut self, ga: ast::GenericArgsId, n: usize, sp: Sp, exact: bool) -> Option<Vec<TyId>> {
         let ast::GenericArgs::Angle(l) = self.ast[ga] else {
             self.s.unsupported(self.file, sp, "parenthesized generic arguments");
             return None;
@@ -1152,7 +1161,7 @@ impl<'a> Ck<'a> {
                 }
             }
         }
-        if tys.len() != n {
+        if tys.len() > n || exact && tys.len() != n {
             let m = cat(&["wrong number of generic arguments: expected ", &crate::sema::num(n as u64), ", found ", &crate::sema::num(tys.len() as u64)]);
             self.err(sp, "E0107", m);
             return None;
@@ -1315,20 +1324,43 @@ impl<'a> Ck<'a> {
                         false
                     }
                 };
+                let is_eq = matches!(op, AB::Eq | AB::Ne);
+                // `==`, `!=`: PartialEq; `<` and friends: PartialOrd
+                let tr = if is_eq { self.s.peq_trait } else { self.s.pord_trait };
+                let ops = match op {
+                    AB::Eq => "==",
+                    AB::Ne => "!=",
+                    AB::Lt => "<",
+                    AB::Le => "<=",
+                    AB::Gt => ">",
+                    _ => ">=",
+                };
+                let no_op = |s: &mut Self, t: TyId| {
+                    let m = cat(&["binary operation `", ops, "` cannot be applied to type `", &s.tys(t), "`"]);
+                    s.err(sp, "E0369", m);
+                };
                 if !mixed && !self.unify(ta, tb) {
+                    // `s == "abc"`: a user `impl PartialEq<B> for A`
+                    if self.cmp_impl(tr, ta, tb) {
+                        return p.bool_;
+                    }
+                    // no `PartialEq<_>` for the left side at all: rustc's E0369
+                    if !self.cmp_any(tr, ta) {
+                        no_op(self, ta);
+                        return p.bool_;
+                    }
                     let m = cat(&["mismatched types: expected `", &self.tys(ta), "`, found `", &self.tys(tb), "`"]);
                     self.err(self.ast[b].sp, "E0308", m);
                     return p.bool_;
                 }
-                if !self.comparable(ta, op) {
-                    if !matches!(op, AB::Eq | AB::Ne) && self.comparable(ta, AB::Eq) {
-                        // tuples, arrays, slices and PartialOrd ADTs order
-                        // lexicographically in Rust
-                        self.s.unsupported(self.file, sp, "`<` and friends on compound types");
-                        return p.bool_;
+                if is_eq && !mixed || !is_eq && !self.comparable(ta, op) {
+                    if !self.cmp_ok(tr, sp, ta) {
+                        no_op(self, ta);
                     }
-                    let m = cat(&["binary operation `", if matches!(op, AB::Eq | AB::Ne) { "==" } else { "<" }, "` cannot be applied to type `", &self.tys(ta), "`"]);
-                    self.err(sp, "E0369", m);
+                    return p.bool_;
+                }
+                if !self.comparable(ta, op) {
+                    no_op(self, ta);
                 }
                 p.bool_
             }
@@ -1354,6 +1386,44 @@ impl<'a> Ck<'a> {
                 ta
             }
         }
+    }
+
+    /// Whether `t tr t` is defined (`tr` PartialEq or PartialOrd): a
+    /// scalar, else `t: tr<t>` (an impl, a bound, or compiler-known). With
+    /// inference variables left, an obligation, checked at the end.
+    fn cmp_ok(&mut self, tr: Option<u32>, sp: Sp, t: TyId) -> bool {
+        let st = self.sh(t);
+        if is_var(st) || matches!(self.kind_of(st), Some(TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char)) {
+            return true;
+        }
+        let Some(tr) = tr else { return self.comparable(t, AB::Eq) };
+        if self.inf.has_vars(&self.s.tcx, st) {
+            self.obligs.push((sp, t, tr, alloc::vec![t]));
+            return true;
+        }
+        let rt = self.inf.resolve(&mut self.s.tcx, st, st);
+        self.s.implements(rt, tr, &[rt], &self.env, self.copy)
+    }
+
+    /// Whether `a tr b` (different types) has an impl: `A: tr<B>`.
+    fn cmp_impl(&mut self, tr: Option<u32>, a: TyId, b: TyId) -> bool {
+        let Some(tr) = tr else { return false };
+        if self.inf.has_vars(&self.s.tcx, a) || self.inf.has_vars(&self.s.tcx, b) {
+            return false;
+        }
+        let (ra, rb) = (self.inf.resolve(&mut self.s.tcx, a, a), self.inf.resolve(&mut self.s.tcx, b, b));
+        self.s.implements(ra, tr, &[rb], &self.env, self.copy)
+    }
+
+    /// Whether `t` may be `tr<_>` for some right side: `t tr t`, or a user
+    /// impl whose Self may be `t`.
+    fn cmp_any(&mut self, tr: Option<u32>, t: TyId) -> bool {
+        let Some(trr) = tr else { return true };
+        let st = self.sh(t);
+        if self.inf.has_vars(&self.s.tcx, st) || self.cmp_ok(tr, Sp::default(), st) {
+            return true;
+        }
+        (0..self.s.impls.len()).any(|i| self.s.impls[i].tr == trr && self.may_match(self.s.impls[i].self_ty, st))
     }
 
     /// Whether `==` (or `<`) is defined on `t` in the subset.
@@ -2484,6 +2554,9 @@ impl<'a> Ck<'a> {
                     self.mismatch(sp, t, at);
                 }
             }
+            Def::Const(c) if self.s.consts[c.0 as usize].is_static => {
+                self.err(sp, "E0530", String::from("match bindings cannot shadow statics"));
+            }
             Def::Const(c) => {
                 self.t.pat_res[p.index()] = PRes::Const(c);
                 self.s.const_value(c);
@@ -2880,7 +2953,23 @@ impl<'a> Ck<'a> {
                         continue;
                     }
                 }
-                let hits: Vec<usize> = (0..self.s.impls.len()).filter(|&i| self.s.impls[i].tr == tr && self.may_match(self.s.impls[i].self_ty, st)).collect();
+                // the impls that may apply, by Self and by the trait's
+                // arguments (`PartialEq::eq(&a, &None)`: Rhs `Option<?T>`)
+                let hits: Vec<usize> = (0..self.s.impls.len())
+                    .filter(|&i| {
+                        let im = &self.s.impls[i];
+                        im.tr == tr && self.may_match(im.self_ty, st) && im.trait_args.iter().zip(args.iter()).all(|(&p, &a)| self.may_match(p, a))
+                    })
+                    .collect();
+                if hits.is_empty() && Some(tr) == self.s.peq_trait && args.len() == 1 && !self.inf.has_vars(&self.s.tcx, st) {
+                    // the compiler-known `PartialEq<Self>` (derived, tuples, ..)
+                    let rt = self.inf.resolve(&mut self.s.tcx, st, st);
+                    if self.s.implements(rt, tr, &[rt], &self.env, self.copy) {
+                        self.unify(args[0], t);
+                        progress = true;
+                    }
+                    continue;
+                }
                 if let [i] = hits[..] {
                     let n = self.s.impls[i].generics;
                     let iv: Vec<TyId> = (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect();
@@ -2953,12 +3042,15 @@ impl<'a> Ck<'a> {
             return out;
         }
         if is_var(st) {
-            // an integer or float literal's type: every such type is Copy,
-            // so Clone is compiler-known for it (`let x = 5; x.clone()`)
-            if matches!(self.inf.var_kind(st), Some(VarKind::Int | VarKind::Float)) {
-                if let Some(tr) = self.s.clone_trait {
+            // an integer or float literal's type: Clone, PartialEq and
+            // PartialOrd are compiler-known for every such type, Eq and Ord
+            // for the integers (`let x = 5; x.clone()`, `x.max(3)`)
+            let int = self.inf.var_kind(st) == Some(VarKind::Int);
+            if int || self.inf.var_kind(st) == Some(VarKind::Float) {
+                for (tr, rhs) in [(self.s.clone_trait, false), (self.s.peq_trait, true), (self.s.pord_trait, true), (if int { self.s.ord_trait } else { None }, false)] {
+                    let Some(tr) = tr else { continue };
                     if let Some(i) = self.s.traits[tr as usize].items.iter().position(|x| x.name == name) {
-                        out.push((tr, i as u32, None));
+                        out.push((tr, i as u32, if rhs { Some(alloc::vec![st]) } else { None }));
                     }
                 }
             }
@@ -2971,15 +3063,39 @@ impl<'a> Ck<'a> {
                 continue;
             }
             let mut hit = self.s.impls.iter().any(|im| im.tr == tr && self.may_match(im.self_ty, st));
-            if !hit && (self.s.traits[tr as usize].fmt.is_some() || Some(tr) == self.s.clone_trait) && !self.inf.has_vars(&self.s.tcx, st) {
+            let cmp = self.s.is_cmp_trait(tr);
+            let mut hint = None;
+            if !hit && (self.s.traits[tr as usize].fmt.is_some() || Some(tr) == self.s.clone_trait || cmp) && !self.inf.has_vars(&self.s.tcx, st) {
                 let t = self.inf.resolve(&mut self.s.tcx, st, st);
-                hit = self.s.select(t, tr, &[], &self.env, self.copy) == Some(super::traits::Sel::Builtin);
+                // PartialEq and PartialOrd at `Rhs = Self`
+                let args: Vec<TyId> = if self.s.traits[tr as usize].generics == 1 { alloc::vec![t] } else { Vec::new() };
+                hit = self.s.select(t, tr, &args, &self.env, self.copy) == Some(super::traits::Sel::Builtin);
+                if hit && !args.is_empty() {
+                    hint = Some(args);
+                }
+            } else if !hit && (cmp || Some(tr) == self.s.clone_trait) && self.derived_head(tr, st) {
+                // `Some(1).cmp(&None)`: a derived ADT, its arguments still
+                // inferred (the obligation checks them)
+                hit = true;
+                if self.s.traits[tr as usize].generics == 1 {
+                    hint = Some(alloc::vec![st]);
+                }
             }
             if hit {
-                out.push((tr, i as u32, None));
+                out.push((tr, i as u32, hint));
             }
         }
         out
+    }
+
+    /// Whether `t` is an ADT deriving `tr` (Clone or a comparison trait).
+    fn derived_head(&self, tr: u32, t: TyId) -> bool {
+        let Some(TyKind::Adt(a, _)) = self.kind_of(t) else { return false };
+        let info = &self.s.adtinfo[a.0 as usize];
+        let s = &self.s;
+        [(s.clone_trait, info.derive_clone), (s.peq_trait, info.derive_eq), (s.eq_trait, info.derive_total_eq), (s.pord_trait, info.derive_pord), (s.ord_trait, info.derive_ord)]
+            .iter()
+            .any(|&(x, on)| on && x == Some(tr))
     }
 
     /// Fresh type arguments `[Self, trait args, own]` for trait item
@@ -3020,10 +3136,46 @@ impl<'a> Ck<'a> {
     /// `Ty::item` / `T::item` / `Self::item`: a trait item of a type.
     fn type_relative(&mut self, e: ExprId, path: ast::PathId) -> Option<TyId> {
         let pa = self.ast[path];
-        if pa.qself.is_some() || pa.global {
+        if pa.global {
             return None;
         }
         let segs: Vec<ast::PathSeg> = self.ast.list(pa.segs).to_vec();
+        if let Some(qt) = pa.qself {
+            // `<T as Trait>::item` (a one-segment trait path), `<T>::item`
+            let q = pa.qpos as usize;
+            if segs.len() != q + 1 || q > 1 {
+                return None;
+            }
+            let ty = self.s.resolve_ty(self.ast, qt, self.scope, self.self_ty, self.file, Some(&mut self.inf));
+            let item = segs[q];
+            if q == 0 {
+                let cands = self.trait_cands(ty, item.name);
+                return self.trait_item_value(e, ty, item, cands);
+            }
+            let Some(Def::Trait(tr)) = self.s.lookup(self.scope, segs[0].name, Ns::Type) else { return None };
+            let Some(idx) = self.s.traits[tr as usize].items.iter().position(|x| x.name == item.name) else {
+                let m = cat(&["cannot find method or associated constant `", self.s.name(item.name), "` in trait `", self.s.name(segs[0].name), "`"]);
+                self.err(item.sp, "E0576", m);
+                return Some(self.err_ty());
+            };
+            let tg = self.s.traits[tr as usize].generics as usize;
+            let defaults = self.s.traits[tr as usize].self_defaults;
+            let given = match segs[0].args {
+                Some(ga) => self.angle_types_upto(ga, tg, segs[0].sp)?,
+                None => Vec::new(),
+            };
+            // missing trailing arguments: their `= Self` defaults, else inferred
+            let hint = if tg == 0 {
+                None
+            } else if (given.len()..tg).all(|j| defaults >> j & 1 != 0) {
+                Some((0..tg).map(|j| given.get(j).copied().unwrap_or(ty)).collect())
+            } else if given.is_empty() {
+                None
+            } else {
+                Some((0..tg).map(|j| given.get(j).copied().unwrap_or_else(|| self.inf.new_var(VarKind::Gen))).collect())
+            };
+            return self.trait_item_value(e, ty, item, alloc::vec![(tr, idx as u32, hint)]);
+        }
         let [s0, s1] = segs[..] else { return None };
         let ty = if s0.name == sym::SELF_UPPER {
             self.self_ty?
@@ -3042,6 +3194,11 @@ impl<'a> Ck<'a> {
             }
         };
         let cands = self.trait_cands(ty, s1.name);
+        self.trait_item_value(e, ty, s1, cands)
+    }
+
+    /// Path `e` as trait item `s1` of `ty`, one of `cands`.
+    fn trait_item_value(&mut self, e: ExprId, ty: TyId, s1: ast::PathSeg, cands: Vec<(u32, u32, Option<Vec<TyId>>)>) -> Option<TyId> {
         let (tr, idx, hint) = match cands.len() {
             0 => return None,
             1 => cands.into_iter().next()?,

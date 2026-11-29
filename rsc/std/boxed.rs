@@ -5,6 +5,8 @@
 
 use super::intrinsics::{align_of, forget, ptr_read, ptr_write, rs_alloc, rs_dealloc, size_of};
 use super::mem::drop;
+use super::clone::Clone;
+use super::cmp::PartialEq;
 
 pub struct Box<T> {
     ptr: *mut T,
@@ -48,3 +50,18 @@ impl<T> Drop for Box<T> {
         }
     }
 }
+
+impl<T: Clone> Clone for Box<T> {
+    fn clone(&self) -> Box<T> {
+        Box::new(Box::deref(self).clone())
+    }
+}
+
+impl<T: PartialEq> PartialEq for Box<T> {
+    fn eq(&self, other: &Box<T>) -> bool {
+        PartialEq::eq(Box::deref(self), Box::deref(other))
+    }
+}
+
+// `impl<T: Eq> Eq for Box<T> {}` waits for rsc: its supertrait check of a
+// generic impl rejects it (E0277), rustc doesn't.

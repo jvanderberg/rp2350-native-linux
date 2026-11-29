@@ -32,6 +32,15 @@ directory that builds nothing.
   `impl<'a> Parser<'a>`) move from M6 to M3 (2026-11-28), treated as
   covariant (section 5.5); the type contract is `AdtRegions` in
   `rsc/src/ty.rs`.
+- Moves out of a `Box` (`let v = *b`, `match *node`, field moves through a
+  Box) come in M5, as step 5b after step 5's traits and before M6
+  (2026-11-28): `*b` becomes a real place, with move paths, drop
+  elaboration for a partly moved Box, and a free-only glue. Until then rsc
+  reports them as not supported.
+- Board text budget (2026-11-28, at 570 KiB of 768 after PartialOrd/Ord):
+  the rest of M5 (associated types, Deref/Index, Default, From/Into, Box
+  moves) gets about 25 KiB; M6 gets the remaining ~170 KiB. Reserves: v0 off
+  the board build (~21 KiB) and a second text audit at the end of M5.
 
 ## 1. Recommendation: the backend
 

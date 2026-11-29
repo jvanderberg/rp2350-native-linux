@@ -1,0 +1,27 @@
+true false true
+Less Some(Greater) None
+9 2 3
+Greater true Hearts
+None false false false
+Some(Less) Some(Equal)
+true false true true
+Less Greater
+true false
+true Less Some(Greater)
+true
+C(1) Greater
+true true
+Greater
+true
+Len::lt
+false true
+true Some(Greater)
+true true
+9 1.5 x
+[Dot, C(2), C(9), R { w: 1, h: 1 }]
+[(1, 'z'), (2, 'a'), (2, 'b')]
+equal greater
+Less Greater
+true true false
+true false
+false

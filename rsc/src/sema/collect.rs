@@ -59,6 +59,8 @@ pub struct Pending {
 pub struct ImplLts {
     names: Vec<Sym>,
     bounds: Vec<(u32, u32)>,
+    /// Its type parameters' `T: 'a` bounds (SigRegions::param_bounds).
+    tbounds: Vec<(u32, u32)>,
     /// The region slots of the self type, for `self` and `Self`.
     self_slots: Vec<u32>,
 }
@@ -102,8 +104,18 @@ impl Sema {
         self.init_std(ast);
         let mut pend = Pending::default();
         let items: Vec<ItemId> = ast.list(pf.items).to_vec();
+        let a0 = self.tcx.adts.len();
+        let c0 = self.consts.len();
         self.define_items(ast, &items, root_scope, "", pf.file, false, &mut pend);
         self.finish_items(ast, &mut pend);
+        self.check_derives(a0);
+        // a static is evaluated (and its errors reported) used or not, as
+        // rustc does; its data is made on first use
+        for c in c0..self.consts.len() {
+            if self.consts[c].is_static {
+                self.const_value(ConstId(c as u32));
+            }
+        }
         // fn main
         let main = self.sy.intern(b"main");
         match self.lookup_in(root_scope, main, Ns::Value) {
@@ -180,6 +192,9 @@ impl Sema {
             self.define(std_sc, name, Ns::Type, Def::Mod(m), f, sp);
             let items: Vec<ItemId> = ast.list(items).to_vec();
             self.define_items(ast, &items, sc, &path, file, false, &mut pend);
+            if n == "prelude" {
+                self.std_prelude = Some(sc);
+            }
         }
         // the lang items std-lite declares
         let item = |s: &mut Sema, m: &[u8], n: &[u8], ns: Ns| -> Option<Def> {
@@ -245,7 +260,7 @@ impl Sema {
         for (n, w) in [("Display", FmtTrait::Display), ("Debug", FmtTrait::Debug)] {
             let name = self.sy.intern(n.as_bytes());
             let t = self.traits.len() as u32;
-            self.traits.push(TraitInfo { name, generics: 0, items: Vec::new(), supers: Vec::new(), fmt: Some(w), file: f, sp });
+            self.traits.push(TraitInfo { name, generics: 0, items: Vec::new(), supers: Vec::new(), fmt: Some(w), self_defaults: 0, file: f, sp });
             self.define(fmt_sc, name, Ns::Type, Def::Trait(t), f, sp);
             let self_t = self.ty(TyKind::Param(0));
             let params = alloc::vec![self.ty(TyKind::Ref(Mutbl::Not, self_t)), self.ty(TyKind::Ref(Mutbl::Mut, ft))];
@@ -272,7 +287,7 @@ impl Sema {
         let dname = self.sy.intern(b"Drop");
         let dropn = self.sy.intern(b"drop");
         let t = self.traits.len() as u32;
-        self.traits.push(TraitInfo { name: dname, generics: 0, items: Vec::new(), supers: Vec::new(), fmt: None, file: f, sp });
+        self.traits.push(TraitInfo { name: dname, generics: 0, items: Vec::new(), supers: Vec::new(), fmt: None, self_defaults: 0, file: f, sp });
         self.drop_trait = t;
         for sc in [ops_sc, pre] {
             self.define(sc, dname, Ns::Type, Def::Trait(t), f, sp);
@@ -304,11 +319,19 @@ impl Sema {
                 }
             }
         }
-        // std::clone::Clone, in the prelude
-        if let Some(Def::Trait(t)) = item(self, b"clone", b"Clone", Ns::Type) {
-            self.clone_trait = Some(t);
-            let n = self.sy.intern(b"Clone");
-            self.define(pre, n, Ns::Type, Def::Trait(t), f, sp);
+        // the compiler-bound traits, in the prelude
+        for (m, n) in [(&b"clone"[..], &b"Clone"[..]), (b"cmp", b"PartialEq"), (b"cmp", b"Eq"), (b"cmp", b"PartialOrd"), (b"cmp", b"Ord")] {
+            if let Some(Def::Trait(t)) = item(self, m, n, Ns::Type) {
+                match n {
+                    b"Clone" => self.clone_trait = Some(t),
+                    b"PartialEq" => self.peq_trait = Some(t),
+                    b"Eq" => self.eq_trait = Some(t),
+                    b"PartialOrd" => self.pord_trait = Some(t),
+                    _ => self.ord_trait = Some(t),
+                }
+                let s = self.sy.intern(n);
+                self.define(pre, s, Ns::Type, Def::Trait(t), f, sp);
+            }
         }
         let pn = self.sy.intern(b"prelude");
         if let Some(Def::Mod(pm)) = self.lookup_in(std_sc, pn, Ns::Type) {
@@ -319,10 +342,96 @@ impl Sema {
                 }
             }
         }
+        if let Some(Def::Adt(a)) = item(self, b"cmp", b"Ordering", Ns::Type) {
+            self.ordering = Some(a);
+        }
         // `drop(x)` is a builder intrinsic (std::mem::drop's body is `{}`)
         if let Some(Def::Fn(md)) = item(self, b"mem", b"drop", Ns::Value) {
             self.mem_drop = Some(md);
         }
+    }
+
+    /// The derived impls' requirements, as rustc checks them where the
+    /// type is defined: each field's type implements the trait, and the
+    /// type its supertraits (PartialOrd and Eq: PartialEq; Ord: Eq and
+    /// PartialOrd), the ADT's parameters assumed to (derive's bounds).
+    /// PartialEq's fields: E0369; the rest E0277.
+    fn check_derives(&mut self, a0: usize) {
+        let (peq, eq, pord, ord) = (self.peq_trait, self.eq_trait, self.pord_trait, self.ord_trait);
+        for a in a0..self.tcx.adts.len() {
+            let info = &self.adtinfo[a];
+            let n = info.params;
+            let copy = info.copy_params;
+            // (derived, its trait, the supertraits it needs of the type)
+            let list = [
+                (info.derive_clone, self.clone_trait, [None, None]),
+                (info.derive_eq, peq, [None, None]),
+                (info.derive_total_eq, eq, [peq, None]),
+                (info.derive_pord, pord, [peq, None]),
+                (info.derive_ord, ord, [eq, pord]),
+            ];
+            let want: Vec<(u32, [Option<u32>; 2])> = list.iter().filter_map(|&(on, tr, sup)| if on { tr.map(|t| (t, sup)) } else { None }).collect();
+            if want.is_empty() {
+                continue;
+            }
+            let (file, sp) = (self.tcx.adts[a].file, self.tcx.adts[a].span);
+            let args: Vec<TyId> = (0..n).map(|i| self.ty(TyKind::Param(i))).collect();
+            let me = self.ty(TyKind::Adt(AdtId(a as u32), args.clone()));
+            let fts: Vec<TyId> = {
+                let def = &self.tcx.adts[a];
+                let mut out = Vec::new();
+                for (v, vd) in def.variants.iter().enumerate() {
+                    for i in 0..vd.fields.len() {
+                        out.push((v as u32, i as u32));
+                    }
+                }
+                out.into_iter().map(|(v, i)| self.tcx.field_ty(AdtId(a as u32), &args, v, i)).collect()
+            };
+            for (tr, sup) in want {
+                // derive's `T: Trait` bounds (and their supertraits)
+                let mut env: Vec<Bound> = Vec::new();
+                for &p in args.iter() {
+                    for t in core::iter::once(tr).chain(sup.into_iter().flatten()) {
+                        env.push(Bound { ty: p, tr: t, args: self.rhs_self(t, p) });
+                    }
+                }
+                for st in sup.into_iter().flatten() {
+                    let sa = self.rhs_self(st, me);
+                    if self.select(me, st, &sa, &env, copy).is_none() {
+                        let m = self.unmet(me, st);
+                        self.error(file, sp, Some("E0277"), m);
+                    }
+                }
+                for &ft in fts.iter() {
+                    let fa = self.rhs_self(tr, ft);
+                    if self.select(ft, tr, &fa, &env, copy).is_some() {
+                        continue;
+                    }
+                    if Some(tr) == peq {
+                        let m = cat(&["binary operation `==` cannot be applied to type `", &self.ty_str(ft), "`"]);
+                        self.error(file, sp, Some("E0369"), m);
+                    } else {
+                        let m = self.unmet(ft, tr);
+                        self.error(file, sp, Some("E0277"), m);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    /// A comparison trait's `Rhs = Self` argument (`[t]`), else none.
+    fn rhs_self(&self, tr: u32, t: TyId) -> Vec<TyId> {
+        if self.traits[tr as usize].generics == 1 { alloc::vec![t] } else { Vec::new() }
+    }
+
+    /// rustc's E0277 message for `t: tr` unmet.
+    fn unmet(&mut self, t: TyId, tr: u32) -> String {
+        let ts = self.ty_str(t);
+        if Some(tr) == self.peq_trait || Some(tr) == self.pord_trait {
+            return cat(&["can't compare `", &ts, "` with `", &ts, "`"]);
+        }
+        cat(&["the trait bound `", &ts, ": ", self.sy.str(self.traits[tr as usize].name), "` is not satisfied"])
     }
 
     /// A synthetic struct for the runtime records the IR builds.
@@ -340,7 +449,7 @@ impl Sema {
             file: FileId(0),
             generics: 0,
         });
-        self.adtinfo.push(AdtInfo { derive_debug: false, derive_eq: false, derive_clone: false, ctors: alloc::vec![CtorKind::Named], params: 0, lifetimes: 0, copy_params: 0 });
+        self.adtinfo.push(AdtInfo { derive_debug: false, derive_eq: false, derive_clone: false, derive_total_eq: false, derive_pord: false, derive_ord: false, ctors: alloc::vec![CtorKind::Named], params: 0, lifetimes: 0, copy_params: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }
 
@@ -524,6 +633,7 @@ impl Sema {
                 ItemKind::Const(_, body) | ItemKind::Static(Mutability::Not, _, body) => {
                     let name = item.name.unwrap_or(sym::UNDERSCORE);
                     let c = self.new_const(ast, name, body, file, scope, None, sp);
+                    self.consts[c.0 as usize].is_static = matches!(item.kind, ItemKind::Static(..));
                     self.define(scope, name, Ns::Value, Def::Const(c), file, sp);
                     pend.consts.push((it, c, scope, None));
                 }
@@ -567,7 +677,7 @@ impl Sema {
                     }
                     let name = item.name.unwrap_or(sym::UNDERSCORE);
                     let t = self.traits.len() as u32;
-                    self.traits.push(TraitInfo { name, generics: 0, items: Vec::new(), supers: Vec::new(), fmt: None, file, sp });
+                    self.traits.push(TraitInfo { name, generics: 0, items: Vec::new(), supers: Vec::new(), fmt: None, self_defaults: 0, file, sp });
                     self.define(scope, name, Ns::Type, Def::Trait(t), file, sp);
                     pend.traits.push((it, t, scope, String::from(prefix)));
                 }
@@ -614,7 +724,9 @@ impl Sema {
                         self.define(sc, gp.name, Ns::Type, Def::Prim(t), file, gp.sp);
                     }
                     names.push((gp.name, idx));
-                    if default.is_some() {
+                    // (a trait's own `= Self` defaults: trait_header's)
+                    let trait_own = base == 1 && traits_ok && self_ty.is_some_and(|t| matches!(*self.kind(t), TyKind::Param(0)));
+                    if default.is_some() && !trait_own {
                         self.unsupported(file, gp.sp, "a default for a type parameter");
                     }
                     pending.push((idx, bounds, gp.sp));
@@ -638,7 +750,14 @@ impl Sema {
                         let segs = ast.list(ast[p].segs);
                         match segs {
                             [s] if s.args.is_none() && s.name == sym::SELF_UPPER => self_ty.filter(|&st| matches!(*self.kind(st), TyKind::Param(_))),
-                            [s] if s.args.is_none() => names.iter().find(|x| x.0 == s.name).map(|x| self.ty(TyKind::Param(x.1))),
+                            [s] if s.args.is_none() => match names.iter().find(|x| x.0 == s.name) {
+                                Some(x) => Some(self.ty(TyKind::Param(x.1))),
+                                // an enclosing impl's parameter (`where A: 'static`)
+                                None => match self.lookup(sc, s.name, Ns::Type) {
+                                    Some(Def::Prim(t)) if matches!(*self.kind(t), TyKind::Param(_)) => Some(t),
+                                    _ => None,
+                                },
+                            },
                             _ => None,
                         }
                     }
@@ -658,7 +777,7 @@ impl Sema {
     /// The bounds on type `t` (a `Param`): its Copy bit (the return value;
     /// `Sized` is implied) and its trait bounds, into `out`.
     #[allow(clippy::too_many_arguments)]
-    fn param_bounds(&mut self, ast: &Ast, bounds: ast::List<ast::Bound>, t: TyId, sc: ScopeId, self_ty: Option<TyId>, traits_ok: bool, file: FileId, sp: Sp, out: &mut Vec<Bound>) -> u64 {
+    fn param_bounds(&mut self, ast: &Ast, bounds: ast::List<ast::Bound>, t: TyId, sc: ScopeId, self_ty: Option<TyId>, traits_ok: bool, file: FileId, _sp: Sp, out: &mut Vec<Bound>) -> u64 {
         let mut bits = 0u64;
         for b in ast.list(bounds).to_vec() {
             let ast::Bound::Trait(hr, maybe, path) = b else { continue };
@@ -667,10 +786,10 @@ impl Sema {
                 continue;
             }
             if maybe {
-                self.unsupported(file, sp, "a `?Sized` bound");
+                // `?Sized`: rsc doesn't track sizedness
                 continue;
             }
-            match self.trait_ref(ast, path, sc, self_ty, file) {
+            match self.trait_ref_for(ast, path, sc, self_ty, Some(t), file) {
                 Some((COPY, _)) => {
                     if let TyKind::Param(n) = *self.kind(t) {
                         if n < 64 {
@@ -698,6 +817,12 @@ impl Sema {
     /// The trait a bound or an impl names, with its arguments: `COPY` and
     /// `SIZED` for the built-in markers. Reports E0404, E0405 and E0107.
     pub fn trait_ref(&mut self, ast: &Ast, path: PathId, sc: ScopeId, self_ty: Option<TyId>, file: FileId) -> Option<(u32, Vec<TyId>)> {
+        self.trait_ref_for(ast, path, sc, self_ty, self_ty, file)
+    }
+
+    /// As `trait_ref`, `for_ty` being the type it is a bound on (or the
+    /// impl's self type): the value of its `= Self` defaults.
+    pub fn trait_ref_for(&mut self, ast: &Ast, path: PathId, sc: ScopeId, self_ty: Option<TyId>, for_ty: Option<TyId>, file: FileId) -> Option<(u32, Vec<TyId>)> {
         let segs = ast.list(ast[path].segs);
         let last = *segs.last()?;
         let psp = ast.path_sp(path);
@@ -753,6 +878,14 @@ impl Sema {
                 }
             }
         }
+        // `PartialEq` for `PartialEq<Self>`
+        let defs = self.traits[tr as usize].self_defaults;
+        while args.len() < want && defs & (1u64 << args.len()) != 0 {
+            match for_ty {
+                Some(t) => args.push(t),
+                None => break,
+            }
+        }
         if args.len() != want {
             let m = cat(&["wrong number of generic arguments: expected ", &num(want as u64), ", found ", &num(args.len() as u64)]);
             self.error(file, psp, Some("E0107"), m);
@@ -796,7 +929,7 @@ impl Sema {
     #[allow(clippy::too_many_arguments)]
     fn new_adt(&mut self, ast: &Ast, it: ItemId, name: Sym, kind: AdtKind, vs: Vec<(Sym, i64)>, ctors: Vec<CtorKind>, file: FileId) -> AdtId {
         let item = ast[it];
-        let (mut debug, mut copy, mut eq, mut clone) = (false, false, false, false);
+        let (mut debug, mut copy, mut eq, mut clone, mut total, mut pord, mut ord) = (false, false, false, false, false, false, false);
         for a in ast.list(item.attrs) {
             if let AttrKind::Normal { meta: Some(m), .. } = a.kind {
                 if let Meta::List(p, list) = ast[m] {
@@ -810,6 +943,9 @@ impl Sema {
                                         b"Copy" => copy = true,
                                         b"PartialEq" => eq = true,
                                         b"Clone" => clone = true,
+                                        b"Eq" => total = true,
+                                        b"PartialOrd" => pord = true,
+                                        b"Ord" => ord = true,
                                         _ => {}
                                     }
                                 }
@@ -821,7 +957,7 @@ impl Sema {
         }
         let variants = vs.into_iter().map(|(n, d)| VariantDef { name: n, fields: Vec::new(), discr: d }).collect();
         self.tcx.adts.push(AdtDef { name, kind, variants, is_copy: copy, has_drop: false, drop_fn: None, span: item.sp, file, generics: 0 });
-        self.adtinfo.push(AdtInfo { derive_debug: debug, derive_eq: eq, derive_clone: clone, ctors, params: 0, lifetimes: 0, copy_params: 0 });
+        self.adtinfo.push(AdtInfo { derive_debug: debug, derive_eq: eq, derive_clone: clone, derive_total_eq: total, derive_pord: pord, derive_ord: ord, ctors, params: 0, lifetimes: 0, copy_params: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }
 
@@ -838,7 +974,7 @@ impl Sema {
             self.error(file, sp, None, String::from("a constant needs a value"));
         }
         let unit = self.p.unit;
-        self.consts.push(ConstInfo { name, ty: unit, body, file, scope, self_ty, val: CState::Todo, sp });
+        self.consts.push(ConstInfo { name, ty: unit, body, file, scope, self_ty, val: CState::Todo, sp, is_static: false, data: None });
         ConstId(self.consts.len() as u32 - 1)
     }
 
@@ -1059,6 +1195,19 @@ impl Sema {
         let self_t = self.ty(TyKind::Param(0));
         let (tsc, n, tcopy, tbounds) = self.type_params(ast, td.generics, sc, 1, Some(self_t), true, file);
         self.traits[t as usize].generics = n;
+        let mut i = 0u32;
+        for gp in ast.list(ast.generics(td.generics).params) {
+            let ast::GenericParamKind::Type(_, def) = gp.kind else { continue };
+            if let Some(d) = def {
+                let is_self = matches!(ast[d].kind, ast::TyKind::Path(p) if { let s = ast.list(ast[p].segs); s.len() == 1 && s[0].name == sym::SELF_UPPER });
+                if is_self && i < 64 {
+                    self.traits[t as usize].self_defaults |= 1u64 << i;
+                } else {
+                    self.unsupported(file, gp.sp, "a default type parameter other than `Self`");
+                }
+            }
+            i += 1;
+        }
         let mut supers = Vec::new();
         let scopy = self.param_bounds(ast, td.supertraits, self_t, tsc, Some(self_t), true, file, item.sp, &mut supers);
         if supers.iter().any(|b| b.tr == t) {
@@ -1163,7 +1312,7 @@ impl Sema {
         let pre = cat(&[prefix, &tyname, ".", &tname, "."]);
         let nitems = self.traits[tr as usize].items.len();
         let mut methods: Vec<Option<FnId>> = alloc::vec![None; nitems];
-        let il = self.impl_lts(ast, im.generics, im.self_ty, self_ty, file, pend);
+        let il = self.impl_lts(ast, im.generics, im.self_ty, self_ty, isc, file, pend);
         let mut dargs = alloc::vec![self_ty];
         dargs.extend_from_slice(&targs);
         for &sub in ast.list(im.items) {
@@ -1296,7 +1445,7 @@ impl Sema {
         };
         let tname = String::from(self.sy.str(self.tcx.adt(adt).name));
         let pre = cat(&[prefix, &tname, "."]);
-        let il = self.impl_lts(ast, im.generics, im.self_ty, self_ty, file, pend);
+        let il = self.impl_lts(ast, im.generics, im.self_ty, self_ty, sc, file, pend);
         for &sub in ast.list(im.items) {
             let si = ast[sub];
             let name = si.name.unwrap_or(sym::UNDERSCORE);
@@ -1721,17 +1870,19 @@ impl Sema {
 
     /// The lifetimes of an impl (`impl<'a> Parser<'a>`, `impl Parser<'_>`),
     /// for its methods' signatures; None if it has none.
-    fn impl_lts(&mut self, ast: &Ast, g: Option<ast::GenericsId>, ast_self: ast::TyId, self_ty: TyId, file: FileId, pend: &mut Pending) -> Option<u32> {
+    #[allow(clippy::too_many_arguments)]
+    fn impl_lts(&mut self, ast: &Ast, g: Option<ast::GenericsId>, ast_self: ast::TyId, self_ty: TyId, sc: ScopeId, file: FileId, pend: &mut Pending) -> Option<u32> {
         let mut names = Vec::new();
         let bounds = self.lt_params(ast, g, &mut names, file);
+        let tbounds = self.type_outlives(ast, g, &names, sc, file);
         let mut cx = Lts { names: &names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Input, self_slots: &[] };
         self.lt_walk(ast, ast_self, self_ty, &mut cx, file);
-        if cx.count == 0 && cx.refs.is_empty() {
+        if cx.count == 0 && cx.refs.is_empty() && tbounds.is_empty() {
             return None;
         }
         let (count, self_slots) = (cx.count, cx.refs);
         names.resize(count as usize, sym::ANON_LT);
-        pend.impl_lts.push(ImplLts { names, bounds, self_slots });
+        pend.impl_lts.push(ImplLts { names, bounds, tbounds, self_slots });
         Some(pend.impl_lts.len() as u32 - 1)
     }
 
@@ -1743,6 +1894,17 @@ impl Sema {
         let mut bounds = il.map(|i| i.bounds.clone()).unwrap_or_default();
         let own = self.lt_params(ast, decl.generics, &mut names, file);
         bounds.extend(own);
+        // `T: 'a`: the impl's, then the fn's own (numbered after the impl's)
+        let fsc = self.fninfo[f.0 as usize].scope;
+        let mut all = il.map(|i| i.tbounds.clone()).unwrap_or_default();
+        all.extend(self.type_outlives(ast, decl.generics, &names, fsc, file));
+        // sorted, no duplicates (an insertion: a sort would add ~2 KiB)
+        let mut param_bounds: Vec<(u32, u32)> = Vec::new();
+        for x in all {
+            if let Err(i) = param_bounds.binary_search(&x) {
+                param_bounds.insert(i, x);
+            }
+        }
         let self_slots: &[u32] = il.map(|i| &i.self_slots[..]).unwrap_or(&[]);
         let mut cx = Lts { names: &names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Input, self_slots };
         // `self` and `Self` carry the impl's lifetimes, which (as in rustc)
@@ -1785,8 +1947,56 @@ impl Sema {
             let self_slots = self_slots.to_vec();
             self.fninfo[f.0 as usize].lts = Some(alloc::boxed::Box::new(FnLts { names, self_slots }));
         }
-        // param_bounds: sema fills them (E, after statics)
-        Some(crate::ty::SigRegions { count, refs, bounds, elided, param_bounds: Vec::new() })
+        Some(crate::ty::SigRegions { count, refs, bounds, elided, param_bounds })
+    }
+
+    /// The `T: 'a` bounds of generics `g` (on the parameters and in `where`
+    /// clauses), as (n, a): `n` the parameter's number (`Param(n)`, named
+    /// in scope `sc`), `a` the lifetime's index in `lts` (+1; 0 for
+    /// `'static`).
+    fn type_outlives(&mut self, ast: &Ast, g: Option<ast::GenericsId>, lts: &[Sym], sc: ScopeId, file: FileId) -> Vec<(u32, u32)> {
+        use crate::syntax::ast::{Bound, GenericParamKind, WherePred};
+        let g = ast.generics(g);
+        let param = |s: &Self, n: Sym| match s.lookup(sc, n, Ns::Type) {
+            Some(Def::Prim(t)) => match *s.kind(t) {
+                TyKind::Param(i) => Some(i),
+                _ => None,
+            },
+            _ => None,
+        };
+        let tps: Vec<(u32, ast::List<Bound>, Sp)> = ast.list(g.params).iter().filter_map(|gp| match gp.kind {
+            GenericParamKind::Type(bs, _) => param(self, gp.name).map(|i| (i, bs, gp.sp)),
+            _ => None,
+        }).collect();
+        let mut out = Vec::new();
+        // `hr`: a `for<'a>` binder's lifetimes; `for<'a> T: 'a` is `T: 'static`
+        let mut add = |s: &mut Self, n: u32, bs: ast::List<Bound>, hr: ast::List<ast::GenericParam>, sp: Sp| {
+            for b in ast.list(bs) {
+                if let Bound::Lifetime(l) = *b {
+                    let bound = ast.list(hr).iter().any(|gp| gp.name == l);
+                    let a = if l == sym::STATIC_LT || bound { Some(0) } else { lts.iter().rposition(|&x| x == l).map(|i| i as u32 + 1) };
+                    match a {
+                        Some(a) => out.push((n, a)),
+                        None => s.undeclared_lt(file, sp, l),
+                    }
+                }
+            }
+        };
+        for &(i, bs, sp) in tps.iter() {
+            add(self, i, bs, ast::List::EMPTY, sp);
+        }
+        for wp in ast.list(g.preds) {
+            if let WherePred::Bound(hr, t, bs, sp) = *wp {
+                if let ast::TyKind::Path(p) = ast[t].kind {
+                    if let [s] = ast.list(ast[p].segs) {
+                        if let Some(i) = param(self, s.name) {
+                            add(self, i, bs, hr, sp);
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// The field types of a struct or enum: E0106 for an elided lifetime,

@@ -229,7 +229,7 @@ fn main() { println!(\"{} {:?} {:>4}\", P(1), P(2), P(3)); }";
     assert_eq!(codes(&with("#[derive(Debug)] struct S; impl fmt::Debug for S { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Ok(()) } }")), ["E0119"]);
     assert_eq!(codes(&with("struct S; impl Display for S { fn fmt(&self, f: &mut Formatter) -> i32 { 0 } }")), ["E0053"]);
     assert_eq!(codes(&with("struct S; impl Clone for S { fn clone(&self) -> S { S } }")), Vec::<String>::new());
-    assert_eq!(codes(&with("struct S; impl PartialOrd for S {}")), ["-"]);
+    assert_eq!(codes(&with("struct S; impl PartialOrd for S {}")), ["E0046", "E0277"]);
     assert_eq!(codes(&with("fn f(x: i32) { write!(x, \"a\"); }")), ["-"]);
     assert_eq!(codes("use std::collections::HashMap; fn main() {}"), ["-"]);
     assert_eq!(codes("struct S; fn main() { println!(\"{}\", S); }"), ["E0277"]);
@@ -452,7 +452,7 @@ fn main() {
         assert!(errs.is_empty(), "{}:\n{}{}", c.tcx.func(b.func).symbol, show(&errs), crate::ir::print::print_body(&c.tcx, &c.sy, b));
     }
     assert_eq!(codes("struct N; #[derive(PartialEq)] struct S { n: N } fn main() { let a = S { n: N }; let b = a == S { n: N }; }"), ["E0369"]);
-    assert_eq!(codes("fn main() { let a = (1, 2); let b = a < (1, 3); }"), ["-"]);
+    assert!(codes("fn main() { let a = (1, 2); let b = a < (1, 3); }").is_empty());
     // slices against arrays, either way round
     assert_eq!(codes("fn main() { let v = [1, 2]; let b = &v[..0] == &[]; let c = &[1, 2] != &v[..]; }"), Vec::<String>::new());
     // turbofish on variants
@@ -805,8 +805,9 @@ fn vec_macro_and_lazy_std() {
         assert!(t.contains(f), "no {f} in:\n{t}");
     }
     assert!(!t.contains("fn rs.std.vec.Vec.pop"), "an unused std fn was built:\n{t}");
-    // (String is Clone once std-lite has its impl)
-    assert_eq!(codes("fn main() { let s = vec![String::new(); 3]; }"), ["E0277"]);
+    // String is Clone (std-lite's impl); a type that isn't, an error
+    assert_eq!(codes("fn main() { let s = vec![String::new(); 3]; }"), Vec::<String>::new());
+    assert_eq!(codes("struct N; fn main() { let s = vec![N; 3]; }"), ["E0277"]);
     assert_eq!(codes("fn main() { let v: Vec<u8> = vec![1u16]; }"), ["E0308"]);
 }
 
@@ -979,6 +980,27 @@ fn main() { let x = 5; let _y = x.clone(); let d = D { w: W { v: 1 }, t: (2, 'c'
     assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
 }
 
+#[test]
+fn eq_traits_errors() {
+    // derive's requirements are checked where the type is defined
+    assert_eq!(codes("#[derive(PartialEq, Eq)] struct S { x: f32 } fn main() {}"), ["E0277"]);
+    assert_eq!(codes("struct N; #[derive(PartialEq)] struct S { n: N } fn main() {}"), ["E0369"]);
+    assert_eq!(codes("struct N; #[derive(Clone)] enum E { A(N) } fn main() {}"), ["E0277"]);
+    assert!(codes("#[derive(PartialEq, Eq, Clone)] struct P<T> { a: T, b: (T, u8), c: [T; 2] } fn main() {}").is_empty());
+    // `==` needs PartialEq; Eq is never implemented for floats
+    assert_eq!(codes("struct S; fn main() { let _ = S == S; }"), ["E0369"]);
+    assert_eq!(codes("fn f<T: Eq>(_: T) {} fn main() { f(1.0f64); }"), ["E0277"]);
+    assert_eq!(codes("fn f<T>(a: T, b: T) -> bool { a == b } fn main() {}"), ["E0369"]);
+    assert!(codes("fn f<T: PartialEq>(a: T, b: T) -> bool { a == b } fn main() { f((1u8, 2.5f32), (1, 2.5)); }").is_empty());
+    // cross-type: `PartialEq<Rhs>` with Rhs other than Self
+    let cross = "struct M(u32); struct F(u32);
+impl PartialEq<F> for M { fn eq(&self, o: &F) -> bool { self.0 == o.0 * 3 } }
+fn main() { let _ = M(3) == F(1); ";
+    assert!(codes(&[cross, "}"].concat()).is_empty());
+    assert_eq!(codes(&[cross, "let _ = F(1) == M(3); }"].concat()), ["E0369"]);
+    assert_eq!(codes("#[derive(PartialEq)] struct F(u32); struct M(u32); fn main() { let _ = F(1) == M(3); }"), ["E0308"]);
+}
+
 /// `/` and `%` by a constant: a nonzero divisor has no zero check, and a
 /// signed one other than -1 no overflow check; -1 and a variable divisor
 /// keep theirs.
@@ -1006,4 +1028,172 @@ fn main() { let _ = half(1) + rem2(1) + neg(1) + var(1, 1); let _ = uhalf(1); le
     assert!(b.contains("Overflow(Div)") && b.contains("DivByZero"), "var:\n{}", b);
     let b = fn_ir(&t, "uvar");
     assert!(b.contains("RemByZero") && !b.contains("Overflow(Rem)"), "uvar:\n{}", b);
+}
+
+#[test]
+fn statics_are_places() {
+    // a use is `*_t`, `_t` the static's data address (DataDef::Static)
+    let t = ir("struct B { a: u32, s: &'static str }
+static X: B = B { a: 5, s: \"hi\" };
+enum E { P { w: u8 }, Q(u16) }
+static Y: E = E::P { w: 3 };
+static Z: E = E::Q(9);
+fn main() { let r: &'static u32 = &X.a; let _ = *r + X.a; let _ = &Y; let _ = &Z; }");
+    assert!(t.contains("_2 = const &static B = (0x5, \"hi\");\n        _1 = &(*_2).0;"), "{t}");
+    let (c, d) = run("struct B { a: u32, s: &'static str }
+static X: B = B { a: 5, s: \"hi\" };
+enum E { P { w: u8 }, Q(u16) }
+static Y: E = E::P { w: 3 };
+static Z: E = E::Q(9);
+static UNUSED: u8 = 1;
+fn main() { let _ = &X.a; let _ = &Y; let _ = &Z; }");
+    let c = c.unwrap_or_else(|| panic!("{}", show(&d)));
+    use crate::ty::{DataDef, DataVal};
+    let vals: Vec<&DataVal> = c.tcx.data.iter().filter_map(|x| match x { DataDef::Static { val, .. } => Some(val), _ => None }).collect();
+    assert_eq!(vals.len(), 3, "{vals:?}");
+    assert!(matches!(vals[0], DataVal::Agg(v) if v[0] == DataVal::Int(5) && matches!(v[1], DataVal::Str(_))), "{vals:?}");
+    assert_eq!(*vals[1], DataVal::Variant(0, alloc::vec![DataVal::Int(3)]));
+    assert_eq!(*vals[2], DataVal::Variant(1, alloc::vec![DataVal::Int(9)]));
+    // statics are evaluated used or not; not patterns; not assignable
+    assert_eq!(codes("static U: u8 = 255 + 1; fn main() {}"), ["E0080"]);
+    assert_eq!(codes("static S: u8 = 1; fn main() { match 1u8 { S => {} _ => {} } }"), ["E0530"]);
+}
+
+#[test]
+fn ufcs_trait_args_inferred() {
+    // fuzz bug 11: Rhs is a variable; the one impl that may apply (here the
+    // compiler-known `PartialEq<Option<u8>>`) fixes it
+    let ok = "fn main() {
+    let a: Option<u8> = Some(1);
+    let r: Result<i64, u8> = Ok(2);
+    let _ = (PartialEq::eq(&a, &None), PartialEq::ne(&r, &Ok(2)));
+    let _ = <Option<u8> as PartialEq>::eq(&a, &None);
+    let _ = <u8>::clone(&3);
+}";
+    assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
+    assert_eq!(codes("fn main() { let _ = <u8 as PartialEq>::nope(&1, &2); }"), ["E0576"]);
+}
+
+#[test]
+fn box_moves_unsupported() {
+    // moving out of `*b` (rustc's built-in Box allows it) is step 5b; not
+    // E0507. Copy reads, borrows and ref bindings through a Box work.
+    let unsup = |src: &str| {
+        let (_, d) = run(src);
+        assert!(d.len() == 1 && d[0].msg.contains("moving out of a `Box`'s contents is not supported"), "{}", show(&d));
+    };
+    unsup("struct A { x: String, n: u32 } fn main() { let a: Box<A> = Box::new(A { x: String::new(), n: 3 }); let _n = a.n; let _x = a.x; }");
+    unsup("fn main() { let b = Box::new(String::new()); let _s = *b; }");
+    unsup("enum L { N(u32, Box<L>), E } fn main() { let b = Box::new(L::N(1, Box::new(L::E))); match *b { L::N(_, next) => { let _ = next; } L::E => {} } }");
+    let ok = "struct A { x: u32, s: String } fn main() { let a = Box::new(A { x: 1, s: String::new() });
+let v = a.x + 1; let r = &a.s; let k = *Box::new(5u8); println!(\"{} {} {}\", v, r, k);
+match *a { A { x, ref s } => { let _ = (x, s); } } }";
+    assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
+}
+
+#[test]
+fn ord_traits_errors() {
+    // derive's requirements, at the definition (rustc's codes and counts)
+    assert_eq!(codes("#[derive(PartialEq)] struct N; #[derive(PartialEq, PartialOrd)] struct S { n: N } fn main() {}"), ["E0277"]);
+    assert_eq!(codes("#[derive(PartialOrd)] struct S; fn main() {}"), ["E0277"]);
+    assert_eq!(codes("#[derive(PartialEq, PartialOrd, Ord)] struct S; fn main() {}"), ["E0277"]);
+    assert_eq!(codes("#[derive(PartialEq, Eq, Ord)] struct S; fn main() {}"), ["E0277"]);
+    assert_eq!(codes("#[derive(PartialEq, Eq, PartialOrd, Ord)] struct S { x: f32 } fn main() {}"), ["E0277", "E0277"]);
+    let (_, d) = run("#[derive(PartialOrd)] struct S; fn main() {}");
+    assert_eq!(d[0].msg, "can't compare `S` with `S`");
+    // `<` needs PartialOrd; floats aren't Ord
+    assert_eq!(codes("struct S; fn main() { let _ = S < S; }"), ["E0369"]);
+    assert_eq!(codes("fn f<T>(a: T, b: T) -> bool { a < b } fn main() {}"), ["E0369"]);
+    assert_eq!(codes("fn main() { let _ = 1.0f32.cmp(&2.0); }"), ["E0599"]);
+    assert_eq!(codes("fn f<T: Ord>(_: T) {} fn main() { f(1.5); }"), ["E0277"]);
+    assert_eq!(codes("fn main() { let _ = 1u8 < 2u16; }"), ["E0308"]);
+    // bounds, supertraits and the impl-less std fns
+    let ok = "use std::cmp::{max, Ordering};
+fn a<T: PartialOrd>(x: T, y: T) -> bool { x < y }
+fn b<T: Ord>(x: T, y: T) -> T { if x <= y { x.max(y) } else { max(x, y) } }
+fn c<T: Ord>(x: &T, y: &T) -> bool { x.cmp(y) == Ordering::Less && x.partial_cmp(y) == Some(Ordering::Less) }
+fn main() { let _ = (a(1, 2), b('a', 'b'), c(&(1, 2), &(1, 3)), a(\"x\", \"y\")); }";
+    assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
+}
+
+/// Match lowering's false edges (rustc's lower_match_tree): from each
+/// leaf's pre-binding block, and from its guard's failure, to the next
+/// leaf's start (or-alternatives are leaves); an `if let`'s last leaf to
+/// its else; a `match`'s last none. The arms after one without a guard
+/// are lowered too (reached by false edges only), and a failure there is
+/// no E0004.
+#[test]
+fn match_false_edges() {
+    let t = ir("fn f(x: Option<i32>) -> i32 { match x { None => 0, Some(1) => 1, Some(n) => n } }
+fn g(b: bool) -> i32 { match b { _ => 0, true if b => 1, false => 2 } }
+fn h(x: u8) -> u8 { match x { 0 | 1 => 1, _ => 2 } }
+fn i(x: u8) -> u8 { if let 3 = x { 1 } else { 0 } }
+fn main() { let _ = f(None) + g(true); let _ = h(0) + i(1); }");
+    let body = |name: &str| -> String {
+        let start = t.find(&cat(&["fn rs.", name, "("])).unwrap_or_else(|| panic!("no {}", name));
+        let rest = &t[start..];
+        String::from(&rest[..rest.find("\n}\n").map_or(rest.len(), |e| e + 3)])
+    };
+    let edges = |b: &str| b.matches("falseEdge").count();
+    // three arms, one leaf each: an edge from the first two
+    assert_eq!(edges(&body("f")), 2, "{}", body("f"));
+    // `_`'s leaf, the guarded arm's (pre-binding and failure): its guard is
+    // lowered though the first arm always matches
+    let g = body("g");
+    assert_eq!(edges(&g), 3, "{}", g);
+    assert!(g.contains("Fake"), "{}", g);
+    // `0 | 1` is two leaves
+    assert_eq!(edges(&body("h")), 2, "{}", body("h"));
+    // if-let: its leaf to the else
+    assert_eq!(edges(&body("i")), 1, "{}", body("i"));
+    assert_eq!(codes("fn f(b: bool) -> i32 { match b { _ => 0, true => 1 } } fn main() { let _ = f(true); }"), Vec::<String>::new());
+}
+
+#[test]
+fn param_bounds_filled() {
+    // `T: 'a` as (n, a): n the parameter (the impl's first), a the
+    // lifetime (impl's first, 1-based; 0 'static); sorted, deduped
+    let (c, d) = run("struct S<'x, A>(&'x A);
+impl<'x, A: 'x> S<'x, A> { fn m<'y, B: 'y + 'x>(&self, _: B, _: &'y u8) where A: 'static, B: 'y {} }
+fn f<'a, 'b, T: 'b, U>(_: &'a T, _: &'b U) where U: 'static, T: 'a {}
+fn g<T>(_: T) where for<'z> T: 'z {}
+fn main() {}");
+    let c = c.unwrap_or_else(|| panic!("{}", show(&d)));
+    let pb = |name: &str| -> Vec<(u32, u32)> {
+        let f = c.tcx.fns.iter().find(|f| f.symbol.ends_with(name)).unwrap_or_else(|| panic!("no {name}"));
+        f.regions.as_ref().map(|r| r.param_bounds.clone()).unwrap_or_default()
+    };
+    assert_eq!(pb(".m"), [(0, 0), (0, 1), (1, 1), (1, 2)]);
+    assert_eq!(pb(".f"), [(0, 1), (0, 2), (1, 0)]);
+    assert_eq!(pb(".g"), [(0, 0)]);
+}
+
+#[test]
+fn std_sources_squeezed() {
+    // the embedded std keeps every line (line numbers), drops the spaces
+    // that begin them and whole-line comments, and nothing else
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
+    for (name, got) in super::stdsrc::STD_FILES.iter() {
+        let src = std::fs::read_to_string(dir.join(std::format!("{name}.rs"))).unwrap();
+        let want: Vec<&str> = src.split('\n').map(|l| { let t = l.trim_start_matches(' '); if t.starts_with("//") { "" } else { t } }).collect();
+        let got: Vec<&str> = core::str::from_utf8(got).unwrap().split('\n').collect();
+        assert_eq!(got, want, "{name}");
+        // squeezing would change a string literal spanning lines: none
+        for (n, l) in src.lines().enumerate() {
+            let code = if l.trim_start().starts_with("//") { "" } else { l };
+            let (mut quotes, mut esc, mut chr) = (0, false, 0);
+            for c in code.chars() {
+                match c {
+                    _ if esc => esc = false,
+                    '\\' => esc = true,
+                    '\'' if quotes % 2 == 0 => chr += 1,
+                    '"' if chr % 2 == 0 => quotes += 1,
+                    _ => {}
+                }
+            }
+            assert!(quotes % 2 == 0 || code.contains("//"), "std/{name}.rs:{}: a string literal spanning lines", n + 1);
+        }
+    }
+    let cmp = core::str::from_utf8(super::stdsrc::CMP).unwrap();
+    assert!(cmp.contains("\nfn partial_cmp(&self, other: &Rhs) -> Option<Ordering>;\n"), "{cmp}");
 }

@@ -2475,6 +2475,128 @@ fn main() -> () {
 }
 
 #[test]
+fn ascribe_call() {
+    // What a call names (AscribeCall): `pick::<'static>(&x)` makes the
+    // borrow of a local 'static (E0597); `hold::<&'static i32>(&x)` the
+    // same through a type argument; `pick::<'a>(&x)` in a fn of 'a too.
+    // Nothing written (none), or a misfit slot list: as without it.
+    case_p(
+        "
+fn pick<'a>(&'a i32) -> &'a i32;
+fn hold(T) -> ();
+fn lt() -> () {
+    user _1: i32;
+    temp _2: &i32;
+    temp _3: &i32;
+    bb0: {
+        StorageLive(_1);
+        _1 = const 5;
+        _2 = &_1;                         // ERR E0597
+        AscribeCall([0], []);
+        _3 = pick(move _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}
+fn named<'a>(&'a i32) -> () {
+    user _2: i32;
+    temp _3: &i32;
+    temp _4: &i32;
+    bb0: {
+        StorageLive(_2);
+        _2 = const 1;
+        _3 = &_2;                         // ERR E0597
+        AscribeCall([1], []);
+        _4 = pick(move _3) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_2);
+        return;
+    }
+}
+fn targ() -> () {
+    user _1: i32;
+    temp _2: &i32;
+    temp _3: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 5;
+        _2 = &_1;                         // ERR E0597
+        AscribeCall([], [[0]]);
+        _3 = hold(move _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}
+fn nothing() -> () {
+    user _1: i32;
+    temp _2: &i32;
+    temp _3: &i32;
+    temp _4: &i32;
+    temp _5: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 5;
+        _2 = &_1;
+        AscribeCall([none], []);
+        _3 = pick(move _2) -> bb1;
+    }
+    bb1: {
+        _4 = &_1;
+        AscribeCall([], [[]]);
+        _5 = hold(move _4) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}",
+    );
+    // `fn bound<T: 'static>()` (T not in the signature) called as
+    // `bound::<&'a i32>()` in a fn of 'a: 'a must be 'static, the general
+    // error (rustc: "lifetime may not live long enough"), not E0521.
+    let src = format!(
+        "{PRELUDE}
+fn bound() -> ();
+fn f<'a>(&'a i32) -> () {{
+    temp _2: ();
+    bb0: {{
+        AscribeCall([], [[1]]);
+        _2 = bound() -> bb1;
+    }}
+    bb1: {{
+        _0 = const ();
+        return;
+    }}
+}}"
+    );
+    let run = |pb: &[(u32, u32)]| {
+        let mut c = parse(&src);
+        let g = c.tcx.fns.iter().position(|f| f.symbol == "bound").expect("bound");
+        c.tcx.fns[g].regions.as_mut().expect("regions").param_bounds = pb.to_vec();
+        let mut out = Vec::new();
+        for b in &c.bodies {
+            for d in check(&c.tcx, b, &Config::default()).diags {
+                if d.level == Level::Error {
+                    out.push(d.code.unwrap_or("reject"));
+                }
+            }
+        }
+        out
+    };
+    assert!(run(&[]).is_empty());
+    assert_eq!(run(&[(0, 0)]), ["reject"]);
+}
+
+#[test]
 fn drop_use_label() {
     // let w = W(&mut x); x = 2; (w dropped): E0506, the loan live only
     // for the drop, labelled there as rustc's "borrow might be used here,

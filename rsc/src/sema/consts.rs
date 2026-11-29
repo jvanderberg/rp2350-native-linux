@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use super::*;
 use crate::syntax::ast::{self, Ast, BinOp as AB, ExprKind, LitKind, Suffix, UnOp as AU};
 use crate::syntax::lit;
-use crate::ty::AdtKind;
+use crate::ty::{AdtKind, DataVal};
 
 /// A constant value. Its type is known from context.
 #[derive(Clone, Debug, PartialEq)]
@@ -116,6 +116,44 @@ impl Sema {
             };
         }
         v
+    }
+
+    /// Static `c`'s data (DataDef::Static), made on first use.
+    pub fn static_data(&mut self, c: ConstId) -> DataId {
+        if let Some(d) = self.consts[c.0 as usize].data {
+            return d;
+        }
+        let ty = self.consts[c.0 as usize].ty;
+        let val = match self.const_value(c) {
+            Some(v) => self.data_val(&v, ty),
+            None => DataVal::Zst,
+        };
+        let d = self.tcx.add_data(DataDef::Static { ty, val });
+        self.consts[c.0 as usize].data = Some(d);
+        d
+    }
+
+    /// A constant's value as a static's (by `ty`'s structure).
+    fn data_val(&mut self, v: &CVal, ty: TyId) -> DataVal {
+        match (v, self.kind(ty).clone()) {
+            (CVal::Int(x), TyKind::Int(it)) => DataVal::Int(int_bits(*x, it)),
+            (CVal::Bool(b), _) => DataVal::Int(*b as u64),
+            (CVal::Char(c), _) => DataVal::Int(*c as u64),
+            (CVal::Float(f), TyKind::Float(crate::ty::FloatTy::F32)) => DataVal::Float((*f as f32).to_bits() as u64),
+            (CVal::Float(f), _) => DataVal::Float(f.to_bits()),
+            (CVal::Str(d), _) => DataVal::Str(*d),
+            (CVal::Agg(xs), TyKind::Tuple(ts)) => DataVal::Agg(xs.iter().zip(ts.iter()).map(|(x, &t)| self.data_val(x, t)).collect()),
+            (CVal::Agg(xs), TyKind::Array(e, _)) => DataVal::Agg(xs.iter().map(|x| self.data_val(x, e)).collect()),
+            (CVal::Agg(xs), TyKind::Adt(a, args)) => DataVal::Agg(xs.iter().enumerate().map(|(i, x)| {
+                let ft = self.tcx.field_ty(a, &args, 0, i as u32);
+                self.data_val(x, ft)
+            }).collect()),
+            (CVal::Variant(k, xs), TyKind::Adt(a, args)) => DataVal::Variant(*k, xs.iter().enumerate().map(|(i, x)| {
+                let ft = self.tcx.field_ty(a, &args, *k, i as u32);
+                self.data_val(x, ft)
+            }).collect()),
+            _ => DataVal::Zst,
+        }
     }
 
     /// Evaluates `e` (in `ast`) as a constant of type `ty`.
@@ -313,26 +351,29 @@ impl Sema {
                 Some((CVal::Agg(vals), t))
             }
             ExprKind::Struct(p, fields, None) => {
-                let (Some(Def::Adt(a)) | Some(Def::Variant(a, _))) = self.resolve_path(ast, p, cx.scope, Ns::Type, cx.self_ty, cx.file, true) else {
-                    return None;
+                let (a, var) = match self.resolve_path(ast, p, cx.scope, Ns::Type, cx.self_ty, cx.file, true) {
+                    Some(Def::Adt(a)) if self.tcx.adt(a).kind == AdtKind::Struct => (a, None),
+                    Some(Def::Variant(a, v)) => (a, Some(v)),
+                    Some(Def::Adt(_)) => {
+                        self.unsupported(cx.file, sp, "this struct literal in a constant");
+                        return None;
+                    }
+                    _ => return None,
                 };
-                if self.tcx.adt(a).kind != AdtKind::Struct {
-                    self.unsupported(cx.file, sp, "an enum struct variant in a constant");
-                    return None;
-                }
-                let nf = self.tcx.adt(a).variants[0].fields.len();
+                let vi = var.unwrap_or(0) as usize;
+                let nf = self.tcx.adt(a).variants[vi].fields.len();
                 let mut targs = self.const_adt_args(a, exp);
                 let mut vals: Vec<Option<CVal>> = alloc::vec![None; nf];
                 for fi in ast.list(fields).to_vec() {
                     let idx = match fi.name {
-                        ast::Member::Named(n) => self.tcx.adt(a).variants[0].fields.iter().position(|f| f.name == Some(n)),
+                        ast::Member::Named(n) => self.tcx.adt(a).variants[vi].fields.iter().position(|f| f.name == Some(n)),
                         ast::Member::Index(i) => Some(i as usize).filter(|&i| i < nf),
                     };
                     let Some(idx) = idx else {
                         self.error(cx.file, fi.sp, Some("E0560"), String::from("struct has no field with this name"));
                         return None;
                     };
-                    let declared = self.tcx.adt(a).variants[0].fields[idx].ty;
+                    let declared = self.tcx.adt(a).variants[vi].fields[idx].ty;
                     let (v, _) = self.ev_field(ast, fi.expr, cx, declared, &mut targs)?;
                     vals[idx] = Some(v);
                 }
@@ -345,7 +386,8 @@ impl Sema {
                     return None;
                 }
                 let t = self.ty(TyKind::Adt(a, targs));
-                Some((CVal::Agg(vals.into_iter().map(|v| v.unwrap_or(CVal::Bool(false))).collect()), t))
+                let vals: Vec<CVal> = vals.into_iter().map(|v| v.unwrap_or(CVal::Bool(false))).collect();
+                Some((if let Some(v) = var { CVal::Variant(v, vals) } else { CVal::Agg(vals) }, t))
             }
             ExprKind::Ref(ast::Mutability::Not, x) => {
                 let inner = match exp.map(|t| self.kind(t).clone()) {

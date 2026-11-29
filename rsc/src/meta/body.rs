@@ -79,6 +79,7 @@ const ST_SETDISCR: u8 = 34;
 const ST_FAKEREAD: u8 = 35;
 const ST_ASCRIBE: u8 = 36;
 const ST_NOP: u8 = 37;
+const ST_ASCRIBE_CALL: u8 = 38;
 // terminators
 const T_GOTO: u8 = 0;
 const T_SWITCH: u8 = 1;
@@ -287,7 +288,22 @@ impl Enc<'_> {
                     self.u(r.wrapping_add(1) as u64);
                 }
             }
+            StmtKind::AscribeCall { lts, targs } => {
+                self.byte(ST_ASCRIBE_CALL);
+                self.regions(lts);
+                self.u(targs.len() as u64);
+                for t in targs {
+                    self.regions(t);
+                }
+            }
             StmtKind::Nop => self.byte(ST_NOP),
+        }
+    }
+    /// Regions in Ascribe's encoding: u32::MAX ("none") as 0, one byte.
+    fn regions(&mut self, rs: &[u32]) {
+        self.u(rs.len() as u64);
+        for &r in rs {
+            self.u(r.wrapping_add(1) as u64);
         }
     }
     fn term(&mut self, k: &TermKind) {
@@ -498,6 +514,14 @@ impl Dec<'_, '_> {
     fn binop(&mut self) -> R<BinOp> {
         BINOPS.get(self.r.byte()? as usize).copied().ok_or_else(|| bad(Error::Corrupt))
     }
+    fn regions(&mut self) -> R<Vec<u32>> {
+        let n = self.r.count()?;
+        let mut rs = Vec::with_capacity(n);
+        for _ in 0..n {
+            rs.push(self.u32()?.wrapping_sub(1));
+        }
+        Ok(rs)
+    }
     fn stmt(&mut self) -> R<StmtKind> {
         let t = self.r.byte()?;
         Ok(match t {
@@ -516,6 +540,15 @@ impl Dec<'_, '_> {
                     rs.push(self.u32()?.wrapping_sub(1));
                 }
                 StmtKind::Ascribe(l, rs)
+            }
+            ST_ASCRIBE_CALL => {
+                let lts = self.regions()?;
+                let n = self.r.count()?;
+                let mut targs = Vec::with_capacity(n);
+                for _ in 0..n {
+                    targs.push(self.regions()?);
+                }
+                StmtKind::AscribeCall { lts, targs }
             }
             ST_NOP => StmtKind::Nop,
             0..=22 => {

@@ -7,7 +7,7 @@ use super::mem::replace;
 use super::result::Result::{self, Err, Ok};
 use self::Option::{None, Some};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Option<T> {
     None,
     Some(T),

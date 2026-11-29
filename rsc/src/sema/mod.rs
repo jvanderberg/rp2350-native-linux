@@ -205,6 +205,11 @@ pub struct AdtInfo {
     /// `#[derive(Clone)]`: Clone is compiler-known (`rs.clone.N`) when
     /// every argument is Clone.
     pub derive_clone: bool,
+    /// `#[derive(Eq)]` (with PartialEq's `derive_eq`).
+    pub derive_total_eq: bool,
+    /// `#[derive(PartialOrd)]`, `#[derive(Ord)]`.
+    pub derive_pord: bool,
+    pub derive_ord: bool,
     pub ctors: Vec<CtorKind>,
     /// Generic parameter count (Option 1, Result 2, user ADTs 0).
     pub params: u32,
@@ -252,6 +257,9 @@ pub enum FnSrc {
     StrEq,
     /// The generated PartialEq::eq of a type (`rs.eq.N`).
     Eq(TyId),
+    /// The compiler-known `PartialOrd::partial_cmp` (true: `rs.pcmp.N`)
+    /// or `Ord::cmp` (`rs.cmp.N`) of a type.
+    Cmp(TyId, bool),
     /// The `rs_fmt_fn` of a type with `impl fmt::Display` (`rs.disp.N`),
     /// calling the user's `fmt`.
     Display(TyId),
@@ -320,6 +328,10 @@ pub struct ConstInfo {
     pub self_ty: Option<TyId>,
     pub val: CState,
     pub sp: Sp,
+    /// A `static`: used as the place `*_t`, `_t` its DataDef::Static's
+    /// address (`data`, made on first use).
+    pub is_static: bool,
+    pub data: Option<DataId>,
 }
 
 /// Interned primitive types, for quick comparisons.
@@ -390,6 +402,17 @@ pub struct Sema {
     pub clone_fns: Vec<(TyId, FnId)>,
     /// `std::clone::Clone`.
     pub clone_trait: Option<u32>,
+    /// `std::cmp::PartialEq` and `Eq`.
+    pub peq_trait: Option<u32>,
+    pub eq_trait: Option<u32>,
+    /// `std::cmp::PartialOrd`, `Ord` and `Ordering`.
+    pub pord_trait: Option<u32>,
+    pub ord_trait: Option<u32>,
+    pub ordering: Option<AdtId>,
+    /// The `rs.pcmp.N` / `rs.cmp.N` made, by (type, partial).
+    pub cmp_fns: Vec<(TyId, bool, FnId)>,
+    /// `std::prelude`'s scope, once std-lite's items are defined.
+    pub std_prelude: Option<ScopeId>,
     pub display_fns: Vec<(TyId, FnId)>,
     /// `fmt_impl_fn`s: (type, debug, fn).
     pub fmt_impl_fns: Vec<(TyId, bool, FnId)>,
@@ -512,6 +535,13 @@ impl Sema {
             eq_fns: Vec::new(),
             clone_fns: Vec::new(),
             clone_trait: None,
+            peq_trait: None,
+            eq_trait: None,
+            pord_trait: None,
+            ord_trait: None,
+            ordering: None,
+            cmp_fns: Vec::new(),
+            std_prelude: None,
             display_fns: Vec::new(),
             fmt_impl_fns: Vec::new(),
             formatter: None,
@@ -639,7 +669,13 @@ impl Sema {
             }
             s = self.scopes[id.0 as usize].parent;
         }
-        self.lookup_in(self.prelude, name, ns)
+        self.lookup_in(self.prelude, name, ns).or_else(|| {
+            // std's prelude before it is copied into the crate's: std-lite's
+            // own signatures (finished first) see it too, as rustc's
+            // implicit prelude in core
+            let sc = self.std_prelude?;
+            self.lookup_in(sc, name, ns)
+        })
     }
 
     pub fn module_of(&self, scope: ScopeId) -> ModId {
@@ -838,6 +874,8 @@ impl Sema {
             self_ty: None,
             val: CState::Done(v),
             sp: Sp::default(),
+            is_static: false,
+            data: None,
         });
         let c = ConstId(self.consts.len() as u32 - 1);
         self.prim_consts.push((t, name, c));

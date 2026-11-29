@@ -86,3 +86,38 @@ drop 4
 drop 3
 drop 2
 drop 1
+drop D 2
+drop 1
+results a
+drop D 12
+drop 2
+results b
+drop D 23
+drop 3
+results c 3
+drop D 5
+drop 4
+results d 5
+drop D 6
+drop 5
+drop D 7
+drop 6
+results e
+drop 5
+drop 2
+drop 1
+results f 7
+drop D 10
+drop 9
+drop D 9
+drop 8
+drop 7
+results g 19
+drop D 12
+drop 11
+results h
+drop D 23
+drop 13
+drop D 13
+drop 12
+results i 36
