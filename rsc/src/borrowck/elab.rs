@@ -272,6 +272,9 @@ impl Lower<'_> {
                 }
                 next
             }
+            // A value with a Drop impl has no paths inside (moves::add): it
+            // goes whole, by its own state, never field by field.
+            TyKind::Adt(a, _) if self.tcx.adt(a).has_drop => self.shallow(place, p, succ, span),
             TyKind::Adt(a, args) if variant.is_some() || self.tcx.adt(a).variants.len() == 1 && self.child(p, Proj::Downcast(0)).is_none() => {
                 // A struct, or one variant of an enum (already downcast).
                 let v = variant.unwrap_or(0);
@@ -417,6 +420,12 @@ mod tests {
             Run::at(&mut self.locals[p.local.0 as usize], &p.proj).clone()
         }
         fn set(&mut self, p: &Place, v: V) {
+            // A write to a field of a Drop value: the value stays (opaque).
+            for k in 0..p.proj.len() {
+                if matches!(Run::at(&mut self.locals[p.local.0 as usize], &p.proj[..k]), V::Obj(_)) {
+                    return;
+                }
+            }
             let slot = Run::at(&mut self.locals[p.local.0 as usize], &p.proj);
             let old = core::mem::replace(slot, v);
             objs(&old, &mut self.t.leaked);
@@ -879,6 +888,130 @@ fn e() -> () {{
         // whole enum otherwise. d: elements 0 and 2. e: two conditional
         // drops, one jumping back to block 0.
         assert_eq!(case(&src), [3, 2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn field_assigned() {
+        // A field of a value with a Drop impl assigned, then the value
+        // moved on one branch: no path inside it (rustc's
+        // InteriorOfTypeWithDestructor), so its drop stays conditional on
+        // its own flag; an open drop would drop only the fields (the
+        // fuzzer's wrong-output-dropflag-field-assign). a: the field
+        // assigned first; b: on the other branch; c: a field of a field
+        // (N { W { D, i32 } }, N with Drop); d: a tuple's Copy field and
+        // the field of its D.
+        let src = format!(
+            "{DECLS}
+struct W {{ D, i32 }}
+drop struct N {{ W }}
+fn sink_n(N);
+fn sink_t((D, i32));
+fn a() -> () {{
+    user mut _1: D;
+    temp _2: bool;
+    temp _3: ();
+    bb0: {{
+        _1 = D {{ const 1 }};
+        _1.0 = const 5;
+        _2 = cond() -> bb1;
+    }}
+    bb1: {{
+        switchInt(copy _2) -> [0: bb3, otherwise: bb2];
+    }}
+    bb2: {{
+        _3 = sink(move _1) -> bb3;
+    }}
+    bb3: {{
+        drop(_1) -> bb4;
+    }}
+    bb4: {{
+        _0 = const ();
+        return;
+    }}
+}}
+fn b() -> () {{
+    user mut _1: D;
+    temp _2: bool;
+    temp _3: ();
+    bb0: {{
+        _1 = D {{ const 1 }};
+        _2 = cond() -> bb1;
+    }}
+    bb1: {{
+        switchInt(copy _2) -> [0: bb3, otherwise: bb2];
+    }}
+    bb2: {{
+        _1.0 = const 5;
+        goto -> bb4;
+    }}
+    bb3: {{
+        _3 = sink(move _1) -> bb4;
+    }}
+    bb4: {{
+        drop(_1) -> bb5;
+    }}
+    bb5: {{
+        _0 = const ();
+        return;
+    }}
+}}
+fn c() -> () {{
+    user mut _1: N;
+    temp _2: bool;
+    temp _3: ();
+    temp _4: D;
+    temp _5: W;
+    bb0: {{
+        _4 = D {{ const 1 }};
+        _5 = W {{ move _4, const 2 }};
+        _1 = N {{ move _5 }};
+        _1.0.1 = const 5;
+        _2 = cond() -> bb1;
+    }}
+    bb1: {{
+        switchInt(copy _2) -> [0: bb3, otherwise: bb2];
+    }}
+    bb2: {{
+        _3 = sink_n(move _1) -> bb3;
+    }}
+    bb3: {{
+        drop(_1) -> bb4;
+    }}
+    bb4: {{
+        _0 = const ();
+        return;
+    }}
+}}
+fn d() -> () {{
+    user mut _1: (D, i32);
+    temp _2: bool;
+    temp _3: ();
+    temp _4: D;
+    bb0: {{
+        _4 = D {{ const 1 }};
+        _1 = (move _4, const 2);
+        _1.1 = const 5;
+        _1.0.0 = const 6;
+        _2 = cond() -> bb1;
+    }}
+    bb1: {{
+        switchInt(copy _2) -> [0: bb3, otherwise: bb2];
+    }}
+    bb2: {{
+        _3 = sink_t(move _1) -> bb3;
+    }}
+    bb3: {{
+        drop(_1) -> bb4;
+    }}
+    bb4: {{
+        _0 = const ();
+        return;
+    }}
+}}"
+        );
+        // Each a single conditional drop; d's open drop has one Drop
+        // left, for its `D`.
+        assert_eq!(case(&src), [1, 1, 1, 1]);
     }
 
     #[test]

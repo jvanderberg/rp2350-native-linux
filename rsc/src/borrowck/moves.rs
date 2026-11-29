@@ -21,6 +21,7 @@ use super::places::{self, Rty};
 use super::{Config, Cx, Report};
 use crate::syntax::ast::Sp;
 use crate::ir::{Bb, Body, Local, LocalKind, Operand, Place, Proj, Rvalue, StmtKind, TermKind};
+use crate::ty::TyKind;
 
 pub const NO_PATH: u32 = u32::MAX;
 
@@ -71,7 +72,8 @@ impl MovePaths {
     /// temporaries that are dropped (drop elaboration needs them). Other
     /// temporaries are initialized and used once by construction; leaving
     /// them out keeps the sets small (plan 4.3) and can only miss errors.
-    pub fn build(body: &Body) -> MovePaths {
+    pub fn build(cx: &Cx) -> MovePaths {
+        let body = cx.body;
         let mut mp = MovePaths { paths: Vec::new(), root: alloc::vec![NO_PATH; body.locals.len()] };
         let mut dropped = BitSet::new(body.locals.len());
         for b in &body.blocks {
@@ -94,36 +96,50 @@ impl MovePaths {
         for b in &body.blocks {
             for s in &b.stmts {
                 if let StmtKind::Assign(p, rv) = &s.kind {
-                    mp.add(p);
+                    mp.add(cx, p);
                     rv_operands(rv, |o| {
                         if let Operand::Move(p) = o {
-                            mp.add(p)
+                            mp.add(cx, p)
                         }
                     });
                 }
             }
             match &b.term.kind {
                 TermKind::Call { args, dest, .. } => {
-                    mp.add(dest);
+                    mp.add(cx, dest);
                     for o in args {
                         if let Operand::Move(p) = o {
-                            mp.add(p)
+                            mp.add(cx, p)
                         }
                     }
                 }
-                TermKind::Drop { place, .. } => mp.add(place),
+                TermKind::Drop { place, .. } => mp.add(cx, place),
                 _ => {}
             }
         }
         mp
     }
 
-    fn add(&mut self, p: &Place) {
+    /// Paths for `p` and its prefixes, but none inside a value with a
+    /// `Drop` impl (rustc's `InteriorOfTypeWithDestructor`): a move out of
+    /// one is E0509, and an assignment to its field (`v.0 = 5`) leaves the
+    /// value's own state as it was. A path there would make its drop an
+    /// open one, which drops the fields and not the value.
+    fn add(&mut self, cx: &Cx, p: &Place) {
         let mut cur = self.root[p.local.0 as usize];
         if cur == NO_PATH {
             return;
         }
+        let mut pt = Some(places::PlaceTy { r: cx.local_rty[p.local.0 as usize], variant: None });
         for (i, &e) in p.proj.iter().enumerate() {
+            if let Some(t) = pt {
+                if let TyKind::Adt(a, _) = cx.tcx.kind(t.r.ty) {
+                    if cx.tcx.adt(*a).has_drop {
+                        return;
+                    }
+                }
+                pt = places::project(cx.tcx, t, e);
+            }
             // A by-value subslice of an array moves its elements: give
             // them paths (a long one goes untracked: errors missed only).
             if let Proj::Subslice { from, to, from_end: false } = e {
@@ -853,7 +869,7 @@ pub fn check(cx: &Cx, rep: &mut Report, cfg: &Config) -> DropElab {
     let mut t = std::time::Instant::now();
     #[cfg(not(test))]
     let mut t = ();
-    let mp = MovePaths::build(cx.body);
+    let mp = MovePaths::build(cx);
     let n = mp.len();
     let mut out = DropElab { paths: MovePaths { paths: Vec::new(), root: Vec::new() }, drops: Vec::new(), flagged: BitSet::new(n), events: Vec::new() };
     rep.stats.move_paths = n as u32;
