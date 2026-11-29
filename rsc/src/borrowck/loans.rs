@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use super::bitset::BitSet;
 use super::dataflow::{self, Analysis, Sink};
 use super::liveness::Events;
-use super::places::{conflicts, overwrites, Depth};
+use super::places::{self, conflicts, overwrites, Depth};
 use super::regions::{self, Loan, Scopes};
 use super::{Config, Cx, Report};
 use crate::ir::{Body, BorrowKind, Callee, Local, LocalKind, Operand, Place, Proj, Rvalue, StmtKind, TermKind};
@@ -34,6 +34,8 @@ struct Loans<'a, 'c> {
     marked: BitSet,
     /// The blocks that issue a loan.
     issuing: BitSet,
+    /// The drops (for the label of an error a drop causes).
+    drops: &'a [super::moves::DropSite],
 }
 
 impl Loans<'_, '_> {
@@ -142,7 +144,10 @@ struct Checker<'a, 'c> {
     at: usize,
     /// (place, span) pairs an access error was reported for: no second
     /// one there (rustc's `access_place_error_reported`; `x += 1` reads
-    /// and writes `x` at one span).
+    /// and writes `x` at one span). Not kept for a place with a field of a
+    /// type with regions (`*y.p`, `*t.0`): in rustc's renumbered MIR each
+    /// occurrence of such a place has its own field type (fresh regions),
+    /// so two accesses never match and both are reported.
     reported: Vec<(Place, Sp)>,
 }
 
@@ -153,9 +158,23 @@ impl Checker<'_, '_> {
         }
         let before = self.rep.diags.len();
         self.access_inner(s, place, depth, acc, sp, skip);
-        if self.rep.diags.len() != before {
+        if self.rep.diags.len() != before && !self.region_field(place) {
             self.reported.push((place.clone(), sp));
         }
+    }
+
+    /// Whether `place` projects a field whose type has regions.
+    fn region_field(&self, place: &Place) -> bool {
+        let cx = self.la.cx;
+        let mut pt = places::PlaceTy { r: cx.local_rty[place.local.0 as usize], variant: None };
+        for &e in &place.proj {
+            let Some(n) = places::project(cx.tcx, pt, e) else { return false };
+            if matches!(e, Proj::Field(_)) && places::nregions(cx.tcx, n.r.ty) > 0 {
+                return true;
+            }
+            pt = n;
+        }
+        false
     }
 
     fn access_inner(&mut self, s: &BitSet, place: &Place, depth: Depth, acc: Access, sp: Sp, skip: Option<usize>) {
@@ -263,6 +282,9 @@ impl Checker<'_, '_> {
             if let Some(q) = regions::return_use(cx, self.la.c, i) {
                 return (span(q), "returning this value requires that the borrow lasts for the function's lifetime");
             }
+        }
+        if let Some(q) = regions::drop_use(cx, self.la.c, &self.la.scopes.exits, self.la.drops, i, self.at) {
+            return (span(q), "borrow might be used here, when the value is dropped and runs the `Drop` code for its type");
         }
         (None, label)
     }
@@ -512,7 +534,7 @@ pub fn check(mut cx: Cx, rep: &mut Report, cfg: &Config, drops: &[super::moves::
     for l in &c.loans {
         issuing.insert(cx.cfg.locate(l.point as usize).0);
     }
-    let la = Loans { cx: &cx, c: &c, loans: &c.loans, scopes: &scopes, acts: &acts, off, by_local, marked, issuing };
+    let la = Loans { cx: &cx, c: &c, loans: &c.loans, scopes: &scopes, acts: &acts, off, by_local, marked, issuing, drops };
     let res = dataflow::iterate(&la, cx.body, &cx.cfg);
     lap(4, &mut t);
     let mut state = BitSet::new(2 * n);

@@ -17,6 +17,11 @@ use crate::ir::{Body, TermKind, Terminator};
 pub fn for_each_succ(t: &Terminator, mut f: impl FnMut(usize)) {
     match &t.kind {
         TermKind::Goto(b) => f(b.0 as usize),
+        // Borrowck's CFG has the imaginary edge too.
+        TermKind::FalseEdge { real, imaginary } => {
+            f(real.0 as usize);
+            f(imaginary.0 as usize)
+        }
         TermKind::SwitchInt { targets, otherwise, .. } => {
             for (_, b) in targets {
                 f(b.0 as usize);

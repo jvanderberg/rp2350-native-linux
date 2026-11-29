@@ -391,6 +391,10 @@ impl<'a> V<'a> {
         let tcx = self.tcx;
         match k {
             TermKind::Goto(t) => self.bb(*t),
+            TermKind::FalseEdge { real, imaginary } => {
+                self.bb(*real);
+                self.bb(*imaginary);
+            }
             TermKind::SwitchInt { discr, targets, otherwise } => {
                 if let Some(t) = self.op_ty(discr) {
                     if !matches!(tcx.kind(t), TyKind::Int(_) | TyKind::Bool | TyKind::Char) {

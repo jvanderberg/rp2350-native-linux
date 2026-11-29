@@ -197,6 +197,14 @@ pub struct SigRegions {
     /// lifetimes: `&T`, `'_`, an elided ADT lifetime), sorted. For
     /// E0621; empty means none known to be elided.
     pub elided: Vec<u32>,
+    /// Declared type-outlives bounds `T: 'a` (generics and where clauses,
+    /// the impl's too), as (n, a): `Param(n): 'a`, with `n` the fn's
+    /// parameter numbering (the impl's parameters first, as
+    /// `FnDef::generics`) and `a` as in `bounds` (0 for `'static`). Sorted,
+    /// no duplicates; declared bounds only (nothing implied by the
+    /// signature's types). At a call, borrowck makes every region of
+    /// `Param(n)`'s instantiation outlive the instantiated `'a`.
+    pub param_bounds: Vec<(u32, u32)>,
 }
 
 /// How a function is called and named.

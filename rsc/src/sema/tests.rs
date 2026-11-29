@@ -999,3 +999,32 @@ fn main() { let _ = M(3) == F(1); ";
     assert_eq!(codes(&[cross, "let _ = F(1) == M(3); }"].concat()), ["E0369"]);
     assert_eq!(codes("#[derive(PartialEq)] struct F(u32); struct M(u32); fn main() { let _ = F(1) == M(3); }"), ["E0308"]);
 }
+
+/// `/` and `%` by a constant: a nonzero divisor has no zero check, and a
+/// signed one other than -1 no overflow check; -1 and a variable divisor
+/// keep theirs.
+#[test]
+fn div_const_checks() {
+    let fn_ir = |t: &str, name: &str| -> String {
+        let start = t.find(&cat(&["fn rs.", name, "("])).unwrap_or_else(|| panic!("no {} in:\n{}", name, t));
+        let rest = &t[start..];
+        String::from(&rest[..rest.find("\n}\n").map_or(rest.len(), |e| e + 3)])
+    };
+    let t = ir("fn half(x: i32) -> i32 { x / 2 }
+fn rem2(x: i32) -> i32 { x % 2 }
+fn uhalf(x: u32) -> u32 { x / 2 + x % 2 }
+fn neg(x: i32) -> i32 { x / -1 }
+fn var(x: i32, y: i32) -> i32 { x / y }
+fn uvar(x: u8, y: u8) -> u8 { x % y }
+fn main() { let _ = half(1) + rem2(1) + neg(1) + var(1, 1); let _ = uhalf(1); let _ = uvar(1, 1); }");
+    for f in ["half", "rem2", "uhalf"] {
+        let b = fn_ir(&t, f);
+        assert!(!["DivByZero", "RemByZero", "Overflow(Div)", "Overflow(Rem)"].iter().any(|k| b.contains(k)), "{}:\n{}", f, b);
+    }
+    let b = fn_ir(&t, "neg");
+    assert!(b.contains("Overflow(Div)") && !b.contains("DivByZero"), "neg:\n{}", b);
+    let b = fn_ir(&t, "var");
+    assert!(b.contains("Overflow(Div)") && b.contains("DivByZero"), "var:\n{}", b);
+    let b = fn_ir(&t, "uvar");
+    assert!(b.contains("RemByZero") && !b.contains("Overflow(Rem)"), "uvar:\n{}", b);
+}

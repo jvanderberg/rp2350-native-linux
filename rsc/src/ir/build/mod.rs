@@ -473,6 +473,19 @@ impl<'a> B<'a> {
         }
     }
 
+    /// `l`'s value is now initialized: its drop is scheduled here, after
+    /// the temporaries made while computing it (rustc's as_temp schedules
+    /// the value drop after `expr_into_dest`), so they drop after it. `l`
+    /// moves to the end of its scope's locals.
+    pub fn initialized(&mut self, l: Local) {
+        let Some(i) = self.scope_locals.iter().rposition(|&x| x == l) else { return };
+        let end = self.scope_marks.iter().map(|&m| m as usize).filter(|&m| m > i).min().unwrap_or(self.scope_locals.len());
+        if i + 1 < end {
+            self.scope_locals.remove(i);
+            self.scope_locals.insert(end - 1, l);
+        }
+    }
+
     /// Marks the extending borrows of `let` initializer `e` (rustc's
     /// temporary lifetime extension): `&e`, and through tuples, arrays,
     /// struct literals and constructor calls, casts, parentheses, block
@@ -848,6 +861,7 @@ impl<'a> B<'a> {
             None => self.temp(ty, span),
         };
         self.into_raw(Place::local(l), e);
+        self.initialized(l);
         l
     }
 
@@ -1749,19 +1763,29 @@ impl<'a> B<'a> {
                     Operand::Const(_) => b,
                     _ => Operand::Copy(Place::local(self.to_temp(b, ty, span))),
                 };
+                // a constant divisor: its checks are decided now (0 and -1
+                // keep theirs; the others can't fail)
+                let bc = match &b {
+                    Operand::Const(Const { kind: ConstKind::Int(v), .. }) => Some(*v),
+                    _ => None,
+                };
+                let m1 = int_bits(-1, it);
                 let a = match a {
                     Operand::Const(_) => a,
                     Operand::Copy(ref pl) if pl.proj.is_empty() => a,
-                    _ => Operand::Copy(Place::local(self.to_temp(a, ty, span))),
+                    // the overflow check reads it too
+                    _ if it.signed() && bc.is_none_or(|v| v == m1) => Operand::Copy(Place::local(self.to_temp(a, ty, span))),
+                    _ => a,
                 };
-                let zero = self.rv_temp(Rvalue::BinOp(BinOp::Eq, b.clone(), self.c_int(ty, 0)), p.bool_, span);
-                let next = self.new_block();
-                let msg = if bop == BinOp::Div { AssertKind::DivByZero } else { AssertKind::RemByZero };
-                self.term(TermKind::Assert { cond: Operand::Move(Place::local(zero)), expected: false, msg, target: next }, span);
-                self.cur = next;
-                if it.signed() {
+                if bc.is_none_or(|v| v == 0) {
+                    let zero = self.rv_temp(Rvalue::BinOp(BinOp::Eq, b.clone(), self.c_int(ty, 0)), p.bool_, span);
+                    let next = self.new_block();
+                    let msg = if bop == BinOp::Div { AssertKind::DivByZero } else { AssertKind::RemByZero };
+                    self.term(TermKind::Assert { cond: Operand::Move(Place::local(zero)), expected: false, msg, target: next }, span);
+                    self.cur = next;
+                }
+                if it.signed() && bc.is_none_or(|v| v == m1) {
                     let min = int_bits(crate::sema::consts::int_range(it).0, it);
-                    let m1 = int_bits(-1, it);
                     let is_m1 = self.rv_temp(Rvalue::BinOp(BinOp::Eq, b.clone(), self.c_int(ty, m1)), p.bool_, span);
                     let is_min = self.rv_temp(Rvalue::BinOp(BinOp::Eq, a.clone(), self.c_int(ty, min)), p.bool_, span);
                     let both = self.rv_temp(
@@ -2138,6 +2162,7 @@ impl<'a> B<'a> {
                 let never = ty == self.s.p.never;
                 let t = self.temp(if never { self.s.p.unit } else { ty }, span);
                 self.expr_into(Place::local(t), x);
+                self.initialized(t);
                 self.pop_scope(span);
             }
             StmtKind::Item(_) | StmtKind::Empty | StmtKind::Err => {}
@@ -2209,6 +2234,7 @@ impl<'a> B<'a> {
             // to the block (rustc's extending patterns)
             let l = if self.has_ref_binding(pat) { self.temp_in(ty, bd.unwrap_or(0), span) } else { self.temp(ty, span) };
             self.expr_into(Place::local(l), init);
+            self.initialized(l);
             Place::local(l)
         };
         self.ascribe_pat(pat, &place, span);
@@ -2286,6 +2312,7 @@ impl<'a> B<'a> {
                 } else {
                     let l = self.temp(ty, span);
                     self.expr_into(Place::local(l), scrut);
+                    self.initialized(l);
                     Place::local(l)
                 };
                 self.refutable(pat, place, else_bb, span);
@@ -2471,6 +2498,10 @@ pub fn float_const(ty: TyId, ft: FloatTy, f: f64) -> Operand {
 pub fn for_succs(t: &TermKind, mut f: impl FnMut(Bb)) {
     match t {
         TermKind::Goto(b) => f(*b),
+        TermKind::FalseEdge { real, imaginary } => {
+            f(*real);
+            f(*imaginary);
+        }
         TermKind::SwitchInt { targets, otherwise, .. } => {
             for &(_, b) in targets.iter() {
                 f(b);
@@ -2490,6 +2521,7 @@ pub fn for_succs(t: &TermKind, mut f: impl FnMut(Bb)) {
 pub fn succs(t: &TermKind) -> Vec<Bb> {
     match t {
         TermKind::Goto(b) => alloc::vec![*b],
+        TermKind::FalseEdge { real, imaginary } => alloc::vec![*real, *imaginary],
         TermKind::SwitchInt { targets, otherwise, .. } => {
             let mut v: Vec<Bb> = targets.iter().map(|&(_, b)| b).collect();
             v.push(*otherwise);
@@ -2505,6 +2537,10 @@ fn remap(t: &mut TermKind, map: &[u32]) {
     let m = |b: &mut Bb| b.0 = map[b.0 as usize];
     match t {
         TermKind::Goto(b) => m(b),
+        TermKind::FalseEdge { real, imaginary } => {
+            m(real);
+            m(imaginary);
+        }
         TermKind::SwitchInt { targets, otherwise, .. } => {
             for (_, b) in targets.iter_mut() {
                 m(b);
