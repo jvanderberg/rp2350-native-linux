@@ -933,6 +933,11 @@ impl<'a> B<'a> {
             let r = self.unsize(op, ty, true, span);
             op = r;
         }
+        if adj.ptr {
+            let pt = self.adjusted_ty(e, self.ety(e));
+            let rv = self.cast(op, ty, pt, span);
+            op = Operand::Move(Place::local(self.rv_temp(rv, pt, span)));
+        }
         op
     }
 
@@ -1094,7 +1099,7 @@ impl<'a> B<'a> {
     /// The place of `e` with its derefs applied.
     pub fn place_adj(&mut self, e: ExprId) -> Place {
         let adj = self.t.adj(e);
-        if adj.autoref > 0 || adj.unsize || adj.reify {
+        if adj.autoref > 0 || adj.unsize || adj.reify || adj.ptr {
             let op = self.operand(e);
             let ty = self.adjusted_ty(e, self.ety(e));
             return Place::local(self.to_temp(op, ty, self.sp(e)));
@@ -1244,6 +1249,12 @@ impl<'a> B<'a> {
         if adj.reify {
             if let TyKind::FnDef(f, targs) = self.s.tcx.kind(ty).clone() {
                 ty = self.fn_ptr_ty(f, &targs);
+            }
+        }
+        if adj.ptr {
+            if let TyKind::Ref(m, i) | TyKind::RawPtr(m, i) = *self.s.tcx.kind(ty) {
+                let m = if adj.autoref > 0 { m } else { Mutbl::Not };
+                ty = self.ty(TyKind::RawPtr(m, i));
             }
         }
         ty
@@ -2539,7 +2550,7 @@ impl<'a> B<'a> {
         let outer = self.bind_scope;
         let bd = Some(self.scope_depth().saturating_sub(1));
         self.push_scope();
-        let ty = self.ety(init);
+        let ty = self.adjusted_ty(init, self.ety(init));
         let place = if crate::sema::typeck::is_place(self.ast, init) {
             let p = self.place_adj(init);
             // `let _ = PLACE;` binds nothing but mentions the place (rustc's

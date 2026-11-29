@@ -767,7 +767,7 @@ impl<'a> B<'a> {
                 let d = self.s.rt_data(if err { RtData::Stderr } else { RtData::Stdout });
                 let w = self.c_data(d, p.ptr_m);
                 let plan = plan.unwrap_or_default();
-                self.write_fmt(w, &plan, nl, span);
+                self.write_fmt(w, &plan, nl, None, span);
                 self.assign(dest, Rvalue::Use(self.c_unit()), span);
             }
             b"write" | b"writeln" => {
@@ -778,13 +778,16 @@ impl<'a> B<'a> {
                 let Some(&dst) = pre.first() else { return };
                 let plan = plan.unwrap_or_default();
                 let (g, t) = self.writer_place(dst, span);
+                if self.ety(e) != self.s.fmt_result {
+                    return self.write_io(dest, g, t, &plan, name.ends_with(b"ln"), span);
+                }
                 let w = if matches!(*self.s.tcx.kind(t), TyKind::Adt(a, _) if Some(a) == self.s.lang_string) {
                     // into a String (docs/rsc-m5-format.md 3): its sink
                     self.string_sink(g, t, span)
                 } else {
                     Operand::Copy(proj(&g, Proj::Field(0)))
                 };
-                self.write_fmt(w, &plan, name.ends_with(b"ln"), span);
+                self.write_fmt(w, &plan, name.ends_with(b"ln"), None, span);
                 let rv = self.fmt_ok();
                 self.assign(dest, rv, span);
             }
@@ -803,7 +806,7 @@ impl<'a> B<'a> {
                 let c = self.s.callee(new, Vec::new());
                 self.call_into(c, Vec::new(), Place::local(s), false, span);
                 let k = self.string_sink(Place::local(s), st, span);
-                self.write_fmt(k, &plan.unwrap_or_default(), false, span);
+                self.write_fmt(k, &plan.unwrap_or_default(), false, None, span);
                 self.assign(dest, Rvalue::Use(Operand::Move(Place::local(s))), span);
             }
             b"panic" | b"unreachable" | b"todo" | b"unimplemented" => {
@@ -874,7 +877,7 @@ impl<'a> B<'a> {
                         let head: &[u8] = if ne { b"assertion `left != right` failed: " } else { b"assertion `left == right` failed: " };
                         let hs = self.c_str(head);
                         self.rt(RtFn::Write, alloc::vec![wo.clone(), hs], span);
-                        self.write_fmt(wo, pl, false, span);
+                        self.write_fmt(wo, pl, false, None, span);
                         self.rt(RtFn::PanicAssertEnd, alloc::vec![lp, dfo, rp, dfb], span);
                     }
                 }
@@ -885,6 +888,55 @@ impl<'a> B<'a> {
                 let _ = e;
             }
         }
+    }
+
+    /// `write!(w, ..)` into an io::Write W at `g` (contract 3.5.3): `a =
+    /// FmtAdapter::new(&mut *w)`, the pieces into the sink `(sink_write::<
+    /// FmtAdapter<W>>, &mut a)` (each its write_str), then `a.finish(r)`.
+    /// The first piece that fails ends it with `Err(fmt::Error)`, as
+    /// rustc's write_fmt.
+    fn write_io(&mut self, dest: Place, g: Place, t: TyId, plan: &FmtPlan, nl: bool, span: Sp) {
+        let p = self.s.p;
+        let (Some(new), Some(fin), Some(a), Some(sw)) = (self.s.adapter_fn(b"new"), self.s.adapter_fn(b"finish"), self.s.io_lang[1], self.s.io_lang[2]) else { return };
+        let at = self.ty(TyKind::Adt(AdtId(a), alloc::vec![t]));
+        let wt = self.ty(TyKind::Ref(Mutbl::Mut, t));
+        let wr = self.rv_temp(Rvalue::Ref(BorrowKind::Mut, g), wt, span);
+        let ad = self.temp(at, span);
+        let c = self.s.callee(new, alloc::vec![t]);
+        self.call_into(c, alloc::vec![Operand::Move(Place::local(wr))], Place::local(ad), false, span);
+        let kind = match self.s.callee(FnId(sw), alloc::vec![at]) {
+            Callee::Fn(f) => ConstKind::FnAddr(f),
+            Callee::Generic(f, x) | Callee::Trait(f, x) => ConstKind::GenericFnAddr(f, x),
+            Callee::Ptr(_) => ConstKind::Zst,
+        };
+        let ft = self.fn_ptr_ty(FnId(sw), &[at]);
+        let f = self.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Const(Const { ty: ft, kind }), p.ptr_c), p.ptr_c, span);
+        let ap = self.ty(TyKind::RawPtr(Mutbl::Mut, at));
+        let r = self.ptr_of(Place::local(ad), at, Mutbl::Mut, span);
+        let r = self.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, r, ap), ap, span);
+        let kt = self.ty(TyKind::Tuple(alloc::vec![p.ptr_c, ap]));
+        let k = self.rv_temp(Rvalue::Aggregate(AggKind::Tuple, alloc::vec![Operand::Move(Place::local(f)), Operand::Move(Place::local(r))]), kt, span);
+        let w = match self.ptr_of(Place::local(k), kt, Mutbl::Mut, span) {
+            Operand::Move(q) => Operand::Copy(q),
+            o => o,
+        };
+        let (fail, join) = (self.new_block(), self.new_block());
+        self.write_fmt(w, plan, nl, Some(fail), span);
+        let r = self.temp(self.s.fmt_result, span);
+        let ok = self.fmt_ok();
+        self.assign(Place::local(r), ok, span);
+        self.goto(join, span);
+        // Err(fmt::Error): finish returns the io error, or panics
+        self.cur = fail;
+        let Rvalue::Aggregate(AggKind::Adt(res, _, ta), _) = self.fmt_ok() else { return };
+        let ea = self.s.fmt_error.expect("std");
+        let e = Rvalue::Aggregate(AggKind::Adt(ea, 0, Vec::new()), Vec::new());
+        let e = self.rv_temp(e, ta[1], span);
+        self.assign(Place::local(r), Rvalue::Aggregate(AggKind::Adt(res, 1, ta), alloc::vec![Operand::Move(Place::local(e))]), span);
+        self.goto(join, span);
+        self.cur = join;
+        let c = self.s.callee(fin, alloc::vec![t]);
+        self.call_into(c, alloc::vec![Operand::Move(Place::local(ad)), Operand::Move(Place::local(r))], dest, false, span);
     }
 
     /// The panic location of `span`; in a `#[track_caller]` fn, its
@@ -942,7 +994,7 @@ impl<'a> B<'a> {
             let s = self.c_str(prefix);
             self.rt(RtFn::Write, alloc::vec![wo.clone(), s], span);
         }
-        self.write_fmt(wo, plan, false, span);
+        self.write_fmt(wo, plan, false, None, span);
         self.rt(RtFn::PanicEnd, Vec::new(), span);
     }
 
@@ -987,7 +1039,9 @@ impl<'a> B<'a> {
     }
 
     /// The pieces of `plan` to sink `w`; `nl` appends a newline.
-    fn write_fmt(&mut self, w: Operand, plan: &FmtPlan, nl: bool, span: Sp) {
+    /// The pieces of `plan` into sink `w`; with `stop`, to that block at
+    /// the first piece that fails (an io write!'s fmt::Error).
+    fn write_fmt(&mut self, w: Operand, plan: &FmtPlan, nl: bool, stop: Option<Bb>, span: Sp) {
         let mut places = Vec::new();
         let mut tys = Vec::new();
         for a in plan.args.iter() {
@@ -1021,19 +1075,28 @@ impl<'a> B<'a> {
                 _ => pieces.push(FPiece::Lit(alloc::vec![b'\n'])),
             }
         }
+        let st = stop.map(|_| self.temp(self.s.p.i32_, span));
         for pc in pieces.iter() {
             match pc {
                 FPiece::Lit(b) => {
                     let s = self.c_str(b);
-                    self.rt(RtFn::Write, alloc::vec![w.clone(), s], span);
+                    let r = self.rt(RtFn::Write, alloc::vec![w.clone(), s], span);
+                    if let Some(t) = st {
+                        self.assign(Place::local(t), Rvalue::Use(Operand::Move(Place::local(r))), span);
+                    }
                 }
                 FPiece::Arg { arg, spec, width, prec } => {
                     let wp = width.map(|i| places[i as usize].clone());
                     let pp = prec.map(|i| places[i as usize].clone());
                     let so = self.spec_operand(spec, wp, pp, span);
                     let i = *arg as usize;
-                    self.fmt_value(Tgt::Sink(w.clone(), so), places[i].clone(), tys[i], spec.ty == b'?', None, span);
+                    self.fmt_value(Tgt::Sink(w.clone(), so), places[i].clone(), tys[i], spec.ty == b'?', st.map(Place::local), span);
                 }
+            }
+            if let (Some(t), Some(bb)) = (st, stop) {
+                let next = self.new_block();
+                self.term(TermKind::SwitchInt { discr: Operand::Copy(Place::local(t)), targets: alloc::vec![(0, next)], otherwise: bb }, span);
+                self.cur = next;
             }
         }
     }

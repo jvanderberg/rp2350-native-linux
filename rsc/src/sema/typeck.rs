@@ -69,7 +69,8 @@ pub enum Res {
 
 /// An adjustment applied to an expression's value: `derefs` derefs, then
 /// an autoref, then an unsize (`&[T; N]` to `&[T]`) or a reify (fn item
-/// to fn pointer).
+/// to fn pointer), then `ptr`: a reference (or `*mut T`) to a raw
+/// pointer, of the autoref's mutability (a `*mut`'s: `*const`), G24.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Adjust {
     pub derefs: u8,
@@ -77,6 +78,7 @@ pub struct Adjust {
     pub autoref: u8,
     pub unsize: bool,
     pub reify: bool,
+    pub ptr: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -677,6 +679,20 @@ impl<'a> Ck<'a> {
                         inner = z;
                     }
                 }
+                // &mut T -> *mut T, &T -> *const T (a reborrow, then the
+                // pointer), *mut T -> *const T
+                (TyKind::Ref(ma, x) | TyKind::RawPtr(ma, x), TyKind::RawPtr(mt, y)) if (if matches!(ka, TyKind::Ref(..)) { *ma == Mutbl::Mut || *mt == Mutbl::Not } else { *ma == Mutbl::Mut && *mt == Mutbl::Not }) && self.unify(*x, *y) => {
+                    let mt = *mt;
+                    let mut adj = Adjust { ptr: true, ..Adjust::default() };
+                    if matches!(ka, TyKind::Ref(..)) {
+                        (adj.derefs, adj.autoref) = (1, 1 + (mt == Mutbl::Mut) as u8);
+                        if mt == Mutbl::Mut {
+                            self.mark_mut(e);
+                        }
+                    }
+                    self.t.adj[e.index()] = adj;
+                    return true;
+                }
                 (TyKind::FnDef(f, args), TyKind::FnPtr(..)) => {
                     let (ps, r) = self.sig_of(*f, args);
                     let fp = self.mk(TyKind::FnPtr(ps, r));
@@ -845,6 +861,11 @@ impl<'a> Ck<'a> {
                         if tt != p.never && self.sh(tt) != p.unit && !self.unify(tt, p.unit) {
                             let m = cat(&["`if` may be missing an `else` clause: expected `()`, found `", &self.tys(tt), "`"]);
                             self.err(sp, "E0317", m);
+                        }
+                        // its `()` is the coercion target's (a closure's
+                        // return, G27: `|x| { if x > 0 {} }`)
+                        if let Some(t) = target {
+                            self.unify(t, p.unit);
                         }
                         p.unit
                     }
@@ -1158,6 +1179,26 @@ impl<'a> Ck<'a> {
     }
 
     /// The type of `Adt(a, fresh vars)`.
+    /// adt_fresh for a value being built: its parameters' bounds (G22)
+    /// become obligations (a hole, a bound's associated type: a variable).
+    fn adt_new(&mut self, sp: Sp, a: AdtId) -> (TyId, Vec<TyId>) {
+        let (t, args) = self.adt_fresh(a);
+        if let Some(k) = self.s.adt_bounds.iter().position(|x| x.0 == a) {
+            for b in self.s.adt_bounds[k].1.clone() {
+                let bt = self.s.tcx.subst(b.ty, &args);
+                let ba = b.args.iter().map(|&x| if matches!(self.s.tcx.kind(x), TyKind::Param(super::traits::HOLE..)) { self.inf.new_var(VarKind::Gen) } else { self.s.tcx.subst(x, &args) }).collect();
+                self.obligs.push((sp, bt, b.tr, ba));
+            }
+        }
+        let cp = self.s.adtinfo[a.0 as usize].copy_params;
+        for (k, &x) in args.iter().enumerate() {
+            if k < 64 && cp & (1u64 << k) != 0 {
+                self.obligs.push((sp, x, super::traits::COPY, Vec::new()));
+            }
+        }
+        (t, args)
+    }
+
     fn adt_fresh(&mut self, a: AdtId) -> (TyId, Vec<TyId>) {
         let n = self.s.adtinfo[a.0 as usize].params;
         let args: Vec<TyId> = (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect();
@@ -1345,7 +1386,7 @@ impl<'a> Ck<'a> {
             }
             Def::Variant(a, v) => {
                 self.t.res[e.index()] = Res::Ctor(a, v);
-                let (t, args) = self.adt_fresh(a);
+                let (t, args) = self.adt_new(sp, a);
                 match self.s.adtinfo[a.0 as usize].ctors[v as usize] {
                     CtorKind::Unit => t,
                     CtorKind::Tuple => {
@@ -1849,6 +1890,8 @@ impl<'a> Ck<'a> {
             _ => None,
         };
         let from = self.expr(x, hint);
+        // `h.run(5u8) as u64`: a bound's projection decides `?R` first
+        self.settle(from);
         let f = self.sh(from);
         let ok = match (self.inf.var_kind(f), self.kind_of(f), self.kind_of(to)) {
             (Some(VarKind::Int), _, Some(TyKind::Int(_) | TyKind::Float(_))) => true,
@@ -1932,7 +1975,9 @@ impl<'a> Ck<'a> {
     fn call(&mut self, e: ExprId, f: ExprId, args: ast::List<ExprId>, exp: Option<TyId>) -> TyId {
         let args: Vec<ExprId> = self.ast.list(args).to_vec();
         let ft = self.expr(f, None);
-        let res = self.t.res[self.peel(f).index()];
+        let p = self.peel(f);
+        // `keep(c)(1)`: the inner call's Res is its own callee's, not this one's
+        let res = if matches!(self.ast[p].kind, ExprKind::Call(..)) { Res::None } else { self.t.res[p.index()] };
         match res {
             Res::Fn(fid) => {
                 self.t.res[e.index()] = Res::Fn(fid);
@@ -2154,7 +2199,9 @@ impl<'a> Ck<'a> {
             self.push_obligations(sp, d, &a);
             let r = self.sig_of(d, &a).1;
             self.t.margs.push((k, a));
-            // into_iter's result; next's `Option<Item>`
+            // into_iter's result; next's `Option<Item>`, its projection
+            // decided before the body is checked (G26)
+            self.settle(r);
             ty = r;
             if let Some(TyKind::Adt(_, xs)) = self.kind_of(r) {
                 el = xs.first().copied().unwrap_or(el);
@@ -2338,7 +2385,7 @@ impl<'a> Ck<'a> {
                     };
                     if let Some(b) = b {
                         let unsize = matches!(self.kind_of(st), Some(TyKind::Array(..)));
-                        self.t.adj[mc.recv.index()] = Adjust { derefs: i as u8, autoref: 1, unsize, reify: false };
+                        self.t.adj[mc.recv.index()] = Adjust { derefs: i as u8, autoref: 1, unsize, ..Adjust::default() };
                         self.t.res[e.index()] = Res::Builtin(b);
                         self.args(e, &[], &args, "method");
                         return match b {
@@ -2457,6 +2504,9 @@ impl<'a> Ck<'a> {
             self.t.margs.push((e.index() as u32, targs));
         }
         self.args(e, &ps[1..], args, "method");
+        // a projection's value (`it.next()`'s `Option<Item>`), as rustc's
+        // normalized signature (G26)
+        self.settle(r);
         r
     }
 
@@ -2612,7 +2662,7 @@ impl<'a> Ck<'a> {
             }
         };
         self.t.res[e.index()] = Res::Ctor(a, v);
-        let (t, args) = self.adt_fresh(a);
+        let (t, args) = self.adt_new(sp, a);
         let nf = self.s.tcx.adt(a).variants[v as usize].fields.len();
         let mut seen = alloc::vec![false; nf];
         for f in self.ast.list(fields).to_vec() {
@@ -3322,13 +3372,13 @@ impl<'a> Ck<'a> {
                     return self.err_ty();
                 };
                 let t = self.expr(dst, None);
-                self.write_dst(dst, t);
+                let r = self.write_dst(dst, t);
                 if let Some(f) = fmt {
                     self.fmt_plan(m, f, args);
                 } else if n == b"write" {
                     self.err(sp, "", String::from("requires at least a format string argument"));
                 }
-                self.s.fmt_result
+                r
             }
             b"assert" | b"debug_assert" => {
                 if let Some(&c) = pre.first() {
@@ -3475,6 +3525,7 @@ impl<'a> Ck<'a> {
                     FmtSrc::Var(v) => (self.t.vars[v as usize].ty, fsp),
                     FmtSrc::Const(c) => (self.s.consts[c.0 as usize].ty, fsp),
                 };
+                self.settle(t);
                 self.need_fmt(asp, t, spec.ty == b'?');
                 if matches!(spec.ty, b'x' | b'X' | b'o' | b'b') && !self.is_int(t) {
                     let m = cat(&["the trait bound `", &self.tys(t), ": fmt::LowerHex` is not satisfied"]);
@@ -3507,23 +3558,39 @@ impl<'a> Ck<'a> {
         t
     }
 
-    /// `write!`'s destination `dst` of type `t`: a `&mut fmt::Formatter`, or
-    /// a String (or `&mut` of one), `s` by its autoref `&mut s`. Known
-    /// divergence: `fmt::Write` need not be in scope (rustc's E0599 without
-    /// it; real code has the import, and the check cost 176 B).
-    fn write_dst(&mut self, dst: ExprId, t: TyId) {
+    /// `write!`'s destination `dst` of type `t`, and the macro's type: a
+    /// `&mut fmt::Formatter`, or a String (or `&mut` of one), `s` by its
+    /// autoref `&mut s` (fmt::Result); else an io::Write W (or `&mut W`),
+    /// through std::io::FmtAdapter (contract 3.5.3: `FmtAdapter::finish`'s
+    /// io::Result). Known divergence: the trait need not be in scope
+    /// (rustc's E0599 without it; real code has the import, and the check
+    /// cost 176 B).
+    fn write_dst(&mut self, dst: ExprId, t: TyId) -> TyId {
         let mut x = t;
         while let Some(TyKind::Ref(Mutbl::Mut, y)) = self.kind_of(x) {
             x = y;
         }
-        if matches!(self.kind_of(x), Some(TyKind::Adt(a, _)) if Some(a) == self.s.lang_string) {
-            if x == t {
-                self.mark_mut(dst);
+        let string = matches!(self.kind_of(x), Some(TyKind::Adt(a, _)) if Some(a) == self.s.lang_string);
+        if string || !self.is_formatter_ref(t) {
+            let io = self.s.io_lang[0].filter(|&w| !string && self.has_impl_of(w, x));
+            let fin = self.s.adapter_fn(b"finish");
+            if let (Some(w), Some(f)) = (io, fin) {
+                self.obligs.push((self.ast[dst].sp, x, w, Vec::new()));
+                if x == t {
+                    self.mark_mut(dst);
+                }
+                return self.sig_of(f, &[x]).1;
             }
-        } else if !self.is_formatter_ref(t) {
-            let m = cat(&["`write!` to `", &self.tys(t), "` (a `&mut fmt::Formatter` or a String)"]);
-            self.s.unsupported(self.file, self.ast[dst].sp, &m);
+            if string {
+                if x == t {
+                    self.mark_mut(dst);
+                }
+            } else {
+                let m = cat(&["`write!` to `", &self.tys(t), "` (a `&mut fmt::Formatter`, a String or an io::Write)"]);
+                self.s.unsupported(self.file, self.ast[dst].sp, &m);
+            }
         }
+        self.s.fmt_result
     }
 
     /// E0277 unless `t` implements Display (or Debug).
@@ -3573,6 +3640,13 @@ impl<'a> Ck<'a> {
     /// which decides `?T`), for inference only (the obligations are
     /// checked as a whole later). Each obligation is tried once; a round
     /// that decided something tries the rest again.
+    /// select_pending when `t` still has variables to decide.
+    fn settle(&mut self, t: TyId) {
+        if !self.obligs.is_empty() && self.inf.has_vars(&self.s.tcx, t) {
+            self.select_pending();
+        }
+    }
+
     fn select_pending(&mut self) {
         let mut list: Vec<(TyId, u32, Vec<TyId>)> = self.obligs.iter().map(|o| (o.1, o.2, o.3.clone())).collect();
         let mut tried = alloc::vec![false; list.len()];
