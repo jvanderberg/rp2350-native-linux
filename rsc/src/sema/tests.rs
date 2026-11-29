@@ -950,6 +950,23 @@ fn format_macro() {
     assert_eq!(codes("fn main() { let _: i32 = format!(\"x\"); }"), ["E0308"]);
 }
 
+/// `write!`/`writeln!` into a String (`String` or `&mut String`, with
+/// `fmt::Write` in scope): format!'s sink over the String's place, then
+/// `Ok(())` (`s` marked used mutably, for borrowck's E0596); no `Write`
+/// in scope is E0599.
+#[test]
+fn write_string() {
+    let t = ir("use std::fmt::Write;\nfn f(o: &mut String) { let _ = writeln!(o, \"{}\", 1); }\nfn main() { let mut s = String::new(); let _ = write!(s, \"a\"); f(&mut s); }");
+    for name in ["fn rs.main(", "fn rs.f("] {
+        let at = t.find(name).unwrap();
+        let m = &t[at..at + t[at..].find("\n}\n").unwrap()];
+        assert!(m.contains("rs_string_sink_init(move _") && m.contains("rs_write(copy _"), "{name}:\n{m}");
+    }
+    let w = "use std::fmt::Write;\n";
+    assert_eq!(codes("fn main() { let mut s = String::new(); let _ = write!(s, \"x\"); }"), ["E0599"]);
+    assert_eq!(codes(&std::format!("{w}fn main() {{ let mut n = 1; let _ = write!(n, \"x\"); }}")), ["-"]);
+}
+
 /// Operator overloading: `a + b`, `-a` on an ADT are its std::ops impl's
 /// calls by value, `a += b` the `*Assign` one on a two-phase `&mut a`; in a
 /// generic body the trait's method (resolved per instance); a scalar's
