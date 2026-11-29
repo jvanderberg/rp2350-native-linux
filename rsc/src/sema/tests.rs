@@ -1627,9 +1627,18 @@ fn std_import_matches_embedded() {
         let r = std::panic::catch_unwind(|| {
             let (mut d0, mut s0) = (Vec::new(), Collect::default());
             let c0 = analyze("t.rs", src.as_bytes().to_vec(), opts(), &mut d0, &mut s0);
-            let (mut d1, mut s1) = (Vec::new(), Collect::default());
-            let lib = crate::meta::StdLib::open(rm.clone()).unwrap();
-            let c1 = analyze_with_std("t.rs", src.as_bytes().to_vec(), opts(), Some(lib), &mut d1, &mut s1);
+            let mut s1 = Collect::default();
+            let mut s = Sema::new(opts(), Interner::new());
+            s.std_lib = Some(crate::meta::StdLib::open(rm.clone()).unwrap());
+            let ok = s.run("t.rs", src.as_bytes().to_vec(), &mut s1);
+            let mut d1 = core::mem::take(&mut s.diags);
+            crate::syntax::sort_diags(&mut d1);
+            // std's synthesized fns are found, not built again
+            let synth: Vec<&FnSrc> = s.fninfo.iter().map(|i| &i.src).filter(|x| matches!(x, FnSrc::Debug(_) | FnSrc::Eq(_) | FnSrc::Cmp(..) | FnSrc::Display(_) | FnSrc::FmtImpl(..) | FnSrc::Clone(_) | FnSrc::Default(_) | FnSrc::From(..))).collect();
+            if let Some(x) = synth.iter().enumerate().find(|(i, x)| synth[..*i].contains(x)) {
+                return std::format!("synthesized twice: {:?}", x.1);
+            }
+            let c1 = ok.then(|| Crate { tcx: s.tcx, sy: s.sy, std_sema: Vec::new() });
             if show(&d0) != show(&d1) {
                 return std::format!("diagnostics:\n{}---\n{}", show(&d0), show(&d1));
             }
@@ -1682,4 +1691,17 @@ fn std_import_cut_is_an_error() {
     let mut s = Sema::new(opts(), Interner::new());
     lib.import(&mut s.tcx, &mut s.sy).unwrap();
     assert_eq!(s.import_std(&sec, &lib.remap), Ok(()));
+}
+
+/// std's lang ids: found in std's build, and set back as given.
+#[test]
+fn std_lang_ids_round_trip() {
+    let mut s = Sema::new(Options { all_std: true, lib: true, ..opts() }, Interner::new());
+    assert!(s.run("std.rs", Vec::new(), &mut Collect::default()), "{}", show(&s.diags));
+    let ids = s.lang_ids();
+    // (but spec_adt, made when a body needs it)
+    assert!(ids.iter().enumerate().all(|(i, x)| x.is_some() || i == 20), "{:?}", ids);
+    let mut t = Sema::new(opts(), Interner::new());
+    t.set_lang_ids(ids);
+    assert_eq!(t.lang_ids(), ids);
 }

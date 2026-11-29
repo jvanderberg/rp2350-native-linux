@@ -1142,7 +1142,7 @@ impl Sema {
     }
 
     /// `f` is used: if it is a std-lite fn not checked yet, queue it (an
-    /// imported one's checked: its instances can be built).
+    /// imported std generic only leaves `lazy`: mono may instantiate it).
     pub fn need(&mut self, f: FnId) {
         if !self.lazy.is_empty() && self.lazy.remove(&f) && self.std_lib.is_none() {
             self.queue.push(f);

@@ -9,7 +9,8 @@
 //! (scopes, mods, traits, impls) are the writer's too: the section holds
 //! them raw. Types, symbols and files go through the Remap. Spans of
 //! std's params, traits and impls are not kept (no body of std's is
-//! checked again). std has no consts.
+//! checked again), nor std's source: a note pointing at a std item (an
+//! E0277's "required by this bound") has no location. std has no consts.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -211,15 +212,7 @@ impl Sema {
             e.u(t as u64);
             e.u(i as u64);
         }
-        // the ids sema keeps by name
-        for x in [self.str_eq.map(|f| f.0), self.clone_trait, self.default_trait, self.from_trait, self.into_trait, self.peq_trait, self.eq_trait]
-            .into_iter()
-            .chain(self.ops_traits)
-            .chain([self.pord_trait, self.ord_trait, self.ordering.map(|a| a.0), self.std_prelude.map(|s| s.0), self.formatter.map(|a| a.0)])
-            .chain([self.lang_box, self.lang_vec, self.lang_string, self.fmt_error, self.spec_adt].map(|a| a.map(|a| a.0)))
-            .chain([Some(self.display_trait), Some(self.debug_trait), Some(self.drop_trait), self.mem_drop.map(|f| f.0)])
-            .chain([self.fmt_markers.map(|m| m.0 .0), self.fmt_markers.map(|m| m.1 .0)])
-        {
+        for x in self.lang_ids() {
             e.opt(x);
         }
         e.u(self.prelude.0 as u64);
@@ -254,6 +247,63 @@ impl Sema {
             e.u(f.0 as u64);
         }
         e.0
+    }
+}
+
+/// How many of std's ids sema keeps by name (`Sema::lang_ids`).
+pub const LANG_IDS: usize = 27;
+
+impl Sema {
+    /// std's ids that sema keeps by name, in the section's order: a new
+    /// one goes here and in `set_lang_ids`, at the same place.
+    #[cfg(not(feature = "board"))]
+    pub fn lang_ids(&self) -> [Option<u32>; LANG_IDS] {
+        let (a, f) = (|x: Option<AdtId>| x.map(|a| a.0), |x: Option<FnId>| x.map(|f| f.0));
+        let [o0, o1, o2, o3] = self.ops_traits;
+        [
+            f(self.str_eq),
+            self.clone_trait,
+            self.default_trait,
+            self.from_trait,
+            self.into_trait,
+            self.peq_trait,
+            self.eq_trait,
+            o0,
+            o1,
+            o2,
+            o3,
+            self.pord_trait,
+            self.ord_trait,
+            a(self.ordering),
+            self.std_prelude.map(|s| s.0),
+            a(self.formatter),
+            a(self.lang_box),
+            a(self.lang_vec),
+            a(self.lang_string),
+            a(self.fmt_error),
+            a(self.spec_adt),
+            Some(self.display_trait),
+            Some(self.debug_trait),
+            Some(self.drop_trait),
+            f(self.mem_drop),
+            self.fmt_markers.map(|m| m.0 .0),
+            self.fmt_markers.map(|m| m.1 .0),
+        ]
+    }
+
+    /// Sets the ids `lang_ids` gives.
+    pub fn set_lang_ids(&mut self, ids: [Option<u32>; LANG_IDS]) {
+        let fnid = |x: Option<u32>| x.map(FnId);
+        let adt = |x: Option<u32>| x.map(AdtId);
+        self.str_eq = fnid(ids[0]);
+        [self.clone_trait, self.default_trait, self.from_trait, self.into_trait, self.peq_trait, self.eq_trait] = [ids[1], ids[2], ids[3], ids[4], ids[5], ids[6]];
+        self.ops_traits = [ids[7], ids[8], ids[9], ids[10]];
+        (self.pord_trait, self.ord_trait, self.ordering) = (ids[11], ids[12], adt(ids[13]));
+        (self.std_prelude, self.formatter) = (ids[14].map(ScopeId), adt(ids[15]));
+        [self.lang_box, self.lang_vec, self.lang_string, self.fmt_error, self.spec_adt] = [adt(ids[16]), adt(ids[17]), adt(ids[18]), adt(ids[19]), adt(ids[20])];
+        (self.display_trait, self.debug_trait, self.drop_trait) = (ids[21].unwrap_or(0), ids[22].unwrap_or(0), ids[23].unwrap_or(0));
+        self.mem_drop = fnid(ids[24]);
+        self.fmt_markers = ids[25].zip(ids[26]).map(|(a, b)| (FnId(a), FnId(b)));
     }
 }
 
@@ -471,18 +521,7 @@ impl Sema {
         }
         let n = d.n();
         self.trait_decls.0 = (0..n).map(|_| (d.u(), d.u())).collect();
-        let ids: [Option<u32>; 27] = core::array::from_fn(|_| d.opt());
-        let fnid = |x: Option<u32>| x.map(FnId);
-        let adt = |x: Option<u32>| x.map(AdtId);
-        self.str_eq = fnid(ids[0]);
-        [self.clone_trait, self.default_trait, self.from_trait, self.into_trait, self.peq_trait, self.eq_trait] = [ids[1], ids[2], ids[3], ids[4], ids[5], ids[6]];
-        self.ops_traits = [ids[7], ids[8], ids[9], ids[10]];
-        (self.pord_trait, self.ord_trait, self.ordering) = (ids[11], ids[12], adt(ids[13]));
-        (self.std_prelude, self.formatter) = (ids[14].map(ScopeId), adt(ids[15]));
-        [self.lang_box, self.lang_vec, self.lang_string, self.fmt_error, self.spec_adt] = [adt(ids[16]), adt(ids[17]), adt(ids[18]), adt(ids[19]), adt(ids[20])];
-        (self.display_trait, self.debug_trait, self.drop_trait) = (ids[21].unwrap_or(0), ids[22].unwrap_or(0), ids[23].unwrap_or(0));
-        self.mem_drop = fnid(ids[24]);
-        self.fmt_markers = ids[25].zip(ids[26]).map(|(a, b)| (FnId(a), FnId(b)));
+        self.set_lang_ids(core::array::from_fn(|_| d.opt()));
         self.prelude = ScopeId(d.u());
         self.fmt_result = d.ty();
         let n = d.n();
@@ -509,14 +548,21 @@ impl Sema {
             }
         }
         // std's symbols are taken (its fns are global in libstd.a); its
-        // generic fns are instantiated once needed (as embedded: `need`)
+        // generic fns are instantiated once needed (as embedded: `need`);
+        // its synthesized fns (built, in libstd.a) are found, not rebuilt
+        // (drop glue: through `tcx.drop_glue`, F's)
         for i in 0..self.tcx.fns.len() {
             let s = self.tcx.fns[i].symbol.clone();
             self.unique_symbol(&s);
             if self.tcx.fns[i].generics > 0 {
                 self.lazy.insert(FnId(i as u32));
             }
+            use FnSrc::*;
+            if matches!(self.fninfo.get(i).map(|x| x.src), Some(Debug(_) | Eq(_) | Cmp(..) | Display(_) | FmtImpl(..) | Clone(_) | Default(_) | From(..))) {
+                self.synth.push(FnId(i as u32));
+            }
         }
+        self.synth_done = self.synth.len();
         match d.err {
             Some(e) => Err(e),
             None => Ok(()),
