@@ -1,6 +1,0 @@
-class: rsc-reject
-signature: error[EN]: no field `fN` on type `_` (and the other sigs.txt lines)
-seed: 6120024 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv --m6 --known-triggers (gen.py of d74c7cc)
-detail: call1(|c| c.f1, s): error[E0282]: no field `f1` on type `_`
-Hand-reduced (repro.rs). Before gen.py annotated these parameters, most of
-528 rejects in 624 --m6 programs at 37154c9. Known bug closure-arg-order.

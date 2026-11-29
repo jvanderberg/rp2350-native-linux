@@ -1480,9 +1480,8 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
 
     def m6_first(self, t):
         """An unannotated parameter is fine in a closure passed before the argument that fixes
-        its type (rustc checks closure arguments last). rsc checks them in order (known bug
-        closure-arg-order): only with --known-triggers."""
-        return self.known_triggers and self.m6_concrete(t)
+        its type (rustc checks closure arguments last; so does rsc since dbc9cf6)."""
+        return self.m6_concrete(t)
 
     def m6_concrete(self, t):
         """An argument of type t is typed without context (so an unannotated closure
@@ -2014,6 +2013,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         def __init__(self, code, item, de, exact, n):
             self.code, self.item, self.de, self.exact, self.n = code, item, de, exact, n
             self.own = False  # an iter() of the statement's own array or Vec: iter_mut() works too
+            self.direct = False  # a source (or its peekable()): rsc types a closure parameter on it
 
     def m7_ty(self):
         return self.wpick([(4, "i32"), (3, "u32"), (2, "u8"), (2, "u16"), (2, "i64"), (2, "u64"), (2, "usize"),
@@ -2035,6 +2035,11 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
 
     def m7_source(self, env, ctx, out, pad, t=None, item=None):
         """A source iterator (setup lines appended to out); t / item: what it must yield."""
+        it = self._m7_source(env, ctx, out, pad, t, item)
+        it.direct = "@" not in it.code
+        return it
+
+    def _m7_source(self, env, ctx, out, pad, t=None, item=None):
         t = t or self.m7_ty()
         opts = [(3, "range"), (3, "iter"), (2, "into"), (1, "copied"), (1, "arr")]
         envs = [v for v in env.vars() if kind(v.ty) in ("sl", "msl", "arr", "hv") and v.ty[1] == t
@@ -2072,28 +2077,28 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             return self.It("%s.into_iter()" % v, ("v", t), True, True, n)
         return self.It("%s.iter().@%s<%s>()" % (v, self.pick(["copied", "cloned"]), t), ("v", t), False, False, n)
 
-    def m7_param(self, item, by_ref, ctx, bare=False):
+    def m7_param(self, item, by_ref, ctx, bare=False, direct=False):
         """A closure parameter for an Item (by_ref: the closure gets &Item): (pattern, [(name, ty)]).
-        A reference Item's parameter is annotated unless --known-triggers (known bug
-        adapter-item: after take, skip, rev, chain, .. on a slice iterator it is `_`);
+        The parameter is annotated unless --known-triggers or the closure is on a source
+        (direct): known bug adapter-item, rsc leaves it `_` after any adapter but peekable;
         bare: no annotation (a tuple pattern's element: m7_tuple annotates)."""
         k, t = item
         x = ctx.fresh("x")
-        ann = k in ("r", "m") and not self.known_triggers and not bare
+        ann = not direct and not self.known_triggers and not bare
         if k == "m":
             return (x + ": &mut " + t if ann else x), [(x, ("mut", t))]
         depth = (1 if k == "r" else 0) + (1 if by_ref else 0)
         ty = "&" * depth + t
         if depth == 0:
-            return x, [(x, t)]
+            return (x + ": " + t if ann else x), [(x, t)]
         if depth == 1 and self.chance(0.5):
             return (x + ": " + ty if ann else x), [(x, ("ref", t))]
         return "&" * depth + x + (": " + ty if ann else ""), [(x, t)]
 
     def m7_tuple(self, pats, tys):
-        """A tuple pattern, annotated when an element is a reference (adapter-item)."""
+        """A tuple pattern, annotated (adapter-item: enumerate and zip are adapters)."""
         p = "(%s)" % ", ".join(pats)
-        if any(t.startswith("&") for t in tys) and not self.known_triggers:
+        if not self.known_triggers:
             p += ": (%s)" % ", ".join(tys)
         return p
 
@@ -2111,16 +2116,16 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             return ".map(|y: &%s| *y)" % m.group(2) if m.group(1) == "copied" else ".map(|y: &%s| y.clone())" % m.group(2)
         return re.sub(r"\.@(copied|cloned)<([a-z0-9]+)>\(\)", sub, code)
 
-    def m7_cl(self, t, item, by_ref, env, ctx, n, ann=False):
+    def m7_cl(self, t, item, by_ref, env, ctx, n, ann=False, direct=False):
         """|p| body of type t over one Item."""
-        pat, ps = self.m7_param(item, by_ref, ctx)
+        pat, ps = self.m7_param(item, by_ref, ctx, direct=direct)
         body, _ = self.m6_body(t, env, ctx, 2, ps, mult=max(1, n), ret=False, focus=0.7)
         if ann and pat == ps[0][0]:
             pat = "%s: %s" % (pat, self.p.rs(ps[0][1]))
         return "|%s| %s" % (pat, body)
 
-    def m7_bool_cl(self, item, by_ref, env, ctx, n):
-        return self.m7_cl("bool", item, by_ref, env, ctx, n)
+    def m7_bool_cl(self, item, by_ref, env, ctx, n, direct=False):
+        return self.m7_cl("bool", item, by_ref, env, ctx, n, direct=direct)
 
     def m7_adapt(self, it, env, ctx, out, pad):
         """One adapter on it, or None."""
@@ -2131,6 +2136,9 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                 (1, "flat_map"), (2 if k == "r" else 0, "copied"), (1, "peekable"), (1, "sidefx")]
         if k == "m":
             opts = [(1, "mutmap")]
+        elif ".filter_map(" in it.code and not self.known_triggers:
+            # known bug filtermap-map: rsc rejects a map, filter_map or flat_map anywhere after a filter_map
+            opts = [o for o in opts if o[1] not in ("map", "filter_map", "enumerate", "zip", "flat_map", "sidefx")]
         c = self.wpick(opts)
         if c == "mutmap":
             x = ctx.fresh("x")
@@ -2139,24 +2147,24 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             return self.It("%s.map(|%s| { *%s = %s; *%s })" % (it.code, xa, x, e, x), ("v", t), it.de, it.exact, n)
         if c == "map":
             t2 = self.m7_ty() if self.chance(0.6) else t
-            return self.It("%s.map(%s)" % (it.code, self.m7_cl(t2, it.item, False, env, ctx, n)), ("v", t2), it.de, it.exact, n)
+            return self.It("%s.map(%s)" % (it.code, self.m7_cl(t2, it.item, False, env, ctx, n, direct=it.direct)), ("v", t2), it.de, it.exact, n)
         if c == "sidefx":
             # a printing map: the calls' order against rustc's (laziness, rev, take, ..)
             if not self.m6_say(ctx, n):
                 return None
             x = ctx.fresh("x")
-            xa = x + ": " + self.m7_item_ty(it.item) if k != "v" and not self.known_triggers else x
+            xa = x + ": " + self.m7_item_ty(it.item) if not it.direct and not self.known_triggers else x
             return self.It('%s.map(|%s| { println!("%s fx {:?}", %s); %s })' % (it.code, xa, ctx.fn.name, x, x),
                            it.item, it.de, it.exact, n)
         if c == "filter":
-            return self.It("%s.filter(%s)" % (it.code, self.m7_bool_cl(it.item, True, env, ctx, n)), it.item, it.de, False, n)
+            return self.It("%s.filter(%s)" % (it.code, self.m7_bool_cl(it.item, True, env, ctx, n, direct=it.direct)), it.item, it.de, False, n)
         if c == "take_while":
-            return self.It("%s.take_while(%s)" % (it.code, self.m7_bool_cl(it.item, True, env, ctx, n)), it.item, False, False, n)
+            return self.It("%s.take_while(%s)" % (it.code, self.m7_bool_cl(it.item, True, env, ctx, n, direct=it.direct)), it.item, False, False, n)
         if c == "skip_while":
-            return self.It("%s.skip_while(%s)" % (it.code, self.m7_bool_cl(it.item, True, env, ctx, n)), it.item, False, False, n)
+            return self.It("%s.skip_while(%s)" % (it.code, self.m7_bool_cl(it.item, True, env, ctx, n, direct=it.direct)), it.item, False, False, n)
         if c == "filter_map":
             t2 = self.m7_ty()
-            pat, ps = self.m7_param(it.item, False, ctx)
+            pat, ps = self.m7_param(it.item, False, ctx, direct=it.direct)
             st = env.copy_state()
             cnd, _ = self.m6_body("bool", env, ctx, 2, ps, mult=max(1, n), ret=False, focus=0.7)
             e, _ = self.m6_body(t2, env, ctx, 2, ps, mult=max(1, n), ret=False, focus=0.7)
@@ -2193,13 +2201,15 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             o = self.m7_source(env, ctx, out, pad, t, k)
             return self.It("%s.chain(%s)" % (it.code, o.code), it.item, it.de and o.de, False, n + o.n)
         if c == "flat_map":
-            pat, ps = self.m7_param(it.item, False, ctx)
+            pat, ps = self.m7_param(it.item, False, ctx, direct=it.direct)
             e, _ = self.m6_body("u32", env, ctx, 2, ps, mult=max(1, n), ret=False, focus=0.7)
             return self.It("%s.flat_map(|%s| 0u32..((%s) & 3))" % (it.code, pat, e), ("v", "u32"), it.de, False, n * 3)
         if c == "copied":
             return self.It("%s.@%s<%s>()" % (it.code, self.pick(["copied", "cloned"]), t), ("v", t), False, False, n)
         if c == "peekable":
-            return self.It("%s.peekable()" % it.code, it.item, it.de, it.exact, n)
+            p = self.It("%s.peekable()" % it.code, it.item, it.de, it.exact, n)
+            p.direct = it.direct
+            return p
         return None
 
     def m7_chain(self, env, ctx, out, pad, nmax=4):
@@ -2213,14 +2223,6 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         if it.item[0] == "m":
             it = self.m7_adapt(it, env, ctx, out, pad)
         return it
-
-    def m7_for_src(self, it):
-        """The iterator a for loop runs over: rsc can't use one holding a closure (known bug
-        for-closure-iter), so unless --known-triggers such a chain is collected first."""
-        it.code = self.m7_fix(it.code, False)
-        if "|" not in it.code or self.known_triggers:
-            return it.code
-        return "%s.collect::<Vec<%s>>()" % (it.code, ("&" if it.item[0] == "r" else "") + it.item[1])
 
     def m7_val(self, it):
         """An expression of the Item's value (E) for the code naming it."""
@@ -2249,14 +2251,16 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         k, t = it.item
         n = max(1, it.n)
         fname = ctx.fn.name
+        fm = ".filter_map(" in it.code and not self.known_triggers  # filtermap-map: no map of our own
         c = self.wpick([(2, "count"), (2, "last"), (2, "nth"), (2, "minmax"), (2, "bykey"), (2, "position"), (2, "find"),
-                        (2, "anyall"), (3, "fold"), (3, "sum"), (1, "product"), (3, "collect"), (1, "string"),
-                        (1, "hashmap"), (1, "hashset"), (1, "for_each"), (1, "byref")])
+                        (2, "anyall"), (3, "fold"), (0 if fm else 3, "sum"), (0 if fm else 1, "product"), (3, "collect"),
+                        (0 if fm else 1, "string"), (0 if fm else 1, "hashmap"), (0 if fm else 1, "hashset"),
+                        (1, "for_each"), (1, "byref")])
         it.code = self.m7_fix(it.code, c in ("count", "last", "nth", "minmax", "bykey", "position", "find", "anyall",
                                              "fold", "collect"))
         # a closure the consumer adds itself, over the Item (annotated: adapter-item)
         xn = ctx.fresh("x")
-        xa = xn + ": " + self.m7_item_ty(it.item) if k != "v" and not self.known_triggers else xn
+        xa = xn + ": " + self.m7_item_ty(it.item) if not it.direct and not self.known_triggers else xn
         if c == "count":
             e = "%s.count()" % it.code
         elif c == "last":
@@ -2267,17 +2271,17 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             e = "%s.%s()" % (it.code, self.pick(["min", "max"]))
         elif c == "bykey":
             kt = self.m7_ty()
-            e = "%s.%s(%s)" % (it.code, self.pick(["min_by_key", "max_by_key"]), self.m7_cl(kt, it.item, True, env, ctx, n))
+            e = "%s.%s(%s)" % (it.code, self.pick(["min_by_key", "max_by_key"]), self.m7_cl(kt, it.item, True, env, ctx, n, direct=it.direct))
         elif c == "position":
-            e = "%s.position(%s)" % (it.code, self.m7_bool_cl(it.item, False, env, ctx, n))
+            e = "%s.position(%s)" % (it.code, self.m7_bool_cl(it.item, False, env, ctx, n, direct=it.direct))
         elif c == "find":
-            e = "%s.find(%s)" % (it.code, self.m7_bool_cl(it.item, True, env, ctx, n))
+            e = "%s.find(%s)" % (it.code, self.m7_bool_cl(it.item, True, env, ctx, n, direct=it.direct))
         elif c == "anyall":
-            e = "%s.%s(%s)" % (it.code, self.pick(["any", "all"]), self.m7_bool_cl(it.item, False, env, ctx, n))
+            e = "%s.%s(%s)" % (it.code, self.pick(["any", "all"]), self.m7_bool_cl(it.item, False, env, ctx, n, direct=it.direct))
         elif c == "fold":
             at = self.m7_ty()
             acc = ctx.fresh("x")
-            pat, ps = self.m7_param(it.item, False, ctx)
+            pat, ps = self.m7_param(it.item, False, ctx, direct=it.direct)
             body, _ = self.m6_body(at, env, ctx, 2, [(acc, at)] + ps, mult=n, ret=False, focus=0.7)
             e = "%s.fold(%s, |%s, %s| %s)" % (it.code, self.m7_lit(at), acc, pat, body)
         elif c == "sum":
@@ -2285,6 +2289,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             st = self.pick(["i64", "u64"])
             e = "%s.map(|%s| (%s as %s) & 0xffff).sum::<%s>()" % (it.code, xa, self.m7_val(it) % xn, st, st)
         elif c == "product":
+            xa = xn if self.known_triggers else xn + ": " + self.m7_item_ty(it.item)  # after take(4): adapter-item
             e = "%s.take(4).map(|%s| (%s as u64) & 7 | 1).product::<u64>()" % (it.code, xa, self.m7_val(it) % xn)
         elif c == "collect":
             if k == "m":
@@ -2310,7 +2315,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         elif c == "for_each":
             if not self.m6_say(ctx, it.n):
                 return None
-            pat, ps = self.m7_param(it.item, False, ctx)
+            pat, ps = self.m7_param(it.item, False, ctx, direct=it.direct)
             body, _ = self.m6_body(self.m7_ty(), env, ctx, 2, ps, mult=n, ret=False, focus=0.7)
             out.append('%s%s.for_each(|%s| println!("%s fe {:?}", %s));' % (pad, it.code, pat, fname, body))
             return out
@@ -2348,29 +2353,35 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         x = ctx.fresh("x")
         t = self.m7_ty()
         v = None
-        if c == "chain":
-            it = self.m7_chain(env, ctx, out, pad, 3)
+        pre = []
+        head = None
+        if c in ("chain", "enum"):
+            it = self.m7_chain(env, ctx, out, pad, 3 if c == "chain" else 2)
             if it.item[0] == "m":
                 return None
-            src, var, n = self.m7_for_src(it), Var(x, it.item[1] if it.item[0] == "v" else ("ref", it.item[1]), False, True), it.n
-        elif c == "enum":
-            it = self.m7_chain(env, ctx, out, pad, 2)
-            if it.item[0] == "m":
-                return None
-            i = ctx.fresh("i")
-            env.add(Var(i, "usize", False, True))
-            it.code = self.m7_fix(it.code, False)
-            src, n = "%s.into_iter().enumerate()" % self.m7_for_src(it) if "|" in it.code and not self.known_triggers \
-                else "%s.enumerate()" % it.code, it.n
+            it.code, n = self.m7_fix(it.code, False), it.n
             var = Var(x, it.item[1] if it.item[0] == "v" else ("ref", it.item[1]), False, True)
-            x = "(%s, %s)" % (i, x)
+            pat, ty = x, self.m7_item_ty(it.item)
+            if c == "enum":
+                i = ctx.fresh("i")
+                env.add(Var(i, "usize", False, True))
+                it.code += ".enumerate()"
+                pat, ty = "(%s, %s)" % (i, x), "(usize, %s)" % ty
+            if (c == "enum" or not it.direct) and not self.known_triggers:
+                # known bug for-projection: rsc leaves the item of an adapter `_` (in a for loop and
+                # in it.next() alike), so a while let over next() with the item bound by a typed let
+                j, y = ctx.fresh("it"), ctx.fresh("x")
+                out.append("%slet mut %s = %s;" % (pad, j, it.code))
+                head = "%s%swhile let Some(%s) = %s.next() {" % (pad, (lab + ": ") if lab else "", y, j)
+                pre.append("%s    let %s: %s = %s;" % (pad, pat, ty, y))
+            else:
+                x, src = pat, it.code
         else:
             v, n = self.m7_vec(t, env, ctx, out, pad)
             src = {"ref": "&%s", "mut": "&mut %s", "val": "%s"}[c] % v
             var = Var(x, {"ref": ("ref", t), "mut": ("mut", t), "val": t}[c], False, True)
         env.frozen |= set(w.name for w in env.vars())
-        head = "%s%sfor %s in %s {" % (pad, (lab + ": ") if lab else "", x, src)
-        pre = []
+        head = head or "%s%sfor %s in %s {" % (pad, (lab + ": ") if lab else "", x, src)
         if c == "mut":
             pre.append("%s    *%s = %s;" % (pad, var.name, self.m6_body(t, env, ctx, 2, [(var.name, ("mut", t))], mult=max(1, n),
                                                                     ret=False, focus=0.7)[0]))
@@ -2404,9 +2415,9 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                     out.append("%s%s.sort_by(|%s, %s| (%s).cmp(&(%s)));" % (pad, v, a, b, ka, kb))
             elif c == "bykey":
                 kt = self.m7_ty()
-                out.append("%s%s.sort_by_key(%s);" % (pad, v, self.m7_cl(kt, ("r", t), False, env, ctx, n * 4)))
+                out.append("%s%s.sort_by_key(%s);" % (pad, v, self.m7_cl(kt, ("r", t), False, env, ctx, n * 4, direct=True)))
             elif c == "retain":
-                out.append("%s%s.retain(%s);" % (pad, v, self.m7_bool_cl(("v", t), True, env, ctx, n)))
+                out.append("%s%s.retain(%s);" % (pad, v, self.m7_bool_cl(("v", t), True, env, ctx, n, direct=True)))
             elif c == "dedup":
                 out.append("%s%s.dedup();" % (pad, v))
             elif c == "reverse":
@@ -2438,7 +2449,14 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         x = ctx.fresh("x")
         xv = Var(x, it.item[1] if it.item[0] == "v" else ("ref", it.item[1]), False, True)
         key = "((%s as u8) & 7) as %s" % (self.m7_val(it) % x, kt)
-        out.append("%sfor %s in %s {" % (pad, x, self.m7_for_src(it)))
+        it.code = self.m7_fix(it.code, False)
+        if it.direct or self.known_triggers:
+            out.append("%sfor %s in %s {" % (pad, x, it.code))
+        else:  # for-projection (m7_s_for)
+            j, y = ctx.fresh("it"), ctx.fresh("x")
+            out.append("%slet mut %s = %s;" % (pad, j, it.code))
+            out.append("%swhile let Some(%s) = %s.next() {" % (pad, y, j))
+            out.append("%s    let %s: %s = %s;" % (pad, x, self.m7_item_ty(it.item), y))
         env.push()
         env.add(xv)
         ctx.mult *= max(1, it.n)
