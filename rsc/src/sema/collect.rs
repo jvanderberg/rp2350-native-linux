@@ -1912,6 +1912,15 @@ impl Sema {
         for (i, seg) in segs.iter().enumerate() {
             let last = i + 1 == n;
             let want = if last { ns } else { Ns::Type };
+            // an alias of an ADT as the ADT: `fmt::Result::Ok(())` (rustc's
+            // type_alias_enum_variants), its type arguments inferred, not
+            // taken from the alias (fmt::Result, the one alias rsc has,
+            // fixes them all)
+            if let Some(Def::TyAlias(t)) = cur {
+                if let TyKind::Adt(a, _) = *self.kind(t) {
+                    cur = Some(Def::Adt(a));
+                }
+            }
             let next = match cur {
                 None if path.global => self.lookup_in(self.mods[0].scope, seg.name, want),
                 None => {
