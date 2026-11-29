@@ -1,4 +1,5 @@
 //@ milestone: M6
+//@ std-lite: oracle-only
 // What std-lite has back now that G1, G11, G15, G16 and G20 are fixed:
 // `&mut I` is an Iterator and `by_ref` returns `&mut Self` (G11),
 // `&mut H` is a Hasher (G11), FromIterator and Extend take any

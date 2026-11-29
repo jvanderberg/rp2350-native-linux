@@ -1459,10 +1459,8 @@ mod private {
 
 /// The integer types a Range iterates (sealed). Each maps, in order, onto
 /// a span of u64 (`bits`: signed ones offset by 2^63), where the steps are
-/// counted and the ends compared. (Not `: Copy + PartialOrd`, core's: rsc
-/// can't yet give a std trait a compiler-bound supertrait with parameters,
-/// G8, and a Copy supertrait isn't seen in a generic body, G12.)
-pub trait Step: Sized + private::Sealed {
+/// counted and the ends compared.
+pub trait Step: Clone + PartialOrd + Sized + private::Sealed {
     fn bits(&self) -> u64;
     fn from_bits(b: u64) -> Self;
 
