@@ -164,6 +164,10 @@ pub fn build_fn(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, e: ExprId) -> Body
     }
     b.body.arg_count = params.len() as u32;
     b.push_scope();
+    // G77: the parameters that are patterns, bound from their locals
+    for &(i, p) in t.param_pats.iter() {
+        b.irrefutable(p, Place::local(Local(1 + i)), span);
+    }
     b.expr_into(Place::local(RETURN_PLACE), e);
     let end = Sp { lo: span.hi.saturating_sub(1), hi: span.hi };
     b.pop_scope(end);
@@ -1495,6 +1499,23 @@ impl<'a> B<'a> {
             (CVal::Char(c), _) => self.c_int(ty, *c as u64),
             (CVal::Float(f), TyKind::Float(ft)) => float_const(ty, ft, *f),
             (CVal::Str(d), _) => Operand::Const(Const { ty, kind: ConstKind::Str(*d) }),
+            // G58: a constant's reference, to its static data (a slice's:
+            // the array's address, unsized)
+            (CVal::Ref(d, n), TyKind::Ref(m, x)) => {
+                let at = match (n, self.s.tcx.kind(x)) {
+                    (Some(n), &TyKind::Slice(e)) => {
+                        let a = self.ty(TyKind::Array(e, *n));
+                        self.ty(TyKind::Ref(m, a))
+                    }
+                    _ => ty,
+                };
+                let c = Operand::Const(Const { ty: at, kind: ConstKind::DataAddr(*d) });
+                if at == ty {
+                    return c;
+                }
+                let l = self.rv_temp(Rvalue::Cast(CastKind::Unsize, c, ty), ty, span);
+                Operand::Move(Place::local(l))
+            }
             (CVal::Agg(xs), TyKind::Tuple(_)) if xs.is_empty() => self.c_unit(),
             _ => {
                 let l = self.temp(ty, span);
@@ -1564,9 +1585,27 @@ impl<'a> B<'a> {
             ExprKind::Path(_) => match self.t.res(e) {
                 // a tuple ctor as a value (not called): it would need a
                 // synthesized ctor fn to take the address of
-                Res::Ctor(..) if matches!(self.s.tcx.kind(ty), TyKind::FnPtr(..)) => {
-                    self.s.unsupported(self.file, span, "a tuple constructor used as a function value");
-                    self.assign(dest, Rvalue::Use(Operand::Const(Const { ty, kind: ConstKind::Zst })), span);
+                // G48: a tuple ctor as a value: its synthesized fn's address
+                Res::Ctor(a, v) if matches!(self.s.tcx.kind(ty), TyKind::FnPtr(..)) => {
+                    let kind = match self.s.tcx.kind(ty).clone() {
+                        TyKind::FnPtr(_, r) if self.s.adtinfo[a.0 as usize].lifetimes == 0 => {
+                            let targs = match self.s.tcx.kind(r) {
+                                TyKind::Adt(_, xs) => xs.clone(),
+                                _ => Vec::new(),
+                            };
+                            let f = clone::ctor_fn(self.s, a, v);
+                            match self.s.callee(f, targs) {
+                                Callee::Fn(f) => ConstKind::FnAddr(f),
+                                Callee::Generic(f, a) | Callee::Trait(f, a) => ConstKind::GenericFnAddr(f, a),
+                                Callee::Ptr(_) => ConstKind::Zst,
+                            }
+                        }
+                        _ => {
+                            self.s.unsupported(self.file, span, "a constructor of a type with lifetimes used as a function value");
+                            ConstKind::Zst
+                        }
+                    };
+                    self.assign(dest, Rvalue::Use(Operand::Const(Const { ty, kind })), span);
                 }
                 Res::Ctor(a, v) => {
                     let args = match self.s.tcx.kind(ty) {
@@ -1865,6 +1904,12 @@ impl<'a> B<'a> {
             }
             // `a..b` as a value: `Range { start: a, end: b }` (3.2.3)
             ExprKind::Range(Some(a), Some(b), _) => self.range_value(dest, a, b, ty, span),
+            // `a..`, `..b`, `..` (G63): RangeFrom { start }, RangeTo { end }, RangeFull
+            ExprKind::Range(a, b, _) => {
+                let TyKind::Adt(r, args) = self.s.tcx.kind(ty).clone() else { return };
+                let ops = a.or(b).map(|x| self.operand(x)).into_iter().collect();
+                self.assign(dest, Rvalue::Aggregate(AggKind::Adt(r, 0, args), ops), span);
+            }
             ExprKind::Tuple(l) => {
                 let xs: &'a [ExprId] = { let a: &'a Ast = self.ast; a.list(l) };
                 if xs.is_empty() {

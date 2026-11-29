@@ -1,3 +1,4 @@
+//@ milestone: M6
 // from-run (Z): `T::from(arg)` where arg's type is decided inside it, by
 // a method whose `where F: Fn(A) -> R` selects pending bounds: From's
 // lossless conversions are compiler-known, so the written `From<T> for T`

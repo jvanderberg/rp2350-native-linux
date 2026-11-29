@@ -1,3 +1,4 @@
+//@ milestone: M6
 // `as` between integers and thin raw pointers: a null made from 0, a
 // pointer's address compared and round-tripped, a list ended by null.
 struct Node {

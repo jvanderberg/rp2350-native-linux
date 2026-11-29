@@ -64,6 +64,9 @@ pub struct Parser {
     marks: Vec<u32>,
     pub(super) if_chain: Vec<(u32, ExprId, BlockId)>,
     delims: Vec<T>,
+    /// G83: drop items and statements whose `#[cfg]` is false (sema's
+    /// parses; not `parse_file`'s, which prints the source back).
+    pub(super) strip_cfg: bool,
 }
 
 impl Parser {
@@ -87,6 +90,7 @@ impl Parser {
             marks: Vec::new(),
             if_chain: Vec::new(),
             delims: Vec::new(),
+            strip_cfg: false,
         };
         p.fill(0);
         p.prev_hi = p.buf[0].lo;

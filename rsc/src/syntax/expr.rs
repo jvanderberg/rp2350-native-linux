@@ -807,7 +807,14 @@ impl Parser {
             match self.stmt(&mut tail) {
                 Ok(Some(s)) => {
                     self.unsave(save);
-                    self.spush(s);
+                    // (G83: a statement, or an item in it, cfg'd out)
+                    let keep = match self.ast[s].kind {
+                        StmtKind::Item(it) => self.cfg_on(self.ast[it].attrs),
+                        _ => self.cfg_on(self.ast[s].attrs),
+                    };
+                    if keep {
+                        self.spush(s);
+                    }
                 }
                 Ok(None) => {
                     self.unsave(save);

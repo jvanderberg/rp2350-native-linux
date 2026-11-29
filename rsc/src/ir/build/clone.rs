@@ -153,6 +153,26 @@ pub fn op_fn(s: &mut Sema, ty: TyId, rhs: TyId, k: u32) -> FnId {
     f
 }
 
+/// G48: tuple struct or variant `v` of `a`'s constructor as a fn
+/// (`.map(Some)`): `rs.ctor.N`, generic over the ADT's parameters. A field's
+/// reference is `'static` (the ADT has no lifetimes: the caller checks).
+pub fn ctor_fn(s: &mut Sema, a: AdtId, v: u32) -> FnId {
+    let args: Vec<TyId> = (0..s.tcx.adt(a).generics).map(|i| s.tcx.intern(TyKind::Param(i))).collect();
+    let ty = s.tcx.intern(TyKind::Adt(a, args.clone()));
+    if let Some(f) = super::fmt::cached(s, FnSrc::Ctor(ty, v)) {
+        return f;
+    }
+    let n = s.tcx.adt(a).variants[v as usize].fields.len() as u32;
+    let ps = (0..n).map(|i| s.tcx.field_ty(a, &args, v, i)).collect();
+    let f = new_synth(s, "rs.ctor", ps, ty, FnSrc::Ctor(ty, v));
+    let fd = &mut s.tcx.fns[f.0 as usize];
+    fd.generics = args.len() as u32;
+    if let Some(r) = fd.regions.as_mut() {
+        *r = crate::ty::SigRegions { refs: alloc::vec![0; r.refs.len()], ..Default::default() };
+    }
+    f
+}
+
 /// The body of a compiler-known scalar fn: `From::from` (a cast) or
 /// operator `k` (with its caller's location last: `_1`, `_2` the
 /// operands).
@@ -196,6 +216,12 @@ pub fn build_prim(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, src: FnSrc) -> B
                 let op = OPS[k as usize % 22];
                 (d, b.binop(op, Operand::Copy(a), y, ty, sp))
             }
+        }
+        // G48: the constructor, of its arguments
+        FnSrc::Ctor(ty, v) => {
+            let TyKind::Adt(a, args) = b.s.tcx.kind(ty).clone() else { unreachable!() };
+            let ops = (1..=n).map(|i| Operand::Move(Place::local(Local(i)))).collect();
+            (Place::local(RETURN_PLACE), Rvalue::Aggregate(AggKind::Adt(a, v, args), ops))
         }
         _ => {
             // From: lossless, int/bool/char to int/char, int to float, f32

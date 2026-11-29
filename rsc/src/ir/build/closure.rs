@@ -281,7 +281,7 @@ fn borrow_use(bk: BorrowKind) -> u8 {
 /// deref; its kind; and the kind of the use (for
 /// the closure's kind).
 #[inline(never)]
-fn capture_of(s: &mut Sema, b: &Body, p: &Place, how: u8, is_move: bool) -> (Vec<Proj>, u8) {
+fn capture_of(s: &mut Sema, b: &Body, p: &Place, how: u8, is_move: bool) -> (Vec<Proj>, u8, u8) {
     let by_value = how == MOVE || is_move;
     let mut t = b.locals[p.local.0 as usize].ty;
     // whether the place can be mutated without a unique borrow (the
@@ -291,6 +291,7 @@ fn capture_of(s: &mut Sema, b: &Body, p: &Place, how: u8, is_move: bool) -> (Vec
     let mut out = Vec::new();
     // (a single-variant enum's downcast is a place too, 1.1.1)
     let mut var = None;
+    let mut raw = false;
     for &x in p.proj.iter() {
         t = match (x, s.tcx.kind(t).clone()) {
             (Proj::Deref, TyKind::Ref(m, i)) if !by_value => {
@@ -305,6 +306,11 @@ fn capture_of(s: &mut Sema, b: &Body, p: &Place, how: u8, is_move: bool) -> (Vec
             }
             (Proj::Field(n), TyKind::Tuple(ts)) => ts[n as usize],
             (Proj::Field(n), TyKind::Adt(a, args)) if s.tcx.adt(a).kind == AdtKind::Struct || var.is_some() => s.tcx.field_ty(a, &args, var.take().unwrap_or(0), n),
+            // (G74, rustc's truncation: `&mut (*p).s` captures `&p`)
+            (Proj::Deref, TyKind::RawPtr(..)) => {
+                raw = true;
+                break;
+            }
             _ => break,
         };
         out.push(x);
@@ -313,12 +319,14 @@ fn capture_of(s: &mut Sema, b: &Body, p: &Place, how: u8, is_move: bool) -> (Vec
     if var.is_some() {
         out.pop();
     }
+    // (cut at a raw pointer's deref, the use only reads the pointer)
+    let how = if raw { READ } else { how };
     let kind = match how {
         _ if by_value => MOVE,
         MUT if !mutable => UNIQ,
         k => k,
     };
-    (out, kind)
+    (out, kind, how)
 }
 
 /// The capture analysis of closure body `b` (its outer variables' stand-ins
@@ -334,7 +342,6 @@ fn captures(s: &mut Sema, b: &mut Body, roots: &[(VarId, Local, u32)], ct: &Clos
         &mut |p, how, sp| {
             if let Some(r) = roots.iter().position(|x| x.1 == p.local) {
                 if how != u8::MAX {
-                    used = used.max(how);
                     list.push((r, p.clone(), how, sp));
                 }
             }
@@ -345,7 +352,8 @@ fn captures(s: &mut Sema, b: &mut Body, roots: &[(VarId, Local, u32)], ct: &Clos
     // stronger kind
     let mut caps: Vec<Cap> = Vec::new();
     for (r, p, how, span) in list {
-        let (proj, k) = capture_of(s, b, &p, how, ct.is_move);
+        let (proj, k, how) = capture_of(s, b, &p, how, ct.is_move);
+        used = used.max(how);
         if let Some(c) = caps.iter_mut().find(|c| c.root == r && proj.starts_with(&c.proj)) {
             c.kind = c.kind.max(k);
             continue;
@@ -537,9 +545,15 @@ pub fn array_iter_fn(s: &mut Sema, ty: TyId) -> Option<FnId> {
     let ret = s.project(e, tr, &[], 1, &[])?;
     // (`rs.arr_iter`, `rs.arr_iter.1`, ..: unique_symbol numbers them)
     let f = super::fmt::new_synth(s, "rs.arr_iter", alloc::vec![ty], ret, FnSrc::ArrayIter(ty));
-    // elided: the result borrows for the one input lifetime (`&'a [T; N]`'s)
-    if let Some(r) = s.tcx.fns[f.0 as usize].regions.as_mut().filter(|r| r.count == 1) {
-        r.refs.iter_mut().for_each(|x| *x = 1);
+    // the result's slots are the input's, in order (G73): `&'1 [T; N]` to
+    // `Iter<'1, T>` (Iter's lifetime the `&`'s, then T's), `[T; N]` to
+    // `IntoIter<T>` (T's), as rs.eq.N shares Self's
+    if let Some(r) = s.tcx.fns[f.0 as usize].regions.as_mut() {
+        let n = r.refs.len() / 2;
+        if r.refs.len() == 2 * n {
+            let (inp, out) = r.refs.split_at_mut(n);
+            out.copy_from_slice(inp);
+        }
     }
     Some(f)
 }

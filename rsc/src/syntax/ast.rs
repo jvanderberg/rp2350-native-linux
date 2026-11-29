@@ -864,6 +864,9 @@ pub struct Ast {
     /// Outer attributes on an expression (`#[a] e`, a block's tail
     /// `#[cfg(x)] g()`): rare, so kept beside the expression, not in it.
     pub expr_attrs: Vec<(ExprId, List<Attr>)>,
+    /// Keep cfg'd-out items and statements (G83): `parse_file`'s parses,
+    /// which print the source back; sema's strip them.
+    pub keep_cfg: bool,
 }
 
 /// The vector of an [`Ast`] that holds values of type `T`, so that
