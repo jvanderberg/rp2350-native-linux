@@ -1903,7 +1903,14 @@ impl<'a> Ck<'a> {
             ]);
             self.err(self.ast[call].sp, "E0061", m);
         }
-        for (i, &a) in args.iter().enumerate() {
+        // closure literals last (rustc's check_argument_types, two passes):
+        // `call1(|c| c.f1, s)` knows c's type from `s`
+        let mut order: Vec<usize> = Vec::with_capacity(args.len());
+        for clo in [false, true] {
+            order.extend((0..args.len()).filter(|&i| matches!(self.ast[self.peel(args[i])].kind, ExprKind::Closure(_)) == clo));
+        }
+        for i in order {
+            let a = args[i];
             match params.get(i) {
                 Some(&pt) => {
                     let outer = self.in_args;
