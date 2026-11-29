@@ -422,8 +422,11 @@ impl Checker<'_, '_> {
         let acts = if self.la.marked.contains(p as usize) { self.la.acts_at(p) } else { &[] };
         for &(_, i) in acts {
             let i = i as usize;
-            if s.contains(self.la.n() + i) && s.contains(i) {
-                let place = &self.la.loans[i].place;
+            let place = &self.la.loans[i].place;
+            // Not again for a place already reported, as its reservation
+            // (rustc's reservation_error_reported): the activation is
+            // another span, the call's.
+            if s.contains(self.la.n() + i) && s.contains(i) && !self.reported.iter().any(|(q, _)| q == *place) {
                 self.access(s, place, Depth::Deep, Access::Activation, sp, Some(i));
             }
         }

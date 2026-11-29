@@ -6349,3 +6349,41 @@ fn plain() -> () {
 }",
     );
 }
+
+#[test]
+fn two_phase_reported_once() {
+    // `println!("{:?} {:?}", p.peek(), p.next())` with `peek(&mut self)
+    // -> Option<&i32>`: the second autoref's reservation conflicts with
+    // the live first borrow (E0499, rustc's one error); its activation at
+    // the call isn't reported again.
+    case_p(
+        "
+struct P { i32 }
+fn peek(&mut P) -> &i32;
+fn next(&mut P) -> i32;
+fn main() -> () {
+    user mut _1: P;
+    temp _2: &mut P;
+    temp _3: &i32;
+    temp _4: &mut P;
+    temp _5: i32;
+    temp _6: ();
+    bb0: {
+        _1 = P { const 1 };
+        _2 = &two_phase _1;
+        _3 = peek(move _2) -> bb1;
+    }
+    bb1: {
+        _4 = &two_phase _1;                      // ERR E0499
+        _5 = next(move _4) -> bb2;
+    }
+    bb2: {
+        _6 = use_ref(copy _3) -> bb3;
+    }
+    bb3: {
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
