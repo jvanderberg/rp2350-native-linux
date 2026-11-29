@@ -73,7 +73,9 @@ def kind(t):
 
 # non-Copy kinds (--drop): ('d', D) a struct with a Drop impl, ('h', H) a struct
 # holding them, ('od', D) Option<D>, ('m', M) an enum with D payloads
-NC = ("d", "h", "od", "m")
+NC = ("d", "h", "od", "m", "hs", "hv", "hb")
+# --heap: ('hs', 'String'), ('hv', T) Vec<T>, ('hb', T) Box<T> (T a scalar): always Clone and PartialEq
+HEAP = ("hs", "hv", "hb")
 
 
 def is_nc(t):
@@ -98,8 +100,12 @@ class Prog:
             return "(" + inner[0] + ",)" if len(inner) == 1 else "(" + ", ".join(inner) + ")"
         if k == "arr":
             return "[%s; %d]" % (self.rs(t[1]), t[2])
-        if k in ("st", "en", "d", "h", "m"):
+        if k in ("st", "en", "d", "h", "m", "hs"):
             return t[1]
+        if k == "hv":
+            return "Vec<%s>" % t[1]
+        if k == "hb":
+            return "Box<%s>" % t[1]
         if k == "od":
             return "Option<%s>" % t[1]
         if k == "pair":
@@ -214,8 +220,9 @@ class Ctx:
 
 class Gen:
     def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False, known_triggers=False,
-                 clone=False, eq=False, ord=False):
+                 clone=False, eq=False, ord=False, heap=False):
         self.r = random.Random(seed)
+        self.heap = heap  # String, Vec<T>, Box<T> as Drop types (with --drop): clone, ==, push, len, {:?}
         self.ord = ord  # PartialOrd/Ord: derives, an impl by hand (overriding lt), PartialOrd<T>, cmp, max/min/clamp
         self.ord_impl = set()  # value structs with a hand-written PartialOrd
         self.ord_types = set()  # value structs and enums deriving Ord
@@ -362,7 +369,7 @@ class Gen:
             fields = []
             for j in range(self.r.randint(1, 4)):
                 c = self.r.randint(0, 3)
-                t = ("d", self.pick(ds)) if c == 0 else ("od", self.pick(ds)) if c == 1 else self.scalar_ty() if c == 2 else self.value_ty(1)
+                t = self.heap_ty() if self.heap and self.chance(0.3) else ("d", self.pick(ds)) if c == 0 else ("od", self.pick(ds)) if c == 1 else self.scalar_ty() if c == 2 else self.value_ty(1)
                 fields.append(("g%d" % j, t))
             if not any(is_nc(t) for _, t in fields):
                 fields.append(("g%d" % len(fields), ("d", self.pick(ds))))
@@ -380,13 +387,13 @@ class Gen:
         cr = random.Random(self.seed ^ 0xc10e)
         for name in sorted(self.p.ncs):
             k, fields, _ = self.p.ncs[name]
-            parts = [ft[1] for _, ft in fields if is_nc(ft)]
+            parts = [ft[1] for _, ft in fields if is_nc(ft) and kind(ft) not in HEAP]
             if all(p in self.clonable for p in parts) and cr.random() < 0.85:
                 self.clonable.add(name)
                 if cr.random() < 0.3:
                     self.clone_impl.add(name)
         for name in sorted(self.p.ncenums):
-            parts = [pt[1] for _, _, payload in self.p.ncenums[name] for _, pt in payload if is_nc(pt)]
+            parts = [pt[1] for _, _, payload in self.p.ncenums[name] for _, pt in payload if is_nc(pt) and kind(pt) not in HEAP]
             if all(p in self.clonable for p in parts) and cr.random() < 0.8:
                 self.clonable.add(name)
 
@@ -420,11 +427,11 @@ class Gen:
 
     def nc_eq_fix(self):
         for name in sorted(self.p.ncs):  # an H's D parts must be PartialEq too
-            parts = [ft[1] for _, ft in self.p.ncs[name][1] if is_nc(ft)]
+            parts = [ft[1] for _, ft in self.p.ncs[name][1] if is_nc(ft) and kind(ft) not in HEAP]
             if not all(p in self.nc_eq for p in parts):
                 self.nc_eq.discard(name)
         for name in sorted(self.p.ncenums):
-            parts = [pt[1] for _, _, payload in self.p.ncenums[name] for _, pt in payload if is_nc(pt)]
+            parts = [pt[1] for _, _, payload in self.p.ncenums[name] for _, pt in payload if is_nc(pt) and kind(pt) not in HEAP]
             if not all(p in self.nc_eq for p in parts):
                 self.nc_eq.discard(name)
 
@@ -630,7 +637,8 @@ class Gen:
                 return "(%s %s %s)" % (v.name, self.pick(["==", "!="]), b)
             return None
         if c == "nc":
-            vs = [v for v in env.vars() if is_nc(v.ty) and v.ty[1] in self.nc_eq]
+            # (places only: `v == <temporary>` of a Vec/String is an open rsc bug)
+            vs = [v for v in env.vars() if is_nc(v.ty) and (kind(v.ty) in HEAP or v.ty[1] in self.nc_eq)]
             if not vs:
                 return None
             v = self.pick(vs)
@@ -647,8 +655,32 @@ class Gen:
             return "%s(&%s, &%s)" % (f, v.name, b)
         return "PartialEq::%s(&%s, &%s)" % (self.pick(["eq", "ne"]), v.name, b)
 
+    def heap_tys(self, env, kinds):
+        """The heap types of the locals and of their (or their referents') H fields."""
+        out = set()
+        for v in env.vars():
+            t = v.ty[1] if kind(v.ty) in ("ref", "mut") and is_nc(v.ty[1]) else v.ty
+            if kind(t) in kinds:
+                out.add(t)
+            if kind(t) == "h":
+                out |= {ft for _, ft in self.p.ncs[t[1]][1] if kind(ft) in kinds}
+        return sorted(out)
+
+    def heap_scalar(self, t, env, ctx):
+        """`v.len() as T`, `*b` (a Box<T>), or None."""
+        hts = self.heap_tys(env, HEAP)
+        cands = []
+        for ht in hts:
+            for p, _ in self.places(env, ht, ctx):
+                q = "(%s)" % p if p.startswith("*") else p
+                if kind(ht) in ("hv", "hs"):
+                    cands.append("(%s.len() as %s)" % (q, t) if t != "usize" else "%s.len()" % q)
+                elif ht[1] == t:
+                    cands.append("(*%s)" % p if not p.startswith("*") else "(*(%s))" % p)
+        return self.pick(cands) if cands else None
+
     def is_clone(self, t):
-        return is_nc(t) and t[1] in self.clonable
+        return is_nc(t) and (kind(t) in HEAP or t[1] in self.clonable)
 
     def clone_expr(self, t, env, ctx):
         """`P.clone()` of a readable place of type t (or `dup(&P)`), or None."""
@@ -662,8 +694,14 @@ class Gen:
             return "dup(&%s)" % p
         return "(%s).clone()" % p if p.startswith("*") else "%s.clone()" % p
 
+    def heap_ty(self):
+        c = self.wpick([(2, "hs"), (2, "hv"), (1, "hb")])
+        return ("hs", "String") if c == "hs" else (c, self.scalar_ty())
+
     def nc_ty(self):
-        c = self.wpick([(4, "d"), (2, "od"), (2, "h"), (1, "m")])
+        c = self.wpick([(4, "d"), (2, "od"), (2, "h"), (1, "m"), (4 if self.heap else 0, "heap")])
+        if c == "heap":
+            return self.heap_ty()
         if c == "h":
             hs = [n for n in self.p.ncs if self.p.ncs[n][0] == "h"]
             if hs:
@@ -735,6 +773,20 @@ class Gen:
             self.did += 1
             vt = self.p.ncs[t[1]][1][1][1]
             return "%s { id: %d, v: %s }" % (t[1], self.did, self.expr(vt, env, ctx, 2, False)[0] if ctx else self.lit(vt, False))
+        if k == "hs":
+            c = self.r.randint(0, 3)
+            if c == 0:
+                return "String::new()"
+            return ("String::from(%s)" if c == 1 else "%s.to_string()") % self.pick(self.STRS)
+        if k == "hv":
+            n = self.r.randint(0, 4)
+            if n == 0:
+                return "Vec::new()"
+            if self.chance(0.3):
+                return "vec![%s; %d]" % (self.expr(t[1], env, ctx, 2, True)[0] if ctx else self.lit(t[1]), self.r.randint(1, 6))
+            return "vec![%s]" % ", ".join(self.expr(t[1], env, ctx, 2, True)[0] if ctx else self.lit(t[1]) for _ in range(n))
+        if k == "hb":
+            return "Box::new(%s)" % (self.expr(t[1], env, ctx, 2, True)[0] if ctx else self.lit(t[1]))
         if k == "od":
             if self.chance(0.3):
                 return "None"
@@ -791,7 +843,24 @@ class Gen:
         """A move, a reassignment (dropping the old value), or a match on a non-Copy local."""
         pad = "    " * ind
         nvs = [v for v in env.vars() if is_nc(v.ty)]
-        c = self.wpick([(2, "drop"), (2, "rename"), (1, "let_"), (3, "assign"), (3, "match")])
+        c = self.wpick([(2, "drop"), (2, "rename"), (1, "let_"), (3, "assign"), (3, "match"),
+                        (3 if self.heap else 0, "push"), (3 if self.heap else 0, "show")])
+        if c == "push":
+            ps = [(p, t) for t in self.heap_tys(env, ("hv", "hs"))
+                  for p, _ in self.places(env, t, ctx, mutable=True) if self._assignable(p, env)]
+            if not ps:
+                return None
+            p, t = self.pick(ps)
+            p = "(%s)" % p if p.startswith("*") else p
+            if t == ("hs", "String"):
+                return ["%s%s.push_str(%s);" % (pad, p, self.pick(self.STRS))]
+            return ["%s%s.push(%s);" % (pad, p, self.expr(t[1], env, ctx, 2, True)[0])]
+        if c == "show":
+            ps = [p for t in self.heap_tys(env, HEAP) for p, _ in self.places(env, t, ctx)]
+            if not ps:
+                return None
+            p = self.pick(ps)
+            return ['%sprintln!("%s {:?}", %s);' % (pad, ctx.fn.name, p)]
         if c in ("drop", "rename"):
             vs = [v for v in self.movable(env, ctx, None) if False] or [v for v in nvs if v in self.movable(env, ctx, v.ty)]
             if not vs:
@@ -1464,7 +1533,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             # many operands live at once: register pressure
             ops = [self.expr(t, env, ctx, d + 2, suffix) for _ in range(self.r.randint(6, 12))]
             return "(" + " ^ ".join(o for o, _ in ops) + ")", any(o for _, o in ops)
-        c = self.wpick([(4, "bin_safe"), (3, "bit"), (2, "shift"), (2, "cast"), (2, "divrem"), (2, "constdiv"), (1 if self.ord else 0, "ordx"), (1, "neg"),
+        c = self.wpick([(4, "bin_safe"), (3, "bit"), (2, "shift"), (2, "cast"), (2, "divrem"), (2, "constdiv"), (1 if self.ord else 0, "ordx"), (2 if self.heap else 0, "heapx"), (1, "neg"),
                         (1, "if"), (1, "match"), (2, "call"), (1, "helper"), (1, "block"), (1, "len"), (2, "hazard")])
         if c == "hazard":
             if self.chance(self.hazard * 10):
@@ -1530,6 +1599,11 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             return "(%s %s (%s | 1))" % (a, op, b), ao or bo
         if c == "ordx":
             return self.ord_scalar_expr(t, env, ctx, d)
+        if c == "heapx":
+            r = self.heap_scalar(t, env, ctx)
+            if r:
+                return r, True
+            c = "bit"
         if c == "constdiv":
             if self.chance(0.2):
                 # a remainder only matched against 0 (a mask in rsc)
@@ -3175,9 +3249,10 @@ def main(argv):
     ap.add_argument("--clone", action="store_true", help="Clone on the Drop types (with --drop)")
     ap.add_argument("--eq", action="store_true", help="PartialEq/Eq by hand, PartialEq<T>, generic and UFCS ==")
     ap.add_argument("--ord", action="store_true", help="PartialOrd/Ord: derives, by hand, cmp, max/min/clamp")
+    ap.add_argument("--heap", action="store_true", help="String, Vec<T>, Box<T> as Drop types (with --drop)")
     a = ap.parse_args(argv[1:])
     sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
-                         a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord).generate())
+                         a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap).generate())
 
 
 if __name__ == "__main__":
