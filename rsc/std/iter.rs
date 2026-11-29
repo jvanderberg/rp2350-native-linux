@@ -1208,11 +1208,26 @@ impl<A, B, I: Iterator<Item = A>, F: FnMut(A) -> Option<B>> Iterator for FilterM
     fn size_hint(&self) -> (usize, Option<usize>) {
         (0, self.iter.size_hint().1)
     }
+    fn fold<Acc, G: FnMut(Acc, B) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut f = self.f;
+        let mut g = g;
+        self.iter.fold(init, |acc: Acc, x: A| match f(x) {
+            Some(y) => g(acc, y),
+            None => acc,
+        })
+    }
 }
 
-// G19: core's DoubleEndedIterator for FilterMap is left out for now: rsc
-// can't show `FilterMap<I, F>: Iterator` inside it (a closure bound whose
-// output is `Option<B>`; Map's, with output `B`, is fine).
+impl<A, B, I: DoubleEndedIterator<Item = A>, F: FnMut(A) -> Option<B>> DoubleEndedIterator for FilterMap<I, F> {
+    fn next_back(&mut self) -> Option<B> {
+        while let Some(x) = self.iter.next_back() {
+            if let Some(y) = (self.f)(x) {
+                return Some(y);
+            }
+        }
+        None
+    }
+}
 
 /// Up to the first item the predicate is false of (which is dropped);
 /// then nothing more is asked of the inner iterator.

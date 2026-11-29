@@ -84,7 +84,7 @@ Zip's calls over side kinds, lengths and consumers). Known differences:
   ExactSizeIterator for Copied and Cloned (G10); `Extend<&T> for Vec<T>` (G9); `Hash for [T; N]` (G3, no
   const generics); flat_map's closure returns an Iterator, not any
   IntoIterator, and FlatMap's second parameter is the inner iterator's
-  type (G2, G18, G6); no DoubleEndedIterator for FilterMap (G19).
+  type (G2, G18, G6).
 
 ## The subset it uses
 
@@ -184,14 +184,20 @@ wrapper that glob-imports `stdlite::prelude` over std's. It compares
 stdout, status, and the panic location and message. It also checks that
 no heap block leaks; the shim catches double frees and size mismatches.
 `--bless` writes `NAME.stdout`/`NAME.outcome` in `rsc/tests/run-pass`'s
-format, ready for the step-4 corpus. `../std-tests/host/*.rs`
+format, ready for the step-4 corpus. Inputs are the harness's: `NAME.stdin`
+and `//@ run-args:`, each run in a fresh directory. Two directives:
+`//@ std-lite: oracle-only` runs a program as the oracle only (under rustc
+it would reach core's methods; a host check covers std-lite's), and
+`//@ std-lite: 32-bit-only` skips it (its output depends on usize's width,
+and the harness blesses it on 32 bits). `../std-tests/host/*.rs`
 test std-lite's methods against core's by path, which method syntax can't
-do under rustc: `ext_check.rs` the extension traits, `iter_check.rs` the
+do under rustc: `ext_check.rs` the extension traits (and `vec::__from_array`), `iter_check.rs` the
 iterators (thousands of random scenarios over a logging source, ZSTs,
 capacities), `hash_check.rs` Hash streams, FNV-1a and HashMap/HashSet
 against std's, `rc_check.rs` Rc/Weak counts and drop order against std's,
 `num_check.rs` the integer, float and char methods against core's,
 `closure_check.rs` the closure methods' calls, and their order, against
-core's and std's. `../std-tests/measure.py` gives the size. Hello's analysis
+core's and std's (and Zip's over its specializations), `io_check.rs` io,
+fs and env against std's. `../std-tests/measure.py` gives the size. Hello's analysis
 heap peak: 363,725 bytes with std-lite at the Deref/Index impls (on plan
 ef40308; 359,115 before them).
