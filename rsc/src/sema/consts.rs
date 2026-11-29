@@ -244,15 +244,8 @@ impl Sema {
                         let mut vals = Vec::new();
                         let mut targs = targs;
                         for (i, &x) in args.iter().enumerate() {
-                            let ft = self.tcx.field_ty(a, &targs, v, i as u32);
                             let declared = self.tcx.adt(a).variants[v as usize].fields[i].ty;
-                            let (val, t) = self.ev(ast, x, cx, if crate::sema::infer::is_var(ft) { None } else { Some(ft) })?;
-                            // Option/Result in a const: the argument decides T
-                            if let TyKind::Param(n) = *self.kind(declared) {
-                                if targs[n as usize] == self.p.never {
-                                    targs[n as usize] = t;
-                                }
-                            }
+                            let (val, _) = self.ev_field(ast, x, cx, declared, &mut targs)?;
                             vals.push(val);
                         }
                         let t = self.ty(TyKind::Adt(a, targs));
@@ -328,6 +321,7 @@ impl Sema {
                     return None;
                 }
                 let nf = self.tcx.adt(a).variants[0].fields.len();
+                let mut targs = self.const_adt_args(a, exp);
                 let mut vals: Vec<Option<CVal>> = alloc::vec![None; nf];
                 for fi in ast.list(fields).to_vec() {
                     let idx = match fi.name {
@@ -338,15 +332,19 @@ impl Sema {
                         self.error(cx.file, fi.sp, Some("E0560"), String::from("struct has no field with this name"));
                         return None;
                     };
-                    let ft = self.tcx.adt(a).variants[0].fields[idx].ty;
-                    let (v, _) = self.ev(ast, fi.expr, cx, Some(ft))?;
+                    let declared = self.tcx.adt(a).variants[0].fields[idx].ty;
+                    let (v, _) = self.ev_field(ast, fi.expr, cx, declared, &mut targs)?;
                     vals[idx] = Some(v);
                 }
                 if vals.iter().any(|v| v.is_none()) {
                     self.error(cx.file, sp, Some("E0063"), String::from("missing fields in struct literal"));
                     return None;
                 }
-                let t = self.ty(TyKind::Adt(a, Vec::new()));
+                if targs.iter().any(|&t| t == self.p.never) {
+                    self.error(cx.file, sp, Some("E0282"), String::from("type annotations needed"));
+                    return None;
+                }
+                let t = self.ty(TyKind::Adt(a, targs));
                 Some((CVal::Agg(vals.into_iter().map(|v| v.unwrap_or(CVal::Bool(false))).collect()), t))
             }
             ExprKind::Ref(ast::Mutability::Not, x) => {
@@ -380,9 +378,9 @@ impl Sema {
                 let (bv, bt) = self.ev(ast, base, cx, None)?;
                 let (idx, ft) = match (m, self.kind(bt).clone()) {
                     (ast::Member::Index(i), TyKind::Tuple(ts)) if (i as usize) < ts.len() => (i as usize, ts[i as usize]),
-                    (ast::Member::Named(n), TyKind::Adt(a, _)) if self.tcx.adt(a).kind == AdtKind::Struct => {
+                    (ast::Member::Named(n), TyKind::Adt(a, args)) if self.tcx.adt(a).kind == AdtKind::Struct => {
                         match self.tcx.adt(a).variants[0].fields.iter().position(|f| f.name == Some(n)) {
-                            Some(i) => (i, self.tcx.adt(a).variants[0].fields[i].ty),
+                            Some(i) => (i, self.tcx.field_ty(a, &args, 0, i as u32)),
                             None => return self.cerr(cx, sp, "no such field"),
                         }
                     }
@@ -402,6 +400,46 @@ impl Sema {
 
     /// Generic arguments for an ADT in a constant: from the expected type,
     /// else `!` placeholders that the fields fill in.
+    /// A field (or ctor argument) `x` of an ADT at `targs`, declared
+    /// `declared`: expected at the arguments known so far (`never` is an
+    /// unknown one), whose value's type then decides the unknown ones.
+    fn ev_field(&mut self, ast: &Ast, x: ast::ExprId, cx: &Cx, declared: TyId, targs: &mut Vec<TyId>) -> Option<(CVal, TyId)> {
+        let exp = if self.mentions_unknown(declared, targs) { None } else { Some(self.tcx.subst(declared, targs)) };
+        let (val, t) = self.ev(ast, x, cx, exp)?;
+        if let Some(e) = exp.filter(|&e| e != t) {
+            let m = cat(&["mismatched types: expected `", &self.ty_str(e), "`, found `", &self.ty_str(t), "`"]);
+            self.error(cx.file, ast[x].sp, Some("E0308"), m);
+            return None;
+        }
+        self.fill_args(declared, t, targs);
+        Some((val, t))
+    }
+
+    /// Whether `decl` names a parameter whose argument is still unknown.
+    fn mentions_unknown(&self, decl: TyId, targs: &[TyId]) -> bool {
+        match self.kind(decl) {
+            TyKind::Param(n) => targs.get(*n as usize).is_none_or(|&t| t == self.p.never),
+            TyKind::Adt(_, xs) | TyKind::Tuple(xs) => xs.iter().any(|&x| self.mentions_unknown(x, targs)),
+            TyKind::Array(e, _) | TyKind::Slice(e) | TyKind::Ref(_, e) | TyKind::RawPtr(_, e) => self.mentions_unknown(*e, targs),
+            _ => false,
+        }
+    }
+
+    /// The unknown arguments that matching `decl` against `actual` decides.
+    fn fill_args(&mut self, decl: TyId, actual: TyId, targs: &mut Vec<TyId>) {
+        match (self.kind(decl).clone(), self.kind(actual).clone()) {
+            (TyKind::Param(n), _) => {
+                if targs.get(n as usize) == Some(&self.p.never) {
+                    targs[n as usize] = actual;
+                }
+            }
+            (TyKind::Adt(a, ds), TyKind::Adt(b, xs)) if a == b => ds.iter().zip(xs.iter()).for_each(|(&d, &x)| self.fill_args(d, x, targs)),
+            (TyKind::Tuple(ds), TyKind::Tuple(xs)) => ds.iter().zip(xs.iter()).for_each(|(&d, &x)| self.fill_args(d, x, targs)),
+            (TyKind::Array(d, _), TyKind::Array(x, _)) | (TyKind::Slice(d), TyKind::Slice(x)) | (TyKind::Ref(_, d), TyKind::Ref(_, x)) => self.fill_args(d, x, targs),
+            _ => {}
+        }
+    }
+
     fn const_adt_args(&mut self, a: AdtId, exp: Option<TyId>) -> Vec<TyId> {
         if let Some(t) = exp {
             if let TyKind::Adt(b, args) = self.kind(t) {
