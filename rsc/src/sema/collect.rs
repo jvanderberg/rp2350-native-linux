@@ -180,6 +180,9 @@ impl Sema {
             self.define(std_sc, name, Ns::Type, Def::Mod(m), f, sp);
             let items: Vec<ItemId> = ast.list(items).to_vec();
             self.define_items(ast, &items, sc, &path, file, false, &mut pend);
+            if n == "prelude" {
+                self.std_prelude = Some(sc);
+            }
         }
         // the lang items std-lite declares
         let item = |s: &mut Sema, m: &[u8], n: &[u8], ns: Ns| -> Option<Def> {
