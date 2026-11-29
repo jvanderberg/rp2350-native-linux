@@ -10,45 +10,18 @@ for those not imported.
 
 ## Missed errors (sema's IR)
 
-### Box, Vec and String derefs lowered through raw pointers (E)
+### IndexMut's autoref after the index (E)
 
-(std-lite's Deref/DerefMut/Index/IndexMut impls are real calls since H's
-std-deref, and the Vec/String misses they fixed are gone from this list;
-E removes the compiler-known stopgaps next.)
+(The Box, Vec and String deref misses are gone: std's Deref/Index impls are
+real calls since H's std-deref, and a Box's contents are `(*_b)` since M5
+step 5b, f4f6efd.)
 
-Box's deref is lowered as a deref of its raw field (`*_1.0`), and Vec's and
-String's deref and indexing as a fat raw pointer built from the fields
-(`_9 = *mut [T] from (copy (*_2).0, copy (*_2).2); _10 = &(*_9)`). A loan
-through a raw pointer is not tracked, and a raw place's mutability is not
-its owner's, so borrowck loses the borrow of the Box or Vec, its
-mutability, and moves out of the Box:
-
-- E0596, a `&mut` through an immutable binding:
-  `rustc_borrowck_borrow_immutable_deref_box`,
-  `rustc_borrowck_borrowck_borrow_immut_deref_of_box_as_mut` and
-  `rustc_borrowck_borrowck_issue_14498` (known, E0594).
-- E0502, E0499 and E0505, a loan of the owner that never reaches the
-  result: `rustc_borrowck_borrowck_bad_nested_calls_free`,
-  `rustc_borrowck_borrowck_bad_nested_calls_move`,
-  `rustc_borrowck_borrowck_borrow_from_owned_ptr`,
-  `rustc_borrowck_borrowck_no_cycle_in_exchange_heap`,
-  `rustc_borrowck_borrowck_unary_move`,
-  `rustc_borrowck_suggest_local_var_for_vector` and
-  `rustc_borrowck_suggest_storing_local_var_for_vector`.
-- E0515, a reference out of the owner that outlives it:
-  `rustc_regions_regions_infer_borrow_scope_too_big` (`&*p` on a Box is
-  `&(*_1.0)`; with 5b's `(*_b)` lowering the loan dies with the Box).
-- Moves out of a Box's contents are "not supported in rsc" (E, 38c7918)
-  until M5 step 5b, so these are skipped: `rustc_borrowck_borrowck_box_sensitivity`,
-  `rustc_borrowck_borrowck_move_from_subpath_of_borrowed_path`,
-  `rustc_moves_moves_based_on_type_cyclic_types_issue_4821`.
-
-rustc lowers these as calls of `Deref::deref` / `DerefMut::deref_mut` /
-`Index::index` / `IndexMut::index_mut` (Box's deref built in, as a place
-of the Box's own), whose signatures tie the result's region to the
-autoref of the owner. Any lowering that borrows the owner (`&v` / `&mut
-v`, two-phase where rustc's is) and gives the result that borrow's region
-lets borrowck see all of these.
+`rustc_borrowck_suggest_local_var_for_vector` and
+`rustc_borrowck_suggest_storing_local_var_for_vector` (E0502):
+`vec[vec.len() - 1] = 123`. Sema evaluates the index, `vec.len() - 1`, and
+then takes `&mut vec` for `IndexMut::index_mut`. rustc takes the `&mut`
+first (no two-phase for an index autoref), so its `vec.len()` borrows
+`vec` while that `&mut` lives.
 
 ### Patterns and type annotations (E)
 
