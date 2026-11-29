@@ -921,14 +921,9 @@ impl Sema {
                     self.define_items(ast, &items, sc, &path, mfile, false, pend);
                 }
                 ItemKind::Use(u) => pend.uses.push((u, scope)),
-                ItemKind::Impl(im) => {
-                    if in_body {
-                        self.unsupported(file, sp, "an `impl` inside a function body");
-                        continue;
-                    }
-                    let _ = im;
-                    pend.impls.push((it, scope, String::from(prefix)));
-                }
+                // (G98: one in a fn body too, collected with its block's
+                // items as the others are)
+                ItemKind::Impl(_) => pend.impls.push((it, scope, String::from(prefix))),
                 ItemKind::Trait(_) => {
                     if in_body {
                         self.unsupported(file, sp, "a trait inside a function body");
