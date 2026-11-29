@@ -788,8 +788,10 @@ impl<'a> Ck<'a> {
             ExprKind::Try(x) => self.try_expr(e, x),
             ExprKind::Block(b, label) => {
                 let kind = self.ast[b].kind;
-                if kind == ast::BlockKind::Async {
-                    self.s.unsupported(self.file, sp, "an `async` block");
+                if kind == ast::BlockKind::Async || kind == ast::BlockKind::Const {
+                    // (an inline const isn't evaluated: as a block, `const {
+                    // &String::new() }` would be no 'static borrow)
+                    self.s.unsupported(self.file, sp, if kind == ast::BlockKind::Async { "an `async` block" } else { "an inline `const` block" });
                     return self.err_ty();
                 }
                 if label.is_some() {
