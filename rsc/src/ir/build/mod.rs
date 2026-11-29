@@ -1940,6 +1940,7 @@ impl<'a> B<'a> {
                     TyKind::FnDef(_, a) => a.clone(),
                     _ => Vec::new(),
                 };
+                self.ascribe_call(f, None, fid, &targs, span);
                 let c = self.s.callee(fid, targs);
                 // `A::<'a>::new(..)` returning that A: the lifetimes the
                 // path names, on the result (rustc's user type of the path)
@@ -1972,6 +1973,25 @@ impl<'a> B<'a> {
                 let div = self.ety(e) == self.s.p.never;
                 self.call_into(Callee::Ptr(fo), ops, dest, div, span);
             }
+        }
+    }
+
+    /// The lifetimes and type arguments a call names (`f::<'a, &'b T>(..)`,
+    /// `x.m::<&'a T>()`: `ga`, or the last segment of path `f`), for
+    /// borrowck: an AscribeCall just before its call.
+    fn ascribe_call(&mut self, f: ExprId, ga: Option<ast::GenericArgsId>, callee: FnId, targs: &[TyId], span: Sp) {
+        let ga = match ga {
+            Some(g) => Some(g),
+            None => match self.ast[self.peel(f)].kind {
+                ExprKind::Path(p) => self.ast.list(self.ast[p].segs).last().and_then(|s| s.args),
+                _ => None,
+            },
+        };
+        if ga.is_none() {
+            return;
+        }
+        if let Some((lts, targs)) = self.s.ascribe_call(self.ast, ga, callee, targs, self.body.func, self.file) {
+            self.stmt(StmtKind_::AscribeCall { lts, targs }, span);
         }
     }
 
@@ -2079,7 +2099,9 @@ impl<'a> B<'a> {
                 es.extend_from_slice(args);
                 let ops = self.operands_in_order(&es);
                 let div = self.s.tcx.func(f).diverges;
-                let c = self.s.callee(f, self.t.margs(e).to_vec());
+                let targs = self.t.margs(e).to_vec();
+                self.ascribe_call(e, mc.args_generic, f, &targs, span);
+                let c = self.s.callee(f, targs);
                 // rustc's caller location of a method call is its name
                 let cs = if self.s.is_track_caller(f) { Sp { lo: mc.name_sp.lo, hi: span.hi } } else { span };
                 self.call_into(c, ops, dest, div, cs);

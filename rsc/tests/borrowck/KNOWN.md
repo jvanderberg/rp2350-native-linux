@@ -84,36 +84,13 @@ binding's type to its projection of the annotation, invariantly (`ref
 y`'s under its reference). Per-binding user-type projections, dropped
 for text (~800 B; H's tuple-pattern walk, 09b7933).
 
-### Lifetimes written at a call (deferred until after M5 step 5)
+### Code after a `return` (E)
 
-`rustc_nll_issue_54943` (`foo::<&'a u32>()`, `fn foo<T: 'static>()`),
-`rustc_regions_regions_bounded_method_type_parameters`
-(`Foo.some_method::<&'a isize>()`, `A: 'static`),
-`rustc_regions_multiple_sources_for_outlives_requirement`
-(`outlives_indir::<'_, 'b, _>(&mut 1u32)` with `'a: 'b, T: 'a`, E0716):
-rustc rejects. The
-lifetimes written in a call's generic arguments never reach borrowck:
-`Callee::Generic(f, args)` has region-erased types. (A call whose result
-is `Self`, `A::<'a>::new(..)`, is ascribed on the result since 3416ef1:
-`method_ufcs_inherent_1` and `_2` pass.) All three need
-`SigRegions.param_bounds` too (filled since E's 39d2746).
-
-The agreed shape (coordinator, E and G), a statement just before the
-call, in the same block, applying to that block's `Call` terminator:
-
-```rust
-StmtKind::AscribeCall {
-    lts: Vec<u32>,         // per callee lifetime param (its SigRegions numbering 1..=count): the caller's region written (0 'static, n the caller's lifetime n, u32::MAX none, `'_` or elided)
-    targs: Vec<Vec<u32>>,  // per callee type param: its argument's region slots in Ascribe's slot rule (empty = none written)
-}
-```
-
-Emitted only when something is named; instantiation strips it, like
-`Ascribe`. Contract commit (ir/mod.rs, print, validate, meta): G; sema
-fills it (`ascribe_slots`, `ascribe_path_slots`): E; borrowck: `lts[k]`
-makes the call's instantiated lifetime k equal to the region written,
-`targs[n]` relates Param(n)'s fresh lifetimes to the slots written, as
-`Ascribe` does.
+`rustc_nll_issue_54943` (rustc rejects): `return; let x = foo::<&'a
+u32>();` with `fn foo<T: 'static>()`. rustc builds MIR for unreachable
+code and borrowck checks it; rsc's builder lowers nothing after a
+`return`, so the call (and its AscribeCall, which catches the same call
+when reachable) never reaches borrowck.
 
 ### std-lite impls a derive needs (H)
 
