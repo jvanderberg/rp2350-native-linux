@@ -20,7 +20,7 @@ pub const EXIT_OK: i32 = 0;
 pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 
-const USAGE: &str = "usage: rsc [OPTIONS] INPUT.rs
+const USAGE: &str = "usage: rsc [OPTIONS] INPUT.rs [FILE.c|FILE.o..]
   -o PATH                 output file (default: INPUT without .rs)
   -c                      object file only (--emit=obj)
   --emit=KIND[,KIND]      link (default), obj, metadata, ir, lir, listing
@@ -50,6 +50,8 @@ pub const EMIT_LISTING: u8 = 32;
 #[derive(Debug)]
 pub struct Options<'a> {
     pub input: Option<&'a str>,
+    /// `.c` and `.o` inputs, passed to cc at link time (after the object)
+    pub link_inputs: Vec<&'a str>,
     pub output: Option<&'a str>,
     /// EMIT_* bits; 0 means "not given" (link, or nothing in phase 1)
     pub emit: u8,
@@ -151,6 +153,7 @@ fn emit_kind(k: &str) -> u8 {
 pub fn parse<'a>(sys: &mut dyn Sys, args: &'a [&'a str]) -> Result<Options<'a>, i32> {
     let mut o = Options {
         input: None,
+        link_inputs: Vec::new(),
         output: None,
         emit: 0,
         parse_only: false,
@@ -256,6 +259,7 @@ pub fn parse<'a>(sys: &mut dyn Sys, args: &'a [&'a str]) -> Result<Options<'a>, 
             },
             "-" => return usage_err(sys, "reading the input from stdin is not supported", a),
             _ if a.starts_with('-') => return usage_err(sys, "unknown option", a),
+            _ if a.ends_with(".c") || a.ends_with(".o") => o.link_inputs.push(a),
             _ => {
                 if o.input.is_some() {
                     return usage_err(sys, "more than one input", a);
@@ -898,13 +902,32 @@ fn build(sys: &mut dyn Sys, opts: &Options, r: Result<(Vec<u8>, crate::codegen::
     st
 }
 
+/// std.rmeta, open: a read that fails (the file changed or went away
+/// mid-compile) is a truncated .rmeta.
+struct StdFile(alloc::boxed::Box<dyn crate::sys::FileAt>);
+
+impl crate::meta::Pread for StdFile {
+    fn len(&mut self) -> crate::meta::R<u64> {
+        Ok(self.0.len())
+    }
+    fn pread(&mut self, off: u64, buf: &mut [u8]) -> crate::meta::R<()> {
+        self.0.read_at(off, buf).map_err(|_| crate::meta::Error::Truncated)
+    }
+}
+
 /// std from RUNTIME/std.rmeta (docs/rsc-m5-rmeta.md section 2): this rsc
 /// build's, or an error naming the file (no fallback to the embedded std:
 /// that is `-Z std=source`).
 fn open_std(sys: &mut dyn Sys) -> Option<crate::meta::StdLib> {
     let p = join(&runtime_dir(sys), "std.rmeta");
-    let r = match sys.read_file(&p) {
-        Ok(b) => crate::meta::StdLib::open(b).map_err(|e| e.msg()),
+    // read at offsets where the system can (only what is decoded is in
+    // memory, and only while it is), else whole
+    let r = match sys.open_at(&p) {
+        Ok(f) => crate::meta::StdLib::open_reader(alloc::boxed::Box::new(StdFile(f))).map_err(|e| e.msg()),
+        Err(crate::sys::ENOSYS) => match sys.read_file(&p) {
+            Ok(b) => crate::meta::StdLib::open(b).map_err(|e| e.msg()),
+            Err(e) => Err(errno_text(e)),
+        },
         Err(e) => Err(errno_text(e)),
     };
     match r {
@@ -963,13 +986,14 @@ fn write_out(sys: &mut dyn Sys, path: &str, data: &[u8]) -> i32 {
     }
 }
 
-/// `cc -o OUT OBJ RUNTIME/librsrt.a [-g]` (RSC_CC: another cc), with
+/// `cc -o OUT OBJ [FILE.c|FILE.o..] RUNTIME/libstd.a RUNTIME/librsrt.a [-g]` (RSC_CC: another cc), with
 /// TCC_LINK_SCRATCH for a big object.
 fn link(sys: &mut dyn Sys, opts: &Options, obj: &str, out: &str, scratch: Option<&str>) -> i32 {
     let cc = sys.getenv("RSC_CC").filter(|c| !c.is_empty()).unwrap_or_else(|| String::from("/usr/bin/cc"));
     let dir = runtime_dir(sys);
     let (std, lib) = (join(&dir, "libstd.a"), join(&dir, "librsrt.a"));
     let mut argv: Vec<&str> = alloc::vec![&cc, "-o", out, obj];
+    argv.extend_from_slice(&opts.link_inputs);
     // std's code before the runtime it calls (a one-pass archive search)
     if !opts.std_source {
         argv.push(&std);
@@ -1151,6 +1175,8 @@ mod tests {
         assert_eq!(o.input, Some("a.rs"));
         assert_eq!(parse(&mut f, &args[6..]).err(), Some(EXIT_USAGE));
         assert_eq!(parse(&mut f, &["a.rs", "b.rs"]).err(), Some(EXIT_USAGE));
+        let o = parse(&mut f, &["h.c", "a.rs", "x.o", "-o", "p"]).unwrap();
+        assert_eq!((o.input, &o.link_inputs[..]), (Some("a.rs"), &["h.c", "x.o"][..]));
         assert_eq!(parse(&mut f, &["--emit=exe", "a.rs"]).err(), Some(EXIT_USAGE));
         assert!(parse(&mut f, &["a.rs"]).unwrap().regalloc);
         assert!(!parse(&mut f, &["-Zregalloc=off", "a.rs"]).unwrap().regalloc);
@@ -1238,6 +1264,13 @@ mod tests {
         assert_eq!(build(&mut f, &opts(EMIT_OBJ | EMIT_LINK, false), hello(), 0, "hello"), EXIT_OK);
         assert_eq!(f.spawned, ["/opt/tcc", "-o", "hello", "hello.o", "/l/libstd.a", "/l/librsrt.a"]);
         assert!(f.removed.is_empty());
+        // extra .c and .o inputs: to cc after the object, before std
+        let mut f = Fake::default();
+        f.env.push((String::from("RSC_LIB"), String::from("/l")));
+        let mut o = opts(EMIT_OBJ | EMIT_LINK, false);
+        o.link_inputs = alloc::vec!["helper.c", "x.o"];
+        assert_eq!(build(&mut f, &o, hello(), 0, "hello"), EXIT_OK);
+        assert_eq!(f.spawned, ["/usr/bin/cc", "-o", "hello", "hello.o", "helper.c", "x.o", "/l/libstd.a", "/l/librsrt.a"]);
         // a failed link
         let mut f = Fake::default();
         f.env.push((String::from("RSC_CC"), String::from("x")));

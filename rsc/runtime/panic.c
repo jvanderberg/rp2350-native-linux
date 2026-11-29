@@ -30,8 +30,7 @@ void rs_panic_end(void)
 {
 	rs__puts(&rs_stderr, "\nnote: run with `RUST_BACKTRACE=1` environment variable"
 		" to display a backtrace\n");
-	rs__stdout_flush_quiet();
-	_exit(101);
+	rs_exit(101);
 }
 
 void rs_panic_str(const char *p, size_t n, const rs_loc *loc)

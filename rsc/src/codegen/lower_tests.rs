@@ -1250,7 +1250,47 @@ fn statics() -> Prog {
 }
 
 pub(crate) fn programs() -> Vec<Prog> {
-    alloc::vec![hello(), ints(), overflow(), bounds(), loops(), calls(), more(), spill(), constidx(), drops(), step4(), statics(), closures()]
+    alloc::vec![hello(), ints(), overflow(), bounds(), loops(), calls(), more(), spill(), constidx(), drops(), step4(), statics(), closures(), ffi()]
+}
+
+/// 3.8, `extern "C"`: C functions as sema declares them (FnKind::Extern,
+/// the unmangled name), called with the runtime calls' AAPCS lowering and
+/// linked against libc: abs (i32), llabs (i64 in r0:r1 both ways), strlen
+/// (a `*const u8`, usize back), fabs (soft-float f64 in r0:r1), atoi.
+fn ffi() -> Prog {
+    let mut c = Crate::new("fn main() {}\n");
+    let unit = c.unit();
+    let (i32t, i64t, usz, f64t, u32t) = (c.int(IntTy::I32), c.int(IntTy::I64), c.int(IntTy::Usize), c.f64(), c.int(IntTy::U32));
+    let pu8 = c.ptr_u8();
+    let (fi32, fi64, fu32) = (c.fmt_i32, c.fmt_i64, c.fmt_u32);
+    let abs = c.ext_fn("abs", &[i32t], i32t, false);
+    let llabs = c.ext_fn("llabs", &[i64t], i64t, false);
+    let strlen = c.ext_fn("strlen", &[pu8], usz, false);
+    let fabs = c.ext_fn("fabs", &[f64t], f64t, false);
+    let atoi = c.ext_fn("atoi", &[pu8], i32t, false);
+    let digits = c.tcx.add_data(DataDef::Bytes(b"-1234\0".to_vec()));
+    let main = c.local_fn("main", &[], unit);
+    let mut f = Fb::new(&c, main);
+    let (r1, r2, r3, r4, r5, w, k) = (f.tmp(i32t), f.tmp(i64t), f.tmp(usz), f.tmp(f64t), f.tmp(i32t), f.tmp(u32t), f.tmp(i64t));
+    let mut b = f.bb();
+    b = f.call(b, Callee::Fn(abs), alloc::vec![ci(i32t, (-5i32) as u32 as u64)], pl(r1));
+    b = f.print_with(&mut c, b, fi32, cp(r1));
+    b = f.call(b, Callee::Fn(llabs), alloc::vec![ci(i64t, (-(1i64 << 40) - 3) as u64)], pl(r2));
+    b = f.print_with(&mut c, b, fi64, cp(r2));
+    let p = c.data_addr(digits);
+    b = f.call(b, Callee::Fn(strlen), alloc::vec![p.clone()], pl(r3));
+    f.set(b, pl(w), Rvalue::Cast(CastKind::IntToInt, cp(r3), u32t));
+    b = f.print_with(&mut c, b, fu32, cp(w));
+    let x = Operand::Const(Const { ty: f64t, kind: ConstKind::Float((-11.75f64).to_bits()) });
+    b = f.call(b, Callee::Fn(fabs), alloc::vec![x], pl(r4));
+    f.set(b, pl(k), Rvalue::Cast(CastKind::FloatToInt, cp(r4), i64t));
+    b = f.print_with(&mut c, b, fi64, cp(k));
+    b = f.call(b, Callee::Fn(atoi), alloc::vec![p], pl(r5));
+    b = f.print_with(&mut c, b, fi32, cp(r5));
+    f.ret(b);
+    f.finish(&mut c);
+    c.entry(main);
+    prog("ffi", c, "5\n1099511627779\n5\n11\n-1234\n", 0, None)
 }
 
 /// Closures (M6, contract 3.1.7) as sema will build them: environments

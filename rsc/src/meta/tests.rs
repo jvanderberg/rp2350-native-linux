@@ -536,7 +536,7 @@ fn rmeta_static_data() {
 /// DIGEST; a change to irb's programs updates DIGEST alone.
 #[test]
 fn format_pinned() {
-    const DIGEST: u64 = 0xd2fc_6f10_e952_ffc1;
+    const DIGEST: u64 = 0xe38d_3aa8_3c47_e750;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut n = 0;
     for p in crate::codegen::test_programs() {
