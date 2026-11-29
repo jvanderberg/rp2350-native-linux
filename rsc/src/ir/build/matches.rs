@@ -711,6 +711,23 @@ impl<'a> B<'a> {
                 }
             }
             let t0 = rows[0].tests[0].clone();
+            // the rows from the first that doesn't test t0's place on are
+            // compiled once, where the earlier ones fail (rustc's remaining
+            // candidates), not again in each of the switch's branches: a
+            // guard in them would be lowered once per case before it. Only
+            // where no exhaustiveness error can come from them (they don't
+            // know what the earlier rows matched; rustc's check is a pass
+            // of its own): a failure that goes somewhere, or a catch-all
+            // row among them.
+            let split = rows.iter().position(|r| self.test_at(r, &t0.place).is_none());
+            let rest = match split {
+                Some(k) if matches!(cx.fail, Fail::Goto(_)) || rows[k..].iter().any(|r| r.tests.is_empty() && r.guard.is_none()) => {
+                    let rest = rows.split_off(k);
+                    let rb = self.new_block();
+                    Some((rest, rb, core::mem::replace(&mut cx.fail, Fail::Goto(rb))))
+                }
+                _ => None,
+            };
             let ty = self.place_ty(&t0.place);
             match self.s.tcx.kind(ty).clone() {
                 TyKind::Adt(a, args) if self.s.tcx.adt(a).kind == AdtKind::Enum => self.switch_variant(rows, &t0.place, a, args, cx),
@@ -723,7 +740,10 @@ impl<'a> B<'a> {
                     self.term(TermKind::Unreachable, cx.span);
                 }
             }
-            return;
+            let Some((r, rb, fail)) = rest else { return };
+            cx.fail = fail;
+            self.cur = rb;
+            rows = r;
         }
     }
 

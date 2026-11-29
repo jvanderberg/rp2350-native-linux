@@ -57,20 +57,82 @@ pub fn from_fn(s: &mut Sema, a: TyId, b: TyId) -> FnId {
     f
 }
 
-pub fn build_from(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, a: TyId, ty: TyId) -> Body {
+/// The compiler-known std::ops impl `k` (Sema::op_k) of primitive `ty`:
+/// `rs.op.K.N`, taking its caller's location last, as a `#[track_caller]`
+/// fn (mono passes a generic body's; its checks panic there).
+#[inline(never)]
+pub fn op_fn(s: &mut Sema, ty: TyId, rhs: TyId, k: u32) -> FnId {
+    let src = FnSrc::Op(ty, rhs.0 << 5 | k);
+    if let Some(f) = super::fmt::cached(s, src) {
+        return f;
+    }
+    let p = s.p;
+    // `(T, R) -> T`, `(T) -> T`, `(&mut T, R)`; the location last
+    let mut params = alloc::vec![ty, rhs, p.ptr_c];
+    let mut ret = ty;
+    if k == 5 || k == 6 {
+        params.remove(0);
+    } else if (7..12).contains(&k) || k >= 17 {
+        params[0] = s.tcx.intern(TyKind::Ref(Mutbl::Mut, ty));
+        ret = p.unit;
+    }
+    // (`rs.op`, `rs.op.1`, ..: unique_symbol numbers them)
+    let f = new_synth(s, "rs.op", params, ret, src);
+    s.track_caller.insert(f);
+    f
+}
+
+/// The body of a compiler-known scalar fn: `From::from` (a cast) or
+/// operator `k` (with its caller's location last: `_1`, `_2` the
+/// operands).
+pub fn build_prim(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, src: FnSrc) -> Body {
     let sp = Sp::default();
-    let mut b = B::new(s, ast, t, f, FileId(0), sp, ty);
-    let x = b.new_local(a, LocalKind::Arg, false, None, sp);
-    b.body.arg_count = 1;
-    b.push_scope();
-    // (lossless: int/bool/char to int/char, int to float, f32 to f64)
-    let kind = match (b.s.tcx.kind(a), b.s.tcx.kind(ty)) {
-        (TyKind::Float(_), _) => CastKind::FloatToFloat,
-        (_, TyKind::Float(_)) => CastKind::IntToFloat,
-        _ => CastKind::IntToInt,
+    let ps = s.tcx.func(f).params.clone();
+    let ret = s.tcx.func(f).ret;
+    let mut b = B::new(s, ast, t, f, FileId(0), sp, ret);
+    for &pt in &ps {
+        b.new_local(pt, LocalKind::Arg, false, None, sp);
+    }
+    let n = ps.len() as u32;
+    b.body.arg_count = n;
+    let x = Place::local(Local(1));
+    let (dest, rv) = match src {
+        FnSrc::Op(ty, rk) => {
+            let k = rk & 31;
+            b.caller_loc = Some(Local(n));
+            let y = Operand::Copy(Place::local(Local(2)));
+            if k == 6 || k == 5 && !matches!(b.s.tcx.kind(ty), TyKind::Int(_)) {
+                (Place::local(RETURN_PLACE), Rvalue::UnOp(if k == 5 { UnOp::Neg } else { UnOp::Not }, Operand::Copy(x)))
+            } else if k == 5 {
+                // an int's `-x` as a checked `0 - x` (its overflow panic
+                // worded as a subtraction's: the plan's section 7 needn't
+                // match rustc's wording; unop stays inline in its one caller)
+                let z = b.c_int(ty, 0);
+                (Place::local(RETURN_PLACE), b.binop(AB::Sub, z, Operand::Copy(x), ty, sp))
+            } else {
+                // `*_1 op= _2` (k 7..12, 17..): the place `*_1`
+                let asg = (7..12).contains(&k) || k >= 17;
+                let d = if asg { proj(&x, Proj::Deref) } else { Place::local(RETURN_PLACE) };
+                let a = if asg { d.clone() } else { x };
+                // (k's operator; Neg and Not's slots unused)
+                use AB::*;
+                const OPS: [AB; 22] = [Add, Sub, Mul, Div, Rem, Add, Add, Add, Sub, Mul, Div, Rem, BitXor, BitAnd, BitOr, Shl, Shr, BitXor, BitAnd, BitOr, Shl, Shr];
+                let op = OPS[k as usize % 22];
+                (d, b.binop(op, Operand::Copy(a), y, ty, sp))
+            }
+        }
+        _ => {
+            // From: lossless, int/bool/char to int/char, int to float, f32
+            // to f64
+            let kind = match (b.s.tcx.kind(ps[0]), b.s.tcx.kind(ret)) {
+                (TyKind::Float(_), _) => CastKind::FloatToFloat,
+                (_, TyKind::Float(_)) => CastKind::IntToFloat,
+                _ => CastKind::IntToInt,
+            };
+            (Place::local(RETURN_PLACE), Rvalue::Cast(kind, Operand::Move(x), ret))
+        }
     };
-    b.assign(Place::local(RETURN_PLACE), Rvalue::Cast(kind, Operand::Move(Place::local(x)), ty), sp);
-    b.pop_scope(sp);
+    b.assign(dest, rv, sp);
     b.term(TermKind::Return, sp);
     b.finish()
 }

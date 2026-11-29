@@ -16,7 +16,7 @@ mod intrinsics;
 mod matches;
 mod ord;
 
-pub use clone::{clone_fn, default_fn, from_fn};
+pub use clone::{clone_fn, default_fn, from_fn, op_fn};
 pub use eq::eq_fn;
 pub use ord::cmp_fn;
 pub use drop::{drop_glue, drops_to_calls};
@@ -852,6 +852,15 @@ impl<'a> B<'a> {
         self.adjusted(e, adj)
     }
 
+    /// The fn pointer type of `f` at `targs`: its signature at them.
+    fn fn_ptr_ty(&mut self, f: FnId, targs: &[TyId]) -> TyId {
+        let fd = self.s.tcx.func(f);
+        let (ps, r) = (fd.params.clone(), fd.ret);
+        let ps = ps.iter().map(|&t| self.s.tcx.subst(t, targs)).collect();
+        let r = self.s.tcx.subst(r, targs);
+        self.ty(TyKind::FnPtr(ps, r))
+    }
+
     fn adjusted(&mut self, e: ExprId, adj: Adjust) -> Operand {
         let span = self.sp(e);
         let mut ty = self.ety(e);
@@ -859,17 +868,13 @@ impl<'a> B<'a> {
             let op = self.operand_raw(e);
             let TyKind::FnDef(f, targs) = self.s.tcx.kind(ty).clone() else { return op };
             let _ = op;
-            // the fn pointer type: the signature at these arguments
-            if self.s.is_track_caller(f) {
-                let sp = self.sp(e);
-                self.s.unsupported(self.file, sp, "the address of a `#[track_caller]` fn");
+            let fp = self.fn_ptr_ty(f, &targs);
+            let c = self.s.callee(f, targs);
+            // (a trait's declaration may land on a compiler-known operator)
+            if self.s.is_track_caller(f) || matches!(c, Callee::Fn(x) if self.s.is_track_caller(x)) {
+                self.s.unsupported(self.file, span, "the address of a `#[track_caller]` fn");
             }
-            let fd = self.s.tcx.func(f);
-            let (ps, r) = (fd.params.clone(), fd.ret);
-            let ps = ps.iter().map(|&t| self.s.tcx.subst(t, &targs)).collect();
-            let r = self.s.tcx.subst(r, &targs);
-            let fp = self.ty(TyKind::FnPtr(ps, r));
-            let kind = match self.s.callee(f, targs) {
+            let kind = match c {
                 Callee::Fn(f) => ConstKind::FnAddr(f),
                 Callee::Generic(f, a) | Callee::Trait(f, a) => ConstKind::GenericFnAddr(f, a),
                 Callee::Ptr(_) => ConstKind::Zst,
@@ -1120,9 +1125,11 @@ impl<'a> B<'a> {
             // Box's deref is built in (its Deref impl's body is `&**self`)
             TyKind::Adt(a, _) if Some(*a) == self.s.lang_box && which == 0 => return None,
             TyKind::Adt(..) | TyKind::Param(_) => {}
+            // `&a + &b` (a reference's deref and index are built in)
+            TyKind::Ref(..) if which >= 4 => {}
             _ => return None,
         }
-        let tr = self.s.ops_traits[which]?;
+        let tr = self.s.op_trait(which)?;
         let d = self.s.traits[tr as usize].declared as usize;
         let bounds = self.s.fninfo[self.body.func.0 as usize].bounds.clone();
         let env = self.s.bound_closure(&bounds);
@@ -1133,7 +1140,7 @@ impl<'a> B<'a> {
     /// not, a mutable use is through the shared `deref` (`index`), which
     /// borrowck rejects as rustc does (E0594, E0596).
     fn mut_impl(&mut self, ty: TyId, which: usize, pre: &[TyId]) -> bool {
-        let Some(tr) = self.s.ops_traits[which] else { return false };
+        let Some(tr) = self.s.op_trait(which) else { return false };
         let bounds = self.s.fninfo[self.body.func.0 as usize].bounds.clone();
         let env = self.s.bound_closure(&bounds);
         self.s.select(ty, tr, pre, &env, 0).is_some()
@@ -1145,7 +1152,7 @@ impl<'a> B<'a> {
     /// `v[v.len() - 1] = x` the `len` borrows `v` while `&mut v` lives).
     #[allow(clippy::too_many_arguments)]
     fn ops_call(&mut self, which: usize, place: Place, ty: TyId, pre: &[TyId], assoc: Vec<TyId>, idx: Option<ExprId>, m: bool, span: Sp) -> Place {
-        let Some(tr) = self.s.ops_traits[which] else { return place };
+        let Some(tr) = self.s.op_trait(which) else { return place };
         let decl = self.s.traits[tr as usize].items[0].decl;
         let out = assoc[0];
         let mut args = alloc::vec![ty];
@@ -1161,6 +1168,24 @@ impl<'a> B<'a> {
         ops.extend(idx.map(|i| self.operand(i)));
         self.call_into(c, ops, Place::local(l), false, span);
         proj(&Place::local(l), Proj::Deref)
+    }
+
+    /// Whether an operator on `t` is its std::ops trait's call (typeck's
+    /// `overloadable`).
+    fn op_overloaded(&self, t: TyId) -> bool {
+        matches!(self.s.tcx.kind(t), TyKind::Adt(..) | TyKind::Param(_) | TyKind::Ref(..))
+    }
+
+    /// `Trait::method(args)` of std::ops trait `which`'s method at
+    /// `[t, pre.., Output]` (no Output for the `*Assign`s), into `dest`.
+    fn op_call(&mut self, dest: Place, which: usize, t: TyId, pre: &[TyId], args: Vec<Operand>, span: Sp) {
+        let Some(tr) = self.s.op_trait(which) else { return };
+        let decl = self.s.traits[tr as usize].items[0].decl;
+        let mut targs = alloc::vec![t];
+        targs.extend_from_slice(pre);
+        targs.extend(self.overloaded_target(t, which, pre));
+        let c = self.s.callee(decl, targs);
+        self.call_into(c, args, dest, false, span);
     }
 
     /// `*x`'s type for `x: ty` (as `deref_place`).
@@ -1200,10 +1225,8 @@ impl<'a> B<'a> {
             }
         }
         if adj.reify {
-            if let TyKind::FnDef(f, _) = *self.s.tcx.kind(ty) {
-                let fd = self.s.tcx.func(f);
-                let fp = TyKind::FnPtr(fd.params.clone(), fd.ret);
-                ty = self.ty(fp);
+            if let TyKind::FnDef(f, targs) = self.s.tcx.kind(ty).clone() {
+                ty = self.fn_ptr_ty(f, &targs);
             }
         }
         ty
@@ -1539,6 +1562,13 @@ impl<'a> B<'a> {
                     self.assign(dest, Rvalue::Use(o), span);
                     return;
                 }
+                let xt = self.adjusted_ty(x, self.ety(x));
+                if op != AU::Deref && self.op_overloaded(xt) {
+                    // `Neg::neg(x)`, `Not::not(x)`
+                    let ops = self.call_operands(&[x]);
+                    self.op_call(dest, 9 + (op == AU::Not) as usize, xt, &[], ops, span);
+                    return;
+                }
                 let o = self.operand(x);
                 let rv = self.unop(op, o, ty, span);
                 self.assign(dest, rv, span);
@@ -1587,6 +1617,13 @@ impl<'a> B<'a> {
             ExprKind::Binary(op, a, b) => {
                 let mut at = self.adjusted_ty(a, self.ety(a));
                 let mut bt = self.adjusted_ty(b, self.ety(b));
+                let w = crate::sema::bin_which(op, false);
+                if w.is_some() && self.op_overloaded(at) {
+                    // `Add::add(a, b)`
+                    let ops = self.call_operands(&[a, b]);
+                    self.op_call(dest, w.unwrap_or_default(), at, &[bt], ops, span);
+                    return;
+                }
                 // a comparison through PartialEq/PartialOrd borrows its
                 // operands (`a == W { .. }` doesn't move `a`; nor `a[..] ==
                 // b[..]`, unsized places)
@@ -1641,6 +1678,20 @@ impl<'a> B<'a> {
                 self.assign(dest, Rvalue::Use(self.c_unit()), span);
             }
             ExprKind::AssignOp(op, lhs, rhs) => {
+                let lt = self.adjusted_ty(lhs, self.ety(lhs));
+                let w = crate::sema::bin_which(op, true);
+                if w.is_some() && self.op_overloaded(lt) {
+                    // `AddAssign::add_assign(&mut a, b)`: the place and its
+                    // (two-phase) borrow first, as rustc's for non-scalars
+                    let pl = self.place(lhs);
+                    let mt = self.ty(TyKind::Ref(Mutbl::Mut, lt));
+                    let r = self.rv_temp(Rvalue::Ref(BorrowKind::TwoPhaseMut, pl), mt, span);
+                    let bt = self.adjusted_ty(rhs, self.ety(rhs));
+                    let mut ops = self.call_operands(&[rhs]);
+                    ops.insert(0, Operand::Move(Place::local(r)));
+                    self.op_call(dest, w.unwrap_or_default(), lt, &[bt], ops, span);
+                    return;
+                }
                 // as Assign's: `v[i] += v[j]`
                 let v = self.operand(rhs);
                 let v = self.pin_deref(v, rhs);
@@ -2229,7 +2280,7 @@ impl<'a> B<'a> {
                 self.ascribe_call(e, mc.args_generic, f, &targs, span);
                 let c = self.s.callee(f, targs);
                 // rustc's caller location of a method call is its name
-                let cs = if self.s.is_track_caller(f) { Sp { lo: mc.name_sp.lo, hi: span.hi } } else { span };
+                let cs = if matches!(c, Callee::Fn(x) | Callee::Generic(x, _) | Callee::Trait(x, _) if self.s.is_track_caller(x)) { Sp { lo: mc.name_sp.lo, hi: span.hi } } else { span };
                 self.call_into(c, ops, dest, div, cs);
             }
             Res::Builtin(b @ (Builtin::WriteStr | Builtin::Pad)) => {

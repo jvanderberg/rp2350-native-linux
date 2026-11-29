@@ -232,7 +232,10 @@ pub static CMP: &[u8] = squeezed!(CMP_SRC);
 /// autoderef of a type with a Deref impl call `deref` (`deref_mut` where
 /// the place is used mutably); `x[i]` of a type with an Index impl calls
 /// `index` (`index_mut`). References, raw pointers, arrays and slices are
-/// built in; Box's deref is its pointer's.
+/// built in; Box's deref is its pointer's. The operator traits (Add, Sub,
+/// Mul, Div, Rem, Neg, Not and the *Assign ones), in core's shapes; each
+/// one's method is its only item (called by path or method syntax until
+/// typeck dispatches the operators to them).
 const OPS_SRC: &[u8] = b"
 pub trait Deref {
     type Target: ?Sized;
@@ -250,16 +253,114 @@ pub trait IndexMut<Idx: ?Sized>: Index<Idx> {
     #[track_caller]
     fn index_mut(&mut self, index: Idx) -> &mut Self::Output;
 }
+pub trait Add<Rhs = Self> {
+    type Output;
+    fn add(self, rhs: Rhs) -> Self::Output;
+}
+pub trait Sub<Rhs = Self> {
+    type Output;
+    fn sub(self, rhs: Rhs) -> Self::Output;
+}
+pub trait Mul<Rhs = Self> {
+    type Output;
+    fn mul(self, rhs: Rhs) -> Self::Output;
+}
+pub trait Div<Rhs = Self> {
+    type Output;
+    fn div(self, rhs: Rhs) -> Self::Output;
+}
+pub trait Rem<Rhs = Self> {
+    type Output;
+    fn rem(self, rhs: Rhs) -> Self::Output;
+}
+pub trait Neg {
+    type Output;
+    fn neg(self) -> Self::Output;
+}
+pub trait Not {
+    type Output;
+    fn not(self) -> Self::Output;
+}
+pub trait AddAssign<Rhs = Self> {
+    fn add_assign(&mut self, rhs: Rhs);
+}
+pub trait SubAssign<Rhs = Self> {
+    fn sub_assign(&mut self, rhs: Rhs);
+}
+pub trait MulAssign<Rhs = Self> {
+    fn mul_assign(&mut self, rhs: Rhs);
+}
+pub trait DivAssign<Rhs = Self> {
+    fn div_assign(&mut self, rhs: Rhs);
+}
+pub trait RemAssign<Rhs = Self> {
+    fn rem_assign(&mut self, rhs: Rhs);
+}
+pub trait BitXor<Rhs = Self> {
+    type Output;
+    fn bitxor(self, rhs: Rhs) -> Self::Output;
+}
+pub trait BitAnd<Rhs = Self> {
+    type Output;
+    fn bitand(self, rhs: Rhs) -> Self::Output;
+}
+pub trait BitOr<Rhs = Self> {
+    type Output;
+    fn bitor(self, rhs: Rhs) -> Self::Output;
+}
+pub trait Shl<Rhs = Self> {
+    type Output;
+    fn shl(self, rhs: Rhs) -> Self::Output;
+}
+pub trait Shr<Rhs = Self> {
+    type Output;
+    fn shr(self, rhs: Rhs) -> Self::Output;
+}
+pub trait BitXorAssign<Rhs = Self> {
+    fn bitxor_assign(&mut self, rhs: Rhs);
+}
+pub trait BitAndAssign<Rhs = Self> {
+    fn bitand_assign(&mut self, rhs: Rhs);
+}
+pub trait BitOrAssign<Rhs = Self> {
+    fn bitor_assign(&mut self, rhs: Rhs);
+}
+pub trait ShlAssign<Rhs = Self> {
+    fn shl_assign(&mut self, rhs: Rhs);
+}
+pub trait ShrAssign<Rhs = Self> {
+    fn shr_assign(&mut self, rhs: Rhs);
+}
 ";
 
 pub static OPS: &[u8] = squeezed!(OPS_SRC);
+
+/// `std::fmt`'s source part, beside the compiler's Formatter, Error,
+/// Result, Display and Debug (collect's init_std puts both in one module):
+/// `Write` (H's text). No `write_fmt`: rsc has no `fmt::Arguments`
+/// (`write!` is compiler-known, into a String or a Formatter).
+const FMT_SRC: &[u8] = b"
+use super::intrinsics::str_from_utf8_unchecked;
+use super::string::encode_utf8;
+
+pub trait Write {
+    fn write_str(&mut self, s: &str) -> Result;
+    fn write_char(&mut self, c: char) -> Result {
+        let mut b = [0u8; 4];
+        let n = encode_utf8(c as u32, &mut b);
+        self.write_str(unsafe { str_from_utf8_unchecked(&b[..n]) })
+    }
+}
+";
+
+pub static FMT: &[u8] = squeezed!(FMT_SRC);
 
 /// The compiler-bound modules parsed as std source after STD_FILES (host
 /// only, as STD_FILES).
 #[cfg(feature = "board")]
 pub static COMPILER_MODS: &[(&str, &[u8])] = &[];
 #[cfg(not(feature = "board"))]
-pub static COMPILER_MODS: &[(&str, &[u8])] = &[("intrinsics", INTRINSICS), ("clone", CLONE), ("cmp", CMP), ("default", DEFAULT), ("convert", CONVERT), ("ops", OPS)];
+pub static COMPILER_MODS: &[(&str, &[u8])] = &[("intrinsics", INTRINSICS), ("clone", CLONE), ("cmp", CMP), ("default", DEFAULT), ("convert", CONVERT), ("ops", OPS), ("fmt", FMT)];
 
 /// `std::intrinsics` (rsc/std/README.md's table, agreed with H): the
 /// signatures only. The builder lowers each call in place (FnSrc::Intrinsic);
@@ -287,7 +388,8 @@ pub fn panic_unwrap_err_ok<T: Debug>(t: &T) -> ! { loop {} }
 pub fn panic_expect_err<E: Debug>(msg: &str, e: &E) -> ! { loop {} }
 ";
 
-/// The intrinsics, by name.
+/// The intrinsics, by name (`intr_of`); std.rmeta has each by its index
+/// in `INTRS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intr {
     SizeOf,
@@ -311,6 +413,13 @@ pub enum Intr {
     PanicExpectErr,
 }
 
+/// Every `Intr`, at its discriminant.
+pub static INTRS: [Intr; 19] = {
+    use Intr::*;
+    [SizeOf, AlignOf, Forget, PtrRead, PtrWrite, PtrAdd, SliceFromRawParts, SliceFromRawPartsMut, StrFromUtf8Unchecked, CharFromU32Unchecked, Alloc, Realloc, Dealloc, PanicStr, PanicBounds, PanicUnwrapNone, PanicUnwrapErr, PanicUnwrapErrOk, PanicExpectErr]
+};
+
+#[cfg(not(feature = "board"))]
 pub fn intr_of(name: &[u8]) -> Option<Intr> {
     Some(match name {
         b"size_of" => Intr::SizeOf,

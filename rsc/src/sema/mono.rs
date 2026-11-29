@@ -12,7 +12,7 @@
 use alloc::vec::Vec;
 
 use super::*;
-use crate::ir::{AggKind, Body, Callee, ConstKind, Operand, Rvalue, StmtKind, TermKind};
+use crate::ir::{AggKind, Body, Callee, Const, ConstKind, Local, Operand, Place, Rvalue, StmtKind, TermKind};
 use crate::ty::FnDef;
 
 /// How deep instances may request instances (rustc's recursion_limit is
@@ -251,8 +251,23 @@ impl Sema {
                 }
             }
             let c = self.callee(h, targs);
-            if let TermKind::Call { func, .. } = &mut b.blocks[bi].term.kind {
+            // a `#[track_caller]` impl method or compiler-known operator
+            // (`rs.op`) of a declaration without it: this call's location,
+            // or (in a `#[track_caller]` fn) its caller's, the last argument
+            let loc = match c {
+                Callee::Fn(x) if self.is_track_caller(x) && !self.is_track_caller(h) => Some(if self.is_track_caller(g) {
+                    Operand::Copy(Place::local(Local(b.arg_count)))
+                } else {
+                    let d = self.loc_data(b.file, b.blocks[bi].term.span.lo);
+                    Operand::Const(Const { ty: self.p.ptr_c, kind: ConstKind::DataAddr(d) })
+                }),
+                _ => None,
+            };
+            if let TermKind::Call { func, args, .. } = &mut b.blocks[bi].term.kind {
                 *func = c;
+                if let Some(l) = loc {
+                    args.push(l);
+                }
             }
         }
         // Drops: of a type that turns out to need none, a goto; else its
@@ -266,11 +281,15 @@ impl Sema {
             }
         }
         // generic fn addresses (their arguments substituted above)
+        let (file, sp) = (b.file, b.span);
         each_operand(&mut b, &mut |o| {
             if let Operand::Const(c) = o {
                 if let ConstKind::GenericFnAddr(h, targs) = &c.kind {
                     let (h, targs) = (*h, targs.clone());
                     if let Callee::Fn(x) = self.callee(h, targs) {
+                        if self.is_track_caller(x) {
+                            self.unsupported(file, sp, "the address of a `#[track_caller]` fn");
+                        }
                         c.kind = ConstKind::FnAddr(x);
                     }
                 }

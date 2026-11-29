@@ -106,11 +106,10 @@ impl Sema {
             self.mods[0].file = pf.file;
             ScopeId(1)
         } else {
-            self.init_prelude();
-            let root_scope = self.new_scope(None, ModId(0));
-            self.mods.push(ModInfo { scope: root_scope, parent: None, path: String::new(), file: pf.file });
-            self.init_std(ast);
-            root_scope
+            match self.std_from_source(ast, pf) {
+                Some(sc) => sc,
+                None => return,
+            }
         };
         // `#![allow(overflowing_literals)]`, last in its list (the only lint
         // level rsc reads; an item's or block's `allow` is not, nor another
@@ -136,7 +135,29 @@ impl Sema {
         }
     }
 
+    /// std from the embedded source (host only: `-Z std=source`, `-Z
+    /// build-std` and the tests): the prelude, the crate's root scope and
+    /// std's items.
+    #[cfg(not(feature = "board"))]
+    fn std_from_source(&mut self, ast: &Ast, pf: &crate::syntax::ParsedFile) -> Option<ScopeId> {
+        self.init_prelude();
+        let root_scope = self.new_scope(None, ModId(0));
+        self.mods.push(ModInfo { scope: root_scope, parent: None, path: String::new(), file: pf.file });
+        self.init_std(ast);
+        Some(root_scope)
+    }
+
+    /// The board's std is always std.rmeta's (the driver's open_std names
+    /// a missing RUNTIME/std.rmeta), so the embedded std's collection is
+    /// not in its build.
+    #[cfg(feature = "board")]
+    fn std_from_source(&mut self, _: &Ast, pf: &crate::syntax::ParsedFile) -> Option<ScopeId> {
+        self.error(pf.file, Sp::default(), None, String::from("std.rmeta: not imported"));
+        None
+    }
+
     /// Option, Result and the primitive types, in the prelude scope.
+    #[cfg(not(feature = "board"))]
     fn init_prelude(&mut self) {
         let pre = self.new_scope(None, ModId(0));
         self.prelude = pre;
@@ -175,6 +196,7 @@ impl Sema {
     /// `core`, the same module) with `fmt::{Display, Debug, Formatter,
     /// Result, Error}` and `process::exit`. Everything else under `std` is
     /// "not supported".
+    #[cfg(not(feature = "board"))]
     fn init_std(&mut self, ast: &Ast) {
         let f = FileId(0);
         let sp = Sp::default();
@@ -192,8 +214,11 @@ impl Sema {
         let mut pend = Pending::default();
         let std_src = self.std_src.clone();
         let mut intr_sc = None;
+        // std::fmt: the compiler's (Formatter, Display, ..) and its source
+        // (stdsrc::FMT: Write) in one module
+        let (fmt_m, fmt_sc) = new_mod(self, Some(std_m));
         for &(n, items, file) in std_src.iter() {
-            let (m, sc) = new_mod(self, Some(std_m));
+            let (m, sc) = if n == "fmt" { (fmt_m, fmt_sc) } else { new_mod(self, Some(std_m)) };
             if n == "intrinsics" {
                 intr_sc = Some(sc);
             }
@@ -236,14 +261,11 @@ impl Sema {
                 self.tcx.lang.result = Some(a);
             }
         }
-        let (fmt_m, fmt_sc) = new_mod(self, Some(std_m));
         let (proc_m, proc_sc) = new_mod(self, Some(std_m));
         for n in [&b"std"[..], b"core"] {
             let s = self.sy.intern(n);
             self.define(pre, s, Ns::Type, Def::Mod(std_m), f, sp);
         }
-        let s = self.sy.intern(b"fmt");
-        self.define(std_sc, s, Ns::Type, Def::Mod(fmt_m), f, sp);
         let s = self.sy.intern(b"process");
         self.define(std_sc, s, Ns::Type, Def::Mod(proc_m), f, sp);
         let s = self.sy.intern(b"exit");
@@ -371,9 +393,17 @@ impl Sema {
         if let Some(Def::Adt(a)) = item(self, b"cmp", b"Ordering", Ns::Type) {
             self.ordering = Some(a);
         }
-        for (i, n) in [&b"Deref"[..], b"DerefMut", b"Index", b"IndexMut"].into_iter().enumerate() {
-            if let Some(Def::Trait(t)) = item(self, b"ops", n, Ns::Type) {
+        // (Sema::ops_traits' order; then the operators', from Add on)
+        let ops = b"Deref DerefMut Index IndexMut Add Sub Mul Div Rem Neg Not AddAssign SubAssign MulAssign DivAssign RemAssign BitXor BitAnd BitOr Shl Shr BitXorAssign BitAndAssign BitOrAssign ShlAssign ShrAssign";
+        for (i, n) in ops.split(|&c| c == b' ').enumerate() {
+            let Some(Def::Trait(t)) = item(self, b"ops", n, Ns::Type) else { continue };
+            if i < 4 {
                 self.ops_traits[i] = Some(t);
+            } else if i == 4 {
+                self.arith_base = Some(t);
+            } else {
+                // std's ops declares them in this order, one after another
+                debug_assert_eq!(self.op_trait(i), Some(t));
             }
         }
         // `drop(x)` is a builder intrinsic (std::mem::drop's body is `{}`)
@@ -576,15 +606,15 @@ impl Sema {
         let impl_lts = core::mem::take(&mut pend.impl_lts);
         // `#[track_caller]` on a trait method's declaration is its impls'
         // too (their callers go through the declaration); on an impl's
-        // method alone it is ignored
+        // method alone, that method's: its static callers pass their
+        // location, a generic body's trait call its own once mono resolves
+        // it (mono::instantiate), as core's operator impls are
         // (Vecs, not sets: few, and a BTreeSet's bulk build is ~0.7 KiB)
-        let mut in_trait_impl: Vec<FnId> = Vec::new();
         let tc_decls: Vec<FnId> = pend.fns.iter().filter(|pf| pf.decl && self.word_attr(ast, ast[pf.it].attrs, b"track_caller")).map(|pf| pf.f).collect();
         let mut tc_impl = Vec::new();
         for im in self.impls.iter() {
             for (k, m) in im.methods.iter().enumerate() {
                 if let Some(m) = m {
-                    in_trait_impl.push(*m);
                     if let Some(it) = self.traits[im.tr as usize].items.get(k) {
                         if tc_decls.contains(&it.decl) || self.track_caller.contains(&it.decl) {
                             tc_impl.push(*m);
@@ -594,7 +624,7 @@ impl Sema {
             }
         }
         for pf in core::mem::take(&mut pend.fns).into_iter() {
-            let tc = tc_decls.contains(&pf.f) || tc_impl.contains(&pf.f) || !pf.decl && !in_trait_impl.contains(&pf.f) && self.word_attr(ast, ast[pf.it].attrs, b"track_caller");
+            let tc = tc_decls.contains(&pf.f) || tc_impl.contains(&pf.f) || !pf.decl && self.word_attr(ast, ast[pf.it].attrs, b"track_caller");
             self.fn_header(ast, &pf, pf.il.map(|i| &impl_lts[i as usize]));
             if tc {
                 // the hidden location parameter
@@ -633,8 +663,9 @@ impl Sema {
             self.error(file, sp, Some(code), msg);
             return;
         }
-        let (dp, dr) = (self.tcx.func(decl).params.clone(), self.tcx.func(decl).ret);
-        let (mp, mr) = (self.tcx.func(m).params.clone(), self.tcx.func(m).ret);
+        // (without a `#[track_caller]` method's location)
+        let (dp, dr) = (self.src_params(decl).to_vec(), self.tcx.func(decl).ret);
+        let (mp, mr) = (self.src_params(m).to_vec(), self.tcx.func(m).ret);
         if dp.len() != mp.len() {
             let msg = cat(&["method `", &nm, "` has ", &num(mp.len() as u64), " parameters but the declaration in trait has ", &num(dp.len() as u64)]);
             self.error(file, sp, Some("E0050"), msg);
@@ -1903,6 +1934,15 @@ impl Sema {
         for (i, seg) in segs.iter().enumerate() {
             let last = i + 1 == n;
             let want = if last { ns } else { Ns::Type };
+            // an alias of an ADT as the ADT: `fmt::Result::Ok(())` (rustc's
+            // type_alias_enum_variants), its type arguments inferred, not
+            // taken from the alias (fmt::Result, the one alias rsc has,
+            // fixes them all)
+            if let Some(Def::TyAlias(t)) = cur {
+                if let TyKind::Adt(a, _) = *self.kind(t) {
+                    cur = Some(Def::Adt(a));
+                }
+            }
             let next = match cur {
                 None if path.global => self.lookup_in(self.mods[0].scope, seg.name, want),
                 None => {

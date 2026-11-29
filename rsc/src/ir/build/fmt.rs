@@ -198,7 +198,7 @@ fn build_synthesized(s: &mut Sema, sink: &mut dyn crate::sema::BodySink, ast: &A
             FnSrc::Cmp(ty, partial) => super::ord::build_cmp(s, ast, t, f, ty, partial),
             FnSrc::Clone(ty) => super::clone::build_clone(s, ast, t, f, ty),
             FnSrc::Default(ty) => super::clone::build_default(s, ast, t, f, ty),
-            FnSrc::From(a, b) => super::clone::build_from(s, ast, t, f, a, b),
+            FnSrc::From(..) | FnSrc::Op(..) => super::clone::build_prim(s, ast, t, f, src),
             _ => continue,
         };
         s.push_body(body);
@@ -385,8 +385,9 @@ fn build_debug(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId) -> Body {
 impl<'a> B<'a> {
     /// The `fmt::Formatter` place behind `e` (a `&mut Formatter`, through
     /// any further references).
-    fn formatter_place(&mut self, e: ExprId, span: Sp) -> Place {
-        let fa = formatter_adt(self.s);
+    /// `write!`'s destination (a Formatter or a String) with its refs
+    /// peeled, and that type.
+    fn writer_place(&mut self, e: ExprId, span: Sp) -> (Place, TyId) {
         let mut t = self.adjusted_ty(e, self.ety(e));
         // a place (`f`) is used where it is, not moved (as the reborrow of
         // `f.write_fmt(..)`'s autoref)
@@ -399,11 +400,8 @@ impl<'a> B<'a> {
         while let TyKind::Ref(_, x) = *self.s.tcx.kind(t) {
             pl.proj.push(Proj::Deref);
             t = x;
-            if matches!(*self.s.tcx.kind(t), TyKind::Adt(a, _) if a == fa) {
-                break;
-            }
         }
-        pl
+        (pl, t)
     }
 
     /// `Ok(())` of `fmt::Result`.
@@ -436,6 +434,21 @@ impl<'a> B<'a> {
     fn rt(&mut self, f: RtFn, args: Vec<Operand>, span: Sp) -> Local {
         let id = self.s.rt_fn(f);
         self.call(id, args, span)
+    }
+
+    /// An `rs_string_sink` (`[usize; 2]`) over String `s` of type `st`
+    /// (rs_string_sink_init): the sink pointer, one for every piece
+    /// (write_fmt reuses it).
+    fn string_sink(&mut self, s: Place, st: TyId, span: Sp) -> Operand {
+        let kt = self.ty(TyKind::Array(self.s.p.usize_, 2));
+        let k = self.temp(kt, span);
+        let kp = self.ptr_of(Place::local(k), kt, Mutbl::Mut, span);
+        let sp = self.ptr_of(s, st, Mutbl::Mut, span);
+        self.rt(RtFn::StringSinkInit, alloc::vec![kp, sp], span);
+        match self.ptr_of(Place::local(k), kt, Mutbl::Mut, span) {
+            Operand::Move(p) => Operand::Copy(p),
+            o => o,
+        }
     }
 
     fn ptr_of(&mut self, place: Place, ty: TyId, m: Mutbl, span: Sp) -> Operand {
@@ -758,12 +771,35 @@ impl<'a> B<'a> {
                 // result is `Ok(())` (sink errors are not reported, as for
                 // println!)
                 let Some(&dst) = pre.first() else { return };
-                let g = self.formatter_place(dst, span);
-                let w = Operand::Copy(proj(&g, Proj::Field(0)));
                 let plan = plan.unwrap_or_default();
+                let (g, t) = self.writer_place(dst, span);
+                let w = if matches!(*self.s.tcx.kind(t), TyKind::Adt(a, _) if Some(a) == self.s.lang_string) {
+                    // into a String (docs/rsc-m5-format.md 3): its sink
+                    self.string_sink(g, t, span)
+                } else {
+                    Operand::Copy(proj(&g, Proj::Field(0)))
+                };
                 self.write_fmt(w, &plan, name.ends_with(b"ln"), span);
                 let rv = self.fmt_ok();
                 self.assign(dest, rv, span);
+            }
+            b"format" => {
+                // `format!(..)` (docs/rsc-m5-format.md 2): `String::new()`,
+                // an `rs_string_sink` (`[usize; 2]`) over it, the pieces
+                // written to the sink, then the String moved out
+                let st = self.ety(e);
+                let Some(new) = self.s.methods.iter().find(|x| Some(x.adt) == self.s.lang_string && self.s.sy.get(x.name) == b"new").and_then(|x| match x.def {
+                    crate::sema::Def::Fn(f) => Some(f),
+                    _ => None,
+                }) else {
+                    return;
+                };
+                let s = self.temp(st, span);
+                let c = self.s.callee(new, Vec::new());
+                self.call_into(c, Vec::new(), Place::local(s), false, span);
+                let k = self.string_sink(Place::local(s), st, span);
+                self.write_fmt(k, &plan.unwrap_or_default(), false, span);
+                self.assign(dest, Rvalue::Use(Operand::Move(Place::local(s))), span);
             }
             b"panic" | b"unreachable" | b"todo" | b"unimplemented" => {
                 let (base, sep): (&[u8], &[u8]) = match &name[..] {

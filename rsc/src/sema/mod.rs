@@ -291,6 +291,24 @@ pub enum FnSrc {
     Default(TyId),
     /// `rs.from.N`, a compiler-known `From::from`: `fn(A) -> B`, a cast.
     From(TyId, TyId),
+    /// `rs.op`, the compiler-known std::ops impl K (Sema::op_k) of a
+    /// primitive: `fn(T, R) -> T`, `fn(T) -> T` or `fn(&mut T, R)`, with a
+    /// caller location (its panics are its caller's, as core's
+    /// `#[track_caller]` impls). The u32: `R.0 << 5 | K` (R is T but for a
+    /// shift).
+    Op(TyId, u32),
+}
+
+/// The std::ops trait (Sema::op_trait's `which`) of binary operator `op`
+/// (`op=` with `assign`); none for `&&`, `||` and the comparisons.
+pub fn bin_which(op: crate::syntax::ast::BinOp, assign: bool) -> Option<usize> {
+    let o = op as usize;
+    let w = match o {
+        0..=4 => 4 + o,
+        7..=11 => 9 + o,
+        _ => return None,
+    };
+    Some(w + if !assign { 0 } else if o <= 4 { 7 } else { 5 })
 }
 
 /// A set of FnIds: a bitset (a BTreeSet's insert and remove are ~2.5 KiB
@@ -486,8 +504,12 @@ pub struct Sema {
     /// Fns with parameters their bounds' associated types added (after
     /// the written ones; not in a turbofish): (fn, how many).
     pub hidden: Vec<(FnId, u32)>,
-    /// `std::ops::{Deref, DerefMut, Index, IndexMut}`.
+    /// `std::ops::{Deref, DerefMut, Index, IndexMut}`; the operators' are
+    /// `op_trait`'s.
     pub ops_traits: [Option<u32>; 4],
+    /// `std::ops::Add`, the first of the operator traits std declares one
+    /// after another (`op_trait`)
+    pub arith_base: Option<u32>,
     /// `std::cmp::PartialOrd`, `Ord` and `Ordering`.
     pub pord_trait: Option<u32>,
     pub ord_trait: Option<u32>,
@@ -527,6 +549,9 @@ pub struct Sema {
     /// The type checker's tables and inference variables, likewise.
     pub tables_scratch: typeck::Tables,
     pub infer_scratch: infer::Infer,
+    /// Per symbol, the newest local of that name in scope in the body being
+    /// checked (its VarId + 1; 0: none). All 0 between bodies.
+    pub local_head: Vec<u32>,
     /// Synthesized functions, built up to `synth_done`.
     pub synth: Vec<FnId>,
     pub synth_done: usize,
@@ -626,6 +651,7 @@ impl Sema {
             eq_trait: None,
             assoc_env: Vec::new(),
             ops_traits: [None; 4],
+            arith_base: None,
             hidden: Vec::new(),
             pord_trait: None,
             ord_trait: None,
@@ -648,6 +674,7 @@ impl Sema {
             ir_scratch: Default::default(),
             tables_scratch: Default::default(),
             infer_scratch: Default::default(),
+            local_head: Vec::new(),
             synth: Vec::new(),
             synth_done: 0,
             instances: Default::default(),
@@ -704,6 +731,24 @@ impl Sema {
     }
 
     // ------------------------------------------------------------ diagnostics
+
+    /// std::ops trait `which`: Deref, DerefMut, Index, IndexMut (0-3), the
+    /// operators Add, Sub, Mul, Div, Rem (4-8, `AB::Add as usize + 4`), Neg,
+    /// Not (9, 10) and AddAssign .. RemAssign (11-15).
+    /// The std::ops operator trait `tr`'s index from Add: Add..Rem 0-4, Neg
+    /// 5, Not 6, AddAssign..RemAssign 7-11, BitXor BitAnd BitOr Shl Shr
+    /// 12-16, their Assigns 17-21 (op_trait's `which` - 4).
+    pub fn op_k(&self, tr: u32) -> Option<u32> {
+        let k = tr.wrapping_sub(self.arith_base?);
+        (k < 22).then_some(k)
+    }
+
+    pub fn op_trait(&self, which: usize) -> Option<u32> {
+        match self.ops_traits.get(which) {
+            Some(&t) => t,
+            None => self.arith_base.map(|b| b + which as u32 - 4),
+        }
+    }
 
     pub fn error(&mut self, file: FileId, sp: Sp, code: Option<&'static str>, msg: String) {
         self.errors += 1;

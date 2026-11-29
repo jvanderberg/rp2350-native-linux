@@ -919,6 +919,116 @@ fn std_refs_have_bodies() {
     }
 }
 
+/// A method on an integer or float literal's type through a trait in
+/// scope with an impl that may apply (docs/rsc-m5-format.md gap C): a
+/// blanket one (`5.show()`, then i32), or the one impl for an integer type,
+/// which makes the literal that type; two such impls: i32, E0277.
+#[test]
+fn literal_receiver_methods() {
+    let pre = "use std::fmt::Display;\ntrait Show { fn show(&self) -> u8; }\nimpl<T: Display> Show for T { fn show(&self) -> u8 { 1 } }\ntrait Bits { fn bits(&self) -> u32; }\nimpl Bits for u8 { fn bits(&self) -> u32 { 8 } }\n";
+    let t = ir(&std::format!("{pre}fn main() {{ let x = 5; let _ = x.show(); let _ = 2.5.show(); let y = 7; let _ = y.bits(); }}"));
+    let at = t.find("fn rs.main(").unwrap();
+    let m = &t[at..at + t[at..].find("\n}\n").unwrap()];
+    assert_eq!(m.matches("rs.impl.Show.show.inst").count(), 2, "{m}");
+    assert!(m.contains("rs.impl.Bits.bits(") && m.contains(": u8; // y"), "{m}");
+    let two = "impl Bits for u16 { fn bits(&self) -> u32 { 16 } }\nfn main() { let z = 5; let _ = z.bits(); }";
+    assert_eq!(codes(&std::format!("{pre}{two}")), ["E0277"]);
+}
+
+/// `format!`: a String, built by std's String::new and written through an
+/// `rs_string_sink` (rs_string_sink_init, then the pieces on the sink, one
+/// pointer for all), then moved out; no format string is an error.
+#[test]
+fn format_macro() {
+    let t = ir("fn main() { let n = 1; let s = format!(\"a{}b{:x}\", n, 255); let _ = s; }");
+    let at = t.find("fn rs.main(").unwrap();
+    let m = &t[at..at + t[at..].find("\n}\n").unwrap()];
+    for x in ["= rs.std.string.String.new()", "rs_string_sink_init(move _", "rs_fmt_i32(copy _", "rs_write(copy _"] {
+        assert!(m.contains(x), "{x}:\n{m}");
+    }
+    assert_eq!(codes("fn main() { let _ = format!(); }"), ["-"]);
+    assert_eq!(codes("fn main() { let _: i32 = format!(\"x\"); }"), ["E0308"]);
+}
+
+/// `write!`/`writeln!` into a String (`String` or `&mut String`):
+/// format!'s sink over the String's place, then `Ok(())` (`s` marked used
+/// mutably, for borrowck's E0596).
+#[test]
+fn write_string() {
+    let t = ir("use std::fmt::Write;\nfn f(o: &mut String) { let _ = writeln!(o, \"{}\", 1); }\nfn main() { let mut s = String::new(); let _ = write!(s, \"a\"); f(&mut s); }");
+    for name in ["fn rs.main(", "fn rs.f("] {
+        let at = t.find(name).unwrap();
+        let m = &t[at..at + t[at..].find("\n}\n").unwrap()];
+        assert!(m.contains("rs_string_sink_init(move _") && m.contains("rs_write(copy _"), "{name}:\n{m}");
+    }
+    let w = "use std::fmt::Write;\n";
+    // std::fmt::Write is a trait (stdsrc::FMT): write_str required,
+    // write_char provided
+    assert_eq!(codes("use std::fmt::Write;\nstruct C;\nimpl Write for C { fn write_str(&mut self, _s: &str) -> std::fmt::Result { Ok(()) } }\nfn main() { let _ = C.write_char('x'); }"), [] as [&str; 0]);
+    assert_eq!(codes("use std::fmt::Write;\nstruct C;\nimpl Write for C {}\nfn main() {}"), ["E0046"]);
+    // (known divergence: no `Write` in scope is accepted, rustc's E0599)
+    assert_eq!(codes("fn main() { let mut s = String::new(); let _ = write!(s, \"x\"); }"), [] as [&str; 0]);
+    assert_eq!(codes(&std::format!("{w}fn main() {{ let mut n = 1; let _ = write!(n, \"x\"); }}")), ["-"]);
+}
+
+/// Operator overloading: `a + b`, `-a` on an ADT are its std::ops impl's
+/// calls by value, `a += b` the `*Assign` one on a two-phase `&mut a`; in a
+/// generic body the trait's method (resolved per instance); a scalar's
+/// operator stays built in; no impl is E0369 (E0600 unary); with one impl
+/// the right operand is coerced to its Rhs (`s + &t`: `&String` to `&str`).
+#[test]
+fn ops_overload() {
+    let t = ir("use std::ops::{Add, AddAssign, Neg};
+#[derive(Clone, Copy)]
+struct V(i32);
+impl Add for V { type Output = V; fn add(self, o: V) -> V { V(self.0 + o.0) } }
+impl AddAssign for V { fn add_assign(&mut self, o: V) { self.0 += o.0; } }
+impl Neg for V { type Output = V; fn neg(self) -> V { V(-self.0) } }
+fn g<T: Add<Output = T>>(a: T, b: T) -> T { a + b }
+fn main() { let a = V(1); let mut b = -(a + a); b += a; let _ = g(a, b); let _ = 1 + 2; }");
+    let body = |name: &str| -> String {
+        let at = t.find(name).unwrap_or_else(|| panic!("no {name} in:\n{t}"));
+        String::from(&t[at..at + t[at..].find("\n}\n").unwrap()])
+    };
+    let m = body("fn rs.main(");
+    for x in ["= rs.V.Add.add(copy _1, copy _1)", "rs.V.Neg.neg(", "= &two-phase mut _2;", "rs.V.AddAssign.add_assign(move _", "CheckedAdd(const 1_i32, const 2_i32)"] {
+        assert!(m.contains(x), "{x}:\n{m}");
+    }
+    assert!(body("fn rs.g(").contains("trait rs.std.ops.Add.add::<T0, T0, T0>(move _1, move _2)"), "{t}");
+    let v = "use std::ops::Add;\nstruct V;\nstruct W;\nimpl Add for V { type Output = V; fn add(self, o: V) -> V { o } }\n";
+    // one impl: the right operand is coerced to its Rhs (E0308, as rustc's)
+    assert_eq!(codes(&std::format!("{v}fn main() {{ let _ = V + W; }}")), ["E0308"]);
+    let s = "struct S;\nimpl Add<&str> for S { type Output = S; fn add(self, _o: &str) -> S { self } }\n";
+    assert_eq!(codes(&std::format!("{v}{s}fn main() {{ let t = String::new(); let _ = S + &t; let _ = S + \"x\"; }}")), [] as [&str; 0]);
+    assert_eq!(codes(&std::format!("{v}fn main() {{ let _ = W - W; let mut w = W; w *= W; }}")), ["E0369", "E0369"]);
+    // two bounds of one operator trait: the operand's type picks (gap E)
+    assert_eq!(codes(&std::format!("{v}fn f<T: Add<i32, Output = T> + Add<T, Output = T>>(a: T, b: T) -> T {{ a + b + 1 }}\nimpl Add<i32> for V {{ type Output = V; fn add(self, _o: i32) -> V {{ self }} }}\nfn main() {{ let _ = f(V, V); }}")), [] as [&str; 0]);
+    assert_eq!(codes(&std::format!("{v}fn main() {{ let _ = -V; let _ = !W; }}")), ["E0600", "E0600"]);
+}
+
+/// A guard is lowered once, not once per literal case of the arms after
+/// it (fuzz rsc-bloat-match-guard-dup): the rows from the first that
+/// doesn't test the switch's place are compiled where the earlier ones
+/// fail (with a catch-all among them, so no exhaustiveness error can come
+/// from them); without one, each case keeps its copy.
+#[test]
+fn match_guard_once() {
+    let src = |tail: &str| std::format!("fn g(x: i8) -> bool {{ x > 3 }}
+fn late(x: i8) -> u64 {{
+    match x {{ 1 => 1, p if g(p) => 2, 9 | 10 | 11 | 12 => 4, {tail} }}
+}}
+fn main() {{ late(5); }}");
+    let calls = |t: &str| {
+        let at = t.find("fn rs.late(").unwrap_or_else(|| panic!("no late in:\n{t}"));
+        let f = &t[at..at + t[at..].find("\n}\n").unwrap()];
+        f.matches("rs.g(").count()
+    };
+    assert_eq!(calls(&ir(&src("_ => 3"))), 1);
+    // `i8::MIN..=0 | 2..=8 | 13..` with no catch-all: the guard's copies
+    // stay (the tail's tree must know what `1` matched)
+    assert!(calls(&ir(&src("i8::MIN..=0 => 5, 2..=8 => 6, 13.. => 7"))) > 1);
+}
+
 /// rustc's tests/ui/pattern/complexity_limit.rs, without its unstable
 /// limit attribute (stable rustc then runs for minutes): 30 independent
 /// bool fields. rsc stops at its own limit with rustc's message.
@@ -1774,7 +1884,8 @@ fn std_import_cut_is_an_error() {
     assert_eq!(s.import_std(&sec, &lib.remap), Ok(()));
 }
 
-/// std's lang ids: found in std's build, and set back as given.
+/// std's lang ids: found in std's build, set back as given, and the same
+/// in a crate that imports std.
 #[test]
 fn std_lang_ids_round_trip() {
     let mut s = Sema::new(Options { all_std: true, lib: true, ..opts() }, Interner::new());
@@ -1785,6 +1896,12 @@ fn std_lang_ids_round_trip() {
     let mut t = Sema::new(opts(), Interner::new());
     t.set_lang_ids(ids);
     assert_eq!(t.lang_ids(), ids);
+    // and a crate importing std from its .rmeta has the same (std's ids
+    // are the writer's)
+    let mut u = Sema::new(opts(), Interner::new());
+    u.std_lib = Some(crate::meta::StdLib::open(std_rmeta()).unwrap());
+    assert!(u.run("t.rs", b"fn main() {}".to_vec(), &mut Collect::default()), "{}", show(&u.diags));
+    assert_eq!(u.lang_ids(), ids);
 }
 
 /// With std imported: a move out of a Box frees it through std's
@@ -1812,4 +1929,89 @@ fn std_import_box_move_and_clone() {
         assert!(!fs.is_empty(), "no {s}");
         assert!(fs.iter().all(|g| g.kind == crate::ty::FnKind::Foreign || g.generics > 0 || g.instance_of.is_some()), "{s}: built again");
     }
+}
+
+/// `let _: fn(..) = f;` of a generic fn (or a trait's method): the
+/// statement's temporary is the fn pointer at the item's arguments, not
+/// its generic signature (an invalid-IR panic before).
+#[test]
+fn wild_let_fn_ptr() {
+    let t = ir("fn id<T>(x: T) -> T { x }\nfn main() { let _: fn(u8) -> u8 = id; let _: fn(i8) -> i8 = id::<i8>; }");
+    assert!(t.contains("let _1: fn(u8) -> u8;") && t.contains("let _2: fn(i8) -> i8;"), "{t}");
+}
+
+/// The compiler-known operator impls of the primitives (option c): a
+/// generic `a + b` at i32 calls an `rs.op` (synthesized), passing that `a + b`'s
+/// location (its checks panic there); `<i32 as Mul>::mul` takes Rhs's
+/// `= Self` default; bool has no Add; a fn pointer to one is unsupported.
+#[test]
+fn ops_prim() {
+    let g = "use std::ops::{Add, Mul};\nfn sum<T: Add<Output = T>>(a: T, b: T) -> T { a + b }\n";
+    let t = ir(&std::format!("{g}fn main() {{ let _ = sum(1i32, 2); let _ = <i32 as Mul>::mul(2, 3); let _ = 4u8.add(5); }}"));
+    for x in ["(move _1, move _2, const &loc(t.rs:2:47))", "(const 2_i32, const 3_i32, const &loc(t.rs:3:43))", "(_1: i32, _2: i32, _3: *const u8) -> i32 {", "(_1: u8, _2: u8, _3: *const u8) -> u8 {"] {
+        assert!(t.contains(x), "{x}:\n{t}");
+    }
+    assert_eq!(codes(&std::format!("{g}fn main() {{ let _ = sum(true, false); }}")), ["E0277"]);
+    assert_eq!(codes(&std::format!("{g}fn main() {{ let _: fn(i32, i32) -> i32 = <i32 as Add>::add; }}")), ["-"]);
+}
+
+/// `#[track_caller]` on an impl's method alone: the method takes a
+/// location (its signature still matches the declaration's); a static
+/// call passes its own, a generic body's trait call its location once
+/// the instance resolves it; the method's address is unsupported.
+#[test]
+fn track_caller_impl() {
+    let v = "use std::ops::Add;\n#[derive(Clone, Copy)]\nstruct V(i32);\nimpl Add for V { type Output = V; #[track_caller] fn add(self, o: V) -> V { V(self.0 + o.0) } }\nfn g<T: Add<Output = T>>(a: T, b: T) -> T { a + b }\n";
+    let t = ir(&std::format!("{v}fn main() {{ let _ = g(V(1), V(2)) + V(3); }}"));
+    for x in ["fn rs.V.Add.add(_1: V, _2: V, _3: *const u8)", "rs_panic_overflow(const 0_u32, copy _3)", "rs.V.Add.add(move _1, move _2, const &loc(t.rs:5:45))", "const &loc(t.rs:6:21))"] {
+        assert!(t.contains(x), "{x}:\n{t}");
+    }
+    assert_eq!(codes(&std::format!("{v}fn main() {{ let _: fn(V, V) -> V = <V as Add>::add; }}")), ["-"]);
+    assert_eq!(codes(&std::format!("{v}fn main() {{ let _: fn(V, V) -> V = V::add; }}")), ["-"]);
+}
+
+/// std.rmeta has each intrinsic by its index in INTRS: every one there, at
+/// its discriminant. The match has no wildcard, so a new `Intr` fails to
+/// compile here until INTRS (and `last`) has it.
+#[test]
+fn intrs_by_discriminant() {
+    use super::stdsrc::{Intr::*, INTRS};
+    for (i, &k) in INTRS.iter().enumerate() {
+        assert_eq!(k as usize, i, "{:?}", k);
+        let last = match k {
+            SizeOf | AlignOf | Forget | PtrRead | PtrWrite | PtrAdd | SliceFromRawParts | SliceFromRawPartsMut | StrFromUtf8Unchecked | CharFromU32Unchecked | Alloc | Realloc | Dealloc | PanicStr | PanicBounds | PanicUnwrapNone | PanicUnwrapErr | PanicUnwrapErrOk => false,
+            PanicExpectErr => true,
+        };
+        assert_eq!(last, i == INTRS.len() - 1, "{:?}", k);
+    }
+}
+
+/// Constant `*`, `/` and `%` are 64-bit (each operand in its type's range):
+/// u64's whole range, and an overflow (`i64::MIN % -1` too, as rustc) an
+/// error. Comparisons are one `partial_cmp`: NaN is unequal to itself.
+#[test]
+fn const_mul_div_rem_64() {
+    for src in [
+        "const X: i64 = -9223372036854775807 - 1; const Y: i64 = X % -1; fn main() { let _ = Y; }",
+        "const X: i64 = -9223372036854775807 - 1; const Y: i64 = X / -1; fn main() { let _ = Y; }",
+        "const Y: u64 = 4294967296 * 4294967296; fn main() { let _ = Y; }",
+        "const Y: i64 = 3037000500 * 3037000500; fn main() { let _ = Y; }",
+        "const Y: u8 = 16 * 16; fn main() { let _ = Y; }",
+    ] {
+        assert_eq!(codes(src), ["E0080"], "{src}");
+    }
+    let (c, d) = run("static A: u64 = 18446744073709551615 / 3;
+static B: u64 = 18446744073709551615 % 1000;
+static C: u64 = 4294967296 * 4294967295;
+static D: i64 = -9223372036854775807 / -1;
+static E: i8 = -128 / 2;
+static F: i32 = -7 % 3;
+static G: bool = (0.0f64 / 0.0) == (0.0f64 / 0.0);
+static H: bool = (0.0f64 / 0.0) != 1.0 && 'a' < 'b' && true > false && !(1.5f32 >= 2.0) && 3u8 <= 3;
+fn main() { let _ = (&A, &B, &C, &D, &E, &F, &G, &H); }");
+    let c = c.unwrap_or_else(|| panic!("{}", show(&d)));
+    use crate::ty::{DataDef, DataVal};
+    let vals: Vec<&DataVal> = c.tcx.data.iter().filter_map(|x| match x { DataDef::Static { val, .. } => Some(val), _ => None }).collect();
+    let want = [6148914691236517205u64, 615, 18446744069414584320, 9223372036854775807, 0xc0, 0xffff_ffff, 0, 1];
+    assert_eq!(vals, want.iter().map(|&v| DataVal::Int(v)).collect::<Vec<_>>().iter().collect::<Vec<_>>());
 }

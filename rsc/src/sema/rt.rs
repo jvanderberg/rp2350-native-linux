@@ -50,6 +50,7 @@ pub enum RtFn {
     Dealloc,
     MainErr,
     Exit,
+    StringSinkInit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +123,7 @@ impl Sema {
             RtFn::Dealloc => ("rs_dealloc", alloc::vec![m, usz, usz], p.unit),
             RtFn::MainErr => ("rs_main_err", alloc::vec![c, ff], p.never),
             RtFn::Exit => ("rs_exit", alloc::vec![p.i32_], p.never),
+            RtFn::StringSinkInit => ("rs_string_sink_init", alloc::vec![m, m], p.unit),
         };
         // std's own (imported from std.rmeta), under the same symbol
         if let Some(i) = self.std_lib.as_ref().and_then(|_| self.tcx.fns.iter().position(|g| g.kind == FnKind::Extern && g.symbol == name)) {
@@ -168,7 +170,19 @@ impl Sema {
     /// A panic location record for byte offset `at` of `file`.
     pub fn loc_data(&mut self, file: FileId, at: u32) -> DataId {
         let sf = &self.tcx.files[file.0 as usize];
-        let (line, col) = sf.line_col(&self.srcs[file.0 as usize], at);
+        let src = &self.srcs[file.0 as usize];
+        // (std.rmeta's files: their line starts, not their text; a
+        // generic std body's instance calls a `#[track_caller]` impl)
+        let (line, col) = if src.is_empty() {
+            // (columns as bytes)
+            let mut l = 1;
+            while sf.line_starts.get(l).is_some_and(|&s| s <= at) {
+                l += 1;
+            }
+            (l as u32, at - sf.line_starts[l - 1] + 1)
+        } else {
+            sf.line_col(src, at)
+        };
         if let Some(&(_, _, _, d)) = self.rt.locs.iter().find(|&&(f, l, c, _)| f == file && l == line && c == col) {
             return d;
         }
