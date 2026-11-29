@@ -59,7 +59,6 @@
 //! pointer the caller passes in r0. Aggregates are passed by value as
 //! words in both conventions.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -175,10 +174,12 @@ struct Cx<'t> {
     srcs: &'t [&'t [u8]],
     fns: Vec<Sym>,
     data: Vec<Sym>,
-    /// external symbols by name (runtime, libgcc, libc)
-    ext: BTreeMap<String, Sym>,
+    /// external symbols by name (runtime, libgcc, libc), sorted by name
+    /// (sorted Vecs rather than BTreeMaps: less of the board's text)
+    ext: Vec<(String, Sym)>,
     files: Vec<Option<Sym>>,
-    locs: BTreeMap<(u32, u32, u32), Sym>,
+    /// `rs_loc` records by (file, line, col), sorted
+    locs: Vec<((u32, u32, u32), Sym)>,
     /// the LIR allocator's working memory, reused from body to body
     scratch: lir::Scratch,
 }
@@ -224,12 +225,19 @@ impl<'t> Cx<'t> {
     }
 
     fn ext(&mut self, name: &str) -> Sym {
-        if let Some(&s) = self.ext.get(name) {
-            return s;
+        match self.ext.binary_search_by(|e| e.0.as_str().cmp(name)) {
+            Ok(i) => self.ext[i].1,
+            Err(i) => {
+                let s = self.obj.declare(name.as_bytes(), Bind::Global);
+                self.ext.insert(i, (String::from(name), s));
+                s
+            }
         }
-        let s = self.obj.declare(name.as_bytes(), Bind::Global);
-        self.ext.insert(String::from(name), s);
-        s
+    }
+
+    /// An external symbol already declared.
+    fn ext_get(&self, name: &str) -> Option<Sym> {
+        self.ext.binary_search_by(|e| e.0.as_str().cmp(name)).ok().map(|i| self.ext[i].1)
     }
 
     fn file_sym(&mut self, f: FileId) -> Sym {
@@ -250,9 +258,10 @@ impl<'t> Cx<'t> {
     /// An `rs_loc` record: 16 bytes, {file, file_len, line, col}.
     fn loc(&mut self, f: FileId, line: u32, col: u32) -> Sym {
         let key = (f.0, line, col);
-        if let Some(&s) = self.locs.get(&key) {
-            return s;
-        }
+        let at = match self.locs.binary_search_by(|e| e.0.cmp(&key)) {
+            Ok(i) => return self.locs[i].1,
+            Err(i) => i,
+        };
         let fs = self.file_sym(f);
         let len = self.tcx.files.get(f.0 as usize).map_or(0, |f| f.name.len() as u32);
         let s = self.obj.declare(b"", Bind::Local);
@@ -262,7 +271,7 @@ impl<'t> Cx<'t> {
         rec[12..16].copy_from_slice(&col.to_le_bytes());
         let off = self.obj.define_data(s, Sec::Rodata, &rec, 4);
         self.obj.reloc(Sec::Rodata, off, fs);
-        self.locs.insert(key, s);
+        self.locs.insert(at, (key, s));
         s
     }
 
@@ -2552,8 +2561,8 @@ fn lower_body(cx: &mut Cx, body: &Body) -> R<crate::codegen::thumb::asm::Code> {
 /// `__rsc_mulo_i64`: r0:r1 * r2:r3 -> r0:r1 the product, r2 = 1 when it
 /// overflowed. Emitted into the object when used.
 fn mulo_helpers(cx: &mut Cx) {
-    let Some(&us) = cx.ext.get("__rsc_mulo_u64") else {
-        if let Some(&is) = cx.ext.get("__rsc_mulo_i64") {
+    let Some(us) = cx.ext_get("__rsc_mulo_u64") else {
+        if let Some(is) = cx.ext_get("__rsc_mulo_i64") {
             let us = cx.obj.declare(b"__rsc_mulo_u64", Bind::Local);
             emit_mulo_u64(cx, us);
             emit_mulo_i64(cx, is, us);
@@ -2561,7 +2570,7 @@ fn mulo_helpers(cx: &mut Cx) {
         return;
     };
     emit_mulo_u64(cx, us);
-    if let Some(&is) = cx.ext.get("__rsc_mulo_i64") {
+    if let Some(is) = cx.ext_get("__rsc_mulo_i64") {
         emit_mulo_i64(cx, is, us);
     }
 }
@@ -2703,9 +2712,9 @@ pub struct Session {
     obj: Obj,
     fns: Vec<Sym>,
     data: Vec<Sym>,
-    ext: BTreeMap<String, Sym>,
+    ext: Vec<(String, Sym)>,
     files: Vec<Option<Sym>>,
-    locs: BTreeMap<(u32, u32, u32), Sym>,
+    locs: Vec<((u32, u32, u32), Sym)>,
     scratch: lir::Scratch,
     defined: Vec<bool>,
     stats: Stats,
@@ -2719,9 +2728,9 @@ impl Session {
             obj: Obj::in_memory(),
             fns: Vec::new(),
             data: Vec::new(),
-            ext: BTreeMap::new(),
+            ext: Vec::new(),
             files: Vec::new(),
-            locs: BTreeMap::new(),
+            locs: Vec::new(),
             scratch: lir::Scratch::default(),
             defined: Vec::new(),
             stats: Stats::default(),
