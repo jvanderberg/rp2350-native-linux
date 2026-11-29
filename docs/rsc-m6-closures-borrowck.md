@@ -8,7 +8,11 @@ scope (section 7). F's review (2026-11-28, from the codegen side) is folded
 in too: one FnOnce shim only (4.4), untupled arguments through the Fn traits
 (4.4), the body as a plain generic fn called by `Callee::Generic` (4.3, 4.5),
 codegen's own items (4.7), the closure table in `.rmeta` (4.8), and
-`Box<dyn Fn*>` moved into M6 (section 7).
+`Box<dyn Fn*>` moved into M6 (section 7). E's second review (2026-11-29,
+of the contract draft) is folded in: Copy of nested closures and the
+`pending` flag (4.1), the Fn traits, signature deduction, the other
+implementors of the Fn traits and argument-position `impl Trait` moved
+into M6 (4.9 to 4.12), sema's plan (4.13), and section 7's list.
 Scope: plan section 5.3 and M6's "closures (Fn, FnMut, FnOnce, captures,
 borrowck of captures)". It follows rustc's MIR model, so that the existing
 machinery (loans, moves, liveness, drop elaboration) does most of the work,
@@ -174,7 +178,19 @@ are the coordinator's to approve.
      Unique, place: Sp }`, where `ty` is the environment field's type (`T`
      for a by-value capture, `&'r T` / `&'r mut T` otherwise) and `place`
      the captured place's span, for messages;
-   - `kind: Fn | FnMut | FnOnce`, and the body's `FnId`.
+   - `kind: Fn | FnMut | FnOnce`, and the body's `FnId`;
+   - `pending`, set from the closure expression until the parent's capture
+     analysis fills the rest. `is_copy` and `needs_drop` of a closure type
+     assert it is clear (debug builds) rather than answer from an empty
+     capture list, so a `F: Copy` or `Clone` bound on a closure is a
+     deferred obligation (rustc's). It is never set in `.rmeta`.
+
+   A closure is Copy when every capture is (no `&mut` or unique capture,
+   every by-value one Copy). The upvar types are in the parent's generics:
+   `Param(i)` there is Copy iff the closure type's argument `i` is, so a
+   closure capturing another closure by value, in a generic parent, is
+   Copy when the inner one is (E's review: answering not-Copy there would
+   be a false E0382).
 
    Region slots: the closure type's slots are its upvar types' slots, in
    order, as a tuple's (`places::nregions`, `project(Field(k))` and
@@ -230,6 +246,58 @@ are the coordinator's to approve.
    closure's table (upvars, kind, body `FnId`) in the format, so a user
    instance of it can be built.
 
+9. **The Fn traits** are compiler-known, like the operator traits: users
+   can't implement them (unstable in rustc). Each takes one argument, the
+   `Args` tuple, and FnOnce has the associated type `Output`. The
+   parenthesized sugar `F: Fn(A, B) -> C` is `Fn<(A, B), Output = C>`: it
+   is the only stable way to write a closure bound, so every generic fn
+   that takes a closure needs it (the parser has it, ast.rs). A call
+   `f(a, b)` with `f: F` and `F: Fn(A, B)` is checked against the tuple's
+   elements and lowered untupled (4.4): `call`, `call_mut` and `call_once`
+   are synthesized signatures, never declared ones.
+10. **The signature from the expected type**: in `v.iter().map(|x| x +
+    1)` or `apply(|x| ..)` with `fn apply<F: Fn(i32)>`, the closure's
+    parameter types come from the pending `Fn*` bound on the expected type
+    (rustc's `deduce_closure_signature`). Without it `|x| x + 1` is E0282,
+    a false reject in the most common closure idiom. This shapes when a
+    closure body is checked (in the parent's typeck, after the expected
+    type is known).
+11. **The other implementors of the Fn traits**, each with a selection arm
+    and a mono target (a shim, an ordinary synthesized IR body like 4.4's):
+    - fn items and fn pointers (`.map(i32::abs)`, `.map(Some)`,
+      `apply(foo)`): the shim takes the ZST or pointer environment and
+      calls the fn or the pointer;
+    - `&F` and `&mut F` (std's blanket impls: `apply(&mut c)` with `F:
+      FnMut()`, `f(1)` with `f: &F`, common in recursion): the shim
+      dereferences and calls F's method.
+    Without these, those uses are false rejects or "unsupported".
+12. **`impl Trait` in argument position** (`fn apply(f: impl Fn(i32))`):
+    an anonymous generic parameter. Common with closures and cheap.
+13. **How sema meets this (E's plan)**:
+    - A closure expression is typed inside its parent's typeck: its
+      parameters are locals of the parent's tables, `return` and `?` are
+      the closure's, and labels don't cross into it (E0267). Its
+      `ClosureId` is allocated at the expression (`pending`); the body's
+      `FnId` and the environment type come after capture analysis, since
+      the body's `_1` depends on the kind.
+    - Capture analysis runs on the closure body's IR, not a separate
+      expression visitor: the body is built with the outer locals as place
+      roots, each captured place's strongest use is read from the IR (a
+      Move or Copy operand, a Shared or Mut borrow, an assignment), 1.1's
+      truncation and min-capture apply, and those places are rewritten to
+      `(*_1).k` / `*(*_1).k`. Innermost closures first, so an inner
+      closure's captures are uses in the outer one; then the parent's IR
+      emits the aggregate. This reuses ir/build's autoref and receiver
+      decisions (`v.len()` shared, `v.push()` mutable).
+    - Selection: a closure of kind K satisfies an `Fn*` bound B when K ≤ B
+      (Fn < FnMut < FnOnce), else E0525.
+    - The shims are new `FnSrc` variants (the FnOnce one, then 11's), each
+      a new `.rmeta` kind: another FORMAT bump (F) when M6 lands. Bodies
+      and shims are ordinary FnDefs, so no new exhaustive `FnKind` matches.
+    - E's rough board cost on sema's side: +6 to 9 KB (typeck and
+      deduction about 2, capture analysis about 2.5, selection and the
+      shims about 2, argument-position `impl Trait` about 0.5).
+
 Borrowck's own changes for M6, given that: the `Closure` arms in places.rs
 (slots, projection, drop_slots), `BorrowKind::Unique`, the
 capture-loan origin for E0373/E0500/E0501/E0524 and "value moved into
@@ -269,9 +337,14 @@ Later in M6, once `dyn Trait` lands (plan section 9):
   by-value unsized `self`, which can stay unsupported. The E0373 path of
   section 2 applies to them as written.
 
-Out of scope for now:
+Out of scope for M6 (reported as unsupported; the corpus counts them):
 
-- A capture-free closure coerced to a `fn` pointer (a shim like 4.4's, if
-  wanted).
-- The Fn traits' parenthesized sugar (`F: Fn(i32) -> u8`) and their `Output`
-  come with step 5's associated types (E).
+- **Return-position `impl Fn`** (`fn adder(n: i32) -> impl Fn(i32) ->
+  i32`, returning a closure): opaque types, a much bigger item.
+- **Clone of closures**: rustc's Clone holds when every capture is Clone;
+  `FnSrc::Clone` would need a tuple-like Closure arm. Copy is in M6 (4.1
+  computes it, at no extra cost); Clone joins if the corpus shows it is
+  common.
+- **A capture-free closure coerced to a `fn` pointer** (`let f: fn(i32)
+  -> i32 = |x| x + 1;`): a shim like 4.4's. A fairly common idiom, so the
+  corpus will count it.
