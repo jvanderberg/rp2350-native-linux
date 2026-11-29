@@ -426,7 +426,7 @@ pub fn activations(loans: &[Loan<'_>], slot: &[u32], ev: &Events) -> Vec<(u32, u
             }
         }
     }
-    acts.sort_unstable();
+    super::sort_pairs(&mut acts);
     acts
 }
 

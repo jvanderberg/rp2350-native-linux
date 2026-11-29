@@ -932,7 +932,7 @@ pub fn scopes(cx: &Cx, v: &Values, nloans: usize) -> Scopes {
             enter(b, cfg.point(b, 0), hi, &mut stack, &mut stamp);
         }
     }
-    exits.sort_unstable();
+    super::sort_pairs(&mut exits);
     #[cfg(test)]
     if super::tests::CROSSCHECK.with(|c| c.get()) {
         assert_eq!(exits, scopes_by_point(cx, v, nloans), "scopes");
