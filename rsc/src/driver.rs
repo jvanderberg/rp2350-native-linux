@@ -556,10 +556,11 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
         warn_unchecked: opts.warn_unchecked,
         loaded: Vec::new(),
         files: Vec::new(),
-        rmeta: lib_writer(lib),
+        #[cfg(not(feature = "board"))]
+        rmeta: lib.then(|| crate::meta::RmetaWriter::new(crate::meta::rmeta::STD)),
     };
     let krate = crate::sema::analyze_with_std(input, src, sopts, std, &mut diags, &mut front);
-    let Front { sys, ir_text, session, cg_err, cg_us, bc_diags, bc_errors, bc_us, loaded, files, rmeta, .. } = front;
+    let Front { sys, ir_text, session, cg_err, cg_us, bc_diags, bc_errors, bc_us, loaded, files, .. } = front;
     let t1 = sys.now_us();
     let srcs = DiagFiles { input, root: &keep, loaded: &loaded, files: &files };
     print_diags(sys, &srcs, &diags);
@@ -579,7 +580,11 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
         return None;
     }
     let session = if codegen { session.or_else(|| Some(crate::codegen::lower::Session::new(&cg))) } else { None };
-    let rmeta = lib_finish(rmeta, &krate);
+    // the .rmeta's tables, and sema's section (Crate::std_sema)
+    #[cfg(not(feature = "board"))]
+    let rmeta = front.rmeta.map(|w| w.finish(&krate.tcx, &krate.sy, &krate.std_sema));
+    #[cfg(feature = "board")]
+    let rmeta = None;
     Some(FrontEnd { tcx: krate.tcx, session, cg_err, cg_us, rmeta })
 }
 
@@ -607,9 +612,10 @@ struct Front<'a> {
     /// Analysis's file table (for the diagnostics' file names).
     files: Vec<crate::ty::SourceFile>,
     /// `-Z build-std`: the `.rmeta` being written, with each generic
-    /// body as borrowck leaves it (its drops elaborated). Never on the
-    /// board, where `lib_body` and `lib_finish` do nothing.
-    rmeta: Option<LibMeta>,
+    /// body as borrowck leaves it (its drops elaborated). Not on the
+    /// board: no library builds there, and none of the writer.
+    #[cfg(not(feature = "board"))]
+    rmeta: Option<crate::meta::RmetaWriter>,
 }
 
 impl Front<'_> {
@@ -690,8 +696,9 @@ impl crate::sema::BodySink for Front<'_> {
     fn generic_body(&mut self, tcx: &mut crate::ty::Tcx, sy: &crate::syntax::intern::Interner, body: &mut crate::ir::Body) {
         self.print_ir(tcx, sy, body);
         self.borrowck(tcx, body);
-        if !self.failed {
-            lib_body(&mut self.rmeta, body);
+        #[cfg(not(feature = "board"))]
+        if let (false, Some(w)) = (self.failed, &mut self.rmeta) {
+            w.body(body);
         }
     }
 
@@ -881,42 +888,6 @@ fn build(sys: &mut dyn Sys, opts: &Options, r: Result<(Vec<u8>, crate::codegen::
         sys.stderr(t.as_str());
     }
     st
-}
-
-// `-Z build-std`'s `.rmeta` writer. Not on the board: no library builds
-// there, and none of the writer (LibMeta is `()`, and these do nothing).
-#[cfg(not(feature = "board"))]
-type LibMeta = crate::meta::RmetaWriter;
-#[cfg(feature = "board")]
-type LibMeta = ();
-
-#[cfg(not(feature = "board"))]
-fn lib_writer(lib: bool) -> Option<LibMeta> {
-    lib.then(|| crate::meta::RmetaWriter::new(crate::meta::rmeta::STD))
-}
-#[cfg(feature = "board")]
-fn lib_writer(_: bool) -> Option<LibMeta> {
-    None
-}
-
-/// A generic body into the `.rmeta`.
-#[cfg(not(feature = "board"))]
-fn lib_body(w: &mut Option<LibMeta>, body: &crate::ir::Body) {
-    if let Some(w) = w {
-        w.body(body);
-    }
-}
-#[cfg(feature = "board")]
-fn lib_body(_: &mut Option<LibMeta>, _: &crate::ir::Body) {}
-
-/// The `.rmeta`'s tables, and sema's section (`Crate::std_sema`).
-#[cfg(not(feature = "board"))]
-fn lib_finish(w: Option<LibMeta>, k: &crate::sema::Crate) -> Option<Vec<u8>> {
-    w.map(|w| w.finish(&k.tcx, &k.sy, &k.std_sema))
-}
-#[cfg(feature = "board")]
-fn lib_finish(_: Option<LibMeta>, _: &crate::sema::Crate) -> Option<Vec<u8>> {
-    None
 }
 
 /// std from RUNTIME/std.rmeta (docs/rsc-m5-rmeta.md section 2): this rsc
