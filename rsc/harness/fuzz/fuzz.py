@@ -571,10 +571,15 @@ def save(cls, sig, detail, seed, opts, src, minimal, runner):
         with open(os.path.join(d, "orig.rs"), "w") as f:
             f.write(src)
     if minimal is not None:
-        with open(os.path.join(d, "min.rs"), "w") as f:
-            f.write(minimal)
         # the reproducer's own results, for the report
         r = runner.evaluate([("m", minimal)], run=cls in NEEDS_RUN)["m"]
+        with open(os.path.join(d, "min.rs"), "w") as f:
+            text = sum((r.get("cand_fns") or {}).values())
+            bound = max(4096, 6 * len(minimal))
+            if cls == "rsc-bloat" and text > bound:
+                # compare.py's run-pass bound: the reproducer fails by size until the bloat is fixed
+                f.write("//@ max-text: %d\n" % bound)
+            f.write(minimal)
         c2, s2, det2 = classify(r)
         detail = det2 or detail
         extra = []

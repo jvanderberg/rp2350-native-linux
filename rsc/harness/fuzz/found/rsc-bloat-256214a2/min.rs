@@ -1,3 +1,4 @@
+//@ max-text: 4096
 struct S0([i32; 6], i32, f32);
 struct S3(Option<usize>, [i64; 4], f32, [u64; 3]);
 struct D0 {

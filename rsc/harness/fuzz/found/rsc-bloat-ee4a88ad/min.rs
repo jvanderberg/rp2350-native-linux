@@ -1,3 +1,4 @@
+//@ max-text: 6732
 #[derive(Clone, Copy, Debug, PartialOrd, Ord)]
 struct S0 {
     f0: Result<i8, i32>,

@@ -1,3 +1,4 @@
+//@ max-text: 4740
 fn pick<T: Copy>(c: bool, a: T, b: T) -> T {
     if c { a } else { b }
 }

@@ -1,3 +1,4 @@
+//@ max-text: 4096
 enum E0 {
 }
 struct D0 {

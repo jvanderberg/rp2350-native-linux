@@ -1,3 +1,4 @@
+//@ max-text: 6270
 struct S1(f64);
 fn pick<T: Copy>(c: bool, a: T, b: T) -> T {
     if c { a } else { b }
