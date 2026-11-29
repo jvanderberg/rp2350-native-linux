@@ -427,7 +427,8 @@ void rs_box_dyn_drop(void *p, const rs_vtable *vt);
  */
 int rs_user_main(void);
 
-/* std::process::exit: flush stdout (errors ignored), _exit(code). r0 code. */
+/* std::process::exit: flush stdout (errors ignored), then libc exit(code),
+ * so atexit handlers run; a second call (from a handler) _exits. r0 code. */
 RS_NORETURN void rs_exit(int32_t code);
 
 /* "Error: {err:?}\n" to stderr, flush stdout, exit status 1, as rustc's
