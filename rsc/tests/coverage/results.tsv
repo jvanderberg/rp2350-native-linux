@@ -81,7 +81,7 @@ errors/unwrap_none	1	works
 fmt/debug_impl	4	reject-l	error[E0599]: no method named `debug_struct` found for `&mut rs_formatter` in the current scope	8:11: error[E0599]: no method named `debug_struct` found for `&mut rs_formatter` in the current scope | 14:11: error[E0599]: no method named `debug_list` found for `&mut rs_formatter` in the current scope
 fmt/debug_nested	1	works		
 fmt/display_debug	1	works		
-fmt/display_impl	2	reject-l	error[E0599]: no method named `join` found for `Vec<_>` in the current scope	15:85: error[E0599]: no method named `join` found for `Vec<_>` in the current scope
+fmt/display_impl	1	reject-l	error[E0599]: no method named `join` found for `Vec<_>` in the current scope	15:85: error[E0599]: no method named `join` found for `Vec<_>` in the current scope
 fmt/display_pad	3	reject-l	error[E0599]: no method named `alternate` found for `&mut rs_formatter` in the current scope	14:14: error[E0599]: no method named `alternate` found for `&mut rs_formatter` in the current scope | 20:34: error[E0599]: no method named `width` found for `&mut rs_formatter` in the current scope | 20:45: error[E0599]: no method named `precision` found for `&mut rs_formatter` in the current scope
 fmt/escape_braces	2	works		
 fmt/exp	4	works		
@@ -348,7 +348,7 @@ vec/max_min	2	works
 vec/modify	2	works		
 vec/repeat_init	1	works		
 vec/rotate	3	reject-l	error[E0599]: no method named `rotate_left` found for `Vec<_>` in the current scope	6:7: error[E0599]: no method named `rotate_left` found for `Vec<_>` in the current scope | 8:7: error[E0599]: no method named `rotate_right` found for `Vec<_>` in the current scope
-vec/sort_by	2	reject-l	error: this part of the standard library is not supported in rsc	14:34: error: this part of the standard library is not supported in rsc
+vec/sort_by	1	reject-l	error: this part of the standard library is not supported in rsc	14:34: error: this part of the standard library is not supported in rsc
 vec/sort_float	2	reject-l	error[E0599]: no method named `total_cmp` found for `&_` in the current scope	8:24: error[E0599]: no method named `total_cmp` found for `&_` in the current scope
 vec/sort	1	reject-l	error[E0599]: no method named `is_sorted` found for `Vec<_>` in the current scope	15:30: error[E0599]: no method named `is_sorted` found for `Vec<_>` in the current scope
 vec/splice_dedup_key	4	reject-l	error[E0599]: no method named `dedup_by_key` found for `Vec<_>` in the current scope	6:7: error[E0599]: no method named `dedup_by_key` found for `Vec<_>` in the current scope | 6:24: error[E0614]: type `_` cannot be dereferenced | 9:31: error[E0599]: no method named `splice` found for `Vec<_>` in the current scope

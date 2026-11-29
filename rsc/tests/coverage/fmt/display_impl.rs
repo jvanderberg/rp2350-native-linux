@@ -1,4 +1,4 @@
-//@ rank: 2
+//@ rank: 1
 //@ item: impl fmt::Display, used with {}, to_string(), {:>10}
 //@ src: Book 10.2
 use std::fmt;

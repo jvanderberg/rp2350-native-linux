@@ -1,4 +1,4 @@
-//@ rank: 2
+//@ rank: 1
 //@ item: sort_by(|a, b| b.cmp(a)), sort_by_key
 //@ src: std
 fn main() {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """classify.py: the coverage audit's verdicts (run.sh runs it).
 
-    classify.py WORK PROBES [--save]
+    classify.py WORK PROBES [--save [NAME]]
 
 WORK is run.sh's run directory (oracle/, cand/, as in-container.sh leaves
 them), PROBES is rsc/tests/coverage. Each probe gets one class:
@@ -24,7 +24,8 @@ The reject-c / reject-l split is a heuristic on rsc's first error; the
 gap list in docs/rsc-coverage.md is checked by hand.
 
 Prints a summary. --save writes PROBES/results.tsv (probe, rank, class,
-detail, and every rsc error as LINE:COL: MESSAGE) and PROBES/results.md (the matrix by area).
+detail, and every rsc error as LINE:COL: MESSAGE) and PROBES/results.md
+(NAME.tsv and NAME.md with a NAME) (the matrix by area).
 """
 import os
 import re
@@ -148,7 +149,11 @@ def classify(work, pdir, pid):
 
 def main():
     work, pdir = sys.argv[1], sys.argv[2]
-    save = "--save" in sys.argv[3:]
+    rest = sys.argv[3:]
+    save = "--save" in rest
+    name = "results"
+    if save and rest.index("--save") + 1 < len(rest):
+        name = rest[rest.index("--save") + 1]
     ids = [l.strip() for l in open(os.path.join(work, "probes")) if l.strip()]
     rows = []
     for pid in ids:
@@ -167,12 +172,12 @@ def main():
     tot = {c: sum(a[c] for a in areas.values()) for c in CLASSES}
     print("total: " + ", ".join("%s %d" % (c, tot[c]) for c in CLASSES if tot[c]))
     if save:
-        with open(os.path.join(pdir, "results.tsv"), "w") as f:
+        with open(os.path.join(pdir, name + ".tsv"), "w") as f:
             f.write("probe\trank\tclass\tdetail\terrors\n")
             for r in rows:
                 f.write("%s\t%d\t%s\t%s\t%s\n" % r)
         used = [c for c in CLASSES if tot[c]]
-        with open(os.path.join(pdir, "results.md"), "w") as f:
+        with open(os.path.join(pdir, name + ".md"), "w") as f:
             f.write("| Area | Probes | " + " | ".join(TITLES[c] for c in used) + " |\n")
             f.write("|---|---|" + "---|" * len(used) + "\n")
             for a in sorted(areas):

@@ -21,8 +21,14 @@
 # Inputs as in run-pass: NAME.stdin, and a "//@ run-args:" line.
 #
 # Results: rsc/tests/coverage/results.tsv (one line per probe) and
-# results.md (the matrix by area), unless --no-save or --only. The work
-# directory is rsc/target/coverage/run-ID (ignored by git).
+# results.md (the matrix by area), unless --no-save or --only; RESULTS=NAME
+# writes NAME.tsv and NAME.md instead. The work directory is
+# rsc/target/coverage/run-ID (ignored by git).
+#
+# RSC_TREE=DIR takes rsc-host, std and librsrt.a from another rsc/
+# directory (a preview merge of worker branches, say), which must be under
+# this repository so the container sees its runtime; build its
+# runtime/librsrt.a first. The probes and the oracle are this tree's.
 #
 # Docker is colima on the shared Mac: this never restarts it or removes
 # containers. If the container can't run, every probe rsc accepts is
@@ -35,7 +41,9 @@ OUT=$R/target/coverage
 TC=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$REPO/rust-toolchain.toml")
 T=armv7-unknown-linux-musleabi
 JOBS=${JOBS:-$( (sysctl -n hw.ncpu || nproc) 2>/dev/null || echo 4)}
-RSRT=${RSRT:-$R/runtime/librsrt.a}
+RT=$(cd "${RSC_TREE:-$R}" && pwd)
+RSRT=${RSRT:-$RT/runtime/librsrt.a}
+RESULTS=${RESULTS:-results}
 # a compile that runs longer than this is a hang (classified as a crash)
 CTIMEOUT=${CTIMEOUT:-120}
 
@@ -65,8 +73,9 @@ probes() {
 }
 
 rustup target list --installed --toolchain "$TC" | grep -qx $T || rustup target add --toolchain "$TC" $T
-(cd "$R" && cargo build --release --quiet --bin rsc-host)
-RSC_HOST=$R/target/release/rsc-host
+(cd "$RT" && cargo build --release --quiet --bin rsc-host)
+RSC_HOST=$RT/target/release/rsc-host
+echo "run.sh: rsc from $RT ($(git -C "$RT" log -1 --format=%h))"
 
 rm -rf "$OUT"/run-*
 run=run-$(date +%s)-$$
@@ -103,5 +112,5 @@ else
 fi
 
 sv=()
-[[ $save == 1 ]] && sv=(--save)
+[[ $save == 1 ]] && sv=(--save "$RESULTS")
 python3 "$C/classify.py" "$W" "$C" ${sv[@]+"${sv[@]}"}

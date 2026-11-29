@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""gaps.py [PROBES]: group every rsc error in results.tsv into gaps, ranked.
+"""gaps.py [PROBES [NAME]]: group every rsc error in results.tsv (NAME.tsv) into gaps, ranked.
 
 Each error becomes a gap key: a missing method `T::name` (with T folded:
 &str, String and str are `str`; the slice, array and Vec iterators are
@@ -59,7 +59,8 @@ def key(err, lines):
 
 
 def main():
-    rows = [l.rstrip("\n").split("\t") for l in open(os.path.join(D, "results.tsv"))][1:]
+    name = sys.argv[2] if len(sys.argv) > 2 else "results"
+    rows = [l.rstrip("\n").split("\t") for l in open(os.path.join(D, name + ".tsv"))][1:]
     gaps = {}
     for r in rows:
         pid, rank, cls = r[0], int(r[1]), r[2]
