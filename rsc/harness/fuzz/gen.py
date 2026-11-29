@@ -29,6 +29,7 @@ Valid for rustc by construction:
 Seeded: the same SEED and options give the same program.
 """
 import random
+import re
 import sys
 
 INTS = {
@@ -218,6 +219,28 @@ class Ctx:
         return "%s%d" % (p, self.n)
 
 
+WRAP = 4096
+TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.|\\u\{[0-9a-fA-F]+\})\'|//|, ')
+
+
+def wrap(line):
+    """A line over WRAP bytes split after `, ` (outside literals and comments) into lines of
+    about WRAP / 2, indented 8 more: rustc and rsc see the same source, so panic locations
+    still compare, and nothing a real program has is a 600 KB line."""
+    if len(line) <= WRAP:
+        return line
+    pad = " " * (len(line) - len(line.lstrip()) + 8)
+    out, start = [], 0
+    for m in TOKEN.finditer(line):
+        if m.group(0) == "//":
+            break
+        if m.group(0) == ", " and m.end() - start > WRAP // 2:
+            out.append(line[start:m.end() - 1])
+            start = m.end()
+    out.append(line[start:])
+    return ("\n" + pad).join(out)
+
+
 class Gen:
     def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False, known_triggers=False,
                  clone=False, eq=False, ord=False, heap=False, conv=False, node_max=None):
@@ -243,6 +266,7 @@ class Gen:
         self.nest = 0  # expr calls in progress
         self.outer = 0  # expr and bool_expr calls in progress
         self.nodes = 0  # in the outermost one
+        self.total = 0  # in the program
         self.known_triggers = known_triggers  # generate what triggers the reported, unfixed bugs
         self.drop = random.Random(seed ^ 0x5eed).random() < 0.5 if drop is None else drop
         # nesting: expression depth, loop nesting (a separate stream keeps the other choices per seed)
@@ -729,11 +753,11 @@ fn conv_err(x: i32) -> u32 {
         return False
 
     def ne_split(self, t, under=False):
-        """Comparing t reaches a hand-written ne (eq_source) through an array, tuple or Vec.
+        """Comparing t reaches a hand-written ne (eq_source) through a tuple.
 
-        rustc 1.97's [T; N] == and != and (..) != call each element's ne; rsc calls eq
-        (bug 18), and the hand impls' ne disagrees with eq on purpose. Avoided unless
-        known_triggers."""
+        rustc 1.97's (..) != calls each element's ne; rsc calls eq (on purpose: bug 18's
+        fix, b6a8548, covers arrays, slices and Vecs only), and the hand impls' ne
+        disagrees with eq on purpose. Avoided unless known_triggers."""
         if isinstance(t, str):
             return False
         k = kind(t)
@@ -744,7 +768,7 @@ fn conv_err(x: i32) -> u32 {
         if k == "en":
             return any(self.ne_split(pt) for _, _, payload in self.p.enums[t[1]] for _, pt in payload)
         if k in ("arr", "hv"):
-            return self.ne_split(t[1], True)
+            return self.ne_split(t[1])
         if k == "tup":
             return any(self.ne_split(x, True) for x in t[1:])
         if k in ("opt", "pair", "hb"):
@@ -1664,6 +1688,9 @@ fn build<T: Make + Val>(n: u32) -> i64 {
     # nodes in one outermost expression: past it only leaves (seed 5933826996 --m5 had
     # 600 KB lines, a 1.6 MB program; NEST_MAX bounds the depth, not the breadth)
     NODE_MAX = 400
+    # nodes in the whole program (expr and bool_expr), past it only leaves: --node-max 0
+    # stays a few hundred KB (compile scale), and no ordinary program comes near it
+    TOTAL_MAX = 20000
 
     def expr(self, t, env, ctx, d=0, suffix=True):
         """An expression of type t. suffix: literal leaves need a type suffix."""
@@ -1694,7 +1721,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         if is_nc(t):
             return self.nc_expr(t, env, ctx, d), True
         self.nodes += 1
-        if self.nest > self.NEST_MAX or self.nodes > self.NODE_MAX:
+        self.total += 1
+        if self.nest > self.NEST_MAX or self.nodes > self.NODE_MAX or self.total > self.TOTAL_MAX:
             return self.leaf(t, env, ctx, suffix)
         if d < self.edepth - 1 and self.chance(0.03):
             lab = ctx.fresh("'b")
@@ -1975,7 +2003,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
 
     def _bool_expr(self, env, ctx, d):
         self.nodes += 1
-        if d >= self.edepth or self.nodes > self.NODE_MAX:
+        self.total += 1
+        if d >= self.edepth or self.nodes > self.NODE_MAX or self.total > self.TOTAL_MAX:
             return self.leaf("bool", env, ctx, True)
         c = self.wpick([(5, "cmp"), (2, "logic"), (1, "not"), (1, "eq_compound"), (1, "call"), (1, "leaf"), (1, "matches"),
                         (1, "remzero"), (2 if self.ord else 0, "ord")])
@@ -3464,7 +3493,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             o[-1] = "}"
             o.append("")
         o += main.src
-        return "\n".join(o) + "\n"
+        return "\n".join(wrap(l) for l in "\n".join(o).split("\n")) + "\n"
 
 
 def main(argv):
