@@ -24,7 +24,8 @@ types, moves and Drop in no or every program; default half), `--m5`
 (generics and traits), `--m6` (closures), `--m7` (iterators, sorts and
 HashMap; implies `--m6`), `--num` (the primitive types' methods), `--enums`
 (enum, Option and Result values and returns three times as often, and 2-4
-more enums of up to two words: a tag and one word of payload). `FUZZ_TIMEOUT` is
+more enums of up to two words: a tag and one word of payload), `--io` (stdin,
+`env::args`, fs, io::Error, `process::exit`; below). `FUZZ_TIMEOUT` is
 qemu's timeout per program (default 10 s); `RSC_HOST` is the rsc-host to
 test (default `rsc/target/release/rsc-host`), to check a finding against
 another branch's build.
@@ -269,6 +270,26 @@ non-ASCII digits and spaces, U+10FFFF; a wide char only as an escape:
 won't fix (M6): rsc counts columns in chars, rustc in display width). Not generated: what panics inside
 core (`pow` and `abs` overflow, a radix over 36), whose location is
 core's in rustc and std-lite's in rsc.
+
+`--io`: the program's input in its header, as run.sh's corpus has it:
+`//@ run-args: ..` (0-4 words) and `//@ stdin: "<JSON string>"` (empty,
+`\r\n` lines, no final newline, odd words); fuzz.py writes them to the
+batch's `in/NAME.args` and `in/NAME.stdin`, which in-container.sh's
+run() passes (each run in a fresh, empty cwd). The ordinary program is
+`main_body()`; `fn main() -> io::Result<()>` calls it, then in a random
+order: `env::args()` (collect, `skip(1)`, `nth`, `count`, parse),
+stdin (`read_line` up to EOF, `lines()` with `?`, `split_whitespace` and
+`parse::<i64>` with ParseIntError's Display, `read_to_string`), fs in the
+cwd (`fs::write`, `read_to_string`, `File::open` with `BufReader::lines`,
+`BufWriter` with `write!`/`writeln!` dropped then read back,
+`write_all`, `remove_file` then a read's io::Error Display, Debug and
+`kind()`), and a missing file through `?` in a helper (Display, Debug,
+`kind() == NotFound`). It ends `Ok(())`, or `process::exit(0..9)`, or
+`?` on a missing file (exit 1 and `Error: ..` on stderr). fuzz.py
+compares the exit code when both exit non-zero without a panic
+(wrong-outcome "exit status"). With `--io`, a separate random stream
+makes the io part, so the rest of the program is that of the seed
+without it.
 
 Range-fact hazards (with the hazard rate): raw checks at their edge,
 where a bounds or overflow check rsc may drop must stay: `for i in

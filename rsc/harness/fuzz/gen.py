@@ -244,8 +244,9 @@ def wrap(line):
 class Gen:
     def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False, known_triggers=False,
                  clone=False, eq=False, ord=False, heap=False, conv=False, node_max=None, m6=False, m7=False,
-                 num=False, enums=False):
+                 num=False, enums=False, io=False):
         self.r = random.Random(seed)
+        self.io = io  # stdin (NAME.stdin), env::args (//@ run-args), fs in the fresh cwd, io::Error, process::exit
         self.enums = enums  # more enum, Option and Result values and returns; enums of up to two words (registers)
         self.num = num  # the primitive types' methods (plan 3.6): wrapping/checked/saturating/overflowing, pow, euclid, bit counts, float rounding, char classes
         self.m7 = m7  # iterators: for over IntoIterator, adapters, consumers, sorts, HashMap, drops through adapters
@@ -4858,8 +4859,197 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                 o.append("")
             o[-1] = "}"
             o.append("")
-        o += main.src
+        if self.io:
+            head, src = IoGen(random.Random(self.seed ^ 0x10C0)).source()
+            o = o[:1] + head + o[1:]
+            main.src[0] = "fn main_body() {"
+            o += main.src + [""] + src
+        else:
+            o += main.src
         return "\n".join(wrap(l) for l in "\n".join(o).split("\n")) + "\n"
+
+
+class IoGen:
+    """--io: a program's input (//@ run-args, //@ stdin: a JSON string that fuzz.py writes to
+    in/NAME.stdin, as run.sh's NAME.stdin) and the code reading it, plus fs in the fresh cwd.
+    main_body() is the ordinary program; main returns io::Result<()>."""
+    WORDS = ["abc", "12", "-7", "x", "0", "007", "+5", "4294967296", "-2147483648", "café", "a,b",
+             "--flag=3", "-q", "99999999999", "ß", "1e3", "", " pad ", "b\\s", 'q"t']
+    ARGS = ["abc", "12", "-7", "x", "0", "--flag=3", "-q", "007", "+5", "4294967296", "café", "a,b", "-", "--"]
+
+    def __init__(self, r):
+        self.r = r
+        self.n = 0
+
+    def chance(self, p):
+        return self.r.random() < p
+
+    def pick(self, xs):
+        return self.r.choice(xs)
+
+    def fresh(self, p):
+        self.n += 1
+        return "%s%d" % (p, self.n)
+
+    def stdin_text(self):
+        c = self.r.random()
+        if c < 0.12:
+            return ""
+        nl = "\r\n" if self.chance(0.2) else "\n"
+        lines = []
+        for _ in range(self.r.randint(1, 6)):
+            k = self.r.randint(0, 3)
+            lines.append(" ".join(self.pick(self.WORDS) for _ in range(k)))
+        t = nl.join(lines)
+        if not self.chance(0.25):  # else no final newline
+            t += nl
+        return t
+
+    def lit(self):
+        return '"%s"' % self.pick(["", "one", "two words", "line\\n", "a\\nb\\n", "a\\r\\nb", "tab\\there", "caf\\u{e9}",
+                                   "12\\n-3\\nx\\n", "\\n\\n", "end"])
+
+    def source(self):
+        args = [self.pick(self.ARGS) for _ in range(self.r.randint(0, 4))]
+        stdin = self.stdin_text()
+        import json
+        head = ["//@ run-args: %s" % " ".join(args) if args else "//@ run-args:",
+                "//@ stdin: %s" % json.dumps(stdin, ensure_ascii=False)]
+        o = ["use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};", "use std::fs::{self, File};", ""]
+        o += self.args_fn() + [""] + self.stdin_fn() + [""] + self.fs_fn() + [""] + self.err_fn() + [""]
+        o.append("fn main() -> io::Result<()> {")
+        o.append("    main_body();")
+        steps = ["io_args();", "io_stdin()?;", "io_fs()?;", "io_err();"]
+        self.r.shuffle(steps)
+        for st in steps:
+            o.append("    " + st)
+        c = self.r.random()
+        if c < 0.12:
+            o.append('    println!("exit");')
+            o.append("    std::process::exit(%d);" % self.r.randint(0, 9))
+        elif c < 0.2:
+            o.append('    println!("err out");')
+            o.append('    File::open("no_such_dir/x")?;')
+        o.append("    Ok(())")
+        o.append("}")
+        return head, o
+
+    def args_fn(self):
+        o = ["fn io_args() {", "    let args: Vec<String> = std::env::args().collect();",
+             '    println!("args {} {:?}", args.len(), &args[1..]);']
+        c = self.r.randint(0, 3)
+        if c == 0:
+            o.append('    println!("argsum {}", std::env::args().skip(1).map(|a| a.len()).sum::<usize>());')
+        elif c == 1:
+            o.append("    for a in std::env::args().skip(1) {")
+            o.append('        match a.parse::<i32>() { Ok(v) => println!("arg int {}", v), Err(e) => println!("arg {:?}: {}", a, e) }')
+            o.append("    }")
+        elif c == 2:
+            o.append('    println!("nth {:?} {:?}", std::env::args().nth(1), std::env::args().nth(%d));' % self.r.randint(2, 5))
+        else:
+            o.append('    println!("count {}", std::env::args().count());')
+        o.append("}")
+        return o
+
+    def stdin_fn(self):
+        o = ["fn io_stdin() -> io::Result<()> {"]
+        c = self.r.randint(0, 3)
+        if c in (0, 1):
+            # read_line a few times (0 at EOF), then the rest
+            for _ in range(self.r.randint(1, 3)):
+                v = self.fresh("s")
+                o.append("    let mut %s = String::new();" % v)
+                o.append("    let n = io::stdin().read_line(&mut %s)?;" % v)
+                o.append('    println!("rl {} {:?} {:?}", n, %s, %s.trim_end());' % (v, v))
+        if c in (1, 2):
+            o.append("    for (i, line) in io::stdin().lines().enumerate() {")
+            o.append("        let line = line?;")
+            if self.chance(0.5):
+                o.append('        println!("ln {} {:?} {}", i, line, line.len());')
+            else:
+                o.append("        for w in line.split_whitespace() {")
+                o.append('            match w.parse::<i64>() { Ok(v) => println!("w {} int {}", i, v), Err(e) => println!("w {} {:?} {}", i, w, e) }')
+                o.append("        }")
+            o.append("    }")
+        if c == 3:
+            o.append("    let mut all = String::new();")
+            o.append("    let n = io::stdin().read_to_string(&mut all)?;")
+            o.append('    println!("all {} {:?} {}", n, all, all.lines().count());')
+            o.append("    for l in all.lines() {")
+            o.append('        println!("al {:?}", l);')
+            o.append("    }")
+        o.append("    Ok(())")
+        o.append("}")
+        return o
+
+    def fs_fn(self):
+        o = ["fn io_fs() -> io::Result<()> {"]
+        a, b = self.fresh("f") + ".txt", self.fresh("g") + ".txt"
+        o.append('    fs::write("%s", %s)?;' % (a, self.lit()))
+        for _ in range(self.r.randint(1, 4)):
+            c = self.r.randint(0, 5)
+            if c == 0:
+                o.append('    let t = fs::read_to_string("%s")?;' % a)
+                o.append('    println!("rd {:?} {}", t, t.len());')
+            elif c == 1:
+                o.append('    let f = File::open("%s")?;' % a)
+                o.append("    for l in BufReader::new(f).lines() {")
+                o.append('        println!("fl {:?}", l?);')
+                o.append("    }")
+            elif c == 2:
+                o.append("    {")
+                o.append('        let mut w = BufWriter::new(File::create("%s")?);' % b)
+                for _ in range(self.r.randint(1, 3)):
+                    if self.chance(0.5):
+                        o.append('        write!(w, "{}-{} ", %d, %s)?;' % (self.r.randint(-99, 99), self.lit()))
+                    else:
+                        o.append('        writeln!(w, "{:>4}|{:?}", %d, %s)?;' % (self.r.randint(0, 999), self.lit()))
+                o.append("    }")
+                o.append('    println!("bw {:?}", fs::read_to_string("%s")?);' % b)
+            elif c == 3:
+                o.append('    fs::write("%s", %s)?;' % (a, self.lit()))
+                o.append('    println!("rw {:?}", fs::read_to_string("%s")?);' % a)
+            elif c == 4:
+                o.append('    let mut f = File::create("%s")?;' % b)
+                o.append('    f.write_all(%s.as_bytes())?;' % self.lit())
+                o.append("    drop(f);")
+                o.append('    let mut s = String::new();')
+                o.append('    let n = File::open("%s")?.read_to_string(&mut s)?;' % b)
+                o.append('    println!("wa {} {:?}", n, s);')
+            else:
+                o.append('    fs::remove_file("%s")?;' % a)
+                o.append('    match fs::read_to_string("%s") {' % a)
+                o.append('        Ok(t) => println!("still {:?}", t),')
+                o.append('        Err(e) => println!("gone {} | {:?} | {:?}", e, e, e.kind()),')
+                o.append("    }")
+                o.append('    fs::write("%s", %s)?;' % (a, self.lit()))
+        o.append("    Ok(())")
+        o.append("}")
+        return o
+
+    def err_fn(self):
+        o = ["fn io_open(p: &str) -> io::Result<String> {",
+             "    let mut s = String::new();",
+             "    File::open(p)?.read_to_string(&mut s)?;",
+             "    Ok(s)",
+             "}",
+             "",
+             "fn io_err() {"]
+        p = self.pick(["missing.txt", "no_such_dir/x.txt", ""])
+        o.append('    match io_open("%s") {' % p)
+        c = self.r.randint(0, 2)
+        if c == 0:
+            o.append('        Err(e) => println!("e {}", e),')
+        elif c == 1:
+            o.append('        Err(e) => println!("e {:?}", e),')
+        else:
+            o.append('        Err(e) => println!("e {:?} {}", e.kind(), e.kind() == io::ErrorKind::NotFound),')
+        o.append('        Ok(s) => println!("ok {:?}", s),')
+        o.append("    }")
+        if self.chance(0.4):
+            o.append('    println!("rm {:?}", fs::remove_file("missing.txt").is_err());')
+        o.append("}")
+        return o
 
 
 def main(argv):
@@ -4882,10 +5072,11 @@ def main(argv):
     ap.add_argument("--m7", action="store_true", help="iterators, sorts, HashMap (implies --m6)")
     ap.add_argument("--num", action="store_true", help="the primitive types' methods (wrapping, checked, pow, char classes, ..)")
     ap.add_argument("--enums", action="store_true", help="more enums, Options and Results; enums of up to two words")
+    ap.add_argument("--io", action="store_true", help="stdin, env::args, fs in the cwd, io::Error, process::exit")
     a = ap.parse_args(argv[1:])
     sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
                          a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv,
-                         node_max=a.node_max, m6=a.m6, m7=a.m7, num=a.num, enums=a.enums).generate())
+                         node_max=a.node_max, m6=a.m6, m7=a.m7, num=a.num, enums=a.enums, io=a.io).generate())
 
 
 if __name__ == "__main__":
