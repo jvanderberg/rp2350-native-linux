@@ -6,8 +6,9 @@ use super::intrinsics::{panic_str, panic_unwrap_none};
 use super::mem::replace;
 use super::result::Result::{self, Err, Ok};
 use super::default::Default;
+use super::ops::{Deref, DerefMut};
 use super::clone::Clone;
-use super::iter::{DoubleEndedIterator, ExactSizeIterator, IntoIterator, Iterator};
+use super::iter::{DoubleEndedIterator, ExactSizeIterator, FromIterator, IntoIterator, Iterator};
 use self::Option::{None, Some};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -208,6 +209,26 @@ impl<T> Option<T> {
     }
 }
 
+/// G39: `Option<&T::Target>` (an `Option<Box<Node>>` as `Option<&Node>`,
+/// an `Option<String>` as `Option<&str>`), as core's.
+impl<T: Deref> Option<T> {
+    pub fn as_deref(&self) -> Option<&T::Target> {
+        match self {
+            Some(t) => Some(t.deref()),
+            None => None,
+        }
+    }
+}
+
+impl<T: DerefMut> Option<T> {
+    pub fn as_deref_mut(&mut self) -> Option<&mut T::Target> {
+        match self {
+            Some(t) => Some(t.deref_mut()),
+            None => None,
+        }
+    }
+}
+
 impl<T: Default> Option<T> {
     /// The value, or `T::default()` for None.
     pub fn unwrap_or_default(self) -> T {
@@ -226,6 +247,27 @@ impl<'a, T: Copy> Option<&'a T> {
         }
     }
 }
+
+/// G52: core's.
+impl<'a, T: Clone> Option<&'a T> {
+    pub fn cloned(self) -> Option<T> {
+        match self {
+            Some(x) => Some(x.clone()),
+            None => None,
+        }
+    }
+}
+
+// G52's `Option<&mut T>::cloned` waits on an rsc gap: it calls inherent
+// impls for `Option<&T>` and `Option<&mut T>` duplicates (E0592).
+// impl<'a, T: Clone> Option<&'a mut T> {
+//     pub fn cloned(self) -> Option<T> {
+//         match self {
+//             Some(x) => Some(x.clone()),
+//             None => None,
+//         }
+//     }
+// }
 
 /// `Option::iter`'s (and `Result::iter`'s, as result::Iter): the one
 /// value, if any. TrustedLen as core's.
@@ -337,5 +379,39 @@ impl<'a, T> IntoIterator for &'a mut Option<T> {
     type IntoIter = IterMut<'a, T>;
     fn into_iter(self) -> IterMut<'a, T> {
         self.iter_mut()
+    }
+}
+
+/// G53: `collect::<Option<V>>()`, as core's try_process (see Result's).
+impl<A, V: FromIterator<A>> FromIterator<Option<A>> for Option<V> {
+    fn from_iter<I: IntoIterator<Item = Option<A>>>(iter: I) -> Option<V> {
+        let mut failed = false;
+        let v = V::from_iter(OptionShunt { iter: iter.into_iter(), failed: &mut failed });
+        if failed { None } else { Some(v) }
+    }
+}
+
+struct OptionShunt<'a, I> {
+    iter: I,
+    failed: &'a mut bool,
+}
+
+impl<'a, A, I: Iterator<Item = Option<A>>> Iterator for OptionShunt<'a, I> {
+    type Item = A;
+    fn next(&mut self) -> Option<A> {
+        match self.iter.next() {
+            Some(Some(x)) => Some(x),
+            Some(None) => {
+                *self.failed = true;
+                None
+            }
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if *self.failed {
+            return (0, Some(0));
+        }
+        (0, self.iter.size_hint().1)
     }
 }

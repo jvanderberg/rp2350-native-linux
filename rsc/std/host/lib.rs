@@ -26,6 +26,8 @@ pub mod borrow;
 pub mod boxed;
 #[path = "../cell.rs"]
 pub mod cell;
+#[path = "../char.rs"]
+pub mod char;
 #[path = "../collections.rs"]
 pub mod collections;
 // (`fmt.rs` is rsc-only: this crate's fmt is core's, fmt.rs below.)
@@ -47,6 +49,8 @@ pub mod num;
 pub mod option;
 #[path = "../prelude.rs"]
 pub mod prelude;
+#[path = "../ptr.rs"]
+pub mod ptr;
 #[path = "../rc.rs"]
 pub mod rc;
 #[path = "../result.rs"]

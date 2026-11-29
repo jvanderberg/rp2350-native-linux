@@ -618,6 +618,10 @@ pub struct Split<'a, P> {
     end: usize,
     m: Search<'a, P>,
     finished: bool,
+    /// core's allow_trailing_empty (false for split_inclusive)
+    trailing: bool,
+    /// split_inclusive's: each piece keeps its match
+    inclusive: bool,
 }
 
 impl<'a, P: Pattern> Split<'a, P> {
@@ -627,7 +631,7 @@ impl<'a, P: Pattern> Split<'a, P> {
             return None;
         }
         self.finished = true;
-        Some(&self.m.s[self.start..self.end])
+        if self.trailing || self.end > self.start { Some(&self.m.s[self.start..self.end]) } else { None }
     }
 }
 
@@ -639,7 +643,7 @@ impl<'a, P: Pattern> Iterator for Split<'a, P> {
         }
         match self.m.next() {
             Some((a, b)) => {
-                let piece = &self.m.s[self.start..a];
+                let piece = &self.m.s[self.start..if self.inclusive { b } else { a }];
                 self.start = b;
                 Some(piece)
             }
@@ -653,13 +657,28 @@ impl<'a, P: Pattern> Split<'a, P> {
         if self.finished {
             return None;
         }
+        if !self.trailing {
+            // core's: an empty last piece is skipped, once
+            self.trailing = true;
+            match self.back() {
+                Some(p) if p.len() > 0 => return Some(p),
+                _ => {
+                    if self.finished {
+                        return None;
+                    }
+                }
+            }
+        }
         match self.m.next_back() {
             Some((a, b)) => {
                 let piece = &self.m.s[b..self.end];
-                self.end = a;
+                self.end = if self.inclusive { b } else { a };
                 Some(piece)
             }
-            None => self.get_end(),
+            None => {
+                self.finished = true;
+                Some(&self.m.s[self.start..self.end])
+            }
         }
     }
 }
@@ -685,6 +704,48 @@ impl<'a, P: Pattern> Iterator for RSplit<'a, P> {
 impl<'a, P: CharPattern> DoubleEndedIterator for RSplit<'a, P> {
     fn next_back(&mut self) -> Option<&'a str> {
         self.inner.next()
+    }
+}
+
+/// `str::split_inclusive`'s.
+pub struct SplitInclusive<'a, P> {
+    inner: Split<'a, P>,
+}
+
+impl<'a, P: Pattern> Iterator for SplitInclusive<'a, P> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        self.inner.next()
+    }
+}
+
+impl<'a, P: CharPattern> DoubleEndedIterator for SplitInclusive<'a, P> {
+    fn next_back(&mut self) -> Option<&'a str> {
+        self.inner.back()
+    }
+}
+
+/// `str::matches`'s: the matched text, in turn.
+pub struct Matches<'a, P> {
+    m: Search<'a, P>,
+}
+
+impl<'a, P: Pattern> Iterator for Matches<'a, P> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        match self.m.next() {
+            Some((a, b)) => Some(&self.m.s[a..b]),
+            None => None,
+        }
+    }
+}
+
+impl<'a, P: CharPattern> DoubleEndedIterator for Matches<'a, P> {
+    fn next_back(&mut self) -> Option<&'a str> {
+        match self.m.next_back() {
+            Some((a, b)) => Some(&self.m.s[a..b]),
+            None => None,
+        }
     }
 }
 
@@ -777,7 +838,19 @@ pub trait StrExt: StrLike {
 
     fn split<P: Pattern>(&self, pat: P) -> Split<'_, P> {
         let s = self.__rsc_str();
-        Split { start: 0, end: s.len(), m: Search::new(s, pat), finished: false }
+        Split { start: 0, end: s.len(), m: Search::new(s, pat), finished: false, trailing: true, inclusive: false }
+    }
+
+    /// G40: pieces that keep their match, no empty last one.
+    fn split_inclusive<P: Pattern>(&self, pat: P) -> SplitInclusive<'_, P> {
+        let s = self.__rsc_str();
+        SplitInclusive { inner: Split { start: 0, end: s.len(), m: Search::new(s, pat), finished: false, trailing: false, inclusive: true } }
+    }
+
+    /// G40: each match.
+    fn matches<P: Pattern>(&self, pat: P) -> Matches<'_, P> {
+        let s = self.__rsc_str();
+        Matches { m: Search::new(s, pat) }
     }
 
     fn rsplit<P: Pattern>(&self, pat: P) -> RSplit<'_, P> {
@@ -941,6 +1014,73 @@ pub trait CharExt: Sized {
     fn to_ascii_lowercase(&self) -> char;
     fn len_utf8(self) -> usize;
     fn from_digit(num: u32, radix: u32) -> Option<char>;
+    fn from_u32(i: u32) -> Option<char>;
+}
+
+/// G37: u8's ASCII methods (core's are inherent), as the char ones.
+pub trait U8Ext {
+    fn is_ascii(&self) -> bool;
+    fn is_ascii_alphabetic(&self) -> bool;
+    fn is_ascii_uppercase(&self) -> bool;
+    fn is_ascii_lowercase(&self) -> bool;
+    fn is_ascii_alphanumeric(&self) -> bool;
+    fn is_ascii_digit(&self) -> bool;
+    fn is_ascii_hexdigit(&self) -> bool;
+    fn is_ascii_punctuation(&self) -> bool;
+    fn is_ascii_whitespace(&self) -> bool;
+    fn to_ascii_uppercase(&self) -> u8;
+    fn to_ascii_lowercase(&self) -> u8;
+    fn eq_ignore_ascii_case(&self, other: &u8) -> bool;
+}
+
+impl U8Ext for u8 {
+    fn is_ascii(&self) -> bool {
+        CharExt::is_ascii(&(*self as char))
+    }
+
+    fn is_ascii_alphabetic(&self) -> bool {
+        CharExt::is_ascii_alphabetic(&(*self as char))
+    }
+
+    fn is_ascii_uppercase(&self) -> bool {
+        CharExt::is_ascii_uppercase(&(*self as char))
+    }
+
+    fn is_ascii_lowercase(&self) -> bool {
+        CharExt::is_ascii_lowercase(&(*self as char))
+    }
+
+    fn is_ascii_alphanumeric(&self) -> bool {
+        CharExt::is_ascii_alphanumeric(&(*self as char))
+    }
+
+    fn is_ascii_digit(&self) -> bool {
+        CharExt::is_ascii_digit(&(*self as char))
+    }
+
+    fn is_ascii_hexdigit(&self) -> bool {
+        CharExt::is_ascii_hexdigit(&(*self as char))
+    }
+
+    fn is_ascii_punctuation(&self) -> bool {
+        CharExt::is_ascii_punctuation(&(*self as char))
+    }
+
+    fn is_ascii_whitespace(&self) -> bool {
+        CharExt::is_ascii_whitespace(&(*self as char))
+    }
+
+    fn to_ascii_uppercase(&self) -> u8 {
+        CharExt::to_ascii_uppercase(&(*self as char)) as u8
+    }
+
+    fn to_ascii_lowercase(&self) -> u8 {
+        CharExt::to_ascii_lowercase(&(*self as char)) as u8
+    }
+
+    fn eq_ignore_ascii_case(&self, other: &u8) -> bool {
+        U8Ext::to_ascii_lowercase(self) == U8Ext::to_ascii_lowercase(other)
+    }
 }
 
 /// Whether `c` (>= U+0080) is in the property `runs` encodes.
@@ -1081,6 +1221,12 @@ impl CharExt for char {
     fn len_utf8(self) -> usize {
         let c = self as u32;
         if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+
+    /// G41: a scalar value (below the surrogates, or above them to
+    /// U+10FFFF), as core's.
+    fn from_u32(i: u32) -> Option<char> {
+        if i < 0xD800 || (i >= 0xE000 && i <= 0x10FFFF) { Some(unsafe { char_from_u32_unchecked(i) }) } else { None }
     }
 
     /// rustc's (`char::from_digit`), its radix panic included.
