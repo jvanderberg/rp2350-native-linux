@@ -3802,7 +3802,15 @@ impl<'a> Ck<'a> {
                 // (`From<T> for T`, `PartialOrd<u16> for S`), so that one
                 // isn't the only one (from-run)
                 let scalar = matches!(self.kind_of(st), Some(TyKind::Int(_) | TyKind::Float(_) | TyKind::Char));
-                let known = scalar && Some(tr) == self.s.from_trait || self.s.is_cmp_trait(tr) && self.derived_head(tr, st);
+                let from = Some(tr) == self.s.from_trait;
+                // `Vec::from([1, 2])`: the array's element is the Vec's T
+                let elem = if from { self.s.from_array_elem(st) } else { None };
+                if let (Some(x), Some(TyKind::Array(el, _))) = (elem, args.first().and_then(|&a| self.kind_of(a))) {
+                    self.unify(el, x);
+                    progress = true;
+                    continue;
+                }
+                let known = (scalar || elem.is_some()) && from || self.s.is_cmp_trait(tr) && self.derived_head(tr, st);
                 if known && args.first().is_some_and(|&a| is_var(self.sh(a))) {
                     continue;
                 }
@@ -3940,6 +3948,9 @@ impl<'a> Ck<'a> {
             }
             if !hit && Some(tr) == self.s.iter_lang[2] {
                 hit = self.array_equiv(st).is_some();
+            }
+            if !hit && Some(tr) == self.s.from_trait {
+                hit = self.s.from_array_elem(st).is_some();
             }
             let cmp = self.s.is_cmp_trait(tr);
             let known = cmp || Some(tr) == self.s.clone_trait || Some(tr) == self.s.default_trait || self.s.op_k(tr).is_some() || Some(tr) == self.s.hash_lang[0];

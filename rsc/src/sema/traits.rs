@@ -352,6 +352,15 @@ impl Sema {
         if Some(tr) == self.from_trait && args.len() == 1 && lossless(&self.tcx, args[0], ty) {
             return Some(Sel::Builtin);
         }
+        // `Vec::from([1, 2])`, a HashMap's or HashSet's: as their
+        // FromIterator over the array's IntoIterator
+        if let (true, Some(&TyKind::Array(el, _))) = (Some(tr) == self.from_trait, args.first().map(|&a| self.tcx.kind(a))) {
+            if self.from_array_elem(ty) == Some(el) {
+                if let Some(Def::Trait(fi)) = self.std_item(b"iter", b"FromIterator", Ns::Type) {
+                    return self.select_depth(ty, fi, &[el], env, copy, depth + 1).map(|_| Sel::Builtin);
+                }
+            }
+        }
         // an array's, by value or reference (G3a), its Item and IntoIter
         // its equivalent's (project)
         if Some(tr) == self.iter_lang[2] {

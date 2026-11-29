@@ -1311,6 +1311,17 @@ impl Sema {
         }
     }
 
+    /// The element type of a compiler-known `From<[T; N]>` for `ty`:
+    /// Vec<T>'s and HashSet<T>'s T, HashMap<K, V>'s `(K, V)`.
+    pub fn from_array_elem(&mut self, ty: TyId) -> Option<TyId> {
+        let TyKind::Adt(a, xs) = self.tcx.kind(ty).clone() else { return None };
+        let set = self.std_item(b"collections", b"HashSet", Ns::Type) == Some(Def::Adt(a));
+        if Some(a) == self.lang_vec || set {
+            return xs.first().copied();
+        }
+        (self.std_item(b"collections", b"HashMap", Ns::Type) == Some(Def::Adt(a)) && xs.len() == 2).then(|| self.tcx.intern(TyKind::Tuple(xs)))
+    }
+
     /// std's item `m::n`, looked up when it is needed.
     pub fn std_item(&mut self, m: &[u8], n: &[u8], ns: Ns) -> Option<Def> {
         let root = self.mods[self.std_mods.first()?.0 as usize].scope;
