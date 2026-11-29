@@ -159,19 +159,25 @@ class Env:
         self.frozen = set()
         self.locked = set()
         self.dead = set()  # moved non-Copy locals (a move is never undone)
+        self.revive = [set()]  # per frame: dead names a binding here shadows (dead again at the pop)
         self.loopdepth = 0
 
     def push(self):
         self.frames.append([])
+        self.revive.append(set())
 
     def pop(self):
         self.frames.pop()
+        # `let v3 = f(v3);` moves the outer v3: it is still moved when the shadow goes (seed 757239)
+        self.dead |= self.revive.pop()
 
     def add(self, v):
         # shadowing: the newest wins
         if getattr(v, "loopdepth", None) is None:
             v.loopdepth = self.loopdepth
-        self.dead.discard(v.name)
+        if v.name in self.dead:
+            self.revive[-1].add(v.name)
+            self.dead.discard(v.name)
         self.frames[-1].append(v)
 
     def vars(self):

@@ -1,5 +1,0 @@
-class: gen-invalid
-signature: error[EN]: use of moved value: `vN`
-seed: 757239 --size 1.0 --m5 --drop 1 (gen.py of b7cf935)
-detail: error[E0382]: use of moved value: `v3`
-
