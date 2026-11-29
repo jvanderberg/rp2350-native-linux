@@ -63,36 +63,95 @@ Columns:
 | huffman | 253 | Huffman coder: Box'd tree, canonical codes, bit I/O, base64, a custom Iterator | ok | reject | reject | ok | S37, R1, P3, P5, P22, P23, P46, P47 |
 | adventure | 256 | text adventure over stdin: slice patterns with or and guards, closures in a generic struct | ok | reject | reject | ok | S37, P3, P7 |
 
+## Ranked by hit count (programs out of 27 blocked, as written)
+
+| Programs | Gap | Plan id | Area | What |
+|---|---|---|---|---|
+| 27 | S37 | — | std (L 3.7.1) | str::chars, lines, split, split_whitespace, trim_matches, bytes … |
+| 12 | P7 | G38 | std | `join` and `concat` on slices of strings |
+| 6 | R1 | — | std/sema (L 3.7.4) | `a..=b` as a value |
+| 5 | P23 | G60 | std | slice `chunks` (and probably `windows`, `chunks_exact`) |
+| 4 | P12 | G50, G49 | std (+ sema diag) | no `FromStr` for f32/f64; and rsc reports the missing impl as E0282 "type annotations … |
+| 4 | P3 | G39 | std | `Option::as_deref`, `as_deref_mut` (and `Result::as_deref`) |
+| 4 | P5 | G37 | std | the u8 ASCII methods (`is_ascii_digit` …) |
+| 3 | P20 | G56 | std | Iterator `find_map`, `flatten`, `try_fold` |
+| 3 | P4 | G41 | std | `char::from_u32` |
+| 2 | P1 | G35 | sema | `impl Trait` in return position |
+| 2 | P11 | G48 | sema | a tuple struct or variant constructor as a function value: "not supported" |
+| 2 | P15 | G52 | std | `Option<&T>::cloned` (`copied` works) |
+| 2 | P16 | G53 | std | `FromIterator` for `Result<V, E>` and `Option<V>` (collect stops at the first Err/None) |
+| 2 | P17 | G54 | std | `from_str_radix` on the integers |
+| 2 | P19 | G25 | std (G25) | a closure or a fn item as a `Pattern` |
+| 2 | P21 | — | std | `mem::take` (`replace` and `swap` work) |
+| 2 | P22 | G58 | sema | a reference in a constant or static: "not supported"; also a byte string in a constant … |
+| 2 | P30 | G67 | std | `trim_start_matches`, `trim_end_matches` (`trim_matches` works) |
+| 2 | P35 | G72 | std | `sort_unstable_by` (and `_by_key`; `sort_unstable` works) |
+| 2 | P6 | G43 | std | `std::iter::once` (and `repeat`, `empty`) |
+| 2 | P9 | G42 | std | `Ordering::then_with` (`then` is there) |
+| 1 | D1 | — | 3.4 | `Box<dyn Fn(u64) -> u64>` in a struct field |
+| 1 | ICE1 | — | sema | panic at src/sema/traits.rs:650, 655 on the preview (resolve_trait_call: "range end … |
+| 1 | ICE2 | — | sema/codegen | `codegen: call: wrong argument count` when a `#[track_caller]` fn item goes through a … |
+| 1 | K1 | — | sema | `(LIT op x) as u8` with x: u32: the cast's target leaks into the literal ("expected … |
+| 1 | P10 | G47 | sema | a struct variant through a glob import (`use E::*;`), in a pattern or an expression: … |
+| 1 | P13 | G51 | std | `collections::BTreeMap` (and BTreeSet) |
+| 1 | P14 | — | std (+ 3.4) | `std::error::Error`; then `Box<dyn Error>` and `?` into it, `"msg".into()` (needs dyn, … |
+| 1 | P18 | G55 | std | `str::escape_default` (and `escape_debug`) |
+| 1 | P2 | G36 | std | `collections::VecDeque` |
+| 1 | P24 | G61 | std | `to_vec` needs `T: Copy` (SliceCopyExt); rustc's needs Clone |
+| 1 | P25 | G62 | std | `cmp::Reverse` |
+| 1 | P26 | G59 | sema diag | E0599 names a generic struct with the wrong parameter names |
+| 1 | P27 | G64 | std | `Peekable<I, T>` has two parameters (rustc: `Peekable<I>`), so a user struct can't … |
+| 1 | P28 | G65 | std | `str::to_lowercase`, `to_uppercase` |
+| 1 | P29 | G66 | std | `Vec::dedup_by` (and `dedup_by_key`) |
+| 1 | P31 | G68 | std | integer bit methods past 3.6: `rotate_left/right`, `swap_bytes`, `reverse_bits`, … |
+| 1 | P32 | G69 | std | `f64::fract` |
+| 1 | P34 | G71 | std | `Vec::drain` |
+| 1 | P36 | — | sema | an associated const in a trait: "not supported" |
+| 1 | P37 | — | sema | a pattern in a fn parameter: "not supported" (closure parameters work) |
+| 1 | P38 | — | sema | an array of array refs doesn't coerce to `&[&[T]]` at a call or a typed let |
+| 1 | P39 | — | std | Iterator `max_by`, `min_by` |
+| 1 | P40 | — | sema | method lookup doesn't autoref to a trait impl on `&T` |
+| 1 | P41 | — | std | `fs::OpenOptions` (append) |
+| 1 | P43 | — | std | `Formatter::width`, `precision`, `alternate` (and `fill`, `sign_plus`): a Display impl … |
+| 1 | P44 | — | std | `f64::clamp` (and f32) |
+| 1 | P45 | — | std | `std::f64::consts` (PI, E, ..): "not supported" |
+| 1 | P46 | — | std | `to_be_bytes`/`from_be_bytes` (and the `le`/`ne` forms) |
+| 1 | P47 | — | std | slice `binary_search_by` (and `_by_key`) |
+| 1 | P8 | G40 | std | `str::matches`, `str::split_inclusive` |
+| 1 | R2 | G63 | sema/std | `a..`, `..b`, `..` as values (outside slicing) |
+
 ## Gaps
 
 Coordinator routing (2026-11-29): P1 is G35 (S, high priority, after G6
-and G34). P2–P9 are G36–G43 (L), in L's order: VecDeque, u8 ASCII,
-join/concat, as_deref, matches/split_inclusive, char::from_u32,
-then_with, iter::once/repeat/empty. S37 and R1 are in the next merge
+and G34). P2–P9 are G36–G43 (L), numbered in L's order: VecDeque G36, u8 ASCII
+G37, join/concat G38, as_deref G39, matches/split_inclusive G40,
+char::from_u32 G41, then_with G42, iter::once/repeat/empty G43. S37 and R1 are in the next merge
 batch. Report 2 routing: P10 G47, P11 G48 (S, high); P12's diagnostic
 G49 (S); P12 G50 (L, high), P13 G51, P15 G52, P16 G53, P17 G54, P18 G55,
 P20 G56 (L); P14 after 3.4; P19 is G25; P21 done on rsc6/std 65d0f9f.
 Report 3 routing: P22 G58 (S, high), P26 G59 (S), bst's `-> impl
 Iterator + 'a` added to G35; P23 G60, P24 G61, P25 G62 (L); G38
-(join) moved to the front of L's queue. Gaps P27 and later are reported
-but not yet routed.
+(join) moved to the front of L's queue. Report 4 routing: R2 G63 (S); D1 in the 3.4 dyn tests; L in this
+order: P27 G64 (high), P28 G65 (high), P33 G70, P34 G71 (after G63), P35
+G72, P30 G67, P29 G66, P31 G68, P32 G69. Gaps from report 5 on (K1, P36
+and later, ICE1, ICE2) are reported but not yet routed.
 
 Status: **open** (reported, not fixed), **flight** (fixed on a worker
 branch, not yet in the plan head), **fixed** (in the plan head).
 
 | Id | Area | Gap | Repro (rustc accepts) | Status |
 |---|---|---|---|---|
-| S37 | std (L 3.7.1) | str::chars, lines, split, split_whitespace, trim_matches, bytes … | `"a b".split(' ').count()` | flight (rsc6/std 1ce0b21, 46e0e1d); next merge batch |
-| R1 | std/sema (L 3.7.4) | `a..=b` as a value | `(1..=6u64).map(\|x\| x * x).sum::<u64>()` | open (planned); next merge batch |
+| S37 | std (L 3.7.1) | str::chars, lines, split, split_whitespace, trim_matches, bytes … | `"a b".split(' ').count()` | in plan candidate f58bfa7 (gating) |
+| R1 | std/sema (L 3.7.4) | `a..=b` as a value | `(1..=6u64).map(\|x\| x * x).sum::<u64>()` | in plan candidate f58bfa7 (gating) |
 | P1 (G35) | sema | `impl Trait` in return position | `fn evens(n: u32) -> impl Iterator<Item = u32> { (0..n).filter(\|x\| x % 2 == 0) }` | routed (G35, S) |
-| P2 (G36–43) | std | `collections::VecDeque` | `let mut q = VecDeque::new(); q.push_back(1); q.pop_front()` | routed (G36–43, L) |
-| P3 (G36–43) | std | `Option::as_deref`, `as_deref_mut` (and `Result::as_deref`) | `Some(Box::new(3)).as_deref()` | routed (G36–43, L) |
-| P4 (G36–43) | std | `char::from_u32` | `char::from_u32(65)` | routed (G36–43, L) |
-| P5 (G36–43) | std | the u8 ASCII methods (`is_ascii_digit` …) | `b'7'.is_ascii_digit()` | routed (G36–43, L) |
-| P6 (G36–43) | std | `std::iter::once` (and `repeat`, `empty`) | `std::iter::once(5).count()` | routed (G36–43, L) |
-| P7 (G36–43) | std | `join` and `concat` on slices of strings | `vec!["a".to_string()].join("-")`, `["x", "y"].concat()` | routed (G36–43, L) |
-| P8 (G36–43) | std | `str::matches`, `str::split_inclusive` | `"a,b".matches(',').count()` | routed (G36–43, L) |
-| P9 (G36–43) | std | `Ordering::then_with` (`then` is there) | `1.cmp(&1).then_with(\|\| 2.cmp(&1))` | routed (G36–43, L) |
+| P2 (G36) | std | `collections::VecDeque` | `let mut q = VecDeque::new(); q.push_back(1); q.pop_front()` | routed (G36, L) |
+| P3 (G39) | std | `Option::as_deref`, `as_deref_mut` (and `Result::as_deref`) | `Some(Box::new(3)).as_deref()` | routed (G39, L) |
+| P4 (G41) | std | `char::from_u32` | `char::from_u32(65)` | routed (G41, L) |
+| P5 (G37) | std | the u8 ASCII methods (`is_ascii_digit` …) | `b'7'.is_ascii_digit()` | routed (G37, L) |
+| P6 (G43) | std | `std::iter::once` (and `repeat`, `empty`) | `std::iter::once(5).count()` | routed (G43, L) |
+| P7 (G38) | std | `join` and `concat` on slices of strings | `vec!["a".to_string()].join("-")`, `["x", "y"].concat()` | routed (G38, L) |
+| P8 (G40) | std | `str::matches`, `str::split_inclusive` | `"a,b".matches(',').count()` | routed (G40, L) |
+| P9 (G42) | std | `Ordering::then_with` (`then` is there) | `1.cmp(&1).then_with(\|\| 2.cmp(&1))` | routed (G42, L) |
 | P10 (G47) | sema | a struct variant through a glob import (`use E::*;`), in a pattern or an expression: E0412 "cannot find type `B`" (tuple and unit variants work) | `enum E { A(u8), B { x: u8 } } use E::*; fn main() { let e = B { x: 2 }; if let B { x } = e { println!("{}", x); } }` | routed (G47, S) |
 | P11 (G48) | sema | a tuple struct or variant constructor as a function value: "not supported" | `Some(3).map(V::I)`, `.map(Some)`, `.map(W)` | routed (G48, S) |
 | P12 (G50, G49) | std (+ sema diag) | no `FromStr` for f32/f64; and rsc reports the missing impl as E0282 "type annotations needed", not E0277 | `let x: f64 = "2.5".parse().unwrap();` | routed (G50 std, L; G49 diagnostic, S) |
@@ -110,17 +169,17 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P24 (G61) | std | `to_vec` needs `T: Copy` (SliceCopyExt); rustc's needs Clone | `fn f(p: &Vec<String>) -> Vec<String> { p[1..].to_vec() }` | routed (G61, L) |
 | P25 (G62) | std | `cmp::Reverse` | `heap.push(Reverse(x))`, `sort_by_key(\|x\| Reverse(*x))` | routed (G62, L) |
 | P26 (G59) | sema diag | E0599 names a generic struct with the wrong parameter names | in bst (K, V), `no method named as_deref found for Option<Box<Node<T, E>>>` | routed (G59, S) |
-| R2 | sema/std | `a..`, `..b`, `..` as values (outside slicing) | `v.drain(at..)` | open |
-| D1 | 3.4 | `Box<dyn Fn(u64) -> u64>` in a struct field | aoc_crates' monkeys | open (phase 3) |
-| P27 | std | `Peekable<I, T>` has two parameters (rustc: `Peekable<I>`), so a user struct can't name `Peekable<CharIndices<'a>>`: E0107. Also `next_if`, `iter::from_fn` | `struct L<'a> { c: std::iter::Peekable<std::str::CharIndices<'a>> }` | open |
-| P28 | std | `str::to_lowercase`, `to_uppercase` | `"AbC".to_lowercase()` | open |
-| P29 | std | `Vec::dedup_by` (and `dedup_by_key`) | `v.dedup_by(\|a, b\| a == b)` | open |
-| P30 | std | `trim_start_matches`, `trim_end_matches` (`trim_matches` works) | `"mem[8]".trim_start_matches("mem[")` | open |
-| P31 | std | integer bit methods past 3.6: `rotate_left/right`, `swap_bytes`, `reverse_bits`, `next_power_of_two`, `checked_next_power_of_two`, `wrapping_shl/shr`, `checked_shl/shr`, `wrapping_neg` | `0x12u32.rotate_left(8)` | open |
-| P32 | std | `f64::fract` | `2.5f64.fract()` | open |
-| P33 | std | `AsRef` (a user bound `S: AsRef<str>`): "this standard library trait … not supported" | `fn f<S: AsRef<str>>(s: S) -> usize { s.as_ref().len() }` | open |
-| P34 | std | `Vec::drain` | `v.drain(1..3).collect::<Vec<_>>()` | open |
-| P35 | std | `sort_unstable_by` (and `_by_key`; `sort_unstable` works) | `v.sort_unstable_by(\|a, b\| b.cmp(a))` | open |
+| R2 (G63) | sema/std | `a..`, `..b`, `..` as values (outside slicing) | `v.drain(at..)` | routed (G63, S) |
+| D1 | 3.4 | `Box<dyn Fn(u64) -> u64>` in a struct field | aoc_crates' monkeys | in the 3.4 dyn tests |
+| P27 (G64) | std | `Peekable<I, T>` has two parameters (rustc: `Peekable<I>`), so a user struct can't name `Peekable<CharIndices<'a>>`: E0107. Also `next_if`, `iter::from_fn` | `struct L<'a> { c: std::iter::Peekable<std::str::CharIndices<'a>> }` | routed (G64, L, high) |
+| P28 (G65) | std | `str::to_lowercase`, `to_uppercase` | `"AbC".to_lowercase()` | routed (G65, L, high) |
+| P29 (G66) | std | `Vec::dedup_by` (and `dedup_by_key`) | `v.dedup_by(\|a, b\| a == b)` | routed (G66, L) |
+| P30 (G67) | std | `trim_start_matches`, `trim_end_matches` (`trim_matches` works) | `"mem[8]".trim_start_matches("mem[")` | routed (G67, L) |
+| P31 (G68) | std | integer bit methods past 3.6: `rotate_left/right`, `swap_bytes`, `reverse_bits`, `next_power_of_two`, `checked_next_power_of_two`, `wrapping_shl/shr`, `checked_shl/shr`, `wrapping_neg` | `0x12u32.rotate_left(8)` | routed (G68, L) |
+| P32 (G69) | std | `f64::fract` | `2.5f64.fract()` | routed (G69, L) |
+| P33 (G70) | std | `AsRef` (a user bound `S: AsRef<str>`): "this standard library trait … not supported" | `fn f<S: AsRef<str>>(s: S) -> usize { s.as_ref().len() }` | routed (G70, L) |
+| P34 (G71) | std | `Vec::drain` | `v.drain(1..3).collect::<Vec<_>>()` | routed (G71, L; after G63) |
+| P35 (G72) | std | `sort_unstable_by` (and `_by_key`; `sort_unstable` works) | `v.sort_unstable_by(\|a, b\| b.cmp(a))` | routed (G72, L) |
 | **ICE1** | sema | panic at src/sema/traits.rs:650, 655 on the preview (resolve_trait_call: "range end index 3 out of range for slice of length 2") on an operator over a generic ADT whose impl bounds say `T: Copy + Mul<Output = T>`, used inside a generic fn | `struct W<T>(T); impl<T: Copy + Mul<Output = T>> Mul for W<T> { type Output = T; fn mul(self, o: W<T>) -> T { self.0 * o.0 } } fn f<T: Copy + Mul<Output = T>>(a: T, b: T) -> T { W(a) * W(b) }` | open (reported at once) |
 | **ICE2** | sema/codegen | `codegen: call: wrong argument count` when a `#[track_caller]` fn item goes through a generic `F: Fn` (so `.map(Option::unwrap)`, `.lines().map(Result::unwrap)`) | `#[track_caller] fn check(x: i32) -> i32 { x * 2 } fn apply<F: Fn(i32) -> i32>(f: F, x: i32) -> i32 { f(x) } fn main() { apply(check, 3); }` | open (reported at once) |
 | K1 | sema | `(LIT op x) as u8` with x: u32: the cast's target leaks into the literal ("expected u8, found u32"); `(x op LIT) as u8` works. The stackfall port's `(3 - d) as u8` | `let cp: u32 = 5; let b = (0xE0 \| cp) as u8;` | flight (passes on the preview: rsc6/sema ab2ba8c) |
