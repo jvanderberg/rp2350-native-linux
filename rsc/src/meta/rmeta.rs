@@ -53,7 +53,7 @@ const FOOT: &[u8; 4] = b"RSCM";
 /// The encoding's version: bump it with any change to what the writer
 /// puts in a section, a record or a blob (`meta::body` included), and
 /// update `meta::tests::format_pinned`.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 /// Header flag: this is std.
 pub const STD: u32 = 1;
 const HDR: usize = 24;
@@ -173,7 +173,7 @@ impl RmetaWriter {
                 }
                 7 => {
                     let l = &tcx.lang;
-                    for x in [l.option.map(|a| a.0), l.result.map(|a| a.0), l.main.map(|f| f.0), l.entry.map(|f| f.0)] {
+                    for x in [l.option.map(|a| a.0), l.result.map(|a| a.0), l.main.map(|f| f.0), l.entry.map(|f| f.0), l.boxed.map(|a| a.0)] {
                         opt(o, x);
                     }
                     leb::u(o, tcx.drop_glue.len() as u64);
@@ -686,7 +686,7 @@ impl<P: Pread> Rmeta<P> {
         }
         let s = self.section(Sec::Lang)?;
         let mut r = Rd::new(&s);
-        let mut l = [None; 4];
+        let mut l = [None; 5];
         for x in &mut l {
             *x = get_opt(&mut r)?;
         }
@@ -695,6 +695,9 @@ impl<P: Pread> Rmeta<P> {
         }
         if tcx.lang.result.is_none() {
             tcx.lang.result = l[1].map(|a| m.adt(a)).transpose()?;
+        }
+        if tcx.lang.boxed.is_none() {
+            tcx.lang.boxed = l[4].map(|a| m.adt(a)).transpose()?;
         }
         let n = r.count()?;
         for _ in 0..n {
