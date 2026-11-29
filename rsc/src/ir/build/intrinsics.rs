@@ -142,10 +142,6 @@ impl B<'_> {
         };
         // the repeated value and the count, first (as rustc's from_elem)
         let rep = rep.map(|(x, n)| {
-            let cp = self.s.tcx.func(self.body.func).copy_params;
-            if !self.s.tcx.is_copy_in(el, cp) {
-                self.s.unsupported(self.file, self.sp(x), "`vec![x; n]` of a type that isn't Copy (Clone is step 5)");
-            }
             let xo = self.operand(x);
             let xl = self.to_temp(xo, el, span);
             let no = self.operand(n);
@@ -169,10 +165,15 @@ impl B<'_> {
             let o = self.operand(x);
             push_one(self, o);
         }
+        let cp = self.s.tcx.func(self.body.func).copy_params;
+        let copy = self.s.tcx.is_copy_in(el, cp);
         if let Some((xl, nl)) = rep {
-            // for _ in 0..n { v.push(x) }
+            // Copy: for _ in 0..n { v.push(x) }. Else as std's from_elem:
+            // for _ in 1..n { v.push(x.clone()) }, then x itself (dropped
+            // if n is 0)
             let i = self.temp(p.usize_, span);
-            self.assign(Place::local(i), Rvalue::Use(self.c_usize(0)), span);
+            let start = if copy { 0 } else { 1 };
+            self.assign(Place::local(i), Rvalue::Use(self.c_usize(start)), span);
             let head = self.new_block();
             let body = self.new_block();
             let exit = self.new_block();
@@ -181,11 +182,25 @@ impl B<'_> {
             let lt = self.rv_temp(Rvalue::BinOp(BinOp::Lt, Operand::Copy(Place::local(i)), Operand::Copy(Place::local(nl))), p.bool_, span);
             self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(lt)), targets: alloc::vec![(0, exit)], otherwise: body }, span);
             self.cur = body;
-            push_one(self, Operand::Copy(Place::local(xl)));
+            let val = if copy { Operand::Copy(Place::local(xl)) } else { self.clone_of(Place::local(xl), el, span) };
+            push_one(self, val);
             let one = self.c_usize(1);
             self.assign(Place::local(i), Rvalue::BinOp(BinOp::Add, Operand::Copy(Place::local(i)), one), span);
             self.goto(head, span);
             self.cur = exit;
+            if !copy {
+                // if n > 0 { v.push(x) } else { drop(x) }
+                let pos = self.rv_temp(Rvalue::BinOp(BinOp::Gt, Operand::Copy(Place::local(nl)), self.c_usize(0)), p.bool_, span);
+                let (yes, no, join) = (self.new_block(), self.new_block(), self.new_block());
+                self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(pos)), targets: alloc::vec![(0, no)], otherwise: yes }, span);
+                self.cur = yes;
+                push_one(self, Operand::Move(Place::local(xl)));
+                self.goto(join, span);
+                self.cur = no;
+                self.drop_place(Place::local(xl), span);
+                self.goto(join, span);
+                self.cur = join;
+            }
         }
         self.assign(dest, Rvalue::Use(Operand::Move(Place::local(v))), span);
     }

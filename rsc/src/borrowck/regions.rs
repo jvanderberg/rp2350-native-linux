@@ -204,6 +204,9 @@ fn promotable(cx: &Cx) -> BitSet {
                 }
             };
             let konst = match rv {
+                // `&&0`: a shared borrow of a promoted temporary is itself
+                // a constant (rustc promotes the whole chain).
+                Rvalue::Ref(BorrowKind::Shared, q) => q.proj.is_empty() && ok.contains(q.local.0 as usize),
                 Rvalue::Use(o) | Rvalue::Repeat(o, _) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) => c(o),
                 Rvalue::BinOp(_, a, b) | Rvalue::CheckedBinOp(_, a, b) => c(a) && c(b),
                 Rvalue::Aggregate(_, os) => os.iter().all(c),
@@ -447,6 +450,7 @@ impl<'a> Gen<'_, 'a> {
         // return type).
         let (count, refs, ptys, rty);
         let inst;
+        let mut fresh: &[Option<(u32, u32)>] = &[];
         if generic {
             let mut ctys = Vec::with_capacity(args.len() + 1);
             for o in args.iter().chain([&Operand::Move(dest.clone())]) {
@@ -465,8 +469,9 @@ impl<'a> Gen<'_, 'a> {
                 return;
             };
             inst = s;
-            count = inst.0;
-            refs = &inst.1[..];
+            count = inst.count;
+            refs = &inst.refs[..];
+            fresh = &inst.params[..];
             rty = ctys.pop().unwrap();
             ptys = ctys;
         } else {
@@ -512,6 +517,20 @@ impl<'a> Gen<'_, 'a> {
             self.out.cons.push((a, b));
             if b == STATIC {
                 self.out.to_static.push(a);
+            }
+        }
+        // `T: 'a`: every region of T's instantiation here outlives 'a.
+        for &(n, a) in &sig.param_bounds {
+            let Some(&Some((first, len))) = fresh.get(n as usize) else { continue };
+            if a > sig.count {
+                continue;
+            }
+            let b = inst(a);
+            for l in first..first + len {
+                self.out.cons.push((inst(l), b));
+                if b == STATIC {
+                    self.out.to_static.push(inst(l));
+                }
             }
         }
     }
@@ -902,7 +921,7 @@ pub fn solve(cx: &Cx, c: &Constraints, cfg: &Config, rep: &mut Report, drops: &[
 /// loan's reaches, their locals, and those locals' uses.
 pub fn later_use(cx: &Cx, c: &Constraints, exits: &[(u32, u32)], i: usize, from: usize) -> Option<usize> {
     let points = cx.cfg.points();
-    let holds = holders(cx, c, i);
+    let holds = holders(cx, c, i).1;
     let mut uses = BitSet::new(points);
     for l in holds.iter() {
         for &e in c.ev.of(c.lrow[l] as usize) {
@@ -911,6 +930,39 @@ pub fn later_use(cx: &Cx, c: &Constraints, exits: &[(u32, u32)], i: usize, from:
             }
         }
     }
+    first_in_scope(cx, exits, i, from, &uses)
+}
+
+/// For an error on loan `i` at point `from` with no later use: the first
+/// drop, forward within the loan's scope, of a value whose drop can see a
+/// region holding the loan (drop-liveness: rustc's "borrow might be used
+/// here, when `x` is dropped and runs the `Drop` code for type `T`").
+pub fn drop_use(cx: &Cx, c: &Constraints, exits: &[(u32, u32)], drops: &[super::moves::DropSite], i: usize, from: usize) -> Option<usize> {
+    let held = holders(cx, c, i).0;
+    let body = cx.body;
+    let mut uses = BitSet::new(cx.cfg.points());
+    let mut slots = Vec::new();
+    for site in drops {
+        if site.style == super::moves::DropStyle::Dead {
+            continue;
+        }
+        let bb = site.bb.0 as usize;
+        let TermKind::Drop { place, .. } = &body.blocks[bb].term.kind else { continue };
+        let Some(pt) = cx.place_ty(place) else { continue };
+        let Src::Vars(base) = pt.r.src else { continue };
+        slots.clear();
+        places::drop_slots(cx.tcx, pt.r.ty, &mut slots);
+        if slots.iter().any(|&s| held.contains((base + pt.r.off + s) as usize)) {
+            uses.insert(cx.cfg.point(bb, body.blocks[bb].stmts.len()));
+        }
+    }
+    first_in_scope(cx, exits, i, from, &uses)
+}
+
+/// The first point of `uses` forward from `from` (not `from` itself)
+/// within loan `i`'s scope.
+fn first_in_scope(cx: &Cx, exits: &[(u32, u32)], i: usize, from: usize, uses: &BitSet) -> Option<usize> {
+    let points = cx.cfg.points();
     let mut out = BitSet::new(points);
     for &(p, l) in exits {
         if l as usize == i {
@@ -948,7 +1000,9 @@ pub fn later_use(cx: &Cx, c: &Constraints, exits: &[(u32, u32)], i: usize, from:
 /// The locals holding loan `i`: those with a region reached from the
 /// loan's, not through a universal one (which holds every point, so
 /// whatever it flows into, `self` say, doesn't hold this loan).
-fn holders(cx: &Cx, c: &Constraints, i: usize) -> BitSet {
+/// The regions holding loan `i` (reachable from its region), and the
+/// locals with one of them.
+fn holders(cx: &Cx, c: &Constraints, i: usize) -> (BitSet, BitSet) {
     let nr = cx.nregions as usize;
     let g = Graph::new(nr, &c.cons);
     let mut held = BitSet::new(nr);
@@ -974,7 +1028,7 @@ fn holders(cx: &Cx, c: &Constraints, i: usize) -> BitSet {
             holds.insert(l);
         }
     }
-    holds
+    (held, holds)
 }
 
 /// For a loan that flows into the return value: the first assignment to
@@ -982,7 +1036,7 @@ fn holders(cx: &Cx, c: &Constraints, i: usize) -> BitSet {
 /// or the loan's own borrow into it (rustc's "returning this value
 /// requires that … is borrowed for '1").
 pub fn return_use(cx: &Cx, c: &Constraints, i: usize) -> Option<usize> {
-    let holds = holders(cx, c, i);
+    let holds = holders(cx, c, i).1;
     let held = |l: Local| holds.contains(l.0 as usize);
     let body = cx.body;
     for (bb, b) in body.blocks.iter().enumerate() {
@@ -1026,6 +1080,9 @@ pub struct Scopes {
     /// Loans whose region outlives a universal region of the return type
     /// (an error on such a loan's local dying is E0515).
     pub to_ret: BitSet,
+    /// Loans whose region outlives any universal region, `'static`
+    /// included: they hold every point, the unwind paths' too.
+    pub univ: BitSet,
 }
 
 pub fn scopes(cx: &Cx, v: &Values, nloans: usize) -> Scopes {
@@ -1033,6 +1090,7 @@ pub fn scopes(cx: &Cx, v: &Values, nloans: usize) -> Scopes {
     let cfg = &cx.cfg;
     let mut exits = Vec::new();
     let mut to_ret = BitSet::new(nloans);
+    let mut univ = BitSet::new(nloans);
     // A block is entered at its start (from a predecessor) or, for the
     // borrow's own block, just after the borrow: so a stamp per block, and
     // within a block a word scan for the first point outside the region.
@@ -1041,6 +1099,9 @@ pub fn scopes(cx: &Cx, v: &Values, nloans: usize) -> Scopes {
     for i in 0..nloans {
         if cx.ret_univ.iter().any(|&u| v.outlives_univ(i, u)) {
             to_ret.insert(i);
+        }
+        if (0..cx.univ).any(|u| v.outlives_univ(i, u)) {
+            univ.insert(i);
         }
         let mark = i as u32 + 1;
         let row = v.m.row(i);
@@ -1072,7 +1133,7 @@ pub fn scopes(cx: &Cx, v: &Values, nloans: usize) -> Scopes {
     if super::tests::CROSSCHECK.with(|c| c.get()) {
         assert_eq!(exits, scopes_by_point(cx, v, nloans), "scopes");
     }
-    Scopes { exits, to_ret }
+    Scopes { exits, to_ret, univ }
 }
 
 /// The first column in [lo, hi) of `w` that is clear.

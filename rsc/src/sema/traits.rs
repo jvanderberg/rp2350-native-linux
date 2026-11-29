@@ -47,6 +47,9 @@ pub struct TraitInfo {
     pub supers: Vec<Bound>,
     /// `Display` or `Debug`.
     pub fmt: Option<FmtTrait>,
+    /// Bit i: the trait's parameter i (Self not counted) defaults to Self
+    /// (`PartialEq<Rhs = Self>`).
+    pub self_defaults: u64,
     pub file: FileId,
     pub sp: Sp,
 }
@@ -221,7 +224,53 @@ impl Sema {
                 return Some(Sel::Impl(i as u32, iargs));
             }
         }
+        if Some(tr) == self.clone_trait && self.clone_builtin(ty, env, copy, depth) {
+            return Some(Sel::Builtin);
+        }
+        if (Some(tr) == self.peq_trait && args == [ty] || Some(tr) == self.eq_trait) && self.eq_builtin(ty, tr, env, copy, depth) {
+            return Some(Sel::Builtin);
+        }
         None
+    }
+
+    /// The compiler-known PartialEq (at `Rhs = Self`) and Eq impls:
+    /// scalars, `str`, raw and fn pointers, and tuples, arrays, slices,
+    /// references and `#[derive(PartialEq)]` (`#[derive(Eq)]`) ADTs of
+    /// such. Floats are PartialEq only.
+    fn eq_builtin(&mut self, ty: TyId, tr: u32, env: &[Bound], copy: u64, depth: u32) -> bool {
+        let total = Some(tr) == self.eq_trait;
+        let sub = |s: &mut Sema, t: TyId| {
+            let a: Vec<TyId> = if total { Vec::new() } else { alloc::vec![t] };
+            s.select_depth(t, tr, &a, env, copy, depth + 1).is_some()
+        };
+        match self.tcx.kind(ty).clone() {
+            TyKind::Int(_) | TyKind::Bool | TyKind::Char | TyKind::Str | TyKind::Never | TyKind::RawPtr(..) | TyKind::FnPtr(..) => true,
+            TyKind::Float(_) => !total,
+            TyKind::Tuple(ts) => ts.iter().all(|&t| sub(self, t)),
+            TyKind::Array(e, _) | TyKind::Slice(e) | TyKind::Ref(_, e) => sub(self, e),
+            TyKind::Adt(a, args) => {
+                let info = &self.adtinfo[a.0 as usize];
+                (if total { info.derive_total_eq } else { info.derive_eq }) && args.iter().all(|&t| sub(self, t))
+            }
+            _ => false,
+        }
+    }
+
+    /// The compiler-known Clone impls (no user impl matched): Copy types,
+    /// tuples and arrays of Clone, and `#[derive(Clone)]` ADTs whose
+    /// arguments are Clone (derive's `T: Clone` bounds).
+    fn clone_builtin(&mut self, ty: TyId, env: &[Bound], copy: u64, depth: u32) -> bool {
+        if self.tcx.is_copy_in(ty, copy) {
+            return true;
+        }
+        let Some(tr) = self.clone_trait else { return false };
+        let sub = |s: &mut Sema, t: TyId| s.select_depth(t, tr, &[], env, copy, depth + 1).is_some();
+        match self.tcx.kind(ty).clone() {
+            TyKind::Tuple(ts) => ts.iter().all(|&t| sub(self, t)),
+            TyKind::Array(e, _) => sub(self, e),
+            TyKind::Adt(a, args) => self.adtinfo[a.0 as usize].derive_clone && args.iter().all(|&t| sub(self, t)),
+            _ => false,
+        }
     }
 
     /// The compiler-known Display/Debug impls: primitives and `str`
@@ -275,6 +324,10 @@ impl Sema {
                 }
                 None => Some((decl, args.to_vec())),
             },
+            Sel::Builtin if Some(tr) == self.clone_trait => Some((crate::ir::build::clone_fn(self, self_ty), Vec::new())),
+            // `eq`: `rs.eq.N`; `ne`: the default body
+            Sel::Builtin if Some(tr) == self.peq_trait && item == 0 => Some((crate::ir::build::eq_fn(self, self_ty), Vec::new())),
+            Sel::Builtin if Some(tr) == self.peq_trait => Some((decl, args.to_vec())),
             Sel::Builtin => {
                 let fmt = self.traits[tr as usize].fmt?;
                 Some((crate::ir::build::fmt_impl_fn(self, self_ty, fmt == FmtTrait::Debug), Vec::new()))

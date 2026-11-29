@@ -192,6 +192,7 @@ fn build_synthesized(s: &mut Sema, sink: &mut dyn crate::sema::BodySink, ast: &A
             FnSrc::DropGlue(ty) => super::drop::build_drop_glue(s, ast, t, f, ty),
             FnSrc::StrEq => build_str_eq(s, ast, t, f),
             FnSrc::Eq(ty) => super::eq::build_eq(s, ast, t, f, ty),
+            FnSrc::Clone(ty) => super::clone::build_clone(s, ast, t, f, ty),
             _ => continue,
         };
         s.push_body(body);
@@ -945,6 +946,10 @@ impl<'a> B<'a> {
                 crate::sema::typeck::FmtSrc::Var(v) => {
                     tys.push(self.t.vars[v as usize].ty);
                     places.push(self.var_place(v, span));
+                }
+                crate::sema::typeck::FmtSrc::Const(c) if self.is_static(c) => {
+                    tys.push(self.s.consts[c.0 as usize].ty);
+                    places.push(self.static_place(c, span));
                 }
                 crate::sema::typeck::FmtSrc::Const(c) => {
                     let ty = self.s.consts[c.0 as usize].ty;

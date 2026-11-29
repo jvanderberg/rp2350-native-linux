@@ -88,6 +88,7 @@ const T_CALL: u8 = 4;
 const T_CALL_DIVERGES: u8 = 5;
 const T_ASSERT: u8 = 6; // + expected: 6, 7
 const T_DROP: u8 = 8;
+const T_FALSE_EDGE: u8 = 9;
 
 /// Append `b` to `out`.
 pub fn encode_body(b: &Body, out: &mut Vec<u8>) {
@@ -294,6 +295,11 @@ impl Enc<'_> {
             TermKind::Goto(b) => {
                 self.byte(T_GOTO);
                 self.u(b.0 as u64);
+            }
+            TermKind::FalseEdge { real, imaginary } => {
+                self.byte(T_FALSE_EDGE);
+                self.u(real.0 as u64);
+                self.u(imaginary.0 as u64);
             }
             TermKind::SwitchInt { discr, targets, otherwise } => {
                 self.byte(T_SWITCH);
@@ -571,6 +577,10 @@ impl Dec<'_, '_> {
         let t = self.r.byte()?;
         Ok(match t {
             T_GOTO => TermKind::Goto(self.bb()?),
+            T_FALSE_EDGE => {
+                let real = self.bb()?;
+                TermKind::FalseEdge { real, imaginary: self.bb()? }
+            }
             T_SWITCH => {
                 let discr = self.op()?;
                 let n = self.r.count()?;

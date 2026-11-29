@@ -8,12 +8,14 @@
 //! something that diverges goes into a fresh block with no predecessors;
 //! such blocks are removed at the end.
 
+mod clone;
 mod drop;
 mod eq;
 mod fmt;
 mod intrinsics;
 mod matches;
 
+pub use clone::clone_fn;
 pub use eq::eq_fn;
 pub use drop::{drop_glue, drops_to_calls};
 pub use fmt::{debug_fn, display_fn, finish_synthesized_fns, fmt_impl_fn, str_eq_fn};
@@ -616,6 +618,34 @@ impl<'a> B<'a> {
         self.s.tcx.intern(k)
     }
 
+    /// `use_place` of a value the user wrote: a move out of a Box's
+    /// contents (`*b`, `b.field`, a by-value binding in `match *b`) is
+    /// not supported (rustc's built-in Box allows it; M5 step 5b).
+    pub fn use_place_sp(&mut self, p: Place, ty: TyId, span: Sp) -> Operand {
+        let op = self.use_place(p, ty);
+        if let Operand::Move(p) = &op {
+            if self.through_box(p) {
+                self.s.unsupported(self.file, span, "moving out of a `Box`'s contents");
+                // (not E0507 too: the crate fails anyway)
+                return Operand::Copy(p.clone());
+            }
+        }
+        op
+    }
+
+    /// Whether `p` goes through a Box's deref (`*b.ptr`).
+    fn through_box(&mut self, p: &Place) -> bool {
+        let Some(bx) = self.s.lang_box else { return false };
+        // the Box is the place before a `.ptr` and its deref
+        (0..p.proj.len().saturating_sub(1)).any(|k| {
+            matches!((p.proj[k], p.proj[k + 1]), (Proj::Field(_), Proj::Deref)) && {
+                let q = Place { local: p.local, proj: p.proj[..k].to_vec() };
+                let t = self.place_ty(&q);
+                matches!(self.s.tcx.kind(t), TyKind::Adt(a, _) if *a == bx)
+            }
+        })
+    }
+
     pub fn use_place(&self, p: Place, ty: TyId) -> Operand {
         // in a generic body, a `T: Copy` param is copied too
         let cp = self.s.tcx.func(self.body.func).copy_params;
@@ -649,6 +679,22 @@ impl<'a> B<'a> {
 
     pub fn c_data(&self, d: DataId, ty: TyId) -> Operand {
         Operand::Const(Const { ty, kind: ConstKind::DataAddr(d) })
+    }
+
+    /// Whether `c` is a `static` (a place, not an inlined value).
+    pub fn is_static(&self, c: crate::sema::ConstId) -> bool {
+        self.s.consts[c.0 as usize].is_static
+    }
+
+    /// A use of static `c`: the place `*_t`, `_t = const` its data's
+    /// address, typed `&'static T` (rustc's `*&STATIC`).
+    pub fn static_place(&mut self, c: crate::sema::ConstId, span: Sp) -> Place {
+        let d = self.s.static_data(c);
+        let ty = self.s.consts[c.0 as usize].ty;
+        let rt = self.ty(TyKind::Ref(Mutbl::Not, ty));
+        let op = self.c_data(d, rt);
+        let l = self.to_temp(op, rt, span);
+        proj(&Place::local(l), Proj::Deref)
     }
 
     /// An operand held in a fresh temporary (for `Index`, which needs a local).
@@ -824,7 +870,7 @@ impl<'a> B<'a> {
             let l = self.rv_temp(Rvalue::Ref(bk, place), ty, span);
             Operand::Move(Place::local(l))
         } else {
-            self.use_place(place, ty)
+            self.use_place_sp(place, ty, span)
         };
         if adj.unsize {
             let r = self.unsize(op, ty, true, span);
@@ -886,6 +932,10 @@ impl<'a> B<'a> {
                     let p = self.var_place(v, ex.sp);
                     self.use_place(p, ty)
                 }
+                Res::Const(c) if self.is_static(c) => {
+                    let p = self.static_place(c, ex.sp);
+                    self.use_place(p, ty)
+                }
                 Res::Const(c) => self.const_operand(c, ty, ex.sp),
                 Res::Fn(_) => Operand::Const(Const { ty, kind: ConstKind::Zst }),
                 _ => {
@@ -895,7 +945,7 @@ impl<'a> B<'a> {
             },
             ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Unary(AU::Deref, _) => {
                 let p = self.place(e);
-                self.use_place(p, ty)
+                self.use_place_sp(p, ty, ex.sp)
             }
             _ => {
                 if self.is_zst_unit(ty) && self.produces_nothing(e) {
@@ -924,6 +974,7 @@ impl<'a> B<'a> {
             ExprKind::Paren(x) => self.place_adj(x),
             ExprKind::Path(_) => match self.t.res(e) {
                 Res::Local(v) => self.var_place(v, span),
+                Res::Const(c) if self.is_static(c) => self.static_place(c, span),
                 _ => Place::local(self.to_temp_e(e)),
             },
             ExprKind::Field(base, _) => {
@@ -1375,7 +1426,7 @@ impl<'a> B<'a> {
                     };
                     self.assign(dest, Rvalue::Aggregate(AggKind::Adt(a, v, args), Vec::new()), span);
                 }
-                Res::Const(c) => {
+                Res::Const(c) if !self.is_static(c) => {
                     let v = self.s.const_value(c).unwrap_or(CVal::Agg(Vec::new()));
                     self.cval_into(dest, &v, ty, span);
                 }
@@ -1432,9 +1483,15 @@ impl<'a> B<'a> {
             }
             ExprKind::Binary(op, a, b) => {
                 let at = self.adjusted_ty(a, self.ety(a));
+                let bt = self.adjusted_ty(b, self.ety(b));
                 let mut ops = self.operands_in_order(&[a, b]).into_iter();
                 let (oa, ob) = (ops.next().unwrap(), ops.next().unwrap());
-                let rv = self.binop(op, oa, ob, at, span);
+                // `a == b` of different types (a user `PartialEq<B> for A`)
+                let rv = if matches!(op, AB::Eq | AB::Ne) && at != bt && !self.is_slice_ref_ty(at) && !self.is_slice_ref_ty(bt) {
+                    self.peq_call(op == AB::Ne, oa, ob, at, bt, span)
+                } else {
+                    self.binop(op, oa, ob, at, span)
+                };
                 self.assign(dest, rv, span);
             }
             ExprKind::Assign(lhs, rhs) => {
@@ -1729,19 +1786,11 @@ impl<'a> B<'a> {
                         return Rvalue::Use(self.c_bool(matches!(bop, BinOp::Eq | BinOp::Le | BinOp::Ge)));
                     }
                 }
-                if !matches!(bop, BinOp::Eq | BinOp::Ne) || !eq::is_compound(&self.s.tcx, ty) {
+                if !matches!(bop, BinOp::Eq | BinOp::Ne) {
                     self.s.unsupported(self.file, span, "this comparison");
                     return Rvalue::Use(self.c_bool(false));
                 }
-                // `PartialEq::eq(&a, &b)`: the operands are borrowed, not moved
-                let x = self.op_place(a, ty, span);
-                let y = self.op_place(b, ty, span);
-                let r = self.eq_call(x, y, ty, span);
-                return if bop == BinOp::Eq {
-                    Rvalue::Use(Operand::Move(Place::local(r)))
-                } else {
-                    Rvalue::UnOp(UnOp::Not, Operand::Move(Place::local(r)))
-                };
+                return self.peq_call(bop == BinOp::Ne, a, b, ty, ty, span);
             }
             return Rvalue::BinOp(bop, a, b);
         }
@@ -1763,19 +1812,29 @@ impl<'a> B<'a> {
                     Operand::Const(_) => b,
                     _ => Operand::Copy(Place::local(self.to_temp(b, ty, span))),
                 };
+                // a constant divisor: its checks are decided now (0 and -1
+                // keep theirs; the others can't fail)
+                let bc = match &b {
+                    Operand::Const(Const { kind: ConstKind::Int(v), .. }) => Some(*v),
+                    _ => None,
+                };
+                let m1 = int_bits(-1, it);
                 let a = match a {
                     Operand::Const(_) => a,
                     Operand::Copy(ref pl) if pl.proj.is_empty() => a,
-                    _ => Operand::Copy(Place::local(self.to_temp(a, ty, span))),
+                    // the overflow check reads it too
+                    _ if it.signed() && bc.is_none_or(|v| v == m1) => Operand::Copy(Place::local(self.to_temp(a, ty, span))),
+                    _ => a,
                 };
-                let zero = self.rv_temp(Rvalue::BinOp(BinOp::Eq, b.clone(), self.c_int(ty, 0)), p.bool_, span);
-                let next = self.new_block();
-                let msg = if bop == BinOp::Div { AssertKind::DivByZero } else { AssertKind::RemByZero };
-                self.term(TermKind::Assert { cond: Operand::Move(Place::local(zero)), expected: false, msg, target: next }, span);
-                self.cur = next;
-                if it.signed() {
+                if bc.is_none_or(|v| v == 0) {
+                    let zero = self.rv_temp(Rvalue::BinOp(BinOp::Eq, b.clone(), self.c_int(ty, 0)), p.bool_, span);
+                    let next = self.new_block();
+                    let msg = if bop == BinOp::Div { AssertKind::DivByZero } else { AssertKind::RemByZero };
+                    self.term(TermKind::Assert { cond: Operand::Move(Place::local(zero)), expected: false, msg, target: next }, span);
+                    self.cur = next;
+                }
+                if it.signed() && bc.is_none_or(|v| v == m1) {
                     let min = int_bits(crate::sema::consts::int_range(it).0, it);
-                    let m1 = int_bits(-1, it);
                     let is_m1 = self.rv_temp(Rvalue::BinOp(BinOp::Eq, b.clone(), self.c_int(ty, m1)), p.bool_, span);
                     let is_min = self.rv_temp(Rvalue::BinOp(BinOp::Eq, a.clone(), self.c_int(ty, min)), p.bool_, span);
                     let both = self.rv_temp(
@@ -1941,6 +2000,38 @@ impl<'a> B<'a> {
                 self.stmt(StmtKind_::Ascribe(place.local, slots), span);
                 return;
             }
+        }
+    }
+
+    /// Whether `t` is `&[T]` (or `&mut`): `==` against an array unsizes.
+    fn is_slice_ref_ty(&self, t: TyId) -> bool {
+        matches!(*self.s.tcx.kind(t), TyKind::Ref(_, i) if matches!(self.s.tcx.kind(i), TyKind::Slice(_)))
+    }
+
+    /// `a == b` (`a != b`: `ne`) as `PartialEq::eq(&a, &b)`, `a: at`,
+    /// `b: bt`; the operands are borrowed, not moved. A compiler-known
+    /// `ne` is `!eq`.
+    fn peq_call(&mut self, ne: bool, a: Operand, b: Operand, at: TyId, bt: TyId, span: Sp) -> Rvalue {
+        let x = self.op_place(a, at, span);
+        let y = self.op_place(b, bt, span);
+        let Some(tr) = self.s.peq_trait else {
+            let r = self.eq_call(x, y, at, span);
+            return Rvalue::Use(Operand::Move(Place::local(r)));
+        };
+        let generic = crate::sema::mono::has_param(&self.s.tcx, at) || crate::sema::mono::has_param(&self.s.tcx, bt);
+        let user = !generic && matches!(self.s.select(at, tr, &[bt], &[], 0), Some(crate::sema::traits::Sel::Impl(..)));
+        let item = if ne && (generic || user) { 1 } else { 0 };
+        let decl = self.s.traits[tr as usize].items[item].decl;
+        let c = self.s.callee(decl, alloc::vec![at, bt]);
+        let (ra, rb) = (self.ty(TyKind::Ref(Mutbl::Not, at)), self.ty(TyKind::Ref(Mutbl::Not, bt)));
+        let pa = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, x), ra, span);
+        let pb = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, y), rb, span);
+        let r = self.temp(self.s.p.bool_, span);
+        self.call_into(c, alloc::vec![Operand::Move(Place::local(pa)), Operand::Move(Place::local(pb))], Place::local(r), false, span);
+        if ne && item == 0 {
+            Rvalue::UnOp(UnOp::Not, Operand::Move(Place::local(r)))
+        } else {
+            Rvalue::Use(Operand::Move(Place::local(r)))
         }
     }
 
@@ -2456,6 +2547,10 @@ pub fn float_const(ty: TyId, ft: FloatTy, f: f64) -> Operand {
 pub fn for_succs(t: &TermKind, mut f: impl FnMut(Bb)) {
     match t {
         TermKind::Goto(b) => f(*b),
+        TermKind::FalseEdge { real, imaginary } => {
+            f(*real);
+            f(*imaginary);
+        }
         TermKind::SwitchInt { targets, otherwise, .. } => {
             for &(_, b) in targets.iter() {
                 f(b);
@@ -2475,6 +2570,7 @@ pub fn for_succs(t: &TermKind, mut f: impl FnMut(Bb)) {
 pub fn succs(t: &TermKind) -> Vec<Bb> {
     match t {
         TermKind::Goto(b) => alloc::vec![*b],
+        TermKind::FalseEdge { real, imaginary } => alloc::vec![*real, *imaginary],
         TermKind::SwitchInt { targets, otherwise, .. } => {
             let mut v: Vec<Bb> = targets.iter().map(|&(_, b)| b).collect();
             v.push(*otherwise);
@@ -2490,6 +2586,10 @@ fn remap(t: &mut TermKind, map: &[u32]) {
     let m = |b: &mut Bb| b.0 = map[b.0 as usize];
     match t {
         TermKind::Goto(b) => m(b),
+        TermKind::FalseEdge { real, imaginary } => {
+            m(real);
+            m(imaginary);
+        }
         TermKind::SwitchInt { targets, otherwise, .. } => {
             for (_, b) in targets.iter_mut() {
                 m(b);

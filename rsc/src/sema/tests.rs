@@ -228,7 +228,8 @@ fn main() { println!(\"{} {:?} {:>4}\", P(1), P(2), P(3)); }";
     assert_eq!(codes(&with("struct S; impl Display for S {}")), ["E0046"]);
     assert_eq!(codes(&with("#[derive(Debug)] struct S; impl fmt::Debug for S { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Ok(()) } }")), ["E0119"]);
     assert_eq!(codes(&with("struct S; impl Display for S { fn fmt(&self, f: &mut Formatter) -> i32 { 0 } }")), ["E0053"]);
-    assert_eq!(codes(&with("struct S; impl Clone for S { fn clone(&self) -> S { S } }")), ["-"]);
+    assert_eq!(codes(&with("struct S; impl Clone for S { fn clone(&self) -> S { S } }")), Vec::<String>::new());
+    assert_eq!(codes(&with("struct S; impl PartialOrd for S {}")), ["-"]);
     assert_eq!(codes(&with("fn f(x: i32) { write!(x, \"a\"); }")), ["-"]);
     assert_eq!(codes("use std::collections::HashMap; fn main() {}"), ["-"]);
     assert_eq!(codes("struct S; fn main() { println!(\"{}\", S); }"), ["E0277"]);
@@ -804,7 +805,8 @@ fn vec_macro_and_lazy_std() {
         assert!(t.contains(f), "no {f} in:\n{t}");
     }
     assert!(!t.contains("fn rs.std.vec.Vec.pop"), "an unused std fn was built:\n{t}");
-    assert_eq!(codes("fn main() { let s = vec![String::new(); 3]; }"), ["-"]);
+    // (String is Clone once std-lite has its impl)
+    assert_eq!(codes("fn main() { let s = vec![String::new(); 3]; }"), ["E0277"]);
     assert_eq!(codes("fn main() { let v: Vec<u8> = vec![1u16]; }"), ["E0308"]);
 }
 
@@ -959,4 +961,131 @@ fn ascribe_paths_and_casts() {
     assert_eq!(n(&std::format!("{foo}impl<'a> Foo<'a> {{ fn new(x: &'a u32) -> Self {{ Foo {{ field: x }} }} }}\nfn g<'a>(x: &'a u32) -> Foo<'a> {{ Foo::<'a>::new(x) }}\nfn main() {{}}")), 1);
     // nothing named: none
     assert_eq!(n(&std::format!("{foo}fn main() {{ let y = 2; let f = Foo {{ field: &y }}; let Foo {{ field: _z }} = f; let _ = 1u8 as u32; }}")), 0);
+}
+
+#[test]
+fn clone_trait() {
+    // Clone is std::clone's trait, in the prelude: compiler-known for Copy
+    // types, tuples, arrays and derived ADTs; user impls, generic ones too
+    assert_eq!(codes("struct N; fn main() { let n = N; let _m = n.clone(); }"), ["E0599"]);
+    assert_eq!(codes("struct N; fn g<T: Clone>(x: &T) -> T { x.clone() } fn main() { let _ = g(&N); }"), ["E0277"]);
+    assert_eq!(codes("struct N; fn main() { let _v = vec![N; 2]; }"), ["E0277"]);
+    assert_eq!(codes("#[derive(Clone)] struct P<T>(T); struct N; fn main() { let p = P(N); let _q = p.clone(); }"), ["E0599"]);
+    let ok = "struct W<T> { v: T }
+impl<T: Clone> Clone for W<T> { fn clone(&self) -> W<T> { W { v: self.v.clone() } } }
+#[derive(Clone)] struct D { w: W<u8>, t: (u8, char) }
+fn main() { let x = 5; let _y = x.clone(); let d = D { w: W { v: 1 }, t: (2, 'c') }; let e = d.clone(); let _ = e.w.v;
+  let _a = [d.clone(), e]; let _v = vec![W { v: 2u16 }; 3]; let _c = std::clone::Clone::clone(&3u8); }";
+    assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
+}
+
+#[test]
+fn eq_traits_errors() {
+    // derive's requirements are checked where the type is defined
+    assert_eq!(codes("#[derive(PartialEq, Eq)] struct S { x: f32 } fn main() {}"), ["E0277"]);
+    assert_eq!(codes("struct N; #[derive(PartialEq)] struct S { n: N } fn main() {}"), ["E0369"]);
+    assert_eq!(codes("struct N; #[derive(Clone)] enum E { A(N) } fn main() {}"), ["E0277"]);
+    assert!(codes("#[derive(PartialEq, Eq, Clone)] struct P<T> { a: T, b: (T, u8), c: [T; 2] } fn main() {}").is_empty());
+    // `==` needs PartialEq; Eq is never implemented for floats
+    assert_eq!(codes("struct S; fn main() { let _ = S == S; }"), ["E0369"]);
+    assert_eq!(codes("fn f<T: Eq>(_: T) {} fn main() { f(1.0f64); }"), ["E0277"]);
+    assert_eq!(codes("fn f<T>(a: T, b: T) -> bool { a == b } fn main() {}"), ["E0369"]);
+    assert!(codes("fn f<T: PartialEq>(a: T, b: T) -> bool { a == b } fn main() { f((1u8, 2.5f32), (1, 2.5)); }").is_empty());
+    // cross-type: `PartialEq<Rhs>` with Rhs other than Self
+    let cross = "struct M(u32); struct F(u32);
+impl PartialEq<F> for M { fn eq(&self, o: &F) -> bool { self.0 == o.0 * 3 } }
+fn main() { let _ = M(3) == F(1); ";
+    assert!(codes(&[cross, "}"].concat()).is_empty());
+    assert_eq!(codes(&[cross, "let _ = F(1) == M(3); }"].concat()), ["E0369"]);
+    assert_eq!(codes("#[derive(PartialEq)] struct F(u32); struct M(u32); fn main() { let _ = F(1) == M(3); }"), ["E0308"]);
+}
+
+/// `/` and `%` by a constant: a nonzero divisor has no zero check, and a
+/// signed one other than -1 no overflow check; -1 and a variable divisor
+/// keep theirs.
+#[test]
+fn div_const_checks() {
+    let fn_ir = |t: &str, name: &str| -> String {
+        let start = t.find(&cat(&["fn rs.", name, "("])).unwrap_or_else(|| panic!("no {} in:\n{}", name, t));
+        let rest = &t[start..];
+        String::from(&rest[..rest.find("\n}\n").map_or(rest.len(), |e| e + 3)])
+    };
+    let t = ir("fn half(x: i32) -> i32 { x / 2 }
+fn rem2(x: i32) -> i32 { x % 2 }
+fn uhalf(x: u32) -> u32 { x / 2 + x % 2 }
+fn neg(x: i32) -> i32 { x / -1 }
+fn var(x: i32, y: i32) -> i32 { x / y }
+fn uvar(x: u8, y: u8) -> u8 { x % y }
+fn main() { let _ = half(1) + rem2(1) + neg(1) + var(1, 1); let _ = uhalf(1); let _ = uvar(1, 1); }");
+    for f in ["half", "rem2", "uhalf"] {
+        let b = fn_ir(&t, f);
+        assert!(!["DivByZero", "RemByZero", "Overflow(Div)", "Overflow(Rem)"].iter().any(|k| b.contains(k)), "{}:\n{}", f, b);
+    }
+    let b = fn_ir(&t, "neg");
+    assert!(b.contains("Overflow(Div)") && !b.contains("DivByZero"), "neg:\n{}", b);
+    let b = fn_ir(&t, "var");
+    assert!(b.contains("Overflow(Div)") && b.contains("DivByZero"), "var:\n{}", b);
+    let b = fn_ir(&t, "uvar");
+    assert!(b.contains("RemByZero") && !b.contains("Overflow(Rem)"), "uvar:\n{}", b);
+}
+
+#[test]
+fn statics_are_places() {
+    // a use is `*_t`, `_t` the static's data address (DataDef::Static)
+    let t = ir("struct B { a: u32, s: &'static str }
+static X: B = B { a: 5, s: \"hi\" };
+enum E { P { w: u8 }, Q(u16) }
+static Y: E = E::P { w: 3 };
+static Z: E = E::Q(9);
+fn main() { let r: &'static u32 = &X.a; let _ = *r + X.a; let _ = &Y; let _ = &Z; }");
+    assert!(t.contains("_2 = const &static B = (0x5, \"hi\");\n        _1 = &(*_2).0;"), "{t}");
+    let (c, d) = run("struct B { a: u32, s: &'static str }
+static X: B = B { a: 5, s: \"hi\" };
+enum E { P { w: u8 }, Q(u16) }
+static Y: E = E::P { w: 3 };
+static Z: E = E::Q(9);
+static UNUSED: u8 = 1;
+fn main() { let _ = &X.a; let _ = &Y; let _ = &Z; }");
+    let c = c.unwrap_or_else(|| panic!("{}", show(&d)));
+    use crate::ty::{DataDef, DataVal};
+    let vals: Vec<&DataVal> = c.tcx.data.iter().filter_map(|x| match x { DataDef::Static { val, .. } => Some(val), _ => None }).collect();
+    assert_eq!(vals.len(), 3, "{vals:?}");
+    assert!(matches!(vals[0], DataVal::Agg(v) if v[0] == DataVal::Int(5) && matches!(v[1], DataVal::Str(_))), "{vals:?}");
+    assert_eq!(*vals[1], DataVal::Variant(0, alloc::vec![DataVal::Int(3)]));
+    assert_eq!(*vals[2], DataVal::Variant(1, alloc::vec![DataVal::Int(9)]));
+    // statics are evaluated used or not; not patterns; not assignable
+    assert_eq!(codes("static U: u8 = 255 + 1; fn main() {}"), ["E0080"]);
+    assert_eq!(codes("static S: u8 = 1; fn main() { match 1u8 { S => {} _ => {} } }"), ["E0530"]);
+}
+
+#[test]
+fn ufcs_trait_args_inferred() {
+    // fuzz bug 11: Rhs is a variable; the one impl that may apply (here the
+    // compiler-known `PartialEq<Option<u8>>`) fixes it
+    let ok = "fn main() {
+    let a: Option<u8> = Some(1);
+    let r: Result<i64, u8> = Ok(2);
+    let _ = (PartialEq::eq(&a, &None), PartialEq::ne(&r, &Ok(2)));
+    let _ = <Option<u8> as PartialEq>::eq(&a, &None);
+    let _ = <u8>::clone(&3);
+}";
+    assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
+    assert_eq!(codes("fn main() { let _ = <u8 as PartialEq>::nope(&1, &2); }"), ["E0576"]);
+}
+
+#[test]
+fn box_moves_unsupported() {
+    // moving out of `*b` (rustc's built-in Box allows it) is step 5b; not
+    // E0507. Copy reads, borrows and ref bindings through a Box work.
+    let unsup = |src: &str| {
+        let (_, d) = run(src);
+        assert!(d.len() == 1 && d[0].msg.contains("moving out of a `Box`'s contents is not supported"), "{}", show(&d));
+    };
+    unsup("struct A { x: String, n: u32 } fn main() { let a: Box<A> = Box::new(A { x: String::new(), n: 3 }); let _n = a.n; let _x = a.x; }");
+    unsup("fn main() { let b = Box::new(String::new()); let _s = *b; }");
+    unsup("enum L { N(u32, Box<L>), E } fn main() { let b = Box::new(L::N(1, Box::new(L::E))); match *b { L::N(_, next) => { let _ = next; } L::E => {} } }");
+    let ok = "struct A { x: u32, s: String } fn main() { let a = Box::new(A { x: 1, s: String::new() });
+let v = a.x + 1; let r = &a.s; let k = *Box::new(5u8); println!(\"{} {} {}\", v, r, k);
+match *a { A { x, ref s } => { let _ = (x, s); } } }";
+    assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
 }

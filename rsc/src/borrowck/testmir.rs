@@ -683,7 +683,7 @@ impl Parser {
         let count = self.lifetimes.len() as u32;
         // Elided lifetimes are the unnamed ones.
         let elided = (1..=count).filter(|&l| self.lifetimes[l as usize - 1].is_empty()).collect();
-        (name, params, ret, SigRegions { count, refs, bounds, elided }, line)
+        (name, params, ret, SigRegions { count, refs, bounds, elided, param_bounds: Vec::new() }, line)
     }
 
     fn item_fn(&mut self) {
@@ -789,6 +789,18 @@ impl Parser {
         let t = if self.eat("goto") {
             self.expect("->");
             TermKind::Goto(self.bb())
+        } else if self.eat("falseEdge") {
+            self.expect("->");
+            self.expect("[");
+            self.expect("real");
+            self.expect(":");
+            let real = self.bb();
+            self.expect(",");
+            self.expect("imaginary");
+            self.expect(":");
+            let imaginary = self.bb();
+            self.expect("]");
+            TermKind::FalseEdge { real, imaginary }
         } else if self.eat("return") {
             TermKind::Return
         } else if self.eat("unreachable") {

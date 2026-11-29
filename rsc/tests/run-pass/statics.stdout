@@ -1,0 +1,10 @@
+7 -300 3.25 0.5 true z ()
+7 14
+42 2 bar (-9, true)
+bar 41
+areas 87 Rect { w: 3, h: 4 }
+primes 28 5 11
+hello, statics 14
+None Some(200)
+[3, 5]
+43
