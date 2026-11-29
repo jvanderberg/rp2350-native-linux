@@ -1341,6 +1341,7 @@ impl<'a, 't> Sel<'a, 't> {
             return Ok(());
         }
         match rv {
+            Rvalue::NullaryOp(..) => Err(err("NullaryOp: not lowered yet")),
             Rvalue::Use(op) => {
                 let v = self.operand_v(op)?;
                 self.write_v(p, v)

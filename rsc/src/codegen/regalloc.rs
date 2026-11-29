@@ -68,6 +68,7 @@ pub fn stmt_events(s: &Stmt, f: &mut dyn FnMut(Local, Ev)) {
                     }
                 }
                 Rvalue::Discriminant(q) | Rvalue::Len(q) => place(q, false, false, f),
+                Rvalue::NullaryOp(..) => {}
             }
             place(p, true, false, f);
         }

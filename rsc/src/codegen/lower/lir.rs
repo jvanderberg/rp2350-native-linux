@@ -956,7 +956,7 @@ pub fn allocate(f: &mut Func, reserve_r12: bool, s: &mut Scratch) -> R<Vec<Optio
                 order.push((r.0 as u64) << 32 | v as u64);
             }
         }
-        order.sort_unstable();
+        sort_u64(order);
         // each register's occupants: the active interval (covering the
         // current position; at most one) and the inactive ones (in a
         // hole). The heap holds each occupant's next change: when an
@@ -1051,6 +1051,36 @@ pub fn allocate(f: &mut Func, reserve_r12: bool, s: &mut Scratch) -> R<Vec<Optio
         spill(f, &s.spilled, &s.ndef, &mut slot_of);
     }
     Err(err("lir: the allocation does not converge"))
+}
+
+/// Sort in place: a heapsort, a few hundred bytes of text where
+/// `sort_unstable`'s instantiation is 5 KiB (the board's text is
+/// scarce; the scan's keys are distinct, so stability doesn't matter).
+pub fn sort_u64(v: &mut [u64]) {
+    fn down(v: &mut [u64], mut i: usize, n: usize) {
+        loop {
+            let mut c = 2 * i + 1;
+            if c >= n {
+                return;
+            }
+            if c + 1 < n && v[c + 1] > v[c] {
+                c += 1;
+            }
+            if v[i] >= v[c] {
+                return;
+            }
+            v.swap(i, c);
+            i = c;
+        }
+    }
+    let n = v.len();
+    for i in (0..n / 2).rev() {
+        down(v, i, n);
+    }
+    for end in (1..n).rev() {
+        v.swap(0, end);
+        down(v, 0, end);
+    }
 }
 
 /// The interval the scan is at, for [`spill_choice`].
@@ -1599,6 +1629,25 @@ fn lea(a: &mut Asm, fl: Flags, rd: Reg, rb: Reg, o: i32) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heapsort() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for n in [0usize, 1, 2, 3, 7, 64, 1000] {
+            let mut v: Vec<u64> = (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x % 50
+                })
+                .collect();
+            let mut w = v.clone();
+            w.sort_unstable();
+            sort_u64(&mut v);
+            assert_eq!(v, w);
+        }
+    }
 
     /// More constants and frame addresses live across a call than there
     /// are callee-saved registers: the spilled ones are made again where

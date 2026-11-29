@@ -655,3 +655,143 @@ fn drop_glue() {
     drops.sort();
     assert_eq!((generic, drops), (Some(2), alloc::vec![0, 2]));
 }
+
+/// A sink with source files to load.
+struct Files(Vec<(&'static str, &'static str)>, Collect);
+
+impl BodySink for Files {
+    fn body(&mut self, tcx: &mut Tcx, sy: &Interner, body: Body) {
+        self.1.body(tcx, sy, body);
+    }
+    fn load_file(&mut self, path: &str) -> Option<Vec<u8>> {
+        self.0.iter().find(|f| f.0 == path).map(|f| f.1.as_bytes().to_vec())
+    }
+}
+
+fn run_files(root: &str, files: &[(&'static str, &'static str)]) -> Vec<(String, u32)> {
+    let mut diags = Vec::new();
+    let mut sink = Files(files.to_vec(), Collect::default());
+    let src = files.iter().find(|f| f.0 == root).unwrap().1;
+    analyze(root, src.as_bytes().to_vec(), opts(), &mut diags, &mut sink);
+    diags.iter().map(|d| (String::from(d.code.unwrap_or("-")), d.span.file.0)).collect()
+}
+
+#[test]
+fn mod_files() {
+    let ok = [
+        ("d/main.rs", "mod geom; mod util; mod inl { pub mod deep; }\nuse geom::shapes::Sq;\nfn main() { let s = Sq(3); let _ = s.area() + util::twice(4) + inl::deep::K + util::up(); }"),
+        ("d/geom/mod.rs", "pub mod shapes;"),
+        ("d/geom/shapes.rs", "pub struct Sq(pub u32);\nimpl Sq { pub fn area(&self) -> u32 { self.0 * self.0 } }"),
+        ("d/util.rs", "pub mod inner;\npub fn twice(x: u32) -> u32 { x * 2 }\npub fn up() -> u32 { inner::ONE + super::inl::deep::K }"),
+        ("d/util/inner.rs", "pub const ONE: u32 = 1;"),
+        ("d/inl/deep.rs", "pub const K: u32 = 7;"),
+    ];
+    assert_eq!(run_files("d/main.rs", &ok), []);
+    // the error is reported in the module's file (file 2: util.rs)
+    let bad = [("main.rs", "mod a; mod util;\nfn main() {}"), ("a.rs", ""), ("util.rs", "pub fn f() -> u32 { \"no\" }")];
+    assert_eq!(run_files("main.rs", &bad), [(String::from("E0308"), 2)]);
+    let missing = [("main.rs", "mod nope;\nfn main() {}")];
+    assert_eq!(run_files("main.rs", &missing), [(String::from("E0583"), 0)]);
+}
+
+#[test]
+fn use_self_in_enum_list() {
+    let src = "mod a { pub enum Opt<T> { No, Yes(T) } }\nmod b { use super::a::Opt::{self, No, Yes}; pub fn g(x: Opt<u32>) -> u32 { match x { No => 0, Yes(v) => v } } }\nfn main() { let _ = b::g(a::Opt::Yes(2)); }";
+    assert_eq!(codes(src), Vec::<String>::new());
+}
+
+/// Hello's analysis time with std-lite embedded, and std-lite's share
+/// (parse only, then parse + collect without user items). Run with
+/// RSC_MEASURE=1 cargo test --release -- --ignored std_cost --nocapture.
+#[test]
+#[ignore]
+fn std_cost() {
+    if std::env::var("RSC_MEASURE").is_err() {
+        return;
+    }
+    let hello = "fn main() {\n    println!(\"Hello, world!\");\n}\n";
+    let n = 500;
+    let time = |f: &mut dyn FnMut()| {
+        f();
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            f();
+        }
+        t.elapsed().as_secs_f64() * 1e3 / n as f64
+    };
+    let total = time(&mut || {
+        let (c, _) = run(hello);
+        assert!(c.is_some());
+    });
+    let parse = time(&mut || {
+        let mut sy = Interner::new();
+        let mut ast = crate::syntax::ast::Ast::new();
+        let mut d = Vec::new();
+        for (i, (_, text)) in stdsrc::STD_FILES.iter().enumerate() {
+            crate::syntax::parse_items(text.to_vec(), FileId(i as u32 + 1), Edition::E2021, &mut ast, &mut sy, &mut d);
+        }
+    });
+    // the phases: parse (crate + std), collect, the rest
+    static T: std::sync::Mutex<Vec<std::time::Instant>> = std::sync::Mutex::new(Vec::new());
+    fn probe(p: Phase) {
+        if matches!(p, Phase::Parsed | Phase::Collected) {
+            T.lock().unwrap().push(std::time::Instant::now());
+        }
+    }
+    let (mut tp, mut tc, mut tr) = (0.0, 0.0, 0.0);
+    for _ in 0..n {
+        T.lock().unwrap().clear();
+        let mut o = opts();
+        o.probe = Some(probe);
+        let t0 = std::time::Instant::now();
+        let mut diags = Vec::new();
+        analyze("t.rs", hello.as_bytes().to_vec(), o, &mut diags, &mut Collect::default());
+        let t3 = std::time::Instant::now();
+        let v = T.lock().unwrap().clone();
+        tp += (v[0] - t0).as_secs_f64();
+        tc += (v[1] - v[0]).as_secs_f64();
+        tr += (t3 - v[1]).as_secs_f64();
+    }
+    let k = 1e3 / n as f64;
+    std::println!("phases: parse {:.3} ms, collect {:.3} ms, bodies and the rest {:.3} ms", tp * k, tc * k, tr * k);
+    let lines: usize = stdsrc::STD_FILES.iter().map(|f| f.1.iter().filter(|&&b| b == b'\n').count()).sum();
+    std::println!("hello analysis {:.3} ms; std-lite parse {:.3} ms ({} lines)", total, parse, lines);
+}
+
+#[test]
+fn std_files_listed() {
+    // every rsc/std/*.rs is embedded (std/host/ is not)
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
+    let mut on_disk: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| {
+            let n = e.ok()?.file_name().into_string().ok()?;
+            n.strip_suffix(".rs").map(String::from)
+        })
+        .collect();
+    on_disk.sort();
+    let listed: Vec<String> = stdsrc::STD_FILES.iter().map(|f| String::from(f.0)).collect();
+    assert_eq!(listed, on_disk, "src/sema/stdsrc.rs's STD_FILES and rsc/std/*.rs differ");
+}
+
+/// rustc's tests/ui/pattern/complexity_limit.rs, without its unstable
+/// limit attribute (stable rustc then runs for minutes): 30 independent
+/// bool fields. rsc stops at its own limit with rustc's message.
+#[test]
+fn pattern_complexity_limit() {
+    let mut src = String::from("struct S {");
+    for i in 0..30 {
+        src.push_str(&format!(" f{:02}: bool,", i));
+    }
+    src.push_str(" }\nfn f(s: S) {\n    match s {\n");
+    for v in ["true", "false"] {
+        for i in 0..30 {
+            src.push_str(&format!("        S {{ f{:02}: {}, .. }} => {{}}\n", i, v));
+        }
+    }
+    src.push_str("    }\n}\nfn main() {}\n");
+    let (_, d) = run(&src);
+    let msgs: Vec<&str> = d.iter().map(|x| x.msg.as_str()).collect();
+    assert_eq!(msgs, ["reached pattern complexity limit"], "{}", show(&d));
+    assert_eq!(d[0].code, None);
+}

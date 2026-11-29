@@ -323,10 +323,14 @@ impl Checker<'_, '_> {
                                 BorrowKind::Shared => (Access::ReadBorrow, Depth::Deep),
                                 BorrowKind::Mut => (Access::MutBorrow, Depth::Deep),
                                 BorrowKind::TwoPhaseMut => (Access::Reservation, Depth::Deep),
-                                // A fake borrow reads only the place itself.
+                                // A shallow fake borrow conflicts with no loan, not
+                                // even a live `&mut` (rustc's check_access_for_conflict):
+                                // only later writes conflict with it.
                                 BorrowKind::Fake => (Access::ReadBorrow, Depth::Shallow),
                             };
-                            self.access(s, q, depth, acc, sp, None);
+                            if *k != BorrowKind::Fake {
+                                self.access(s, q, depth, acc, sp, None);
+                            }
                         }
                         Rvalue::Len(q) => self.access(s, q, Depth::ShallowLen, Access::ReadCopy, sp, None),
                         Rvalue::Discriminant(q) => self.access(s, q, Depth::Shallow, Access::ReadCopy, sp, None),
