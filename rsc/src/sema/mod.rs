@@ -297,6 +297,11 @@ pub enum FnSrc {
     /// `#[track_caller]` impls). The u32: `R.0 << 5 | K` (R is T but for a
     /// shift).
     Op(TyId, u32),
+    /// `rs.call.K.N`, an Fn trait's `call*` (closure kind K as u8) at
+    /// arity N: no body (ir::build::closure::fn_call_decl).
+    FnCall(u8, u8),
+    /// `rs.closure_once.N`, the FnOnce shim of an Fn or FnMut closure type.
+    ClosureOnce(TyId),
 }
 
 /// The std::ops trait (Sema::op_trait's `which`) of binary operator `op`
@@ -510,6 +515,15 @@ pub struct Sema {
     /// `std::ops::Add`, the first of the operator traits std declares one
     /// after another (`op_trait`)
     pub arith_base: Option<u32>,
+    /// `std::ops::FnOnce`; FnMut and Fn are the next two (`fn_kind`).
+    pub fn_traits: Option<u32>,
+    /// The `call*` of the Fn traits (`rs.call.K.N`), by (kind, arity).
+    pub fn_calls: Vec<(u8, u8, FnId)>,
+    /// The `impl Trait` parameter types of the fn header being collected.
+    pub impl_params: Vec<(crate::syntax::ast::TyId, TyId)>,
+    /// The body's obligations on closures not analyzed yet (typeck's
+    /// check_obligations), checked once its IR is built.
+    pub closure_obligs: Vec<(FileId, Sp, TyId, u32, Vec<TyId>)>,
     /// `std::cmp::PartialOrd`, `Ord` and `Ordering`.
     pub pord_trait: Option<u32>,
     pub ord_trait: Option<u32>,
@@ -652,6 +666,10 @@ impl Sema {
             assoc_env: Vec::new(),
             ops_traits: [None; 4],
             arith_base: None,
+            fn_traits: None,
+            fn_calls: Vec::new(),
+            closure_obligs: Vec::new(),
+            impl_params: Vec::new(),
             hidden: Vec::new(),
             pord_trait: None,
             ord_trait: None,
@@ -741,6 +759,33 @@ impl Sema {
     pub fn op_k(&self, tr: u32) -> Option<u32> {
         let k = tr.wrapping_sub(self.arith_base?);
         (k < 22).then_some(k)
+    }
+
+    /// The closure kind trait `tr` is (Fn, FnMut or FnOnce), if one.
+    pub fn fn_kind(&self, tr: u32) -> Option<crate::ty::ClosureKind> {
+        use crate::ty::ClosureKind::*;
+        match tr.wrapping_sub(self.fn_traits?) {
+            0 => Some(FnOnce),
+            1 => Some(FnMut),
+            2 => Some(Fn),
+            _ => None,
+        }
+    }
+
+    /// Whether `t` mentions a closure whose capture analysis is still to
+    /// come (its Copy, its kind unknown).
+    pub fn mentions_pending(&self, t: TyId) -> bool {
+        match self.tcx.kind(t) {
+            TyKind::Closure(c, xs) => self.tcx.closures[c.0 as usize].pending || xs.iter().any(|&x| self.mentions_pending(x)),
+            TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => self.mentions_pending(*x),
+            TyKind::Tuple(xs) | TyKind::Adt(_, xs) | TyKind::FnDef(_, xs) => xs.iter().any(|&x| self.mentions_pending(x)),
+            _ => false,
+        }
+    }
+
+    /// The trait of closure kind `k`.
+    pub fn fn_trait(&self, k: crate::ty::ClosureKind) -> u32 {
+        self.fn_traits.unwrap_or(0) + 2 - k as u32
     }
 
     pub fn op_trait(&self, which: usize) -> Option<u32> {
@@ -835,6 +880,16 @@ impl Sema {
 
     /// `f`'s parameter types as the source has them (without a
     /// `#[track_caller]` fn's location).
+    /// The source signature of `f` (its params and result) under `args`.
+    pub fn sig_of(&mut self, f: FnId, args: &[TyId]) -> (Vec<TyId>, TyId) {
+        let (ps, r) = (self.src_params(f).to_vec(), self.tcx.func(f).ret);
+        if args.is_empty() {
+            return (ps, r);
+        }
+        let ps = ps.iter().map(|&p| self.tcx.subst(p, args)).collect();
+        (ps, self.tcx.subst(r, args))
+    }
+
     pub fn src_params(&self, f: FnId) -> &[TyId] {
         let ps = &self.tcx.func(f).params;
         if self.is_track_caller(f) {
