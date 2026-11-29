@@ -104,6 +104,12 @@ The M1 demo is `rsc hello.rs -o hello` running on the board.
   `Drop` as a call to the type's glue. std-lite is Rust source, embedded
   at first, then `.rmeta` on SD (moved earlier if embedded headers cost
   hello more than 300 ms on the board).
+- **`FnKind::Foreign`** is a Rust-ABI fn defined in another object: an
+  imported library's non-generic fn. It is called exactly like `Local`
+  (8-byte results in r0/r1), declared as an undefined global, with no
+  body here. `Extern` is for C/runtime fns only (AAPCS: such results go
+  through a hidden r0 pointer). Generic library fns stay `Local`
+  (`generics > 0`) with their IR blob, instantiated by the user crate.
 - **Later, not now:** Ryu-style float formatting (about 10× faster, about
   3–4 KB more text), `{:p}`, `RUST_BACKTRACE`.
 
