@@ -832,7 +832,6 @@ impl<'a> B<'a> {
         let span = cx.span;
         let nv = self.s.tcx.adt(a).variants.len();
         let isz = self.s.p.isize_;
-        let d = self.rv_temp(Rvalue::Discriminant(place.clone()), isz, span);
         let mut covered = alloc::vec![false; nv];
         let mut heads: Vec<Option<(usize, Head)>> = Vec::new();
         let pty = self.place_ty(place);
@@ -881,7 +880,14 @@ impl<'a> B<'a> {
         }
         let all = covered.iter().all(|&c| c);
         let otherwise = self.new_block();
-        self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(d)), targets, otherwise }, span);
+        if nv == 1 && all {
+            // a single-variant enum: no discriminant read (rustc's; so a
+            // closure captures just the fields it binds, 1.1.1)
+            self.goto(work[0].0, span);
+        } else {
+            let d = self.rv_temp(Rvalue::Discriminant(place.clone()), isz, span);
+            self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(d)), targets, otherwise }, span);
+        }
         for (bb, rv) in work {
             self.cur = bb;
             self.compile(rv, cx);

@@ -17,7 +17,7 @@ mod intrinsics;
 mod matches;
 mod ord;
 
-pub use clone::{clone_fn, default_fn, from_fn, op_fn};
+pub use clone::{clone_fn, default_fn, from_fn, hash_fn, op_fn};
 pub use closure::{fn_call_decl, once_shim};
 pub use eq::eq_fn;
 pub use ord::cmp_fn;
@@ -1719,8 +1719,18 @@ impl<'a> B<'a> {
                 self.assign(dest, Rvalue::Use(self.c_unit()), span);
             }
             ExprKind::Cast(x, at) => {
-                let from = self.adjusted_ty(x, self.ety(x));
-                let o = self.operand(x);
+                let mut from = self.adjusted_ty(x, self.ety(x));
+                let o = match (self.s.tcx.kind(from).clone(), self.s.tcx.kind(ty).clone()) {
+                    // `r as *mut T` (r: &mut T, a place): rustc's `&raw mut
+                    // *r`, a reborrow, so `r` isn't moved (G16)
+                    (TyKind::Ref(Mutbl::Mut, inner), TyKind::RawPtr(m, _)) if crate::sema::typeck::is_place(self.ast, x) => {
+                        let pl = proj(&self.place_adj(x), Proj::Deref);
+                        from = self.ty(TyKind::Ref(m, inner));
+                        let bk = if m == Mutbl::Mut { BorrowKind::Mut } else { BorrowKind::Shared };
+                        Operand::Move(Place::local(self.rv_temp(Rvalue::Ref(bk, pl), from, span)))
+                    }
+                    _ => self.operand(x),
+                };
                 let rv = self.cast(o, from, ty, span);
                 // `x as &'static T`: the lifetimes it names, for borrowck
                 // (rustc's AscribeUserType on the cast's value)
@@ -1843,7 +1853,10 @@ impl<'a> B<'a> {
                 self.cur = exit;
                 self.assign(dest, Rvalue::Use(self.c_unit()), span);
             }
-            ExprKind::For(pat, iter, body, _) => self.for_range(dest, e, pat, iter, body),
+            ExprKind::For(pat, iter, body, _) => match self.ast[iter].kind {
+                ExprKind::Range(Some(_), Some(_), _) => self.for_range(dest, e, pat, iter, body),
+                _ => self.for_iter(dest, e, pat, iter, body),
+            },
             ExprKind::Break(_, val) => {
                 let Some(target) = self.t.target(e) else {
                     self.term(TermKind::Unreachable, span);
@@ -1879,6 +1892,8 @@ impl<'a> B<'a> {
                 self.dead_above(0, span);
                 self.term(TermKind::Return, span);
             }
+            // `a..b` as a value: `Range { start: a, end: b }` (3.2.3)
+            ExprKind::Range(Some(a), Some(b), _) => self.range_value(dest, a, b, ty, span),
             ExprKind::Tuple(l) => {
                 let xs: &'a [ExprId] = { let a: &'a Ast = self.ast; a.list(l) };
                 if xs.is_empty() {
@@ -2777,6 +2792,62 @@ impl<'a> B<'a> {
             let rv = self.step(i, ty, is_char, span);
             self.assign(Place::local(i), rv, span);
         }
+        self.goto(head, span);
+        self.cur = exit;
+        self.pop_scope(span);
+        self.assign(dest, Rvalue::Use(self.c_unit()), span);
+    }
+
+    /// `a..b` as a value (3.2.3): `Range { start: a, end: b }`.
+    #[inline(never)]
+    fn range_value(&mut self, dest: Place, a: ExprId, b: ExprId, ty: TyId, span: Sp) {
+        let TyKind::Adt(r, args) = self.s.tcx.kind(ty).clone() else { return };
+        let mut ops = self.operands_in_order(&[a, b]);
+        let s0 = self.s.sy.intern(b"start");
+        if self.s.tcx.adt(r).variants[0].fields.first().is_some_and(|f| f.name != Some(s0)) {
+            ops.swap(0, 1);
+        }
+        self.assign(dest, Rvalue::Aggregate(AggKind::Adt(r, 0, args), ops), span);
+    }
+
+    /// `for pat in iter { body }` (contract 3.2.2): rustc's `match
+    /// IntoIterator::into_iter(iter) { mut it => loop { match
+    /// Iterator::next(&mut it) { Some(pat) => body, None => break } } }`.
+    #[inline(never)]
+    fn for_iter(&mut self, dest: Place, e: ExprId, pat: ast::PatId, iter: ExprId, body: BlockId) {
+        let span = self.sp(e);
+        let [_, Some(next), _, Some(into), _] = self.s.iter_lang else { return };
+        let k = e.index() as u32;
+        let (a1, a2) = (self.t.margs_at(k).to_vec(), self.t.margs_at(k | crate::sema::typeck::NEXT_KEY).to_vec());
+        let (into, next) = (FnId(into), FnId(next));
+        self.push_scope();
+        let op = self.operand(iter);
+        let it_ty = self.s.sig_of(into, &a1).1;
+        let it = self.temp(it_ty, span);
+        let c = self.s.callee(into, a1);
+        self.call_into(c, alloc::vec![op], Place::local(it), false, span);
+        let head = self.new_block();
+        let exit = self.new_block();
+        self.goto(head, span);
+        self.cur = head;
+        let depth = self.scope_depth();
+        self.push_scope();
+        let rt = self.ty(TyKind::Ref(Mutbl::Mut, it_ty));
+        let r = self.rv_temp(Rvalue::Ref(BorrowKind::Mut, Place::local(it)), rt, span);
+        let ot = self.s.sig_of(next, &a2).1;
+        let nx = self.temp(ot, span);
+        let c = self.s.callee(next, a2);
+        self.call_into(c, alloc::vec![Operand::Move(Place::local(r))], Place::local(nx), false, span);
+        let d = self.rv_temp(Rvalue::Discriminant(Place::local(nx)), self.s.p.isize_, span);
+        let (go, fail) = (self.new_block(), self.new_block());
+        self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(d)), targets: alloc::vec![(0, fail)], otherwise: go }, span);
+        self.cur = go;
+        self.irrefutable(pat, proj(&proj(&Place::local(nx), Proj::Downcast(1)), Proj::Field(0)), span);
+        self.loops.push(LoopFrame { expr: e, brk: exit, cont: Some(head), dest: dest.clone(), depth });
+        self.block_discard(body);
+        self.loops.pop();
+        self.leave_on(fail, exit, depth, span);
+        self.pop_scope(span);
         self.goto(head, span);
         self.cur = exit;
         self.pop_scope(span);

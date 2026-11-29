@@ -119,6 +119,7 @@ impl Sema {
                 FnSrc::Instance => (10, 0, 0),
                 FnSrc::Intrinsic(k) => (11, 0, k as u32),
                 FnSrc::Clone(t) => (12, t.0, 0),
+                FnSrc::Hash(t, h) => (18, t.0, h.0),
                 FnSrc::Default(t) => (13, t.0, 0),
                 FnSrc::From(t, u) => (14, t.0, u.0),
                 FnSrc::Op(t, k) => (15, t.0, k),
@@ -156,7 +157,7 @@ impl Sema {
         }
         e.n(self.adtinfo.len());
         for a in &self.adtinfo {
-            let bits = a.derive_debug as u64 | (a.derive_eq as u64) << 1 | (a.derive_clone as u64) << 2 | (a.derive_total_eq as u64) << 3 | (a.derive_pord as u64) << 4 | (a.derive_ord as u64) << 5;
+            let bits = a.derive_debug as u64 | (a.derive_eq as u64) << 1 | (a.derive_clone as u64) << 2 | (a.derive_total_eq as u64) << 3 | (a.derive_pord as u64) << 4 | (a.derive_ord as u64) << 5 | (a.derive_hash as u64) << 6;
             e.u(bits);
             e.opt(a.derive_default);
             e.n(a.ctors.len());
@@ -254,7 +255,7 @@ impl Sema {
 }
 
 /// How many of std's ids sema keeps by name (`Sema::lang_ids`).
-pub const LANG_IDS: usize = 30;
+pub const LANG_IDS: usize = 37;
 
 impl Sema {
     /// std's ids that sema keeps by name, in the section's order: a new
@@ -294,6 +295,13 @@ impl Sema {
             f(self.box_free),
             self.arith_base,
             self.fn_traits,
+            self.iter_lang[0],
+            self.iter_lang[1],
+            self.iter_lang[2],
+            self.iter_lang[3],
+            self.iter_lang[4],
+            self.hash_lang[0],
+            self.hash_lang[1],
         ];
         ids
     }
@@ -307,6 +315,8 @@ impl Sema {
         self.ops_traits = [ids[7], ids[8], ids[9], ids[10]];
         self.arith_base = ids[28];
         self.fn_traits = ids[29];
+        self.iter_lang = [ids[30], ids[31], ids[32], ids[33], ids[34]];
+        self.hash_lang = [ids[35], ids[36]];
         (self.pord_trait, self.ord_trait, self.ordering) = (ids[11], ids[12], adt(ids[13]));
         (self.std_prelude, self.formatter) = (ids[14].map(ScopeId), adt(ids[15]));
         [self.lang_box, self.lang_vec, self.lang_string, self.fmt_error, self.spec_adt] = [adt(ids[16]), adt(ids[17]), adt(ids[18]), adt(ids[19]), adt(ids[20])];
@@ -468,6 +478,7 @@ impl Sema {
                     }
                 },
                 12 => FnSrc::Clone(ta),
+                18 => FnSrc::Hash(ta, d.ty_of(b)),
                 13 => FnSrc::Default(ta),
                 14 => FnSrc::From(ta, d.ty_of(b)),
                 15 => FnSrc::Op(ta, b),
@@ -504,6 +515,7 @@ impl Sema {
                 derive_pord: bit(4),
                 derive_ord: bit(5),
                 derive_default,
+                derive_hash: bit(6),
                 ctors,
                 params,
                 lifetimes,
@@ -572,7 +584,7 @@ impl Sema {
             }
             use FnSrc::*;
             match self.fninfo.get(i).map(|x| x.src) {
-                Some(Debug(_) | Eq(_) | Cmp(..) | Display(_) | FmtImpl(..) | Clone(_) | Default(_) | From(..) | ClosureOnce(_)) => self.synth.push(FnId(i as u32)),
+                Some(Debug(_) | Eq(_) | Cmp(..) | Display(_) | FmtImpl(..) | Clone(_) | Default(_) | From(..) | ClosureOnce(_) | Hash(..)) => self.synth.push(FnId(i as u32)),
                 Some(FnCall(k, n)) => self.fn_calls.push((k, n, FnId(i as u32))),
                 _ => {}
             }
