@@ -160,6 +160,12 @@ expression's or a UFCS path's type arguments aren't ascribed.
   truncates at the raw deref with an immutable capture (`&p`, Fn).
   `rustc_closures_2229_closure_analysis_run_pass_unsafe_ptr`.
 
+- G100: a signature naming `Self::Item` (`fn next(&mut self) ->
+  Option<Self::Item>`, `type Item = &'a T`) gets the elided-output
+  lifetime (`&mut self`'s) for the item's slot instead of the impl's
+  `'a`, so two kept `next()` results are E0499. Spelled `Option<&'a T>`
+  it is accepted. `ok_port_linked_list`.
+
 ## Borrowck's own
 
 - Type-argument variance: every ADT type argument is taken as covariant
