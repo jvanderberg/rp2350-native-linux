@@ -243,6 +243,40 @@ fn leb128() {
     assert!(r.u().is_err());
 }
 
+/// SigRegions.self_ty (and param_bounds) survive the fn record: put on a
+/// fn with regions (sema doesn't fill self_ty yet), written, imported.
+#[test]
+fn self_ty_round_trip() {
+    use crate::syntax::intern::Interner;
+    use crate::ty::Tcx;
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/borrowck/ok_field_repeated_lifetime.rs");
+    let opts = Options { edition: Edition::E2021, overflow_checks: true, probe: None, all_std: false };
+    let mut c = analyze("x.rs", std::fs::read(p).unwrap(), opts, &mut Vec::new(), &mut Collect::default()).unwrap();
+    let i = c.tcx.fns.iter().position(|f| f.regions.as_ref().is_some_and(|r| r.count >= 2)).expect("a fn of two lifetimes");
+    let t = c.tcx.fns[i].params[0];
+    {
+        let r = c.tcx.fns[i].regions.as_mut().unwrap();
+        r.self_ty = Some((t, vec![1, 0, 2]));
+        r.param_bounds = vec![(0, 1)];
+    }
+    let mut j = c.tcx.fns.iter().position(|f| f.regions.is_some()).unwrap();
+    if j == i {
+        j = c.tcx.fns.iter().rposition(|f| f.regions.is_some()).unwrap();
+    }
+    let file = RmetaWriter::new().finish(&c.tcx, &c.sy, b"");
+    let (mut tcx, mut sy) = (Tcx::new(), Interner::new());
+    let mut r = Rmeta::open(Bytes(&file)).unwrap();
+    let m = r.import(&mut tcx, &mut sy).unwrap();
+    for k in [i, j] {
+        let f = rmeta::decode_fn(&r.fn_record(k as u32).unwrap(), &m).unwrap();
+        let want = c.tcx.fns[k].regions.clone().map(|mut x| {
+            x.self_ty = x.self_ty.map(|(t, s)| (m.ty(t.0).unwrap(), s));
+            x
+        });
+        assert_eq!(f.regions, want, "fn {k}");
+    }
+}
+
 /// Each corpus crate as an `.rmeta` with all its bodies, imported into a
 /// fresh Tcx and interner and into one holding another crate already
 /// (every id shifted): each body, fetched through the index alone and
