@@ -2373,6 +2373,36 @@ fn c() -> () {
     );
 }
 
+#[test]
+fn drop_use_label() {
+    // let w = W(&mut x); x = 2; (w dropped): E0506, the loan live only
+    // for the drop, labelled there as rustc's "borrow might be used here,
+    // when `w` is dropped ...".
+    let src = "
+drop struct W<'a> { &'a mut i32 }
+fn e() -> () {
+    user mut _1: i32;
+    user _2: W;
+    temp _3: &mut i32;
+    bb0: {
+        _1 = const 1;
+        _3 = &mut _1;
+        _2 = W { move _3 };
+        _1 = const 2;
+        drop(_2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}";
+    assert_eq!(errors(src, true).0, ["E0506@11"]);
+    assert_eq!(
+        notes(src),
+        ["borrow occurs here@9", "borrow might be used here, when the value is dropped and runs the `Drop` code for its type@12"]
+    );
+}
+
 // ---- generic bodies: `Param` types (M5) ----
 //
 // A generic body is checked once with its type parameters opaque: a `T`
