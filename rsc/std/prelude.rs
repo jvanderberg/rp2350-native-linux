@@ -4,9 +4,10 @@
 pub use super::boxed::Box;
 pub use super::iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator};
 pub use super::mem::drop;
+pub use super::num::{FloatExt, IntExt, SignedExt, UnsignedExt};
 pub use super::option::Option::{self, None, Some};
 pub use super::result::Result::{self, Err, Ok};
 pub use super::slice::{SliceCopyExt, SliceEqExt, SliceExt, SliceOrdExt};
-pub use super::str::StrExt;
+pub use super::str::{CharExt, StrExt};
 pub use super::string::{String, ToString};
 pub use super::vec::Vec;
