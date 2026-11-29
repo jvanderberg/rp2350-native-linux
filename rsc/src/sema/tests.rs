@@ -2223,8 +2223,8 @@ fn main() {
 }
 
 /// A range as a value (contract 3.2.3): `Range { start, end }`, an
-/// iterator through its impl (`(0..3)` in a `for` too); `a..=b` and
-/// open ranges as values stay unsupported.
+/// iterator through its impl (`(0..3)` in a `for` too); `a..=b` is std's
+/// RangeInclusive; open ranges as values stay unsupported.
 #[test]
 fn range_values() {
     let ok = "fn main() {
@@ -2239,8 +2239,10 @@ fn range_values() {
 }";
     assert!(iter_codes(ok).is_empty(), "{:?}", iter_codes(ok));
     assert_eq!(iter_codes("fn main() { let _ = 1u8..2u16; }"), ["E0308"]);
+    // `a..=b` is std's RangeInclusive since 3.7.4 (6d3c463, with std-lite's
+    // dec2ea2); open ranges as values stay unsupported (G63).
     let (_, d) = run(&std::format!("{ITER_STUB}fn main() {{ let _ = 0..=3; }}"));
-    assert!(show(&d).contains("not supported"), "{}", show(&d));
+    assert!(d.is_empty(), "{}", show(&d));
 }
 
 /// G18: a projection of a parameter inferred at the call is normalized
