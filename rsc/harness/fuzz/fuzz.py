@@ -362,8 +362,6 @@ def eval_str(r):
 # reported, unfixed bugs that would hide others (gen.py also stops making their
 # triggers unless --known-triggers): name -> (class, signature regex); --no-known keeps them
 KNOWN = {
-    "bug12-cross-impl-selection": ("rsc-reject", r"expected `&_`, found `&S`|expected `S`, found `\{integer\}`"),
-    # bug 13 (clone of a &'static str): gen.py avoids it; its message is too general to filter
 }
 SKIP_KNOWN = True
 # rsc's documented limits, not bugs: counted, never reported
@@ -470,6 +468,7 @@ def main(argv):
     ap.add_argument("--eq", action="store_true", help="PartialEq/Eq by hand (overriding ne), Eq, PartialEq<T>, generic and UFCS ==")
     ap.add_argument("--ord", action="store_true", help="PartialOrd/Ord: derives, by hand (overriding lt), PartialOrd<T>, cmp, max/min/clamp")
     ap.add_argument("--heap", action="store_true", help="String, Vec<T>, Box<T> as Drop types (with --drop)")
+    ap.add_argument("--conv", action="store_true", help="Default, From/Into, ? through a From error conversion")
     ap.add_argument("--compile-only", action="store_true",
                     help="no container: rustc and rsc-host only (rejects, rsc crashes, gen-invalid)")
     ap.add_argument("--no-known", action="store_true", help="report the known bugs (KNOWN) too")
@@ -538,13 +537,13 @@ def fuzz(a, runner):
         b = a.batch if a.n is None else min(a.batch, a.n - done)
         seeds = list(range(seed, seed + b))
         seed += b
-        opts = "--size %s%s%s%s%s%s%s%s%s%s (gen.py of %s)" % (
+        opts = "--size %s%s%s%s%s%s%s%s%s%s%s (gen.py of %s)" % (
             a.size, "" if a.hazard is None else " --hazard %s" % a.hazard, " --m5" if a.m5 else "",
             "" if a.drop is None else " --drop %d" % a.drop, " --qpath" if a.qpath else "",
-            " --clone" if a.clone else "", " --eq" if a.eq else "", " --ord" if a.ord else "", " --heap" if a.heap else "",
+            " --clone" if a.clone else "", " --eq" if a.eq else "", " --ord" if a.ord else "", " --heap" if a.heap else "", " --conv" if a.conv else "",
             " --known-triggers" if a.known_triggers else "", rev)
         srcs = {s: gen.Gen(s, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
-                           a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap).generate() for s in seeds}
+                           a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv).generate() for s in seeds}
         tb = time.time()
         for attempt in range(4):
             try:
