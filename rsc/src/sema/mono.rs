@@ -195,6 +195,10 @@ impl Sema {
         for l in b.locals.iter_mut() {
             l.ty = tcx.subst(l.ty, args);
         }
+        // The generic body's drop elaboration used its box_frees (its
+        // box_free calls are Call terminators, substituted below); an
+        // instance is never elaborated itself.
+        b.box_frees.clear();
         let mut calls: Vec<(usize, FnId, Vec<TyId>)> = Vec::new();
         for (bi, bl) in b.blocks.iter_mut().enumerate() {
             bl.stmts.retain(|s| !matches!(s.kind, StmtKind::Ascribe(..) | StmtKind::AscribeCall { .. } | StmtKind::AscribePlace(..)));
