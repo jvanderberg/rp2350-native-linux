@@ -309,6 +309,12 @@ impl Sema {
             }
             o.2 = 1;
         }
+        let cur = self.cur_fn.replace(f);
+        self.check_fn_in(f, ast);
+        self.cur_fn = cur;
+    }
+
+    fn check_fn_in(&mut self, f: FnId, ast: &mut Ast) {
         let info = &self.fninfo[f.0 as usize];
         let (Some(sp), file) = (info.body, info.file) else { return };
         let ed = self.opts.edition;

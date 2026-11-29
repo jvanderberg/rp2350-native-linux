@@ -555,6 +555,9 @@ pub struct Sema {
     /// G35: each fn returning `impl Tr`, its bounds (on `Param(OPAQUE +
     /// k)`) and its body's state: 0 not checked, 1 checking, 2 done.
     pub opaques: Vec<(FnId, Vec<traits::Bound>, u8)>,
+    /// The fn whose body is being checked: its parameters' names in
+    /// diagnostics (G59).
+    pub cur_fn: Option<FnId>,
     /// `std::cmp::PartialOrd`, `Ord` and `Ordering`.
     pub pord_trait: Option<u32>,
     pub ord_trait: Option<u32>,
@@ -705,6 +708,7 @@ impl Sema {
             fn_calls: Vec::new(),
             closure_obligs: Vec::new(),
             opaques: Vec::new(),
+            cur_fn: None,
             impl_params: Vec::new(),
             aliases: Vec::new(),
             adt_bounds: Vec::new(),
@@ -1248,6 +1252,20 @@ impl Sema {
                 }
             }
             TyKind::Param(n) => {
+                // its name in the checked fn's scopes (G59), or a bound's
+                // associated type there (`T::Item`), else a stand-in
+                let mut sc = self.cur_fn.map(|f| self.fninfo[f.0 as usize].scope);
+                while let Some(s) = sc {
+                    if let Some(&(name, ..)) = self.scopes[s.0 as usize].names.iter().find(|x| matches!(x.2, Def::Prim(p) if p == t)) {
+                        return out.push_str(self.sy.str(name));
+                    }
+                    if let Some(&(_, owner, name, _)) = self.assoc_env.iter().find(|x| x.0 == s && x.3 == t && x.1 != t) {
+                        self.ty_str_into(owner, out);
+                        out.push_str("::");
+                        return out.push_str(self.sy.str(name));
+                    }
+                    sc = self.scopes[s.0 as usize].parent;
+                }
                 out.push_str(["T", "E", "U", "V"][(*n as usize).min(3)]);
             }
         }

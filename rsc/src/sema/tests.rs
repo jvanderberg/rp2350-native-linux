@@ -2423,6 +2423,16 @@ fn const_refs() {
     assert!(!codes("const A: &[u8] = &[1, 'c'];\nfn main() { let _ = A; }").is_empty());
 }
 
+/// G59: a diagnostic names the checked fn's type parameters (and a
+/// bound's associated type as `I::Item`), not stand-ins.
+#[test]
+fn param_names_in_diagnostics() {
+    let (_, d) = run("struct Node<K, V> { k: K, v: V, next: Option<Box<Node<K, V>>> }\nimpl<K, V> Node<K, V> { fn f(&self) { self.next.frob(); } }\nfn main() {}");
+    assert!(show(&d).contains("`Option<Box<Node<K, V>>>`"), "{}", show(&d));
+    let (_, d) = run("fn f<I: Iterator>(mut i: I) { let x: u8 = i.next().unwrap(); }\nfn main() {}");
+    assert!(show(&d).contains("found `I::Item`"), "{}", show(&d));
+}
+
 /// `as` between an integer and a thin raw pointer, both ways; a fat one
 /// (`*const [u8]`) is E0606, as in rustc.
 #[test]
