@@ -17,6 +17,7 @@
 
 pub mod ast;
 pub mod intern;
+pub mod flt;
 pub mod lexer;
 pub mod lit;
 pub mod print;
