@@ -104,30 +104,38 @@ too. A dependency's id must equal the reading rsc's, for the same reason.
 ## 5. Symbols across crates
 
 Today every symbol is local to one object (`rs.NAME`, `rs.drop.N`,
-`rs.clone.N`). Across crates:
+`rs.clone.N`). Across crates (as built):
 
-- **Non-generic std fns** are Global in `libstd.a`, and a user object
-  references them by name. The name is the fn's path: `rs.std.string.String::push`.
-  It is unique within std, because sema rejects two items with one path.
-- **Instances of std generics** are made in the user crate from the blob,
-  as local symbols of its own object, as today. Two user objects can't
-  meet, because there is one object per program.
-- **Drop glue and synthesized impls for std types:** if they are generic
-  in std, they are instantiated locally. If not (the glue of `String`),
-  they are Global in `libstd.a` under a path-based name (`rs.drop.std.string.String`)
-  in place of today's `rs.drop.N`. E decides where sema numbers these.
+- **Names are sema's, unchanged.** `unique_symbol` already makes each
+  unique in its crate: a clash gets `.2`, `.3` (`String.PartialEq.eq.2`
+  for the second impl's method). The names depend only on std's source
+  and the collect order, so they are stable within one `BUILD_ID`. The
+  coordinator's two collisions (a trait method against an inherent one,
+  two impls for different instantiations) are such clashes.
+- **Every fn std.o defines is Global** (`CgOpts::lib`): the non-generic
+  fns, std's own instances (`rs.std.vec.Vec.push.inst`), and its glue
+  (`rs.drop.31`, `rs.str_eq`). All 78 are in libstd.a's index.
+- **The user crate:** the import makes std's non-generic fns `Foreign`;
+  instances of std generics are made locally, from the blobs, as local
+  symbols. The import marks every std symbol used in `unique_symbol`
+  (H), so no user name can take one.
 - **Data** (std's string literals, `rs_loc` records) stays local to the
   object that uses it. Records in `libstd.a` point into its own strings.
 
 ## 6. The build, and the host
 
-- `rsc-host -Z build-std --emit=metadata,obj -o DIR/std` compiles the std
-  that rsc embeds today (`STD_FILES`: `rsc/std/NAME.rs` is `std::NAME`,
-  and `std/host/` is never read), with no user crate, and writes
-  `DIR/std.rmeta` and `DIR/std.o`. `--emit=metadata` exists already. `ar` makes `libstd.a` in the container,
-  as `librsrt.a` is made today. `build.sh --board` and `pack-board.sh` run
-  it, and so does the harness before its first compile (`RSC_LIB` points
-  at the result).
+- `rsc-host -Z build-std -o DIR` compiles the std that rsc embeds today
+  (`STD_FILES`: `rsc/std/NAME.rs` is `std::NAME`, and `std/host/` is
+  never read), with an empty root crate and sema's `Options::lib` and
+  `all_std`, and writes `DIR/std.rmeta` and `DIR/libstd.a`. rsc-host
+  writes the archive itself, with the symbol index tcc needs
+  (`codegen::elf::archive`), so the build has no `ar` step. `build.sh
+  --board` and `pack-board.sh` run it, and so does the harness before its
+  first compile (`RSC_LIB` points at the result).
+- **The reader:** `meta::StdLib` (`open` checks the format, the std flag
+  and the build id; `import`; `sema`; `body(f)` by the crate's fn id).
+  `std.rmeta` is read whole (45 KiB today) through `Sys::read_file`; a
+  `pread` in `Sys` waits until its size or the heap peak says so.
 - **The host takes the same path,** so run-pass exercises the board's
   std: rsc-host reads `std.rmeta` and links `libstd.a`. Embedded source
   stays for one step as `-Z std=source`, to bisect, and is then removed
@@ -185,8 +193,7 @@ link (plan 4.1). Both are to be measured on the board at step 6.
    layout, the calling convention, symbol names and the encoding? All of
    it is simpler and safe. It costs a std rebuild on every rsc change,
    which the build does anyway. Recommended: all of it.
-2. **Path-based symbol names** for std's Global fns and glue (section 5):
-   E and H to confirm that paths are unique, `impl` blocks included
-   (`String::push` in two impls of one type is an error already).
+2. **Symbol names** (section 5): settled. sema's names, unique by
+   `unique_symbol`, every one std.o defines Global.
 3. **`-Z std=source`** for one step, or straight to `.rmeta`?
    Recommended: one step, then delete it.

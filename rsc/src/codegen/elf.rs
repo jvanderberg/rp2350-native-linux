@@ -503,3 +503,70 @@ impl Writer<'_> {
         }
     }
 }
+
+/// A one-object `ar` archive (`libstd.a`) with the GNU symbol index that
+/// tcc's linker reads (the `/` member: each global symbol `obj` defines,
+/// and the offset of the member that defines it). Host only (`-Z
+/// build-std`; unreachable on the board). `name`: the member's name, at
+/// most 15 bytes.
+pub fn archive(name: &str, obj: &[u8]) -> Vec<u8> {
+    let w16 = |o: usize| u16::from_le_bytes([obj[o], obj[o + 1]]) as usize;
+    let w32 = |o: usize| u32::from_le_bytes([obj[o], obj[o + 1], obj[o + 2], obj[o + 3]]) as usize;
+    // the global, defined symbols of the object's symbol table
+    let mut names: Vec<&[u8]> = Vec::new();
+    let (shoff, shnum) = (w32(0x20), w16(0x30));
+    for i in 0..shnum {
+        let sh = shoff + 40 * i;
+        if w32(sh + 4) != SHT_SYMTAB as usize {
+            continue;
+        }
+        let (off, size, link) = (w32(sh + 16), w32(sh + 20), w32(sh + 24));
+        let strs = w32(shoff + 40 * link + 16);
+        for s in (off..off + size).step_by(16) {
+            let (info, shndx) = (obj[s + 12], w16(s + 14));
+            if info >> 4 == STB_GLOBAL && shndx != 0 {
+                let n = &obj[strs + w32(s)..];
+                names.push(&n[..n.iter().position(|&b| b == 0).unwrap_or(n.len())]);
+            }
+        }
+    }
+    let header = |out: &mut Vec<u8>, name: &str, size: usize| {
+        let mut h = [b' '; 60];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        for (at, v) in [(16, "0"), (28, "0"), (34, "0"), (40, "644")] {
+            h[at..at + v.len()].copy_from_slice(v.as_bytes());
+        }
+        let sz = alloc::format!("{size}");
+        h[48..48 + sz.len()].copy_from_slice(sz.as_bytes());
+        h[58..].copy_from_slice(b"`\n");
+        out.extend_from_slice(&h);
+    };
+    let mut index = Vec::new();
+    index.extend_from_slice(&(names.len() as u32).to_be_bytes());
+    let strs: usize = names.iter().map(|n| n.len() + 1).sum();
+    let isize = 4 + 4 * names.len() + strs;
+    // the object's header: after the magic, the index's header and the index
+    let at = 8 + 60 + isize + isize % 2;
+    for _ in &names {
+        index.extend_from_slice(&(at as u32).to_be_bytes());
+    }
+    for n in &names {
+        index.extend_from_slice(n);
+        index.push(0);
+    }
+    let mut out = b"!<arch>\n".to_vec();
+    header(&mut out, "/", index.len());
+    out.extend_from_slice(&index);
+    if out.len() % 2 != 0 {
+        out.push(b'\n');
+    }
+    debug_assert_eq!(out.len(), at);
+    let mut m = alloc::string::String::from(name);
+    m.push('/');
+    header(&mut out, &m, obj.len());
+    out.extend_from_slice(obj);
+    if out.len() % 2 != 0 {
+        out.push(b'\n');
+    }
+    out
+}

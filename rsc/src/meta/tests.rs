@@ -495,7 +495,7 @@ fn rmeta_static_data() {
 /// DIGEST; a change to irb's programs updates DIGEST alone.
 #[test]
 fn format_pinned() {
-    const DIGEST: u64 = 0xe9c05442c53594cb;
+    const DIGEST: u64 = 0xfcb495608aee5c5;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut n = 0;
     for p in crate::codegen::test_programs() {
@@ -511,7 +511,7 @@ fn format_pinned() {
         n += 1;
     }
     assert!(n > 10);
-    assert_eq!((rmeta::FORMAT, h), (2, DIGEST), "the .rmeta encoding changed: bump FORMAT (and DIGEST)");
+    assert_eq!((rmeta::FORMAT, h), (3, DIGEST), "the .rmeta encoding changed: bump FORMAT (and DIGEST)");
 }
 
 /// The header: flags and build id read back; another format, or a cut
@@ -550,4 +550,24 @@ fn lib_crate_no_main() {
     let mut diags = Vec::new();
     let _ = analyze("std.rs", Vec::new(), Options::new(Edition::E2021), &mut diags, &mut Collect::default());
     assert!(diags.iter().any(|d| d.code == Some("E0601")), "{diags:?}");
+}
+
+/// Lang::boxed comes across (into a crate without one), its id remapped.
+#[test]
+fn rmeta_lang_boxed() {
+    use crate::syntax::intern::Interner;
+    use crate::ty::{AdtDef, AdtId, AdtKind, Tcx};
+    let mut tcx = Tcx::new();
+    let mut sy = Interner::new();
+    let n = sy.intern(b"Box");
+    let adt = AdtDef { name: n, kind: AdtKind::Struct, variants: Vec::new(), is_copy: false, has_drop: false, drop_fn: None, span: Default::default(), file: crate::diag::FileId(0), generics: 1 };
+    tcx.adts.push(adt.clone());
+    tcx.adts.push(adt);
+    tcx.lang.boxed = Some(AdtId(1));
+    let file = RmetaWriter::new(0).finish(&tcx, &sy, b"");
+    let (mut t2, mut sy2) = (Tcx::new(), Interner::new());
+    t2.adts.push(tcx.adts[0].clone());
+    let m = Rmeta::open(Bytes(&file)).unwrap().import(&mut t2, &mut sy2).unwrap();
+    assert_eq!(t2.lang.boxed, Some(m.adt(1).unwrap()));
+    assert_eq!(t2.lang.boxed, Some(AdtId(2)));
 }
