@@ -1,0 +1,16 @@
+class: wrong-output
+signature: fN it None / fN fx N
+seed: 9500383 --size 1.0 --m5 --clone --eq --ord --heap --conv --m7 --num --enums --io (gen.py of b119a9f)
+detail: line 1: want 'f0 it None', got 'f0 fx 23'
+Reduced (min.rs, seed 9500383) and by hand (repro.rs). Not gated: 1 in 1920.
+--- oracle (class=0)
+f0 it None
+
+--- rsc (class=0)
+f0 fx 23
+f0 fx 17858
+f0 fx 31
+f0 fx 29167
+f0 fx 17858
+f0 it None
+

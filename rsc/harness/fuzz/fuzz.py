@@ -191,6 +191,7 @@ class Runner:
         self.rsc = os.environ.get("RSC_HOST") or os.path.join(R, "target", "release", "rsc-host")
         self.rsc_flags = list(rsc_flags)
         self.rsrt = os.environ.get("RSRT", os.path.join(R, "runtime", "librsrt.a"))
+        self.rsrt_checked = False
         self.container = None
         self.n = 0
         # std as the board has it (docs/rsc-m5-rmeta.md): std.rmeta for the
@@ -256,6 +257,21 @@ class Runner:
                     pass
         return res
 
+    def check_rsrt(self):
+        """librsrt.a is a build output (runtime/build.sh gcc, in the container), not tracked: one
+        older than runtime/'s sources fails every link (rs_close, ..) after a merge."""
+        if self.rsrt_checked or "RSRT" in os.environ:
+            return
+        rt = os.path.join(R, "runtime")
+        if not os.path.exists(self.rsrt):
+            raise EnvError("no %s: build it with rsc/runtime/build.sh gcc (in the rp2350-native-tcc image)" % self.rsrt)
+        t = os.path.getmtime(self.rsrt)
+        newer = [f for f in os.listdir(rt) if f.endswith((".c", ".h")) and os.path.getmtime(os.path.join(rt, f)) > t]
+        if newer:
+            raise EnvError("%s is older than runtime/%s: rebuild it (rsc/runtime/build.sh gcc, in the "
+                           "rp2350-native-tcc image)" % (self.rsrt, ", ".join(sorted(newer)[:3])))
+        self.rsrt_checked = True
+
     def evaluate(self, sources, run=True, cand=True):
         """sources: [(name, text)] -> {name: result}. run=False: compile only (no container)."""
         self.n += 1
@@ -268,6 +284,7 @@ class Runner:
                 futs = [ex.submit(self._build, d, n, s, run, cand) for n, s in sources]
                 results = {f.result()["name"]: f.result() for f in futs}
             if run and any(r["oracle_ok"] for r in results.values()):
+                self.check_rsrt()
                 self.start()
                 self.container.run(d, self.rsrt)
                 bad = 0
