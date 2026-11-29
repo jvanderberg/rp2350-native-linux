@@ -45,6 +45,9 @@ pub enum RtFn {
     PanicUnwrapErr,
     PanicUnwrapErrOk,
     PanicExpectErr,
+    Alloc,
+    Realloc,
+    Dealloc,
     MainErr,
     Exit,
 }
@@ -114,6 +117,9 @@ impl Sema {
             RtFn::PanicUnwrapErr => ("rs_panic_unwrap_err", alloc::vec![c, ff, c], p.never),
             RtFn::PanicUnwrapErrOk => ("rs_panic_unwrap_err_ok", alloc::vec![c, ff, c], p.never),
             RtFn::PanicExpectErr => ("rs_panic_expect_err", alloc::vec![s, c, ff, c], p.never),
+            RtFn::Alloc => ("rs_alloc", alloc::vec![usz, usz], m),
+            RtFn::Realloc => ("rs_realloc", alloc::vec![m, usz, usz, usz], m),
+            RtFn::Dealloc => ("rs_dealloc", alloc::vec![m, usz, usz], p.unit),
             RtFn::MainErr => ("rs_main_err", alloc::vec![c, ff], p.never),
             RtFn::Exit => ("rs_exit", alloc::vec![p.i32_], p.never),
         };

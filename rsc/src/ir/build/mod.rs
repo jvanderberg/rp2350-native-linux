@@ -11,6 +11,7 @@
 mod drop;
 mod eq;
 mod fmt;
+mod intrinsics;
 mod matches;
 
 pub use eq::eq_fn;
@@ -929,9 +930,20 @@ impl<'a> B<'a> {
                 (proj(&proj(&place, Proj::Field(f)), Proj::Deref), args[0])
             }
             TyKind::Adt(a, args) if Some(a) == self.s.lang_vec || Some(a) == self.s.lang_string => {
-                let to = if Some(a) == self.s.lang_vec { self.ty(TyKind::Slice(args[0])) } else { self.s.p.str_ };
-                self.s.unsupported(self.file, span, "a `Vec` or `String` deref (until the IR can build a fat pointer)");
-                (place, to)
+                // `*(v.ptr, v.len) as *mut [T]` (a String's through its Vec<u8>)
+                let (vplace, va, to) = if Some(a) == self.s.lang_vec {
+                    (place, a, self.ty(TyKind::Slice(args[0])))
+                } else {
+                    let f = self.field_named(a, b"vec");
+                    let vt = self.s.tcx.field_ty(a, &args, 0, f);
+                    let TyKind::Adt(va, _) = *self.s.tcx.kind(vt) else { return (place, ty) };
+                    (proj(&place, Proj::Field(f)), va, self.s.p.str_)
+                };
+                let (fp, fl) = (self.field_named(va, b"ptr"), self.field_named(va, b"len"));
+                let fat = self.ty(TyKind::RawPtr(Mutbl::Mut, to));
+                let ops = alloc::vec![Operand::Copy(proj(&vplace, Proj::Field(fp))), Operand::Copy(proj(&vplace, Proj::Field(fl)))];
+                let l = self.rv_temp(Rvalue::Aggregate(AggKind::FatPtr(fat), ops), fat, span);
+                (proj(&Place::local(l), Proj::Deref), to)
             }
             _ => (proj(&place, Proj::Deref), ty),
         }
@@ -1728,6 +1740,14 @@ impl<'a> B<'a> {
         let span = self.sp(e);
         let args: &'a [ExprId] = { let a: &'a Ast = self.ast; a.list(args) };
         match self.t.res(e) {
+            Res::Fn(fid) if matches!(self.s.fninfo[fid.0 as usize].src, crate::sema::FnSrc::Intrinsic(_)) => {
+                let crate::sema::FnSrc::Intrinsic(k) = self.s.fninfo[fid.0 as usize].src else { unreachable!() };
+                let targs = match self.s.tcx.kind(self.ety(f)) {
+                    TyKind::FnDef(_, a) => a.clone(),
+                    _ => Vec::new(),
+                };
+                self.intrinsic(dest, k, args, &targs, span);
+            }
             // `drop(x)`: x moved into a temporary that is dropped now
             Res::Fn(fid) if Some(fid) == self.s.mem_drop && args.len() == 1 => {
                 let ty = self.adjusted_ty(args[0], self.ety(args[0]));
@@ -2124,14 +2144,25 @@ impl<'a> B<'a> {
 
     /// A let condition's failure edges (to `fail`, when it isn't `to`
     /// itself) leave the condition's scope, pushed at `depth`, dropping its
-    /// temporaries (and any bindings of a chain) on the way to `to`.
+    /// temporaries on the way to `to`. Its bindings are not live there.
+    /// (A let chain's earlier bindings, live when a later `let` fails, are
+    /// not dropped: a leak; M5 has no let-chain programs.)
     fn leave_on(&mut self, fail: Bb, to: Bb, depth: usize, span: Sp) {
         if fail == to {
             return;
         }
         let back = self.cur;
         self.cur = fail;
-        self.dead_above(depth, span);
+        if let Some(&start) = self.scope_marks.get(depth) {
+            for i in (start as usize..self.scope_locals.len()).rev() {
+                let l = self.scope_locals[i];
+                if self.body.locals[l.0 as usize].kind == LocalKind::User {
+                    continue;
+                }
+                self.drop_place(Place::local(l), span);
+                self.stmt(StmtKind_::StorageDead(l), span);
+            }
+        }
         self.goto(to, span);
         self.cur = back;
     }

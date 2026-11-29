@@ -154,6 +154,9 @@ impl<'a> V<'a> {
                         Some(fd) => {
                             t = match tcx.kind(fd.ty) {
                                 TyKind::Param(k) => args[*k as usize],
+                                // a field type with a Param inside (`*mut T`):
+                                // its substitution may not be interned; trust it
+                                _ if !args.is_empty() && crate::sema::mono::has_param(tcx, fd.ty) => return None,
                                 _ => fd.ty,
                             };
                             if matches!(tcx.kind(fd.ty), TyKind::Adt(..) | TyKind::Tuple(_)) && !args.is_empty() {
