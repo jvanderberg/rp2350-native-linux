@@ -29,7 +29,12 @@ another branch's build.
 Known bugs: `KNOWN` in fuzz.py lists reported, unfixed bugs common
 enough to hide others (name, class, signature regex), and gen.py stops
 generating their triggers unless `--known-triggers`. Both are retired
-when the fix is merged.
+when the fix is merged. Now: bug 12 (rsc picks the wrong one of
+`PartialEq`/`PartialOrd` for Self and for an int): no `impl
+PartialEq<T>`/`PartialOrd<T>`, and its signatures are filtered; bug 13
+(`.clone()` of a `&'static str` keeps the borrow's lifetime): the
+hand-written Clone impls copy their Copy fields. Not yet in rsc's std,
+so made only with `--known-triggers`: `f32::max`/`min`.
 
 ## How a batch runs
 

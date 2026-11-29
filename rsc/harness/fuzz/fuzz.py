@@ -360,6 +360,8 @@ def eval_str(r):
 # reported, unfixed bugs that would hide others (gen.py also stops making their
 # triggers unless --known-triggers): name -> (class, signature regex); --no-known keeps them
 KNOWN = {
+    "bug12-cross-impl-selection": ("rsc-reject", r"expected `&_`, found `&S`|expected `S`, found `\{integer\}`"),
+    # bug 13 (clone of a &'static str): gen.py avoids it; its message is too general to filter
 }
 SKIP_KNOWN = True
 # rsc's documented limits, not bugs: counted, never reported
@@ -477,10 +479,16 @@ def main(argv):
     global SKIP_KNOWN
     SKIP_KNOWN = not a.no_known
     import signal
-    # SIGTERM (kill, timeout) unwinds like Ctrl-C, so the finally below removes the container
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     remove_stale()
     runner = Runner(a.jobs, a.rsc_flags.split())
+
+    def stop(signum, _frame):
+        # the container goes first, with what runs in it: removing a batch dir under a running
+        # in-container.sh left that process unkillable (Docker: "did not receive an exit event")
+        runner.close()
+        sys.exit(128 + signum)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, stop)
     try:
         if a.check:
             res = runner.evaluate([("c%d" % i, open(p).read()) for i, p in enumerate(a.check)])

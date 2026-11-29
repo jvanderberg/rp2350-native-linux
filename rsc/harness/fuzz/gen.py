@@ -397,8 +397,8 @@ class Gen:
             ts, fields = self.p.structs[name]
             if er.random() < 0.3:
                 self.eq_impl.add(name)
-            if is_int(fields[0][1]) and er.random() < 0.3:
-                self.eq_cross[name] = fields[0][1]
+            if is_int(fields[0][1]) and er.random() < 0.3 and self.known_triggers:
+                self.eq_cross[name] = fields[0][1]  # bug 12: rsc picks the wrong one of two impls
         self.compute_eq_types()
         for name in sorted(self.p.ncs) + sorted(self.p.ncenums):
             if er.random() < 0.7:
@@ -499,8 +499,8 @@ class Gen:
             o.append("}")
             o.append("")
         o.append("fn largest<T: PartialOrd + Copy>(a: T, b: T) -> T {\n    if a > b { a } else { b }\n}\n")
-        o.append("fn largest_of<T: PartialOrd + Copy>(xs: &[T]) -> T {\n    let mut m = xs[0];\n    for &x in xs {\n"
-                 "        if x > m {\n            m = x;\n        }\n    }\n    m\n}\n")
+        o.append("fn largest_of<T: PartialOrd + Copy>(xs: &[T]) -> T {\n    let mut m = xs[0];\n    for i in 1..xs.len() {\n"
+                 "        if xs[i] > m {\n            m = xs[i];\n        }\n    }\n    m\n}\n")
         if self.m5:
             o.append("fn less<T: PartialOrd>(a: &T, b: &T) -> bool {\n    a < b\n}\n")
             o.append("fn order<T: Ord>(a: &T, b: &T) -> i32 {\n    match a.cmp(b) {\n        Ordering::Less => -1,\n"
@@ -694,7 +694,11 @@ class Gen:
                     o.append("        %s { id: self.id + 1000, v: self.v }" % name)
                 else:
                     o.append('        println!("clone %s");' % name)
-                    o.append("        %s { %s }" % (name, ", ".join("%s: self.%s.clone()" % (f, f) for f, _ in fields)))
+                    # bug 13: .clone() of a &'static str (or what holds one) keeps the borrow's lifetime
+                    # in rsc; the Copy fields are copied unless --known-triggers
+                    o.append("        %s { %s }" % (name, ", ".join(
+                        "%s: self.%s.clone()" % (f, f) if is_nc(ft) or self.known_triggers else "%s: self.%s" % (f, f)
+                        for f, ft in fields)))
                 o.append("    }")
                 o.append("}")
                 o.append("")
@@ -1651,7 +1655,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             # f64::max/min ignore a NaN; largest (PartialOrd) doesn't
             a, ao = self.expr(t, env, ctx, d + 1, True)
             b, bo = self.expr(t, env, ctx, d + 1, True)
-            if self.chance(0.5):
+            if self.chance(0.5) or not self.known_triggers:  # f32/f64::max and min aren't in rsc's std yet
                 return "largest(%s, %s)" % (a, b), ao or bo
             return "(%s).%s(%s)" % (a, self.pick(["max", "min"]), b), ao or bo
         if c == "call":
@@ -2835,7 +2839,9 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             x = self.opaque_operand(t, env, ctx)
             if not x:
                 return None
+            ctx.no_move += 1  # assert_eq! borrows both sides: no moves in them (seed 795071: E0505)
             y, _ = self.expr(t, env, ctx, 1, True)
+            ctx.no_move -= 1
             msg = self.pick(["", ', "values %d"' % self.r.randint(0, 99), ', "got {}", %s' % x])
             return ["%s%s!(%s, %s%s);" % (pad, c, x, y, msg)]
         cnd, op = self.bool_expr(env, ctx, 1)
