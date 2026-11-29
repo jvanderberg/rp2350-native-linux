@@ -6,7 +6,7 @@ use super::str::{decode_at, decode_before, is_char_boundary};
 use super::vec::Vec;
 use super::clone::Clone;
 use super::cmp::{Eq, PartialEq};
-use super::ops::Deref;
+use super::ops::{Add, AddAssign, Deref};
 use super::default::Default;
 use super::convert::From;
 
@@ -239,5 +239,22 @@ impl PartialEq<String> for str {
 impl<'a> PartialEq<String> for &'a str {
     fn eq(&self, other: &String) -> bool {
         *self == other.as_str()
+    }
+}
+
+/// `s + "x"`: appends, reusing `s`'s buffer (rustc's only String + impl;
+/// `s + &t` reaches it through deref coercion).
+impl<'a> Add<&'a str> for String {
+    type Output = String;
+    fn add(mut self, other: &'a str) -> String {
+        self.push_str(other);
+        self
+    }
+}
+
+/// `s += "x"`.
+impl<'a> AddAssign<&'a str> for String {
+    fn add_assign(&mut self, other: &'a str) {
+        self.push_str(other);
     }
 }
