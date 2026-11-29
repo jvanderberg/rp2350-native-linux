@@ -13,6 +13,9 @@
 //!   or one body can be read with `pread` alone ([`Rmeta`]), and
 //!   [`Rmeta::import`] into a crate's `Tcx` and interner.
 //!
+//! - [`store`]: the generic store, sema's checked generic bodies as
+//!   blobs ([`BodyStore`]), each fetched as an owned copy.
+//!
 //! Every reader checks lengths and ranges: a corrupt or truncated blob is
 //! an [`Error`], never a panic or a large allocation.
 
@@ -23,12 +26,14 @@ use crate::ty::{AdtId, DataId, FnId, TyId};
 pub mod body;
 pub mod leb;
 pub mod rmeta;
+pub mod store;
 
 #[cfg(test)]
 mod tests;
 
 pub use body::{decode_body, encode_body};
 pub use rmeta::{Bytes, Pread, Rmeta, RmetaWriter, Sec};
+pub use store::BodyStore;
 
 /// A malformed blob or file: what kind of wrong (one byte, so that each
 /// of the readers' many `?` stays cheap in the board's text).

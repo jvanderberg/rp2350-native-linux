@@ -289,3 +289,31 @@ fn rmeta_load_time() {
         one * 1e3
     );
 }
+
+/// The generic store gives back each body as it went in, by fn, in any
+/// order; a fn goes in once.
+#[test]
+fn body_store() {
+    let all: Vec<Body> = corpus().into_iter().flat_map(|(_, _, bs)| bs).collect();
+    let mut st = super::BodyStore::new();
+    let n = all.len() as u32;
+    // fn ids out of order, with gaps
+    let id = |i: u32| FnId((i * 7919) % (3 * n));
+    let mut inmem = 0;
+    for (i, b) in all.iter().enumerate() {
+        st.insert(id(i as u32), b).unwrap();
+        inmem += mem(b);
+    }
+    assert_eq!(st.len(), all.len());
+    assert!(st.insert(id(3), &all[0]).is_err(), "a second body for one fn");
+    assert_eq!(st.len(), all.len());
+    for (i, b) in all.iter().enumerate().rev() {
+        assert!(st.contains(id(i as u32)));
+        let d = st.get(id(i as u32)).unwrap().unwrap();
+        assert_eq!(format!("{b:?}"), format!("{d:?}"));
+    }
+    let missing = (0..3 * n).map(FnId).find(|&f| !st.contains(f)).unwrap();
+    assert!(st.get(missing).unwrap().is_none());
+    assert!(st.get(FnId(10 * n)).unwrap().is_none());
+    std::eprintln!("body store: {} bodies, {} B of blobs, {} B in memory", st.len(), st.bytes(), inmem);
+}

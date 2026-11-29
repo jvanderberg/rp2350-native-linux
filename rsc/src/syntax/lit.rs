@@ -41,6 +41,20 @@ pub fn int_value(text: &[u8]) -> Option<u128> {
 
 /// The value of a float literal (`1.5e3`, `2.`, `1f32`), as an f64.
 pub fn float_value(text: &[u8], suffix: Suffix) -> f64 {
+    f64::from_bits(float_bits(text, suffix, false))
+}
+
+/// The value of a float literal as an f32, rounded once (an f32 rounded
+/// from the f64 can differ, for a literal very near an f32 halfway point).
+pub fn float_value_f32(text: &[u8], suffix: Suffix) -> f32 {
+    f32::from_bits(float_bits(text, suffix, true) as u32)
+}
+
+/// The bits of a float literal's value, 0 if malformed. This is the one
+/// place a float literal is parsed: core's parser (`s.parse::<f64>()`)
+/// agrees bit for bit (syntax::flt's tests) and could stand in here, at
+/// about 12 KiB more of the board's text.
+fn float_bits(text: &[u8], suffix: Suffix, single: bool) -> u64 {
     let body = &text[..text.len() - suffix_len(suffix)];
     let mut buf: Vec<u8> = Vec::with_capacity(body.len());
     for &c in body {
@@ -48,10 +62,7 @@ pub fn float_value(text: &[u8], suffix: Suffix) -> f64 {
             buf.push(c);
         }
     }
-    match core::str::from_utf8(&buf) {
-        Ok(s) => s.parse::<f64>().unwrap_or(0.0),
-        Err(_) => 0.0,
-    }
+    super::flt::parse(&buf, single).unwrap_or(0)
 }
 
 fn hex(c: u8) -> u32 {
