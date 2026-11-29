@@ -78,7 +78,8 @@ each).
 |---|---|
 | `rsc-reject` | rsc reports an error on a program rustc accepts (the worst) |
 | `rsc-unsupported` | rsc says "not supported" / "not implemented" |
-| `rsc-crash` | rsc-host panics, dies or takes over 60 s |
+| `rsc-crash` | rsc-host panics or dies |
+| `rsc-slow` | rsc-host takes over 5 s (`SLOW_S`, confirmed alone, with `-Z time-passes` in info.txt), its object has over 256 KiB of code (`TEXT_MAX`, the SHF_EXECINSTR sections), or it times out (60 s); counted even when the outcomes agree (a mismatch wins, noting the slowness); saved with orig.rs, not reduced |
 | `link-fail` | rsc's object doesn't link with the cross tcc and librsrt.a |
 | `cand-crash` | the candidate dies (signal, timeout) where the oracle doesn't |
 | `wrong-outcome` | the status class or the panic location differs |
@@ -151,7 +152,11 @@ Also: consts and statics, fieldless enums with explicit discriminants
 cast with `as`, arrays of up to 700 elements (frames over 4 KiB),
 bounded recursion (`n`, at most 7 deep), destructuring lets, shadowing,
 `&str` bytes and slices; per seed, expression depth 3-7, loop nesting
-3-5 and in 30% of programs expressions of 6-12 operands.
+3-5 and in 30% of programs expressions of 6-12 operands. At most 24
+expressions nested (`NEST_MAX`) and 400 nodes in one outermost expression
+(`NODE_MAX`; `--node-max N`, 0 for no bound: before it, one seed in a few
+thousand made a 600 KB line, and rsc's codegen is superlinear in function
+size: 4 MB of code took 70 s).
 
 `--m5`: a generic `Pair<T>` (derives, inherent methods, patterns),
 generic fns (`pick`, `first`, `swap2`, `apply` with fn pointers to the

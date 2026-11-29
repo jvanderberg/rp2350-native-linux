@@ -25,6 +25,9 @@ A mismatch is classified:
   cand-crash     the candidate dies (a signal, a timeout) where the oracle doesn't
   wrong-outcome  the status class or the panic location differs
   wrong-output   stdout differs
+  rsc-slow       rsc-host took over SLOW_S seconds (on its own, -Z time-passes) or its
+                 object has over TEXT_MAX bytes of code, or it timed out; the outcomes
+                 may agree. Saved (orig.rs and the pass times), not reduced
 and reduced (reduce.py: blocks, then lines, keeping the same class and,
 for the first three, the same message) to harness/fuzz/found/CLASS-SIG/:
 min.rs (the reproducer), orig.rs, info.txt (seed, options, the
@@ -38,6 +41,7 @@ import hashlib
 import importlib.util
 import os
 import re
+import struct
 import shutil
 import subprocess
 import sys
@@ -208,11 +212,16 @@ class Runner:
             except FileNotFoundError:
                 pass
         if cand and res["oracle_ok"]:
+            obj = os.path.join(d, "cand", name + ".o")
             try:
-                c = subprocess.run([self.rsc] + self.rsc_flags + ["--emit=obj", "-o", os.path.join(d, "cand", name + ".o"), p],
+                t0 = time.monotonic()
+                c = subprocess.run([self.rsc] + self.rsc_flags + ["--emit=obj", "-o", obj, p],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=60)
+                res["cand_time"] = time.monotonic() - t0
                 res["cand_status"] = c.returncode
                 res["cand_cerr"] = c.stderr
+                if c.returncode == 0:
+                    res["cand_text"] = text_size(obj)
             except subprocess.TimeoutExpired:
                 res["cand_status"] = 124
                 res["cand_cerr"] = "rsc-host: timeout (60 s)"
@@ -254,6 +263,62 @@ class Runner:
             return results
         finally:
             shutil.rmtree(d, ignore_errors=True)
+
+
+def text_size(obj):
+    """Bytes of code (SHF_EXECINSTR sections) in an ELF32 little-endian object, or None."""
+    try:
+        with open(obj, "rb") as f:
+            b = f.read()
+        if b[:5] != b"\x7fELF\x01":
+            return None
+        shoff, = struct.unpack_from("<I", b, 0x20)
+        shentsize, shnum = struct.unpack_from("<HH", b, 0x2e)
+        n = 0
+        for i in range(shnum):
+            _, typ, flags, _, _, size = struct.unpack_from("<IIIIII", b, shoff + i * shentsize)
+            if flags & 4 and typ != 8:  # SHF_EXECINSTR, not SHT_NOBITS
+                n += size
+        return n
+    except (OSError, struct.error):
+        return None
+
+
+SLOW_S = 5.0
+TEXT_MAX = 256 << 10
+
+
+def retime(runner, src):
+    """rsc-host on src alone, with -Z time-passes: (seconds, stderr's time: lines)."""
+    d = os.path.join(WORK, "fuzz-%d-%d-t" % (os.getpid(), int(time.time() * 1000) % 10 ** 9))
+    os.makedirs(d)
+    try:
+        p = os.path.join(d, "x.rs")
+        with open(p, "w") as f:
+            f.write(src)
+        t0 = time.monotonic()
+        try:
+            c = subprocess.run([runner.rsc] + runner.rsc_flags + ["-Z", "time-passes", "--emit=obj", "-o", os.path.join(d, "x.o"), p],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=120)
+            err = c.stderr
+        except subprocess.TimeoutExpired:
+            err = "rsc-host: timeout (120 s)"
+        return time.monotonic() - t0, "\n".join(l for l in err.splitlines() if l.startswith("time:") or "timeout" in l)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def slow(r):
+    """(rsc-slow, signature, detail) for an agreeing (or mismatching) compile that is too big or too slow, else None."""
+    if r.get("cand_status") != 0:
+        return None
+    tx, tm = r.get("cand_text"), r.get("cand_time", 0)
+    what = "%d KiB of code, %.1f s, %d KiB of source" % ((tx or 0) >> 10, tm, len(r["src"]) >> 10)
+    if tx is not None and tx > TEXT_MAX:
+        return "rsc-slow", "text", what
+    if tm > SLOW_S:
+        return "rsc-slow", "time", what
+    return None
 
 
 def oracle_result(base):
@@ -300,7 +365,19 @@ def first_error(cerr):
 
 
 def classify(r):
-    """(class, signature, detail) of one result, or (None, ...) when the outcomes agree."""
+    """(class, signature, detail) of one result, or (None, ...) when the outcomes agree.
+
+    A mismatch wins over rsc-slow (the slowness goes in its detail)."""
+    c = classify_outcome(r)
+    s = slow(r)
+    if s and c[0] in (None, "skip"):
+        return s
+    if s:
+        return c[0], c[1], "%s (and rsc-slow: %s)" % (c[2], s[2])
+    return c
+
+
+def classify_outcome(r):
     if not r["oracle_ok"]:
         return "gen-invalid", norm_msg(first_error(r["oracle_cerr"]))[:120], first_error(r["oracle_cerr"])
     if "cand_status" not in r:
@@ -311,7 +388,9 @@ def classify(r):
         if m:
             loc = re.sub(r":\d+$", "", m.group(1))
             return "rsc-crash", "%s %s" % (loc, norm_msg(m.group(2))[:80]), m.group(0)
-        if r["cand_status"] > 128 or r["cand_status"] == 124 or "error" not in cerr:
+        if r["cand_status"] == 124:
+            return "rsc-slow", "timeout", cerr.strip()
+        if r["cand_status"] > 128 or "error" not in cerr:
             return "rsc-crash", "status %d" % r["cand_status"], cerr.strip()[-300:]
         e = first_error(cerr)
         e2 = re.sub(r"^.*?: (error)", r"\1", e)
@@ -449,7 +528,7 @@ def known(cls, sig):
     """Already reduced (or, for gen-invalid, saved): only its seed is recorded."""
     d = find_dir(cls, sig)
     return any(os.path.exists(os.path.join(d, f)) for f in ("min.rs", "repro.rs")) or \
-        (cls == "gen-invalid" and os.path.exists(os.path.join(d, "orig.rs")))
+        (cls in ("gen-invalid", "rsc-slow") and os.path.exists(os.path.join(d, "orig.rs")))
 
 
 def main(argv):
@@ -469,6 +548,8 @@ def main(argv):
     ap.add_argument("--ord", action="store_true", help="PartialOrd/Ord: derives, by hand (overriding lt), PartialOrd<T>, cmp, max/min/clamp")
     ap.add_argument("--heap", action="store_true", help="String, Vec<T>, Box<T> as Drop types (with --drop)")
     ap.add_argument("--conv", action="store_true", help="Default, From/Into, ? through a From error conversion")
+    ap.add_argument("--node-max", type=int, default=None,
+                    help="nodes in one expression (gen.py NODE_MAX, 400); 0: no bound, huge functions")
     ap.add_argument("--compile-only", action="store_true",
                     help="no container: rustc and rsc-host only (rejects, rsc crashes, gen-invalid)")
     ap.add_argument("--no-known", action="store_true", help="report the known bugs (KNOWN) too")
@@ -542,8 +623,11 @@ def fuzz(a, runner):
             "" if a.drop is None else " --drop %d" % a.drop, " --qpath" if a.qpath else "",
             " --clone" if a.clone else "", " --eq" if a.eq else "", " --ord" if a.ord else "", " --heap" if a.heap else "", " --conv" if a.conv else "",
             " --known-triggers" if a.known_triggers else "", rev)
+        if a.node_max is not None:
+            opts = opts.replace(" (gen.py", " --node-max %d (gen.py" % a.node_max)
         srcs = {s: gen.Gen(s, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
-                           a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv).generate() for s in seeds}
+                           a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv,
+                           node_max=a.node_max).generate() for s in seeds}
         tb = time.time()
         for attempt in range(4):
             try:
@@ -560,6 +644,14 @@ def fuzz(a, runner):
         for s in seeds:
             c, sig, det = classify(res["s%d" % s])
             counts[c or "agree"] = counts.get(c or "agree", 0) + 1
+            if c == "rsc-slow":
+                # alone (the batch's compiles run in parallel), with the pass times for the report
+                tm, passes = retime(runner, srcs[s])
+                if sig == "time" and tm <= SLOW_S:
+                    counts["rsc-slow"] -= 1
+                    counts["agree"] = counts.get("agree", 0) + 1
+                    continue
+                det = "%s; alone %.1f s\n%s" % (det, tm, passes)
             if c is None or c in ("skip", "known", "limit"):
                 continue
             print("seed %d: %s %s | %s" % (s, c, sig, (det.splitlines() or [""])[0][:160]), flush=True)
@@ -568,7 +660,7 @@ def fuzz(a, runner):
                 print("  known: %s" % slug(c, sig))
                 continue
             minimal = None
-            if c != "gen-invalid" and not a.no_reduce and reduced < a.max_reduce:
+            if c not in ("gen-invalid", "rsc-slow") and not a.no_reduce and reduced < a.max_reduce:
                 reduced += 1
                 tr = time.time()
                 minimal = reducer.reduce(srcs[s], interesting_fn(runner, c, sig), log=lambda x: print("  " + x, flush=True))
