@@ -1,6 +1,5 @@
 //@ milestone: M5
 //@ expect: E0381,E0382
-//@ known: H: needs false edges between match arms (E0381, E0382 at 18, 26, 34, 40, 101, 116)
 // From rustc's tests/ui/nll/match-cfg-fake-edges.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
 // with its //@ directives and //~ annotations removed.
 // Test that we have enough false edges to avoid exposing the exact matching
