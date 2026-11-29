@@ -2354,6 +2354,15 @@ fn array_into_iter() {
     }
 }
 
+/// G34: an `as` target reaches a literal operand (or a negated one) only,
+/// not an operation's operands.
+#[test]
+fn cast_hint_literal_only() {
+    let ok = "fn main() { let d: i32 = 1; let _ = (3 - d) as u8; let mut e = 1; let _ = (e + 1) as u8; let l: i32 = 2; if e < l { e += 1; } }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    assert_eq!(codes("fn main() { let _ = -1 as u8; }"), ["E0600"]);
+}
+
 /// `as` between an integer and a thin raw pointer, both ways; a fat one
 /// (`*const [u8]`) is E0606, as in rustc.
 #[test]

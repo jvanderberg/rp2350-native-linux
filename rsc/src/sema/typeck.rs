@@ -1943,9 +1943,17 @@ impl<'a> Ck<'a> {
 
     fn cast(&mut self, e: ExprId, x: ExprId, ty: ast::TyId) -> TyId {
         let to = self.s.resolve_ty(self.ast, ty, self.scope, self.self_ty, self.file, Some(&mut self.inf));
-        let hint = match self.kind_of(to) {
-            Some(TyKind::Int(_)) => Some(to),
-            Some(TyKind::Float(_)) if matches!(self.ast[x].kind, ExprKind::Lit(ast::Lit { kind: LitKind::Float, .. })) => Some(to),
+        // the target is a hint to a literal operand only (`300 as u8` is a
+        // u8, `-1 as u8` E0600; rustc's ExpectCastableToType), never to an
+        // operation's
+        // operands: `(3 - d) as u8` with `d: i32` (G34)
+        let lit = match self.ast[self.peel(x)].kind {
+            ExprKind::Unary(AU::Neg, y) => self.peel(y),
+            _ => self.peel(x),
+        };
+        let hint = match (self.kind_of(to), self.ast[lit].kind) {
+            (Some(TyKind::Int(_)), ExprKind::Lit(ast::Lit { kind: LitKind::Int, .. })) => Some(to),
+            (Some(TyKind::Float(_)), ExprKind::Lit(ast::Lit { kind: LitKind::Float, .. })) => Some(to),
             _ => None,
         };
         let from = self.expr(x, hint);
