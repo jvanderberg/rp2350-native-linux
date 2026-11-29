@@ -112,11 +112,11 @@ Columns:
 | 1 | P39 | G91 | std | Iterator `max_by`, `min_by` |
 | 1 | P40 | G90 | sema | method lookup doesn't autoref to a trait impl on `&T` |
 | 1 | P41 | G92 | std | `fs::OpenOptions` (append) |
-| 1 | P43 | — | std | `Formatter::width`, `precision`, `alternate` (and `fill`, `sign_plus`): a Display impl … |
-| 1 | P44 | — | std | `f64::clamp` (and f32) |
-| 1 | P45 | — | std | `std::f64::consts` (PI, E, ..): "not supported" |
-| 1 | P46 | — | std | `to_be_bytes`/`from_be_bytes` (and the `le`/`ne` forms) |
-| 1 | P47 | — | std | slice `binary_search_by` (and `_by_key`) |
+| 1 | P43 | G81 | std | `Formatter::width`, `precision`, `alternate` (and `fill`, `sign_plus`): a Display impl … |
+| 1 | P44 | G84 | std | `f64::clamp` (and f32) |
+| 1 | P45 | G84 | std | `std::f64::consts` (PI, E, ..): "not supported" |
+| 1 | P46 | G96 | std | `to_be_bytes`/`from_be_bytes` (and the `le`/`ne` forms) |
+| 1 | P47 | G97 | std | slice `binary_search_by` (and `_by_key`) |
 | 1 | P8 | G40 | std | `str::matches`, `str::split_inclusive` |
 | 1 | R2 | G63 | sema/std | `a..`, `..b`, `..` as values (outside slicing) |
 
@@ -136,8 +136,10 @@ order: P27 G64 (high), P28 G65 (high), P33 G70, P34 G71 (after G63), P35
 G72, P30 G67, P29 G66, P31 G68, P32 G69. ICE1 is G86 (S, top of the queue); ICE2 is G88 (S, high), worked around
 in the ports with `.map(|l| l.unwrap())` and a G88 comment. Report 5/6 routing: P36 G82,
 P37 G77, P38 G89, P40 G90, P42 G93 (S); P39 G91, P41 G92, the
-RangeInclusive type name G94 (L); K1 fixed in f58bfa7 (G34). Not yet
-routed: P43–P47 (report 6).
+RangeInclusive type name G94 (L); K1 fixed in f58bfa7 (G34). Report 6 routing: P43
+G81; P44 and P45 fold into G84 (float math); P46 G96; P47 G97 (L); the
+byte string in a const joins G58; Result::as_deref joins G39. Every gap
+is now routed.
 
 Status: **open** (reported, not fixed), **flight** (fixed on a worker
 branch, not yet in the plan head), **fixed** (in the plan head).
@@ -193,10 +195,10 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P40 (G90) | sema | method lookup doesn't autoref to a trait impl on `&T` | `impl<'a> Mul for &'a M {..}` then `a.mul(&a)` gives E0599 (`&a * &a` and `Mul::mul(&a, &a)` work) | routed (G90, S) |
 | P41 (G92) | std | `fs::OpenOptions` (append) | `OpenOptions::new().create(true).append(true).open("log")` | routed (G92, L) |
 | P42 (G93) | std (minor) | `str::len` as a path (`.map(str::len)`); `str::to_string` works | `vec!["ab"].into_iter().map(str::len)` | routed (G93, S) |
-| P43 | std | `Formatter::width`, `precision`, `alternate` (and `fill`, `sign_plus`): a Display impl that honours `{:10}` or `{:#}` can't. The E0599 also names the type `rs_formatter`, not `Formatter` | `fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { let w = f.width().unwrap_or(10); .. }` | open |
-| P44 | std | `f64::clamp` (and f32) | `x.clamp(0.0, 1.0)` | open |
-| P45 | std | `std::f64::consts` (PI, E, ..): "not supported" | `std::f64::consts::PI` | open |
-| P46 | std | `to_be_bytes`/`from_be_bytes` (and the `le`/`ne` forms) | `(n as u32).to_be_bytes()`, `u32::from_be_bytes([a, b, c, d])` | open |
-| P47 | std | slice `binary_search_by` (and `_by_key`) | `v.binary_search_by(\|x\| x.cmp(&k))` | open |
+| P43 (G81) | std | `Formatter::width`, `precision`, `alternate` (and `fill`, `sign_plus`): a Display impl that honours `{:10}` or `{:#}` can't. The E0599 also names the type `rs_formatter`, not `Formatter` | `fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { let w = f.width().unwrap_or(10); .. }` | routed (G81, L) |
+| P44 (G84) | std | `f64::clamp` (and f32) | `x.clamp(0.0, 1.0)` | routed (G84, L: float math) |
+| P45 (G84) | std | `std::f64::consts` (PI, E, ..): "not supported" | `std::f64::consts::PI` | routed (G84, L: float math) |
+| P46 (G96) | std | `to_be_bytes`/`from_be_bytes` (and the `le`/`ne` forms) | `(n as u32).to_be_bytes()`, `u32::from_be_bytes([a, b, c, d])` | routed (G96, L) |
+| P47 (G97) | std | slice `binary_search_by` (and `_by_key`) | `v.binary_search_by(\|x\| x.cmp(&k))` | routed (G97, L) |
 
 Plan head: c281289.
