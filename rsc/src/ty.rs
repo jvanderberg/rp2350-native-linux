@@ -381,12 +381,37 @@ pub enum DataVal {
 pub struct SourceFile {
     /// The path as given on the command line (rustc prints it that way).
     pub name: String,
-    /// Byte offset of the start of each line.
+    /// Byte offset of the start of each line (empty for a library file
+    /// whose table stays in its .rmeta: `lib`).
     pub line_starts: Vec<u32>,
     /// Byte offset of each continuation byte of a multi-byte char, so
     /// that a column (in chars) needn't count its line (empty for a
     /// file without its source, an imported one).
     pub cont: Vec<u32>,
+    /// A library file's line starts, read when asked ([`Self::line_of`]):
+    /// std's 29 files' tables are ~38 KiB, and a compile asks for a few
+    /// panic locations in them.
+    pub lib: Option<LibLines>,
+}
+
+/// Reads a library file's line table (its record (offset, length) in the
+/// library's files section): [`SourceFile::line_of`] (line 0 at 0 if the
+/// read fails).
+pub trait LazyLines {
+    fn line_of(&self, off: u32, len: u32, at: u32) -> (u32, u32);
+}
+
+#[derive(Clone)]
+pub struct LibLines {
+    pub src: alloc::rc::Rc<dyn LazyLines>,
+    pub off: u32,
+    pub len: u32,
+}
+
+impl core::fmt::Debug for LibLines {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(f, "LibLines({}, {})", self.off, self.len)
+    }
 }
 
 impl SourceFile {
@@ -400,7 +425,20 @@ impl SourceFile {
                 cont.push(i as u32);
             }
         }
-        SourceFile { name, line_starts, cont }
+        SourceFile { name, line_starts, cont, lib: None }
+    }
+
+    /// The 0-based line holding byte `at`, and the offset it starts at.
+    pub fn line_of(&self, at: u32) -> (u32, u32) {
+        let ls = &self.line_starts;
+        if let (Some(l), true) = (&self.lib, ls.is_empty()) {
+            return l.src.line_of(l.off, l.len, at);
+        }
+        let i = match ls.binary_search(&at) {
+            Ok(i) => i,
+            Err(i) => i.max(1) - 1,
+        };
+        (i as u32, ls.get(i).copied().unwrap_or(0))
     }
     /// 1-based line and column (columns count chars, as rustc's do;
     /// `src` is the file's source, which `new` was given).

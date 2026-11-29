@@ -368,11 +368,8 @@ impl<'t> Cx<'t> {
                 return sf.line_col(src, at);
             }
         }
-        let line = match sf.line_starts.binary_search(&at) {
-            Ok(i) => i,
-            Err(i) => i.max(1) - 1,
-        };
-        (line as u32 + 1, at - sf.line_starts.get(line).copied().unwrap_or(0) + 1)
+        let (line, start) = sf.line_of(at);
+        (line + 1, at - start + 1)
     }
 
     /// Words of each argument and where they go.

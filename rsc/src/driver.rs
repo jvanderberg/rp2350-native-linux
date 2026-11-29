@@ -746,11 +746,8 @@ impl DiagFiles<'_> {
             let (l, c) = line_col(src, at);
             return (&sf.name, l, c);
         }
-        let line = match sf.line_starts.binary_search(&at) {
-            Ok(k) => k,
-            Err(k) => k.max(1) - 1,
-        };
-        (&sf.name, line as u64 + 1, (at - sf.line_starts.get(line).copied().unwrap_or(0)) as u64 + 1)
+        let (line, start) = sf.line_of(at);
+        (&sf.name, line as u64 + 1, (at - start) as u64 + 1)
     }
 }
 
@@ -1435,6 +1432,15 @@ mod tests {
             assert_eq!(alloc::format!("{:?}", t2.fns[i]), alloc::format!("{:?}", tcx.fns[i]));
         }
         assert!(!t2.fns.load_failed());
+        // and the files' line tables read when asked, the same as all at once
+        assert_eq!(t2.files.len(), tcx.files.len());
+        for (a, b) in tcx.files.iter().zip(&t2.files) {
+            assert!(b.line_starts.is_empty() && b.lib.is_some() && a.lib.is_none());
+            let end = a.line_starts.last().copied().unwrap_or(0) + 3;
+            for at in (0..end).step_by(97).chain(a.line_starts.iter().flat_map(|&s| [s, s.saturating_sub(1)])) {
+                assert_eq!(b.line_of(at), a.line_of(at), "{} at {at}", a.name);
+            }
+        }
         // meta::StdLib over it, into a crate that has a fn already (ids move)
         let mut lib = crate::meta::StdLib::open(f.data[1].clone()).unwrap();
         let (mut tcx, mut sy) = (crate::ty::Tcx::new(), crate::syntax::intern::Interner::new());
