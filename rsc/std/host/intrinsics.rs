@@ -149,3 +149,174 @@ pub fn panic_unwrap_err_ok<T: Debug>(ok: &T) -> ! {
 pub fn panic_expect_err<E: Debug>(msg: &str, err: &E) -> ! {
     panic!("{}: {:?}", msg, err)
 }
+
+// ---- 3.5.2: files, stdin/stdout/stderr, args (rsrt's sys.c on libc) ----
+//
+// The same contract: n >= 0, or -errno. The errno numbers are the host's
+// (macOS's differ from Linux's from 35 on), so host checks use the ones
+// both share.
+
+mod libc {
+    extern "C" {
+        pub fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
+        pub fn write(fd: i32, buf: *const u8, n: usize) -> isize;
+        pub fn open(path: *const u8, flags: i32, ...) -> i32;
+        pub fn close(fd: i32) -> i32;
+        pub fn unlink(path: *const u8) -> i32;
+        pub fn strerror(code: i32) -> *const u8;
+        pub fn strlen(s: *const u8) -> usize;
+        #[cfg(target_os = "macos")]
+        pub fn __error() -> *mut i32;
+        #[cfg(target_os = "linux")]
+        pub fn __errno_location() -> *mut i32;
+    }
+    #[cfg(target_os = "macos")]
+    pub const FLAGS: [i32; 3] = [0x1000000, 0x1000000 | 1 | 0x200 | 0x400, 0x1000000 | 1 | 0x200 | 0x8];
+    #[cfg(target_os = "linux")]
+    pub const FLAGS: [i32; 3] = [0x80000, 0x80000 | 1 | 0x40 | 0x200, 0x80000 | 1 | 0x40 | 0x400];
+}
+
+fn errno() -> i32 {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        *libc::__error()
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        *libc::__errno_location()
+    }
+}
+
+fn eintr() -> i32 {
+    4
+}
+
+/// A C string of `path` (no NUL inside: std-lite checks first).
+fn c_path(path: *const u8, len: usize) -> alloc::vec::Vec<u8> {
+    let mut v = alloc::vec::Vec::with_capacity(len + 1);
+    v.extend_from_slice(unsafe { core::slice::from_raw_parts(path, len) });
+    v.push(0);
+    v
+}
+
+fn std_err(e: std::io::Error) -> i32 {
+    -e.raw_os_error().unwrap_or(5)
+}
+
+pub unsafe fn rs_read(fd: i32, p: *mut u8, n: usize) -> i32 {
+    loop {
+        let r = unsafe { libc::read(fd, p, n) };
+        if r >= 0 {
+            return r as i32;
+        }
+        if errno() != eintr() {
+            return -errno();
+        }
+    }
+}
+
+pub unsafe fn rs_write_fd(fd: i32, p: *const u8, n: usize) -> i32 {
+    let mut done = 0;
+    while done < n {
+        let r = unsafe { libc::write(fd, p.add(done), n - done) };
+        if r >= 0 {
+            done += r as usize;
+        } else if errno() != eintr() {
+            return -errno();
+        }
+    }
+    n as i32
+}
+
+pub unsafe fn rs_open(path: *const u8, len: usize, mode: u32) -> i32 {
+    let c = c_path(path, len);
+    loop {
+        let r = unsafe { libc::open(c.as_ptr(), libc::FLAGS[mode as usize], 0o666u32) };
+        if r >= 0 {
+            return r;
+        }
+        if errno() != eintr() {
+            return -errno();
+        }
+    }
+}
+
+pub fn rs_close(fd: i32) -> i32 {
+    if unsafe { libc::close(fd) } < 0 { -errno() } else { 0 }
+}
+
+pub unsafe fn rs_unlink(path: *const u8, len: usize) -> i32 {
+    let c = c_path(path, len);
+    if unsafe { libc::unlink(c.as_ptr()) } < 0 { -errno() } else { 0 }
+}
+
+/// std's own stdin buffer (which stays put between calls).
+pub unsafe fn rs_stdin_fill(len: *mut usize) -> *const u8 {
+    use std::io::BufRead;
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    match lock.fill_buf() {
+        Ok(b) => {
+            unsafe { *len = b.len() };
+            b.as_ptr()
+        }
+        Err(e) => {
+            unsafe { *len = -std_err(e) as usize };
+            core::ptr::null()
+        }
+    }
+}
+
+pub fn rs_stdin_consume(n: usize) {
+    use std::io::BufRead;
+    std::io::stdin().lock().consume(n)
+}
+
+/// Into std's stdout, which print! shares.
+pub unsafe fn rs_stdout_write(p: *const u8, n: usize) -> i32 {
+    use std::io::Write;
+    let b = unsafe { core::slice::from_raw_parts(p, n) };
+    match std::io::stdout().write_all(b) {
+        Ok(()) => n as i32,
+        Err(e) => std_err(e),
+    }
+}
+
+pub fn rs_stdout_try_flush() -> i32 {
+    use std::io::Write;
+    match std::io::stdout().flush() {
+        Ok(()) => 0,
+        Err(e) => std_err(e),
+    }
+}
+
+pub unsafe fn rs_stderr_write(p: *const u8, n: usize) -> i32 {
+    use std::io::Write;
+    let b = unsafe { core::slice::from_raw_parts(p, n) };
+    match std::io::stderr().write_all(b) {
+        Ok(()) => n as i32,
+        Err(e) => std_err(e),
+    }
+}
+
+fn argv() -> &'static [alloc::vec::Vec<u8>] {
+    use std::os::unix::ffi::OsStringExt;
+    static ARGS: std::sync::OnceLock<alloc::vec::Vec<alloc::vec::Vec<u8>>> = std::sync::OnceLock::new();
+    ARGS.get_or_init(|| std::env::args_os().map(|a| a.into_vec()).collect())
+}
+
+pub fn rs_args_len() -> usize {
+    argv().len()
+}
+
+pub unsafe fn rs_arg(i: usize, len: *mut usize) -> *const u8 {
+    let a = &argv()[i];
+    unsafe { *len = a.len() };
+    a.as_ptr()
+}
+
+pub unsafe fn rs_strerror(code: i32, len: *mut usize) -> *const u8 {
+    let p = unsafe { libc::strerror(code) };
+    unsafe { *len = libc::strlen(p) };
+    p
+}

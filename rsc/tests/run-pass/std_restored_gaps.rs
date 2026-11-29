@@ -1,6 +1,7 @@
 //@ milestone: M6
 //@ std-lite: oracle-only
-// What std-lite has back now that G1, G11, G15, G16 and G20 are fixed:
+// What std-lite has back now that G1, G11, G15, G16, G19, G20 and G26
+// are fixed (FilterMap's DoubleEnded, `for` over an adapter):
 // `&mut I` is an Iterator and `by_ref` returns `&mut Self` (G11),
 // `&mut H` is a Hasher (G11), FromIterator and Extend take any
 // IntoIterator (G1), RefCell's clone through `.clone()` on a Ref (G15),
@@ -57,15 +58,19 @@ fn main() {
     let mut r = v.iter();
     let mut seen = 0;
     for x in &mut r {
-        // (the annotation: rsc's `for` doesn't yet type `x` through the
-        // projection, G26)
-        let x: &i32 = x;
         seen += x;
         if *x == 3 {
             break;
         }
     }
     println!("{} {:?} {:?}", seen, r.next_back(), (&mut r).len());
+    let mut w = 0;
+    for y in v.iter().take(3).rev() {
+        w = w * 10 + *y;
+    }
+    let mut odd: Vec<i32> = v.iter().filter_map(|x| if *x % 2 == 1 { Some(*x * 10) } else { None }).rev().collect();
+    odd.push(w);
+    println!("{:?}", odd);
     let mut l = Last { left: 3 };
     let m = &mut l;
     println!("{:?} {:?}", m.next(), m.last());

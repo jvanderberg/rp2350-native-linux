@@ -1,0 +1,19 @@
+NotFound: entity not found
+PermissionDenied: permission denied
+WouldBlock: operation would block
+InvalidInput: invalid input parameter
+UnexpectedEof: unexpected end of file
+Other: other error
+OutOfMemory: out of memory
+broken pipe | Kind(BrokenPipe) | None
+No such file or directory (os error 2) | NotFound | Some(2)
+Os { code: 13, kind: PermissionDenied, message: "Permission denied" }
+Ok(42) Err(InvalidData)
+2 ()
+[49, 43, 50, 61, 51]
+WriteZero: failed to write whole buffer
+InvalidData stream did not contain valid UTF-8 "kept"
+Ok(2)
+[79, 78, 69, 10, 84, 87, 79, 10] Ok("three\n")
+Err(InvalidData) ""
+Ok(5) "next\n"

@@ -1,0 +1,15 @@
+"hello\nworld\n"
+[0, 1, 255]
+"line 1"
+"line 2"
+"line 3"
+5 [108, 105, 110, 101, 32]
+"1\nline 2\r\nline 3"
+truncated ""
+err NotFound / No such file or directory (os error 2) / Some(2) / Os { code: 2, kind: NotFound, message: "No such file or directory" }
+err NotFound / No such file or directory (os error 2) / Some(2) / Os { code: 2, kind: NotFound, message: "No such file or directory" }
+err NotFound / No such file or directory (os error 2) / Some(2) / Os { code: 2, kind: NotFound, message: "No such file or directory" }
+err InvalidInput / file name contained an unexpected NUL byte / None / Error { kind: InvalidInput, message: "file name contained an unexpected NUL byte" }
+err InvalidData / stream did not contain valid UTF-8 / None / Error { kind: InvalidData, message: "stream did not contain valid UTF-8" }
+ok [255, 97]
+true

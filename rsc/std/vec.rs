@@ -26,6 +26,18 @@ fn capacity_overflow() -> ! {
     panic!("capacity overflow")
 }
 
+/// `[T; N]`'s by-value IntoIterator (S's G3a: a `vec::IntoIter`): a Vec of
+/// the `n` items at `p`, moved out (the caller doesn't drop the array).
+#[doc(hidden)]
+pub unsafe fn __from_array<T>(p: *const T, n: usize) -> Vec<T> {
+    let mut v = Vec::with_capacity(n);
+    for i in 0..n {
+        unsafe { ptr_write(ptr_add(v.ptr, i), ptr_read(ptr_add(p as *mut T, i) as *const T)) };
+    }
+    v.len = n;
+    v
+}
+
 impl<T> Vec<T> {
     pub fn new() -> Vec<T> {
         let cap = if size_of::<T>() == 0 { usize::MAX } else { 0 };
@@ -497,6 +509,12 @@ impl<T> Vec<T> {
         if size == 1 { 8 } else if size <= 1024 { 4 } else { 1 }
     }
 
+    /// alloc's extend_trusted: each item pushed, through for_each (so
+    /// through fold, as alloc's; room is already made).
+    fn extend_trusted<I: Iterator<Item = T>>(&mut self, iter: I) {
+        iter.for_each(|x: T| self.push(x));
+    }
+
     /// alloc's extend_desugared: a push of each item, with room for
     /// size_hint's lower bound plus one each time it's full.
     fn extend_desugared<I: Iterator<Item = T>>(&mut self, iter: I) {
@@ -524,9 +542,7 @@ impl<T> FromIterator<T> for Vec<T> {
                 None => capacity_overflow(),
             };
             let mut v = Vec::with_capacity(n);
-            while let Some(x) = it.next() {
-                v.push(x);
-            }
+            v.extend_trusted(it);
             return v;
         }
         let first = match it.next() {
@@ -546,14 +562,12 @@ impl<T> FromIterator<T> for Vec<T> {
 impl<T> Extend<T> for Vec<T> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
         if <I::IntoIter as Iterator>::__rsc_spec() & 1 != 0 {
-            let mut it = iter.into_iter();
+            let it = iter.into_iter();
             match it.size_hint().1 {
                 Some(n) => self.reserve(n),
                 None => capacity_overflow(),
             }
-            while let Some(x) = it.next() {
-                self.push(x);
-            }
+            self.extend_trusted(it);
         } else {
             self.extend_desugared(iter.into_iter());
         }
