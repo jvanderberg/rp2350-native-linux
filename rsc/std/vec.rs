@@ -8,6 +8,7 @@ use super::intrinsics::{align_of, panic_bounds, ptr_add, ptr_read, ptr_write, rs
 use super::intrinsics::{slice_from_raw_parts, slice_from_raw_parts_mut};
 use super::mem::drop;
 use super::option::Option::{self, None, Some};
+use super::clone::Clone;
 
 pub struct Vec<T> {
     ptr: *mut T,
@@ -264,5 +265,20 @@ impl<T> Drop for Vec<T> {
     fn drop(&mut self) {
         self.truncate(0);
         unsafe { rs_dealloc(self.ptr as *mut u8, self.cap * size_of::<T>(), align_of::<T>()) }
+    }
+}
+
+impl<T: Clone> Clone for Vec<T> {
+    /// Each element cloned in order, into a Vec of capacity `len` (std's
+    /// `<[T]>::to_vec`).
+    fn clone(&self) -> Vec<T> {
+        let mut v = Vec::with_capacity(self.len);
+        let mut i = 0;
+        while i < self.len {
+            let x = unsafe { &*self.at(i) };
+            v.push(x.clone());
+            i += 1;
+        }
+        v
     }
 }

@@ -5,14 +5,15 @@
 #
 # The programs are rsc's M5 std corpus, rsc/tests/run-pass/std_*.rs, plus
 # the oracle-only ones here. Each NAME.rs is an ordinary Rust program (no inner attributes, no
-# `?`, `vec!`, `format!` or iterators: what M5's rsc will have). It is built
+# `?`, `format!` or iterators: what M5's rsc will have; `vec!` is std-lite's,
+# std/host/lib.rs's, as rsc lowers it). It is built
 # twice with the pinned rustc (rust-toolchain.toml), edition 2021,
 # overflow checks on, panic=unwind:
 #   1. the oracle: as it is, against real std;
 #   2. the candidate: against std-lite (rsc/std/host/lib.rs, the crate
 #      `stdlite`), through a wrapper that glob-imports stdlite::prelude
 #      (which shadows std's prelude: Vec, String, Box, Option, Result,
-#      drop) and include!s the program. The wrapper also checks at exit
+#      drop) and stdlite's `vec!`, and include!s the program. The wrapper also checks at exit
 #      that no std-lite heap block is still live (the shim's table also
 #      catches double frees and size mismatches as panics).
 # A program marked `//@ std-lite: oracle-only` (one that, under rustc,
@@ -72,6 +73,8 @@ for n in "${names[@]}"; do
 extern crate stdlite;
 #[allow(unused_imports)]
 use stdlite::prelude::*;
+#[allow(unused_imports)]
+use stdlite::vec;
 include!("$src");
 
 extern "C" {
