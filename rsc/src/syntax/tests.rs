@@ -1226,6 +1226,18 @@ pub fn kitchen_sink(mut v: Vec<u32>, s: &str) -> Result<u32, Str> {
 }
 "##;
 
+/// Outer attributes on a block's tail, a struct literal's field and an
+/// expression are kept and printed (F's report: they were parsed and
+/// dropped, so the round trip's texts differed).
+#[test]
+fn round_trip_expr_attrs() {
+    round_trip("tail", b"fn f() {\n    #[cfg(x)]\n    g()\n}\n");
+    round_trip("field", b"struct S { a: u8 }\nfn f() -> S { S {\n    #[cfg(x)]\n    a: 1,\n} }\n");
+    round_trip("ok", b"fn f() {\n    #[cfg(x)]\n    if true {}\n    g();\n}\n");
+    round_trip("expr", b"fn f() { let x = #[allow(unused)] 1 + 2; }\n");
+    round_trip("shorthand", b"struct S { a: u8 }\nfn f(a: u8) -> S { S { #[cfg(x)] a } }\n");
+}
+
 #[test]
 fn round_trip_grammar_sample() {
     let printed = round_trip("sample", GRAMMAR_SAMPLE.as_bytes());

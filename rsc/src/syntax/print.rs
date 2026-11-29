@@ -910,6 +910,11 @@ impl Printer {
     }
 
     pub fn expr(&mut self, a: &Ast, sy: &Interner, src: &[u8], e: ExprId) {
+        for &(at, l) in a.expr_attrs.iter() {
+            if at == e {
+                self.attrs_inline(a, sy, src, l);
+            }
+        }
         let x = a[e];
         match x.kind {
             ExprKind::Lit(_) => self.w(text(src, x.sp)),
@@ -1155,6 +1160,7 @@ impl Printer {
                 for f in a.list(fields) {
                     self.w(if first { " " } else { ", " });
                     first = false;
+                    self.attrs_inline(a, sy, src, f.attrs);
                     self.member(sy, f.name);
                     if !f.shorthand {
                         self.w(": ");
