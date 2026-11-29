@@ -1985,3 +1985,33 @@ fn intrs_by_discriminant() {
         assert_eq!(last, i == INTRS.len() - 1, "{:?}", k);
     }
 }
+
+/// Constant `*`, `/` and `%` are 64-bit (each operand in its type's range):
+/// u64's whole range, and an overflow (`i64::MIN % -1` too, as rustc) an
+/// error. Comparisons are one `partial_cmp`: NaN is unequal to itself.
+#[test]
+fn const_mul_div_rem_64() {
+    for src in [
+        "const X: i64 = -9223372036854775807 - 1; const Y: i64 = X % -1; fn main() { let _ = Y; }",
+        "const X: i64 = -9223372036854775807 - 1; const Y: i64 = X / -1; fn main() { let _ = Y; }",
+        "const Y: u64 = 4294967296 * 4294967296; fn main() { let _ = Y; }",
+        "const Y: i64 = 3037000500 * 3037000500; fn main() { let _ = Y; }",
+        "const Y: u8 = 16 * 16; fn main() { let _ = Y; }",
+    ] {
+        assert_eq!(codes(src), ["E0080"], "{src}");
+    }
+    let (c, d) = run("static A: u64 = 18446744073709551615 / 3;
+static B: u64 = 18446744073709551615 % 1000;
+static C: u64 = 4294967296 * 4294967295;
+static D: i64 = -9223372036854775807 / -1;
+static E: i8 = -128 / 2;
+static F: i32 = -7 % 3;
+static G: bool = (0.0f64 / 0.0) == (0.0f64 / 0.0);
+static H: bool = (0.0f64 / 0.0) != 1.0 && 'a' < 'b' && true > false && !(1.5f32 >= 2.0) && 3u8 <= 3;
+fn main() { let _ = (&A, &B, &C, &D, &E, &F, &G, &H); }");
+    let c = c.unwrap_or_else(|| panic!("{}", show(&d)));
+    use crate::ty::{DataDef, DataVal};
+    let vals: Vec<&DataVal> = c.tcx.data.iter().filter_map(|x| match x { DataDef::Static { val, .. } => Some(val), _ => None }).collect();
+    let want = [6148914691236517205u64, 615, 18446744069414584320, 9223372036854775807, 0xc0, 0xffff_ffff, 0, 1];
+    assert_eq!(vals, want.iter().map(|&v| DataVal::Int(v)).collect::<Vec<_>>().iter().collect::<Vec<_>>());
+}

@@ -166,11 +166,16 @@ impl Sema {
         let cx = Cx { scope, self_ty, file };
         let (v, t) = self.ev(ast, e, &cx, Some(ty))?;
         if t != ty {
-            let m = cat(&["mismatched types: expected `", &self.ty_str(ty), "`, found `", &self.ty_str(t), "`"]);
-            self.error(file, ast[e].sp, Some("E0308"), m);
+            self.const_mismatch(file, ast[e].sp, ty, t);
             return None;
         }
         Some(v)
+    }
+
+    #[inline(never)]
+    fn const_mismatch(&mut self, file: FileId, sp: Sp, exp: TyId, found: TyId) {
+        let m = cat(&["mismatched types: expected `", &self.ty_str(exp), "`, found `", &self.ty_str(found), "`"]);
+        self.error(file, sp, Some("E0308"), m);
     }
 
     fn cerr(&mut self, cx: &Cx, sp: Sp, msg: &str) -> Option<(CVal, TyId)> {
@@ -201,8 +206,12 @@ impl Sema {
                 // `-128i8`: the literal may be one past the maximum
                 self.const_neg = op == AU::Neg && matches!(ast[x].kind, ExprKind::Lit(_));
                 let (v, t) = self.ev(ast, x, cx, exp)?;
-                match (op, v, self.kind(t).clone()) {
-                    (AU::Neg, CVal::Int(v), TyKind::Int(it)) if it.signed() => {
+                let ti = match *self.kind(t) {
+                    TyKind::Int(it) => Some(it),
+                    _ => None,
+                };
+                match (op, v, ti) {
+                    (AU::Neg, CVal::Int(v), Some(it)) if it.signed() => {
                         let r = -v;
                         if r > int_range(it).1 {
                             return self.cerr(cx, sp, "attempt to negate with overflow");
@@ -211,7 +220,7 @@ impl Sema {
                     }
                     (AU::Neg, CVal::Float(f), _) => Some((CVal::Float(-f), t)),
                     (AU::Not, CVal::Bool(b), _) => Some((CVal::Bool(!b), t)),
-                    (AU::Not, CVal::Int(v), TyKind::Int(it)) => Some((CVal::Int(wrap(!v, it)), t)),
+                    (AU::Not, CVal::Int(v), Some(it)) => Some((CVal::Int(wrap(!v, it)), t)),
                     _ => {
                         let m = cat(&["cannot apply this unary operator to type `", &self.ty_str(t), "`"]);
                         self.error(cx.file, sp, Some("E0600"), m);
@@ -227,7 +236,13 @@ impl Sema {
                     _ => None,
                 };
                 let (v, from) = self.ev(ast, x, cx, hint)?;
-                let r = match (v, self.kind(to).clone()) {
+                let tk = match *self.kind(to) {
+                    TyKind::Int(it) => TyKind::Int(it),
+                    TyKind::Float(f) => TyKind::Float(f),
+                    TyKind::Char => TyKind::Char,
+                    _ => TyKind::Never,
+                };
+                let r = match (v, tk) {
                     (CVal::Int(v), TyKind::Int(it)) => CVal::Int(wrap(v, it)),
                     (CVal::Bool(b), TyKind::Int(it)) => CVal::Int(wrap(b as i128, it)),
                     (CVal::Char(c), TyKind::Int(it)) => CVal::Int(wrap(c as i128, it)),
@@ -308,8 +323,8 @@ impl Sema {
             }
             ExprKind::Tuple(l) => {
                 let xs: Vec<ast::ExprId> = ast.list(l).to_vec();
-                let exps: Vec<TyId> = match exp.map(|t| self.kind(t).clone()) {
-                    Some(TyKind::Tuple(ts)) if ts.len() == xs.len() => ts,
+                let exps: Vec<TyId> = match exp.map(|t| self.kind(t)) {
+                    Some(TyKind::Tuple(ts)) if ts.len() == xs.len() => ts.clone(),
                     _ => Vec::new(),
                 };
                 let mut vals = Vec::new();
@@ -324,8 +339,8 @@ impl Sema {
             }
             ExprKind::Array(l) => {
                 let xs: Vec<ast::ExprId> = ast.list(l).to_vec();
-                let mut el = match exp.map(|t| self.kind(t).clone()) {
-                    Some(TyKind::Array(t, _)) => Some(t),
+                let mut el = match exp.map(|t| self.kind(t)) {
+                    Some(&TyKind::Array(t, _)) => Some(t),
                     _ => None,
                 };
                 let mut vals = Vec::new();
@@ -345,8 +360,8 @@ impl Sema {
                 Some((CVal::Agg(vals), t))
             }
             ExprKind::Repeat(x, n) => {
-                let el = match exp.map(|t| self.kind(t).clone()) {
-                    Some(TyKind::Array(t, _)) => Some(t),
+                let el = match exp.map(|t| self.kind(t)) {
+                    Some(&TyKind::Array(t, _)) => Some(t),
                     _ => None,
                 };
                 let (v, t) = self.ev(ast, x, cx, el)?;
@@ -400,8 +415,8 @@ impl Sema {
                 Some((if let Some(v) = var { CVal::Variant(v, vals) } else { CVal::Agg(vals) }, t))
             }
             ExprKind::Ref(ast::Mutability::Not, x) => {
-                let inner = match exp.map(|t| self.kind(t).clone()) {
-                    Some(TyKind::Ref(_, t)) => Some(t),
+                let inner = match exp.map(|t| self.kind(t)) {
+                    Some(&TyKind::Ref(_, t)) => Some(t),
                     _ => None,
                 };
                 let (v, t) = self.ev(ast, x, cx, inner)?;
@@ -415,8 +430,12 @@ impl Sema {
                 let (bv, bt) = self.ev(ast, base, cx, None)?;
                 let usz = self.p.usize_;
                 let (iv, _) = self.ev(ast, idx, cx, Some(usz))?;
-                match (bv, iv, self.kind(bt).clone()) {
-                    (CVal::Agg(vs), CVal::Int(i), TyKind::Array(el, _)) => match vs.get(i as usize) {
+                let el = match *self.kind(bt) {
+                    TyKind::Array(el, _) => Some(el),
+                    _ => None,
+                };
+                match (bv, iv, el) {
+                    (CVal::Agg(vs), CVal::Int(i), Some(el)) => match vs.get(i as usize) {
                         Some(v) => Some((v.clone(), el)),
                         None => self.cerr(cx, sp, "index out of bounds"),
                     },
@@ -428,16 +447,15 @@ impl Sema {
             }
             ExprKind::Field(base, m) => {
                 let (bv, bt) = self.ev(ast, base, cx, None)?;
-                let (idx, ft) = match (m, self.kind(bt).clone()) {
-                    (ast::Member::Index(i), TyKind::Tuple(ts)) if (i as usize) < ts.len() => (i as usize, ts[i as usize]),
-                    (ast::Member::Named(n), TyKind::Adt(a, args)) if self.tcx.adt(a).kind == AdtKind::Struct => {
-                        match self.tcx.adt(a).variants[0].fields.iter().position(|f| f.name == Some(n)) {
-                            Some(i) => (i, self.tcx.field_ty(a, &args, 0, i as u32)),
-                            None => return self.cerr(cx, sp, "no such field"),
-                        }
+                let f = match (m, self.kind(bt)) {
+                    (ast::Member::Index(i), TyKind::Tuple(ts)) => ts.get(i as usize).map(|&t| (i as usize, t)),
+                    (ast::Member::Named(n), &TyKind::Adt(a, ref args)) if self.tcx.adt(a).kind == AdtKind::Struct => {
+                        let args = args.clone();
+                        self.tcx.adt(a).variants[0].fields.iter().position(|f| f.name == Some(n)).map(|i| (i, self.tcx.field_ty(a, &args, 0, i as u32)))
                     }
-                    _ => return self.cerr(cx, sp, "no such field"),
+                    _ => None,
                 };
+                let Some((idx, ft)) = f else { return self.cerr(cx, sp, "no such field") };
                 match bv {
                     CVal::Agg(vs) => Some((vs[idx].clone(), ft)),
                     _ => None,
@@ -459,8 +477,7 @@ impl Sema {
         let exp = if self.mentions_unknown(declared, targs) { None } else { Some(self.tcx.subst(declared, targs)) };
         let (val, t) = self.ev(ast, x, cx, exp)?;
         if let Some(e) = exp.filter(|&e| e != t) {
-            let m = cat(&["mismatched types: expected `", &self.ty_str(e), "`, found `", &self.ty_str(t), "`"]);
-            self.error(cx.file, ast[x].sp, Some("E0308"), m);
+            self.const_mismatch(cx.file, ast[x].sp, e, t);
             return None;
         }
         self.fill_args(declared, t, targs);
@@ -506,7 +523,11 @@ impl Sema {
     /// A literal's value; `neg`: under a unary `-`.
     fn ev_lit(&mut self, l: ast::Lit, sp: Sp, cx: &Cx, exp: Option<TyId>, neg: bool) -> Option<(CVal, TyId)> {
         let text: Vec<u8> = self.lit_text(cx.file, sp).to_vec();
-        let exp_kind = exp.filter(|t| !crate::sema::infer::is_var(*t)).map(|t| self.kind(t).clone());
+        let exp_kind = match exp.filter(|t| !crate::sema::infer::is_var(*t)).map(|t| self.kind(t)) {
+            Some(&TyKind::Int(it)) => TyKind::Int(it),
+            Some(&TyKind::Float(f)) => TyKind::Float(f),
+            _ => TyKind::Never,
+        };
         match l.kind {
             LitKind::Int if matches!(l.suffix, Suffix::F32 | Suffix::F64) => {
                 let (t, f) = if l.suffix == Suffix::F32 {
@@ -520,7 +541,7 @@ impl Sema {
                 let it = match suffix_int(l.suffix) {
                     Some(it) => it,
                     None => match exp_kind {
-                        Some(TyKind::Int(it)) => it,
+                        TyKind::Int(it) => it,
                         _ if matches!(l.suffix, Suffix::U128 | Suffix::I128) => {
                             self.unsupported(cx.file, sp, "a 128-bit integer");
                             return None;
@@ -543,7 +564,7 @@ impl Sema {
             LitKind::Float => {
                 let t = match (l.suffix, exp_kind) {
                     (Suffix::F32, _) => self.p.f32_,
-                    (Suffix::None, Some(TyKind::Float(FloatTy::F32))) => self.p.f32_,
+                    (Suffix::None, TyKind::Float(FloatTy::F32)) => self.p.f32_,
                     _ => self.p.f64_,
                 };
                 // an f32 is rounded once, to f32 (not to f64, then to f32)
@@ -574,11 +595,32 @@ impl Sema {
         let (va, ta) = self.ev(ast, a, cx, if cmp || logic { None } else { exp })?;
         let (vb, tb) = self.ev(ast, b, cx, if shift { None } else { Some(ta) })?;
         if !shift && ta != tb {
-            let m = cat(&["mismatched types: expected `", &self.ty_str(ta), "`, found `", &self.ty_str(tb), "`"]);
-            self.error(cx.file, ast[b].sp, Some("E0308"), m);
+            self.const_mismatch(cx.file, ast[b].sp, ta, tb);
             return None;
         }
         let bt = self.p.bool_;
+        if cmp {
+            use core::cmp::Ordering::*;
+            let ord = match (&va, &vb) {
+                (CVal::Int(x), CVal::Int(y)) => x.partial_cmp(y),
+                (CVal::Float(x), CVal::Float(y)) => x.partial_cmp(y),
+                (CVal::Bool(x), CVal::Bool(y)) => x.partial_cmp(y),
+                (CVal::Char(x), CVal::Char(y)) => x.partial_cmp(y),
+                _ => {
+                    self.unsupported(cx.file, sp, "this operation in a constant");
+                    return None;
+                }
+            };
+            let r = match op {
+                AB::Eq => ord == Some(Equal),
+                AB::Ne => ord != Some(Equal),
+                AB::Lt => ord == Some(Less),
+                AB::Le => matches!(ord, Some(Less | Equal)),
+                AB::Gt => ord == Some(Greater),
+                _ => matches!(ord, Some(Greater | Equal)),
+            };
+            return Some((CVal::Bool(r), bt));
+        }
         match (va, vb) {
             (CVal::Int(x), CVal::Int(y)) => {
                 let TyKind::Int(it) = *self.kind(ta) else { return None };
@@ -586,12 +628,19 @@ impl Sema {
                 let r = match op {
                     AB::Add => x + y,
                     AB::Sub => x - y,
-                    AB::Mul => x.checked_mul(y).unwrap_or(i128::MAX),
-                    AB::Div | AB::Rem => {
-                        if y == 0 {
+                    AB::Mul | AB::Div | AB::Rem => {
+                        if y == 0 && op != AB::Mul {
                             return self.cerr(cx, sp, "attempt to divide by zero");
                         }
-                        if op == AB::Div { x / y } else { x % y }
+                        // in 64 bits: each operand is in its type's range
+                        let r = if it.signed() {
+                            let (a, b) = (x as i64, y as i64);
+                            match op { AB::Mul => a.checked_mul(b), AB::Div => a.checked_div(b), _ => a.checked_rem(b) }.map(|v| v as i128)
+                        } else {
+                            let (a, b) = (x as u64, y as u64);
+                            match op { AB::Mul => a.checked_mul(b), AB::Div => a.checked_div(b), _ => a.checked_rem(b) }.map(|v| v as i128)
+                        };
+                        r.unwrap_or(i128::MAX)
                     }
                     AB::BitAnd => wrap(x & y, it),
                     AB::BitOr => wrap(x | y, it),
@@ -603,13 +652,7 @@ impl Sema {
                         }
                         if op == AB::Shl { wrap(x << y, it) } else { x >> y }
                     }
-                    AB::Eq => return Some((CVal::Bool(x == y), bt)),
-                    AB::Ne => return Some((CVal::Bool(x != y), bt)),
-                    AB::Lt => return Some((CVal::Bool(x < y), bt)),
-                    AB::Le => return Some((CVal::Bool(x <= y), bt)),
-                    AB::Gt => return Some((CVal::Bool(x > y), bt)),
-                    AB::Ge => return Some((CVal::Bool(x >= y), bt)),
-                    AB::And | AB::Or => return self.cerr(cx, sp, "`&&` on integers"),
+                    _ => return self.cerr(cx, sp, "`&&` on integers"),
                 };
                 if r < lo || r > hi {
                     return self.cerr(cx, sp, "attempt to compute with overflow");
@@ -624,12 +667,6 @@ impl Sema {
                     AB::Mul => x * y,
                     AB::Div => x / y,
                     AB::Rem => x % y,
-                    AB::Eq => return Some((CVal::Bool(x == y), bt)),
-                    AB::Ne => return Some((CVal::Bool(x != y), bt)),
-                    AB::Lt => return Some((CVal::Bool(x < y), bt)),
-                    AB::Le => return Some((CVal::Bool(x <= y), bt)),
-                    AB::Gt => return Some((CVal::Bool(x > y), bt)),
-                    AB::Ge => return Some((CVal::Bool(x >= y), bt)),
                     _ => return self.cerr(cx, sp, "this operator on floats"),
                 };
                 Some((CVal::Float(if f32_ { r as f32 as f64 } else { r }), ta))
@@ -638,24 +675,8 @@ impl Sema {
                 let r = match op {
                     AB::And | AB::BitAnd => x & y,
                     AB::Or | AB::BitOr => x | y,
-                    AB::BitXor | AB::Ne => x ^ y,
-                    AB::Eq => x == y,
-                    AB::Lt => !x & y,
-                    AB::Le => x <= y,
-                    AB::Gt => x & !y,
-                    AB::Ge => x >= y,
+                    AB::BitXor => x ^ y,
                     _ => return self.cerr(cx, sp, "this operator on bool"),
-                };
-                Some((CVal::Bool(r), bt))
-            }
-            (CVal::Char(x), CVal::Char(y)) if cmp => {
-                let r = match op {
-                    AB::Eq => x == y,
-                    AB::Ne => x != y,
-                    AB::Lt => x < y,
-                    AB::Le => x <= y,
-                    AB::Gt => x > y,
-                    _ => x >= y,
                 };
                 Some((CVal::Bool(r), bt))
             }
