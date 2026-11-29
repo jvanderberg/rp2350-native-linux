@@ -21,7 +21,7 @@ operations; default: chosen per seed from 0 to 0.08), `--max-reduce N`
 `--known-triggers` (also generate what triggers them),
 `--rsc-flags "-Z regalloc=off"` (or `RSC_FLAGS`), `--drop 0|1` (non-Copy
 types, moves and Drop in no or every program; default half), `--m5`
-(generics and traits). `FUZZ_TIMEOUT` is
+(generics and traits), `--m6` (closures). `FUZZ_TIMEOUT` is
 qemu's timeout per program (default 10 s); `RSC_HOST` is the rsc-host to
 test (default `rsc/target/release/rsc-host`), to check a finding against
 another branch's build.
@@ -173,6 +173,37 @@ program's structs, called as methods, `Val::val(&x)` and
 `<T as Val>::twice(&x)`, generic `total`/`both` over `T: Val`, and a
 trait `Make` with an associated fn called as `T::make`, `u8::make` and
 `build::<Pair<u16>>(n)`.
+
+`--m6`: closures, with a fixed prelude of generic callers (`call0`,
+`call1`, `call2` over `impl Fn(A, B) -> R`, `twice` with a `where`
+clause, `call_mut`, `call_once`, `once1`, `by_ref(&F)`, `by_mut(&mut
+F)`, `on_ref` over `F: Fn(&T) -> R`, `keep` returning its `F`,
+`compose`, `fold_with` with a closure inside a generic fn) and a
+`Holder<F>` struct whose field is a closure. In expressions: closures
+through those callers, with parameters inferred (only where the
+argument fixes their type before the body is checked, as rustc checks
+closure arguments last) or annotated, return types written where the
+body alone doesn't fix them (`None`, `Err(..)`), `move` closures (they
+see only what they can copy in), closures called in place, fn items and
+methods (`S::f`) and `fn` pointers (`f as fn(A) -> R`) passed as
+closures. In statements, each in a block of its own: FnMut accumulators
+(called directly, by value or `&mut` in `call_mut`, inline, or `by_mut`),
+disjoint field captures (`s.fi` assigned by the closure while `s.fj` is
+read and written), `Tk` (a Drop type that prints) locals captured by
+move or by reference, the closure called directly, through `call_once`,
+`by_ref`, `call0(&c)`, moved, dropped or consumed on one branch only
+(drop order, drop flags, the FnOnce shim), `Tw { a: Tk, b: Tk, n }` with
+a move closure naming `w.a.id` (it takes `w.a` whole, `w.b` stays),
+nested closures, a closure returning a `move` closure (kept, `keep`ed,
+called in place), closures in `Holder` called by a method with a
+`where` clause and as `(h.f)(x)`, Copy closures copied and both called,
+a printing closure called n times, and with `--drop` one of the
+program's Drop locals moved into a closure. A third of the closure
+bodies see only their parameters (no captures). Nothing in a closure
+body moves, so every closure is Fn unless it assigns. Not generated:
+return-position `impl Fn` and capture-free closures coerced to `fn`
+pointers (out of scope for M6: docs/rsc-m6-closures-borrowck.md
+section 7), and iterators (they come with std's `iter.rs`).
 
 Range-fact hazards (with the hazard rate): raw checks at their edge,
 where a bounds or overflow check rsc may drop must stay: `for i in

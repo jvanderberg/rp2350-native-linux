@@ -243,8 +243,10 @@ def wrap(line):
 
 class Gen:
     def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False, known_triggers=False,
-                 clone=False, eq=False, ord=False, heap=False, conv=False, node_max=None):
+                 clone=False, eq=False, ord=False, heap=False, conv=False, node_max=None, m6=False):
         self.r = random.Random(seed)
+        self.m6 = m6  # closures: captures, the Fn traits through generics, impl Fn, fn items, drop order
+        self.tkid = 0  # Tk ids (--m6)
         if node_max is not None:
             self.NODE_MAX = node_max or 10 ** 9  # 0: no bound (huge functions: rsc's codegen time)
         self.conv = conv  # Default (derive, T::default(), ..Default::default()), From/Into, ? through From
@@ -1380,6 +1382,610 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             return ("<%s as Make>::make(%s)" % (ts, n) if self.qpath and self.chance(0.5) else "%s::make(%s)" % (ts, n)), bool(x)
         return None
 
+    # -- M6: closures ---------------------------------------------------
+    M6_SRC = """struct Tk {
+    id: u32,
+}
+
+impl Drop for Tk {
+    fn drop(&mut self) {
+        println!("drop tk {}", self.id);
+    }
+}
+
+struct Tw {
+    a: Tk,
+    b: Tk,
+    n: u32,
+}
+
+struct Holder<F> {
+    f: F,
+    n: u32,
+}
+
+impl<F> Holder<F> {
+    fn run<A, R>(&self, a: A) -> R
+    where
+        F: Fn(A) -> R,
+    {
+        (self.f)(a)
+    }
+}
+
+fn call0<R, F: Fn() -> R>(f: F) -> R {
+    f()
+}
+
+fn call1<A, R, F: Fn(A) -> R>(f: F, a: A) -> R {
+    f(a)
+}
+
+fn call2<A, B, R>(f: impl Fn(A, B) -> R, a: A, b: B) -> R {
+    f(a, b)
+}
+
+fn twice<A, F>(f: F, a: A) -> A
+where
+    F: Fn(A) -> A,
+{
+    f(f(a))
+}
+
+fn call_mut<A: Copy, F: FnMut(A)>(mut f: F, a: A, n: u32) {
+    for _ in 0..n {
+        f(a);
+    }
+}
+
+fn call_once<R, F: FnOnce() -> R>(f: F) -> R {
+    f()
+}
+
+fn once1<A, R>(f: impl FnOnce(A) -> R, a: A) -> R {
+    f(a)
+}
+
+fn by_ref<R, F: Fn() -> R>(f: &F) -> R {
+    f()
+}
+
+fn by_mut<F: FnMut()>(f: &mut F) {
+    f()
+}
+
+fn on_ref<T, R, F: Fn(&T) -> R>(x: &T, f: F) -> R {
+    f(x)
+}
+
+fn keep<A, R, F: Fn(A) -> R>(f: F) -> F {
+    f
+}
+
+fn compose<A, B, C>(f: impl Fn(A) -> B, g: impl Fn(B) -> C, a: A) -> C {
+    g(f(a))
+}
+
+fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
+    let mut acc = init;
+    let mut step = |x: T| acc = f(acc, x);
+    for i in 0..xs.len() {
+        step(xs[i]);
+    }
+    acc
+}
+"""
+
+    def m6_first(self, t):
+        """An unannotated parameter is fine in a closure passed before the argument that fixes
+        its type (rustc checks closure arguments last). rsc checks them in order (known bug
+        closure-arg-order): only with --known-triggers."""
+        return self.known_triggers and self.m6_concrete(t)
+
+    def m6_concrete(self, t):
+        """An argument of type t is typed without context (so an unannotated closure
+        parameter of type t is known before its body is checked): no None, Err or Ok."""
+        k = kind(t)
+        if isinstance(t, str):
+            return True
+        if k in ("st", "en"):
+            return True
+        if k in ("arr", "pair"):
+            return isinstance(t[1], str)
+        if k == "tup":
+            return all(isinstance(x, str) for x in t[1:])
+        return False
+
+    def m6_lock_move(self, env):
+        """A move closure's body: lock what it can't copy in (non-Copy values, &mut)."""
+        for v in env.vars():
+            if is_nc(v.ty) or kind(v.ty) in ("mut", "msl") or v.name == "self" and kind(v.ty) != "st":
+                env.locked.add(v.name)
+
+    def m6_body(self, t, env, ctx, d, params, move=False, mult=1, lock=(), ret=True):
+        """A closure body of type t over params [(name, ty)]: (code, opaque). Nothing in it
+        moves; a move closure sees only what it can copy in."""
+        st = env.copy_state()
+        env.push()
+        m = ctx.mult
+        ctx.mult *= mult
+        ctx.no_move += 1
+        try:
+            if move:
+                self.m6_lock_move(env)
+            env.locked |= set(lock)
+            if params and self.chance(0.35):
+                # only the parameters (and the globals): no captures
+                gl = set(v.name for v in self.globals)
+                env.locked |= set(v.name for v in env.vars() if v.name not in gl)
+            for pn, pt in params:
+                env.add(Var(pn, pt, False, True))
+            e, op = self.expr(t, env, ctx, d, True)
+            if ret and (not self.m6_concrete(t) or self.chance(0.15)):
+                # (None, Err(..): the closure's return type must be written)
+                e = "-> %s { %s }" % (self.p.rs(t), e)
+            return e, op
+        finally:
+            ctx.no_move -= 1
+            ctx.mult = m
+            env.pop()
+            env.restore(st)
+
+    def m6_ptys(self, t):
+        """A closure parameter type: often t itself."""
+        return t if self.chance(0.4) else self.value_ty(1)
+
+    def m6_fn_items(self, t, nparams):
+        """The program's fns returning t with nparams value parameters (fn items as closures)."""
+        out = []
+        for f in self.callable():
+            if f.ret != t or len(f.params) != nparams or getattr(f, "recursive", False):
+                continue
+            if any(is_nc(pt) or kind(pt) in ("ref", "mut", "sl", "msl") for _, pt in f.params):
+                continue
+            if f.method_of and f.self_kind != "self":
+                continue
+            out.append(f)
+        return out
+
+    def m6_fn_path(self, f):
+        return "%s::%s" % (f.method_of, f.name) if f.method_of else f.name
+
+    def m6_expr(self, t, env, ctx, d):
+        """A closure (or fn item) through a generic fn or called in place, producing t, or None."""
+        if is_nc(t) or kind(t) in ("ref", "mut", "sl", "msl"):
+            return None
+        ctx.no_move += 1
+        try:
+            return self._m6_expr(t, env, ctx, d)
+        finally:
+            ctx.no_move -= 1
+
+    def _m6_expr(self, t, env, ctx, d):
+        ts = self.p.rs(t)
+        opts = [(4, "call1"), (2, "iife"), (2, "call0"), (2, "call2"), (2, "twice"), (2, "fnitem"),
+                (2, "onref"), (2, "once"), (1, "compose"), (1, "holder"), (1, "keep"), (1, "byref")]
+        if any(kind(v.ty) == "arr" and v.ty[1] == t and 0 < v.ty[2] <= 64 for v in env.vars()):
+            opts.append((2, "fold"))
+        c = self.wpick(opts)
+        if c == "call1":
+            a = self.m6_ptys(t)
+            p = ctx.fresh("c")
+            arg, _ = self.expr(a, env, ctx, d + 1, True)
+            body, _ = self.m6_body(t, env, ctx, d + 1, [(p, a)])
+            ann = not self.m6_first(a) or self.chance(0.4)
+            return "call1(|%s| %s, %s)" % ("%s: %s" % (p, self.p.rs(a)) if ann else p, body, arg), True
+        if c == "iife":
+            a = self.m6_ptys(t)
+            p = ctx.fresh("c")
+            arg, _ = self.expr(a, env, ctx, d + 1, True)
+            body, _ = self.m6_body(t, env, ctx, d + 1, [(p, a)])
+            if self.chance(0.5) and not body.startswith("->"):
+                return "(|%s: %s| -> %s { %s })(%s)" % (p, self.p.rs(a), ts, body, arg), True
+            return "(|%s: %s| %s)(%s)" % (p, self.p.rs(a), body, arg), True
+        if c == "call0":
+            mv = self.chance(0.4)
+            body, _ = self.m6_body(t, env, ctx, d + 1, [], move=mv)
+            return "call0(%s|| %s)" % ("move " if mv else "", body), True
+        if c == "call2":
+            a, b = self.m6_ptys(t), self.value_ty(1)
+            p, q = ctx.fresh("c"), ctx.fresh("c")
+            x, _ = self.expr(a, env, ctx, d + 1, True)
+            y, _ = self.expr(b, env, ctx, d + 1, True)
+            body, _ = self.m6_body(t, env, ctx, d + 1, [(p, a), (q, b)])
+            if self.m6_first(a) and self.m6_first(b) and self.chance(0.6):
+                return "call2(|%s, %s| %s, %s, %s)" % (p, q, body, x, y), True
+            return "call2(|%s: %s, %s: %s| %s, %s, %s)" % (p, self.p.rs(a), q, self.p.rs(b), body, x, y), True
+        if c == "twice":
+            p = ctx.fresh("c")
+            x, _ = self.expr(t, env, ctx, d + 1, True)
+            body, _ = self.m6_body(t, env, ctx, d + 1, [(p, t)], mult=2)
+            ann = not self.m6_first(t) or self.chance(0.4)
+            return "twice(|%s| %s, %s)" % ("%s: %s" % (p, ts) if ann else p, body, x), True
+        if c == "fnitem":
+            n = self.pick([1, 1, 2])
+            fs = self.m6_fn_items(t, n)
+            if not fs:
+                return None
+            f = self.pick(fs)
+            ctx.budget[0] += f.cost * ctx.mult
+            ctx.budget[1] += f.lines * ctx.mult
+            args = [self.expr(pt, env, ctx, d + 1, True)[0] for _, pt in f.params]
+            path = self.m6_fn_path(f)
+            if self.chance(0.4):
+                path = "(%s as fn(%s) -> %s)" % (path, ", ".join(self.p.rs(pt) for _, pt in f.params), ts)
+            if n == 2:
+                return "call2(%s, %s, %s)" % (path, args[0], args[1]), True
+            return self.pick(["call1(%s, %s)", "once1(%s, %s)"]) % (path, args[0]), True
+        if c == "onref":
+            a = self.m6_ptys(t)
+            p = ctx.fresh("c")
+            ps = [c2 for c2, _ in self.places(env, a, ctx) if not c2.startswith("*")]
+            x = self.pick(ps) if ps and self.chance(0.7) else "(%s)" % self.expr(a, env, ctx, d + 1, True)[0]
+            body, _ = self.m6_body(t, env, ctx, d + 1, [(p, ("ref", a))])
+            ann = not self.m6_concrete(a) or self.chance(0.3)
+            return "on_ref(&%s, |%s| %s)" % (x, "%s: &%s" % (p, self.p.rs(a)) if ann else p, body), True
+        if c == "once":
+            mv = self.chance(0.6)
+            if self.chance(0.5):
+                body, _ = self.m6_body(t, env, ctx, d + 1, [], move=mv)
+                return "call_once(%s|| %s)" % ("move " if mv else "", body), True
+            a = self.m6_ptys(t)
+            p = ctx.fresh("c")
+            x, _ = self.expr(a, env, ctx, d + 1, True)
+            body, _ = self.m6_body(t, env, ctx, d + 1, [(p, a)], move=mv)
+            ann = not self.m6_first(a) or self.chance(0.4)
+            return "once1(%s|%s| %s, %s)" % ("move " if mv else "", "%s: %s" % (p, self.p.rs(a)) if ann else p, body, x), True
+        if c == "compose":
+            a, b = self.m6_ptys(t), self.value_ty(1)
+            p, q = ctx.fresh("c"), ctx.fresh("c")
+            x, _ = self.expr(a, env, ctx, d + 1, True)
+            fb, _ = self.m6_body(b, env, ctx, d + 1, [(p, a)])
+            gb, _ = self.m6_body(t, env, ctx, d + 1, [(q, b)])
+            # g's parameter is f's output, known once f is checked
+            pa = "%s: %s" % (p, self.p.rs(a)) if not self.m6_first(a) or self.chance(0.4) else p
+            qa = "%s: %s" % (q, self.p.rs(b)) if self.chance(0.3) else q
+            if not self.m6_concrete(b):
+                qa = "%s: %s" % (q, self.p.rs(b))
+                pa = "%s: %s" % (p, self.p.rs(a))
+            return "compose(|%s| %s, |%s| %s, %s)" % (pa, fb, qa, gb, x), True
+        if c == "holder":
+            a = self.m6_ptys(t)
+            p = ctx.fresh("c")
+            x, _ = self.expr(a, env, ctx, d + 1, True)
+            body, _ = self.m6_body(t, env, ctx, d + 1, [(p, a)])
+            return "(Holder { f: |%s: %s| %s, n: %du32 }).run(%s)" % (p, self.p.rs(a), body, self.r.randint(0, 99), x), True
+        if c == "keep" and self.known_triggers:
+            # (known bug keep-call: a generic call's result called in place)
+            a = self.m6_ptys(t)
+            p = ctx.fresh("c")
+            x, _ = self.expr(a, env, ctx, d + 1, True)
+            body, _ = self.m6_body(t, env, ctx, d + 1, [(p, a)])
+            return "keep(|%s: %s| %s)(%s)" % (p, self.p.rs(a), body, x), True
+        if c == "byref":
+            body, _ = self.m6_body(t, env, ctx, d + 1, [])
+            return "by_ref(&|| %s)" % body, True
+        if c == "fold":
+            arrs = [v for v in env.vars() if kind(v.ty) == "arr" and v.ty[1] == t and 0 < v.ty[2] <= 64]
+            v = self.pick(arrs)
+            p, q = ctx.fresh("c"), ctx.fresh("c")
+            init, _ = self.expr(t, env, ctx, d + 1, True)
+            body, _ = self.m6_body(t, env, ctx, d + 1, [(p, t), (q, t)], mult=v.ty[2])
+            ann = not self.m6_concrete(t) or self.chance(0.3)
+            ps = "%s: %s, %s: %s" % (p, ts, q, ts) if ann else "%s, %s" % (p, q)
+            return "fold_with(&%s, %s, |%s| %s)" % (v.name if self.chance(0.5) else v.name + "[..]", init, ps, body), True
+        return None
+
+    def m6_say(self, ctx, n=1):
+        """Output budget for n printed lines here; False when there is no room."""
+        if ctx.budget[1] + n * ctx.mult > self.line_cap:
+            return False
+        ctx.budget[1] += n * ctx.mult
+        ctx.fn.lines += n * ctx.mult
+        return True
+
+    def s_m6(self, env, ctx, ind):
+        """A closure statement in a block of its own: FnMut accumulators, disjoint field
+        captures, move captures of Drop values (drop order, FnOnce, a conditional move),
+        nested closures and closures returning closures, a closure in a generic struct,
+        Copy closures, and a move of one of the program's Drop locals into a closure."""
+        c = self.wpick([(4, "acc"), (3, "disjoint"), (3, "tkdrop"), (2, "tw"), (2, "nest"), (2, "mk"),
+                        (2, "holder"), (2, "copy"), (2, "printmut"), (2 if self.drop else 0, "movenc")])
+        pad = "    " * ind
+        env.push()
+        st = env.copy_state()
+        try:
+            body = getattr(self, "m6_" + c)(env, ctx, pad + "    ")
+        finally:
+            env.restore(st)
+            env.pop()
+        if not body:
+            return None
+        return [pad + "{"] + body + [pad + "}"]
+
+    def m6_acc(self, env, ctx, pad):
+        """FnMut: a closure assigning a local it captures by unique borrow, called directly,
+        by value or through &mut in a generic, or inline in call_mut."""
+        if not self.m6_say(ctx):
+            return None
+        fname = ctx.fn.name
+        t = self.value_ty()
+        a = ctx.fresh("a")
+        init, op = self.expr(t, env, ctx, 1, True)
+        out = ["%slet mut %s: %s = %s;" % (pad, a, self.p.rs(t), init)]
+        acc = Var(a, t, True, op)
+        env.add(acc)
+        k = self.r.randint(1, 3)
+        np = self.pick([0, 1, 1])
+        pt = self.m6_ptys(t)
+        p = ctx.fresh("c")
+        params = [(p, pt)] if np else []
+        body, _ = self.m6_body(t, env, ctx, 2, params, mult=k, ret=False)
+        # the calls' arguments can't mention the accumulator: the closure holds it
+        env.locked.add(a)
+        how = self.pick(["direct", "value", "mutref", "inline"])
+        cl = ctx.fresh("cl")
+        if how == "inline" and np:
+            x, _ = self.expr(pt, env, ctx, 2, True)
+            ps = p if self.m6_first(pt) and self.chance(0.6) else "%s: %s" % (p, self.p.rs(pt))
+            out.append("%scall_mut(|%s| %s = %s, %s, %d);" % (pad, ps, a, body, x, k))
+        else:
+            ps = "%s: %s" % (p, self.p.rs(pt)) if np else ""
+            if self.chance(0.5):
+                out.append("%slet mut %s = |%s| { %s = %s; };" % (pad, cl, ps, a, body))
+            else:
+                out.append("%slet mut %s = |%s| %s = %s;" % (pad, cl, ps, a, body))
+            if how == "direct" or not np and how != "mutref":
+                for _ in range(k):
+                    x = self.expr(pt, env, ctx, 2, True)[0] if np else ""
+                    out.append("%s%s(%s);" % (pad, cl, x))
+            elif not np:
+                for _ in range(k):
+                    out.append("%sby_mut(&mut %s);" % (pad, cl))
+            else:
+                x, _ = self.expr(pt, env, ctx, 2, True)
+                out.append("%scall_mut(%s%s, %s, %d);" % (pad, "&mut " if how == "mutref" else "", cl, x, k))
+        env.locked.discard(a)
+        out.append('%sprintln!("%s acc {:?}", %s);' % (pad, fname, a))
+        return out
+
+    def m6_disjoint(self, env, ctx, pad):
+        """Disjoint field captures: the closure assigns s.fi, s.fj is read and written while
+        it lives."""
+        ss = [s for s in sorted(self.p.structs) if len(self.p.structs[s][1]) >= 2]
+        if not ss or not self.m6_say(ctx):
+            return None
+        fname = ctx.fn.name
+        sname = self.pick(ss)
+        fields = self.p.structs[sname][1]
+        (fi, ti), (fj, tj) = self.r.sample(fields, 2)
+        s = ctx.fresh("s")
+        out = ["%slet mut %s: %s = %s;" % (pad, s, sname, self.lit_expr(("st", sname), env, ctx, True))]
+        env.add(Var(s, ("st", sname), True, False))
+        k = self.r.randint(1, 3)
+        cl = ctx.fresh("cl")
+        pfi = Var("%s.%s" % (s, fi), ti, False, False)
+        env.push()
+        env.add(pfi)
+        body, _ = self.m6_body(ti, env, ctx, 2, [], mult=k, lock=[s], ret=False)
+        env.pop()
+        out.append("%slet mut %s = || %s.%s = %s;" % (pad, cl, s, fi, body))
+        env.locked.add(s)
+        r = ctx.fresh("r")
+        out.append("%slet %s: %s = %s.%s;" % (pad, r, self.p.rs(tj), s, fj))
+        for i in range(k):
+            out.append("%s%s();" % (pad, cl) if self.chance(0.6) else "%sby_mut(&mut %s);" % (pad, cl))
+            if i == 0 and self.chance(0.6):
+                out.append("%s%s.%s = %s;" % (pad, s, fj, self.expr(tj, env, ctx, 2, True)[0]))
+        env.locked.discard(s)
+        out.append('%sprintln!("%s dj {:?} {:?}", %s, %s);' % (pad, fname, s, r))
+        return out
+
+    def m6_tk(self):
+        self.tkid += 1
+        return self.tkid
+
+    def m6_tk_lit(self):
+        return "Tk { id: %d }" % self.m6_tk()
+
+    def m6_tkcl(self, env, ctx, pad, a, b):
+        """A closure over the Tk locals a and b: (code, kind 'fn'|'once', returns 'u32'|'tk')."""
+        u = "u32"
+        c = self.r.randint(0, 5)
+        body = self.m6_body(u, env, ctx, 2, [], move=c == 0, ret=False)[0]
+        x, y = (a, b) if self.chance(0.5) else (b, a)
+        if c == 0:
+            # Fn: owns both (captured in the order the body names them)
+            return "move || %s.id * 2 + %s.id + (%s) %% 7" % (x, y, body), "fn", u
+        if c == 1:
+            # FnOnce without move: x by value (a drop in the body), y by reference
+            return "|| { drop(%s); %s.id + (%s) %% 7 }" % (x, y, body), "once", u
+        if c == 2:
+            return "move || { let t = %s; t.id + %s.id }" % (x, y), "once", u
+        if c == 3:
+            return "move || %s" % x, "once", "tk"
+        if c == 4:
+            # Fn by reference: both still live after
+            return "|| %s.id + %s.id" % (x, y), "fn", u
+        return "move || { println!(\"in {}\", %s.id); %s.id }" % (y, x), "fn", u
+
+    def m6_tkdrop(self, env, ctx, pad):
+        """Drop order: Tk locals captured by move or reference, the closure called directly,
+        through call_once, by_ref or call0(&c), moved to another local, dropped by drop(),
+        or consumed only on one branch (its drop flag)."""
+        if not self.m6_say(ctx, 6):
+            return None
+        fname = ctx.fn.name
+        a, b = ctx.fresh("t"), ctx.fresh("t")
+        out = ["%slet %s = %s;" % (pad, a, self.m6_tk_lit()), "%slet %s = %s;" % (pad, b, self.m6_tk_lit())]
+        code, kd, rt = self.m6_tkcl(env, ctx, pad, a, b)
+        cl = ctx.fresh("cl")
+        out.append("%slet %s = %s;" % (pad, cl, code))
+        show = (lambda e: "%slet %s = %s;" % (pad, ctx.fresh("q"), e) if rt == "tk" else
+                '%sprintln!("%s tk {}", %s);' % (pad, fname, e))
+        how = self.r.randint(0, 5 if kd == "fn" else 3)
+        if how == 0:
+            out.append(show("%s()" % cl))
+        elif how == 1:
+            out.append(show("call_once(%s)" % cl))
+        elif how == 2:
+            cnd, _ = self.bool_expr(env, ctx, 2)
+            out.append("%sif %s {" % (pad, cnd))
+            out.append("    " + show("call_once(%s)" % cl))
+            out.append("%s}" % pad)
+        elif how == 3:
+            m = ctx.fresh("cl")
+            out.append("%slet %s = %s;" % (pad, m, cl))
+            if self.chance(0.5):
+                out.append("%sdrop(%s);" % (pad, m))
+            else:
+                out.append(show("%s()" % m))
+        elif how == 4:
+            out.append(show("%s() + by_ref(&%s)" % (cl, cl)))
+        else:
+            out.append(show("call0(&%s)" % cl))
+            if self.chance(0.5):
+                out.append("%sdrop(%s);" % (pad, cl))
+        out.append('%sprintln!("%s tk end");' % (pad, fname))
+        return out
+
+    def m6_tw(self, env, ctx, pad):
+        """A move closure naming w.a.id and w.n captures w.a whole (Tk is Drop) and copies
+        w.n; w.b stays usable, and the drops come apart."""
+        if not self.m6_say(ctx, 5):
+            return None
+        fname = ctx.fn.name
+        w = ctx.fresh("w")
+        n, _ = self.expr("u32", env, ctx, 2, True)
+        out = ["%slet %s = Tw { a: %s, b: %s, n: %s };" % (pad, w, self.m6_tk_lit(), self.m6_tk_lit(), n)]
+        x, y = self.pick([("a", "b"), ("b", "a")])
+        cl = ctx.fresh("cl")
+        mv = self.chance(0.7)
+        out.append("%slet %s = %s|| (%s.%s.id, %s.n);" % (pad, cl, "move " if mv else "", w, x, w))
+        out.append('%sprintln!("%s tw {:?} {}", %s(), %s.%s.id);' % (pad, fname, cl, w, y))
+        c = self.r.randint(0, 2)
+        if c == 0:
+            out.append("%sdrop(%s);" % (pad, cl))
+        elif c == 1:
+            out.append('%sprintln!("%s tw {:?}", call_once(%s));' % (pad, fname, cl))
+        out.append('%sprintln!("%s tw end {}", %s.%s.id);' % (pad, fname, w, y))
+        return out
+
+    def m6_nest(self, env, ctx, pad):
+        """A closure defining and calling an inner closure that captures its parameter."""
+        if not self.m6_say(ctx):
+            return None
+        fname = ctx.fn.name
+        t, a, b = self.value_ty(), self.value_ty(1), self.value_ty(1)
+        p, q = ctx.fresh("c"), ctx.fresh("c")
+        ic = ctx.fresh("cl")
+        imv = self.chance(0.3)
+        inner, _ = self.m6_body(t, env, ctx, 2, [(p, a), (q, b)], move=imv)
+        env.push()
+        env.add(Var(p, a, False, True))
+        arg, _ = self.m6_body(b, env, ctx, 2, [], ret=False)
+        env.pop()
+        cl = ctx.fresh("cl")
+        out = ["%slet %s = |%s: %s| -> %s {" % (pad, cl, p, self.p.rs(a), self.p.rs(t)),
+               "%s    let %s = %s|%s: %s| %s;" % (pad, ic, "move " if imv else "", q, self.p.rs(b), inner),
+               "%s    %s(%s)" % (pad, ic, arg),
+               "%s};" % pad]
+        x, _ = self.expr(a, env, ctx, 2, True)
+        out.append('%sprintln!("%s nest {:?}", %s(%s));' % (pad, fname, cl, x))
+        return out
+
+    def m6_mk(self, env, ctx, pad):
+        """A closure returning a move closure, its result kept, called, and called in place."""
+        if not self.m6_say(ctx, 2):
+            return None
+        fname = ctx.fn.name
+        t, a, b = self.value_ty(), self.value_ty(1), self.value_ty(1)
+        p, q = ctx.fresh("c"), ctx.fresh("c")
+        body, _ = self.m6_body(t, env, ctx, 2, [(p, a), (q, b)], move=True, mult=3)
+        mk, g = ctx.fresh("cl"), ctx.fresh("cl")
+        out = ["%slet %s = |%s: %s| move |%s: %s| %s;" % (pad, mk, p, self.p.rs(a), q, self.p.rs(b), body)]
+        out.append("%slet %s = %s(%s);" % (pad, g, mk, self.expr(a, env, ctx, 2, True)[0]))
+        out.append('%sprintln!("%s mk {:?}", %s(%s));' % (pad, fname, g, self.expr(b, env, ctx, 2, True)[0]))
+        y = self.expr(a, env, ctx, 2, True)[0]
+        z1, z2 = self.expr(b, env, ctx, 2, True)[0], self.expr(b, env, ctx, 2, True)[0]
+        if self.chance(0.5):
+            h = ctx.fresh("cl")
+            out.append("%slet %s = keep(%s);" % (pad, h, g))
+            g = h
+        out.append('%sprintln!("%s mk {:?} {:?}", %s(%s), %s(%s)(%s));' % (pad, fname, g, z1, mk, y, z2))
+        return out
+
+    def m6_holder(self, env, ctx, pad):
+        """A closure in a generic struct's field, called through a method with a where
+        clause and directly as (h.f)(x)."""
+        if not self.m6_say(ctx):
+            return None
+        fname = ctx.fn.name
+        t, a = self.value_ty(), self.value_ty(1)
+        p = ctx.fresh("c")
+        mv = self.chance(0.4)
+        body, _ = self.m6_body(t, env, ctx, 2, [(p, a)], move=mv, mult=2)
+        h = ctx.fresh("h")
+        out = ["%slet %s = Holder { f: %s|%s: %s| %s, n: %du32 };" % (pad, h, "move " if mv else "", p, self.p.rs(a), body,
+                                                                     self.r.randint(0, 99))]
+        x, y = self.expr(a, env, ctx, 2, True)[0], self.expr(a, env, ctx, 2, True)[0]
+        out.append('%sprintln!("%s holder {:?} {:?} {}", %s.run(%s), (%s.f)(%s), %s.n);' % (pad, fname, h, x, h, y, h))
+        return out
+
+    def m6_copy(self, env, ctx, pad):
+        """A closure that is Copy (shared or copied captures only), copied and both called."""
+        if not self.m6_say(ctx):
+            return None
+        fname = ctx.fn.name
+        t, a = self.value_ty(), self.value_ty(1)
+        p = ctx.fresh("c")
+        mv = self.chance(0.5)
+        body, _ = self.m6_body(t, env, ctx, 2, [(p, a)], move=mv, mult=2)
+        k1, k2 = ctx.fresh("cl"), ctx.fresh("cl")
+        out = ["%slet %s = %s|%s: %s| %s;" % (pad, k1, "move " if mv else "", p, self.p.rs(a), body),
+               "%slet %s = %s;" % (pad, k2, k1)]
+        x, y = self.expr(a, env, ctx, 2, True)[0], self.expr(a, env, ctx, 2, True)[0]
+        out.append('%sprintln!("%s copy {:?} {:?}", %s(%s), %s(%s));' % (pad, fname, k2, x, k1, y))
+        return out
+
+    def m6_printmut(self, env, ctx, pad):
+        """Side effects in order: a printing closure called n times through call_mut."""
+        k = self.r.randint(1, 3)
+        if not self.m6_say(ctx, k):
+            return None
+        fname = ctx.fn.name
+        t, a = self.value_ty(), self.value_ty(1)
+        p = ctx.fresh("c")
+        body, _ = self.m6_body(t, env, ctx, 2, [(p, a)], mult=k, ret=False)
+        x, _ = self.expr(a, env, ctx, 2, True)
+        ps = p if self.m6_first(a) and self.chance(0.6) else "%s: %s" % (p, self.p.rs(a))
+        if not self.m6_concrete(t):
+            return ['%scall_mut(|%s| { let x: %s = %s; println!("%s pm {:?}", x); }, %s, %d);' % (
+                pad, ps, self.p.rs(t), body, fname, x, k)]
+        return ['%scall_mut(|%s| println!("%s pm {:?}", %s), %s, %d);' % (pad, ps, fname, body, x, k)]
+
+    def m6_movenc(self, env, ctx, pad):
+        """One of the program's Drop locals moved into a closure (it drops with the closure)."""
+        vs = [v for v in env.vars() if is_nc(v.ty) and v.name not in env.frozen and v.loopdepth == env.loopdepth
+              and not ctx.no_move]
+        if not vs or not self.m6_say(ctx, 2):
+            return None
+        fname = ctx.fn.name
+        v = self.pick(vs)
+        t = self.value_ty(1)
+        body, _ = self.m6_body(t, env, ctx, 2, [], move=True, mult=2, ret=False)
+        cl = ctx.fresh("cl")
+        out = ["%slet %s = move || -> %s { let _r = &%s; %s };" % (pad, cl, self.p.rs(t), v.name, body)]
+        env.dead.add(v.name)
+        out.append('%sprintln!("%s mv {:?}", %s());' % (pad, fname, cl))
+        c = self.r.randint(0, 2)
+        if c == 0:
+            out.append("%sdrop(%s);" % (pad, cl))
+        elif c == 1:
+            out.append('%sprintln!("%s mv {:?}", call_once(%s));' % (pad, fname, cl))
+        out.append('%sprintln!("%s mv end");' % (pad, fname))
+        return out
+
     def gen_globals(self):
         """consts and statics of literal values: read-only, not parameter-derived."""
         self.globals = []
@@ -1732,6 +2338,10 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             return "(%s: { if %s { break %s %s; } %s })" % (lab, cnd, lab, a, b), co or ao or bo
         if self.m5 and d < self.edepth and self.chance(0.12):
             r = self.m5_expr(t, env, ctx, d)
+            if r:
+                return r
+        if self.m6 and d < self.edepth and self.chance(0.08):
+            r = self.m6_expr(t, env, ctx, d)
             if r:
                 return r
         if d >= self.edepth or self.chance(0.25 + 0.15 * d * 3 / self.edepth):
@@ -2512,7 +3122,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
                         (1, "iflet"), (1, "letelse"), (2, "callstmt"), (1, "brk"), (1, "ret"), (1, "q"),
                         (1, "assert"), (1, "slice_match"), (0 if deep else 1, "whilelet"), (1 if ctx.depth == 0 else 0, "nested_fn"),
                         (1, "rem"), (1, "rangehaz"), (2 if self.conv else 0, "into")] +
-                       ([(4, "nc_let"), (4, "nc_use")] if self.drop else []))
+                       ([(4, "nc_let"), (4, "nc_use")] if self.drop else []) + ([(4, "m6")] if self.m6 else []))
         try:
             m = getattr(self, "s_" + c)
         except AttributeError:
@@ -3467,6 +4077,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         o += self.emit_nc_types()
         if self.m5:
             o += self.m5_source()
+        if self.m6:
+            o.append(self.M6_SRC)
         if self.eq:
             o += self.eq_source()
         if self.ord:
@@ -3512,10 +4124,11 @@ def main(argv):
     ap.add_argument("--heap", action="store_true", help="String, Vec<T>, Box<T> as Drop types (with --drop)")
     ap.add_argument("--conv", action="store_true", help="Default, From/Into, ? through a From error conversion")
     ap.add_argument("--node-max", type=int, default=None, help="nodes in one expression (NODE_MAX); 0: no bound")
+    ap.add_argument("--m6", action="store_true", help="closures: captures, Fn/FnMut/FnOnce through generics, drop order")
     a = ap.parse_args(argv[1:])
     sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
                          a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv,
-                         node_max=a.node_max).generate())
+                         node_max=a.node_max, m6=a.m6).generate())
 
 
 if __name__ == "__main__":
