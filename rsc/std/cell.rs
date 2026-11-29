@@ -82,7 +82,7 @@ impl<T> Cell<T> {
     pub fn swap(&self, other: &Cell<T>) {
         let a = self.value.get();
         let b = other.value.get();
-        if !super::slice::same(a, b) {
+        if a != b {
             super::mem::swap(unsafe { &mut *a }, unsafe { &mut *b });
         }
     }

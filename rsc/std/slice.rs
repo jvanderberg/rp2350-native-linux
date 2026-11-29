@@ -113,14 +113,6 @@ pub(crate) fn byte_add<T>(p: *mut T, n: usize) -> *mut T {
     unsafe { ptr_add(p as *mut u8, n) as *mut T }
 }
 
-/// `a == b`, as byte pointers. (G17: rsc's borrowck relates a raw-pointer
-/// comparison's pointee types, and rejects `p == q` for a `*mut T` whose T
-/// holds a reference, `*mut &u8`, with "lifetime may not live long
-/// enough"; u8 holds none. The cast costs nothing.)
-pub(crate) fn same<T>(a: *mut T, b: *mut T) -> bool {
-    a as *mut u8 == b as *mut u8
-}
-
 /// The items from `ptr` to `end`.
 pub(crate) fn items_between<T>(ptr: *mut T, end: *mut T) -> usize {
     let d = addr(end) - addr(ptr);
@@ -164,7 +156,7 @@ impl<'a, T> Iterator for Iter<'a, T> {
     }
     fn next(&mut self) -> Option<&'a T> {
         let r = self.ptr;
-        if same(r, self.end) {
+        if r == self.end {
             return None;
         }
         if size_of::<T>() == 0 {
@@ -198,7 +190,7 @@ impl<'a, T> Iterator for Iter<'a, T> {
 
 impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
     fn next_back(&mut self) -> Option<&'a T> {
-        if same(self.ptr, self.end) {
+        if self.ptr == self.end {
             return None;
         }
         if size_of::<T>() == 0 {
@@ -251,7 +243,7 @@ impl<'a, T> Iterator for IterMut<'a, T> {
     }
     fn next(&mut self) -> Option<&'a mut T> {
         let r = self.ptr;
-        if same(r, self.end) {
+        if r == self.end {
             return None;
         }
         if size_of::<T>() == 0 {
@@ -285,7 +277,7 @@ impl<'a, T> Iterator for IterMut<'a, T> {
 
 impl<'a, T> DoubleEndedIterator for IterMut<'a, T> {
     fn next_back(&mut self) -> Option<&'a mut T> {
-        if same(self.ptr, self.end) {
+        if self.ptr == self.end {
             return None;
         }
         if size_of::<T>() == 0 {

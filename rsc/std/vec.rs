@@ -14,7 +14,7 @@ use super::ops::{Deref, DerefMut, Index, IndexMut};
 use super::default::Default;
 use super::intrinsics::forget;
 use super::iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator};
-use super::slice::{byte_add, end_of, items_between, same, Iter, IterMut, SliceExt};
+use super::slice::{byte_add, end_of, items_between, Iter, IterMut, SliceExt};
 
 pub struct Vec<T> {
     ptr: *mut T,
@@ -405,7 +405,7 @@ impl<T> Iterator for IntoIter<T> {
     }
     fn next(&mut self) -> Option<T> {
         let r = self.ptr;
-        if same(r, self.end) {
+        if r == self.end {
             return None;
         }
         if size_of::<T>() == 0 {
@@ -423,7 +423,7 @@ impl<T> Iterator for IntoIter<T> {
 
 impl<T> DoubleEndedIterator for IntoIter<T> {
     fn next_back(&mut self) -> Option<T> {
-        if same(self.ptr, self.end) {
+        if self.ptr == self.end {
             return None;
         }
         if size_of::<T>() == 0 {

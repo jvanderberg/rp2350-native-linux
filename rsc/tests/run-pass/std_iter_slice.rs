@@ -55,7 +55,7 @@ fn main() {
     }
     println!("{:?}", w);
 
-    // items that are references (pointers to them compared: gap G17)
+    // items that are references (the iterator compares pointers to them)
     let words = vec!["a", "bc", "def"];
     let mut it = words.iter();
     println!("{:?} {:?} {:?} {:?}", it.next(), it.next_back(), it.next(), it.next());

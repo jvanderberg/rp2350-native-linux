@@ -59,7 +59,7 @@ impl<T> Rc<T> {
     }
 
     pub fn ptr_eq(this: &Rc<T>, other: &Rc<T>) -> bool {
-        super::slice::same(this.ptr, other.ptr)
+        this.ptr == other.ptr
     }
 
     pub fn as_ptr(this: &Rc<T>) -> *const T {
@@ -245,7 +245,7 @@ impl<T> Weak<T> {
 
     pub fn ptr_eq(&self, other: &Weak<T>) -> bool {
         match (self.ptr, other.ptr) {
-            (Some(a), Some(b)) => super::slice::same(a, b),
+            (Some(a), Some(b)) => a == b,
             (None, None) => true,
             _ => false,
         }
