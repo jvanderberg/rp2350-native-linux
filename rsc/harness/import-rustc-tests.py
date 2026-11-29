@@ -168,9 +168,15 @@ def main(argv):
             futs = [ex.submit(classify, p, rel, tc, tmp, rsc) for p, rel in files]
             for (p, rel), fu in zip(files, futs):
                 results.append((rel,) + fu.result())
-    if not dry:
-        for n in os.listdir(tdir):
-            if n.startswith("rustc_") and n.endswith(".rs"):
+    # The `//@ known:` lines of the tests there now are kept.
+    known = {}
+    for n in os.listdir(tdir):
+        if n.startswith("rustc_") and n.endswith(".rs"):
+            with open(os.path.join(tdir, n)) as f:
+                ks = compare.KNOWN_RE.findall(f.read())
+            if ks:
+                known[n[:-3]] = ks
+            if not dry:
                 os.remove(os.path.join(tdir, n))
     counts, reasons, verdicts, lines_off = {}, {}, {}, []
     for rel, kind, detail, item in results:
@@ -179,16 +185,20 @@ def main(argv):
             v = "accept" if detail == "accept" else "reject"
             verdicts[v] = verdicts.get(v, 0) + 1
             name, body, olines, clines = item
-            # Line numbers in the written file: 4 header lines more.
+            # Line numbers in the written file: 4 header lines more (and a
+            # line per known line).
+            hdr = 4 + len(known.get(name, []))
             ol = {l for _, l in olines}
             extra = sorted(x for x in clines if x[1] not in ol)
             missed = sorted(x for x in olines if x[1] not in {l for _, l in clines})
             if extra or missed:
-                at = lambda xs: " ".join("%s@%d" % (c, l + 4) for c, l in xs)
+                at = lambda xs: " ".join("%s@%d" % (c, l + hdr) for c, l in xs)
                 lines_off.append("%s: rsc only [%s] rustc only [%s]" % (name, at(extra), at(missed)))
             if not dry:
                 with open(os.path.join(tdir, name + ".rs"), "w") as f:
                     f.write("//@ milestone: M5\n//@ expect: %s\n" % detail)
+                    for k in known.get(name, []):
+                        f.write("//@ known: %s\n" % k)
                     f.write("// From rustc's tests/ui/%s (rust-lang/rust %s, MIT/Apache-2.0),\n" % (rel, COMMIT[:12]))
                     f.write("// with its //@ directives and //~ annotations removed.\n")
                     f.write(body)

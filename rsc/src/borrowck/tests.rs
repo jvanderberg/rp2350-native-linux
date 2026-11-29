@@ -2593,6 +2593,77 @@ fn fst_of<'a>(&'a Pair<&'a i32, i32>) -> &'a &'a i32 {
 // evaluated left to right, so the second sees the first's move (E0382).
 // A copy of a field after the move too; before it, fine.
 #[test]
+fn scrutinee_fake_read_of_moved_place() {
+    // rustc's FakeRead of a scrutinee isn't a use: `drop(m); match m { _ =>
+    // {} }`, a partly moved `match mm { (_, _y) => {} }` and an
+    // uninitialized one are accepted (rustc tests/ui/binding/issue-53114);
+    // a switch on a moved enum's discriminant still is E0382.
+    case(
+        "
+struct S { i32 }
+enum E { A(S), B(i32) }
+fn take(S);
+fn whole() -> () {
+    user _1: S;
+    temp _2: ();
+    bb0: {
+        _1 = S { const 1 };
+        _2 = take(move _1) -> bb1;
+    }
+    bb1: {
+        FakeRead(_1);
+        _0 = const ();
+        return;
+    }
+}
+fn part() -> () {
+    user _1: (S, S);
+    user _2: S;
+    user _3: S;
+    temp _4: S;
+    temp _5: S;
+    bb0: {
+        _4 = S { const 1 };
+        _5 = S { const 2 };
+        _1 = (move _4, move _5);
+        FakeRead(_1);
+        _2 = move _1.0;
+        FakeRead(_1);
+        _3 = move _1.1;
+        _0 = const ();
+        return;
+    }
+}
+fn uninit() -> () {
+    user _1: S;
+    bb0: {
+        FakeRead(_1);
+        _0 = const ();
+        return;
+    }
+}
+fn switch_after_move() -> () {
+    user _1: E;
+    temp _2: isize;
+    temp _3: ();
+    user _4: E;
+    bb0: {
+        _1 = E::1(const 1);
+        _4 = move _1;
+        FakeRead(_1);
+        _2 = discriminant(_1);                       // ERR E0382
+        switchInt(move _2) -> [0: bb1, otherwise: bb1];
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+",
+    );
+}
+
+#[test]
 fn moves_in_one_statement() {
     case(
         "

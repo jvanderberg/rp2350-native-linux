@@ -84,7 +84,12 @@ oracle still agrees with them, so a toolchain change shows up.
 the host; each test's `//@ expect:` line (`accept`, `reject` for an error
 without a code, or the codes) must match the oracle, and the candidate is
 compared with it. A false reject fails the run (plan 8: they block CI); a
-missed error is counted as MISS.
+missed error is counted as MISS. A test carrying `//@ known: OWNER:
+REASON` (a bug that has an owner, listed in `tests/borrowck/KNOWN.md`) and
+getting a different result prints `KNOWN` and is counted as known, without
+failing the run; once it passes it prints `FIXED` and fails the run, so the
+line gets removed. `import-rustc-tests.py` keeps the known lines when it
+rewrites the `rustc_*` tests.
 
 Work files go to `rsc/target/harness/` (ignored by git), a new `run-ID/`
 there for each run-pass run: Docker Desktop's bind mount can hide from the

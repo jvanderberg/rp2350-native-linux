@@ -1,5 +1,6 @@
 //@ milestone: M5
 //@ expect: E0506,E0510
+//@ known: sema: a guard's fake borrow covers the whole scrutinee, before every guard (rustc: only the places the arm's patterns test); see KNOWN.md
 // From rustc's tests/ui/nll/match-guards-partially-borrow.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
 // with its //@ directives and //~ annotations removed.
 // Test that a (partially) mutably borrowed place can be matched on, so long as

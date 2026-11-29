@@ -787,7 +787,11 @@ impl Checker<'_, '_> {
                     }
                     self.assign(s, p, sp);
                 }
-                StmtKind::FakeRead(p) => self.check_use(s, p, Use::Deep, sp),
+                // rustc doesn't check a FakeRead (of a match scrutinee) for
+                // initialization: `drop(m); match m { _ => {} }` and a
+                // partly moved `(_, _)` are accepted; the switch on a
+                // discriminant reads, and is checked, where there is one.
+                StmtKind::FakeRead(_) => {}
                 StmtKind::SetDiscriminant(p, _) => self.check_use(s, p, Use::Shallow, sp),
                 _ => {}
             }
