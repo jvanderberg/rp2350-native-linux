@@ -19,7 +19,7 @@ fn opt<T: Copy + PartialEq + std::fmt::Debug>(a: SOption<&T>, b: Option<&T>, wha
 fn main() {
     let strs = [
         "", " ", "a", "  hello  ", "\t\n x \r\n", "héllo wörld", "\u{a0}\u{3000}mid\u{2029}\u{85}", "€uro€", "🦀crab🦀",
-        "abcabc", "ABCdef", "\u{200b}zero-width", "x\u{1680}",
+        "abcabc", "ABCdef", "\u{200b}zero-width", "x\u{1680}", "Mixed Case 123 !?", "ZZ€aa🦀Q",
     ];
     let pats = ["", "a", "bc", "abc", "l", "llo", "€", "🦀", "crab", "zzz", " ", "é", "bcabc", "abcabc", "€uro€", "o€"];
     for s in strs {
@@ -29,6 +29,13 @@ fn main() {
         assert_eq!(StrExt::trim_end(s), s.trim_end(), "trim_end {:?}", s);
         assert_eq!(StrExt::to_ascii_uppercase(s).as_str(), s.to_ascii_uppercase(), "upper {:?}", s);
         assert_eq!(StrExt::to_ascii_lowercase(s).as_str(), s.to_ascii_lowercase(), "lower {:?}", s);
+        // G65 is ASCII only: core's result wherever no other char has a case
+        let caseless = s.chars().all(|c| c.is_ascii() || (c.to_lowercase().eq([c]) && c.to_uppercase().eq([c])));
+        if caseless {
+            let (u, l) = (StrExt::to_uppercase(s), StrExt::to_lowercase(s));
+            assert_eq!((u.as_str(), u.capacity()), (s.to_uppercase().as_str(), s.to_uppercase().capacity()), "to_uppercase {:?}", s);
+            assert_eq!((l.as_str(), l.capacity()), (s.to_lowercase().as_str(), s.to_lowercase().capacity()), "to_lowercase {:?}", s);
+        }
         assert_eq!(StrExt::repeat(s, 3).as_str(), s.repeat(3));
         assert_eq!(StrExt::to_owned(s).as_str(), s);
         assert_eq!(SToString::to_string(s).as_str(), std::string::ToString::to_string(s));

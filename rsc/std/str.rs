@@ -1056,6 +1056,18 @@ pub trait StrExt: StrLike {
         ascii_case(s, false)
     }
 
+    /// G65: ASCII letters only; any other char is kept as it is (README's
+    /// Known differences).
+    fn to_uppercase(&self) -> String {
+        let s = self.__rsc_str();
+        ascii_case(s, true)
+    }
+
+    fn to_lowercase(&self) -> String {
+        let s = self.__rsc_str();
+        ascii_case(s, false)
+    }
+
     fn repeat(&self, n: usize) -> String {
         let s = self.__rsc_str();
         repeat(s, n)
