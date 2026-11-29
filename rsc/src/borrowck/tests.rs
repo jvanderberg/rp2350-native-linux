@@ -4055,11 +4055,11 @@ fn profile_file() {
             tm[0] += t.elapsed().as_secs_f64();
             na[0] += allocs() - a;
             let (t, a) = (std::time::Instant::now(), allocs());
-            moves::check(&cx, &mut rep, &cfg);
+            let drops = moves::check(&cx, &mut rep, &cfg);
             tm[1] += t.elapsed().as_secs_f64();
             na[1] += allocs() - a;
             let (t, a) = (std::time::Instant::now(), allocs());
-            loans::check(cx, &mut rep, &cfg);
+            loans::check(cx, &mut rep, &cfg, &drops.drops);
             tm[2] += t.elapsed().as_secs_f64();
             na[2] += allocs() - a;
         }
