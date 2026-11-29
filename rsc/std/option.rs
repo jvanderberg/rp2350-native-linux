@@ -6,6 +6,7 @@ use super::intrinsics::{panic_str, panic_unwrap_none};
 use super::mem::replace;
 use super::result::Result::{self, Err, Ok};
 use super::default::Default;
+use super::ops::{Deref, DerefMut};
 use super::clone::Clone;
 use super::iter::{DoubleEndedIterator, ExactSizeIterator, IntoIterator, Iterator};
 use self::Option::{None, Some};
@@ -205,6 +206,26 @@ impl<T> Option<T> {
 
     pub fn iter_mut(&mut self) -> IterMut<'_, T> {
         IterMut { inner: self.as_mut() }
+    }
+}
+
+/// G39: `Option<&T::Target>` (an `Option<Box<Node>>` as `Option<&Node>`,
+/// an `Option<String>` as `Option<&str>`), as core's.
+impl<T: Deref> Option<T> {
+    pub fn as_deref(&self) -> Option<&T::Target> {
+        match self {
+            Some(t) => Some(t.deref()),
+            None => None,
+        }
+    }
+}
+
+impl<T: DerefMut> Option<T> {
+    pub fn as_deref_mut(&mut self) -> Option<&mut T::Target> {
+        match self {
+            Some(t) => Some(t.deref_mut()),
+            None => None,
+        }
     }
 }
 
