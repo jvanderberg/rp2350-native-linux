@@ -1977,7 +1977,7 @@ impl<'a> B<'a> {
         self.use_place(proj(&place, Proj::Deref), inner)
     }
 
-    pub(super) fn cast(&mut self, o: Operand, from: TyId, to: TyId, span: Sp) -> Rvalue {
+    fn cast(&mut self, o: Operand, from: TyId, to: TyId, span: Sp) -> Rvalue {
         let fk = self.s.tcx.kind(from).clone();
         let tk = self.s.tcx.kind(to).clone();
         let kind = match (&fk, &tk) {
