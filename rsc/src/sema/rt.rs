@@ -209,6 +209,27 @@ impl Sema {
         d
     }
 
+    /// G88: core's `impl Fn for fn items` call, the location rustc gives a
+    /// `#[track_caller]` fn item called through the Fn traits: a file of
+    /// that name without its source.
+    pub fn fn_impl_loc(&mut self) -> DataId {
+        const NAME: &str = "core/src/ops/function.rs";
+        let file = match self.tcx.files.iter().position(|f| f.name == NAME) {
+            Some(i) => FileId(i as u32),
+            None => {
+                self.tcx.files.push(crate::ty::SourceFile::new(String::from(NAME), &[]));
+                self.srcs.push(Vec::new());
+                FileId(self.tcx.files.len() as u32 - 1)
+            }
+        };
+        if let Some(&(_, _, _, d)) = self.rt.locs.iter().find(|&&(f, ..)| f == file) {
+            return d;
+        }
+        let d = self.tcx.add_data(DataDef::Loc { file, line: 79, col: 5 });
+        self.rt.locs.push((file, 79, 5, d));
+        d
+    }
+
     /// A static `rs_spec`, shared between equal specs.
     pub fn spec_data(&mut self, def: DataDef) -> DataId {
         if let Some((_, d)) = self.rt.specs.iter().find(|(k, _)| spec_eq(k, &def)) {
