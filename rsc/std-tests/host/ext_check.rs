@@ -282,6 +282,74 @@ fn main() {
         )*};
     }
     check_parse!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+    // 3.7's slice methods by path against core: the split family over
+    // every length and mid, and the pointers
+    for len in 0..6usize {
+        let base: Vec<i32> = (0..len as i32).map(|x| x * 3 - 4).collect();
+        let a: &[i32] = &base;
+        let f = |x: SOption<(&i32, &[i32])>| match x {
+            SOption::Some((h, t)) => Some((*h, t.to_vec())),
+            SOption::None => None,
+        };
+        assert_eq!(f(SliceExt::split_first(a)), a.split_first().map(|(h, t)| (*h, t.to_vec())));
+        assert_eq!(f(SliceExt::split_last(a)), a.split_last().map(|(h, t)| (*h, t.to_vec())));
+        let (mut m1, mut m2) = (base.clone(), base.clone());
+        if let SOption::Some((h, t)) = SliceExt::split_first_mut(&mut m1[..]) {
+            *h += 100;
+            for x in t.iter_mut() {
+                *x -= 1;
+            }
+        }
+        if let Some((h, t)) = m2.split_first_mut() {
+            *h += 100;
+            for x in t.iter_mut() {
+                *x -= 1;
+            }
+        }
+        if let SOption::Some((l, t)) = SliceExt::split_last_mut(&mut m1[..]) {
+            *l *= 7;
+            if t.len() > 0 {
+                t[0] = 9;
+            }
+        }
+        if let Some((l, t)) = m2.split_last_mut() {
+            *l *= 7;
+            if t.len() > 0 {
+                t[0] = 9;
+            }
+        }
+        assert_eq!(m1, m2, "split_*_mut {}", len);
+        for mid in 0..=len {
+            let (mut m1, mut m2) = (base.clone(), base.clone());
+            let (x1, y1) = SliceExt::split_at_mut(&mut m1[..], mid);
+            let (x2, y2) = m2.split_at_mut(mid);
+            assert_eq!((x1.to_vec(), y1.to_vec()), (x2.to_vec(), y2.to_vec()));
+            for v in x1.iter_mut().chain(y1.iter_mut()) {
+                *v += 1;
+            }
+            for v in x2.iter_mut().chain(y2.iter_mut()) {
+                *v += 1;
+            }
+            assert_eq!(m1, m2);
+        }
+        assert_eq!(SliceExt::as_ptr(a), a.as_ptr());
+        let (r1, r2) = (SliceExt::as_ptr_range(a), a.as_ptr_range());
+        assert_eq!((r1.start, r1.end), (r2.start, r2.end));
+        let mut m = base.clone();
+        let p1 = SliceExt::as_mut_ptr(&mut m[..]);
+        assert_eq!(p1, m.as_mut_ptr());
+    }
+    let zst = [(), (), ()];
+    let (r1, r2) = (SliceExt::as_ptr_range(&zst[..]), zst.as_ptr_range());
+    assert_eq!((r1.start, r1.end), (r2.start, r2.end));
+    let d: &[u8] = stdlite::default::Default::default();
+    let dm: &mut [u8] = stdlite::default::Default::default();
+    assert_eq!((d.len(), dm.len()), (0, 0));
+    let mut w = [1, 2, 3];
+    let mut rest: &mut [i32] = &mut w;
+    let head = stdlite::mem::take(&mut rest);
+    head[1] = 20;
+    assert_eq!((rest.len(), w), (0, [1, 20, 3]));
     println!("ext_check ok");
     // vec::__from_array (G3a's by-value array IntoIterator): the items
     // moved, each dropped once, by the Vec
