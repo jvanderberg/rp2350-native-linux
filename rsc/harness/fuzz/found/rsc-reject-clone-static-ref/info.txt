@@ -1,0 +1,7 @@
+class: rsc-reject
+signature: error: lifetime may not live long enough
+seed: 800013 --size 1.0 --m5 --drop 1 --clone --eq (gen.py of 4771f51)
+detail: /Users/joshv/.t3/worktrees/rp2350-native-linux/rsc-fuzz-0192b7fffedd234b/rsc/target/harness/fuzz-68244-922461354-120/src/m.rs:1:1: error: lifetime may not live long enough
+--- rsc stderr
+/Users/joshv/.t3/worktrees/rp2350-native-linux/rsc-fuzz-0192b7fffedd234b/rsc/target/harness/fuzz-68244-922461354-120/src/m.rs:1:1: error: lifetime may not live long enough
+

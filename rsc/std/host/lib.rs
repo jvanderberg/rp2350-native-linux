@@ -31,5 +31,46 @@ pub mod intrinsics;
 /// `std::fmt` as std-lite sees it (rsc's is compiler-known).
 pub mod fmt;
 
+/// rsc's compiler-bound trait modules, core's here.
+pub mod clone {
+    pub use core::clone::*;
+}
+pub mod cmp {
+    pub use core::cmp::*;
+}
+
 /// Host-only impls of core traits standing in for what rsc does itself.
 mod impls;
+
+/// rsc's compiler-provided `vec!`, over std-lite's Vec: `vec![a, b]` is
+/// `with_capacity(2)` and a push of each; `vec![x; n]` is std's from_elem
+/// (`with_capacity(n)`, n - 1 clones, then x itself, or x dropped when n
+/// is 0), as rsc lowers it. The test wrapper imports it over std's.
+#[macro_export]
+macro_rules! vec {
+    () => {
+        $crate::vec::Vec::new()
+    };
+    ($x:expr; $n:expr) => {
+        $crate::from_elem($x, $n)
+    };
+    ($($x:expr),+ $(,)?) => {{
+        let mut v = $crate::vec::Vec::with_capacity(0usize $(+ { let _ = stringify!($x); 1usize })+);
+        $(v.push($x);)+
+        v
+    }};
+}
+
+#[doc(hidden)]
+pub fn from_elem<T: Clone>(x: T, n: usize) -> vec::Vec<T> {
+    let mut v = vec::Vec::with_capacity(n);
+    let mut i = 1;
+    while i < n {
+        v.push(x.clone());
+        i += 1;
+    }
+    if n > 0 {
+        v.push(x);
+    }
+    v
+}
