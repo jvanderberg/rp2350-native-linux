@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../csv_sum.rs, edited only to get past rsc gaps
-// (S37, P12, P13, P14, P20, P21; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh csv_sum
+// WORKAROUND COPY of tests/ports/csv_sum.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P12 = G50/G49, P13 = G51, P14 = after 3.4, P20 = G56, P21 = done on rsc6/std.
+// Remove it when tests/ports/csv_sum.rs passes as written.
 // csv_sum: read a CSV file with a header from stdin (quoted fields with
 // commas and doubled quotes allowed), then summarize each numeric column
 // (count, sum, min, max, mean) and group one column's sum by another.

@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../calc.rs, edited only to get past rsc gaps
-// (S37, P5, P7, P10, P12, P15, P16; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh calc
+// WORKAROUND COPY of tests/ports/calc.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P5 = G37, P7 = G38, P10 = G47, P12 = G50/G49, P15 = G52, P16 = G53.
+// Remove it when tests/ports/calc.rs passes as written.
 // calc: a calculator REPL over stdin. A tokenizer, a recursive-descent
 // parser into an AST (Box'd enum), an evaluator with variables, functions
 // and error reporting; `let x = ...`, `:vars` and `:quit` commands.

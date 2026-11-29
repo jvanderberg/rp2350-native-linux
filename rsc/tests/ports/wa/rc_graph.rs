@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../rc_graph.rs, edited only to get past rsc gaps
-// (S37, P7, P24; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh rc_graph
+// WORKAROUND COPY of tests/ports/rc_graph.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P7 = G38, P24 = G61.
+// Remove it when tests/ports/rc_graph.rs passes as written.
 // rc_graph: a dependency graph built from Rc<RefCell<Node>> with Weak back
 // edges: a build-order (topological sort) with cycle detection, a DFS that
 // marks nodes through the RefCell, reference counts as nodes come and go,

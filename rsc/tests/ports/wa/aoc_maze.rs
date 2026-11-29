@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../aoc_maze.rs, edited only to get past rsc gaps
-// (S37, P1, P2, P5, P6, P7; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh aoc_maze
+// WORKAROUND COPY of tests/ports/aoc_maze.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P1 = G35, P2 = G36, P5 = G37, P6 = G43, P7 = G38.
+// Remove it when tests/ports/aoc_maze.rs passes as written.
 // aoc_maze: an Advent-of-Code-style grid puzzle. Read a maze from stdin
 // ('#' wall, '.' open, 'S' start, 'E' end, digits are keys), find the
 // shortest path with BFS, then the shortest tour that collects every key.

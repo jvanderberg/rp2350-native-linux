@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../adventure.rs, edited only to get past rsc gaps
-// (S37, P3, P7; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh adventure
+// WORKAROUND COPY of tests/ports/adventure.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P3 = G39, P7 = G38.
+// Remove it when tests/ports/adventure.rs passes as written.
 // adventure: a tiny text adventure driven by stdin. Rooms and exits in a
 // HashMap, items that move between rooms and the inventory, a verb/noun
 // parser with aliases, match guards and nested enums, a game state machine,

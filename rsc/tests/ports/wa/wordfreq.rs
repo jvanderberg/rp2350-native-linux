@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../wordfreq.rs, edited only to get past rsc gaps
-// (S37, P9; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh wordfreq
+// WORKAROUND COPY of tests/ports/wordfreq.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P9 = G42.
+// Remove it when tests/ports/wordfreq.rs passes as written.
 // wordfreq: the N most common words on stdin, case-folded, with ties broken
 // alphabetically; then a histogram of word lengths.
 //@ run-args: 12

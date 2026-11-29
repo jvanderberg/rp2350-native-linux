@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../cal.rs, edited only to get past rsc gaps
-// (S37, P7, P23; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh cal
+// WORKAROUND COPY of tests/ports/cal.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P7 = G38, P23 = G60.
+// Remove it when tests/ports/cal.rs passes as written.
 // cal: `cal` and `date` arithmetic. Proleptic Gregorian dates with day
 // numbers (days since 1970-01-01, either side of it), weekday, ISO week,
 // add/sub days, parse "YYYY-MM-DD", Ord and Display; then a three-month

@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../life.rs, edited only to get past rsc gaps
-// (S37, P7, P22, P23; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh life
+// WORKAROUND COPY of tests/ports/life.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P7 = G38, P22 = G58, P23 = G60.
+// Remove it when tests/ports/life.rs passes as written.
 // life: a port of extras/games/life.c (Conway's Game of Life on a wrapping
 // grid, two cells per character with half blocks, redrawing only the
 // characters that changed). The terminal parts are replaced by a scripted

@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../ini_parse.rs, edited only to get past rsc gaps
-// (S37, P7, P11, P12, P17, P18, P19, P20; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh ini_parse
+// WORKAROUND COPY of tests/ports/ini_parse.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P7 = G38, P11 = G48, P12 = G50/G49, P17 = G54, P18 = G55, P19 = G25, P20 = G56.
+// Remove it when tests/ports/ini_parse.rs passes as written.
 // ini_parse: parse an INI file from stdin into sections of typed values,
 // with comments, quoted strings, continuation lines and ${section.key}
 // interpolation; then query it and write it back out normalized.

@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../sort_uniq.rs, edited only to get past rsc gaps
-// (S37, P28, P29; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh sort_uniq
+// WORKAROUND COPY of tests/ports/sort_uniq.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P28 = G65, P29 = G66.
+// Remove it when tests/ports/sort_uniq.rs passes as written.
 // sort_uniq: `sort | uniq -c | sort -rn` as one program, plus the sort
 // flags people reach for: -f (fold case), -n (numeric), -r, -u, -k N (by
 // whitespace field), and `uniq -d` style duplicates. Each mode runs over

@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../fmt_report.rs, edited only to get past rsc gaps
-// (S37, P43, P44, P45; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh fmt_report
+// WORKAROUND COPY of tests/ports/fmt_report.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P43 = G81, P44 = G84, P45 = G84.
+// Remove it when tests/ports/fmt_report.rs passes as written.
 // fmt_report: a sales report generator that leans on format! the way real
 // report code does: width, fill and alignment from arguments ({:^w$},
 // {:*<10}), precision ({:.2}, {:.*}), signs ({:+}), zero padding ({:08.3}),

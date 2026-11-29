@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../aoc_sand.rs, edited only to get past rsc gaps
-// (S37, R1, P16, P23; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh aoc_sand
+// WORKAROUND COPY of tests/ports/aoc_sand.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, R1 = 3.7.4, P16 = G53, P23 = G60.
+// Remove it when tests/ports/aoc_sand.rs passes as written.
 // aoc_sand: an Advent-of-Code-style simulation. Rock paths ("498,4 ->
 // 498,6 -> 496,6") are parsed with iterator chains and windows over the
 // points, drawn into a HashSet; sand falls from (500, 0) until it pours

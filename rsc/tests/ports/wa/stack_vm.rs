@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../stack_vm.rs, edited only to get past rsc gaps
-// (S37, P4; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh stack_vm
+// WORKAROUND COPY of tests/ports/stack_vm.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P4 = G41.
+// Remove it when tests/ports/stack_vm.rs passes as written.
 // stack_vm: an assembler and interpreter for a tiny stack machine. The
 // program text (on stdin) has labels, comments and a handful of ops; errors
 // carry line numbers and are reported through Result and `?`.

@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../aoc_bits.rs, edited only to get past rsc gaps
-// (S37, P7, P17, P30, P31; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh aoc_bits
+// WORKAROUND COPY of tests/ports/aoc_bits.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P7 = G38, P17 = G54, P30 = G67, P31 = G68.
+// Remove it when tests/ports/aoc_bits.rs passes as written.
 // aoc_bits: bit-twiddling puzzles. The "binary diagnostic" (gamma/epsilon,
 // then filter by the most common bit), a bitmask memory emulator with
 // floating bits, subset enumeration over a u16 mask, Gray codes, a 64-cell

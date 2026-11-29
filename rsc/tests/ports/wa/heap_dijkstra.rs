@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../heap_dijkstra.rs, edited only to get past rsc gaps
-// (S37, P7, P9, P25; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh heap_dijkstra
+// WORKAROUND COPY of tests/ports/heap_dijkstra.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P7 = G38, P9 = G42, P25 = G62.
+// Remove it when tests/ports/heap_dijkstra.rs passes as written.
 // heap_dijkstra: a binary heap written by hand (generic over T: Ord, a
 // max-heap like std's, with Reverse for a min-heap), heapsort, a k-way
 // merge, and Dijkstra's shortest paths on a weighted graph read from text.

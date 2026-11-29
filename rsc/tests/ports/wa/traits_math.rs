@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../traits_math.rs, edited only to get past rsc gaps
-// (S37, R1, P7, P36, P37, P38, P39, P40, ICE1; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh traits_math
+// WORKAROUND COPY of tests/ports/traits_math.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, R1 = 3.7.4, P7 = G38, P36 = G82, P37 = G77, P38 = G89, P39 = G91, P40 = G90, ICE1 = G86.
+// Remove it when tests/ports/traits_math.rs passes as written.
 // traits_math: traits and generics the way a numeric library uses them.
 // A Rational type with the operator traits, Ord, Display, FromStr, Sum and
 // Product; a Num trait with associated consts implemented for i64, f64

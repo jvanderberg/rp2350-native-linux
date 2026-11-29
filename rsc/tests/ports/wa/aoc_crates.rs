@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../aoc_crates.rs, edited only to get past rsc gaps
-// (S37, R1, R2, P5, P7, P21, P34, P35, D1; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh aoc_crates
+// WORKAROUND COPY of tests/ports/aoc_crates.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, R1 = 3.7.4, R2 = G63, P5 = G37, P7 = G38, P21 = done on rsc6/std, P34 = G71, P35 = G72, D1 = 3.4 dyn.
+// Remove it when tests/ports/aoc_crates.rs passes as written.
 // aoc_crates: an Advent-of-Code-style puzzle in two parts. The input is a
 // drawing of crate stacks, a blank line, then "move N from A to B" lines.
 // Parse the drawing column by column, parse each move into a struct with

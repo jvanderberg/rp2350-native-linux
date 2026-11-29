@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../json.rs, edited only to get past rsc gaps
-// (S37, P4, P6, P12, P15, P19, P27, P30, P32; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh json
+// WORKAROUND COPY of tests/ports/json.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P4 = G41, P6 = G43, P12 = G50/G49, P15 = G52, P19 = G25, P27 = G64, P30 = G67, P32 = G69.
+// Remove it when tests/ports/json.rs passes as written.
 // json: a JSON tokenizer and parser over &str with a Peekable<CharIndices>,
 // string escapes including \u, a Value enum with Index by key and by
 // position, a compact and a pretty printer, and path queries like

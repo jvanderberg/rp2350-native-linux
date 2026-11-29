@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../ledger.rs, edited only to get past rsc gaps
-// (S37, P11, P41; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh ledger
+// WORKAROUND COPY of tests/ports/ledger.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P11 = G48, P41 = G92.
+// Remove it when tests/ports/ledger.rs passes as written.
 // ledger: a small bank ledger over files. It reads a journal (stdin, saved
 // to journal.txt first), applies deposits, withdrawals and transfers with
 // validation, writes a report and a CSV export through BufWriter, appends

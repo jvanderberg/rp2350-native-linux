@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../huffman.rs, edited only to get past rsc gaps
-// (S37, R1, P3, P5, P22, P23, P46, P47; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh huffman
+// WORKAROUND COPY of tests/ports/huffman.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, R1 = 3.7.4, P3 = G39, P5 = G37, P22 = G58, P23 = G60, P46 = G96, P47 = G97.
+// Remove it when tests/ports/huffman.rs passes as written.
 // huffman: compress stdin with a Huffman code and back. Byte frequencies
 // in a [u32; 256], a tree of Box'd enum nodes built with a sorted Vec as
 // the queue, canonical code lengths, a BitWriter/BitReader over Vec<u8>,

@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../rain.rs, edited only to get past rsc gaps
-// (S37, P4, P7, K1; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh rain
+// WORKAROUND COPY of tests/ports/rain.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P4 = G41, P7 = G38, K1 = G34.
+// Remove it when tests/ports/rain.rs passes as written.
 // rain: a port of extras/games/rain.c, the falling-glyph "digital rain".
 // The simulation is rain.c's (fixed-point drops, two per column, fading
 // trails, shimmer); output goes through a small Terminal trait. Here the

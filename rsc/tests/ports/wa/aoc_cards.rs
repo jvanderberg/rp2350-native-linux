@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../aoc_cards.rs, edited only to get past rsc gaps
-// (S37, P23, P35, ICE2; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh aoc_cards
+// WORKAROUND COPY of tests/ports/aoc_cards.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P23 = G60, P35 = G72, ICE2 = G88.
+// Remove it when tests/ports/aoc_cards.rs passes as written.
 // aoc_cards: an Advent-of-Code-style "camel cards" puzzle. Parse lines
 // ("32T3K 765") into structs, classify each hand by counting cards in a
 // HashMap, sort by (kind, cards) through derived Ord on enums and tuples,

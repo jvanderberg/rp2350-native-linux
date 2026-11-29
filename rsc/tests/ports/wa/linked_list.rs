@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../linked_list.rs, edited only to get past rsc gaps
-// (S37, P3, R1; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh linked_list
+// WORKAROUND COPY of tests/ports/linked_list.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P3 = G39, R1 = 3.7.4.
+// Remove it when tests/ports/linked_list.rs passes as written.
 // linked_list: a singly linked stack with Box, the classic "too many
 // lists" shape: push/pop/peek, iter/iter_mut/into_iter, reverse in place,
 // Display, Drop without recursion, and a generic sorted insert.

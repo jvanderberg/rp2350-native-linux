@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../wc.rs, edited only to get past rsc gaps
-// (S37, P8; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh wc
+// WORKAROUND COPY of tests/ports/wc.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P8 = G40.
+// Remove it when tests/ports/wc.rs passes as written.
 // wc: count lines, words, chars and bytes on stdin, like `wc -lwmc`, plus
 // the longest line (`wc -L`) and a per-line breakdown with -v.
 //@ run-args: -v

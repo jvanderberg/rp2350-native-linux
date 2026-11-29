@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../grep_lite.rs, edited only to get past rsc gaps
-// (S37, R1, P20; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh grep_lite
+// WORKAROUND COPY of tests/ports/grep_lite.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, R1 = 3.7.4, P20 = G56.
+// Remove it when tests/ports/grep_lite.rs passes as written.
 // grep_lite: search stdin (or files) for a pattern with a tiny regex engine
 // (literal chars, '.', '*', '^', '$', character classes [a-z] and [^...]),
 // with -i, -v, -n, -c and -o, the way `grep` takes them.

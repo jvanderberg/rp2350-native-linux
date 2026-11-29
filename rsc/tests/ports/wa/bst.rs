@@ -1,6 +1,6 @@
-// WORKAROUND COPY of ../bst.rs, edited only to get past rsc gaps
-// (S37, P1, P3, P26; see ../STATUS.md), to check that the rest matches
-// rustc. Re-run with: PORTS_DIR=tests/ports/wa tests/ports/run.sh bst
+// WORKAROUND COPY of tests/ports/bst.rs, edited only to get past these
+// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P1 = G35, P3 = G39, P26 = G59.
+// Remove it when tests/ports/bst.rs passes as written.
 // bst: a binary search tree map with Option<Box<Node>>, generic over
 // K: Ord and V: insert/get/remove (with the in-order successor), height,
 // an in-order iterator with an explicit stack, range queries, map-style
