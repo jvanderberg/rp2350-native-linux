@@ -86,21 +86,28 @@ ENV_ERR = re.compile(r"could not write|No space left|Permission denied|Read-only
 QEMU_ERR = re.compile(r"^qemu-arm: |Error while loading|Exec format error|cannot execute", re.M)
 
 
-def remove_stale_containers():
-    """rsc-fuzz-PID-* containers whose fuzzer is gone (killed with -9, say)."""
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def remove_stale():
+    """rsc-fuzz-PID-* containers and WORK/fuzz-PID-* batch dirs whose fuzzer is gone (killed with -9, say)."""
     p = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}"], stdout=subprocess.PIPE, text=True)
     for name in p.stdout.split():
         m = re.match(r"rsc-fuzz-(\d+)-\d+$", name)
-        if not m:
-            continue
-        try:
-            os.kill(int(m.group(1)), 0)
-            continue  # its fuzzer is alive
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            continue
-        subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if m and not alive(int(m.group(1))):
+            subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if os.path.isdir(WORK):
+        for name in os.listdir(WORK):
+            m = re.match(r"fuzz-(\d+)-\d+-\d+$", name)
+            if m and not alive(int(m.group(1))):
+                shutil.rmtree(os.path.join(WORK, name), ignore_errors=True)
 
 
 class Container:
@@ -163,7 +170,7 @@ class Runner:
     def __init__(self, jobs, rsc_flags=()):
         self.tc = toolchain()
         self.jobs = jobs
-        self.rsc = os.path.join(R, "target", "release", "rsc-host")
+        self.rsc = os.environ.get("RSC_HOST") or os.path.join(R, "target", "release", "rsc-host")
         self.rsc_flags = list(rsc_flags)
         self.rsrt = os.environ.get("RSRT", os.path.join(R, "runtime", "librsrt.a"))
         self.container = None
@@ -351,8 +358,6 @@ def eval_str(r):
 # reported, unfixed bugs that would hide others (gen.py also stops making their
 # triggers unless --known-triggers): name -> (class, signature regex); --no-known keeps them
 KNOWN = {
-    "bug6-guard-let-in-loop": ("rsc-reject", r"cannot assign twice to immutable variable"),
-    "bug7-generic-struct-in-const": ("rsc-reject", r"expected `Pair<T>`, found `Pair`"),
 }
 SKIP_KNOWN = True
 SEEDS_KEPT = 20
@@ -467,7 +472,7 @@ def main(argv):
     import signal
     # SIGTERM (kill, timeout) unwinds like Ctrl-C, so the finally below removes the container
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    remove_stale_containers()
+    remove_stale()
     runner = Runner(a.jobs, a.rsc_flags.split())
     try:
         if a.check:

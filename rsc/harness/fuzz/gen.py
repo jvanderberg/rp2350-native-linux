@@ -200,7 +200,6 @@ class Ctx:
         self.budget = budget
         self.no_move = 0  # >0: no moves (format arguments, guards)
         self.local_fns = []  # fn items in this body
-        self.in_guard = 0
 
     def fresh(self, p="v"):
         self.n += 1
@@ -789,8 +788,6 @@ fn build<T: Make + Val>(n: u32) -> i64 {
                 self.const_ok(x) for _, vk, p in self.p.enums[t[1]] if vk != "rec" for _, x in p)
         if k == "tup":
             return all(self.const_ok(x) for x in t[1:])
-        if k == "pair" and not self.known_triggers:
-            return False  # bug 7: a generic struct literal in a const is rejected
         if k in ("arr", "opt", "pair"):
             return self.const_ok(t[1])
         if k == "res":
@@ -1200,8 +1197,6 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             b, bo = self.expr(t, env, ctx, d + 1, True)
             op = self.pick(["add", "sub", "mul", "div"])
             return "%s(%s, %s)" % (self.helper(op, t), a, b), ao or bo
-        if c == "block" and ctx.in_guard and not self.known_triggers:
-            c = "bit"  # bug 6: a let in a guard in a loop is rejected (E0384)
         if c == "block":
             v = ctx.fresh("b")
             a, ao = self.expr(t, env, ctx, d + 1, True)
@@ -1434,9 +1429,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         for b in binds:
             env.add(b)
         ctx.no_move += 1
-        ctx.in_guard += 1
         g = self.bool_expr(env, ctx, 2)
-        ctx.in_guard -= 1
         ctx.no_move -= 1
         env.pop()
         return g
