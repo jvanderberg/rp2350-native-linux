@@ -1,0 +1,2 @@
+rsc-reject|error[EN]: cannot apply unary operator `-` to type `T`
+rsc-reject|error[EN]: `if` and `else` have incompatible types: expected `T`, found `T`

@@ -1,7 +1,0 @@
-class: rsc-reject
-signature: error[EN]: cannot assign twice to immutable variable
-seed: 501835 --size 1.0 --drop 0 (gen.py of 642381d)
-detail: /Users/joshv/.t3/worktrees/rp2350-native-linux/rsc-fuzz-0192b7fffedd234b/rsc/target/harness/fuzz-11289-913189873-329/src/m.rs:43:265: error[E0384]: cannot assign twice to immutable variable
---- rsc stderr
-/Users/joshv/.t3/worktrees/rp2350-native-linux/rsc-fuzz-0192b7fffedd234b/rsc/target/harness/fuzz-11289-913189873-329/src/m.rs:43:265: error[E0384]: cannot assign twice to immutable variable
-
