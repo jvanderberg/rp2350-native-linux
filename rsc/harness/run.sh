@@ -82,6 +82,12 @@ if [[ $mode == run-pass || $mode == all ]]; then
 	rm -rf "$OUT"/run-* "$OUT"/res.* "$OUT/oracle" "$OUT/cand"
 	run=run-$(date +%s)-$$
 	mkdir -p "$OUT/$run/oracle" "$OUT/$run/cand"
+	# std as the board has it (docs/rsc-m5-rmeta.md): DIR/std.rmeta for
+	# the compiles (RSC_LIB), DIR/libstd.a for the links; built with the
+	# run's flags, so -Z regalloc=off lowers std's code with v0 too
+	mkdir -p "$OUT/$run/std"
+	"$RSC_HOST" $RSC_FLAGS -Z build-std -o "$OUT/$run/std" > /dev/null || echo "run.sh: rsc-host -Z build-std failed" >&2
+	export RSC_LIB=$OUT/$run/std
 	selected "$D" | OUT=$OUT/$run D=$D xargs -P "$JOBS" -n 1 bash -c '
 		n=$1; src=$D/$n.rs
 		ed=$(sed -n "s,^//@ edition: *\([0-9]*\).*,--edition \1,p" "$src")
@@ -103,6 +109,12 @@ if [[ $mode == borrowck || $mode == all ]]; then
 	D=$R/tests/borrowck
 	rm -rf "$OUT/borrowck"
 	mkdir -p "$OUT/borrowck"
+	# std as the board has it (docs/rsc-m5-rmeta.md): DIR/std.rmeta for
+	# the compiles (RSC_LIB), DIR/libstd.a for the links; built with the
+	# run's flags, so -Z regalloc=off lowers std's code with v0 too
+	mkdir -p "$OUT/borrowck/std"
+	"$RSC_HOST" $RSC_FLAGS -Z build-std -o "$OUT/borrowck/std" > /dev/null || echo "run.sh: rsc-host -Z build-std failed" >&2
+	export RSC_LIB=$OUT/borrowck/std
 	selected "$D" | D=$D xargs -P "$JOBS" -n 1 bash -c '
 		n=$1; src=$D/$n.rs; b=$OUT/borrowck/$n
 		rustc +$TC $ORACLE_FLAGS --emit=metadata -o "$b.rmeta" "$src" 2> "$b.oracle.stderr"; echo $? > "$b.oracle.status"

@@ -1,0 +1,525 @@
+//! std on `.rmeta`, sema's side (docs/rsc-m5-rmeta.md, H): the sema
+//! section of `std.rmeta`, sema's tables for std as collected and checked
+//! by `-Z build-std` (`Sema::encode_std`, host only), and their import
+//! into a user crate (`Sema::import_std`), before its own items.
+//!
+//! The import comes right after the user's root file (FileId 0) and
+//! before anything is declared, so std's fns, ADTs and data land at the
+//! writer's ids (`meta::Remap`'s ranges start at 0), and sema's own ids
+//! (scopes, mods, traits, impls) are the writer's too: the section holds
+//! them raw. Types, symbols and files go through the Remap. Spans of
+//! std's params, traits and impls are not kept (no body of std's is
+//! checked again). std has no consts.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use super::traits::{Bound, ImplInfo, TraitInfo, TraitItem};
+use super::*;
+use crate::meta::leb::{bad, Rd};
+use crate::meta::{Error, Remap, R};
+
+// ----------------------------------------------------------------------
+// writing (host only: `-Z build-std`)
+
+#[cfg(not(feature = "board"))]
+struct En(Vec<u8>);
+
+#[cfg(not(feature = "board"))]
+impl En {
+    fn u(&mut self, v: u64) {
+        crate::meta::leb::u(&mut self.0, v);
+    }
+    fn n(&mut self, v: usize) {
+        self.u(v as u64);
+    }
+    fn opt(&mut self, v: Option<u32>) {
+        self.u(v.map_or(0, |x| x as u64 + 1));
+    }
+    fn tys(&mut self, v: &[TyId]) {
+        self.n(v.len());
+        for t in v {
+            self.u(t.0 as u64);
+        }
+    }
+    fn bounds(&mut self, v: &[Bound]) {
+        self.n(v.len());
+        for b in v {
+            self.u(b.ty.0 as u64);
+            self.u(b.tr as u64);
+            self.tys(&b.args);
+        }
+    }
+    fn def(&mut self, d: Def) {
+        let (k, a, b) = match d {
+            Def::Mod(m) => (0, m.0, 0),
+            Def::Adt(a) => (1, a.0, 0),
+            Def::Prim(t) => (2, t.0, 0),
+            Def::Fn(f) => (3, f.0, 0),
+            Def::Const(_) => unreachable!("std has no consts"),
+            Def::Variant(a, v) => (5, a.0, v),
+            Def::Exit => (6, 0, 0),
+            Def::TyAlias(t) => (7, t.0, 0),
+            Def::Trait(t) => (8, t, 0),
+        };
+        self.u(k);
+        self.u(a as u64);
+        self.u(b as u64);
+    }
+}
+
+#[cfg(not(feature = "board"))]
+fn self_kind(k: SelfKind) -> u64 {
+    match k {
+        SelfKind::None => 0,
+        SelfKind::Value => 1,
+        SelfKind::Ref => 2,
+        SelfKind::RefMut => 3,
+    }
+}
+
+#[cfg(not(feature = "board"))]
+impl Sema {
+    /// The sema section of `std.rmeta`: this crate's tables, for a library
+    /// build of std (`Options::lib`, `all_std`).
+    pub fn encode_std(&self) -> Vec<u8> {
+        let mut e = En(Vec::new());
+        e.n(self.scopes.len());
+        for s in &self.scopes {
+            e.opt(s.parent.map(|p| p.0));
+            e.u(s.module.0 as u64);
+            e.n(s.names.len());
+            for &(n, ns, d) in &s.names {
+                e.u(n.index() as u64);
+                e.u((ns == Ns::Value) as u64);
+                e.def(d);
+            }
+        }
+        e.n(self.mods.len());
+        for m in &self.mods {
+            e.u(m.scope.0 as u64);
+            e.opt(m.parent.map(|p| p.0));
+            crate::meta::leb::bytes(&mut e.0, m.path.as_bytes());
+            e.u(m.file.0 as u64);
+        }
+        e.n(self.fninfo.len());
+        for fi in &self.fninfo {
+            let (k, a, b): (u64, u32, u32) = match fi.src {
+                FnSrc::User => (0, 0, 0),
+                FnSrc::Extern => (1, 0, 0),
+                FnSrc::Debug(t) => (2, t.0, 0),
+                FnSrc::StrEq => (3, 0, 0),
+                FnSrc::Eq(t) => (4, t.0, 0),
+                FnSrc::Cmp(t, x) => (5, t.0, x as u32),
+                FnSrc::Display(t) => (6, t.0, 0),
+                FnSrc::FmtImpl(t, x) => (7, t.0, x as u32),
+                FnSrc::DropGlue(t) => (8, t.0, 0),
+                FnSrc::Entry => (9, 0, 0),
+                FnSrc::Instance => (10, 0, 0),
+                FnSrc::Intrinsic(_) => (11, 0, 0),
+                FnSrc::Clone(t) => (12, t.0, 0),
+                FnSrc::Default(t) => (13, t.0, 0),
+                FnSrc::From(t, u) => (14, t.0, u.0),
+            };
+            e.u(k);
+            e.u(a as u64);
+            e.u(b as u64);
+            e.u(fi.file.0 as u64);
+            e.u(fi.scope.0 as u64);
+            e.n(fi.params.len());
+            for p in &fi.params {
+                e.opt(p.name.map(|n| n.index() as u32));
+                e.u(p.mutable as u64);
+            }
+            e.opt(fi.self_ty.map(|t| t.0));
+            match &fi.lts {
+                Some(l) => {
+                    e.u(1);
+                    e.n(l.names.len());
+                    for n in &l.names {
+                        e.u(n.index() as u64);
+                    }
+                    e.n(l.self_slots.len());
+                    for &x in &l.self_slots {
+                        e.u(x as u64);
+                    }
+                    e.u(l.impl_lts as u64);
+                }
+                None => e.u(0),
+            }
+            e.u(fi.parent_generics as u64);
+            e.bounds(&fi.bounds);
+        }
+        e.n(self.adtinfo.len());
+        for a in &self.adtinfo {
+            let bits = a.derive_debug as u64 | (a.derive_eq as u64) << 1 | (a.derive_clone as u64) << 2 | (a.derive_total_eq as u64) << 3 | (a.derive_pord as u64) << 4 | (a.derive_ord as u64) << 5;
+            e.u(bits);
+            e.opt(a.derive_default);
+            e.n(a.ctors.len());
+            for c in &a.ctors {
+                e.u(*c as u64);
+            }
+            e.u(a.params as u64);
+            e.u(a.lifetimes as u64);
+            e.u(a.copy_params);
+        }
+        e.n(self.methods.len());
+        for m in &self.methods {
+            e.u(m.adt.0 as u64);
+            e.u(m.name.index() as u64);
+            e.def(m.def);
+            e.u(self_kind(m.self_kind));
+        }
+        e.n(self.traits.len());
+        for t in &self.traits {
+            e.u(t.name.index() as u64);
+            e.u(t.generics as u64);
+            e.n(t.items.len());
+            for it in &t.items {
+                e.u(it.name.index() as u64);
+                e.u(it.decl.0 as u64);
+                e.u(it.has_default as u64);
+                e.u(self_kind(it.self_kind));
+            }
+            e.bounds(&t.supers);
+            e.opt(t.fmt.map(|f| f as u32));
+            e.u(t.self_defaults);
+            e.u(t.declared as u64);
+            e.n(t.assoc.len());
+            for a in &t.assoc {
+                e.u(a.index() as u64);
+            }
+            e.u(t.own_assoc as u64);
+            e.u(t.file.0 as u64);
+        }
+        e.n(self.impls.len());
+        for im in &self.impls {
+            e.u(im.tr as u64);
+            e.tys(&im.trait_args);
+            e.u(im.self_ty.0 as u64);
+            e.u(im.generics as u64);
+            e.u(im.copy_params);
+            e.bounds(&im.bounds);
+            e.n(im.methods.len());
+            for m in &im.methods {
+                e.opt(m.map(|f| f.0));
+            }
+            e.u(im.file.0 as u64);
+        }
+        e.n(self.trait_decls.0.len());
+        for &(t, i) in &self.trait_decls.0 {
+            e.u(t as u64);
+            e.u(i as u64);
+        }
+        // the ids sema keeps by name
+        for x in [self.str_eq.map(|f| f.0), self.clone_trait, self.default_trait, self.from_trait, self.into_trait, self.peq_trait, self.eq_trait]
+            .into_iter()
+            .chain(self.ops_traits)
+            .chain([self.pord_trait, self.ord_trait, self.ordering.map(|a| a.0), self.std_prelude.map(|s| s.0), self.formatter.map(|a| a.0)])
+            .chain([self.lang_box, self.lang_vec, self.lang_string, self.fmt_error, self.spec_adt].map(|a| a.map(|a| a.0)))
+            .chain([Some(self.display_trait), Some(self.debug_trait), Some(self.drop_trait), self.mem_drop.map(|f| f.0)])
+            .chain([self.fmt_markers.map(|m| m.0 .0), self.fmt_markers.map(|m| m.1 .0)])
+        {
+            e.opt(x);
+        }
+        e.u(self.prelude.0 as u64);
+        e.u(self.fmt_result.0 as u64);
+        e.n(self.assoc_env.len());
+        for &(s, t, n, v) in &self.assoc_env {
+            e.u(s.0 as u64);
+            e.u(t.0 as u64);
+            e.u(n.index() as u64);
+            e.u(v.0 as u64);
+        }
+        e.n(self.hidden.len());
+        for &(f, n) in &self.hidden {
+            e.u(f.0 as u64);
+            e.u(n as u64);
+        }
+        e.n(self.std_mods.len());
+        for m in &self.std_mods {
+            e.u(m.0 as u64);
+        }
+        // (a FnSet since the plan's sema audit: written as its members)
+        let tc: Vec<u32> = (0..self.tcx.fns.len() as u32).filter(|&i| self.track_caller.contains(&FnId(i))).collect();
+        e.n(tc.len());
+        for f in tc {
+            e.u(f as u64);
+        }
+        // std's own instances (in libstd.a): a user crate calls them
+        e.n(self.instances.len());
+        for (g, args, f) in &self.instances {
+            e.u(g.0 as u64);
+            e.tys(args);
+            e.u(f.0 as u64);
+        }
+        e.0
+    }
+}
+
+// ----------------------------------------------------------------------
+// reading
+
+struct De<'a, 'm> {
+    rd: Rd<'a>,
+    m: &'m Remap,
+    /// The first error: reads after it give 0s (counts 0, so the tables
+    /// end), and the import fails with it.
+    err: Option<Error>,
+}
+
+impl De<'_, '_> {
+    fn ok<T>(&mut self, r: R<T>, z: T) -> T {
+        r.unwrap_or_else(|e| {
+            self.err.get_or_insert(e);
+            z
+        })
+    }
+    fn fail(&mut self) {
+        self.err.get_or_insert(bad(Error::Corrupt));
+    }
+    fn u(&mut self) -> u32 {
+        let r = self.rd.u32();
+        self.ok(r, 0)
+    }
+    fn u64(&mut self) -> u64 {
+        let r = self.rd.u();
+        self.ok(r, 0)
+    }
+    fn n(&mut self) -> usize {
+        let r = self.rd.count();
+        self.ok(r, 0)
+    }
+    fn b(&mut self) -> bool {
+        self.u() != 0
+    }
+    fn opt(&mut self) -> Option<u32> {
+        self.u().checked_sub(1)
+    }
+    fn ty_of(&mut self, i: u32) -> TyId {
+        let r = self.m.ty(i);
+        self.ok(r, TyId(0))
+    }
+    fn ty(&mut self) -> TyId {
+        let i = self.u();
+        self.ty_of(i)
+    }
+    fn opt_ty(&mut self) -> Option<TyId> {
+        self.opt().map(|i| self.ty_of(i))
+    }
+    fn sym_of(&mut self, i: u32) -> Sym {
+        let r = self.m.sym(i);
+        self.ok(r, Sym::from_index(0))
+    }
+    fn sym(&mut self) -> Sym {
+        let i = self.u();
+        self.sym_of(i)
+    }
+    fn syms(&mut self) -> Vec<Sym> {
+        let n = self.n();
+        (0..n).map(|_| self.sym()).collect()
+    }
+    fn file(&mut self) -> FileId {
+        let i = self.u();
+        let r = self.m.file(i);
+        self.ok(r, FileId(0))
+    }
+    fn us(&mut self) -> Vec<u32> {
+        let n = self.n();
+        (0..n).map(|_| self.u()).collect()
+    }
+    fn tys(&mut self) -> Vec<TyId> {
+        let n = self.n();
+        (0..n).map(|_| self.ty()).collect()
+    }
+    fn bounds(&mut self) -> Vec<Bound> {
+        let n = self.n();
+        (0..n).map(|_| Bound { ty: self.ty(), tr: self.u(), args: self.tys() }).collect()
+    }
+    fn def(&mut self) -> Def {
+        let (k, a, b) = (self.u(), self.u(), self.u());
+        match k {
+            0 => Def::Mod(ModId(a)),
+            1 => Def::Adt(AdtId(a)),
+            2 => Def::Prim(self.ty_of(a)),
+            3 => Def::Fn(FnId(a)),
+            5 => Def::Variant(AdtId(a), b),
+            7 => Def::TyAlias(self.ty_of(a)),
+            8 => Def::Trait(a),
+            k => {
+                if k != 6 {
+                    self.fail();
+                }
+                Def::Exit
+            }
+        }
+    }
+    fn self_kind(&mut self) -> SelfKind {
+        [SelfKind::None, SelfKind::Value, SelfKind::Ref, SelfKind::RefMut][self.u() as usize & 3]
+    }
+}
+
+impl Sema {
+    /// Imports std's tables (the sema section `sec`, its ids through `m`)
+    /// into a crate that has its root file and nothing declared yet.
+    pub fn import_std(&mut self, sec: &[u8], m: &Remap) -> R<()> {
+        if m.fns.first().is_some_and(|f| f.0 != 0) || m.adts.first().is_some_and(|a| a.0 != 0) {
+            return Err(Error::Corrupt);
+        }
+        let mut d = De { rd: Rd::new(sec), m, err: None };
+        let n = d.n();
+        for _ in 0..n {
+            let parent = d.opt().map(ScopeId);
+            let module = ModId(d.u());
+            let k = d.n();
+            let names = (0..k).map(|_| (d.sym(), if d.b() { Ns::Value } else { Ns::Type }, d.def())).collect();
+            self.scopes.push(Scope { parent, module, names });
+        }
+        let n = d.n();
+        for _ in 0..n {
+            let scope = ScopeId(d.u());
+            let parent = d.opt().map(ModId);
+            let r = d.rd.bytes();
+            let path = String::from(core::str::from_utf8(d.ok(r, b"")).unwrap_or(""));
+            let file = d.file();
+            self.mods.push(ModInfo { scope, parent, path, file });
+        }
+        let n = d.n();
+        for i in 0..n {
+            let (k, a, b) = (d.u(), d.u(), d.u());
+            let ta = d.ty_of(a);
+            let src = match k {
+                0 => FnSrc::User,
+                1 => FnSrc::Extern,
+                2 => FnSrc::Debug(ta),
+                3 => FnSrc::StrEq,
+                4 => FnSrc::Eq(ta),
+                5 => FnSrc::Cmp(ta, b != 0),
+                6 => FnSrc::Display(ta),
+                7 => FnSrc::FmtImpl(ta, b != 0),
+                8 => FnSrc::DropGlue(ta),
+                9 => FnSrc::Entry,
+                10 => FnSrc::Instance,
+                11 => match self.tcx.fns.get(i).and_then(|f| stdsrc::intr_of(self.sy.get(f.name))) {
+                    Some(k) => FnSrc::Intrinsic(k),
+                    None => {
+                        d.fail();
+                        FnSrc::User
+                    }
+                },
+                12 => FnSrc::Clone(ta),
+                13 => FnSrc::Default(ta),
+                14 => FnSrc::From(ta, d.ty_of(b)),
+                _ => {
+                    d.fail();
+                    FnSrc::User
+                }
+            };
+            let file = d.file();
+            let scope = ScopeId(d.u());
+            let k = d.n();
+            let params = (0..k).map(|_| ParamInfo { name: d.opt().map(|s| d.sym_of(s)), mutable: d.b(), sp: Sp::default() }).collect();
+            let self_ty = d.opt_ty();
+            let lts = d.b().then(|| alloc::boxed::Box::new(FnLts { names: d.syms(), self_slots: d.us(), impl_lts: d.u() }));
+            let parent_generics = d.u();
+            let bounds = d.bounds();
+            self.fninfo.push(FnInfo { src, body: None, file, scope, params, self_ty, lts, parent_generics, bounds });
+        }
+        let n = d.n();
+        for _ in 0..n {
+            let bits = d.u();
+            let derive_default = d.opt();
+            let k = d.n();
+            let ctors = (0..k).map(|_| [CtorKind::Unit, CtorKind::Tuple, CtorKind::Named][d.u() as usize % 3]).collect();
+            let (params, lifetimes, copy_params) = (d.u(), d.u(), d.u64());
+            let bit = |k: u32| bits >> k & 1 != 0;
+            self.adtinfo.push(AdtInfo {
+                derive_debug: bit(0),
+                derive_eq: bit(1),
+                derive_clone: bit(2),
+                derive_total_eq: bit(3),
+                derive_pord: bit(4),
+                derive_ord: bit(5),
+                derive_default,
+                ctors,
+                params,
+                lifetimes,
+                copy_params,
+            });
+        }
+        let n = d.n();
+        for _ in 0..n {
+            let (adt, name, def, self_kind) = (AdtId(d.u()), d.sym(), d.def(), d.self_kind());
+            self.methods.push(Method { adt, name, def, self_kind });
+        }
+        let n = d.n();
+        for _ in 0..n {
+            let (name, generics, k) = (d.sym(), d.u(), d.n());
+            let items = (0..k).map(|_| TraitItem { name: d.sym(), decl: FnId(d.u()), has_default: d.b(), self_kind: d.self_kind() }).collect();
+            let supers = d.bounds();
+            let fmt = d.opt().map(|f| if f == 0 { FmtTrait::Display } else { FmtTrait::Debug });
+            let (self_defaults, declared, assoc, own_assoc, file) = (d.u64(), d.u(), d.syms(), d.u(), d.file());
+            self.traits.push(TraitInfo { name, generics, items, supers, fmt, self_defaults, declared, assoc, own_assoc, file, sp: Sp::default() });
+        }
+        let n = d.n();
+        for _ in 0..n {
+            let (tr, trait_args, self_ty, generics, copy_params, bounds) = (d.u(), d.tys(), d.ty(), d.u(), d.u64(), d.bounds());
+            let k = d.n();
+            let methods = (0..k).map(|_| d.opt().map(FnId)).collect();
+            let file = d.file();
+            self.impls.push(ImplInfo { tr, trait_args, self_ty, generics, copy_params, bounds, methods, file, sp: Sp::default() });
+        }
+        let n = d.n();
+        self.trait_decls.0 = (0..n).map(|_| (d.u(), d.u())).collect();
+        let ids: [Option<u32>; 27] = core::array::from_fn(|_| d.opt());
+        let fnid = |x: Option<u32>| x.map(FnId);
+        let adt = |x: Option<u32>| x.map(AdtId);
+        self.str_eq = fnid(ids[0]);
+        [self.clone_trait, self.default_trait, self.from_trait, self.into_trait, self.peq_trait, self.eq_trait] = [ids[1], ids[2], ids[3], ids[4], ids[5], ids[6]];
+        self.ops_traits = [ids[7], ids[8], ids[9], ids[10]];
+        (self.pord_trait, self.ord_trait, self.ordering) = (ids[11], ids[12], adt(ids[13]));
+        (self.std_prelude, self.formatter) = (ids[14].map(ScopeId), adt(ids[15]));
+        [self.lang_box, self.lang_vec, self.lang_string, self.fmt_error, self.spec_adt] = [adt(ids[16]), adt(ids[17]), adt(ids[18]), adt(ids[19]), adt(ids[20])];
+        (self.display_trait, self.debug_trait, self.drop_trait) = (ids[21].unwrap_or(0), ids[22].unwrap_or(0), ids[23].unwrap_or(0));
+        self.mem_drop = fnid(ids[24]);
+        self.fmt_markers = ids[25].zip(ids[26]).map(|(a, b)| (FnId(a), FnId(b)));
+        self.prelude = ScopeId(d.u());
+        self.fmt_result = d.ty();
+        let n = d.n();
+        for _ in 0..n {
+            let x = (ScopeId(d.u()), d.ty(), d.sym(), d.ty());
+            self.assoc_env.push(x);
+        }
+        let n = d.n();
+        for _ in 0..n {
+            let x = (FnId(d.u()), d.u());
+            self.hidden.push(x);
+        }
+        self.std_mods = d.us().into_iter().map(ModId).collect();
+        for f in d.us() {
+            self.track_caller.insert(FnId(f));
+        }
+        let n = d.n();
+        for _ in 0..n {
+            let (g, args, f) = (FnId(d.u()), d.tys(), FnId(d.u()));
+            // sorted by (generic, args), as `instance` searches it (the
+            // args' type ids are the crate's now, so in another order)
+            if let Err(k) = self.instances.binary_search_by(|x| (x.0, &x.1).cmp(&(g, &args))) {
+                self.instances.insert(k, (g, args, f));
+            }
+        }
+        // std's symbols are taken (its fns are global in libstd.a); its
+        // generic fns are instantiated once needed (as embedded: `need`)
+        for i in 0..self.tcx.fns.len() {
+            let s = self.tcx.fns[i].symbol.clone();
+            self.unique_symbol(&s);
+            if self.tcx.fns[i].generics > 0 {
+                self.lazy.insert(FnId(i as u32));
+            }
+        }
+        match d.err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}

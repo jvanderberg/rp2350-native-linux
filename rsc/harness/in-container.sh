@@ -6,6 +6,8 @@
 #
 #   OUT/oracle/NAME        rustc's executable (armv7-unknown-linux-musleabi)
 #   OUT/cand/NAME.o        rsc-host's object, when it made one
+#   OUT/std/libstd.a       std's code (rsc-host -Z build-std), linked before
+#                          librsrt.a when it is there
 # For each, NAME.stdout, NAME.stderr and NAME.status are written next to it;
 # a candidate's link errors go to OUT/cand/NAME.lerr. The candidate is
 # linked as the board's cc links: the cross tcc (XB, the rp2350-native-work
@@ -41,12 +43,14 @@ done
 n_cand=0
 rsrt=
 if [ -f "$RSRT" ]; then rsrt=$RSRT; else echo "in-container: no $RSRT: candidates are linked without librsrt.a" >&2; fi
+libstd=
+[ -f "$OUT/std/libstd.a" ] && libstd=$OUT/std/libstd.a
 for obj in "$OUT"/cand/*.o; do
 	[ -f "$obj" ] || continue
 	base=${obj%.o}
 	name=${base##*/}
 	rm -f "$base.stdout" "$base.stderr" "$base.status" "$base.lerr"
-	if ! $XTCC -g -o "$W/$name" "$obj" $rsrt 2> "$base.lerr"; then
+	if ! $XTCC -g -o "$W/$name" "$obj" $libstd $rsrt 2> "$base.lerr"; then
 		continue
 	fi
 	run "$base" "$W/$name"
