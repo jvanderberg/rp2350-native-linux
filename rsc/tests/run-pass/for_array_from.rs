@@ -1,3 +1,4 @@
+//@ milestone: M6
 // Compiler-known `From<[T; N]>` for Vec, HashMap and HashSet: from_iter
 // over the array's by-value IntoIterator (G3a's), through `T::from`,
 // `.into()` and a generic `From` bound.

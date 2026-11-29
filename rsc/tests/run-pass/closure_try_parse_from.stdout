@@ -1,0 +1,4 @@
+Ok(5) Err(Parse("invalid digit found in string")) Err(Neg)
+Ok(7) true
+Ok(3) Err(Parse("invalid digit found in string"))
+Ok(42)

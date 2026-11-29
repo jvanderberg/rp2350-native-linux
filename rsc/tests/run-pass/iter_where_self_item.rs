@@ -1,3 +1,4 @@
+//@ milestone: M6
 // G32 (L): a default method's `where Self: Tr<Item = (A, B)>` restates
 // Self's own trait with its Item known, as std's unzip needs: calls on
 // self in the body see `(A, B)`.

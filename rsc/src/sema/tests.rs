@@ -1097,9 +1097,12 @@ fn main() { let _ = Get::get(&S); }";
 #[test]
 fn rustc_import_crashes() {
     // (G's rustc import; both were invalid IR in the debug build)
-    // a tuple ctor as a fn value: not supported, not an empty aggregate
+    // a tuple ctor as a fn value (G48: its synthesized fn); of a type with
+    // lifetimes, not supported (not an empty aggregate)
     let (_, d) = run("struct S<T>(T);\nfn main() { let c = 66; let f = S; let _ = f(&c); }");
-    assert!(d.iter().any(|x| x.msg.contains("a tuple constructor used as a function value")), "{}", show(&d));
+    assert!(!d.iter().any(|x| x.level == crate::diag::Level::Error), "{}", show(&d));
+    let (_, d) = run("struct S<'a>(&'a u8);\nfn main() { let c = 66; let f = S; let _ = f(&c); }");
+    assert!(d.iter().any(|x| x.msg.contains("a constructor of a type with lifetimes used as a function value")), "{}", show(&d));
     // a compound assignment through a generic struct's `&mut [T]` field
     let ok = "struct MutSlice<'a, T: 'a> { data: &'a mut [T] }
 fn main() { let mut data = [1, 2, 3]; let slice = MutSlice { data: &mut data }; slice.data[0] += 4; println!(\"{}\", slice.data[0]); }";
@@ -1615,7 +1618,8 @@ fn unused_consts_evaluated() {
         // a form rsc can't evaluate is reported on a use only
         ("const C: i32 = { let y = 1; y };\nfn main() {}", &[]),
         ("fn main() { static A: &char = &'A'; }", &[]),
-        ("static A: &char = &'A';\nfn main() {}", &["-"]),
+        // (a reference in a static: its own data, G58)
+        ("static A: &char = &'A';\nfn main() {}", &[]),
         ("const N: usize = { let y = 1; y };\nfn main() { let _ = [0u8; N]; }", &["-"]),
     ];
     for (src, want) in cases {
@@ -2107,7 +2111,9 @@ fn closure_errors() {
     // `impl Trait` arguments: a turbofish names only the written parameters
     assert!(codes("fn g<T: Copy>(t: T, f: impl FnOnce(T) -> T) -> T { f(t) }\nfn main() { let _ = g::<u8>(1, |x| x); }").is_empty());
     assert_eq!(codes("fn g(f: impl Fn()) { f() }\nfn main() { g::<u8>(|| {}); }"), ["E0107"]);
-    let (_, d) = run("fn g() -> impl Copy { 1 }\nfn main() { g(); }");
+    // a return's: top-level only (G35)
+    assert!(codes("fn g() -> impl Copy { 1 }\nfn main() { g(); }").is_empty());
+    let (_, d) = run("fn g() -> Option<impl Copy> { Some(1) }\nfn main() { g(); }");
     assert!(show(&d).contains("`impl Trait` outside a parameter"), "{}", show(&d));
 }
 
@@ -2363,6 +2369,121 @@ fn cast_hint_literal_only() {
     let ok = "fn main() { let d: i32 = 1; let _ = (3 - d) as u8; let mut e = 1; let _ = (e + 1) as u8; let l: i32 = 2; if e < l { e += 1; } }";
     assert!(codes(ok).is_empty(), "{:?}", codes(ok));
     assert_eq!(codes("fn main() { let _ = -1 as u8; }"), ["E0600"]);
+}
+
+/// G35: return-position `impl Trait` is the body's type, its bound (and
+/// its associated types) checked there; a recursive one is unsupported.
+#[test]
+fn impl_trait_return() {
+    let ok = "fn ev(n: u32) -> impl Iterator<Item = u32> { (0..n).filter(|x| x % 2 == 0) }\nfn add(k: i32) -> impl Fn(i32) -> i32 { move |x| x + k }\nfn main() { let _: u32 = ev(4).sum(); let _ = add(1)(2); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    assert_eq!(codes("fn f() -> impl Iterator<Item = u32> { 5 }\nfn main() { f(); }"), ["E0277"]);
+    assert_eq!(codes("fn f() -> impl Iterator<Item = u32> { 0u8..3 }\nfn main() { f(); }"), ["E0277"]);
+}
+
+/// G44: `-> Self` at `impl<'a> D for &'a str` is `&'a str`, not an elided
+/// output lifetime (E0106). (An escape through it is borrowck's E0515.)
+#[test]
+fn self_ref_impl_lifetimes() {
+    let ok = "trait D { fn d() -> Self; }\nimpl<'a> D for &'a str { fn d() -> Self { \"x\" } }\nfn main() { let _: &str = D::d(); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+}
+
+/// G13: `I: ExactSizeIterator + DoubleEndedIterator` has one Item (their
+/// supertrait's); two unrelated traits' `Item`s stay apart (E0308).
+#[test]
+fn shared_super_assoc() {
+    let ok = "fn f<I: ExactSizeIterator + DoubleEndedIterator>(mut i: I) -> Option<I::Item> { let a = i.next_back(); if i.len() > 0 { i.next() } else { a } }\nfn g<I: ExactSizeIterator<Item = u8> + DoubleEndedIterator>(mut i: I) -> u8 { i.next_back().unwrap() }\nfn main() {}";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    let bad = "trait A { type Item; fn a(&self) -> Self::Item; }\ntrait B { type Item; fn b(&self) -> Self::Item; }\nfn g<T: A + B>(t: &T) { let mut x = t.a(); x = t.b(); }\nfn main() {}";
+    assert_eq!(codes(bad), ["E0308"]);
+}
+
+/// G47: `use E::*` imports a struct variant for `B { x }` (a type path),
+/// in an expression and a pattern; an explicit struct still shadows it.
+#[test]
+fn glob_struct_variant() {
+    let ok = "enum E { A(u8), B { x: u8, y: u8 } }\nuse E::*;\nfn main() { let e = B { x: 2, y: 3 }; let _ = match e { A(v) => v, B { x, y } => x + y }; }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    let shadow = "enum E { B { x: u8 } }\nuse E::*;\nstruct B { y: u16 }\nfn main() { let b = B { y: 1 }; let _ = b.y; let _ = E::B { x: 1 }; }";
+    assert!(codes(shadow).is_empty(), "{:?}", codes(shadow));
+}
+
+/// G49: an unmet bound on a known type that leaves its associated type
+/// unknown is E0277 (rustc's), not E0282; a plain unknown stays E0282.
+#[test]
+fn unmet_bound_over_annotations() {
+    assert_eq!(codes("struct S;\nfn main() { let x: S = \"2\".parse().unwrap(); let _ = x; }"), ["E0277"]);
+    assert_eq!(codes("fn main() { let v = Vec::new(); let _ = v.len(); }"), ["E0282"]);
+}
+
+/// G58: `&x` in a const or static is x's own static data (a slice's,
+/// with its length); the element type still has to match.
+#[test]
+fn const_refs() {
+    let ok = "const A: &[u8] = &[1, 2];\nconst B: &[&str] = &[\"x\"];\nconst C: &u32 = &3;\nstatic E: &[i8] = &[];\nfn main() { let _ = (A.len(), B[0], *C, E.len()); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    assert!(!codes("const A: &[u8] = &[1, 'c'];\nfn main() { let _ = A; }").is_empty());
+}
+
+/// G59: a diagnostic names the checked fn's type parameters (and a
+/// bound's associated type as `I::Item`), not stand-ins.
+#[test]
+fn param_names_in_diagnostics() {
+    let (_, d) = run("struct Node<K, V> { k: K, v: V, next: Option<Box<Node<K, V>>> }\nimpl<K, V> Node<K, V> { fn f(&self) { self.next.frob(); } }\nfn main() {}");
+    assert!(show(&d).contains("`Option<Box<Node<K, V>>>`"), "{}", show(&d));
+    let (_, d) = run("fn f<I: Iterator>(mut i: I) { let x: u8 = i.next().unwrap(); }\nfn main() {}");
+    assert!(show(&d).contains("found `I::Item`"), "{}", show(&d));
+}
+
+/// G35: a closure in the hidden type carries its captures' borrows to the
+/// caller (its region slots counted once its IR is built): `lo` dying
+/// before the iterator is E0597; kept alive, nothing.
+#[test]
+fn impl_trait_closure_borrows() {
+    let codes_bck = |src: &str| -> Vec<String> {
+        let (c, d) = run(src);
+        let mut out: Vec<String> = d.iter().map(|d| String::from(d.code.unwrap_or("-"))).collect();
+        if let Some(c) = c {
+            for b in c.bodies.iter().filter(|b| c.tcx.func(b.func).instance_of.is_none()) {
+                out.extend(crate::borrowck::check_body(&c.tcx, b).iter().filter(|d| d.level == crate::diag::Level::Error).map(|d| String::from(d.code.unwrap_or("-"))));
+            }
+        }
+        out
+    };
+    let f = "fn above<'a>(ks: &'a [u32], lo: &'a u32) -> impl Iterator<Item = &'a u32> + 'a { ks.iter().filter(move |k| *k >= lo) }\n";
+    let bad = std::format!("{f}fn main() {{ let v = vec![1u32, 5]; let it = {{ let lo = 2; above(&v, &lo) }}; let _ = it.count(); }}");
+    assert_eq!(codes_bck(&bad), ["E0597"]);
+    let ok = std::format!("{f}fn main() {{ let v = vec![1u32, 5]; let lo = 2; let it = above(&v, &lo); let _ = it.count(); }}");
+    assert!(codes_bck(&ok).is_empty(), "{:?}", codes_bck(&ok));
+}
+
+/// G75: `?` on `parse()` whose error type is still selection's (`<i64
+/// as FromStr>::Err`) converts by From, not unifying it with the fn's.
+#[test]
+fn try_parse_from() {
+    let ok = "use std::num::ParseIntError;\nstruct E;\nimpl From<ParseIntError> for E { fn from(_: ParseIntError) -> E { E } }\nfn f(s: &str) -> Result<i64, E> { let n: i64 = s.parse()?; Ok(n) }\nfn main() { let _ = f(\"1\"); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    let bad = "struct E;\nfn f(s: &str) -> Result<i64, E> { let n: i64 = s.parse()?; Ok(n) }\nfn main() { let _ = f(\"1\"); }";
+    assert_eq!(codes(bad), ["E0277"]);
+}
+
+/// G77: patterns in fn parameters bind as a closure's; a mismatched
+/// one is E0308.
+#[test]
+fn fn_param_patterns() {
+    let ok = "struct P { x: i32 }\nfn f(&(a, b): &(i32, i32), P { x }: P) -> i32 { a + b + x }\nfn main() { let _ = f(&(1, 2), P { x: 3 }); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    assert_eq!(codes("fn f((a, b): u8) -> u8 { a }\nfn main() {}").first().map(|s| s.as_str()), Some("E0308"));
+}
+
+/// G83: `#[cfg]` on items and statements is evaluated: `cfg(test)` and
+/// `cfg(not(test))` twins are not E0428, a test module isn't checked.
+#[test]
+fn cfg_items() {
+    let ok = "#[cfg(test)]\nfn f() -> u8 { 1 }\n#[cfg(not(test))]\nfn f() -> u8 { 2 }\n#[cfg(test)]\nmod tests { fn t() { nope(); } }\nfn main() { #[cfg(windows)]\nlet x = 1u8;\n#[cfg(unix)]\nlet x = 2u8;\nlet _ = f() + x; }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    assert_eq!(codes("#[cfg(unix)]\nfn f() {}\n#[cfg(target_os = \"linux\")]\nfn f() {}\nfn main() {}"), ["E0428"]);
 }
 
 /// `as` between an integer and a thin raw pointer, both ways; a fat one

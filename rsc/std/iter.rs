@@ -16,6 +16,7 @@ use super::fmt;
 use super::mem::{drop, size_of};
 use super::ops::{Add, Mul};
 use super::option::Option::{self, None, Some};
+use super::result::Result;
 
 pub trait Iterator {
     type Item;
@@ -312,6 +313,37 @@ pub trait Iterator {
             }
         }
         None
+    }
+
+    /// G56: the first `Some(f(x))`.
+    fn find_map<B, F: FnMut(Self::Item) -> Option<B>>(&mut self, f: F) -> Option<B>
+    where
+        Self: Sized,
+    {
+        let mut f = f;
+        while let Some(x) = self.next() {
+            if let Some(b) = f(x) {
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    /// G56: core's, by `next` (R is an Option or a Result: `RscTry`
+    /// stands in for core's unstable Try).
+    fn try_fold<B, F: FnMut(B, Self::Item) -> R, R: RscTry<B>>(&mut self, init: B, f: F) -> R
+    where
+        Self: Sized,
+    {
+        let mut f = f;
+        let mut acc = init;
+        while let Some(x) = self.next() {
+            match f(acc, x).__rsc_branch() {
+                Result::Ok(b) => acc = b,
+                Result::Err(r) => return r,
+            }
+        }
+        R::__rsc_output(acc)
     }
 
     fn position<P: FnMut(Self::Item) -> bool>(&mut self, predicate: P) -> Option<usize>
@@ -1458,6 +1490,40 @@ fn by_key<T, B: Ord, I: Iterator<Item = T>, F: FnMut(&T) -> B>(iter: I, f: F, ma
     Some(best)
 }
 
+// ---- try_fold's Try ----
+
+/// What `try_fold`'s closure may return: core's Try, for Option and
+/// Result. `__rsc_branch` is Ok(value) to go on, Err(self) to stop.
+#[doc(hidden)]
+pub trait RscTry<B>: Sized {
+    fn __rsc_branch(self) -> Result<B, Self>;
+    fn __rsc_output(b: B) -> Self;
+}
+
+impl<B> RscTry<B> for Option<B> {
+    fn __rsc_branch(self) -> Result<B, Option<B>> {
+        match self {
+            Some(b) => Result::Ok(b),
+            None => Result::Err(None),
+        }
+    }
+    fn __rsc_output(b: B) -> Option<B> {
+        Some(b)
+    }
+}
+
+impl<B, E> RscTry<B> for Result<B, E> {
+    fn __rsc_branch(self) -> Result<B, Result<B, E>> {
+        match self {
+            Result::Ok(b) => Result::Ok(b),
+            Result::Err(e) => Result::Err(Result::Err(e)),
+        }
+    }
+    fn __rsc_output(b: B) -> Result<B, E> {
+        Result::Ok(b)
+    }
+}
+
 // ---- Sum and Product ----
 
 /// `iter.sum()`'s target. The ints add with overflow checks (a panic in
@@ -1531,6 +1597,104 @@ impl Sum for f64 { fn sum<I: Iterator<Item = f64>>(iter: I) -> f64 { sum_of(iter
 impl<'a> Sum<&'a f64> for f64 { fn sum<I: Iterator<Item = &'a f64>>(iter: I) -> f64 { sum_of(Copied { it: iter }, -0.0) } }
 impl Product for f64 { fn product<I: Iterator<Item = f64>>(iter: I) -> f64 { product_of(iter, 1.0) } }
 impl<'a> Product<&'a f64> for f64 { fn product<I: Iterator<Item = &'a f64>>(iter: I) -> f64 { product_of(Copied { it: iter }, 1.0) } }
+
+// ---- G43: once, repeat, empty ----
+
+/// `iter::once(x)`: x, once (TrustedLen, DE and ExactSize, as core's).
+pub fn once<T>(value: T) -> Once<T> {
+    Once { inner: Option::Some(value) }
+}
+
+pub struct Once<T> {
+    inner: Option<T>,
+}
+
+impl<T> Iterator for Once<T> {
+    type Item = T;
+    fn __rsc_spec() -> u8 {
+        1
+    }
+    fn next(&mut self) -> Option<T> {
+        self.inner.take()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = if self.inner.is_some() { 1 } else { 0 };
+        (n, Some(n))
+    }
+}
+
+impl<T> DoubleEndedIterator for Once<T> {
+    fn next_back(&mut self) -> Option<T> {
+        self.inner.take()
+    }
+}
+
+impl<T> ExactSizeIterator for Once<T> {}
+
+/// `iter::repeat(x)`: clones of x, without end (TrustedLen with no upper
+/// bound, as core's: so `repeat(x).take(n)` collects to exactly n).
+pub fn repeat<T: Clone>(elt: T) -> Repeat<T> {
+    Repeat { element: elt }
+}
+
+pub struct Repeat<A> {
+    element: A,
+}
+
+impl<A: Clone> Iterator for Repeat<A> {
+    type Item = A;
+    fn __rsc_spec() -> u8 {
+        1
+    }
+    fn next(&mut self) -> Option<A> {
+        Some(self.element.clone())
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (usize::MAX, None)
+    }
+    /// core's: one clone, whatever n is.
+    fn nth(&mut self, n: usize) -> Option<A> {
+        let _ = n;
+        Some(self.element.clone())
+    }
+}
+
+impl<A: Clone> DoubleEndedIterator for Repeat<A> {
+    fn next_back(&mut self) -> Option<A> {
+        Some(self.element.clone())
+    }
+}
+
+/// `iter::empty()`: nothing. (rsc has no PhantomData: an always-None
+/// Option holds T.)
+pub fn empty<T>() -> Empty<T> {
+    Empty { _t: None }
+}
+
+pub struct Empty<T> {
+    _t: Option<T>,
+}
+
+impl<T> Iterator for Empty<T> {
+    type Item = T;
+    fn __rsc_spec() -> u8 {
+        1
+    }
+    fn next(&mut self) -> Option<T> {
+        None
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(0))
+    }
+}
+
+impl<T> DoubleEndedIterator for Empty<T> {
+    fn next_back(&mut self) -> Option<T> {
+        None
+    }
+}
+
+impl<T> ExactSizeIterator for Empty<T> {}
 
 // ---- Range and Step ----
 

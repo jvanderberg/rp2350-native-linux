@@ -472,9 +472,11 @@ impl<'a> Printer<'a> {
             }
             DataVal::Zst => self.s("zst"),
             DataVal::Str(d) => self.data(*d),
+            // (the target's contents, not its id: an imported crate's ids
+            // are offset, G58)
             DataVal::Ref(d) => {
-                self.s("&data");
-                self.s(&num(d.0 as u64));
+                self.s("&");
+                self.data(*d);
             }
             DataVal::Agg(xs) | DataVal::Variant(_, xs) => {
                 if let DataVal::Variant(n, _) = v {

@@ -1,0 +1,69 @@
+; factorials 1..10
+    push 1
+    store 0          ; i = 1
+    push 1
+    store 1          ; acc = 1
+loop:
+    load 0
+    push 11
+    lt
+    jz done
+    load 1
+    load 0
+    mul
+    dup
+    store 1
+    print
+    load 0
+    push 1
+    add
+    store 0
+    jmp loop
+done:
+    halt
+---
+; fib with a subroutine, and emit
+    push 72
+    emit
+    push 105
+    emit
+    push 10
+    emit
+    push 0
+    push 1
+    push 15
+    store 2
+again:
+    call step
+    load 2
+    push 1
+    sub
+    dup
+    store 2
+    jz end
+    jmp again
+step:
+    over
+    print
+    swap
+    over
+    add
+    ret
+end:
+---
+    push 1
+    push 0
+    div
+---
+    push 3
+    frob
+---
+    jmp nowhere
+---
+    push 9
+    store 99
+---
+spin:
+    jmp spin
+---
+    add

@@ -350,6 +350,48 @@ fn main() {
     let head = stdlite::mem::take(&mut rest);
     head[1] = 20;
     assert_eq!((rest.len(), w), (0, [1, 20, 3]));
+    // 3.7's std::ptr and std::char against core's
+    use stdlite::ptr::PtrExt;
+    let x = 3u64;
+    let (pn, pm): (*const u64, *mut u64) = (stdlite::ptr::null(), stdlite::ptr::null_mut());
+    assert_eq!((pn, pm), (core::ptr::null(), core::ptr::null_mut()));
+    assert_eq!((PtrExt::is_null(pn), PtrExt::is_null(pm)), (true, true));
+    assert_eq!(PtrExt::is_null(&x as *const u64), false);
+    let arr = [5u32, 6, 7, 8];
+    let p = arr.as_ptr();
+    unsafe {
+        assert_eq!((PtrExt::add(p, 3), PtrExt::offset(PtrExt::add(p, 3), -2), PtrExt::sub(PtrExt::add(p, 3), 3)), (p.add(3), p.add(3).offset(-2), p.add(3).sub(3)));
+        let mut m = [0u8; 4];
+        let pm = m.as_mut_ptr();
+        assert_eq!((PtrExt::add(pm, 2), PtrExt::offset(pm, 1), PtrExt::sub(PtrExt::add(pm, 4), 1)), (pm.add(2), pm.offset(1), pm.add(4).sub(1)));
+    }
+    let mut y = 4u8;
+    assert_eq!(PtrExt::is_null(&mut y as *mut u8), false);
+    let mut i: u32 = 0;
+    loop {
+        let a = match stdlite::char::from_u32(i) {
+            SOption::Some(c) => Some(c),
+            SOption::None => None,
+        };
+        assert_eq!(a, core::char::from_u32(i), "from_u32 {:x}", i);
+        if let Some(c) = a {
+            assert_eq!(unsafe { stdlite::char::from_u32_unchecked(i) }, c);
+        }
+        if i >= 0xFFFF_FFF0 {
+            break;
+        }
+        // every value near the edges, every 251st elsewhere
+        i = if i < 0x11_0100 && (i < 0x100 || (i > 0xD700 && i < 0xE100) || i > 0x10_FF00) { i + 1 } else { i.saturating_add(251) };
+    }
+    for radix in 2..=36u32 {
+        for num in 0..40u32 {
+            let a = match stdlite::char::from_digit(num, radix) {
+                SOption::Some(c) => Some(c),
+                SOption::None => None,
+            };
+            assert_eq!(a, core::char::from_digit(num, radix));
+        }
+    }
     println!("ext_check ok");
     // vec::__from_array (G3a's by-value array IntoIterator): the items
     // moved, each dropped once, by the Vec

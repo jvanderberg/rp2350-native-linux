@@ -17,6 +17,7 @@ const EINTR: i32 = 4;
 
 mod nr {
     pub const READ: usize = 3;
+    pub const EXECVE: usize = 11;
     pub const PREAD64: usize = 180;
     pub const WRITE: usize = 4;
     pub const CLOSE: usize = 6;
@@ -159,6 +160,49 @@ fn read_fd(fd: i32) -> Result<Vec<u8>, i32> {
             Err(EINTR) => {}
             Err(e) => return Err(e),
         }
+    }
+}
+
+/// `argv` and the environment (this process's, less what `env` replaces,
+/// plus `env`) as execve takes them: NUL-terminated strings and
+/// null-terminated pointer arrays (the pointers are into `args` and `extra`,
+/// whose bytes don't move with them).
+struct CArgv {
+    args: Vec<Vec<u8>>,
+    _extra: Vec<Vec<u8>>,
+    argp: Vec<*const u8>,
+    envp: Vec<*const u8>,
+}
+
+impl ArmSys {
+    fn c_argv(&self, argv: &[&str], env: &[(&str, &str)]) -> Result<CArgv, Errno> {
+        if argv.is_empty() {
+            return Err(EINVAL);
+        }
+        let args: Vec<Vec<u8>> = argv.iter().map(|a| cstr(a)).collect();
+        let extra: Vec<Vec<u8>> = env
+            .iter()
+            .map(|(k, v)| {
+                let mut s = Vec::with_capacity(k.len() + v.len() + 2);
+                s.extend_from_slice(k.as_bytes());
+                s.push(b'=');
+                s.extend_from_slice(v.as_bytes());
+                s.push(0);
+                s
+            })
+            .collect();
+        let mut argp: Vec<*const u8> = args.iter().map(|a| a.as_ptr()).collect();
+        argp.push(core::ptr::null());
+        let mut envp: Vec<*const u8> = Vec::new();
+        for e in self.env() {
+            let replaced = env.iter().any(|(k, _)| e.len() > k.len() && e.starts_with(k.as_bytes()) && e[k.len()] == b'=');
+            if !replaced {
+                envp.push(e.as_ptr());
+            }
+        }
+        envp.extend(extra.iter().map(|e| e.as_ptr()));
+        envp.push(core::ptr::null());
+        Ok(CArgv { args, _extra: extra, argp, envp })
     }
 }
 
@@ -315,38 +359,9 @@ impl Sys for ArmSys {
     }
 
     fn spawn_wait(&mut self, argv: &[&str], env: &[(&str, &str)]) -> Result<i32, Errno> {
-        if argv.is_empty() {
-            return Err(EINVAL);
-        }
-        // every string the child needs, NUL-terminated, built before the fork
-        let args: Vec<Vec<u8>> = argv.iter().map(|a| cstr(a)).collect();
-        let extra: Vec<Vec<u8>> = env
-            .iter()
-            .map(|(k, v)| {
-                let mut s = Vec::with_capacity(k.len() + v.len() + 2);
-                s.extend_from_slice(k.as_bytes());
-                s.push(b'=');
-                s.extend_from_slice(v.as_bytes());
-                s.push(0);
-                s
-            })
-            .collect();
-        let mut argp: Vec<*const u8> = args.iter().map(|a| a.as_ptr()).collect();
-        argp.push(core::ptr::null());
-        let mut envp: Vec<*const u8> = Vec::new();
-        for e in self.env() {
-            // the parent's, less what `env` replaces
-            let replaced = env.iter().any(|(k, _)| {
-                e.len() > k.len() && e.starts_with(k.as_bytes()) && e[k.len()] == b'='
-            });
-            if !replaced {
-                envp.push(e.as_ptr());
-            }
-        }
-        envp.extend(extra.iter().map(|e| e.as_ptr()));
-        envp.push(core::ptr::null());
+        let c = self.c_argv(argv, env)?;
         let mut err = 0i32;
-        let pid = unsafe { vfork_exec(args[0].as_ptr(), argp.as_ptr(), envp.as_ptr(), &mut err) };
+        let pid = unsafe { vfork_exec(c.args[0].as_ptr(), c.argp.as_ptr(), c.envp.as_ptr(), &mut err) };
         if (-4095..0).contains(&pid) {
             return Err(Errno(-pid as i32));
         }
@@ -355,6 +370,16 @@ impl Sys for ArmSys {
             return Err(Errno(err));
         }
         Ok(st)
+    }
+
+    fn exec(&mut self, argv: &[&str], env: &[(&str, &str)]) -> Errno {
+        match self.c_argv(argv, env) {
+            Ok(c) => match sc(nr::EXECVE, [c.args[0].as_ptr() as usize, c.argp.as_ptr() as usize, c.envp.as_ptr() as usize, 0, 0, 0]) {
+                Err(e) => Errno(e),
+                Ok(_) => EINVAL,
+            },
+            Err(e) => e,
+        }
     }
 
     fn peak_kib(&mut self) -> u32 {

@@ -40,6 +40,12 @@ pub trait Sys {
     /// 128 + the signal that ended it. `argv[0]` is the path to execute.
     /// The child gets this process's environment plus `env` on top.
     fn spawn_wait(&mut self, argv: &[&str], env: &[(&str, &str)]) -> Result<i32, Errno>;
+    /// Replace this process with `argv` (as [`spawn_wait`](Sys::spawn_wait)
+    /// runs it): returns only on failure, ENOSYS where there is no exec
+    /// (the caller spawns instead).
+    fn exec(&mut self, _argv: &[&str], _env: &[(&str, &str)]) -> Errno {
+        ENOSYS
+    }
     /// Peak memory in KiB (getrusage `ru_maxrss` on Linux), for
     /// `-Z time-passes`; 0 when unknown.
     fn peak_kib(&mut self) -> u32;

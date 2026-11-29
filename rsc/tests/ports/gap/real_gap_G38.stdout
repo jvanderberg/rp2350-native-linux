@@ -1,0 +1,22 @@
+alpha, beta, gamma
+alphabetagamma
+alpha
+[]
+x -> y -> z
+x::y::z
+"a|b||c"
+é·ü 6
+alpha<>beta<>gamma
+alpha<>beta<>gamma
+alphabetagamma
+concat
+[]
+[1, 2, 3]
+[1, 2, 0, 0, 3]
+[1, 2, 9, 9, 9, 9, 3]
+[1, 2, 3, 4]
+['h', 'i', ' ', 'y', 'o']
+3 + 1 + 4
+line 1
+line 2
+line 3

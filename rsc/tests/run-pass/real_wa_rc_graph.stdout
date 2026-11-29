@@ -1,0 +1,17 @@
+9 nodes
+build order: math gfx fmt log ui sock net app tests
+cost(app) = 25
+cost(net) = 13
+cost(tests) = 30
+cost(fmt) = 3
+users of log: ["app", "net", "ui"]
+log: strong 6 weak 1
+cycle: a -> b -> c -> a
+fixed: Ok(["e", "d", "c", "b", "a"])
+a alive after drop: false
+path [3, 2, 1], [4, 1]
+sum 10, root visits 2, mid visits 1
+mid strong 2 weak 1; root strong 1 weak 2
+borrowed while mutably borrowed fails: true
+leaf parent after root dropped: Some(2)
+leaf parent after mid dropped: None

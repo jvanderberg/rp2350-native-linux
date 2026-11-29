@@ -1,0 +1,10 @@
+Some('7') Some('b') None
+41 Some('A')
+d7ff Some('\u{d7ff}')
+d800 None
+dfff None
+e000 Some('\u{e000}')
+10ffff Some('\u{10ffff}')
+110000 None
+1f980 Some('🦀')
+☺ 3

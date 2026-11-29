@@ -4,8 +4,11 @@
 //! block gives back its top when 64 KiB and a quarter of it are free; mmap
 //! pages come from the lowest free run, which keeps the top free).
 //!
-//! - **Small blocks** (up to 2 KiB, alignment up to 8) come from 16 KiB
-//!   chunks, one size class per chunk, with a free list in each chunk. A
+//! - **Small blocks** (up to 2 KiB, alignment up to 8) come from chunks,
+//!   one size class per chunk, with a free list in each chunk. A chunk is
+//!   4 KiB for blocks up to 512 bytes, 8 KiB up to 1 KiB, 16 KiB above
+//!   (seven blocks at least): most classes have only a few blocks live, and
+//!   each keeps a partly used chunk mapped, so small chunks waste less. A
 //!   chunk whose blocks are all free is unmapped, unless it is the last one
 //!   of its class and fewer than MAX_SPARE such empty chunks are kept (so
 //!   that a loop that allocates and frees one block doesn't map and unmap
@@ -17,7 +20,7 @@
 //!   large realloc that changes the page count copies.
 //!
 //! One thread only. A chunk is found from an address through a sorted
-//! table of chunk addresses (a 4 MiB block holds at most 256 chunks).
+//! table of chunk addresses (a 4 MiB block holds at most 1024 chunks).
 
 use crate::arm;
 use core::alloc::{GlobalAlloc, Layout};
@@ -25,9 +28,8 @@ use core::cell::UnsafeCell;
 use core::ptr::null_mut;
 
 const PAGE: usize = 4096;
-const CHUNK: usize = 16 * 1024;
 const HEADER: usize = 32;
-const MAX_TABLE: usize = 256;
+const MAX_TABLE: usize = 1024;
 /// Empty chunks kept mapped, at most
 const MAX_SPARE: usize = 4;
 /// Size classes in bytes, multiples of 8. Up to 25% waste per block.
@@ -83,6 +85,12 @@ static HEAP: Heap = Heap(UnsafeCell::new(State {
 
 fn pages(n: usize) -> usize {
     (n + PAGE - 1) & !(PAGE - 1)
+}
+
+/// The chunk size of class `c`: 4 KiB up to 512-byte blocks (CLASSES[15]),
+/// 8 KiB up to 1 KiB (CLASSES[18]), 16 KiB above.
+fn chunk_size(c: usize) -> usize {
+    PAGE << ((c > 15) as usize + (c > 18) as usize)
 }
 
 fn class_of(size: usize) -> usize {
@@ -141,7 +149,7 @@ impl State {
         let i = self.find(a + 1); // first chunk above a
         if i > 0 {
             let base = self.table[i - 1];
-            if a < base + CHUNK {
+            if a < base + chunk_size(unsafe { (*(base as *const Chunk)).class } as usize) {
                 return base as *mut Chunk;
             }
         }
@@ -180,7 +188,7 @@ impl State {
         if self.ntable == MAX_TABLE {
             return null_mut();
         }
-        let p = self.map(CHUNK) as *mut Chunk;
+        let p = self.map(chunk_size(c)) as *mut Chunk;
         if p.is_null() {
             return null_mut();
         }
@@ -231,7 +239,7 @@ impl State {
                 b
             };
             (*ch).live += 1;
-            if (*ch).free.is_null() && (*ch).bump as usize + size as usize > CHUNK {
+            if (*ch).free.is_null() && (*ch).bump as usize + size as usize > chunk_size(c) {
                 self.unlink(ch);
             }
             p
@@ -261,7 +269,7 @@ impl State {
                 }
                 self.ntable -= 1;
                 self.chunks_in_class[c] -= 1;
-                self.unmap(ch as *mut u8, CHUNK);
+                self.unmap(ch as *mut u8, chunk_size(c));
             }
         }
     }

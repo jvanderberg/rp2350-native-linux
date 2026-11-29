@@ -1,3 +1,4 @@
+//@ milestone: M6
 // G33 (stackfall): a const as an array length inside a type alias, the
 // alias used in a const's, a static's, a struct field's and a local's type.
 const W: usize = 4;

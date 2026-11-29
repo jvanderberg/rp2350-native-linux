@@ -1329,6 +1329,8 @@ fn header_pass_matches_full_pass_items() {
     for f in corpus_files() {
         let src = std::fs::read(&f).unwrap();
         let mut ast = Ast::new();
+        // (as the full parse: cfg'd-out items kept, G83)
+        ast.keep_cfg = true;
         let mut sy = Interner::new();
         let mut diags = Vec::new();
         let (pf, _) = parse_items(src.clone(), FileId(0), Edition::E2021, &mut ast, &mut sy, &mut diags);

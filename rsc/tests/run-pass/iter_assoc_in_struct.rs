@@ -1,3 +1,4 @@
+//@ milestone: M6
 // G6: an associated type of a struct's parameter in its fields (core's
 // Peekable shape), through impls, a generic fn's `&mut Pk<I>`, a written
 // `Pk<vec::IntoIter<String>>` (drops), and inference at a Range.

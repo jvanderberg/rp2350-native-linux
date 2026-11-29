@@ -89,6 +89,8 @@ fn main() {
             let p: &str = p;
             assert_eq!(fwd_s(StrExt::split(s, p)), s.split(p).collect::<Vec<_>>(), "split {:?} {:?}", s, p);
             assert_eq!(fwd_s(StrExt::rsplit(s, p)), s.rsplit(p).collect::<Vec<_>>(), "rsplit {:?} {:?}", s, p);
+            assert_eq!(fwd_s(StrExt::split_inclusive(s, p)), s.split_inclusive(p).collect::<Vec<_>>(), "split_inclusive {:?} {:?}", s, p);
+            assert_eq!(fwd_s(StrExt::matches(s, p)), s.matches(p).collect::<Vec<_>>(), "matches {:?} {:?}", s, p);
             for k in 0..4 {
                 assert_eq!(fwd_s(StrExt::splitn(s, k, p)), s.splitn(k, p).collect::<Vec<_>>(), "splitn {:?} {} {:?}", s, k, p);
             }
@@ -104,13 +106,15 @@ fn main() {
             let ps = stdlite::string::String::from(p);
             assert_eq!(fwd_s(StrExt::split(s, &ps)), s.split(p).collect::<Vec<_>>());
             assert_eq!(o(StrExt::split_once(s, &&*p)), s.split_once(&p));
-            n += 12;
+            n += 14;
         }
         for c in chars {
             for sched in SCHEDS {
                 assert_eq!(drain_s(StrExt::split(s, c), sched), drain_c(s.split(c), sched), "split {:?} {:?} {:x}", s, c, sched);
                 assert_eq!(drain_s(StrExt::rsplit(s, c), sched), drain_c(s.rsplit(c), sched), "rsplit {:?} {:?} {:x}", s, c, sched);
-                n += 2;
+                assert_eq!(drain_s(StrExt::split_inclusive(s, c), sched), drain_c(s.split_inclusive(c), sched), "split_inclusive {:?} {:?} {:x}", s, c, sched);
+                assert_eq!(drain_s(StrExt::matches(s, c), sched), drain_c(s.matches(c), sched), "matches {:?} {:?} {:x}", s, c, sched);
+                n += 4;
             }
             for k in 0..4 {
                 assert_eq!(fwd_s(StrExt::splitn(s, k, c)), s.splitn(k, c).collect::<Vec<_>>(), "splitn {:?} {} {:?}", s, k, c);
@@ -199,6 +203,16 @@ fn main() {
         let b = String::from_utf8_lossy(v).into_owned();
         assert_eq!((a.as_str(), a.capacity()), (b.as_str(), b.capacity()), "from_utf8_lossy {:?}", v);
         n += 3;
+    }
+    // G41: CharExt::from_u32 against core's, near every edge and sparsely elsewhere
+    let mut i: u32 = 0;
+    loop {
+        assert_eq!(o(<char as stdlite::str::CharExt>::from_u32(i)), char::from_u32(i), "from_u32 {:x}", i);
+        n += 1;
+        if i >= 0xFFFF_FF00 {
+            break;
+        }
+        i = if i < 0x100 || (i > 0xD7F0 && i < 0xE010) || (i > 0x10_FFF0 && i < 0x11_0010) { i + 1 } else { i.saturating_add(997) };
     }
     println!("str_check: {} cases", n);
 }

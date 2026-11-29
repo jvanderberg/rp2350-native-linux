@@ -80,7 +80,8 @@ for n in $names; do
 	[ -f "$src" ] || { bad "$n" "no $src"; continue; }
 	ms=$(sed -n 's,^//@ milestone: \(M[0-9]*\).*,\1,p' "$src" | head -1)
 	[ -n "$milestone" ] && [ "$ms" != "$milestone" ] && continue
-	exe=$T/$n
+	mkdir -p "$T/bin"
+	exe=$T/bin/$n
 	ed=$(sed -n 's,^//@ edition: *\([0-9]*\).*,--edition \1,p' "$src" | head -1)
 	# $ed is unquoted on purpose: empty, or the two words "--edition N"
 	if ! "$RSC" -Z time-passes $ed "$src" -o "$exe" > "$T/cout" 2> "$T/cerr"; then
@@ -90,8 +91,16 @@ for n in $names; do
 		continue
 	fi
 	echo "== $n: rsc" >> "$LOG"; cat "$T/cerr" >> "$LOG"
-	"$exe" > "$T/out" 2> "$T/err" < /dev/null
+	# as in-container.sh's run(): a fresh, empty cwd, argv[0] NAME (found
+	# on PATH), stdin from NAME.stdin (else /dev/null), "//@ run-args:"
+	# split at blanks (docs/rsc-m6-plan.md 3.5.6)
+	in=/dev/null; [ -f "$D/run-pass/$n.stdin" ] && in=$D/run-pass/$n.stdin
+	ra=$(sed -n 's,^//@ run-args: *,,p' "$src" | head -1)
+	rm -rf "$T/cwd"; mkdir "$T/cwd"
+	# $ra is unquoted on purpose: split into words, as read -ra splits it
+	(cd "$T/cwd" && PATH=$T/bin:$PATH "$n" $ra) > "$T/out" 2> "$T/err" < "$in"
 	st=$?
+	rm -rf "$T/cwd"
 	got=$(outcome $st "$T/err")
 	want=$(sed 's/ status=[0-9]*//' "$D/run-pass/$n.outcome")
 	rm -f "$exe"
