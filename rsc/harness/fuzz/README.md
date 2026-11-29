@@ -156,6 +156,12 @@ program's structs, called as methods, `Val::val(&x)` and
 trait `Make` with an associated fn called as `T::make`, `u8::make` and
 `build::<Pair<u16>>(n)`.
 
+`--clone` (with `--drop`): most Drop types are Clone, derived or by a
+hand-written impl that prints `clone NAME` (and adds 1000 to a D's id,
+so the drops show which copy went); `P.clone()` of any readable place
+(locals, fields, through references) and, with `--m5`, a generic
+`dup<T: Clone>(&P)`, wherever a Drop value is made.
+
 Hand-reduced reproducers, where the reducer's `min.rs` still carries
 noise, are `repro.rs` beside it, with a comment saying what differs.
 `fuzz.sh --no-known --check found/*/repro.rs` reruns them all.

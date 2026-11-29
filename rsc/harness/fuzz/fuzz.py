@@ -462,6 +462,7 @@ def main(argv):
     ap.add_argument("--m5", action="store_true")
     ap.add_argument("--drop", type=int, default=None, help="1: non-Copy types, moves and Drop in every program, 0: none (default: half)")
     ap.add_argument("--qpath", action="store_true", help="with --m5: qualified paths (unsupported in rsc so far)")
+    ap.add_argument("--clone", action="store_true", help="Clone on the Drop types: derives, impls, .clone(), dup<T: Clone> (with --drop)")
     ap.add_argument("--no-known", action="store_true", help="report the known bugs (KNOWN) too")
     ap.add_argument("--known-triggers", action="store_true", help="generate what triggers the known bugs")
     ap.add_argument("--no-reduce", action="store_true")
@@ -521,10 +522,12 @@ def fuzz(a, runner):
         b = a.batch if a.n is None else min(a.batch, a.n - done)
         seeds = list(range(seed, seed + b))
         seed += b
-        opts = "--size %s%s%s%s%s (gen.py of %s)" % (a.size, "" if a.hazard is None else " --hazard %s" % a.hazard, " --m5" if a.m5 else "",
-                                                   "" if a.drop is None else " --drop %d" % a.drop, " --qpath" if a.qpath else "", rev)
+        opts = "--size %s%s%s%s%s%s%s (gen.py of %s)" % (
+            a.size, "" if a.hazard is None else " --hazard %s" % a.hazard, " --m5" if a.m5 else "",
+            "" if a.drop is None else " --drop %d" % a.drop, " --qpath" if a.qpath else "",
+            " --clone" if a.clone else "", " --known-triggers" if a.known_triggers else "", rev)
         srcs = {s: gen.Gen(s, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
-                           a.known_triggers).generate() for s in seeds}
+                           a.known_triggers, clone=a.clone).generate() for s in seeds}
         tb = time.time()
         for attempt in range(4):
             try:

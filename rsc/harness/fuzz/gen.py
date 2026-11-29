@@ -207,8 +207,12 @@ class Ctx:
 
 
 class Gen:
-    def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False, known_triggers=False):
+    def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False, known_triggers=False,
+                 clone=False):
         self.r = random.Random(seed)
+        self.clone = clone  # Clone on the Drop types: derived or by hand, `.clone()`, `dup<T: Clone>`
+        self.clonable = set()  # names of the Drop types that are Clone
+        self.clone_impl = set()  # ... with a hand-written impl (it prints, and the id goes up 1000)
         self.qpath = qpath  # <T as Trait>::f (rsc: "a qualified path is not supported")
         self.nest = 0  # expr calls in progress
         self.known_triggers = known_triggers  # generate what triggers the reported, unfixed bugs
@@ -354,6 +358,38 @@ class Gen:
             if self.chance(0.5):
                 vs.append(("R", "rec", [("d", ("d", self.pick(ds))), ("x", "i32")]))
             self.p.ncenums["M%d" % i] = vs
+        if self.clone:
+            self.pick_clonable()
+
+    def pick_clonable(self):
+        """Which Drop types are Clone (a separate stream: the rest of the program stays the same)."""
+        cr = random.Random(self.seed ^ 0xc10e)
+        for name in sorted(self.p.ncs):
+            k, fields, _ = self.p.ncs[name]
+            parts = [ft[1] for _, ft in fields if is_nc(ft)]
+            if all(p in self.clonable for p in parts) and cr.random() < 0.85:
+                self.clonable.add(name)
+                if cr.random() < 0.3:
+                    self.clone_impl.add(name)
+        for name in sorted(self.p.ncenums):
+            parts = [pt[1] for _, _, payload in self.p.ncenums[name] for _, pt in payload if is_nc(pt)]
+            if all(p in self.clonable for p in parts) and cr.random() < 0.8:
+                self.clonable.add(name)
+
+    def is_clone(self, t):
+        return is_nc(t) and t[1] in self.clonable
+
+    def clone_expr(self, t, env, ctx):
+        """`P.clone()` of a readable place of type t (or `dup(&P)`), or None."""
+        if not self.is_clone(t):
+            return None
+        ps = [c for c, _ in self.places(env, t, ctx)]
+        if not ps:
+            return None
+        p = self.pick(ps)
+        if self.m5 and self.chance(0.25):
+            return "dup(&%s)" % p
+        return "(%s).clone()" % p if p.startswith("*") else "%s.clone()" % p
 
     def nc_ty(self):
         c = self.wpick([(4, "d"), (2, "od"), (2, "h"), (1, "m")])
@@ -370,11 +406,25 @@ class Gen:
         o = []
         for name in sorted(self.p.ncs):
             k, fields, has_drop = self.p.ncs[name]
+            if name in self.clonable and name not in self.clone_impl:
+                o.append("#[derive(Clone)]")
             o.append("struct %s {" % name)
             for f, t in fields:
                 o.append("    %s: %s," % (f, self.p.rs(t)))
             o.append("}")
             o.append("")
+            if name in self.clone_impl:
+                o.append("impl Clone for %s {" % name)
+                o.append("    fn clone(&self) -> Self {")
+                if k == "d":
+                    o.append('        println!("clone %s {}", self.id);' % name)
+                    o.append("        %s { id: self.id + 1000, v: self.v }" % name)
+                else:
+                    o.append('        println!("clone %s");' % name)
+                    o.append("        %s { %s }" % (name, ", ".join("%s: self.%s.clone()" % (f, f) for f, _ in fields)))
+                o.append("    }")
+                o.append("}")
+                o.append("")
             if has_drop:
                 scal = [f for f, t in fields if isinstance(t, str)]
                 o.append("impl Drop for %s {" % name)
@@ -384,6 +434,8 @@ class Gen:
                 o.append("}")
                 o.append("")
         for name in sorted(self.p.ncenums):
+            if name in self.clonable:
+                o.append("#[derive(Clone)]")
             o.append("enum %s {" % name)
             for v, k, payload in self.p.ncenums[name]:
                 if k == "unit":
@@ -425,7 +477,12 @@ class Gen:
         return [v for v in env.vars() if v.ty == t and v.loopdepth == env.loopdepth and v.name not in env.frozen]
 
     def nc_expr(self, t, env, ctx, d):
-        c = self.wpick([(4, "lit"), (3, "move"), (2, "call"), (1 if d < 2 else 0, "if")])
+        c = self.wpick([(4, "lit"), (3, "move"), (2, "call"), (1 if d < 2 else 0, "if"),
+                        (3 if self.clone else 0, "clone")])
+        if c == "clone":
+            r = self.clone_expr(t, env, ctx)
+            if r:
+                return r
         if c == "move":
             vs = self.movable(env, ctx, t)
             if vs:
@@ -636,6 +693,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
 
     def m5_source(self):
         o = [self.M5_SRC]
+        if self.clone:
+            o.append("fn dup<T: Clone>(x: &T) -> T {\n    x.clone()\n}\n")
         for t in INTS:
             o.append("impl Val for %s {\n    fn val(&self) -> i64 {\n        (*self as i64) & 0xffff_ffff\n    }\n}\n" % t)
             o.append("impl Make for %s {\n    fn make(n: u32) -> %s {\n        n as %s\n    }\n}\n" % (t, t, t))
@@ -2651,9 +2710,10 @@ def main(argv):
     ap.add_argument("--drop", type=int, default=None, help="1: non-Copy types and moves, 0: none (default: per seed)")
     ap.add_argument("--qpath", action="store_true", help="with --m5: qualified paths <T as Trait>::f")
     ap.add_argument("--known-triggers", action="store_true", help="also what triggers known, unfixed rsc bugs")
+    ap.add_argument("--clone", action="store_true", help="Clone on the Drop types (with --drop)")
     a = ap.parse_args(argv[1:])
     sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
-                         a.known_triggers).generate())
+                         a.known_triggers, clone=a.clone).generate())
 
 
 if __name__ == "__main__":
