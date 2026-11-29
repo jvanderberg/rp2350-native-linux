@@ -2276,8 +2276,10 @@ impl<'a> Ck<'a> {
                     self.args(e, &[p.str_ref], &args, "method");
                     return self.s.fmt_result;
                 }
+                // (an associated fn without `self` is no method: the probe
+                // goes on, `W::clone(orig)` beside a Deref to a Clone type)
                 Some(TyKind::Adt(a, _)) => {
-                    let m = self.s.methods.iter().find(|m| m.adt == a && m.name == mc.name).map(|m| (m.def, m.self_kind));
+                    let m = self.s.methods.iter().find(|m| m.adt == a && m.name == mc.name && m.self_kind != SelfKind::None).map(|m| (m.def, m.self_kind));
                     if let Some((Def::Fn(f), sk)) = m {
                         return self.method_found(e, &mc, &args, i, st, f, sk, None, None);
                     }
@@ -2305,7 +2307,8 @@ impl<'a> Ck<'a> {
                 _ => {}
             }
             // the traits' methods, after the inherent ones
-            let cands = self.trait_cands(st, mc.name);
+            let mut cands = self.trait_cands(st, mc.name);
+            cands.retain(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind != SelfKind::None);
             if cands.len() > 1 {
                 let m = cat(&["multiple applicable items in scope: `", self.s.name(mc.name), "`"]);
                 self.err(mc.name_sp, "E0034", m);
