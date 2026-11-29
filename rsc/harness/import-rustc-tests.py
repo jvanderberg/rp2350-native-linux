@@ -45,10 +45,11 @@ import compare  # noqa: E402
 COMMIT = "8bab26f4f68e0e26f0bb7960be334d5b520ea452"
 # borrowck and nll hold the closure borrowck tests too (closure-*,
 # *-closure-*); closures and unboxed-closures are M6's (the closures note,
-# docs/rsc-m6-closures-borrowck.md 5).
-DIRS = "borrowck nll moves regions lifetimes liveness mir binding match pattern structs-enums let-else loops closures unboxed-closures".split()
-# Their tests are M6's (closures); the rest M5's.
-M6_DIRS = ("closures/", "unboxed-closures/")
+# docs/rsc-m6-closures-borrowck.md 5), and so are iterators and
+# for-loop-while (plan 3.2), for false rejects in iterator code.
+DIRS = "borrowck nll moves regions lifetimes liveness mir binding match pattern structs-enums let-else loops closures unboxed-closures iterators for-loop-while".split()
+# Their tests are M6's (closures, iterators); the rest M5's.
+M6_DIRS = ("closures/", "unboxed-closures/", "iterators/", "for-loop-while/")
 T = "armv7-unknown-linux-musleabi"
 ORACLE_FLAGS = ["--edition", "2021", "--target", T, "-C", "overflow-checks=on", "-C", "debuginfo=0", "-A", "warnings"]
 

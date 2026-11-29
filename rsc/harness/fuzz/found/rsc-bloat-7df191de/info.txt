@@ -1,8 +1,0 @@
-class: rsc-bloat
-signature: fn rs.main.lN over 6x its source
-seed: 1046501 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of 48d33ca)
-detail: rs.main.l10: 22564 bytes of code, 662 of source (34.1x); 0.0 s, largest fn rs.main.l10 22 KiB, 1 KiB of source
-time: read 0 ms; peak memory 0 KiB
-time: analysis 1 ms, borrowck 0 ms; peak memory 0 KiB
-time: codegen 2 ms; 9 functions (9 through the LIR), text 22850 bytes, object 25960 bytes; peak memory 0 KiB
-
