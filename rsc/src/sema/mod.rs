@@ -963,14 +963,18 @@ impl Sema {
         if matches!(self.tcx.kind(r), TyKind::Param(traits::OPAQUE..)) { self.p.unit } else { r }
     }
 
-    /// G35: `-> impl Tr`'s type is `h`, its region slots a lifetime of
-    /// its own that every other one outlives (rustc 2024's capture of all).
+    /// G35: `-> impl Tr`'s type is `h`.
     pub fn set_hidden(&mut self, f: FnId, k: usize, h: TyId) {
         self.opaques[k].2 = 2;
-        let n = self.slot_count(h) as usize;
-        let fd = &mut self.tcx.fns[f.0 as usize];
-        fd.ret = h;
-        if let Some(r) = fd.regions.as_mut().filter(|_| n > 0) {
+        self.tcx.fns[f.0 as usize].ret = h;
+    }
+
+    /// G35: the hidden type's region slots (its closures' captures known
+    /// once its body's IR is built): a lifetime of its own that every
+    /// other one outlives (rustc 2024's capture of all).
+    pub fn hidden_regions(&mut self, f: FnId) {
+        let n = self.slot_count(self.tcx.func(f).ret) as usize;
+        if let Some(r) = self.tcx.fns[f.0 as usize].regions.as_mut().filter(|_| n > 0) {
             r.count += 1;
             let c = r.count;
             r.bounds.extend((1..c).map(|i| (i, c)));

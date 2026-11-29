@@ -2434,6 +2434,28 @@ fn param_names_in_diagnostics() {
     assert!(show(&d).contains("found `I::Item`"), "{}", show(&d));
 }
 
+/// G35: a closure in the hidden type carries its captures' borrows to the
+/// caller (its region slots counted once its IR is built): `lo` dying
+/// before the iterator is E0597; kept alive, nothing.
+#[test]
+fn impl_trait_closure_borrows() {
+    let codes_bck = |src: &str| -> Vec<String> {
+        let (c, d) = run(src);
+        let mut out: Vec<String> = d.iter().map(|d| String::from(d.code.unwrap_or("-"))).collect();
+        if let Some(c) = c {
+            for b in c.bodies.iter().filter(|b| c.tcx.func(b.func).instance_of.is_none()) {
+                out.extend(crate::borrowck::check_body(&c.tcx, b).iter().filter(|d| d.level == crate::diag::Level::Error).map(|d| String::from(d.code.unwrap_or("-"))));
+            }
+        }
+        out
+    };
+    let f = "fn above<'a>(ks: &'a [u32], lo: &'a u32) -> impl Iterator<Item = &'a u32> + 'a { ks.iter().filter(move |k| *k >= lo) }\n";
+    let bad = std::format!("{f}fn main() {{ let v = vec![1u32, 5]; let it = {{ let lo = 2; above(&v, &lo) }}; let _ = it.count(); }}");
+    assert_eq!(codes_bck(&bad), ["E0597"]);
+    let ok = std::format!("{f}fn main() {{ let v = vec![1u32, 5]; let lo = 2; let it = above(&v, &lo); let _ = it.count(); }}");
+    assert!(codes_bck(&ok).is_empty(), "{:?}", codes_bck(&ok));
+}
+
 /// `as` between an integer and a thin raw pointer, both ways; a fat one
 /// (`*const [u8]`) is E0606, as in rustc.
 #[test]

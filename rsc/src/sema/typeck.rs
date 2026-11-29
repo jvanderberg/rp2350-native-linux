@@ -339,6 +339,9 @@ impl Sema {
         self.probe(crate::sema::Phase::BodyChecked(f));
         if self.errors == errors0 {
             let body = crate::ir::build::build_fn(self, ast, &tables, f, e);
+            if self.opaques.iter().any(|o| o.0 == f) {
+                self.hidden_regions(f);
+            }
             self.push_body(body);
             if !self.closure_obligs.is_empty() {
                 self.check_closure_obligs(f);
