@@ -1366,7 +1366,7 @@ impl<'a> Ck<'a> {
                 };
                 if !mixed && !self.unify(ta, tb) {
                     // `s == "abc"`: a user `impl PartialEq<B> for A`
-                    if self.cmp_impl(tr, ta, tb) {
+                    if self.cmp_impl(tr, ta, tb) || self.cmp_cross(tr, ta, tb) {
                         return p.bool_;
                     }
                     // no `PartialEq<_>` for the left side at all: rustc's E0369
@@ -1374,12 +1374,14 @@ impl<'a> Ck<'a> {
                         no_op(self, ta);
                         return p.bool_;
                     }
-                    let m = cat(&["mismatched types: expected `", &self.tys(ta), "`, found `", &self.tys(tb), "`"]);
-                    self.err(self.ast[b].sp, "E0308", m);
+                    if !self.cmp_mismatch(tr, sp, b, ta, tb, true) {
+                        let m = cat(&["mismatched types: expected `", &self.tys(ta), "`, found `", &self.tys(tb), "`"]);
+                        self.err(self.ast[b].sp, "E0308", m);
+                    }
                     return p.bool_;
                 }
                 if is_eq && !mixed || !is_eq && !self.comparable(ta, op) {
-                    if !self.cmp_ok(tr, sp, ta) {
+                    if !self.cmp_ok(tr, sp, ta) && !self.cmp_mismatch(tr, sp, b, ta, ta, false) {
                         no_op(self, ta);
                     }
                     return p.bool_;
@@ -1438,6 +1440,46 @@ impl<'a> Ck<'a> {
         }
         let (ra, rb) = (self.inf.resolve(&mut self.s.tcx, a, a), self.inf.resolve(&mut self.s.tcx, b, b));
         self.s.implements(ra, tr, &[rb], &self.env, self.copy)
+    }
+
+    /// `s == 0` with `impl PartialEq<i32> for S`: the right side still
+    /// inferred, the one user impl whose Self and Rhs may be `a` and `b`
+    /// fixes it.
+    fn cmp_cross(&mut self, tr: Option<u32>, a: TyId, b: TyId) -> bool {
+        let Some(tr) = tr else { return false };
+        if !self.inf.has_vars(&self.s.tcx, b) {
+            return false;
+        }
+        let hits: Vec<usize> = (0..self.s.impls.len())
+            .filter(|&i| {
+                let im = &self.s.impls[i];
+                im.tr == tr && im.trait_args.len() == 1 && self.may_match(im.self_ty, a) && self.may_match(im.trait_args[0], b)
+            })
+            .collect();
+        let [i] = hits[..] else { return false };
+        let iv: Vec<TyId> = (0..self.s.impls[i].generics).map(|_| self.inf.new_var(VarKind::Gen)).collect();
+        let st = self.s.tcx.subst(self.s.impls[i].self_ty, &iv);
+        let rhs = self.s.tcx.subst(self.s.impls[i].trait_args[0], &iv);
+        self.unify(st, a) && self.unify(rhs, b)
+    }
+
+    /// `a tr b` without an impl, rustc's errors when `a` has some (user
+    /// impls, and with `derived` a derived one): several, "can't compare";
+    /// one user impl, E0308 against its Rhs. False when neither applies.
+    fn cmp_mismatch(&mut self, tr: Option<u32>, sp: Sp, b: ExprId, ta: TyId, tb: TyId, derived: bool) -> bool {
+        let Some(tr) = tr else { return false };
+        let us: Vec<usize> = (0..self.s.impls.len()).filter(|&i| self.s.impls[i].tr == tr && self.may_match(self.s.impls[i].self_ty, ta)).collect();
+        let n = us.len() + (derived && self.derived_head(tr, ta)) as usize;
+        if n > 1 {
+            let m = cat(&["can't compare `", &self.tys(ta), "` with `", &self.tys(tb), "`"]);
+            self.err(sp, "E0277", m);
+            return true;
+        }
+        let [i] = us[..] else { return false };
+        let Some(&rhs) = self.s.impls[i].trait_args.first() else { return false };
+        let m = cat(&["mismatched types: expected `", &self.tys(rhs), "`, found `", &self.tys(tb), "`"]);
+        self.err(self.ast[b].sp, "E0308", m);
+        true
     }
 
     /// Whether `t` may be `tr<_>` for some right side: `t tr t`, or a user
@@ -3125,8 +3167,16 @@ impl<'a> Ck<'a> {
     /// Whether impl pattern `pat` (its `Param`s wildcards) may match `t`
     /// (its unbound inference variables wildcards too).
     fn may_match(&self, pat: TyId, t: TyId) -> bool {
-        let Some(kt) = self.kind_of(t) else { return true };
         let kp = self.s.tcx.kind(pat).clone();
+        let Some(kt) = self.kind_of(t) else {
+            // an integer (float) literal's type is an integer (float) type
+            let st = self.inf.shallow(t);
+            return match self.inf.var_kind(st) {
+                Some(VarKind::Int) => matches!(kp, TyKind::Param(_) | TyKind::Int(_)),
+                Some(VarKind::Float) => matches!(kp, TyKind::Param(_) | TyKind::Float(_)),
+                _ => true,
+            };
+        };
         match (kp, kt) {
             (TyKind::Param(_), _) => true,
             (TyKind::Ref(m, x), TyKind::Ref(n, y)) | (TyKind::RawPtr(m, x), TyKind::RawPtr(n, y)) => m == n && self.may_match(x, y),
@@ -3233,7 +3283,11 @@ impl<'a> Ck<'a> {
             }
             None if tg > 0 => {
                 let hits: Vec<usize> = (0..self.s.impls.len()).filter(|&i| self.s.impls[i].tr == tr && self.may_match(self.s.impls[i].self_ty, t)).collect();
-                if let [i] = hits[..] {
+                // a derived `Rhs = Self` beside the one user impl: the
+                // argument's type selects (`s.eq(&t)`, `s.eq(&5)`)
+                let derived = self.s.is_cmp_trait(tr) && self.derived_head(tr, t);
+                if let ([i], false) = (&hits[..], derived) {
+                    let i = *i;
                     let n = self.s.impls[i].generics;
                     let iv: Vec<TyId> = (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect();
                     let st = self.s.impls[i].self_ty;

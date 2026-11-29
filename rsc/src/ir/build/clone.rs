@@ -21,6 +21,14 @@ pub fn clone_fn(s: &mut Sema, ty: TyId) -> FnId {
     let r = s.tcx.intern(TyKind::Ref(Mutbl::Not, ty));
     let name = cat(&["rs.clone.", &crate::sema::num(ty.0 as u64)]);
     let f = new_synth(s, &name, alloc::vec![r], ty, FnSrc::Clone(ty));
+    // `fn<'1, 'a..>(&'1 T<'a..>) -> T<'a..>`: the result's regions are the
+    // argument's (fresh_regions would make them 'static)
+    if let Some(sr) = &mut s.tcx.fns[f.0 as usize].regions {
+        let k = (sr.refs.len() - 1) / 2;
+        for j in 0..k {
+            sr.refs[1 + k + j] = sr.refs[1 + j];
+        }
+    }
     s.clone_fns.push((ty, f));
     f
 }

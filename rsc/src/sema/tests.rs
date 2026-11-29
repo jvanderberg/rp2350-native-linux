@@ -1217,6 +1217,57 @@ fn main() { let x = 5u8; let _y = x.clone(); let _w = f(&7u16); let _s = f(&S(4)
     assert!(body("fn rs.f.inst.2(").contains("rs.clone."), "{t}");
 }
 
+/// Fuzz bug 12: a derived `PartialEq` (Rhs = Self) beside a user
+/// `impl PartialEq<i32>`: the argument's type selects, for a method call
+/// and an operator (an unsuffixed integer takes the i32 impl). Without an
+/// impl for the right side: rustc's "can't compare" (E0277) with several
+/// impls, E0308 against the Rhs with one, E0369 with none.
+#[test]
+fn cross_impl_selection() {
+    let pre = "#[derive(PartialEq, PartialOrd)] struct S { a: i32 }
+impl PartialEq<i32> for S { fn eq(&self, o: &i32) -> bool { self.a == *o } }
+impl PartialOrd<i32> for S { fn partial_cmp(&self, o: &i32) -> Option<std::cmp::Ordering> { self.a.partial_cmp(o) } }
+struct M(u8);
+impl PartialEq<u8> for M { fn eq(&self, o: &u8) -> bool { self.0 == *o } }
+struct N(u8);
+";
+    let t = ir(&cat(&[pre, "fn main() { let s = S { a: 1 }; let t = S { a: 2 }; let _ = (s.eq(&t), s.eq(&5), s == 0, s == t, s < 0, s.lt(&t), M(1) == 2); }"]));
+    let at = t.find("fn rs.main(").unwrap();
+    let main = &t[at..at + t[at..].find("\n}\n").unwrap()];
+    assert_eq!(main.matches("rs.S.PartialEq.eq(").count(), 2, "{t}");
+    assert!(main.contains("rs.eq."), "{t}");
+    // `s < 0`, `s.lt(&t)`: PartialOrd::lt's default, at Rhs i32 and at S
+    assert!(main.contains("PartialOrd.lt.inst(") && main.contains("PartialOrd.lt.inst.2(") && main.contains("rs.M.PartialEq.eq("), "{t}");
+    assert!(t.contains("rs.S.PartialOrd.partial_cmp("), "{t}");
+    for (e, code) in [("s == true", "E0277"), ("s < 1.5", "E0277"), ("s.eq(&true)", "E0277"), ("M(1) == M(1)", "E0308"), ("M(1) == 1u16", "E0308"), ("N(1) == N(1)", "E0369")] {
+        let src = cat(&[pre, "fn main() { let s = S { a: 1 }; let _ = ", e, "; let _ = s.a; }"]);
+        assert_eq!(codes(&src), [code], "{e}");
+    }
+}
+
+/// Fuzz bug 13: Clone keeps the lifetimes. A reference's clone is a copy
+/// (`&&'static str` gives the `&'static str`), and the generated clone of
+/// a type with lifetimes is `fn(&'1 T<'a>) -> T<'a>`, not `T<'static>`.
+#[test]
+fn clone_keeps_regions() {
+    let src = "fn f(s: &&'static str) -> &'static str { s.clone() }
+fn g(o: &Option<&'static str>) -> Option<&'static str> { o.clone() }
+#[derive(Clone)] struct N(u8);
+#[derive(Clone)] struct W<'a>(&'a str, N);
+fn w<'a>(x: &W<'a>) -> W<'a> { x.clone() }
+fn bad<'a>(x: &W<'a>) -> W<'static> { x.clone() }
+fn main() { let _ = (f(&\"a\"), g(&None), w(&W(\"b\", N(1)))); }";
+    let (c, d) = run(src);
+    let c = c.unwrap_or_else(|| panic!("{}", show(&d)));
+    let mut bad = Vec::new();
+    for b in c.bodies.iter().filter(|b| c.tcx.func(b.func).instance_of.is_none()) {
+        if crate::borrowck::check_body(&c.tcx, b).iter().any(|d| d.level == crate::diag::Level::Error) {
+            bad.push(c.tcx.func(b.func).symbol.clone());
+        }
+    }
+    assert_eq!(bad, ["rs.bad"]);
+}
+
 /// Match lowering's false edges (rustc's lower_match_tree): from each
 /// leaf's pre-binding block, and from its guard's failure, to the next
 /// leaf's start (or-alternatives are leaves); an `if let`'s last leaf to
