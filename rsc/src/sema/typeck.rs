@@ -3652,7 +3652,16 @@ impl<'a> Ck<'a> {
             if self.own_trait != Some(tr) && self.s.lookup(self.scope, tname, Ns::Type) != Some(Def::Trait(tr)) {
                 continue;
             }
-            let mut hit = self.s.impls.iter().any(|im| im.tr == tr && self.may_match(im.self_ty, st));
+            // (an impl whose bounds fail for a known `st` is no candidate:
+            // `impl<I: Tr> Tr for &mut I` at `&mut [T]`)
+            let known_st = (!self.inf.has_vars(&self.s.tcx, st)).then(|| self.inf.resolve(&mut self.s.tcx, st, st));
+            let mut hit = false;
+            for k in 0..self.s.impls.len() {
+                if self.s.impls[k].tr == tr && self.may_match(self.s.impls[k].self_ty, st) && !known_st.is_some_and(|t| self.s.impl_fails(k, t, &self.env, self.copy)) {
+                    hit = true;
+                    break;
+                }
+            }
             let cmp = self.s.is_cmp_trait(tr);
             let known = cmp || Some(tr) == self.s.clone_trait || Some(tr) == self.s.default_trait || self.s.op_k(tr).is_some();
             let mut hint = None;

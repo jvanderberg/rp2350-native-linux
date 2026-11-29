@@ -342,6 +342,24 @@ impl Sema {
         None
     }
 
+    /// Whether impl `i` surely doesn't apply to `ty`: its self type doesn't
+    /// match, or binds all its parameters and a bound of it fails.
+    pub fn impl_fails(&mut self, i: usize, ty: TyId, env: &[Bound], copy: u64) -> bool {
+        let mut binds = alloc::vec![None; self.impls[i].generics as usize];
+        if !match_ty(&self.tcx, self.impls[i].self_ty, ty, &mut binds) {
+            return true;
+        }
+        let Some(iargs) = binds.into_iter().collect::<Option<Vec<TyId>>>() else { return false };
+        for b in self.impls[i].bounds.clone() {
+            let bt = self.tcx.subst(b.ty, &iargs);
+            let ba: Vec<TyId> = b.args.iter().map(|&t| self.tcx.subst(t, &iargs)).collect();
+            if self.select(bt, b.tr, &ba, env, copy).is_none() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The signature of `ty` as an implementor of the Fn trait of kind
     /// `b`: a closure of kind K <= b, a fn item or pointer, or `&F` (F:
     /// Fn) and `&mut F` (F: FnMut; not as Fn), std's blanket impls.
