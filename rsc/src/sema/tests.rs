@@ -1156,6 +1156,20 @@ fn main() { let _ = (a(1, 2), b('a', 'b'), c(&(1, 2), &(1, 3)), a(\"x\", \"y\"))
 /// its else; a `match`'s last none. The arms after one without a guard
 /// are lowered too (reached by false edges only), and a failure there is
 /// no E0004.
+/// `let PAT: T = ..` with PAT not a plain binding: AscribePlace on the
+/// place, nothing when T names no lifetime (and no per-binding Ascribe).
+#[test]
+fn ascribe_place() {
+    let t = ir("fn f<'a>(x: &'a u32, y: &'static u32) -> u32 { let _: &'a u32 = y; let (a, ref b): (&'a u32, u32) = (x, 1); let (c, _): (&u32, u8) = (x, 2); *a + *b + *c }
+fn main() { let _ = f(&1, &2); }");
+    let start = t.find("fn rs.f(").unwrap();
+    let body = &t[start..start + t[start..].find("\n}\n").unwrap()];
+    // `_` and the tuple: the place; `(&u32, u8)` names none
+    let asc: Vec<&str> = body.lines().map(|l| l.trim()).filter(|l| l.starts_with("Ascribe")).collect();
+    assert_eq!(asc.len(), 2, "{}", body);
+    assert!(asc.iter().all(|l| l.starts_with("AscribePlace(") && l.ends_with(", '1);")), "{}", body);
+}
+
 #[test]
 fn match_false_edges() {
     let t = ir("fn f(x: Option<i32>) -> i32 { match x { None => 0, Some(1) => 1, Some(n) => n } }
