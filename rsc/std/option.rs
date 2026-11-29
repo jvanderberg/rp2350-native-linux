@@ -5,6 +5,7 @@
 use super::intrinsics::{panic_str, panic_unwrap_none};
 use super::mem::replace;
 use super::result::Result::{self, Err, Ok};
+use super::default::Default;
 use self::Option::{None, Some};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -114,6 +115,16 @@ impl<T> Option<T> {
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
             _ => None,
+        }
+    }
+}
+
+impl<T: Default> Option<T> {
+    /// The value, or `T::default()` for None.
+    pub fn unwrap_or_default(self) -> T {
+        match self {
+            Some(x) => x,
+            None => T::default(),
         }
     }
 }
