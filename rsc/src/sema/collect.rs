@@ -544,14 +544,18 @@ impl Sema {
         // `#[track_caller]` on a trait method's declaration is its impls'
         // too (their callers go through the declaration); on an impl's
         // method alone it is ignored
-        let in_trait_impl: alloc::collections::BTreeSet<FnId> = self.impls.iter().flat_map(|im| im.methods.iter().flatten().copied()).collect();
-        let tc_decls: alloc::collections::BTreeSet<FnId> = pend.fns.iter().filter(|pf| pf.decl && self.has_word_attr(ast, pf.it, b"track_caller")).map(|pf| pf.f).collect();
-        let mut tc_impl = alloc::collections::BTreeSet::new();
+        // (Vecs, not sets: few, and a BTreeSet's bulk build is ~0.7 KiB)
+        let mut in_trait_impl: Vec<FnId> = Vec::new();
+        let tc_decls: Vec<FnId> = pend.fns.iter().filter(|pf| pf.decl && self.has_word_attr(ast, pf.it, b"track_caller")).map(|pf| pf.f).collect();
+        let mut tc_impl = Vec::new();
         for im in self.impls.iter() {
             for (k, m) in im.methods.iter().enumerate() {
-                if let (Some(m), Some(it)) = (m, self.traits[im.tr as usize].items.get(k)) {
-                    if tc_decls.contains(&it.decl) || self.track_caller.contains(&it.decl) {
-                        tc_impl.insert(*m);
+                if let Some(m) = m {
+                    in_trait_impl.push(*m);
+                    if let Some(it) = self.traits[im.tr as usize].items.get(k) {
+                        if tc_decls.contains(&it.decl) || self.track_caller.contains(&it.decl) {
+                            tc_impl.push(*m);
+                        }
                     }
                 }
             }

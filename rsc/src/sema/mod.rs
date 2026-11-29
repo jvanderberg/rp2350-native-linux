@@ -287,6 +287,27 @@ pub enum FnSrc {
     From(TyId, TyId),
 }
 
+/// Trait method declarations: FnId to (trait, item). A Vec indexed by
+/// FnId (a BTreeMap's insert is ~0.7 KiB of text).
+#[derive(Default)]
+pub struct DeclMap(Vec<(u32, u32)>);
+
+impl DeclMap {
+    pub fn get(&self, f: &FnId) -> Option<&(u32, u32)> {
+        self.0.get(f.0 as usize).filter(|x| x.0 != u32::MAX)
+    }
+    pub fn contains_key(&self, f: &FnId) -> bool {
+        self.get(f).is_some()
+    }
+    pub fn insert(&mut self, f: FnId, v: (u32, u32)) {
+        let i = f.0 as usize;
+        if self.0.len() <= i {
+            self.0.resize(i + 1, (u32::MAX, 0));
+        }
+        self.0[i] = v;
+    }
+}
+
 pub struct FnInfo {
     pub src: FnSrc,
     /// The body's span in `file` (User only).
@@ -488,7 +509,7 @@ pub struct Sema {
     pub traits: Vec<traits::TraitInfo>,
     pub impls: Vec<traits::ImplInfo>,
     /// Trait method declarations: (trait, item).
-    pub trait_decls: alloc::collections::BTreeMap<FnId, (u32, u32)>,
+    pub trait_decls: DeclMap,
     /// std's `Display`, `Debug` and `Drop`; `mem::drop`.
     pub display_trait: u32,
     pub debug_trait: u32,

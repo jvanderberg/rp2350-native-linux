@@ -66,8 +66,13 @@ pub fn build_from(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, a: TyId, ty: TyI
     let x = b.new_local(a, LocalKind::Arg, false, None, sp);
     b.body.arg_count = 1;
     b.push_scope();
-    let rv = b.cast(Operand::Move(Place::local(x)), a, ty, sp);
-    b.assign(Place::local(RETURN_PLACE), rv, sp);
+    // (lossless: int/bool/char to int/char, int to float, f32 to f64)
+    let kind = match (b.s.tcx.kind(a), b.s.tcx.kind(ty)) {
+        (TyKind::Float(_), _) => CastKind::FloatToFloat,
+        (_, TyKind::Float(_)) => CastKind::IntToFloat,
+        _ => CastKind::IntToInt,
+    };
+    b.assign(Place::local(RETURN_PLACE), Rvalue::Cast(kind, Operand::Move(Place::local(x)), ty), sp);
     b.pop_scope(sp);
     b.term(TermKind::Return, sp);
     b.finish()

@@ -1457,17 +1457,33 @@ impl<'a> Ck<'a> {
         if !self.inf.has_vars(&self.s.tcx, b) {
             return false;
         }
-        let hits: Vec<usize> = (0..self.s.impls.len())
+        let [i] = self.impls_for(tr, a, &[b])[..] else { return false };
+        self.impl_at(i, a, &[b]).2
+    }
+
+    /// The impls of `tr` that may apply to `t`, by Self and by the trait
+    /// arguments `args` (a prefix; none: any).
+    fn impls_for(&self, tr: u32, t: TyId, args: &[TyId]) -> Vec<usize> {
+        (0..self.s.impls.len())
             .filter(|&i| {
                 let im = &self.s.impls[i];
-                im.tr == tr && im.trait_args.len() == 1 && self.may_match(im.self_ty, a) && self.may_match(im.trait_args[0], b)
+                im.tr == tr && self.may_match(im.self_ty, t) && im.trait_args.iter().zip(args.iter()).all(|(&p, &a)| self.may_match(p, a))
             })
-            .collect();
-        let [i] = hits[..] else { return false };
+            .collect()
+    }
+
+    /// Impl `i` at fresh variables: its self type unified with `t`, its
+    /// trait arguments with `args` (as many as there are). The variables,
+    /// the trait arguments, and whether all unified.
+    fn impl_at(&mut self, i: usize, t: TyId, args: &[TyId]) -> (Vec<TyId>, Vec<TyId>, bool) {
         let iv: Vec<TyId> = (0..self.s.impls[i].generics).map(|_| self.inf.new_var(VarKind::Gen)).collect();
         let st = self.s.tcx.subst(self.s.impls[i].self_ty, &iv);
-        let rhs = self.s.tcx.subst(self.s.impls[i].trait_args[0], &iv);
-        self.unify(st, a) && self.unify(rhs, b)
+        let mut ok = self.unify(st, t);
+        let ta: Vec<TyId> = self.s.impls[i].trait_args.clone().iter().map(|&x| self.s.tcx.subst(x, &iv)).collect();
+        for (&a, &x) in args.iter().zip(ta.iter()) {
+            ok &= self.unify(a, x);
+        }
+        (iv, ta, ok)
     }
 
     /// `a tr b` without an impl, rustc's errors when `a` has some (user
@@ -1475,7 +1491,7 @@ impl<'a> Ck<'a> {
     /// one user impl, E0308 against its Rhs. False when neither applies.
     fn cmp_mismatch(&mut self, tr: Option<u32>, sp: Sp, b: ExprId, ta: TyId, tb: TyId, derived: bool) -> bool {
         let Some(tr) = tr else { return false };
-        let us: Vec<usize> = (0..self.s.impls.len()).filter(|&i| self.s.impls[i].tr == tr && self.may_match(self.s.impls[i].self_ty, ta)).collect();
+        let us = self.impls_for(tr, ta, &[]);
         let n = us.len() + (derived && self.derived_head(tr, ta)) as usize;
         if n > 1 {
             let m = cat(&["can't compare `", &self.tys(ta), "` with `", &self.tys(tb), "`"]);
@@ -1497,7 +1513,7 @@ impl<'a> Ck<'a> {
         if self.inf.has_vars(&self.s.tcx, st) || self.cmp_ok(tr, Sp::default(), st) {
             return true;
         }
-        (0..self.s.impls.len()).any(|i| self.s.impls[i].tr == trr && self.may_match(self.s.impls[i].self_ty, st))
+        !self.impls_for(trr, st, &[]).is_empty()
     }
 
     /// Whether `==` (or `<`) is defined on `t` in the subset.
@@ -1823,19 +1839,12 @@ impl<'a> Ck<'a> {
             }
             return Some(b.args);
         }
-        let mut hits: Vec<usize> = (0..self.s.impls.len()).filter(|&i| self.s.impls[i].tr == tr && self.may_match(self.s.impls[i].self_ty, st)).collect();
+        let mut hits = self.impls_for(tr, st, &[]);
         if hits.len() > 1 {
-            hits.retain(|&i| self.s.impls[i].trait_args.iter().zip(pre.iter()).all(|(&p, &a)| self.may_match(p, a)));
+            hits = self.impls_for(tr, st, pre);
         }
         let [i] = hits[..] else { return None };
-        let n = self.s.impls[i].generics;
-        let iv: Vec<TyId> = (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect();
-        let ist = self.s.tcx.subst(self.s.impls[i].self_ty, &iv);
-        self.unify(ist, st);
-        let ta: Vec<TyId> = self.s.impls[i].trait_args.iter().map(|&x| self.s.tcx.subst(x, &iv)).collect();
-        for (&x, &y) in pre.iter().zip(ta.iter()) {
-            self.unify(x, y);
-        }
+        let (iv, ta, _) = self.impl_at(i, st, pre);
         let sp = Sp::default();
         for b in self.s.impls[i].bounds.clone() {
             let bt = self.s.tcx.subst(b.ty, &iv);
@@ -3122,12 +3131,7 @@ impl<'a> Ck<'a> {
                 }
                 // the impls that may apply, by Self and by the trait's
                 // arguments (`PartialEq::eq(&a, &None)`: Rhs `Option<?T>`)
-                let hits: Vec<usize> = (0..self.s.impls.len())
-                    .filter(|&i| {
-                        let im = &self.s.impls[i];
-                        im.tr == tr && self.may_match(im.self_ty, st) && im.trait_args.iter().zip(args.iter()).all(|(&p, &a)| self.may_match(p, a))
-                    })
-                    .collect();
+                let hits = self.impls_for(tr, st, &args);
                 if hits.is_empty() && Some(tr) == self.s.peq_trait && args.len() == 1 && !self.inf.has_vars(&self.s.tcx, st) {
                     // the compiler-known `PartialEq<Self>` (derived, tuples, ..)
                     let rt = self.inf.resolve(&mut self.s.tcx, st, st);
@@ -3138,15 +3142,7 @@ impl<'a> Ck<'a> {
                     continue;
                 }
                 if let [i] = hits[..] {
-                    let n = self.s.impls[i].generics;
-                    let iv: Vec<TyId> = (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect();
-                    let ist = self.s.tcx.subst(self.s.impls[i].self_ty, &iv);
-                    self.unify(ist, t);
-                    let ta = self.s.impls[i].trait_args.clone();
-                    for (&a, &x) in args.iter().zip(ta.iter()) {
-                        let x = self.s.tcx.subst(x, &iv);
-                        self.unify(a, x);
-                    }
+                    self.impl_at(i, t, &args);
                     progress = true;
                 }
             }
@@ -3291,22 +3287,13 @@ impl<'a> Ck<'a> {
                 }
             }
             None if tg > 0 => {
-                let hits: Vec<usize> = (0..self.s.impls.len()).filter(|&i| self.s.impls[i].tr == tr && self.may_match(self.s.impls[i].self_ty, t)).collect();
+                let hits = self.impls_for(tr, t, &[]);
                 // a derived `Rhs = Self` beside the one user impl: the
                 // argument's type selects (`s.eq(&t)`, `s.eq(&5)`)
                 let derived = self.s.is_cmp_trait(tr) && self.derived_head(tr, t) || Some(tr) == self.s.from_trait;
                 if let ([i], false) = (&hits[..], derived) {
-                    let i = *i;
-                    let n = self.s.impls[i].generics;
-                    let iv: Vec<TyId> = (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect();
-                    let st = self.s.impls[i].self_ty;
-                    let st = self.s.tcx.subst(st, &iv);
-                    self.unify(st, t);
-                    let ta = self.s.impls[i].trait_args.clone();
-                    for (j, &x) in ta.iter().enumerate() {
-                        let x = self.s.tcx.subst(x, &iv);
-                        self.unify(args[1 + j], x);
-                    }
+                    let a1 = args[1..].to_vec();
+                    self.impl_at(*i, t, &a1);
                 }
             }
             None => {}
