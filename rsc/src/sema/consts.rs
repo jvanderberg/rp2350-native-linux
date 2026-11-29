@@ -418,8 +418,12 @@ impl Sema {
         let exp_kind = exp.filter(|t| !crate::sema::infer::is_var(*t)).map(|t| self.kind(t).clone());
         match l.kind {
             LitKind::Int if matches!(l.suffix, Suffix::F32 | Suffix::F64) => {
-                let t = if l.suffix == Suffix::F32 { self.p.f32_ } else { self.p.f64_ };
-                Some((CVal::Float(lit::float_value(&text, l.suffix)), t))
+                let (t, f) = if l.suffix == Suffix::F32 {
+                    (self.p.f32_, lit::float_value_f32(&text, l.suffix) as f64)
+                } else {
+                    (self.p.f64_, lit::float_value(&text, l.suffix))
+                };
+                Some((CVal::Float(f), t))
             }
             LitKind::Int => {
                 let it = match suffix_int(l.suffix) {
@@ -445,10 +449,8 @@ impl Sema {
                     (Suffix::None, Some(TyKind::Float(FloatTy::F32))) => self.p.f32_,
                     _ => self.p.f64_,
                 };
-                let mut f = lit::float_value(&text, l.suffix);
-                if t == self.p.f32_ {
-                    f = f as f32 as f64;
-                }
+                // an f32 is rounded once, to f32 (not to f64, then to f32)
+                let f = if t == self.p.f32_ { lit::float_value_f32(&text, l.suffix) as f64 } else { lit::float_value(&text, l.suffix) };
                 Some((CVal::Float(f), t))
             }
             LitKind::Bool(b) => Some((CVal::Bool(b), self.p.bool_)),
