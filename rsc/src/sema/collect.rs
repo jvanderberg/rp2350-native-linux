@@ -126,8 +126,14 @@ impl Sema {
         self.finish_items(ast, &mut pend);
         // (until std has std::iter: a unit test's own stand-ins)
         #[cfg(test)]
-        if self.iter_lang[0].is_none() {
-            self.bind_iter_lang(root_scope);
+        {
+            if self.iter_lang[0].is_none() {
+                self.bind_iter_lang(root_scope);
+            }
+            let io = self.sy.intern(b"io");
+            if let (None, Some(Def::Mod(m))) = (self.io_lang[0], self.lookup_in(root_scope, io, Ns::Type)) {
+                self.bind_io_lang(self.mods[m.0 as usize].scope);
+            }
         }
         self.check_derives(a0);
         self.eval_new_consts(c0, true);
@@ -428,6 +434,24 @@ impl Sema {
         let it = self.sy.intern(b"iter");
         if let Some(Def::Mod(m)) = self.lookup_in(std_sc, it, Ns::Type) {
             self.bind_iter_lang(self.mods[m.0 as usize].scope);
+        }
+        if let Some(Def::Fn(f)) = item(self, b"rt", b"sink_write", Ns::Value) {
+            self.io_lang[2] = Some(f.0);
+        }
+        let io = self.sy.intern(b"io");
+        if let Some(Def::Mod(m)) = self.lookup_in(std_sc, io, Ns::Type) {
+            self.bind_io_lang(self.mods[m.0 as usize].scope);
+        }
+    }
+
+    /// Contract 3.5.3's io::Write and io::FmtAdapter, from scope `sc`
+    /// (std::io's; a unit test's own `mod io`).
+    #[cfg(not(feature = "board"))]
+    fn bind_io_lang(&mut self, sc: ScopeId) {
+        let (w, a) = (self.sy.intern(b"Write"), self.sy.intern(b"FmtAdapter"));
+        if let (Some(Def::Trait(t)), Some(Def::Adt(ad))) = (self.lookup_in(sc, w, Ns::Type), self.lookup_in(sc, a, Ns::Type)) {
+            self.io_lang[0] = Some(t);
+            self.io_lang[1] = Some(ad.0);
         }
     }
 

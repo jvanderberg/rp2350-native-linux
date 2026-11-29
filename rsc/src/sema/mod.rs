@@ -529,6 +529,9 @@ pub struct Sema {
     pub iter_lang: [Option<u32>; 5],
     /// Contract 3.3: std::hash's Hash and `Hash::hash` (a FnId).
     pub hash_lang: [Option<u32>; 2],
+    /// Contract 3.5.3: std::io's Write (a trait) and FmtAdapter (an ADT),
+    /// and std::rt::sink_write (a fn).
+    pub io_lang: [Option<u32>; 3],
     /// The crate's (and std's) `type` aliases (G21): each item, its scope,
     /// its type once resolved (over `Param(0..)`, its own parameters);
     /// until then its Def is `TyAlias(Param(ALIAS + k))`.
@@ -694,6 +697,7 @@ impl Sema {
             in_adt: false,
             iter_lang: [None; 5],
             hash_lang: [None; 2],
+            io_lang: [None; 3],
             hidden: Vec::new(),
             pord_trait: None,
             ord_trait: None,
@@ -1281,6 +1285,15 @@ impl Sema {
         if !self.lazy.is_empty() && self.lazy.remove(&f) && self.std_lib.is_none() {
             self.queue.push(f);
         }
+    }
+
+    /// io::FmtAdapter's inherent fn `name` (`new`, `finish`), contract 3.5.3.
+    pub fn adapter_fn(&self, name: &[u8]) -> Option<FnId> {
+        let a = AdtId(self.io_lang[1]?);
+        self.methods.iter().find(|m| m.adt == a && self.sy.get(m.name) == name).and_then(|m| match m.def {
+            Def::Fn(f) => Some(f),
+            _ => None,
+        })
     }
 
     /// Whether `file` is one of std-lite's.

@@ -1901,7 +1901,9 @@ fn std_lang_ids_round_trip() {
     // (but spec_adt, made when a body needs it; and contract 3.2's, 30..35,
     // until std has std::iter: then only when std has it)
     let has_iter = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/std/iter.rs")).exists();
-    assert!(ids.iter().enumerate().all(|(i, x)| x.is_some() || i == 20 || (30..35).contains(&i) && !has_iter), "{:?}", ids);
+    // (and 3.5.3's io::Write and FmtAdapter, 37 and 38, until std::io)
+    let has_io = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/std/io.rs")).exists();
+    assert!(ids.iter().enumerate().all(|(i, x)| x.is_some() || i == 20 || (30..35).contains(&i) && !has_iter || (37..39).contains(&i) && !has_io), "{:?}", ids);
     let mut t = Sema::new(opts(), Interner::new());
     t.set_lang_ids(ids);
     assert_eq!(t.lang_ids(), ids);
@@ -2327,4 +2329,65 @@ fn coherence_negative_bounds() {
     for s in bad {
         assert_eq!(codes(s), ["E0119"], "{}", s);
     }
+}
+
+/// Contract 3.5.3's stand-in std::io (a unit test's own `mod io`, bound
+/// as std's would be): Write, FmtAdapter (no `W: Write` on the struct).
+const IO_STUB: &str = "mod io {
+    use std::fmt;
+    pub struct Error { pub code: i32 }
+    pub type Result<T> = core::result::Result<T, Error>;
+    pub trait Write {
+        fn write(&mut self, buf: &[u8]) -> Result<usize>;
+        fn write_all(&mut self, buf: &[u8]) -> Result<()> { match self.write(buf) { Ok(_) => Ok(()), Err(e) => Err(e) } }
+    }
+    pub struct FmtAdapter<'a, W> { inner: &'a mut W, error: Option<Error> }
+    impl<'a, W: Write> FmtAdapter<'a, W> {
+        pub fn new(inner: &'a mut W) -> Self { FmtAdapter { inner, error: None } }
+        pub fn finish(self, r: fmt::Result) -> Result<()> {
+            match self.error {
+                Some(e) => Err(e),
+                None => match r { Ok(()) => Ok(()), Err(_) => panic!(\"a formatting trait implementation returned an error when the underlying stream did not\") },
+            }
+        }
+    }
+    impl<'a, W: Write> fmt::Write for FmtAdapter<'a, W> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            match self.inner.write_all(s.as_bytes()) {
+                Ok(()) => Ok(()),
+                Err(e) => { if self.error.is_none() { self.error = Some(e); } Err(fmt::Error) }
+            }
+        }
+    }
+}
+struct Buf(Vec<u8>);
+impl io::Write for Buf {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> { let mut i = 0; while i < b.len() { self.0.push(b[i]); i += 1; } Ok(b.len()) }
+}
+";
+
+/// Contract 3.5.3: `write!`/`writeln!` into an io::Write through
+/// FmtAdapter (`sink_write`, each piece its write_str), typed
+/// io::Result<()>: on a W, a `&mut W`, and a generic `W: io::Write`.
+#[test]
+fn io_write_adapter() {
+    let main = "fn put<W: io::Write>(w: &mut W, n: i32) -> io::Result<()> { writeln!(w, \"n={} {:?}\", n, \"q\")?; write!(w, \"!\") }
+fn main() {
+    let mut b = Buf(Vec::new());
+    let r: io::Result<()> = write!(b, \"{}-{:>3}\", 1, 2);
+    let _ = r;
+    let m = &mut b;
+    let _ = writeln!(m, \"x\");
+    let _ = put(&mut b, 7);
+    println!(\"{}\", b.0.len());
+}";
+    let src = cat(&[IO_STUB, main]);
+    let out = ir(&src);
+    assert!(out.contains("rs.std.rt.sink_write"), "{}", out);
+    // not an io::Write, nor a String or a Formatter
+    let (_, d) = run(&cat(&[IO_STUB, "fn main() { let mut x = 5u8; let _ = write!(x, \"a\"); }"]));
+    assert!(show(&d).contains("not supported"), "{}", show(&d));
+    // `?` on it in a fn returning fmt::Result: the io::Error isn't a fmt::Error
+    let c = codes(&cat(&[IO_STUB, "fn f(b: &mut Buf) -> std::fmt::Result { write!(b, \"a\")?; Ok(()) }\nfn main() {}"]));
+    assert_eq!(c, ["E0277"]);
 }

@@ -357,7 +357,19 @@ pub static OPS: &[u8] = squeezed!(OPS_SRC);
 #[cfg(feature = "board")]
 pub static COMPILER_MODS: &[(&str, &[u8])] = &[];
 #[cfg(not(feature = "board"))]
-pub static COMPILER_MODS: &[(&str, &[u8])] = &[("intrinsics", INTRINSICS), ("clone", CLONE), ("cmp", CMP), ("default", DEFAULT), ("convert", CONVERT), ("ops", OPS)];
+pub static COMPILER_MODS: &[(&str, &[u8])] = &[("intrinsics", INTRINSICS), ("clone", CLONE), ("cmp", CMP), ("default", DEFAULT), ("convert", CONVERT), ("ops", OPS), ("rt", RT)];
+
+/// `std::rt`: `write!`'s sink over a `fmt::Write` (contract 3.5.3, into
+/// an io::Write through its FmtAdapter): rsrt.h's rs_write_fn, `k` being
+/// `(this fn, &mut W)`; 1 for fmt::Error.
+pub static RT: &[u8] = b"
+pub unsafe fn sink_write<W: super::fmt::Write>(k: *mut (*const u8, *mut W), p: *const u8, n: usize) -> i32 {
+    match (*(*k).1).write_str(super::intrinsics::str_from_utf8_unchecked(super::intrinsics::slice_from_raw_parts(p, n))) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+";
 
 /// `std::intrinsics` (rsc/std/README.md's table, agreed with H): the
 /// signatures only. The builder lowers each call in place (FnSrc::Intrinsic);

@@ -3362,13 +3362,13 @@ impl<'a> Ck<'a> {
                     return self.err_ty();
                 };
                 let t = self.expr(dst, None);
-                self.write_dst(dst, t);
+                let r = self.write_dst(dst, t);
                 if let Some(f) = fmt {
                     self.fmt_plan(m, f, args);
                 } else if n == b"write" {
                     self.err(sp, "", String::from("requires at least a format string argument"));
                 }
-                self.s.fmt_result
+                r
             }
             b"assert" | b"debug_assert" => {
                 if let Some(&c) = pre.first() {
@@ -3548,23 +3548,39 @@ impl<'a> Ck<'a> {
         t
     }
 
-    /// `write!`'s destination `dst` of type `t`: a `&mut fmt::Formatter`, or
-    /// a String (or `&mut` of one), `s` by its autoref `&mut s`. Known
-    /// divergence: `fmt::Write` need not be in scope (rustc's E0599 without
-    /// it; real code has the import, and the check cost 176 B).
-    fn write_dst(&mut self, dst: ExprId, t: TyId) {
+    /// `write!`'s destination `dst` of type `t`, and the macro's type: a
+    /// `&mut fmt::Formatter`, or a String (or `&mut` of one), `s` by its
+    /// autoref `&mut s` (fmt::Result); else an io::Write W (or `&mut W`),
+    /// through std::io::FmtAdapter (contract 3.5.3: `FmtAdapter::finish`'s
+    /// io::Result). Known divergence: the trait need not be in scope
+    /// (rustc's E0599 without it; real code has the import, and the check
+    /// cost 176 B).
+    fn write_dst(&mut self, dst: ExprId, t: TyId) -> TyId {
         let mut x = t;
         while let Some(TyKind::Ref(Mutbl::Mut, y)) = self.kind_of(x) {
             x = y;
         }
-        if matches!(self.kind_of(x), Some(TyKind::Adt(a, _)) if Some(a) == self.s.lang_string) {
-            if x == t {
-                self.mark_mut(dst);
+        let string = matches!(self.kind_of(x), Some(TyKind::Adt(a, _)) if Some(a) == self.s.lang_string);
+        if string || !self.is_formatter_ref(t) {
+            let io = self.s.io_lang[0].filter(|&w| !string && self.has_impl_of(w, x));
+            let fin = self.s.adapter_fn(b"finish");
+            if let (Some(w), Some(f)) = (io, fin) {
+                self.obligs.push((self.ast[dst].sp, x, w, Vec::new()));
+                if x == t {
+                    self.mark_mut(dst);
+                }
+                return self.sig_of(f, &[x]).1;
             }
-        } else if !self.is_formatter_ref(t) {
-            let m = cat(&["`write!` to `", &self.tys(t), "` (a `&mut fmt::Formatter` or a String)"]);
-            self.s.unsupported(self.file, self.ast[dst].sp, &m);
+            if string {
+                if x == t {
+                    self.mark_mut(dst);
+                }
+            } else {
+                let m = cat(&["`write!` to `", &self.tys(t), "` (a `&mut fmt::Formatter`, a String or an io::Write)"]);
+                self.s.unsupported(self.file, self.ast[dst].sp, &m);
+            }
         }
+        self.s.fmt_result
     }
 
     /// E0277 unless `t` implements Display (or Debug).
