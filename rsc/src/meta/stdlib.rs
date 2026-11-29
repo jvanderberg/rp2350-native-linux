@@ -5,26 +5,77 @@
 //! interner, and its generic bodies fetched by the reader's fn ids.
 //! Workstream F; sema's side (the sema section, `Sema::import_std`) is H's.
 //!
-//! The import appends std's files, ADTs, fns and data after what the crate
-//! has (so each is a contiguous range: `Remap::fns[i] == fns[0] + i`), and
+//! The import appends std's files, ADTs and data after what the crate has
+//! (so each is a contiguous range: `Remap::fns[i] == fns[0] + i`), and
 //! re-interns its types (not contiguous: through `Remap::ty`). Symbols are
-//! interned. Non-generic Rust fns come in as `Foreign` (their code is in
-//! libstd.a), generic ones as `Local` (instantiated from their blobs), the
-//! runtime's as the `Extern`s std declared, under their own symbols.
+//! interned. std's fns are ids `0..nfns`, each decoded from its record on
+//! first use (`ty::Fns`, through [`StdFns`]): a compile uses a few dozen of
+//! std's hundreds. Non-generic Rust fns come in as `Foreign` (their code is
+//! in libstd.a), generic ones as `Local` (instantiated from their blobs),
+//! the runtime's as the `Extern`s std declared, under their own symbols.
 
 use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::cell::{Cell, RefCell};
 
-use super::rmeta::{Owned, Pread, Rmeta, STD};
+use super::rmeta::{decode_fn, FnSum, Owned, Pread, Rmeta, STD};
 use super::{decode_body, Error, Remap, R};
 use crate::ir::Body;
 use crate::syntax::intern::Interner;
-use crate::ty::{FnId, Tcx};
+use crate::ty::{FnDef, FnId, FnKind, Tcx, TyId};
+
+type Reader = Rc<RefCell<Rmeta<Box<dyn Pread>>>>;
 
 pub struct StdLib {
-    rm: Rmeta<Box<dyn Pread>>,
+    rm: Reader,
     /// std's ids (the writer's) to the crate's, once imported
-    pub remap: Remap,
+    pub remap: Rc<Remap>,
+}
+
+/// Reads bytes of std.rmeta's sema section by offset.
+#[derive(Clone)]
+pub struct SemaRecords(Reader);
+
+impl SemaRecords {
+    pub fn read(&self, off: u32, len: u32) -> R<Vec<u8>> {
+        self.0.borrow_mut().read_in(super::Sec::Sema, off, len)
+    }
+}
+
+/// std's fns for `ty::Fns`: one record read and decoded per fn used.
+pub struct StdFns {
+    rm: Reader,
+    m: Rc<Remap>,
+    sum: FnSum,
+    failed: Cell<bool>,
+}
+
+impl crate::ty::LazyFns for StdFns {
+    fn load(&self, i: u32) -> FnDef {
+        let r = self.rm.borrow_mut().fn_record(i);
+        match r.and_then(|rec| decode_fn(&rec, &self.m)) {
+            Ok(f) => f,
+            Err(_) => {
+                // reported by the driver (`Fns::load_failed`)
+                self.failed.set(true);
+                let (name, file) = (crate::syntax::intern::Sym::from_index(0), crate::diag::FileId(0));
+                FnDef { name, symbol: Default::default(), kind: FnKind::Foreign, params: Vec::new(), ret: TyId(0), diverges: false, regions: None, span: Default::default(), file, generics: 0, copy_params: 0, instance_of: None }
+            }
+        }
+    }
+    fn failed(&self) -> bool {
+        self.failed.get()
+    }
+    fn by_hash(&self, h: u32) -> &[(u32, u32)] {
+        let v = &self.sum.by_hash;
+        let a = v.partition_point(|x| x.0 < h);
+        let b = a + v[a..].partition_point(|x| x.0 == h);
+        &v[a..b]
+    }
+    fn generic(&self, i: u32) -> bool {
+        self.sum.generic[i as usize] != 0
+    }
 }
 
 impl StdLib {
@@ -41,19 +92,36 @@ impl StdLib {
         if rm.flags() & STD == 0 || rm.build() != super::BUILD_ID {
             return Err(Error::Stale);
         }
-        Ok(StdLib { rm, remap: Remap::default() })
+        Ok(StdLib { rm: Rc::new(RefCell::new(rm)), remap: Rc::default() })
     }
 
     /// Import std's tables into `tcx` and `sy` (once, before the crate's
     /// own items).
+    /// std's fns are decoded on demand when they are the first (as sema
+    /// imports std); after fns the crate has already, all at once (host
+    /// only: tests; on the board, an error).
     pub fn import(&mut self, tcx: &mut Tcx, sy: &mut Interner) -> R<()> {
-        self.remap = self.rm.import(tcx, sy)?;
+        #[cfg(not(feature = "board"))]
+        if !tcx.fns.is_empty() {
+            self.remap = Rc::new(self.rm.borrow_mut().import(tcx, sy)?);
+            return Ok(());
+        }
+        let (m, sum) = self.rm.borrow_mut().import_lazy(tcx, sy)?;
+        self.remap = Rc::new(m);
+        let n = self.remap.fns.len() as u32;
+        tcx.fns.set_lib(n, Rc::new(StdFns { rm: self.rm.clone(), m: self.remap.clone(), sum, failed: Cell::new(false) }));
         Ok(())
+    }
+
+    /// The sema section's records, read one at a time (sema's FnInfos,
+    /// decoded on demand).
+    pub fn sema_records(&self) -> SemaRecords {
+        SemaRecords(self.rm.clone())
     }
 
     /// The sema section's bytes (H's encoding).
     pub fn sema(&mut self) -> R<Vec<u8>> {
-        self.rm.sema()
+        self.rm.borrow_mut().sema()
     }
 
     /// The crate's fn `f`, if it is one of std's: its id in std.
@@ -68,7 +136,8 @@ impl StdLib {
     /// store would hold it. None: not std's, or std has no body for it.
     pub fn body(&mut self, f: FnId) -> R<Option<Body>> {
         let Some(i) = self.std_fn(f) else { return Ok(None) };
-        match self.rm.body_blob(i)? {
+        let b = self.rm.borrow_mut().body_blob(i)?;
+        match b {
             Some(b) => decode_body(&b, &self.remap).map(Some),
             None => Ok(None),
         }
