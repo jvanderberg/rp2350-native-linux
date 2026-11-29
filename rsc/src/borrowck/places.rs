@@ -125,6 +125,12 @@ pub fn has_param(tcx: &Tcx, t: TyId) -> bool {
     }
 }
 
+/// Whether `args` are `Param(0), Param(1), ...`: substituting them
+/// changes nothing.
+fn identity(tcx: &Tcx, args: &[TyId]) -> bool {
+    args.iter().enumerate().all(|(i, &x)| matches!(tcx.kind(x), TyKind::Param(j) if *j as usize == i))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Src {
     /// Slot `i` is region `base + i`.
@@ -200,9 +206,14 @@ pub fn project(tcx: &Tcx, pt: PlaceTy, p: Proj) -> Option<PlaceTy> {
                 let arg = *args.get(k)?;
                 let off = r.off + lt + args[..k].iter().map(|&x| nregions(tcx, x)).sum::<u32>();
                 Some(PlaceTy { r: r.at(arg, off), variant: None })
-            } else if has_param(tcx, fty) {
+            } else if has_param(tcx, fty) && !identity(tcx, args) {
+                // The field's type with `args` substituted may not exist
+                // yet, and borrowck can't make it (no `&mut Tcx` here).
                 None
             } else if lt == 0 {
+                // (With `args` the ADT's own parameters, as in its methods
+                // (`self.ptr` in `impl<T> Box<T>`), the field's type is
+                // its declared one.)
                 Some(PlaceTy { r: Rty { ty: fty, src: Src::Static, off: 0 }, variant: None })
             } else {
                 // The field's slots name the ADT's lifetimes (its first
