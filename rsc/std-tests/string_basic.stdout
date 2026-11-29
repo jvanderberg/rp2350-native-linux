@@ -1,0 +1,16 @@
+[] 0 true 0
+[a] 1 8
+[abcé€🦀] 12 16
+Some('🦀') Some('€')
+[abcé] 5
+[abc] 3
+5 5
+[hello, world] 12 12
+104 100
+[] true 12
+8
+3 99
+one
+two!
+None
+eq
