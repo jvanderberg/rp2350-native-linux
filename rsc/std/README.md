@@ -67,7 +67,8 @@ differences:
   const generics); Step isn't `Copy + PartialOrd` (G8, G12); `&mut H` isn't a
   Hasher (G11); flat_map's closure returns an Iterator, not any
   IntoIterator, and FlatMap's second parameter is the inner iterator's
-  type (G2, G18, G6); no DoubleEndedIterator for FilterMap (G19).
+  type (G2, G18, G6); no DoubleEndedIterator for FilterMap (G19). std's own bodies make no
+  closures (G23): the sorts take an `IsLess` comparator.
 
 ## The subset it uses
 
@@ -96,8 +97,8 @@ differences:
   Sized` provided methods, and `?` in fmt impls. `?Sized` bounds,
   `Add`/`Mul` bounds (`Add::add` by path), pointer `==`, and slice to
   thin-pointer casts (`s as *const [T] as *const T`).
-- Closures (M6, phase 2): FnMut/FnOnce bounds, called as `(self.f)(x)`,
-  and a closure handed to a helper (the sorts' `is_less`).
+- Closures (M6, phase 2): FnMut/FnOnce bounds, called as `(self.f)(x)`;
+  no closure expressions (G23).
 - Not used: trait objects, `impl Trait`, `macro_rules`,
   associated consts, `const` items (std.rmeta has none: G14), `mod
   NAME;`, `extern` blocks.
