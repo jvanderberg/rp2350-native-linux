@@ -1,9 +1,9 @@
 //@ milestone: M5
-// The operator traits at the primitives, through generic fns: the
-// impls for every int and float (Add..Rem and the *Assigns), Neg for the
-// signed ones and floats, Not for the ints and bool (compiler-known, as
-// clone and eq). (String's Add<&str> and AddAssign<&str> behind a bound
-// join once H's String impls land.)
+// The operator traits at the primitives, through generic fns: core's set
+// (compiler-known, as clone and eq) for every int and float (Add..Rem and
+// the *Assigns), Neg for the signed ones and floats, Not for the ints and
+// bool, all 138 reached; and std-lite's String Add<&str> and
+// AddAssign<&str> behind a bound.
 use std::fmt::Display;
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Not, Rem, RemAssign, Sub, SubAssign};
 
@@ -45,6 +45,14 @@ fn total<T: AddAssign + Copy>(xs: &[T], zero: T) -> T {
         t += xs[i];
     }
     t
+}
+
+fn bang<T: Add<&'static str, Output = T>>(a: T) -> T {
+    a + "!"
+}
+
+fn shout<T: AddAssign<&'static str>>(a: &mut T) {
+    *a += "?";
 }
 
 fn main() {
@@ -109,4 +117,10 @@ fn main() {
     let v = vec![1i32, 2, 3, 4];
     let w = vec![0.5f64, 0.25];
     println!("{} {}", total(&v, 0), total(&w, 1.0));
+
+    let s = bang(String::from("hi"));
+    let mut t = String::from("what");
+    shout(&mut t);
+    shout(&mut t);
+    println!("{} {}", s, t);
 }
