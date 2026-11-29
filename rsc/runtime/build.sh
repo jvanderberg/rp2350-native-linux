@@ -16,7 +16,7 @@
 # and rsrt.h.
 set -eu
 S=$(cd "$(dirname "$0")" && pwd)
-SRC="io.c fmt.c fmt_float.c escape.c dbg.c panic.c panic_ext.c alloc.c cast.c mulo.c dyn.c main.c exit.c"
+SRC="io.c fmt.c fmt_float.c escape.c dbg.c panic.c panic_ext.c alloc.c cast.c mulo.c dyn.c sys.c main.c exit.c"
 
 build() {	# build MODE OUT
 	mode=$1 out=$2
