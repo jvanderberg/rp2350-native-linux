@@ -220,8 +220,10 @@ class Ctx:
 
 class Gen:
     def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False, known_triggers=False,
-                 clone=False, eq=False, ord=False, heap=False, conv=False):
+                 clone=False, eq=False, ord=False, heap=False, conv=False, node_max=None):
         self.r = random.Random(seed)
+        if node_max is not None:
+            self.NODE_MAX = node_max or 10 ** 9  # 0: no bound (huge functions: rsc's codegen time)
         self.conv = conv  # Default (derive, T::default(), ..Default::default()), From/Into, ? through From
         self.default_types = set()  # value structs and enums deriving Default
         self.from_impls = {}  # struct -> T of its `impl From<T>`
@@ -239,6 +241,8 @@ class Gen:
         self.clone_impl = set()  # ... with a hand-written impl (it prints, and the id goes up 1000)
         self.qpath = True  # <T as Trait>::f, with --m5 (supported since ef40308; the flag stays, a no-op)
         self.nest = 0  # expr calls in progress
+        self.outer = 0  # expr and bool_expr calls in progress
+        self.nodes = 0  # in the outermost one
         self.known_triggers = known_triggers  # generate what triggers the reported, unfixed bugs
         self.drop = random.Random(seed ^ 0x5eed).random() < 0.5 if drop is None else drop
         # nesting: expression depth, loop nesting (a separate stream keeps the other choices per seed)
@@ -1670,23 +1674,40 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         return None
 
     NEST_MAX = 24
+    # nodes in one outermost expression: past it only leaves (seed 5933826996 --m5 had
+    # 600 KB lines, a 1.6 MB program; NEST_MAX bounds the depth, not the breadth)
+    NODE_MAX = 400
 
     def expr(self, t, env, ctx, d=0, suffix=True):
         """An expression of type t. suffix: literal leaves need a type suffix."""
         # d restarts in literal fields and call arguments, so the nesting of expr calls
         # is bounded on its own: past NEST_MAX only leaves (rsc allows 256 levels)
+        if self.outer == 0:
+            self.nodes = 0
         self.nest += 1
+        self.outer += 1
         try:
             return self._expr(t, env, ctx, d, suffix)
         finally:
             self.nest -= 1
+            self.outer -= 1
+
+    def bool_expr(self, env, ctx, d):
+        if self.outer == 0:
+            self.nodes = 0
+        self.outer += 1
+        try:
+            return self._bool_expr(env, ctx, d)
+        finally:
+            self.outer -= 1
 
     def _expr(self, t, env, ctx, d, suffix):
         if self.const_mode:
             return self.lit_expr(t, env, ctx, suffix), False
         if is_nc(t):
             return self.nc_expr(t, env, ctx, d), True
-        if self.nest > self.NEST_MAX:
+        self.nodes += 1
+        if self.nest > self.NEST_MAX or self.nodes > self.NODE_MAX:
             return self.leaf(t, env, ctx, suffix)
         if d < self.edepth - 1 and self.chance(0.03):
             lab = ctx.fresh("'b")
@@ -1965,8 +1986,9 @@ fn build<T: Make + Val>(n: u32) -> i64 {
     def cmp_ty(self):
         return self.wpick([(10, "s"), (1, "c")])
 
-    def bool_expr(self, env, ctx, d):
-        if d >= self.edepth:
+    def _bool_expr(self, env, ctx, d):
+        self.nodes += 1
+        if d >= self.edepth or self.nodes > self.NODE_MAX:
             return self.leaf("bool", env, ctx, True)
         c = self.wpick([(5, "cmp"), (2, "logic"), (1, "not"), (1, "eq_compound"), (1, "call"), (1, "leaf"), (1, "matches"),
                         (1, "remzero"), (2 if self.ord else 0, "ord")])
@@ -3473,9 +3495,11 @@ def main(argv):
     ap.add_argument("--ord", action="store_true", help="PartialOrd/Ord: derives, by hand, cmp, max/min/clamp")
     ap.add_argument("--heap", action="store_true", help="String, Vec<T>, Box<T> as Drop types (with --drop)")
     ap.add_argument("--conv", action="store_true", help="Default, From/Into, ? through a From error conversion")
+    ap.add_argument("--node-max", type=int, default=None, help="nodes in one expression (NODE_MAX); 0: no bound")
     a = ap.parse_args(argv[1:])
     sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
-                         a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv).generate())
+                         a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv,
+                         node_max=a.node_max).generate())
 
 
 if __name__ == "__main__":
