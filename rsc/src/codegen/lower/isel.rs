@@ -474,7 +474,9 @@ pub fn select(cx: &mut Cx, body: &Body) -> R<Func> {
                 // words, then the stack ones (as a block when many)
                 let l = s.l(body.locals[i + 1].ty);
                 let nst = locs.iter().filter(|w| matches!(w, WLoc::Stack(_))).count();
-                let block = nst > 8 && l.align >= 4;
+                // (memcpy takes any alignment, and the stack's words are
+                // the value's bytes in order)
+                let block = nst > 8;
                 let mut words = Vec::new();
                 let mut first = None;
                 for (w, loc) in locs.iter().enumerate() {
@@ -2988,8 +2990,8 @@ impl<'a, 't> Sel<'a, 't> {
                             _ => None,
                         })
                         .collect();
-                    if st.len() > 8 && l.align >= 4 {
-                        // the stack words as a block
+                    if st.len() > 8 {
+                        // the stack words as a block (any alignment)
                         let (w0, so0) = st[0];
                         let d = self.addr(Base::Out, so0 as i32);
                         let s = self.addr(base, off + 4 * w0 as i32);
