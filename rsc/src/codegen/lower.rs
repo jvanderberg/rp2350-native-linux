@@ -2543,10 +2543,20 @@ fn lower_body(cx: &mut Cx, body: &Body) -> R<crate::codegen::thumb::asm::Code> {
     // scratch for unaligned aggregates: the largest call's
     let mut out = 0;
     let mut tmp = 0;
+    // results returned through memory: the callee writes a buffer even
+    // when nothing reads it, so an elided one keeps its slot (slot 0 is
+    // sp + 0: the outgoing arguments, or the saved sret pointer)
+    let mut buf = alloc::vec![false; body.locals.len()];
     for b in &body.blocks {
-        if let TermKind::Call { func, args, .. } = &b.term.kind {
+        if let TermKind::Call { func, args, dest, .. } = &b.term.kind {
             let (ps, r, ext, _) = cx.sig(body, func)?;
-            out = out.max(cx.abi(&ps, r, ext).stack);
+            let abi = cx.abi(&ps, r, ext);
+            out = out.max(abi.stack);
+            if abi.ret == Ret::Indirect {
+                if let Some(x) = buf.get_mut(dest.local.0 as usize) {
+                    *x = true;
+                }
+            }
             let mut t = 0;
             for &p in &ps {
                 let l = cx.l(p);
@@ -2568,7 +2578,7 @@ fn lower_body(cx: &mut Cx, body: &Body) -> R<crate::codegen::thumb::asm::Code> {
             off += 4;
             continue;
         }
-        let unused = elided[i] || (uses[i] == 0 && i > body.arg_count as usize);
+        let unused = (elided[i] && !buf[i]) || (uses[i] == 0 && i > body.arg_count as usize);
         if l.zst() || l.class == Class::Unsized || unused {
             slots.push(0);
             continue;
