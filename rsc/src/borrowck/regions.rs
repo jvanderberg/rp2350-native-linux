@@ -23,7 +23,6 @@ use super::liveness;
 use super::places::{self, relate, Rty, Src, Variance, NONE, STATIC};
 use super::{Config, Cx, Report, UNCHECKED_SIG, UNCHECKED_TYPE};
 use crate::ir::{AggKind, Body, BorrowKind, Callee, Local, Operand, Place, Proj, Rvalue, StmtKind, TermKind};
-use crate::syntax::ast::Sp;
 use crate::ty::{Tcx, TyKind};
 
 fn slots_of(tcx: &Tcx, sig_tys: &[crate::ty::TyId]) -> u32 {
@@ -284,6 +283,17 @@ impl<'a> Gen<'_, 'a> {
                 self.rel(qt, Some(inner), v);
             }
         }
+        // Well-formedness of `&'r T`: `T: 'r`, every region of the borrowed
+        // place's type outlives the loan (`&(&y)`: y's loan outlives the
+        // temporary's).
+        if let Some(qt) = qt {
+            let cons = &mut self.out.cons;
+            places::each_region(tcx, &self.cx.pool, qt, &mut |s| {
+                if s != region {
+                    cons.push((s, region));
+                }
+            });
+        }
         // Reborrow constraints: each `&'q mut` dereferenced on the way
         // outlives the loan; a `&'q` ends the walk (plan 5.2 item 2).
         let base = self.cx.local_rty[q.local.0 as usize];
@@ -339,6 +349,10 @@ impl<'a> Gen<'_, 'a> {
                     }
                 }
             }
+            // `slice_from_raw_parts` (std-lite): a fat pointer made from a
+            // thin raw pointer and a length; its regions, if any (`&[T]`),
+            // get no constraints, as rustc's (raw pointers carry none).
+            Rvalue::Aggregate(AggKind::FatPtr(_), _) => {}
             Rvalue::Aggregate(kind, ops) => {
                 let Some(d) = self.pty(p) else {
                     return;
@@ -486,6 +500,20 @@ impl<'a> Gen<'_, 'a> {
         let ret = Rty { ty: rty, src: Src::Pool(start), off: nparams };
         let d = self.pty(dest);
         self.rel(Some(ret), d, Variance::Co);
+        // The callee's declared bounds (`where 'a: 'b`), between its
+        // lifetimes as instantiated here; one to 'static makes the region
+        // escape (E0521).
+        let inst = |l: u32| if l == 0 { STATIC } else { base + l - 1 };
+        for &(a, b) in &sig.bounds {
+            if a > count || b > count {
+                continue;
+            }
+            let (a, b) = (inst(a), inst(b));
+            self.out.cons.push((a, b));
+            if b == STATIC {
+                self.out.to_static.push(a);
+            }
+        }
     }
 }
 
@@ -908,7 +936,7 @@ pub fn scopes(cx: &Cx, v: &Values, nloans: usize) -> Scopes {
             enter(b, cfg.point(b, 0), hi, &mut stack, &mut stamp);
         }
     }
-    exits.sort_unstable();
+    super::sort_pairs(&mut exits);
     #[cfg(test)]
     if super::tests::CROSSCHECK.with(|c| c.get()) {
         assert_eq!(exits, scopes_by_point(cx, v, nloans), "scopes");
@@ -1019,8 +1047,13 @@ pub fn check_universal(cx: &Cx, v: &Values, rep: &mut Report) {
                 } else {
                     None
                 };
-                if let Some(r) = anon {
-                    let sp = param_with(cx, r).unwrap_or(cx.body.span);
+                // Not when the elided lifetime is `self`'s or also the
+                // return type's (rustc's try_report_named_anon_conflict).
+                let param = anon.and_then(|r| param_with(cx, r));
+                let is_self = param == Some(1) && cx.body.locals[1].name == Some(crate::syntax::intern::sym::SELF_LOWER);
+                let anon = anon.filter(|r| !is_self && !cx.ret_univ.contains(r));
+                if anon.is_some() {
+                    let sp = param.map_or(cx.body.span, |i| cx.body.locals[i].span);
                     rep.err(sp, "E0621", "explicit lifetime required in the type of this parameter");
                 } else if b == STATIC && v.escapes.contains(a as usize) {
                     rep.err(cx.body.span, "E0521", "borrowed data escapes outside of function");
@@ -1032,12 +1065,12 @@ pub fn check_universal(cx: &Cx, v: &Values, rep: &mut Report) {
     }
 }
 
-/// The span of the first parameter whose type has universal region `r`.
-fn param_with(cx: &Cx, r: u32) -> Option<Sp> {
-    (1..=cx.body.arg_count as usize).find_map(|i| {
+/// The first parameter (its local) whose type has universal region `r`.
+fn param_with(cx: &Cx, r: u32) -> Option<usize> {
+    (1..=cx.body.arg_count as usize).find(|&i| {
         let mut has = false;
         places::each_region(cx.tcx, &cx.pool, cx.local_rty[i], &mut |s| has |= s == r);
-        has.then(|| cx.body.locals[i].span)
+        has
     })
 }
 

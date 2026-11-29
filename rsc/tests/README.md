@@ -42,13 +42,20 @@ after rounding both to f32. It doesn't know a number's type, so an f64
 printed with only f32 precision passes too: a known leniency, accepted.
 The status is compared by class and a panic by `LINE:COL`, not wording.
 
-The programs keep to what Tier 1 will have: no generics, traits,
+The M1 to M3 programs keep to what Tier 1 will have: no generics, traits,
 closures, iterators other than ranges, `Vec` or `String`, no derives, and
 no structs with lifetime parameters (indexes instead). From `&str`: `len`,
 `is_empty`, `as_bytes`, slicing and `==`. Primitive associated consts
 (`i32::MAX`) are used; primitive methods (`wrapping_mul`, `abs`) are not.
 `debug_compound` prints tuples, arrays, slices, Option and Result with
 `{:?}`, which needs built-in Debug for them.
+
+The M5 programs add generics, traits and `impl Drop` (trait_*, generic_*,
+drop_*). The `std_*` group, from std-lite's workstream (rsc/std,
+rsc/std-tests), uses std-lite: `Box`, `Vec`, `String`, `Option`/`Result`
+methods, and panics from inside std (their `LINE:COL` is the caller's,
+through `#[track_caller]`). rsc/std-tests/run.sh also runs them against
+std-lite under rustc.
 
 Values that rustc would reject at compile time (`i32::MAX + 1`, a
 constant index out of bounds) come in through function parameters.
@@ -78,6 +85,15 @@ borrows held by a struct, slices handed out by a tokenizer struct,
 `generic_copy_param_ok` and `err_generic_param_moved_twice` (M5) are
 borrowck on a generic body: a `T: Copy` value used twice is copied, a
 plain `T` is moved.
+`rustc_*` programs come from rustc's own UI tests (rust-lang/rust at the
+pinned toolchain's commit, MIT/Apache-2.0), imported by
+`harness/import-rustc-tests.py` from a checkout made by
+`harness/fetch-rustc-tests.sh` (`tests/ui/borrowck`, `nll`, `moves`,
+`regions`, `lifetimes`, `pattern`, `mir` and other directories of plain
+programs): those rsc's subset can express, with rustc's `//@` directives
+and `//~` annotations removed, blessed against the oracle. Re-running the
+import rewrites them all; its report (`target/rustc-import/report.txt`)
+lists what was skipped and why.
 `stress_1k.rs` is a generated 1,000-line, function-heavy accepted program
 for borrowck's time and memory (`cargo test --release --lib
 borrowck::tests::measure_files -- --ignored --nocapture`).

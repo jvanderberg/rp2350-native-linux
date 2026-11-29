@@ -140,10 +140,25 @@ struct Checker<'a, 'c> {
     rep: &'a mut Report,
     /// The point being checked.
     at: usize,
+    /// (place, span) pairs an access error was reported for: no second
+    /// one there (rustc's `access_place_error_reported`; `x += 1` reads
+    /// and writes `x` at one span).
+    reported: Vec<(Place, Sp)>,
 }
 
 impl Checker<'_, '_> {
     fn access(&mut self, s: &BitSet, place: &Place, depth: Depth, acc: Access, sp: Sp, skip: Option<usize>) {
+        if !self.reported.is_empty() && self.reported.iter().any(|(p, at)| *at == sp && p == place) {
+            return;
+        }
+        let before = self.rep.diags.len();
+        self.access_inner(s, place, depth, acc, sp, skip);
+        if self.rep.diags.len() != before {
+            self.reported.push((place.clone(), sp));
+        }
+    }
+
+    fn access_inner(&mut self, s: &BitSet, place: &Place, depth: Depth, acc: Access, sp: Sp, skip: Option<usize>) {
         let n = self.la.n();
         // Only loans of the accessed local can overlap it.
         let x = place.local.0 as usize;
@@ -308,10 +323,14 @@ impl Checker<'_, '_> {
                                 BorrowKind::Shared => (Access::ReadBorrow, Depth::Deep),
                                 BorrowKind::Mut => (Access::MutBorrow, Depth::Deep),
                                 BorrowKind::TwoPhaseMut => (Access::Reservation, Depth::Deep),
-                                // A fake borrow reads only the place itself.
+                                // A shallow fake borrow conflicts with no loan, not
+                                // even a live `&mut` (rustc's check_access_for_conflict):
+                                // only later writes conflict with it.
                                 BorrowKind::Fake => (Access::ReadBorrow, Depth::Shallow),
                             };
-                            self.access(s, q, depth, acc, sp, None);
+                            if *k != BorrowKind::Fake {
+                                self.access(s, q, depth, acc, sp, None);
+                            }
                         }
                         Rvalue::Len(q) => self.access(s, q, Depth::ShallowLen, Access::ReadCopy, sp, None),
                         Rvalue::Discriminant(q) => self.access(s, q, Depth::Shallow, Access::ReadCopy, sp, None),
@@ -407,7 +426,7 @@ pub fn activations(loans: &[Loan<'_>], slot: &[u32], ev: &Events) -> Vec<(u32, u
             }
         }
     }
-    acts.sort_unstable();
+    super::sort_pairs(&mut acts);
     acts
 }
 
@@ -497,7 +516,7 @@ pub fn check(mut cx: Cx, rep: &mut Report, cfg: &Config) {
     let res = dataflow::iterate(&la, cx.body, &cx.cfg);
     lap(4, &mut t);
     let mut state = BitSet::new(2 * n);
-    let mut ck = Checker { la: &la, rep, at: 0 };
+    let mut ck = Checker { la: &la, rep, at: 0, reported: Vec::new() };
     for bb in 0..cx.body.blocks.len() {
         // No loan in scope on entry and none issued: nothing to report.
         if la.quiet(bb) && res.at.row(bb).iter().all(|&w| w == 0) {

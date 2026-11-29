@@ -163,7 +163,7 @@ impl Sema {
                 i += 1;
                 continue;
             };
-            if !self.generic_store.contains_key(&g) {
+            if !self.generic_store.contains(g) {
                 i += 1;
                 continue;
             }
@@ -171,6 +171,7 @@ impl Sema {
             self.inst_depth = depth;
             let body = self.instantiate(g, f, &args);
             self.inst_depth = 0;
+            let Some(body) = body else { continue };
             self.instances_built += 1;
             self.push_body(body);
             self.flush(sink);
@@ -179,9 +180,15 @@ impl Sema {
     }
 
     /// A copy of generic `g`'s stored body for instance `f` at `args`.
-    fn instantiate(&mut self, g: FnId, f: FnId, args: &[TyId]) -> Body {
-        let gb = &self.generic_store[&g];
-        let mut b = gb.clone();
+    fn instantiate(&mut self, g: FnId, f: FnId, args: &[TyId]) -> Option<Body> {
+        let mut b = match self.generic_store.get(g) {
+            Ok(Some(b)) => b,
+            Ok(None) => return None,
+            Err(er) => {
+                self.store_error(g, er);
+                return None;
+            }
+        };
         b.func = f;
         let tcx = &mut self.tcx;
         for l in b.locals.iter_mut() {
@@ -226,6 +233,16 @@ impl Sema {
                 *func = c;
             }
         }
+        // Drops: of a type that turns out to need none, a goto; else its
+        // glue is registered
+        for bi in 0..b.blocks.len() {
+            let TermKind::Drop { place, target } = &b.blocks[bi].term.kind else { continue };
+            let (place, target) = (place.clone(), *target);
+            let t = place_ty(&mut self.tcx, &b, &place);
+            if crate::ir::build::drop_glue(self, t).is_none() {
+                b.blocks[bi].term.kind = TermKind::Goto(target);
+            }
+        }
         // generic fn addresses (their arguments substituted above)
         each_operand(&mut b, &mut |o| {
             if let Operand::Const(c) = o {
@@ -237,8 +254,56 @@ impl Sema {
                 }
             }
         });
-        b
+        Some(b)
     }
+}
+
+impl Sema {
+    /// `need` every fn `b` calls or takes the address of (a std-lite
+    /// one's body is checked then), an instance's generic for it.
+    pub fn need_refs(&mut self, b: &mut Body) {
+        let mut fs: Vec<FnId> = Vec::new();
+        for bl in b.blocks.iter() {
+            if let TermKind::Call { func: Callee::Fn(h) | Callee::Generic(h, _) | Callee::Trait(h, _), .. } = &bl.term.kind {
+                fs.push(*h);
+            }
+        }
+        each_operand(b, &mut |o| {
+            if let Operand::Const(c) = o {
+                if let ConstKind::FnAddr(h) | ConstKind::GenericFnAddr(h, _) = &c.kind {
+                    fs.push(*h);
+                }
+            }
+        });
+        for f in fs {
+            let g = self.tcx.func(f).instance_of.as_ref().map_or(f, |x| x.0);
+            self.need(g);
+        }
+    }
+}
+
+/// The type of place `p` in body `b`.
+pub fn place_ty(tcx: &mut Tcx, b: &Body, p: &crate::ir::Place) -> TyId {
+    use crate::ir::Proj;
+    let mut t = b.locals[p.local.0 as usize].ty;
+    let mut variant = 0u32;
+    for x in p.proj.iter() {
+        t = match (*x, tcx.kind(t).clone()) {
+            (Proj::Deref, TyKind::Ref(_, i)) | (Proj::Deref, TyKind::RawPtr(_, i)) => i,
+            (Proj::Field(n), TyKind::Tuple(ts)) => ts[n as usize],
+            (Proj::Field(n), TyKind::Adt(a, args)) => tcx.field_ty(a, &args, variant, n),
+            (Proj::Index(_) | Proj::ConstIndex { .. }, TyKind::Array(e, _) | TyKind::Slice(e)) => e,
+            (Proj::Subslice { from, to, from_end: false }, TyKind::Array(e, _)) => tcx.intern(TyKind::Array(e, to.saturating_sub(from))),
+            (Proj::Subslice { .. }, TyKind::Slice(e)) => tcx.intern(TyKind::Slice(e)),
+            (Proj::Downcast(v), _) => {
+                variant = v;
+                continue;
+            }
+            _ => t,
+        };
+        variant = 0;
+    }
+    t
 }
 
 fn subst_op(tcx: &mut Tcx, o: &mut Operand, args: &[TyId]) {
@@ -264,7 +329,7 @@ fn each_operand(b: &mut Body, f: &mut dyn FnMut(&mut Operand)) {
                         f(y);
                     }
                     Rvalue::Aggregate(_, ops) => ops.iter_mut().for_each(&mut *f),
-                    Rvalue::Ref(..) | Rvalue::Discriminant(_) | Rvalue::Len(_) => {}
+                    Rvalue::Ref(..) | Rvalue::Discriminant(_) | Rvalue::Len(_) | Rvalue::NullaryOp(..) => {}
                 }
             }
         }
@@ -299,9 +364,10 @@ fn subst_rvalue(tcx: &mut Tcx, rv: &mut Rvalue, args: &[TyId]) {
             subst_op(tcx, o, args);
             *t = tcx.subst(*t, args);
         }
+        Rvalue::NullaryOp(_, t) => *t = tcx.subst(*t, args),
         Rvalue::Aggregate(k, ops) => {
             match k {
-                AggKind::Array(t) => *t = tcx.subst(*t, args),
+                AggKind::Array(t) | AggKind::FatPtr(t) => *t = tcx.subst(*t, args),
                 AggKind::Adt(_, _, ts) => {
                     for t in ts.iter_mut() {
                         *t = tcx.subst(*t, args);
@@ -339,6 +405,7 @@ pub fn body_bytes(b: &Body) -> usize {
                 n += place(p);
                 match rv {
                     Rvalue::Ref(_, q) | Rvalue::Discriminant(q) | Rvalue::Len(q) => n += place(q),
+                    Rvalue::NullaryOp(..) => {}
                     Rvalue::Aggregate(_, ops) => n += ops.capacity() * size_of::<Operand>() + ops.iter().map(op).sum::<usize>(),
                     Rvalue::Use(o) | Rvalue::Repeat(o, _) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) => n += op(o),
                     Rvalue::BinOp(_, a, c) | Rvalue::CheckedBinOp(_, a, c) => n += op(a) + op(c),

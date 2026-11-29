@@ -263,6 +263,11 @@ fn addressed(cx: &Cx, body: &Body) -> Vec<bool> {
     a
 }
 
+/// A struct, enum, tuple or array: its words may hold padding.
+fn is_agg(cx: &Cx, t: TyId) -> bool {
+    matches!(cx.tcx.kind(t), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..))
+}
+
 /// Select instructions for one body.
 pub fn select(cx: &mut Cx, body: &Body) -> R<Func> {
     // the forwarding rewrites and the hoisted constants, as overlays on
@@ -399,8 +404,10 @@ pub fn select(cx: &mut Cx, body: &Body) -> R<Func> {
                 continue;
             }
         };
+        let padded = is_agg(s.cx, body.locals[i + 1].ty);
         if let [lf] = &home[..] {
-            if lf.off == 0 && lf.words() == locs.len() {
+            // a scalar, or an aggregate with one word-sized leaf
+            if lf.off == 0 && lf.words() == locs.len() && (lf.l.size >= 4 || !padded) {
                 for (k, loc) in locs.iter().enumerate() {
                     match *loc {
                         WLoc::Reg(r) => s.f.push(I::Copy { rd: lf.w[k], rs: V(r as u32) }),
@@ -421,7 +428,7 @@ pub fn select(cx: &mut Cx, body: &Body) -> R<Func> {
                 }
             });
         }
-        s.unpack(&words, &home);
+        s.unpack(&words, &home, padded);
     }
     // constant addresses used more than once, defined at entry
     for (i, k) in konst.iter().enumerate() {
@@ -560,8 +567,12 @@ impl<'a, 't> Sel<'a, 't> {
     // ------------------------------------------------------------------
     // words
 
-    /// Unpack words (the layout's) into the leaves' registers.
-    fn unpack(&mut self, words: &[V], leaves: &[Leaf]) {
+    /// Unpack words (the layout's) into the leaves' registers. `padded`:
+    /// the words are an aggregate's, whose padding is anyone's (AAPCS
+    /// leaves it unspecified, and a value copied in from memory brings
+    /// whatever its padding bytes held): a narrow leaf is extended even
+    /// alone in its word. A scalar's words come extended already.
+    fn unpack(&mut self, words: &[V], leaves: &[Leaf], padded: bool) {
         for (i, lf) in leaves.iter().enumerate() {
             let k = (lf.off / 4) as usize;
             let Some(&w) = words.get(k) else { continue };
@@ -576,7 +587,7 @@ impl<'a, 't> Sel<'a, 't> {
             let s = 8 * (lf.off % 4);
             let alone = !leaves.iter().enumerate().any(|(j, o)| j != i && o.off / 4 == lf.off / 4);
             let signed = lf.l.signed();
-            if size == 4 || (alone && s == 0) {
+            if size == 4 || (alone && s == 0 && !padded) {
                 self.push(I::Copy { rd: lf.w[0], rs: w });
             } else if s + 8 * size == 32 {
                 let k = if signed { ShiftKind::Asr } else { ShiftKind::Lsr };
@@ -1330,6 +1341,12 @@ impl<'a, 't> Sel<'a, 't> {
             return Ok(());
         }
         match rv {
+            Rvalue::NullaryOp(op, t) => {
+                let v = self.cx.null_op(*op, *t)?;
+                let rd = self.dst(p);
+                self.push(I::Imm { rd, v });
+                self.put(p, dl, rd, rd)
+            }
             Rvalue::Use(op) => {
                 let v = self.operand_v(op)?;
                 self.write_v(p, v)
@@ -1382,17 +1399,7 @@ impl<'a, 't> Sel<'a, 't> {
                 let en = self.reg(b)?;
                 let pb = self.addr(base, off);
                 let ptr = self.v();
-                if es == 0 {
-                    self.push(I::Copy { rd: ptr, rs: pb });
-                } else if is_pow2(es) {
-                    let k = es.trailing_zeros() as u8;
-                    let sh = if k == 0 { B2::R(s) } else { lsl(s, k) };
-                    self.push(I::Dp { op: Dp::Add, s: false, rd: ptr, rn: pb, b: sh });
-                } else {
-                    let c = self.v();
-                    self.push(I::Imm { rd: c, v: es });
-                    self.push(I::Mla { rd: ptr, rn: s, rm: c, ra: pb });
-                }
+                self.scaled_add(ptr, pb, s, es);
                 let len = self.v();
                 self.push(I::Dp { op: Dp::Sub, s: false, rd: len, rn: en, b: B2::R(s) });
                 self.put(p, dl, ptr, len)
@@ -1400,6 +1407,51 @@ impl<'a, 't> Sel<'a, 't> {
             Rvalue::Aggregate(k, ops) => self.aggregate(p, dt, k, ops),
             Rvalue::Repeat(op, n) => self.repeat(p, dl, op, *n),
         }
+    }
+
+    /// rd = pb + s * es (an element offset: a shift for a power of two).
+    fn scaled_add(&mut self, rd: V, pb: V, s: V, es: u32) {
+        if es == 0 {
+            self.push(I::Copy { rd, rs: pb });
+        } else if is_pow2(es) {
+            let k = es.trailing_zeros() as u8;
+            let sh = if k == 0 { B2::R(s) } else { lsl(s, k) };
+            self.push(I::Dp { op: Dp::Add, s: false, rd, rn: pb, b: sh });
+        } else {
+            let c = self.v();
+            self.push(I::Imm { rd: c, v: es });
+            self.push(I::Mla { rd, rn: s, rm: c, ra: pb });
+        }
+    }
+
+    /// p = a.add(b): a raw pointer plus a count of its pointee.
+    fn offset(&mut self, p: &Place, dl: L, a: &Operand, b: &Operand) -> R<()> {
+        let t = self.op_ty(a)?;
+        let e = pointee(self.cx, t)?;
+        let es = self.l(e).size;
+        let pa = self.reg(a)?;
+        let rd = self.dst(p);
+        match self.imm_of(b) {
+            Some(n) => {
+                let c = n.wrapping_mul(es);
+                if c == 0 {
+                    self.push(I::Copy { rd, rs: pa });
+                } else if enc::dp_imm_ok(Dp::Add, Flags::Keep, c) {
+                    self.push(I::Dp { op: Dp::Add, s: false, rd, rn: pa, b: B2::Imm(c) });
+                } else if enc::dp_imm_ok(Dp::Sub, Flags::Keep, c.wrapping_neg()) {
+                    self.push(I::Dp { op: Dp::Sub, s: false, rd, rn: pa, b: B2::Imm(c.wrapping_neg()) });
+                } else {
+                    let k = self.v();
+                    self.push(I::Imm { rd: k, v: c });
+                    self.push(I::Dp { op: Dp::Add, s: false, rd, rn: pa, b: B2::R(k) });
+                }
+            }
+            None => {
+                let n = self.reg(b)?;
+                self.scaled_add(rd, pa, n, es);
+            }
+        }
+        self.put(p, dl, rd, rd)
     }
 
     fn ref_of(&mut self, q: &Place, dl: L) -> R<Val> {
@@ -1492,6 +1544,13 @@ impl<'a, 't> Sel<'a, 't> {
     }
 
     fn aggregate(&mut self, p: &Place, dt: TyId, k: &AggKind, ops: &[Operand]) -> R<()> {
+        if let AggKind::FatPtr(_) = k {
+            let [d, n] = ops else { return Err(err("a fat pointer from other than [data, len]")) };
+            let d = self.reg(d)?;
+            let n = self.reg(n)?;
+            let dl = self.l(dt);
+            return self.put(p, dl, d, n);
+        }
         let var = match k {
             AggKind::Adt(_, v, _) => Some(*v),
             _ => None,
@@ -1724,6 +1783,9 @@ impl<'a, 't> Sel<'a, 't> {
                 }
                 CmpRes::Val(v) => return self.put(p, dl, v, v),
             }
+        }
+        if op == BinOp::Offset {
+            return self.offset(p, dl, a, b);
         }
         let t = self.op_ty(a)?;
         let l = self.l(t);
@@ -2744,7 +2806,8 @@ impl<'a, 't> Sel<'a, 't> {
             let words: Vec<V> = (0..n).map(V).collect();
             match self.place(dest)? {
                 Pl::Regs(ls) => {
-                    self.unpack(&words, &ls);
+                    let padded = is_agg(self.cx, rt);
+                    self.unpack(&words, &ls, padded);
                     if ext {
                         if let [lf] = &ls[..] {
                             if lf.l.size < 4 {

@@ -59,9 +59,20 @@ struct Cx {
     arm_locals: Vec<Option<Vec<Local>>>,
     fail: Fail,
     span: Sp,
-    /// The fake borrows held over the guards (read after each guard).
-    fakes: Vec<Local>,
+    /// The fake borrows held over each guard (taken before it, read after
+    /// it): the temp and its place.
+    fakes: Vec<(Local, Place)>,
+    /// The rows `compile` has seen, against PATTERN_COMPLEXITY_LIMIT.
+    work: u64,
 }
+
+/// rustc counts the rows of each matrix its usefulness check visits and
+/// stops at `#![pattern_complexity_limit]` ("reached pattern complexity
+/// limit"); stable rustc has no default, and runs (practically) forever
+/// on 30 independent bool tests. rsc's decision tree is bounded instead:
+/// far above what real matches need (the corpus peaks under 20,000, in
+/// rustc_match_large_match_mir_gen; a 1,000-arm string match is ~500,000).
+const PATTERN_COMPLEXITY_LIMIT: u64 = 1_000_000;
 
 impl<'a> B<'a> {
     pub fn match_expr(&mut self, dest: Place, e: ExprId, scrut: ExprId, arms: crate::syntax::ast::List<crate::syntax::ast::Arm>) {
@@ -76,26 +87,23 @@ impl<'a> B<'a> {
             Place::local(l)
         };
         self.stmt(StmtKind_::FakeRead(place.clone()), span);
-        // with guards: shallow fake borrows of the scrutinee place and of
-        // each place it reads through, so a guard can't write them (E0510)
+        // with guards: the shallow fake borrows taken before each guard, so
+        // a guard can't write what the match tests (E0510): rustc's
+        // collect_fake_borrows, over every arm
         let mut fakes = Vec::new();
-        if arms.iter().any(|a| a.guard.is_some()) && crate::sema::typeck::is_place(self.ast, scrut) {
+        if arms.iter().any(|a| a.guard.is_some()) {
             let mut ps: Vec<Place> = Vec::new();
-            for (i, pr) in place.proj.iter().enumerate() {
-                if matches!(pr, Proj::Deref) {
-                    ps.push(Place { local: place.local, proj: place.proj[..i].to_vec() });
-                }
+            for a in arms.iter() {
+                self.fake_walk(a.pat, place.clone(), &mut ps);
             }
-            ps.push(place.clone());
             for p in ps {
                 let t = self.place_ty(&p);
                 let rt = self.ty(TyKind::Ref(Mutbl::Not, t));
                 let l = self.temp(rt, span);
-                self.assign(Place::local(l), Rvalue::Ref(BorrowKind::Fake, p), span);
-                fakes.push(l);
+                fakes.push((l, p));
             }
         }
-        let mut cx = Cx { arm_bbs: Vec::new(), arm_locals: Vec::new(), fail: Fail::Error("E0004"), span: self.sp(scrut), fakes };
+        let mut cx = Cx { arm_bbs: Vec::new(), arm_locals: Vec::new(), fail: Fail::Error("E0004"), span: self.sp(scrut), fakes, work: 0 };
         let mut rows = Vec::new();
         for (i, a) in arms.iter().enumerate() {
             cx.arm_bbs.push(self.new_block());
@@ -105,7 +113,9 @@ impl<'a> B<'a> {
         self.match_failed = false;
         self.compile(rows, &mut cx);
         let join = self.new_block();
+        let mut ends = Vec::new();
         for (i, a) in arms.iter().enumerate() {
+            let m = self.ext_made_len();
             self.cur = cx.arm_bbs[i];
             self.push_scope();
             if let Some(ls) = &cx.arm_locals[i] {
@@ -115,22 +125,26 @@ impl<'a> B<'a> {
             }
             self.expr_into(dest.clone(), a.body);
             self.pop_scope(self.sp(a.body));
-            self.goto(join, span);
+            ends.push((self.cur, m, self.ext_made_len()));
         }
+        self.join_branches(&ends, join, span);
         self.cur = join;
     }
 
     /// A destructuring `let` (and `for`'s pattern): must not fail.
     pub fn irrefutable(&mut self, pat: PatId, place: Place, span: Sp) {
         let ok = self.new_block();
-        let mut cx = Cx { arm_bbs: alloc::vec![ok], arm_locals: alloc::vec![None], fail: Fail::Error("E0005"), span, fakes: Vec::new() };
+        let mut cx = Cx { arm_bbs: alloc::vec![ok], arm_locals: alloc::vec![None], fail: Fail::Error("E0005"), span, fakes: Vec::new(), work: 0 };
         self.match_failed = false;
         let rows = alloc::vec![Row { tests: alloc::vec![Test { place, pat, norm: false }], binds: Vec::new(), subs: Vec::new(), arm: 0, guard: None }];
         self.compile(rows, &mut cx);
         self.cur = ok;
         if let Some(ls) = cx.arm_locals[0].take() {
             for &l in ls.iter() {
-                self.in_scope(l);
+                match self.bind_scope {
+                    Some(d) => self.in_scope_at(l, d),
+                    None => self.in_scope(l),
+                }
             }
         }
     }
@@ -138,14 +152,27 @@ impl<'a> B<'a> {
     /// `if let` / `while let` / `let else`: falls through on a match (the
     /// bindings made), jumps to `else_bb` otherwise.
     pub fn refutable(&mut self, pat: PatId, place: Place, else_bb: Bb, span: Sp) {
+        let ls = self.refutable_binds(pat, place, else_bb, span);
+        self.scope_binds(&ls);
+    }
+
+    /// `refutable`, but the bindings' locals are returned instead of put
+    /// in a scope (`let`-`else`: not before its `else` block).
+    pub fn refutable_binds(&mut self, pat: PatId, place: Place, else_bb: Bb, span: Sp) -> Vec<Local> {
         let ok = self.new_block();
-        let mut cx = Cx { arm_bbs: alloc::vec![ok], arm_locals: alloc::vec![None], fail: Fail::Goto(else_bb), span, fakes: Vec::new() };
+        let mut cx = Cx { arm_bbs: alloc::vec![ok], arm_locals: alloc::vec![None], fail: Fail::Goto(else_bb), span, fakes: Vec::new(), work: 0 };
         let rows = alloc::vec![Row { tests: alloc::vec![Test { place, pat, norm: false }], binds: Vec::new(), subs: Vec::new(), arm: 0, guard: None }];
         self.compile(rows, &mut cx);
         self.cur = ok;
-        if let Some(ls) = cx.arm_locals[0].take() {
-            for &l in ls.iter() {
-                self.in_scope(l);
+        cx.arm_locals[0].take().unwrap_or_default()
+    }
+
+    /// Bindings' locals into `bind_scope` (or the innermost scope).
+    pub fn scope_binds(&mut self, ls: &[Local]) {
+        for &l in ls.iter() {
+            match self.bind_scope {
+                Some(d) => self.in_scope_at(l, d),
+                None => self.in_scope(l),
             }
         }
     }
@@ -184,7 +211,12 @@ impl<'a> B<'a> {
                 }
                 PatKind::Ident { sub, .. } => match self.t.pat_res[pat.index()] {
                     PRes::Binding(v) => {
-                        r.binds.push((v, place.clone()));
+                        // `x @ sub`: rustc binds sub's bindings first (a
+                        // by-value `x` would move what they copy or borrow).
+                        // A binding inside `x`'s pattern has a place that
+                        // extends `x`'s, so it goes before it.
+                        let at = r.binds.iter().position(|(_, p)| p.local == place.local && place.proj.starts_with(&p.proj)).unwrap_or(r.binds.len());
+                        r.binds.insert(at, (v, place.clone()));
                         if let Some(s) = sub {
                             repl.push(Test { place, pat: s, norm: false });
                         }
@@ -274,6 +306,85 @@ impl<'a> B<'a> {
         }
     }
 
+    /// The places a match with guards fake-borrows for `pat` at `place`,
+    /// as rustc's FakeBorrowCollector over its match pairs: each place a
+    /// pattern tests (a variant of an enum with more than one, a constant,
+    /// a range short of the whole domain, a slice length) and its prefixes
+    /// ending before a deref; for a binding, only those prefixes.
+    /// Irrefutable structure tests nothing.
+    fn fake_walk(&mut self, pat: PatId, mut place: Place, out: &mut Vec<Place>) {
+        for _ in 0..self.t.pat_derefs[pat.index()] {
+            place.proj.push(Proj::Deref);
+        }
+        let mut tests = Vec::new();
+        let mut tested = false;
+        match self.ast[pat].kind {
+            PatKind::Paren(x) => tests.push(Test { place: place.clone(), pat: x, norm: false }),
+            PatKind::Wild | PatKind::Rest | PatKind::Err | PatKind::Macro(_) => {}
+            PatKind::Ident { sub, .. } if matches!(self.t.pat_res[pat.index()], PRes::Binding(_)) => {
+                if let Some(s) = sub {
+                    self.fake_walk(s, place.clone(), out);
+                }
+                fake_deref_prefixes(&place, out);
+            }
+            PatKind::Tuple(pats) => {
+                let pats: &'a [PatId] = { let a: &'a Ast = self.ast; a.list(pats) };
+                let n = match self.s.tcx.kind(self.t.pat_ty[pat.index()]) {
+                    TyKind::Tuple(ts) => ts.len(),
+                    _ => pats.len(),
+                };
+                self.fields_of(&pats, n, &place, &mut tests);
+            }
+            PatKind::Ref(_, x) => tests.push(Test { place: proj(&place, Proj::Deref), pat: x, norm: false }),
+            PatKind::Or(alts) => {
+                for &alt in { let a: &'a Ast = self.ast; a.list(alts) }.iter() {
+                    self.fake_walk(alt, place.clone(), out);
+                }
+            }
+            PatKind::Slice(pats) => {
+                let pats: &'a [PatId] = { let a: &'a Ast = self.ast; a.list(pats) };
+                let mut subs = Vec::new();
+                match *self.s.tcx.kind(self.t.pat_ty[pat.index()]) {
+                    TyKind::Array(_, n) => self.elem_tests(&pats, &place, Some(n as u32), n as u32, &mut tests, &mut subs),
+                    _ => {
+                        let rest = pats.iter().any(|&x| crate::sema::typeck::is_rest_pat(self.ast, x));
+                        tested = !(rest && pats.len() == 1);
+                        let fixed = (pats.len() - rest as usize) as u32;
+                        self.elem_tests(&pats, &place, None, fixed, &mut tests, &mut subs);
+                    }
+                }
+                if !subs.is_empty() {
+                    fake_deref_prefixes(&place, out);
+                }
+            }
+            PatKind::Lit(_) => tested = true,
+            PatKind::Range(..) => {
+                let ty = self.t.pat_ty[pat.index()];
+                let (lo, hi) = self.int_domain(ty);
+                let t = Test { place: place.clone(), pat, norm: true };
+                tested = self.head(&t, ty) != Some(Head::Range(lo, hi)) || !matches!(self.s.tcx.kind(ty), TyKind::Int(_) | TyKind::Char);
+            }
+            _ => match self.t.pat_res[pat.index()] {
+                PRes::Ctor(a, v) => {
+                    let enum_ = self.s.tcx.adt(a).kind == AdtKind::Enum;
+                    tested = enum_ && self.s.tcx.adt(a).variants.len() > 1;
+                    self.ctor_fields(pat, &place, if enum_ { Some(v) } else { None }, &mut tests);
+                }
+                PRes::Const(_) => tested = true,
+                _ => {}
+            },
+        }
+        if tested {
+            if !out.contains(&place) {
+                out.push(place.clone());
+            }
+            fake_deref_prefixes(&place, out);
+        }
+        for t in tests {
+            self.fake_walk(t.pat, t.place, out);
+        }
+    }
+
     /// The value of a literal or const pattern end.
     fn pat_value(&mut self, e: ExprId) -> Option<Head> {
         let ex = self.ast[self.peel_e(e)];
@@ -317,7 +428,11 @@ impl<'a> B<'a> {
                 }
             }
             LitKind::Int | LitKind::Float => {
-                let f = lit::float_value(&text, l.suffix);
+                // an f32 pattern is rounded once, to f32
+                let f = match self.s.tcx.kind(self.ety(e)) {
+                    TyKind::Float(FloatTy::F32) => lit::float_value_f32(&text, l.suffix) as f64,
+                    _ => lit::float_value(&text, l.suffix),
+                };
                 Head::Float(if neg { -f } else { f })
             }
             LitKind::Bool(b) => Head::Range(b as i128, b as i128),
@@ -401,6 +516,14 @@ impl<'a> B<'a> {
     // ------------------------------------------------------------ the tree
 
     fn compile(&mut self, rows: Vec<Row>, cx: &mut Cx) {
+        cx.work += rows.len() as u64;
+        if cx.work > PATTERN_COMPLEXITY_LIMIT {
+            if cx.work - (rows.len() as u64) <= PATTERN_COMPLEXITY_LIMIT {
+                self.s.error(self.file, cx.span, None, String::from("reached pattern complexity limit"));
+            }
+            self.term(TermKind::Unreachable, cx.span);
+            return;
+        }
         let mut rows0 = Vec::new();
         for r in rows {
             self.expand(r, &mut rows0);
@@ -413,7 +536,7 @@ impl<'a> B<'a> {
             }
             if rows[0].tests.is_empty() {
                 let r = rows.remove(0);
-                let locals = self.bind_row(&r);
+                let (locals, deferred) = self.bind_row(&r);
                 if cx.arm_locals[r.arm].is_none() {
                     cx.arm_locals[r.arm] = Some(locals.clone());
                 }
@@ -424,19 +547,65 @@ impl<'a> B<'a> {
                         return;
                     }
                     Some(g) => {
+                        // the deferred by-value bindings, by reference in
+                        // the guard
+                        let g0 = self.guard_refs.len();
+                        let mut refs = Vec::new();
+                        for (v, place) in deferred.iter() {
+                            let vt = self.t.vars[*v as usize].ty;
+                            let rt = self.ty(TyKind::Ref(Mutbl::Not, vt));
+                            let rl = self.new_local(rt, LocalKind::Temp, false, None, cx.span);
+                            self.stmt(StmtKind_::StorageLive(rl), cx.span);
+                            self.assign(Place::local(rl), Rvalue::Ref(BorrowKind::Shared, place.clone()), cx.span);
+                            self.guard_refs.push((*v, rl));
+                            refs.push(rl);
+                        }
+                        for i in 0..cx.fakes.len() {
+                            let (fl, fp) = cx.fakes[i].clone();
+                            self.assign(Place::local(fl), Rvalue::Ref(BorrowKind::Fake, fp), cx.span);
+                        }
                         let no = self.new_block();
+                        // A guard is lowered once per row that reaches it
+                        // (a range arm is a row in each segment it covers):
+                        // the variables its own `let`s declare get fresh
+                        // locals in each copy, so every copy has their
+                        // StorageLive, scope and drops (`var` makes them
+                        // only on first use).
+                        let declared: Vec<bool> = self.var_local.iter().map(|x| x.is_some()).collect();
                         self.push_scope();
                         self.cond(g, no);
-                        // the guard passed: the fake borrows end here
+                        for i in 0..self.var_local.len() {
+                            if !declared.get(i).copied().unwrap_or(false) {
+                                self.var_local[i] = None;
+                            }
+                        }
+                        self.guard_refs.truncate(g0);
+                        // the guard passed: the fake borrows end here, and
+                        // the by-value bindings' guard references are read
+                        // (so the guard can't have written their places)
                         for i in 0..cx.fakes.len() {
-                            self.stmt(StmtKind_::FakeRead(Place::local(cx.fakes[i])), cx.span);
+                            self.stmt(StmtKind_::FakeRead(Place::local(cx.fakes[i].0)), cx.span);
+                        }
+                        for &rl in refs.iter() {
+                            self.stmt(StmtKind_::FakeRead(Place::local(rl)), cx.span);
                         }
                         self.pop_scope(cx.span);
+                        for &rl in refs.iter().rev() {
+                            self.stmt(StmtKind_::StorageDead(rl), cx.span);
+                        }
+                        for (v, place) in deferred.iter() {
+                            self.bind_one(*v, place.clone());
+                        }
                         let target = cx.arm_bbs[r.arm];
                         self.goto(target, cx.span);
                         self.cur = no;
+                        for &rl in refs.iter().rev() {
+                            self.stmt(StmtKind_::StorageDead(rl), cx.span);
+                        }
                         for &l in locals.iter().rev() {
-                            self.stmt(StmtKind_::StorageDead(l), cx.span);
+                            if !deferred.iter().any(|d| self.var_local[d.0 as usize] == Some(l)) {
+                                self.stmt(StmtKind_::StorageDead(l), cx.span);
+                            }
                         }
                         continue;
                     }
@@ -477,20 +646,21 @@ impl<'a> B<'a> {
         }
     }
 
-    /// Makes the row's bindings; returns their locals.
-    fn bind_row(&mut self, r: &Row) -> Vec<Local> {
+    /// Binds row `r`'s variables, all but (with a guard) its by-value
+    /// bindings: those are returned, for after the guard, which sees them
+    /// through shared references (rustc's, Copy or not). The locals are
+    /// all of the row's.
+    fn bind_row(&mut self, r: &Row) -> (Vec<Local>, Vec<(VarId, Place)>) {
         let mut out = Vec::new();
+        let mut deferred = Vec::new();
         for (v, place) in r.binds.iter() {
-            let l = self.var_decl(*v);
-            self.stmt(StmtKind_::StorageLive(l), self.body.locals[l.0 as usize].span);
             let vi = self.t.vars[*v as usize];
-            let rv = match vi.by_ref {
-                Some(Mutbl::Mut) => Rvalue::Ref(BorrowKind::Mut, place.clone()),
-                Some(Mutbl::Not) => Rvalue::Ref(BorrowKind::Shared, place.clone()),
-                None => Rvalue::Use(self.use_place(place.clone(), vi.ty)),
-            };
-            self.assign(Place::local(l), rv, vi.sp);
-            out.push(l);
+            if r.guard.is_some() && vi.by_ref.is_none() {
+                out.push(self.var_decl(*v));
+                deferred.push((*v, place.clone()));
+                continue;
+            }
+            out.push(self.bind_one(*v, place.clone()));
         }
         for (v, place, pre, suf) in r.subs.iter() {
             let l = self.var_decl(*v);
@@ -512,7 +682,21 @@ impl<'a> B<'a> {
             self.assign(Place::local(l), rv, vi.sp);
             out.push(l);
         }
-        out
+        (out, deferred)
+    }
+
+    /// StorageLive and the binding of variable `v` to `place`.
+    fn bind_one(&mut self, v: VarId, place: Place) -> Local {
+        let l = self.var_decl(v);
+        self.stmt(StmtKind_::StorageLive(l), self.body.locals[l.0 as usize].span);
+        let vi = self.t.vars[v as usize];
+        let rv = match vi.by_ref {
+            Some(Mutbl::Mut) => Rvalue::Ref(BorrowKind::Mut, place.clone()),
+            Some(Mutbl::Not) => Rvalue::Ref(BorrowKind::Shared, place.clone()),
+            None => Rvalue::Use(self.use_place(place, vi.ty)),
+        };
+        self.assign(Place::local(l), rv, vi.sp);
+        l
     }
 
     /// Splits `rows` on the test of `place`: for each row, None if it has
@@ -989,4 +1173,17 @@ fn sort_dedup(v: &mut Vec<i128>) {
         }
     }
     v.dedup();
+}
+
+/// The prefixes of `place` that end just before one of its derefs (rustc's
+/// fake_borrow_deref_prefixes), into `out`.
+fn fake_deref_prefixes(place: &Place, out: &mut Vec<Place>) {
+    for i in (0..place.proj.len()).rev() {
+        if place.proj[i] == Proj::Deref {
+            let p = Place { local: place.local, proj: place.proj[..i].to_vec() };
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
 }

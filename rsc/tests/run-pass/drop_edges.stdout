@@ -1,0 +1,98 @@
+-- destructuring
+mk 1
+mk 2
+drop 2
+got 1
+mk 3
+mk 4
+drop 3
+got 4
+mk 5
+mk 6
+drop 6
+got 5
+mk 7
+mk 8
+ref 8
+t still here
+drop 7
+drop 8
+drop 5
+drop 4
+drop 1
+-- match
+mk 10
+small 10
+drop 10
+after match
+mk 11
+three
+w alive
+mk 12
+peek 12
+u alive
+drop 12
+drop 11
+-- let else
+mk 20
+drop 20
+20
+else branch
+0
+-- extension through if and match
+mk 30
+mk 33
+mk 34
+mk 35
+mk 36
+drop 36
+ext 30 33 34 35 36
+drop 35
+drop 34
+drop 33
+drop 30
+-- assignment through places
+mk 40
+mk 41
+mk 42
+drop 40
+drop 41
+mk 44
+mk 45
+drop 44
+mk 46
+assigned 2
+mk 47
+drop 43
+end of block
+drop 46
+drop 45
+drop 42
+drop 47
+-- shadowing
+mk 50
+mk 51
+x 51
+drop 51
+drop 50
+-- struct update
+mk 60
+mk 61
+mk 62
+s2 62 61
+drop 62
+drop 61
+drop 60
+-- loop with moves
+mk 70
+mk 71
+old 70
+drop 70
+mk 72
+old 71
+drop 71
+mk 73
+old 72
+drop 72
+drop 73
+-- end

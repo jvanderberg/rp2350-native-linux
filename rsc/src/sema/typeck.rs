@@ -274,7 +274,10 @@ impl Sema {
         self.tables_scratch = tables;
     }
 
-    pub fn push_body(&mut self, body: crate::ir::Body) {
+    pub fn push_body(&mut self, mut body: crate::ir::Body) {
+        if !self.lazy.is_empty() {
+            self.need_refs(&mut body);
+        }
         #[cfg(debug_assertions)]
         {
             if let Err(m) = crate::ir::validate::validate(&self.tcx, &body) {
@@ -387,7 +390,7 @@ impl<'a> Ck<'a> {
     // ------------------------------------------------------------ the body
 
     fn check_body(&mut self, f: FnId, body: ExprId) {
-        let params = self.s.tcx.func(f).params.clone();
+        let params = self.s.src_params(f).to_vec();
         let infos = self.s.fninfo[f.0 as usize].params.clone();
         for (i, p) in infos.iter().enumerate() {
             match p.name {
@@ -412,6 +415,7 @@ impl<'a> Ck<'a> {
     /// Resolves every type in the tables.
     fn finish(&mut self) {
         let p = self.s.p;
+        self.select_pending();
         self.inf.apply_defaults(p.i32_, p.f64_, p.unit);
         let had_errors = self.s.errors != self.errors0;
         let fallback = p.unit;
@@ -482,7 +486,7 @@ impl<'a> Ck<'a> {
                 self.t.ty[e.index()] = t;
                 t
             }
-            ExprKind::If(..) | ExprKind::Match(..) => {
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Loop(..) | ExprKind::Block(_, Some(_)) => {
                 let t = self.expr_inner(e, Some(target), true);
                 self.t.ty[e.index()] = t;
                 t
@@ -539,10 +543,11 @@ impl<'a> Ck<'a> {
                     if ma == mt && self.unify(x, y) {
                         return true;
                     }
-                    // &&T -> &T (deref coercion)
+                    // &&T -> &T, &Box<T> -> &T, &Vec<T> -> &[T], &String -> &str
+                    // (deref coercion)
                     let mut inner = x;
                     let mut n = 0u8;
-                    while let Some(TyKind::Ref(_, z)) = self.kind_of(inner) {
+                    while let Some(z) = self.deref_once(inner).filter(|_| n < 8) {
                         n += 1;
                         if self.unify(z, y) {
                             self.t.adj[e.index()] = Adjust { derefs: n + 1, autoref: if mt == Mutbl::Mut { 2 } else { 1 }, ..Adjust::default() };
@@ -653,9 +658,34 @@ impl<'a> Ck<'a> {
                     return self.err_ty();
                 }
                 if label.is_some() {
-                    let ty = exp.unwrap_or_else(|| self.inf.new_var(VarKind::Gen));
+                    // rustc's coercion_target_type: the expected type only
+                    // when the context requires it (ExpectHasType); a hint,
+                    // as an `as` operand's ExpectCastableToType, gives a
+                    // fresh variable, and the tail is checked with the hint
+                    // and then coerced to it
+                    let target = if coerce_arms { exp } else { None };
+                    let ty = target.unwrap_or_else(|| self.inf.new_var(VarKind::Gen));
                     self.loops.push(LoopCx { label, kind: LoopKind::Block, expr: e, ty: Some(ty), broken: false });
-                    let t = self.block(b, Some(ty), true);
+                    let t = if target.is_some() || exp.is_none() {
+                        self.block(b, Some(ty), true)
+                    } else {
+                        let t = self.block(b, exp, false);
+                        match self.ast[b].tail {
+                            Some(x) if t != p.never => {
+                                self.coerce(x, t, ty);
+                            }
+                            None if t != p.never => {
+                                if !self.unify(ty, p.unit) {
+                                    let bs = self.ast[b].sp;
+                                    let sp = Sp { lo: bs.hi.saturating_sub(1), hi: bs.hi };
+                                    let m = cat(&["mismatched types: expected `", &self.tys(ty), "`, found `()`"]);
+                                    self.err(sp, "E0308", m);
+                                }
+                            }
+                            _ => {}
+                        }
+                        t
+                    };
                     let cx = self.loops.pop().unwrap();
                     if t == p.never && !cx.broken {
                         return p.never;
@@ -702,7 +732,7 @@ impl<'a> Ck<'a> {
                 p.unit
             }
             ExprKind::Loop(body, label) => {
-                self.loops.push(LoopCx { label, kind: LoopKind::Loop, expr: e, ty: exp, broken: false });
+                self.loops.push(LoopCx { label, kind: LoopKind::Loop, expr: e, ty: if coerce_arms { exp } else { None }, broken: false });
                 self.block(body, Some(p.unit), true);
                 let cx = self.loops.pop().unwrap();
                 if !cx.broken {
@@ -1001,6 +1031,9 @@ impl<'a> Ck<'a> {
         };
         let mut ty = self.def_value(e, d);
         if let Def::Fn(f) = d {
+            if self.s.trait_decls.get(&f).is_some_and(|x| x.0 == self.s.drop_trait) {
+                self.err(self.ast[e].sp, "E0040", String::from("explicit use of destructor method"));
+            }
             if self.s.tcx.func(f).generics > 0 {
                 let args = self.fn_type_args(path, f);
                 self.push_obligations(self.ast[e].sp, f, &args);
@@ -1052,8 +1085,7 @@ impl<'a> Ck<'a> {
 
     /// The parameter and return types of `f` at type arguments `args`.
     fn sig_of(&mut self, f: FnId, args: &[TyId]) -> (Vec<TyId>, TyId) {
-        let fd = self.s.tcx.func(f);
-        let (ps, r) = (fd.params.clone(), fd.ret);
+        let (ps, r) = (self.s.src_params(f).to_vec(), self.s.tcx.func(f).ret);
         if args.is_empty() {
             return (ps, r);
         }
@@ -1368,6 +1400,7 @@ impl<'a> Ck<'a> {
                 let t = self.expr(x, None);
                 match self.kind_of(t) {
                     Some(TyKind::Ref(_, i)) | Some(TyKind::RawPtr(_, i)) => i,
+                    Some(TyKind::Adt(..)) if self.deref_once(t).is_some() => self.deref_once(t).unwrap(),
                     _ => {
                         let m = cat(&["type `", &self.tys(t), "` cannot be dereferenced"]);
                         self.err(sp, "E0614", m);
@@ -1566,17 +1599,32 @@ impl<'a> Ck<'a> {
     }
 
     /// The autoderef steps of `t`: `t`, `*t`, `**t`, ...
-    fn autoderef(&self, t: TyId) -> Vec<TyId> {
+    fn autoderef(&mut self, t: TyId) -> Vec<TyId> {
         let mut out = Vec::new();
         let mut t = self.sh(t);
         loop {
             out.push(t);
-            match self.kind_of(t) {
-                Some(TyKind::Ref(_, x)) if out.len() < 8 => t = self.sh(x),
+            match self.deref_once(t) {
+                Some(x) if out.len() < 8 => t = self.sh(x),
                 _ => break,
             }
         }
         out
+    }
+
+    /// `*t`'s type, for a reference or (compiler-known Deref) Box<T>,
+    /// Vec<T> or String; None if `t` doesn't deref so.
+    fn deref_once(&mut self, t: TyId) -> Option<TyId> {
+        match self.kind_of(t)? {
+            TyKind::Ref(_, x) => Some(x),
+            TyKind::Adt(a, args) if Some(a) == self.s.lang_box => args.first().copied(),
+            TyKind::Adt(a, args) if Some(a) == self.s.lang_vec => {
+                let el = *args.first()?;
+                Some(self.mk(TyKind::Slice(el)))
+            }
+            TyKind::Adt(a, _) if Some(a) == self.s.lang_string => Some(self.s.p.str_),
+            _ => None,
+        }
     }
 
     fn method_call(&mut self, e: ExprId, mc: ast::MethodCallId) -> TyId {
@@ -1664,6 +1712,21 @@ impl<'a> Ck<'a> {
                 return self.method_found(e, &mc, &args, i, st, decl, sk, Some((tr, idx, hint)), None);
             }
         }
+        // an array's last step: `[T]`, unsized behind the autoref (rustc's)
+        if let Some(&last) = steps.last() {
+            if let Some(TyKind::Array(el, _)) = self.kind_of(last) {
+                let sl = self.mk(TyKind::Slice(el));
+                let cands: Vec<_> = self.trait_cands(sl, mc.name).into_iter().filter(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind != SelfKind::Value).collect();
+                if cands.len() == 1 {
+                    let (tr, idx, hint) = cands.into_iter().next().unwrap();
+                    let it = &self.s.traits[tr as usize].items[idx as usize];
+                    let (decl, sk) = (it.decl, it.self_kind);
+                    let r = self.method_found(e, &mc, &args, steps.len() - 1, sl, decl, sk, Some((tr, idx, hint)), None);
+                    self.t.adj[mc.recv.index()].unsize = true;
+                    return r;
+                }
+            }
+        }
         for &a in args.iter() {
             self.expr(a, None);
         }
@@ -1688,6 +1751,11 @@ impl<'a> Ck<'a> {
                 self.expr(a, None);
             }
             return self.err_ty();
+        }
+        if let Some((t, _, _)) = &tr {
+            if *t == self.s.drop_trait {
+                self.err(mc.name_sp, "E0040", String::from("explicit use of destructor method"));
+            }
         }
         let autoref = autoref.unwrap_or(match sk {
             SelfKind::Ref => 1,
@@ -2464,6 +2532,23 @@ impl<'a> Ck<'a> {
     fn macro_expr(&mut self, e: ExprId, m: ast::MacroId) -> TyId {
         let mc = self.ast[m];
         let p = self.s.p;
+        // `vec![a, b]`, `vec![x; n]`: a Vec<T> (std-lite's)
+        if let (MacArgs::Exprs(_) | MacArgs::Repeat(..), Some(va)) = (mc.args, self.s.lang_vec) {
+            let el = self.inf.new_var(VarKind::Gen);
+            match mc.args {
+                MacArgs::Exprs(l) => {
+                    for &x in self.ast.list(l).to_vec().iter() {
+                        self.expr_coerce(x, el);
+                    }
+                }
+                MacArgs::Repeat(x, n) => {
+                    self.expr_coerce(x, el);
+                    self.expr_coerce(n, p.usize_);
+                }
+                _ => {}
+            }
+            return self.mk(TyKind::Adt(va, alloc::vec![el]));
+        }
         let sp = mc.sp;
         let segs = self.ast.list(self.ast[mc.path].segs);
         let name = segs.last().map(|s| s.name).unwrap_or(sym::UNDERSCORE);
@@ -2752,6 +2837,63 @@ impl<'a> Ck<'a> {
     }
 
     /// The bounds of generic `f` at `args`, as obligations of this call.
+    /// Trait arguments still unknown in an obligation whose Self is known
+    /// (`Tr::m(x, ..)`, where Self comes from the argument): from the one
+    /// where-clause bound on that Self, else from the one impl that may
+    /// match, as rustc's selection. Each obligation is tried once; a
+    /// round that decided something tries the rest again.
+    fn select_pending(&mut self) {
+        let mut tried = alloc::vec![false; self.obligs.len()];
+        loop {
+            let mut progress = false;
+            for k in 0..self.obligs.len() {
+                if tried[k] {
+                    continue;
+                }
+                let (_, t, tr, args) = self.obligs[k].clone();
+                if !args.iter().any(|&a| self.inf.has_vars(&self.s.tcx, a)) {
+                    tried[k] = true;
+                    continue;
+                }
+                let st = self.sh(t);
+                if is_var(st) {
+                    continue;
+                }
+                tried[k] = true;
+                if !self.inf.has_vars(&self.s.tcx, st) {
+                    let rt = self.inf.resolve(&mut self.s.tcx, st, st);
+                    let envs: Vec<Vec<TyId>> = self.env.iter().filter(|b| b.tr == tr && b.ty == rt).map(|b| b.args.clone()).collect();
+                    if let [ea] = &envs[..] {
+                        for (&a, &x) in args.iter().zip(ea.iter()) {
+                            self.unify(a, x);
+                        }
+                        progress = true;
+                        continue;
+                    }
+                    if !envs.is_empty() {
+                        continue;
+                    }
+                }
+                let hits: Vec<usize> = (0..self.s.impls.len()).filter(|&i| self.s.impls[i].tr == tr && self.may_match(self.s.impls[i].self_ty, st)).collect();
+                if let [i] = hits[..] {
+                    let n = self.s.impls[i].generics;
+                    let iv: Vec<TyId> = (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect();
+                    let ist = self.s.tcx.subst(self.s.impls[i].self_ty, &iv);
+                    self.unify(ist, t);
+                    let ta = self.s.impls[i].trait_args.clone();
+                    for (&a, &x) in args.iter().zip(ta.iter()) {
+                        let x = self.s.tcx.subst(x, &iv);
+                        self.unify(a, x);
+                    }
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
     fn push_obligations(&mut self, sp: Sp, f: FnId, args: &[TyId]) {
         let bounds = self.s.fninfo[f.0 as usize].bounds.clone();
         for b in bounds {
@@ -2903,6 +3045,9 @@ impl<'a> Ck<'a> {
                     self.unify(args[(1 + tg) as usize + j], t);
                 }
             }
+        }
+        if tr == self.s.drop_trait {
+            self.err(self.ast[e].sp, "E0040", String::from("explicit use of destructor method"));
         }
         self.push_obligations(self.ast[e].sp, decl, &args);
         self.t.res[e.index()] = Res::Fn(decl);

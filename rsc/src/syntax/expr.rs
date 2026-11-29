@@ -436,7 +436,28 @@ impl Parser {
                 }
                 let first = self.expr()?;
                 if self.eat(T::CloseParen) {
-                    return Ok(self.mk(ExprKind::Paren(first), lo));
+                    // As rustc's HIR lowering: the expression inside takes
+                    // the parens' span (the outermost, through nested
+                    // parens), which panic locations report. A literal
+                    // keeps its own: sema reads its text from it, and it
+                    // never panics.
+                    let id = self.mk(ExprKind::Paren(first), lo);
+                    let sp = self.ast[id].sp;
+                    let mut x = first;
+                    loop {
+                        match self.ast[x].kind {
+                            ExprKind::Lit(_) => break,
+                            ExprKind::Paren(y) => {
+                                self.ast.exprs[x.index()].sp = sp;
+                                x = y;
+                            }
+                            _ => {
+                                self.ast.exprs[x.index()].sp = sp;
+                                break;
+                            }
+                        }
+                    }
+                    return Ok(id);
                 }
                 self.expect(T::Comma)?;
                 let m = self.mark::<ExprId>();

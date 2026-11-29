@@ -1,0 +1,99 @@
+-- locals
+drop D(3)
+drop D(2)
+drop D(1)
+-- fields
+drop Pair n=8 a=12 b=13
+drop D(12)
+drop D(13)
+drop D(14)
+drop D(15)
+drop D(16)
+drop D(17)
+drop D(18)
+drop Pair n=7 a=10 b=11
+drop D(10)
+drop D(11)
+-- enums
+drop D(23)
+drop D(22)
+drop D(20)
+drop D(21)
+-- moves
+take 30
+drop D(30)
+moved 31
+partial 33 35
+drop D(33)
+drop D(35)
+drop D(34)
+drop D(31)
+-- reassign
+drop D(40)
+now 41
+drop D(42)
+none now
+drop D(41)
+then 44
+drop D(44)
+-- explicit drop
+drop D(50)
+after drop
+drop D(51)
+drop D(52)
+end block
+-- let _ and temps
+make 60
+drop D(60)
+after let _
+make 61
+make 62
+drop D(62)
+after stmt
+make 63
+make 64
+drop D(64)
+drop D(63)
+sum 127
+drop D(61)
+-- args
+in args 131
+drop D(131)
+drop D(66)
+drop D(65)
+-- returns
+drop D(71)
+drop D(70)
+early 1
+drop D(72)
+drop D(70)
+early 2
+drop D(80)
+drop D(81)
+drop D(82)
+looped done
+-- generics
+sink 3
+sink end 3
+drop Wrap tag=1
+drop D(90)
+sink 4
+sink end 4
+drop D(91)
+sink 5
+sink end 5
+drop D(92)
+picked 93
+drop Wrap tag=6
+drop D(94)
+slot 7
+nested 9
+drop Wrap tag=8
+drop Wrap tag=9
+drop D(96)
+drop D(97)
+drop Wrap tag=7
+drop D(95)
+drop D(93)
+drop Wrap tag=2
+-- end

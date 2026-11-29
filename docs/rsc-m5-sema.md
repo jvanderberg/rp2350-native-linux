@@ -136,6 +136,47 @@ found through `Tcx::drop_glue`.
   sees a Drop it can't call.
 - `derive(Debug)` becomes a synthesized impl, like `rs.eq.N` today.
 
+**Drops, as built (step 3).**
+- Enum glue switches on the discriminant and drops only the variants with
+  fields that need a drop. Array glue loops over the elements. The parts'
+  glue is called directly (`Callee::Fn`). A user `drop` of a generic ADT is
+  an instance.
+- A type's glue is registered together with its parts' glue, before any body
+  that drops one reaches the sink. So the Drops that elaboration makes on
+  parts always find their glue.
+- `impl Drop` errors: E0120 (not a struct or enum), E0117 (a std type), E0366
+  (specialized), E0367 (bounds beyond the ADT's `T: Copy`), E0184 (Copy).
+  Calling `drop` explicitly is E0040.
+- `drop(x)` (`std::mem::drop`, in the prelude) is a builder intrinsic: `x`
+  moves into a temporary, which is dropped on the spot.
+- Scopes:
+  - Locals drop in reverse order at scope end, and on `break`, `continue`
+    and `return`.
+  - Arguments drop after the body's locals.
+  - A `let` initializer's temporaries drop at the end of the statement.
+    Extended temporaries live to the end of the block. Extension goes
+    through `&`, tuples, arrays, struct literals, tuple-struct and variant
+    constructors, casts, block tails, `if`/`else` branches and match arms,
+    and through a pattern with a `ref` binding. A temporary extended in one
+    branch gets StorageLive on the other branches too, so its storage covers
+    every path to the block's end.
+  - Edition 2021: a block tail's temporaries outlive the block's locals, and
+    an `if let` scrutinee's temporaries live through the `else` branch.
+  - Edition 2024: both drop first. A `let` condition's failing edges (in
+    `if` and in `while`) leave the condition's scope, dropping its
+    temporaries.
+  - A plain `if`/`while` condition's temporaries drop before the branch.
+  - `let`-`else` bindings come into scope after the `else` block.
+- Match guards bind a non-Copy by-value binding by reference while the guard
+  runs. The move happens once the guard passes, so a failed guard leaves the
+  scrutinee whole for later arms (E0507 and E0594 in the guard, as rustc).
+- A `T: Copy` parameter's values get no Drop. In a generic body, other `T`s
+  do (`needs_drop` None).
+- The harness takes `//@ edition: 2024` for both compilers.
+- `drops_to_calls` (ir/build/drop.rs) rewrites an elaborated body's Drops to
+  glue calls. The compiler doesn't use it; it was a local stand-in for
+  codegen's lowering while testing.
+
 ## 3. Std-lite: where it lives
 
 **Target: plan 4.2.** std-lite is Rust source in-tree (`rsc/std/*.rs`),
@@ -170,6 +211,23 @@ about 2–3k lines, which the generic store's SD spill needs anyway.
 embedded std adds more than 300 ms, `.rmeta` moves ahead of derives. Either
 way, collect takes std's headers from either source (source items or an
 `.rmeta` index) behind one interface.
+
+**Measured at step 4** (coordinator, on the board: eed390d merged with plan
+b82d372; std-lite is 9 files, about 1,030 lines):
+
+| hello | Without std | Embedded std |
+|---|---|---|
+| Analysis | 29 ms | 209–210 ms (**+180 ms**, under the 300 ms rule) |
+| Peak memory | 1,008 KiB | 1,564 KiB |
+| Heap peak | 324 KiB | 568 KiB |
+| rsc text | 496 KiB | 538 KiB of 768 (+42 KiB) |
+| Link | 571–643 ms | 655–698 ms (within run-to-run noise) |
+
+On the host, hello's analysis goes from 0.020 ms to 0.687 ms (std parse
+0.406 ms, collect 0.229 ms). **Decision:** std stays embedded as source,
+and `.rmeta` does not move earlier. Skipping fn bodies' braces in the std
+parse and a faster collect are left for when std grows. Text is the budget
+to watch: 230 KiB is left for M5 and M6.
 
 **Contents for M5.**
 - `Box<T>`, `Vec<T>` (new, push, pop, len, index, get, clear, extend_from_slice),
@@ -215,6 +273,8 @@ GenericFnAddr(FnId, Vec<TyId>), // the address of a generic fn or trait method a
 NullaryOp(NullOp, TyId),    // NullOp::{SizeOf, AlignOf}: of a concrete type after instantiation
 // BinOp
 Offset,                     // raw pointer + count (elements), std-lite only
+// AggKind
+FatPtr(TyId),               // a fat pointer of that type (&[T], &mut [T], *const/*mut [T]) from [data, len]
 ```
 
 **When.** Step 1 adds FnDef `generics`, `copy_params` and `instance_of`,

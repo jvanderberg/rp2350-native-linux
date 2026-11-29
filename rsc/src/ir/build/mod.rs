@@ -8,11 +8,14 @@
 //! something that diverges goes into a fresh block with no predecessors;
 //! such blocks are removed at the end.
 
+mod drop;
 mod eq;
 mod fmt;
+mod intrinsics;
 mod matches;
 
 pub use eq::eq_fn;
+pub use drop::{drop_glue, drops_to_calls};
 pub use fmt::{debug_fn, display_fn, finish_synthesized_fns, fmt_impl_fn, str_eq_fn};
 
 use alloc::vec::Vec;
@@ -47,8 +50,25 @@ pub struct B<'a> {
     scope_locals: Vec<Local>,
     scope_marks: Vec<u32>,
     loops: Vec<LoopFrame>,
+    /// Temporary lifetime extension (rustc's): the borrow expressions of a
+    /// `let` initializer that are extending, and the scope their operand's
+    /// temporary lives in instead of the statement's.
+    ext: Vec<ExprId>,
+    ext_depth: usize,
+    /// Set while lowering an extending borrow's operand: the scope the
+    /// next value temporary goes to.
+    ext_target: Option<usize>,
+    /// The extended temporaries made so far (for `join_branches`).
+    ext_made: Vec<Local>,
+    /// The scope a `let` pattern's bindings go to (None: the innermost).
+    pub bind_scope: Option<usize>,
+    /// In a match guard: the by-value bindings not bound yet, each read
+    /// through a shared reference to its place (rustc's guard binding).
+    pub guard_refs: Vec<(VarId, Local)>,
     /// E0004/E0005 reported for the current match already.
     pub match_failed: bool,
+    /// A `#[track_caller]` fn's hidden location argument.
+    pub caller_loc: Option<Local>,
     /// The blocks' terminators and every statement in emission order
     /// (with its block), made into `body.blocks` by `finish`.
     sc: Scratch,
@@ -115,9 +135,17 @@ pub fn build_fn(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, e: ExprId) -> Body
     let fd = s.tcx.func(f);
     let (ret, params, file, span) = (fd.ret, fd.params.clone(), s.fninfo[f.0 as usize].file, ast[e].sp);
     let mut b = B::new(s, ast, t, f, file, span, ret);
+    // the arguments' scope, around the body's: they are dropped last
+    b.push_scope();
     for (i, &pt) in params.iter().enumerate() {
-        let info = b.s.fninfo[f.0 as usize].params[i];
+        let Some(&info) = b.s.fninfo[f.0 as usize].params.get(i) else {
+            // `#[track_caller]`: the caller's location
+            let l = b.new_local(pt, LocalKind::Arg, false, None, span);
+            b.caller_loc = Some(l);
+            continue;
+        };
         let l = b.new_local(pt, LocalKind::Arg, info.mutable, info.name, info.sp);
+        b.in_scope(l);
         if let Some(Some(v)) = t.params.get(i) {
             b.var_local[*v as usize] = Some(l);
         }
@@ -125,8 +153,9 @@ pub fn build_fn(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, e: ExprId) -> Body
     b.body.arg_count = params.len() as u32;
     b.push_scope();
     b.expr_into(Place::local(RETURN_PLACE), e);
-    b.pop_scope(span);
     let end = Sp { lo: span.hi.saturating_sub(1), hi: span.hi };
+    b.pop_scope(end);
+    b.pop_scope(end);
     b.term(TermKind::Return, end);
     b.finish()
 }
@@ -163,7 +192,14 @@ impl<'a> B<'a> {
             scope_locals: Vec::new(),
             scope_marks: Vec::new(),
             loops: Vec::new(),
+            ext: Vec::new(),
+            ext_depth: 0,
+            ext_target: None,
+            ext_made: Vec::new(),
+            bind_scope: None,
+            guard_refs: Vec::new(),
             match_failed: false,
+            caller_loc: None,
             sc,
         };
         b.new_local(ret, LocalKind::ReturnPlace, true, None, span);
@@ -356,6 +392,20 @@ impl<'a> B<'a> {
 
     /// Ends the current block; code that follows goes to a fresh block.
     pub fn term(&mut self, kind: TermKind, span: Sp) {
+        // in a `#[track_caller]` fn a check panics at the caller's location
+        let kind = match kind {
+            TermKind::Assert { cond, expected, msg, target } if self.caller_loc.is_some() => {
+                let fail = self.new_block();
+                let targets = alloc::vec![(expected as u64, target)];
+                let b = self.cur.0 as usize;
+                self.sc.terms[b] = Terminator { kind: TermKind::SwitchInt { discr: cond, targets, otherwise: fail }, span };
+                self.seal(b);
+                self.cur = fail;
+                self.panic_check(msg, span);
+                return;
+            }
+            k => k,
+        };
         let b = self.cur.0 as usize;
         self.sc.terms[b] = Terminator { kind, span };
         self.seal(b);
@@ -385,11 +435,89 @@ impl<'a> B<'a> {
 
     pub fn pop_scope(&mut self, span: Sp) {
         let start = self.scope_marks.pop().unwrap_or(0) as usize;
+        self.end_locals(start, span);
+        self.scope_locals.truncate(start);
+    }
+
+    /// The end of the scope locals from `start` on, last first: each is
+    /// dropped (if its type needs it), then StorageDead (not an argument).
+    fn end_locals(&mut self, start: usize, span: Sp) {
         for i in (start..self.scope_locals.len()).rev() {
             let l = self.scope_locals[i];
-            self.stmt(StmtKind_::StorageDead(l), span);
+            self.drop_place(Place::local(l), span);
+            if self.body.locals[l.0 as usize].kind != LocalKind::Arg {
+                self.stmt(StmtKind_::StorageDead(l), span);
+            }
         }
-        self.scope_locals.truncate(start);
+    }
+
+    /// A temporary in scope `depth` (an extended one), not the innermost.
+    fn temp_in(&mut self, ty: TyId, depth: usize, span: Sp) -> Local {
+        let l = self.new_local(ty, LocalKind::Temp, true, None, span);
+        self.stmt(StmtKind_::StorageLive(l), span);
+        self.in_scope_at(l, depth);
+        l
+    }
+
+    /// `l` dies when scope `depth` ends.
+    pub fn in_scope_at(&mut self, l: Local, depth: usize) {
+        let at = match self.scope_marks.get(depth + 1) {
+            Some(&m) => m as usize,
+            None => self.scope_locals.len(),
+        };
+        self.scope_locals.insert(at, l);
+        for m in self.scope_marks.iter_mut().skip(depth + 1) {
+            *m += 1;
+        }
+    }
+
+    /// Marks the extending borrows of `let` initializer `e` (rustc's
+    /// temporary lifetime extension): `&e`, and through tuples, arrays,
+    /// struct literals and constructor calls, casts, parentheses, block
+    /// tails, `if`/`else` branches and match arms.
+    fn mark_extending(&mut self, e: ExprId) {
+        match self.ast[e].kind {
+            ExprKind::Ref(_, x) => {
+                self.ext.push(e);
+                self.mark_extending(x);
+            }
+            ExprKind::Paren(x) | ExprKind::Cast(x, _) => self.mark_extending(x),
+            ExprKind::Tuple(l) | ExprKind::Array(l) => {
+                for &x in self.ast.list(l) {
+                    self.mark_extending(x);
+                }
+            }
+            ExprKind::Struct(_, fs, _) => {
+                for f in self.ast.list(fs) {
+                    self.mark_extending(f.expr);
+                }
+            }
+            ExprKind::Block(b, _) => {
+                if let Some(t) = self.ast[b].tail {
+                    self.mark_extending(t);
+                }
+            }
+            // tuple struct and variant constructors
+            ExprKind::Call(_, l) if matches!(self.t.res(e), Res::Ctor(..)) => {
+                for &x in self.ast.list(l) {
+                    self.mark_extending(x);
+                }
+            }
+            ExprKind::If(_, then, els) => {
+                if let Some(t) = self.ast[then].tail {
+                    self.mark_extending(t);
+                }
+                if let Some(x) = els {
+                    self.mark_extending(x);
+                }
+            }
+            ExprKind::Match(_, arms) => {
+                for arm in self.ast.list(arms) {
+                    self.mark_extending(arm.body);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// How many scopes are open.
@@ -401,10 +529,7 @@ impl<'a> B<'a> {
     /// `break`, `continue` or `return` leaving them).
     fn dead_above(&mut self, depth: usize, span: Sp) {
         let Some(&start) = self.scope_marks.get(depth) else { return };
-        for i in (start as usize..self.scope_locals.len()).rev() {
-            let l = self.scope_locals[i];
-            self.stmt(StmtKind_::StorageDead(l), span);
-        }
+        self.end_locals(start as usize, span);
     }
 
     /// `l` dies when the innermost scope ends (if there is one).
@@ -412,6 +537,14 @@ impl<'a> B<'a> {
         if !self.scope_marks.is_empty() {
             self.scope_locals.push(l);
         }
+    }
+
+    /// The place of user variable `v` (in a guard, maybe `*ref`).
+    pub fn var_place(&mut self, v: VarId, span: Sp) -> Place {
+        if let Some(&(_, r)) = self.guard_refs.iter().rev().find(|x| x.0 == v) {
+            return proj(&Place::local(r), Proj::Deref);
+        }
+        Place::local(self.var(v, span))
     }
 
     /// The local of user variable `v`, made on first use without storage
@@ -534,6 +667,13 @@ impl<'a> B<'a> {
     }
 
     pub fn call_into(&mut self, func: Callee, args: Vec<Operand>, dest: Place, diverges: bool, span: Sp) {
+        let mut args = args;
+        if let Callee::Fn(f) | Callee::Generic(f, _) = &func {
+            if self.s.is_track_caller(*f) {
+                let loc = self.loc(span);
+                args.push(loc);
+            }
+        }
         if diverges {
             // the destination of a call that never returns has type `!`
             let dest = match &func {
@@ -569,6 +709,50 @@ impl<'a> B<'a> {
     // ------------------------------------------------------------ operands and places
 
     /// The value of `e`, adjustments applied.
+    /// The operands of `es`, evaluated in order. As rustc's as_operand,
+    /// an operand that reads a place is copied (or moved) to a temporary
+    /// when it is reached, so a later operand that writes, moves or
+    /// mutably borrows that place can't change what is passed; skipped
+    /// when every later operand is `inert` (the common case).
+    pub fn operands_in_order(&mut self, es: &[ExprId]) -> Vec<Operand> {
+        let last = es.iter().rposition(|&x| !self.inert(x)).unwrap_or(0);
+        let mut ops = Vec::with_capacity(es.len());
+        for (i, &x) in es.iter().enumerate() {
+            let o = self.operand(x);
+            ops.push(if i < last { self.pin_operand(o, x) } else { o });
+        }
+        ops
+    }
+
+    /// `o` (operand `e`'s), in a temporary of its own if it reads a place
+    /// someone else could write.
+    fn pin_operand(&mut self, o: Operand, e: ExprId) -> Operand {
+        match &o {
+            Operand::Copy(pl) | Operand::Move(pl) if !(pl.proj.is_empty() && self.body.locals[pl.local.0 as usize].kind == LocalKind::Temp) => {
+                let ty = self.adjusted_ty(e, self.ety(e));
+                let span = self.sp(e);
+                Operand::Move(Place::local(self.to_temp(o, ty, span)))
+            }
+            _ => o,
+        }
+    }
+
+    /// Whether evaluating `e` can't write, move or mutably borrow any
+    /// place (so an earlier operand can be read at the use).
+    fn inert(&self, e: ExprId) -> bool {
+        let adj = self.t.adj(e);
+        if adj.autoref >= 2 {
+            return false;
+        }
+        match self.ast[e].kind {
+            ExprKind::Lit(_) | ExprKind::Path(_) => true,
+            ExprKind::Paren(x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) | ExprKind::Ref(crate::syntax::ast::Mutability::Not, x) => self.inert(x),
+            ExprKind::Unary(_, x) => self.inert(x) && !matches!(self.t.res(e), Res::Method(_)),
+            ExprKind::Index(a, i) => self.inert(a) && self.inert(i),
+            _ => false,
+        }
+    }
+
     pub fn operand(&mut self, e: ExprId) -> Operand {
         let adj = self.t.adj(e);
         if adj == Adjust::default() {
@@ -585,6 +769,10 @@ impl<'a> B<'a> {
             let TyKind::FnDef(f, targs) = self.s.tcx.kind(ty).clone() else { return op };
             let _ = op;
             // the fn pointer type: the signature at these arguments
+            if self.s.is_track_caller(f) {
+                let sp = self.sp(e);
+                self.s.unsupported(self.file, sp, "the address of a `#[track_caller]` fn");
+            }
             let fd = self.s.tcx.func(f);
             let (ps, r) = (fd.params.clone(), fd.ret);
             let ps = ps.iter().map(|&t| self.s.tcx.subst(t, &targs)).collect();
@@ -610,11 +798,7 @@ impl<'a> B<'a> {
         }
         let mut place = if adj.derefs > 0 || adj.autoref > 0 { self.place(e) } else { Place::local(self.to_temp_e(e)) };
         for _ in 0..adj.derefs {
-            place.proj.push(Proj::Deref);
-            ty = match self.s.tcx.kind(ty) {
-                TyKind::Ref(_, i) | TyKind::RawPtr(_, i) => *i,
-                _ => ty,
-            };
+            (place, ty) = self.deref_place(place, ty, span);
         }
         let mut op = if adj.autoref > 0 {
             let m = if adj.autoref >= 2 { Mutbl::Mut } else { Mutbl::Not };
@@ -653,7 +837,14 @@ impl<'a> B<'a> {
     fn to_temp_e(&mut self, e: ExprId) -> Local {
         let ty = self.ety(e);
         let span = self.sp(e);
-        let l = self.temp(ty, span);
+        let l = match self.ext_target.take() {
+            Some(d) => {
+                let l = self.temp_in(ty, d, span);
+                self.ext_made.push(l);
+                l
+            }
+            None => self.temp(ty, span),
+        };
         self.into_raw(Place::local(l), e);
         l
     }
@@ -678,8 +869,8 @@ impl<'a> B<'a> {
             }
             ExprKind::Path(_) => match self.t.res(e) {
                 Res::Local(v) => {
-                    let l = self.var(v, ex.sp);
-                    self.use_place(Place::local(l), ty)
+                    let p = self.var_place(v, ex.sp);
+                    self.use_place(p, ty)
                 }
                 Res::Const(c) => self.const_operand(c, ty, ex.sp),
                 Res::Fn(_) => Operand::Const(Const { ty, kind: ConstKind::Zst }),
@@ -718,7 +909,7 @@ impl<'a> B<'a> {
         match ex.kind {
             ExprKind::Paren(x) => self.place_adj(x),
             ExprKind::Path(_) => match self.t.res(e) {
-                Res::Local(v) => Place::local(self.var(v, span)),
+                Res::Local(v) => self.var_place(v, span),
                 _ => Place::local(self.to_temp_e(e)),
             },
             ExprKind::Field(base, _) => {
@@ -737,19 +928,29 @@ impl<'a> B<'a> {
                 let iop = self.operand(idx);
                 let usz = self.s.p.usize_;
                 let il = self.to_temp(iop, usz, self.sp(idx));
-                self.bounds_check(&bp, il, span);
+                // a Vec's index is rustc's `Index::index` call, located at
+                // its `[` (an array's or slice's, at the expression)
+                let mut bt = self.ety(base);
+                while let TyKind::Ref(_, i) = *self.s.tcx.kind(bt) {
+                    bt = i;
+                }
+                let at = match *self.s.tcx.kind(bt) {
+                    TyKind::Adt(a, _) if Some(a) == self.s.lang_vec => Sp { lo: self.sp(base).hi, hi: span.hi },
+                    _ => span,
+                };
+                self.bounds_check(&bp, il, at);
                 proj(&bp, Proj::Index(il))
             }
             ExprKind::Unary(AU::Deref, x) => {
                 let xt = self.ety(x);
+                let xt = self.adjusted_ty(x, xt);
                 let p = if crate::sema::typeck::is_place(self.ast, x) && self.t.adj(x) == Adjust::default() {
                     self.place(x)
                 } else {
                     let op = self.operand(x);
-                    let xt = self.adjusted_ty(x, xt);
                     Place::local(self.to_temp(op, xt, span))
                 };
-                proj(&p, Proj::Deref)
+                self.deref_place(p, xt, span).0
             }
             _ => Place::local(self.to_temp_e(e)),
         }
@@ -764,20 +965,66 @@ impl<'a> B<'a> {
             return Place::local(self.to_temp(op, ty, self.sp(e)));
         }
         let mut p = self.place(e);
+        let mut ty = self.ety(e);
+        let span = self.sp(e);
         for _ in 0..adj.derefs {
-            p.proj.push(Proj::Deref);
+            (p, ty) = self.deref_place(p, ty, span);
         }
         p
+    }
+
+    /// `*place` of type `ty`: a reference's or raw pointer's deref, or the
+    /// compiler-known Deref of std-lite's Box (`*b.ptr`), Vec (`[T]`) and
+    /// String (`str`). With its type.
+    pub fn deref_place(&mut self, place: Place, ty: TyId, span: Sp) -> (Place, TyId) {
+        match self.s.tcx.kind(ty).clone() {
+            TyKind::Ref(_, i) | TyKind::RawPtr(_, i) => (proj(&place, Proj::Deref), i),
+            TyKind::Adt(a, args) if Some(a) == self.s.lang_box => {
+                let f = self.field_named(a, b"ptr");
+                (proj(&proj(&place, Proj::Field(f)), Proj::Deref), args[0])
+            }
+            TyKind::Adt(a, args) if Some(a) == self.s.lang_vec || Some(a) == self.s.lang_string => {
+                // `*(v.ptr, v.len) as *mut [T]` (a String's through its Vec<u8>)
+                let (vplace, va, to) = if Some(a) == self.s.lang_vec {
+                    (place, a, self.ty(TyKind::Slice(args[0])))
+                } else {
+                    let f = self.field_named(a, b"vec");
+                    let vt = self.s.tcx.field_ty(a, &args, 0, f);
+                    let TyKind::Adt(va, _) = *self.s.tcx.kind(vt) else { return (place, ty) };
+                    (proj(&place, Proj::Field(f)), va, self.s.p.str_)
+                };
+                let (fp, fl) = (self.field_named(va, b"ptr"), self.field_named(va, b"len"));
+                let fat = self.ty(TyKind::RawPtr(Mutbl::Mut, to));
+                let ops = alloc::vec![Operand::Copy(proj(&vplace, Proj::Field(fp))), Operand::Copy(proj(&vplace, Proj::Field(fl)))];
+                let l = self.rv_temp(Rvalue::Aggregate(AggKind::FatPtr(fat), ops), fat, span);
+                (proj(&Place::local(l), Proj::Deref), to)
+            }
+            _ => (proj(&place, Proj::Deref), ty),
+        }
+    }
+
+    /// `*x`'s type for `x: ty` (as `deref_place`).
+    pub fn deref_ty(&mut self, ty: TyId) -> TyId {
+        match self.s.tcx.kind(ty).clone() {
+            TyKind::Ref(_, i) | TyKind::RawPtr(_, i) => i,
+            TyKind::Adt(a, args) if Some(a) == self.s.lang_box => args[0],
+            TyKind::Adt(a, args) if Some(a) == self.s.lang_vec => self.ty(TyKind::Slice(args[0])),
+            TyKind::Adt(a, _) if Some(a) == self.s.lang_string => self.s.p.str_,
+            _ => ty,
+        }
+    }
+
+    /// The index of `a`'s field `name` (0 if it has none so named).
+    pub fn field_named(&self, a: crate::ty::AdtId, name: &[u8]) -> u32 {
+        let fs = &self.s.tcx.adt(a).variants[0].fields;
+        fs.iter().position(|f| f.name.is_some_and(|n| self.s.sy.get(n) == name)).unwrap_or(0) as u32
     }
 
     /// The type of `e`'s value after its adjustments.
     pub fn adjusted_ty(&mut self, e: ExprId, mut ty: TyId) -> TyId {
         let adj = self.t.adj(e);
         for _ in 0..adj.derefs {
-            ty = match self.s.tcx.kind(ty) {
-                TyKind::Ref(_, i) | TyKind::RawPtr(_, i) => *i,
-                _ => ty,
-            };
+            ty = self.deref_ty(ty);
         }
         if adj.autoref > 0 {
             let m = if adj.autoref >= 2 { Mutbl::Mut } else { Mutbl::Not };
@@ -888,8 +1135,8 @@ impl<'a> B<'a> {
             end = Operand::Copy(Place::local(self.rv_temp(Rvalue::Use(Operand::Copy(proj(&Place::local(c), Proj::Field(0)))), p.usize_, span)));
         }
         // rustc's location for a range index is the `[`
-        let loc = self.s.loc_data(self.file, self.sp(base).hi);
-        let locop = self.c_data(loc, p.ptr_c);
+        let at = self.sp(base).hi;
+        let locop = self.loc(Sp { lo: at, hi: at });
         if is_str {
             // order, end, then char boundaries: rs_panic_str_slice picks the message
             let sref = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, bp.clone()), p.str_ref, span);
@@ -986,6 +1233,9 @@ impl<'a> B<'a> {
                 TyKind::Float(ft) => {
                     let mut f = if l.kind == LitKind::Int && !matches!(l.suffix, Suffix::F32 | Suffix::F64) {
                         lit::int_value(&text).unwrap_or(0) as f64
+                    } else if ft == FloatTy::F32 {
+                        // rounded once, to f32 (not to f64, then to f32)
+                        lit::float_value_f32(&text, l.suffix) as f64
                     } else {
                         lit::float_value(&text, l.suffix)
                     };
@@ -1134,7 +1384,12 @@ impl<'a> B<'a> {
                         return;
                     }
                 }
+                // an extending borrow's operand lives as long as the `let`'s
+                // block
+                let outer = self.ext_target;
+                self.ext_target = if self.ext.contains(&e) { Some(self.ext_depth) } else { None };
                 let place = self.place_adj(x);
+                self.ext_target = outer;
                 self.assign(dest, Rvalue::Ref(bk, place), span);
             }
             ExprKind::Binary(AB::And, a, b) | ExprKind::Binary(AB::Or, a, b) => {
@@ -1157,8 +1412,8 @@ impl<'a> B<'a> {
             }
             ExprKind::Binary(op, a, b) => {
                 let at = self.adjusted_ty(a, self.ety(a));
-                let oa = self.operand(a);
-                let ob = self.operand(b);
+                let mut ops = self.operands_in_order(&[a, b]).into_iter();
+                let (oa, ob) = (ops.next().unwrap(), ops.next().unwrap());
                 let rv = self.binop(op, oa, ob, at, span);
                 self.assign(dest, rv, span);
             }
@@ -1173,6 +1428,9 @@ impl<'a> B<'a> {
                 }
                 let v = self.operand(rhs);
                 let pl = self.place(lhs);
+                // the old value is dropped first (elaboration removes the
+                // Drop of a place not initialized yet)
+                self.drop_place(pl.clone(), span);
                 self.assign(pl, Rvalue::Use(v), span);
                 self.assign(dest, Rvalue::Use(self.c_unit()), span);
             }
@@ -1208,18 +1466,45 @@ impl<'a> B<'a> {
             ExprKind::If(c, then, els) => {
                 let else_bb = self.new_block();
                 let join = self.new_block();
+                // Edition 2021: an `if let`'s scrutinee temporaries live to
+                // the end of the whole `if`, else branch included (2024:
+                // they are dropped before it)
+                let long = self.s.opts.edition == crate::syntax::Edition::E2021 && self.has_let(c);
+                let d0 = self.scope_depth();
+                let m0 = self.ext_made.len();
                 self.push_scope();
-                self.cond(c, else_bb);
-                self.block_into(dest.clone(), then);
-                self.pop_scope(span);
-                self.goto(join, span);
+                let fail = if !long && self.has_let(c) { self.new_block() } else { else_bb };
+                self.cond(c, fail);
+                if long {
+                    // the bindings end with the `then` branch, in a scope of
+                    // their own (the scrutinee's temporaries stay)
+                    let start = *self.scope_marks.last().unwrap_or(&0) as usize;
+                    let mut k = self.scope_locals.len();
+                    while k > start && self.body.locals[self.scope_locals[k - 1].0 as usize].kind == LocalKind::User {
+                        k -= 1;
+                    }
+                    let binds: Vec<Local> = self.scope_locals.drain(k..).collect();
+                    self.push_scope();
+                    self.scope_locals.extend(binds);
+                    self.block_into(dest.clone(), then);
+                    self.pop_scope(span);
+                } else {
+                    self.block_into(dest.clone(), then);
+                    self.leave_on(fail, else_bb, d0, span);
+                    self.pop_scope(span);
+                }
+                let then_end = (self.cur, m0, self.ext_made.len());
                 self.cur = else_bb;
                 match els {
                     Some(x) => self.expr_into(dest, x),
                     None => self.assign(dest, Rvalue::Use(self.c_unit()), span),
                 }
-                self.goto(join, span);
+                let else_end = (self.cur, then_end.2, self.ext_made.len());
+                self.join_branches(&[then_end, else_end], join, span);
                 self.cur = join;
+                if long {
+                    self.pop_scope(span);
+                }
             }
             ExprKind::Match(scrut, arms) => self.match_expr(dest, e, scrut, arms),
             ExprKind::Loop(body, _) => {
@@ -1241,10 +1526,12 @@ impl<'a> B<'a> {
                 self.cur = head;
                 let depth = self.scope_depth();
                 self.push_scope();
-                self.cond(c, exit);
+                let fail = if self.has_let(c) { self.new_block() } else { exit };
+                self.cond(c, fail);
                 self.loops.push(LoopFrame { expr: e, brk: exit, cont: Some(head), dest: dest.clone(), depth });
                 self.block_discard(body);
                 self.loops.pop();
+                self.leave_on(fail, exit, depth, span);
                 self.pop_scope(span);
                 self.goto(head, span);
                 self.cur = exit;
@@ -1292,7 +1579,7 @@ impl<'a> B<'a> {
                     self.assign(dest, Rvalue::Use(self.c_unit()), span);
                     return;
                 }
-                let ops = xs.iter().map(|&x| self.operand(x)).collect();
+                let ops = self.operands_in_order(xs);
                 self.assign(dest, Rvalue::Aggregate(AggKind::Tuple, ops), span);
             }
             ExprKind::Array(l) => {
@@ -1301,7 +1588,7 @@ impl<'a> B<'a> {
                     TyKind::Array(el, _) => el,
                     _ => p.unit,
                 };
-                let ops = xs.iter().map(|&x| self.operand(x)).collect();
+                let ops = self.operands_in_order(xs);
                 self.assign(dest, Rvalue::Aggregate(AggKind::Array(el), ops), span);
             }
             ExprKind::Repeat(x, _) => {
@@ -1510,8 +1797,25 @@ impl<'a> B<'a> {
         let span = self.sp(e);
         let args: &'a [ExprId] = { let a: &'a Ast = self.ast; a.list(args) };
         match self.t.res(e) {
+            Res::Fn(fid) if matches!(self.s.fninfo[fid.0 as usize].src, crate::sema::FnSrc::Intrinsic(_)) => {
+                let crate::sema::FnSrc::Intrinsic(k) = self.s.fninfo[fid.0 as usize].src else { unreachable!() };
+                let targs = match self.s.tcx.kind(self.ety(f)) {
+                    TyKind::FnDef(_, a) => a.clone(),
+                    _ => Vec::new(),
+                };
+                self.intrinsic(dest, k, args, &targs, span);
+            }
+            // `drop(x)`: x moved into a temporary that is dropped now
+            Res::Fn(fid) if Some(fid) == self.s.mem_drop && args.len() == 1 => {
+                let ty = self.adjusted_ty(args[0], self.ety(args[0]));
+                let o = self.operand(args[0]);
+                let t = self.temp(ty, span);
+                self.assign(Place::local(t), Rvalue::Use(o), span);
+                self.drop_place(Place::local(t), span);
+                self.assign(dest, Rvalue::Use(self.c_unit()), span);
+            }
             Res::Fn(fid) => {
-                let ops = args.iter().map(|&a| self.operand(a)).collect();
+                let ops = self.operands_in_order(args);
                 let div = self.s.tcx.func(fid).diverges;
                 let targs = match self.s.tcx.kind(self.ety(f)) {
                     TyKind::FnDef(_, a) => a.clone(),
@@ -1521,7 +1825,7 @@ impl<'a> B<'a> {
                 self.call_into(c, ops, dest, div, span);
             }
             Res::Ctor(a, v) => {
-                let ops = args.iter().map(|&a| self.operand(a)).collect();
+                let ops = self.operands_in_order(args);
                 let targs = match self.s.tcx.kind(self.ety(e)) {
                     TyKind::Adt(_, x) => x.clone(),
                     _ => Vec::new(),
@@ -1529,13 +1833,13 @@ impl<'a> B<'a> {
                 self.assign(dest, Rvalue::Aggregate(AggKind::Adt(a, v, targs), ops), span);
             }
             Res::Exit => {
-                let ops = args.iter().map(|&a| self.operand(a)).collect();
+                let ops = self.operands_in_order(args);
                 let fid = self.s.rt_fn(crate::sema::rt::RtFn::Exit);
                 self.call_into(Callee::Fn(fid), ops, dest, true, span);
             }
             _ => {
                 let fo = self.operand(f);
-                let ops = args.iter().map(|&a| self.operand(a)).collect();
+                let ops = self.operands_in_order(args);
                 let div = self.ety(e) == self.s.p.never;
                 self.call_into(Callee::Ptr(fo), ops, dest, div, span);
             }
@@ -1549,13 +1853,14 @@ impl<'a> B<'a> {
         let p = self.s.p;
         match self.t.res(e) {
             Res::Method(f) => {
-                let mut ops = alloc::vec![self.operand(mc.recv)];
-                for &a in args.iter() {
-                    ops.push(self.operand(a));
-                }
+                let mut es = alloc::vec![mc.recv];
+                es.extend_from_slice(args);
+                let ops = self.operands_in_order(&es);
                 let div = self.s.tcx.func(f).diverges;
                 let c = self.s.callee(f, self.t.margs(e).to_vec());
-                self.call_into(c, ops, dest, div, span);
+                // rustc's caller location of a method call is its name
+                let cs = if self.s.is_track_caller(f) { Sp { lo: mc.name_sp.lo, hi: span.hi } } else { span };
+                self.call_into(c, ops, dest, div, cs);
             }
             Res::Builtin(b @ (Builtin::WriteStr | Builtin::Pad)) => {
                 let r = self.operand(mc.recv);
@@ -1601,14 +1906,25 @@ impl<'a> B<'a> {
         };
         let nf = self.s.tcx.adt(a).variants[v as usize].fields.len();
         let mut ops: Vec<Option<Operand>> = alloc::vec![None; nf];
-        for &f in { let a: &'a Ast = self.ast; a.list(fields) }.iter() {
+        // the field initializers in source order, then placed
+        let fis: &'a [ast::FieldInit] = { let a: &'a Ast = self.ast; a.list(fields) };
+        let mut es: Vec<ExprId> = fis.iter().map(|f| f.expr).collect();
+        es.extend(base);
+        let mut vals = self.operands_in_order(&es[..fis.len()].to_vec()).into_iter();
+        if base.is_some() && !self.inert(base.unwrap()) {
+            // (the base is read after the fields; pin any it could change)
+            let pinned: Vec<Operand> = vals.collect::<Vec<_>>().into_iter().zip(es.iter()).map(|(o, &x)| self.pin_operand(o, x)).collect();
+            vals = pinned.into_iter();
+        }
+        for f in fis.iter() {
             let fdefs = &self.s.tcx.adt(a).variants[v as usize].fields;
             let idx = match f.name {
                 ast::Member::Named(n) => fdefs.iter().position(|x| x.name == Some(n)),
                 ast::Member::Index(n) => Some(n as usize),
             };
-            if let Some(i) = idx {
-                ops[i] = Some(self.operand(f.expr));
+            let o = vals.next();
+            if let (Some(i), Some(o)) = (idx, o) {
+                ops[i] = Some(o);
             }
         }
         if let Some(b) = base {
@@ -1661,15 +1977,26 @@ impl<'a> B<'a> {
 
     pub fn block_into(&mut self, dest: Place, b: BlockId) {
         let blk = self.ast[b];
+        let end = Sp { lo: blk.sp.hi.saturating_sub(1), hi: blk.sp.hi };
         self.push_scope();
         for &s in { let a: &'a Ast = self.ast; a.list(blk.stmts) }.iter() {
             self.stmt_lower(s);
         }
+        let tail0 = self.scope_locals.len();
         match blk.tail {
             Some(x) => self.expr_into(dest, x),
-            None => self.assign(dest, Rvalue::Use(self.c_unit()), Sp { lo: blk.sp.hi.saturating_sub(1), hi: blk.sp.hi }),
+            None => self.assign(dest, Rvalue::Use(self.c_unit()), end),
         }
-        self.pop_scope(Sp { lo: blk.sp.hi.saturating_sub(1), hi: blk.sp.hi });
+        // Edition 2021: the tail's temporaries live on after the block's
+        // locals, to the end of the enclosing statement (2024: they are
+        // dropped first, with the block's scope).
+        let moved: Vec<Local> = if self.s.opts.edition == crate::syntax::Edition::E2021 && self.scope_depth() >= 2 {
+            self.scope_locals.drain(tail0..).collect()
+        } else {
+            Vec::new()
+        };
+        self.pop_scope(end);
+        self.scope_locals.extend(moved);
     }
 
     /// A block whose value is `()` and unused (loop bodies).
@@ -1701,13 +2028,29 @@ impl<'a> B<'a> {
 
     fn let_stmt(&mut self, pat: ast::PatId, ann: Option<ast::TyId>, init: Option<ExprId>, els: Option<BlockId>, span: Sp) {
         let pk = self.ast[pat].kind;
+        // The initializer's temporaries are dropped at the end of the
+        // statement, but for those its extending borrows hold (they live
+        // in the block's scope, as the bindings do).
+        let (ext0, depth0) = (self.ext.len(), self.ext_depth);
+        if let Some(i) = init {
+            self.ext_depth = self.scope_depth().saturating_sub(1);
+            self.mark_extending(i);
+        }
+        self.let_inner(pat, pk, ann, init, els, span);
+        self.ext.truncate(ext0);
+        self.ext_depth = depth0;
+    }
+
+    fn let_inner(&mut self, pat: ast::PatId, pk: PatKind, ann: Option<ast::TyId>, init: Option<ExprId>, els: Option<BlockId>, span: Sp) {
         // the simple case: `let x = e;` / `let mut x: T;`
         if let PatKind::Ident { by_ref: false, sub: None, .. } = pk {
             if let crate::sema::typeck::PRes::Binding(v) = self.t.pat_res[pat.index()] {
                 if els.is_none() {
                     let l = self.var(v, span);
                     if let Some(i) = init {
+                        self.push_scope();
                         self.expr_into(Place::local(l), i);
+                        self.pop_scope(span);
                         // `let r: &'static T = ..`: the lifetimes it names, for borrowck
                         if let Some(t) = ann {
                             let lt = self.body.locals[l.0 as usize].ty;
@@ -1725,19 +2068,41 @@ impl<'a> B<'a> {
             self.declare_bindings(pat, span);
             return;
         };
+        // the bindings in the block's scope; the initializer's value (and
+        // what the pattern leaves of it) is a temporary of the statement
+        let outer = self.bind_scope;
+        let bd = Some(self.scope_depth().saturating_sub(1));
+        self.push_scope();
         let ty = self.ety(init);
         let place = if crate::sema::typeck::is_place(self.ast, init) {
-            self.place_adj(init)
+            let p = self.place_adj(init);
+            // `let _ = PLACE;` binds nothing but mentions the place (rustc's
+            // PlaceMention): a use, which keeps its borrows alive
+            let mut q = pat;
+            while let PatKind::Paren(x) = self.ast[q].kind {
+                q = x;
+            }
+            if matches!(self.ast[q].kind, PatKind::Wild) {
+                self.stmt(StmtKind_::FakeRead(p.clone()), span);
+            }
+            p
         } else {
-            let l = self.temp(ty, span);
+            // a pattern with `ref` bindings extends the initializer's value
+            // to the block (rustc's extending patterns)
+            let l = if self.has_ref_binding(pat) { self.temp_in(ty, bd.unwrap_or(0), span) } else { self.temp(ty, span) };
             self.expr_into(Place::local(l), init);
             Place::local(l)
         };
         match els {
-            None => self.irrefutable(pat, place, span),
+            None => {
+                self.bind_scope = bd;
+                self.irrefutable(pat, place, span);
+                self.bind_scope = outer;
+                self.pop_scope(span);
+            }
             Some(eb) => {
                 let else_bb = self.new_block();
-                self.refutable(pat, place, else_bb, span);
+                let binds = self.refutable_binds(pat, place, else_bb, span);
                 let cont = self.cur;
                 self.cur = else_bb;
                 let unit = self.s.p.unit;
@@ -1747,8 +2112,32 @@ impl<'a> B<'a> {
                 self.pop_scope(span);
                 self.term(TermKind::Unreachable, span);
                 self.cur = cont;
+                // the bindings are in scope after the `else` block
+                self.bind_scope = bd;
+                self.scope_binds(&binds);
+                self.bind_scope = outer;
+                self.pop_scope(span);
             }
         }
+    }
+
+    /// Whether `pat` binds something by `ref`.
+    fn has_ref_binding(&self, pat: ast::PatId) -> bool {
+        let mut stack = alloc::vec![pat];
+        while let Some(p) = stack.pop() {
+            match self.ast[p].kind {
+                PatKind::Ident { by_ref: true, .. } => return true,
+                PatKind::Ident { sub: Some(x), .. } | PatKind::Paren(x) | PatKind::Ref(_, x) => stack.push(x),
+                PatKind::Tuple(l) | PatKind::TupleStruct(_, l) | PatKind::Or(l) | PatKind::Slice(l) => stack.extend_from_slice(self.ast.list(l)),
+                PatKind::Struct(_, fs, _) => {
+                    for f in self.ast.list(fs) {
+                        stack.push(f.pat);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     fn declare_bindings(&mut self, pat: ast::PatId, span: Sp) {
@@ -1788,12 +2177,71 @@ impl<'a> B<'a> {
             }
             ExprKind::Paren(x) if self.has_let(x) => self.cond(x, else_bb),
             _ => {
+                // a condition's temporaries that need a drop are dropped
+                // before the branch (the others just stay in the scope)
+                self.push_scope();
+                let start = *self.scope_marks.last().unwrap_or(&0) as usize;
                 let o = self.operand(c);
+                let drops = self.scope_locals[start..].iter().any(|&l| self.s.tcx.needs_drop(self.body.locals[l.0 as usize].ty) != Some(false));
+                let o = if drops {
+                    let b = self.s.p.bool_;
+                    let l = self.new_local(b, LocalKind::Temp, true, None, span);
+                    self.assign(Place::local(l), Rvalue::Use(o), span);
+                    self.pop_scope(span);
+                    Operand::Move(Place::local(l))
+                } else {
+                    self.scope_marks.pop();
+                    o
+                };
                 let then = self.new_block();
                 self.term(TermKind::SwitchInt { discr: o, targets: alloc::vec![(0, else_bb)], otherwise: then }, span);
                 self.cur = then;
             }
         }
+    }
+
+    /// Ends each branch `(end block, ext_made range)` with a goto `join`;
+    /// first, StorageLive for the extended temporaries the other branches
+    /// made, so each is live on every path to its scope's end.
+    pub fn ext_made_len(&self) -> usize {
+        self.ext_made.len()
+    }
+
+    pub fn join_branches(&mut self, ends: &[(Bb, usize, usize)], join: Bb, span: Sp) {
+        let (lo, hi) = (ends.first().map_or(0, |e| e.1), ends.last().map_or(0, |e| e.2));
+        for &(bb, a, b) in ends {
+            self.cur = bb;
+            for i in (lo..a).chain(b..hi) {
+                let l = self.ext_made[i];
+                self.stmt(StmtKind_::StorageLive(l), span);
+            }
+            self.goto(join, span);
+        }
+    }
+
+    /// A let condition's failure edges (to `fail`, when it isn't `to`
+    /// itself) leave the condition's scope, pushed at `depth`, dropping its
+    /// temporaries on the way to `to`. Its bindings are not live there.
+    /// (A let chain's earlier bindings, live when a later `let` fails, are
+    /// not dropped: a leak; M5 has no let-chain programs.)
+    fn leave_on(&mut self, fail: Bb, to: Bb, depth: usize, span: Sp) {
+        if fail == to {
+            return;
+        }
+        let back = self.cur;
+        self.cur = fail;
+        if let Some(&start) = self.scope_marks.get(depth) {
+            for i in (start as usize..self.scope_locals.len()).rev() {
+                let l = self.scope_locals[i];
+                if self.body.locals[l.0 as usize].kind == LocalKind::User {
+                    continue;
+                }
+                self.drop_place(Place::local(l), span);
+                self.stmt(StmtKind_::StorageDead(l), span);
+            }
+        }
+        self.goto(to, span);
+        self.cur = back;
     }
 
     fn has_let(&self, c: ExprId) -> bool {

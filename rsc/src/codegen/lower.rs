@@ -59,7 +59,6 @@
 //! pointer the caller passes in r0. Aggregates are passed by value as
 //! words in both conventions.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -175,25 +174,49 @@ struct Cx<'t> {
     srcs: &'t [&'t [u8]],
     fns: Vec<Sym>,
     data: Vec<Sym>,
-    /// external symbols by name (runtime, libgcc, libc)
-    ext: BTreeMap<String, Sym>,
+    /// external symbols by name (runtime, libgcc, libc), sorted by name
+    /// (sorted Vecs rather than BTreeMaps: less of the board's text)
+    ext: Vec<(String, Sym)>,
     files: Vec<Option<Sym>>,
-    locs: BTreeMap<(u32, u32, u32), Sym>,
+    /// `rs_loc` records by (file, line, col), sorted
+    locs: Vec<((u32, u32, u32), Sym)>,
     /// the LIR allocator's working memory, reused from body to body
     scratch: lir::Scratch,
 }
 
-/// The symbol of a generic fn: it has none (only its instances have code).
-const NO_SYM: Sym = Sym(u32::MAX);
+/// A fn whose symbol is not in the object (yet): it goes in when a body
+/// refers to the fn or defines it, so a fn nothing uses (most of
+/// std-lite's, in a given program) leaves no undefined symbol behind.
+const UNDECL: Sym = Sym(u32::MAX);
 
 impl<'t> Cx<'t> {
-    /// The symbol of a fn; a generic one has none.
-    fn fn_sym(&self, f: FnId) -> R<Sym> {
+    /// The symbol of a fn, declared on first use; a generic one has none
+    /// (only its instances have code).
+    fn fn_sym(&mut self, f: FnId) -> R<Sym> {
         match self.fns.get(f.0 as usize).copied() {
-            Some(NO_SYM) => Err(err("a generic fn reached codegen")),
+            Some(UNDECL) => self.declare_fn(f.0 as usize),
             Some(s) => Ok(s),
             None => Err(err("fn id out of range")),
         }
+    }
+
+    #[inline(never)]
+    fn declare_fn(&mut self, i: usize) -> R<Sym> {
+        let f = &self.tcx.fns[i];
+        let s = match f.kind {
+            // defined in another object: an undefined global
+            FnKind::Extern | FnKind::Foreign => {
+                let name = f.symbol.clone();
+                self.ext(&name)
+            }
+            FnKind::Local if f.generics > 0 => return Err(err("a generic fn reached codegen")),
+            FnKind::Local => {
+                let global = self.tcx.lang.entry == Some(FnId(i as u32));
+                self.obj.declare(f.symbol.as_bytes(), if global { Bind::Global } else { Bind::Local })
+            }
+        };
+        self.fns[i] = s;
+        Ok(s)
     }
 
     fn l(&mut self, t: TyId) -> L {
@@ -202,12 +225,19 @@ impl<'t> Cx<'t> {
     }
 
     fn ext(&mut self, name: &str) -> Sym {
-        if let Some(&s) = self.ext.get(name) {
-            return s;
+        match self.ext.binary_search_by(|e| e.0.as_str().cmp(name)) {
+            Ok(i) => self.ext[i].1,
+            Err(i) => {
+                let s = self.obj.declare(name.as_bytes(), Bind::Global);
+                self.ext.insert(i, (String::from(name), s));
+                s
+            }
         }
-        let s = self.obj.declare(name.as_bytes(), Bind::Global);
-        self.ext.insert(String::from(name), s);
-        s
+    }
+
+    /// An external symbol already declared.
+    fn ext_get(&self, name: &str) -> Option<Sym> {
+        self.ext.binary_search_by(|e| e.0.as_str().cmp(name)).ok().map(|i| self.ext[i].1)
     }
 
     fn file_sym(&mut self, f: FileId) -> Sym {
@@ -228,9 +258,10 @@ impl<'t> Cx<'t> {
     /// An `rs_loc` record: 16 bytes, {file, file_len, line, col}.
     fn loc(&mut self, f: FileId, line: u32, col: u32) -> Sym {
         let key = (f.0, line, col);
-        if let Some(&s) = self.locs.get(&key) {
-            return s;
-        }
+        let at = match self.locs.binary_search_by(|e| e.0.cmp(&key)) {
+            Ok(i) => return self.locs[i].1,
+            Err(i) => i,
+        };
         let fs = self.file_sym(f);
         let len = self.tcx.files.get(f.0 as usize).map_or(0, |f| f.name.len() as u32);
         let s = self.obj.declare(b"", Bind::Local);
@@ -240,7 +271,7 @@ impl<'t> Cx<'t> {
         rec[12..16].copy_from_slice(&col.to_le_bytes());
         let off = self.obj.define_data(s, Sec::Rodata, &rec, 4);
         self.obj.reloc(Sec::Rodata, off, fs);
-        self.locs.insert(key, s);
+        self.locs.insert(at, (key, s));
         s
     }
 
@@ -354,6 +385,18 @@ impl<'t> Cx<'t> {
             }
             _ => Err(err("field of a type without fields")),
         }
+    }
+
+    /// `size_of::<t>()` or `align_of::<t>()`.
+    fn null_op(&mut self, op: NullOp, t: TyId) -> R<u32> {
+        let l = self.lay.of(self.tcx, t);
+        if l.class == Class::Unsized {
+            return Err(err("size_of or align_of an unsized type"));
+        }
+        Ok(match op {
+            NullOp::SizeOf => l.size,
+            NullOp::AlignOf => l.align,
+        })
     }
 
     fn field_off(&mut self, t: TyId, v: Option<u32>, n: u32) -> R<u32> {
@@ -837,7 +880,7 @@ impl<'c, 't> Fx<'c, 't> {
         self.cx.data.get(d as usize).copied().ok_or_else(|| err("data id out of range"))
     }
 
-    fn fn_sym(&self, f: FnId) -> R<Sym> {
+    fn fn_sym(&mut self, f: FnId) -> R<Sym> {
         self.cx.fn_sym(f)
     }
 
@@ -993,6 +1036,12 @@ impl<'c, 't> Fx<'c, 't> {
             return Ok(());
         }
         match rv {
+            Rvalue::NullaryOp(op, t) => {
+                let v = self.cx.null_op(*op, *t)?;
+                let rd = self.dst(p);
+                self.a.mov32(ANY, rd, v);
+                self.store_place(p, rd, R1)
+            }
             Rvalue::Use(op) => {
                 if dl.in_regs() {
                     self.load_op(op, R0, R1)?;
@@ -1151,6 +1200,12 @@ impl<'c, 't> Fx<'c, 't> {
     }
 
     fn aggregate(&mut self, p: &Place, dt: TyId, k: &AggKind, ops: &[Operand]) -> R<()> {
+        if let AggKind::FatPtr(_) = k {
+            let [d, n] = ops else { return Err(err("a fat pointer from other than [data, len]")) };
+            self.load_op(d, R0, R12)?;
+            self.load_op(n, R1, R12)?;
+            return self.store_place(p, R0, R1);
+        }
         let v = match k {
             AggKind::Adt(_, v, _) => Some(*v),
             _ => None,
@@ -1329,8 +1384,36 @@ impl<'c, 't> Fx<'c, 't> {
         self.a.mov(ANY, rd, Op2::Imm(0));
     }
 
+    /// p = a.add(b): a raw pointer plus a count of its pointee.
+    fn offset(&mut self, p: &Place, a: &Operand, b: &Operand) -> R<()> {
+        let t = self.op_ty(a)?;
+        let e = pointee(self.cx, t)?;
+        let es = self.l(e).size;
+        let rd = self.dst(p);
+        let ra = self.src(a, R0)?;
+        match self.imm_of(b)? {
+            Some(n) => self.add_imm(rd, ra, n.wrapping_mul(es) as i32),
+            None => {
+                let rb = self.src(b, R2)?;
+                if es == 0 {
+                    self.mov(rd, ra);
+                } else if is_pow2(es) {
+                    let sh = Shift { kind: ShiftKind::Lsl, amt: es.trailing_zeros() as u8 };
+                    self.a.dp(Dp::Add, ANY, rd, ra, Op2::Reg(rb, sh));
+                } else {
+                    self.a.mov32(ANY, R3, es);
+                    self.a.mla(rd, rb, R3, ra);
+                }
+            }
+        }
+        self.store_place(p, rd, R1)
+    }
+
     /// p = a op b (wrapping).
     fn binop(&mut self, p: &Place, op: BinOp, a: &Operand, b: &Operand) -> R<()> {
+        if op == BinOp::Offset {
+            return self.offset(p, a, b);
+        }
         if is_cmp(op) {
             let rd = self.dst(p);
             match self.compare(op, a, b)? {
@@ -2399,7 +2482,7 @@ fn operands(body: &Body, f: &mut dyn FnMut(&Operand)) {
                         f(c);
                     }
                     Rvalue::Aggregate(_, os) => os.iter().for_each(|o| f(o)),
-                    Rvalue::Ref(..) | Rvalue::Discriminant(_) | Rvalue::Len(_) => {}
+                    Rvalue::Ref(..) | Rvalue::Discriminant(_) | Rvalue::Len(_) | Rvalue::NullaryOp(..) => {}
                 }
             }
         }
@@ -2460,10 +2543,20 @@ fn lower_body(cx: &mut Cx, body: &Body) -> R<crate::codegen::thumb::asm::Code> {
     // scratch for unaligned aggregates: the largest call's
     let mut out = 0;
     let mut tmp = 0;
+    // results returned through memory: the callee writes a buffer even
+    // when nothing reads it, so an elided one keeps its slot (slot 0 is
+    // sp + 0: the outgoing arguments, or the saved sret pointer)
+    let mut buf = alloc::vec![false; body.locals.len()];
     for b in &body.blocks {
-        if let TermKind::Call { func, args, .. } = &b.term.kind {
+        if let TermKind::Call { func, args, dest, .. } = &b.term.kind {
             let (ps, r, ext, _) = cx.sig(body, func)?;
-            out = out.max(cx.abi(&ps, r, ext).stack);
+            let abi = cx.abi(&ps, r, ext);
+            out = out.max(abi.stack);
+            if abi.ret == Ret::Indirect {
+                if let Some(x) = buf.get_mut(dest.local.0 as usize) {
+                    *x = true;
+                }
+            }
             let mut t = 0;
             for &p in &ps {
                 let l = cx.l(p);
@@ -2485,7 +2578,7 @@ fn lower_body(cx: &mut Cx, body: &Body) -> R<crate::codegen::thumb::asm::Code> {
             off += 4;
             continue;
         }
-        let unused = elided[i] || (uses[i] == 0 && i > body.arg_count as usize);
+        let unused = (elided[i] && !buf[i]) || (uses[i] == 0 && i > body.arg_count as usize);
         if l.zst() || l.class == Class::Unsized || unused {
             slots.push(0);
             continue;
@@ -2530,8 +2623,8 @@ fn lower_body(cx: &mut Cx, body: &Body) -> R<crate::codegen::thumb::asm::Code> {
 /// `__rsc_mulo_i64`: r0:r1 * r2:r3 -> r0:r1 the product, r2 = 1 when it
 /// overflowed. Emitted into the object when used.
 fn mulo_helpers(cx: &mut Cx) {
-    let Some(&us) = cx.ext.get("__rsc_mulo_u64") else {
-        if let Some(&is) = cx.ext.get("__rsc_mulo_i64") {
+    let Some(us) = cx.ext_get("__rsc_mulo_u64") else {
+        if let Some(is) = cx.ext_get("__rsc_mulo_i64") {
             let us = cx.obj.declare(b"__rsc_mulo_u64", Bind::Local);
             emit_mulo_u64(cx, us);
             emit_mulo_i64(cx, is, us);
@@ -2539,7 +2632,7 @@ fn mulo_helpers(cx: &mut Cx) {
         return;
     };
     emit_mulo_u64(cx, us);
-    if let Some(&is) = cx.ext.get("__rsc_mulo_i64") {
+    if let Some(is) = cx.ext_get("__rsc_mulo_i64") {
         emit_mulo_i64(cx, is, us);
     }
 }
@@ -2681,9 +2774,9 @@ pub struct Session {
     obj: Obj,
     fns: Vec<Sym>,
     data: Vec<Sym>,
-    ext: BTreeMap<String, Sym>,
+    ext: Vec<(String, Sym)>,
     files: Vec<Option<Sym>>,
-    locs: BTreeMap<(u32, u32, u32), Sym>,
+    locs: Vec<((u32, u32, u32), Sym)>,
     scratch: lir::Scratch,
     defined: Vec<bool>,
     stats: Stats,
@@ -2697,9 +2790,9 @@ impl Session {
             obj: Obj::in_memory(),
             fns: Vec::new(),
             data: Vec::new(),
-            ext: BTreeMap::new(),
+            ext: Vec::new(),
             files: Vec::new(),
-            locs: BTreeMap::new(),
+            locs: Vec::new(),
             scratch: lir::Scratch::default(),
             defined: Vec::new(),
             stats: Stats::default(),
@@ -2734,25 +2827,11 @@ impl Session {
         self.scratch = cx.scratch;
     }
 
-    /// Declare the functions and data added to the Tcx since last time.
+    /// Take in the functions and data added to the Tcx since last time:
+    /// the data declared, the functions' symbols left for first use
+    /// ([`Cx::fn_sym`]).
     fn declare_new(cx: &mut Cx) {
-        while cx.fns.len() < cx.tcx.fns.len() {
-            let i = cx.fns.len();
-            let f = &cx.tcx.fns[i];
-            let s = match f.kind {
-                FnKind::Extern => {
-                    let name = f.symbol.clone();
-                    cx.ext(&name)
-                }
-                // a generic fn: no symbol (only its instances have code)
-                FnKind::Local if f.generics > 0 => NO_SYM,
-                FnKind::Local => {
-                    let global = cx.tcx.lang.entry == Some(FnId(i as u32));
-                    cx.obj.declare(f.symbol.as_bytes(), if global { Bind::Global } else { Bind::Local })
-                }
-            };
-            cx.fns.push(s);
-        }
+        cx.fns.resize(cx.tcx.fns.len(), UNDECL);
         while cx.data.len() < cx.tcx.data.len() {
             let d = cx.tcx.data[cx.data.len()].clone();
             let s = match d {
@@ -2802,7 +2881,7 @@ impl Session {
         if defined[i] {
             return Err(err("two bodies for one function"));
         }
-        if cx.fns[i] == NO_SYM {
+        if cx.tcx.fns[i].generics > 0 {
             return Err(err("a body for a generic fn"));
         }
         let lir = if opts.regalloc { lower_body_lir(cx, b) } else { Ok(None) };
@@ -2820,7 +2899,7 @@ impl Session {
                 e.push(')');
                 e
             })?;
-        let sym = cx.fns[i];
+        let sym = cx.fn_sym(b.func)?;
         cx.obj.define_fn(sym, code, 2);
         defined[i] = true;
         stats.functions += 1;
@@ -2833,15 +2912,17 @@ impl Session {
         let mut cx = self.take(tcx, &[]);
         Self::declare_new(&mut cx);
         for (i, f) in cx.tcx.fns.iter().enumerate() {
-            // a generic fn has no body here: only its instances do
-            if f.kind == FnKind::Local && f.generics == 0 && !self.defined.get(i).copied().unwrap_or(false) {
+            // a fn some body refers to (a generic one has no symbol: only
+            // its instances have code)
+            let used = cx.fns[i] != UNDECL;
+            if f.kind == FnKind::Local && used && !self.defined.get(i).copied().unwrap_or(false) {
                 let mut e = err("no body for ");
                 e.push_str(&f.symbol);
                 return Err(e);
             }
         }
         if let Some(e) = cx.tcx.lang.entry {
-            if let Some(&s) = cx.fns.get(e.0 as usize) {
+            if let Some(&s) = cx.fns.get(e.0 as usize).filter(|&&s| s != UNDECL) {
                 cx.obj.set_bind(s, Bind::Global);
             }
         }

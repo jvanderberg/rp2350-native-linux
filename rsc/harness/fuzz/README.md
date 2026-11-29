@@ -1,0 +1,159 @@
+# rsc/harness/fuzz: the differential fuzzer
+
+Random, valid, deterministic programs in rsc's subset, compiled by rustc
+(the oracle) and by rsc, run and compared as `harness/run.sh` compares
+the run-pass corpus (plan section 8, "Fuzzing"). Owner: workstream I.
+
+```sh
+rsc/harness/fuzz.sh --minutes 30              # fuzz; mismatches reduced into found/
+rsc/harness/fuzz.sh --n 480 --seed 1000       # 480 programs from seed 1000 on
+rsc/harness/fuzz.sh --n 96 --no-reduce        # classify only
+rsc/harness/fuzz.sh --reduce found/X/orig.rs  # reduce one program again (writes X/orig.min.rs)
+rsc/harness/fuzz.sh --check a.rs b.rs         # classify given programs
+python3 rsc/harness/fuzz/gen.py 1234          # one program on stdout
+```
+
+Options: `--batch B` (programs per container run, default 48), `--jobs J`
+(parallel compiles), `--size X` (scales functions, statements and the
+run-time budget), `--hazard P` (the rate of raw, possibly panicking
+operations; default: chosen per seed from 0 to 0.08), `--max-reduce N`
+(reductions per session), `--no-known` (report the known bugs too),
+`--known-triggers` (also generate what triggers them),
+`--rsc-flags "-Z regalloc=off"` (or `RSC_FLAGS`), `--drop 0|1` (non-Copy
+types, moves and Drop in no or every program; default half), `--m5`
+(generics and traits). `FUZZ_TIMEOUT` is
+qemu's timeout per program (default 10 s); `RSC_HOST` is the rsc-host to
+test (default `rsc/target/release/rsc-host`), to check a finding against
+another branch's build.
+
+Known bugs: `KNOWN` in fuzz.py lists reported, unfixed bugs common
+enough to hide others (name, class, signature regex), and gen.py stops
+generating their triggers unless `--known-triggers`. Both are retired
+when the fix is merged.
+
+## How a batch runs
+
+1. `gen.py` makes B programs from consecutive seeds.
+2. On the host, in parallel: `rustc +1.97.1 --target
+   armv7-unknown-linux-musleabi -C overflow-checks=on` (static, rust-lld:
+   the run.sh oracle flags) and `rsc-host --emit=obj`.
+3. One `docker exec` into a container (`rp2350-native-tcc`, started with
+   `--rm`, replaced every 25 batches and removed at exit) runs
+   `harness/in-container.sh` on the batch, in its own `/work/rsc-fuzz-…`
+   directory that is removed afterwards: the oracle under qemu-arm, each candidate linked by the
+   board's cross tcc with `librsrt.a` and run under qemu-arm.
+4. `compare.py`'s rules: stdout (floats as values), the status class
+   (0, 101, other), a panic's `LINE:COL`.
+
+The oracle is built with `-C panic=abort` (otherwise run.sh's flags):
+rsc doesn't unwind, so a panic runs no destructors, and under unwind
+rustc would print the drops of everything live at the panic. Its SIGABRT
+after a panic message counts as class 101. Core dumps are off
+(`--ulimit core=0` and `ulimit -c 0`): qemu-arm as root wrote a 155 MB
+core and an 8 MB guest core for every aborting oracle, into the
+container's writable layer. The layer stays at a few kB. At start the
+fuzzer removes containers and batch directories whose fuzzer is gone.
+
+A failure of the environment (a full volume, `/work` not writable, under
+2 GiB free on the host) retries the batch a minute later, three times,
+then stops the run: it is never reported as a link failure. The
+container runs as root, so a change of `/work`'s owner by another job
+can't make in-container.sh's `mktemp` fail.
+
+Each batch gets its own directory, `rsc/target/harness/fuzz-PID-…`,
+removed when the batch is done, so several fuzzers can run at once and
+nothing but `found/` stays on disk. About 440 programs a minute on a
+10-core Mac with no mismatches (reductions take 30 s to a few minutes
+each).
+
+## Classes
+
+| Class | Meaning |
+|---|---|
+| `rsc-reject` | rsc reports an error on a program rustc accepts (the worst) |
+| `rsc-unsupported` | rsc says "not supported" / "not implemented" |
+| `rsc-crash` | rsc-host panics, dies or takes over 60 s |
+| `link-fail` | rsc's object doesn't link with the cross tcc and librsrt.a |
+| `cand-crash` | the candidate dies (signal, timeout) where the oracle doesn't |
+| `wrong-outcome` | the status class or the panic location differs |
+| `wrong-output` | stdout differs |
+| `gen-invalid` | rustc rejects the program: a generator bug, saved unreduced |
+
+## found/
+
+One directory per finding: `min.rs` (the reduced reproducer), `info.txt`
+(class, signature, seed and options, the difference, both outputs of
+`min.rs`), `seeds.txt` (every seed with the signature, its options and
+the gen.py commit that made it: `git show REV:rsc/harness/fuzz/gen.py`
+regenerates it) and `sigs.txt` (the signatures the directory covers).
+The signature is the normalized message (rejects, link failures), rsc's
+panic location (crashes), the status classes (outcomes) or the shape of
+the first differing stdout line (output): a seed whose signature has a
+reduced reproducer is only appended to `seeds.txt`. An unreduced
+finding keeps its `orig.rs`. A directory may be renamed by hand; its
+`sigs.txt` keeps the dedupe working. `seeds.txt` keeps the first 20.
+When a fix is merged and the reproducers agree, the directory is removed
+(git history keeps it), so `found/` holds the open findings.
+
+## The reducer (reduce.py)
+
+Delta debugging over lines, every candidate tested in batches (one
+container run each): whole blocks (`{` to its `}`, biggest first),
+unwrapping if/for/while/loop bodies and dropping else branches, ddmin
+line chunks (n halving to 1), then replacing parenthesized binary
+expressions by an operand. A candidate stays only if rustc still builds
+it and the mismatch keeps its class (and signature, where that is a
+message). Loop counters and their break guards go only with their loop,
+so a reduction can't make a loop infinite.
+
+## What the generator makes (gen.py)
+
+Tier 1, M1–M3: every integer width (i8–i64, u8–u64, isize, usize), bool,
+char, f32, f64, `&'static str`, tuples, arrays, `&[T]`/`&mut [T]`,
+structs (named and tuple) and enums with data (all `#[derive(Clone, Copy,
+Debug, PartialEq)]`), Option and Result, `&T`/`&mut T` parameters; impl
+methods (`&self`, `&mut self`, `self`); functions of up to 10 mixed
+parameters; for (`..`, `..=`, `0..x.len()`), while, loop with labels and
+break values, break/continue (labelled too); match (dense jump tables,
+sparse literals, ranges, `|`, guards, `@`, nested enum/Option/Result/
+tuple/struct/array patterns, slice patterns with `..` and `rest @ ..`,
+through `&mut` too), `matches`-style matches, if let, let else, `?` on
+Option and Result; `as` casts between all the numeric types, bool, char
+and u8→char; `{}`/`{:?}` and width, fill, alignment, sign, `#`, `0`,
+precision, `x X o b e E`, `{name}`, `{:w$}` and `{:.*}`.
+
+Valid by construction (the docstring of gen.py has the rules): locals
+are all Copy values, references live only in parameters and slice-pattern
+bindings, a call's `&mut` argument has a root no other argument mentions,
+calls taking `&mut` are statements, never subexpressions; arithmetic is
+masked or goes through the program's own checked helpers, except the
+hazards, whose operands are parameter-derived so rustc's const lints
+can't see them; loops are bounded and a cost model bounds run time and
+output.
+
+`--drop`: D structs with a Drop impl that prints, H structs holding D
+(some with a Drop of their own), `Option<D>`, enums with D payloads;
+moves into calls, lets, constructors and `drop()`, moves in one branch
+only (drop flags), reassignment of locals, fields and `*p` (dropping the
+old value), matches by value and by reference. A local moves only where
+it was declared at the same loop depth, never in format arguments,
+guards or arguments other than the moving ones, and is never named after.
+
+Also: consts and statics, fieldless enums with explicit discriminants
+cast with `as`, arrays of up to 700 elements (frames over 4 KiB),
+bounded recursion (`n`, at most 7 deep), destructuring lets, shadowing,
+`&str` bytes and slices; per seed, expression depth 3-7, loop nesting
+3-5 and in 30% of programs expressions of 6-12 operands.
+
+`--m5`: a generic `Pair<T>` (derives, inherent methods, patterns),
+generic fns (`pick`, `first`, `swap2`, `apply` with fn pointers to the
+program's functions, turbofish), a trait `Val` with a default method,
+impls for every integer, bool, char, `Pair<T>`, `(A, B)`, `&T` and the
+program's structs, called as methods, `Val::val(&x)` and
+`<T as Val>::twice(&x)`, generic `total`/`both` over `T: Val`, and a
+trait `Make` with an associated fn called as `T::make`, `u8::make` and
+`build::<Pair<u16>>(n)`.
+
+Hand-reduced reproducers, where the reducer's `min.rs` still carries
+noise, are `repro.rs` beside it, with a comment saying what differs.
+`fuzz.sh --no-known --check found/*/repro.rs` reruns them all.

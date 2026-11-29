@@ -154,6 +154,9 @@ impl<'a> V<'a> {
                         Some(fd) => {
                             t = match tcx.kind(fd.ty) {
                                 TyKind::Param(k) => args[*k as usize],
+                                // a field type with a Param inside (`*mut T`):
+                                // its substitution may not be interned; trust it
+                                _ if !args.is_empty() && crate::sema::mono::has_param(tcx, fd.ty) => return None,
                                 _ => fd.ty,
                             };
                             if matches!(tcx.kind(fd.ty), TyKind::Adt(..) | TyKind::Tuple(_)) && !args.is_empty() {
@@ -287,7 +290,7 @@ impl<'a> V<'a> {
             Rvalue::BinOp(op, a, b) => {
                 let ta = self.op_ty(a);
                 let tb = self.op_ty(b);
-                if !matches!(op, BinOp::Shl | BinOp::Shr) {
+                if !matches!(op, BinOp::Shl | BinOp::Shr | BinOp::Offset) {
                     self.same(ta, tb, "binary operands");
                 }
                 match op {
@@ -334,8 +337,15 @@ impl<'a> V<'a> {
                         }
                         self.find(TyKind::Adt(*a, args.clone()))
                     }
+                    AggKind::FatPtr(t) => {
+                        if ops.len() != 2 {
+                            self.fail("a fat pointer from other than [data, len]");
+                        }
+                        Some(*t)
+                    }
                 }
             }
+            Rvalue::NullaryOp(..) => self.find(TyKind::Int(crate::ty::IntTy::Usize)),
             Rvalue::Discriminant(p) => {
                 let t = self.place_ty(p)?;
                 if !matches!(tcx.kind(t), TyKind::Adt(..)) {
@@ -597,6 +607,7 @@ fn rvalue_locals(rv: &Rvalue, out: &mut Vec<Local>) {
     match rv {
         Rvalue::Use(o) | Rvalue::Repeat(o, _) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) => op_locals(o, out),
         Rvalue::Ref(_, p) | Rvalue::Discriminant(p) | Rvalue::Len(p) => place_locals(p, out),
+        Rvalue::NullaryOp(..) => {}
         Rvalue::BinOp(_, a, b) | Rvalue::CheckedBinOp(_, a, b) => {
             op_locals(a, out);
             op_locals(b, out);

@@ -513,7 +513,7 @@ struct FrontEnd {
 /// diagnostics, analysis's before borrowck's (as rustc).
 fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codegen: bool) -> Option<FrontEnd> {
     let t0 = sys.now_us();
-    let sopts = crate::sema::Options { edition: opts.edition, overflow_checks: opts.overflow_checks, probe: None };
+    let sopts = crate::sema::Options { edition: opts.edition, overflow_checks: opts.overflow_checks, probe: None, all_std: false };
     let mut diags = Vec::new();
     // the source for diagnostics and panic columns (sema owns `src`)
     let keep = src.clone();
@@ -534,12 +534,15 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
         bc_us: 0,
         ir_bodies: 0,
         warn_unchecked: opts.warn_unchecked,
+        loaded: Vec::new(),
+        files: Vec::new(),
     };
     let krate = crate::sema::analyze(input, src, sopts, &mut diags, &mut front);
-    let Front { sys, ir_text, session, cg_err, cg_us, bc_diags, bc_errors, bc_us, .. } = front;
+    let Front { sys, ir_text, session, cg_err, cg_us, bc_diags, bc_errors, bc_us, loaded, files, .. } = front;
     let t1 = sys.now_us();
-    print_diags(sys, input, &keep, &diags);
-    print_diags(sys, input, &keep, &bc_diags);
+    let srcs = DiagFiles { input, root: &keep, loaded: &loaded, files: &files };
+    print_diags(sys, &srcs, &diags);
+    print_diags(sys, &srcs, &bc_diags);
     if opts.time_passes {
         let mut t = Out::new();
         t.s("time: analysis ").u((t1 - t0 - bc_us - cg_us) / 1000).s(" ms, borrowck ").u(bc_us / 1000).s(" ms; peak memory ").u(sys.peak_kib() as u64).s(" KiB\n");
@@ -577,6 +580,10 @@ struct Front<'a> {
     ir_bodies: u32,
     /// `-W unchecked`: print borrowck's `unchecked:` notes (as warnings).
     warn_unchecked: bool,
+    /// The files of `mod NAME;` items, as (path, text).
+    loaded: Vec<(String, Vec<u8>)>,
+    /// Analysis's file table (for the diagnostics' file names).
+    files: Vec<crate::ty::SourceFile>,
 }
 
 impl Front<'_> {
@@ -623,6 +630,14 @@ impl Front<'_> {
 }
 
 impl crate::sema::BodySink for Front<'_> {
+    fn load_file(&mut self, path: &str) -> Option<Vec<u8>> {
+        let src = self.sys.read_file(path).ok()?;
+        self.loaded.push((String::from(path), src.clone()));
+        Some(src)
+    }
+    fn files(&mut self, files: &[crate::ty::SourceFile]) {
+        self.files = files.to_vec();
+    }
     fn body(&mut self, tcx: &mut crate::ty::Tcx, sy: &crate::syntax::intern::Interner, mut body: crate::ir::Body) {
         self.print_ir(tcx, sy, &body);
         // an instance was borrow-checked (and its drops elaborated) as its
@@ -657,13 +672,42 @@ impl crate::sema::BodySink for Front<'_> {
     }
 }
 
+/// The crate's files, for diagnostics: the root is `input`, file 0.
+struct DiagFiles<'a> {
+    input: &'a str,
+    root: &'a [u8],
+    loaded: &'a [(String, Vec<u8>)],
+    files: &'a [crate::ty::SourceFile],
+}
+
+impl DiagFiles<'_> {
+    /// The name, line and column of byte `at` of file `f`.
+    fn place(&self, f: crate::diag::FileId, at: u32) -> (&str, u64, u64) {
+        let i = f.0 as usize;
+        if i == 0 || i >= self.files.len() {
+            let (l, c) = line_col(self.root, at);
+            return (self.input, l, c);
+        }
+        let sf = &self.files[i];
+        if let Some((_, src)) = self.loaded.iter().find(|x| x.0 == sf.name) {
+            let (l, c) = line_col(src, at);
+            return (&sf.name, l, c);
+        }
+        let line = match sf.line_starts.binary_search(&at) {
+            Ok(k) => k,
+            Err(k) => k.max(1) - 1,
+        };
+        (&sf.name, line as u64 + 1, (at - sf.line_starts.get(line).copied().unwrap_or(0)) as u64 + 1)
+    }
+}
+
 /// Diagnostics, rustc-style: `FILE:LINE:COL: error[CODE]: message`.
-fn print_diags(sys: &mut dyn Sys, input: &str, src: &[u8], diags: &[crate::diag::Diag]) {
+fn print_diags(sys: &mut dyn Sys, srcs: &DiagFiles, diags: &[crate::diag::Diag]) {
     use crate::diag::Level;
     for d in diags {
-        let (l, c) = line_col(src, d.span.lo);
+        let (name, l, c) = srcs.place(d.span.file, d.span.lo);
         let mut o = Out::new();
-        o.s(input).s(":").u(l).s(":").u(c).s(": ");
+        o.s(name).s(":").u(l).s(":").u(c).s(": ");
         o.s(match d.level {
             Level::Error => "error",
             Level::Warning => "warning",

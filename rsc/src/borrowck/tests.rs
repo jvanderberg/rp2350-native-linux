@@ -2593,6 +2593,77 @@ fn fst_of<'a>(&'a Pair<&'a i32, i32>) -> &'a &'a i32 {
 // evaluated left to right, so the second sees the first's move (E0382).
 // A copy of a field after the move too; before it, fine.
 #[test]
+fn scrutinee_fake_read_of_moved_place() {
+    // rustc's FakeRead of a scrutinee isn't a use: `drop(m); match m { _ =>
+    // {} }`, a partly moved `match mm { (_, _y) => {} }` and an
+    // uninitialized one are accepted (rustc tests/ui/binding/issue-53114);
+    // a switch on a moved enum's discriminant still is E0382.
+    case(
+        "
+struct S { i32 }
+enum E { A(S), B(i32) }
+fn take(S);
+fn whole() -> () {
+    user _1: S;
+    temp _2: ();
+    bb0: {
+        _1 = S { const 1 };
+        _2 = take(move _1) -> bb1;
+    }
+    bb1: {
+        FakeRead(_1);
+        _0 = const ();
+        return;
+    }
+}
+fn part() -> () {
+    user _1: (S, S);
+    user _2: S;
+    user _3: S;
+    temp _4: S;
+    temp _5: S;
+    bb0: {
+        _4 = S { const 1 };
+        _5 = S { const 2 };
+        _1 = (move _4, move _5);
+        FakeRead(_1);
+        _2 = move _1.0;
+        FakeRead(_1);
+        _3 = move _1.1;
+        _0 = const ();
+        return;
+    }
+}
+fn uninit() -> () {
+    user _1: S;
+    bb0: {
+        FakeRead(_1);
+        _0 = const ();
+        return;
+    }
+}
+fn switch_after_move() -> () {
+    user _1: E;
+    temp _2: isize;
+    temp _3: ();
+    user _4: E;
+    bb0: {
+        _1 = E::1(const 1);
+        _4 = move _1;
+        FakeRead(_1);
+        _2 = discriminant(_1);                       // ERR E0382
+        switchInt(move _2) -> [0: bb1, otherwise: bb1];
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+",
+    );
+}
+
+#[test]
 fn moves_in_one_statement() {
     case(
         "
@@ -2681,6 +2752,97 @@ fn r(&mut (i32, i32)) -> &mut i32 {
     assert_eq!(
         notes(src),
         ["borrow occurs here@7", "returning this value requires that the borrow lasts for the function's lifetime@14"]
+    );
+}
+
+// A callee's declared bounds hold between its lifetimes as instantiated
+// at the call (`where 'a: 'static`: the argument must be 'static, E0521);
+// and a borrow `&'r T` needs `T: 'r` (rustc's well-formedness), so in
+// `&(&y)` y's loan outlives the outer reference's.
+#[test]
+fn callee_bounds_and_borrow_wf() {
+    case(
+        "
+fn need_static<'a>(&'a i32) -> () where 'a: 'static;
+fn need_order<'a, 'b>(&'a i32, &'b i32) -> () where 'a: 'b;
+fn bound_static(&i32) -> () {                       // ERR E0521
+    temp _2: ();
+    bb0: {
+        _2 = need_static(copy _1) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn bound_order_ok<'x>(&'x i32, &i32) -> () {
+    temp _3: ();
+    bb0: {
+        _3 = need_order(copy _1, copy _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+fn wf<'a>(&'a i32) -> () {
+    user _2: i32;
+    user _3: &'a &i32;
+    temp _4: &i32;
+    bb0: {
+        StorageLive(_2);
+        _2 = const 3;
+        StorageLive(_4);
+        _4 = &_2;                                    // ERR E0597
+        _3 = &_4;                                    // ERR E0716
+        Ascribe(_3, 1, none);
+        StorageDead(_4);
+        StorageDead(_2);
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
+// std-lite's ptr::read: a Copy of a non-Copy place through a raw pointer
+// is a bitwise read, neither a move nor a use after one; moving out
+// through it is E0507 as rustc; a raw pointer's pointee holds no loan.
+#[test]
+fn raw_pointer_reads() {
+    case(
+        "
+drop struct D { i32 }
+fn sink(D);
+fn ptr_read(*const D) -> D {
+    bb0: {
+        _0 = copy (*_1);
+        return;
+    }
+}
+fn read_twice(*const D) -> () {
+    user _2: D;
+    user _3: D;
+    temp _4: ();
+    bb0: {
+        _2 = copy (*_1);
+        _3 = copy (*_1);
+        _4 = sink(move _2) -> bb1;
+    }
+    bb1: {
+        _4 = sink(move _3) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+fn move_out(*const D) -> D {
+    bb0: {
+        _0 = move (*_1);                             // ERR E0507
+        return;
+    }
+}",
     );
 }
 
@@ -3767,6 +3929,48 @@ fn analyze_file(f: &str) -> Option<Bk> {
     Some(Bk { tcx: k.tcx, sy: k.sy, bodies: sink.0 })
 }
 
+/// std-lite's own bodies, every one (used or not), through borrowck and
+/// drop elaboration as the driver runs them (in the sink, generic bodies
+/// included): no errors, no warnings, no unchecked notes.
+#[test]
+fn std_bodies() {
+    struct Bc {
+        n: usize,
+        bad: Vec<String>,
+    }
+    impl Bc {
+        fn run(&mut self, tcx: &mut crate::ty::Tcx, body: &mut crate::ir::Body) {
+            if tcx.func(body.func).instance_of.is_some() {
+                return;
+            }
+            self.n += 1;
+            let name = tcx.func(body.func).symbol.clone();
+            for d in crate::borrowck::check_and_elaborate(tcx, body) {
+                if d.level == Level::Error || d.level == Level::Warning || d.msg.starts_with("unchecked:") {
+                    self.bad.push(format!("{}: {:?} {:?} {}", name, d.level, d.code, d.msg));
+                }
+            }
+        }
+    }
+    impl crate::sema::BodySink for Bc {
+        fn body(&mut self, tcx: &mut crate::ty::Tcx, _sy: &crate::syntax::intern::Interner, mut body: crate::ir::Body) {
+            self.run(tcx, &mut body);
+        }
+        fn generic_body(&mut self, tcx: &mut crate::ty::Tcx, _sy: &crate::syntax::intern::Interner, body: &mut crate::ir::Body) {
+            self.run(tcx, body);
+        }
+    }
+    let mut diags = Vec::new();
+    let mut opts = crate::sema::Options::new(crate::syntax::Edition::E2021);
+    opts.all_std = true;
+    let mut sink = Bc { n: 0, bad: Vec::new() };
+    crate::sema::analyze("main.rs", b"fn main() {}\n".to_vec(), opts, &mut diags, &mut sink);
+    let sema: Vec<String> = diags.iter().filter(|d| d.level == Level::Error).map(|d| format!("{:?}", d)).collect();
+    std::println!("{} bodies; sema errors: {:?}", sink.n, sema);
+    assert!(sink.n > 20, "only {} bodies: std-lite not all checked?", sink.n);
+    assert!(sink.bad.is_empty(), "{} bodies; std-lite rejects:\n{}", sink.n, sink.bad.join("\n"));
+}
+
 /// cargo test --release --lib borrowck::tests::measure_files -- --ignored --nocapture
 #[test]
 #[ignore]
@@ -4033,6 +4237,46 @@ fn unborrowed_temp_markers_dont_matter() {
         }
     }
     assert!(bodies > 100 && added > 1000, "{bodies} bodies, {added} markers");
+}
+
+/// Drop elaboration on the real corpus: how many drops of each style,
+/// and the flags they need.
+/// cargo test --release --lib borrowck::tests::drop_census -- --ignored --nocapture
+#[test]
+#[ignore]
+fn drop_census() {
+    let mut styles = [0usize; 4];
+    let (mut flags, mut bodies, mut with) = (0, 0, Vec::new());
+    for dir in ["tests/borrowck", "tests/run-pass"] {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        names.sort();
+        for f in names {
+            if f.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let Some(k) = analyze_file(f.to_str().unwrap()) else {
+                continue;
+            };
+            for b in &k.bodies {
+                if k.tcx.func(b.func).instance_of.is_some() {
+                    continue;
+                }
+                bodies += 1;
+                let r = check(&k.tcx, b, &Config::default());
+                for d in &r.drops.drops {
+                    styles[d.style as usize] += 1;
+                    if matches!(d.style, DropStyle::Conditional | DropStyle::Open) {
+                        with.push(format!("{} {} {:?}", f.display(), k.tcx.func(b.func).symbol, d.style));
+                    }
+                }
+                flags += r.drops.flagged.iter().count();
+            }
+        }
+    }
+    std::println!("{bodies} bodies: dead {} static {} conditional {} open {}; {flags} flags", styles[0], styles[1], styles[2], styles[3]);
+    for w in with.iter().take(20) {
+        std::println!("  {w}");
+    }
 }
 
 /// How often borrowck gives up on part of the real corpus: the

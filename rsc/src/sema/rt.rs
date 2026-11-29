@@ -39,6 +39,15 @@ pub enum RtFn {
     PanicSliceEnd,
     PanicSliceStart,
     PanicStrSlice,
+    PanicBounds,
+    PanicOverflow,
+    PanicUnwrapNone,
+    PanicUnwrapErr,
+    PanicUnwrapErrOk,
+    PanicExpectErr,
+    Alloc,
+    Realloc,
+    Dealloc,
     MainErr,
     Exit,
 }
@@ -55,7 +64,7 @@ pub enum RtData {
 pub struct Rt {
     fns: Vec<(RtFn, FnId)>,
     data: Vec<(RtData, DataId)>,
-    locs: Vec<(u32, u32, DataId)>,
+    locs: Vec<(FileId, u32, u32, DataId)>,
     specs: Vec<(DataDef, DataId)>,
 }
 
@@ -102,6 +111,15 @@ impl Sema {
             RtFn::PanicSliceEnd => ("rs_panic_slice_end", alloc::vec![usz, usz, c], p.never),
             RtFn::PanicSliceStart => ("rs_panic_slice_start", alloc::vec![usz, usz, c], p.never),
             RtFn::PanicStrSlice => ("rs_panic_str_slice", alloc::vec![s, usz, usz, c], p.never),
+            RtFn::PanicBounds => ("rs_panic_bounds", alloc::vec![usz, usz, c], p.never),
+            RtFn::PanicOverflow => ("rs_panic_overflow", alloc::vec![u32_, c], p.never),
+            RtFn::PanicUnwrapNone => ("rs_panic_unwrap_none", alloc::vec![c], p.never),
+            RtFn::PanicUnwrapErr => ("rs_panic_unwrap_err", alloc::vec![c, ff, c], p.never),
+            RtFn::PanicUnwrapErrOk => ("rs_panic_unwrap_err_ok", alloc::vec![c, ff, c], p.never),
+            RtFn::PanicExpectErr => ("rs_panic_expect_err", alloc::vec![s, c, ff, c], p.never),
+            RtFn::Alloc => ("rs_alloc", alloc::vec![usz, usz], m),
+            RtFn::Realloc => ("rs_realloc", alloc::vec![m, usz, usz, usz], m),
+            RtFn::Dealloc => ("rs_dealloc", alloc::vec![m, usz, usz], p.unit),
             RtFn::MainErr => ("rs_main_err", alloc::vec![c, ff], p.never),
             RtFn::Exit => ("rs_exit", alloc::vec![p.i32_], p.never),
         };
@@ -145,11 +163,11 @@ impl Sema {
     pub fn loc_data(&mut self, file: FileId, at: u32) -> DataId {
         let sf = &self.tcx.files[file.0 as usize];
         let (line, col) = sf.line_col(&self.srcs[file.0 as usize], at);
-        if let Some(&(_, _, d)) = self.rt.locs.iter().find(|&&(l, c, _)| l == line && c == col) {
+        if let Some(&(_, _, _, d)) = self.rt.locs.iter().find(|&&(f, l, c, _)| f == file && l == line && c == col) {
             return d;
         }
         let d = self.tcx.add_data(DataDef::Loc { file, line, col });
-        self.rt.locs.push((line, col, d));
+        self.rt.locs.push((file, line, col, d));
         d
     }
 

@@ -21,6 +21,7 @@ use super::places::{self, Rty};
 use super::{Config, Cx, Report};
 use crate::syntax::ast::Sp;
 use crate::ir::{Bb, Body, Local, LocalKind, Operand, Place, Proj, Rvalue, StmtKind, TermKind};
+use crate::ty::TyKind;
 
 pub const NO_PATH: u32 = u32::MAX;
 
@@ -71,12 +72,45 @@ impl MovePaths {
     /// temporaries that are dropped (drop elaboration needs them). Other
     /// temporaries are initialized and used once by construction; leaving
     /// them out keeps the sets small (plan 4.3) and can only miss errors.
-    pub fn build(body: &Body) -> MovePaths {
+    pub fn build(cx: &Cx) -> MovePaths {
+        let body = cx.body;
         let mut mp = MovePaths { paths: Vec::new(), root: alloc::vec![NO_PATH; body.locals.len()] };
-        let mut dropped = BitSet::new(body.locals.len());
+        // Temporaries that are dropped, moved from in parts (a scrutinee or
+        // a `let` initializer destructured by value), or moved more than
+        // once: each of those can be used after a move.
+        let nl = body.locals.len();
+        let mut dropped = BitSet::new(nl);
+        let mut moved = BitSet::new(nl);
+        let mut mv = |p: &Place, dropped: &mut BitSet| {
+            let l = p.local.0 as usize;
+            if body.locals[l].kind != LocalKind::Temp || dropped.contains(l) || !moves(cx, p) {
+                return;
+            }
+            if !p.proj.is_empty() || moved.contains(l) {
+                dropped.insert(l);
+            }
+            moved.insert(l);
+        };
         for b in &body.blocks {
-            if let TermKind::Drop { place, .. } = &b.term.kind {
-                dropped.insert(place.local.0 as usize);
+            for s in &b.stmts {
+                if let StmtKind::Assign(_, rv) = &s.kind {
+                    rv_operands(rv, |o| {
+                        if let Operand::Move(p) = o {
+                            mv(p, &mut dropped)
+                        }
+                    });
+                }
+            }
+            match &b.term.kind {
+                TermKind::Drop { place, .. } => dropped.insert(place.local.0 as usize),
+                TermKind::Call { args, .. } => {
+                    for o in args {
+                        if let Operand::Move(p) = o {
+                            mv(p, &mut dropped)
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         for (i, d) in body.locals.iter().enumerate() {
@@ -94,36 +128,50 @@ impl MovePaths {
         for b in &body.blocks {
             for s in &b.stmts {
                 if let StmtKind::Assign(p, rv) = &s.kind {
-                    mp.add(p);
+                    mp.add(cx, p);
                     rv_operands(rv, |o| {
                         if let Operand::Move(p) = o {
-                            mp.add(p)
+                            mp.add(cx, p)
                         }
                     });
                 }
             }
             match &b.term.kind {
                 TermKind::Call { args, dest, .. } => {
-                    mp.add(dest);
+                    mp.add(cx, dest);
                     for o in args {
                         if let Operand::Move(p) = o {
-                            mp.add(p)
+                            mp.add(cx, p)
                         }
                     }
                 }
-                TermKind::Drop { place, .. } => mp.add(place),
+                TermKind::Drop { place, .. } => mp.add(cx, place),
                 _ => {}
             }
         }
         mp
     }
 
-    fn add(&mut self, p: &Place) {
+    /// Paths for `p` and its prefixes, but none inside a value with a
+    /// `Drop` impl (rustc's `InteriorOfTypeWithDestructor`): a move out of
+    /// one is E0509, and an assignment to its field (`v.0 = 5`) leaves the
+    /// value's own state as it was. A path there would make its drop an
+    /// open one, which drops the fields and not the value.
+    fn add(&mut self, cx: &Cx, p: &Place) {
         let mut cur = self.root[p.local.0 as usize];
         if cur == NO_PATH {
             return;
         }
+        let mut pt = Some(places::PlaceTy { r: cx.local_rty[p.local.0 as usize], variant: None });
         for (i, &e) in p.proj.iter().enumerate() {
+            if let Some(t) = pt {
+                if let TyKind::Adt(a, _) = cx.tcx.kind(t.r.ty) {
+                    if cx.tcx.adt(*a).has_drop {
+                        return;
+                    }
+                }
+                pt = places::project(cx.tcx, t, e);
+            }
             // A by-value subslice of an array moves its elements: give
             // them paths (a long one goes untracked: errors missed only).
             if let Proj::Subslice { from, to, from_end: false } = e {
@@ -266,7 +314,7 @@ pub fn rv_operands<'a>(rv: &'a Rvalue, mut f: impl FnMut(&'a Operand)) {
             f(b)
         }
         Rvalue::Aggregate(_, os) => os.iter().for_each(f),
-        Rvalue::Ref(..) | Rvalue::Discriminant(_) | Rvalue::Len(_) => {}
+        Rvalue::Ref(..) | Rvalue::Discriminant(_) | Rvalue::Len(_) | Rvalue::NullaryOp(..) => {}
     }
 }
 
@@ -494,6 +542,9 @@ struct Checker<'a, 'c> {
     n: usize,
     /// The point being checked.
     at: (usize, usize),
+    /// Locals an E0381 was reported for: once each, as rustc's
+    /// `uninitialized_error_reported`.
+    uninit_reported: BitSet,
 }
 
 impl Checker<'_, '_> {
@@ -505,7 +556,11 @@ impl Checker<'_, '_> {
             self.rep.err_label(sp, "E0382", "use of moved value", at, moved_label(at, sp));
             true
         } else if s.contains(2 * self.n + m) {
-            self.rep.err(sp, "E0381", "used binding isn't initialized");
+            let l = self.mp.paths[m].local.0 as usize;
+            if !self.uninit_reported.contains(l) {
+                self.uninit_reported.insert(l);
+                self.rep.err(sp, "E0381", "used binding isn't initialized");
+            }
             true
         } else {
             false
@@ -724,7 +779,9 @@ impl Checker<'_, '_> {
                 _ => {
                     if let Some(mp) = self.mp.exact(&base) {
                         if self.path_uninit(s, mp, sp) {
-                            break;
+                            // (initializing part of an uninitialized
+                            // value: that error, not E0594 too)
+                            return;
                         }
                     }
                 }
@@ -778,7 +835,11 @@ impl Checker<'_, '_> {
                     }
                     self.assign(s, p, sp);
                 }
-                StmtKind::FakeRead(p) => self.check_use(s, p, Use::Deep, sp),
+                // rustc doesn't check a FakeRead (of a match scrutinee) for
+                // initialization: `drop(m); match m { _ => {} }` and a
+                // partly moved `(_, _)` are accepted; the switch on a
+                // discriminant reads, and is checked, where there is one.
+                StmtKind::FakeRead(_) => {}
                 StmtKind::SetDiscriminant(p, _) => self.check_use(s, p, Use::Shallow, sp),
                 _ => {}
             }
@@ -840,7 +901,7 @@ pub fn check(cx: &Cx, rep: &mut Report, cfg: &Config) -> DropElab {
     let mut t = std::time::Instant::now();
     #[cfg(not(test))]
     let mut t = ();
-    let mp = MovePaths::build(cx.body);
+    let mp = MovePaths::build(cx);
     let n = mp.len();
     let mut out = DropElab { paths: MovePaths { paths: Vec::new(), root: Vec::new() }, drops: Vec::new(), flagged: BitSet::new(n), events: Vec::new() };
     rep.stats.move_paths = n as u32;
@@ -878,7 +939,7 @@ pub fn check(cx: &Cx, rep: &mut Report, cfg: &Config) -> DropElab {
     super::loans::lap(6, &mut t);
     rep.stats.note_bytes(flow + mp.bytes());
     let mut state = BitSet::new(4 * n);
-    let mut ck = Checker { cx, rep, mp: &mp, n, at: (0, 0) };
+    let mut ck = Checker { cx, rep, mp: &mp, n, at: (0, 0), uninit_reported: BitSet::new(cx.body.locals.len()) };
     for bb in 0..cx.body.blocks.len() {
         dataflow::visit_forward(&a, cx.body, &res, bb, &mut state, |idx, s| ck.point(s, bb, idx, &mut out));
     }

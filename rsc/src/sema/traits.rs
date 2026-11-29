@@ -235,6 +235,10 @@ impl Sema {
             TyKind::Ref(_, x) => sub(self, x),
             TyKind::Tuple(ts) => debug && ts.iter().all(|&x| sub(self, x)),
             TyKind::Array(x, _) | TyKind::Slice(x) => debug && sub(self, x),
+            // std-lite's String (as str), Vec<T> (Debug, as [T]) and Box<T> (as T)
+            TyKind::Adt(a, _) if Some(a) == self.lang_string => true,
+            TyKind::Adt(a, args) if Some(a) == self.lang_vec => debug && sub(self, args[0]),
+            TyKind::Adt(a, args) if Some(a) == self.lang_box => sub(self, args[0]),
             TyKind::Adt(a, args) => debug && self.adtinfo[a.0 as usize].derive_debug && args.iter().all(|&x| sub(self, x)),
             _ => false,
         }

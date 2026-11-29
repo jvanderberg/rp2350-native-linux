@@ -1,0 +1,118 @@
+//! Crate metadata and the IR store's blobs (docs/rust-compiler-plan.md
+//! 4.1, 4.2; docs/rsc-m5-sema.md section 3). Owner: workstream F.
+//!
+//! - [`body`]: one IR [`Body`](crate::ir::Body) as a compact blob
+//!   ([`encode_body`], [`decode_body`]): LEB128 varints, locals and blocks
+//!   as indexes, spans as deltas from the one before. Types, functions,
+//!   ADTs, data, files and names are indexes into the writing crate's
+//!   tables, which a [`Remap`] turns into the reading crate's.
+//!
+//! - [`rmeta`]: the `.rmeta` file, a library's tables (strings, files,
+//!   the type graph, ADTs, fns, data, lang items, drop glue, sema's own
+//!   section) and its blobs, with a trailer index so that one fn record
+//!   or one body can be read with `pread` alone ([`Rmeta`]), and
+//!   [`Rmeta::import`] into a crate's `Tcx` and interner.
+//!
+//! - [`store`]: the generic store, sema's checked generic bodies as
+//!   blobs ([`BodyStore`]), each fetched as an owned copy.
+//!
+//! Every reader checks lengths and ranges: a corrupt or truncated blob is
+//! an [`Error`], never a panic or a large allocation.
+
+use crate::diag::FileId;
+use crate::syntax::intern::Sym;
+use crate::ty::{AdtId, DataId, FnId, TyId};
+
+pub mod body;
+pub mod leb;
+pub mod rmeta;
+pub mod store;
+
+#[cfg(test)]
+mod tests;
+
+pub use body::{decode_body, encode_body};
+pub use rmeta::{Bytes, Pread, Rmeta, RmetaWriter, Sec};
+pub use store::BodyStore;
+
+/// A malformed blob or file: what kind of wrong (one byte, so that each
+/// of the readers' many `?` stays cheap in the board's text).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// shorter than what it says it holds
+    Truncated,
+    /// a value or id past what it can be (a type the writer couldn't write)
+    OutOfRange,
+    /// a tag, flag or structure that can't be
+    Corrupt,
+    /// not an .rmeta file, or its trailer doesn't add up
+    NotRmeta,
+}
+
+impl Error {
+    pub fn msg(self) -> &'static str {
+        match self {
+            Error::Truncated => "meta: truncated",
+            Error::OutOfRange => "meta: a value or id out of range",
+            Error::Corrupt => "meta: corrupt",
+            Error::NotRmeta => "meta: not an rmeta file",
+        }
+    }
+}
+
+pub type R<T> = Result<T, Error>;
+
+/// The writing crate's ids to the reading crate's, applied as a blob is
+/// decoded. An empty table is the identity (a blob read back by the crate
+/// that wrote it, as the IR store's are).
+#[derive(Clone, Debug, Default)]
+pub struct Remap {
+    pub tys: alloc::vec::Vec<TyId>,
+    pub fns: alloc::vec::Vec<FnId>,
+    pub adts: alloc::vec::Vec<AdtId>,
+    pub data: alloc::vec::Vec<DataId>,
+    pub files: alloc::vec::Vec<FileId>,
+    /// symbol index (the writer's interner, or the `.rmeta` string table)
+    /// to the reader's symbol
+    pub syms: alloc::vec::Vec<Sym>,
+}
+
+/// `t[i]`, or `i` itself when `t` is empty.
+fn map<T: Copy>(t: &[T], i: u32, id: fn(u32) -> T) -> R<T> {
+    if t.is_empty() {
+        return Ok(id(i));
+    }
+    t.get(i as usize).copied().ok_or_else(|| leb::bad(Error::OutOfRange))
+}
+
+impl Remap {
+    /// A type; one the writer couldn't write ([`rmeta::DEAD_TY`]) is an error.
+    #[inline(never)]
+    pub fn ty(&self, i: u32) -> R<TyId> {
+        let t = map(&self.tys, i, TyId)?;
+        if t == rmeta::DEAD_TY {
+            return Err(leb::bad(Error::OutOfRange));
+        }
+        Ok(t)
+    }
+    #[inline(never)]
+    pub fn func(&self, i: u32) -> R<FnId> {
+        map(&self.fns, i, FnId)
+    }
+    #[inline(never)]
+    pub fn adt(&self, i: u32) -> R<AdtId> {
+        map(&self.adts, i, AdtId)
+    }
+    #[inline(never)]
+    pub fn data(&self, i: u32) -> R<DataId> {
+        map(&self.data, i, DataId)
+    }
+    #[inline(never)]
+    pub fn file(&self, i: u32) -> R<FileId> {
+        map(&self.files, i, FileId)
+    }
+    #[inline(never)]
+    pub fn sym(&self, i: u32) -> R<Sym> {
+        map(&self.syms, i, Sym::from_index)
+    }
+}

@@ -11,7 +11,7 @@ use super::*;
 use crate::syntax::Edition;
 
 fn opts() -> Options {
-    Options { edition: Edition::E2021, overflow_checks: true, probe: None }
+    Options { edition: Edition::E2021, overflow_checks: true, probe: None, all_std: false }
 }
 
 /// A crate with its bodies (collected from the sink).
@@ -182,6 +182,22 @@ fn errors_have_codes() {
     assert_eq!(codes("fn f() -> Option<i32> { let r: Result<i32, i32> = Ok(1); let x = r?; Some(x) } fn main() {}"), ["E0277"]);
     assert_eq!(codes("struct S; fn main() { println!(\"{}\", S); }"), ["E0277"]);
     assert_eq!(codes("fn main() { let x = 300u8; }"), ["-"]);
+}
+
+/// An `as` operand's expected type is only a hint (rustc's
+/// ExpectCastableToType): a labeled block's or a `loop`'s `break` values and
+/// tail have their own type, and a mismatch among them is still an error.
+#[test]
+fn labeled_block_under_cast() {
+    let none = Vec::<String>::new();
+    assert_eq!(codes("fn f(c: bool) -> u32 { ('b: { if c { break 'b 'x'; } 'y' }) as u32 } fn main() {}"), none);
+    assert_eq!(codes("fn f(c: bool) -> u32 { -('b: { if c { break 'b 5i8; } 6i8 }) as u32 } fn main() {}"), none);
+    assert_eq!(codes("fn f(c: bool) -> u32 { (loop { if c { break 1u8; } }) as u32 } fn main() {}"), none);
+    assert_eq!(codes("fn f(c: bool) -> u32 { ('b: { if c { break 'b 'x'; } 5u8 }) as u32 } fn main() {}"), ["E0308"]);
+    assert_eq!(codes("fn f(c: bool) -> u32 { ('b: { if c { break 'b 1u8; } }) as u32 } fn main() {}"), ["E0308"]);
+    assert_eq!(codes("fn f() -> u32 { (loop { break; }) as u32 } fn main() {}"), ["E0605"]);
+    // a required type still coerces each break value and the tail
+    assert_eq!(codes("fn f(c: bool) -> usize { let s: &[i32] = 'b: { if c { break 'b &[1, 2]; } &[3] }; s.len() } fn main() {}"), none);
 }
 
 /// An error in one body doesn't stop the checking of the next.
@@ -541,7 +557,7 @@ fn generic_store_report() {
         let mut s = Sema::new(opts(), Interner::new());
         let mut sink = Collect::default();
         let ok = s.run("t.rs", src, &mut sink);
-        let store: usize = s.generic_store.values().map(mono::body_bytes).sum();
+        let store = s.generic_store.bytes();
         let all: usize = sink.0.iter().map(mono::body_bytes).sum();
         std::println!(
             "{}: ok {}, fns {}, generic bodies {}, instances {}, generic store {} B, all bodies {} B",
@@ -596,4 +612,325 @@ fn trait_errors() {
     assert_eq!(codes(&with("fn f<T: Copy>(x: T) {} fn g() { f(S); }")), ["E0277"]);
     assert_eq!(codes(&with("struct W<T>(T); impl<T: std::fmt::Display> std::fmt::Display for W<T> { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) } } fn g() { println!(\"{}\", W(S)); }")), ["E0277"]);
     assert_eq!(codes(&with("#[derive(Debug)] struct P<T>(T); fn f<T>(x: P<T>) { println!(\"{:?}\", x); }")), ["E0277"]);
+}
+
+#[test]
+fn drop_errors() {
+    let t = "struct D(u32);\nimpl Drop for D { fn drop(&mut self) {} }\nstruct W<T>(T);\n";
+    let with = |s: &str| std::format!("{}{}\nfn main() {{}}", t, s);
+    assert_eq!(codes(&with("")), Vec::<String>::new());
+    assert_eq!(codes(&with("fn g(mut d: D) { d.drop(); }")), ["E0040"]);
+    assert_eq!(codes(&with("fn g(mut d: D) { Drop::drop(&mut d); }")), ["E0040"]);
+    assert_eq!(codes(&with("fn g(mut d: D) { D::drop(&mut d); }")), ["E0040"]);
+    assert_eq!(codes(&with("impl Drop for u32 { fn drop(&mut self) {} }")), ["E0120"]);
+    assert_eq!(codes(&with("impl Drop for W<u32> { fn drop(&mut self) {} }")), ["E0366"]);
+    assert_eq!(codes(&with("impl<T: Copy> Drop for W<T> { fn drop(&mut self) {} }")), ["E0367"]);
+    assert_eq!(codes(&with("struct C<T: Copy>(T); impl<T: Copy> Drop for C<T> { fn drop(&mut self) {} }")), Vec::<String>::new());
+    assert_eq!(codes(&with("#[derive(Clone, Copy)] struct C; impl Drop for C { fn drop(&mut self) {} }")), ["E0184"]);
+    assert_eq!(codes(&with("impl Drop for D { fn drop(&mut self) {} }")), ["E0119"]);
+    assert_eq!(codes(&with("struct P { d: D } fn g(p: P) -> D { p.d }")), Vec::<String>::new());
+}
+
+#[test]
+fn drop_glue() {
+    let src = "struct D(u32);\nimpl Drop for D { fn drop(&mut self) {} }\n\
+        struct P { a: D, n: u32 }\nstruct N { n: u32 }\nenum E { A(P), B(u32) }\n\
+        struct W<T>(T);\nimpl<T> Drop for W<T> { fn drop(&mut self) {} }\n\
+        fn g<T>(x: T) { let _y = x; }\n\
+        fn main() { let _e = E::B(1); let _n = N { n: 1 }; let _a = [Some(D(1)), None]; g(W(2u8)); g(3u8); }";
+    let (c, d) = run(src);
+    let c = c.unwrap_or_else(|| panic!("errors:\n{}", show(&d)));
+    let tcx = &c.tcx;
+    let body_of = |f| c.bodies.iter().find(|b| b.func == f);
+    // each glue's header, `fn rs.drop.N(_1: &mut T) -> ()`
+    let mut glue: Vec<String> = Vec::new();
+    for &(t, f) in &tcx.drop_glue {
+        assert_eq!(tcx.needs_drop(t), Some(true));
+        assert_eq!(tcx.drop_glue_of(t), Some(f));
+        let b = body_of(f).unwrap_or_else(|| panic!("no glue body"));
+        let text = crate::ir::print::print_body(tcx, &c.sy, b);
+        let head = text.lines().next().unwrap();
+        let a = head.find("&mut ").unwrap() + 5;
+        let e = head.rfind(") -> ").unwrap();
+        glue.push(String::from(&head[a..e]));
+    }
+    assert!(tcx.drop_glue.windows(2).all(|w| w[0].0 < w[1].0));
+    glue.sort();
+    // every concrete type that needs a drop, parts included
+    assert_eq!(glue, ["D", "E", "Option<D>", "P", "W<u8>", "[Option<D>; 2]"]);
+    // instantiation keeps g::<W<u8>>'s Drops and removes g::<u8>'s (the
+    // sink here doesn't elaborate the generic body: both of its Drops stay)
+    let count = |b: &Body| crate::ir::print::print_body(tcx, &c.sy, b).matches("drop(").count();
+    let generic = c.bodies.iter().filter(|b| tcx.func(b.func).symbol == "rs.g").map(count).next();
+    let mut drops: Vec<usize> = c
+        .bodies
+        .iter()
+        .filter(|b| tcx.func(b.func).instance_of.is_some() && tcx.func(b.func).symbol.starts_with("rs.g.inst"))
+        .map(count)
+        .collect();
+    drops.sort();
+    assert_eq!((generic, drops), (Some(2), alloc::vec![0, 2]));
+}
+
+/// A sink with source files to load.
+struct Files(Vec<(&'static str, &'static str)>, Collect);
+
+impl BodySink for Files {
+    fn body(&mut self, tcx: &mut Tcx, sy: &Interner, body: Body) {
+        self.1.body(tcx, sy, body);
+    }
+    fn load_file(&mut self, path: &str) -> Option<Vec<u8>> {
+        self.0.iter().find(|f| f.0 == path).map(|f| f.1.as_bytes().to_vec())
+    }
+}
+
+fn run_files(root: &str, files: &[(&'static str, &'static str)]) -> Vec<(String, u32)> {
+    let mut diags = Vec::new();
+    let mut sink = Files(files.to_vec(), Collect::default());
+    let src = files.iter().find(|f| f.0 == root).unwrap().1;
+    analyze(root, src.as_bytes().to_vec(), opts(), &mut diags, &mut sink);
+    diags.iter().map(|d| (String::from(d.code.unwrap_or("-")), d.span.file.0)).collect()
+}
+
+#[test]
+fn mod_files() {
+    let ok = [
+        ("d/main.rs", "mod geom; mod util; mod inl { pub mod deep; }\nuse geom::shapes::Sq;\nfn main() { let s = Sq(3); let _ = s.area() + util::twice(4) + inl::deep::K + util::up(); }"),
+        ("d/geom/mod.rs", "pub mod shapes;"),
+        ("d/geom/shapes.rs", "pub struct Sq(pub u32);\nimpl Sq { pub fn area(&self) -> u32 { self.0 * self.0 } }"),
+        ("d/util.rs", "pub mod inner;\npub fn twice(x: u32) -> u32 { x * 2 }\npub fn up() -> u32 { inner::ONE + super::inl::deep::K }"),
+        ("d/util/inner.rs", "pub const ONE: u32 = 1;"),
+        ("d/inl/deep.rs", "pub const K: u32 = 7;"),
+    ];
+    assert_eq!(run_files("d/main.rs", &ok), []);
+    // the error is reported in the module's file (file 2: util.rs)
+    let bad = [("main.rs", "mod a; mod util;\nfn main() {}"), ("a.rs", ""), ("util.rs", "pub fn f() -> u32 { \"no\" }")];
+    assert_eq!(run_files("main.rs", &bad), [(String::from("E0308"), 2)]);
+    let missing = [("main.rs", "mod nope;\nfn main() {}")];
+    assert_eq!(run_files("main.rs", &missing), [(String::from("E0583"), 0)]);
+}
+
+#[test]
+fn use_self_in_enum_list() {
+    let src = "mod a { pub enum Opt<T> { No, Yes(T) } }\nmod b { use super::a::Opt::{self, No, Yes}; pub fn g(x: Opt<u32>) -> u32 { match x { No => 0, Yes(v) => v } } }\nfn main() { let _ = b::g(a::Opt::Yes(2)); }";
+    assert_eq!(codes(src), Vec::<String>::new());
+}
+
+/// Hello's analysis time with std-lite embedded, and std-lite's share
+/// (parse only, then parse + collect without user items). Run with
+/// RSC_MEASURE=1 cargo test --release -- --ignored std_cost --nocapture.
+#[test]
+#[ignore]
+fn std_cost() {
+    if std::env::var("RSC_MEASURE").is_err() {
+        return;
+    }
+    let hello = "fn main() {\n    println!(\"Hello, world!\");\n}\n";
+    let n = 500;
+    let time = |f: &mut dyn FnMut()| {
+        f();
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            f();
+        }
+        t.elapsed().as_secs_f64() * 1e3 / n as f64
+    };
+    let total = time(&mut || {
+        let (c, _) = run(hello);
+        assert!(c.is_some());
+    });
+    let parse = time(&mut || {
+        let mut sy = Interner::new();
+        let mut ast = crate::syntax::ast::Ast::new();
+        let mut d = Vec::new();
+        for (i, (_, text)) in stdsrc::STD_FILES.iter().enumerate() {
+            crate::syntax::parse_items(text.to_vec(), FileId(i as u32 + 1), Edition::E2021, &mut ast, &mut sy, &mut d);
+        }
+    });
+    // the phases: parse (crate + std), collect, the rest
+    static T: std::sync::Mutex<Vec<std::time::Instant>> = std::sync::Mutex::new(Vec::new());
+    fn probe(p: Phase) {
+        if matches!(p, Phase::Parsed | Phase::Collected) {
+            T.lock().unwrap().push(std::time::Instant::now());
+        }
+    }
+    let (mut tp, mut tc, mut tr) = (0.0, 0.0, 0.0);
+    for _ in 0..n {
+        T.lock().unwrap().clear();
+        let mut o = opts();
+        o.probe = Some(probe);
+        let t0 = std::time::Instant::now();
+        let mut diags = Vec::new();
+        analyze("t.rs", hello.as_bytes().to_vec(), o, &mut diags, &mut Collect::default());
+        let t3 = std::time::Instant::now();
+        let v = T.lock().unwrap().clone();
+        tp += (v[0] - t0).as_secs_f64();
+        tc += (v[1] - v[0]).as_secs_f64();
+        tr += (t3 - v[1]).as_secs_f64();
+    }
+    let k = 1e3 / n as f64;
+    std::println!("phases: parse {:.3} ms, collect {:.3} ms, bodies and the rest {:.3} ms", tp * k, tc * k, tr * k);
+    let lines: usize = stdsrc::STD_FILES.iter().map(|f| f.1.iter().filter(|&&b| b == b'\n').count()).sum();
+    std::println!("hello analysis {:.3} ms; std-lite parse {:.3} ms ({} lines)", total, parse, lines);
+}
+
+#[test]
+fn std_files_listed() {
+    // every rsc/std/*.rs is embedded (std/host/ is not)
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
+    let mut on_disk: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| {
+            let n = e.ok()?.file_name().into_string().ok()?;
+            n.strip_suffix(".rs").map(String::from)
+        })
+        .collect();
+    on_disk.sort();
+    let listed: Vec<String> = stdsrc::STD_FILES.iter().map(|f| String::from(f.0)).collect();
+    assert_eq!(listed, on_disk, "src/sema/stdsrc.rs's STD_FILES and rsc/std/*.rs differ");
+}
+
+#[test]
+fn vec_macro_and_lazy_std() {
+    // `vec!` is with_capacity plus pushes; the std-lite bodies it uses
+    // (and only those) are built
+    let t = ir("fn main() {
+    let v = vec![1u8, 2, 3];
+    let w: Vec<u32> = vec![7; 4];
+    let e: Vec<i32> = vec![];
+    println!(\"{} {} {}\", v.len(), w.len(), e.len());
+}");
+    for f in ["fn rs.std.vec.Vec.with_capacity.inst", "fn rs.std.vec.Vec.push.inst", "fn rs.std.vec.Vec.len.inst"] {
+        assert!(t.contains(f), "no {f} in:\n{t}");
+    }
+    assert!(!t.contains("fn rs.std.vec.Vec.pop"), "an unused std fn was built:\n{t}");
+    assert_eq!(codes("fn main() { let s = vec![String::new(); 3]; }"), ["-"]);
+    assert_eq!(codes("fn main() { let v: Vec<u8> = vec![1u16]; }"), ["E0308"]);
+}
+
+#[test]
+fn ptr_write_drops_nothing() {
+    // ptr_write is a plain store: Vec's push into uninitialized capacity,
+    // and insert's shifts over slots already read out, drop nothing
+    let t = ir("struct N(i32);
+impl Drop for N { fn drop(&mut self) { println!(\"drop {}\", self.0); } }
+fn main() { let mut v = Vec::new(); v.push(N(1)); v.insert(0, N(2)); }");
+    for f in ["fn rs.std.vec.Vec.push.inst(", "fn rs.std.vec.Vec.insert.inst("] {
+        let at = t.find(f).unwrap_or_else(|| panic!("no {f} in:\n{t}"));
+        let body = &t[at..at + t[at..].find("\n}\n").unwrap()];
+        // (the moved-from param's scope-end drop goes at elaboration)
+        assert!(!body.contains("drop((*"), "a drop through a pointer in {f}:\n{body}");
+        assert!(body.contains(") = move _"), "no store in {f}:\n{body}");
+    }
+}
+
+#[test]
+fn std_refs_have_bodies() {
+    // Over the std_* corpus: a concrete body makes no generic call, every
+    // fn it calls or takes the address of (not extern) has a body, so
+    // codegen's "no body" never fires; and no intrinsic is ever referenced
+    // (the builder lowers them in place)
+    use crate::ir::{Callee, ConstKind, Operand, Rvalue, StmtKind, TermKind};
+    let progs: Vec<_> = corpus(&["M5"]).into_iter().filter(|(n, _)| n.starts_with("std_")).collect();
+    assert!(progs.len() >= 20, "the std_* corpus has {} programs", progs.len());
+    for (name, src) in progs.iter() {
+        let (c, d) = run(src);
+        let c = c.unwrap_or_else(|| panic!("{name}:\n{}", show(&d)));
+        let have: std::collections::BTreeSet<FnId> = c.bodies.iter().map(|b| b.func).collect();
+        let mut refs: Vec<FnId> = Vec::new();
+        let mut op = |o: &Operand, refs: &mut Vec<FnId>| {
+            if let Operand::Const(k) = o {
+                if let ConstKind::FnAddr(f) | ConstKind::GenericFnAddr(f, _) = k.kind {
+                    refs.push(f);
+                }
+            }
+        };
+        // (a generic body's references are resolved per instance)
+        for b in c.bodies.iter().filter(|b| c.tcx.func(b.func).generics == 0) {
+            for bl in b.blocks.iter() {
+                for s in bl.stmts.iter() {
+                    if let StmtKind::Assign(_, rv) = &s.kind {
+                        match rv {
+                            Rvalue::Use(o) | Rvalue::Repeat(o, _) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) => op(o, &mut refs),
+                            Rvalue::Aggregate(_, os) => os.iter().for_each(|o| op(o, &mut refs)),
+                            _ => {}
+                        }
+                    }
+                }
+                if let TermKind::Call { func, args, .. } = &bl.term.kind {
+                    // (codegen's "a generic call reached codegen")
+                    assert!(!matches!(func, Callee::Generic(..) | Callee::Trait(..)), "{name}: a generic call in {}", c.tcx.func(b.func).symbol);
+                    if let Callee::Fn(f) = func {
+                        refs.push(*f);
+                    }
+                    args.iter().for_each(|o| op(o, &mut refs));
+                }
+            }
+        }
+        for f in refs {
+            let fd = c.tcx.func(f);
+            assert!(!fd.symbol.contains(".intrinsics."), "{name}: a reference to intrinsic {}", fd.symbol);
+            if fd.kind != crate::ty::FnKind::Extern {
+                assert!(have.contains(&f), "{name}: {} is referenced and has no body", fd.symbol);
+            }
+        }
+    }
+}
+
+/// rustc's tests/ui/pattern/complexity_limit.rs, without its unstable
+/// limit attribute (stable rustc then runs for minutes): 30 independent
+/// bool fields. rsc stops at its own limit with rustc's message.
+#[test]
+fn pattern_complexity_limit() {
+    let mut src = String::from("struct S {");
+    for i in 0..30 {
+        src.push_str(&format!(" f{:02}: bool,", i));
+    }
+    src.push_str(" }\nfn f(s: S) {\n    match s {\n");
+    for v in ["true", "false"] {
+        for i in 0..30 {
+            src.push_str(&format!("        S {{ f{:02}: {}, .. }} => {{}}\n", i, v));
+        }
+    }
+    src.push_str("    }\n}\nfn main() {}\n");
+    let (_, d) = run(&src);
+    let msgs: Vec<&str> = d.iter().map(|x| x.msg.as_str()).collect();
+    assert_eq!(msgs, ["reached pattern complexity limit"], "{}", show(&d));
+    assert_eq!(d[0].code, None);
+}
+
+#[test]
+fn const_generic_struct_errors() {
+    // a generic literal in a const takes its arguments from the declared
+    // type; a field of another type is still E0308
+    let pair = "struct Pair<T> { a: T, b: T }\n";
+    assert_eq!(codes(&std::format!("{pair}const C: Pair<u8> = Pair {{ a: 1u16, b: 2 }};\nfn main() {{ let _ = C.a; }}")), ["E0308"]);
+    assert_eq!(codes(&std::format!("{pair}const C: Option<Pair<u8>> = Some(Pair {{ a: 1, b: 2u32 }});\nfn main() {{ let _ = C; }}")), ["E0308"]);
+    assert_eq!(codes(&std::format!("{pair}const C: Pair<u8> = Pair {{ a: 1, b: 2 }};\nfn main() {{ let x: u8 = C.a + C.b; let _ = x; }}")), Vec::<String>::new());
+}
+
+#[test]
+fn trait_path_call_selects_impl() {
+    // `Ext::sw(self, ..)`: Self comes from the argument, then the trait's
+    // own argument from the one impl (or where-clause bound) for that Self
+    let ok = "trait Ext<T> { fn sw(&mut self, a: usize, b: usize); fn rev(&mut self); }
+impl<T> Ext<T> for [T] {
+    fn sw(&mut self, a: usize, b: usize) { let _ = (a, b); }
+    fn rev(&mut self) { let n = self.len(); for i in 0..n / 2 { Ext::sw(self, i, n - 1 - i); } }
+}
+trait Get<A> { fn get(&self) -> A; }
+struct S;
+impl Get<u8> for S { fn get(&self) -> u8 { 7 } }
+fn via<X: Get<u16>>(x: &X) -> u16 { Get::get(x) }
+fn main() { let mut a = [1, 2, 3]; a.rev(); let v: u8 = Get::get(&S); let _ = v; let _ = via::<S2>; }
+struct S2;
+impl Get<u16> for S2 { fn get(&self) -> u16 { 9 } }";
+    assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
+    // two impls for one Self: still ambiguous
+    let amb = "trait Get<A> { fn get(&self) -> A; }
+struct S;
+impl Get<u8> for S { fn get(&self) -> u8 { 7 } }
+impl Get<u16> for S { fn get(&self) -> u16 { 8 } }
+fn main() { let _ = Get::get(&S); }";
+    assert_eq!(codes(amb), ["E0282"]);
 }
