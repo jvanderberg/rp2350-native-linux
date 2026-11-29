@@ -8,56 +8,6 @@ fails, so the line gets removed (and the entry here). Line numbers are those
 of the files in `tests/borrowck/`; `rustc tests/ui/...` names the original
 for those not imported.
 
-## False rejects (sema's IR)
-
-### @-binding order (H)
-
-`rustc_pattern_bindings_after_at_bind_by_copy` (known): rsc says E0382 at
-67:25 and 76:28/76:40; rustc accepts.
-
-`x @ B { b, .. }` with `B` not Copy and its field type `C` Copy. The IR moves
-the whole value into `x` first and then copies `b` out of the moved place:
-
-```
-_5 = move (_1 as Some).0;     // x
-_6 = copy (_1 as Some).0.1;   // b: use after move
-```
-
-rustc binds the subpattern's bindings (copies, or borrows) before the
-by-value @-binding. Fix in `ir/build/matches.rs`: bind the subpattern first.
-`rustc_pattern_bindings_after_at_copy_and_move_mixed` (a MISS: rustc says
-E0382) probably has the same cause seen from the other side.
-
-### Match-guard fake borrows (H)
-
-`rustc_nll_match_guards_partially_borrow` (known; its code set happens to
-overlap rustc's, but per line):
-
-- rsc only (false rejects, in functions rustc accepts): E0510 at 15, 23, 80,
-  91; E0502 at 147, 160;
-- rustc only (missed): E0510 at 199, 215 (a mutable borrow of `x.0` in a
-  guard), 316, 327;
-- 227, 237: rsc E0510 where rustc says E0506.
-
-The contract (f50ebf0) has sema emit `_t = &fake scrutinee` before the first
-guard, unconditionally. rustc fake-borrows only the places the arm's
-patterns have tested before its guard (and their Deref prefixes, shallow):
-
-- `match q { _ if { q = 1; false } => (), _ => () }`: nothing is tested, no
-  fake borrow, accepted;
-- `let h = &mut s; match s { _ if { *h = !*h; false } => (), true => (),
-  false => () }`: `s` is not read until after that guard, accepted.
-
-So the fake borrows need to be per arm: the places tested on the way to
-that arm's guard.
-
-### Pattern complexity (H)
-
-`rustc tests/ui/pattern/complexity_limit.rs` (not imported: rustc rejects
-it): the release `rsc-host` does not finish (over 10 s; the importer now
-gives rsc 60 s). rustc stops with "reached pattern complexity limit"; sema's
-match lowering needs a limit of its own.
-
 ## Missed errors (sema's IR)
 
 ### Statics (E)
@@ -81,19 +31,6 @@ error); the lifetimes written in patterns (`Foo::<'static> { .. }`), UFCS
 paths (`A::<'a>::new`) and casts (`x as &'static u32`) reach borrowck only
 through `StmtKind::Ascribe`, which sema emits for `let` annotations only.
 
-### `let _ = place` emits nothing
-
-`rustc_match_privately_uninhabited_issue_137999` (a MISS: rustc says E0503
-at 26:30 and 37:11, both this). In `f2`, `let r = &mut *x; match x {
-Test::A(_, _) => {} _ => {} } let _ = r;`: the IR has no statement for
-`let _ = r;`, so `r` is dead before `discriminant((*_1))` is read and the
-loan has ended. rustc emits `PlaceMention(r)` there, a use for liveness
-(and no init or access check). In `f1`, `let _ = *r1;` likewise. With `let
-_u = *r1;` and `drop(r)` instead, rsc gives both of rustc's errors. Fix in
-sema: lower `let _ = PLACE;` (and `_ = PLACE;`) to `FakeRead(PLACE)`,
-which borrowck already treats that way (a use for liveness, no init check
-since 31398b9).
-
 ### No false edges between match arms
 
 `rustc_nll_match_cfg_fake_edges2` (a MISS: rustc says E0503 at 12:5, the
@@ -107,6 +44,13 @@ after the read of `y.1`. The IR has no FalseEdge terminator (`TermKind`
 would need one: a goto for code generation, both targets for borrowck); a
 contract change, then sema emits it in `ir/build/matches.rs`.
 
+The same gap, per line, in `rustc_nll_match_guards_partially_borrow` (its
+code set matches): rustc's E0510 at 316 and 327 (`match b { &_ => (), &_
+if { b = &true; false } => (), &b => () }`) is in a guard rsc never builds,
+because the first arm is irrefutable and the decision tree drops the arms
+after it. With false edges every arm, guard included, is lowered and
+reachable for borrowck.
+
 ## Sema crashes (E)
 
 In the debug build (IR validation); the release build compiles them anyway:
@@ -119,6 +63,14 @@ In the debug build (IR validation); the release build compiles them anyway:
   aggregate with the wrong number of fields".
 
 ## Borrowck's own
+
+- `rustc_pattern_bindings_after_at_copy_and_move_mixed` (a MISS: rustc says
+  E0382 at 16:9). `let a @ NC(b, c @ NC(d, e)) = NC(C, NC(C, C));`: the IR
+  is now rustc's order (`_9 = move _1.1; _10 = move _1;`, sema binds a
+  subpattern's bindings first), but `_1` is the initializer's temporary,
+  and `MovePaths::build` tracks a temporary only when it is dropped, so the
+  move of the partly moved `_1` isn't seen. With a variable (`let x = ..;
+  let a @ .. = x;`) rsc gives the E0382.
 
 - `rustc_borrowck_borrowck_assign_to_andmut_in_borrowed_loc` (known): rsc
   E0503, rustc E0503 and E0506 for `*y.pointer += 1` (y mutably borrowed).

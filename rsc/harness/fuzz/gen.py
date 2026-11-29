@@ -199,6 +199,7 @@ class Ctx:
         self.depth = 0
         self.budget = budget
         self.no_move = 0  # >0: no moves (format arguments, guards)
+        self.local_fns = []  # fn items in this body
 
     def fresh(self, p="v"):
         self.n += 1
@@ -758,13 +759,41 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         self.const_mode = True
         for i in range(self.r.randint(0, 4)):
             t = self.value_ty(1) if self.chance(0.6) else ("arr", self.scalar_ty(), self.r.randint(2, 40))
+            if not self.const_ok(t):
+                continue
             name = ("C%d" if self.chance(0.6) else "G%d") % i
             e = self.lit_expr(t, Env(), None, False) if not isinstance(t, str) else self.lit(t, False)
             self.global_src.append("%s %s: %s = %s;" % ("const" if name[0] == "C" else "static", name, self.p.rs(t), e))
             self.globals.append(Var(name, t, False, False))
+        # associated consts: impl S { const KN: T = ..; }, used as S::KN
+        for sname in sorted(self.p.structs):
+            if self.chance(0.3):
+                t = self.scalar_ty() if self.chance(0.7) else self.value_ty(1)
+                if not self.const_ok(t):
+                    continue
+                name = "K%d" % len(self.globals)
+                e = self.lit_expr(t, Env(), None, False) if not isinstance(t, str) else self.lit(t, False)
+                self.global_src += ["impl %s {" % sname, "    const %s: %s = %s;" % (name, self.p.rs(t), e), "}"]
+                self.globals.append(Var("%s::%s" % (sname, name), t, False, False))
         self.const_mode = False
         if self.global_src:
             self.global_src.append("")
+
+    def const_ok(self, t):
+        """No enum without a non-struct variant (struct variants are out of consts)."""
+        k = kind(t)
+        if k == "en":
+            return any(vk != "rec" for _, vk, _ in self.p.enums[t[1]]) and all(
+                self.const_ok(x) for _, vk, p in self.p.enums[t[1]] if vk != "rec" for _, x in p)
+        if k == "tup":
+            return all(self.const_ok(x) for x in t[1:])
+        if k in ("arr", "opt", "pair"):
+            return self.const_ok(t[1])
+        if k == "res":
+            return self.const_ok(t[1]) and self.const_ok(t[2])
+        if k == "st":
+            return all(self.const_ok(ft) for _, ft in self.p.structs[t[1]][1])
+        return True
 
     def emit_types(self):
         o = []
@@ -987,6 +1016,11 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             ts, fields = self.p.structs[t[1]]
             if ts:
                 return "%s(%s)" % (t[1], ", ".join(self.expr(ft, env, ctx, 3, False)[0] for _, ft in fields))
+            bases = [] if self.const_mode or len(fields) < 2 else [c for c, _ in self.places(env, t, ctx)]
+            if bases and self.chance(0.3):
+                # struct update: some fields, the rest from a place
+                some = [fd for fd in fields if self.chance(0.5)][:len(fields) - 1]
+                return "%s { %s..%s }" % (t[1], "".join("%s: %s, " % (f, self.expr(ft, env, ctx, 3, False)[0]) for f, ft in some), self.pick(bases))
             return "%s { %s }" % (t[1], ", ".join("%s: %s" % (f, self.expr(ft, env, ctx, 3, False)[0]) for f, ft in fields))
         if k == "en":
             return self.enum_lit(t, env, ctx)
@@ -1001,7 +1035,11 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         raise ValueError(t)
 
     def enum_lit(self, t, env, ctx):
-        vname, vk, payload = self.pick(self.p.enums[t[1]])
+        vs = self.p.enums[t[1]]
+        if self.const_mode:
+            # rsc: "an enum struct variant in a constant is not supported" (planned)
+            vs = [v for v in vs if v[1] != "rec"]
+        vname, vk, payload = self.pick(vs)
         if vk == "unit":
             return "%s::%s" % (t[1], vname)
         if vk == "tup":
@@ -1021,6 +1059,12 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             return self.lit_expr(t, env, ctx, suffix), False
         if is_nc(t):
             return self.nc_expr(t, env, ctx, d), True
+        if d < self.edepth - 1 and self.chance(0.03):
+            lab = ctx.fresh("'b")
+            cnd, co = self.bool_expr(env, ctx, d + 1)
+            a, ao = self.expr(t, env, ctx, d + 1, True)
+            b, bo = self.expr(t, env, ctx, d + 1, True)
+            return "(%s: { if %s { break %s %s; } %s })" % (lab, cnd, lab, a, b), co or ao or bo
         if self.m5 and d < self.edepth and self.chance(0.12):
             r = self.m5_expr(t, env, ctx, d)
             if r:
@@ -1053,7 +1097,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
 
     def callable(self):
         lim = 2e4 / max(1, self.cur_ctx.mult)
-        return [f for f in self.fns if f.cost < lim and self.cur_ctx.budget[0] + f.cost * self.cur_ctx.mult < self.cost_cap
+        return [f for f in self.fns + self.cur_ctx.local_fns if f.cost < lim and self.cur_ctx.budget[0] + f.cost * self.cur_ctx.mult < self.cost_cap
                 and self.cur_ctx.budget[1] + f.lines * self.cur_ctx.mult < self.line_cap]
 
     def int_expr(self, t, env, ctx, d, suffix):
@@ -1273,6 +1317,11 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             if vs:
                 v = self.pick(vs)
                 p, _, _ = self.pattern(v.ty, env, ctx, bind=False)
+                if self.chance(0.5):
+                    if self.chance(0.3):
+                        g, _ = self.guard(env, ctx, [])
+                        return "matches!(%s, %s if %s)" % (v.name, p, g), True
+                    return "matches!(%s, %s)" % (v.name, p), True
                 return "(match %s { %s => true, _ => false })" % (v.name, p), True
         return self.leaf("bool", env, ctx, True)
 
@@ -1473,6 +1522,9 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             p, b, _ = self.pattern(t[1], env, ctx, bind, d + 1)
             return "Some(%s)" % p, b, False
         if k == "res":
+            if bind and t[1] == t[2] and self.chance(0.2):
+                b = ctx.fresh("p")
+                return "Ok(%s) | Err(%s)" % (b, b), [Var(b, t[1], False, True)], True
             if self.chance(0.5):
                 p, b, _ = self.pattern(t[1], env, ctx, bind, d + 1)
                 return "Ok(%s)" % p, b, False
@@ -1705,7 +1757,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         c = self.wpick([(6, "let"), (4, "assign"), (3, "print"), (2, "if"), (0 if deep else 2, "for"),
                         (0 if deep else 1, "while"), (0 if deep else 1, "loop"), (2, "match"),
                         (1, "iflet"), (1, "letelse"), (2, "callstmt"), (1, "brk"), (1, "ret"), (1, "q"),
-                        (1, "assert"), (1, "slice_match")] +
+                        (1, "assert"), (1, "slice_match"), (0 if deep else 1, "whilelet"), (1 if ctx.depth == 0 else 0, "nested_fn")] +
                        ([(4, "nc_let"), (4, "nc_use")] if self.drop else []))
         try:
             m = getattr(self, "s_" + c)
@@ -1733,6 +1785,9 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             pat = self.irr_pat(t, ctx, binds, op, 0)
             for b in binds:
                 env.add(b)
+            if self.chance(0.2) and not pat.startswith("mut ") and pat != "_":
+                # through a reference: the bindings copy out of it
+                return ["%slet &%s: &%s = &%s;" % (pad, pat, self.p.rs(t), e)]
             return ["%slet %s: %s = %s;" % (pad, pat, self.p.rs(t), e)]
         annot = self.chance(0.8) or isinstance(t, str) and t not in ("i32", "f64", "bool", "char", "str")
         e, op = self.expr(t, env, ctx, 0, not annot)
@@ -1769,6 +1824,14 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         return ("mut " if mut else "") + name
 
     def s_assign(self, env, ctx, ind):
+        # no moves on the right: the place's root could be the one moved
+        ctx.no_move += 1
+        try:
+            return self._s_assign(env, ctx, ind)
+        finally:
+            ctx.no_move -= 1
+
+    def _s_assign(self, env, ctx, ind):
         pad = "    " * ind
         t = self.value_ty() if self.chance(0.3) else self.scalar_ty()
         ps = self.places(env, t, ctx, mutable=True)
@@ -1952,7 +2015,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             if c == 4 and t == "str":
                 return ":%s%d.%d" % (fa, w, self.r.randint(0, 6))
             return ":%s%d" % (fa, w)
-        return ":?"
+        return ":#?" if self.chance(0.1) else ":?"
 
     def s_if(self, env, ctx, ind):
         pad = "    " * ind
@@ -2054,6 +2117,36 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         # not parameter-derived: rustc's const lints see through a constant break value
         env.add(Var(v, t, False, False))
         return lines + body
+
+    def s_whilelet(self, env, ctx, ind):
+        """let mut oN = Some(K); while let Some(nM) = oN { oN = if nM == 0 { None } else { Some(nM - 1) }; .. }"""
+        pad = "    " * ind
+        o, n = ctx.fresh("o"), ctx.fresh("n")
+        k = self.r.randint(0, 5)
+        lab = self.loop_label(ctx)
+        lines = ["%slet mut %s: Option<u32> = Some(%d);" % (pad, o, k)]
+        head = "%s%swhile let Some(%s) = %s {" % (pad, (lab + ": ") if lab else "", n, o)
+        pre = ["%s    %s = if %s == 0 { None } else { Some(%s - 1) };" % (pad, o, n, n)]
+        return lines + self.loop_body(env, ctx, ind, head, k + 1, Var(n, "u32", False, False), lab, "while", pre=pre)
+
+    def s_nested_fn(self, env, ctx, ind):
+        """fn lN(params) -> T { expr } inside a body: an item, so it sees no locals."""
+        pad = "    " * ind
+        params = [("x%d" % i, self.scalar_ty()) for i in range(self.r.randint(1, 4))]
+        ret = self.scalar_ty()
+        name = ctx.fresh("l")
+        e2 = Env(self.globals)
+        for pn, pt in params:
+            e2.add(Var(pn, pt, False, True))
+        mult = ctx.mult
+        ctx.mult = 1
+        body, _ = self.expr(ret, e2, ctx, 0, False)
+        ctx.mult = mult
+        f = Fn(name, params, ret)
+        f.cost, f.lines = 4, 0
+        ctx.local_fns.append(f)
+        return ["%sfn %s(%s) -> %s {" % (pad, name, ", ".join("%s: %s" % (pn, pt) for pn, pt in params), ret),
+                "%s    %s" % (pad, body), "%s}" % pad]
 
     def s_brk(self, env, ctx, ind):
         pad = "    " * ind
@@ -2295,7 +2388,15 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         pad = "    " * ind
         if not self.chance(self.hazard * 10):
             return None
-        c = self.pick(["assert", "panic", "unreachable"])
+        c = self.pick(["assert", "panic", "unreachable", "assert_eq", "assert_ne"])
+        if c in ("assert_eq", "assert_ne"):
+            t = self.pick(list(INTS) + ["bool", "char"])
+            x = self.opaque_operand(t, env, ctx)
+            if not x:
+                return None
+            y, _ = self.expr(t, env, ctx, 1, True)
+            msg = self.pick(["", ', "values %d"' % self.r.randint(0, 99), ', "got {}", %s' % x])
+            return ["%s%s!(%s, %s%s);" % (pad, c, x, y, msg)]
         cnd, op = self.bool_expr(env, ctx, 1)
         if not op:
             return None
