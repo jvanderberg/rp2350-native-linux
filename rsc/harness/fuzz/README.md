@@ -191,7 +191,11 @@ on compound values and `&str`, `a.cmp(&b)` with `Ordering::X`,
 `.reverse()`, `.then(..)` and `.is_lt()` etc., `partial_cmp` (floats
 too), `max`/`min`/`clamp` and `std::cmp::max`/`min` on integers, a
 `match` on `cmp`, and with `--m5` generic `less<T: PartialOrd>`,
-`order<T: Ord>` and `top<T: Ord + Copy>`.
+`order<T: Ord>` and `top<T: Ord + Copy>`. Always with `--ord`: generic
+`largest<T: PartialOrd + Copy>(a, b)` and `largest_of(&[T])`, float
+`max`/`min` (which ignore a NaN), and `f32::NAN`/`f64::NAN` among the
+float literals (4%), so NaNs reach `partial_cmp`, `<` and the derived
+orderings of structs with float fields.
 
 Hand-reduced reproducers, where the reducer's `min.rs` still carries
 noise, are `repro.rs` beside it, with a comment saying what differs.

@@ -498,6 +498,9 @@ class Gen:
             o.append("    }")
             o.append("}")
             o.append("")
+        o.append("fn largest<T: PartialOrd + Copy>(a: T, b: T) -> T {\n    if a > b { a } else { b }\n}\n")
+        o.append("fn largest_of<T: PartialOrd + Copy>(xs: &[T]) -> T {\n    let mut m = xs[0];\n    for &x in xs {\n"
+                 "        if x > m {\n            m = x;\n        }\n    }\n    m\n}\n")
         if self.m5:
             o.append("fn less<T: PartialOrd>(a: &T, b: &T) -> bool {\n    a < b\n}\n")
             o.append("fn order<T: Ord>(a: &T, b: &T) -> i32 {\n    match a.cmp(b) {\n        Ordering::Less => -1,\n"
@@ -546,7 +549,12 @@ class Gen:
         a, ao = self.expr(t, env, ctx, d + 1, True)
         b, bo = self.expr(t, env, ctx, d + 1, True)
         c = self.wpick([(3, "maxmin"), (2, "std"), (2 if is_int(t) else 0, "clamp"), (2 if is_int(t) else 0, "match"),
-                        (1 if self.m5 else 0, "top")])
+                        (1 if self.m5 else 0, "top"), (2, "largest")])
+        if c == "largest":
+            arrs = [v.name for v in env.vars() if kind(v.ty) == "arr" and v.ty[1] == t and v.ty[2] > 0]
+            if arrs and self.chance(0.6):
+                return "largest_of(&%s)" % self.pick(arrs), True
+            return "largest(%s, %s)" % (a, b), ao or bo
         if c == "clamp":
             lo, hi = sorted([self.int_value(t), self.int_value(t)])
             return "(%s).clamp(%s, %s)" % (a, self.int_lit(t, lo), self.int_lit(t, hi)), ao
@@ -1190,6 +1198,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         return "-" + s if v < 0 else s
 
     def float_lit(self, t, suffix=True):
+        if self.ord and self.chance(0.04):
+            return "%s::NAN" % t  # partial_cmp gives None, every < false
         c = self.r.randint(0, 6)
         if c == 0:
             s = self.pick(["0.0", "-0.0", "1.0", "-1.0", "0.5", "0.1", "2.0", "100.0", "1e10", "1e-7",
@@ -1635,7 +1645,15 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         if self.wide and d <= 1 and self.chance(0.15):
             ops = [self.expr(t, env, ctx, d + 2, suffix) for _ in range(self.r.randint(6, 12))]
             return "(" + " + ".join(o for o, _ in ops) + ")", any(o for _, o in ops)
-        c = self.wpick([(5, "bin"), (2, "cast"), (1, "neg"), (1, "if"), (2, "call"), (1, "match")])
+        c = self.wpick([(5, "bin"), (2, "cast"), (1, "neg"), (1, "if"), (2, "call"), (1, "match"),
+                        (1 if self.ord else 0, "ordx")])
+        if c == "ordx":
+            # f64::max/min ignore a NaN; largest (PartialOrd) doesn't
+            a, ao = self.expr(t, env, ctx, d + 1, True)
+            b, bo = self.expr(t, env, ctx, d + 1, True)
+            if self.chance(0.5):
+                return "largest(%s, %s)" % (a, b), ao or bo
+            return "(%s).%s(%s)" % (a, self.pick(["max", "min"]), b), ao or bo
         if c == "call":
             r = self.call_expr(t, env, ctx, d)
             if r:
