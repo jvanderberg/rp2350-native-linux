@@ -255,6 +255,35 @@ pub enum DataDef {
     Spec { fill: u32, width: u32, precision: u32, flags: u8, align: u8, ty: u8 },
     /// A data symbol defined elsewhere (`rs_stdout`, `rs_spec_display`).
     Extern(String),
+    /// A `static`'s value, laid out by code generation at `ty` (the same
+    /// field offsets and enum encoding as an aggregate of that type).
+    /// Read-only: the subset has no interior mutability, and `static mut`
+    /// is not supported. Code refers to it as `ConstKind::DataAddr`, typed
+    /// `&'static ty`; a use of the static is the place `*_t` (rustc's
+    /// `*&STATIC`).
+    Static { ty: TyId, val: DataVal },
+}
+
+/// The value of a `static` (DataDef::Static), by its type's structure.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DataVal {
+    /// An integer, bool (0/1) or char, as the bits of its type.
+    Int(u64),
+    /// The bits of an f32 (low 32) or f64.
+    Float(u64),
+    /// A zero-sized value.
+    Zst,
+    /// A `&str` (or `&[u8]`): a fat pointer to `DataDef::Bytes`.
+    Str(DataId),
+    /// A reference: the address of another data item (`static A: &u32 =
+    /// &B;`). A reference to a slice (`static S: &[u8] = &[1, 2];`) is
+    /// `Agg([Ref(d), Int(len)])`, `d` being the array's own `Static`.
+    Ref(DataId),
+    /// A tuple, array or struct, by field (or element).
+    Agg(Vec<DataVal>),
+    /// An enum variant and its fields; its discriminant, niche and layout
+    /// are code generation's.
+    Variant(u32, Vec<DataVal>),
 }
 
 /// A source file, for panic locations and diagnostics.

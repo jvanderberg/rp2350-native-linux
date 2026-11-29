@@ -433,6 +433,42 @@ impl<'a> Printer<'a> {
                 self.s(")");
             }
             DataDef::Extern(name) => self.s(&name),
+            DataDef::Static { ty, val } => {
+                self.s("static ");
+                self.ty(ty);
+                self.s(" = ");
+                self.data_val(&val);
+            }
+        }
+    }
+
+    fn data_val(&mut self, v: &crate::ty::DataVal) {
+        use crate::ty::DataVal;
+        match v {
+            DataVal::Int(x) | DataVal::Float(x) => {
+                self.s("0x");
+                self.hex(*x);
+            }
+            DataVal::Zst => self.s("zst"),
+            DataVal::Str(d) => self.data(*d),
+            DataVal::Ref(d) => {
+                self.s("&data");
+                self.s(&num(d.0 as u64));
+            }
+            DataVal::Agg(xs) | DataVal::Variant(_, xs) => {
+                if let DataVal::Variant(n, _) = v {
+                    self.s("variant ");
+                    self.s(&num(*n as u64));
+                }
+                self.s("(");
+                for (i, x) in xs.iter().enumerate() {
+                    if i > 0 {
+                        self.s(", ");
+                    }
+                    self.data_val(x);
+                }
+                self.s(")");
+            }
         }
     }
 
