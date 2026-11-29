@@ -339,6 +339,14 @@ fn addressed(cx: &Cx, body: &Body) -> Vec<bool> {
     a
 }
 
+/// The leaves in [lo, hi), at offsets from lo.
+fn window(ls: &[Leaf], lo: u32, hi: u32) -> Lv {
+    ls.iter()
+        .filter(|lf| lf.off >= lo && lf.off < hi)
+        .map(|&lf| Leaf { off: lf.off - lo, ..lf })
+        .collect()
+}
+
 /// A struct, enum, tuple or array: its words may hold padding.
 fn is_agg(cx: &Cx, t: TyId) -> bool {
     matches!(cx.tcx.kind(t), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..))
@@ -947,16 +955,7 @@ impl<'a, 't> Sel<'a, 't> {
                 if k0 == 0 {
                     Pl::Regs(ls.clone())
                 } else {
-                    Pl::Regs(
-                        ls.iter()
-                            .copied()
-                            .filter(|lf| lf.off >= lo && lf.off < hi)
-                            .map(|mut lf| {
-                                lf.off -= lo;
-                                lf
-                            })
-                            .collect(),
-                    )
+                    Pl::Regs(window(&ls, lo, hi))
                 }
             }
             Some(Some(Home::Mem(b))) => Pl::Mem { base: *b, off: 0, ty, v: None },
@@ -974,16 +973,7 @@ impl<'a, 't> Sel<'a, 't> {
                     let fs = self.l(ft).size;
                     ty = ft;
                     var = None;
-                    Pl::Regs(
-                        ls.iter()
-                            .copied()
-                            .filter(|lf| lf.off >= fo && lf.off < fo + fs)
-                            .map(|mut lf| {
-                                lf.off -= fo;
-                                lf
-                            })
-                            .collect(),
-                    )
+                    Pl::Regs(window(&ls, fo, fo + fs))
                 }
                 (Pl::Regs(ls), Proj::Downcast(d)) => {
                     var = Some(d);
