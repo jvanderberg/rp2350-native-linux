@@ -2475,6 +2475,15 @@ fn fn_param_patterns() {
     assert_eq!(codes("fn f((a, b): u8) -> u8 { a }\nfn main() {}").first().map(|s| s.as_str()), Some("E0308"));
 }
 
+/// G83: `#[cfg]` on items and statements is evaluated: `cfg(test)` and
+/// `cfg(not(test))` twins are not E0428, a test module isn't checked.
+#[test]
+fn cfg_items() {
+    let ok = "#[cfg(test)]\nfn f() -> u8 { 1 }\n#[cfg(not(test))]\nfn f() -> u8 { 2 }\n#[cfg(test)]\nmod tests { fn t() { nope(); } }\nfn main() { #[cfg(windows)]\nlet x = 1u8;\n#[cfg(unix)]\nlet x = 2u8;\nlet _ = f() + x; }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    assert_eq!(codes("#[cfg(unix)]\nfn f() {}\n#[cfg(target_os = \"linux\")]\nfn f() {}\nfn main() {}"), ["E0428"]);
+}
+
 /// `as` between an integer and a thin raw pointer, both ways; a fat one
 /// (`*const [u8]`) is E0606, as in rustc.
 #[test]
