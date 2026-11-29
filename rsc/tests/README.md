@@ -85,6 +85,15 @@ borrows held by a struct, slices handed out by a tokenizer struct,
 `generic_copy_param_ok` and `err_generic_param_moved_twice` (M5) are
 borrowck on a generic body: a `T: Copy` value used twice is copied, a
 plain `T` is moved.
+`rustc_*` programs come from rustc's own UI tests (rust-lang/rust at the
+pinned toolchain's commit, MIT/Apache-2.0), imported by
+`harness/import-rustc-tests.py` from a checkout made by
+`harness/fetch-rustc-tests.sh` (`tests/ui/borrowck`, `nll`, `moves`,
+`regions`, `lifetimes`, `pattern`, `mir` and other directories of plain
+programs): those rsc's subset can express, with rustc's `//@` directives
+and `//~` annotations removed, blessed against the oracle. Re-running the
+import rewrites them all; its report (`target/rustc-import/report.txt`)
+lists what was skipped and why.
 `stress_1k.rs` is a generated 1,000-line, function-heavy accepted program
 for borrowck's time and memory (`cargo test --release --lib
 borrowck::tests::measure_files -- --ignored --nocapture`).

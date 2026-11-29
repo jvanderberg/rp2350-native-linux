@@ -454,6 +454,7 @@ impl<'a> Printer<'a> {
             BinOp::Le => "Le",
             BinOp::Gt => "Gt",
             BinOp::Ge => "Ge",
+            BinOp::Offset => "Offset",
         }
     }
 
@@ -510,13 +511,25 @@ impl<'a> Printer<'a> {
                     CastKind::PtrToPtr => " (PtrToPtr)",
                 });
             }
+            Rvalue::Aggregate(AggKind::FatPtr(t), ops) => {
+                // as rustc's MIR: `*const [T] from (data, len)`
+                self.ty(*t);
+                self.s(" from (");
+                for (i, o) in ops.iter().enumerate() {
+                    if i > 0 {
+                        self.s(", ");
+                    }
+                    self.operand(b, o);
+                }
+                self.s(")");
+            }
             Rvalue::Aggregate(k, ops) => {
                 let (open, close) = match k {
                     AggKind::Tuple => {
                         self.s("(");
                         ("", ")")
                     }
-                    AggKind::Array(_) => {
+                    AggKind::Array(_) | AggKind::FatPtr(_) => {
                         self.s("[");
                         ("", "]")
                     }
@@ -579,6 +592,15 @@ impl<'a> Printer<'a> {
                 self.s("..");
                 self.operand(b, y);
                 self.s("]");
+            }
+            // as rustc's MIR
+            Rvalue::NullaryOp(k, t) => {
+                self.s(match k {
+                    NullOp::SizeOf => "SizeOf(",
+                    NullOp::AlignOf => "AlignOf(",
+                });
+                self.ty(*t);
+                self.s(")");
             }
         }
     }

@@ -60,6 +60,7 @@ fn mem(b: &Body) -> usize {
                     Rvalue::BinOp(_, x, y) | Rvalue::CheckedBinOp(_, x, y) => op(x) + op(y),
                     Rvalue::Aggregate(_, os) => os.capacity() * size_of::<Operand>() + os.iter().map(op).sum::<usize>(),
                     Rvalue::Subslice(_, q, x, y) => place(q) + op(x) + op(y),
+                    Rvalue::NullaryOp(..) => 0,
                 };
             }
         }

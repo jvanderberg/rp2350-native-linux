@@ -23,7 +23,7 @@ use crate::ir::*;
 use crate::syntax::ast::Sp;
 use crate::ty::TyId;
 
-const BINOPS: [BinOp; 16] = [
+const BINOPS: [BinOp; 17] = [
     BinOp::Add,
     BinOp::Sub,
     BinOp::Mul,
@@ -40,6 +40,7 @@ const BINOPS: [BinOp; 16] = [
     BinOp::Le,
     BinOp::Gt,
     BinOp::Ge,
+    BinOp::Offset,
 ];
 const CASTS: [CastKind; 7] =
     [CastKind::IntToInt, CastKind::IntToFloat, CastKind::FloatToInt, CastKind::FloatToFloat, CastKind::Unsize, CastKind::FnToPtr, CastKind::PtrToPtr];
@@ -68,6 +69,9 @@ const RV_ADT: u8 = 13;
 const RV_DISCR: u8 = 14;
 const RV_LEN: u8 = 15;
 const RV_SUBSLICE: u8 = 16; // + borrow kind: 16..=19
+const RV_SIZEOF: u8 = 20;
+const RV_ALIGNOF: u8 = 21;
+const RV_FATPTR: u8 = 22;
 // other statements
 const ST_LIVE: u8 = 32;
 const ST_DEAD: u8 = 33;
@@ -218,6 +222,9 @@ impl Enc<'_> {
                     Rvalue::Discriminant(_) => self.byte(RV_DISCR),
                     Rvalue::Len(_) => self.byte(RV_LEN),
                     Rvalue::Subslice(bk, ..) => self.byte(RV_SUBSLICE + borrow(*bk)),
+                    Rvalue::NullaryOp(NullOp::SizeOf, _) => self.byte(RV_SIZEOF),
+                    Rvalue::NullaryOp(NullOp::AlignOf, _) => self.byte(RV_ALIGNOF),
+                    Rvalue::Aggregate(AggKind::FatPtr(_), _) => self.byte(RV_FATPTR),
                 }
                 self.place(p);
                 match rv {
@@ -237,10 +244,11 @@ impl Enc<'_> {
                         self.op(o);
                         self.u(t.0 as u64);
                     }
+                    Rvalue::NullaryOp(_, t) => self.u(t.0 as u64),
                     Rvalue::Aggregate(a, os) => {
                         match a {
                             AggKind::Tuple => {}
-                            AggKind::Array(t) => self.u(t.0 as u64),
+                            AggKind::Array(t) | AggKind::FatPtr(t) => self.u(t.0 as u64),
                             AggKind::Adt(d, v, ts) => {
                                 self.u(d.0 as u64);
                                 self.u(*v as u64);
@@ -504,7 +512,7 @@ impl Dec<'_, '_> {
                 StmtKind::Ascribe(l, rs)
             }
             ST_NOP => StmtKind::Nop,
-            0..=19 => {
+            0..=22 => {
                 let p = self.place()?;
                 let rv = match t {
                     RV_USE => Rvalue::Use(self.op()?),
@@ -542,6 +550,12 @@ impl Dec<'_, '_> {
                     }
                     RV_DISCR => Rvalue::Discriminant(self.place()?),
                     RV_LEN => Rvalue::Len(self.place()?),
+                    RV_SIZEOF => Rvalue::NullaryOp(NullOp::SizeOf, self.ty()?),
+                    RV_ALIGNOF => Rvalue::NullaryOp(NullOp::AlignOf, self.ty()?),
+                    RV_FATPTR => {
+                        let t = self.ty()?;
+                        Rvalue::Aggregate(AggKind::FatPtr(t), self.ops()?)
+                    }
                     _ => {
                         let q = self.place()?;
                         let (a, b) = (self.op()?, self.op()?);
