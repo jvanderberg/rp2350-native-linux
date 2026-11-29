@@ -1,0 +1,39 @@
+program 0: 20 ops
+1
+2
+6
+24
+120
+720
+5040
+40320
+362880
+3628800
+  ok after 159 steps, stack []
+program 1: 24 ops
+Hi
+0
+1
+1
+2
+3
+5
+8
+13
+21
+34
+55
+89
+144
+233
+377
+  ok after 219 steps, stack [610, 987]
+program 2: 3 ops
+  error DivByZero(3) after 3 steps
+program 3: assembly failed: line 2: unknown op `frob`
+program 4: assembly failed: undefined label `nowhere`
+program 5: assembly failed: line 2: bad argument `99`
+program 6: 1 ops
+  error StepLimit after 100001 steps
+program 7: 1 ops
+  error StackUnderflow(1) after 1 steps

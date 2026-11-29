@@ -1,0 +1,16 @@
+    [D]
+[N] [C]     [Q]
+[Z] [M] [P] [R]
+ 1   2   3   4 
+
+line 6: skipped Shape("jump 1 from 1 to 2")
+line 7: skipped Number("x")
+6 moves, 10 crates moved in all
+part 1: CRNZ
+part 2: MQND
+    [Q] [N]
+    [R] [Z]
+[M] [C] [P] [D]
+ 1   2   3   4 
+monkeys, 20 rounds: [105, 101, 95, 7] business 10605
+monkeys, 1000 rounds: [5204, 5192, 4792, 199] business 27019168

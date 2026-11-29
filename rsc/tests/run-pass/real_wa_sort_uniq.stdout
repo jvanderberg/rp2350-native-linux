@@ -1,0 +1,54 @@
+== sort (10)
+Apple 3 pink
+Cherry 7.5 dark
+apple 3 red
+apple 30 green
+banana 12 green
+banana 12 yellow
+banana 9
+date -2 brown
+elderberry 0.25 black
+fig 100
+== sort -f (10)
+Apple 3 pink
+apple 3 red
+apple 30 green
+banana 12 green
+banana 12 yellow
+banana 9
+Cherry 7.5 dark
+date -2 brown
+elderberry 0.25 black
+fig 100
+== sort -n -k 2 (10)
+date -2 brown
+elderberry 0.25 black
+Apple 3 pink
+apple 3 red
+Cherry 7.5 dark
+banana 9
+banana 12 green
+banana 12 yellow
+apple 30 green
+fig 100
+== sort -rn -k 2 -u (8)
+fig 100
+apple 30 green
+banana 12 yellow
+banana 9
+Cherry 7.5 dark
+apple 3 red
+elderberry 0.25 black
+date -2 brown
+== sort | uniq -c | sort -rn
+      3 banana
+      2 apple
+      1 Apple
+      1 Cherry
+      1 date
+      1 elderberry
+      1 fig
+== uniq -d: ["banana", "apple"]
+longest "elderberry", shortest "fig"
+distinct field-2 numbers: [-2.0, 0.25, 3.0, 7.5, 9.0, 12.0, 30.0, 100.0]
+sum 159.75, max 100.0

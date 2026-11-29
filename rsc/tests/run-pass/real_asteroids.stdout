@@ -1,0 +1,80 @@
+frame 1000:
+| SCORE 004790   WAVE 3   BEST 004790   SHIPS ^^^            |
+|@@@@@@@@@                                           OOOOO   |
+|@@@@@@@@@                                                   |
+|                                           *                |
+|                                         00000              |
+|                                       * 00000*             |
+|                                         00000              |
+|                                   *     OOOOO..+           |
+|                                                   *        |
+|                                               00000  '     |
+|                              /               *00o00        |
+|                                               0o000@@@@    |
+|                                               @@@@@@@@@    |
+|@@                                             @@@@@@@@@@@@@|
+|@@                                             @@@@@@@@@@@@@|
+|@@                                             @@@@@@@@@@@@@|
+|@@                                                   @@@@@@@|
+|@@@@@@@@@                                            @@@@@@@|
+|@@@@@@@@@                                           OOOOO   |
+|@@@@@@@@@                                           OOOOO   |
+
+frame 2000:
+| SCORE 012850   WAVE 5   BEST 012850   SHIPS ^^^            |
+|OO            oO00000                                    OOO|
+|               O00000                                       |
+|               O00000                                       |
+|                                           o                |
+|                                                            |
+|                                                            |
+|                                                            |
+|                           o     o                          |
+|                    o      +,                               |
+|O    o                                          o       OOOO|
+|O          o                 /                          OOOO|
+|O  00000        OOOOO              o                    OOOO|
+|   00000        OOOOO         *                             |
+|   00000        OOOOO                                       |
+|                                                            |
+|                              *                             |
+|         00000                                              |
+|OO    o  00000                                           OOO|
+|OO       00000                *                          OOO|
+
+frame 3000:
+| SCORE 020600   WAVE 7   BEST 020600   SHIPS ^^^^^          |
+|                                     @@@@@@@@@              |
+|@@@@@@@@@                      *                            |
+|@@@@@@@@@                                                @@@|
+|@@@@@@@@@                          *                     @@@|
+|@@@@@@@@@                                                @@@|
+|@@@@@@@@@                                                @@@|
+|@@@@@@                                        @@@@@@@@@  @@@|
+|                                      @@@@@@@@@@@@@@@@@     |
+|                                      @@@@@@@@@@@@@@@@@     |
+|                           @@@@@@@@@@@@@@@@@@@@@@@@@@@@     |
+|           v               @@@@@@@@@@@@@@@@@@@@@@@@@@@@     |
+|                           @@@@@@@@@@@@@@@@@@@@             |
+|           ,.              @@@@@@@@@@@@@@@@@                |
+|           *,              @@@@@@@@@@@@@@@@@                |
+|         .                     @@@@@@@@@                    |
+|                               @@@@@@@@@@@@@@@              |
+|                                     @@@@@@@@@              |
+|            o                        @@@@@@@@@              |
+|                        o            @@@@@@@@@              |
+
+frame 0: wave 1 with 4 rocks
+frame 402: wave 2 with 5 rocks
+frame 978: wave 3 with 6 rocks
+frame 1023: extra ship (4)
+frame 1357: wave 4 with 7 rocks
+frame 1454: ship lost, 3 left, score 8450
+frame 1603: extra ship (4)
+frame 1804: wave 5 with 8 rocks
+frame 1930: ship lost, 3 left, score 12430
+frame 2167: extra ship (4)
+frame 2300: wave 6 with 9 rocks
+frame 2781: extra ship (5)
+frame 2957: wave 7 with 9 rocks
+after 3000 frames: Play, score 20600, wave 7, 10 rocks, 3 shots, 5 particles
