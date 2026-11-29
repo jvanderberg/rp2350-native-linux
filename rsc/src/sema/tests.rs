@@ -2406,6 +2406,14 @@ fn glob_struct_variant() {
     assert!(codes(shadow).is_empty(), "{:?}", codes(shadow));
 }
 
+/// G49: an unmet bound on a known type that leaves its associated type
+/// unknown is E0277 (rustc's), not E0282; a plain unknown stays E0282.
+#[test]
+fn unmet_bound_over_annotations() {
+    assert_eq!(codes("struct S;\nfn main() { let x: S = \"2\".parse().unwrap(); let _ = x; }"), ["E0277"]);
+    assert_eq!(codes("fn main() { let v = Vec::new(); let _ = v.len(); }"), ["E0282"]);
+}
+
 /// `as` between an integer and a thin raw pointer, both ways; a fat one
 /// (`*const [u8]`) is E0606, as in rustc.
 #[test]

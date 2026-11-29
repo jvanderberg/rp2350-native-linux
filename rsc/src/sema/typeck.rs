@@ -599,7 +599,10 @@ impl<'a> Ck<'a> {
                 self.t.margs[i].1[j] = self.inf.resolve(&mut self.s.tcx, t, fallback);
             }
         }
-        if let Some(sp) = unresolved {
+        // (G49: an unmet bound on a known type, whose associated type was
+        // left unknown, is rustc's E0277: `"2.5".parse::<f64>()` without
+        // `FromStr for f64`)
+        if let Some(sp) = unresolved.filter(|_| !self.known_unmet()) {
             self.err(sp, "E0282", String::from("type annotations needed"));
         }
         if !had_errors && unresolved.is_none() {
@@ -3765,6 +3768,25 @@ impl<'a> Ck<'a> {
     }
 
     /// The obligations, their types now known (E0277).
+    /// Reports the obligations whose type and written arguments are known
+    /// and don't hold; whether there was one.
+    #[inline(never)]
+    fn known_unmet(&mut self) -> bool {
+        let mut any = false;
+        for (sp, t, tr, args) in self.obligs.clone() {
+            let d = (self.s.traits.get(tr as usize).map_or(0, |x| x.declared) as usize).min(args.len());
+            if tr == super::traits::COPY || [t].iter().chain(&args[..d]).any(|&x| self.inf.has_vars(&self.s.tcx, x)) {
+                continue;
+            }
+            let (t, pre): (TyId, Vec<TyId>) = (self.inf.resolve(&mut self.s.tcx, t, t), args[..d].iter().map(|&a| self.inf.resolve(&mut self.s.tcx, a, a)).collect());
+            if [t].iter().chain(&pre).all(|&x| !self.s.mentions_pending(x)) && !self.s.implements(t, tr, &pre, &self.env, self.copy) {
+                self.s.unmet_bound(self.file, sp, t, tr, &pre);
+                any = true;
+            }
+        }
+        any
+    }
+
     fn check_obligations(&mut self) {
         let obligs = core::mem::take(&mut self.obligs);
         let fallback = self.s.p.unit;
