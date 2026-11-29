@@ -332,10 +332,11 @@ impl<K: Eq + Hash, V> HashMap<K, V> {
     }
 }
 
-/// `map[&k]`: panics when `k` isn't there (rustc's message; its location
-/// is inside std there, the caller's `[` here).
+/// `map[&k]`: panics at the caller's index when `k` isn't there (rustc's
+/// message; #[track_caller] as std's).
 impl<K: Eq + Hash + Borrow<Q>, Q: ?Sized + Eq + Hash, V> Index<&Q> for HashMap<K, V> {
     type Output = V;
+    #[track_caller]
     fn index(&self, key: &Q) -> &V {
         match self.get(key) {
             Some(v) => v,

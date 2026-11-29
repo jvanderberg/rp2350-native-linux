@@ -285,6 +285,7 @@ fn div_raw(a: u64, b: u64, sh: u32, rem: bool) -> u64 {
 }
 
 /// rustc's panics for `/` and `%` (its overflow checks, in core).
+#[track_caller]
 fn check_div(a: u64, b: u64, sh: u32, rem: bool) {
     if b == 0 {
         if rem {
@@ -413,6 +414,8 @@ pub trait IntExt: Sized {
     }
 
     /// rustc's: `self / rhs`, rounded so the remainder is non-negative.
+    /// #[track_caller] as core's, down to check_div's panic.
+    #[track_caller]
     fn div_euclid(self, rhs: Self) -> Self {
         let (a, b, sh) = (self.__rsc_raw(), rhs.__rsc_raw(), Self::__rsc_shape());
         check_div(a, b, sh, false);
@@ -424,6 +427,7 @@ pub trait IntExt: Sized {
         Self::__rsc_from_raw(q)
     }
 
+    #[track_caller]
     fn rem_euclid(self, rhs: Self) -> Self {
         let (a, b, sh) = (self.__rsc_raw(), rhs.__rsc_raw(), Self::__rsc_shape());
         check_div(a, b, sh, true);
