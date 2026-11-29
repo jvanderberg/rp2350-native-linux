@@ -3739,6 +3739,16 @@ impl<'a> Ck<'a> {
                 }
                 tried[k] = true;
                 k += 1;
+                // an array's IntoIterator is its equivalent's (G3a): `[{integer}; 3]`
+                // as `Vec<{integer}>`
+                if Some(tr) == self.s.iter_lang[2] {
+                    if let Some(e) = self.array_equiv(st) {
+                        list.push((e, tr, args));
+                        tried.push(false);
+                        progress = true;
+                        continue;
+                    }
+                }
                 // `C: FnOnce<A, O>` of a callable: its signature
                 if self.s.fn_kind(tr).is_some() {
                     if let Some((ps, r)) = self.fn_sig_of(st) {
@@ -3928,6 +3938,9 @@ impl<'a> Ck<'a> {
                     break;
                 }
             }
+            if !hit && Some(tr) == self.s.iter_lang[2] {
+                hit = self.array_equiv(st).is_some();
+            }
             let cmp = self.s.is_cmp_trait(tr);
             let known = cmp || Some(tr) == self.s.clone_trait || Some(tr) == self.s.default_trait || self.s.op_k(tr).is_some() || Some(tr) == self.s.hash_lang[0];
             let mut hint = None;
@@ -3955,6 +3968,18 @@ impl<'a> Ck<'a> {
     }
 
     /// Whether `t` is an ADT deriving `tr` (Clone or a comparison trait).
+    /// Sema::array_iter of `t`, its referent resolved as far as known.
+    fn array_equiv(&mut self, t: TyId) -> Option<TyId> {
+        let t = match self.kind_of(t)? {
+            TyKind::Ref(m, a) => {
+                let a = self.sh(a);
+                self.mk(TyKind::Ref(m, a))
+            }
+            _ => self.sh(t),
+        };
+        self.s.array_iter(t)
+    }
+
     fn derived_head(&self, tr: u32, t: TyId) -> bool {
         let Some(TyKind::Adt(a, _)) = self.kind_of(t) else { return false };
         let info = &self.s.adtinfo[a.0 as usize];

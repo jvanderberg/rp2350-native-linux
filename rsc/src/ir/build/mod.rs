@@ -18,7 +18,7 @@ mod matches;
 mod ord;
 
 pub use clone::{clone_fn, default_fn, from_fn, hash_fn, op_fn};
-pub use closure::{fn_call_decl, once_shim};
+pub use closure::{array_iter_fn, fn_call_decl, once_shim};
 pub use eq::eq_fn;
 pub use ord::cmp_fn;
 pub use drop::{drop_glue, drops_to_calls};

@@ -2327,6 +2327,17 @@ fn ref_to_ptr_coercion() {
     }
 }
 
+/// G3a: an array's IntoIterator, by value (Item T) and by reference
+/// (Item `&T`, `&mut T`), in `for`, a method call and a generic bound.
+#[test]
+fn array_into_iter() {
+    let ok = "fn n<I: IntoIterator<Item = u8>>(_: I) {}\nfn main() { for x in [1u8] { let _: u8 = x; } let a = [2u8]; for x in &a { let _: &u8 = x; } let mut b = [3u8]; for x in &mut b { let _: &mut u8 = x; } let _: Option<u8> = a.into_iter().next(); n([4]); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    for s in ["fn main() { for x in [1u8] { let _: &u8 = x; } }", "fn main() { let a = [1u8]; for x in &a { let _: u8 = x; } }"] {
+        assert_eq!(codes(s), ["E0308"], "{}", s);
+    }
+}
+
 /// `as` between an integer and a thin raw pointer, both ways; a fat one
 /// (`*const [u8]`) is E0606, as in rustc.
 #[test]

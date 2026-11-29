@@ -352,6 +352,13 @@ impl Sema {
         if Some(tr) == self.from_trait && args.len() == 1 && lossless(&self.tcx, args[0], ty) {
             return Some(Sel::Builtin);
         }
+        // an array's, by value or reference (G3a), its Item and IntoIter
+        // its equivalent's (project)
+        if Some(tr) == self.iter_lang[2] {
+            if let Some(e) = self.array_iter(ty) {
+                return self.select_depth(e, tr, args, env, copy, depth + 1).map(|_| Sel::Builtin);
+            }
+        }
         if self.is_cmp_trait(tr) && (self.traits[tr as usize].generics == 0 || args == [ty]) && self.eq_builtin(ty, tr, env, copy, depth) {
             return Some(Sel::Builtin);
         }
@@ -506,6 +513,10 @@ impl Sema {
             }
             // a compiler-known operator's Output
             Sel::Builtin if self.op_k(tr).is_some() => Some(ty),
+            Sel::Builtin if Some(tr) == self.iter_lang[2] => {
+                let e = self.array_iter(ty)?;
+                self.project_depth(e, tr, pre, pos, env, depth + 1)
+            }
             // a callable's Output
             Sel::Builtin => self.fn_kind(tr).and_then(|b| self.fn_sig(ty, b, env, 0, depth)).map(|x| x.1),
             _ => None,
@@ -639,6 +650,7 @@ impl Sema {
             Sel::Builtin if Some(tr) == self.clone_trait => Some((crate::ir::build::clone_fn(self, self_ty), Vec::new())),
             Sel::Builtin if Some(tr) == self.hash_lang[0] => Some((crate::ir::build::hash_fn(self, self_ty, *own.first()?), Vec::new())),
             Sel::Builtin if Some(tr) == self.from_trait => Some((crate::ir::build::from_fn(self, targs[0], self_ty), Vec::new())),
+            Sel::Builtin if Some(tr) == self.iter_lang[2] => Some((crate::ir::build::array_iter_fn(self, self_ty)?, Vec::new())),
             Sel::Builtin if Some(tr) == self.default_trait => Some((crate::ir::build::default_fn(self, self_ty), Vec::new())),
             // `eq`: `rs.eq.N`; `ne`: the default body
             Sel::Builtin if Some(tr) == self.peq_trait && item == 0 => Some((crate::ir::build::eq_fn(self, self_ty), Vec::new())),
