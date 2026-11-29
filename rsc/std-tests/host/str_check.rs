@@ -195,7 +195,10 @@ fn main() {
             Err(e) => Err((format!("{}", e), format!("{:?}", e), e.as_bytes().to_vec(), e.into_bytes())),
         };
         assert_eq!(a, b, "String::from_utf8 {:?}", v);
-        n += 2;
+        let a = stdlite::string::String::from_utf8_lossy(v);
+        let b = String::from_utf8_lossy(v).into_owned();
+        assert_eq!((a.as_str(), a.capacity()), (b.as_str(), b.capacity()), "from_utf8_lossy {:?}", v);
+        n += 3;
     }
     println!("str_check: {} cases", n);
 }

@@ -147,6 +147,31 @@ impl String {
         }
     }
 
+    /// alloc's, but a String where rustc's is a `Cow<str>` (rsc has no
+    /// Cow yet): each maximal invalid subpart becomes U+FFFD, and the
+    /// capacity is `v.len()` (rustc's `into_owned()`'s).
+    pub fn from_utf8_lossy(v: &[u8]) -> String {
+        let mut res = String::with_capacity(v.len());
+        let mut rest = v;
+        loop {
+            match utf8_error(rest) {
+                None => {
+                    res.vec.extend_from_slice(rest);
+                    return res;
+                }
+                Some(e) => {
+                    let ok = e.valid_up_to();
+                    res.vec.extend_from_slice(&rest[..ok]);
+                    res.push_str("\u{FFFD}");
+                    match e.error_len() {
+                        Some(n) => rest = &rest[ok + n..],
+                        None => return res,
+                    }
+                }
+            }
+        }
+    }
+
     pub fn push_str(&mut self, s: &str) {
         self.vec.extend_from_slice(s.as_bytes())
     }

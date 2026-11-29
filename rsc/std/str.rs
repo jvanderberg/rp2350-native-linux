@@ -713,117 +713,103 @@ impl<'a, P: Pattern> Iterator for SplitN<'a, P> {
 
 /// The methods forward to the free functions above, which std-lite calls
 /// directly (under rustc, str's inherent methods would shadow these).
-pub trait StrExt {
-    fn is_char_boundary(&self, index: usize) -> bool;
-    fn starts_with<P: Pattern>(&self, pat: P) -> bool;
-    fn ends_with<P: Pattern>(&self, pat: P) -> bool;
-    fn find<P: Pattern>(&self, pat: P) -> Option<usize>;
-    fn rfind<P: Pattern>(&self, pat: P) -> Option<usize>;
-    fn contains<P: Pattern>(&self, pat: P) -> bool;
-    fn chars(&self) -> Chars<'_>;
-    fn char_indices(&self) -> CharIndices<'_>;
-    fn bytes(&self) -> Bytes<'_>;
-    fn lines(&self) -> Lines<'_>;
-    fn split_whitespace(&self) -> SplitWhitespace<'_>;
-    fn split<P: Pattern>(&self, pat: P) -> Split<'_, P>;
-    fn rsplit<P: Pattern>(&self, pat: P) -> RSplit<'_, P>;
-    fn splitn<P: Pattern>(&self, n: usize, pat: P) -> SplitN<'_, P>;
-    fn split_once<P: Pattern>(&self, delimiter: P) -> Option<(&str, &str)>;
-    fn strip_prefix<P: Pattern>(&self, prefix: P) -> Option<&str>;
-    fn strip_suffix<P: Pattern>(&self, suffix: P) -> Option<&str>;
-    fn trim_matches<P: CharPattern>(&self, pat: P) -> &str;
-    fn replace<P: Pattern>(&self, from: P, to: &str) -> String;
-    fn trim_start(&self) -> &str;
-    fn trim_end(&self) -> &str;
-    fn trim(&self) -> &str;
-    fn eq_ignore_ascii_case(&self, other: &str) -> bool;
-    fn to_ascii_uppercase(&self) -> String;
-    fn to_ascii_lowercase(&self) -> String;
-    fn repeat(&self, n: usize) -> String;
-    fn to_owned(&self) -> String;
-    fn parse<F: FromStr>(&self) -> Result<F, F::Err>;
-}
-
-impl StrExt for str {
+pub trait StrExt: StrLike {
     fn is_char_boundary(&self, index: usize) -> bool {
-        is_char_boundary(self, index)
+        let s = self.__rsc_str();
+        is_char_boundary(s, index)
     }
 
     fn starts_with<P: Pattern>(&self, mut pat: P) -> bool {
-        pat.__rsc_at(self, 0, self.len()).is_some()
+        let s = self.__rsc_str();
+        pat.__rsc_at(s, 0, s.len()).is_some()
     }
 
     fn ends_with<P: Pattern>(&self, mut pat: P) -> bool {
-        pat.__rsc_back(self, 0, self.len()).is_some()
+        let s = self.__rsc_str();
+        pat.__rsc_back(s, 0, s.len()).is_some()
     }
 
     fn find<P: Pattern>(&self, pat: P) -> Option<usize> {
-        match Search::new(self, pat).next() {
+        let s = self.__rsc_str();
+        match Search::new(s, pat).next() {
             Some((a, _)) => Some(a),
             None => None,
         }
     }
 
     fn rfind<P: Pattern>(&self, pat: P) -> Option<usize> {
-        match Search::new(self, pat).next_back() {
+        let s = self.__rsc_str();
+        match Search::new(s, pat).next_back() {
             Some((a, _)) => Some(a),
             None => None,
         }
     }
 
     fn contains<P: Pattern>(&self, pat: P) -> bool {
-        Search::new(self, pat).next().is_some()
+        let s = self.__rsc_str();
+        Search::new(s, pat).next().is_some()
     }
 
     fn chars(&self) -> Chars<'_> {
-        Chars { s: self }
+        let s = self.__rsc_str();
+        Chars { s: s }
     }
 
     fn char_indices(&self) -> CharIndices<'_> {
-        CharIndices { front: 0, iter: Chars { s: self } }
+        let s = self.__rsc_str();
+        CharIndices { front: 0, iter: Chars { s: s } }
     }
 
     fn bytes(&self) -> Bytes<'_> {
-        Bytes { iter: super::slice::SliceExt::iter(self.as_bytes()) }
+        let s = self.__rsc_str();
+        Bytes { iter: super::slice::SliceExt::iter(s.as_bytes()) }
     }
 
     fn lines(&self) -> Lines<'_> {
-        Lines { rest: self }
+        let s = self.__rsc_str();
+        Lines { rest: s }
     }
 
     fn split_whitespace(&self) -> SplitWhitespace<'_> {
-        SplitWhitespace { rest: self }
+        let s = self.__rsc_str();
+        SplitWhitespace { rest: s }
     }
 
     fn split<P: Pattern>(&self, pat: P) -> Split<'_, P> {
-        Split { start: 0, end: self.len(), m: Search::new(self, pat), finished: false }
+        let s = self.__rsc_str();
+        Split { start: 0, end: s.len(), m: Search::new(s, pat), finished: false }
     }
 
     fn rsplit<P: Pattern>(&self, pat: P) -> RSplit<'_, P> {
-        RSplit { inner: StrExt::split(self, pat) }
+        let s = self.__rsc_str();
+        RSplit { inner: StrExt::split(s, pat) }
     }
 
     fn splitn<P: Pattern>(&self, n: usize, pat: P) -> SplitN<'_, P> {
-        SplitN { iter: StrExt::split(self, pat), count: n }
+        let s = self.__rsc_str();
+        SplitN { iter: StrExt::split(s, pat), count: n }
     }
 
     fn split_once<P: Pattern>(&self, delimiter: P) -> Option<(&str, &str)> {
-        match Search::new(self, delimiter).next() {
-            Some((a, b)) => Some((&self[..a], &self[b..])),
+        let s = self.__rsc_str();
+        match Search::new(s, delimiter).next() {
+            Some((a, b)) => Some((&s[..a], &s[b..])),
             None => None,
         }
     }
 
     fn strip_prefix<P: Pattern>(&self, mut prefix: P) -> Option<&str> {
-        match prefix.__rsc_at(self, 0, self.len()) {
-            Some(n) => Some(&self[n..]),
+        let s = self.__rsc_str();
+        match prefix.__rsc_at(s, 0, s.len()) {
+            Some(n) => Some(&s[n..]),
             None => None,
         }
     }
 
     fn strip_suffix<P: Pattern>(&self, mut suffix: P) -> Option<&str> {
-        match suffix.__rsc_back(self, 0, self.len()) {
-            Some(n) => Some(&self[..self.len() - n]),
+        let s = self.__rsc_str();
+        match suffix.__rsc_back(s, 0, s.len()) {
+            Some(n) => Some(&s[..s.len() - n]),
             None => None,
         }
     }
@@ -831,7 +817,8 @@ impl StrExt for str {
     /// rustc's: from the first char that doesn't match to just after the
     /// last one; empty if every char matches.
     fn trim_matches<P: CharPattern>(&self, mut pat: P) -> &str {
-        let b = self.as_bytes();
+        let s = self.__rsc_str();
+        let b = s.as_bytes();
         let (mut i, mut j) = (0, 0);
         while i < b.len() {
             let (c, n) = decode_at(b, i);
@@ -853,64 +840,76 @@ impl StrExt for str {
             }
             k -= n;
         }
-        &self[i..j]
+        &s[i..j]
     }
 
     /// alloc's: room for `self.len()` when a match is no longer than
     /// `to`, then each piece and `to` in turn.
     fn replace<P: Pattern>(&self, from: P, to: &str) -> String {
+        let s = self.__rsc_str();
         let cap = match from.__rsc_len() {
-            Some(n) if n <= to.len() => self.len(),
+            Some(n) if n <= to.len() => s.len(),
             _ => 0,
         };
         let mut r = String::with_capacity(cap);
-        let mut m = Search::new(self, from);
+        let mut m = Search::new(s, from);
         let mut last = 0;
         while let Some((a, b)) = m.next() {
-            r.push_str(&self[last..a]);
+            r.push_str(&s[last..a]);
             r.push_str(to);
             last = b;
         }
-        r.push_str(&self[last..]);
+        r.push_str(&s[last..]);
         r
     }
 
     fn trim_start(&self) -> &str {
-        trim_start(self)
+        let s = self.__rsc_str();
+        trim_start(s)
     }
 
     fn trim_end(&self) -> &str {
-        trim_end(self)
+        let s = self.__rsc_str();
+        trim_end(s)
     }
 
     fn trim(&self) -> &str {
-        trim_end(trim_start(self))
+        let s = self.__rsc_str();
+        trim_end(trim_start(s))
     }
 
     fn eq_ignore_ascii_case(&self, other: &str) -> bool {
-        eq_ignore_ascii_case(self, other)
+        let s = self.__rsc_str();
+        eq_ignore_ascii_case(s, other)
     }
 
     fn to_ascii_uppercase(&self) -> String {
-        ascii_case(self, true)
+        let s = self.__rsc_str();
+        ascii_case(s, true)
     }
 
     fn to_ascii_lowercase(&self) -> String {
-        ascii_case(self, false)
+        let s = self.__rsc_str();
+        ascii_case(s, false)
     }
 
     fn repeat(&self, n: usize) -> String {
-        repeat(self, n)
+        let s = self.__rsc_str();
+        repeat(s, n)
     }
 
     fn to_owned(&self) -> String {
-        String::from(self)
+        let s = self.__rsc_str();
+        String::from(s)
     }
 
     fn parse<F: FromStr>(&self) -> Result<F, F::Err> {
-        F::from_str(self)
+        let s = self.__rsc_str();
+        F::from_str(s)
     }
 }
+
+impl StrExt for str {}
 
 // ---- 3.6: char's methods (G4: as a prelude trait) ----
 
