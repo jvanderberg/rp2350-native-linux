@@ -385,6 +385,27 @@ impl Tcx {
         self.ty_table[slot] = self.tys.len() as u32;
         TyId(self.tys.len() as u32 - 1)
     }
+    /// The id of `k` if it is interned already; None if no `intern` has
+    /// made it (then nothing of that type exists in the crate's tables).
+    /// Read-only: for passes that hold `&Tcx` (borrowck) and give up on a
+    /// type they can't name.
+    pub fn lookup(&self, k: &TyKind) -> Option<TyId> {
+        if self.ty_table.is_empty() {
+            return None;
+        }
+        let mask = self.ty_table.len() - 1;
+        let mut slot = ty_hash(k) as usize & mask;
+        loop {
+            let e = self.ty_table[slot];
+            if e == 0 {
+                return None;
+            }
+            if self.tys[e as usize - 1] == *k {
+                return Some(TyId(e - 1));
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
     pub fn kind(&self, t: TyId) -> &TyKind {
         &self.tys[t.0 as usize]
     }

@@ -455,7 +455,7 @@ std::thread_local! {
 #[inline(always)]
 pub fn lap(_: usize, _: &mut ()) {}
 
-pub fn check(mut cx: Cx, rep: &mut Report, cfg: &Config) {
+pub fn check(mut cx: Cx, rep: &mut Report, cfg: &Config, drops: &[super::moves::DropSite]) {
     #[cfg(test)]
     let mut t = std::time::Instant::now();
     #[cfg(not(test))]
@@ -467,7 +467,7 @@ pub fn check(mut cx: Cx, rep: &mut Report, cfg: &Config) {
     rep.stats.regions = cx.nregions;
     rep.stats.universal = cx.univ;
     rep.stats.hold(c.cons.len() * 8 + c.loans.len() * core::mem::size_of::<Loan<'_>>());
-    let Some(mut vals) = regions::solve(&cx, &c, cfg, rep) else {
+    let Some(mut vals) = regions::solve(&cx, &c, cfg, rep, drops) else {
         return;
     };
     lap(1, &mut t);
