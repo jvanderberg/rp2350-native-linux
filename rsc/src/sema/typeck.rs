@@ -415,6 +415,7 @@ impl<'a> Ck<'a> {
     /// Resolves every type in the tables.
     fn finish(&mut self) {
         let p = self.s.p;
+        self.select_pending();
         self.inf.apply_defaults(p.i32_, p.f64_, p.unit);
         let had_errors = self.s.errors != self.errors0;
         let fallback = p.unit;
@@ -907,6 +908,8 @@ impl<'a> Ck<'a> {
         }
         if !self.unify(ta, tb) {
             let m = cat(&["`if` and `else` have incompatible types: expected `", &self.tys(ta), "`, found `", &self.tys(tb), "`"]);
+            // at the else expression (a block: its `{`); rustc points at the
+            // block's tail expression. Same code, and spans aren't gated.
             self.err(self.ast[b].sp, "E0308", m);
         }
         ta
@@ -2836,6 +2839,63 @@ impl<'a> Ck<'a> {
     }
 
     /// The bounds of generic `f` at `args`, as obligations of this call.
+    /// Trait arguments still unknown in an obligation whose Self is known
+    /// (`Tr::m(x, ..)`, where Self comes from the argument): from the one
+    /// where-clause bound on that Self, else from the one impl that may
+    /// match, as rustc's selection. Each obligation is tried once; a
+    /// round that decided something tries the rest again.
+    fn select_pending(&mut self) {
+        let mut tried = alloc::vec![false; self.obligs.len()];
+        loop {
+            let mut progress = false;
+            for k in 0..self.obligs.len() {
+                if tried[k] {
+                    continue;
+                }
+                let (_, t, tr, args) = self.obligs[k].clone();
+                if !args.iter().any(|&a| self.inf.has_vars(&self.s.tcx, a)) {
+                    tried[k] = true;
+                    continue;
+                }
+                let st = self.sh(t);
+                if is_var(st) {
+                    continue;
+                }
+                tried[k] = true;
+                if !self.inf.has_vars(&self.s.tcx, st) {
+                    let rt = self.inf.resolve(&mut self.s.tcx, st, st);
+                    let envs: Vec<Vec<TyId>> = self.env.iter().filter(|b| b.tr == tr && b.ty == rt).map(|b| b.args.clone()).collect();
+                    if let [ea] = &envs[..] {
+                        for (&a, &x) in args.iter().zip(ea.iter()) {
+                            self.unify(a, x);
+                        }
+                        progress = true;
+                        continue;
+                    }
+                    if !envs.is_empty() {
+                        continue;
+                    }
+                }
+                let hits: Vec<usize> = (0..self.s.impls.len()).filter(|&i| self.s.impls[i].tr == tr && self.may_match(self.s.impls[i].self_ty, st)).collect();
+                if let [i] = hits[..] {
+                    let n = self.s.impls[i].generics;
+                    let iv: Vec<TyId> = (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect();
+                    let ist = self.s.tcx.subst(self.s.impls[i].self_ty, &iv);
+                    self.unify(ist, t);
+                    let ta = self.s.impls[i].trait_args.clone();
+                    for (&a, &x) in args.iter().zip(ta.iter()) {
+                        let x = self.s.tcx.subst(x, &iv);
+                        self.unify(a, x);
+                    }
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
     fn push_obligations(&mut self, sp: Sp, f: FnId, args: &[TyId]) {
         let bounds = self.s.fninfo[f.0 as usize].bounds.clone();
         for b in bounds {

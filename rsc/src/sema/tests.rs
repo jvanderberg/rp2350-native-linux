@@ -557,7 +557,7 @@ fn generic_store_report() {
         let mut s = Sema::new(opts(), Interner::new());
         let mut sink = Collect::default();
         let ok = s.run("t.rs", src, &mut sink);
-        let store: usize = s.generic_store.values().map(mono::body_bytes).sum();
+        let store = s.generic_store.bytes();
         let all: usize = sink.0.iter().map(mono::body_bytes).sum();
         std::println!(
             "{}: ok {}, fns {}, generic bodies {}, instances {}, generic store {} B, all bodies {} B",
@@ -907,4 +907,30 @@ fn const_generic_struct_errors() {
     assert_eq!(codes(&std::format!("{pair}const C: Pair<u8> = Pair {{ a: 1u16, b: 2 }};\nfn main() {{ let _ = C.a; }}")), ["E0308"]);
     assert_eq!(codes(&std::format!("{pair}const C: Option<Pair<u8>> = Some(Pair {{ a: 1, b: 2u32 }});\nfn main() {{ let _ = C; }}")), ["E0308"]);
     assert_eq!(codes(&std::format!("{pair}const C: Pair<u8> = Pair {{ a: 1, b: 2 }};\nfn main() {{ let x: u8 = C.a + C.b; let _ = x; }}")), Vec::<String>::new());
+}
+
+#[test]
+fn trait_path_call_selects_impl() {
+    // `Ext::sw(self, ..)`: Self comes from the argument, then the trait's
+    // own argument from the one impl (or where-clause bound) for that Self
+    let ok = "trait Ext<T> { fn sw(&mut self, a: usize, b: usize); fn rev(&mut self); }
+impl<T> Ext<T> for [T] {
+    fn sw(&mut self, a: usize, b: usize) { let _ = (a, b); }
+    fn rev(&mut self) { let n = self.len(); for i in 0..n / 2 { Ext::sw(self, i, n - 1 - i); } }
+}
+trait Get<A> { fn get(&self) -> A; }
+struct S;
+impl Get<u8> for S { fn get(&self) -> u8 { 7 } }
+fn via<X: Get<u16>>(x: &X) -> u16 { Get::get(x) }
+fn main() { let mut a = [1, 2, 3]; a.rev(); let v: u8 = Get::get(&S); let _ = v; let _ = via::<S2>; }
+struct S2;
+impl Get<u16> for S2 { fn get(&self) -> u16 { 9 } }";
+    assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
+    // two impls for one Self: still ambiguous
+    let amb = "trait Get<A> { fn get(&self) -> A; }
+struct S;
+impl Get<u8> for S { fn get(&self) -> u8 { 7 } }
+impl Get<u16> for S { fn get(&self) -> u16 { 8 } }
+fn main() { let _ = Get::get(&S); }";
+    assert_eq!(codes(amb), ["E0282"]);
 }

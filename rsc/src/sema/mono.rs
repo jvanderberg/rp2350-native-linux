@@ -163,7 +163,7 @@ impl Sema {
                 i += 1;
                 continue;
             };
-            if !self.generic_store.contains_key(&g) {
+            if !self.generic_store.contains(g) {
                 i += 1;
                 continue;
             }
@@ -171,6 +171,7 @@ impl Sema {
             self.inst_depth = depth;
             let body = self.instantiate(g, f, &args);
             self.inst_depth = 0;
+            let Some(body) = body else { continue };
             self.instances_built += 1;
             self.push_body(body);
             self.flush(sink);
@@ -179,9 +180,15 @@ impl Sema {
     }
 
     /// A copy of generic `g`'s stored body for instance `f` at `args`.
-    fn instantiate(&mut self, g: FnId, f: FnId, args: &[TyId]) -> Body {
-        let gb = &self.generic_store[&g];
-        let mut b = gb.clone();
+    fn instantiate(&mut self, g: FnId, f: FnId, args: &[TyId]) -> Option<Body> {
+        let mut b = match self.generic_store.get(g) {
+            Ok(Some(b)) => b,
+            Ok(None) => return None,
+            Err(er) => {
+                self.store_error(g, er);
+                return None;
+            }
+        };
         b.func = f;
         let tcx = &mut self.tcx;
         for l in b.locals.iter_mut() {
@@ -247,7 +254,7 @@ impl Sema {
                 }
             }
         });
-        b
+        Some(b)
     }
 }
 

@@ -1,0 +1,74 @@
+drop 2
+drop 3
+else_tail true = 5
+drop 3
+else_tail false = 3
+drop 4
+drop 5
+then_tail true = 9
+drop 5
+then_tail false = 5
+drop 6
+drop 9
+else_if true false = 15
+drop 7
+drop 9
+else_if false true = 16
+drop 8
+drop 9
+else_if false false = 17
+drop 10
+drop 13
+arms 0 = 23
+drop 12
+drop 11
+drop 13
+arms 1 = 36
+drop 13
+arms 2 = 13
+drop 24
+nested true false 0 = 24
+drop 20
+drop 24
+nested false true 0 = 44
+drop 21
+drop 24
+nested false false 0 = 45
+drop 23
+drop 22
+drop 24
+nested false false 1 = 69
+drop 30
+stmt true
+drop 31
+stmt false
+drop 41
+drop 42
+drop 45
+drop 46
+drop 48
+loops 2 2
+drop 51
+labeled true = 52
+drop 50
+drop 51
+labeled false = 101
+drop 60
+drop 62
+if_let 60 = 122
+drop 63
+drop 61
+drop 62
+if_let 63 = 123
+drop 67
+drop 64
+match_scrut 64 = 131
+drop 66
+drop 67
+drop 65
+match_scrut 65 = 133
+drop 68
+if_let_stmt 68
+drop 71
+drop 69
+if_let_stmt 71
