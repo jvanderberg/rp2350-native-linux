@@ -240,13 +240,15 @@ impl Sema {
         for m in &self.std_mods {
             e.u(m.0 as u64);
         }
-        e.n(self.track_caller.len());
-        for f in &self.track_caller {
-            e.u(f.0 as u64);
+        // (a FnSet since the plan's sema audit: written as its members)
+        let tc: Vec<u32> = (0..self.tcx.fns.len() as u32).filter(|&i| self.track_caller.contains(&FnId(i))).collect();
+        e.n(tc.len());
+        for f in tc {
+            e.u(f as u64);
         }
         // std's own instances (in libstd.a): a user crate calls them
         e.n(self.instances.len());
-        for ((g, args), f) in &self.instances {
+        for (g, args, f) in &self.instances {
             e.u(g.0 as u64);
             e.tys(args);
             e.u(f.0 as u64);
@@ -500,7 +502,11 @@ impl Sema {
         let n = d.n();
         for _ in 0..n {
             let (g, args, f) = (FnId(d.u()), d.tys(), FnId(d.u()));
-            self.instances.insert((g, args), f);
+            // sorted by (generic, args), as `instance` searches it (the
+            // args' type ids are the crate's now, so in another order)
+            if let Err(k) = self.instances.binary_search_by(|x| (x.0, &x.1).cmp(&(g, &args))) {
+                self.instances.insert(k, (g, args, f));
+            }
         }
         // std's symbols are taken (its fns are global in libstd.a); its
         // generic fns are instantiated once needed (as embedded: `need`)
