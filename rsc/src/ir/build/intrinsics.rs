@@ -112,6 +112,13 @@ impl B<'_> {
                 let id = self.s.rt_fn(f);
                 self.call_into(Callee::Fn(id), all, dest, true, span);
             }
+            // contract 3.5.2: a call of the runtime function of its name
+            _ => {
+                let params: Vec<TyId> = (0..args.len()).map(|i| arg_ty(self, i)).collect();
+                let id = self.s.rt_sys(k, params, dest_ty);
+                let all: Vec<Operand> = core::iter::from_fn(|| Some(next())).take(args.len()).collect();
+                self.call_into(Callee::Fn(id), all, dest, false, span);
+            }
         }
     }
 }

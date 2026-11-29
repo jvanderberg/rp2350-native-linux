@@ -1,0 +1,22 @@
+map made
+n3 m3 n1 m1 n4 m4 nth(2): Some(40) b6 m6 back: Some(60) len 4
+map rev: b2 m2 =20 b9 m9 =90 b5 m5 =50 b1 m1 =10 b- 
+filter: n3 p3 =3 n1 p1 =1 n4 p4 n1 p1 =1 n5 p5 =5 n9 p9 =9 n2 p2 n6 p6 n- 
+b6 filter back Some(6) (0, Some(7))
+filter_map: n3 f3 n1 f1 n4 f4 =1 n1 f1 n5 f5 =2 n9 f9 =6 n2 f2 n6 f6 =3 n- 
+take_while: n3 t3 =3 n1 t1 =1 n4 t4 =4 n1 t1 =1 n5 t5 
+after: None (0, Some(0))
+skip_while: n3 s3 n1 s1 =1 n4 =4 n1 =1 n5 =5 n9 =9 n2 =2 n6 =6 n- 
+flat_map: n2 i2 n3 =3 n1 =1 n- n0 i0 n- n3 i3 n3 =3 n1 =1 n4 =4 n- n- 
+n1 n3 flat_map both ends: Some(3) b3 b4 Some(4) b1 Some(1) (1, None)
+flat_map rest: n- n2 n3 =3 n1 =1 n- n- n3 =3 n- 
+n3 a3 n1 a1 n4 a4 n1 a1 n5 a5 n9 a9 n2 a2 n6 a6 n- fold 678
+n3 n1 n4 n1 n5 n9 n2 n6 n- for_each 31
+n3 n1 n4 any true n1 then Some(1)
+n5 n9 all false n2 then Some(2)
+n3 n1 n4 n1 n5 find Some(5) n9 n2 position Some(1)
+n3 k3 n1 k1 n4 k4 n1 k1 n5 k5 n9 k9 n2 k2 n6 k6 n- max_by_key Some(2) n3 n1 n4 n1 n5 n9 n2 n6 n- min_by_key Some(3)
+n- n- n- n- empty: None None false true
+[6, 8, 10, 18, 12] 5
+[(0, 3), (3, 1), (6, 2)]
+[5, 3, 6] longest Some("banana")

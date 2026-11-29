@@ -276,8 +276,9 @@ fn borrow_use(bk: BorrowKind) -> u8 {
 }
 
 /// The capture of a use of `p` (rooted at a stand-in) as `how`, by 1.1's
-/// rules: the place cut at the first index, downcast, raw pointer deref
-/// or (by value) reference or Box deref; its kind; and the kind of the use (for
+/// rules: the place cut at the first index, downcast (but of a
+/// single-variant enum), raw pointer deref or (by value) reference or Box
+/// deref; its kind; and the kind of the use (for
 /// the closure's kind).
 #[inline(never)]
 fn capture_of(s: &mut Sema, b: &Body, p: &Place, how: u8, is_move: bool) -> (Vec<Proj>, u8) {
@@ -288,6 +289,8 @@ fn capture_of(s: &mut Sema, b: &Body, p: &Place, how: u8, is_move: bool) -> (Vec
     // immutable binding: `*r = ..` captures `*r` uniquely)
     let mut mutable = b.locals[p.local.0 as usize].mutable;
     let mut out = Vec::new();
+    // (a single-variant enum's downcast is a place too, 1.1.1)
+    let mut var = None;
     for &x in p.proj.iter() {
         t = match (x, s.tcx.kind(t).clone()) {
             (Proj::Deref, TyKind::Ref(m, i)) if !by_value => {
@@ -296,11 +299,19 @@ fn capture_of(s: &mut Sema, b: &Body, p: &Place, how: u8, is_move: bool) -> (Vec
             }
             // a Box's referent: its binding's mutability
             (Proj::Deref, TyKind::Adt(a, xs)) if !by_value && Some(a) == s.tcx.lang.boxed => xs[0],
+            (Proj::Downcast(v), TyKind::Adt(a, _)) if s.tcx.adt(a).kind == AdtKind::Enum && s.tcx.adt(a).variants.len() == 1 => {
+                var = Some(v);
+                t
+            }
             (Proj::Field(n), TyKind::Tuple(ts)) => ts[n as usize],
-            (Proj::Field(n), TyKind::Adt(a, args)) if s.tcx.adt(a).kind == AdtKind::Struct => s.tcx.field_ty(a, &args, 0, n),
+            (Proj::Field(n), TyKind::Adt(a, args)) if s.tcx.adt(a).kind == AdtKind::Struct || var.is_some() => s.tcx.field_ty(a, &args, var.take().unwrap_or(0), n),
             _ => break,
         };
         out.push(x);
+    }
+    // (not cut between a downcast and its field)
+    if var.is_some() {
+        out.pop();
     }
     let kind = match how {
         _ if by_value => MOVE,

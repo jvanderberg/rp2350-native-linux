@@ -51,6 +51,8 @@ pub enum RtFn {
     MainErr,
     Exit,
     StringSinkInit,
+    /// An intrinsic from `Intr::Read` on: the runtime function of its name.
+    Sys(super::stdsrc::Intr),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,7 +126,23 @@ impl Sema {
             RtFn::MainErr => ("rs_main_err", alloc::vec![c, ff], p.never),
             RtFn::Exit => ("rs_exit", alloc::vec![p.i32_], p.never),
             RtFn::StringSinkInit => ("rs_string_sink_init", alloc::vec![m, m], p.unit),
+            RtFn::Sys(_) => unreachable!("rt_sys"),
         };
+        self.rt_decl(f, name, params, ret)
+    }
+
+    /// The runtime function of intrinsic `k` (contract 3.5.2), with the
+    /// intrinsic's own signature `params -> ret`.
+    pub fn rt_sys(&mut self, k: super::stdsrc::Intr, params: Vec<TyId>, ret: TyId) -> FnId {
+        if let Some(&(_, id)) = self.rt.fns.iter().find(|(x, _)| *x == RtFn::Sys(k)) {
+            return id;
+        }
+        let name = super::stdsrc::SYS_NAMES[k as usize - super::stdsrc::Intr::Read as usize];
+        self.rt_decl(RtFn::Sys(k), name, params, ret)
+    }
+
+    fn rt_decl(&mut self, f: RtFn, name: &str, params: Vec<TyId>, ret: TyId) -> FnId {
+        let p = self.p;
         // std's own (imported from std.rmeta), under the same symbol
         if let Some(i) = self.std_lib.as_ref().and_then(|_| self.tcx.fns.iter().position(|g| g.kind == FnKind::Extern && g.symbol == name)) {
             let id = FnId(i as u32);

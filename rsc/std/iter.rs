@@ -1,16 +1,18 @@
 //! `std::iter`: Iterator and IntoIterator (docs/rsc-m6-plan.md 3.2, in
-//! core's shapes), the adapters that need no closures, Sum, Product,
+//! core's shapes), the adapters (closures' too, phase 2), Sum, Product,
 //! FromIterator and Extend, and `std::ops::Range` (re-exported by the
 //! compiler's std::ops) with its Iterator impl over a sealed Step.
 //!
 //! Each method visits the elements rustc's does, in the same order, and
 //! is as lazy: an adapter calls its inner iterator only from its own
-//! `next`/`next_back`/`nth`. Workarounds for rsc gaps are marked with the
-//! gap's name (G1, G5, G6: docs/rsc-m6-plan.md), to undo when they close.
+//! `next`/`next_back`/`nth`, and calls a closure where core's does.
+//! Workarounds for rsc gaps are marked with the gap's name (G1, G5, G6:
+//! docs/rsc-m6-plan.md), to undo when they close.
 
 use super::cmp::{Ord, Ordering, PartialOrd};
 use super::clone::Clone;
 use super::fmt;
+use super::mem::drop;
 use super::ops::{Add, Mul};
 use super::option::Option::{self, None, Some};
 
@@ -225,6 +227,147 @@ pub trait Iterator {
         Self: Sized,
     {
         Cloned { it: self }
+    }
+
+    // ---- phase 2: the closure adapters and consumers ----
+
+    fn map<B, F: FnMut(Self::Item) -> B>(self, f: F) -> Map<Self, F>
+    where
+        Self: Sized,
+    {
+        Map { iter: self, f }
+    }
+
+    fn filter<P: FnMut(&Self::Item) -> bool>(self, predicate: P) -> Filter<Self, P>
+    where
+        Self: Sized,
+    {
+        Filter { iter: self, pred: predicate }
+    }
+
+    fn filter_map<B, F: FnMut(Self::Item) -> Option<B>>(self, f: F) -> FilterMap<Self, F>
+    where
+        Self: Sized,
+    {
+        FilterMap { iter: self, f }
+    }
+
+    fn take_while<P: FnMut(&Self::Item) -> bool>(self, predicate: P) -> TakeWhile<Self, P>
+    where
+        Self: Sized,
+    {
+        TakeWhile { iter: self, done: false, pred: predicate }
+    }
+
+    fn skip_while<P: FnMut(&Self::Item) -> bool>(self, predicate: P) -> SkipWhile<Self, P>
+    where
+        Self: Sized,
+    {
+        SkipWhile { iter: self, done: false, pred: predicate }
+    }
+
+    /// G2: `f` returns an Iterator (core's, any IntoIterator: rsc can't
+    /// yet normalize `U::IntoIter` for one).
+    fn flat_map<U: Iterator, F: FnMut(Self::Item) -> U>(self, f: F) -> FlatMap<Self, U, F>
+    where
+        Self: Sized,
+    {
+        FlatMap { iter: Some(Map { iter: self, f }), front: None, back: None }
+    }
+
+    fn fold<B, F: FnMut(B, Self::Item) -> B>(self, init: B, f: F) -> B
+    where
+        Self: Sized,
+    {
+        let mut it = self;
+        let mut f = f;
+        let mut acc = init;
+        while let Some(x) = it.next() {
+            acc = f(acc, x);
+        }
+        acc
+    }
+
+    fn for_each<F: FnMut(Self::Item)>(self, f: F)
+    where
+        Self: Sized,
+    {
+        let mut it = self;
+        let mut f = f;
+        while let Some(x) = it.next() {
+            f(x);
+        }
+    }
+
+    /// Up to the first item `f` is true of.
+    fn any<F: FnMut(Self::Item) -> bool>(&mut self, f: F) -> bool
+    where
+        Self: Sized,
+    {
+        let mut f = f;
+        while let Some(x) = self.next() {
+            if f(x) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn all<F: FnMut(Self::Item) -> bool>(&mut self, f: F) -> bool
+    where
+        Self: Sized,
+    {
+        let mut f = f;
+        while let Some(x) = self.next() {
+            if !f(x) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn find<P: FnMut(&Self::Item) -> bool>(&mut self, predicate: P) -> Option<Self::Item>
+    where
+        Self: Sized,
+    {
+        let mut p = predicate;
+        while let Some(x) = self.next() {
+            if p(&x) {
+                return Some(x);
+            }
+        }
+        None
+    }
+
+    fn position<P: FnMut(Self::Item) -> bool>(&mut self, predicate: P) -> Option<usize>
+    where
+        Self: Sized,
+    {
+        let mut p = predicate;
+        let mut i = 0;
+        while let Some(x) = self.next() {
+            if p(x) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The last of the greatest keys; `f` once per item, in order.
+    fn max_by_key<B: Ord, F: FnMut(&Self::Item) -> B>(self, f: F) -> Option<Self::Item>
+    where
+        Self: Sized,
+    {
+        by_key(self, f, true)
+    }
+
+    /// The first of the least.
+    fn min_by_key<B: Ord, F: FnMut(&Self::Item) -> B>(self, f: F) -> Option<Self::Item>
+    where
+        Self: Sized,
+    {
+        by_key(self, f, false)
     }
 }
 
@@ -940,6 +1083,269 @@ impl<'a, T: Clone + 'a, I: Iterator<Item = &'a T>> Iterator for Cloned<I> {
 
 // G10: core's DoubleEndedIterator and ExactSizeIterator for Cloned are
 // left out for now: rsc can't show `Cloned<I>: Iterator` inside them.
+
+// ---- the closure adapters ----
+//
+// G5: each impl names the items as params of their own (`I: Iterator<Item
+// = A>, F: FnMut(A) -> B`), not as `I::Item`. Each calls its closure only
+// from its own `next`/`next_back`, once per item it's handed, as core's;
+// `nth` is the default (so `map(f).nth(k)` calls `f` for the skipped
+// items too, as in rustc).
+
+/// `f` on each item.
+pub struct Map<I, F> {
+    iter: I,
+    f: F,
+}
+
+impl<A, B, I: Iterator<Item = A>, F: FnMut(A) -> B> Iterator for Map<I, F> {
+    type Item = B;
+    fn __rsc_spec() -> u8 {
+        I::__rsc_spec()
+    }
+    fn next(&mut self) -> Option<B> {
+        match self.iter.next() {
+            Some(x) => Some((self.f)(x)),
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
+}
+
+impl<A, B, I: DoubleEndedIterator<Item = A>, F: FnMut(A) -> B> DoubleEndedIterator for Map<I, F> {
+    fn next_back(&mut self) -> Option<B> {
+        match self.iter.next_back() {
+            Some(x) => Some((self.f)(x)),
+            None => None,
+        }
+    }
+}
+
+impl<A, B, I: ExactSizeIterator<Item = A>, F: FnMut(A) -> B> ExactSizeIterator for Map<I, F> {}
+
+/// The items the predicate is true of.
+pub struct Filter<I, P> {
+    iter: I,
+    pred: P,
+}
+
+impl<A, I: Iterator<Item = A>, P: FnMut(&A) -> bool> Iterator for Filter<I, P> {
+    type Item = A;
+    fn next(&mut self) -> Option<A> {
+        while let Some(x) = self.iter.next() {
+            if (self.pred)(&x) {
+                return Some(x);
+            }
+        }
+        None
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, self.iter.size_hint().1)
+    }
+}
+
+impl<A, I: DoubleEndedIterator<Item = A>, P: FnMut(&A) -> bool> DoubleEndedIterator for Filter<I, P> {
+    fn next_back(&mut self) -> Option<A> {
+        while let Some(x) = self.iter.next_back() {
+            if (self.pred)(&x) {
+                return Some(x);
+            }
+        }
+        None
+    }
+}
+
+/// The `Some`s of `f`.
+pub struct FilterMap<I, F> {
+    iter: I,
+    f: F,
+}
+
+impl<A, B, I: Iterator<Item = A>, F: FnMut(A) -> Option<B>> Iterator for FilterMap<I, F> {
+    type Item = B;
+    fn next(&mut self) -> Option<B> {
+        while let Some(x) = self.iter.next() {
+            if let Some(y) = (self.f)(x) {
+                return Some(y);
+            }
+        }
+        None
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, self.iter.size_hint().1)
+    }
+}
+
+// G19: core's DoubleEndedIterator for FilterMap is left out for now: rsc
+// can't show `FilterMap<I, F>: Iterator` inside it (a closure bound whose
+// output is `Option<B>`; Map's, with output `B`, is fine).
+
+/// Up to the first item the predicate is false of (which is dropped);
+/// then nothing more is asked of the inner iterator.
+pub struct TakeWhile<I, P> {
+    iter: I,
+    done: bool,
+    pred: P,
+}
+
+impl<A, I: Iterator<Item = A>, P: FnMut(&A) -> bool> Iterator for TakeWhile<I, P> {
+    type Item = A;
+    fn next(&mut self) -> Option<A> {
+        if self.done {
+            return None;
+        }
+        let x = match self.iter.next() {
+            Some(x) => x,
+            None => return None,
+        };
+        if (self.pred)(&x) {
+            Some(x)
+        } else {
+            self.done = true;
+            None
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.done { (0, Some(0)) } else { (0, self.iter.size_hint().1) }
+    }
+}
+
+/// From the first item the predicate is false of; the predicate isn't
+/// asked again.
+pub struct SkipWhile<I, P> {
+    iter: I,
+    done: bool,
+    pred: P,
+}
+
+impl<A, I: Iterator<Item = A>, P: FnMut(&A) -> bool> Iterator for SkipWhile<I, P> {
+    type Item = A;
+    fn next(&mut self) -> Option<A> {
+        while let Some(x) = self.iter.next() {
+            if self.done || !(self.pred)(&x) {
+                self.done = true;
+                return Some(x);
+            }
+        }
+        None
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, self.iter.size_hint().1)
+    }
+}
+
+/// core's FlattenCompat: the outer iterator (with `f`, as a Map) is fused,
+/// dropped once it ends; `front` and `back` are the inner iterators in
+/// progress at each end, each dropped as it ends (as core's `next` does;
+/// core's `nth` and its try_fold-based methods, `any` and `find` among
+/// them, keep an ended one until the next replaces it, so a user's inner
+/// iterator with a Drop impl can see a different drop order). G6: `U` is
+/// the inner iterator's type (core's, the closure's IntoIterator).
+pub struct FlatMap<I, U, F> {
+    iter: Option<Map<I, F>>,
+    front: Option<U>,
+    back: Option<U>,
+}
+
+/// The next of `u`'s items, `u` cleared when it has none.
+fn next_or_clear<T, U: Iterator<Item = T>>(u: &mut Option<U>) -> Option<T> {
+    let r = match u {
+        Some(it) => it.next(),
+        None => return None,
+    };
+    if r.is_none() {
+        *u = None;
+    }
+    r
+}
+
+fn back_or_clear<T, U: DoubleEndedIterator<Item = T>>(u: &mut Option<U>) -> Option<T> {
+    let r = match u {
+        Some(it) => it.next_back(),
+        None => return None,
+    };
+    if r.is_none() {
+        *u = None;
+    }
+    r
+}
+
+impl<A, T, I: Iterator<Item = A>, U: Iterator<Item = T>, F: FnMut(A) -> U> Iterator for FlatMap<I, U, F> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        loop {
+            let r = next_or_clear(&mut self.front);
+            if r.is_some() {
+                return r;
+            }
+            match next_or_clear(&mut self.iter) {
+                Some(u) => self.front = Some(u),
+                None => return next_or_clear(&mut self.back),
+            }
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (flo, fhi) = match &self.front {
+            Some(u) => u.size_hint(),
+            None => (0, Some(0)),
+        };
+        let (blo, bhi) = match &self.back {
+            Some(u) => u.size_hint(),
+            None => (0, Some(0)),
+        };
+        let rest = match &self.iter {
+            Some(m) => m.size_hint(),
+            None => (0, Some(0)),
+        };
+        let hi = match (rest, fhi, bhi) {
+            ((0, Some(0)), Some(a), Some(b)) => {
+                if a > usize::MAX - b { None } else { Some(a + b) }
+            }
+            _ => None,
+        };
+        (sat_add(flo, blo), hi)
+    }
+}
+
+impl<A, T, I: DoubleEndedIterator<Item = A>, U: DoubleEndedIterator<Item = T>, F: FnMut(A) -> U> DoubleEndedIterator for FlatMap<I, U, F> {
+    fn next_back(&mut self) -> Option<T> {
+        loop {
+            let r = back_or_clear(&mut self.back);
+            if r.is_some() {
+                return r;
+            }
+            match back_or_clear(&mut self.iter) {
+                Some(u) => self.back = Some(u),
+                None => return back_or_clear(&mut self.front),
+            }
+        }
+    }
+}
+
+/// max_by_key and min_by_key (core's `map(|x| (f(&x), x)).max_by(..)`):
+/// each item's key once, in order; an equal key replaces the best for
+/// `max`, keeps it for `min`. A loser drops key first, then item; the
+/// iterator drops before the best's key.
+fn by_key<T, B: Ord, I: Iterator<Item = T>, F: FnMut(&T) -> B>(iter: I, f: F, max: bool) -> Option<T> {
+    let mut it = iter;
+    let mut f = f;
+    let mut best = match it.next() {
+        Some(x) => x,
+        None => return None,
+    };
+    let mut bk = f(&best);
+    while let Some(x) = it.next() {
+        let k = f(&x);
+        if (Ord::cmp(&bk, &k) == Ordering::Greater) != max {
+            bk = k;
+            best = x;
+        }
+    }
+    drop(it);
+    Some(best)
+}
 
 // ---- Sum and Product ----
 
