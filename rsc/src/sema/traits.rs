@@ -315,7 +315,7 @@ impl Sema {
             if binds.iter().any(|b| b.is_none()) {
                 // a parameter only an associated type binds (`impl<T: Deref>
                 // .. for W<T>`'s Target): its bound's projection
-                self.bind_projections(&bounds, &mut binds, env, depth);
+                self.bind_projections(&bounds, &mut binds, env, copy, depth);
             }
             let Some(iargs) = binds.into_iter().collect::<Option<Vec<TyId>>>() else { continue };
             let icopy = self.impls[i].copy_params;
@@ -483,7 +483,7 @@ impl Sema {
 
     /// Binds the impl parameters in `binds` that only appear as a bound's
     /// associated type argument, from that bound's projection.
-    fn bind_projections(&mut self, bounds: &[Bound], binds: &mut [Option<TyId>], env: &[Bound], depth: u32) {
+    fn bind_projections(&mut self, bounds: &[Bound], binds: &mut [Option<TyId>], env: &[Bound], copy: u64, depth: u32) {
         let holes: Vec<TyId> = (0..binds.len()).map(|k| self.tcx.intern(TyKind::Param(HOLE + k as u32))).collect();
         for b in bounds {
             let d = self.traits[b.tr as usize].declared as usize;
@@ -497,7 +497,7 @@ impl Sema {
             // T`, FilterMap's `F: FnMut(I::Item) -> Option<B>`)
             for (k, &a) in b.args.iter().enumerate().skip(d) {
                 if any_param(&self.tcx, a, &|p| binds.get(p as usize) == Some(&None)) {
-                    if let Some(v) = self.project_depth(bt, b.tr, &pre, k, env, depth + 1) {
+                    if let Some(v) = self.project_depth(bt, b.tr, &pre, k, env, copy, depth + 1) {
                         match_ty(&self.tcx, a, v, binds);
                     }
                 }
@@ -508,14 +508,19 @@ impl Sema {
     /// The value of `ty: tr<pre..>`'s trait argument `pos` (an associated
     /// type): from a bound in `env`, or the selected impl.
     pub fn project(&mut self, ty: TyId, tr: u32, pre: &[TyId], pos: usize, env: &[Bound]) -> Option<TyId> {
-        self.project_depth(ty, tr, pre, pos, env, 0)
+        self.project_depth(ty, tr, pre, pos, env, 0, 0)
     }
 
-    fn project_depth(&mut self, ty: TyId, tr: u32, pre: &[TyId], pos: usize, env: &[Bound], depth: u32) -> Option<TyId> {
+    /// `project` in a body with Copy bits `copy` (G10: Copied's `T: Copy`).
+    pub fn project_in(&mut self, ty: TyId, tr: u32, pre: &[TyId], pos: usize, env: &[Bound], copy: u64) -> Option<TyId> {
+        self.project_depth(ty, tr, pre, pos, env, copy, 0)
+    }
+
+    fn project_depth(&mut self, ty: TyId, tr: u32, pre: &[TyId], pos: usize, env: &[Bound], copy: u64, depth: u32) -> Option<TyId> {
         if let Some(b) = env.iter().find(|b| b.ty == ty && b.tr == tr && b.args.get(..pre.len()) == Some(pre)) {
             return b.args.get(pos).copied();
         }
-        match self.select_depth(ty, tr, pre, env, 0, depth)? {
+        match self.select_depth(ty, tr, pre, env, copy, depth)? {
             Sel::Impl(i, iargs) => {
                 let a = *self.impls[i as usize].trait_args.get(pos)?;
                 Some(self.tcx.subst(a, &iargs))
@@ -524,10 +529,10 @@ impl Sema {
             Sel::Builtin if self.op_k(tr).is_some() => Some(ty),
             Sel::Builtin if Some(tr) == self.iter_lang[2] => {
                 let e = self.array_iter(ty)?;
-                self.project_depth(e, tr, pre, pos, env, depth + 1)
+                self.project_depth(e, tr, pre, pos, env, copy, depth + 1)
             }
             // a callable's Output
-            Sel::Builtin => self.fn_kind(tr).and_then(|b| self.fn_sig(ty, b, env, 0, depth)).map(|x| x.1),
+            Sel::Builtin => self.fn_kind(tr).and_then(|b| self.fn_sig(ty, b, env, copy, depth)).map(|x| x.1),
             _ => None,
         }
     }

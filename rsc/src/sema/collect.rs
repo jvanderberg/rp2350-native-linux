@@ -2065,7 +2065,7 @@ impl Sema {
                 let pre: Vec<TyId> = b.args[..sd].iter().map(|&t| self.tcx.subst(t, &sargs)).collect();
                 for j in sd..b.args.len() {
                     let TyKind::Param(p) = *self.kind(b.args[j]) else { continue };
-                    let v = self.project(bt, b.tr, &pre, j, &env).unwrap_or(self.p.unit);
+                    let v = self.project_in(bt, b.tr, &pre, j, &env, self.impls[i].copy_params).unwrap_or(self.p.unit);
                     self.impls[i].trait_args[p as usize - 1] = v;
                     let name = self.traits[b.tr as usize].assoc[j - sd];
                     self.assoc_env.push((isc, bt, name, v));
