@@ -1342,6 +1342,43 @@ fn main() -> () {
 }
 
 #[test]
+fn two_phase_index_arg() {
+    // Fuzz bug 15, `w.push(w[0])` as rustc builds it: the index result is
+    // copied to a temporary before the call (as_operand), so the shared
+    // loan for `Index::index(&w, 0)` is dead at push's activation. (Sema
+    // passing `copy (*_7)` straight to the call keeps it live: E0502, as
+    // rustc's borrowck would on that MIR.)
+    let mut s = String::from(COUNTER);
+    s.push_str(
+        "
+fn at(&Counter, u32) -> &u32;
+fn main() -> () {
+    user mut _1: Counter;
+    temp _2: ();
+    temp _3: &mut Counter;
+    temp _4: &Counter;
+    temp _5: &u32;
+    temp _6: u32;
+    bb0: {
+        _1 = Counter { const 1 };
+        _3 = &two_phase _1;
+        _4 = &_1;
+        _5 = at(move _4, const 0) -> bb1;
+    }
+    bb1: {
+        _6 = copy (*_5);
+        _2 = add(move _3, move _6) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}",
+    );
+    case_p(&s);
+}
+
+#[test]
 fn two_phase_not_for_plain_mut() {
     // The same shape with an ordinary `&mut` (not an autoref) is E0502.
     let mut s = String::from(COUNTER);

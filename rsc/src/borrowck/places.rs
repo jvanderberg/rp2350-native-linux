@@ -737,7 +737,8 @@ pub fn conflicts(borrow: &Place, access: &Place, depth: Depth) -> bool {
         }
         for &p in &b[a.len()..] {
             // A shallow access, StorageDead or drop doesn't reach behind a
-            // reference (Box derefs, which it would, come with M5).
+            // deref here (no types: a Box's contents, which a drop does
+            // reach, are the loans checker's, through `Loan::owned`).
             if p == Proj::Deref && matches!(depth, Depth::Shallow | Depth::Drop) {
                 return false;
             }
