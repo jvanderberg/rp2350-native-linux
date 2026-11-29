@@ -99,7 +99,10 @@ fn winnings(hands: &[Hand], jokers: bool) -> (u64, Vec<String>) {
 fn main() {
     let mut hands = Vec::new();
     let mut bad = 0;
-    for line in io::stdin().lock().lines().map(Result::unwrap) {
+    // rsc workaround (G88, sema/codegen): a #[track_caller] fn item through
+    // a generic F: Fn fails in codegen ("call: wrong argument count").
+    // Wanted: io::stdin().lock().lines().map(Result::unwrap)
+    for line in io::stdin().lock().lines().map(|l| l.unwrap()) {
         match Hand::parse(&line) {
             Some(h) => hands.push(h),
             None if line.trim().is_empty() => {}
