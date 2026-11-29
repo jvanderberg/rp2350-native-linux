@@ -78,6 +78,8 @@ each).
 | `wrong-outcome` | the status class or the panic location differs |
 | `wrong-output` | stdout differs |
 | `gen-invalid` | rustc rejects the program: a generator bug, saved unreduced |
+| `known` | a known, unfixed bug's signature (`KNOWN`); counted only |
+| `limit` | one of rsc's documented limits (`LIMITS`: 256 levels of nesting); counted only |
 
 ## found/
 

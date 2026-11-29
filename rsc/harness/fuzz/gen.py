@@ -210,6 +210,7 @@ class Gen:
     def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False, known_triggers=False):
         self.r = random.Random(seed)
         self.qpath = qpath  # <T as Trait>::f (rsc: "a qualified path is not supported")
+        self.nest = 0  # expr calls in progress
         self.known_triggers = known_triggers  # generate what triggers the reported, unfixed bugs
         self.drop = random.Random(seed ^ 0x5eed).random() < 0.5 if drop is None else drop
         # nesting: expression depth, loop nesting (a separate stream keeps the other choices per seed)
@@ -1054,12 +1055,25 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             return self.pick(ps)[0]
         return None
 
+    NEST_MAX = 24
+
     def expr(self, t, env, ctx, d=0, suffix=True):
         """An expression of type t. suffix: literal leaves need a type suffix."""
+        # d restarts in literal fields and call arguments, so the nesting of expr calls
+        # is bounded on its own: past NEST_MAX only leaves (rsc allows 256 levels)
+        self.nest += 1
+        try:
+            return self._expr(t, env, ctx, d, suffix)
+        finally:
+            self.nest -= 1
+
+    def _expr(self, t, env, ctx, d, suffix):
         if self.const_mode:
             return self.lit_expr(t, env, ctx, suffix), False
         if is_nc(t):
             return self.nc_expr(t, env, ctx, d), True
+        if self.nest > self.NEST_MAX:
+            return self.leaf(t, env, ctx, suffix)
         if d < self.edepth - 1 and self.chance(0.03):
             lab = ctx.fresh("'b")
             cnd, co = self.bool_expr(env, ctx, d + 1)

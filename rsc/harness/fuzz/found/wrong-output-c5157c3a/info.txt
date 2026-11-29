@@ -1,0 +1,5 @@
+class: wrong-output
+signature: drop DN N / drop HN N
+seed: 721793 --size 1.0 --m5 (gen.py of 00a1f98)
+detail: line 33: want 'drop D1 2 4294967295', got 'drop H1 4'
+
