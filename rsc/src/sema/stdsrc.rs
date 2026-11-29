@@ -73,8 +73,12 @@ const fn squeeze_at(s: &[u8], i: usize) -> (usize, bool) {
 pub static STD_FILES: &[(&str, &[u8])] = &[];
 #[cfg(not(feature = "board"))]
 pub static STD_FILES: &[(&str, &[u8])] = &[
+    ("borrow", squeezed!(include_bytes!("../../std/borrow.rs"))),
     ("boxed", squeezed!(include_bytes!("../../std/boxed.rs"))),
+    ("collections", squeezed!(include_bytes!("../../std/collections.rs"))),
     ("fmt", squeezed!(include_bytes!("../../std/fmt.rs"))),
+    ("hash", squeezed!(include_bytes!("../../std/hash.rs"))),
+    ("iter", squeezed!(include_bytes!("../../std/iter.rs"))),
     ("mem", squeezed!(include_bytes!("../../std/mem.rs"))),
     ("num", squeezed!(include_bytes!("../../std/num.rs"))),
     ("option", squeezed!(include_bytes!("../../std/option.rs"))),
@@ -239,6 +243,7 @@ pub static CMP: &[u8] = squeezed!(CMP_SRC);
 /// one's method is its only item (called by path or method syntax until
 /// typeck dispatches the operators to them).
 const OPS_SRC: &[u8] = b"
+pub use super::iter::Range;
 pub trait Deref {
     type Target: ?Sized;
     fn deref(&self) -> &Self::Target;
