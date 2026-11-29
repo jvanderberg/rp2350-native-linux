@@ -20,7 +20,7 @@ Columns:
 
 ## Summary (plan head c281289, preview = + rsc6/std 46e0e1d, rsc6/sema b8f3fd4, rsc6/codegen e0a91b6)
 
-- 23 programs, 3,500 lines. All 23 compile under rustc with deterministic output.
+- 23 programs, 5,411 lines (50–390 each). All 23 compile under rustc with deterministic output.
 - **"A simple program just works": 0 of 23 at the plan head, 1 of 23 on
   the preview (asteroids).**
 - With their gaps worked around (wa/), **23 of 23 match the oracle**
