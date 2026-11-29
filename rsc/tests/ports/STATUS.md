@@ -27,6 +27,10 @@ Columns:
 | csv_sum | 183 | CSV with quotes, column stats, group-by, Box<dyn Error> | ok | reject | reject | ok | S37, P12, P13, P14, P20, P21 |
 | ini_parse | 242 | INI parser, typed values, interpolation, Display | ok | reject | reject | ok | S37, P7, P11, P12, P17, P18, P19, P20 |
 | calc | 310 | calculator REPL: tokenizer, recursive descent, Box'd AST | ok | reject | reject | ok | S37, P5, P7, P10, P12, P15, P16 |
+| life | 289 | port of extras/games/life.c: scripted keys, diff redraw, slice patterns on args | ok | reject | reject | ok | S37, P7, P22, P23 |
+| bst | 240 | BST map with Option<Box>, remove with successor, stack iterator, range | ok | reject | reject | ok | S37, P1, P3, P26 |
+| rc_graph | 246 | Rc<RefCell> dependency graph, Weak back edges, topo sort, cycle detection, Rc/Weak counts | ok | reject | reject | ok | S37, P7, P24 |
+| heap_dijkstra | 257 | hand-written binary heap, heapsort, k-way merge with Reverse, Dijkstra | ok | reject | reject | ok | S37, P7, P9, P25 |
 
 ## Gaps
 
@@ -58,5 +62,10 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P19 | std (G25) | a closure or a fn item as a `Pattern` | `s.contains(\|c: char\| c.is_ascii_digit())`, `s.starts_with(char::is_whitespace)` | open (planned) |
 | P20 | std | Iterator `find_map`, `flatten`, `try_fold` | `(0..9).find_map(\|i\| if i > 3 { Some(i) } else { None })` | open |
 | P21 | std | `mem::take` (`replace` and `swap` work) | `std::mem::take(&mut s)` | open |
+| P22 | sema | a reference in a constant or static: "not supported" | `const ONE: &[u8] = &[1, 2, 3];`, `const ROWS: &[&str] = &["x"];`, a `&'static [&str]` field in a static's struct literal (`[&str; 2]` by value works) | open |
+| P23 | std | slice `chunks` (and probably `windows`, `chunks_exact`) | `for c in v.chunks(2) {}` | open |
+| P24 | std | `to_vec` needs `T: Copy` (SliceCopyExt); rustc's needs Clone | `fn f(p: &Vec<String>) -> Vec<String> { p[1..].to_vec() }` | open |
+| P25 | std | `cmp::Reverse` | `heap.push(Reverse(x))`, `sort_by_key(\|x\| Reverse(*x))` | open |
+| P26 | sema diag | E0599 names a generic struct with the wrong parameter names | in bst (K, V), `no method named as_deref found for Option<Box<Node<T, E>>>` | open (minor) |
 
 Plan head: c281289.
