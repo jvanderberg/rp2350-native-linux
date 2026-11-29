@@ -172,5 +172,7 @@ fuzz gate or a test note pointing here.
   those. Two such fns with the same hidden type also unify. The returned
   value is treated as borrowing from every input lifetime, which matches
   edition 2024's capture rule. Edition 2021's narrower rule is not
-  enforced. A `Copy` bound on it (`-> impl Copy`) isn't checked. These
-  are missed errors only.
+  enforced. A `Copy` bound on it (`-> impl Copy`) isn't checked. A
+  closure inside the hidden type doesn't carry its captured borrows to
+  the caller: `filter(move |k| *k >= lo)` with a `lo` that dies first is
+  accepted (rustc: E0597). These are missed errors only.

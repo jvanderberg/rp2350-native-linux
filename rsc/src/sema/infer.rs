@@ -125,6 +125,11 @@ impl Infer {
                         let pairs: Vec<(TyId, TyId)> = x.iter().copied().zip(y.iter().copied()).collect();
                         pairs.into_iter().all(|(p, q)| self.unify(tcx, p, q))
                     }
+                    // (G35: another body's closure, at a caller's variables)
+                    (TyKind::Closure(p, x), TyKind::Closure(q, y)) if p == q && x.len() == y.len() => {
+                        let pairs: Vec<(TyId, TyId)> = x.iter().copied().zip(y.iter().copied()).collect();
+                        pairs.into_iter().all(|(p, q)| self.unify(tcx, p, q))
+                    }
                     (TyKind::Adt(p, x), TyKind::Adt(q, y)) if p == q && x.len() == y.len() => {
                         let pairs: Vec<(TyId, TyId)> = x.iter().copied().zip(y.iter().copied()).collect();
                         pairs.into_iter().all(|(p, q)| self.unify(tcx, p, q))
@@ -161,7 +166,7 @@ impl Infer {
             return false;
         }
         match tcx.kind(t) {
-            TyKind::Tuple(xs) | TyKind::Adt(_, xs) | TyKind::FnDef(_, xs) => xs.iter().any(|&x| self.occurs(tcx, v, x)),
+            TyKind::Tuple(xs) | TyKind::Adt(_, xs) | TyKind::FnDef(_, xs) | TyKind::Closure(_, xs) => xs.iter().any(|&x| self.occurs(tcx, v, x)),
             TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => self.occurs(tcx, v, *x),
             TyKind::FnPtr(xs, r) => xs.iter().any(|&x| self.occurs(tcx, v, x)) || self.occurs(tcx, v, *r),
             _ => false,
@@ -175,7 +180,7 @@ impl Infer {
             return true;
         }
         match tcx.kind(t) {
-            TyKind::Tuple(xs) | TyKind::Adt(_, xs) | TyKind::FnDef(_, xs) => xs.iter().any(|&x| self.has_vars(tcx, x)),
+            TyKind::Tuple(xs) | TyKind::Adt(_, xs) | TyKind::FnDef(_, xs) | TyKind::Closure(_, xs) => xs.iter().any(|&x| self.has_vars(tcx, x)),
             TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => self.has_vars(tcx, *x),
             TyKind::FnPtr(xs, r) => xs.iter().any(|&x| self.has_vars(tcx, x)) || self.has_vars(tcx, *r),
             _ => false,
@@ -204,7 +209,7 @@ impl Infer {
             return true;
         }
         match tcx.kind(t) {
-            TyKind::Tuple(xs) | TyKind::Adt(_, xs) | TyKind::FnDef(_, xs) => xs.iter().any(|&x| Self::mentions_var(tcx, x)),
+            TyKind::Tuple(xs) | TyKind::Adt(_, xs) | TyKind::FnDef(_, xs) | TyKind::Closure(_, xs) => xs.iter().any(|&x| Self::mentions_var(tcx, x)),
             TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => Self::mentions_var(tcx, *x),
             TyKind::FnPtr(xs, r) => xs.iter().any(|&x| Self::mentions_var(tcx, x)) || Self::mentions_var(tcx, *r),
             _ => false,
@@ -226,6 +231,7 @@ impl Infer {
             TyKind::Tuple(xs) => TyKind::Tuple(xs.iter().map(|&x| self.resolve(tcx, x, fallback)).collect()),
             TyKind::Adt(a, xs) => TyKind::Adt(a, xs.iter().map(|&x| self.resolve(tcx, x, fallback)).collect()),
             TyKind::FnDef(f, xs) => TyKind::FnDef(f, xs.iter().map(|&x| self.resolve(tcx, x, fallback)).collect()),
+            TyKind::Closure(c, xs) => TyKind::Closure(c, xs.iter().map(|&x| self.resolve(tcx, x, fallback)).collect()),
             TyKind::Ref(m, x) => TyKind::Ref(m, self.resolve(tcx, x, fallback)),
             TyKind::RawPtr(m, x) => TyKind::RawPtr(m, self.resolve(tcx, x, fallback)),
             TyKind::Array(x, n) => TyKind::Array(self.resolve(tcx, x, fallback), n),
