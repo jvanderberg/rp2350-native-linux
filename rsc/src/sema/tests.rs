@@ -279,6 +279,40 @@ fn sig_regions() {
     assert_eq!(codes("fn hr(f: for<'a> fn(&'a i32)) {} fn main() {}"), ["-"]);
 }
 
+/// SigRegions.self_ty: an impl method's self type and its slots in the
+/// method's numbering; None for free fns and trait methods.
+#[test]
+fn sig_regions_self_ty() {
+    let src = "struct F<'a, 'b>(&'a &'b ()); struct S; struct W<T>(T); trait Tr { fn d(&self) -> u8 { 0 } fn r(&self); } \
+               impl<'a, 'b> F<'a, 'b> { fn f<'c>(&self, x: &'c u8) {} } impl<'a> F<'a, 'static> { fn g() {} } impl F<'_, '_> { fn h(self) {} } \
+               impl S { fn s() {} } impl<T> W<T> { fn w(&self) {} } impl<'a> Tr for F<'a, 'a> { fn r(&self) {} } fn free(x: &u8) {} fn main() {}";
+    let (c, d) = run(src);
+    let c = c.unwrap_or_else(|| panic!("errors:\n{}", show(&d)));
+    let st = |name: &str| {
+        let f = c.tcx.fns.iter().find(|f| f.symbol == name).unwrap_or_else(|| panic!("no {}", name));
+        f.regions.as_ref().unwrap().self_ty.as_ref().map(|(t, slots)| {
+            let n = match c.tcx.kind(*t) {
+                crate::ty::TyKind::Adt(a, _) => c.sy.str(c.tcx.adts[a.0 as usize].name).to_string(),
+                k => std::format!("{:?}", k),
+            };
+            (n, slots.clone())
+        })
+    };
+    let some = |n: &str, v: &[u32]| Some((n.to_string(), v.to_vec()));
+    assert_eq!(st("rs.F.f"), some("F", &[1, 2]));
+    assert_eq!(st("rs.F.g"), some("F", &[1, 0]));
+    assert_eq!(st("rs.F.h"), some("F", &[1, 2]));
+    assert_eq!(st("rs.S.s"), some("S", &[]));
+    assert_eq!(st("rs.W.w"), some("W", &[]));
+    assert_eq!(st("rs.free"), None);
+    // a trait impl's method; a trait's default method and declaration
+    assert_eq!(st("rs.F.Tr.r"), some("F", &[1, 1]));
+    assert_eq!(st("rs.Tr.d"), None);
+    if c.tcx.fns.iter().any(|f| f.symbol == "rs.Tr.r") {
+        assert_eq!(st("rs.Tr.r"), None);
+    }
+}
+
 fn adt_regions_of(src: &str, name: &str) -> crate::ty::AdtRegions {
     let (c, d) = run(src);
     let c = c.unwrap_or_else(|| panic!("errors:\n{}", show(&d)));
