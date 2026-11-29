@@ -1141,6 +1141,54 @@ fn foreign_fn_rust_abi() {
     }
 }
 
+/// A fn's symbol goes into the object only when a body refers to it or
+/// defines it: unreferenced Local (with no body), Foreign and Extern fns
+/// leave no symbol and no error; referenced Foreign and Extern ones are
+/// undefined globals; a referenced Local fn with no body is still an
+/// error. Both lowerings.
+#[test]
+fn symbols_only_when_used() {
+    use super::testutil::Elf;
+    for ra in [true, false] {
+        for call_local in [false, true] {
+            let mut c = Crate::new("fn main() {}\n");
+            let (unit, i32t) = (c.unit(), c.int(IntTy::I32));
+            let unused_local = c.local_fn("rs.std.unused", &[i32t], i32t);
+            let unused_foreign = c.local_fn("rs.lib.unused", &[i32t], i32t);
+            c.tcx.fns[unused_foreign.0 as usize].kind = FnKind::Foreign;
+            let _unused_extern = c.ext_fn("ext_unused", &[i32t], i32t, false);
+            let used_foreign = c.local_fn("rs.lib.used", &[i32t], i32t);
+            c.tcx.fns[used_foreign.0 as usize].kind = FnKind::Foreign;
+            let used_extern = c.ext_fn("ext_used", &[i32t], i32t, false);
+            let main = c.local_fn("main", &[], unit);
+            let mut f = Fb::new(&c, main);
+            let b = f.bb();
+            let r = f.tmp(i32t);
+            let b = f.call(b, Callee::Fn(used_foreign), alloc::vec![ci(i32t, 1)], pl(r));
+            let b = f.call(b, Callee::Fn(used_extern), alloc::vec![cp(r)], pl(r));
+            let b = if call_local { f.call(b, Callee::Fn(unused_local), alloc::vec![cp(r)], pl(r)) } else { b };
+            f.ret(b);
+            f.finish(&mut c);
+            c.entry(main);
+            let src = c.src.clone();
+            let res = compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: ra });
+            if call_local {
+                let e = res.err().expect("a referenced fn without a body compiled");
+                assert!(e.contains("no body for rs.std.unused"), "regalloc {ra}: {e}");
+                continue;
+            }
+            let obj = res.unwrap_or_else(|e| panic!("regalloc {ra}: {e}")).0;
+            let e = Elf::parse(&obj);
+            for n in ["rs.std.unused", "rs.lib.unused", "ext_unused"] {
+                assert!(e.sym_info(n).is_none(), "regalloc {ra}: a symbol for unreferenced {n}");
+            }
+            for n in ["rs.lib.used", "ext_used"] {
+                assert_eq!(e.sym_info(n).map(|(sh, i)| (sh, i >> 4)), Some((0, 1)), "regalloc {ra}: {n} is not an undefined global");
+            }
+        }
+    }
+}
+
 /// The streaming API: bodies one at a time while the Tcx grows (a
 /// callee's body before its caller exists; strings, the entry point and
 /// its body added later), and the object linked and run like the rest.
@@ -1185,10 +1233,29 @@ fn session_stream() {
             std::fs::write(d.join(format!("{}.loc", name)), "").unwrap();
         }
     }
-    // a local function without a body
-    let mut c = Crate::new("fn main() {}\n");
-    let unit = c.unit();
-    c.local_fn("nobody", &[], unit);
-    let e = Session::new(&CgOpts::default()).finish(&mut c.tcx).err().unwrap();
-    assert!(e.contains("no body for nobody"), "{}", e);
+    // a local function without a body: fine while nothing calls it, an
+    // error once a body does
+    for called in [false, true] {
+        let mut c = Crate::new("fn main() {}\n");
+        let unit = c.unit();
+        let nobody = c.local_fn("nobody", &[], unit);
+        let main = c.local_fn("main", &[], unit);
+        let mut f = Fb::new(&c, main);
+        let b = f.bb();
+        let u = f.tmp(unit);
+        let b = if called { f.call(b, Callee::Fn(nobody), Vec::new(), pl(u)) } else { b };
+        f.ret(b);
+        f.finish(&mut c);
+        let src = c.src.clone();
+        let mut s = Session::new(&CgOpts::default());
+        let mb = c.bodies.pop().unwrap();
+        s.add_body(&mut c.tcx, &mb, &[&src]).unwrap();
+        let r = s.finish(&mut c.tcx);
+        if called {
+            let e = r.err().unwrap();
+            assert!(e.contains("no body for nobody"), "{}", e);
+        } else {
+            r.unwrap();
+        }
+    }
 }
