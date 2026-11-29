@@ -53,7 +53,7 @@ const FOOT: &[u8; 4] = b"RSCM";
 /// The encoding's version: bump it with any change to what the writer
 /// puts in a section, a record or a blob (`meta::body` included), and
 /// update `meta::tests::format_pinned`.
-pub const FORMAT: u32 = 7;
+pub const FORMAT: u32 = 9;
 /// Header flag: this is std.
 pub const STD: u32 = 1;
 const HDR: usize = 24;
@@ -117,6 +117,28 @@ impl RmetaWriter {
         let o = &mut self.out;
         let mut secs = [(0u32, 0u32); NSEC];
         let mut fn_ix = Vec::with_capacity(tcx.fns.len() + 1);
+        // each fn's symbol as prefix + its name + tail: the distinct
+        // prefixes once, after the strings (a std's are a few dozen:
+        // `rs.std.vec.Vec.`), and per fn the prefix's number and the tail
+        let mut prefixes: Vec<&[u8]> = Vec::new();
+        let split: Vec<(u32, &[u8])> = tcx
+            .fns
+            .iter()
+            .map(|f| {
+                let (s, name) = (f.symbol.as_bytes(), sy.get(f.name));
+                match (0..=s.len().saturating_sub(name.len())).rev().find(|&i| !name.is_empty() && s[i..].starts_with(name)) {
+                    Some(i) => {
+                        let p = &s[..i];
+                        let k = prefixes.iter().position(|x| *x == p).unwrap_or_else(|| {
+                            prefixes.push(p);
+                            prefixes.len() - 1
+                        });
+                        (k as u32 + 1, &s[i + name.len()..])
+                    }
+                    None => (0, s),
+                }
+            })
+            .collect();
         let mut adt_ix = Vec::with_capacity(tcx.adts.len() + 1);
         for (k, sec) in secs.iter_mut().enumerate() {
             let start = o.len();
@@ -125,6 +147,10 @@ impl RmetaWriter {
                     leb::u(o, sy.len() as u64);
                     for i in 0..sy.len() {
                         leb::bytes(o, sy.get(Sym::from_index(i as u32)));
+                    }
+                    leb::u(o, prefixes.len() as u64);
+                    for p in &prefixes {
+                        leb::bytes(o, p);
                     }
                 }
                 1 => {
@@ -165,7 +191,7 @@ impl RmetaWriter {
                 5 => {
                     for f in &tcx.fns {
                         fn_ix.push(o.len() as u32);
-                        put_fn(o, f);
+                        put_fn(o, f, split[fn_ix.len() - 1]);
                     }
                     fn_ix.push(o.len() as u32);
                 }
@@ -360,9 +386,12 @@ fn put_adt(o: &mut Vec<u8>, a: &AdtDef) {
     }
 }
 
-fn put_fn(o: &mut Vec<u8>, f: &FnDef) {
+/// `sym`: the symbol as (prefix number + 1, tail) around the fn's name,
+/// or (0, the whole symbol)
+fn put_fn(o: &mut Vec<u8>, f: &FnDef, sym: (u32, &[u8])) {
     leb::u(o, f.name.index() as u64);
-    leb::bytes(o, f.symbol.as_bytes());
+    leb::u(o, sym.0 as u64);
+    leb::bytes(o, sym.1);
     // (a Foreign fn, re-exported, is written as the Local it is to its
     // own library's readers)
     o.push(matches!(f.kind, FnKind::Extern) as u8 | (f.diverges as u8) << 1 | (f.regions.is_some() as u8) << 2 | (f.instance_of.is_some() as u8) << 3);
@@ -657,6 +686,10 @@ impl<P: Pread> Rmeta<P> {
         for _ in 0..n {
             m.syms.push(sy.intern(r.bytes()?));
         }
+        let n = r.count()?;
+        for _ in 0..n {
+            m.prefixes.push(utf8(r.bytes()?)?);
+        }
         let s = self.section(Sec::Files)?;
         let mut r = Rd::new(&s);
         let n = r.count()?;
@@ -711,7 +744,7 @@ impl<P: Pread> Rmeta<P> {
         let s = self.section(Sec::Fns)?;
         let mut r = Rd::new(&s);
         for _ in 0..self.nfns {
-            let f = get_fn(&mut r, &m)?;
+            let f = get_fn(&mut r, &m, sy)?;
             tcx.fns.push(f);
         }
         for _ in 0..nc {
@@ -919,13 +952,20 @@ fn get_adt(r: &mut Rd, m: &Remap) -> R<AdtDef> {
 }
 
 /// One fn record, its ids through `m`, as [`Rmeta::import`] makes it.
-pub fn decode_fn(rec: &[u8], m: &Remap) -> R<FnDef> {
-    get_fn(&mut Rd::new(rec), m)
+/// `sy`: the interner [`Rmeta::import`] read the strings into.
+pub fn decode_fn(rec: &[u8], m: &Remap, sy: &Interner) -> R<FnDef> {
+    get_fn(&mut Rd::new(rec), m, sy)
 }
 
-fn get_fn(r: &mut Rd, m: &Remap) -> R<FnDef> {
+fn get_fn(r: &mut Rd, m: &Remap, sy: &Interner) -> R<FnDef> {
     let name = m.sym(r.u32()?)?;
-    let symbol = utf8(r.bytes()?)?;
+    let k = r.u32()?;
+    let mut symbol = String::new();
+    if k > 0 {
+        symbol.push_str(m.prefixes.get(k as usize - 1).ok_or_else(|| bad(Error::Corrupt))?);
+        symbol.push_str(sy.str(name));
+    }
+    symbol.push_str(&utf8(r.bytes()?)?);
     let fl = r.byte()?;
     let params = get_tys(r, m)?;
     let ret = m.ty(r.u32()?)?;
