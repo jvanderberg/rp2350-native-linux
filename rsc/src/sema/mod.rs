@@ -382,6 +382,11 @@ pub struct Sema {
     pub fmt_impl_fns: Vec<(TyId, bool, FnId)>,
     /// The synthetic `rs_formatter` struct (rsrt.h): `{out, spec}`.
     pub formatter: Option<AdtId>,
+    /// std-lite's Box, Vec and String: their compiler-known Deref (to `T`,
+    /// `[T]` and `str`) until step 5's Deref trait.
+    pub lang_box: Option<AdtId>,
+    pub lang_vec: Option<AdtId>,
+    pub lang_string: Option<AdtId>,
     /// The virtual `std` (also `core`) module and its `fmt`; `fmt::Error`
     /// and `fmt::Result`.
     pub std_mods: Vec<ModId>,
@@ -494,6 +499,9 @@ impl Sema {
             display_fns: Vec::new(),
             fmt_impl_fns: Vec::new(),
             formatter: None,
+            lang_box: None,
+            lang_vec: None,
+            lang_string: None,
             std_mods: Vec::new(),
             mod_files: Vec::new(),
             track_caller: alloc::collections::BTreeSet::new(),

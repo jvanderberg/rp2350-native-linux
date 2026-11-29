@@ -539,10 +539,11 @@ impl<'a> Ck<'a> {
                     if ma == mt && self.unify(x, y) {
                         return true;
                     }
-                    // &&T -> &T (deref coercion)
+                    // &&T -> &T, &Box<T> -> &T, &Vec<T> -> &[T], &String -> &str
+                    // (deref coercion)
                     let mut inner = x;
                     let mut n = 0u8;
-                    while let Some(TyKind::Ref(_, z)) = self.kind_of(inner) {
+                    while let Some(z) = self.deref_once(inner).filter(|_| n < 8) {
                         n += 1;
                         if self.unify(z, y) {
                             self.t.adj[e.index()] = Adjust { derefs: n + 1, autoref: if mt == Mutbl::Mut { 2 } else { 1 }, ..Adjust::default() };
@@ -1370,6 +1371,7 @@ impl<'a> Ck<'a> {
                 let t = self.expr(x, None);
                 match self.kind_of(t) {
                     Some(TyKind::Ref(_, i)) | Some(TyKind::RawPtr(_, i)) => i,
+                    Some(TyKind::Adt(..)) if self.deref_once(t).is_some() => self.deref_once(t).unwrap(),
                     _ => {
                         let m = cat(&["type `", &self.tys(t), "` cannot be dereferenced"]);
                         self.err(sp, "E0614", m);
@@ -1568,17 +1570,32 @@ impl<'a> Ck<'a> {
     }
 
     /// The autoderef steps of `t`: `t`, `*t`, `**t`, ...
-    fn autoderef(&self, t: TyId) -> Vec<TyId> {
+    fn autoderef(&mut self, t: TyId) -> Vec<TyId> {
         let mut out = Vec::new();
         let mut t = self.sh(t);
         loop {
             out.push(t);
-            match self.kind_of(t) {
-                Some(TyKind::Ref(_, x)) if out.len() < 8 => t = self.sh(x),
+            match self.deref_once(t) {
+                Some(x) if out.len() < 8 => t = self.sh(x),
                 _ => break,
             }
         }
         out
+    }
+
+    /// `*t`'s type, for a reference or (compiler-known Deref) Box<T>,
+    /// Vec<T> or String; None if `t` doesn't deref so.
+    fn deref_once(&mut self, t: TyId) -> Option<TyId> {
+        match self.kind_of(t)? {
+            TyKind::Ref(_, x) => Some(x),
+            TyKind::Adt(a, args) if Some(a) == self.s.lang_box => args.first().copied(),
+            TyKind::Adt(a, args) if Some(a) == self.s.lang_vec => {
+                let el = *args.first()?;
+                Some(self.mk(TyKind::Slice(el)))
+            }
+            TyKind::Adt(a, _) if Some(a) == self.s.lang_string => Some(self.s.p.str_),
+            _ => None,
+        }
     }
 
     fn method_call(&mut self, e: ExprId, mc: ast::MethodCallId) -> TyId {
@@ -1664,6 +1681,21 @@ impl<'a> Ck<'a> {
                 let it = &self.s.traits[tr as usize].items[idx as usize];
                 let (decl, sk) = (it.decl, it.self_kind);
                 return self.method_found(e, &mc, &args, i, st, decl, sk, Some((tr, idx, hint)), None);
+            }
+        }
+        // an array's last step: `[T]`, unsized behind the autoref (rustc's)
+        if let Some(&last) = steps.last() {
+            if let Some(TyKind::Array(el, _)) = self.kind_of(last) {
+                let sl = self.mk(TyKind::Slice(el));
+                let cands: Vec<_> = self.trait_cands(sl, mc.name).into_iter().filter(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind != SelfKind::Value).collect();
+                if cands.len() == 1 {
+                    let (tr, idx, hint) = cands.into_iter().next().unwrap();
+                    let it = &self.s.traits[tr as usize].items[idx as usize];
+                    let (decl, sk) = (it.decl, it.self_kind);
+                    let r = self.method_found(e, &mc, &args, steps.len() - 1, sl, decl, sk, Some((tr, idx, hint)), None);
+                    self.t.adj[mc.recv.index()].unsize = true;
+                    return r;
+                }
             }
         }
         for &a in args.iter() {

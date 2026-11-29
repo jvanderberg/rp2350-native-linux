@@ -753,11 +753,7 @@ impl<'a> B<'a> {
         }
         let mut place = if adj.derefs > 0 || adj.autoref > 0 { self.place(e) } else { Place::local(self.to_temp_e(e)) };
         for _ in 0..adj.derefs {
-            place.proj.push(Proj::Deref);
-            ty = match self.s.tcx.kind(ty) {
-                TyKind::Ref(_, i) | TyKind::RawPtr(_, i) => *i,
-                _ => ty,
-            };
+            (place, ty) = self.deref_place(place, ty, span);
         }
         let mut op = if adj.autoref > 0 {
             let m = if adj.autoref >= 2 { Mutbl::Mut } else { Mutbl::Not };
@@ -892,14 +888,14 @@ impl<'a> B<'a> {
             }
             ExprKind::Unary(AU::Deref, x) => {
                 let xt = self.ety(x);
+                let xt = self.adjusted_ty(x, xt);
                 let p = if crate::sema::typeck::is_place(self.ast, x) && self.t.adj(x) == Adjust::default() {
                     self.place(x)
                 } else {
                     let op = self.operand(x);
-                    let xt = self.adjusted_ty(x, xt);
                     Place::local(self.to_temp(op, xt, span))
                 };
-                proj(&p, Proj::Deref)
+                self.deref_place(p, xt, span).0
             }
             _ => Place::local(self.to_temp_e(e)),
         }
@@ -914,20 +910,55 @@ impl<'a> B<'a> {
             return Place::local(self.to_temp(op, ty, self.sp(e)));
         }
         let mut p = self.place(e);
+        let mut ty = self.ety(e);
+        let span = self.sp(e);
         for _ in 0..adj.derefs {
-            p.proj.push(Proj::Deref);
+            (p, ty) = self.deref_place(p, ty, span);
         }
         p
+    }
+
+    /// `*place` of type `ty`: a reference's or raw pointer's deref, or the
+    /// compiler-known Deref of std-lite's Box (`*b.ptr`), Vec (`[T]`) and
+    /// String (`str`). With its type.
+    pub fn deref_place(&mut self, place: Place, ty: TyId, span: Sp) -> (Place, TyId) {
+        match self.s.tcx.kind(ty).clone() {
+            TyKind::Ref(_, i) | TyKind::RawPtr(_, i) => (proj(&place, Proj::Deref), i),
+            TyKind::Adt(a, args) if Some(a) == self.s.lang_box => {
+                let f = self.field_named(a, b"ptr");
+                (proj(&proj(&place, Proj::Field(f)), Proj::Deref), args[0])
+            }
+            TyKind::Adt(a, args) if Some(a) == self.s.lang_vec || Some(a) == self.s.lang_string => {
+                let to = if Some(a) == self.s.lang_vec { self.ty(TyKind::Slice(args[0])) } else { self.s.p.str_ };
+                self.s.unsupported(self.file, span, "a `Vec` or `String` deref (until the IR can build a fat pointer)");
+                (place, to)
+            }
+            _ => (proj(&place, Proj::Deref), ty),
+        }
+    }
+
+    /// `*x`'s type for `x: ty` (as `deref_place`).
+    pub fn deref_ty(&mut self, ty: TyId) -> TyId {
+        match self.s.tcx.kind(ty).clone() {
+            TyKind::Ref(_, i) | TyKind::RawPtr(_, i) => i,
+            TyKind::Adt(a, args) if Some(a) == self.s.lang_box => args[0],
+            TyKind::Adt(a, args) if Some(a) == self.s.lang_vec => self.ty(TyKind::Slice(args[0])),
+            TyKind::Adt(a, _) if Some(a) == self.s.lang_string => self.s.p.str_,
+            _ => ty,
+        }
+    }
+
+    /// The index of `a`'s field `name` (0 if it has none so named).
+    pub fn field_named(&self, a: crate::ty::AdtId, name: &[u8]) -> u32 {
+        let fs = &self.s.tcx.adt(a).variants[0].fields;
+        fs.iter().position(|f| f.name.is_some_and(|n| self.s.sy.get(n) == name)).unwrap_or(0) as u32
     }
 
     /// The type of `e`'s value after its adjustments.
     pub fn adjusted_ty(&mut self, e: ExprId, mut ty: TyId) -> TyId {
         let adj = self.t.adj(e);
         for _ in 0..adj.derefs {
-            ty = match self.s.tcx.kind(ty) {
-                TyKind::Ref(_, i) | TyKind::RawPtr(_, i) => *i,
-                _ => ty,
-            };
+            ty = self.deref_ty(ty);
         }
         if adj.autoref > 0 {
             let m = if adj.autoref >= 2 { Mutbl::Mut } else { Mutbl::Not };

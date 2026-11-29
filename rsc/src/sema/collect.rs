@@ -189,6 +189,15 @@ impl Sema {
                 _ => None,
             }
         };
+        for (m, n) in [(&b"boxed"[..], &b"Box"[..]), (b"vec", b"Vec"), (b"string", b"String")] {
+            if let Some(Def::Adt(a)) = item(self, m, n, Ns::Type) {
+                match m {
+                    b"boxed" => self.lang_box = Some(a),
+                    b"vec" => self.lang_vec = Some(a),
+                    _ => self.lang_string = Some(a),
+                }
+            }
+        }
         for (m, n) in [(&b"option"[..], &b"Option"[..]), (b"result", b"Result")] {
             let Some(Def::Adt(a)) = item(self, m, n, Ns::Type) else { panic!("std-lite: no {}", core::str::from_utf8(n).unwrap_or("?")) };
             if m == b"option" {
