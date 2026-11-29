@@ -35,7 +35,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::leb::{self, bad, Rd};
-use super::{encode_body, Remap, R};
+use super::{encode_body, Error, Remap, R};
 use crate::diag::FileId;
 use crate::ir::Body;
 use crate::syntax::ast::Sp;
@@ -391,7 +391,7 @@ impl Pread for Bytes<'_> {
         Ok(self.0.len() as u64)
     }
     fn pread(&mut self, off: u64, buf: &mut [u8]) -> R<()> {
-        let s = usize::try_from(off).ok().and_then(|o| self.0.get(o..o.checked_add(buf.len())?)).ok_or_else(|| bad("meta: read past the end"))?;
+        let s = usize::try_from(off).ok().and_then(|o| self.0.get(o..o.checked_add(buf.len())?)).ok_or_else(|| bad(Error::Truncated))?;
         buf.copy_from_slice(s);
         Ok(())
     }
@@ -415,39 +415,39 @@ impl<P: Pread> Rmeta<P> {
     pub fn open(mut p: P) -> R<Rmeta<P>> {
         let len = p.len()?;
         if len < (MAGIC.len() + 12) as u64 {
-            return Err(bad("meta: not an rmeta file"));
+            return Err(bad(Error::NotRmeta));
         }
         let mut m = [0u8; 8];
         p.pread(0, &mut m)?;
         let mut foot = [0u8; 12];
         p.pread(len - 12, &mut foot)?;
         if &m != MAGIC || &foot[8..] != FOOT {
-            return Err(bad("meta: not an rmeta file"));
+            return Err(bad(Error::NotRmeta));
         }
         let t = u32::from_le_bytes([foot[0], foot[1], foot[2], foot[3]]) as u64;
         let tl = u32::from_le_bytes([foot[4], foot[5], foot[6], foot[7]]) as u64;
         if t + tl != len - 12 || tl < 16 + 8 * NSEC as u64 {
-            return Err(bad("meta: bad trailer"));
+            return Err(bad(Error::NotRmeta));
         }
         let mut h = [0u8; 16 + 8 * NSEC];
         p.pread(t, &mut h)?;
         let w = |i: usize| u32::from_le_bytes([h[4 * i], h[4 * i + 1], h[4 * i + 2], h[4 * i + 3]]);
         if w(0) != NSEC as u32 {
-            return Err(bad("meta: bad trailer"));
+            return Err(bad(Error::NotRmeta));
         }
         let (nfns, nadts, nbodies) = (w(1), w(2), w(3));
         let mut secs = [(0, 0); NSEC];
         for (k, s) in secs.iter_mut().enumerate() {
             *s = (w(4 + 2 * k), w(5 + 2 * k));
             if s.0 as u64 + s.1 as u64 > t {
-                return Err(bad("meta: bad section"));
+                return Err(bad(Error::NotRmeta));
             }
         }
         let fn_ix = t + h.len() as u64;
         let adt_ix = fn_ix + 4 * (nfns as u64 + 1);
         let body_ix = adt_ix + 4 * (nadts as u64 + 1);
         if body_ix + 12 * nbodies as u64 != t + tl {
-            return Err(bad("meta: bad trailer"));
+            return Err(bad(Error::NotRmeta));
         }
         Ok(Rmeta { p, secs, nfns, nadts, nbodies, fn_ix, adt_ix, body_ix })
     }
@@ -491,13 +491,13 @@ impl<P: Pread> Rmeta<P> {
 
     fn record(&mut self, ix: u64, i: u32, n: u32, s: Sec) -> R<Vec<u8>> {
         if i >= n {
-            return Err(bad("meta: id out of range"));
+            return Err(bad(Error::OutOfRange));
         }
         let a = self.word(ix + 4 * i as u64)?;
         let b = self.word(ix + 4 * i as u64 + 4)?;
         let (so, sl) = self.secs[s as usize];
         if a > b || a < so || b > so + sl {
-            return Err(bad("meta: bad record"));
+            return Err(bad(Error::NotRmeta));
         }
         self.read(a as u64, b - a)
     }
@@ -514,7 +514,7 @@ impl<P: Pread> Rmeta<P> {
                 let off = self.word(e + 4)?;
                 let len = self.word(e + 8)?;
                 if off as u64 + len as u64 > self.secs[0].0 as u64 {
-                    return Err(bad("meta: bad body index"));
+                    return Err(bad(Error::NotRmeta));
                 }
                 return self.read(off as u64, len).map(Some);
             }
@@ -551,7 +551,7 @@ impl<P: Pread> Rmeta<P> {
             let mut line_starts = Vec::with_capacity(k);
             let mut at = 0u32;
             for _ in 0..k {
-                at = at.checked_add(r.u32()?).ok_or_else(|| bad("meta: bad file"))?;
+                at = at.checked_add(r.u32()?).ok_or_else(|| bad(Error::Corrupt))?;
                 line_starts.push(at);
             }
             m.files.push(FileId(tcx.files.len() as u32));
@@ -628,7 +628,7 @@ impl<P: Pread> Rmeta<P> {
 }
 
 fn utf8(b: &[u8]) -> R<String> {
-    core::str::from_utf8(b).map(String::from).map_err(|_| bad("meta: a name that is not UTF-8"))
+    core::str::from_utf8(b).map(String::from).map_err(|_| bad(Error::Corrupt))
 }
 fn get_opt(r: &mut Rd) -> R<Option<u32>> {
     let x = r.u32()?;
@@ -662,7 +662,7 @@ fn get_tys(r: &mut Rd, m: &Remap) -> R<Vec<TyId>> {
 fn get_span(r: &mut Rd) -> R<Sp> {
     let lo = r.u32()?;
     let hi = lo as i64 + r.i()?;
-    let hi = u32::try_from(hi).map_err(|_| bad("meta: bad span"))?;
+    let hi = u32::try_from(hi).map_err(|_| bad(Error::Corrupt))?;
     Ok(Sp { lo, hi })
 }
 
@@ -694,7 +694,7 @@ fn intern_tys(s: &[u8], tcx: &mut Tcx, m: &mut Remap) -> R<()> {
         let k = match tag {
             0 => Some(TyKind::Bool),
             1 => Some(TyKind::Char),
-            2 => Some(TyKind::Int(*INTS.get(r.byte()? as usize).ok_or_else(|| bad("meta: bad type"))?)),
+            2 => Some(TyKind::Int(*INTS.get(r.byte()? as usize).ok_or_else(|| bad(Error::Corrupt))?)),
             3 => Some(TyKind::Float(if r.byte()? == 0 { FloatTy::F32 } else { FloatTy::F64 })),
             4 => Some(TyKind::Str),
             5 => Some(TyKind::Never),
@@ -724,7 +724,7 @@ fn intern_tys(s: &[u8], tcx: &mut Tcx, m: &mut Remap) -> R<()> {
             }
             14 => Some(TyKind::Param(r.u32()?)),
             255 => None,
-            _ => return Err(bad("meta: bad type")),
+            _ => return Err(bad(Error::Corrupt)),
         };
         m.tys.push(match k {
             Some(k) => tcx.intern(k),
@@ -819,6 +819,6 @@ fn get_data(r: &mut Rd, m: &Remap) -> R<DataDef> {
             DataDef::Spec { fill, width, precision, flags, align, ty }
         }
         3 => DataDef::Extern(utf8(r.bytes()?)?),
-        _ => return Err(bad("meta: bad data")),
+        _ => return Err(bad(Error::Corrupt)),
     })
 }
