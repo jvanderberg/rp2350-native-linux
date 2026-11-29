@@ -14,7 +14,9 @@ Columns:
   worktree; advisory only, it shows which gaps are already fixed in flight.
 - **wa**: with the gaps worked around (a scratch copy), does the rest of
   the program match rustc? That's how deeper bugs are found behind the
-  first rejects.
+  first rejects. The copies are in wa/ (`PORTS_DIR=tests/ports/wa
+  tests/ports/run.sh NAME`); each one's header names the gaps it works
+  around.
 
 | Program | Lines | Kind | rustc | rsc (plan) | rsc (preview) | wa | Gaps |
 |---|---|---|---|---|---|---|---|
@@ -35,6 +37,12 @@ Columns:
 | json | 386 | JSON lexer + parser, Index impls, pretty printer, path queries | ok | reject | reject | ok | S37, P4, P6, P12, P15, P19, P27, P30, P32 |
 | aoc_crates | 159 | AoC: crate stacks (FromStr for a struct, slice patterns) and monkeys (Box<dyn Fn>) | ok | reject | reject | ok | S37, R1, R2, P5, P7, P21, P34, P35, D1 |
 | aoc_bits | 172 | AoC bit tricks: diagnostic, floating-bit masks, submasks, Gray codes, bitboard flood | ok | reject | reject | ok | S37, P7, P17, P30, P31 |
+| rain | 301 | port of extras/games/rain.c: fixed-point drops, a Terminal trait, generic render | ok | reject | reject | ok | S37, P4, P7, K1 |
+| traits_math | 399 | Rational with the operator traits, Sum/Product, a Num trait, generic Vec2/Matrix/Poly, Shape trait | ok | reject | reject | ok | S37, R1, P7, P36, P37, P38, P39, P40, **ICE1** |
+| ledger | 264 | bank ledger over files: BufWriter, writeln! to a File, io::ErrorKind, remove_file, exit status | ok | reject | reject | ok | S37, P11, P41 |
+| asteroids | 438 | port of extras/games/asteroids.c's game: 16.16 physics, Vec + retain, let-else, autopilot | ok | reject | **ok** | — | S37 |
+| aoc_cards | 137 | AoC camel cards: lines into structs, HashMap counting, sort by derived Ord keys | ok | reject | reject | ok | S37, P23, P35, **ICE2** |
+| aoc_sand | 188 | AoC falling sand: nested collect into Result, windows, labeled continue/break, HashSet sim | ok | reject | reject | ok | S37, R1, P16, P23 |
 
 ## Gaps
 
@@ -82,5 +90,15 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P33 | std | `AsRef` (a user bound `S: AsRef<str>`): "this standard library trait … not supported" | `fn f<S: AsRef<str>>(s: S) -> usize { s.as_ref().len() }` | open |
 | P34 | std | `Vec::drain` | `v.drain(1..3).collect::<Vec<_>>()` | open |
 | P35 | std | `sort_unstable_by` (and `_by_key`; `sort_unstable` works) | `v.sort_unstable_by(\|a, b\| b.cmp(a))` | open |
+| **ICE1** | sema | panic at src/sema/traits.rs:650 (resolve_trait_call: "range end index 3 out of range for slice of length 2") on an operator over a generic ADT whose impl bounds say `T: Copy + Mul<Output = T>`, used inside a generic fn | `struct W<T>(T); impl<T: Copy + Mul<Output = T>> Mul for W<T> { type Output = T; fn mul(self, o: W<T>) -> T { self.0 * o.0 } } fn f<T: Copy + Mul<Output = T>>(a: T, b: T) -> T { W(a) * W(b) }` | open (reported at once) |
+| **ICE2** | sema/codegen | `codegen: call: wrong argument count` when a `#[track_caller]` fn item goes through a generic `F: Fn` (so `.map(Option::unwrap)`, `.lines().map(Result::unwrap)`) | `#[track_caller] fn check(x: i32) -> i32 { x * 2 } fn apply<F: Fn(i32) -> i32>(f: F, x: i32) -> i32 { f(x) } fn main() { apply(check, 3); }` | open (reported at once) |
+| K1 | sema | `(LIT op x) as u8` with x: u32: the cast's target leaks into the literal ("expected u8, found u32"); `(x op LIT) as u8` works. The stackfall port's `(3 - d) as u8` | `let cp: u32 = 5; let b = (0xE0 \| cp) as u8;` | open (known from stackfall) |
+| P36 | sema | an associated const in a trait: "not supported" | `trait Num { const ZERO: Self; } impl Num for i64 { const ZERO: i64 = 0; }` | open |
+| P37 | sema | a pattern in a fn parameter: "not supported" (closure parameters work) | `fn index(&self, (r, c): (usize, usize)) -> &T` | open |
+| P38 | sema | an array of array refs doesn't coerce to `&[&[T]]` at a call or a typed let | `fn total(rows: &[&[i64]]) -> i64 {..} total(&[&[1, 1], &[1, 0]]);` | open |
+| P39 | std | Iterator `max_by`, `min_by` | `v.iter().max_by(\|a, b\| a.partial_cmp(b).unwrap())` | open |
+| P40 | sema | method lookup doesn't autoref to a trait impl on `&T` | `impl<'a> Mul for &'a M {..}` then `a.mul(&a)` gives E0599 (`&a * &a` and `Mul::mul(&a, &a)` work) | open |
+| P41 | std | `fs::OpenOptions` (append) | `OpenOptions::new().create(true).append(true).open("log")` | open |
+| P42 | std (minor) | `str::len` as a path (`.map(str::len)`); `str::to_string` works | `vec!["ab"].into_iter().map(str::len)` | open |
 
 Plan head: c281289.
