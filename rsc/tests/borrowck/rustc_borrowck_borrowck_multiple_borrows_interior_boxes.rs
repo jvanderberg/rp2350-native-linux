@@ -1,6 +1,5 @@
 //@ milestone: M5
 //@ expect: accept
-//@ known: H: derive(Clone) of Option<Box<Foo>> needs std-lite's `impl<T: Clone> Clone for Box<T>` (step 5)
 // From rustc's tests/ui/borrowck/borrowck-multiple-borrows-interior-boxes.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
 // with its //@ directives and //~ annotations removed.
 #![allow(dead_code)]

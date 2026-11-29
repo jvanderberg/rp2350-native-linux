@@ -73,7 +73,9 @@ def kind(t):
 
 # non-Copy kinds (--drop): ('d', D) a struct with a Drop impl, ('h', H) a struct
 # holding them, ('od', D) Option<D>, ('m', M) an enum with D payloads
-NC = ("d", "h", "od", "m")
+NC = ("d", "h", "od", "m", "hs", "hv", "hb")
+# --heap: ('hs', 'String'), ('hv', T) Vec<T>, ('hb', T) Box<T> (T a scalar): always Clone and PartialEq
+HEAP = ("hs", "hv", "hb")
 
 
 def is_nc(t):
@@ -98,8 +100,12 @@ class Prog:
             return "(" + inner[0] + ",)" if len(inner) == 1 else "(" + ", ".join(inner) + ")"
         if k == "arr":
             return "[%s; %d]" % (self.rs(t[1]), t[2])
-        if k in ("st", "en", "d", "h", "m"):
+        if k in ("st", "en", "d", "h", "m", "hs"):
             return t[1]
+        if k == "hv":
+            return "Vec<%s>" % t[1]
+        if k == "hb":
+            return "Box<%s>" % t[1]
         if k == "od":
             return "Option<%s>" % t[1]
         if k == "pair":
@@ -214,8 +220,12 @@ class Ctx:
 
 class Gen:
     def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False, known_triggers=False,
-                 clone=False, eq=False):
+                 clone=False, eq=False, ord=False, heap=False):
         self.r = random.Random(seed)
+        self.heap = heap  # String, Vec<T>, Box<T> as Drop types (with --drop): clone, ==, push, len, {:?}
+        self.ord = ord  # PartialOrd/Ord: derives, an impl by hand (overriding lt), PartialOrd<T>, cmp, max/min/clamp
+        self.ord_impl = set()  # value structs with a hand-written PartialOrd
+        self.ord_types = set()  # value structs and enums deriving Ord
         self.eq = eq  # PartialEq/Eq: impls by hand (an overriding ne), Eq, PartialEq<T>, generic and UFCS ==
         self.eq_impl = set()  # value structs with a hand-written PartialEq
         self.eq_types = set()  # value structs and enums that are Eq too
@@ -359,7 +369,7 @@ class Gen:
             fields = []
             for j in range(self.r.randint(1, 4)):
                 c = self.r.randint(0, 3)
-                t = ("d", self.pick(ds)) if c == 0 else ("od", self.pick(ds)) if c == 1 else self.scalar_ty() if c == 2 else self.value_ty(1)
+                t = self.heap_ty() if self.heap and self.chance(0.3) else ("d", self.pick(ds)) if c == 0 else ("od", self.pick(ds)) if c == 1 else self.scalar_ty() if c == 2 else self.value_ty(1)
                 fields.append(("g%d" % j, t))
             if not any(is_nc(t) for _, t in fields):
                 fields.append(("g%d" % len(fields), ("d", self.pick(ds))))
@@ -377,13 +387,13 @@ class Gen:
         cr = random.Random(self.seed ^ 0xc10e)
         for name in sorted(self.p.ncs):
             k, fields, _ = self.p.ncs[name]
-            parts = [ft[1] for _, ft in fields if is_nc(ft)]
+            parts = [ft[1] for _, ft in fields if is_nc(ft) and kind(ft) not in HEAP]
             if all(p in self.clonable for p in parts) and cr.random() < 0.85:
                 self.clonable.add(name)
                 if cr.random() < 0.3:
                     self.clone_impl.add(name)
         for name in sorted(self.p.ncenums):
-            parts = [pt[1] for _, _, payload in self.p.ncenums[name] for _, pt in payload if is_nc(pt)]
+            parts = [pt[1] for _, _, payload in self.p.ncenums[name] for _, pt in payload if is_nc(pt) and kind(pt) not in HEAP]
             if all(p in self.clonable for p in parts) and cr.random() < 0.8:
                 self.clonable.add(name)
 
@@ -394,8 +404,15 @@ class Gen:
             ts, fields = self.p.structs[name]
             if er.random() < 0.3:
                 self.eq_impl.add(name)
-            if is_int(fields[0][1]) and er.random() < 0.3:
-                self.eq_cross[name] = fields[0][1]
+            if is_int(fields[0][1]) and er.random() < 0.3 and self.known_triggers:
+                self.eq_cross[name] = fields[0][1]  # bug 12: rsc picks the wrong one of two impls
+        self.compute_eq_types()
+        for name in sorted(self.p.ncs) + sorted(self.p.ncenums):
+            if er.random() < 0.7:
+                self.nc_eq.add(name)
+        self.nc_eq_fix()
+
+    def compute_eq_types(self):
         changed = True
         while changed:  # Eq: no floats anywhere, and every part Eq
             changed = False
@@ -407,17 +424,157 @@ class Gen:
                 if all(self.is_eq(t) for t in parts):
                     self.eq_types.add(name)
                     changed = True
-        for name in sorted(self.p.ncs) + sorted(self.p.ncenums):
-            if er.random() < 0.7:
-                self.nc_eq.add(name)
+
+    def nc_eq_fix(self):
         for name in sorted(self.p.ncs):  # an H's D parts must be PartialEq too
-            parts = [ft[1] for _, ft in self.p.ncs[name][1] if is_nc(ft)]
+            parts = [ft[1] for _, ft in self.p.ncs[name][1] if is_nc(ft) and kind(ft) not in HEAP]
             if not all(p in self.nc_eq for p in parts):
                 self.nc_eq.discard(name)
         for name in sorted(self.p.ncenums):
-            parts = [pt[1] for _, _, payload in self.p.ncenums[name] for _, pt in payload if is_nc(pt)]
+            parts = [pt[1] for _, _, payload in self.p.ncenums[name] for _, pt in payload if is_nc(pt) and kind(pt) not in HEAP]
             if not all(p in self.nc_eq for p in parts):
                 self.nc_eq.discard(name)
+
+    def pick_ord(self):
+        """Every value type is PartialOrd (derived, or by hand for some structs); Ord where Eq."""
+        orr = random.Random(self.seed ^ 0x0d0d)
+        if not self.eq:
+            self.compute_eq_types()
+        for name in sorted(self.p.structs):
+            if orr.random() < 0.25:
+                self.ord_impl.add(name)
+        changed = True
+        while changed:
+            changed = False
+            for name in sorted(self.p.structs) + sorted(self.p.enums):
+                if name in self.ord_types or name not in self.eq_types or name in self.ord_impl:
+                    continue
+                parts = [ft for _, ft in self.p.structs[name][1]] if name in self.p.structs else \
+                    [pt for _, _, payload in self.p.enums[name] for _, pt in payload]
+                if all(self.is_ord(t) for t in parts):
+                    self.ord_types.add(name)
+                    changed = True
+
+    def is_ord(self, t):
+        if isinstance(t, str):
+            return t not in ("f32", "f64")
+        k = kind(t)
+        if k in ("st", "en"):
+            return t[1] in self.ord_types
+        if k == "tup":
+            return all(self.is_ord(x) for x in t[1:])
+        if k in ("arr", "opt", "pair"):
+            return self.is_ord(t[1])
+        if k == "res":
+            return self.is_ord(t[1]) and self.is_ord(t[2])
+        return False
+
+    def value_derives(self, name, struct):
+        ds = ["Clone", "Copy", "Debug"]
+        if not (struct and name in self.eq_impl):
+            ds.append("PartialEq")
+            if name in self.eq_types and (self.eq or self.ord):
+                ds.append("Eq")
+        if self.ord and not (struct and name in self.ord_impl):
+            ds.append("PartialOrd")
+        if name in self.ord_types:
+            ds.append("Ord")
+        return "#[derive(%s)]" % ", ".join(ds)
+
+    def ord_source(self):
+        o = ["use std::cmp::Ordering;", ""]
+        for name in sorted(self.ord_impl):
+            fa = [f for f, _ in self.p.structs[name][1]]
+            # partial_cmp looks at the first field, the overriding lt at the last
+            o.append("impl PartialOrd for %s {" % name)
+            o.append("    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {")
+            o.append("        self.%s.partial_cmp(&other.%s)" % (fa[0], fa[0]))
+            o.append("    }")
+            if len(fa) > 1:
+                o.append("    fn lt(&self, other: &Self) -> bool {")
+                o.append("        self.%s < other.%s" % (fa[-1], fa[-1]))
+                o.append("    }")
+            o.append("}")
+            o.append("")
+        for name in sorted(self.eq_cross):
+            t = self.eq_cross[name]
+            f = self.p.structs[name][1][0][0]
+            o.append("impl PartialOrd<%s> for %s {" % (t, name))
+            o.append("    fn partial_cmp(&self, other: &%s) -> Option<Ordering> {" % t)
+            o.append("        self.%s.partial_cmp(other)" % f)
+            o.append("    }")
+            o.append("}")
+            o.append("")
+        o.append("fn largest<T: PartialOrd + Copy>(a: T, b: T) -> T {\n    if a > b { a } else { b }\n}\n")
+        o.append("fn largest_of<T: PartialOrd + Copy>(xs: &[T]) -> T {\n    let mut m = xs[0];\n    for i in 1..xs.len() {\n"
+                 "        if xs[i] > m {\n            m = xs[i];\n        }\n    }\n    m\n}\n")
+        if self.m5:
+            o.append("fn less<T: PartialOrd>(a: &T, b: &T) -> bool {\n    a < b\n}\n")
+            o.append("fn order<T: Ord>(a: &T, b: &T) -> i32 {\n    match a.cmp(b) {\n        Ordering::Less => -1,\n"
+                     "        Ordering::Equal => 0,\n        Ordering::Greater => 1,\n    }\n}\n")
+            o.append("fn top<T: Ord + Copy>(a: T, b: T) -> T {\n    a.max(b)\n}\n")
+        return o
+
+    ORD_VALUE = ("tup", "arr", "st", "en", "opt", "res", "pair")
+
+    def ord_expr(self, env, ctx, d):
+        """A bool from the --ord shapes, or None."""
+        vs = [v for v in env.vars() if not is_nc(v.ty) and (kind(v.ty) in self.ORD_VALUE or isinstance(v.ty, str))]
+        if not vs:
+            return None
+        v = self.pick(vs)
+        b, _ = self.expr(v.ty, env, ctx, d + 1, True)
+        ordt = self.is_ord(v.ty)
+        c = self.wpick([(4, "rel"), (3 if ordt else 0, "cmp"), (2, "pcmp"), (1 if ordt else 0, "then"),
+                        (2 if self.m5 else 0, "generic"), (2 if v.ty[1:] and kind(v.ty) == "st" and v.ty[1] in self.eq_cross else 0, "cross")])
+        if c == "cross":
+            b, _ = self.expr(self.eq_cross[v.ty[1]], env, ctx, d + 1, True)
+            return "(%s %s %s)" % (v.name, self.pick(["<", "<=", ">", ">="]), b)
+        if c == "cmp":
+            m = self.pick(["is_lt", "is_le", "is_gt", "is_ge", "is_eq", "is_ne"])
+            if self.chance(0.3):
+                return "%s.cmp(&%s).reverse().%s()" % (v.name, b, m)
+            if self.chance(0.4):
+                return "(%s.cmp(&%s) == Ordering::%s)" % (v.name, b, self.pick(["Less", "Equal", "Greater"]))
+            return "%s.cmp(&%s).%s()" % (v.name, b, m)
+        if c == "pcmp":
+            if self.chance(0.3):
+                return "%s.partial_cmp(&%s).is_none()" % (v.name, b)
+            return "(%s.partial_cmp(&%s) %s Some(Ordering::%s))" % (v.name, b, self.pick(["==", "!="]),
+                                                                    self.pick(["Less", "Equal", "Greater"]))
+        if c == "then":
+            b2, _ = self.expr(v.ty, env, ctx, d + 1, True)
+            return "%s.cmp(&%s).then(%s.cmp(&%s)).%s()" % (v.name, b, v.name, b2, self.pick(["is_lt", "is_ge", "is_eq"]))
+        if c == "generic":
+            if ordt and self.chance(0.4):
+                return "(order(&%s, &%s) %s 0)" % (v.name, b, self.pick(["==", "<", ">"]))
+            return "less(&%s, &%s)" % (v.name, b)
+        return "(%s %s %s)" % (v.name, self.pick(["<", "<=", ">", ">="]), b)
+
+    def ord_scalar_expr(self, t, env, ctx, d):
+        """max/min/clamp/std::cmp on an int, char or bool, or a match on a cmp; or None."""
+        a, ao = self.expr(t, env, ctx, d + 1, True)
+        b, bo = self.expr(t, env, ctx, d + 1, True)
+        c = self.wpick([(3, "maxmin"), (2, "std"), (2 if is_int(t) else 0, "clamp"), (2 if is_int(t) else 0, "match"),
+                        (1 if self.m5 else 0, "top"), (2, "largest")])
+        if c == "largest":
+            arrs = [v.name for v in env.vars() if kind(v.ty) == "arr" and v.ty[1] == t and v.ty[2] > 0]
+            if arrs and self.chance(0.6):
+                return "largest_of(&%s)" % self.pick(arrs), True
+            return "largest(%s, %s)" % (a, b), ao or bo
+        if c == "clamp":
+            lo, hi = sorted([self.int_value(t), self.int_value(t)])
+            return "(%s).clamp(%s, %s)" % (a, self.int_lit(t, lo), self.int_lit(t, hi)), ao
+        if c == "match":
+            x, _ = self.expr(t, env, ctx, d + 1, True)
+            y, _ = self.expr(t, env, ctx, d + 1, True)
+            return "(match (%s).cmp(&%s) { Ordering::Less => %s, Ordering::Equal => %s, Ordering::Greater => %s })" % (
+                a, b, x, y, self.int_lit(t)), ao or bo
+        if c == "std":
+            return "std::cmp::%s(%s, %s)" % (self.pick(["max", "min"]), a, b), ao or bo
+        if c == "top":
+            return "top(%s, %s)" % (a, b), ao or bo
+        return "(%s).%s(%s)" % (a, self.pick(["max", "min"]), b), ao or bo
 
     def is_eq(self, t):
         """t is Eq (decided types only: see pick_eq)."""
@@ -480,7 +637,8 @@ class Gen:
                 return "(%s %s %s)" % (v.name, self.pick(["==", "!="]), b)
             return None
         if c == "nc":
-            vs = [v for v in env.vars() if is_nc(v.ty) and v.ty[1] in self.nc_eq]
+            # (places only: `v == <temporary>` of a Vec/String is an open rsc bug)
+            vs = [v for v in env.vars() if is_nc(v.ty) and (kind(v.ty) in HEAP or v.ty[1] in self.nc_eq)]
             if not vs:
                 return None
             v = self.pick(vs)
@@ -497,8 +655,32 @@ class Gen:
             return "%s(&%s, &%s)" % (f, v.name, b)
         return "PartialEq::%s(&%s, &%s)" % (self.pick(["eq", "ne"]), v.name, b)
 
+    def heap_tys(self, env, kinds):
+        """The heap types of the locals and of their (or their referents') H fields."""
+        out = set()
+        for v in env.vars():
+            t = v.ty[1] if kind(v.ty) in ("ref", "mut") and is_nc(v.ty[1]) else v.ty
+            if kind(t) in kinds:
+                out.add(t)
+            if kind(t) == "h":
+                out |= {ft for _, ft in self.p.ncs[t[1]][1] if kind(ft) in kinds}
+        return sorted(out)
+
+    def heap_scalar(self, t, env, ctx):
+        """`v.len() as T`, `*b` (a Box<T>), or None."""
+        hts = self.heap_tys(env, HEAP)
+        cands = []
+        for ht in hts:
+            for p, _ in self.places(env, ht, ctx):
+                q = "(%s)" % p if p.startswith("*") else p
+                if kind(ht) in ("hv", "hs"):
+                    cands.append("(%s.len() as %s)" % (q, t) if t != "usize" else "%s.len()" % q)
+                elif ht[1] == t:
+                    cands.append("(*%s)" % p if not p.startswith("*") else "(*(%s))" % p)
+        return self.pick(cands) if cands else None
+
     def is_clone(self, t):
-        return is_nc(t) and t[1] in self.clonable
+        return is_nc(t) and (kind(t) in HEAP or t[1] in self.clonable)
 
     def clone_expr(self, t, env, ctx):
         """`P.clone()` of a readable place of type t (or `dup(&P)`), or None."""
@@ -512,8 +694,14 @@ class Gen:
             return "dup(&%s)" % p
         return "(%s).clone()" % p if p.startswith("*") else "%s.clone()" % p
 
+    def heap_ty(self):
+        c = self.wpick([(2, "hs"), (2, "hv"), (1, "hb")])
+        return ("hs", "String") if c == "hs" else (c, self.scalar_ty())
+
     def nc_ty(self):
-        c = self.wpick([(4, "d"), (2, "od"), (2, "h"), (1, "m")])
+        c = self.wpick([(4, "d"), (2, "od"), (2, "h"), (1, "m"), (4 if self.heap else 0, "heap")])
+        if c == "heap":
+            return self.heap_ty()
         if c == "h":
             hs = [n for n in self.p.ncs if self.p.ncs[n][0] == "h"]
             if hs:
@@ -544,7 +732,11 @@ class Gen:
                     o.append("        %s { id: self.id + 1000, v: self.v }" % name)
                 else:
                     o.append('        println!("clone %s");' % name)
-                    o.append("        %s { %s }" % (name, ", ".join("%s: self.%s.clone()" % (f, f) for f, _ in fields)))
+                    # bug 13: .clone() of a &'static str (or what holds one) keeps the borrow's lifetime
+                    # in rsc; the Copy fields are copied unless --known-triggers
+                    o.append("        %s { %s }" % (name, ", ".join(
+                        "%s: self.%s.clone()" % (f, f) if is_nc(ft) or self.known_triggers else "%s: self.%s" % (f, f)
+                        for f, ft in fields)))
                 o.append("    }")
                 o.append("}")
                 o.append("")
@@ -581,6 +773,20 @@ class Gen:
             self.did += 1
             vt = self.p.ncs[t[1]][1][1][1]
             return "%s { id: %d, v: %s }" % (t[1], self.did, self.expr(vt, env, ctx, 2, False)[0] if ctx else self.lit(vt, False))
+        if k == "hs":
+            c = self.r.randint(0, 3)
+            if c == 0:
+                return "String::new()"
+            return ("String::from(%s)" if c == 1 else "%s.to_string()") % self.pick(self.STRS)
+        if k == "hv":
+            n = self.r.randint(0, 4)
+            if n == 0:
+                return "Vec::new()"
+            if self.chance(0.3):
+                return "vec![%s; %d]" % (self.expr(t[1], env, ctx, 2, True)[0] if ctx else self.lit(t[1]), self.r.randint(1, 6))
+            return "vec![%s]" % ", ".join(self.expr(t[1], env, ctx, 2, True)[0] if ctx else self.lit(t[1]) for _ in range(n))
+        if k == "hb":
+            return "Box::new(%s)" % (self.expr(t[1], env, ctx, 2, True)[0] if ctx else self.lit(t[1]))
         if k == "od":
             if self.chance(0.3):
                 return "None"
@@ -637,7 +843,24 @@ class Gen:
         """A move, a reassignment (dropping the old value), or a match on a non-Copy local."""
         pad = "    " * ind
         nvs = [v for v in env.vars() if is_nc(v.ty)]
-        c = self.wpick([(2, "drop"), (2, "rename"), (1, "let_"), (3, "assign"), (3, "match")])
+        c = self.wpick([(2, "drop"), (2, "rename"), (1, "let_"), (3, "assign"), (3, "match"),
+                        (3 if self.heap else 0, "push"), (3 if self.heap else 0, "show")])
+        if c == "push":
+            ps = [(p, t) for t in self.heap_tys(env, ("hv", "hs"))
+                  for p, _ in self.places(env, t, ctx, mutable=True) if self._assignable(p, env)]
+            if not ps:
+                return None
+            p, t = self.pick(ps)
+            p = "(%s)" % p if p.startswith("*") else p
+            if t == ("hs", "String"):
+                return ["%s%s.push_str(%s);" % (pad, p, self.pick(self.STRS))]
+            return ["%s%s.push(%s);" % (pad, p, self.expr(t[1], env, ctx, 2, True)[0])]
+        if c == "show":
+            ps = [p for t in self.heap_tys(env, HEAP) for p, _ in self.places(env, t, ctx)]
+            if not ps:
+                return None
+            p = self.pick(ps)
+            return ['%sprintln!("%s {:?}", %s);' % (pad, ctx.fn.name, p)]
         if c in ("drop", "rename"):
             vs = [v for v in self.movable(env, ctx, None) if False] or [v for v in nvs if v in self.movable(env, ctx, v.ty)]
             if not vs:
@@ -816,8 +1039,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
 """
 
     def m5_source(self):
-        o = [self.M5_SRC.replace("#[derive(Clone, Copy, Debug, PartialEq)]\nstruct Pair",
-                                 "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nstruct Pair", 1) if self.eq else self.M5_SRC]
+        pd = "Clone, Copy, Debug, PartialEq" + (", Eq" if self.eq or self.ord else "") + (", PartialOrd, Ord" if self.ord else "")
+        o = [self.M5_SRC.replace("#[derive(Clone, Copy, Debug, PartialEq)]\nstruct Pair", "#[derive(%s)]\nstruct Pair" % pd, 1)]
         if self.clone:
             o.append("fn dup<T: Clone>(x: &T) -> T {\n    x.clone()\n}\n")
         for t in INTS:
@@ -985,8 +1208,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         o = []
         for name in sorted(self.p.structs):
             ts, fields = self.p.structs[name]
-            o.append("#[derive(Clone, Copy, Debug%s)]" % ("" if name in self.eq_impl else
-                                                           ", PartialEq, Eq" if name in self.eq_types else ", PartialEq"))
+            o.append(self.value_derives(name, True))
             if ts:
                 o.append("struct %s(%s);" % (name, ", ".join(self.p.rs(t) for _, t in fields)))
             else:
@@ -996,7 +1218,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
                 o.append("}")
             o.append("")
         for name in sorted(self.p.enums):
-            o.append("#[derive(Clone, Copy, Debug, PartialEq%s)]" % (", Eq" if name in self.eq_types else ""))
+            o.append(self.value_derives(name, False))
             o.append("enum %s {" % name)
             ds = self.p.discs.get(name)
             for j, (v, k, payload) in enumerate(self.p.enums[name]):
@@ -1019,6 +1241,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         elif c == 1:
             b = self.r.randint(0, bits(t) - 1)
             v = (1 << b) + self.pick([-1, 0, 1])
+            if signed(t) and self.chance(0.4):
+                v = -v
         elif c <= 5:
             v = self.r.randint(-20 if signed(t) else 0, 100)
         else:
@@ -1047,6 +1271,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         return "-" + s if v < 0 else s
 
     def float_lit(self, t, suffix=True):
+        if self.ord and self.chance(0.04):
+            return "%s::NAN" % t  # partial_cmp gives None, every < false
         c = self.r.randint(0, 6)
         if c == 0:
             s = self.pick(["0.0", "-0.0", "1.0", "-1.0", "0.5", "0.1", "2.0", "100.0", "1e10", "1e-7",
@@ -1307,7 +1533,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             # many operands live at once: register pressure
             ops = [self.expr(t, env, ctx, d + 2, suffix) for _ in range(self.r.randint(6, 12))]
             return "(" + " ^ ".join(o for o, _ in ops) + ")", any(o for _, o in ops)
-        c = self.wpick([(4, "bin_safe"), (3, "bit"), (2, "shift"), (2, "cast"), (2, "divrem"), (1, "neg"),
+        c = self.wpick([(4, "bin_safe"), (3, "bit"), (2, "shift"), (2, "cast"), (2, "divrem"), (2, "constdiv"), (1 if self.ord else 0, "ordx"), (2 if self.heap else 0, "heapx"), (1, "neg"),
                         (1, "if"), (1, "match"), (2, "call"), (1, "helper"), (1, "block"), (1, "len"), (2, "hazard")])
         if c == "hazard":
             if self.chance(self.hazard * 10):
@@ -1371,6 +1597,21 @@ fn build<T: Make + Val>(n: u32) -> i64 {
                 m = (1 << (n - 2)) - 1
                 return "(%s %s ((%s & %s) + 1))" % (a, op, b, self.mask(t, m)), ao or bo
             return "(%s %s (%s | 1))" % (a, op, b), ao or bo
+        if c == "ordx":
+            return self.ord_scalar_expr(t, env, ctx, d)
+        if c == "heapx":
+            r = self.heap_scalar(t, env, ctx)
+            if r:
+                return r, True
+            c = "bit"
+        if c == "constdiv":
+            if self.chance(0.2):
+                # a remainder only matched against 0 (a mask in rsc)
+                e, eo = self.constdiv_expr(self.pick(list(INTS)), env, ctx, d, "%")
+                a, ao = self.expr(t, env, ctx, d + 1, True)
+                b, bo = self.expr(t, env, ctx, d + 1, True)
+                return "(match %s { 0 => %s, _ => %s })" % (e, a, b), eo or ao or bo
+            return self.constdiv_expr(t, env, ctx, d, self.pick(["/", "%"]))
         if c == "neg" and sg:
             a, ao = self.expr(t, env, ctx, d + 1, suffix)
             return "(-(%s >> 1))" % a, ao
@@ -1403,6 +1644,36 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             return "{ let %s: %s = %s; (%s ^ %s) }" % (v, t, a, v, b), ao or bo
         return self.leaf(t, env, ctx, suffix)
 
+    ODD_DIVISORS = [3, 5, 7, 9, 10, 11, 13, 15, 17, 25, 31, 100, 127, 255, 1000, 65535]
+
+    def const_divisor(self, t):
+        """A nonzero constant divisor: 2^k (and -2^k), small odd ones, -1, MIN."""
+        n, sg = bits(t), signed(t)
+        c = self.wpick([(5, "pow2"), (3, "odd"), (1, "m1" if sg else "pow2"), (1, "min" if sg else "top")])
+        if c == "pow2":
+            v = 1 << self.r.randint(0, n - 2 if sg else n - 1)
+            return -v if sg and self.chance(0.3) else v
+        if c == "odd":
+            v = self.pick([x for x in self.ODD_DIVISORS if x <= imax(t)])
+            return -v if sg and self.chance(0.25) else v
+        if c == "m1":
+            return -1
+        if c == "min":
+            return imin(t)
+        return 1 << (n - 1)
+
+    def constdiv_expr(self, t, env, ctx, d, op):
+        """x / C or x % C, C a constant (strength-reduced by rsc: shifts, masks, no zero check);
+        x from a parameter where there is one, so the edges come at run time."""
+        x = self.opaque_operand(t, env, ctx)
+        xo = True
+        if x is None:
+            x, xo = self.expr(t, env, ctx, d + 1, True)
+        v = self.const_divisor(t)
+        if v == -1 and (not xo or self.chance(0.9)):
+            x = "(%s >> 1)" % x  # MIN / -1 panics: now and then only, and never where rustc can see it
+        return "(%s %s %s)" % (x, op, self.int_lit(t, v, suffix=True)), xo
+
     def mask(self, t, m):
         return self.int_lit(t, m, suffix=False) if self.chance(0.5) else str(m)
 
@@ -1429,7 +1700,10 @@ fn build<T: Make + Val>(n: u32) -> i64 {
                 return "%s[%s]" % (a, ix)
             c = "+"
         if c in ("/", "%"):
-            # a constant divisor (zero, or -1 under MIN) is a const-lint error
+            # a constant divisor (zero, or -1 under MIN) is a const-lint error; MIN over a
+            # parameter: the zero and MIN / -1 checks rsc keeps for a variable divisor
+            if signed(t) and self.chance(0.3):
+                y = "%s::MIN" % t
             return "(%s %s %s)" % (y, c, x)
         if self.chance(0.5):
             return "(%s %s %s)" % (x, c, y)
@@ -1449,7 +1723,15 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         if self.wide and d <= 1 and self.chance(0.15):
             ops = [self.expr(t, env, ctx, d + 2, suffix) for _ in range(self.r.randint(6, 12))]
             return "(" + " + ".join(o for o, _ in ops) + ")", any(o for _, o in ops)
-        c = self.wpick([(5, "bin"), (2, "cast"), (1, "neg"), (1, "if"), (2, "call"), (1, "match")])
+        c = self.wpick([(5, "bin"), (2, "cast"), (1, "neg"), (1, "if"), (2, "call"), (1, "match"),
+                        (1 if self.ord else 0, "ordx")])
+        if c == "ordx":
+            # f64::max/min ignore a NaN; largest (PartialOrd) doesn't
+            a, ao = self.expr(t, env, ctx, d + 1, True)
+            b, bo = self.expr(t, env, ctx, d + 1, True)
+            if self.chance(0.5) or not self.known_triggers:  # f32/f64::max and min aren't in rsc's std yet
+                return "largest(%s, %s)" % (a, b), ao or bo
+            return "(%s).%s(%s)" % (a, self.pick(["max", "min"]), b), ao or bo
         if c == "call":
             r = self.call_expr(t, env, ctx, d)
             if r:
@@ -1481,7 +1763,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
     def bool_expr(self, env, ctx, d):
         if d >= self.edepth:
             return self.leaf("bool", env, ctx, True)
-        c = self.wpick([(5, "cmp"), (2, "logic"), (1, "not"), (1, "eq_compound"), (1, "call"), (1, "leaf"), (1, "matches")])
+        c = self.wpick([(5, "cmp"), (2, "logic"), (1, "not"), (1, "eq_compound"), (1, "call"), (1, "leaf"), (1, "matches"),
+                        (1, "remzero"), (2 if self.ord else 0, "ord")])
         if c == "call":
             r = self.call_expr("bool", env, ctx, d)
             if r:
@@ -1516,6 +1799,15 @@ fn build<T: Make + Val>(n: u32) -> i64 {
                 v = self.pick(vs)
                 b, bo = self.expr(v.ty, env, ctx, d + 1, True)
                 return "(%s %s %s)" % (v.name, self.pick(["==", "!="]), b), True
+        if c == "ord":
+            r = self.ord_expr(env, ctx, d)
+            if r:
+                return r, True
+            c = "cmp"
+        if c == "remzero":
+            t = self.pick(list(INTS))
+            e, eo = self.constdiv_expr(t, env, ctx, d, "%")
+            return "(%s %s 0)" % (e, self.pick(["==", "!=", "==", "<", ">"] if signed(t) else ["==", "!="])), eo
         if c == "matches":
             vs = [v for v in env.vars() if kind(v.ty) in ("en", "opt", "res") or is_int(v.ty)]
             if vs:
@@ -1969,7 +2261,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         c = self.wpick([(6, "let"), (4, "assign"), (3, "print"), (2, "if"), (0 if deep else 2, "for"),
                         (0 if deep else 1, "while"), (0 if deep else 1, "loop"), (2, "match"),
                         (1, "iflet"), (1, "letelse"), (2, "callstmt"), (1, "brk"), (1, "ret"), (1, "q"),
-                        (1, "assert"), (1, "slice_match"), (0 if deep else 1, "whilelet"), (1 if ctx.depth == 0 else 0, "nested_fn")] +
+                        (1, "assert"), (1, "slice_match"), (0 if deep else 1, "whilelet"), (1 if ctx.depth == 0 else 0, "nested_fn"),
+                        (1, "rem"), (1, "rangehaz")] +
                        ([(4, "nc_let"), (4, "nc_use")] if self.drop else []))
         try:
             m = getattr(self, "s_" + c)
@@ -1979,6 +2272,109 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         if out is None:
             out = self.s_let(env, ctx, ind)
         return out
+
+    def s_rangehaz(self, env, ctx, ind):
+        """Raw checks at their edge where rsc's range facts must keep them: a[i] one past the
+        end, an index bumped after the test, a growing bound or shrinking slice, another
+        slice's length, a[x % C] / a[x & M] past the length, j - 1 and u8 + 1 after tests
+        that don't exclude the edge. They panic (or not) as rustc does."""
+        if not self.chance(self.hazard * 10):
+            return None
+        pad = "    " * ind
+        if ctx.budget[1] + 8 * ctx.mult > self.line_cap:
+            return None
+        ctx.budget[1] += 8 * ctx.mult
+        ctx.fn.lines += 8 * ctx.mult
+        ctx.budget[0] += 20 * ctx.mult
+        seqs = [v for v in env.vars() if kind(v.ty) in ("arr", "sl", "msl") or
+                (kind(v.ty) in ("ref", "mut") and kind(v.ty[1]) == "arr")]
+        ints = [p for p, o in self.places(env, "usize", ctx) if o] + \
+            ["(%s as usize)" % p for t in ("u8", "u16", "u32", "i32", "u64") for p, o in self.places(env, t, ctx) if o]
+        c = ctx.fresh("c")
+        i = ctx.fresh("i")
+        out = ["%slet mut %s: u32 = 0;" % (pad, c)]
+        p2 = pad + "    "
+        shapes = (["incl", "while_le", "bump_after", "grow", "shrink", "other_len", "prefix", "modmask"] if seqs else []) + \
+            (["sub1", "add1"] if ints else [])
+        if not shapes:
+            return None
+        sh = self.pick(shapes)
+        if seqs:
+            a = self.pick(seqs).name
+        if sh == "incl":
+            out += ["%sfor %s in 0..=%s.len() {" % (pad, i, a), "%s%s ^= (%s[%s] == %s[%s]) as u32;" % (p2, c, a, i, a, i),
+                    "%s}" % pad]
+        elif sh == "while_le":
+            out += ["%slet mut %s: usize = 0;" % (pad, i), "%swhile %s <= %s.len() {" % (pad, i, a),
+                    "%s%s ^= (%s[%s] == %s[%s]) as u32;" % (p2, c, a, i, a, i), "%s%s += 1;" % (p2, i), "%s}" % pad]
+        elif sh == "bump_after":
+            if self.chance(0.5):
+                self.helpers["bump"] = "fn bump(x: &mut usize) {\n    *x += 1;\n}\n"
+                step = "bump(&mut %s);" % i
+            else:
+                step = "%s += %d;" % (i, self.pick([1, 2]))
+            out += ["%slet mut %s: usize = 0;" % (pad, i), "%swhile %s < %s.len() {" % (pad, i, a),
+                    "%s%s" % (p2, step), "%s%s ^= (%s[%s] == %s[%s]) as u32;" % (p2, c, a, i, a, i), "%s}" % pad]
+        elif sh == "grow":
+            n = ctx.fresh("n")
+            out += ["%slet mut %s: usize = %s.len() / 2;" % (pad, n, a), "%slet mut %s: usize = 0;" % (pad, i),
+                    "%swhile %s < %s {" % (pad, i, n), "%s%s ^= (%s[%s] == %s[%s]) as u32;" % (p2, c, a, i, a, i),
+                    "%s%s += 1;" % (p2, n), "%s%s += 1;" % (p2, i), "%s}" % pad]
+        elif sh == "shrink":
+            sl = ctx.fresh("s")
+            out += ["%slet mut %s = &%s[..];" % (pad, sl, a), "%slet mut %s: usize = 0;" % (pad, i),
+                    "%swhile %s < %s.len() {" % (pad, i, sl), "%s%s = &%s[1..];" % (p2, sl, sl),
+                    "%s%s ^= (%s[%s] == %s[%s]) as u32;" % (p2, c, sl, i, sl, i), "%s%s += 1;" % (p2, i), "%s}" % pad]
+        elif sh == "other_len":
+            b = self.pick(seqs).name
+            out += ["%sfor %s in 0..%s.len() {" % (pad, i, a), "%s%s ^= (%s[%s] == %s[%s]) as u32;" % (p2, c, b, i, b, i),
+                    "%s}" % pad]
+        elif sh == "prefix":
+            sl = ctx.fresh("s")
+            out += ["%slet %s = &%s[..%s.len() / 2];" % (pad, sl, a, a), "%sfor %s in 0..%s.len() {" % (pad, i, a),
+                    "%s%s ^= (%s[%s] == %s[%s]) as u32;" % (p2, c, sl, i, sl, i), "%s}" % pad]
+        elif sh == "modmask":
+            if not ints:
+                return None
+            x = self.pick(ints)
+            if self.chance(0.5):
+                e = "%s[%s %% %d]" % (a, x, self.pick([3, 5, 9, 17, 33, 100, 1000]))
+            else:
+                e = "%s[%s & %d]" % (a, x, self.pick([3, 7, 15, 31, 63, 255]))
+            out += ["%s%s ^= (%s == %s) as u32;" % (pad, c, e, e)]
+        elif sh == "sub1":
+            j = self.pick(ints)
+            flag, _ = self.bool_expr(env, ctx, 2)
+            cond = self.pick(["%s >= 0" % j, "%s != 1" % j, "%s > 0 || %s" % (j, flag), "%s != 0 && %s" % (j, flag)])
+            out += ["%sif %s {" % (pad, cond), "%s%s ^= (%s - 1) as u32;" % (p2, c, j), "%s}" % pad]
+        else:  # add1
+            t = self.pick(["u8", "u16"])
+            xs = [p for p, o in self.places(env, t, ctx) if o]
+            if not xs:
+                return None
+            x = self.pick(xs)
+            y = ctx.fresh("y")
+            if self.chance(0.5):
+                out += ["%sif %s <= %s::MAX {" % (pad, x, t), "%s%s ^= (%s + 1) as u32;" % (p2, c, x), "%s}" % pad]
+            else:
+                m = self.pick(["%s::MAX" % t, "127", "%s::MAX >> 1" % t])
+                out += ["%slet %s: %s = %s & %s;" % (pad, y, t, x, m), "%s%s ^= (%s + 1) as u32;" % (pad, c, y)]
+        out.append('%sprintln!("%s rf {}", %s);' % (pad, ctx.fn.name, c))
+        return out
+
+    def s_rem(self, env, ctx, ind):
+        """let r = x % C; r for its value and r == 0 (rsc mustn't make it a mask)."""
+        if ctx.budget[1] + 2 * ctx.mult > self.line_cap:
+            return None
+        ctx.budget[1] += 2 * ctx.mult
+        ctx.fn.lines += 2 * ctx.mult
+        pad = "    " * ind
+        t = self.pick(list(INTS))
+        e, eo = self.constdiv_expr(t, env, ctx, 1, "%")
+        name = ctx.fresh("r")
+        env.add(Var(name, t, False, eo))
+        return ["%slet %s: %s = %s;" % (pad, name, t, e),
+                '%sprintln!("%s rem {} {}", %s, %s %s 0);' % (pad, ctx.fn.name, name, name, self.pick(["==", "!="]))]
 
     def s_let(self, env, ctx, ind):
         pad = "    " * ind
@@ -2606,7 +3002,9 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             x = self.opaque_operand(t, env, ctx)
             if not x:
                 return None
+            ctx.no_move += 1  # assert_eq! borrows both sides: no moves in them (seed 795071: E0505)
             y, _ = self.expr(t, env, ctx, 1, True)
+            ctx.no_move -= 1
             msg = self.pick(["", ', "values %d"' % self.r.randint(0, 99), ', "got {}", %s' % x])
             return ["%s%s!(%s, %s%s);" % (pad, c, x, y, msg)]
         cnd, op = self.bool_expr(env, ctx, 1)
@@ -2794,6 +3192,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             self.gen_nc_types()
         if self.eq:
             self.pick_eq()
+        if self.ord:
+            self.pick_ord()
         self.gen_globals()
         self.val_structs = set()
         if self.m5:
@@ -2811,6 +3211,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             o += self.m5_source()
         if self.eq:
             o += self.eq_source()
+        if self.ord:
+            o += self.ord_source()
         o += self.global_src
         for name in sorted(self.helpers):
             o.append(self.helpers[name])
@@ -2846,9 +3248,11 @@ def main(argv):
     ap.add_argument("--known-triggers", action="store_true", help="also what triggers known, unfixed rsc bugs")
     ap.add_argument("--clone", action="store_true", help="Clone on the Drop types (with --drop)")
     ap.add_argument("--eq", action="store_true", help="PartialEq/Eq by hand, PartialEq<T>, generic and UFCS ==")
+    ap.add_argument("--ord", action="store_true", help="PartialOrd/Ord: derives, by hand, cmp, max/min/clamp")
+    ap.add_argument("--heap", action="store_true", help="String, Vec<T>, Box<T> as Drop types (with --drop)")
     a = ap.parse_args(argv[1:])
     sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
-                         a.known_triggers, clone=a.clone, eq=a.eq).generate())
+                         a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap).generate())
 
 
 if __name__ == "__main__":

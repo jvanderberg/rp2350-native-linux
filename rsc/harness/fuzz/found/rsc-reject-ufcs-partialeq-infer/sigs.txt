@@ -1,1 +1,0 @@
-rsc-reject|error[EN]: type annotations needed

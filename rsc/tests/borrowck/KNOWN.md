@@ -71,15 +71,37 @@ E).
 
 ### Type annotations sema doesn't ascribe (E)
 
-`rustc_nll_user_annotations_inherent_associated_constants` and
-`rustc_nll_user_annotations_wf_self_type`: rustc rejects.
+`rustc_regions_regions_variance_contravariant_use_covariant`,
+`_contravariant_use_covariant_in_second_position`,
+`_invariant_use_contravariant` and `_invariant_use_covariant` (rustc
+rejects; these were filed under fn pointers before, wrongly):
+`let _: T<'x> = place;` is lowered as `FakeRead(place)` alone, so the
+annotation never reaches borrowck. rustc ascribes the place covariantly
+(its type a subtype of the one written; a `let x: T` local's ascription
+is invariant, which is what `Ascribe` does). Waiting for sema to emit
+`StmtKind::AscribePlace(place, slots)` for them: the contract (07cd7f7)
+and borrowck's use (the place's type a subtype of the one written, by
+variance, plus the written type's WF) are in.
+
+`rustc_nll_user_annotations_inherent_associated_constants`: rustc rejects.
 `rustc_nll_issue_55401`: `let (ref y, _z): (&'a u32, u32) = (&22, 44);`
 then `*y` returned as `&'static u32`; the annotation on a pattern with a
 `ref` binding isn't ascribed. Lifetimes written
 in casts, pattern paths and UFCS paths are ascribed now (`StmtKind::Ascribe`);
-these two need well-formedness of an inherent associated const's impl
-(`A::<'a>::IC` with `impl A<'static>`) and the implied bounds of a
-`Self` type's where clause.
+the first needs well-formedness of an inherent associated const's impl
+(`A::<'a>::IC` with `impl A<'static>`).
+
+### An impl's self type (E: fill `SigRegions.self_ty`)
+
+`ok_impl_self_implied` (known, a **false reject** until then): a method
+of `impl<'a, 'b> Foo<'a, 'b>`, `Foo`'s `'b: 'a` declared or implied by a
+field, may assume it (`fn shorten(x: &'b ()) -> &'a () { x }`); borrowck
+takes the self type's implied bounds from `SigRegions.self_ty` (9a09335)
+as for a parameter, and sema leaves it None so far. The same field gives
+the calls: `rustc_nll_user_annotations_wf_self_type` and
+`err_impl_self_bounds_at_call` (`Foo::xmute(u)`: the caller proves the
+self type's declared bounds and its references' outlives, nothing a field
+would imply) and `rustc_regions_issue_28848` (with AscribeCall too).
 
 ### Lifetimes written at a call (deferred until after M5 step 5)
 
@@ -93,9 +115,8 @@ lifetimes written in a call's generic arguments never reach borrowck:
 `Callee::Generic(f, args)` has region-erased types. (A call whose result
 is `Self`, `A::<'a>::new(..)`, is ascribed on the result since 3416ef1:
 `method_ufcs_inherent_1` and `_2` pass.) The first three need
-`SigRegions.param_bounds` too (borrowck uses it since b91e797; sema fills
-it after statics); 28848 also needs the impl's self type's bounds
-(`Foo<'a, 'b>` with `'b: 'a`).
+`SigRegions.param_bounds` too (filled since E's 39d2746); 28848 also
+needs the impl's self type's bounds (`SigRegions.self_ty`, above).
 
 The agreed shape (coordinator, E and G), a statement just before the
 call, in the same block, applying to that block's `Call` terminator:
@@ -114,19 +135,12 @@ makes the call's instantiated lifetime k equal to the region written,
 `targs[n]` relates Param(n)'s fresh lifetimes to the slots written, as
 `Ascribe` does.
 
-### Temporary scopes (H)
-
-`rustc_borrowck_array_disjoint_borrows_issue_135671` (known, a false
-reject): rsc E0716 at 25:22 for `let slice = &mut [(0, 0)][..];`, whose
-temporary rustc extends to the enclosing block.
-
 ### std-lite impls a derive needs (H)
 
-Two false rejects since derive requirements are checked where the type is
-defined (E, 8d5b207): `rustc_borrowck_borrowck_multiple_borrows_interior_boxes`
-(derive(Clone) over `Option<Box<Foo>>` needs `impl<T: Clone> Clone for Box<T>`)
-and `rustc_pattern_issue_110508` (derive(PartialEq, Eq) over `Vec<()>` needs
-PartialEq/Eq for `Vec<T>`). Both go when std-lite has those impls.
+A false reject since derive requirements are checked where the type is
+defined (E, 8d5b207): `rustc_pattern_issue_110508` (derive(PartialEq, Eq)
+over `Vec<()>` needs PartialEq/Eq for `Vec<T>`). It goes when std-lite has
+those impls.
 
 ## Borrowck's own
 
@@ -138,12 +152,6 @@ PartialEq/Eq for `Vec<T>`). Both go when std-lite has those impls.
   say per occurrence, locals' inferred types included. Treating them all
   as free would be a false reject (one slot for every call through the
   pointer), so they stay misses.
-- `let _: T<'x> = place;` (`rustc_regions_regions_variance_*`, four): a
-  wildcard with a type annotation is lowered as `FakeRead(place)` alone,
-  so the annotation never reaches borrowck. rustc ascribes the place
-  covariantly (its type a subtype of the one written, where a `let x: T`
-  local's ascription is invariant): a contract change (an ascription of
-  a place with variance), proposed to the coordinator; sema emits it.
 - `rustc_lifetimes_lifetime_errors_ex1_return_one_existing_name_if_else_using_impl`
   (known): rsc E0621, rustc the general error. rustc gives no E0621 in a
   method of a trait impl; `FnDef` doesn't say a fn is one (not wanted for

@@ -271,6 +271,15 @@ pub struct SigRegions {
     /// signature's types). At a call, borrowck makes every region of
     /// `Param(n)`'s instantiation outlive the instantiated `'a`.
     pub param_bounds: Vec<(u32, u32)>,
+    /// A method's enclosing impl's self type, region-erased (it may hold
+    /// the impl's `Param`s), with its region slots in this signature's
+    /// lifetime numbering under Ascribe's slot rule (0 for `'static`):
+    /// `impl<'a, 'b> Foo<'a, 'b>` gives `(Foo, [1, 2])`. None for a free
+    /// fn or a trait's default method. Borrowck takes the self type's
+    /// implied bounds (its ADTs' declared bounds, the outlives of each
+    /// `&'x T` in it) as known in the method's body, as for a parameter's
+    /// type, and proves them at a call for the instantiated lifetimes.
+    pub self_ty: Option<(TyId, Vec<u32>)>,
 }
 
 /// How a function is called and named.

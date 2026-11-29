@@ -2597,6 +2597,133 @@ fn f<'a>(&'a i32) -> () {{
 }
 
 #[test]
+fn ascribe_place() {
+    // `let _: &'b i32 = x;` with x: &'a i32 (AscribePlace): x's type a
+    // subtype of the one written, so 'a: 'b, proven by the where clause;
+    // the other way it isn't (the general error, as rustc's). Invariant
+    // under `&mut`: `let _: &'b mut &'b i32 = m` with m: &'b mut &'a i32
+    // needs 'a == 'b. Unwritten slots, and a slot list that doesn't fit,
+    // relate to nothing.
+    let src = format!(
+        "{PRELUDE}
+fn co_ok<'a, 'b>(&'a i32, &'b i32) -> () where 'a: 'b {{
+    bb0: {{
+        AscribePlace(_1, 2);
+        FakeRead(_1);
+        _0 = const ();
+        return;
+    }}
+}}
+fn co_bad<'a, 'b>(&'a i32, &'b i32) -> () where 'a: 'b {{
+    bb0: {{
+        AscribePlace(_2, 1);
+        FakeRead(_2);
+        _0 = const ();
+        return;
+    }}
+}}
+fn inv_bad<'a, 'b>(&'b mut &'a i32) -> () where 'a: 'b {{
+    bb0: {{
+        AscribePlace(_1, 1, 1);
+        FakeRead(_1);
+        _0 = const ();
+        return;
+    }}
+}}
+fn none_or_misfit<'a, 'b>(&'a i32, &'b i32) -> () {{
+    bb0: {{
+        AscribePlace(_2, none);
+        AscribePlace(_2, 1, 1);
+        FakeRead(_2);
+        _0 = const ();
+        return;
+    }}
+}}"
+    );
+    let c = parse(&src);
+    let mut out = Vec::new();
+    for b in &c.bodies {
+        let n = check(&c.tcx, b, &Config::default()).diags.iter().filter(|d| d.level == Level::Error).count();
+        out.push(n);
+    }
+    assert_eq!(out, [0, 1, 1, 0]);
+}
+
+#[test]
+fn impl_self_ty() {
+    // impl<'a, 'b> Foo<'a, 'b> { fn xmute(&'b i32) -> &'a i32 } with
+    // `Foo<'a, 'b: 'a>` (declared) or `G<'a, 'b>(&'a &'b i32)` (from its
+    // field): the body may assume 'b: 'a (rustc's implied bounds of the
+    // impl's self type), so no error; without self_ty, the false reject
+    // this fixes. A caller `Foo::xmute(u)` must prove Foo's declared bound
+    // for the lifetimes there: 'b: 'a in `foo<'a, 'b>`, unproven, the
+    // general error (rustc: wf_self_type, issue 28848). Through G, whose
+    // bound is only implied, nothing is required at the call (a miss, on
+    // purpose).
+    let src = format!(
+        "{PRELUDE}
+struct Foo<'a, 'b> where 'b: 'a {{ i32 }}
+struct G<'a, 'b> {{ &'a &'b i32 }}
+fn xmute<'a, 'b>(&'b i32) -> &'a i32 {{
+    bb0: {{
+        _0 = copy _1;
+        return;
+    }}
+}}
+fn gmute<'a, 'b>(&'b i32) -> &'a i32 {{
+    bb0: {{
+        _0 = copy _1;
+        return;
+    }}
+}}
+fn foo<'a, 'b>(&'b i32) -> &'a i32 {{
+    bb0: {{
+        _0 = xmute(copy _1) -> bb1;
+    }}
+    bb1: {{
+        return;
+    }}
+}}
+fn goo<'a, 'b>(&'b i32) -> &'a i32 {{
+    bb0: {{
+        _0 = gmute(copy _1) -> bb1;
+    }}
+    bb1: {{
+        return;
+    }}
+}}
+fn bar<'a, 'b>(&'b i32) -> &'a i32 where 'b: 'a {{
+    bb0: {{
+        _0 = xmute(copy _1) -> bb1;
+    }}
+    bb1: {{
+        return;
+    }}
+}}"
+    );
+    let run = |with: bool| {
+        let mut c = parse(&src);
+        if with {
+            for (name, adt) in [("xmute", 0u32), ("gmute", 1)] {
+                let a = c.tcx.adts.iter().enumerate().filter(|(_, d)| d.kind == crate::ty::AdtKind::Struct).nth(adt as usize).unwrap().0;
+                let t = c.tcx.intern(crate::ty::TyKind::Adt(crate::ty::AdtId(a as u32), Vec::new()));
+                let f = c.tcx.fns.iter().position(|f| f.symbol == name).unwrap();
+                c.tcx.fns[f].regions.as_mut().unwrap().self_ty = Some((t, vec![1, 2]));
+            }
+        }
+        let mut out = Vec::new();
+        for b in &c.bodies {
+            let n = check(&c.tcx, b, &Config::default()).diags.iter().filter(|d| d.level == Level::Error).count();
+            out.push(n);
+        }
+        out
+    };
+    // xmute, gmute, foo, goo, bar
+    assert_eq!(run(false), [1, 1, 0, 0, 0]);
+    assert_eq!(run(true), [0, 0, 1, 0, 0]);
+}
+
+#[test]
 fn drop_use_label() {
     // let w = W(&mut x); x = 2; (w dropped): E0506, the loan live only
     // for the drop, labelled there as rustc's "borrow might be used here,

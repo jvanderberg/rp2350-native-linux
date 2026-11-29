@@ -805,8 +805,9 @@ fn vec_macro_and_lazy_std() {
         assert!(t.contains(f), "no {f} in:\n{t}");
     }
     assert!(!t.contains("fn rs.std.vec.Vec.pop"), "an unused std fn was built:\n{t}");
-    // (String is Clone once std-lite has its impl)
-    assert_eq!(codes("fn main() { let s = vec![String::new(); 3]; }"), ["E0277"]);
+    // String is Clone (std-lite's impl); a type that isn't, an error
+    assert_eq!(codes("fn main() { let s = vec![String::new(); 3]; }"), Vec::<String>::new());
+    assert_eq!(codes("struct N; fn main() { let s = vec![N; 3]; }"), ["E0277"]);
     assert_eq!(codes("fn main() { let v: Vec<u8> = vec![1u16]; }"), ["E0308"]);
 }
 
@@ -1146,4 +1147,53 @@ fn main() { let _ = f(None) + g(true); let _ = h(0) + i(1); }");
     // if-let: its leaf to the else
     assert_eq!(edges(&body("i")), 1, "{}", body("i"));
     assert_eq!(codes("fn f(b: bool) -> i32 { match b { _ => 0, true => 1 } } fn main() { let _ = f(true); }"), Vec::<String>::new());
+}
+
+#[test]
+fn param_bounds_filled() {
+    // `T: 'a` as (n, a): n the parameter (the impl's first), a the
+    // lifetime (impl's first, 1-based; 0 'static); sorted, deduped
+    let (c, d) = run("struct S<'x, A>(&'x A);
+impl<'x, A: 'x> S<'x, A> { fn m<'y, B: 'y + 'x>(&self, _: B, _: &'y u8) where A: 'static, B: 'y {} }
+fn f<'a, 'b, T: 'b, U>(_: &'a T, _: &'b U) where U: 'static, T: 'a {}
+fn g<T>(_: T) where for<'z> T: 'z {}
+fn main() {}");
+    let c = c.unwrap_or_else(|| panic!("{}", show(&d)));
+    let pb = |name: &str| -> Vec<(u32, u32)> {
+        let f = c.tcx.fns.iter().find(|f| f.symbol.ends_with(name)).unwrap_or_else(|| panic!("no {name}"));
+        f.regions.as_ref().map(|r| r.param_bounds.clone()).unwrap_or_default()
+    };
+    assert_eq!(pb(".m"), [(0, 0), (0, 1), (1, 1), (1, 2)]);
+    assert_eq!(pb(".f"), [(0, 1), (0, 2), (1, 0)]);
+    assert_eq!(pb(".g"), [(0, 0)]);
+}
+
+#[test]
+fn std_sources_squeezed() {
+    // the embedded std keeps every line (line numbers), drops the spaces
+    // that begin them and whole-line comments, and nothing else
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
+    for (name, got) in super::stdsrc::STD_FILES.iter() {
+        let src = std::fs::read_to_string(dir.join(std::format!("{name}.rs"))).unwrap();
+        let want: Vec<&str> = src.split('\n').map(|l| { let t = l.trim_start_matches(' '); if t.starts_with("//") { "" } else { t } }).collect();
+        let got: Vec<&str> = core::str::from_utf8(got).unwrap().split('\n').collect();
+        assert_eq!(got, want, "{name}");
+        // squeezing would change a string literal spanning lines: none
+        for (n, l) in src.lines().enumerate() {
+            let code = if l.trim_start().starts_with("//") { "" } else { l };
+            let (mut quotes, mut esc, mut chr) = (0, false, 0);
+            for c in code.chars() {
+                match c {
+                    _ if esc => esc = false,
+                    '\\' => esc = true,
+                    '\'' if quotes % 2 == 0 => chr += 1,
+                    '"' if chr % 2 == 0 => quotes += 1,
+                    _ => {}
+                }
+            }
+            assert!(quotes % 2 == 0 || code.contains("//"), "std/{name}.rs:{}: a string literal spanning lines", n + 1);
+        }
+    }
+    let cmp = core::str::from_utf8(super::stdsrc::CMP).unwrap();
+    assert!(cmp.contains("\nfn partial_cmp(&self, other: &Rhs) -> Option<Ordering>;\n"), "{cmp}");
 }

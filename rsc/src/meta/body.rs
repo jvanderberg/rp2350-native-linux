@@ -82,6 +82,7 @@ const ST_FAKEREAD: u8 = 35;
 const ST_ASCRIBE: u8 = 36;
 const ST_NOP: u8 = 37;
 const ST_ASCRIBE_CALL: u8 = 38;
+const ST_ASCRIBE_PLACE: u8 = 39;
 // terminators
 const T_GOTO: u8 = 0;
 const T_SWITCH: u8 = 1;
@@ -297,6 +298,11 @@ impl Enc<'_> {
                     // u32::MAX ("none") is common: one byte, as 0
                     self.u(r.wrapping_add(1) as u64);
                 }
+            }
+            StmtKind::AscribePlace(p, rs) => {
+                self.byte(ST_ASCRIBE_PLACE);
+                self.place(p);
+                self.regions(rs);
             }
             StmtKind::AscribeCall { lts, targs } => {
                 self.byte(ST_ASCRIBE_CALL);
@@ -550,6 +556,10 @@ impl Dec<'_, '_> {
                     rs.push(self.u32()?.wrapping_sub(1));
                 }
                 StmtKind::Ascribe(l, rs)
+            }
+            ST_ASCRIBE_PLACE => {
+                let p = self.place()?;
+                StmtKind::AscribePlace(p, self.regions()?)
             }
             ST_ASCRIBE_CALL => {
                 let lts = self.regions()?;

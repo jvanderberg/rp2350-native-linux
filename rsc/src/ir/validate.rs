@@ -267,7 +267,7 @@ impl<'a> V<'a> {
                     self.fail("storage statement for the return place or an argument");
                 }
             }
-            StmtKind::SetDiscriminant(p, _) | StmtKind::FakeRead(p) => {
+            StmtKind::SetDiscriminant(p, _) | StmtKind::FakeRead(p) | StmtKind::AscribePlace(p, _) => {
                 self.place_ty(p);
             }
             StmtKind::Ascribe(l, _) => {
@@ -562,7 +562,7 @@ impl<'a> V<'a> {
                     }
                     StmtKind::StorageLive(l) => s[l.0 as usize / 64] |= 1 << (l.0 % 64),
                     StmtKind::StorageDead(l) => s[l.0 as usize / 64] &= !(1 << (l.0 % 64)),
-                    StmtKind::SetDiscriminant(p, _) | StmtKind::FakeRead(p) => place_locals(p, &mut used),
+                    StmtKind::SetDiscriminant(p, _) | StmtKind::FakeRead(p) | StmtKind::AscribePlace(p, _) => place_locals(p, &mut used),
                     StmtKind::Ascribe(..) | StmtKind::AscribeCall { .. } | StmtKind::Nop => {}
                 }
                 for l in used {

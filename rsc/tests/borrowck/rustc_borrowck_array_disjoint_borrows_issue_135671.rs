@@ -1,6 +1,5 @@
 //@ milestone: M5
 //@ expect: accept
-//@ known: H: temporary lifetime extension of `&mut [(0, 0)][..]` (E0716 at 25:22)
 // From rustc's tests/ui/borrowck/array-disjoint-borrows-issue-135671.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
 // with its //@ directives and //~ annotations removed.
 // This is a regression test for issue #135671 where a MIR refactor about arrays and their lengths

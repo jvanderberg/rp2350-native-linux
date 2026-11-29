@@ -59,6 +59,8 @@ pub struct Pending {
 pub struct ImplLts {
     names: Vec<Sym>,
     bounds: Vec<(u32, u32)>,
+    /// Its type parameters' `T: 'a` bounds (SigRegions::param_bounds).
+    tbounds: Vec<(u32, u32)>,
     /// The region slots of the self type, for `self` and `Self`.
     self_slots: Vec<u32>,
 }
@@ -748,7 +750,14 @@ impl Sema {
                         let segs = ast.list(ast[p].segs);
                         match segs {
                             [s] if s.args.is_none() && s.name == sym::SELF_UPPER => self_ty.filter(|&st| matches!(*self.kind(st), TyKind::Param(_))),
-                            [s] if s.args.is_none() => names.iter().find(|x| x.0 == s.name).map(|x| self.ty(TyKind::Param(x.1))),
+                            [s] if s.args.is_none() => match names.iter().find(|x| x.0 == s.name) {
+                                Some(x) => Some(self.ty(TyKind::Param(x.1))),
+                                // an enclosing impl's parameter (`where A: 'static`)
+                                None => match self.lookup(sc, s.name, Ns::Type) {
+                                    Some(Def::Prim(t)) if matches!(*self.kind(t), TyKind::Param(_)) => Some(t),
+                                    _ => None,
+                                },
+                            },
                             _ => None,
                         }
                     }
@@ -1303,7 +1312,7 @@ impl Sema {
         let pre = cat(&[prefix, &tyname, ".", &tname, "."]);
         let nitems = self.traits[tr as usize].items.len();
         let mut methods: Vec<Option<FnId>> = alloc::vec![None; nitems];
-        let il = self.impl_lts(ast, im.generics, im.self_ty, self_ty, file, pend);
+        let il = self.impl_lts(ast, im.generics, im.self_ty, self_ty, isc, file, pend);
         let mut dargs = alloc::vec![self_ty];
         dargs.extend_from_slice(&targs);
         for &sub in ast.list(im.items) {
@@ -1436,7 +1445,7 @@ impl Sema {
         };
         let tname = String::from(self.sy.str(self.tcx.adt(adt).name));
         let pre = cat(&[prefix, &tname, "."]);
-        let il = self.impl_lts(ast, im.generics, im.self_ty, self_ty, file, pend);
+        let il = self.impl_lts(ast, im.generics, im.self_ty, self_ty, sc, file, pend);
         for &sub in ast.list(im.items) {
             let si = ast[sub];
             let name = si.name.unwrap_or(sym::UNDERSCORE);
@@ -1861,17 +1870,19 @@ impl Sema {
 
     /// The lifetimes of an impl (`impl<'a> Parser<'a>`, `impl Parser<'_>`),
     /// for its methods' signatures; None if it has none.
-    fn impl_lts(&mut self, ast: &Ast, g: Option<ast::GenericsId>, ast_self: ast::TyId, self_ty: TyId, file: FileId, pend: &mut Pending) -> Option<u32> {
+    #[allow(clippy::too_many_arguments)]
+    fn impl_lts(&mut self, ast: &Ast, g: Option<ast::GenericsId>, ast_self: ast::TyId, self_ty: TyId, sc: ScopeId, file: FileId, pend: &mut Pending) -> Option<u32> {
         let mut names = Vec::new();
         let bounds = self.lt_params(ast, g, &mut names, file);
+        let tbounds = self.type_outlives(ast, g, &names, sc, file);
         let mut cx = Lts { names: &names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Input, self_slots: &[] };
         self.lt_walk(ast, ast_self, self_ty, &mut cx, file);
-        if cx.count == 0 && cx.refs.is_empty() {
+        if cx.count == 0 && cx.refs.is_empty() && tbounds.is_empty() {
             return None;
         }
         let (count, self_slots) = (cx.count, cx.refs);
         names.resize(count as usize, sym::ANON_LT);
-        pend.impl_lts.push(ImplLts { names, bounds, self_slots });
+        pend.impl_lts.push(ImplLts { names, bounds, tbounds, self_slots });
         Some(pend.impl_lts.len() as u32 - 1)
     }
 
@@ -1883,6 +1894,17 @@ impl Sema {
         let mut bounds = il.map(|i| i.bounds.clone()).unwrap_or_default();
         let own = self.lt_params(ast, decl.generics, &mut names, file);
         bounds.extend(own);
+        // `T: 'a`: the impl's, then the fn's own (numbered after the impl's)
+        let fsc = self.fninfo[f.0 as usize].scope;
+        let mut all = il.map(|i| i.tbounds.clone()).unwrap_or_default();
+        all.extend(self.type_outlives(ast, decl.generics, &names, fsc, file));
+        // sorted, no duplicates (an insertion: a sort would add ~2 KiB)
+        let mut param_bounds: Vec<(u32, u32)> = Vec::new();
+        for x in all {
+            if let Err(i) = param_bounds.binary_search(&x) {
+                param_bounds.insert(i, x);
+            }
+        }
         let self_slots: &[u32] = il.map(|i| &i.self_slots[..]).unwrap_or(&[]);
         let mut cx = Lts { names: &names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Input, self_slots };
         // `self` and `Self` carry the impl's lifetimes, which (as in rustc)
@@ -1925,8 +1947,58 @@ impl Sema {
             let self_slots = self_slots.to_vec();
             self.fninfo[f.0 as usize].lts = Some(alloc::boxed::Box::new(FnLts { names, self_slots }));
         }
-        // param_bounds: sema fills them (E, after statics)
-        Some(crate::ty::SigRegions { count, refs, bounds, elided, param_bounds: Vec::new() })
+        // self_ty: sema fills it (E, from Lts.self_slots and the impl's
+        // self type)
+        Some(crate::ty::SigRegions { count, refs, bounds, elided, param_bounds, self_ty: None })
+    }
+
+    /// The `T: 'a` bounds of generics `g` (on the parameters and in `where`
+    /// clauses), as (n, a): `n` the parameter's number (`Param(n)`, named
+    /// in scope `sc`), `a` the lifetime's index in `lts` (+1; 0 for
+    /// `'static`).
+    fn type_outlives(&mut self, ast: &Ast, g: Option<ast::GenericsId>, lts: &[Sym], sc: ScopeId, file: FileId) -> Vec<(u32, u32)> {
+        use crate::syntax::ast::{Bound, GenericParamKind, WherePred};
+        let g = ast.generics(g);
+        let param = |s: &Self, n: Sym| match s.lookup(sc, n, Ns::Type) {
+            Some(Def::Prim(t)) => match *s.kind(t) {
+                TyKind::Param(i) => Some(i),
+                _ => None,
+            },
+            _ => None,
+        };
+        let tps: Vec<(u32, ast::List<Bound>, Sp)> = ast.list(g.params).iter().filter_map(|gp| match gp.kind {
+            GenericParamKind::Type(bs, _) => param(self, gp.name).map(|i| (i, bs, gp.sp)),
+            _ => None,
+        }).collect();
+        let mut out = Vec::new();
+        // `hr`: a `for<'a>` binder's lifetimes; `for<'a> T: 'a` is `T: 'static`
+        let mut add = |s: &mut Self, n: u32, bs: ast::List<Bound>, hr: ast::List<ast::GenericParam>, sp: Sp| {
+            for b in ast.list(bs) {
+                if let Bound::Lifetime(l) = *b {
+                    let bound = ast.list(hr).iter().any(|gp| gp.name == l);
+                    let a = if l == sym::STATIC_LT || bound { Some(0) } else { lts.iter().rposition(|&x| x == l).map(|i| i as u32 + 1) };
+                    match a {
+                        Some(a) => out.push((n, a)),
+                        None => s.undeclared_lt(file, sp, l),
+                    }
+                }
+            }
+        };
+        for &(i, bs, sp) in tps.iter() {
+            add(self, i, bs, ast::List::EMPTY, sp);
+        }
+        for wp in ast.list(g.preds) {
+            if let WherePred::Bound(hr, t, bs, sp) = *wp {
+                if let ast::TyKind::Path(p) = ast[t].kind {
+                    if let [s] = ast.list(ast[p].segs) {
+                        if let Some(i) = param(self, s.name) {
+                            add(self, i, bs, hr, sp);
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// The field types of a struct or enum: E0106 for an elided lifetime,
