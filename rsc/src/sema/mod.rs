@@ -1042,17 +1042,6 @@ impl Sema {
             crate::ir::build::finish_synthesized_fns(self, sink);
         }
         self.flush_all(sink);
-        // std-lite's fns nothing needed, and the intrinsics, have no code
-        for f in core::mem::take(&mut self.lazy) {
-            if self.tcx.fns[f.0 as usize].generics == 0 {
-                self.tcx.fns[f.0 as usize].kind = crate::ty::FnKind::Foreign;
-            }
-        }
-        for i in 0..self.fninfo.len() {
-            if matches!(self.fninfo[i].src, FnSrc::Intrinsic(_)) && self.tcx.fns[i].generics == 0 {
-                self.tcx.fns[i].kind = crate::ty::FnKind::Foreign;
-            }
-        }
         self.errors == 0
     }
 }
