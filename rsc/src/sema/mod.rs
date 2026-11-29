@@ -527,6 +527,9 @@ pub struct Sema {
     /// The type checker's tables and inference variables, likewise.
     pub tables_scratch: typeck::Tables,
     pub infer_scratch: infer::Infer,
+    /// Per symbol, the newest local of that name in scope in the body being
+    /// checked (its VarId + 1; 0: none). All 0 between bodies.
+    pub local_head: Vec<u32>,
     /// Synthesized functions, built up to `synth_done`.
     pub synth: Vec<FnId>,
     pub synth_done: usize,
@@ -648,6 +651,7 @@ impl Sema {
             ir_scratch: Default::default(),
             tables_scratch: Default::default(),
             infer_scratch: Default::default(),
+            local_head: Vec::new(),
             synth: Vec::new(),
             synth_done: 0,
             instances: Default::default(),

@@ -27,6 +27,9 @@ pub struct VarInfo {
     pub sp: Sp,
     /// A binding by reference (`ref x`, or by match ergonomics).
     pub by_ref: Option<Mutbl>,
+    /// In scope, the local of the same name it shadows (`Sema::local_head`'s
+    /// encoding)
+    pub shadows: u32,
 }
 
 /// Built-in methods of primitive types.
@@ -408,18 +411,19 @@ impl<'a> Ck<'a> {
                 Some(n) => {
                     let v = self.new_var(n, params[i], p.mutable, p.sp, None);
                     self.t.params.push(Some(v));
-                    self.locals.push((n, v));
+                    self.push_local(n, v);
                 }
                 None => self.t.params.push(None),
             }
         }
         let ret = self.ret;
         self.expr_coerce(body, ret);
+        self.truncate_locals(0);
         self.finish();
     }
 
     fn new_var(&mut self, name: Sym, ty: TyId, mutable: bool, sp: Sp, by_ref: Option<Mutbl>) -> VarId {
-        self.t.vars.push(VarInfo { name, ty, mutable, sp, by_ref });
+        self.t.vars.push(VarInfo { name, ty, mutable, sp, by_ref, shadows: 0 });
         self.t.vars.len() as u32 - 1
     }
 
@@ -722,7 +726,7 @@ impl<'a> Ck<'a> {
                 self.cond(c);
                 let target = if coerce_arms { exp } else { None };
                 let tt = self.block(then, if els.is_some() { exp } else { Some(p.unit) }, target.is_some() || els.is_none());
-                self.locals.truncate(mark);
+                self.truncate_locals(mark);
                 match els {
                     None => {
                         if tt != p.never && self.sh(tt) != p.unit && !self.unify(tt, p.unit) {
@@ -751,7 +755,7 @@ impl<'a> Ck<'a> {
                 self.loops.push(LoopCx { label, kind: LoopKind::While, expr: e, ty: None, broken: false });
                 self.block(body, Some(p.unit), true);
                 self.loops.pop();
-                self.locals.truncate(mark);
+                self.truncate_locals(mark);
                 p.unit
             }
             ExprKind::Loop(body, label) => {
@@ -789,7 +793,7 @@ impl<'a> Ck<'a> {
                 self.loops.push(LoopCx { label, kind: LoopKind::While, expr: e, ty: None, broken: false });
                 self.block(body, Some(p.unit), true);
                 self.loops.pop();
-                self.locals.truncate(mark);
+                self.truncate_locals(mark);
                 p.unit
             }
             ExprKind::Break(label, val) => {
@@ -1017,8 +1021,31 @@ impl<'a> Ck<'a> {
         }
     }
 
+    /// O(1), each name's locals chained (`Sema::local_head`, a var's
+    /// `shadows`), not a scan of the locals in scope (F's scaling report:
+    /// quadratic in a fn's size).
     fn lookup_local(&self, name: Sym) -> Option<VarId> {
-        self.locals.iter().rev().find(|(n, _)| *n == name).map(|&(_, v)| v)
+        let h = *self.s.local_head.get(name.index())?;
+        h.checked_sub(1)
+    }
+
+    #[inline(never)]
+    fn push_local(&mut self, n: Sym, v: VarId) {
+        let (i, h) = (n.index(), &mut self.s.local_head);
+        while h.len() <= i {
+            h.push(0);
+        }
+        self.t.vars[v as usize].shadows = h[i];
+        h[i] = v + 1;
+        self.locals.push((n, v));
+    }
+
+    #[inline(never)]
+    fn truncate_locals(&mut self, mark: usize) {
+        while self.locals.len() > mark {
+            let (n, v) = self.locals.pop().unwrap();
+            self.s.local_head[n.index()] = self.t.vars[v as usize].shadows;
+        }
     }
 
     /// The type of `Adt(a, fresh vars)`.
@@ -2359,7 +2386,7 @@ impl<'a> Ck<'a> {
                 }
             }
         };
-        self.locals.truncate(mark);
+        self.truncate_locals(mark);
         self.scope = scope0;
         t
     }
@@ -2417,7 +2444,7 @@ impl<'a> Ck<'a> {
                 }
                 None => self.expr(arm.body, result.or(exp)),
             };
-            self.locals.truncate(mark);
+            self.truncate_locals(mark);
             if t == p.never {
                 continue;
             }
@@ -2448,7 +2475,7 @@ impl<'a> Ck<'a> {
         self.pat(p, t, None, &mut binds, false);
         let _ = refutable;
         for (n, v) in binds {
-            self.locals.push((n, v));
+            self.push_local(n, v);
         }
     }
 
@@ -2849,7 +2876,7 @@ impl<'a> Ck<'a> {
                 if let Some(g) = guard {
                     self.cond(g);
                 }
-                self.locals.truncate(mark);
+                self.truncate_locals(mark);
                 return p.bool_;
             }
             let what = cat(&["the macro `", self.s.name(name), "!`"]);
