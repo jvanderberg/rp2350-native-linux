@@ -221,7 +221,27 @@ impl Sema {
                 return Some(Sel::Impl(i as u32, iargs));
             }
         }
+        if Some(tr) == self.clone_trait && self.clone_builtin(ty, env, copy, depth) {
+            return Some(Sel::Builtin);
+        }
         None
+    }
+
+    /// The compiler-known Clone impls (no user impl matched): Copy types,
+    /// tuples and arrays of Clone, and `#[derive(Clone)]` ADTs whose
+    /// arguments are Clone (derive's `T: Clone` bounds).
+    fn clone_builtin(&mut self, ty: TyId, env: &[Bound], copy: u64, depth: u32) -> bool {
+        if self.tcx.is_copy_in(ty, copy) {
+            return true;
+        }
+        let Some(tr) = self.clone_trait else { return false };
+        let sub = |s: &mut Sema, t: TyId| s.select_depth(t, tr, &[], env, copy, depth + 1).is_some();
+        match self.tcx.kind(ty).clone() {
+            TyKind::Tuple(ts) => ts.iter().all(|&t| sub(self, t)),
+            TyKind::Array(e, _) => sub(self, e),
+            TyKind::Adt(a, args) => self.adtinfo[a.0 as usize].derive_clone && args.iter().all(|&t| sub(self, t)),
+            _ => false,
+        }
     }
 
     /// The compiler-known Display/Debug impls: primitives and `str`
@@ -275,6 +295,7 @@ impl Sema {
                 }
                 None => Some((decl, args.to_vec())),
             },
+            Sel::Builtin if Some(tr) == self.clone_trait => Some((crate::ir::build::clone_fn(self, self_ty), Vec::new())),
             Sel::Builtin => {
                 let fmt = self.traits[tr as usize].fmt?;
                 Some((crate::ir::build::fmt_impl_fn(self, self_ty, fmt == FmtTrait::Debug), Vec::new()))
