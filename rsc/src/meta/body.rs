@@ -1,7 +1,7 @@
 //! One IR body as a blob.
 //!
 //! ```text
-//! body    = func file arg_count span nlocals nblocks local* block*
+//! body    = func file arg_count span nlocals nblocks local* block* nfrees (ty callee)*
 //! local   = ty flags [name] span          flags: kind | mutable << 2 | named << 3
 //! block   = nstmts stmt* term
 //! stmt    = tag payload span              tag < 32: Assign, with the rvalue's tag
@@ -119,6 +119,11 @@ pub fn encode_body(b: &Body, out: &mut Vec<u8>) {
         e.term(&bl.term.kind);
         e.span(bl.term.span);
     }
+    e.u(b.box_frees.len() as u64);
+    for (t, c) in &b.box_frees {
+        e.u(t.0 as u64);
+        e.callee(c);
+    }
 }
 
 struct Enc<'a> {
@@ -138,6 +143,19 @@ impl Enc<'_> {
         leb::i(self.out, s.lo as i64 - self.lo as i64);
         leb::i(self.out, s.hi as i64 - s.lo as i64);
         self.lo = s.lo;
+    }
+    fn callee(&mut self, func: &Callee) {
+        match func {
+            Callee::Fn(f) => self.u((f.0 as u64) << 2),
+            Callee::Ptr(o) => {
+                self.u(1);
+                self.op(o);
+            }
+            Callee::Generic(f, ts) | Callee::Trait(f, ts) => {
+                self.u((f.0 as u64) << 2 | if matches!(func, Callee::Generic(..)) { 2 } else { 3 });
+                self.tys(ts);
+            }
+        }
     }
     fn tys(&mut self, ts: &[TyId]) {
         self.u(ts.len() as u64);
@@ -337,17 +355,7 @@ impl Enc<'_> {
             TermKind::Unreachable => self.byte(T_UNREACHABLE),
             TermKind::Call { func, args, dest, target } => {
                 self.byte(if target.is_some() { T_CALL } else { T_CALL_DIVERGES });
-                match func {
-                    Callee::Fn(f) => self.u((f.0 as u64) << 2),
-                    Callee::Ptr(o) => {
-                        self.u(1);
-                        self.op(o);
-                    }
-                    Callee::Generic(f, ts) | Callee::Trait(f, ts) => {
-                        self.u((f.0 as u64) << 2 | if matches!(func, Callee::Generic(..)) { 2 } else { 3 });
-                        self.tys(ts);
-                    }
-                }
+                self.callee(func);
                 self.ops(args);
                 self.place(dest);
                 if let Some(b) = target {
@@ -414,10 +422,16 @@ pub fn decode_body(blob: &[u8], m: &Remap) -> R<Body> {
         let kind = d.term()?;
         blocks.push(Block { stmts, term: Terminator { kind, span: d.span()? } });
     }
+    let nf = d.r.count()?;
+    let mut box_frees = Vec::with_capacity(nf);
+    for _ in 0..nf {
+        let t = d.ty()?;
+        box_frees.push((t, d.callee()?));
+    }
     if !d.r.at_end() {
         return Err(bad(Error::Corrupt));
     }
-    Ok(Body { func, file, span, arg_count, locals, blocks })
+    Ok(Body { func, file, span, arg_count, locals, blocks, box_frees })
 }
 
 struct Dec<'a, 'm> {
@@ -439,6 +453,23 @@ impl Dec<'_, '_> {
     fn ty(&mut self) -> R<TyId> {
         let i = self.r.u32()?;
         self.m.ty(i)
+    }
+    fn callee(&mut self) -> R<Callee> {
+        let x = self.r.u()?;
+        let f = || Self::small(x >> 2);
+        Ok(match x & 3 {
+            0 => Callee::Fn(self.m.func(f()?)?),
+            1 if x == 1 => Callee::Ptr(self.op()?),
+            2 => {
+                let g = self.m.func(f()?)?;
+                Callee::Generic(g, self.tys()?)
+            }
+            3 => {
+                let g = self.m.func(f()?)?;
+                Callee::Trait(g, self.tys()?)
+            }
+            _ => return Err(bad(Error::Corrupt)),
+        })
     }
     fn tys(&mut self) -> R<Vec<TyId>> {
         let n = self.r.count()?;
@@ -637,21 +668,7 @@ impl Dec<'_, '_> {
             T_RETURN => TermKind::Return,
             T_UNREACHABLE => TermKind::Unreachable,
             T_CALL | T_CALL_DIVERGES => {
-                let x = self.r.u()?;
-                let f = || Self::small(x >> 2);
-                let func = match x & 3 {
-                    0 => Callee::Fn(self.m.func(f()?)?),
-                    1 if x == 1 => Callee::Ptr(self.op()?),
-                    2 => {
-                        let g = self.m.func(f()?)?;
-                        Callee::Generic(g, self.tys()?)
-                    }
-                    3 => {
-                        let g = self.m.func(f()?)?;
-                        Callee::Trait(g, self.tys()?)
-                    }
-                    _ => return Err(bad(Error::Corrupt)),
-                };
+                let func = self.callee()?;
                 let args = self.ops()?;
                 let dest = self.place()?;
                 let target = if t == T_CALL { Some(self.bb()?) } else { None };

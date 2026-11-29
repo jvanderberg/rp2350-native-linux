@@ -756,7 +756,7 @@ impl Parser {
             self.expect("}");
             blocks.push(Block { stmts, term });
         }
-        self.bodies.push(Body { func: id, file: FileId(0), span: sp(line), arg_count: params.len() as u32, locals, blocks });
+        self.bodies.push(Body { func: id, file: FileId(0), span: sp(line), arg_count: params.len() as u32, locals, blocks, box_frees: Vec::new() });
     }
 
     fn statement(&mut self, locals: &[LocalDecl]) -> StmtKind {

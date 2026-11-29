@@ -145,6 +145,40 @@ fn ascribe_place_round_trip() {
 }
 
 #[test]
+fn box_frees_round_trip() {
+    // Sema doesn't fill box_frees yet: two entries put in, a concrete and
+    // a generic callee of a one-parameter fn.
+    use crate::ir::Callee;
+    use crate::ty::FnId;
+    let (c, mut b) = corpus()
+        .into_iter()
+        .filter_map(|(_, c, bs)| Some((c?, bs)))
+        .find_map(|(c, bs)| bs.into_iter().find(|b| b.locals.len() > 1).map(|b| (c, b)))
+        .expect("a body with a local");
+    let one = c.tcx.fns.iter().position(|f| f.params.len() == 1).map(|i| FnId(i as u32)).expect("a one-parameter fn");
+    let (t0, t1) = (b.locals[0].ty, b.locals[1].ty);
+    let t2 = if t1 == t0 { c.tcx.lookup(&crate::ty::TyKind::Bool).expect("bool") } else { t1 };
+    b.box_frees = vec![(t0, Callee::Fn(one)), (t2, Callee::Generic(one, vec![t0]))];
+    assert_eq!(crate::ir::validate::validate(&c.tcx, &b), Ok(()));
+    let sym = c.tcx.func(one).symbol.clone();
+    let pr = print_body(&c.tcx, &c.sy, &b);
+    assert!(pr.contains(&format!("    box_free ")) && pr.contains(&format!(" = {sym};")), "{pr}");
+    let mut buf = Vec::new();
+    encode_body(&b, &mut buf);
+    let d = decode_body(&buf, &Remap::default()).expect("decodes");
+    assert_eq!(format!("{b:?}"), format!("{d:?}"));
+    for cut in [buf.len() - 1, buf.len() - 2] {
+        assert!(decode_body(&buf[..cut], &Remap::default()).is_err(), "a {cut}-byte prefix decoded");
+    }
+    // Two entries for one T, or a fn pointer: invalid.
+    b.box_frees.push((t0, Callee::Fn(one)));
+    assert!(crate::ir::validate::validate(&c.tcx, &b).is_err());
+    b.box_frees.pop();
+    b.box_frees.push((t0, Callee::Ptr(crate::ir::Operand::Copy(crate::ir::Place { local: crate::ir::Local(1), proj: Vec::new() }))));
+    assert!(crate::ir::validate::validate(&c.tcx, &b).is_err());
+}
+
+#[test]
 fn corpus_round_trip() {
     let (mut bodies, mut stmts, mut enc, mut inmem) = (0usize, 0usize, 0usize, 0usize);
     let mut buf = Vec::new();
