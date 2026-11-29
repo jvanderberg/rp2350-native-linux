@@ -962,6 +962,10 @@ fn write_string() {
         assert!(m.contains("rs_string_sink_init(move _") && m.contains("rs_write(copy _"), "{name}:\n{m}");
     }
     let w = "use std::fmt::Write;\n";
+    // std::fmt::Write is a trait (stdsrc::FMT): write_str required,
+    // write_char provided
+    assert_eq!(codes("use std::fmt::Write;\nstruct C;\nimpl Write for C { fn write_str(&mut self, _s: &str) -> std::fmt::Result { Ok(()) } }\nfn main() { let _ = C.write_char('x'); }"), [] as [&str; 0]);
+    assert_eq!(codes("use std::fmt::Write;\nstruct C;\nimpl Write for C {}\nfn main() {}"), ["E0046"]);
     // (known divergence: no `Write` in scope is accepted, rustc's E0599)
     assert_eq!(codes("fn main() { let mut s = String::new(); let _ = write!(s, \"x\"); }"), [] as [&str; 0]);
     assert_eq!(codes(&std::format!("{w}fn main() {{ let mut n = 1; let _ = write!(n, \"x\"); }}")), ["-"]);

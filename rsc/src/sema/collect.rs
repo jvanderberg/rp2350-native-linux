@@ -192,8 +192,11 @@ impl Sema {
         let mut pend = Pending::default();
         let std_src = self.std_src.clone();
         let mut intr_sc = None;
+        // std::fmt: the compiler's (Formatter, Display, ..) and its source
+        // (stdsrc::FMT: Write) in one module
+        let (fmt_m, fmt_sc) = new_mod(self, Some(std_m));
         for &(n, items, file) in std_src.iter() {
-            let (m, sc) = new_mod(self, Some(std_m));
+            let (m, sc) = if n == "fmt" { (fmt_m, fmt_sc) } else { new_mod(self, Some(std_m)) };
             if n == "intrinsics" {
                 intr_sc = Some(sc);
             }
@@ -236,14 +239,11 @@ impl Sema {
                 self.tcx.lang.result = Some(a);
             }
         }
-        let (fmt_m, fmt_sc) = new_mod(self, Some(std_m));
         let (proc_m, proc_sc) = new_mod(self, Some(std_m));
         for n in [&b"std"[..], b"core"] {
             let s = self.sy.intern(n);
             self.define(pre, s, Ns::Type, Def::Mod(std_m), f, sp);
         }
-        let s = self.sy.intern(b"fmt");
-        self.define(std_sc, s, Ns::Type, Def::Mod(fmt_m), f, sp);
         let s = self.sy.intern(b"process");
         self.define(std_sc, s, Ns::Type, Def::Mod(proc_m), f, sp);
         let s = self.sy.intern(b"exit");
@@ -294,13 +294,6 @@ impl Sema {
                 FmtTrait::Debug => self.debug_trait = t,
             }
         }
-        // `trait Write {}`: its name, for `use std::fmt::Write;` before
-        // `write!(s, ..)` into a String (its methods, and a user impl as a
-        // sink, are not there: docs/rsc-m5-format.md 3)
-        let name = self.sy.intern(b"Write");
-        let t = self.traits.len() as u32;
-        self.traits.push(TraitInfo { name, generics: 0, items: Vec::new(), supers: Vec::new(), fmt: None, self_defaults: 0, declared: 0, assoc: Vec::new(), own_assoc: 0, file: f, sp });
-        self.define(fmt_sc, name, Ns::Type, Def::Trait(t), f, sp);
         // `trait Drop { fn drop(&mut self); }` (std::ops, and the prelude)
         // and `fn drop<T>(_x: T)` (std::mem, and the prelude)
         // (std::ops is a compiler-bound module: Deref, Index, ..)

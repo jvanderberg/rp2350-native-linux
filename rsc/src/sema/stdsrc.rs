@@ -300,12 +300,32 @@ pub trait RemAssign<Rhs = Self> {
 
 pub static OPS: &[u8] = squeezed!(OPS_SRC);
 
+/// `std::fmt`'s source part, beside the compiler's Formatter, Error,
+/// Result, Display and Debug (collect's init_std puts both in one module):
+/// `Write` (H's text). No `write_fmt`: rsc has no `fmt::Arguments`
+/// (`write!` is compiler-known, into a String or a Formatter).
+const FMT_SRC: &[u8] = b"
+use super::intrinsics::str_from_utf8_unchecked;
+use super::string::encode_utf8;
+
+pub trait Write {
+    fn write_str(&mut self, s: &str) -> Result;
+    fn write_char(&mut self, c: char) -> Result {
+        let mut b = [0u8; 4];
+        let n = encode_utf8(c as u32, &mut b);
+        self.write_str(unsafe { str_from_utf8_unchecked(&b[..n]) })
+    }
+}
+";
+
+pub static FMT: &[u8] = squeezed!(FMT_SRC);
+
 /// The compiler-bound modules parsed as std source after STD_FILES (host
 /// only, as STD_FILES).
 #[cfg(feature = "board")]
 pub static COMPILER_MODS: &[(&str, &[u8])] = &[];
 #[cfg(not(feature = "board"))]
-pub static COMPILER_MODS: &[(&str, &[u8])] = &[("intrinsics", INTRINSICS), ("clone", CLONE), ("cmp", CMP), ("default", DEFAULT), ("convert", CONVERT), ("ops", OPS)];
+pub static COMPILER_MODS: &[(&str, &[u8])] = &[("intrinsics", INTRINSICS), ("clone", CLONE), ("cmp", CMP), ("default", DEFAULT), ("convert", CONVERT), ("ops", OPS), ("fmt", FMT)];
 
 /// `std::intrinsics` (rsc/std/README.md's table, agreed with H): the
 /// signatures only. The builder lowers each call in place (FnSrc::Intrinsic);
