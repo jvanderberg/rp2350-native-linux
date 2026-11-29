@@ -7,7 +7,7 @@
 use super::intrinsics::{align_of, forget, ptr_read, ptr_write, rs_alloc, rs_dealloc, size_of};
 use super::mem::drop;
 use super::clone::Clone;
-use super::cmp::{Eq, PartialEq};
+use super::cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd};
 use super::ops::{Deref, DerefMut};
 
 pub struct Box<T> {
@@ -79,3 +79,28 @@ impl<T: PartialEq> PartialEq for Box<T> {
 }
 
 impl<T: Eq> Eq for Box<T> {}
+
+/// As rustc's: each comparison is the contents' own.
+impl<T: PartialOrd> PartialOrd for Box<T> {
+    fn partial_cmp(&self, other: &Box<T>) -> Option<Ordering> {
+        PartialOrd::partial_cmp(&**self, &**other)
+    }
+    fn lt(&self, other: &Box<T>) -> bool {
+        PartialOrd::lt(&**self, &**other)
+    }
+    fn le(&self, other: &Box<T>) -> bool {
+        PartialOrd::le(&**self, &**other)
+    }
+    fn gt(&self, other: &Box<T>) -> bool {
+        PartialOrd::gt(&**self, &**other)
+    }
+    fn ge(&self, other: &Box<T>) -> bool {
+        PartialOrd::ge(&**self, &**other)
+    }
+}
+
+impl<T: Ord> Ord for Box<T> {
+    fn cmp(&self, other: &Box<T>) -> Ordering {
+        Ord::cmp(&**self, &**other)
+    }
+}

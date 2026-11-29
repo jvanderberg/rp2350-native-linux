@@ -1,0 +1,16 @@
+0 5
+[] [hi]
+[]
+P { x: 0, name: "" }
+Z(1)
+Z::default
+Z(9) 9
+0 0
+false '\0'
+drop E1
+0
+3
+[]
+Z::default
+drop E2
+Z(9)

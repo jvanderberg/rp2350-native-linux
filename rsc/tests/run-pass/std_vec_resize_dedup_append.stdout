@@ -1,0 +1,35 @@
+[1, 2, 7, 7, 7]
+[1]
+[1] true
+clone 2
+[D(1), D(12), D(2)]
+drop 12
+drop 2
+drop 3
+[D(1)]
+drop 4
+-- dedup
+[1, 2, 3, 1, 4]
+[] [5]
+["a", "b"]
+eq 11 1
+drop 11
+eq 2 1
+eq 12 2
+drop 12
+eq 22 2
+drop 22
+eq 3 2
+[D(1), D(2), D(3)]
+-- append
+[1, 2, 3, 4, 5] [] true
+[1, 2, 3, 4, 5, 6] []
+[D(1), D(2), D(3)] 0
+-- end
+drop 1
+drop 2
+drop 3
+drop 1
+drop 2
+drop 3
+drop 1
