@@ -1167,6 +1167,9 @@ impl<'a> B<'a> {
                 TyKind::Float(ft) => {
                     let mut f = if l.kind == LitKind::Int && !matches!(l.suffix, Suffix::F32 | Suffix::F64) {
                         lit::int_value(&text).unwrap_or(0) as f64
+                    } else if ft == FloatTy::F32 {
+                        // rounded once, to f32 (not to f64, then to f32)
+                        lit::float_value_f32(&text, l.suffix) as f64
                     } else {
                         lit::float_value(&text, l.suffix)
                     };
