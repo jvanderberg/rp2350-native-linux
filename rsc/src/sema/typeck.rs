@@ -1334,61 +1334,7 @@ impl<'a> Ck<'a> {
                 p.bool_
             }
             AB::Eq | AB::Ne | AB::Lt | AB::Le | AB::Gt | AB::Ge => {
-                let mut ta = self.expr(a, None);
-                let tb = self.expr(b, Some(ta));
-                // `&[T] == &[T; N]` (either way round): rustc's `PartialEq<[B; N]>
-                // for [A]`; here, the array side unsized
-                let mixed = matches!(op, AB::Eq | AB::Ne) && !self.unify(ta, tb) && {
-                    let (sa, sb) = (self.is_slice_ref(ta), self.is_slice_ref(tb));
-                    if sa && !sb && self.coerce(b, tb, ta) {
-                        true
-                    } else if sb && !sa && self.coerce(a, ta, tb) {
-                        ta = tb;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                let is_eq = matches!(op, AB::Eq | AB::Ne);
-                // `==`, `!=`: PartialEq; `<` and friends: PartialOrd
-                let tr = if is_eq { self.s.peq_trait } else { self.s.pord_trait };
-                let ops = match op {
-                    AB::Eq => "==",
-                    AB::Ne => "!=",
-                    AB::Lt => "<",
-                    AB::Le => "<=",
-                    AB::Gt => ">",
-                    _ => ">=",
-                };
-                let no_op = |s: &mut Self, t: TyId| {
-                    let m = cat(&["binary operation `", ops, "` cannot be applied to type `", &s.tys(t), "`"]);
-                    s.err(sp, "E0369", m);
-                };
-                if !mixed && !self.unify(ta, tb) {
-                    // `s == "abc"`: a user `impl PartialEq<B> for A`
-                    if self.cmp_impl(tr, ta, tb) || self.cmp_cross(tr, ta, tb) {
-                        return p.bool_;
-                    }
-                    // no `PartialEq<_>` for the left side at all: rustc's E0369
-                    if !self.cmp_any(tr, ta) {
-                        no_op(self, ta);
-                        return p.bool_;
-                    }
-                    if !self.cmp_mismatch(tr, sp, b, ta, tb, true) {
-                        let m = cat(&["mismatched types: expected `", &self.tys(ta), "`, found `", &self.tys(tb), "`"]);
-                        self.err(self.ast[b].sp, "E0308", m);
-                    }
-                    return p.bool_;
-                }
-                if is_eq && !mixed || !is_eq && !self.comparable(ta, op) {
-                    if !self.cmp_ok(tr, sp, ta) && !self.cmp_mismatch(tr, sp, b, ta, ta, false) {
-                        no_op(self, ta);
-                    }
-                    return p.bool_;
-                }
-                if !self.comparable(ta, op) {
-                    no_op(self, ta);
-                }
+                self.compare(sp, op, a, b);
                 p.bool_
             }
             AB::Shl | AB::Shr => {
@@ -1440,6 +1386,67 @@ impl<'a> Ck<'a> {
         }
         let (ra, rb) = (self.inf.resolve(&mut self.s.tcx, a, a), self.inf.resolve(&mut self.s.tcx, b, b));
         self.s.implements(ra, tr, &[rb], &self.env, self.copy)
+    }
+
+    /// `a op b` for a comparison (`assert_eq!`'s too): PartialEq or
+    /// PartialOrd, of the same type or by a user impl. The operand types.
+    fn compare(&mut self, sp: Sp, op: AB, a: ExprId, b: ExprId) -> (TyId, TyId) {
+        let mut ta = self.expr(a, None);
+        let tb = self.expr(b, Some(ta));
+        // `&[T] == &[T; N]` (either way round): rustc's `PartialEq<[B; N]>
+        // for [A]`; here, the array side unsized
+        let mixed = matches!(op, AB::Eq | AB::Ne) && !self.unify(ta, tb) && {
+            let (sa, sb) = (self.is_slice_ref(ta), self.is_slice_ref(tb));
+            if sa && !sb && self.coerce(b, tb, ta) {
+                true
+            } else if sb && !sa && self.coerce(a, ta, tb) {
+                ta = tb;
+                true
+            } else {
+                false
+            }
+        };
+        let is_eq = matches!(op, AB::Eq | AB::Ne);
+        // `==`, `!=`: PartialEq; `<` and friends: PartialOrd
+        let tr = if is_eq { self.s.peq_trait } else { self.s.pord_trait };
+        let ops = match op {
+            AB::Eq => "==",
+            AB::Ne => "!=",
+            AB::Lt => "<",
+            AB::Le => "<=",
+            AB::Gt => ">",
+            _ => ">=",
+        };
+        let no_op = |s: &mut Self, t: TyId| {
+            let m = cat(&["binary operation `", ops, "` cannot be applied to type `", &s.tys(t), "`"]);
+            s.err(sp, "E0369", m);
+        };
+        if !mixed && !self.unify(ta, tb) {
+            // `s == "abc"`: a user `impl PartialEq<B> for A`
+            if self.cmp_impl(tr, ta, tb) || self.cmp_cross(tr, ta, tb) {
+                return (ta, tb);
+            }
+            // no `PartialEq<_>` for the left side at all: rustc's E0369
+            if !self.cmp_any(tr, ta) {
+                no_op(self, ta);
+                return (ta, tb);
+            }
+            if !self.cmp_mismatch(tr, sp, b, ta, tb, true) {
+                let m = cat(&["mismatched types: expected `", &self.tys(ta), "`, found `", &self.tys(tb), "`"]);
+                self.err(self.ast[b].sp, "E0308", m);
+            }
+            return (ta, tb);
+        }
+        if is_eq && !mixed || !is_eq && !self.comparable(ta, op) {
+            if !self.cmp_ok(tr, sp, ta) && !self.cmp_mismatch(tr, sp, b, ta, ta, false) {
+                no_op(self, ta);
+            }
+            return (ta, tb);
+        }
+        if !self.comparable(ta, op) {
+            no_op(self, ta);
+        }
+        (ta, tb)
     }
 
     /// `s == 0` with `impl PartialEq<i32> for S`: the right side still
@@ -2858,16 +2865,11 @@ impl<'a> Ck<'a> {
             }
             b"assert_eq" | b"assert_ne" | b"debug_assert_eq" | b"debug_assert_ne" => {
                 if pre.len() == 2 {
-                    let ta = self.expr(pre[0], None);
-                    let tb = self.expr(pre[1], Some(ta));
-                    if !self.unify(ta, tb) {
-                        self.mismatch(self.ast[pre[1]].sp, ta, tb);
-                    } else {
-                        if !self.comparable(ta, AB::Eq) {
-                            let m = cat(&["binary operation `==` cannot be applied to type `", &self.tys(ta), "`"]);
-                            self.err(sp, "E0369", m);
-                        }
-                        self.need_fmt(self.ast[pre[0]].sp, ta, true);
+                    // `*left == *right` (PartialEq, a user impl's too)
+                    let (ta, tb) = self.compare(sp, AB::Eq, pre[0], pre[1]);
+                    self.need_fmt(self.ast[pre[0]].sp, ta, true);
+                    if tb != ta {
+                        self.need_fmt(self.ast[pre[1]].sp, tb, true);
                     }
                 }
                 if let Some(f) = fmt {

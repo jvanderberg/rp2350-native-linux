@@ -1572,8 +1572,16 @@ impl<'a> B<'a> {
             ExprKind::Binary(op, a, b) => {
                 let at = self.adjusted_ty(a, self.ety(a));
                 let bt = self.adjusted_ty(b, self.ety(b));
-                let mut ops = self.operands_in_order(&[a, b]).into_iter();
-                let (oa, ob) = (ops.next().unwrap(), ops.next().unwrap());
+                // a comparison through PartialEq/PartialOrd borrows its
+                // operands (`a == W { .. }` doesn't move `a`)
+                let by_ref = matches!(op, AB::Eq | AB::Ne | AB::Lt | AB::Le | AB::Gt | AB::Ge) && matches!(self.s.tcx.kind(at), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..) | TyKind::Param(_));
+                let (oa, ob) = if by_ref {
+                    let pa = self.place_adj(a);
+                    (Operand::Copy(pa), Operand::Copy(self.place_adj(b)))
+                } else {
+                    let mut ops = self.operands_in_order(&[a, b]).into_iter();
+                    (ops.next().unwrap(), ops.next().unwrap())
+                };
                 // `a == b` of different types (a user `PartialEq<B> for A`)
                 let rv = if matches!(op, AB::Eq | AB::Ne) && at != bt && !self.is_slice_ref_ty(at) && !self.is_slice_ref_ty(bt) {
                     self.peq_call(op == AB::Ne, oa, ob, at, bt, span)
@@ -2099,7 +2107,7 @@ impl<'a> B<'a> {
     /// `a == b` (`a != b`: `ne`) as `PartialEq::eq(&a, &b)`, `a: at`,
     /// `b: bt`; the operands are borrowed, not moved. A compiler-known
     /// `ne` is `!eq`.
-    fn peq_call(&mut self, ne: bool, a: Operand, b: Operand, at: TyId, bt: TyId, span: Sp) -> Rvalue {
+    pub(super) fn peq_call(&mut self, ne: bool, a: Operand, b: Operand, at: TyId, bt: TyId, span: Sp) -> Rvalue {
         let x = self.op_place(a, at, span);
         let y = self.op_place(b, bt, span);
         let Some(tr) = self.s.peq_trait else {

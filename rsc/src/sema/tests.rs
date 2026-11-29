@@ -1346,6 +1346,27 @@ fn main() { let a: u32 = 5u8.into(); let w: W<i8> = W::from(1i8); let _ = (a, w.
     }
 }
 
+/// H's reports: a comparison through PartialEq borrows its operands (`a
+/// == W { .. }` twice: no E0382), and assert_eq!/assert_ne! compare as
+/// `==` does (a user impl, another type on the right), each side Debug.
+#[test]
+fn cmp_operands_and_assert_eq() {
+    let src = "#[derive(Debug)] struct W<T> { v: T }
+impl<T: PartialEq> PartialEq for W<T> { fn eq(&self, o: &W<T>) -> bool { self.v == o.v } }
+impl PartialEq<u8> for W<u8> { fn eq(&self, o: &u8) -> bool { self.v == *o } }
+fn main() { let a = W { v: 1u8 }; let _ = a == W { v: 2 }; let _ = a != W { v: 1 };
+assert_eq!(a, W { v: 1 }); assert_eq!(a, 1u8); assert_ne!(a, 2); let _ = a.v; }";
+    let (c, d) = run(src);
+    let c = c.unwrap_or_else(|| panic!("{}", show(&d)));
+    for b in c.bodies.iter().filter(|b| c.tcx.func(b.func).instance_of.is_none()) {
+        let ds = crate::borrowck::check_body(&c.tcx, b);
+        assert!(!ds.iter().any(|d| d.level == crate::diag::Level::Error), "{}", show(&ds));
+    }
+    assert_eq!(codes("struct N; fn main() { assert_eq!(N, N); }"), ["E0369"]);
+    assert_eq!(codes("#[derive(PartialEq)] struct N; fn main() { assert_eq!(N, N); }"), ["E0277"]);
+    assert_eq!(codes("fn main() { assert_eq!(1u8, 2u16); }"), ["E0308"]);
+}
+
 /// Match lowering's false edges (rustc's lower_match_tree): from each
 /// leaf's pre-binding block, and from its guard's failure, to the next
 /// leaf's start (or-alternatives are leaves); an `if let`'s last leaf to

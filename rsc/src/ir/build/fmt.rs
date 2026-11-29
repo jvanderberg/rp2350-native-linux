@@ -792,10 +792,12 @@ impl<'a> B<'a> {
                     return;
                 }
                 let ne = name.ends_with(b"_ne");
-                let ty = self.ety(pre[0]);
+                let (ty, tb) = (self.adjusted_ty(pre[0], self.ety(pre[0])), self.adjusted_ty(pre[1], self.ety(pre[1])));
                 let la = self.arg_place(pre[0], span);
                 let lb = self.arg_place(pre[1], span);
-                let rv = self.binop(crate::syntax::ast::BinOp::Eq, Operand::Copy(la.clone()), Operand::Copy(lb.clone()), ty, span);
+                let (oa, ob) = (Operand::Copy(la.clone()), Operand::Copy(lb.clone()));
+                // another type on the right: a user `PartialEq<B> for A`
+                let rv = if tb != ty { self.peq_call(false, oa, ob, ty, tb, span) } else { self.binop(crate::syntax::ast::BinOp::Eq, oa, ob, ty, span) };
                 let c = self.rv_temp(rv, p.bool_, span);
                 let ok = self.new_block();
                 let fail = self.new_block();
@@ -803,19 +805,23 @@ impl<'a> B<'a> {
                 self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(c)), targets: alloc::vec![(0, t0)], otherwise: t1 }, span);
                 self.cur = fail;
                 let lp = self.ptr_of(la, ty, Mutbl::Not, span);
-                let rp = self.ptr_of(lb, ty, Mutbl::Not, span);
+                let rp = self.ptr_of(lb, tb, Mutbl::Not, span);
                 let ff = self.s.fmt_fn_ty();
-                let kind = match self.fmt_callee(ty, true) {
-                    Callee::Generic(m, a) => ConstKind::GenericFnAddr(m, a),
-                    Callee::Fn(df) => ConstKind::FnAddr(df),
-                    _ => ConstKind::Zst,
+                let dbg = |b: &mut Self, t: TyId| {
+                    let kind = match b.fmt_callee(t, true) {
+                        Callee::Generic(m, a) => ConstKind::GenericFnAddr(m, a),
+                        Callee::Fn(df) => ConstKind::FnAddr(df),
+                        _ => ConstKind::Zst,
+                    };
+                    Operand::Const(Const { ty: ff, kind })
                 };
-                let dfo = Operand::Const(Const { ty: ff, kind });
+                let dfo = dbg(self, ty);
+                let dfb = dbg(self, tb);
                 match plan.as_ref() {
                     None => {
                         let loc = self.loc(span);
                         let op = self.c_int(p.u32_, ne as u64);
-                        self.rt(RtFn::PanicAssert, alloc::vec![op, lp, dfo.clone(), rp, dfo, loc], span);
+                        self.rt(RtFn::PanicAssert, alloc::vec![op, lp, dfo, rp, dfb, loc], span);
                     }
                     Some(pl) => {
                         let loc = self.loc(span);
@@ -825,7 +831,7 @@ impl<'a> B<'a> {
                         let hs = self.c_str(head);
                         self.rt(RtFn::Write, alloc::vec![wo.clone(), hs], span);
                         self.write_fmt(wo, pl, false, span);
-                        self.rt(RtFn::PanicAssertEnd, alloc::vec![lp, dfo.clone(), rp, dfo], span);
+                        self.rt(RtFn::PanicAssertEnd, alloc::vec![lp, dfo, rp, dfb], span);
                     }
                 }
                 self.cur = ok;
