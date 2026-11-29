@@ -25,7 +25,8 @@ for lib in gcc tcc; do
 		fi
 		runs=$T/cases/$c.runs
 		[ -s "$runs" ] || { runs=$W/one; echo - > "$runs"; }
-		bash "$T/runcase.sh" "$runs" qemu-arm -L "$R" "$exe" > "$exe.out" 2> /dev/null
+		in=$T/cases/$c.stdin; [ -f "$in" ] || in=/dev/null
+		RS_STDIN=$in bash "$T/runcase.sh" "$runs" qemu-arm -L "$R" "$exe" > "$exe.out" 2> /dev/null
 		if cmp -s "$exe.out" "$T/cases/$c.expected"; then
 			echo "ok   $lib/$c ($(grep -c '^=== run' "$exe.out") runs)"
 		else

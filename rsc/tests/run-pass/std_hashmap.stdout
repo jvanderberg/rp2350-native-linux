@@ -1,0 +1,23 @@
+0 true
+None
+None
+Some("one")
+Some("uno") None true
+two! 2
+Some("uno") None 1
+0 true
+666 666 221555889
+true
+5 Some(3) Some(2) None
+["and", "bird", "cat", "dog", "the"]
+7
+occupied cat 11
+{"k": -1}
+insert 5 true
+insert 3 true
+insert 5 false
+insert 1 true
+insert 3 false
+insert 9 true
+4 true false true
+13 3

@@ -9,13 +9,17 @@ implicit prelude. rsc embeds `std/*.rs` and never reads `host/`. Owner: workstre
 
 | File | Contents |
 |---|---|
+| `borrow.rs` | `Borrow<Q>` (`T: Borrow<T>`, `&T`, `&mut T`, `String: Borrow<str>`, `Vec<T>: Borrow<[T]>`), for lookups by a borrowed form |
 | `boxed.rs` | `Box<T>` (`T: Sized`): `new`, `into_raw`, `from_raw`; `Deref`/`DerefMut` (`*b` itself is built in) |
-| `vec.rs` | `Vec<T>` `{ptr, cap, len}`: `new`, `with_capacity`, `push`, `pop`, `len`, `is_empty`, `capacity`, `reserve`, `reserve_exact`, `clear`, `truncate`, `get`, `get_mut`, `first`, `last`, `insert`, `remove`, `swap_remove`, `split_off`, `as_slice`, `as_mut_slice`, `as_ptr`, `as_mut_ptr`; `Deref`/`DerefMut` to `[T]`, `Index`/`IndexMut<usize>`; `extend_from_slice` for `T: Copy`; `Drop` |
+| `collections.rs` | `HashMap<K, V>` (open addressing, linear probing, backward-shift removal, hashbrown's table sizes; FNV-1a): `new`, `with_capacity`, `insert`, `get`, `get_mut`, `get_key_value`, `contains_key`, `remove`, `remove_entry`, `len`, `is_empty`, `clear`, `reserve`, `entry` (`or_insert`, `or_default`, `key`; Occupied `get`, `get_mut`, `into_mut`, `insert`, `remove`, `remove_entry`; Vacant `insert`, `into_key`), `iter`, `iter_mut`, `keys`, `values`, `values_mut`, `into_iter`, `into_keys`, `into_values`; `Index<&Q>`, Debug `{k: v}`, Clone, PartialEq/Eq, Default, FromIterator, Extend. `HashSet<T>` (a `HashMap<T, ()>`): `insert`, `replace`, `contains`, `get`, `remove`, `take`, `is_subset`, `is_superset`, `is_disjoint`, `iter`, `into_iter` and the rest as HashMap's. `std::collections::hash_map::{Entry, Iter, ..}`, `hash_set::{Iter, IntoIter}` |
+| `hash.rs` | `Hash` (`hash`, `hash_slice`) and `Hasher` in core's shapes, with core's impls: the ints (a slice of them in one write), bool, char, str, String, `&T`, `&mut T`, tuples to 4, `[T]`, Vec, Box, Option, Result, Ordering, Range; `DefaultHasher` (FNV-1a 64, fixed basis) |
+| `iter.rs` | `Iterator` (next, size_hint, count, last, nth, step_by, chain, zip, enumerate, peekable, skip, take, by_ref, sum, product, collect, max, min, rev, copied, cloned), `DoubleEndedIterator`, `ExactSizeIterator`, `IntoIterator` (the blanket impl for every Iterator), `FromIterator`, `Extend`, `Sum`, `Product` (every int and float, by value and by reference); the adapters; `Range<Idx>` (std::ops re-exports it) with Iterator over a sealed `Step` for every int type |
+| `vec.rs` | `Vec<T>` `{ptr, cap, len}`: `new`, `with_capacity`, `push`, `pop`, `len`, `is_empty`, `capacity`, `reserve`, `reserve_exact`, `clear`, `truncate`, `get`, `get_mut`, `first`, `last`, `insert`, `remove`, `swap_remove`, `split_off`, `as_slice`, `as_mut_slice`, `as_ptr`, `as_mut_ptr`; `Deref`/`DerefMut` to `[T]`, `Index`/`IndexMut<usize>`; `extend_from_slice` for `T: Copy`; `Drop`; `IntoIter<T>` and IntoIterator for `Vec<T>`, `&Vec<T>`, `&mut Vec<T>`; FromIterator, Extend |
 | `string.rs` | `String` (a `Vec<u8>`): `new`, `with_capacity`, `from(&str)`, `push`, `push_str`, `pop`, `truncate`, `as_str`, `as_bytes`, `into_bytes`, `as_mut_vec`, `len`, `is_empty`, `capacity`, `reserve`, `clear`; `Deref` to `str`. `ToString` for every `Display` type (`format!("{}", self)`) |
 | `option.rs` | `Option<T>`: `is_some`, `is_none`, `unwrap`, `expect`, `unwrap_or`, `ok_or`, `as_ref`, `as_mut`, `take`, `replace`, `insert`, `get_or_insert`, `and`, `or`, `xor`; `copied` on `Option<&T>` |
 | `result.rs` | `Result<T, E>`: `is_ok`, `is_err`, `ok`, `err`, `as_ref`, `as_mut`, `unwrap_or`, `and`, `or`; `unwrap`, `expect` (`E: Debug`); `unwrap_err`, `expect_err` (`T: Debug`) |
 | `mem.rs` | `drop`, `replace`, `swap`; `size_of`, `align_of` and `forget` re-exported |
-| `slice.rs` | `SliceExt<T>` for `[T]`: `first`, `last`, `first_mut`, `last_mut`, `get`, `get_mut`, `swap`, `reverse`, `split_at`. `SliceCopyExt<T>` (`T: Copy`): `to_vec`, `fill`, `copy_from_slice` |
+| `slice.rs` | `SliceExt<T>` for `[T]`: `first`, `last`, `first_mut`, `last_mut`, `get`, `get_mut`, `swap`, `reverse`, `split_at`, `iter`, `iter_mut` (`std::slice::{Iter, IterMut}`, rustc's (ptr, end) pairs, and IntoIterator for `&[T]`, `&mut [T]`). `SliceCopyExt<T>` (`T: Copy`): `to_vec`, `fill`, `copy_from_slice` |
 | `str.rs` | `StrExt` for `str`: `is_char_boundary`, `starts_with`, `ends_with`, `find`, `contains`, `trim`, `trim_start`, `trim_end`, `eq_ignore_ascii_case`, `to_ascii_uppercase`, `to_ascii_lowercase`, `repeat`, `to_owned` (`&str` patterns only); UTF-8 helpers |
 | `prelude.rs` | `Box`, `Vec`, `String`, `Option`/`Some`/`None`, `Result`/`Ok`/`Err`, `drop`, `ToString`, the extension traits |
 | `host/` | rustc only, never embedded: `lib.rs` (the `stdlite` crate root, core's trait modules, `vec!` as rsc lowers it, and `format!` into std-lite's String), `intrinsics.rs` (the shim), `fmt.rs` (core::fmt), `impls.rs` (host trait impls, String as `format!`'s sink) |
@@ -25,6 +29,32 @@ messages and caller locations, drop order, and `capacity()` (RawVec's
 growth: `max(2·cap, needed, 8 / 4 / 1 by element size)`; exact for
 `with_capacity`, `String::from` and `reserve_exact`; `usize::MAX` for a
 zero-sized `T`).
+
+## Iterators, Hash and HashMap (M6): what differs from rustc
+
+Each iterator method visits the elements rustc's does, in the same order,
+and is as lazy (std-tests/host/iter_check.rs compares every next/next_back
+call a logging source sees). Vec's capacity after `collect` and `extend`
+is rustc's too: `Iterator::__rsc_spec()` (not core's) stands in for
+core's TrustedLen and TrustedRandomAccess specializations. Known
+differences:
+
+- Iteration order of HashMap and HashSet is std-lite's (FNV-1a, its own
+  table), as is any hash value; there is no `capacity()`. Debug ignores
+  `{:#?}`'s layout.
+- rustc's in-place `collect` of a `vec::IntoIter` (which keeps its buffer)
+  isn't std-lite's: the capacity can differ there.
+- A panic inside std-lite (a sum's overflow, `map[&k]` without the key,
+  `step_by(0)`) reports std-lite's location, where rustc's is in core.
+- Not yet, for rsc gaps (docs/rsc-m6-plan.md's G-numbers, marked at each
+  site): IntoIterator's `IntoIter` has no bound (G1), so FromIterator and
+  Extend take an Iterator; `Peekable<I, I::Item>` (G6); Chain's impl is
+  over a third parameter (G5); no DoubleEndedIterator or
+  ExactSizeIterator for Copied and Cloned (G10); `&mut I`
+  isn't an Iterator, and `by_ref()` returns an `iter::ByRef` over it, not
+  `&mut Self` (G11); `Extend<&T> for Vec<T>` (G9); `Hash for [T; N]` (G3, no
+  const generics); Step isn't `Copy + PartialOrd` (G8, G12); `&mut H`'s
+  Hasher forwards only `finish` and `write`.
 
 ## The subset it uses
 
@@ -49,9 +79,13 @@ zero-sized `T`).
   arguments, `unreachable!()`.
 - `pub use` re-exports, `use self::Option::{None, Some}`.
 - Range patterns, tuples, and `for` over ranges.
-- Not used: closures, iterators, trait objects, `impl Trait`,
-  `macro_rules`, associated consts, `?`, `?Sized`, `mod NAME;`,
-  `extern` blocks, arithmetic operator traits.
+- Iterators and IntoIterator (M6), with associated types, `where Self:
+  Sized` provided methods, and `?` in fmt impls. `?Sized` bounds,
+  `Add`/`Mul` bounds (`Add::add` by path), pointer `==`, and slice to
+  thin-pointer casts (`s as *const [T] as *const T`).
+- Not used: closures, trait objects, `impl Trait`, `macro_rules`,
+  associated consts, `const` items (std.rmeta has none: G14), `mod
+  NAME;`, `extern` blocks.
 
 ## What rsc provides
 
@@ -118,8 +152,11 @@ wrapper that glob-imports `stdlite::prelude` over std's. It compares
 stdout, status, and the panic location and message. It also checks that
 no heap block leaks; the shim catches double frees and size mismatches.
 `--bless` writes `NAME.stdout`/`NAME.outcome` in `rsc/tests/run-pass`'s
-format, ready for the step-4 corpus. `../std-tests/host/ext_check.rs`
-tests the extension traits against core, which method syntax can't do
-under rustc. `../std-tests/measure.py` gives the size. Hello's analysis
+format, ready for the step-4 corpus. `../std-tests/host/*.rs`
+test std-lite's methods against core's by path, which method syntax can't
+do under rustc: `ext_check.rs` the extension traits, `iter_check.rs` the
+iterators (thousands of random scenarios over a logging source, ZSTs,
+capacities), `hash_check.rs` Hash streams, FNV-1a and HashMap/HashSet
+against std's. `../std-tests/measure.py` gives the size. Hello's analysis
 heap peak: 363,725 bytes with std-lite at the Deref/Index impls (on plan
 ef40308; 359,115 before them).

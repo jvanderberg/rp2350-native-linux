@@ -20,14 +20,17 @@ uint32_t rs_args_len(void)
 	return (uint32_t)nargs;
 }
 
-uint64_t rs_arg(uint32_t i)
+const uint8_t *rs_arg(uint32_t i, size_t *len)
 {
 	const char *p;
 	size_t n = 0;
-	if (i >= (uint32_t)nargs)
-		return 0;
+	if (i >= (uint32_t)nargs) {
+		*len = 0;
+		return NULL;
+	}
 	p = args[i];
 	while (p[n])
 		n++;
-	return (uint64_t)n << 32 | (uint32_t)(uintptr_t)p;
+	*len = n;
+	return (const uint8_t *)p;
 }
