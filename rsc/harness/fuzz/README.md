@@ -18,7 +18,9 @@ Options: `--batch B` (programs per container run, default 48), `--jobs J`
 run-time budget), `--hazard P` (the rate of raw, possibly panicking
 operations; default: chosen per seed from 0 to 0.08), `--max-reduce N`
 (reductions per session), `--no-known` (don't filter known bugs),
-`--rsc-flags "-Z regalloc=off"` (or `RSC_FLAGS`). `FUZZ_TIMEOUT` is
+`--rsc-flags "-Z regalloc=off"` (or `RSC_FLAGS`), `--drop 0|1` (non-Copy
+types, moves and Drop in no or every program; default half), `--m5`
+(generics and traits). `FUZZ_TIMEOUT` is
 qemu's timeout per program (default 10 s).
 
 ## How a batch runs
@@ -33,6 +35,17 @@ qemu's timeout per program (default 10 s).
    board's cross tcc with `librsrt.a` and run under qemu-arm.
 4. `compare.py`'s rules: stdout (floats as values), the status class
    (0, 101, other), a panic's `LINE:COL`.
+
+The oracle is built with `-C panic=abort` (otherwise run.sh's flags):
+rsc doesn't unwind, so a panic runs no destructors, and under unwind
+rustc would print the drops of everything live at the panic. Its SIGABRT
+after a panic message counts as class 101.
+
+A failure of the environment (a full volume, `/work` not writable, under
+2 GiB free on the host) retries the batch a minute later, three times,
+then stops the run: it is never reported as a link failure. The
+container runs as root, so a change of `/work`'s owner by another job
+can't make in-container.sh's `mktemp` fail.
 
 Each batch gets its own directory, `rsc/target/harness/fuzz-PID-…`,
 removed when the batch is done, so several fuzzers can run at once and
@@ -52,17 +65,20 @@ each).
 | `wrong-outcome` | the status class or the panic location differs |
 | `wrong-output` | stdout differs |
 | `gen-invalid` | rustc rejects the program: a generator bug, saved unreduced |
-| `known` | a reported bug that would hide others (`known_bug` in fuzz.py); counted, not saved |
 
 ## found/
 
-One directory per finding: `min.rs` (the reduced reproducer), `orig.rs`,
-`info.txt` (class, signature, seed and options, the difference, both
-outputs of `min.rs`) and `seeds.txt`. Rejects, crashes and link failures
-are keyed by a signature (the normalized message, or rsc's panic
-location), so a second seed with the same signature is only appended to
-`seeds.txt`; output and outcome mismatches get a directory per seed.
-`gen.py SEED` with the options in `seeds.txt` regenerates the original.
+One directory per finding: `min.rs` (the reduced reproducer), `info.txt`
+(class, signature, seed and options, the difference, both outputs of
+`min.rs`), `seeds.txt` (every seed with the signature, its options and
+the gen.py commit that made it: `git show REV:rsc/harness/fuzz/gen.py`
+regenerates it) and `sigs.txt` (the signatures the directory covers).
+The signature is the normalized message (rejects, link failures), rsc's
+panic location (crashes), the status classes (outcomes) or the shape of
+the first differing stdout line (output): a seed whose signature has a
+reduced reproducer is only appended to `seeds.txt`. An unreduced
+finding keeps its `orig.rs`. A directory may be renamed by hand; its
+`sigs.txt` keeps the dedupe working.
 
 ## The reducer (reduce.py)
 
@@ -100,7 +116,28 @@ hazards, whose operands are parameter-derived so rustc's const lints
 can't see them; loops are bounded and a cost model bounds run time and
 output.
 
-`--m5` is reserved for generics and traits (M5), not generated yet.
+`--drop`: D structs with a Drop impl that prints, H structs holding D
+(some with a Drop of their own), `Option<D>`, enums with D payloads;
+moves into calls, lets, constructors and `drop()`, moves in one branch
+only (drop flags), reassignment of locals, fields and `*p` (dropping the
+old value), matches by value and by reference. A local moves only where
+it was declared at the same loop depth, never in format arguments,
+guards or arguments other than the moving ones, and is never named after.
+
+Also: consts and statics, fieldless enums with explicit discriminants
+cast with `as`, arrays of up to 700 elements (frames over 4 KiB),
+bounded recursion (`n`, at most 7 deep), destructuring lets, shadowing,
+`&str` bytes and slices; per seed, expression depth 3-7, loop nesting
+3-5 and in 30% of programs expressions of 6-12 operands.
+
+`--m5`: a generic `Pair<T>` (derives, inherent methods, patterns),
+generic fns (`pick`, `first`, `swap2`, `apply` with fn pointers to the
+program's functions, turbofish), a trait `Val` with a default method,
+impls for every integer, bool, char, `Pair<T>`, `(A, B)`, `&T` and the
+program's structs, called as methods, `Val::val(&x)` and
+`<T as Val>::twice(&x)`, generic `total`/`both` over `T: Val`, and a
+trait `Make` with an associated fn called as `T::make`, `u8::make` and
+`build::<Pair<u16>>(n)`.
 
 Hand-reduced reproducers, where the reducer's `min.rs` still carries
 noise, are `repro.rs` beside it, with a comment saying what differs.
