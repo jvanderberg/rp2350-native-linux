@@ -14,6 +14,9 @@
 #      drop) and include!s the program. The wrapper also checks at exit
 #      that no std-lite heap block is still live (the shim's table also
 #      catches double frees and size mismatches as panics).
+# A program marked `//@ std-lite: oracle-only` (one that, under rustc,
+# would reach core's methods, not std-lite's) is built and run only as
+# the oracle. host/ext_check.rs then checks the std-lite code it uses.
 # Both run, and stdout, the exit status, and a panic's LINE:COL and
 # message must match. --bless writes NAME.stdout and NAME.outcome (the
 # oracle's, in rsc/tests/run-pass's format) so the files can join the
@@ -25,7 +28,7 @@ R=$(dirname "$D")
 REPO=$(dirname "$R")
 TC=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$REPO/rust-toolchain.toml")
 W=$R/target/std-tests
-bless=0 keep=0 names=()
+bless=0 keep=0 all=0 names=()
 for a in "$@"; do
 	case $a in
 	--bless) bless=1 ;;
@@ -35,6 +38,7 @@ for a in "$@"; do
 done
 if [[ ${#names[@]} -eq 0 ]]; then
 	for f in "$D"/*.rs; do names+=("$(basename "$f" .rs)"); done
+	all=1
 fi
 rm -rf "$W"
 mkdir -p "$W"
@@ -87,8 +91,22 @@ extern "C" fn stdlite_init() {
 static STDLITE_INIT: extern "C" fn() = stdlite_init;
 WRAP
 	why=
+	only=0
+	grep -q '^//@ std-lite: oracle-only' "$src" && only=1
 	if ! "${RUSTC[@]}" -A warnings -o "$W/$n.oracle" "$src" 2>"$W/$n.oracle.cc"; then
 		why="the oracle doesn't build"; cat "$W/$n.oracle.cc" >&2
+	elif [[ $only -eq 1 ]]; then
+		set +e
+		(cd "$W" && "./$n.oracle" >"$n.o.out" 2>"$n.o.err"); os=$?
+		set -e
+		oo=$(outcome "$W/$n.o.err" $os)
+		if [[ $bless -eq 1 ]]; then
+			cp "$W/$n.o.out" "$D/$n.stdout"
+			echo "$oo" >"$D/$n.outcome"
+		elif [[ ! -f $D/$n.outcome ]] || ! cmp -s "$W/$n.o.out" "$D/$n.stdout" || [[ "$(cat "$D/$n.outcome")" != "$oo" ]]; then
+			why="the oracle doesn't match $n.stdout/$n.outcome (--bless?)"
+		fi
+		[[ -n $why ]] || n="$n (oracle only)"
 	elif ! "${RUSTC[@]}" -A warnings -L "$W" --extern "stdlite=$W/libstdlite.rlib" -o "$W/$n.cand" "$W/${n}_wrap.rs" 2>"$W/$n.cand.cc"; then
 		why="the candidate doesn't build"; cat "$W/$n.cand.cc" >&2
 	else
@@ -120,5 +138,13 @@ WRAP
 		fail=$((fail + 1)); echo "FAIL $n: $why"
 	fi
 done
+# host-only: the extension traits against core (see host/ext_check.rs)
+if [[ $all -eq 1 ]]; then
+	if "${RUSTC[@]}" -L "$W" --extern "stdlite=$W/libstdlite.rlib" -o "$W/ext_check" "$D/host/ext_check.rs" && "$W/ext_check"; then
+		pass=$((pass + 1)); echo "ok   host/ext_check"
+	else
+		fail=$((fail + 1)); echo "FAIL host/ext_check"
+	fi
+fi
 echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]

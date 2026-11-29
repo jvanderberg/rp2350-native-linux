@@ -1,0 +1,13 @@
+6
+2 10 12
+12
+7
+sum 10
+inner 1
+scope
+drop 2
+raw
+back 3
+drop 3
+end
+drop 1

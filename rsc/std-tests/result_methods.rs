@@ -26,8 +26,11 @@ fn main() {
         *x = 3;
     }
     println!("{:?}", f);
-    println!("{:?} {:?}", a.and(Ok::<i32, &str>(5)), b.and(Ok::<i32, &str>(5)));
-    println!("{:?} {:?}", a.or(Err::<u32, i32>(0)), b.or(Ok::<u32, i32>(4)));
+    let five: Result<i32, &str> = Ok(5);
+    let zero: Result<u32, i32> = Err(0);
+    let four: Result<u32, i32> = Ok(4);
+    println!("{:?} {:?}", a.and(five), b.and(five));
+    println!("{:?} {:?}", a.or(zero), b.or(four));
     let s: Result<String, String> = Ok(String::from("fine"));
     println!("{}", s.unwrap().as_str());
 }

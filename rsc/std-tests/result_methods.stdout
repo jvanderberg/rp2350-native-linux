@@ -1,0 +1,13 @@
+true false false true
+Some(7) None
+None Some("not a digit")
+7 7
+not a digit
+not a digit
+7 0
+Ok(7) Err("not a digit")
+Ok(2)
+Err(3)
+Ok(5) Err("not a digit")
+Ok(7) Ok(4)
+fine
