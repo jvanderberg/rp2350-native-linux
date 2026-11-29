@@ -1124,7 +1124,7 @@ impl<'a> B<'a> {
             TyKind::Ref(..) if which >= 4 => {}
             _ => return None,
         }
-        let tr = self.s.ops_traits[which]?;
+        let tr = self.s.op_trait(which)?;
         let d = self.s.traits[tr as usize].declared as usize;
         let bounds = self.s.fninfo[self.body.func.0 as usize].bounds.clone();
         let env = self.s.bound_closure(&bounds);
@@ -1135,7 +1135,7 @@ impl<'a> B<'a> {
     /// not, a mutable use is through the shared `deref` (`index`), which
     /// borrowck rejects as rustc does (E0594, E0596).
     fn mut_impl(&mut self, ty: TyId, which: usize, pre: &[TyId]) -> bool {
-        let Some(tr) = self.s.ops_traits[which] else { return false };
+        let Some(tr) = self.s.op_trait(which) else { return false };
         let bounds = self.s.fninfo[self.body.func.0 as usize].bounds.clone();
         let env = self.s.bound_closure(&bounds);
         self.s.select(ty, tr, pre, &env, 0).is_some()
@@ -1147,7 +1147,7 @@ impl<'a> B<'a> {
     /// `v[v.len() - 1] = x` the `len` borrows `v` while `&mut v` lives).
     #[allow(clippy::too_many_arguments)]
     fn ops_call(&mut self, which: usize, place: Place, ty: TyId, pre: &[TyId], assoc: Vec<TyId>, idx: Option<ExprId>, m: bool, span: Sp) -> Place {
-        let Some(tr) = self.s.ops_traits[which] else { return place };
+        let Some(tr) = self.s.op_trait(which) else { return place };
         let decl = self.s.traits[tr as usize].items[0].decl;
         let out = assoc[0];
         let mut args = alloc::vec![ty];
@@ -1174,7 +1174,7 @@ impl<'a> B<'a> {
     /// `Trait::method(args)` of std::ops trait `which`'s method at
     /// `[t, pre.., Output]` (no Output for the `*Assign`s), into `dest`.
     fn op_call(&mut self, dest: Place, which: usize, t: TyId, pre: &[TyId], args: Vec<Operand>, span: Sp) {
-        let Some(tr) = self.s.ops_traits[which] else { return };
+        let Some(tr) = self.s.op_trait(which) else { return };
         let decl = self.s.traits[tr as usize].items[0].decl;
         let mut targs = alloc::vec![t];
         targs.extend_from_slice(pre);

@@ -371,11 +371,17 @@ impl Sema {
         if let Some(Def::Adt(a)) = item(self, b"cmp", b"Ordering", Ns::Type) {
             self.ordering = Some(a);
         }
-        // (Sema::ops_traits' order)
+        // (Sema::ops_traits' order; then the operators', from Add on)
         let ops = b"Deref DerefMut Index IndexMut Add Sub Mul Div Rem Neg Not AddAssign SubAssign MulAssign DivAssign RemAssign";
         for (i, n) in ops.split(|&c| c == b' ').enumerate() {
-            if let Some(Def::Trait(t)) = item(self, b"ops", n, Ns::Type) {
+            let Some(Def::Trait(t)) = item(self, b"ops", n, Ns::Type) else { continue };
+            if i < 4 {
                 self.ops_traits[i] = Some(t);
+            } else if i == 4 {
+                self.arith_base = Some(t);
+            } else {
+                // std's ops declares them in this order, one after another
+                debug_assert_eq!(self.op_trait(i), Some(t));
             }
         }
         // `drop(x)` is a builder intrinsic (std::mem::drop's body is `{}`)

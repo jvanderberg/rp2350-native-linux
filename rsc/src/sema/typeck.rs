@@ -1904,7 +1904,7 @@ impl<'a> Ck<'a> {
     /// a bound, or the one impl that may apply (its parameters inferred,
     /// its bounds obligations).
     fn overloaded(&mut self, t: TyId, which: usize, pre: &[TyId]) -> Option<TyId> {
-        let tr = self.s.ops_traits[which]?;
+        let tr = self.s.op_trait(which)?;
         let d = self.s.traits[tr as usize].declared as usize;
         self.ops_args(t, which, pre)?.get(d).copied()
     }
@@ -1912,7 +1912,7 @@ impl<'a> Ck<'a> {
     /// `overloaded`'s trait arguments (all of them): `pre` only chooses
     /// between impls for `t` (one is unified with them).
     fn ops_args(&mut self, t: TyId, which: usize, pre: &[TyId]) -> Option<Vec<TyId>> {
-        let tr = self.s.ops_traits[which]?;
+        let tr = self.s.op_trait(which)?;
         let st = self.sh(t);
         if is_var(st) {
             return None;

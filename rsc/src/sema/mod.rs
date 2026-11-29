@@ -486,10 +486,12 @@ pub struct Sema {
     /// Fns with parameters their bounds' associated types added (after
     /// the written ones; not in a turbofish): (fn, how many).
     pub hidden: Vec<(FnId, u32)>,
-    /// `std::ops::{Deref, DerefMut, Index, IndexMut}` (0-3), the operators
-    /// `Add, Sub, Mul, Div, Rem` (4-8, `AB::Add as usize + 4`), `Neg, Not`
-    /// (9, 10) and `AddAssign .. RemAssign` (11-15).
-    pub ops_traits: [Option<u32>; 16],
+    /// `std::ops::{Deref, DerefMut, Index, IndexMut}`; the operators' are
+    /// `op_trait`'s.
+    pub ops_traits: [Option<u32>; 4],
+    /// `std::ops::Add`, the first of the operator traits std declares one
+    /// after another (`op_trait`)
+    pub arith_base: Option<u32>,
     /// `std::cmp::PartialOrd`, `Ord` and `Ordering`.
     pub pord_trait: Option<u32>,
     pub ord_trait: Option<u32>,
@@ -630,7 +632,8 @@ impl Sema {
             peq_trait: None,
             eq_trait: None,
             assoc_env: Vec::new(),
-            ops_traits: [None; 16],
+            ops_traits: [None; 4],
+            arith_base: None,
             hidden: Vec::new(),
             pord_trait: None,
             ord_trait: None,
@@ -710,6 +713,16 @@ impl Sema {
     }
 
     // ------------------------------------------------------------ diagnostics
+
+    /// std::ops trait `which`: Deref, DerefMut, Index, IndexMut (0-3), the
+    /// operators Add, Sub, Mul, Div, Rem (4-8, `AB::Add as usize + 4`), Neg,
+    /// Not (9, 10) and AddAssign .. RemAssign (11-15).
+    pub fn op_trait(&self, which: usize) -> Option<u32> {
+        match self.ops_traits.get(which) {
+            Some(&t) => t,
+            None => self.arith_base.map(|b| b + which as u32 - 4),
+        }
+    }
 
     pub fn error(&mut self, file: FileId, sp: Sp, code: Option<&'static str>, msg: String) {
         self.errors += 1;
