@@ -13,6 +13,7 @@ for c in "$@"; do
 	rustc --edition 2021 -C overflow-checks=on -o "$tmp/$c" "cases/$c.rs" 2> "$tmp/$c.log" || { cat "$tmp/$c.log"; exit 1; }
 	runs=cases/$c.runs; [ -f "$runs" ] || runs=/dev/null
 	[ -s "$runs" ] || { runs=$tmp/one; echo - > "$runs"; }
-	bash runcase.sh "$runs" "$tmp/$c" > "cases/$c.expected" 2>/dev/null
+	in=$PWD/cases/$c.stdin; [ -f "$in" ] || in=/dev/null
+	RS_STDIN=$in bash runcase.sh "$runs" "$tmp/$c" > "cases/$c.expected" 2>/dev/null
 	echo "$c: $(grep -c '^=== run' "cases/$c.expected") runs"
 done

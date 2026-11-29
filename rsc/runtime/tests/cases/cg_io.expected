@@ -1,0 +1,78 @@
+=== run: lines
+--- stdout
+1 11: first line
+2 7: second
+3 1: 
+4 5001: xxxxxxxxxx...
+5 17: short after long
+6 9: tab	here
+7 21: no newline at the endlines: 7
+
+--- end
+--- stderr
+
+--- end
+--- combined: as stdout
+--- status: 0
+=== run: bytes
+--- stdout
+bytes: 5067 sum: 605978
+
+--- end
+--- stderr
+
+--- end
+--- combined: as stdout
+--- status: 0
+=== run: files
+--- stdout
+one
+two
+"three\n"
+long: "three\n"
+open: No such file or directory (os error 2)
+unlink: No such file or directory (os error 2)
+read: Bad file descriptor (os error 9)
+write: Bad file descriptor (os error 9)
+
+--- end
+--- stderr
+
+--- end
+--- combined: as stdout
+--- status: 0
+=== run: order
+--- stdout
+ab
+cd
+ef
+g
+--- end
+--- stderr
+E1 E2 E3
+
+--- end
+--- combined
+ab
+E1 E2 cd
+eE3
+f
+g
+--- end
+--- status: 0
+=== run: errors
+--- stdout
+Operation not permitted (os error 1)
+No such file or directory (os error 2)
+Bad file descriptor (os error 9)
+Permission denied (os error 13)
+File exists (os error 17)
+Is a directory (os error 21)
+Invalid argument (os error 22)
+
+--- end
+--- stderr
+
+--- end
+--- combined: as stdout
+--- status: 0

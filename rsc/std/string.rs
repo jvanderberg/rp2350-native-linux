@@ -10,6 +10,7 @@ use super::ops::{Add, AddAssign, Deref};
 use super::default::Default;
 use super::convert::From;
 use super::fmt::Display;
+use super::iter::{Extend, FromIterator, Iterator};
 
 pub struct String {
     vec: Vec<u8>,
@@ -257,6 +258,86 @@ impl<'a> Add<&'a str> for String {
 impl<'a> AddAssign<&'a str> for String {
     fn add_assign(&mut self, other: &'a str) {
         self.push_str(other);
+    }
+}
+
+/// Room for size_hint's lower bound (in bytes, as alloc's), then a push
+/// of each char.
+impl Extend<char> for String {
+    fn extend<I: Iterator<Item = char>>(&mut self, iter: I) {
+        let mut it = iter;
+        let (lower, _) = it.size_hint();
+        self.reserve(lower);
+        while let Some(c) = it.next() {
+            self.push(c);
+        }
+    }
+}
+
+impl<'a> Extend<&'a char> for String {
+    fn extend<I: Iterator<Item = &'a char>>(&mut self, iter: I) {
+        let mut it = iter;
+        let (lower, _) = it.size_hint();
+        self.reserve(lower);
+        while let Some(c) = it.next() {
+            self.push(*c);
+        }
+    }
+}
+
+impl<'a> Extend<&'a str> for String {
+    fn extend<I: Iterator<Item = &'a str>>(&mut self, iter: I) {
+        let mut it = iter;
+        while let Some(s) = it.next() {
+            self.push_str(s);
+        }
+    }
+}
+
+impl Extend<String> for String {
+    fn extend<I: Iterator<Item = String>>(&mut self, iter: I) {
+        let mut it = iter;
+        while let Some(s) = it.next() {
+            self.push_str(s.as_str());
+        }
+    }
+}
+
+impl FromIterator<char> for String {
+    fn from_iter<I: Iterator<Item = char>>(iter: I) -> String {
+        let mut buf = String::new();
+        buf.extend(iter);
+        buf
+    }
+}
+
+impl<'a> FromIterator<&'a char> for String {
+    fn from_iter<I: Iterator<Item = &'a char>>(iter: I) -> String {
+        let mut buf = String::new();
+        buf.extend(iter);
+        buf
+    }
+}
+
+impl<'a> FromIterator<&'a str> for String {
+    fn from_iter<I: Iterator<Item = &'a str>>(iter: I) -> String {
+        let mut buf = String::new();
+        buf.extend(iter);
+        buf
+    }
+}
+
+/// The first String's buffer, with the rest appended (alloc's).
+impl FromIterator<String> for String {
+    fn from_iter<I: Iterator<Item = String>>(iter: I) -> String {
+        let mut it = iter;
+        match it.next() {
+            None => String::new(),
+            Some(mut buf) => {
+                buf.extend(it);
+                buf
+            }
+        }
     }
 }
 

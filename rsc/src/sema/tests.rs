@@ -231,7 +231,8 @@ fn main() { println!(\"{} {:?} {:>4}\", P(1), P(2), P(3)); }";
     assert_eq!(codes(&with("struct S; impl Clone for S { fn clone(&self) -> S { S } }")), Vec::<String>::new());
     assert_eq!(codes(&with("struct S; impl PartialOrd for S {}")), ["E0046", "E0277"]);
     assert_eq!(codes(&with("fn f(x: i32) { write!(x, \"a\"); }")), ["-"]);
-    assert_eq!(codes("use std::collections::HashMap; fn main() {}"), ["-"]);
+    assert_eq!(codes("use std::collections::BTreeMap; fn main() {}"), ["-"]);
+    assert_eq!(codes("use std::collections::HashMap; fn main() {}"), Vec::<String>::new());
     assert_eq!(codes("struct S; fn main() { println!(\"{}\", S); }"), ["E0277"]);
     assert_eq!(codes("fn main() { std::process::exit(0); }"), Vec::<String>::new());
     assert_eq!(codes("use std::process; fn main() { process::exit(0); }"), Vec::<String>::new());
@@ -333,7 +334,9 @@ fn lifetime_adts() {
     assert_eq!(r.fields, std::vec![std::vec![std::vec![1, 1], std::vec![1]]]);
     // no entry without lifetime parameters
     let (c, _) = run("struct S { s: &'static str } fn main() {}");
-    assert!(c.unwrap().tcx.adt_regions.is_empty());
+    let c = c.unwrap();
+    let a = c.tcx.adts.iter().position(|a| c.sy.str(a.name) == "S").unwrap();
+    assert!(c.tcx.adt_regions(crate::ty::AdtId(a as u32)).is_none());
 
     // signatures: an ADT gives one slot per lifetime parameter
     let im = "impl<'a> P<'a> { fn new(s: &'a str) -> P<'a> { P { src: s, pos: 0 } } fn rest(&self) -> &str { &self.src[self.pos..] } \

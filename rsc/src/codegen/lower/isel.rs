@@ -231,6 +231,8 @@ struct Sel<'a, 't> {
     f: Func,
     homes: Vec<Option<Home>>,
     labs: Vec<Lab>,
+    /// per block, the block emitted after it ([`block_order`])
+    after: Vec<usize>,
     ret: Lab,
     cold: Vec<Cold>,
     /// the overflow cold blocks by check and span start (one per check
@@ -356,6 +358,47 @@ fn window(ls: &[Leaf], lo: u32, hi: u32) -> Lv {
         .collect()
 }
 
+/// Whether block `b` is only `unreachable`.
+fn unreachable_blk(body: &Body, b: Bb) -> bool {
+    body.blocks.get(b.0 as usize).is_some_and(|x| x.stmts.is_empty() && matches!(x.term.kind, TermKind::Unreachable))
+}
+
+/// The order to emit the blocks in: chains from block 0, each block
+/// followed by the successor it ends with a branch to (a goto's, a
+/// call's, a switch's otherwise, or its last target when otherwise is
+/// unreachable), when that isn't placed yet, so the branch costs
+/// nothing; the rest in IR order. Per block, the block after it.
+fn block_order(body: &Body) -> (Vec<usize>, Vec<usize>) {
+    let n = body.blocks.len();
+    let mut placed = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    for start in 0..n {
+        let mut b = start;
+        while !placed[b] {
+            placed[b] = true;
+            order.push(b);
+            let next = match &body.blocks[b].term.kind {
+                TermKind::Goto(t) | TermKind::FalseEdge { real: t, .. } | TermKind::Drop { target: t, .. } | TermKind::Assert { target: t, .. } => *t,
+                TermKind::Call { target: Some(t), .. } => *t,
+                TermKind::SwitchInt { targets, otherwise, .. } => match targets.last() {
+                    Some(&(_, t)) if unreachable_blk(body, *otherwise) => t,
+                    _ => *otherwise,
+                },
+                _ => break,
+            };
+            b = next.0 as usize;
+            if b >= n {
+                break;
+            }
+        }
+    }
+    let mut after = vec![usize::MAX; n];
+    for w in order.windows(2) {
+        after[w[0]] = w[1];
+    }
+    (order, after)
+}
+
 /// Where a call goes: an IR callee, or a vtable slot (the vtable's
 /// register, the slot's byte offset).
 enum Tgt<'a> {
@@ -415,6 +458,7 @@ pub fn select(cx: &mut Cx, body: &Body) -> R<Func> {
         f: Func::new(body.file),
         homes: Vec::new(),
         labs: Vec::new(),
+        after: Vec::new(),
         ret: Lab(0),
         cold: Vec::new(),
         ovf_ix: Vec::new(),
@@ -551,7 +595,9 @@ pub fn select(cx: &mut Cx, body: &Body) -> R<Func> {
             s.f.push(I::Copy { rd: d, rs: src.w[0] });
         }
     }
-    for i in 0..body.blocks.len() {
+    let (order, after) = block_order(body);
+    s.after = after;
+    for i in order {
         let l = s.labs[i];
         s.f.push(I::Bind(l));
         s.block(i)?;
@@ -2653,7 +2699,7 @@ impl<'a, 't> Sel<'a, 't> {
                             let CmpRes::Cond(cond) = self.compare(*op, a, b)? else {
                                 return Err(err("lir: a fused float compare"));
                             };
-                            let next = hit.0 as usize == i + 1;
+                            let next = hit.0 as usize == self.after[i];
                             let (h, m) = (self.lab(hit)?, self.lab(miss)?);
                             if next {
                                 self.push(I::Bc(cond.invert(), m));
@@ -2908,10 +2954,18 @@ impl<'a, 't> Sel<'a, 't> {
     fn switch(&mut self, discr: &Operand, targets: &[(u64, Bb)], otherwise: Bb) -> R<()> {
         let t = self.op_ty(discr)?;
         let l = self.l(t);
-        let other = self.lab(otherwise)?;
+        let mut other = self.lab(otherwise)?;
         let mut labs = Vec::new();
         for &(_, b) in targets {
             labs.push(self.lab(b)?);
+        }
+        // an unreachable otherwise (a match on every variant): the last
+        // value needs no test, and a table no bounds check
+        let unreach = unreachable_blk(self.body, otherwise) && !targets.is_empty();
+        let mut targets = targets;
+        if unreach && targets.len() < 4 {
+            other = labs.pop().unwrap();
+            targets = &targets[..targets.len() - 1];
         }
         if l.size > 4 {
             let (a0, a1) = self.reg2(discr)?;
@@ -2968,8 +3022,10 @@ impl<'a, 't> Sel<'a, 't> {
                 self.push(I::Imm { rd: c, v: span });
                 B2::R(c)
             };
-            self.push(I::Test { op: Test::Cmp, rn: ix, b: b2 });
-            self.push(I::Bc(Cond::Hs, other));
+            if !unreach {
+                self.push(I::Test { op: Test::Cmp, rn: ix, b: b2 });
+                self.push(I::Bc(Cond::Hs, other));
+            }
             self.push(I::Table { rn: ix, ls: tab.into_boxed_slice() });
             return Ok(());
         }

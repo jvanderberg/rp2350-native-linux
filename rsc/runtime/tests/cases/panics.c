@@ -43,8 +43,9 @@ static const rs_spec R4 = { ' ', 4, 0, RS_F_WIDTH, RS_ALIGN_RIGHT, 0, 0 };
 
 int rs_user_main(void)
 {
-	uint64_t a = rs_arg(1);
-	uint32_t which = parse((const char *)(uintptr_t)(uint32_t)a, (size_t)(a >> 32));
+	size_t an;
+	const char *a = (const char *)rs_arg(1, &an);
+	uint32_t which = parse(a, an);
 	const char *s = "h\303\251llo";
 	rs_sink *w;
 	W("before "); rs_fmt_u32(&rs_stdout, &rs_spec_display, which); W("\n");

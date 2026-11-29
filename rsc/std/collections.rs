@@ -1,0 +1,1015 @@
+//! `std::collections`: HashMap and HashSet (docs/rsc-m6-plan.md 3.3).
+//!
+//! HashMap is open addressing with linear probing over a power-of-two
+//! table of `Option<(K, V)>`, hashed with std::hash's DefaultHasher
+//! (FNV-1a). A removal shifts the entries after it back, so there are no
+//! tombstones. The table sizes follow hashbrown's: 4 or 8 buckets, then
+//! the next power of two of 8/7 of the items, full at 7/8 (3 of 4, 7 of
+//! 8). There is no `capacity()`: rustc's depends on the target's SIMD
+//! group width and its tombstones. Iteration order is the table's, not rustc's: a program whose
+//! output depends on it differs (plan section 7).
+//!
+//! The paths are std's: `std::collections::hash_map::{Entry, Iter, ..}`
+//! and `std::collections::hash_set::{Iter, IntoIter}`.
+
+use super::borrow::Borrow;
+use super::clone::Clone;
+use super::cmp::{Eq, PartialEq};
+use super::default::Default;
+use super::fmt;
+use super::hash::{hash_of, Hash};
+use super::iter::{ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator};
+use super::mem::replace;
+use super::ops::Index;
+use super::option::Option::{self, None, Some};
+use super::slice::{self, SliceExt};
+use super::vec::{self, Vec};
+
+pub use self::hash_set::HashSet;
+
+pub mod hash_map {
+    pub use super::super::hash::DefaultHasher;
+    pub use super::{Entry, HashMap, IntoIter, IntoKeys, IntoValues, Iter, IterMut, Keys, OccupiedEntry, VacantEntry, Values, ValuesMut};
+}
+
+pub struct HashMap<K, V> {
+    /// Empty (no allocation) or a power of two long.
+    slots: Vec<Option<(K, V)>>,
+    len: usize,
+}
+
+/// hashbrown's: the buckets for `cap` items.
+fn capacity_to_buckets(cap: usize) -> usize {
+    if cap < 8 {
+        return if cap < 4 { 4 } else { 8 };
+    }
+    if cap > usize::MAX / 8 {
+        panic!("capacity overflow");
+    }
+    let adjusted = cap * 8 / 7;
+    let mut b = 1;
+    while b < adjusted {
+        b *= 2;
+    }
+    b
+}
+
+/// hashbrown's: the items `buckets` can hold.
+fn buckets_to_capacity(buckets: usize) -> usize {
+    if buckets == 0 {
+        0
+    } else if buckets <= 8 {
+        buckets - 1
+    } else {
+        buckets / 8 * 7
+    }
+}
+
+/// The home bucket of hash `h` (the halves folded: the board's usize is
+/// 32 bits).
+fn home(h: u64, mask: usize) -> usize {
+    ((h ^ (h >> 32)) as usize) & mask
+}
+
+fn none_slots<K, V>(n: usize) -> Vec<Option<(K, V)>> {
+    let mut v = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        v.push(None);
+        i += 1;
+    }
+    v
+}
+
+impl<K, V> HashMap<K, V> {
+    pub fn new() -> HashMap<K, V> {
+        HashMap { slots: Vec::new(), len: 0 }
+    }
+
+    pub fn with_capacity(capacity: usize) -> HashMap<K, V> {
+        if capacity == 0 {
+            return HashMap::new();
+        }
+        HashMap { slots: none_slots(capacity_to_buckets(capacity)), len: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Every entry dropped, in table order; the table is kept.
+    pub fn clear(&mut self) {
+        let mut i = 0;
+        while i < self.slots.len() {
+            self.slots[i] = None;
+            i += 1;
+        }
+        self.len = 0;
+    }
+
+    pub fn iter(&self) -> Iter<'_, K, V> {
+        Iter { slots: SliceExt::iter(self.slots.as_slice()), left: self.len }
+    }
+
+    pub fn iter_mut(&mut self) -> IterMut<'_, K, V> {
+        let left = self.len;
+        IterMut { slots: SliceExt::iter_mut(self.slots.as_mut_slice()), left }
+    }
+
+    pub fn keys(&self) -> Keys<'_, K, V> {
+        Keys { inner: self.iter() }
+    }
+
+    pub fn values(&self) -> Values<'_, K, V> {
+        Values { inner: self.iter() }
+    }
+
+    pub fn values_mut(&mut self) -> ValuesMut<'_, K, V> {
+        ValuesMut { inner: self.iter_mut() }
+    }
+
+    pub fn into_keys(self) -> IntoKeys<K, V> {
+        IntoKeys { inner: IntoIterator::into_iter(self) }
+    }
+
+    pub fn into_values(self) -> IntoValues<K, V> {
+        IntoValues { inner: IntoIterator::into_iter(self) }
+    }
+}
+
+impl<K: Eq + Hash, V> HashMap<K, V> {
+    /// The bucket of the entry whose key is `k`.
+    fn find<Q: ?Sized + Hash + Eq>(&self, k: &Q) -> Option<usize>
+    where
+        K: Borrow<Q>,
+    {
+        let n = self.slots.len();
+        if self.len == 0 {
+            return None;
+        }
+        let mask = n - 1;
+        let mut i = home(hash_of(k), mask);
+        loop {
+            match &self.slots[i] {
+                None => return None,
+                Some(e) => {
+                    if *e.0.borrow() == *k {
+                        return Some(i);
+                    }
+                }
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    /// The empty bucket where an entry hashed `h` goes (the table has one).
+    fn free_slot(&self, h: u64) -> usize {
+        let mask = self.slots.len() - 1;
+        let mut i = home(h, mask);
+        while self.slots[i].is_some() {
+            i = (i + 1) & mask;
+        }
+        i
+    }
+
+    /// A table of `buckets`, every entry moved to it (in the old table's
+    /// order).
+    fn resize(&mut self, buckets: usize) {
+        let old = replace(&mut self.slots, none_slots(buckets));
+        // (the type written out: G2)
+        let mut it: vec::IntoIter<Option<(K, V)>> = old.into_iter();
+        while let Some(slot) = it.next() {
+            if let Some(e) = slot {
+                let i = self.free_slot(hash_of(&e.0));
+                self.slots[i] = Some(e);
+            }
+        }
+    }
+
+    /// Room for `additional` more items without growing (hashbrown's
+    /// sizes: at least one more than the table holds now).
+    pub fn reserve(&mut self, additional: usize) {
+        let cap = buckets_to_capacity(self.slots.len());
+        if additional <= cap - self.len {
+            return;
+        }
+        if additional > usize::MAX - self.len {
+            panic!("capacity overflow");
+        }
+        let need = self.len + additional;
+        let want = if need > cap + 1 { need } else { cap + 1 };
+        self.resize(capacity_to_buckets(want));
+    }
+
+    /// The old value when `k` was there (the old key is kept, `k`
+    /// dropped, as rustc's).
+    pub fn insert(&mut self, k: K, v: V) -> Option<V> {
+        match self.find(&k) {
+            Some(i) => match &mut self.slots[i] {
+                Some(e) => Some(replace(&mut e.1, v)),
+                None => None,
+            },
+            None => {
+                self.reserve(1);
+                let i = self.free_slot(hash_of(&k));
+                self.slots[i] = Some((k, v));
+                self.len += 1;
+                None
+            }
+        }
+    }
+
+    pub fn get<Q: ?Sized + Hash + Eq>(&self, k: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        match self.find(k) {
+            Some(i) => match &self.slots[i] {
+                Some(e) => Some(&e.1),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    pub fn get_key_value<Q: ?Sized + Hash + Eq>(&self, k: &Q) -> Option<(&K, &V)>
+    where
+        K: Borrow<Q>,
+    {
+        match self.find(k) {
+            Some(i) => match &self.slots[i] {
+                Some(e) => Some((&e.0, &e.1)),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    pub fn get_mut<Q: ?Sized + Hash + Eq>(&mut self, k: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+    {
+        match self.find(k) {
+            Some(i) => match &mut self.slots[i] {
+                Some(e) => Some(&mut e.1),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    pub fn contains_key<Q: ?Sized + Hash + Eq>(&self, k: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        self.find(k).is_some()
+    }
+
+    pub fn remove<Q: ?Sized + Hash + Eq>(&mut self, k: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        match self.remove_entry(k) {
+            Some(e) => Some(e.1),
+            None => None,
+        }
+    }
+
+    pub fn remove_entry<Q: ?Sized + Hash + Eq>(&mut self, k: &Q) -> Option<(K, V)>
+    where
+        K: Borrow<Q>,
+    {
+        match self.find(k) {
+            Some(i) => Some(self.take_at(i)),
+            None => None,
+        }
+    }
+
+    /// The entry at bucket `i` (full), out; the ones after it in its
+    /// probe run shift back to close the gap.
+    fn take_at(&mut self, i: usize) -> (K, V) {
+        let e = match self.slots[i].take() {
+            Some(e) => e,
+            None => unreachable!(),
+        };
+        self.len -= 1;
+        let mask = self.slots.len() - 1;
+        let mut gap = i;
+        let mut j = i;
+        loop {
+            j = (j + 1) & mask;
+            let h = match &self.slots[j] {
+                None => break,
+                Some(f) => home(hash_of(&f.0), mask),
+            };
+            // the entry at j may move to the gap unless its home is
+            // cyclically in (gap, j]
+            let stays = if gap <= j { gap < h && h <= j } else { gap < h || h <= j };
+            if !stays {
+                let f = self.slots[j].take();
+                self.slots[gap] = f;
+                gap = j;
+            }
+        }
+        e
+    }
+
+    /// As hashbrown's: room for one more is made here when `key` isn't
+    /// there, before the entry is used.
+    pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
+        match self.find(&key) {
+            Some(idx) => Entry::Occupied(OccupiedEntry { map: self, idx }),
+            None => {
+                self.reserve(1);
+                let idx = self.free_slot(hash_of(&key));
+                Entry::Vacant(VacantEntry { map: self, idx, key })
+            }
+        }
+    }
+}
+
+/// `map[&k]`: panics when `k` isn't there (rustc's message; its location
+/// is inside std there, the caller's `[` here).
+impl<K: Eq + Hash + Borrow<Q>, Q: ?Sized + Eq + Hash, V> Index<&Q> for HashMap<K, V> {
+    type Output = V;
+    fn index(&self, key: &Q) -> &V {
+        match self.get(key) {
+            Some(v) => v,
+            None => panic!("no entry found for key"),
+        }
+    }
+}
+
+impl<K, V> Default for HashMap<K, V> {
+    fn default() -> HashMap<K, V> {
+        HashMap::new()
+    }
+}
+
+/// The same table, each entry cloned in table order.
+impl<K: Clone, V: Clone> Clone for HashMap<K, V> {
+    fn clone(&self) -> HashMap<K, V> {
+        let n = self.slots.len();
+        let mut slots = Vec::with_capacity(n);
+        let mut i = 0;
+        while i < n {
+            slots.push(match &self.slots[i] {
+                Some(e) => Some((e.0.clone(), e.1.clone())),
+                None => None,
+            });
+            i += 1;
+        }
+        HashMap { slots, len: self.len }
+    }
+}
+
+/// The same keys, each with an equal value.
+impl<K: Eq + Hash, V: PartialEq> PartialEq for HashMap<K, V> {
+    fn eq(&self, other: &HashMap<K, V>) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        let mut it = self.iter();
+        while let Some((k, v)) = it.next() {
+            match other.get(k) {
+                Some(w) => {
+                    if !(*v == *w) {
+                        return false;
+                    }
+                }
+                None => return false,
+            }
+        }
+        true
+    }
+}
+
+impl<K: Eq + Hash, V: Eq> Eq for HashMap<K, V> {}
+
+/// `{k: v, k: v}` (rustc's debug_map, without `{:#?}`'s layout).
+impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for HashMap<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("{")?;
+        let mut first = true;
+        let mut it = self.iter();
+        while let Some((k, v)) = it.next() {
+            if !first {
+                f.write_str(", ")?;
+            }
+            first = false;
+            write!(f, "{:?}: {:?}", k, v)?;
+        }
+        f.write_str("}")
+    }
+}
+
+/// Each `(k, v)` inserted in turn (a later value for a key replaces an
+/// earlier one); room for size_hint's lower bound first (hashbrown's
+/// halves it when the map isn't empty).
+impl<K: Eq + Hash, V> Extend<(K, V)> for HashMap<K, V> {
+    fn extend<I: Iterator<Item = (K, V)>>(&mut self, iter: I) {
+        let mut it = iter;
+        let (lower, _) = it.size_hint();
+        // (`self.len == 0`, not `self.is_empty()`: G11)
+        let reserve = if self.len == 0 { lower } else { (lower + 1) / 2 };
+        self.reserve(reserve);
+        while let Some((k, v)) = it.next() {
+            self.insert(k, v);
+        }
+    }
+}
+
+impl<K: Eq + Hash, V> FromIterator<(K, V)> for HashMap<K, V> {
+    fn from_iter<I: Iterator<Item = (K, V)>>(iter: I) -> HashMap<K, V> {
+        let mut m = HashMap::new();
+        m.extend(iter);
+        m
+    }
+}
+
+// ---- the entry API ----
+
+pub enum Entry<'a, K, V> {
+    Occupied(OccupiedEntry<'a, K, V>),
+    Vacant(VacantEntry<'a, K, V>),
+}
+
+/// The map and the bucket of the entry. (The key `entry` was given is
+/// dropped there, as rustc's.)
+pub struct OccupiedEntry<'a, K, V> {
+    map: &'a mut HashMap<K, V>,
+    idx: usize,
+}
+
+/// The map, with room made, the empty bucket `key` goes in.
+pub struct VacantEntry<'a, K, V> {
+    map: &'a mut HashMap<K, V>,
+    idx: usize,
+    key: K,
+}
+
+impl<'a, K: Eq + Hash, V> Entry<'a, K, V> {
+    pub fn or_insert(self, default: V) -> &'a mut V {
+        match self {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(default),
+        }
+    }
+
+    pub fn key(&self) -> &K {
+        match self {
+            Entry::Occupied(e) => e.key(),
+            Entry::Vacant(e) => &e.key,
+        }
+    }
+}
+
+impl<'a, K: Eq + Hash, V: Default> Entry<'a, K, V> {
+    pub fn or_default(self) -> &'a mut V {
+        match self {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(V::default()),
+        }
+    }
+}
+
+impl<'a, K: Eq + Hash, V> OccupiedEntry<'a, K, V> {
+    /// The key in the map.
+    pub fn key(&self) -> &K {
+        match &self.map.slots[self.idx] {
+            Some(e) => &e.0,
+            None => unreachable!(),
+        }
+    }
+
+    pub fn get(&self) -> &V {
+        match &self.map.slots[self.idx] {
+            Some(e) => &e.1,
+            None => unreachable!(),
+        }
+    }
+
+    pub fn get_mut(&mut self) -> &mut V {
+        match &mut self.map.slots[self.idx] {
+            Some(e) => &mut e.1,
+            None => unreachable!(),
+        }
+    }
+
+    pub fn into_mut(self) -> &'a mut V {
+        let idx = self.idx;
+        let map = self.map;
+        match &mut map.slots[idx] {
+            Some(e) => &mut e.1,
+            None => unreachable!(),
+        }
+    }
+
+    /// The old value.
+    pub fn insert(&mut self, value: V) -> V {
+        replace(self.get_mut(), value)
+    }
+
+    pub fn remove(self) -> V {
+        self.remove_entry().1
+    }
+
+    pub fn remove_entry(self) -> (K, V) {
+        self.map.take_at(self.idx)
+    }
+}
+
+impl<'a, K: Eq + Hash, V> VacantEntry<'a, K, V> {
+    pub fn key(&self) -> &K {
+        &self.key
+    }
+
+    pub fn into_key(self) -> K {
+        self.key
+    }
+
+    pub fn insert(self, value: V) -> &'a mut V {
+        let idx = self.idx;
+        let map = self.map;
+        map.slots[idx] = Some((self.key, value));
+        map.len += 1;
+        match &mut map.slots[idx] {
+            Some(e) => &mut e.1,
+            None => unreachable!(),
+        }
+    }
+}
+
+// ---- the iterators ----
+
+/// `(&K, &V)` in table order.
+pub struct Iter<'a, K, V> {
+    slots: slice::Iter<'a, Option<(K, V)>>,
+    left: usize,
+}
+
+impl<'a, K, V> Clone for Iter<'a, K, V> {
+    fn clone(&self) -> Iter<'a, K, V> {
+        Iter { slots: self.slots.clone(), left: self.left }
+    }
+}
+
+impl<'a, K, V> Iterator for Iter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+    fn next(&mut self) -> Option<(&'a K, &'a V)> {
+        loop {
+            match self.slots.next() {
+                Some(slot) => {
+                    if let Some(e) = slot {
+                        self.left -= 1;
+                        return Some((&e.0, &e.1));
+                    }
+                }
+                None => return None,
+            }
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+impl<'a, K, V> ExactSizeIterator for Iter<'a, K, V> {}
+
+/// `(&K, &mut V)` in table order.
+pub struct IterMut<'a, K, V> {
+    slots: slice::IterMut<'a, Option<(K, V)>>,
+    left: usize,
+}
+
+impl<'a, K, V> Iterator for IterMut<'a, K, V> {
+    type Item = (&'a K, &'a mut V);
+    fn next(&mut self) -> Option<(&'a K, &'a mut V)> {
+        loop {
+            match self.slots.next() {
+                Some(slot) => {
+                    if let Some(e) = slot {
+                        self.left -= 1;
+                        return Some((&e.0, &mut e.1));
+                    }
+                }
+                None => return None,
+            }
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+impl<'a, K, V> ExactSizeIterator for IterMut<'a, K, V> {}
+
+/// `(K, V)` in table order; the rest are dropped with it.
+pub struct IntoIter<K, V> {
+    slots: vec::IntoIter<Option<(K, V)>>,
+    left: usize,
+}
+
+impl<K, V> Iterator for IntoIter<K, V> {
+    type Item = (K, V);
+    fn next(&mut self) -> Option<(K, V)> {
+        loop {
+            match self.slots.next() {
+                Some(slot) => {
+                    if let Some(e) = slot {
+                        self.left -= 1;
+                        return Some(e);
+                    }
+                }
+                None => return None,
+            }
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+impl<K, V> ExactSizeIterator for IntoIter<K, V> {}
+
+pub struct Keys<'a, K, V> {
+    inner: Iter<'a, K, V>,
+}
+
+impl<'a, K, V> Clone for Keys<'a, K, V> {
+    fn clone(&self) -> Keys<'a, K, V> {
+        Keys { inner: self.inner.clone() }
+    }
+}
+
+impl<'a, K, V> Iterator for Keys<'a, K, V> {
+    type Item = &'a K;
+    fn next(&mut self) -> Option<&'a K> {
+        match self.inner.next() {
+            Some(e) => Some(e.0),
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<'a, K, V> ExactSizeIterator for Keys<'a, K, V> {}
+
+pub struct Values<'a, K, V> {
+    inner: Iter<'a, K, V>,
+}
+
+impl<'a, K, V> Clone for Values<'a, K, V> {
+    fn clone(&self) -> Values<'a, K, V> {
+        Values { inner: self.inner.clone() }
+    }
+}
+
+impl<'a, K, V> Iterator for Values<'a, K, V> {
+    type Item = &'a V;
+    fn next(&mut self) -> Option<&'a V> {
+        match self.inner.next() {
+            Some(e) => Some(e.1),
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<'a, K, V> ExactSizeIterator for Values<'a, K, V> {}
+
+pub struct ValuesMut<'a, K, V> {
+    inner: IterMut<'a, K, V>,
+}
+
+impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
+    type Item = &'a mut V;
+    fn next(&mut self) -> Option<&'a mut V> {
+        match self.inner.next() {
+            Some(e) => Some(e.1),
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<'a, K, V> ExactSizeIterator for ValuesMut<'a, K, V> {}
+
+pub struct IntoKeys<K, V> {
+    inner: IntoIter<K, V>,
+}
+
+impl<K, V> Iterator for IntoKeys<K, V> {
+    type Item = K;
+    fn next(&mut self) -> Option<K> {
+        match self.inner.next() {
+            Some(e) => Some(e.0),
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<K, V> ExactSizeIterator for IntoKeys<K, V> {}
+
+pub struct IntoValues<K, V> {
+    inner: IntoIter<K, V>,
+}
+
+impl<K, V> Iterator for IntoValues<K, V> {
+    type Item = V;
+    fn next(&mut self) -> Option<V> {
+        match self.inner.next() {
+            Some(e) => Some(e.1),
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<K, V> ExactSizeIterator for IntoValues<K, V> {}
+
+impl<'a, K, V> IntoIterator for &'a HashMap<K, V> {
+    type Item = (&'a K, &'a V);
+    type IntoIter = Iter<'a, K, V>;
+    fn into_iter(self) -> Iter<'a, K, V> {
+        self.iter()
+    }
+}
+
+impl<'a, K, V> IntoIterator for &'a mut HashMap<K, V> {
+    type Item = (&'a K, &'a mut V);
+    type IntoIter = IterMut<'a, K, V>;
+    fn into_iter(self) -> IterMut<'a, K, V> {
+        self.iter_mut()
+    }
+}
+
+impl<K, V> IntoIterator for HashMap<K, V> {
+    type Item = (K, V);
+    type IntoIter = IntoIter<K, V>;
+    fn into_iter(self) -> IntoIter<K, V> {
+        let left = self.len;
+        IntoIter { slots: IntoIterator::into_iter(self.slots), left }
+    }
+}
+
+// ---- HashSet ----
+
+pub mod hash_set {
+    use super::super::borrow::Borrow;
+    use super::super::clone::Clone;
+    use super::super::cmp::{Eq, PartialEq};
+    use super::super::default::Default;
+    use super::super::fmt;
+    use super::super::hash::Hash;
+    use super::super::iter::{ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator};
+    use super::super::option::Option::{self, None, Some};
+    use super::HashMap;
+
+    /// A `HashMap<T, ()>`.
+    pub struct HashSet<T> {
+        map: HashMap<T, ()>,
+    }
+
+    impl<T> HashSet<T> {
+        pub fn new() -> HashSet<T> {
+            HashSet { map: HashMap::new() }
+        }
+
+        pub fn with_capacity(capacity: usize) -> HashSet<T> {
+            HashSet { map: HashMap::with_capacity(capacity) }
+        }
+
+        pub fn len(&self) -> usize {
+            self.map.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.map.is_empty()
+        }
+
+        pub fn clear(&mut self) {
+            self.map.clear()
+        }
+
+        pub fn iter(&self) -> Iter<'_, T> {
+            Iter { inner: self.map.keys() }
+        }
+    }
+
+    impl<T: Eq + Hash> HashSet<T> {
+        pub fn reserve(&mut self, additional: usize) {
+            self.map.reserve(additional)
+        }
+
+        /// false when it was there (the set keeps the old one, `value` is
+        /// dropped).
+        pub fn insert(&mut self, value: T) -> bool {
+            if self.map.contains_key(&value) {
+                return false;
+            }
+            self.map.insert(value, ());
+            true
+        }
+
+        /// `value` in place of an equal one, which is returned.
+        pub fn replace(&mut self, value: T) -> Option<T> {
+            let old = self.map.remove_entry(&value);
+            self.map.insert(value, ());
+            match old {
+                Some(e) => Some(e.0),
+                None => None,
+            }
+        }
+
+        pub fn contains<Q: ?Sized + Hash + Eq>(&self, value: &Q) -> bool
+        where
+            T: Borrow<Q>,
+        {
+            self.map.contains_key(value)
+        }
+
+        pub fn get<Q: ?Sized + Hash + Eq>(&self, value: &Q) -> Option<&T>
+        where
+            T: Borrow<Q>,
+        {
+            match self.map.get_key_value(value) {
+                Some(e) => Some(e.0),
+                None => None,
+            }
+        }
+
+        pub fn remove<Q: ?Sized + Hash + Eq>(&mut self, value: &Q) -> bool
+        where
+            T: Borrow<Q>,
+        {
+            self.map.remove(value).is_some()
+        }
+
+        pub fn take<Q: ?Sized + Hash + Eq>(&mut self, value: &Q) -> Option<T>
+        where
+            T: Borrow<Q>,
+        {
+            match self.map.remove_entry(value) {
+                Some(e) => Some(e.0),
+                None => None,
+            }
+        }
+
+        /// Every element of `self` is in `other`.
+        pub fn is_subset(&self, other: &HashSet<T>) -> bool {
+            if self.len() > other.len() {
+                return false;
+            }
+            let mut it = self.iter();
+            while let Some(x) = it.next() {
+                if !other.contains(x) {
+                    return false;
+                }
+            }
+            true
+        }
+
+        pub fn is_superset(&self, other: &HashSet<T>) -> bool {
+            other.is_subset(self)
+        }
+
+        pub fn is_disjoint(&self, other: &HashSet<T>) -> bool {
+            let (small, big) = if self.len() <= other.len() { (self, other) } else { (other, self) };
+            let mut it = small.iter();
+            while let Some(x) = it.next() {
+                if big.contains(x) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    impl<T> Default for HashSet<T> {
+        fn default() -> HashSet<T> {
+            HashSet::new()
+        }
+    }
+
+    impl<T: Clone> Clone for HashSet<T> {
+        fn clone(&self) -> HashSet<T> {
+            HashSet { map: self.map.clone() }
+        }
+    }
+
+    impl<T: Eq + Hash> PartialEq for HashSet<T> {
+        fn eq(&self, other: &HashSet<T>) -> bool {
+            self.len() == other.len() && self.is_subset(other)
+        }
+    }
+
+    impl<T: Eq + Hash> Eq for HashSet<T> {}
+
+    /// `{a, b}` (rustc's debug_set, without `{:#?}`'s layout).
+    impl<T: fmt::Debug> fmt::Debug for HashSet<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("{")?;
+            let mut first = true;
+            let mut it = self.iter();
+            while let Some(x) = it.next() {
+                if !first {
+                    f.write_str(", ")?;
+                }
+                first = false;
+                write!(f, "{:?}", x)?;
+            }
+            f.write_str("}")
+        }
+    }
+
+    impl<T: Eq + Hash> Extend<T> for HashSet<T> {
+        fn extend<I: Iterator<Item = T>>(&mut self, iter: I) {
+            let mut it = iter;
+            let (lower, _) = it.size_hint();
+            // (`HashSet::is_empty(self)`, not `self.is_empty()`: G11)
+            let reserve = if HashSet::is_empty(self) { lower } else { (lower + 1) / 2 };
+            self.map.reserve(reserve);
+            while let Some(x) = it.next() {
+                self.insert(x);
+            }
+        }
+    }
+
+    impl<T: Eq + Hash> FromIterator<T> for HashSet<T> {
+        fn from_iter<I: Iterator<Item = T>>(iter: I) -> HashSet<T> {
+            let mut s = HashSet::new();
+            s.extend(iter);
+            s
+        }
+    }
+
+    pub struct Iter<'a, T> {
+        inner: super::Keys<'a, T, ()>,
+    }
+
+    impl<'a, T> Clone for Iter<'a, T> {
+        fn clone(&self) -> Iter<'a, T> {
+            Iter { inner: self.inner.clone() }
+        }
+    }
+
+    impl<'a, T> Iterator for Iter<'a, T> {
+        type Item = &'a T;
+        fn next(&mut self) -> Option<&'a T> {
+            self.inner.next()
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            self.inner.size_hint()
+        }
+    }
+
+    impl<'a, T> ExactSizeIterator for Iter<'a, T> {}
+
+    pub struct IntoIter<T> {
+        inner: super::IntoKeys<T, ()>,
+    }
+
+    impl<T> Iterator for IntoIter<T> {
+        type Item = T;
+        fn next(&mut self) -> Option<T> {
+            self.inner.next()
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            self.inner.size_hint()
+        }
+    }
+
+    impl<T> ExactSizeIterator for IntoIter<T> {}
+
+    impl<'a, T> IntoIterator for &'a HashSet<T> {
+        type Item = &'a T;
+        type IntoIter = Iter<'a, T>;
+        fn into_iter(self) -> Iter<'a, T> {
+            self.iter()
+        }
+    }
+
+    impl<T> IntoIterator for HashSet<T> {
+        type Item = T;
+        type IntoIter = IntoIter<T>;
+        fn into_iter(self) -> IntoIter<T> {
+            IntoIter { inner: self.map.into_keys() }
+        }
+    }
+}

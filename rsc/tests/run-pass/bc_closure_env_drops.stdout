@@ -1,0 +1,26 @@
+has p.a
+drop p.a
+p.b still here: p.b
+field p.b
+p.b dropped with its scope
+drop p.b
+--
+iter loop0
+end iter 0
+drop loop0
+iter loop1
+drop loop1
+consumed
+end iter 1
+--
+closure moved
+drop moved
+consumed
+end maybe true
+end maybe false
+drop kept
+--
+closure sees borrowed
+end guard block
+guard borrowed
+done

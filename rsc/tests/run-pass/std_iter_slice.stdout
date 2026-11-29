@@ -1,0 +1,18 @@
+10 20 30 40 50 
+Some(10) Some(50) 3
+[20, 30, 40] (3, Some(3))
+Some(30) Some(40) None
+None 0
+None None 0
+Some(40) [10, 20, 30]
+[10, 22, 30, 41]
+Some(()) Some(()) 1 None
+took 0 4 left 3
+drop 4
+drop the iterator
+drop 1
+drop 2
+drop 3
+drop a
+drop 0
+6
