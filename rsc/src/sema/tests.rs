@@ -1095,6 +1095,25 @@ fn main() { let _ = &X.a; let _ = &Y; let _ = &Z; }");
     assert_eq!(*vals[2], DataVal::Variant(1, alloc::vec![DataVal::Int(9)]));
     // statics are evaluated used or not; not patterns; not assignable
     assert_eq!(codes("static U: u8 = 255 + 1; fn main() {}"), ["E0080"]);
+    // a constant's literal out of range is rustc's overflowing_literals
+    // (an error with no code), not E0080; one past the maximum under `-`
+    for (src, want) in [
+        ("const C: u8 = 256; fn main() {}", &["-"][..]),
+        ("static S: i8 = 128; fn main() {}", &["-"]),
+        ("const C: i8 = -128; const D: i8 = -(127); const E: u8 = 255; fn main() {}", &[]),
+        ("const C: i8 = -129; fn main() {}", &["-"]),
+        ("fn main() { const C: u16 = 65536; }", &["-"]),
+    ] {
+        let (_, d) = run(src);
+        assert_eq!(d.iter().map(|d| d.code.unwrap_or("-")).collect::<Vec<_>>(), want, "{src}\n{}", show(&d));
+        assert!(d.iter().all(|d| d.msg.starts_with("literal out of range for `")), "{src}\n{}", show(&d));
+    }
+    // `#![allow(overflowing_literals)]`: accepted, the literal wraps
+    let (c, d) = run("#![allow(overflowing_literals)]\nstatic S: u8 = 256 + 7; static T: i8 = 200; fn main() { let _x: u8 = 300; let _ = &S; let _ = &T; }");
+    assert!(d.is_empty(), "{}", show(&d));
+    let c = c.unwrap();
+    let vals: Vec<&DataVal> = c.tcx.data.iter().filter_map(|x| match x { DataDef::Static { val, .. } => Some(val), _ => None }).collect();
+    assert_eq!(vals, [&DataVal::Int(7), &DataVal::Int(crate::sema::consts::int_bits(-56, crate::ty::IntTy::I8))]);
     assert_eq!(codes("static S: u8 = 1; fn main() { match 1u8 { S => {} _ => {} } }"), ["E0530"]);
 }
 
