@@ -1555,14 +1555,25 @@ impl<'a> B<'a> {
                 self.cur = join;
             }
             ExprKind::Binary(op, a, b) => {
-                let at = self.adjusted_ty(a, self.ety(a));
-                let bt = self.adjusted_ty(b, self.ety(b));
+                let mut at = self.adjusted_ty(a, self.ety(a));
+                let mut bt = self.adjusted_ty(b, self.ety(b));
                 // a comparison through PartialEq/PartialOrd borrows its
-                // operands (`a == W { .. }` doesn't move `a`)
-                let by_ref = matches!(op, AB::Eq | AB::Ne | AB::Lt | AB::Le | AB::Gt | AB::Ge) && matches!(self.s.tcx.kind(at), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..) | TyKind::Param(_));
+                // operands (`a == W { .. }` doesn't move `a`; nor `a[..] ==
+                // b[..]`, unsized places)
+                let by_ref = matches!(op, AB::Eq | AB::Ne | AB::Lt | AB::Le | AB::Gt | AB::Ge) && matches!(self.s.tcx.kind(at), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..) | TyKind::Param(_) | TyKind::Slice(_) | TyKind::Str);
                 let (oa, ob) = if by_ref {
                     let pa = self.place_adj(a);
-                    (Operand::Copy(pa), Operand::Copy(self.place_adj(b)))
+                    let pb = self.place_adj(b);
+                    if *self.s.tcx.kind(at) == TyKind::Str && at == bt {
+                        // str places compare as &str
+                        let sr = self.s.p.str_ref;
+                        (at, bt) = (sr, sr);
+                        let ra = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, pa), sr, span);
+                        let rb = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, pb), sr, span);
+                        (Operand::Move(Place::local(ra)), Operand::Move(Place::local(rb)))
+                    } else {
+                        (Operand::Copy(pa), Operand::Copy(pb))
+                    }
                 } else {
                     let mut ops = self.operands_in_order(&[a, b]).into_iter();
                     (ops.next().unwrap(), ops.next().unwrap())
