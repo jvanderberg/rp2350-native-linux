@@ -524,6 +524,9 @@ fn op_ty(cx: &mut Cx, body: &Body, op: &Operand) -> R<TyId> {
 fn pointee(cx: &Cx, t: TyId) -> R<TyId> {
     match cx.tcx.kind(t) {
         TyKind::Ref(_, p) | TyKind::RawPtr(_, p) => Ok(*p),
+        // a Box is its one field, `ptr: *mut T`, at offset 0: its deref
+        // is the pointer's
+        TyKind::Adt(a, ts) if Some(*a) == cx.tcx.lang.boxed && ts.len() == 1 => Ok(ts[0]),
         _ => Err(err("deref of a non-pointer")),
     }
 }

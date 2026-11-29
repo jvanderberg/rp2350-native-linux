@@ -1569,3 +1569,56 @@ fn session_stream() {
         }
     }
 }
+
+/// A `Proj::Deref` of a Box place (`Lang::boxed`, M5 step 5b) is the
+/// deref of its `ptr` field: reads, writes and field projections through
+/// `Box<(i32, i32)>`, and through `&mut Box<..>`, give the same code as
+/// through `*mut (i32, i32)`. Both lowerings.
+#[test]
+fn box_deref_is_its_pointer() {
+    use super::testutil::Elf;
+    let text = |boxed: bool, ra: bool| {
+        let mut c = Crate::new("fn main() {}\n");
+        let (unit, i32t) = (c.unit(), c.int(IntTy::I32));
+        let pair = c.tuple(&[i32t, i32t]);
+        let p0 = c.tcx.intern(TyKind::Param(0));
+        let raw0 = c.tcx.intern(TyKind::RawPtr(Mutbl::Mut, p0));
+        let n = c.sym("Box");
+        let v = VariantDef { name: n, fields: alloc::vec![FieldDef { name: Some(c.sym("ptr")), ty: raw0 }], discr: 0 };
+        c.tcx.adts.push(AdtDef { name: n, kind: AdtKind::Struct, variants: alloc::vec![v], is_copy: false, has_drop: false, drop_fn: None, span: Sp::default(), file: crate::diag::FileId(0), generics: 1 });
+        let a = AdtId(c.tcx.adts.len() as u32 - 1);
+        c.tcx.lang.boxed = Some(a);
+        let pt = if boxed { c.tcx.intern(TyKind::Adt(a, alloc::vec![pair])) } else { c.tcx.intern(TyKind::RawPtr(Mutbl::Mut, pair)) };
+        let rpt = c.tcx.intern(TyKind::Ref(Mutbl::Mut, pt));
+        let at = |l: Local, proj: Vec<Proj>| Place { local: l, proj };
+        // get(b) -> i32 { (*b).1 }
+        let get = c.local_fn("get", &[pt], i32t);
+        let mut f = Fb::new(&c, get);
+        let b = f.bb();
+        f.set(b, pl(RETURN_PLACE), Rvalue::Use(Operand::Copy(at(f.arg(0), alloc::vec![Proj::Deref, Proj::Field(1)]))));
+        f.ret(b);
+        f.finish(&mut c);
+        // set(b, v) { (*b).0 = v }
+        let set = c.local_fn("set", &[pt, i32t], unit);
+        let mut f = Fb::new(&c, set);
+        let b = f.bb();
+        f.set(b, at(f.arg(0), alloc::vec![Proj::Deref, Proj::Field(0)]), Rvalue::Use(cp(f.arg(1))));
+        f.ret(b);
+        f.finish(&mut c);
+        // get2(r: &mut B) -> i32 { (**r).0 }
+        let get2 = c.local_fn("get2", &[rpt], i32t);
+        let mut f = Fb::new(&c, get2);
+        let b = f.bb();
+        f.set(b, pl(RETURN_PLACE), Rvalue::Use(Operand::Copy(at(f.arg(0), alloc::vec![Proj::Deref, Proj::Deref, Proj::Field(0)]))));
+        f.ret(b);
+        f.finish(&mut c);
+        let src = c.src.clone();
+        let obj = compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: ra, lib: false }).unwrap_or_else(|e| panic!("boxed {boxed}, regalloc {ra}: {e}")).0;
+        Elf::parse(&obj).section(".text").to_vec()
+    };
+    for ra in [true, false] {
+        let (b, r) = (text(true, ra), text(false, ra));
+        assert!(!b.is_empty());
+        assert_eq!(b, r, "regalloc {ra}: a Box deref differs from a raw pointer's");
+    }
+}

@@ -342,6 +342,9 @@ impl SourceFile {
 pub struct Lang {
     pub option: Option<AdtId>,
     pub result: Option<AdtId>,
+    /// std's `Box<T>` (`struct Box<T> { ptr: *mut T }`, T sized): a
+    /// `Proj::Deref` of a Box place is `*(place.ptr)` (M5 step 5b).
+    pub boxed: Option<AdtId>,
     /// The user's `fn main`.
     pub main: Option<FnId>,
     /// `rs_user_main`, the entry point the runtime calls (rsrt.h): a
