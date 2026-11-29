@@ -3,17 +3,80 @@
 //! `std/host/` is the host build's and is not embedded. A file added to
 //! `rsc/std/` goes in this list too (a unit test checks).
 
+/// Source `$s` as embedded: without the spaces that begin its lines, and
+/// without its whole-line `//` comments (the newlines, and so line
+/// numbers, kept; about 7 KiB of board text). Columns in std-lite's own
+/// diagnostics shift; std-lite has no string literal spanning lines.
+macro_rules! squeezed {
+    ($s:expr) => {{
+        const S: &[u8] = $s;
+        const OUT: [u8; squeeze_len(S)] = squeeze::<{ squeeze_len(S) }>(S);
+        &OUT
+    }};
+}
+
+/// The length of `s` squeezed.
+const fn squeeze_len(s: &[u8]) -> usize {
+    let (mut i, mut n) = (0, 0);
+    while i < s.len() {
+        let (next, keep) = squeeze_at(s, i);
+        if keep {
+            n += 1;
+        }
+        i = next;
+    }
+    n
+}
+
+/// `s` squeezed (N: `squeeze_len(s)`).
+const fn squeeze<const N: usize>(s: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    let (mut i, mut n) = (0, 0);
+    while i < s.len() {
+        let (next, keep) = squeeze_at(s, i);
+        if keep {
+            out[n] = s[i];
+            n += 1;
+        }
+        i = next;
+    }
+    out
+}
+
+/// At `s[i]`: the next index and whether `s[i]` is kept. At a line's
+/// start its spaces go, and a `//` comment up to the newline.
+const fn squeeze_at(s: &[u8], i: usize) -> (usize, bool) {
+    let bol = i == 0 || s[i - 1] == b'\n';
+    if !bol {
+        return (i + 1, true);
+    }
+    let mut j = i;
+    while j < s.len() && s[j] == b' ' {
+        j += 1;
+    }
+    if j + 1 < s.len() && s[j] == b'/' && s[j + 1] == b'/' {
+        while j < s.len() && s[j] != b'\n' {
+            j += 1;
+        }
+    }
+    // a line's first kept byte is handled as not at a line start
+    if j > i {
+        return (j, false);
+    }
+    (i + 1, true)
+}
+
 /// (module name, source), in a fixed order: their FileIds follow it.
 pub static STD_FILES: &[(&str, &[u8])] = &[
-    ("boxed", include_bytes!("../../std/boxed.rs")),
-    ("mem", include_bytes!("../../std/mem.rs")),
-    ("option", include_bytes!("../../std/option.rs")),
-    ("prelude", include_bytes!("../../std/prelude.rs")),
-    ("result", include_bytes!("../../std/result.rs")),
-    ("slice", include_bytes!("../../std/slice.rs")),
-    ("str", include_bytes!("../../std/str.rs")),
-    ("string", include_bytes!("../../std/string.rs")),
-    ("vec", include_bytes!("../../std/vec.rs")),
+    ("boxed", squeezed!(include_bytes!("../../std/boxed.rs"))),
+    ("mem", squeezed!(include_bytes!("../../std/mem.rs"))),
+    ("option", squeezed!(include_bytes!("../../std/option.rs"))),
+    ("prelude", squeezed!(include_bytes!("../../std/prelude.rs"))),
+    ("result", squeezed!(include_bytes!("../../std/result.rs"))),
+    ("slice", squeezed!(include_bytes!("../../std/slice.rs"))),
+    ("str", squeezed!(include_bytes!("../../std/str.rs"))),
+    ("string", squeezed!(include_bytes!("../../std/string.rs"))),
+    ("vec", squeezed!(include_bytes!("../../std/vec.rs"))),
 ];
 
 /// `std::clone`: compiler-bound (the host build has core's). Clone of a
@@ -31,7 +94,7 @@ pub trait Clone {
 /// ADTs (`rs.eq.N`). Floats are PartialEq but not Eq. PartialOrd and Ord
 /// likewise (`rs.pcmp.N`, `rs.cmp.N`): lexicographic for tuples, arrays,
 /// slices, `str` and structs; an enum by discriminant, then fields.
-pub static CMP: &[u8] = b"
+const CMP_SRC: &[u8] = b"
 pub trait PartialEq<Rhs: ?Sized = Self> {
     fn eq(&self, other: &Rhs) -> bool;
     fn ne(&self, other: &Rhs) -> bool {
@@ -49,22 +112,22 @@ pub enum Ordering {
 
 impl Ordering {
     pub fn is_eq(self) -> bool {
-        match self { Ordering::Equal => true, _ => false }
+        matches!(self, Ordering::Equal)
     }
     pub fn is_ne(self) -> bool {
-        match self { Ordering::Equal => false, _ => true }
+        !matches!(self, Ordering::Equal)
     }
     pub fn is_lt(self) -> bool {
-        match self { Ordering::Less => true, _ => false }
+        matches!(self, Ordering::Less)
     }
     pub fn is_gt(self) -> bool {
-        match self { Ordering::Greater => true, _ => false }
+        matches!(self, Ordering::Greater)
     }
     pub fn is_le(self) -> bool {
-        match self { Ordering::Greater => false, _ => true }
+        !matches!(self, Ordering::Greater)
     }
     pub fn is_ge(self) -> bool {
-        match self { Ordering::Less => false, _ => true }
+        !matches!(self, Ordering::Less)
     }
     pub fn reverse(self) -> Ordering {
         match self {
@@ -81,16 +144,16 @@ impl Ordering {
 pub trait PartialOrd<Rhs: ?Sized = Self>: PartialEq<Rhs> {
     fn partial_cmp(&self, other: &Rhs) -> Option<Ordering>;
     fn lt(&self, other: &Rhs) -> bool {
-        match self.partial_cmp(other) { Some(Ordering::Less) => true, _ => false }
+        matches!(self.partial_cmp(other), Some(Ordering::Less))
     }
     fn le(&self, other: &Rhs) -> bool {
-        match self.partial_cmp(other) { Some(Ordering::Less) | Some(Ordering::Equal) => true, _ => false }
+        matches!(self.partial_cmp(other), Some(Ordering::Less | Ordering::Equal))
     }
     fn gt(&self, other: &Rhs) -> bool {
-        match self.partial_cmp(other) { Some(Ordering::Greater) => true, _ => false }
+        matches!(self.partial_cmp(other), Some(Ordering::Greater))
     }
     fn ge(&self, other: &Rhs) -> bool {
-        match self.partial_cmp(other) { Some(Ordering::Greater) | Some(Ordering::Equal) => true, _ => false }
+        matches!(self.partial_cmp(other), Some(Ordering::Greater | Ordering::Equal))
     }
 }
 
@@ -122,6 +185,9 @@ pub fn min<T: Ord>(v1: T, v2: T) -> T {
     v1.min(v2)
 }
 ";
+
+/// `std::cmp`, as embedded (squeezed).
+pub static CMP: &[u8] = squeezed!(CMP_SRC);
 
 /// The compiler-bound modules parsed as std source after STD_FILES.
 pub static COMPILER_MODS: &[(&str, &[u8])] = &[("intrinsics", INTRINSICS), ("clone", CLONE), ("cmp", CMP)];
