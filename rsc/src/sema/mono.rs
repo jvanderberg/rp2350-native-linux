@@ -163,7 +163,7 @@ impl Sema {
                 i += 1;
                 continue;
             };
-            if !self.generic_store.contains(g) {
+            if !self.generic_store.contains(g) && (self.lazy.contains(&g) || !self.std_lib.as_ref().is_some_and(|l| l.std_fn(g).is_some())) {
                 i += 1;
                 continue;
             }
@@ -181,7 +181,12 @@ impl Sema {
 
     /// A copy of generic `g`'s stored body for instance `f` at `args`.
     fn instantiate(&mut self, g: FnId, f: FnId, args: &[TyId]) -> Option<Body> {
-        let mut b = match self.generic_store.get(g) {
+        // std's from std.rmeta (the crate's ids)
+        let got = match self.std_lib.as_mut() {
+            Some(l) if !self.generic_store.contains(g) => l.body(g),
+            _ => self.generic_store.get(g),
+        };
+        let mut b = match got {
             Ok(Some(b)) => b,
             Ok(None) => return None,
             Err(er) => {

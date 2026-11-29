@@ -1468,3 +1468,128 @@ fn main() { let _ = f(None) + g(true); let _ = h(0) + i(1); }");
     assert_eq!(edges(&body("i")), 1, "{}", body("i"));
     assert_eq!(codes("fn f(b: bool) -> i32 { match b { _ => 0, true => 1 } } fn main() { let _ = f(true); }"), Vec::<String>::new());
 }
+
+/// std-lite as a library (lib, all_std) into a `.rmeta` with sema's
+/// section and each generic body as analysis leaves it.
+fn std_rmeta() -> Vec<u8> {
+    struct Lib(crate::meta::RmetaWriter);
+    impl BodySink for Lib {
+        fn body(&mut self, _: &mut Tcx, _: &Interner, _: Body) {}
+        fn generic_body(&mut self, _: &mut Tcx, _: &Interner, b: &mut Body) {
+            self.0.body(b);
+        }
+    }
+    let mut sink = Lib(crate::meta::RmetaWriter::new(crate::meta::rmeta::STD));
+    let mut diags = Vec::new();
+    let o = Options { all_std: true, lib: true, ..opts() };
+    let c = analyze("std.rs", Vec::new(), o, &mut diags, &mut sink).unwrap_or_else(|| panic!("std:\n{}", show(&diags)));
+    assert!(!c.std_sema.is_empty());
+    sink.0.finish(&c.tcx, &c.sy, &c.std_sema)
+}
+
+/// `rs.`'s symbols unnumbered (`rs.dbg.N` by type, `.inst.N`): ids and
+/// the symbols taken differ between std embedded and imported.
+fn unnumber(s: &str) -> String {
+    let (b, mut out, mut i) = (s.as_bytes(), String::new(), 0);
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'.';
+    while i < b.len() {
+        if word(b[i]) && (i == 0 || !word(b[i - 1])) {
+            let j = (i..b.len()).find(|&j| !word(b[j])).unwrap_or(b.len());
+            let w = &s[i..j];
+            if w.starts_with("rs.") {
+                let parts: Vec<&str> = w.split('.').filter(|p| p.is_empty() || !p.bytes().all(|c| c.is_ascii_digit())).collect();
+                out.push_str(&parts.join("."));
+            } else {
+                out.push_str(w);
+            }
+            i = j;
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The user's bodies and std's instances, printed (unnumbered), with
+/// their fns' symbols.
+fn printed(c: &Crate, bodies: &[Body]) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = bodies.iter().filter(|b| c.tcx.func(b.func).file == crate::diag::FileId(0) || c.tcx.func(b.func).instance_of.is_some()).map(|b| (unnumber(&c.tcx.func(b.func).symbol), unnumber(&crate::ir::print::print_body(&c.tcx, &c.sy, b)))).collect();
+    v.sort();
+    v
+}
+
+/// run-pass and borrowck with std imported from its `.rmeta` analyze as
+/// with std embedded: the same diagnostics, the same IR (but for the bodies std.o
+/// has: glue and shims of std's types, Foreign in the import).
+#[test]
+fn std_import_matches_embedded() {
+    let rm = std_rmeta();
+    let mut failed = Vec::new();
+    let mut progs = Vec::new();
+    for d in ["tests/run-pass", "tests/borrowck"] {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(d);
+        let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "rs")).collect();
+        names.sort();
+        progs.extend(names.into_iter().map(|p| (p.display().to_string(), std::fs::read_to_string(&p).unwrap())));
+    }
+    for (name, src) in progs.iter() {
+        let r = std::panic::catch_unwind(|| {
+            let (mut d0, mut s0) = (Vec::new(), Collect::default());
+            let c0 = analyze("t.rs", src.as_bytes().to_vec(), opts(), &mut d0, &mut s0);
+            let (mut d1, mut s1) = (Vec::new(), Collect::default());
+            let lib = crate::meta::StdLib::open(rm.clone()).unwrap();
+            let c1 = analyze_with_std("t.rs", src.as_bytes().to_vec(), opts(), Some(lib), &mut d1, &mut s1);
+            if show(&d0) != show(&d1) {
+                return std::format!("diagnostics:\n{}---\n{}", show(&d0), show(&d1));
+            }
+            match (c0, c1) {
+                (Some(a), Some(b)) => {
+                    let (x, mut y) = (printed(&a, &s0.0), printed(&b, &s1.0));
+                    let foreign: Vec<String> = b.tcx.fns.iter().filter(|g| g.kind == crate::ty::FnKind::Foreign).map(|g| unnumber(&g.symbol)).collect();
+                    let mut out = String::new();
+                    for e in x {
+                        match y.iter().position(|f| *f == e) {
+                            Some(k) => {
+                                y.remove(k);
+                            }
+                            None if foreign.contains(&e.0) => {}
+                            None => out.push_str(&std::format!("embedded only:\n{}\n", e.1)),
+                        }
+                    }
+                    for e in y {
+                        out.push_str(&std::format!("imported only:\n{}\n", e.1));
+                    }
+                    out
+                }
+                (None, None) => String::new(),
+                _ => String::from("one analyzed, the other not"),
+            }
+        });
+        match r {
+            Ok(s) if s.is_empty() => {}
+            Ok(s) => failed.push(std::format!("{}: {}", name, s)),
+            Err(_) => failed.push(std::format!("{}: panicked", name)),
+        }
+    }
+    assert!(failed.is_empty(), "{} of {} differ:\n{}", failed.len(), progs.len(), failed.join("\n"));
+}
+
+/// A cut sema section is an error, not a panic (nor a hang).
+#[test]
+fn std_import_cut_is_an_error() {
+    let rm = std_rmeta();
+    let mut lib = crate::meta::StdLib::open(rm).unwrap();
+    let (mut tcx, mut sy) = (Tcx::new(), Interner::new());
+    lib.import(&mut tcx, &mut sy).unwrap();
+    let sec = lib.sema().unwrap();
+    for k in 0..16 {
+        let cut = sec.len() * k / 16;
+        let mut s = Sema::new(opts(), Interner::new());
+        lib.import(&mut s.tcx, &mut s.sy).unwrap();
+        assert!(s.import_std(&sec[..cut], &lib.remap).is_err(), "{cut} of {} bytes", sec.len());
+    }
+    let mut s = Sema::new(opts(), Interner::new());
+    lib.import(&mut s.tcx, &mut s.sy).unwrap();
+    assert_eq!(s.import_std(&sec, &lib.remap), Ok(()));
+}

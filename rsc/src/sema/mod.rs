@@ -38,6 +38,7 @@ pub mod infer;
 pub mod mono;
 pub mod traits;
 pub mod rt;
+pub mod stdmeta;
 pub mod stdsrc;
 pub mod typeck;
 
@@ -136,6 +137,8 @@ pub enum Phase {
 pub struct Crate {
     pub tcx: Tcx,
     pub sy: Interner,
+    /// With `Options::lib` (std's build): std.rmeta's sema section.
+    pub std_sema: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -492,6 +495,9 @@ pub struct Sema {
     /// The IR of each generic fn, borrow-checked, kept (encoded) to
     /// instantiate.
     pub generic_store: crate::meta::BodyStore,
+    /// std, imported from `std.rmeta` (its generic bodies on demand), if
+    /// not collected from embedded source.
+    pub std_lib: Option<crate::meta::StdLib>,
     /// Instances whose bodies are still to be built, with their depth.
     pub inst_queue: Vec<(FnId, u32)>,
     /// The depth of the instance being built (0: none).
@@ -600,6 +606,7 @@ impl Sema {
             synth_done: 0,
             instances: Default::default(),
             generic_store: crate::meta::BodyStore::new(),
+            std_lib: None,
             inst_queue: Vec::new(),
             inst_depth: 0,
             inst_overflow: false,
@@ -1028,7 +1035,14 @@ pub fn int_name(i: IntTy) -> &'static str {
 /// `diags` gets every diagnostic (parse errors included), sorted. None if
 /// there were errors.
 pub fn analyze(name: &str, src: Vec<u8>, opts: Options, diags: &mut Vec<Diag>, sink: &mut dyn BodySink) -> Option<Crate> {
+    analyze_with_std(name, src, opts, None, diags, sink)
+}
+
+/// As `analyze`, with std imported from `std.rmeta` (`std`) instead of
+/// collected from the embedded source.
+pub fn analyze_with_std(name: &str, src: Vec<u8>, opts: Options, std: Option<crate::meta::StdLib>, diags: &mut Vec<Diag>, sink: &mut dyn BodySink) -> Option<Crate> {
     let mut s = Sema::new(opts, Interner::new());
+    s.std_lib = std;
     let ok = s.run(name, src, sink);
     sink.files(&s.tcx.files);
     let mut d = core::mem::take(&mut s.diags);
@@ -1037,7 +1051,11 @@ pub fn analyze(name: &str, src: Vec<u8>, opts: Options, diags: &mut Vec<Diag>, s
     if !ok {
         return None;
     }
-    Some(Crate { tcx: s.tcx, sy: s.sy })
+    #[cfg(not(feature = "board"))]
+    let std_sema = if s.opts.lib { s.encode_std() } else { Vec::new() };
+    #[cfg(feature = "board")]
+    let std_sema = Vec::new();
+    Some(Crate { tcx: s.tcx, sy: s.sy, std_sema })
 }
 
 impl Sema {
@@ -1081,9 +1099,10 @@ impl Sema {
         }
     }
 
-    /// `f` is used: if it is a std-lite fn not checked yet, queue it.
+    /// `f` is used: if it is a std-lite fn not checked yet, queue it (an
+    /// imported one's checked: its instances can be built).
     pub fn need(&mut self, f: FnId) {
-        if !self.lazy.is_empty() && self.lazy.remove(&f) {
+        if !self.lazy.is_empty() && self.lazy.remove(&f) && self.std_lib.is_none() {
             self.queue.push(f);
         }
     }
@@ -1115,8 +1134,22 @@ impl Sema {
         }
         let items: Vec<crate::syntax::ast::ItemId> = hdr.list(pf.items).to_vec();
         self.load_mod_files(&mut hdr, &items, name, file, false, sink);
-        // std-lite, after the crate's own files
+        // std-lite: imported (before anything is declared), or its
+        // embedded source, after the crate's own files
+        if let Some(mut lib) = self.std_lib.take() {
+            let r = lib.import(&mut self.tcx, &mut self.sy).and_then(|_| lib.sema()).and_then(|sec| self.import_std(&sec, &lib.remap));
+            self.std_lib = Some(lib);
+            if let Err(e) = r {
+                self.error(file, crate::syntax::ast::Sp::default(), None, cat(&["std.rmeta: ", e.msg()]));
+                self.flush(sink);
+                return false;
+            }
+            self.srcs.resize(self.tcx.files.len(), Vec::new());
+        }
         for &(n, text) in stdsrc::STD_FILES.iter().chain(stdsrc::COMPILER_MODS.iter()) {
+            if self.std_lib.is_some() {
+                break;
+            }
             let f = FileId(self.srcs.len() as u32);
             let (spf, src) = crate::syntax::parse_items(text.to_vec(), f, self.opts.edition, &mut hdr, &mut self.sy, &mut self.diags);
             self.tcx.files.push(crate::ty::SourceFile::new(cat(&["std/", n, ".rs"]), &src));

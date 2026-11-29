@@ -101,10 +101,17 @@ pub fn mutbl(m: Mutability) -> Mutbl {
 
 impl Sema {
     pub fn collect_crate(&mut self, ast: &Ast, pf: &crate::syntax::ParsedFile) {
-        self.init_prelude();
-        let root_scope = self.new_scope(None, ModId(0));
-        self.mods.push(ModInfo { scope: root_scope, parent: None, path: String::new(), file: pf.file });
-        self.init_std(ast);
+        let root_scope = if self.std_lib.is_some() {
+            // std imported: the prelude (0) and the empty root (1) came with it
+            self.mods[0].file = pf.file;
+            ScopeId(1)
+        } else {
+            self.init_prelude();
+            let root_scope = self.new_scope(None, ModId(0));
+            self.mods.push(ModInfo { scope: root_scope, parent: None, path: String::new(), file: pf.file });
+            self.init_std(ast);
+            root_scope
+        };
         let mut pend = Pending::default();
         let items: Vec<ItemId> = ast.list(pf.items).to_vec();
         let a0 = self.tcx.adts.len();
