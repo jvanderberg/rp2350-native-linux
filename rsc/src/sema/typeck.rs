@@ -1713,13 +1713,46 @@ impl<'a> Ck<'a> {
     }
 
     fn blanket_fails(&self, i: usize, t: TyId) -> bool {
+        let im = &self.s.impls[i];
+        let TyKind::Param(p) = *self.s.tcx.kind(im.self_ty) else { return false };
+        im.bounds.iter().any(|b| *self.s.tcx.kind(b.ty) == TyKind::Param(p) && !self.may_hold(b.tr, t, 2))
+    }
+
+    /// Whether `t: tr` may hold (an inferred `t`): a builtin or a bound
+    /// may supply it, or an impl that may match `t` and whose bounds on
+    /// what its self type binds may hold in turn (to `depth` levels, as
+    /// rustc's evaluate_predicate_recursively: `&mut Vec<_>: Iterator`
+    /// fails through `impl Iterator for &mut I`'s `Vec<_>: Iterator`).
+    fn may_hold(&self, tr: u32, t: TyId, depth: u32) -> bool {
         let s = &*self.s;
-        let im = &s.impls[i];
-        let TyKind::Param(p) = *s.tcx.kind(im.self_ty) else { return false };
-        im.bounds.iter().any(|b| {
-            let builtin = s.traits[b.tr as usize].fmt.is_some() || s.fn_kind(b.tr).is_some() || s.op_k(b.tr).is_some() || s.is_cmp_trait(b.tr) || [s.clone_trait, s.default_trait, s.from_trait].contains(&Some(b.tr));
-            *s.tcx.kind(b.ty) == TyKind::Param(p) && !builtin && !self.env.iter().any(|e| e.tr == b.tr) && !s.impls.iter().any(|j| j.tr == b.tr && self.may_match(j.self_ty, t))
+        let builtin = s.traits[tr as usize].fmt.is_some() || s.fn_kind(tr).is_some() || s.op_k(tr).is_some() || s.is_cmp_trait(tr) || [s.clone_trait, s.default_trait, s.from_trait].contains(&Some(tr));
+        if builtin || self.env.iter().any(|e| e.tr == tr) {
+            return true;
+        }
+        s.impls.iter().any(|j| {
+            let mut binds = alloc::vec![None; j.generics as usize];
+            j.tr == tr && self.may_bind(j.self_ty, t, &mut binds) && (depth == 0 || j.bounds.iter().all(|b| match *s.tcx.kind(b.ty) {
+                TyKind::Param(q) => binds.get(q as usize).copied().flatten().is_none_or(|bt| self.may_hold(b.tr, bt, depth - 1)),
+                _ => true,
+            }))
         })
+    }
+
+    /// may_match, binding the impl parameters of `pat` (below
+    /// `binds.len()`) to the parts of `t` they match.
+    fn may_bind(&self, pat: TyId, t: TyId, binds: &mut [Option<TyId>]) -> bool {
+        if let TyKind::Param(q) = *self.s.tcx.kind(pat) {
+            if let Some(b) = binds.get_mut(q as usize) {
+                b.get_or_insert(t);
+            }
+            return true;
+        }
+        let Some(kt) = self.kind_of(t) else { return self.may_match(pat, t) };
+        match (self.s.tcx.kind(pat).clone(), kt) {
+            (TyKind::Ref(m, x), TyKind::Ref(n, y)) | (TyKind::RawPtr(m, x), TyKind::RawPtr(n, y)) => m == n && self.may_bind(x, y, binds),
+            (TyKind::Adt(a, xs), TyKind::Adt(b, ys)) => a == b && xs.iter().zip(ys.iter()).all(|(&x, &y)| self.may_bind(x, y, binds)),
+            _ => self.may_match(pat, t),
+        }
     }
 
     /// Of several `hits`, the impls whose whole header unifies with `t` and

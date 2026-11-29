@@ -2467,3 +2467,18 @@ fn coherence_params_apart() {
         assert_eq!(codes(bad), ["E0119"], "{}", bad);
     }
 }
+
+/// `&mut Vec<{integer}>: IntoIterator` beside std's blanket impl for an
+/// Iterator: `impl Iterator for &mut I` needs `Vec<_>: Iterator`, which
+/// fails, so the blanket impl is no candidate (rustc's nested evaluation;
+/// a regression once std restored that impl).
+#[test]
+fn for_mut_ref_beside_blanket() {
+    for src in [
+        "fn main() { let mut v = vec![1]; for x in &mut v { *x += 10; } }",
+        "fn f(v: &mut Vec<i32>) { for x in v { *x += 1; } }\nfn main() {}",
+        "fn main() { let mut v = vec![1]; for x in &mut v { assert_eq!(x, &mut 1); } }",
+    ] {
+        assert!(codes(src).is_empty(), "{}: {:?}", src, codes(src));
+    }
+}
