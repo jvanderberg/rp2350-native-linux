@@ -1125,19 +1125,19 @@ impl Sema {
         let TyKind::Param(p @ ALIAS..HOLE) = *self.kind(t) else { return t };
         let k = (p - ALIAS) as usize;
         let (it, sc, done) = self.aliases[k];
+        // (resolved: std's too, whose item is in std's Ast, not this one)
+        if let Some(r) = done.filter(|&r| r != t) {
+            return r;
+        }
         let item = ast[it];
         let file = self.scope_file(sc);
         let err = self.p.unit;
         // (its own marker while it is resolved: met again, a cycle)
-        match done {
-            Some(r) if r == t => {
-                let m = cat(&["cycle detected when expanding type alias `", self.sy.str(item.name.unwrap_or(sym::UNDERSCORE)), "`"]);
-                self.error(file, item.sp, Some("E0391"), m);
-                self.aliases[k].2 = Some(err);
-                return err;
-            }
-            Some(r) => return r,
-            None => {}
+        if done.is_some() {
+            let m = cat(&["cycle detected when expanding type alias `", self.sy.str(item.name.unwrap_or(sym::UNDERSCORE)), "`"]);
+            self.error(file, item.sp, Some("E0391"), m);
+            self.aliases[k].2 = Some(err);
+            return err;
         }
         let ItemKind::TypeAlias(ta) = item.kind else { return err };
         let ta = ast[ta];
