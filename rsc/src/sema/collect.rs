@@ -98,12 +98,12 @@ impl Sema {
     pub fn collect_crate(&mut self, ast: &Ast, pf: &crate::syntax::ParsedFile) {
         self.init_prelude();
         let root_scope = self.new_scope(None, ModId(0));
-        self.mods.push(ModInfo { scope: root_scope, parent: None, path: String::new() });
-        self.init_std();
+        self.mods.push(ModInfo { scope: root_scope, parent: None, path: String::new(), file: pf.file });
+        self.init_std(ast);
         let mut pend = Pending::default();
         let items: Vec<ItemId> = ast.list(pf.items).to_vec();
         self.define_items(ast, &items, root_scope, "", pf.file, false, &mut pend);
-        self.finish_items(ast, pf.file, &mut pend);
+        self.finish_items(ast, &mut pend);
         // fn main
         let main = self.sy.intern(b"main");
         match self.lookup_in(root_scope, main, Ns::Value) {
@@ -144,38 +144,68 @@ impl Sema {
             let s = self.sy.intern(n);
             self.define(pre, s, Ns::Type, Def::Prim(*t), f, Sp::default());
         }
-        let t0 = self.ty(TyKind::Param(0));
-        let t1 = self.ty(TyKind::Param(1));
-        let opt = self.builtin_enum(b"Option", &[(b"None", None), (b"Some", Some(t0))], 1);
-        let res = self.builtin_enum(b"Result", &[(b"Ok", Some(t0)), (b"Err", Some(t1))], 2);
-        self.tcx.lang.option = Some(opt);
-        self.tcx.lang.result = Some(res);
-        for (a, vs) in [(opt, [&b"None"[..], b"Some"]), (res, [&b"Ok"[..], b"Err"])] {
-            let n = self.tcx.adt(a).name;
-            self.define(pre, n, Ns::Type, Def::Adt(a), f, Sp::default());
-            for (i, v) in vs.iter().enumerate() {
-                let s = self.sy.intern(v);
-                self.define(pre, s, Ns::Value, Def::Variant(a, i as u32), f, Sp::default());
-            }
-        }
+        // Option, Result and the rest come from std-lite's prelude
     }
 
     /// The part of the standard library rsc has as items: `std` (and
     /// `core`, the same module) with `fmt::{Display, Debug, Formatter,
     /// Result, Error}` and `process::exit`. Everything else under `std` is
     /// "not supported".
-    fn init_std(&mut self) {
+    fn init_std(&mut self, ast: &Ast) {
         let f = FileId(0);
         let sp = Sp::default();
         let pre = self.prelude;
         let new_mod = |s: &mut Sema, parent: Option<ModId>| -> (ModId, ScopeId) {
             let sc = s.new_scope(None, ModId(s.mods.len() as u32));
-            s.mods.push(ModInfo { scope: sc, parent, path: String::from("std.") });
+            s.mods.push(ModInfo { scope: sc, parent, path: String::from("std."), file: FileId(0) });
             let m = ModId(s.mods.len() as u32 - 1);
             s.std_mods.push(m);
             (m, sc)
         };
         let (std_m, std_sc) = new_mod(self, None);
+        // std-lite's files: `std::NAME` (their headers are finished below,
+        // once the compiler's own parts of std are in)
+        let mut pend = Pending::default();
+        let std_src = self.std_src.clone();
+        let mut intr_sc = None;
+        for &(n, items, file) in std_src.iter() {
+            let (m, sc) = new_mod(self, Some(std_m));
+            if n == "intrinsics" {
+                intr_sc = Some(sc);
+            }
+            let path = cat(&["std.", n, "."]);
+            self.mods[m.0 as usize].path = path.clone();
+            self.mods[m.0 as usize].file = file;
+            let name = self.sy.intern(n.as_bytes());
+            self.define(std_sc, name, Ns::Type, Def::Mod(m), f, sp);
+            let items: Vec<ItemId> = ast.list(items).to_vec();
+            self.define_items(ast, &items, sc, &path, file, false, &mut pend);
+        }
+        // the lang items std-lite declares
+        let item = |s: &mut Sema, m: &[u8], n: &[u8], ns: Ns| -> Option<Def> {
+            let (m, n) = (s.sy.intern(m), s.sy.intern(n));
+            match s.lookup_in(std_sc, m, Ns::Type)? {
+                Def::Mod(m) => s.lookup_in(s.mods[m.0 as usize].scope, n, ns),
+                _ => None,
+            }
+        };
+        for (m, n) in [(&b"boxed"[..], &b"Box"[..]), (b"vec", b"Vec"), (b"string", b"String")] {
+            if let Some(Def::Adt(a)) = item(self, m, n, Ns::Type) {
+                match m {
+                    b"boxed" => self.lang_box = Some(a),
+                    b"vec" => self.lang_vec = Some(a),
+                    _ => self.lang_string = Some(a),
+                }
+            }
+        }
+        for (m, n) in [(&b"option"[..], &b"Option"[..]), (b"result", b"Result")] {
+            let Some(Def::Adt(a)) = item(self, m, n, Ns::Type) else { panic!("std-lite: no {}", core::str::from_utf8(n).unwrap_or("?")) };
+            if m == b"option" {
+                self.tcx.lang.option = Some(a);
+            } else {
+                self.tcx.lang.result = Some(a);
+            }
+        }
         let (fmt_m, fmt_sc) = new_mod(self, Some(std_m));
         let (proc_m, proc_sc) = new_mod(self, Some(std_m));
         for n in [&b"std"[..], b"core"] {
@@ -237,11 +267,8 @@ impl Sema {
         // `trait Drop { fn drop(&mut self); }` (std::ops, and the prelude)
         // and `fn drop<T>(_x: T)` (std::mem, and the prelude)
         let (ops_m, ops_sc) = new_mod(self, Some(std_m));
-        let (mem_m, mem_sc) = new_mod(self, Some(std_m));
-        for (n, m) in [(&b"ops"[..], ops_m), (b"mem", mem_m)] {
-            let s = self.sy.intern(n);
-            self.define(std_sc, s, Ns::Type, Def::Mod(m), f, sp);
-        }
+        let s = self.sy.intern(b"ops");
+        self.define(std_sc, s, Ns::Type, Def::Mod(ops_m), f, sp);
         let dname = self.sy.intern(b"Drop");
         let dropn = self.sy.intern(b"drop");
         let t = self.traits.len() as u32;
@@ -262,43 +289,34 @@ impl Sema {
         let decl = FnId(self.tcx.fns.len() as u32 - 1);
         self.traits[t as usize].items.push(TraitItem { name: dropn, decl, has_default: false, self_kind: SelfKind::RefMut });
         self.trait_decls.insert(decl, (t, 0));
-        let symbol = self.unique_symbol("rs.std.mem.drop");
-        let params = alloc::vec![self_t];
-        self.tcx.fns.push(FnDef { name: dropn, symbol, kind: FnKind::Local, params, ret: unit, diverges: false, regions: None, span: sp, file: f, generics: 1, copy_params: 0, instance_of: None });
-        let xn = self.sy.intern(b"_x");
-        self.fninfo.push(FnInfo { src: FnSrc::User, body: None, file: f, scope: mem_sc, params: alloc::vec![ParamInfo { name: Some(xn), mutable: false, sp }], self_ty: None, lts: None, parent_generics: 0, bounds: Vec::new() });
-        let md = FnId(self.tcx.fns.len() as u32 - 1);
-        self.mem_drop = Some(md);
-        for sc in [mem_sc, pre] {
-            self.define(sc, dropn, Ns::Value, Def::Fn(md), f, sp);
+        // std-lite's headers, then its prelude in every crate's
+        self.finish_items(ast, &mut pend);
+        // std::intrinsics: lowered in place, never checked
+        if let Some(sc) = intr_sc {
+            let names = self.scopes[sc.0 as usize].names.clone();
+            for (n, _, d) in names {
+                if let Def::Fn(fid) = d {
+                    if let Some(k) = super::stdsrc::intr_of(self.sy.str(n).as_bytes()) {
+                        self.lazy.remove(&fid);
+                        self.fninfo[fid.0 as usize].src = FnSrc::Intrinsic(k);
+                        self.fninfo[fid.0 as usize].body = None;
+                    }
+                }
+            }
         }
-    }
-
-    fn builtin_enum(&mut self, name: &[u8], vs: &[(&[u8], Option<TyId>)], params: u32) -> AdtId {
-        let mut variants = Vec::new();
-        let mut ctors = Vec::new();
-        for (i, (n, f)) in vs.iter().enumerate() {
-            let fields = match f {
-                Some(t) => alloc::vec![FieldDef { name: None, ty: *t }],
-                None => Vec::new(),
-            };
-            ctors.push(if f.is_some() { CtorKind::Tuple } else { CtorKind::Unit });
-            variants.push(VariantDef { name: self.sy.intern(n), fields, discr: i as i64 });
+        let pn = self.sy.intern(b"prelude");
+        if let Some(Def::Mod(pm)) = self.lookup_in(std_sc, pn, Ns::Type) {
+            let names = self.scopes[self.mods[pm.0 as usize].scope.0 as usize].names.clone();
+            for (n, ns, d) in names {
+                if self.lookup_in(pre, n, ns).is_none() {
+                    self.define(pre, n, ns, d, f, sp);
+                }
+            }
         }
-        let name = self.sy.intern(name);
-        self.tcx.adts.push(AdtDef {
-            name,
-            kind: AdtKind::Enum,
-            variants,
-            is_copy: true,
-            has_drop: false,
-            drop_fn: None,
-            span: Sp::default(),
-            file: FileId(0),
-            generics: params,
-        });
-        self.adtinfo.push(AdtInfo { derive_debug: true, derive_eq: true, ctors, params, lifetimes: 0, copy_params: 0 });
-        AdtId(self.tcx.adts.len() as u32 - 1)
+        // `drop(x)` is a builder intrinsic (std::mem::drop's body is `{}`)
+        if let Some(Def::Fn(md)) = item(self, b"mem", b"drop", Ns::Value) {
+            self.mem_drop = Some(md);
+        }
     }
 
     /// A synthetic struct for the runtime records the IR builds.
@@ -330,20 +348,22 @@ impl Sema {
         let sc = self.new_scope(Some(parent), m);
         let mut pend = Pending::default();
         self.define_items(ast, items, sc, prefix, file, true, &mut pend);
-        self.finish_items(ast, file, &mut pend);
+        self.finish_items(ast, &mut pend);
         sc
     }
 
-    fn finish_items(&mut self, ast: &Ast, file: FileId, pend: &mut Pending) {
+    fn finish_items(&mut self, ast: &Ast, pend: &mut Pending) {
         // uses: twice, so a use of a name another use brings in resolves
         let uses = core::mem::take(&mut pend.uses);
         let mut left = Vec::new();
         for &(u, sc) in uses.iter() {
+            let file = self.scope_file(sc);
             if !self.use_tree(ast, u, sc, None, None, file, false) {
                 left.push((u, sc));
             }
         }
         for &(u, sc) in left.iter() {
+            let file = self.scope_file(sc);
             self.use_tree(ast, u, sc, None, None, file, true);
         }
         let consts = core::mem::take(&mut pend.consts);
@@ -353,6 +373,7 @@ impl Sema {
                 ItemKind::Const(t, _) | ItemKind::Static(_, t, _) => t,
                 _ => continue,
             };
+            let file = self.scope_file(sc);
             let t = self.resolve_ty(ast, ty, sc, self_ty, file, None);
             self.consts[c.0 as usize].ty = t;
         }
@@ -374,12 +395,23 @@ impl Sema {
                 ItemKind::Const(t, _) | ItemKind::Static(_, t, _) => t,
                 _ => continue,
             };
+            let file = self.scope_file(sc);
             let t = self.resolve_ty(ast, ty, sc, self_ty, file, None);
             self.consts[c.0 as usize].ty = t;
         }
         let impl_lts = core::mem::take(&mut pend.impl_lts);
+        // trait impls' methods: `#[track_caller]` there is not supported
+        // (their callers go through the trait's declaration); it is ignored
+        let in_trait_impl: alloc::collections::BTreeSet<FnId> = self.impls.iter().flat_map(|im| im.methods.iter().flatten().copied()).collect();
         for pf in core::mem::take(&mut pend.fns).into_iter() {
+            let tc = !pf.decl && !in_trait_impl.contains(&pf.f) && self.has_word_attr(ast, pf.it, b"track_caller");
             self.fn_header(ast, &pf, pf.il.map(|i| &impl_lts[i as usize]));
+            if tc {
+                // the hidden location parameter
+                let loc = self.p.ptr_c;
+                self.tcx.fns[pf.f.0 as usize].params.push(loc);
+                self.track_caller.insert(pf.f);
+            }
         }
         for (m, decl, dargs, k) in core::mem::take(&mut pend.sig_checks) {
             self.check_impl_sig(m, decl, &dargs, k);
@@ -490,22 +522,29 @@ impl Sema {
                     pend.consts.push((it, c, scope, None));
                 }
                 ItemKind::Static(Mutability::Mut, ..) => self.unsupported(file, sp, "`static mut`"),
-                ItemKind::Mod(Some(list)) => {
+                ItemKind::Mod(m) => {
                     if in_body {
                         self.unsupported(file, sp, "a module inside a function body");
                         continue;
                     }
+                    // `mod NAME;`: the file `load_mod_files` parsed
+                    let (list, mfile) = match m {
+                        Some(list) => (list, file),
+                        None => match self.mod_files.iter().find(|x| x.0 == it) {
+                            Some(&(_, list, f)) => (list, f),
+                            None => continue,
+                        },
+                    };
                     let name = item.name.unwrap_or(sym::UNDERSCORE);
                     let parent = self.module_of(scope);
                     let m = ModId(self.mods.len() as u32);
                     let sc = self.new_scope(None, m);
                     let path = cat(&[prefix, self.sy.str(name), "."]);
-                    self.mods.push(ModInfo { scope: sc, parent: Some(parent), path: path.clone() });
+                    self.mods.push(ModInfo { scope: sc, parent: Some(parent), path: path.clone(), file: mfile });
                     self.define(scope, name, Ns::Type, Def::Mod(m), file, sp);
                     let items: Vec<ItemId> = ast.list(list).to_vec();
-                    self.define_items(ast, &items, sc, &path, file, false, pend);
+                    self.define_items(ast, &items, sc, &path, mfile, false, pend);
                 }
-                ItemKind::Mod(None) => self.unsupported(file, sp, "`mod NAME;` (a module in its own file, Tier 2)"),
                 ItemKind::Use(u) => pend.uses.push((u, scope)),
                 ItemKind::Impl(im) => {
                     if in_body {
@@ -796,6 +835,14 @@ impl Sema {
         ConstId(self.consts.len() as u32 - 1)
     }
 
+    /// Whether item `it` has the attribute `#[name]`.
+    fn has_word_attr(&self, ast: &Ast, it: ItemId, name: &[u8]) -> bool {
+        ast.list(ast[it].attrs).iter().any(|a| match a.kind {
+            AttrKind::Normal { meta: Some(m), .. } => matches!(ast[m], Meta::Word(w) if self.path_is(ast, w, name)),
+            _ => false,
+        })
+    }
+
     fn path_is(&self, ast: &Ast, p: PathId, name: &[u8]) -> bool {
         let segs = ast.list(ast[p].segs);
         segs.len() == 1 && self.sy.get(segs[0].name) == name
@@ -823,7 +870,9 @@ impl Sema {
                     let mut found = false;
                     for ns in [Ns::Type, Ns::Value] {
                         if let Some(d) = self.use_step(cur, seg.name, scope, ns) {
-                            if name != sym::UNDERSCORE {
+                            // (a nested import retried in the second round
+                            // finds its own earlier bindings)
+                            if name != sym::UNDERSCORE && self.lookup_in(scope, name, ns) != Some(d) {
                                 self.define(scope, name, ns, d, file, tree.sp);
                             }
                             found = true;
@@ -924,6 +973,8 @@ impl Sema {
                 }
                 self.lookup_in(self.mods[m.0 as usize].scope, name, ns)
             }
+            // `use e::Enum::{self, A}`: `self` is the enum (a type)
+            Some(d @ Def::Adt(_)) if name == sym::SELF_LOWER => (ns == Ns::Type).then_some(d),
             Some(Def::Adt(a)) => {
                 let ad = self.tcx.adt(a);
                 if ad.kind != AdtKind::Enum {
@@ -1334,7 +1385,12 @@ impl Sema {
         fdef.diverges = ret == self.p.never;
         self.fninfo[f.0 as usize].params = infos;
         if self.fninfo[f.0 as usize].body.is_some() {
-            self.queue.push(f);
+            if self.is_std_file(file) {
+                // checked once something needs it (`Sema::need`)
+                self.lazy.insert(f);
+            } else {
+                self.queue.push(f);
+            }
         }
     }
 

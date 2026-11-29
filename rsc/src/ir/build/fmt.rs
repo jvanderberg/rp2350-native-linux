@@ -806,9 +806,44 @@ impl<'a> B<'a> {
         }
     }
 
-    fn loc(&mut self, span: Sp) -> Operand {
+    /// The panic location of `span`; in a `#[track_caller]` fn, its
+    /// caller's.
+    pub fn loc(&mut self, span: Sp) -> Operand {
+        if let Some(l) = self.caller_loc {
+            return Operand::Copy(Place::local(l));
+        }
         let d = self.s.loc_data(self.file, span.lo);
         self.c_data(d, self.s.p.ptr_c)
+    }
+
+    /// The panic of a failed check `msg` (an Assert's), at `loc`.
+    pub fn panic_check(&mut self, msg: AssertKind, span: Sp) {
+        let loc = self.loc(span);
+        let kind = |k: u32| Operand::Const(Const { ty: self.s.p.u32_, kind: ConstKind::Int(k as u64) });
+        match msg {
+            AssertKind::Bounds { len, index } => {
+                self.rt(RtFn::PanicBounds, alloc::vec![index, len, loc], span);
+            }
+            m => {
+                // rsrt.h's RS_OV_* kinds
+                let k = match m {
+                    AssertKind::Overflow(op) => match op {
+                        BinOp::Add => 0,
+                        BinOp::Sub => 1,
+                        BinOp::Mul => 2,
+                        BinOp::Shl => 4,
+                        BinOp::Shr => 5,
+                        BinOp::Div => 6,
+                        _ => 7,
+                    },
+                    AssertKind::OverflowNeg => 3,
+                    AssertKind::DivByZero => 8,
+                    _ => 9,
+                };
+                let k = kind(k);
+                self.rt(RtFn::PanicOverflow, alloc::vec![k, loc], span);
+            }
+        }
     }
 
     fn panic_str(&mut self, msg: &[u8], span: Sp) {
