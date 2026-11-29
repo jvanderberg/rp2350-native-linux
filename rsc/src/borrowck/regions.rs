@@ -255,7 +255,8 @@ impl<'a> Gen<'_, 'a> {
         relate(self.cx.tcx, &self.cx.pool, &self.cx.adt_var, a, b, v, &mut |x, y| cons.push((x, y)));
     }
     fn pty(&mut self, p: &Place) -> Option<Rty> {
-        let r = self.cx.place_ty(p).map(|pt| pt.r);
+        let cx = &mut *self.cx;
+        let r = places::place_ty_in(cx.tcx, &mut cx.pool, cx.local_rty[p.local.0 as usize], &p.proj).map(|pt| pt.r);
         if r.is_none() {
             self.rep.unchecked(UNCHECKED_TYPE, self.cx.body.span, "unchecked: a place of a type borrowck can't follow");
         }
@@ -368,9 +369,10 @@ impl<'a> Gen<'_, 'a> {
                     },
                 };
                 for (i, o) in ops.iter().enumerate() {
+                    let pool = Some(&mut self.cx.pool);
                     let f = match kind {
-                        AggKind::Array(_) => places::project(tcx, pt, Proj::Index(Local(0))),
-                        _ => places::project(tcx, pt, Proj::Field(i as u32)),
+                        AggKind::Array(_) => places::project_in(tcx, pool, pt, Proj::Index(Local(0))),
+                        _ => places::project_in(tcx, pool, pt, Proj::Field(i as u32)),
                     };
                     let a = self.oty(o);
                     self.rel(a, f.map(|f| f.r), Variance::Co);
@@ -405,6 +407,22 @@ impl<'a> Gen<'_, 'a> {
             self.out.cons.push((ri, target));
             if target != STATIC {
                 self.out.cons.push((target, ri));
+            }
+        }
+        // The type written must be well-formed (rustc proves the user
+        // type's WF): in each `&'x T`, T's regions written outlive the 'x
+        // written (`Option<&'b &'a u32>` needs 'a: 'b). Between written
+        // regions only: inferred slots are left to the relations above.
+        let mut refs = Vec::new();
+        places::ref_outlives(self.cx.tcx, r.ty, 0, &mut refs);
+        for (x, lo, hi) in refs {
+            let Some(outer) = self.written(slots[x as usize]) else { continue };
+            for j in lo..hi {
+                if let Some(inner) = self.written(slots[j as usize]) {
+                    if inner != outer && inner != STATIC {
+                        self.out.cons.push((inner, outer));
+                    }
+                }
             }
         }
     }
