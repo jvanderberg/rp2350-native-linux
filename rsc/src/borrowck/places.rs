@@ -35,6 +35,78 @@ pub fn nregions(tcx: &Tcx, t: TyId) -> u32 {
     }
 }
 
+/// Each `&'x T` in `t`, as (x's slot, the slots of T): T's regions must
+/// outlive 'x for the type to be well-formed (all of T's regions, an
+/// ADT's arguments included: rustc's outlives components). Slots from
+/// `off`.
+pub fn ref_outlives(tcx: &Tcx, t: TyId, off: u32, out: &mut Vec<(u32, u32, u32)>) {
+    match tcx.kind(t) {
+        TyKind::Ref(_, x) => {
+            let n = nregions(tcx, *x);
+            if n > 0 {
+                out.push((off, off + 1, off + 1 + n));
+            }
+            ref_outlives(tcx, *x, off + 1, out);
+        }
+        TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => ref_outlives(tcx, *x, off, out),
+        TyKind::Tuple(ts) => {
+            let mut o = off;
+            for &x in ts {
+                ref_outlives(tcx, x, o, out);
+                o += nregions(tcx, x);
+            }
+        }
+        TyKind::Adt(a, ts) => {
+            let mut o = off + lifetimes(tcx, *a);
+            for &x in ts {
+                ref_outlives(tcx, x, o, out);
+                o += nregions(tcx, x);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The outlives a type's well-formedness declares, as slot pairs (sup,
+/// sub) from `off` (u32::MAX for 'static): each `&'x T`'s (T's slots
+/// outlive x, as `ref_outlives`) and each ADT's declared bounds (`struct
+/// Foo<'a, 'b: 'a>`), not what its fields would imply.
+pub fn declared_wf(tcx: &Tcx, t: TyId, off: u32, out: &mut Vec<(u32, u32)>) {
+    let mut refs = Vec::new();
+    ref_outlives(tcx, t, off, &mut refs);
+    for (x, lo, hi) in refs {
+        out.extend((lo..hi).map(|j| (j, x)));
+    }
+    adt_bounds(tcx, t, off, out);
+}
+
+fn adt_bounds(tcx: &Tcx, t: TyId, off: u32, out: &mut Vec<(u32, u32)>) {
+    match tcx.kind(t) {
+        TyKind::Ref(_, x) => adt_bounds(tcx, *x, off + 1, out),
+        TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => adt_bounds(tcx, *x, off, out),
+        TyKind::Tuple(ts) => {
+            let mut o = off;
+            for &x in ts {
+                adt_bounds(tcx, x, o, out);
+                o += nregions(tcx, x);
+            }
+        }
+        TyKind::Adt(a, ts) => {
+            let lt = lifetimes(tcx, *a);
+            if let Some(ar) = tcx.adt_regions(*a).filter(|_| lt > 0) {
+                let slot = |l: u32| if l == 0 { u32::MAX } else { off + l - 1 };
+                out.extend(ar.bounds.iter().map(|&(x, y)| (slot(x), slot(y))));
+            }
+            let mut o = off + lt;
+            for &x in ts {
+                adt_bounds(tcx, x, o, out);
+                o += nregions(tcx, x);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The number of lifetime parameters of an ADT (its first slots).
 #[inline(always)]
 pub fn lifetimes(tcx: &Tcx, a: crate::ty::AdtId) -> u32 {
@@ -256,7 +328,29 @@ pub struct PlaceTy {
 /// type with generic parameters other than a bare `T`): callers are then
 /// permissive.
 pub fn project(tcx: &Tcx, pt: PlaceTy, p: Proj) -> Option<PlaceTy> {
+    project_in(tcx, None, pt, p)
+}
+
+/// `project`, given the region pool: a field whose slots aren't one run of
+/// its ADT's (`&'a T<'a>`, `&'a mut &'a T`: slots a, a) gets a pool entry
+/// naming each slot's region, where `project` alone has Src::Unknown.
+pub fn project_in(tcx: &Tcx, pool: Option<&mut Vec<u32>>, pt: PlaceTy, p: Proj) -> Option<PlaceTy> {
     let r = pt.r;
+    // A field's slots as the parent's (None: 'static), in a pool entry.
+    let mapped = |ty: TyId, slots: &mut dyn Iterator<Item = Option<u32>>| match pool {
+        Some(pool) => {
+            let start = pool.len() as u32;
+            for s in slots {
+                let x = match s {
+                    Some(i) => r.region(pool, i),
+                    None => STATIC,
+                };
+                pool.push(x);
+            }
+            Rty { ty, src: Src::Pool(start), off: 0 }
+        }
+        None => Rty { ty, src: Src::Unknown, off: 0 },
+    };
     match (p, tcx.kind(r.ty)) {
         (Proj::Deref, TyKind::Ref(_, x)) => Some(PlaceTy { r: r.at(*x, r.off + 1), variant: None }),
         (Proj::Deref, TyKind::RawPtr(_, x)) => Some(PlaceTy { r: r.at(*x, r.off), variant: None }),
@@ -299,7 +393,7 @@ pub fn project(tcx: &Tcx, pt: PlaceTy, p: Proj) -> Option<PlaceTy> {
                 let r = match slot_run(&slots) {
                     Run::Static => Rty { ty: sty, src: Src::Static, off: 0 },
                     Run::From(l) => r.at(sty, r.off + l),
-                    Run::Mixed => Rty { ty: sty, src: Src::Unknown, off: 0 },
+                    Run::Mixed => mapped(sty, &mut slots.iter().copied()),
                 };
                 Some(PlaceTy { r, variant: None })
             } else if lt == 0 {
@@ -314,13 +408,22 @@ pub fn project(tcx: &Tcx, pt: PlaceTy, p: Proj) -> Option<PlaceTy> {
                 let r = match field_run(ls) {
                     Run::Static => Rty { ty: fty, src: Src::Static, off: 0 },
                     Run::From(l) => r.at(fty, r.off + l - 1),
-                    Run::Mixed => Rty { ty: fty, src: Src::Unknown, off: 0 },
+                    Run::Mixed => mapped(fty, &mut ls.iter().map(|&l| if l > 0 && l != u32::MAX { Some(l - 1) } else { None })),
                 };
                 Some(PlaceTy { r, variant: None })
             }
         }
         _ => None,
     }
+}
+
+/// `place_ty`, given the region pool (`project_in`).
+pub fn place_ty_in(tcx: &Tcx, pool: &mut Vec<u32>, base: Rty, proj: &[Proj]) -> Option<PlaceTy> {
+    let mut pt = PlaceTy { r: base, variant: None };
+    for &p in proj {
+        pt = project_in(tcx, Some(&mut *pool), pt, p)?;
+    }
+    Some(pt)
 }
 
 pub fn place_ty(tcx: &Tcx, base: Rty, proj: &[Proj]) -> Option<PlaceTy> {

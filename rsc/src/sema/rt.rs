@@ -238,6 +238,6 @@ pub fn fresh_regions(tcx: &crate::ty::Tcx, params: &[TyId], ret: TyId) -> Option
     if refs.is_empty() {
         None
     } else {
-        Some(crate::ty::SigRegions { count, refs, bounds: Vec::new(), elided: Vec::new(), param_bounds: Vec::new() })
+        Some(crate::ty::SigRegions { count, refs, bounds: Vec::new(), elided: Vec::new(), param_bounds: Vec::new(), self_ty: None })
     }
 }

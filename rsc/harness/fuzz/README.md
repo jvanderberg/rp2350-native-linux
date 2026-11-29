@@ -188,6 +188,14 @@ so the drops show which copy went); `P.clone()` of any readable place
 (locals, fields, through references) and, with `--m5`, a generic
 `dup<T: Clone>(&P)`, wherever a Drop value is made.
 
+`--heap` (with `--drop`): `String`, `Vec<T>` and `Box<T>` (T a scalar)
+join the Drop types, as locals, parameters, returns and H fields: built
+by `String::from`, `.to_string()`, `String::new()`, `vec![..]`,
+`vec![x; n]`, `Vec::new()` and `Box::new`, moved, cloned (with
+`--clone`), compared place to place (with `--eq`; `v == <temporary>` is
+an open rsc bug), `push`ed and `push_str`ed, measured (`len()`),
+dereferenced (`*b`) and printed with `{:?}`.
+
 `--eq`: some value structs get a hand-written `impl PartialEq` whose
 `eq` compares the first fields and whose overriding `ne` compares the
 last (so calling the wrong one shows), types without floats are `Eq`

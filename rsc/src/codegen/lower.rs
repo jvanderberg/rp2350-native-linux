@@ -75,6 +75,7 @@ use crate::ir::*;
 use crate::syntax::ast::Sp;
 use crate::ty::{DataDef, DataId, DataVal, FloatTy, FnId, FnKind, IntTy, TyId, TyKind, Tcx};
 
+mod facts;
 mod isel;
 mod lir;
 
@@ -1094,7 +1095,7 @@ impl<'c, 't> Fx<'c, 't> {
                 let (b, o, t) = self.addr_of(p, R2)?;
                 self.set_discr(t, *v, b, o)
             }
-            StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::FakeRead(_) | StmtKind::Ascribe(..) | StmtKind::AscribeCall { .. } | StmtKind::Nop => Ok(()),
+            StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::FakeRead(_) | StmtKind::Ascribe(..) | StmtKind::AscribeCall { .. } | StmtKind::AscribePlace(..) | StmtKind::Nop => Ok(()),
         }
     }
 

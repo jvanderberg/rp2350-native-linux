@@ -30,6 +30,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::facts::{Facts, Q};
 use super::lir::{AddrK, Base, Func, Lab, To, B2, I, V};
 use super::{
     elem_ty, elided, INLINE_COPY, err, forward_plan, hoist_plan, hoistable, is_cmp, is_pow2, op_ty, ovf_kind, place_ty, plain_local, pointee, same, use_counts, Cx, Ret,
@@ -199,6 +200,10 @@ struct Cold {
     loc: (u32, u32),
 }
 
+/// The label of a branch on overflow that [`Facts`] shows can't happen
+/// (`x + 1`, `x - c`: they go through `ovf_at` alone, which leaves it out).
+const NEVER: u32 = u32::MAX;
+
 /// How a checked operation reports overflow.
 #[derive(Clone, Copy)]
 enum Ovf {
@@ -243,6 +248,8 @@ struct Sel<'a, 't> {
     thread: Vec<Option<(Local, Bb, Bb)>>,
     /// per local: compared with 0 somewhere ([`zero_tested`])
     ztest: Vec<bool>,
+    /// the checks that can't fail
+    facts: Facts<'a>,
 }
 
 /// The locals that a statement compares with 0 (`t == 0`, `t != 0`) or a
@@ -391,6 +398,7 @@ pub fn select(cx: &mut Cx, body: &Body) -> R<Func> {
         hoist,
         thread,
         ztest: zero_tested(body),
+        facts: Facts::new(body),
     };
     for i in 0..s.ltys.len() {
         let ty = s.ltys[i];
@@ -1384,7 +1392,7 @@ impl<'a, 't> Sel<'a, 't> {
                 Pl::Mem { base, off, ty, .. } => self.set_discr(base, off, ty, *v),
                 Pl::Regs(_) => Ok(()),
             },
-            StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::FakeRead(_) | StmtKind::Ascribe(..) | StmtKind::AscribeCall { .. } | StmtKind::Nop => Ok(()),
+            StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::FakeRead(_) | StmtKind::Ascribe(..) | StmtKind::AscribeCall { .. } | StmtKind::AscribePlace(..) | StmtKind::Nop => Ok(()),
         }
     }
 
@@ -2116,7 +2124,9 @@ impl<'a, 't> Sel<'a, 't> {
     fn ovf_at(&mut self, c: Cond, ovf: Ovf) -> Option<V> {
         match ovf {
             Ovf::Branch(l) => {
-                self.push(I::Bc(c, l));
+                if l.0 != NEVER {
+                    self.push(I::Bc(c, l));
+                }
                 None
             }
             Ovf::Flag => {
@@ -2668,8 +2678,18 @@ impl<'a, 't> Sel<'a, 't> {
         match rv {
             Rvalue::CheckedBinOp(op, a, b) if !expected => {
                 let Some(k) = Self::assert_kind(msg) else { return Ok(false) };
+                // x + 1 or x - c, unsigned, that can't wrap: no branch
+                let t = self.op_ty(a)?;
+                let l = self.l(t);
+                let q = match (op, self.imm_of(b)) {
+                    (BinOp::Add, Some(1)) => Some(Q::NotMax(u64::MAX >> (64 - 8 * l.size))),
+                    (BinOp::Sub, Some(c)) => Some(Q::Ge(c as u64)),
+                    _ => None,
+                };
+                let at = self.body.blocks[i].stmts.len() - 1;
+                let never = q.is_some_and(|q| !l.signed() && self.facts.holds(i, at, a, q));
                 if self.fwd[i] {
-                    let cold = self.cold_ovf(k, span);
+                    let cold = if never { Lab(NEVER) } else { self.cold_ovf(k, span) };
                     let r = self.checked(*op, a, b, Ovf::Branch(cold))?;
                     let dt = self.place_ty(p)?;
                     let dl = self.l(dt);
@@ -2681,7 +2701,7 @@ impl<'a, 't> Sel<'a, 't> {
                 if *cp != flag {
                     return Ok(false);
                 }
-                let cold = self.cold_ovf(k, span);
+                let cold = if never { Lab(NEVER) } else { self.cold_ovf(k, span) };
                 let r = self.checked(*op, a, b, Ovf::Branch(cold))?;
                 let mut q = p.clone();
                 q.proj.push(Proj::Field(0));
@@ -2710,21 +2730,25 @@ impl<'a, 't> Sel<'a, 't> {
                 let dl = self.l(dt);
                 if let AssertKind::Bounds { len, index } = msg {
                     if *op == BinOp::Lt && expected && same(a, index) && same(b, len) && l.size <= 4 {
-                        let ra = self.reg(a)?;
-                        let (cold, rb) = match self.imm_of(b).filter(|&n| enc::test_imm_ok(Test::Cmp, n)) {
-                            Some(n) => {
-                                let loc = self.loc_of(span);
-                                let lab = self.f.lab();
-                                self.cold.push(Cold { lab, kind: Ck::BoundsK(ra, n), loc });
-                                (lab, B2::Imm(n))
-                            }
-                            None => {
-                                let rb = self.reg(b)?;
-                                (self.cold_bounds(ra, rb, span), B2::R(rb))
-                            }
-                        };
-                        self.push(I::Test { op: Test::Cmp, rn: ra, b: rb });
-                        self.push(I::Bc(Cond::Hs, cold));
+                        // (none if it can't fail)
+                        let at = self.body.blocks[i].stmts.len() - 1;
+                        if !self.facts.bound(b).is_some_and(|bd| self.facts.holds(i, at, a, Q::Lt(bd))) {
+                            let ra = self.reg(a)?;
+                            let (cold, rb) = match self.imm_of(b).filter(|&n| enc::test_imm_ok(Test::Cmp, n)) {
+                                Some(n) => {
+                                    let loc = self.loc_of(span);
+                                    let lab = self.f.lab();
+                                    self.cold.push(Cold { lab, kind: Ck::BoundsK(ra, n), loc });
+                                    (lab, B2::Imm(n))
+                                }
+                                None => {
+                                    let rb = self.reg(b)?;
+                                    (self.cold_bounds(ra, rb, span), B2::R(rb))
+                                }
+                            };
+                            self.push(I::Test { op: Test::Cmp, rn: ra, b: rb });
+                            self.push(I::Bc(Cond::Hs, cold));
+                        }
                         if copy && !self.elided[p.local.0 as usize] {
                             let o = self.v();
                             self.push(I::Imm { rd: o, v: 1 });

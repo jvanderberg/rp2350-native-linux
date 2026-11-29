@@ -694,7 +694,7 @@ impl Parser {
         let count = self.lifetimes.len() as u32;
         // Elided lifetimes are the unnamed ones.
         let elided = (1..=count).filter(|&l| self.lifetimes[l as usize - 1].is_empty()).collect();
-        (name, params, ret, SigRegions { count, refs, bounds, elided, param_bounds: Vec::new() }, line)
+        (name, params, ret, SigRegions { count, refs, bounds, elided, param_bounds: Vec::new(), self_ty: None }, line)
     }
 
     fn item_fn(&mut self) {
@@ -785,6 +785,18 @@ impl Parser {
             }
             self.expect(")");
             return StmtKind::Ascribe(l, slots);
+        }
+        if self.eat("AscribePlace") {
+            // `AscribePlace(_1.0, 0, 2, none)`: a place, then Ascribe's
+            // slots.
+            self.expect("(");
+            let p = self.place();
+            let mut slots = Vec::new();
+            while self.eat(",") {
+                slots.push(if self.eat("none") { u32::MAX } else { self.num() as u32 });
+            }
+            self.expect(")");
+            return StmtKind::AscribePlace(p, slots);
         }
         if self.eat("AscribeCall") {
             // `AscribeCall([none, 0], [[], [2]])`: the lifetimes written,

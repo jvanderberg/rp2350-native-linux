@@ -1005,6 +1005,9 @@ impl<'a> B<'a> {
                     return proj(&Place::local(l), Proj::Deref);
                 }
                 let bp = self.place_adj(base);
+                // an extended borrow's temporary is the base's, not the
+                // index's
+                self.ext_target = None;
                 let iop = self.operand(idx);
                 let usz = self.s.p.usize_;
                 let il = self.to_temp(iop, usz, self.sp(idx));
@@ -1236,6 +1239,8 @@ impl<'a> B<'a> {
     fn subslice(&mut self, e: ExprId, base: ExprId, idx: ExprId, bk: BorrowKind) -> (Operand, TyId) {
         let span = self.sp(e);
         let bp = self.place_adj(base);
+        // an extended borrow's temporary is the base's, not the bounds'
+        self.ext_target = None;
         let bt = self.place_ty(&bp);
         let p = self.s.p;
         let (is_str, el) = match *self.s.tcx.kind(bt) {
@@ -1536,17 +1541,20 @@ impl<'a> B<'a> {
             ExprKind::Ref(m, x) => {
                 let px = self.peel(x);
                 let bk = if m == ast::Mutability::Mut { BorrowKind::Mut } else { BorrowKind::Shared };
+                // an extending borrow's operand lives as long as the `let`'s
+                // block: the temporary at the root of the operand's place
+                // (rustc's `ET = *ET | ET[..] | ET.f | (ET) | rvalue`), so
+                // `&mut [(0, 0)][..]` and `&S { .. }.f` extend theirs too
+                let outer = self.ext_target;
+                self.ext_target = if self.ext.contains(&e) { Some(self.ext_depth) } else { None };
                 if let ExprKind::Index(base, idx) = self.ast[px].kind {
                     if matches!(self.ast[self.peel(idx)].kind, ExprKind::Range(..)) && self.t.adj(x) == Adjust::default() {
                         let (op, _) = self.subslice(px, base, idx, bk);
+                        self.ext_target = outer;
                         self.assign(dest, Rvalue::Use(op), span);
                         return;
                     }
                 }
-                // an extending borrow's operand lives as long as the `let`'s
-                // block
-                let outer = self.ext_target;
-                self.ext_target = if self.ext.contains(&e) { Some(self.ext_depth) } else { None };
                 let place = self.place_adj(x);
                 self.ext_target = outer;
                 self.assign(dest, Rvalue::Ref(bk, place), span);

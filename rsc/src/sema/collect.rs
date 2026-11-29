@@ -2234,7 +2234,9 @@ impl Sema {
             let self_slots = self_slots.to_vec();
             self.fninfo[f.0 as usize].lts = Some(alloc::boxed::Box::new(FnLts { names, self_slots }));
         }
-        Some(crate::ty::SigRegions { count, refs, bounds, elided, param_bounds })
+        // self_ty: sema fills it (E, from Lts.self_slots and the impl's
+        // self type)
+        Some(crate::ty::SigRegions { count, refs, bounds, elided, param_bounds, self_ty: None })
     }
 
     /// The `T: 'a` bounds of generics `g` (on the parameters and in `where`
