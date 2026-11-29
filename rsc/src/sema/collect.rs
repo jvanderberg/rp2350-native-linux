@@ -112,6 +112,13 @@ impl Sema {
             self.init_std(ast);
             root_scope
         };
+        // `#![allow(overflowing_literals)]`, last in its list (the only lint
+        // level rsc reads; an item's or block's `allow` is not, nor another
+        // spelling: a known divergence)
+        self.allow_lit_overflow = ast.list(pf.attrs).iter().any(|a| {
+            let t = self.lit_text(pf.file, a.sp);
+            t.starts_with(b"#![allow(") && t.ends_with(b"overflowing_literals)]")
+        });
         let mut pend = Pending::default();
         let items: Vec<ItemId> = ast.list(pf.items).to_vec();
         let a0 = self.tcx.adts.len();

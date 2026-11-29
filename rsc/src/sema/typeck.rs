@@ -473,7 +473,7 @@ impl<'a> Ck<'a> {
                 let v = lit::int_value(&text).unwrap_or(u128::MAX);
                 let max = consts::int_range(it).1 as u128;
                 let neg = self.neg_lits.contains(&e);
-                if v > max + neg as u128 {
+                if v > max + neg as u128 && !self.s.allow_lit_overflow {
                     let m = cat(&["literal out of range for `", int_name(it), "`"]);
                     self.err(self.ast[e].sp, "", m);
                 }

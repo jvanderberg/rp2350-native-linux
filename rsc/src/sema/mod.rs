@@ -472,6 +472,10 @@ pub struct Sema {
     /// Evaluating the consts no one used yet: 1, and 2 once one of them
     /// reached a form rsc doesn't support (reported only on a use).
     pub const_defer: u8,
+    /// The literal const evaluation is at is under a unary `-`.
+    pub const_neg: bool,
+    /// `#![allow(overflowing_literals)]`
+    pub allow_lit_overflow: bool,
     /// `std::cmp::PartialEq` and `Eq`.
     pub peq_trait: Option<u32>,
     pub eq_trait: Option<u32>,
@@ -616,6 +620,8 @@ impl Sema {
             from_trait: None,
             into_trait: None,
             const_defer: 0,
+            const_neg: false,
+            allow_lit_overflow: false,
             peq_trait: None,
             eq_trait: None,
             assoc_env: Vec::new(),

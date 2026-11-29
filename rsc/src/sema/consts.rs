@@ -193,8 +193,13 @@ impl Sema {
                     }
                 }
             }
-            ExprKind::Lit(l) => self.ev_lit(l, sp, cx, exp),
+            ExprKind::Lit(l) => {
+                let neg = core::mem::take(&mut self.const_neg);
+                self.ev_lit(l, sp, cx, exp, neg)
+            }
             ExprKind::Unary(op, x) => {
+                // `-128i8`: the literal may be one past the maximum
+                self.const_neg = op == AU::Neg && matches!(ast[x].kind, ExprKind::Lit(_));
                 let (v, t) = self.ev(ast, x, cx, exp)?;
                 match (op, v, self.kind(t).clone()) {
                     (AU::Neg, CVal::Int(v), TyKind::Int(it)) if it.signed() => {
@@ -498,7 +503,8 @@ impl Sema {
         alloc::vec![self.p.never; self.adtinfo[a.0 as usize].params as usize]
     }
 
-    fn ev_lit(&mut self, l: ast::Lit, sp: Sp, cx: &Cx, exp: Option<TyId>) -> Option<(CVal, TyId)> {
+    /// A literal's value; `neg`: under a unary `-`.
+    fn ev_lit(&mut self, l: ast::Lit, sp: Sp, cx: &Cx, exp: Option<TyId>, neg: bool) -> Option<(CVal, TyId)> {
         let text: Vec<u8> = self.lit_text(cx.file, sp).to_vec();
         let exp_kind = exp.filter(|t| !crate::sema::infer::is_var(*t)).map(|t| self.kind(t).clone());
         match l.kind {
@@ -522,11 +528,17 @@ impl Sema {
                         _ => IntTy::I32,
                     },
                 };
-                let v = lit::int_value(&text).unwrap_or(u128::MAX);
-                if v > int_range(it).1 as u128 + 1 {
-                    return self.cerr(cx, sp, "literal out of range");
+                let mut v = lit::int_value(&text).unwrap_or(u128::MAX) as i128;
+                // rustc's overflowing_literals (an error by default), as
+                // typeck's for a body's literals; allowed, the literal wraps
+                if v as u128 > int_range(it).1 as u128 + neg as u128 {
+                    if !self.allow_lit_overflow {
+                        self.error(cx.file, sp, None, cat(&["literal out of range for `", crate::sema::int_name(it), "`"]));
+                        return None;
+                    }
+                    v = wrap(v, it);
                 }
-                Some((CVal::Int(v as i128), self.int_of(it)))
+                Some((CVal::Int(v), self.int_of(it)))
             }
             LitKind::Float => {
                 let t = match (l.suffix, exp_kind) {
