@@ -104,7 +104,8 @@ def alive(pid):
 
 
 def remove_stale():
-    """rsc-fuzz-PID-* containers and WORK/fuzz-PID-* batch dirs whose fuzzer is gone (killed with -9, say)."""
+    """rsc-fuzz-PID-* containers and WORK/fuzz-PID-* batch, fuzz-PID-*-t retime and fuzz-std-PID
+    dirs whose fuzzer is gone (killed with -9, say)."""
     p = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}"], stdout=subprocess.PIPE, text=True)
     for name in p.stdout.split():
         m = re.match(r"rsc-fuzz-(\d+)-\d+$", name)
@@ -112,7 +113,7 @@ def remove_stale():
             subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if os.path.isdir(WORK):
         for name in os.listdir(WORK):
-            m = re.match(r"fuzz-(\d+)-\d+-\d+$", name)
+            m = re.match(r"fuzz-(?:std-)?(\d+)(?:-\d+-(?:\d+|t))?$", name)
             if m and not alive(int(m.group(1))):
                 shutil.rmtree(os.path.join(WORK, name), ignore_errors=True)
 
@@ -199,6 +200,7 @@ class Runner:
         if self.container:
             self.container.close()
             self.container = None
+        shutil.rmtree(self.std, ignore_errors=True)
 
     def _build(self, d, name, src, link_oracle, cand):
         p = os.path.join(d, "src", name + ".rs")
