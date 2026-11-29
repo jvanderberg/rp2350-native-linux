@@ -2,7 +2,9 @@
 //! (thumbv7m-none-eabi, link-arm.x), on raw system calls, as
 //! claude-remote/ is. Built by rsc/build.sh:
 //!
-//!   cargo build --release --target thumbv7m-none-eabi --features board --bin rsc
+//!   cargo build --release --target thumbv7m-none-eabi --no-default-features --features board --bin rsc
+//!
+//! It has no lowering v0 (`-Z regalloc=off` is a host option: Cargo.toml).
 //!
 //! Owner: the infra workstream (rsc/README.md).
 

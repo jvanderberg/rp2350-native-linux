@@ -1253,6 +1253,11 @@ pub(crate) fn programs() -> Vec<Prog> {
     alloc::vec![hello(), ints(), overflow(), bounds(), loops(), calls(), more(), spill(), constidx(), drops(), step4(), statics()]
 }
 
+/// Whether this build has lowering v0 (the `v0` feature; never the board's).
+const V0: bool = cfg!(all(feature = "v0", not(feature = "board")));
+/// The lowerings to test, as `CgOpts::regalloc`: the LIR, and v0 when built.
+const LOWERINGS: &[bool] = if V0 { &[true, false] } else { &[true] };
+
 #[test]
 fn lower_programs() {
     let out = std::env::var_os("RSC_LOWER_OUT").map(std::path::PathBuf::from);
@@ -1261,6 +1266,9 @@ fn lower_programs() {
     }
     // each program through the LIR (NAME) and through v0 (NAME-ra0)
     for (ra, suffix) in [(true, ""), (false, "-ra0")] {
+        if !ra && !V0 {
+            continue;
+        }
         for mut p in programs() {
             let src = p.c.src.clone();
             let opts = CgOpts { regalloc: ra, lib: false };
@@ -1341,7 +1349,9 @@ fn fake_borrow_no_code() {
         compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: ra, lib: false }).unwrap().1.text
     };
     assert_eq!(text(true, true), text(false, true));
-    assert_eq!(text(true, false), text(false, false));
+    if V0 {
+        assert_eq!(text(true, false), text(false, false));
+    }
 }
 
 /// A generic fn (generics > 0) has no symbol and needs no body; a call
@@ -1349,7 +1359,7 @@ fn fake_borrow_no_code() {
 /// lowerings.
 #[test]
 fn generic_fn_no_code() {
-    for ra in [true, false] {
+    for &ra in LOWERINGS {
         for (call, addr) in [(false, false), (true, false), (false, true)] {
             let mut c = Crate::new("fn main() {}\n");
             let i32t = c.int(IntTy::I32);
@@ -1408,7 +1418,7 @@ fn foreign_fn_rust_abi() {
         let src = c.src.clone();
         compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: ra, lib: false }).unwrap().0
     };
-    for ra in [true, false] {
+    for &ra in LOWERINGS {
         let fo = obj(FnKind::Foreign, ra);
         if let Some(d) = std::env::var_os("RSC_FOREIGN_OUT") {
             std::fs::write(std::path::Path::new(&d).join(format!("foreign-{ra}.o")), &fo).unwrap();
@@ -1432,7 +1442,7 @@ fn foreign_fn_rust_abi() {
 #[test]
 fn symbols_only_when_used() {
     use super::testutil::Elf;
-    for ra in [true, false] {
+    for &ra in LOWERINGS {
         for call_local in [false, true] {
             let mut c = Crate::new("fn main() {}\n");
             let (unit, i32t) = (c.unit(), c.int(IntTy::I32));
@@ -1522,6 +1532,9 @@ fn lib_object_globals() {
 fn session_stream() {
     let out = std::env::var_os("RSC_LOWER_OUT").map(std::path::PathBuf::from);
     for (ra, name) in [(true, "stream"), (false, "stream-ra0")] {
+        if !ra && !V0 {
+            continue;
+        }
         let mut c = Crate::new("fn main() {}\n");
         let (unit, i32t) = (c.unit(), c.int(IntTy::I32));
         let fi32 = c.fmt_i32;
@@ -1632,7 +1645,7 @@ fn box_deref_is_its_pointer() {
         let obj = compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: ra, lib: false }).unwrap_or_else(|e| panic!("boxed {boxed}, regalloc {ra}: {e}")).0;
         Elf::parse(&obj).section(".text").to_vec()
     };
-    for ra in [true, false] {
+    for &ra in LOWERINGS {
         let (b, r) = (text(true, ra), text(false, ra));
         assert!(!b.is_empty());
         assert_eq!(b, r, "regalloc {ra}: a Box deref differs from a raw pointer's");
@@ -1646,7 +1659,7 @@ fn box_deref_is_its_pointer() {
 fn mulo_from_rsrt() {
     use super::testutil::Elf;
     for (regalloc, signed) in [(true, false), (true, true), (false, false), (false, true)] {
-        if !regalloc && !cfg!(feature = "v0") {
+        if !regalloc && !V0 {
             continue;
         }
         let mut c = Crate::new("fn main() {}\n");

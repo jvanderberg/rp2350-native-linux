@@ -33,7 +33,7 @@ const USAGE: &str = "usage: rsc [OPTIONS] INPUT.rs
   -Z time-passes          pass times and peak memory, to stderr
   -Z spawn -- PROG ARG..  run PROG, wait, report its status (a test of spawn)
   -Z alloc-stress         exercise the allocator, check it, report (a test)
-  -Z regalloc=off         lowering v0: every local in a frame slot (the reference)
+  -Z regalloc=off         lowering v0: every local in a frame slot (the reference; host only)
   -V, --version
   -h, --help
 ";

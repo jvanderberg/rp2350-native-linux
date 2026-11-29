@@ -4,7 +4,8 @@
 //! relocatable object. Each body goes through the LIR ([`isel`],
 //! [`lir`]: virtual registers and a linear-scan allocator), or with
 //! `-Z regalloc=off` through lowering v0 below, the reference path (and
-//! the fallback for anything the LIR declines).
+//! the fallback for anything the LIR declines). v0 is the `v0` feature,
+//! host only: the board build leaves it out (Cargo.toml).
 //!
 //! # Lowering v0
 //!
@@ -65,20 +66,20 @@ use alloc::vec::Vec;
 use crate::codegen::elf::{Bind, Obj, Sec};
 use crate::codegen::layout::{Class, Layouts};
 use crate::codegen::regalloc::{stmt_events, successors, term_events, Ev};
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 use crate::codegen::thumb::asm::{Asm, Label};
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 use crate::codegen::thumb::enc::{self, Addr, Dp, Ext, Mem, Mull, Test};
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 use crate::codegen::thumb::frame::Frame;
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 use crate::codegen::thumb::{Cond, Flags, Op2, Reg};
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 use crate::codegen::thumb::{Shift, ShiftKind};
 use crate::codegen::Sym;
 use crate::diag::FileId;
 use crate::ir::*;
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 use crate::syntax::ast::Sp;
 use crate::ty::{DataDef, DataId, DataVal, FloatTy, FnId, FnKind, IntTy, TyId, TyKind, Tcx};
 
@@ -89,21 +90,21 @@ mod lir;
 type R<T> = Result<T, String>;
 
 // lowering v0's registers
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 const R0: Reg = Reg::R0;
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 const R1: Reg = Reg::R1;
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 const R2: Reg = Reg::R2;
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 const R3: Reg = Reg::R3;
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 const R12: Reg = Reg::R12;
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 const LR: Reg = Reg::LR;
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 const SP: Reg = Reg::SP;
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 const ANY: Flags = Flags::Any;
 
 /// Copies of more bytes than this call memcpy.
@@ -584,14 +585,14 @@ fn place_ty(cx: &mut Cx, body: &Body, p: &Place) -> R<TyId> {
 
 /// How an overflow is reported: a branch to a cold block, or the flag
 /// materialized in r3.
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 #[derive(Clone, Copy)]
 enum Ovf {
     Branch(Label),
     Flag,
 }
 
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 enum ColdKind {
     /// r0 = index, r1 = len already
     Bounds,
@@ -600,7 +601,7 @@ enum ColdKind {
     Overflow(u32),
 }
 
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 struct Cold {
     label: Label,
     kind: ColdKind,
@@ -608,7 +609,7 @@ struct Cold {
 }
 
 /// One function being lowered.
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 struct Fx<'c, 't> {
     cx: &'c mut Cx<'t>,
     body: &'c Body,
@@ -634,7 +635,7 @@ struct Fx<'c, 't> {
 }
 
 /// A constant's value in words.
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 enum CVal {
     None,
     Words(u32, u32),
@@ -666,7 +667,7 @@ fn ovf_kind(op: BinOp) -> u32 {
     }
 }
 
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 fn reg(n: u8) -> Reg {
     Reg(n)
 }
@@ -684,7 +685,7 @@ fn plain_local(op: &Operand) -> Option<Local> {
 }
 
 /// The operand's second register, or a junk one when it has none.
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 fn hi_or(locs: &[WLoc], w: usize) -> Reg {
     match locs.get(w) {
         Some(WLoc::Reg(r)) => reg(*r),
@@ -692,7 +693,7 @@ fn hi_or(locs: &[WLoc], w: usize) -> Reg {
     }
 }
 
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 impl<'c, 't> Fx<'c, 't> {
     // ------------------------------------------------------------------
     // memory helpers
@@ -2488,7 +2489,7 @@ fn use_counts(body: &Body) -> Vec<u32> {
 /// B's only predecessor this block and B starting `z = t.0`, t used
 /// nowhere else, becomes `z = CheckedOp(a, b); assert -> B` (B without
 /// its first statement). The flags: which blocks were rewritten.
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 fn forward_checked(body: &mut Body, uses: &[u32]) -> Vec<bool> {
     let plan = forward_plan(body, uses);
     for (i, f) in plan.iter().enumerate() {
@@ -2667,7 +2668,7 @@ fn hoist_plan(cx: &mut Cx, body: &Body) -> Vec<(Const, u32)> {
 }
 
 /// Lower one body to code (lowering v0).
-#[cfg(feature = "v0")]
+#[cfg(all(feature = "v0", not(feature = "board")))]
 fn lower_body(cx: &mut Cx, body: &Body) -> R<crate::codegen::thumb::asm::Code> {
     let mut body = body.clone();
     let uses0 = use_counts(&body);
@@ -2783,7 +2784,7 @@ impl Default for CgOpts {
 /// Lower one body through the LIR: None when it isn't handled yet.
 /// Lowering v0 is left out of this build (no `v0` feature): what would
 /// use it (`-Z regalloc=off`, a body the LIR doesn't take) is an error.
-#[cfg(not(feature = "v0"))]
+#[cfg(not(all(feature = "v0", not(feature = "board"))))]
 fn lower_body(_: &mut Cx, _: &Body) -> R<crate::codegen::thumb::asm::Code> {
     Err(err("lowering v0 (-Z regalloc=off) is not in this build"))
 }
