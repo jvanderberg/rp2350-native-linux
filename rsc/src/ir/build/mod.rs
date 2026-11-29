@@ -1988,7 +1988,17 @@ impl<'a> B<'a> {
         self.push_scope();
         let ty = self.ety(init);
         let place = if crate::sema::typeck::is_place(self.ast, init) {
-            self.place_adj(init)
+            let p = self.place_adj(init);
+            // `let _ = PLACE;` binds nothing but mentions the place (rustc's
+            // PlaceMention): a use, which keeps its borrows alive
+            let mut q = pat;
+            while let PatKind::Paren(x) = self.ast[q].kind {
+                q = x;
+            }
+            if matches!(self.ast[q].kind, PatKind::Wild) {
+                self.stmt(StmtKind_::FakeRead(p.clone()), span);
+            }
+            p
         } else {
             // a pattern with `ref` bindings extends the initializer's value
             // to the block (rustc's extending patterns)
