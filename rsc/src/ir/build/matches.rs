@@ -428,7 +428,11 @@ impl<'a> B<'a> {
                 }
             }
             LitKind::Int | LitKind::Float => {
-                let f = lit::float_value(&text, l.suffix);
+                // an f32 pattern is rounded once, to f32
+                let f = match self.s.tcx.kind(self.ety(e)) {
+                    TyKind::Float(FloatTy::F32) => lit::float_value_f32(&text, l.suffix) as f64,
+                    _ => lit::float_value(&text, l.suffix),
+                };
                 Head::Float(if neg { -f } else { f })
             }
             LitKind::Bool(b) => Head::Range(b as i128, b as i128),
