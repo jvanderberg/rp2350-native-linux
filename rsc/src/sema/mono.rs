@@ -196,7 +196,7 @@ impl Sema {
         }
         let mut calls: Vec<(usize, FnId, Vec<TyId>)> = Vec::new();
         for (bi, bl) in b.blocks.iter_mut().enumerate() {
-            bl.stmts.retain(|s| !matches!(s.kind, StmtKind::Ascribe(..)));
+            bl.stmts.retain(|s| !matches!(s.kind, StmtKind::Ascribe(..) | StmtKind::AscribeCall { .. }));
             for s in bl.stmts.iter_mut() {
                 if let StmtKind::Assign(_, rv) = &mut s.kind {
                     subst_rvalue(tcx, rv, args);

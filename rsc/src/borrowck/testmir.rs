@@ -193,6 +193,17 @@ impl Parser {
             t => panic!("testmir: expected a number at line {}, found {:?}", self.line(), t),
         }
     }
+    /// `[none, 0, 2]`: regions in Ascribe's encoding.
+    fn region_list(&mut self) -> Vec<u32> {
+        self.expect("[");
+        let mut v = Vec::new();
+        while !self.eat("]") {
+            v.push(if self.eat("none") { u32::MAX } else { self.num() as u32 });
+            self.eat(",");
+        }
+        v
+    }
+
     fn local_tok(&mut self) -> Local {
         let s = self.ident();
         assert!(s.starts_with('_'), "testmir: expected a local, found {}", s);
@@ -774,6 +785,21 @@ impl Parser {
             }
             self.expect(")");
             return StmtKind::Ascribe(l, slots);
+        }
+        if self.eat("AscribeCall") {
+            // `AscribeCall([none, 0], [[], [2]])`: the lifetimes written,
+            // then each type argument's region slots, as Ascribe's.
+            self.expect("(");
+            let lts = self.region_list();
+            self.expect(",");
+            self.expect("[");
+            let mut targs = Vec::new();
+            while !self.eat("]") {
+                targs.push(self.region_list());
+                self.eat(",");
+            }
+            self.expect(")");
+            return StmtKind::AscribeCall { lts, targs };
         }
         if self.eat("nop") {
             return StmtKind::Nop;
