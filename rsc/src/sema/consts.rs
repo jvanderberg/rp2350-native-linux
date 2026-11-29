@@ -517,7 +517,7 @@ impl Sema {
                 }
             }
         }
-        alloc::vec![self.p.never; self.adtinfo[a.0 as usize].params as usize]
+        alloc::vec![self.p.never; self.tcx.adts[a.0 as usize].generics as usize]
     }
 
     /// A literal's value; `neg`: under a unary `-`.
