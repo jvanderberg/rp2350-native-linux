@@ -189,6 +189,8 @@ enum Value {
 enum Ck {
     Ovf(u32),
     Bounds(V, V),
+    /// a constant length: made in the cold block, not kept live
+    BoundsK(V, u32),
 }
 
 struct Cold {
@@ -235,6 +237,48 @@ struct Sel<'a, 't> {
     skip: Vec<bool>,
     /// hoisted constants and their pseudo-locals
     hoist: Vec<(Const, usize)>,
+    /// per block: a switch on a bool that only its predecessors' last
+    /// statements define ([`thread_plan`]): (the bool, where true goes,
+    /// where false goes)
+    thread: Vec<Option<(Local, Bb, Bb)>>,
+}
+
+/// The blocks that are just `switchInt(t)` on a bool t whose every
+/// definition is the last statement of a block that goes to it (`&&`,
+/// `||`, a condition's `if`): such a block's predecessor can branch to
+/// the switch's targets itself (its compare's flags, its constant), and t
+/// needn't be made.
+fn thread_plan(cx: &Cx, body: &Body, uses: &[u32]) -> Vec<Option<(Local, Bb, Bb)>> {
+    let nb = body.blocks.len();
+    let mut defs = vec![0u32; nb];
+    for b in &body.blocks {
+        let TermKind::Goto(to) = b.term.kind else { continue };
+        let Some(Stmt { kind: StmtKind::Assign(p, _), .. }) = b.stmts.last() else { continue };
+        let Some(sb) = body.blocks.get(to.0 as usize) else { continue };
+        if let TermKind::SwitchInt { discr, .. } = &sb.term.kind {
+            if p.proj.is_empty() && plain_local(discr) == Some(p.local) {
+                defs[to.0 as usize] += 1;
+            }
+        }
+    }
+    let mut t = vec![None; nb];
+    for (i, b) in body.blocks.iter().enumerate() {
+        if !b.stmts.is_empty() || defs[i] == 0 {
+            continue;
+        }
+        let TermKind::SwitchInt { discr, targets, otherwise } = &b.term.kind else { continue };
+        let Some(l) = plain_local(discr) else { continue };
+        let Some(d) = body.locals.get(l.0 as usize) else { continue };
+        if !matches!(cx.tcx.kind(d.ty), TyKind::Bool) || targets.len() != 1 || uses[l.0 as usize] != defs[i] + 1 {
+            continue;
+        }
+        t[i] = match targets[0] {
+            (0, f) => Some((l, *otherwise, f)),
+            (1, tb) => Some((l, tb, *otherwise)),
+            _ => None,
+        };
+    }
+    t
 }
 
 /// Locals whose own memory is referenced: a `Ref` or `Subslice` of a
@@ -296,6 +340,7 @@ pub fn select(cx: &mut Cx, body: &Body) -> R<Func> {
         konst.push(Some(c));
         uses.push(n);
     }
+    let thread = thread_plan(cx, body, &uses);
     let mut el = elided(cx, body, &uses, &fwd)?;
     el.resize(ltys.len(), false);
     let ret_ty = body.locals.first().ok_or_else(|| err("a body without a return place"))?.ty;
@@ -319,6 +364,7 @@ pub fn select(cx: &mut Cx, body: &Body) -> R<Func> {
         fdest,
         skip,
         hoist,
+        thread,
     };
     for i in 0..s.ltys.len() {
         let ty = s.ltys[i];
@@ -1848,6 +1894,22 @@ impl<'a, 't> Sel<'a, 't> {
                 self.push(I::Mul { rd, rn: ra, rm: rb });
                 norm = true;
             }
+            // unsigned, by a power of two: a shift, a mask
+            BinOp::Div | BinOp::Rem if !s && self.imm_of(b).is_some_and(is_pow2) => {
+                let n = self.imm_of(b).unwrap_or(1);
+                let ra = self.reg(a)?;
+                if op == BinOp::Div && n == 1 {
+                    self.push(I::Copy { rd, rs: ra });
+                } else if op == BinOp::Div {
+                    self.push(I::Shift { k: ShiftKind::Lsr, s: false, rd, rm: ra, n: n.trailing_zeros() as u8 });
+                } else if enc::dp_imm_ok(Dp::And, Flags::Keep, n - 1) {
+                    self.push(I::Dp { op: Dp::And, s: false, rd, rn: ra, b: B2::Imm(n - 1) });
+                } else {
+                    let m = self.v();
+                    self.push(I::Imm { rd: m, v: n - 1 });
+                    self.push(I::Dp { op: Dp::And, s: false, rd, rn: ra, b: B2::R(m) });
+                }
+            }
             BinOp::Div | BinOp::Rem => {
                 let ra = self.reg(a)?;
                 let rb = self.reg(b)?;
@@ -2097,6 +2159,33 @@ impl<'a, 't> Sel<'a, 't> {
                     (_, true) => ShiftKind::Asr,
                     _ => ShiftKind::Lsr,
                 };
+                // a constant amount below the width: no check, no mask
+                if let Some(n) = self.imm_of(b).filter(|&n| n < bits) {
+                    let flag = match ovf {
+                        Ovf::Branch(_) => None,
+                        Ovf::Flag => {
+                            let z = self.v();
+                            self.push(I::Imm { rd: z, v: 0 });
+                            Some(z)
+                        }
+                    };
+                    if size <= 4 {
+                        let ra = self.reg(a)?;
+                        let rd = self.v();
+                        if n == 0 {
+                            self.push(I::Copy { rd, rs: ra });
+                        } else {
+                            self.push(I::Shift { k, s: false, rd, rm: ra, n: n as u8 });
+                        }
+                        if k == ShiftKind::Lsl {
+                            self.norm(rd, t);
+                        }
+                        return Ok(Res { lo: rd, hi: rd, flag });
+                    }
+                    let (a0, a1) = self.reg2(a)?;
+                    let (lo, hi) = self.shift64_const(k, a0, a1, n);
+                    return Ok(Res { lo, hi, flag });
+                }
                 let (b0, b1) = self.reg2(b)?;
                 // the amount's check first
                 let flag = match ovf {
@@ -2414,6 +2503,13 @@ impl<'a, 't> Sel<'a, 't> {
                         self.assign(p, rv)?;
                         return self.term(&blk.term);
                     }
+                    TermKind::Goto(to) if fdest.is_none() => {
+                        if let Some((t, yes, no)) = self.thread[to.0 as usize] {
+                            if p.proj.is_empty() && p.local == t && self.threaded(init, rv, yes, no)? {
+                                return Ok(());
+                            }
+                        }
+                    }
                     TermKind::SwitchInt { discr, targets, otherwise } => {
                         if let Some((hit, miss)) = self.cmp_switch(p, rv, discr, targets, *otherwise)? {
                             for s in init {
@@ -2446,6 +2542,48 @@ impl<'a, 't> Sel<'a, 't> {
             }
         }
         self.term(&blk.term)
+    }
+
+    /// A block ending `t = rv; goto S` with S a threaded switch on t
+    /// ([`thread_plan`]): the statements before, then branches to S's
+    /// targets on rv itself. False (nothing emitted) for an rv it can't
+    /// branch on: then t is made and S tests it.
+    fn threaded(&mut self, init: &[Stmt], rv: &Rvalue, yes: Bb, no: Bb) -> R<bool> {
+        match rv {
+            Rvalue::Use(_) => {}
+            Rvalue::BinOp(op, a, _) if is_cmp(*op) => {
+                let t = self.op_ty(a)?;
+                if self.l(t).float.is_some() {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
+        }
+        for s in init {
+            self.stmt(s)?;
+        }
+        let (y, n) = (self.lab(yes)?, self.lab(no)?);
+        let c = match rv {
+            Rvalue::BinOp(op, a, b) => match self.compare(*op, a, b)? {
+                CmpRes::Cond(c) => c,
+                CmpRes::Val(_) => return Err(err("lir: a threaded float compare")),
+            },
+            Rvalue::Use(op) => match self.imm_of(op) {
+                Some(v) => {
+                    self.push(I::B(if v != 0 { y } else { n }));
+                    return Ok(true);
+                }
+                None => {
+                    let r = self.reg(op)?;
+                    self.push(I::Test { op: Test::Cmp, rn: r, b: B2::Imm(0) });
+                    Cond::Ne
+                }
+            },
+            _ => return Err(err("lir: threading")),
+        };
+        self.push(I::Bc(c, y));
+        self.push(I::B(n));
+        Ok(true)
     }
 
     fn cmp_switch(&mut self, p: &Place, rv: &Rvalue, discr: &Operand, targets: &[(u64, Bb)], otherwise: Bb) -> R<Option<(Bb, Bb)>> {
@@ -2516,9 +2654,19 @@ impl<'a, 't> Sel<'a, 't> {
                 if let AssertKind::Bounds { len, index } = msg {
                     if *op == BinOp::Lt && expected && same(a, index) && same(b, len) && l.size <= 4 {
                         let ra = self.reg(a)?;
-                        let rb = self.reg(b)?;
-                        let cold = self.cold_bounds(ra, rb, span);
-                        self.push(I::Test { op: Test::Cmp, rn: ra, b: B2::R(rb) });
+                        let (cold, rb) = match self.imm_of(b).filter(|&n| enc::test_imm_ok(Test::Cmp, n)) {
+                            Some(n) => {
+                                let loc = self.loc_of(span);
+                                let lab = self.f.lab();
+                                self.cold.push(Cold { lab, kind: Ck::BoundsK(ra, n), loc });
+                                (lab, B2::Imm(n))
+                            }
+                            None => {
+                                let rb = self.reg(b)?;
+                                (self.cold_bounds(ra, rb, span), B2::R(rb))
+                            }
+                        };
+                        self.push(I::Test { op: Test::Cmp, rn: ra, b: rb });
                         self.push(I::Bc(Cond::Hs, cold));
                         if copy && !self.elided[p.local.0 as usize] {
                             let o = self.v();
@@ -2841,6 +2989,12 @@ impl<'a, 't> Sel<'a, 't> {
                 Ck::Bounds(i, l) => {
                     self.push(I::Copy { rd: V(0), rs: i });
                     self.push(I::Copy { rd: V(1), rs: l });
+                    self.push(I::Addr { rd: V(2), a: AddrK::Loc(c.loc.0, c.loc.1) });
+                    self.push(I::Call { to: To::Ext("rs_panic_bounds"), uses: 0b111, noret: true });
+                }
+                Ck::BoundsK(i, n) => {
+                    self.push(I::Copy { rd: V(0), rs: i });
+                    self.push(I::Imm { rd: V(1), v: n });
                     self.push(I::Addr { rd: V(2), a: AddrK::Loc(c.loc.0, c.loc.1) });
                     self.push(I::Call { to: To::Ext("rs_panic_bounds"), uses: 0b111, noret: true });
                 }
