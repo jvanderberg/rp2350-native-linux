@@ -2095,3 +2095,11 @@ fn assoc_type_bounds() {
     let plain = "trait It { type Item; fn next(&mut self) -> Option<Self::Item>; }\ntrait Src { type I: It; fn src(&self) -> Self::I; }\nfn n<S: Src>(s: &S) -> bool { s.src().next().is_some() }\nfn main() {}";
     assert!(codes(plain).is_empty(), "{:?}", codes(plain));
 }
+
+/// A trait's supertraits named before their headers (G8): an `Rhs = Self`
+/// default and an associated type are known from the start.
+#[test]
+fn trait_header_order() {
+    let src = "pub trait Step: Copy + Le + Src {}\npub trait Le<Rhs = Self> { fn le_(&self, o: &Rhs) -> bool; }\npub trait Src { type Item; fn get(&self) -> Self::Item; }\nimpl Le for u32 { fn le_(&self, o: &u32) -> bool { *self <= *o } }\nimpl Src for u32 { type Item = u8; fn get(&self) -> u8 { *self as u8 } }\nimpl Step for u32 {}\nfn lt<T: Step>(a: T, b: T) -> bool { a.le_(&b) }\nfn g<T: Step>(a: T) -> T::Item { a.get() }\nfn main() { lt(1u32, 2); g(3u32); }";
+    assert!(codes(src).is_empty(), "{:?}", codes(src));
+}

@@ -586,6 +586,26 @@ impl Sema {
         for &(it, a, sc) in core::mem::take(&mut pend.adts).iter() {
             self.adt_header(ast, it, a, sc);
         }
+        // each trait's parameter count, `= Self` defaults and associated
+        // type names first: other traits' headers may name it (a std
+        // file's `trait Step: PartialOrd`, before cmp's header)
+        for &(it, t, ..) in pend.traits.iter() {
+            let ItemKind::Trait(td) = ast[it].kind else { continue };
+            let td = ast[td];
+            let (mut d, mut defs) = (0u32, 0u64);
+            for gp in ast.list(ast.generics(td.generics).params) {
+                let ast::GenericParamKind::Type(_, def) = gp.kind else { continue };
+                let is_self = def.is_some_and(|d| matches!(ast[d].kind, ast::TyKind::Path(p) if { let s = ast.list(ast[p].segs); s.len() == 1 && s[0].name == sym::SELF_UPPER }));
+                if is_self && d < 64 {
+                    defs |= 1u64 << d;
+                }
+                d += 1;
+            }
+            let assoc: Vec<Sym> = ast.list(td.items).iter().filter(|&&x| matches!(ast[x].kind, ItemKind::TypeAlias(_))).map(|&x| ast[x].name.unwrap_or(sym::UNDERSCORE)).collect();
+            let ti = &mut self.traits[t as usize];
+            (ti.declared, ti.generics, ti.self_defaults, ti.own_assoc) = (d, d + assoc.len() as u32, defs, assoc.len() as u32);
+            ti.assoc = assoc;
+        }
         for (it, t, sc, prefix) in core::mem::take(&mut pend.traits).into_iter() {
             self.trait_header(ast, it, t, sc, &prefix, pend);
         }
@@ -1490,16 +1510,12 @@ impl Sema {
             let p = self.ty(TyKind::Param(1 + n + k as u32));
             self.assoc_env.push((tsc, self_t, a, p));
         }
+        // (the `= Self` defaults: set before the headers)
         let mut i = 0u32;
         for gp in ast.list(ast.generics(td.generics).params) {
             let ast::GenericParamKind::Type(_, def) = gp.kind else { continue };
-            if let Some(d) = def {
-                let is_self = matches!(ast[d].kind, ast::TyKind::Path(p) if { let s = ast.list(ast[p].segs); s.len() == 1 && s[0].name == sym::SELF_UPPER });
-                if is_self && i < 64 {
-                    self.traits[t as usize].self_defaults |= 1u64 << i;
-                } else {
-                    self.unsupported(file, gp.sp, "a default type parameter other than `Self`");
-                }
+            if def.is_some() && (i >= 64 || self.traits[t as usize].self_defaults & (1u64 << i) == 0) {
+                self.unsupported(file, gp.sp, "a default type parameter other than `Self`");
             }
             i += 1;
         }
