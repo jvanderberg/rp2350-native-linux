@@ -447,6 +447,10 @@ S
 # terminal type of what /dev/console is: the HDMI display (the kernel's
 # last console= is tty0 when the USB port takes keyboards, boot/src/fdt.rs)
 # is a Linux VT, "linux"; the USB console is an xterm.
+# On the HDMI display the login runs in glassterm (extras/glassterm: 256
+# colours), on console 1, in place of this script (no shell left waiting).
+# If it can't start it leaves /run/glassterm.failed, and init's next run of
+# this script is the plain getty.
 cat > "$T/sbin/console-getty" <<'S'
 #!/bin/sh
 t=xterm-256color
@@ -457,6 +461,9 @@ for a in $cmdline; do
     console=*) t=xterm-256color ;;
   esac
 done
+if [ $t = linux ] && [ -e /dev/glass ] && [ -x /usr/bin/glassterm ] && [ ! -e /run/glassterm.failed ]; then
+  exec /usr/bin/glassterm -c 1 -F /run/glassterm.failed -e /bin/login
+fi
 exec /sbin/getty -L console 0 "$t"
 S
 chmod 755 "$T/sbin/console-getty"

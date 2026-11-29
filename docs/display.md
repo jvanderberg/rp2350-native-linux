@@ -2,16 +2,20 @@
 
 > **Partly tested.** The display has run on a board with a DVI Sock, seen
 > through a USB HDMI capture card: every mode below, the VT's colours,
-> cursor and fonts. The USB keyboards have run only in host tests (`cargo
-> test -p usbhost`): nothing has been typed on yet.
+> cursor and fonts; glassterm's 256 colours in 1280x720 at 30 Hz. A USB
+> keyboard has driven `mc` on the board; the rest of the keyboard support
+> has run only in host tests (`cargo test -p usbhost`).
 
 The board can be a glass terminal: a text console on an HDMI (DVI) monitor,
 typed on with USB keyboards. Setup turns both on. The text is a grid of
-character cells that Linux's console writes into SRAM; core 1 turns it
-into scanlines eight at a time while the DMA sends finished lines to the
+character cells that Linux writes into SRAM, each a glyph and one of 256
+colour pairs. Core 1 turns each line into a few words for a PIO state
+machine, which makes the line's pixels, and the DMA sends them to the
 RP2350's HSTX, which serialises them as TMDS on GP12–GP19. There is no
-framebuffer: the grid, its font and two rings of eight scanlines fit in
-64 KiB.
+framebuffer: the grid, its font, the pairs and the PIO's words fit in
+64 KiB. The board boots into glassterm on the display
+([`extras/glassterm`](../extras/glassterm/README.md)), a terminal with 256
+colours; the kernel's console itself has 16.
 
 ## Wiring
 
@@ -75,11 +79,17 @@ Wi-Fi band; the board's usual 348 MHz has (2436 MHz, channel 6), and with
 the display running at it the radio couldn't find its network. A test
 (`glass::mode`, `clear_of_wifi`) keeps new modes out of the band.
 
-Colour is RGB332 (eight levels of red and green, four of blue), each
-channel's bits at the top of its 8: the brightest white is (224, 224, 192)
-and VGA's light grey (160, 160, 192), each VGA colour rounded to the
-nearest. There are 16 background colours, as with fbcon: the VT puts a
-bright background in the attribute's blink bit, so text doesn't blink.
+Colour is RGB565. Each cell names one of 256 pairs (a foreground and a
+background), so any colour can be on any other, 256 combinations on the
+screen at a time. The kernel's console makes the pairs its VGA attributes
+(16 colours, 16 backgrounds as with fbcon: the VT puts a bright background
+in the attribute's blink bit, so text doesn't blink), each colour rounded
+to RGB332 levels with the low bits zero: the brightest white is (224, 224,
+192) and VGA's light grey (160, 160, 192). The HDMI lines radiate into the
+Wi-Fi band, and how much depends on what they carry: a screen full of bright
+text cut the radio's throughput to about a quarter, and RGB565 with its low
+bits set (from RGB332) more than with them zero. glassterm uses the full
+RGB565 palette.
 
 After two boots in a row that don't reach Linux's init, the stub runs at
 the stock 150 MHz and the display stays off (no mode runs at that speed).
@@ -159,59 +169,63 @@ and TER16x32. `glassfont NAME` writes
 `/home/glassfont`, which `S01glass` sets again at boot; the kernel
 command line can name one too (`rp2350_glass.font=10x18`).
 
-A font whose width is a multiple of 4 (8x8, 8x16, 12x22, 16x32) is drawn
-four pixels to a store, a cell at a time; the others (6x10, 7x14, 10x18)
-are packed into a bit stream first, which costs about twice as much per
-pixel. Core 1 has to draw each block of eight lines while the DMA sends the
-eight before it; measured on a board (µs per block, against the time the
-DMA takes):
-
-| Mode | 8x16 | 6x10, 7x14, 10x18 (estimate) | DMA |
-|---|---|---|---|
-| 640x480 at 60 Hz | 69 | about 140 | 254 |
-| 1024x768 at 60 Hz | 108 | about 216 | 165 |
-| 1280x720 at 60 Hz | 135 | about 270 | 178 |
-| 1280x720 at 30 Hz | 136 | about 270 | 356 |
-
-So the narrow and odd fonts suit 640x480, 848x480 and 1280x720 at 30 Hz,
-and not 1024x768 or 1280x720 at 60 Hz. A font too slow for its mode doesn't
-take core 1 over (its loop runs the radio, the SD card and the console):
-the handler stops drawing at seven eighths of a block's time and leaves
-the block's other lines black, so the screen shows black bands. Choose
-another font then (`glassfont VGA8x16`).
+Core 1 writes a glyph row as one word per cell, whatever the font's width
+(the PIO makes the pixels), plus two words where the colours change. It
+has to write each block of eight lines while the DMA sends the eight before
+it: with 10x18 in 1280x720 at 30 Hz a block took about 88 µs on a board
+(at most 123), of the 356 µs the DMA takes. The other modes and fonts
+haven't been measured. A font too slow for its mode doesn't take core 1
+over (its loop runs the radio, the SD card and the console): the handler
+stops at seven eighths of a block's time and makes the block's other lines
+black, so the screen would show black bands. Choose another font then
+(`glassfont VGA8x16`).
 
 ## How it works
 
 **The display area** (`boot/glass/src/area.rs`, mirrored in
-`rp2350-glass.h`) is 64 KiB at 0x20058000. Its first 0x8100 bytes are
+`rp2350-glass.h`) is 64 KiB at 0x20058000. Its first 0x8500 bytes are
 Linux's: a header (the mode, the modes there are, a mode change and its
-acknowledgement, the grid's shape and cell size, the cursor, the palette,
-a blank flag), the grid of VT cells (glyph, VGA foreground
-and background, blink: a VT screen buffer's cells as they are) and the
-font. The rest is core 1's: its vector table, the DMA list, the blanking
-lines and the ring of scanlines.
+acknowledgement, the grid's shape and cell size, the cursor, a blank
+flag), the grid (each cell a glyph and a colour pair: the console's VGA
+cells as they are), the font and the 256 colour pairs (foreground and
+background, RGB565). The rest is core 1's: its vector table, the DMA list,
+the blanking lines and a ring of words for the PIO. While a program has
+the console in graphics mode (KDSETMODE), the console driver leaves the
+area alone and the program writes it, through `/dev/glass` (mmap): that is
+how glassterm draws.
+
+**The PIO text path** (`boot/glass/src/pio.rs`): PIO0's state machine 1
+(the radio has SM0) turns a stream of words into a whole line, its
+horizontal blanking as HSTX commands and its pixels, two RGB565 pixels to
+a word. Each word's high half is an instruction it executes: a glyph row
+(16 bits, a pixel for each of the cell's width), new colours (the pair
+follows), a run of background pixels, words passed as they are, or a halt
+at the end of the frame. A DMA channel feeds it the ring of words, for
+ever. So every line comes out the same length whatever the text, and no
+scanline is ever in memory.
 
 **The DMA list** (`boot/glass/src/list.rs`) is a frame: blocks for the
 vertical front porch, sync and back porch (copies of a blanking line),
-then the active lines eight at a time from the ring's two halves in turn,
+then the active lines eight at a time from the state machine's RX FIFO,
 then a block that points the control channel back at the start. A control
 channel copies each block into the data channel's registers; the data
-channel sends it to the HSTX's FIFO and chains back. Each line in the ring
-starts with its horizontal blanking as HSTX commands, so the whole frame,
-sync included, comes from memory with no CPU.
+channel sends it to the HSTX's FIFO and chains back. So the whole frame,
+sync included, goes out with no CPU.
 
 **Core 1** gets DMA_IRQ_0 as its NMI (the RP2350's per-core NMI mask), so
 it is taken wherever core 1 is: asleep in `wfi` with interrupts masked (how
 its I/O loop sleeps), parked while Linux writes flash, or in the radio's
 driver. Each NMI comes when a block finishes; by then the control channel
 has loaded the next one, so its read address says which block comes after
-that, and if it is an active part, the half of the ring it uses has just
-been sent: core 1 draws those eight lines (`boot/glass/src/render.rs`)
-from the grid and font. The handler, the renderer inlined into it and
+that. For an active part, core 1 writes the eight lines' words into the
+ring from the grid, the font and the pairs (`boot/src/video.rs`). Between
+frames it restarts the state machine; a frame that came out short or long
+(a debugger halted core 1, say) restarts the display, which would
+otherwise stay out of step. The handler, what is inlined into it and
 everything it touches are in SRAM, its tables too (as statics in `.data`:
 a `const` table would be read from flash, where every access competes
-with Linux's; the first board run drew half its blocks late that way). Until Linux's driver has set the grid
-up, the screen shows the 16 palette colours in a white frame.
+with Linux's). Until Linux's driver has set the grid up, the screen shows
+the 16 VGA colours in a white frame.
 
 **No DMA channel may touch flash or PSRAM.** The DMA has one read master
 for all its channels, and a read through the XIP port waits while core 0
