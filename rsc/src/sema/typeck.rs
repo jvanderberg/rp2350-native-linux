@@ -3907,7 +3907,20 @@ impl<'a> Ck<'a> {
             self.self_ty?
         } else {
             match self.s.lookup(self.scope, s0.name, Ns::Type)? {
-                Def::Prim(t) | Def::TyAlias(t) => t,
+                Def::Prim(t) => t,
+                // a generic alias's arguments: given, or inferred
+                Def::TyAlias(t) => {
+                    let n = super::traits::alias_arity(&self.s.tcx, t) as usize;
+                    if n == 0 {
+                        t
+                    } else {
+                        let args = match s0.args {
+                            Some(ga) => self.angle_types(ga, n, s0.sp)?,
+                            None => (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect(),
+                        };
+                        self.s.tcx.subst(t, &args)
+                    }
+                }
                 Def::Adt(a) => {
                     let n = self.s.adtinfo[a.0 as usize].params as usize;
                     let args = match s0.args {

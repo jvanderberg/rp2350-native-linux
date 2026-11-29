@@ -2246,3 +2246,15 @@ fn derive_hash_checks() {
     let ok = "use std::hash::{Hash, Hasher};\n#[derive(Hash)]\nenum E { A, B(u8, String) }\nfn f<H: Hasher>(s: &mut H) { E::B(1, String::new()).hash(s); E::A.hash(s) }\nfn main() {}";
     assert!(codes(ok).is_empty(), "{:?}", codes(ok));
 }
+
+/// Type aliases (G21): a cycle is E0391; a generic one without its
+/// arguments where nothing infers them is E0107; inside a fn body,
+/// unsupported.
+#[test]
+fn type_alias_errors() {
+    assert!(codes("type A = B;\ntype B = A;\nfn main() {}").contains(&String::from("E0391")), "{:?}", codes("type A = B;\ntype B = A;\nfn main() {}"));
+    assert_eq!(codes("type R<T> = Result<T, u8>;\nfn f(_: R) {}\nfn main() {}"), ["E0107"]);
+    assert!(codes("type R<T> = Option<T>;\nfn main() { let x: R<u8> = None; let _: R = x; }").is_empty());
+    let (_, d) = run("fn main() { type L = u8; let _: L = 1; }");
+    assert!(show(&d).contains("not supported"), "{}", show(&d));
+}

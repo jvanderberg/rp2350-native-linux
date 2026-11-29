@@ -27,6 +27,27 @@ pub const COPY: u32 = u32::MAX;
 /// inherited one, until its supertrait's impl is known). Never escapes
 /// collection.
 pub const HOLE: u32 = 0xFFFF_0000;
+/// `Param(ALIAS + k)`: type alias k's Def until it is resolved (G21).
+pub const ALIAS: u32 = 0xFF00_0000;
+
+/// A generic alias's parameter count: its type's highest `Param`, + 1.
+pub fn alias_arity(tcx: &Tcx, t: TyId) -> u32 {
+    let mut n = 0;
+    let mut stack = alloc::vec![t];
+    while let Some(x) = stack.pop() {
+        match tcx.kind(x) {
+            TyKind::Param(p) if *p < ALIAS => n = n.max(p + 1),
+            TyKind::Ref(_, y) | TyKind::RawPtr(_, y) | TyKind::Slice(y) | TyKind::Array(y, _) => stack.push(*y),
+            TyKind::Adt(_, xs) | TyKind::Tuple(xs) | TyKind::FnDef(_, xs) | TyKind::Closure(_, xs) => stack.extend_from_slice(xs),
+            TyKind::FnPtr(xs, r) => {
+                stack.extend_from_slice(xs);
+                stack.push(*r);
+            }
+            _ => {}
+        }
+    }
+    n
+}
 
 /// Whether `t` mentions a HOLE parameter.
 pub fn has_hole(tcx: &Tcx, t: TyId) -> bool {

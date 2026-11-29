@@ -15,7 +15,7 @@ use crate::syntax::ast::{
     PathId, SelfKind as AstSelf, UseKind, UseTreeId, VariantData,
 };
 use crate::syntax::intern::sym;
-use super::traits::{Bound, ImplInfo, TraitInfo, TraitItem, COPY, HOLE};
+use super::traits::{alias_arity, Bound, ImplInfo, TraitInfo, TraitItem, ALIAS, COPY, HOLE};
 
 /// `Sized`, as `trait_ref` names it (implied, so ignored).
 const SIZED: u32 = u32::MAX - 1;
@@ -603,6 +603,23 @@ impl Sema {
             let file = self.scope_file(sc);
             self.use_tree(ast, u, sc, None, None, file, true);
         }
+        // the aliases: each resolved, then named by its type everywhere
+        // (a use copied its Def)
+        if !self.aliases.is_empty() {
+            for k in 0..self.aliases.len() as u32 {
+                let m = self.ty(TyKind::Param(ALIAS + k));
+                self.alias_ty(ast, m);
+            }
+            for sc in self.scopes.iter_mut() {
+                for x in sc.names.iter_mut() {
+                    if let Def::TyAlias(t) = x.2 {
+                        if let TyKind::Param(p @ ALIAS..HOLE) = *self.tcx.kind(t) {
+                            x.2 = Def::TyAlias(self.aliases[(p - ALIAS) as usize].2.unwrap_or(self.p.unit));
+                        }
+                    }
+                }
+            }
+        }
         let consts = core::mem::take(&mut pend.consts);
         for &(it, c, sc, self_ty) in consts.iter() {
             let item = ast[it];
@@ -841,7 +858,13 @@ impl Sema {
                     self.define(scope, name, Ns::Type, Def::Trait(t), file, sp);
                     pend.traits.push((it, t, scope, String::from(prefix)));
                 }
-                ItemKind::TypeAlias(_) => self.unsupported(file, sp, "a type alias"),
+                ItemKind::TypeAlias(_) if in_body => self.unsupported(file, sp, "a type alias inside a function body"),
+                // resolved on first use, or after the uses (G21)
+                ItemKind::TypeAlias(_) => {
+                    let m = self.ty(TyKind::Param(ALIAS + self.aliases.len() as u32));
+                    self.aliases.push((it, scope, None));
+                    self.define(scope, item.name.unwrap_or(sym::UNDERSCORE), Ns::Type, Def::TyAlias(m), file, sp);
+                }
                 ItemKind::Union(..) => self.unsupported(file, sp, "a union"),
                 ItemKind::ExternCrate(_) => self.unsupported(file, sp, "`extern crate`"),
                 ItemKind::ForeignMod(..) => self.unsupported(file, sp, "an `extern` block"),
@@ -1035,6 +1058,41 @@ impl Sema {
             }
         }
         b.ty
+    }
+
+    /// An alias's type: `t` itself, or (a marker, `Param(ALIAS + k)`)
+    /// alias k's, resolved now if it isn't yet: over its own parameters,
+    /// `Param(0..)`.
+    fn alias_ty(&mut self, ast: &Ast, t: TyId) -> TyId {
+        let TyKind::Param(p @ ALIAS..HOLE) = *self.kind(t) else { return t };
+        let k = (p - ALIAS) as usize;
+        let (it, sc, done) = self.aliases[k];
+        let item = ast[it];
+        let file = self.scope_file(sc);
+        let err = self.p.unit;
+        // (its own marker while it is resolved: met again, a cycle)
+        match done {
+            Some(r) if r == t => {
+                let m = cat(&["cycle detected when expanding type alias `", self.sy.str(item.name.unwrap_or(sym::UNDERSCORE)), "`"]);
+                self.error(file, item.sp, Some("E0391"), m);
+                self.aliases[k].2 = Some(err);
+                return err;
+            }
+            Some(r) => return r,
+            None => {}
+        }
+        let ItemKind::TypeAlias(ta) = item.kind else { return err };
+        let ta = ast[ta];
+        self.aliases[k].2 = Some(t);
+        let (asc, _, _, _) = self.type_params(ast, ta.generics, sc, 0, None, false, file);
+        let r = match ta.ty {
+            Some(x) => self.resolve_ty(ast, x, asc, None, file, None),
+            None => err,
+        };
+        if self.aliases[k].2 == Some(t) {
+            self.aliases[k].2 = Some(r);
+        }
+        self.aliases[k].2.unwrap_or(err)
     }
 
     /// `ty`'s associated type `name` as scope `sc` (or a parent) names it.
@@ -2265,7 +2323,31 @@ impl Sema {
                 }
                 match self.resolve_path(ast, p, scope, Ns::Type, self_ty, file, true) {
                     Some(Def::Prim(t)) => t,
-                    Some(Def::TyAlias(t)) => t,
+                    // an alias, its arguments put in (a generic one's
+                    // missing ones inferred, or E0107; extra ones ignored)
+                    Some(Def::TyAlias(t)) => {
+                        let t = self.alias_ty(ast, t);
+                        let n = alias_arity(&self.tcx, t);
+                        if n == 0 {
+                            return t;
+                        }
+                        let mut args = Vec::new();
+                        if let Some(GenericArgs::Angle(l)) = last.and_then(|s| s.args).map(|g| ast[g]) {
+                            for g in ast.list(l).to_vec() {
+                                if let GenericArg::Type(x) = g {
+                                    args.push(self.resolve_ty(ast, x, scope, self_ty, file, inf.as_deref_mut()));
+                                }
+                            }
+                        }
+                        while args.len() < n as usize {
+                            let Some(i) = inf.as_deref_mut() else {
+                                self.error(file, ty.sp, Some("E0107"), String::from("missing generics for type alias"));
+                                return err;
+                            };
+                            args.push(i.new_var(super::infer::VarKind::Gen));
+                        }
+                        self.tcx.subst(t, &args)
+                    }
                     Some(Def::Adt(a)) => {
                         let want = self.adtinfo[a.0 as usize].params;
                         let mut args = Vec::new();

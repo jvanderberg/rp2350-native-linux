@@ -529,6 +529,10 @@ pub struct Sema {
     pub iter_lang: [Option<u32>; 5],
     /// Contract 3.3: std::hash's Hash and `Hash::hash` (a FnId).
     pub hash_lang: [Option<u32>; 2],
+    /// The crate's (and std's) `type` aliases (G21): each item, its scope,
+    /// its type once resolved (over `Param(0..)`, its own parameters);
+    /// until then its Def is `TyAlias(Param(ALIAS + k))`.
+    pub aliases: Vec<(crate::syntax::ast::ItemId, ScopeId, Option<TyId>)>,
     /// The `impl Trait` parameter types of the fn header being collected.
     pub impl_params: Vec<(crate::syntax::ast::TyId, TyId)>,
     /// The body's obligations on closures not analyzed yet (typeck's
@@ -680,6 +684,7 @@ impl Sema {
             fn_calls: Vec::new(),
             closure_obligs: Vec::new(),
             impl_params: Vec::new(),
+            aliases: Vec::new(),
             iter_lang: [None; 5],
             hash_lang: [None; 2],
             hidden: Vec::new(),
