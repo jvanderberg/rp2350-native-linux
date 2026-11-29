@@ -4415,7 +4415,16 @@ impl<'a> Ck<'a> {
     /// Path `e` as trait item `s1` of `ty`, one of `cands`.
     fn trait_item_value(&mut self, e: ExprId, ty: TyId, s1: ast::PathSeg, cands: Vec<(u32, u32, Option<Vec<TyId>>)>) -> Option<TyId> {
         let (tr, idx, hint) = match cands.len() {
-            0 => return None,
+            // G93: str's compiler-known methods as fns (`.map(str::len)`)
+            0 => {
+                let k = [&b"len"[..], b"is_empty", b"as_bytes"].iter().position(|&n| n == self.s.sy.get(s1.name));
+                if let (Some(TyKind::Str), Some(k)) = (self.kind_of(ty), k) {
+                    let f = crate::ir::build::str_fn(self.s, k as u8);
+                    self.t.res[e.index()] = Res::Fn(f);
+                    return Some(self.mk(TyKind::FnDef(f, Vec::new())));
+                }
+                return None;
+            }
             1 => cands.into_iter().next()?,
             _ => {
                 let m = cat(&["multiple applicable items in scope: `", self.s.name(s1.name), "`"]);

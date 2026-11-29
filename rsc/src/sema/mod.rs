@@ -319,6 +319,9 @@ pub enum FnSrc {
     /// G82: an associated const's fn: a trait's declaration, or an impl's
     /// (its body the const's value).
     AssocConst(ConstId),
+    /// `rs.str_fn.K`, str's compiler-known `len` (0), `is_empty` (1) or
+    /// `as_bytes` (2) as a fn value (G93: `.map(str::len)`).
+    StrFn(u8),
 }
 
 /// The std::ops trait (Sema::op_trait's `which`) of binary operator `op`

@@ -130,6 +130,7 @@ impl Sema {
                 FnSrc::ClosureFn(t) => (21, t.0, 0),
                 // (std has no consts)
                 FnSrc::AssocConst(_) => (0, 0, 0),
+                FnSrc::StrFn(k) => (22, 0, k as u32),
             };
             e.u(k);
             e.u(a as u64);
@@ -502,6 +503,7 @@ impl Sema {
                 19 => FnSrc::ArrayIter(ta),
                 20 => FnSrc::Ctor(ta, b),
                 21 => FnSrc::ClosureFn(ta),
+                22 => FnSrc::StrFn(b as u8),
                 _ => {
                     d.fail();
                     FnSrc::User
