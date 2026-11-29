@@ -520,7 +520,8 @@ impl Write for Vec<u8> {
 }
 
 /// The sink of `write!(w, ..)` for an io::Write `w` (3.5.3): write_str
-/// is write_all, keeping the io::Error. (G6: no `W: Write` on the struct.)
+/// is write_all, keeping the io::Error. (The bound is on the impls, as
+/// contract 3.5.3 has it.)
 pub struct FmtAdapter<'a, W> {
     inner: &'a mut W,
     error: Result<()>,
@@ -703,7 +704,7 @@ fn buf_size() -> usize {
     8 * 1024
 }
 
-/// An 8 KiB buffer over `inner`. (G6: no `R: Read` on the struct.)
+/// An 8 KiB buffer over `inner` (no bound on the struct, as rustc's).
 pub struct BufReader<R> {
     inner: R,
     buf: Vec<u8>,
@@ -786,24 +787,21 @@ impl<R: Read> BufRead for BufReader<R> {
 }
 
 /// An 8 KiB buffer in front of `inner`, written out when full, on flush
-/// and on drop (rustc's, which ignores a drop's error). G6: no `W: Write`
-/// on the struct, so Drop calls Write::write through `write`, a pointer
-/// taken in `new`.
-pub struct BufWriter<W> {
+/// and on drop (rustc's, which ignores a drop's error).
+pub struct BufWriter<W: Write> {
     inner: W,
     buf: Vec<u8>,
     panicked: bool,
-    write: fn(&mut W, &[u8]) -> Result<usize>,
 }
 
-/// rustc's flush_buf: the buffered bytes to `write` until they're out.
-fn flush_buf<W>(w: &mut BufWriter<W>) -> Result<()> {
+/// rustc's flush_buf: the buffered bytes to `inner` until they're out.
+fn flush_buf<W: Write>(w: &mut BufWriter<W>) -> Result<()> {
     let mut done = 0;
     let len = w.buf.len();
     let mut ret = Ok(());
     while done < len {
         w.panicked = true;
-        let r = (w.write)(&mut w.inner, &w.buf.as_slice()[done..]);
+        let r = w.inner.write(&w.buf.as_slice()[done..]);
         w.panicked = false;
         match r {
             Ok(0) => {
@@ -832,7 +830,7 @@ fn flush_buf<W>(w: &mut BufWriter<W>) -> Result<()> {
 
 impl<W: Write> BufWriter<W> {
     pub fn new(inner: W) -> BufWriter<W> {
-        BufWriter { inner, buf: Vec::with_capacity(buf_size()), panicked: false, write: <W as Write>::write }
+        BufWriter { inner, buf: Vec::with_capacity(buf_size()), panicked: false }
     }
 
     pub fn get_ref(&self) -> &W {
@@ -889,7 +887,7 @@ impl<W: Write> Write for BufWriter<W> {
     }
 }
 
-impl<W> Drop for BufWriter<W> {
+impl<W: Write> Drop for BufWriter<W> {
     fn drop(&mut self) {
         if !self.panicked {
             let _ = flush_buf(self);

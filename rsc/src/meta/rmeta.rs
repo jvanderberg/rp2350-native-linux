@@ -690,6 +690,7 @@ impl<P: Pread> Rmeta<P> {
         let mut r = Rd::new(&s);
         let n = r.count()?;
         m.syms.reserve_exact(n);
+        sy.reserve(n, s.len());
         for _ in 0..n {
             m.syms.push(sy.intern(r.bytes()?));
         }

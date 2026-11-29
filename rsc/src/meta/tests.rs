@@ -294,6 +294,24 @@ fn leb128() {
     // an 11-byte varint is an error
     let mut r = Rd::new(&[0xff; 11]);
     assert!(r.u().is_err());
+    // u32's fast path and its loop: every width, the largest, and what
+    // doesn't fit (a fifth byte over 0x0f, a sixth) or is cut short
+    let mut v = Vec::new();
+    let ws = [0u32, 0x7f, 0x80, 0x3fff, 0x4000, 0x1f_ffff, 0x20_0000, 0xfff_ffff, 0x1000_0000, u32::MAX];
+    for &w in &ws {
+        leb::u(&mut v, w as u64);
+    }
+    let mut r = Rd::new(&v);
+    for &w in &ws {
+        assert_eq!(r.u32().unwrap(), w);
+    }
+    assert!(r.at_end());
+    let mut big = Vec::new();
+    leb::u(&mut big, u32::MAX as u64 + 1);
+    assert!(Rd::new(&big).u32().is_err());
+    assert!(Rd::new(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x00]).u32().is_err());
+    assert!(Rd::new(&[0x80, 0x80]).u32().is_err());
+    assert!(Rd::new(&[]).u32().is_err());
 }
 
 /// SigRegions.self_ty (and param_bounds) survive the fn record: put on a
@@ -656,3 +674,22 @@ fn rmeta_lang_boxed() {
     assert_eq!(t2.lang.boxed, Some(AdtId(2)));
 }
 
+
+/// Interner::reserve (for std.rmeta's strings): what it made room for is
+/// interned without growing anything, and lookups still find each symbol.
+#[test]
+fn interner_reserve() {
+    use crate::syntax::intern::Interner;
+    for mut it in [Interner::new(), Interner::empty()] {
+        let names: Vec<String> = (0..1500).map(|i| std::format!("std_name_{i}")).collect();
+        let bytes: usize = names.iter().map(|n| n.len()).sum();
+        it.reserve(names.len(), bytes);
+        let room = it.heap_bytes();
+        let syms: Vec<_> = names.iter().map(|n| it.intern(n.as_bytes())).collect();
+        assert_eq!(it.heap_bytes(), room);
+        for (n, s) in names.iter().zip(&syms) {
+            assert_eq!(it.lookup(n.as_bytes()), Some(*s));
+            assert_eq!(it.str(*s), n.as_str());
+        }
+    }
+}
