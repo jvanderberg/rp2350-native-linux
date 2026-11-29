@@ -191,6 +191,7 @@ class Runner:
         self.rsc = os.environ.get("RSC_HOST") or os.path.join(R, "target", "release", "rsc-host")
         self.rsc_flags = list(rsc_flags)
         self.rsrt = os.environ.get("RSRT", os.path.join(R, "runtime", "librsrt.a"))
+        self.rsrt_checked = False
         self.container = None
         self.n = 0
         # std as the board has it (docs/rsc-m5-rmeta.md): std.rmeta for the
@@ -256,6 +257,21 @@ class Runner:
                     pass
         return res
 
+    def check_rsrt(self):
+        """librsrt.a is a build output (runtime/build.sh gcc, in the container), not tracked: one
+        older than runtime/'s sources fails every link (rs_close, ..) after a merge."""
+        if self.rsrt_checked or "RSRT" in os.environ:
+            return
+        rt = os.path.join(R, "runtime")
+        if not os.path.exists(self.rsrt):
+            raise EnvError("no %s: build it with rsc/runtime/build.sh gcc (in the rp2350-native-tcc image)" % self.rsrt)
+        t = os.path.getmtime(self.rsrt)
+        newer = [f for f in os.listdir(rt) if f.endswith((".c", ".h")) and os.path.getmtime(os.path.join(rt, f)) > t]
+        if newer:
+            raise EnvError("%s is older than runtime/%s: rebuild it (rsc/runtime/build.sh gcc, in the "
+                           "rp2350-native-tcc image)" % (self.rsrt, ", ".join(sorted(newer)[:3])))
+        self.rsrt_checked = True
+
     def evaluate(self, sources, run=True, cand=True):
         """sources: [(name, text)] -> {name: result}. run=False: compile only (no container)."""
         self.n += 1
@@ -268,6 +284,7 @@ class Runner:
                 futs = [ex.submit(self._build, d, n, s, run, cand) for n, s in sources]
                 results = {f.result()["name"]: f.result() for f in futs}
             if run and any(r["oracle_ok"] for r in results.values()):
+                self.check_rsrt()
                 self.start()
                 self.container.run(d, self.rsrt)
                 bad = 0
@@ -521,18 +538,7 @@ def eval_str(r):
 # reported, unfixed bugs that would hide others (gen.py also stops making their
 # triggers unless --known-triggers): name -> (class, signature regex); --no-known keeps them
 KNOWN = {
-    # (M6, found/rsc-reject-keep-call) keep(|x: T| ..)(y): only with --known-triggers
-    "keep-call": ("rsc-reject", r"`U`"),
-    # (M6, found/rsc-reject-bound-output) R of `F: Fn(A) -> R` with F not a closure literal;
-    # gen.py binds those results to a typed local unless --known-triggers
-    "bound-output": ("rsc-reject", r"trait bound `(\{closure\}|fn item \{[^}]*\}): Fn<|trait bound `_: fmt::"),
-    # (M7 at 20f1deb, not reduced: the coordinator's) for x in &mut v / v: &mut Vec, &mut [T; N]
-    "for-mut-vec": ("rsc-reject", r"`&mut [^`]*` is not an iterator"),
-    # (M7, found/rsc-reject-for-projection) a for loop over an adapter holding a closure
-    "for-projection": ("rsc-reject", r"`\w+<.*>` is not an iterator|: IntoIterator<"),
-    # (M7, found/rsc-reject-adapter-item) a closure parameter after an adapter, dereferenced or
-    # bound by a reference pattern
-    "adapter-item": ("rsc-reject", r"type `_` cannot be dereferenced|expected `_`, found a reference"),
+    # (name: (class, signature regex)): reported, unfixed bugs common enough to hide others
 }
 SKIP_KNOWN = True
 # rsc's documented limits, not bugs: counted, never reported
