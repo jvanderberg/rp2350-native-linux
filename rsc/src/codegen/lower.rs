@@ -192,6 +192,8 @@ struct Cx<'t> {
     locs: Vec<((u32, u32, u32), Sym)>,
     /// the LIR allocator's working memory, reused from body to body
     scratch: lir::Scratch,
+    /// the arrays of constants in .rodata ([`Cx::blob`]), by their bytes
+    blobs: Vec<(Vec<u8>, Sym)>,
 }
 
 /// A fn whose symbol is not in the object (yet): it goes in when a body
@@ -257,6 +259,19 @@ impl<'t> Cx<'t> {
     /// An external symbol already declared.
     fn ext_get(&self, name: &str) -> Option<Sym> {
         self.ext.binary_search_by(|e| e.0.as_str().cmp(name)).ok().map(|i| self.ext[i].1)
+    }
+
+    /// A local .rodata object holding `bytes` (word-aligned), one per
+    /// distinct contents in the object: an array of constants, copied in
+    /// where it is used (the LIR's `const_agg`; v0 stores each element).
+    fn blob(&mut self, bytes: &[u8]) -> Sym {
+        if let Some((_, s)) = self.blobs.iter().find(|(b, _)| b == bytes) {
+            return *s;
+        }
+        let s = self.obj.declare(b"", Bind::Local);
+        self.obj.define_data(s, Sec::Rodata, bytes, 4);
+        self.blobs.push((bytes.to_vec(), s));
+        s
     }
 
     fn file_sym(&mut self, f: FileId) -> Sym {
@@ -2911,6 +2926,7 @@ pub struct Session {
     files: Vec<Option<Sym>>,
     locs: Vec<((u32, u32, u32), Sym)>,
     scratch: lir::Scratch,
+    blobs: Vec<(Vec<u8>, Sym)>,
     defined: Vec<bool>,
     stats: Stats,
 }
@@ -2927,6 +2943,7 @@ impl Session {
             files: Vec::new(),
             locs: Vec::new(),
             scratch: lir::Scratch::default(),
+            blobs: Vec::new(),
             defined: Vec::new(),
             stats: Stats::default(),
         }
@@ -2946,6 +2963,7 @@ impl Session {
             files: core::mem::take(&mut self.files),
             locs: core::mem::take(&mut self.locs),
             scratch: core::mem::take(&mut self.scratch),
+            blobs: core::mem::take(&mut self.blobs),
         }
     }
 
@@ -2958,6 +2976,7 @@ impl Session {
         self.files = cx.files;
         self.locs = cx.locs;
         self.scratch = cx.scratch;
+        self.blobs = cx.blobs;
     }
 
     /// Take in the functions and data added to the Tcx since last time:

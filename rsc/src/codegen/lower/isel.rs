@@ -1633,6 +1633,9 @@ impl<'a, 't> Sel<'a, 't> {
             let dl = self.l(dt);
             return self.put(p, dl, d, n);
         }
+        if self.const_agg(p, k, ops)? {
+            return Ok(());
+        }
         let var = match k {
             AggKind::Adt(_, v, _) => Some(*v),
             _ => None,
@@ -1701,6 +1704,35 @@ impl<'a, 't> Sel<'a, 't> {
             }
         }
         Ok(())
+    }
+
+    /// An array of constants over INLINE_COPY bytes (a const's value at a
+    /// use, a literal): its bytes once in .rodata ([`Cx::blob`]), copied
+    /// in, where storing element by element is ~8 bytes of code a word.
+    /// Whether it was one.
+    #[inline(never)]
+    fn const_agg(&mut self, p: &Place, k: &AggKind, ops: &[Operand]) -> R<bool> {
+        let AggKind::Array(e) = k else { return Ok(false) };
+        let size = match self.l(*e).class {
+            Class::Int { size, .. } => size as usize,
+            _ => return Ok(false),
+        };
+        if size * ops.len() <= INLINE_COPY as usize {
+            return Ok(false);
+        }
+        let mut b = Vec::with_capacity(size * ops.len());
+        for op in ops {
+            let Operand::Const(Const { kind: ConstKind::Int(v) | ConstKind::Float(v), .. }) = op else { return Ok(false) };
+            for k in 0..size {
+                b.push((v >> (8 * k)) as u8);
+            }
+        }
+        let Pl::Mem { base, off, .. } = self.place(p)? else { return Err(unsup("an array in registers")) };
+        let s = self.cx.blob(&b);
+        let a = self.v();
+        self.push(I::Addr { rd: a, a: AddrK::Sym(s, 0) });
+        self.copy_mem((base, off), (Base::R(a), 0), b.len() as u32, 4);
+        Ok(true)
     }
 
     fn repeat(&mut self, p: &Place, dl: L, op: &Operand, n: u32) -> R<()> {
