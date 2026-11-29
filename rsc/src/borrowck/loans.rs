@@ -50,13 +50,13 @@ impl Loans<'_, '_> {
     fn issued_at(&self, p: u32) -> Option<usize> {
         self.loans.binary_search_by_key(&p, |l| l.point).ok()
     }
-    #[inline(always)]
+    #[inline]
     fn acts_at(&self, p: u32) -> &[(u32, u32)] {
         let lo = self.acts.partition_point(|a| a.0 < p);
         let hi = self.acts.partition_point(|a| a.0 <= p);
         &self.acts[lo..hi]
     }
-    #[inline(always)]
+    #[inline]
     fn kill_overwritten<S: Sink>(&self, p: &Place, s: &mut S) {
         let n = self.n();
         let l = p.local.0 as usize;
