@@ -1809,9 +1809,12 @@ impl Sema {
         let clash = derived
             || {
                 let mine: Vec<TyId> = core::iter::once(self_ty).chain(targs.iter().copied()).collect();
-                self.impls.iter().any(|o| {
+                (0..self.impls.len()).any(|i| {
+                    let o = &self.impls[i];
                     let theirs: Vec<TyId> = core::iter::once(o.self_ty).chain(o.trait_args.iter().copied()).collect();
-                    o.tr == tr && super::traits::overlap(&self.tcx, &theirs, &mine[..theirs.len().min(mine.len())], o.generics, k)
+                    let n = theirs.len().min(mine.len());
+                    let (og, ob) = (o.generics, o.bounds.clone());
+                    o.tr == tr && super::traits::overlap(&self.tcx, &theirs, &mine[..n], og, k) && !self.excludes(&theirs, og, &ob, &mine[..n]) && !self.excludes(&mine[..n], k, &ibounds, &theirs)
                 })
             };
         if clash {

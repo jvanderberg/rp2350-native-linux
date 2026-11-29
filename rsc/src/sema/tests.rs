@@ -2304,3 +2304,27 @@ fn ref_to_ptr_coercion() {
         assert_eq!(codes(s), ["E0308"], "{}", s);
     }
 }
+
+/// G25 (L): a blanket impl beside a direct one doesn't overlap when its
+/// bound fails at the direct one's type and no other crate could add the
+/// impl (a local trait or type, an Fn trait); `T: Copy` beside char does.
+#[test]
+fn coherence_negative_bounds() {
+    let ok = [
+        "trait Pat { fn hit(&mut self, c: char) -> bool; }\nimpl Pat for char { fn hit(&mut self, c: char) -> bool { *self == c } }\nimpl<F: FnMut(char) -> bool> Pat for F { fn hit(&mut self, c: char) -> bool { self(c) } }\nfn main() {}",
+        "trait Tr {} trait Other {} impl Tr for char {} impl<T: Other> Tr for T {}\nfn main() {}",
+        "trait Tr {} impl Tr for char {} impl<F: Fn()> Tr for F {}\nfn main() {}",
+        "struct S;\ntrait Tr {} impl<T: Clone> Tr for T {} impl Tr for S {}\nfn main() {}",
+    ];
+    for s in ok {
+        assert!(codes(s).is_empty(), "{}: {:?}", s, codes(s));
+    }
+    let bad = [
+        "trait Tr {} impl Tr for char {} impl<T: Copy> Tr for T {}\nfn main() {}",
+        "trait Tr {} trait Other {} impl Other for char {} impl Tr for char {} impl<T: Other> Tr for T {}\nfn main() {}",
+        "#[derive(Clone)] struct S;\ntrait Tr {} impl<T: Clone> Tr for T {} impl Tr for S {}\nfn main() {}",
+    ];
+    for s in bad {
+        assert_eq!(codes(s), ["E0119"], "{}", s);
+    }
+}
