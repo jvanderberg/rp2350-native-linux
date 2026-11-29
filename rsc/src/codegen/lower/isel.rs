@@ -1710,6 +1710,13 @@ impl<'a, 't> Sel<'a, 't> {
     /// use, a literal): its bytes once in .rodata ([`Cx::blob`]), copied
     /// in, where storing element by element is ~8 bytes of code a word.
     /// Whether it was one.
+    ///
+    /// Still a copy per use (and a frame local for it): sema gives each
+    /// use of a const array its value as an Aggregate into a fresh local.
+    /// rustc's MIR instead refers to the const's one allocation, which a
+    /// read like `C[i]` indexes in place; the IR could do the same with a
+    /// promoted static (a `DataDef` the place derefs), leaving this for
+    /// literals only.
     #[inline(never)]
     fn const_agg(&mut self, p: &Place, k: &AggKind, ops: &[Operand]) -> R<bool> {
         let AggKind::Array(e) = k else { return Ok(false) };
