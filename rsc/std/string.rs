@@ -6,16 +6,17 @@ use super::str::{decode_at, decode_before, is_char_boundary};
 use super::vec::Vec;
 use super::clone::Clone;
 use super::cmp::{Eq, PartialEq};
-use super::ops::Deref;
+use super::ops::{Add, AddAssign, Deref};
 use super::default::Default;
 use super::convert::From;
+use super::fmt::Display;
 
 pub struct String {
     vec: Vec<u8>,
 }
 
 /// `c` as UTF-8 into `b`: its length.
-pub fn encode_utf8(c: u32, b: &mut [u8; 4]) -> usize {
+pub(crate) fn encode_utf8(c: u32, b: &mut [u8; 4]) -> usize {
     if c < 0x80 {
         b[0] = c as u8;
         return 1;
@@ -239,5 +240,35 @@ impl PartialEq<String> for str {
 impl<'a> PartialEq<String> for &'a str {
     fn eq(&self, other: &String) -> bool {
         *self == other.as_str()
+    }
+}
+
+/// `s + "x"`: appends, reusing `s`'s buffer (rustc's only String + impl;
+/// `s + &t` reaches it through deref coercion).
+impl<'a> Add<&'a str> for String {
+    type Output = String;
+    fn add(mut self, other: &'a str) -> String {
+        self.push_str(other);
+        self
+    }
+}
+
+/// `s += "x"`.
+impl<'a> AddAssign<&'a str> for String {
+    fn add_assign(&mut self, other: &'a str) {
+        self.push_str(other);
+    }
+}
+
+/// `x.to_string()` for every Display type: ints, floats, bool, char, str,
+/// String, a user's (alloc's blanket impl; its str and String
+/// specializations only copy, with the same result).
+pub trait ToString {
+    fn to_string(&self) -> String;
+}
+
+impl<T: Display + ?Sized> ToString for T {
+    fn to_string(&self) -> String {
+        format!("{}", self)
     }
 }

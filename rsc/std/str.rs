@@ -150,8 +150,6 @@ pub trait StrExt {
     fn to_ascii_lowercase(&self) -> String;
     fn repeat(&self, n: usize) -> String;
     fn to_owned(&self) -> String;
-    /// (ToString, which rsc doesn't have, for `str`.)
-    fn to_string(&self) -> String;
 }
 
 impl StrExt for str {
@@ -206,10 +204,6 @@ impl StrExt for str {
     }
 
     fn to_owned(&self) -> String {
-        String::from(self)
-    }
-
-    fn to_string(&self) -> String {
         String::from(self)
     }
 }

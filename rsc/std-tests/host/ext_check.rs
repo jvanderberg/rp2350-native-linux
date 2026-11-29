@@ -1,4 +1,4 @@
-// Host-only: std-lite's SliceExt/StrExt against core's methods. Under
+// Host-only: std-lite's SliceExt/StrExt/ToString against core's methods. Under
 // rustc, method syntax reaches core's inherent methods first, so the
 // programs beside this file can't reach these; this calls them by path
 // over many inputs. Built and run by ../run.sh.
@@ -6,6 +6,7 @@ use stdlite::option::Option as SOption;
 use stdlite::result::Result as SResult;
 use stdlite::slice::{SliceCopyExt, SliceEqExt, SliceExt, SliceOrdExt};
 use stdlite::str::StrExt;
+use stdlite::string::ToString as SToString;
 
 fn opt<T: Copy + PartialEq + std::fmt::Debug>(a: SOption<&T>, b: Option<&T>, what: &str) {
     let a = match a {
@@ -30,7 +31,7 @@ fn main() {
         assert_eq!(StrExt::to_ascii_lowercase(s).as_str(), s.to_ascii_lowercase(), "lower {:?}", s);
         assert_eq!(StrExt::repeat(s, 3).as_str(), s.repeat(3));
         assert_eq!(StrExt::to_owned(s).as_str(), s);
-        assert_eq!(StrExt::to_string(s).as_str(), s);
+        assert_eq!(SToString::to_string(s).as_str(), std::string::ToString::to_string(s));
         for i in 0..s.len() + 2 {
             assert_eq!(StrExt::is_char_boundary(s, i), s.is_char_boundary(i), "boundary {:?} {}", s, i);
         }
@@ -187,5 +188,39 @@ fn main() {
         let tags = |k: &[K]| k.iter().map(|k| (k.0, k.1)).collect::<Vec<_>>();
         assert_eq!(tags(&a), tags(&b), "stable sort {:?}", v);
     }
+    // ToString: the blanket impl over Display, against alloc's
+    struct P(i32, i32);
+    impl core::fmt::Display for P {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            write!(f, "({}, {})", self.0, self.1)
+        }
+    }
+    fn ts<T: core::fmt::Display + ?Sized>(x: &T) {
+        assert_eq!(SToString::to_string(x).as_str(), std::string::ToString::to_string(x), "to_string");
+    }
+    for x in [0i64, 1, -1, 42, i64::MIN, i64::MAX] {
+        ts(&x);
+        ts(&(x as i8));
+        ts(&(x as u8));
+        ts(&(x as i16));
+        ts(&(x as u16));
+        ts(&(x as i32));
+        ts(&(x as u32));
+        ts(&(x as u64));
+        ts(&(x as isize));
+        ts(&(x as usize));
+    }
+    for x in [0.0f64, -0.0, 1.5, -2.25, 1e21, 1e-7, 0.1 + 0.2, f64::MAX, f64::INFINITY, f64::NAN] {
+        ts(&x);
+        ts(&(x as f32));
+    }
+    for c in ['a', '\'', '\n', 'é', '€', '🦀'] {
+        ts(&c);
+    }
+    ts(&true);
+    ts(&false);
+    ts(&P(3, -4));
+    ts(&stdlite::string::String::from("héllo"));
+    ts("");
     println!("ext_check ok");
 }

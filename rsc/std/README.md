@@ -11,14 +11,14 @@ implicit prelude. rsc embeds `std/*.rs` and never reads `host/`. Owner: workstre
 |---|---|
 | `boxed.rs` | `Box<T>` (`T: Sized`): `new`, `into_raw`, `from_raw`; `Deref`/`DerefMut` (`*b` itself is built in) |
 | `vec.rs` | `Vec<T>` `{ptr, cap, len}`: `new`, `with_capacity`, `push`, `pop`, `len`, `is_empty`, `capacity`, `reserve`, `reserve_exact`, `clear`, `truncate`, `get`, `get_mut`, `first`, `last`, `insert`, `remove`, `swap_remove`, `split_off`, `as_slice`, `as_mut_slice`, `as_ptr`, `as_mut_ptr`; `Deref`/`DerefMut` to `[T]`, `Index`/`IndexMut<usize>`; `extend_from_slice` for `T: Copy`; `Drop` |
-| `string.rs` | `String` (a `Vec<u8>`): `new`, `with_capacity`, `from(&str)`, `push`, `push_str`, `pop`, `truncate`, `as_str`, `as_bytes`, `into_bytes`, `as_mut_vec`, `len`, `is_empty`, `capacity`, `reserve`, `clear`; `Deref` to `str` |
+| `string.rs` | `String` (a `Vec<u8>`): `new`, `with_capacity`, `from(&str)`, `push`, `push_str`, `pop`, `truncate`, `as_str`, `as_bytes`, `into_bytes`, `as_mut_vec`, `len`, `is_empty`, `capacity`, `reserve`, `clear`; `Deref` to `str`. `ToString` for every `Display` type (`format!("{}", self)`) |
 | `option.rs` | `Option<T>`: `is_some`, `is_none`, `unwrap`, `expect`, `unwrap_or`, `ok_or`, `as_ref`, `as_mut`, `take`, `replace`, `insert`, `get_or_insert`, `and`, `or`, `xor`; `copied` on `Option<&T>` |
 | `result.rs` | `Result<T, E>`: `is_ok`, `is_err`, `ok`, `err`, `as_ref`, `as_mut`, `unwrap_or`, `and`, `or`; `unwrap`, `expect` (`E: Debug`); `unwrap_err`, `expect_err` (`T: Debug`) |
 | `mem.rs` | `drop`, `replace`, `swap`; `size_of`, `align_of` and `forget` re-exported |
 | `slice.rs` | `SliceExt<T>` for `[T]`: `first`, `last`, `first_mut`, `last_mut`, `get`, `get_mut`, `swap`, `reverse`, `split_at`. `SliceCopyExt<T>` (`T: Copy`): `to_vec`, `fill`, `copy_from_slice` |
-| `str.rs` | `StrExt` for `str`: `is_char_boundary`, `starts_with`, `ends_with`, `find`, `contains`, `trim`, `trim_start`, `trim_end`, `eq_ignore_ascii_case`, `to_ascii_uppercase`, `to_ascii_lowercase`, `repeat`, `to_owned`, `to_string` (`&str` patterns only); UTF-8 helpers |
-| `prelude.rs` | `Box`, `Vec`, `String`, `Option`/`Some`/`None`, `Result`/`Ok`/`Err`, `drop`, the extension traits |
-| `host/` | rustc only, never embedded: `lib.rs` (the `stdlite` crate root, core's trait modules, and `vec!` as rsc lowers it), `intrinsics.rs` (the shim), `fmt.rs` (core::fmt), `impls.rs` (host trait impls) |
+| `str.rs` | `StrExt` for `str`: `is_char_boundary`, `starts_with`, `ends_with`, `find`, `contains`, `trim`, `trim_start`, `trim_end`, `eq_ignore_ascii_case`, `to_ascii_uppercase`, `to_ascii_lowercase`, `repeat`, `to_owned` (`&str` patterns only); UTF-8 helpers |
+| `prelude.rs` | `Box`, `Vec`, `String`, `Option`/`Some`/`None`, `Result`/`Ok`/`Err`, `drop`, `ToString`, the extension traits |
+| `host/` | rustc only, never embedded: `lib.rs` (the `stdlite` crate root, core's trait modules, `vec!` as rsc lowers it, and `format!` into std-lite's String), `intrinsics.rs` (the shim), `fmt.rs` (core::fmt), `impls.rs` (host trait impls, String as `format!`'s sink) |
 
 Behaviour follows std 1.97, including the observable details: panic
 messages and caller locations, drop order, and `capacity()` (RawVec's
