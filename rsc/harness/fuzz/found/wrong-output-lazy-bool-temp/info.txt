@@ -1,0 +1,16 @@
+class: wrong-output
+signature: drop DN N / fN, N, N
+seed: 1005888 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of 77ed908)
+detail: line 2: want 'drop D1 7 0', got 'drop D1 1 61'
+--- oracle (class=0)
+drop D1 1 61
+drop D1 7 0
+drop D1 1 61
+drop D1 6 3902592929
+
+--- rsc (class=0)
+drop D1 1 61
+drop D1 1 61
+drop D1 7 0
+drop D1 6 3902592929
+

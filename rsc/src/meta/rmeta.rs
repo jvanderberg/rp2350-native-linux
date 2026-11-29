@@ -1,7 +1,7 @@
 //! The `.rmeta` file: a library crate's tables and IR blobs (plan 4.2).
 //!
 //! ```text
-//! "RSCMETA1"
+//! "RSCMETA1"  format u32  flags u32  build u64       (the header, 24 bytes)
 //! body blobs, appended as the bodies come             (meta::body)
 //! sections: strings files tys adts adt_regions fns data lang sema
 //! trailer (u32 little-endian, fixed width, for pread):
@@ -26,6 +26,12 @@
 //! of semantic analysis's inference variables (bit 31), or to an entry
 //! after it, is dead: written as such, and an error if a blob uses it.
 //!
+//! The header (docs/rsc-m5-rmeta.md section 3): [`FORMAT`], bumped with
+//! any change to how a section, record or blob is encoded; flags
+//! ([`STD`]); and the [`BUILD_ID`](super::BUILD_ID) of the rsc that wrote
+//! it. [`Rmeta::open`] rejects another format; the build id is the
+//! caller's to compare ([`Rmeta::build`]).
+//!
 //! The sema section is opaque here: sema's trait and impl tables, written
 //! and read by sema ([`RmetaWriter::finish`] takes it, [`Rmeta::sema`]
 //! gives it back).
@@ -44,6 +50,13 @@ use crate::ty::*;
 
 const MAGIC: &[u8; 8] = b"RSCMETA1";
 const FOOT: &[u8; 4] = b"RSCM";
+/// The encoding's version: bump it with any change to what the writer
+/// puts in a section, a record or a blob (`meta::body` included), and
+/// update `meta::tests::format_pinned`.
+pub const FORMAT: u32 = 2;
+/// Header flag: this is std.
+pub const STD: u32 = 1;
+const HDR: usize = 24;
 
 /// The sections, in file order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,15 +89,15 @@ pub struct RmetaWriter {
     bodies: Vec<(u32, u32, u32)>,
 }
 
-impl Default for RmetaWriter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl RmetaWriter {
-    pub fn new() -> RmetaWriter {
-        RmetaWriter { out: MAGIC.to_vec(), bodies: Vec::new() }
+    /// A writer of a file with `flags` ([`STD`]), stamped with this rsc's
+    /// build id.
+    pub fn new(flags: u32) -> RmetaWriter {
+        let mut out = MAGIC.to_vec();
+        out.extend_from_slice(&FORMAT.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&super::BUILD_ID.to_le_bytes());
+        RmetaWriter { out, bodies: Vec::new() }
     }
 
     /// Append a body's blob (the IR of a generic or `#[inline]` fn).
@@ -448,6 +461,8 @@ impl Pread for Bytes<'_> {
 /// An open `.rmeta`: its trailer, and the file behind it.
 pub struct Rmeta<P: Pread> {
     p: P,
+    flags: u32,
+    build: u64,
     secs: [(u32, u32); NSEC],
     nfns: u32,
     nadts: u32,
@@ -462,16 +477,21 @@ impl<P: Pread> Rmeta<P> {
     /// Read the footer and the trailer's fixed part.
     pub fn open(mut p: P) -> R<Rmeta<P>> {
         let len = p.len()?;
-        if len < (MAGIC.len() + 12) as u64 {
+        if len < (HDR + 12) as u64 {
             return Err(bad(Error::NotRmeta));
         }
-        let mut m = [0u8; 8];
+        let mut m = [0u8; HDR];
         p.pread(0, &mut m)?;
         let mut foot = [0u8; 12];
         p.pread(len - 12, &mut foot)?;
-        if &m != MAGIC || &foot[8..] != FOOT {
+        if m[..8] != MAGIC[..] || &foot[8..] != FOOT {
             return Err(bad(Error::NotRmeta));
         }
+        let w4 = |i: usize| u32::from_le_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]);
+        if w4(8) != FORMAT {
+            return Err(bad(Error::Format));
+        }
+        let (flags, build) = (w4(12), w4(16) as u64 | (w4(20) as u64) << 32);
         let t = u32::from_le_bytes([foot[0], foot[1], foot[2], foot[3]]) as u64;
         let tl = u32::from_le_bytes([foot[4], foot[5], foot[6], foot[7]]) as u64;
         if t + tl != len - 12 || tl < 16 + 8 * NSEC as u64 {
@@ -497,7 +517,17 @@ impl<P: Pread> Rmeta<P> {
         if body_ix + 12 * nbodies as u64 != t + tl {
             return Err(bad(Error::NotRmeta));
         }
-        Ok(Rmeta { p, secs, nfns, nadts, nbodies, fn_ix, adt_ix, body_ix })
+        Ok(Rmeta { p, flags, build, secs, nfns, nadts, nbodies, fn_ix, adt_ix, body_ix })
+    }
+
+    /// The header's flags ([`STD`]).
+    pub fn flags(&self) -> u32 {
+        self.flags
+    }
+
+    /// The build id of the rsc that wrote it.
+    pub fn build(&self) -> u64 {
+        self.build
     }
 
     pub fn nfns(&self) -> u32 {

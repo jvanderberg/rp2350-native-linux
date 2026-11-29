@@ -35,6 +35,8 @@ pub use body::{decode_body, encode_body};
 pub use rmeta::{Bytes, Pread, Rmeta, RmetaWriter, Sec};
 pub use store::BodyStore;
 
+include!(concat!(env!("OUT_DIR"), "/build_id.rs"));
+
 /// A malformed blob or file: what kind of wrong (one byte, so that each
 /// of the readers' many `?` stays cheap in the board's text).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +49,8 @@ pub enum Error {
     Corrupt,
     /// not an .rmeta file, or its trailer doesn't add up
     NotRmeta,
+    /// an .rmeta of another format version ([`rmeta::FORMAT`])
+    Format,
 }
 
 impl Error {
@@ -56,6 +60,7 @@ impl Error {
             Error::OutOfRange => "meta: a value or id out of range",
             Error::Corrupt => "meta: corrupt",
             Error::NotRmeta => "meta: not an rmeta file",
+            Error::Format => "meta: another format version: rebuild it",
         }
     }
 }

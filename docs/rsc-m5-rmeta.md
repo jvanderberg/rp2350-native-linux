@@ -46,7 +46,7 @@ it links. `pack-board.sh` and the SD extras install copy `std.rmeta` and
 
 ## 3. The format version, and the header
 
-The magic stays the first 8 bytes. A fixed 24-byte header follows it:
+The header is 24 bytes: the magic, unchanged, then three fields:
 
 ```text
 "RSCMETA1"                    magic, unchanged

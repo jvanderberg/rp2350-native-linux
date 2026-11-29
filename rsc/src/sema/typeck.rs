@@ -2548,19 +2548,22 @@ impl<'a> Ck<'a> {
                         return;
                     }
                 }
+                let mutable = !by_ref && m == ast::Mutability::Mut;
+                // under a by-reference default binding mode, `mut x` resets
+                // it to by-value (a move or copy out of the place); 2024
+                // rejects that and an explicit `ref` there
+                if bm.is_some() && (mutable || by_ref) && self.s.opts.edition != crate::syntax::Edition::E2021 {
+                    self.err(sp, "", String::from("binding modifier `mut` or `ref` within an implicitly-borrowing pattern"));
+                }
                 let (vty, by) = if by_ref {
                     let mm = if m == ast::Mutability::Mut { Mutbl::Mut } else { Mutbl::Not };
                     (self.mk(TyKind::Ref(mm, t)), Some(mm))
                 } else {
                     match bm {
-                        Some(mm) => (self.mk(TyKind::Ref(mm, t)), Some(mm)),
-                        None => (t, None),
+                        Some(mm) if !mutable => (self.mk(TyKind::Ref(mm, t)), Some(mm)),
+                        _ => (t, None),
                     }
                 };
-                let mutable = !by_ref && m == ast::Mutability::Mut;
-                if mutable && bm.is_some() && self.s.opts.edition == crate::syntax::Edition::E2021 {
-                    // `mut x` resets the binding mode to by-value (2021)
-                }
                 let v = if in_or {
                     match binds.iter().find(|(n, _)| *n == name) {
                         Some(&(_, v)) => {

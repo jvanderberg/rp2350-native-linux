@@ -217,6 +217,15 @@ impl<'t> Cx<'t> {
             // defined in another object: an undefined global
             FnKind::Extern | FnKind::Foreign => {
                 let name = f.symbol.clone();
+                if f.kind == FnKind::Foreign {
+                    // the first Foreign fn refers to the library's build
+                    // id too (CgOpts::lib): a word in .rodata
+                    let n = self.ext.len();
+                    let id = self.ext(crate::meta::STD_ID_SYMBOL);
+                    if self.ext.len() > n {
+                        self.obj.put_ptr(Sec::Rodata, id, 0);
+                    }
+                }
                 self.ext(&name)
             }
             FnKind::Local if f.generics > 0 => return Err(err("a generic fn reached codegen")),
@@ -2833,11 +2842,18 @@ pub struct CgOpts {
     /// Lower through the LIR (virtual registers, linear scan); off:
     /// lowering v0, every local in a frame slot (`-Z regalloc=off`).
     pub regalloc: bool,
+    /// A library's object (std.o for libstd.a): every fn defined here is
+    /// a global symbol, and it defines the build id symbol
+    /// ([`STD_ID_SYMBOL`](crate::meta::STD_ID_SYMBOL)), which an object
+    /// that calls a `Foreign` fn refers to, so that a libstd.a from
+    /// another rsc build fails the link (docs/rsc-m5-rmeta.md section 4).
+    /// Not on the board (no library builds there yet).
+    pub lib: bool,
 }
 
 impl Default for CgOpts {
     fn default() -> CgOpts {
-        CgOpts { regalloc: true }
+        CgOpts { regalloc: true, lib: false }
     }
 }
 
@@ -3059,6 +3075,17 @@ impl Session {
             if let Some(&s) = cx.fns.get(e.0 as usize).filter(|&&s| s != UNDECL) {
                 cx.obj.set_bind(s, Bind::Global);
             }
+        }
+        #[cfg(not(feature = "board"))]
+        if self.opts.lib {
+            let id = crate::meta::STD_ID_SYMBOL;
+            for (i, &d) in self.defined.iter().enumerate() {
+                if d {
+                    cx.obj.set_bind(cx.fns[i], Bind::Global);
+                }
+            }
+            let s = cx.obj.declare(id.as_bytes(), Bind::Global);
+            cx.obj.define_data(s, Sec::Rodata, &[0; 4], 4);
         }
         mulo_helpers(&mut cx);
         let mut stats = self.stats;
