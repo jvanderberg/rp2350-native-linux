@@ -71,8 +71,8 @@ pieces directly and building on each other's stale messages.
 - Nobody else edits those files.
 - `harness/run.sh`, `compare.py` and `in-container.sh` are the coordinator's.
   Ask for changes there.
-- The fuzzer (`harness/fuzz/**`) is the coordinator's until a fuzzer worker
-  starts, after phase 1.
+- The fuzzer (`harness/fuzz/**`) belongs to worker Z (branch `rsc6/fuzz`,
+  started at plan d6f011b). Z reports bugs to the coordinator, who routes them.
 - L never edits compiler files. When std needs a hook (a lang item, a
   compiler-known trait, a derive), L asks the coordinator, who gives it to S
   with the exact shape.
