@@ -149,17 +149,6 @@ expression's or a UFCS path's type arguments aren't ascribed.
 
 ### False rejects, routed (S)
 
-- G73: `for x in &a` (`&mut a`) over an array whose elements hold
-  references (`["x", "y"]`): `rs.arr_iter.N` (`array_iter_fn`) keeps
-  `fresh_regions`' `'static` output slots unless the signature has one
-  lifetime, so its own body fails "lifetime may not live long enough".
-  `ok_for_array_of_refs`, `rustc_borrowck_issue_7573` (which is then a
-  miss: closure params, below).
-- G74: `|| unsafe { &mut (*p).s }` with `p: *mut S` captures `&uniq p`
-  and makes the closure FnMut (E0596 on `p` and on `c()`); rustc
-  truncates at the raw deref with an immutable capture (`&p`, Fn).
-  `rustc_closures_2229_closure_analysis_run_pass_unsafe_ptr`.
-
 - G100: a signature naming `Self::Item` (`fn next(&mut self) ->
   Option<Self::Item>`, `type Item = &'a T`) gets the elided-output
   lifetime (`&mut self`'s) for the item's slot instead of the impl's
@@ -227,7 +216,9 @@ expression's or a UFCS path's type arguments aren't ascribed.
     `rustc_nll_issue_52534`, `rustc_nll_issue_58053`,
     `rustc_closures_return_value_lifetime_error`'s `max_by_key(|(_, v)|
     v)`; `rustc_closures_issue_113087`, a closure defined outside a loop
-    whose parameter takes one lifetime across the iterations), and one `|y| y`
+    whose parameter takes one lifetime across the iterations;
+    `rustc_borrowck_issue_7573` (E0521), a `|id: &CrateId|` parameter
+    pushed into a captured `Vec<&CrateId>`), and one `|y| y`
     called with two lifetimes (`rustc_nll_issue_48697`,
     `rustc_nll_promoted_closure_pair`, E0515);
   - codes: E0596 where rustc says E0594 for a capture that the body
