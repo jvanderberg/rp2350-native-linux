@@ -75,6 +75,7 @@ use crate::ir::*;
 use crate::syntax::ast::Sp;
 use crate::ty::{DataDef, DataId, DataVal, FloatTy, FnId, FnKind, IntTy, TyId, TyKind, Tcx};
 
+mod facts;
 mod isel;
 mod lir;
 
