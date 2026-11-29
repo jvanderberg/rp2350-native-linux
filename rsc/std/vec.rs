@@ -140,6 +140,24 @@ impl<T> Vec<T> {
         self.truncate(0);
     }
 
+    /// rustc's: `f` on each element in order; one it rejects is dropped
+    /// there and then, and the kept ones move down.
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) {
+        let mut f = f;
+        let n = self.len;
+        let mut gone = 0;
+        for i in 0..n {
+            let p = self.at(i);
+            if !f(unsafe { &*p }) {
+                drop(unsafe { ptr_read(p as *const T) });
+                gone += 1;
+            } else if gone > 0 {
+                unsafe { ptr_write(self.at(i - gone), ptr_read(p as *const T)) }
+            }
+        }
+        self.len = n - gone;
+    }
+
     #[track_caller]
     pub fn insert(&mut self, index: usize, element: T) {
         let len = self.len;
