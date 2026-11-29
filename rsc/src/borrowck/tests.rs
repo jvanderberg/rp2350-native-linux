@@ -3951,7 +3951,8 @@ fn tcx_lookup() {
 
 /// std-lite's own bodies, every one (used or not), through borrowck and
 /// drop elaboration as the driver runs them (in the sink, generic bodies
-/// included): no errors, no warnings, no unchecked notes.
+/// included): no errors (sema's or borrowck's), no warnings, no unchecked
+/// notes.
 #[test]
 fn std_bodies() {
     struct Bc {
@@ -3986,7 +3987,8 @@ fn std_bodies() {
     let mut sink = Bc { n: 0, bad: Vec::new() };
     crate::sema::analyze("main.rs", b"fn main() {}\n".to_vec(), opts, &mut diags, &mut sink);
     let sema: Vec<String> = diags.iter().filter(|d| d.level == Level::Error).map(|d| format!("{:?}", d)).collect();
-    std::println!("{} bodies; sema errors: {:?}", sink.n, sema);
+    assert!(sema.is_empty(), "sema errors in std-lite: {:?}", sema);
+    std::println!("{} std-lite bodies", sink.n);
     assert!(sink.n > 20, "only {} bodies: std-lite not all checked?", sink.n);
     assert!(sink.bad.is_empty(), "{} bodies; std-lite rejects:\n{}", sink.n, sink.bad.join("\n"));
 }
