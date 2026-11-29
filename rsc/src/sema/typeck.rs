@@ -302,6 +302,13 @@ pub fn is_place(ast: &Ast, e: ExprId) -> bool {
 impl Sema {
     /// Pass 2 for one function: parse, check, build IR.
     pub fn check_fn(&mut self, f: FnId, ast: &mut Ast) {
+        // G35: a fn returning `impl Tr` is checked once, maybe for a caller
+        if let Some(o) = self.opaques.iter_mut().find(|o| o.0 == f) {
+            if o.2 != 0 {
+                return;
+            }
+            o.2 = 1;
+        }
         let info = &self.fninfo[f.0 as usize];
         let (Some(sp), file) = (info.body, info.file) else { return };
         let ed = self.opts.edition;
@@ -517,10 +524,27 @@ impl<'a> Ck<'a> {
                 None => self.t.params.push(None),
             }
         }
+        // G35: `-> impl Tr` is the body's type, with Tr's bounds on it
+        let op = match *self.s.tcx.kind(self.ret) {
+            TyKind::Param(k @ super::traits::OPAQUE..super::traits::ALIAS) => Some((k - super::traits::OPAQUE) as usize),
+            _ => None,
+        };
+        if let Some(k) = op {
+            let v = self.inf.new_var(VarKind::Gen);
+            for b in self.s.opaques[k].1.clone() {
+                let ba = b.args.iter().map(|&x| if matches!(self.s.tcx.kind(x), TyKind::Param(super::traits::HOLE..)) { self.inf.new_var(VarKind::Gen) } else { x }).collect();
+                self.obligs.push((self.ast[body].sp, v, b.tr, ba));
+            }
+            self.ret = v;
+        }
         let ret = self.ret;
         self.expr_coerce(body, ret);
         self.truncate_locals(0);
         self.finish();
+        if let Some(k) = op {
+            let h = self.inf.resolve(&mut self.s.tcx, ret, self.s.p.unit);
+            self.s.set_hidden(f, k, h);
+        }
     }
 
     fn new_var(&mut self, name: Sym, ty: TyId, mutable: bool, sp: Sp, by_ref: Option<Mutbl>) -> VarId {
@@ -2212,9 +2236,9 @@ impl<'a> Ck<'a> {
     fn call_fn_trait(&mut self, e: ExprId, f: ExprId, ft: TyId, args: &[ExprId]) -> Option<TyId> {
         for (i, st) in self.autoderef(ft).into_iter().enumerate() {
             let (k, ps, r) = match self.kind_of(st) {
-                Some(TyKind::Closure(c, _)) => {
-                    let ct = self.t.closures.iter().find(|x| x.id == c)?;
-                    (None, ct.params.clone(), ct.ret)
+                Some(TyKind::Closure(c, xs)) => {
+                    let (ps, r) = self.closure_sig(c, &xs)?;
+                    (None, ps, r)
                 }
                 Some(TyKind::Param(_)) => {
                     let mut best: Option<(u8, TyId, TyId)> = None;
@@ -2251,12 +2275,25 @@ impl<'a> Ck<'a> {
     /// or pointer, through references), for an `Fn*` obligation.
     fn fn_sig_of(&mut self, t: TyId) -> Option<(Vec<TyId>, TyId)> {
         match self.kind_of(t)? {
-            TyKind::Closure(c, _) => self.t.closures.iter().find(|x| x.id == c).map(|x| (x.params.clone(), x.ret)),
+            TyKind::Closure(c, xs) => self.closure_sig(c, &xs),
             TyKind::FnDef(f, a) => Some(self.sig_of(f, &a)),
             TyKind::FnPtr(ps, r) => Some((ps, r)),
             TyKind::Ref(_, x) => self.fn_sig_of(x),
             _ => None,
         }
+    }
+
+    /// A closure's signature: this body's, or another's once built (G35:
+    /// returned as `impl Fn`).
+    fn closure_sig(&mut self, c: crate::ty::ClosureId, xs: &[TyId]) -> Option<(Vec<TyId>, TyId)> {
+        if let Some(x) = self.t.closures.iter().find(|x| x.id == c) {
+            return Some((x.params.clone(), x.ret));
+        }
+        let cd = &self.s.tcx.closures[c.0 as usize];
+        let b = (!cd.pending).then_some(cd.body)?;
+        let (mut ps, r) = self.s.sig_of(b, xs);
+        ps.remove(0);
+        Some((ps, r))
     }
 
     /// `a..b` as a value: `Range<T>` (3.2.3).

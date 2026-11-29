@@ -2363,6 +2363,16 @@ fn cast_hint_literal_only() {
     assert_eq!(codes("fn main() { let _ = -1 as u8; }"), ["E0600"]);
 }
 
+/// G35: return-position `impl Trait` is the body's type, its bound (and
+/// its associated types) checked there; a recursive one is unsupported.
+#[test]
+fn impl_trait_return() {
+    let ok = "fn ev(n: u32) -> impl Iterator<Item = u32> { (0..n).filter(|x| x % 2 == 0) }\nfn add(k: i32) -> impl Fn(i32) -> i32 { move |x| x + k }\nfn main() { let _: u32 = ev(4).sum(); let _ = add(1)(2); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    assert_eq!(codes("fn f() -> impl Iterator<Item = u32> { 5 }\nfn main() { f(); }"), ["E0277"]);
+    assert_eq!(codes("fn f() -> impl Iterator<Item = u32> { 0u8..3 }\nfn main() { f(); }"), ["E0277"]);
+}
+
 /// `as` between an integer and a thin raw pointer, both ways; a fat one
 /// (`*const [u8]`) is E0606, as in rustc.
 #[test]

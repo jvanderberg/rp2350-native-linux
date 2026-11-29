@@ -15,7 +15,7 @@ use crate::syntax::ast::{
     PathId, SelfKind as AstSelf, UseKind, UseTreeId, VariantData,
 };
 use crate::syntax::intern::sym;
-use super::traits::{alias_arity, Bound, ImplInfo, TraitInfo, TraitItem, ALIAS, COPY, HOLE};
+use super::traits::{alias_arity, Bound, ImplInfo, TraitInfo, TraitItem, ALIAS, COPY, HOLE, OPAQUE};
 
 /// `Sized`, as `trait_ref` names it (implied, so ignored).
 const SIZED: u32 = u32::MAX - 1;
@@ -2259,6 +2259,20 @@ impl Sema {
                 }
             };
             infos.push(info);
+        }
+        // G35: `-> impl Tr` (a crate's fn, not a trait's): `Param(OPAQUE + k)`
+        // until its body gives its type
+        if let Some(mut t) = decl.ret.filter(|_| !pf.decl && !self.is_std_file(file) && !self.trait_decls.contains_key(&f)) {
+            while let ast::TyKind::Paren(x) = ast[t].kind {
+                t = x;
+            }
+            if let ast::TyKind::ImplTrait(bs) = ast[t].kind {
+                let m = self.ty(TyKind::Param(OPAQUE + self.opaques.len() as u32));
+                let mut ob = Vec::new();
+                self.param_bounds(ast, bs, m, sc, self_ty, file, ast[t].sp, &mut ob);
+                self.opaques.push((f, ob, 0));
+                self.impl_params.push((t, m));
+            }
         }
         let ret = match decl.ret {
             Some(t) => self.resolve_ty(ast, t, sc, self_ty, file, None),

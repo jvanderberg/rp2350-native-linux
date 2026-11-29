@@ -29,6 +29,9 @@ pub const COPY: u32 = u32::MAX;
 pub const HOLE: u32 = 0xFFFF_0000;
 /// `Param(ALIAS + k)`: type alias k's Def until it is resolved (G21).
 pub const ALIAS: u32 = 0xFF00_0000;
+/// `Param(OPAQUE + k)`: `Sema::opaques[k]`'s `-> impl Tr` until its fn's
+/// body gives its type (G35).
+pub const OPAQUE: u32 = 0xFE00_0000;
 
 /// A generic alias's parameter count: its type's highest `Param`, + 1.
 pub fn alias_arity(tcx: &Tcx, t: TyId) -> u32 {
