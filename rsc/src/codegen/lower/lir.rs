@@ -258,11 +258,12 @@ macro_rules! walk {
 
 impl I {
     /// Visit the registers: (reg, is a definition). Uses come first.
-    pub fn visit<F: FnMut(&mut V, bool)>(&mut self, f: &mut F) {
+    /// (Through `dyn`: one copy of the match, not one per caller.)
+    pub fn visit(&mut self, f: &mut dyn FnMut(&mut V, bool)) {
         walk!(self, f, mut)
     }
 
-    fn regs<F: FnMut(V, bool)>(&self, f: &mut F) {
+    fn regs(&self, f: &mut dyn FnMut(V, bool)) {
         let mut g = |v: &V, d: bool| f(*v, d);
         walk!(self, g)
     }
