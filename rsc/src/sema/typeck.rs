@@ -1089,9 +1089,24 @@ impl<'a> Ck<'a> {
                 let Some(Def::Adt(r)) = self.s.std_item(b"iter", b"RangeInclusive", Ns::Type) else { return self.err_ty() };
                 self.range_value(a, b, exp, r)
             }
-            ExprKind::Range(..) => {
-                self.s.unsupported(self.file, sp, "this range outside `for` and slicing (only `a..b` and `a..=b` are values)");
-                self.err_ty()
+            // `a..`, `..b`, `..` (G63): std's RangeFrom, RangeTo, RangeFull
+            ExprKind::Range(a, b, lim) => {
+                let n: &[u8] = match (a, b, lim) {
+                    (Some(_), None, _) => b"RangeFrom",
+                    (None, Some(_), ast::RangeLimits::HalfOpen) => b"RangeTo",
+                    (None, None, _) => b"RangeFull",
+                    _ => b"",
+                };
+                let Some(Def::Adt(r)) = self.s.std_item(b"iter", n, Ns::Type).filter(|_| !n.is_empty()) else {
+                    self.s.unsupported(self.file, sp, "this range outside `for` and slicing");
+                    return self.err_ty();
+                };
+                let hint = match exp.and_then(|t| self.kind_of(t)) {
+                    Some(TyKind::Adt(x, xs)) if x == r => xs.first().copied(),
+                    _ => None,
+                };
+                let args = a.or(b).map(|x| self.expr(x, hint)).into_iter().collect();
+                self.mk(TyKind::Adt(r, args))
             }
             ExprKind::Closure(c) => self.closure(e, c, exp),
             ExprKind::Await(_) => {
