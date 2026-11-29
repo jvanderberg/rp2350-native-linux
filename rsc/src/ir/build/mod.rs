@@ -1348,6 +1348,12 @@ impl<'a> B<'a> {
                 self.assign(dest, Rvalue::Use(op), span);
             }
             ExprKind::Path(_) => match self.t.res(e) {
+                // a tuple ctor as a value (not called): it would need a
+                // synthesized ctor fn to take the address of
+                Res::Ctor(..) if matches!(self.s.tcx.kind(ty), TyKind::FnPtr(..)) => {
+                    self.s.unsupported(self.file, span, "a tuple constructor used as a function value");
+                    self.assign(dest, Rvalue::Use(Operand::Const(Const { ty, kind: ConstKind::Zst })), span);
+                }
                 Res::Ctor(a, v) => {
                     let args = match self.s.tcx.kind(ty) {
                         TyKind::Adt(_, args) => args.clone(),

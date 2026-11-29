@@ -934,3 +934,15 @@ impl Get<u16> for S { fn get(&self) -> u16 { 8 } }
 fn main() { let _ = Get::get(&S); }";
     assert_eq!(codes(amb), ["E0282"]);
 }
+
+#[test]
+fn rustc_import_crashes() {
+    // (G's rustc import; both were invalid IR in the debug build)
+    // a tuple ctor as a fn value: not supported, not an empty aggregate
+    let (_, d) = run("struct S<T>(T);\nfn main() { let c = 66; let f = S; let _ = f(&c); }");
+    assert!(d.iter().any(|x| x.msg.contains("a tuple constructor used as a function value")), "{}", show(&d));
+    // a compound assignment through a generic struct's `&mut [T]` field
+    let ok = "struct MutSlice<'a, T: 'a> { data: &'a mut [T] }
+fn main() { let mut data = [1, 2, 3]; let slice = MutSlice { data: &mut data }; slice.data[0] += 4; println!(\"{}\", slice.data[0]); }";
+    assert_eq!(codes(ok), Vec::<String>::new(), "{}", show(&run(ok).1));
+}
