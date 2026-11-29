@@ -197,11 +197,11 @@ pub struct Cx<'a> {
 }
 
 impl<'a> Cx<'a> {
-    #[inline(always)]
+    #[inline]
     pub fn place_ty(&self, p: &Place) -> Option<PlaceTy> {
         places::place_ty(self.tcx, self.local_rty[p.local.0 as usize], &p.proj)
     }
-    #[inline(always)]
+    #[inline]
     pub fn span(&self, bb: usize, idx: usize) -> Sp {
         let b = &self.body.blocks[bb];
         if idx < b.stmts.len() {

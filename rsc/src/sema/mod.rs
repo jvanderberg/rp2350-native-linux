@@ -290,6 +290,27 @@ pub enum FnSrc {
     From(TyId, TyId),
 }
 
+/// Trait method declarations: FnId to (trait, item). A Vec indexed by
+/// FnId (a BTreeMap's insert is ~0.7 KiB of text).
+#[derive(Default)]
+pub struct DeclMap(Vec<(u32, u32)>);
+
+impl DeclMap {
+    pub fn get(&self, f: &FnId) -> Option<&(u32, u32)> {
+        self.0.get(f.0 as usize).filter(|x| x.0 != u32::MAX)
+    }
+    pub fn contains_key(&self, f: &FnId) -> bool {
+        self.get(f).is_some()
+    }
+    pub fn insert(&mut self, f: FnId, v: (u32, u32)) {
+        let i = f.0 as usize;
+        if self.0.len() <= i {
+            self.0.resize(i + 1, (u32::MAX, 0));
+        }
+        self.0[i] = v;
+    }
+}
+
 pub struct FnInfo {
     pub src: FnSrc,
     /// The body's span in `file` (User only).
@@ -406,19 +427,12 @@ pub struct Sema {
     strs: Vec<u32>,
     /// Symbols taken, by the interned symbol of the name.
     syms_used: Vec<bool>,
-    /// Generated Debug functions, by type.
-    pub debug_fns: Vec<(TyId, FnId)>,
     pub str_eq: Option<FnId>,
-    pub eq_fns: Vec<(TyId, FnId)>,
-    /// The `rs.clone.N` made, by type.
-    pub clone_fns: Vec<(TyId, FnId)>,
     /// `std::clone::Clone`.
     pub clone_trait: Option<u32>,
     pub default_trait: Option<u32>,
-    pub default_fns: Vec<(TyId, FnId)>,
     pub from_trait: Option<u32>,
     pub into_trait: Option<u32>,
-    pub from_fns: Vec<(TyId, TyId, FnId)>,
     /// `std::cmp::PartialEq` and `Eq`.
     pub peq_trait: Option<u32>,
     pub eq_trait: Option<u32>,
@@ -435,13 +449,8 @@ pub struct Sema {
     pub pord_trait: Option<u32>,
     pub ord_trait: Option<u32>,
     pub ordering: Option<AdtId>,
-    /// The `rs.pcmp.N` / `rs.cmp.N` made, by (type, partial).
-    pub cmp_fns: Vec<(TyId, bool, FnId)>,
     /// `std::prelude`'s scope, once std-lite's items are defined.
     pub std_prelude: Option<ScopeId>,
-    pub display_fns: Vec<(TyId, FnId)>,
-    /// `fmt_impl_fn`s: (type, debug, fn).
-    pub fmt_impl_fns: Vec<(TyId, bool, FnId)>,
     /// The synthetic `rs_formatter` struct (rsrt.h): `{out, spec}`.
     pub formatter: Option<AdtId>,
     /// std-lite's Box, Vec and String: their compiler-known Deref (to `T`,
@@ -493,7 +502,7 @@ pub struct Sema {
     pub traits: Vec<traits::TraitInfo>,
     pub impls: Vec<traits::ImplInfo>,
     /// Trait method declarations: (trait, item).
-    pub trait_decls: alloc::collections::BTreeMap<FnId, (u32, u32)>,
+    pub trait_decls: DeclMap,
     /// std's `Display`, `Debug` and `Drop`; `mem::drop`.
     pub display_trait: u32,
     pub debug_trait: u32,
@@ -556,16 +565,11 @@ impl Sema {
             rt: rt::Rt::default(),
             strs: Vec::new(),
             syms_used: Vec::new(),
-            debug_fns: Vec::new(),
             str_eq: None,
-            eq_fns: Vec::new(),
-            clone_fns: Vec::new(),
             clone_trait: None,
             default_trait: None,
-            default_fns: Vec::new(),
             from_trait: None,
             into_trait: None,
-            from_fns: Vec::new(),
             peq_trait: None,
             eq_trait: None,
             assoc_env: Vec::new(),
@@ -574,10 +578,7 @@ impl Sema {
             pord_trait: None,
             ord_trait: None,
             ordering: None,
-            cmp_fns: Vec::new(),
             std_prelude: None,
-            display_fns: Vec::new(),
-            fmt_impl_fns: Vec::new(),
             formatter: None,
             lang_box: None,
             lang_vec: None,

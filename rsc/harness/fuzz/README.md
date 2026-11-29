@@ -29,11 +29,9 @@ another branch's build.
 Known bugs: `KNOWN` in fuzz.py lists reported, unfixed bugs common
 enough to hide others (name, class, signature regex), and gen.py stops
 generating their triggers unless `--known-triggers`. Both are retired
-when the fix is merged. Now: bug 12 (rsc picks the wrong one of
-`PartialEq`/`PartialOrd` for Self and for an int): no `impl
-PartialEq<T>`/`PartialOrd<T>`, and its signatures are filtered; bug 13
-(`.clone()` of a `&'static str` keeps the borrow's lifetime): the
-hand-written Clone impls copy their Copy fields. Not yet in rsc's std,
+when the fix is merged. Now: bug 14 (rsc can't infer `None`/`Ok(x)` through a
+From impl): no `impl From<T>` with T an Option or Result (or holding
+one). Not yet in rsc's std,
 so made only with `--known-triggers`: `f32::max`/`min`.
 
 ## How a batch runs
@@ -192,9 +190,18 @@ so the drops show which copy went); `P.clone()` of any readable place
 join the Drop types, as locals, parameters, returns and H fields: built
 by `String::from`, `.to_string()`, `String::new()`, `vec![..]`,
 `vec![x; n]`, `Vec::new()` and `Box::new`, moved, cloned (with
-`--clone`), compared place to place (with `--eq`; `v == <temporary>` is
-an open rsc bug), `push`ed and `push_str`ed, measured (`len()`),
+`--clone`), compared (with `--eq`) to places, temporaries and, for a String, `&str`
+literals, in `assert_eq!` too, `push`ed and `push_str`ed, measured (`len()`),
 dereferenced (`*b`) and printed with `{:?}`.
+
+`--conv`: value types derive `Default` where they can (an enum's first
+unit variant is `#[default]`; `Pair<T>` conditionally), with
+`S::default()`, `T::default()` and `S { f: x, ..Default::default() }`;
+half the structs get `impl From<first field's type>` (`S::from(x)`,
+`let s: S = x.into();`); the lossless std integer conversions
+(`i64::from(x)`, `<u32 as From<char>>::from(c)`, `let y: i64 =
+x.into();`, from bool too); and `conv_err(x)`, a `?` chain whose
+`Result<_, ErrA>` errors become `ErrB` through `impl From<ErrA> for ErrB`.
 
 `--eq`: some value structs get a hand-written `impl PartialEq` whose
 `eq` compares the first fields and whose overriding `ne` compares the

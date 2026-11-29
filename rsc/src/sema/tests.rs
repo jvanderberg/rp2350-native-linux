@@ -1376,7 +1376,8 @@ fn main() { let p: P = Default::default(); let _: (u8, E) = f(); let _ = (p.x, p
     let p = body("-> P {");
     assert!(p.contains("const 0_i32") && p.contains("None") && p.contains("rs.K.Default.default()") && p.contains("rs.default."), "{t}");
     assert!(body("-> E {").contains("E::B {}"), "{t}");
-    let cases: [(&str, &[&str]); 6] = [
+    let cases: [(&str, &[&str]); 7] = [
+        ("fn g() -> [u8; 33] { Default::default() }", &["E0277"]),
         ("#[derive(Default)] enum E { A, B }", &["E0665"]),
         ("#[derive(Default)] enum E { #[default] A(u8), B }", &["-"]),
         ("#[derive(Default)] enum E { #[default] A, #[default] B }", &["-"]),

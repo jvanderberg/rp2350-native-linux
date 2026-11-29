@@ -23,6 +23,12 @@ enum Tgt {
     Fmtr(Operand),
 }
 
+/// The synthesized fn of `src`, if it was made (one search for every
+/// kind: no cache per kind).
+pub(super) fn cached(s: &Sema, src: FnSrc) -> Option<FnId> {
+    s.synth.iter().copied().find(|f| s.fninfo[f.0 as usize].src == src)
+}
+
 pub(super) fn new_synth(s: &mut Sema, name: &str, params: Vec<TyId>, ret: TyId, src: FnSrc) -> FnId {
     let symbol = s.unique_symbol(name);
     let sym = s.sy.intern(name.as_bytes());
@@ -36,31 +42,29 @@ pub(super) fn new_synth(s: &mut Sema, name: &str, params: Vec<TyId>, ret: TyId, 
 
 /// The generated `Debug::fmt` of `ty`: `fn(*const u8, *mut u8) -> i32`.
 pub fn debug_fn(s: &mut Sema, ty: TyId) -> FnId {
-    if let Some(&(_, f)) = s.debug_fns.iter().find(|(t, _)| *t == ty) {
+    if let Some(f) = cached(s, FnSrc::Debug(ty)) {
         return f;
     }
     let p = s.p;
     let name = cat(&["rs.dbg.", &crate::sema::num(ty.0 as u64)]);
     let f = new_synth(s, &name, alloc::vec![p.ptr_c, p.ptr_m], p.i32_, FnSrc::Debug(ty));
-    s.debug_fns.push((ty, f));
     f
 }
 
 /// The `rs_fmt_fn` of `ty`'s `impl fmt::Display`: `fn(*const u8, *mut u8) -> i32`.
 pub fn display_fn(s: &mut Sema, ty: TyId) -> FnId {
-    if let Some(&(_, f)) = s.display_fns.iter().find(|(t, _)| *t == ty) {
+    if let Some(f) = cached(s, FnSrc::Display(ty)) {
         return f;
     }
     let p = s.p;
     let name = cat(&["rs.disp.", &crate::sema::num(ty.0 as u64)]);
     let f = new_synth(s, &name, alloc::vec![p.ptr_c, p.ptr_m], p.i32_, FnSrc::Display(ty));
-    s.display_fns.push((ty, f));
     f
 }
 
 /// `<ty as Display>::fmt` (or Debug's) for a compiler-known impl.
 pub fn fmt_impl_fn(s: &mut Sema, ty: TyId, debug: bool) -> FnId {
-    if let Some(&(_, _, f)) = s.fmt_impl_fns.iter().find(|&&(t, d, _)| t == ty && d == debug) {
+    if let Some(f) = cached(s, FnSrc::FmtImpl(ty, debug)) {
         return f;
     }
     let fa = formatter_adt(s);
@@ -69,7 +73,6 @@ pub fn fmt_impl_fn(s: &mut Sema, ty: TyId, debug: bool) -> FnId {
     let name = cat(&[if debug { "rs.dbgfmt." } else { "rs.dispfmt." }, &crate::sema::num(ty.0 as u64)]);
     let ret = s.fmt_result;
     let f = new_synth(s, &name, params, ret, FnSrc::FmtImpl(ty, debug));
-    s.fmt_impl_fns.push((ty, debug, f));
     f
 }
 

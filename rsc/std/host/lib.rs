@@ -41,6 +41,12 @@ pub mod cmp {
 pub mod ops {
     pub use core::ops::*;
 }
+pub mod default {
+    pub use core::default::*;
+}
+pub mod convert {
+    pub use core::convert::*;
+}
 
 /// Host-only impls of core traits standing in for what rsc does itself.
 mod impls;

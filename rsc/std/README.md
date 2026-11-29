@@ -35,8 +35,10 @@ zero-sized `T`).
 - `impl<T> Drop`; Clone for String, `Vec<T: Clone>` and `Box<T: Clone>`;
   PartialEq for String (with `str` and `&str`, both ways), `Vec<T:
   PartialEq>` and `Box<T: PartialEq>`; Eq for String, `Vec<T: Eq>` and
-  `Box<T: Eq>`. The traits are rsc's compiler-bound `std::clone` and
-  `std::cmp`, named `super::clone::Clone` and `super::cmp::PartialEq`.
+  `Box<T: Eq>`; Default for String and `Vec<T>` (Option's is rsc's),
+  `From<&str>` for String. The traits are rsc's compiler-bound
+  `std::clone`, `std::cmp`, `std::default` and `std::convert`, named
+  `super::clone::Clone`, `super::cmp::PartialEq` and so on.
 - Deref and DerefMut for Vec (`[T]`) and Box, Deref for String (`str`),
   Index and IndexMut at `usize` for Vec: `std::ops`, with associated
   types (`type Target = [T];`).
@@ -57,8 +59,8 @@ zero-sized `T`).
 by user code. These names and signatures were agreed with E.
 `host/intrinsics.rs` maps each one for rustc. **`std::fmt`** is rsc's
 built-in fmt module (Display, Debug, Formatter, Result, Error). The trait
-modules (`std::clone`, `std::cmp` and `std::ops` so far; `default` and
-`convert` to come) are compiler-bound too, with the impls for std-lite's types here;
+modules (`std::clone`, `std::cmp`, `std::ops`, `std::default` and
+`std::convert`) are compiler-bound too, with the impls for std-lite's types here;
 `host/lib.rs` maps each to core's.
 
 | Intrinsic | Lowers to |

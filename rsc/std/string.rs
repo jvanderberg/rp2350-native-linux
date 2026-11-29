@@ -7,6 +7,8 @@ use super::vec::Vec;
 use super::clone::Clone;
 use super::cmp::{Eq, PartialEq};
 use super::ops::Deref;
+use super::default::Default;
+use super::convert::From;
 
 pub struct String {
     vec: Vec<u8>,
@@ -118,6 +120,18 @@ impl Deref for String {
     type Target = str;
     fn deref(&self) -> &str {
         self.as_str()
+    }
+}
+
+impl Default for String {
+    fn default() -> String {
+        String::new()
+    }
+}
+
+impl<'a> From<&'a str> for String {
+    fn from(s: &'a str) -> String {
+        String::from(s)
     }
 }
 

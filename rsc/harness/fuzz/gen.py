@@ -220,8 +220,11 @@ class Ctx:
 
 class Gen:
     def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False, known_triggers=False,
-                 clone=False, eq=False, ord=False, heap=False):
+                 clone=False, eq=False, ord=False, heap=False, conv=False):
         self.r = random.Random(seed)
+        self.conv = conv  # Default (derive, T::default(), ..Default::default()), From/Into, ? through From
+        self.default_types = set()  # value structs and enums deriving Default
+        self.from_impls = {}  # struct -> T of its `impl From<T>`
         self.heap = heap  # String, Vec<T>, Box<T> as Drop types (with --drop): clone, ==, push, len, {:?}
         self.ord = ord  # PartialOrd/Ord: derives, an impl by hand (overriding lt), PartialOrd<T>, cmp, max/min/clamp
         self.ord_impl = set()  # value structs with a hand-written PartialOrd
@@ -234,7 +237,7 @@ class Gen:
         self.clone = clone  # Clone on the Drop types: derived or by hand, `.clone()`, `dup<T: Clone>`
         self.clonable = set()  # names of the Drop types that are Clone
         self.clone_impl = set()  # ... with a hand-written impl (it prints, and the id goes up 1000)
-        self.qpath = qpath  # <T as Trait>::f (rsc: "a qualified path is not supported")
+        self.qpath = True  # <T as Trait>::f, with --m5 (supported since ef40308; the flag stays, a no-op)
         self.nest = 0  # expr calls in progress
         self.known_triggers = known_triggers  # generate what triggers the reported, unfixed bugs
         self.drop = random.Random(seed ^ 0x5eed).random() < 0.5 if drop is None else drop
@@ -404,8 +407,8 @@ class Gen:
             ts, fields = self.p.structs[name]
             if er.random() < 0.3:
                 self.eq_impl.add(name)
-            if is_int(fields[0][1]) and er.random() < 0.3 and self.known_triggers:
-                self.eq_cross[name] = fields[0][1]  # bug 12: rsc picks the wrong one of two impls
+            if is_int(fields[0][1]) and er.random() < 0.3:
+                self.eq_cross[name] = fields[0][1]
         self.compute_eq_types()
         for name in sorted(self.p.ncs) + sorted(self.p.ncenums):
             if er.random() < 0.7:
@@ -469,6 +472,147 @@ class Gen:
             return self.is_ord(t[1]) and self.is_ord(t[2])
         return False
 
+    def pick_conv(self):
+        cr = random.Random(self.seed ^ 0xc0e7)
+        changed = True
+        while changed:
+            changed = False
+            for name in sorted(self.p.structs) + sorted(self.p.enums):
+                if name in self.default_types:
+                    continue
+                if name in self.p.enums:
+                    ok = any(k == "unit" for _, k, _ in self.p.enums[name])
+                else:
+                    ok = all(self.is_default(ft) for _, ft in self.p.structs[name][1])
+                if ok:
+                    self.default_types.add(name)
+                    changed = True
+        for name in sorted(self.p.structs):
+            ft = self.p.structs[name][1][0][1]
+            # bug 14: rsc can't infer `None`/`Ok(x)` through a From impl (`let s: S = None.into();`)
+            if cr.random() < 0.5 and (self.known_triggers or not self.needs_infer(ft)):
+                self.from_impls[name] = ft
+
+    def needs_infer(self, t):
+        """t's literals can leave a type to infer (None, Ok(x), Err(e))."""
+        if isinstance(t, str):
+            return False
+        k = kind(t)
+        if k in ("opt", "res"):
+            return True
+        if k == "tup":
+            return any(self.needs_infer(x) for x in t[1:])
+        if k in ("arr", "pair"):
+            return self.needs_infer(t[1])
+        return False
+
+    def is_default(self, t):
+        if isinstance(t, str):
+            return True
+        k = kind(t)
+        if k in ("st", "en"):
+            return t[1] in self.default_types
+        if k == "tup":
+            return all(self.is_default(x) for x in t[1:])
+        if k == "arr":
+            return t[2] <= 32 and self.is_default(t[1])
+        if k == "pair":
+            return self.is_default(t[1])
+        return k == "opt"
+
+    # lossless std From conversions: to -> [from]
+    INT_FROM = {"i16": ["i8", "u8", "bool"], "i32": ["i8", "i16", "u8", "u16", "bool"],
+                "i64": ["i8", "i16", "i32", "u8", "u16", "u32", "bool"], "u16": ["u8", "bool"],
+                "u32": ["u8", "u16", "char", "bool"], "u64": ["u8", "u16", "u32", "bool"],
+                "usize": ["u8", "u16", "bool"], "isize": ["i8", "i16", "u8", "bool"], "u8": ["bool"], "i8": ["bool"]}
+
+    CONV_SRC = """#[derive(Debug)]
+struct ErrA(u32);
+#[derive(Debug)]
+struct ErrB(u32);
+impl From<ErrA> for ErrB {
+    fn from(e: ErrA) -> ErrB {
+        ErrB(e.0 ^ 1000)
+    }
+}
+fn step(x: i32) -> Result<i32, ErrA> {
+    if x % 3 == 0 { Err(ErrA(x as u32)) } else { Ok(x / 2 + 1) }
+}
+fn chain(x: i32) -> Result<i32, ErrB> {
+    let a = step(x)?;
+    let b = step(a)?;
+    Ok(a ^ b)
+}
+fn conv_err(x: i32) -> u32 {
+    match chain(x) {
+        Ok(v) => v as u32,
+        Err(ErrB(c)) => c,
+    }
+}
+"""
+
+    def conv_source(self):
+        o = [self.CONV_SRC]
+        for name in sorted(self.from_impls):
+            ts, fields = self.p.structs[name]
+            ft = fields[0][1]
+            self.const_mode = True  # literals only
+            rest = [self.lit_expr(t, Env(), None, False) if not isinstance(t, str) else self.lit(t, True) for _, t in fields[1:]]
+            self.const_mode = False
+            if ts:
+                body = "%s(%s)" % (name, ", ".join(["x"] + rest))
+            else:
+                body = "%s { %s }" % (name, ", ".join(["%s: x" % fields[0][0]] + ["%s: %s" % (f, e) for (f, _), e in zip(fields[1:], rest)]))
+            o.append("impl From<%s> for %s {\n    fn from(x: %s) -> %s {\n        %s\n    }\n}\n" % (
+                self.p.rs(ft), name, self.p.rs(ft), name, body))
+        return o
+
+    def conv_int_expr(self, t, env, ctx, d):
+        c = self.wpick([(2, "err"), (3 if t in self.INT_FROM else 0, "from"), (1, "default")])
+        if c == "err":
+            a, _ = self.expr("i32", env, ctx, d + 1, True)
+            return "(conv_err(%s) as %s)" % (a, t), True
+        if c == "from":
+            src = self.pick(self.INT_FROM[t])
+            a, ao = self.expr(src, env, ctx, d + 1, True)
+            if self.chance(0.3):
+                return "<%s as From<%s>>::from(%s)" % (t, src, a), ao
+            return "%s::from(%s)" % (t, a), ao
+        return "%s::default()" % t, False
+
+    def conv_struct_expr(self, t, env, ctx, d):
+        name = t[1]
+        cs = []
+        if name in self.from_impls:
+            cs.append("from")
+        if name in self.default_types:
+            cs += ["default", "update"] if not self.p.structs[name][0] else ["default"]
+        if not cs:
+            return None
+        c = self.pick(cs)
+        if c == "from":
+            a, ao = self.expr(self.from_impls[name], env, ctx, d + 1, True)
+            return "%s::from(%s)" % (name, a), ao
+        if c == "default":
+            return "%s::default()" % name, False
+        f, ft = self.pick(self.p.structs[name][1])
+        a, ao = self.expr(ft, env, ctx, d + 1, True)
+        return "%s { %s: %s, ..Default::default() }" % (name, f, a), ao
+
+    def s_into(self, env, ctx, ind):
+        """let v: S = x.into(); (and ints: let v: i64 = x.into();)"""
+        pad = "    " * ind
+        name = ctx.fresh()
+        if self.from_impls and self.chance(0.6):
+            sn = self.pick(sorted(self.from_impls))
+            t, src = ("st", sn), self.from_impls[sn]
+        else:
+            tn = self.pick(sorted(self.INT_FROM))
+            t, src = tn, self.pick(self.INT_FROM[tn])
+        a, ao = self.expr(src, env, ctx, 1, True)
+        env.add(Var(name, t, False, True))
+        return ["%slet %s: %s = (%s).into();" % (pad, name, self.p.rs(t), a)]
+
     def value_derives(self, name, struct):
         ds = ["Clone", "Copy", "Debug"]
         if not (struct and name in self.eq_impl):
@@ -479,6 +623,8 @@ class Gen:
             ds.append("PartialOrd")
         if name in self.ord_types:
             ds.append("Ord")
+        if name in self.default_types:
+            ds.append("Default")
         return "#[derive(%s)]" % ", ".join(ds)
 
     def ord_source(self):
@@ -644,6 +790,9 @@ class Gen:
             v = self.pick(vs)
             ps = [p for p, _ in self.places(env, v.ty, ctx)]
             p = self.pick(ps) if ps else v.name
+            if kind(v.ty) in HEAP and self.chance(0.4):
+                # against a temporary (or, for a String, a &str)
+                p = self.pick(self.STRS) if v.ty == ("hs", "String") and self.chance(0.5) else self.nc_lit(v.ty, env, ctx)
             return "(%s %s %s)" % (v.name, self.pick(["==", "!="]), p)
         vs = [v for v in env.vars() if kind(v.ty) in ("tup", "arr", "st", "en", "opt", "res", "pair") or v.ty in INTS]
         if not vs:
@@ -732,11 +881,7 @@ class Gen:
                     o.append("        %s { id: self.id + 1000, v: self.v }" % name)
                 else:
                     o.append('        println!("clone %s");' % name)
-                    # bug 13: .clone() of a &'static str (or what holds one) keeps the borrow's lifetime
-                    # in rsc; the Copy fields are copied unless --known-triggers
-                    o.append("        %s { %s }" % (name, ", ".join(
-                        "%s: self.%s.clone()" % (f, f) if is_nc(ft) or self.known_triggers else "%s: self.%s" % (f, f)
-                        for f, ft in fields)))
+                    o.append("        %s { %s }" % (name, ", ".join("%s: self.%s.clone()" % (f, f) for f, ft in fields)))
                 o.append("    }")
                 o.append("}")
                 o.append("")
@@ -1039,7 +1184,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
 """
 
     def m5_source(self):
-        pd = "Clone, Copy, Debug, PartialEq" + (", Eq" if self.eq or self.ord else "") + (", PartialOrd, Ord" if self.ord else "")
+        pd = "Clone, Copy, Debug, PartialEq" + (", Eq" if self.eq or self.ord else "") + (", PartialOrd, Ord" if self.ord else "") + \
+            (", Default" if self.conv else "")
         o = [self.M5_SRC.replace("#[derive(Clone, Copy, Debug, PartialEq)]\nstruct Pair", "#[derive(%s)]\nstruct Pair" % pd, 1)]
         if self.clone:
             o.append("fn dup<T: Clone>(x: &T) -> T {\n    x.clone()\n}\n")
@@ -1221,9 +1367,11 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             o.append(self.value_derives(name, False))
             o.append("enum %s {" % name)
             ds = self.p.discs.get(name)
+            dflt = name in self.default_types
             for j, (v, k, payload) in enumerate(self.p.enums[name]):
                 if k == "unit":
-                    o.append("    %s%s," % (v, " = %d" % ds[j] if ds and ds[j] is not None else ""))
+                    o.append("    %s%s%s," % ("#[default] " if dflt else "", v, " = %d" % ds[j] if ds and ds[j] is not None else ""))
+                    dflt = False
                 elif k == "tup":
                     o.append("    %s(%s)," % (v, ", ".join(self.p.rs(t) for _, t in payload)))
                 else:
@@ -1449,9 +1597,6 @@ fn build<T: Make + Val>(n: u32) -> i64 {
 
     def enum_lit(self, t, env, ctx):
         vs = self.p.enums[t[1]]
-        if self.const_mode:
-            # rsc: "an enum struct variant in a constant is not supported" (planned)
-            vs = [v for v in vs if v[1] != "rec"]
         vname, vk, payload = self.pick(vs)
         if vk == "unit":
             return "%s::%s" % (t[1], vname)
@@ -1533,7 +1678,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             # many operands live at once: register pressure
             ops = [self.expr(t, env, ctx, d + 2, suffix) for _ in range(self.r.randint(6, 12))]
             return "(" + " ^ ".join(o for o, _ in ops) + ")", any(o for _, o in ops)
-        c = self.wpick([(4, "bin_safe"), (3, "bit"), (2, "shift"), (2, "cast"), (2, "divrem"), (2, "constdiv"), (1 if self.ord else 0, "ordx"), (2 if self.heap else 0, "heapx"), (1, "neg"),
+        c = self.wpick([(4, "bin_safe"), (3, "bit"), (2, "shift"), (2, "cast"), (2, "divrem"), (2, "constdiv"), (1 if self.ord else 0, "ordx"), (2 if self.heap else 0, "heapx"), (2 if self.conv else 0, "conv"), (1, "neg"),
                         (1, "if"), (1, "match"), (2, "call"), (1, "helper"), (1, "block"), (1, "len"), (2, "hazard")])
         if c == "hazard":
             if self.chance(self.hazard * 10):
@@ -1599,6 +1744,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             return "(%s %s (%s | 1))" % (a, op, b), ao or bo
         if c == "ordx":
             return self.ord_scalar_expr(t, env, ctx, d)
+        if c == "conv":
+            return self.conv_int_expr(t, env, ctx, d)
         if c == "heapx":
             r = self.heap_scalar(t, env, ctx)
             if r:
@@ -1838,6 +1985,10 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         return self.leaf("char", env, ctx, True)
 
     def compound_expr(self, t, env, ctx, d, suffix):
+        if self.conv and kind(t) == "st" and self.chance(0.3):
+            r = self.conv_struct_expr(t, env, ctx, d)
+            if r:
+                return r
         c = self.wpick([(3, "leaf"), (2, "lit"), (2, "call"), (1, "if"), (1, "match")])
         if c == "call":
             r = self.call_expr(t, env, ctx, d)
@@ -2262,7 +2413,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
                         (0 if deep else 1, "while"), (0 if deep else 1, "loop"), (2, "match"),
                         (1, "iflet"), (1, "letelse"), (2, "callstmt"), (1, "brk"), (1, "ret"), (1, "q"),
                         (1, "assert"), (1, "slice_match"), (0 if deep else 1, "whilelet"), (1 if ctx.depth == 0 else 0, "nested_fn"),
-                        (1, "rem"), (1, "rangehaz")] +
+                        (1, "rem"), (1, "rangehaz"), (2 if self.conv else 0, "into")] +
                        ([(4, "nc_let"), (4, "nc_use")] if self.drop else []))
         try:
             m = getattr(self, "s_" + c)
@@ -2997,6 +3148,13 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         if not self.chance(self.hazard * 10):
             return None
         c = self.pick(["assert", "panic", "unreachable", "assert_eq", "assert_ne"])
+        if c in ("assert_eq", "assert_ne") and self.heap and self.chance(0.3):
+            ss = [p for p, _ in self.places(env, ("hs", "String"), ctx)]
+            if ss:
+                ctx.no_move += 1
+                y = self.pick(ss + self.STRS + ["String::from(%s)" % self.pick(self.STRS)])
+                ctx.no_move -= 1
+                return ["%s%s!(%s, %s);" % (pad, c, self.pick(ss), y)]
         if c in ("assert_eq", "assert_ne"):
             t = self.pick(list(INTS) + ["bool", "char"])
             x = self.opaque_operand(t, env, ctx)
@@ -3194,6 +3352,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             self.pick_eq()
         if self.ord:
             self.pick_ord()
+        if self.conv:
+            self.pick_conv()
         self.gen_globals()
         self.val_structs = set()
         if self.m5:
@@ -3213,6 +3373,8 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             o += self.eq_source()
         if self.ord:
             o += self.ord_source()
+        if self.conv:
+            o += self.conv_source()
         o += self.global_src
         for name in sorted(self.helpers):
             o.append(self.helpers[name])
@@ -3250,9 +3412,10 @@ def main(argv):
     ap.add_argument("--eq", action="store_true", help="PartialEq/Eq by hand, PartialEq<T>, generic and UFCS ==")
     ap.add_argument("--ord", action="store_true", help="PartialOrd/Ord: derives, by hand, cmp, max/min/clamp")
     ap.add_argument("--heap", action="store_true", help="String, Vec<T>, Box<T> as Drop types (with --drop)")
+    ap.add_argument("--conv", action="store_true", help="Default, From/Into, ? through a From error conversion")
     a = ap.parse_args(argv[1:])
     sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
-                         a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap).generate())
+                         a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv).generate())
 
 
 if __name__ == "__main__":
