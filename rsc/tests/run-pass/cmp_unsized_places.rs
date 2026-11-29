@@ -23,4 +23,7 @@ fn main() {
     let t = String::from("hello");
     println!("{} {}", t[..] == *s1, *s1 == t[..]);
     println!("{}", t[..2] >= s2[..2]);
+    // str against String: through PartialEq<String> for str (borrowed)
+    println!("{} {} {} {}", *s1 == t, t[..] != *s1, t == *s1, *s1 != t);
+    println!("{}", t);
 }
