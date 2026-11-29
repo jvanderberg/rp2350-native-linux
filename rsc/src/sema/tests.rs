@@ -33,6 +33,18 @@ fn codes(src: &str) -> Vec<String> {
     d.iter().map(|d| String::from(d.code.unwrap_or("-"))).collect()
 }
 
+/// `codes`, then borrowck's error codes for each body (not instances).
+fn codes_bck(src: &str) -> Vec<String> {
+    let (c, d) = run(src);
+    let mut out: Vec<String> = d.iter().map(|d| String::from(d.code.unwrap_or("-"))).collect();
+    if let Some(c) = c {
+        for b in c.bodies.iter().filter(|b| c.tcx.func(b.func).instance_of.is_none()) {
+            out.extend(crate::borrowck::check_body(&c.tcx, b).iter().filter(|d| d.level == crate::diag::Level::Error).map(|d| String::from(d.code.unwrap_or("-"))));
+        }
+    }
+    out
+}
+
 fn show(d: &[Diag]) -> String {
     let mut s = String::new();
     for x in d {
@@ -2439,16 +2451,6 @@ fn param_names_in_diagnostics() {
 /// before the iterator is E0597; kept alive, nothing.
 #[test]
 fn impl_trait_closure_borrows() {
-    let codes_bck = |src: &str| -> Vec<String> {
-        let (c, d) = run(src);
-        let mut out: Vec<String> = d.iter().map(|d| String::from(d.code.unwrap_or("-"))).collect();
-        if let Some(c) = c {
-            for b in c.bodies.iter().filter(|b| c.tcx.func(b.func).instance_of.is_none()) {
-                out.extend(crate::borrowck::check_body(&c.tcx, b).iter().filter(|d| d.level == crate::diag::Level::Error).map(|d| String::from(d.code.unwrap_or("-"))));
-            }
-        }
-        out
-    };
     let f = "fn above<'a>(ks: &'a [u32], lo: &'a u32) -> impl Iterator<Item = &'a u32> + 'a { ks.iter().filter(move |k| *k >= lo) }\n";
     let bad = std::format!("{f}fn main() {{ let v = vec![1u32, 5]; let it = {{ let lo = 2; above(&v, &lo) }}; let _ = it.count(); }}");
     assert_eq!(codes_bck(&bad), ["E0597"]);
@@ -2473,6 +2475,16 @@ fn fn_param_patterns() {
     let ok = "struct P { x: i32 }\nfn f(&(a, b): &(i32, i32), P { x }: P) -> i32 { a + b + x }\nfn main() { let _ = f(&(1, 2), P { x: 3 }); }";
     assert!(codes(ok).is_empty(), "{:?}", codes(ok));
     assert_eq!(codes("fn f((a, b): u8) -> u8 { a }\nfn main() {}").first().map(|s| s.as_str()), Some("E0308"));
+}
+
+/// G35 under 2021: an `impl Trait` return captures the lifetimes its
+/// bounds name (and the elided one through `&`), not the others.
+#[test]
+fn impl_trait_capture_2021() {
+    let ok = "fn f<'a>(x: &'a [u8], y: &[u8]) -> impl Iterator<Item = u8> + 'a { let _ = y.len(); x.iter().copied() }\nfn main() { let a = [1u8]; let mut b = [2u8]; let it = f(&a, &b); b[0] = 3; let _ = it.count(); }";
+    assert!(codes_bck(ok).is_empty(), "{:?}", codes_bck(ok));
+    assert_eq!(codes_bck("fn f<'a>(x: &'a [u8], y: &[u8]) -> impl Iterator<Item = u8> + 'a { let _ = y.len(); x.iter().copied() }\nfn main() { let mut a = [1u8]; let b = [2u8]; let it = f(&a, &b); a[0] = 3; let _ = it.count(); }"), ["E0506"]);
+    assert_eq!(codes_bck("fn e(x: &[u8]) -> impl Iterator<Item = &u8> { x.iter() }\nfn main() { let mut a = [1u8]; let it = e(&a); a[0] = 3; let _ = it.count(); }"), ["E0506"]);
 }
 
 /// G82: associated consts in traits: declared, defaulted, read through

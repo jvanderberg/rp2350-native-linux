@@ -172,8 +172,10 @@ fuzz gate or a test note pointing here.
   rsc checks the bound on the hidden type, then lets callers see the
   concrete type. A caller can use that type's inherent methods and other
   traits, or assign it to a variable of the concrete type; rustc rejects
-  those. Two such fns with the same hidden type also unify. The returned
-  value is treated as borrowing from every input lifetime, which matches
-  edition 2024's capture rule. Edition 2021's narrower rule is not
-  enforced. A `Copy` bound on it (`-> impl Copy`) isn't checked. These
-  are missed errors only.
+  those. Two such fns with the same hidden type also unify. A `Copy`
+  bound on it (`-> impl Copy`) isn't checked. These are missed errors
+  only. The returned value borrows from the lifetimes rustc's edition
+  rule captures: every input lifetime under 2024, and under 2021 only
+  those its bounds name (`+ 'a`, `Item = &'a T`, `'_` or `&` for the
+  elided one). A 2021 body whose hidden type uses another lifetime is
+  accepted (rustc: E0700).

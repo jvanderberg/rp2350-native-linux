@@ -562,8 +562,10 @@ pub struct Sema {
     /// check_obligations), checked once its IR is built.
     pub closure_obligs: Vec<(FileId, Sp, TyId, u32, Vec<TyId>)>,
     /// G35: each fn returning `impl Tr`, its bounds (on `Param(OPAQUE +
-    /// k)`) and its body's state: 0 not checked, 1 checking, 2 done.
-    pub opaques: Vec<(FnId, Vec<traits::Bound>, u8)>,
+    /// k)`), its body's state (0 not checked, 1 checking, 2 done) and the
+    /// lifetimes its hidden type may capture, a mask by number (2021's
+    /// rule: those its bounds name; None: all, 2024's).
+    pub opaques: Vec<(FnId, Vec<traits::Bound>, u8, Option<u64>)>,
     /// The fn whose body is being checked: its parameters' names in
     /// diagnostics (G59).
     pub cur_fn: Option<FnId>,
@@ -984,13 +986,15 @@ impl Sema {
 
     /// G35: the hidden type's region slots (its closures' captures known
     /// once its body's IR is built): a lifetime of its own that every
-    /// other one outlives (rustc 2024's capture of all).
+    /// captured one outlives (2024: all of them; 2021: those its bounds
+    /// name, `opaques`).
     pub fn hidden_regions(&mut self, f: FnId) {
         let n = self.slot_count(self.tcx.func(f).ret) as usize;
+        let caps = self.opaques.iter().find(|o| o.0 == f).and_then(|o| o.3);
         if let Some(r) = self.tcx.fns[f.0 as usize].regions.as_mut().filter(|_| n > 0) {
             r.count += 1;
             let c = r.count;
-            r.bounds.extend((1..c).map(|i| (i, c)));
+            r.bounds.extend((1..c).filter(|&i| caps.is_none_or(|m| m >> (i & 63) & 1 != 0)).map(|i| (i, c)));
             r.refs.extend(core::iter::repeat_n(c, n));
         }
     }

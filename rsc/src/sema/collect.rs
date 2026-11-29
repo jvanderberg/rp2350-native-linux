@@ -2411,7 +2411,7 @@ impl Sema {
                 let m = self.ty(TyKind::Param(OPAQUE + self.opaques.len() as u32));
                 let mut ob = Vec::new();
                 self.param_bounds(ast, bs, m, sc, self_ty, file, ast[t].sp, &mut ob);
-                self.opaques.push((f, ob, 0));
+                self.opaques.push((f, ob, 0, None));
                 self.impl_params.push((t, m));
             }
         }
@@ -2818,6 +2818,35 @@ impl Sema {
     /// `params` and `ret` are its resolved types, `il` its impl's lifetimes,
     /// `impl_self` its impl's self type (None for a free fn or a trait's
     /// method).
+    /// G35 under 2021: an `impl Tr` return (`r`) captures only the
+    /// lifetimes its bounds name: `'a`, and `'_` or a bare `&` for the
+    /// elided output's (`out`). Read from its source (its types are
+    /// region-erased), into `opaques` as a mask.
+    #[inline(never)]
+    fn opaque_caps(&mut self, ast: &Ast, r: ast::TyId, f: FnId, file: FileId, names: &[Sym], out: Option<u32>) {
+        let Some(o) = self.opaques.last_mut().filter(|o| o.0 == f && matches!(ast[r].kind, ast::TyKind::ImplTrait(_))) else { return };
+        let (src, sp) = (&self.srcs[file.0 as usize], ast[r].sp);
+        let txt = src.get(sp.lo as usize..sp.hi as usize).unwrap_or(&[]);
+        let mut caps = 0u64;
+        for (i, &c) in txt.iter().enumerate() {
+            let l = if c == b'\'' {
+                let j = i + 1 + txt[i + 1..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
+                let nm = &txt[i..j];
+                if nm == b"'_" {
+                    out
+                } else {
+                    names.iter().position(|&x| self.sy.get(x) == nm).map(|p| p as u32 + 1)
+                }
+            } else if c == b'&' && txt.get(i + 1) != Some(&b'\'') {
+                out
+            } else {
+                None
+            };
+            caps |= l.map_or(0, |l| 1 << (l & 63));
+        }
+        o.3 = Some(caps);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn sig_regions(&mut self, ast: &Ast, decl: &ast::FnDecl, params: &[TyId], ret: TyId, il: Option<&ImplLts>, impl_self: Option<TyId>, f: FnId, file: FileId) -> Option<crate::ty::SigRegions> {
         let mut names: Vec<Sym> = il.map(|i| i.names.clone()).unwrap_or_default();
@@ -2868,6 +2897,13 @@ impl Sema {
                 None => Err(cx.inputs.is_empty()),
             });
             self.lt_walk(ast, r, ret, &mut cx, file);
+        }
+        if let (Some(r), crate::syntax::Edition::E2021) = (decl.ret, self.opts.edition) {
+            let out = match cx.mode {
+                LtMode::Output(Ok(l)) => Some(l),
+                _ => None,
+            };
+            self.opaque_caps(ast, r, f, file, &names, out);
         }
         // elided: the impl's anonymous lifetimes, and every fresh one
         let named = names.len() as u32;
