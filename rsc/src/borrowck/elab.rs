@@ -21,12 +21,15 @@ use alloc::vec::Vec;
 use super::moves::{drop_style, DropElab, DropStyle, MovePaths, NO_PATH};
 use crate::ir::{Bb, Block, Body, Const, ConstKind, Local, LocalDecl, LocalKind, Operand, Place, Proj, Rvalue, Stmt, StmtKind, TermKind, Terminator};
 use crate::syntax::ast::Sp;
-use crate::ty::{IntTy, Tcx, TyId, TyKind};
+use crate::ty::{IntTy, Mutbl, Tcx, TyId, TyKind};
 
 const NO_LOCAL: Local = Local(u32::MAX);
 
 /// Rewrite `body`'s drops by `el` (from `moves::check` on the same body).
-pub fn elaborate(tcx: &mut Tcx, body: &mut Body, el: &DropElab) {
+/// Some(span) of a drop of a Box whose contents were moved out but whose
+/// `box_frees` has no entry (sema's to provide): the body must be
+/// rejected, since its elaboration is incomplete.
+pub fn elaborate(tcx: &mut Tcx, body: &mut Body, el: &DropElab) -> Option<Sp> {
     // Borrowck's false edges go (rustc's CleanupPostBorrowck): what runs
     // takes the real one.
     let mut false_edges = false;
@@ -36,8 +39,9 @@ pub fn elaborate(tcx: &mut Tcx, body: &mut Body, el: &DropElab) {
             false_edges = true;
         }
     }
+    let mut missing = None;
     if !el.drops.is_empty() {
-        drops(tcx, body, el);
+        missing = drops(tcx, body, el);
     }
     // The blocks only an imaginary edge reached (the arms after an
     // irrefutable one, a guard's other arms) go: after elaboration, whose
@@ -45,6 +49,7 @@ pub fn elaborate(tcx: &mut Tcx, body: &mut Body, el: &DropElab) {
     if false_edges {
         prune(body);
     }
+    missing
 }
 
 /// Removes the blocks not reachable from the entry, renumbering the rest
@@ -99,7 +104,7 @@ fn succs_mut(t: &mut TermKind, mut f: impl FnMut(&mut Bb)) {
     }
 }
 
-fn drops(tcx: &mut Tcx, body: &mut Body, el: &DropElab) {
+fn drops(tcx: &mut Tcx, body: &mut Body, el: &DropElab) -> Option<Sp> {
     let mp = &el.paths;
     let span = body.span;
     let u8t = tcx.intern(TyKind::Int(IntTy::U8));
@@ -168,7 +173,7 @@ fn drops(tcx: &mut Tcx, body: &mut Body, el: &DropElab) {
         }
     }
     // The drops.
-    let mut lo = Lower { tcx, body, mp, flag: &flag, parts: &[] };
+    let mut lo = Lower { tcx, body, mp, flag: &flag, parts: &[], missing: None };
     for site in &el.drops {
         let bb = site.bb.0 as usize;
         let tspan = lo.body.blocks[bb].term.span;
@@ -189,10 +194,11 @@ fn drops(tcx: &mut Tcx, body: &mut Body, el: &DropElab) {
         };
         lo.body.blocks[bb].term.kind = kind;
     }
+    let missing = lo.missing;
     // The flags' values at entry, before block 0 (a block of its own when
     // something jumps back to block 0).
     if init.is_empty() {
-        return;
+        return missing;
     }
     let body = lo.body;
     let mut to_entry = false;
@@ -211,6 +217,7 @@ fn drops(tcx: &mut Tcx, body: &mut Body, el: &DropElab) {
         init.append(&mut b.stmts);
         b.stmts = init;
     }
+    missing
 }
 
 fn set(u8t: TyId, l: Local, v: bool, span: Sp) -> Stmt {
@@ -243,9 +250,16 @@ struct Lower<'a> {
     flag: &'a [Local],
     /// The current open drop's parts: (path, maybe init, maybe uninit).
     parts: &'a [(u32, bool, bool)],
+    /// A Box drop that found no `box_frees` entry.
+    missing: Option<Sp>,
 }
 
 impl Lower<'_> {
+    fn temp(&mut self, ty: TyId, span: Sp) -> Local {
+        self.body.locals.push(LocalDecl { ty, kind: LocalKind::Temp, mutable: false, name: None, span });
+        Local(self.body.locals.len() as u32 - 1)
+    }
+
     fn block(&mut self, stmts: Vec<Stmt>, kind: TermKind, span: Sp) -> Bb {
         self.body.blocks.push(Block { stmts, term: Terminator { kind, span } });
         Bb(self.body.blocks.len() as u32 - 1)
@@ -333,6 +347,41 @@ impl Lower<'_> {
                 }
                 next
             }
+            // A Box with its contents (partly) moved out (M5 5b): what is
+            // left of them, by their own state, then the allocation, by
+            // the Box's own (sema's box_free: `_p = copy (b.0); free(move
+            // _p)`; its Drop impl would drop the contents again).
+            TyKind::Adt(a, args) if self.tcx.lang.boxed == Some(a) && args.len() == 1 && self.child(p, Proj::Deref).is_some() => {
+                let c = self.child(p, Proj::Deref).unwrap();
+                let free = match self.body.box_frees.iter().find(|x| x.0 == args[0]) {
+                    Some((_, callee)) => {
+                        let callee = callee.clone();
+                        let ptr = self.tcx.intern(TyKind::RawPtr(Mutbl::Mut, args[0]));
+                        let unit = self.tcx.unit();
+                        let (pl, dl) = (self.temp(ptr, span), self.temp(unit, span));
+                        let mut f = place.clone();
+                        f.proj.push(Proj::Field(0));
+                        let read = Stmt { kind: StmtKind::Assign(Place::local(pl), Rvalue::Use(Operand::Copy(f))), span };
+                        let call = TermKind::Call { func: callee, args: vec![Operand::Move(Place::local(pl))], dest: Place::local(dl), target: Some(succ) };
+                        let free = self.block(vec![read], call, span);
+                        match self.state(p) {
+                            (false, _) => succ,
+                            (true, false) => free,
+                            (true, true) => {
+                                let t = test(self.flag[p as usize], free, succ);
+                                self.block(Vec::new(), t, span)
+                            }
+                        }
+                    }
+                    None => {
+                        self.missing.get_or_insert(span);
+                        succ
+                    }
+                };
+                let mut q = place;
+                q.proj.push(Proj::Deref);
+                self.drop(q, c, free, span)
+            }
             // A value with a Drop impl has no paths inside (moves::add): it
             // goes whole, by its own state, never field by field.
             TyKind::Adt(a, _) if self.tcx.adt(a).has_drop => self.shallow(place, p, succ, span),
@@ -390,6 +439,7 @@ impl Lower<'_> {
             let k = self.tcx.kind(t).clone();
             match (e, k) {
                 (Proj::Deref, TyKind::Ref(_, x) | TyKind::RawPtr(_, x)) => t = x,
+                (Proj::Deref, TyKind::Adt(a, args)) if self.tcx.lang.boxed == Some(a) && args.len() == 1 => t = args[0],
                 (Proj::Field(i), TyKind::Tuple(ts)) => t = ts[i as usize],
                 (Proj::Field(i), TyKind::Adt(a, args)) => t = self.tcx.field_ty(a, &args, variant.unwrap_or(0), i),
                 (Proj::Downcast(v), _) => {
@@ -431,13 +481,25 @@ mod tests {
         /// A value of a type with `impl Drop` (testmir's `drop struct`).
         Obj(u32),
         Agg(u32, Vec<V>),
+        /// A Box: its allocation and its contents (`Deref`).
+        Box(u32, alloc::boxed::Box<V>),
+        /// A Box's `ptr` (`copy (_b.0)`): passing it to a call frees it.
+        Ptr(u32),
     }
+
+    /// A freed allocation, in a trace (after its contents' drops).
+    const FREE: u32 = 1 << 31;
 
     fn objs(v: &V, out: &mut Vec<u32>) -> bool {
         match v {
             V::Obj(i) => {
                 out.push(*i);
                 true
+            }
+            V::Box(i, c) => {
+                let full = objs(c, out);
+                out.push(*i | FREE);
+                full
             }
             V::Agg(_, vs) => vs.iter().fold(true, |full, x| objs(x, out) && full),
             V::Un => false,
@@ -470,6 +532,7 @@ mod tests {
             match (e, v) {
                 (Proj::Field(i), V::Agg(_, vs)) => Run::at(&mut vs[i as usize], rest),
                 (Proj::Downcast(_), v) => Run::at(v, rest),
+                (Proj::Deref, V::Box(_, c)) => Run::at(c, rest),
                 (Proj::ConstIndex { offset, min_length, from_end }, V::Agg(_, vs)) => {
                     let k = if from_end { min_length - offset } else { offset };
                     Run::at(&mut vs[k as usize], rest)
@@ -478,7 +541,33 @@ mod tests {
             }
         }
         fn get(&mut self, p: &Place) -> V {
+            if let Some((&Proj::Field(0), base)) = p.proj.split_last() {
+                if let V::Box(i, _) = Run::at(&mut self.locals[p.local.0 as usize], base) {
+                    return V::Ptr(*i);
+                }
+            }
             Run::at(&mut self.locals[p.local.0 as usize], &p.proj).clone()
+        }
+        /// box_free: the Box holding allocation `i` is gone (what is left
+        /// of its contents leaks).
+        fn free(&mut self, i: u32) {
+            fn kill(v: &mut V, i: u32, leaked: &mut Vec<u32>) -> bool {
+                match v {
+                    V::Box(j, c) if *j == i => {
+                        objs(c, leaked);
+                        *v = V::Un;
+                        true
+                    }
+                    V::Box(_, c) => kill(c, i, leaked),
+                    V::Agg(_, vs) => vs.iter_mut().any(|x| kill(x, i, leaked)),
+                    _ => false,
+                }
+            }
+            let mut locals = core::mem::take(&mut self.locals);
+            let found = locals.iter_mut().any(|v| kill(v, i, &mut self.t.leaked));
+            self.locals = locals;
+            assert!(found, "free of allocation {} not in a Box", i);
+            self.t.dropped.push(i | FREE);
         }
         fn set(&mut self, p: &Place, v: V) {
             // A write to a field of a Drop value: the value stays (opaque).
@@ -533,6 +622,12 @@ mod tests {
             let tcx = self.tcx;
             match tcx.kind(t) {
                 TyKind::Param(n) if (*n as usize) < args.len() => self.arg(args[*n as usize], &[]),
+                TyKind::Adt(a, xs) if tcx.lang.boxed == Some(*a) => {
+                    let x = xs[0];
+                    self.next += 1;
+                    let i = self.next;
+                    V::Box(i, alloc::boxed::Box::new(self.arg(x, args)))
+                }
                 TyKind::Tuple(ts) => V::Agg(0, ts.iter().map(|&x| self.arg(x, args)).collect()),
                 TyKind::Adt(a, xs) if !tcx.adt(*a).has_drop && tcx.adt(*a).variants.len() == 1 => {
                     let xs: Vec<TyId> = xs.clone();
@@ -586,13 +681,18 @@ mod tests {
                     }
                     TermKind::Call { func, args, dest, target } => {
                         for o in args {
-                            let v = self.operand(o);
-                            objs(&v, &mut self.t.consumed);
+                            match self.operand(o) {
+                                V::Ptr(i) => self.free(i),
+                                v => {
+                                    objs(&v, &mut self.t.consumed);
+                                }
+                            }
                         }
                         let crate::ir::Callee::Fn(f) = func else { panic!() };
                         let ret = self.tcx.func(*f).ret;
                         let v = match self.tcx.kind(ret) {
                             TyKind::Bool => V::Unknown,
+                            TyKind::Adt(a, _) if self.tcx.lang.boxed == Some(*a) => self.arg(ret, &[]),
                             TyKind::Adt(a, _) if self.tcx.adt(*a).has_drop => {
                                 self.next += 1;
                                 V::Obj(self.next)
@@ -676,6 +776,159 @@ fn cond() -> bool;
 fn sink(D);
 fn make() -> D;
 ";
+
+    const BOX_DECLS: &str = "
+drop struct D { i32 }
+struct P { D, D }
+drop struct Box { *mut T }
+fn new_box() -> Box<P>;
+fn free(*mut P);
+fn cond() -> bool;
+fn sink(D);
+fn sinkp(P);
+";
+
+    #[test]
+    fn box_contents_moved() {
+        // M5 5b: a Box whose contents were moved out: wholly (box_free
+        // only), partly (the other field, then box_free), maybe (a flag
+        // between the whole drop and box_free), re-initialized (the whole
+        // drop again), and not at all (the whole drop).
+        let src = format!(
+            "{BOX_DECLS}
+fn whole() -> () {{
+    user _1: Box<P>;
+    temp _2: ();
+    box_free P = free;
+    bb0: {{
+        _1 = new_box() -> bb1;
+    }}
+    bb1: {{
+        _2 = sinkp(move (*_1)) -> bb2;
+    }}
+    bb2: {{
+        drop(_1) -> bb3;
+    }}
+    bb3: {{
+        _0 = const ();
+        return;
+    }}
+}}
+fn part() -> () {{
+    user _1: Box<P>;
+    temp _2: ();
+    box_free P = free;
+    bb0: {{
+        _1 = new_box() -> bb1;
+    }}
+    bb1: {{
+        _2 = sink(move (*_1).0) -> bb2;
+    }}
+    bb2: {{
+        drop(_1) -> bb3;
+    }}
+    bb3: {{
+        _0 = const ();
+        return;
+    }}
+}}
+fn maybe() -> () {{
+    user _1: Box<P>;
+    temp _2: bool;
+    temp _3: ();
+    box_free P = free;
+    bb0: {{
+        _1 = new_box() -> bb1;
+    }}
+    bb1: {{
+        _2 = cond() -> bb2;
+    }}
+    bb2: {{
+        switchInt(copy _2) -> [0: bb4, otherwise: bb3];
+    }}
+    bb3: {{
+        _3 = sink(move (*_1).1) -> bb4;
+    }}
+    bb4: {{
+        drop(_1) -> bb5;
+    }}
+    bb5: {{
+        _0 = const ();
+        return;
+    }}
+}}
+fn reinit() -> () {{
+    user mut _1: Box<P>;
+    temp _2: ();
+    temp _3: D;
+    temp _4: D;
+    box_free P = free;
+    bb0: {{
+        _1 = new_box() -> bb1;
+    }}
+    bb1: {{
+        _2 = sinkp(move (*_1)) -> bb2;
+    }}
+    bb2: {{
+        _3 = D {{ const 1 }};
+        _4 = D {{ const 2 }};
+        (*_1) = P {{ move _3, move _4 }};
+        drop(_1) -> bb3;
+    }}
+    bb3: {{
+        _0 = const ();
+        return;
+    }}
+}}
+fn kept() -> () {{
+    user _1: Box<P>;
+    bb0: {{
+        _1 = new_box() -> bb1;
+    }}
+    bb1: {{
+        drop(_1) -> bb2;
+    }}
+    bb2: {{
+        _0 = const ();
+        return;
+    }}
+}}"
+        );
+        // Drops left: whole none, part one (`(*_1).1`), maybe the
+        // conditional whole drop and the other field, reinit and kept the
+        // whole Box.
+        assert_eq!(case(&src), [0, 1, 2, 1, 1]);
+    }
+
+    #[test]
+    fn box_free_missing() {
+        // Without a box_frees entry the elaboration is incomplete: the body
+        // is rejected (sema's to provide one), never dropped twice.
+        let src = format!(
+            "{BOX_DECLS}
+fn whole() -> () {{
+    user _1: Box<P>;
+    temp _2: ();
+    bb0: {{
+        _1 = new_box() -> bb1;
+    }}
+    bb1: {{
+        _2 = sinkp(move (*_1)) -> bb2;
+    }}
+    bb2: {{
+        drop(_1) -> bb3;
+    }}
+    bb3: {{
+        _0 = const ();
+        return;
+    }}
+}}"
+        );
+        let mut c = parse(&src);
+        let mut b = c.bodies.pop().unwrap();
+        let d = crate::borrowck::check_and_elaborate(&mut c.tcx, &mut b);
+        assert!(d.iter().any(|d| d.level == Level::Error && d.code.is_none()), "{:?}", d);
+    }
 
     #[test]
     fn whole_values() {

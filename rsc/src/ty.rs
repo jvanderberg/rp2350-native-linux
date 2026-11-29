@@ -342,8 +342,11 @@ impl SourceFile {
 pub struct Lang {
     pub option: Option<AdtId>,
     pub result: Option<AdtId>,
-    /// std's `Box<T>` (`struct Box<T> { ptr: *mut T }`, T sized): a
-    /// `Proj::Deref` of a Box place is `*(place.ptr)` (M5 step 5b).
+    /// std's `Box<T>` (M5 5b): a `Proj::Deref` on a place of this type is
+    /// its owned contents, `*(place.ptr)` to code generation; borrowck's
+    /// move paths, loans and drop elaboration see through it. Set by sema
+    /// when it collects std's Box; None before (and in a crate without
+    /// std).
     pub boxed: Option<AdtId>,
     /// The user's `fn main`.
     pub main: Option<FnId>,

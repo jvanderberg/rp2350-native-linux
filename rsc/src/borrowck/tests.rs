@@ -4722,3 +4722,187 @@ fn unchecked_census() {
         std::println!("{n:5}  {m}   (first: {w})");
     }
 }
+
+// ---- Box contents (M5 5b): `(*b)` is owned, a move path under b ----
+
+const BOX: &str = "
+drop struct D { i32 }
+struct S { D, D }
+drop struct Box { *mut T }
+fn take_box(Box<S>);
+fn take_s(S);
+fn take_d(D);
+fn use_d(&D);
+fn free(*mut S);
+fn make_box() -> Box<S>;
+";
+
+#[test]
+fn box_moves() {
+    // Moving `*b` leaves b partly moved: b, `*b` and its fields are then
+    // E0382; a field moved leaves the other one usable; `*b = v` puts the
+    // contents back.
+    case(&format!(
+        "{BOX}
+fn after(Box<S>) -> () {{
+    temp _2: ();
+    box_free S = free;
+    bb0: {{
+        _2 = take_s(move (*_1)) -> bb1;
+    }}
+    bb1: {{
+        _2 = take_box(move _1) -> bb2;                // ERR E0382
+    }}
+    bb2: {{
+        _0 = const ();
+        return;
+    }}
+}}
+fn twice(Box<S>) -> () {{
+    temp _2: ();
+    box_free S = free;
+    bb0: {{
+        _2 = take_s(move (*_1)) -> bb1;
+    }}
+    bb1: {{
+        _2 = take_d(move (*_1).1) -> bb2;             // ERR E0382
+    }}
+    bb2: {{
+        drop(_1) -> bb3;
+    }}
+    bb3: {{
+        _0 = const ();
+        return;
+    }}
+}}
+fn fields(Box<S>) -> () {{
+    temp _2: ();
+    box_free S = free;
+    bb0: {{
+        _2 = take_d(move (*_1).0) -> bb1;
+    }}
+    bb1: {{
+        _2 = take_d(move (*_1).1) -> bb2;
+    }}
+    bb2: {{
+        _2 = take_d(move (*_1).0) -> bb3;             // ERR E0382
+    }}
+    bb3: {{
+        drop(_1) -> bb4;
+    }}
+    bb4: {{
+        _0 = const ();
+        return;
+    }}
+}}
+fn reinit(mut Box<S>) -> () {{
+    temp _2: ();
+    temp _3: D;
+    temp _4: D;
+    box_free S = free;
+    bb0: {{
+        _2 = take_s(move (*_1)) -> bb1;
+    }}
+    bb1: {{
+        _3 = D {{ const 1 }};
+        _4 = D {{ const 2 }};
+        (*_1) = S {{ move _3, move _4 }};
+        _2 = take_box(move _1) -> bb2;
+    }}
+    bb2: {{
+        _0 = const ();
+        return;
+    }}
+}}"
+    ));
+}
+
+#[test]
+fn box_loans() {
+    // A loan of the contents is an ordinary loan of an owned place: moving
+    // them out while it lives is E0505, dropping the Box E0597 (rustc's
+    // "dropped here while still borrowed"). Mutability is the Box's
+    // binding's (E0594, E0596). Out of `**r` with `r: &Box<S>` is a move
+    // through a reference (E0507).
+    case(&format!(
+        "{BOX}
+fn move_borrowed(Box<S>) -> () {{
+    temp _2: &D;
+    temp _3: ();
+    box_free S = free;
+    bb0: {{
+        _2 = &(*_1).0;
+        _3 = take_s(move (*_1)) -> bb1;               // ERR E0505
+    }}
+    bb1: {{
+        _3 = use_d(copy _2) -> bb2;
+    }}
+    bb2: {{
+        drop(_1) -> bb3;
+    }}
+    bb3: {{
+        _0 = const ();
+        return;
+    }}
+}}
+fn drop_borrowed() -> () {{
+    user _1: Box<S>;
+    temp _2: &D;
+    temp _3: ();
+    temp _4: Box<S>;
+    bb0: {{
+        _4 = make_box() -> bb1;
+    }}
+    bb1: {{
+        _1 = move _4;
+        _2 = &(*_1).0;                                // ERR E0597
+        drop(_1) -> bb2;
+    }}
+    bb2: {{
+        _3 = use_d(copy _2) -> bb3;
+    }}
+    bb3: {{
+        _0 = const ();
+        return;
+    }}
+}}
+fn immutable(Box<S>) -> () {{
+    temp _2: D;
+    temp _3: &mut S;
+    bb0: {{
+        _2 = D {{ const 1 }};
+        (*_1).0 = move _2;                            // ERR E0594
+        _3 = &mut (*_1);                              // ERR E0596
+        drop(_1) -> bb1;
+    }}
+    bb1: {{
+        _0 = const ();
+        return;
+    }}
+}}
+fn mutable(mut Box<S>) -> () {{
+    temp _2: D;
+    temp _3: &mut S;
+    bb0: {{
+        _2 = D {{ const 1 }};
+        (*_1).0 = move _2;
+        _3 = &mut (*_1);
+        drop(_1) -> bb1;
+    }}
+    bb1: {{
+        _0 = const ();
+        return;
+    }}
+}}
+fn through_ref(&Box<S>) -> () {{
+    temp _2: ();
+    bb0: {{
+        _2 = take_s(move (*(*_1))) -> bb1;            // ERR E0507
+    }}
+    bb1: {{
+        _0 = const ();
+        return;
+    }}
+}}"
+    ));
+}
