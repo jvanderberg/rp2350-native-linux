@@ -1934,7 +1934,9 @@ impl<'a> Ck<'a> {
     fn call(&mut self, e: ExprId, f: ExprId, args: ast::List<ExprId>, exp: Option<TyId>) -> TyId {
         let args: Vec<ExprId> = self.ast.list(args).to_vec();
         let ft = self.expr(f, None);
-        let res = self.t.res[self.peel(f).index()];
+        let p = self.peel(f);
+        // `keep(c)(1)`: the inner call's Res is its own callee's, not this one's
+        let res = if matches!(self.ast[p].kind, ExprKind::Call(..)) { Res::None } else { self.t.res[p.index()] };
         match res {
             Res::Fn(fid) => {
                 self.t.res[e.index()] = Res::Fn(fid);
