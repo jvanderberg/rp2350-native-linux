@@ -537,9 +537,15 @@ pub fn array_iter_fn(s: &mut Sema, ty: TyId) -> Option<FnId> {
     let ret = s.project(e, tr, &[], 1, &[])?;
     // (`rs.arr_iter`, `rs.arr_iter.1`, ..: unique_symbol numbers them)
     let f = super::fmt::new_synth(s, "rs.arr_iter", alloc::vec![ty], ret, FnSrc::ArrayIter(ty));
-    // elided: the result borrows for the one input lifetime (`&'a [T; N]`'s)
-    if let Some(r) = s.tcx.fns[f.0 as usize].regions.as_mut().filter(|r| r.count == 1) {
-        r.refs.iter_mut().for_each(|x| *x = 1);
+    // the result's slots are the input's, in order (G73): `&'1 [T; N]` to
+    // `Iter<'1, T>` (Iter's lifetime the `&`'s, then T's), `[T; N]` to
+    // `IntoIter<T>` (T's), as rs.eq.N shares Self's
+    if let Some(r) = s.tcx.fns[f.0 as usize].regions.as_mut() {
+        let n = r.refs.len() / 2;
+        if r.refs.len() == 2 * n {
+            let (inp, out) = r.refs.split_at_mut(n);
+            out.copy_from_slice(inp);
+        }
     }
     Some(f)
 }
