@@ -1147,3 +1147,22 @@ fn main() { let _ = f(None) + g(true); let _ = h(0) + i(1); }");
     assert_eq!(edges(&body("i")), 1, "{}", body("i"));
     assert_eq!(codes("fn f(b: bool) -> i32 { match b { _ => 0, true => 1 } } fn main() { let _ = f(true); }"), Vec::<String>::new());
 }
+
+#[test]
+fn param_bounds_filled() {
+    // `T: 'a` as (n, a): n the parameter (the impl's first), a the
+    // lifetime (impl's first, 1-based; 0 'static); sorted, deduped
+    let (c, d) = run("struct S<'x, A>(&'x A);
+impl<'x, A: 'x> S<'x, A> { fn m<'y, B: 'y + 'x>(&self, _: B, _: &'y u8) where A: 'static, B: 'y {} }
+fn f<'a, 'b, T: 'b, U>(_: &'a T, _: &'b U) where U: 'static, T: 'a {}
+fn g<T>(_: T) where for<'z> T: 'z {}
+fn main() {}");
+    let c = c.unwrap_or_else(|| panic!("{}", show(&d)));
+    let pb = |name: &str| -> Vec<(u32, u32)> {
+        let f = c.tcx.fns.iter().find(|f| f.symbol.ends_with(name)).unwrap_or_else(|| panic!("no {name}"));
+        f.regions.as_ref().map(|r| r.param_bounds.clone()).unwrap_or_default()
+    };
+    assert_eq!(pb(".m"), [(0, 0), (0, 1), (1, 1), (1, 2)]);
+    assert_eq!(pb(".f"), [(0, 1), (0, 2), (1, 0)]);
+    assert_eq!(pb(".g"), [(0, 0)]);
+}
