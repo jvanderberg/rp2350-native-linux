@@ -1,10 +1,20 @@
-# rsc M6: contract 3.4 `dyn Trait` (S's draft)
+# rsc M6: contract 3.4 `dyn Trait` (frozen 2026-11-29)
 
-Worker S's draft of plan section 3.4, for the coordinator to review, ask C
-to check, and freeze into docs/rsc-m6-plan.md. It takes C's
-docs/rsc-m6-dyn-codegen.md section 2 as given (the IR shapes C asked for)
-and adds the sema, mono and borrowck sides. Numbers like 3.4.3 are this
-draft's; keep them when freezing.
+Plan section 3.4, frozen. S drafted it (25480c6); the coordinator reviewed
+it and C checked the codegen side. It takes C's docs/rsc-m6-dyn-codegen.md
+section 2 as given (the IR shapes C asked for) and adds the sema, mono and
+borrowck sides. Changes at the freeze, beyond S's draft:
+
+- a fn item unsized to `dyn Fn*` goes through a DynShim (like a closure's);
+- std's `Error` trait, with `Box<dyn Error>` and `?` through
+  `From<E: Error>` (so std uses dyn: 3.4.10);
+- `where Self: Sized` on Iterator's adapter methods (so `dyn Iterator` is
+  object safe);
+- B's three conditions: a dyn's arguments give no region slots;
+  `Callee::Virtual(k, decl)` carries the method's declaration for
+  borrowck; defaults are applied in `let` ascriptions;
+- C's: 3.4.5's vtables are local per object, 3.4.10's std tags, and four
+  more tests in 3.4.12.
 
 ## 3.4.1 The type
 
@@ -107,6 +117,10 @@ M6 (3.4.6).
 - A method that is generic over the impl (`impl<U> Tr for W<U>`) at a
   concrete T is an ordinary instance: it's queued as a call to it would be.
 - Drop slot: `drop_glue_of(ty)`, already registered per concrete type.
+- **Vtables are local symbols in every object and are never imported.** If
+  std and the crate both make (String, dyn Error), each object keeps its own
+  copy; no symbol naming across crates is needed. `.rmeta`'s data-section
+  tag (3.4.10) only keeps std's `DataId`s in line.
 
 ## 3.4.6 The call
 
@@ -175,17 +189,24 @@ Question for B: is one region per dyn enough for what B checks in M6?
 
 ## 3.4.10 `.rmeta`
 
-- Std uses no `dyn` in M6. L confirms or asks. If std's signatures don't
-  use dyn, nothing reaches std.rmeta, and C's three tags (`DataDef::Vtable`,
-  `Callee::Virtual`, `TyKind::Dyn`) can wait.
-- If they're needed later, the `Dyn` type tag carries the trait id as is.
-  That answers C's question: std's traits are imported before the crate's
-  own items, so a std trait's id is the writer's (the same rule as the
-  lang ids). A crate's own `.rmeta` with dyn types is past M6.
+- **Std uses dyn in M6** (`Error`, `Box<dyn Error>`, `From<E: Error> for
+  Box<dyn Error>`), so std.rmeta carries four tags (C's): `TyKind::Dyn(trait,
+  args)` in the types section; `Callee::Virtual(k, decl)` and
+  `ConstKind::Vtable(ty, dyn)` in body blobs (a generic body keeps a
+  `Vtable` const until mono); `DataDef::Vtable` in the data section, for
+  std's own concrete vtables. One FORMAT bump, the next free number at
+  merge.
+- The `Dyn` type tag carries the trait id as is: std's traits are imported
+  before the crate's own items, so a std trait's id is the writer's (the
+  same rule as the lang ids). A crate's own `.rmeta` with dyn types is past
+  M6.
 
-## 3.4.11 Cost (S)
+## 3.4.11 Cost
 
-About 3.5–4 KB of board text, as the plan estimates:
+Budget: **S 4.5 KB, C 1.2 KB** of board text (C's: the layout arm, the
+`Callee::Virtual` LIR and v0 arms, `DataDef::Vtable` declared, the
+`Box<dyn>` drop arm in both lowerings, the four `.rmeta` tags). S's
+estimate:
 
 | Part | Size |
 |---|---|
@@ -209,7 +230,16 @@ About 3.5–4 KB of board text, as the plan estimates:
     FnMut`;
   - drops through the vtable (order and count printed);
   - a generic `T: ?Sized + Tr` body at a dyn;
-  - `dyn Iterator<Item = u32>` with `next`.
+  - `dyn Iterator<Item = u32>` with `next`;
+  - (C) `dyn_box_field_call`: `Box<dyn Fn(u64) -> u64>` in a struct field,
+    called as `(self.op)(x)` through `&self` and `&mut self`, and kept in a
+    Vec (AoC's monkeys);
+  - (C) `dyn_vec_drop`: a `Vec<Box<dyn Tr>>` with drop glue, truncated and
+    dropped;
+  - (C) `dyn_zst`: a ZST behind a `Box<dyn>`;
+  - (C) `dyn_main_err`: `fn main() -> Result<(), Box<dyn Error>>` returning
+    Err, its Debug through the supertrait slot;
+  - each in both lowerings.
 - sema unit tests: E0038 per rule, E0191, E0225, E0277 for an unsizing
   whose bound fails, and the size error.
 - borrowck: B's rustc imports on `dyn` (the ones the closure import
