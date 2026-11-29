@@ -106,12 +106,12 @@ Columns:
 | 1 | P31 | G68 | std | integer bit methods past 3.6: `rotate_left/right`, `swap_bytes`, `reverse_bits`, … |
 | 1 | P32 | G69 | std | `f64::fract` |
 | 1 | P34 | G71 | std | `Vec::drain` |
-| 1 | P36 | — | sema | an associated const in a trait: "not supported" |
-| 1 | P37 | — | sema | a pattern in a fn parameter: "not supported" (closure parameters work) |
-| 1 | P38 | — | sema | an array of array refs doesn't coerce to `&[&[T]]` at a call or a typed let |
-| 1 | P39 | — | std | Iterator `max_by`, `min_by` |
-| 1 | P40 | — | sema | method lookup doesn't autoref to a trait impl on `&T` |
-| 1 | P41 | — | std | `fs::OpenOptions` (append) |
+| 1 | P36 | G82 | sema | an associated const in a trait: "not supported" |
+| 1 | P37 | G77 | sema | a pattern in a fn parameter: "not supported" (closure parameters work) |
+| 1 | P38 | G89 | sema | an array of array refs doesn't coerce to `&[&[T]]` at a call or a typed let |
+| 1 | P39 | G91 | std | Iterator `max_by`, `min_by` |
+| 1 | P40 | G90 | sema | method lookup doesn't autoref to a trait impl on `&T` |
+| 1 | P41 | G92 | std | `fs::OpenOptions` (append) |
 | 1 | P43 | — | std | `Formatter::width`, `precision`, `alternate` (and `fill`, `sign_plus`): a Display impl … |
 | 1 | P44 | — | std | `f64::clamp` (and f32) |
 | 1 | P45 | — | std | `std::f64::consts` (PI, E, ..): "not supported" |
@@ -134,8 +134,10 @@ Iterator + 'a` added to G35; P23 G60, P24 G61, P25 G62 (L); G38
 (join) moved to the front of L's queue. Report 4 routing: R2 G63 (S); D1 in the 3.4 dyn tests; L in this
 order: P27 G64 (high), P28 G65 (high), P33 G70, P34 G71 (after G63), P35
 G72, P30 G67, P29 G66, P31 G68, P32 G69. ICE1 is G86 (S, top of the queue); ICE2 is G88 (S, high), worked around
-in the ports with `.map(|l| l.unwrap())` and a G88 comment. The other
-gaps from report 5 on (K1, P36 and later) are reported but not yet routed.
+in the ports with `.map(|l| l.unwrap())` and a G88 comment. Report 5/6 routing: P36 G82,
+P37 G77, P38 G89, P40 G90, P42 G93 (S); P39 G91, P41 G92, the
+RangeInclusive type name G94 (L); K1 fixed in f58bfa7 (G34). Not yet
+routed: P43–P47 (report 6).
 
 Status: **open** (reported, not fixed), **flight** (fixed on a worker
 branch, not yet in the plan head), **fixed** (in the plan head).
@@ -143,7 +145,7 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | Id | Area | Gap | Repro (rustc accepts) | Status |
 |---|---|---|---|---|
 | S37 | std (L 3.7.1) | str::chars, lines, split, split_whitespace, trim_matches, bytes … | `"a b".split(' ').count()` | in plan candidate f58bfa7 (gating) |
-| R1 | std/sema (L 3.7.4) | `a..=b` as a value | `(1..=6u64).map(\|x\| x * x).sum::<u64>()` | in plan candidate f58bfa7 (gating) |
+| R1 | std/sema (L 3.7.4) | `a..=b` as a value; the type name `std::ops::RangeInclusive` is G94 (L) | `(1..=6u64).map(\|x\| x * x).sum::<u64>()` | in plan candidate f58bfa7 (gating) |
 | P1 (G35) | sema | `impl Trait` in return position | `fn evens(n: u32) -> impl Iterator<Item = u32> { (0..n).filter(\|x\| x % 2 == 0) }` | routed (G35, S) |
 | P2 (G36) | std | `collections::VecDeque` | `let mut q = VecDeque::new(); q.push_back(1); q.pop_front()` | routed (G36, L) |
 | P3 (G39) | std | `Option::as_deref`, `as_deref_mut` (and `Result::as_deref`) | `Some(Box::new(3)).as_deref()` | routed (G39, L) |
@@ -183,14 +185,14 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P35 (G72) | std | `sort_unstable_by` (and `_by_key`; `sort_unstable` works) | `v.sort_unstable_by(\|a, b\| b.cmp(a))` | routed (G72, L) |
 | **ICE1** (G86) | sema | panic at src/sema/traits.rs:650, 655 on the preview (resolve_trait_call: "range end index 3 out of range for slice of length 2") on an operator over a generic ADT whose impl bounds say `T: Copy + Mul<Output = T>`, used inside a generic fn | `struct W<T>(T); impl<T: Copy + Mul<Output = T>> Mul for W<T> { type Output = T; fn mul(self, o: W<T>) -> T { self.0 * o.0 } } fn f<T: Copy + Mul<Output = T>>(a: T, b: T) -> T { W(a) * W(b) }` | routed (G86, S, top of queue) |
 | **ICE2** (G88) | sema/codegen | `codegen: call: wrong argument count` when a `#[track_caller]` fn item goes through a generic `F: Fn` (so `.map(Option::unwrap)`, `.lines().map(Result::unwrap)`) | `#[track_caller] fn check(x: i32) -> i32 { x * 2 } fn apply<F: Fn(i32) -> i32>(f: F, x: i32) -> i32 { f(x) } fn main() { apply(check, 3); }` | routed (G88, S, high); worked around in aoc_cards.rs with a G88 comment |
-| K1 | sema | `(LIT op x) as u8` with x: u32: the cast's target leaks into the literal ("expected u8, found u32"); `(x op LIT) as u8` works. The stackfall port's `(3 - d) as u8` | `let cp: u32 = 5; let b = (0xE0 \| cp) as u8;` | flight (passes on the preview: rsc6/sema ab2ba8c) |
-| P36 | sema | an associated const in a trait: "not supported" | `trait Num { const ZERO: Self; } impl Num for i64 { const ZERO: i64 = 0; }` | open |
-| P37 | sema | a pattern in a fn parameter: "not supported" (closure parameters work) | `fn index(&self, (r, c): (usize, usize)) -> &T` | open |
-| P38 | sema | an array of array refs doesn't coerce to `&[&[T]]` at a call or a typed let | `fn total(rows: &[&[i64]]) -> i64 {..} total(&[&[1, 1], &[1, 0]]);` | open |
-| P39 | std | Iterator `max_by`, `min_by` | `v.iter().max_by(\|a, b\| a.partial_cmp(b).unwrap())` | open |
-| P40 | sema | method lookup doesn't autoref to a trait impl on `&T` | `impl<'a> Mul for &'a M {..}` then `a.mul(&a)` gives E0599 (`&a * &a` and `Mul::mul(&a, &a)` work) | open |
-| P41 | std | `fs::OpenOptions` (append) | `OpenOptions::new().create(true).append(true).open("log")` | open |
-| P42 | std (minor) | `str::len` as a path (`.map(str::len)`); `str::to_string` works | `vec!["ab"].into_iter().map(str::len)` | open |
+| K1 | sema | `(LIT op x) as u8` with x: u32: the cast's target leaks into the literal ("expected u8, found u32"); `(x op LIT) as u8` works. The stackfall port's `(3 - d) as u8` | `let cp: u32 = 5; let b = (0xE0 \| cp) as u8;` | fixed in f58bfa7 (G34; repros match the oracle there) |
+| P36 (G82) | sema | an associated const in a trait: "not supported" | `trait Num { const ZERO: Self; } impl Num for i64 { const ZERO: i64 = 0; }` | routed (G82, S) |
+| P37 (G77) | sema | a pattern in a fn parameter: "not supported" (closure parameters work) | `fn index(&self, (r, c): (usize, usize)) -> &T` | routed (G77, S) |
+| P38 (G89) | sema | an array of array refs doesn't coerce to `&[&[T]]` at a call or a typed let | `fn total(rows: &[&[i64]]) -> i64 {..} total(&[&[1, 1], &[1, 0]]);` | routed (G89, S) |
+| P39 (G91) | std | Iterator `max_by`, `min_by` | `v.iter().max_by(\|a, b\| a.partial_cmp(b).unwrap())` | routed (G91, L) |
+| P40 (G90) | sema | method lookup doesn't autoref to a trait impl on `&T` | `impl<'a> Mul for &'a M {..}` then `a.mul(&a)` gives E0599 (`&a * &a` and `Mul::mul(&a, &a)` work) | routed (G90, S) |
+| P41 (G92) | std | `fs::OpenOptions` (append) | `OpenOptions::new().create(true).append(true).open("log")` | routed (G92, L) |
+| P42 (G93) | std (minor) | `str::len` as a path (`.map(str::len)`); `str::to_string` works | `vec!["ab"].into_iter().map(str::len)` | routed (G93, S) |
 | P43 | std | `Formatter::width`, `precision`, `alternate` (and `fill`, `sign_plus`): a Display impl that honours `{:10}` or `{:#}` can't. The E0599 also names the type `rs_formatter`, not `Formatter` | `fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { let w = f.width().unwrap_or(10); .. }` | open |
 | P44 | std | `f64::clamp` (and f32) | `x.clamp(0.0, 1.0)` | open |
 | P45 | std | `std::f64::consts` (PI, E, ..): "not supported" | `std::f64::consts::PI` | open |
