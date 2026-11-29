@@ -2362,38 +2362,12 @@ fn coherence_negative_bounds() {
     }
 }
 
-/// Contract 3.5.3's stand-in std::io (a unit test's own `mod io`, bound
-/// as std's would be): Write, FmtAdapter (no `W: Write` on the struct).
-const IO_STUB: &str = "mod io {
-    use std::fmt;
-    pub struct Error { pub code: i32 }
-    pub type Result<T> = core::result::Result<T, Error>;
-    pub trait Write {
-        fn write(&mut self, buf: &[u8]) -> Result<usize>;
-        fn write_all(&mut self, buf: &[u8]) -> Result<()> { match self.write(buf) { Ok(_) => Ok(()), Err(e) => Err(e) } }
-    }
-    pub struct FmtAdapter<'a, W> { inner: &'a mut W, error: Option<Error> }
-    impl<'a, W: Write> FmtAdapter<'a, W> {
-        pub fn new(inner: &'a mut W) -> Self { FmtAdapter { inner, error: None } }
-        pub fn finish(self, r: fmt::Result) -> Result<()> {
-            match self.error {
-                Some(e) => Err(e),
-                None => match r { Ok(()) => Ok(()), Err(_) => panic!(\"a formatting trait implementation returned an error when the underlying stream did not\") },
-            }
-        }
-    }
-    impl<'a, W: Write> fmt::Write for FmtAdapter<'a, W> {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            match self.inner.write_all(s.as_bytes()) {
-                Ok(()) => Ok(()),
-                Err(e) => { if self.error.is_none() { self.error = Some(e); } Err(fmt::Error) }
-            }
-        }
-    }
-}
+/// A writer for the io tests: std's io::Write (std/io.rs).
+const IO_STUB: &str = "use std::io;
 struct Buf(Vec<u8>);
 impl io::Write for Buf {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> { let mut i = 0; while i < b.len() { self.0.push(b[i]); i += 1; } Ok(b.len()) }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 ";
 
