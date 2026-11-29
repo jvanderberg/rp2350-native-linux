@@ -83,6 +83,9 @@ pub struct Remap {
     pub data: alloc::vec::Vec<DataId>,
     pub files: alloc::vec::Vec<FileId>,
     pub closures: alloc::vec::Vec<ClosureId>,
+    /// the fn symbols' prefixes (`.rmeta`'s, after its strings): a
+    /// symbol is prefix + the fn's name + its record's tail
+    pub prefixes: alloc::vec::Vec<alloc::string::String>,
     /// symbol index (the writer's interner, or the `.rmeta` string table)
     /// to the reader's symbol
     pub syms: alloc::vec::Vec<Sym>,
