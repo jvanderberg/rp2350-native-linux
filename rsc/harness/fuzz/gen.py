@@ -397,8 +397,8 @@ class Gen:
             ts, fields = self.p.structs[name]
             if er.random() < 0.3:
                 self.eq_impl.add(name)
-            if is_int(fields[0][1]) and er.random() < 0.3:
-                self.eq_cross[name] = fields[0][1]
+            if is_int(fields[0][1]) and er.random() < 0.3 and self.known_triggers:
+                self.eq_cross[name] = fields[0][1]  # bug 12: rsc picks the wrong one of two impls
         self.compute_eq_types()
         for name in sorted(self.p.ncs) + sorted(self.p.ncenums):
             if er.random() < 0.7:
@@ -499,8 +499,8 @@ class Gen:
             o.append("}")
             o.append("")
         o.append("fn largest<T: PartialOrd + Copy>(a: T, b: T) -> T {\n    if a > b { a } else { b }\n}\n")
-        o.append("fn largest_of<T: PartialOrd + Copy>(xs: &[T]) -> T {\n    let mut m = xs[0];\n    for &x in xs {\n"
-                 "        if x > m {\n            m = x;\n        }\n    }\n    m\n}\n")
+        o.append("fn largest_of<T: PartialOrd + Copy>(xs: &[T]) -> T {\n    let mut m = xs[0];\n    for i in 1..xs.len() {\n"
+                 "        if xs[i] > m {\n            m = xs[i];\n        }\n    }\n    m\n}\n")
         if self.m5:
             o.append("fn less<T: PartialOrd>(a: &T, b: &T) -> bool {\n    a < b\n}\n")
             o.append("fn order<T: Ord>(a: &T, b: &T) -> i32 {\n    match a.cmp(b) {\n        Ordering::Less => -1,\n"
@@ -694,7 +694,11 @@ class Gen:
                     o.append("        %s { id: self.id + 1000, v: self.v }" % name)
                 else:
                     o.append('        println!("clone %s");' % name)
-                    o.append("        %s { %s }" % (name, ", ".join("%s: self.%s.clone()" % (f, f) for f, _ in fields)))
+                    # bug 13: .clone() of a &'static str (or what holds one) keeps the borrow's lifetime
+                    # in rsc; the Copy fields are copied unless --known-triggers
+                    o.append("        %s { %s }" % (name, ", ".join(
+                        "%s: self.%s.clone()" % (f, f) if is_nc(ft) or self.known_triggers else "%s: self.%s" % (f, f)
+                        for f, ft in fields)))
                 o.append("    }")
                 o.append("}")
                 o.append("")
@@ -1651,7 +1655,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             # f64::max/min ignore a NaN; largest (PartialOrd) doesn't
             a, ao = self.expr(t, env, ctx, d + 1, True)
             b, bo = self.expr(t, env, ctx, d + 1, True)
-            if self.chance(0.5):
+            if self.chance(0.5) or not self.known_triggers:  # f32/f64::max and min aren't in rsc's std yet
                 return "largest(%s, %s)" % (a, b), ao or bo
             return "(%s).%s(%s)" % (a, self.pick(["max", "min"]), b), ao or bo
         if c == "call":
@@ -2184,7 +2188,7 @@ fn build<T: Make + Val>(n: u32) -> i64 {
                         (0 if deep else 1, "while"), (0 if deep else 1, "loop"), (2, "match"),
                         (1, "iflet"), (1, "letelse"), (2, "callstmt"), (1, "brk"), (1, "ret"), (1, "q"),
                         (1, "assert"), (1, "slice_match"), (0 if deep else 1, "whilelet"), (1 if ctx.depth == 0 else 0, "nested_fn"),
-                        (1, "rem")] +
+                        (1, "rem"), (1, "rangehaz")] +
                        ([(4, "nc_let"), (4, "nc_use")] if self.drop else []))
         try:
             m = getattr(self, "s_" + c)
@@ -2193,6 +2197,95 @@ fn build<T: Make + Val>(n: u32) -> i64 {
         out = m(env, ctx, ind)
         if out is None:
             out = self.s_let(env, ctx, ind)
+        return out
+
+    def s_rangehaz(self, env, ctx, ind):
+        """Raw checks at their edge where rsc's range facts must keep them: a[i] one past the
+        end, an index bumped after the test, a growing bound or shrinking slice, another
+        slice's length, a[x % C] / a[x & M] past the length, j - 1 and u8 + 1 after tests
+        that don't exclude the edge. They panic (or not) as rustc does."""
+        if not self.chance(self.hazard * 10):
+            return None
+        pad = "    " * ind
+        if ctx.budget[1] + 8 * ctx.mult > self.line_cap:
+            return None
+        ctx.budget[1] += 8 * ctx.mult
+        ctx.fn.lines += 8 * ctx.mult
+        ctx.budget[0] += 20 * ctx.mult
+        seqs = [v for v in env.vars() if kind(v.ty) in ("arr", "sl", "msl") or
+                (kind(v.ty) in ("ref", "mut") and kind(v.ty[1]) == "arr")]
+        ints = [p for p, o in self.places(env, "usize", ctx) if o] + \
+            ["(%s as usize)" % p for t in ("u8", "u16", "u32", "i32", "u64") for p, o in self.places(env, t, ctx) if o]
+        c = ctx.fresh("c")
+        i = ctx.fresh("i")
+        out = ["%slet mut %s: u32 = 0;" % (pad, c)]
+        p2 = pad + "    "
+        shapes = (["incl", "while_le", "bump_after", "grow", "shrink", "other_len", "prefix", "modmask"] if seqs else []) + \
+            (["sub1", "add1"] if ints else [])
+        if not shapes:
+            return None
+        sh = self.pick(shapes)
+        if seqs:
+            a = self.pick(seqs).name
+        if sh == "incl":
+            out += ["%sfor %s in 0..=%s.len() {" % (pad, i, a), "%s%s ^= (%s[%s] == %s[%s]) as u32;" % (p2, c, a, i, a, i),
+                    "%s}" % pad]
+        elif sh == "while_le":
+            out += ["%slet mut %s: usize = 0;" % (pad, i), "%swhile %s <= %s.len() {" % (pad, i, a),
+                    "%s%s ^= (%s[%s] == %s[%s]) as u32;" % (p2, c, a, i, a, i), "%s%s += 1;" % (p2, i), "%s}" % pad]
+        elif sh == "bump_after":
+            if self.chance(0.5):
+                self.helpers["bump"] = "fn bump(x: &mut usize) {\n    *x += 1;\n}\n"
+                step = "bump(&mut %s);" % i
+            else:
+                step = "%s += %d;" % (i, self.pick([1, 2]))
+            out += ["%slet mut %s: usize = 0;" % (pad, i), "%swhile %s < %s.len() {" % (pad, i, a),
+                    "%s%s" % (p2, step), "%s%s ^= (%s[%s] == %s[%s]) as u32;" % (p2, c, a, i, a, i), "%s}" % pad]
+        elif sh == "grow":
+            n = ctx.fresh("n")
+            out += ["%slet mut %s: usize = %s.len() / 2;" % (pad, n, a), "%slet mut %s: usize = 0;" % (pad, i),
+                    "%swhile %s < %s {" % (pad, i, n), "%s%s ^= (%s[%s] == %s[%s]) as u32;" % (p2, c, a, i, a, i),
+                    "%s%s += 1;" % (p2, n), "%s%s += 1;" % (p2, i), "%s}" % pad]
+        elif sh == "shrink":
+            sl = ctx.fresh("s")
+            out += ["%slet mut %s = &%s[..];" % (pad, sl, a), "%slet mut %s: usize = 0;" % (pad, i),
+                    "%swhile %s < %s.len() {" % (pad, i, sl), "%s%s = &%s[1..];" % (p2, sl, sl),
+                    "%s%s ^= (%s[%s] == %s[%s]) as u32;" % (p2, c, sl, i, sl, i), "%s%s += 1;" % (p2, i), "%s}" % pad]
+        elif sh == "other_len":
+            b = self.pick(seqs).name
+            out += ["%sfor %s in 0..%s.len() {" % (pad, i, a), "%s%s ^= (%s[%s] == %s[%s]) as u32;" % (p2, c, b, i, b, i),
+                    "%s}" % pad]
+        elif sh == "prefix":
+            sl = ctx.fresh("s")
+            out += ["%slet %s = &%s[..%s.len() / 2];" % (pad, sl, a, a), "%sfor %s in 0..%s.len() {" % (pad, i, a),
+                    "%s%s ^= (%s[%s] == %s[%s]) as u32;" % (p2, c, sl, i, sl, i), "%s}" % pad]
+        elif sh == "modmask":
+            if not ints:
+                return None
+            x = self.pick(ints)
+            if self.chance(0.5):
+                e = "%s[%s %% %d]" % (a, x, self.pick([3, 5, 9, 17, 33, 100, 1000]))
+            else:
+                e = "%s[%s & %d]" % (a, x, self.pick([3, 7, 15, 31, 63, 255]))
+            out += ["%s%s ^= (%s == %s) as u32;" % (pad, c, e, e)]
+        elif sh == "sub1":
+            j = self.pick(ints)
+            flag, _ = self.bool_expr(env, ctx, 2)
+            cond = self.pick(["%s >= 0" % j, "%s != 1" % j, "%s > 0 || %s" % (j, flag), "%s != 0 && %s" % (j, flag)])
+            out += ["%sif %s {" % (pad, cond), "%s%s ^= (%s - 1) as u32;" % (p2, c, j), "%s}" % pad]
+        else:  # add1
+            t = self.pick(["u8", "u16"])
+            xs = [p for p, o in self.places(env, t, ctx) if o]
+            if not xs:
+                return None
+            x = self.pick(xs)
+            y = ctx.fresh("y")
+            if self.chance(0.5):
+                out += ["%sif %s <= %s::MAX {" % (pad, x, t), "%s%s ^= (%s + 1) as u32;" % (p2, c, x), "%s}" % pad]
+            else:
+                m = self.pick(["%s::MAX" % t, "127", "%s::MAX >> 1" % t])
+                out += ["%slet %s: %s = %s & %s;" % (pad, y, t, x, m), "%s%s ^= (%s + 1) as u32;" % (pad, c, y)]
+        out.append('%sprintln!("%s rf {}", %s);' % (pad, ctx.fn.name, c))
         return out
 
     def s_rem(self, env, ctx, ind):
@@ -2835,7 +2928,9 @@ fn build<T: Make + Val>(n: u32) -> i64 {
             x = self.opaque_operand(t, env, ctx)
             if not x:
                 return None
+            ctx.no_move += 1  # assert_eq! borrows both sides: no moves in them (seed 795071: E0505)
             y, _ = self.expr(t, env, ctx, 1, True)
+            ctx.no_move -= 1
             msg = self.pick(["", ', "values %d"' % self.r.randint(0, 99), ', "got {}", %s' % x])
             return ["%s%s!(%s, %s%s);" % (pad, c, x, y, msg)]
         cnd, op = self.bool_expr(env, ctx, 1)

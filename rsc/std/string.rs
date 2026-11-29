@@ -4,6 +4,7 @@ use super::intrinsics::{char_from_u32_unchecked, str_from_utf8_unchecked};
 use super::option::Option::{self, None, Some};
 use super::str::{decode_before, is_char_boundary};
 use super::vec::Vec;
+use super::clone::Clone;
 
 pub struct String {
     vec: Vec<u8>,
@@ -108,5 +109,11 @@ impl String {
             }
             self.vec.truncate(new_len)
         }
+    }
+}
+
+impl Clone for String {
+    fn clone(&self) -> String {
+        String::from(self.as_str())
     }
 }

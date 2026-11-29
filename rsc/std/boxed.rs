@@ -5,6 +5,7 @@
 
 use super::intrinsics::{align_of, forget, ptr_read, ptr_write, rs_alloc, rs_dealloc, size_of};
 use super::mem::drop;
+use super::clone::Clone;
 
 pub struct Box<T> {
     ptr: *mut T,
@@ -46,5 +47,11 @@ impl<T> Drop for Box<T> {
             drop(ptr_read(self.ptr as *const T));
             rs_dealloc(self.ptr as *mut u8, size_of::<T>(), align_of::<T>());
         }
+    }
+}
+
+impl<T: Clone> Clone for Box<T> {
+    fn clone(&self) -> Box<T> {
+        Box::new(Box::deref(self).clone())
     }
 }

@@ -18,7 +18,7 @@ implicit prelude. rsc embeds `std/*.rs` and never reads `host/`. Owner: workstre
 | `slice.rs` | `SliceExt<T>` for `[T]`: `first`, `last`, `first_mut`, `last_mut`, `get`, `get_mut`, `swap`, `reverse`, `split_at`. `SliceCopyExt<T>` (`T: Copy`): `to_vec`, `fill`, `copy_from_slice` |
 | `str.rs` | `StrExt` for `str`: `is_char_boundary`, `starts_with`, `ends_with`, `find`, `contains`, `trim`, `trim_start`, `trim_end`, `eq_ignore_ascii_case`, `to_ascii_uppercase`, `to_ascii_lowercase`, `repeat`, `to_owned`, `to_string` (`&str` patterns only); UTF-8 helpers |
 | `prelude.rs` | `Box`, `Vec`, `String`, `Option`/`Some`/`None`, `Result`/`Ok`/`Err`, `drop`, the extension traits |
-| `host/` | rustc only, never embedded: `lib.rs` (the `stdlite` crate root), `intrinsics.rs` (the shim), `fmt.rs` (core::fmt), `impls.rs` (host trait impls) |
+| `host/` | rustc only, never embedded: `lib.rs` (the `stdlite` crate root, core's trait modules, and `vec!` as rsc lowers it), `intrinsics.rs` (the shim), `fmt.rs` (core::fmt), `impls.rs` (host trait impls) |
 
 Behaviour follows std 1.97, including the observable details: panic
 messages and caller locations, drop order, and `capacity()` (RawVec's
@@ -32,7 +32,10 @@ zero-sized `T`).
   `impl<'a, T: Copy> Option<&'a T>`.
 - Traits with a type parameter, implemented for the unsized types
   (`impl<T> SliceExt<T> for [T]`, `impl StrExt for str`).
-- `impl<T> Drop`.
+- `impl<T> Drop`, and `impl Clone for String`, `impl<T: Clone> Clone`
+  for `Vec<T>` and `Box<T>` (the trait is rsc's compiler-bound
+  `std::clone`, named `super::clone::Clone`: std's modules have no
+  prelude).
 - Raw pointers, with explicit casts only: `*mut u8 as *mut T`,
   `&mut T as *mut T` and `*mut T as *const T`, plus `&*p` and `&mut *p`.
   There are no integer/pointer casts.
@@ -49,7 +52,10 @@ zero-sized `T`).
 **`std::intrinsics`** is compiler-provided, std-only, and can't be named
 by user code. These names and signatures were agreed with E.
 `host/intrinsics.rs` maps each one for rustc. **`std::fmt`** is rsc's
-built-in fmt module (Display, Debug, Formatter, Result, Error).
+built-in fmt module (Display, Debug, Formatter, Result, Error). The trait
+modules (`std::clone` so far; `cmp`, `default`, `ops` and `convert` to
+come) are compiler-bound too, with the impls for std-lite's types here;
+`host/lib.rs` maps each to core's.
 
 | Intrinsic | Lowers to |
 |---|---|
@@ -85,8 +91,8 @@ this, the panic tests report a location inside std-lite, not the user's
 
 - **Option and Result.** rsc binds its lang items to the declarations in
   `option.rs` and `result.rs`, so there is one source of truth. Keep the
-  variant order None, Some and Ok, Err. Until step 5 has derives, rsc
-  gives their `#[derive]`s the built-in behaviour.
+  variant order None, Some and Ok, Err. Their `#[derive]`s are the
+  compiler's (Clone since step 5).
 - **Deref.** The lang Deref for `Box` is `Box::deref`/`deref_mut`, or
   field 0. Until rsc has Deref, `Vec` → `[T]` (`as_slice`/`as_mut_slice`)
   and `String` → `str` (`as_str`) are needed for `&v[a..b]`, `&*s`, and

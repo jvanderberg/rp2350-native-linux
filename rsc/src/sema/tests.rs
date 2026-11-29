@@ -805,8 +805,9 @@ fn vec_macro_and_lazy_std() {
         assert!(t.contains(f), "no {f} in:\n{t}");
     }
     assert!(!t.contains("fn rs.std.vec.Vec.pop"), "an unused std fn was built:\n{t}");
-    // (String is Clone once std-lite has its impl)
-    assert_eq!(codes("fn main() { let s = vec![String::new(); 3]; }"), ["E0277"]);
+    // String is Clone (std-lite's impl); a type that isn't, an error
+    assert_eq!(codes("fn main() { let s = vec![String::new(); 3]; }"), Vec::<String>::new());
+    assert_eq!(codes("struct N; fn main() { let s = vec![N; 3]; }"), ["E0277"]);
     assert_eq!(codes("fn main() { let v: Vec<u8> = vec![1u16]; }"), ["E0308"]);
 }
 
