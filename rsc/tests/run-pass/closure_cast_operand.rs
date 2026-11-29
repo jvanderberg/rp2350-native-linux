@@ -1,3 +1,4 @@
+//@ milestone: M6
 // G34 (stackfall): an `as` target is a hint to a literal operand only,
 // never unified into an operation's operands: `(3 - d) as u8` with an
 // i32 `d`, and `d` later compared with an i32 stays i32.

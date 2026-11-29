@@ -1,3 +1,4 @@
+//@ milestone: M6
 // G31 (L): a trait impl's associated fn through a type path with modules
 // before the type (`m::S::from`, `std::io::Error::from`, `crate::`,
 // `super::`, `self::`).

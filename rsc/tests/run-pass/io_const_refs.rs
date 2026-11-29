@@ -1,3 +1,4 @@
+//@ milestone: M6
 // G58: references in a `const` or `static`: a slice of literals, of `&str`, a
 // lookup table of structs with a `&'static [&str]` field, `&T`, `&&T`, an
 // empty slice; each the address of its own static data.

@@ -1,3 +1,4 @@
+//@ milestone: M6
 // G6: core's FlatMap shape (`Option<U::IntoIter>`, `U: IntoIterator`), a
 // derive on a struct with `I::Item`, an enum's variant, a Drop impl.
 struct Fm<I, U: IntoIterator, F> {

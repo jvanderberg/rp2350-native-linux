@@ -1,3 +1,4 @@
+//@ milestone: M6
 // G48: a tuple struct's or variant's constructor as a fn value (`.map(Some)`,
 // `V::I`, `W`), in a generic body too, and as a `fn` pointer.
 #[derive(Debug)] enum V { I(i32), P(i32, char), N }

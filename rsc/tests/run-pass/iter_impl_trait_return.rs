@@ -1,3 +1,4 @@
+//@ milestone: M6
 // G35: return-position `impl Trait`: the body's type, its bound checked; callers see it,
 // a generic fn's per instantiation, a borrowed one's lifetime tied to its inputs.
 use std::fmt::Display;

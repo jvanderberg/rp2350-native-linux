@@ -1,3 +1,4 @@
+//@ milestone: M6
 // G3a: arrays' compiler-known IntoIterator: by value (a vec::IntoIter, the
 // items moved out once), `&[T; N]` (slice::Iter), `&mut [T; N]`
 // (IterMut); `arr.into_iter()` (edition 2021); and generic sites

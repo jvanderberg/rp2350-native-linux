@@ -1,3 +1,4 @@
+//@ milestone: M6
 // G10: an impl whose parameter only an associated type binds (`T` in
 // `I: DoubleEndedIterator<Item = &'a T>`) with a Copy bound on it: the
 // supertrait `Iterator` impl's projection keeps the Copy bits.

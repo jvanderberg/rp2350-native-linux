@@ -1,3 +1,4 @@
+//@ milestone: M6
 // G47: an enum glob import brings its struct variants into the type namespace too
 // (`B { x }` in an expression or pattern), at module and fn level, as rustc.
 use std::fmt;

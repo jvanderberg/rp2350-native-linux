@@ -1,3 +1,4 @@
+//@ milestone: M6
 // G35 (P's shape): `-> impl Iterator<Item = (&'a K, &'a V)> + 'a` from a generic
 // method and fn, with a capturing closure in the hidden type (a caller's
 // inference variables in the closure type's arguments).

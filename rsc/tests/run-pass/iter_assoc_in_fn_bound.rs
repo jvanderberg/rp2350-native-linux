@@ -1,3 +1,4 @@
+//@ milestone: M6
 // A bound naming an earlier bound's associated type (`I: Iterator, F:
 // FnMut(I::Item) -> U`), inline and in `where`; and G18's projections
 // through IntoIterator, a direct impl's (Vec, `&[T]`) beside the blanket

@@ -1,3 +1,4 @@
+//@ milestone: M6
 // G13: two subtraits of Iterator on one parameter share its Item (a parameter,
 // or the type written on either); unrelated traits' same-named Item don't.
 fn f<I: ExactSizeIterator + DoubleEndedIterator>(mut i: I) -> Option<I::Item> { let n = i.len(); let a = i.next_back(); let b = i.next(); if n > 1 { a } else { b } }

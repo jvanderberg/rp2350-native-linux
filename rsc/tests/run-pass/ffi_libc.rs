@@ -1,3 +1,4 @@
+//@ milestone: M6
 // Contract 3.8: `extern "C"` declarations (scalars and raw pointers),
 // libc's own functions: `#[link_name]`, `unsafe extern`, a call inside an
 // `unsafe fn` and a closure in an unsafe block.

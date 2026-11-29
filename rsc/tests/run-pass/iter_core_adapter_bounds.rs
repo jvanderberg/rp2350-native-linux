@@ -1,3 +1,4 @@
+//@ milestone: M6
 // G5: core's adapter impl shapes: `B: Iterator<Item = A::Item>` (Chain) and
 // `F: FnMut(I::Item) -> B` (Map), bounds naming another parameter's projection.
 struct Ch<A, B> { a: Option<A>, b: B }

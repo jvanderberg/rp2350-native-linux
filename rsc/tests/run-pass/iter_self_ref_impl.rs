@@ -1,3 +1,4 @@
+//@ milestone: M6
 // G44: `-> Self` in an impl for a reference type (or a tuple holding one) carries
 // the impl's lifetimes, not a fresh elided one (E0106 before).
 trait D { fn d() -> Self; fn me(&self) -> Self; }
