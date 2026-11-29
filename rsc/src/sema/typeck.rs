@@ -1195,16 +1195,13 @@ impl<'a> Ck<'a> {
     /// of this body, or one a fn pointer; None if they don't.
     fn fn_lub(&mut self, a: TyId, b: TyId) -> Option<TyId> {
         let (a, b) = (self.sh(a), self.sh(b));
-        let item = |k: &Option<TyKind>| matches!(k, Some(TyKind::FnDef(..) | TyKind::Closure(..)));
-        let (ka, kb) = (self.kind_of(a), self.kind_of(b));
-        if a == b || !(item(&ka) && (item(&kb) || matches!(kb, Some(TyKind::FnPtr(..)))) || item(&kb) && matches!(ka, Some(TyKind::FnPtr(..)))) {
+        let item = |k: Option<TyKind>| matches!(k, Some(TyKind::FnDef(..) | TyKind::Closure(..)));
+        // (a reference to one: no; the caller's coercion says E0308)
+        if a == b || !(item(self.kind_of(a)) || item(self.kind_of(b))) {
             return None;
         }
         let (ps, r) = self.fn_sig_of(a)?;
         let (qs, s) = self.fn_sig_of(b)?;
-        if ps.len() != qs.len() {
-            return None;
-        }
         let fp = self.mk(TyKind::FnPtr(ps, r));
         let fq = self.mk(TyKind::FnPtr(qs, s));
         self.unify(fp, fq).then_some(fp)
@@ -2270,21 +2267,6 @@ impl<'a> Ck<'a> {
                 r
             }
             _ => {
-                // G80: through references (`f: &fn(u64) -> u64`, `for f in fs.iter()`)
-                self.settle(ft);
-                for (i, st) in self.autoderef(ft).into_iter().enumerate().skip(1) {
-                    let (ps, r) = match self.kind_of(st) {
-                        Some(TyKind::FnPtr(ps, r)) => (ps, r),
-                        Some(TyKind::FnDef(fid, targs)) => {
-                            self.t.res[e.index()] = Res::Fn(fid);
-                            self.sig_of(fid, &targs)
-                        }
-                        _ => continue,
-                    };
-                    self.t.adj[f.index()] = Adjust { derefs: i as u8, ..Adjust::default() };
-                    self.args(e, &ps, &args, "function");
-                    return r;
-                }
                 if let Some(r) = self.call_fn_trait(e, f, ft, &args) {
                     return r;
                 }
@@ -2379,10 +2361,21 @@ impl<'a> Ck<'a> {
     /// or a type parameter with an `Fn*` bound (the strongest: Fn, FnMut,
     /// FnOnce, as rustc tries them).
     fn call_fn_trait(&mut self, e: ExprId, f: ExprId, ft: TyId, args: &[ExprId]) -> Option<TyId> {
+        self.settle(ft);
         for (i, st) in self.autoderef(ft).into_iter().enumerate() {
+            let mut res = Res::None;
             let (k, ps, r) = match self.kind_of(st) {
                 Some(TyKind::Closure(c, xs)) => {
                     let (ps, r) = self.closure_sig(c, &xs)?;
+                    res = Res::FnTrait(None);
+                    (None, ps, r)
+                }
+                // G80: a fn pointer or item through references (`f: &fn(u64)
+                // -> u64`, `for f in fs.iter()`)
+                Some(TyKind::FnPtr(ps, r)) => (None, ps, r),
+                Some(TyKind::FnDef(fid, targs)) => {
+                    res = Res::Fn(fid);
+                    let (ps, r) = self.sig_of(fid, &targs);
                     (None, ps, r)
                 }
                 Some(TyKind::Param(_)) => {
@@ -2401,12 +2394,13 @@ impl<'a> Ck<'a> {
                     ta.extend_from_slice(&ps);
                     ta.push(out);
                     self.t.margs.push((e.index() as u32, ta));
+                    res = Res::FnTrait(Some(k));
                     (Some(k), ps, out)
                 }
                 _ => continue,
             };
             self.t.adj[f.index()] = Adjust { derefs: i as u8, ..Adjust::default() };
-            self.t.res[e.index()] = Res::FnTrait(k);
+            self.t.res[e.index()] = res;
             if k == Some(crate::ty::ClosureKind::FnMut) {
                 self.mark_mut(f);
             }

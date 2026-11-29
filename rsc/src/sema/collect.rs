@@ -1584,6 +1584,11 @@ impl Sema {
         f
     }
 
+    /// G82: the index of trait `tr`'s associated const `name`.
+    fn trait_const(&self, tr: u32, name: Sym) -> Option<usize> {
+        self.traits[tr as usize].items.iter().position(|x| x.name == name && matches!(self.fninfo[x.decl.0 as usize].src, FnSrc::AssocConst(_)))
+    }
+
     /// G82: the one trait impl const named `name` of ADT `a` (`Tri::N`),
     /// as a const; None if none or several (a call then, picked by type).
     fn impl_const(&self, a: AdtId, name: Sym) -> Option<Def> {
@@ -2048,6 +2053,7 @@ impl Sema {
         let pre = cat(&[prefix, &tyname, ".", &tname, "."]);
         let nitems = self.traits[tr as usize].items.len();
         let mut methods: Vec<Option<FnId>> = alloc::vec![None; nitems];
+        let mut own: Vec<(usize, ConstId)> = Vec::new();
         let il = self.impl_lts(ast, im.generics, im.self_ty, self_ty, isc, file, pend);
         let mut dargs = alloc::vec![self_ty];
         dargs.extend_from_slice(&targs);
@@ -2073,18 +2079,16 @@ impl Sema {
                     pend.sig_checks.push((f, decl, dargs.clone(), k));
                 }
                 ItemKind::TypeAlias(_) => {}
-                ItemKind::Const(_, body) if self.traits[tr as usize].items.iter().any(|x| x.name == name && matches!(self.fninfo[x.decl.0 as usize].src, FnSrc::AssocConst(_))) => {
-                    let i = self.traits[tr as usize].items.iter().position(|x| x.name == name).unwrap_or(0);
-                    if methods[i].is_some() {
+                ItemKind::Const(_, body) if self.trait_const(tr, name).is_some() => {
+                    let i = self.trait_const(tr, name).unwrap_or(0);
+                    if own.iter().any(|x| x.0 == i) {
                         let m = cat(&["duplicate definitions with name `", self.sy.str(name), "`"]);
                         self.error(file, si.sp, Some("E0201"), m);
                         continue;
                     }
                     let c = self.new_const(ast, name, body, file, isc, Some(self_ty), si.sp, true);
-                    let f = self.const_fn(name, &pre, c, k, icopy, file, isc, Some(self_ty), ibounds.clone(), si.sp, true);
-                    methods[i] = Some(f);
                     pend.consts.push((sub, c, isc, Some(self_ty)));
-                    pend.const_fns.push((f, c, None));
+                    own.push((i, c));
                 }
                 _ => {
                     let m = cat(&["`", self.sy.str(name), "` is not a member of trait `", &tname, "`"]);
@@ -2092,23 +2096,27 @@ impl Sema {
                 }
             }
         }
-        // G82: a missing const's default, as this impl's own (its `Self`
-        // this impl's)
+        // G82: each const's fn: the impl's const, or a copy of the trait's
+        // default (its `Self` this impl's)
         for i in 0..nitems {
             let it = &self.traits[tr as usize].items[i];
             let (name, has, decl) = (it.name, it.has_default, it.decl);
             let FnSrc::AssocConst(d) = self.fninfo[decl.0 as usize].src else { continue };
-            if methods[i].is_some() || !has {
-                continue;
-            }
-            let ci = &self.consts[d.0 as usize];
-            let (body, cfile, csc, csp) = (ci.body, ci.file, ci.scope, ci.sp);
-            let unit = self.p.unit;
-            self.consts.push(ConstInfo { name, ty: unit, body, file: cfile, scope: csc, self_ty: Some(self_ty), val: CState::Todo, sp: csp, is_static: false, data: None });
-            let c = ConstId(self.consts.len() as u32 - 1);
-            let f = self.const_fn(name, &pre, c, k, icopy, file, isc, Some(self_ty), ibounds.clone(), csp, true);
+            let (c, from) = match own.iter().find(|x| x.0 == i) {
+                Some(&(_, c)) => (c, None),
+                None if has => {
+                    let ci = &self.consts[d.0 as usize];
+                    let (body, cfile, csc, csp) = (ci.body, ci.file, ci.scope, ci.sp);
+                    let unit = self.p.unit;
+                    self.consts.push(ConstInfo { name, ty: unit, body, file: cfile, scope: csc, self_ty: Some(self_ty), val: CState::Todo, sp: csp, is_static: false, data: None });
+                    (ConstId(self.consts.len() as u32 - 1), Some((d, dargs.clone())))
+                }
+                None => continue,
+            };
+            let sp = self.consts[c.0 as usize].sp;
+            let f = self.const_fn(name, &pre, c, k, icopy, file, isc, Some(self_ty), ibounds.clone(), sp, true);
             methods[i] = Some(f);
-            pend.const_fns.push((f, c, Some((d, dargs.clone()))));
+            pend.const_fns.push((f, c, from));
         }
         if !amissing.is_empty() {
             // (its methods' signatures mention the missing types)
