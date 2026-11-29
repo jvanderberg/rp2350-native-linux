@@ -274,7 +274,10 @@ impl Sema {
         self.tables_scratch = tables;
     }
 
-    pub fn push_body(&mut self, body: crate::ir::Body) {
+    pub fn push_body(&mut self, mut body: crate::ir::Body) {
+        if !self.lazy.is_empty() {
+            self.need_refs(&mut body);
+        }
         #[cfg(debug_assertions)]
         {
             if let Err(m) = crate::ir::validate::validate(&self.tcx, &body) {
@@ -2503,6 +2506,23 @@ impl<'a> Ck<'a> {
     fn macro_expr(&mut self, e: ExprId, m: ast::MacroId) -> TyId {
         let mc = self.ast[m];
         let p = self.s.p;
+        // `vec![a, b]`, `vec![x; n]`: a Vec<T> (std-lite's)
+        if let (MacArgs::Exprs(_) | MacArgs::Repeat(..), Some(va)) = (mc.args, self.s.lang_vec) {
+            let el = self.inf.new_var(VarKind::Gen);
+            match mc.args {
+                MacArgs::Exprs(l) => {
+                    for &x in self.ast.list(l).to_vec().iter() {
+                        self.expr_coerce(x, el);
+                    }
+                }
+                MacArgs::Repeat(x, n) => {
+                    self.expr_coerce(x, el);
+                    self.expr_coerce(n, p.usize_);
+                }
+                _ => {}
+            }
+            return self.mk(TyKind::Adt(va, alloc::vec![el]));
+        }
         let sp = mc.sp;
         let segs = self.ast.list(self.ast[mc.path].segs);
         let name = segs.last().map(|s| s.name).unwrap_or(sym::UNDERSCORE);

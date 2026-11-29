@@ -21,6 +21,11 @@ pub fn drop_glue(s: &mut Sema, ty: TyId) -> Option<FnId> {
     if s.tcx.needs_drop(ty) != Some(true) {
         return None;
     }
+    // a generic body's type (`Vec<T>`): each instance's glue is its own,
+    // registered when the instance is built
+    if crate::sema::mono::has_param(&s.tcx, ty) {
+        return None;
+    }
     if let Some(f) = s.tcx.drop_glue_of(ty) {
         return Some(f);
     }
