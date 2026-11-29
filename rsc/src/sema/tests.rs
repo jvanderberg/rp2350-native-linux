@@ -2197,3 +2197,38 @@ impl<I: Iterator> Iterator for &mut I { type Item = I::Item; fn next(&mut self) 
     assert_eq!(iter_codes("fn main() { for x in Down(2) { let _: bool = x; } }"), ["E0308"]);
     assert_eq!(iter_codes("fn main() { for _ in 5u8 {} }"), ["E0277"]);
 }
+
+/// A range as a value (contract 3.2.3): `Range { start, end }`, an
+/// iterator through its impl (`(0..3)` in a `for` too); `a..=b` and
+/// open ranges as values stay unsupported.
+#[test]
+fn range_values() {
+    let ok = "impl Iterator for Range<u32> { type Item = u32; fn next(&mut self) -> Option<u32> { if self.start < self.end { self.start += 1; Some(self.start - 1) } else { None } } }
+fn main() {
+    let r = 2..5u32;
+    let _ = r.start + r.end;
+    let v: Range<u8> = 1..2;
+    let _ = v.end;
+    let mut n = 0;
+    for x in (0..3u32) { n += x; }
+    let _ = (0..3u32).next();
+    let _ = n;
+}";
+    assert!(iter_codes(ok).is_empty(), "{:?}", iter_codes(ok));
+    assert_eq!(iter_codes("fn main() { let _ = 1u8..2u16; }"), ["E0308"]);
+    let (_, d) = run(&std::format!("{ITER_STUB}fn main() {{ let _ = 0..=3; }}"));
+    assert!(show(&d).contains("not supported"), "{}", show(&d));
+}
+
+#[test]
+#[ignore]
+fn zz_ir() {
+    extern crate std;
+    let src = std::fs::read_to_string(std::env::var("RSC_SCRATCH").unwrap()).unwrap();
+    let (c, d) = run(&src);
+    std::println!("DIAGS:\n{}", show(&d));
+    let c = c.unwrap();
+    for b in c.bodies.iter() {
+        std::println!("{}", crate::ir::print::print_body(&c.tcx, &c.sy, b));
+    }
+}

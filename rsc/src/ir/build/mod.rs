@@ -1892,6 +1892,16 @@ impl<'a> B<'a> {
                 self.dead_above(0, span);
                 self.term(TermKind::Return, span);
             }
+            // `a..b` as a value: `Range { start: a, end: b }` (3.2.3)
+            ExprKind::Range(Some(a), Some(b), _) => {
+                let TyKind::Adt(r, args) = self.s.tcx.kind(ty).clone() else { return };
+                let mut ops = self.operands_in_order(&[a, b]);
+                let s0 = self.s.sy.intern(b"start");
+                if self.s.tcx.adt(r).variants[0].fields.first().is_some_and(|f| f.name != Some(s0)) {
+                    ops.swap(0, 1);
+                }
+                self.assign(dest, Rvalue::Aggregate(AggKind::Adt(r, 0, args), ops), span);
+            }
             ExprKind::Tuple(l) => {
                 let xs: &'a [ExprId] = { let a: &'a Ast = self.ast; a.list(l) };
                 if xs.is_empty() {

@@ -1005,8 +1005,22 @@ impl<'a> Ck<'a> {
             }
             ExprKind::Struct(path, fields, base) => self.struct_lit(e, path, fields, base),
             ExprKind::Macro(m) => self.macro_expr(e, m),
+            // `a..b` as a value: std's `Range { start, end }` (3.2.3)
+            ExprKind::Range(Some(a), Some(b), ast::RangeLimits::HalfOpen) if self.s.iter_lang[4].is_some() => {
+                let r = crate::ty::AdtId(self.s.iter_lang[4].unwrap_or(0));
+                let hint = match exp.and_then(|t| self.kind_of(t)) {
+                    Some(TyKind::Adt(x, xs)) if x == r => xs.first().copied(),
+                    _ => None,
+                };
+                let ta = self.expr(a, hint);
+                let tb = self.expr(b, Some(ta));
+                if !self.unify(ta, tb) {
+                    self.mismatch(self.ast[b].sp, ta, tb);
+                }
+                self.mk(TyKind::Adt(r, alloc::vec![ta]))
+            }
             ExprKind::Range(..) => {
-                self.s.unsupported(self.file, sp, "a range outside `for` and slicing");
+                self.s.unsupported(self.file, sp, "this range outside `for` and slicing (only `a..b` is a value)");
                 self.err_ty()
             }
             ExprKind::Closure(c) => self.closure(e, c, exp),
