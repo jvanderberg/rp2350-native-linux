@@ -408,6 +408,12 @@ impl<'t> Cx<'t> {
     fn field_ty(&mut self, t: TyId, v: Option<u32>, n: u32) -> R<TyId> {
         match self.tcx.kind(t).clone() {
             TyKind::Tuple(ts) => ts.get(n as usize).copied().ok_or_else(|| err("tuple field out of range")),
+            // a closure's environment: the tuple of its upvars
+            TyKind::Closure(c, args) => {
+                let u = self.tcx.closures.get(c.0 as usize).and_then(|d| d.upvars.get(n as usize)).map(|u| u.ty);
+                let u = u.ok_or_else(|| err("upvar out of range"))?;
+                Ok(self.tcx.subst(u, &args))
+            }
             TyKind::Adt(a, args) => {
                 let v = v.unwrap_or(0);
                 let def = self.tcx.adt(a);

@@ -1250,7 +1250,176 @@ fn statics() -> Prog {
 }
 
 pub(crate) fn programs() -> Vec<Prog> {
-    alloc::vec![hello(), ints(), overflow(), bounds(), loops(), calls(), more(), spill(), constidx(), drops(), step4(), statics()]
+    alloc::vec![hello(), ints(), overflow(), bounds(), loops(), calls(), more(), spill(), constidx(), drops(), step4(), statics(), closures()]
+}
+
+/// Closures (M6, contract 3.1.7) as sema will build them: environments
+/// as aggregates (`AggKind::Closure`), bodies as ordinary fns taking
+/// `&Env`, `&mut Env` or `Env` first. A capture-free one (a ZST), by-value
+/// and by-reference upvars, an FnMut called twice through `&mut`, an
+/// FnOnce whose environment has padding (u8, u64, u8) passed by value, a
+/// by-value upvar with drop glue (dropped by the body, and uncalled
+/// through the closure type's own glue), and a closure of a generic
+/// parent at `T = i32`.
+fn closures() -> Prog {
+    let mut c = Crate::new("fn main() {}\n");
+    let (unit, u8t, i32t, u64t) = (c.unit(), c.int(IntTy::U8), c.int(IntTy::I32), c.int(IntTy::U64));
+    let (fi32, fu64) = (c.fmt_i32, c.fmt_u64);
+    let ri32 = c.tcx.intern(TyKind::Ref(Mutbl::Not, i32t));
+    let mi32 = c.tcx.intern(TyKind::Ref(Mutbl::Mut, i32t));
+    let st = c.adt("S", AdtKind::Struct, &[(0, &[i32t])]);
+    let rs = c.tcx.intern(TyKind::Ref(Mutbl::Mut, st));
+    let p0 = c.tcx.intern(TyKind::Param(0));
+    let main = c.local_fn("main", &[], unit);
+    let env = |l: Local, proj: &[Proj]| {
+        let mut v = alloc::vec![Proj::Deref];
+        v.extend_from_slice(proj);
+        Place { local: l, proj: v }
+    };
+    // 0: |x| x + 1, no captures
+    let k0 = c.closure(main, ClosureKind::Fn, &[]);
+    let (b0, e0) = c.closure_body(k0, &[], &[i32t], i32t);
+    let mut f = Fb::new(&c, b0);
+    let b = f.bb();
+    f.set(b, pl(RETURN_PLACE), Rvalue::BinOp(BinOp::Add, cp(f.arg(1)), ci(i32t, 1)));
+    f.ret(b);
+    f.finish(&mut c);
+    // 1: |x| a + *rb + x, a by value, b by reference
+    let k1 = c.closure(main, ClosureKind::Fn, &[(i32t, CaptureKind::ByValue), (ri32, CaptureKind::Shared)]);
+    let (b1, e1) = c.closure_body(k1, &[], &[i32t], i32t);
+    let mut f = Fb::new(&c, b1);
+    let b = f.bb();
+    let t = f.tmp(i32t);
+    f.set(b, pl(t), Rvalue::BinOp(BinOp::Add, Operand::Copy(env(f.arg(0), &[Proj::Field(0)])), Operand::Copy(env(f.arg(0), &[Proj::Field(1), Proj::Deref]))));
+    f.set(b, pl(RETURN_PLACE), Rvalue::BinOp(BinOp::Add, cp(t), cp(f.arg(1))));
+    f.ret(b);
+    f.finish(&mut c);
+    // 2: |x| n += x, n by &mut (FnMut)
+    let k2 = c.closure(main, ClosureKind::FnMut, &[(mi32, CaptureKind::Mut)]);
+    let (b2, e2) = c.closure_body(k2, &[], &[i32t], unit);
+    let mut f = Fb::new(&c, b2);
+    let b = f.bb();
+    let n = env(f.arg(0), &[Proj::Field(0), Proj::Deref]);
+    f.set(b, n.clone(), Rvalue::BinOp(BinOp::Add, Operand::Copy(n), cp(f.arg(1))));
+    f.ret(b);
+    f.finish(&mut c);
+    // 3: move || b as u64 + w + d as u64 (FnOnce), the env (u8, u64, u8)
+    let k3 = c.closure(main, ClosureKind::FnOnce, &[(u8t, CaptureKind::ByValue), (u64t, CaptureKind::ByValue), (u8t, CaptureKind::ByValue)]);
+    let (b3, e3) = c.closure_body(k3, &[], &[], u64t);
+    let mut f = Fb::new(&c, b3);
+    let b = f.bb();
+    let (x, y, z) = (f.tmp(u64t), f.tmp(u64t), f.tmp(u64t));
+    f.set(b, pl(x), Rvalue::Cast(CastKind::IntToInt, Operand::Copy(field(f.arg(0), 0)), u64t));
+    f.set(b, pl(y), Rvalue::Cast(CastKind::IntToInt, Operand::Copy(field(f.arg(0), 2)), u64t));
+    f.set(b, pl(z), Rvalue::BinOp(BinOp::Add, cp(x), Operand::Copy(field(f.arg(0), 1))));
+    f.set(b, pl(RETURN_PLACE), Rvalue::BinOp(BinOp::Add, cp(z), cp(y)));
+    f.ret(b);
+    f.finish(&mut c);
+    // 4: move || drop(s) (FnOnce), s: S with drop glue
+    let k4 = c.closure(main, ClosureKind::FnOnce, &[(st, CaptureKind::ByValue)]);
+    let (b4, e4) = c.closure_body(k4, &[], &[], unit);
+    let mut f = Fb::new(&c, b4);
+    let b = f.bb();
+    let b_end = f.bb();
+    f.term(b, TermKind::Drop { place: pl(f.arg(0)), target: b_end }, Sp::default());
+    f.ret(b_end);
+    f.finish(&mut c);
+    // 5: || v, in a parent generic over T (v: T by value), at T = i32
+    let k5 = c.closure(main, ClosureKind::Fn, &[(p0, CaptureKind::ByValue)]);
+    let (b5, e5) = c.closure_body(k5, &[i32t], &[], i32t);
+    let mut f = Fb::new(&c, b5);
+    let b = f.bb();
+    f.set(b, pl(RETURN_PLACE), Rvalue::Use(Operand::Copy(env(f.arg(0), &[Proj::Field(0)]))));
+    f.ret(b);
+    f.finish(&mut c);
+    // drop glue: S's prints its field; closure 4's is the tuple's (S's)
+    let gs = c.local_fn("rs.drop.0", &[rs], unit);
+    let mut f = Fb::new(&c, gs);
+    let b = f.bb();
+    let b = f.print(&mut c, b, "drop ");
+    let b = f.print_with(&mut c, b, fi32, Operand::Copy(env(f.arg(0), &[Proj::Field(0)])));
+    f.ret(b);
+    f.finish(&mut c);
+    let re4 = c.tcx.intern(TyKind::Ref(Mutbl::Mut, e4));
+    let g4 = c.local_fn("rs.drop.1", &[re4], unit);
+    let mut f = Fb::new(&c, g4);
+    let b = f.bb();
+    let r = f.tmp(rs);
+    f.set(b, pl(r), Rvalue::Ref(BorrowKind::Mut, env(f.arg(0), &[Proj::Field(0)])));
+    let u = f.tmp(unit);
+    let b = f.call(b, Callee::Fn(gs), alloc::vec![Operand::Move(pl(r))], pl(u));
+    f.ret(b);
+    f.finish(&mut c);
+    let mut glue = alloc::vec![(st, gs), (e4, g4)];
+    glue.sort_by_key(|g| g.0);
+    c.tcx.drop_glue = glue;
+
+    let mut f = Fb::new(&c, main);
+    let mut b = f.bb();
+    let sp = Sp::default();
+    let agg = |k: ClosureId, args: &[TyId], ops| Rvalue::Aggregate(AggKind::Closure(k, args.to_vec()), ops);
+    let call = |f: &mut Fb, b: Bb, func: FnId, args, ret: TyId| {
+        let r = f.tmp(ret);
+        let b = f.call(b, Callee::Fn(func), args, pl(r));
+        (b, r)
+    };
+    let refs = |c: &mut Crate, m: Mutbl, t: TyId| c.tcx.intern(TyKind::Ref(m, t));
+    // 0
+    let (z, rz) = (f.tmp(e0), f.tmp(refs(&mut c, Mutbl::Not, e0)));
+    f.set(b, pl(z), agg(k0, &[], alloc::vec![]));
+    f.set(b, pl(rz), Rvalue::Ref(BorrowKind::Shared, pl(z)));
+    let (nb, r) = call(&mut f, b, b0, alloc::vec![mv(rz), ci(i32t, 41)], i32t);
+    b = f.print_with(&mut c, nb, fi32, cp(r));
+    // 1
+    let (bb_, rbb) = (f.tmp(i32t), f.tmp(ri32));
+    f.set(b, pl(bb_), Rvalue::Use(ci(i32t, 20)));
+    f.set(b, pl(rbb), Rvalue::Ref(BorrowKind::Shared, pl(bb_)));
+    let (c1, rc1) = (f.tmp(e1), f.tmp(refs(&mut c, Mutbl::Not, e1)));
+    f.set(b, pl(c1), agg(k1, &[], alloc::vec![ci(i32t, 10), mv(rbb)]));
+    f.set(b, pl(rc1), Rvalue::Ref(BorrowKind::Shared, pl(c1)));
+    let (nb, r) = call(&mut f, b, b1, alloc::vec![mv(rc1), ci(i32t, 3)], i32t);
+    b = f.print_with(&mut c, nb, fi32, cp(r));
+    // 2, called twice
+    let (n, rn) = (f.tmp(i32t), f.tmp(mi32));
+    f.set(b, pl(n), Rvalue::Use(ci(i32t, 5)));
+    f.set(b, pl(rn), Rvalue::Ref(BorrowKind::Mut, pl(n)));
+    let c2 = f.tmp(e2);
+    f.set(b, pl(c2), agg(k2, &[], alloc::vec![mv(rn)]));
+    let me2 = refs(&mut c, Mutbl::Mut, e2);
+    for k in [4, 6] {
+        let r2 = f.tmp(me2);
+        f.set(b, pl(r2), Rvalue::Ref(BorrowKind::Mut, pl(c2)));
+        b = call(&mut f, b, b2, alloc::vec![mv(r2), ci(i32t, k)], unit).0;
+    }
+    b = f.print_with(&mut c, b, fi32, cp(n));
+    // 3, by value
+    let c3 = f.tmp(e3);
+    f.set(b, pl(c3), agg(k3, &[], alloc::vec![ci(u8t, 7), ci(u64t, 1 << 40), ci(u8t, 9)]));
+    let (nb, r) = call(&mut f, b, b3, alloc::vec![mv(c3)], u64t);
+    b = f.print_with(&mut c, nb, fu64, cp(r));
+    // 4: called (its body drops S), then one dropped uncalled
+    for (k, call_it) in [(1, true), (2, false)] {
+        let (s, c4) = (f.tmp(st), f.tmp(e4));
+        f.set(b, field(s, 0), Rvalue::Use(ci(i32t, k)));
+        f.set(b, pl(c4), agg(k4, &[], alloc::vec![mv(s)]));
+        if call_it {
+            b = call(&mut f, b, b4, alloc::vec![mv(c4)], unit).0;
+        } else {
+            let next = f.bb();
+            f.term(b, TermKind::Drop { place: pl(c4), target: next }, sp);
+            b = next;
+        }
+    }
+    // 5
+    let (c5, rc5) = (f.tmp(e5), f.tmp(refs(&mut c, Mutbl::Not, e5)));
+    f.set(b, pl(c5), agg(k5, &[i32t], alloc::vec![ci(i32t, 77)]));
+    f.set(b, pl(rc5), Rvalue::Ref(BorrowKind::Shared, pl(c5)));
+    let (nb, r) = call(&mut f, b, b5, alloc::vec![mv(rc5)], i32t);
+    b = f.print_with(&mut c, nb, fi32, cp(r));
+    f.ret(b);
+    f.finish(&mut c);
+    c.entry(main);
+    prog("closures", c, "42\n33\n15\n1099511627792\ndrop 1\ndrop 2\n77\n", 0, None)
 }
 
 /// Whether this build has lowering v0 (the `v0` feature; never the board's).

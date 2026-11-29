@@ -517,7 +517,7 @@ fn rmeta_static_data() {
 /// DIGEST; a change to irb's programs updates DIGEST alone.
 #[test]
 fn format_pinned() {
-    const DIGEST: u64 = 0x644cc1155e831d11;
+    const DIGEST: u64 = 0x18a5_3ff2_0b32_74c1;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut n = 0;
     for p in crate::codegen::test_programs() {
@@ -533,7 +533,68 @@ fn format_pinned() {
         n += 1;
     }
     assert!(n > 10);
-    assert_eq!((rmeta::FORMAT, h), (5, DIGEST), "the .rmeta encoding changed: bump FORMAT (and DIGEST)");
+    assert_eq!((rmeta::FORMAT, h), (6, DIGEST), "the .rmeta encoding changed: bump FORMAT (and DIGEST)");
+}
+
+/// The closure table (M6, contract 3.1.8): codegen's closures program
+/// written and imported into a crate that has closures of its own. Each
+/// closure's parent, body, kind and upvars come across with their ids
+/// remapped, closure types re-intern as `Closure` of the remapped id, and
+/// a body's `AggKind::Closure` decodes to it.
+#[test]
+fn rmeta_closures() {
+    use crate::ir::{AggKind, Rvalue, StmtKind};
+    use crate::syntax::intern::Interner;
+    use crate::ty::{ClosureDef, ClosureId, ClosureKind, FnId, Tcx, TyKind};
+    let p = crate::codegen::test_programs().into_iter().find(|p| p.name == "closures").unwrap();
+    let (wt, bodies) = (&p.c.tcx, &p.c.bodies);
+    assert!(wt.closures.len() >= 5);
+    let mut w = RmetaWriter::new(0);
+    for b in bodies {
+        w.body(b);
+    }
+    let file = w.finish(wt, p.c.sy(), b"");
+    let (mut tcx, mut sy) = (Tcx::new(), Interner::new());
+    let unit = tcx.unit();
+    tcx.closures.push(ClosureDef { parent: FnId(0), body: FnId(0), kind: ClosureKind::Fn, upvars: Vec::new(), pending: false });
+    let mut r = Rmeta::open(Bytes(&file)).unwrap();
+    let m = r.import(&mut tcx, &mut sy).unwrap();
+    assert_eq!(tcx.closures.len(), 1 + wt.closures.len());
+    for (i, a) in wt.closures.iter().enumerate() {
+        let k = m.closure(i as u32).unwrap();
+        assert_eq!(k, ClosureId(1 + i as u32));
+        let b = &tcx.closures[k.0 as usize];
+        assert_eq!((b.parent, b.body, b.kind, b.pending), (m.func(a.parent.0).unwrap(), m.func(a.body.0).unwrap(), a.kind, false));
+        assert_eq!(b.upvars.len(), a.upvars.len());
+        for (x, y) in a.upvars.iter().zip(&b.upvars) {
+            assert_eq!((m.ty(x.ty.0).unwrap(), x.kind, x.span), (y.ty, y.kind, y.span));
+        }
+    }
+    // the closure types: live, each the remapped closure's
+    let mut n = 0;
+    for (i, k) in wt.tys.iter().enumerate() {
+        if let TyKind::Closure(c, ts) = k {
+            let ts: Vec<_> = ts.iter().map(|t| m.ty(t.0).unwrap()).collect();
+            assert_eq!(tcx.kind(m.ty(i as u32).unwrap()), &TyKind::Closure(m.closure(c.0).unwrap(), ts));
+            n += 1;
+        }
+    }
+    assert!(n >= 5, "{n} closure types");
+    // main's aggregates
+    let mut aggs = 0;
+    for b in bodies {
+        let d = decode_body(&r.body_blob(b.func.0).unwrap().unwrap(), &m).unwrap();
+        for (x, y) in b.blocks.iter().zip(&d.blocks) {
+            for (s, t) in x.stmts.iter().zip(&y.stmts) {
+                if let (StmtKind::Assign(_, Rvalue::Aggregate(AggKind::Closure(c, _), _)), StmtKind::Assign(_, Rvalue::Aggregate(AggKind::Closure(e, _), _))) = (&s.kind, &t.kind) {
+                    assert_eq!(*e, m.closure(c.0).unwrap());
+                    aggs += 1;
+                }
+            }
+        }
+    }
+    assert!(aggs >= 5, "{aggs} closure aggregates");
+    assert_ne!(unit, crate::ty::TyId(u32::MAX));
 }
 
 /// The header: flags and build id read back; another format, or a cut
