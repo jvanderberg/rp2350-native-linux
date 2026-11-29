@@ -209,6 +209,22 @@ impl<'a> V<'a> {
                         }
                     }
                 }
+                // a closure's environment field (an upvar): its type
+                // substituted (one with a Param inside, at arguments:
+                // trusted, as an ADT field's)
+                (Proj::Field(n), TyKind::Closure(c, args)) if var.is_none() => match tcx.closures.get(c.0 as usize).and_then(|cd| cd.upvars.get(n as usize)) {
+                    Some(u) => {
+                        t = match tcx.kind(u.ty) {
+                            TyKind::Param(k) => args[*k as usize],
+                            _ if !args.is_empty() && crate::sema::mono::has_param(tcx, u.ty) => return None,
+                            _ => u.ty,
+                        }
+                    }
+                    None => {
+                        self.fail("a closure field out of range");
+                        return None;
+                    }
+                },
                 (Proj::Index(l), TyKind::Array(e, _)) | (Proj::Index(l), TyKind::Slice(e)) => {
                     if l.0 as usize >= b.locals.len() || !matches!(tcx.kind(b.locals[l.0 as usize].ty), TyKind::Int(crate::ty::IntTy::Usize)) {
                         self.fail("an index local that is not a usize");

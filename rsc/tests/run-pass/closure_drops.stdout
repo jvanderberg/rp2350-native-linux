@@ -1,0 +1,15 @@
+b a
+end of block
+drop b
+drop a
+drop y
+7
+after call_once
+drop x
+2
+1
+after shim
+drop z
+1
+drop v
+done

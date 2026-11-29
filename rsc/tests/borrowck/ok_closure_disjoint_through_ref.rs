@@ -1,6 +1,5 @@
 //@ milestone: M6
 //@ expect: accept
-//@ known: E: closures not supported (M6)
 // Closure probe 10 (docs/rsc-m6-closures-borrowck.md 1.1): `(*r).0` captured, `(*r).1` borrowed beside it.
 
 fn main() {

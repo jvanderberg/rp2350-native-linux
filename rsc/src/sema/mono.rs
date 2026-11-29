@@ -100,6 +100,10 @@ impl Sema {
             return Callee::Fn(f);
         }
         let generic = args.iter().any(|&t| has_param(&self.tcx, t));
+        if matches!(self.fninfo[f.0 as usize].src, FnSrc::FnCall(..)) {
+            // (concrete: `instantiate`'s `fn_call` rewrites the call)
+            return Callee::Trait(f, args);
+        }
         if self.trait_decls.contains_key(&f) {
             if generic {
                 return Callee::Trait(f, args);
@@ -238,6 +242,10 @@ impl Sema {
             }
         }
         for (bi, h, targs) in calls {
+            if let FnSrc::FnCall(k, _) = self.fninfo[h.0 as usize].src {
+                self.fn_call(&mut b, bi, k, targs);
+                continue;
+            }
             // `Clone::clone` of a Copy type: a copy, not a call
             if self.is_copy_clone(h, &targs) {
                 let bl = &mut b.blocks[bi];
@@ -300,6 +308,81 @@ impl Sema {
 }
 
 impl Sema {
+    /// Block `bi`'s call of `rs.call.K.N` at concrete `targs` (`[Self, args..,
+    /// Output]`), in an instance: through `&F` and `&mut F` to F's own call
+    /// (the environment reborrowed, std's blanket impls), then to a
+    /// closure's body (an Fn closure's under FnMut: `&*env`), the FnOnce
+    /// shim (an Fn or FnMut closure by value), or a fn item or pointer
+    /// itself (the environment dropped from the arguments).
+    fn fn_call(&mut self, b: &mut Body, bi: usize, k: u8, targs: Vec<TyId>) {
+        use crate::ty::{ClosureKind as K, Mutbl};
+        let mut k = [K::Fn, K::FnMut, K::FnOnce][k as usize & 3];
+        let mut st = targs[0];
+        let span = b.blocks[bi].term.span;
+        let TermKind::Call { args, .. } = &b.blocks[bi].term.kind else { return };
+        let mut env = args[0].clone();
+        // `rv` into a new temporary of type `t`, before the call
+        let temp = |b: &mut Body, t: TyId, rv: Rvalue| -> Operand {
+            let l = Local(b.locals.len() as u32);
+            b.locals.push(crate::ir::LocalDecl { ty: t, kind: crate::ir::LocalKind::Temp, mutable: false, name: None, span });
+            b.blocks[bi].stmts.push(crate::ir::Stmt { kind: StmtKind::Assign(Place::local(l), rv), span });
+            Operand::Move(Place::local(l))
+        };
+        // `env` reborrowed as `&(*env)..` (`&mut`)
+        let reborrow = |s: &mut Sema, b: &mut Body, env: &Operand, derefs: usize, m: Mutbl, t: TyId| -> Operand {
+            let (Operand::Copy(p) | Operand::Move(p)) = env else { return env.clone() };
+            let mut q = p.clone();
+            q.proj.extend((0..derefs).map(|_| crate::ir::Proj::Deref));
+            let rt = s.tcx.intern(TyKind::Ref(m, t));
+            let bk = if m == Mutbl::Mut { crate::ir::BorrowKind::Mut } else { crate::ir::BorrowKind::Shared };
+            temp(b, rt, Rvalue::Ref(bk, q))
+        };
+        let (callee, drop_env) = loop {
+            match self.tcx.kind(st).clone() {
+                TyKind::Ref(m, x) => {
+                    let inner = if m == Mutbl::Mut { K::FnMut } else { K::Fn };
+                    if k != K::FnOnce {
+                        env = reborrow(self, b, &env, 2, m, x);
+                    }
+                    (k, st) = (inner, x);
+                }
+                TyKind::Closure(c, pa) => {
+                    let (ck, bf) = (self.tcx.closures[c.0 as usize].kind, self.tcx.closures[c.0 as usize].body);
+                    if k == K::FnOnce && ck != K::FnOnce {
+                        break (Callee::Fn(crate::ir::build::once_shim(self, st)), false);
+                    }
+                    if k == K::FnMut && ck == K::Fn {
+                        env = reborrow(self, b, &env, 1, Mutbl::Not, st);
+                    }
+                    break (self.callee(bf, pa), false);
+                }
+                TyKind::FnDef(f, fa) => break (self.callee(f, fa), true),
+                TyKind::FnPtr(..) => {
+                    // the pointer, copied out to a local (codegen calls
+                    // through a local)
+                    let p = match (&env, k) {
+                        (Operand::Copy(p) | Operand::Move(p), K::Fn | K::FnMut) => Operand::Copy(crate::ir::build::proj(p, crate::ir::Proj::Deref)),
+                        _ => env.clone(),
+                    };
+                    break (Callee::Ptr(temp(b, st, Rvalue::Use(p))), true);
+                }
+                _ => {
+                    let m = cat(&["a call of `", &self.ty_str(st), "` through an Fn trait"]);
+                    self.unsupported(b.file, span, &m);
+                    return;
+                }
+            }
+        };
+        if let TermKind::Call { func, args, .. } = &mut b.blocks[bi].term.kind {
+            *func = callee;
+            if drop_env {
+                args.remove(0);
+            } else {
+                args[0] = env;
+            }
+        }
+    }
+
     /// `need` every fn `b` calls or takes the address of (a std-lite
     /// one's body is checked then), an instance's generic for it.
     pub fn need_refs(&mut self, b: &mut Body) {
@@ -334,6 +417,10 @@ pub fn place_ty(tcx: &mut Tcx, b: &Body, p: &crate::ir::Place) -> TyId {
             (Proj::Deref, TyKind::Adt(a, args)) if Some(a) == tcx.lang.boxed => args[0],
             (Proj::Field(n), TyKind::Tuple(ts)) => ts[n as usize],
             (Proj::Field(n), TyKind::Adt(a, args)) => tcx.field_ty(a, &args, variant, n),
+            (Proj::Field(n), TyKind::Closure(c, args)) => {
+                let t = tcx.closures[c.0 as usize].upvars[n as usize].ty;
+                tcx.subst(t, &args)
+            },
             (Proj::Index(_) | Proj::ConstIndex { .. }, TyKind::Array(e, _) | TyKind::Slice(e)) => e,
             (Proj::Subslice { from, to, from_end: false }, TyKind::Array(e, _)) => tcx.intern(TyKind::Array(e, to.saturating_sub(from))),
             (Proj::Subslice { .. }, TyKind::Slice(e)) => tcx.intern(TyKind::Slice(e)),
