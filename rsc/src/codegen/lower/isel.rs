@@ -239,9 +239,18 @@ struct Sel<'a, 't> {
 
 /// Locals whose own memory is referenced: a `Ref` or `Subslice` of a
 /// place that doesn't go through a pointer.
-fn addressed(body: &Body) -> Vec<bool> {
+fn addressed(cx: &Cx, body: &Body) -> Vec<bool> {
     let mut a = vec![false; body.locals.len()];
     for b in &body.blocks {
+        // a drop with glue passes the place's address (a field of a
+        // local: its address, whatever the local's type)
+        if let TermKind::Drop { place: q, .. } = &b.term.kind {
+            let l = q.local.0 as usize;
+            let glue = !q.proj.is_empty() || body.locals.get(l).is_some_and(|d| cx.tcx.drop_glue_of(d.ty).is_some());
+            if glue && !q.proj.contains(&Proj::Deref) {
+                a[l] = true;
+            }
+        }
         for s in &b.stmts {
             // (a fake borrow takes no address)
             if let StmtKind::Assign(_, rv @ (Rvalue::Ref(_, q) | Rvalue::Subslice(_, q, ..))) = &s.kind {
@@ -288,7 +297,7 @@ pub fn select(cx: &mut Cx, body: &Body) -> R<Func> {
     let params: Vec<TyId> = (1..=body.arg_count).map(|i| body.locals[i as usize].ty).collect();
     let abi = cx.abi(&params, ret_ty, false);
     let ret_ind = abi.ret == Ret::Indirect;
-    let mut addr = addressed(body);
+    let mut addr = addressed(cx, body);
     addr.resize(ltys.len(), false);
     let mut s = Sel {
         cx,
@@ -2479,9 +2488,34 @@ impl<'a, 't> Sel<'a, 't> {
         }
     }
 
+    /// Run the drop glue of a place's type, if it has one: a call with
+    /// the place's address (a fat pointer for an unsized place).
+    fn drop_place(&mut self, q: &Place) -> R<()> {
+        let t = self.place_ty(q)?;
+        let Some(g) = self.cx.tcx.drop_glue_of(t) else { return Ok(()) };
+        let s = self.cx.fn_sym(g)?;
+        let uses = if self.l(t).class == Class::Unsized {
+            let (p, n) = self.slice_parts(q)?;
+            self.push(I::Copy { rd: V(0), rs: p });
+            self.push(I::Copy { rd: V(1), rs: n });
+            0b11
+        } else {
+            let Pl::Mem { base, off, .. } = self.place(q)? else { return Err(err("a drop of a register local")) };
+            let r = self.addr(base, off);
+            self.push(I::Copy { rd: V(0), rs: r });
+            0b1
+        };
+        self.push(I::Call { to: To::Sym(s), uses, noret: false });
+        Ok(())
+    }
+
     fn term(&mut self, t: &Terminator) -> R<()> {
         match &t.kind {
-            TermKind::Goto(b) | TermKind::Drop { target: b, .. } => self.goto(*b),
+            TermKind::Goto(b) => self.goto(*b),
+            TermKind::Drop { place, target } => {
+                self.drop_place(place)?;
+                self.goto(*target)
+            }
             TermKind::Return => {
                 self.push(I::B(self.ret));
                 Ok(())

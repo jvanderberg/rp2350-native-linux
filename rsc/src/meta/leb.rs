@@ -1,0 +1,101 @@
+//! LEB128 varints: unsigned, and signed by zigzag. The writer appends to a
+//! `Vec<u8>`; the reader checks every length and range.
+
+use alloc::vec::Vec;
+
+use super::{Error, R};
+
+/// Append `v`, 7 bits a byte, low first.
+pub fn u(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+/// Append `v` zigzagged (small magnitudes of either sign are short).
+pub fn i(out: &mut Vec<u8>, v: i64) {
+    u(out, ((v << 1) ^ (v >> 63)) as u64);
+}
+
+/// Append a length and the bytes.
+pub fn bytes(out: &mut Vec<u8>, b: &[u8]) {
+    u(out, b.len() as u64);
+    out.extend_from_slice(b);
+}
+
+#[cold]
+#[inline(never)]
+pub fn bad(what: &'static str) -> Error {
+    Error(what)
+}
+
+/// A reader over one blob.
+pub struct Rd<'a> {
+    b: &'a [u8],
+    pub pos: usize,
+}
+
+impl<'a> Rd<'a> {
+    pub fn new(b: &'a [u8]) -> Rd<'a> {
+        Rd { b, pos: 0 }
+    }
+
+    pub fn at_end(&self) -> bool {
+        self.pos == self.b.len()
+    }
+
+    pub fn byte(&mut self) -> R<u8> {
+        let x = *self.b.get(self.pos).ok_or_else(|| bad("meta: truncated"))?;
+        self.pos += 1;
+        Ok(x)
+    }
+
+    pub fn u(&mut self) -> R<u64> {
+        let mut v = 0u64;
+        let mut sh = 0;
+        loop {
+            let x = self.byte()?;
+            if sh == 63 && x > 1 {
+                return Err(bad("meta: varint too long"));
+            }
+            v |= ((x & 0x7f) as u64) << sh;
+            if x < 0x80 {
+                return Ok(v);
+            }
+            sh += 7;
+        }
+    }
+
+    pub fn u32(&mut self) -> R<u32> {
+        let v = self.u()?;
+        if v > u32::MAX as u64 {
+            return Err(bad("meta: value out of range"));
+        }
+        Ok(v as u32)
+    }
+
+    pub fn i(&mut self) -> R<i64> {
+        let v = self.u()?;
+        Ok((v >> 1) as i64 ^ -((v & 1) as i64))
+    }
+
+    pub fn bytes(&mut self) -> R<&'a [u8]> {
+        let n = self.u()? as usize;
+        let end = self.pos.checked_add(n).filter(|&e| e <= self.b.len()).ok_or_else(|| bad("meta: truncated"))?;
+        let s = &self.b[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    /// A count of things each at least one byte long: no more than the
+    /// bytes left (a corrupt count can't make the reader allocate much).
+    pub fn count(&mut self) -> R<usize> {
+        let n = self.u()? as usize;
+        if n > self.b.len() - self.pos {
+            return Err(bad("meta: count past the end"));
+        }
+        Ok(n)
+    }
+}

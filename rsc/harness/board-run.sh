@@ -81,7 +81,9 @@ for n in $names; do
 	ms=$(sed -n 's,^//@ milestone: \(M[0-9]*\).*,\1,p' "$src" | head -1)
 	[ -n "$milestone" ] && [ "$ms" != "$milestone" ] && continue
 	exe=$T/$n
-	if ! "$RSC" -Z time-passes "$src" -o "$exe" > "$T/cout" 2> "$T/cerr"; then
+	ed=$(sed -n 's,^//@ edition: *\([0-9]*\).*,--edition \1,p' "$src" | head -1)
+	# $ed is unquoted on purpose: empty, or the two words "--edition N"
+	if ! "$RSC" -Z time-passes $ed "$src" -o "$exe" > "$T/cout" 2> "$T/cerr"; then
 		echo "== $n: rsc" >> "$LOG"; cat "$T/cerr" >> "$LOG"
 		if grep -q "not implemented" "$T/cerr"; then skip=$((skip + 1)); echo "SKIP $n [$ms]"
 		else bad "$n [$ms]" "rsc: $(tail -1 "$T/cerr")"; fi

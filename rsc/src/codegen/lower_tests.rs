@@ -886,8 +886,123 @@ fn constidx() -> Prog {
     )
 }
 
+/// Drop terminators: glue (`fn(&mut T)`, from `Tcx::drop_glue_of`)
+/// called with the place's address: a local, a field of one, an
+/// argument, an aggregate whose glue calls its field's, a zero-sized
+/// local, an unsized place (a fat pointer); a type without glue drops
+/// to nothing.
+fn drops() -> Prog {
+    let mut c = Crate::new("fn main() {}\n");
+    let (unit, i32t) = (c.unit(), c.int(IntTy::I32));
+    let fi32 = c.fmt_i32;
+    let sp = Sp::default();
+    let st = c.adt("S", AdtKind::Struct, &[(0, &[i32t])]);
+    let pair = c.tuple(&[i32t, st]);
+    let rs = c.tcx.intern(TyKind::Ref(Mutbl::Mut, st));
+    let rpair = c.tcx.intern(TyKind::Ref(Mutbl::Mut, pair));
+    // rs.drop.0(p: &mut S): print p.0
+    let gs = c.local_fn("rs.drop.0", &[rs], unit);
+    let mut f = Fb::new(&c, gs);
+    let b = f.bb();
+    let v = Place { local: f.arg(0), proj: alloc::vec![Proj::Deref, Proj::Field(0)] };
+    let b = f.print_with(&mut c, b, fi32, Operand::Copy(v));
+    f.ret(b);
+    f.finish(&mut c);
+    // rs.drop.1(p: &mut (i32, S)): the glue of p.1
+    let gp = c.local_fn("rs.drop.1", &[rpair], unit);
+    let mut f = Fb::new(&c, gp);
+    let b = f.bb();
+    let r = f.tmp(rs);
+    let q = Place { local: f.arg(0), proj: alloc::vec![Proj::Deref, Proj::Field(1)] };
+    f.set(b, pl(r), Rvalue::Ref(BorrowKind::Mut, q));
+    let u = f.tmp(unit);
+    let b = f.call(b, Callee::Fn(gs), alloc::vec![Operand::Move(pl(r))], pl(u));
+    f.ret(b);
+    f.finish(&mut c);
+    // rs.drop.2(p: &mut Z), Z zero-sized: print "z"
+    let zt = c.adt("Z", AdtKind::Struct, &[(0, &[])]);
+    let rz = c.tcx.intern(TyKind::Ref(Mutbl::Mut, zt));
+    let gz = c.local_fn("rs.drop.2", &[rz], unit);
+    let mut f = Fb::new(&c, gz);
+    let b = f.bb();
+    let b = f.print(&mut c, b, "z\n");
+    f.ret(b);
+    f.finish(&mut c);
+    // rs.drop.3(p: &mut [S]), unsized: a fat pointer; print its length
+    let u32t = c.int(IntTy::U32);
+    let fu32 = c.fmt_u32;
+    let slt = c.tcx.intern(TyKind::Slice(st));
+    let rsl = c.tcx.intern(TyKind::Ref(Mutbl::Mut, slt));
+    let gsl = c.local_fn("rs.drop.3", &[rsl], unit);
+    let mut f = Fb::new(&c, gsl);
+    let b = f.bb();
+    let n = f.tmp(u32t);
+    f.set(b, pl(n), Rvalue::Len(Place { local: f.arg(0), proj: alloc::vec![Proj::Deref] }));
+    let b = f.print_with(&mut c, b, fu32, cp(n));
+    f.ret(b);
+    f.finish(&mut c);
+    let mut glue = alloc::vec![(st, gs), (pair, gp), (zt, gz), (slt, gsl)];
+    glue.sort_by_key(|g| g.0);
+    c.tcx.drop_glue = glue;
+    // consume(s: S): drops its argument
+    let consume = c.local_fn("consume", &[st], unit);
+    let mut f = Fb::new(&c, consume);
+    let b = f.bb();
+    let b2 = f.bb();
+    f.term(b, TermKind::Drop { place: pl(f.arg(0)), target: b2 }, sp);
+    f.ret(b2);
+    f.finish(&mut c);
+    let main = c.local_fn("main", &[], unit);
+    let mut f = Fb::new(&c, main);
+    let mut b = f.bb();
+    let drop = |f: &mut Fb, b: Bb, place: Place| {
+        let next = f.bb();
+        f.term(b, TermKind::Drop { place, target: next }, sp);
+        next
+    };
+    // a local
+    let x = f.tmp(st);
+    f.set(b, field(x, 0), Rvalue::Use(ci(i32t, 7)));
+    b = drop(&mut f, b, pl(x));
+    // a field of one
+    let y = f.tmp(pair);
+    f.set(b, field(y, 0), Rvalue::Use(ci(i32t, 1)));
+    f.set(b, Place { local: y, proj: alloc::vec![Proj::Field(1), Proj::Field(0)] }, Rvalue::Use(ci(i32t, 9)));
+    b = drop(&mut f, b, field(y, 1));
+    // the aggregate: its glue calls the field's
+    let w = f.tmp(pair);
+    f.set(b, field(w, 0), Rvalue::Use(ci(i32t, 2)));
+    f.set(b, Place { local: w, proj: alloc::vec![Proj::Field(1), Proj::Field(0)] }, Rvalue::Use(ci(i32t, 11)));
+    b = drop(&mut f, b, pl(w));
+    // a zero-sized local
+    let zz = f.tmp(zt);
+    b = drop(&mut f, b, pl(zz));
+    // an unsized place, *&mut [S]: the glue gets the fat pointer
+    let art = c.tcx.intern(TyKind::Array(st, 3));
+    let rart = c.tcx.intern(TyKind::Ref(Mutbl::Mut, art));
+    let (arr, ra, sl) = (f.tmp(art), f.tmp(rart), f.tmp(rsl));
+    f.set(b, pl(ra), Rvalue::Ref(BorrowKind::Mut, pl(arr)));
+    f.set(b, pl(sl), Rvalue::Cast(CastKind::Unsize, cp(ra), rsl));
+    b = drop(&mut f, b, Place { local: sl, proj: alloc::vec![Proj::Deref] });
+    // no glue: nothing
+    let z = f.tmp(i32t);
+    f.set(b, pl(z), Rvalue::Use(ci(i32t, 5)));
+    b = drop(&mut f, b, pl(z));
+    b = f.print_with(&mut c, b, fi32, cp(z));
+    // an argument, by value
+    let a = f.tmp(st);
+    f.set(b, field(a, 0), Rvalue::Use(ci(i32t, 13)));
+    let u = f.tmp(unit);
+    b = f.call(b, Callee::Fn(consume), alloc::vec![Operand::Move(pl(a))], pl(u));
+    b = f.print(&mut c, b, "end\n");
+    f.ret(b);
+    f.finish(&mut c);
+    c.entry(main);
+    prog("drops", c, "7\n9\n11\nz\n3\n5\n13\nend\n", 0, None)
+}
+
 pub(crate) fn programs() -> Vec<Prog> {
-    alloc::vec![hello(), ints(), overflow(), bounds(), loops(), calls(), more(), spill(), constidx()]
+    alloc::vec![hello(), ints(), overflow(), bounds(), loops(), calls(), more(), spill(), constidx(), drops()]
 }
 
 #[test]
@@ -980,6 +1095,49 @@ fn generic_fn_no_code() {
                 Err(e) => assert!((call || addr) && e.contains("a generic fn reached codegen"), "regalloc {ra}: {e}"),
             }
         }
+    }
+}
+
+/// A `FnKind::Foreign` fn (Rust ABI, defined in another object) returning
+/// `&str`: an undefined global symbol, and called as a Rust fn: the
+/// argument in r0 and the fat pointer back in r0, r1, with no hidden
+/// result pointer, where the same signature as `Extern` (AAPCS) passes
+/// one (the argument in r1). Both lowerings.
+#[test]
+fn foreign_fn_rust_abi() {
+    use super::testutil::Elf;
+    let obj = |kind: FnKind, ra: bool| {
+        let mut c = Crate::new("fn main() {}\n");
+        let (unit, i32t, st) = (c.unit(), c.int(IntTy::I32), c.str_ref());
+        let g = c.local_fn("rs.lib.g", &[i32t], st);
+        c.tcx.fns[g.0 as usize].kind = kind;
+        let main = c.local_fn("main", &[], unit);
+        let mut f = Fb::new(&c, main);
+        let b = f.bb();
+        let s = f.tmp(st);
+        let b = f.call(b, Callee::Fn(g), alloc::vec![ci(i32t, 5)], pl(s));
+        let r = f.tmp(i32t);
+        let out = c.data_addr(c.stdout);
+        let b = f.call(b, Callee::Fn(c.rs_write), alloc::vec![out, cp(s)], pl(r));
+        f.ret(b);
+        f.finish(&mut c);
+        c.entry(main);
+        let src = c.src.clone();
+        compile(&mut c.tcx, &c.bodies, &[&src], &CgOpts { regalloc: ra }).unwrap().0
+    };
+    for ra in [true, false] {
+        let fo = obj(FnKind::Foreign, ra);
+        if let Some(d) = std::env::var_os("RSC_FOREIGN_OUT") {
+            std::fs::write(std::path::Path::new(&d).join(format!("foreign-{ra}.o")), &fo).unwrap();
+        }
+        let e = Elf::parse(&fo);
+        let (shndx, info) = e.sym_info("rs.lib.g").expect("no symbol for the foreign fn");
+        assert_eq!((shndx, info >> 4), (0, 1), "regalloc {ra}: not an undefined global");
+        // movs r0, #5 before the call; the AAPCS one moves 5 into r1
+        let has = |o: &[u8], ins: [u8; 2]| Elf::parse(o).section(".text").windows(2).any(|w| w == ins);
+        assert!(has(&fo, [0x05, 0x20]) && !has(&fo, [0x05, 0x21]), "regalloc {ra}: the argument is not in r0");
+        let ex = obj(FnKind::Extern, ra);
+        assert!(has(&ex, [0x05, 0x21]), "regalloc {ra}: the Extern call has no hidden result pointer (the check is wrong)");
     }
 }
 

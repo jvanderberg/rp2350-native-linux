@@ -109,6 +109,13 @@ impl<'a> Elf<'a> {
         &self.data[s.2 as usize..(s.2 + s.3) as usize]
     }
 
+    /// A symbol's section index and st_info (binding << 4 | type).
+    pub fn sym_info(&self, name: &str) -> Option<(u32, u8)> {
+        let st = self.secs.iter().find(|s| s.1 == 2).unwrap();
+        let strs = self.secs[st.4 as usize].2 as usize;
+        (0..st.3 as usize / 16).map(|k| st.2 as usize + k * 16).find(|&b| cstr(self.data, strs + u32_at(self.data, b) as usize) == name).map(|b| (u16_at(self.data, b + 14), self.data[b + 12]))
+    }
+
     /// Symbols: name -> (value, section index).
     pub fn symbols(&self) -> HashMap<String, (u32, u32)> {
         let st = self.secs.iter().find(|s| s.1 == 2).unwrap();

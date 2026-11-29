@@ -1945,7 +1945,18 @@ impl<'c, 't> Fx<'c, 't> {
 
     fn term(&mut self, t: &Terminator) -> R<()> {
         match &t.kind {
-            TermKind::Goto(b) | TermKind::Drop { target: b, .. } => self.goto(*b),
+            TermKind::Goto(b) => self.goto(*b),
+            TermKind::Drop { place, target } => {
+                // the glue of the place's type, if it has one, with its
+                // address (a fat pointer for an unsized place)
+                let t = self.place_ty(place)?;
+                if let Some(g) = self.cx.tcx.drop_glue_of(t) {
+                    let s = self.fn_sym(g)?;
+                    self.ref_of(place)?;
+                    self.a.bl(s);
+                }
+                self.goto(*target)
+            }
             TermKind::Return => {
                 self.a.b(self.ret_label);
                 Ok(())
@@ -2729,7 +2740,8 @@ impl Session {
             let i = cx.fns.len();
             let f = &cx.tcx.fns[i];
             let s = match f.kind {
-                FnKind::Extern => {
+                // defined in another object: an undefined global
+                FnKind::Extern | FnKind::Foreign => {
                     let name = f.symbol.clone();
                     cx.ext(&name)
                 }
