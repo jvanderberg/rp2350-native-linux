@@ -637,7 +637,7 @@ the plan head.
 - **No crashes** in either run. rsc-host didn't panic or hang, every object
   linked, and every program that ran exited as the oracle did.
 - **One wrong output** in both runs: Option has no niche layout (W1,
-  section 3.1).
+  section 3.1; routed as **G57**).
 - **The class split is a heuristic.** classify.py calls a missing method,
   a missing trait impl or an unsupported std path "std". A few land in the
   wrong column. For example, `"3.25".parse::<f64>()` counts as a compiler
@@ -715,11 +715,11 @@ probes in brackets. Preview is what's left in the preview.
 
 | # | Gap | Repro | Owner | Size |
 |---|---|---|---|---|
-| W1 | No niche layout for Option. `size_of::<Option<Box<i32>>>()` is 8 (rustc: 4). `Option<&T>` is the same; `Option<bool>` is 2 (rustc: 1); `Option<char>` is 8; `Option<Vec<T>>` and `Option<String>` are 16 (rustc: 12). The preview is the same | `fn main() { println!("{}", std::mem::size_of::<Option<Box<i32>>>()); }` | C (layout), S if Option's lang item needs a hook | M |
+| W1 (**G57**) | No niche layout for Option. `size_of::<Option<Box<i32>>>()` is 8 (rustc: 4). `Option<&T>` is the same; `Option<bool>` is 2 (rustc: 1); `Option<char>` is 8; `Option<Vec<T>>` and `Option<String>` are 16 (rustc: 12). The preview is the same | `fn main() { println!("{}", std::mem::size_of::<Option<Box<i32>>>()); }` | C (routed, priority medium) | M |
 
 Only `size_of` shows it in output, so it's rank 4 as output. As memory it
 matters more: each `Option<Box<Node>>` link in a list or tree is twice the
-size, on the board's heap.
+size, on the board's heap, and nullable pointers don't have rustc's ABI.
 
 ### 3.2 Already fixed on a branch (preview)
 
