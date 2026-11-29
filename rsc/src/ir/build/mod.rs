@@ -1642,55 +1642,7 @@ impl<'a> B<'a> {
                 self.goto(join, span);
                 self.cur = join;
             }
-            ExprKind::Binary(op, a, b) => {
-                let mut at = self.adjusted_ty(a, self.ety(a));
-                let mut bt = self.adjusted_ty(b, self.ety(b));
-                let w = crate::sema::bin_which(op, false);
-                if w.is_some() && self.op_overloaded(at) {
-                    // `Add::add(a, b)`
-                    let ops = self.call_operands(&[a, b]);
-                    self.op_call(dest, w.unwrap_or_default(), at, &[bt], ops, span);
-                    return;
-                }
-                // a comparison through PartialEq/PartialOrd borrows its
-                // operands (`a == W { .. }` doesn't move `a`; nor `a[..] ==
-                // b[..]`, unsized places)
-                let by_ref = matches!(op, AB::Eq | AB::Ne | AB::Lt | AB::Le | AB::Gt | AB::Ge) && matches!(self.s.tcx.kind(at), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..) | TyKind::Param(_) | TyKind::Slice(_) | TyKind::Str);
-                let (oa, ob) = if by_ref {
-                    let pa = self.place_adj(a);
-                    let pb = self.place_adj(b);
-                    if *self.s.tcx.kind(at) == TyKind::Str && at == bt {
-                        // str places compare as &str
-                        let sr = self.s.p.str_ref;
-                        (at, bt) = (sr, sr);
-                        let ra = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, pa), sr, span);
-                        let rb = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, pb), sr, span);
-                        (Operand::Move(Place::local(ra)), Operand::Move(Place::local(rb)))
-                    } else {
-                        (Operand::Copy(pa), Operand::Copy(pb))
-                    }
-                } else {
-                    let mut ops = self.operands_in_order(&[a, b]).into_iter();
-                    (ops.next().unwrap(), ops.next().unwrap())
-                };
-                // `a == b` of different types (a user `PartialEq<B> for A`),
-                // `&A == &B` as `*a == *b` (core's blanket impls, G28)
-                let (mut oa, mut ob) = (oa, ob);
-                while at != bt {
-                    let (&TyKind::Ref(_, x), &TyKind::Ref(_, y)) = (self.s.tcx.kind(at), self.s.tcx.kind(bt)) else { break };
-                    oa = Operand::Copy(proj(&self.op_place(oa, at, span), Proj::Deref));
-                    ob = Operand::Copy(proj(&self.op_place(ob, bt, span), Proj::Deref));
-                    (at, bt) = (x, y);
-                }
-                let rv = if matches!(op, AB::Eq | AB::Ne) && at != bt && !self.is_slice_ref_ty(at) && !self.is_slice_ref_ty(bt) {
-                    self.peq_call(op == AB::Ne, oa, ob, at, bt, span)
-                } else if matches!(op, AB::Lt | AB::Le | AB::Gt | AB::Ge) && at != bt {
-                    self.pord_call(op, oa, ob, at, bt, span)
-                } else {
-                    self.binop(op, oa, ob, at, span)
-                };
-                self.assign(dest, rv, span);
-            }
+            ExprKind::Binary(op, a, b) => self.binary_into(dest, op, a, b, span),
             ExprKind::Assign(lhs, rhs) => {
                 if let ExprKind::Path(pth) = self.ast[lhs].kind {
                     let segs = self.ast.list(self.ast[pth].segs);
@@ -2086,6 +2038,66 @@ impl<'a> B<'a> {
 
     /// `*op` for an operand of reference type `ty`.
     /// The place an operand reads (a constant goes into a temporary).
+    /// `a op b` into `dest` (out of into_raw: its frame is the deep
+    /// recursion's).
+    #[inline(never)]
+    fn binary_into(&mut self, dest: Place, op: AB, a: ExprId, b: ExprId, span: Sp) {
+        let mut at = self.adjusted_ty(a, self.ety(a));
+        let mut bt = self.adjusted_ty(b, self.ety(b));
+        let w = crate::sema::bin_which(op, false);
+        if w.is_some() && self.op_overloaded(at) {
+            // `Add::add(a, b)`
+            let ops = self.call_operands(&[a, b]);
+            self.op_call(dest, w.unwrap_or_default(), at, &[bt], ops, span);
+            return;
+        }
+        // a comparison through PartialEq/PartialOrd borrows its
+        // operands (`a == W { .. }` doesn't move `a`; nor `a[..] ==
+        // b[..]`, unsized places)
+        let by_ref = matches!(op, AB::Eq | AB::Ne | AB::Lt | AB::Le | AB::Gt | AB::Ge) && matches!(self.s.tcx.kind(at), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..) | TyKind::Param(_) | TyKind::Slice(_) | TyKind::Str);
+        let (oa, ob) = if by_ref {
+            let pa = self.place_adj(a);
+            let pb = self.place_adj(b);
+            if *self.s.tcx.kind(at) == TyKind::Str && at == bt {
+                // str places compare as &str
+                let sr = self.s.p.str_ref;
+                (at, bt) = (sr, sr);
+                let ra = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, pa), sr, span);
+                let rb = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, pb), sr, span);
+                (Operand::Move(Place::local(ra)), Operand::Move(Place::local(rb)))
+            } else {
+                (Operand::Copy(pa), Operand::Copy(pb))
+            }
+        } else {
+            let mut ops = self.operands_in_order(&[a, b]).into_iter();
+            (ops.next().unwrap(), ops.next().unwrap())
+        };
+        // `a == b` of different types (a user `PartialEq<B> for A`),
+        // `&A == &B` as `*a == *b` (core's blanket impls, G28)
+        let (oa, ob, at, bt) = self.peel_refs(oa, ob, at, bt, span);
+        let rv = if matches!(op, AB::Eq | AB::Ne) && at != bt && !self.is_slice_ref_ty(at) && !self.is_slice_ref_ty(bt) {
+            self.peq_call(op == AB::Ne, oa, ob, at, bt, span)
+        } else if matches!(op, AB::Lt | AB::Le | AB::Gt | AB::Ge) && at != bt {
+            self.pord_call(op, oa, ob, at, bt, span)
+        } else {
+            self.binop(op, oa, ob, at, span)
+        };
+        self.assign(dest, rv, span);
+    }
+
+    /// `&A == &B` (A != B) as `*a == *b`: past their equal references.
+    #[inline(never)]
+    fn peel_refs(&mut self, mut oa: Operand, mut ob: Operand, mut at: TyId, mut bt: TyId, span: Sp) -> (Operand, Operand, TyId, TyId) {
+        // (not slices: `&[A] == &[B]` stays the compiler-known slice compare)
+        while at != bt && !self.is_slice_ref_ty(at) && !self.is_slice_ref_ty(bt) {
+            let (&TyKind::Ref(_, x), &TyKind::Ref(_, y)) = (self.s.tcx.kind(at), self.s.tcx.kind(bt)) else { break };
+            oa = Operand::Copy(proj(&self.op_place(oa, at, span), Proj::Deref));
+            ob = Operand::Copy(proj(&self.op_place(ob, bt, span), Proj::Deref));
+            (at, bt) = (x, y);
+        }
+        (oa, ob, at, bt)
+    }
+
     fn op_place(&mut self, op: Operand, ty: TyId, span: Sp) -> Place {
         match op {
             Operand::Copy(p) | Operand::Move(p) => p,
