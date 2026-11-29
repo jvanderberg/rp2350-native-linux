@@ -1,0 +1,1876 @@
+#!/usr/bin/env python3
+"""gen.py: random, valid, deterministic programs in rsc's subset.
+
+    gen.py SEED [--size N] [--hazard P] [--m5]   the program on stdout
+
+Tier 1, M1-M3 (rsc/tests/run-pass shows what works): integers of every
+width up to 64 bits, bool, char, f32/f64, &str, tuples, arrays, slices,
+structs and enums with data (derive Clone, Copy, Debug, PartialEq),
+Option/Result, & and &mut parameters; functions with many mixed
+arguments, impl methods, loops (for, while, loop with labels and break
+values), match (dense and sparse, guards, ranges, slice patterns, @
+bindings), if let, let else, ?, `as` casts across the numeric types,
+bool and char, and println! with format specs.
+
+Valid for rustc by construction:
+- Every local is a Copy value. References exist only as parameters (and
+  as the bindings of a match on a slice), so no borrow outlives a call.
+  A call's &mut argument has a root that no other argument mentions; a
+  match through a slice freezes (or locks) its root in the arms.
+- Arithmetic that could overflow is masked so it can't (or goes through
+  the program's own checked helpers), apart from the "hazards", which
+  are raw on purpose (overflow, division by zero, bounds, shifts) and are
+  emitted with probability P (--hazard). Their operands always include
+  a parameter-derived value, so rustc's const lints can't see them.
+- Integer literals carry a suffix wherever inference wouldn't fix their
+  type, and are always in range.
+- Loops have bounded trip counts and a cost model bounds the run time
+  and the output.
+Seeded: the same SEED and options give the same program.
+"""
+import random
+import sys
+
+INTS = {
+    "i8": (8, True), "i16": (16, True), "i32": (32, True), "i64": (64, True), "isize": (32, True),
+    "u8": (8, False), "u16": (16, False), "u32": (32, False), "u64": (64, False), "usize": (32, False),
+}
+FLOATS = ("f32", "f64")
+SCALARS = tuple(INTS) + FLOATS + ("bool", "char")
+
+
+def is_int(t):
+    return isinstance(t, str) and t in INTS
+
+
+def is_float(t):
+    return t in FLOATS
+
+
+def is_num(t):
+    return is_int(t) or is_float(t)
+
+
+def bits(t):
+    return INTS[t][0]
+
+
+def signed(t):
+    return INTS[t][1]
+
+
+def imin(t):
+    return -(1 << (bits(t) - 1)) if signed(t) else 0
+
+
+def imax(t):
+    return (1 << (bits(t) - 1)) - 1 if signed(t) else (1 << bits(t)) - 1
+
+
+def kind(t):
+    return t if isinstance(t, str) else t[0]
+
+
+class Prog:
+    """The user types: structs {name: (tuple_struct, [(field, ty)])}, enums {name: [(variant, kind, payload)]}."""
+
+    def __init__(self):
+        self.structs = {}
+        self.enums = {}
+
+    def rs(self, t):
+        k = kind(t)
+        if isinstance(t, str):
+            return "&'static str" if t == "str" else t
+        if k == "tup":
+            inner = [self.rs(x) for x in t[1:]]
+            return "(" + inner[0] + ",)" if len(inner) == 1 else "(" + ", ".join(inner) + ")"
+        if k == "arr":
+            return "[%s; %d]" % (self.rs(t[1]), t[2])
+        if k in ("st", "en"):
+            return t[1]
+        if k == "opt":
+            return "Option<%s>" % self.rs(t[1])
+        if k == "res":
+            return "Result<%s, %s>" % (self.rs(t[1]), self.rs(t[2]))
+        if k == "ref":
+            return "&" + self.rs(t[1])
+        if k == "mut":
+            return "&mut " + self.rs(t[1])
+        if k == "sl":
+            return "&[%s]" % self.rs(t[1])
+        if k == "msl":
+            return "&mut [%s]" % self.rs(t[1])
+        raise ValueError(t)
+
+    def has_float(self, t):
+        """PartialEq-only types can't be matched on by value in some patterns; also no Eq."""
+        k = kind(t)
+        if isinstance(t, str):
+            return is_float(t)
+        if k == "tup":
+            return any(self.has_float(x) for x in t[1:])
+        if k in ("arr", "opt", "ref", "sl"):
+            return self.has_float(t[1])
+        if k == "res":
+            return self.has_float(t[1]) or self.has_float(t[2])
+        if k == "st":
+            return any(self.has_float(ft) for _, ft in self.structs[t[1]][1])
+        if k == "en":
+            return any(self.has_float(x) for _, _, p in self.enums[t[1]] for _, x in p)
+        return False
+
+
+class Var:
+    def __init__(self, name, ty, mut=False, opaque=True):
+        self.name, self.ty, self.mut, self.opaque = name, ty, mut, opaque
+
+
+class Fn:
+    def __init__(self, name, params, ret, method_of=None, self_kind=None):
+        self.name, self.params, self.ret = name, params, ret
+        self.method_of, self.self_kind = method_of, self_kind
+        self.cost = 1
+        self.lines = 0
+        self.lines_out = []
+
+
+class Env:
+    """Scopes of variables; frozen roots (read only) and locked roots (no access)."""
+
+    def __init__(self):
+        self.frames = [[]]
+        self.frozen = set()
+        self.locked = set()
+
+    def push(self):
+        self.frames.append([])
+
+    def pop(self):
+        self.frames.pop()
+
+    def add(self, v):
+        # shadowing: the newest wins
+        self.frames[-1].append(v)
+
+    def vars(self):
+        seen = {}
+        for fr in self.frames:
+            for v in fr:
+                seen[v.name] = v
+        return [v for v in seen.values() if v.name not in self.locked]
+
+    def copy_state(self):
+        return (set(self.frozen), set(self.locked))
+
+    def restore(self, st):
+        self.frozen, self.locked = st
+
+
+class Ctx:
+    """Per function: the function, the loop nesting (labels, the cost multiplier), names."""
+
+    def __init__(self, fn, budget):
+        self.fn = fn
+        self.mult = 1
+        self.loops = []  # (label or None, kind) innermost last
+        self.n = 0
+        self.depth = 0
+        self.budget = budget
+
+    def fresh(self, p="v"):
+        self.n += 1
+        return "%s%d" % (p, self.n)
+
+
+class Gen:
+    def __init__(self, seed, size=1.0, hazard=None, m5=False):
+        self.r = random.Random(seed)
+        self.seed = seed
+        self.size = size
+        self.hazard = hazard if hazard is not None else self.r.choice([0.0, 0.0, 0.01, 0.03, 0.08])
+        self.m5 = m5
+        self.p = Prog()
+        self.fns = []
+        self.helpers = {}  # name -> source
+        self.out = []
+        self.total_lines = 0
+
+    # -- random helpers ------------------------------------------------
+    def chance(self, p):
+        return self.r.random() < p
+
+    def pick(self, xs):
+        return self.r.choice(xs)
+
+    def wpick(self, pairs):
+        tot = sum(w for w, _ in pairs)
+        x = self.r.random() * tot
+        for w, v in pairs:
+            x -= w
+            if x < 0:
+                return v
+        return pairs[-1][1]
+
+    # -- types ---------------------------------------------------------
+    def scalar_ty(self):
+        return self.wpick([(5, "i32"), (3, "u32"), (3, "i64"), (3, "u64"), (2, "u8"), (2, "i8"),
+                           (2, "i16"), (2, "u16"), (2, "usize"), (1, "isize"), (2, "f64"), (2, "f32"),
+                           (2, "bool"), (1, "char")])
+
+    def value_ty(self, depth=0):
+        """A Copy value type for a local, a field or a return."""
+        if depth > 1:
+            return self.scalar_ty()
+        c = self.wpick([(10, "scalar"), (2, "tup"), (2, "arr"), (2, "st"), (2, "en"), (2, "opt"), (1, "res"), (1, "str")])
+        if c == "scalar":
+            return self.scalar_ty()
+        if c == "str":
+            return "str"
+        if c == "tup":
+            return ("tup",) + tuple(self.value_ty(depth + 1) for _ in range(self.r.randint(1, 3)))
+        if c == "arr":
+            return ("arr", self.value_ty(depth + 1) if self.chance(0.3) else self.scalar_ty(), self.r.randint(1, 6))
+        if c == "st" and self.p.structs:
+            return ("st", self.pick(sorted(self.p.structs)))
+        if c == "en" and self.p.enums:
+            return ("en", self.pick(sorted(self.p.enums)))
+        if c == "opt":
+            return ("opt", self.value_ty(depth + 1))
+        if c == "res":
+            return ("res", self.value_ty(depth + 1), self.err_ty())
+        return self.scalar_ty()
+
+    def err_ty(self):
+        return self.wpick([(3, "i32"), (2, "u8"), (2, "str"), (1, "u64")] +
+                          ([(2, ("en", self.pick(sorted(self.p.enums))))] if self.p.enums else []))
+
+    def param_ty(self):
+        c = self.wpick([(12, "val"), (2, "ref"), (2, "mut"), (2, "sl"), (1, "msl")])
+        t = self.value_ty()
+        if c == "val":
+            return t
+        if c in ("sl", "msl"):
+            return (c, self.scalar_ty() if self.chance(0.7) else self.value_ty(1))
+        return (c, t)
+
+    def gen_types(self):
+        ns = self.r.randint(1, 4)
+        for i in range(ns):
+            name = "S%d" % i
+            tuple_struct = self.chance(0.25)
+            fields = []
+            for j in range(self.r.randint(1, 5)):
+                t = self.value_ty(1)
+                fields.append(("%d" % j if tuple_struct else "f%d" % j, t))
+            self.p.structs[name] = (tuple_struct, fields)
+        ne = self.r.randint(1, 3)
+        for i in range(ne):
+            name = "E%d" % i
+            vs = []
+            for j in range(self.r.randint(1, 5)):
+                k = self.wpick([(3, "unit"), (3, "tup"), (2, "rec")])
+                payload = []
+                if k != "unit":
+                    for q in range(self.r.randint(1, 3)):
+                        t = self.value_ty(2)
+                        payload.append(("%d" % q if k == "tup" else "x%d" % q, t))
+                vs.append(("V%d" % j, k, payload))
+            self.p.enums[name] = vs
+
+    def emit_types(self):
+        o = []
+        for name in sorted(self.p.structs):
+            ts, fields = self.p.structs[name]
+            o.append("#[derive(Clone, Copy, Debug, PartialEq)]")
+            if ts:
+                o.append("struct %s(%s);" % (name, ", ".join(self.p.rs(t) for _, t in fields)))
+            else:
+                o.append("struct %s {" % name)
+                for f, t in fields:
+                    o.append("    %s: %s," % (f, self.p.rs(t)))
+                o.append("}")
+            o.append("")
+        for name in sorted(self.p.enums):
+            o.append("#[derive(Clone, Copy, Debug, PartialEq)]")
+            o.append("enum %s {" % name)
+            for v, k, payload in self.p.enums[name]:
+                if k == "unit":
+                    o.append("    %s," % v)
+                elif k == "tup":
+                    o.append("    %s(%s)," % (v, ", ".join(self.p.rs(t) for _, t in payload)))
+                else:
+                    o.append("    %s { %s }," % (v, ", ".join("%s: %s" % (f, self.p.rs(t)) for f, t in payload)))
+            o.append("}")
+            o.append("")
+        return o
+
+    # -- literals ------------------------------------------------------
+    def int_value(self, t):
+        lo, hi = imin(t), imax(t)
+        c = self.r.randint(0, 9)
+        if c == 0:
+            v = self.pick([lo, hi, lo + 1, hi - 1, 0, 1, -1 if signed(t) else 2])
+        elif c == 1:
+            b = self.r.randint(0, bits(t) - 1)
+            v = (1 << b) + self.pick([-1, 0, 1])
+        elif c <= 5:
+            v = self.r.randint(-20 if signed(t) else 0, 100)
+        else:
+            v = self.r.randint(lo, hi)
+        return max(lo, min(hi, v))
+
+    def int_lit(self, t, v=None, suffix=True):
+        if v is None:
+            v = self.int_value(t)
+        if v == imin(t) and signed(t) and self.chance(0.5):
+            return "%s::MIN" % t
+        if v == imax(t) and self.chance(0.4):
+            return "%s::MAX" % t
+        sfx = t if suffix or self.chance(0.2) else ""
+        if v >= 0 and self.chance(0.15):
+            s = "0x%x" % v if self.chance(0.7) else "0b%s" % bin(v)[2:]
+            if sfx:
+                s += sfx
+            return s
+        s = str(abs(v))
+        if len(s) > 4 and self.chance(0.3):
+            # 1_000_000
+            rev = s[::-1]
+            s = "_".join(rev[i:i + 3] for i in range(0, len(rev), 3))[::-1]
+        s += sfx
+        return "-" + s if v < 0 else s
+
+    def float_lit(self, t, suffix=True):
+        c = self.r.randint(0, 6)
+        if c == 0:
+            s = self.pick(["0.0", "-0.0", "1.0", "-1.0", "0.5", "0.1", "2.0", "100.0", "1e10", "1e-7",
+                           "3.14159", "-2.5e3", "65536.0", "0.3", "1.5e-3", "16777217.0", "4294967296.0"])
+        elif c <= 3:
+            s = "%d.%d" % (self.r.randint(-100, 100), self.r.randint(0, 999))
+        elif c <= 5:
+            s = repr(round(self.r.uniform(-1e6, 1e6), self.r.randint(0, 6)))
+        else:
+            s = "%d.%de%d" % (self.r.randint(1, 9), self.r.randint(0, 99), self.r.randint(-30 if t == "f32" else -200, 30 if t == "f32" else 200))
+        if "e" not in s and "." not in s:
+            s += ".0"
+        if suffix or (t == "f32" and self.chance(0.5)):
+            s += t
+        return s
+
+    CHARS = ["'a'", "'z'", "'A'", "'Q'", "'0'", "'9'", "' '", "'_'", "'\\n'", "'\\t'", "'\\''", "'\\\\'", "'\"'",
+             "'\\u{e9}'", "'\\u{3bb}'", "'\\u{1F600}'", "'\\0'", "'~'", "'\\u{7f}'", "'\\u{ff}'", "'\\u{10ffff}'", "'\\r'"]
+    STRS = ['"hello"', '""', '"a"', '"rsc"', '"tab\\there"', '"quote\\"q"', '"caf\\u{e9}"', '"line\\nbreak"',
+            '"0123456789"', '"x y z"', '"\\u{1F600}!"', '"back\\\\slash"', '"ABCdef"']
+
+    def lit(self, t, suffix=True):
+        k = kind(t)
+        if is_int(t):
+            return self.int_lit(t, suffix=suffix)
+        if is_float(t):
+            return self.float_lit(t, suffix=suffix)
+        if t == "bool":
+            return self.pick(["true", "false"])
+        if t == "char":
+            return self.pick(self.CHARS)
+        if t == "str":
+            return self.pick(self.STRS)
+        raise ValueError(t)
+
+    # -- expressions ---------------------------------------------------
+    # expr(t, env, ctx, d) returns (code, opaque). opaque: depends on a parameter or a call,
+    # so that rustc's const lints can't evaluate it.
+
+    def vars_of(self, env, t, mutable=False):
+        out = []
+        for v in env.vars():
+            if mutable and (not v.mut or v.name in env.frozen):
+                continue
+            if v.ty == t:
+                out.append(v)
+        return out
+
+    def places(self, env, t, ctx, mutable=False, depth=0):
+        """Readable (or assignable) places of type t: (code, opaque)."""
+        res = []
+        for v in env.vars():
+            if mutable and (v.name in env.frozen):
+                continue
+            self._places_from(v.name, v.ty, v, t, res, mutable, env, ctx, 0)
+        return res
+
+    def _places_from(self, code, vt, v, t, res, mutable, env, ctx, d):
+        k = kind(vt)
+        base_ok = not mutable or v.mut
+        if vt == t and base_ok and d > 0 or (vt == t and base_ok and k not in ("ref", "mut", "sl", "msl")):
+            res.append((code, v.opaque))
+        if d > 3:
+            return
+        if k == "ref" or k == "mut":
+            if mutable and k == "ref":
+                return
+            inner = vt[1]
+            dcode = "(*%s)" % code if d == 0 and self.chance(0.3) else code
+            if inner == t:
+                res.append(("*" + code if d == 0 else "(*%s)" % code, v.opaque))
+            if kind(inner) in ("st", "tup", "arr"):
+                self._fields(dcode, inner, v, t, res, mutable or k == "mut", env, ctx, d + 1, through_ref=True, can_write=(k == "mut"))
+            return
+        if k in ("sl", "msl"):
+            if mutable and k == "sl":
+                return
+            if vt[1] == t or kind(vt[1]) in ("st", "tup", "arr"):
+                idx = self.index_expr(env, ctx, "%s.len()" % code, None)
+                if idx is not None:
+                    ic = "%s[%s]" % (code, idx)
+                    if vt[1] == t:
+                        res.append((ic, True))
+                    if d < 2:
+                        self._fields(ic, vt[1], v, t, res, mutable, env, ctx, d + 1, through_ref=True, can_write=(k == "msl"))
+            return
+        if k in ("st", "tup", "arr"):
+            self._fields(code, vt, v, t, res, mutable, env, ctx, d + 1, through_ref=False, can_write=v.mut)
+
+    def _fields(self, code, vt, v, t, res, mutable, env, ctx, d, through_ref, can_write):
+        if mutable and not can_write:
+            return
+        k = kind(vt)
+        subs = []
+        if k == "st":
+            ts, fields = self.p.structs[vt[1]]
+            subs = [("%s.%s" % (code, f), ft) for f, ft in fields]
+        elif k == "tup":
+            subs = [("%s.%d" % (code, i), ft) for i, ft in enumerate(vt[1:])]
+        elif k == "arr":
+            if d > 2:
+                return
+            idx = self.index_expr(env, ctx, None, vt[2], exclude=v.name)
+            if idx is None:
+                return
+            subs = [("%s[%s]" % (code, idx), vt[1])]
+        for sc, st in subs:
+            if st == t:
+                res.append((sc, v.opaque))
+            if kind(st) in ("st", "tup", "arr") and d < 3:
+                self._fields(sc, st, v, t, res, mutable, env, ctx, d + 1, through_ref, can_write)
+
+    def index_expr(self, env, ctx, len_code, n, exclude=None):
+        """An in-bounds index: (OPAQUE as usize) % len, or a literal below n."""
+        cands = [v for v in env.vars() if is_int(v.ty) and v.name != exclude]
+        if n is not None and (not cands or self.chance(0.3)):
+            return str(self.r.randint(0, n - 1))
+        if not cands:
+            return None
+        v = self.pick(cands)
+        m = len_code if len_code is not None else str(n)
+        if v.ty == "usize":
+            return "%s %% %s" % (v.name, m)
+        return "(%s as usize) %% %s" % (v.name, m)
+
+    def leaf(self, t, env, ctx, suffix):
+        ps = self.places(env, t, ctx)
+        if ps and self.chance(0.75):
+            return self.pick(ps)
+        return self.lit_expr(t, env, ctx, suffix), False
+
+    def lit_expr(self, t, env, ctx, suffix=True):
+        """A literal (or constructor of literals) of any value type."""
+        k = kind(t)
+        if isinstance(t, str):
+            return self.lit(t, suffix)
+        if k == "tup":
+            items = [self.expr(x, env, ctx, 3, True)[0] for x in t[1:]]
+            return "(" + items[0] + ",)" if len(items) == 1 else "(" + ", ".join(items) + ")"
+        if k == "arr":
+            if self.chance(0.4):
+                return "[%s; %d]" % (self.expr(t[1], env, ctx, 3, True)[0], t[2])
+            return "[" + ", ".join(self.expr(t[1], env, ctx, 3, True)[0] for _ in range(t[2])) + "]"
+        if k == "st":
+            ts, fields = self.p.structs[t[1]]
+            if ts:
+                return "%s(%s)" % (t[1], ", ".join(self.expr(ft, env, ctx, 3, False)[0] for _, ft in fields))
+            return "%s { %s }" % (t[1], ", ".join("%s: %s" % (f, self.expr(ft, env, ctx, 3, False)[0]) for f, ft in fields))
+        if k == "en":
+            return self.enum_lit(t, env, ctx)
+        if k == "opt":
+            if self.chance(0.3):
+                return "None"
+            return "Some(%s)" % self.expr(t[1], env, ctx, 3, True)[0]
+        if k == "res":
+            if self.chance(0.4):
+                return "Err(%s)" % self.expr(t[2], env, ctx, 3, True)[0]
+            return "Ok(%s)" % self.expr(t[1], env, ctx, 3, True)[0]
+        raise ValueError(t)
+
+    def enum_lit(self, t, env, ctx):
+        vname, vk, payload = self.pick(self.p.enums[t[1]])
+        if vk == "unit":
+            return "%s::%s" % (t[1], vname)
+        if vk == "tup":
+            return "%s::%s(%s)" % (t[1], vname, ", ".join(self.expr(pt, env, ctx, 3, False)[0] for _, pt in payload))
+        return "%s::%s { %s }" % (t[1], vname, ", ".join("%s: %s" % (f, self.expr(pt, env, ctx, 3, False)[0]) for f, pt in payload))
+
+    def opaque_operand(self, t, env, ctx):
+        """A parameter-derived operand of type t, or None."""
+        ps = [p for p in self.places(env, t, ctx) if p[1]]
+        if ps:
+            return self.pick(ps)[0]
+        return None
+
+    def expr(self, t, env, ctx, d=0, suffix=True):
+        """An expression of type t. suffix: literal leaves need a type suffix."""
+        if d >= 3 or self.chance(0.25 + 0.15 * d):
+            return self.leaf(t, env, ctx, suffix)
+        if is_int(t):
+            return self.int_expr(t, env, ctx, d, suffix)
+        if is_float(t):
+            return self.float_expr(t, env, ctx, d, suffix)
+        if t == "bool":
+            return self.bool_expr(env, ctx, d)
+        if t == "char":
+            return self.char_expr(env, ctx, d)
+        return self.compound_expr(t, env, ctx, d, suffix)
+
+    def call_expr(self, t, env, ctx, d):
+        """A call of a function (or method) returning t, or None."""
+        # calls that take &mut (or &mut self) stay at statement level: inside an
+        # expression, an earlier operand may hold a borrow of the same root
+        cands = [f for f in self.callable() if f.ret == t and not self.takes_mut(f)]
+        if not cands:
+            return None
+        f = self.pick(cands)
+        c = self.call(f, env, ctx)
+        return c
+
+    def takes_mut(self, f):
+        return any(kind(t) in ("mut", "msl") for _, t in f.params)
+
+    def callable(self):
+        lim = 2e4 / max(1, self.cur_ctx.mult)
+        return [f for f in self.fns if f.cost < lim and self.cur_ctx.budget[0] + f.cost * self.cur_ctx.mult < self.cost_cap
+                and self.cur_ctx.budget[1] + f.lines * self.cur_ctx.mult < self.line_cap]
+
+    def int_expr(self, t, env, ctx, d, suffix):
+        n = bits(t)
+        sg = signed(t)
+        c = self.wpick([(4, "bin_safe"), (3, "bit"), (2, "shift"), (2, "cast"), (2, "divrem"), (1, "neg"),
+                        (1, "if"), (1, "match"), (2, "call"), (1, "helper"), (1, "block"), (1, "len"), (2, "hazard")])
+        if c == "hazard":
+            if self.chance(self.hazard * 10):
+                h = self.hazard_expr(t, env, ctx, d)
+                if h:
+                    return h, True
+            c = "bin_safe"
+        if c == "call":
+            r = self.call_expr(t, env, ctx, d)
+            if r:
+                return r, True
+            c = "bit"
+        if c == "len" and t == "usize":
+            arrs = [v for v in env.vars() if kind(v.ty) in ("arr", "sl", "msl")]
+            if arrs:
+                return "%s.len()" % self.pick(arrs).name, True
+            strs = [v for v in env.vars() if v.ty == "str"]
+            if strs:
+                return "%s.len()" % self.pick(strs).name, True
+        if c == "bin_safe":
+            op = self.pick(["+", "-", "*"])
+            a, ao = self.expr(t, env, ctx, d + 1, suffix)
+            b, bo = self.expr(t, env, ctx, d + 1, suffix)
+            if op == "+":
+                m = (1 << (n - 2)) - 1 if sg else (1 << (n - 1)) - 1
+                return "((%s & %s) + (%s & %s))" % (a, self.mask(t, m), b, self.mask(t, m)), ao or bo
+            if op == "-":
+                if sg:
+                    m = (1 << (n - 2)) - 1
+                    return "((%s & %s) - (%s & %s))" % (a, self.mask(t, m), b, self.mask(t, m)), ao or bo
+                h = 1 << (n - 1)
+                return "((%s | %s) - (%s & %s))" % (a, self.mask(t, h), b, self.mask(t, h - 1)), ao or bo
+            hb = (n - 1) // 2
+            m = (1 << hb) - 1
+            return "((%s & %s) * (%s & %s))" % (a, self.mask(t, m), b, self.mask(t, m)), ao or bo
+        if c == "bit":
+            op = self.pick(["&", "|", "^"])
+            a, ao = self.expr(t, env, ctx, d + 1, suffix)
+            b, bo = self.expr(t, env, ctx, d + 1, suffix)
+            if self.chance(0.2) and sg:
+                return "(!%s)" % a, ao
+            return "(%s %s %s)" % (a, op, b), ao or bo
+        if c == "shift":
+            a, ao = self.expr(t, env, ctx, d + 1, suffix)
+            st = self.pick(list(INTS))
+            b, bo = self.expr(st, env, ctx, d + 1, True)
+            op = self.pick(["<<", ">>"])
+            return "(%s %s (%s & %d))" % (a, op, b, n - 1), ao or bo
+        if c == "divrem":
+            op = self.pick(["/", "%"])
+            a, ao = self.expr(t, env, ctx, d + 1, suffix)
+            b, bo = self.expr(t, env, ctx, d + 1, suffix)
+            if sg:
+                m = (1 << (n - 2)) - 1
+                return "(%s %s ((%s & %s) + 1))" % (a, op, b, self.mask(t, m)), ao or bo
+            return "(%s %s (%s | 1))" % (a, op, b), ao or bo
+        if c == "neg" and sg:
+            a, ao = self.expr(t, env, ctx, d + 1, suffix)
+            return "(-(%s >> 1))" % a, ao
+        if c == "cast":
+            st = self.pick(SCALARS)
+            if st == t:
+                st = "bool"
+            a, ao = self.expr(st, env, ctx, d + 1, True)
+            return "(%s as %s)" % (a, t), ao
+        if c == "if":
+            cnd, co = self.bool_expr(env, ctx, d + 1)
+            a, ao = self.expr(t, env, ctx, d + 1, True)
+            b, bo = self.expr(t, env, ctx, d + 1, True)
+            return "(if %s { %s } else { %s })" % (cnd, a, b), co or ao or bo
+        if c == "match":
+            return self.match_expr(t, env, ctx, d)
+        if c == "helper":
+            a, ao = self.expr(t, env, ctx, d + 1, True)
+            b, bo = self.expr(t, env, ctx, d + 1, True)
+            op = self.pick(["add", "sub", "mul", "div"])
+            return "%s(%s, %s)" % (self.helper(op, t), a, b), ao or bo
+        if c == "block":
+            v = ctx.fresh("b")
+            a, ao = self.expr(t, env, ctx, d + 1, True)
+            b, bo = self.expr(t, env, ctx, d + 1, True)
+            return "{ let %s: %s = %s; (%s ^ %s) }" % (v, t, a, v, b), ao or bo
+        return self.leaf(t, env, ctx, suffix)
+
+    def mask(self, t, m):
+        return self.int_lit(t, m, suffix=False) if self.chance(0.5) else str(m)
+
+    def hazard_expr(self, t, env, ctx, d):
+        """A raw operation that may panic; an operand is parameter-derived."""
+        x = self.opaque_operand(t, env, ctx)
+        if x is None:
+            return None
+        y, _ = self.expr(t, env, ctx, d + 1, True)
+        c = self.pick(["+", "-", "*", "/", "%", "<<", "neg", "idx"])
+        if c == "neg":
+            if not signed(t):
+                c = "-"
+            else:
+                return "(-%s)" % x
+        if c == "<<":
+            sv = self.opaque_operand("u32", env, ctx) or self.opaque_operand("i32", env, ctx) or x
+            return "(%s %s %s)" % (y, self.pick(["<<", ">>"]), sv)
+        if c == "idx":
+            arrs = [p for p in self.places_kind(env, ctx, ("arr", "sl", "msl"), t)]
+            if arrs:
+                a = self.pick(arrs)
+                ix = x if t == "usize" else "(%s as usize)" % x
+                return "%s[%s]" % (a, ix)
+            c = "+"
+        if self.chance(0.5):
+            return "(%s %s %s)" % (x, c, y)
+        return "(%s %s %s)" % (y, c, x)
+
+    def places_kind(self, env, ctx, kinds, elem):
+        out = []
+        for v in env.vars():
+            k = kind(v.ty)
+            if k in kinds and v.ty[1] == elem:
+                out.append(v.name)
+            if k in ("ref", "mut") and kind(v.ty[1]) == "arr" and v.ty[1][1] == elem:
+                out.append(v.name)
+        return out
+
+    def float_expr(self, t, env, ctx, d, suffix):
+        c = self.wpick([(5, "bin"), (2, "cast"), (1, "neg"), (1, "if"), (2, "call"), (1, "match")])
+        if c == "call":
+            r = self.call_expr(t, env, ctx, d)
+            if r:
+                return r, True
+            c = "bin"
+        if c == "bin":
+            a, ao = self.expr(t, env, ctx, d + 1, suffix)
+            b, bo = self.expr(t, env, ctx, d + 1, suffix)
+            return "(%s %s %s)" % (a, self.pick(["+", "-", "*", "/", "%", "+", "*"]), b), ao or bo
+        if c == "cast":
+            st = self.pick(SCALARS)
+            if st in ("bool", "char"):
+                st = "u8"
+            a, ao = self.expr(st, env, ctx, d + 1, True)
+            return "(%s as %s)" % (a, t), ao
+        if c == "neg":
+            a, ao = self.expr(t, env, ctx, d + 1, suffix)
+            return "(-%s)" % a, ao
+        if c == "if":
+            cnd, co = self.bool_expr(env, ctx, d + 1)
+            a, ao = self.expr(t, env, ctx, d + 1, True)
+            b, bo = self.expr(t, env, ctx, d + 1, True)
+            return "(if %s { %s } else { %s })" % (cnd, a, b), co or ao or bo
+        return self.match_expr(t, env, ctx, d)
+
+    def cmp_ty(self):
+        return self.wpick([(10, "s"), (1, "c")])
+
+    def bool_expr(self, env, ctx, d):
+        if d >= 3:
+            return self.leaf("bool", env, ctx, True)
+        c = self.wpick([(5, "cmp"), (2, "logic"), (1, "not"), (1, "eq_compound"), (1, "call"), (1, "leaf"), (1, "matches")])
+        if c == "call":
+            r = self.call_expr("bool", env, ctx, d)
+            if r:
+                return r, True
+            c = "cmp"
+        if c == "cmp":
+            t = self.scalar_ty()
+            a, ao = self.expr(t, env, ctx, d + 1, True)
+            b, bo = self.expr(t, env, ctx, d + 1, False)
+            return "(%s %s %s)" % (a, self.pick(["<", "<=", ">", ">=", "==", "!="]), b), ao or bo
+        if c == "logic":
+            a, ao = self.bool_expr(env, ctx, d + 1)
+            b, bo = self.bool_expr(env, ctx, d + 1)
+            return "(%s %s %s)" % (a, self.pick(["&&", "||", "&", "|", "^", "==", "!="]), b), ao or bo
+        if c == "not":
+            a, ao = self.bool_expr(env, ctx, d + 1)
+            return "(!%s)" % a, ao
+        if c == "eq_compound":
+            vs = [v for v in env.vars() if kind(v.ty) in ("tup", "arr", "st", "en", "opt", "res")]
+            if vs:
+                v = self.pick(vs)
+                b, bo = self.expr(v.ty, env, ctx, d + 1, True)
+                return "(%s %s %s)" % (v.name, self.pick(["==", "!="]), b), True
+        if c == "matches":
+            vs = [v for v in env.vars() if kind(v.ty) in ("en", "opt", "res") or is_int(v.ty)]
+            if vs:
+                v = self.pick(vs)
+                p, _, _ = self.pattern(v.ty, env, ctx, bind=False)
+                return "(match %s { %s => true, _ => false })" % (v.name, p), True
+        return self.leaf("bool", env, ctx, True)
+
+    def char_expr(self, env, ctx, d):
+        c = self.wpick([(2, "leaf"), (2, "u8cast"), (1, "if"), (1, "call")])
+        if c == "u8cast":
+            a, ao = self.expr("u8", env, ctx, d + 1, True)
+            return "(%s as char)" % a, ao
+        if c == "if":
+            cnd, co = self.bool_expr(env, ctx, d + 1)
+            a, ao = self.expr("char", env, ctx, d + 1)
+            b, bo = self.expr("char", env, ctx, d + 1)
+            return "(if %s { %s } else { %s })" % (cnd, a, b), co or ao or bo
+        if c == "call":
+            r = self.call_expr("char", env, ctx, d)
+            if r:
+                return r, True
+        return self.leaf("char", env, ctx, True)
+
+    def compound_expr(self, t, env, ctx, d, suffix):
+        c = self.wpick([(3, "leaf"), (2, "lit"), (2, "call"), (1, "if"), (1, "match")])
+        if c == "call":
+            r = self.call_expr(t, env, ctx, d)
+            if r:
+                return r, True
+        if c == "lit":
+            return self.lit_expr(t, env, ctx, suffix), False
+        if c == "if":
+            cnd, co = self.bool_expr(env, ctx, d + 1)
+            a, ao = self.expr(t, env, ctx, d + 1, True)
+            b, bo = self.expr(t, env, ctx, d + 1, True)
+            return "(if %s { %s } else { %s })" % (cnd, a, b), co or ao or bo
+        if c == "match" and t != "str":
+            return self.match_expr(t, env, ctx, d)
+        return self.leaf(t, env, ctx, suffix)
+
+    def match_expr(self, t, env, ctx, d):
+        """match SCRUT { arms } as an expression (one line)."""
+        vs = [v for v in env.vars() if self.matchable(v.ty)]
+        if not vs:
+            return self.leaf(t, env, ctx, True)
+        v = self.pick(vs)
+        arms = []
+        st = env.copy_state()
+        for pat, binds, irref in self.arms(v.ty, env, ctx):
+            env.push()
+            for b in binds:
+                env.add(b)
+            e, _ = self.expr(t, env, ctx, d + 2, True)
+            env.pop()
+            arms.append("%s => %s" % (pat, e))
+        env.restore(st)
+        return "(match %s { %s })" % (v.name, ", ".join(arms)), v.opaque
+
+    def matchable(self, t):
+        k = kind(t)
+        return is_int(t) or t in ("bool", "char") or k in ("en", "opt", "res", "tup")
+
+    # -- patterns ------------------------------------------------------
+    def arms(self, t, env, ctx, n=None):
+        """Match arms for a value of type t: [(pattern, bindings, irrefutable)], exhaustive."""
+        out = []
+        n = n or self.r.randint(1, 5)
+        k = kind(t)
+        if t == "bool" and self.chance(0.5):
+            return [("true", [], False), ("false", [], False)]
+        if k == "en" and self.chance(0.6):
+            # every variant once, payloads bound or wildcarded: exhaustive with no `_`
+            for vname, vk, payload in self.p.enums[t[1]]:
+                p, b = self.variant_pat(t[1], vname, vk, payload, env, ctx, full=True)
+                guard = ""
+                out.append((p, b, False))
+            self.r.shuffle(out)
+            return out
+        for _ in range(n):
+            p, b, irr = self.pattern(t, env, ctx, bind=True)
+            if self.chance(0.25):
+                g, _ = self.guard(env, ctx, b)
+                p = "%s if %s" % (p, g)
+                irr = False
+            out.append((p, b, irr))
+            if irr:
+                return out
+        last = self.pick(["_", ctx.fresh("w")])
+        if last == "_":
+            out.append(("_", [], True))
+        else:
+            out.append((last, [Var(last, t, False, True)], True))
+        return out
+
+    def guard(self, env, ctx, binds):
+        env.push()
+        for b in binds:
+            env.add(b)
+        g = self.bool_expr(env, ctx, 2)
+        env.pop()
+        return g
+
+    def variant_pat(self, en, vname, vk, payload, env, ctx, full):
+        if vk == "unit":
+            return "%s::%s" % (en, vname), []
+        binds = []
+        parts = []
+        for f, pt in payload:
+            if full:
+                if self.chance(0.6):
+                    b = ctx.fresh("p")
+                    binds.append(Var(b, pt, False, True))
+                    parts.append(b)
+                else:
+                    parts.append("_")
+            else:
+                p, bs, _ = self.pattern(pt, env, ctx, bind=True, d=1)
+                parts.append(p)
+                binds += bs
+        if vk == "tup":
+            if full and self.chance(0.2):
+                return "%s::%s(..)" % (en, vname), []
+            return "%s::%s(%s)" % (en, vname, ", ".join(parts)), binds
+        fs = []
+        for (f, _), p in zip(payload, parts):
+            if p == f:
+                fs.append(f)
+            else:
+                fs.append("%s: %s" % (f, p))
+        if full and self.chance(0.2):
+            return "%s::%s { .. }" % (en, vname), []
+        return "%s::%s { %s }" % (en, vname, ", ".join(fs)), binds
+
+    def pattern(self, t, env, ctx, bind=True, d=0):
+        """A pattern for type t: (code, bindings, irrefutable)."""
+        k = kind(t)
+        if d > 2 or self.chance(0.1 + 0.2 * d):
+            if bind and self.chance(0.5):
+                b = ctx.fresh("p")
+                return b, [Var(b, t, False, True)], True
+            return "_", [], True
+        if is_int(t):
+            c = self.r.randint(0, 5)
+            if c <= 1:
+                return self.int_lit(t, suffix=False), [], False
+            if c == 2:
+                a, b = sorted([self.int_value(t), self.int_value(t)])
+                return "%s..=%s" % (self.int_lit(t, a, False), self.int_lit(t, b, False)), [], False
+            if c == 3:
+                vals = sorted(set(self.int_value(t) for _ in range(self.r.randint(2, 4))))
+                return " | ".join(self.int_lit(t, v, False) for v in vals), [], False
+            if c == 4 and bind:
+                a, b = sorted([self.int_value(t), self.int_value(t)])
+                nm = ctx.fresh("p")
+                return "%s @ %s..=%s" % (nm, self.int_lit(t, a, False), self.int_lit(t, b, False)), [Var(nm, t, False, True)], False
+            a = self.int_value(t)
+            if a > imin(t):
+                return "%s..%s" % (self.int_lit(t, imin(t) if self.chance(0.3) else max(imin(t), a - self.r.randint(1, 50)), False), self.int_lit(t, a, False)), [], False
+            return self.int_lit(t, a, False), [], False
+        if t == "bool":
+            return self.pick(["true", "false"]), [], False
+        if t == "char":
+            c = self.r.randint(0, 2)
+            if c == 0:
+                return self.pick(self.CHARS), [], False
+            if c == 1:
+                return self.pick(["'a'..='z'", "'A'..='Z'", "'0'..='9'", "'\\0'..=' '", "'\\u{80}'..='\\u{10ffff}'"]), [], False
+            return "%s | %s" % (self.pick(self.CHARS[:8]), self.pick(self.CHARS[8:])), [], False
+        if is_float(t) or t == "str":
+            if t == "str" and self.chance(0.5):
+                return self.pick(self.STRS), [], False
+            b = ctx.fresh("p")
+            return (b, [Var(b, t, False, True)], True) if bind else ("_", [], True)
+        if k == "tup":
+            parts, binds, irr = [], [], True
+            for x in t[1:]:
+                p, b, i = self.pattern(x, env, ctx, bind, d + 1)
+                parts.append(p)
+                binds += b
+                irr = irr and i
+            if len(parts) == 1:
+                return "(%s,)" % parts[0], binds, irr
+            if self.chance(0.15) and len(parts) > 1:
+                return "(%s, ..)" % parts[0], binds[:0] if parts[0].startswith("p") and False else self._binds_in(parts[0], binds), irr if self.is_irr(parts[0]) else False
+            return "(%s)" % ", ".join(parts), binds, irr
+        if k == "opt":
+            if self.chance(0.3):
+                return "None", [], False
+            p, b, _ = self.pattern(t[1], env, ctx, bind, d + 1)
+            return "Some(%s)" % p, b, False
+        if k == "res":
+            if self.chance(0.5):
+                p, b, _ = self.pattern(t[1], env, ctx, bind, d + 1)
+                return "Ok(%s)" % p, b, False
+            p, b, _ = self.pattern(t[2], env, ctx, bind, d + 1)
+            return "Err(%s)" % p, b, False
+        if k == "en":
+            vname, vk, payload = self.pick(self.p.enums[t[1]])
+            p, b = self.variant_pat(t[1], vname, vk, payload, env, ctx, full=(not bind) or self.chance(0.5))
+            if not bind:
+                b = []
+                p = self.strip_binds(p)
+            return p, b, len(self.p.enums[t[1]]) == 1 and False
+        if k == "st":
+            ts, fields = self.p.structs[t[1]]
+            parts, binds = [], []
+            for f, ft in fields:
+                p, b, _ = self.pattern(ft, env, ctx, bind, d + 1)
+                parts.append(p)
+                binds += b
+            if ts:
+                return "%s(%s)" % (t[1], ", ".join(parts)), binds, False
+            return "%s { %s }" % (t[1], ", ".join("%s: %s" % (f, p) for (f, _), p in zip(fields, parts))), binds, False
+        if k == "arr":
+            parts, binds = [], []
+            for _ in range(t[2]):
+                p, b, _ = self.pattern(t[1], env, ctx, bind, d + 1)
+                parts.append(p)
+                binds += b
+            return "[%s]" % ", ".join(parts), binds, False
+        return "_", [], True
+
+    def _binds_in(self, p, binds):
+        return [b for b in binds if b.name in p.replace("(", " ").replace(")", " ").replace(",", " ").split()]
+
+    def is_irr(self, p):
+        return p == "_" or (p.startswith("p") and p[1:].isdigit())
+
+    def strip_binds(self, p):
+        import re
+        return re.sub(r"\bp\d+\b", "_", p)
+
+    # -- calls ---------------------------------------------------------
+    def call(self, f, env, ctx):
+        """f(args) or recv.f(args): &mut args with distinct roots no other argument mentions."""
+        ctx.budget[0] += f.cost * ctx.mult
+        ctx.budget[1] += f.lines * ctx.mult
+        params = list(f.params)
+        recv = None
+        st = env.copy_state()
+        mut_roots = []
+        argv = [None] * len(params)
+        # &mut arguments first: choose their roots
+        order = sorted(range(len(params)), key=lambda i: 0 if kind(params[i][1]) in ("mut", "msl") else 1)
+        for i in order:
+            pn, pt = params[i]
+            k = kind(pt)
+            if pn == "self":
+                a, root = self.recv_arg(f, env, ctx)
+                if a is None:
+                    env.restore(st)
+                    ctx.budget[0] -= f.cost * ctx.mult
+                    ctx.budget[1] -= f.lines * ctx.mult
+                    return None
+                if root:
+                    env.locked.add(root)
+                argv[i] = a
+            elif k in ("mut", "msl"):
+                a, root = self.mut_arg(pt, env, ctx)
+                if a is None:
+                    env.restore(st)
+                    ctx.budget[0] -= f.cost * ctx.mult
+                    ctx.budget[1] -= f.lines * ctx.mult
+                    return None
+                env.locked.add(root)
+                argv[i] = a
+            elif k in ("ref", "sl"):
+                a = self.ref_arg(pt, env, ctx)
+                if a is None:
+                    env.restore(st)
+                    ctx.budget[0] -= f.cost * ctx.mult
+                    ctx.budget[1] -= f.lines * ctx.mult
+                    return None
+                argv[i] = a
+            else:
+                argv[i] = self.expr(pt, env, ctx, 2, False)[0]
+        env.restore(st)
+        if f.method_of:
+            return "%s.%s(%s)" % (argv[0], f.name, ", ".join(argv[1:]))
+        return "%s(%s)" % (f.name, ", ".join(argv))
+
+    def recv_arg(self, f, env, ctx):
+        """(receiver code, root to lock) for a method call."""
+        st = ("st", f.method_of)
+        cands = []
+        for v in env.vars():
+            if f.self_kind == "&mut self":
+                if v.name in env.frozen:
+                    continue
+                if v.ty == ("mut", st) or (v.ty == st and v.mut):
+                    cands.append((v.name, v.name))
+                elif v.mut and kind(v.ty) in ("st", "tup", "arr") or kind(v.ty) == "mut" and kind(v.ty[1]) in ("st", "tup", "arr"):
+                    res = []
+                    base = v.ty if kind(v.ty) != "mut" else v.ty[1]
+                    self._fields(v.name, base, v, st, res, True, env, ctx, 1, kind(v.ty) == "mut", True)
+                    cands += [(c, v.name) for c, _ in res]
+            else:
+                if v.ty in (st, ("ref", st), ("mut", st)):
+                    cands.append((v.name, v.name if f.self_kind == "&self" and kind(v.ty) == "mut" else None))
+        if f.self_kind != "&mut self":
+            cands += [(c, None) for c, _ in self.places(env, st, ctx) if not c.startswith("*")]
+            if f.self_kind == "self" and (not cands or self.chance(0.2)):
+                cands.append(("(%s)" % self.lit_expr(st, env, ctx, True), None))
+        if not cands:
+            return None, None
+        return self.pick(cands)
+
+    def mut_arg(self, pt, env, ctx):
+        """(code, root) for a &mut T or &mut [T] argument."""
+        k = kind(pt)
+        inner = pt[1]
+        cands = []
+        for v in env.vars():
+            if v.name in env.frozen:
+                continue
+            vk = kind(v.ty)
+            if k == "mut":
+                if v.ty == pt:
+                    cands.append(("%s" % v.name if self.chance(0.6) else "&mut *%s" % v.name, v.name))
+                elif v.mut and v.ty == inner:
+                    cands.append(("&mut %s" % v.name, v.name))
+                elif v.mut and vk in ("st", "tup", "arr"):
+                    res = []
+                    self._fields(v.name, v.ty, v, inner, res, True, env, ctx, 1, False, True)
+                    for c, _ in res:
+                        cands.append(("&mut " + c, v.name))
+                elif vk == "mut" and kind(v.ty[1]) in ("st", "tup", "arr"):
+                    res = []
+                    self._fields(v.name, v.ty[1], v, inner, res, True, env, ctx, 1, True, True)
+                    for c, _ in res:
+                        cands.append(("&mut " + c, v.name))
+            else:
+                if v.ty == pt:
+                    cands.append((v.name if self.chance(0.5) else "&mut %s[..]" % v.name, v.name))
+                elif v.mut and vk == "arr" and v.ty[1] == inner:
+                    n = v.ty[2]
+                    if self.chance(0.5):
+                        cands.append(("&mut %s" % v.name, v.name))
+                    else:
+                        lo = self.r.randint(0, n - 1)
+                        hi = self.r.randint(lo + 1, n)
+                        cands.append(("&mut %s[%s..%s]" % (v.name, lo or "", hi), v.name))
+                elif vk == "mut" and kind(v.ty[1]) == "arr" and v.ty[1][1] == inner:
+                    cands.append(("&mut %s[..]" % v.name, v.name))
+        if not cands:
+            return None, None
+        return self.pick(cands)
+
+    def ref_arg(self, pt, env, ctx):
+        k = kind(pt)
+        inner = pt[1]
+        if k == "ref":
+            ps = []
+            for v in env.vars():
+                if v.ty == pt or v.ty == ("mut", inner):
+                    ps.append(v.name if v.ty == pt else "&*%s" % v.name)
+            ps += ["&" + c for c, _ in self.places(env, inner, ctx) if not c.startswith("*")]
+            if ps and self.chance(0.85):
+                return self.pick(ps)
+            return "&%s" % self.expr(inner, env, ctx, 2, True)[0] if kind(inner) not in ("en", "opt", "res", "st", "tup", "arr") \
+                else "&%s" % self.lit_expr(inner, env, ctx, True)
+        # &[T]
+        cands = []
+        for v in env.vars():
+            vk = kind(v.ty)
+            if v.ty == pt or v.ty == ("msl", inner):
+                cands.append(v.name if v.ty == pt else "&%s[..]" % v.name)
+            elif vk == "arr" and v.ty[1] == inner:
+                n = v.ty[2]
+                if self.chance(0.4):
+                    cands.append("&%s" % v.name)
+                else:
+                    lo = self.r.randint(0, n - 1)
+                    hi = self.r.randint(lo + 1, n)
+                    cands.append("&%s[%s..%s]" % (v.name, lo, hi) if self.chance(0.7) else "&%s[%s..=%s]" % (v.name, lo, hi - 1))
+            elif vk in ("ref", "mut") and kind(v.ty[1]) == "arr" and v.ty[1][1] == inner:
+                cands.append("&%s[..]" % v.name)
+        if cands and self.chance(0.9):
+            return self.pick(cands)
+        n = self.r.randint(1, 4)
+        return "&[%s]" % ", ".join(self.expr(inner, env, ctx, 3, True)[0] for _ in range(n))
+
+    # -- statements ----------------------------------------------------
+    def block(self, env, ctx, n, ind):
+        lines = []
+        env.push()
+        for _ in range(n):
+            if ctx.budget[2] > self.stmt_cap:
+                break
+            lines += self.stmt(env, ctx, ind)
+        env.pop()
+        return lines
+
+    def stmt(self, env, ctx, ind):
+        ctx.budget[2] += 1
+        ctx.budget[0] += ctx.mult
+        pad = "    " * ind
+        deep = ctx.depth >= 3
+        c = self.wpick([(6, "let"), (4, "assign"), (3, "print"), (2, "if"), (0 if deep else 2, "for"),
+                        (0 if deep else 1, "while"), (0 if deep else 1, "loop"), (2, "match"),
+                        (1, "iflet"), (1, "letelse"), (2, "callstmt"), (1, "brk"), (1, "ret"), (1, "q"),
+                        (1, "assert"), (1, "slice_match")])
+        try:
+            m = getattr(self, "s_" + c)
+        except AttributeError:
+            m = self.s_let
+        out = m(env, ctx, ind)
+        if out is None:
+            out = self.s_let(env, ctx, ind)
+        return out
+
+    def s_let(self, env, ctx, ind):
+        pad = "    " * ind
+        t = self.value_ty() if self.chance(0.5) else self.scalar_ty()
+        mut = self.chance(0.5)
+        name = ctx.fresh()
+        annot = self.chance(0.8) or isinstance(t, str) and t not in ("i32", "f64", "bool", "char", "str")
+        e, op = self.expr(t, env, ctx, 0, not annot)
+        if not annot and kind(t) in ("opt", "res", "arr", "tup") or not annot and isinstance(t, str) and t not in ("i32", "f64", "bool", "char", "str"):
+            annot = True
+        s = "%slet %s%s%s = %s;" % (pad, "mut " if mut else "", name, ": " + self.p.rs(t) if annot else "", e)
+        env.add(Var(name, t, mut, op))
+        return [s]
+
+    def s_assign(self, env, ctx, ind):
+        pad = "    " * ind
+        t = self.value_ty() if self.chance(0.3) else self.scalar_ty()
+        ps = self.places(env, t, ctx, mutable=True)
+        ps = [p for p in ps if self._assignable(p[0], env)]
+        if not ps:
+            return None
+        place, _ = self.pick(ps)
+        if is_int(t) and self.chance(0.5):
+            e, op = self.expr(t, env, ctx, 1, False)
+            n = bits(t)
+            c = self.pick(["^=", "&=", "|=", "<<=", ">>=", "/=", "%=", "+=", "-=", "*="])
+            if c in ("<<=", ">>="):
+                # the amount's type is its own: suffixed literals
+                e, op = self.expr(self.pick(list(INTS)), env, ctx, 1, True)
+                e = "(%s & %d)" % (e, n - 1)
+            elif c in ("/=", "%="):
+                e = "((%s & %d) + 1)" % (e, (1 << (n - 2)) - 1) if signed(t) else "(%s | 1)" % e
+            elif c in ("+=", "-=", "*="):
+                if self.chance(self.hazard * 5):
+                    x = self.opaque_operand(t, env, ctx)
+                    if x:
+                        return ["%s%s %s %s;" % (pad, place, c, x)]
+                op_name = {"+=": "add", "-=": "sub", "*=": "mul"}[c]
+                return ["%s%s = %s(%s, %s);" % (pad, place, self.helper(op_name, t), place, e)]
+            self._deopaque(place, env, op)
+            return ["%s%s %s %s;" % (pad, place, c, e)]
+        if is_float(t) and self.chance(0.4):
+            e, op = self.expr(t, env, ctx, 1, False)
+            return ["%s%s %s %s;" % (pad, place, self.pick(["+=", "-=", "*=", "/=", "%="]), e)]
+        if t == "bool" and self.chance(0.3):
+            e, op = self.expr(t, env, ctx, 1, False)
+            return ["%s%s %s %s;" % (pad, place, self.pick(["&=", "|=", "^="]), e)]
+        e, op = self.expr(t, env, ctx, 0, False)
+        self._deopaque(place, env, op)
+        return ["%s%s = %s;" % (pad, place, e)]
+
+    def _assignable(self, place, env):
+        import re
+        roots = re.findall(r"[A-Za-z_]\w*", place)
+        return roots and roots[0] not in env.frozen and roots[0] not in env.locked
+
+    def _deopaque(self, place, env, op):
+        if op:
+            return
+        import re
+        root = re.match(r"\*?\(?\*?([A-Za-z_]\w*)", place)
+        if root:
+            for v in env.vars():
+                if v.name == root.group(1) and kind(v.ty) not in ("ref", "mut", "sl", "msl"):
+                    v.opaque = False
+
+    def s_print(self, env, ctx, ind):
+        pad = "    " * ind
+        if ctx.budget[1] + ctx.mult > self.line_cap:
+            return None
+        ctx.budget[1] += ctx.mult
+        ctx.fn.lines += ctx.mult
+        n = self.r.randint(1, 4)
+        fmt = ["%s" % ctx.fn.name]
+        pre = []
+        args = []
+        named = []
+        vs = env.vars()
+        for i in range(n):
+            if vs and self.chance(0.7):
+                v = self.pick(vs)
+                t = v.ty
+                if kind(t) in ("ref", "mut"):
+                    a, t = ("*%s" % v.name if self.chance(0.5) else v.name), t[1]
+                elif kind(t) in ("sl", "msl"):
+                    a, t = v.name, ("arr", t[1], 0)
+                else:
+                    a = v.name
+                    if self.chance(0.15) and v.name.isidentifier() and kind(t) not in ("ref",):
+                        spec = self.spec(t)
+                        if "$" in spec or "*" in spec:
+                            spec = ""
+                        fmt.append("{%s%s}" % (v.name, spec))
+                        continue
+            else:
+                t = self.scalar_ty() if self.chance(0.7) else self.value_ty()
+                a, _ = self.expr(t, env, ctx, 1, True)
+                if not isinstance(t, str):
+                    # a compound literal needs its type: a typed local first
+                    tmp = ctx.fresh("t")
+                    pre.append("%slet %s: %s = %s;" % (pad, tmp, self.p.rs(t), a))
+                    a = tmp
+            spec = self.spec(t)
+            if "$" in spec or "*" in spec:
+                w = str(self.r.randint(0, 12))
+                if ".*" in spec:
+                    args.append(w + "usize" if self.chance(0.5) else w)
+                    args.append(a)
+                else:
+                    args.append(a)
+                    named.append(w)
+                    spec = spec.replace("W$", "%d$" % 0)  # placeholder fixed below
+            else:
+                args.append(a)
+            fmt.append("{%s}" % spec)
+        # width-from-argument specs refer to trailing positional arguments
+        final = []
+        extra = []
+        pos = len(args)
+        for piece in fmt:
+            if "0$" in piece and named:
+                w = named.pop(0)
+                piece = piece.replace("0$", "%d$" % (pos + len(extra)))
+                extra.append(w + "usize" if self.chance(0.3) else w)
+            final.append(piece)
+        sep = self.pick([" ", ", ", " | ", ""])
+        text = sep.join(final)
+        mac = self.pick(["println!", "println!", "println!", "print!"]) if ctx.fn.name != "main" or True else "println!"
+        if mac == "print!":
+            text += "\\n"
+        return pre + ["%s%s(\"%s\"%s);" % (pad, mac, text, "".join(", " + a for a in args + extra))]
+
+    def spec(self, t):
+        """A format spec (after the colon) for a value of type t, with the colon; '' for {}."""
+        k = kind(t)
+        w = self.r.randint(0, 14)
+        fill = self.pick(["", "", "", "*", "-", "_", "0", "#", "x"])
+        align = self.pick(["", "<", ">", "^"])
+        fa = (fill + align) if align else ""
+        if is_int(t):
+            c = self.r.randint(0, 12)
+            if c <= 2:
+                return ""
+            if c == 3:
+                return ":?"
+            if c == 4:
+                return ":%s%d" % (fa, w)
+            if c == 5:
+                return ":0%d" % w
+            if c == 6:
+                return ":+" + (str(w) if self.chance(0.5) else "")
+            if c == 7:
+                return ":" + self.pick(["x", "X", "o", "b"])
+            if c == 8:
+                return ":#" + self.pick(["x", "X", "o", "b"])
+            if c == 9:
+                return ":#0%d%s" % (w, self.pick(["x", "b", "X"]))
+            if c == 10:
+                return ":%s%d%s" % (fa, w, self.pick(["x", "b", "o", ""]))
+            if c == 11:
+                return ":>W$"
+            return ":" + self.pick(["e", "E"])
+        if is_float(t):
+            c = self.r.randint(0, 10)
+            p = self.r.randint(0, 9)
+            if c <= 2:
+                return ""
+            if c == 3:
+                return ":?"
+            if c == 4:
+                return ":.%d" % p
+            if c == 5:
+                return ":%s%d.%d" % (fa, w, p)
+            if c == 6:
+                return ":+.%d" % p
+            if c == 7:
+                return ":" + self.pick(["e", "E", ".2e", ".0e", "12.3e"])
+            if c == 8:
+                return ":0%d.%d" % (w, p)
+            if c == 9:
+                return ":.*"
+            return ":%s%d" % (fa, w)
+        if t in ("bool", "char", "str"):
+            c = self.r.randint(0, 5)
+            if c <= 1:
+                return ""
+            if c == 2:
+                return ":?"
+            if c == 3:
+                return ":%s%d" % (fa, w)
+            if c == 4 and t == "str":
+                return ":%s%d.%d" % (fa, w, self.r.randint(0, 6))
+            return ":%s%d" % (fa, w)
+        return ":?"
+
+    def s_if(self, env, ctx, ind):
+        pad = "    " * ind
+        cnd, _ = self.bool_expr(env, ctx, 0)
+        ctx.depth += 1
+        lines = ["%sif %s {" % (pad, cnd)]
+        lines += self.block(env, ctx, self.r.randint(1, 3), ind + 1)
+        while self.chance(0.3):
+            c2, _ = self.bool_expr(env, ctx, 1)
+            lines.append("%s} else if %s {" % (pad, c2))
+            lines += self.block(env, ctx, self.r.randint(1, 3), ind + 1)
+        if self.chance(0.5):
+            lines.append("%s} else {" % pad)
+            lines += self.block(env, ctx, self.r.randint(1, 3), ind + 1)
+        lines.append("%s}" % pad)
+        ctx.depth -= 1
+        return lines
+
+    def loop_label(self, ctx):
+        if self.chance(0.3):
+            return ctx.fresh("'l")
+        return None
+
+    def s_for(self, env, ctx, ind):
+        pad = "    " * ind
+        t = self.pick(["i32", "usize", "u8", "i64", "u64", "i8", "u32"])
+        n = self.r.randint(0, 6)
+        lo = self.r.randint(imin(t) if bits(t) <= 8 else -20, 20) if signed(t) else self.r.randint(0, 20)
+        lo = max(imin(t), min(imax(t) - n - 1, lo))
+        hi = lo + n
+        i = ctx.fresh("i")
+        lab = self.loop_label(ctx)
+        arrs = [v for v in env.vars() if kind(v.ty) in ("arr", "sl", "msl")]
+        if arrs and self.chance(0.3):
+            a = self.pick(arrs)
+            n = a.ty[2] if kind(a.ty) == "arr" else 6
+            rng = "0..%s.len()" % a.name
+            t = "usize"
+        elif self.chance(0.3):
+            rng = "%s..=%s" % (self.int_lit(t, lo), self.int_lit(t, hi, False))
+            n += 1
+        else:
+            rng = "%s..%s" % (self.int_lit(t, lo), self.int_lit(t, hi, False))
+        head = "%s%sfor %s in %s {" % (pad, (lab + ": ") if lab else "", i, rng)
+        return self.loop_body(env, ctx, ind, head, n, Var(i, t, False, True), lab, "for")
+
+    def loop_body(self, env, ctx, ind, head, n, var, lab, kind_, pre=None):
+        pad = "    " * ind
+        st = env.copy_state()
+        ctx.mult *= max(1, n)
+        ctx.depth += 1
+        ctx.loops.append((lab, kind_))
+        env.push()
+        if var:
+            env.add(var)
+        lines = [head] + (pre or [])
+        lines += self.block(env, ctx, self.r.randint(1, 4), ind + 1)
+        env.pop()
+        ctx.loops.pop()
+        ctx.depth -= 1
+        ctx.mult //= max(1, n)
+        lines.append("%s}" % pad)
+        env.restore(st)
+        return lines
+
+    def s_while(self, env, ctx, ind):
+        pad = "    " * ind
+        k = ctx.fresh("k")
+        n = self.r.randint(0, 6)
+        lab = self.loop_label(ctx)
+        lines = ["%slet mut %s: u32 = 0;" % (pad, k)]
+        env.add(Var(k, "u32", False, False))  # read only for the body
+        head = "%s%swhile %s < %d {" % (pad, (lab + ": ") if lab else "", k, n)
+        lines += self.loop_body(env, ctx, ind, head, n, None, lab, "while", pre=["%s    %s += 1;" % (pad, k)])
+        return lines
+
+    def s_loop(self, env, ctx, ind):
+        """let v: T = 'l: loop { k += 1; if k > N { break 'l E; } ... };"""
+        pad = "    " * ind
+        k = ctx.fresh("k")
+        n = self.r.randint(1, 6)
+        lab = self.loop_label(ctx)
+        t = self.scalar_ty()
+        v = ctx.fresh()
+        lines = ["%slet mut %s: u32 = 0;" % (pad, k)]
+        env.add(Var(k, "u32", False, False))
+        e, _ = self.expr(t, env, ctx, 1, True)
+        brk = "break %s%s" % ((lab + " ") if lab else "", e)
+        pre = ["%s    %s += 1;" % (pad, k), "%s    if %s > %d {" % (pad, k, n), "%s        %s;" % (pad, brk), "%s    }" % pad]
+        head = "%slet %s: %s = %sloop {" % (pad, v, t, (lab + ": ") if lab else "")
+        ctx.loops.append(None)  # placeholder popped by loop_body's own push
+        ctx.loops.pop()
+        body = self.loop_body(env, ctx, ind, head, n + 1, None, lab, ("loop", t), pre=pre)
+        body[-1] += ";"
+        env.add(Var(v, t, False, True))
+        return lines + body
+
+    def s_brk(self, env, ctx, ind):
+        pad = "    " * ind
+        if not ctx.loops:
+            return None
+        i = self.r.randrange(len(ctx.loops))
+        lab, k = ctx.loops[i]
+        if i != len(ctx.loops) - 1 and lab is None:
+            i = len(ctx.loops) - 1
+            lab, k = ctx.loops[i]
+        cnd, _ = self.bool_expr(env, ctx, 1)
+        if isinstance(k, tuple):  # loop with a value: break only (continue is fine too: the counter is first)
+            if self.chance(0.6):
+                e, _ = self.expr(k[1], env, ctx, 1, True)
+                b = "break %s%s" % ((lab + " ") if lab else "", e)
+            else:
+                b = "continue" + ((" " + lab) if lab else "")
+        else:
+            b = self.pick(["break", "continue"]) + ((" " + lab) if lab and (i != len(ctx.loops) - 1 or self.chance(0.5)) else "")
+            if lab is None and i != len(ctx.loops) - 1:
+                return None
+        return ["%sif %s {" % (pad, cnd), "%s    %s;" % (pad, b), "%s}" % pad]
+
+    def s_ret(self, env, ctx, ind):
+        pad = "    " * ind
+        if ctx.depth == 0:
+            return None
+        cnd, _ = self.bool_expr(env, ctx, 1)
+        r = ctx.fn.ret
+        if ctx.fn.name == "main":
+            return None
+        e = "" if r is None else " " + self.expr(r, env, ctx, 1, False)[0]
+        return ["%sif %s {" % (pad, cnd), "%s    return%s;" % (pad, e), "%s}" % pad]
+
+    def s_q(self, env, ctx, ind):
+        """let v = f(..)?; in a function returning Option or Result."""
+        pad = "    " * ind
+        r = ctx.fn.ret
+        if r is None or kind(r) not in ("opt", "res"):
+            return None
+        cands = [f for f in self.callable() if f.ret is not None and kind(f.ret) == kind(r) and (kind(r) == "opt" or f.ret[2] == r[2])]
+        vs = [v for v in env.vars() if kind(v.ty) == kind(r) and (kind(r) == "opt" or v.ty[2] == r[2])]
+        if cands and (not vs or self.chance(0.6)):
+            f = self.pick(cands)
+            e = self.call(f, env, ctx)
+            if e is None:
+                return None
+            t = f.ret[1]
+        elif vs:
+            v = self.pick(vs)
+            e, t = v.name, v.ty[1]
+        else:
+            return None
+        name = ctx.fresh()
+        env.add(Var(name, t, False, True))
+        return ["%slet %s: %s = %s?;" % (pad, name, self.p.rs(t), e)]
+
+    def s_match(self, env, ctx, ind):
+        pad = "    " * ind
+        vs = [v for v in env.vars() if self.matchable(v.ty)]
+        scrut = None
+        if vs and self.chance(0.8):
+            v = self.pick(vs)
+            t, scrut = v.ty, v.name
+        else:
+            t = self.pick(["u8", "i32", "u64", "i8", "char", "bool", "i64", "u16"])
+            scrut, _ = self.expr(t, env, ctx, 1, True)
+        lines = ["%smatch %s {" % (pad, scrut)]
+        dense = is_int(t) and self.chance(0.3)
+        if dense:
+            # a dense run of small values (a jump table), then the rest
+            base = self.r.randint(0, 4) if not signed(t) else self.r.randint(-3, 3)
+            n = self.r.randint(3, 10)
+            arms = [(self.int_lit(t, base + j, False), [], False) for j in range(n) if base + j <= imax(t)]
+            arms.append(("_", [], True))
+        else:
+            arms = self.arms(t, env, ctx)
+        ctx.depth += 1
+        for pat, binds, irr in arms:
+            env.push()
+            for b in binds:
+                env.add(b)
+            body = self.block(env, ctx, self.r.randint(0, 2), ind + 2)
+            env.pop()
+            if not body:
+                lines.append("%s    %s => {}" % (pad, pat))
+            else:
+                lines.append("%s    %s => {" % (pad, pat))
+                lines += body
+                lines.append("%s    }" % pad)
+        ctx.depth -= 1
+        lines.append("%s}" % pad)
+        return lines
+
+    def s_slice_match(self, env, ctx, ind):
+        """match on a slice or array reference with slice patterns."""
+        pad = "    " * ind
+        cands = [v for v in env.vars() if kind(v.ty) in ("arr", "sl", "msl") and (isinstance(v.ty[1], str))]
+        if not cands:
+            return None
+        v = self.pick(cands)
+        et = v.ty[1]
+        k = kind(v.ty)
+        if k == "arr":
+            scrut = self.pick(["&%s[..]" % v.name, "&%s" % v.name, v.name])
+            mutable = False
+        elif k == "sl":
+            scrut, mutable = v.name, False
+        else:
+            scrut, mutable = v.name, self.chance(0.6) and v.name not in env.frozen
+            if not mutable:
+                scrut = "&%s[..]" % v.name
+        by_value = scrut == v.name and k == "arr"
+        # an array (by value or by reference) takes array patterns: its exact length,
+        # or at most its length around a `..`
+        fixed = v.ty[2] if k == "arr" and not scrut.endswith("[..]") else None
+        lines = ["%smatch %s {" % (pad, scrut)]
+        st = env.copy_state()
+        if mutable:
+            env.locked.add(v.name)
+        else:
+            env.frozen.add(v.name)
+        ref_t = ("mut", et) if mutable else ("ref", et)
+        arms = []
+        for _ in range(self.r.randint(1, 4)):
+            ln = self.r.randint(0, 4)
+            rest = self.chance(0.5)
+            if fixed is not None:
+                ln = self.r.randint(0, fixed) if rest else fixed
+            binds = []
+            parts = []
+            for j in range(ln):
+                c = self.r.randint(0, 3)
+                if c == 0:
+                    parts.append("_")
+                elif c == 1 and et not in FLOATS and et != "str":
+                    p, _, _ = self.pattern(et, env, ctx, bind=False, d=1)
+                    parts.append(p)
+                else:
+                    b = ctx.fresh("p")
+                    parts.append(b)
+                    binds.append(Var(b, et if by_value else ref_t, False, True))
+            if rest:
+                at = self.r.randint(0, len(parts))
+                if self.chance(0.4) and not mutable and not by_value and fixed is None:
+                    b = ctx.fresh("r")
+                    parts.insert(at, "%s @ .." % b)
+                    binds.append(Var(b, ("sl", et), False, True))
+                else:
+                    parts.insert(at, "..")
+            arms.append(("[%s]" % ", ".join(parts), binds))
+        arms.append(("_", []))
+        ctx.depth += 1
+        for pat, binds in arms:
+            env.push()
+            for b in binds:
+                env.add(b)
+            body = self.block(env, ctx, self.r.randint(0, 2), ind + 2)
+            if mutable:
+                for b in binds:
+                    if kind(b.ty) == "mut" and is_int(et) and self.chance(0.7):
+                        body.append("%s        *%s ^= %s;" % (pad, b.name, self.int_lit(et, suffix=False) if not signed(et) else "1"))
+                        break
+            env.pop()
+            lines.append("%s    %s => {" % (pad, pat))
+            lines += body
+            lines.append("%s    }" % pad)
+        ctx.depth -= 1
+        env.restore(st)
+        lines.append("%s}" % pad)
+        return lines
+
+    def s_iflet(self, env, ctx, ind):
+        pad = "    " * ind
+        vs = [v for v in env.vars() if kind(v.ty) in ("opt", "res", "en", "tup")]
+        if not vs:
+            return None
+        v = self.pick(vs)
+        p, binds, _ = self.pattern(v.ty, env, ctx, bind=True)
+        lines = ["%sif let %s = %s {" % (pad, p, v.name)]
+        ctx.depth += 1
+        env.push()
+        for b in binds:
+            env.add(b)
+        lines += self.block(env, ctx, self.r.randint(1, 3), ind + 1)
+        env.pop()
+        if self.chance(0.4):
+            lines.append("%s} else {" % pad)
+            lines += self.block(env, ctx, self.r.randint(1, 2), ind + 1)
+        ctx.depth -= 1
+        lines.append("%s}" % pad)
+        return lines
+
+    def s_letelse(self, env, ctx, ind):
+        pad = "    " * ind
+        if ctx.fn.name == "main" and not ctx.loops:
+            return None
+        vs = [v for v in env.vars() if kind(v.ty) in ("opt", "res", "en")]
+        if not vs:
+            return None
+        v = self.pick(vs)
+        p, binds, irr = self.pattern(v.ty, env, ctx, bind=True)
+        if irr:
+            return None
+        if ctx.loops and (ctx.fn.name == "main" or self.chance(0.5)):
+            lab, k = ctx.loops[-1]
+            if isinstance(k, tuple):
+                div = "continue"
+            else:
+                div = self.pick(["continue", "break"])
+        else:
+            r = ctx.fn.ret
+            div = "return" if r is None else "return %s" % self.expr(r, env, ctx, 1, False)[0]
+        for b in binds:
+            env.add(b)
+        return ["%slet %s = %s else { %s; };" % (pad, p, v.name, div)]
+
+    def s_callstmt(self, env, ctx, ind):
+        pad = "    " * ind
+        cands = [f for f in self.callable() if any(kind(t) in ("mut", "msl") for _, t in f.params) or f.ret is None]
+        if not cands:
+            return None
+        f = self.pick(cands)
+        c = self.call(f, env, ctx)
+        if c is None:
+            return None
+        if f.ret is not None and self.chance(0.5):
+            name = ctx.fresh()
+            env.add(Var(name, f.ret, False, True))
+            return ["%slet %s: %s = %s;" % (pad, name, self.p.rs(f.ret), c)]
+        return ["%s%s;" % (pad, c)]
+
+    def s_assert(self, env, ctx, ind):
+        pad = "    " * ind
+        if not self.chance(self.hazard * 10):
+            return None
+        c = self.pick(["assert", "panic", "unreachable"])
+        cnd, op = self.bool_expr(env, ctx, 1)
+        if not op:
+            return None
+        if c == "assert":
+            return ["%sassert!(%s%s);" % (pad, cnd, self.pick(["", ', "assertion %d"' % self.r.randint(0, 99)]))]
+        if c == "panic":
+            return ["%sif %s {" % (pad, cnd), "%s    panic!(\"boom %d\");" % (pad, self.r.randint(0, 99)), "%s}" % pad]
+        return ["%sif %s {" % (pad, cnd), "%s    unreachable!();" % pad, "%s}" % pad]
+
+    # -- helpers -------------------------------------------------------
+    def helper(self, op, t):
+        """The name of a checked helper: op(a, b), returning a when the raw op would panic."""
+        name = "%s_%s" % (op, t)
+        if name in self.helpers:
+            return name
+        n = bits(t)
+        if op == "add":
+            if signed(t):
+                c = "if (b > 0 && a > %s::MAX - b) || (b < 0 && a < %s::MIN - b) { a } else { a + b }" % (t, t)
+            else:
+                c = "if a > %s::MAX - b { a } else { a + b }" % t
+        elif op == "sub":
+            if signed(t):
+                c = "if (b < 0 && a > %s::MAX + b) || (b > 0 && a < %s::MIN + b) { a } else { a - b }" % (t, t)
+            else:
+                c = "if a < b { b - a } else { a - b }"
+        elif op == "mul":
+            if n <= 16:
+                w = "i32" if signed(t) else "u32"
+                c = "let p = a as %s * b as %s; if p > %s::MAX as %s || p < %s::MIN as %s { a } else { a * b }" % (w, w, t, w, t, w)
+            elif n == 32:
+                w = "i64" if signed(t) else "u64"
+                c = "let p = a as %s * b as %s; if p > %s::MAX as %s || p < %s::MIN as %s { a } else { a * b }" % (w, w, t, w, t, w)
+            else:
+                if signed(t):
+                    c = "if a > -2147483648 && a < 2147483648 && b > -2147483648 && b < 2147483648 { a * b } else { a ^ b }"
+                else:
+                    c = "if a < 4294967296 && b < 4294967296 { a * b } else { a ^ b }"
+        else:
+            if signed(t):
+                c = "if b == 0 || (a == %s::MIN && b == -1) { a } else { a / b }" % t
+            else:
+                c = "if b == 0 { a } else { a / b }"
+        self.helpers[name] = "fn %s(a: %s, b: %s) -> %s {\n    %s\n}\n" % (name, t, t, t, c.replace("; ", ";\n    "))
+        return name
+
+    # -- functions -----------------------------------------------------
+    def gen_fn(self, idx):
+        method_of = None
+        self_kind = None
+        if self.p.structs and self.chance(0.3):
+            method_of = self.pick(sorted(self.p.structs))
+            self_kind = self.pick(["&self", "&mut self", "self"])
+        nparams = self.wpick([(3, self.r.randint(0, 3)), (2, self.r.randint(4, 6)), (1, self.r.randint(7, 10))])
+        params = []
+        for i in range(nparams):
+            params.append(("a%d" % i, self.param_ty()))
+        ret = self.wpick([(1, None), (6, "value"), (2, "opt"), (1, "res")])
+        if ret == "value":
+            ret = self.value_ty()
+        elif ret == "opt":
+            ret = ("opt", self.value_ty(1))
+        elif ret == "res":
+            ret = ("res", self.value_ty(1), self.err_ty())
+        name = "f%d" % idx
+        if method_of:
+            st = ("st", method_of)
+            sp = {"&self": ("ref", st), "&mut self": ("mut", st), "self": st}[self_kind]
+            params = [("self", sp)] + params
+        f = Fn(name, params, ret, method_of, self_kind)
+        ctx = Ctx(f, [0, 0, 0])
+        self.cur_ctx = ctx
+        env = Env()
+        for pn, pt in params:
+            mut = kind(pt) not in ("ref", "mut", "sl", "msl") and self.chance(0.3) and pn != "self"
+            env.add(Var(pn, pt, mut, True))
+        lines = []
+        n = max(1, int(self.r.randint(3, 14) * self.size))
+        body = self.block_top(env, ctx, n)
+        if ret is not None:
+            e, _ = self.expr(ret, env, ctx, 0, False)
+            body.append("    " + e)
+        sig = []
+        for pn, pt in params:
+            if pn == "self":
+                sig.append(self_kind)
+            else:
+                mut = any(v.name == pn and v.mut for v in env.frames[0])
+                sig.append("%s%s: %s" % ("mut " if mut else "", pn, self.p.rs(pt)))
+        head = "fn %s(%s)%s {" % (name, ", ".join(sig), "" if ret is None else " -> " + self.p.rs(ret))
+        f.cost = max(1, ctx.budget[0])
+        f.lines = ctx.budget[1]
+        f.src = [head] + body + ["}"]
+        self.fns.append(f)
+
+    def block_top(self, env, ctx, n):
+        lines = []
+        for _ in range(n):
+            if ctx.budget[2] > self.stmt_cap:
+                break
+            lines += self.stmt(env, ctx, 1)
+        return lines
+
+    def gen_main(self):
+        f = Fn("main", [], None)
+        ctx = Ctx(f, [0, 0, 0])
+        self.cur_ctx = ctx
+        env = Env()
+        lines = []
+        # call each function at least once with fresh arguments, print the result
+        for g in self.fns:
+            for _ in range(self.r.randint(1, 2)):
+                if ctx.budget[0] + g.cost > self.cost_cap or ctx.budget[1] + g.lines > self.line_cap:
+                    break
+                lines += self.main_call(g, env, ctx)
+            if self.chance(0.3):
+                lines += self.stmt(env, ctx, 1)
+        for _ in range(int(self.r.randint(0, 6) * self.size)):
+            lines += self.stmt(env, ctx, 1)
+        f.src = ["fn main() {"] + lines + ["}"]
+        return f
+
+    def main_call(self, g, env, ctx):
+        """Locals for g's reference arguments, the call, and a print of the result."""
+        out = []
+        ctx.budget[0] += g.cost
+        ctx.budget[1] += g.lines
+        for pn, pt in g.params:
+            k = kind(pt)
+            if k in ("ref", "mut", "sl", "msl"):
+                inner = pt[1]
+                if k in ("sl", "msl"):
+                    inner = ("arr", inner, self.r.randint(1, 6))
+                if self.chance(0.6) or not any(v.ty == inner for v in env.vars()):
+                    name = ctx.fresh("m")
+                    e = self.lit_expr(inner, env, ctx, False) if not isinstance(inner, str) else self.expr(inner, env, ctx, 1, False)[0]
+                    out.append("    let mut %s: %s = %s;" % (name, self.p.rs(inner), e))
+                    env.add(Var(name, inner, True, False))
+        ctx.budget[0] -= g.cost
+        ctx.budget[1] -= g.lines
+        c = self.call(g, env, ctx)
+        if c is None:
+            return out
+        if g.ret is None:
+            out.append("    %s;" % c)
+        else:
+            name = ctx.fresh("r")
+            out.append("    let %s: %s = %s;" % (name, self.p.rs(g.ret), c))
+            env.add(Var(name, g.ret, False, True))
+            spec = self.spec(g.ret) if isinstance(g.ret, str) else ":?"
+            if "$" in spec or "*" in spec:
+                spec = ""
+            out.append('    println!("%s -> {%s}", %s);' % (g.name, spec, name))
+            ctx.budget[1] += 1
+        return out
+
+    def generate(self):
+        self.cost_cap = int(20000 * self.size)
+        self.line_cap = int(400 * self.size)
+        self.stmt_cap = int(60 * self.size)
+        self.gen_types()
+        nf = max(1, int(self.r.randint(3, 9) * self.size))
+        for i in range(nf):
+            self.gen_fn(i)
+        main = self.gen_main()
+        o = ["// fuzz seed %s hazard %s" % (self.seed, self.hazard)]
+        o += self.emit_types()
+        for name in sorted(self.helpers):
+            o.append(self.helpers[name])
+        # methods go in impl blocks, one per struct
+        impls = {}
+        for f in self.fns:
+            if f.method_of:
+                impls.setdefault(f.method_of, []).append(f)
+        for f in self.fns:
+            if not f.method_of:
+                o += f.src
+                o.append("")
+        for s in sorted(impls):
+            o.append("impl %s {" % s)
+            for f in impls[s]:
+                o += ["    " + l if l else l for l in f.src]
+                o.append("")
+            o[-1] = "}"
+            o.append("")
+        o += main.src
+        return "\n".join(o) + "\n"
+
+
+def main(argv):
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("seed", type=int)
+    ap.add_argument("--size", type=float, default=1.0)
+    ap.add_argument("--hazard", type=float, default=None)
+    ap.add_argument("--m5", action="store_true")
+    a = ap.parse_args(argv[1:])
+    sys.stdout.write(Gen(a.seed, a.size, a.hazard, a.m5).generate())
+
+
+if __name__ == "__main__":
+    main(sys.argv)

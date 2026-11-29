@@ -1,0 +1,8 @@
+class: wrong-outcome
+signature: class=0 vs class=101
+seed: 2441 --size 1.0
+detail: want class=0, got class=101 panic=48:29
+--- oracle (class=0)
+
+--- rsc (class=101 panic=48:29)
+
