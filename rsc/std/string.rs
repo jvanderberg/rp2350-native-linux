@@ -265,41 +265,31 @@ impl<'a> AddAssign<&'a str> for String {
 /// of each char.
 impl Extend<char> for String {
     fn extend<I: IntoIterator<Item = char>>(&mut self, iter: I) {
-        let mut it = iter.into_iter();
+        let it = iter.into_iter();
         let (lower, _) = it.size_hint();
         self.reserve(lower);
-        while let Some(c) = it.next() {
-            self.push(c);
-        }
+        it.for_each(|c: char| self.push(c));
     }
 }
 
 impl<'a> Extend<&'a char> for String {
     fn extend<I: IntoIterator<Item = &'a char>>(&mut self, iter: I) {
-        let mut it = iter.into_iter();
+        let it = iter.into_iter();
         let (lower, _) = it.size_hint();
         self.reserve(lower);
-        while let Some(c) = it.next() {
-            self.push(*c);
-        }
+        it.for_each(|c: &'a char| self.push(*c));
     }
 }
 
 impl<'a> Extend<&'a str> for String {
     fn extend<I: IntoIterator<Item = &'a str>>(&mut self, iter: I) {
-        let mut it = iter.into_iter();
-        while let Some(s) = it.next() {
-            self.push_str(s);
-        }
+        iter.into_iter().for_each(|s: &'a str| self.push_str(s));
     }
 }
 
 impl Extend<String> for String {
     fn extend<I: IntoIterator<Item = String>>(&mut self, iter: I) {
-        let mut it = iter.into_iter();
-        while let Some(s) = it.next() {
-            self.push_str(s.as_str());
-        }
+        iter.into_iter().for_each(|s: String| self.push_str(s.as_str()));
     }
 }
 

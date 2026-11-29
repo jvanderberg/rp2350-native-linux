@@ -1,0 +1,18 @@
+fx 1
+fx 2
+fx 3
+c 3
+a1 a2 | next (Some((1, 10)), Some((2, 11)), None)
+a1 a2 | nth None
+s1 s2 | last Some((2, 11))
+a1 a2 | fold 24
+a1 a2 a3 a4 | skip 2
+v1 v2 v3 | vec next (Some((1, 10)), Some((2, 11)), None)
+v1 v2 | vec count 2
+v1 v2 | vec sum 24
+a1 a2 a3 a4 | filter 2
+a1 a2 | take 2
+a5 a4 a3 b14 a2 b13 a1 b10 b11 b12 | rev [(3, 14), (2, 13), (1, 12)]
+b14 b13 a3 b12 a1 b10 a2 b11 | back (Some((3, 12)), Some((1, 10)), Some((2, 11)), None)
+k1 k2 k3 k4 k5 | for [101, 202, 303, 404, 505]
+len 3 7

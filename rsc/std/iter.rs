@@ -12,7 +12,7 @@
 use super::cmp::{Ord, Ordering, PartialOrd};
 use super::clone::Clone;
 use super::fmt;
-use super::mem::drop;
+use super::mem::{drop, size_of};
 use super::ops::{Add, Mul};
 use super::option::Option::{self, None, Some};
 
@@ -39,32 +39,20 @@ pub trait Iterator {
     }
 
     /// Every item, then their number.
+    /// (core's: count, last, for_each, max, min, sum and product go
+    /// through fold, which some adapters override.)
     fn count(self) -> usize
     where
         Self: Sized,
     {
-        let mut it = self;
-        let mut n = 0;
-        loop {
-            match it.next() {
-                Some(_) => n += 1,
-                None => return n,
-            }
-        }
+        self.fold(0, |n: usize, _: Self::Item| n + 1)
     }
 
     fn last(self) -> Option<Self::Item>
     where
         Self: Sized,
     {
-        let mut it = self;
-        let mut last = None;
-        loop {
-            match it.next() {
-                Some(x) => last = Some(x),
-                None => return last,
-            }
-        }
+        self.fold(None, |_: Option<Self::Item>, x: Self::Item| Some(x))
     }
 
     /// `n` items skipped (fewer when it ends), then the next.
@@ -166,19 +154,9 @@ pub trait Iterator {
         Self::Item: Ord,
     {
         let mut it = self;
-        let mut m = match it.next() {
-            Some(x) => x,
-            None => return None,
-        };
-        loop {
-            match it.next() {
-                Some(x) => {
-                    if Ord::cmp(&m, &x) != Ordering::Greater {
-                        m = x;
-                    }
-                }
-                None => return Some(m),
-            }
+        match it.next() {
+            Some(first) => Some(it.fold(first, |m: Self::Item, x: Self::Item| if Ord::cmp(&m, &x) == Ordering::Greater { m } else { x })),
+            None => None,
         }
     }
 
@@ -189,19 +167,9 @@ pub trait Iterator {
         Self::Item: Ord,
     {
         let mut it = self;
-        let mut m = match it.next() {
-            Some(x) => x,
-            None => return None,
-        };
-        loop {
-            match it.next() {
-                Some(x) => {
-                    if Ord::cmp(&m, &x) == Ordering::Greater {
-                        m = x;
-                    }
-                }
-                None => return Some(m),
-            }
+        match it.next() {
+            Some(first) => Some(it.fold(first, |m: Self::Item, x: Self::Item| if Ord::cmp(&m, &x) == Ordering::Greater { x } else { m })),
+            None => None,
         }
     }
 
@@ -289,11 +257,8 @@ pub trait Iterator {
     where
         Self: Sized,
     {
-        let mut it = self;
         let mut f = f;
-        while let Some(x) = it.next() {
-            f(x);
-        }
+        self.fold((), |_: (), x: Self::Item| f(x))
     }
 
     /// Up to the first item `f` is true of.
@@ -531,6 +496,15 @@ impl<I: Iterator> Iterator for Enumerate<I> {
             None => None,
         }
     }
+    fn fold<Acc, G: FnMut(Acc, (usize, I::Item)) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut i = self.count;
+        let mut g = g;
+        self.iter.fold(init, |acc: Acc, x: I::Item| {
+            let r = g(acc, (i, x));
+            i += 1;
+            r
+        })
+    }
 }
 
 impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Enumerate<I> {
@@ -617,11 +591,26 @@ impl<T, A: DoubleEndedIterator<Item = T>, B: DoubleEndedIterator<Item = T>> Doub
 }
 
 /// Stops at the first of the two to end (`a` is asked first, and its item
-/// dropped if `b` has none).
+/// dropped if `b` has none). core's specializations are mirrored through
+/// `__rsc_spec`: when both are TrustedRandomAccess, Zip goes by index up
+/// to the shorter's length, so the longer isn't asked past it (here, by
+/// stopping there: a TRA iterator's size_hint is exact); when both are
+/// TrustedLen, fold takes exactly the shorter's length of pairs.
 #[derive(Clone)]
 pub struct Zip<A, B> {
     a: A,
     b: B,
+}
+
+impl<A: Iterator, B: Iterator> Zip<A, B> {
+    fn tra(&self) -> bool {
+        A::__rsc_spec() & B::__rsc_spec() & 2 != 0
+    }
+
+    /// The pairs left, for two TRA iterators.
+    fn left(&self) -> usize {
+        min_usize(self.a.size_hint().0, self.b.size_hint().0)
+    }
 }
 
 impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> {
@@ -630,6 +619,9 @@ impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> {
         A::__rsc_spec() & B::__rsc_spec()
     }
     fn next(&mut self) -> Option<(A::Item, B::Item)> {
+        if self.tra() && self.left() == 0 {
+            return None;
+        }
         let x = match self.a.next() {
             Some(x) => x,
             None => return None,
@@ -650,11 +642,44 @@ impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> {
         };
         (min_usize(al, bl), hi)
     }
+    fn fold<Acc, F: FnMut(Acc, (A::Item, B::Item)) -> Acc>(self, init: Acc, f: F) -> Acc {
+        let mut z = self;
+        let mut f = f;
+        let mut acc = init;
+        if A::__rsc_spec() & B::__rsc_spec() & 1 == 0 {
+            while let Some(x) = z.next() {
+                acc = f(acc, x);
+            }
+            return acc;
+        }
+        loop {
+            let (n, more) = match z.size_hint().1 {
+                Some(n) => (n, false),
+                None => (usize::MAX, true),
+            };
+            for _ in 0..n {
+                match (z.a.next(), z.b.next()) {
+                    (Some(x), Some(y)) => acc = f(acc, (x, y)),
+                    _ => unreachable!(),
+                }
+            }
+            if !more {
+                return acc;
+            }
+        }
+    }
 }
 
-/// The longer one is trimmed from the back first (core's general Zip).
+/// The longer one is trimmed from the back first (core's general Zip;
+/// two TRA iterators trim nothing once the shorter is used up).
 impl<A: DoubleEndedIterator + ExactSizeIterator, B: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Zip<A, B> {
     fn next_back(&mut self) -> Option<(A::Item, B::Item)> {
+        // (inline, not `self.tra()`/`self.left()`: with two bounds that
+        // share Iterator, rsc can't use the inherent impl's, G29)
+        let tra = A::__rsc_spec() & B::__rsc_spec() & 2 != 0;
+        if tra && min_usize(ExactSizeIterator::len(&self.a), ExactSizeIterator::len(&self.b)) == 0 {
+            return None;
+        }
         let a_sz = ExactSizeIterator::len(&self.a);
         let b_sz = ExactSizeIterator::len(&self.b);
         if a_sz > b_sz {
@@ -669,6 +694,14 @@ impl<A: DoubleEndedIterator + ExactSizeIterator, B: DoubleEndedIterator + ExactS
                 self.b.next_back();
                 k -= 1;
             }
+        }
+        // core's TRA Zip takes the last pair by index, at the front: from
+        // there a Skip runs its skipped prefix (here, its `next`)
+        if tra && ExactSizeIterator::len(&self.a) == 1 {
+            return match (self.a.next(), self.b.next()) {
+                (Some(x), Some(y)) => Some((x, y)),
+                _ => None,
+            };
         }
         match (self.a.next_back(), self.b.next_back()) {
             (Some(x), Some(y)) => Some((x, y)),
@@ -724,6 +757,13 @@ impl<I: Iterator> Iterator for Skip<I> {
         } else {
             self.iter.nth(n)
         }
+    }
+    fn fold<Acc, G: FnMut(Acc, I::Item) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut it = self.iter;
+        if self.n > 0 && it.nth(self.n - 1).is_none() {
+            return init;
+        }
+        it.fold(init, g)
     }
 }
 
@@ -1094,6 +1134,11 @@ impl<A, B, I: Iterator<Item = A>, F: FnMut(A) -> B> Iterator for Map<I, F> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.iter.size_hint()
     }
+    fn fold<Acc, G: FnMut(Acc, B) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut f = self.f;
+        let mut g = g;
+        self.iter.fold(init, |acc: Acc, x: A| g(acc, f(x)))
+    }
 }
 
 impl<A, B, I: DoubleEndedIterator<Item = A>, F: FnMut(A) -> B> DoubleEndedIterator for Map<I, F> {
@@ -1125,6 +1170,11 @@ impl<A, I: Iterator<Item = A>, P: FnMut(&A) -> bool> Iterator for Filter<I, P> {
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         (0, self.iter.size_hint().1)
+    }
+    fn fold<Acc, G: FnMut(Acc, A) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut p = self.pred;
+        let mut g = g;
+        self.iter.fold(init, |acc: Acc, x: A| if p(&x) { g(acc, x) } else { acc })
     }
 }
 
@@ -1344,21 +1394,11 @@ pub trait Product<A = Self>: Sized {
 /// The fold every Sum impl forwards to (`Add::add`: overflow-checked
 /// for the ints, as `+`).
 fn sum_of<T: Add<Output = T>, I: Iterator<Item = T>>(iter: I, zero: T) -> T {
-    let mut it = iter;
-    let mut s = zero;
-    while let Some(x) = it.next() {
-        s = Add::add(s, x);
-    }
-    s
+    iter.fold(zero, |s: T, x: T| Add::add(s, x))
 }
 
 fn product_of<T: Mul<Output = T>, I: Iterator<Item = T>>(iter: I, one: T) -> T {
-    let mut it = iter;
-    let mut p = one;
-    while let Some(x) = it.next() {
-        p = Mul::mul(p, x);
-    }
-    p
+    iter.fold(one, |p: T, x: T| Mul::mul(p, x))
 }
 
 // Each type's Sum and Product, by value and by reference, forward to
@@ -1463,6 +1503,11 @@ mod private {
 pub trait Step: Clone + PartialOrd + Sized + private::Sealed {
     fn bits(&self) -> u64;
     fn from_bits(b: u64) -> Self;
+
+    /// core's TrustedRandomAccess ranges: of the types no wider than usize.
+    fn __rsc_tra() -> bool {
+        size_of::<Self>() <= size_of::<usize>()
+    }
 
     /// core's: the steps from `start` to `end`, `(usize::MAX, None)` when
     /// more than a usize.
@@ -1570,7 +1615,7 @@ impl Step for usize {
 impl<A: Step> Iterator for Range<A> {
     type Item = A;
     fn __rsc_spec() -> u8 {
-        3
+        if A::__rsc_tra() { 3 } else { 1 }
     }
     fn next(&mut self) -> Option<A> {
         let b = self.start.bits();
@@ -1622,13 +1667,7 @@ impl<A: Step> DoubleEndedIterator for Range<A> {
     }
 }
 
-// core's: the ranges whose length always fits a usize (on 32 bits:
-// not i64 or u64).
-impl ExactSizeIterator for Range<i8> {}
-impl ExactSizeIterator for Range<i16> {}
-impl ExactSizeIterator for Range<i32> {}
-impl ExactSizeIterator for Range<isize> {}
-impl ExactSizeIterator for Range<u8> {}
-impl ExactSizeIterator for Range<u16> {}
-impl ExactSizeIterator for Range<u32> {}
-impl ExactSizeIterator for Range<usize> {}
+// G30: core's are one impl per type (not i64 or u64), but with several
+// rsc doesn't fall back to i32 for `(0..3).len()`; until it does, one impl
+// for every Step type (so Range<u64> and Range<i64> are ExactSize here).
+impl<A: Step> ExactSizeIterator for Range<A> {}

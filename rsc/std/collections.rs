@@ -412,13 +412,13 @@ impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for HashMap<K, V> {
 /// halves it when the map isn't empty).
 impl<K: Eq + Hash, V> Extend<(K, V)> for HashMap<K, V> {
     fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, iter: I) {
-        let mut it = iter.into_iter();
+        let it = iter.into_iter();
         let (lower, _) = it.size_hint();
         let reserve = if self.is_empty() { lower } else { (lower + 1) / 2 };
         self.reserve(reserve);
-        while let Some((k, v)) = it.next() {
-            self.insert(k, v);
-        }
+        it.for_each(|kv: (K, V)| {
+            self.insert(kv.0, kv.1);
+        });
     }
 }
 
@@ -958,13 +958,13 @@ pub mod hash_set {
 
     impl<T: Eq + Hash> Extend<T> for HashSet<T> {
         fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
-            let mut it = iter.into_iter();
+            let it = iter.into_iter();
             let (lower, _) = it.size_hint();
             let reserve = if self.is_empty() { lower } else { (lower + 1) / 2 };
             self.map.reserve(reserve);
-            while let Some(x) = it.next() {
+            it.for_each(|x: T| {
                 self.insert(x);
-            }
+            });
         }
     }
 

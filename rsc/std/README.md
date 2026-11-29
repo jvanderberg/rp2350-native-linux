@@ -39,8 +39,13 @@ Each iterator method visits the elements rustc's does, in the same order,
 and is as lazy (std-tests/host/iter_check.rs compares every next/next_back
 call a logging source sees). Vec's capacity after `collect` and `extend`
 is rustc's too: `Iterator::__rsc_spec()` (not core's) stands in for
-core's TrustedLen and TrustedRandomAccess specializations. Known
-differences:
+core's TrustedLen and TrustedRandomAccess specializations. So does Zip's
+laziness (rustc 1.97's set: slice iterators, ranges no wider than usize,
+and Map, Enumerate, Skip, Copied, Cloned and Zip over them are TRA; two TRA
+sides stop at the shorter's length, two TrustedLen sides fold exactly that
+many pairs), and count, last, for_each, max, min, sum, product and the
+collections' extend go through fold as core's do (closure_check compares
+Zip's calls over side kinds, lengths and consumers). Known differences:
 
 - Iteration order of HashMap and HashSet is std-lite's (FNV-1a, its own
   table), as is any hash value; there is no `capacity()`. Debug ignores
@@ -56,6 +61,9 @@ differences:
   comparisons than driftsort's. An ended flat_map inner iterator drops at
   once, as core's `next` does; core's `nth` and try_fold-based methods
   (`any`, `find`, ..) keep it until the next one replaces it.
+- `Range<u64>` and `Range<i64>` are ExactSizeIterators here (rustc's
+  aren't): one impl over every Step type until rsc falls back to i32 for
+  `(0..3).len()` (G30).
 - `impl Iterator for &mut I` is over `I: Iterator`, not core's `I:
   Iterator + ?Sized`: it passes on TrustedLen through `I::__rsc_spec()`,
   which needs `I: Sized`, and rsc has no unsized iterators.

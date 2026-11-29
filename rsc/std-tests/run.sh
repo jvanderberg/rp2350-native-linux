@@ -16,6 +16,8 @@
 #      drop) and stdlite's `vec!` and `format!`, and include!s the program. The wrapper also checks at exit
 #      that no std-lite heap block is still live (the shim's table also
 #      catches double frees and size mismatches as panics).
+# A program marked `//@ std-lite: 32-bit-only` (its output depends on
+# usize's width: the harness blesses it on 32 bits) is skipped here.
 # A program marked `//@ std-lite: oracle-only` (one that, under rustc,
 # would reach core's methods, not std-lite's) is built and run only as
 # the oracle. host/ext_check.rs then checks the std-lite code it uses.
@@ -69,6 +71,11 @@ for n in "${names[@]}"; do
 	dir=$D
 	[[ -f $dir/$n.rs ]] || dir=$R/tests/run-pass
 	src=$dir/$n.rs
+	# output that depends on the target's usize width (blessed on 32 bits)
+	if grep -q '^//@ std-lite: 32-bit-only' "$src"; then
+		echo "skip $n (32-bit output)"
+		continue
+	fi
 	cat >"$W/${n}_wrap.rs" <<WRAP
 extern crate stdlite;
 #[allow(unused_imports)]
