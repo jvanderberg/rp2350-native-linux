@@ -102,6 +102,8 @@ class Prog:
             return t[1]
         if k == "od":
             return "Option<%s>" % t[1]
+        if k == "pair":
+            return "Pair<%s>" % self.rs(t[1])
         if k == "opt":
             return "Option<%s>" % self.rs(t[1])
         if k == "res":
@@ -123,7 +125,7 @@ class Prog:
             return is_float(t)
         if k == "tup":
             return any(self.has_float(x) for x in t[1:])
-        if k in ("arr", "opt", "ref", "sl"):
+        if k in ("arr", "opt", "ref", "sl", "pair"):
             return self.has_float(t[1])
         if k == "res":
             return self.has_float(t[1]) or self.has_float(t[2])
@@ -252,7 +254,8 @@ class Gen:
         """A Copy value type for a local, a field or a return."""
         if depth > 1:
             return self.scalar_ty()
-        c = self.wpick([(10, "scalar"), (2, "tup"), (2, "arr"), (2, "st"), (2, "en"), (2, "opt"), (1, "res"), (1, "str")])
+        c = self.wpick([(10, "scalar"), (2, "tup"), (2, "arr"), (2, "st"), (2, "en"), (2, "opt"), (1, "res"), (1, "str")] +
+                       ([(2, "pair")] if self.m5 else []))
         if c == "scalar":
             return self.scalar_ty()
         if c == "str":
@@ -269,6 +272,8 @@ class Gen:
             return ("opt", self.value_ty(depth + 1))
         if c == "res":
             return ("res", self.value_ty(depth + 1), self.err_ty())
+        if c == "pair":
+            return ("pair", self.value_ty(depth + 1))
         return self.scalar_ty()
 
     def err_ty(self):
@@ -526,6 +531,225 @@ class Gen:
         env.restore(st)
         return lines
 
+    # -- M5: generics and traits ---------------------------------------
+    M5_SRC = """#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pair<T> {
+    a: T,
+    b: T,
+}
+
+impl<T: Copy> Pair<T> {
+    fn new(a: T, b: T) -> Self {
+        Pair { a, b }
+    }
+    fn get(&self, first: bool) -> T {
+        if first { self.a } else { self.b }
+    }
+    fn flip(self) -> Pair<T> {
+        Pair { a: self.b, b: self.a }
+    }
+}
+
+fn pick<T: Copy>(c: bool, a: T, b: T) -> T {
+    if c { a } else { b }
+}
+
+fn first<T: Copy>(xs: &[T], d: T) -> T {
+    if xs.is_empty() { d } else { xs[0] }
+}
+
+fn swap2<A: Copy, B: Copy>(p: (A, B)) -> (B, A) {
+    (p.1, p.0)
+}
+
+fn apply<T, U>(f: fn(T) -> U, x: T) -> U {
+    f(x)
+}
+
+trait Val {
+    fn val(&self) -> i64;
+    fn twice(&self) -> i64 {
+        self.val() + self.val()
+    }
+}
+
+impl Val for bool {
+    fn val(&self) -> i64 {
+        if *self { 1 } else { 0 }
+    }
+}
+
+impl Val for char {
+    fn val(&self) -> i64 {
+        *self as i64
+    }
+}
+
+impl<T: Val> Val for Pair<T> {
+    fn val(&self) -> i64 {
+        self.a.val() * 3 + self.b.val()
+    }
+}
+
+impl<A: Val, B: Val> Val for (A, B) {
+    fn val(&self) -> i64 {
+        self.0.val() - self.1.val()
+    }
+}
+
+impl<T: Val> Val for &T {
+    fn val(&self) -> i64 {
+        (**self).val() + 7
+    }
+}
+
+fn total<T: Val>(xs: &[T]) -> i64 {
+    let mut s = 0;
+    for i in 0..xs.len() {
+        s += xs[i].twice();
+    }
+    s
+}
+
+fn both<A: Val, B: Val>(a: &A, b: &B) -> i64 {
+    a.val() + b.twice()
+}
+
+trait Make {
+    fn make(n: u32) -> Self;
+}
+
+impl<T: Make + Copy> Make for Pair<T> {
+    fn make(n: u32) -> Self {
+        Pair { a: T::make(n), b: T::make(n + 1) }
+    }
+}
+
+fn build<T: Make + Val>(n: u32) -> i64 {
+    T::make(n).val() + T::make(n).twice()
+}
+"""
+
+    def m5_source(self):
+        o = [self.M5_SRC]
+        for t in INTS:
+            o.append("impl Val for %s {\n    fn val(&self) -> i64 {\n        (*self as i64) & 0xffff_ffff\n    }\n}\n" % t)
+            o.append("impl Make for %s {\n    fn make(n: u32) -> %s {\n        n as %s\n    }\n}\n" % (t, t, t))
+        for name in sorted(self.val_structs):
+            ts, fields = self.p.structs[name]
+            terms = ["self.%s.val()" % f for f, ft in fields if self.has_val(ft)]
+            o.append("impl Val for %s {\n    fn val(&self) -> i64 {\n        %s\n    }\n}\n" % (name, " + ".join(terms)))
+        return o
+
+    def has_val(self, t):
+        k = kind(t)
+        if is_int(t) or t in ("bool", "char"):
+            return True
+        if k in ("pair", "ref"):
+            return self.has_val(t[1])
+        if k == "tup":
+            return len(t) == 3 and self.has_val(t[1]) and self.has_val(t[2])
+        if k == "st":
+            return t[1] in self.val_structs
+        return False
+
+    def has_make(self, t):
+        return is_int(t) or kind(t) == "pair" and self.has_make(t[1])
+
+    def m5_expr(self, t, env, ctx, d):
+        """A generic call, a trait method or a generic method producing t, or None."""
+        if is_nc(t) or kind(t) in ("ref", "mut", "sl", "msl"):
+            return None
+        vs = env.vars()
+        opts = ["pick"]
+        if t == "i64":
+            opts += ["val", "val", "val", "total", "both", "build"]
+        if kind(t) == "tup" and len(t) == 3:
+            opts.append("swap")
+        arrs = [v for v in vs if kind(v.ty) in ("arr", "sl", "msl") and v.ty[1] == t and (kind(v.ty) != "arr" or v.ty[2] > 0)]
+        if arrs:
+            opts.append("first")
+        pairs = [v for v in vs if v.ty == ("pair", t)]
+        if pairs:
+            opts.append("get")
+        if kind(t) == "pair" and any(v.ty == t for v in vs):
+            opts.append("flip")
+        fns = [f for f in self.callable() if f.ret == t and len(f.params) == 1 and not f.method_of and not getattr(f, "recursive", False)
+               and not is_nc(f.params[0][1]) and kind(f.params[0][1]) not in ("ref", "mut", "sl", "msl")]
+        if fns:
+            opts.append("apply")
+        if is_int(t):
+            opts.append("make")
+        c = self.pick(opts)
+        ts = self.p.rs(t)
+        if c == "pick":
+            cnd, co = self.bool_expr(env, ctx, d + 1)
+            a, ao = self.expr(t, env, ctx, d + 1, True)
+            b, bo = self.expr(t, env, ctx, d + 1, True)
+            if self.chance(0.4):
+                return "pick::<%s>(%s, %s, %s)" % (ts, cnd, a, b), co or ao or bo
+            return "pick(%s, %s, %s)" % (cnd, a, b), co or ao or bo
+        if c == "val":
+            vv = [v for v in vs if self.has_val(v.ty)]
+            if not vv:
+                return None
+            v = self.pick(vv)
+            form = self.r.randint(0, 4)
+            if form == 0:
+                return "%s.val()" % v.name, v.opaque
+            if form == 1:
+                return "%s.twice()" % v.name, v.opaque
+            if form == 2:
+                return "Val::val(&%s)" % v.name, v.opaque
+            if form == 3:
+                return "<%s as Val>::twice(&%s)" % (self.p.rs(v.ty), v.name), v.opaque
+            return "(&%s).val()" % v.name, v.opaque
+        if c == "total":
+            vv = [v for v in vs if kind(v.ty) in ("arr", "sl", "msl") and self.has_val(v.ty[1])]
+            if not vv:
+                return None
+            v = self.pick(vv)
+            ctx.budget[0] += (v.ty[2] if kind(v.ty) == "arr" else 8) * ctx.mult
+            return ("total(%s)" % v.name if kind(v.ty) == "sl" else "total(&%s[..])" % v.name), v.opaque
+        if c == "both":
+            vv = [v for v in vs if self.has_val(v.ty)]
+            if not vv:
+                return None
+            a, b = self.pick(vv), self.pick(vv)
+            return "both(&%s, &%s)" % (a.name, b.name), a.opaque or b.opaque
+        if c == "build":
+            u = self.pick(list(INTS))
+            if self.chance(0.3):
+                u = ("pair", u)
+            x = self.opaque_operand("u32", env, ctx)
+            n = "(%s %% 1000)" % x if x else str(self.r.randint(0, 999))
+            return "build::<%s>(%s)" % (self.p.rs(u), n), bool(x)
+        if c == "swap":
+            e, op = self.expr(("tup", t[2], t[1]), env, ctx, d + 1, True)
+            return "swap2(%s)" % e, op
+        if c == "first":
+            v = self.pick(arrs)
+            dv, op = self.expr(t, env, ctx, d + 1, True)
+            return ("first(%s, %s)" % (v.name, dv) if kind(v.ty) == "sl" else "first(&%s[..], %s)" % (v.name, dv)), v.opaque or op
+        if c == "get":
+            v = self.pick(pairs)
+            cnd, _ = self.bool_expr(env, ctx, d + 1)
+            return "%s.get(%s)" % (v.name, cnd), v.opaque
+        if c == "flip":
+            v = self.pick([v for v in vs if v.ty == t])
+            return "%s.flip()" % v.name, v.opaque
+        if c == "apply":
+            f = self.pick(fns)
+            ctx.budget[0] += f.cost * ctx.mult
+            ctx.budget[1] += f.lines * ctx.mult
+            a, op = self.expr(f.params[0][1], env, ctx, d + 1, True)
+            return "apply(%s, %s)" % (f.name, a), True
+        if c == "make":
+            x = self.opaque_operand("u32", env, ctx)
+            n = x if x else str(self.r.randint(0, 99999))
+            return ("<%s as Make>::make(%s)" % (ts, n) if self.chance(0.5) else "%s::make(%s)" % (ts, n)), bool(x)
+        return None
+
     def gen_globals(self):
         """consts and statics of literal values: read-only, not parameter-derived."""
         self.globals = []
@@ -677,7 +901,7 @@ class Gen:
             dcode = "(*%s)" % code if d == 0 and self.chance(0.3) else code
             if inner == t:
                 res.append(("*" + code if d == 0 else "(*%s)" % code, v.opaque))
-            if kind(inner) in ("st", "tup", "arr", "d", "h"):
+            if kind(inner) in ("st", "tup", "arr", "d", "h", "pair"):
                 self._fields(dcode, inner, v, t, res, mutable or k == "mut", env, ctx, d + 1, through_ref=True, can_write=(k == "mut"))
             return
         if k in ("sl", "msl"):
@@ -692,7 +916,7 @@ class Gen:
                     if d < 2:
                         self._fields(ic, vt[1], v, t, res, mutable, env, ctx, d + 1, through_ref=True, can_write=(k == "msl"))
             return
-        if k in ("st", "tup", "arr", "d", "h"):
+        if k in ("st", "tup", "arr", "d", "h", "pair"):
             self._fields(code, vt, v, t, res, mutable, env, ctx, d + 1, through_ref=False, can_write=v.mut)
 
     def _fields(self, code, vt, v, t, res, mutable, env, ctx, d, through_ref, can_write):
@@ -707,6 +931,8 @@ class Gen:
             subs = [("%s.%d" % (code, i), ft) for i, ft in enumerate(vt[1:])]
         elif k in ("d", "h"):
             subs = [("%s.%s" % (code, f), ft) for f, ft in self.p.ncs[vt[1]][1]]
+        elif k == "pair":
+            subs = [("%s.a" % code, vt[1]), ("%s.b" % code, vt[1])]
         elif k == "arr":
             if d > 2:
                 return
@@ -717,7 +943,7 @@ class Gen:
         for sc, st in subs:
             if st == t:
                 res.append((sc, v.opaque))
-            if kind(st) in ("st", "tup", "arr", "d", "h") and d < 3:
+            if kind(st) in ("st", "tup", "arr", "d", "h", "pair") and d < 3:
                 self._fields(sc, st, v, t, res, mutable, env, ctx, d + 1, through_ref, can_write)
 
     def index_expr(self, env, ctx, len_code, n, exclude=None):
@@ -746,6 +972,9 @@ class Gen:
             return self.lit(t, suffix)
         if is_nc(t):
             return self.nc_lit(t, env, ctx)
+        if k == "pair":
+            a, b = self.expr(t[1], env, ctx, 3, True)[0], self.expr(t[1], env, ctx, 3, True)[0]
+            return "Pair::new(%s, %s)" % (a, b) if self.chance(0.4) and not self.const_mode else "Pair { a: %s, b: %s }" % (a, b)
         if k == "tup":
             items = [self.expr(x, env, ctx, 3, True)[0] for x in t[1:]]
             return "(" + items[0] + ",)" if len(items) == 1 else "(" + ", ".join(items) + ")"
@@ -791,6 +1020,10 @@ class Gen:
             return self.lit_expr(t, env, ctx, suffix), False
         if is_nc(t):
             return self.nc_expr(t, env, ctx, d), True
+        if self.m5 and d < self.edepth and self.chance(0.12):
+            r = self.m5_expr(t, env, ctx, d)
+            if r:
+                return r
         if d >= self.edepth or self.chance(0.25 + 0.15 * d * 3 / self.edepth):
             return self.leaf(t, env, ctx, suffix)
         if is_int(t):
@@ -1029,7 +1262,7 @@ class Gen:
                     return "%s.is_empty()" % sv, True
                 return "(%s %s %s)" % (sv, self.pick(["==", "!="]), self.pick(self.STRS + [v.name for v in strs])), True
         if c == "eq_compound":
-            vs = [v for v in env.vars() if kind(v.ty) in ("tup", "arr", "st", "en", "opt", "res")]
+            vs = [v for v in env.vars() if kind(v.ty) in ("tup", "arr", "st", "en", "opt", "res", "pair")]
             if vs:
                 v = self.pick(vs)
                 b, bo = self.expr(v.ty, env, ctx, d + 1, True)
@@ -1251,6 +1484,10 @@ class Gen:
                 b = []
                 p = self.strip_binds(p)
             return p, b, len(self.p.enums[t[1]]) == 1 and False
+        if k == "pair":
+            pa, ba, _ = self.pattern(t[1], env, ctx, bind, d + 1)
+            pb, bb, _ = self.pattern(t[1], env, ctx, bind, d + 1)
+            return "Pair { a: %s, b: %s }" % (pa, pb), ba + bb, False
         if k == "st":
             ts, fields = self.p.structs[t[1]]
             parts, binds = [], []
@@ -1296,32 +1533,43 @@ class Gen:
         for i in order:
             pn, pt = params[i]
             k = kind(pt)
+            # only the by-value non-Copy arguments move (in source order, so a read in
+            # one of them comes before a move in a later one); the others can't
+            ctx.no_move += 0 if is_nc(pt) else 1
+            try:
+                ok = self._arg(f, i, pn, pt, k, env, ctx, argv)
+            finally:
+                ctx.no_move -= 0 if is_nc(pt) else 1
+            if not ok:
+                env.restore(st)
+                ctx.budget[0] -= f.cost * ctx.mult
+                ctx.budget[1] -= f.lines * ctx.mult
+                return None
+        env.restore(st)
+        if f.method_of:
+            return "%s.%s(%s)" % (argv[0], f.name, ", ".join(argv[1:]))
+        return "%s(%s)" % (f.name, ", ".join(argv))
+
+    def _arg(self, f, i, pn, pt, k, env, ctx, argv):
+        """argv[i] for parameter pn: pt; False when there is none."""
+        if True:
             if pn == "self":
                 a, root = self.recv_arg(f, env, ctx)
                 if a is None:
-                    env.restore(st)
-                    ctx.budget[0] -= f.cost * ctx.mult
-                    ctx.budget[1] -= f.lines * ctx.mult
-                    return None
+                    return False
                 if root:
                     env.locked.add(root)
                 argv[i] = a
             elif k in ("mut", "msl"):
                 a, root = self.mut_arg(pt, env, ctx)
                 if a is None:
-                    env.restore(st)
-                    ctx.budget[0] -= f.cost * ctx.mult
-                    ctx.budget[1] -= f.lines * ctx.mult
-                    return None
+                    return False
                 env.locked.add(root)
                 argv[i] = a
             elif k in ("ref", "sl"):
                 a = self.ref_arg(pt, env, ctx)
                 if a is None:
-                    env.restore(st)
-                    ctx.budget[0] -= f.cost * ctx.mult
-                    ctx.budget[1] -= f.lines * ctx.mult
-                    return None
+                    return False
                 argv[i] = a
             elif pn == "n" and getattr(f, "recursive", False):
                 if ctx.fn is f:
@@ -1331,10 +1579,8 @@ class Gen:
                     argv[i] = "(%s %% 8)" % x if x and self.chance(0.5) else str(self.r.randint(0, 7))
             else:
                 argv[i] = self.expr(pt, env, ctx, 2, False)[0]
-        env.restore(st)
-        if f.method_of:
-            return "%s.%s(%s)" % (argv[0], f.name, ", ".join(argv[1:]))
-        return "%s(%s)" % (f.name, ", ".join(argv))
+        return True
+
 
     def recv_arg(self, f, env, ctx):
         """(receiver code, root to lock) for a method call."""
@@ -1480,7 +1726,7 @@ class Gen:
         shadow = [v for v in env.vars() if v.name.startswith("v")]
         if shadow and self.chance(0.08):
             name = self.pick(shadow).name
-        if kind(t) in ("tup", "st") and self.chance(0.3):
+        if kind(t) in ("tup", "st", "pair") and self.chance(0.3):
             e, op = self.expr(t, env, ctx, 0, False)
             binds = []
             pat = self.irr_pat(t, ctx, binds, op, 0)
@@ -1489,7 +1735,7 @@ class Gen:
             return ["%slet %s: %s = %s;" % (pad, pat, self.p.rs(t), e)]
         annot = self.chance(0.8) or isinstance(t, str) and t not in ("i32", "f64", "bool", "char", "str")
         e, op = self.expr(t, env, ctx, 0, not annot)
-        if not annot and kind(t) in ("opt", "res", "arr", "tup") or not annot and isinstance(t, str) and t not in ("i32", "f64", "bool", "char", "str"):
+        if not annot and kind(t) in ("opt", "res", "arr", "tup", "pair") or not annot and isinstance(t, str) and t not in ("i32", "f64", "bool", "char", "str"):
             annot = True
         s = "%slet %s%s%s = %s;" % (pad, "mut " if mut else "", name, ": " + self.p.rs(t) if annot else "", e)
         env.add(Var(name, t, mut, op))
@@ -1498,6 +1744,8 @@ class Gen:
     def irr_pat(self, t, ctx, binds, op, d):
         """An irrefutable pattern destructuring t, its bindings appended to binds."""
         k = kind(t)
+        if d < 2 and k == "pair" and self.chance(0.6):
+            return "Pair { a: %s, b: %s }" % (self.irr_pat(t[1], ctx, binds, op, d + 1), self.irr_pat(t[1], ctx, binds, op, d + 1))
         if d < 2 and k == "tup" and self.chance(0.7):
             ps = [self.irr_pat(x, ctx, binds, op, d + 1) for x in t[1:]]
             return "(%s,)" % ps[0] if len(ps) == 1 else "(%s)" % ", ".join(ps)
@@ -1802,7 +2050,8 @@ class Gen:
         ctx.loops.pop()
         body = self.loop_body(env, ctx, ind, head, n + 1, None, lab, ("loop", t), pre=pre)
         body[-1] += ";"
-        env.add(Var(v, t, False, True))
+        # not parameter-derived: rustc's const lints see through a constant break value
+        env.add(Var(v, t, False, False))
         return lines + body
 
     def s_brk(self, env, ctx, ind):
@@ -2230,6 +2479,11 @@ class Gen:
         if self.drop:
             self.gen_nc_types()
         self.gen_globals()
+        self.val_structs = set()
+        if self.m5:
+            for name in sorted(self.p.structs):  # in order: a field's struct is decided first
+                if any(self.has_val(ft) for _, ft in self.p.structs[name][1]):
+                    self.val_structs.add(name)
         nf = max(1, int(self.r.randint(3, 9) * self.size))
         for i in range(nf):
             self.gen_fn(i)
@@ -2237,6 +2491,8 @@ class Gen:
         o = ["// fuzz seed %s hazard %s" % (self.seed, self.hazard)]
         o += self.emit_types()
         o += self.emit_nc_types()
+        if self.m5:
+            o += self.m5_source()
         o += self.global_src
         for name in sorted(self.helpers):
             o.append(self.helpers[name])

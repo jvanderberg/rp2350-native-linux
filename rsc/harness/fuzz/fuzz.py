@@ -309,12 +309,26 @@ def slug(cls, sig):
     return "%s-%s" % (cls, h)
 
 
+def find_dir(cls, sig):
+    """The finding's directory: the one whose sigs.txt lists it (a hand-named one), else CLASS-HASH."""
+    key = "%s|%s" % (cls, sig)
+    if os.path.isdir(FOUND):
+        for name in sorted(os.listdir(FOUND)):
+            p = os.path.join(FOUND, name, "sigs.txt")
+            if os.path.exists(p) and key in open(p).read().splitlines():
+                return os.path.join(FOUND, name)
+    return os.path.join(FOUND, slug(cls, sig))
+
+
 def save(cls, sig, detail, seed, opts, src, minimal, runner):
-    d = os.path.join(FOUND, slug(cls, sig))
-    os.makedirs(d, exist_ok=True)
+    d = find_dir(cls, sig)
+    if not os.path.isdir(d):
+        os.makedirs(d)
+        with open(os.path.join(d, "sigs.txt"), "w") as f:
+            f.write("%s|%s\n" % (cls, sig))
     with open(os.path.join(d, "seeds.txt"), "a") as f:
         f.write("%s %s\n" % (seed, opts))
-    if minimal is None and os.path.exists(os.path.join(d, "min.rs")):
+    if minimal is None and (os.path.exists(os.path.join(d, "min.rs")) or os.path.exists(os.path.join(d, "repro.rs"))):
         return d
     if minimal is None:
         # (with a reduction the seed regenerates it: only min.rs is kept)
@@ -343,8 +357,9 @@ def save(cls, sig, detail, seed, opts, src, minimal, runner):
 
 def known(cls, sig):
     """Already reduced (or, for gen-invalid, saved): only its seed is recorded."""
-    d = os.path.join(FOUND, slug(cls, sig))
-    return os.path.exists(os.path.join(d, "min.rs")) or (cls == "gen-invalid" and os.path.exists(os.path.join(d, "orig.rs")))
+    d = find_dir(cls, sig)
+    return any(os.path.exists(os.path.join(d, f)) for f in ("min.rs", "repro.rs")) or \
+        (cls == "gen-invalid" and os.path.exists(os.path.join(d, "orig.rs")))
 
 
 def main(argv):
