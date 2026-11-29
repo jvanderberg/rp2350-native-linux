@@ -331,7 +331,7 @@ impl<B: SdBus> SdCard<B> {
     // cold (at boot, then while no card answers): in flash, not core 1's
     // SRAM (nativeboot's core1.x takes the crate's other code)
     #[inline(never)]
-    #[unsafe(link_section = ".text.sd_cold")]
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.sd_cold"))]
     fn init(&mut self) -> Result<(), SdError> {
         self.busy = false;
         self.bus.set_hz(INIT_HZ);
@@ -360,7 +360,7 @@ impl<B: SdBus> SdCard<B> {
     // cold (at boot, then while no card answers): in flash, not core 1's
     // SRAM (nativeboot's core1.x takes the crate's other code)
     #[inline(never)]
-    #[unsafe(link_section = ".text.sd_cold")]
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.sd_cold"))]
     fn unstick(&mut self) {
         self.bus.select(true);
         self.bus.send(&[TOKEN_STOP, 0xFF]);
@@ -376,7 +376,7 @@ impl<B: SdBus> SdCard<B> {
     // cold (at boot, then while no card answers): in flash, not core 1's
     // SRAM (nativeboot's core1.x takes the crate's other code)
     #[inline(never)]
-    #[unsafe(link_section = ".text.sd_cold")]
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.sd_cold"))]
     fn init_steps(&mut self) -> Result<(CardInfo, bool), SdError> {
         self.bus.select(true);
         // CMD0 with chip select on: SPI mode, idle state
