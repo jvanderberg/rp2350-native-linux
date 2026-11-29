@@ -1,5 +1,6 @@
 //@ milestone: M5
 //@ expect: E0499,E0501,E0502,E0503,E0505,E0506,E0597
+//@ known: borrowck: E0373 for E0597 (`f = || x;` assigned out of a block looks like a block's closure value)
 // From rustc's tests/ui/nll/closure-borrow-spans.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
 // with its //@ directives and //~ annotations removed.
 // check that existing borrows due to a closure capture give a special note

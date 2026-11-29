@@ -22,7 +22,7 @@ use super::dataflow::{self, Cfg};
 use super::liveness;
 use super::places::{self, relate, Rty, Src, Variance, NONE, STATIC};
 use super::{Config, Cx, Report, UNCHECKED_SIG, UNCHECKED_TYPE};
-use crate::ir::{AggKind, BinOp, Body, BorrowKind, Callee, Local, Operand, Place, Proj, Rvalue, StmtKind, TermKind};
+use crate::ir::{AggKind, Body, BorrowKind, Callee, Local, Operand, Place, Proj, Rvalue, StmtKind, TermKind};
 use crate::ty::{Tcx, TyKind};
 
 fn slots_of(tcx: &Tcx, sig_tys: &[crate::ty::TyId]) -> u32 {
@@ -366,19 +366,6 @@ impl<'a> Gen<'_, 'a> {
             // thin raw pointer and a length; its regions, if any (`&[T]`),
             // get no constraints, as rustc's (raw pointers carry none).
             Rvalue::Aggregate(AggKind::FatPtr(_), _) => {}
-            // Comparing raw pointers: both operands are subtypes of a
-            // common type (rustc's MIR typeck), fresh regions here, so
-            // their invariant slots (under `&mut`, `*mut`) are equal.
-            Rvalue::BinOp(BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, x, y) => {
-                let (Some(a), b) = (self.oty(x), self.oty(y)) else { return };
-                if !matches!(tcx.kind(a.ty), TyKind::RawPtr(..)) {
-                    return;
-                }
-                let c = Rty { ty: a.ty, src: Src::Vars(self.cx.nregions), off: 0 };
-                self.cx.nregions += places::nregions(tcx, a.ty);
-                self.rel(Some(a), Some(c), Variance::Co);
-                self.rel(b, Some(c), Variance::Co);
-            }
             Rvalue::Aggregate(kind, ops) => {
                 let Some(d) = self.pty(p) else {
                     return;

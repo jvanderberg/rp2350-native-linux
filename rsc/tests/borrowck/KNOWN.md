@@ -103,6 +103,19 @@ impl's `&'static ()`. The annotation's lifetimes don't reach borrowck.
   `rustc_nll_issue_27282_move_ref_mut_into_guard`, `_mutation_in_guard`,
   `_reborrow_ref_mut_in_guard`, `rustc_nll_match_guards_always_borrow`.
 
+### Raw-pointer `==` (S)
+
+`rustc_nll_type_check_pointer_comparisons` (rustc rejects): `x == y` on
+`*mut &'a i32` and `*mut &'b i32` needs one type, so `'a == 'b`. rsc
+lowers it to a call of the synthesized `rs.eq.N(&Self, &Self)`, whose
+SigRegions (`fresh_regions`) give the two arguments' inner lifetimes
+fresh and unrelated; rustc's `eq(&self, other: &Self)` shares Self's. With
+Self's slots shared, the call relates the operands (invariantly under
+`*mut`) and this is caught at the call. (Borrowck's own relation of the
+operands of a pointer BinOp, 4dc0e2e, fired only inside `rs.eq.N`, where
+those unrelated lifetimes made every `==` on a pointer to a reference a
+false reject, G17: reverted.)
+
 ### Annotations on paths (S)
 
 `rustc_nll_user_annotations_adt_brace_enums`, `_adt_brace_structs`,
