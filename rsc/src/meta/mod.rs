@@ -8,7 +8,7 @@
 //!   tables, which a [`Remap`] turns into the reading crate's.
 //!
 //! - [`rmeta`]: the `.rmeta` file, a library's tables (strings, files,
-//!   the type graph, ADTs, fns, data, lang items, drop glue, sema's own
+//!   the type graph, ADTs, fns, closures, data, lang items, drop glue, sema's own
 //!   section) and its blobs, with a trailer index so that one fn record
 //!   or one body can be read with `pread` alone ([`Rmeta`]), and
 //!   [`Rmeta::import`] into a crate's `Tcx` and interner.
@@ -21,7 +21,7 @@
 
 use crate::diag::FileId;
 use crate::syntax::intern::Sym;
-use crate::ty::{AdtId, DataId, FnId, TyId};
+use crate::ty::{AdtId, ClosureId, DataId, FnId, TyId};
 
 pub mod body;
 pub mod leb;
@@ -82,6 +82,7 @@ pub struct Remap {
     pub adts: alloc::vec::Vec<AdtId>,
     pub data: alloc::vec::Vec<DataId>,
     pub files: alloc::vec::Vec<FileId>,
+    pub closures: alloc::vec::Vec<ClosureId>,
     /// symbol index (the writer's interner, or the `.rmeta` string table)
     /// to the reader's symbol
     pub syms: alloc::vec::Vec<Sym>,
@@ -120,6 +121,10 @@ impl Remap {
     #[inline(never)]
     pub fn file(&self, i: u32) -> R<FileId> {
         map(&self.files, i, FileId)
+    }
+    #[inline(never)]
+    pub fn closure(&self, i: u32) -> R<ClosureId> {
+        map(&self.closures, i, ClosureId)
     }
     #[inline(never)]
     pub fn sym(&self, i: u32) -> R<Sym> {

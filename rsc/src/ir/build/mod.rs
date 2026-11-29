@@ -9,6 +9,7 @@
 //! such blocks are removed at the end.
 
 mod clone;
+mod closure;
 mod drop;
 mod eq;
 mod fmt;
@@ -17,6 +18,7 @@ mod matches;
 mod ord;
 
 pub use clone::{clone_fn, default_fn, from_fn, op_fn};
+pub use closure::{fn_call_decl, once_shim};
 pub use eq::eq_fn;
 pub use ord::cmp_fn;
 pub use drop::{drop_glue, drops_to_calls};
@@ -73,6 +75,12 @@ pub struct B<'a> {
     pub match_failed: bool,
     /// A `#[track_caller]` fn's hidden location argument.
     pub caller_loc: Option<Local>,
+    /// Building a closure's body: its own variables (`ClosureTy::vars`);
+    /// the others are captured, places rooted at a stand-in local each
+    /// (`roots`: the variable, its local, its first mention) until the
+    /// capture analysis rewrites them (closure.rs).
+    outer: Option<(u32, u32)>,
+    roots: Vec<(VarId, Local, u32)>,
     /// The blocks' terminators and every statement in emission order
     /// (with its block), made into `body.blocks` by `finish`.
     sc: Scratch,
@@ -204,6 +212,8 @@ impl<'a> B<'a> {
             guard_refs: Vec::new(),
             match_failed: false,
             caller_loc: None,
+            outer: None,
+            roots: Vec::new(),
             sc,
         };
         b.new_local(ret, LocalKind::ReturnPlace, true, None, span);
@@ -561,6 +571,9 @@ impl<'a> B<'a> {
         if let Some(&(_, r)) = self.guard_refs.iter().rev().find(|x| x.0 == v) {
             return proj(&Place::local(r), Proj::Deref);
         }
+        if self.outer.is_some_and(|(lo, hi)| v < lo || v >= hi) {
+            return Place::local(self.root(v, span));
+        }
         Place::local(self.var(v, span))
     }
 
@@ -604,6 +617,10 @@ impl<'a> B<'a> {
                 (Proj::Deref, TyKind::Adt(a, args)) if Some(a) == self.s.tcx.lang.boxed => args[0],
                 (Proj::Field(n), TyKind::Tuple(ts)) => ts[n as usize],
                 (Proj::Field(n), TyKind::Adt(a, args)) => self.s.tcx.field_ty(a, &args, variant, n),
+                (Proj::Field(n), TyKind::Closure(c, args)) => {
+                    let t = self.s.tcx.closures[c.0 as usize].upvars[n as usize].ty;
+                    self.s.tcx.subst(t, &args)
+                },
                 (Proj::Index(_) | Proj::ConstIndex { .. }, TyKind::Array(e, _)) | (Proj::Index(_) | Proj::ConstIndex { .. }, TyKind::Slice(e)) => e,
                 (Proj::Subslice { from, to, from_end: false }, TyKind::Array(e, _)) => self.ty(TyKind::Array(e, to.saturating_sub(from) as _)),
                 (Proj::Subslice { .. }, TyKind::Slice(e)) => self.ty(TyKind::Slice(e)),
@@ -1889,6 +1906,7 @@ impl<'a> B<'a> {
                 self.assign(dest, Rvalue::Repeat(o, n), span);
             }
             ExprKind::Struct(_, fields, base) => self.struct_lit(dest, e, fields, base),
+            ExprKind::Closure(c) => self.closure_expr(dest, e, c),
             ExprKind::Macro(m) => self.macro_expr(dest, e, m),
             ExprKind::Try(x) => self.try_expr(dest, e, x),
             _ => {
@@ -2132,6 +2150,7 @@ impl<'a> B<'a> {
                 };
                 self.assign(dest, Rvalue::Aggregate(AggKind::Adt(a, v, targs), ops), span);
             }
+            Res::FnTrait(k) => self.call_fn_trait(dest, e, f, args, k),
             Res::Exit => {
                 let ops = self.operands_in_order(args);
                 let fid = self.s.rt_fn(crate::sema::rt::RtFn::Exit);

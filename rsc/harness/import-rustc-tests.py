@@ -43,7 +43,12 @@ sys.path.insert(0, H)
 import compare  # noqa: E402
 
 COMMIT = "8bab26f4f68e0e26f0bb7960be334d5b520ea452"
-DIRS = "borrowck nll moves regions lifetimes liveness mir binding match pattern structs-enums let-else loops".split()
+# borrowck and nll hold the closure borrowck tests too (closure-*,
+# *-closure-*); closures and unboxed-closures are M6's (the closures note,
+# docs/rsc-m6-closures-borrowck.md 5).
+DIRS = "borrowck nll moves regions lifetimes liveness mir binding match pattern structs-enums let-else loops closures unboxed-closures".split()
+# Their tests are M6's (closures); the rest M5's.
+M6_DIRS = ("closures/", "unboxed-closures/")
 T = "armv7-unknown-linux-musleabi"
 ORACLE_FLAGS = ["--edition", "2021", "--target", T, "-C", "overflow-checks=on", "-C", "debuginfo=0", "-A", "warnings"]
 
@@ -53,7 +58,7 @@ ORACLE_BC = set(
     "E0373 E0381 E0382 E0383 E0384 E0499 E0500 E0501 E0502 E0503 E0504 E0505 E0506 E0507 E0508 E0509 "
     "E0510 E0515 E0521 E0524 E0594 E0596 E0597 E0621 E0626 E0712 E0713 E0716 E0772".split()
 )
-RSC_BC = set("E0381 E0382 E0384 E0499 E0502 E0503 E0505 E0506 E0507 E0508 E0509 E0510 E0515 E0521 E0594 E0596 E0597 E0621 E0716".split())
+RSC_BC = set("E0373 E0381 E0382 E0384 E0499 E0500 E0501 E0502 E0503 E0505 E0506 E0507 E0508 E0509 E0510 E0515 E0521 E0524 E0594 E0596 E0597 E0621 E0713 E0716".split())
 # Borrow-checking errors without a code.
 NOCODE_BC = ("lifetime may not live long enough", "borrowed data escapes", "captured variable cannot escape")
 SKIP_DIRECTIVES = re.compile(
@@ -152,6 +157,12 @@ def main(argv):
     # (listed), not a test.
     subprocess.run(["cargo", "build", "--quiet", "--bin", "rsc-host"], cwd=R, check=True)
     rsc = os.path.join(R, "target", "debug", "rsc-host")
+    # std as run.sh builds it (docs/rsc-m5-rmeta.md): rsc reads
+    # RSC_LIB/std.rmeta, or fails every test.
+    lib = os.path.join(R, "target", "rustc-import", "std")
+    os.makedirs(lib, exist_ok=True)
+    subprocess.run([rsc, "-Z", "build-std", "-o", lib], check=True, stdout=subprocess.DEVNULL)
+    os.environ["RSC_LIB"] = lib
     files = []
     for d in DIRS:
         base = os.path.join(src, "tests", "ui")
@@ -196,7 +207,8 @@ def main(argv):
                 lines_off.append("%s: rsc only [%s] rustc only [%s]" % (name, at(extra), at(missed)))
             if not dry:
                 with open(os.path.join(tdir, name + ".rs"), "w") as f:
-                    f.write("//@ milestone: M5\n//@ expect: %s\n" % detail)
+                    ms = "M6" if rel.startswith(M6_DIRS) else "M5"
+                    f.write("//@ milestone: %s\n//@ expect: %s\n" % (ms, detail))
                     for k in known.get(name, []):
                         f.write("//@ known: %s\n" % k)
                     f.write("// From rustc's tests/ui/%s (rust-lang/rust %s, MIT/Apache-2.0),\n" % (rel, COMMIT[:12]))

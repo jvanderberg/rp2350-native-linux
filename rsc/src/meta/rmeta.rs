@@ -3,7 +3,7 @@
 //! ```text
 //! "RSCMETA1"  format u32  flags u32  build u64       (the header, 24 bytes)
 //! body blobs, appended as the bodies come             (meta::body)
-//! sections: strings files tys adts adt_regions fns data lang sema
+//! sections: strings files tys adts adt_regions fns closures data lang sema
 //! trailer (u32 little-endian, fixed width, for pread):
 //!     NSEC  nfns  nadts  nbodies
 //!     (off, len) of each section
@@ -53,7 +53,7 @@ const FOOT: &[u8; 4] = b"RSCM";
 /// The encoding's version: bump it with any change to what the writer
 /// puts in a section, a record or a blob (`meta::body` included), and
 /// update `meta::tests::format_pinned`.
-pub const FORMAT: u32 = 5;
+pub const FORMAT: u32 = 7;
 /// Header flag: this is std.
 pub const STD: u32 = 1;
 const HDR: usize = 24;
@@ -67,11 +67,15 @@ pub enum Sec {
     Adts,
     AdtRegions,
     Fns,
+    /// The closure table (M6): each closure's parent and body fns, kind
+    /// and upvars, so that a library's generic fn containing a closure
+    /// can be instantiated by its readers.
+    Closures,
     Data,
     Lang,
     Sema,
 }
-const NSEC: usize = 9;
+const NSEC: usize = 10;
 
 /// A type entry that can't be read (it refers to an inference variable).
 pub const DEAD_TY: TyId = TyId(u32::MAX);
@@ -166,12 +170,27 @@ impl RmetaWriter {
                     fn_ix.push(o.len() as u32);
                 }
                 6 => {
+                    leb::u(o, tcx.closures.len() as u64);
+                    for c in &tcx.closures {
+                        debug_assert!(!c.pending, "a closure before its capture analysis in .rmeta");
+                        leb::u(o, c.parent.0 as u64);
+                        leb::u(o, c.body.0 as u64);
+                        o.push(c.kind as u8);
+                        leb::u(o, c.upvars.len() as u64);
+                        for u in &c.upvars {
+                            leb::u(o, u.ty.0 as u64);
+                            o.push(u.kind as u8);
+                            span(o, u.span);
+                        }
+                    }
+                }
+                7 => {
                     leb::u(o, tcx.data.len() as u64);
                     for d in &tcx.data {
                         put_data(o, d);
                     }
                 }
-                7 => {
+                8 => {
                     let l = &tcx.lang;
                     for x in [l.option.map(|a| a.0), l.result.map(|a| a.0), l.main.map(|f| f.0), l.entry.map(|f| f.0), l.boxed.map(|a| a.0)] {
                         opt(o, x);
@@ -255,10 +274,7 @@ fn put_tys(o: &mut Vec<u8>, tcx: &Tcx) {
             TyKind::Adt(a, ts) => (a.0 as usize) < tcx.adts.len() && ts.iter().all(ok),
             TyKind::FnDef(f, ts) => (f.0 as usize) < tcx.fns.len() && ts.iter().all(ok),
             TyKind::FnPtr(ps, r) => ps.iter().all(ok) && ok(r),
-            // Not in the format yet: the closure table (upvars, kind, body)
-            // comes with it (M6, F), so that a std generic fn containing a
-            // closure can be instantiated in a user crate.
-            TyKind::Closure(..) => false,
+            TyKind::Closure(c, ts) => (c.0 as usize) < tcx.closures.len() && ts.iter().all(ok),
             _ => true,
         };
         live[i] = good;
@@ -312,7 +328,11 @@ fn put_tys(o: &mut Vec<u8>, tcx: &Tcx) {
                 tys(o, ps);
                 leb::u(o, r.0 as u64);
             }
-            TyKind::Closure(..) => unreachable!("not live"),
+            TyKind::Closure(c, ts) => {
+                o.push(15);
+                leb::u(o, c.0 as u64);
+                tys(o, ts);
+            }
             TyKind::Param(n) => {
                 o.push(14);
                 leb::u(o, *n as u64);
@@ -656,6 +676,11 @@ impl<P: Pread> Rmeta<P> {
         let (a0, f0, d0) = (tcx.adts.len() as u32, tcx.fns.len() as u32, tcx.data.len() as u32);
         m.adts = (0..self.nadts).map(|i| AdtId(a0 + i)).collect();
         m.fns = (0..self.nfns).map(|i| FnId(f0 + i)).collect();
+        let cs = self.section(Sec::Closures)?;
+        let mut cr = Rd::new(&cs);
+        let nc = cr.count()?;
+        let c0 = tcx.closures.len() as u32;
+        m.closures = (0..nc as u32).map(|i| ClosureId(c0 + i)).collect();
         let s = self.section(Sec::Tys)?;
         intern_tys(&s, tcx, &mut m)?;
         let s = self.section(Sec::Adts)?;
@@ -688,6 +713,30 @@ impl<P: Pread> Rmeta<P> {
         for _ in 0..self.nfns {
             let f = get_fn(&mut r, &m)?;
             tcx.fns.push(f);
+        }
+        for _ in 0..nc {
+            let parent = m.func(cr.u32()?)?;
+            let body = m.func(cr.u32()?)?;
+            let kind = match cr.byte()? {
+                0 => ClosureKind::Fn,
+                1 => ClosureKind::FnMut,
+                2 => ClosureKind::FnOnce,
+                _ => return Err(bad(Error::Corrupt)),
+            };
+            let n = cr.count()?;
+            let mut upvars = Vec::with_capacity(n);
+            for _ in 0..n {
+                let ty = m.ty(cr.u32()?)?;
+                let kind = match cr.byte()? {
+                    0 => CaptureKind::ByValue,
+                    1 => CaptureKind::Shared,
+                    2 => CaptureKind::Mut,
+                    3 => CaptureKind::Unique,
+                    _ => return Err(bad(Error::Corrupt)),
+                };
+                upvars.push(Upvar { ty, kind, span: get_span(&mut cr)? });
+            }
+            tcx.closures.push(ClosureDef { parent, body, kind, upvars, pending: false });
         }
         let s = self.section(Sec::Data)?;
         let mut r = Rd::new(&s);
@@ -825,6 +874,10 @@ fn intern_tys(s: &[u8], tcx: &mut Tcx, m: &mut Remap) -> R<()> {
                 ps.zip(ret).map(|(p, x)| TyKind::FnPtr(p, x))
             }
             14 => Some(TyKind::Param(r.u32()?)),
+            15 => {
+                let c = m.closure(r.u32()?)?;
+                ts(&mut r, m)?.map(|v| TyKind::Closure(c, v))
+            }
             255 => None,
             _ => return Err(bad(Error::Corrupt)),
         };

@@ -199,6 +199,26 @@ struct Cx<'t> {
     scratch: lir::Scratch,
     /// the arrays of constants in .rodata ([`Cx::blob`]), by their bytes
     blobs: Vec<(Vec<u8>, Sym)>,
+    /// dyn's pieces, reached from hand-built IR until the IR has dyn
+    /// (docs/rsc-m6-dyn-codegen.md)
+    #[cfg(test)]
+    test_dyn: TestDyn,
+}
+
+/// Test hooks for dyn's codegen (docs/rsc-m6-dyn-codegen.md), until the
+/// IR can say `dyn` (contract 3.4): the fat pointer `&dyn` is typed as a
+/// `&[u8]` (the same two words: data, then the vtable's address).
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub struct TestDyn {
+    /// `DataDef::Extern` items that are the vtable of (type, methods)
+    pub vtables: alloc::vec::Vec<(crate::ty::DataId, TyId, alloc::vec::Vec<Option<FnId>>)>,
+    /// calls of these `Extern` fns are virtual calls of method k: their
+    /// first argument is the receiver's fat pointer, the callee gets its
+    /// data pointer and the rest
+    pub vcalls: alloc::vec::Vec<(FnId, u32)>,
+    /// calls of this `Extern` fn(fat) are the drop of a `Box<dyn Trait>`
+    pub box_drop: Option<FnId>,
 }
 
 /// A fn whose symbol is not in the object (yet): it goes in when a body
@@ -259,6 +279,34 @@ impl<'t> Cx<'t> {
                 s
             }
         }
+    }
+
+    /// The vtable of `ty` for a trait whose methods are `methods` (plan
+    /// 3.4), in .rodata: the words `{drop, size, align, methods..}`. drop
+    /// is `ty`'s glue (`fn(&mut T)`), 0 when it has none; each method is
+    /// its fn's address, 0 for None (a method a vtable can't call: `where
+    /// Self: Sized`). Addresses are ABS32 relocations, which keep a
+    /// function's Thumb bit. One per call: mono makes one per (type,
+    /// trait).
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn vtable(&mut self, ty: TyId, methods: &[Option<FnId>]) -> R<Sym> {
+        let l = self.l(ty);
+        if l.class == Class::Unsized {
+            return Err(err("a vtable of an unsized type"));
+        }
+        let mut words = alloc::vec![0u8; 4 * (3 + methods.len())];
+        words[4..8].copy_from_slice(&l.size.to_le_bytes());
+        words[8..12].copy_from_slice(&l.align.to_le_bytes());
+        let s = self.obj.declare(b"", Bind::Local);
+        let off = self.obj.define_data(s, Sec::Rodata, &words, 4);
+        let glue = self.tcx.drop_glue_of(ty);
+        for (w, f) in core::iter::once((0, glue)).chain(methods.iter().enumerate().map(|(k, &f)| (3 + k as u32, f))) {
+            if let Some(f) = f {
+                let fs = self.fn_sym(f)?;
+                self.obj.reloc(Sec::Rodata, off + 4 * w, fs);
+            }
+        }
+        Ok(s)
     }
 
     /// A local .rodata object holding `bytes` (word-aligned), one per
@@ -408,6 +456,12 @@ impl<'t> Cx<'t> {
     fn field_ty(&mut self, t: TyId, v: Option<u32>, n: u32) -> R<TyId> {
         match self.tcx.kind(t).clone() {
             TyKind::Tuple(ts) => ts.get(n as usize).copied().ok_or_else(|| err("tuple field out of range")),
+            // a closure's environment: the tuple of its upvars
+            TyKind::Closure(c, args) => {
+                let u = self.tcx.closures.get(c.0 as usize).and_then(|d| d.upvars.get(n as usize)).map(|u| u.ty);
+                let u = u.ok_or_else(|| err("upvar out of range"))?;
+                Ok(self.tcx.subst(u, &args))
+            }
             TyKind::Adt(a, args) => {
                 let v = v.unwrap_or(0);
                 let def = self.tcx.adt(a);
@@ -2835,6 +2889,8 @@ pub struct Session {
     blobs: Vec<(Vec<u8>, Sym)>,
     defined: Vec<bool>,
     stats: Stats,
+    #[cfg(test)]
+    pub test_dyn: TestDyn,
 }
 
 impl Session {
@@ -2853,6 +2909,8 @@ impl Session {
             blobs: Vec::new(),
             defined: Vec::new(),
             stats: Stats::default(),
+            #[cfg(test)]
+            test_dyn: TestDyn::default(),
         };
         // a library's calls stay relocations, for Obj::split
         #[cfg(not(feature = "board"))]
@@ -2877,6 +2935,8 @@ impl Session {
             locs: core::mem::take(&mut self.locs),
             scratch: core::mem::take(&mut self.scratch),
             blobs: core::mem::take(&mut self.blobs),
+            #[cfg(test)]
+            test_dyn: self.test_dyn.clone(),
         }
     }
 
@@ -2920,6 +2980,11 @@ impl Session {
                     rec[14] = ty;
                     cx.obj.define_data(s, Sec::Rodata, &rec, 4);
                     s
+                }
+                #[cfg(test)]
+                DataDef::Extern(_) if cx.test_dyn.vtables.iter().any(|v| v.0 .0 as usize == cx.data.len()) => {
+                    let (_, ty, ms) = cx.test_dyn.vtables.iter().find(|v| v.0 .0 as usize == cx.data.len()).cloned().unwrap();
+                    cx.vtable(ty, &ms)?
                 }
                 DataDef::Extern(name) => cx.ext(&name),
                 DataDef::Static { ty, val } => {

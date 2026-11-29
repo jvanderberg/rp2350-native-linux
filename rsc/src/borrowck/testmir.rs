@@ -10,12 +10,14 @@
 //! fn mk(&i32) -> P;                    // an ADT's lifetimes elide like refs
 //! fn take(Inner) -> i32;               // a signature only
 //! fn first<'a>(&'a Buf) -> &'a u8;     // elided refs in params are fresh lifetimes
+//! fn spawn(T) -> () where T: 'static;  // type-outlives bounds (`T`, `U`)
 //! fn f(mut i32) -> () { .. }           // `mut`: a mutable argument
 //! drop struct Box { *mut T }           // std's Box (Lang::boxed): `(*_1)` its contents
 //! fn g() -> () { temp _1: Box<S>; box_free S = free; bb0: .. }  // Body::box_frees
 //! closure C(&i32, uniq &mut i32, i32);  // a closure's upvar types (`uniq`: a
 //!                                      // unique capture); `C<'a>` names its
-//!                                      // slots, `C(move _2, ..)` creates one
+//!                                      // slots, `C(move _2, ..)` creates one;
+//!                                      // `.. body f;` names its body fn
 //! fn main() -> () {                    // _0 and the arguments come from the header
 //!     user mut _1: i32;                // user [mut] | temp
 //!     temp _2: &mut i32;
@@ -144,6 +146,8 @@ struct Parser {
     adt_names: Vec<String>,
     fn_names: Vec<String>,
     closure_names: Vec<String>,
+    /// (closure, its body fn's name), resolved after the last item.
+    closure_bodies: Vec<(usize, String)>,
     bodies: Vec<Body>,
     /// While parsing a signature: lifetime names, and the refs' lifetimes.
     lifetimes: Vec<String>,
@@ -371,8 +375,8 @@ impl Parser {
         self.tcx.intern(tcx_kind)
     }
 
-    /// `closure C(ty, ..);`: its upvars (the body and parent are fn 0,
-    /// unused by borrowck).
+    /// `closure C(ty, ..) [body f];`: its upvars and its body fn (the
+    /// parent is fn 0 and the kind Fn, unused by borrowck).
     fn closure(&mut self) {
         let name = self.ident();
         assert!(name != "T" && name != "U", "testmir: T and U are type parameters");
@@ -390,9 +394,15 @@ impl Parser {
             upvars.push(Upvar { ty, kind, span: Sp::default() });
             self.eat(",");
         }
+        // `body f`: the closure's body fn (resolved at the end, as it
+        // comes later); without it, none.
+        if self.eat("body") {
+            let f = self.ident();
+            self.closure_bodies.push((self.closure_names.len(), f));
+        }
         self.expect(";");
         self.closure_names.push(name);
-        self.tcx.closures.push(ClosureDef { parent: FnId(0), body: FnId(0), kind: ClosureKind::Fn, upvars, pending: false });
+        self.tcx.closures.push(ClosureDef { parent: FnId(0), body: FnId(u32::MAX), kind: ClosureKind::Fn, upvars, pending: false });
     }
 
     fn adt(&mut self, kind: AdtKind, copy: bool, drop: bool) {
@@ -741,20 +751,33 @@ impl Parser {
         self.elided_ret = None;
         let refs = self.refs.take().unwrap();
         let mut bounds = Vec::new();
+        // `where 'a: 'b, T: 'a` (`T`, `U`: Param 0, 1).
+        let mut param_bounds = Vec::new();
         if self.eat("where") {
-            while let Tok::Life(a) = self.peek().clone() {
+            loop {
+                let t = match self.peek().clone() {
+                    Tok::Life(a) => Err(a),
+                    Tok::Id(t) if t == "T" || t == "U" => Ok((t == "U") as u32),
+                    _ => break,
+                };
                 self.pos += 1;
                 self.expect(":");
                 let Tok::Life(b) = self.next() else { panic!() };
-                let (a, b) = (self.lifetime(Some(a)), self.lifetime(Some(b)));
-                bounds.push((a, b));
+                match t {
+                    Err(a) => {
+                        let (a, b) = (self.lifetime(Some(a)), self.lifetime(Some(b)));
+                        bounds.push((a, b));
+                    }
+                    Ok(n) => param_bounds.push((n, self.lifetime(Some(b)))),
+                }
                 self.eat(",");
             }
         }
+        param_bounds.sort();
         let count = self.lifetimes.len() as u32;
         // Elided lifetimes are the unnamed ones.
         let elided = (1..=count).filter(|&l| self.lifetimes[l as usize - 1].is_empty()).collect();
-        (name, params, ret, SigRegions { count, refs, bounds, elided, param_bounds: Vec::new(), self_ty: None }, line)
+        (name, params, ret, SigRegions { count, refs, bounds, elided, param_bounds, self_ty: None }, line)
     }
 
     fn item_fn(&mut self) {
@@ -990,6 +1013,7 @@ pub fn parse(src: &str) -> TestCrate {
         adt_names: Vec::new(),
         fn_names: Vec::new(),
         closure_names: Vec::new(),
+        closure_bodies: Vec::new(),
         bodies: Vec::new(),
         lifetimes: Vec::new(),
         refs: None,
@@ -1027,6 +1051,10 @@ pub fn parse(src: &str) -> TestCrate {
             p.expect("fn");
             p.item_fn();
         }
+    }
+    for (c, f) in core::mem::take(&mut p.closure_bodies) {
+        let f = p.fn_names.iter().position(|x| *x == f).unwrap_or_else(|| panic!("testmir: unknown closure body {}", f));
+        p.tcx.closures[c].body = FnId(f as u32);
     }
     TestCrate { tcx: p.tcx, bodies: p.bodies }
 }

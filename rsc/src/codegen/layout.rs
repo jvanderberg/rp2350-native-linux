@@ -311,4 +311,40 @@ mod tests {
         assert_eq!(tag_for([0, 256].into_iter()), (2, false));
         assert_eq!(tag_for([-129, 0].into_iter()), (2, true));
     }
+
+    /// A closure is laid out as the tuple of its upvars, substituted
+    /// through its parent's arguments; without captures it is a ZST.
+    #[test]
+    fn closure_layouts() {
+        use crate::ty::{CaptureKind, ClosureDef, ClosureId, ClosureKind, FnId, Upvar};
+        let mut tcx = Tcx::new();
+        let u8t = tcx.intern(TyKind::Int(IntTy::U8));
+        let u64t = tcx.intern(TyKind::Int(IntTy::U64));
+        let i32t = tcx.intern(TyKind::Int(IntTy::I32));
+        let p0 = tcx.intern(TyKind::Param(0));
+        let rp0 = tcx.intern(TyKind::Ref(Mutbl::Not, p0));
+        let up = |ty| Upvar { ty, kind: CaptureKind::ByValue, span: Sp::default() };
+        let def = |tcx: &mut Tcx, ups: Vec<Upvar>| {
+            tcx.closures.push(ClosureDef { parent: FnId(0), body: FnId(0), kind: ClosureKind::Fn, upvars: ups, pending: false });
+            ClosureId(tcx.closures.len() as u32 - 1)
+        };
+        let k0 = def(&mut tcx, alloc::vec![]);
+        let k1 = def(&mut tcx, alloc::vec![up(u8t), up(u64t), up(u8t)]);
+        let k2 = def(&mut tcx, alloc::vec![up(p0), up(rp0)]);
+        let c0 = tcx.intern(TyKind::Closure(k0, alloc::vec![]));
+        let c1 = tcx.intern(TyKind::Closure(k1, alloc::vec![]));
+        let c2i = tcx.intern(TyKind::Closure(k2, alloc::vec![i32t]));
+        let c2u = tcx.intern(TyKind::Closure(k2, alloc::vec![u64t]));
+        let tup = tcx.intern(TyKind::Tuple(alloc::vec![u8t, u64t, u8t]));
+        let mut l = Layouts::new();
+        let tcx = &mut tcx;
+        assert!(l.of(tcx, c0).is_zst());
+        assert_eq!(l.of(tcx, c0).class, Class::Zst);
+        let (a, b) = (l.of(tcx, c1).clone(), l.of(tcx, tup).clone());
+        assert_eq!((a.size, a.align, a.class, a.fields), (b.size, b.align, b.class, b.fields));
+        assert_eq!(l.of(tcx, c2i).fields, [0, 4]);
+        assert_eq!(l.sa(tcx, c2i), (8, 4));
+        assert_eq!(l.of(tcx, c2u).fields, [0, 8]);
+        assert_eq!(l.sa(tcx, c2u), (16, 8));
+    }
 }

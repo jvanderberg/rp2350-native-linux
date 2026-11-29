@@ -279,8 +279,8 @@ impl Enc<'_> {
                                 self.u(*v as u64);
                                 self.tys(ts);
                             }
-                            // The ClosureId as is: the closure table isn't
-                            // in the format yet (M6, F), so no remap.
+                            // the writer's ClosureId (`.rmeta`'s closure
+                            // table, through Remap::closure)
                             AggKind::Closure(c, ts) => {
                                 self.u(c.0 as u64);
                                 self.tys(ts);
@@ -647,7 +647,7 @@ impl Dec<'_, '_> {
                         Rvalue::Aggregate(AggKind::FatPtr(t), self.ops()?)
                     }
                     RV_CLOSURE => {
-                        let c = crate::ty::ClosureId(self.u32()?);
+                        let c = self.m.closure(self.u32()?)?;
                         let ts = self.tys()?;
                         Rvalue::Aggregate(AggKind::Closure(c, ts), self.ops()?)
                     }

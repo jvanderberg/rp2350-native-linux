@@ -241,7 +241,10 @@ pub static CMP: &[u8] = squeezed!(CMP_SRC);
 /// built in; Box's deref is its pointer's. The operator traits (Add, Sub,
 /// Mul, Div, Rem, Neg, Not and the *Assign ones), in core's shapes; each
 /// one's method is its only item (called by path or method syntax until
-/// typeck dispatches the operators to them).
+/// typeck dispatches the operators to them). The Fn traits (M6) are
+/// compiler-known: closures, fn items, fn pointers and `&F`/`&mut F`
+/// implement them (`Sema::fn_kind`), users can't (E0183), and a call
+/// `f(a, b)` goes through `rs.call.K.N`, their untupled `call*`.
 const OPS_SRC: &[u8] = b"
 pub use super::iter::Range;
 pub trait Deref {
@@ -338,6 +341,11 @@ pub trait ShlAssign<Rhs = Self> {
 pub trait ShrAssign<Rhs = Self> {
     fn shr_assign(&mut self, rhs: Rhs);
 }
+pub trait FnOnce<Args> {
+    type Output;
+}
+pub trait FnMut<Args>: FnOnce<Args> {}
+pub trait Fn<Args>: FnMut<Args> {}
 ";
 
 pub static OPS: &[u8] = squeezed!(OPS_SRC);

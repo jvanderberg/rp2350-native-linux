@@ -122,6 +122,8 @@ impl Sema {
                 FnSrc::Default(t) => (13, t.0, 0),
                 FnSrc::From(t, u) => (14, t.0, u.0),
                 FnSrc::Op(t, k) => (15, t.0, k),
+                FnSrc::FnCall(k, n) => (16, 0, (k as u32) << 8 | n as u32),
+                FnSrc::ClosureOnce(t) => (17, t.0, 0),
             };
             e.u(k);
             e.u(a as u64);
@@ -252,7 +254,7 @@ impl Sema {
 }
 
 /// How many of std's ids sema keeps by name (`Sema::lang_ids`).
-pub const LANG_IDS: usize = 29;
+pub const LANG_IDS: usize = 30;
 
 impl Sema {
     /// std's ids that sema keeps by name, in the section's order: a new
@@ -291,6 +293,7 @@ impl Sema {
             self.fmt_markers.map(|m| m.1 .0),
             f(self.box_free),
             self.arith_base,
+            self.fn_traits,
         ];
         ids
     }
@@ -303,6 +306,7 @@ impl Sema {
         [self.clone_trait, self.default_trait, self.from_trait, self.into_trait, self.peq_trait, self.eq_trait] = [ids[1], ids[2], ids[3], ids[4], ids[5], ids[6]];
         self.ops_traits = [ids[7], ids[8], ids[9], ids[10]];
         self.arith_base = ids[28];
+        self.fn_traits = ids[29];
         (self.pord_trait, self.ord_trait, self.ordering) = (ids[11], ids[12], adt(ids[13]));
         (self.std_prelude, self.formatter) = (ids[14].map(ScopeId), adt(ids[15]));
         [self.lang_box, self.lang_vec, self.lang_string, self.fmt_error, self.spec_adt] = [adt(ids[16]), adt(ids[17]), adt(ids[18]), adt(ids[19]), adt(ids[20])];
@@ -467,6 +471,8 @@ impl Sema {
                 13 => FnSrc::Default(ta),
                 14 => FnSrc::From(ta, d.ty_of(b)),
                 15 => FnSrc::Op(ta, b),
+                16 => FnSrc::FnCall((b >> 8) as u8, b as u8),
+                17 => FnSrc::ClosureOnce(ta),
                 _ => {
                     d.fail();
                     FnSrc::User
@@ -565,8 +571,10 @@ impl Sema {
                 self.lazy.insert(FnId(i as u32));
             }
             use FnSrc::*;
-            if matches!(self.fninfo.get(i).map(|x| x.src), Some(Debug(_) | Eq(_) | Cmp(..) | Display(_) | FmtImpl(..) | Clone(_) | Default(_) | From(..))) {
-                self.synth.push(FnId(i as u32));
+            match self.fninfo.get(i).map(|x| x.src) {
+                Some(Debug(_) | Eq(_) | Cmp(..) | Display(_) | FmtImpl(..) | Clone(_) | Default(_) | From(..) | ClosureOnce(_)) => self.synth.push(FnId(i as u32)),
+                Some(FnCall(k, n)) => self.fn_calls.push((k, n, FnId(i as u32))),
+                _ => {}
             }
         }
         self.synth_done = self.synth.len();

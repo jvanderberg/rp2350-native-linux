@@ -5252,3 +5252,1064 @@ fn closure_generic_slots() {
     let f1 = places::project(tcx, pt, crate::ir::Proj::Field(1)).unwrap();
     assert_eq!((f1.r.ty, f1.r.off), (r, 2));
 }
+
+// ---- closures, M6 (docs/rsc-m6-closures-borrowck.md 2 and 3) ----
+//
+// The probes of the note's 1.1 and the textbook cases, as sema lowers
+// them (contract 4.2 to 4.4): a by-reference capture is a borrow into a
+// temporary just before the aggregate (`_t = &x.f; _c = C(move _t)`), a
+// by-value one `move x` / `copy x`; a call is the body with the
+// environment first, `&c` (Fn), `&two_phase c` (FnMut) or `move c`
+// (FnOnce). Each closure names its body (`body f`), checked too.
+
+/// Bodies shared by the probes: an FnMut adding 1 through its `&mut i32`
+/// capture, an Fn reading a `&i32` one, a unique capture's writes, and an
+/// FnOnce dropping its by-value `S`.
+const CLOSURES: &str = "
+struct S { i32 }
+fn drop_s(S);
+closure Inc(&mut i32) body inc;
+fn inc(&mut Inc) -> () {
+    temp _2: i32;
+    bb0: {
+        _2 = copy (*(*_1).0);
+        (*(*_1).0) = Add(copy _2, const 1);
+        _0 = const ();
+        return;
+    }
+}
+closure Read(&i32) body read;
+fn read(&Read) -> i32 {
+    bb0: {
+        _0 = Add(copy (*(*_1).0), const 1);
+        return;
+    }
+}
+closure SetPair(uniq &mut (i32, i32)) body set_pair;
+fn set_pair(&mut SetPair) -> () {
+    bb0: {
+        (*(*_1).0) = (const 3, const 4);
+        _0 = const ();
+        return;
+    }
+}
+closure SetOne(uniq &mut i32) body set_one;
+fn set_one(&mut SetOne) -> () {
+    bb0: {
+        (*(*_1).0) = const 3;
+        _0 = const ();
+        return;
+    }
+}
+closure Eat(S) body eat;
+fn eat(Eat) -> () {
+    temp _2: ();
+    bb0: {
+        _2 = drop_s(move _1.0) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+";
+
+fn case_c(src: &str) {
+    let mut s = String::from(CLOSURES);
+    s.push_str(src);
+    case_p(&s);
+}
+
+#[test]
+fn closure_probes_accepted() {
+    case_c(
+        "
+// 1: `let mut c = || x.1 += 1; x.0 = 5; c();` (disjoint capture)
+fn p1() -> () {
+    user mut _1: (i32, i32);
+    user mut _2: Inc;
+    temp _3: &mut i32;
+    temp _4: &mut Inc;
+    temp _5: ();
+    bb0: {
+        _1 = (const 1, const 2);
+        _3 = &mut _1.1;
+        _2 = Inc(move _3);
+        _1.0 = const 5;
+        _4 = &two_phase _2;
+        _5 = inc(move _4) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+// 4: `r = &mut x; let mut c = || (*r).0 += 1; &(*r).1; c();` (`(*r).0`
+// uniquely: r is an immutable binding)
+fn p4() -> () {
+    user mut _1: (i32, i32);
+    user _2: &mut (i32, i32);
+    user mut _3: SetOne;
+    temp _4: &mut i32;
+    temp _5: &i32;
+    temp _6: &mut SetOne;
+    temp _7: ();
+    bb0: {
+        _1 = (const 1, const 2);
+        _2 = &mut _1;
+        _4 = &uniq (*_2).0;
+        _3 = SetOne(move _4);
+        _5 = &(*_2).1;
+        _6 = &two_phase _3;
+        _7 = set_one(move _6) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+// 5: `let c = || { let _ = x; }; let m = &mut x; c();` (captures nothing)
+closure Nothing() body nothing;
+fn nothing(&Nothing) -> () {
+    bb0: {
+        _0 = const ();
+        return;
+    }
+}
+fn p5() -> () {
+    user mut _1: i32;
+    user _2: Nothing;
+    user _3: &mut i32;
+    temp _4: &Nothing;
+    temp _5: ();
+    bb0: {
+        _1 = const 1;
+        _2 = Nothing();
+        _3 = &mut _1;
+        _4 = &_2;
+        _5 = nothing(move _4) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+// 7: `let c = || drop(x.0); &x.1; c();` (x.0 moved in, x.1 untouched)
+fn p7() -> () {
+    user _1: (S, S);
+    user _2: Eat;
+    temp _3: &S;
+    temp _4: ();
+    temp _5: S;
+    temp _6: S;
+    bb0: {
+        _5 = S { const 1 };
+        _6 = S { const 2 };
+        _1 = (move _5, move _6);
+        _2 = Eat(move _1.0);
+        _3 = &_1.1;
+        _4 = eat(move _2) -> bb1;
+    }
+    bb1: {
+        drop(_1) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+// 9: `r = &mut x` (not `mut r`); `let mut c = || *r = (3, 4); c();`
+fn p9() -> () {
+    user mut _1: (i32, i32);
+    user _2: &mut (i32, i32);
+    user mut _3: SetPair;
+    temp _4: &mut (i32, i32);
+    temp _5: &mut SetPair;
+    temp _6: ();
+    bb0: {
+        _1 = (const 1, const 2);
+        _2 = &mut _1;
+        _4 = &uniq (*_2);
+        _3 = SetPair(move _4);
+        _5 = &two_phase _3;
+        _6 = set_pair(move _5) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+// 12: `let b = &x.1; let mut c = || { &x.0; &mut x.2 }; c(); b;`
+closure Two(&i32, &mut i32) body two;
+fn two(&mut Two) -> () {
+    temp _2: &i32;
+    temp _3: &mut i32;
+    bb0: {
+        _2 = &(*(*_1).0);
+        _3 = &mut (*(*_1).1);
+        _0 = const ();
+        return;
+    }
+}
+fn p12() -> () {
+    user mut _1: (i32, i32, i32);
+    user _2: &i32;
+    user mut _3: Two;
+    temp _4: &i32;
+    temp _5: &mut i32;
+    temp _6: &mut Two;
+    temp _7: ();
+    bb0: {
+        _1 = (const 1, const 2, const 3);
+        _2 = &_1.1;
+        _4 = &_1.0;
+        _5 = &mut _1.2;
+        _3 = Two(move _4, move _5);
+        _6 = &two_phase _3;
+        _7 = two(move _6) -> bb1;
+    }
+    bb1: {
+        _7 = use_ref(copy _2) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+// 14: `let a = &x.0; let c = move || x.2; c(); a;` (a Copy field, by value)
+closure Get(i32) body get;
+fn get(&Get) -> i32 {
+    bb0: {
+        _0 = copy (*_1).0;
+        return;
+    }
+}
+fn p14() -> () {
+    user mut _1: (i32, i32, i32);
+    user _2: &i32;
+    user _3: Get;
+    temp _4: &Get;
+    temp _5: i32;
+    temp _6: ();
+    bb0: {
+        _1 = (const 1, const 2, const 3);
+        _2 = &_1.0;
+        _3 = Get(copy _1.2);
+        _4 = &_3;
+        _5 = get(move _4) -> bb1;
+    }
+    bb1: {
+        _6 = use_ref(copy _2) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+// 19: two closures writing `(*r).0` and `(*r).1` (unique, disjoint)
+fn p19() -> () {
+    user mut _1: (i32, i32);
+    user _2: &mut (i32, i32);
+    user mut _3: SetOne;
+    user mut _4: SetOne;
+    temp _5: &mut i32;
+    temp _6: &mut i32;
+    temp _7: &mut SetOne;
+    temp _8: ();
+    bb0: {
+        _1 = (const 1, const 2);
+        _2 = &mut _1;
+        _5 = &uniq (*_2).0;
+        _3 = SetOne(move _5);
+        _6 = &uniq (*_2).1;
+        _4 = SetOne(move _6);
+        _7 = &two_phase _3;
+        _8 = set_one(move _7) -> bb1;
+    }
+    bb1: {
+        _7 = &two_phase _4;
+        _8 = set_one(move _7) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn closure_probes_rejected() {
+    case_c(
+        "
+// 2: `let mut c = || a[0] += 1; let r = &a[1]; c();` (an index ends
+// the place: `a` is captured whole)
+closure IncA(&mut [i32; 2]) body inc_a;
+fn inc_a(&mut IncA) -> () {
+    temp _2: usize;
+    bb0: {
+        _2 = const 0;
+        (*(*_1).0)[_2] = const 1;
+        _0 = const ();
+        return;
+    }
+}
+fn p2() -> () {
+    user mut _1: [i32; 2];
+    user mut _2: IncA;
+    temp _3: &mut [i32; 2];
+    user _4: &i32;
+    temp _5: usize;
+    temp _6: &mut IncA;
+    temp _7: ();
+    bb0: {
+        _1 = [const 1, const 2];
+        _3 = &mut _1;
+        _2 = IncA(move _3);
+        _5 = const 1;
+        _4 = &_1[_5];                            // ERR E0502
+        _6 = &two_phase _2;
+        _7 = inc_a(move _6) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+// 3: `r = &mut x; let mut c = move || (*r).0 += 1; &(*r).1; c();` (a
+// move closure captures `r` itself, by value)
+closure IncR(&mut (i32, i32)) body inc_r;
+fn inc_r(&mut IncR) -> () {
+    temp _2: i32;
+    bb0: {
+        _2 = copy (*(*_1).0).0;
+        (*(*_1).0).0 = Add(copy _2, const 1);
+        _0 = const ();
+        return;
+    }
+}
+fn p3() -> () {
+    user mut _1: (i32, i32);
+    user _2: &mut (i32, i32);
+    user mut _3: IncR;
+    temp _4: &i32;
+    temp _5: &mut IncR;
+    temp _6: ();
+    bb0: {
+        _1 = (const 1, const 2);
+        _2 = &mut _1;
+        _3 = IncR(move _2);
+        _4 = &(*_2).1;                           // ERR E0382
+        _5 = &two_phase _3;
+        _6 = inc_r(move _5) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+// 6: `let c = || x.0 + 1; x.0 = 3; c();`
+fn p6() -> () {
+    user mut _1: (i32, i32);
+    user _2: Read;
+    temp _3: &i32;
+    temp _4: &Read;
+    temp _5: i32;
+    bb0: {
+        _1 = (const 1, const 2);
+        _3 = &_1.0;
+        _2 = Read(move _3);
+        _1.0 = const 3;                          // ERR E0506
+        _4 = &_2;
+        _5 = read(move _4) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+// 8: `let c = || drop(x.0); &x.0; c();`
+fn p8() -> () {
+    user _1: (S, S);
+    user _2: Eat;
+    temp _3: &S;
+    temp _4: ();
+    temp _5: S;
+    temp _6: S;
+    bb0: {
+        _5 = S { const 1 };
+        _6 = S { const 2 };
+        _1 = (move _5, move _6);
+        _2 = Eat(move _1.0);
+        _3 = &_1.0;                              // ERR E0382
+        _4 = eat(move _2) -> bb1;
+    }
+    bb1: {
+        drop(_1) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+// 13: `let b = &x.1; let mut c = || { x.2 += 1; &x }; c(); b;` (min-capture:
+// `x` by mutable reference)
+closure IncX(&mut (i32, i32, i32)) body inc_x;
+fn inc_x(&mut IncX) -> () {
+    temp _2: &(i32, i32, i32);
+    bb0: {
+        (*(*_1).0).2 = const 4;
+        _2 = &(*(*_1).0);
+        _0 = const ();
+        return;
+    }
+}
+fn p13() -> () {
+    user mut _1: (i32, i32, i32);
+    user _2: &i32;
+    user mut _3: IncX;
+    temp _4: &mut (i32, i32, i32);
+    temp _5: &mut IncX;
+    temp _6: ();
+    bb0: {
+        _1 = (const 1, const 2, const 3);
+        _2 = &_1.1;
+        _4 = &mut _1;                            // ERR E0502
+        _3 = IncX(move _4);
+        _5 = &two_phase _3;
+        _6 = inc_x(move _5) -> bb1;
+    }
+    bb1: {
+        _6 = use_ref(copy _2) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+// 16: `let mut c = || *r = (3, 4); &r; c();`
+fn p16() -> () {
+    user mut _1: (i32, i32);
+    user _2: &mut (i32, i32);
+    user mut _3: SetPair;
+    temp _4: &mut (i32, i32);
+    temp _5: &&mut (i32, i32);
+    temp _6: &mut SetPair;
+    temp _7: ();
+    bb0: {
+        _1 = (const 1, const 2);
+        _2 = &mut _1;
+        _4 = &uniq (*_2);
+        _3 = SetPair(move _4);
+        _5 = &_2;                                // ERR E0501
+        _6 = &two_phase _3;
+        _7 = set_pair(move _6) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+// 17: `let c = || v.len(); v.push(2); c();`
+struct V { i32 }
+fn push(&mut V, i32);
+closure VLen(&V) body len;
+fn len(&VLen) -> i32 {
+    bb0: {
+        _0 = copy (*(*_1).0).0;
+        return;
+    }
+}
+fn p17() -> () {
+    user mut _1: V;
+    user _2: VLen;
+    temp _3: &V;
+    temp _4: &mut V;
+    temp _5: ();
+    temp _6: &VLen;
+    temp _7: i32;
+    bb0: {
+        _1 = V { const 1 };
+        _3 = &_1;
+        _2 = VLen(move _3);
+        _4 = &two_phase _1;
+        _5 = push(move _4, const 2) -> bb1;      // ERR E0502
+    }
+    bb1: {
+        _6 = &_2;
+        _7 = len(move _6) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+// 18: two closures doing `x += 1`
+fn p18() -> () {
+    user mut _1: i32;
+    user mut _2: Inc;
+    user mut _3: Inc;
+    temp _4: &mut i32;
+    temp _5: &mut i32;
+    temp _6: &mut Inc;
+    temp _7: ();
+    bb0: {
+        _1 = const 1;
+        _4 = &mut _1;
+        _2 = Inc(move _4);
+        _5 = &mut _1;                            // ERR E0499
+        _3 = Inc(move _5);
+        _6 = &two_phase _2;
+        _7 = inc(move _6) -> bb1;
+    }
+    bb1: {
+        _6 = &two_phase _3;
+        _7 = inc(move _6) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn closure_moved_into_label() {
+    // E0382 after a by-value capture: rustc's "value moved into closure
+    // here", at the closure (an ordinary move keeps "value moved here").
+    let mut src = String::from(PRELUDE);
+    src.push_str(CLOSURES);
+    src.push_str(
+        "
+fn main() -> () {
+    user _1: S;
+    user _2: Eat;
+    temp _3: &S;
+    temp _4: S;
+    bb0: {
+        _1 = S { const 1 };
+        _2 = Eat(move _1);
+        _3 = &_1;
+        _4 = move _3;
+        _0 = const ();
+        return;
+    }
+}",
+    );
+    let line = src.lines().position(|l| l.contains("_2 = Eat(move _1);")).unwrap() + 1;
+    assert_eq!(notes(&src), alloc::vec![format!("value moved into closure here@{}", line)]);
+}
+
+#[test]
+fn closure_creator_textbook() {
+    case_c(
+        "
+fn spawn(T) -> () where T: 'static;
+// A closure borrowing a local passed where `F: 'static`: E0373, at the
+// capture (rustc's report_escaping_closure_capture).
+fn to_spawn() -> () {
+    user _1: i32;
+    user _2: Read;
+    temp _3: &i32;
+    temp _4: ();
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        _3 = &_1;                                // ERR E0373
+        _2 = Read(move _3);
+        _4 = spawn(move _2) -> bb1;
+    }
+    bb1: {
+        StorageDead(_1);
+        _0 = const ();
+        return;
+    }
+}
+// A `move` closure copying a parameter's reference in, to `spawn`: the
+// reference escapes (E0521), no capture loan.
+fn ref_to_spawn(&i32) -> () {               // ERR E0521
+    user _2: Read;
+    temp _3: ();
+    bb0: {
+        _2 = Read(copy _1);
+        _3 = spawn(move _2) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+// A user's reference captured by value and returned: the ordinary E0515
+// (the loan's reference isn't a capture temporary).
+fn user_ref() -> Read<'static> {
+    user _1: i32;
+    user _2: &i32;
+    bb0: {
+        StorageLive(_1);
+        _1 = const 5;
+        _2 = &_1;                                // ERR E0515
+        _0 = Read(copy _2);
+        StorageDead(_1);
+        return;
+    }
+}
+// An FnOnce called twice: the second `move c` is E0382.
+fn once_twice() -> () {
+    user _1: S;
+    user _2: Eat;
+    temp _3: ();
+    bb0: {
+        _1 = S { const 1 };
+        _2 = Eat(move _1);
+        _3 = eat(move _2) -> bb1;
+    }
+    bb1: {
+        _3 = eat(move _2) -> bb2;                // ERR E0382
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+// Calling an FnMut closure needs `mut c` (the env autoref is a `&mut`).
+fn not_mut() -> () {
+    user mut _1: i32;
+    user _2: Inc;
+    temp _3: &mut i32;
+    temp _4: &mut Inc;
+    temp _5: ();
+    bb0: {
+        _1 = const 1;
+        _3 = &mut _1;
+        _2 = Inc(move _3);
+        _4 = &two_phase _2;                      // ERR E0596
+        _5 = inc(move _4) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+// Moving a borrowed value into a closure: E0505.
+fn move_borrowed() -> () {
+    user _1: S;
+    user _2: &S;
+    user _3: Eat;
+    temp _4: ();
+    temp _5: &S;
+    bb0: {
+        _1 = S { const 1 };
+        _2 = &_1;
+        _3 = Eat(move _1);                       // ERR E0505
+        _5 = copy _2;
+        _4 = eat(move _3) -> bb1;
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+// An FnMut through `&mut c` (`let r = &mut c; r(); x; r();`): reading x
+// while the closure is still to be called is E0503; after, fine.
+fn through_mut() -> () {
+    user mut _1: i32;
+    user mut _2: Inc;
+    user _3: &mut Inc;
+    temp _4: &mut i32;
+    temp _5: &mut Inc;
+    temp _6: ();
+    user mut _7: i32;
+    bb0: {
+        _1 = const 1;
+        _4 = &mut _1;
+        _2 = Inc(move _4);
+        _3 = &mut _2;
+        _5 = &two_phase (*_3);
+        _6 = inc(move _5) -> bb1;
+    }
+    bb1: {
+        _7 = copy _1;                            // ERR E0503
+        _5 = &two_phase (*_3);
+        _6 = inc(move _5) -> bb2;
+    }
+    bb2: {
+        _7 = copy _1;
+        _0 = const ();
+        return;
+    }
+}
+// A closure in another's environment: the inner capture's loan lives as
+// long as the outer closure (E0506).
+closure Outer(Read) body outer;
+fn outer(&Outer) -> i32 {
+    temp _2: &Read;
+    bb0: {
+        _2 = &(*_1).0;
+        _0 = read(move _2) -> bb1;
+    }
+    bb1: {
+        return;
+    }
+}
+fn nested() -> () {
+    user mut _1: i32;
+    user _2: Read;
+    user _3: Outer;
+    temp _4: &i32;
+    temp _5: &Outer;
+    temp _6: i32;
+    bb0: {
+        _1 = const 1;
+        _4 = &_1;
+        _2 = Read(move _4);
+        _3 = Outer(move _2);
+        _1 = const 2;                            // ERR E0506
+        _5 = &_3;
+        _6 = outer(move _5) -> bb1;
+    }
+    bb1: {
+        _1 = const 3;
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn closure_call_returns_capture() {
+    // `let c = || &x; let r = c(); x = 2; r;`: the body's signature names
+    // the environment's slot, so the call's result keeps the capture loan
+    // (E0506); once `r` is dead, the assignment is fine.
+    case_c(
+        "
+closure Ref(&i32) body get_ref;
+fn get_ref<'s>(&Ref<'s>) -> &'s i32 {
+    bb0: {
+        _0 = &(*(*_1).0);
+        return;
+    }
+}
+fn held() -> () {
+    user mut _1: i32;
+    user _2: Ref;
+    user _3: &i32;
+    temp _4: &i32;
+    temp _5: &Ref;
+    temp _6: ();
+    bb0: {
+        _1 = const 1;
+        _4 = &_1;
+        _2 = Ref(move _4);
+        _5 = &_2;
+        _3 = get_ref(move _5) -> bb1;
+    }
+    bb1: {
+        _1 = const 2;                            // ERR E0506
+        _6 = use_ref(copy _3) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+fn dead() -> () {
+    user mut _1: i32;
+    user _2: Ref;
+    user _3: &i32;
+    temp _4: &i32;
+    temp _5: &Ref;
+    temp _6: ();
+    bb0: {
+        _1 = const 1;
+        _4 = &_1;
+        _2 = Ref(move _4);
+        _5 = &_2;
+        _3 = get_ref(move _5) -> bb1;
+    }
+    bb1: {
+        _6 = use_ref(copy _3) -> bb2;
+    }
+    bb2: {
+        _1 = const 2;
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn closure_env_two_phase() {
+    // The FnMut env autoref is two-phase (the note's 6): `c(n(&c))`
+    // reads `c` between the reservation and the call. rustc takes no
+    // two-phase borrow for an overloaded call (E0502 there): a known miss,
+    // the permissive side. A plain `&mut` would conflict.
+    case_c(
+        "
+closure IncN(&mut i32) body inc_n;
+fn inc_n(&mut IncN, i32) -> () {
+    temp _3: i32;
+    bb0: {
+        _3 = copy (*(*_1).0);
+        (*(*_1).0) = Add(copy _3, copy _2);
+        _0 = const ();
+        return;
+    }
+}
+fn size(&IncN) -> i32;
+fn two_phase() -> () {
+    user mut _1: i32;
+    user mut _2: IncN;
+    temp _3: &mut i32;
+    temp _4: &mut IncN;
+    temp _5: &IncN;
+    temp _6: i32;
+    temp _7: ();
+    bb0: {
+        _1 = const 1;
+        _3 = &mut _1;
+        _2 = IncN(move _3);
+        _4 = &two_phase _2;
+        _5 = &_2;
+        _6 = size(move _5) -> bb1;
+    }
+    bb1: {
+        _7 = inc_n(move _4, move _6) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+fn plain_mut() -> () {
+    user mut _1: i32;
+    user mut _2: IncN;
+    temp _3: &mut i32;
+    temp _4: &mut IncN;
+    temp _5: &IncN;
+    temp _6: i32;
+    temp _7: ();
+    bb0: {
+        _1 = const 1;
+        _3 = &mut _1;
+        _2 = IncN(move _3);
+        _4 = &mut _2;
+        _5 = &_2;                                // ERR E0502
+        _6 = size(move _5) -> bb1;
+    }
+    bb1: {
+        _7 = inc_n(move _4, move _6) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn closure_body_regions() {
+    // In a closure's body, relations between its universal regions are
+    // closure region requirements: accepted, not propagated (the note's
+    // 3). Storing the parameter into a captured `&mut &i32` is rustc's
+    // E0521 ("borrowed data escapes outside of closure"), a miss here;
+    // the same body as a plain fn is still checked (E0621). A local's
+    // loan escaping into a capture is still E0597.
+    case_c(
+        "
+closure Store(&mut &i32) body store;
+fn store<'o, 'b>(&mut Store<'o, 'b>, &i32) -> () {
+    bb0: {
+        (*(*_1).0) = copy _2;
+        _0 = const ();
+        return;
+    }
+}
+fn plain<'o, 'b>(&mut Store<'o, 'b>, &i32) -> () { // ERR E0621
+    bb0: {
+        (*(*_1).0) = copy _2;
+        _0 = const ();
+        return;
+    }
+}
+closure StoreLocal(&mut &i32) body store_local;
+fn store_local<'o, 'b>(&mut StoreLocal<'o, 'b>) -> () {
+    user _2: i32;
+    temp _3: &i32;
+    bb0: {
+        StorageLive(_2);
+        _2 = const 1;
+        _3 = &_2;                                // ERR E0597
+        (*(*_1).0) = move _3;
+        StorageDead(_2);
+        _0 = const ();
+        return;
+    }
+}
+// Returning a reference into an Fn closure's own environment (`move ||
+// &x`): rustc's \"lifetime may not live long enough\", a miss here.
+closure Own(i32) body own;
+fn own(&Own) -> &'static i32 {
+    bb0: {
+        _0 = &(*_1).0;
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn closure_body_moves() {
+    // Upvars through `_1`: moving out of an Fn closure's by-value capture
+    // is E0507, assigning through its `&i32` one E0594. An FnOnce body
+    // owns its environment: a field moved out, then used, is E0382, and
+    // the drop of what's left is fine.
+    case_c(
+        "
+closure Keep(S) body keep;
+fn keep(&Keep) -> () {
+    temp _2: ();
+    bb0: {
+        _2 = drop_s(move (*_1).0) -> bb1;        // ERR E0507
+    }
+    bb1: {
+        _0 = const ();
+        return;
+    }
+}
+closure Poke(&i32) body poke;
+fn poke(&Poke) -> () {
+    bb0: {
+        (*(*_1).0) = const 1;                    // ERR E0594
+        _0 = const ();
+        return;
+    }
+}
+closure Pair(S, S) body pair;
+fn pair(Pair) -> () {
+    temp _2: ();
+    temp _3: &S;
+    bb0: {
+        _2 = drop_s(move _1.0) -> bb1;
+    }
+    bb1: {
+        drop(_1) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+closure Pair2(S, S) body pair2;
+fn pair2(Pair2) -> () {
+    temp _2: ();
+    temp _3: &S;
+    bb0: {
+        _2 = drop_s(move _1.0) -> bb1;
+    }
+    bb1: {
+        _3 = &_1.0;                              // ERR E0382
+        drop(_1) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn closure_copy_by_value() {
+    // A closure is Copy when its captures are (contract 4.1): passing a
+    // `&i32`-capturing one by value twice is fine, an `&mut i32` one
+    // E0382.
+    case_c(
+        "
+fn take_read(Read);
+fn take_inc(Inc);
+fn copy_twice() -> () {
+    user _1: i32;
+    user _2: Read;
+    temp _3: &i32;
+    temp _4: ();
+    bb0: {
+        _1 = const 1;
+        _3 = &_1;
+        _2 = Read(move _3);
+        _4 = take_read(move _2) -> bb1;
+    }
+    bb1: {
+        _4 = take_read(move _2) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+fn move_twice() -> () {
+    user mut _1: i32;
+    user _2: Inc;
+    temp _3: &mut i32;
+    temp _4: ();
+    bb0: {
+        _1 = const 1;
+        _3 = &mut _1;
+        _2 = Inc(move _3);
+        _4 = take_inc(move _2) -> bb1;
+    }
+    bb1: {
+        _4 = take_inc(move _2) -> bb2;           // ERR E0382
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}
+
+#[test]
+fn raw_pointer_comparison() {
+    // `x == y` on raw pointers relates both to a common type (rustc's MIR
+    // typeck, tests/ui/nll/type-check-pointer-comparisons): invariant
+    // slots must be equal, covariant ones needn't.
+    case_p(
+        "
+fn under_mut<'a, 'b>(*const &mut &'a i32, *const &mut &'b i32) -> () { // ERR reject
+    temp _3: bool;
+    bb0: {
+        _3 = Eq(copy _1, copy _2);
+        _0 = const ();
+        return;
+    }
+}
+fn mut_ptr<'a, 'b>(*mut &'a i32, *mut &'b i32) -> () { // ERR reject
+    temp _3: bool;
+    bb0: {
+        _3 = Ne(copy _1, copy _2);
+        _0 = const ();
+        return;
+    }
+}
+fn const_ptr<'a, 'b>(*const &'a i32, *const &'b i32) -> () {
+    temp _3: bool;
+    bb0: {
+        _3 = Eq(copy _1, copy _2);
+        _0 = const ();
+        return;
+    }
+}
+fn same<'a>(*mut &'a i32, *mut &'a i32) -> () {
+    temp _3: bool;
+    bb0: {
+        _3 = Lt(copy _1, copy _2);
+        _0 = const ();
+        return;
+    }
+}",
+    );
+}

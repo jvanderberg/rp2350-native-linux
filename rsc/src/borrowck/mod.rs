@@ -12,7 +12,10 @@
 //! 4. NLL-lite (5.2): outlives constraints, region values as point sets,
 //!    universal-region checks, loans in scope and access checks: E0499,
 //!    E0502, E0503, E0505, E0506, E0597, E0515, E0716 and "lifetime may not
-//!    live long enough" (`regions`, `loans`).
+//!    live long enough" (`regions`, `loans`); for closures (M6,
+//!    docs/rsc-m6-closures-borrowck.md 2 and 3), E0373, E0500, E0501 and
+//!    E0524 from the capture loans, with a closure body's own universal
+//!    relations accepted.
 //!
 //! Policy (plan 5): rejecting valid code is worse than missing an error.
 //! Whatever isn't modelled is accepted: unknown types drop constraints,

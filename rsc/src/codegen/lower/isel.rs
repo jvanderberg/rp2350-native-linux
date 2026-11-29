@@ -356,9 +356,20 @@ fn window(ls: &[Leaf], lo: u32, hi: u32) -> Lv {
         .collect()
 }
 
+/// Where a call goes: an IR callee, or a vtable slot (the vtable's
+/// register, the slot's byte offset).
+enum Tgt<'a> {
+    Callee(&'a Callee),
+    #[cfg_attr(not(test), allow(dead_code))]
+    Slot(V, u32),
+}
+
+/// A vtable's first method slot, after `{drop, size, align}` (plan 3.4).
+const VT_METHODS: u32 = 12;
+
 /// A struct, enum, tuple or array: its words may hold padding.
 fn is_agg(cx: &Cx, t: TyId) -> bool {
-    matches!(cx.tcx.kind(t), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..))
+    matches!(cx.tcx.kind(t), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..) | TyKind::Closure(..))
 }
 
 /// Select instructions for one body.
@@ -639,6 +650,8 @@ impl<'a, 't> Sel<'a, 't> {
                 }
                 let n = match self.cx.tcx.kind(t).clone() {
                     TyKind::Tuple(ts) => ts.len(),
+                    // an environment, as the tuple of its upvars
+                    TyKind::Closure(c, _) => self.cx.tcx.closures[c.0 as usize].upvars.len(),
                     TyKind::Adt(a, _) => {
                         let d = self.cx.tcx.adt(a);
                         if d.variants.len() != 1 {
@@ -2985,7 +2998,53 @@ impl<'a, 't> Sel<'a, 't> {
         if params.len() != args.len() {
             return Err(err("call: wrong argument count"));
         }
-        let abi = self.cx.abi(&params, ret, ext);
+        #[cfg(test)]
+        if let Callee::Fn(f) = func {
+            if let Some(&(_, k)) = self.cx.test_dyn.vcalls.iter().find(|v| v.0 == *f) {
+                return self.call_virtual(&args[0], k, &params[1..], ret, &args[1..], dest, target);
+            }
+            if self.cx.test_dyn.box_drop == Some(*f) {
+                let (d, vt) = self.reg2(&args[0])?;
+                self.drop_box_dyn(d, vt);
+                return match target {
+                    Some(b) => self.goto(b),
+                    None => Ok(()),
+                };
+            }
+        }
+        self.emit_call(&params, ret, ext, None, args, Tgt::Callee(func), dest, target)
+    }
+
+    /// A virtual call (plan 3.4): method `k` of the vtable of `recv`, a
+    /// `&dyn Trait` or `&mut dyn Trait` (data, vtable), called with the
+    /// data pointer as `self` and then `args`; `params` are the method's
+    /// parameters after `self`. The slot is loaded once the arguments
+    /// are in registers, as a fn pointer is: `ldr rX, [vt, #12 + 4k]`,
+    /// `blx rX`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    fn call_virtual(&mut self, recv: &Operand, k: u32, params: &[TyId], ret: TyId, args: &[Operand], dest: &Place, target: Option<Bb>) -> R<()> {
+        let (data, vt) = self.reg2(recv)?;
+        let u8t = self.cx.tcx.intern(TyKind::Int(IntTy::U8));
+        let mut ps = vec![self.cx.tcx.intern(TyKind::RawPtr(crate::ty::Mutbl::Not, u8t))];
+        ps.extend_from_slice(params);
+        self.emit_call(&ps, ret, false, Some(data), args, Tgt::Slot(vt, VT_METHODS + 4 * k), dest, target)
+    }
+
+    /// The drop of a `Box<dyn Trait>` (data, vtable): rsrt's
+    /// `rs_box_dyn_drop`, which runs the vtable's drop on the data (when
+    /// it has one), then frees it with the vtable's size and align.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn drop_box_dyn(&mut self, data: V, vt: V) {
+        self.rt_call("rs_box_dyn_drop", &[data, vt], 0);
+    }
+
+    /// A call with the signature (`params`, `ret`, `ext`): `self_v`, when
+    /// given, is the first parameter's one word (a virtual call's data
+    /// pointer) and `args` the rest.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_call(&mut self, params: &[TyId], ret: TyId, ext: bool, self_v: Option<V>, args: &[Operand], tgt: Tgt, dest: &Place, target: Option<Bb>) -> R<()> {
+        let abi = self.cx.abi(params, ret, ext);
         let dead = dest.proj.is_empty() && self.elided[dest.local.0 as usize];
         let mut regw: Vec<(u32, Option<V>)> = Vec::new();
         let mut stackw: Vec<(u32, V)> = Vec::new();
@@ -3005,8 +3064,17 @@ impl<'a, 't> Sel<'a, 't> {
             };
             regw.push((0, Some(a)));
         }
+        let first = self_v.is_some() as usize;
+        if let Some(v) = self_v {
+            for loc in &abi.args[0] {
+                match *loc {
+                    WLoc::Reg(r) => regw.push((r as u32, Some(v))),
+                    WLoc::Stack(so) => stackw.push((so, v)),
+                }
+            }
+        }
         for (i, op) in args.iter().enumerate() {
-            let locs = &abi.args[i];
+            let locs = &abi.args[i + first];
             if locs.is_empty() {
                 continue;
             }
@@ -3057,15 +3125,20 @@ impl<'a, 't> Sel<'a, 't> {
                 }
             }
         }
-        let to = match func {
-            Callee::Fn(f) => To::Sym(self.cx.fn_sym(*f)?),
-            Callee::Ptr(op) => match op {
+        let to = match tgt {
+            Tgt::Callee(Callee::Fn(f)) => To::Sym(self.cx.fn_sym(*f)?),
+            Tgt::Callee(Callee::Ptr(op)) => match op {
                 Operand::Const(Const { kind: ConstKind::FnAddr(f), .. }) => {
                     To::Sym(self.cx.fn_sym(*f)?)
                 }
                 _ => To::R(self.reg(op)?),
             },
-            Callee::Generic(..) | Callee::Trait(..) => return Err(err("a generic call reached codegen")),
+            Tgt::Callee(Callee::Generic(..) | Callee::Trait(..)) => return Err(err("a generic call reached codegen")),
+            Tgt::Slot(vt, off) => {
+                let r = self.v();
+                self.push(I::Ld { m: Mem::W, rt: r, base: Base::R(vt), off: off as i32 });
+                To::R(r)
+            }
         };
         for (so, v) in stackw {
             self.push(I::St { m: Mem::W, rt: v, base: Base::Out, off: so as i32 });
