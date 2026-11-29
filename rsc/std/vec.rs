@@ -310,20 +310,9 @@ impl<T: Clone> Clone for Vec<T> {
 }
 
 impl<T: PartialEq> PartialEq for Vec<T> {
-    /// Lengths first, then element by element through the elements' `ne`
-    /// (as rustc's, for `==` and `!=` both).
+    /// Lengths first, then element by element (the slices').
     fn eq(&self, other: &Vec<T>) -> bool {
-        if self.len != other.len {
-            return false;
-        }
-        let mut i = 0;
-        while i < self.len {
-            if unsafe { *self.at(i) != *other.at(i) } {
-                return false;
-            }
-            i += 1;
-        }
-        true
+        self.as_slice() == other.as_slice()
     }
 }
 

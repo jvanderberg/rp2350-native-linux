@@ -35,7 +35,7 @@ pub fn build_eq(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId) -> Body 
     let no = b.new_block();
     let x = proj(&Place::local(a), Proj::Deref);
     let y = proj(&Place::local(c), Proj::Deref);
-    b.eq_inline(x, y, ty, no, true, sp);
+    b.eq_inline(x, y, ty, no, true, false, sp);
     let done = b.new_block();
     b.assign(Place::local(RETURN_PLACE), Rvalue::Use(b.c_bool(true)), sp);
     b.goto(done, sp);
@@ -50,11 +50,11 @@ pub fn build_eq(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId) -> Body 
 
 impl<'a> B<'a> {
     /// `x == y` (both of type `ty`): `PartialEq::eq`, a user impl's or
-    /// the compiler-known `rs.eq.N`.
-    pub fn eq_call(&mut self, x: Place, y: Place, ty: TyId, span: Sp) -> Local {
+    /// the compiler-known `rs.eq.N`; `ne`: `x != y` by `PartialEq::ne`.
+    pub fn eq_call(&mut self, x: Place, y: Place, ty: TyId, ne: bool, span: Sp) -> Local {
         let c = match self.s.peq_trait {
             Some(tr) => {
-                let decl = self.s.traits[tr as usize].items[0].decl;
+                let decl = self.s.traits[tr as usize].items[ne as usize].decl;
                 self.s.callee(decl, alloc::vec![ty, ty])
             }
             None => Callee::Fn(eq_fn(self.s, ty)),
@@ -83,8 +83,13 @@ impl<'a> B<'a> {
 
     /// Compares the places `x` and `y` of type `ty`, going to `no` if they
     /// differ and on in the current block if equal. `top`: the ADT itself
-    /// is compared here (not by a call to its own `rs.eq.N`).
-    fn eq_inline(&mut self, x: Place, y: Place, ty: TyId, no: Bb, top: bool, span: Sp) {
+    /// is compared here (not by a call to its own `rs.eq.N`). `ne`: they
+    /// differ by `!=`, as rustc's std has it (bug 18): an array's or a
+    /// slice's elements by their `ne` (`!any(x != y)`, for `==` and `!=`
+    /// both), a tuple's fields and a reference's target as the tuple or
+    /// reference is, an ADT by its `PartialEq::ne` (a user impl's may
+    /// disagree with its `eq`; a derived or std one's is `!eq`).
+    fn eq_inline(&mut self, x: Place, y: Place, ty: TyId, no: Bb, top: bool, ne: bool, span: Sp) {
         let p = self.s.p;
         match self.s.tcx.kind(ty).clone() {
             TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::RawPtr(..) | TyKind::FnPtr(..) => {
@@ -97,7 +102,7 @@ impl<'a> B<'a> {
                     let r = self.call(f, alloc::vec![Operand::Copy(x), Operand::Copy(y)], span);
                     self.unless(r, no, span);
                 } else {
-                    self.eq_inline(proj(&x, Proj::Deref), proj(&y, Proj::Deref), inner, no, false, span);
+                    self.eq_inline(proj(&x, Proj::Deref), proj(&y, Proj::Deref), inner, no, false, ne, span);
                 }
             }
             TyKind::Str => {
@@ -110,7 +115,7 @@ impl<'a> B<'a> {
             }
             TyKind::Tuple(ts) => {
                 for (i, &t) in ts.iter().enumerate() {
-                    self.eq_inline(proj(&x, Proj::Field(i as u32)), proj(&y, Proj::Field(i as u32)), t, no, false, span);
+                    self.eq_inline(proj(&x, Proj::Field(i as u32)), proj(&y, Proj::Field(i as u32)), t, no, false, ne, span);
                 }
             }
             TyKind::Array(el, n) => {
@@ -128,8 +133,8 @@ impl<'a> B<'a> {
             }
             TyKind::Adt(a, args) if top => self.eq_adt(x, y, a, &args, no, span),
             TyKind::Adt(..) => {
-                let r = self.eq_call(x, y, ty, span);
-                self.unless(r, no, span);
+                let r = self.eq_call(x, y, ty, ne, span);
+                if ne { self.if_set(r, no, span) } else { self.unless(r, no, span) }
             }
             _ => {}
         }
@@ -148,7 +153,7 @@ impl<'a> B<'a> {
         let out = self.new_block();
         self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(more)), targets: alloc::vec![(0, out)], otherwise: body }, span);
         self.cur = body;
-        self.eq_inline(proj(&x, Proj::Index(i)), proj(&y, Proj::Index(i)), el, no, false, span);
+        self.eq_inline(proj(&x, Proj::Index(i)), proj(&y, Proj::Index(i)), el, no, false, true, span);
         self.assign(Place::local(i), Rvalue::BinOp(BinOp::Add, Operand::Copy(Place::local(i)), self.c_usize(1)), span);
         self.goto(head, span);
         self.cur = out;
@@ -165,7 +170,7 @@ impl<'a> B<'a> {
             let n = shapes.first().map(|s| s.1).unwrap_or(0);
             for i in 0..n as u32 {
                 let ft = self.s.tcx.field_ty(a, args, 0, i);
-                self.eq_inline(proj(&x, Proj::Field(i)), proj(&y, Proj::Field(i)), ft, no, false, span);
+                self.eq_inline(proj(&x, Proj::Field(i)), proj(&y, Proj::Field(i)), ft, no, false, false, span);
             }
             return;
         }
@@ -197,7 +202,7 @@ impl<'a> B<'a> {
             let vy = proj(&y, Proj::Downcast(v));
             for i in 0..n as u32 {
                 let ft = self.s.tcx.field_ty(a, args, v, i);
-                self.eq_inline(proj(&vx, Proj::Field(i)), proj(&vy, Proj::Field(i)), ft, no, false, span);
+                self.eq_inline(proj(&vx, Proj::Field(i)), proj(&vy, Proj::Field(i)), ft, no, false, false, span);
             }
             self.goto(join, span);
         }
