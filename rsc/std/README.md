@@ -24,6 +24,9 @@ implicit prelude. rsc embeds `std/*.rs` and never reads `host/`. Owner: workstre
 | `slice.rs` | `SliceExt<T>` for `[T]`: `first`, `last`, `first_mut`, `last_mut`, `get`, `get_mut`, `swap`, `reverse`, `split_at`, `sort_by`, `sort_by_key`, `iter`, `iter_mut` (`std::slice::{Iter, IterMut}`, rustc's (ptr, end) pairs, and IntoIterator for `&[T]`, `&mut [T]`). `SliceCopyExt<T>` (`T: Copy`): `to_vec`, `fill`, `copy_from_slice` |
 | `num.rs` | `FromStr` for the ints and `ParseIntError`; 3.6's integer methods: `IntExt` (all ten types: `pow`, `abs_diff`, the `checked_`/`wrapping_`/`saturating_`/`overflowing_` add, sub and mul, `checked_div`, `checked_rem`, `div_euclid`, `rem_euclid`, `count_ones`, `leading_zeros`, `trailing_zeros`), `SignedExt` (`abs`, `signum`, `is_positive`, `is_negative`), `UnsignedExt` (`is_power_of_two`), one body each over a u64 "raw" form; `FloatExt` for f32 and f64 (`abs`, `min`, `max` as libm's fmin/fmax, `floor`, `ceil`, `round`, `trunc` on the bits, `signum`, `is_nan`, `powi` as compiler-rt's); overflow and divide panics with rustc's messages |
 | `str.rs` | `StrExt` for `str`: `is_char_boundary`, `starts_with`, `ends_with`, `find`, `contains`, `trim`, `trim_start`, `trim_end`, `eq_ignore_ascii_case`, `to_ascii_uppercase`, `to_ascii_lowercase`, `repeat`, `to_owned` (`&str` patterns only); UTF-8 helpers. `CharExt` for `char` (3.6): `is_digit`, `to_digit`, `from_digit`, `is_alphabetic`, `is_numeric`, `is_alphanumeric`, `is_whitespace`, `is_uppercase`, `is_lowercase` (rustc 1.97's Unicode tables, as runs), the `is_ascii_*` family, `to_ascii_uppercase`/`lowercase`, `len_utf8` |
+| `io.rs` | `Error` (`from_raw_os_error`, `raw_os_error`, `kind`, `From<ErrorKind>`, Display and Debug as rustc's), `ErrorKind` (rustc 1.97's 42 variants and Linux errno mapping), `Result<T>`; `Read` (`read`, `read_to_end`, `read_to_string`), `BufRead` (`fill_buf`, `consume`, `read_until`, `read_line`, `lines`), `Write` (`write`, `flush`, `write_all`), each also for `&mut` (core's forwards); Read and BufRead for `&[u8]`, Write for `Vec<u8>`; `Lines`; `stdin()` (`Stdin`: `read_line`, `lines`, `lock`; `StdinLock`), `stdout()` (`Stdout`, `lock`, `StdoutLock`), `stderr()`; `BufReader` (8 KiB), `BufWriter` (8 KiB, flushes on drop); `read_to_string(r)`; `FmtAdapter` for contract 3.5.3's `write!` hook |
+| `fs.rs` | `File` (`open`, `create`, Read, Write, Drop closes), `read_to_string`, `read`, `write`, `remove_file`; paths take `P: AsPath` (`&str`, `String`, `&String`) and contents `C: AsBytes` (`&str`, `String`, `&String`, `&[u8]`, `Vec<u8>`, `&Vec<u8>`); a NUL in a path is rustc's InvalidInput, without a call |
+| `env.rs` | `args()`: `Args`, an Iterator (DoubleEnded, ExactSize) of `String`s; one that isn't UTF-8 panics as rustc's |
 | `prelude.rs` | `Box`, `Vec`, `String`, `Option`/`Some`/`None`, `Result`/`Ok`/`Err`, `drop`, `ToString`, the extension traits |
 | `host/` | rustc only, never embedded: `lib.rs` (the `stdlite` crate root, core's trait modules, `vec!` as rsc lowers it, and `format!` into std-lite's String), `intrinsics.rs` (the shim), `fmt.rs` (core::fmt), `impls.rs` (host trait impls, String as `format!`'s sink) |
 
@@ -67,6 +70,12 @@ Zip's calls over side kinds, lengths and consumers). Known differences:
 - `impl Iterator for &mut I` is over `I: Iterator`, not core's `I:
   Iterator + ?Sized`: it passes on TrustedLen through `I::__rsc_spec()`,
   which needs `I: Sized`, and rsc has no unsized iterators.
+- No `Path`/`PathBuf` (rsc has no custom DSTs): fs's paths take std's
+  `AsPath`, so a user's own `P: AsRef<Path>` bound is "not supported"; and
+  no arrays as fs::write contents (`AsBytes for [u8; N]` needs const
+  generics, G3).
+- `write!`/`writeln!` into an io::Write needs contract 3.5.3's hook
+  (FmtAdapter is ready for it); until then rsc reports it not supported.
 - A panic inside std-lite (a sum's overflow, `map[&k]` without the key,
   `step_by(0)`) reports std-lite's location, where rustc's is in core.
 - Not yet, for rsc gaps (docs/rsc-m6-plan.md's G-numbers, marked at each

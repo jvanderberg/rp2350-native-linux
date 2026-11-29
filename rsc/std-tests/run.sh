@@ -32,6 +32,16 @@ R=$(dirname "$D")
 REPO=$(dirname "$R")
 TC=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$REPO/rust-toolchain.toml")
 W=$R/target/std-tests
+# run_in EXE OUT ERR: $W/EXE with $inp on stdin and the args in ra, in a
+# fresh directory under $W; its status
+run_in() {
+	local c s
+	c=$(mktemp -d "$W/cwd.XXXXXX")
+	(cd "$c" && "$W/$1" ${ra[@]+"${ra[@]}"} >"$W/$2" 2>"$W/$3" <"$inp")
+	s=$?
+	rm -rf "$c"
+	return $s
+}
 bless=0 keep=0 all=0 names=()
 for a in "$@"; do
 	case $a in
@@ -105,12 +115,18 @@ static STDLITE_INIT: extern "C" fn() = stdlite_init;
 WRAP
 	why=
 	only=0
+	# inputs, as the harness's (docs/rsc-m6-plan.md 3.5.6): NAME.stdin
+	# and "//@ run-args:"; each run in a fresh directory
+	inp=/dev/null
+	[[ -f $dir/$n.stdin ]] && inp=$dir/$n.stdin
+	ra=()
+	read -ra ra <<<"$(sed -n 's,^//@ run-args: *,,p' "$src")" || true
 	grep -q '^//@ std-lite: oracle-only' "$src" && only=1
 	if ! "${RUSTC[@]}" -A warnings -o "$W/$n.oracle" "$src" 2>"$W/$n.oracle.cc"; then
 		why="the oracle doesn't build"; cat "$W/$n.oracle.cc" >&2
 	elif [[ $only -eq 1 ]]; then
 		set +e
-		(cd "$W" && "./$n.oracle" >"$n.o.out" 2>"$n.o.err"); os=$?
+		run_in "$n.oracle" "$n.o.out" "$n.o.err"; os=$?
 		set -e
 		oo=$(outcome "$W/$n.o.err" $os)
 		if [[ $bless -eq 1 ]]; then
@@ -124,8 +140,8 @@ WRAP
 		why="the candidate doesn't build"; cat "$W/$n.cand.cc" >&2
 	else
 		set +e
-		(cd "$W" && "./$n.oracle" >"$n.o.out" 2>"$n.o.err"); os=$?
-		(cd "$W" && "./$n.cand" >"$n.c.out" 2>"$n.c.err"); cs=$?
+		run_in "$n.oracle" "$n.o.out" "$n.o.err"; os=$?
+		run_in "$n.cand" "$n.c.out" "$n.c.err"; cs=$?
 		set -e
 		oo=$(outcome "$W/$n.o.err" $os)
 		co=$(outcome "$W/$n.c.err" $cs)

@@ -1,0 +1,11 @@
+read_line 11 "first line\n"
+4 lines until the blank one: ["alpha", "beta", "gamma"]
+rest "tail one\ntail two"
+at EOF 0 ""
+[one][two][three]
+4 [97, 98, 99, 100] [101, 102]
+[101, 102] true
+locked 1
+2-3
+0 1 4 
+done

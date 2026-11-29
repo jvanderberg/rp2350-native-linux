@@ -26,6 +26,18 @@ fn capacity_overflow() -> ! {
     panic!("capacity overflow")
 }
 
+/// `[T; N]`'s by-value IntoIterator (S's G3a: a `vec::IntoIter`): a Vec of
+/// the `n` items at `p`, moved out (the caller doesn't drop the array).
+#[doc(hidden)]
+pub unsafe fn __from_array<T>(p: *const T, n: usize) -> Vec<T> {
+    let mut v = Vec::with_capacity(n);
+    for i in 0..n {
+        unsafe { ptr_write(ptr_add(v.ptr, i), ptr_read(ptr_add(p as *mut T, i) as *const T)) };
+    }
+    v.len = n;
+    v
+}
+
 impl<T> Vec<T> {
     pub fn new() -> Vec<T> {
         let cap = if size_of::<T>() == 0 { usize::MAX } else { 0 };
