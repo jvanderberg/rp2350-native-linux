@@ -156,6 +156,21 @@ program's structs, called as methods, `Val::val(&x)` and
 trait `Make` with an associated fn called as `T::make`, `u8::make` and
 `build::<Pair<u16>>(n)`.
 
+`--clone` (with `--drop`): most Drop types are Clone, derived or by a
+hand-written impl that prints `clone NAME` (and adds 1000 to a D's id,
+so the drops show which copy went); `P.clone()` of any readable place
+(locals, fields, through references) and, with `--m5`, a generic
+`dup<T: Clone>(&P)`, wherever a Drop value is made.
+
+`--eq`: some value structs get a hand-written `impl PartialEq` whose
+`eq` compares the first fields and whose overriding `ne` compares the
+last (so calling the wrong one shows), types without floats are `Eq`
+(derived, `impl Eq for S {}`, and `Pair<T>`'s conditional one), some
+structs have `impl PartialEq<T>` for their first field's type
+(`s == 5`), `PartialEq::eq(&a, &b)` and `PartialEq::ne`, with `--m5`
+generic `same<T: PartialEq>` and `differ<T: Eq>`, and with `--drop`
+`==` on Drop types deriving `PartialEq`.
+
 Hand-reduced reproducers, where the reducer's `min.rs` still carries
 noise, are `repro.rs` beside it, with a comment saying what differs.
 `fuzz.sh --no-known --check found/*/repro.rs` reruns them all.
