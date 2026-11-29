@@ -2669,6 +2669,9 @@ impl<'a> Ck<'a> {
                         }
                     }
                     self.pat_top(pat, t, els.is_some());
+                    if let Some(i) = init {
+                        self.ref_mut_on(pat, i);
+                    }
                     if init.is_none() && els.is_some() {
                         self.err(st.sp, "", String::from("`let...else` needs an initializer"));
                     }
@@ -2724,6 +2727,23 @@ impl<'a> Ck<'a> {
         t
     }
 
+    /// A `ref mut` binding of `pat` (not under a `&` pattern) borrows
+    /// place `scrut` mutably: `let (ref mut a, _) = **v` is `deref_mut`.
+    fn ref_mut_on(&mut self, pat: PatId, scrut: ExprId) {
+        fn has(ast: &Ast, p: PatId) -> bool {
+            match ast[p].kind {
+                PatKind::Ident { by_ref, mutbl, sub, .. } => by_ref && mutbl == ast::Mutability::Mut || sub.is_some_and(|x| has(ast, x)),
+                PatKind::TupleStruct(_, l) | PatKind::Tuple(l) | PatKind::Slice(l) | PatKind::Or(l) => ast.list(l).iter().any(|&x| has(ast, x)),
+                PatKind::Struct(_, fs, _) => ast.list(fs).iter().any(|f| has(ast, f.pat)),
+                PatKind::Paren(x) => has(ast, x),
+                _ => false,
+            }
+        }
+        if has(self.ast, pat) && is_place(self.ast, scrut) {
+            self.mark_mut(scrut);
+        }
+    }
+
     /// An `if`/`while` condition: a bool, or `let` (chains with `&&`).
     fn cond(&mut self, c: ExprId) {
         let p = self.s.p;
@@ -2731,6 +2751,7 @@ impl<'a> Ck<'a> {
             ExprKind::Let(pat, scrut) => {
                 let t = self.expr(scrut, None);
                 self.pat_top(pat, t, true);
+                self.ref_mut_on(pat, scrut);
                 self.t.ty[c.index()] = p.bool_;
             }
             ExprKind::Binary(AB::And, a, b) if self.has_let(c) => {
@@ -2767,6 +2788,7 @@ impl<'a> Ck<'a> {
         for arm in arms.iter() {
             let mark = self.locals.len();
             self.pat_top(arm.pat, st, true);
+            self.ref_mut_on(arm.pat, scrut);
             if let Some(g) = arm.guard {
                 self.cond(g);
             }
