@@ -29,7 +29,9 @@ another branch's build.
 Known bugs: `KNOWN` in fuzz.py lists reported, unfixed bugs common
 enough to hide others (name, class, signature regex), and gen.py stops
 generating their triggers unless `--known-triggers`. Both are retired
-when the fix is merged. Not yet in rsc's std,
+when the fix is merged. Now: bug 14 (rsc can't infer `None`/`Ok(x)` through a
+From impl): no `impl From<T>` with T an Option or Result (or holding
+one). Not yet in rsc's std,
 so made only with `--known-triggers`: `f32::max`/`min`.
 
 ## How a batch runs

@@ -237,7 +237,7 @@ class Gen:
         self.clone = clone  # Clone on the Drop types: derived or by hand, `.clone()`, `dup<T: Clone>`
         self.clonable = set()  # names of the Drop types that are Clone
         self.clone_impl = set()  # ... with a hand-written impl (it prints, and the id goes up 1000)
-        self.qpath = qpath  # <T as Trait>::f (rsc: "a qualified path is not supported")
+        self.qpath = True  # <T as Trait>::f, with --m5 (supported since ef40308; the flag stays, a no-op)
         self.nest = 0  # expr calls in progress
         self.known_triggers = known_triggers  # generate what triggers the reported, unfixed bugs
         self.drop = random.Random(seed ^ 0x5eed).random() < 0.5 if drop is None else drop
@@ -488,8 +488,23 @@ class Gen:
                     self.default_types.add(name)
                     changed = True
         for name in sorted(self.p.structs):
-            if cr.random() < 0.5:
-                self.from_impls[name] = self.p.structs[name][1][0][1]
+            ft = self.p.structs[name][1][0][1]
+            # bug 14: rsc can't infer `None`/`Ok(x)` through a From impl (`let s: S = None.into();`)
+            if cr.random() < 0.5 and (self.known_triggers or not self.needs_infer(ft)):
+                self.from_impls[name] = ft
+
+    def needs_infer(self, t):
+        """t's literals can leave a type to infer (None, Ok(x), Err(e))."""
+        if isinstance(t, str):
+            return False
+        k = kind(t)
+        if k in ("opt", "res"):
+            return True
+        if k == "tup":
+            return any(self.needs_infer(x) for x in t[1:])
+        if k in ("arr", "pair"):
+            return self.needs_infer(t[1])
+        return False
 
     def is_default(self, t):
         if isinstance(t, str):
@@ -1582,9 +1597,6 @@ fn build<T: Make + Val>(n: u32) -> i64 {
 
     def enum_lit(self, t, env, ctx):
         vs = self.p.enums[t[1]]
-        if self.const_mode:
-            # rsc: "an enum struct variant in a constant is not supported" (planned)
-            vs = [v for v in vs if v[1] != "rec"]
         vname, vk, payload = self.pick(vs)
         if vk == "unit":
             return "%s::%s" % (t[1], vname)
