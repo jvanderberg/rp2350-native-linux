@@ -189,6 +189,8 @@ enum Value {
 enum Ck {
     Ovf(u32),
     Bounds(V, V),
+    /// a constant length: made in the cold block, not kept live
+    BoundsK(V, u32),
 }
 
 struct Cold {
@@ -2559,9 +2561,19 @@ impl<'a, 't> Sel<'a, 't> {
                 if let AssertKind::Bounds { len, index } = msg {
                     if *op == BinOp::Lt && expected && same(a, index) && same(b, len) && l.size <= 4 {
                         let ra = self.reg(a)?;
-                        let rb = self.reg(b)?;
-                        let cold = self.cold_bounds(ra, rb, span);
-                        self.push(I::Test { op: Test::Cmp, rn: ra, b: B2::R(rb) });
+                        let (cold, rb) = match self.imm_of(b).filter(|&n| enc::test_imm_ok(Test::Cmp, n)) {
+                            Some(n) => {
+                                let loc = self.loc_of(span);
+                                let lab = self.f.lab();
+                                self.cold.push(Cold { lab, kind: Ck::BoundsK(ra, n), loc });
+                                (lab, B2::Imm(n))
+                            }
+                            None => {
+                                let rb = self.reg(b)?;
+                                (self.cold_bounds(ra, rb, span), B2::R(rb))
+                            }
+                        };
+                        self.push(I::Test { op: Test::Cmp, rn: ra, b: rb });
                         self.push(I::Bc(Cond::Hs, cold));
                         if copy && !self.elided[p.local.0 as usize] {
                             let o = self.v();
@@ -2884,6 +2896,12 @@ impl<'a, 't> Sel<'a, 't> {
                 Ck::Bounds(i, l) => {
                     self.push(I::Copy { rd: V(0), rs: i });
                     self.push(I::Copy { rd: V(1), rs: l });
+                    self.push(I::Addr { rd: V(2), a: AddrK::Loc(c.loc.0, c.loc.1) });
+                    self.push(I::Call { to: To::Ext("rs_panic_bounds"), uses: 0b111, noret: true });
+                }
+                Ck::BoundsK(i, n) => {
+                    self.push(I::Copy { rd: V(0), rs: i });
+                    self.push(I::Imm { rd: V(1), v: n });
                     self.push(I::Addr { rd: V(2), a: AddrK::Loc(c.loc.0, c.loc.1) });
                     self.push(I::Call { to: To::Ext("rs_panic_bounds"), uses: 0b111, noret: true });
                 }
