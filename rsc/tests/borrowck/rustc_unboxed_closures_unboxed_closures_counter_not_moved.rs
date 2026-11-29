@@ -1,0 +1,30 @@
+//@ milestone: M6
+//@ expect: accept
+// From rustc's tests/ui/unboxed-closures/unboxed-closures-counter-not-moved.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
+// with its //@ directives and //~ annotations removed.
+// Test that we mutate a counter on the stack only when we expect to.
+
+fn call<F>(f: F) where F : FnOnce() {
+    f();
+}
+
+fn main() {
+    let y = vec![format!("Hello"), format!("World")];
+    let mut counter = 22_u32;
+
+    call(|| {
+        // Move `y`, but do not move `counter`, even though it is read
+        // by value (note that it is also mutated).
+        for item in y {
+            let v = counter;
+            counter += v;
+        }
+    });
+    assert_eq!(counter, 88);
+
+    call(move || {
+        // this mutates a moved copy, and hence doesn't affect original
+        counter += 1;
+    });
+    assert_eq!(counter, 88);
+}

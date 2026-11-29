@@ -394,6 +394,36 @@ impl Sema {
         false
     }
 
+    /// Whether the impl with header `xs` (self type, trait arguments),
+    /// `nx` parameters and `bx` bounds can't apply at header `ys` (G25,
+    /// rustc's negative reasoning in coherence): a bound fails at `ys`'s
+    /// concrete types, and no other crate could add that impl (its trait
+    /// or its type is this crate's, or it's an Fn trait, #[fundamental]).
+    pub fn excludes(&mut self, xs: &[TyId], nx: u32, bx: &[Bound], ys: &[TyId]) -> bool {
+        let mut binds = alloc::vec![None; nx as usize];
+        if !match_all(&self.tcx, xs, ys, &mut binds) {
+            return false;
+        }
+        let iargs: Vec<TyId> = binds.iter().enumerate().map(|(k, b)| b.unwrap_or_else(|| self.tcx.intern(TyKind::Param(HOLE + k as u32)))).collect();
+        for b in bx {
+            if b.tr == COPY {
+                continue;
+            }
+            let d = self.traits[b.tr as usize].declared as usize;
+            let bt = self.tcx.subst(b.ty, &iargs);
+            let ba: Vec<TyId> = b.args[..d.min(b.args.len())].iter().map(|&t| self.tcx.subst(t, &iargs)).collect();
+            if any_param(&self.tcx, bt, &|_| true) || ba.iter().any(|&t| any_param(&self.tcx, t, &|_| true)) {
+                continue;
+            }
+            let local = |f: FileId| f == FileId(0) || self.mod_files.iter().any(|m| m.2 == f);
+            let mine = local(self.traits[b.tr as usize].file) || matches!(*self.tcx.kind(bt), TyKind::Adt(a, _) if local(self.tcx.adt(a).file)) || self.fn_kind(b.tr).is_some();
+            if mine && self.select(bt, b.tr, &ba, &[], 0).is_none() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The signature of `ty` as an implementor of the Fn trait of kind
     /// `b`: a closure of kind K <= b, a fn item or pointer, or `&F` (F:
     /// Fn) and `&mut F` (F: FnMut; not as Fn), std's blanket impls.
@@ -444,10 +474,12 @@ impl Sema {
             if has_hole(&self.tcx, bt) || pre.iter().any(|&t| has_hole(&self.tcx, t)) {
                 continue;
             }
+            // `Item = T`, and through a pattern (G26: Copied's `Item = &'a
+            // T`, FilterMap's `F: FnMut(I::Item) -> Option<B>`)
             for (k, &a) in b.args.iter().enumerate().skip(d) {
-                if let TyKind::Param(p) = *self.tcx.kind(a) {
-                    if binds.get(p as usize) == Some(&None) {
-                        binds[p as usize] = self.project_depth(bt, b.tr, &pre, k, env, depth + 1);
+                if any_param(&self.tcx, a, &|p| binds.get(p as usize) == Some(&None)) {
+                    if let Some(v) = self.project_depth(bt, b.tr, &pre, k, env, depth + 1) {
+                        match_ty(&self.tcx, a, v, binds);
                     }
                 }
             }

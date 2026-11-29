@@ -1921,7 +1921,9 @@ fn std_lang_ids_round_trip() {
     // (but spec_adt, made when a body needs it; and contract 3.2's, 30..35,
     // until std has std::iter: then only when std has it)
     let has_iter = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/std/iter.rs")).exists();
-    assert!(ids.iter().enumerate().all(|(i, x)| x.is_some() || i == 20 || (30..35).contains(&i) && !has_iter), "{:?}", ids);
+    // (and 3.5.3's io::Write and FmtAdapter, 37 and 38, until std::io)
+    let has_io = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/std/io.rs")).exists();
+    assert!(ids.iter().enumerate().all(|(i, x)| x.is_some() || i == 20 || (30..35).contains(&i) && !has_iter || (37..39).contains(&i) && !has_io), "{:?}", ids);
     let mut t = Sema::new(opts(), Interner::new());
     t.set_lang_ids(ids);
     assert_eq!(t.lang_ids(), ids);
@@ -2285,4 +2287,162 @@ fn type_alias_errors() {
 fn into_iter_as_argument() {
     let src = "fn sum_iter<I: Iterator<Item = i32>>(it: I) -> i32 { let mut s = 0; for x in it { s += x; } s }\nfn main() { let v = vec![1, 2]; let _ = sum_iter(v.clone().into_iter()); }";
     assert!(codes(src).is_empty(), "{:?}", codes(src));
+}
+
+/// G22: a bound on a struct's or enum's parameter, checked where a value
+/// is built (Copy too); a closure field's signature from the bound; a
+/// Drop impl may repeat the bounds.
+#[test]
+fn adt_param_bounds() {
+    let b = "struct B<F: Fn(i32) -> i32> { f: F }\nstruct C<T: Copy>(T);\nenum E<T: Clone> { A(T), N }\n";
+    let ok = [
+        "fn main() { let b = B { f: |x| x + 1 }; let _ = (b.f)(1); let _ = C(1u8); let _: E<u8> = E::N; }",
+        "struct W<I: Iterator>(I);\nimpl<I: Iterator> Drop for W<I> { fn drop(&mut self) {} }\nfn main() { let _ = W(0..2); }",
+    ];
+    for s in ok {
+        let src = cat(&[b, s]);
+        assert!(codes(&src).is_empty(), "{}: {:?}", s, codes(&src));
+    }
+    let bad = [
+        "fn main() { let _ = B { f: 5 }; }",
+        "fn main() { let _ = C(String::new()); }",
+        "struct S;\nfn main() { let _ = E::A(S); }",
+        "struct W<I: Iterator>(I);\nimpl<I: Iterator + Clone> Drop for W<I> { fn drop(&mut self) {} }\nfn main() {}",
+    ];
+    for s in bad {
+        let src = cat(&[b, s]);
+        let c = codes(&src);
+        assert!(c.iter().any(|x| x == "E0277" || x == "E0367"), "{}: {:?}", s, c);
+    }
+}
+
+/// G24: a reference to a raw pointer without `as`, and `*mut` to
+/// `*const`; never `&T` or `*const T` to `*mut T`.
+#[test]
+fn ref_to_ptr_coercion() {
+    let ok = "fn f(_: *mut u8, _: *const u8) {}\nfn main() { let mut x = 1u8; let r = &mut x; f(r, r); let p: *mut u8 = r; let _: *const u8 = p; let _: *const u8 = &x; }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    for s in ["fn main() { let x = 1u8; let _: *mut u8 = &x; }", "fn main() { let x = 1u8; let p: *const u8 = &x; let _: *mut u8 = p; }"] {
+        assert_eq!(codes(s), ["E0308"], "{}", s);
+    }
+}
+
+/// G25 (L): a blanket impl beside a direct one doesn't overlap when its
+/// bound fails at the direct one's type and no other crate could add the
+/// impl (a local trait or type, an Fn trait); `T: Copy` beside char does.
+#[test]
+fn coherence_negative_bounds() {
+    let ok = [
+        "trait Pat { fn hit(&mut self, c: char) -> bool; }\nimpl Pat for char { fn hit(&mut self, c: char) -> bool { *self == c } }\nimpl<F: FnMut(char) -> bool> Pat for F { fn hit(&mut self, c: char) -> bool { self(c) } }\nfn main() {}",
+        "trait Tr {} trait Other {} impl Tr for char {} impl<T: Other> Tr for T {}\nfn main() {}",
+        "trait Tr {} impl Tr for char {} impl<F: Fn()> Tr for F {}\nfn main() {}",
+        "struct S;\ntrait Tr {} impl<T: Clone> Tr for T {} impl Tr for S {}\nfn main() {}",
+    ];
+    for s in ok {
+        assert!(codes(s).is_empty(), "{}: {:?}", s, codes(s));
+    }
+    let bad = [
+        "trait Tr {} impl Tr for char {} impl<T: Copy> Tr for T {}\nfn main() {}",
+        "trait Tr {} trait Other {} impl Other for char {} impl Tr for char {} impl<T: Other> Tr for T {}\nfn main() {}",
+        "#[derive(Clone)] struct S;\ntrait Tr {} impl<T: Clone> Tr for T {} impl Tr for S {}\nfn main() {}",
+    ];
+    for s in bad {
+        assert_eq!(codes(s), ["E0119"], "{}", s);
+    }
+}
+
+/// Contract 3.5.3's stand-in std::io (a unit test's own `mod io`, bound
+/// as std's would be): Write, FmtAdapter (no `W: Write` on the struct).
+const IO_STUB: &str = "mod io {
+    use std::fmt;
+    pub struct Error { pub code: i32 }
+    pub type Result<T> = core::result::Result<T, Error>;
+    pub trait Write {
+        fn write(&mut self, buf: &[u8]) -> Result<usize>;
+        fn write_all(&mut self, buf: &[u8]) -> Result<()> { match self.write(buf) { Ok(_) => Ok(()), Err(e) => Err(e) } }
+    }
+    pub struct FmtAdapter<'a, W> { inner: &'a mut W, error: Option<Error> }
+    impl<'a, W: Write> FmtAdapter<'a, W> {
+        pub fn new(inner: &'a mut W) -> Self { FmtAdapter { inner, error: None } }
+        pub fn finish(self, r: fmt::Result) -> Result<()> {
+            match self.error {
+                Some(e) => Err(e),
+                None => match r { Ok(()) => Ok(()), Err(_) => panic!(\"a formatting trait implementation returned an error when the underlying stream did not\") },
+            }
+        }
+    }
+    impl<'a, W: Write> fmt::Write for FmtAdapter<'a, W> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            match self.inner.write_all(s.as_bytes()) {
+                Ok(()) => Ok(()),
+                Err(e) => { if self.error.is_none() { self.error = Some(e); } Err(fmt::Error) }
+            }
+        }
+    }
+}
+struct Buf(Vec<u8>);
+impl io::Write for Buf {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> { let mut i = 0; while i < b.len() { self.0.push(b[i]); i += 1; } Ok(b.len()) }
+}
+";
+
+/// Contract 3.5.3: `write!`/`writeln!` into an io::Write through
+/// FmtAdapter (`sink_write`, each piece its write_str), typed
+/// io::Result<()>: on a W, a `&mut W`, and a generic `W: io::Write`.
+#[test]
+fn io_write_adapter() {
+    let main = "fn put<W: io::Write>(w: &mut W, n: i32) -> io::Result<()> { writeln!(w, \"n={} {:?}\", n, \"q\")?; write!(w, \"!\") }
+fn main() {
+    let mut b = Buf(Vec::new());
+    let r: io::Result<()> = write!(b, \"{}-{:>3}\", 1, 2);
+    let _ = r;
+    let m = &mut b;
+    let _ = writeln!(m, \"x\");
+    let _ = put(&mut b, 7);
+    println!(\"{}\", b.0.len());
+}";
+    let src = cat(&[IO_STUB, main]);
+    let out = ir(&src);
+    assert!(out.contains("rs.std.rt.sink_write"), "{}", out);
+    // not an io::Write, nor a String or a Formatter
+    let (_, d) = run(&cat(&[IO_STUB, "fn main() { let mut x = 5u8; let _ = write!(x, \"a\"); }"]));
+    assert!(show(&d).contains("not supported"), "{}", show(&d));
+    // `?` on it in a fn returning fmt::Result: the io::Error isn't a fmt::Error
+    let c = codes(&cat(&[IO_STUB, "fn f(b: &mut Buf) -> std::fmt::Result { write!(b, \"a\")?; Ok(()) }\nfn main() {}"]));
+    assert_eq!(c, ["E0277"]);
+}
+
+/// G26: an adapter's Item through a bound's pattern (Copied's `Item = &T`,
+/// FilterMap's `Option<B>`), and a method call's projected result known
+/// before what follows is checked (Z's adapter-item, copied-adapter,
+/// filtermap-map; B's rev().next()).
+#[test]
+fn adapter_items() {
+    for src in [
+        "fn main() { let n = (0u32..5).take(2).map(|x| x as u8).count(); }",
+        "fn main() { let n = (0u32..5).map(|x| x).map(|y| y as u8).count(); }",
+        "fn main() { let w: Vec<u64> = vec![1, 2, 3]; let n = w.iter().copied().take(2).count(); }",
+        "fn main() { let w: Vec<u64> = vec![1, 2, 3]; let n = w.iter().cloned().map(|x| x + 1).count(); }",
+        "fn main() { let n = (0u64..3).filter_map(|x| Some(x)).map(|y| y as u8).count(); }",
+        "fn main() { let v = vec![1, 2]; let x = v.iter().rev().next(); }",
+        "fn main() { for x in (0u8..3).rev() { let _ = x as u16; } }",
+        "fn main() { let w = vec![1, 2]; let mut it = w.iter().take(2); while let Some(x) = it.next() { let _ = *x; } }",
+    ] {
+        assert!(codes(src).is_empty(), "{}: {:?}", src, codes(src));
+    }
+}
+
+/// G27 (B): a closure whose body ends in an `if` without `else` returns
+/// `()` (rustc's `else { () }`), known before the call.
+#[test]
+fn closure_if_without_else() {
+    for src in [
+        "fn main() { let c = |x: i32| { if x > 0 { } }; c(1); }",
+        "fn main() { let c = |x: i32| if x > 0 { }; c(1); }",
+        "fn main() { let mut acc = 0; let mut best = 0; let mut update = |x: i32| { acc += x; if x > best { best = x; } }; update(3); update(1); }",
+        "fn f() -> i32 { let r = if true { 1 } else { 2 }; r }\nfn main() { let _ = f(); }",
+    ] {
+        assert!(codes(src).is_empty(), "{}: {:?}", src, codes(src));
+    }
+    assert!(!codes("fn main() { let x: i32 = if true { 1 }; }").is_empty());
 }

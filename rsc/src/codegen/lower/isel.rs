@@ -691,8 +691,11 @@ impl<'a, 't> Sel<'a, 't> {
             }
             Class::Unsized => Ok(false),
             Class::Mem => {
-                if l.tag.is_some() || l.elem.is_some() {
+                if l.elem.is_some() {
                     return Ok(false);
+                }
+                if let Some((ts, signed)) = l.tag {
+                    return self.flat_enum(t, base, ts, signed, l.size, out);
                 }
                 let n = match self.cx.tcx.kind(t).clone() {
                     TyKind::Tuple(ts) => ts.len(),
@@ -717,6 +720,65 @@ impl<'a, 't> Sel<'a, 't> {
                 Ok(out.len() <= 16)
             }
         }
+    }
+
+    /// An enum of up to two words, flat: its tag (a leaf at 0) and the
+    /// union of its variants' leaves (the tag first, then in variant
+    /// order). Leaves at one offset must agree (they are one leaf), and
+    /// others may not overlap. A field's leaves
+    /// are those in its range (place windows), so a field with padding,
+    /// where another variant's leaf could sit, keeps the enum in memory.
+    #[inline(never)]
+    fn flat_enum(&mut self, t: TyId, base: u32, ts: u8, signed: bool, size: u32, out: &mut Vec<(u32, L)>) -> R<bool> {
+        let TyKind::Adt(a, _) = *self.cx.tcx.kind(t) else { return Ok(false) };
+        if size > 8 {
+            return Ok(false);
+        }
+        let tl = L { size: ts as u32, align: ts as u32, class: Class::Int { size: ts, signed }, float: None, tag: None, elem: None };
+        let mut ls = alloc::vec![(0, tl)];
+        let nv = self.cx.tcx.adt(a).variants.len() as u32;
+        for v in 0..nv {
+            for k in 0..self.cx.tcx.adt(a).variants[v as usize].fields.len() as u32 {
+                let ft = self.cx.field_ty(t, Some(v), k)?;
+                let fo = self.cx.field_off(t, Some(v), k)?;
+                let n = ls.len();
+                if !self.flat(ft, fo, &mut ls)? || ls[n..].iter().map(|x| x.1.size).sum::<u32>() != self.l(ft).size {
+                    return Ok(false);
+                }
+            }
+        }
+        let n = out.len();
+        'next: for x in ls {
+            for y in &out[n..] {
+                if y.0 == base + x.0 && y.1.size == x.1.size && y.1.class == x.1.class {
+                    continue 'next;
+                }
+                if base + x.0 < y.0 + y.1.size && y.0 < base + x.0 + x.1.size {
+                    return Ok(false);
+                }
+            }
+            out.push((base + x.0, x.1));
+        }
+        Ok(out.len() <= 16)
+    }
+
+    /// The tag of an enum in registers, for variant `v`; with `done`
+    /// (the leaves an aggregate wrote), 0 in every other leaf, so that each
+    /// has a value.
+    fn set_discr_regs(&mut self, ls: &[Leaf], t: TyId, v: u32, done: Option<&[u32]>) -> R<()> {
+        let TyKind::Adt(a, _) = *self.cx.tcx.kind(t) else { return Ok(()) };
+        if self.l(t).tag.is_none() {
+            return Ok(());
+        }
+        let d = self.cx.tcx.adt(a).variants.get(v as usize).ok_or_else(|| err("variant out of range"))?.discr;
+        for lf in ls {
+            if lf.off == 0 {
+                self.push(I::Imm { rd: lf.w[0], v: d as u32 });
+            } else if done.is_some_and(|x| !x.contains(&lf.off)) {
+                self.push(I::Imm { rd: lf.w[0], v: 0 });
+            }
+        }
+        Ok(())
     }
 
     fn leaf(l: L, w0: V, w1: V) -> Val {
@@ -1451,7 +1513,10 @@ impl<'a, 't> Sel<'a, 't> {
             StmtKind::Assign(p, rv) => self.assign(p, rv),
             StmtKind::SetDiscriminant(p, v) => match self.place(p)? {
                 Pl::Mem { base, off, ty, .. } => self.set_discr(base, off, ty, *v),
-                Pl::Regs(_) => Ok(()),
+                Pl::Regs(ls) => {
+                    let t = self.place_ty(p)?;
+                    self.set_discr_regs(&ls, t, *v, None)
+                }
             },
             StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::FakeRead(_) | StmtKind::Ascribe(..) | StmtKind::AscribeCall { .. } | StmtKind::AscribePlace(..) | StmtKind::Nop => Ok(()),
         }
@@ -1672,7 +1737,10 @@ impl<'a, 't> Sel<'a, 't> {
                 let (b, o) = self.reach(base, off, 4);
                 self.push(I::Ld { m: scalar_mem(ts as u32, signed), rt: rd, base: b, off: o });
             }
-            (Some(_), Pl::Regs(_)) => return Err(err("lir: tagged enum in registers")),
+            (Some(_), Pl::Regs(ls)) => {
+                let lf = ls.first().filter(|lf| lf.off == 0).ok_or_else(|| err("lir: an enum in registers without its tag"))?;
+                self.push(I::Copy { rd, rs: lf.w[0] });
+            }
             (None, _) => {
                 let d = match self.cx.tcx.kind(qt) {
                     TyKind::Adt(a, _) => self.cx.tcx.adt(*a).variants.first().map_or(0, |v| v.discr),
@@ -1720,7 +1788,8 @@ impl<'a, 't> Sel<'a, 't> {
                 if matches!(k, AggKind::Array(_)) {
                     return Err(unsup("an array in registers"));
                 }
-                for (fo, fs, v, op) in fields {
+                let mut done = Vec::new();
+                for (fo, _, v, op) in fields {
                     let v = match v {
                         None => self.operand(op)?,
                         Some(Value::Flat(v)) => v,
@@ -1730,17 +1799,18 @@ impl<'a, 't> Sel<'a, 't> {
                         Value::Flat(v) => v,
                         Value::Mem { base, off, ty } => self.load(base, off, ty)?,
                     };
-                    let dst: Vec<Leaf> = ls.iter().copied().filter(|lf| lf.off >= fo && lf.off < fo + fs).collect();
-                    if dst.len() != v.len() {
-                        return Err(err("lir: aggregate field shape"));
-                    }
-                    for (d, s) in dst.iter().zip(v.iter()) {
+                    for s in v.iter() {
+                        let d = ls.iter().find(|d| d.off == fo + s.off).ok_or_else(|| err("lir: aggregate field shape"))?;
+                        done.push(d.off);
                         for w in 0..d.words() {
                             if d.w[w] != s.w[w] {
                                 self.push(I::Copy { rd: d.w[w], rs: s.w[w] });
                             }
                         }
                     }
+                }
+                if let Some(v) = var {
+                    self.set_discr_regs(&ls, dt, v, Some(&done))?;
                 }
             }
             Pl::Mem { base, off, ty, .. } => {

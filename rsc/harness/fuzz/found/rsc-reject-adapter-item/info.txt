@@ -1,0 +1,7 @@
+class: rsc-reject
+signature: error[EN]: the trait bound `Take<Range<T>>: Iterator<T>` is not satisfied (and the other sigs.txt lines)
+seed: 7400001 --size 1.0 --clone --eq --ord --heap --conv --m7 --known-triggers (gen.py of 05985f1)
+detail: (0u32..5).take(2).map(|x| x as u8): error[E0277]: the trait bound `Take<Range<u32>>: Iterator<u8>` is not satisfied
+Hand-reduced (repro.rs). Likely the same root as for-projection (the Item of an
+adapter is not projected when it is needed). gen.py annotates the parameters of closures
+not directly on a source unless --known-triggers. Known bug adapter-item.
