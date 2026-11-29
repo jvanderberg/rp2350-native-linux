@@ -807,3 +807,53 @@ fn main() { let mut v = Vec::new(); v.push(N(1)); v.insert(0, N(2)); }");
         assert!(body.contains(") = move _"), "no store in {f}:\n{body}");
     }
 }
+
+#[test]
+fn std_refs_have_bodies() {
+    // Over the std_* corpus: every fn a body calls or takes the address
+    // of (not extern) has a body, so codegen's "no body" never fires; and
+    // no intrinsic is ever referenced (the builder lowers them in place)
+    use crate::ir::{Callee, ConstKind, Operand, Rvalue, StmtKind, TermKind};
+    let progs: Vec<_> = corpus(&["M5"]).into_iter().filter(|(n, _)| n.starts_with("std_")).collect();
+    assert!(progs.len() >= 20, "the std_* corpus has {} programs", progs.len());
+    for (name, src) in progs.iter() {
+        let (c, d) = run(src);
+        let c = c.unwrap_or_else(|| panic!("{name}:\n{}", show(&d)));
+        let have: std::collections::BTreeSet<FnId> = c.bodies.iter().map(|b| b.func).collect();
+        let mut refs: Vec<FnId> = Vec::new();
+        let mut op = |o: &Operand, refs: &mut Vec<FnId>| {
+            if let Operand::Const(k) = o {
+                if let ConstKind::FnAddr(f) | ConstKind::GenericFnAddr(f, _) = k.kind {
+                    refs.push(f);
+                }
+            }
+        };
+        // (a generic body's references are resolved per instance)
+        for b in c.bodies.iter().filter(|b| c.tcx.func(b.func).generics == 0) {
+            for bl in b.blocks.iter() {
+                for s in bl.stmts.iter() {
+                    if let StmtKind::Assign(_, rv) = &s.kind {
+                        match rv {
+                            Rvalue::Use(o) | Rvalue::Repeat(o, _) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) => op(o, &mut refs),
+                            Rvalue::Aggregate(_, os) => os.iter().for_each(|o| op(o, &mut refs)),
+                            _ => {}
+                        }
+                    }
+                }
+                if let TermKind::Call { func, args, .. } = &bl.term.kind {
+                    if let Callee::Fn(f) | Callee::Generic(f, _) = func {
+                        refs.push(*f);
+                    }
+                    args.iter().for_each(|o| op(o, &mut refs));
+                }
+            }
+        }
+        for f in refs {
+            let fd = c.tcx.func(f);
+            assert!(!fd.symbol.contains(".intrinsics."), "{name}: a reference to intrinsic {}", fd.symbol);
+            if fd.kind != crate::ty::FnKind::Extern {
+                assert!(have.contains(&f), "{name}: {} is referenced and has no body", fd.symbol);
+            }
+        }
+    }
+}
