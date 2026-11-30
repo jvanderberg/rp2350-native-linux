@@ -2000,6 +2000,12 @@ impl Server {
     /// Lay the top level and its children into out (ow pixels a row) with
     /// its top left at (ox, oy), inside clip (x0, y0, x1, y1 of out).
     pub fn compose_into(&self, top: u32, out: &mut [u32], ow: i32, ox: i32, oy: i32, clip: [i32; 4]) {
+        self.compose(top, out, ow, ox, oy, clip, true);
+    }
+
+    /// As `compose_into`, with `rgb` false leaving palette entries as they are.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compose(&self, top: u32, out: &mut [u32], ow: i32, ox: i32, oy: i32, clip: [i32; 4], rgb: bool) {
         let Some(w) = self.wins.get(&top) else { return };
         let Some(pix) = w.pix.as_ref() else { return };
         let p = pix.borrow();
@@ -2017,7 +2023,7 @@ impl Server {
         self.compose_children(top, out, ow, 0, ox, oy, c);
         // what the screen shows: palette entries become their colours
         let vis = crate::visual::get();
-        if vis.indexed() {
+        if rgb && vis.indexed() {
             for y in c[1]..c[3] {
                 let d = (y * ow + c[0]) as usize;
                 for v in &mut out[d..d + n] {

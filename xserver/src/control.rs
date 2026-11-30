@@ -99,6 +99,26 @@ fn key(srv: &mut Server, spec: &str) {
     srv.input_mods(0);
 }
 
+/// The pointer to (x, y) on the screen: motion in the top-most shown top
+/// level under it.
+pub fn pointer_to(srv: &mut Server, x: f64, y: f64) {
+    let mut hit = 0;
+    for &t in &srv.wins[&ROOT].children {
+        let w = &srv.wins[&t];
+        if w.mapped && x >= w.x as f64 && y >= w.y as f64 && x < (w.x + w.w) as f64 && y < (w.y + w.h) as f64 {
+            hit = t;
+        }
+    }
+    srv.input.ptr = (x, y);
+    if hit == 0 {
+        srv.input_motion(0, 0.0, 0.0);
+    } else {
+        let w = &srv.wins[&hit];
+        let (lx, ly) = (x - w.x as f64, y - w.y as f64);
+        srv.input_motion(hit, lx, ly);
+    }
+}
+
 pub fn run(srv: &mut Server, line: &str) -> bool {
     let mut it = line.splitn(2, ' ');
     let cmd = it.next().unwrap_or("");
@@ -152,26 +172,7 @@ pub fn run(srv: &mut Server, line: &str) -> bool {
                 }
             }
         }
-        "move" if nums.len() == 2 => {
-            let (x, y) = (nums[0], nums[1]);
-            // the top-most shown top level under the point
-            let tops: Vec<u32> = srv.wins[&ROOT].children.clone();
-            let mut hit = 0;
-            for t in tops {
-                let w = &srv.wins[&t];
-                if w.mapped && x >= w.x as f64 && y >= w.y as f64 && x < (w.x + w.w) as f64 && y < (w.y + w.h) as f64 {
-                    hit = t;
-                }
-            }
-            srv.input.ptr = (x, y);
-            if hit == 0 {
-                srv.input_motion(0, 0.0, 0.0);
-            } else {
-                let w = &srv.wins[&hit];
-                let (lx, ly) = (x - w.x as f64, y - w.y as f64);
-                srv.input_motion(hit, lx, ly);
-            }
-        }
+        "move" if nums.len() == 2 => pointer_to(srv, nums[0], nums[1]),
         "down" | "up" | "click" if nums.len() == 1 => {
             let b = nums[0] as u8;
             let top = srv.input.ptr_top;

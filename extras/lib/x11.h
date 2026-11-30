@@ -95,6 +95,8 @@
  *             the program's own file descriptors can be read.
  *   window    x_background(pixel), before x_window, for what the window
  *             shows where nothing is drawn yet; x_min_size(w, h) after it
+ *   screen    x_screen_size(&w, &h): the screen's size in pixels (after
+ *             x_open), to fit a window to a small one such as the board's
  *   other     x_sync() waits until the server has drawn everything sent
  *             (call it after x_present() so a slow link can't build up a
  *             queue of old frames), x_wait(ms), x_flush(), x_fd() and
@@ -115,16 +117,23 @@
  * screen, allow network clients (XQuartz: Settings > Security) and run
  * `xhost +THIS-ADDRESS`. A MIT-MAGIC-COOKIE-1 for the display in
  * $XAUTHORITY (default ~/.Xauthority) is sent if there is one.
+ *
+ * On the board's HDMI (glass) display, with DISPLAY unset, a program run on
+ * console N is display :N, and starts that console's X server (crystalx
+ * --glass N, or $CRYSTALX) if it isn't running: one server, and one
+ * program, per console. GLASS=320x200x2 (WxHxDEPTH) picks its screen.
  */
 #ifndef DEMO_X11_H
 #define DEMO_X11_H
 
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -187,6 +196,7 @@ static size_t xi_out_len;
 static unsigned int xi_seq;             /* sequence number of the last request */
 static unsigned int xi_id_base, xi_id_next;
 static unsigned int xi_root, xi_depth, xi_bpp, xi_max_req;
+static unsigned int xi_screen_w, xi_screen_h;   /* the root window's size */
 static unsigned int xi_rmask, xi_gmask, xi_bmask;
 /* A static visual (StaticGray or StaticColor: crystalX on a small screen):
  * pixels are palette entries, 8 bits each in images, and there is no
@@ -328,6 +338,8 @@ static int xi_keysym(int keycode, int state)
 
 static void xi_copy_back(void)
 {
+    if (xi_back == xi_win)              /* drawn in the window (xi_make_back) */
+        return;
     xi_req(62, 0, 7);                   /* CopyArea */
     xi_put32(xi_back);
     xi_put32(xi_win);
@@ -350,6 +362,16 @@ static int xi_expose;                   /* the window needs the back buffer agai
 static void xi_make_back(int old_w, int old_h)
 {
     unsigned int old = xi_back;
+
+    /* a paletted screen (the board's glass display, depth 2 or 4): no back
+     * buffer, the program draws in the window (whose pixels the server
+     * keeps); a back buffer would cost a full-window copy a frame */
+    if (xi_depth <= 8) {
+        xi_back = xi_win;
+        (void)old_w;
+        (void)old_h;
+        return;
+    }
 
     xi_back = xi_new_id();
     xi_req(53, (int)xi_depth, 4);       /* CreatePixmap */
@@ -602,6 +624,84 @@ static int xi_connect(const char *d)
     return xi_connect_tcp(host, 6000 + atoi(colon + 1));
 }
 
+/* The console whose glassterm has the terminal tty (a pty): its
+ * /run/glassterm.N says "PID PTY" (extras/glassterm). 0 if none. */
+static int xi_glassterm_vt(const char *tty)
+{
+    for (int n = 1; n < 64; n++) {
+        char path[32], pts[64];
+        int pid;
+        FILE *f;
+
+        snprintf(path, sizeof path, "/run/glassterm.%d", n);
+        f = fopen(path, "r");
+        if (f == NULL)
+            continue;
+        if (fscanf(f, "%d %63s", &pid, pts) == 2 && strcmp(pts, tty) == 0 && kill(pid, 0) == 0) {
+            fclose(f);
+            return n;
+        }
+        fclose(f);
+    }
+    return 0;
+}
+
+/*
+ * On the board's glass display, with no DISPLAY: a program on console N
+ * (/dev/ttyN, or a glassterm on it) is display :N, and its server is started for it if none
+ * answers: crystalx --glass N (or $CRYSTALX), its own session, its stdin
+ * /dev/null, its screen $GLASS: WxH or WxHxDEPTH (640x480x4, the default;
+ * 640x480x2, 320x200x4, 320x200x2). It ends with its last client. Returns the connection, or -1
+ * (not on a console, or no server came up).
+ */
+static int xi_glass_display(char *d, size_t dn)
+{
+    const char *tty = ttyname(0), *server = getenv("CRYSTALX"), *glass = getenv("GLASS");
+    char vt[16], size[16] = "640x480", depth[4] = "4";
+    int n, fd, w, h, dp;
+    pid_t pid;
+
+    if (tty == NULL)
+        return -1;
+    if (strncmp(tty, "/dev/tty", 8) != 0 || (n = atoi(tty + 8)) <= 0)
+        n = xi_glassterm_vt(tty);
+    if (n <= 0)
+        return -1;
+    snprintf(d, dn, ":%d", n);
+    if ((fd = xi_connect(d)) >= 0)
+        return fd;
+    snprintf(vt, sizeof vt, "%d", n);
+    if (glass != NULL && sscanf(glass, "%dx%d", &w, &h) == 2) {
+        snprintf(size, sizeof size, "%dx%d", w, h);
+        if (sscanf(glass, "%dx%dx%d", &w, &h, &dp) == 3)
+            snprintf(depth, sizeof depth, "%d", dp);
+    }
+    if (server == NULL || *server == '\0')
+        server = "crystalx";
+    pid = fork();
+    if (pid < 0)
+        return -1;
+    if (pid == 0) {
+        int null = open("/dev/null", O_RDWR);
+
+        setsid();
+        if (null >= 0)
+            dup2(null, 0);
+        execlp(server, server, d, "--glass", vt, "--size", size, "--depth", depth, (char *)NULL);
+        fprintf(stderr, "x11: can't run the X server %s: %s\n", server, strerror(errno));
+        _exit(127);
+    }
+    /* up to 10 s for it to listen */
+    for (int i = 0; i < 200; i++) {
+        struct timespec t = { 0, 50 * 1000 * 1000 };
+
+        if ((fd = xi_connect(d)) >= 0)
+            return fd;
+        nanosleep(&t, NULL);
+    }
+    return -1;
+}
+
 /* The MIT-MAGIC-COOKIE-1 for display d (connected on xi_fd) from the
  * authority file, looked up as Xlib does: a local or loopback connection
  * matches family Local with this host's name, a TCP one family Internet
@@ -709,6 +809,8 @@ static int xi_parse_setup(const unsigned char *b, size_t len)
         return -1;
     xi_root = xi_get32(s);
     xi_cmap = xi_get32(s + 4);
+    xi_screen_w = xi_get16(s + 20);
+    xi_screen_h = xi_get16(s + 22);
     visual = xi_get32(s + 32);
     xi_depth = s[38];
     for (unsigned int i = 0; i < nformats; i++)
@@ -741,6 +843,13 @@ static int xi_parse_setup(const unsigned char *b, size_t len)
 
 /* ---- the API ---- */
 
+/* The screen's size in pixels (the root window's), after x_open. */
+static inline void x_screen_size(int *w, int *h)
+{
+    *w = (int)xi_screen_w;
+    *h = (int)xi_screen_h;
+}
+
 /* Connect to display (NULL: $DISPLAY). Prints the reason and returns -1 on failure. */
 static inline int x_open(const char *display)
 {
@@ -748,8 +857,14 @@ static inline int x_open(const char *display)
     unsigned int s_map, s_proto, s_delete, s_colors = 0;
     size_t len, clen;
     const char *d = display != NULL ? display : getenv("DISPLAY");
+    static char glass_d[16];
 
     if (d == NULL || *d == '\0') {
+        /* on a console of the glass display: its own server */
+        if ((xi_fd = xi_glass_display(glass_d, sizeof glass_d)) >= 0) {
+            d = glass_d;
+            goto connected;
+        }
         fprintf(stderr, "x11: set DISPLAY to the X server, e.g. DISPLAY=192.168.1.2:0\n");
         return -1;
     }
@@ -757,6 +872,7 @@ static inline int x_open(const char *display)
         fprintf(stderr, "x11: can't connect to the X server at %s\n", d);
         return -1;
     }
+connected:
     clen = xi_cookie(d, cookie);
     xi_put8('l');                       /* little-endian, protocol 11.0 */
     xi_put8(0);

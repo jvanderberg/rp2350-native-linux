@@ -75,15 +75,63 @@ fn gone(srv: &mut Server, top: u32) {
 /// Rows y0.. of the screen into out (the screen's width a row, as many
 /// rows as fit), as 0xRRGGBB.
 pub fn rows(srv: &Server, y0: i32, out: &mut [u32]) {
+    compose(srv, y0, out, true);
+}
+
+/// As `rows`, as the drawables have them: palette entries at depths 2 and 4.
+pub fn rows_raw(srv: &Server, y0: i32, out: &mut [u32]) {
+    compose(srv, y0, out, false);
+}
+
+fn compose(srv: &Server, y0: i32, out: &mut [u32], rgb: bool) {
     let sw = srv.screen_w;
     let n = out.len() as i32 / sw;
-    out.fill(0); // the root: black
+    // the root: black
+    out.fill(if rgb { 0 } else { crate::visual::get().black() });
     let clip = [0, 0, sw, n];
     for &c in &srv.wins[&ROOT].children {
         let Some(w) = srv.wins.get(&c) else { continue };
         if c == SERVER_WIN || !w.mapped || w.input_only {
             continue;
         }
-        srv.compose_into(c, out, sw, w.x + w.bw, w.y + w.bw - y0, clip);
+        srv.compose(c, out, sw, w.x + w.bw, w.y + w.bw - y0, clip, rgb);
     }
+}
+
+/// The one window on rows y0..y0+n, if that is all there is there: a
+/// borderless top level across the screen, at scale 1 with 4-bit packed
+/// pixels, with no children shown (as the glass framebuffer can show it
+/// straight).
+pub fn sole_window(srv: &Server, y0: i32, n: i32) -> Option<(u32, crate::raster::PixRef)> {
+    let sw = srv.screen_w;
+    let mut hit = None;
+    for &c in &srv.wins[&ROOT].children {
+        let Some(w) = srv.wins.get(&c) else { continue };
+        if c == SERVER_WIN || !w.mapped || w.input_only {
+            continue;
+        }
+        let (x1, y1) = (w.x + w.w + 2 * w.bw, w.y + w.h + 2 * w.bw);
+        if y1 <= y0 || w.y >= y0 + n || x1 <= 0 || w.x >= sw {
+            continue;
+        }
+        if hit.is_some() {
+            return None;
+        }
+        hit = Some((c, w));
+    }
+    let (id, w) = hit?;
+    if w.bw != 0 || w.x != 0 || w.w != sw || w.y > y0 || w.y + w.h < y0 + n || sw % 2 != 0 {
+        return None;
+    }
+    if w.children.iter().any(|k| srv.wins.get(k).is_some_and(|k| k.mapped && !k.input_only)) {
+        return None;
+    }
+    let pix = w.pix.as_ref()?;
+    {
+        let p = pix.borrow();
+        if p.s != 1 || p.pw != sw || !matches!(p.d, crate::raster::Buf::Packed { bits: 4, .. }) {
+            return None;
+        }
+    }
+    Some((id, pix.clone()))
 }

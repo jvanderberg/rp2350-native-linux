@@ -14,9 +14,11 @@
  * as an X server sets it), this driver leaves the area alone, and the
  * program that set it draws there instead, through /dev/glass (mmap: the
  * area's shared part, rp2350-glass.h): any of the 65536 colours in the
- * pairs, its own grid. Back in KD_TEXT the console takes the area back
- * and redraws. glassterm (extras/glassterm) is such a program: a terminal
- * with 256 colours.
+ * pairs, its own grid, or a framebuffer over the text's part. Back in
+ * KD_TEXT the console takes the area back, puts its font back (the driver
+ * keeps a copy) and redraws. glassterm (extras/glassterm) is such a
+ * program: a terminal with 256 colours; the board's X server (xserver/)
+ * another, with a framebuffer.
  *
  * The font: one for all consoles, at most 16x32 and 256 glyphs, from the
  * kernel's compiled-in fonts (lib/fonts: VGA8x16 by default) by name, or
@@ -53,8 +55,11 @@
 #include <linux/platform_device.h>
 #include <linux/vt_kern.h>
 #include <linux/selection.h>
+#include <linux/sched/mm.h>
+#include <linux/uaccess.h>
 
 #include "rp2350-glass.h"
+#include "rp2350-atrans-internal.h"
 
 static const struct consw glass_con;
 
@@ -62,7 +67,7 @@ static struct glass {
 	void *base;		/* the shared part of the area (normal SRAM) */
 	phys_addr_t phys;
 	u16 *grid;
-	u16 *font;
+	u16 font[RP_GLASS_FONT_GLYPHS * RP_GLASS_FONT_ROWS];	/* the console's, kept here */
 	unsigned int width, height;	/* the mode, pixels */
 	unsigned int cw, ch;	/* the cell */
 	unsigned int cols, rows;
@@ -163,7 +168,8 @@ static void glass_refit(void)
 			WRITE_ONCE(g.grid[i], 0x0720);
 	glass_wr(RP_GLASS_GRID_SIZE_OFF, g.cols | g.rows << 16);
 	glass_wr(RP_GLASS_CELL_OFF, g.cw | g.ch << 8);
-	glass_wr(RP_GLASS_OWNER_OFF, 1);
+	if (glass_rd(RP_GLASS_OWNER_OFF) != RP_GLASS_OWNER_FB)
+		glass_wr(RP_GLASS_OWNER_OFF, RP_GLASS_OWNER_TEXT);
 
 	for (i = 0; i < MAX_NR_CONSOLES; i++) {
 		struct vc_data *vc = vc_cons[i].d;
@@ -200,8 +206,15 @@ static int glass_check_font(unsigned int w, unsigned int h, unsigned int count)
 	return 0;
 }
 
-/* The font into the area and the grid's new shape, then every console of
- * this driver resized to it. Under console_lock. */
+/* The console's font into the area. */
+static void glass_put_font(void)
+{
+	memcpy(g.base + RP_GLASS_FONT, g.font, sizeof(g.font));
+}
+
+/* The font into the area (unless a program in graphics mode has it) and
+ * the grid's new shape, then every console of this driver resized to it.
+ * Under console_lock. */
 static int glass_set_font(const u8 *data, unsigned int w, unsigned int h, unsigned int count,
 			  unsigned int vpitch)
 {
@@ -221,9 +234,11 @@ static int glass_set_font(const u8 *data, unsigned int w, unsigned int h, unsign
 
 				bits = pitch > 1 ? row[0] << 8 | row[1] : row[0] << 8;
 			}
-			WRITE_ONCE(dst[r], bits);
+			dst[r] = bits;
 		}
 	}
+	if (!g.fg || g.fg->vc_mode == KD_TEXT)
+		glass_put_font();
 	g.cw = w;
 	g.ch = h;
 	glass_refit();
@@ -370,8 +385,30 @@ static bool glass_scroll(struct vc_data *vc, unsigned int t, unsigned int b, enu
 	return false;
 }
 
+/*
+ * The area as the console has it: its font (a program's framebuffer may
+ * have been over it), the grid's shape, text shown and the pairs.
+ */
+static void glass_take_back(void)
+{
+	glass_put_font();
+	glass_wr(RP_GLASS_GRID_SIZE_OFF, g.cols | g.rows << 16);
+	glass_wr(RP_GLASS_CELL_OFF, g.cw | g.ch << 8);
+	glass_wr(RP_GLASS_OWNER_OFF, RP_GLASS_OWNER_TEXT);
+	glass_put_palette();
+}
+
+/*
+ * Another console on view. From one in graphics mode with a framebuffer
+ * (an X server's), the next has the area as text first, whatever its own
+ * mode: a program in graphics mode (glassterm) draws with the console's
+ * font, and an X server takes the area again when it is told it has the
+ * console (VT_PROCESS), after this.
+ */
 static bool glass_switch(struct vc_data *vc)
 {
+	if (glass_rd(RP_GLASS_OWNER_OFF) == RP_GLASS_OWNER_FB)
+		glass_take_back();
 	return true;	/* redraw it all */
 }
 
@@ -389,10 +426,7 @@ static bool glass_blank(struct vc_data *vc, enum vesa_blank_mode blank, bool mod
 	glass_wr(RP_GLASS_FLAGS_OFF, 0);
 	if (blank)
 		return false;
-	glass_wr(RP_GLASS_GRID_SIZE_OFF, g.cols | g.rows << 16);
-	glass_wr(RP_GLASS_CELL_OFF, g.cw | g.ch << 8);
-	glass_wr(RP_GLASS_OWNER_OFF, 1);
-	glass_put_palette();
+	glass_take_back();
 	return true;
 }
 
@@ -419,7 +453,7 @@ static int glass_font_get(struct vc_data *vc, struct console_font *font, unsigne
 		return 0;
 	for (gl = 0; gl < RP_GLASS_FONT_GLYPHS; gl++)
 		for (r = 0; r < g.ch; r++) {
-			u16 bits = READ_ONCE(g.font[gl * RP_GLASS_FONT_ROWS + r]);
+			u16 bits = g.font[gl * RP_GLASS_FONT_ROWS + r];
 			u8 *row = font->data + (gl * vpitch + r) * pitch;
 
 			row[0] = bits >> 8;
@@ -555,6 +589,8 @@ MODULE_PARM_DESC(fonts, "the compiled-in fonts this display can use");
 static int glass_change_mode(unsigned int n)
 {
 	u32 seq = (glass_rd(RP_GLASS_ACK_OFF) >> 16) + 1, ack, size;
+	/* what was shown comes back: text, or a program's framebuffer */
+	u32 owner = glass_rd(RP_GLASS_OWNER_OFF) == RP_GLASS_OWNER_FB ? RP_GLASS_OWNER_FB : RP_GLASS_OWNER_TEXT;
 	unsigned long end;
 
 	/*
@@ -581,10 +617,10 @@ static int glass_change_mode(unsigned int n)
 	case RP_GLASS_ACK_DONE:
 		break;
 	case RP_GLASS_ACK_NO_MODE:
-		glass_wr(RP_GLASS_OWNER_OFF, 1);
+		glass_wr(RP_GLASS_OWNER_OFF, owner);
 		return -EINVAL;
 	default:
-		glass_wr(RP_GLASS_OWNER_OFF, 1);
+		glass_wr(RP_GLASS_OWNER_OFF, owner);
 		return -ERANGE;
 	}
 	g.mode = n;
@@ -599,8 +635,9 @@ static int glass_change_mode(unsigned int n)
 		if (vc_cons[fg_console].d && vc_is_sel(vc_cons[fg_console].d))
 			clear_selection();
 		glass_refit();	/* the owner too */
+		glass_wr(RP_GLASS_OWNER_OFF, owner);
 	} else {
-		glass_wr(RP_GLASS_OWNER_OFF, 1);
+		glass_wr(RP_GLASS_OWNER_OFF, owner);
 	}
 	console_unlock();
 	return 0;
@@ -674,14 +711,14 @@ MODULE_PARM_DESC(boot_mode, "the mode setup chose, which the display started in"
 
 /*
  * nommu: a mapping is direct, the area where it is (rp2350-pio.c does the
- * same; rp2350-atrans-dev.c opens it in the MPU for ATRANS processes). The
- * shared part, page-rounded: core 1's vector table and DMA list are in
- * the rest of that page, so a program writes only below RP_GLASS_SHARED.
+ * same; rp2350-atrans-dev.c opens it in the MPU for ATRANS processes).
+ * At most RP_GLASS_MAP bytes (page-aligned), the header and the
+ * framebuffer: core 1's part starts on the next page.
  */
 static unsigned long glass_get_unmapped_area(struct file *f, unsigned long addr, unsigned long len,
 					     unsigned long pgoff, unsigned long flags)
 {
-	if (pgoff || len > PAGE_ALIGN(RP_GLASS_SHARED))
+	if (pgoff || len > PAGE_ALIGN(RP_GLASS_MAP))
 		return -EINVAL;
 	return g.phys;
 }
@@ -690,7 +727,7 @@ static int glass_mmap(struct file *f, struct vm_area_struct *vma)
 {
 	unsigned long size = vma->vm_end - vma->vm_start;
 
-	if (!(vma->vm_flags & VM_SHARED) || vma->vm_pgoff || size > PAGE_ALIGN(RP_GLASS_SHARED))
+	if (!(vma->vm_flags & VM_SHARED) || vma->vm_pgoff || size > PAGE_ALIGN(RP_GLASS_MAP))
 		return -EINVAL;
 	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
 	return remap_pfn_range(vma, vma->vm_start, g.phys >> PAGE_SHIFT, size, vma->vm_page_prot);
@@ -701,8 +738,138 @@ static unsigned int glass_mmap_capabilities(struct file *f)
 	return NOMMU_MAP_DIRECT | NOMMU_MAP_READ | NOMMU_MAP_WRITE;
 }
 
+/*
+ * RP_GLASS_PRESENT: DMA channel 6 (0, 1 and 5 are core 1's, 2 the radio's,
+ * 3 and 4 the SD card's, 12-15 rp2350-pio.c's).
+ *
+ * The source is read by the XIP block's streaming FIFO, which the DMA
+ * reads through XIP_AUX: a DMA reading PSRAM itself would hold the DMA's
+ * one read port for each access, starving core 1's channels (the display
+ * loses sync); the stream fetches in the QMI's idle cycles and the DMA
+ * only waits on the FIFO's DREQ. It reads the block at its kernel address
+ * (ATRANS5/6, fixed: not the window, which shows whichever process runs),
+ * uncached, so what the caller wrote is cleaned out of the XIP cache
+ * first (its lines are tagged with window addresses). The mmap lock, held for reading, keeps the block where it is:
+ * growing it takes the lock for writing, swapping it out a write trylock.
+ */
+#define GLASS_DMA_CH		6
+#define GLASS_DMA		((void __iomem *)0x50000000 + 0x40 * GLASS_DMA_CH)
+#define GLASS_DMA_READ		0x00
+#define GLASS_DMA_WRITE		0x04
+#define GLASS_DMA_COUNT		0x08
+#define GLASS_DMA_CTRL		0x0c
+#define  GLASS_DMA_BUSY		BIT(26)
+#define GLASS_DMA_ABORT		((void __iomem *)0x50000000 + 0x464)
+#define XIP_STAT		((void __iomem *)0x400c8008)
+#define  XIP_STAT_FIFO_EMPTY	BIT(1)
+#define XIP_STREAM_ADDR		((void __iomem *)0x400c8014)
+#define XIP_STREAM_CTR		((void __iomem *)0x400c8018)
+#define XIP_STREAM_FIFO		((void __iomem *)0x400c801c)
+#define XIP_AUX_STREAM		0x50500000	/* the FIFO, for the DMA */
+#define XIP_NOCACHE		0x04000000	/* 0x1x.. -> its uncached alias */
+#define DREQ_XIP_STREAM		0x31
+
+static DEFINE_MUTEX(present_lock);
+
+/* the last copy's time and the wait for its frame, µs (debugging) */
+static unsigned int present_us, present_wait_us;
+module_param(present_us, uint, 0444);
+module_param(present_wait_us, uint, 0444);
+
+static long glass_present(struct rp_glass_present __user *up)
+{
+	struct rp_glass_present p;
+	struct mm_struct *mm = current->mm;
+	unsigned long kva, size, flags, end;
+	u32 frames, src;
+	ktime_t t0, t1;
+	long rc = 0;
+
+	if (copy_from_user(&p, up, sizeof(p)))
+		return -EFAULT;
+	if (!p.len || ((p.src | p.off | p.len) & 3) || p.off > RP_GLASS_MAP - RP_GLASS_FB ||
+	    p.len > RP_GLASS_MAP - RP_GLASS_FB - p.off)
+		return -EINVAL;
+	if (!mm || !mm->context.atrans)
+		return -EINVAL;
+	if (glass_rd(RP_GLASS_OWNER_OFF) != RP_GLASS_OWNER_FB)
+		return -EBUSY;
+	if (mutex_lock_interruptible(&present_lock))
+		return -EINTR;
+	if (mmap_read_lock_killable(mm)) {
+		mutex_unlock(&present_lock);
+		return -EINTR;
+	}
+	kva = mm->context.atrans_kva;
+	size = mm->context.atrans_size;
+	if (!kva || p.src < ATRANS_WINDOW + ATRANS_TPSIZE || p.src - ATRANS_WINDOW >= size ||
+	    p.len > size - (p.src - ATRANS_WINDOW)) {
+		rc = -EFAULT;
+		goto out;
+	}
+	/* as the next frame starts: the copy, faster than the scan, keeps
+	 * ahead of it down the screen */
+	t0 = ktime_get();
+	frames = glass_rd(RP_GLASS_FRAMES_OFF);
+	end = jiffies + msecs_to_jiffies(40);
+	while (glass_rd(RP_GLASS_FRAMES_OFF) == frames && time_before(jiffies, end))
+		usleep_range(200, 400);
+	t1 = ktime_get();
+	present_wait_us = ktime_us_delta(t1, t0);
+	/* what the caller drew, out of the cache (if its block is the one
+	 * ATRANS4 shows; else switching away cleaned it) */
+	local_irq_save(flags);
+	if (loaded == kva)
+		xip_flush_all();
+	local_irq_restore(flags);
+	/* no stream left running, its FIFO empty */
+	writel(0, XIP_STREAM_CTR);
+	while (!(readl(XIP_STAT) & XIP_STAT_FIFO_EMPTY))
+		readl(XIP_STREAM_FIFO);
+	src = (u32)(kva + (p.src - ATRANS_WINDOW)) + XIP_NOCACHE;
+	writel(src, XIP_STREAM_ADDR);
+	writel(XIP_AUX_STREAM, GLASS_DMA + GLASS_DMA_READ);
+	writel((u32)g.phys + RP_GLASS_FB + p.off, GLASS_DMA + GLASS_DMA_WRITE);
+	writel(p.len / 4, GLASS_DMA + GLASS_DMA_COUNT);
+	writel(BIT(0) |				/* EN */
+	       2 << 2 |				/* words */
+	       BIT(6) |				/* INCR_WRITE (the FIFO stays put) */
+	       GLASS_DMA_CH << 13 |		/* CHAIN_TO itself: no chain */
+	       DREQ_XIP_STREAM << 17 |		/* paced by the FIFO */
+	       BIT(23),				/* IRQ_QUIET */
+	       GLASS_DMA + GLASS_DMA_CTRL);
+	writel(p.len / 4, XIP_STREAM_CTR);	/* go */
+	end = jiffies + msecs_to_jiffies(100);
+	while (readl(GLASS_DMA + GLASS_DMA_CTRL) & GLASS_DMA_BUSY) {
+		if (time_after(jiffies, end)) {
+			writel(0, XIP_STREAM_CTR);
+			writel(BIT(GLASS_DMA_CH), GLASS_DMA_ABORT);
+			while (readl(GLASS_DMA_ABORT) & BIT(GLASS_DMA_CH))
+				cpu_relax();
+			while (!(readl(XIP_STAT) & XIP_STAT_FIFO_EMPTY))
+				readl(XIP_STREAM_FIFO);
+			rc = -ETIMEDOUT;
+			break;
+		}
+		usleep_range(100, 200);
+	}
+	present_us = ktime_us_delta(ktime_get(), t1);
+out:
+	mmap_read_unlock(mm);
+	mutex_unlock(&present_lock);
+	return rc;
+}
+
+static long glass_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+{
+	if (cmd == RP_GLASS_PRESENT)
+		return glass_present((struct rp_glass_present __user *)arg);
+	return -ENOTTY;
+}
+
 static const struct file_operations glass_fops = {
 	.owner = THIS_MODULE,
+	.unlocked_ioctl = glass_ioctl,
 	.mmap = glass_mmap,
 	.get_unmapped_area = glass_get_unmapped_area,
 	.mmap_capabilities = glass_mmap_capabilities,
@@ -717,7 +884,7 @@ static int glass_probe(struct platform_device *pdev)
 	u32 size;
 	int rc;
 
-	if (!res || resource_size(res) < RP_GLASS_SHARED)
+	if (!res || resource_size(res) < RP_GLASS_MAP)
 		return -EINVAL;
 	g.phys = res->start;
 	g.base = devm_memremap(&pdev->dev, res->start, resource_size(res), MEMREMAP_WB);
@@ -733,7 +900,6 @@ static int glass_probe(struct platform_device *pdev)
 	g.mode = g.boot_mode = glass_rd(RP_GLASS_MODE_OFF);
 	g.nmodes = min_t(u32, glass_rd(RP_GLASS_MODES_OFF), RP_GLASS_MODES_MAX);
 	g.grid = g.base + RP_GLASS_GRID;
-	g.font = g.base + RP_GLASS_FONT;
 	memcpy(g.palette, vga_palette, sizeof(g.palette));
 	glass_put_palette();
 	glass_wr(RP_GLASS_FLAGS_OFF, 0);

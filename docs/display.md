@@ -186,17 +186,35 @@ black, so the screen would show black bands. Choose another font then
 ## How it works
 
 **The display area** (`boot/glass/src/area.rs`, mirrored in
-`rp2350-glass.h`) is 64 KiB at 0x20058000. Its first 0x8500 bytes are
-Linux's: a header (the mode, the modes there are, a mode change and its
-acknowledgement, the grid's shape and cell size, the cursor, a blank
-flag), the grid (each cell a glyph and a colour pair: the console's VGA
-cells as they are), the font and the 256 colour pairs (foreground and
-background, RGB565). Core 1's part starts on the next page, 0x9000, out
-of reach of a program's mapping: its vector table, the DMA list,
-the blanking lines and a ring of words for the PIO. While a program has
-the console in graphics mode (KDSETMODE), the console driver leaves the
-area alone and the program writes it, through `/dev/glass` (mmap): that is
-how glassterm draws.
+`rp2350-glass.h`) is 172 KiB at 0x2003D000, all of `sram-text` but its
+first 4 KiB (the MTD stays, so the kernel's root keeps its number). Its
+first 0x25900 bytes are Linux's: a header (the mode, the modes there are,
+a mode change and its acknowledgement, what is shown, the grid's shape and
+cell size, the cursor, a blank flag, a framebuffer's format and palette),
+then either text or a framebuffer over the same SRAM. Text is the grid
+(each cell a glyph and a colour pair: the console's VGA cells as they
+are), the font and the 256 colour pairs (foreground and background,
+RGB565). Core 1's part starts on the next page, 0x26000, out of reach of
+a program's mapping: its vector table, the DMA list, the blanking lines
+and a ring of words for the PIO. While a program has the console in
+graphics mode (KDSETMODE), the console driver leaves the area alone and
+the program writes it, through `/dev/glass` (mmap): that is how
+glassterm draws, and the board's X server (`xserver/`).
+
+**The framebuffer** (`boot/glass/src/fb.rs`): 640x480 or 320x200 pixels
+of 4 bits (16 colours) or 2 (4), from a palette of 16 RGB565 colours, at
+0x100 in the area (over the text), shown 640 wide in the middle of the mode (320x200
+doubled to 640x400, black above and below). Only the console on view
+has the display, so text and a framebuffer never need the SRAM at once:
+the driver keeps the console's font and puts it back when a console
+takes the display back. A program shows its framebuffer by writing the
+format, the palette and then the owner word (2); core 1 changes over at
+the next frame's front porch, rewriting the DMA list's active part, so
+the monitor keeps its signal. The list then sends the borders as copies
+of one black line (a DMA read ring) and the picture in blocks of four
+lines from two buffers over the PIO's ring; the handler fills one block's
+buffer while the DMA sends the other, each framebuffer byte through a
+table of the RGB565 pixels it makes (built from the palette each frame).
 
 **The PIO text path** (`boot/glass/src/pio.rs`): PIO0's state machine 1
 (the radio has SM0) turns a stream of words into a whole line, its
@@ -261,3 +279,13 @@ least every millisecond. Reports go to Linux through the I/O area's
 keyboard ring (0x140, a doorbell per batch), and Linux's LEDs come back
 through it. A mouse's motion is summed while the ring is nearly full, so
 a mouse can't crowd out keys.
+
+## X on the display
+
+An X program run on a console starts that console's X server
+(`xserver/`, crystalx), which shows its screen in the framebuffer:
+640x480 or 320x200 at 4 bits (16 colours) or 2 (4 greys), set by `GLASS`
+(`GLASS=320x200x2 ./xeyes`). See xserver/README.md, which also has what
+was found trying DMA for the framebuffer's copies (off by default: a DMA
+reading PSRAM starves core 1's channels and the display loses sync).
+

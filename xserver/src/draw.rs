@@ -505,14 +505,37 @@ impl Server {
             68 => {
                 // PolyArc: the line runs through pixel centers
                 let mut paths = Vec::new();
+                let mut ring = Vec::new();
                 for i in 0..body.len() / 12 {
                     let o = 12 * i;
                     let (x, y, w, h) = (shorts(o), shorts(o + 2), g16(body, o + 4) as f64, g16(body, o + 6) as f64);
                     let (a1, a2) = (gi16(body, o + 8), gi16(body, o + 10));
+                    if a2.abs() >= 360 * 64 && gc.ls == 0 {
+                        // a whole ellipse, solid: the filled one less the
+                        // one inside it, in integers
+                        let si = self.scale as i64;
+                        let (x, y, w, h) = (gi16(body, o) as i64, gi16(body, o + 2) as i64, g16(body, o + 4) as i64, g16(body, o + 6) as i64);
+                        let lw = (gc.lw as i64).max(1);
+                        let (a, b) = (lw / 2, lw - lw / 2);
+                        ring_spans(
+                            [(x - a) * si, (y - a) * si, (w + 1 + 2 * a) * si, (h + 1 + 2 * a) * si],
+                            [(x + b) * si, (y + b) * si, (w + 1 - 2 * b) * si, (h + 1 - 2 * b) * si],
+                            ph,
+                            &mut ring,
+                        );
+                        continue;
+                    }
                     let pts = arc_points((x + w / 2.0) * s, (y + h / 2.0) * s, w / 2.0 * s, h / 2.0 * s, a1, a2);
                     // back to X pixels (stroke_paths scales); offset by half a pixel there
                     let pts: Vec<P> = pts.into_iter().map(|(px, py)| (px / s, py / s)).collect();
                     paths.push((pts, a2.abs() >= 360 * 64));
+                }
+                if !ring.is_empty() {
+                    let paint = self.paint_of(&gc);
+                    self.paint_spans(&pix, win, paint, &ring);
+                }
+                if paths.is_empty() {
+                    return Ok(());
                 }
                 return self.stroke_paths(&pix, win, &gc, paths);
             }
@@ -552,6 +575,14 @@ impl Server {
                     let o = 12 * i;
                     let (x, y, w, h) = (shorts(o), shorts(o + 2), g16(body, o + 4) as f64, g16(body, o + 6) as f64);
                     let (a1, a2) = (gi16(body, o + 8), gi16(body, o + 10));
+                    if a2.abs() >= 360 * 64 {
+                        // a whole ellipse: a span a row, in integers
+                        let si = self.scale as i64;
+                        let (x, y) = (gi16(body, o) as i64, gi16(body, o + 2) as i64);
+                        let (w, h) = (g16(body, o + 4) as i64, g16(body, o + 6) as i64);
+                        ellipse_spans(x * si, y * si, w * si, h * si, ph, &mut spans);
+                        continue;
+                    }
                     let (cx, cy) = ((x + w / 2.0) * s, (y + h / 2.0) * s);
                     let mut pts = arc_points(cx, cy, w / 2.0 * s, h / 2.0 * s, a1, a2);
                     if a2.abs() < 360 * 64 && gc.arc_mode == 1 {
@@ -559,7 +590,9 @@ impl Server {
                     }
                     polys.push(orient(pts));
                 }
-                spans = poly_spans(&polys, false, pw, ph);
+                if !polys.is_empty() {
+                    spans.extend(poly_spans(&polys, false, pw, ph));
+                }
             }
             _ => {}
         }
@@ -576,6 +609,13 @@ impl Server {
             let p = pix.borrow();
             (p.pw, p.ph)
         };
+        if gc.lw <= 1 && gc.ls == 0 {
+            // thin and solid: Bresenham in integers (no FPU on the board)
+            let spans = thin_spans(&paths, gc.cap == 0, self.scale, pw, ph);
+            let paint = self.paint_of(gc);
+            self.paint_spans(pix, win, paint, &spans);
+            return Ok(());
+        }
         let width = if gc.lw == 0 { s } else { gc.lw as f64 * s };
         // thin lines include their last point; wide ones end as the cap says
         let cap = if gc.lw <= 1 && gc.cap != 0 { 3 } else { gc.cap };
@@ -758,6 +798,118 @@ impl Server {
 
 /// Copy the device pixels r (x0, y0, x1, y1) of src to dst, moved by
 /// (ox, oy), clipped to dst; src and dst may be the same buffer.
+/// An ellipse outline: the spans of the one in box `outer` (x, y, w, h,
+/// device pixels) that aren't in the one in `inner`.
+fn ring_spans(outer: [i64; 4], inner: [i64; 4], ph: i32, out: &mut Vec<(i32, i32, i32)>) {
+    let (mut o, mut i) = (Vec::new(), Vec::new());
+    ellipse_spans(outer[0], outer[1], outer[2], outer[3], ph, &mut o);
+    ellipse_spans(inner[0], inner[1], inner[2], inner[3], ph, &mut i);
+    let mut k = 0;
+    for (y, a, b) in o {
+        while k < i.len() && i[k].0 < y {
+            k += 1;
+        }
+        match i.get(k).filter(|s| s.0 == y) {
+            Some(&(_, c, d)) if c < d => {
+                if a < c {
+                    out.push((y, a, c.min(b)));
+                }
+                if d < b {
+                    out.push((y, d.max(a), b));
+                }
+            }
+            _ => out.push((y, a, b)),
+        }
+    }
+}
+
+/// Thin solid lines through paths of points (X pixels), Bresenham's, as
+/// device spans; each pixel once. A path's last point is left out with
+/// CapNotLast (`not_last`), as are the joins' (the next segment has them).
+fn thin_spans(paths: &[(Vec<P>, bool)], not_last: bool, scale: i32, pw: i32, ph: i32) -> Vec<(i32, i32, i32)> {
+    let mut px: Vec<(i32, i32)> = Vec::new();
+    for (pts, closed) in paths {
+        let ip: Vec<(i32, i32)> = pts.iter().map(|&(x, y)| (x.round() as i32, y.round() as i32)).collect();
+        if ip.is_empty() {
+            continue;
+        }
+        let mut segs: Vec<((i32, i32), (i32, i32))> = ip.windows(2).map(|w| (w[0], w[1])).collect();
+        if *closed && ip.len() > 2 && ip[0] != ip[ip.len() - 1] {
+            segs.push((ip[ip.len() - 1], ip[0]));
+        }
+        for ((x0, y0), (x1, y1)) in segs {
+            let (dx, dy) = ((x1 - x0).abs(), -(y1 - y0).abs());
+            let (sx, sy) = (if x0 < x1 { 1 } else { -1 }, if y0 < y1 { 1 } else { -1 });
+            let (mut x, mut y, mut e) = (x0, y0, dx + dy);
+            while (x, y) != (x1, y1) {
+                px.push((y, x));
+                let e2 = 2 * e;
+                if e2 >= dy {
+                    e += dy;
+                    x += sx;
+                }
+                if e2 <= dx {
+                    e += dx;
+                    y += sy;
+                }
+            }
+        }
+        if !*closed && !not_last || ip.len() == 1 {
+            let (x, y) = ip[ip.len() - 1];
+            px.push((y, x));
+        }
+    }
+    px.sort_unstable();
+    px.dedup();
+    // runs of pixels in a row, each an s x s block
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < px.len() {
+        let (y, x) = px[i];
+        let mut j = i + 1;
+        while j < px.len() && px[j] == (y, px[j - 1].1 + 1) {
+            j += 1;
+        }
+        let (xa, xb) = ((x * scale).max(0), ((px[j - 1].1 + 1) * scale).min(pw));
+        if xa < xb {
+            for r in (y * scale).max(0)..((y + 1) * scale).min(ph) {
+                spans.push((r, xa, xb));
+            }
+        }
+        i = j;
+    }
+    spans
+}
+
+/// The pixels whose centres are inside the ellipse in the box (x, y, w,
+/// h), device pixels, as spans, rows 0..ph. In integers, doubled (a
+/// pixel's centre is 2p+1): the board has no FPU, floats are library calls.
+fn ellipse_spans(x: i64, y: i64, w: i64, h: i64, ph: i32, out: &mut Vec<(i32, i32, i32)>) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let (cx, cy, rx, ry) = (2 * x + w, 2 * y + h, w, h);
+    let (rx2, ry2) = (rx * rx, ry * ry);
+    for py in y.max(0)..(y + h).min(ph as i64) {
+        let dy = 2 * py + 1 - cy;
+        if dy.abs() >= ry {
+            continue;
+        }
+        // the widest d with d^2 ry^2 < rx^2 (ry^2 - dy^2)
+        let q = rx2 * (ry2 - dy * dy);
+        let mut d = (((q - 1) / ry2) as u64).isqrt() as i64;
+        while (d + 1) * (d + 1) * ry2 < q {
+            d += 1;
+        }
+        // centres 2p+1 in [cx-d, cx+d]
+        let xa = (cx - d - 1 + 1).div_euclid(2);
+        let xb = (cx + d - 1).div_euclid(2) + 1;
+        if xa < xb {
+            out.push((py as i32, xa as i32, xb as i32));
+        }
+    }
+}
+
 fn copy_rows(src: &PixRef, dst: &PixRef, r: [i32; 4], (ox, oy): (i32, i32)) {
     let [x0, y0, x1, y1] = r;
     let same = Rc::ptr_eq(src, dst);
@@ -851,4 +1003,36 @@ fn dash_pieces(pts: &[P], dash: &[f64], offset: f64) -> Vec<Vec<P>> {
         res.push(piece);
     }
     res
+}
+
+#[cfg(test)]
+mod ellipse_tests {
+    /// The integer spans have the pixels whose centres a float test puts
+    /// inside, give or take one at a span's end (a centre on the edge).
+    #[test]
+    fn spans_match_float() {
+        for (x, y, w, h) in [(10, 20, 9, 9), (0, 0, 1, 1), (-5, 3, 40, 17), (100, 50, 230, 170), (3, 4, 2, 30)] {
+            let mut v = Vec::new();
+            super::ellipse_spans(x, y, w, h, 480, &mut v);
+            let (cx, cy, rx, ry) = (x as f64 + w as f64 / 2.0, y as f64 + h as f64 / 2.0, w as f64 / 2.0, h as f64 / 2.0);
+            for py in y.max(0)..y + h {
+                let yc = py as f64 + 0.5;
+                let inside: Vec<i64> = (x - 1..x + w + 1)
+                    .filter(|&px| {
+                        let (dx, dy) = ((px as f64 + 0.5 - cx) / rx, (yc - cy) / ry);
+                        dx * dx + dy * dy < 1.0
+                    })
+                    .collect();
+                let got = v.iter().find(|s| s.0 as i64 == py);
+                match (inside.first(), got) {
+                    (None, None) => {}
+                    (Some(&a), Some(&(_, xa, xb))) => {
+                        let b = *inside.last().unwrap() + 1;
+                        assert!((xa as i64 - a).abs() <= 1 && (xb as i64 - b).abs() <= 1, "box {x},{y} {w}x{h} row {py}: {xa}..{xb} vs {a}..{b}");
+                    }
+                    (a, g) => assert!(inside.len() <= 1, "box {x},{y} {w}x{h} row {py}: {g:?} vs {a:?}"),
+                }
+            }
+        }
+    }
 }

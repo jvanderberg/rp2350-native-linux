@@ -20,6 +20,20 @@ pub enum Stream {
 }
 
 impl Stream {
+    /// Its file descriptor (-1 where there are none).
+    fn fd(&self) -> i32 {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            match self {
+                Stream::Tcp(s) => s.as_raw_fd(),
+                Stream::Unix(s) => s.as_raw_fd(),
+            }
+        }
+        #[cfg(not(unix))]
+        -1
+    }
+
     fn try_clone(&self) -> io::Result<Stream> {
         Ok(match self {
             Stream::Tcp(s) => Stream::Tcp(s.try_clone()?),
@@ -74,6 +88,10 @@ pub enum Msg {
     Closed(u64),
     /// a line of the control language (stdin)
     Cmd(String),
+    /// a signal (`glass::signals`)
+    Signal(i32),
+    /// an input device's event: type, code, value (`input`)
+    Input(u16, u16, i32),
 }
 
 pub type Notify = Arc<dyn Fn(Msg) + Send + Sync>;
@@ -81,10 +99,12 @@ pub type Notify = Arc<dyn Fn(Msg) + Send + Sync>;
 // a connection's serial number (no 64-bit atomics on the board)
 static SERIAL: AtomicUsize = AtomicUsize::new(1);
 
-/// A thread with a small stack: the board's process has 4 MiB for
-/// everything, and std's default stack is 2 MiB.
-fn spawn<F: FnOnce() + Send + 'static>(f: F) {
-    thread::Builder::new().stack_size(64 * 1024).spawn(f).expect("can't start a thread");
+/// A thread with a small stack: std's default is 2 MiB, and on the board
+/// each stack is part of the process's one block, which must fit in the
+/// pool whole (to start, grow or come back from swap). These threads only
+/// read and pass messages on.
+pub fn spawn<F: FnOnce() + Send + 'static>(f: F) {
+    thread::Builder::new().stack_size(16 * 1024).spawn(f).expect("can't start a thread");
 }
 
 fn accepted(s: Stream, n: u32, notify: &Notify) {
@@ -153,6 +173,65 @@ pub fn listen(n: u32, tcp: Option<String>, notify: Notify) -> io::Result<Vec<Str
     Ok(said)
 }
 
+/// Whether the clients are held: their requests aren't passed on (the
+/// server's console isn't on view, `glass`), so they and the server sleep
+/// and the kernel can swap them out. A held reader waits in poll() for its
+/// client to hang up or for the hold to end (a byte in `WAKE`, left there
+/// while not held), never waking on its own.
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static WAKE: std::sync::OnceLock<[libc::c_int; 2]> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn wake() -> [libc::c_int; 2] {
+    *WAKE.get_or_init(|| {
+        let mut p = [-1; 2];
+        // SAFETY: two ints for pipe2.
+        unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        p
+    })
+}
+
+/// Hold the clients' requests, or let them go on.
+pub fn hold(on: bool) {
+    HELD.store(on, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(target_os = "linux")]
+    {
+        let [r, w] = wake();
+        let mut b = [0u8; 16];
+        // SAFETY: reads into and writes from local bytes, on our pipe.
+        unsafe {
+            if on {
+                while libc::read(r, b.as_mut_ptr() as *mut libc::c_void, b.len()) > 0 {}
+            } else {
+                libc::write(w, b.as_ptr() as *const libc::c_void, 1);
+            }
+        }
+    }
+}
+
+/// Until the clients aren't held; false if the client on `fd` hung up
+/// meanwhile.
+fn unheld(_fd: i32) -> bool {
+    while HELD.load(std::sync::atomic::Ordering::SeqCst) {
+        #[cfg(target_os = "linux")]
+        {
+            let mut p = [
+                libc::pollfd { fd: _fd, events: libc::POLLRDHUP, revents: 0 },
+                libc::pollfd { fd: wake()[0], events: libc::POLLIN, revents: 0 },
+            ];
+            // SAFETY: two pollfds.
+            unsafe { libc::poll(p.as_mut_ptr(), 2, -1) };
+            if p[0].revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0 {
+                return false;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    true
+}
+
 /// Start a client's reader and writer; returns where to send its bytes and
 /// a handle to shut it down with.
 pub fn start(serial: u64, s: Stream, notify: Notify) -> io::Result<(Sender<Vec<u8>>, Stream)> {
@@ -160,11 +239,19 @@ pub fn start(serial: u64, s: Stream, notify: Notify) -> io::Result<(Sender<Vec<u
     let mut wr = s.try_clone()?;
     let (tx, rx) = channel::<Vec<u8>>();
     spawn(move || {
-        let mut buf = vec![0u8; 1 << 16];
+        let mut buf = vec![0u8; 16 * 1024];
+        let fd = rd.fd();
         loop {
             match rd.read(&mut buf) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => notify(Msg::Data(serial, buf[..n].to_vec())),
+                Ok(n) => {
+                    // held: these bytes wait, and the client once its
+                    // socket is full; a client that hangs up is seen
+                    if !unheld(fd) {
+                        break;
+                    }
+                    notify(Msg::Data(serial, buf[..n].to_vec()))
+                }
             }
         }
         notify(Msg::Closed(serial));

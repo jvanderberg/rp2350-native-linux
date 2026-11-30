@@ -51,8 +51,8 @@ pub const TREQ_PERMANENT: u32 = 63;
 pub const CTRL_CHANNEL: u32 =
     EN | HIGH_PRIORITY | SIZE_WORD | INCR_READ | INCR_WRITE | ring_size(4) | RING_WRITE | chain_to(CH_CTRL) | treq(TREQ_PERMANENT) | IRQ_QUIET;
 
-const DATA: u32 = EN | HIGH_PRIORITY | SIZE_WORD | INCR_READ | chain_to(CH_CTRL) | treq(TREQ_HSTX);
-const WRAP_CTRL: u32 = EN | SIZE_WORD | chain_to(CH_CTRL) | treq(TREQ_PERMANENT) | IRQ_QUIET;
+pub(crate) const DATA: u32 = EN | HIGH_PRIORITY | SIZE_WORD | INCR_READ | chain_to(CH_CTRL) | treq(TREQ_HSTX);
+pub(crate) const WRAP_CTRL: u32 = EN | SIZE_WORD | chain_to(CH_CTRL) | treq(TREQ_PERMANENT) | IRQ_QUIET;
 
 /// The first active block (after the front porch, the sync and the back porch).
 pub const FIRST_ACTIVE: usize = 3;
@@ -89,12 +89,29 @@ pub fn build(m: &Mode, a: &Addrs, rx: u32, out: &mut [[u32; 4]]) {
     let on = a.blank + 4 * w * crate::area::BLANK_OFF_LINES as u32;
     out[1] = [DATA, on, fifo, line(m.v.sync)];
     out[2] = [DATA, a.blank, fifo, line(m.v.back)];
+    assert!(out.len() >= blocks(m));
+    // SAFETY: checked just above.
+    unsafe { build_active(m, a, rx, out.as_mut_ptr()) };
+}
+
+/// The text's active blocks and the wrap, from `FIRST_ACTIVE` (what
+/// changes between text and a framebuffer, `crate::fb::build_active`).
+///
+/// # Safety
+/// `out` holds `blocks(m)` blocks (no bounds check: core 1's handler
+/// can't reach a panic).
+#[inline(always)]
+pub unsafe fn build_active(m: &Mode, a: &Addrs, rx: u32, out: *mut [u32; 4]) {
+    let fifo = a.hstx_fifo;
     let n = active_blocks(m);
     let words = (LINES_PER_BLOCK * (crate::hstx::HEADER_WORDS + m.width() / 2)) as u32;
-    for k in 0..n {
-        out[FIRST_ACTIVE + k] = [DATA & !INCR_READ, rx, fifo, words];
+    // SAFETY: the caller's.
+    unsafe {
+        for k in 0..n {
+            *out.add(FIRST_ACTIVE + k) = [DATA & !INCR_READ, rx, fifo, words];
+        }
+        *out.add(FIRST_ACTIVE + n) = [WRAP_CTRL, a.wrap, a.ctrl_read_addr, 1];
     }
-    out[FIRST_ACTIVE + n] = [WRAP_CTRL, a.wrap, a.ctrl_read_addr, 1];
 }
 
 /// The block `CH_CTRL` loads next, from its READ_ADDR.

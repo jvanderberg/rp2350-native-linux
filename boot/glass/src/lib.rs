@@ -8,6 +8,9 @@
 //!   each line into a few stream words eight lines ahead of the display,
 //!   PIO0 makes the line's pixels from them (`pio`), and DMA sends them to
 //!   the HSTX, which encodes TMDS.
+//! - **Or a framebuffer.** A program that has the screen (an X server)
+//!   can show 640x480 or 320x200 pixels of 2 or 4 bits instead, in the
+//!   same SRAM (`fb`): core 1 makes each line's RGB565 from a table.
 //! - **Modes.** Each mode (`mode`) fixes the CPU speed: the pixel clock is
 //!   clk_sys divided by a whole number and by 5, so the setup screen sets
 //!   the speed from the mode.
@@ -21,6 +24,7 @@
 extern crate std;
 
 pub mod area;
+pub mod fb;
 pub mod hstx;
 pub mod list;
 pub mod mode;

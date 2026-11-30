@@ -38,8 +38,11 @@ static void oval(x_fixed cx, x_fixed cy, x_fixed rx, x_fixed ry)
         x_fill_ellipse((cx - rx) >> 16, (cy - ry) >> 16, (2 * rx) >> 16, (2 * ry) >> 16);
 }
 
-/* One eye centred on (cx, cy), looking at the mouse at (mx, my). */
-static void eye(int cx, int cy, int rx, int ry, int mx, int my)
+/* One eye centred on (cx, cy), looking at the mouse at (mx, my): all of
+ * it if `full`, else only the pupil, moved from where it was (*opx, *opy:
+ * drawn over in white), so that a window drawn in directly (no back
+ * buffer) never shows the eye half drawn. */
+static void eye(int cx, int cy, int rx, int ry, int mx, int my, int full, x_fixed *opx, x_fixed *opy)
 {
     int m = rx < ry ? rx : ry;
     int t = m / 10 + 1;                 /* outline */
@@ -49,10 +52,12 @@ static void eye(int cx, int cy, int rx, int ry, int mx, int my)
     unsigned long long lhs, lim;
     x_fixed px, py;
 
-    x_color(x_rgb(0, 0, 0));
-    oval(X_FX(cx), X_FX(cy), X_FX(rx), X_FX(ry));
-    x_color(x_rgb(255, 255, 255));
-    oval(X_FX(cx), X_FX(cy), X_FX(rx - t), X_FX(ry - t));
+    if (full) {
+        x_color(x_rgb(0, 0, 0));
+        oval(X_FX(cx), X_FX(cy), X_FX(rx), X_FX(ry));
+        x_color(x_rgb(255, 255, 255));
+        oval(X_FX(cx), X_FX(cy), X_FX(rx - t), X_FX(ry - t));
+    }
     if (ax < 0)
         ax = 0;
     if (ay < 0)
@@ -68,13 +73,22 @@ static void eye(int cx, int cy, int rx, int ry, int mx, int my)
         px = X_FX(cx) + (x_fixed)(d ? (dx << 16) * s / d : 0);
         py = X_FX(cy) + (x_fixed)(d ? (dy << 16) * s / d : 0);
     }
+    if (!full && px == *opx && py == *opy)
+        return;
+    if (!full) {
+        x_color(x_rgb(255, 255, 255));
+        oval(*opx, *opy, X_FX(pr), X_FX(pr));
+    }
     x_color(x_rgb(0, 0, 0));
     oval(px, py, X_FX(pr), X_FX(pr));
+    *opx = px;
+    *opy = py;
 }
 
 int main(int argc, char **argv)
 {
-    int mx = 0, my = 0, last_x = -1, last_y = -1, dirty = 1;
+    int mx = 0, my = 0, last_x = -1, last_y = -1, dirty = 1, full = 1;
+    x_fixed pupil[4] = { 0, 0, 0, 0 };
 
     if (x_open(argc > 1 ? argv[1] : NULL) < 0)
         return 1;
@@ -92,7 +106,7 @@ int main(int argc, char **argv)
                 return 0;
             }
             if (e.type == XE_RESIZE)
-                dirty = 1;
+                dirty = full = 1;
         }
         if (x_pointer(&mx, &my) && (mx != last_x || my != last_y)) {
             last_x = mx;
@@ -100,12 +114,17 @@ int main(int argc, char **argv)
             dirty = 1;
         }
         if (dirty) {
-            x_color(x_rgb(255, 255, 255));
-            x_fill_rect(0, 0, x_width, x_height);
-            if (rx > 4 && ry > 4) {
-                eye(x_width / 4, x_height / 2, rx, ry, mx, my);
-                eye(3 * x_width / 4, x_height / 2, rx, ry, mx, my);
+            /* the background only when it all changed: each eye's white
+             * covers its old pupil */
+            if (full) {
+                x_color(x_rgb(255, 255, 255));
+                x_fill_rect(0, 0, x_width, x_height);
             }
+            if (rx > 4 && ry > 4) {
+                eye(x_width / 4, x_height / 2, rx, ry, mx, my, full, &pupil[0], &pupil[1]);
+                eye(3 * x_width / 4, x_height / 2, rx, ry, mx, my, full, &pupil[2], &pupil[3]);
+            }
+            full = 0;
             x_present();
             dirty = 0;
         }

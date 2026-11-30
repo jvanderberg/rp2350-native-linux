@@ -32,7 +32,8 @@ pub type PixRef = Rc<RefCell<Pix>>;
 /// depth 1, 2 to a byte up to depth 4, a byte up to 8, else a u32.
 #[derive(Clone)]
 pub enum Buf {
-    /// `n` pixels of 1 or 4 bits (`bits`), the first in a byte's low bits
+    /// `n` pixels of 1 or 4 bits (`bits`): at 4, the first in a byte's top
+    /// bits (as the glass framebuffer has them); at 1, in its low bit
     Packed { bits: u8, n: usize, v: Vec<u8> },
     B8(Vec<u8>),
     B32(Vec<u32>),
@@ -50,7 +51,7 @@ impl Buf {
     #[inline]
     pub fn get(&self, i: usize) -> u32 {
         match self {
-            Buf::Packed { bits: 4, v, .. } => (v[i >> 1] >> ((i & 1) * 4) & 15) as u32,
+            Buf::Packed { bits: 4, v, .. } => (v[i >> 1] >> ((!i & 1) * 4) & 15) as u32,
             Buf::Packed { v, .. } => (v[i >> 3] >> (i & 7) & 1) as u32,
             Buf::B8(v) => v[i] as u32,
             Buf::B32(v) => v[i],
@@ -60,7 +61,7 @@ impl Buf {
     pub fn set(&mut self, i: usize, x: u32) {
         match self {
             Buf::Packed { bits: 4, v, .. } => {
-                let sh = (i & 1) * 4;
+                let sh = (!i & 1) * 4;
                 let b = &mut v[i >> 1];
                 *b = (*b & !(15 << sh)) | ((x as u8 & 15) << sh);
             }
@@ -109,6 +110,28 @@ impl Buf {
     /// Pixels from a on into out (as many as it holds).
     pub fn read_to(&self, a: usize, out: &mut [u32]) {
         match self {
+            Buf::Packed { bits: 4, v, .. } => {
+                // two pixels a byte, the first in the top bits
+                let mut o = out.iter_mut();
+                let mut i = a;
+                if i & 1 == 1 {
+                    match o.next() {
+                        Some(x) => *x = (v[i >> 1] & 15) as u32,
+                        None => return,
+                    }
+                    i += 1;
+                }
+                for &b in &v[i >> 1..] {
+                    match o.next() {
+                        Some(x) => *x = (b >> 4) as u32,
+                        None => return,
+                    }
+                    match o.next() {
+                        Some(x) => *x = (b & 15) as u32,
+                        None => return,
+                    }
+                }
+            }
             Buf::Packed { .. } => {
                 for (k, o) in out.iter_mut().enumerate() {
                     *o = self.get(a + k);
@@ -144,6 +167,22 @@ impl Buf {
         match (self, other) {
             (Buf::B8(d), Buf::B8(s)) => d[a..a + n].copy_from_slice(&s[b..b + n]),
             (Buf::B32(d), Buf::B32(s)) => d[a..a + n].copy_from_slice(&s[b..b + n]),
+            // packed alike, in the same place in their bytes: whole bytes
+            (d @ Buf::Packed { .. }, s @ Buf::Packed { .. }) if packed_alike(d, s, a, b) => {
+                let per = d.per_byte();
+                let lead = ((per - a % per) % per).min(n);
+                for i in 0..lead {
+                    d.set(a + i, s.get(b + i));
+                }
+                let (a2, b2) = (a + lead, b + lead);
+                let bytes = (n - lead) / per;
+                if let (Buf::Packed { v: dv, .. }, Buf::Packed { v: sv, .. }) = (&mut *d, s) {
+                    dv[a2 / per..a2 / per + bytes].copy_from_slice(&sv[b2 / per..b2 / per + bytes]);
+                }
+                for i in lead + bytes * per..n {
+                    d.set(a + i, s.get(b + i));
+                }
+            }
             (d, s) => {
                 for i in 0..n {
                     d.set(a + i, s.get(b + i));
@@ -151,8 +190,56 @@ impl Buf {
             }
         }
     }
+    /// Pixels to a byte (Packed), else 1.
+    fn per_byte(&self) -> usize {
+        match self {
+            Buf::Packed { bits, .. } => 8 / *bits as usize,
+            _ => 1,
+        }
+    }
     pub fn copy_within(&mut self, r: std::ops::Range<usize>, to: usize) {
         match self {
+            Buf::Packed { bits, v, .. } if r.start.abs_diff(to) % (8 / *bits as usize) == 0 => {
+                // in the same place in their bytes: whole bytes in the middle
+                let per = 8 / *bits as usize;
+                let n = r.end - r.start;
+                let lead = ((per - r.start % per) % per).min(n);
+                let bytes = (n - lead) / per;
+                let (s0, d0) = ((r.start + lead) / per, (to + lead) / per);
+                let tail = lead + bytes * per..n;
+                let (bits, start) = (*bits, r.start);
+                // the ends pixel by pixel, after the bytes when moving up
+                // (the bytes don't overlap the ends' pixels in a way that
+                // matters: each end is outside the byte run on both sides)
+                let px = |this: &mut [u8], k: usize| {
+                    let (si, di) = (start + k, to + k);
+                    if bits == 4 {
+                        let x = this[si >> 1] >> ((!si & 1) * 4) & 15;
+                        let sh = (!di & 1) * 4;
+                        this[di >> 1] = (this[di >> 1] & !(15 << sh)) | (x << sh);
+                    } else {
+                        let x = this[si >> 3] >> (si & 7) & 1;
+                        this[di >> 3] = (this[di >> 3] & !(1 << (di & 7))) | (x << (di & 7));
+                    }
+                };
+                if to > start {
+                    for k in tail.clone().rev() {
+                        px(v, k);
+                    }
+                    v.copy_within(s0..s0 + bytes, d0);
+                    for k in (0..lead).rev() {
+                        px(v, k);
+                    }
+                } else {
+                    for k in 0..lead {
+                        px(v, k);
+                    }
+                    v.copy_within(s0..s0 + bytes, d0);
+                    for k in tail {
+                        px(v, k);
+                    }
+                }
+            }
             Buf::Packed { .. } => {
                 // in the order that reads each pixel before it is written
                 let n = r.end - r.start;
@@ -181,9 +268,164 @@ impl Buf {
     }
 }
 
+/// Both packed with the same bits, pixels a and b in the same place in
+/// their bytes.
+fn packed_alike(d: &Buf, s: &Buf, a: usize, b: usize) -> bool {
+    match (d, s) {
+        (Buf::Packed { bits: x, .. }, Buf::Packed { bits: y, .. }) => x == y && a % (8 / *x as usize) == b % (8 / *x as usize),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Buf;
+
+    #[allow(dead_code)]
+    fn fill_polys_f64(polys: &[Vec<super::Pt>], evenodd: bool, w: i32, h: i32, mut f: impl FnMut(i32, i32, i32)) {
+        struct E {
+            x0: f64,
+            y0: f64,
+            y1: f64,
+            k: f64,
+            dir: i32,
+        }
+        let mut es = Vec::new();
+        let (mut miny, mut maxy) = (f64::MAX, f64::MIN);
+        for p in polys {
+            let n = p.len();
+            if n < 2 {
+                continue;
+            }
+            for i in 0..n {
+                let (a, b) = (p[i], p[(i + 1) % n]);
+                if a.1 == b.1 {
+                    continue;
+                }
+                let (lo, hi, dir) = if a.1 < b.1 { (a, b, 1) } else { (b, a, -1) };
+                miny = miny.min(lo.1);
+                maxy = maxy.max(hi.1);
+                es.push(E { x0: lo.0, y0: lo.1, y1: hi.1, k: (hi.0 - lo.0) / (hi.1 - lo.1), dir });
+            }
+        }
+        if es.is_empty() {
+            return;
+        }
+        let r0 = ((miny - 0.5).ceil() as i32).max(0);
+        let r1 = (((maxy - 0.5).ceil() as i32) - 1).min(h - 1);
+        let mut xs: Vec<(f64, i32)> = Vec::new();
+        for r in r0..=r1 {
+            let yc = r as f64 + 0.5;
+            xs.clear();
+            for e in &es {
+                if yc >= e.y0 && yc < e.y1 {
+                    xs.push((e.x0 + (yc - e.y0) * e.k, e.dir));
+                }
+            }
+            xs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let mut wind = 0;
+            for i in 0..xs.len() {
+                let before = if evenodd { wind & 1 != 0 } else { wind != 0 };
+                wind += if evenodd { 1 } else { xs[i].1 };
+                let after = if evenodd { wind & 1 != 0 } else { wind != 0 };
+                if !before && after {
+                    // an inside run starts at xs[i]; find where it ends
+                    let xa = xs[i].0;
+                    let mut j = i + 1;
+                    let mut wj = wind;
+                    while j < xs.len() {
+                        wj += if evenodd { 1 } else { xs[j].1 };
+                        let inside = if evenodd { wj & 1 != 0 } else { wj != 0 };
+                        if !inside {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    let xb = if j < xs.len() { xs[j].0 } else { xa };
+                    let p0 = ((xa - 0.5).ceil() as i32).max(0);
+                    let p1 = ((xb - 0.5).ceil() as i32).min(w);
+                    if p0 < p1 {
+                        f(r, p0, p1);
+                    }
+                }
+            }
+        }
+    }
+    
+    /// Spans of polygons as a vector.
+
+    #[test]
+    fn fixed_fill_matches_float() {
+        let mut seed = 12345u32;
+        let mut rnd = |m: f64| {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            (seed >> 8) as f64 / (1u32 << 24) as f64 * m
+        };
+        let mut diff = 0;
+        let mut total = 0;
+        for _ in 0..300 {
+            let n = 3 + (rnd(6.0) as usize);
+            let p: Vec<(f64, f64)> = (0..n).map(|_| (rnd(700.0) - 30.0, rnd(520.0) - 20.0)).collect();
+            for evenodd in [false, true] {
+                let polys = vec![p.clone()];
+                let mut a = Vec::new();
+                fill_polys_f64(&polys, evenodd, 640, 480, |y, x0, x1| a.push((y, x0, x1)));
+                let mut b = Vec::new();
+                super::fill_polys(&polys, evenodd, 640, 480, |y, x0, x1| b.push((y, x0, x1)));
+                a.sort();
+                b.sort();
+                total += a.len();
+                // fixed point may move an end by a pixel where a centre is
+                // within rounding of an edge: the covered pixels agree to a
+                // pixel a row or so
+                let px = |v: &Vec<(i32, i32, i32)>| v.iter().map(|s| (s.2 - s.1) as i64).sum::<i64>();
+                let rows = a.len().max(b.len()) as i64;
+                if (px(&a) - px(&b)).abs() > rows / 20 + 2 {
+                    diff += 1;
+                }
+            }
+        }
+        assert!(diff == 0, "{diff} of 600 fills differ (spans {total})");
+    }
+
+    #[test]
+    fn packed_copies() {
+        for bits in [1u8, 4] {
+            let m = (1u32 << bits) - 1;
+            let n = 61;
+            for a in 0..9 {
+                for b in 0..9 {
+                    for len in [0usize, 1, 3, 8, 17, 40] {
+                        let mut s = Buf::new(bits, n);
+                        let mut d = Buf::new(bits, n);
+                        for i in 0..n {
+                            s.set(i, (i as u32 * 5 + 1) & m);
+                            d.set(i, (i as u32 * 3) & m);
+                        }
+                        let mut want: Vec<u32> = (0..n).map(|i| d.get(i)).collect();
+                        for i in 0..len {
+                            want[a + i] = s.get(b + i);
+                        }
+                        d.copy_from(a, &s, b, len);
+                        assert_eq!((0..n).map(|i| d.get(i)).collect::<Vec<_>>(), want, "copy_from bits {bits} a {a} b {b} n {len}");
+                        // within one buffer
+                        let mut w: Vec<u32> = (0..n).map(|i| s.get(i)).collect();
+                        let orig = w.clone();
+                        for i in 0..len {
+                            w[a + i] = orig[b + i];
+                        }
+                        let mut t = s.clone();
+                        t.copy_within(b..b + len, a);
+                        assert_eq!((0..n).map(|i| t.get(i)).collect::<Vec<_>>(), w, "copy_within bits {bits} from {b} to {a} n {len}");
+                        // read_to
+                        let mut out = vec![0u32; len];
+                        s.read_to(b, &mut out);
+                        assert_eq!(out, orig[b..b + len].to_vec(), "read_to bits {bits} at {b} n {len}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn packed_pixels() {
@@ -495,53 +737,88 @@ pub type Pt = (f64, f64);
 /// Non-anti-aliased fill of polygons (device coordinates): a pixel is in if
 /// its center is, by the even-odd or the winding rule. Calls `f(row, x0, x1)`.
 pub fn fill_polys(polys: &[Vec<Pt>], evenodd: bool, w: i32, h: i32, mut f: impl FnMut(i32, i32, i32)) {
+    // In 16.16 fixed point, an active list of edges stepped a row at a
+    // time: the board has no FPU (floats are library calls), so the points
+    // are turned into integers once and nothing per row is a float.
     struct E {
-        x0: f64,
-        y0: f64,
-        y1: f64,
-        k: f64,
+        r0: i32, // the first and last+1 rows whose centres it crosses
+        r1: i32,
+        x: i64, // x at row r0's centre, then the current row's
+        k: i64, // x per row
         dir: i32,
     }
-    let mut es = Vec::new();
-    let (mut miny, mut maxy) = (f64::MAX, f64::MIN);
+    const ONE: i64 = 1 << 16;
+    let fx = |v: f64| (v * ONE as f64) as i64;
+    let mut es: Vec<E> = Vec::new();
     for p in polys {
         let n = p.len();
         if n < 2 {
             continue;
         }
+        let q: Vec<(i64, i64)> = p.iter().map(|&(x, y)| (fx(x), fx(y))).collect();
         for i in 0..n {
-            let (a, b) = (p[i], p[(i + 1) % n]);
+            let (a, b) = (q[i], q[(i + 1) % n]);
             if a.1 == b.1 {
                 continue;
             }
             let (lo, hi, dir) = if a.1 < b.1 { (a, b, 1) } else { (b, a, -1) };
-            miny = miny.min(lo.1);
-            maxy = maxy.max(hi.1);
-            es.push(E { x0: lo.0, y0: lo.1, y1: hi.1, k: (hi.0 - lo.0) / (hi.1 - lo.1), dir });
+            // rows r with lo.y <= r + 0.5 < hi.y
+            let r0 = (lo.1 - ONE / 2 + ONE - 1).div_euclid(ONE);
+            let r1 = (hi.1 - ONE / 2 + ONE - 1).div_euclid(ONE);
+            if r0 >= r1 {
+                continue;
+            }
+            let k = (hi.0 - lo.0) * ONE / (hi.1 - lo.1);
+            let x = lo.0 + ((r0 * ONE + ONE / 2 - lo.1) * k).div_euclid(ONE);
+            es.push(E { r0: r0.clamp(-1, h as i64) as i32, r1: r1.clamp(-1, h as i64) as i32, x, k, dir });
+            // rows above the screen: step x down to row 0
+            let e = es.last_mut().unwrap();
+            if r0 < 0 && r1 > 0 {
+                e.x += -r0 * e.k;
+                e.r0 = 0;
+            }
         }
     }
+    es.retain(|e| e.r0 < e.r1 && e.r1 > 0 && e.r0 < h);
     if es.is_empty() {
         return;
     }
-    let r0 = ((miny - 0.5).ceil() as i32).max(0);
-    let r1 = (((maxy - 0.5).ceil() as i32) - 1).min(h - 1);
-    let mut xs: Vec<(f64, i32)> = Vec::new();
-    for r in r0..=r1 {
-        let yc = r as f64 + 0.5;
+    es.sort_by_key(|e| e.r0);
+    let mut active: Vec<usize> = Vec::new();
+    let mut xs: Vec<(i64, i32)> = Vec::new();
+    let mut next = 0;
+    let mut r = es[0].r0.max(0);
+    let last = es.iter().map(|e| e.r1).max().unwrap().min(h);
+    while r < last {
+        while next < es.len() && es[next].r0 <= r {
+            active.push(next);
+            next += 1;
+        }
+        active.retain(|&i| es[i].r1 > r);
+        if active.is_empty() {
+            if next >= es.len() {
+                break;
+            }
+            r = es[next].r0;
+            continue;
+        }
         xs.clear();
-        for e in &es {
-            if yc >= e.y0 && yc < e.y1 {
-                xs.push((e.x0 + (yc - e.y0) * e.k, e.dir));
+        xs.extend(active.iter().map(|&i| (es[i].x, es[i].dir)));
+        // nearly sorted from the row before: insertion sort
+        for a in 1..xs.len() {
+            let mut b = a;
+            while b > 0 && xs[b - 1].0 > xs[b].0 {
+                xs.swap(b - 1, b);
+                b -= 1;
             }
         }
-        xs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         let mut wind = 0;
-        for i in 0..xs.len() {
+        let mut i = 0;
+        while i < xs.len() {
             let before = if evenodd { wind & 1 != 0 } else { wind != 0 };
             wind += if evenodd { 1 } else { xs[i].1 };
             let after = if evenodd { wind & 1 != 0 } else { wind != 0 };
             if !before && after {
-                // an inside run starts at xs[i]; find where it ends
                 let xa = xs[i].0;
                 let mut j = i + 1;
                 let mut wj = wind;
@@ -554,17 +831,22 @@ pub fn fill_polys(polys: &[Vec<Pt>], evenodd: bool, w: i32, h: i32, mut f: impl 
                     j += 1;
                 }
                 let xb = if j < xs.len() { xs[j].0 } else { xa };
-                let p0 = ((xa - 0.5).ceil() as i32).max(0);
-                let p1 = ((xb - 0.5).ceil() as i32).min(w);
+                // pixels whose centres are in [xa, xb)
+                let p0 = ((xa - ONE / 2 + ONE - 1).div_euclid(ONE)).max(0) as i32;
+                let p1 = ((xb - ONE / 2 + ONE - 1).div_euclid(ONE)).min(w as i64) as i32;
                 if p0 < p1 {
                     f(r, p0, p1);
                 }
             }
+            i += 1;
         }
+        for &i in &active {
+            es[i].x += es[i].k;
+        }
+        r += 1;
     }
 }
 
-/// Spans of polygons as a vector.
 pub fn poly_spans(polys: &[Vec<Pt>], evenodd: bool, w: i32, h: i32) -> Vec<(i32, i32, i32)> {
     let mut v = Vec::new();
     fill_polys(polys, evenodd, w, h, |y, a, b| v.push((y, a, b)));

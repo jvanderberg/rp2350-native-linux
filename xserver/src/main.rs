@@ -10,6 +10,10 @@ mod control;
 mod draw;
 mod face;
 mod font;
+#[cfg(target_os = "linux")]
+mod glass;
+#[cfg(target_os = "linux")]
+mod input;
 mod keymap;
 mod mem;
 mod net;
@@ -28,8 +32,12 @@ use std::sync::{mpsc, Arc, Mutex};
 #[global_allocator]
 static HEAP: mem::Counting = mem::Counting;
 
-const USAGE: &str = "usage: crystalx [:N] [--tcp [ADDR]] [--depth N] [--size WxH] [--verbose]
+const USAGE: &str = "usage: crystalx [:N] [--glass [VT]] [--tcp [ADDR]] [--depth N] [--size WxH] [--verbose]
   :N              display number: the socket /tmp/.X11-unix/XN (default :0)
+  --glass [VT]    show it on the glass display, as console VT (default: the
+                  console stdin is), input from /dev/input; ends with its
+                  last client
+  --once          end with the last client
   --tcp [ADDR]    also listen on TCP port 6000+N at ADDR (default 127.0.0.1)
   --depth N       the screen's depth: 4 (the 16 VGA colours, the default),
                   2 (four greys) or 24 (TrueColor)
@@ -40,6 +48,9 @@ Commands on stdin drive it for tests (list, dump DIR, move, click, key, type, qu
 
 struct Args {
     display: u32,
+    /// The glass display: Some(0) for stdin's console.
+    glass: Option<u32>,
+    once: bool,
     tcp: Option<String>,
     size: (i32, i32),
     verbose: bool,
@@ -52,7 +63,7 @@ fn die<T>(m: &str) -> T {
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { display: 0, tcp: None, size: (640, 480), verbose: false, trace: false };
+    let mut a = Args { display: 0, glass: None, once: false, tcp: None, size: (640, 480), verbose: false, trace: false };
     let mut depth = 4;
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -68,6 +79,11 @@ fn parse_args() -> Args {
         };
         match s {
             _ if s.starts_with(':') => a.display = s[1..].parse().unwrap_or_else(|_| die(USAGE)),
+            "--glass" => {
+                a.glass = Some(next(&mut i).map(|x| x.parse().unwrap_or_else(|_| die(USAGE))).unwrap_or(0));
+                a.once = true;
+            }
+            "--once" => a.once = true,
             "--tcp" => a.tcp = Some(next(&mut i).unwrap_or_else(|| "127.0.0.1".into())),
             "--depth" => depth = next(&mut i).and_then(|x| x.parse::<u8>().ok()).unwrap_or_else(|| die(USAGE)),
             "--size" => {
@@ -97,14 +113,28 @@ fn parse_args() -> Args {
     a
 }
 
-/// Handle one message from the network or stdin; false to quit.
-fn handle(srv: &mut Server, msg: Msg, notify: &Notify) -> bool {
+/// The glass display and its input, if the server is on it.
+#[derive(Default)]
+struct Board {
+    #[cfg(target_os = "linux")]
+    glass: Option<glass::Glass>,
+    #[cfg(target_os = "linux")]
+    input: input::State,
+    /// End with the last client, once there was one.
+    once: bool,
+    had_client: bool,
+}
+
+/// Handle one message from the network, stdin, a signal or an input
+/// device; false to quit.
+fn handle(srv: &mut Server, board: &mut Board, msg: Msg, notify: &Notify) -> bool {
     match msg {
         Msg::Accept(serial, stream, display) => match srv.free_client_id() {
             Some(cid) => match net::start(serial, stream, notify.clone()) {
                 Ok((tx, s)) => {
                     srv.connect(cid, tx, s, display);
                     srv.conns.insert(serial, cid);
+                    board.had_client = true;
                     if srv.verbose {
                         eprintln!("crystalx: client {cid} connected");
                     }
@@ -122,7 +152,30 @@ fn handle(srv: &mut Server, msg: Msg, notify: &Notify) -> bool {
             if let Some(cid) = srv.conns.remove(&serial) {
                 srv.close_client(cid);
             }
+            if board.once && srv.conns.is_empty() {
+                return false;
+            }
         }
+        #[cfg(target_os = "linux")]
+        Msg::Signal(sig) => match (sig, board.glass.as_mut()) {
+            (libc::SIGUSR1, Some(g)) => g.release(),
+            (libc::SIGUSR2, Some(g)) => {
+                g.acquire();
+                board.input.reset();
+            }
+            (libc::SIGUSR1 | libc::SIGUSR2, None) => {}
+            _ => return false,
+        },
+        #[cfg(target_os = "linux")]
+        Msg::Input(ty, code, value) => {
+            if let Some(g) = board.glass.as_mut().filter(|g| g.active) {
+                if let Some(vt) = board.input.event(srv, g, ty, code, value) {
+                    g.switch_to(vt);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        Msg::Signal(_) | Msg::Input(..) => {}
         Msg::Cmd(line) => {
             if !control::run(srv, &line) {
                 return false;
@@ -161,24 +214,68 @@ fn main() {
         Err(e) => die::<()>(&format!("crystalx: can't listen: {e}")),
     }
     let cmds = notify.clone();
-    std::thread::Builder::new()
-        .stack_size(64 * 1024)
-        .spawn(move || {
-            let mut line = String::new();
-            while std::io::stdin().read_line(&mut line).is_ok_and(|n| n > 0) {
-                cmds(Msg::Cmd(line.trim().to_string()));
-                line.clear();
-            }
-        })
-        .expect("can't start a thread");
-    for m in rx {
-        if !handle(&mut srv, m, &notify) {
-            break;
+    net::spawn(move || {
+        let mut line = String::new();
+        while std::io::stdin().read_line(&mut line).is_ok_and(|n| n > 0) {
+            cmds(Msg::Cmd(line.trim().to_string()));
+            line.clear();
         }
+    });
+    let mut board = Board { once: args.once, ..Board::default() };
+    #[cfg(target_os = "linux")]
+    if let Some(vt) = args.glass {
+        let vt = if vt == 0 { glass::stdin_vt().unwrap_or_else(|| die("crystalx: stdin isn't a console: --glass VT")) } else { vt };
+        glass::signals(notify.clone());
+        match glass::Glass::open(vt, args.size.0, args.size.1) {
+            Ok(g) => board.glass = Some(g),
+            Err(e) => die::<()>(&format!("crystalx: {e}")),
+        }
+        input::start(notify.clone());
+    }
+    loop {
+        // a draw waiting: no longer than until it's due
+        let due = board_due(&board);
+        let m = match due {
+            Some(d) => match rx.recv_timeout(d) {
+                Ok(m) => Some(m),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match rx.recv() {
+                Ok(m) => Some(m),
+                Err(_) => break,
+            },
+        };
+        if let Some(m) = m {
+            if !handle(&mut srv, &mut board, m, &notify) {
+                break;
+            }
+        }
+        let changed = |srv: &Server| {
+            srv.fe.iter().any(|c| matches!(c, server::FeCmd::Show(_) | server::FeCmd::Hide(_) | server::FeCmd::Destroy(_) | server::FeCmd::Configure(_) | server::FeCmd::Raise(_)))
+        };
+        let all = changed(&srv);
         screen::handle(&mut srv);
+        #[cfg(target_os = "linux")]
+        if let Some(g) = board.glass.as_mut() {
+            g.note(&srv, all || changed(&srv));
+            g.draw(&srv);
+        }
+        let _ = all;
         srv.fe.clear();
         srv.dirty.clear();
     }
+    // the console back as it was (Glass's drop)
+    drop(board);
+}
+
+fn board_due(board: &Board) -> Option<std::time::Duration> {
+    #[cfg(target_os = "linux")]
+    if let Some(g) = board.glass.as_ref() {
+        return g.due();
+    }
+    let _ = board;
+    None
 }
 
 /// No MMU on the board: mprotect is ENOSYS, and std's guard pages (for its
