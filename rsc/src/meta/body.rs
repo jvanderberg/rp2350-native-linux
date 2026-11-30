@@ -157,6 +157,11 @@ impl Enc<'_> {
                 self.u((f.0 as u64) << 2 | if matches!(func, Callee::Generic(..)) { 2 } else { 3 });
                 self.tys(ts);
             }
+            // (Ptr is 1 itself)
+            Callee::Virtual(k, f) => {
+                self.u((f.0 as u64 + 1) << 2 | 1);
+                self.u(*k as u64);
+            }
         }
     }
     fn tys(&mut self, ts: &[TyId]) {
@@ -209,6 +214,7 @@ impl Enc<'_> {
                     ConstKind::DataAddr(d) => (4, d.0 as u64),
                     ConstKind::FnAddr(f) => (5, f.0 as u64),
                     ConstKind::GenericFnAddr(f, _) => (6, f.0 as u64),
+                    ConstKind::Vtable(t, _) => (7, t.0 as u64),
                 };
                 self.u(k << 2 | 2);
                 self.u(c.ty.0 as u64);
@@ -217,6 +223,9 @@ impl Enc<'_> {
                 }
                 if let ConstKind::GenericFnAddr(_, ts) = &c.kind {
                     self.tys(ts);
+                }
+                if let ConstKind::Vtable(_, d) = c.kind {
+                    self.u(d.0 as u64);
                 }
             }
         }
@@ -470,6 +479,10 @@ impl Dec<'_, '_> {
         Ok(match x & 3 {
             0 => Callee::Fn(self.m.func(f()?)?),
             1 if x == 1 => Callee::Ptr(self.op()?),
+            1 => {
+                let f = self.m.func(Self::small((x >> 2) - 1)?)?;
+                Callee::Virtual(Self::small(self.r.u()?)?, f)
+            }
             2 => {
                 let g = self.m.func(f()?)?;
                 Callee::Generic(g, self.tys()?)
@@ -543,6 +556,7 @@ impl Dec<'_, '_> {
                         let f = self.m.func(Self::small(v)?)?;
                         ConstKind::GenericFnAddr(f, self.tys()?)
                     }
+                    7 => ConstKind::Vtable(self.m.ty(Self::small(v)?)?, self.ty()?),
                     _ => return Err(bad(Error::Corrupt)),
                 };
                 Ok(Operand::Const(Const { ty, kind }))

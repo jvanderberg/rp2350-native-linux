@@ -193,11 +193,8 @@ impl Sema {
         // generic std body's instance calls a `#[track_caller]` impl)
         let (line, col) = if src.is_empty() {
             // (columns as bytes)
-            let mut l = 1;
-            while sf.line_starts.get(l).is_some_and(|&s| s <= at) {
-                l += 1;
-            }
-            (l as u32, at - sf.line_starts[l - 1] + 1)
+            let (l, start) = sf.line_of(at);
+            (l + 1, at - start + 1)
         } else {
             sf.line_col(src, at)
         };
