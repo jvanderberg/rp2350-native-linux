@@ -1551,6 +1551,16 @@ impl<'a> Ck<'a> {
                         let n = self.s.adtinfo[a.0 as usize].params as usize;
                         self.angle_types(ga, n, segs[k - 2].sp).map(|args| self.adt_ty(a, args))
                     }
+                    // G119: a trait's own (`Get::<u8>::get(&w)`), after Self
+                    (Some(ga), _) => {
+                        if let Some(&(tr, _)) = self.s.trait_decls.get(&f) {
+                            let n = self.s.traits[tr as usize].declared as usize;
+                            for (i, t) in self.angle_types_upto(ga, n, segs[k - 2].sp).unwrap_or_default().into_iter().enumerate() {
+                                self.unify(vars[1 + i], t);
+                            }
+                        }
+                        None
+                    }
                     _ => None,
                 }
             };
@@ -3064,6 +3074,12 @@ impl<'a> Ck<'a> {
         };
         self.t.res[e.index()] = Res::Ctor(a, v);
         let (t, args) = self.adt_new(sp, a);
+        // G117: `P::<Vec<u8>> { .. }`'s written arguments (G6's hidden ones
+        // follow from them)
+        let n = self.s.adtinfo[a.0 as usize].params as usize;
+        for (x, y) in self.path_type_args(path, n).unwrap_or_default().into_iter().zip(args.clone()) {
+            self.unify(x, y);
+        }
         let nf = self.s.tcx.adt(a).variants[v as usize].fields.len();
         let mut seen = alloc::vec![false; nf];
         for f in self.ast.list(fields).to_vec() {
