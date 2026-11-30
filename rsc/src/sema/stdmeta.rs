@@ -37,11 +37,14 @@ impl StdInfos {
 
 impl LazyInfos for StdInfos {
     fn load(&self, off: u32, len: u32) -> FnInfo {
+        // the record with its length first
         let rec = self.recs.read(off, len).unwrap_or_default();
-        let n = rec.len();
+        let n = rec.len() as u32;
         let mut d = De { rd: Win::of(rec), m: &self.m, err: None };
+        let l = d.u();
+        let at = d.rd.at();
         let f = d.fninfo();
-        if d.err.is_some() || n != len as usize {
+        if d.err.is_some() || n != len || at.checked_add(l) != Some(n) {
             // the placeholder: sema reports the failure (`Infos::load_failed`)
             self.failed.set(true);
         }
@@ -680,12 +683,14 @@ impl Sema {
             self.mods.push(ModInfo { scope, parent, path, file });
         }
         let n = d.n();
-        let mut ix = Vec::with_capacity(n);
+        // each record's start (its length's), then the end: 4 B a fn
+        let mut ix = Vec::with_capacity(n + 1);
         // std's synthesized fns (built, in libstd.a) are found, not
         // rebuilt (drop glue: through `tcx.drop_glue`, F's), and its
         // FnCall impls: from each record's head
         for i in 0..n {
             // the record's head (its source), then past the rest
+            ix.push(d.rd.at());
             let len = d.u();
             let at = d.rd.at();
             let src = d.src();
@@ -694,7 +699,6 @@ impl Sema {
                 d.fail();
             }
             d.rd.skip(len.saturating_sub(used) as usize);
-            ix.push((at, len));
             use FnSrc::*;
             match src {
                 Debug(_) | Eq(_) | Cmp(..) | Display(_) | FmtImpl(..) | Clone(_) | Default(_) | From(..) | ClosureOnce(_) | Hash(..) => self.synth.push(FnId(i as u32)),
@@ -702,6 +706,7 @@ impl Sema {
                 _ => {}
             }
         }
+        ix.push(d.rd.at());
         self.fninfo.set_lib(ix);
         let n = d.n();
         for _ in 0..n {
