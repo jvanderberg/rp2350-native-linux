@@ -276,7 +276,7 @@ formatted with fill and alignment, the `+ # 0` flags, widths and
 precisions (literal, `w$`, `p$`, `.*`), under `{}`, `{:?}`, `format!` and a
 Vec's `{:?}`. Not generated (`--known-triggers` does): `f.pad` from a user
 Debug impl (`wrong-output-debug-pad`, G147). Never generated:
-`pad_integral` (`rsc-reject-pad-integral`: not in std-lite's Formatter).
+`pad_integral` (`rsc-reject-pad-integral`, G148, deferred: not in std-lite's Formatter).
 
 `--m7`: iterators over std-lite's `iter.rs`, each statement in a block
 of its own. Sources: ranges, `.iter()` of a slice, array or Vec local,
