@@ -22,5 +22,29 @@ fn main() {
         }
         n += 1;
     }
+    // G54: IntExt::from_str_radix against core's, for every radix, over
+    // strings around each type's limits
+    use stdlite::num::IntExt;
+    let mut m = 0;
+    for radix in 2..=36u32 {
+        for s in ["", "+", "-", "0", "-0", "+1", "z", "Z", "-z", "zz", "10", "-10", "7f", "80", "-80", "-81", "ff", "100", "1_0", " 1",
+                  "ffff", "10000", "-8000", "7fffffff", "80000000", "-80000000", "ffffffff", "100000000", "7fffffffffffffff",
+                  "8000000000000000", "-8000000000000000", "ffffffffffffffff", "10000000000000000", "1y2p0ij32e8e7", "3w5e11264sgsg"] {
+            macro_rules! cmp {
+                ($t:ty) => {{
+                    let a = match <$t as IntExt>::from_str_radix(s, radix) {
+                        stdlite::result::Result::Ok(v) => Ok(v),
+                        stdlite::result::Result::Err(e) => Err(format!("{:?}", e.kind())),
+                    };
+                    let b = <$t>::from_str_radix(s, radix).map_err(|e| format!("{:?}", e.kind()));
+                    assert_eq!(a, b, "{} {:?} {}", stringify!($t), s, radix);
+                }};
+            }
+            cmp!(i8); cmp!(i16); cmp!(i32); cmp!(i64); cmp!(isize);
+            cmp!(u8); cmp!(u16); cmp!(u32); cmp!(u64); cmp!(usize);
+            m += 10;
+        }
+    }
+    println!("from_str_radix: {} cases", m);
     println!("u8_ascii_check: {} bytes", n);
 }
