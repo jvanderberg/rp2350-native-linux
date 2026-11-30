@@ -237,6 +237,24 @@ into `Result<Vec<_>, _>` and `Option<Vec<_>>`, `find_map`, `try_fold`,
 `.map(Some)` and `.map(Ok::<T, E>)`, and in the prelude `-> impl
 Iterator` fns (G35), fn-parameter patterns (tuples, structs, `&(a, b)`;
 G77) and `#[cfg]` on items (target_os, target_arch, pointer width; G83).
+From 72919300 (plan 3.4), `--dyn` (implies `--m7`): a prelude of two traits
+(`DyShape` with a default, an overridden and a `where Self: Sized` method;
+`DyTagged: DyShape`), four types (a ZST, a Drop type) and helpers taking
+`&dyn`, `&mut dyn`, `&[Box<dyn>]`, `&[&dyn DyTagged]`, `T: ?Sized`, `&dyn
+Fn`, `&mut dyn FnMut`, returning `Box<dyn DyShape>` and `Box<dyn Fn>`; then
+statements: a `Vec<Box<dyn>>` pushed, iterated, bumped through
+`iter_mut`, popped, truncated, removed from, inserted into, sorted by key
+(drops of `DyLoud` through each); `&mut dyn` calls; supertrait calls; `Box<dyn
+Fn>` of a moving closure, `&dyn Fn` of one, `&mut dyn FnMut` pushing or
+accumulating; a struct of Box<dyn> fields (destructured); `Option<Box<dyn>>`
+reassigned and taken; a `Box<dyn>` reassigned. Also `sort_unstable_by` and
+`sort_unstable_by_key` (gen.py asserts 20 elements at most: past that rsc's
+tie order may differ from ipnsort's, an accepted difference).
+Not generated (`--known-triggers` does): a generic ADT unsized to a dyn
+and `dyn Iterator` (`rsc-crash-dyn-infer-var`), and closure parameters left
+for the dyn Fn signature to type (`rsc-reject-dyn-fn-closure-infer`:
+`|x: i64|` instead), `Box<dyn Error>` (no Error trait in std yet).
+
 Not generated: VecDeque by value (`into_iter`, `for x in q`; G111): rsc's std
 has `IntoIterator` for `&VecDeque` only (`.iter().copied()` instead,
 unless `--known-triggers`).

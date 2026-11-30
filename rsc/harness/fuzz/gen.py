@@ -244,8 +244,10 @@ def wrap(line):
 class Gen:
     def __init__(self, seed, size=1.0, hazard=None, m5=False, drop=None, qpath=False, known_triggers=False,
                  clone=False, eq=False, ord=False, heap=False, conv=False, node_max=None, m6=False, m7=False,
-                 num=False, enums=False, io=False):
+                 num=False, enums=False, io=False, dyn_=False):
         self.r = random.Random(seed)
+        self.dyn_ = dyn_  # 3.4 dyn Trait (with --m7): Box<dyn>, &dyn, &mut dyn, dyn Fn*
+        m7 = m7 or dyn_
         self.io = io  # stdin (NAME.stdin), env::args (//@ run-args), fs in the fresh cwd, io::Error, process::exit
         self.enums = enums  # more enum, Option and Result values and returns; enums of up to two words (registers)
         self.num = num  # the primitive types' methods (plan 3.6): wrapping/checked/saturating/overflowing, pow, euclid, bit counts, float rounding, char classes
@@ -2252,7 +2254,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
     def s_m7(self, env, ctx, ind):
         """An iterator, sort or HashMap statement in a block of its own."""
         c = self.wpick([(6, "consume"), (4, "for"), (2, "sort"), (3, "map"), (3, "drop"), (1, "peek"), (1, "rangei"),
-                        (1, "str"), (2, "deque"), (2, "parse"), (2, "xit")])
+                        (1, "str"), (2, "deque"), (2, "parse"), (2, "xit"), (6 if self.dyn_ else 0, "dyn")])
         pad = "    " * ind
         env.push()
         st = env.copy_state()
@@ -2591,6 +2593,336 @@ fn cfg_arch() -> &'static str {
 }
 """
 
+    def m7_s_dyn(self, env, ctx, pad, ind):
+        """--dyn (3.4): Box<dyn Trait>, &dyn and &mut dyn calls (default, overridden and
+        supertrait methods), a T: ?Sized generic, Drop through Box<dyn> (truncate, pop, remove,
+        reassign, Option::take), Box<dyn Fn>, &dyn Fn, &mut dyn FnMut, Box<dyn> fields."""
+        if not self.m6_say(ctx, 3):
+            return None
+        fname = ctx.fn.name
+        out = []
+
+        def iv():  # a small i64 in a fresh local (no overflow in area/bump)
+            e, _ = self.expr("i64", env, ctx, 2, True)
+            d = ctx.fresh("dv")
+            out.append("%slet %s: i64 = (%s) & 0xfff;" % (pad, d, e))
+            return d
+
+        def kk():
+            return "%du32" % self.r.randint(0, 40)
+
+        def ctor():
+            c = self.r.randint(0, 4 if self.known_triggers else 3)
+            if c == 0:
+                return "DySq { s: %s }" % iv()
+            if c == 1:
+                return "DyRect { w: %s, h: %s }" % (iv(), iv())
+            if c == 2:
+                return "DyDot"
+            if c == 3:
+                self.tkid += 1
+                return "DyLoud { id: %d, v: %s }" % (1000 + self.tkid, iv())
+            # known bug dyn-infer-var: a generic ADT unsized to a dyn crashes rsc's sema
+            return "DyWr { v: %s as i32 }" % iv()
+
+        c = self.r.randint(0, 8 if self.known_triggers else 7)
+        if c == 0:
+            v = ctx.fresh("dy")
+            out.append("%slet mut %s: Vec<Box<dyn DyShape>> = Vec::new();" % (pad, v))
+            for _ in range(self.r.randint(0, 5)):
+                if self.chance(0.5):
+                    out.append("%s%s.push(dy_mk(%s, %s));" % (pad, v, kk(), iv()))
+                else:
+                    out.append("%s%s.push(Box::new(%s));" % (pad, v, ctor()))
+            for _ in range(self.r.randint(1, 3)):
+                o = self.r.randint(0, 7)
+                if o == 0:
+                    out.append('%sprintln!("%s dy {}", dy_total(&%s));' % (pad, fname, v))
+                elif o == 1:
+                    s = ctx.fresh("s")
+                    out.append('%sfor %s in &%s {' % (pad, s, v))
+                    out.append('%s    println!("%s dy {}", dy_show(&**%s));' % (pad, fname, s))
+                    out.append('%s}' % pad)
+                elif o == 2:
+                    s = ctx.fresh("s")
+                    k = iv()
+                    out.append('%sfor %s in %s.iter_mut() {' % (pad, s, v))
+                    out.append('%s    %s.bump(%s);' % (pad, s, k))
+                    out.append('%s}' % pad)
+                elif o == 3:
+                    out.append('%sprintln!("%s dy {:?}", %s.pop().map(|b| b.area()));' % (pad, fname, v))
+                elif o == 4:
+                    out.append('%s%s.truncate(%d);' % (pad, v, self.r.randint(0, 3)))
+                    out.append('%sprintln!("%s dy {}", %s.len());' % (pad, fname, v))
+                elif o == 5:
+                    out.append('%sif !%s.is_empty() {' % (pad, v))
+                    out.append('%s    let b = %s.remove(0);' % (pad, v))
+                    out.append('%s    println!("%s dy {}", dy_via(&*b));' % (pad, fname))
+                    out.append('%s}' % pad)
+                elif o == 6:
+                    out.append('%s%s.insert(0, dy_mk(%s, %s));' % (pad, v, kk(), iv()))
+                else:
+                    out.append('%s%s.sort_by_key(|b| b.area());' % (pad, v))
+                    out.append('%sprintln!("%s dy {:?}", %s.iter().map(|b| b.name()).collect::<Vec<String>>());' % (pad, fname, v))
+        elif c == 1:
+            q = ctx.fresh("dq")
+            t = self.pick(["DySq", "DyRect", "DyLoud"])
+            ini = {"DySq": lambda: "DySq { s: %s }" % iv(), "DyRect": lambda: "DyRect { w: %s, h: %s }" % (iv(), iv())}
+            if t == "DyLoud":
+                self.tkid += 1
+                ini["DyLoud"] = lambda: "DyLoud { id: %d, v: %s }" % (1000 + self.tkid, iv())
+            out.append("%slet mut %s = %s;" % (pad, q, ini[t]()))
+            k = iv()
+            out.append("%s{" % pad)
+            out.append("%s    let r: &mut dyn DyShape = &mut %s;" % (pad, q))
+            out.append('%s    println!("%s dm {}", dy_poke(r, %s));' % (pad, fname, k))
+            out.append("%s}" % pad)
+            out.append('%sprintln!("%s dm {} {} {}", dy_via(&%s), %s.twice(), dy_show(&%s));' % (pad, fname, q, q, q))
+        elif c == 2:
+            refs = []
+            for _ in range(self.r.randint(0, 4)):
+                a = ctx.fresh("dt")
+                if self.chance(0.5):
+                    out.append("%slet %s = DySq { s: %s };" % (pad, a, iv()))
+                else:
+                    self.tkid += 1
+                    out.append("%slet %s = DyLoud { id: %d, v: %s };" % (pad, a, 1000 + self.tkid, iv()))
+                refs.append(a)
+            arr = "[%s]" % ", ".join("&" + a for a in self.r.sample(refs + refs, len(refs) + self.r.randint(0, len(refs))))
+            if not refs:
+                arr = "[]"
+            out.append('%sprintln!("%s dt {}", dy_tags(&%s));' % (pad, fname, arr))
+        elif c == 3:
+            k = iv()
+            f = ctx.fresh("df")
+            op = self.pick(["x.wrapping_mul(%s).wrapping_add(3)", "x.wrapping_sub(%s)", "(x ^ %s) & 0xff", "if x > %s { x } else { -x }"]) % k
+            out.append("%slet %s: Box<dyn Fn(i64) -> i64> = Box::new(move |x: i64| %s);" % (pad, f, op))
+            out.append('%sprintln!("%s df {} {} {}", dy_apply(&*%s, %s), dy_apply(&|x| x - %s, %s), dy_adder(%s)(%s));' % (
+                pad, fname, f, iv(), k, iv(), iv(), iv()))
+            if self.chance(0.5):
+                g = ctx.fresh("dg")
+                out.append("%slet %s: &dyn Fn(i64) -> i64 = &%s;" % (pad, g, f))
+                out.append('%sprintln!("%s df {}", %s(%s));' % (pad, fname, g, iv()))
+        elif c == 4:
+            xs = "[%s]" % ", ".join(str(self.r.randint(-50, 50)) for _ in range(self.r.randint(0, 5)))
+            if self.chance(0.5):
+                a = ctx.fresh("da")
+                out.append("%slet mut %s = %s;" % (pad, a, iv()))
+                out.append("%sdy_run_mut(&mut |x| %s = %s.wrapping_mul(3).wrapping_add(x), &%s);" % (pad, a, a, xs))
+                out.append('%sprintln!("%s dr {}", %s);' % (pad, fname, a))
+            else:
+                a = ctx.fresh("da")
+                out.append("%slet mut %s: Vec<i64> = Vec::new();" % (pad, a))
+                out.append("%sdy_run_mut(&mut |x| %s.push(x * 2), &%s);" % (pad, a, xs))
+                out.append('%sprintln!("%s dr {:?}", %s);' % (pad, fname, a))
+        elif c == 5:
+            h = ctx.fresh("dh")
+            out.append("%slet %s = DyHolder { s: Box::new(%s), f: dy_adder(%s) };" % (pad, h, ctor(), iv()))
+            out.append('%sprintln!("%s dh {}", (%s.f)(%s.s.area()));' % (pad, fname, h, h))
+            if self.chance(0.5):
+                out.append("%slet DyHolder { s, f } = %s;" % (pad, h))
+                out.append('%sprintln!("%s dh {} {}", f(1), s.name());' % (pad, fname))
+        elif c == 6:
+            o = ctx.fresh("do")
+            out.append("%slet mut %s: Option<Box<dyn DyShape>> = %s;" % (
+                pad, o, "Some(Box::new(%s))" % ctor() if self.chance(0.7) else "None"))
+            if self.chance(0.6):
+                out.append("%s%s = Some(dy_mk(%s, %s));" % (pad, o, kk(), iv()))
+            out.append('%sif let Some(b) = &%s {' % (pad, o))
+            out.append('%s    println!("%s do {}", dy_show(&**b));' % (pad, fname))
+            out.append('%s}' % pad)
+            if self.chance(0.5):
+                out.append('%sprintln!("%s do {}", %s.take().map(|b| b.area()).unwrap_or(-1));' % (pad, fname, o))
+            out.append('%sprintln!("%s do {}", %s.is_some());' % (pad, fname, o))
+        elif c == 7:
+            w = ctx.fresh("dw")
+            out.append("%slet mut %s: Box<dyn DyShape> = Box::new(%s);" % (pad, w, ctor()))
+            out.append("%s%s.bump(%s);" % (pad, w, iv()))
+            out.append('%sprintln!("%s dw {}", %s.area());' % (pad, fname, w))
+            out.append("%s%s = %s;" % (pad, w, "dy_mk(%s, %s)" % (kk(), iv()) if self.chance(0.5) else "Box::new(%s)" % ctor()))
+            out.append('%sprintln!("%s dw {}", %s.name());' % (pad, fname, w))
+        else:
+            # known bug dyn-infer-var: dyn Iterator of a range or adapter crashes rsc's sema
+            it = ctx.fresh("di")
+            n, _ = self.expr("u32", env, ctx, 2, True)
+            out.append("%slet mut %s = dy_boxed((%s) & 15, %s);" % (pad, it, n, self.pick(["true", "false"])))
+            out.append('%sprintln!("%s di {:?} {:?}", %s.next(), %s.map(|x| x * 3).collect::<Vec<u32>>());' % (pad, fname, it, it))
+        return out
+
+    DYN_KT_SRC = """fn dy_boxed(n: u32, odd: bool) -> Box<dyn Iterator<Item = u32>> {
+    if odd {
+        Box::new((0..n).filter(|x| x % 2 == 1))
+    } else {
+        Box::new(0..n)
+    }
+}
+"""
+
+    DYN_SRC = """trait DyShape {
+    fn area(&self) -> i64;
+    fn name(&self) -> String {
+        String::from("shape")
+    }
+    fn bump(&mut self, k: i64);
+    fn twice(&self) -> i64
+    where
+        Self: Sized,
+    {
+        self.area() * 2
+    }
+}
+
+trait DyTagged: DyShape {
+    fn tag(&self) -> u32;
+    fn both(&self) -> i64 {
+        self.area() + self.tag() as i64
+    }
+}
+
+struct DySq {
+    s: i64,
+}
+
+struct DyRect {
+    w: i64,
+    h: i64,
+}
+
+struct DyDot;
+
+struct DyLoud {
+    id: u32,
+    v: i64,
+}
+
+struct DyWr<T> {
+    v: T,
+}
+
+impl DyShape for DySq {
+    fn area(&self) -> i64 {
+        self.s * self.s
+    }
+    fn bump(&mut self, k: i64) {
+        self.s += k;
+    }
+}
+
+impl DyShape for DyRect {
+    fn area(&self) -> i64 {
+        self.w * self.h
+    }
+    fn name(&self) -> String {
+        format!("rect {}x{}", self.w, self.h)
+    }
+    fn bump(&mut self, k: i64) {
+        self.w += k;
+        self.h -= k;
+    }
+}
+
+impl DyShape for DyDot {
+    fn area(&self) -> i64 {
+        0
+    }
+    fn name(&self) -> String {
+        String::from("dot")
+    }
+    fn bump(&mut self, _k: i64) {}
+}
+
+impl DyShape for DyLoud {
+    fn area(&self) -> i64 {
+        self.v
+    }
+    fn bump(&mut self, k: i64) {
+        self.v = self.v.wrapping_add(k);
+    }
+}
+
+impl Drop for DyLoud {
+    fn drop(&mut self) {
+        println!("dy drop {} {}", self.id, self.v);
+    }
+}
+
+impl<T: Copy + Into<i64>> DyShape for DyWr<T> {
+    fn area(&self) -> i64 {
+        self.v.into()
+    }
+    fn name(&self) -> String {
+        format!("wr {}", self.area())
+    }
+    fn bump(&mut self, _k: i64) {}
+}
+
+impl DyTagged for DySq {
+    fn tag(&self) -> u32 {
+        7
+    }
+}
+
+impl DyTagged for DyLoud {
+    fn tag(&self) -> u32 {
+        self.id
+    }
+}
+
+fn dy_show(s: &dyn DyShape) -> String {
+    format!("{} {}", s.name(), s.area())
+}
+
+fn dy_poke(s: &mut dyn DyShape, k: i64) -> i64 {
+    s.bump(k);
+    s.area()
+}
+
+fn dy_total(v: &[Box<dyn DyShape>]) -> i64 {
+    v.iter().map(|s| s.area()).fold(0i64, |a, b| a.wrapping_add(b))
+}
+
+fn dy_via<T: DyShape + ?Sized>(x: &T) -> i64 {
+    x.area()
+}
+
+fn dy_tags(v: &[&dyn DyTagged]) -> i64 {
+    let mut t = 0i64;
+    for x in v {
+        t = t.wrapping_add(x.both());
+    }
+    t
+}
+
+fn dy_mk(k: u32, v: i64) -> Box<dyn DyShape> {
+    match k % 5 {
+        0 => Box::new(DySq { s: v }),
+        1 => Box::new(DyRect { w: v, h: v + 1 }),
+        2 => Box::new(DyDot),
+        3 => Box::new(DyLoud { id: k, v }),
+        _ => Box::new(DyDot),
+    }
+}
+
+fn dy_apply(f: &dyn Fn(i64) -> i64, x: i64) -> i64 {
+    f(x)
+}
+
+fn dy_run_mut(f: &mut dyn FnMut(i64), xs: &[i64]) {
+    for x in xs {
+        f(*x);
+    }
+}
+
+fn dy_adder(k: i64) -> Box<dyn Fn(i64) -> i64> {
+    Box::new(move |x: i64| x.wrapping_add(k))
+}
+
+struct DyHolder {
+    s: Box<dyn DyShape>,
+    f: Box<dyn Fn(i64) -> i64>,
+}
+"""
+
     def m7_s_peek(self, env, ctx, pad, ind):
         if not self.m6_say(ctx, 3):
             return None
@@ -2665,10 +2997,17 @@ fn cfg_arch() -> &'static str {
         out = []
         t = self.m7_ty()
         v, n = self.m7_vec(t, env, ctx, out, pad, self.r.randint(0, 12))
+        # sort_unstable_by/_by_key: rsc forwards them to the stable sort; past 20 elements the
+        # order of equal keys may differ from rustc's ipnsort (unspecified, a known difference)
+        assert n <= 20, n
         a, b = ctx.fresh("x"), ctx.fresh("x")
         for _ in range(self.r.randint(1, 3)):
             c = self.wpick([(2, "sort"), (1, "unstable"), (2, "by"), (2, "bykey"), (2, "retain"), (1, "dedup"),
-                            (1, "reverse"), (1, "count")])
+                            (1, "reverse"), (1, "count"), (1, "unstable_by"), (1, "unstable_bykey")])
+            unst = c.startswith("unstable_")
+            if unst:
+                c = c[len("unstable_"):]
+            srt = "sort_unstable" if unst else "sort"
             if c == "sort":
                 out.append("%s%s.sort();" % (pad, v))
             elif c == "unstable":
@@ -2679,12 +3018,12 @@ fn cfg_arch() -> &'static str {
                 # the variable, not a field of that name (`.x2`, `x2: ..` in a struct literal)
                 kb = re.sub(r"(?<![.\w])%s\b(?!\s*:(?!:))" % a, b, ka)
                 if self.chance(0.4):
-                    out.append("%s%s.sort_by(|%s, %s| %s.cmp(%s));" % (pad, v, a, b, self.pick([a, b]), b if self.chance(0.5) else a))
+                    out.append("%s%s.%s_by(|%s, %s| %s.cmp(%s));" % (pad, v, srt, a, b, self.pick([a, b]), b if self.chance(0.5) else a))
                 else:
-                    out.append("%s%s.sort_by(|%s, %s| (%s).cmp(&(%s)));" % (pad, v, a, b, ka, kb))
+                    out.append("%s%s.%s_by(|%s, %s| (%s).cmp(&(%s)));" % (pad, v, srt, a, b, ka, kb))
             elif c == "bykey":
                 kt = self.m7_ty()
-                out.append("%s%s.sort_by_key(%s);" % (pad, v, self.m7_cl(kt, ("r", t), False, env, ctx, n * 4, direct=True)))
+                out.append("%s%s.%s_by_key(%s);" % (pad, v, srt, self.m7_cl(kt, ("r", t), False, env, ctx, n * 4, direct=True)))
             elif c == "retain":
                 out.append("%s%s.retain(%s);" % (pad, v, self.m7_bool_cl(("v", t), True, env, ctx, n, direct=True)))
             elif c == "dedup":
@@ -5125,6 +5464,10 @@ fn cfg_arch() -> &'static str {
             o.append(self.M6_SRC)
         if self.m7:
             o.append(self.M7X_SRC)
+        if self.dyn_:
+            o.append(self.DYN_SRC)
+            if self.known_triggers:
+                o.append(self.DYN_KT_SRC)
         if self.eq:
             o += self.eq_source()
         if self.ord:

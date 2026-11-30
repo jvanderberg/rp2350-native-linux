@@ -721,6 +721,7 @@ def main(argv):
     ap.add_argument("--m7", action="store_true", help="iterators, sorts, HashMap (implies --m6)")
     ap.add_argument("--num", action="store_true", help="the primitive types' methods: wrapping, checked, pow, euclid, floats, chars")
     ap.add_argument("--enums", action="store_true", help="more enums, Options and Results (values and returns); enums of up to two words")
+    ap.add_argument("--dyn", action="store_true", help="dyn Trait (3.4): Box<dyn>, &dyn, &mut dyn, dyn Fn*, Drop through Box<dyn> (implies --m7)")
     ap.add_argument("--io", action="store_true", help="stdin (in/NAME.stdin), env::args (in/NAME.args), fs in the fresh cwd, io::Error, process::exit")
     ap.add_argument("--node-max", type=int, default=None,
                     help="nodes in one expression (gen.py NODE_MAX, 400); 0: no bound, huge functions")
@@ -793,17 +794,17 @@ def fuzz(a, runner):
         b = a.batch if a.n is None else min(a.batch, a.n - done)
         seeds = list(range(seed, seed + b))
         seed += b
-        opts = "--size %s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s (gen.py of %s)" % (
+        opts = "--size %s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s (gen.py of %s)" % (
             a.size, "" if a.hazard is None else " --hazard %s" % a.hazard, " --m5" if a.m5 else "",
             "" if a.drop is None else " --drop %d" % a.drop, " --qpath" if a.qpath else "",
             " --clone" if a.clone else "", " --eq" if a.eq else "", " --ord" if a.ord else "", " --heap" if a.heap else "", " --conv" if a.conv else "",
-            " --m6" if a.m6 else "", " --m7" if a.m7 else "", " --num" if a.num else "", " --enums" if a.enums else "", " --io" if a.io else "",
+            " --m6" if a.m6 else "", " --m7" if a.m7 else "", " --num" if a.num else "", " --enums" if a.enums else "", " --io" if a.io else "", " --dyn" if a.dyn else "",
             " --known-triggers" if a.known_triggers else "", rev)
         if a.node_max is not None:
             opts = opts.replace(" (gen.py", " --node-max %d (gen.py" % a.node_max)
         srcs = {s: gen.Gen(s, a.size, a.hazard, a.m5, None if a.drop is None else bool(a.drop), a.qpath,
                            a.known_triggers, clone=a.clone, eq=a.eq, ord=a.ord, heap=a.heap, conv=a.conv,
-                           node_max=a.node_max, m6=a.m6, m7=a.m7, num=a.num, enums=a.enums, io=a.io).generate() for s in seeds}
+                           node_max=a.node_max, m6=a.m6, m7=a.m7, num=a.num, enums=a.enums, io=a.io, dyn_=a.dyn).generate() for s in seeds}
         tb = time.time()
         for attempt in range(4):
             try:
