@@ -46,6 +46,8 @@ struct State {
     now: u64,
     pipes: [Option<(u8, u8)>; 16],
     log: Vec<String>,
+    /// The hubs' change pipes never deliver (as seen on the board).
+    hub_pipes_dead: bool,
 }
 
 impl State {
@@ -230,6 +232,7 @@ impl Bus for FakeBus {
     }
     fn pipe_take(&mut self, pipe: u8, buf: &mut [u8]) -> Option<usize> {
         let mut s = self.0.borrow_mut();
+        let dead = s.hub_pipes_dead;
         let (addr, ep) = s.pipes[usize::from(pipe)]?;
         let reach = s.reachable();
         let d = *reach.iter().find(|&&d| s.devs[d].addr == addr)?;
@@ -248,6 +251,7 @@ impl Bus for FakeBus {
                 buf[..3].copy_from_slice(&m[..3]);
                 Some(3)
             }
+            FakeKind::Hub { .. } if dead => None,
             FakeKind::Hub { ports } => {
                 let mut bits = 0u8;
                 for (i, p) in ports.iter().enumerate() {
@@ -476,4 +480,24 @@ fn keyboard_and_mouse_receiver() {
     assert_eq!((rig.keyboards(), rig.mice()), (0, 0));
     assert_eq!(rig.sink.borrow().gone, [id]);
     assert_eq!(rig.st.borrow().pipes.iter().flatten().count(), 1);
+}
+
+/// A hub whose change pipe never reports: a device plugged in and out
+/// after the host started is still seen, by reading the ports.
+#[test]
+fn hub_whose_pipe_never_reports() {
+    let mut st = State { hub_pipes_dead: true, ..State::default() };
+    let hub = st.add(Speed::Full, State::hub());
+    st.root = Some(hub);
+    let mut rig = Rig::new(st);
+    rig.step(1000);
+    assert_eq!(rig.mice(), 0);
+    let rx = rig.st.borrow_mut().add(Speed::Low, FakeKind::Combo { reports: Vec::new(), moves: Vec::new() });
+    rig.st.borrow_mut().plug(hub, 3, rx);
+    rig.step(2000);
+    assert_eq!((rig.keyboards(), rig.mice()), (1, 1));
+    rig.st.borrow_mut().unplug(hub, 3);
+    rig.step(2000);
+    assert_eq!((rig.keyboards(), rig.mice()), (0, 0));
+    assert_eq!(rig.sink.borrow().gone.len(), 1);
 }

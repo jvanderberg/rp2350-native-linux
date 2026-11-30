@@ -12,6 +12,12 @@ use crate::{Bus, Error, Speed, Target};
 pub const MAX_DEVICES: usize = 8;
 /// How many times a request that timed out is sent again.
 const TRIES: usize = 3;
+/// Every this many passes of `serve` (each at least a millisecond apart)
+/// every hub port's status is read, change or no change on the hub's
+/// pipe: on the board the RP2350's controller has been seen to get none
+/// of a hub's change reports, so without this a device plugged in after
+/// boot was never seen.
+const PORT_POLL_PASSES: u16 = 250;
 
 /// `$e` (a future of a Result) up to `TRIES` times while it times out.
 macro_rules! retry {
@@ -67,6 +73,8 @@ struct Device {
 pub struct Host {
     devs: [Option<Device>; MAX_DEVICES],
     root: Speed,
+    /// Passes of `serve` since the hub ports were last read.
+    passes: u16,
 }
 
 impl Default for Host {
@@ -77,7 +85,7 @@ impl Default for Host {
 
 impl Host {
     pub const fn new() -> Host {
-        Host { devs: [None; MAX_DEVICES], root: Speed::Full }
+        Host { devs: [None; MAX_DEVICES], root: Speed::Full, passes: 0 }
     }
 
     /// Keyboards attached now.
@@ -126,6 +134,18 @@ impl Host {
             self.set_kind(i, Kind::Hub { ports, scan: false });
             for port in 1..=ports {
                 self.port_changed(bus, keys, i, port, true).await;
+            }
+        }
+        // every hub's ports, now and then, for the changes its pipe didn't
+        // report (`PORT_POLL_PASSES`)
+        self.passes += 1;
+        if self.passes >= PORT_POLL_PASSES {
+            self.passes = 0;
+            for i in 0..MAX_DEVICES {
+                let Some(Device { kind: Kind::Hub { ports, .. }, .. }) = self.devs[i] else { continue };
+                for port in 1..=ports {
+                    self.port_changed(bus, keys, i, port, false).await;
+                }
             }
         }
         for i in 0..MAX_DEVICES {
