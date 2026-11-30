@@ -726,6 +726,14 @@ impl<T> Extend<T> for Vec<T> {
     }
 }
 
+/// G185: alloc's `From<&[T]>` (`slice.into()`, `Vec::from(&s[..])`): a
+/// clone of each element, capacity exactly `len` (to_vec).
+impl<'a, T: Clone> super::convert::From<&'a [T]> for Vec<T> {
+    fn from(s: &'a [T]) -> Vec<T> {
+        super::slice::SliceCloneExt::to_vec(s)
+    }
+}
+
 /// G9, G138: core's copying Extend (`partition` and `unzip` into a
 /// Vec<T> from `&T` items): each item copied, through Extend<T>'s.
 impl<'a, T: Copy + 'a> Extend<&'a T> for Vec<T> {
