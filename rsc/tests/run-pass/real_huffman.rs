@@ -1,7 +1,5 @@
 //@ milestone: M6
-// WORKAROUND COPY of tests/ports/huffman.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, R1 = 3.7.4, P3 = G39, P5 = G37, P22 = G58, P23 = G60, P46 = G96, P47 = G97.
-// Remove it when tests/ports/huffman.rs passes as written.
+// real_huffman: a copy of rsc/tests/ports/huffman.rs (worker P's ports; keep the two in step).
 // huffman: compress stdin with a Huffman code and back. Byte frequencies
 // in a [u32; 256], a tree of Box'd enum nodes built with a sorted Vec as
 // the queue, canonical code lengths, a BitWriter/BitReader over Vec<u8>,
@@ -111,16 +109,16 @@ impl<'a> Iterator for BitReader<'a> {
     }
 }
 
-fn b64() -> &'static [u8] { "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".as_bytes() }
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn base64(data: &[u8]) -> String {
     let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
-    for chunk in chunks(data, 3) {
+    for chunk in data.chunks(3) {
         let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
         let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
         for i in 0..4 {
             if i <= chunk.len() {
-                out.push(b64()[(n >> (18 - 6 * i) & 63) as usize] as char);
+                out.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
             } else {
                 out.push('=');
             }
@@ -131,11 +129,11 @@ fn base64(data: &[u8]) -> String {
 
 fn unbase64(s: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    let clean: Vec<u8> = s.bytes().filter(|b| !(*b as char).is_ascii_whitespace()).collect();
+    let clean: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if clean.len() % 4 != 0 {
         return Err(format!("length {} is not a multiple of 4", clean.len()));
     }
-    for quad in chunks(&clean, 4) {
+    for quad in clean.chunks(4) {
         let mut n = 0u32;
         let mut pad = 0;
         for &c in quad {
@@ -144,7 +142,7 @@ fn unbase64(s: &str) -> Result<Vec<u8>, String> {
                     pad += 1;
                     0
                 }
-                _ => b64().iter().position(|&x| x == c).ok_or(format!("bad base64 byte {:?}", c as char))? as u32,
+                _ => B64.iter().position(|&x| x == c).ok_or(format!("bad base64 byte {:?}", c as char))? as u32,
             };
             n = n << 6 | v;
         }
@@ -165,8 +163,7 @@ fn compress(data: &[u8]) -> Vec<u8> {
     }
     let codes = canonical(&lengths);
     let mut out = Vec::new();
-    let n = data.len() as u32;
-    out.extend_from_slice(&[(n >> 24) as u8, (n >> 16) as u8, (n >> 8) as u8, n as u8]);
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(&lengths);
     let mut w = BitWriter::new();
     for &b in data {
@@ -181,7 +178,7 @@ fn decompress(packed: &[u8]) -> Result<Vec<u8>, String> {
     if packed.len() < 260 {
         return Err("truncated header".into());
     }
-    let n = ((packed[0] as u32) << 24 | (packed[1] as u32) << 16 | (packed[2] as u32) << 8 | packed[3] as u32) as usize;
+    let n = u32::from_be_bytes([packed[0], packed[1], packed[2], packed[3]]) as usize;
     let mut lengths = [0u8; 256];
     lengths.copy_from_slice(&packed[4..260]);
     let codes = canonical(&lengths);
@@ -195,7 +192,7 @@ fn decompress(packed: &[u8]) -> Result<Vec<u8>, String> {
         }
         code = code << 1 | bit as u32;
         len += 1;
-        if let Some(i) = table.iter().position(|&(k, _)| k == (code, len)) {
+        if let Ok(i) = table.binary_search_by(|&(k, _)| k.cmp(&(code, len))) {
             out.push(table[i].1);
             code = 0;
             len = 0;
@@ -217,7 +214,7 @@ fn main() {
         let body = packed.len() - 260;
         let armoured = base64(&packed);
         let back = unbase64(&armoured).and_then(|p| decompress(&p));
-        let ok = back.as_ref().map(|v| v.as_slice()) == Ok(data);
+        let ok = back.as_deref() == Ok(data);
         println!(
             "{:>8}: {} bytes -> {} bits of code ({} bytes), {:.1}% ; base64 {} chars ; round trip {}",
             name,
@@ -235,7 +232,7 @@ fn main() {
     let mut lengths = [0u8; 256];
     build_tree(&freq).unwrap().lengths(0, &mut lengths);
     let codes = canonical(&lengths);
-    let mut top: Vec<(u32, u8)> = (0..256usize).map(|b| (freq[b], b as u8)).filter(|p| p.0 > 0).collect();
+    let mut top: Vec<(u32, u8)> = (0..=255u8).map(|b| (freq[b as usize], b)).filter(|p| p.0 > 0).collect();
     top.sort_by(|a, b| b.cmp(a));
     for &(f, b) in top.iter().take(8) {
         let (code, len) = codes[b as usize];
@@ -256,4 +253,3 @@ fn main() {
     corrupt.truncate(corrupt.len() - 1);
     println!("{:?}", decompress(&corrupt));
 }
-fn chunks<T>(v: &[T], n: usize) -> Vec<&[T]> { let mut o = Vec::new(); let mut i = 0; while i < v.len() { let e = (i + n).min(v.len()); o.push(&v[i..e]); i = e; } o }

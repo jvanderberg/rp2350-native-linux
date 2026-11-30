@@ -1,14 +1,14 @@
 //@ milestone: M6
-// WORKAROUND COPY of tests/ports/json.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P4 = G41, P6 = G43, P12 = G50/G49, P15 = G52, P19 = G25, P27 = G64, P30 = G67, P32 = G69.
-// Remove it when tests/ports/json.rs passes as written.
+// real_json: a copy of rsc/tests/ports/json.rs (worker P's ports; keep the two in step).
 // json: a JSON tokenizer and parser over &str with a Peekable<CharIndices>,
 // string escapes including \u, a Value enum with Index by key and by
 // position, a compact and a pretty printer, and path queries like
 // "servers[1].ports[0]". Errors carry the byte offset.
 use std::collections::HashMap;
 use std::fmt;
+use std::iter::Peekable;
 use std::ops::Index;
+use std::str::CharIndices;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Value {
@@ -52,32 +52,25 @@ fn err<T>(at: usize, msg: impl Into<String>) -> Result<T, JsonError> {
 
 struct Lexer<'a> {
     src: &'a str,
-    chars: Vec<(usize, char)>,
-    at: usize,
+    chars: Peekable<CharIndices<'a>>,
 }
 
 impl<'a> Lexer<'a> {
     fn new(src: &'a str) -> Self {
-        Lexer { src, chars: src.char_indices().collect(), at: 0 }
-    }
-
-    fn next_c(&mut self) -> Option<(usize, char)> {
-        let c = self.chars.get(self.at).copied();
-        self.at += 1;
-        c
+        Lexer { src, chars: src.char_indices().peekable() }
     }
 
     fn string(&mut self, start: usize) -> Result<String, JsonError> {
         let mut s = String::new();
         loop {
-            let (i, c) = match self.next_c() {
+            let (i, c) = match self.chars.next() {
                 Some(p) => p,
                 None => return err(start, "unterminated string"),
             };
             match c {
                 '"' => return Ok(s),
                 '\\' => {
-                    let (j, e) = self.next_c().ok_or(JsonError { at: i, msg: "bad escape".into() })?;
+                    let (j, e) = self.chars.next().ok_or(JsonError { at: i, msg: "bad escape".into() })?;
                     s.push(match e {
                         'n' => '\n',
                         't' => '\t',
@@ -88,10 +81,10 @@ impl<'a> Lexer<'a> {
                         'u' => {
                             let mut code = 0u32;
                             for _ in 0..4 {
-                                let (k, h) = self.next_c().ok_or(JsonError { at: j, msg: "short \\u".into() })?;
+                                let (k, h) = self.chars.next().ok_or(JsonError { at: j, msg: "short \\u".into() })?;
                                 code = code * 16 + h.to_digit(16).ok_or(JsonError { at: k, msg: format!("bad hex {:?}", h) })?;
                             }
-                            { let _ = code; '?' }
+                            char::from_u32(code).unwrap_or('\u{fffd}')
                         }
                         other => return err(j, format!("unknown escape \\{}", other)),
                     });
@@ -104,21 +97,21 @@ impl<'a> Lexer<'a> {
 
     fn number(&mut self, start: usize) -> Result<f64, JsonError> {
         let mut end = start + 1;
-        while let Some(&(i, c)) = self.chars.get(self.at) {
+        while let Some(&(i, c)) = self.chars.peek() {
             if c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-') {
                 end = i + 1;
-                self.next_c();
+                self.chars.next();
             } else {
                 break;
             }
         }
         let text = &self.src[start..end];
-        parse_f64(text).or_else(|_| err(start, format!("bad number {:?}", text)))
+        text.parse::<f64>().or_else(|_| err(start, format!("bad number {:?}", text)))
     }
 
     fn tokens(mut self) -> Result<Vec<(usize, Tok)>, JsonError> {
         let mut out = Vec::new();
-        while let Some((i, c)) = self.next_c() {
+        while let Some((i, c)) = self.chars.next() {
             let t = match c {
                 ' ' | '\n' | '\t' | '\r' => continue,
                 '{' => Tok::LBrace,
@@ -130,13 +123,9 @@ impl<'a> Lexer<'a> {
                 '"' => Tok::Str(self.string(i)?),
                 '-' | '0'..='9' => Tok::Num(self.number(i)?),
                 'a'..='z' => {
-                    let mut word = String::new();
-                    word.push(c);
-                    while let Some(&(_, c)) = self.chars.get(self.at) {
-                        if !c.is_ascii_lowercase() { break; }
-                        word.push(c);
-                        self.at += 1;
-                    }
+                    let word: String = std::iter::once(c)
+                        .chain(std::iter::from_fn(|| self.chars.next_if(|&(_, c)| c.is_ascii_lowercase()).map(|(_, c)| c)))
+                        .collect();
                     match word.as_str() {
                         "true" => Tok::Lit("true"),
                         "false" => Tok::Lit("false"),
@@ -160,7 +149,7 @@ struct Parser {
 
 impl Parser {
     fn bump(&mut self) -> Result<(usize, Tok), JsonError> {
-        let t = self.toks.get(self.pos).map(|t| t.clone());
+        let t = self.toks.get(self.pos).cloned();
         self.pos += 1;
         t.ok_or(JsonError { at: self.end, msg: "unexpected end".into() })
     }
@@ -270,7 +259,7 @@ impl Value {
                 cur = &cur[name];
             }
             for idx in rest.split('[').filter(|s| !s.is_empty()) {
-                let n: usize = idx.strip_suffix(']').unwrap_or(idx).parse().unwrap_or(usize::MAX);
+                let n: usize = idx.trim_end_matches(']').parse().unwrap_or(usize::MAX);
                 cur = &cur[n];
             }
         }
@@ -310,7 +299,7 @@ impl fmt::Display for Value {
         match self {
             Value::Null => write!(f, "null"),
             Value::Bool(b) => write!(f, "{}", b),
-            Value::Num(n) if *n == (*n as i64) as f64 && n.abs() < 1e15 => write!(f, "{}", *n as i64),
+            Value::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => write!(f, "{}", *n as i64),
             Value::Num(n) => write!(f, "{}", n),
             Value::Str(s) => {
                 f.write_str("\"")?;
@@ -396,19 +385,4 @@ fn main() {
     }
     let deep = "[".repeat(70) + &"]".repeat(70);
     println!("deep: {:?}", parse(&deep).err().map(|e| e.msg));
-}
-fn parse_f64(s: &str) -> Result<f64, ()> {
-    let (mant, exp) = match s.bytes().position(|c| c == b'e' || c == b'E') { Some(i) => (&s[..i], Some(&s[i + 1..])), None => (s, None) };
-    let (neg, m) = match mant.strip_prefix('-') { Some(r) => (true, r), None => (false, mant) };
-    if m.is_empty() { return Err(()); }
-    let mut v = 0.0f64; let mut scale = 0.0f64; let mut digits = 0;
-    for c in m.chars() {
-        if c == '.' { if scale != 0.0 { return Err(()); } scale = 1.0; continue; }
-        let d = c.to_digit(10).ok_or(())? as f64;
-        digits += 1;
-        if scale == 0.0 { v = v * 10.0 + d; } else { scale /= 10.0; v += d * scale; }
-    }
-    if digits == 0 { return Err(()); }
-    if let Some(e) = exp { let e: i32 = e.parse().map_err(|_| ())?; v *= 10f64.powi(e); }
-    Ok(if neg { -v } else { v })
 }
