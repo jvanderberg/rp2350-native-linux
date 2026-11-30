@@ -1,7 +1,5 @@
 //@ milestone: M6
-// WORKAROUND COPY of tests/ports/cal.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P7 = G38, P23 = G60.
-// Remove it when tests/ports/cal.rs passes as written.
+// real_cal: a copy of rsc/tests/ports/cal.rs (worker P's ports; keep the two in step).
 // cal: `cal` and `date` arithmetic. Proleptic Gregorian dates with day
 // numbers (days since 1970-01-01, either side of it), weekday, ISO week,
 // add/sub days, parse "YYYY-MM-DD", Ord and Display; then a three-month
@@ -138,8 +136,8 @@ fn month_block(year: i32, month: u32, with_year: bool) -> Vec<String> {
     while cells.len() < 42 {
         cells.push("  ".to_string());
     }
-    for week in chunks(&cells, 7) {
-        lines.push(join(week, " "));
+    for week in cells.chunks(7) {
+        lines.push(week.join(" "));
     }
     lines
 }
@@ -149,7 +147,7 @@ fn side_by_side(blocks: &[Vec<String>], gap: usize) -> String {
     let mut out = String::new();
     for r in 0..rows {
         let line: Vec<String> = blocks.iter().map(|b| format!("{:<20}", b.get(r).map(String::as_str).unwrap_or(""))).collect();
-        out.push_str(join(&line, &" ".repeat(gap)).trim_end());
+        out.push_str(line.join(&" ".repeat(gap)).trim_end());
         out.push('\n');
     }
     out
@@ -203,7 +201,7 @@ fn main() {
     let mut dates: Vec<Date> = ["2001-09-09", "1999-12-31", "2001-01-01", "1600-02-29", "0001-01-01"].iter().map(|s| s.parse().unwrap()).collect();
     dates.sort();
     let shown: Vec<String> = dates.iter().map(|d| d.to_string()).collect();
-    println!("sorted: {}", join(&shown, " < "));
+    println!("sorted: {}", shown.join(" < "));
     let span = dates.last().unwrap().to_days() - dates[0].to_days();
     println!("span {} days, {:.2} years", span, span as f64 / 365.2425);
     let fridays13 = (0..400 * 12)
@@ -212,5 +210,3 @@ fn main() {
         .count();
     println!("Friday the 13ths in 400 years: {}", fridays13);
 }
-fn join(v: &[String], sep: &str) -> String { let mut o = String::new(); for (i, s) in v.iter().enumerate() { if i > 0 { o.push_str(sep); } o.push_str(s); } o }
-fn chunks<T>(v: &[T], n: usize) -> Vec<&[T]> { let mut o = Vec::new(); let mut i = 0; while i < v.len() { let e = (i + n).min(v.len()); o.push(&v[i..e]); i = e; } o }

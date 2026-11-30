@@ -1,6 +1,5 @@
-// WORKAROUND COPY of tests/ports/traits_math.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, R1 = 3.7.4, P7 = G38, P36 = G82, P37 = G77, P38 = G89, P39 = G91, P40 = G90, ICE1 = G86.
-// Remove it when tests/ports/traits_math.rs passes as written.
+//@ milestone: M6
+// real_traits_math: a copy of rsc/tests/ports/traits_math.rs (worker P's ports; keep the two in step).
 // traits_math: traits and generics the way a numeric library uses them.
 // A Rational type with the operator traits, Ord, Display, FromStr, Sum and
 // Product; a Num trait with associated consts implemented for i64, f64
@@ -109,12 +108,12 @@ impl PartialOrd for Rational {
 }
 impl Sum for Rational {
     fn sum<I: Iterator<Item = Rational>>(iter: I) -> Rational {
-        iter.fold(Rational::zero(), |a, b| a + b)
+        iter.fold(Rational::ZERO, |a, b| a + b)
     }
 }
 impl<'a> Product<&'a Rational> for Rational {
     fn product<I: Iterator<Item = &'a Rational>>(iter: I) -> Rational {
-        iter.fold(Rational::one(), |a, b| a * *b)
+        iter.fold(Rational::ONE, |a, b| a * *b)
     }
 }
 impl From<i64> for Rational {
@@ -124,28 +123,28 @@ impl From<i64> for Rational {
 }
 
 trait Num: Copy + PartialEq + fmt::Display + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> {
-    fn zero() -> Self;
-    fn one() -> Self;
+    const ZERO: Self;
+    const ONE: Self;
     fn from_i64(n: i64) -> Self;
 }
 
 impl Num for i64 {
-    fn zero() -> i64 { 0 }
-    fn one() -> i64 { 1 }
+    const ZERO: i64 = 0;
+    const ONE: i64 = 1;
     fn from_i64(n: i64) -> i64 {
         n
     }
 }
 impl Num for f64 {
-    fn zero() -> f64 { 0.0 }
-    fn one() -> f64 { 1.0 }
+    const ZERO: f64 = 0.0;
+    const ONE: f64 = 1.0;
     fn from_i64(n: i64) -> f64 {
         n as f64
     }
 }
 impl Num for Rational {
-    fn zero() -> Rational { Rational { num: 0, den: 1 } }
-    fn one() -> Rational { Rational { num: 1, den: 1 } }
+    const ZERO: Rational = Rational { num: 0, den: 1 };
+    const ONE: Rational = Rational { num: 1, den: 1 };
     fn from_i64(n: i64) -> Rational {
         n.into()
     }
@@ -191,13 +190,13 @@ struct Matrix<T> {
 
 impl<T: Num> Matrix<T> {
     fn identity(n: usize) -> Self {
-        let mut m = Matrix { n, cells: vec![T::zero(); n * n] };
+        let mut m = Matrix { n, cells: vec![T::ZERO; n * n] };
         for i in 0..n {
-            m[(i, i)] = T::one();
+            m[(i, i)] = T::ONE;
         }
         m
     }
-    fn from_rows(rows: &[Vec<i64>]) -> Self {
+    fn from_rows(rows: &[&[i64]]) -> Self {
         let n = rows.len();
         Matrix { n, cells: rows.iter().flat_map(|r| r.iter().map(|&v| T::from_i64(v))).collect() }
     }
@@ -206,28 +205,26 @@ impl<T: Num> Matrix<T> {
         let mut acc = Matrix::identity(self.n);
         while e > 0 {
             if e & 1 == 1 {
-                acc = Mul::mul(&acc, &base);
+                acc = &acc * &base;
             }
-            base = Mul::mul(&base, &base);
+            base = &base * &base;
             e >>= 1;
         }
         acc
     }
     fn trace(&self) -> T {
-        (0..self.n).fold(T::zero(), |a, i| a + self[(i, i)])
+        (0..self.n).fold(T::ZERO, |a, i| a + self[(i, i)])
     }
 }
 
 impl<T> Index<(usize, usize)> for Matrix<T> {
     type Output = T;
-    fn index(&self, rc: (usize, usize)) -> &T {
-        let (r, c) = rc;
+    fn index(&self, (r, c): (usize, usize)) -> &T {
         &self.cells[r * self.n + c]
     }
 }
 impl<T> IndexMut<(usize, usize)> for Matrix<T> {
-    fn index_mut(&mut self, rc: (usize, usize)) -> &mut T {
-        let (r, c) = rc;
+    fn index_mut(&mut self, (r, c): (usize, usize)) -> &mut T {
         &mut self.cells[r * self.n + c]
     }
 }
@@ -235,10 +232,10 @@ impl<'a, T: Num> Mul for &'a Matrix<T> {
     type Output = Matrix<T>;
     fn mul(self, o: &'a Matrix<T>) -> Matrix<T> {
         let n = self.n;
-        let mut out = Matrix { n, cells: vec![T::zero(); n * n] };
+        let mut out = Matrix { n, cells: vec![T::ZERO; n * n] };
         for i in 0..n {
             for j in 0..n {
-                let mut s = T::zero();
+                let mut s = T::ZERO;
                 for k in 0..n {
                     s = s + self[(i, k)] * o[(k, j)];
                 }
@@ -252,7 +249,7 @@ impl<T: fmt::Display> fmt::Display for Matrix<T> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         for r in 0..self.n {
             let row: Vec<String> = (0..self.n).map(|c| format!(" {:>9}", self.cells[r * self.n + c].to_string())).collect();
-            writeln!(f, "[{}]", join(&row, ""))?;
+            writeln!(f, "[{}]", row.concat())?;
         }
         Ok(())
     }
@@ -264,7 +261,7 @@ struct Poly<T>(Vec<T>);
 
 impl<T: Num> Poly<T> {
     fn eval(&self, x: T) -> T {
-        self.0.iter().rev().fold(T::zero(), |acc, &c| acc * x + c)
+        self.0.iter().rev().fold(T::ZERO, |acc, &c| acc * x + c)
     }
     fn derivative(&self) -> Poly<T> {
         Poly(self.0.iter().enumerate().skip(1).map(|(i, &c)| c * T::from_i64(i as i64)).collect())
@@ -278,7 +275,7 @@ impl<T: Num> fmt::Display for Poly<T> {
             .iter()
             .enumerate()
             .rev()
-            .filter(|(_, c)| **c != T::zero())
+            .filter(|(_, c)| **c != T::ZERO)
             .map(|(i, c)| match i {
                 0 => format!("{}", c),
                 1 => format!("{}x", c),
@@ -288,7 +285,7 @@ impl<T: Num> fmt::Display for Poly<T> {
         if terms.is_empty() {
             write!(f, "0")
         } else {
-            write!(f, "{}", join(&terms, " + "))
+            write!(f, "{}", terms.join(" + "))
         }
     }
 }
@@ -347,23 +344,23 @@ impl Shape for Triangle {
 }
 
 fn largest<'a, S: Shape>(shapes: &'a [S]) -> Option<&'a S> {
-    shapes.iter().fold(None, |best: Option<&'a S>, s| match best { Some(b) if b.area() >= s.area() => Some(b), _ => Some(s) })
+    shapes.iter().max_by(|a, b| a.area().partial_cmp(&b.area()).unwrap())
 }
 
 fn sum_all<T: Num>(xs: &[T]) -> T {
-    xs.iter().fold(T::zero(), |a, &b| a + b)
+    xs.iter().fold(T::ZERO, |a, &b| a + b)
 }
 
 fn main() {
     let parsed: Vec<Rational> = "1/2 -3/4 6/8 5 2/-6".split(' ').map(|s| s.parse().unwrap()).collect();
     let shown: Vec<String> = parsed.iter().map(|r| r.to_string()).collect();
-    println!("parsed {}", join(&shown, ", "));
+    println!("parsed {}", shown.join(", "));
     let total: Rational = parsed.iter().copied().sum();
     let prod: Rational = parsed.iter().product();
     let mut sorted = parsed.clone();
     sorted.sort();
     println!("sum {} product {} min {} max {}", total, prod, sorted[0], sorted.last().unwrap());
-    let mut acc = Rational::zero();
+    let mut acc = Rational::ZERO;
     for k in 1..=10 {
         acc += Rational::new(1, k * (k + 1));
     }
@@ -377,18 +374,18 @@ fn main() {
     println!("{} + {} = {}, *2 = {}, dot {}, cross {}", v, v, v + v, v * 2, v.dot(v), v.cross(Vec2 { x: 1, y: 0 }));
     println!("{} * 3/2 = {}, dot {}", w, w * Rational::new(3, 2), w.dot(w));
 
-    let fib: Matrix<i64> = Matrix::from_rows(&[vec![1, 1], vec![1, 0]]);
+    let fib: Matrix<i64> = Matrix::from_rows(&[&[1, 1], &[1, 0]]);
     let f40 = fib.pow(40);
     println!("fib^40:\n{}fib(40) = {}, trace {}", f40, f40[(0, 1)], f40.trace());
     let hilbert = Matrix { n: 3, cells: (0..9).map(|i| Rational::new(1, (i / 3 + i % 3 + 1) as i64)).collect() };
     print!("hilbert^2:\n{}", &hilbert * &hilbert);
-    let rot: Matrix<f64> = Matrix::from_rows(&[vec![0, -1], vec![1, 0]]);
+    let rot: Matrix<f64> = Matrix::from_rows(&[&[0, -1], &[1, 0]]);
     println!("rot^4 == I: {}, rot^2 trace {}", rot.pow(4) == Matrix::identity(2), rot.pow(2).trace());
 
     let p = Poly(vec![-6i64, 11, -6, 1]); // (x-1)(x-2)(x-3)
-    let roots: Vec<i64> = (-5..6).filter(|&x| p.eval(x) == 0).collect();
+    let roots: Vec<i64> = (-5..=5).filter(|&x| p.eval(x) == 0).collect();
     println!("p = {}, p' = {}, p'' = {}, roots {:?}", p, p.derivative(), p.derivative().derivative(), roots);
-    let q = Poly(vec![Rational::new(1, 2), Rational::zero(), Rational::new(-3, 4)]);
+    let q = Poly(vec![Rational::new(1, 2), Rational::ZERO, Rational::new(-3, 4)]);
     println!("q = {}, q(2/3) = {}, q' = {}", q, q.eval(Rational::new(2, 3)), q.derivative());
     println!("sums: {} {} {}", sum_all(&[1i64, 2, 3]), sum_all(&[0.5f64, 0.25]), sum_all(&parsed));
 
@@ -402,4 +399,3 @@ fn main() {
         println!("largest rect: {}; bigger than the triangle: {}", big.name(), big.is_bigger_than(&tri));
     }
 }
-fn join(v: &[String], sep: &str) -> String { let mut o = String::new(); for (i, s) in v.iter().enumerate() { if i > 0 { o.push_str(sep); } o.push_str(s); } o }
