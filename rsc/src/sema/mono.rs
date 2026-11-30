@@ -463,13 +463,23 @@ impl Sema {
                 fs.push(*h);
             }
         }
+        let mut vts = Vec::new();
         each_operand(b, &mut |o| {
             if let Operand::Const(c) = o {
-                if let ConstKind::FnAddr(h) | ConstKind::GenericFnAddr(h, _) = &c.kind {
-                    fs.push(*h);
+                match c.kind {
+                    ConstKind::FnAddr(h) | ConstKind::GenericFnAddr(h, _) => fs.push(h),
+                    ConstKind::DataAddr(d) => vts.push(d),
+                    _ => {}
                 }
             }
         });
+        // a vtable's methods (G122: a std adapter's `next`, an instance of
+        // a lazy std generic, named by nothing else)
+        for d in vts {
+            if let crate::ty::DataDef::Vtable { methods, .. } = &self.tcx.data[d.0 as usize] {
+                fs.extend(methods.iter().flatten());
+            }
+        }
         for f in fs {
             let g = self.tcx.func(f).instance_of.as_ref().map_or(f, |x| x.0);
             self.need(g);

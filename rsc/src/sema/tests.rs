@@ -185,6 +185,14 @@ fn projection_prunes_failing_blanket() {
     assert!(c.is_some(), "{}", show(&d));
 }
 
+/// G122: unsizing a type with an inference variable in it to a dyn: no
+/// panic; without the impl, E0277.
+#[test]
+fn dyn_unsize_infer_var() {
+    let src = "trait Sh { fn a(&self) -> i64; } struct Wr<T> { v: T } fn main() { let w = Wr { v: 3i32 }; let d: &dyn Sh = &w; let _ = (d.a(), w.v); }";
+    assert_eq!(codes(src), ["E0277"]);
+}
+
 /// G112: diagnostics name the formatter `Formatter`, not rsrt.h's `rs_formatter`.
 #[test]
 fn formatter_named_in_diagnostics() {

@@ -837,6 +837,9 @@ impl<'a> Ck<'a> {
             }
             return x != y;
         }
+        // (G122: its variables resolved first, `Wr<?T>` with ?T := i32:
+        // Sema's walks read the type table, which holds no variables)
+        let x = if self.inf.has_vars(&self.s.tcx, x) { x } else { self.inf.resolve(&mut self.s.tcx, x, x) };
         let known = !self.inf.has_vars(&self.s.tcx, x) && !self.s.mentions_pending(x);
         if !known || self.s.select(x, tr, &args, &self.env, self.copy).is_none() {
             // (E0277 then, unless a deref coercion may apply)
