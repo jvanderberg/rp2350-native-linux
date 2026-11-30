@@ -294,6 +294,9 @@ pub struct Ck<'a> {
     func: FnId,
     /// Inside a closure's body (`break` there: E0267).
     in_closure: bool,
+    /// G124: a call's lone closure argument's hint, the expected ADT's first
+    /// argument (`Box<dyn Fn*(..)>`'s dyn: rustc deduces through the coercion)
+    dyn_hint: Option<TyId>,
 }
 
 /// Whether `e` is a place expression (assignable, borrowable in place).
@@ -488,6 +491,7 @@ impl<'a> Ck<'a> {
             own_trait,
             func: f,
             in_closure: false,
+            dyn_hint: None,
         }
     }
 
@@ -2314,7 +2318,14 @@ impl<'a> Ck<'a> {
                     _ => Vec::new(),
                 };
                 let (ps, r) = self.sig_of(fid, &targs);
+                // G124: `Box::new(|x| ..)` (an Rc's too) at an expected
+                // `Box<dyn Fn*(..)>`: the dyn, for the closure's signature
+                self.dyn_hint = match (&args[..], exp.and_then(|x| self.kind_of(x))) {
+                    ([a], Some(TyKind::Adt(_, xs))) if matches!(self.ast[self.peel(*a)].kind, ExprKind::Closure(_)) => xs.first().copied(),
+                    _ => None,
+                };
                 self.args(e, &ps, &args, "function");
+                self.dyn_hint = None;
                 return r;
             }
             Res::Ctor(a, v) => {
@@ -2385,6 +2396,15 @@ impl<'a> Ck<'a> {
                     sig.get_or_insert_with(|| o.3.clone());
                     kind = Some(kind.map_or(k, |j| if (j as u8) < k as u8 { j } else { k }));
                 }
+            }
+        }
+        // G124: an expected `dyn Fn*(A) -> R`'s (`&|x| ..` at `&dyn Fn(i64)
+        // -> i64`; `Box::new(|x| ..)` at a Box of one, its hint)
+        let exp = exp.filter(|&x| !is_var(self.sh(x))).or_else(|| self.dyn_hint.take()).or(exp);
+        if let Some(TyKind::Dyn(tr, a)) = exp.and_then(|x| self.kind_of(x)) {
+            if let Some(k) = self.s.fn_kind(tr) {
+                sig = Some(a);
+                kind = Some(k);
             }
         }
         // G80: an expected fn pointer's (rustc's deduce_sig_from_fn_ptr)
