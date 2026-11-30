@@ -1,4 +1,4 @@
-class: wrong-output
+class: wrong-output (G130, L)
 signature: fN it N / fN fx N
 seed: 12000234 (-Z regalloc=off run; it fails in the default lowering too)
 head: b90a62a3 (plan batch 9a)

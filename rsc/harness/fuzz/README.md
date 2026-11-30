@@ -44,7 +44,7 @@ in gen.py: a wide char only as an escape (`wide-char-column`, won't fix
 for M6), no VecDeque by value (G111), and no zip on a chain with a
 by-value source, a skip and a printing map (`zip-skip-intoiter`, G123),
 and no take after a skip on a chain with a printing map
-(`skip-take-past-end`). stepby-fold (G99) and
+(`skip-take-past-end`, G130). stepby-fold (G99) and
 rangei-count (G106) are fixed in b52272e4, lifted and retired: step_by after a
 printing map, and `count`, `last`, `nth` of an unmasked `a..=b` (`count`
 only for 8- and 16-bit types: a wider span can overflow usize, and core

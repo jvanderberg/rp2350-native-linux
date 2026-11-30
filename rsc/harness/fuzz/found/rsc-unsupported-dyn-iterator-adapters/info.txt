@@ -1,4 +1,4 @@
-class: rsc-unsupported (rustc accepts)
+class: rsc-unsupported (rustc accepts; L's 3.4 follow-through)
 signature: error: this use of a `dyn` is not supported in rsc (at std/iter.rs)
 head: b90a62a3 (plan batch 9a, after G122's fix)
 area: std-lite iter.rs: no `impl<I: Iterator + ?Sized> Iterator for Box<I>`,
