@@ -1976,6 +1976,15 @@ impl Sema {
         let (mut isc, k, icopy, ibounds) = self.type_params(ast, im.generics, sc, 0, None, true, file);
         let self_ty = self.resolve_ty(ast, im.self_ty, isc, None, file, None);
         let Some((tr, mut targs)) = self.trait_ref(ast, tr_path, isc, Some(self_ty), file) else { return };
+        // G104: `impl Copy for W {}` (or `impl<T: Copy> Copy for W<T>`) of a
+        // crate's ADT, over its parameters: as `#[derive(Copy)]`
+        if tr == COPY || tr == SIZED {
+            match *self.kind(self_ty) {
+                TyKind::Adt(a, ref args) if tr == COPY && !self.is_std_adt(a) && im.items.len == 0 && args.iter().all(|&t| matches!(self.kind(t), TyKind::Param(_))) => self.tcx.adts[a.0 as usize].is_copy = true,
+                _ => self.unsupported(file, item.sp, "this `impl Copy` (use `#[derive(Clone, Copy)]`)"),
+            }
+            return;
+        }
         if self.fn_kind(tr).is_some() {
             self.error(file, item.sp, Some("E0183"), String::from("manual implementations of `Fn`, `FnMut` and `FnOnce` are experimental"));
             return;
@@ -2010,10 +2019,6 @@ impl Sema {
         }
         if self.traits[tr as usize].assoc.len() > own {
             pend.inherit.push((self.impls.len(), isc));
-        }
-        if tr == COPY || tr == SIZED {
-            self.unsupported(file, item.sp, "an `impl Copy` (use `#[derive(Clone, Copy)]`)");
-            return;
         }
         let tname = String::from(self.sy.str(self.traits[tr as usize].name));
         let fmt = self.traits[tr as usize].fmt;
