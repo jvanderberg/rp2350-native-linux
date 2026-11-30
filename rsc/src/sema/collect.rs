@@ -2152,6 +2152,7 @@ impl Sema {
             return;
         }
         let derived = fmt == Some(FmtTrait::Debug) && matches!(*self.kind(self_ty), TyKind::Adt(a, _) if self.adtinfo[a.0 as usize].derive_debug);
+        let std = self.is_std_file(file);
         let clash = derived
             || {
                 let mine: Vec<TyId> = core::iter::once(self_ty).chain(targs.iter().copied()).collect();
@@ -2160,7 +2161,7 @@ impl Sema {
                     let theirs: Vec<TyId> = core::iter::once(o.self_ty).chain(o.trait_args.iter().copied()).collect();
                     let n = theirs.len().min(mine.len());
                     let (og, ob) = (o.generics, o.bounds.clone());
-                    o.tr == tr && super::traits::overlap(&self.tcx, &theirs, &mine[..n], og, k) && !self.excludes(&theirs, og, &ob, &mine[..n], k, &ibounds)
+                    o.tr == tr && super::traits::overlap(&self.tcx, &theirs, &mine[..n], og, k) && !self.excludes(&theirs, og, &ob, &mine[..n], k, &ibounds, std)
                 })
             };
         if clash {
