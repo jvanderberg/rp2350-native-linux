@@ -270,12 +270,13 @@ Amended 2026-11-30 (G125, for G123): one compile-time intrinsic, not a
 runtime call, appended after `rs_getenv`:
 `pub fn is_copy<T>() -> bool { loop {} }`, true exactly when `T: Copy`.
 It's `NullOp::IsCopy` in the IR (ir/mod.rs, S, one-time OK; print and
-validate get an arm): the build folds it to a bool const when T has no
-params, and in a generic body emits `NullaryOp(IsCopy, T)`, which mono's
-`instantiate` rewrites to `Use(const is_copy(t))` after substitution. So
-codegen never sees it (C's lowerings treat it as unreachable). std.rmeta
-carries it in generic bodies: C adds its tag in meta/body.rs with G57's
-FORMAT 17 bump (3.10). std uses
+validate get an arm), answered like `SizeOf` (amended at S's measurement,
+2026-11-30: +96 B, against +416 B for folding it in the build and mono):
+the build always emits `NullaryOp(IsCopy, T)`, mono substitutes T as it
+does for SizeOf, and codegen's `null_op` answers `tcx.is_copy(t)` (an
+unsized T is false, not an error). std.rmeta and every generic body carry
+it as body.rs tag `RV_ISCOPY = 25` (S, one-time OK), under G57's
+FORMAT 17 (3.10). std uses
 it so that vec::IntoIter and array::IntoIter are TrustedRandomAccessNoCoerce
 exactly as core's (`T: Copy`). The host build answers it with a
 `Copy`-bounded helper trait or core's equivalent.
@@ -469,15 +470,18 @@ Added so that std can write `impl<T, const N: usize> Tr for [T; N]`:
 - **The encoding (ty.rs, S, one-time OK):** no new TyKind and no FORMAT
   bump. A const param takes a generic slot like a type param. `[T; N]` in a
   generic signature is `Array(T, LENP + i)`, with LENP a reserved high u32
-  marker and i the param's slot. A concrete N is bound as a carrier
-  `Array(!, n)` in that slot, and `subst` of `Array(x, LENP + i)` reads
+  marker and i the param's slot. A concrete N is bound as a carrier in
+  that slot: the matched array type `[_; n]` itself (amended at S's G3,
+  2026-11-30; the draft had `Array(!, n)`), and `subst` of `Array(x, LENP + i)` reads
   args[i]'s length. `match_ty`/`impl_at` bind const params by matching,
   before any infer vars are made (an array length is never an infer var).
 - **The invariant (everyone):** a marker length never reaches layout or
   codegen; mono substitutes it first. std.rmeta carries markers as they are
   in generic signatures and bodies (a length is a LEB u32, so they
   round-trip), so user crates can mono them. The assert is in `Tcx::subst`'s
-  Array arm (S): `args[i]` must be a carrier `Array(!, n)` with `n < LENP`.
+  Array arm (S): `args[i]` must be a carrier `Array(_, n)` with `n < LENP` or, in a
+  generic caller passing its own N on, a marker; or a Param or a typeck
+  variable still being inferred (then the marker is kept).
   C adds `debug_assert!(n < LENP)` in layout's Array arm as a backstop. Inside a
   generic body, the IR build must not fold a marker length (`len_of`,
   bounds checks, `for` over an array, index folding); it uses
@@ -496,7 +500,7 @@ Added so that std can write `impl<T, const N: usize> Tr for [T; N]`:
     (S, with G3). Its Subslice and Repeat checks need nothing.
   - Nothing else in borrowck, codegen or rmeta reads a pre-mono length.
     Instances are keyed by `(f, args)`, so `[T; 3]` and `[T; 4]` get their
-    own symbols; a carrier laid out by mistake is a ZST.
+    own symbols. A carrier is never laid out (only its length is read).
 - **Known limits:** two-way inference through a const param is E0282 (a
   false reject, rare in std-style impls). Overlap between `impl for [T; N]`
   and `impl for [u8; 4]` isn't checked (a missed error).
@@ -534,7 +538,7 @@ and friends printed rustc-different values (a silent wrong output).
 - **std.rmeta:** the lang section gains the two slots. S's G14 (std
   consts) landed first, at FORMAT 16, so G57 takes **FORMAT 17** (FORMAT only
   increases; 15 is skipped). The same bump carries G125's `NullOp::IsCopy`
-  tag in meta/body.rs (3.5.2).
+  tag (`RV_ISCOPY = 25`, added by S with G125) in meta/body.rs (3.5.2).
 - **Budget:** C ~1.2 KB (0.9–1.5 KB). C has a one-time OK for the
   collect.rs lines (~4), so G57 lands in one commit.
 

@@ -264,8 +264,9 @@ struct Sel<'a, 't> {
 }
 
 /// The locals that a statement compares with 0 (`t == 0`, `t != 0`) or a
-/// switch tests for 0 alone: a `t = x % 2^k` used only there can be a
-/// mask, whatever x's sign.
+/// switch tests for 0 alone (or for 0 and 1, all it can be): a `t = x %
+/// 2^k` used only there can be a mask, whatever x's sign; a niche enum's
+/// discriminant (G57) its niche value less `start`.
 fn zero_tested(body: &Body) -> Vec<bool> {
     let mut z = alloc::vec![false; body.locals.len()];
     let zero = |o: &Operand| matches!(o, Operand::Const(c) if matches!(c.kind, ConstKind::Int(0)));
@@ -277,8 +278,14 @@ fn zero_tested(body: &Body) -> Vec<bool> {
                 }
             }
         }
-        if let TermKind::SwitchInt { discr, targets, .. } = &b.term.kind {
-            if let (Some(l), [(0, _)]) = (plain_local(discr), &targets[..]) {
+        if let TermKind::SwitchInt { discr, targets, otherwise } = &b.term.kind {
+            // (on 0 and 1 with no other value: 0 is the one tested)
+            let only0 = match targets[..] {
+                [(0, _)] => true,
+                [(0, _), (1, _)] => unreachable_blk(body, *otherwise),
+                _ => false,
+            };
+            if let (Some(l), true) = (plain_local(discr), only0) {
                 z[l.0 as usize] = true;
             }
         }
@@ -697,22 +704,25 @@ impl<'a, 't> Sel<'a, 't> {
                 if let Some((ts, signed)) = l.tag {
                     return self.flat_enum(t, base, ts, signed, l.size, out);
                 }
+                // an enum in a niche: its dataful variant's fields
+                let var = self.cx.enc(t).map(|e| e.dataful);
                 let n = match self.cx.tcx.kind(t).clone() {
                     TyKind::Tuple(ts) => ts.len(),
                     // an environment, as the tuple of its upvars
                     TyKind::Closure(c, _) => self.cx.tcx.closures[c.0 as usize].upvars.len(),
                     TyKind::Adt(a, _) => {
                         let d = self.cx.tcx.adt(a);
-                        if d.variants.len() != 1 {
+                        // (an enum in a niche: up to 8 bytes, as a tagged one)
+                        if d.variants.len() != 1 && (var.is_none() || l.size > 8) {
                             return Ok(false);
                         }
-                        d.variants[0].fields.len()
+                        d.variants[var.unwrap_or(0) as usize].fields.len()
                     }
                     _ => return Ok(false),
                 };
                 for k in 0..n as u32 {
-                    let ft = self.cx.field_ty(t, None, k)?;
-                    let fo = self.cx.field_off(t, None, k)?;
+                    let ft = self.cx.field_ty(t, var, k)?;
+                    let fo = self.cx.field_off(t, var, k)?;
                     if !self.flat(ft, base + fo, out)? {
                         return Ok(false);
                     }
@@ -766,16 +776,16 @@ impl<'a, 't> Sel<'a, 't> {
     /// (the leaves an aggregate wrote), 0 in every other leaf, so that each
     /// has a value.
     fn set_discr_regs(&mut self, ls: &[Leaf], t: TyId, v: u32, done: Option<&[u32]>) -> R<()> {
-        let TyKind::Adt(a, _) = *self.cx.tcx.kind(t) else { return Ok(()) };
-        if self.l(t).tag.is_none() {
-            return Ok(());
-        }
-        let d = self.cx.tcx.adt(a).variants.get(v as usize).ok_or_else(|| err("variant out of range"))?.discr;
+        let w = self.cx.tag_write(t, v)?;
         for lf in ls {
-            if lf.off == 0 {
-                self.push(I::Imm { rd: lf.w[0], v: d as u32 });
-            } else if done.is_some_and(|x| !x.contains(&lf.off)) {
-                self.push(I::Imm { rd: lf.w[0], v: 0 });
+            let tag = w.filter(|w| w.0 == lf.off);
+            for k in 0..lf.words() {
+                let v = match tag {
+                    Some(w) if k == 0 => w.2,
+                    _ if done.is_some_and(|x| !x.contains(&lf.off)) => 0,
+                    _ => continue,
+                };
+                self.push(I::Imm { rd: lf.w[k], v });
             }
         }
         Ok(())
@@ -1025,6 +1035,17 @@ impl<'a, 't> Sel<'a, 't> {
             }
         }
         Ok(B2::R(self.reg(b)?))
+    }
+
+    /// `v` as an immediate (an add's, sub's or cmp's) when it is a byte,
+    /// else in a register.
+    fn imm8(&mut self, v: u32) -> B2 {
+        if v < 256 {
+            return B2::Imm(v);
+        }
+        let r = self.v();
+        self.push(I::Imm { rd: r, v });
+        B2::R(r)
     }
 
     fn cmp_b2(&mut self, b: &Operand) -> R<B2> {
@@ -1524,16 +1545,11 @@ impl<'a, 't> Sel<'a, 't> {
     }
 
     fn set_discr(&mut self, base: Base, off: i32, t: TyId, v: u32) -> R<()> {
-        let l = self.l(t);
-        if let Some((ts, _)) = l.tag {
-            let d = match self.cx.tcx.kind(t) {
-                TyKind::Adt(a, _) => self.cx.tcx.adt(*a).variants.get(v as usize).ok_or_else(|| err("variant out of range"))?.discr,
-                _ => return Err(err("SetDiscriminant of a non-enum")),
-            };
+        if let Some((at, n, x)) = self.cx.tag_write(t, v)? {
             let r = self.v();
-            self.push(I::Imm { rd: r, v: d as u32 });
-            let (b, o) = self.reach(base, off, 4);
-            self.push(I::St { m: scalar_mem(ts as u32, false), rt: r, base: b, off: o });
+            self.push(I::Imm { rd: r, v: x });
+            let (b, o) = self.reach(base, off + at as i32, 4);
+            self.push(I::St { m: scalar_mem(n, false), rt: r, base: b, off: o });
         }
         Ok(())
     }
@@ -1586,7 +1602,8 @@ impl<'a, 't> Sel<'a, 't> {
                 self.put(p, dl, r, r)
             }
             Rvalue::Discriminant(q) => {
-                let rd = self.discriminant(q)?;
+                let zero = p.proj.is_empty() && self.uses[p.local.0 as usize] == 2 && self.ztest[p.local.0 as usize];
+                let rd = self.discriminant(q, zero)?;
                 if dl.size > 4 {
                     let hi = self.v();
                     self.push(I::Shift { k: ShiftKind::Asr, s: false, rd: hi, rm: rd, n: 31 });
@@ -1729,27 +1746,52 @@ impl<'a, 't> Sel<'a, 't> {
         v.first().map(|l| l.w[1]).ok_or_else(|| err("lir: Len of a valueless pointer"))
     }
 
-    fn discriminant(&mut self, q: &Place) -> R<V> {
+    /// `zero`: the result is only tested for 0 ([`zero_tested`]).
+    fn discriminant(&mut self, q: &Place, zero: bool) -> R<V> {
         let qt = self.place_ty(q)?;
         let l = self.l(qt);
-        let rd = self.v();
-        match (l.tag, self.place(q)?) {
-            (Some((ts, signed)), Pl::Mem { base, off, .. }) => {
-                let (b, o) = self.reach(base, off, 4);
-                self.push(I::Ld { m: scalar_mem(ts as u32, signed), rt: rd, base: b, off: o });
+        let enc = self.cx.enc(qt);
+        // the tag, or the niche (G57): its offset, size and sign
+        let at = match (l.tag, enc) {
+            (Some((ts, signed)), _) => Some((0, ts as u32, signed)),
+            (None, Some(e)) => Some((e.at.off, e.at.size as u32, false)),
+            _ => None,
+        };
+        let x = self.v();
+        match (at, self.place(q)?) {
+            (Some((o, n, signed)), Pl::Mem { base, off, .. }) => {
+                let (b, o) = self.reach(base, off + o as i32, 4);
+                self.push(I::Ld { m: scalar_mem(n, signed), rt: x, base: b, off: o });
             }
-            (Some(_), Pl::Regs(ls)) => {
-                let lf = ls.first().filter(|lf| lf.off == 0).ok_or_else(|| err("lir: an enum in registers without its tag"))?;
-                self.push(I::Copy { rd, rs: lf.w[0] });
+            (Some((o, ..)), Pl::Regs(ls)) => {
+                let lf = ls.iter().find(|lf| lf.off == o).ok_or_else(|| err("lir: an enum in registers without its tag"))?;
+                self.push(I::Copy { rd: x, rs: lf.w[0] });
             }
             (None, _) => {
                 let d = match self.cx.tcx.kind(qt) {
                     TyKind::Adt(a, _) => self.cx.tcx.adt(*a).variants.first().map_or(0, |v| v.discr),
                     _ => return Err(err("Discriminant of a non-enum")),
                 };
-                self.push(I::Imm { rd, v: d as u32 });
+                self.push(I::Imm { rd: x, v: d as u32 });
             }
         }
+        let Some(e) = enc else { return Ok(x) };
+        // rel = x - start; rd = rel < count ? first + rel : dataful
+        if e.at.start != 0 {
+            let b = self.imm8(e.at.start);
+            self.push(I::Dp { op: Dp::Sub, s: false, rd: x, rn: x, b });
+        }
+        if zero && e.first == 0 && e.at.count == 1 {
+            // only tested for 0: rel is 0 for variant 0 alone
+            return Ok(x);
+        }
+        let (rd, skip) = (self.v(), self.f.lab());
+        self.push(I::Imm { rd, v: e.dataful });
+        let b = self.imm8(e.at.count);
+        self.push(I::Test { op: Test::Cmp, rn: x, b });
+        self.push(I::Bc(Cond::Hs, skip));
+        self.push(I::Dp { op: Dp::Add, s: false, rd, rn: x, b: B2::Imm(e.first) });
+        self.push(I::Bind(skip));
         Ok(rd)
     }
 

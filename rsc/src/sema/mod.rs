@@ -1571,9 +1571,11 @@ impl Sema {
         // std-lite: imported (before anything is declared), or its
         // embedded source, after the crate's own files
         if let Some(mut lib) = self.std_lib.take() {
-            let r = lib.import(&mut self.tcx, &mut self.sy).and_then(|_| lib.sema()).and_then(|sec| self.import_std(&sec, &lib.remap));
+            // the sema section a window at a time (F3a)
+            let recs = lib.sema_records();
+            let r = lib.import(&mut self.tcx, &mut self.sy).and_then(|_| self.import_std_from(crate::meta::leb::Win::over(&recs, recs.len()), &lib.remap));
             // std's FnInfos decode from the file, on demand
-            self.fninfo.attach(alloc::rc::Rc::new(stdmeta::StdInfos::new(lib.sema_records(), lib.remap.clone())));
+            self.fninfo.attach(alloc::rc::Rc::new(stdmeta::StdInfos::new(recs, lib.remap.clone())));
             self.std_lib = Some(lib);
             if let Err(e) = r {
                 self.error(file, crate::syntax::ast::Sp::default(), None, cat(&["std.rmeta: ", e.msg()]));

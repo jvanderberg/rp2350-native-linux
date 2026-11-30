@@ -1,0 +1,12 @@
+Ok(255) Err(TryFromIntError(PosOverflow)) Err(TryFromIntError(NegOverflow))
+Err(TryFromIntError(PosOverflow)) true
+65535 Ok(300)
+[out of range integral type conversion attempted] [   out of range integral type conversion attempted]
+Ok(5) Ok(-3)
+Ok((7, 9)) Err(TryFromIntError(PosOverflow))
+[Ok('A'), Err(CharTryFromError(())), Ok('🦀')]
+converted integer out of range for `char` / CharTryFromError(())
+[Ok(97), Ok(233), Err(TryFromCharError(()))]
+unicode code point out of range / TryFromCharError(())
+Ok(4) Err("7 is odd")
+60 display

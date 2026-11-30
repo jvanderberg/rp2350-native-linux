@@ -482,6 +482,14 @@ pub struct Lang {
     /// when it collects std's Box; None before (and in a crate without
     /// std).
     pub boxed: Option<AdtId>,
+    /// std's `Vec<T>` and `Rc<T>` (G57): their field 0, a raw pointer, is
+    /// never null. std-lite keeps that invariant: rs_alloc/rs_realloc never
+    /// return null (a zero-sized block is `align`; OOM aborts), and nothing
+    /// writes a null into either field. So layout uses it as a niche, as it
+    /// does Box's. Set by sema when it collects std (with `boxed`); a
+    /// library's come from its .rmeta lang section. None without std.
+    pub vec: Option<AdtId>,
+    pub rc: Option<AdtId>,
     /// The user's `fn main`.
     pub main: Option<FnId>,
     /// `rs_user_main`, the entry point the runtime calls (rsrt.h): a

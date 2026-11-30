@@ -1,0 +1,21 @@
+class: wrong-output (G130, L)
+signature: fN it N / fN fx N
+seed: 12000234 (-Z regalloc=off run; it fails in the default lowering too)
+head: b90a62a3 (plan batch 9a)
+area: std-lite iter.rs: Take over Skip when the skip reaches the end
+
+`v.iter().map(<prints>).skip(k).take(m)` with k >= v.len(), consumed by
+count(), fold(), sum() or last(): rustc runs no map at all (core's Take
+fold over a TrustedRandomAccess Skip<Map<slice::Iter>> takes min(m, len - k)
+= 0 items and never calls the map), rsc runs the map on every skipped item.
+
+min.rs (by hand): rustc prints "it 0"; rsc prints "fx 1", "fx 2", "fx 3",
+"it 0". repro.rs is the run's fold, two printing maps (rustc: "it -33").
+full.rs is the generated program.
+
+Agrees: skip(k) alone (rustc runs the map on skipped items there too), take
+alone, next() as the consumer, k < len (6 elements with skip(5)), and
+into_iter() as the source. Not zip: not G123.
+
+Gated in gen.py (no take after a skip on a chain with a printing map) unless
+--known-triggers.
