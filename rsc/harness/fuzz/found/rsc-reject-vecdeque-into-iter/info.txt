@@ -1,0 +1,14 @@
+class: rsc-reject
+signature: error[EN]: no method named `into_iter` found for `VecDeque<T>` in the current scope
+seed: 9900003 --size 1.0 --m5 --clone --eq --ord --heap --conv --m7 --num --enums --io (gen.py of 9757f06b)
+detail: /Users/joshv/.t3/worktrees/rp2350-native-linux/rsc6-fuzz-d6f81efcb2021fa2/rsc/target/harness/fuzz-53306-996899602-133/src/m.rs:37:37: error[E0599]: no method named `into_iter` found for `VecDeque<i32>` in the current scope
+--- rsc stderr
+time: read 0 ms; peak memory 0 KiB
+/Users/joshv/.t3/worktrees/rp2350-native-linux/rsc6-fuzz-d6f81efcb2021fa2/rsc/target/harness/fuzz-53306-996899602-133/src/m.rs:37:37: error[E0599]: no method named `into_iter` found for `VecDeque<i32>` in the current scope
+time: analysis 1 ms, borrowck 0 ms; peak memory 0 KiB
+
+
+min.rs is by hand (rustc 1.97.1: prints [0, 1]). rsc's std/collections.rs has
+IntoIterator for &VecDeque<T> only; by value (`q.into_iter()`, `for x in q`)
+is missing. gen.py generates it only with --known-triggers (since d5457e4d);
+the seeds above are from the uncommitted gen.py before that gate.
