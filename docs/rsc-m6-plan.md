@@ -440,7 +440,7 @@ needs. It stays valid Rust, so the same source builds with rustc and libc.
   over a `*const u8`, `getpid` as a value only), so the oracle needs no
   helper. The driver test links a `.c`.
 
-### 3.9 Minimal const generics (G3: S; B and C audit) (frozen 2026-11-29)
+### 3.9 Minimal const generics (G3: S; B and C audit) (draft 2026-11-29: freezes when B and C report their audits)
 
 Added so that std can write `impl<T, const N: usize> Tr for [T; N]`:
 `Vec/VecDeque/HashMap/BTreeMap::from([..])`, `Hash` for arrays,
