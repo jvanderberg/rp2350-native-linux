@@ -510,6 +510,12 @@ impl<'a> B<'a> {
                 let sr = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, place), p.str_ref, span);
                 self.rt(RtFn::FmtStr, alloc::vec![w, s, Operand::Move(Place::local(sr))], span)
             }
+            // G135: core's text
+            TyKind::Adt(a, _) if !debug && Some(a) == self.s.fmt_error => {
+                let (w, s) = scalar(self, &tgt);
+                let c = self.c_str(b"an error occurred when formatting an argument");
+                self.rt(RtFn::FmtStr, alloc::vec![w, s, c], span)
+            }
             // `&T` (T a parameter, maybe `?Sized`) is formatted as itself:
             // a thin pointer to the reference, the marker at `&T`, since a
             // pointer to `*x` would lose an unsized T's metadata (bug 20)
