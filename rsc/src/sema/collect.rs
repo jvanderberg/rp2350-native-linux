@@ -328,7 +328,7 @@ impl Sema {
             let bounds = alloc::vec![Bound { ty: self_t, tr: t, args: Vec::new() }];
             self.fninfo.push(FnInfo { src: FnSrc::User, body: None, file: f, scope: fmt_sc, params: pinfo.to_vec(), self_ty: Some(self_t), lts: None, parent_generics: 1, bounds });
             let decl = FnId(self.tcx.fns.len() as u32 - 1);
-            self.traits[t as usize].items.push(TraitItem { name: fmt, decl, has_default: false, self_kind: SelfKind::Ref });
+            self.traits[t as usize].items.push(TraitItem { name: fmt, decl, has_default: false, self_kind: SelfKind::Ref, sized: false });
             self.trait_decls.insert(decl, (t, 0));
             match w {
                 FmtTrait::Display => self.display_trait = t,
@@ -365,7 +365,7 @@ impl Sema {
         let bounds = alloc::vec![Bound { ty: self_t, tr: t, args: Vec::new() }];
         self.fninfo.push(FnInfo { src: FnSrc::User, body: None, file: f, scope: ops_sc, params: pinfo, self_ty: Some(self_t), lts: None, parent_generics: 1, bounds });
         let decl = FnId(self.tcx.fns.len() as u32 - 1);
-        self.traits[t as usize].items.push(TraitItem { name: dropn, decl, has_default: false, self_kind: SelfKind::RefMut });
+        self.traits[t as usize].items.push(TraitItem { name: dropn, decl, has_default: false, self_kind: SelfKind::RefMut, sized: false });
         self.trait_decls.insert(decl, (t, 0));
         // the compiler-bound traits, in the prelude (std-lite's own
         // headers name them too: `impl Clone for String`)
@@ -634,6 +634,9 @@ impl Sema {
     }
 
     fn finish_items(&mut self, ast: &Ast, pend: &mut Pending) {
+        // E0038 waits for this pass's method signatures (std's pass, then
+        // the crate's)
+        self.dyn_checks = Some(Vec::new());
         // uses: twice, so a use of a name another use brings in resolves
         let uses = core::mem::take(&mut pend.uses);
         let mut left = Vec::new();
@@ -796,6 +799,17 @@ impl Sema {
         }
         for (m, decl, dargs, k) in core::mem::take(&mut pend.sig_checks) {
             self.check_impl_sig(m, decl, &dargs, k);
+        }
+        for (tr, file, sp) in self.dyn_checks.take().unwrap_or_default() {
+            self.dyn_safe(tr, file, sp);
+        }
+    }
+
+    /// E0038 unless `dyn tr` is object safe (3.4.2; COPY: a marker's).
+    fn dyn_safe(&mut self, tr: u32, file: FileId, sp: Sp) {
+        if tr == COPY || self.not_object_safe(tr) {
+            let m = cat(&["the trait `", if tr == COPY { "Copy" } else { self.trait_name(tr) }, "` is not dyn compatible"]);
+            self.error(file, sp, Some("E0038"), m);
         }
     }
 
@@ -1964,7 +1978,7 @@ impl Sema {
                     let self_kind = self.self_kind(ast, fd, file);
                     let has_default = ast[fd].body.is_some();
                     let idx = self.traits[t as usize].items.len() as u32;
-                    self.traits[t as usize].items.push(TraitItem { name, decl: f, has_default, self_kind });
+                    self.traits[t as usize].items.push(TraitItem { name, decl: f, has_default, self_kind, sized: self_sized(ast, ast[fd].generics, &self.sy) });
                     self.trait_decls.insert(f, (t, idx));
                     pend.fns.push(PendFn { it: sub, f, sc: tsc, self_ty: Some(self_t), il: None, ig: (1 + n, tcopy | scopy), bounds: bounds.clone(), decl: true });
                 }
@@ -1975,7 +1989,7 @@ impl Sema {
                     let c = self.new_const(ast, name, body, file, tsc, Some(self_t), si.sp, false);
                     let f = self.const_fn(name, &pre, c, 1 + n, tcopy | scopy, file, tsc, Some(self_t), bounds.clone(), si.sp, false);
                     let idx = self.traits[t as usize].items.len() as u32;
-                    self.traits[t as usize].items.push(TraitItem { name, decl: f, has_default: body.is_some(), self_kind: SelfKind::None });
+                    self.traits[t as usize].items.push(TraitItem { name, decl: f, has_default: body.is_some(), self_kind: SelfKind::None, sized: false });
                     self.trait_decls.insert(f, (t, idx));
                     pend.consts.push((sub, c, tsc, Some(self_t)));
                     pend.const_fns.push((f, c, None));
@@ -2015,6 +2029,10 @@ impl Sema {
         }
         let (mut isc, k, icopy, ibounds) = self.type_params(ast, im.generics, sc, 0, None, true, file);
         let self_ty = self.resolve_ty(ast, im.self_ty, isc, None, file, None);
+        if matches!(self.kind(self_ty), TyKind::Dyn(..)) {
+            self.unsupported(file, item.sp, "this use of a `dyn`");
+            return;
+        }
         let Some((tr, mut targs)) = self.trait_ref(ast, tr_path, isc, Some(self_ty), file) else { return };
         // G104: `impl Copy for W {}` (or `impl<T: Copy> Copy for W<T>`) of a
         // crate's ADT, over its parameters: as `#[derive(Copy)]`
@@ -2467,6 +2485,11 @@ impl Sema {
             None => self.p.unit,
         };
         self.impl_params.clear();
+        // a `dyn` by value (3.4.1)
+        if let Some(&t) = params.iter().chain([&ret]).find(|&&t| matches!(self.kind(t), TyKind::Dyn(..))) {
+            let m = cat(&["the size for values of type `", &self.ty_str(t), "` cannot be known at compilation time"]);
+            self.error(file, item.sp, Some("E0277"), m);
+        }
         let regions = self.sig_regions(ast, &decl, &params, ret, il, if pf.decl { None } else { self_ty }, f, file);
         let fdef = &mut self.tcx.fns[f.0 as usize];
         fdef.regions = regions;
@@ -2761,10 +2784,7 @@ impl Sema {
                     None => err,
                 }
             }
-            ast::TyKind::TraitObject(_) => {
-                self.unsupported(file, ty.sp, "a trait object (Tier 2)");
-                err
-            }
+            ast::TyKind::TraitObject(bs) => self.dyn_ty(ast, bs, scope, self_ty, file, ty.sp).unwrap_or(err),
             ast::TyKind::ImplTrait(_) => match self.impl_params.iter().find(|x| x.0 == t) {
                 Some(&(_, p)) => p,
                 None => {
@@ -2777,6 +2797,45 @@ impl Sema {
                 err
             }
         }
+    }
+
+    /// `dyn Tr<A, Item = B> + Send + 'a` (contract 3.4.1): `Dyn(Tr, [A, B])`;
+    /// the auto traits and lifetimes dropped. E0225 for a second trait,
+    /// E0191 for an associated type not given, E0038 (3.4.2).
+    fn dyn_ty(&mut self, ast: &Ast, bs: ast::List<ast::Bound>, sc: ScopeId, self_ty: Option<TyId>, file: FileId, sp: Sp) -> Option<TyId> {
+        let mut main = None;
+        for b in ast.list(bs).to_vec() {
+            let ast::Bound::Trait(_, _, path) = b else { continue };
+            if let [s] = ast.list(ast[path].segs) {
+                if matches!(self.sy.get(s.name), b"Send" | b"Sync" | b"Unpin") && self.lookup(sc, s.name, Ns::Type).is_none() {
+                    continue;
+                }
+            }
+            let r = self.trait_ref_for(ast, path, sc, self_ty, None, file)?;
+            if main.is_some() {
+                self.error(file, sp, Some("E0225"), String::from("only auto traits can be used as additional traits in a trait object"));
+                return None;
+            }
+            main = Some(r);
+        }
+        // (no trait at all, rustc's E0224: a missed error)
+        let (tr, args) = main?;
+        if tr >= SIZED {
+            self.dyn_safe(COPY, file, sp);
+            return None;
+        }
+        match self.dyn_checks.as_mut() {
+            Some(l) => l.push((tr, file, sp)),
+            None => self.dyn_safe(tr, file, sp),
+        }
+        let name = String::from(self.trait_name(tr));
+        let d = self.traits[tr as usize].declared as usize;
+        if let Some(k) = args.iter().position(|&t| super::traits::has_hole(&self.tcx, t)) {
+            let m = cat(&["the value of the associated type `", self.sy.str(self.traits[tr as usize].assoc[k - d]), "` in `", &name, "` must be specified"]);
+            self.error(file, sp, Some("E0191"), m);
+            return None;
+        }
+        Some(self.ty(TyKind::Dyn(tr, args)))
     }
 
     // ------------------------------------------------------------ lifetimes
@@ -3208,11 +3267,31 @@ impl Sema {
             ast::TyKind::Paren(x) => self.lt_walk(ast, x, ty, cx, file),
             ast::TyKind::Ref(lt, _, x) => match *self.kind(ty) {
                 TyKind::Ref(_, inner) => {
-                    self.lt_slot(cx, lt, file, sp);
-                    self.lt_walk(ast, x, inner, cx, file);
+                    let l = self.lt_slot(cx, lt, file, sp);
+                    // `&'a dyn Tr` is `&'a (dyn Tr + 'a)` (3.4.8)
+                    let mut y = x;
+                    while let ast::TyKind::Paren(z) = ast[y].kind {
+                        y = z;
+                    }
+                    match ast[y].kind {
+                        ast::TyKind::TraitObject(bs) if !ast.list(bs).iter().any(|b| matches!(b, ast::Bound::Lifetime(_))) => cx.refs.push(l),
+                        _ => self.lt_walk(ast, x, inner, cx, file),
+                    }
                 }
                 _ => self.lt_fill(ty, cx, file, sp),
             },
+            // its `+ 'a`, else `'static` (`Box<dyn Tr>`)
+            ast::TyKind::TraitObject(bs) if matches!(self.kind(ty), TyKind::Dyn(..)) => {
+                let lt = ast.list(bs).iter().find_map(|b| match *b {
+                    ast::Bound::Lifetime(l) => Some(l),
+                    _ => None,
+                });
+                if lt.is_some() {
+                    self.lt_slot(cx, lt, file, sp);
+                } else {
+                    cx.refs.push(0);
+                }
+            }
             ast::TyKind::Ptr(_, x) => match *self.kind(ty) {
                 TyKind::RawPtr(_, inner) => self.lt_walk(ast, x, inner, cx, file),
                 _ => self.lt_fill(ty, cx, file, sp),
@@ -3314,9 +3393,13 @@ impl Sema {
     fn lt_fill(&mut self, ty: TyId, cx: &mut Lts, file: FileId, sp: Sp) {
         match self.kind(ty).clone() {
             TyKind::Ref(_, x) => {
-                self.lt_slot(cx, None, file, sp);
-                self.lt_fill(x, cx, file, sp);
+                let l = self.lt_slot(cx, None, file, sp);
+                match self.kind(x) {
+                    TyKind::Dyn(..) => cx.refs.push(l),
+                    _ => self.lt_fill(x, cx, file, sp),
+                }
             }
+            TyKind::Dyn(..) => cx.refs.push(0),
             TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => self.lt_fill(x, cx, file, sp),
             TyKind::Tuple(ts) => {
                 for x in ts {
@@ -3344,7 +3427,18 @@ impl Sema {
             TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => self.slot_count(*x),
             TyKind::Tuple(ts) => ts.iter().map(|&x| self.slot_count(x)).sum(),
             TyKind::Adt(a, ts) => self.adtinfo[a.0 as usize].lifetimes + ts.iter().map(|&x| self.slot_count(x)).sum::<u32>(),
+            // its object lifetime (3.4.8)
+            TyKind::Dyn(..) => 1,
             _ => 0,
         }
     }
+}
+
+/// `where Self: Sized` among `g`'s predicates (contract 3.4.2).
+fn self_sized(ast: &Ast, g: Option<ast::GenericsId>, sy: &Interner) -> bool {
+    ast.list(ast.generics(g).preds).iter().any(|wp| {
+        let ast::WherePred::Bound(_, t, bs, _) = *wp else { return false };
+        let is = |p: PathId, n: &[u8]| ast[p].qself.is_none() && matches!(ast.list(ast[p].segs), [s] if sy.get(s.name) == n);
+        matches!(ast[t].kind, ast::TyKind::Path(p) if is(p, b"Self")) && ast.list(bs).iter().any(|b| matches!(*b, ast::Bound::Trait(_, false, p) if is(p, b"Sized")))
+    })
 }

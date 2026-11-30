@@ -1,0 +1,4 @@
+square: 9
+rect 2x5: 10
+tri: 6
+total 25 big ["square", "rect 2x5"] len 3

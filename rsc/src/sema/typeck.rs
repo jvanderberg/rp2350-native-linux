@@ -82,6 +82,9 @@ pub struct Adjust {
     pub unsize: bool,
     pub reify: bool,
     pub ptr: bool,
+    /// to a `dyn` pointer or Box (3.4.4): the target is `margs` at
+    /// the expr's index | DYN_KEY
+    pub dyn_: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +164,8 @@ pub const SCRATCH_MAX: usize = 64 * 1024;
 
 /// The `margs` key bit of a `for` loop's `Iterator::next` call.
 pub const NEXT_KEY: u32 = 1 << 31;
+/// The `margs` key bit of an unsizing to `dyn`'s target type.
+pub const DYN_KEY: u32 = 1 << 30;
 
 impl Tables {
     /// Drops the buffers grown big (one big body's), keeping small ones.
@@ -633,7 +638,7 @@ impl<'a> Ck<'a> {
             for j in 0..self.t.margs[i].1.len() {
                 let t = self.t.margs[i].1[j];
                 if !had_errors && unresolved.is_none() && self.inf.has_vars(&self.s.tcx, t) {
-                    unresolved = Some(self.ast.exprs[(self.t.margs[i].0 & !NEXT_KEY) as usize].sp);
+                    unresolved = Some(self.ast.exprs[(self.t.margs[i].0 & !(NEXT_KEY | DYN_KEY)) as usize].sp);
                 }
                 self.t.margs[i].1[j] = self.inf.resolve(&mut self.s.tcx, t, fallback);
             }
@@ -712,6 +717,9 @@ impl<'a> Ck<'a> {
             return true;
         }
         if a == self.s.p.never {
+            return true;
+        }
+        if self.dyn_coerce(e, a, t) {
             return true;
         }
         if let (Some(ka), Some(kt)) = (self.kind_of(a), self.kind_of(t)) {
@@ -801,6 +809,45 @@ impl<'a> Ck<'a> {
         let sp = self.ast[e].sp;
         self.mismatch(sp, target, actual);
         false
+    }
+
+    /// `&T`, `&mut T`, `*T` or `Box<T>` to the same of a `dyn Tr` (3.4.4),
+    /// T not a dyn: `T: Tr`, now or (T unknown yet) an obligation. Not
+    /// when it surely fails (`&Box<dyn Tr>` derefs to `&dyn Tr` instead).
+    fn dyn_coerce(&mut self, e: ExprId, a: TyId, t: TyId) -> bool {
+        // (a `&mut` reborrowed, so that it isn't moved)
+        let (x, y, mt, re) = match (self.kind_of(a), self.kind_of(t)) {
+            (Some(k @ (TyKind::Ref(ma, x) | TyKind::RawPtr(ma, x))), Some(TyKind::Ref(mt, y) | TyKind::RawPtr(mt, y))) if ma == Mutbl::Mut || mt == Mutbl::Not => (x, y, mt, ma == Mutbl::Mut && matches!(k, TyKind::Ref(..))),
+            (Some(TyKind::Adt(p, xs)), Some(TyKind::Adt(q, ys))) if p == q && Some(p) == self.s.tcx.lang.boxed && xs.len() == 1 && ys.len() == 1 => (xs[0], ys[0], Mutbl::Not, false),
+            _ => return false,
+        };
+        let (Some(TyKind::Dyn(tr, args)), x) = (self.kind_of(y), self.sh(x)) else { return false };
+        if matches!(self.kind_of(x), Some(TyKind::Dyn(..))) {
+            if x != y {
+                let sp = self.ast[e].sp;
+                self.s.unsupported(self.file, sp, "this use of a `dyn`");
+            }
+            return x != y;
+        }
+        let known = !self.inf.has_vars(&self.s.tcx, x) && !self.s.mentions_pending(x);
+        if !known || self.s.select(x, tr, &args, &self.env, self.copy).is_none() {
+            // (E0277 then, unless a deref coercion may apply)
+            if known && !matches!(self.kind_of(a), Some(TyKind::Adt(..))) && self.deref_once(x).is_some() {
+                return false;
+            }
+            let sp = self.ast[e].sp;
+            self.obligs.push((sp, x, tr, args));
+        }
+        let mut adj = Adjust { dyn_: true, ..Adjust::default() };
+        if re {
+            (adj.derefs, adj.autoref) = (1, if mt == Mutbl::Mut { 2 } else { 1 });
+            if mt == Mutbl::Mut {
+                self.mark_mut(e);
+            }
+        }
+        self.t.adj[e.index()] = adj;
+        self.t.margs.push((e.index() as u32 | DYN_KEY, alloc::vec![t]));
+        true
     }
 
     // ------------------------------------------------------------ expressions
@@ -2117,6 +2164,9 @@ impl<'a> Ck<'a> {
         // `h.run(5u8) as u64`: a bound's projection decides `?R` first
         self.settle(from);
         let f = self.sh(from);
+        if self.dyn_coerce(x, f, to) {
+            return to;
+        }
         let ok = match (self.inf.var_kind(f), self.kind_of(f), self.kind_of(to)) {
             (Some(VarKind::Int), _, Some(TyKind::Int(_) | TyKind::Float(_))) => true,
             (Some(VarKind::Float), _, Some(TyKind::Int(_) | TyKind::Float(_))) => true,
@@ -2392,6 +2442,17 @@ impl<'a> Ck<'a> {
                     self.t.margs.push((e.index() as u32, ta));
                     res = Res::FnTrait(Some(k));
                     (Some(k), ps, out)
+                }
+                // `dyn Fn(A) -> R` (3.4.9): its call (mono's vtable slot)
+                Some(TyKind::Dyn(tr, da)) if self.s.fn_kind(tr).is_some() && da.len() == 2 => {
+                    let Some(TyKind::Tuple(ps)) = self.kind_of(da[0]) else { continue };
+                    let k = self.s.fn_kind(tr);
+                    let mut ta = alloc::vec![st];
+                    ta.extend_from_slice(&ps);
+                    ta.push(da[1]);
+                    self.t.margs.push((e.index() as u32, ta));
+                    res = Res::FnTrait(k);
+                    (k, ps, da[1])
                 }
                 _ => continue,
             };
@@ -4191,8 +4252,10 @@ impl<'a> Ck<'a> {
     fn trait_cands(&mut self, t: TyId, name: Sym) -> Vec<(u32, u32, Option<Vec<TyId>>)> {
         let st = self.sh(t);
         let mut out: Vec<(u32, u32, Option<Vec<TyId>>)> = Vec::new();
-        if !is_var(st) && matches!(self.s.tcx.kind(st), TyKind::Param(_)) {
-            for b in self.env.iter() {
+        // a dyn's trait and supertraits, as a parameter's bounds (3.4.6)
+        let dynb = if is_var(st) { Vec::new() } else { self.s.dyn_bounds(st) };
+        if !is_var(st) && (matches!(self.s.tcx.kind(st), TyKind::Param(_)) || !dynb.is_empty()) {
+            for b in self.env.iter().chain(&dynb) {
                 if b.ty != st || b.tr == super::traits::COPY {
                     continue;
                 }

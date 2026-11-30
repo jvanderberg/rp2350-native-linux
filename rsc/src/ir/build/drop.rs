@@ -29,6 +29,10 @@ pub fn drop_glue(s: &mut Sema, ty: TyId) -> Option<FnId> {
     if let Some(f) = s.tcx.drop_glue_of(ty) {
         return Some(f);
     }
+    // `Box<dyn Tr>`: codegen's (rs_box_dyn_drop, 3.4.7), no glue
+    if box_dyn(s, ty) {
+        return Some(FnId(u32::MAX));
+    }
     let p = s.p;
     let rt = s.tcx.intern(TyKind::Ref(Mutbl::Mut, ty));
     let name = cat(&["rs.drop.", &crate::sema::num(ty.0 as u64)]);
@@ -39,6 +43,11 @@ pub fn drop_glue(s: &mut Sema, ty: TyId) -> Option<FnId> {
         drop_glue(s, part);
     }
     Some(f)
+}
+
+/// Whether `ty` is a `Box<dyn ..>`.
+fn box_dyn(s: &Sema, ty: TyId) -> bool {
+    matches!(s.tcx.kind(ty), TyKind::Adt(a, xs) if Some(*a) == s.tcx.lang.boxed && xs.first().is_some_and(|&x| matches!(s.tcx.kind(x), TyKind::Dyn(..))))
 }
 
 /// The types of `ty`'s parts: fields, variant fields, elements.
@@ -155,6 +164,12 @@ impl B<'_> {
     /// In glue: `glue(&mut place)` if `ty` needs a drop.
     fn drop_part(&mut self, place: Place, ty: TyId, sp: Sp) {
         let Some(g) = drop_glue(self.s, ty) else { return };
+        if box_dyn(self.s, ty) {
+            let next = self.new_block();
+            self.term(TermKind::Drop { place, target: next }, sp);
+            self.cur = next;
+            return;
+        }
         let rt = self.ty(TyKind::Ref(Mutbl::Mut, ty));
         let r = self.rv_temp(Rvalue::Ref(BorrowKind::Mut, place), rt, sp);
         let unit = self.s.p.unit;

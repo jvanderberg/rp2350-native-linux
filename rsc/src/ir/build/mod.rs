@@ -964,7 +964,46 @@ impl<'a> B<'a> {
             let rv = self.cast(op, ty, pt, span);
             op = Operand::Move(Place::local(self.rv_temp(rv, pt, span)));
         }
+        if adj.dyn_ {
+            op = self.dyn_unsize(e, op, ty, span);
+        }
         op
+    }
+
+    /// `op` (a `&T`, `*T` or `Box<T>`, type `ty`) as `e`'s dyn target
+    /// (3.4.4): `FatPtr[data, vtable]`; a Box's pointer by `into_raw`,
+    /// then a `Box { ptr: FatPtr[..] }`. T a dyn already: as it is.
+    fn dyn_unsize(&mut self, e: ExprId, op: Operand, ty: TyId, span: Sp) -> Operand {
+        let to = self.t.margs_at(e.index() as u32 | crate::sema::typeck::DYN_KEY)[0];
+        let (x, d) = match (self.s.tcx.kind(ty).clone(), self.s.tcx.kind(to).clone()) {
+            (TyKind::Ref(_, x) | TyKind::RawPtr(_, x), TyKind::Ref(_, d) | TyKind::RawPtr(_, d)) => (x, d),
+            (TyKind::Adt(_, xs), TyKind::Adt(_, ds)) => (xs[0], ds[0]),
+            _ => return op,
+        };
+        if matches!(self.s.tcx.kind(x), TyKind::Dyn(..)) {
+            return op;
+        }
+        let kind = if crate::sema::mono::has_param(&self.s.tcx, x) { ConstKind::Vtable(x, d) } else { ConstKind::DataAddr(self.s.vtable(x, d)) };
+        let vt = Operand::Const(Const { ty: self.s.p.ptr_c, kind });
+        let bx = match *self.s.tcx.kind(to) {
+            TyKind::Adt(b, _) => Some(b),
+            _ => None,
+        };
+        let (mut data, mut ft) = (op, to);
+        if let Some(b) = bx {
+            let raw = self.s.sy.intern(b"into_raw");
+            let Some(crate::sema::Def::Fn(f)) = self.s.methods.iter().find(|m| m.adt == b && m.name == raw).map(|m| m.def) else { return data };
+            let pt = self.ty(TyKind::RawPtr(Mutbl::Mut, x));
+            let p = self.temp(pt, span);
+            let c = self.s.callee(f, alloc::vec![x]);
+            self.call_into(c, alloc::vec![data], Place::local(p), false, span);
+            (data, ft) = (Operand::Move(Place::local(p)), self.ty(TyKind::RawPtr(Mutbl::Mut, d)));
+        }
+        let mut r = Operand::Move(Place::local(self.rv_temp(Rvalue::Aggregate(AggKind::FatPtr(ft), alloc::vec![data, vt]), ft, span)));
+        if let Some(b) = bx {
+            r = Operand::Move(Place::local(self.rv_temp(Rvalue::Aggregate(AggKind::Adt(b, 0, alloc::vec![d]), alloc::vec![r]), to, span)));
+        }
+        r
     }
 
     /// `&[T; N]` (or `&mut`) to `&[T]`.
@@ -1125,7 +1164,7 @@ impl<'a> B<'a> {
     /// The place of `e` with its derefs applied.
     pub fn place_adj(&mut self, e: ExprId) -> Place {
         let adj = self.t.adj(e);
-        if adj.autoref > 0 || adj.unsize || adj.reify || adj.ptr {
+        if adj.autoref > 0 || adj.unsize || adj.reify || adj.ptr || adj.dyn_ {
             let op = self.operand(e);
             let ty = self.adjusted_ty(e, self.ety(e));
             return Place::local(self.to_temp(op, ty, self.sp(e)));
@@ -1292,6 +1331,9 @@ impl<'a> B<'a> {
                 let m = if adj.autoref > 0 { m } else { Mutbl::Not };
                 ty = self.ty(TyKind::RawPtr(m, i));
             }
+        }
+        if adj.dyn_ {
+            ty = self.t.margs_at(e.index() as u32 | crate::sema::typeck::DYN_KEY)[0];
         }
         ty
     }

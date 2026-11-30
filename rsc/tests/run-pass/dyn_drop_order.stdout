@@ -1,0 +1,11 @@
+a 1
+drop 1
+b0 2
+drop 2
+b 3
+v 15
+drop 4
+drop 6
+p 9 dropped 4
+drop 3
+end 5
