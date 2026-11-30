@@ -12,3 +12,7 @@ G111 (routed to L). min.rs is by hand (rustc 1.97.1: prints [0, 1]). rsc's std/c
 IntoIterator for &VecDeque<T> only; by value (`q.into_iter()`, `for x in q`)
 is missing. gen.py generates it only with --known-triggers (since d5457e4d);
 the seeds above are from the uncommitted gen.py before that gate.
+
+At b52272e4 (still G111): `q.into_iter()` now resolves through &VecDeque's
+IntoIterator (items &u8: "Vec<u8>: FromIterator<&u8> is not satisfied"), and
+`for x in q` gives "VecDeque<u8> is not an iterator". Still a reject; gated.
