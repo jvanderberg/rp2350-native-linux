@@ -3129,6 +3129,17 @@ impl<'a> Ck<'a> {
         self.err_ty()
     }
 
+    /// G155: `x?`'s value, the Ok (Some) type: still unknown (`Err("zero")?;`
+    /// as a statement), it is a diverging one, falling back to `()`, as
+    /// rustc's desugaring's `return` arm makes it.
+    fn try_ok(&mut self, t: TyId) -> TyId {
+        if super::infer::is_var(self.inf.shallow(t)) && self.inf.var_kind(self.inf.shallow(t)) == Some(VarKind::Gen) {
+            let d = self.inf.new_var(VarKind::Diverging);
+            self.unify(t, d);
+        }
+        t
+    }
+
     fn try_expr(&mut self, e: ExprId, x: ExprId) -> TyId {
         let t = self.expr(x, None);
         let lang = self.s.tcx.lang;
@@ -3142,7 +3153,7 @@ impl<'a> Ck<'a> {
                     let m = cat(&["the `?` operator can only be used on `Option`s in a function that returns `Option`, not `", &self.tys(ret), "`"]);
                     self.err(sp, "E0277", m);
                 }
-                args[0]
+                self.try_ok(args[0])
             }
             Some(TyKind::Adt(a, args)) if Some(a) == lang.result => {
                 let (v, f) = (self.inf.new_var(VarKind::Gen), self.inf.new_var(VarKind::Gen));
@@ -3156,7 +3167,7 @@ impl<'a> Ck<'a> {
                 } else {
                     self.try_err(sp, f, args[1]);
                 }
-                args[0]
+                self.try_ok(args[0])
             }
             _ => {
                 let m = cat(&["the `?` operator can only be applied to values of type `Option` or `Result`, not `", &self.tys(t), "`"]);
