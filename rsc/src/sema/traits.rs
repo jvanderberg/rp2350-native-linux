@@ -61,9 +61,22 @@ pub fn has_hole(tcx: &Tcx, t: TyId) -> bool {
 pub fn any_param(tcx: &Tcx, t: TyId, f: &dyn Fn(u32) -> bool) -> bool {
     match tcx.kind(t) {
         TyKind::Param(n) => f(*n),
+        // (a marker length: const parameter n - LENP's, plan 3.9)
+        TyKind::Array(x, n) if *n >= crate::ty::LENP => f(*n - crate::ty::LENP) || any_param(tcx, *x, f),
         TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Slice(x) | TyKind::Array(x, _) => any_param(tcx, *x, f),
         TyKind::Adt(_, xs) | TyKind::Tuple(xs) | TyKind::FnDef(_, xs) | TyKind::Closure(_, xs) => xs.iter().any(|&x| any_param(tcx, x, f)),
         TyKind::FnPtr(xs, r) => any_param(tcx, *r, f) || xs.iter().any(|&x| any_param(tcx, x, f)),
+        _ => false,
+    }
+}
+
+/// Whether `t` has the length of a const parameter in `open` (bit i:
+/// parameter i; plan 3.9).
+pub fn any_marker(tcx: &Tcx, t: TyId, open: u64) -> bool {
+    match tcx.kind(t) {
+        TyKind::Array(x, n) => n.checked_sub(crate::ty::LENP).is_some_and(|i| i < 64 && open >> i & 1 != 0) || any_marker(tcx, *x, open),
+        TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Slice(x) => any_marker(tcx, *x, open),
+        TyKind::Adt(_, xs) | TyKind::Tuple(xs) => xs.iter().any(|&x| any_marker(tcx, x, open)),
         _ => false,
     }
 }
@@ -181,7 +194,21 @@ pub fn match_ty(tcx: &Tcx, pat: TyId, t: TyId, binds: &mut [Option<TyId>]) -> bo
     }
     match (tcx.kind(pat), tcx.kind(t)) {
         (TyKind::Ref(m, x), TyKind::Ref(n, y)) | (TyKind::RawPtr(m, x), TyKind::RawPtr(n, y)) => m == n && match_ty(tcx, *x, *y, binds),
-        (TyKind::Array(x, n), TyKind::Array(y, k)) => n == k && match_ty(tcx, *x, *y, binds),
+        (TyKind::Array(x, n), TyKind::Array(y, k)) => {
+            // const parameter i (plan 3.9): bound to the matched array, its
+            // carrier (match_ty can't intern a canonical one)
+            let same = match n.checked_sub(crate::ty::LENP).map(|i| i as usize).filter(|&i| i < binds.len()) {
+                Some(i) => match binds[i] {
+                    Some(c) => matches!(tcx.kind(c), TyKind::Array(_, m) if m == k),
+                    None => {
+                        binds[i] = Some(t);
+                        true
+                    }
+                },
+                None => n == k,
+            };
+            same && match_ty(tcx, *x, *y, binds)
+        }
         (TyKind::Slice(x), TyKind::Slice(y)) => match_ty(tcx, *x, *y, binds),
         (TyKind::Tuple(xs), TyKind::Tuple(ys)) => xs.len() == ys.len() && match_all(tcx, &xs.clone(), &ys.clone(), binds),
         (TyKind::Adt(a, xs), TyKind::Adt(b, ys)) => a == b && match_all(tcx, &xs.clone(), &ys.clone(), binds),
@@ -195,6 +222,38 @@ pub fn match_ty(tcx: &Tcx, pat: TyId, t: TyId, binds: &mut [Option<TyId>]) -> bo
 
 pub fn match_all(tcx: &Tcx, ps: &[TyId], ts: &[TyId], binds: &mut [Option<TyId>]) -> bool {
     ps.len() == ts.len() && ps.iter().zip(ts.iter()).all(|(&p, &t)| match_ty(tcx, p, t, binds))
+}
+
+/// `x` and `y` unified, Param(k) below `b.len()` a variable (excludes'):
+/// false only where they can't be equal; a kind it doesn't take apart
+/// unifies, binding nothing.
+fn uni(tcx: &Tcx, x: TyId, y: TyId, b: &mut [Option<TyId>], d: u32) -> bool {
+    if x == y || d > 32 {
+        return true;
+    }
+    for (t, u) in [(x, y), (y, x)] {
+        if let TyKind::Param(k) = *tcx.kind(t) {
+            if let Some(&s) = b.get(k as usize) {
+                return match s {
+                    Some(v) => uni(tcx, v, u, b, d + 1),
+                    None => {
+                        b[k as usize] = Some(u);
+                        true
+                    }
+                };
+            }
+        }
+    }
+    let all = |xs: &[TyId], ys: &[TyId], b: &mut [Option<TyId>]| xs.len() == ys.len() && xs.iter().zip(ys).all(|(&x, &y)| uni(tcx, x, y, b, d + 1));
+    match (tcx.kind(x), tcx.kind(y)) {
+        (TyKind::Ref(m, p), TyKind::Ref(n, q)) | (TyKind::RawPtr(m, p), TyKind::RawPtr(n, q)) => m == n && uni(tcx, *p, *q, b, d + 1),
+        (TyKind::Slice(p), TyKind::Slice(q)) => uni(tcx, *p, *q, b, d + 1),
+        (TyKind::Array(p, n), TyKind::Array(q, m)) => (n == m || *n.max(m) >= crate::ty::LENP) && uni(tcx, *p, *q, b, d + 1),
+        (TyKind::Tuple(xs), TyKind::Tuple(ys)) => all(xs, ys, b),
+        (TyKind::Adt(p, xs), TyKind::Adt(q, ys)) => p == q && all(xs, ys, b),
+        // two different types without parameters can't be equal
+        _ => any_param(tcx, x, &|_| true) || any_param(tcx, y, &|_| true),
+    }
 }
 
 /// Whether two impl headers (self type, then trait arguments) may unify:
@@ -452,25 +511,52 @@ impl Sema {
         false
     }
 
-    /// Whether the impl with header `xs` (self type, trait arguments),
-    /// `nx` parameters and `bx` bounds can't apply at header `ys` (G25,
-    /// rustc's negative reasoning in coherence): a bound fails at `ys`'s
-    /// concrete types, and no other crate could add that impl (its trait
-    /// or its type is this crate's, or it's an Fn trait, #[fundamental]).
-    pub fn excludes(&mut self, xs: &[TyId], nx: u32, bx: &[Bound], ys: &[TyId]) -> bool {
-        let mut binds = alloc::vec![None; nx as usize];
-        if !match_all(&self.tcx, xs, ys, &mut binds) {
+    /// Whether impls with headers `xs` and `ys` (self type, trait
+    /// arguments), `nx` and `ny` parameters and bounds `bx` and `by` can't
+    /// both apply (G25, G134: rustc's negative reasoning in coherence):
+    /// with the headers unified (`ys`'s Param(j) as nx + j), a bound of
+    /// either fails at concrete types, and no other crate could add that
+    /// impl (its trait or its type is this crate's, or it's an Fn trait,
+    /// #[fundamental]).
+    pub fn excludes(&mut self, xs: &[TyId], nx: u32, bx: &[Bound], ys: &[TyId], ny: u32, by: &[Bound]) -> bool {
+        let n = (nx + ny) as usize;
+        // (a parameter outside `ys`'s own: no claim)
+        if ys.iter().any(|&t| any_param(&self.tcx, t, &|k| k >= ny)) {
             return false;
         }
-        let iargs: Vec<TyId> = binds.iter().enumerate().map(|(k, b)| b.unwrap_or_else(|| self.tcx.intern(TyKind::Param(HOLE + k as u32)))).collect();
-        for b in bx {
+        let shift: Vec<TyId> = (nx..nx + ny).map(|j| self.tcx.intern(TyKind::Param(j))).collect();
+        let ys: Vec<TyId> = ys.iter().map(|&t| self.tcx.subst(t, &shift)).collect();
+        let mut binds = alloc::vec![None; n];
+        if !xs.iter().zip(&ys).all(|(&x, &y)| uni(&self.tcx, x, y, &mut binds, 0)) {
+            return false;
+        }
+        // each variable its binding, chains followed (an unbound one, or a
+        // cycle's, stays a parameter: its bounds are skipped)
+        let mut args: Vec<TyId> = binds.iter().enumerate().map(|(k, b)| b.unwrap_or_else(|| self.tcx.intern(TyKind::Param(k as u32)))).collect();
+        for _ in 0..8 {
+            args = args.clone().iter().map(|&t| self.tcx.subst(t, &args)).collect();
+        }
+        let (ax, ay) = args.split_at(nx as usize);
+        self.bound_fails(bx, ax) || self.bound_fails(by, ay)
+    }
+
+    /// Whether a bound of `bs` at `iargs` fails at concrete types, its
+    /// trait or type this crate's (excludes').
+    #[inline(never)]
+    fn bound_fails(&mut self, bs: &[Bound], iargs: &[TyId]) -> bool {
+        let n = iargs.len() as u32;
+        for b in bs {
             if b.tr == COPY {
                 continue;
             }
             let d = self.traits[b.tr as usize].declared as usize;
-            let bt = self.tcx.subst(b.ty, &iargs);
-            let ba: Vec<TyId> = b.args[..d.min(b.args.len())].iter().map(|&t| self.tcx.subst(t, &iargs)).collect();
-            if any_param(&self.tcx, bt, &|_| true) || ba.iter().any(|&t| any_param(&self.tcx, t, &|_| true)) {
+            let ts = &b.args[..d.min(b.args.len())];
+            if core::iter::once(&b.ty).chain(ts).any(|&t| any_param(&self.tcx, t, &|k| k >= n)) {
+                continue;
+            }
+            let bt = self.tcx.subst(b.ty, iargs);
+            let ba: Vec<TyId> = ts.iter().map(|&t| self.tcx.subst(t, iargs)).collect();
+            if core::iter::once(&bt).chain(&ba).any(|&t| any_param(&self.tcx, t, &|_| true)) {
                 continue;
             }
             let local = |f: FileId| f == FileId(0) || self.mod_files.iter().any(|m| m.2 == f);

@@ -1343,7 +1343,8 @@ impl<'a> B<'a> {
     pub fn len_of(&mut self, p: &Place, span: Sp) -> Operand {
         let t = self.place_ty(p);
         match *self.s.tcx.kind(t) {
-            TyKind::Array(_, n) => self.c_usize(n as u64),
+            // (not a const parameter's marker: Len, sized after mono)
+            TyKind::Array(_, n) if n < crate::ty::LENP => self.c_usize(n as u64),
             _ => {
                 let usz = self.s.p.usize_;
                 let l = self.rv_temp(Rvalue::Len(p.clone()), usz, span);

@@ -334,15 +334,7 @@ fn build_thunk(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId, user: FnI
     let sl = b.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Copy(Place::local(selfp)), tp), tp, sp);
     let rt = b.ty(TyKind::Ref(Mutbl::Not, ty));
     let r = b.rv_temp(Rvalue::Ref(BorrowKind::Shared, proj(&Place::local(sl), Proj::Deref)), rt, sp);
-    let fa = formatter_adt(b.s);
-    let ft = b.ty(TyKind::Adt(fa, Vec::new()));
-    let fpt = b.ty(TyKind::RawPtr(Mutbl::Mut, ft));
-    let gl = b.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Copy(Place::local(fp)), fpt), fpt, sp);
-    let grt = b.ty(TyKind::Ref(Mutbl::Mut, ft));
-    let g = b.rv_temp(Rvalue::Ref(BorrowKind::Mut, proj(&Place::local(gl), Proj::Deref)), grt, sp);
-    let res = b.call(user, alloc::vec![Operand::Move(Place::local(r)), Operand::Move(Place::local(g))], sp);
-    let d = b.rv_temp(Rvalue::Discriminant(Place::local(res)), p.isize_, sp);
-    b.assign(Place::local(RETURN_PLACE), Rvalue::Cast(CastKind::IntToInt, Operand::Move(Place::local(d)), p.i32_), sp);
+    b.fmt_call(Callee::Fn(user), r, Operand::Copy(Place::local(fp)), Some(Place::local(RETURN_PLACE)), sp);
     b.pop_scope(sp);
     b.term(TermKind::Return, sp);
     b.finish()
@@ -407,6 +399,24 @@ impl<'a> B<'a> {
             t = x;
         }
         (pl, t)
+    }
+
+    /// `c(&self at r, &mut *g)` of a `fmt` (g a thin Formatter pointer):
+    /// its fmt::Result's discriminant as an i32, into `ret`.
+    fn fmt_call(&mut self, c: Callee, r: Local, g: Operand, ret: Option<Place>, span: Sp) {
+        let p = self.s.p;
+        let fa = formatter_adt(self.s);
+        let ft = self.ty(TyKind::Adt(fa, Vec::new()));
+        let fpt = self.ty(TyKind::RawPtr(Mutbl::Mut, ft));
+        let gl = self.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, g, fpt), fpt, span);
+        let grt = self.ty(TyKind::Ref(Mutbl::Mut, ft));
+        let gr = self.rv_temp(Rvalue::Ref(BorrowKind::Mut, proj(&Place::local(gl), Proj::Deref)), grt, span);
+        let res = self.temp(self.s.fmt_result, span);
+        self.call_into(c, alloc::vec![Operand::Move(Place::local(r)), Operand::Move(Place::local(gr))], Place::local(res), false, span);
+        let d = self.rv_temp(Rvalue::Discriminant(Place::local(res)), p.isize_, span);
+        if let Some(ret) = ret {
+            self.assign(ret, Rvalue::Cast(CastKind::IntToInt, Operand::Move(Place::local(d)), p.i32_), span);
+        }
     }
 
     /// `Ok(())` of `fmt::Result`.
@@ -538,7 +548,6 @@ impl<'a> B<'a> {
             }
             TyKind::Never => return,
             _ => {
-                let selfp = self.ptr_of(place, ty, Mutbl::Not, span);
                 let g = match tgt {
                     Tgt::Fmtr(g) => g,
                     Tgt::Sink(w, s) => {
@@ -548,6 +557,17 @@ impl<'a> B<'a> {
                         self.ptr_of(Place::local(fl), at, Mutbl::Mut, span)
                     }
                 };
+                // a dyn's: its vtable's fmt at a fat `&dyn` (G136; a thin
+                // `rs_fmt_fn` self would lose the vtable)
+                if let TyKind::Dyn(..) = k {
+                    let tr = if debug { self.s.debug_trait } else { self.s.display_trait };
+                    let decl = self.s.traits[tr as usize].items[0].decl;
+                    let rt = self.ty(TyKind::Ref(Mutbl::Not, ty));
+                    let sr = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, place), rt, span);
+                    let c = self.s.callee(decl, alloc::vec![ty]);
+                    return self.fmt_call(c, sr, g, ret, span);
+                }
+                let selfp = self.ptr_of(place, ty, Mutbl::Not, span);
                 match self.fmt_callee(ty, debug) {
                     Callee::Fn(df) => self.call(df, alloc::vec![selfp, g], span),
                     c => {
