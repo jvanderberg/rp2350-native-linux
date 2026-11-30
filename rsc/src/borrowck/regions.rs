@@ -22,7 +22,7 @@ use super::dataflow::{self, Cfg};
 use super::liveness;
 use super::places::{self, relate, Rty, Src, Variance, NONE, STATIC};
 use super::{Config, Cx, Report, UNCHECKED_SIG, UNCHECKED_TYPE};
-use crate::ir::{AggKind, Body, BorrowKind, Callee, Local, Operand, Place, Proj, Rvalue, StmtKind, TermKind};
+use crate::ir::{AggKind, Body, BorrowKind, Callee, CastKind, Local, Operand, Place, Proj, Rvalue, StmtKind, TermKind};
 use crate::ty::{Tcx, TyKind};
 
 fn slots_of(tcx: &Tcx, sig_tys: &[crate::ty::TyId]) -> u32 {
@@ -353,11 +353,45 @@ impl<'a> Gen<'_, 'a> {
         self.out.loans.push(Loan { place: q, kind: k, region, point, dest: dest_local, ignored, owned });
     }
 
+    /// An unsizing (or a cast) of `a` to `d`, a pointer to a dyn: `a`'s own
+    /// region outlives `d`'s (both references), and every region of `a`'s
+    /// pointee outlives `d`'s object lifetime. False if `d` isn't one.
+    fn unsize(&mut self, a: Option<Rty>, d: Option<Rty>) -> bool {
+        let tcx = self.cx.tcx;
+        let (Some(d), Some(a)) = (d, a) else { return false };
+        let pool = &self.cx.pool;
+        let (TyKind::Ref(_, dt) | TyKind::RawPtr(_, dt), TyKind::Ref(_, at) | TyKind::RawPtr(_, at)) = (tcx.kind(d.ty), tcx.kind(a.ty)) else { return false };
+        if !matches!(tcx.kind(*dt), TyKind::Dyn(..)) {
+            return false;
+        }
+        let (dr, ar) = (matches!(tcx.kind(d.ty), TyKind::Ref(..)) as u32, matches!(tcx.kind(a.ty), TyKind::Ref(..)) as u32);
+        let obj = d.region(pool, dr);
+        let mut cons = Vec::new();
+        if dr + ar == 2 {
+            cons.push((a.region(pool, 0), d.region(pool, 0)));
+        }
+        for j in 0..places::nregions(tcx, *at) {
+            cons.push((a.region(pool, ar + j), obj));
+        }
+        for (x, y) in cons {
+            if x != y && x != NONE && y != NONE {
+                self.out.cons.push((x, y));
+            }
+        }
+        true
+    }
+
     fn assign(&mut self, point: u32, p: &Place, rv: &'a Rvalue) {
         let tcx = self.cx.tcx;
         match rv {
             Rvalue::Use(o) | Rvalue::Cast(_, o, _) => {
                 let (a, b) = (self.oty(o), self.pty(p));
+                // A cast between dyn pointers (3.4: sema's at a coercion,
+                // `&mut dyn Tr + 'static` to `&mut dyn Tr + '1`) relates as
+                // an unsizing: the object lifetime shrinks even behind `&mut`.
+                if matches!(rv, Rvalue::Cast(CastKind::PtrToPtr, ..)) && self.unsize(a, b) {
+                    return;
+                }
                 self.rel(a, b, Variance::Co);
             }
             Rvalue::Ref(k, q) | Rvalue::Subslice(k, q, _, _) => self.borrow(point, p, *k, q),
@@ -377,26 +411,9 @@ impl<'a> Gen<'_, 'a> {
             // pointer and a length: its regions, if any (`&[T]`), get no
             // constraints, as rustc's (raw pointers carry none).
             Rvalue::Aggregate(AggKind::FatPtr(_), ops) => {
-                let (Some(d), Some(a)) = (self.pty(p), ops.first().and_then(|o| self.oty(o))) else { return };
-                let pool = &self.cx.pool;
-                let (TyKind::Ref(_, dt) | TyKind::RawPtr(_, dt), TyKind::Ref(_, at) | TyKind::RawPtr(_, at)) = (tcx.kind(d.ty), tcx.kind(a.ty)) else { return };
-                if !matches!(tcx.kind(*dt), TyKind::Dyn(..)) {
-                    return;
-                }
-                let (dr, ar) = (matches!(tcx.kind(d.ty), TyKind::Ref(..)) as u32, matches!(tcx.kind(a.ty), TyKind::Ref(..)) as u32);
-                let obj = d.region(pool, dr);
-                let mut cons = Vec::new();
-                if dr + ar == 2 {
-                    cons.push((a.region(pool, 0), d.region(pool, 0)));
-                }
-                for j in 0..places::nregions(tcx, *at) {
-                    cons.push((a.region(pool, ar + j), obj));
-                }
-                for (x, y) in cons {
-                    if x != y && x != NONE && y != NONE {
-                        self.out.cons.push((x, y));
-                    }
-                }
+                let a = ops.first().and_then(|o| self.oty(o));
+                let d = self.pty(p);
+                self.unsize(a, d);
             }
             Rvalue::Aggregate(kind, ops) => {
                 let Some(d) = self.pty(p) else {
