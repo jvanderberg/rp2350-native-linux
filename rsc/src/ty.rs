@@ -716,9 +716,10 @@ impl Tcx {
     pub fn new() -> Tcx {
         Tcx::default()
     }
-    /// The id of `k`, interning it if new (a hash table over `tys`).
+    /// The id of `k`, interning it if new (a hash table over `tys`, linear
+    /// probing, grown at 3/4 load: T1, −8 KB at std's size).
     pub fn intern(&mut self, k: TyKind) -> TyId {
-        if self.tys.len() * 2 >= self.ty_table.len() {
+        if self.tys.len() * 4 >= self.ty_table.len() * 3 {
             let n = if self.ty_table.is_empty() { 256 } else { self.ty_table.len() * 2 };
             let mut t = Vec::new();
             t.resize(n, 0u32);

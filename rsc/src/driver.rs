@@ -599,7 +599,14 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
     let session = if codegen { session.or_else(|| Some(crate::codegen::lower::Session::new(&cg))) } else { None };
     // the .rmeta's tables, and sema's section (Crate::std_sema)
     #[cfg(not(feature = "board"))]
-    let rmeta = front.rmeta.map(|w| w.finish(&krate.tcx, &krate.sy, &krate.std_sema));
+    let rmeta = front.rmeta.map(|w| {
+        // twice: the second without the types no reader of the first asks for
+        let first = w.finish(&krate.tcx, &krate.sy, &krate.std_sema, None);
+        match crate::sema::Sema::std_tys_used(first.clone()) {
+            Ok(keep) => w.finish(&krate.tcx, &krate.sy, &krate.std_sema, Some(&keep)),
+            Err(_) => first,
+        }
+    });
     #[cfg(feature = "board")]
     let rmeta = None;
     Some(FrontEnd { tcx: krate.tcx, session, cg_err, cg_us, rmeta })

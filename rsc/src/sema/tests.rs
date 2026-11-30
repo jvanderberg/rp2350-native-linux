@@ -1833,7 +1833,7 @@ fn std_rmeta() -> Vec<u8> {
     let o = Options { all_std: true, lib: true, ..opts() };
     let c = analyze("std.rs", Vec::new(), o, &mut diags, &mut sink).unwrap_or_else(|| panic!("std:\n{}", show(&diags)));
     assert!(!c.std_sema.is_empty());
-    sink.0.finish(&c.tcx, &c.sy, &c.std_sema)
+    sink.0.finish(&c.tcx, &c.sy, &c.std_sema, None)
 }
 
 /// `rs.`'s symbols unnumbered (`rs.dbg.N` by type, `.inst.N`): ids and

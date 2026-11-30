@@ -96,6 +96,10 @@ pub struct Remap {
     /// symbols from `lo` on, in order, but for the ones that were symbols
     /// already (`dups`, by index)
     pub lazy_syms: Option<(u32, u32, alloc::vec::Vec<(u32, Sym)>)>,
+    /// Host only (`-Z build-std`'s second pass, `Sema::std_tys_used`): the
+    /// writer's type entries some reader asked for ([`ty`](Remap::ty)).
+    #[cfg(not(feature = "board"))]
+    pub touched: Option<core::cell::RefCell<alloc::vec::Vec<bool>>>,
 }
 
 /// Ids `lo..lo + n`; the default is every id itself.
@@ -145,6 +149,12 @@ impl Remap {
     /// A type; one the writer couldn't write ([`rmeta::DEAD_TY`]) is an error.
     #[inline(never)]
     pub fn ty(&self, i: u32) -> R<TyId> {
+        #[cfg(not(feature = "board"))]
+        if let Some(u) = &self.touched {
+            if let Some(x) = u.borrow_mut().get_mut(i as usize) {
+                *x = true;
+            }
+        }
         let t = map(&self.tys, i, TyId)?;
         if t == rmeta::DEAD_TY {
             return Err(leb::bad(Error::OutOfRange));

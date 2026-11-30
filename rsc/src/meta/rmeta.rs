@@ -151,15 +151,18 @@ impl RmetaWriter {
     }
 
     /// The tables, the trailer and the footer: the whole file. `sema`:
-    /// the opaque sema section.
-    pub fn finish(mut self, tcx: &Tcx, sy: &Interner, sema: &[u8]) -> Vec<u8> {
+    /// the opaque sema section. `keep`: the types some reader of the file
+    /// asks for (by a first file's import, `Sema::std_tys_used`); the
+    /// others, but those keep's need, are written dead. None: all.
+    pub fn finish(&self, tcx: &Tcx, sy: &Interner, sema: &[u8], keep: Option<&[bool]>) -> Vec<u8> {
         // the blobs in fn order (a body for a fn twice: the first), so
         // that one offset per fn bounds each fn's blob
-        self.bodies.sort_by_key(|b| b.0);
-        self.bodies.dedup_by_key(|b| b.0);
+        let mut bodies = self.bodies.clone();
+        bodies.sort_by_key(|b| b.0);
+        bodies.dedup_by_key(|b| b.0);
         let mut blobs = self.out[..HDR].to_vec();
         let mut body_ix = Vec::with_capacity(tcx.fns.len() + 1);
-        let mut next = self.bodies.iter().peekable();
+        let mut next = bodies.iter().peekable();
         for i in 0..tcx.fns.len() as u32 {
             body_ix.push(blobs.len() as u32);
             if let Some(&&(_, a, l)) = next.peek().filter(|b| b.0 == i) {
@@ -168,8 +171,8 @@ impl RmetaWriter {
             }
         }
         body_ix.push(blobs.len() as u32);
-        self.out = blobs;
-        let o = &mut self.out;
+        let mut out = blobs;
+        let o = &mut out;
         let mut secs = [(0u32, 0u32); NSEC];
         let mut fn_ix = Vec::with_capacity(tcx.fns.len() + 1);
         // each fn's symbol as prefix + the rest (its name and a tail): the
@@ -226,7 +229,7 @@ impl RmetaWriter {
                         }
                     }
                 }
-                2 => put_tys(o, tcx),
+                2 => put_tys(o, tcx, keep),
                 3 => {
                     for a in &tcx.adts {
                         adt_ix.push(o.len() as u32);
@@ -302,7 +305,7 @@ impl RmetaWriter {
         // the trailer
         let t = o.len();
         let w = |o: &mut Vec<u8>, x: u32| o.extend_from_slice(&x.to_le_bytes());
-        for x in [NSEC as u32, tcx.fns.len() as u32, tcx.adts.len() as u32, self.bodies.len() as u32] {
+        for x in [NSEC as u32, tcx.fns.len() as u32, tcx.adts.len() as u32, bodies.len() as u32] {
             w(o, x);
         }
         for (a, b) in secs {
@@ -316,7 +319,7 @@ impl RmetaWriter {
         w(o, t as u32);
         w(o, tl as u32);
         o.extend_from_slice(FOOT);
-        self.out
+        out
     }
 }
 
@@ -350,11 +353,45 @@ fn span(o: &mut Vec<u8>, s: Sp) {
 /// The type graph: each entry's tag and components; dead entries (an
 /// inference variable, or a component that isn't an earlier live entry)
 /// as tag 255.
-fn put_tys(o: &mut Vec<u8>, tcx: &Tcx) {
+/// The type entries, in id order; tag 255 for one the reader can't have:
+/// a typeck variable in it, or (`keep`) no reader asks for it or for a type
+/// it is part of (T1: std's FnDef types, most FnPtrs, ...; −64 KB of each
+/// compile's import). Leaves (no components, no heap) are always written.
+fn put_tys(o: &mut Vec<u8>, tcx: &Tcx, keep: Option<&[bool]>) {
     let n = tcx.tys.len();
     leb::u(o, n as u64);
+    // keep, closed over the components (lower ids: intern pushes a kind
+    // after its parts)
+    let want: Option<Vec<bool>> = keep.map(|k| {
+        let mut w: Vec<bool> = (0..n).map(|i| k.get(i).copied().unwrap_or(true)).collect();
+        for i in (0..n).rev() {
+            if !w[i] {
+                continue;
+            }
+            let mut mark = |t: &TyId| {
+                if let Some(x) = w.get_mut(t.0 as usize) {
+                    *x = true;
+                }
+            };
+            match &tcx.tys[i] {
+                TyKind::Tuple(ts) | TyKind::Adt(_, ts) | TyKind::FnDef(_, ts) | TyKind::Closure(_, ts) | TyKind::Dyn(_, ts) => ts.iter().for_each(&mut mark),
+                TyKind::Ref(_, t) | TyKind::RawPtr(_, t) | TyKind::Array(t, _) | TyKind::Slice(t) => mark(t),
+                TyKind::FnPtr(ps, r) => {
+                    ps.iter().for_each(&mut mark);
+                    mark(r);
+                }
+                _ => {}
+            }
+        }
+        w
+    });
     let mut live = vec![false; n];
     for (i, k) in tcx.tys.iter().enumerate() {
+        let leaf = matches!(k, TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Str | TyKind::Never | TyKind::Param(_));
+        if !leaf && want.as_ref().is_some_and(|w| !w[i]) {
+            o.push(255);
+            continue;
+        }
         let ok = |t: &TyId| (t.0 as usize) < i && live[t.0 as usize];
         let good = match k {
             TyKind::Tuple(ts) => ts.iter().all(ok),
@@ -622,6 +659,9 @@ pub struct Rmeta<P: Pread> {
     fn_ix: u64,
     adt_ix: u64,
     body_ix: u64,
+    /// Host only: the import's Remap records the types read ([`Remap::touched`]).
+    #[cfg(not(feature = "board"))]
+    pub record: bool,
 }
 
 impl<P: Pread> Rmeta<P> {
@@ -668,7 +708,19 @@ impl<P: Pread> Rmeta<P> {
         if body_ix + 4 * (nfns as u64 + 1) != t + tl {
             return Err(bad(Error::NotRmeta));
         }
-        Ok(Rmeta { p, flags, build, secs, nfns, nadts, fn_ix, adt_ix, body_ix })
+        Ok(Rmeta {
+            p,
+            flags,
+            build,
+            secs,
+            nfns,
+            nadts,
+            fn_ix,
+            adt_ix,
+            body_ix,
+            #[cfg(not(feature = "board"))]
+            record: false,
+        })
     }
 
     /// The header's flags ([`STD`]).
@@ -874,6 +926,10 @@ impl<P: Pread> Rmeta<P> {
         let s = self.section(Sec::Tys)?;
         intern_tys(&s, tcx, &mut m)?;
         drop(s);
+        #[cfg(not(feature = "board"))]
+        if self.record {
+            m.touched = Some(core::cell::RefCell::new(alloc::vec![false; m.tys.len()]));
+        }
         let s = self.section(Sec::Adts)?;
         let mut r = Rd::new(&s);
         for _ in 0..self.nadts {

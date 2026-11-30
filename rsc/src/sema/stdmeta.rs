@@ -59,6 +59,35 @@ impl LazyInfos for StdInfos {
 // writing (host only: `-Z build-std`)
 
 #[cfg(not(feature = "board"))]
+impl Sema {
+    /// The types the readers of std.rmeta (`bytes`) ask for, by the
+    /// writer's id: the file imported as a crate's compile imports it, its
+    /// Remap recording, then every fn record, FnInfo, data item and body
+    /// decoded. `-Z build-std` writes the others dead (T1).
+    pub fn std_tys_used(bytes: Vec<u8>) -> R<Vec<bool>> {
+        let mut lib = crate::meta::StdLib::open(bytes)?;
+        lib.record();
+        let mut s = Sema::new(Options::new(crate::syntax::token::Edition::E2021), crate::syntax::intern::Interner::new());
+        let recs = lib.sema_records();
+        lib.import(&mut s.tcx, &mut s.sy)?;
+        s.import_std_from(Win::over(&recs, recs.len()), &lib.remap)?;
+        s.fninfo.attach(alloc::rc::Rc::new(StdInfos::new(recs, lib.remap.clone())));
+        for i in 0..s.tcx.fns.len() {
+            let _ = &s.tcx.fns[i];
+            let _ = s.fninfo.get(i);
+            lib.body(FnId(i as u32))?;
+        }
+        for i in 0..s.tcx.data.len() {
+            let _ = &s.tcx.data[i];
+        }
+        if s.tcx.fns.load_failed() || s.tcx.data.load_failed() || s.fninfo.load_failed() {
+            return Err(Error::Corrupt);
+        }
+        Ok(lib.remap.touched.as_ref().map(|t| t.borrow().clone()).unwrap_or_default())
+    }
+}
+
+#[cfg(not(feature = "board"))]
 struct En(Vec<u8>);
 
 #[cfg(not(feature = "board"))]

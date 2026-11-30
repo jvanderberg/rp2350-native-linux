@@ -172,6 +172,12 @@ impl StdLib {
         Ok(StdLib { rm: Rc::new(RefCell::new(rm)), remap: Rc::default() })
     }
 
+    /// Host only: the import records the types read (`Remap::touched`).
+    #[cfg(not(feature = "board"))]
+    pub fn record(&mut self) {
+        self.rm.borrow_mut().record = true;
+    }
+
     /// Import std's tables into `tcx` and `sy` (once, before the crate's
     /// own items).
     /// std's fns are decoded on demand when they are the first (as sema

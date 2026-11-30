@@ -187,7 +187,7 @@ fn dyn_tags_round_trip() {
     let r = tcx.intern(TyKind::Ref(crate::ty::Mutbl::Not, dy));
     // (no method: the file has no fns, so `FnId(0)` would be past its table)
     tcx.add_data(DataDef::Vtable { ty: u8_, methods: vec![None, None] });
-    let file = RmetaWriter::new(0).finish(&tcx, &sy, b"");
+    let file = RmetaWriter::new(0).finish(&tcx, &sy, b"", None);
     let (mut t2, mut sy2) = (Tcx::new(), Interner::new());
     let mut rd = Rmeta::open(Bytes(&file)).unwrap();
     let m = rd.import(&mut t2, &mut sy2).unwrap();
@@ -455,7 +455,7 @@ fn self_ty_round_trip() {
     if j == i {
         j = c.tcx.fns.iter().rposition(|f| f.regions.is_some()).unwrap();
     }
-    let file = RmetaWriter::new(0).finish(&c.tcx, &c.sy, b"");
+    let file = RmetaWriter::new(0).finish(&c.tcx, &c.sy, b"", None);
     let (mut tcx, mut sy) = (Tcx::new(), Interner::new());
     let mut r = Rmeta::open(Bytes(&file)).unwrap();
     let m = r.import(&mut tcx, &mut sy).unwrap();
@@ -498,7 +498,7 @@ fn rmeta_import() {
             encode_body(b, &mut v);
             v.len()
         }).sum();
-        let file = w.finish(&c.tcx, &c.sy, b"sema!");
+        let file = w.finish(&c.tcx, &c.sy, b"sema!", None);
         files += file.len();
         blobs += blob_bytes;
         tables += file.len() - blob_bytes;
@@ -565,7 +565,7 @@ fn rmeta_load_time() {
     use crate::ty::Tcx;
     // tables only: the import reads nothing else
     let g = corpus();
-    let files: Vec<Vec<u8>> = g.iter().filter_map(|(_, c, _)| c.as_ref().map(|c| RmetaWriter::new(0).finish(&c.tcx, &c.sy, &[]))).collect();
+    let files: Vec<Vec<u8>> = g.iter().filter_map(|(_, c, _)| c.as_ref().map(|c| RmetaWriter::new(0).finish(&c.tcx, &c.sy, &[], None))).collect();
     let load = |f: &[u8]| {
         let (mut tcx, mut sy) = (Tcx::new(), Interner::new());
         let mut r = Rmeta::open(Bytes(f)).unwrap();
@@ -639,7 +639,7 @@ fn rmeta_static_data() {
     let s = tcx.add_data(DataDef::Bytes(b"hi".to_vec()));
     let b = tcx.add_data(DataDef::Static { ty: u32_, val: DataVal::Int(5) });
     let _ = (a, s, b);
-    let file = RmetaWriter::new(0).finish(&tcx, &sy, b"");
+    let file = RmetaWriter::new(0).finish(&tcx, &sy, b"", None);
     let (mut t2, mut sy2) = (Tcx::new(), Interner::new());
     // something already there, so ids move
     t2.add_data(DataDef::Bytes(b"x".to_vec()));
@@ -667,7 +667,7 @@ fn format_pinned() {
         for b in &p.c.bodies {
             w.body(b);
         }
-        let mut file = w.finish(&p.c.tcx, p.c.sy(), b"sema");
+        let mut file = w.finish(&p.c.tcx, p.c.sy(), b"sema", None);
         file[16..24].fill(0);
         for x in file {
             h = (h ^ x as u64).wrapping_mul(0x100_0000_01b3);
@@ -695,7 +695,7 @@ fn rmeta_closures() {
     for b in bodies {
         w.body(b);
     }
-    let file = w.finish(wt, p.c.sy(), b"");
+    let file = w.finish(wt, p.c.sy(), b"", None);
     let (mut tcx, mut sy) = (Tcx::new(), Interner::new());
     let unit = tcx.unit();
     tcx.closures.push(ClosureDef { parent: FnId(0), body: FnId(0), kind: ClosureKind::Fn, upvars: Vec::new(), pending: false });
@@ -745,7 +745,7 @@ fn rmeta_closures() {
 fn rmeta_header() {
     use crate::ty::Tcx;
     let sy = crate::syntax::intern::Interner::new();
-    let file = RmetaWriter::new(rmeta::STD).finish(&Tcx::new(), &sy, b"");
+    let file = RmetaWriter::new(rmeta::STD).finish(&Tcx::new(), &sy, b"", None);
     let r = Rmeta::open(Bytes(&file)).unwrap();
     assert_eq!((r.flags(), r.build()), (rmeta::STD, BUILD_ID));
     assert_eq!(&file[..8], b"RSCMETA1");
@@ -789,7 +789,7 @@ fn rmeta_lang_boxed() {
     tcx.adts.push(adt.clone());
     tcx.adts.push(adt);
     tcx.lang.boxed = Some(AdtId(1));
-    let file = RmetaWriter::new(0).finish(&tcx, &sy, b"");
+    let file = RmetaWriter::new(0).finish(&tcx, &sy, b"", None);
     let (mut t2, mut sy2) = (Tcx::new(), Interner::new());
     t2.adts.push(tcx.adts[0].clone());
     let m = Rmeta::open(Bytes(&file)).unwrap().import(&mut t2, &mut sy2).unwrap();
