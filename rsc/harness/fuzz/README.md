@@ -228,7 +228,7 @@ into `Result<Vec<_>, _>` and `Option<Vec<_>>`, `find_map`, `try_fold`,
 `.map(Some)` and `.map(Ok::<T, E>)`, and in the prelude `-> impl
 Iterator` fns (G35), fn-parameter patterns (tuples, structs, `&(a, b)`;
 G77) and `#[cfg]` on items (target_os, target_arch, pointer width; G83).
-Not generated: VecDeque by value (`into_iter`, `for x in q`): rsc's std
+Not generated: VecDeque by value (`into_iter`, `for x in q`; G111): rsc's std
 has `IntoIterator` for `&VecDeque` only (`.iter().copied()` instead,
 unless `--known-triggers`).
 

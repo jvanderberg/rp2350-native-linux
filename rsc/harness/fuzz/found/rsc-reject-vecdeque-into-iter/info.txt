@@ -8,7 +8,7 @@ time: read 0 ms; peak memory 0 KiB
 time: analysis 1 ms, borrowck 0 ms; peak memory 0 KiB
 
 
-min.rs is by hand (rustc 1.97.1: prints [0, 1]). rsc's std/collections.rs has
+G111 (routed to L). min.rs is by hand (rustc 1.97.1: prints [0, 1]). rsc's std/collections.rs has
 IntoIterator for &VecDeque<T> only; by value (`q.into_iter()`, `for x in q`)
 is missing. gen.py generates it only with --known-triggers (since d5457e4d);
 the seeds above are from the uncommitted gen.py before that gate.
