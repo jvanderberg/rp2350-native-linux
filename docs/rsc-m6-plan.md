@@ -479,8 +479,9 @@ Added so that std can write `impl<T, const N: usize> Tr for [T; N]`:
   codegen; mono substitutes it first. std.rmeta carries markers as they are
   in generic signatures and bodies (a length is a LEB u32, so they
   round-trip), so user crates can mono them. The assert is in `Tcx::subst`'s
-  Array arm (S): `args[i]` must be a carrier `Array(_, n)` with `n < LENP`, or a
-  typeck variable still being inferred (then the marker is kept).
+  Array arm (S): `args[i]` must be a carrier `Array(_, n)` with `n < LENP` or, in a
+  generic caller passing its own N on, a marker; or a Param or a typeck
+  variable still being inferred (then the marker is kept).
   C adds `debug_assert!(n < LENP)` in layout's Array arm as a backstop. Inside a
   generic body, the IR build must not fold a marker length (`len_of`,
   bounds checks, `for` over an array, index folding); it uses

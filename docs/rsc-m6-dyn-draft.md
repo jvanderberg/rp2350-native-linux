@@ -35,8 +35,13 @@ borrowck sides. Changes at the freeze, beyond S's draft:
   `dyn Trait` is E0277 ("the size for values of type `dyn Tr` cannot be
   known"). It appears only behind `&`, `&mut`, `*const`, `*mut` and Box.
   Those pointers are C's `Pair`: data, then vtable.
-- Bare `Trait` in a type position (2015 style) is "unsupported", and
-  `impl Trait for dyn Other` is "unsupported".
+- Bare `Trait` in a type position (2015 style) is "unsupported".
+  `impl Trait for dyn Other` is supported (amended 2026-11-30, G133): for
+  a dyn self type, selection and mono consult the impls as well as the
+  vtable, and an impl whose self type is exactly that dyn wins over a
+  blanket impl over a bare parameter (rsc doesn't track `Sized`, so a lone
+  blanket accepted for a dyn is a missed error). Inherent `impl dyn Other
+  { .. }` stays "unsupported".
 - Printing is `dyn Tr`, without the arguments (amended at S's 3.4 trim,
   2026-11-29: diagnostics text only; rustc prints `dyn Tr<A, Item = B>`).
   `dyn 'a` alone (E0224) is not diagnosed: a missed error.
