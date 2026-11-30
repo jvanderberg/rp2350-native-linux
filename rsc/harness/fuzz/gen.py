@@ -2162,6 +2162,11 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                 (1, "flat_map"), (2 if k == "r" else 0, "copied"), (1, "peekable"), (1, "sidefx")]
         if k == "m":
             opts = [(1, "mutmap")]
+        if (' fx {:?}", ' in it.code and ".skip(" in it.code and ".into_iter()" in it.code
+                and not self.known_triggers):
+            # known bug zip-skip-intoiter (G123): std-lite's Zip fold over a Skip of a Vec or
+            # array IntoIter takes one more item from it (count/last/fold), which a printing map shows
+            opts = [o for o in opts if o[1] != "zip"]
         c = self.wpick(opts)
         if c == "mutmap":
             x = ctx.fresh("x")

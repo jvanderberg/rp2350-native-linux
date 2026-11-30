@@ -1,4 +1,4 @@
-class: wrong-output
+class: wrong-output (G123, L)
 signature: fN it N / fN fx N
 seed: 11400764 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv --m7 --num --enums --io --dyn (gen.py of 8c6e9784)
 head: 72919300 (rsc of plan batch 8)
@@ -28,3 +28,6 @@ fold (rustc's TrustedRandomAccess path, which stops at min(len)) over a
 Skip of vec::IntoIter/array::IntoIter, in std-lite's iter.rs.
 
 Found by gen.py's --m7 chains, in a --dyn run (no dyn code in it).
+
+Gated in gen.py (no zip on a chain with .into_iter(), .skip( and a printing map)
+unless --known-triggers, until L's fix (G123).
