@@ -1,4 +1,4 @@
-class: rsc-reject (std gap; rustc accepts)
+class: rsc-reject (std gap; rustc accepts; G148, deferred)
 signature: error[E0599]: no method named `pad_integral` found for `&mut Formatter`
 head: d4cd7ebe (plan batch 9b)
 area: std-lite fmt.rs: Formatter has pad, width, precision, the flags,
