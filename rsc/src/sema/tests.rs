@@ -2055,8 +2055,8 @@ fn intrs_by_discriminant() {
         assert_eq!(k as usize, i, "{:?}", k);
         let last = match k {
             SizeOf | AlignOf | Forget | PtrRead | PtrWrite | PtrAdd | SliceFromRawParts | SliceFromRawPartsMut | StrFromUtf8Unchecked | CharFromU32Unchecked | Alloc | Realloc | Dealloc | PanicStr | PanicBounds | PanicUnwrapNone | PanicUnwrapErr | PanicUnwrapErrOk | PanicExpectErr => false,
-            Read | WriteFd | Open | Close | Unlink | StdinFill | StdinConsume | StdoutWrite | StdoutTryFlush | StderrWrite | ArgsLen | Arg | Strerror => false,
-            Getenv => true,
+            Read | WriteFd | Open | Close | Unlink | StdinFill | StdinConsume | StdoutWrite | StdoutTryFlush | StderrWrite | ArgsLen | Arg | Strerror | Getenv => false,
+            IsCopy => true,
         };
         assert_eq!(last, i == INTRS.len() - 1, "{:?}", k);
     }
@@ -2209,6 +2209,40 @@ fn sys_intrinsics() {
     for (sym, n) in [("rs_arg", 2), ("rs_read", 3), ("rs_close", 1), ("rs_stdin_consume", 1), ("rs_args_len", 0)] {
         assert!(called.iter().any(|x| x.0 == sym && x.1 == n), "{sym}: {called:?}");
     }
+}
+
+/// Plan 3.5.2 (G125): `is_copy::<T>()` is `NullaryOp(IsCopy, T)`, which
+/// codegen answers with `Tcx::is_copy`; each instance of a generic body has
+/// its T substituted (`T`: the generic body itself).
+#[test]
+fn is_copy_intrinsic() {
+    let src = "struct P(u8);\n#[derive(Clone, Copy)] struct Q(u8);\nstruct W<T>(T);\nfn f<T>(x: T) -> bool { let _y = x; std::intrinsics::is_copy::<T>() }\nfn main() { let _ = (f(P(1)), f(Q(1)), f(W(Q(1))), f((Q(1), 2u8)), f((Q(1), P(1))), std::intrinsics::is_copy::<(u8, char)>(), std::intrinsics::is_copy::<P>()); }";
+    let (c, d) = run(src);
+    assert!(d.is_empty(), "{}", show(&d));
+    let c = c.unwrap();
+    let mut got = Vec::new();
+    for b in c.bodies.iter() {
+        let consts: Vec<u64> = b.blocks.iter().flat_map(|bl| bl.stmts.iter()).filter_map(|s| match &s.kind {
+            crate::ir::StmtKind::Assign(_, crate::ir::Rvalue::NullaryOp(crate::ir::NullOp::IsCopy, t)) if !crate::sema::traits::any_param(&c.tcx, *t, &|_| true) => Some(c.tcx.is_copy(*t) as u64),
+            _ => None,
+        }).collect();
+        let adt = |t: TyId| match c.tcx.kind(t) {
+            TyKind::Adt(a, xs) => c.sy.str(c.tcx.adts[a.0 as usize].name).to_string() + if xs.is_empty() { "" } else { "<Q>" },
+            TyKind::Param(_) => "T".to_string(),
+            _ => "u8".to_string(),
+        };
+        match (b.arg_count, c.sy.str(c.tcx.func(b.func).name)) {
+            (0, "main") => got.push(("main".to_string(), consts)),
+            (1, "f") => got.push((match c.tcx.kind(b.locals[1].ty) {
+                TyKind::Tuple(xs) => std::format!("({}, {})", adt(xs[0]), adt(xs[1])),
+                _ => adt(b.locals[1].ty),
+            }, consts)),
+            _ => {}
+        }
+    }
+    got.sort();
+    let want: Vec<(String, Vec<u64>)> = [("(Q, P)", &[0][..]), ("(Q, u8)", &[1]), ("P", &[0]), ("Q", &[1]), ("T", &[]), ("W<Q>", &[0]), ("main", &[1, 0])].iter().map(|(n, v)| (n.to_string(), v.to_vec())).collect();
+    assert_eq!(got, want);
 }
 
 /// Iterator and IntoIterator types for contract 3.2's tests (std's traits).
