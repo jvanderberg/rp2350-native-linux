@@ -680,6 +680,7 @@ impl<'a> Printer<'a> {
                 self.s(match k {
                     NullOp::SizeOf => "SizeOf(",
                     NullOp::AlignOf => "AlignOf(",
+                    NullOp::IsCopy => "IsCopy(",
                 });
                 self.ty(*t);
                 self.s(")");

@@ -612,13 +612,12 @@ impl<'t> Cx<'t> {
         }
     }
 
-    /// `size_of::<t>()` or `align_of::<t>()`.
+    /// `size_of::<t>()`, `align_of::<t>()` or `is_copy::<t>()` (a bool).
     fn null_op(&mut self, op: NullOp, t: TyId) -> R<u32> {
         let l = self.lay.of(self.tcx, t);
-        if l.class == Class::Unsized {
-            return Err(err("size_of or align_of an unsized type"));
-        }
         Ok(match op {
+            NullOp::IsCopy => self.tcx.is_copy(t) as u32,
+            _ if l.class == Class::Unsized => return Err(err("size_of or align_of an unsized type")),
             NullOp::SizeOf => l.size,
             NullOp::AlignOf => l.align,
         })
