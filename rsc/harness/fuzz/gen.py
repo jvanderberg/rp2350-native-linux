@@ -2160,10 +2160,6 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                 (1, "flat_map"), (2 if k == "r" else 0, "copied"), (1, "peekable"), (1, "sidefx")]
         if k == "m":
             opts = [(1, "mutmap")]
-        if ' fx {:?}", ' in it.code and not self.known_triggers:
-            # known bug stepby-fold (G99): std-lite's StepBy has no fold, so its consumers take the
-            # first item by nth(0), core's by next(); only a printing map before it shows that
-            opts = [o for o in opts if o[1] != "step_by"]
         c = self.wpick(opts)
         if c == "mutmap":
             x = ctx.fresh("x")
@@ -2391,12 +2387,20 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         out.append('%sprintln!("%s ri {:?} {} {} {:?} {:?}", %s, %s.contains(&%s), %s.is_empty(), %s.start(), %s.end());' % (
             pad, fname, r, r, k, r, r, r))
         c = self.r.randint(0, 3)
-        if c == 0 and not masked and not self.known_triggers:
-            # known bug rangei-count: std-lite's Range/RangeInclusive count, last and nth step
-            # through every item (core's are O(1)): a span of 4e9 times out
-            c = 1
         if c == 0:
-            out.append('%sprintln!("%s ri {}", %s.clone().count());' % (pad, fname, r))
+            # count, last and nth are O(1) since G106 (b52272e4): spans up to MAX unmasked
+            w = self.r.randint(0, 2)
+            if w == 0 and not masked and bits(t) > 16:
+                # a 32/64-bit span can overflow usize: core panics in core/src/iter/range.rs
+                # (count isn't track_caller), a location rsc's std can't match
+                w = 1
+            if w == 0:
+                out.append('%sprintln!("%s ri {}", %s.clone().count());' % (pad, fname, r))
+            elif w == 1:
+                out.append('%sprintln!("%s ri {:?}", %s.clone().last());' % (pad, fname, r))
+            else:
+                out.append('%sprintln!("%s ri {:?}", %s.clone().nth(%s));' % (
+                    pad, fname, r, self.r.choice(["0", "1", "7", "1000", "65535", "4000000000"])))
         elif c == 1:
             out.append('%sprintln!("%s ri {:?}", %s.clone().rev().take(4).collect::<Vec<%s>>());' % (pad, fname, r, t))
         elif c == 2:
