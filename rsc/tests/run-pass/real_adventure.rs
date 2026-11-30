@@ -1,6 +1,5 @@
-// WORKAROUND COPY of tests/ports/adventure.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P3 = G39, P7 = G38.
-// Remove it when tests/ports/adventure.rs passes as written.
+//@ milestone: M6
+// real_adventure: a copy of rsc/tests/ports/adventure.rs (worker P's ports; keep the two in step).
 // adventure: a tiny text adventure driven by stdin. Rooms and exits in a
 // HashMap, items that move between rooms and the inventory, a verb/noun
 // parser with aliases, match guards and nested enums, a game state machine,
@@ -119,9 +118,9 @@ impl<O: FnMut(String), H: FnMut(usize, &'static str)> Game<O, H> {
         let mut exits: Vec<Dir> = room.exits.keys().copied().collect();
         exits.sort();
         let exits: Vec<String> = exits.iter().map(|d| d.to_string()).collect();
-        let mut text = format!("== {} ==\n{}\nExits: {}", room.name, room.desc, join(&exits, ", "));
+        let mut text = format!("== {} ==\n{}\nExits: {}", room.name, room.desc, exits.join(", "));
         if !room.items.is_empty() {
-            text += &format!("\nYou see: {}", join(&room.items, ", "));
+            text += &format!("\nYou see: {}", room.items.join(", "));
         }
         self.say(text);
     }
@@ -165,7 +164,7 @@ impl<O: FnMut(String), H: FnMut(usize, &'static str)> Game<O, H> {
             },
             Command::Use { item, on } => {
                 let has = self.inventory.contains(&item);
-                match (item.as_str(), on.as_ref().map(|s| s.as_str())) {
+                match (item.as_str(), on.as_deref()) {
                     _ if !has => self.say(format!("You don't have a {}.", item)),
                     ("lamp", None) => {
                         self.lamp_lit = !self.lamp_lit;
@@ -185,7 +184,7 @@ impl<O: FnMut(String), H: FnMut(usize, &'static str)> Game<O, H> {
             Command::Inventory => {
                 let mut inv = self.inventory.clone();
                 inv.sort();
-                self.say(format!("You carry: {}", join(&inv, ", ")));
+                self.say(format!("You carry: {}", inv.join(", ")));
             }
             Command::Quit => self.state = State::Quit,
             Command::Unknown(s) if s.is_empty() => self.turns -= 1,
@@ -257,4 +256,3 @@ fn main() {
         println!("{:<20} => {:?}", format!("{:?}", s), parse(s));
     }
 }
-fn join(v: &[String], sep: &str) -> String { let mut o = String::new(); for (i, s) in v.iter().enumerate() { if i > 0 { o.push_str(sep); } o.push_str(s); } o }

@@ -1,6 +1,5 @@
-// WORKAROUND COPY of tests/ports/linked_list.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P3 = G39, R1 = 3.7.4.
-// Remove it when tests/ports/linked_list.rs passes as written.
+//@ milestone: M6
+// real_linked_list: a copy of rsc/tests/ports/linked_list.rs (worker P's ports; keep the two in step).
 // linked_list: a singly linked stack with Box, the classic "too many
 // lists" shape: push/pop/peek, iter/iter_mut/into_iter, reverse in place,
 // Display, Drop without recursion, and a generic sorted insert.
@@ -65,11 +64,11 @@ impl<T> List<T> {
     }
 
     pub fn iter(&self) -> Iter<'_, T> {
-        Iter { next: self.head.as_ref().map(|b| &**b) }
+        Iter { next: self.head.as_deref() }
     }
 
     pub fn iter_mut(&mut self) -> IterMut<'_, T> {
-        IterMut { next: self.head.as_mut().map(|b| &mut **b) }
+        IterMut { next: self.head.as_deref_mut() }
     }
 }
 
@@ -103,7 +102,7 @@ impl<'a, T> Iterator for Iter<'a, T> {
     type Item = &'a T;
     fn next(&mut self) -> Option<Self::Item> {
         self.next.map(|node| {
-            self.next = node.next.as_ref().map(|b| &**b);
+            self.next = node.next.as_deref();
             &node.elem
         })
     }
@@ -117,7 +116,7 @@ impl<'a, T> Iterator for IterMut<'a, T> {
     type Item = &'a mut T;
     fn next(&mut self) -> Option<Self::Item> {
         self.next.take().map(|node| {
-            self.next = node.next.as_mut().map(|b| &mut **b);
+            self.next = node.next.as_deref_mut();
             &mut node.elem
         })
     }
@@ -200,7 +199,7 @@ fn main() {
     let lens: Vec<usize> = sorted.iter().map(|s| s.len()).collect();
     println!("lens {:?}", lens);
 
-    let squares: List<u64> = (1..7u64).map(|x| x * x).collect();
+    let squares: List<u64> = (1..=6u64).map(|x| x * x).collect();
     println!("squares {}", squares);
     let evens: Vec<u64> = squares.into_iter().filter(|x| x % 2 == 0).collect();
     println!("even squares {:?}", evens);

@@ -15,3 +15,14 @@ the harness oracle (`harness/run.sh run-pass --bless`, 32-bit).
 They fail at 61fafed, so they live here, not in tests/run-pass. To use one,
 copy NAME.rs, NAME.stdout and NAME.outcome into tests/run-pass. G37's last
 section (the `[u8]` slice methods) can be split off if L ships those later.
+
+## At ddfacfec
+
+All four still fail, on what is left of each gap:
+- G38: string join/concat and `Vec<Vec<T>>::concat` pass; `[V].join(&T)`,
+  `[V].join(&[T])`, `[[T; N]; M]::concat` and `Vec<Vec<char>>::join` don't.
+- G39: Option's as_deref/as_deref_mut pass; `Result::as_deref` and
+  `as_deref_mut` don't.
+- G37: most u8 classifiers pass; `is_ascii_graphic`, `is_ascii_control`,
+  `make_ascii_uppercase/lowercase` on u8, and the `[u8]` forms don't.
+- G60: not started (chunks, windows, ...).

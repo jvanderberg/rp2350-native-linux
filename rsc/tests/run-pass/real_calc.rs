@@ -1,6 +1,5 @@
-// WORKAROUND COPY of tests/ports/calc.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P5 = G37, P7 = G38, P10 = G47, P12 = G50/G49, P15 = G52, P16 = G53.
-// Remove it when tests/ports/calc.rs passes as written.
+//@ milestone: M6
+// real_calc: a copy of rsc/tests/ports/calc.rs (worker P's ports; keep the two in step).
 // calc: a calculator REPL over stdin. A tokenizer, a recursive-descent
 // parser into an AST (Box'd enum), an evaluator with variables, functions
 // and error reporting; `let x = ...`, `:vars` and `:quit` commands.
@@ -8,7 +7,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufRead, Write};
 
-fn join(v: &[String], sep: &str) -> String { let mut o = String::new(); for (i, s) in v.iter().enumerate() { if i > 0 { o.push_str(sep); } o.push_str(s); } o }
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
     Num(f64),
@@ -45,7 +43,7 @@ impl fmt::Display for CalcError {
             Unexpected(None) => write!(f, "unexpected end of input"),
             Unexpected(Some(t)) => write!(f, "unexpected token {:?}", t),
             Unknown(name) => write!(f, "unknown name `{}`", name),
-            CalcError::Arity { name, want, got } => write!(f, "{}() takes {} argument(s), got {}", name, want, got),
+            Arity { name, want, got } => write!(f, "{}() takes {} argument(s), got {}", name, want, got),
             DivZero => f.write_str("division by zero"),
         }
     }
@@ -63,14 +61,14 @@ fn tokenize(src: &str) -> Result<Vec<Token>> {
             i += 1;
         } else if c.is_ascii_digit() || c == '.' {
             let start = i;
-            while i < bytes.len() && ((bytes[i] as char).is_ascii_digit() || bytes[i] == b'.') {
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                 i += 1;
             }
             let text = &src[start..i];
-            out.push(Token::Num(parse_f64(text).map_err(|_| CalcError::BadChar('.'))?));
+            out.push(Token::Num(text.parse().map_err(|_| CalcError::BadChar('.'))?));
         } else if c.is_ascii_alphabetic() || c == '_' {
             let start = i;
-            while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_') {
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
             out.push(Token::Ident(src[start..i].to_string()));
@@ -99,7 +97,7 @@ impl Parser {
     }
 
     fn next(&mut self) -> Option<Token> {
-        let t = self.toks.get(self.pos).map(|t| t.clone());
+        let t = self.toks.get(self.pos).cloned();
         self.pos += 1;
         t
     }
@@ -242,8 +240,7 @@ impl Env {
                 }
             }
             Expr::Call(name, args) => {
-                let mut vals = Vec::new();
-                for a in args { vals.push(self.eval(a)?); }
+                let vals = args.iter().map(|a| self.eval(a)).collect::<Result<Vec<f64>>>()?;
                 self.call(name, &vals)?
             }
         })
@@ -256,7 +253,7 @@ fn show(e: &Expr) -> String {
         Expr::Var(v) => v.clone(),
         Expr::Neg(x) => format!("(-{})", show(x)),
         Expr::Bin(a, op, b) => format!("({} {} {})", show(a), op, show(b)),
-        Expr::Call(f, args) => format!("{}({})", f, join(&args.iter().map(show).collect::<Vec<_>>(), ", ")),
+        Expr::Call(f, args) => format!("{}({})", f, args.iter().map(show).collect::<Vec<_>>().join(", ")),
     }
 }
 
@@ -312,17 +309,4 @@ fn main() {
         }
     }
     out.flush().unwrap();
-}
-fn parse_f64(s: &str) -> std::result::Result<f64, ()> {
-    let (neg, s) = match s.strip_prefix('-') { Some(r) => (true, r), None => (false, s) };
-    if s.is_empty() { return Err(()); }
-    let mut v = 0.0f64; let mut scale = 0.0f64; let mut digits = 0;
-    for c in s.chars() {
-        if c == '.' { if scale != 0.0 { return Err(()); } scale = 1.0; continue; }
-        let d = c.to_digit(10).ok_or(())? as f64;
-        digits += 1;
-        if scale == 0.0 { v = v * 10.0 + d; } else { scale /= 10.0; v += d * scale; }
-    }
-    if digits == 0 { return Err(()); }
-    Ok(if neg { -v } else { v })
 }

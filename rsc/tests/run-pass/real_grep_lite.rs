@@ -1,7 +1,5 @@
 //@ milestone: M6
-// WORKAROUND COPY of tests/ports/grep_lite.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, R1 = 3.7.4, P20 = G56.
-// Remove it when tests/ports/grep_lite.rs passes as written.
+// real_grep_lite: a copy of rsc/tests/ports/grep_lite.rs (worker P's ports; keep the two in step).
 // grep_lite: search stdin (or files) for a pattern with a tiny regex engine
 // (literal chars, '.', '*', '^', '$', character classes [a-z] and [^...]),
 // with -i, -v, -n, -c and -o, the way `grep` takes them.
@@ -139,7 +137,7 @@ impl Regex {
     fn find(&self, line: &str) -> Option<(usize, usize)> {
         let text: Vec<char> = line.chars().collect();
         let last = if self.anchored_start { 0 } else { text.len() };
-        (0..last + 1).filter_map(|s| self.match_here(0, &text, s).map(|e| (s, e))).next()
+        (0..=last).find_map(|s| self.match_here(0, &text, s).map(|e| (s, e)))
     }
 }
 

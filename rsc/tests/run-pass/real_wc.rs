@@ -1,6 +1,5 @@
-// WORKAROUND COPY of tests/ports/wc.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P8 = G40.
-// Remove it when tests/ports/wc.rs passes as written.
+//@ milestone: M6
+// real_wc: a copy of rsc/tests/ports/wc.rs (worker P's ports; keep the two in step).
 // wc: count lines, words, chars and bytes on stdin, like `wc -lwmc`, plus
 // the longest line (`wc -L`) and a per-line breakdown with -v.
 //@ run-args: -v
@@ -22,7 +21,7 @@ impl Counts {
         let mut c = Counts::default();
         c.bytes = text.len();
         c.chars = text.chars().count();
-        c.lines = text.chars().filter(|&c| c == '\n').count();
+        c.lines = text.matches('\n').count();
         c.words = text.split_whitespace().count();
         c.longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
         c
@@ -68,7 +67,7 @@ fn main() {
     }
 
     let mut total = Counts::default();
-    for (i, line) in input.lines().enumerate() {
+    for (i, line) in input.split_inclusive('\n').enumerate() {
         let c = Counts::of(line);
         if verbose {
             println!("{:>4}: {}  {:?}", i + 1, c, line.trim_end());
@@ -76,7 +75,7 @@ fn main() {
         total.add(&c);
     }
     let whole = Counts::of(&input);
-
+    assert_eq!(whole.lines, total.lines);
     assert_eq!(whole.words, total.words);
     println!("  lines   words   chars   bytes longest");
     println!("{}", whole);
