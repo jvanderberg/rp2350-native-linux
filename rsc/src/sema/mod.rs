@@ -661,7 +661,7 @@ pub struct Sema {
     pub ordering: Option<AdtId>,
     /// `std::prelude`'s scope, once std-lite's items are defined.
     pub std_prelude: Option<ScopeId>,
-    /// The synthetic `rs_formatter` struct (rsrt.h): `{out, spec}`.
+    /// The synthetic `Formatter` struct (rsrt.h's rs_formatter): `{out, spec}`.
     pub formatter: Option<AdtId>,
     /// std-lite's Box, Vec and String: their compiler-known Deref (to `T`,
     /// `[T]` and `str`) until step 5's Deref trait.

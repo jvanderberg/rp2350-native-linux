@@ -172,6 +172,13 @@ fn rs_user_main() -> i32 {
     assert_eq!(got, want, "got:\n{}", got);
 }
 
+/// G112: diagnostics name the formatter `Formatter`, not rsrt.h's `rs_formatter`.
+#[test]
+fn formatter_named_in_diagnostics() {
+    let (_, d) = run("use std::fmt; struct P; impl fmt::Display for P { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.nope() } } fn main() {}");
+    assert!(d.len() == 1 && d[0].msg.contains("`&mut Formatter`"), "{}", show(&d));
+}
+
 #[test]
 fn errors_have_codes() {
     assert_eq!(codes("fn main() { let x: i32 = true; }"), ["E0308"]);
@@ -895,7 +902,7 @@ fn std_refs_have_bodies() {
         let c = c.unwrap_or_else(|| panic!("{name}:\n{}", show(&d)));
         let have: std::collections::BTreeSet<FnId> = c.bodies.iter().map(|b| b.func).collect();
         let mut refs: Vec<FnId> = Vec::new();
-        let mut op = |o: &Operand, refs: &mut Vec<FnId>| {
+        let op = |o: &Operand, refs: &mut Vec<FnId>| {
             if let Operand::Const(k) = o {
                 if let ConstKind::FnAddr(f) | ConstKind::GenericFnAddr(f, _) = k.kind {
                     refs.push(f);
