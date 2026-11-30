@@ -1,7 +1,5 @@
 //@ milestone: M6
-// WORKAROUND COPY of tests/ports/wordfreq.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P9 = G42.
-// Remove it when tests/ports/wordfreq.rs passes as written.
+// real_wordfreq: a copy of rsc/tests/ports/wordfreq.rs (worker P's ports; keep the two in step).
 // wordfreq: the N most common words on stdin, case-folded, with ties broken
 // alphabetically; then a histogram of word lengths.
 //@ run-args: 12
@@ -25,7 +23,7 @@ fn normalize(word: &str) -> Option<String> {
 
 fn top_n(counts: &HashMap<String, usize>, n: usize) -> Vec<(&str, usize)> {
     let mut v: Vec<(&str, usize)> = counts.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-    v.sort_by(|a, b| match b.1.cmp(&a.1) { std::cmp::Ordering::Equal => a.0.cmp(b.0), o => o });
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     v.truncate(n);
     v
 }

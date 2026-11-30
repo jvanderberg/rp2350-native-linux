@@ -1,6 +1,5 @@
-// WORKAROUND COPY of tests/ports/rc_graph.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P7 = G38, P24 = G61.
-// Remove it when tests/ports/rc_graph.rs passes as written.
+//@ milestone: M6
+// real_rc_graph: a copy of rsc/tests/ports/rc_graph.rs (worker P's ports; keep the two in step).
 // rc_graph: a dependency graph built from Rc<RefCell<Node>> with Weak back
 // edges: a build-order (topological sort) with cycle detection, a DFS that
 // marks nodes through the RefCell, reference counts as nodes come and go,
@@ -82,7 +81,7 @@ impl Graph {
             Mark::Visiting => {
                 let name = n.borrow().name.clone();
                 let start = path.iter().position(|p| *p == name).unwrap();
-                let mut cycle: Vec<String> = path[start..].iter().cloned().collect();
+                let mut cycle = path[start..].to_vec();
                 cycle.push(name);
                 return Err(cycle);
             }
@@ -195,8 +194,8 @@ fn main() {
     let g = Graph::parse(spec);
     println!("{} nodes", g.nodes.len());
     match g.build_order() {
-        Ok(order) => println!("build order: {}", join(&order, " ")),
-        Err(cycle) => println!("cycle: {}", join(&cycle, " -> ")),
+        Ok(order) => println!("build order: {}", order.join(" ")),
+        Err(cycle) => println!("cycle: {}", cycle.join(" -> ")),
     }
     for name in ["app", "net", "tests", "fmt"] {
         println!("cost({}) = {}", name, g.closure_cost(name));
@@ -208,7 +207,7 @@ fn main() {
     let mut cyclic = Graph::parse("a: b\nb: c\nc: d a\nd:");
     match cyclic.build_order() {
         Ok(order) => println!("build order: {:?}", order),
-        Err(cycle) => println!("cycle: {}", join(&cycle, " -> ")),
+        Err(cycle) => println!("cycle: {}", cycle.join(" -> ")),
     }
     // Break the cycle: drop c's edge back to a.
     {
@@ -247,4 +246,3 @@ fn main() {
     drop(mid);
     println!("leaf parent after mid dropped: {:?}", leaf.parent.borrow().upgrade().map(|p| p.value));
 }
-fn join(v: &[String], sep: &str) -> String { let mut o = String::new(); for (i, s) in v.iter().enumerate() { if i > 0 { o.push_str(sep); } o.push_str(s); } o }
