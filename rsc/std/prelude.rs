@@ -2,6 +2,10 @@
 //! primitives, `Copy`, `Sized`, the built-in macros).
 
 pub use super::boxed::Box;
+// (AsRef and AsMut stay in std::convert, imported by path, until G121: in
+// the prelude rsc took `opt.as_ref()` for the trait's method over Option's
+// inherent one.)
+pub use super::convert::{TryFrom, TryInto};
 pub use super::iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator};
 pub use super::mem::drop;
 pub use super::num::{FloatExt, IntExt, SignedExt, UnsignedExt};

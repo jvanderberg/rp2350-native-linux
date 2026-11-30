@@ -280,3 +280,11 @@ impl<T> fmt::Debug for Weak<T> {
         f.write_str("(Weak)")
     }
 }
+
+// ---- G70: AsRef (alloc's for Rc) ----
+
+impl<T> super::convert::AsRef<T> for Rc<T> {
+    fn as_ref(&self) -> &T {
+        &**self
+    }
+}

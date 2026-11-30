@@ -5,30 +5,34 @@
 use std::iter::Peekable;
 use std::str::Chars;
 
-// (A struct field `Peekable<Chars<'a>>` is rsc's E0106 for now, G113:
-// a field of a type whose own field is `Option<I::Item>`, with a
-// lifetime argument. The lexer is a local here; when G113 lands, make
-// it a struct field.)
-fn number(it: &mut Peekable<Chars<'_>>) -> u32 {
-    let mut n = 0;
-    while let Some(c) = it.next_if(|c| c.is_ascii_digit()) {
-        n = n * 10 + c.to_digit(10).unwrap();
+// (G113: the lexer's field `Peekable<Chars<'a>>`, a type whose own field
+// is `Option<I::Item>`, with a lifetime argument.)
+struct Lexer<'a> {
+    it: Peekable<Chars<'a>>,
+}
+
+impl<'a> Lexer<'a> {
+    fn number(&mut self) -> u32 {
+        let mut n = 0;
+        while let Some(c) = self.it.next_if(|c| c.is_ascii_digit()) {
+            n = n * 10 + c.to_digit(10).unwrap();
+        }
+        n
     }
-    n
 }
 
 fn main() {
-    let mut it: Peekable<Chars<'_>> = "12+345 +  6".chars().peekable();
+    let mut lx = Lexer { it: "12+345 +  6".chars().peekable() };
     let mut out = Vec::new();
     loop {
-        while it.next_if_eq(&' ').is_some() {}
-        match it.peek() {
+        while lx.it.next_if_eq(&' ').is_some() {}
+        match lx.it.peek() {
             None => break,
             Some(&'+') => {
-                it.next();
+                lx.it.next();
                 out.push(String::from("plus"));
             }
-            Some(_) => out.push(number(&mut it).to_string()),
+            Some(_) => out.push(lx.number().to_string()),
         }
     }
     println!("{:?}", out);

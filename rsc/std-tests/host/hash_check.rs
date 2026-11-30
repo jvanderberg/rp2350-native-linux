@@ -207,6 +207,14 @@ fn checks() -> usize {
         same!(&ord);
     }
     same!(&(3u8..9u8), &stdlite::ops::Range { start: 3u8, end: 9u8 });
+    // G63's ranges and G71's Bound
+    same!(&(3u8..), &stdlite::ops::RangeFrom { start: 3u8 });
+    same!(&(..9u32), &stdlite::ops::RangeTo { end: 9u32 });
+    same!(&(..=9i16), &stdlite::ops::RangeToInclusive { end: 9i16 });
+    same!(&(..), &stdlite::ops::RangeFull);
+    same!(&std::ops::Bound::Included(4u8), &stdlite::ops::Bound::Included(4u8));
+    same!(&std::ops::Bound::Excluded("x"), &stdlite::ops::Bound::Excluded("x"));
+    same!(&std::ops::Bound::<u64>::Unbounded, &stdlite::ops::Bound::<u64>::Unbounded);
 
     // ---- DefaultHasher: FNV-1a 64 ----
     for s in ["", "a", "foobar", "a much longer string, with some bytes: \u{1f980}"] {

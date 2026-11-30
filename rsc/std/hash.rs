@@ -10,7 +10,7 @@
 use super::boxed::Box;
 use super::cmp::{Ordering, Reverse};
 use super::intrinsics::{size_of, slice_from_raw_parts};
-use super::iter::{Range, RangeInclusive};
+use super::iter::{Bound, Range, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive};
 use super::option::Option::{self, None, Some};
 use super::result::Result::{self, Err, Ok};
 use super::string::String;
@@ -382,9 +382,49 @@ impl<Idx: Hash> Hash for RangeInclusive<Idx> {
     }
 }
 
-// ---- DefaultHasher: FNV-1a 64 ----
+/// G63's, as their derives: the fields in order (RangeFull none).
+impl<Idx: Hash> Hash for RangeFrom<Idx> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.start.hash(state);
+    }
+}
 
-// (literals, not consts: std.rmeta has no consts yet, G14)
+impl<Idx: Hash> Hash for RangeTo<Idx> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.end.hash(state);
+    }
+}
+
+impl<Idx: Hash> Hash for RangeToInclusive<Idx> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.end.hash(state);
+    }
+}
+
+impl Hash for RangeFull {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let _ = state;
+    }
+}
+
+/// As derive(Hash): the discriminant as an isize, then the field.
+impl<T: Hash> Hash for Bound<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Bound::Included(x) => {
+                state.write_isize(0);
+                x.hash(state);
+            }
+            Bound::Excluded(x) => {
+                state.write_isize(1);
+                x.hash(state);
+            }
+            Bound::Unbounded => state.write_isize(2),
+        }
+    }
+}
+
+// ---- DefaultHasher: FNV-1a 64 ----
 
 /// `a + b` mod 2^64, in 32-bit halves (no `wrapping_add` in rsc yet: G4).
 fn wadd(a: u64, b: u64) -> u64 {

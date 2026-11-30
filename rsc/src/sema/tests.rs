@@ -271,7 +271,7 @@ fn main() { println!(\"{} {:?} {:>4}\", P(1), P(2), P(3)); }";
     assert_eq!(codes(&with("struct S; impl Clone for S { fn clone(&self) -> S { S } }")), Vec::<String>::new());
     assert_eq!(codes(&with("struct S; impl PartialOrd for S {}")), ["E0046", "E0277"]);
     assert_eq!(codes(&with("fn f(x: i32) { write!(x, \"a\"); }")), ["-"]);
-    assert_eq!(codes("use std::collections::BTreeMap; fn main() {}"), ["-"]);
+    assert_eq!(codes("use std::collections::LinkedList; fn main() {}"), ["-"]);
     assert_eq!(codes("use std::collections::HashMap; fn main() {}"), Vec::<String>::new());
     assert_eq!(codes("struct S; fn main() { println!(\"{}\", S); }"), ["E0277"]);
     assert_eq!(codes("fn main() { std::process::exit(0); }"), Vec::<String>::new());

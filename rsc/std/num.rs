@@ -2,6 +2,7 @@
 //! `FromStr::from_str`), and FromStr for the integer types, through one
 //! digit loop.
 
+use super::cmp::{Ord, Ordering};
 use super::fmt;
 use super::intrinsics::ptr_read;
 use super::option::Option::{self, None, Some};
@@ -315,10 +316,193 @@ fn some_raw<T: IntExt>(ok: bool, r: u64) -> Option<T> {
 /// The integer methods every integer type has.
 pub trait IntExt: Sized {
     type Unsigned;
+    /// G96: `[u8; size]`, what to_le_bytes and the like give.
+    type Bytes: IntBytes;
     fn __rsc_raw(self) -> u64;
     fn __rsc_from_raw(r: u64) -> Self;
     fn __rsc_unsigned(r: u64) -> Self::Unsigned;
     fn __rsc_shape() -> u32;
+
+    // ---- G68: core's bit methods, on the raw form ----
+
+    fn count_zeros(self) -> u32 {
+        (Self::__rsc_shape() & 255) - self.count_ones()
+    }
+
+    fn leading_ones(self) -> u32 {
+        Self::__rsc_from_raw(!self.__rsc_raw()).leading_zeros()
+    }
+
+    fn trailing_ones(self) -> u32 {
+        Self::__rsc_from_raw(!self.__rsc_raw()).trailing_zeros()
+    }
+
+    fn rotate_left(self, n: u32) -> Self {
+        let w = Self::__rsc_shape() & 255;
+        let x = self.__rsc_raw() & mask(w);
+        let k = n % w;
+        if k == 0 {
+            return Self::__rsc_from_raw(x);
+        }
+        Self::__rsc_from_raw(((x << k) | (x >> (w - k))) & mask(w))
+    }
+
+    fn rotate_right(self, n: u32) -> Self {
+        let w = Self::__rsc_shape() & 255;
+        self.rotate_left(w - n % w)
+    }
+
+    fn swap_bytes(self) -> Self {
+        let w = Self::__rsc_shape() & 255;
+        let x = self.__rsc_raw() & mask(w);
+        let mut r = 0;
+        let mut i = 0;
+        while i < w / 8 {
+            r = r << 8 | ((x >> (8 * i)) & 0xFF);
+            i += 1;
+        }
+        Self::__rsc_from_raw(r)
+    }
+
+    fn reverse_bits(self) -> Self {
+        let w = Self::__rsc_shape() & 255;
+        let x = self.__rsc_raw();
+        let mut r = 0;
+        let mut i = 0;
+        while i < w {
+            r = r << 1 | ((x >> i) & 1);
+            i += 1;
+        }
+        Self::__rsc_from_raw(r)
+    }
+
+    /// `self << (n mod bits)`.
+    fn wrapping_shl(self, n: u32) -> Self {
+        let w = Self::__rsc_shape() & 255;
+        Self::__rsc_from_raw(self.__rsc_raw() << (n & (w - 1)))
+    }
+
+    /// `self >> (n mod bits)`, arithmetic for the signed types.
+    fn wrapping_shr(self, n: u32) -> Self {
+        let sh = Self::__rsc_shape();
+        let k = n & ((sh & 255) - 1);
+        let x = self.__rsc_raw();
+        Self::__rsc_from_raw(if sh >= 256 { ((x as i64) >> k) as u64 } else { (x & mask(sh & 255)) >> k })
+    }
+
+    fn checked_shl(self, n: u32) -> Option<Self> {
+        if n < Self::__rsc_shape() & 255 { Some(self.wrapping_shl(n)) } else { None }
+    }
+
+    fn checked_shr(self, n: u32) -> Option<Self> {
+        if n < Self::__rsc_shape() & 255 { Some(self.wrapping_shr(n)) } else { None }
+    }
+
+    fn wrapping_neg(self) -> Self {
+        Self::__rsc_from_raw(wneg(self.__rsc_raw()))
+    }
+
+    /// None for the signed MIN; for the unsigned types, Some only for 0.
+    fn checked_neg(self) -> Option<Self> {
+        let sh = Self::__rsc_shape();
+        let x = self.__rsc_raw();
+        let ok = if sh >= 256 { x != min_raw(sh) } else { x & mask(sh & 255) == 0 };
+        some_raw(ok, wneg(x))
+    }
+
+    /// None for 0 and the negatives, else the floor of log2.
+    fn checked_ilog2(self) -> Option<u32> {
+        let sh = Self::__rsc_shape();
+        let a = self.__rsc_raw();
+        let x = a & mask(sh & 255);
+        if x == 0 || (sh >= 256 && neg(a)) {
+            return None;
+        }
+        Some((sh & 255) - 1 - Self::__rsc_from_raw(a).leading_zeros())
+    }
+
+    fn checked_ilog10(self) -> Option<u32> {
+        let sh = Self::__rsc_shape();
+        let a = self.__rsc_raw();
+        let mut x = a & mask(sh & 255);
+        if x == 0 || (sh >= 256 && neg(a)) {
+            return None;
+        }
+        let mut n = 0;
+        while x >= 10 {
+            x /= 10;
+            n += 1;
+        }
+        Some(n)
+    }
+
+    /// core's panic for 0 and the negatives (at std-lite's location).
+    fn ilog2(self) -> u32 {
+        match self.checked_ilog2() {
+            Some(n) => n,
+            None => panic!("argument of integer logarithm must be positive"),
+        }
+    }
+
+    fn ilog10(self) -> u32 {
+        match self.checked_ilog10() {
+            Some(n) => n,
+            None => panic!("argument of integer logarithm must be positive"),
+        }
+    }
+
+    /// The floor of the square root (core's panic for a negative).
+    fn isqrt(self) -> Self {
+        let sh = Self::__rsc_shape();
+        let x = self.__rsc_raw();
+        if sh >= 256 && neg(x) {
+            panic!("argument of integer square root cannot be negative")
+        }
+        let x = x & mask(sh & 255);
+        // bit by bit, from the highest even bit down
+        let mut r: u64 = 0;
+        let mut rem = x;
+        let mut bit: u64 = 1 << 62;
+        while bit > x {
+            bit >>= 2;
+        }
+        while bit != 0 {
+            if rem >= r + bit {
+                rem -= r + bit;
+                r = (r >> 1) + bit;
+            } else {
+                r >>= 1;
+            }
+            bit >>= 2;
+        }
+        Self::__rsc_from_raw(r)
+    }
+
+    // ---- G96: the byte forms (little-endian, as the board and host) ----
+
+    fn to_le_bytes(self) -> Self::Bytes {
+        <Self::Bytes as IntBytes>::__rsc_le(self.__rsc_raw())
+    }
+
+    fn to_be_bytes(self) -> Self::Bytes {
+        <Self::Bytes as IntBytes>::__rsc_le(self.__rsc_raw()).__rsc_rev()
+    }
+
+    fn to_ne_bytes(self) -> Self::Bytes {
+        self.to_le_bytes()
+    }
+
+    fn from_le_bytes(bytes: Self::Bytes) -> Self {
+        Self::__rsc_from_raw(bytes.__rsc_raw_le())
+    }
+
+    fn from_be_bytes(bytes: Self::Bytes) -> Self {
+        Self::__rsc_from_raw(bytes.__rsc_rev().__rsc_raw_le())
+    }
+
+    fn from_ne_bytes(bytes: Self::Bytes) -> Self {
+        Self::from_le_bytes(bytes)
+    }
 
     /// G54: `i32::from_str_radix("ff", 16)`, as core's (digits 0-9, a-z,
     /// A-Z; `-` only for the signed types; its radix panic).
@@ -512,6 +696,12 @@ pub trait SignedExt: IntExt {
     fn is_negative(self) -> bool {
         neg(self.__rsc_raw())
     }
+
+    /// G68: |self| as the unsigned type (MIN's too).
+    fn unsigned_abs(self) -> Self::Unsigned {
+        let a = self.__rsc_raw();
+        Self::__rsc_unsigned(if neg(a) { wneg(a) } else { a })
+    }
 }
 
 /// The unsigned types' own.
@@ -559,8 +749,111 @@ fn bits_of<T>() -> u32 {
     (super::intrinsics::size_of::<T>() * 8) as u32
 }
 
+/// G96: the integers' byte arrays, by size.
+pub trait IntBytes: Sized {
+    /// `r`'s low bytes, least significant first.
+    fn __rsc_le(r: u64) -> Self;
+    /// The bytes as a little-endian number.
+    fn __rsc_raw_le(&self) -> u64;
+    fn __rsc_rev(self) -> Self;
+}
+
+fn le_into(r: u64, b: &mut [u8]) {
+    let mut i = 0;
+    while i < b.len() {
+        b[i] = (r >> (8 * i)) as u8;
+        i += 1;
+    }
+}
+
+fn le_of(b: &[u8]) -> u64 {
+    let mut r = 0;
+    let mut i = b.len();
+    while i > 0 {
+        i -= 1;
+        r = r << 8 | b[i] as u64;
+    }
+    r
+}
+
+fn rev_bytes(b: &mut [u8]) {
+    let n = b.len();
+    let mut i = 0;
+    while i < n / 2 {
+        let t = b[i];
+        b[i] = b[n - 1 - i];
+        b[n - 1 - i] = t;
+        i += 1;
+    }
+}
+
+impl IntBytes for [u8; 1] {
+    fn __rsc_le(r: u64) -> [u8; 1] {
+        let mut b = [0u8; 1];
+        le_into(r, &mut b[..]);
+        b
+    }
+    fn __rsc_raw_le(&self) -> u64 {
+        le_of(&self[..])
+    }
+    fn __rsc_rev(self) -> [u8; 1] {
+        let mut b = self;
+        rev_bytes(&mut b[..]);
+        b
+    }
+}
+
+impl IntBytes for [u8; 2] {
+    fn __rsc_le(r: u64) -> [u8; 2] {
+        let mut b = [0u8; 2];
+        le_into(r, &mut b[..]);
+        b
+    }
+    fn __rsc_raw_le(&self) -> u64 {
+        le_of(&self[..])
+    }
+    fn __rsc_rev(self) -> [u8; 2] {
+        let mut b = self;
+        rev_bytes(&mut b[..]);
+        b
+    }
+}
+
+impl IntBytes for [u8; 4] {
+    fn __rsc_le(r: u64) -> [u8; 4] {
+        let mut b = [0u8; 4];
+        le_into(r, &mut b[..]);
+        b
+    }
+    fn __rsc_raw_le(&self) -> u64 {
+        le_of(&self[..])
+    }
+    fn __rsc_rev(self) -> [u8; 4] {
+        let mut b = self;
+        rev_bytes(&mut b[..]);
+        b
+    }
+}
+
+impl IntBytes for [u8; 8] {
+    fn __rsc_le(r: u64) -> [u8; 8] {
+        let mut b = [0u8; 8];
+        le_into(r, &mut b[..]);
+        b
+    }
+    fn __rsc_raw_le(&self) -> u64 {
+        le_of(&self[..])
+    }
+    fn __rsc_rev(self) -> [u8; 8] {
+        let mut b = self;
+        rev_bytes(&mut b[..]);
+        b
+    }
+}
+
 impl IntExt for i8 {
     type Unsigned = u8;
+    type Bytes = [u8; 1];
     fn __rsc_raw(self) -> u64 { self as i64 as u64 }
     fn __rsc_from_raw(r: u64) -> i8 { r as i8 }
     fn __rsc_unsigned(r: u64) -> u8 { r as u8 }
@@ -569,6 +862,7 @@ impl IntExt for i8 {
 
 impl IntExt for i16 {
     type Unsigned = u16;
+    type Bytes = [u8; 2];
     fn __rsc_raw(self) -> u64 { self as i64 as u64 }
     fn __rsc_from_raw(r: u64) -> i16 { r as i16 }
     fn __rsc_unsigned(r: u64) -> u16 { r as u16 }
@@ -577,6 +871,7 @@ impl IntExt for i16 {
 
 impl IntExt for i32 {
     type Unsigned = u32;
+    type Bytes = [u8; 4];
     fn __rsc_raw(self) -> u64 { self as i64 as u64 }
     fn __rsc_from_raw(r: u64) -> i32 { r as i32 }
     fn __rsc_unsigned(r: u64) -> u32 { r as u32 }
@@ -585,14 +880,28 @@ impl IntExt for i32 {
 
 impl IntExt for i64 {
     type Unsigned = u64;
+    type Bytes = [u8; 8];
     fn __rsc_raw(self) -> u64 { self as u64 }
     fn __rsc_from_raw(r: u64) -> i64 { r as i64 }
     fn __rsc_unsigned(r: u64) -> u64 { r }
     fn __rsc_shape() -> u32 { 64 | 256 }
 }
 
+#[cfg(target_pointer_width = "32")]
 impl IntExt for isize {
     type Unsigned = usize;
+    type Bytes = [u8; 4];
+    fn __rsc_raw(self) -> u64 { self as i64 as u64 }
+    fn __rsc_from_raw(r: u64) -> isize { r as isize }
+    fn __rsc_unsigned(r: u64) -> usize { r as usize }
+    fn __rsc_shape() -> u32 { bits_of::<isize>() | 256 }
+}
+
+/// (The 64-bit host build's.)
+#[cfg(target_pointer_width = "64")]
+impl IntExt for isize {
+    type Unsigned = usize;
+    type Bytes = [u8; 8];
     fn __rsc_raw(self) -> u64 { self as i64 as u64 }
     fn __rsc_from_raw(r: u64) -> isize { r as isize }
     fn __rsc_unsigned(r: u64) -> usize { r as usize }
@@ -601,6 +910,7 @@ impl IntExt for isize {
 
 impl IntExt for u8 {
     type Unsigned = u8;
+    type Bytes = [u8; 1];
     fn __rsc_raw(self) -> u64 { self as u64 }
     fn __rsc_from_raw(r: u64) -> u8 { r as u8 }
     fn __rsc_unsigned(r: u64) -> u8 { r as u8 }
@@ -609,6 +919,7 @@ impl IntExt for u8 {
 
 impl IntExt for u16 {
     type Unsigned = u16;
+    type Bytes = [u8; 2];
     fn __rsc_raw(self) -> u64 { self as u64 }
     fn __rsc_from_raw(r: u64) -> u16 { r as u16 }
     fn __rsc_unsigned(r: u64) -> u16 { r as u16 }
@@ -617,6 +928,7 @@ impl IntExt for u16 {
 
 impl IntExt for u32 {
     type Unsigned = u32;
+    type Bytes = [u8; 4];
     fn __rsc_raw(self) -> u64 { self as u64 }
     fn __rsc_from_raw(r: u64) -> u32 { r as u32 }
     fn __rsc_unsigned(r: u64) -> u32 { r as u32 }
@@ -625,14 +937,28 @@ impl IntExt for u32 {
 
 impl IntExt for u64 {
     type Unsigned = u64;
+    type Bytes = [u8; 8];
     fn __rsc_raw(self) -> u64 { self }
     fn __rsc_from_raw(r: u64) -> u64 { r }
     fn __rsc_unsigned(r: u64) -> u64 { r }
     fn __rsc_shape() -> u32 { 64 }
 }
 
+#[cfg(target_pointer_width = "32")]
 impl IntExt for usize {
     type Unsigned = usize;
+    type Bytes = [u8; 4];
+    fn __rsc_raw(self) -> u64 { self as u64 }
+    fn __rsc_from_raw(r: u64) -> usize { r as usize }
+    fn __rsc_unsigned(r: u64) -> usize { r as usize }
+    fn __rsc_shape() -> u32 { bits_of::<usize>() }
+}
+
+/// (The 64-bit host build's.)
+#[cfg(target_pointer_width = "64")]
+impl IntExt for usize {
+    type Unsigned = usize;
+    type Bytes = [u8; 8];
     fn __rsc_raw(self) -> u64 { self as u64 }
     fn __rsc_from_raw(r: u64) -> usize { r as usize }
     fn __rsc_unsigned(r: u64) -> usize { r as usize }
@@ -758,6 +1084,188 @@ pub trait FloatExt: Sized {
     fn is_nan(self) -> bool {
         is_nan_bits(self.__rsc_bits(), Self::__rsc_mant())
     }
+
+    // ---- G84: core's bit-level ones ----
+
+    fn is_sign_negative(self) -> bool {
+        self.__rsc_bits() >> Self::__rsc_mant() >> (if Self::__rsc_mant() == 23 { 8 } else { 11 }) != 0
+    }
+
+    fn is_sign_positive(self) -> bool {
+        !self.is_sign_negative()
+    }
+
+    /// `|self| < inf` (false for NaN), on the bits.
+    fn is_finite(self) -> bool {
+        let (mag, inf) = mag_inf(self.__rsc_bits(), Self::__rsc_mant());
+        mag < inf
+    }
+
+    fn is_infinite(self) -> bool {
+        let (mag, inf) = mag_inf(self.__rsc_bits(), Self::__rsc_mant());
+        mag == inf
+    }
+
+    /// self's magnitude with `sign`'s sign bit (NaNs too).
+    fn copysign(self, sign: Self) -> Self {
+        let m = Self::__rsc_mant();
+        let s = if m == 23 { 0x8000_0000 } else { 0x8000_0000_0000_0000 };
+        Self::__rsc_from_bits((self.__rsc_bits() & !s) | (sign.__rsc_bits() & s))
+    }
+
+    /// core's: the bits as a signed integer, the negatives' flipped but
+    /// the sign (total_key).
+    fn total_cmp(&self, other: &Self) -> Ordering;
+
+    // ---- G84: libm's (musl's on the board, as rustc's calls) ----
+    fn sqrt(self) -> Self;
+    fn cbrt(self) -> Self;
+    fn powf(self, n: Self) -> Self;
+    fn exp(self) -> Self;
+    fn exp2(self) -> Self;
+    fn exp_m1(self) -> Self;
+    fn ln(self) -> Self;
+    fn ln_1p(self) -> Self;
+    fn log2(self) -> Self;
+    fn log10(self) -> Self;
+    fn sin(self) -> Self;
+    fn cos(self) -> Self;
+    fn tan(self) -> Self;
+    fn asin(self) -> Self;
+    fn acos(self) -> Self;
+    fn atan(self) -> Self;
+    fn atan2(self, other: Self) -> Self;
+    fn sinh(self) -> Self;
+    fn cosh(self) -> Self;
+    fn tanh(self) -> Self;
+    fn asinh(self) -> Self;
+    fn acosh(self) -> Self;
+    fn hypot(self, other: Self) -> Self;
+    fn mul_add(self, a: Self, b: Self) -> Self;
+
+    // ---- G84: core's and std's formulas ----
+    fn log(self, base: Self) -> Self;
+    fn atanh(self) -> Self;
+    fn fract(self) -> Self;
+    fn recip(self) -> Self;
+    fn to_degrees(self) -> Self;
+    fn to_radians(self) -> Self;
+    fn div_euclid(self, rhs: Self) -> Self;
+    fn rem_euclid(self, rhs: Self) -> Self;
+    fn clamp(self, min: Self, max: Self) -> Self;
+    fn sin_cos(self) -> (Self, Self);
+}
+
+/// total_cmp's key for the bits (f32's sign-extended).
+fn total_key(b: u64, mant: u32) -> i64 {
+    let x = if mant == 23 { b as u32 as i32 as i64 } else { b as i64 };
+    x ^ (((x >> 63) as u64) >> 1) as i64
+}
+
+/// The magnitude bits and infinity's.
+fn mag_inf(b: u64, mant: u32) -> (u64, u64) {
+    if mant == 23 { (b & 0x7FFF_FFFF, 0x7F80_0000) } else { (b & 0x7FFF_FFFF_FFFF_FFFF, 0x7FF0_0000_0000_0000) }
+}
+
+// G84: the C library's math (contract 3.8 extern fns; musl's libm, in
+// libc.a, on the board).
+extern "C" {
+    #[link_name = "sqrt"]
+    fn c_sqrt(x: f64) -> f64;
+    #[link_name = "sqrtf"]
+    fn c_sqrtf(x: f32) -> f32;
+    #[link_name = "cbrt"]
+    fn c_cbrt(x: f64) -> f64;
+    #[link_name = "cbrtf"]
+    fn c_cbrtf(x: f32) -> f32;
+    #[link_name = "pow"]
+    fn c_pow(x: f64, y: f64) -> f64;
+    #[link_name = "powf"]
+    fn c_powf(x: f32, y: f32) -> f32;
+    #[link_name = "exp"]
+    fn c_exp(x: f64) -> f64;
+    #[link_name = "expf"]
+    fn c_expf(x: f32) -> f32;
+    #[link_name = "exp2"]
+    fn c_exp2(x: f64) -> f64;
+    #[link_name = "exp2f"]
+    fn c_exp2f(x: f32) -> f32;
+    #[link_name = "expm1"]
+    fn c_expm1(x: f64) -> f64;
+    #[link_name = "expm1f"]
+    fn c_expm1f(x: f32) -> f32;
+    #[link_name = "log"]
+    fn c_log(x: f64) -> f64;
+    #[link_name = "logf"]
+    fn c_logf(x: f32) -> f32;
+    #[link_name = "log1p"]
+    fn c_log1p(x: f64) -> f64;
+    #[link_name = "log1pf"]
+    fn c_log1pf(x: f32) -> f32;
+    #[link_name = "log2"]
+    fn c_log2(x: f64) -> f64;
+    #[link_name = "log2f"]
+    fn c_log2f(x: f32) -> f32;
+    #[link_name = "log10"]
+    fn c_log10(x: f64) -> f64;
+    #[link_name = "log10f"]
+    fn c_log10f(x: f32) -> f32;
+    #[link_name = "sin"]
+    fn c_sin(x: f64) -> f64;
+    #[link_name = "sinf"]
+    fn c_sinf(x: f32) -> f32;
+    #[link_name = "cos"]
+    fn c_cos(x: f64) -> f64;
+    #[link_name = "cosf"]
+    fn c_cosf(x: f32) -> f32;
+    #[link_name = "tan"]
+    fn c_tan(x: f64) -> f64;
+    #[link_name = "tanf"]
+    fn c_tanf(x: f32) -> f32;
+    #[link_name = "asin"]
+    fn c_asin(x: f64) -> f64;
+    #[link_name = "asinf"]
+    fn c_asinf(x: f32) -> f32;
+    #[link_name = "acos"]
+    fn c_acos(x: f64) -> f64;
+    #[link_name = "acosf"]
+    fn c_acosf(x: f32) -> f32;
+    #[link_name = "atan"]
+    fn c_atan(x: f64) -> f64;
+    #[link_name = "atanf"]
+    fn c_atanf(x: f32) -> f32;
+    #[link_name = "atan2"]
+    fn c_atan2(y: f64, x: f64) -> f64;
+    #[link_name = "atan2f"]
+    fn c_atan2f(y: f32, x: f32) -> f32;
+    #[link_name = "sinh"]
+    fn c_sinh(x: f64) -> f64;
+    #[link_name = "sinhf"]
+    fn c_sinhf(x: f32) -> f32;
+    #[link_name = "cosh"]
+    fn c_cosh(x: f64) -> f64;
+    #[link_name = "coshf"]
+    fn c_coshf(x: f32) -> f32;
+    #[link_name = "tanh"]
+    fn c_tanh(x: f64) -> f64;
+    #[link_name = "tanhf"]
+    fn c_tanhf(x: f32) -> f32;
+    #[link_name = "asinh"]
+    fn c_asinh(x: f64) -> f64;
+    #[link_name = "asinhf"]
+    fn c_asinhf(x: f32) -> f32;
+    #[link_name = "acosh"]
+    fn c_acosh(x: f64) -> f64;
+    #[link_name = "acoshf"]
+    fn c_acoshf(x: f32) -> f32;
+    #[link_name = "hypot"]
+    fn c_hypot(x: f64, y: f64) -> f64;
+    #[link_name = "hypotf"]
+    fn c_hypotf(x: f32, y: f32) -> f32;
+    #[link_name = "fma"]
+    fn c_fma(x: f64, y: f64, z: f64) -> f64;
+    #[link_name = "fmaf"]
+    fn c_fmaf(x: f32, y: f32, z: f32) -> f32;
 }
 
 /// compiler-rt's __powidf2/__powisf2, which rustc's powi calls: the same
@@ -788,6 +1296,129 @@ impl FloatExt for f64 {
         }
         if n < 0 { 1.0 / r } else { r }
     }
+    fn sqrt(self) -> f64 {
+        unsafe { c_sqrt(self) }
+    }
+    fn cbrt(self) -> f64 {
+        unsafe { c_cbrt(self) }
+    }
+    fn exp(self) -> f64 {
+        unsafe { c_exp(self) }
+    }
+    fn exp2(self) -> f64 {
+        unsafe { c_exp2(self) }
+    }
+    fn exp_m1(self) -> f64 {
+        unsafe { c_expm1(self) }
+    }
+    fn ln(self) -> f64 {
+        unsafe { c_log(self) }
+    }
+    fn ln_1p(self) -> f64 {
+        unsafe { c_log1p(self) }
+    }
+    fn log2(self) -> f64 {
+        unsafe { c_log2(self) }
+    }
+    fn log10(self) -> f64 {
+        unsafe { c_log10(self) }
+    }
+    fn sin(self) -> f64 {
+        unsafe { c_sin(self) }
+    }
+    fn cos(self) -> f64 {
+        unsafe { c_cos(self) }
+    }
+    fn tan(self) -> f64 {
+        unsafe { c_tan(self) }
+    }
+    fn asin(self) -> f64 {
+        unsafe { c_asin(self) }
+    }
+    fn acos(self) -> f64 {
+        unsafe { c_acos(self) }
+    }
+    fn atan(self) -> f64 {
+        unsafe { c_atan(self) }
+    }
+    fn sinh(self) -> f64 {
+        unsafe { c_sinh(self) }
+    }
+    fn cosh(self) -> f64 {
+        unsafe { c_cosh(self) }
+    }
+    fn tanh(self) -> f64 {
+        unsafe { c_tanh(self) }
+    }
+    fn asinh(self) -> f64 {
+        unsafe { c_asinh(self) }
+    }
+    fn acosh(self) -> f64 {
+        unsafe { c_acosh(self) }
+    }
+    fn powf(self, n: f64) -> f64 {
+        unsafe { c_pow(self, n) }
+    }
+    fn atan2(self, other: f64) -> f64 {
+        unsafe { c_atan2(self, other) }
+    }
+    fn hypot(self, other: f64) -> f64 {
+        unsafe { c_hypot(self, other) }
+    }
+    fn mul_add(self, a: f64, b: f64) -> f64 {
+        unsafe { c_fma(self, a, b) }
+    }
+    fn total_cmp(&self, other: &f64) -> Ordering {
+        Ord::cmp(&total_key(self.__rsc_bits(), Self::__rsc_mant()), &total_key(other.__rsc_bits(), Self::__rsc_mant()))
+    }
+    fn sin_cos(self) -> (f64, f64) {
+        (FloatExt::sin(self), FloatExt::cos(self))
+    }
+    fn log(self, base: f64) -> f64 {
+        FloatExt::ln(self) / FloatExt::ln(base)
+    }
+    fn atanh(self) -> f64 {
+        0.5 * FloatExt::ln_1p((2.0 * self) / (1.0 - self))
+    }
+    fn fract(self) -> f64 {
+        self - FloatExt::trunc(self)
+    }
+    fn recip(self) -> f64 {
+        1.0 / self
+    }
+    /// core's `180.0 / consts::PI` (in f64).
+    fn to_degrees(self) -> f64 {
+        self * (180.0f64 / 3.141592653589793f64)
+    }
+    /// core's `consts::PI / 180.0` (in f64).
+    fn to_radians(self) -> f64 {
+        self * (3.141592653589793f64 / 180.0f64)
+    }
+    fn div_euclid(self, rhs: f64) -> f64 {
+        let q = FloatExt::trunc(self / rhs);
+        if self % rhs < 0.0 {
+            return if rhs > 0.0 { q - 1.0 } else { q + 1.0 };
+        }
+        q
+    }
+    fn rem_euclid(self, rhs: f64) -> f64 {
+        let r = self % rhs;
+        if r < 0.0 { r + FloatExt::abs(rhs) } else { r }
+    }
+    /// core's assert (its message; std-lite's location) and compares.
+    fn clamp(self, min: f64, max: f64) -> f64 {
+        if !(min <= max) {
+            panic!("min > max, or either was NaN. min = {:?}, max = {:?}", min, max)
+        }
+        let mut x = self;
+        if x < min {
+            x = min;
+        }
+        if x > max {
+            x = max;
+        }
+        x
+    }
 }
 
 impl FloatExt for f32 {
@@ -816,6 +1447,631 @@ impl FloatExt for f32 {
             a *= a;
         }
         if n < 0 { 1.0 / r } else { r }
+    }
+    fn sqrt(self) -> f32 {
+        unsafe { c_sqrtf(self) }
+    }
+    fn cbrt(self) -> f32 {
+        unsafe { c_cbrtf(self) }
+    }
+    fn exp(self) -> f32 {
+        unsafe { c_expf(self) }
+    }
+    fn exp2(self) -> f32 {
+        unsafe { c_exp2f(self) }
+    }
+    fn exp_m1(self) -> f32 {
+        unsafe { c_expm1f(self) }
+    }
+    fn ln(self) -> f32 {
+        unsafe { c_logf(self) }
+    }
+    fn ln_1p(self) -> f32 {
+        unsafe { c_log1pf(self) }
+    }
+    fn log2(self) -> f32 {
+        unsafe { c_log2f(self) }
+    }
+    fn log10(self) -> f32 {
+        unsafe { c_log10f(self) }
+    }
+    fn sin(self) -> f32 {
+        unsafe { c_sinf(self) }
+    }
+    fn cos(self) -> f32 {
+        unsafe { c_cosf(self) }
+    }
+    fn tan(self) -> f32 {
+        unsafe { c_tanf(self) }
+    }
+    fn asin(self) -> f32 {
+        unsafe { c_asinf(self) }
+    }
+    fn acos(self) -> f32 {
+        unsafe { c_acosf(self) }
+    }
+    fn atan(self) -> f32 {
+        unsafe { c_atanf(self) }
+    }
+    fn sinh(self) -> f32 {
+        unsafe { c_sinhf(self) }
+    }
+    fn cosh(self) -> f32 {
+        unsafe { c_coshf(self) }
+    }
+    fn tanh(self) -> f32 {
+        unsafe { c_tanhf(self) }
+    }
+    fn asinh(self) -> f32 {
+        unsafe { c_asinhf(self) }
+    }
+    fn acosh(self) -> f32 {
+        unsafe { c_acoshf(self) }
+    }
+    fn powf(self, n: f32) -> f32 {
+        unsafe { c_powf(self, n) }
+    }
+    fn atan2(self, other: f32) -> f32 {
+        unsafe { c_atan2f(self, other) }
+    }
+    fn hypot(self, other: f32) -> f32 {
+        unsafe { c_hypotf(self, other) }
+    }
+    fn mul_add(self, a: f32, b: f32) -> f32 {
+        unsafe { c_fmaf(self, a, b) }
+    }
+    fn total_cmp(&self, other: &f32) -> Ordering {
+        Ord::cmp(&total_key(self.__rsc_bits(), Self::__rsc_mant()), &total_key(other.__rsc_bits(), Self::__rsc_mant()))
+    }
+    fn sin_cos(self) -> (f32, f32) {
+        (FloatExt::sin(self), FloatExt::cos(self))
+    }
+    fn log(self, base: f32) -> f32 {
+        FloatExt::ln(self) / FloatExt::ln(base)
+    }
+    fn atanh(self) -> f32 {
+        0.5 * FloatExt::ln_1p((2.0 * self) / (1.0 - self))
+    }
+    fn fract(self) -> f32 {
+        self - FloatExt::trunc(self)
+    }
+    fn recip(self) -> f32 {
+        1.0 / self
+    }
+    /// core's literal (no double rounding).
+    fn to_degrees(self) -> f32 {
+        self * 57.2957795130823208767981548141051703f32
+    }
+    /// core's `consts::PI / 180.0` (in f32).
+    fn to_radians(self) -> f32 {
+        self * (3.14159265358979323846264338327950288f32 / 180.0f32)
+    }
+    fn div_euclid(self, rhs: f32) -> f32 {
+        let q = FloatExt::trunc(self / rhs);
+        if self % rhs < 0.0 {
+            return if rhs > 0.0 { q - 1.0 } else { q + 1.0 };
+        }
+        q
+    }
+    fn rem_euclid(self, rhs: f32) -> f32 {
+        let r = self % rhs;
+        if r < 0.0 { r + FloatExt::abs(rhs) } else { r }
+    }
+    /// core's assert (its message; std-lite's location) and compares.
+    fn clamp(self, min: f32, max: f32) -> f32 {
+        if !(min <= max) {
+            panic!("min > max, or either was NaN. min = {:?}, max = {:?}", min, max)
+        }
+        let mut x = self;
+        if x < min {
+            x = min;
+        }
+        if x > max {
+            x = max;
+        }
+        x
+    }
+}
+
+// ---- G85: TryFrom between the integers (the lossless pairs are From's,
+// through core's blanket TryFrom) ----
+
+/// core's: out of range, below (NegOverflow) or above (PosOverflow).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TryFromIntError(IntErrorKind);
+
+impl fmt::Display for TryFromIntError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.pad("out of range integral type conversion attempted")
+    }
+}
+
+/// For `?` from an Infallible conversion (core's: `x` can't exist).
+impl super::convert::From<super::convert::Infallible> for TryFromIntError {
+    fn from(x: super::convert::Infallible) -> TryFromIntError {
+        match x {}
+    }
+}
+
+/// `v` as B if B holds it: a negative only in a signed B down to its MIN.
+fn try_int<A: IntExt, B: IntExt>(v: A) -> Result<B, TryFromIntError> {
+    let (sa, sb) = (A::__rsc_shape(), B::__rsc_shape());
+    let r = v.__rsc_raw();
+    if sa >= 256 && neg(r) {
+        if sb >= 256 && (r as i64) >= (min_raw(sb) as i64) {
+            return Ok(B::__rsc_from_raw(r));
+        }
+        return Err(TryFromIntError(IntErrorKind::NegOverflow));
+    }
+    if r <= max_raw(sb) { Ok(B::__rsc_from_raw(r)) } else { Err(TryFromIntError(IntErrorKind::PosOverflow)) }
+}
+
+impl super::convert::TryFrom<i8> for u8 {
+    type Error = TryFromIntError;
+    fn try_from(v: i8) -> Result<u8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i8> for u16 {
+    type Error = TryFromIntError;
+    fn try_from(v: i8) -> Result<u16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i8> for u32 {
+    type Error = TryFromIntError;
+    fn try_from(v: i8) -> Result<u32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i8> for u64 {
+    type Error = TryFromIntError;
+    fn try_from(v: i8) -> Result<u64, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i8> for usize {
+    type Error = TryFromIntError;
+    fn try_from(v: i8) -> Result<usize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i16> for i8 {
+    type Error = TryFromIntError;
+    fn try_from(v: i16) -> Result<i8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i16> for u8 {
+    type Error = TryFromIntError;
+    fn try_from(v: i16) -> Result<u8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i16> for u16 {
+    type Error = TryFromIntError;
+    fn try_from(v: i16) -> Result<u16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i16> for u32 {
+    type Error = TryFromIntError;
+    fn try_from(v: i16) -> Result<u32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i16> for u64 {
+    type Error = TryFromIntError;
+    fn try_from(v: i16) -> Result<u64, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i16> for usize {
+    type Error = TryFromIntError;
+    fn try_from(v: i16) -> Result<usize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i32> for i8 {
+    type Error = TryFromIntError;
+    fn try_from(v: i32) -> Result<i8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i32> for i16 {
+    type Error = TryFromIntError;
+    fn try_from(v: i32) -> Result<i16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i32> for isize {
+    type Error = TryFromIntError;
+    fn try_from(v: i32) -> Result<isize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i32> for u8 {
+    type Error = TryFromIntError;
+    fn try_from(v: i32) -> Result<u8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i32> for u16 {
+    type Error = TryFromIntError;
+    fn try_from(v: i32) -> Result<u16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i32> for u32 {
+    type Error = TryFromIntError;
+    fn try_from(v: i32) -> Result<u32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i32> for u64 {
+    type Error = TryFromIntError;
+    fn try_from(v: i32) -> Result<u64, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i32> for usize {
+    type Error = TryFromIntError;
+    fn try_from(v: i32) -> Result<usize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i64> for i8 {
+    type Error = TryFromIntError;
+    fn try_from(v: i64) -> Result<i8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i64> for i16 {
+    type Error = TryFromIntError;
+    fn try_from(v: i64) -> Result<i16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i64> for i32 {
+    type Error = TryFromIntError;
+    fn try_from(v: i64) -> Result<i32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i64> for isize {
+    type Error = TryFromIntError;
+    fn try_from(v: i64) -> Result<isize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i64> for u8 {
+    type Error = TryFromIntError;
+    fn try_from(v: i64) -> Result<u8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i64> for u16 {
+    type Error = TryFromIntError;
+    fn try_from(v: i64) -> Result<u16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i64> for u32 {
+    type Error = TryFromIntError;
+    fn try_from(v: i64) -> Result<u32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i64> for u64 {
+    type Error = TryFromIntError;
+    fn try_from(v: i64) -> Result<u64, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i64> for usize {
+    type Error = TryFromIntError;
+    fn try_from(v: i64) -> Result<usize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<isize> for i8 {
+    type Error = TryFromIntError;
+    fn try_from(v: isize) -> Result<i8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<isize> for i16 {
+    type Error = TryFromIntError;
+    fn try_from(v: isize) -> Result<i16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<isize> for i32 {
+    type Error = TryFromIntError;
+    fn try_from(v: isize) -> Result<i32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<isize> for i64 {
+    type Error = TryFromIntError;
+    fn try_from(v: isize) -> Result<i64, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<isize> for u8 {
+    type Error = TryFromIntError;
+    fn try_from(v: isize) -> Result<u8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<isize> for u16 {
+    type Error = TryFromIntError;
+    fn try_from(v: isize) -> Result<u16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<isize> for u32 {
+    type Error = TryFromIntError;
+    fn try_from(v: isize) -> Result<u32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<isize> for u64 {
+    type Error = TryFromIntError;
+    fn try_from(v: isize) -> Result<u64, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<isize> for usize {
+    type Error = TryFromIntError;
+    fn try_from(v: isize) -> Result<usize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u8> for i8 {
+    type Error = TryFromIntError;
+    fn try_from(v: u8) -> Result<i8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u16> for i8 {
+    type Error = TryFromIntError;
+    fn try_from(v: u16) -> Result<i8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u16> for i16 {
+    type Error = TryFromIntError;
+    fn try_from(v: u16) -> Result<i16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u16> for isize {
+    type Error = TryFromIntError;
+    fn try_from(v: u16) -> Result<isize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u16> for u8 {
+    type Error = TryFromIntError;
+    fn try_from(v: u16) -> Result<u8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u32> for i8 {
+    type Error = TryFromIntError;
+    fn try_from(v: u32) -> Result<i8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u32> for i16 {
+    type Error = TryFromIntError;
+    fn try_from(v: u32) -> Result<i16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u32> for i32 {
+    type Error = TryFromIntError;
+    fn try_from(v: u32) -> Result<i32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u32> for isize {
+    type Error = TryFromIntError;
+    fn try_from(v: u32) -> Result<isize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u32> for u8 {
+    type Error = TryFromIntError;
+    fn try_from(v: u32) -> Result<u8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u32> for u16 {
+    type Error = TryFromIntError;
+    fn try_from(v: u32) -> Result<u16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u32> for usize {
+    type Error = TryFromIntError;
+    fn try_from(v: u32) -> Result<usize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u64> for i8 {
+    type Error = TryFromIntError;
+    fn try_from(v: u64) -> Result<i8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u64> for i16 {
+    type Error = TryFromIntError;
+    fn try_from(v: u64) -> Result<i16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u64> for i32 {
+    type Error = TryFromIntError;
+    fn try_from(v: u64) -> Result<i32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u64> for i64 {
+    type Error = TryFromIntError;
+    fn try_from(v: u64) -> Result<i64, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u64> for isize {
+    type Error = TryFromIntError;
+    fn try_from(v: u64) -> Result<isize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u64> for u8 {
+    type Error = TryFromIntError;
+    fn try_from(v: u64) -> Result<u8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u64> for u16 {
+    type Error = TryFromIntError;
+    fn try_from(v: u64) -> Result<u16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u64> for u32 {
+    type Error = TryFromIntError;
+    fn try_from(v: u64) -> Result<u32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u64> for usize {
+    type Error = TryFromIntError;
+    fn try_from(v: u64) -> Result<usize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<usize> for i8 {
+    type Error = TryFromIntError;
+    fn try_from(v: usize) -> Result<i8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<usize> for i16 {
+    type Error = TryFromIntError;
+    fn try_from(v: usize) -> Result<i16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<usize> for i32 {
+    type Error = TryFromIntError;
+    fn try_from(v: usize) -> Result<i32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<usize> for i64 {
+    type Error = TryFromIntError;
+    fn try_from(v: usize) -> Result<i64, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<usize> for isize {
+    type Error = TryFromIntError;
+    fn try_from(v: usize) -> Result<isize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<usize> for u8 {
+    type Error = TryFromIntError;
+    fn try_from(v: usize) -> Result<u8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<usize> for u16 {
+    type Error = TryFromIntError;
+    fn try_from(v: usize) -> Result<u16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<usize> for u32 {
+    type Error = TryFromIntError;
+    fn try_from(v: usize) -> Result<u32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<usize> for u64 {
+    type Error = TryFromIntError;
+    fn try_from(v: usize) -> Result<u64, TryFromIntError> {
+        try_int(v)
     }
 }
 

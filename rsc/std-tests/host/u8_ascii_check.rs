@@ -81,5 +81,15 @@ fn main() {
         }
     }
     println!("from_str_radix: {} cases", m);
+    // str's make_ascii_* (in place, through the bytes)
+    for t in ["", "a", "Hello, Wörld!", "ß ǅ Σ x", "🦀crab", "MiXeD 123"] {
+        let (mut a, mut b) = (String::from(t), String::from(t));
+        stdlite::str::StrExt::make_ascii_uppercase(a.as_mut_str());
+        b.make_ascii_uppercase();
+        assert_eq!(a, b);
+        stdlite::str::StrExt::make_ascii_lowercase(a.as_mut_str());
+        b.make_ascii_lowercase();
+        assert_eq!(a, b, "{:?}", t);
+    }
     println!("u8_ascii_check: {} bytes", n);
 }
