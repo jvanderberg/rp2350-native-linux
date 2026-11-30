@@ -440,7 +440,7 @@ needs. It stays valid Rust, so the same source builds with rustc and libc.
   over a `*const u8`, `getpid` as a value only), so the oracle needs no
   helper. The driver test links a `.c`.
 
-### 3.9 Minimal const generics (G3: S; B and C audit) (draft 2026-11-29: freezes when B and C report their audits)
+### 3.9 Minimal const generics (G3: S; B and C audit) (frozen 2026-11-29, after B's and C's audits)
 
 Added so that std can write `impl<T, const N: usize> Tr for [T; N]`:
 `Vec/VecDeque/HashMap/BTreeMap::from([..])`, `Hash` for arrays,
@@ -457,15 +457,30 @@ Added so that std can write `impl<T, const N: usize> Tr for [T; N]`:
   `Array(!, n)` in that slot, and `subst` of `Array(x, LENP + i)` reads
   args[i]'s length. `match_ty`/`impl_at` bind const params by matching,
   before any infer vars are made (an array length is never an infer var).
-- **The invariant (everyone):** a marker length never reaches layout,
-  codegen or rmeta; mono substitutes it first, and mono asserts it. Inside a
+- **The invariant (everyone):** a marker length never reaches layout or
+  codegen; mono substitutes it first. std.rmeta carries markers as they are
+  in generic signatures and bodies (a length is a LEB u32, so they
+  round-trip), so user crates can mono them. The assert is in `Tcx::subst`'s
+  Array arm (S): `args[i]` must be a carrier `Array(!, n)` with `n < LENP`.
+  C adds `debug_assert!(n < LENP)` in layout's Array arm as a backstop. Inside a
   generic body, the IR build must not fold a marker length (`len_of`,
   bounds checks, `for` over an array, index folding); it uses
   `Rvalue::Len`, which codegen sizes after mono. Symbols differ per N
   through the carrier.
-- **Audits:** B checks that borrowck (places.rs, elab.rs) never sizes a
-  marker length, and C that ir/validate.rs doesn't. Each reports "nothing"
-  or the guard needed.
+- **Audit results (B, C):**
+  - Sema rejects, as "unsupported", any by-value array pattern or slice
+    pattern on a `[T; N]` with a marker length (`let [a, ..] = arr`): drop
+    elaboration would unroll a partial move over N elements, and validate
+    checks ConstIndex lengths. rustc rejects slice patterns there too
+    (E0730). std's impls iterate instead.
+  - B adds a backstop at elab.rs's partly-moved-array arm (`n >= LENP`
+    gives the existing "elaboration incomplete" error; ~30 B).
+  - ir/validate.rs's `substs_to` (debug builds only, 0 B): an Array length
+    matches a marker when `args[k - LENP]` is a carrier with that length
+    (S, with G3). Its Subslice and Repeat checks need nothing.
+  - Nothing else in borrowck, codegen or rmeta reads a pre-mono length.
+    Instances are keyed by `(f, args)`, so `[T; 3]` and `[T; 4]` get their
+    own symbols; a carrier laid out by mistake is a ZST.
 - **Known limits:** two-way inference through a const param is E0282 (a
   false reject, rare in std-style impls). Overlap between `impl for [T; N]`
   and `impl for [u8; 4]` isn't checked (a missed error).
