@@ -28,7 +28,7 @@ fn main() {
     println!("{:?}", std::iter::empty::<i32>().max_by(|a, b| a.cmp(b)));
 
     let a = [1, 2, 3];
-    // (rsc gap: `(1..4).eq(..)` is E0034, Range being PartialEq too, where
+    // (G116: `(1..4).eq(..)` is E0034, Range being PartialEq too, where
     // rustc takes Iterator::eq at the by-value step; called by path here)
     println!("{} {} {}", a.iter().eq([1, 2, 3].iter()), a.iter().eq(a[..2].iter()), Iterator::eq(1..4, a.iter().copied()));
     println!("{} {} {} {}", a.iter().lt([1, 2, 4].iter()), a.iter().le(a.iter()), a.iter().gt([1, 2].iter()), [1].iter().ge([2].iter()));
