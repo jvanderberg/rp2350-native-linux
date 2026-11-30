@@ -2678,3 +2678,12 @@ fn for_mut_ref_beside_blanket() {
         assert!(codes(src).is_empty(), "{}: {:?}", src, codes(src));
     }
 }
+
+/// G101: a method's candidate whose impl bound fails at a parameter only
+/// that bound fixes (`V: Bor<[T]>` at `St`) is no candidate: no E0034.
+#[test]
+fn bound_fixed_param_cands() {
+    let src = "trait Bor<B: ?Sized> { fn bor(&self) -> &B; }\nstruct St; struct Ve(u8);\nimpl Bor<str> for St { fn bor(&self) -> &str { \"x\" } }\nimpl Bor<[u8]> for Ve { fn bor(&self) -> &[u8] { &[] } }\ntrait A { fn f(&self) -> usize; }\ntrait B<T> { fn f(&self) -> usize; }\nimpl<S: Bor<str>> A for [S] { fn f(&self) -> usize { 1 } }\nimpl<T: Copy, V: Bor<[T]>> B<T> for [V] { fn f(&self) -> usize { 2 } }\nfn main() { let s: &[St] = &[St]; let v: &[Ve] = &[Ve(1)]; s.f(); v.f(); }";
+    assert!(codes(src).is_empty(), "{:?}", codes(src));
+}
+
