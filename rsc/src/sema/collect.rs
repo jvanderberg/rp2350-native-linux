@@ -2030,6 +2030,8 @@ impl Sema {
         bounds.extend(tbounds);
         let tname = String::from(self.sy.str(self.traits[t as usize].name));
         let pre = cat(&[prefix, &tname, "."]);
+        // G154: the trait's lifetimes, numbered first in its methods'
+        let il = self.impl_lts(ast, td.generics, None, self_t, tsc, file, pend);
         for &sub in ast.list(td.items) {
             let si = ast[sub];
             let name = si.name.unwrap_or(sym::UNDERSCORE);
@@ -2046,7 +2048,7 @@ impl Sema {
                     let idx = self.traits[t as usize].items.len() as u32;
                     self.traits[t as usize].items.push(TraitItem { name, decl: f, has_default, self_kind, sized: self_sized(ast, ast[fd].generics, &self.sy) });
                     self.trait_decls.insert(f, (t, idx));
-                    pend.fns.push(PendFn { it: sub, f, sc: tsc, self_ty: Some(self_t), il: None, ig: (1 + n, tcopy | scopy), bounds: bounds.clone(), decl: true });
+                    pend.fns.push(PendFn { it: sub, f, sc: tsc, self_ty: Some(self_t), il, ig: (1 + n, tcopy | scopy), bounds: bounds.clone(), decl: true });
                 }
                 ItemKind::TypeAlias(_) => {}
                 // G82: its declaration a fn (`T::N` in a generic body calls
@@ -2188,7 +2190,7 @@ impl Sema {
         let nitems = self.traits[tr as usize].items.len();
         let mut methods: Vec<Option<FnId>> = alloc::vec![None; nitems];
         let mut own: Vec<(usize, ConstId)> = Vec::new();
-        let il = self.impl_lts(ast, im.generics, im.self_ty, self_ty, isc, file, pend);
+        let il = self.impl_lts(ast, im.generics, Some(im.self_ty), self_ty, isc, file, pend);
         if let Some(i) = il {
             for &sub in ast.list(im.items) {
                 if let (ItemKind::TypeAlias(ta), Some(n)) = (ast[sub].kind, ast[sub].name) {
@@ -2404,7 +2406,7 @@ impl Sema {
         };
         let tname = String::from(self.sy.str(self.tcx.adt(adt).name));
         let pre = cat(&[prefix, &tname, "."]);
-        let il = self.impl_lts(ast, im.generics, im.self_ty, self_ty, sc, file, pend);
+        let il = self.impl_lts(ast, im.generics, Some(im.self_ty), self_ty, sc, file, pend);
         for &sub in ast.list(im.items) {
             let si = ast[sub];
             let name = si.name.unwrap_or(sym::UNDERSCORE);
@@ -2981,14 +2983,17 @@ impl Sema {
     }
 
     /// The lifetimes of an impl (`impl<'a> Parser<'a>`, `impl Parser<'_>`),
-    /// for its methods' signatures; None if it has none.
+    /// for its methods' signatures; None if it has none. G154: a trait's
+    /// too (`trait FromSlice<'a>`), with no self type (`ast_self` None).
     #[allow(clippy::too_many_arguments)]
-    fn impl_lts(&mut self, ast: &Ast, g: Option<ast::GenericsId>, ast_self: ast::TyId, self_ty: TyId, sc: ScopeId, file: FileId, pend: &mut Pending) -> Option<u32> {
+    fn impl_lts(&mut self, ast: &Ast, g: Option<ast::GenericsId>, ast_self: Option<ast::TyId>, self_ty: TyId, sc: ScopeId, file: FileId, pend: &mut Pending) -> Option<u32> {
         let mut names = Vec::new();
         let bounds = self.lt_params(ast, g, &mut names, file);
         let tbounds = self.type_outlives(ast, g, &names, sc, file);
         let mut cx = Lts { names: &names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Input, self_slots: &[], assoc: &[] };
-        self.lt_walk(ast, ast_self, self_ty, &mut cx, file);
+        if let Some(a) = ast_self {
+            self.lt_walk(ast, a, self_ty, &mut cx, file);
+        }
         if cx.count == 0 && cx.refs.is_empty() && tbounds.is_empty() {
             return None;
         }
