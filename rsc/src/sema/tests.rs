@@ -172,6 +172,19 @@ fn rs_user_main() -> i32 {
     assert_eq!(got, want, "got:\n{}", got);
 }
 
+/// G120: an impl whose bound fails at the known trait arguments is no
+/// candidate for a projection (core's blanket TryFrom beside `i8:
+/// TryFrom<u8>`; a user crate can't write the pair, rustc's E0119).
+#[test]
+fn projection_prunes_failing_blanket() {
+    let src = "trait Tf<T>: Sized { type E; fn tf(v: T) -> Result<Self, Self::E>; }
+        impl<T, U: Into<T>> Tf<U> for T { type E = (); fn tf(v: U) -> Result<T, ()> { Ok(v.into()) } }
+        impl Tf<u8> for i8 { type E = u32; fn tf(v: u8) -> Result<i8, u32> { if v < 128 { Ok(v as i8) } else { Err(v as u32) } } }
+        fn main() { let a = i8::tf(200u8); let b: Result<i8, u32> = a; let c = u32::tf(7u8); let d: Result<u32, ()> = c; let _ = (b, d); }";
+    let (c, d) = run(src);
+    assert!(c.is_some(), "{}", show(&d));
+}
+
 /// G112: diagnostics name the formatter `Formatter`, not rsrt.h's `rs_formatter`.
 #[test]
 fn formatter_named_in_diagnostics() {

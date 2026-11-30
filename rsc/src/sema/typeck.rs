@@ -1946,7 +1946,8 @@ impl<'a> Ck<'a> {
         // beside a type's own, or beside a parameter's bound)
         if !self.inf.has_vars(&self.s.tcx, t) {
             let t = self.inf.resolve(&mut self.s.tcx, t, t);
-            v.retain(|&i| !self.s.impl_fails(i, t, &self.env, self.copy));
+            let known: Vec<Option<TyId>> = args.iter().map(|&a| (!self.inf.has_vars(&self.s.tcx, a)).then(|| self.inf.resolve(&mut self.s.tcx, a, a))).collect();
+            v.retain(|&i| !self.s.impl_fails_at(i, t, &known, &self.env, self.copy));
         } else if !is_var(self.sh(t)) {
             // `Vec<{integer}>`: a blanket `impl<I: Iterator> .. for I`
             // can't apply when no impl of its bound's trait may be for

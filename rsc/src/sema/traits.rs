@@ -399,9 +399,20 @@ impl Sema {
     /// the self type, fails (at any associated types: `impl<I: It> It for
     /// &mut I`'s `I: It<Item = _>` at `&mut Acc`).
     pub fn impl_fails(&mut self, i: usize, ty: TyId, env: &[Bound], copy: u64) -> bool {
+        self.impl_fails_at(i, ty, &[], env, copy)
+    }
+
+    /// `impl_fails`, with the trait arguments known (None: not yet) bound
+    /// too (G120: `impl<T, U: Into<T>> Tf<U> for T` at `i8: Tf<u8>`).
+    pub fn impl_fails_at(&mut self, i: usize, ty: TyId, args: &[Option<TyId>], env: &[Bound], copy: u64) -> bool {
         let mut binds = alloc::vec![None; self.impls[i].generics as usize];
         if !match_ty(&self.tcx, self.impls[i].self_ty, ty, &mut binds) {
             return true;
+        }
+        for (&p, a) in self.impls[i].trait_args.iter().zip(args) {
+            if a.is_some_and(|a| !match_ty(&self.tcx, p, a, &mut binds)) {
+                return true;
+            }
         }
         let iargs: Vec<TyId> = binds.iter().enumerate().map(|(k, b)| b.unwrap_or_else(|| self.tcx.intern(TyKind::Param(HOLE + k as u32)))).collect();
         for b in self.impls[i].bounds.clone() {
