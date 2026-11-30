@@ -165,12 +165,15 @@ fn decode_error_kind(errno: i32) -> ErrorKind {
     }
 }
 
-/// rustc's three reprs that std-lite makes (no `Error::new`: it takes a
-/// `dyn Error`).
+/// rustc's reprs. G156's Custom (error.rs's `Error::new` and `other`)
+/// keeps the boxed error's Display, Debug and `{:#?}` text, rendered when
+/// it is made: the host build has no `Box<dyn Error>` (error.rs).
 enum Repr {
     Os(i32),
     Simple(ErrorKind),
     Message(ErrorKind, &'static str),
+    #[allow(dead_code)] // (made only by error.rs, which the host build hasn't)
+    Custom(ErrorKind, String, String, String),
 }
 
 pub struct Error {
@@ -194,11 +197,19 @@ impl Error {
             Repr::Os(c) => decode_error_kind(c),
             Repr::Simple(k) => k,
             Repr::Message(k, _) => k,
+            Repr::Custom(k, _, _, _) => k,
         }
     }
 
     pub(crate) fn msg(kind: ErrorKind, message: &'static str) -> Error {
         Error { repr: Repr::Message(kind, message) }
+    }
+
+    /// G156: error.rs's `new`, the inner error's Display, Debug and
+    /// alternate Debug.
+    #[allow(dead_code)]
+    pub(crate) fn custom(kind: ErrorKind, display: String, debug: String, pretty: String) -> Error {
+        Error { repr: Repr::Custom(kind, display, debug, pretty) }
     }
 }
 
@@ -225,21 +236,35 @@ impl From<ErrorKind> for Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.repr {
-            Repr::Os(c) => write!(f, "{} (os error {})", os_message(c), c),
+        match &self.repr {
+            Repr::Os(c) => write!(f, "{} (os error {})", os_message(*c), c),
             Repr::Simple(k) => f.write_str(k.as_str()),
             Repr::Message(_, m) => f.write_str(m),
+            // the inner error's (a StringError's pads, as here)
+            Repr::Custom(_, d, _, _) => f.pad(d.as_str()),
         }
     }
 }
 
 impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.repr {
-            Repr::Os(c) => write!(f, "Os {{ code: {}, kind: {:?}, message: {:?} }}", c, decode_error_kind(c), os_message(c)),
+        match &self.repr {
+            Repr::Os(c) => write!(f, "Os {{ code: {}, kind: {:?}, message: {:?} }}", c, decode_error_kind(*c), os_message(*c)),
             Repr::Simple(k) => write!(f, "Kind({:?})", k),
             Repr::Message(k, m) => write!(f, "Error {{ kind: {:?}, message: {:?} }}", k, m),
+            // rustc's derived `Custom { kind, error }`, the error as rendered
+            Repr::Custom(k, _, d, p) => f.debug_struct("Custom").field("kind", k).field("error", &Rendered(d.as_str(), p.as_str())).finish(),
         }
+    }
+}
+
+/// A Custom error's Debug text: `{:?}`'s, or `{:#?}`'s (indented by the
+/// struct's PadAdapter, as the error's own would be).
+struct Rendered<'a>(&'a str, &'a str);
+
+impl<'a> fmt::Debug for Rendered<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if f.alternate() { self.1 } else { self.0 })
     }
 }
 

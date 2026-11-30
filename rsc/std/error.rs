@@ -13,7 +13,8 @@
 //! BorrowError, BorrowMutError: E0277).
 
 use super::boxed::Box;
-use super::convert::From;
+use super::convert::{From, Into};
+use super::io::ErrorKind;
 use super::fmt;
 use super::option::Option::{self, None};
 use super::string::String;
@@ -61,6 +62,23 @@ impl<'a, 'b> From<&'b str> for Box<dyn Error + 'a> {
     fn from(err: &'b str) -> Box<dyn Error + 'a> {
         Box::new(StringError(String::from(err)))
     }
+}
+
+/// G156: io::Error's `new` and `other` (std's Custom repr; here io.rs's
+/// keeps the error's rendered text, so not `get_ref`, `into_inner` or the
+/// inner error's `source()`).
+impl super::io::Error {
+    pub fn new<E: Into<Box<dyn Error + Send + Sync>>>(kind: ErrorKind, error: E) -> super::io::Error {
+        custom(kind, error.into())
+    }
+
+    pub fn other<E: Into<Box<dyn Error + Send + Sync>>>(error: E) -> super::io::Error {
+        custom(ErrorKind::Other, error.into())
+    }
+}
+
+fn custom(kind: ErrorKind, e: Box<dyn Error + Send + Sync>) -> super::io::Error {
+    super::io::Error::custom(kind, format!("{}", e), format!("{:?}", e), format!("{:#?}", e))
 }
 
 // Error for std's usual `?` sources: empty impls, a header each.
