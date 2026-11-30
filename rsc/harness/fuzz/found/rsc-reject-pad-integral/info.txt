@@ -1,0 +1,9 @@
+class: rsc-reject (std gap; rustc accepts)
+signature: error[E0599]: no method named `pad_integral` found for `&mut Formatter`
+head: d4cd7ebe (plan batch 9b)
+area: std-lite fmt.rs: Formatter has pad, width, precision, the flags,
+  debug_tuple/debug_struct, but no pad_integral
+
+rustc 1.97.1 prints: [ff] [      ff] [0xff] [0x000000ff] [+3]
+Found by hand while probing the Formatter API for G147's generator shapes;
+gen.py doesn't generate pad_integral.
