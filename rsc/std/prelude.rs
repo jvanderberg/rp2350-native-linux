@@ -9,6 +9,6 @@ pub use super::option::Option::{self, None, Some};
 pub use super::ptr::PtrExt;
 pub use super::result::Result::{self, Err, Ok};
 pub use super::slice::{SliceCloneExt, SliceConcatExt, SliceCopyExt, SliceEqExt, SliceExt, SliceOrdExt, SlicePartialOrdExt, StrJoinExt};
-pub use super::str::{CharExt, StrExt, U8Ext};
+pub use super::str::{CharExt, SliceAsciiExt, StrExt, U8Ext};
 pub use super::string::{String, ToString};
 pub use super::vec::Vec;

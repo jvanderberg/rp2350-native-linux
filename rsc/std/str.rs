@@ -6,7 +6,9 @@ use super::result::Result;
 use super::fmt;
 use super::intrinsics::{char_from_u32_unchecked, str_from_utf8_unchecked};
 use super::iter::{DoubleEndedIterator, ExactSizeIterator, Iterator};
+use super::slice::SliceCloneExt;
 use super::string::String;
+use super::vec::Vec;
 
 /// A type parsed from a string (`str::parse`); the integers' are in
 /// std::num.
@@ -1129,10 +1131,14 @@ pub trait U8Ext {
     fn is_ascii_digit(&self) -> bool;
     fn is_ascii_hexdigit(&self) -> bool;
     fn is_ascii_punctuation(&self) -> bool;
+    fn is_ascii_graphic(&self) -> bool;
     fn is_ascii_whitespace(&self) -> bool;
+    fn is_ascii_control(&self) -> bool;
     fn to_ascii_uppercase(&self) -> u8;
     fn to_ascii_lowercase(&self) -> u8;
     fn eq_ignore_ascii_case(&self, other: &u8) -> bool;
+    fn make_ascii_uppercase(&mut self);
+    fn make_ascii_lowercase(&mut self);
 }
 
 impl U8Ext for u8 {
@@ -1168,8 +1174,16 @@ impl U8Ext for u8 {
         CharExt::is_ascii_punctuation(&(*self as char))
     }
 
+    fn is_ascii_graphic(&self) -> bool {
+        CharExt::is_ascii_graphic(&(*self as char))
+    }
+
     fn is_ascii_whitespace(&self) -> bool {
         CharExt::is_ascii_whitespace(&(*self as char))
+    }
+
+    fn is_ascii_control(&self) -> bool {
+        CharExt::is_ascii_control(&(*self as char))
     }
 
     fn to_ascii_uppercase(&self) -> u8 {
@@ -1182,6 +1196,80 @@ impl U8Ext for u8 {
 
     fn eq_ignore_ascii_case(&self, other: &u8) -> bool {
         U8Ext::to_ascii_lowercase(self) == U8Ext::to_ascii_lowercase(other)
+    }
+
+    fn make_ascii_uppercase(&mut self) {
+        *self = U8Ext::to_ascii_uppercase(self);
+    }
+
+    fn make_ascii_lowercase(&mut self) {
+        *self = U8Ext::to_ascii_lowercase(self);
+    }
+}
+
+/// G37: [u8]'s ASCII methods (core's are inherent), u8's byte by byte;
+/// the copies are core's (`to_vec`, then mapped in place).
+pub trait SliceAsciiExt {
+    fn is_ascii(&self) -> bool;
+    fn eq_ignore_ascii_case(&self, other: &[u8]) -> bool;
+    fn to_ascii_uppercase(&self) -> Vec<u8>;
+    fn to_ascii_lowercase(&self) -> Vec<u8>;
+    fn make_ascii_uppercase(&mut self);
+    fn make_ascii_lowercase(&mut self);
+}
+
+impl SliceAsciiExt for [u8] {
+    fn is_ascii(&self) -> bool {
+        let mut i = 0;
+        while i < self.len() {
+            if self[i] >= 0x80 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    fn eq_ignore_ascii_case(&self, other: &[u8]) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < self.len() {
+            if !U8Ext::eq_ignore_ascii_case(&self[i], &other[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    fn to_ascii_uppercase(&self) -> Vec<u8> {
+        let mut v = SliceCloneExt::to_vec(self);
+        SliceAsciiExt::make_ascii_uppercase(v.as_mut_slice());
+        v
+    }
+
+    fn to_ascii_lowercase(&self) -> Vec<u8> {
+        let mut v = SliceCloneExt::to_vec(self);
+        SliceAsciiExt::make_ascii_lowercase(v.as_mut_slice());
+        v
+    }
+
+    fn make_ascii_uppercase(&mut self) {
+        let mut i = 0;
+        while i < self.len() {
+            U8Ext::make_ascii_uppercase(&mut self[i]);
+            i += 1;
+        }
+    }
+
+    fn make_ascii_lowercase(&mut self) {
+        let mut i = 0;
+        while i < self.len() {
+            U8Ext::make_ascii_lowercase(&mut self[i]);
+            i += 1;
+        }
     }
 }
 
