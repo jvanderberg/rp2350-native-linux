@@ -737,7 +737,7 @@ ddfacfec), with rank-1 probes in brackets.
 | # | Gap | Repro | Owner | Size |
 |---|---|---|---|---|
 | W1 (**G57**) | No niche layout for Option. `size_of::<Option<Box<i32>>>()` is 8 (rustc: 4). `Option<&T>` is the same; `Option<bool>` is 2 (rustc: 1); `Option<char>` is 8; `Option<Vec<T>>` and `Option<String>` are 16 (rustc: 12). The preview is the same | `fn main() { println!("{}", std::mem::size_of::<Option<Box<i32>>>()); }` | C (routed, priority medium) | M |
-| W2 (**G65**) | `str::to_uppercase`/`to_lowercase` map ASCII only. `"Hello, Wörld!".to_uppercase()` gives `HELLO, WöRLD!` (rustc: `HELLO, WÖRLD!`), and `"ß".to_uppercase()` gives `ß` (rustc: `SS`). **On plan head b52272e4** (std 13fa2e95; on ddfacfec it was a reject) | probe `str/case`, **G65's acceptance test**. It now also checks final sigma (`"ΟΔΟΣ ΣΑΣ".to_lowercase()` is `οδος σας`, with ς), `"İ".to_lowercase()` expanding to 2 chars, and titlecase `ǅ` → `Ǆ` | L. **Decided (c):** full Unicode case mapping with core's tables (disk cost only, the user's call). L is redoing G65; until it lands, the probe counts as wrong | M |
+| W2 (**G65**) | `str::to_uppercase`/`to_lowercase` map ASCII only. `"Hello, Wörld!".to_uppercase()` gives `HELLO, WöRLD!` (rustc: `HELLO, WÖRLD!`), and `"ß".to_uppercase()` gives `ß` (rustc: `SS`). **On plan head b52272e4** (std 13fa2e95; on ddfacfec it was a reject) | probe `str/case`, **G65's acceptance test**. It now also checks final sigma (`"ΟΔΟΣ ΣΑΣ".to_lowercase()` is `οδος σας`, with ς), `"İ".to_lowercase()` expanding to 2 chars, and titlecase `ǅ` → `Ǆ` | L. **Decided:** revert the ASCII-only methods on rsc6/std, so the call is rejected again (next batch). Then the full G65, with core's Unicode tables (decision (c), disk cost only), after C's F0a. It counts as wrong on b52272e4 | M |
 
 Only `size_of` shows it in output, so it's rank 4 as output. As memory it
 matters more: each `Option<Box<Node>>` link in a list or tree is twice the
@@ -751,7 +751,8 @@ retired:
   `impl` inside fn bodies.
 - **Partial fixes:** G42 `then_with` (#3); G54 `from_str_radix` (#18).
 - **Also:** `to_uppercase`/`to_lowercase`, ASCII only (#4). That's W2, a
-  wrong output until G65's full tables land.
+  wrong output, and it's being reverted in the next batch (rejected
+  again until the full G65 lands).
 
 **On plan head ddfacfec (since 61fafed).** Rows #1, #2, #6, #11, #13, #19
 and #29 are retired:
