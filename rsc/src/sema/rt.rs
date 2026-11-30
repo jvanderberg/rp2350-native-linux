@@ -261,8 +261,13 @@ pub fn fresh_regions(tcx: &crate::ty::Tcx, params: &[TyId], ret: TyId) -> Option
                     *count += 1;
                     refs.push(*count);
                 }
-                walk(tcx, *x, count, refs, output);
+                // `&'a dyn Tr`: 'a (3.4.8)
+                match tcx.kind(*x) {
+                    TyKind::Dyn(..) => refs.push(*refs.last().unwrap_or(&0)),
+                    _ => walk(tcx, *x, count, refs, output),
+                }
             }
+            TyKind::Dyn(..) => refs.push(0),
             TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => walk(tcx, *x, count, refs, output),
             TyKind::Tuple(ts) => {
                 for &x in ts.iter() {

@@ -185,3 +185,14 @@ fuzz gate or a test note pointing here.
   those its bounds name (`+ 'a`, `Item = &'a T`, `'_` or `&` for the
   elided one). A 2021 body whose hidden type uses another lifetime is
   accepted (rustc: E0700).
+- **`dyn Trait` (contract 3.4)** has these limits. Each says
+  "unsupported", or is a missed error only:
+  - trait upcasting (`&dyn Sub` to `&dyn Super`);
+  - a by-value `self` call on a dyn, `Box<dyn FnOnce>` included;
+  - a fn item or fn pointer as a `dyn Fn`;
+  - an `impl Tr for dyn Other`.
+
+  A missing `= Self` default parameter reports E0107, where rustc says
+  E0393. Missed errors, for board text: E0038 for a `trait T: Sized`,
+  and E0224 for a `dyn` with no trait (`dyn 'a`). A dyn prints as
+  `dyn Tr`, without its arguments.

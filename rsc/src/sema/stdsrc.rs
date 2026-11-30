@@ -489,12 +489,13 @@ pub unsafe fn rs_stderr_write(p: *const u8, n: usize) -> i32 { loop {} }
 pub fn rs_args_len() -> usize { loop {} }
 pub unsafe fn rs_arg(i: usize, len: *mut usize) -> *const u8 { loop {} }
 pub unsafe fn rs_strerror(code: i32, len: *mut usize) -> *const u8 { loop {} }
+pub unsafe fn rs_getenv(name: *const u8, len: usize, out: *mut *const u8) -> isize { loop {} }
 ";
 
 /// The intrinsics from `Intr::Read` on (contract 3.5.2): each a call of
 /// the runtime function of the same name, in `Intr` order.
-pub static SYS_NAMES: [&str; 13] = [
-    "rs_read", "rs_write_fd", "rs_open", "rs_close", "rs_unlink", "rs_stdin_fill", "rs_stdin_consume", "rs_stdout_write", "rs_stdout_try_flush", "rs_stderr_write", "rs_args_len", "rs_arg", "rs_strerror",
+pub static SYS_NAMES: [&str; 14] = [
+    "rs_read", "rs_write_fd", "rs_open", "rs_close", "rs_unlink", "rs_stdin_fill", "rs_stdin_consume", "rs_stdout_write", "rs_stdout_try_flush", "rs_stderr_write", "rs_args_len", "rs_arg", "rs_strerror", "rs_getenv",
 ];
 
 /// The intrinsics, by name (`intr_of`); std.rmeta has each by its index
@@ -533,14 +534,15 @@ pub enum Intr {
     ArgsLen,
     Arg,
     Strerror,
+    Getenv,
 }
 
 /// Every `Intr`, at its discriminant.
-pub static INTRS: [Intr; 32] = {
+pub static INTRS: [Intr; 33] = {
     use Intr::*;
     [
         SizeOf, AlignOf, Forget, PtrRead, PtrWrite, PtrAdd, SliceFromRawParts, SliceFromRawPartsMut, StrFromUtf8Unchecked, CharFromU32Unchecked, Alloc, Realloc, Dealloc, PanicStr, PanicBounds, PanicUnwrapNone, PanicUnwrapErr, PanicUnwrapErrOk, PanicExpectErr, Read, WriteFd, Open, Close, Unlink, StdinFill,
-        StdinConsume, StdoutWrite, StdoutTryFlush, StderrWrite, ArgsLen, Arg, Strerror,
+        StdinConsume, StdoutWrite, StdoutTryFlush, StderrWrite, ArgsLen, Arg, Strerror, Getenv,
     ]
 };
 

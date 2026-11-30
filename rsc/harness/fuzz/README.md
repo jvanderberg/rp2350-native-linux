@@ -41,10 +41,11 @@ type that reaches a hand PartialEq with its own `ne` through a tuple
 for-projection, adapter-item, copied-adapter, filtermap-map, from-run,
 euclid-track-caller and zip-extra-next are fixed and retired. Still gated
 in gen.py: a wide char only as an escape (`wide-char-column`, won't fix
-for M6), and no step_by after a printing map (`stepby-fold`, G99: a
-wrong-output, which KNOWN, matching only rejects, can't hold), and no
-`count()` of an unmasked `a..=b` (`rangei-count`: std-lite's Range count,
-last and nth are O(n), a 4e9 span times out).
+for M6), and no VecDeque by value (G111). stepby-fold (G99) and
+rangei-count (G106) are fixed in b52272e4, lifted and retired: step_by after a
+printing map, and `count`, `last`, `nth` of an unmasked `a..=b` (`count`
+only for 8- and 16-bit types: a wider span can overflow usize, and core
+panics at a location of its own).
 
 ## How a batch runs
 

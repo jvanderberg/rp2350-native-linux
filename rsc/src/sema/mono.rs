@@ -99,6 +99,23 @@ impl Sema {
         if args.is_empty() {
             return Callee::Fn(f);
         }
+        // a dyn's method: its vtable slot (3.4.6)
+        let ti = match self.fninfo[f.0 as usize].src {
+            FnSrc::FnCall(k, _) => self.fn_traits.map(|t| (t + [2, 1, 0][k as usize & 3], u32::MAX)),
+            _ => self.trait_decls.get(&f).copied(),
+        };
+        // (another trait's, a blanket impl's at the dyn: as for any type)
+        if let (TyKind::Dyn(dt, _), Some((t, i))) = (self.tcx.kind(args[0]).clone(), ti) {
+            if let Some(k) = self.vtable_methods(dt).iter().position(|&y| y == (t, i)) {
+                if self.dispatchable(t, i) {
+                    return Callee::Virtual(k as u32, f);
+                }
+                let fd = self.tcx.func(f);
+                let (file, sp) = (fd.file, fd.span);
+                self.unsupported(file, sp, "this use of a `dyn`");
+                return Callee::Fn(f);
+            }
+        }
         let generic = args.iter().any(|&t| has_param(&self.tcx, t));
         if matches!(self.fninfo[f.0 as usize].src, FnSrc::FnCall(..)) {
             // (concrete: `instantiate`'s `fn_call` rewrites the call)
@@ -131,6 +148,41 @@ impl Sema {
         } else {
             Callee::Fn(self.instance(f, args))
         }
+    }
+
+    /// The vtable of concrete `ty` as `dyn` type `d` (3.4.5), made once:
+    /// each slot `ty`'s method, as a call resolves it (a closure's body for
+    /// an Fn trait's call), or None (3.4.3); its drop glue registered.
+    pub fn vtable(&mut self, ty: TyId, d: TyId) -> crate::ty::DataId {
+        if let Some(v) = self.vtables.iter().find(|v| v.0 == ty && v.1 == d) {
+            return v.2;
+        }
+        let TyKind::Dyn(tr, args) = self.tcx.kind(d).clone() else { return crate::ty::DataId(0) };
+        let bs = self.bound_closure(&[super::traits::Bound { ty, tr, args }]);
+        let mut methods = Vec::new();
+        for (t, i) in self.vtable_methods(tr) {
+            let (f, a) = match (self.tcx.kind(ty).clone(), i) {
+                _ if !self.dispatchable(t, i) => (FnId(u32::MAX), Vec::new()),
+                (TyKind::Closure(c, pa), u32::MAX) => (self.tcx.closures[c.0 as usize].body, pa),
+                (_, u32::MAX) => {
+                    self.unsupported(crate::diag::FileId(0), Sp::default(), "this use of a `dyn`");
+                    (FnId(u32::MAX), Vec::new())
+                }
+                _ => {
+                    let mut targs = alloc::vec![ty];
+                    targs.extend(bs.iter().find(|b| b.tr == t).map_or(Vec::new(), |b| b.args.clone()));
+                    (self.traits[t as usize].items[i as usize].decl, targs)
+                }
+            };
+            methods.push(match (f.0 != u32::MAX).then(|| self.callee(f, a)) {
+                Some(Callee::Fn(f)) => Some(f),
+                _ => None,
+            });
+        }
+        crate::ir::build::drop_glue(self, ty);
+        let id = self.tcx.add_data(crate::ty::DataDef::Vtable { ty, methods });
+        self.vtables.push((ty, d, id));
+        id
     }
 
     /// The generic stand-in for `display_fn(T)` (or `debug_fn(T)`) in a
@@ -292,6 +344,10 @@ impl Sema {
         let (file, sp) = (b.file, b.span);
         each_operand(&mut b, &mut |o| {
             if let Operand::Const(c) = o {
+                if let ConstKind::Vtable(t, d) = c.kind {
+                    let t = self.tcx.subst(t, args);
+                    c.kind = ConstKind::DataAddr(self.vtable(t, d));
+                }
                 if let ConstKind::GenericFnAddr(h, targs) = &c.kind {
                     let (h, targs) = (*h, targs.clone());
                     if let Callee::Fn(x) = self.callee(h, targs) {
@@ -357,6 +413,11 @@ impl Sema {
                     break (self.callee(bf, pa), false);
                 }
                 TyKind::FnDef(f, fa) => break (self.callee(f, fa), true),
+                // `&dyn Fn(..)` (3.4.9): the vtable's call, `env` the `&dyn`
+                TyKind::Dyn(..) if k != K::FnOnce => {
+                    let Some(h) = self.fn_calls.iter().find(|x| x.0 == k as u8 && x.1 as usize == targs.len() - 2).map(|x| x.2) else { return };
+                    break (self.callee(h, alloc::vec![st]), false);
+                }
                 TyKind::FnPtr(..) => {
                     // the pointer, copied out to a local (codegen calls
                     // through a local)

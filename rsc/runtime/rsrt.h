@@ -453,13 +453,22 @@ int32_t rs_read(int32_t fd, uint8_t *p, size_t n);
 /* writes all n bytes (retrying short writes): n. r0 fd, r1 p, r2 n */
 int32_t rs_write_fd(int32_t fd, const uint8_t *p, size_t n);
 /* a new fd (O_CLOEXEC, permissions 0666). mode 0: read (File::open); 1:
- * write, create, truncate (File::create); 2: write, create, append.
- * r0 path, r1 len, r2 mode */
+ * write, create, truncate (File::create); 2: write, create, append; or
+ * 0x100 | OpenOptions' bits: read 1, write 2, append 4, truncate 8,
+ * create 16, create_new 32, as std's open(2) flags; -EINVAL for what
+ * std rejects (no access mode; truncate, create or create_new without
+ * write or append; truncate with append but not create_new) and any
+ * other mode. r0 path, r1 len, r2 mode */
 int32_t rs_open(const uint8_t *path, size_t len, uint32_t mode);
 /* 0. An EINTR counts as success (Linux has freed the fd). r0 fd */
 int32_t rs_close(int32_t fd);
 /* 0. r0 path, r1 len */
 int32_t rs_unlink(const uint8_t *path, size_t len);
+/* std::env::var_os (env.c): the value's length, *out its bytes (not
+ * NUL-terminated for the caller: environ's, valid until the environment
+ * changes); -1 when unset (not an error, so not -errno), as for a name
+ * that is empty or holds '=' or a NUL. r0 name, r1 len, r2 out */
+intptr_t rs_getenv(const uint8_t *name, size_t len, const uint8_t **out);
 /* BufRead::fill_buf for stdin: the buffered bytes (*len of them), read
  * into the buffer (4 KiB) when it is empty; *len 0 at EOF (and when stdin
  * is closed). An error gives NULL with the errno in *len. r0 len */

@@ -223,7 +223,7 @@ impl Sema {
             for it in &t.items {
                 e.u(it.name.index() as u64);
                 e.u(it.decl.0 as u64);
-                e.u(it.has_default as u64);
+                e.u(it.has_default as u64 | (it.sized as u64) << 1);
                 e.u(self_kind(it.self_kind));
             }
             e.bounds(&t.supers);
@@ -610,7 +610,10 @@ impl Sema {
         let n = d.n();
         for _ in 0..n {
             let (name, generics, k) = (d.sym(), d.u(), d.n());
-            let items = (0..k).map(|_| TraitItem { name: d.sym(), decl: FnId(d.u()), has_default: d.b(), self_kind: d.self_kind() }).collect();
+            let items = (0..k).map(|_| {
+                let (name, decl, v) = (d.sym(), FnId(d.u()), d.u());
+                TraitItem { name, decl, has_default: v & 1 != 0, self_kind: d.self_kind(), sized: v & 2 != 0 }
+            }).collect();
             let supers = d.bounds();
             let fmt = d.opt().map(|f| if f == 0 { FmtTrait::Display } else { FmtTrait::Debug });
             let (self_defaults, declared, assoc, own_assoc, file) = (d.u64(), d.u(), d.syms(), d.u(), d.file());
