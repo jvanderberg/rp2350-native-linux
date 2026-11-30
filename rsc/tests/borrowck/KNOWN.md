@@ -149,11 +149,9 @@ expression's or a UFCS path's type arguments aren't ascribed.
 
 ### False rejects, routed (S)
 
-- G100: a signature naming `Self::Item` (`fn next(&mut self) ->
-  Option<Self::Item>`, `type Item = &'a T`) gets the elided-output
-  lifetime (`&mut self`'s) for the item's slot instead of the impl's
-  `'a`, so two kept `next()` results are E0499. Spelled `Option<&'a T>`
-  it is accepted. `ok_port_linked_list`.
+None open. (G100, `Self::Item` with `type Item = &'a T` taking
+`&mut self`'s lifetime, was fixed in S's 00681530; `ok_port_linked_list`
+passes.)
 
 ## Borrowck's own
 
