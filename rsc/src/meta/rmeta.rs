@@ -783,7 +783,9 @@ impl<P: Pread> Rmeta<P> {
     }
 
     /// `lazy`: the fns, the files' line tables and the strings are read on
-    /// demand.
+    /// demand. (`sy` is only the eager import's: the board's strings are
+    /// interned before, by [`lazy_strings`].)
+    #[cfg_attr(feature = "board", allow(unused_variables))]
     fn import_with(&mut self, tcx: &mut Tcx, sy: &mut Interner, lazy: Option<(alloc::rc::Rc<dyn crate::ty::LazyLines>, LazyStrings)>) -> R<(Remap, FnSum)> {
         let mut m = Remap::default();
         // each section is dropped once decoded: the next is read only then
