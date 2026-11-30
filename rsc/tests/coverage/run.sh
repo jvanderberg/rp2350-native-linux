@@ -35,6 +35,12 @@
 # must be under this repository. The probes and the oracle are this
 # tree's.
 #
+# On the shared Mac, run each heavy step (an rsc-host build, a run) in a
+# slot of ~/.cache/rsc-heavy/heavy.sh, one at a time:
+#   HEAVY_LABEL=A ~/.cache/rsc-heavy/heavy.sh sh -c 'cd rsc && cargo build --release --bin rsc-host'
+#   HEAVY_LABEL=A ~/.cache/rsc-heavy/heavy.sh rsc/tests/coverage/run.sh
+# (run.sh's own cargo build is then a no-op).
+#
 # With RSC_RUNNER=docker: Docker is colima on the shared Mac, and this
 # never restarts it or removes containers. If the runner can't run,
 # every probe rsc accepts is "not run".
@@ -45,7 +51,11 @@ REPO=$(dirname "$R")
 OUT=$R/target/coverage
 TC=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$REPO/rust-toolchain.toml")
 T=armv7-unknown-linux-musleabi
-JOBS=${JOBS:-$( (sysctl -n hw.ncpu || nproc) 2>/dev/null || echo 4)}
+# parallelism: 3 by default, the shared Mac's limit inside a heavy.sh slot
+# (exported, so native.sh's runs and cargo's build follow it too)
+JOBS=${JOBS:-3}
+CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-3}
+export JOBS CARGO_BUILD_JOBS
 RT=$(cd "${RSC_TREE:-$R}" && pwd)
 . "$R/harness/runner.sh"
 RSRT=${RSRT:-$(rsc_rsrt "$RT")}

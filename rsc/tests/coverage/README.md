@@ -34,3 +34,7 @@ python3 rsc/tests/coverage/counts.py docs/rsc-coverage.md   # the checklist's co
   `T::method`, a std path, or the message) and weights each one by the
   probes it blocks (8 / 4 / 2 / 1 for ranks 1–4). docs/rsc-coverage.md's
   top-30 list is made from it by hand.
+- On the shared Mac, wrap each heavy step in `~/.cache/rsc-heavy/heavy.sh`
+  (at most two heavy jobs at a time): first the rsc-host build, then the
+  run (see run.sh's header). run.sh keeps `JOBS` and `CARGO_BUILD_JOBS` at
+  3.
