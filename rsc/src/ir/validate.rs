@@ -421,7 +421,7 @@ impl<'a> V<'a> {
                     }
                 }
             }
-            Rvalue::NullaryOp(NullOp::IsCopy, _) => self.find(TyKind::Bool),
+            Rvalue::NullaryOp(NullOp::IsCopy | NullOp::NeedsDrop, _) => self.find(TyKind::Bool),
             Rvalue::NullaryOp(..) => self.find(TyKind::Int(crate::ty::IntTy::Usize)),
             Rvalue::Discriminant(p) => {
                 let t = self.place_ty(p)?;

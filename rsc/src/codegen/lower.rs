@@ -617,6 +617,7 @@ impl<'t> Cx<'t> {
         let l = self.lay.of(self.tcx, t);
         Ok(match op {
             NullOp::IsCopy => self.tcx.is_copy(t) as u32,
+            NullOp::NeedsDrop => (self.tcx.needs_drop(t) != Some(false)) as u32,
             _ if l.class == Class::Unsized => return Err(err("size_of or align_of an unsized type")),
             NullOp::SizeOf => l.size,
             NullOp::AlignOf => l.align,

@@ -494,6 +494,7 @@ pub unsafe fn rs_arg(i: usize, len: *mut usize) -> *const u8 { loop {} }
 pub unsafe fn rs_strerror(code: i32, len: *mut usize) -> *const u8 { loop {} }
 pub unsafe fn rs_getenv(name: *const u8, len: usize, out: *mut *const u8) -> isize { loop {} }
 pub fn is_copy<T>() -> bool { loop {} }
+pub fn needs_drop<T>() -> bool { loop {} }
 ";
 
 /// The intrinsics from `Intr::Read` on (contract 3.5.2): each a call of
@@ -540,14 +541,15 @@ pub enum Intr {
     Strerror,
     Getenv,
     IsCopy,
+    NeedsDrop,
 }
 
 /// Every `Intr`, at its discriminant.
-pub static INTRS: [Intr; 34] = {
+pub static INTRS: [Intr; 35] = {
     use Intr::*;
     [
         SizeOf, AlignOf, Forget, PtrRead, PtrWrite, PtrAdd, SliceFromRawParts, SliceFromRawPartsMut, StrFromUtf8Unchecked, CharFromU32Unchecked, Alloc, Realloc, Dealloc, PanicStr, PanicBounds, PanicUnwrapNone, PanicUnwrapErr, PanicUnwrapErrOk, PanicExpectErr, Read, WriteFd, Open, Close, Unlink, StdinFill,
-        StdinConsume, StdoutWrite, StdoutTryFlush, StderrWrite, ArgsLen, Arg, Strerror, Getenv, IsCopy,
+        StdinConsume, StdoutWrite, StdoutTryFlush, StderrWrite, ArgsLen, Arg, Strerror, Getenv, IsCopy, NeedsDrop,
     ]
 };
 
@@ -557,6 +559,7 @@ pub fn intr_of(name: &[u8]) -> Option<Intr> {
         b"size_of" => Intr::SizeOf,
         b"align_of" => Intr::AlignOf,
         b"is_copy" => Intr::IsCopy,
+        b"needs_drop" => Intr::NeedsDrop,
         b"forget" => Intr::Forget,
         b"ptr_read" => Intr::PtrRead,
         b"ptr_write" => Intr::PtrWrite,

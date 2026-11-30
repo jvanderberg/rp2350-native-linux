@@ -4,9 +4,7 @@
 # at most (PEAK is path-dependent: memcheck.sh's header).
 # memcheck.sh --bless rewrites this file.
 many_blocks 4616 3404
-real_adventure 2584 1144
-real_huffman 2588 1036
-real_traits_math 2692 1344
-real_wa_hexdump 2644 1168
-std_btree 2692 1584
+real_traits_math 2692 1340
+real_wa_hexdump 2644 1164
+std_btree 2692 1544
 std_iter_adapters 2692 1244

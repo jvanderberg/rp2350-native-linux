@@ -2023,7 +2023,7 @@ fn std_import_box_move_and_clone() {
     }
 }
 
-/// C1: a call of a no-argument fn whose body is a constant (`__rsc_spec()`,
+/// C1 (and C2's needs_drop): a call of a no-argument fn whose body is a constant (`__rsc_spec()`,
 /// `min_non_zero_cap()`) is the constant at instantiation, and only the arm
 /// a branch on it takes becomes instances: `collect` of a Range (TrustedLen)
 /// builds `extend_trusted` alone, of a Filter `extend_desugared` alone.
@@ -2052,6 +2052,10 @@ fn const_calls_prune_arms() {
     for s in ["rs.std.iter.Iterator.__rsc_spec", "rs.std.iter.Range.Iterator.__rsc_spec", "rs.std.vec.Vec.min_non_zero_cap"] {
         assert_eq!(insts(s), Vec::<String>::new(), "{s}");
     }
+    // C2: `needs_drop::<u32>()` is false, so Vec<u32>'s truncate has no
+    // loop of drops, and calls nothing
+    let tr: Vec<&crate::ir::Body> = sink.0.iter().filter(|b| c.tcx.func(b.func).instance_of.as_ref().is_some_and(|x| c.tcx.func(x.0).symbol == "rs.std.vec.Vec.truncate")).collect();
+    assert!(!tr.is_empty() && tr.iter().all(|b| b.blocks.iter().all(|bl| !matches!(bl.term.kind, crate::ir::TermKind::Call { .. }))), "truncate calls");
 }
 
 /// `let _: fn(..) = f;` of a generic fn (or a trait's method): the
@@ -2104,7 +2108,8 @@ fn intrs_by_discriminant() {
         let last = match k {
             SizeOf | AlignOf | Forget | PtrRead | PtrWrite | PtrAdd | SliceFromRawParts | SliceFromRawPartsMut | StrFromUtf8Unchecked | CharFromU32Unchecked | Alloc | Realloc | Dealloc | PanicStr | PanicBounds | PanicUnwrapNone | PanicUnwrapErr | PanicUnwrapErrOk | PanicExpectErr => false,
             Read | WriteFd | Open | Close | Unlink | StdinFill | StdinConsume | StdoutWrite | StdoutTryFlush | StderrWrite | ArgsLen | Arg | Strerror | Getenv => false,
-            IsCopy => true,
+            IsCopy => false,
+            NeedsDrop => true,
         };
         assert_eq!(last, i == INTRS.len() - 1, "{:?}", k);
     }

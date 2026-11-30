@@ -272,11 +272,14 @@ impl Sema {
         // instance is never elaborated itself.
         b.box_frees.clear();
         let mut calls: Vec<(usize, FnId, Vec<TyId>)> = Vec::new();
+        // (size_of, is_copy, needs_drop: known now, branches on them too)
+        let mut fold = false;
         for (bi, bl) in b.blocks.iter_mut().enumerate() {
             bl.stmts.retain(|s| !matches!(s.kind, StmtKind::Ascribe(..) | StmtKind::AscribeCall { .. } | StmtKind::AscribePlace(..)));
             for s in bl.stmts.iter_mut() {
                 if let StmtKind::Assign(_, rv) = &mut s.kind {
                     subst_rvalue(tcx, rv, args);
+                    fold |= matches!(rv, Rvalue::NullaryOp(..));
                 }
             }
             match &mut bl.term.kind {
@@ -325,7 +328,7 @@ impl Sema {
         if self.inst_wait {
             return None;
         }
-        if calls.len() < n {
+        if fold || calls.len() < n {
             for _ in 0..4 {
                 if !fold_branches(&mut self.tcx, &mut b) {
                     break;
@@ -689,6 +692,8 @@ fn rvalue_val(tcx: &mut Tcx, b: &Body, vals: &[Option<u64>], a: &[TyId], rv: &Rv
             let x = if a.is_empty() { *x } else { tcx.subst(*x, a) };
             if *op == NullOp::IsCopy {
                 tcx.is_copy(x) as u64
+            } else if *op == NullOp::NeedsDrop {
+                tcx.needs_drop(x)? as u64
             } else {
                 let mut ls = crate::codegen::layout::Layouts::new();
                 let l = ls.of(tcx, x);

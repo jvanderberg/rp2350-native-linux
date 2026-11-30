@@ -239,6 +239,9 @@ pub enum NullOp {
     AlignOf,
     /// `is_copy::<T>()`, a `bool` (codegen answers it for the instance's T).
     IsCopy,
+    /// `needs_drop::<T>()`, a `bool`: whether dropping a T runs code
+    /// (`Tcx::needs_drop`; mono folds it in each instance).
+    NeedsDrop,
 }
 
 #[derive(Clone, Debug, PartialEq)]

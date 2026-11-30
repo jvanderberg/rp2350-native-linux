@@ -75,6 +75,7 @@ const RV_FATPTR: u8 = 22;
 const RV_CLOSURE: u8 = 23;
 const RV_REF_UNIQUE: u8 = 24;
 const RV_ISCOPY: u8 = 25;
+const RV_NEEDSDROP: u8 = 26;
 // other statements
 const ST_LIVE: u8 = 32;
 const ST_DEAD: u8 = 33;
@@ -259,6 +260,7 @@ impl Enc<'_> {
                     Rvalue::NullaryOp(NullOp::SizeOf, _) => self.byte(RV_SIZEOF),
                     Rvalue::NullaryOp(NullOp::AlignOf, _) => self.byte(RV_ALIGNOF),
                     Rvalue::NullaryOp(NullOp::IsCopy, _) => self.byte(RV_ISCOPY),
+                    Rvalue::NullaryOp(NullOp::NeedsDrop, _) => self.byte(RV_NEEDSDROP),
                     Rvalue::Aggregate(AggKind::FatPtr(_), _) => self.byte(RV_FATPTR),
                     Rvalue::Aggregate(AggKind::Closure(..), _) => self.byte(RV_CLOSURE),
                 }
@@ -618,7 +620,7 @@ impl Dec<'_, '_> {
                 StmtKind::AscribeCall { lts, targs }
             }
             ST_NOP => StmtKind::Nop,
-            0..=RV_ISCOPY => {
+            0..=RV_NEEDSDROP => {
                 let p = self.place()?;
                 let rv = match t {
                     RV_USE => Rvalue::Use(self.op()?),
@@ -659,6 +661,7 @@ impl Dec<'_, '_> {
                     RV_SIZEOF => Rvalue::NullaryOp(NullOp::SizeOf, self.ty()?),
                     RV_ALIGNOF => Rvalue::NullaryOp(NullOp::AlignOf, self.ty()?),
                     RV_ISCOPY => Rvalue::NullaryOp(NullOp::IsCopy, self.ty()?),
+                    RV_NEEDSDROP => Rvalue::NullaryOp(NullOp::NeedsDrop, self.ty()?),
                     RV_FATPTR => {
                         let t = self.ty()?;
                         Rvalue::Aggregate(AggKind::FatPtr(t), self.ops()?)
