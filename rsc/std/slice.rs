@@ -1313,6 +1313,23 @@ impl<T: Copy> SliceCopyExt<T> for [T] {
     }
 }
 
+/// G76: `a == b` across element types (`T: PartialEq<U>`, so
+/// `[String] == [&str]`): the lengths, then each pair in order until one
+/// differs, as core's SlicePartialEq (`ne` is `!eq`, as its not_equal).
+pub(crate) fn eq_by<T: PartialEq<U>, U>(a: &[T], b: &[U]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// `[T]` methods for `T: PartialEq`, comparing as rustc's (an element
 /// against the needle, a prefix or suffix as a slice `==`).
 pub trait SliceEqExt<T> {

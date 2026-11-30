@@ -15,7 +15,7 @@ use super::default::Default;
 use super::intrinsics::{forget, is_copy};
 use super::fmt;
 use super::iter::{slice_range, DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator, RangeBounds};
-use super::slice::{byte_add, end_of, items_between, Iter, IterMut, SliceExt, SliceIndex};
+use super::slice::{byte_add, end_of, eq_by, items_between, Iter, IterMut, SliceExt, SliceIndex};
 
 pub struct Vec<T> {
     pub(crate) ptr: *mut T,
@@ -455,6 +455,21 @@ impl<T: PartialEq> PartialEq for Vec<T> {
 }
 
 impl<T: Eq> Eq for Vec<T> {}
+
+// G76 (G3): alloc's vec/partial_eq.rs (`__impl_slice_eq1`), tier 1:
+// `v == [..]`, `assert_eq!(v, &[..])`, element by element through
+// `eq_by`, `T: PartialEq<U>` (`Vec<String> == ["a"]`).
+impl<T: PartialEq<U>, U, const N: usize> PartialEq<[U; N]> for Vec<T> {
+    fn eq(&self, other: &[U; N]) -> bool {
+        eq_by(self.as_slice(), other)
+    }
+}
+
+impl<'a, T: PartialEq<U>, U, const N: usize> PartialEq<&'a [U; N]> for Vec<T> {
+    fn eq(&self, other: &&'a [U; N]) -> bool {
+        eq_by(self.as_slice(), *other)
+    }
+}
 
 /// `Vec<T>`'s owning iterator: the buffer, and the items not yet taken as
 /// a (ptr, end) pair, as slice::Iter's (for a zero-sized T, `end` counts
