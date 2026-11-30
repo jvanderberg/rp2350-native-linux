@@ -1,5 +1,6 @@
 //@ milestone: M6
 //@ std-lite: oracle-only
+//@ std-lite: 32-bit-only
 // G84: float math, f64 and f32: libm's (sqrt, powf, the trig and
 // hyperbolic functions, exp and the logs, hypot, mul_add), core's
 // formulas (clamp, div_euclid, rem_euclid, to_degrees, ..) and bit-level

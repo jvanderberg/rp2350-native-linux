@@ -3,7 +3,7 @@
 // G70: AsRef and AsMut (P33: a user bound `S: AsRef<str>`): str, String,
 // &&str, Vec, slices, Box, by bound and by the expected type; AsMut on a
 // String and a Vec; a user type's own AsRef; std::convert by path.
-use std::convert::AsMut;
+use std::convert::{AsMut, AsRef};
 
 fn shout<S: AsRef<str>>(s: S) -> usize {
     s.as_ref().len()

@@ -1,5 +1,6 @@
 //@ milestone: M6
 //@ std-lite: oracle-only
+//@ std-lite: 32-bit-only
 // G68: rotate_left/right, swap_bytes, reverse_bits, wrapping_/checked_
 // shl and shr, wrapping_neg, checked_neg, count_zeros, leading/trailing
 // ones, unsigned_abs, ilog2, ilog10, isqrt (P31); G96: to/from_le, be and
