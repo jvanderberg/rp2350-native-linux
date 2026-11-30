@@ -1,8 +1,0 @@
-class: wrong-output (G147, P's find; tracked here for gen.py's gate)
-signature: fN fm [x / fN fm ["x"]
-head: d4cd7ebe
-Formatter::pad called from a user `impl Debug` prints the str quoted and
-ignores width and precision. rustc 1.97.1 (min.rs): [dbg] [dbg   ] [   dbg] [d] [a, bc]
-
-gen.py's fmt statements (FmDp) generate it only with --known-triggers; a
-96-program --known-triggers run at d4cd7ebe (seed 12750000..) hit it 6 times.

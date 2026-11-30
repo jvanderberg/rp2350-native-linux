@@ -2,7 +2,7 @@
 // against core's, by path: every integer pair without a lossless From,
 // over the edges of every type, the results and the errors' Debug and
 // Display; TryInto through std-lite's blanket impl; char from u32 and u8,
-// u16 from char. Built and run by ../run.sh.
+// u16 from char; G152's [T; N] from &[T]. Built and run by ../run.sh.
 use stdlite::convert::{TryFrom as STryFrom, TryInto as STryInto};
 use stdlite::result::Result as SResult;
 
@@ -116,6 +116,19 @@ fn main() {
             n += 2;
         }
         n += 1;
+    }
+    // G152: [T; N] from &[T], every length 0..=6 for N = 0, 1, 3, 4
+    let src = [3i32, -1, 4, 1, -5, 9];
+    macro_rules! arr {
+        ($n:expr, $s:expr) => {{
+            let x = r(<[i32; $n] as STryFrom<&[i32]>>::try_from($s)).map_err(|e| (format!("{:?}", e), e.to_string(), format!("[{:>40}]", e)));
+            let y = <[i32; $n] as TryFrom<&[i32]>>::try_from($s).map_err(|e| (format!("{:?}", e), e.to_string(), format!("[{:>40}]", e)));
+            assert_eq!(x, y, "[i32; {}] from {:?}", $n, $s);
+            1
+        }};
+    }
+    for k in 0..=src.len() {
+        n += arr!(0, &src[..k]) + arr!(1, &src[..k]) + arr!(3, &src[k / 2..k]) + arr!(4, &src[..k]);
     }
     println!("tryfrom_check: {} cases", n);
 }

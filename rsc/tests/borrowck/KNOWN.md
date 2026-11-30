@@ -139,6 +139,18 @@ T>`: what `next` yields borrows nothing. Borrowck has no impl table
 `Callee::Generic`) when Self's impl is known. A miss only. The same
 loop over a concrete `Vec<i32>` is caught.
 
+### A trait's lifetime parameters in bounds (S, B)
+
+`err_trait_lifetime_param_bound` and `_default` (rustc: "lifetime may not
+live long enough"). G154 numbers a trait's lifetimes (`trait Get<'a>`)
+first in its methods' signatures, as an impl's are. A bound's lifetime
+arguments are erased, though (`T: Get<'a>`, `T: P<'static>`, and a default
+body's own `Self: Get<'a>`), so a call to the declaration gets a fresh
+`'a`: `fn f<'a, T: Get<'a>>(t: &T) -> &'static str { t.get() }` is
+accepted. A miss only: a fresh region never adds a constraint. A call that
+resolves to the impl (`p.word()` on `P<'a>`) is caught. The fix is a
+bound carrying its lifetime arguments to the call's AscribeCall.
+
 ### Annotations on paths (S)
 
 `rustc_nll_user_annotations_adt_brace_enums`, `_adt_brace_structs`, `_adt_nullary_enums`,

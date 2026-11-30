@@ -1,7 +1,5 @@
 //@ milestone: M6
-// WORKAROUND COPY of tests/ports/sort_uniq.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P28 = G65, P29 = G66.
-// Remove it when tests/ports/sort_uniq.rs passes as written.
+// real_sort_uniq: a copy of rsc/tests/ports/sort_uniq.rs (worker P's ports; keep the two in step).
 // sort_uniq: `sort | uniq -c | sort -rn` as one program, plus the sort
 // flags people reach for: -f (fold case), -n (numeric), -r, -u, -k N (by
 // whitespace field), and `uniq -d` style duplicates. Each mode runs over
@@ -66,7 +64,7 @@ fn compare(a: &str, b: &str, o: &SortOpts) -> Ordering {
     let ord = if o.numeric {
         leading_number(fa).partial_cmp(&leading_number(fb)).unwrap_or(Ordering::Equal)
     } else if o.fold {
-        fa.chars().map(|c| c.to_ascii_lowercase()).collect::<String>().cmp(&fb.chars().map(|c| c.to_ascii_lowercase()).collect::<String>())
+        fa.to_lowercase().cmp(&fb.to_lowercase())
     } else {
         fa.cmp(fb)
     };
@@ -83,15 +81,11 @@ fn sort_lines<'a>(lines: &[&'a str], o: SortOpts) -> Vec<&'a str> {
     let mut v = lines.to_vec();
     v.sort_by(|a, b| compare(a, b, &o));
     if o.unique {
-        let mut kept: Vec<&'a str> = Vec::new();
-        for a in v {
-            let dup = match kept.last() {
-                Some(b) => field(a, o.key) == field(b, o.key),
-                None => false,
-            };
-            if !dup { kept.push(a); }
-        }
-        v = kept;
+        v.dedup_by(|a, b| {
+            let mut o2 = o;
+            o2.reverse = false;
+            compare(&field(a, o.key).to_string(), &field(b, o.key).to_string(), &o2) == Ordering::Equal
+        });
     }
     v
 }

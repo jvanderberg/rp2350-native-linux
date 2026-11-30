@@ -2259,7 +2259,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
     def s_m7(self, env, ctx, ind):
         """An iterator, sort or HashMap statement in a block of its own."""
         c = self.wpick([(6, "consume"), (4, "for"), (2, "sort"), (3, "map"), (3, "drop"), (1, "peek"), (1, "rangei"),
-                        (1, "str"), (2, "deque"), (2, "parse"), (2, "xit"), (6 if self.dyn_ else 0, "dyn"), (3 if self.enums else 0, "niche"), (3, "fmt")])
+                        (1, "str"), (2, "deque"), (2, "parse"), (2, "xit"), (6 if self.dyn_ else 0, "dyn"), (3 if self.enums else 0, "niche"), (3, "fmt"), (3, "cgen")])
         pad = "    " * ind
         env.push()
         st = env.copy_state()
@@ -3106,7 +3106,7 @@ fn nz_c3(k: u32) -> Option<NzC3> {
         out = []
         args, named, specs = [], [], []
         for _ in range(self.r.randint(1, 4)):
-            c = self.r.randint(0, 4 if self.known_triggers else 3)
+            c = self.r.randint(0, 4)
             tr = ""
             if c == 0:
                 v = "FmNm(%s)" % self.pick(self.FM_STRS)
@@ -3121,7 +3121,7 @@ fn nz_c3(k: u32) -> Option<NzC3> {
                 v = "FmDt(%s, %s)" % (e, self.pick(self.FM_STRS))
                 tr = "?"
             else:
-                # known bug G147: Formatter::pad from a user Debug impl ignores width/precision
+                # Formatter::pad from a user Debug impl (G147, fixed)
                 v = "FmDp(%s)" % self.pick(self.FM_STRS)
                 tr = "?"
             sp = self.fm_spec(args, named)
@@ -3137,7 +3137,7 @@ fn nz_c3(k: u32) -> Option<NzC3> {
             out.append('%sprintln!("%s fm %s", %s);' % (pad, fname, fs, al))
         if self.chance(0.3):
             k = self.r.randint(0, 3)
-            if self.known_triggers and self.chance(0.5):
+            if self.chance(0.5):
                 items = ", ".join("FmDp(%s)" % self.pick(self.FM_STRS) for _ in range(k))
                 vt = "FmDp"
             else:
@@ -3204,6 +3204,172 @@ impl std::fmt::Debug for FmDp {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.pad(self.0)
     }
+}
+"""
+
+    CG_TYS = ["u8", "i8", "i16", "u16", "i32", "u32", "i64"]
+
+    def m7_s_cgen(self, env, ctx, pad, ind):
+        """G3 (5e200eb0): user `impl<T, const N: usize> Tr for [T; N]` (N only as a length),
+        called on arrays of several lengths (0 too), through a generic fn, a trait argument
+        `[T; N]` picking its impl; and `{}` of a `&dyn Tr` / `Box<dyn Tr>` with `Tr: Display`
+        (G136). A const-generic struct and fn (out of G3's scope) only with --known-triggers."""
+        if not self.m6_say(ctx, 2):
+            return None
+        fname = ctx.fn.name
+        out = []
+        c = self.r.randint(0, 5 if self.known_triggers else 4)
+        if c == 0:
+            t = self.pick(self.CG_TYS)
+            n = self.r.randint(0, 7)
+            a = ctx.fresh("cg")
+            if n and self.chance(0.3):
+                e, _ = self.expr(t, env, ctx, 2, True)
+                out.append("%slet %s: [%s; %d] = [%s; %d];" % (pad, a, t, n, e, n))
+            else:
+                es = [self.expr(t, env, ctx, 2, True)[0] for _ in range(n)]
+                out.append("%slet %s: [%s; %d] = [%s];" % (pad, a, t, n, ", ".join(es)))
+            out.append('%sprintln!("%s cg {} {} {} {}", %s.total(), %s.width(), %s.mean(), cg_tot(&%s));' % (
+                pad, fname, a, a, a, a))
+        elif c == 1:
+            n = self.r.randint(0, 6)
+            a = ctx.fresh("cg")
+            es = [self.expr("u8", env, ctx, 2, True)[0] for _ in range(n)]
+            out.append("%slet %s: [u8; %d] = [%s];" % (pad, a, n, ", ".join(es)))
+            out.append('%sprintln!("%s cg {} {}", %s.tag(), [%d; %d].tag());' % (pad, fname, a, self.r.randint(0, 255), self.r.randint(0, 5)))
+        elif c == 2:
+            n = self.r.randint(0, 4)
+            if self.chance(0.5):
+                items = ", ".join("String::from(%s)" % self.pick(self.FM_STRS) for _ in range(n))
+                out.append('%sprintln!("%s cg {:?}", <Vec<String> as CgFrom<[String; %d]>>::from_arr([%s]));' % (pad, fname, n, items))
+            else:
+                t = self.pick(self.CG_TYS)
+                es = [self.expr(t, env, ctx, 2, True)[0] for _ in range(n)]
+                v = ctx.fresh("cg")
+                out.append("%slet %s: Vec<%s> = Vec::from_arr([%s] as [%s; %d]);" % (pad, v, t, ", ".join(es), t, n))
+                out.append('%sprintln!("%s cg {:?} {}", %s, %s.len());' % (pad, fname, v, v))
+        elif c == 3:
+            x, _ = self.expr("i32", env, ctx, 2, True)
+            y, _ = self.expr("i32", env, ctx, 2, True)
+            q = ctx.fresh("cg")
+            out.append("%slet %s = CgPt(%s, %s);" % (pad, q, x, y))
+            d = ctx.fresh("cg")
+            out.append("%slet %s: &dyn CgNamed = &%s;" % (pad, d, q))
+            out.append('%sprintln!("%s cg {} | {} | {}", %s, cg_show(%s), format!("{:<9}|", %s));' % (pad, fname, d, d, d))
+        elif c == 4:
+            v = ctx.fresh("cg")
+            k = self.r.randint(0, 3)
+            items = ", ".join("Box::new(CgPt(%d, %d))" % (self.r.randint(-99, 99), self.r.randint(-99, 99)) for _ in range(k))
+            out.append("%slet %s: Vec<Box<dyn CgNamed>> = vec![%s];" % (pad, v, items))
+            x = ctx.fresh("x")
+            out.append('%sfor %s in &%s {' % (pad, x, v))
+            out.append('%s    println!("%s cg {} {}", %s, %s.id());' % (pad, fname, x, x))
+            out.append('%s}' % pad)
+            out.append('%sprintln!("%s cg {}", %s.iter().map(|b| b.to_string()).collect::<Vec<String>>().join(";"));' % (pad, fname, v))
+        else:
+            # out of G3's scope ("unsupported" in rsc): a const-generic struct and fn
+            b = ctx.fresh("cg")
+            out.append("%slet mut %s: CgBuf<3> = CgBuf::new();" % (pad, b))
+            out.append('%sprintln!("%s cg {} {} {:?}", %s.push(4), %s.cap(), cg_first([1u8, 2]));' % (pad, fname, b, b))
+        return out
+
+    CG_SRC = """trait CgSum {
+    fn total(&self) -> i64;
+    fn width(&self) -> usize;
+    fn mean(&self) -> i64 {
+        if self.width() == 0 { 0 } else { self.total() / self.width() as i64 }
+    }
+}
+
+impl<T: Copy + Into<i64>, const N: usize> CgSum for [T; N] {
+    fn total(&self) -> i64 {
+        let mut t = 0i64;
+        for x in self.iter() {
+            t = t.wrapping_add((*x).into());
+        }
+        t
+    }
+    fn width(&self) -> usize {
+        self.len()
+    }
+}
+
+trait CgTag {
+    fn tag(&self) -> String;
+}
+
+impl<const N: usize> CgTag for [u8; N] {
+    fn tag(&self) -> String {
+        format!("b{}:{}", self.len(), self.total())
+    }
+}
+
+trait CgFrom<A> {
+    fn from_arr(a: A) -> Self;
+}
+
+impl<T: Clone, const N: usize> CgFrom<[T; N]> for Vec<T> {
+    fn from_arr(a: [T; N]) -> Vec<T> {
+        let mut v = Vec::new();
+        for x in a.iter() {
+            v.push(x.clone());
+        }
+        v
+    }
+}
+
+fn cg_tot<T: CgSum>(x: &T) -> i64 {
+    x.total().wrapping_add(x.mean())
+}
+
+trait CgNamed: std::fmt::Display {
+    fn id(&self) -> u32;
+}
+
+struct CgPt(i32, i32);
+
+impl std::fmt::Display for CgPt {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "({}, {})", self.0, self.1)
+    }
+}
+
+impl CgNamed for CgPt {
+    fn id(&self) -> u32 {
+        (self.0 as u32) ^ 7
+    }
+}
+
+fn cg_show(n: &dyn CgNamed) -> String {
+    format!("{} #{} [{:>12}]", n, n.id(), n)
+}
+"""
+
+    CG_KT_SRC = """struct CgBuf<const N: usize> {
+    d: [u8; N],
+    n: usize,
+}
+
+impl<const N: usize> CgBuf<N> {
+    fn new() -> Self {
+        CgBuf { d: [0; N], n: 0 }
+    }
+    fn push(&mut self, x: u8) -> bool {
+        if self.n < N {
+            self.d[self.n] = x;
+            self.n += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn cap(&self) -> usize {
+        N
+    }
+}
+
+fn cg_first<T: Copy, const N: usize>(a: [T; N]) -> Option<(T, T)> {
+    if N == 0 { None } else { Some((a[0], a[N - 1])) }
 }
 """
 
@@ -5750,6 +5916,9 @@ impl std::fmt::Debug for FmDp {
             o.append(self.M7X_SRC)
         if self.m7:
             o.append(self.FM_SRC)
+            o.append(self.CG_SRC)
+            if self.known_triggers:
+                o.append(self.CG_KT_SRC)
         if self.m7 and self.enums:
             o.append(self.NICHE_SRC)
         if self.dyn_:

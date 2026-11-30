@@ -15,7 +15,7 @@ use super::default::Default;
 use super::intrinsics::{forget, is_copy};
 use super::fmt;
 use super::iter::{slice_range, DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator, RangeBounds};
-use super::slice::{byte_add, end_of, items_between, Iter, IterMut, SliceExt, SliceIndex};
+use super::slice::{byte_add, end_of, eq_by, items_between, Iter, IterMut, SliceExt, SliceIndex};
 
 pub struct Vec<T> {
     pub(crate) ptr: *mut T,
@@ -25,6 +25,39 @@ pub struct Vec<T> {
 
 fn capacity_overflow() -> ! {
     panic!("capacity overflow")
+}
+
+/// Vec's buffer arithmetic with T's size and align as arguments, so every
+/// Vec<T> shares one copy instead of one per T (btree-mono). The new
+/// buffer of exactly `cap` elements (cap > 0, size > 0).
+fn raw_set_cap(ptr: *mut u8, old_cap: usize, cap: usize, size: usize, align: usize) -> *mut u8 {
+    if cap > (isize::MAX as usize - (align - 1)) / size {
+        capacity_overflow();
+    }
+    unsafe {
+        if old_cap == 0 {
+            rs_alloc(cap * size, align)
+        } else {
+            rs_realloc(ptr, old_cap * size, align, cap * size)
+        }
+    }
+}
+
+/// RawVec::grow_amortized's new capacity, for elements of `size` bytes.
+fn raw_grow_cap(len: usize, old_cap: usize, additional: usize, size: usize) -> usize {
+    if size == 0 || additional > usize::MAX - len {
+        capacity_overflow();
+    }
+    let need = len + additional;
+    let mut cap = old_cap * 2;
+    if cap < need {
+        cap = need;
+    }
+    let min = if size == 1 { 8 } else if size <= 1024 { 4 } else { 1 };
+    if cap < min {
+        cap = min;
+    }
+    cap
 }
 
 /// `[T; N]`'s by-value IntoIterator (S's G3a: a `vec::IntoIter`): a Vec of
@@ -68,37 +101,13 @@ impl<T> Vec<T> {
 
     /// The new buffer, of exactly `cap` elements (cap > 0, T sized > 0).
     fn set_cap(&mut self, cap: usize) {
-        let size = size_of::<T>();
-        let align = align_of::<T>();
-        if cap > (isize::MAX as usize - (align - 1)) / size {
-            capacity_overflow();
-        }
-        let p = unsafe {
-            if self.cap == 0 {
-                rs_alloc(cap * size, align)
-            } else {
-                rs_realloc(self.ptr as *mut u8, self.cap * size, align, cap * size)
-            }
-        };
-        self.ptr = p as *mut T;
+        self.ptr = raw_set_cap(self.ptr as *mut u8, self.cap, cap, size_of::<T>(), align_of::<T>()) as *mut T;
         self.cap = cap;
     }
 
     /// Room for `additional` more, amortized (RawVec::grow_amortized).
     fn grow(&mut self, additional: usize) {
-        let size = size_of::<T>();
-        if size == 0 || additional > usize::MAX - self.len {
-            capacity_overflow();
-        }
-        let need = self.len + additional;
-        let mut cap = self.cap * 2;
-        if cap < need {
-            cap = need;
-        }
-        let min = if size == 1 { 8 } else if size <= 1024 { 4 } else { 1 };
-        if cap < min {
-            cap = min;
-        }
+        let cap = raw_grow_cap(self.len, self.cap, additional, size_of::<T>());
         self.set_cap(cap);
     }
 
@@ -446,6 +455,21 @@ impl<T: PartialEq> PartialEq for Vec<T> {
 }
 
 impl<T: Eq> Eq for Vec<T> {}
+
+// G76 (G3): alloc's vec/partial_eq.rs (`__impl_slice_eq1`), tier 1:
+// `v == [..]`, `assert_eq!(v, &[..])`, element by element through
+// `eq_by`, `T: PartialEq<U>` (`Vec<String> == ["a"]`).
+impl<T: PartialEq<U>, U, const N: usize> PartialEq<[U; N]> for Vec<T> {
+    fn eq(&self, other: &[U; N]) -> bool {
+        eq_by(self.as_slice(), other)
+    }
+}
+
+impl<'a, T: PartialEq<U>, U, const N: usize> PartialEq<&'a [U; N]> for Vec<T> {
+    fn eq(&self, other: &&'a [U; N]) -> bool {
+        eq_by(self.as_slice(), *other)
+    }
+}
 
 /// `Vec<T>`'s owning iterator: the buffer, and the items not yet taken as
 /// a (ptr, end) pair, as slice::Iter's (for a zero-sized T, `end` counts

@@ -99,7 +99,7 @@ each).
 | `rsc-reject` | rsc reports an error on a program rustc accepts (the worst) |
 | `rsc-unsupported` | rsc says "not supported" / "not implemented" |
 | `rsc-crash` | rsc-host panics or dies |
-| `rsc-bloat` | a function in rsc's object (an STT_FUNC symbol) is over 64 KiB (`FN_MAX`), or over 4 KiB at over 6x its fn's source bytes (`RATIO_MIN`, `RATIO_MAX`; generic instances aside); signature: which, and the function's name shape (`rs.S.fN`). On 400 generated programs 19% have a fn over 16 KiB, 1.5% one over 64 KiB, 2.5% one over 6x; no whole program is over 6x (the most is 3.3x) |
+| `rsc-bloat` | a function in rsc's object (an STT_FUNC symbol) is over 64 KiB (`FN_MAX`) at over 2x its fn's source bytes (`FN_RATIO`: seed 20500632's 36 KiB `main_body` made 64 KiB, the program's size, not bloat), or over 4 KiB at over 6x its fn's source bytes (`RATIO_MIN`, `RATIO_MAX`; generic instances aside); signature: which, and the function's name shape (`rs.S.fN`). On 400 generated programs 19% have a fn over 16 KiB, 1.5% one over 64 KiB, 2.5% one over 6x; no whole program is over 6x (the most is 3.3x) |
 | `rsc-slow` | rsc-host takes over 5 s (`SLOW_S`, confirmed alone), signature: the slowest pass of `-Z time-passes`; or it times out (60 s: saved with orig.rs, not reduced) |
 
 `rsc-bloat` and `rsc-slow` count even when the outcomes agree (a mismatch
@@ -274,9 +274,19 @@ Formatter (`fmt` statements): `f.pad` from Display, `f.width()`,
 that forwards its width or precision, `debug_tuple` and `debug_struct`;
 formatted with fill and alignment, the `+ # 0` flags, widths and
 precisions (literal, `w$`, `p$`, `.*`), under `{}`, `{:?}`, `format!` and a
-Vec's `{:?}`. Not generated (`--known-triggers` does): `f.pad` from a user
-Debug impl (`wrong-output-debug-pad`, G147). Never generated:
-`pad_integral` (`rsc-reject-pad-integral`: not in std-lite's Formatter).
+Vec's `{:?}`, and `f.pad` from a user Debug impl (G147, fixed in 485fe789,
+lifted and retired). Never generated:
+`pad_integral` (`rsc-reject-pad-integral`, G148, deferred: not in std-lite's Formatter).
+
+From 5e200eb0, with `--m7` (`cgen` statements): G3's const generics as
+plan 3.9 scopes them, user `impl<T, const N: usize> Tr for [T; N]` and
+`impl<const N: usize> Tr for [u8; N]` (N only as a length; a default
+method; called through a generic fn), `CgFrom<[T; N]> for Vec<T>` (the
+trait argument picks the impl, also as a qualified path), on arrays of
+lengths 0 to 7 of seven integer types; and `{}` of a `&dyn Tr` and
+`Box<dyn Tr>` with `Tr: Display` (G136, fixed). Not generated
+(`--known-triggers` does): a const-generic struct and fn (out of G3's
+scope: "unsupported").
 
 `--m7`: iterators over std-lite's `iter.rs`, each statement in a block
 of its own. Sources: ranges, `.iter()` of a slice, array or Vec local,
