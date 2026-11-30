@@ -2256,7 +2256,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
     def s_m7(self, env, ctx, ind):
         """An iterator, sort or HashMap statement in a block of its own."""
         c = self.wpick([(6, "consume"), (4, "for"), (2, "sort"), (3, "map"), (3, "drop"), (1, "peek"), (1, "rangei"),
-                        (1, "str")])
+                        (1, "str"), (2, "deque"), (2, "parse"), (2, "xit")])
         pad = "    " * ind
         env.push()
         st = env.copy_state()
@@ -2279,7 +2279,8 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         fname = ctx.fn.name
         c = self.wpick([(2, "count"), (2, "last"), (2, "nth"), (2, "minmax"), (2, "bykey"), (2, "position"), (2, "find"),
                         (2, "anyall"), (3, "fold"), (3, "sum"), (1, "product"), (3, "collect"), (1, "string"),
-                        (1, "hashmap"), (1, "hashset"), (1, "for_each"), (1, "byref")])
+                        (1, "hashmap"), (1, "hashset"), (1, "for_each"), (1, "byref"), (1, "find_map"), (1, "try_fold"),
+                        (1 if k != "m" else 0, "mapsome"), (1 if k != "m" else 0, "join")])
         it.code = self.m7_fix(it.code, c in ("count", "last", "nth", "minmax", "bykey", "position", "find", "anyall",
                                              "fold", "collect"))
         # a closure the consumer adds itself, over the Item (sometimes annotated)
@@ -2343,6 +2344,26 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             body, _ = self.m6_body(self.m7_ty(), env, ctx, 2, ps, mult=n, ret=False, focus=0.7)
             out.append('%s%s.for_each(|%s| println!("%s fe {:?}", %s));' % (pad, it.code, pat, fname, body))
             return out
+        elif c == "find_map":
+            t2 = self.m7_ty()
+            pat, ps = self.m7_param(it.item, False, ctx)
+            cnd, _ = self.m6_body("bool", env, ctx, 2, ps, mult=n, ret=False, focus=0.7)
+            v, _ = self.m6_body(t2, env, ctx, 2, ps, mult=n, ret=False, focus=0.7)
+            e = "%s.find_map(|%s| if %s { Some(%s) } else { None })" % (it.code, pat, cnd, v)
+        elif c == "try_fold":
+            if self.chance(0.5):
+                e = "%s.try_fold(%di64, |a, %s| a.checked_add((%s as i64) & 0xffff))" % (
+                    it.code, self.r.randint(-5, 5), xa, self.m7_val(it) % xn)
+            else:
+                ps = [(xn, it.item[1] if k == "v" else ("ref" if k == "r" else "mut", t))]
+                cnd, _ = self.m6_body("bool", env, ctx, 2, ps, mult=n, ret=False, focus=0.7)
+                e = "%s.try_fold(0u32, |a, %s| if %s { Err(a) } else { Ok(a + 1) })" % (it.code, xa, cnd)
+                e = "{ let r: Result<u32, u32> = %s; r }" % e
+        elif c == "mapsome":
+            e = "%s.map(Some).collect::<Vec<Option<%s>>>()" % (it.code, self.m7_item_ty(it.item))
+        elif c == "join":
+            e = "%s.map(|%s| (%s).to_string()).collect::<Vec<String>>().join(%s)" % (
+                it.code, xa, self.m7_val(it) % xn, self.pick(['","', '""', '" - "', '"\\n"']))
         else:  # byref: part of it through by_ref(), then the rest
             if k == "m":
                 return None
@@ -2395,7 +2416,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         sv, fname = ctx.fresh("st"), ctx.fn.name
         out = ["%slet %s: String = String::from(%s);" % (pad, sv, self.pick(self.STRS7))]
         for _ in range(self.r.randint(1, 3)):
-            c = self.r.randint(0, 7)
+            c = self.r.randint(0, 8)
             if c == 0:
                 out.append('%sprintln!("%s sl {:?}", %s.lines().collect::<Vec<&str>>());' % (pad, fname, sv))
             elif c == 1:
@@ -2412,9 +2433,159 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                 out.append("%sfor (i, w) in %s.split_whitespace().enumerate() {" % (pad, sv))
                 out.append('%s    println!("%s w {} {:?} {}", i, w, w.len());' % (pad, fname))
                 out.append("%s}" % pad)
-            else:
+            elif c == 7:
                 out.append('%sprintln!("%s cc {} {}", %s.chars().count(), %s.lines().count());' % (pad, fname, sv, sv))
+            else:  # join (G38)
+                sep = self.pick(['"-"', '""', '", "', "\"\\n\""])
+                src = self.pick(["%s.split_whitespace()", "%s.lines()", "%s.split(',')"]) % sv
+                out.append('%sprintln!("%s jn {:?}", %s.collect::<Vec<&str>>().join(%s));' % (pad, fname, src, sep))
         return out
+
+    def m7_s_deque(self, env, ctx, pad, ind):
+        """VecDeque: push/pop at both ends, front/back, get, iter (and rev), len, Debug."""
+        if not self.m6_say(ctx, 3):
+            return None
+        t = self.m7_ty()
+        q, fname = ctx.fresh("dq"), ctx.fn.name
+        out = ["%slet mut %s: VecDeque<%s> = VecDeque::new();" % (pad, q, t)]
+        for _ in range(self.r.randint(2, 8)):
+            c = self.wpick([(3, "push_back"), (3, "push_front"), (2, "pop_back"), (2, "pop_front"), (1, "peek"), (1, "get")])
+            if c.startswith("push"):
+                out.append("%s%s.%s(%s);" % (pad, q, c, self.m7_lit(t)))
+            elif c.startswith("pop"):
+                out.append('%sprintln!("%s dq {:?}", %s.%s());' % (pad, fname, q, c))
+            elif c == "peek":
+                out.append('%sprintln!("%s dq {:?} {:?} {}", %s.front(), %s.back(), %s.len());' % (pad, fname, q, q, q))
+            else:
+                out.append('%sprintln!("%s dq {:?}", %s.get(%d));' % (pad, fname, q, self.r.randint(0, 4)))
+        c = self.r.randint(0, 3)
+        if c == 0:
+            out.append('%sprintln!("%s dq {:?}", %s.iter().rev().collect::<Vec<&%s>>());' % (pad, fname, q, t))
+        elif c == 1:
+            out.append('%sprintln!("%s dq {:?}", %s.iter().map(|x| (*x as i64) & 0xffff).sum::<i64>());' % (pad, fname, q))
+        elif c == 2:
+            # by value: rsc's std has IntoIterator for &VecDeque only (gated until it has one)
+            if self.known_triggers:
+                out.append('%sprintln!("%s dq {:?}", %s.into_iter().collect::<Vec<%s>>());' % (pad, fname, q, t))
+                return out
+            out.append('%sprintln!("%s dq {:?}", %s.iter().copied().collect::<Vec<%s>>());' % (pad, fname, q, t))
+        out.append('%sprintln!("%s dq {:?} {} {}", %s, %s.is_empty(), %s.contains(&%s));' % (pad, fname, q, q, q, self.m7_lit(t)))
+        return out
+
+    PARSE_F = ['"3.5"', '"-0"', '"1e3"', '"inf"', '"-inf"', '"NaN"', '"abc"', '"1."', '".5"', '"  2"', '"2.5e-3"', '""',
+               '"0x10"', '"+7.25"', '"1e400"']
+    PARSE_I = ['"12"', '"-7"', '"x"', '"007"', '"+5"', '""', '"99999999999"', '" 3"']
+
+    def m7_s_parse(self, env, ctx, pad, ind):
+        """f64 parse, collect into Result/Option, as_deref."""
+        if not self.m6_say(ctx, 2):
+            return None
+        fname = ctx.fn.name
+        out = []
+        c = self.r.randint(0, 3)
+        if c == 0:
+            s = self.pick(self.PARSE_F)
+            out.append('%smatch %s.parse::<f64>() { Ok(v) => println!("%s pf {} {:?}", v, v), Err(e) => println!("%s pf err {}", e) }' % (
+                pad, s, fname, fname))
+        elif c == 1:
+            ws = ", ".join(self.pick(self.PARSE_I) for _ in range(self.r.randint(0, 4)))
+            out.append('%smatch [%s].iter().map(|s: &&str| s.parse::<i32>()).collect::<Result<Vec<i32>, _>>() {' % (pad, ws) if ws else
+                       '%smatch [""; 0].iter().map(|s: &&str| s.parse::<i32>()).collect::<Result<Vec<i32>, _>>() {' % pad)
+            out.append('%s    Ok(v) => println!("%s cr {:?}", v),' % (pad, fname))
+            out.append('%s    Err(e) => println!("%s cr err {}", e),' % (pad, fname))
+            out.append("%s}" % pad)
+        elif c == 2:
+            t = self.m7_ty()
+            v, _ = self.m7_vec(t, env, ctx, out, pad, self.r.randint(0, 5))
+            m = self.m7_lit(t)
+            out.append('%sprintln!("%s co {:?}", %s.iter().map(|x| if *x != %s { Some(*x) } else { None }).collect::<Option<Vec<%s>>>());' % (
+                pad, fname, v, m, t))
+        else:
+            o = ctx.fresh("os")
+            val = 'Some(String::from(%s))' % self.pick(['"a b"', '""', '"x"']) if self.chance(0.7) else "None"
+            out.append("%slet %s: Option<String> = %s;" % (pad, o, val))
+            out.append('%sprintln!("%s ad {:?} {}", %s.as_deref(), %s.as_deref().unwrap_or("none").len());' % (pad, fname, o, o))
+        return out
+
+    def m7_s_xit(self, env, ctx, pad, ind):
+        """impl Iterator returns (G35), ctor-as-fn (G48), fn-parameter patterns (G77), #[cfg] items (G83)."""
+        if not self.m6_say(ctx, 2):
+            return None
+        fname = ctx.fn.name
+        out = []
+        c = self.r.randint(0, 4)
+        if c == 0:
+            n, _ = self.expr("u32", env, ctx, 2, True)
+            out.append('%sprintln!("%s ev {:?}", evens((%s) & 15).map(Some).collect::<Vec<Option<u32>>>());' % (pad, fname, n))
+        elif c == 1:
+            a = ctx.fresh("w")
+            k = self.r.randint(1, 4)
+            out.append("%slet %s: [i32; %d] = [%s];" % (pad, a, k, ", ".join(self.m7_lit("i32") for _ in range(k))))
+            m, _ = self.expr("i32", env, ctx, 2, True)
+            out.append('%sprintln!("%s sc {:?}", scaled(&%s, %s).filter(|x| x %% 2 == 0).collect::<Vec<i32>>());' % (pad, fname, a, m))
+        elif c == 2:
+            n, _ = self.expr("u8", env, ctx, 2, True)
+            cd = ctx.fresh("cd")
+            out.append("%slet %s = countdown((%s) & 7);" % (pad, cd, n))
+            out.append('%sprintln!("%s cd {} {:?}", %s.clone().count(), %s.map(Ok::<u8, ()>).collect::<Vec<Result<u8, ()>>>());' % (
+                pad, fname, cd, cd))
+        elif c == 3:
+            a, _ = self.expr("i32", env, ctx, 2, True)
+            b, _ = self.expr("i32", env, ctx, 2, True)
+            e, _ = self.expr("u16", env, ctx, 2, True)
+            out.append('%sprintln!("%s pp {}", pp(((%s) & 0xffff, (%s) & 0xffff), [%d, %d], &(%s)));' % (
+                pad, fname, a, b, self.r.randint(0, 255), self.r.randint(0, 255), e))
+        else:
+            out.append('%sprintln!("%s cfg {} {} {}", cfg_os(), PW, cfg_arch());' % (pad, fname))
+        return out
+
+    M7X_SRC = """fn evens(n: u32) -> impl Iterator<Item = u32> {
+    (0..n).filter(|x| x % 2 == 0)
+}
+
+fn scaled<'a>(v: &'a [i32], k: i32) -> impl Iterator<Item = i32> + 'a {
+    v.iter().map(move |x| x.wrapping_mul(k))
+}
+
+fn countdown(n: u8) -> impl Iterator<Item = u8> + Clone {
+    (0..n).rev()
+}
+
+fn pp((a, b): (i32, i32), [c, d]: [u8; 2], &e: &u16) -> i64 {
+    a as i64 * 3 + b as i64 - c as i64 * d as i64 + e as i64
+}
+
+#[cfg(target_os = "linux")]
+fn cfg_os() -> u32 {
+    1
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cfg_os() -> u32 {
+    2
+}
+
+#[cfg(target_pointer_width = "32")]
+const PW: u32 = 32;
+
+#[cfg(not(target_pointer_width = "32"))]
+const PW: u32 = 64;
+
+#[cfg(any())]
+fn gone() -> u32 {
+    missing_fn()
+}
+
+#[cfg(all(target_arch = "arm", not(test)))]
+fn cfg_arch() -> &'static str {
+    "arm"
+}
+
+#[cfg(not(all(target_arch = "arm", not(test))))]
+fn cfg_arch() -> &'static str {
+    "other"
+}
+"""
 
     def m7_s_peek(self, env, ctx, pad, ind):
         if not self.m6_say(ctx, 3):
@@ -4941,13 +5112,15 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         main = self.gen_main()
         o = ["// fuzz seed %s hazard %s" % (self.seed, self.hazard)]
         if self.m7:
-            o.append("use std::collections::HashMap;\nuse std::collections::HashSet;\n")
+            o.append("use std::collections::HashMap;\nuse std::collections::HashSet;\nuse std::collections::VecDeque;\n")
         o += self.emit_types()
         o += self.emit_nc_types()
         if self.m5:
             o += self.m5_source()
         if self.m6:
             o.append(self.M6_SRC)
+        if self.m7:
+            o.append(self.M7X_SRC)
         if self.eq:
             o += self.eq_source()
         if self.ord:

@@ -220,7 +220,17 @@ MAX, and empty) and as a value (Debug, `contains`, `is_empty`, `start`,
 `end`, then `count`, `rev`, `step_by`, `sum`), str's `lines`,
 `split_whitespace`, `split`, `chars().rev()`, `char_indices`, `bytes`;
 and everywhere, `(LIT op x) as T` with LIT unsuffixed (its type from x).
-Not generated: `.join` (G38).
+
+From ddfacfec, with `--m7`: `[..].join(sep)` (G38), VecDeque (push and
+pop at both ends, front/back, get, iter and rev, contains, Debug),
+`Option<String>::as_deref`, `parse::<f64>` (with bad inputs), `collect`
+into `Result<Vec<_>, _>` and `Option<Vec<_>>`, `find_map`, `try_fold`,
+`.map(Some)` and `.map(Ok::<T, E>)`, and in the prelude `-> impl
+Iterator` fns (G35), fn-parameter patterns (tuples, structs, `&(a, b)`;
+G77) and `#[cfg]` on items (target_os, target_arch, pointer width; G83).
+Not generated: VecDeque by value (`into_iter`, `for x in q`): rsc's std
+has `IntoIterator` for `&VecDeque` only (`.iter().copied()` instead,
+unless `--known-triggers`).
 
 `--m7`: iterators over std-lite's `iter.rs`, each statement in a block
 of its own. Sources: ranges, `.iter()` of a slice, array or Vec local,

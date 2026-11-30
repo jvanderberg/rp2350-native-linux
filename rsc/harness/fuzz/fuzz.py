@@ -145,6 +145,14 @@ class Container:
         if p.returncode != 0:
             self.name = None
             raise EnvError("docker run failed: " + p.stderr.strip()[-300:])
+        # batch dirs a killed fuzzer left in the volume (empty, but they pile up)
+        p = subprocess.run(["docker", "exec", self.name, "ls", "/work"], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True)
+        stale = ["/work/" + n for n in p.stdout.split()
+                 if re.match(r"rsc-fuzz-(\d+)-\d+-\d+$", n) and not alive(int(n.split("-")[2]))]
+        if stale:
+            subprocess.run(["docker", "exec", self.name, "rm", "-rf", "--"] + stale,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def run(self, out_dir, rsrt):
         if self.name is None:  # (the last one failed)
