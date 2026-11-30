@@ -152,6 +152,14 @@ class Container:
         if p.returncode != 0:
             self.name = None
             raise EnvError("docker run failed: " + p.stderr.strip()[-300:])
+        # batch dirs a killed fuzzer left in the volume (empty, but they pile up)
+        p = subprocess.run(["docker", "exec", self.name, "ls", "/work"], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True)
+        stale = ["/work/" + n for n in p.stdout.split()
+                 if re.match(r"rsc-fuzz-(\d+)-\d+-\d+$", n) and not alive(int(n.split("-")[2]))]
+        if stale:
+            subprocess.run(["docker", "exec", self.name, "rm", "-rf", "--"] + stale,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def run(self, out_dir, rsrt):
         if self.name is None:  # (the last one failed)
@@ -287,17 +295,32 @@ class Runner:
 
     def check_rsrt(self):
         """librsrt.a is a build output (runtime/build.sh gcc, in the container), not tracked: one
-        older than runtime/'s sources fails every link (rs_close, ..) after a merge."""
+        older than runtime/'s sources fails every link (rs_close, ..) after a merge.
+        As harness/runner.sh's rsc_rsrt: with the native runner, a missing or stale librsrt.a
+        gives runtime/build-native/librsrt.a (build.sh native, on the host), rebuilt when stale."""
         if self.rsrt_checked or "RSRT" in os.environ:
             return
         rt = os.path.join(R, "runtime")
-        if not os.path.exists(self.rsrt):
-            raise EnvError("no %s: build it with rsc/runtime/build.sh gcc (in the rp2350-native-tcc image)" % self.rsrt)
-        t = os.path.getmtime(self.rsrt)
-        newer = [f for f in os.listdir(rt) if f.endswith((".c", ".h")) and os.path.getmtime(os.path.join(rt, f)) > t]
-        if newer:
-            raise EnvError("%s is older than runtime/%s: rebuild it (rsc/runtime/build.sh gcc, in the "
-                           "rp2350-native-tcc image)" % (self.rsrt, ", ".join(sorted(newer)[:3])))
+
+        def stale(a):
+            if not os.path.exists(a):
+                return ["(missing)"]
+            t = os.path.getmtime(a)
+            return [f for f in os.listdir(rt) if (f.endswith((".c", ".h")) or f == "build.sh")
+                    and os.path.getmtime(os.path.join(rt, f)) > t]
+
+        newer = stale(self.rsrt)
+        if newer and RUNNER == "native":
+            self.rsrt = os.path.join(rt, "build-native", "librsrt.a")
+            if stale(self.rsrt):
+                p = subprocess.run(["sh", os.path.join(rt, "build.sh"), "native", os.path.join(rt, "build-native")],
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                if p.returncode != 0 or stale(self.rsrt):
+                    raise EnvError("runtime/build.sh native failed (%d): %s" % (p.returncode, p.stdout.strip()[-300:]))
+                print("(built %s: runtime/librsrt.a is stale)" % os.path.relpath(self.rsrt, R), file=sys.stderr)
+        elif newer:
+            raise EnvError("%s is missing or older than runtime/%s: rebuild it (rsc/runtime/build.sh gcc, in "
+                           "the rp2350-native-tcc image)" % (self.rsrt, ", ".join(sorted(newer)[:3])))
         self.rsrt_checked = True
 
     def evaluate(self, sources, run=True, cand=True):

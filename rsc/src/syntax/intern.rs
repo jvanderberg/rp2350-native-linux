@@ -4,8 +4,15 @@
 //! arena), so a `Sym` means the same string everywhere. The names the
 //! compiler itself looks for (path keywords, built-in macros) are interned
 //! first, at fixed indexes, as the constants in [`sym`].
+//!
+//! A block of strings can stay outside it until used (std.rmeta's, item
+//! 8): each has its symbol and its place in the table (a fingerprint
+//! there keeps probes from reading it), and its bytes are read through a
+//! [`LazyStrs`] on the first `get`, into an append-only arena.
 
+use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::cell::{Cell, UnsafeCell};
 use core::num::NonZeroU32;
 
 /// An interned string. Lifetimes and labels keep their `'` (`'a`, `'static`);
@@ -69,12 +76,105 @@ pub const PREDEFINED: [&str; 34] = [
     "assert_eq", "assert_ne", "debug_assert_eq", "debug_assert_ne", "vec", "matches", "doc",
 ];
 
+/// A block of distinct strings (std.rmeta's: the writer's interner), read
+/// one at a time when used.
+pub trait LazyStrs {
+    /// String `k` of the block (read in order to rehash them: cheap for
+    /// a source that keeps what it read last).
+    fn read(&self, k: u32) -> Vec<u8>;
+}
+
+/// The lazy strings read: each a 2-byte length (they are names) and the
+/// bytes. A place is chunk << 11 | offset.
+///
+/// Its invariants, which make `get`'s slices sound:
+/// - a chunk is written only past its fill, so what a slice covers is
+///   never written again;
+/// - chunks are never moved or freed but in `Drop`, so a slice lives as
+///   long as the interner (`get` borrows it);
+/// - one thread: the interner is `!Sync` (and `!Send`: an `Rc`), so no
+///   access to `chunks` overlaps another.
+struct Arena {
+    /// (start, capacity) of each chunk, from `Box<[u8]>`s (no reference
+    /// into the Vec lives past a call: one thread, `!Sync`)
+    chunks: UnsafeCell<Vec<(*mut u8, usize)>>,
+    /// bytes used of the last chunk
+    fill: Cell<usize>,
+}
+
+/// A small class of the board's allocator.
+const CHUNK: usize = 2048;
+
+impl Arena {
+    fn push(&self, s: &[u8]) -> u32 {
+        let s = &s[..s.len().min(0xffff)];
+        let h = (s.len() as u16).to_le_bytes();
+        let need = 2 + s.len();
+        // SAFETY: see `chunks`
+        let ch = unsafe { &mut *self.chunks.get() };
+        if ch.last().is_none_or(|c| self.fill.get() + need > c.1) {
+            let cap = need.max(CHUNK);
+            let b = alloc::vec![0u8; cap].into_boxed_slice();
+            ch.push((alloc::boxed::Box::into_raw(b) as *mut u8, cap));
+            self.fill.set(0);
+        }
+        let (base, off) = (ch[ch.len() - 1].0, self.fill.get());
+        // SAFETY: off + need <= the chunk's capacity, and no slice handed
+        // out covers these bytes (they are past the fill)
+        unsafe {
+            core::ptr::copy_nonoverlapping(h.as_ptr(), base.add(off), 2);
+            core::ptr::copy_nonoverlapping(s.as_ptr(), base.add(off + 2), s.len());
+        }
+        self.fill.set(off + need);
+        ((ch.len() - 1) << 11 | off) as u32
+    }
+
+    fn get(&self, p: u32) -> &[u8] {
+        // SAFETY: see `chunks`
+        let (base, _) = unsafe { (&*self.chunks.get())[(p >> 11) as usize] };
+        // SAFETY: `push` wrote a length and that many bytes at the place,
+        // which are never written again or freed before the arena is
+        // dropped (it takes `&mut`, so no slice outlives it)
+        unsafe {
+            let q = base.add((p & 0x7ff) as usize);
+            core::slice::from_raw_parts(q.add(2), u16::from_le_bytes([*q, *q.add(1)]) as usize)
+        }
+    }
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        for &(b, n) in self.chunks.get_mut().iter() {
+            // SAFETY: each chunk is a `Box<[u8]>` of `n` bytes, freed once
+            unsafe { drop(alloc::boxed::Box::from_raw(core::ptr::slice_from_raw_parts_mut(b, n))) }
+        }
+    }
+}
+
+/// The lazy block: symbols `lo..lo + at.len()`.
+struct Lazy {
+    src: Rc<dyn LazyStrs>,
+    lo: u32,
+    /// per symbol: 2k + 1 while unread (string k of `src`), else 2 × its
+    /// place in the arena
+    at: Vec<Cell<u32>>,
+    arena: Arena,
+}
+
+/// A table entry: the hash's top 12 bits (the fingerprint: a probe reads
+/// a lazy string for one in 4096 others), and the symbol index + 1 below
+/// them.
+const TAG: u32 = 0xfff0_0000;
+
 pub struct Interner {
     bytes: Vec<u8>,
-    /// end offset of each symbol's bytes; symbol i is `bytes[ends[i-1]..ends[i]]`
+    /// end offset of each symbol's bytes (but the lazy block's); the n-th
+    /// is `bytes[ends[n-1]..ends[n]]`
     ends: Vec<u32>,
-    /// open addressing: 0 = empty, else symbol index + 1
+    /// open addressing: 0 = empty, else the hash's top bits (`TAG`) and
+    /// symbol index + 1; at most 3/4 full
     table: Vec<u32>,
+    lazy: Option<Lazy>,
 }
 
 fn hash(s: &[u8]) -> u32 {
@@ -90,11 +190,11 @@ impl Interner {
     /// An interner holding nothing, not even the predefined symbols; it
     /// allocates nothing. Only for moving a real one out of a `&mut`.
     pub const fn empty() -> Interner {
-        Interner { bytes: Vec::new(), ends: Vec::new(), table: Vec::new() }
+        Interner { bytes: Vec::new(), ends: Vec::new(), table: Vec::new(), lazy: None }
     }
 
     pub fn new() -> Interner {
-        let mut it = Interner { bytes: Vec::with_capacity(4096), ends: Vec::with_capacity(256), table: Vec::new() };
+        let mut it = Interner { bytes: Vec::with_capacity(4096), ends: Vec::with_capacity(256), table: Vec::new(), lazy: None };
         it.table.resize(512, 0);
         for s in PREDEFINED.iter() {
             it.intern(s.as_bytes());
@@ -103,7 +203,7 @@ impl Interner {
     }
 
     pub fn len(&self) -> usize {
-        self.ends.len()
+        self.ends.len() + self.lazy.as_ref().map_or(0, |z| z.at.len())
     }
 
     /// Room for `n` more symbols of at most `bytes` bytes in all, so that
@@ -114,18 +214,54 @@ impl Interner {
         if self.table.is_empty() {
             self.table.resize(512, 0);
         }
-        while (self.ends.len() + n) * 2 > self.table.len() {
+        while (self.len() + n) * 4 > self.table.len() * 3 {
             self.grow();
         }
     }
 
     /// Bytes of heap the interner holds (for the memory measurements).
     pub fn heap_bytes(&self) -> usize {
-        self.bytes.capacity() + 4 * self.ends.capacity() + 4 * self.table.capacity()
+        // SAFETY: see `Arena::chunks`
+        let z = self.lazy.as_ref().map_or(0, |z| 4 * z.at.capacity() + unsafe { &*z.arena.chunks.get() }.iter().map(|c| c.1).sum::<usize>());
+        self.bytes.capacity() + 4 * self.ends.capacity() + 4 * self.table.capacity() + z
+    }
+
+    /// Start the lazy block (once): the next `n` strings of `src` are
+    /// [`intern_lazy`](Interner::intern_lazy)ed, in order, before
+    /// anything else is interned.
+    pub fn begin_lazy(&mut self, src: Rc<dyn LazyStrs>, n: usize) {
+        if self.lazy.is_none() {
+            self.reserve(n, 0);
+            let lo = self.len() as u32;
+            self.lazy = Some(Lazy { src, lo, at: Vec::with_capacity(n), arena: Arena { chunks: UnsafeCell::new(Vec::new()), fill: Cell::new(0) } });
+        }
+    }
+
+    /// String `k` of the lazy block's `src`, `s`: its symbol, a new one
+    /// whose bytes stay in `src` until used. (Interned as usual when not
+    /// right after [`begin_lazy`](Interner::begin_lazy) and its kin.)
+    pub fn intern_lazy(&mut self, s: &[u8], k: u32) -> Sym {
+        self.add(s, Some(k))
     }
 
     pub fn get(&self, s: Sym) -> &[u8] {
-        let i = s.index();
+        let mut i = s.index();
+        if let Some(z) = &self.lazy {
+            if let Some(j) = i.checked_sub(z.lo as usize) {
+                match z.at.get(j) {
+                    Some(c) => {
+                        let v = c.get();
+                        if v & 1 == 0 {
+                            return z.arena.get(v >> 1);
+                        }
+                        let p = z.arena.push(&z.src.read(v >> 1));
+                        c.set(2 * p);
+                        return z.arena.get(p);
+                    }
+                    None => i -= z.at.len(),
+                }
+            }
+        }
         let lo = if i == 0 { 0 } else { self.ends[i - 1] as usize };
         &self.bytes[lo..self.ends[i] as usize]
     }
@@ -137,47 +273,56 @@ impl Interner {
         }
     }
 
-    pub fn lookup(&self, s: &[u8]) -> Option<Sym> {
-        if self.table.is_empty() {
-            return None;
-        }
+    /// `s`'s symbol, or the empty slot where it would go.
+    fn find(&self, s: &[u8], h: u32) -> Result<Sym, usize> {
         let mask = self.table.len() - 1;
-        let mut slot = hash(s) as usize & mask;
+        let mut slot = h as usize & mask;
         loop {
             let e = self.table[slot];
             if e == 0 {
-                return None;
+                return Err(slot);
             }
-            let sym = Sym::from_index(e - 1);
-            if self.get(sym) == s {
-                return Some(sym);
+            let sym = Sym::from_index((e & !TAG) - 1);
+            if e & TAG == h & TAG && self.get(sym) == s {
+                return Ok(sym);
             }
             slot = (slot + 1) & mask;
         }
     }
 
+    pub fn lookup(&self, s: &[u8]) -> Option<Sym> {
+        if self.table.is_empty() {
+            return None;
+        }
+        self.find(s, hash(s)).ok()
+    }
+
     pub fn intern(&mut self, s: &[u8]) -> Sym {
+        self.add(s, None)
+    }
+
+    /// `s`'s symbol, a new one when it has none: in the lazy block as
+    /// string `lazy` of its source, if given and the block is last.
+    fn add(&mut self, s: &[u8], lazy: Option<u32>) -> Sym {
         if self.table.is_empty() {
             self.table.resize(512, 0);
         }
-        let mask = self.table.len() - 1;
-        let mut slot = hash(s) as usize & mask;
-        loop {
-            let e = self.table[slot];
-            if e == 0 {
-                break;
+        let h = hash(s);
+        let slot = match self.find(s, h) {
+            Ok(sym) => return sym,
+            Err(slot) => slot,
+        };
+        let idx = self.len() as u32;
+        assert!(idx < !TAG, "too many symbols");
+        match (lazy, &mut self.lazy) {
+            (Some(k), Some(z)) if z.lo as usize == self.ends.len() => z.at.push(Cell::new(2 * k + 1)),
+            _ => {
+                self.bytes.extend_from_slice(s);
+                self.ends.push(self.bytes.len() as u32);
             }
-            let sym = Sym::from_index(e - 1);
-            if self.get(sym) == s {
-                return sym;
-            }
-            slot = (slot + 1) & mask;
         }
-        let idx = self.ends.len() as u32;
-        self.bytes.extend_from_slice(s);
-        self.ends.push(self.bytes.len() as u32);
-        self.table[slot] = idx + 1;
-        if self.ends.len() * 2 > self.table.len() {
+        self.table[slot] = h & TAG | (idx + 1);
+        if self.len() * 4 > self.table.len() * 3 {
             self.grow();
         }
         Sym::from_index(idx)
@@ -187,13 +332,24 @@ impl Interner {
         let n = self.table.len() * 2;
         let mut t = Vec::new();
         t.resize(n, 0u32);
-        let mask = n - 1;
-        for i in 0..self.ends.len() {
-            let mut slot = hash(self.get(Sym::from_index(i as u32))) as usize & mask;
+        let mut put = |h: u32, i: usize| {
+            let mut slot = h as usize & (n - 1);
             while t[slot] != 0 {
-                slot = (slot + 1) & mask;
+                slot = (slot + 1) & (n - 1);
             }
-            t[slot] = i as u32 + 1;
+            t[slot] = h & TAG | (i as u32 + 1);
+        };
+        let (lo, nl) = self.lazy.as_ref().map_or((usize::MAX, 0), |z| (z.lo as usize, z.at.len()));
+        for e in 0..self.ends.len() {
+            let a = if e == 0 { 0 } else { self.ends[e - 1] as usize };
+            put(hash(&self.bytes[a..self.ends[e] as usize]), if e < lo { e } else { e + nl });
+        }
+        // the block's: from the arena, or read again (in order)
+        if let Some(z) = &self.lazy {
+            for (j, c) in z.at.iter().enumerate() {
+                let v = c.get();
+                put(if v & 1 == 0 { hash(z.arena.get(v >> 1)) } else { hash(&z.src.read(v >> 1)) }, lo + j);
+            }
         }
         self.table = t;
     }

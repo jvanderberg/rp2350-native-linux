@@ -499,6 +499,8 @@ impl<'a> V<'a> {
                             }
                         }
                     }
+                    // typed by its operands and destination (contract 3.4.6)
+                    Callee::Virtual(..) => {}
                     Callee::Generic(f, targs) | Callee::Trait(f, targs) => {
                         let fd = tcx.func(*f);
                         if fd.generics as usize != targs.len() || fd.instance_of.is_some() {

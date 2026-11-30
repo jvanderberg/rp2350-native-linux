@@ -1,6 +1,5 @@
 //@ milestone: M6
 //@ expect: accept
-//@ known: S: G100 (`fn next(&mut self) -> Option<Self::Item>` with `Item = &'a T`: the result's slot takes `&mut self`'s lifetime, so kept items are E0499)
 // The borrow-heavy core of P's linked_list port (rsc6/ports
 // tests/ports/linked_list.rs): pop through `take().map` with a closure
 // writing `self.head`, peek/peek_mut, reverse, Iter and IterMut over

@@ -571,109 +571,117 @@ Probed so they're ranked with the rest; each carries `//@ by-design:`.
 
 ## 2. The matrix
 
-There are three runs, and each column says which one it is from.
-- **Plan head 61fafed** (green 2026-11-29). This is the unlabelled class
+There are four runs, and each column says which one it is from.
+- **Plan head ddfacfec** (green 2026-11-29). This is the unlabelled class
   columns. rsc-host and std come from it, and librsrt.a is rebuilt. The
   results are in `rsc/tests/coverage/results.tsv`.
-- **c281289**, the previous plan head, kept for comparison. The results
-  are in `results-c281289.tsv`.
-- **Preview.** This is 61fafed merged with rsc6/std **ca493fd** and
-  rsc6/sema **6f182bf**, run as `RSC_TREE`, with its own rsc-host, std and
-  librsrt.a. The results are in `results-preview.tsv`. It isn't a gated
-  merge; it only shows which gaps the branches have already closed.
-  - **rsc6/codegen 9c0a2f2 is left out.** It conflicts with rsc6/sema in
-    `src/meta/rmeta.rs`, `src/sema/stdmeta.rs` and `src/meta/tests.rs`.
-    Codegen's FORMAT 13/14 decodes std's FnDefs and FnInfos on demand,
-    while sema adds the FnSrc tags 19 and 20. That's a real merge for C
-    and S, not mine to resolve.
-  - Codegen's four commits past 61fafed are performance and memory work
-    (lazy std decode, the link exec, heap chunk sizes) and don't change
-    what rsc accepts.
-  - The sema merge's one conflict was in `rsc/README.md`; I took the
-    plan's side.
+- **61fafed and c281289**, the earlier plan heads, kept as works counts.
+  The results are in `results-61fafed.tsv` and `results-c281289.tsv`.
+- **Preview.** This is ddfacfec merged with rsc6/std **13fa2e95**,
+  rsc6/sema **00681530** and rsc6/codegen **b6ad3631**, run as
+  `RSC_TREE`, with its own rsc-host, std and librsrt.a. The results are in
+  `results-preview.tsv`. It isn't a gated merge; it only shows which gaps
+  the branches have already closed.
+  - **rsc6/sema conflicts with ddfacfec** in `src/sema/stdmeta.rs`. The
+    plan decodes std's FnInfo records lazily (`De::src()`), while sema's
+    branch still has the old inline decoder, with its new FnSrc tags 21
+    (ClosureFn) and 22 (StrFn).
+  - For the preview only, I took the plan's side and added tags 21 and 22
+    to `De::src()`. Sema's own synthesized-fn list doesn't include either
+    tag, so nothing else changes. S and C still have to make this merge
+    for real.
+  - std and codegen merged cleanly.
 
-All 358 probes run in about 20 seconds. Each `.tsv` has each probe's class,
+All 358 probes run in about 30 seconds. Each `.tsv` has each probe's class,
 its first error and every other error rsc reported.
+
+**Runner.** Since 2026-11-29 the programs run natively: the oracle and the
+candidates under armrun (Unicorn), linked by the host-built cross tcc
+(`rsc/harness/native.sh`, through `runner.sh`). There are no Docker runs
+any more. On ddfacfec and its preview, the native run matched the Docker
+run (qemu-arm) probe for probe: the same class and the same first error or
+difference for all 358, in both columns. The earlier heads' columns
+are from Docker.
 
 ### 2.1 By area
 
-Areas are in section 1.3's order, by commonness. The class columns are for
-the plan head.
+Areas are in section 1.3's order, by commonness.
 
-| Area | Probes | works (c281289) | works | wrong | rejects (compiler) | rejects (std) | by design | works (preview) | rejects (preview) |
-|---|---|---|---|---|---|---|---|---|---|
-| basics | 22 | 20 | 20 | 0 | 2 | 0 | 0 | 20 | 2 |
-| control | 10 | 9 | 10 | 0 | 0 | 0 | 0 | 10 | 0 |
-| own | 10 | 9 | 10 | 0 | 0 | 0 | 0 | 10 | 0 |
-| structs | 10 | 10 | 10 | 0 | 0 | 0 | 0 | 10 | 0 |
-| patterns | 22 | 19 | 21 | 0 | 1 | 0 | 0 | 21 | 1 |
-| str | 31 | 8 | 18 | 0 | 3 | 10 | 0 | 20 | 11 |
-| vec | 26 | 10 | 11 | 0 | 2 | 13 | 0 | 11 | 15 |
-| fmt | 20 | 16 | 16 | 0 | 0 | 4 | 0 | 18 | 2 |
-| iter | 30 | 8 | 17 | 0 | 2 | 11 | 0 | 17 | 13 |
-| closures | 12 | 7 | 7 | 0 | 5 | 0 | 0 | 9 | 3 |
-| optres | 10 | 3 | 5 | 0 | 0 | 5 | 0 | 6 | 4 |
-| errors | 16 | 11 | 11 | 0 | 2 | 3 | 0 | 11 | 5 |
-| hash | 14 | 9 | 12 | 0 | 0 | 2 | 0 | 12 | 2 |
-| traits | 40 | 23 | 25 | 0 | 9 | 6 | 0 | 27 | 13 |
-| num | 22 | 6 | 6 | 0 | 2 | 14 | 0 | 7 | 15 |
-| io | 17 | 10 | 14 | 0 | 0 | 3 | 0 | 14 | 3 |
-| ptr | 13 | 9 | 11 | 1 | 0 | 1 | 0 | 11 | 1 |
-| coll | 6 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 6 |
-| modules | 10 | 8 | 8 | 0 | 2 | 0 | 0 | 8 | 2 |
-| macros | 4 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 |
-| advanced | 6 | 1 | 2 | 0 | 3 | 1 | 0 | 2 | 4 |
-| design | 7 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 |
-| **total** | **358** | **196** | **234** | **1** | **33** | **79** | **11** | **244** | **102** |
+| Area | Probes | works c281289 | works 61fafed | works | wrong | rejects (compiler) | rejects (std) | by design | works (preview) | wrong (preview) | rejects (preview) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| basics | 22 | 20 | 20 | 21 | 0 | 1 | 0 | 0 | 21 | 0 | 1 |
+| control | 10 | 9 | 10 | 10 | 0 | 0 | 0 | 0 | 10 | 0 | 0 |
+| own | 10 | 9 | 10 | 10 | 0 | 0 | 0 | 0 | 10 | 0 | 0 |
+| structs | 10 | 10 | 10 | 10 | 0 | 0 | 0 | 0 | 10 | 0 | 0 |
+| patterns | 22 | 19 | 21 | 22 | 0 | 0 | 0 | 0 | 22 | 0 | 0 |
+| str | 31 | 8 | 18 | 20 | 0 | 1 | 10 | 0 | 20 | 1 | 10 |
+| vec | 26 | 10 | 11 | 11 | 0 | 2 | 13 | 0 | 12 | 0 | 14 |
+| fmt | 20 | 16 | 16 | 18 | 0 | 0 | 2 | 0 | 18 | 0 | 2 |
+| iter | 30 | 8 | 17 | 20 | 0 | 1 | 9 | 0 | 21 | 0 | 9 |
+| closures | 12 | 7 | 7 | 9 | 0 | 3 | 0 | 0 | 10 | 0 | 2 |
+| optres | 10 | 3 | 5 | 6 | 0 | 0 | 4 | 0 | 7 | 0 | 3 |
+| errors | 16 | 11 | 11 | 13 | 0 | 1 | 2 | 0 | 13 | 0 | 3 |
+| hash | 14 | 9 | 12 | 12 | 0 | 0 | 2 | 0 | 12 | 0 | 2 |
+| traits | 40 | 23 | 25 | 28 | 0 | 7 | 5 | 0 | 32 | 0 | 8 |
+| num | 22 | 6 | 6 | 7 | 0 | 1 | 14 | 0 | 8 | 0 | 14 |
+| io | 17 | 10 | 14 | 14 | 0 | 0 | 3 | 0 | 14 | 0 | 3 |
+| ptr | 13 | 9 | 11 | 11 | 1 | 0 | 1 | 0 | 11 | 1 | 1 |
+| coll | 6 | 0 | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 6 |
+| modules | 10 | 8 | 8 | 8 | 0 | 2 | 0 | 0 | 9 | 0 | 1 |
+| macros | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0 |
+| advanced | 6 | 1 | 2 | 3 | 0 | 2 | 1 | 0 | 3 | 0 | 3 |
+| design | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 |
+| **total** | **358** | **196** | **234** | **253** | **1** | **21** | **72** | **11** | **263** | **2** | **82** |
 
 ### 2.2 By rank
 
-| Rank | Probes | works (c281289) | works | wrong | rejects (compiler) | rejects (std) | by design | works, % (c281289 → 61fafed) | works (preview) | works, % (preview) |
-|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 98 | 75 | 86 | 0 | 4 | 8 | 0 | 77% → 88% | 88 | 90% |
-| 2 | 155 | 82 | 102 | 0 | 12 | 39 | 2 | 53% → 66% | 107 | 69% |
-| 3 | 82 | 35 | 41 | 0 | 12 | 22 | 7 | 43% → 50% | 44 | 54% |
-| 4 | 23 | 4 | 5 | 1 | 5 | 10 | 2 | 17% → 22% | 5 | 22% |
-| **all** | **358** | **196** | **234** | **1** | **33** | **79** | **11** | **55% → 65%** | **244** | **68%** |
+| Rank | Probes | works c281289 | works 61fafed | works | wrong | rejects (compiler) | rejects (std) | by design | works (preview) |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 98 | 75 (77%) | 86 (88%) | 89 (91%) | 0 | 2 | 7 | 0 | 91 (93%) |
+| 2 | 155 | 82 (53%) | 102 (66%) | 112 (72%) | 0 | 7 | 34 | 2 | 118 (76%) |
+| 3 | 82 | 35 (43%) | 41 (50%) | 46 (56%) | 0 | 8 | 21 | 7 | 48 (59%) |
+| 4 | 23 | 4 (17%) | 5 (22%) | 6 (26%) | 1 | 4 | 10 | 2 | 6 (26%) |
+| **all** | **358** | **196 (55%)** | **234 (65%)** | **253 (71%)** | **1** | **21** | **72** | **11** | **263 (73%)** |
 
 ### 2.3 Reading it
 
-- **Rank 1:** 75 of 98 probes work on c281289, 86 on 61fafed, and 88 in
-  the preview.
-- **Rank 2:** 82 of 155, then 102, then 107.
-- **Nothing regressed.** Every probe that worked on c281289 works on
-  61fafed, and every probe that works on 61fafed works in the preview.
-- **What 61fafed brings** (+38): 3.7's str work (iteration, splitting,
-  char patterns, `replace`, `strip_*`, `from_utf8`), `a..=b` values, most
-  Option/Result combinators, `split_first`/`split_last`/`split_at_mut`,
-  `mem::take` and `extern "C"`. That's exactly what the previous
-  preview had.
-- **What the preview adds** (+10):
-  - G38 `join`/`concat`; G35 return-position `impl Trait`; G39
-    `as_deref`; G41 `char::from_u32`; G37 u8 ASCII methods;
-    `str::matches`.
-  - A first `VecDeque` (`From<[T; N]>` is still missing).
-  - Clearer errors for a missing `FromStr` or `FromIterator`: E0277 in
-    place of E0282.
-- **Still failing at rank 1 in the preview** (10):
-  - G73: `for m in &["x"]`.
+- **Rank 1:** 75 of 98 work on c281289, 86 on 61fafed, 89 on ddfacfec and
+  91 in the preview.
+- **Rank 2:** 82 of 155, then 102, then 112, then 118.
+- **Nothing regressed.** Every probe that worked on a head works on every
+  later head and in the preview.
+- **What ddfacfec brings** (+19 over 61fafed):
+  - G73 (`for m in &["x"]`), G75 (`?` through From), G77 (patterns in fn
+    parameters), G35 (return-position `impl Trait`), G38 (`join`/`concat`),
+    G53 (collect into Result/Option).
+  - G50's float `FromStr`, G39 `as_deref`, G41 `char::from_u32`, G37 u8
+    ASCII, `Option<&T>::cloned`, `find_map`, the raw-pointer methods.
+  - G83 `#[cfg]` on items.
+- **What the preview adds** (+10): G80 fn pointers, G54 `from_str_radix`,
+  G82 trait associated consts, G42 `then_with`, `impl` inside fn bodies,
+  and `to_uppercase`/`to_lowercase`. The last of these is ASCII only, which
+  gives a wrong output (W2). L is redoing it with full tables (decision
+  (c)).
+- **Still failing at rank 1 on ddfacfec** (9):
   - G76: `assert_eq!(vec, [..])`.
   - G84: `sqrt`.
-  - `to_uppercase`, which blocks two probes.
-  - float/bool/char `FromStr`.
+  - `to_uppercase`, which blocks two probes (in the preview, as W2).
+  - G50: bool/char `FromStr`.
   - the closure pattern `find(char::is_whitespace)`.
-  - `v.get(1..3)`.
+  - G60: `v.get(1..3)` and `is_sorted`.
   - `cmp::Reverse` in a sort key.
-  - `is_sorted`.
+
+  The preview has 7 of these still failing.
 - **No crashes** in any run.
-- **One wrong output** in every run: G57, the Option niche layout
-  (section 3.1).
+- **Wrong outputs:**
+  - G57, the Option niche layout, in every run.
+  - In the preview, also W2: `to_uppercase` on non-ASCII text (section 3.1).
 - **The class split is a heuristic.** classify.py calls a missing method,
   trait impl or std path "std". The owners in section 3 are checked by
   hand.
-- **Cascades.** A missing method can cause later errors in the same probe
-  (an unknown closure argument gives "cannot find value `x`"). These are
-  left out of section 3.
+- **Cascades.** A missing method can cause later errors in the same probe.
+  These are left out of section 3. A fix can also expose the next error,
+  as G83 did for the `cfg!` macro (#33).
 - **How to rerun:**
   - `rsc/tests/coverage/run.sh` for the head.
   - `RSC_TREE=DIR/rsc RESULTS=results-preview rsc/tests/coverage/run.sh`
@@ -684,13 +692,12 @@ the plan head.
 
 ## 3. The top 30 gaps
 
-The list was ranked on c281289's preview, and the numbers stay the same
-from one refresh to the next. The Preview column gives each gap's state
-in the current preview (61fafed + std ca493fd + sema 6f182bf).
-- A row the preview fixes stays in the list until its fix reaches a plan
-  head. Then it moves to section 3.2.
-- The two rows the preview fixes now (#1 and #13) leave room for the next
-  two open gaps, listed at the end of 3.3.
+The list was ranked on c281289's preview, and the numbers never change
+or get reused.
+- A row whose fix reaches a plan head leaves the table for section 3.2.
+- Newly found or newly exposed gaps are added at the end, from #31 on.
+- The Status column gives each row's state on plan head ddfacfec and in
+  the current preview.
 
 **How it's ranked:** commonness × effort.
 - **Commonness** is the gaps.py weight: the probes a gap blocks, at 8, 4, 2
@@ -709,47 +716,47 @@ numbers are in the Gap column, and the owners of routed rows are the
 coordinator's.
 "Planned" means a docs/rsc-m6-plan.md item covers it.
 
-**Columns:** Probes is the count blocked on c281289, with rank-1 probes
-in brackets. Preview is the state in the current preview.
+**Columns:** Probes is the count blocked on c281289 (or, for #31 on, on
+ddfacfec), with rank-1 probes in brackets.
 
-| # | Gap | Minimal repro | Class | Owner | Size | Probes (r1) | Preview | Note |
+| # | Gap | Minimal repro | Class | Owner | Size | Probes (r1) | Status | Note |
 |---|---|---|---|---|---|---|---|---|
-| 1 | **G38**: slice `join`/`concat` | `fn main() { println!("{}", vec!["a", "b"].join(",")); }` | std | L | S | 5 (2) | **fixed in the preview** | blocks most `impl Display` bodies (`fmt/display_impl`, rank 1 now) |
-| 2 | **G73**: `for x in &arr` false reject when the array's elements are references | `fn main() { let a = ["x", "y"]; for m in &a { let _ = m; } }` → "lifetime may not live long enough" at 1:1 | compiler (false reject) | S (top priority; B found it too) | S–M | 1 (1) | open | `[i32; N]`, `Vec<&str>`, `.iter()` and `&[&str]` all work. The Book's chapter 3 arrays are `["Jan", ..]` |
-| 3 | `Ordering::then_with` (**G42**) and `cmp::Reverse` | `fn main() { println!("{:?}", 1.cmp(&1).then_with(\|\| 2.cmp(&3))); }`; `v.sort_by_key(\|&x\| std::cmp::Reverse(x))` | std | L | S | 5 (1) | open | the two-key sort (`vec/sort_by`, rank 1 now) and min-heaps |
-| 4 | case conversion: `to_uppercase`/`to_lowercase` (str, String, char), `make_ascii_uppercase`/`lowercase` | `fn main() { println!("{}", "ab".to_uppercase()); }` | std | L | M | 6 (2) | open | Unicode case needs rustc 1.97's tables, as `is_alphabetic` has |
-| 5 | **G50**: float `FromStr`: `parse::<f64>()`, `parse::<f32>()`; bool and char `FromStr` | `fn main() { let x: f64 = "1.5".parse().unwrap(); println!("{x}"); }` | std | L (+S: the message) | M | 2 (1) | open. bool and char `FromStr` are missing too. The preview says E0277 "`f64: FromStr` is not satisfied" in place of E0282 | rsc says E0282 "type annotations needed". Correct rounding needs Eisel-Lemire or a big-decimal fallback |
-| 6 | **G75**: `?` converting through From when the value's type comes from the binding | `let n: i64 = s.parse()?;` in a fn returning `Result<i64, E>`, with `impl From<ParseIntError> for E` → E0277 "`i64: FromStr<E>`" | compiler (false reject) | S (high) | S–M | 1 (0) | open | `parse::<i64>()?` works, and so does a `?` without From. Every program with its own error enum hits this |
+| 3 | `Ordering::then_with` (**G42**) and `cmp::Reverse` | `fn main() { println!("{:?}", 1.cmp(&1).then_with(\|\| 2.cmp(&3))); }`; `v.sort_by_key(\|&x\| std::cmp::Reverse(x))` | std | L | S | 5 (1) | open on the head; **fixed in the preview** for `then_with` (G42). `cmp::Reverse` is still open | the two-key sort (`vec/sort_by`, rank 1 now) and min-heaps |
+| 4 | case conversion: `to_uppercase`/`to_lowercase` (str, String, char), `make_ascii_uppercase`/`lowercase` | `fn main() { println!("{}", "ab".to_uppercase()); }` | std | L | M | 6 (2) | open on the head; **wrong in the preview**: ASCII only (G65, W2) | Unicode case needs rustc 1.97's tables, as `is_alphabetic` has |
+| 5 | **G50**: float `FromStr`: `parse::<f64>()`, `parse::<f32>()`; bool and char `FromStr` | `fn main() { let x: f64 = "1.5".parse().unwrap(); println!("{x}"); }` | std | L (+S: the message) | M | 2 (1) | partly: float `FromStr` is in on ddfacfec; bool and char are open | rsc says E0282 "type annotations needed". Correct rounding needs Eisel-Lemire or a big-decimal fallback |
 | 7 | **G84**: float math needing libm: `sqrt`, `powf`, `sin`/`cos`/`tan`/`asin`/`atan2`, `exp`, `ln`, `log10`/`log2`, `hypot`, `cbrt`, `mul_add` | `fn main() { println!("{}", 2.0f64.sqrt()); }` | std + runtime | L, binding musl's libm through `extern "C"` (high) | M | 3 (1) | open | known gap (3.6). `sqrt` alone is small and correctly rounded, and it's the rank-1 one |
 | 8 | **G76**: `Vec<T> == [T; N]`, `assert_eq!(v, [1, 2])` | `fn main() { assert_eq!(vec![1, 2], [1, 2]); }` → E0308 | std (const generics) | L | M | 2 (1) | open | rustc's impl is `PartialEq<[U; N]> for Vec<T>`. Tests compare with array literals all the time |
-| 9 | slice methods: `windows`, `chunks`, `chunks_exact`, `is_sorted` and `get(a..b)` (**G60**), `binary_search_by`, `partition_point`, `rotate_left`/`right`, `drain`, `splice`, `dedup_by_key`, `shrink_to_fit`, `into_boxed_slice`, `as_mut_ptr` | `fn main() { println!("{}", [1, 2, 3].windows(2).count()); }` | std | L | S–M | 9 (2) | partly: `split_first`/`split_last`/`split_at_mut` are in | `windows`/`chunks` are everyday Advent-of-Code tools. `get(range)` needs SliceIndex |
-| 10 | Iterator adapters: `flatten`, `find_map`, `max_by`/`min_by`, `rposition`, `cycle`, `partition`, `unzip`, `scan`, `inspect`, `map_while`, `Iterator::eq` (**G87**), `Peekable::next_if` (**G64**); `iter::{once, repeat, empty}` (**G43**), `from_fn`, `successors`, `repeat_with` | `fn main() { let v: Vec<i32> = vec![Some(1), None].into_iter().flatten().collect(); println!("{:?}", v); }` | std | L | S each | 12 (0) | open | `inspect` and `unzip` are planned 3.7.3 |
-| 11 | **G53**: `collect()` into `Result<Vec<_>, _>` / `Option<Vec<_>>` | `fn main() { let r: Result<Vec<i32>, _> = ["1"].iter().map(\|s\| s.parse::<i32>()).collect(); println!("{:?}", r); }` → E0282 | std (+S: the message) | L | S | 1 (0) | open; the preview says E0277 `FromIterator` in place of E0282 | RBE 18.6. It was hidden behind `chars` on the head |
-| 12 | `dyn Trait`: `&dyn`, `Box<dyn Trait>` in a Vec, `Box<dyn Fn>`, `Box<dyn Error>` | `trait A { fn f(&self) -> i32; } struct B; impl A for B { fn f(&self) -> i32 { 1 } } fn main() { let b: Box<dyn A> = Box::new(B); println!("{}", b.f()); }` | compiler | S + C | L | 6 (0) | open | **3.4, in progress** |
-| 13 | **G35**: return-position `impl Trait` | `fn evens() -> impl Iterator<Item = u32> { (0..10).filter(\|x\| x % 2 == 0) }` | compiler | S | M–L | 3 (0) | **fixed in the preview** | routed |
-| 14 | Option/Result, the rest: `Option::flatten`, `as_deref` (**G39**), `Option<&T>::cloned`; `Result::is_ok_and`, `is_err_and` | `fn main() { println!("{:?}", Some(Some(1)).flatten()); }` | std | L | S | 5 (0) | partly: `as_deref` is in as well; `flatten`, `cloned`, `is_ok_and` and `is_err_and` are open | planned 3.7.2 |
-| 15 | str patterns, the rest: closure patterns (`find(char::is_whitespace)`, `trim_start_matches(char::is_numeric)`), `trim_start_matches`/`trim_end_matches` (**G67**), `replacen`, `rsplit_once`; `matches`, `match_indices`, `split_terminator` (**G40**) | `fn main() { println!("{:?}", "a b".find(char::is_whitespace)); }` → "`fn item: Pattern` is not satisfied" | std | L | S | 5 (1) | partly: `matches` is in; closure patterns, `trim_*_matches`, `split_terminator`, `match_indices`, `replacen` and `rsplit_once` are open | closure patterns wait for G25 |
-| 16 | RangeFrom and RangeFull as values: `zip(1..)`, `drain(..)` (slicing `&v[..]` already works) | `fn main() { let v: Vec<(char, i32)> = "ab".chars().zip(1..).collect(); println!("{:?}", v); }` | compiler + std | S (hook) + L | S | 2 (0) | partly: `a..=b` values are in | `zip(1..)` is the usual numbering idiom |
-| 17 | const generics, **by design for now** | `fn sum<const N: usize>(a: [i32; N]) -> i32 { a.iter().sum() }` | by design | S + C | L | 1 (0) | — | rank 2. It would also unblock gap 8, `Hash for [T; N]` and the `to/from_*_bytes` methods. It ranks highest of the by-design items |
-| 18 | std conversions: **G85** (`TryFrom`/`TryInto` from the 2021 prelude, `From<char> for String`, `from_utf8`); `char::from_u32` (**G41**); `from_str_radix` (**G54**); and `Into<Vec<u8>>`/`Box<str>`/`Option<T>` | `fn main() { println!("{:?}", u8::try_from(300i32).is_err()); }` | std | L | S | 4 (0) | partly: `from_utf8` and `char::from_u32` are in | |
-| 19 | **G77**: patterns in fn parameters | `fn f(&(x, y): &(i32, i32)) -> i32 { x + y } fn main() { println!("{}", f(&(1, 2))); }` | compiler | S | S–M | 2 (0) | open | closures take them already. The Book's 18.1, and `Index<(usize, usize)>` impls |
+| 9 | slice methods: `windows`, `chunks`, `chunks_exact`, `is_sorted` and `get(a..b)` (**G60**), `binary_search_by`, `partition_point`, `rotate_left`/`right`, `drain`, `splice`, `dedup_by_key`, `shrink_to_fit`, `into_boxed_slice`, `as_mut_ptr` | `fn main() { println!("{}", [1, 2, 3].windows(2).count()); }` | std | L | S–M | 9 (2) | open | `windows`/`chunks` are everyday Advent-of-Code tools. `get(range)` needs SliceIndex |
+| 10 | Iterator adapters: `flatten`, `find_map`, `max_by`/`min_by`, `rposition`, `cycle`, `partition`, `unzip`, `scan`, `inspect`, `map_while`, `Iterator::eq` (**G87**), `Peekable::next_if` (**G64**); `iter::{once, repeat, empty}` (**G43**), `from_fn`, `successors`, `repeat_with` | `fn main() { let v: Vec<i32> = vec![Some(1), None].into_iter().flatten().collect(); println!("{:?}", v); }` | std | L | S each | 12 (0) | partly: `find_map` is in on ddfacfec; the rest are open | `inspect` and `unzip` are planned 3.7.3 |
+| 12 | `dyn Trait`: `&dyn`, `Box<dyn Trait>` in a Vec, `Box<dyn Fn>`, `Box<dyn Error>` | `trait A { fn f(&self) -> i32; } struct B; impl A for B { fn f(&self) -> i32 { 1 } } fn main() { let b: Box<dyn A> = Box::new(B); println!("{}", b.f()); }` | compiler | S + C | L | 6 (0) | open (3.4) | **3.4, in progress** |
+| 14 | Option/Result, the rest: `Option::flatten`, `as_deref` (**G39**), `Option<&T>::cloned`; `Result::is_ok_and`, `is_err_and` | `fn main() { println!("{:?}", Some(Some(1)).flatten()); }` | std | L | S | 5 (0) | partly: `as_deref` and `cloned` are in on ddfacfec; `flatten`, `is_ok_and` and `is_err_and` are open | planned 3.7.2 |
+| 15 | str patterns, the rest: closure patterns (`find(char::is_whitespace)`, `trim_start_matches(char::is_numeric)`), `trim_start_matches`/`trim_end_matches` (**G67**), `replacen`, `rsplit_once`; `matches`, `match_indices`, `split_terminator` (**G40**) | `fn main() { println!("{:?}", "a b".find(char::is_whitespace)); }` → "`fn item: Pattern` is not satisfied" | std | L | S | 5 (1) | partly: `matches` is in on ddfacfec; closure patterns, `trim_*_matches`, `split_terminator`, `match_indices`, `replacen` and `rsplit_once` are open | closure patterns wait for G25 |
+| 16 | RangeFrom and RangeFull as values: `zip(1..)`, `drain(..)` (slicing `&v[..]` already works) | `fn main() { let v: Vec<(char, i32)> = "ab".chars().zip(1..).collect(); println!("{:?}", v); }` | compiler + std | S (hook) + L | S | 2 (0) | open | `zip(1..)` is the usual numbering idiom |
+| 17 | const generics, **by design for now** | `fn sum<const N: usize>(a: [i32; N]) -> i32 { a.iter().sum() }` | by design | S + C | L | 1 (0) | by design | rank 2. It would also unblock gap 8, `Hash for [T; N]` and the `to/from_*_bytes` methods. It ranks highest of the by-design items |
+| 18 | std conversions: **G85** (`TryFrom`/`TryInto` from the 2021 prelude, `From<char> for String`, `from_utf8`); `char::from_u32` (**G41**); `from_str_radix` (**G54**); and `Into<Vec<u8>>`/`Box<str>`/`Option<T>` | `fn main() { println!("{:?}", u8::try_from(300i32).is_err()); }` | std | L | S | 4 (0) | partly: `from_utf8` and `char::from_u32` are in on ddfacfec, and `from_str_radix` (G54) in the preview. TryFrom, `From<char>` and the Intos are open | |
 | 20 | float and int methods: float `rem_euclid`, `clamp`, `total_cmp`, `is_finite`, `is_sign_*`; int `unsigned_abs`, `count_zeros`, `rotate_*`, `swap_bytes`, `next_power_of_two`, `isqrt`, `ilog*`, `to/from_le/be_bytes`; `f64::consts` (`PI`, `E`, `TAU`) | `fn main() { println!("{} {}", 2.5f64.clamp(0.0, 1.0), std::f64::consts::PI); }` | std | L (consts: +C/S, std consts in .rmeta, G14) | S | 10 (0) | open | |
 | 21 | `std::error::Error` | `use std::error::Error; #[derive(Debug)] struct E; impl std::fmt::Display for E { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "e") } } impl Error for E {} fn main() {}` | std | L (+S: "this standard library trait is not supported") | S | 2 (0) | open | `Box<dyn Error>` also needs 3.4 |
-| 22 | **G36**: `VecDeque` | `use std::collections::VecDeque; fn main() { let mut q = VecDeque::new(); q.push_back(1); println!("{:?}", q.pop_front()); }` | std | L | M | 1 (0) | partly: `VecDeque` is in; `VecDeque::from([..])` (`From<[T; N]>`, with G36) is open | routed. Every BFS |
+| 22 | **G36**: `VecDeque` | `use std::collections::VecDeque; fn main() { let mut q = VecDeque::new(); q.push_back(1); println!("{:?}", q.pop_front()); }` | std | L | M | 1 (0) | partly: `VecDeque` is in on ddfacfec; `From<[T; N]>` is open | routed. Every BFS |
 | 23 | `BTreeMap` / `BTreeSet` (`range`, `first_key_value`, ordered iteration) | `use std::collections::BTreeMap; fn main() { let mut m = BTreeMap::new(); m.insert(2, 'b'); m.insert(1, 'a'); println!("{:?}", m); }` | std | L | L (M as a sorted Vec) | 4 (0) | open | a sorted Vec matches rustc's observable behaviour |
 | 24 | **G78**: HashSet set operations: `union`, `intersection`, `difference`, `symmetric_difference`; `HashMap::retain`, `HashSet::drain` | `use std::collections::HashSet; fn main() { let a: HashSet<i32> = [1, 2].into_iter().collect(); println!("{}", a.union(&a).count()); }` | std | L | S | 2 (0) | open | |
 | 25 | **G79**: `BinaryHeap` | `use std::collections::BinaryHeap; fn main() { let mut h = BinaryHeap::new(); h.push(3); h.push(5); println!("{:?}", h.pop()); }` | std | L | S–M | 1 (0) | open | with gap 3's `Reverse`, Dijkstra |
-| 26 | **G80**: fn pointers: calling through `&fn`, a non-capturing closure coerced to `fn` | `fn inc(x: i32) -> i32 { x + 1 } fn main() { let t = [inc]; for f in t.iter() { println!("{}", f(1)); } let g: fn(i32) -> i32 = \|x\| x * 2; println!("{}", g(2)); }` | compiler | S | S | 1 (0) | open | E0618 "expected function, found `&fn(i32) -> i32`"; E0308 on the coercion |
+| 26 | **G80**: fn pointers: calling through `&fn`, a non-capturing closure coerced to `fn` | `fn inc(x: i32) -> i32 { x + 1 } fn main() { let t = [inc]; for f in t.iter() { println!("{}", f(1)); } let g: fn(i32) -> i32 = \|x\| x * 2; println!("{}", g(2)); }` | compiler | S | S | 1 (0) | **fixed in the preview** | E0618 "expected function, found `&fn(i32) -> i32`"; E0308 on the coercion |
 | 27 | **G81**: Formatter API in user impls: `f.pad`, `f.alternate()`, `f.width()`, `f.precision()`, `debug_struct`, `debug_list` | `use std::fmt; struct N; impl fmt::Display for N { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.pad("n") } } fn main() { println!("[{:>3}]", N); }` | compiler (built-in fmt) | L | M | 2 (0) | open | a struct's Display printed with a width needs `pad` |
-| 28 | **G82**: associated consts in traits | `trait T { const N: u32; } struct A; impl T for A { const N: u32 = 3; } fn main() { println!("{}", A::N); }` | compiler | S | M | 1 (0) | open | inherent associated consts work |
-| 29 | **G83**: `#[cfg(..)]` on items | `#[cfg(target_pointer_width = "32")] fn w() -> u32 { 32 } #[cfg(target_pointer_width = "64")] fn w() -> u32 { 64 } fn main() { println!("{}", w()); }` → E0428 | compiler | S | S | 1 (0) | open | `#[cfg(test)] mod tests` and `cfg!(..)` work |
-| 30 | `impl` blocks inside fn bodies | `fn main() { struct X; impl X { fn f(&self) -> i32 { 1 } } println!("{}", X.f()); }` → "an `impl` inside a function body is not supported" | compiler | S | S | 1 (0) | open | the local struct is accepted; its impl isn't. Moved up when macro_rules left the list |
+| 28 | **G82**: associated consts in traits | `trait T { const N: u32; } struct A; impl T for A { const N: u32 = 3; } fn main() { println!("{}", A::N); }` | compiler | S | M | 1 (0) | **fixed in the preview** | inherent associated consts work |
+| 30 | `impl` blocks inside fn bodies | `fn main() { struct X; impl X { fn f(&self) -> i32 { 1 } } println!("{}", X.f()); }` → "an `impl` inside a function body is not supported" | compiler | S | S | 1 (0) | **fixed in the preview** | the local struct is accepted; its impl isn't. Moved up when macro_rules left the list |
+| 31 | **G107**: `Extend<&T>` for Vec: `v.extend(slice.iter())`, `v.extend(&other)` | `fn main() { let mut v = vec![1]; v.extend([2, 3].iter()); println!("{:?}", v); }` → E0277 "`Iter<i32>: IntoIterator<..>` is not satisfied" | std | L | S | 1 (0) | open | new in the list; rank 2. `extend_from_slice` works |
+| 32 | **G108**: `static mut` | `static mut N: u32 = 0; fn main() { unsafe { N += 1; println!("{}", N); } }` | compiler | S | S | 1 (0) | open | the Book's 19.1. Immutable statics work |
+| 33 | **G109**: the `cfg!(..)` macro | `fn main() { println!("{}", cfg!(target_os = "linux")); }` → "the macro `cfg!` is not supported" | compiler | S | S | 1 (0) | open | exposed by G83 (`#[cfg]` items work now) |
+| 34 | **G70**: `AsRef<str>` / `AsRef<[T]>` bounds | `fn f<S: AsRef<str>>(s: S) -> usize { s.as_ref().len() } fn main() { println!("{}", f("ab")); }` → "this standard library trait is not supported" | std + compiler | L | S | 1 (0) | open | `impl Into<String>` params work |
+| 35 | **G110**: `env::var` | `fn main() { println!("{}", std::env::var("X").is_err()); }` | std + runtime | L | S | 1 (0) | open | the Book's 12.5 |
+| 36 | `std::time::Instant` / `Duration`, **by design for now** | `fn main() { let t = std::time::Instant::now(); println!("{}", t.elapsed().as_secs() < 60); }` | by design | L + C (a clock call) | S–M | 1 (0) | by design | rank 3. The highest by-design item after const generics (#17) |
 
 ### 3.1 Wrong output
 
 | # | Gap | Repro | Owner | Size |
 |---|---|---|---|---|
 | W1 (**G57**) | No niche layout for Option. `size_of::<Option<Box<i32>>>()` is 8 (rustc: 4). `Option<&T>` is the same; `Option<bool>` is 2 (rustc: 1); `Option<char>` is 8; `Option<Vec<T>>` and `Option<String>` are 16 (rustc: 12). The preview is the same | `fn main() { println!("{}", std::mem::size_of::<Option<Box<i32>>>()); }` | C (routed, priority medium) | M |
+| W2 (**G65**) | `str::to_uppercase`/`to_lowercase` map ASCII only. `"Hello, Wörld!".to_uppercase()` gives `HELLO, WöRLD!` (rustc: `HELLO, WÖRLD!`), and `"ß".to_uppercase()` gives `ß` (rustc: `SS`). Preview only (std 13fa2e95) | probe `str/case`, **G65's acceptance test**. It now also checks final sigma (`"ΟΔΟΣ ΣΑΣ".to_lowercase()` is `οδος σας`, with ς), `"İ".to_lowercase()` expanding to 2 chars, and titlecase `ǅ` → `Ǆ` | L. **Decided (c):** full Unicode case mapping with core's tables (disk cost only, the user's call). L is redoing G65; until it lands, the probe counts as wrong | M |
 
 Only `size_of` shows it in output, so it's rank 4 as output. As memory it
 matters more: each `Option<Box<Node>>` link in a list or tree is twice the
@@ -757,39 +764,45 @@ size, on the board's heap, and nullable pointers don't have rustc's ABI.
 
 ### 3.2 Fixed
 
-**On plan head 61fafed:** these were missing at c281289 and work now.
+**On plan head ddfacfec (since 61fafed).** Rows #1, #2, #6, #11, #13, #19
+and #29 are retired:
+- **#1 G38** `join`/`concat`; **#2 G73** `for m in &["x"]`; **#6 G75** `?`
+  through From; **#11 G53** collect into `Result<Vec<_>, _>`; **#13 G35**
+  return-position `impl Trait`; **#19 G77** patterns in fn parameters;
+  **#29 G83** `#[cfg]` on items (the `cfg!` macro it exposed is #33).
+- **Partial fixes:**
+  - G50's float `FromStr` (#5);
+  - G39 `as_deref` and `Option<&T>::cloned` (#14);
+  - `find_map` (#10);
+  - `str::matches` (#15);
+  - G41 `char::from_u32` (#18);
+  - `VecDeque` (#22).
+- **Not in the list:** G37 u8 ASCII methods; the raw-pointer methods
+  `add`, `offset`, `is_null`.
+
+**On plan head 61fafed (since c281289):**
 - **str iteration and splitting (3.7.1):** `chars`, `bytes`,
   `char_indices`, `split`, `split_whitespace`, `lines`, `splitn`, `rsplit`,
   `split_once`. Char patterns in `contains`/`find`. `replace`,
   `strip_prefix`/`strip_suffix`, `String::retain`, `String::from_utf8`,
-  `str::from_utf8`. On c281289, these blocked 36 probes, nine of them rank 1.
-- **`a..=b` as a value (3.7.4):** `(1..=n).sum()`, `(1..=5).map(..)`,
-  `(0..=20).rev().step_by(5)`.
-- **Most Option/Result combinators (3.7.2).** What's left is gap 14.
-- **`split_first`, `split_last`, `split_at_mut`; `mem::take`.**
-- **`extern "C"` blocks (3.8).**
-- **Probes c281289 stopped early that now work:** `let-else`,
-  `io::read_to_string`, `stdin().lock().lines()`, `fs::read_to_string`, a
-  Box tree, `impl FromStr`.
+  `str::from_utf8`. On c281289, these blocked 36 probes, nine of them
+  rank 1.
+- **`a..=b` as a value (3.7.4).**
+- **Most Option/Result combinators (3.7.2).**
+- **`split_first`, `split_last`, `split_at_mut`; `mem::take`; `extern "C"`
+  (3.8).**
 
-**In the preview only** (std ca493fd, sema 6f182bf). Don't route these
-again:
-- G38 `join`/`concat` (#1), G35 return-position `impl Trait` (#13).
-- G39 `as_deref`, G41 `char::from_u32`, G37 u8 ASCII methods,
-  `str::matches`.
-- `VecDeque`, apart from `From<[T; N]>`.
+**In the preview only** (std 13fa2e95, sema 00681530, codegen b6ad3631).
+Don't route these again:
+- G80 fn pointers (#26); G82 trait associated consts (#28); `impl` inside
+  fn bodies (#30).
+- G42 `then_with` (#3); G54 `from_str_radix` (#18).
+- `to_uppercase`/`to_lowercase`, ASCII only (#4, W2).
 
-### 3.3 Below the top 30
+### 3.3 Below the list
 
 In rough order. Each one blocks a single rank-3 or rank-4 probe, or is by
 design.
-- **`std::time::Instant` / `Duration`, by design for now** (rank 3; L+C,
-  S–M). This is the only one of the by-design items besides const generics
-  that comes close to the top 30. Benchmarks and progress output use it,
-  and the runtime would need a clock call.
-- **`AsRef<str>`, `AsRef<[T]>` bounds** (L+S, S). `impl Into<String>`
-  params work.
-- **`env::var`** (L+C, S).
 - **`Path`/`PathBuf`.** Known: there are no custom DSTs.
 - **`OpenOptions`, `fs::create_dir`, `read_dir`** (L+C, M).
 - **`std::num::Wrapping`** (L, S).
@@ -799,8 +812,6 @@ design.
 - **i128/u128** (S+C, L).
 - **`union`** (S+C, M).
 - **Qualified paths `<T as Trait>::f`** (S, M).
-- **Raw-pointer methods** `add`, `offset`, `is_null`, and
-  `slice::from_raw_parts_mut` (L, S).
 - **`std::process::Command`, by design** (rank 4).
 - **By design, all of them rank 3–4:** threads, mpsc, Arc/Mutex, async,
   and `macro_rules!` (out of scope, decided 2026-11-29; its 4 probes carry
@@ -809,11 +820,7 @@ design.
   target leaking into operand inference) didn't show up in any probe.
   Both are in 61fafed now.
 
-The next two open gaps, which fill the places #1 and #13 leave once their
-fixes reach a plan head:
-- **`static mut`** (S/C, S; blocks two probes, rank 3 and rank 4).
-- **`std::time::Instant` / `Duration`**, by design for now (rank 3, the
-  first item above).
+- **`slice::from_raw_parts_mut`, `as_mut_ptr`** (L, S).
 
 ### 3.4 Already working
 

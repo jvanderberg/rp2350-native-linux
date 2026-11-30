@@ -16,7 +16,8 @@ them), PROBES is rsc/tests/coverage. Each probe gets one class:
               std type that isn't there)
   design      rsc rejects it, and the probe says `//@ by-design:`
   crash       rsc-host crashed or hung, the link failed, or the program
-              died by a signal or a timeout where the oracle didn't
+              died by a signal, a timeout or a runner error (armrun's
+              125) where the oracle didn't
   probe-error the oracle didn't build or run (a bug in the probe)
   not-run     rsc compiled it, but there's no run (the container failed)
 
@@ -142,8 +143,8 @@ def classify(work, pdir, pid):
         return "works", ""
     st = int((read(os.path.join(work, "cand", n + ".status")) or "0").strip() or 0)
     ost = int((read(os.path.join(work, "oracle", n + ".status")) or "0").strip() or 0)
-    if st != ost and (st == 124 or st > 128 or st == 1 and "Segmentation" in (read(os.path.join(work, "cand", n + ".stderr")) or "")):
-        return "crash", "status %d (%s); %s" % (st, "timeout" if st == 124 else "signal %d" % (st - 128), why)
+    if st != ost and (st in (124, 125) or st > 128 or st == 1 and "Segmentation" in (read(os.path.join(work, "cand", n + ".stderr")) or "")):
+        return "crash", "status %d (%s); %s" % (st, "timeout" if st == 124 else "runner error" if st == 125 else "signal %d" % (st - 128), why)
     return "wrong", why
 
 

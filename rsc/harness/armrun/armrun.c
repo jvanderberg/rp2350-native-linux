@@ -514,7 +514,20 @@ static int32_t syscall_(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint
 		return put_stat64(a1, &st);
 	}
 	case 327: return do_stat(dirfd_((int32_t)a0), a1, a2, a3);	/* fstatat64 */
-	case 397: return -LENOSYS;	/* statx: musl and std fall back to the above */
+	case 397: {	/* statx (dfd, path, flags, mask, buf): mode, size, blocks */
+		struct stat st;
+		char *p = rdstr(a1);
+		int r;
+		if (!p) return -LEFAULT;
+		if (!*p && (a2 & 0x1000)) r = fstat((int)a0, &st);
+		else r = fstatat(dirfd_((int32_t)a0), p, &st, atflags(a2) & AT_SYMLINK_NOFOLLOW);
+		free(p);
+		if (r < 0) return herr();
+		uint8_t x[256] = {0};
+		uint32_t m = 0x603; uint16_t mode = (uint16_t)st.st_mode; uint64_t sz = (uint64_t)st.st_size, bl = (uint64_t)st.st_blocks;
+		memcpy(x, &m, 4); memcpy(x + 28, &mode, 2); memcpy(x + 40, &sz, 8); memcpy(x + 48, &bl, 8);
+		return wr(a4, x, 256) ? -LEFAULT : 0;
+	}
 	case 10: case 40:	/* unlink, rmdir */
 		if (!(p = rdstr(a0))) return -LEFAULT;
 		r = ret(nr == 10 ? unlink(p) : rmdir(p));

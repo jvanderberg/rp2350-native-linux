@@ -370,10 +370,34 @@ impl<'a> Gen<'_, 'a> {
                     }
                 }
             }
-            // `slice_from_raw_parts` (std-lite): a fat pointer made from a
-            // thin raw pointer and a length; its regions, if any (`&[T]`),
-            // get no constraints, as rustc's (raw pointers carry none).
-            Rvalue::Aggregate(AggKind::FatPtr(_), _) => {}
+            // An unsizing to a dyn (3.4.4, 3.4.8): `[data, vtable]`, the
+            // thin data pointer's own region outliving the fat one's, and
+            // every region of the pointee outliving the object lifetime.
+            // Otherwise `slice_from_raw_parts` (std-lite), a thin raw
+            // pointer and a length: its regions, if any (`&[T]`), get no
+            // constraints, as rustc's (raw pointers carry none).
+            Rvalue::Aggregate(AggKind::FatPtr(_), ops) => {
+                let (Some(d), Some(a)) = (self.pty(p), ops.first().and_then(|o| self.oty(o))) else { return };
+                let pool = &self.cx.pool;
+                let (TyKind::Ref(_, dt) | TyKind::RawPtr(_, dt), TyKind::Ref(_, at) | TyKind::RawPtr(_, at)) = (tcx.kind(d.ty), tcx.kind(a.ty)) else { return };
+                if !matches!(tcx.kind(*dt), TyKind::Dyn(..)) {
+                    return;
+                }
+                let (dr, ar) = (matches!(tcx.kind(d.ty), TyKind::Ref(..)) as u32, matches!(tcx.kind(a.ty), TyKind::Ref(..)) as u32);
+                let obj = d.region(pool, dr);
+                let mut cons = Vec::new();
+                if dr + ar == 2 {
+                    cons.push((a.region(pool, 0), d.region(pool, 0)));
+                }
+                for j in 0..places::nregions(tcx, *at) {
+                    cons.push((a.region(pool, ar + j), obj));
+                }
+                for (x, y) in cons {
+                    if x != y && x != NONE && y != NONE {
+                        self.out.cons.push((x, y));
+                    }
+                }
+            }
             Rvalue::Aggregate(kind, ops) => {
                 let Some(d) = self.pty(p) else {
                     return;
@@ -498,7 +522,7 @@ impl<'a> Gen<'_, 'a> {
         // declaration: `Self` is Param(0)), or an instance: the generic
         // fn's declared signature, by substitution below.
         let callee = match func {
-            Callee::Generic(g, _) | Callee::Trait(g, _) => Some(*g),
+            Callee::Generic(g, _) | Callee::Trait(g, _) | Callee::Virtual(_, g) => Some(*g),
             Callee::Fn(f) => Some(tcx.fns.get(f.0 as usize).and_then(|d| d.instance_of.as_ref()).map_or(*f, |i| i.0)),
             Callee::Ptr(_) => None,
         };
