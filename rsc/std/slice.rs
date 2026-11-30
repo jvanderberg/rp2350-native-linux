@@ -893,32 +893,137 @@ impl<'a, T> DoubleEndedIterator for Windows<'a, T> {
 
 impl<'a, T> ExactSizeIterator for Windows<'a, T> {}
 
-/// G38: `[S].join(sep)` for string-like S (alloc's: the exact length
-/// reserved first). Core's join and concat are one generic `Join` and
-/// `Concat`, which need G32 here.
-pub trait StrJoinExt {
-    fn join(&self, sep: &str) -> String;
+/// G38: `[S].join(sep)`: a String for String and &str items (with a
+/// &str separator; a &String one too, as rustc infers it), a Vec<T> for
+/// Vec<T> and &[T] items (with a &T or a &[T] separator); alloc's exact
+/// capacities. One trait over the item type, as SliceConcatExt (two
+/// would be E0034 in rsc), its separator a type parameter (core's
+/// `Join<Separator>`).
+pub trait StrJoinExt<S> {
+    fn join<Sep>(&self, sep: Sep) -> <S as Joinable<Sep>>::Output
+    where
+        S: Joinable<Sep>;
 }
 
-impl<S: Borrow<str>> StrJoinExt for [S] {
-    fn join(&self, sep: &str) -> String {
-        let n = self.len();
-        if n == 0 {
-            return String::new();
-        }
-        let mut len = sep.len() * (n - 1);
-        for x in self.iter() {
-            len += Borrow::<str>::borrow(x).len();
-        }
-        let mut out = String::with_capacity(len);
-        for i in 0..n {
-            if i > 0 {
-                out.push_str(sep);
-            }
-            out.push_str(Borrow::<str>::borrow(&self[i]));
-        }
-        out
+impl<S> StrJoinExt<S> for [S] {
+    fn join<Sep>(&self, sep: Sep) -> <S as Joinable<Sep>>::Output
+    where
+        S: Joinable<Sep>,
+    {
+        S::__rsc_join(self, sep)
     }
+}
+
+#[doc(hidden)]
+pub trait Joinable<Sep>: Sized {
+    type Output;
+    fn __rsc_join(v: &[Self], sep: Sep) -> Self::Output;
+}
+
+impl<'s> Joinable<&'s str> for String {
+    type Output = String;
+    fn __rsc_join(v: &[String], sep: &'s str) -> String {
+        join_strs(v, sep)
+    }
+}
+
+impl<'s> Joinable<&'s String> for String {
+    type Output = String;
+    fn __rsc_join(v: &[String], sep: &'s String) -> String {
+        join_strs(v, sep.as_str())
+    }
+}
+
+impl<'a, 's> Joinable<&'s str> for &'a str {
+    type Output = String;
+    fn __rsc_join(v: &[&'a str], sep: &'s str) -> String {
+        join_strs(v, sep)
+    }
+}
+
+impl<'a, 's> Joinable<&'s String> for &'a str {
+    type Output = String;
+    fn __rsc_join(v: &[&'a str], sep: &'s String) -> String {
+        join_strs(v, sep.as_str())
+    }
+}
+
+impl<'s, T: Clone> Joinable<&'s T> for Vec<T> {
+    type Output = Vec<T>;
+    fn __rsc_join(v: &[Vec<T>], sep: &'s T) -> Vec<T> {
+        join_slices(v, core_slice_of(sep))
+    }
+}
+
+impl<'s, T: Clone> Joinable<&'s [T]> for Vec<T> {
+    type Output = Vec<T>;
+    fn __rsc_join(v: &[Vec<T>], sep: &'s [T]) -> Vec<T> {
+        join_slices(v, sep)
+    }
+}
+
+impl<'a, 's, T: Clone> Joinable<&'s T> for &'a [T] {
+    type Output = Vec<T>;
+    fn __rsc_join(v: &[&'a [T]], sep: &'s T) -> Vec<T> {
+        join_slices(v, core_slice_of(sep))
+    }
+}
+
+impl<'a, 's, T: Clone> Joinable<&'s [T]> for &'a [T] {
+    type Output = Vec<T>;
+    fn __rsc_join(v: &[&'a [T]], sep: &'s [T]) -> Vec<T> {
+        join_slices(v, sep)
+    }
+}
+
+/// `x` as a one-item slice (core's `slice::from_ref`).
+fn core_slice_of<T>(x: &T) -> &[T] {
+    unsafe { slice_from_raw_parts(x as *const T, 1) }
+}
+
+/// alloc's str join: the exact length reserved first.
+fn join_strs<S: Borrow<str>>(v: &[S], sep: &str) -> String {
+    let n = v.len();
+    if n == 0 {
+        return String::new();
+    }
+    let mut len = sep.len() * (n - 1);
+    for x in v.iter() {
+        len += Borrow::<str>::borrow(x).len();
+    }
+    let mut out = String::with_capacity(len);
+    for i in 0..n {
+        if i > 0 {
+            out.push_str(sep);
+        }
+        out.push_str(Borrow::<str>::borrow(&v[i]));
+    }
+    out
+}
+
+/// alloc's slice join (by `&T` or `&[T]`): an empty Vec for no items,
+/// else the exact length reserved, each item cloned in order.
+fn join_slices<T: Clone, V: Borrow<[T]>>(v: &[V], sep: &[T]) -> Vec<T> {
+    let n = v.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut len = sep.len() * (n - 1);
+    for x in v.iter() {
+        len += Borrow::<[T]>::borrow(x).len();
+    }
+    let mut out = Vec::with_capacity(len);
+    for i in 0..n {
+        if i > 0 {
+            for e in sep.iter() {
+                out.push(e.clone());
+            }
+        }
+        for e in Borrow::<[T]>::borrow(&v[i]).iter() {
+            out.push(e.clone());
+        }
+    }
+    out
 }
 
 /// G38: `[S].concat()`: a String for String and &str items, a Vec<T> for
@@ -947,14 +1052,14 @@ pub trait Concatable: Sized {
 impl Concatable for String {
     type Output = String;
     fn __rsc_concat(v: &[String]) -> String {
-        StrJoinExt::join(v, "")
+        join_strs(v, "")
     }
 }
 
 impl<'a> Concatable for &'a str {
     type Output = String;
     fn __rsc_concat(v: &[&'a str]) -> String {
-        StrJoinExt::join(v, "")
+        join_strs(v, "")
     }
 }
 

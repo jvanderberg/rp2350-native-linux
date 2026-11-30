@@ -46,7 +46,28 @@ fn main() {
             let a = SliceConcatExt::concat(&rs[..]);
             let b = rs.concat();
             assert_eq!((a.as_slice(), a.capacity()), (&b[..], b.capacity()));
-            n += 4;
+            // join by &T and &[T], on Vec<T> and &[T] items; &String seps
+            let a = StrJoinExt::join(&vb[..], &b'-');
+            let b = cb.join(&b'-');
+            assert_eq!((a.as_slice(), a.capacity()), (&b[..], b.capacity()));
+            for sep in [&b""[..], &b"<>"[..]] {
+                let a = StrJoinExt::join(&vb[..], sep);
+                let b = cb.join(sep);
+                assert_eq!((a.as_slice(), a.capacity()), (&b[..], b.capacity()), "join {:?} {:?}", items, sep);
+                let a = StrJoinExt::join(&rs[..], sep);
+                let b = rs.join(sep);
+                assert_eq!((a.as_slice(), a.capacity()), (&b[..], b.capacity()));
+            }
+            let a = StrJoinExt::join(&rs[..], &0u8);
+            let b = rs.join(&0u8);
+            assert_eq!((a.as_slice(), a.capacity()), (&b[..], b.capacity()));
+            let ssep = SString::from("::");
+            let a = StrJoinExt::join(&sitems[..], &ssep);
+            let b = citems.join("::");
+            assert_eq!((a.as_str(), a.capacity()), (b.as_str(), b.capacity()));
+            let a = StrJoinExt::join(&items[..], &ssep);
+            assert_eq!((a.as_str(), a.capacity()), (b.as_str(), b.capacity()));
+            n += 10;
         }
     }
     println!("join_check: {} cases", n);
