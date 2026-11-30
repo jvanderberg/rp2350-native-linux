@@ -24,8 +24,11 @@ pub struct Fail;
 pub type PResult<T> = Result<T, Fail>;
 
 /// The nesting limit of expressions, patterns, types, blocks and items:
-/// deeper input gets a diagnostic instead of overflowing the 128 KiB stack.
-pub const MAX_DEPTH: u32 = 256;
+/// deeper input gets a diagnostic instead of overflowing the board's 64 KiB
+/// stack (link-arm.x). A nested block is two levels and costs about 1 KiB of
+/// stack through every pass (armrun -atrans: 62 nested blocks took 75 KiB), so
+/// 64 levels; a nested closure costs more (G179).
+pub const MAX_DEPTH: u32 = 64;
 
 /// Expression restrictions.
 pub const R_NONE: u8 = 0;
@@ -342,7 +345,7 @@ impl Parser {
     pub(super) fn enter(&mut self) -> PResult<()> {
         if self.depth >= MAX_DEPTH {
             let sp = sp_of(self.cur());
-            self.error(sp, "nesting too deep: rsc allows 256 levels");
+            self.error(sp, "nesting too deep: rsc allows 64 levels");
             return Err(Fail);
         }
         self.depth += 1;

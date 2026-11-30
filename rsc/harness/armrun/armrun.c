@@ -313,7 +313,8 @@ static uint32_t reg(int r) { uint32_t v = 0; uc_reg_read(uc, r, &v); return v; }
 #define AT_SHRINK (64u << 10)	/* ATRANS_SHRINK */
 #define AT_BRKROOM (16u << 10)	/* ATRANS_BRKROOM */
 static int atrans;		/* -atrans, and the program is an ATRANS one */
-static uint32_t at_size, at_hi, at_text, at_dhi, at_grows, at_shrinks;
+static uint32_t at_need, at_size, at_hi, at_text, at_dhi, at_dlo = 0xffffffffu, at_grows, at_shrinks;
+static uint32_t stack_top = STACK_TOP, stack_size = STACK_SIZE;	/* -atrans: the board's, [AT_WIN, the data) */
 
 static uint32_t at_order(uint32_t bytes)	/* get_order */
 {
@@ -357,11 +358,18 @@ static int64_t at_find(uint32_t n)	/* find_run_low in [lo2, block top), or -1 */
 	return -1;
 }
 
-static void at_shrink(void)	/* atrans_maybe_shrink */
+static uint32_t at_used(void)	/* used_top - ATRANS_WINDOW: brk or the highest mapped page */
 {
 	uint32_t used = pg_up(brk_cur) - AT_WIN, p = AT_PAGES;
 	while (p > used / PAGE && !at_mapped(p - 1)) p--;
 	if (p * PAGE > used) used = p * PAGE;
+	if (used > at_need) at_need = used;	/* the block's least size, high-water: smooth, unlike at_hi */
+	return used;
+}
+
+static void at_shrink(void)	/* atrans_maybe_shrink */
+{
+	uint32_t used = at_used();
 	uint32_t m = at_size / 4 > AT_SHRINK ? at_size / 4 : AT_SHRINK;
 	if (used >= at_size || at_size - used < m) return;
 	uint32_t ns = pg_up(used + AT_SLACK);
@@ -411,6 +419,7 @@ static int32_t sys_mmap(uint32_t addr, uint32_t len, uint32_t prot, uint32_t fla
 		uc_mem_protect(uc, a, len, uprot);
 		for (uint32_t p = a / PAGE; p < (a + (uint64_t)len) / PAGE; p++) pagemap[p] = 0x80 | uprot;
 	}
+	if (atrans) at_used();
 	return (int32_t)a;
 }
 
@@ -431,6 +440,7 @@ static int32_t sys_brk(uint32_t want)
 			return (int32_t)brk_cur;
 	}
 	brk_cur = want;
+	if (atrans) at_used();
 	return (int32_t)brk_cur;
 }
 
@@ -1004,6 +1014,7 @@ static uint32_t load_elf(const char *path, uint32_t *phdr_addr, uint32_t *phnum)
 					*phdr_addr = va + (phoff - ph.offset);
 				if (end > hi) hi = end;
 				if (!(va >= AT_TEXT && va < AT_TEXT + AT_MAX) && end > at_dhi) at_dhi = end;	/* -atrans: brk follows the data, not the text window */
+				if (!(va >= AT_TEXT && va < AT_TEXT + AT_MAX) && lo < at_dlo) at_dlo = lo;
 			} else {	/* the segments' permissions; a shared page gets the union */
 				for (uint32_t a = lo; a < end; a += PAGE)
 					pagemap[a / PAGE] = (pagemap[a / PAGE] & 0x40 ? pagemap[a / PAGE] : 0xc0) | prot;
@@ -1023,8 +1034,8 @@ static uint32_t load_elf(const char *path, uint32_t *phdr_addr, uint32_t *phnum)
 static uint32_t setup_stack(int argc, char **argv, uint32_t phdr, uint32_t phnum, uint32_t entry)
 {
 	extern char **environ;
-	if (map_pages(STACK_TOP - STACK_SIZE, STACK_SIZE, UC_PROT_READ | UC_PROT_WRITE)) die("cannot map the stack");
-	uint32_t sp = STACK_TOP;
+	if (map_pages(stack_top - stack_size, stack_size, UC_PROT_READ | UC_PROT_WRITE)) die("cannot map the stack");
+	uint32_t sp = stack_top;
 	int envc = 0;
 	while (environ[envc]) envc++;
 	uint32_t *argp = malloc(sizeof(uint32_t) * (argc + 1)), *envp = malloc(sizeof(uint32_t) * (envc + 1));
@@ -1173,6 +1184,10 @@ int main(int argc, char **argv)
 	if (atrans && at_dhi > AT_WIN && at_dhi <= AT_WIN + AT_MAX) {
 		brk_start = brk_cur = pg_up(at_dhi);	/* mm->start_brk = PAGE_ALIGN(hi), hi the data's end */
 		at_size = at_hi = brk_start - AT_WIN + (64u << 10);	/* ATRANS_HEAP0 */
+		at_need = brk_start - AT_WIN;
+		/* the stack as the board has it: below the data, from the window's
+		 * start (a->stack_top); an overflow faults there too */
+		if (at_dlo > AT_WIN && at_dlo < at_dhi) stack_top = at_dlo, stack_size = at_dlo - AT_WIN;
 	}
 	else atrans = 0;
 	uint32_t sp = setup_stack(argc - i, argv + i, phdr, phnum, entry);
@@ -1223,13 +1238,13 @@ int main(int argc, char **argv)
 		 * (the pages start zeroed); argv, envp and auxv included */
 		static uint32_t w[PAGE / 4];
 		uint32_t deep = 0;
-		for (uint32_t a = STACK_TOP - STACK_SIZE; a < STACK_TOP && !deep; a += PAGE) {
+		for (uint32_t a = stack_top - stack_size; a < stack_top && !deep; a += PAGE) {
 			if (uc_mem_read(uc, a, w, PAGE) != UC_ERR_OK) continue;
 			for (uint32_t k = 0; k < PAGE / 4; k++)
-				if (w[k]) { deep = STACK_TOP - (a + k * 4); break; }
+				if (w[k]) { deep = stack_top - (a + k * 4); break; }
 		}
-		fprintf(stderr, "armrun: atrans: text %u KiB, block high-water %u KiB: peak %u KiB (grows %u, shrinks %u); stack %u KiB\n",
-			at_text >> 10, at_hi >> 10, (at_text + at_hi) >> 10, at_grows, at_shrinks, (deep + 1023) >> 10);
+		fprintf(stderr, "armrun: atrans: text %u KiB, block high-water %u KiB: peak %u KiB (grows %u, shrinks %u); stack %u KiB of %u; need %u KiB\n",
+			at_text >> 10, at_hi >> 10, (at_text + at_hi) >> 10, at_grows, at_shrinks, (deep + 1023) >> 10, stack_size >> 10, (at_text + at_need) >> 10);
 	}
 	return exit_status;
 }

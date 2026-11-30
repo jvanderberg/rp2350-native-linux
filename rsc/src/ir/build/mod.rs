@@ -1039,6 +1039,7 @@ impl<'a> B<'a> {
 
     /// The value of `e` without its adjustments.
     fn operand_raw(&mut self, e: ExprId) -> Operand {
+        crate::sys::stack_check();
         let ex = self.ast[e];
         let ty = self.ety(e);
         match ex.kind {
@@ -1637,6 +1638,7 @@ impl<'a> B<'a> {
 
     /// Evaluates `e` into `dest`.
     pub fn expr_into(&mut self, dest: Place, e: ExprId) {
+        crate::sys::stack_check();
         let adj = self.t.adj(e);
         if adj != Adjust::default() {
             let op = self.adjusted(e, adj);

@@ -36,10 +36,10 @@ mkdir -p "$P/runtime" "$P/cases"
 cp "$R/target/thumbv7m-none-eabi/release/rsc" "$P/rsc"
 cp "$R/tests/run-pass/hello_board.rs" "$P/sample.rs"
 # the parser on the board: the largest source we have, and nesting at the
-# depth limit (the board's 128 KiB stack is the real limit; qemu's is large)
+# depth limit (the board's 64 KiB stack is the real limit; qemu's is large)
 cp "$R/src/syntax/parse.rs" "$P/big.rs"
-python3 -c 'n=252; print("fn main() { let x = " + "(" * n + "1" + ")" * n + "; }")' > "$P/deep_parens.rs"
-python3 -c 'n=126; print("fn main() " + "{ " * n + "1" + " }" * n)' > "$P/deep_blocks.rs"
+python3 -c 'n=60; print("fn main() { let x = " + "(" * n + "1" + ")" * n + "; }")' > "$P/deep_parens.rs"
+python3 -c 'n=30; print("fn main() " + "{ " * n + "1" + " }" * n)' > "$P/deep_blocks.rs"
 python3 -c 'n=300; print("fn main() { let x = " + "(" * n + "1" + ")" * n + "; }")' > "$P/too_deep.rs"
 (cd "$R" && RSC_LINK_OBJ="$P/link.o" cargo test -q --lib codegen::tests::object_matches_gas_and_reads_back >/dev/null)
 cp "$REPO/spikes/rsc-backend/c_helper.c" "$P/"

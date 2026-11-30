@@ -12,13 +12,18 @@
 #    placement, growth, shrink), and its getrusage reports what the board
 #    does, the text plus the block's high-water. The figure is the largest
 #    "peak memory" time-passes prints.
-# 3. the ratchet, harness/memory-known.txt ("NAME KIB" lines, # comments):
-#    - a program over the budget that isn't listed fails;
-#    - a listed one fails if it grew by more than SLACK (16 KiB);
-#    - a listed one now under the budget, or SLACK or more below its
-#      figure, is reported: --bless rewrites the file from this run (the
-#      programs over the budget, each at its figure).
-# Programs rsc rejects (no peak line) are skipped and counted.
+# 3. the ratchet, harness/memory-known.txt ("NAME PEAK NEED" lines, #
+#    comments). PEAK is the figure above; NEED is the text plus the least
+#    block that would have held the program (the high-water of brk and the
+#    highest mapped page). The block grows in 1.5x steps, so PEAK jumps by
+#    hundreds of KiB on a small change; NEED moves smoothly.
+#    - a program whose PEAK is over the budget and isn't listed fails;
+#    - a listed one fails if its NEED grew by more than SLACK (16 KiB);
+#    - a listed one now under the budget, or SLACK or more below its NEED,
+#      is reported: --bless rewrites the file from this run (the programs
+#      over the budget, each at its figures).
+# Programs rsc rejects (no peak line) are skipped and counted; one that
+# faults (a stack overflow, as on the board) or times out fails.
 #
 # The emulated block always grows to grow_target's first choice; the board
 # falls back to just `need` when no run that big is free, so the figure is
@@ -29,8 +34,8 @@
 # ARMRUN can be set. ARMRUN defaults to rsc/target/armrun-atrans, built here
 # from harness/armrun/armrun.c (with Unicorn) when that is newer, so the
 # shared NATIVE_WORK armrun is left alone. Work and logs: rsc/target/memcheck
-# (one .log per program, results in res.txt: "NAME KIB BLOCK STACK", sorted;
-# STACK is armrun's deepest stack use, KiB, against the link's 128 KiB).
+# (one .log per program, results in res.txt: "NAME KIB BLOCK STACK NEED", sorted;
+# STACK is armrun's deepest stack use, KiB, against link-arm.x's 64 KiB).
 set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd)
 R=$(dirname "$H")
@@ -79,46 +84,55 @@ if [[ ${#only[@]} -gt 0 ]]; then printf '%s\n' "${only[@]}"; else
 	xargs -P "$JOBS" -n 1 bash -c '
 		n=$1; src=$D/$n.rs
 		ed=$(sed -n "s,^//@ edition: *\([0-9]*\).*,--edition \1,p" "$src")
-		"$ARMRUN" -atrans -t "$TIMEOUT" "$RSC" -Z time-passes $ed --emit=obj -o /dev/null "$src" > "$OUT/$n.log" 2>&1 || true
+		st=0
+		"$ARMRUN" -atrans -t "$TIMEOUT" "$RSC" -Z time-passes $ed --emit=obj -o /dev/null "$src" > "$OUT/$n.log" 2>&1 || st=$?
 		kib=$(sed -n "s/.*peak memory \([0-9]*\) KiB.*/\1/p" "$OUT/$n.log" | sort -n | tail -1)
+		# a fault (the stack, as the board has it: armrun -atrans maps the
+		# 64 KiB below the data) or the timeout: no figure, a failure
+		[ $st -ge 124 ] && kib=crash$st
 		blk=$(sed -n "s/^armrun: atrans: .*block high-water \([0-9]*\) KiB.*/\1/p" "$OUT/$n.log")
 		stk=$(sed -n "s/^armrun: atrans: .*; stack \([0-9]*\) KiB.*/\1/p" "$OUT/$n.log")
-		echo "$n ${kib:--} ${blk:--} ${stk:--}"
+		need=$(sed -n "s/^armrun: atrans: .*; need \([0-9]*\) KiB.*/\1/p" "$OUT/$n.log")
+		echo "$n ${kib:--} ${blk:--} ${stk:--} ${need:--}"
 	' _ | sort > "$OUT/res.txt"
 
 # the ratchet: memory-known.txt's figures against this run's
 status=0
 awk -v B="$BUDGET" -v S="$SLACK" -v out="$OUT/res.txt" -v kf="$KNOWN" '
-	BEGIN { while ((getline l < kf) > 0) { split(l, f, " "); if (f[1] != "" && f[1] !~ /^#/) k[f[1]] = f[2] } }
+	BEGIN { while ((getline l < kf) > 0) { split(l, f, " "); if (f[1] != "" && f[1] !~ /^#/) { k[f[1]] = f[2]; kn[f[1]] = f[3] } } }
 	{
 		t++
 		if ($4 != "-" && $4 + 0 > ms) { ms = $4 + 0; msn = $1 }
+		if ($2 ~ /^crash/) { printf "FAIL %s: armrun exit %s (a fault, or 124: the timeout; %s.log)\n", $1, substr($2, 6), $1; bad = 1; cr++; next }
 		if ($2 == "-") { sk++; next }
 		if ($2 + 0 > mx) { mx = $2 + 0; mn = $1 }
 		if ($2 > B) ov++
 		if (!($1 in k)) {
 			if ($2 > B) { printf "FAIL %s: %d KiB (block %s) over the %d KiB budget, not in memory-known.txt\n", $1, $2, $3, B; bad = 1 }
-		} else if ($2 > k[$1] + S) {
-			printf "FAIL %s: %d KiB (block %s), up from its known %d KiB\n", $1, $2, $3, k[$1]; bad = 1
 		} else if ($2 <= B) {
 			printf "note %s: %d KiB, now within the budget (known %d): --bless drops it\n", $1, $2, k[$1]
-		} else if ($2 + S <= k[$1]) {
-			printf "note %s: %d KiB, down from its known %d: --bless lowers it\n", $1, $2, k[$1]
+		} else if ($5 > kn[$1] + S) {
+			printf "FAIL %s: needs %d KiB (peak %d, block %s), up from its known %d KiB\n", $1, $5, $2, $3, kn[$1]; bad = 1
+		} else if ($5 + S <= kn[$1]) {
+			printf "note %s: needs %d KiB (peak %d), down from its known %d: --bless lowers it\n", $1, $5, $2, kn[$1]
 		}
 	}
 	END {
-		printf "memcheck: %d programs, %d not compiled, %d over %d KiB; the largest %s at %d KiB; deepest stack %s %d KiB (res: %s)\n", t, sk, ov, B, mn, mx, msn, ms, out
+		printf "memcheck: %d programs, %d not compiled, %d crashed, %d over %d KiB; the largest %s at %d KiB; deepest stack %s %d KiB (res: %s)\n", t, sk, cr, ov, B, mn, mx, msn, ms, out
 		exit bad
 	}' "$OUT/res.txt" || status=1
 
 if ((bless)); then
 	{
 		echo "# memcheck.sh's known programs over the board's peak-memory budget:"
-		echo "# NAME KIB (ru_maxrss under armrun -atrans). Each may grow by SLACK at most;"
+		echo "# NAME PEAK NEED, KiB under armrun -atrans: PEAK is ru_maxrss (the text plus"
+		echo "# the block's high-water), NEED the text plus the least block that held it."
+		echo "# NEED may grow by SLACK at most (PEAK moves in the block's 1.5x steps)."
 		echo "# memcheck.sh --bless rewrites this file."
-		awk -v b="$BUDGET" '$2 != "-" && $2 > b { print $1, $2 }' "$OUT/res.txt"
+		awk -v b="$BUDGET" '$2 != "-" && $2 !~ /^crash/ && $2 > b { print $1, $2, $5 }' "$OUT/res.txt"
 	} > "$KNOWN"
 	echo "memcheck: wrote $KNOWN"
 	status=0
+	grep -q " crash" "$OUT/res.txt" && status=1	# (a crash isn't blessed away)
 fi
 exit $status

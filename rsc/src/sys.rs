@@ -70,6 +70,31 @@ pub trait Sys {
     }
 }
 
+/// Called at each level of the recursions over a program's expressions
+/// (typeck's, the IR builder's): on the board, when less than
+/// `STACK_RESERVE` of the stack is left, rsc stops with an error
+/// (`rsc_stack_full`, the board binary's) instead of faulting below the data
+/// window. The stack is [0x11000000, the data): 64 KiB (link-arm.x). The
+/// parser's MAX_DEPTH bounds nesting; this catches what it lets through but
+/// the later passes can't hold (about 1.2 KiB of stack a level). The host's
+/// stack is large: nothing.
+#[inline(always)]
+pub fn stack_check() {
+    #[cfg(all(feature = "board", target_arch = "arm"))]
+    {
+        const STACK_BOTTOM: usize = 0x1100_0000;
+        const STACK_RESERVE: usize = 12 << 10;
+        let sp: usize;
+        unsafe { core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+        if sp < STACK_BOTTOM + STACK_RESERVE {
+            extern "Rust" {
+                fn rsc_stack_full() -> !;
+            }
+            unsafe { rsc_stack_full() }
+        }
+    }
+}
+
 /// A short description of an errno value, for messages.
 pub fn errno_text(e: Errno) -> &'static str {
     match e.0 {

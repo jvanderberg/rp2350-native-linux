@@ -874,6 +874,7 @@ impl<'a> Ck<'a> {
     }
 
     fn expr_inner(&mut self, e: ExprId, exp: Option<TyId>, coerce_arms: bool) -> TyId {
+        crate::sys::stack_check();
         let ex = self.ast[e];
         let sp = ex.sp;
         let p = self.s.p;

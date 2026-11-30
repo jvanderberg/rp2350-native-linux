@@ -1,94 +1,72 @@
 # memcheck.sh's known programs over the board's peak-memory budget:
-# NAME KIB (ru_maxrss under armrun -atrans). Each may grow by SLACK at most;
+# NAME PEAK NEED, KiB under armrun -atrans: PEAK is ru_maxrss (the text plus
+# the block's high-water), NEED the text plus the least block that held it.
+# NEED may grow by SLACK at most (PEAK moves in the block's 1.5x steps).
 # memcheck.sh --bless rewrites this file.
-cg_enum_pass 2624
-cg_enum_regs 2572
-cg_niche_values 2680
-cmp_unsized_places 2660
-drop_edges 2644
-drop_temps_lazy_bool_2024 2572
-eq_compound 2608
-for_array_from 2612
-for_array_into_iter 2680
-iter_closure_param_adapters 2680
-iter_for_adapters 2680
-ord_traits 2680
-real_adventure 2680
-real_aoc_bits 2680
-real_aoc_cards 2680
-real_aoc_crates 2680
-real_aoc_maze 2680
-real_aoc_sand 2680
-real_asteroids 2680
-real_bst 2680
-real_cal 2680
-real_calc 2680
-real_gap_G37 2680
-real_gap_G38 2680
-real_gap_G60 2680
-real_grep_lite 2680
-real_heap_dijkstra 2680
-real_huffman 2680
-real_ini_parse 2680
-real_json 2680
-real_ledger 2680
-real_life 2680
-real_linked_list 2680
-real_rain 2680
-real_rc_graph 2680
-real_stack_vm 2680
-real_sudoku 2680
-real_traits_math 2680
-real_wa_csv_sum 2680
-real_wa_event_sim 2680
-real_wa_fmt_report 2680
-real_wa_hexdump 2680
-real_wa_sort_uniq 2680
-real_wordfreq 2680
-std_binary_heap 2680
-std_btree 4060
-std_cell_basic 2680
-std_closure_methods 2680
-std_cmp_reverse 2636
-std_collect_result_option 2612
-std_dedup_trim_sort 2680
-std_float_math 2680
-std_fmt_builders 2644
-std_format 2680
-std_fs_files 2576
-std_fs_open_options 2668
-std_hashmap 2680
-std_hashset_ops 2680
-std_int_bits_search 2680
-std_io_errors 2644
-std_io_stdin 2680
-std_io_write_macro 2680
-std_iter_adapters 3704
-std_iter_closures 2680
-std_iter_custom 2680
-std_iter_flatten_cmp 2680
-std_iter_methods 2680
-std_iter_once_repeat_empty 2632
-std_iter_slice 2680
-std_iter_step_by_fold 2680
-std_iter_zip_lazy 2680
-std_num_float_char 2612
-std_ops_generic 2584
-std_option_methods 2660
-std_option_result_methods 2680
-std_ord 2648
-std_parse 2588
-std_range_drain 2680
-std_range_inclusive 2612
-std_rc_basic 2644
-std_restored_gaps 2680
-std_slice_get_range 2620
-std_slice_search_sort 2680
-std_str_closure_pattern 2680
-std_string_slices 2600
-std_take_skip_past_end 2680
-std_to_string 2608
-std_vec_basic 2680
-std_vec_resize_dedup_append 2564
-std_vecdeque_bfs 2680
-std_zip_skip_intoiter 2612
+cg_niche_values 2648 2016
+cmp_unsized_places 2564 1988
+for_array_into_iter 2596 1944
+iter_closure_param_adapters 2588 1952
+iter_for_adapters 2680 2408
+ord_traits 2680 2272
+real_adventure 2680 2508
+real_aoc_bits 2680 2284
+real_aoc_cards 2680 2232
+real_aoc_crates 2680 2180
+real_aoc_maze 2680 2316
+real_aoc_sand 2680 2120
+real_asteroids 2680 2248
+real_bst 2680 2152
+real_cal 2680 2248
+real_calc 2680 2272
+real_gap_G37 2636 1984
+real_gap_G38 2660 2024
+real_gap_G60 2672 1996
+real_grep_lite 2680 2136
+real_heap_dijkstra 2680 2508
+real_huffman 2680 2336
+real_ini_parse 2680 2316
+real_json 2680 2396
+real_ledger 2680 2460
+real_life 2680 2084
+real_linked_list 2612 1984
+real_rain 2680 2188
+real_rc_graph 2680 2200
+real_stack_vm 2680 2176
+real_sudoku 2680 2096
+real_traits_math 2680 2560
+real_wa_csv_sum 2680 2300
+real_wa_event_sim 2680 2284
+real_wa_fmt_report 2680 2212
+real_wa_hexdump 2680 2528
+real_wa_sort_uniq 2680 2136
+real_wordfreq 2620 1968
+std_binary_heap 2680 2196
+std_btree 3964 2988
+std_cell_basic 2588 1976
+std_closure_methods 2680 2144
+std_dedup_trim_sort 2624 1968
+std_float_math 2668 2028
+std_format 2680 2144
+std_fs_open_options 2572 1964
+std_hashmap 2680 2228
+std_hashset_ops 2680 2332
+std_int_bits_search 2680 2016
+std_io_stdin 2612 1968
+std_io_write_macro 2648 2016
+std_iter_adapters 2680 2636
+std_iter_closures 2680 2252
+std_iter_custom 2600 1976
+std_iter_flatten_cmp 2680 2384
+std_iter_methods 2680 2200
+std_iter_slice 2680 2032
+std_iter_zip_lazy 2680 2200
+std_option_methods 2564 1936
+std_option_result_methods 2680 2076
+std_range_drain 2680 2060
+std_restored_gaps 2680 2284
+std_slice_search_sort 2632 1980
+std_str_closure_pattern 2680 2084
+std_take_skip_past_end 2632 2004
+std_vec_basic 2636 2008
+std_vecdeque_bfs 2600 1952
