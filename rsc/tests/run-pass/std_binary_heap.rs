@@ -1,4 +1,5 @@
 //@ milestone: M6
+//@ std-lite: oracle-only
 // G79: BinaryHeap: push, pop, peek, peek_mut (and PeekMut::pop), a
 // min-heap through Reverse, From<Vec>, collect, extend, append, retain,
 // into_sorted_vec, into_vec, drain, iter and Debug in alloc's heap order,

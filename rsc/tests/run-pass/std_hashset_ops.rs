@@ -1,4 +1,5 @@
 //@ milestone: M6
+//@ std-lite: oracle-only
 // G78: HashSet union, intersection, difference, symmetric_difference
 // (and `|`, `&`, `^`, `-`), retain and drain; HashMap retain and drain
 // (a Drain dropped part-way, a forgotten one). The iteration order is the

@@ -1,0 +1,66 @@
+ 0 | must specify at least one of read, write, or append access | must specify at least one of read, write, or append access
+ 1 | ok read true "keep\n" wrote false now keep/ | NotFound, <NotFound>
+ 2 | ok read false "" wrote true now new// | NotFound, <NotFound>
+ 3 | ok read true "keep\n" wrote true now keep/new/ | NotFound, <NotFound>
+ 4 | ok read false "" wrote true now keep/new/ | NotFound, <NotFound>
+ 5 | ok read true "keep\n" wrote true now keep/new/ | NotFound, <NotFound>
+ 6 | ok read false "" wrote true now keep/new/ | NotFound, <NotFound>
+ 7 | ok read true "keep\n" wrote true now keep/new/ | NotFound, <NotFound>
+ 8 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+ 9 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+10 | ok read false "" wrote true now new/ | NotFound, <NotFound>
+11 | ok read true "" wrote true now new/ | NotFound, <NotFound>
+12 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+13 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+14 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+15 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+16 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+17 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+18 | ok read false "" wrote true now new// | ok read false "" wrote true now new/
+19 | ok read true "keep\n" wrote true now keep/new/ | ok read true "" wrote true now new/
+20 | ok read false "" wrote true now keep/new/ | ok read false "" wrote true now new/
+21 | ok read true "keep\n" wrote true now keep/new/ | ok read true "" wrote true now new/
+22 | ok read false "" wrote true now keep/new/ | ok read false "" wrote true now new/
+23 | ok read true "keep\n" wrote true now keep/new/ | ok read true "" wrote true now new/
+24 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+25 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+26 | ok read false "" wrote true now new/ | ok read false "" wrote true now new/
+27 | ok read true "" wrote true now new/ | ok read true "" wrote true now new/
+28 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+29 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+30 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+31 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+32 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+33 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+34 | AlreadyExists, keep/ | ok read false "" wrote true now new/
+35 | AlreadyExists, keep/ | ok read true "" wrote true now new/
+36 | AlreadyExists, keep/ | ok read false "" wrote true now new/
+37 | AlreadyExists, keep/ | ok read true "" wrote true now new/
+38 | AlreadyExists, keep/ | ok read false "" wrote true now new/
+39 | AlreadyExists, keep/ | ok read true "" wrote true now new/
+40 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+41 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+42 | AlreadyExists, keep/ | ok read false "" wrote true now new/
+43 | AlreadyExists, keep/ | ok read true "" wrote true now new/
+44 | AlreadyExists, keep/ | ok read false "" wrote true now new/
+45 | AlreadyExists, keep/ | ok read true "" wrote true now new/
+46 | AlreadyExists, keep/ | ok read false "" wrote true now new/
+47 | AlreadyExists, keep/ | ok read true "" wrote true now new/
+48 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+49 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+50 | AlreadyExists, keep/ | ok read false "" wrote true now new/
+51 | AlreadyExists, keep/ | ok read true "" wrote true now new/
+52 | AlreadyExists, keep/ | ok read false "" wrote true now new/
+53 | AlreadyExists, keep/ | ok read true "" wrote true now new/
+54 | AlreadyExists, keep/ | ok read false "" wrote true now new/
+55 | AlreadyExists, keep/ | ok read true "" wrote true now new/
+56 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+57 | creating or truncating a file requires write or append access | creating or truncating a file requires write or append access
+58 | AlreadyExists, keep/ | ok read false "" wrote true now new/
+59 | AlreadyExists, keep/ | ok read true "" wrote true now new/
+60 | AlreadyExists, keep/ | ok read false "" wrote true now new/
+61 | AlreadyExists, keep/ | ok read true "" wrote true now new/
+62 | AlreadyExists, keep/ | ok read false "" wrote true now new/
+63 | AlreadyExists, keep/ | ok read true "" wrote true now new/
+one/two/three/four/
+AlreadyExists

@@ -1,4 +1,5 @@
 //@ milestone: M6
+//@ std-lite: oracle-only
 // G51: BTreeMap and BTreeSet: insert (the old key kept), get, entry,
 // range and range_mut, first/last and pop_first/pop_last, retain, append,
 // split_off, extract_if, the iterators both ways, Debug, Eq and Ord; the
