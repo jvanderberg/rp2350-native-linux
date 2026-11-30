@@ -157,6 +157,15 @@ expression's or a UFCS path's type arguments aren't ascribed.
 
 ## Borrowck's own
 
+- dyn (3.4.8): a dyn's arguments have no region slots (only the object
+  lifetime), so a call through `dyn Fn(&i32) -> &i32` relates nothing:
+  its untupled operands don't line up with `call(&self, Args)` and it is
+  noted "unchecked" (misses only; rustc's is higher-ranked). A capture
+  loan unsized into a `'static` object in a `let` is E0373 here where
+  rustc says E0597 ("cast requires that `x` is borrowed for `'static`"):
+  telling the cast's `'static` from a call argument's (`spawn`, E0373)
+  needs per-loan reachability borrowck doesn't keep.
+
 - Type-argument variance: every ADT type argument is taken as covariant
   (places.rs `AdtVariance`: only lifetime parameters get computed
   variances). rustc makes `V` in `Entry<'a, K, V>` invariant (its
