@@ -99,7 +99,7 @@ each).
 | `rsc-reject` | rsc reports an error on a program rustc accepts (the worst) |
 | `rsc-unsupported` | rsc says "not supported" / "not implemented" |
 | `rsc-crash` | rsc-host panics or dies |
-| `rsc-bloat` | a function in rsc's object (an STT_FUNC symbol) is over 64 KiB (`FN_MAX`), or over 4 KiB at over 6x its fn's source bytes (`RATIO_MIN`, `RATIO_MAX`; generic instances aside); signature: which, and the function's name shape (`rs.S.fN`). On 400 generated programs 19% have a fn over 16 KiB, 1.5% one over 64 KiB, 2.5% one over 6x; no whole program is over 6x (the most is 3.3x) |
+| `rsc-bloat` | a function in rsc's object (an STT_FUNC symbol) is over 64 KiB (`FN_MAX`) at over 2x its fn's source bytes (`FN_RATIO`: seed 20500632's 36 KiB `main_body` made 64 KiB, the program's size, not bloat), or over 4 KiB at over 6x its fn's source bytes (`RATIO_MIN`, `RATIO_MAX`; generic instances aside); signature: which, and the function's name shape (`rs.S.fN`). On 400 generated programs 19% have a fn over 16 KiB, 1.5% one over 64 KiB, 2.5% one over 6x; no whole program is over 6x (the most is 3.3x) |
 | `rsc-slow` | rsc-host takes over 5 s (`SLOW_S`, confirmed alone), signature: the slowest pass of `-Z time-passes`; or it times out (60 s: saved with orig.rs, not reduced) |
 
 `rsc-bloat` and `rsc-slow` count even when the outcomes agree (a mismatch
