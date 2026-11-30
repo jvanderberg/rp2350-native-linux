@@ -1,0 +1,7 @@
+Ok(33) [("a", 1), ("b", 2), ("c", 30)]
+err bad: x []
+ok 5
+e negative
+e big 500
+e num: invalid digit found in string
+e bad: k
