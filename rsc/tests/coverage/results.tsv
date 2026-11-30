@@ -254,7 +254,7 @@ str/ascii_case	2	reject-l	error[E0599]: no method named `make_ascii_uppercase` f
 str/byte_slice	2	works		
 str/byte_strings	3	works		
 str/bytes_utf8	3	works		
-str/case	2	reject-l	error[E0599]: no method named `to_uppercase` found for `&str` in the current scope	6:25: error[E0599]: no method named `to_uppercase` found for `&str` in the current scope | 6:43: error[E0599]: no method named `to_lowercase` found for `&str` in the current scope | 8:23: error[E0599]: no method named `to_uppercase` found for `String` in the current scope
+str/case	2	reject-l	error[E0599]: no method named `to_uppercase` found for `&str` in the current scope	6:25: error[E0599]: no method named `to_uppercase` found for `&str` in the current scope | 6:43: error[E0599]: no method named `to_lowercase` found for `&str` in the current scope | 8:23: error[E0599]: no method named `to_uppercase` found for `String` in the current scope | 10:41: error[E0599]: no method named `to_lowercase` found for `&str` in the current scope | 10:62: error[E0599]: no method named `to_lowercase` found for `&str` in the current scope | 11:18: error[E0599]: no method named `to_lowercase` found for `&str` in the current scope | 12:47: error[E0599]: no method named `to_uppercase` found for `&str` in the current scope
 str/char_arith	2	works		
 str/char_indices	2	works		
 str/char_methods	2	works		

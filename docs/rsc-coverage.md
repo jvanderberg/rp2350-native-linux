@@ -652,7 +652,8 @@ Areas are in section 1.3's order, by commonness.
 - **What the preview adds** (+10): G80 fn pointers, G54 `from_str_radix`,
   G82 trait associated consts, G42 `then_with`, `impl` inside fn bodies,
   and `to_uppercase`/`to_lowercase`. The last of these is ASCII only, which
-  gives a wrong output (W2).
+  gives a wrong output (W2). L is redoing it with full tables (decision
+  (c)).
 - **Still failing at rank 1 on ddfacfec** (9):
   - G76: `assert_eq!(vec, [..])`.
   - G84: `sqrt`.
@@ -747,7 +748,7 @@ ddfacfec), with rank-1 probes in brackets.
 | # | Gap | Repro | Owner | Size |
 |---|---|---|---|---|
 | W1 (**G57**) | No niche layout for Option. `size_of::<Option<Box<i32>>>()` is 8 (rustc: 4). `Option<&T>` is the same; `Option<bool>` is 2 (rustc: 1); `Option<char>` is 8; `Option<Vec<T>>` and `Option<String>` are 16 (rustc: 12). The preview is the same | `fn main() { println!("{}", std::mem::size_of::<Option<Box<i32>>>()); }` | C (routed, priority medium) | M |
-| W2 (**G65**) | `str::to_uppercase`/`to_lowercase` map ASCII only. `"Hello, Wörld!".to_uppercase()` gives `HELLO, WöRLD!` (rustc: `HELLO, WÖRLD!`), and `"ß".to_uppercase()` gives `ß` (rustc: `SS`). Preview only (std 13fa2e95). It's documented in std/README's Known differences, but silent | probe `str/case` | L. The decision is with the coordinator: keep it and mark it known, reject or panic on non-ASCII cased chars, or full tables (about +7 KB of std) | S–M |
+| W2 (**G65**) | `str::to_uppercase`/`to_lowercase` map ASCII only. `"Hello, Wörld!".to_uppercase()` gives `HELLO, WöRLD!` (rustc: `HELLO, WÖRLD!`), and `"ß".to_uppercase()` gives `ß` (rustc: `SS`). Preview only (std 13fa2e95) | probe `str/case`, **G65's acceptance test**. It now also checks final sigma (`"ΟΔΟΣ ΣΑΣ".to_lowercase()` is `οδος σας`, with ς), `"İ".to_lowercase()` expanding to 2 chars, and titlecase `ǅ` → `Ǆ` | L. **Decided (c):** full Unicode case mapping with core's tables (disk cost only, the user's call). L is redoing G65; until it lands, the probe counts as wrong | M |
 
 Only `size_of` shows it in output, so it's rank 4 as output. As memory it
 matters more: each `Option<Box<Node>>` link in a list or tree is twice the
