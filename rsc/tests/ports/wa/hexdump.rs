@@ -1,6 +1,6 @@
 // WORKAROUND COPY of tests/ports/hexdump.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): P52 = Cow, P53 = read_exact,
-// P54 = byte-string patterns. Remove it when tests/ports/hexdump.rs passes as written.
+// rsc gaps (rsc/tests/ports/STATUS.md): P52 = Cow, P54 = byte-string
+// patterns (P53, read_exact, fixed by 0e5b5990). Remove it when tests/ports/hexdump.rs passes as written.
 // hexdump: an `xxd` work-alike. Dump stdin as offset, 16 bytes of hex in
 // groups and an ASCII column; `-r` parses such a dump back into bytes. The
 // default run dumps stdin, reverses its own dump, and checks the round
@@ -102,14 +102,12 @@ fn dump<R: Read, W: Write>(input: R, out: &mut W, o: Options) -> io::Result<u64>
 }
 
 /// What the first bytes say the data is.
-fn sniff(data: &[u8]) -> &'static str {
+fn sniff(mut data: &[u8]) -> &'static str {
     let mut magic = [0u8; 4];
-    match data.len() {
-        0..=3 => "too short to tell",
-        _ => match {
-            magic.copy_from_slice(&data[..4]);
-            &magic
-        } {
+    match data.read_exact(&mut magic) {
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => "too short to tell",
+        Err(_) => "unreadable",
+        Ok(()) => match &magic {
             m if m == b"\x7fELF" => "an ELF file",
             [0x89, b'P', b'N', b'G'] => "a PNG image",
             m if m.iter().all(|b| b.is_ascii()) => "text, probably",
