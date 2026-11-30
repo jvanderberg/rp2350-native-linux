@@ -1,0 +1,13 @@
+[9, 6, 5, 4, 3, 2, 1]
+["apple", "banana", "cherry", "apricot"]
+[(1, 2), (2, 3), (1, 1)]
+["ace", "three", "trey", "queen"]
+Card { rank: 12, name: "queen" }
+8 11
+[abxx] [xxab]
+[c] [c]
+[abc] [] [a]
+[1f]
+1 1 2 4 8 64 128 2147483648 
+None Some(128) None
+None
