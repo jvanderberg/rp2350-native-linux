@@ -1313,6 +1313,22 @@ impl<T: Copy> SliceCopyExt<T> for [T] {
     }
 }
 
+/// G188: core's `[T; N]::as_slice` and `as_mut_slice` (inherent there;
+/// an extension trait here, in the prelude).
+pub trait ArrayExt<T> {
+    fn as_slice(&self) -> &[T];
+    fn as_mut_slice(&mut self) -> &mut [T];
+}
+
+impl<T, const N: usize> ArrayExt<T> for [T; N] {
+    fn as_slice(&self) -> &[T] {
+        self
+    }
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        self
+    }
+}
+
 /// G152: core's array::TryFromSliceError: Debug `TryFromSliceError(())`,
 /// Display its message (padded, a str's).
 #[derive(Debug, Clone, Copy)]
