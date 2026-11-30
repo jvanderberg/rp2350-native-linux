@@ -1,0 +1,18 @@
+class: rsc-unsupported (rustc accepts)
+signature: error: this use of a `dyn` is not supported in rsc (at std/iter.rs)
+head: b90a62a3 (plan batch 9a, after G122's fix)
+area: std-lite iter.rs: no `impl<I: Iterator + ?Sized> Iterator for Box<I>`,
+  and `impl<I: Iterator> Iterator for &mut I` (iter.rs:667) lacks `?Sized`
+
+A by-value Iterator method (an adapter or consumer: map, sum, collect, ..,
+`where Self: Sized`) on a `Box<dyn Iterator<Item = T>>` or a `&mut dyn
+Iterator<Item = T>` resolves to dyn's own method and is "unsupported" (the
+error points into std/iter.rs: 144 for sum, 214 for map). rustc goes
+through core's `Iterator for Box<I: ?Sized>` and `for &mut I: ?Sized`.
+`for x in b` over a Box<dyn Iterator> is E0277 "not an iterator" for the same
+reason. next() through the dyn works (and a `while let` over it).
+
+rustc 1.97.1: min.rs prints "Some(0) 10"; repro.rs "Some(0) [3, 6, 9, 12]",
+4, 5.
+
+gen.py's --dyn uses only next() and while let on a dyn Iterator until fixed.

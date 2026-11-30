@@ -2617,7 +2617,7 @@ fn cfg_arch() -> &'static str {
             return "%du32" % self.r.randint(0, 40)
 
         def ctor():
-            c = self.r.randint(0, 4 if self.known_triggers else 3)
+            c = self.r.randint(0, 4)
             if c == 0:
                 return "DySq { s: %s }" % iv()
             if c == 1:
@@ -2627,10 +2627,10 @@ fn cfg_arch() -> &'static str {
             if c == 3:
                 self.tkid += 1
                 return "DyLoud { id: %d, v: %s }" % (1000 + self.tkid, iv())
-            # known bug dyn-infer-var: a generic ADT unsized to a dyn crashes rsc's sema
-            return "DyWr { v: %s as i32 }" % iv()
+            # a generic ADT with its argument inferred (G122, fixed in b90a62a3)
+            return self.pick(["DyWr { v: %s as i32 }", "DyWr { v: (%s & 0xff) as u8 }", "DyWr::<i16> { v: (%s & 0x7ff) as i16 }"]) % iv()
 
-        c = self.r.randint(0, 8 if self.known_triggers else 7)
+        c = self.r.randint(0, 8)
         if c == 0:
             v = ctx.fresh("dy")
             out.append("%slet mut %s: Vec<Box<dyn DyShape>> = Vec::new();" % (pad, v))
@@ -2749,11 +2749,38 @@ fn cfg_arch() -> &'static str {
             out.append("%s%s = %s;" % (pad, w, "dy_mk(%s, %s)" % (kk(), iv()) if self.chance(0.5) else "Box::new(%s)" % ctor()))
             out.append('%sprintln!("%s dw {}", %s.name());' % (pad, fname, w))
         else:
-            # known bug dyn-infer-var: dyn Iterator of a range or adapter crashes rsc's sema
+            # dyn Iterator (G122, fixed in b90a62a3): boxed from a fn, &mut of a local, boxed adapters
             it = ctx.fresh("di")
             n, _ = self.expr("u32", env, ctx, 2, True)
-            out.append("%slet mut %s = dy_boxed((%s) & 15, %s);" % (pad, it, n, self.pick(["true", "false"])))
-            out.append('%sprintln!("%s di {:?} {:?}", %s.next(), %s.map(|x| x * 3).collect::<Vec<u32>>());' % (pad, fname, it, it))
+            w = self.r.randint(0, 3)
+            if w == 0:
+                out.append("%slet mut %s = dy_boxed((%s) & 15, %s);" % (pad, it, n, self.pick(["true", "false"])))
+            elif w == 1:
+                r = ctx.fresh("dr")
+                out.append("%slet mut %s = 0..((%s) & 15);" % (pad, r, n))
+                out.append("%slet %s: &mut dyn Iterator<Item = u32> = &mut %s;" % (pad, it, r))
+            elif w == 2:
+                v = ctx.fresh("dv")
+                out.append("%slet %s: Vec<u32> = (0..((%s) & 7)).collect();" % (pad, v, n))
+                out.append("%slet mut %s: Box<dyn Iterator<Item = u32>> = Box::new(%s.into_iter().map(|x| x + 1).rev());" % (pad, it, v))
+            else:
+                k = iv()
+                out.append("%slet mut %s: Box<dyn Iterator<Item = u32>> = Box::new((1..((%s) & 15)).filter(move |x| (*x as i64) %% 3 != %s %% 3));" % (
+                    pad, it, n, k))
+            if self.known_triggers and self.chance(0.5):
+                # known gap dyn-iterator-adapters: std-lite has no Iterator for Box<I: ?Sized>
+                # (nor &mut I: ?Sized), so an adapter or consumer on the dyn is "unsupported"
+                out.append('%sprintln!("%s di {:?} {:?}", %s.next(), %s.map(|x| x * 3).collect::<Vec<u32>>());' % (pad, fname, it, it))
+            else:
+                t = ctx.fresh("dt")
+                x = ctx.fresh("x")
+                out.append('%sprintln!("%s di {:?}", %s.next());' % (pad, fname, it))
+                out.append("%slet mut %s = 0u32;" % (pad, t))
+                out.append("%swhile let Some(%s) = %s.next() {" % (pad, x, it))
+                out.append('%s    println!("%s di {}", %s);' % (pad, fname, x))
+                out.append("%s    %s = %s.wrapping_mul(7).wrapping_add(%s);" % (pad, t, t, x))
+                out.append("%s}" % pad)
+                out.append('%sprintln!("%s di {} {:?}", %s, %s.next());' % (pad, fname, t, it))
         return out
 
     DYN_KT_SRC = """fn dy_boxed(n: u32, odd: bool) -> Box<dyn Iterator<Item = u32>> {
@@ -2906,7 +2933,7 @@ fn dy_mk(k: u32, v: i64) -> Box<dyn DyShape> {
         1 => Box::new(DyRect { w: v, h: v + 1 }),
         2 => Box::new(DyDot),
         3 => Box::new(DyLoud { id: k, v }),
-        _ => Box::new(DyDot),
+        _ => Box::new(DyWr { v: v as i32 }),
     }
 }
 
@@ -5473,8 +5500,7 @@ struct DyHolder {
             o.append(self.M7X_SRC)
         if self.dyn_:
             o.append(self.DYN_SRC)
-            if self.known_triggers:
-                o.append(self.DYN_KT_SRC)
+            o.append(self.DYN_KT_SRC)
         if self.eq:
             o += self.eq_source()
         if self.ord:

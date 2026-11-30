@@ -251,8 +251,13 @@ accumulating; a struct of Box<dyn> fields (destructured); `Option<Box<dyn>>`
 reassigned and taken; a `Box<dyn>` reassigned. Also `sort_unstable_by` and
 `sort_unstable_by_key` (gen.py asserts 20 elements at most: past that rsc's
 tie order may differ from ipnsort's, an accepted difference).
-Not generated (`--known-triggers` does): a generic ADT unsized to a dyn
-and `dyn Iterator` (`rsc-crash-dyn-infer-var`, G122), and closure parameters left
+From b90a62a3 (G122 fixed, its entry retired): a generic ADT unsized to a
+dyn with its argument inferred (`DyWr { v: x as i32 }`), and `dyn
+Iterator<Item = u32>` (boxed from a fn, `&mut` of a local range, boxed
+adapters), used through next() and `while let`. Not generated
+(`--known-triggers` does): an adapter or consumer on a dyn Iterator
+(`rsc-unsupported-dyn-iterator-adapters`: std-lite has no Iterator for
+`Box<I: ?Sized>` or `&mut I: ?Sized`), and closure parameters left
 for the dyn Fn signature to type (`rsc-reject-dyn-fn-closure-infer`, G124:
 `|x: i64|` instead), `Box<dyn Error>` (L's 3.4.10, after G65).
 
