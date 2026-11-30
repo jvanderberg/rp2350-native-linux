@@ -17,7 +17,17 @@
 //!   u8/u16/u32 (or i8/i16/i32 when a discriminant is negative) that
 //!   holds every discriminant, at offset 0; each variant lays out its
 //!   fields after it. An enum with one variant is that variant's fields
-//!   and no tag; one with none is zero-sized. No niches until M5.
+//!   and no tag; one with none is zero-sized.
+//! - Niches (G57, plan 3.10): a type's niche is one scalar's invalid
+//!   values: 0 for a reference, fn pointer, the data word of a fat
+//!   pointer and field 0 of std's Box, Vec and Rc (`ty::Lang`); 2..=255
+//!   for bool; 0x110000.. for char; n.. for the tag of an enum whose
+//!   discriminants are 0..n-1; what's left of the one an enum is laid out
+//!   in. A struct, tuple, environment or non-empty array has its fields'
+//!   largest. An enum with discriminants 0..n-1, one variant with
+//!   non-zero-sized fields (the dataful one) and the others' indices
+//!   `first..=last` fitting in that variant's niche is that variant's
+//!   layout, no tag: variant v is `start + (v - first)` in the niche.
 //! - Zero-sized types (`()`, unit structs, fn items, `!`, `[T; 0]`) have
 //!   size 0 and alignment 1; frames give them no slot and copies of them
 //!   emit nothing.
@@ -57,7 +67,41 @@ pub struct Layout {
     pub tag: Option<(u8, bool)>,
     /// Arrays and slices: the element type and size.
     pub elem: Option<(TyId, u32)>,
+    /// The type's largest niche (for an enum around it).
+    pub niche: Option<Niche>,
+    /// An enum laid out in its dataful variant's niche (no tag).
+    pub enc: Option<NicheEnc>,
 }
+
+/// A scalar's invalid values: `count` of them from `start`, unsigned, in
+/// the `size` bytes at `off` (they never wrap past the size).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Niche {
+    pub off: u32,
+    pub size: u8,
+    pub start: u32,
+    pub count: u32,
+}
+
+/// An enum in a niche: variants `first..first + at.count` (but `dataful`)
+/// are stored as `at.start + (v - first)`; any other value is `dataful`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NicheEnc {
+    pub at: Niche,
+    pub first: u32,
+    pub dataful: u32,
+}
+
+impl NicheEnc {
+    /// What variant `v` stores in the niche; None for the dataful one.
+    pub fn val(&self, v: u32) -> Option<u32> {
+        (v != self.dataful).then(|| self.at.start.wrapping_add(v.wrapping_sub(self.first)))
+    }
+}
+
+const PTR_NICHE: Niche = Niche { off: 0, size: 4, start: 0, count: 1 };
+
+
 
 impl Layout {
     fn scalar(size: u32, signed: bool) -> Layout {
@@ -70,6 +114,8 @@ impl Layout {
             variants: Vec::new(),
             tag: None,
             elem: None,
+            niche: None,
+            enc: None,
         }
     }
     fn zst() -> Layout {
@@ -145,8 +191,8 @@ impl Layouts {
 
     fn compute(&mut self, tcx: &mut Tcx, t: TyId) -> Layout {
         match tcx.kind(t).clone() {
-            TyKind::Bool => Layout::scalar(1, false),
-            TyKind::Char => Layout::scalar(4, false),
+            TyKind::Bool => Layout { niche: Some(Niche { off: 0, size: 1, start: 2, count: 254 }), ..Layout::scalar(1, false) },
+            TyKind::Char => Layout { niche: Some(Niche { off: 0, size: 4, start: 0x11_0000, count: 0xffef_0000 }), ..Layout::scalar(4, false) },
             TyKind::Int(it) => Layout::scalar(it.size(), it.signed()),
             TyKind::Float(f) => {
                 let mut l = Layout::scalar(if f == FloatTy::F32 { 4 } else { 8 }, false);
@@ -165,18 +211,23 @@ impl Layouts {
             // a Param never reaches a concrete body before M5
             TyKind::Never | TyKind::FnDef(..) | TyKind::Param(_) => Layout::zst(),
             TyKind::Ref(_, p) | TyKind::RawPtr(_, p) => {
-                if matches!(tcx.kind(p), TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..)) {
+                let mut l = if matches!(tcx.kind(p), TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..)) {
                     Layout { size: 8, align: 4, class: Class::Pair, ..Layout::zst() }
                 } else {
                     Layout::scalar(4, false)
+                };
+                if let TyKind::Ref(..) = tcx.kind(t) {
+                    l.niche = Some(PTR_NICHE);
                 }
+                l
             }
-            TyKind::FnPtr(..) => Layout::scalar(4, false),
+            TyKind::FnPtr(..) => Layout { niche: Some(PTR_NICHE), ..Layout::scalar(4, false) },
             TyKind::Array(e, n) => {
-                let (es, ea) = self.sa(tcx, e);
+                let el = self.of(tcx, e);
+                let (es, ea, en) = (el.size, el.align, el.niche);
                 let size = es * n;
                 let class = if size == 0 { Class::Zst } else { Class::Mem };
-                Layout { size, align: ea, class, elem: Some((e, es)), ..Layout::zst() }
+                Layout { size, align: ea, class, elem: Some((e, es)), niche: en.filter(|_| n > 0), ..Layout::zst() }
             }
             TyKind::Tuple(fs) => self.record(tcx, &fs),
             // The environment: a tuple of the upvars (a capture-free
@@ -200,10 +251,44 @@ impl Layouts {
                     if kind == AdtKind::Enum {
                         l.variants.push(l.fields.clone());
                     }
+                    // std's Box, Vec and Rc: field 0 is never null
+                    let lang = &tcx.lang;
+                    if [lang.boxed, lang.vec, lang.rc].contains(&Some(a)) {
+                        l.niche = Some(Niche { off: l.fields[0], ..PTR_NICHE });
+                    }
                     return l;
                 }
                 if nv == 0 {
                     return Layout::zst();
+                }
+                // implicit discriminants (0..nv) and one variant with data
+                let implicit = tcx.adt(a).variants.iter().enumerate().all(|(i, v)| v.discr == i as i64);
+                if implicit && nv <= 256 {
+                    let mut recs = Vec::with_capacity(nv);
+                    for fs in &vfields {
+                        recs.push(self.record(tcx, fs));
+                    }
+                    let (mut d, mut k) = (0, 0);
+                    for (v, r) in recs.iter().enumerate() {
+                        if r.size != 0 {
+                            (d, k) = (v, k + 1);
+                        }
+                    }
+                    if k == 1 {
+                        let first = (d == 0) as u32;
+                        let last = nv as u32 - 1 - (d == nv - 1) as u32;
+                        let n = last - first + 1;
+                        let (size, align) = (recs[d].size, recs[d].align);
+                        if let Some(at) = recs[d].niche.filter(|x| x.count >= n) {
+                            let rest = (at.count > n).then_some(Niche { start: at.start + n, count: at.count - n, ..at });
+                            let enc = NicheEnc { at: Niche { count: n, ..at }, first, dataful: d as u32 };
+                            let mut variants = Vec::with_capacity(nv);
+                            for l in recs {
+                                variants.push(l.fields);
+                            }
+                            return Layout { size, align, class: Class::Mem, variants, niche: rest, enc: Some(enc), ..Layout::zst() };
+                        }
+                    }
                 }
                 let (ts, tsigned) = tag_for(tcx.adt(a).variants.iter().map(|v| v.discr));
                 let mut align = ts as u32;
@@ -223,7 +308,14 @@ impl Layouts {
                     variants.push(offs);
                 }
                 let size = align_up(size, align);
-                Layout { size, align, class: Class::Mem, tag: Some((ts, tsigned)), variants, ..Layout::zst() }
+                // the tag's unused values: those past the highest
+                // discriminant (as tag bits), not wrapping past the top
+                let top = (u32::MAX >> (32 - 8 * ts as u32)) as u64 + 1;
+                let (lo, hi) = tcx.adt(a).variants.iter().fold((i64::MAX, i64::MIN), |(l, h), v| (l.min(v.discr), h.max(v.discr)));
+                let start = (hi + 1) as u64 & (top - 1);
+                let count = (top - (hi - lo + 1) as u64).min(top - start);
+                let niche = (count > 0).then_some(Niche { off: 0, size: ts, start: start as u32, count: count as u32 });
+                Layout { size, align, class: Class::Mem, tag: Some((ts, tsigned)), variants, niche, ..Layout::zst() }
             }
         }
     }
@@ -232,16 +324,22 @@ impl Layouts {
         let mut off = 0;
         let mut align = 1;
         let mut fields = Vec::new();
+        let mut niche: Option<Niche> = None;
         for &f in fs {
-            let (fsz, fa) = self.sa(tcx, f);
+            let l = self.of(tcx, f);
+            let (fsz, fa, fnc) = (l.size, l.align, l.niche);
             off = align_up(off, fa);
             fields.push(off);
+            // the largest (the first on a tie)
+            if let Some(x) = fnc.filter(|x| niche.is_none_or(|n| x.count > n.count)) {
+                niche = Some(Niche { off: x.off + off, ..x });
+            }
             off += fsz;
             align = align.max(fa);
         }
         let size = align_up(off, align);
         let class = if size == 0 { Class::Zst } else { Class::Mem };
-        Layout { size, align, class, fields, ..Layout::zst() }
+        Layout { size, align, class, fields, niche, ..Layout::zst() }
     }
 }
 
@@ -313,6 +411,43 @@ mod tests {
         assert_eq!(l.sa(tcx, one), (1, 1));
         assert_eq!(tag_for([0, 256].into_iter()), (2, false));
         assert_eq!(tag_for([-129, 0].into_iter()), (2, true));
+    }
+
+    /// G57: an enum whose one dataful variant has a niche is that
+    /// variant's layout, the others stored in the niche.
+    #[test]
+    fn niche_layouts() {
+        let mut tcx = Tcx::new();
+        let u32t = tcx.intern(TyKind::Int(IntTy::U32));
+        let bt = tcx.intern(TyKind::Bool);
+        let r = tcx.intern(TyKind::Ref(Mutbl::Not, u32t));
+        let raw = tcx.intern(TyKind::RawPtr(Mutbl::Not, u32t));
+        let pair = tcx.intern(TyKind::Tuple(alloc::vec![u32t, r]));
+        let opt_r = adt(&mut tcx, AdtKind::Enum, alloc::vec![(0, alloc::vec![]), (1, alloc::vec![pair])]);
+        let opt_raw = adt(&mut tcx, AdtKind::Enum, alloc::vec![(0, alloc::vec![]), (1, alloc::vec![raw])]);
+        let three = adt(&mut tcx, AdtKind::Enum, alloc::vec![(0, alloc::vec![bt]), (1, alloc::vec![]), (2, alloc::vec![])]);
+        let opt3 = adt(&mut tcx, AdtKind::Enum, alloc::vec![(0, alloc::vec![]), (1, alloc::vec![three])]);
+        let expl = adt(&mut tcx, AdtKind::Enum, alloc::vec![(0, alloc::vec![]), (5, alloc::vec![r])]);
+        let ord = adt(&mut tcx, AdtKind::Enum, alloc::vec![(-1, alloc::vec![]), (0, alloc::vec![]), (1, alloc::vec![])]);
+        let mut l = Layouts::new();
+        let tcx = &mut tcx;
+        let o = l.of(tcx, opt_r).clone();
+        assert_eq!((o.size, o.tag, o.niche), (8, None, None));
+        assert_eq!(o.enc, Some(NicheEnc { at: Niche { off: 4, size: 4, start: 0, count: 1 }, first: 0, dataful: 1 }));
+        assert_eq!(o.variants, [alloc::vec![], alloc::vec![0]]);
+        assert_eq!(o.enc.unwrap().val(0), Some(0));
+        assert_eq!(o.enc.unwrap().val(1), None);
+        // a raw pointer has no niche
+        assert_eq!((l.sa(tcx, opt_raw), l.of(tcx, opt_raw).tag), ((8, 4), Some((1, false))));
+        // two unit variants in bool's niche (2, 3), then the rest of it
+        let t = l.of(tcx, three).clone();
+        assert_eq!((t.size, t.enc.map(|e| (e.at.start, e.at.count, e.first, e.dataful))), (1, Some((2, 2, 1, 0))));
+        assert_eq!(t.niche, Some(Niche { off: 0, size: 1, start: 4, count: 252 }));
+        assert_eq!(l.of(tcx, opt3).enc.map(|e| (e.at.start, e.val(0))), Some((4, Some(4))));
+        // explicit discriminants: a tag
+        assert_eq!(l.of(tcx, expl).tag, Some((1, false)));
+        // Ordering's tag (-1..=1): 2..=254 are spare
+        assert_eq!(l.of(tcx, ord).niche, Some(Niche { off: 0, size: 1, start: 2, count: 253 }));
     }
 
     /// A closure is laid out as the tuple of its upvars, substituted
