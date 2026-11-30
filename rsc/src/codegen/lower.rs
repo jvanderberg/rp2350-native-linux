@@ -199,26 +199,6 @@ struct Cx<'t> {
     scratch: lir::Scratch,
     /// the arrays of constants in .rodata ([`Cx::blob`]), by their bytes
     blobs: Vec<(Vec<u8>, Sym)>,
-    /// dyn's pieces, reached from hand-built IR until the IR has dyn
-    /// (docs/rsc-m6-dyn-codegen.md)
-    #[cfg(test)]
-    test_dyn: TestDyn,
-}
-
-/// Test hooks for dyn's codegen (docs/rsc-m6-dyn-codegen.md), until the
-/// IR can say `dyn` (contract 3.4): the fat pointer `&dyn` is typed as a
-/// `&[u8]` (the same two words: data, then the vtable's address).
-#[cfg(test)]
-#[derive(Clone, Default)]
-pub struct TestDyn {
-    /// `DataDef::Extern` items that are the vtable of (type, methods)
-    pub vtables: alloc::vec::Vec<(crate::ty::DataId, TyId, alloc::vec::Vec<Option<FnId>>)>,
-    /// calls of these `Extern` fns are virtual calls of method k: their
-    /// first argument is the receiver's fat pointer, the callee gets its
-    /// data pointer and the rest
-    pub vcalls: alloc::vec::Vec<(FnId, u32)>,
-    /// calls of this `Extern` fn(fat) are the drop of a `Box<dyn Trait>`
-    pub box_drop: Option<FnId>,
 }
 
 /// A fn whose symbol is not in the object (yet): it goes in when a body
@@ -270,6 +250,12 @@ impl<'t> Cx<'t> {
         L { size: l.size, align: l.align, class: l.class, float: l.float, tag: l.tag, elem: l.elem }
     }
 
+    /// Is `t` a `Box<dyn Trait>`? Its drop is rs_box_dyn_drop (contract
+    /// 3.4.7), not glue.
+    fn box_dyn(&self, t: TyId) -> bool {
+        matches!(self.tcx.kind(t), TyKind::Adt(a, xs) if Some(*a) == self.tcx.lang.boxed && xs.first().is_some_and(|&x| matches!(self.tcx.kind(x), TyKind::Dyn(..))))
+    }
+
     fn ext(&mut self, name: &str) -> Sym {
         match self.ext.binary_search_by(|e| e.0.as_str().cmp(name)) {
             Ok(i) => self.ext[i].1,
@@ -286,24 +272,24 @@ impl<'t> Cx<'t> {
     /// is `ty`'s glue (`fn(&mut T)`), 0 when it has none; each method is
     /// its fn's address, 0 for None (a method a vtable can't call: `where
     /// Self: Sized`). Addresses are ABS32 relocations, which keep a
-    /// function's Thumb bit. One per call: mono makes one per (type,
-    /// trait).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// function's Thumb bit. One per `DataDef::Vtable`: sema and mono make one per
+    /// (type, dyn type), local to each object (contract 3.4.5).
     fn vtable(&mut self, ty: TyId, methods: &[Option<FnId>]) -> R<Sym> {
         let l = self.l(ty);
         if l.class == Class::Unsized {
             return Err(err("a vtable of an unsized type"));
         }
-        let mut words = alloc::vec![0u8; 4 * (3 + methods.len())];
+        let mut slots = alloc::vec![self.tcx.drop_glue_of(ty), None, None];
+        slots.extend_from_slice(methods);
+        let mut words = alloc::vec![0u8; 4 * slots.len()];
         words[4..8].copy_from_slice(&l.size.to_le_bytes());
         words[8..12].copy_from_slice(&l.align.to_le_bytes());
         let s = self.obj.declare(b"", Bind::Local);
         let off = self.obj.define_data(s, Sec::Rodata, &words, 4);
-        let glue = self.tcx.drop_glue_of(ty);
-        for (w, f) in core::iter::once((0, glue)).chain(methods.iter().enumerate().map(|(k, &f)| (3 + k as u32, f))) {
+        for (w, f) in slots.into_iter().enumerate() {
             if let Some(f) = f {
                 let fs = self.fn_sym(f)?;
-                self.obj.reloc(Sec::Rodata, off + 4 * w, fs);
+                self.obj.reloc(Sec::Rodata, off + 4 * w as u32, fs);
             }
         }
         Ok(s)
@@ -446,8 +432,23 @@ impl<'t> Cx<'t> {
                 }
             }
             Callee::Generic(..) | Callee::Trait(..) => Err(err("a generic call reached codegen")),
-            Callee::Virtual(..) => Err(err("dyn: not yet")),
+            Callee::Virtual(..) => Err(err("a virtual call has no signature")),
         }
+    }
+
+    /// The (params, ret, extern) of a call: a virtual one's are its
+    /// operands' and its destination's (contract 3.4.6), the receiver as
+    /// its data word, a thin pointer.
+    #[cfg(all(feature = "v0", not(feature = "board")))]
+    fn call_sig(&mut self, body: &Body, c: &Callee, args: &[Operand], dest: &Place) -> R<(Vec<TyId>, TyId, bool)> {
+        if !matches!(c, Callee::Virtual(..)) {
+            let (p, r, e, _) = self.sig(body, c)?;
+            return Ok((p, r, e));
+        }
+        let mut ps = args.iter().map(|a| op_ty(self, body, a)).collect::<R<Vec<_>>>()?;
+        let u8t = self.tcx.intern(TyKind::Int(IntTy::U8));
+        *ps.first_mut().ok_or_else(|| err("a virtual call without a receiver"))? = self.tcx.intern(TyKind::RawPtr(crate::ty::Mutbl::Not, u8t));
+        Ok((ps, place_ty(self, body, dest)?, false))
     }
 
     /// The type of field `n` of `t` (of variant `v` for an enum).
@@ -2231,7 +2232,9 @@ impl<'c, 't> Fx<'c, 't> {
                 // the glue of the place's type, if it has one, with its
                 // address (a fat pointer for an unsized place)
                 let t = self.place_ty(place)?;
-                if let Some(g) = self.cx.tcx.drop_glue_of(t) {
+                if self.cx.box_dyn(t) {
+                    self.drop_box_dyn(&Operand::Copy(place.clone()))?;
+                } else if let Some(g) = self.cx.tcx.drop_glue_of(t) {
                     let s = self.fn_sym(g)?;
                     self.ref_of(place)?;
                     self.a.bl(s);
@@ -2264,7 +2267,7 @@ impl<'c, 't> Fx<'c, 't> {
                 self.goto(*target)
             }
             TermKind::Call { func, args, dest, target } => {
-                self.call_hooked(func, args, dest)?;
+                self.call(func, args, dest)?;
                 match target {
                     Some(b) => self.goto(*b),
                     None => Ok(()),
@@ -2353,41 +2356,26 @@ impl<'c, 't> Fx<'c, 't> {
         Ok(())
     }
 
-    /// A call, or (`cfg(test)`) one of dyn's test hooks: a virtual call
-    /// or a `Box<dyn>` drop (docs/rsc-m6-dyn-codegen.md).
-    fn call_hooked(&mut self, func: &Callee, args: &[Operand], dest: &Place) -> R<()> {
-        #[cfg(test)]
-        if let Callee::Fn(f) = func {
-            if let Some(&(_, k)) = self.cx.test_dyn.vcalls.iter().find(|v| v.0 == *f) {
-                return self.call(func, args, dest, Some(k));
-            }
-            if self.cx.test_dyn.box_drop == Some(*f) {
-                return self.drop_box_dyn(&args[0]);
-            }
-        }
-        self.call(func, args, dest, None)
-    }
-
     /// The drop of a `Box<dyn Trait>` (data, vtable): rsrt's
     /// `rs_box_dyn_drop(data, vt)`.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn drop_box_dyn(&mut self, b: &Operand) -> R<()> {
         self.load_op(b, R0, R1)?;
         self.call_ext("rs_box_dyn_drop");
         Ok(())
     }
 
-    /// A call; `virt`: a virtual call (plan 3.4) of method k of the
-    /// vtable of `args[0]`, a `&dyn`/`&mut dyn` (data, vtable), whose
-    /// data pointer is the callee's `self`.
-    fn call(&mut self, func: &Callee, args: &[Operand], dest: &Place, virt: Option<u32>) -> R<()> {
-        let (mut params, ret, ext, _div) = self.cx.sig(self.body, func)?;
+    /// A call. A virtual one (contract 3.4.6) calls method k of the
+    /// vtable of `args[0]`, a `&dyn`/`&mut dyn` (data, vtable), whose data
+    /// pointer is the callee's `self`; its signature is its operands' and
+    /// its destination's.
+    fn call(&mut self, func: &Callee, args: &[Operand], dest: &Place) -> R<()> {
+        let virt = match func {
+            Callee::Virtual(k, _) => Some(*k),
+            _ => None,
+        };
+        let (params, ret, ext) = self.cx.call_sig(self.body, func, args, dest)?;
         if params.len() != args.len() {
             return Err(err("call: wrong argument count"));
-        }
-        if virt.is_some() {
-            let u8t = self.cx.tcx.intern(TyKind::Int(IntTy::U8));
-            params[0] = self.cx.tcx.intern(TyKind::RawPtr(crate::ty::Mutbl::Not, u8t));
         }
         let abi = self.cx.abi(&params, ret, ext);
         // where each aggregate argument's words come from: unaligned ones
@@ -2806,7 +2794,7 @@ fn lower_body(cx: &mut Cx, body: &Body) -> R<crate::codegen::thumb::asm::Code> {
     let mut buf = alloc::vec![false; body.locals.len()];
     for b in &body.blocks {
         if let TermKind::Call { func, args, dest, .. } = &b.term.kind {
-            let (ps, r, ext, _) = cx.sig(body, func)?;
+            let (ps, r, ext) = cx.call_sig(body, func, args, dest)?;
             let abi = cx.abi(&ps, r, ext);
             out = out.max(abi.stack);
             if abi.ret == Ret::Indirect {
@@ -2821,7 +2809,6 @@ fn lower_body(cx: &mut Cx, body: &Body) -> R<crate::codegen::thumb::asm::Code> {
                     t += (l.size + 3) & !3;
                 }
             }
-            let _ = args;
             tmp = tmp.max(t);
         }
     }
@@ -2951,8 +2938,6 @@ pub struct Session {
     blobs: Vec<(Vec<u8>, Sym)>,
     defined: Vec<bool>,
     stats: Stats,
-    #[cfg(test)]
-    pub test_dyn: TestDyn,
 }
 
 impl Session {
@@ -2971,8 +2956,6 @@ impl Session {
             blobs: Vec::new(),
             defined: Vec::new(),
             stats: Stats::default(),
-            #[cfg(test)]
-            test_dyn: TestDyn::default(),
         };
         // a library's calls stay relocations, for Obj::split
         #[cfg(not(feature = "board"))]
@@ -2997,8 +2980,6 @@ impl Session {
             locs: core::mem::take(&mut self.locs),
             scratch: core::mem::take(&mut self.scratch),
             blobs: core::mem::take(&mut self.blobs),
-            #[cfg(test)]
-            test_dyn: self.test_dyn.clone(),
         }
     }
 
@@ -3030,7 +3011,7 @@ impl Session {
                     cx.obj.define_data(s, Sec::Rodata, &b, 1);
                     s
                 }
-                DataDef::Vtable { .. } => return Err(err("dyn: not yet")),
+                DataDef::Vtable { ty, methods } => cx.vtable(ty, &methods)?,
                 DataDef::Loc { file, line, col } => cx.loc(file, line, col),
                 DataDef::Spec { fill, width, precision, flags, align, ty } => {
                     let s = cx.obj.declare(b"", Bind::Local);
@@ -3043,11 +3024,6 @@ impl Session {
                     rec[14] = ty;
                     cx.obj.define_data(s, Sec::Rodata, &rec, 4);
                     s
-                }
-                #[cfg(test)]
-                DataDef::Extern(_) if cx.test_dyn.vtables.iter().any(|v| v.0 .0 as usize == cx.data.len()) => {
-                    let (_, ty, ms) = cx.test_dyn.vtables.iter().find(|v| v.0 .0 as usize == cx.data.len()).cloned().unwrap();
-                    cx.vtable(ty, &ms)?
                 }
                 DataDef::Extern(name) => cx.ext(&name),
                 DataDef::Static { ty, val } => {
