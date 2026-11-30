@@ -392,7 +392,7 @@ impl DeclMap {
 
 /// Decodes an imported library's FnInfo record (std.rmeta's sema section).
 pub trait LazyInfos {
-    /// The record at `off`, `len` bytes. A read error gives a placeholder
+    /// The record at `off`, `len` bytes, its length first. A read error gives a placeholder
     /// and makes [`failed`](LazyInfos::failed) true.
     fn load(&self, off: u32, len: u32) -> FnInfo;
     fn failed(&self) -> bool;
@@ -405,17 +405,18 @@ pub trait LazyInfos {
 #[derive(Default)]
 pub struct Infos {
     lib: Vec<core::cell::OnceCell<alloc::boxed::Box<FnInfo>>>,
-    /// Each library record's (offset, length) in the section
-    ix: Vec<(u32, u32)>,
+    /// Each library record's offset in the section, then the end
+    ix: Vec<u32>,
     own: Vec<FnInfo>,
     src: Option<alloc::rc::Rc<dyn LazyInfos>>,
 }
 
 impl Infos {
-    /// Make ids `0..ix.len()` the library's, their records at `ix`; they
-    /// decode once [`attach`](Infos::attach) gives the reader.
-    pub fn set_lib(&mut self, ix: Vec<(u32, u32)>) {
-        self.lib = (0..ix.len()).map(|_| core::cell::OnceCell::new()).collect();
+    /// Make ids `0..ix.len() - 1` the library's, record `i` from `ix[i]`
+    /// to `ix[i + 1]`; they decode once [`attach`](Infos::attach) gives
+    /// the reader.
+    pub fn set_lib(&mut self, ix: Vec<u32>) {
+        self.lib = (1..ix.len()).map(|_| core::cell::OnceCell::new()).collect();
         self.ix = ix;
     }
     pub fn attach(&mut self, src: alloc::rc::Rc<dyn LazyInfos>) {
@@ -433,8 +434,9 @@ impl Infos {
     pub fn get(&self, i: usize) -> Option<&FnInfo> {
         match self.lib.get(i) {
             Some(c) => Some(c.get_or_init(|| {
-                let (o, l) = self.ix[i];
-                alloc::boxed::Box::new(self.src.as_ref().expect("std's FnInfos without their reader").load(o, l))
+                // (the end is there: `set_lib`)
+                let (o, e) = (self.ix[i], self.ix.get(i + 1).copied().unwrap_or(0));
+                alloc::boxed::Box::new(self.src.as_ref().expect("std's FnInfos without their reader").load(o, e.wrapping_sub(o)))
             })),
             None => self.own.get(i - self.lib.len()),
         }
