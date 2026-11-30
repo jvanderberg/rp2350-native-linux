@@ -110,7 +110,10 @@ P37 G77, P38 G89, P40 G90, P42 G93 (S); P39 G91, P41 G92, the
 RangeInclusive type name G94 (L); K1 fixed in f58bfa7 (G34). Report 6 routing: P43
 G81; P44 and P45 fold into G84 (float math); P46 G96; P47 G97 (L); the
 byte string in a const joins G58; Result::as_deref joins G39. Every gap
-is now routed.
+is now routed. Ports 28–30 routing (2026-11-30): P48 G141 (L; Duration
+arithmetic only, Instant stays by design), P49 G142 (S + C + L, deferred;
+also coverage's i128/u128 row), P50 G138 (A), P51 G143, P52 G144, P53
+G145 (L), P54 G146 (S), P55 G147 (L, top of the queue).
 
 Status: **open** (reported, not fixed), **flight** (fixed on a worker
 branch, not yet in the plan head), **fixed** (in the plan head).
@@ -171,13 +174,13 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P45 (G84) | std | `std::f64::consts` (PI, E, ..): "not supported" | `std::f64::consts::PI` | open: needs S\'s G14 (at d4cd7ebe) |
 | P46 (G96) | std | `to_be_bytes`/`from_be_bytes` (and the `le`/`ne` forms) | `(n as u32).to_be_bytes()`, `u32::from_be_bytes([a, b, c, d])` | fixed in d4cd7ebe (G96) |
 | P47 (G97) | std | slice `binary_search_by` (and `_by_key`) | `v.binary_search_by(\|x\| x.cmp(&k))` | fixed in d4cd7ebe (G97) |
-| P48 (proposed G141) | std | `std::time::Duration` as plain arithmetic (no Instant; rsc-coverage row 36 has Instant + Duration "by design for now"): ZERO, from_millis/secs/nanos, as_*, `+`/`+=`/`-`, Ord, Debug with width and precision | `Duration::from_millis(1500) + Duration::from_secs(2)` | open |
-| P49 (proposed G142) | sema/codegen + std | `u128` (rsc-coverage's i128 row): E0412 "cannot find type `u128`" | `let a: u128 = x as u128 * y as u128;` | open |
+| P48 (G141) | std | `std::time::Duration` as plain arithmetic (no Instant; rsc-coverage row 36 has Instant + Duration "by design for now"): ZERO, from_millis/secs/nanos, as_*, `+`/`+=`/`-`, Ord, Debug with width and precision | `Duration::from_millis(1500) + Duration::from_secs(2)` | open |
+| P49 (G142) | sema/codegen + std | `u128` (rsc-coverage's i128 row): E0412 "cannot find type `u128`" | `let a: u128 = x as u128 * y as u128;` | open (G142, deferred; S + C + L) |
 | P50 (G138) | std | Iterator `scan` (A's adapters) | `[3, 4].iter().scan(0, \|t, &x\| { *t += x; Some(*t) })` | open (G138) |
-| P51 (proposed G143) | std | unsigned `div_ceil` | `7usize.div_ceil(2)` | open |
-| P52 (proposed G144) | std | `std::borrow::Cow` (rsc-coverage row "cow") | `fn f(s: &str) -> Cow<'_, str>` | open |
-| P53 (proposed G145) | std | `Read::read_exact` on `&[u8]` and `BufReader` (`read` works) | `(&b"abc"[..]).read_exact(&mut [0u8; 4])` | open |
-| P54 (proposed G146) | sema | a byte-string literal as a pattern: E0308 "expected `[u8; 4]`, found `&[u8; 4]`" (array patterns work) | `match &m { b"\x7fELF" => .., _ => .. }` | open |
-| **P55** (proposed G147) | std/fmt | **wrong output**: `Formatter::pad` from a user `Debug` impl prints the str as Debug (quoted) and ignores width and precision; Display is right | `impl Debug for D { fn fmt(&self, f) -> fmt::Result { f.pad("abcdef") } }`, `{:>8.2?}` | open |
+| P51 (G143) | std | unsigned `div_ceil` | `7usize.div_ceil(2)` | open |
+| P52 (G144) | std | `std::borrow::Cow` (rsc-coverage row "cow") | `fn f(s: &str) -> Cow<'_, str>` | open |
+| P53 (G145) | std | `Read::read_exact` on `&[u8]` and `BufReader` (`read` works) | `(&b"abc"[..]).read_exact(&mut [0u8; 4])` | open |
+| P54 (G146) | sema | a byte-string literal as a pattern: E0308 "expected `[u8; 4]`, found `&[u8; 4]`" (array patterns work) | `match &m { b"\x7fELF" => .., _ => .. }` | open |
+| **P55** (G147) | std/fmt | **wrong output**: `Formatter::pad` from a user `Debug` impl prints the str as Debug (quoted) and ignores width and precision; Display is right | `impl Debug for D { fn fmt(&self, f) -> fmt::Result { f.pad("abcdef") } }`, `{:>8.2?}` | open (G147, top of L's queue) |
 
 Plan head: d4cd7ebe (batch 9b; rsc6/ports fast-forwarded to it).
