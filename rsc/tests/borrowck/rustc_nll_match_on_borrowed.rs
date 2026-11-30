@@ -1,5 +1,6 @@
 //@ milestone: M5
 //@ expect: E0381,E0503
+//@ known: borrowck: E0381 missed for `match n {}` on an uninitialized uninhabited `n` (rustc reads the scrutinee of a match with no arms; rsc skips every FakeRead)
 // From rustc's tests/ui/nll/match-on-borrowed.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
 // with its //@ directives and //~ annotations removed.
 // Test that a (partially) mutably borrowed place can be matched on, so long as

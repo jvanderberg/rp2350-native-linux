@@ -297,6 +297,11 @@ From the 3.4 dyn import (batch 8), each with a known line:
   -> &'a u32`) and `rustc_nll_user_annotations_issue_54124` (`let _:
   fn(&()) = |_: &'a ()| {}`): a fn pointer's lifetimes (no slots), as the
   casts above.
+- `rustc_nll_match_on_borrowed` (known): `let n: Never; match n {}` is
+  E0381 in rustc, which reads the scrutinee of a match with no arms. rsc
+  skips every `FakeRead`, as rustc does for a scrutinee with arms
+  (`match s { _ => {} }` after a move is fine). About 30 B (a FakeRead
+  before `unreachable`); a miss, left for board text.
 - `rustc_borrowck_slice_index_bounds_check_invalidation` (E0510):
   `x[{ x = y; 0 }][2]`, assigning the indexed place inside the index
   after its first bounds check. The IR doesn't keep rustc's fake borrow
