@@ -303,15 +303,15 @@ impl Pattern for char {
 
 impl CharPattern for char {}
 
-// G25: rsc's coherence check rejects this blanket impl beside the direct
-// ones (E0119; it doesn't use `F: FnMut` to rule out char and &str), so
-// closure patterns wait on the fix.
-// impl<F: FnMut(char) -> bool> Pattern for F {
-//     fn __rsc_hit(&mut self, c: char) -> bool {
-//         self(c)
-//     }
-// }
-// impl<F: FnMut(char) -> bool> CharPattern for F {}
+/// G25: a closure or fn item (`char::is_whitespace`), called once per
+/// char tried, as core's CharPredicateSearcher.
+impl<F: FnMut(char) -> bool> Pattern for F {
+    fn __rsc_hit(&mut self, c: char) -> bool {
+        self(c)
+    }
+}
+
+impl<F: FnMut(char) -> bool> CharPattern for F {}
 
 /// The char at byte `i`, if `i` isn't the end, and its length.
 fn char_at(s: &str, i: usize) -> Option<(char, usize)> {
@@ -346,17 +346,50 @@ impl StrLike for &str {
     }
 }
 
-impl<T: StrLike + ?Sized> Pattern for &T {
+/// The `&str` pattern's match at `i` (ending by `hi`) and ending at `i`.
+fn str_at(s: &str, p: &str, i: usize, hi: usize) -> Option<usize> {
+    if p.len() <= hi - i && matches_at(s.as_bytes(), p.as_bytes(), i) { Some(p.len()) } else { None }
+}
+
+fn str_back(s: &str, p: &str, lo: usize, i: usize) -> Option<usize> {
+    if p.len() <= i - lo && matches_at(s.as_bytes(), p.as_bytes(), i - p.len()) { Some(p.len()) } else { None }
+}
+
+// core's three string patterns, each its own impl (a blanket one over
+// `&T` would overlap the closures' for `&F`, as rustc says too).
+impl<'b> Pattern for &'b str {
     fn __rsc_at(&mut self, s: &str, i: usize, hi: usize) -> Option<usize> {
-        let p = self.__rsc_str();
-        if p.len() <= hi - i && matches_at(s.as_bytes(), p.as_bytes(), i) { Some(p.len()) } else { None }
+        str_at(s, *self, i, hi)
     }
     fn __rsc_back(&mut self, s: &str, lo: usize, i: usize) -> Option<usize> {
-        let p = self.__rsc_str();
-        if p.len() <= i - lo && matches_at(s.as_bytes(), p.as_bytes(), i - p.len()) { Some(p.len()) } else { None }
+        str_back(s, *self, lo, i)
     }
     fn __rsc_len(&self) -> Option<usize> {
-        Some(self.__rsc_str().len())
+        Some(self.len())
+    }
+}
+
+impl<'b> Pattern for &'b String {
+    fn __rsc_at(&mut self, s: &str, i: usize, hi: usize) -> Option<usize> {
+        str_at(s, self.as_str(), i, hi)
+    }
+    fn __rsc_back(&mut self, s: &str, lo: usize, i: usize) -> Option<usize> {
+        str_back(s, self.as_str(), lo, i)
+    }
+    fn __rsc_len(&self) -> Option<usize> {
+        Some(self.len())
+    }
+}
+
+impl<'b, 'c> Pattern for &'c &'b str {
+    fn __rsc_at(&mut self, s: &str, i: usize, hi: usize) -> Option<usize> {
+        str_at(s, **self, i, hi)
+    }
+    fn __rsc_back(&mut self, s: &str, lo: usize, i: usize) -> Option<usize> {
+        str_back(s, **self, lo, i)
+    }
+    fn __rsc_len(&self) -> Option<usize> {
+        Some(self.len())
     }
 }
 
@@ -1031,6 +1064,33 @@ pub trait StrExt: StrLike {
             k -= n;
         }
         &s[i..j]
+    }
+
+    /// G67: core's: matches taken from the start while they follow on
+    /// (an empty `&str` stops it: rustc's first reject).
+    fn trim_start_matches<P: Pattern>(&self, mut pat: P) -> &str {
+        let s = self.__rsc_str();
+        let mut i = 0;
+        while let Some(n) = pat.__rsc_at(s, i, s.len()) {
+            if n == 0 {
+                break;
+            }
+            i += n;
+        }
+        &s[i..]
+    }
+
+    /// As trim_start_matches, from the end.
+    fn trim_end_matches<P: Pattern>(&self, mut pat: P) -> &str {
+        let s = self.__rsc_str();
+        let mut j = s.len();
+        while let Some(n) = pat.__rsc_back(s, 0, j) {
+            if n == 0 {
+                break;
+            }
+            j -= n;
+        }
+        &s[..j]
     }
 
     /// alloc's: room for `self.len()` when a match is no longer than

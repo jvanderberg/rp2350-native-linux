@@ -9,6 +9,9 @@
 # (plan 6.1) and, with arm-none-eabi-objdump and -readelf on PATH (or in
 # OBJDUMP/READELF), runs atrans/check-atrans.py on it.
 #   rsc/build.sh [--board|--host]
+# Every cargo build of rsc runs rustc through rustc-remap.sh
+# (.cargo/config.toml): std's source paths stay /rustc/COMMIT with the
+# toolchain's rust-src installed or not, so sizes compare across machines.
 set -euo pipefail
 cd "$(dirname "$0")"
 what=${1:-all}

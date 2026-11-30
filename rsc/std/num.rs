@@ -520,6 +520,39 @@ pub trait UnsignedExt: IntExt {
         let x = self.__rsc_raw();
         x != 0 && x & (x - 1) == 0
     }
+
+    /// Core's `one_less_than_next_power_of_two() + 1`, its add's overflow
+    /// panic too (at std-lite's location, README's Known differences).
+    fn next_power_of_two(self) -> Self {
+        let r = one_less_pow2(self.__rsc_raw());
+        if r == mask(Self::__rsc_shape() & 255) {
+            panic!("attempt to add with overflow")
+        }
+        Self::__rsc_from_raw(r + 1)
+    }
+
+    fn checked_next_power_of_two(self) -> Option<Self> {
+        let r = one_less_pow2(self.__rsc_raw());
+        if r == mask(Self::__rsc_shape() & 255) {
+            return None;
+        }
+        Some(Self::__rsc_from_raw(r + 1))
+    }
+}
+
+/// core's one_less_than_next_power_of_two: 0 for 0 and 1, else every
+/// bit up to `x - 1`'s highest.
+fn one_less_pow2(x: u64) -> u64 {
+    if x <= 1 {
+        return 0;
+    }
+    let mut p = x - 1;
+    p |= p >> 1;
+    p |= p >> 2;
+    p |= p >> 4;
+    p |= p >> 8;
+    p |= p >> 16;
+    p | p >> 32
 }
 
 fn bits_of<T>() -> u32 {

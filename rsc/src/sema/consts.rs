@@ -597,7 +597,20 @@ impl Sema {
                 let d = self.str_data(&out);
                 Some((CVal::Str(d), self.p.str_ref))
             }
-            LitKind::ByteStr | LitKind::CStr => {
+            // G58: `b".."`, a `&[u8; N]` (a `&[u8]` where one is expected)
+            // of static data of its own, as `&[..]`'s
+            LitKind::ByteStr => {
+                let mut out = Vec::new();
+                lit::str_value(&text, &mut out);
+                let (u8_, n) = (self.p.u8_, out.len() as u32);
+                let at = self.ty(TyKind::Array(u8_, n));
+                let val = self.data_val(&CVal::Agg(out.iter().map(|&b| CVal::Int(b as i128)).collect()), at);
+                let d = self.tcx.add_data(DataDef::Static { ty: at, val });
+                let sl = matches!(exp.map(|t| self.kind(t).clone()), Some(TyKind::Ref(_, x)) if matches!(self.kind(x), TyKind::Slice(_)));
+                let t = if sl { self.ty(TyKind::Slice(u8_)) } else { at };
+                Some((CVal::Ref(d, sl.then_some(n)), self.ty(TyKind::Ref(Mutbl::Not, t))))
+            }
+            LitKind::CStr => {
                 self.unsupported(cx.file, sp, "a byte string in a constant");
                 None
             }

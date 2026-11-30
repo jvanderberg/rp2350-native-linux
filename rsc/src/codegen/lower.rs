@@ -207,6 +207,61 @@ struct Cx<'t> {
 const UNDECL: Sym = Sym(u32::MAX);
 
 impl<'t> Cx<'t> {
+    /// The symbol of data item `d`, defined on first use (F0): an object
+    /// holds only the data its code reaches (not std's whole table: its
+    /// Unicode tables are in libstd.a's members, which use them).
+    fn data_sym(&mut self, d: DataId) -> R<Sym> {
+        match self.data.get(d.0 as usize).copied() {
+            Some(UNDECL) => self.define_data(d.0 as usize),
+            Some(s) => Ok(s),
+            None => Err(err("data id out of range")),
+        }
+    }
+
+    #[inline(never)]
+    fn define_data(&mut self, i: usize) -> R<Sym> {
+        let s = match self.tcx.data[i].clone() {
+            DataDef::Bytes(b) => {
+                let s = self.obj.declare(b"", Bind::Local);
+                self.obj.define_data(s, Sec::Rodata, &b, 1);
+                s
+            }
+            DataDef::Vtable { ty, methods } => self.vtable(ty, &methods)?,
+            DataDef::Loc { file, line, col } => self.loc(file, line, col),
+            DataDef::Spec { fill, width, precision, flags, align, ty } => {
+                let s = self.obj.declare(b"", Bind::Local);
+                let mut rec = [0u8; 16];
+                rec[0..4].copy_from_slice(&fill.to_le_bytes());
+                rec[4..8].copy_from_slice(&width.to_le_bytes());
+                rec[8..12].copy_from_slice(&precision.to_le_bytes());
+                rec[12] = flags;
+                rec[13] = align;
+                rec[14] = ty;
+                self.obj.define_data(s, Sec::Rodata, &rec, 4);
+                s
+            }
+            DataDef::Extern(name) => self.ext(&name),
+            DataDef::Static { ty, val } => {
+                // the symbol first: a value may refer back to it
+                let s = self.obj.declare(b"", Bind::Local);
+                self.data[i] = s;
+                let l = self.lay.of(self.tcx, ty);
+                let (size, align) = (l.size, l.align);
+                let mut buf = alloc::vec![0u8; size as usize];
+                let mut rels = Vec::new();
+                self.static_val(ty, &val, 0, &mut buf, &mut rels)?;
+                let off = self.obj.define_data(s, Sec::Rodata, &buf, align.max(1));
+                for (o, d) in rels {
+                    let t = self.data_sym(d)?;
+                    self.obj.reloc(Sec::Rodata, off + o, t);
+                }
+                s
+            }
+        };
+        self.data[i] = s;
+        Ok(s)
+    }
+
     /// The symbol of a fn, declared on first use; a generic one has none
     /// (only its instances have code).
     fn fn_sym(&mut self, f: FnId) -> R<Sym> {
@@ -1066,8 +1121,8 @@ impl<'c, 't> Fx<'c, 't> {
         })
     }
 
-    fn data_sym(&self, d: u32) -> R<Sym> {
-        self.cx.data.get(d as usize).copied().ok_or_else(|| err("data id out of range"))
+    fn data_sym(&mut self, d: u32) -> R<Sym> {
+        self.cx.data_sym(DataId(d))
     }
 
     fn fn_sym(&mut self, f: FnId) -> R<Sym> {
@@ -3000,52 +3055,8 @@ impl Session {
     /// ([`Cx::fn_sym`]).
     fn declare_new(cx: &mut Cx) -> R<()> {
         cx.fns.resize(cx.tcx.fns.len(), UNDECL);
-        // statics are filled in once every data item has its symbol (a
-        // value may refer to a later item)
-        let mut statics = Vec::new();
-        while cx.data.len() < cx.tcx.data.len() {
-            let d = cx.tcx.data[cx.data.len()].clone();
-            let s = match d {
-                DataDef::Bytes(b) => {
-                    let s = cx.obj.declare(b"", Bind::Local);
-                    cx.obj.define_data(s, Sec::Rodata, &b, 1);
-                    s
-                }
-                DataDef::Vtable { ty, methods } => cx.vtable(ty, &methods)?,
-                DataDef::Loc { file, line, col } => cx.loc(file, line, col),
-                DataDef::Spec { fill, width, precision, flags, align, ty } => {
-                    let s = cx.obj.declare(b"", Bind::Local);
-                    let mut rec = [0u8; 16];
-                    rec[0..4].copy_from_slice(&fill.to_le_bytes());
-                    rec[4..8].copy_from_slice(&width.to_le_bytes());
-                    rec[8..12].copy_from_slice(&precision.to_le_bytes());
-                    rec[12] = flags;
-                    rec[13] = align;
-                    rec[14] = ty;
-                    cx.obj.define_data(s, Sec::Rodata, &rec, 4);
-                    s
-                }
-                DataDef::Extern(name) => cx.ext(&name),
-                DataDef::Static { ty, val } => {
-                    let s = cx.obj.declare(b"", Bind::Local);
-                    statics.push((s, ty, val));
-                    s
-                }
-            };
-            cx.data.push(s);
-        }
-        for (s, ty, val) in statics {
-            let l = cx.lay.of(cx.tcx, ty);
-            let (size, align) = (l.size, l.align);
-            let mut buf = alloc::vec![0u8; size as usize];
-            let mut rels = Vec::new();
-            cx.static_val(ty, &val, 0, &mut buf, &mut rels)?;
-            let off = cx.obj.define_data(s, Sec::Rodata, &buf, align.max(1));
-            for (o, d) in rels {
-                let sym = *cx.data.get(d.0 as usize).ok_or_else(|| err("static refers past the data"))?;
-                cx.obj.reloc(Sec::Rodata, off + o, sym);
-            }
-        }
+        // data is defined when code first refers to it (`data_sym`)
+        cx.data.resize(cx.tcx.data.len(), UNDECL);
         Ok(())
     }
 

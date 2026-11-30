@@ -1,0 +1,4 @@
+# Every rustc of rsc's builds (board, host, tests) through rustc-remap.sh:
+# std's source paths as /rustc/COMMIT whether or not rust-src is installed.
+[build]
+rustc-wrapper = "./rustc-remap.sh"
