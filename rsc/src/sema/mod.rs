@@ -310,6 +310,9 @@ pub enum FnSrc {
     /// `rs.arr_iter.N`, the compiler-known `IntoIterator::into_iter` of an
     /// array type, or a reference to one (G3a: Sema::array_iter).
     ArrayIter(TyId),
+    /// `rs.ctor.N`, a tuple struct's or variant's constructor as a fn value
+    /// (G48): generic over the ADT `Adt(a, Param(0..))`, at variant u32.
+    Ctor(TyId, u32),
 }
 
 /// The std::ops trait (Sema::op_trait's `which`) of binary operator `op`
@@ -627,6 +630,15 @@ pub struct Sema {
     /// The body's obligations on closures not analyzed yet (typeck's
     /// check_obligations), checked once its IR is built.
     pub closure_obligs: Vec<(FileId, Sp, TyId, u32, Vec<TyId>)>,
+    /// G35: each fn returning `impl Tr`, its bounds (on `Param(OPAQUE +
+    /// k)`) and its body's state: 0 not checked, 1 checking, 2 done.
+    pub opaques: Vec<(FnId, Vec<traits::Bound>, u8)>,
+    /// The fn whose body is being checked: its parameters' names in
+    /// diagnostics (G59).
+    pub cur_fn: Option<FnId>,
+    /// G77: each fn parameter that is a pattern: (fn, its index among the
+    /// params (`self` counted), the pattern's span).
+    pub param_pats: Vec<(FnId, u32, Sp)>,
     /// `std::cmp::PartialOrd`, `Ord` and `Ordering`.
     pub pord_trait: Option<u32>,
     pub ord_trait: Option<u32>,
@@ -776,6 +788,9 @@ impl Sema {
             fn_traits: None,
             fn_calls: Vec::new(),
             closure_obligs: Vec::new(),
+            opaques: Vec::new(),
+            cur_fn: None,
+            param_pats: Vec::new(),
             impl_params: Vec::new(),
             aliases: Vec::new(),
             adt_bounds: Vec::new(),
@@ -997,12 +1012,56 @@ impl Sema {
     /// `#[track_caller]` fn's location).
     /// The source signature of `f` (its params and result) under `args`.
     pub fn sig_of(&mut self, f: FnId, args: &[TyId]) -> (Vec<TyId>, TyId) {
-        let (ps, r) = (self.src_params(f).to_vec(), self.tcx.func(f).ret);
+        let (ps, mut r) = (self.src_params(f).to_vec(), self.tcx.func(f).ret);
+        if let TyKind::Param(k @ traits::OPAQUE..traits::ALIAS) = *self.tcx.kind(r) {
+            r = self.reveal(f, (k - traits::OPAQUE) as usize);
+        }
         if args.is_empty() {
             return (ps, r);
         }
         let ps = ps.iter().map(|&p| self.tcx.subst(p, args)).collect();
         (ps, self.tcx.subst(r, args))
+    }
+
+    /// G35: `f`'s hidden type (it returns `impl Tr`): its body checked
+    /// now if it isn't yet, for a caller.
+    #[inline(never)]
+    fn reveal(&mut self, f: FnId, k: usize) -> TyId {
+        match self.opaques[k].2 {
+            0 => {
+                let saved = (core::mem::take(&mut self.closure_obligs), core::mem::take(&mut self.local_head));
+                self.check_fn(f, &mut crate::syntax::ast::Ast::new());
+                (self.closure_obligs, self.local_head) = saved;
+            }
+            1 => {
+                let fi = &self.fninfo[f.0 as usize];
+                let (file, sp) = (fi.file, fi.body.unwrap_or_default());
+                self.unsupported(file, sp, "a recursive fn returning `impl Trait`");
+                self.opaques[k].2 = 3;
+            }
+            _ => {}
+        }
+        let r = self.tcx.func(f).ret;
+        if matches!(self.tcx.kind(r), TyKind::Param(traits::OPAQUE..)) { self.p.unit } else { r }
+    }
+
+    /// G35: `-> impl Tr`'s type is `h`.
+    pub fn set_hidden(&mut self, f: FnId, k: usize, h: TyId) {
+        self.opaques[k].2 = 2;
+        self.tcx.fns[f.0 as usize].ret = h;
+    }
+
+    /// G35: the hidden type's region slots (its closures' captures known
+    /// once its body's IR is built): a lifetime of its own that every
+    /// other one outlives (rustc 2024's capture of all).
+    pub fn hidden_regions(&mut self, f: FnId) {
+        let n = self.slot_count(self.tcx.func(f).ret) as usize;
+        if let Some(r) = self.tcx.fns[f.0 as usize].regions.as_mut().filter(|_| n > 0) {
+            r.count += 1;
+            let c = r.count;
+            r.bounds.extend((1..c).map(|i| (i, c)));
+            r.refs.extend(core::iter::repeat_n(c, n));
+        }
     }
 
     pub fn src_params(&self, f: FnId) -> &[TyId] {
@@ -1280,6 +1339,20 @@ impl Sema {
                 }
             }
             TyKind::Param(n) => {
+                // its name in the checked fn's scopes (G59), or a bound's
+                // associated type there (`T::Item`), else a stand-in
+                let mut sc = self.cur_fn.map(|f| self.fninfo[f.0 as usize].scope);
+                while let Some(s) = sc {
+                    if let Some(&(name, ..)) = self.scopes[s.0 as usize].names.iter().find(|x| matches!(x.2, Def::Prim(p) if p == t)) {
+                        return out.push_str(self.sy.str(name));
+                    }
+                    if let Some(&(_, owner, name, _)) = self.assoc_env.iter().find(|x| x.0 == s && x.3 == t && x.1 != t) {
+                        self.ty_str_into(owner, out);
+                        out.push_str("::");
+                        return out.push_str(self.sy.str(name));
+                    }
+                    sc = self.scopes[s.0 as usize].parent;
+                }
                 out.push_str(["T", "E", "U", "V"][(*n as usize).min(3)]);
             }
         }

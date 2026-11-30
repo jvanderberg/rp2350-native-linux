@@ -1,0 +1,25 @@
+parsed 1/2, -3/4, 3/4, 5, -1/3
+sum 31/6 product 15/32 min -3/4 max 5
+telescoping sum = 10/11, 1/3 - 1/2 = -1/6, (2/3)/(4/9) = 3/2
+Err("\"1/0\": zero denominator")
+Err("\"x/2\": invalid digit found in string")
+Err("\"3/\": cannot parse integer from empty string")
+(3, 4) + (3, 4) = (6, 8), *2 = (6, 8), dot 25, cross -4
+(1/2, -1/3) * 3/2 = (3/4, -1/2), dot 13/36
+fib^40:
+[ 165580141 102334155]
+[ 102334155  63245986]
+fib(40) = 102334155, trace 228826127
+hilbert^2:
+[     49/36       3/4     21/40]
+[       3/4    61/144      3/10]
+[     21/40      3/10  769/3600]
+rot^4 == I: true, rot^2 trace -2
+p = 1x^3 + -6x^2 + 11x + -6, p' = 3x^2 + -12x + 11, p'' = 6x + -12, roots [1, 2, 3]
+q = -3/4x^2 + 1/2, q(2/3) = 1/6, q' = -3/2x
+sums: 6 0.75 31/6
+2x3 rect with area 6.000 and perimeter 10.000
+square with area 6.250 and perimeter 10.000
+1x5.5 rect with area 5.500 and perimeter 13.000
+triangle with area 6.000 and perimeter 14.000
+largest rect: square; bigger than the triangle: true

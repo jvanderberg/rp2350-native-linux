@@ -1,0 +1,15 @@
+power 198 life support 230
+docking v1 165 v2 208
+first 3-subsets: ["ant+bee+cat", "ant+bee+dog", "ant+cat+dog", "bee+cat+dog"]
+gray 000 001 011 010 110 111 101 100
+walls ......../...#..../.#####../.#...#../.#...#../.#...#../.#####../........
+fill  ########/###.####/#.....##/#.....##/#.....##/#.....##/#.....##/######## (38 cells)
+inner ......../......../......../..###.../..###.../..###.../......../........ (9 cells)
+0x00000000: ones  0 lz 32 tz 32 pow2 false next_pow2 Some(1) rotl 0x00000000 swap 0x00000000 rev 0x00000000
+0x00000001: ones  1 lz 31 tz  0 pow2 true  next_pow2 Some(1) rotl 0x00000100 swap 0x01000000 rev 0x80000000
+0x00000006: ones  2 lz 29 tz  1 pow2 false next_pow2 Some(8) rotl 0x00000600 swap 0x06000000 rev 0x60000000
+0x00000028: ones  2 lz 26 tz  3 pow2 false next_pow2 Some(64) rotl 0x00002800 swap 0x28000000 rev 0x14000000
+0x80000000: ones  1 lz  0 tz 31 pow2 true  next_pow2 Some(2147483648) rotl 0x00000080 swap 0x00000080 rev 0x00000001
+0xffffffff: ones 32 lz  0 tz  0 pow2 false next_pow2 None rotl 0xffffffff swap 0xffffffff rev 0xffffffff
+-40 >> 3 = -5, as u32 >> 3 = 536870907, 0 -1 None (44, true)
+lowest set bit of 0b101000 = 0b1000, clear it: 0b100000

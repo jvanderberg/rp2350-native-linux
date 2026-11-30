@@ -6,8 +6,9 @@ pub use super::iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterat
 pub use super::mem::drop;
 pub use super::num::{FloatExt, IntExt, SignedExt, UnsignedExt};
 pub use super::option::Option::{self, None, Some};
+pub use super::ptr::PtrExt;
 pub use super::result::Result::{self, Err, Ok};
-pub use super::slice::{SliceCopyExt, SliceEqExt, SliceExt, SliceOrdExt};
-pub use super::str::{CharExt, StrExt};
+pub use super::slice::{SliceConcatExt, SliceCopyExt, SliceEqExt, SliceExt, SliceOrdExt, StrJoinExt};
+pub use super::str::{CharExt, StrExt, U8Ext};
 pub use super::string::{String, ToString};
 pub use super::vec::Vec;

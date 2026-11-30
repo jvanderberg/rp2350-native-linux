@@ -1,3 +1,4 @@
+//@ milestone: M6
 // G26c (Z): a closure's params after an adapter, its expected signature
 // `FnMut(Self::Item)` normalized before the params are checked: a body
 // that derefs one, and ref patterns that bind through one.

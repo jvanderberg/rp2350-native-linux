@@ -1,3 +1,4 @@
+//@ milestone: M6
 // G30: an `{integer}` falls back to i32 before the impl it was ambiguous
 // between is selected: Range's ExactSizeIterator is per integer type.
 fn n<I: ExactSizeIterator>(i: I) -> usize {

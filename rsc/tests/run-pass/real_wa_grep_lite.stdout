@@ -1,0 +1,13 @@
+input.txt:1:This is
+input.txt:3:Those ones
+input.txt:5:that was
+-:1:The apples
+-:3:THESE TREES
+       a*b ~ "aaab"   Some((0, 4))
+        ^$ ~ ""       Some((0, 0))
+  x[0-9]*y ~ "x123y!" Some((0, 5))
+    [^abc] ~ "abcd"   Some((3, 4))
+   colou*r ~ "color"  Some((0, 5))
+        \. ~ "a.b"    Some((1, 2))
+Some("unterminated class in \"[abc\"")
+Err("nothing to repeat at 0")

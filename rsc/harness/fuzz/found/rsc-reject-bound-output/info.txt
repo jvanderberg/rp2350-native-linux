@@ -1,8 +1,0 @@
-class: rsc-reject
-signature: error[EN]: the trait bound `{closure}: Fn<(T,), T>` is not satisfied (and the other sigs.txt lines)
-seed: 6110793 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv --m6 (gen.py of 9bab367)
-detail: (Holder { f: |c47: i16| .., n: 64u32 }).run(20743i16) as i64: `{closure}: Fn<(i16,), i64>` is not satisfied
-Hand-reduced (repro.rs). 42 of 816 --m6 programs at 37154c9 (plus the Fn<(S,), T>,
-Fn<(Pair<T>,), T>, .. and `_: fmt::LowerHex`/`LowerExp` variants). Known bug
-bound-output in fuzz.py; gen.py binds those results to a typed local unless
---known-triggers.

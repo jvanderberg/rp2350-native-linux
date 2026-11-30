@@ -1,0 +1,18 @@
+14 hands, 1 unparsable
+part 1: 34364
+  23456:HighCard  2345J:HighCard  AKQJT:HighCard  32T3K:OnePair
+  TT992:TwoPair  KTJJT:TwoPair  KK677:TwoPair  T55J5:Three
+  QQQJA:Three  J2J2J:FullHouse  7777Q:Four  99J99:Four
+  JJJJJ:Five  AAAAA:Five
+part 2: 34451
+  23456:HighCard  2345J:OnePair  32T3K:OnePair  AKQJT:OnePair
+  TT992:TwoPair  KK677:TwoPair  7777Q:Four  T55J5:Four
+  QQQJA:Four  KTJJT:Four  JJJJJ:Five  J2J2J:Five
+  99J99:Five  AAAAA:Five
+Five       4 ["99J99", "AAAAA", "J2J2J", "JJJJJ"]
+Four       4 ["7777Q", "KTJJT", "QQQJA", "T55J5"]
+OnePair    3 ["2345J", "32T3K", "AKQJT"]
+TwoPair    2 ["KK677", "TT992"]
+HighCard   1 ["23456"]
+best with jokers AAAAA (Five), worst without 23456 (HighCard)
+Kind::Four > Kind::FullHouse: true, max kind Some(Five)

@@ -191,7 +191,9 @@ fn promotable(cx: &Cx) -> BitSet {
         }
     }
     // Least fixpoint (temporaries are assigned once, so it is short).
-    let mut ok = BitSet::new(n);
+    // Bit n + l: `l` is a promotable empty array, which rustc promotes
+    // under `&mut` too (`&mut []`).
+    let mut ok = BitSet::new(2 * n);
     loop {
         let mut changed = false;
         for l in 0..n {
@@ -218,6 +220,9 @@ fn promotable(cx: &Cx) -> BitSet {
             };
             if konst {
                 ok.insert(l);
+                if matches!(rv, Rvalue::Aggregate(AggKind::Array(_), os) if os.is_empty()) {
+                    ok.insert(n + l);
+                }
                 changed = true;
             }
         }
@@ -233,6 +238,8 @@ fn no_drop(tcx: &Tcx, t: crate::ty::TyId, depth: u32, cp: u64) -> bool {
     match tcx.kind(t) {
         TyKind::Tuple(ts) => ts.iter().all(|&x| no_drop(tcx, x, depth, cp)),
         TyKind::Closure(c, args) => places::upvar_tys(tcx, *c, args).is_some_and(|ts| ts.iter().all(|&x| no_drop(tcx, x, depth, cp))),
+        // (`[T; 0]` has no glue whatever T: `&[]` promotes)
+        TyKind::Array(_, 0) => true,
         TyKind::Array(x, _) | TyKind::Slice(x) => no_drop(tcx, *x, depth, cp),
         TyKind::Adt(a, args) => {
             if tcx.is_copy_in(t, cp) {
@@ -335,7 +342,8 @@ impl<'a> Gen<'_, 'a> {
         if qt.is_none() && q.proj.contains(&Proj::Deref) {
             ignored = true;
         }
-        if k == BorrowKind::Shared && q.proj.is_empty() && self.promoted.contains(q.local.0 as usize) {
+        let l = q.local.0 as usize;
+        if q.proj.is_empty() && (k == BorrowKind::Shared && self.promoted.contains(l) || k == BorrowKind::Mut && self.promoted.contains(self.cx.body.locals.len() + l)) {
             ignored = true;
         }
         let dest_local = if dest.proj.is_empty() { Some(dest.local) } else { None };

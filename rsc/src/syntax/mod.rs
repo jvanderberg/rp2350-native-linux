@@ -55,7 +55,9 @@ pub struct ParsedFile {
 
 fn take_parser(src: Vec<u8>, base: u32, file: FileId, ed: Edition, ast: &mut Ast, sy: &mut Interner) -> Parser {
     let lx = Lexer::new(src, base, file, ed);
-    Parser::new(lx, file, mem::take(ast), mem::replace(sy, Interner::empty()))
+    let mut p = Parser::new(lx, file, mem::take(ast), mem::replace(sy, Interner::empty()));
+    p.strip_cfg = !p.ast.keep_cfg;
+    p
 }
 
 fn give_back(p: Parser, ast: &mut Ast, sy: &mut Interner, diags: &mut Vec<Diag>) -> Vec<u8> {
@@ -91,6 +93,16 @@ pub fn parse_items(
 
 /// Pass 2: parses one lazy body (`span`, a byte range of `src`, the whole
 /// file) into `ast`. Items inside it get lazy bodies of their own.
+/// A fn parameter's pattern at `span` (G77: parsed with its body), into
+/// `ast`.
+pub fn parse_pat(src: &[u8], span: Sp, file: FileId, ed: Edition, ast: &mut Ast, sy: &mut Interner, diags: &mut Vec<Diag>) -> Option<crate::syntax::ast::PatId> {
+    let (lo, hi) = (span.lo as usize, (span.hi as usize).min(src.len()));
+    let mut p = take_parser(src[lo.min(hi)..hi].to_vec(), span.lo, file, ed, ast, sy);
+    let r = p.pat().ok();
+    give_back(p, ast, sy, diags);
+    r
+}
+
 pub fn parse_body(
     src: &[u8],
     span: Sp,
@@ -129,6 +141,7 @@ pub fn parse_file(
 ) -> (ParsedFile, Vec<u8>) {
     let first_body = ast.bodies.len();
     let first_diag = diags.len();
+    let keep = core::mem::replace(&mut ast.keep_cfg, true);
     let (pf, src) = parse_items(src, file, ed, ast, sy, diags);
     let mut i = first_body;
     while i < ast.bodies.len() {
@@ -138,6 +151,7 @@ pub fn parse_file(
         }
         i += 1;
     }
+    ast.keep_cfg = keep;
     sort_diags(&mut diags[first_diag..]);
     (pf, src)
 }

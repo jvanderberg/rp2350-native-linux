@@ -1,3 +1,4 @@
+//@ milestone: M6
 // G26b (Z): a `for` over an adapter that holds a closure, whose
 // signature typeck knows before the closure's body has its IR.
 fn main() {

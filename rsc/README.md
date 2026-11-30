@@ -171,3 +171,12 @@ fuzz gate or a test note pointing here.
   the board where rustc reports 4/4/12/12/1/4. Only `size_of` shows it in
   output; it also costs heap per link in Box-linked lists and trees.
   Coverage: tests/coverage (size_of probe).
+- **A fn returning `impl Trait` (G35) shows callers its body's type.**
+  rsc checks the bound on the hidden type, then lets callers see the
+  concrete type. A caller can use that type's inherent methods and other
+  traits, or assign it to a variable of the concrete type; rustc rejects
+  those. Two such fns with the same hidden type also unify. The returned
+  value is treated as borrowing from every input lifetime, which matches
+  edition 2024's capture rule. Edition 2021's narrower rule is not
+  enforced. A `Copy` bound on it (`-> impl Copy`) isn't checked. These
+  are missed errors only.

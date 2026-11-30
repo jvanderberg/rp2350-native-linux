@@ -1,0 +1,31 @@
+[default]
+debug = true
+name = "demo app"
+
+[server]
+banner = "Welcome,\n friend"
+host = 127.0.0.1
+port = 8081
+timeout = 2.5
+workers = 4
+
+[paths]
+log = "/srv/demo app/log"
+long = "a value that continues here and here"
+root = "/srv/demo app"
+
+[db]
+mask = 255
+replicas = 1, 2, 3, primary
+----
+server.port = 8081 (int)
+server.timeout = 2.5 (float)
+paths.log = "/srv/demo app/log" (str)
+db.replicas = 1, 2, 3, primary (list)
+nope.x missing
+capacity 32324
+4 replicas, int sum 6
+"[open\nk=v": line 1: unclosed section header
+"k v": line 1: expected key = value
+" = 3": line 1: empty key
+"[a]\n[a]": line 2: duplicate [a]

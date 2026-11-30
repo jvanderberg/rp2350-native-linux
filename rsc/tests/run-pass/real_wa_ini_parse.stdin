@@ -1,0 +1,23 @@
+; global settings
+name = demo app
+debug = yes
+
+[server]
+host = 127.0.0.1
+port = 8080
+workers = 4
+timeout = 2.5
+banner = "Welcome,\n friend"
+port = 8081
+
+[paths]
+root = /srv/${default.name}
+log = ${paths.root}/log
+long = a value that
+    continues here
+    and here
+
+# databases
+[db]
+replicas = 1, 2, 3, primary
+mask = 0xff

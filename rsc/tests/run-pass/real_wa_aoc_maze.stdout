@@ -1,0 +1,12 @@
+grid 9x19, start Pos { r: 1, c: 1 }, end Pos { r: 7, c: 15 }
+part 1: 40 steps
+  ###################
+  #Soo#ooooo#ooo#oo1#
+  #.#o#o###o#o#o#o#o#
+  #.#ooo#.#ooo#ooo#o#
+  #.#####.#########o#
+  #...2.#.....#ooooo#
+  ###.#.#####.#o###.#
+  #3..#.......#ooE#.#
+  ###################
+part 2: 62 steps via 2 -> 3 -> 1
