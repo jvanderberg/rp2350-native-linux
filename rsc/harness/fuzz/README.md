@@ -60,7 +60,11 @@ last and nth are O(n), a 4e9 span times out).
    native runner (`harness/runner.sh`: the default once
    `harness/native-setup.sh` has run) there is no container:
    `harness/native.sh` does the same on the host, under armrun, in
-   parallel (the status line says `container native`).
+   parallel (the status line says `container native`). There, as in
+   runner.sh, a missing or stale `runtime/librsrt.a` (older than
+   runtime/'s `.c`, `.h` or `build.sh`) gives
+   `runtime/build-native/librsrt.a` (`build.sh native`, on the host),
+   rebuilt when it is stale; with Docker a stale one is an error.
 4. `compare.py`'s rules: stdout (floats as values), the status class
    (0, 101, other), a panic's `LINE:COL`.
 
