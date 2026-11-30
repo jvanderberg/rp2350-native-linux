@@ -504,7 +504,7 @@ pub fn run(sys: &mut dyn Sys, args: &[&str]) -> i32 {
         let mut r = fe.cg_err.map_or_else(|| session.finish(&mut tcx), Err);
         // a std fn decoded on demand that could not be read (the file
         // changed or went away mid-compile): a placeholder was used
-        if tcx.fns.load_failed() {
+        if tcx.fns.load_failed() || tcx.data.load_failed() {
             r = Err(String::from("std.rmeta: a read failed during the compile"));
         }
         if opts.emit & (EMIT_OBJ | EMIT_LINK) == EMIT_OBJ {
@@ -1432,6 +1432,12 @@ mod tests {
             assert_eq!(alloc::format!("{:?}", t2.fns[i]), alloc::format!("{:?}", tcx.fns[i]));
         }
         assert!(!t2.fns.load_failed());
+        // and the data items when used (F0b), the same in any order
+        assert!(t2.data.len() == tcx.data.len() && t2.data.len() > 2 * crate::meta::rmeta::DATA_GROUP);
+        for i in (0..tcx.data.len()).rev() {
+            assert_eq!(alloc::format!("{:?}", t2.data[i]), alloc::format!("{:?}", tcx.data[i]));
+        }
+        assert!(!t2.data.load_failed());
         // and the files' line tables read when asked, the same as all at once
         assert_eq!(t2.files.len(), tcx.files.len());
         for (a, b) in tcx.files.iter().zip(&t2.files) {

@@ -19,11 +19,11 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
-use super::rmeta::{decode_fn, FnSum, Owned, Pread, Rmeta, STD};
+use super::rmeta::{data_at, decode_fn, FnSum, Owned, Pread, Rmeta, DATA_GROUP, STD};
 use super::{decode_body, Error, Remap, R};
 use crate::ir::Body;
 use crate::syntax::intern::Interner;
-use crate::ty::{FnDef, FnId, FnKind, Tcx, TyId};
+use crate::ty::{DataDef, FnDef, FnId, FnKind, Tcx, TyId};
 
 type Reader = Rc<RefCell<Rmeta<Box<dyn Pread>>>>;
 
@@ -82,6 +82,31 @@ impl crate::syntax::intern::LazyStrs for StdStrs {
             let _ = r.bytes();
         }
         r.bytes().map(<[u8]>::to_vec).unwrap_or_default()
+    }
+}
+
+/// std's data for `ty::Datas`: an item's group read and decoded up to it.
+struct StdData {
+    rm: Reader,
+    m: Rc<Remap>,
+    /// `FnSum::data`
+    at: Vec<u32>,
+    failed: Cell<bool>,
+}
+
+impl crate::ty::LazyData for StdData {
+    fn load(&self, i: u32) -> DataDef {
+        let (g, k) = (i as usize / DATA_GROUP, i as usize % DATA_GROUP);
+        let (a, b) = (self.at[g], self.at[g + 1]);
+        let r = self.rm.borrow_mut().read_in(super::Sec::Data, a, b - a);
+        r.and_then(|b| data_at(&b, k, &self.m)).unwrap_or_else(|_| {
+            // reported by the driver (`Datas::load_failed`)
+            self.failed.set(true);
+            DataDef::Bytes(Vec::new())
+        })
+    }
+    fn failed(&self) -> bool {
+        self.failed.get()
     }
 }
 
@@ -151,8 +176,10 @@ impl StdLib {
         let s = self.rm.borrow_mut().section(super::Sec::Strings)?;
         let rm = self.rm.clone();
         let strs = super::rmeta::lazy_strings(s, sy, |ix| Rc::new(StdStrs(rm, ix, RefCell::default())))?;
-        let (m, sum) = self.rm.borrow_mut().import_lazy(tcx, sy, Rc::new(StdLines(self.rm.clone())), strs)?;
+        let (m, mut sum) = self.rm.borrow_mut().import_lazy(tcx, sy, Rc::new(StdLines(self.rm.clone())), strs)?;
         self.remap = Rc::new(m);
+        let at = core::mem::take(&mut sum.data);
+        tcx.data.set_lib(self.remap.data.len() as u32, Rc::new(StdData { rm: self.rm.clone(), m: self.remap.clone(), at, failed: Cell::new(false) }));
         let n = self.remap.fns.len() as u32;
         tcx.fns.set_lib(n, Rc::new(StdFns { rm: self.rm.clone(), m: self.remap.clone(), sum, failed: Cell::new(false) }));
         Ok(())

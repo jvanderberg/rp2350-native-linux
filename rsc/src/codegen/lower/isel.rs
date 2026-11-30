@@ -933,14 +933,14 @@ impl<'a, 't> Sel<'a, 't> {
                     Some(DataDef::Bytes(b)) => b.len() as u32,
                     _ => return Err(err("Str constant: data not bytes")),
                 };
-                let s = *self.cx.data.get(d.0 as usize).ok_or_else(|| err("data id out of range"))?;
+                let s = self.cx.data_sym(*d)?;
                 let (w0, w1) = (self.v(), self.v());
                 self.push(I::Addr { rd: w0, a: AddrK::Sym(s, 0) });
                 self.push(I::Imm { rd: w1, v: len });
                 Ok(Self::leaf(l, w0, w1))
             }
             ConstKind::DataAddr(d) => {
-                let s = *self.cx.data.get(d.0 as usize).ok_or_else(|| err("data id out of range"))?;
+                let s = self.cx.data_sym(*d)?;
                 let w0 = self.v();
                 self.push(I::Addr { rd: w0, a: AddrK::Sym(s, 0) });
                 Ok(Self::leaf(l, w0, w0))

@@ -33,16 +33,38 @@ static char *cpath(const uint8_t *path, size_t len, char *buf, size_t cap)
 	return s;
 }
 
+/* mode 0x100 | OpenOptions' bits (read 1, write 2, append 4, truncate 8,
+ * create 16, create_new 32) as open(2) flags, or -1 for a combination
+ * std rejects (EINVAL): std's unix fs.rs, get_access_mode and
+ * get_creation_mode */
+static int open_flags(uint32_t b)
+{
+	int rd = b & 1, wr = b & 2, ap = b & 4, tr = b & 8, cr = b & 16, cn = b & 32, f;
+	if (ap)
+		f = (rd ? O_RDWR : O_WRONLY) | O_APPEND;
+	else if (wr)
+		f = rd ? O_RDWR : O_WRONLY;
+	else if (rd)
+		f = O_RDONLY;
+	else
+		return -1;
+	if (!wr && !ap ? tr || cr || cn : ap && tr && !cn)
+		return -1;
+	if (cn)
+		return f | O_CREAT | O_EXCL;
+	return f | (cr ? O_CREAT : 0) | (tr ? O_TRUNC : 0);
+}
+
 int32_t rs_open(const uint8_t *path, size_t len, uint32_t mode)
 {
 	static const int flags[3] = { O_RDONLY, O_WRONLY | O_CREAT | O_TRUNC, O_WRONLY | O_CREAT | O_APPEND };
 	char buf[256], *s;
-	int fd;
-	if (mode > 2)
+	int fd, f = mode < 3 ? flags[mode] : (mode & ~0x3fu) == 0x100 ? open_flags(mode) : -1;
+	if (f < 0)
 		return -EINVAL;
 	s = cpath(path, len, buf, sizeof buf);
 	do
-		fd = open(s, flags[mode] | O_CLOEXEC, 0666);
+		fd = open(s, f | O_CLOEXEC, 0666);
 	while (fd < 0 && errno == EINTR);
 	if (fd < 0)
 		fd = -errno;

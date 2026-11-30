@@ -107,6 +107,7 @@ const CHUNK: usize = 2048;
 
 impl Arena {
     fn push(&self, s: &[u8]) -> u32 {
+        debug_assert!(s.len() <= 0xffff, "a lazy string of {} bytes: not a name", s.len());
         let s = &s[..s.len().min(0xffff)];
         let h = (s.len() as u16).to_le_bytes();
         let need = 2 + s.len();
@@ -255,6 +256,7 @@ impl Interner {
                             return z.arena.get(v >> 1);
                         }
                         let p = z.arena.push(&z.src.read(v >> 1));
+                        debug_assert!(p < 1 << 31, "arena place {p:#x} overflows `at`");
                         c.set(2 * p);
                         return z.arena.get(p);
                     }
