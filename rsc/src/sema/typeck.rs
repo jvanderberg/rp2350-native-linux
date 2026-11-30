@@ -3551,7 +3551,14 @@ impl<'a> Ck<'a> {
             PatKind::Wild | PatKind::Rest | PatKind::Paren(_) | PatKind::Or(_) => false,
             PatKind::Ident { name, sub: None, by_ref: false, mutbl: ast::Mutability::Not } => self.ident_is_ctor(name).is_some(),
             PatKind::Ident { .. } => false,
-            PatKind::Lit(e) => !matches!(self.ast[e].kind, ExprKind::Lit(ast::Lit { kind: LitKind::Str, .. })) || self.str_lit_needs_peel(expected),
+            // G146: a byte string's type is a reference, so (rustc's
+            // AdjustMode::Pass for a literal of reference type) the
+            // scrutinee isn't peeled for one
+            PatKind::Lit(e) => match self.ast[e].kind {
+                ExprKind::Lit(ast::Lit { kind: LitKind::ByteStr, .. }) => false,
+                ExprKind::Lit(ast::Lit { kind: LitKind::Str, .. }) => self.str_lit_needs_peel(expected),
+                _ => true,
+            },
             _ => !is_refpat,
         };
         let mut t = expected;
@@ -3637,6 +3644,17 @@ impl<'a> Ck<'a> {
             }
             PatKind::Lit(e) => {
                 let lt = self.expr(e, Some(t));
+                // G146: rustc's check_pat_lit: a byte string is a `&[u8]`
+                // where the scrutinee is one (array patterns' rule), else
+                // its own `&[u8; N]`
+                if matches!(self.ast[e].kind, ExprKind::Lit(ast::Lit { kind: LitKind::ByteStr, .. })) {
+                    if let Some(el) = self.slice_ref_elem(t) {
+                        if !self.unify(el, self.s.p.u8_) {
+                            self.mismatch(sp, t, lt);
+                        }
+                        return;
+                    }
+                }
                 if !self.unify(lt, t) {
                     self.mismatch(sp, t, lt);
                 }
@@ -3768,6 +3786,17 @@ impl<'a> Ck<'a> {
             }
             PatKind::Macro(_) => self.s.unsupported(self.file, sp, "a macro in a pattern"),
             PatKind::Err => {}
+        }
+    }
+
+    /// `&[T]`'s T (G146: a byte string at a `&[_]` is a `&[u8]`).
+    fn slice_ref_elem(&self, t: TyId) -> Option<TyId> {
+        match self.kind_of(t) {
+            Some(TyKind::Ref(_, x)) => match self.kind_of(x) {
+                Some(TyKind::Slice(el)) => Some(el),
+                _ => None,
+            },
+            _ => None,
         }
     }
 

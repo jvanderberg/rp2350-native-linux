@@ -1,0 +1,9 @@
+[127, 69, 76, 70] -> an ELF file
+[137, 80, 78, 71] -> a PNG image
+[71, 73, 70, 56] -> a GIF image
+[116, 101, 120, 116] -> text, probably
+[0, 1, 2, 3] -> text, probably
+0 1 1 2 3 4 5 6 6 
+ab-one ab-other rest true
+data frame of 3
+vec matches
