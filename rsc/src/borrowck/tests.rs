@@ -6573,3 +6573,61 @@ fn by_ref() -> () {
 ",
     );
 }
+
+#[test]
+fn dyn_ptr_cast_shrinks_object_lifetime() {
+    // Sema's cast at a coercion between dyn pointers relates as an
+    // unsizing: the object lifetime may shrink even behind `&mut`
+    // (`Unsize<dyn Tr + 'b>` for `dyn Tr + 'a`, `'a: 'b`). S's shape:
+    // `let mut bx: Box<dyn Tr> = ..; bump(&mut *bx, 5);` with `fn
+    // bump(c: &mut dyn Tr)`: equating `'1` with the Box's `'static` would
+    // make the borrow outlive `bx`. Widening it is rejected.
+    case(
+        "
+drop struct Box { *mut T }
+fn mk() -> Box<dyn>;
+fn bump<'b>(&'b mut dyn<'b>) -> ();
+fn coerce() -> () {
+    user mut _1: Box<dyn>;
+    temp _2: &mut dyn;
+    temp _3: &mut dyn;
+    bb0: {
+        StorageLive(_1);
+        _1 = mk() -> bb1;
+    }
+    bb1: {
+        Ascribe(_1, 0);
+        _2 = &mut (*_1);
+        _3 = move _2 as &mut dyn (PtrToPtr);
+        _0 = bump(move _3) -> bb2;
+    }
+    bb2: {
+        drop(_1) -> bb3;
+    }
+    bb3: {
+        StorageDead(_1);
+        _0 = const ();
+        return;
+    }
+}
+fn narrow<'a>(&'a mut dyn<'static>) -> &'a mut dyn<'a> {
+    bb0: {
+        _0 = move _1 as &mut dyn (PtrToPtr);
+        return;
+    }
+}
+fn widen<'a>(&'a dyn<'a>) -> &'a dyn<'static> { // ERR reject
+    bb0: {
+        _0 = copy _1 as &dyn (PtrToPtr);
+        return;
+    }
+}
+fn widen_mut<'a>(&'a mut dyn<'a>) -> &'a mut dyn<'static> { // ERR reject
+    bb0: {
+        _0 = move _1 as &mut dyn (PtrToPtr);
+        return;
+    }
+}
+",
+    );
+}
