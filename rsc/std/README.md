@@ -79,13 +79,6 @@ Zip's calls over side kinds, lengths and consumers). Known differences:
   drains the rest, as core's do; std-tests/host/closure_check.rs's
   chains log both. G106: a range's count, last, min, max,
   nth and advance_by are O(1), as core's.
-- G123: core's vec::IntoIter (and an array's by-value IntoIter, which rsc
-  lowers to it) is TrustedRandomAccessNoCoerce only when its items are
-  Copy; std-lite takes every item type as Copy until rsc can tell (G125's
-  `is_copy`). So for a non-Copy item type, Skip or Map over that IntoIter
-  as Zip's side, consumed by fold, count or last, goes by index here and
-  doesn't make core's one extra pull from the longer side (a side effect
-  in a map there shows it).
 - `Range<u64>` and `Range<i64>` are ExactSizeIterators here (rustc's
   aren't): one impl over every Step type until rsc falls back to i32 for
   `(0..3).len()` (G30).

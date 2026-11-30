@@ -6,6 +6,12 @@
 use crate::fmt::Debug;
 use alloc::alloc::{alloc, dealloc, Layout};
 
+/// G125's is_copy: on the host (no specialization), "no drop glue", which
+/// is exact for the checks' item types (u32, and D, which has a Drop).
+pub fn is_copy<T>() -> bool {
+    !std::mem::needs_drop::<T>()
+}
+
 pub fn size_of<T>() -> usize {
     core::mem::size_of::<T>()
 }
