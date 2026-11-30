@@ -12,14 +12,19 @@
 #    placement, growth, shrink), and its getrusage reports what the board
 #    does, the text plus the block's high-water. The figure is the largest
 #    "peak memory" time-passes prints.
-# 3. the ratchet, harness/memory-known.txt ("NAME PEAK NEED" lines, #
-#    comments). PEAK is the figure above; NEED is the text plus the least
-#    block that would have held the program (the high-water of brk and the
-#    highest mapped page). The block grows in 1.5x steps, so PEAK jumps by
-#    hundreds of KiB on a small change; NEED moves smoothly.
-#    - a program whose PEAK is over the budget and isn't listed fails;
-#    - a listed one fails if its NEED grew by more than SLACK (16 KiB);
-#    - a listed one now under the budget, or SLACK or more below its NEED,
+# 3. the ratchet, harness/memory-known.txt ("NAME PEAK HEAP" lines, #
+#    comments). PEAK is the figure above; HEAP is rsc's own heap peak
+#    (time-passes' "heap peak", the allocator's most bytes mapped). PEAK
+#    is path-dependent: the block grows in 1.5x steps from wherever its
+#    shrinks left it, so a change that lowers the heap can raise PEAK by a
+#    step (std_iter_step_by_fold at C5: heap down, 2168 -> 2612 KiB), and
+#    the block's least size (NEED, reported) moves by ~100 KiB with the
+#    mmaps' placement. HEAP moves with what rsc allocates.
+#    - a program whose PEAK is over the budget and isn't listed fails (the
+#      user's ceiling; one that crosses it by a step is listed by --bless in
+#      the commit that crosses it, saying so);
+#    - a listed one fails if its HEAP grew by more than SLACK (16 KiB);
+#    - a listed one now under the budget, or SLACK or more below its HEAP,
 #      is reported: --bless rewrites the file from this run (the programs
 #      over the budget, each at its figures).
 # Programs rsc rejects (no peak line) are skipped and counted; one that
@@ -34,7 +39,7 @@
 # ARMRUN can be set. ARMRUN defaults to rsc/target/armrun-atrans, built here
 # from harness/armrun/armrun.c (with Unicorn) when that is newer, so the
 # shared NATIVE_WORK armrun is left alone. Work and logs: rsc/target/memcheck
-# (one .log per program, results in res.txt: "NAME KIB BLOCK STACK NEED", sorted;
+# (one .log per program, results in res.txt: "NAME KIB BLOCK STACK NEED HEAP", sorted;
 # STACK is armrun's deepest stack use, KiB, against link-arm.x's 64 KiB).
 set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd)
@@ -93,7 +98,8 @@ if [[ ${#only[@]} -gt 0 ]]; then printf '%s\n' "${only[@]}"; else
 		blk=$(sed -n "s/^armrun: atrans: .*block high-water \([0-9]*\) KiB.*/\1/p" "$OUT/$n.log")
 		stk=$(sed -n "s/^armrun: atrans: .*; stack \([0-9]*\) KiB.*/\1/p" "$OUT/$n.log")
 		need=$(sed -n "s/^armrun: atrans: .*; need \([0-9]*\) KiB.*/\1/p" "$OUT/$n.log")
-		echo "$n ${kib:--} ${blk:--} ${stk:--} ${need:--}"
+		heap=$(sed -n "s/.*(heap peak \([0-9]*\) KiB).*/\1/p" "$OUT/$n.log" | sort -n | tail -1)
+		echo "$n ${kib:--} ${blk:--} ${stk:--} ${need:--} ${heap:--}"
 	' _ | sort > "$OUT/res.txt"
 
 # the ratchet: memory-known.txt's figures against this run's
@@ -111,10 +117,10 @@ awk -v B="$BUDGET" -v S="$SLACK" -v out="$OUT/res.txt" -v kf="$KNOWN" '
 			if ($2 > B) { printf "FAIL %s: %d KiB (block %s) over the %d KiB budget, not in memory-known.txt\n", $1, $2, $3, B; bad = 1 }
 		} else if ($2 <= B) {
 			printf "note %s: %d KiB, now within the budget (known %d): --bless drops it\n", $1, $2, k[$1]
-		} else if ($5 > kn[$1] + S) {
-			printf "FAIL %s: needs %d KiB (peak %d, block %s), up from its known %d KiB\n", $1, $5, $2, $3, kn[$1]; bad = 1
-		} else if ($5 + S <= kn[$1]) {
-			printf "note %s: needs %d KiB (peak %d), down from its known %d: --bless lowers it\n", $1, $5, $2, kn[$1]
+		} else if ($6 > kn[$1] + S) {
+			printf "FAIL %s: heap peak %d KiB (peak %d, block %s), up from its known %d KiB\n", $1, $6, $2, $3, kn[$1]; bad = 1
+		} else if ($6 + S <= kn[$1]) {
+			printf "note %s: heap peak %d KiB (peak %d), down from its known %d: --bless lowers it\n", $1, $6, $2, kn[$1]
 		}
 	}
 	END {
@@ -125,11 +131,11 @@ awk -v B="$BUDGET" -v S="$SLACK" -v out="$OUT/res.txt" -v kf="$KNOWN" '
 if ((bless)); then
 	{
 		echo "# memcheck.sh's known programs over the board's peak-memory budget:"
-		echo "# NAME PEAK NEED, KiB under armrun -atrans: PEAK is ru_maxrss (the text plus"
-		echo "# the block's high-water), NEED the text plus the least block that held it."
-		echo "# NEED may grow by SLACK at most (PEAK moves in the block's 1.5x steps)."
+		echo "# NAME PEAK HEAP, KiB under armrun -atrans: PEAK is ru_maxrss (the text plus"
+		echo "# the block's high-water), HEAP rsc's heap peak. HEAP may grow by SLACK (16)"
+		echo "# at most (PEAK is path-dependent: memcheck.sh's header)."
 		echo "# memcheck.sh --bless rewrites this file."
-		awk -v b="$BUDGET" '$2 != "-" && $2 !~ /^crash/ && $2 > b { print $1, $2, $5 }' "$OUT/res.txt"
+		awk -v b="$BUDGET" '$2 != "-" && $2 !~ /^crash/ && $2 > b { print $1, $2, $6 }' "$OUT/res.txt"
 	} > "$KNOWN"
 	echo "memcheck: wrote $KNOWN"
 	status=0
