@@ -231,6 +231,49 @@ pub trait SliceExt<T> {
     fn sort_unstable_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, f: F) {
         SliceExt::sort_by_key(self.__rsc_m(), f)
     }
+
+    /// G97: core 1.97's search (halving `size`, `base` moving unless
+    /// Greater): `f`'s calls on the same elements, in the same order.
+    fn binary_search_by<'a, F: FnMut(&'a T) -> Ordering>(&'a self, mut f: F) -> Result<usize, usize>
+    where
+        T: 'a,
+    {
+        let s = self.__rsc_s();
+        let mut size = s.len();
+        if size == 0 {
+            return Err(0);
+        }
+        let mut base = 0;
+        while size > 1 {
+            let half = size / 2;
+            let mid = base + half;
+            if f(&s[mid]) != Ordering::Greater {
+                base = mid;
+            }
+            size -= half;
+        }
+        match f(&s[base]) {
+            Ordering::Equal => Ok(base),
+            Ordering::Less => Err(base + 1),
+            Ordering::Greater => Err(base),
+        }
+    }
+
+    fn binary_search_by_key<'a, B: Ord, F: FnMut(&'a T) -> B>(&'a self, b: &B, mut f: F) -> Result<usize, usize>
+    where
+        T: 'a,
+    {
+        SliceExt::binary_search_by(self.__rsc_s(), |k: &'a T| Ord::cmp(&f(k), b))
+    }
+
+    /// core's: the first index where `pred` is false, by binary_search_by.
+    fn partition_point<P: FnMut(&T) -> bool>(&self, mut pred: P) -> usize {
+        let r = SliceExt::binary_search_by(self.__rsc_s(), |x: &T| if pred(x) { Ordering::Less } else { Ordering::Greater });
+        match r {
+            Ok(i) => i,
+            Err(i) => i,
+        }
+    }
 }
 
 impl<T> SliceExt<T> for [T] {

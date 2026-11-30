@@ -316,10 +316,193 @@ fn some_raw<T: IntExt>(ok: bool, r: u64) -> Option<T> {
 /// The integer methods every integer type has.
 pub trait IntExt: Sized {
     type Unsigned;
+    /// G96: `[u8; size]`, what to_le_bytes and the like give.
+    type Bytes: IntBytes;
     fn __rsc_raw(self) -> u64;
     fn __rsc_from_raw(r: u64) -> Self;
     fn __rsc_unsigned(r: u64) -> Self::Unsigned;
     fn __rsc_shape() -> u32;
+
+    // ---- G68: core's bit methods, on the raw form ----
+
+    fn count_zeros(self) -> u32 {
+        (Self::__rsc_shape() & 255) - self.count_ones()
+    }
+
+    fn leading_ones(self) -> u32 {
+        Self::__rsc_from_raw(!self.__rsc_raw()).leading_zeros()
+    }
+
+    fn trailing_ones(self) -> u32 {
+        Self::__rsc_from_raw(!self.__rsc_raw()).trailing_zeros()
+    }
+
+    fn rotate_left(self, n: u32) -> Self {
+        let w = Self::__rsc_shape() & 255;
+        let x = self.__rsc_raw() & mask(w);
+        let k = n % w;
+        if k == 0 {
+            return Self::__rsc_from_raw(x);
+        }
+        Self::__rsc_from_raw(((x << k) | (x >> (w - k))) & mask(w))
+    }
+
+    fn rotate_right(self, n: u32) -> Self {
+        let w = Self::__rsc_shape() & 255;
+        self.rotate_left(w - n % w)
+    }
+
+    fn swap_bytes(self) -> Self {
+        let w = Self::__rsc_shape() & 255;
+        let x = self.__rsc_raw() & mask(w);
+        let mut r = 0;
+        let mut i = 0;
+        while i < w / 8 {
+            r = r << 8 | ((x >> (8 * i)) & 0xFF);
+            i += 1;
+        }
+        Self::__rsc_from_raw(r)
+    }
+
+    fn reverse_bits(self) -> Self {
+        let w = Self::__rsc_shape() & 255;
+        let x = self.__rsc_raw();
+        let mut r = 0;
+        let mut i = 0;
+        while i < w {
+            r = r << 1 | ((x >> i) & 1);
+            i += 1;
+        }
+        Self::__rsc_from_raw(r)
+    }
+
+    /// `self << (n mod bits)`.
+    fn wrapping_shl(self, n: u32) -> Self {
+        let w = Self::__rsc_shape() & 255;
+        Self::__rsc_from_raw(self.__rsc_raw() << (n & (w - 1)))
+    }
+
+    /// `self >> (n mod bits)`, arithmetic for the signed types.
+    fn wrapping_shr(self, n: u32) -> Self {
+        let sh = Self::__rsc_shape();
+        let k = n & ((sh & 255) - 1);
+        let x = self.__rsc_raw();
+        Self::__rsc_from_raw(if sh >= 256 { ((x as i64) >> k) as u64 } else { (x & mask(sh & 255)) >> k })
+    }
+
+    fn checked_shl(self, n: u32) -> Option<Self> {
+        if n < Self::__rsc_shape() & 255 { Some(self.wrapping_shl(n)) } else { None }
+    }
+
+    fn checked_shr(self, n: u32) -> Option<Self> {
+        if n < Self::__rsc_shape() & 255 { Some(self.wrapping_shr(n)) } else { None }
+    }
+
+    fn wrapping_neg(self) -> Self {
+        Self::__rsc_from_raw(wneg(self.__rsc_raw()))
+    }
+
+    /// None for the signed MIN; for the unsigned types, Some only for 0.
+    fn checked_neg(self) -> Option<Self> {
+        let sh = Self::__rsc_shape();
+        let x = self.__rsc_raw();
+        let ok = if sh >= 256 { x != min_raw(sh) } else { x & mask(sh & 255) == 0 };
+        some_raw(ok, wneg(x))
+    }
+
+    /// None for 0 and the negatives, else the floor of log2.
+    fn checked_ilog2(self) -> Option<u32> {
+        let sh = Self::__rsc_shape();
+        let a = self.__rsc_raw();
+        let x = a & mask(sh & 255);
+        if x == 0 || (sh >= 256 && neg(a)) {
+            return None;
+        }
+        Some((sh & 255) - 1 - Self::__rsc_from_raw(a).leading_zeros())
+    }
+
+    fn checked_ilog10(self) -> Option<u32> {
+        let sh = Self::__rsc_shape();
+        let a = self.__rsc_raw();
+        let mut x = a & mask(sh & 255);
+        if x == 0 || (sh >= 256 && neg(a)) {
+            return None;
+        }
+        let mut n = 0;
+        while x >= 10 {
+            x /= 10;
+            n += 1;
+        }
+        Some(n)
+    }
+
+    /// core's panic for 0 and the negatives (at std-lite's location).
+    fn ilog2(self) -> u32 {
+        match self.checked_ilog2() {
+            Some(n) => n,
+            None => panic!("argument of integer logarithm must be positive"),
+        }
+    }
+
+    fn ilog10(self) -> u32 {
+        match self.checked_ilog10() {
+            Some(n) => n,
+            None => panic!("argument of integer logarithm must be positive"),
+        }
+    }
+
+    /// The floor of the square root (core's panic for a negative).
+    fn isqrt(self) -> Self {
+        let sh = Self::__rsc_shape();
+        let x = self.__rsc_raw();
+        if sh >= 256 && neg(x) {
+            panic!("argument of integer square root cannot be negative")
+        }
+        let x = x & mask(sh & 255);
+        // bit by bit, from the highest even bit down
+        let mut r: u64 = 0;
+        let mut rem = x;
+        let mut bit: u64 = 1 << 62;
+        while bit > x {
+            bit >>= 2;
+        }
+        while bit != 0 {
+            if rem >= r + bit {
+                rem -= r + bit;
+                r = (r >> 1) + bit;
+            } else {
+                r >>= 1;
+            }
+            bit >>= 2;
+        }
+        Self::__rsc_from_raw(r)
+    }
+
+    // ---- G96: the byte forms (little-endian, as the board and host) ----
+
+    fn to_le_bytes(self) -> Self::Bytes {
+        <Self::Bytes as IntBytes>::__rsc_le(self.__rsc_raw())
+    }
+
+    fn to_be_bytes(self) -> Self::Bytes {
+        <Self::Bytes as IntBytes>::__rsc_le(self.__rsc_raw()).__rsc_rev()
+    }
+
+    fn to_ne_bytes(self) -> Self::Bytes {
+        self.to_le_bytes()
+    }
+
+    fn from_le_bytes(bytes: Self::Bytes) -> Self {
+        Self::__rsc_from_raw(bytes.__rsc_raw_le())
+    }
+
+    fn from_be_bytes(bytes: Self::Bytes) -> Self {
+        Self::__rsc_from_raw(bytes.__rsc_rev().__rsc_raw_le())
+    }
+
+    fn from_ne_bytes(bytes: Self::Bytes) -> Self {
+        Self::from_le_bytes(bytes)
+    }
 
     /// G54: `i32::from_str_radix("ff", 16)`, as core's (digits 0-9, a-z,
     /// A-Z; `-` only for the signed types; its radix panic).
@@ -513,6 +696,12 @@ pub trait SignedExt: IntExt {
     fn is_negative(self) -> bool {
         neg(self.__rsc_raw())
     }
+
+    /// G68: |self| as the unsigned type (MIN's too).
+    fn unsigned_abs(self) -> Self::Unsigned {
+        let a = self.__rsc_raw();
+        Self::__rsc_unsigned(if neg(a) { wneg(a) } else { a })
+    }
 }
 
 /// The unsigned types' own.
@@ -560,8 +749,111 @@ fn bits_of<T>() -> u32 {
     (super::intrinsics::size_of::<T>() * 8) as u32
 }
 
+/// G96: the integers' byte arrays, by size.
+pub trait IntBytes: Sized {
+    /// `r`'s low bytes, least significant first.
+    fn __rsc_le(r: u64) -> Self;
+    /// The bytes as a little-endian number.
+    fn __rsc_raw_le(&self) -> u64;
+    fn __rsc_rev(self) -> Self;
+}
+
+fn le_into(r: u64, b: &mut [u8]) {
+    let mut i = 0;
+    while i < b.len() {
+        b[i] = (r >> (8 * i)) as u8;
+        i += 1;
+    }
+}
+
+fn le_of(b: &[u8]) -> u64 {
+    let mut r = 0;
+    let mut i = b.len();
+    while i > 0 {
+        i -= 1;
+        r = r << 8 | b[i] as u64;
+    }
+    r
+}
+
+fn rev_bytes(b: &mut [u8]) {
+    let n = b.len();
+    let mut i = 0;
+    while i < n / 2 {
+        let t = b[i];
+        b[i] = b[n - 1 - i];
+        b[n - 1 - i] = t;
+        i += 1;
+    }
+}
+
+impl IntBytes for [u8; 1] {
+    fn __rsc_le(r: u64) -> [u8; 1] {
+        let mut b = [0u8; 1];
+        le_into(r, &mut b[..]);
+        b
+    }
+    fn __rsc_raw_le(&self) -> u64 {
+        le_of(&self[..])
+    }
+    fn __rsc_rev(self) -> [u8; 1] {
+        let mut b = self;
+        rev_bytes(&mut b[..]);
+        b
+    }
+}
+
+impl IntBytes for [u8; 2] {
+    fn __rsc_le(r: u64) -> [u8; 2] {
+        let mut b = [0u8; 2];
+        le_into(r, &mut b[..]);
+        b
+    }
+    fn __rsc_raw_le(&self) -> u64 {
+        le_of(&self[..])
+    }
+    fn __rsc_rev(self) -> [u8; 2] {
+        let mut b = self;
+        rev_bytes(&mut b[..]);
+        b
+    }
+}
+
+impl IntBytes for [u8; 4] {
+    fn __rsc_le(r: u64) -> [u8; 4] {
+        let mut b = [0u8; 4];
+        le_into(r, &mut b[..]);
+        b
+    }
+    fn __rsc_raw_le(&self) -> u64 {
+        le_of(&self[..])
+    }
+    fn __rsc_rev(self) -> [u8; 4] {
+        let mut b = self;
+        rev_bytes(&mut b[..]);
+        b
+    }
+}
+
+impl IntBytes for [u8; 8] {
+    fn __rsc_le(r: u64) -> [u8; 8] {
+        let mut b = [0u8; 8];
+        le_into(r, &mut b[..]);
+        b
+    }
+    fn __rsc_raw_le(&self) -> u64 {
+        le_of(&self[..])
+    }
+    fn __rsc_rev(self) -> [u8; 8] {
+        let mut b = self;
+        rev_bytes(&mut b[..]);
+        b
+    }
+}
+
 impl IntExt for i8 {
     type Unsigned = u8;
+    type Bytes = [u8; 1];
     fn __rsc_raw(self) -> u64 { self as i64 as u64 }
     fn __rsc_from_raw(r: u64) -> i8 { r as i8 }
     fn __rsc_unsigned(r: u64) -> u8 { r as u8 }
@@ -570,6 +862,7 @@ impl IntExt for i8 {
 
 impl IntExt for i16 {
     type Unsigned = u16;
+    type Bytes = [u8; 2];
     fn __rsc_raw(self) -> u64 { self as i64 as u64 }
     fn __rsc_from_raw(r: u64) -> i16 { r as i16 }
     fn __rsc_unsigned(r: u64) -> u16 { r as u16 }
@@ -578,6 +871,7 @@ impl IntExt for i16 {
 
 impl IntExt for i32 {
     type Unsigned = u32;
+    type Bytes = [u8; 4];
     fn __rsc_raw(self) -> u64 { self as i64 as u64 }
     fn __rsc_from_raw(r: u64) -> i32 { r as i32 }
     fn __rsc_unsigned(r: u64) -> u32 { r as u32 }
@@ -586,14 +880,28 @@ impl IntExt for i32 {
 
 impl IntExt for i64 {
     type Unsigned = u64;
+    type Bytes = [u8; 8];
     fn __rsc_raw(self) -> u64 { self as u64 }
     fn __rsc_from_raw(r: u64) -> i64 { r as i64 }
     fn __rsc_unsigned(r: u64) -> u64 { r }
     fn __rsc_shape() -> u32 { 64 | 256 }
 }
 
+#[cfg(target_pointer_width = "32")]
 impl IntExt for isize {
     type Unsigned = usize;
+    type Bytes = [u8; 4];
+    fn __rsc_raw(self) -> u64 { self as i64 as u64 }
+    fn __rsc_from_raw(r: u64) -> isize { r as isize }
+    fn __rsc_unsigned(r: u64) -> usize { r as usize }
+    fn __rsc_shape() -> u32 { bits_of::<isize>() | 256 }
+}
+
+/// (The 64-bit host build's.)
+#[cfg(target_pointer_width = "64")]
+impl IntExt for isize {
+    type Unsigned = usize;
+    type Bytes = [u8; 8];
     fn __rsc_raw(self) -> u64 { self as i64 as u64 }
     fn __rsc_from_raw(r: u64) -> isize { r as isize }
     fn __rsc_unsigned(r: u64) -> usize { r as usize }
@@ -602,6 +910,7 @@ impl IntExt for isize {
 
 impl IntExt for u8 {
     type Unsigned = u8;
+    type Bytes = [u8; 1];
     fn __rsc_raw(self) -> u64 { self as u64 }
     fn __rsc_from_raw(r: u64) -> u8 { r as u8 }
     fn __rsc_unsigned(r: u64) -> u8 { r as u8 }
@@ -610,6 +919,7 @@ impl IntExt for u8 {
 
 impl IntExt for u16 {
     type Unsigned = u16;
+    type Bytes = [u8; 2];
     fn __rsc_raw(self) -> u64 { self as u64 }
     fn __rsc_from_raw(r: u64) -> u16 { r as u16 }
     fn __rsc_unsigned(r: u64) -> u16 { r as u16 }
@@ -618,6 +928,7 @@ impl IntExt for u16 {
 
 impl IntExt for u32 {
     type Unsigned = u32;
+    type Bytes = [u8; 4];
     fn __rsc_raw(self) -> u64 { self as u64 }
     fn __rsc_from_raw(r: u64) -> u32 { r as u32 }
     fn __rsc_unsigned(r: u64) -> u32 { r as u32 }
@@ -626,14 +937,28 @@ impl IntExt for u32 {
 
 impl IntExt for u64 {
     type Unsigned = u64;
+    type Bytes = [u8; 8];
     fn __rsc_raw(self) -> u64 { self }
     fn __rsc_from_raw(r: u64) -> u64 { r }
     fn __rsc_unsigned(r: u64) -> u64 { r }
     fn __rsc_shape() -> u32 { 64 }
 }
 
+#[cfg(target_pointer_width = "32")]
 impl IntExt for usize {
     type Unsigned = usize;
+    type Bytes = [u8; 4];
+    fn __rsc_raw(self) -> u64 { self as u64 }
+    fn __rsc_from_raw(r: u64) -> usize { r as usize }
+    fn __rsc_unsigned(r: u64) -> usize { r as usize }
+    fn __rsc_shape() -> u32 { bits_of::<usize>() }
+}
+
+/// (The 64-bit host build's.)
+#[cfg(target_pointer_width = "64")]
+impl IntExt for usize {
+    type Unsigned = usize;
+    type Bytes = [u8; 8];
     fn __rsc_raw(self) -> u64 { self as u64 }
     fn __rsc_from_raw(r: u64) -> usize { r as usize }
     fn __rsc_unsigned(r: u64) -> usize { r as usize }
