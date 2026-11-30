@@ -861,11 +861,12 @@ impl Sema {
         out
     }
 
-    /// Whether a vtable calls item `i` of `tr` (by reference, not `where
-    /// Self: Sized`); an Fn trait's call but FnOnce's.
+    /// Whether a vtable calls item `i` of `tr` (by reference or
+    /// `self: Box<Self>`, G139; not `where Self: Sized`); an Fn trait's
+    /// call but FnOnce's.
     pub fn dispatchable(&self, tr: u32, i: u32) -> bool {
         match self.traits[tr as usize].items.get(i as usize) {
-            Some(it) => !it.sized && matches!(it.self_kind, SelfKind::Ref | SelfKind::RefMut),
+            Some(it) => !it.sized && matches!(it.self_kind, SelfKind::Ref | SelfKind::RefMut | SelfKind::Boxed),
             None => self.fn_kind(tr) != Some(crate::ty::ClosureKind::FnOnce),
         }
     }

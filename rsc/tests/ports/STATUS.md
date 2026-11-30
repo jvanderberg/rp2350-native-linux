@@ -23,7 +23,20 @@ Columns:
   tests/ports/run.sh NAME`); each one's header names the gaps it works
   around.
 
-## Summary (plan head d4cd7ebe, batch 9b)
+## Summary (plan head 630d2355)
+
+- At 630d2355 (2026-11-30): **26 of 30 pass as written**, up from 25 at
+  d4cd7ebe. New: sort_uniq (G65's Unicode case mapping), so real_sort_uniq
+  replaces its wa copy (blessed from the oracle; its output matches the
+  old wa copy byte for byte). P55 (G147, `f.pad` from a Debug impl) is
+  fixed: its repro matches the oracle. Still rejected, each by gaps that
+  already have items: csv_sum (P14: G157 error.rs), fmt_report (P45:
+  L-consts), event_sim (P48 G141, P49 G142, P50 G138, P51 G143) and
+  hexdump (P52 G144, P53 G145, P54 G146). No new failures, no wrong
+  output. All 4 real_wa_ copies and the 26 real_ tests are in the gate's
+  run-pass.
+
+### At d4cd7ebe (batch 9b)
 
 - Ports 28–30 (sudoku, event_sim, hexdump; approved 2026-11-30), written
   as a Rust programmer would, then checked at d4cd7ebe: sudoku passes as
@@ -50,46 +63,52 @@ Columns:
   round trip `Ok(true)` (wa: `Ok(false)`).
 - No wrong output yet: every failure is a reject.
 
-| Program | Lines | Kind | rustc | rsc c281289 | rsc 61fafed | rsc ddfacfec | rsc b52272e4 | rsc 72919300 | rsc d4cd7ebe | rsc (preview) | test (d4cd7ebe) | Gaps hit | Open at d4cd7ebe |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| wc | 83 | text tool, stdin, args | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | reject | real_wc | S37, P8 | — |
-| wordfreq | 64 | text tool, HashMap, sort_by | ok | reject | reject | reject | **ok** | **ok** | **ok** | reject | real_wordfreq | S37, P9 | — |
-| aoc_maze | 186 | AoC grid BFS, HashMap/HashSet, derive(Hash, Ord) | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | reject | real_aoc_maze | S37, P1, P2, P5, P6, P7 | — |
-| linked_list | 220 | Box list, iterators, Drop, FromIterator | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | reject | real_linked_list | S37, P3, R1 | — |
-| stack_vm | 254 | assembler + VM, enum ops, Result and `?` | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | reject | real_stack_vm | S37, P4 | — |
-| grep_lite | 255 | grep with a tiny regex engine, flags, fs + stdin, exit codes | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | reject | real_grep_lite | S37, R1, P20 | — |
-| csv_sum | 183 | CSV with quotes, column stats, group-by, Box<dyn Error> | ok | reject | reject | reject | reject | reject | reject | reject | real_wa_csv_sum | S37, P12, P13, P14, P20, P21 | P14 |
-| ini_parse | 242 | INI parser, typed values, interpolation, Display | ok | reject | reject | reject | reject | **ok** | **ok** | reject | real_ini_parse | S37, P7, P11, P12, P17, P18, P19, P20 | — |
-| calc | 310 | calculator REPL: tokenizer, recursive descent, Box'd AST | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | reject | real_calc | S37, P5, P7, P10, P12, P15, P16 | — |
-| life | 289 | port of extras/games/life.c: scripted keys, diff redraw, slice patterns on args | ok | reject | reject | reject | reject | **ok** | **ok** | reject | real_life | S37, P7, P22, P23 | — |
-| bst | 240 | BST map with Option<Box>, remove with successor, stack iterator, range | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | reject | real_bst | S37, P1, P3, P26 | — |
-| rc_graph | 246 | Rc<RefCell> dependency graph, Weak back edges, topo sort, cycle detection, Rc/Weak counts | ok | reject | reject | reject | **ok** | **ok** | **ok** | reject | real_rc_graph | S37, P7, P24 | — |
-| heap_dijkstra | 257 | hand-written binary heap, heapsort, k-way merge with Reverse, Dijkstra | ok | reject | reject | reject | reject | **ok** | **ok** | reject | real_heap_dijkstra | S37, P7, P9, P25 | — |
-| sort_uniq | 138 | sort -f/-n/-k/-r/-u, uniq -c, struct update syntax, sort_by with then | ok | reject | reject | reject | reject | reject | reject | reject | real_wa_sort_uniq | S37, P28, P29 | P28 (W2) |
-| json | 386 | JSON lexer + parser, Index impls, pretty printer, path queries | ok | reject | reject | reject | reject | reject | **ok** | reject | real_json | S37, P4, P6, P12, P15, P19, P27, P30, P32 | — |
-| aoc_crates | 159 | AoC: crate stacks (FromStr for a struct, slice patterns) and monkeys (Box<dyn Fn>) | ok | reject | reject | reject | reject | reject | **ok** | reject | real_aoc_crates | S37, R1, R2, P5, P7, P21, P34, P35, D1 | — |
-| aoc_bits | 172 | AoC bit tricks: diagnostic, floating-bit masks, submasks, Gray codes, bitboard flood | ok | reject | reject | reject | reject | reject | **ok** | reject | real_aoc_bits | S37, P7, P17, P30, P31 | — |
-| rain | 301 | port of extras/games/rain.c: fixed-point drops, a Terminal trait, generic render | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | reject | real_rain | S37, P4, P7, K1 | — |
-| traits_math | 399 | Rational with the operator traits, Sum/Product, a Num trait, generic Vec2/Matrix/Poly, Shape trait | ok | reject | reject | reject | reject | **ok** | **ok** | reject | real_traits_math | S37, R1, P7, P36, P37, P38, P39, P40, **ICE1** | — |
-| ledger | 264 | bank ledger over files: BufWriter, writeln! to a File, io::ErrorKind, remove_file, exit status | ok | reject | reject | reject | reject | **ok** | **ok** | reject | real_ledger | S37, P11, P41 | — |
-| asteroids | 438 | port of extras/games/asteroids.c's game: 16.16 physics, Vec + retain, let-else, autopilot | ok | reject | **ok** | **ok** | **ok** | **ok** | **ok** | **ok** | real_asteroids | S37 | — |
-| aoc_cards | 140 | AoC camel cards: lines into structs, HashMap counting, sort by derived Ord keys | ok | reject | reject | reject | reject | **ok** | **ok** | reject | real_aoc_cards | S37, P23, P35, ICE2 (G88; workaround removed at b52272e4) | — |
-| aoc_sand | 188 | AoC falling sand: nested collect into Result, windows, labeled continue/break, HashSet sim | ok | reject | reject | reject | reject | **ok** | **ok** | reject | real_aoc_sand | S37, R1, P16, P23 | — |
-| fmt_report | 177 | report formatting: {:^w$}, {:+}, {:08.3}, radix on negatives, {:e}, NaN/inf, f64::MAX, {:#?}, f.pad | ok | reject | reject | reject | reject | reject | reject | reject | real_wa_fmt_report | S37, P43, P44, P45 | P28 (W2), P45 |
-| cal | 210 | `cal -3` and `cal YEAR`, civil-date arithmetic, ISO weeks, let-else on a slice | ok | reject | reject | reject | reject | **ok** | **ok** | reject | real_cal | S37, P7, P23 | — |
-| huffman | 253 | Huffman coder: Box'd tree, canonical codes, bit I/O, base64, a custom Iterator | ok | reject | reject | reject | reject | reject | **ok** | reject | real_huffman | S37, R1, P3, P5, P22, P23, P46, P47 | — |
-| adventure | 256 | text adventure over stdin: slice patterns with or and guards, closures in a generic struct | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | reject | real_adventure | S37, P3, P7 | — |
-| sudoku | 231 | port 28: backtracking solver on `[[u8; 9]; 9]`, u16 candidate masks, const fn, FromStr/Display, let-else | ok | — | — | — | — | — | **ok** | — | real_sudoku | — | — |
-| event_sim | 226 | port 29: bank simulation, BinaryHeap<Reverse<..>>, BTreeSet, BTreeMap histogram, an Iterator RNG, Duration, u128, scan | ok | — | — | — | — | — | reject | — | real_wa_event_sim | P48, P49, P50, P51, P55 | P48, P49, P50, P51, P55 |
-| hexdump | 224 | port 30: `xxd` and `-r`, BufReader/BufWriter<StdoutLock>, a From-converting error enum, Cow, read_exact, byte-string patterns | ok | — | — | — | — | — | reject | — | real_wa_hexdump | P52, P53, P54 | P52, P53, P54 |
+| Program | Lines | Kind | rustc | rsc c281289 | rsc 61fafed | rsc ddfacfec | rsc b52272e4 | rsc 72919300 | rsc d4cd7ebe | rsc 630d2355 | rsc (preview) | test (630d2355) | Gaps hit | Open at 630d2355 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| wc | 83 | text tool, stdin, args | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | **ok** | reject | real_wc | S37, P8 | — |
+| wordfreq | 64 | text tool, HashMap, sort_by | ok | reject | reject | reject | **ok** | **ok** | **ok** | **ok** | reject | real_wordfreq | S37, P9 | — |
+| aoc_maze | 186 | AoC grid BFS, HashMap/HashSet, derive(Hash, Ord) | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | **ok** | reject | real_aoc_maze | S37, P1, P2, P5, P6, P7 | — |
+| linked_list | 220 | Box list, iterators, Drop, FromIterator | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | **ok** | reject | real_linked_list | S37, P3, R1 | — |
+| stack_vm | 254 | assembler + VM, enum ops, Result and `?` | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | **ok** | reject | real_stack_vm | S37, P4 | — |
+| grep_lite | 255 | grep with a tiny regex engine, flags, fs + stdin, exit codes | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | **ok** | reject | real_grep_lite | S37, R1, P20 | — |
+| csv_sum | 183 | CSV with quotes, column stats, group-by, Box<dyn Error> | ok | reject | reject | reject | reject | reject | reject | reject | reject | real_wa_csv_sum | S37, P12, P13, P14, P20, P21 | P14 (G157) |
+| ini_parse | 242 | INI parser, typed values, interpolation, Display | ok | reject | reject | reject | reject | **ok** | **ok** | **ok** | reject | real_ini_parse | S37, P7, P11, P12, P17, P18, P19, P20 | — |
+| calc | 310 | calculator REPL: tokenizer, recursive descent, Box'd AST | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | **ok** | reject | real_calc | S37, P5, P7, P10, P12, P15, P16 | — |
+| life | 289 | port of extras/games/life.c: scripted keys, diff redraw, slice patterns on args | ok | reject | reject | reject | reject | **ok** | **ok** | **ok** | reject | real_life | S37, P7, P22, P23 | — |
+| bst | 240 | BST map with Option<Box>, remove with successor, stack iterator, range | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | **ok** | reject | real_bst | S37, P1, P3, P26 | — |
+| rc_graph | 246 | Rc<RefCell> dependency graph, Weak back edges, topo sort, cycle detection, Rc/Weak counts | ok | reject | reject | reject | **ok** | **ok** | **ok** | **ok** | reject | real_rc_graph | S37, P7, P24 | — |
+| heap_dijkstra | 257 | hand-written binary heap, heapsort, k-way merge with Reverse, Dijkstra | ok | reject | reject | reject | reject | **ok** | **ok** | **ok** | reject | real_heap_dijkstra | S37, P7, P9, P25 | — |
+| sort_uniq | 138 | sort -f/-n/-k/-r/-u, uniq -c, struct update syntax, sort_by with then | ok | reject | reject | reject | reject | reject | reject | **ok** | reject | real_sort_uniq | S37, P28, P29 | — |
+| json | 386 | JSON lexer + parser, Index impls, pretty printer, path queries | ok | reject | reject | reject | reject | reject | **ok** | **ok** | reject | real_json | S37, P4, P6, P12, P15, P19, P27, P30, P32 | — |
+| aoc_crates | 159 | AoC: crate stacks (FromStr for a struct, slice patterns) and monkeys (Box<dyn Fn>) | ok | reject | reject | reject | reject | reject | **ok** | **ok** | reject | real_aoc_crates | S37, R1, R2, P5, P7, P21, P34, P35, D1 | — |
+| aoc_bits | 172 | AoC bit tricks: diagnostic, floating-bit masks, submasks, Gray codes, bitboard flood | ok | reject | reject | reject | reject | reject | **ok** | **ok** | reject | real_aoc_bits | S37, P7, P17, P30, P31 | — |
+| rain | 301 | port of extras/games/rain.c: fixed-point drops, a Terminal trait, generic render | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | **ok** | reject | real_rain | S37, P4, P7, K1 | — |
+| traits_math | 399 | Rational with the operator traits, Sum/Product, a Num trait, generic Vec2/Matrix/Poly, Shape trait | ok | reject | reject | reject | reject | **ok** | **ok** | **ok** | reject | real_traits_math | S37, R1, P7, P36, P37, P38, P39, P40, **ICE1** | — |
+| ledger | 264 | bank ledger over files: BufWriter, writeln! to a File, io::ErrorKind, remove_file, exit status | ok | reject | reject | reject | reject | **ok** | **ok** | **ok** | reject | real_ledger | S37, P11, P41 | — |
+| asteroids | 438 | port of extras/games/asteroids.c's game: 16.16 physics, Vec + retain, let-else, autopilot | ok | reject | **ok** | **ok** | **ok** | **ok** | **ok** | **ok** | **ok** | real_asteroids | S37 | — |
+| aoc_cards | 140 | AoC camel cards: lines into structs, HashMap counting, sort by derived Ord keys | ok | reject | reject | reject | reject | **ok** | **ok** | **ok** | reject | real_aoc_cards | S37, P23, P35, ICE2 (G88; workaround removed at b52272e4) | — |
+| aoc_sand | 188 | AoC falling sand: nested collect into Result, windows, labeled continue/break, HashSet sim | ok | reject | reject | reject | reject | **ok** | **ok** | **ok** | reject | real_aoc_sand | S37, R1, P16, P23 | — |
+| fmt_report | 177 | report formatting: {:^w$}, {:+}, {:08.3}, radix on negatives, {:e}, NaN/inf, f64::MAX, {:#?}, f.pad | ok | reject | reject | reject | reject | reject | reject | reject | reject | real_wa_fmt_report | S37, P43, P44, P45 | P45 (L-consts) |
+| cal | 210 | `cal -3` and `cal YEAR`, civil-date arithmetic, ISO weeks, let-else on a slice | ok | reject | reject | reject | reject | **ok** | **ok** | **ok** | reject | real_cal | S37, P7, P23 | — |
+| huffman | 253 | Huffman coder: Box'd tree, canonical codes, bit I/O, base64, a custom Iterator | ok | reject | reject | reject | reject | reject | **ok** | **ok** | reject | real_huffman | S37, R1, P3, P5, P22, P23, P46, P47 | — |
+| adventure | 256 | text adventure over stdin: slice patterns with or and guards, closures in a generic struct | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | **ok** | reject | real_adventure | S37, P3, P7 | — |
+| sudoku | 231 | port 28: backtracking solver on `[[u8; 9]; 9]`, u16 candidate masks, const fn, FromStr/Display, let-else | ok | — | — | — | — | — | **ok** | **ok** | — | real_sudoku | — | — |
+| event_sim | 226 | port 29: bank simulation, BinaryHeap<Reverse<..>>, BTreeSet, BTreeMap histogram, an Iterator RNG, Duration, u128, scan | ok | — | — | — | — | — | reject | reject | — | real_wa_event_sim | P48, P49, P50, P51, P55 | P48, P49, P50, P51, P55 |
+| hexdump | 224 | port 30: `xxd` and `-r`, BufReader/BufWriter<StdoutLock>, a From-converting error enum, Cow, read_exact, byte-string patterns | ok | — | — | — | — | — | reject | reject | — | real_wa_hexdump | P52, P53, P54 | P52, P53, P54 |
 
-## Ranked by hit count (open at d4cd7ebe; programs out of the 3 still rejected)
+## Ranked by hit count (open at 630d2355; programs out of the 4 still rejected)
 
 | Programs | Gap | Plan id | Area | What |
 |---|---|---|---|---|
-| 2 | P28 | G65 (reopened, W2) | std | Unicode `str::to_lowercase`, `to_uppercase`: sort_uniq (its only gap), fmt_report |
-| 1 | P14 | G134–G137 | std + dyn | `std::error::Error`, `Box<dyn Error>`, `?` into it: csv_sum (its only gap) |
-| 1 | P45 | G14 (S) | sema/std | `std::f64::consts`: fmt_report |
+| 1 | P14 | G157 (L) | std + dyn | `std::error::Error`, `Box<dyn Error>`, `?` into it: csv_sum (its only gap) |
+| 1 | P45 | L-consts (L) | std | `std::f64::consts`: fmt_report (its only gap) |
+| 1 | P48 | G141 (L, blocked on C's lazy impls) | std | `Duration`: event_sim |
+| 1 | P49 | G142 (deferred) | sema/codegen/std | `u128`: event_sim |
+| 1 | P50 | G138 (L) | std | Iterator `scan`: event_sim |
+| 1 | P51 | G143 (L) | std | `div_ceil`, `next_multiple_of`: event_sim |
+| 1 | P52 | G144 (L, blocked on C's lazy impls) | std | `Cow`: hexdump |
+| 1 | P53 | G145 (L) | std | `Read::read_exact`: hexdump |
+| 1 | P54 | G146 (S) | sema | byte-string literal patterns: hexdump |
 
 ## Gaps
 
@@ -135,7 +154,7 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P11 (G48) | sema | a tuple struct or variant constructor as a function value: "not supported" | `Some(3).map(V::I)`, `.map(Some)`, `.map(W)` | fixed in ddfacfec (G48) |
 | P12 (G50, G49) | std (+ sema diag) | no `FromStr` for f32/f64; and rsc reports the missing impl as E0282 "type annotations needed", not E0277 | `let x: f64 = "2.5".parse().unwrap();` | fixed in ddfacfec (G50) |
 | P13 (G51) | std | `collections::BTreeMap` (and BTreeSet) | `let mut m = BTreeMap::new(); m.insert(2, 'b');` | fixed in d4cd7ebe (G51) |
-| P14 | std (+ 3.4) | `std::error::Error`; then `Box<dyn Error>` and `?` into it, `"msg".into()` (needs dyn, phase 3) | `impl std::error::Error for MyErr {}` | open: G134–G137 (at d4cd7ebe) |
+| P14 | std (+ 3.4) | `std::error::Error`; then `Box<dyn Error>` and `?` into it, `"msg".into()` (needs dyn, phase 3) | `impl std::error::Error for MyErr {}` | open: G157 (L, priority 1) at 630d2355 |
 | P15 (G52) | std | `Option<&T>::cloned` (`copied` works) | `[1, 2].first().cloned()` | fixed in ddfacfec |
 | P16 (G53) | std | `FromIterator` for `Result<V, E>` and `Option<V>` (collect stops at the first Err/None) | `iter.map(\|s\| s.parse::<i32>()).collect::<Result<Vec<_>, _>>()` | fixed in ddfacfec |
 | P17 (G54) | std | `from_str_radix` on the integers | `i64::from_str_radix("ff", 16)` | fixed in b52272e4 (G54) |
@@ -151,7 +170,7 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | R2 (G63) | sema/std | `a..`, `..b`, `..` as values (outside slicing) | `v.drain(at..)` | fixed in d4cd7ebe (G63) |
 | D1 | 3.4 | `Box<dyn Fn(u64) -> u64>` in a struct field | aoc_crates' monkeys | fixed in 72919300 (3.4 dyn) |
 | P27 (G64) | std | `Peekable<I, T>` has two parameters (rustc: `Peekable<I>`), so a user struct can't name `Peekable<CharIndices<'a>>`: E0107. Also `next_if`, `iter::from_fn` | `struct L<'a> { c: std::iter::Peekable<std::str::CharIndices<'a>> }` | fixed in 72919300 (G64) |
-| P28 (G65) | std | `str::to_lowercase`, `to_uppercase` | `"AbC".to_lowercase()` | fixed in b52272e4, reopened in 72919300: L's W2 (fd0b668a) dropped the ASCII-only mapping, a wrong answer outside ASCII |
+| P28 (G65) | std | `str::to_lowercase`, `to_uppercase` | `"AbC".to_lowercase()` | fixed in b52272e4, reopened in 72919300 (W2 dropped the ASCII-only mapping); fixed again by 630d2355 (sort_uniq passes as written) |
 | P29 (G66) | std | `Vec::dedup_by` (and `dedup_by_key`) | `v.dedup_by(\|a, b\| a == b)` | fixed in 72919300 (G66) |
 | P30 (G67) | std | `trim_start_matches`, `trim_end_matches` (`trim_matches` works) | `"mem[8]".trim_start_matches("mem[")` | fixed in 72919300 (G67) |
 | P31 (G68) | std | integer bit methods past 3.6: `rotate_left/right`, `swap_bytes`, `reverse_bits`, `next_power_of_two`, `checked_next_power_of_two`, `wrapping_shl/shr`, `checked_shl/shr`, `wrapping_neg` | `0x12u32.rotate_left(8)` | fixed in d4cd7ebe (G68) |
@@ -171,16 +190,16 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P42 (G93) | std (minor) | `str::len` as a path (`.map(str::len)`); `str::to_string` works | `vec!["ab"].into_iter().map(str::len)` | routed (G93, S) |
 | P43 (G81) | std | `Formatter::width`, `precision`, `alternate` (and `fill`, `sign_plus`): a Display impl that honours `{:10}` or `{:#}` can't. The E0599 also names the type `rs_formatter`, not `Formatter` | `fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { let w = f.width().unwrap_or(10); .. }` | fixed in d4cd7ebe (G81) |
 | P44 (G84) | std | `f64::clamp` (and f32) | `x.clamp(0.0, 1.0)` | fixed in d4cd7ebe (G84) |
-| P45 (G84) | std | `std::f64::consts` (PI, E, ..): "not supported" | `std::f64::consts::PI` | open: needs S\'s G14 (at d4cd7ebe) |
+| P45 (G84) | std | `std::f64::consts` (PI, E, ..): "not supported" | `std::f64::consts::PI` | open: L-consts (L, doing) at 630d2355 |
 | P46 (G96) | std | `to_be_bytes`/`from_be_bytes` (and the `le`/`ne` forms) | `(n as u32).to_be_bytes()`, `u32::from_be_bytes([a, b, c, d])` | fixed in d4cd7ebe (G96) |
 | P47 (G97) | std | slice `binary_search_by` (and `_by_key`) | `v.binary_search_by(\|x\| x.cmp(&k))` | fixed in d4cd7ebe (G97) |
-| P48 (G141) | std | `std::time::Duration` as plain arithmetic (no Instant; rsc-coverage row 36 has Instant + Duration "by design for now"): ZERO, from_millis/secs/nanos, as_*, `+`/`+=`/`-`, Ord, Debug with width and precision | `Duration::from_millis(1500) + Duration::from_secs(2)` | open |
+| P48 (G141) | std | `std::time::Duration` as plain arithmetic (no Instant; rsc-coverage row 36 has Instant + Duration "by design for now"): ZERO, from_millis/secs/nanos, as_*, `+`/`+=`/`-`, Ord, Debug with width and precision | `Duration::from_millis(1500) + Duration::from_secs(2)` | open at 630d2355 |
 | P49 (G142) | sema/codegen + std | `u128` (rsc-coverage's i128 row): E0412 "cannot find type `u128`" | `let a: u128 = x as u128 * y as u128;` | open (G142, deferred; S + C + L) |
-| P50 (G138) | std | Iterator `scan` (A's adapters) | `[3, 4].iter().scan(0, \|t, &x\| { *t += x; Some(*t) })` | open (G138) |
-| P51 (G143) | std | unsigned `div_ceil` | `7usize.div_ceil(2)` | open |
-| P52 (G144) | std | `std::borrow::Cow` (rsc-coverage row "cow") | `fn f(s: &str) -> Cow<'_, str>` | open |
-| P53 (G145) | std | `Read::read_exact` on `&[u8]` and `BufReader` (`read` works) | `(&b"abc"[..]).read_exact(&mut [0u8; 4])` | open |
-| P54 (G146) | sema | a byte-string literal as a pattern: E0308 "expected `[u8; 4]`, found `&[u8; 4]`" (array patterns work) | `match &m { b"\x7fELF" => .., _ => .. }` | open |
-| **P55** (G147) | std/fmt | **wrong output**: `Formatter::pad` from a user `Debug` impl prints the str as Debug (quoted) and ignores width and precision; Display is right | `impl Debug for D { fn fmt(&self, f) -> fmt::Result { f.pad("abcdef") } }`, `{:>8.2?}` | open (G147, top of L's queue) |
+| P50 (G138) | std | Iterator `scan` (A's adapters) | `[3, 4].iter().scan(0, \|t, &x\| { *t += x; Some(*t) })` | open at 630d2355 |
+| P51 (G143) | std | unsigned `div_ceil` | `7usize.div_ceil(2)` | open at 630d2355 |
+| P52 (G144) | std | `std::borrow::Cow` (rsc-coverage row "cow") | `fn f(s: &str) -> Cow<'_, str>` | open at 630d2355 |
+| P53 (G145) | std | `Read::read_exact` on `&[u8]` and `BufReader` (`read` works) | `(&b"abc"[..]).read_exact(&mut [0u8; 4])` | open at 630d2355 |
+| P54 (G146) | sema | a byte-string literal as a pattern: E0308 "expected `[u8; 4]`, found `&[u8; 4]`" (array patterns work) | `match &m { b"\x7fELF" => .., _ => .. }` | open at 630d2355 |
+| **P55** (G147) | std/fmt | **wrong output**: `Formatter::pad` from a user `Debug` impl prints the str as Debug (quoted) and ignores width and precision; Display is right | `impl Debug for D { fn fmt(&self, f) -> fmt::Result { f.pad("abcdef") } }`, `{:>8.2?}` | fixed in 7c66c568 (G147); the repro matches the oracle at 630d2355 |
 
-Plan head: d4cd7ebe (batch 9b; rsc6/ports fast-forwarded to it).
+Plan head: 630d2355 (rsc6/ports fast-forwarded to it).

@@ -71,8 +71,10 @@ text.
      parameters.
    - Mono rewrites `Callee::Trait` on a `dyn` self type to `Virtual`
      (S's side).
-   - A `self: Box<Self>` receiver can stay "unsupported" in M6, like a
-     boxed FnOnce (closures note, section 7).
+   - A `self: Box<Self>` receiver is supported (G139, 2026-11-30):
+     `args[0]` is then the `Box<dyn Tr>`, whose one leaf is the same
+     (data, vtable) pair as a `&dyn`'s, so no codegen change. A boxed
+     FnOnce stays "unsupported" (closures note, section 7).
 5. **Box<dyn> drop is codegen's.**
    - Sema makes no drop glue for `Box<dyn Tr>`, and mono doesn't
      instantiate Box's `Drop` impl at `T = dyn`, because `size_of::<dyn>()`
