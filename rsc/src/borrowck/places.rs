@@ -40,6 +40,8 @@ fn nregions_in(tcx: &Tcx, t: TyId, frames: &[&[TyId]]) -> u32 {
         TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => nregions_in(tcx, *x, frames),
         TyKind::Tuple(ts) => ts.iter().map(|&x| nregions_in(tcx, x, frames)).sum(),
         TyKind::Adt(a, ts) => lifetimes(tcx, *a) + ts.iter().map(|&x| nregions_in(tcx, x, frames)).sum::<u32>(),
+        // 3.4.8: the object lifetime only (its arguments give none)
+        TyKind::Dyn(..) => 1,
         TyKind::Param(n) => match frames.split_last() {
             Some((top, rest)) => top.get(*n as usize).map_or(0, |&x| nregions_in(tcx, x, rest)),
             None => 0,
@@ -225,6 +227,7 @@ pub fn subst_sig(tcx: &Tcx, count: u32, refs: &[u32], gtys: &[TyId], ctys: &[TyI
                     let (g, c) = (upvar_tys(tcx, *a, gs)?, upvar_tys(tcx, *b, cs)?);
                     g.iter().zip(&c).try_for_each(|(&g, &c)| self.walk(g, c))
                 }
+                (TyKind::Dyn(a, _), TyKind::Dyn(b, _)) if a == b => self.sig(),
                 (TyKind::Adt(a, gs), TyKind::Adt(b, cs)) if a == b && gs.len() == cs.len() => {
                     for _ in 0..lifetimes(tcx, *a) {
                         self.sig()?;
@@ -302,6 +305,11 @@ fn field_slots(tcx: &Tcx, t: TyId, args: &[TyId], ls: &[u32], lt: u32, idx: &mut
             *idx += 1;
             out.push(if l > 0 { Some(l - 1) } else { None });
             field_slots(tcx, *x, args, ls, lt, idx, out);
+        }
+        TyKind::Dyn(..) => {
+            let l = ls.get(*idx).copied().unwrap_or(0);
+            *idx += 1;
+            out.push(if l > 0 { Some(l - 1) } else { None });
         }
         TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => field_slots(tcx, *x, args, ls, lt, idx, out),
         TyKind::Tuple(ts) => {
@@ -632,6 +640,12 @@ impl AdtVariance {
                     self.walk(tcx, x, ctx, slots, idx, f);
                 }
             }
+            TyKind::Dyn(..) => {
+                if let Some(&l) = slots.get(*idx) {
+                    f(l, ctx);
+                }
+                *idx += 1;
+            }
             TyKind::Adt(b, args) => {
                 for j in 0..lifetimes(tcx, *b) {
                     if let Some(&l) = slots.get(*idx) {
@@ -697,6 +711,14 @@ pub fn relate(tcx: &Tcx, pool: &[u32], var: &AdtVariance, a: Rty, b: Rty, v: Var
                 relate(tcx, pool, var, a.at(xa, oa), b.at(xb, ob), v, out);
                 oa += nregions(tcx, xa);
                 ob += nregions(tcx, xb);
+            }
+        }
+        // The object lifetime: covariant (as a reference's own region).
+        (TyKind::Dyn(..), TyKind::Dyn(..)) => {
+            let (ra, rb) = (a.region(pool, 0), b.region(pool, 0));
+            outlives(ra, rb, out);
+            if v == Variance::Inv {
+                outlives(rb, ra, out);
             }
         }
         // One closure type: its upvars, as a tuple's (rustc relates a
@@ -996,6 +1018,14 @@ fn walk_drop(tcx: &Tcx, t: TyId, env: &DEnv, pos: &mut u32, seen: Seen, depth: u
             walk_drop(tcx, *x, env, pos, inner, depth, out);
         }
         TyKind::RawPtr(_, x) => walk_drop(tcx, *x, env, pos, inner, depth, out),
+        // An owned dyn's drop (a Box<dyn>'s, through the vtable) can see
+        // its object lifetime.
+        TyKind::Dyn(..) => {
+            if seen != Seen::No {
+                out.extend(env.slot(*pos));
+            }
+            *pos += 1;
+        }
         TyKind::Array(x, _) | TyKind::Slice(x) => walk_drop(tcx, *x, env, pos, seen, depth, out),
         TyKind::Tuple(ts) => {
             for &x in ts {

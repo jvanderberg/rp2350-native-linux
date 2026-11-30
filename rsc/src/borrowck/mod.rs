@@ -15,7 +15,9 @@
 //!    live long enough" (`regions`, `loans`); for closures (M6,
 //!    docs/rsc-m6-closures-borrowck.md 2 and 3), E0373, E0500, E0501 and
 //!    E0524 from the capture loans, with a closure body's own universal
-//!    relations accepted.
+//!    relations accepted; for `dyn` (contract 3.4.8), one region slot,
+//!    the object lifetime, which an unsizing's pointee outlives and an
+//!    owned dyn's drop uses.
 //!
 //! Policy (plan 5): rejecting valid code is worse than missing an error.
 //! Whatever isn't modelled is accepted: unknown types drop constraints,

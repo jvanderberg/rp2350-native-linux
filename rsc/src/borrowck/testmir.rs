@@ -18,6 +18,8 @@
 //!                                      // unique capture); `C<'a>` names its
 //!                                      // slots, `C(move _2, ..)` creates one;
 //!                                      // `.. body f;` names its body fn
+//! dyn, dyn<'a>                         // a trait object (3.4): its object lifetime
+//! _3 = unsize(move _2);                // `&T`/`*mut T` to the dest's `&dyn`/`*mut dyn`
 //! fn main() -> () {                    // _0 and the arguments come from the header
 //!     user mut _1: i32;                // user [mut] | temp
 //!     temp _2: &mut i32;
@@ -322,6 +324,17 @@ impl Parser {
                 "f64" => TyKind::Float(FloatTy::F64),
                 "T" => TyKind::Param(0),
                 "U" => TyKind::Param(1),
+                "dyn" => {
+                    let life = if self.eat("<") {
+                        let Tok::Life(l) = self.next() else { panic!("testmir: dyn<'a>") };
+                        self.expect(">");
+                        Some(l)
+                    } else {
+                        None
+                    };
+                    self.push_life(life);
+                    TyKind::Dyn(0, Vec::new())
+                }
                 _ if self.closure_names.contains(&n) => {
                     let c = self.closure_names.iter().position(|x| *x == n).unwrap();
                     let nr: u32 = self.tcx.closures[c].upvars.iter().map(|u| super::places::nregions(&self.tcx, u.ty)).sum();
@@ -642,6 +655,13 @@ impl Parser {
                         let o = self.operand();
                         self.expect(")");
                         return Rvalue::UnOp(if s == "Not" { UnOp::Not } else { UnOp::Neg }, o);
+                    }
+                    "unsize" => {
+                        self.pos += 2;
+                        let o = self.operand();
+                        self.expect(")");
+                        let vt = Operand::Const(Const { ty: self.tcx.unit(), kind: ConstKind::Zst });
+                        return Rvalue::Aggregate(AggKind::FatPtr(dest_ty.unwrap()), vec![o, vt]);
                     }
                     "subslice" => {
                         self.pos += 2;
