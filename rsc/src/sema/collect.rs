@@ -52,6 +52,9 @@ pub struct Pending {
     impl_lts: Vec<ImplLts>,
     adts: Vec<(ItemId, AdtId, ScopeId)>,
     consts: Vec<(ItemId, ConstId, ScopeId, Option<TyId>)>,
+    /// G82: associated consts' fns, typed once their consts are: (fn, const,
+    /// for an impl's copy of a default: (the default, [Self, trait args])).
+    const_fns: Vec<(FnId, ConstId, Option<(ConstId, Vec<TyId>)>)>,
     uses: Vec<(UseTreeId, ScopeId)>,
     impls: Vec<(ItemId, ScopeId, String)>,
 }
@@ -66,6 +69,9 @@ pub struct ImplLts {
     tbounds: Vec<(u32, u32)>,
     /// The region slots of the self type, for `self` and `Self`.
     self_slots: Vec<u32>,
+    /// A trait impl's associated types as written (`type Item = &'a T`),
+    /// for `Self::Item` in its methods' signatures (G100).
+    assoc: Vec<(Sym, ast::TyId)>,
 }
 
 /// How `lt_slot` resolves an elided lifetime.
@@ -90,6 +96,8 @@ struct Lts<'n> {
     inputs: Vec<u32>,
     mode: LtMode,
     self_slots: &'n [u32],
+    /// the impl's associated types as written (ImplLts::assoc)
+    assoc: &'n [(Sym, ast::TyId)],
 }
 
 pub fn mutbl(m: Mutability) -> Mutbl {
@@ -435,9 +443,10 @@ impl Sema {
         if let Some(Def::Mod(m)) = self.lookup_in(std_sc, it, Ns::Type) {
             let isc = self.mods[m.0 as usize].scope;
             self.bind_iter_lang(isc);
-            // `std::ops::RangeInclusive` (3.7), RangeFrom, RangeTo and
-            // RangeFull (G63) are std::iter's, when std has them
-            for n in [&b"RangeInclusive"[..], b"RangeFrom", b"RangeTo", b"RangeFull"] {
+            // `std::ops::RangeInclusive` (3.7), RangeFrom, RangeTo,
+            // RangeFull (G63) and RangeToInclusive (G63b) are std::iter's,
+            // when std has them
+            for n in [&b"RangeInclusive"[..], b"RangeFrom", b"RangeTo", b"RangeFull", b"RangeToInclusive"] {
                 let n = self.sy.intern(n);
                 if let Some(d @ Def::Adt(_)) = self.lookup_in(isc, n, Ns::Type) {
                     self.define(ops_sc, n, Ns::Type, d, f, sp);
@@ -733,6 +742,18 @@ impl Sema {
             let t = self.resolve_ty(ast, ty, sc, self_ty, file, None);
             self.consts[c.0 as usize].ty = t;
         }
+        for (f, c, from) in core::mem::take(&mut pend.const_fns) {
+            if let Some((d, args)) = from {
+                let t = self.tcx.subst(self.consts[d.0 as usize].ty, &args);
+                self.consts[c.0 as usize].ty = t;
+            }
+            let t = self.consts[c.0 as usize].ty;
+            // its references `'static` (ctor_fn's)
+            let n = crate::sema::rt::fresh_regions(&self.tcx, &[], t).map_or(0, |r| r.refs.len());
+            let fd = &mut self.tcx.fns[f.0 as usize];
+            fd.ret = t;
+            fd.regions = Some(crate::ty::SigRegions { refs: alloc::vec![0; n], ..Default::default() });
+        }
         let impl_lts = core::mem::take(&mut pend.impl_lts);
         // `#[track_caller]` on a trait method's declaration is its impls'
         // too (their callers go through the declaration); on an impl's
@@ -876,7 +897,7 @@ impl Sema {
                 }
                 ItemKind::Const(_, body) | ItemKind::Static(Mutability::Not, _, body) => {
                     let name = item.name.unwrap_or(sym::UNDERSCORE);
-                    let c = self.new_const(ast, name, body, file, scope, None, sp);
+                    let c = self.new_const(ast, name, body, file, scope, None, sp, true);
                     self.consts[c.0 as usize].is_static = matches!(item.kind, ItemKind::Static(..));
                     self.define(scope, name, Ns::Value, Def::Const(c), file, sp);
                     pend.consts.push((it, c, scope, None));
@@ -906,14 +927,9 @@ impl Sema {
                     self.define_items(ast, &items, sc, &path, mfile, false, pend);
                 }
                 ItemKind::Use(u) => pend.uses.push((u, scope)),
-                ItemKind::Impl(im) => {
-                    if in_body {
-                        self.unsupported(file, sp, "an `impl` inside a function body");
-                        continue;
-                    }
-                    let _ = im;
-                    pend.impls.push((it, scope, String::from(prefix)));
-                }
+                // (G98: one in a fn body too, collected with its block's
+                // items as the others are)
+                ItemKind::Impl(_) => pend.impls.push((it, scope, String::from(prefix))),
                 ItemKind::Trait(_) => {
                     if in_body {
                         self.unsupported(file, sp, "a trait inside a function body");
@@ -1124,7 +1140,11 @@ impl Sema {
             let ti = &self.traits[tr as usize];
             if k >= (ti.declared + ti.own_assoc) as usize {
                 for s in ti.supers.iter() {
-                    if let (Some(j), TyKind::Param(0)) = (s.args.iter().position(|&a| *self.kind(a) == TyKind::Param(1 + k as u32)), self.kind(s.ty)) {
+                    // (Self's, or a parameter's: G102's `S: Cat` in `Tr<S>`)
+                    if let (Some(j), &TyKind::Param(i)) = (s.args.iter().position(|&a| *self.kind(a) == TyKind::Param(1 + k as u32)), self.kind(s.ty)) {
+                        if i > ti.declared {
+                            continue;
+                        }
                         (tr, k) = (s.tr, j);
                         continue 'up;
                     }
@@ -1536,7 +1556,7 @@ impl Sema {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new_const(&mut self, ast: &Ast, name: Sym, body: Option<ast::BodyId>, file: FileId, scope: ScopeId, self_ty: Option<TyId>, sp: Sp) -> ConstId {
+    fn new_const(&mut self, ast: &Ast, name: Sym, body: Option<ast::BodyId>, file: FileId, scope: ScopeId, self_ty: Option<TyId>, sp: Sp, need: bool) -> ConstId {
         let body = match body {
             Some(b) => match ast[b] {
                 AstBody::Lazy(s) => Some(s),
@@ -1544,12 +1564,64 @@ impl Sema {
             },
             None => None,
         };
-        if body.is_none() {
+        if body.is_none() && need {
             self.error(file, sp, None, String::from("a constant needs a value"));
         }
         let unit = self.p.unit;
         self.consts.push(ConstInfo { name, ty: unit, body, file, scope, self_ty, val: CState::Todo, sp, is_static: false, data: None });
         ConstId(self.consts.len() as u32 - 1)
+    }
+
+    /// G82: an associated const's fn: a trait's declaration (no body) or an
+    /// impl's (synthesized: the const's value), generic as its trait or
+    /// impl, its `'static` references the caller's.
+    #[allow(clippy::too_many_arguments)]
+    fn const_fn(&mut self, name: Sym, prefix: &str, c: ConstId, g: u32, copy: u64, file: FileId, scope: ScopeId, self_ty: Option<TyId>, bounds: Vec<Bound>, span: Sp, body: bool) -> FnId {
+        let symbol = self.unique_symbol(&cat(&["rs.", prefix, self.sy.str(name)]));
+        let ret = self.p.unit;
+        let regions = Some(crate::ty::SigRegions::default());
+        self.tcx.fns.push(FnDef { name, symbol, kind: FnKind::Local, params: Vec::new(), ret, diverges: false, regions, span, file, generics: g, copy_params: copy, instance_of: None });
+        self.fninfo.push(FnInfo { src: FnSrc::AssocConst(c), body: None, file, scope, params: Vec::new(), self_ty, lts: None, parent_generics: g, bounds });
+        let f = FnId(self.tcx.fns.len() as u32 - 1);
+        if body {
+            self.synth.push(f);
+        }
+        f
+    }
+
+    /// G105: whether inherent item `d`'s impl self type may be `t` (an impl
+    /// with `k` parameters).
+    fn same_impl_ty(&self, d: Def, t: TyId, k: u32) -> bool {
+        let is = match d {
+            Def::Fn(f) => self.fninfo[f.0 as usize].self_ty,
+            Def::Const(c) => self.consts[c.0 as usize].self_ty,
+            _ => None,
+        };
+        is.is_none_or(|is| super::traits::overlap(&self.tcx, &[is], &[t], 64, k))
+    }
+
+    /// G82: the index of trait `tr`'s associated const `name`.
+    fn trait_const(&self, tr: u32, name: Sym) -> Option<usize> {
+        self.traits[tr as usize].items.iter().position(|x| x.name == name && matches!(self.fninfo[x.decl.0 as usize].src, FnSrc::AssocConst(_)))
+    }
+
+    /// G82: the one trait impl const named `name` of ADT `a` (`Tri::N`),
+    /// as a const; None if none or several (a call then, picked by type).
+    fn impl_const(&self, a: AdtId, name: Sym) -> Option<Def> {
+        let mut hit = None;
+        for im in self.impls.iter() {
+            if !matches!(*self.kind(im.self_ty), TyKind::Adt(b, _) if b == a) {
+                continue;
+            }
+            let Some(k) = self.traits[im.tr as usize].items.iter().position(|x| x.name == name) else { continue };
+            if let Some(FnSrc::AssocConst(c)) = im.methods[k].map(|f| self.fninfo[f.0 as usize].src) {
+                if hit.is_some() {
+                    return None;
+                }
+                hit = Some(Def::Const(c));
+            }
+        }
+        hit
     }
 
     /// Whether item `it` has the attribute `#[name]`.
@@ -1768,11 +1840,9 @@ impl Sema {
             self.unsupported(file, item.sp, "an `unsafe` or `auto` trait");
         }
         let self_t = self.ty(TyKind::Param(0));
-        let (mut tsc, n, tcopy, tbounds) = self.type_params(ast, td.generics, sc, 1, Some(self_t), true, file);
-        let written = ast.list(ast.generics(td.generics).params).iter().filter(|g| matches!(g.kind, ast::GenericParamKind::Type(..))).count() as u32;
-        if n != written {
-            self.unsupported(file, item.sp, "a bound with an associated type on a trait's parameter");
-        }
+        let ae = self.assoc_env.len();
+        let (mut tsc, n0, mut tcopy, mut tbounds) = self.type_params(ast, td.generics, sc, 1, Some(self_t), true, file);
+        let n = ast.list(ast.generics(td.generics).params).iter().filter(|g| matches!(g.kind, ast::GenericParamKind::Type(..))).count() as u32;
         self.traits[t as usize].declared = n;
         self.traits[t as usize].generics = n;
         // its associated types: `Param(1 + n + k)`, `Self::Name` here
@@ -1790,11 +1860,37 @@ impl Sema {
             }
         }
         let own = assoc.len() as u32;
+        // G102: the parameters' bounds' associated types (`S: Cat`'s
+        // `S::Output`), after the own ones: inherited, each impl's from
+        // its argument's impl (fill_inherited), as a supertrait's
+        let mut moved = Vec::new();
+        if n0 > n {
+            let map: Vec<TyId> = (0..1 + n0).map(|i| self.ty(TyKind::Param(if i > n { i + own } else { i }))).collect();
+            for e in self.assoc_env[ae..].iter_mut() {
+                if let TyKind::Param(i) = *self.tcx.kind(e.3) {
+                    if i > n && i <= n0 {
+                        assoc.push(e.2);
+                        e.3 = map[i as usize];
+                    }
+                }
+            }
+            for b in tbounds.iter_mut() {
+                b.ty = self.tcx.subst(b.ty, &map);
+                for a in b.args.iter_mut() {
+                    *a = self.tcx.subst(*a, &map);
+                }
+                if b.args.iter().any(|&a| matches!(*self.tcx.kind(a), TyKind::Param(i) if i > n + own)) {
+                    moved.push(b.clone());
+                }
+            }
+            let hi = !0u64 << (n + 1).min(63);
+            tcopy = tcopy & !hi | (tcopy & hi).checked_shl(own).unwrap_or(0);
+        }
         if tsc == sc && own > 0 {
             let m = self.module_of(sc);
             tsc = self.new_scope(Some(sc), m);
         }
-        for (k, &a) in assoc.iter().enumerate() {
+        for (k, &a) in assoc.iter().enumerate().take(own as usize) {
             let p = self.ty(TyKind::Param(1 + n + k as u32));
             self.assoc_env.push((tsc, self_t, a, p));
         }
@@ -1807,7 +1903,7 @@ impl Sema {
             }
             i += 1;
         }
-        let mut supers = Vec::new();
+        let mut supers = moved;
         let mut scopy = self.param_bounds(ast, td.supertraits, self_t, tsc, Some(self_t), file, item.sp, &mut supers);
         // `trait Step: Copy`: a supertrait bound too (`T: Step` copies)
         if scopy & 1 != 0 {
@@ -1873,7 +1969,17 @@ impl Sema {
                     pend.fns.push(PendFn { it: sub, f, sc: tsc, self_ty: Some(self_t), il: None, ig: (1 + n, tcopy | scopy), bounds: bounds.clone(), decl: true });
                 }
                 ItemKind::TypeAlias(_) => {}
-                ItemKind::Const(..) => self.unsupported(file, si.sp, "an associated const in a trait"),
+                // G82: its declaration a fn (`T::N` in a generic body calls
+                // it, mono picks the impl's), its default a const
+                ItemKind::Const(_, body) => {
+                    let c = self.new_const(ast, name, body, file, tsc, Some(self_t), si.sp, false);
+                    let f = self.const_fn(name, &pre, c, 1 + n, tcopy | scopy, file, tsc, Some(self_t), bounds.clone(), si.sp, false);
+                    let idx = self.traits[t as usize].items.len() as u32;
+                    self.traits[t as usize].items.push(TraitItem { name, decl: f, has_default: body.is_some(), self_kind: SelfKind::None });
+                    self.trait_decls.insert(f, (t, idx));
+                    pend.consts.push((sub, c, tsc, Some(self_t)));
+                    pend.const_fns.push((f, c, None));
+                }
                 _ => self.unsupported(file, si.sp, "this item in a trait"),
             }
         }
@@ -1910,6 +2016,15 @@ impl Sema {
         let (mut isc, k, icopy, ibounds) = self.type_params(ast, im.generics, sc, 0, None, true, file);
         let self_ty = self.resolve_ty(ast, im.self_ty, isc, None, file, None);
         let Some((tr, mut targs)) = self.trait_ref(ast, tr_path, isc, Some(self_ty), file) else { return };
+        // G104: `impl Copy for W {}` (or `impl<T: Copy> Copy for W<T>`) of a
+        // crate's ADT, over its parameters: as `#[derive(Copy)]`
+        if tr == COPY || tr == SIZED {
+            match *self.kind(self_ty) {
+                TyKind::Adt(a, ref args) if tr == COPY && !self.is_std_adt(a) && im.items.len == 0 && args.iter().all(|&t| matches!(self.kind(t), TyKind::Param(_))) => self.tcx.adts[a.0 as usize].is_copy = true,
+                _ => self.unsupported(file, item.sp, "this `impl Copy` (use `#[derive(Clone, Copy)]`)"),
+            }
+            return;
+        }
         if self.fn_kind(tr).is_some() {
             self.error(file, item.sp, Some("E0183"), String::from("manual implementations of `Fn`, `FnMut` and `FnOnce` are experimental"));
             return;
@@ -1944,10 +2059,6 @@ impl Sema {
         }
         if self.traits[tr as usize].assoc.len() > own {
             pend.inherit.push((self.impls.len(), isc));
-        }
-        if tr == COPY || tr == SIZED {
-            self.unsupported(file, item.sp, "an `impl Copy` (use `#[derive(Clone, Copy)]`)");
-            return;
         }
         let tname = String::from(self.sy.str(self.traits[tr as usize].name));
         let fmt = self.traits[tr as usize].fmt;
@@ -1987,7 +2098,15 @@ impl Sema {
         let pre = cat(&[prefix, &tyname, ".", &tname, "."]);
         let nitems = self.traits[tr as usize].items.len();
         let mut methods: Vec<Option<FnId>> = alloc::vec![None; nitems];
+        let mut own: Vec<(usize, ConstId)> = Vec::new();
         let il = self.impl_lts(ast, im.generics, im.self_ty, self_ty, isc, file, pend);
+        if let Some(i) = il {
+            for &sub in ast.list(im.items) {
+                if let (ItemKind::TypeAlias(ta), Some(n)) = (ast[sub].kind, ast[sub].name) {
+                    pend.impl_lts[i as usize].assoc.extend(ast[ta].ty.map(|t| (n, t)));
+                }
+            }
+        }
         let mut dargs = alloc::vec![self_ty];
         dargs.extend_from_slice(&targs);
         for &sub in ast.list(im.items) {
@@ -2012,11 +2131,44 @@ impl Sema {
                     pend.sig_checks.push((f, decl, dargs.clone(), k));
                 }
                 ItemKind::TypeAlias(_) => {}
+                ItemKind::Const(_, body) if self.trait_const(tr, name).is_some() => {
+                    let i = self.trait_const(tr, name).unwrap_or(0);
+                    if own.iter().any(|x| x.0 == i) {
+                        let m = cat(&["duplicate definitions with name `", self.sy.str(name), "`"]);
+                        self.error(file, si.sp, Some("E0201"), m);
+                        continue;
+                    }
+                    let c = self.new_const(ast, name, body, file, isc, Some(self_ty), si.sp, true);
+                    pend.consts.push((sub, c, isc, Some(self_ty)));
+                    own.push((i, c));
+                }
                 _ => {
                     let m = cat(&["`", self.sy.str(name), "` is not a member of trait `", &tname, "`"]);
                     self.error(file, si.sp, Some("E0407"), m);
                 }
             }
+        }
+        // G82: each const's fn: the impl's const, or a copy of the trait's
+        // default (its `Self` this impl's)
+        for i in 0..nitems {
+            let it = &self.traits[tr as usize].items[i];
+            let (name, has, decl) = (it.name, it.has_default, it.decl);
+            let FnSrc::AssocConst(d) = self.fninfo[decl.0 as usize].src else { continue };
+            let (c, from) = match own.iter().find(|x| x.0 == i) {
+                Some(&(_, c)) => (c, None),
+                None if has => {
+                    let ci = &self.consts[d.0 as usize];
+                    let (body, cfile, csc, csp) = (ci.body, ci.file, ci.scope, ci.sp);
+                    let unit = self.p.unit;
+                    self.consts.push(ConstInfo { name, ty: unit, body, file: cfile, scope: csc, self_ty: Some(self_ty), val: CState::Todo, sp: csp, is_static: false, data: None });
+                    (ConstId(self.consts.len() as u32 - 1), Some((d, dargs.clone())))
+                }
+                None => continue,
+            };
+            let sp = self.consts[c.0 as usize].sp;
+            let f = self.const_fn(name, &pre, c, k, icopy, file, isc, Some(self_ty), ibounds.clone(), sp, true);
+            methods[i] = Some(f);
+            pend.const_fns.push((f, c, from));
         }
         if !amissing.is_empty() {
             // (its methods' signatures mention the missing types)
@@ -2164,7 +2316,9 @@ impl Sema {
         for &sub in ast.list(im.items) {
             let si = ast[sub];
             let name = si.name.unwrap_or(sym::UNDERSCORE);
-            if self.methods.iter().any(|m| m.adt == adt && m.name == name) {
+            // (G105: impls of one ADT whose self types can't be equal, as
+            // `W<&'a T>` and `W<&'a mut T>`, may share a name)
+            if self.methods.iter().any(|m| m.adt == adt && m.name == name && self.same_impl_ty(m.def, self_ty, k)) {
                 let m = cat(&["duplicate definitions with name `", self.sy.str(name), "`"]);
                 self.error(file, si.sp, Some("E0592"), m);
                 continue;
@@ -2177,7 +2331,7 @@ impl Sema {
                     pend.fns.push(PendFn { it: sub, f, sc, self_ty: Some(self_ty), il, ig: (k, icopy), bounds: ibounds.clone(), decl: false });
                 }
                 ItemKind::Const(_, body) => {
-                    let c = self.new_const(ast, name, body, file, sc, Some(self_ty), si.sp);
+                    let c = self.new_const(ast, name, body, file, sc, Some(self_ty), si.sp, true);
                     self.methods.push(Method { adt, name, def: Def::Const(c), self_kind: SelfKind::None });
                     pend.consts.push((sub, c, sc, Some(self_ty)));
                 }
@@ -2304,7 +2458,7 @@ impl Sema {
                 let m = self.ty(TyKind::Param(OPAQUE + self.opaques.len() as u32));
                 let mut ob = Vec::new();
                 self.param_bounds(ast, bs, m, sc, self_ty, file, ast[t].sp, &mut ob);
-                self.opaques.push((f, ob, 0));
+                self.opaques.push((f, ob, 0, None));
                 self.impl_params.push((t, m));
             }
         }
@@ -2413,7 +2567,7 @@ impl Sema {
                     match v {
                         Some(v) => Some(Def::Variant(a, v as u32)),
                         None if want == Ns::Value || !last => {
-                            self.methods.iter().find(|m| m.adt == a && m.name == seg.name).map(|m| m.def)
+                            self.methods.iter().find(|m| m.adt == a && m.name == seg.name).map(|m| m.def).or_else(|| self.impl_const(a, seg.name))
                         }
                         None => None,
                     }
@@ -2696,14 +2850,14 @@ impl Sema {
         let mut names = Vec::new();
         let bounds = self.lt_params(ast, g, &mut names, file);
         let tbounds = self.type_outlives(ast, g, &names, sc, file);
-        let mut cx = Lts { names: &names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Input, self_slots: &[] };
+        let mut cx = Lts { names: &names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Input, self_slots: &[], assoc: &[] };
         self.lt_walk(ast, ast_self, self_ty, &mut cx, file);
         if cx.count == 0 && cx.refs.is_empty() && tbounds.is_empty() {
             return None;
         }
         let (count, self_slots) = (cx.count, cx.refs);
         names.resize(count as usize, sym::ANON_LT);
-        pend.impl_lts.push(ImplLts { names, bounds, tbounds, self_slots });
+        pend.impl_lts.push(ImplLts { names, bounds, tbounds, self_slots, assoc: Vec::new() });
         Some(pend.impl_lts.len() as u32 - 1)
     }
 
@@ -2711,6 +2865,35 @@ impl Sema {
     /// `params` and `ret` are its resolved types, `il` its impl's lifetimes,
     /// `impl_self` its impl's self type (None for a free fn or a trait's
     /// method).
+    /// G35 under 2021: an `impl Tr` return (`r`) captures only the
+    /// lifetimes its bounds name: `'a`, and `'_` or a bare `&` for the
+    /// elided output's (`out`). Read from its source (its types are
+    /// region-erased), into `opaques` as a mask.
+    #[inline(never)]
+    fn opaque_caps(&mut self, ast: &Ast, r: ast::TyId, f: FnId, file: FileId, names: &[Sym], out: Option<u32>) {
+        let Some(o) = self.opaques.last_mut().filter(|o| o.0 == f && matches!(ast[r].kind, ast::TyKind::ImplTrait(_))) else { return };
+        let (src, sp) = (&self.srcs[file.0 as usize], ast[r].sp);
+        let txt = src.get(sp.lo as usize..sp.hi as usize).unwrap_or(&[]);
+        let mut caps = 0u64;
+        for (i, &c) in txt.iter().enumerate() {
+            let l = if c == b'\'' {
+                let j = i + 1 + txt[i + 1..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
+                let nm = &txt[i..j];
+                if nm == b"'_" {
+                    out
+                } else {
+                    names.iter().position(|&x| self.sy.get(x) == nm).map(|p| p as u32 + 1)
+                }
+            } else if c == b'&' && txt.get(i + 1) != Some(&b'\'') {
+                out
+            } else {
+                None
+            };
+            caps |= l.map_or(0, |l| 1 << (l & 63));
+        }
+        o.3 = Some(caps);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn sig_regions(&mut self, ast: &Ast, decl: &ast::FnDecl, params: &[TyId], ret: TyId, il: Option<&ImplLts>, impl_self: Option<TyId>, f: FnId, file: FileId) -> Option<crate::ty::SigRegions> {
         let mut names: Vec<Sym> = il.map(|i| i.names.clone()).unwrap_or_default();
@@ -2729,7 +2912,8 @@ impl Sema {
             }
         }
         let self_slots: &[u32] = il.map(|i| &i.self_slots[..]).unwrap_or(&[]);
-        let mut cx = Lts { names: &names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Input, self_slots };
+        let assoc = il.map_or(&[][..], |i| &i.assoc[..]);
+        let mut cx = Lts { names: &names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Input, self_slots, assoc };
         // `self` and `Self` carry the impl's lifetimes, which (as in rustc)
         // are not candidates for an elided output lifetime; `&self`'s is
         let mut self_lt: Option<u32> = None;
@@ -2760,6 +2944,13 @@ impl Sema {
                 None => Err(cx.inputs.is_empty()),
             });
             self.lt_walk(ast, r, ret, &mut cx, file);
+        }
+        if let (Some(r), crate::syntax::Edition::E2021) = (decl.ret, self.opts.edition) {
+            let out = match cx.mode {
+                LtMode::Output(Ok(l)) => Some(l),
+                _ => None,
+            };
+            self.opaque_caps(ast, r, f, file, &names, out);
         }
         // elided: the impl's anonymous lifetimes, and every fresh one
         let named = names.len() as u32;
@@ -2844,7 +3035,7 @@ impl Sema {
         for v in fields {
             let mut vs = Vec::new();
             for &(at, t) in v {
-                let mut cx = Lts { names: &names, count, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Field, self_slots: &[] };
+                let mut cx = Lts { names: &names, count, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Field, self_slots: &[], assoc: &[] };
                 self.lt_walk(ast, at, t, &mut cx, file);
                 vs.push(cx.refs);
             }
@@ -2879,7 +3070,7 @@ impl Sema {
             Some(b) => (&b.names, &b.self_slots),
             None => (&[], &[]),
         };
-        let mut cx = Lts { names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Ascribe, self_slots: ss };
+        let mut cx = Lts { names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Ascribe, self_slots: ss, assoc: &[] };
         self.lt_walk(ast, t, ty, &mut cx, file);
         let refs = cx.refs;
         self.fninfo[f.0 as usize].lts = lts;
@@ -2909,7 +3100,7 @@ impl Sema {
             Some(b) => (&b.names, &b.self_slots),
             None => (&[], &[]),
         };
-        let mut cx = Lts { names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Ascribe, self_slots: ss };
+        let mut cx = Lts { names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Ascribe, self_slots: ss, assoc: &[] };
         self.lt_seg(ast, s, a, args, &mut cx, file, s.sp);
         let refs = cx.refs;
         self.fninfo[f.0 as usize].lts = lts;
@@ -3062,6 +3253,13 @@ impl Sema {
                 self.lt_fill(ty, cx, file, sp);
             }
             return;
+        }
+        // G100: `Self::Item`, the impl's `type Item = &'a T`: its lifetimes
+        // the impl's, not the elided ones
+        if let ([s0, _], Some(&(_, t))) = (segs, cx.assoc.iter().find(|x| x.0 == last.name)) {
+            if s0.name == sym::SELF_UPPER {
+                return self.lt_walk(ast, t, ty, cx, file);
+            }
         }
         let (a, args) = match self.kind(ty) {
             TyKind::Adt(a, args) => (*a, args.clone()),

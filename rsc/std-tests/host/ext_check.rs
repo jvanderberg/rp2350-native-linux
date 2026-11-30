@@ -4,7 +4,7 @@
 // over many inputs. Built and run by ../run.sh.
 use stdlite::option::Option as SOption;
 use stdlite::result::Result as SResult;
-use stdlite::slice::{SliceCopyExt, SliceEqExt, SliceExt, SliceOrdExt};
+use stdlite::slice::{SliceCloneExt, SliceCopyExt, SliceEqExt, SliceExt, SliceOrdExt};
 use stdlite::str::StrExt;
 use stdlite::string::ToString as SToString;
 
@@ -19,7 +19,7 @@ fn opt<T: Copy + PartialEq + std::fmt::Debug>(a: SOption<&T>, b: Option<&T>, wha
 fn main() {
     let strs = [
         "", " ", "a", "  hello  ", "\t\n x \r\n", "héllo wörld", "\u{a0}\u{3000}mid\u{2029}\u{85}", "€uro€", "🦀crab🦀",
-        "abcabc", "ABCdef", "\u{200b}zero-width", "x\u{1680}",
+        "abcabc", "ABCdef", "\u{200b}zero-width", "x\u{1680}", "Mixed Case 123 !?", "ZZ€aa🦀Q",
     ];
     let pats = ["", "a", "bc", "abc", "l", "llo", "€", "🦀", "crab", "zzz", " ", "é", "bcabc", "abcabc", "€uro€", "o€"];
     for s in strs {
@@ -29,6 +29,13 @@ fn main() {
         assert_eq!(StrExt::trim_end(s), s.trim_end(), "trim_end {:?}", s);
         assert_eq!(StrExt::to_ascii_uppercase(s).as_str(), s.to_ascii_uppercase(), "upper {:?}", s);
         assert_eq!(StrExt::to_ascii_lowercase(s).as_str(), s.to_ascii_lowercase(), "lower {:?}", s);
+        // G65 is ASCII only: core's result wherever no other char has a case
+        let caseless = s.chars().all(|c| c.is_ascii() || (c.to_lowercase().eq([c]) && c.to_uppercase().eq([c])));
+        if caseless {
+            let (u, l) = (StrExt::to_uppercase(s), StrExt::to_lowercase(s));
+            assert_eq!((u.as_str(), u.capacity()), (s.to_uppercase().as_str(), s.to_uppercase().capacity()), "to_uppercase {:?}", s);
+            assert_eq!((l.as_str(), l.capacity()), (s.to_lowercase().as_str(), s.to_lowercase().capacity()), "to_lowercase {:?}", s);
+        }
         assert_eq!(StrExt::repeat(s, 3).as_str(), s.repeat(3));
         assert_eq!(StrExt::to_owned(s).as_str(), s);
         assert_eq!(SToString::to_string(s).as_str(), std::string::ToString::to_string(s));
@@ -131,10 +138,10 @@ fn main() {
             *x = 7;
         }
         assert_eq!(r1, r2);
-        let v = SliceCopyExt::to_vec(s);
+        let v = SliceCloneExt::to_vec(s);
         assert_eq!(v.as_slice(), s);
         let mut f = base.clone();
-        SliceCopyExt::fill(&mut f[..], 5);
+        SliceCloneExt::fill(&mut f[..], 5);
         assert!(f.iter().all(|&x| x == 5));
         let mut c = vec![0; n];
         SliceCopyExt::copy_from_slice(&mut c[..], s);
@@ -392,6 +399,25 @@ fn main() {
             assert_eq!(a, core::char::from_digit(num, radix));
         }
     }
+    // G61: to_vec and fill on a Clone (not Copy) type: each clone and drop
+    // in core's order, and to_vec's capacity
+    for n in 0..5usize {
+        let la = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let lb = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut a: Vec<Logged> = (0..n as u32).map(|i| Logged(i, la.clone())).collect();
+        let mut b: Vec<Logged> = (0..n as u32).map(|i| Logged(i, lb.clone())).collect();
+        SliceCloneExt::fill(&mut a[..], Logged(50, la.clone()));
+        b.fill(Logged(50, lb.clone()));
+        assert_eq!(*la.borrow(), *lb.borrow(), "fill {}", n);
+        let va = SliceCloneExt::to_vec(&a[..]);
+        let vb = b.to_vec();
+        assert_eq!((va.len(), va.capacity()), (vb.len(), vb.capacity()));
+        drop(va);
+        drop(vb);
+        assert_eq!(*la.borrow(), *lb.borrow(), "to_vec {}", n);
+        let sa = SliceCloneExt::to_vec(&[String::from("x"), String::from("yz")][..]);
+        assert_eq!(sa.as_slice(), [String::from("x"), String::from("yz")]);
+    }
     println!("ext_check ok");
     // vec::__from_array (G3a's by-value array IntoIterator): the items
     // moved, each dropped once, by the Vec
@@ -421,4 +447,18 @@ fn main() {
     drop(v);
     assert_eq!(drops.get(), 2);
 
+}
+
+/// Logs each clone (+100) and drop.
+struct Logged(u32, std::rc::Rc<std::cell::RefCell<Vec<u32>>>);
+impl Clone for Logged {
+    fn clone(&self) -> Logged {
+        self.1.borrow_mut().push(self.0 + 100);
+        Logged(self.0, self.1.clone())
+    }
+}
+impl Drop for Logged {
+    fn drop(&mut self) {
+        self.1.borrow_mut().push(self.0);
+    }
 }

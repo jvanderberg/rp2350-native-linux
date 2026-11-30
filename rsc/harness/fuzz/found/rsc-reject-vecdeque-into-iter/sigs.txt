@@ -1,0 +1,1 @@
+rsc-reject|error[EN]: no method named `into_iter` found for `VecDeque<T>` in the current scope

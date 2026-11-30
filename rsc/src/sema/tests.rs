@@ -33,6 +33,18 @@ fn codes(src: &str) -> Vec<String> {
     d.iter().map(|d| String::from(d.code.unwrap_or("-"))).collect()
 }
 
+/// `codes`, then borrowck's error codes for each body (not instances).
+fn codes_bck(src: &str) -> Vec<String> {
+    let (c, d) = run(src);
+    let mut out: Vec<String> = d.iter().map(|d| String::from(d.code.unwrap_or("-"))).collect();
+    if let Some(c) = c {
+        for b in c.bodies.iter().filter(|b| c.tcx.func(b.func).instance_of.is_none()) {
+            out.extend(crate::borrowck::check_body(&c.tcx, b).iter().filter(|d| d.level == crate::diag::Level::Error).map(|d| String::from(d.code.unwrap_or("-"))));
+        }
+    }
+    out
+}
+
 fn show(d: &[Diag]) -> String {
     let mut s = String::new();
     for x in d {
@@ -2366,7 +2378,7 @@ fn array_into_iter() {
 /// not an operation's operands.
 #[test]
 fn cast_hint_literal_only() {
-    let ok = "fn main() { let d: i32 = 1; let _ = (3 - d) as u8; let mut e = 1; let _ = (e + 1) as u8; let l: i32 = 2; if e < l { e += 1; } }";
+    let ok = "fn main() { let d: i32 = 1; let _ = (3 - d) as u8; let mut e = 1; let _ = (e + 1) as u8; let l: i32 = 2; if e < l { e += 1; } let cp: u32 = 5; let _ = (0xE0 | cp) as u8; let _ = (cp | 0x80) as u8; let _ = (0xC0 | (cp >> 6)) as u8; }";
     assert!(codes(ok).is_empty(), "{:?}", codes(ok));
     assert_eq!(codes("fn main() { let _ = -1 as u8; }"), ["E0600"]);
 }
@@ -2441,16 +2453,6 @@ fn param_names_in_diagnostics() {
 /// before the iterator is E0597; kept alive, nothing.
 #[test]
 fn impl_trait_closure_borrows() {
-    let codes_bck = |src: &str| -> Vec<String> {
-        let (c, d) = run(src);
-        let mut out: Vec<String> = d.iter().map(|d| String::from(d.code.unwrap_or("-"))).collect();
-        if let Some(c) = c {
-            for b in c.bodies.iter().filter(|b| c.tcx.func(b.func).instance_of.is_none()) {
-                out.extend(crate::borrowck::check_body(&c.tcx, b).iter().filter(|d| d.level == crate::diag::Level::Error).map(|d| String::from(d.code.unwrap_or("-"))));
-            }
-        }
-        out
-    };
     let f = "fn above<'a>(ks: &'a [u32], lo: &'a u32) -> impl Iterator<Item = &'a u32> + 'a { ks.iter().filter(move |k| *k >= lo) }\n";
     let bad = std::format!("{f}fn main() {{ let v = vec![1u32, 5]; let it = {{ let lo = 2; above(&v, &lo) }}; let _ = it.count(); }}");
     assert_eq!(codes_bck(&bad), ["E0597"]);
@@ -2475,6 +2477,56 @@ fn fn_param_patterns() {
     let ok = "struct P { x: i32 }\nfn f(&(a, b): &(i32, i32), P { x }: P) -> i32 { a + b + x }\nfn main() { let _ = f(&(1, 2), P { x: 3 }); }";
     assert!(codes(ok).is_empty(), "{:?}", codes(ok));
     assert_eq!(codes("fn f((a, b): u8) -> u8 { a }\nfn main() {}").first().map(|s| s.as_str()), Some("E0308"));
+}
+
+/// G35 under 2021: an `impl Trait` return captures the lifetimes its
+/// bounds name (and the elided one through `&`), not the others.
+#[test]
+fn impl_trait_capture_2021() {
+    let ok = "fn f<'a>(x: &'a [u8], y: &[u8]) -> impl Iterator<Item = u8> + 'a { let _ = y.len(); x.iter().copied() }\nfn main() { let a = [1u8]; let mut b = [2u8]; let it = f(&a, &b); b[0] = 3; let _ = it.count(); }";
+    assert!(codes_bck(ok).is_empty(), "{:?}", codes_bck(ok));
+    assert_eq!(codes_bck("fn f<'a>(x: &'a [u8], y: &[u8]) -> impl Iterator<Item = u8> + 'a { let _ = y.len(); x.iter().copied() }\nfn main() { let mut a = [1u8]; let b = [2u8]; let it = f(&a, &b); a[0] = 3; let _ = it.count(); }"), ["E0506"]);
+    assert_eq!(codes_bck("fn e(x: &[u8]) -> impl Iterator<Item = &u8> { x.iter() }\nfn main() { let mut a = [1u8]; let it = e(&a); a[0] = 3; let _ = it.count(); }"), ["E0506"]);
+}
+
+/// G105: inherent impls with disjoint self types share a name; ones that
+/// can overlap are still E0592, and a receiver no impl fits is E0599.
+#[test]
+fn disjoint_inherent_impls() {
+    let w = "struct W<T>(T);\n";
+    let ok = std::format!("{w}impl<'a, T> W<&'a T> {{ fn get(&self) {{}} }}\nimpl<'a, T> W<&'a mut T> {{ fn get(&self) {{}} }}\nimpl W<u8> {{ fn k(&self) {{}} }}\nimpl W<u16> {{ fn k(&self) {{}} }}\nfn main() {{ let mut z = 1; W(&2).get(); W(&mut z).get(); W(1u8).k(); W(1u16).k(); }}");
+    assert!(codes(&ok).is_empty(), "{:?}", codes(&ok));
+    assert_eq!(codes(&std::format!("{w}impl<T> W<T> {{ fn get(&self) {{}} }}\nimpl W<u8> {{ fn get(&self) {{}} }}\nfn main() {{}}")), ["E0592"]);
+    assert_eq!(codes(&std::format!("{w}impl W<u8> {{ fn k(&self) {{}} }}\nfn main() {{ W(1u32).k(); }}")), ["E0599"]);
+}
+
+/// G82: associated consts in traits: declared, defaulted, read through
+/// a bound, `Self` or a concrete type; rustc's codes for a missing, extra
+/// or duplicate one.
+#[test]
+fn trait_consts() {
+    let ok = "trait T { const N: u32 = 5; fn g(&self) -> u32 { Self::N + 1 } }\nstruct A; struct B<X>(X);\nimpl T for A { const N: u32 = 1; }\nimpl<X> T for B<X> {}\nfn h<Y: T>(y: &Y) -> u32 { Y::N + y.g() }\nfn main() { let a = [0u8; A::N as usize]; let _ = h(&A) + h(&B(1u8)) + <B<u8> as T>::N + a.len() as u32; }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    let pre = "trait T { const N: u32; }\nstruct A;\n";
+    for (src, want) in [
+        ("impl T for A {}\nfn main() {}", "E0046"),
+        ("impl T for A { const N: u32 = 1; const M: u8 = 2; }\nfn main() {}", "E0407"),
+        ("impl T for A { const N: u32 = 1; const N: u32 = 2; }\nfn main() {}", "E0201"),
+        ("impl T for A { const N: u32 = 1; }\nfn f<X>() -> u32 { X::N }\nfn main() {}", "E0599"),
+        ("impl T for A { const N: u32 = 1; }\nfn main() { let _: u8 = A::N; }", "E0308"),
+    ] {
+        assert_eq!(codes(&cat(&[pre, src])), [want], "{}", src);
+    }
+}
+
+/// G80: calls through `&fn`, a non-capturing closure as a fn pointer, and
+/// fn items meeting at one; a capturing closure is E0308 (from its IR).
+#[test]
+fn fn_ptr_coercions() {
+    let ok = "fn a(x: u8) -> u8 { x }\nfn b(x: u8) -> u8 { x + 1 }\nfn ap(f: &fn(u8) -> u8) -> u8 { f(1) }\nfn main() { let f: fn(u8) -> u8 = |x| x * 2; let v = [a, b, |x| x]; let _ = ap(&f) + v[2](3) + (&v[0])(1); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    assert_eq!(codes("fn main() { let k = 1u8; let f: fn(u8) -> u8 = |x| x + k; let _ = f(1); }"), ["E0308"]);
+    assert_eq!(codes("fn main() { let r = &3u8; r(1); }"), ["E0618"]);
 }
 
 /// G83: `#[cfg]` on items and statements is evaluated: `cfg(test)` and
@@ -2625,4 +2677,23 @@ fn for_mut_ref_beside_blanket() {
     ] {
         assert!(codes(src).is_empty(), "{}: {:?}", src, codes(src));
     }
+}
+
+/// G101: a method's candidate whose impl bound fails at a parameter only
+/// that bound fixes (`V: Bor<[T]>` at `St`) is no candidate: no E0034.
+#[test]
+fn bound_fixed_param_cands() {
+    let src = "trait Bor<B: ?Sized> { fn bor(&self) -> &B; }\nstruct St; struct Ve(u8);\nimpl Bor<str> for St { fn bor(&self) -> &str { \"x\" } }\nimpl Bor<[u8]> for Ve { fn bor(&self) -> &[u8] { &[] } }\ntrait A { fn f(&self) -> usize; }\ntrait B<T> { fn f(&self) -> usize; }\nimpl<S: Bor<str>> A for [S] { fn f(&self) -> usize { 1 } }\nimpl<T: Copy, V: Bor<[T]>> B<T> for [V] { fn f(&self) -> usize { 2 } }\nfn main() { let s: &[St] = &[St]; let v: &[Ve] = &[Ve(1)]; s.f(); v.f(); }";
+    assert!(codes(src).is_empty(), "{:?}", codes(src));
+}
+
+/// G102: a trait's parameter's bound's associated type (`S::Output` of
+/// `trait T<S: Cat>`): each impl's from its argument's impl; a generic
+/// body's the same as its own `S: Cat`'s.
+#[test]
+fn trait_param_projection() {
+    let src = "trait Cat { type Output; fn cat(&self) -> Self::Output; }\nimpl Cat for u8 { type Output = u16; fn cat(&self) -> u16 { 1 } }\ntrait T<S: Cat> { fn concat(&self) -> S::Output; }\nstruct Q;\nimpl T<u8> for Q { fn concat(&self) -> u16 { 7 } }\nfn g<X: T<S>, S: Cat>(x: &X) -> S::Output { x.concat() }\nfn h<S: Cat, X: T<S>>(x: &X, s: &S) -> S::Output { if true { x.concat() } else { s.cat() } }\nfn main() { let a: u16 = Q.concat(); let b: u16 = g::<Q, u8>(&Q); let c: u16 = h(&Q, &1u8); }";
+    assert!(codes(src).is_empty(), "{:?}", codes(src));
+    // (then E0053: the unknown Output is `()`)
+    assert_eq!(codes("trait Cat { type Output; }\ntrait T<S: Cat> { fn concat(&self) -> S::Output; }\nstruct Q;\nimpl T<i32> for Q { fn concat(&self) -> u16 { 7 } }\nfn main() {}")[0], "E0277");
 }

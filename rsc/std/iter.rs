@@ -13,7 +13,7 @@ use super::cmp::{Ord, Ordering, PartialOrd};
 use super::clone::Clone;
 use super::default::Default;
 use super::fmt;
-use super::mem::{drop, size_of};
+use super::mem::size_of;
 use super::ops::{Add, Mul};
 use super::option::Option::{self, None, Some};
 use super::result::Result;
@@ -57,16 +57,35 @@ pub trait Iterator {
         self.fold(None, |_: Option<Self::Item>, x: Self::Item| Some(x))
     }
 
-    /// `n` items skipped (fewer when it ends), then the next.
-    fn nth(&mut self, n: usize) -> Option<Self::Item> {
-        let mut k = n;
-        while k > 0 {
-            match self.next() {
-                Some(_) => k -= 1,
-                None => return None,
-            }
+    /// `n` items skipped (fewer when it ends), then the next. G99: core
+    /// 1.97's advance_by for a Sized iterator is a try_fold, so the skip
+    /// pulls as each adapter's try_fold does (`Self: Sized` here: rsc has
+    /// no unsized iterators).
+    fn nth(&mut self, n: usize) -> Option<Self::Item>
+    where
+        Self: Sized,
+    {
+        if self.__rsc_advance_by(n) != 0 {
+            return None;
         }
         self.next()
+    }
+
+    /// core's `advance_by`, the count not skipped (0 for Ok); a Sized
+    /// iterator's is a try_fold (core 1.97's specialization).
+    #[doc(hidden)]
+    fn __rsc_advance_by(&mut self, n: usize) -> usize
+    where
+        Self: Sized,
+    {
+        if n == 0 {
+            return 0;
+        }
+        let r: Option<usize> = self.try_fold(n, |k: usize, _: Self::Item| if k == 1 { None } else { Some(k - 1) });
+        match r {
+            Some(k) => k,
+            None => 0,
+        }
     }
 
     /// The first item, then every `step`th: `nth(step - 1)` each time.
@@ -275,18 +294,18 @@ pub trait Iterator {
         self.fold((), |_: (), x: Self::Item| f(x))
     }
 
-    /// Up to the first item `f` is true of.
+    /// Up to the first item `f` is true of. G99: any, all, find, find_map
+    /// and position go through try_fold, as core's do, so each adapter
+    /// pulls from its inner iterator as core's try_fold does (StepBy's
+    /// first item by `next`, not `nth(0)`). The Err of the Result is
+    /// core's ControlFlow::Break.
     fn any<F: FnMut(Self::Item) -> bool>(&mut self, f: F) -> bool
     where
         Self: Sized,
     {
         let mut f = f;
-        while let Some(x) = self.next() {
-            if f(x) {
-                return true;
-            }
-        }
-        false
+        let r: Result<(), ()> = self.try_fold((), |_: (), x: Self::Item| if f(x) { Result::Err(()) } else { Result::Ok(()) });
+        r.is_err()
     }
 
     fn all<F: FnMut(Self::Item) -> bool>(&mut self, f: F) -> bool
@@ -294,12 +313,8 @@ pub trait Iterator {
         Self: Sized,
     {
         let mut f = f;
-        while let Some(x) = self.next() {
-            if !f(x) {
-                return false;
-            }
-        }
-        true
+        let r: Result<(), ()> = self.try_fold((), |_: (), x: Self::Item| if f(x) { Result::Ok(()) } else { Result::Err(()) });
+        r.is_ok()
     }
 
     fn find<P: FnMut(&Self::Item) -> bool>(&mut self, predicate: P) -> Option<Self::Item>
@@ -307,12 +322,11 @@ pub trait Iterator {
         Self: Sized,
     {
         let mut p = predicate;
-        while let Some(x) = self.next() {
-            if p(&x) {
-                return Some(x);
-            }
+        let r: Result<(), Self::Item> = self.try_fold((), |_: (), x: Self::Item| if p(&x) { Result::Err(x) } else { Result::Ok(()) });
+        match r {
+            Result::Err(x) => Some(x),
+            Result::Ok(_) => None,
         }
-        None
     }
 
     /// G56: the first `Some(f(x))`.
@@ -321,12 +335,14 @@ pub trait Iterator {
         Self: Sized,
     {
         let mut f = f;
-        while let Some(x) = self.next() {
-            if let Some(b) = f(x) {
-                return Some(b);
-            }
+        let r: Result<(), B> = self.try_fold((), |_: (), x: Self::Item| match f(x) {
+            Some(b) => Result::Err(b),
+            None => Result::Ok(()),
+        });
+        match r {
+            Result::Err(b) => Some(b),
+            Result::Ok(_) => None,
         }
-        None
     }
 
     /// G56: core's, by `next` (R is an Option or a Result: `RscTry`
@@ -351,14 +367,18 @@ pub trait Iterator {
         Self: Sized,
     {
         let mut p = predicate;
-        let mut i = 0;
-        while let Some(x) = self.next() {
+        let mut i: usize = 0;
+        let r: Result<(), usize> = self.try_fold((), |_: (), x: Self::Item| {
             if p(x) {
-                return Some(i);
+                return Result::Err(i);
             }
             i += 1;
+            Result::Ok(())
+        });
+        match r {
+            Result::Err(k) => Some(k),
+            Result::Ok(_) => None,
         }
-        None
     }
 
     /// The last of the greatest keys; `f` once per item, in order.
@@ -382,14 +402,66 @@ pub trait DoubleEndedIterator: Iterator {
     fn next_back(&mut self) -> Option<Self::Item>;
 
     fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
-        let mut k = n;
-        while k > 0 {
-            match self.next_back() {
-                Some(_) => k -= 1,
-                None => return None,
-            }
+        if self.__rsc_advance_back_by(n) != 0 {
+            return None;
         }
         self.next_back()
+    }
+
+    /// G99: core's, by `next_back` (each adapter's as core's).
+    fn try_rfold<B, F: FnMut(B, Self::Item) -> R, R: RscTry<B>>(&mut self, init: B, f: F) -> R
+    where
+        Self: Sized,
+    {
+        let mut f = f;
+        let mut acc = init;
+        while let Some(x) = self.next_back() {
+            match f(acc, x).__rsc_branch() {
+                Result::Ok(b) => acc = b,
+                Result::Err(r) => return r,
+            }
+        }
+        R::__rsc_output(acc)
+    }
+
+    fn rfold<B, F: FnMut(B, Self::Item) -> B>(self, init: B, f: F) -> B
+    where
+        Self: Sized,
+    {
+        let mut it = self;
+        let mut f = f;
+        let mut acc = init;
+        while let Some(x) = it.next_back() {
+            acc = f(acc, x);
+        }
+        acc
+    }
+
+    /// The last item `predicate` is true of, by try_rfold.
+    fn rfind<P: FnMut(&Self::Item) -> bool>(&mut self, predicate: P) -> Option<Self::Item>
+    where
+        Self: Sized,
+    {
+        let mut p = predicate;
+        let r: Result<(), Self::Item> = self.try_rfold((), |_: (), x: Self::Item| if p(&x) { Result::Err(x) } else { Result::Ok(()) });
+        match r {
+            Result::Err(x) => Some(x),
+            Result::Ok(_) => None,
+        }
+    }
+
+    /// core's `advance_back_by`: `next_back` n times; the count not
+    /// skipped.
+    #[doc(hidden)]
+    fn __rsc_advance_back_by(&mut self, n: usize) -> usize {
+        let mut i = 0;
+        while i < n {
+            if self.next_back().is_none() {
+                return n - i;
+            }
+            i += 1;
+        }
+        0
     }
 }
 
@@ -435,6 +507,15 @@ impl<I: Iterator> Iterator for &mut I {
     fn nth(&mut self, n: usize) -> Option<I::Item> {
         (**self).nth(n)
     }
+    fn try_fold<B, F: FnMut(B, I::Item) -> R, R: RscTry<B>>(&mut self, init: B, f: F) -> R {
+        (**self).try_fold(init, f)
+    }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        (**self).__rsc_advance_by(n)
+    }
+    fn fold<B, F: FnMut(B, I::Item) -> B>(self, init: B, f: F) -> B {
+        ok_fold(self, init, f)
+    }
 }
 
 impl<I: DoubleEndedIterator> DoubleEndedIterator for &mut I {
@@ -443,6 +524,15 @@ impl<I: DoubleEndedIterator> DoubleEndedIterator for &mut I {
     }
     fn nth_back(&mut self, n: usize) -> Option<I::Item> {
         (**self).nth_back(n)
+    }
+    fn try_rfold<B, F: FnMut(B, I::Item) -> R, R: RscTry<B>>(&mut self, init: B, f: F) -> R {
+        (**self).try_rfold(init, f)
+    }
+    fn rfold<B, F: FnMut(B, I::Item) -> B>(self, init: B, f: F) -> B {
+        ok_rfold(self, init, f)
+    }
+    fn __rsc_advance_back_by(&mut self, n: usize) -> usize {
+        (**self).__rsc_advance_back_by(n)
     }
 }
 
@@ -504,6 +594,15 @@ impl<I: DoubleEndedIterator> Iterator for Rev<I> {
     fn nth(&mut self, n: usize) -> Option<I::Item> {
         self.iter.nth_back(n)
     }
+    fn try_fold<B, F: FnMut(B, I::Item) -> R, R: RscTry<B>>(&mut self, init: B, f: F) -> R {
+        self.iter.try_rfold(init, f)
+    }
+    fn fold<B, F: FnMut(B, I::Item) -> B>(self, init: B, f: F) -> B {
+        self.iter.rfold(init, f)
+    }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        self.iter.__rsc_advance_back_by(n)
+    }
 }
 
 impl<I: DoubleEndedIterator> DoubleEndedIterator for Rev<I> {
@@ -512,6 +611,15 @@ impl<I: DoubleEndedIterator> DoubleEndedIterator for Rev<I> {
     }
     fn nth_back(&mut self, n: usize) -> Option<I::Item> {
         self.iter.nth(n)
+    }
+    fn try_rfold<B, F: FnMut(B, I::Item) -> R, R: RscTry<B>>(&mut self, init: B, f: F) -> R {
+        self.iter.try_fold(init, f)
+    }
+    fn rfold<B, F: FnMut(B, I::Item) -> B>(self, init: B, f: F) -> B {
+        self.iter.fold(init, f)
+    }
+    fn __rsc_advance_back_by(&mut self, n: usize) -> usize {
+        self.iter.__rsc_advance_by(n)
     }
 }
 
@@ -551,6 +659,21 @@ impl<I: Iterator> Iterator for Enumerate<I> {
             None => None,
         }
     }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        let rem = self.iter.__rsc_advance_by(n);
+        self.count += n - rem;
+        rem
+    }
+    /// core's: the count goes up after each call, a stopping one too.
+    fn try_fold<Acc, G: FnMut(Acc, (usize, I::Item)) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let c = &mut self.count;
+        let mut g = g;
+        self.iter.try_fold(init, |acc: Acc, x: I::Item| {
+            let r = g(acc, (*c, x));
+            *c += 1;
+            r
+        })
+    }
     fn fold<Acc, G: FnMut(Acc, (usize, I::Item)) -> Acc>(self, init: Acc, g: G) -> Acc {
         let mut i = self.count;
         let mut g = g;
@@ -571,6 +694,26 @@ impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Enumera
             }
             None => None,
         }
+    }
+    /// core's: the indices counted down from `count + len`.
+    fn try_rfold<Acc, G: FnMut(Acc, (usize, I::Item)) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let mut c = self.count + ExactSizeIterator::len(&self.iter);
+        let mut g = g;
+        self.iter.try_rfold(init, |acc: Acc, x: I::Item| {
+            c -= 1;
+            g(acc, (c, x))
+        })
+    }
+    fn rfold<Acc, G: FnMut(Acc, (usize, I::Item)) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut c = self.count + ExactSizeIterator::len(&self.iter);
+        let mut g = g;
+        self.iter.rfold(init, |acc: Acc, x: I::Item| {
+            c -= 1;
+            g(acc, (c, x))
+        })
+    }
+    fn __rsc_advance_back_by(&mut self, n: usize) -> usize {
+        self.iter.__rsc_advance_back_by(n)
     }
     fn nth_back(&mut self, n: usize) -> Option<(usize, I::Item)> {
         match self.iter.nth_back(n) {
@@ -628,6 +771,65 @@ impl<T, A: Iterator<Item = T>, B: Iterator<Item = T>> Iterator for Chain<A, B> {
             (None, None) => (0, Some(0)),
         }
     }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        let mut n = n;
+        if let Some(a) = &mut self.a {
+            n = a.__rsc_advance_by(n);
+            if n == 0 {
+                return 0;
+            }
+            self.a = None;
+        }
+        match &mut self.b {
+            Some(b) => b.__rsc_advance_by(n),
+            None => n,
+        }
+    }
+    /// core's: `a` advanced by n, then its next.
+    fn nth(&mut self, n: usize) -> Option<T> {
+        let mut n = n;
+        if let Some(a) = &mut self.a {
+            n = a.__rsc_advance_by(n);
+            if n == 0 {
+                match a.next() {
+                    None => {}
+                    x => return x,
+                }
+            }
+            self.a = None;
+        }
+        match &mut self.b {
+            Some(b) => b.nth(n),
+            None => None,
+        }
+    }
+    /// core's: `a` is dropped once it ends, `b` is kept.
+    fn try_fold<Acc, G: FnMut(Acc, T) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let mut g = g;
+        let mut acc = init;
+        if let Some(a) = &mut self.a {
+            match a.try_fold(acc, |c: Acc, x: T| g(c, x)).__rsc_branch() {
+                Result::Ok(c) => acc = c,
+                Result::Err(r) => return r,
+            }
+            self.a = None;
+        }
+        if let Some(b) = &mut self.b {
+            return b.try_fold(acc, g);
+        }
+        R::__rsc_output(acc)
+    }
+    fn fold<Acc, G: FnMut(Acc, T) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut g = g;
+        let mut acc = init;
+        if let Some(a) = self.a {
+            acc = a.fold(acc, |c: Acc, x: T| g(c, x));
+        }
+        if let Some(b) = self.b {
+            acc = b.fold(acc, g);
+        }
+        acc
+    }
 }
 
 impl<T, A: DoubleEndedIterator<Item = T>, B: DoubleEndedIterator<Item = T>> DoubleEndedIterator for Chain<A, B> {
@@ -640,6 +842,63 @@ impl<T, A: DoubleEndedIterator<Item = T>, B: DoubleEndedIterator<Item = T>> Doub
         }
         match &mut self.a {
             Some(a) => a.next_back(),
+            None => None,
+        }
+    }
+    fn try_rfold<Acc, G: FnMut(Acc, T) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let mut g = g;
+        let mut acc = init;
+        if let Some(b) = &mut self.b {
+            match b.try_rfold(acc, |c: Acc, x: T| g(c, x)).__rsc_branch() {
+                Result::Ok(c) => acc = c,
+                Result::Err(r) => return r,
+            }
+            self.b = None;
+        }
+        if let Some(a) = &mut self.a {
+            return a.try_rfold(acc, g);
+        }
+        R::__rsc_output(acc)
+    }
+    fn rfold<Acc, G: FnMut(Acc, T) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut g = g;
+        let mut acc = init;
+        if let Some(b) = self.b {
+            acc = b.rfold(acc, |c: Acc, x: T| g(c, x));
+        }
+        if let Some(a) = self.a {
+            acc = a.rfold(acc, g);
+        }
+        acc
+    }
+    fn __rsc_advance_back_by(&mut self, n: usize) -> usize {
+        let mut n = n;
+        if let Some(b) = &mut self.b {
+            n = b.__rsc_advance_back_by(n);
+            if n == 0 {
+                return 0;
+            }
+            self.b = None;
+        }
+        match &mut self.a {
+            Some(a) => a.__rsc_advance_back_by(n),
+            None => n,
+        }
+    }
+    fn nth_back(&mut self, n: usize) -> Option<T> {
+        let mut n = n;
+        if let Some(b) = &mut self.b {
+            n = b.__rsc_advance_back_by(n);
+            if n == 0 {
+                match b.next_back() {
+                    None => {}
+                    x => return x,
+                }
+            }
+            self.b = None;
+        }
+        match &mut self.a {
+            Some(a) => a.nth_back(n),
             None => None,
         }
     }
@@ -820,6 +1079,27 @@ impl<I: Iterator> Iterator for Skip<I> {
         }
         it.fold(init, g)
     }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        let mut n = n;
+        let skip_inner = self.n;
+        let skip_and_advance = sat_add(skip_inner, n);
+        let remainder = self.iter.__rsc_advance_by(skip_and_advance);
+        let advanced_inner = skip_and_advance - remainder;
+        n -= sat_sub(advanced_inner, skip_inner);
+        self.n = sat_sub(self.n, advanced_inner);
+        if remainder == 0 && n > 0 {
+            n = self.iter.__rsc_advance_by(n);
+        }
+        n
+    }
+    fn try_fold<Acc, G: FnMut(Acc, I::Item) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let n = self.n;
+        self.n = 0;
+        if n > 0 && self.iter.nth(n - 1).is_none() {
+            return R::__rsc_output(init);
+        }
+        self.iter.try_fold(init, g)
+    }
 }
 
 impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Skip<I> {
@@ -836,6 +1116,29 @@ impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Skip<I>
             }
             None
         }
+    }
+    /// core's: the inner try_rfold, stopped after `len` items.
+    fn try_rfold<Acc, G: FnMut(Acc, I::Item) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let mut n = ExactSizeIterator::len(self);
+        if n == 0 {
+            return R::__rsc_output(init);
+        }
+        let mut g = g;
+        let r: Result<Acc, R> = self.iter.try_rfold(init, |acc: Acc, x: I::Item| {
+            n -= 1;
+            let r = g(acc, x);
+            if n == 0 { Result::Err(r) } else { r.__rsc_branch() }
+        });
+        into_try(r)
+    }
+    fn rfold<Acc, G: FnMut(Acc, I::Item) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut s = self;
+        ok_rfold(&mut s, init, g)
+    }
+    fn __rsc_advance_back_by(&mut self, n: usize) -> usize {
+        let min = min_usize(ExactSizeIterator::len(self), n);
+        self.iter.__rsc_advance_back_by(min);
+        n - min
     }
 }
 
@@ -885,6 +1188,31 @@ impl<I: Iterator> Iterator for Take<I> {
             None
         }
     }
+    /// core's: the inner try_fold, stopped after the n-th item.
+    fn try_fold<Acc, G: FnMut(Acc, I::Item) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        if self.n == 0 {
+            return R::__rsc_output(init);
+        }
+        let n = &mut self.n;
+        let mut g = g;
+        let r: Result<Acc, R> = self.iter.try_fold(init, |acc: Acc, x: I::Item| {
+            *n -= 1;
+            let r = g(acc, x);
+            if *n == 0 { Result::Err(r) } else { r.__rsc_branch() }
+        });
+        into_try(r)
+    }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        let min = min_usize(self.n, n);
+        let rem = self.iter.__rsc_advance_by(min);
+        let advanced = min - rem;
+        self.n -= advanced;
+        n - advanced
+    }
+    fn fold<Acc, G: FnMut(Acc, I::Item) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut s = self;
+        ok_fold(&mut s, init, g)
+    }
 }
 
 impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Take<I> {
@@ -910,6 +1238,37 @@ impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Take<I>
             }
             None
         }
+    }
+    /// core's: the inner trimmed to `n` by one nth_back, then its try_rfold.
+    fn try_rfold<Acc, G: FnMut(Acc, I::Item) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        if self.n == 0 {
+            return R::__rsc_output(init);
+        }
+        let len = ExactSizeIterator::len(&self.iter);
+        if len > self.n && self.iter.nth_back(len - self.n - 1).is_none() {
+            return R::__rsc_output(init);
+        }
+        self.iter.try_rfold(init, g)
+    }
+    fn rfold<Acc, G: FnMut(Acc, I::Item) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut s = self;
+        if s.n == 0 {
+            return init;
+        }
+        let len = ExactSizeIterator::len(&s.iter);
+        if len > s.n && s.iter.nth_back(len - s.n - 1).is_none() {
+            return init;
+        }
+        s.iter.rfold(init, g)
+    }
+    /// core's: the inner is first trimmed to `n` from the back.
+    fn __rsc_advance_back_by(&mut self, n: usize) -> usize {
+        let trim_inner = sat_sub(ExactSizeIterator::len(&self.iter), self.n);
+        let advance_by = sat_add(trim_inner, n);
+        let remainder = self.iter.__rsc_advance_back_by(advance_by);
+        let advanced_by = advance_by - remainder - trim_inner;
+        self.n -= advanced_by;
+        n - advanced_by
     }
 }
 
@@ -978,6 +1337,48 @@ impl<I: Iterator> Iterator for StepBy<I> {
             self.iter.nth(nth - 1);
         }
     }
+    /// G99: core 1.97's spec_try_fold: the first item by `next` (not
+    /// `nth(0)`, which `next` uses), then `nth(step - 1)` each time.
+    fn try_fold<Acc, G: FnMut(Acc, I::Item) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let mut g = g;
+        let mut acc = init;
+        if self.first_take {
+            self.first_take = false;
+            match self.iter.next() {
+                None => return R::__rsc_output(acc),
+                Some(x) => match g(acc, x).__rsc_branch() {
+                    Result::Ok(c) => acc = c,
+                    Result::Err(r) => return r,
+                },
+            }
+        }
+        let step = self.step_minus_one;
+        while let Some(x) = self.iter.nth(step) {
+            match g(acc, x).__rsc_branch() {
+                Result::Ok(c) => acc = c,
+                Result::Err(r) => return r,
+            }
+        }
+        R::__rsc_output(acc)
+    }
+    /// G99: core 1.97's spec_fold, as try_fold.
+    fn fold<Acc, G: FnMut(Acc, I::Item) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut s = self;
+        let mut g = g;
+        let mut acc = init;
+        if s.first_take {
+            s.first_take = false;
+            match s.iter.next() {
+                None => return acc,
+                Some(x) => acc = g(acc, x),
+            }
+        }
+        let step = s.step_minus_one;
+        while let Some(x) = s.iter.nth(step) {
+            acc = g(acc, x);
+        }
+        acc
+    }
 }
 
 impl<I: DoubleEndedIterator + ExactSizeIterator> StepBy<I> {
@@ -1003,6 +1404,38 @@ impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for StepBy<
         let k = self.next_back_index();
         let skip = if n > (usize::MAX - k) / step { usize::MAX } else { n * step + k };
         self.iter.nth_back(skip)
+    }
+    /// core's spec_try_rfold: next_back, then `nth_back(step - 1)` each time.
+    fn try_rfold<Acc, G: FnMut(Acc, I::Item) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let mut g = g;
+        let mut acc = match self.next_back() {
+            None => return R::__rsc_output(init),
+            Some(x) => match g(init, x).__rsc_branch() {
+                Result::Ok(c) => c,
+                Result::Err(r) => return r,
+            },
+        };
+        let step = self.step_minus_one;
+        while let Some(x) = self.iter.nth_back(step) {
+            match g(acc, x).__rsc_branch() {
+                Result::Ok(c) => acc = c,
+                Result::Err(r) => return r,
+            }
+        }
+        R::__rsc_output(acc)
+    }
+    fn rfold<Acc, G: FnMut(Acc, I::Item) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut s = self;
+        let mut g = g;
+        let mut acc = match s.next_back() {
+            None => return init,
+            Some(x) => g(init, x),
+        };
+        let step = s.step_minus_one;
+        while let Some(x) = s.iter.nth_back(step) {
+            acc = g(acc, x);
+        }
+        acc
     }
 }
 
@@ -1061,6 +1494,27 @@ impl<I: Iterator> Iterator for Peekable<I, I::Item> {
             None => self.iter.nth(n),
         }
     }
+    fn try_fold<Acc, G: FnMut(Acc, I::Item) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let mut g = g;
+        let acc = match self.peeked.take() {
+            Some(None) => return R::__rsc_output(init),
+            Some(Some(v)) => match g(init, v).__rsc_branch() {
+                Result::Ok(c) => c,
+                Result::Err(r) => return r,
+            },
+            None => init,
+        };
+        self.iter.try_fold(acc, g)
+    }
+    fn fold<Acc, G: FnMut(Acc, I::Item) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut g = g;
+        let acc = match self.peeked {
+            Some(None) => return init,
+            Some(Some(v)) => g(init, v),
+            None => init,
+        };
+        self.iter.fold(acc, g)
+    }
 }
 
 impl<I: DoubleEndedIterator> DoubleEndedIterator for Peekable<I, I::Item> {
@@ -1072,6 +1526,32 @@ impl<I: DoubleEndedIterator> DoubleEndedIterator for Peekable<I, I::Item> {
                 None => v.take(),
             },
             None => self.iter.next_back(),
+        }
+    }
+    /// core's: the peeked item last; kept if the inner one stops.
+    fn try_rfold<Acc, G: FnMut(Acc, I::Item) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let mut g = g;
+        match self.peeked.take() {
+            Some(None) => R::__rsc_output(init),
+            Some(Some(v)) => match self.iter.try_rfold(init, |c: Acc, x: I::Item| g(c, x)).__rsc_branch() {
+                Result::Ok(acc) => g(acc, v),
+                Result::Err(r) => {
+                    self.peeked = Some(Some(v));
+                    r
+                }
+            },
+            None => self.iter.try_rfold(init, g),
+        }
+    }
+    fn rfold<Acc, G: FnMut(Acc, I::Item) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut g = g;
+        match self.peeked {
+            Some(None) => init,
+            Some(Some(v)) => {
+                let acc = self.iter.rfold(init, |c: Acc, x: I::Item| g(c, x));
+                g(acc, v)
+            }
+            None => self.iter.rfold(init, g),
         }
     }
 }
@@ -1126,6 +1606,17 @@ impl<'a, T: Copy + 'a, I: Iterator<Item = &'a T>> Iterator for Copied<I> {
             None => None,
         }
     }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        self.it.__rsc_advance_by(n)
+    }
+    fn try_fold<Acc, G: FnMut(Acc, T) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let mut g = g;
+        self.it.try_fold(init, |acc: Acc, x: &'a T| g(acc, *x))
+    }
+    fn fold<Acc, G: FnMut(Acc, T) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut g = g;
+        self.it.fold(init, |acc: Acc, x: &'a T| g(acc, *x))
+    }
 }
 
 // G10: core's DoubleEndedIterator and ExactSizeIterator for Copied are
@@ -1155,6 +1646,17 @@ impl<'a, T: Clone + 'a, I: Iterator<Item = &'a T>> Iterator for Cloned<I> {
             Some(x) => Some(x.clone()),
             None => None,
         }
+    }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        self.it.__rsc_advance_by(n)
+    }
+    fn try_fold<Acc, G: FnMut(Acc, T) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let mut g = g;
+        self.it.try_fold(init, |acc: Acc, x: &'a T| g(acc, x.clone()))
+    }
+    fn fold<Acc, G: FnMut(Acc, T) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut g = g;
+        self.it.fold(init, |acc: Acc, x: &'a T| g(acc, x.clone()))
     }
 }
 
@@ -1194,6 +1696,11 @@ impl<A, B, I: Iterator<Item = A>, F: FnMut(A) -> B> Iterator for Map<I, F> {
         let mut g = g;
         self.iter.fold(init, |acc: Acc, x: A| g(acc, f(x)))
     }
+    fn try_fold<Acc, G: FnMut(Acc, B) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let f = &mut self.f;
+        let mut g = g;
+        self.iter.try_fold(init, |acc: Acc, x: A| g(acc, f(x)))
+    }
 }
 
 impl<A, B, I: DoubleEndedIterator<Item = A>, F: FnMut(A) -> B> DoubleEndedIterator for Map<I, F> {
@@ -1202,6 +1709,16 @@ impl<A, B, I: DoubleEndedIterator<Item = A>, F: FnMut(A) -> B> DoubleEndedIterat
             Some(x) => Some((self.f)(x)),
             None => None,
         }
+    }
+    fn try_rfold<Acc, G: FnMut(Acc, B) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let f = &mut self.f;
+        let mut g = g;
+        self.iter.try_rfold(init, |acc: Acc, x: A| g(acc, f(x)))
+    }
+    fn rfold<Acc, G: FnMut(Acc, B) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut f = self.f;
+        let mut g = g;
+        self.iter.rfold(init, |acc: Acc, x: A| g(acc, f(x)))
     }
 }
 
@@ -1234,6 +1751,14 @@ impl<A, I: Iterator<Item = A>, F: FnMut(&A)> Iterator for Inspect<I, F> {
             g(acc, x)
         })
     }
+    fn try_fold<Acc, G: FnMut(Acc, A) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let f = &mut self.f;
+        let mut g = g;
+        self.iter.try_fold(init, |acc: Acc, x: A| {
+            f(&x);
+            g(acc, x)
+        })
+    }
 }
 
 impl<A, I: DoubleEndedIterator<Item = A>, F: FnMut(&A)> DoubleEndedIterator for Inspect<I, F> {
@@ -1243,6 +1768,22 @@ impl<A, I: DoubleEndedIterator<Item = A>, F: FnMut(&A)> DoubleEndedIterator for 
             (self.f)(a);
         }
         x
+    }
+    fn try_rfold<Acc, G: FnMut(Acc, A) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let f = &mut self.f;
+        let mut g = g;
+        self.iter.try_rfold(init, |acc: Acc, x: A| {
+            f(&x);
+            g(acc, x)
+        })
+    }
+    fn rfold<Acc, G: FnMut(Acc, A) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut f = self.f;
+        let mut g = g;
+        self.iter.rfold(init, |acc: Acc, x: A| {
+            f(&x);
+            g(acc, x)
+        })
     }
 }
 
@@ -1256,13 +1797,10 @@ pub struct Filter<I, P> {
 
 impl<A, I: Iterator<Item = A>, P: FnMut(&A) -> bool> Iterator for Filter<I, P> {
     type Item = A;
+    /// core's: the inner `find` (so its try_fold).
     fn next(&mut self) -> Option<A> {
-        while let Some(x) = self.iter.next() {
-            if (self.pred)(&x) {
-                return Some(x);
-            }
-        }
-        None
+        let p = &mut self.pred;
+        self.iter.find(|x: &A| p(x))
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         (0, self.iter.size_hint().1)
@@ -1272,16 +1810,28 @@ impl<A, I: Iterator<Item = A>, P: FnMut(&A) -> bool> Iterator for Filter<I, P> {
         let mut g = g;
         self.iter.fold(init, |acc: Acc, x: A| if p(&x) { g(acc, x) } else { acc })
     }
+    fn try_fold<Acc, G: FnMut(Acc, A) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let p = &mut self.pred;
+        let mut g = g;
+        self.iter.try_fold(init, |acc: Acc, x: A| if p(&x) { g(acc, x) } else { R::__rsc_output(acc) })
+    }
 }
 
 impl<A, I: DoubleEndedIterator<Item = A>, P: FnMut(&A) -> bool> DoubleEndedIterator for Filter<I, P> {
+    /// core's: the inner `rfind` (so its try_rfold).
     fn next_back(&mut self) -> Option<A> {
-        while let Some(x) = self.iter.next_back() {
-            if (self.pred)(&x) {
-                return Some(x);
-            }
-        }
-        None
+        let p = &mut self.pred;
+        self.iter.rfind(|x: &A| p(x))
+    }
+    fn try_rfold<Acc, G: FnMut(Acc, A) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let p = &mut self.pred;
+        let mut g = g;
+        self.iter.try_rfold(init, |acc: Acc, x: A| if p(&x) { g(acc, x) } else { R::__rsc_output(acc) })
+    }
+    fn rfold<Acc, G: FnMut(Acc, A) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut p = self.pred;
+        let mut g = g;
+        self.iter.rfold(init, |acc: Acc, x: A| if p(&x) { g(acc, x) } else { acc })
     }
 }
 
@@ -1293,13 +1843,10 @@ pub struct FilterMap<I, F> {
 
 impl<A, B, I: Iterator<Item = A>, F: FnMut(A) -> Option<B>> Iterator for FilterMap<I, F> {
     type Item = B;
+    /// core's: the inner `find_map` (so its try_fold).
     fn next(&mut self) -> Option<B> {
-        while let Some(x) = self.iter.next() {
-            if let Some(y) = (self.f)(x) {
-                return Some(y);
-            }
-        }
-        None
+        let f = &mut self.f;
+        self.iter.find_map(|x: A| f(x))
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         (0, self.iter.size_hint().1)
@@ -1312,16 +1859,44 @@ impl<A, B, I: Iterator<Item = A>, F: FnMut(A) -> Option<B>> Iterator for FilterM
             None => acc,
         })
     }
+    fn try_fold<Acc, G: FnMut(Acc, B) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let f = &mut self.f;
+        let mut g = g;
+        self.iter.try_fold(init, |acc: Acc, x: A| match f(x) {
+            Some(y) => g(acc, y),
+            None => R::__rsc_output(acc),
+        })
+    }
 }
 
 impl<A, B, I: DoubleEndedIterator<Item = A>, F: FnMut(A) -> Option<B>> DoubleEndedIterator for FilterMap<I, F> {
+    /// core's: by the inner try_rfold.
     fn next_back(&mut self) -> Option<B> {
-        while let Some(x) = self.iter.next_back() {
-            if let Some(y) = (self.f)(x) {
-                return Some(y);
-            }
+        let f = &mut self.f;
+        let r: Result<(), B> = self.iter.try_rfold((), |_: (), x: A| match f(x) {
+            Some(y) => Result::Err(y),
+            None => Result::Ok(()),
+        });
+        match r {
+            Result::Err(y) => Some(y),
+            Result::Ok(_) => None,
         }
-        None
+    }
+    fn try_rfold<Acc, G: FnMut(Acc, B) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let f = &mut self.f;
+        let mut g = g;
+        self.iter.try_rfold(init, |acc: Acc, x: A| match f(x) {
+            Some(y) => g(acc, y),
+            None => R::__rsc_output(acc),
+        })
+    }
+    fn rfold<Acc, G: FnMut(Acc, B) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut f = self.f;
+        let mut g = g;
+        self.iter.rfold(init, |acc: Acc, x: A| match f(x) {
+            Some(y) => g(acc, y),
+            None => acc,
+        })
     }
 }
 
@@ -1353,6 +1928,29 @@ impl<A, I: Iterator<Item = A>, P: FnMut(&A) -> bool> Iterator for TakeWhile<I, P
     fn size_hint(&self) -> (usize, Option<usize>) {
         if self.done { (0, Some(0)) } else { (0, self.iter.size_hint().1) }
     }
+    /// core's: the inner try_fold, stopped at the first item `pred` is
+    /// false of.
+    fn try_fold<Acc, G: FnMut(Acc, A) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        if self.done {
+            return R::__rsc_output(init);
+        }
+        let done = &mut self.done;
+        let p = &mut self.pred;
+        let mut g = g;
+        let r: Result<Acc, R> = self.iter.try_fold(init, |acc: Acc, x: A| {
+            if p(&x) {
+                g(acc, x).__rsc_branch()
+            } else {
+                *done = true;
+                Result::Err(R::__rsc_output(acc))
+            }
+        });
+        into_try(r)
+    }
+    fn fold<Acc, G: FnMut(Acc, A) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut s = self;
+        ok_fold(&mut s, init, g)
+    }
 }
 
 /// From the first item the predicate is false of; the predicate isn't
@@ -1365,17 +1963,47 @@ pub struct SkipWhile<I, P> {
 
 impl<A, I: Iterator<Item = A>, P: FnMut(&A) -> bool> Iterator for SkipWhile<I, P> {
     type Item = A;
+    /// core's: the inner `find` (so its try_fold).
     fn next(&mut self) -> Option<A> {
-        while let Some(x) = self.iter.next() {
-            if self.done || !(self.pred)(&x) {
-                self.done = true;
-                return Some(x);
+        let done = &mut self.done;
+        let p = &mut self.pred;
+        self.iter.find(|x: &A| {
+            if *done || !p(x) {
+                *done = true;
+                true
+            } else {
+                false
             }
-        }
-        None
+        })
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         (0, self.iter.size_hint().1)
+    }
+    fn try_fold<Acc, G: FnMut(Acc, A) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let mut g = g;
+        let mut acc = init;
+        if !self.done {
+            match self.next() {
+                Some(v) => match g(acc, v).__rsc_branch() {
+                    Result::Ok(c) => acc = c,
+                    Result::Err(r) => return r,
+                },
+                None => return R::__rsc_output(acc),
+            }
+        }
+        self.iter.try_fold(acc, g)
+    }
+    fn fold<Acc, G: FnMut(Acc, A) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut s = self;
+        let mut g = g;
+        let mut acc = init;
+        if !s.done {
+            match s.next() {
+                Some(v) => acc = g(acc, v),
+                None => return acc,
+            }
+        }
+        s.iter.fold(acc, g)
     }
 }
 
@@ -1474,19 +2102,16 @@ impl<A, T, I: DoubleEndedIterator<Item = A>, U: DoubleEndedIterator<Item = T>, F
 fn by_key<T, B: Ord, I: Iterator<Item = T>, F: FnMut(&T) -> B>(iter: I, f: F, max: bool) -> Option<T> {
     let mut it = iter;
     let mut f = f;
-    let mut best = match it.next() {
+    let best = match it.next() {
         Some(x) => x,
         None => return None,
     };
-    let mut bk = f(&best);
-    while let Some(x) = it.next() {
+    let bk = f(&best);
+    // core's reduce: the first by `next`, the rest by fold
+    let (_, best) = it.fold((bk, best), |m: (B, T), x: T| {
         let k = f(&x);
-        if (Ord::cmp(&bk, &k) == Ordering::Greater) != max {
-            bk = k;
-            best = x;
-        }
-    }
-    drop(it);
+        if (Ord::cmp(&m.0, &k) == Ordering::Greater) != max { (k, x) } else { m }
+    });
     Some(best)
 }
 
@@ -1521,6 +2146,35 @@ impl<B, E> RscTry<B> for Result<B, E> {
     }
     fn __rsc_output(b: B) -> Result<B, E> {
         Result::Ok(b)
+    }
+}
+
+/// core's `ControlFlow::into_try`, with Err as Break.
+fn into_try<B, R: RscTry<B>>(c: Result<B, R>) -> R {
+    match c {
+        Result::Ok(b) => R::__rsc_output(b),
+        Result::Err(r) => r,
+    }
+}
+
+/// core's fold by try_fold (NeverShortCircuit): Take's, TakeWhile's and
+/// `&mut I`'s.
+fn ok_fold<B, I: Iterator, G: FnMut(B, I::Item) -> B>(it: &mut I, init: B, g: G) -> B {
+    let mut g = g;
+    let r: Result<B, ()> = it.try_fold(init, |acc: B, x: I::Item| Result::Ok(g(acc, x)));
+    match r {
+        Result::Ok(b) => b,
+        Result::Err(_) => panic!(),
+    }
+}
+
+/// core's rfold by try_rfold (NeverShortCircuit): Skip's and `&mut I`'s.
+fn ok_rfold<B, I: DoubleEndedIterator, G: FnMut(B, I::Item) -> B>(it: &mut I, init: B, g: G) -> B {
+    let mut g = g;
+    let r: Result<B, ()> = it.try_rfold(init, |acc: B, x: I::Item| Result::Ok(g(acc, x)));
+    match r {
+        Result::Ok(b) => b,
+        Result::Err(_) => panic!(),
     }
 }
 
@@ -1884,6 +2538,41 @@ impl<A: Step> Iterator for Range<A> {
         self.start = A::from_bits(e);
         None
     }
+    /// G106: count, last, min, max and advance_by are core's, in O(1).
+    fn count(self) -> usize {
+        match A::steps_between(&self.start, &self.end).1 {
+            Some(n) => n,
+            None => panic!("count overflowed usize"),
+        }
+    }
+    fn last(self) -> Option<A> {
+        let mut s = self;
+        s.next_back()
+    }
+    fn min(self) -> Option<A>
+    where
+        A: Ord,
+    {
+        let mut s = self;
+        s.next()
+    }
+    fn max(self) -> Option<A>
+    where
+        A: Ord,
+    {
+        let mut s = self;
+        s.next_back()
+    }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        let steps = A::steps_between(&self.start, &self.end);
+        let available = match steps.1 {
+            Some(k) => k,
+            None => steps.0,
+        };
+        let taken = min_usize(available, n);
+        self.start = A::from_bits(self.start.bits() + taken as u64);
+        n - taken
+    }
 }
 
 impl<A: Step> DoubleEndedIterator for Range<A> {
@@ -1907,6 +2596,16 @@ impl<A: Step> DoubleEndedIterator for Range<A> {
         }
         self.end = A::from_bits(b);
         None
+    }
+    fn __rsc_advance_back_by(&mut self, n: usize) -> usize {
+        let steps = A::steps_between(&self.start, &self.end);
+        let available = match steps.1 {
+            Some(k) => k,
+            None => steps.0,
+        };
+        let taken = min_usize(available, n);
+        self.end = A::from_bits(self.end.bits() - taken as u64);
+        n - taken
     }
 }
 
@@ -2008,6 +2707,34 @@ impl<A: Step> Iterator for RangeInclusive<A> {
         self.start = A::from_bits(e);
         self.exhausted = true;
         if n as u64 == e - b { Some(A::from_bits(e)) } else { None }
+    }
+    /// G106: count, last, min and max are core's, in O(1).
+    fn count(self) -> usize {
+        if self.exhausted || self.start.bits() > self.end.bits() {
+            return 0;
+        }
+        match A::steps_between(&self.start, &self.end).1 {
+            Some(n) if n < usize::MAX => n + 1,
+            _ => panic!("count overflowed usize"),
+        }
+    }
+    fn last(self) -> Option<A> {
+        let mut s = self;
+        s.next_back()
+    }
+    fn min(self) -> Option<A>
+    where
+        A: Ord,
+    {
+        let mut s = self;
+        s.next()
+    }
+    fn max(self) -> Option<A>
+    where
+        A: Ord,
+    {
+        let mut s = self;
+        s.next_back()
     }
 }
 

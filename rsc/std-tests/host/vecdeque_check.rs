@@ -81,6 +81,32 @@ fn main() {
                     if step % 5 == 0 {
                         a.clear();
                         b.clear();
+                    } else if a.len() > 0 {
+                        // get_mut, IndexMut, iter_mut from both ends
+                        let i = v as usize % a.len();
+                        if let SOption::Some(x) = a.get_mut(i) {
+                            *x += 10;
+                        }
+                        if let Some(x) = b.get_mut(i) {
+                            *x += 10;
+                        }
+                        a[0] += 1;
+                        b[0] += 1;
+                        let mut it = a.iter_mut();
+                        if let SOption::Some(x) = SDe::next_back(&mut it) {
+                            *x *= 2;
+                        }
+                        while let SOption::Some(x) = it.next() {
+                            *x += 3;
+                        }
+                        let mut it = b.iter_mut();
+                        if let Some(x) = it.next_back() {
+                            *x *= 2;
+                        }
+                        for x in it {
+                            *x += 3;
+                        }
+                        assert_eq!(o(a.get_mut(a.len())).is_none(), b.get_mut(b.len()).is_none());
                     }
                 }
             }

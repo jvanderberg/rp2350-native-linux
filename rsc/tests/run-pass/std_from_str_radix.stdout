@@ -1,0 +1,5 @@
+Ok(-255) Ok(255) Err(ParseIntError { kind: PosOverflow })
+Ok(1295) Ok(511) Err(ParseIntError { kind: InvalidDigit })
+Ok(-128) Err(ParseIntError { kind: NegOverflow }) Err(ParseIntError { kind: Empty })
+Ok(18446744073709551615) Err(ParseIntError { kind: InvalidDigit }) Err(ParseIntError { kind: InvalidDigit })
+6699 -5

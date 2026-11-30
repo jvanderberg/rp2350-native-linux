@@ -160,6 +160,10 @@ impl Sema {
                 FnSrc::ClosureOnce(t) => (17, t.0, 0),
                 FnSrc::ArrayIter(t) => (19, t.0, 0),
                 FnSrc::Ctor(t, v) => (20, t.0, v),
+                FnSrc::ClosureFn(t) => (21, t.0, 0),
+                // (std has no consts)
+                FnSrc::AssocConst(_) => (0, 0, 0),
+                FnSrc::StrFn(k) => (22, 0, k as u32),
             };
             r.u(k);
             r.u(a as u64);
@@ -502,6 +506,8 @@ impl De<'_, '_> {
             17 => FnSrc::ClosureOnce(ta),
             19 => FnSrc::ArrayIter(ta),
             20 => FnSrc::Ctor(ta, b),
+            21 => FnSrc::ClosureFn(ta),
+            22 => FnSrc::StrFn(b as u8),
             _ => {
                 self.fail();
                 FnSrc::User

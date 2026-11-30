@@ -65,6 +65,9 @@ pub enum Res {
     /// of a closure (None: as its kind says), or of a type parameter by
     /// its bound's kind (`margs`: `[F, args.., Output]`).
     FnTrait(Option<crate::ty::ClosureKind>),
+    /// G82: an associated const read through its trait's declaration (a
+    /// call, `margs` its arguments: mono picks the impl's).
+    ConstFn(FnId),
 }
 
 /// An adjustment applied to an expression's value: `derefs` derefs, then
@@ -769,6 +772,18 @@ impl<'a> Ck<'a> {
                     self.t.adj[e.index()] = adj;
                     return true;
                 }
+                // G80: a closure of this body (its captures are checked
+                // with its IR: E0308 if it has any)
+                (TyKind::Closure(c, xs), TyKind::FnPtr(..)) if self.t.closures.iter().any(|x| x.id == *c) => {
+                    let (c, xs) = (*c, xs.clone());
+                    if let Some((ps, r)) = self.closure_sig(c, &xs) {
+                        let fp = self.mk(TyKind::FnPtr(ps, r));
+                        if self.unify(fp, t) {
+                            self.t.adj[e.index()] = Adjust { reify: true, ..Adjust::default() };
+                            return true;
+                        }
+                    }
+                }
                 (TyKind::FnDef(f, args), TyKind::FnPtr(..)) => {
                     let (ps, r) = self.sig_of(*f, args);
                     let fp = self.mk(TyKind::FnPtr(ps, r));
@@ -810,15 +825,9 @@ impl<'a> Ck<'a> {
                     Some(TyKind::Ref(_, i)) => Some(i),
                     _ => None,
                 });
-                // `&[1, 2]` against `&[T]`: the array's elements expect T
-                let inner = match inner.and_then(|i| self.kind_of(i)) {
-                    Some(TyKind::Slice(el)) if matches!(self.ast[x].kind, ExprKind::Array(_)) => {
-                        let v = self.inf.new_var(VarKind::Gen);
-                        let _ = el;
-                        Some(v)
-                    }
-                    _ => inner,
-                };
+                // `&[1, 2]` against `&[T]`: the array's elements are coerced
+                // to T (G89: `&[&[1, 1], &[1]]` against `&[&[i64]]`, as
+                // rustc's check_expr_array); the array unsizes after
                 let t = self.expr(x, inner);
                 if m == ast::Mutability::Mut {
                     self.mark_mut(x);
@@ -954,7 +963,8 @@ impl<'a> Ck<'a> {
                             Some(t) => self.expr_coerce(x, t),
                             None => self.expr(x, exp.or(Some(tt))),
                         };
-                        self.join(x, tt, et, target)
+                        let tail = self.ast[then].tail;
+                        self.join(x, tail, tt, et, target)
                     }
                 }
             }
@@ -1084,13 +1094,11 @@ impl<'a> Ck<'a> {
             }
             ExprKind::Array(l) => {
                 let xs: Vec<ExprId> = self.ast.list(l).to_vec();
-                let el = match exp.and_then(|t| self.kind_of(t)) {
-                    Some(TyKind::Array(t, _)) | Some(TyKind::Slice(t)) => t,
-                    _ => self.inf.new_var(VarKind::Gen),
+                let (el, known) = match exp.and_then(|t| self.kind_of(t)) {
+                    Some(TyKind::Array(t, _)) | Some(TyKind::Slice(t)) => (t, true),
+                    _ => (self.inf.new_var(VarKind::Gen), false),
                 };
-                for &x in xs.iter() {
-                    self.expr_coerce(x, el);
-                }
+                let el = self.elems(&xs, el, known);
                 self.mk(TyKind::Array(el, xs.len() as u32))
             }
             ExprKind::Repeat(x, n) => {
@@ -1108,7 +1116,7 @@ impl<'a> Ck<'a> {
                 self.mk(TyKind::Array(el, len))
             }
             ExprKind::Struct(path, fields, base) => self.struct_lit(e, path, fields, base),
-            ExprKind::Macro(m) => self.macro_expr(e, m),
+            ExprKind::Macro(m) => self.macro_expr(e, m, exp),
             // `a..b` as a value: std's `Range { start, end }` (3.2.3)
             ExprKind::Range(Some(a), Some(b), ast::RangeLimits::HalfOpen) if self.s.iter_lang[4].is_some() => {
                 let r = crate::ty::AdtId(self.s.iter_lang[4].unwrap_or(0));
@@ -1119,11 +1127,13 @@ impl<'a> Ck<'a> {
                 let Some(Def::Adt(r)) = self.s.std_item(b"iter", b"RangeInclusive", Ns::Type) else { return self.err_ty() };
                 self.range_value(a, b, exp, r)
             }
-            // `a..`, `..b`, `..` (G63): std's RangeFrom, RangeTo, RangeFull
+            // `a..`, `..b`, `..` (G63), `..=b` (G63b): std's RangeFrom,
+            // RangeTo, RangeFull, RangeToInclusive
             ExprKind::Range(a, b, lim) => {
                 let n: &[u8] = match (a, b, lim) {
                     (Some(_), None, _) => b"RangeFrom",
                     (None, Some(_), ast::RangeLimits::HalfOpen) => b"RangeTo",
+                    (None, Some(_), _) => b"RangeToInclusive",
                     (None, None, _) => b"RangeFull",
                     _ => b"",
                 };
@@ -1151,8 +1161,50 @@ impl<'a> Ck<'a> {
         }
     }
 
+    /// Array or `vec!` elements coerced to `el`. Without an expected
+    /// element type, two different fn items or closures meet at a fn
+    /// pointer (G80: rustc's CoerceMany LUB), the earlier ones reified.
+    fn elems(&mut self, xs: &[ExprId], mut el: TyId, known: bool) -> TyId {
+        for (i, &x) in xs.iter().enumerate() {
+            if known || i == 0 {
+                self.expr_coerce(x, el);
+                continue;
+            }
+            let tx = self.expr(x, Some(el));
+            match self.fn_lub(el, tx) {
+                Some(fp) => {
+                    for &y in &xs[..=i] {
+                        let ty = self.t.ty[y.index()];
+                        self.coerce(y, ty, fp);
+                    }
+                    el = fp;
+                }
+                None => {
+                    self.coerce(x, tx, el);
+                }
+            }
+        }
+        el
+    }
+
+    /// The fn pointer two different callables meet at: fn items, closures
+    /// of this body, or one a fn pointer; None if they don't.
+    fn fn_lub(&mut self, a: TyId, b: TyId) -> Option<TyId> {
+        let (a, b) = (self.sh(a), self.sh(b));
+        let item = |k: Option<TyKind>| matches!(k, Some(TyKind::FnDef(..) | TyKind::Closure(..)));
+        // (a reference to one: no; the caller's coercion says E0308)
+        if a == b || !(item(self.kind_of(a)) || item(self.kind_of(b))) {
+            return None;
+        }
+        let (ps, r) = self.fn_sig_of(a)?;
+        let (qs, s) = self.fn_sig_of(b)?;
+        let fp = self.mk(TyKind::FnPtr(ps, r));
+        let fq = self.mk(TyKind::FnPtr(qs, s));
+        self.unify(fp, fq).then_some(fp)
+    }
+
     /// The result type of two branches: either may diverge.
-    fn join(&mut self, b: ExprId, ta: TyId, tb: TyId, target: Option<TyId>) -> TyId {
+    fn join(&mut self, b: ExprId, a: Option<ExprId>, ta: TyId, tb: TyId, target: Option<TyId>) -> TyId {
         let p = self.s.p;
         if let Some(t) = target {
             if ta == p.never && tb == p.never {
@@ -1165,6 +1217,12 @@ impl<'a> Ck<'a> {
         }
         if tb == p.never {
             return ta;
+        }
+        // G80: two fn items or closures, at a fn pointer
+        if let (Some(a), Some(fp)) = (a, self.fn_lub(ta, tb)) {
+            self.coerce(a, ta, fp);
+            self.coerce(b, tb, fp);
+            return fp;
         }
         if !self.unify(ta, tb) {
             let m = cat(&["`if` and `else` have incompatible types: expected `", &self.tys(ta), "`, found `", &self.tys(tb), "`"]);
@@ -2239,6 +2297,10 @@ impl<'a> Ck<'a> {
                 }
             }
         }
+        // G80: an expected fn pointer's (rustc's deduce_sig_from_fn_ptr)
+        if let Some(TyKind::FnPtr(ps, r)) = exp.and_then(|x| self.kind_of(x)) {
+            sig = Some(alloc::vec![self.mk(TyKind::Tuple(ps)), r]);
+        }
         // its inputs normalized first, as rustc's deduce_closure_signature:
         // `F: FnMut(Self::Item)` after an adapter is still `?A` (G26c)
         if let Some(a) = &sig {
@@ -2295,10 +2357,21 @@ impl<'a> Ck<'a> {
     /// or a type parameter with an `Fn*` bound (the strongest: Fn, FnMut,
     /// FnOnce, as rustc tries them).
     fn call_fn_trait(&mut self, e: ExprId, f: ExprId, ft: TyId, args: &[ExprId]) -> Option<TyId> {
+        self.settle(ft);
         for (i, st) in self.autoderef(ft).into_iter().enumerate() {
+            let mut res = Res::None;
             let (k, ps, r) = match self.kind_of(st) {
                 Some(TyKind::Closure(c, xs)) => {
                     let (ps, r) = self.closure_sig(c, &xs)?;
+                    res = Res::FnTrait(None);
+                    (None, ps, r)
+                }
+                // G80: a fn pointer or item through references (`f: &fn(u64)
+                // -> u64`, `for f in fs.iter()`)
+                Some(TyKind::FnPtr(ps, r)) => (None, ps, r),
+                Some(TyKind::FnDef(fid, targs)) => {
+                    res = Res::Fn(fid);
+                    let (ps, r) = self.sig_of(fid, &targs);
                     (None, ps, r)
                 }
                 Some(TyKind::Param(_)) => {
@@ -2317,12 +2390,13 @@ impl<'a> Ck<'a> {
                     ta.extend_from_slice(&ps);
                     ta.push(out);
                     self.t.margs.push((e.index() as u32, ta));
+                    res = Res::FnTrait(Some(k));
                     (Some(k), ps, out)
                 }
                 _ => continue,
             };
             self.t.adj[f.index()] = Adjust { derefs: i as u8, ..Adjust::default() };
-            self.t.res[e.index()] = Res::FnTrait(k);
+            self.t.res[e.index()] = res;
             if k == Some(crate::ty::ClosureKind::FnMut) {
                 self.mark_mut(f);
             }
@@ -2540,7 +2614,7 @@ impl<'a> Ck<'a> {
                 // `&X` is copied; `&mut X` is reborrowed (`&mut *r`, two-phase)
                 let (di, ar) = if m == Mutbl::Not { (i, 0u8) } else { (i + 1, 3u8) };
                 if let Some(TyKind::Adt(a, _)) = self.kind_of(x) {
-                    let hit = self.s.methods.iter().find(|me| me.adt == a && me.name == mc.name && me.self_kind == want).map(|me| me.def);
+                    let hit = self.s.methods.iter().find(|me| me.adt == a && me.name == mc.name && me.self_kind == want && self.def_fits(me.def, x)).map(|me| me.def);
                     if let Some(Def::Fn(f)) = hit {
                         return self.method_found(e, &mc, &args, di, x, f, want, None, Some(ar));
                     }
@@ -2570,7 +2644,7 @@ impl<'a> Ck<'a> {
                 // (an associated fn without `self` is no method: the probe
                 // goes on, `W::clone(orig)` beside a Deref to a Clone type)
                 Some(TyKind::Adt(a, _)) => {
-                    let m = self.s.methods.iter().find(|m| m.adt == a && m.name == mc.name && m.self_kind != SelfKind::None).map(|m| (m.def, m.self_kind));
+                    let m = self.s.methods.iter().find(|m| m.adt == a && m.name == mc.name && m.self_kind != SelfKind::None && self.def_fits(m.def, st)).map(|m| (m.def, m.self_kind));
                     if let Some((Def::Fn(f), sk)) = m {
                         return self.method_found(e, &mc, &args, i, st, f, sk, None, None);
                     }
@@ -2613,6 +2687,22 @@ impl<'a> Ck<'a> {
                 let (decl, sk) = (it.decl, it.self_kind);
                 return self.method_found(e, &mc, &args, i, st, decl, sk, Some((tr, idx, hint)), None);
             }
+            // G90: then autoref'd, `&X` and `&mut X`: a by-value `self` of
+            // an impl for a reference (`impl Mul for &M`: `a.mul(&b)`) that
+            // holds (not std's `Iterator for &mut I` of a non-iterator)
+            for (m, ar) in [(Mutbl::Not, 1u8), (Mutbl::Mut, 2)] {
+                if self.inf.has_vars(&self.s.tcx, st) {
+                    break;
+                }
+                let rt = self.mk(TyKind::Ref(m, st));
+                let mut cands = self.trait_cands(rt, mc.name);
+                cands.retain(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind == SelfKind::Value && self.s.select(rt, c.0, &[], &self.env, self.copy).is_some());
+                if let [(tr, idx, _)] = cands[..] {
+                    let decl = self.s.traits[tr as usize].items[idx as usize].decl;
+                    let hint = cands.pop().and_then(|c| c.2);
+                    return self.method_found(e, &mc, &args, i, rt, decl, SelfKind::Value, Some((tr, idx, hint)), Some(ar));
+                }
+            }
         }
         // an array's last step: `[T]`, unsized behind the autoref (rustc's)
         if let Some(&last) = steps.last() {
@@ -2639,6 +2729,34 @@ impl<'a> Ck<'a> {
             self.err(mc.name_sp, if unknown { "E0282" } else { "E0599" }, m);
         }
         self.err_ty()
+    }
+
+    /// G105: whether inherent item `d`'s impl self type may be `st`
+    /// (`impl W<&T>` beside `impl W<&mut T>`): the impl's parameters, and
+    /// inference variables, match anything.
+    fn def_fits(&self, d: Def, st: TyId) -> bool {
+        let is = match d {
+            Def::Fn(f) => self.s.fninfo[f.0 as usize].self_ty,
+            Def::Const(c) => self.s.consts[c.0 as usize].self_ty,
+            _ => None,
+        };
+        is.is_none_or(|is| self.fits(is, st))
+    }
+
+    fn fits(&self, a: TyId, b: TyId) -> bool {
+        let b = self.inf.shallow(b);
+        if is_var(b) || a == b {
+            return true;
+        }
+        match (self.s.tcx.kind(a), self.s.tcx.kind(b)) {
+            (TyKind::Param(_), _) => true,
+            (TyKind::Adt(x, xs), TyKind::Adt(y, ys)) if x == y => xs.iter().zip(ys.iter()).all(|(&p, &q)| self.fits(p, q)),
+            (TyKind::Tuple(xs), TyKind::Tuple(ys)) => xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(&p, &q)| self.fits(p, q)),
+            (TyKind::Ref(m, x), TyKind::Ref(n, y)) | (TyKind::RawPtr(m, x), TyKind::RawPtr(n, y)) => m == n && self.fits(*x, *y),
+            (TyKind::Slice(x), TyKind::Slice(y)) => self.fits(*x, *y),
+            (TyKind::Array(x, k), TyKind::Array(y, j)) => k == j && self.fits(*x, *y),
+            _ => false,
+        }
     }
 
     /// A method `f` (inherent, or trait item `tr` declared by `f`) found
@@ -3101,6 +3219,7 @@ impl<'a> Ck<'a> {
         let target = if coerce { exp } else { None };
         let mut result: Option<TyId> = None;
         let mut all_never = true;
+        let mut bodies = Vec::new();
         for arm in arms.iter() {
             let mark = self.locals.len();
             self.pat_top(arm.pat, st, true);
@@ -3120,10 +3239,18 @@ impl<'a> Ck<'a> {
                 continue;
             }
             all_never = false;
+            bodies.push(arm.body);
             match result {
                 None => result = Some(t),
                 Some(r) => {
-                    if target.is_none() && !self.unify(r, t) {
+                    // G80: two fn items or closures, at a fn pointer
+                    if let Some(fp) = self.fn_lub(r, t).filter(|_| target.is_none()) {
+                        for &y in bodies.iter() {
+                            let ty = self.t.ty[y.index()];
+                            self.coerce(y, ty, fp);
+                        }
+                        result = Some(fp);
+                    } else if target.is_none() && !self.unify(r, t) {
                         let m = cat(&["`match` arms have incompatible types: expected `", &self.tys(r), "`, found `", &self.tys(t), "`"]);
                         self.err(self.ast[arm.body].sp, "E0308", m);
                     }
@@ -3512,17 +3639,20 @@ impl<'a> Ck<'a> {
 
     // ------------------------------------------------------------ macros
 
-    fn macro_expr(&mut self, e: ExprId, m: ast::MacroId) -> TyId {
+    fn macro_expr(&mut self, e: ExprId, m: ast::MacroId, exp: Option<TyId>) -> TyId {
         let mc = self.ast[m];
         let p = self.s.p;
         // `vec![a, b]`, `vec![x; n]`: a Vec<T> (std-lite's)
         if let (MacArgs::Exprs(_) | MacArgs::Repeat(..), Some(va)) = (mc.args, self.s.lang_vec) {
-            let el = self.inf.new_var(VarKind::Gen);
+            let known = match exp.and_then(|t| self.kind_of(t)) {
+                Some(TyKind::Adt(a, x)) if a == va => x.first().copied(),
+                _ => None,
+            };
+            let mut el = known.unwrap_or_else(|| self.inf.new_var(VarKind::Gen));
             match mc.args {
                 MacArgs::Exprs(l) => {
-                    for &x in self.ast.list(l).to_vec().iter() {
-                        self.expr_coerce(x, el);
-                    }
+                    let xs = self.ast.list(l).to_vec();
+                    el = self.elems(&xs, el, known.is_some());
                 }
                 MacArgs::Repeat(x, n) => {
                     self.expr_coerce(x, el);
@@ -4319,7 +4449,16 @@ impl<'a> Ck<'a> {
     /// Path `e` as trait item `s1` of `ty`, one of `cands`.
     fn trait_item_value(&mut self, e: ExprId, ty: TyId, s1: ast::PathSeg, cands: Vec<(u32, u32, Option<Vec<TyId>>)>) -> Option<TyId> {
         let (tr, idx, hint) = match cands.len() {
-            0 => return None,
+            // G93: str's compiler-known methods as fns (`.map(str::len)`)
+            0 => {
+                let k = [&b"len"[..], b"is_empty", b"as_bytes"].iter().position(|&n| n == self.s.sy.get(s1.name));
+                if let (Some(TyKind::Str), Some(k)) = (self.kind_of(ty), k) {
+                    let f = crate::ir::build::str_fn(self.s, k as u8);
+                    self.t.res[e.index()] = Res::Fn(f);
+                    return Some(self.mk(TyKind::FnDef(f, Vec::new())));
+                }
+                return None;
+            }
             1 => cands.into_iter().next()?,
             _ => {
                 let m = cat(&["multiple applicable items in scope: `", self.s.name(s1.name), "`"]);
@@ -4341,6 +4480,12 @@ impl<'a> Ck<'a> {
             self.err(self.ast[e].sp, "E0040", String::from("explicit use of destructor method"));
         }
         self.push_obligations(self.ast[e].sp, decl, &args);
+        if let FnSrc::AssocConst(_) = self.s.fninfo[decl.0 as usize].src {
+            self.t.res[e.index()] = Res::ConstFn(decl);
+            let r = self.sig_of(decl, &args).1;
+            self.t.margs.push((e.index() as u32, args));
+            return Some(r);
+        }
         self.t.res[e.index()] = Res::Fn(decl);
         Some(self.mk(TyKind::FnDef(decl, args)))
     }
