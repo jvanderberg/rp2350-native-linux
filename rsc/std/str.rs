@@ -1083,17 +1083,9 @@ pub trait StrExt: StrLike {
         ascii_case(s, false)
     }
 
-    /// G65: ASCII letters only; any other char is kept as it is (README's
-    /// Known differences).
-    fn to_uppercase(&self) -> String {
-        let s = self.__rsc_str();
-        ascii_case(s, true)
-    }
-
-    fn to_lowercase(&self) -> String {
-        let s = self.__rsc_str();
-        ascii_case(s, false)
-    }
+    // No to_uppercase / to_lowercase until G65's Unicode tables (rsc6/std-g65,
+    // after C's F0): an ASCII-only mapping printed "WöRLD" where rustc
+    // prints "WÖRLD" (W2), and a wrong answer is worse than E0599.
 
     fn repeat(&self, n: usize) -> String {
         let s = self.__rsc_str();
