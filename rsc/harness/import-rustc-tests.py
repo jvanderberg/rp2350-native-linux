@@ -46,10 +46,15 @@ COMMIT = "8bab26f4f68e0e26f0bb7960be334d5b520ea452"
 # borrowck and nll hold the closure borrowck tests too (closure-*,
 # *-closure-*); closures and unboxed-closures are M6's (the closures note,
 # docs/rsc-m6-closures-borrowck.md 5), and so are iterators and
-# for-loop-while (plan 3.2), for false rejects in iterator code.
-DIRS = "borrowck nll moves regions lifetimes liveness mir binding match pattern structs-enums let-else loops closures unboxed-closures iterators for-loop-while".split()
-# Their tests are M6's (closures, iterators); the rest M5's.
-M6_DIRS = ("closures/", "unboxed-closures/", "iterators/", "for-loop-while/")
+# for-loop-while (plan 3.2), for false rejects in iterator code, and
+# object-lifetime, traits/object, dyn-keyword and coercion (dyn Trait,
+# plan 3.4.12).
+DIRS = (
+    "borrowck nll moves regions lifetimes liveness mir binding match pattern structs-enums let-else loops closures unboxed-closures iterators "
+    "for-loop-while object-lifetime traits/object dyn-keyword coercion"
+).split()
+# Their tests are M6's (closures, iterators, dyn); the rest M5's.
+M6_DIRS = ("closures/", "unboxed-closures/", "iterators/", "for-loop-while/", "object-lifetime/", "traits/object/", "dyn-keyword/", "coercion/")
 T = "armv7-unknown-linux-musleabi"
 ORACLE_FLAGS = ["--edition", "2021", "--target", T, "-C", "overflow-checks=on", "-C", "debuginfo=0", "-A", "warnings"]
 
@@ -176,7 +181,7 @@ def main(argv):
     tdir = os.path.join(R, "tests", "borrowck")
     results = []
     with tempfile.TemporaryDirectory() as tmp:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as ex:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=int(os.environ.get("JOBS") or 0) or os.cpu_count() or 4) as ex:
             futs = [ex.submit(classify, p, rel, tc, tmp, rsc) for p, rel in files]
             for (p, rel), fu in zip(files, futs):
                 results.append((rel,) + fu.result())

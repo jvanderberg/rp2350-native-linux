@@ -267,7 +267,13 @@ pub fn fresh_regions(tcx: &crate::ty::Tcx, params: &[TyId], ret: TyId) -> Option
                     _ => walk(tcx, *x, count, refs, output),
                 }
             }
-            TyKind::Dyn(..) => refs.push(0),
+            // `'static` in the result; an input's a fresh one (G127: drop
+            // glue of `Vec<Box<dyn FnMut() + 'a>>`, 3.4.8)
+            TyKind::Dyn(..) if output => refs.push(0),
+            TyKind::Dyn(..) => {
+                *count += 1;
+                refs.push(*count);
+            }
             TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => walk(tcx, *x, count, refs, output),
             TyKind::Tuple(ts) => {
                 for &x in ts.iter() {

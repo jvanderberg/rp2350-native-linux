@@ -237,6 +237,8 @@ pub enum AggKind {
 pub enum NullOp {
     SizeOf,
     AlignOf,
+    /// `is_copy::<T>()`, a `bool` (codegen answers it for the instance's T).
+    IsCopy,
 }
 
 #[derive(Clone, Debug, PartialEq)]

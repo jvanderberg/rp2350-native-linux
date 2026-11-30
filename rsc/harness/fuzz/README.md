@@ -41,7 +41,10 @@ type that reaches a hand PartialEq with its own `ne` through a tuple
 for-projection, adapter-item, copied-adapter, filtermap-map, from-run,
 euclid-track-caller and zip-extra-next are fixed and retired. Still gated
 in gen.py: a wide char only as an escape (`wide-char-column`, won't fix
-for M6), and no VecDeque by value (G111). stepby-fold (G99) and
+for M6), no VecDeque by value (G111), and no zip on a chain with a
+by-value source, a skip and a printing map (`zip-skip-intoiter`, G123),
+and no take after a skip on a chain with a printing map
+(`skip-take-past-end`, G130). stepby-fold (G99) and
 rangei-count (G106) are fixed in b52272e4, lifted and retired: step_by after a
 printing map, and `count`, `last`, `nth` of an unmasked `a..=b` (`count`
 only for 8- and 16-bit types: a wider span can overflow usize, and core
@@ -237,6 +240,29 @@ into `Result<Vec<_>, _>` and `Option<Vec<_>>`, `find_map`, `try_fold`,
 `.map(Some)` and `.map(Ok::<T, E>)`, and in the prelude `-> impl
 Iterator` fns (G35), fn-parameter patterns (tuples, structs, `&(a, b)`;
 G77) and `#[cfg]` on items (target_os, target_arch, pointer width; G83).
+From 72919300 (plan 3.4), `--dyn` (implies `--m7`): a prelude of two traits
+(`DyShape` with a default, an overridden and a `where Self: Sized` method;
+`DyTagged: DyShape`), four types (a ZST, a Drop type) and helpers taking
+`&dyn`, `&mut dyn`, `&[Box<dyn>]`, `&[&dyn DyTagged]`, `T: ?Sized`, `&dyn
+Fn`, `&mut dyn FnMut`, returning `Box<dyn DyShape>` and `Box<dyn Fn>`; then
+statements: a `Vec<Box<dyn>>` pushed, iterated, bumped through
+`iter_mut`, popped, truncated, removed from, inserted into, sorted by key
+(drops of `DyLoud` through each); `&mut dyn` calls; supertrait calls; `Box<dyn
+Fn>` of a moving closure, `&dyn Fn` of one, `&mut dyn FnMut` pushing or
+accumulating; a struct of Box<dyn> fields (destructured); `Option<Box<dyn>>`
+reassigned and taken; a `Box<dyn>` reassigned. Also `sort_unstable_by` and
+`sort_unstable_by_key` (gen.py asserts 20 elements at most: past that rsc's
+tie order may differ from ipnsort's, an accepted difference).
+From b90a62a3 (G122 fixed, its entry retired): a generic ADT unsized to a
+dyn with its argument inferred (`DyWr { v: x as i32 }`), and `dyn
+Iterator<Item = u32>` (boxed from a fn, `&mut` of a local range, boxed
+adapters), used through next() and `while let`. Not generated
+(`--known-triggers` does): an adapter or consumer on a dyn Iterator
+(`rsc-unsupported-dyn-iterator-adapters`: std-lite has no Iterator for
+`Box<I: ?Sized>` or `&mut I: ?Sized`), and closure parameters left
+for the dyn Fn signature to type (`rsc-reject-dyn-fn-closure-infer`, G124:
+`|x: i64|` instead), `Box<dyn Error>` (L's 3.4.10, after G65).
+
 Not generated: VecDeque by value (`into_iter`, `for x in q`; G111): rsc's std
 has `IntoIterator` for `&VecDeque` only (`.iter().copied()` instead,
 unless `--known-triggers`).
