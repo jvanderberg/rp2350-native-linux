@@ -1127,11 +1127,13 @@ impl<'a> Ck<'a> {
                 let Some(Def::Adt(r)) = self.s.std_item(b"iter", b"RangeInclusive", Ns::Type) else { return self.err_ty() };
                 self.range_value(a, b, exp, r)
             }
-            // `a..`, `..b`, `..` (G63): std's RangeFrom, RangeTo, RangeFull
+            // `a..`, `..b`, `..` (G63), `..=b` (G63b): std's RangeFrom,
+            // RangeTo, RangeFull, RangeToInclusive
             ExprKind::Range(a, b, lim) => {
                 let n: &[u8] = match (a, b, lim) {
                     (Some(_), None, _) => b"RangeFrom",
                     (None, Some(_), ast::RangeLimits::HalfOpen) => b"RangeTo",
+                    (None, Some(_), _) => b"RangeToInclusive",
                     (None, None, _) => b"RangeFull",
                     _ => b"",
                 };

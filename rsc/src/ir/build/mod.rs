@@ -1940,7 +1940,8 @@ impl<'a> B<'a> {
             }
             // `a..b` as a value: `Range { start: a, end: b }` (3.2.3)
             ExprKind::Range(Some(a), Some(b), _) => self.range_value(dest, a, b, ty, span),
-            // `a..`, `..b`, `..` (G63): RangeFrom { start }, RangeTo { end }, RangeFull
+            // `a..`, `..b`, `..`, `..=b` (G63, G63b): RangeFrom { start },
+            // RangeTo { end }, RangeFull, RangeToInclusive { end }
             ExprKind::Range(a, b, _) => {
                 let TyKind::Adt(r, args) = self.s.tcx.kind(ty).clone() else { return };
                 let ops = a.or(b).map(|x| self.operand(x)).into_iter().collect();
