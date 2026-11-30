@@ -1378,18 +1378,14 @@ impl<'a> Ck<'a> {
     /// `shadows`), not a scan of the locals in scope (F's scaling report:
     /// quadratic in a fn's size).
     fn lookup_local(&self, name: Sym) -> Option<VarId> {
-        let h = *self.s.local_head.get(name.index())?;
-        h.checked_sub(1)
+        self.s.local_head.get(name.index() as u32)?.checked_sub(1)
     }
 
     #[inline(never)]
     fn push_local(&mut self, n: Sym, v: VarId) {
-        let (i, h) = (n.index(), &mut self.s.local_head);
-        while h.len() <= i {
-            h.push(0);
-        }
-        self.t.vars[v as usize].shadows = h[i];
-        h[i] = v + 1;
+        let i = n.index() as u32;
+        self.t.vars[v as usize].shadows = self.s.local_head.get(i).unwrap_or(0);
+        self.s.local_head.insert(i, v + 1);
         self.locals.push((n, v));
     }
 
@@ -1397,7 +1393,7 @@ impl<'a> Ck<'a> {
     fn truncate_locals(&mut self, mark: usize) {
         while self.locals.len() > mark {
             let (n, v) = self.locals.pop().unwrap();
-            self.s.local_head[n.index()] = self.t.vars[v as usize].shadows;
+            self.s.local_head.insert(n.index() as u32, self.t.vars[v as usize].shadows);
         }
     }
 

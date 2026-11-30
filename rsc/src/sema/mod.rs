@@ -369,24 +369,45 @@ impl FnSet {
     }
 }
 
-/// Trait method declarations: FnId to (trait, item). A Vec indexed by
-/// FnId (a BTreeMap's insert is ~0.7 KiB of text).
+/// Trait method declarations: FnId to (trait, item). The imported ones
+/// as std.rmeta has them, a Vec indexed by FnId (`(u32::MAX, 0)`: none);
+/// the crate's in `extra` (FnId to its index in `vals`), as the crate's
+/// FnIds come after all of std's (a BTreeMap's insert is ~0.7 KiB of text).
 #[derive(Default)]
-pub struct DeclMap(Vec<(u32, u32)>);
+pub struct DeclMap {
+    dense: Vec<(u32, u32)>,
+    extra: crate::util::IdMap,
+    vals: Vec<(u32, u32)>,
+}
 
 impl DeclMap {
     pub fn get(&self, f: &FnId) -> Option<&(u32, u32)> {
-        self.0.get(f.0 as usize).filter(|x| x.0 != u32::MAX)
+        match self.dense.get(f.0 as usize) {
+            Some(x) => Some(x).filter(|x| x.0 != u32::MAX),
+            None => self.extra.get(f.0).map(|k| &self.vals[k as usize]),
+        }
     }
     pub fn contains_key(&self, f: &FnId) -> bool {
         self.get(f).is_some()
     }
     pub fn insert(&mut self, f: FnId, v: (u32, u32)) {
-        let i = f.0 as usize;
-        if self.0.len() <= i {
-            self.0.resize(i + 1, (u32::MAX, 0));
+        if let Some(x) = self.dense.get_mut(f.0 as usize) {
+            *x = v;
+        } else if let Some(k) = self.extra.get(f.0) {
+            self.vals[k as usize] = v;
+        } else {
+            self.extra.insert(f.0, self.vals.len() as u32);
+            self.vals.push(v);
         }
-        self.0[i] = v;
+    }
+    /// The table as std.rmeta stores it: indexed by FnId, up to the last one.
+    pub fn dense(&self) -> Vec<(u32, u32)> {
+        let n = self.extra.iter().map(|x| x.0 as usize + 1).fold(self.dense.len(), usize::max);
+        (0..n).map(|i| self.get(&FnId(i as u32)).copied().unwrap_or((u32::MAX, 0))).collect()
+    }
+    /// The imported table (std.rmeta's), replacing what this held.
+    pub fn set_dense(&mut self, d: Vec<(u32, u32)>) {
+        *self = DeclMap { dense: d, ..DeclMap::default() };
     }
 }
 
@@ -583,9 +604,9 @@ pub struct Sema {
     pub p: Prims,
     pub rt: rt::Rt,
     /// String literal data by the interned symbol of its bytes.
-    strs: Vec<u32>,
+    strs: crate::util::IdMap,
     /// Symbols taken, by the interned symbol of the name.
-    syms_used: Vec<bool>,
+    syms_used: crate::util::IdMap,
     pub str_eq: Option<FnId>,
     /// `std::clone::Clone`.
     pub clone_trait: Option<u32>,
@@ -703,8 +724,8 @@ pub struct Sema {
     pub tables_scratch: typeck::Tables,
     pub infer_scratch: infer::Infer,
     /// Per symbol, the newest local of that name in scope in the body being
-    /// checked (its VarId + 1; 0: none). All 0 between bodies.
-    pub local_head: Vec<u32>,
+    /// checked (its VarId + 1; 0 or absent: none). All 0 between bodies.
+    pub local_head: crate::util::IdMap,
     /// Synthesized functions, built up to `synth_done`.
     pub synth: Vec<FnId>,
     pub synth_done: usize,
@@ -790,8 +811,8 @@ impl Sema {
                 ptr_c: TyId(0), ptr_m: TyId(0), bytes_ref: TyId(0),
             },
             rt: rt::Rt::default(),
-            strs: Vec::new(),
-            syms_used: Vec::new(),
+            strs: Default::default(),
+            syms_used: Default::default(),
             str_eq: None,
             clone_trait: None,
             default_trait: None,
@@ -845,7 +866,7 @@ impl Sema {
             ir_scratch: Default::default(),
             tables_scratch: Default::default(),
             infer_scratch: Default::default(),
-            local_head: Vec::new(),
+            local_head: Default::default(),
             synth: Vec::new(),
             synth_done: 0,
             instances: Default::default(),
@@ -1183,15 +1204,12 @@ impl Sema {
 
     /// A string literal's data, shared between identical literals.
     pub fn str_data(&mut self, bytes: &[u8]) -> DataId {
-        let s = self.sy.intern(bytes).index();
-        if s >= self.strs.len() {
-            self.strs.resize(s + 1, u32::MAX);
-        }
-        if self.strs[s] != u32::MAX {
-            return DataId(self.strs[s]);
+        let s = self.sy.intern(bytes).index() as u32;
+        if let Some(d) = self.strs.get(s) {
+            return DataId(d);
         }
         let d = self.tcx.add_data(DataDef::Bytes(bytes.to_vec()));
-        self.strs[s] = d.0;
+        self.strs.insert(s, d.0);
         d
     }
 
@@ -1200,13 +1218,10 @@ impl Sema {
         let mut name = String::from(base);
         let mut n = 2u64;
         loop {
-            let s = self.sy.intern(name.as_bytes()).index();
-            if s >= self.syms_used.len() {
-                self.syms_used.resize(s + 1, false);
-            }
+            let s = self.sy.intern(name.as_bytes()).index() as u32;
             // (a library's symbols are taken too)
-            if !self.syms_used[s] && self.tcx.fns.lib_find(&name).is_none() {
-                self.syms_used[s] = true;
+            if self.syms_used.get(s).is_none() && self.tcx.fns.lib_find(&name).is_none() {
+                self.syms_used.insert(s, 1);
                 return name;
             }
             name = cat(&[base, ".", &num(n)]);

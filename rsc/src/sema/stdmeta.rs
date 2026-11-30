@@ -294,8 +294,9 @@ impl Sema {
             }
             e.u(im.file.0 as u64);
         }
-        e.n(self.trait_decls.0.len());
-        for &(t, i) in &self.trait_decls.0 {
+        let decls = self.trait_decls.dense();
+        e.n(decls.len());
+        for &(t, i) in &decls {
             e.u(t as u64);
             e.u(i as u64);
         }
@@ -758,7 +759,7 @@ impl Sema {
             self.impls.push(ImplInfo { tr, trait_args, self_ty, generics, copy_params, bounds, methods, file, sp: Sp::default() });
         }
         let n = d.n();
-        self.trait_decls.0 = (0..n).map(|_| (d.u(), d.u())).collect();
+        self.trait_decls.set_dense((0..n).map(|_| (d.u(), d.u())).collect());
         self.set_lang_ids(core::array::from_fn(|_| d.opt()));
         self.prelude = ScopeId(d.u());
         self.fmt_result = d.ty();

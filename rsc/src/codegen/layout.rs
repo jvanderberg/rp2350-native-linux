@@ -158,12 +158,13 @@ pub fn tag_for(discrs: impl Iterator<Item = i64>) -> (u8, bool) {
     }
 }
 
-/// Layouts by type id, computed on first use. The table spans every type
-/// (std's included), but a compile lays out only a few hundred of them: a
-/// slot is a pointer (4 bytes), not a `Layout` (56).
+/// Layouts by type id, computed on first use: a compile lays out a few
+/// hundred of the many types (std's included), so a map from the TyId to
+/// the layout's index in `ls`, not a table spanning every TyId.
 #[derive(Default)]
 pub struct Layouts {
-    cache: Vec<Option<alloc::boxed::Box<Layout>>>,
+    ids: crate::util::IdMap,
+    ls: Vec<Layout>,
 }
 
 impl Layouts {
@@ -172,15 +173,22 @@ impl Layouts {
     }
 
     pub fn of(&mut self, tcx: &mut Tcx, t: TyId) -> &Layout {
-        let i = t.0 as usize;
-        if self.cache.len() <= i {
-            self.cache.resize_with(tcx.tys.len().max(i + 1), || None);
-        }
-        if self.cache[i].is_none() {
-            let l = self.compute(tcx, t);
-            self.cache[i] = Some(alloc::boxed::Box::new(l));
-        }
-        self.cache[i].as_ref().unwrap()
+        let i = match self.ids.get(t.0) {
+            Some(i) => i,
+            None => {
+                let l = self.compute(tcx, t);
+                // (compute may have laid out t itself on the way: a cycle
+                // through a pointer)
+                if let Some(i) = self.ids.get(t.0) {
+                    i
+                } else {
+                    self.ls.push(l);
+                    self.ids.insert(t.0, self.ls.len() as u32 - 1);
+                    self.ls.len() as u32 - 1
+                }
+            }
+        };
+        &self.ls[i as usize]
     }
 
     /// Size and alignment only (cheap to copy out).
