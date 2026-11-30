@@ -81,7 +81,7 @@ Areas are listed by how common their items are overall.
 | 9 | iterators | 30 | 7 | 15 | 6 | 2 |
 | 10 | closures and fn pointers | 12 | 1 | 5 | 6 | 0 |
 | 11 | Option and Result methods | 10 | 3 | 5 | 2 | 0 |
-| 12 | errors and panics | 21 | 5 | 12 | 2 | 2 |
+| 12 | errors and panics | 25 | 5 | 15 | 3 | 2 |
 | 13 | HashMap and HashSet | 16 | 5 | 9 | 2 | 0 |
 | 14 | traits and generics | 43 | 6 | 22 | 11 | 4 |
 | 15 | numbers and math | 22 | 5 | 10 | 5 | 2 |
@@ -92,7 +92,7 @@ Areas are listed by how common their items are overall.
 | 20 | macro_rules | 4 | 0 | 0 | 3 | 1 |
 | 21 | advanced | 6 | 0 | 0 | 1 | 5 |
 | 22 | unsupported by design | 7 | 0 | 2 | 4 | 1 |
-| | **Total** | **375** | **98** | **163** | **89** | **25** |
+| | **Total** | **379** | **98** | **166** | **90** | **25** |
 
 ### 1.4 The items
 
@@ -380,8 +380,12 @@ Areas are listed by how common their items are overall.
 | box_dyn_from | 2 | `?` from a user error, io::Error and ParseIntError into `Box<dyn Error>`; `format!(..).into()`; `Box<dyn Error + Send + Sync>` | Book 9.3, RBE 18.5 |
 | main_box_err | 2 | `fn main() -> Result<(), Box<dyn Error>>` that returns Err (stderr "Error: ..", exit 1) | Book 9.3 |
 | error_enum_from | 2 | an error enum implementing Error, `From` for two error types, `?` into it, `main() -> Result<(), AppError>` | RBE 18.5 |
+| io_error_new | 2 | `io::Error::new(kind, msg)` and `io::Error::other`, from an `io::Result` fn (G156) | std::io::Error |
+| main_io_result | 2 | `fn main() -> io::Result<()>` with `?`, returning an Os error (exit 1) | Book 9.3, std::io |
+| fromstr_custom_err | 2 | `impl FromStr` with a custom `Err`, `?` inside it, `s.parse::<T>()?` | std::str::FromStr |
 | expect_msg | 3 | `expect("msg")` panic message and location | Book 9.2 |
 | error_chain | 3 | an error with `source()`, walked with `while let Some(s) = e.source()`, through `Box<dyn Error>` | RBE 18.5, std::error::Error |
+| err_question_stmt | 3 | `Err(x)?;` and `None?;` as statements (G155) | older code, examples |
 | refcell_panic | 4 | `RefCell` double `borrow_mut` panic | Book 15.5 |
 | downcast | 4 | `e.downcast_ref::<T>()` and `is::<T>()` on `Box<dyn Error>` | std::error::Error |
 
@@ -607,6 +611,12 @@ and `Box<dyn Error>` chains (5, with #21). The tables here are for the
 358. The 17 join them from batch 10's run, and the old 358 stay countable
 on their own. One `--only` run on d4cd7ebe: 1 works (`hash/from_array`),
 4 compiler rejects (one, `traits/inherent_dyn`, now by design), 12 std rejects. The rows are #21, #35, #37 and #38.
+
+**Four more, after the error-idioms research** (2026-11-30), so 379 in all:
+`errors/io_error_new` (G156), `main_io_result`, `fromstr_custom_err` (rank 2)
+and `err_question_stmt` (G155, rank 3). One run each on 5e200eb0 (a borrowed
+build, outside the harness): `main_io_result` and `fromstr_custom_err` already
+work, and the other two are rejects.
 
 **No preview since batch 6.** The coordinator asks for the head only,
 under the Mac's load limit. The last preview, ddfacfec + std 13fa2e95 + sema
