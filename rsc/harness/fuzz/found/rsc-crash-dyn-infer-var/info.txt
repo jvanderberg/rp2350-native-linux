@@ -1,0 +1,17 @@
+class: rsc-crash
+signature: src/ty.rs:758 index out of bounds (rsc-host panics, no output)
+head: 72919300 (plan batch 8, 3.4 dyn Trait)
+area: sema typeck: Ck::dyn_coerce -> Sema::mentions_pending (twice) ->
+  TyCtx::kind(t) on a TyId past the table (backtrace, release build)
+
+Unsizing a value of a generic ADT whose type still has an inference
+variable crashes rsc: `let w = Wr { v: 3i32 }; let d: &dyn Sh = &w;`
+(min.rs), and every `dyn Iterator` of a std adapter or range, boxed or
+`&mut` (repro.rs: `&mut (0..3u32)` as `&mut dyn Iterator<Item = u32>`).
+Whether the impl exists, or has bounds, doesn't matter: with no impl at
+all (an E0277 program) it crashes the same way.
+
+Not affected: the type written out (`let w: Wr<i32> = ..`,
+`Wr::<u16> { .. }`, a `&Wr<u8>` parameter), and non-generic types.
+
+rustc 1.97.1: min.rs prints 7, repro.rs prints Some(0).
