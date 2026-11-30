@@ -2253,10 +2253,15 @@ pub mod btree_map {
     /// The entries `range` covers, as `lo..hi`, after alloc's checks
     /// (`set`: BTreeSet's messages; a map without a root isn't checked).
     pub(crate) fn range_span<K: Borrow<T>, V, T: Ord, R: RangeBounds<T>>(data: &[(K, V)], rooted: bool, range: &R, set: bool) -> (usize, usize) {
+        range_span_of(data, rooted, range.start_bound(), range.end_bound(), set)
+    }
+
+    /// range_span's body, by bounds: one instance per (K, V, T), not one
+    /// per range type as well (btree-mono).
+    fn range_span_of<K: Borrow<T>, V, T: Ord>(data: &[(K, V)], rooted: bool, start: Bound<&T>, end: Bound<&T>, set: bool) -> (usize, usize) {
         if !rooted {
             return (0, 0);
         }
-        let (start, end) = (range.start_bound(), range.end_bound());
         if let (Bound::Excluded(s), Bound::Excluded(e)) = (start, end) {
             if s == e {
                 if set {
@@ -2275,24 +2280,35 @@ pub mod btree_map {
                 }
             }
         }
-        span(data, range)
+        span_of(data, start, end)
     }
 
     /// The entries `range` covers, unchecked (extract_if's: none when
     /// the start is past the end).
     pub(crate) fn span<K: Borrow<T>, V, T: Ord, R: RangeBounds<T>>(data: &[(K, V)], range: &R) -> (usize, usize) {
-        let (start, end) = (range.start_bound(), range.end_bound());
+        span_of(data, range.start_bound(), range.end_bound())
+    }
+
+    /// span's body, by bounds (one instance per (K, V, T)).
+    fn span_of<K: Borrow<T>, V, T: Ord>(data: &[(K, V)], start: Bound<&T>, end: Bound<&T>) -> (usize, usize) {
         let lo = match start {
-            Bound::Included(s) => SliceExt::partition_point(data, |x: &(K, V)| x.0.borrow() < s),
-            Bound::Excluded(s) => SliceExt::partition_point(data, |x: &(K, V)| x.0.borrow() <= s),
+            Bound::Included(s) => below(data, s, false),
+            Bound::Excluded(s) => below(data, s, true),
             Bound::Unbounded => 0,
         };
         let hi = match end {
-            Bound::Included(e) => SliceExt::partition_point(data, |x: &(K, V)| x.0.borrow() <= e),
-            Bound::Excluded(e) => SliceExt::partition_point(data, |x: &(K, V)| x.0.borrow() < e),
+            Bound::Included(e) => below(data, e, true),
+            Bound::Excluded(e) => below(data, e, false),
             Bound::Unbounded => data.len(),
         };
         (lo, if hi < lo { lo } else { hi })
+    }
+
+    /// How many leading keys are `< b` (`<= b` with `or_eq`): the same
+    /// `lt`/`le` calls as a closure per case, but one partition_point
+    /// instance per (K, V, T) instead of four (btree-mono).
+    fn below<K: Borrow<T>, V, T: ?Sized + Ord>(data: &[(K, V)], b: &T, or_eq: bool) -> usize {
+        SliceExt::partition_point(data, |x: &(K, V)| if or_eq { x.0.borrow() <= b } else { x.0.borrow() < b })
     }
 
     impl<K, V> BTreeMap<K, V> {
@@ -2574,7 +2590,7 @@ pub mod btree_map {
             if self.is_empty() {
                 return BTreeMap::new();
             }
-            let at = SliceExt::partition_point(self.data.as_slice(), |e: &(K, V)| e.0.borrow() < key);
+            let at = below(self.data.as_slice(), key, false);
             BTreeMap { data: self.data.split_off(at), rooted: true }
         }
 
