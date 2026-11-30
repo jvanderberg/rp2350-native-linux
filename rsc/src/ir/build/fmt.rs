@@ -435,11 +435,13 @@ impl<'a> B<'a> {
         let rt = self.ty(TyKind::Ref(Mutbl::Not, ft));
         let r = self.to_temp(recv, rt, span);
         let g = proj(&Place::local(r), Proj::Deref);
-        let w = Operand::Copy(proj(&g, Proj::Field(0)));
         if pad {
-            let spec = Operand::Copy(proj(&g, Proj::Field(1)));
-            self.rt(RtFn::FmtStr, alloc::vec![w, spec, s], span);
+            // core's Formatter::pad: Display whatever the spec's type
+            // (inside a Debug impl it is `?`, G147)
+            let gp = self.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Copy(Place::local(r)), self.s.p.ptr_m), self.s.p.ptr_m, span);
+            self.rt(RtFn::FmtPad, alloc::vec![Operand::Move(Place::local(gp)), s], span);
         } else {
+            let w = Operand::Copy(proj(&g, Proj::Field(0)));
             self.rt(RtFn::Write, alloc::vec![w, s], span);
         }
         let rv = self.fmt_ok();
@@ -476,6 +478,23 @@ impl<'a> B<'a> {
         Operand::Move(Place::local(c))
     }
 
+    /// `&rs_spec_debug`.
+    fn spec_debug(&mut self) -> Operand {
+        let d = self.s.rt_data(RtData::SpecDebug);
+        self.c_data(d, self.s.p.ptr_c)
+    }
+
+    /// A str `v` formatted to `tgt`: as Debug (quoted) or Display
+    /// (padded). A formatter's spec is its caller's, so through one the
+    /// trait asked for decides, not the spec's type (G147).
+    fn fmt_str(&mut self, tgt: &Tgt, v: Operand, debug: bool, span: Sp) -> Local {
+        let (f, args) = match tgt {
+            Tgt::Fmtr(g) => (if debug { RtFn::FmtStrDbg } else { RtFn::FmtPad }, alloc::vec![g.clone(), v]),
+            Tgt::Sink(w, s) => (RtFn::FmtStr, alloc::vec![w.clone(), s.clone(), v]),
+        };
+        self.rt(f, args, span)
+    }
+
     /// `out` and `spec` of a formatter pointer.
     fn fmtr_parts(&mut self, g: Operand, span: Sp) -> (Operand, Operand) {
         let a = formatter_adt(self.s);
@@ -501,14 +520,10 @@ impl<'a> B<'a> {
             return self.fmt_value(tgt, pl, t, debug, ret, span);
         }
         let r = match k {
-            TyKind::Ref(_, inner) if *self.s.tcx.kind(inner) == TyKind::Str => {
-                let (w, s) = scalar(self, &tgt);
-                self.rt(RtFn::FmtStr, alloc::vec![w, s, Operand::Copy(place)], span)
-            }
+            TyKind::Ref(_, inner) if *self.s.tcx.kind(inner) == TyKind::Str => self.fmt_str(&tgt, Operand::Copy(place), debug, span),
             TyKind::Str => {
-                let (w, s) = scalar(self, &tgt);
                 let sr = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, place), p.str_ref, span);
-                self.rt(RtFn::FmtStr, alloc::vec![w, s, Operand::Move(Place::local(sr))], span)
+                self.fmt_str(&tgt, Operand::Move(Place::local(sr)), debug, span)
             }
             // G135: core's text
             TyKind::Adt(a, _) if !debug && Some(a) == self.s.fmt_error => {
@@ -542,9 +557,18 @@ impl<'a> B<'a> {
                 self.rt(f, alloc::vec![w, s, v], span)
             }
             TyKind::Bool | TyKind::Char => {
-                let (w, s) = scalar(self, &tgt);
+                let (w, mut s) = scalar(self, &tgt);
                 let v = self.rv_temp(Rvalue::Cast(CastKind::IntToInt, Operand::Copy(place), p.u32_), p.u32_, span);
-                let f = if k == TyKind::Bool { RtFn::FmtBool } else { RtFn::FmtChar };
+                let mut f = if k == TyKind::Bool { RtFn::FmtBool } else { RtFn::FmtChar };
+                // a formatter's spec is its caller's: a char's Debug or
+                // Display is the one asked for, not the spec's type (G147)
+                if k == TyKind::Char && matches!(tgt, Tgt::Fmtr(_)) {
+                    if debug {
+                        s = self.spec_debug();
+                    } else {
+                        f = RtFn::FmtCharPad;
+                    }
+                }
                 self.rt(f, alloc::vec![w, s, Operand::Move(Place::local(v))], span)
             }
             TyKind::Float(ft) => {
