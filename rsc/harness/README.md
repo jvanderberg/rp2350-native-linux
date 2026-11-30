@@ -20,9 +20,57 @@ rsc/harness/fetch-rustc-tests.sh [--volume]   # rustc's tests/ui/borrowck and te
 ```
 
 Needs: rustup with the pinned toolchain (`rust-toolchain.toml`; `run.sh`
-adds the `armv7-unknown-linux-musleabi` target to it), Docker with the
-`rp2350-native-tcc` image and the `rp2350-native-work` volume holding the
-cross tcc (`/work/tcc-cross-board`, from `tcc/`), and python3.
+adds the `armv7-unknown-linux-musleabi` target to it), python3, and either
+the native runner's tools or Docker with the `rp2350-native-tcc` image and
+the `rp2350-native-work` volume holding the cross tcc
+(`/work/tcc-cross-board`, from `tcc/`).
+
+## Native runner (no Docker)
+
+```sh
+brew install unicorn arm-none-eabi-gcc   # Debian: libunicorn-dev gcc-arm-none-eabi
+rsc/harness/native-setup.sh              # once, and after tcc's patches or armrun change
+```
+
+`native-setup.sh` builds into `NATIVE_WORK` (default
+`~/.cache/rp2350-native-work`, the volume's counterpart, shared by every
+checkout; one setup at a time, and each file renamed into place, so runs
+in other checkouts are safe): the patched tinycc as a host cross compiler
+(`tcc-cross-board/armv7m-tcc`, the board's sysroot from
+`out/atrans-sysroot.tar.gz` built in), and `bin/armrun`. From then on
+`run.sh`, `fuzz.sh`, `bench.sh`, `bench-compile.sh`, `smoke.sh`,
+`lower-link-test.sh` and `codegen-link-test.sh` run on the host
+([`runner.sh`](runner.sh); `RSC_RUNNER=docker` goes back to the
+container): [`native.sh`](native.sh) is in-container.sh's half, with the
+programs run in parallel. The link tests use the cross tcc where the
+container used the board's tcc under qemu-arm (one source, one sysroot).
+
+[`armrun`](armrun/armrun.c) takes qemu-arm's place: Unicorn (qemu's CPU
+emulator as a library) runs the static Arm programs, and armrun is the
+Linux they see: the ELF loader, the stack and auxv, the kuser helper page,
+both thread-pointer schemes (TPIDRURO for rustc's musl, the get_tls
+syscall for the board's) and the system calls static musl and std make,
+done with the host's. One thread (spawn, vfork and fork are host forks,
+as qemu-user makes them, and execve runs the host's program, or armrun
+for an Arm one); a program's signal handlers are not run (a fault or
+abort ends it, exit status 128+N, without a host crash report).
+`armrun -strace` logs the system calls, and an unsupported one says so
+on stderr. For the benchmarks, `-hist FILE` (bench.sh) and `-trace FILE`
+(bench-compile.sh) count instructions as qemu-arm -singlestep -d exec
+does, Thumb IT blocks' skipped instructions included: per function the
+counts are qemu's (the programs' totals differ by a few hundred, libc's
+start on another environment).
+
+The runtime archive: `runtime/librsrt.a` (`build.sh gcc`, the board's)
+while it is newer than the runtime's sources, else
+`runtime/build-native/librsrt.a`, which `runtime/build.sh native`
+(arm-none-eabi-gcc for the atrans gcc's target and ABI) makes in a second
+when needed. That one is never copied to `librsrt.a`: `pack-board.sh`
+ships only the atrans gcc's.
+
+Still in a container: `runtime/build.sh gcc` (the board's librsrt.a: the
+atrans gcc is a Linux program), `fetch-rustc-tests.sh --volume`, and the
+Buildroot builds that make the sysroot tarball.
 
 ## The oracle
 
