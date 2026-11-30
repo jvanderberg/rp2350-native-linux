@@ -1140,7 +1140,11 @@ impl Sema {
             let ti = &self.traits[tr as usize];
             if k >= (ti.declared + ti.own_assoc) as usize {
                 for s in ti.supers.iter() {
-                    if let (Some(j), TyKind::Param(0)) = (s.args.iter().position(|&a| *self.kind(a) == TyKind::Param(1 + k as u32)), self.kind(s.ty)) {
+                    // (Self's, or a parameter's: G102's `S: Cat` in `Tr<S>`)
+                    if let (Some(j), &TyKind::Param(i)) = (s.args.iter().position(|&a| *self.kind(a) == TyKind::Param(1 + k as u32)), self.kind(s.ty)) {
+                        if i > ti.declared {
+                            continue;
+                        }
                         (tr, k) = (s.tr, j);
                         continue 'up;
                     }
@@ -1836,11 +1840,9 @@ impl Sema {
             self.unsupported(file, item.sp, "an `unsafe` or `auto` trait");
         }
         let self_t = self.ty(TyKind::Param(0));
-        let (mut tsc, n, tcopy, tbounds) = self.type_params(ast, td.generics, sc, 1, Some(self_t), true, file);
-        let written = ast.list(ast.generics(td.generics).params).iter().filter(|g| matches!(g.kind, ast::GenericParamKind::Type(..))).count() as u32;
-        if n != written {
-            self.unsupported(file, item.sp, "a bound with an associated type on a trait's parameter");
-        }
+        let ae = self.assoc_env.len();
+        let (mut tsc, n0, mut tcopy, mut tbounds) = self.type_params(ast, td.generics, sc, 1, Some(self_t), true, file);
+        let n = ast.list(ast.generics(td.generics).params).iter().filter(|g| matches!(g.kind, ast::GenericParamKind::Type(..))).count() as u32;
         self.traits[t as usize].declared = n;
         self.traits[t as usize].generics = n;
         // its associated types: `Param(1 + n + k)`, `Self::Name` here
@@ -1858,11 +1860,37 @@ impl Sema {
             }
         }
         let own = assoc.len() as u32;
+        // G102: the parameters' bounds' associated types (`S: Cat`'s
+        // `S::Output`), after the own ones: inherited, each impl's from
+        // its argument's impl (fill_inherited), as a supertrait's
+        let mut moved = Vec::new();
+        if n0 > n {
+            let map: Vec<TyId> = (0..1 + n0).map(|i| self.ty(TyKind::Param(if i > n { i + own } else { i }))).collect();
+            for e in self.assoc_env[ae..].iter_mut() {
+                if let TyKind::Param(i) = *self.tcx.kind(e.3) {
+                    if i > n && i <= n0 {
+                        assoc.push(e.2);
+                        e.3 = map[i as usize];
+                    }
+                }
+            }
+            for b in tbounds.iter_mut() {
+                b.ty = self.tcx.subst(b.ty, &map);
+                for a in b.args.iter_mut() {
+                    *a = self.tcx.subst(*a, &map);
+                }
+                if b.args.iter().any(|&a| matches!(*self.tcx.kind(a), TyKind::Param(i) if i > n + own)) {
+                    moved.push(b.clone());
+                }
+            }
+            let hi = !0u64 << (n + 1).min(63);
+            tcopy = tcopy & !hi | (tcopy & hi).checked_shl(own).unwrap_or(0);
+        }
         if tsc == sc && own > 0 {
             let m = self.module_of(sc);
             tsc = self.new_scope(Some(sc), m);
         }
-        for (k, &a) in assoc.iter().enumerate() {
+        for (k, &a) in assoc.iter().enumerate().take(own as usize) {
             let p = self.ty(TyKind::Param(1 + n + k as u32));
             self.assoc_env.push((tsc, self_t, a, p));
         }
@@ -1875,7 +1903,7 @@ impl Sema {
             }
             i += 1;
         }
-        let mut supers = Vec::new();
+        let mut supers = moved;
         let mut scopy = self.param_bounds(ast, td.supertraits, self_t, tsc, Some(self_t), file, item.sp, &mut supers);
         // `trait Step: Copy`: a supertrait bound too (`T: Step` copies)
         if scopy & 1 != 0 {

@@ -2687,3 +2687,13 @@ fn bound_fixed_param_cands() {
     assert!(codes(src).is_empty(), "{:?}", codes(src));
 }
 
+/// G102: a trait's parameter's bound's associated type (`S::Output` of
+/// `trait T<S: Cat>`): each impl's from its argument's impl; a generic
+/// body's the same as its own `S: Cat`'s.
+#[test]
+fn trait_param_projection() {
+    let src = "trait Cat { type Output; fn cat(&self) -> Self::Output; }\nimpl Cat for u8 { type Output = u16; fn cat(&self) -> u16 { 1 } }\ntrait T<S: Cat> { fn concat(&self) -> S::Output; }\nstruct Q;\nimpl T<u8> for Q { fn concat(&self) -> u16 { 7 } }\nfn g<X: T<S>, S: Cat>(x: &X) -> S::Output { x.concat() }\nfn h<S: Cat, X: T<S>>(x: &X, s: &S) -> S::Output { if true { x.concat() } else { s.cat() } }\nfn main() { let a: u16 = Q.concat(); let b: u16 = g::<Q, u8>(&Q); let c: u16 = h(&Q, &1u8); }";
+    assert!(codes(src).is_empty(), "{:?}", codes(src));
+    // (then E0053: the unknown Output is `()`)
+    assert_eq!(codes("trait Cat { type Output; }\ntrait T<S: Cat> { fn concat(&self) -> S::Output; }\nstruct Q;\nimpl T<i32> for Q { fn concat(&self) -> u16 { 7 } }\nfn main() {}")[0], "E0277");
+}
