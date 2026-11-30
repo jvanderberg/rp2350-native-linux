@@ -26,7 +26,9 @@ import subprocess
 import sys
 
 SEGS = ["before", "strings", "files", "closures", "tys", "adts", "adt_regions", "fns", "data", "lang", "sema+rest"]
-SECTION = "rsc::meta::rmeta::Rmeta<rsc::meta::rmeta::Owned>>::section"
+# Rmeta::section, whatever Rmeta is generic over (Owned once, now
+# Box<dyn Pread>): a name in the map, its spaces as `_`.
+SECTION = re.compile(r"rsc::meta::rmeta::Rmeta<[^|]*>>::section(?:\||$)")
 
 
 def category(n):
@@ -75,7 +77,7 @@ def cmd_attr(mp):
     ends = [int(r[1]) for r in rows]
     cats = [r[2] for r in rows]
     names = [r[3] for r in rows]
-    mark = next((r[0] for r in rows if SECTION in r[3]), None)
+    mark = next((r[0] for r in rows if SECTION.search(r[3])), None)
     mark = "%08x" % int(mark) if mark else None
     cache = {}
     bycat = collections.Counter()

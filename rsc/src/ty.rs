@@ -112,6 +112,12 @@ pub enum TyKind {
     /// ZST. Its region slots are its upvar types' slots, in order, as a
     /// tuple's. No `Drop` impl: its drop glue is the tuple's.
     Closure(ClosureId, Vec<TyId>),
+    /// `dyn Trait` (contract 3.4.1): the principal trait's id and its full
+    /// argument list in that trait's own layout (the declared parameters,
+    /// then its associated types, its supertraits' inherited ones
+    /// included). Unsized, like `str`: it appears behind `&`, `&mut`,
+    /// `*const`, `*mut` and Box, which are then (data, vtable) pairs.
+    Dyn(u32, Vec<TyId>),
 }
 
 /// How a closure may be called, from its body (rustc's closure kind
@@ -352,6 +358,11 @@ pub enum DataDef {
     /// `&'static ty`; a use of the static is the place `*_t` (rustc's
     /// `*&STATIC`).
     Static { ty: TyId, val: DataVal },
+    /// The vtable of `ty` as a `dyn` (contract 3.4.5): `{drop, size,
+    /// align, methods…}` in `.rodata`, local to each object. `methods`
+    /// are the concrete fns in 3.4.3's order; None (a method a vtable
+    /// can't call) is emitted as 0.
+    Vtable { ty: TyId, methods: Vec<Option<FnId>> },
 }
 
 /// The value of a `static` (DataDef::Static), by its type's structure.
@@ -381,12 +392,37 @@ pub enum DataVal {
 pub struct SourceFile {
     /// The path as given on the command line (rustc prints it that way).
     pub name: String,
-    /// Byte offset of the start of each line.
+    /// Byte offset of the start of each line (empty for a library file
+    /// whose table stays in its .rmeta: `lib`).
     pub line_starts: Vec<u32>,
     /// Byte offset of each continuation byte of a multi-byte char, so
     /// that a column (in chars) needn't count its line (empty for a
     /// file without its source, an imported one).
     pub cont: Vec<u32>,
+    /// A library file's line starts, read when asked ([`Self::line_of`]):
+    /// std's 29 files' tables are ~38 KiB, and a compile asks for a few
+    /// panic locations in them.
+    pub lib: Option<LibLines>,
+}
+
+/// Reads a library file's line table (its record (offset, length) in the
+/// library's files section): [`SourceFile::line_of`] (line 0 at 0 if the
+/// read fails).
+pub trait LazyLines {
+    fn line_of(&self, off: u32, len: u32, at: u32) -> (u32, u32);
+}
+
+#[derive(Clone)]
+pub struct LibLines {
+    pub src: alloc::rc::Rc<dyn LazyLines>,
+    pub off: u32,
+    pub len: u32,
+}
+
+impl core::fmt::Debug for LibLines {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(f, "LibLines({}, {})", self.off, self.len)
+    }
 }
 
 impl SourceFile {
@@ -400,7 +436,20 @@ impl SourceFile {
                 cont.push(i as u32);
             }
         }
-        SourceFile { name, line_starts, cont }
+        SourceFile { name, line_starts, cont, lib: None }
+    }
+
+    /// The 0-based line holding byte `at`, and the offset it starts at.
+    pub fn line_of(&self, at: u32) -> (u32, u32) {
+        let ls = &self.line_starts;
+        if let (Some(l), true) = (&self.lib, ls.is_empty()) {
+            return l.src.line_of(l.off, l.len, at);
+        }
+        let i = match ls.binary_search(&at) {
+            Ok(i) => i,
+            Err(i) => i.max(1) - 1,
+        };
+        (i as u32, ls.get(i).copied().unwrap_or(0))
     }
     /// 1-based line and column (columns count chars, as rustc's do;
     /// `src` is the file's source, which `new` was given).
@@ -726,7 +775,7 @@ impl Tcx {
             }
             TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Never => true,
             TyKind::Ref(Mutbl::Not, _) | TyKind::RawPtr(..) | TyKind::FnDef(..) | TyKind::FnPtr(..) => true,
-            TyKind::Ref(Mutbl::Mut, _) | TyKind::Str | TyKind::Slice(_) => false,
+            TyKind::Ref(Mutbl::Mut, _) | TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..) => false,
             TyKind::Tuple(ts) => ts.iter().all(|&x| self.copy(x, cp)),
             TyKind::Array(x, _) => self.copy(*x, cp),
             TyKind::Adt(a, xs) => self.adt(*a).is_copy && xs.iter().all(|&x| self.copy(x, cp)),

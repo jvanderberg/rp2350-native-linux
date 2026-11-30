@@ -1890,25 +1890,33 @@ fn mulo_from_rsrt() {
     }
 }
 
-/// dyn's codegen pieces (docs/rsc-m6-dyn-codegen.md) through their test
-/// hooks, until the IR can say `dyn` (contract 3.4): `trait Shape { fn
-/// area(&self) -> i32; fn scale(&mut self, k: i32); }` for `Sq(i32)` (with
-/// drop glue), `Rect(i32, i32)` (none) and `Unit` (a ZST with glue).
-/// Vtables in .rodata, `&dyn Shape` as two words (typed `&[u8]` here),
-/// virtual calls (`ldr` from the vtable, `blx`), fat pointers in an
-/// array, and `Box<dyn Shape>` dropped through the vtable's drop and size
-/// (rsrt's `rs_box_dyn_drop`). The LIR only; linked and run by
-/// lower-link-test.sh.
+/// dyn in codegen (contract 3.4), from hand-built IR until sema makes it:
+/// `trait Shape { fn area(&self) -> i32; fn scale(&mut self, k: i32); }`
+/// for `Sq(i32)` (with drop glue), `Rect(i32, i32)` (none) and `Unit` (a
+/// ZST with glue). `DataDef::Vtable`s in .rodata, `&dyn Shape` as two
+/// words, `Callee::Virtual` (`ldr` from the vtable, `blx`), fat pointers
+/// in an array, and `Box<dyn Shape>` called through `&*b` and dropped
+/// through the vtable's drop and size (rsrt's `rs_box_dyn_drop`). Both
+/// lowerings; linked and run by lower-link-test.sh.
 #[test]
 fn dyn_program() {
-    use super::lower::TestDyn;
-    use super::testutil::Elf;
     let mut c = Crate::new("fn main() {}\n");
     let (unit, u8t, i32t, us) = (c.unit(), c.int(IntTy::U8), c.int(IntTy::I32), c.int(IntTy::Usize));
     let fi32 = c.fmt_i32;
     let pu8 = c.ptr_u8();
-    let sl = c.tcx.intern(TyKind::Slice(u8t));
-    let fat = c.tcx.intern(TyKind::Ref(Mutbl::Not, sl));
+    let _ = u8t;
+    let dy = c.tcx.intern(TyKind::Dyn(0, alloc::vec![]));
+    let fat = c.tcx.intern(TyKind::Ref(Mutbl::Not, dy));
+    let rawdy = c.tcx.intern(TyKind::RawPtr(Mutbl::Mut, dy));
+    // std's Box: { ptr: *mut T }
+    let p0 = c.tcx.intern(TyKind::Param(0));
+    let raw0 = c.tcx.intern(TyKind::RawPtr(Mutbl::Mut, p0));
+    let bn = c.sym("Box");
+    let bv = VariantDef { name: bn, fields: alloc::vec![FieldDef { name: Some(c.sym("ptr")), ty: raw0 }], discr: 0 };
+    c.tcx.adts.push(AdtDef { name: bn, kind: AdtKind::Struct, variants: alloc::vec![bv], is_copy: false, has_drop: false, drop_fn: None, span: Sp::default(), file: crate::diag::FileId(0), generics: 1 });
+    let boxa = AdtId(c.tcx.adts.len() as u32 - 1);
+    c.tcx.lang.boxed = Some(boxa);
+    let boxdy = c.tcx.intern(TyKind::Adt(boxa, alloc::vec![dy]));
     let sq = c.adt("Sq", AdtKind::Struct, &[(0, &[i32t])]);
     let rect = c.adt("Rect", AdtKind::Struct, &[(0, &[i32t, i32t])]);
     let zt = c.adt("Unit", AdtKind::Struct, &[(0, &[])]);
@@ -1942,8 +1950,8 @@ fn dyn_program() {
         }
         f.ret(b);
         f.finish(&mut c);
-        let d = c.tcx.add_data(DataDef::Extern(alloc::format!("rs.test.vt.{name}")));
-        vts.push((d, t, alloc::vec![Some(area), Some(scale)]));
+        let _ = name;
+        vts.push(c.tcx.add_data(DataDef::Vtable { ty: t, methods: alloc::vec![Some(area), Some(scale)] }));
     }
     // drop glue: Sq's prints "drop sq N", Unit's "drop unit"
     let msq = refs(&mut c, Mutbl::Mut, sq);
@@ -1964,25 +1972,25 @@ fn dyn_program() {
     let mut glue = alloc::vec![(sq, gsq), (zt, gz)];
     glue.sort_by_key(|g| g.0);
     c.tcx.drop_glue = glue;
-    // the hooks: virtual calls of methods 0 and 1, and Box<dyn> drop
-    let v_area = c.ext_fn("rs.test.vcall.area", &[fat], i32t, false);
-    let v_scale = c.ext_fn("rs.test.vcall.scale", &[fat, i32t], unit, false);
-    let v_drop = c.ext_fn("rs.test.boxdrop", &[fat], unit, false);
+    // the virtual calls: slots 0 and 1 (the declaration is borrowck's)
+    let v_area = Callee::Virtual(0, FnId(0));
+    let v_scale = Callee::Virtual(1, FnId(0));
     let alloc_f = c.ext_fn("rs_alloc", &[us, us], pu8, false);
 
     let main = c.local_fn("main", &[], unit);
     let mut f = Fb::new(&c, main);
     let mut b = f.bb();
-    let vt = |c: &mut Crate, k: usize| c.data_addr(vts[k].0);
-    let mk = |f: &mut Fb, c: &mut Crate, b: Bb, data: Operand, k: usize| {
-        let x = f.tmp(fat);
+    let vt = |c: &mut Crate, k: usize| c.data_addr(vts[k]);
+    let mk_as = |f: &mut Fb, c: &mut Crate, b: Bb, data: Operand, k: usize, t: TyId| {
+        let x = f.tmp(t);
         let v = vt(c, k);
-        f.set(b, pl(x), Rvalue::Aggregate(AggKind::FatPtr(fat), alloc::vec![data, v]));
+        f.set(b, pl(x), Rvalue::Aggregate(AggKind::FatPtr(t), alloc::vec![data, v]));
         x
     };
+    let mk = |f: &mut Fb, c: &mut Crate, b: Bb, data: Operand, k: usize| mk_as(f, c, b, data, k, fat);
     let area = |f: &mut Fb, c: &mut Crate, b: Bb, x: Local| {
         let r = f.tmp(i32t);
-        let b = f.call(b, Callee::Fn(v_area), alloc::vec![cp(x)], pl(r));
+        let b = f.call(b, v_area.clone(), alloc::vec![cp(x)], pl(r));
         f.print_with(c, b, fi32, cp(r))
     };
     // Sq(3): area, scale by 2, area, and the field itself
@@ -1993,7 +2001,7 @@ fn dyn_program() {
     let xs = mk(&mut f, &mut c, b, mv(rs), 0);
     b = area(&mut f, &mut c, b, xs);
     let u = f.tmp(unit);
-    b = f.call(b, Callee::Fn(v_scale), alloc::vec![cp(xs), ci(i32t, 2)], pl(u));
+    b = f.call(b, v_scale.clone(), alloc::vec![cp(xs), ci(i32t, 2)], pl(u));
     b = area(&mut f, &mut c, b, xs);
     b = f.print_with(&mut c, b, fi32, Operand::Copy(field(s, 0)));
     // Rect(4, 5), and the ZST
@@ -2018,7 +2026,7 @@ fn dyn_program() {
     for k in 0..3 {
         f.set(b, pl(i), Rvalue::Use(ci(us, k)));
         f.set(b, pl(e), Rvalue::Use(Operand::Copy(Place { local: arr, proj: alloc::vec![Proj::Index(i)] })));
-        b = f.call(b, Callee::Fn(v_area), alloc::vec![cp(e)], pl(a));
+        b = f.call(b, v_area.clone(), alloc::vec![cp(e)], pl(a));
         f.set(b, pl(sum), Rvalue::BinOp(BinOp::Add, cp(sum), cp(a)));
     }
     b = f.print_with(&mut c, b, fi32, cp(sum));
@@ -2032,10 +2040,16 @@ fn dyn_program() {
         for (j, &v) in vals.iter().enumerate() {
             f.set(b, deref(q, &[Proj::Field(j as u32)]), Rvalue::Use(ci(i32t, v)));
         }
-        let x = mk(&mut f, &mut c, b, cp(p), k);
-        b = area(&mut f, &mut c, b, x);
-        let u = f.tmp(unit);
-        b = f.call(b, Callee::Fn(v_drop), alloc::vec![mv(x)], pl(u));
+        // bx = Box { ptr: FatPtr(*mut dyn)[p, vt] }; area(&*bx); drop(bx)
+        let x = mk_as(&mut f, &mut c, b, cp(p), k, rawdy);
+        let bx = f.tmp(boxdy);
+        f.set(b, field(bx, 0), Rvalue::Use(mv(x)));
+        let rb = f.tmp(fat);
+        f.set(b, pl(rb), Rvalue::Ref(BorrowKind::Shared, Place { local: bx, proj: alloc::vec![Proj::Deref] }));
+        b = area(&mut f, &mut c, b, rb);
+        let nb = f.bb();
+        f.term(b, TermKind::Drop { place: pl(bx), target: nb }, Sp::default());
+        b = nb;
     }
     b = f.print(&mut c, b, "end\n");
     f.ret(b);
@@ -2043,18 +2057,23 @@ fn dyn_program() {
     c.entry(main);
 
     let src = c.src.clone();
-    let mut s = Session::new(&CgOpts { regalloc: true, lib: false });
-    s.test_dyn = TestDyn { vtables: vts, vcalls: alloc::vec![(v_area, 0), (v_scale, 1)], box_drop: Some(v_drop) };
-    for b in core::mem::take(&mut c.bodies) {
-        s.add_body(&mut c.tcx, &b, &[&src]).unwrap();
+    let bodies = core::mem::take(&mut c.bodies);
+    // both lowerings: the LIR (dyn) and v0 (dyn-ra0)
+    for &ra in LOWERINGS {
+        dyn_check(&mut c, &bodies, &src, ra);
+    }
+}
+
+fn dyn_check(c: &mut Crate, bodies: &[crate::ir::Body], src: &[u8], ra: bool) {
+    use super::testutil::Elf;
+    let mut s = Session::new(&CgOpts { regalloc: ra, lib: false });
+    for b in bodies {
+        s.add_body(&mut c.tcx, b, &[src]).unwrap();
     }
     let (obj, st) = s.finish(&mut c.tcx).unwrap();
-    assert_eq!(st.lir_functions, st.functions, "dyn: every body through the LIR");
+    assert_eq!(st.lir_functions, if ra { st.functions } else { 0 }, "dyn: every body through the lowering asked for");
     let e = Elf::parse(&obj);
-    // the hooks leave no symbol; the vtables' words: Rect's size 8, align 4
-    for n in ["rs.test.vcall.area", "rs.test.vcall.scale", "rs.test.boxdrop", "rs.test.vt.sq"] {
-        assert_eq!(e.sym_info(n), None, "{n}");
-    }
+    // the vtables' words: Rect's size 8, align 4
     assert_eq!(e.sym_info("rs_box_dyn_drop").map(|(sh, i)| (sh, i >> 4)), Some((0, 1)));
     let ro = e.section(".rodata");
     let w = |v: [u32; 5]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
@@ -2064,9 +2083,10 @@ fn dyn_program() {
     assert!(text.chunks(2).any(|h| h.len() == 2 && h[1] == 0x47 && h[0] & 0x87 == 0x80), "no blx");
     if let Some(d) = std::env::var_os("RSC_LOWER_OUT").map(std::path::PathBuf::from) {
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("dyn.o"), &obj).unwrap();
-        std::fs::write(d.join("dyn.stdout"), "9\n36\n6\n20\n7\n63\n25\ndrop sq 5\n6\n7\ndrop unit\nend\n").unwrap();
-        std::fs::write(d.join("dyn.status"), "0\n").unwrap();
-        std::fs::write(d.join("dyn.loc"), "").unwrap();
+        let n = if ra { "dyn" } else { "dyn-ra0" };
+        std::fs::write(d.join(alloc::format!("{n}.o")), &obj).unwrap();
+        std::fs::write(d.join(alloc::format!("{n}.stdout")), "9\n36\n6\n20\n7\n63\n25\ndrop sq 5\n6\n7\ndrop unit\nend\n").unwrap();
+        std::fs::write(d.join(alloc::format!("{n}.status")), "0\n").unwrap();
+        std::fs::write(d.join(alloc::format!("{n}.loc")), "").unwrap();
     }
 }

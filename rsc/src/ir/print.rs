@@ -61,6 +61,11 @@ impl<'a> Printer<'a> {
             return;
         }
         match self.tcx.kind(t).clone() {
+            TyKind::Dyn(tr, args) => {
+                self.s("dyn #");
+                self.s(&num(tr as u64));
+                self.targs(&args);
+            }
             TyKind::Bool => self.s("bool"),
             TyKind::Char => self.s("char"),
             TyKind::Int(i) => self.s(int_name(i)),
@@ -311,6 +316,13 @@ impl<'a> Printer<'a> {
         self.s("const ");
         let k = self.tcx.kind(c.ty).clone();
         match &c.kind {
+            ConstKind::Vtable(t, d) => {
+                self.s("vtable(");
+                self.ty(*t);
+                self.s(" as ");
+                self.ty(*d);
+                self.s(")");
+            }
             ConstKind::Int(v) => match k {
                 TyKind::Bool => self.s(if *v != 0 { "true" } else { "false" }),
                 TyKind::Char => {
@@ -403,6 +415,10 @@ impl<'a> Printer<'a> {
 
     fn data(&mut self, d: DataId) {
         match self.tcx.data[d.0 as usize].clone() {
+            DataDef::Vtable { ty, .. } => {
+                self.s("vtable of ");
+                self.ty(ty);
+            }
             DataDef::Bytes(bs) => {
                 self.s("\"");
                 for &c in bs.iter() {
@@ -788,6 +804,13 @@ impl<'a> Printer<'a> {
                 let sym = self.tcx.func(*f).symbol.clone();
                 self.s(&sym);
                 self.targs(targs);
+            }
+            Callee::Virtual(k, f) => {
+                self.s("virtual ");
+                let sym = self.tcx.func(*f).symbol.clone();
+                self.s(&sym);
+                self.s("#");
+                self.s(&num(*k as u64));
             }
         }
     }
