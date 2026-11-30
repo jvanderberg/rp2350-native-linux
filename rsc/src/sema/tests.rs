@@ -2757,6 +2757,18 @@ fn coherence_unified_bounds() {
     assert!(codes(boxed).is_empty(), "{:?}", codes(boxed));
 }
 
+/// G137: `<Bx<dyn Src<Out = u32>> as Src>::Out` through `type Out =
+/// I::Out` is the dyn's own `Out` (no E0282); used where `Out = i64` is
+/// needed, still an error.
+#[test]
+fn dyn_bound_projection() {
+    let base = "trait Src { type Out; fn get(&mut self) -> Option<Self::Out>; }\nstruct Bx<T: ?Sized>(Box<T>);\nimpl<I: Src + ?Sized> Src for Bx<I> { type Out = I::Out; fn get(&mut self) -> Option<I::Out> { self.0.get() } }\n";
+    let ok = std::format!("{base}fn f(b: &mut Bx<dyn Src<Out = u32>>) {{ let x = b.get(); let _: Option<u32> = x; }}\nfn main() {{}}");
+    assert!(codes(&ok).is_empty(), "{:?}", codes(&ok));
+    let bad = std::format!("{base}fn f(b: &mut Bx<dyn Src<Out = u32>>) -> Option<i64> {{ b.get() }}\nfn main() {{}}");
+    assert!(!codes(&bad).is_empty());
+}
+
 /// `&mut Vec<{integer}>: IntoIterator` beside std's blanket impl for an
 /// Iterator: `impl Iterator for &mut I` needs `Vec<_>: Iterator`, which
 /// fails, so the blanket impl is no candidate (rustc's nested evaluation;
