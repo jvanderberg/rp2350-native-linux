@@ -1313,6 +1313,17 @@ impl<T: Copy> SliceCopyExt<T> for [T] {
     }
 }
 
+/// G173: core's `slice::from_raw_parts` (no ub checks: rustc's are
+/// debug-assertion only).
+pub unsafe fn from_raw_parts<'a, T>(data: *const T, len: usize) -> &'a [T] {
+    slice_from_raw_parts(data, len)
+}
+
+/// G173: core's `slice::from_raw_parts_mut`.
+pub unsafe fn from_raw_parts_mut<'a, T>(data: *mut T, len: usize) -> &'a mut [T] {
+    slice_from_raw_parts_mut(data, len)
+}
+
 /// G188: core's `[T; N]::as_slice` and `as_mut_slice` (inherent there;
 /// an extension trait here, in the prelude).
 pub trait ArrayExt<T> {
@@ -1464,7 +1475,7 @@ impl<T: Ord> SliceOrdExt<T> for [T] {
     }
 }
 
-// ---- G70: AsRef and AsMut (core's for [T]; [T; N]'s wait on G3) ----
+// ---- G70: AsRef and AsMut (core's for [T] and, G161, [T; N]) ----
 
 impl<T> super::convert::AsRef<[T]> for [T] {
     fn as_ref(&self) -> &[T] {
@@ -1473,6 +1484,18 @@ impl<T> super::convert::AsRef<[T]> for [T] {
 }
 
 impl<T> super::convert::AsMut<[T]> for [T] {
+    fn as_mut(&mut self) -> &mut [T] {
+        self
+    }
+}
+
+impl<T, const N: usize> super::convert::AsRef<[T]> for [T; N] {
+    fn as_ref(&self) -> &[T] {
+        self
+    }
+}
+
+impl<T, const N: usize> super::convert::AsMut<[T]> for [T; N] {
     fn as_mut(&mut self) -> &mut [T] {
         self
     }
