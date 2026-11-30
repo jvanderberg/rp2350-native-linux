@@ -199,8 +199,10 @@ helper isn't needed. Rc<dyn> is not in M6 (plan 3.5's Rc is for sized T).
   args)` in the types section; `Callee::Virtual(k, decl)` and
   `ConstKind::Vtable(ty, dyn)` in body blobs (a generic body keeps a
   `Vtable` const until mono); `DataDef::Vtable` in the data section, for
-  std's own concrete vtables. One FORMAT bump, the next free number at
-  merge.
+  std's own concrete vtables. No FORMAT bump: no existing encoding
+  changes, and BUILD_ID already ties std.rmeta to its compiler (C,
+  367ca66c: type tag 16, data tag 5, const kind 7, a virtual callee as
+  `(decl + 1) << 2 | 1`).
 - The `Dyn` type tag carries the trait id as is: std's traits are imported
   before the crate's own items, so a std trait's id is the writer's (the
   same rule as the lang ids). A crate's own `.rmeta` with dyn types is past
@@ -208,7 +210,9 @@ helper isn't needed. Rc<dyn> is not in M6 (plan 3.5's Rc is for sized T).
 
 ## 3.4.11 Cost
 
-Budget: **S 4.5 KB, C 1.2 KB** of board text (C's: the layout arm, the
+Budget: **S 4.5 KB, C 1.2 KB** of board text, plus the shared variants
+(C's 367ca66c, +1.9 KB: an arm in every match over the four enums),
+counted against the plan (C's: the layout arm, the
 `Callee::Virtual` LIR and v0 arms, `DataDef::Vtable` declared, the
 `Box<dyn>` drop arm in both lowerings, the four `.rmeta` tags). S's
 estimate:
