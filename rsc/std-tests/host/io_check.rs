@@ -440,6 +440,42 @@ fn main() {
     };
     assert_eq!(a, std::env::args().collect::<Vec<_>>());
 
+    // G110: env::var and var_os, against std's; OsString's Debug, lossy
+    // and str forms against std's for random bytes
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        std::env::set_var("STDLITE_A", "plain value");
+        std::env::set_var("STDLITE_E", "");
+        std::env::set_var("STDLITE_U", std::ffi::OsStr::from_bytes(b"a\xffb\"c'd\te\xe2\x82"));
+        for k in ["STDLITE_A", "STDLITE_E", "STDLITE_U", "STDLITE_NONE", "", "A=B", "PATH", "HOME"] {
+            let a = std::env::var(k);
+            let b = stdlite::env::var(k);
+            assert_eq!(format!("{:?}", a), format!("{:?}", b), "var {}", k);
+            if let (Err(x), stdlite::result::Result::Err(y)) = (&a, &b) {
+                assert_eq!(format!("{}", x), format!("{}", y), "var {}", k);
+            }
+            assert_eq!(format!("{:?}", std::env::var_os(k)), format!("{:?}", stdlite::env::var_os(k)), "var_os {}", k);
+            n += 1;
+        }
+        let pool: [&[u8]; 14] = [b"a", b"Z", b" ", b"\"", b"'", b"\\", b"\t", b"\n", b"\x00", b"\x7f", b"\xff", b"\xe2\x82", "\u{e9}".as_bytes(), "\u{301}".as_bytes()];
+        let mut r = 12345u64;
+        for _ in 0..3000 {
+            let mut v = Vec::new();
+            r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            for _ in 0..(r >> 60) {
+                r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                v.extend_from_slice(pool[((r >> 33) % 14) as usize]);
+            }
+            let a = std::ffi::OsString::from_vec(v.clone());
+            let b = stdlite::ffi::OsString::__from_bytes(&v);
+            assert_eq!(format!("{:?}", a), format!("{:?}", b), "Debug {:?}", v);
+            assert_eq!(a.to_string_lossy().as_ref(), b.to_string_lossy().as_str());
+            assert_eq!(format!("{:?}", a.to_str()), format!("{:?}", b.to_str()));
+            assert_eq!(a.len(), b.len());
+            n += 1;
+        }
+    }
+
     // FmtAdapter's panic: a Display that fails with the stream fine
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));

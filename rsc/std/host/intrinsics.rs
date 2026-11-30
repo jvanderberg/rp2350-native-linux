@@ -356,6 +356,23 @@ pub unsafe fn rs_arg(i: usize, len: *mut usize) -> *const u8 {
     a.as_ptr()
 }
 
+/// G110: getenv through std's (the value kept, as environ's would be).
+pub unsafe fn rs_getenv(name: *const u8, len: usize, out: *mut *const u8) -> isize {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let n = unsafe { std::slice::from_raw_parts(name, len) };
+    if n.is_empty() || n.contains(&b'=') || n.contains(&0) {
+        return -1;
+    }
+    match std::env::var_os(std::ffi::OsStr::from_bytes(n)) {
+        None => -1,
+        Some(v) => {
+            let b: &'static [u8] = std::boxed::Box::leak(v.into_vec().into_boxed_slice());
+            unsafe { *out = b.as_ptr() };
+            b.len() as isize
+        }
+    }
+}
+
 pub unsafe fn rs_strerror(code: i32, len: *mut usize) -> *const u8 {
     let p = unsafe { libc::strerror(code) };
     unsafe { *len = libc::strlen(p) };

@@ -79,6 +79,7 @@ pub static STD_FILES: &[(&str, &[u8])] = &[
     ("char", squeezed!(include_bytes!("../../std/char.rs"))),
     ("collections", squeezed!(include_bytes!("../../std/collections.rs"))),
     ("env", squeezed!(include_bytes!("../../std/env.rs"))),
+    ("ffi", squeezed!(include_bytes!("../../std/ffi.rs"))),
     ("fmt", squeezed!(include_bytes!("../../std/fmt.rs"))),
     ("fs", squeezed!(include_bytes!("../../std/fs.rs"))),
     ("hash", squeezed!(include_bytes!("../../std/hash.rs"))),

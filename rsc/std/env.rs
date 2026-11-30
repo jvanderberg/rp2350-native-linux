@@ -1,7 +1,11 @@
 //! `std::env` (docs/rsc-m6-plan.md 3.5.4): the program's arguments, from
-//! librsrt's argv (3.5.1).
+//! librsrt's argv (3.5.1); G110's `var` and `var_os`, by rs_getenv.
 
-use super::intrinsics::{rs_arg, rs_args_len, slice_from_raw_parts, str_from_utf8_unchecked};
+use super::convert::AsRef;
+use super::ffi::OsString;
+use super::fmt;
+use super::intrinsics::{rs_arg, rs_args_len, rs_getenv, slice_from_raw_parts, str_from_utf8_unchecked};
+use super::result::Result::{self, Err, Ok};
 use super::iter::{DoubleEndedIterator, ExactSizeIterator, Iterator};
 use super::option::Option::{self, None, Some};
 use super::str::is_utf8;
@@ -70,3 +74,46 @@ impl DoubleEndedIterator for Args {
 }
 
 impl ExactSizeIterator for Args {}
+
+/// G110: the variable's value, if it is set (rustc's key is any
+/// `AsRef<OsStr>`; here `AsRef<str>`: std-lite has no OsStr). An empty
+/// key, or one with `=` or a NUL, is unset (rs_getenv's).
+pub fn var_os<K: AsRef<str>>(key: K) -> Option<OsString> {
+    let k: &str = key.as_ref();
+    let b = k.as_bytes();
+    let mut p = super::ptr::null::<u8>();
+    let n = unsafe { rs_getenv(b as *const [u8] as *const u8, b.len(), &mut p as *mut *const u8) };
+    if n < 0 {
+        return None;
+    }
+    Some(OsString::__from_bytes(unsafe { slice_from_raw_parts(p, n as usize) }))
+}
+
+/// The value as a String: NotPresent when unset, NotUnicode when it
+/// isn't UTF-8.
+pub fn var<K: AsRef<str>>(key: K) -> Result<String, VarError> {
+    match var_os(key) {
+        Some(v) => match v.into_string() {
+            Ok(s) => Ok(s),
+            Err(o) => Err(VarError::NotUnicode(o)),
+        },
+        None => Err(VarError::NotPresent),
+    }
+}
+
+/// `var`'s error, with std's Debug and messages. (Its Error impl comes
+/// with 3.4's std::error.)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VarError {
+    NotPresent,
+    NotUnicode(OsString),
+}
+
+impl fmt::Display for VarError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            VarError::NotPresent => f.write_str("environment variable not found"),
+            VarError::NotUnicode(s) => write!(f, "environment variable was not valid unicode: {:?}", s),
+        }
+    }
+}
