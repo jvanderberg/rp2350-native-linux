@@ -1,4 +1,4 @@
-class: rsc-reject (false reject)
+class: rsc-reject (false reject; G124, S)
 signature: error[E0282]: no method named `X` found for `_` in the current scope
 head: 72919300 (plan batch 8, 3.4 dyn Trait)
 area: sema typeck: a closure unsized to `dyn Fn*` gets no parameter types
