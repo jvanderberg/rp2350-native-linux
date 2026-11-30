@@ -29,6 +29,7 @@ pub use self::binary_heap::BinaryHeap;
 pub use self::btree_map::BTreeMap;
 pub use self::btree_set::BTreeSet;
 pub use self::hash_set::HashSet;
+pub use self::linked_list::LinkedList;
 pub use self::vec_deque::VecDeque;
 
 pub mod hash_map {
@@ -4094,6 +4095,145 @@ pub mod btree_set {
         type IntoIter = IntoIter<T>;
         fn into_iter(self) -> IntoIter<T> {
             IntoIter { iter: self.map.into_keys() }
+        }
+    }
+}
+
+/// G174: `LinkedList` over a VecDeque: the same items in the same order
+/// (no node layout shows through its stable API, only O(1) append and
+/// split_off costs). Its iterators are VecDeque's.
+pub mod linked_list {
+    use super::super::clone::Clone;
+    use super::super::cmp::PartialEq;
+    use super::super::default::Default;
+    use super::super::fmt;
+    use super::super::iter::{FromIterator, IntoIterator, Iterator};
+    use super::super::option::Option::{self, None, Some};
+    pub use super::vec_deque::{IntoIter, Iter, IterMut};
+    use super::VecDeque;
+
+    pub struct LinkedList<T> {
+        d: VecDeque<T>,
+    }
+
+    impl<T> LinkedList<T> {
+        pub fn new() -> LinkedList<T> {
+            LinkedList { d: VecDeque::new() }
+        }
+        pub fn len(&self) -> usize {
+            self.d.len()
+        }
+        pub fn is_empty(&self) -> bool {
+            self.d.is_empty()
+        }
+        pub fn clear(&mut self) {
+            self.d.clear()
+        }
+        pub fn push_back(&mut self, elt: T) {
+            self.d.push_back(elt)
+        }
+        pub fn push_front(&mut self, elt: T) {
+            self.d.push_front(elt)
+        }
+        pub fn pop_back(&mut self) -> Option<T> {
+            self.d.pop_back()
+        }
+        pub fn pop_front(&mut self) -> Option<T> {
+            self.d.pop_front()
+        }
+        pub fn front(&self) -> Option<&T> {
+            self.d.front()
+        }
+        pub fn back(&self) -> Option<&T> {
+            self.d.back()
+        }
+        pub fn front_mut(&mut self) -> Option<&mut T> {
+            self.d.get_mut(0)
+        }
+        pub fn back_mut(&mut self) -> Option<&mut T> {
+            let n = self.d.len();
+            if n == 0 { None } else { self.d.get_mut(n - 1) }
+        }
+        pub fn iter(&self) -> Iter<'_, T> {
+            self.d.iter()
+        }
+        pub fn iter_mut(&mut self) -> IterMut<'_, T> {
+            self.d.iter_mut()
+        }
+        /// Moves all of `other`'s items to the end (other is left empty).
+        pub fn append(&mut self, other: &mut LinkedList<T>) {
+            while let Some(x) = other.d.pop_front() {
+                self.d.push_back(x);
+            }
+        }
+    }
+
+    impl<T: PartialEq> LinkedList<T> {
+        pub fn contains(&self, x: &T) -> bool {
+            self.d.contains(x)
+        }
+    }
+
+    impl<T> Default for LinkedList<T> {
+        fn default() -> LinkedList<T> {
+            LinkedList::new()
+        }
+    }
+
+    /// core's: debug_list of the items.
+    impl<T: fmt::Debug> fmt::Debug for LinkedList<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let mut l = f.debug_list();
+            let mut it = self.d.iter();
+            while let Some(x) = it.next() {
+                l.entry(x);
+            }
+            l.finish()
+        }
+    }
+
+    impl<T: Clone> Clone for LinkedList<T> {
+        fn clone(&self) -> LinkedList<T> {
+            let mut l = LinkedList::new();
+            let mut it = self.d.iter();
+            while let Some(x) = it.next() {
+                l.d.push_back(x.clone());
+            }
+            l
+        }
+    }
+
+    /// core's: the lengths, then each pair in order.
+    impl<T: PartialEq> PartialEq for LinkedList<T> {
+        fn eq(&self, other: &LinkedList<T>) -> bool {
+            self.len() == other.len() && Iterator::eq(self.iter(), other.iter())
+        }
+    }
+
+    impl<T> FromIterator<T> for LinkedList<T> {
+        fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> LinkedList<T> {
+            let mut l = LinkedList::new();
+            let mut it = iter.into_iter();
+            while let Some(x) = it.next() {
+                l.d.push_back(x);
+            }
+            l
+        }
+    }
+
+    impl<T> IntoIterator for LinkedList<T> {
+        type Item = T;
+        type IntoIter = IntoIter<T>;
+        fn into_iter(self) -> IntoIter<T> {
+            self.d.into_iter()
+        }
+    }
+
+    impl<'a, T> IntoIterator for &'a LinkedList<T> {
+        type Item = &'a T;
+        type IntoIter = Iter<'a, T>;
+        fn into_iter(self) -> Iter<'a, T> {
+            self.d.iter()
         }
     }
 }
