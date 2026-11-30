@@ -33,7 +33,8 @@
  *   is the arrow keys.
  * - Switching consoles: glassterm lets go of the display when you switch
  *   away (VT_PROCESS) and draws it all again when you come back.
- * - X: /run/glassterm.N (N its console) says "PID PTY", for an X program
+ * - X: /run/glassterm.N (N its console) says "PID PTY on|off" (off: it
+ *   has let go of the display), for an X program
  *   run in it to find its console (../lib/x11.h) and the X server it
  *   starts to find glassterm (xserver/src/glass.rs). The server takes the
  *   console with SIGUSR1, as a switch away would, and gives it back with
@@ -462,6 +463,7 @@ static struct termios saved_tio;
 static int saved_kd = KD_TEXT;
 static int my_vt;                       /* the console's number, 0: unknown */
 static char mark[32];                   /* /run/glassterm.N, once written */
+static char mark_pts[64];
 
 static void on_signal(int sig)
 {
@@ -939,21 +941,27 @@ static int console_retake(void)
     return my_vt == 0 || (ioctl(tty, VT_GETSTATE, &st) == 0 && st.v_active == my_vt);
 }
 
-/* /run/glassterm.N: "PID PTY", for X (the top of this file). */
-static void mark_write(const char *pts)
+/* /run/glassterm.N: "PID PTY on|off", for X (the top of this file);
+ * pts NULL: the same terminal as before. */
+static void mark_write(const char *pts, int on)
 {
+    char tmp[40];
     FILE *f;
 
     if (my_vt <= 0)
         return;
+    if (pts)
+        snprintf(mark_pts, sizeof mark_pts, "%s", pts);
     snprintf(mark, sizeof mark, "/run/glassterm.%d", my_vt);
-    f = fopen(mark, "w");
+    snprintf(tmp, sizeof tmp, "%s.new", mark);
+    f = fopen(tmp, "w");
     if (f == NULL) {
         mark[0] = '\0';
         return;
     }
-    fprintf(f, "%d %s\n", (int)getpid(), pts);
+    fprintf(f, "%d %s %s\n", (int)getpid(), mark_pts, on ? "on" : "off");
     fclose(f);
+    rename(tmp, mark);                  /* readers see all of it or none */
 }
 
 /*
@@ -1099,7 +1107,7 @@ static int run(char **cmd, int console)
 
         if (t && strncmp(t, "/dev/tty", 8) == 0 && t[8] >= '1' && t[8] <= '9')
             my_vt = atoi(t + 8);
-        mark_write(ptsname(ptm));
+        mark_write(ptsname(ptm), 1);
     }
     mouse_fd = mouse_open();
     redraw();
@@ -1126,6 +1134,7 @@ static int run(char **cmd, int console)
             got_rel = 0;
             active = 0;
             ioctl(tty, VT_RELDISP, 1);  /* the console may switch away */
+            mark_write(NULL, 0);        /* an X server waits for this */
         }
         if (got_acq) {
             got_acq = 0;
@@ -1134,6 +1143,7 @@ static int run(char **cmd, int console)
             if (console_retake()) {
                 active = 1;
                 redraw();
+                mark_write(NULL, 1);
             }
         }
         if (got_winch) {

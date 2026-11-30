@@ -128,12 +128,28 @@ fn ioctl(fd: &File, req: libc::c_ulong, arg: libc::c_ulong) -> std::io::Result<l
 }
 
 /// The glassterm on console `vt`, if one is running there: its
-/// /run/glassterm.N says "PID PTY" (extras/glassterm).
-fn glassterm_on(vt: u32) -> Option<i32> {
+/// /run/glassterm.N says "PID PTY on|off" (extras/glassterm), off once it
+/// has let go of the display.
+fn glassterm_on(vt: u32) -> Option<(i32, bool)> {
     let s = std::fs::read_to_string(format!("/run/glassterm.{vt}")).ok()?;
-    let pid: i32 = s.split_whitespace().next()?.parse().ok()?;
+    let mut f = s.split_whitespace();
+    let pid: i32 = f.next()?.parse().ok()?;
+    let off = f.nth(1) == Some("off");
     // SAFETY: signal 0 only asks whether pid is there.
-    (pid > 0 && unsafe { libc::kill(pid, 0) } == 0).then_some(pid)
+    (pid > 0 && unsafe { libc::kill(pid, 0) } == 0).then_some((pid, off))
+}
+
+/// A glassterm told to let go (SIGUSR1): until it says it has (its mark
+/// says off), at most a second.
+fn glassterm_off(vt: u32, pid: i32) {
+    // SAFETY: a signal to the glassterm process.
+    unsafe { libc::kill(pid, libc::SIGUSR1) };
+    for _ in 0..100 {
+        if glassterm_on(vt).is_none_or(|(p, off)| p != pid || off) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// The console stdin is, as its number (/dev/ttyN).
@@ -178,14 +194,22 @@ impl Glass {
         ioctl(&tty, KDGKBMODE, &mut kbmode as *mut _ as libc::c_ulong).map_err(|e| format!("KDGKBMODE: {e}"))?;
         // a glassterm on the console lets go of the display as for a switch
         // away (SIGUSR1); it has it back, and the switches, when this ends
-        let glassterm = glassterm_on(vt);
+        let glassterm = glassterm_on(vt).map(|(pid, _)| pid);
         if let Some(pid) = glassterm {
-            // SAFETY: a signal to the glassterm process.
-            unsafe { libc::kill(pid, libc::SIGUSR1) };
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            glassterm_off(vt, pid);
         }
         let mode = VtMode { mode: VT_PROCESS, waitv: 0, relsig: libc::SIGUSR1 as i16, acqsig: libc::SIGUSR2 as i16, frsig: 0 };
-        ioctl(&tty, VT_SETMODE, &mode as *const _ as libc::c_ulong).map_err(|e| format!("VT_SETMODE: {e}"))?;
+        ioctl(&tty, VT_SETMODE, &mode as *const _ as libc::c_ulong).map_err(|e| {
+            // the console glassterm's again
+            if let Some(pid) = glassterm {
+                // SAFETY: a signal to the glassterm process.
+                unsafe { libc::kill(pid, libc::SIGUSR2) };
+            }
+            format!("VT_SETMODE: {e}")
+        })?;
+        // the console ours: put back as text by the driver should this
+        // end without doing it (RP_GLASS_CLAIM, _IOW('G', 2, int))
+        let _ = ioctl(&glass, 0x4004_4702, vt as libc::c_ulong);
         let mut g = Glass {
             area,
             tty,
@@ -201,9 +225,10 @@ impl Glass {
             last: Instant::now() - FRAME,
             rows: vec![0; (w * BAND) as usize],
             glassterm,
-            // off: a DMA reading PSRAM holds the DMA's read port long
-            // enough to starve core 1's channels, and the display loses
-            // sync; CRYSTALX_DMA=1 tries it
+            // off: the kernel's DMA keeps the display in sync (it reads
+            // through the XIP stream) but is slower than the scan by less
+            // than it needs, and the server waits for it; the CPU's copy
+            // was better (README.md, "DMA presents"). CRYSTALX_DMA=1 tries it
             dma: std::env::var_os("CRYSTALX_DMA").is_some_and(|v| v == "1"),
             _glass: glass,
         };
@@ -236,6 +261,11 @@ impl Glass {
             self.wr(PALETTE_OFF + 4 * i, c(2 * i) | c(2 * i + 1) << 16);
         }
         self.wr(FB_FORMAT_OFF, self.format);
+        // black until the first draw: the area still holds the console's
+        // grid, font and pairs, which as pixels are garbage
+        let len = (self.w * self.depth as i32 / 8 * self.h) as usize;
+        // SAFETY: the framebuffer, inside the mapping.
+        unsafe { std::ptr::write_bytes(self.fb_ptr(), 0, len) };
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         self.wr(OWNER_OFF, OWNER_FB);
         self.active = true;
@@ -410,9 +440,7 @@ impl Glass {
                 if k != 1 && self.dma && self.present(src + at, a as usize * row, len) {
                     continue;
                 }
-                // SAFETY: rows of the framebuffer, in the mapping, from as
-                // many of the window's (src, len within its pixels).
-                unsafe { std::ptr::copy_nonoverlapping((src + at) as *const u8, self.fb_ptr().add(a as usize * row), len) };
+                self.rows_from(&pix, wy, a, b);
                 if k == 1 {
                     self.arrow_over(a, b - a, white, black);
                 }
@@ -422,7 +450,7 @@ impl Glass {
     }
 
     /// len bytes at src (ours) to the framebuffer at off, by the kernel's
-    /// DMA; false (and no more tries) if it can't.
+    /// DMA; false if it didn't.
     fn present(&mut self, src: usize, off: usize, len: usize) -> bool {
         #[repr(C)]
         struct Present {
@@ -433,13 +461,18 @@ impl Glass {
         // _IOW('G', 1, struct rp_glass_present)
         const RP_GLASS_PRESENT: libc::c_ulong = 0x400c_4701;
         let p = Present { src: src as u32, off: off as u32, len: len as u32 };
-        let ok = ioctl(&self._glass, RP_GLASS_PRESENT, &p as *const _ as libc::c_ulong).is_ok();
-        if !ok {
-            let e = std::io::Error::last_os_error();
-            eprintln!("crystalx: no DMA copies ({e}): the CPU copies the framebuffer");
-            self.dma = false;
+        match ioctl(&self._glass, RP_GLASS_PRESENT, &p as *const _ as libc::c_ulong) {
+            Ok(_) => true,
+            Err(e) => {
+                // a kernel without it: no more tries; anything else (a
+                // signal, a switch under way) this once
+                if matches!(e.raw_os_error(), Some(libc::ENOTTY) | Some(libc::EINVAL)) {
+                    eprintln!("crystalx: no DMA copies ({e}): the CPU copies the framebuffer");
+                    self.dma = false;
+                }
+                false
+            }
         }
-        ok
     }
 
     /// The arrow over framebuffer rows y0..y0+n.
@@ -471,19 +504,21 @@ impl Glass {
     fn band_packed(&mut self, srv: &Server, y0: i32, n: i32, white: u32, black: u32) -> bool {
         let Some((id, pix)) = crate::screen::sole_window(srv, y0, n) else { return false };
         let wy = srv.wins[&id].y;
-        let row = (self.w / 2) as usize;
-        let fb = self.fb_ptr();
-        {
-            let p = pix.borrow();
-            let crate::raster::Buf::Packed { v, .. } = &p.d else { return false };
-            let s = (y0 - wy) as usize * row;
-            let len = n as usize * row;
-            // SAFETY: n rows of the framebuffer, in the mapping, from as
-            // many of the window's.
-            unsafe { std::ptr::copy_nonoverlapping(v[s..s + len].as_ptr(), fb.add(y0 as usize * row), len) };
-        }
+        self.rows_from(&pix, wy, y0, y0 + n);
         self.arrow_over(y0, n, white, black);
         true
+    }
+
+    /// Framebuffer rows a..b from the pixels of a window at row wy that
+    /// covers them (`screen::sole_window`), by the CPU.
+    fn rows_from(&self, pix: &crate::raster::PixRef, wy: i32, a: i32, b: i32) {
+        let row = (self.w / 2) as usize;
+        let p = pix.borrow();
+        let crate::raster::Buf::Packed { v, .. } = &p.d else { return };
+        let (s, len) = ((a - wy) as usize * row, (b - a) as usize * row);
+        let Some(src) = v.get(s..s + len) else { return };
+        // SAFETY: rows a..b of the framebuffer, inside the mapping.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), self.fb_ptr().add(a as usize * row), len) };
     }
 }
 
@@ -523,7 +558,7 @@ pub fn signals(notify: crate::net::Notify) {
         PIPE_W = fds[1];
         for s in [libc::SIGUSR1, libc::SIGUSR2, libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
             let mut sa: libc::sigaction = core::mem::zeroed();
-            sa.sa_sigaction = on_signal as usize;
+            sa.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
             sa.sa_flags = libc::SA_RESTART;
             libc::sigaction(s, &sa, core::ptr::null_mut());
         }

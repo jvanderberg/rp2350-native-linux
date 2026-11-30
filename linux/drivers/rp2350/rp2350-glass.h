@@ -99,5 +99,11 @@ struct rp_glass_present {
 	__u32 len;
 };
 #define RP_GLASS_PRESENT	_IOW('G', 1, struct rp_glass_present)
+/*
+ * /dev/glass ioctl: this file's program has console arg (1..) in graphics
+ * mode for its framebuffer. If the file closes with the console still in
+ * graphics mode (the program died), the driver puts it back to text.
+ */
+#define RP_GLASS_CLAIM		_IOW('G', 2, int)
 
 #endif

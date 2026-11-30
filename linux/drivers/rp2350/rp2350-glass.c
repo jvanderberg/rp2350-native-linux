@@ -72,6 +72,7 @@ static struct glass {
 	unsigned int cw, ch;	/* the cell */
 	unsigned int cols, rows;
 	struct vc_data *fg;	/* the console on view */
+	struct vc_data *shown;	/* the one glass_switch last drew */
 	u8 palette[16];
 	unsigned int mode, boot_mode;	/* setup's numbers; 0 off */
 	unsigned int nmodes;
@@ -237,7 +238,8 @@ static int glass_set_font(const u8 *data, unsigned int w, unsigned int h, unsign
 			dst[r] = bits;
 		}
 	}
-	if (!g.fg || g.fg->vc_mode == KD_TEXT)
+	/* glassterm (graphics mode, owner TEXT) draws with it too */
+	if (glass_rd(RP_GLASS_OWNER_OFF) != RP_GLASS_OWNER_FB)
 		glass_put_font();
 	g.cw = w;
 	g.ch = h;
@@ -292,6 +294,8 @@ static void glass_deinit(struct vc_data *vc)
 {
 	if (g.fg == vc)
 		g.fg = NULL;
+	if (g.shown == vc)
+		g.shown = NULL;
 }
 
 /* the grid's cell for (x, y), if it has one */
@@ -405,9 +409,18 @@ static void glass_take_back(void)
  * font, and an X server takes the area again when it is told it has the
  * console (VT_PROCESS), after this.
  */
+/*
+ * A console to draw (the VT layer calls this on switches, and on redraws
+ * of the console on view: a font or mode change). A framebuffer program's
+ * console redrawn keeps its framebuffer; any other console, or that one
+ * back in text mode, takes the area back.
+ */
 static bool glass_switch(struct vc_data *vc)
 {
-	if (glass_rd(RP_GLASS_OWNER_OFF) == RP_GLASS_OWNER_FB)
+	bool same = vc == g.shown;
+
+	g.shown = vc;
+	if (glass_rd(RP_GLASS_OWNER_OFF) == RP_GLASS_OWNER_FB && (!same || vc->vc_mode == KD_TEXT))
 		glass_take_back();
 	return true;	/* redraw it all */
 }
@@ -843,6 +856,8 @@ static long glass_present(struct rp_glass_present __user *up)
 	while (readl(GLASS_DMA + GLASS_DMA_CTRL) & GLASS_DMA_BUSY) {
 		if (time_after(jiffies, end)) {
 			writel(0, XIP_STREAM_CTR);
+			/* RP2350-E5: disabled before the abort */
+			writel(0, GLASS_DMA + GLASS_DMA_CTRL);
 			writel(BIT(GLASS_DMA_CH), GLASS_DMA_ABORT);
 			while (readl(GLASS_DMA_ABORT) & BIT(GLASS_DMA_CH))
 				cpu_relax();
@@ -864,12 +879,44 @@ static long glass_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
 	if (cmd == RP_GLASS_PRESENT)
 		return glass_present((struct rp_glass_present __user *)arg);
+	if (cmd == RP_GLASS_CLAIM) {
+		if (arg < 1 || arg > MAX_NR_CONSOLES)
+			return -EINVAL;
+		f->private_data = (void *)arg;
+		return 0;
+	}
 	return -ENOTTY;
+}
+
+/*
+ * The last close of a file that claimed a console (RP_GLASS_CLAIM: an X
+ * server, which puts the console back itself as it ends): if it didn't
+ * (it crashed, was killed), the console back to text, its keyboard and
+ * switching reset, and the area taken back if it is on view.
+ */
+static int glass_release(struct inode *inode, struct file *f)
+{
+	unsigned long n = (unsigned long)f->private_data;
+	struct vc_data *vc;
+
+	if (!n)
+		return 0;
+	console_lock();
+	vc = vc_cons[n - 1].d;
+	if (vc && vc->vc_mode == KD_GRAPHICS) {
+		pr_info("rp2350-glass: console %lu left in graphics mode: back to text\n", n);
+		reset_vc(vc);
+		if (vc == g.fg)
+			redraw_screen(vc, 0);
+	}
+	console_unlock();
+	return 0;
 }
 
 static const struct file_operations glass_fops = {
 	.owner = THIS_MODULE,
 	.unlocked_ioctl = glass_ioctl,
+	.release = glass_release,
 	.mmap = glass_mmap,
 	.get_unmapped_area = glass_get_unmapped_area,
 	.mmap_capabilities = glass_mmap_capabilities,

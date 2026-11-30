@@ -156,6 +156,8 @@ static mut FRAMES: u32 = 0;
 static RESTART: AtomicBool = AtomicBool::new(false);
 /// The framebuffer the list shows (None: the text's list), since a front porch.
 static mut SHOWN: Option<Format> = None;
+/// The palette words the framebuffer's table was last made from (core 1's).
+static mut LUT_PALETTE: [u32; 8] = [0; 8];
 /// What each framebuffer line has around its pixels in this mode (`fb::line_frame`).
 static mut LINE_HEAD: [u32; fb::PIXELS_AT] = [0; fb::PIXELS_AT];
 static mut LINE_TAIL: [u32; 2] = [0; 2];
@@ -480,7 +482,8 @@ fn frame_start(m: &'static Mode) {
     };
     // SAFETY: core 1's own statics (the NMI doesn't nest); `run` set them.
     let (shown, head, tail) = unsafe { (&mut *addr_of_mut!(SHOWN), &*addr_of!(LINE_HEAD), &*addr_of!(LINE_TAIL)) };
-    if want != *shown {
+    let remade = want != *shown;
+    if remade {
         let blocks = (BASE + area::LIST) as *mut [u32; 4];
         let a = addrs();
         match want {
@@ -503,9 +506,26 @@ fn frame_start(m: &'static Mode) {
         *shown = want;
     }
     if let Some(f) = want {
-        // the table from the palette, each frame (a change shows from the next)
-        // SAFETY: the table's room in the area (LUT_WORDS, for every format).
-        unsafe { fb::lut(f, |i| rd(BASE + area::PALETTE_OFF + 4 * (i >> 1)) >> (16 * (i & 1)), (BASE + area::LUT) as *mut u32) };
+        // the table from the palette, when it or the format changed (a
+        // change shows from the next frame; the text path's ring, over the
+        // table, runs in between formats)
+        let mut changed = remade;
+        // SAFETY: core 1's own static; 8 words, read and written by pointer
+        // (no bounds checks: nothing here may call into flash).
+        unsafe {
+            let last = addr_of_mut!(LUT_PALETTE) as *mut u32;
+            for i in 0..8 {
+                let v = rd(BASE + area::PALETTE_OFF + 4 * i);
+                if *last.add(i) != v {
+                    *last.add(i) = v;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            // SAFETY: the table's room in the area (LUT_WORDS, for every format).
+            unsafe { fb::lut(f, |i| rd(BASE + area::PALETTE_OFF + 4 * (i >> 1)) >> (16 * (i & 1)), (BASE + area::LUT) as *mut u32) };
+        }
     }
 }
 
