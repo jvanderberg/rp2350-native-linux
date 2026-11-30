@@ -1,4 +1,5 @@
 //@ milestone: M6
+//@ std-lite: oracle-only
 // G50: str::parse for bool and char (A's r1 items): the values, the
 // errors' Display (padded too) and Debug, the error types by path, and
 // parse in a map/collect.

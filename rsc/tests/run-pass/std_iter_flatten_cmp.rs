@@ -1,4 +1,5 @@
 //@ milestone: M6
+//@ std-lite: oracle-only
 // G56: flatten (Options, Vecs, slices, from the back) and flat_map to any
 // IntoIterator, Option::flatten; G91: max_by/min_by (P39's partial_cmp
 // shape, ties); G87: Iterator::eq/ne/lt/le/gt/ge/cmp/partial_cmp.
