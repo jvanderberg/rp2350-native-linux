@@ -10,7 +10,8 @@
 //! them raw. Types, symbols and files go through the Remap. Spans of
 //! std's params, traits and impls are not kept (no body of std's is
 //! checked again), nor std's source: a note pointing at a std item (an
-//! E0277's "required by this bound") has no location. std has no consts.
+//! E0277's "required by this bound") has no location. std's consts and
+//! statics are kept by value (G14), evaluated when std is built.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -87,7 +88,7 @@ impl En {
             Def::Adt(a) => (1, a.0, 0),
             Def::Prim(t) => (2, t.0, 0),
             Def::Fn(f) => (3, f.0, 0),
-            Def::Const(_) => unreachable!("std has no consts"),
+            Def::Const(c) => (4, c.0, 0),
             Def::Variant(a, v) => (5, a.0, v),
             Def::Exit => (6, 0, 0),
             Def::TyAlias(t) => (7, t.0, 0),
@@ -96,6 +97,45 @@ impl En {
         self.u(k);
         self.u(a as u64);
         self.u(b as u64);
+    }
+    fn cval(&mut self, v: &CVal) {
+        match v {
+            CVal::Int(i) => {
+                self.u(0);
+                self.u(*i as u64);
+                self.u((*i >> 64) as u64);
+            }
+            CVal::Float(f) => {
+                self.u(1);
+                self.u(f.to_bits());
+            }
+            CVal::Bool(b) => {
+                self.u(2);
+                self.u(*b as u64);
+            }
+            CVal::Char(c) => {
+                self.u(3);
+                self.u(*c as u64);
+            }
+            CVal::Str(d) => {
+                self.u(4);
+                self.u(d.0 as u64);
+            }
+            CVal::Agg(xs) | CVal::Variant(_, xs) => {
+                // (6 an aggregate, 7 + k variant k)
+                let k = if let CVal::Variant(k, _) = v { 7 + *k as u64 } else { 6 };
+                self.u(k);
+                self.n(xs.len());
+                for x in xs {
+                    self.cval(x);
+                }
+            }
+            CVal::Ref(d, n) => {
+                self.u(5);
+                self.u(d.0 as u64);
+                self.opt(*n);
+            }
+        }
     }
 }
 
@@ -161,8 +201,7 @@ impl Sema {
                 FnSrc::ArrayIter(t) => (19, t.0, 0),
                 FnSrc::Ctor(t, v) => (20, t.0, v),
                 FnSrc::ClosureFn(t) => (21, t.0, 0),
-                // (std has no consts)
-                FnSrc::AssocConst(_) => (0, 0, 0),
+                FnSrc::AssocConst(c) => (23, 0, c.0),
                 FnSrc::StrFn(k) => (22, 0, k as u32),
             };
             r.u(k);
@@ -296,7 +335,45 @@ impl Sema {
             e.tys(args);
             e.u(f.0 as u64);
         }
+        // G14: the consts and statics, by value (`force_consts`)
+        e.n(self.consts.len());
+        for c in &self.consts {
+            e.u(c.name.index() as u64);
+            e.u(c.ty.0 as u64);
+            e.u(c.file.0 as u64);
+            e.u(c.scope.0 as u64);
+            e.opt(c.self_ty.map(|t| t.0));
+            e.u(c.is_static as u64);
+            e.opt(c.data.map(|d| d.0));
+            match &c.val {
+                CState::Done(v) => {
+                    e.u(1);
+                    e.cval(v);
+                }
+                _ => e.u(0),
+            }
+        }
         e.0
+    }
+
+    /// Evaluates std's consts (and makes its statics' data) for
+    /// `encode_std`, but not a generic one (a trait's default). False if
+    /// that reported an error.
+    pub fn force_consts(&mut self) -> bool {
+        let n = self.errors;
+        for i in 0..self.consts.len() {
+            let ci = &self.consts[i];
+            if ci.self_ty.is_some_and(|t| crate::sema::mono::has_param(&self.tcx, t)) {
+                continue;
+            }
+            let c = ConstId(i as u32);
+            if ci.is_static {
+                self.static_data(c);
+            } else {
+                self.const_value(c);
+            }
+        }
+        self.errors == n
     }
 }
 
@@ -463,6 +540,7 @@ impl De<'_, '_> {
             1 => Def::Adt(AdtId(a)),
             2 => Def::Prim(self.ty_of(a)),
             3 => Def::Fn(FnId(a)),
+            4 => Def::Const(ConstId(a)),
             5 => Def::Variant(AdtId(a), b),
             7 => Def::TyAlias(self.ty_of(a)),
             8 => Def::Trait(a),
@@ -508,6 +586,7 @@ impl De<'_, '_> {
             20 => FnSrc::Ctor(ta, b),
             21 => FnSrc::ClosureFn(ta),
             22 => FnSrc::StrFn(b as u8),
+            23 => FnSrc::AssocConst(ConstId(b)),
             _ => {
                 self.fail();
                 FnSrc::User
@@ -526,6 +605,35 @@ impl De<'_, '_> {
         let parent_generics = self.u();
         let bounds = self.bounds();
         FnInfo { src, body: None, file, scope, params, self_ty, lts, parent_generics, bounds }
+    }
+    fn data(&mut self) -> DataId {
+        let i = self.u();
+        let r = self.m.data(i);
+        self.ok(r, DataId(0))
+    }
+    /// A const's value (`En::cval`), `depth` deep in aggregates.
+    fn cval(&mut self, depth: u32) -> CVal {
+        let k = self.u64();
+        if depth > 64 {
+            self.fail();
+        }
+        match k {
+            0 => {
+                let (lo, hi) = (self.u64(), self.u64());
+                CVal::Int((lo as u128 | (hi as u128) << 64) as i128)
+            }
+            1 => CVal::Float(f64::from_bits(self.u64())),
+            2 => CVal::Bool(self.b()),
+            3 => CVal::Char(self.u()),
+            4 => CVal::Str(self.data()),
+            5 => CVal::Ref(self.data(), self.opt()),
+            _ if self.err.is_some() => CVal::Agg(Vec::new()),
+            _ => {
+                let n = self.n();
+                let xs = (0..n).map(|_| self.cval(depth + 1)).collect();
+                if k == 6 { CVal::Agg(xs) } else { CVal::Variant((k - 7) as u32, xs) }
+            }
+        }
     }
     fn self_kind(&mut self) -> SelfKind {
         [SelfKind::None, SelfKind::Value, SelfKind::Ref, SelfKind::RefMut][self.u() as usize & 3]
@@ -661,6 +769,14 @@ impl Sema {
                 self.instances.insert(k, (g, args, f));
             }
         }
+        // G14: the consts, at the writer's ids (the crate has none yet)
+        let n = d.n();
+        for _ in 0..n {
+            let (name, ty, file, scope, self_ty, is_static, data) = (d.sym(), d.ty(), d.file(), ScopeId(d.u()), d.opt_ty(), d.b(), d.opt());
+            let data = data.map(|i| d.ok(m.data(i), DataId(0)));
+            let val = if d.b() { CState::Done(d.cval(0)) } else { CState::Failed };
+            self.consts.push(ConstInfo { name, ty, body: None, file, scope, self_ty, val, sp: Sp::default(), is_static, data });
+        }
         // std's symbols are taken (its fns are global in libstd.a:
         // `unique_symbol` asks `Fns::lib_find`); its generic fns are
         // instantiated once needed (as embedded: `need`). None is decoded
@@ -676,4 +792,28 @@ impl Sema {
             None => Ok(()),
         }
     }
+}
+
+/// G14: a const's value is written and read back the same (its data ids
+/// go through the Remap; none here), and a cut one is an error.
+#[cfg(test)]
+#[test]
+fn cval_round_trip() {
+    let v = CVal::Agg(alloc::vec![
+        CVal::Int(-5),
+        CVal::Int(i128::MAX),
+        CVal::Float(-0.5),
+        CVal::Bool(true),
+        CVal::Char(0x10ffff),
+        CVal::Variant(3, alloc::vec![CVal::Agg(Vec::new()), CVal::Variant(0, Vec::new())]),
+    ]);
+    let mut e = En(Vec::new());
+    e.cval(&v);
+    let m = Remap::default();
+    let mut d = De { rd: Rd::new(&e.0), m: &m, err: None };
+    assert_eq!(d.cval(0), v);
+    assert!(d.err.is_none());
+    let mut d = De { rd: Rd::new(&e.0[..e.0.len() - 1]), m: &m, err: None };
+    d.cval(0);
+    assert!(d.err.is_some());
 }

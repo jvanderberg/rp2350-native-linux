@@ -106,6 +106,12 @@ impl<'a> B<'a> {
             Place::local(l)
         };
         self.stmt(StmtKind_::FakeRead(place.clone()), span);
+        // G118: `match e {}` on a `!` or an empty enum (Infallible) can't
+        // be reached, where rustc's exhaustiveness says so
+        if arms.is_empty() && (sty == self.s.p.never || matches!(*self.s.tcx.kind(sty), TyKind::Adt(a, _) if self.s.tcx.adt(a).variants.is_empty())) {
+            self.term(TermKind::Unreachable, span);
+            return;
+        }
         for a in arms.iter() {
             self.ascribe_pat(a.pat, &place, span);
         }

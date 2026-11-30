@@ -837,6 +837,9 @@ impl<'a> Ck<'a> {
             }
             return x != y;
         }
+        // (G122: its variables resolved first, `Wr<?T>` with ?T := i32:
+        // Sema's walks read the type table, which holds no variables)
+        let x = if self.inf.has_vars(&self.s.tcx, x) { x } else { self.inf.resolve(&mut self.s.tcx, x, x) };
         let known = !self.inf.has_vars(&self.s.tcx, x) && !self.s.mentions_pending(x);
         if !known || self.s.select(x, tr, &args, &self.env, self.copy).is_none() {
             // (E0277 then, unless a deref coercion may apply)
@@ -1551,6 +1554,16 @@ impl<'a> Ck<'a> {
                         let n = self.s.adtinfo[a.0 as usize].params as usize;
                         self.angle_types(ga, n, segs[k - 2].sp).map(|args| self.adt_ty(a, args))
                     }
+                    // G119: a trait's own (`Get::<u8>::get(&w)`), after Self
+                    (Some(ga), _) => {
+                        if let Some(&(tr, _)) = self.s.trait_decls.get(&f) {
+                            let n = self.s.traits[tr as usize].declared as usize;
+                            for (i, t) in self.angle_types_upto(ga, n, segs[k - 2].sp).unwrap_or_default().into_iter().enumerate() {
+                                self.unify(vars[1 + i], t);
+                            }
+                        }
+                        None
+                    }
                     _ => None,
                 }
             };
@@ -1936,7 +1949,8 @@ impl<'a> Ck<'a> {
         // beside a type's own, or beside a parameter's bound)
         if !self.inf.has_vars(&self.s.tcx, t) {
             let t = self.inf.resolve(&mut self.s.tcx, t, t);
-            v.retain(|&i| !self.s.impl_fails(i, t, &self.env, self.copy));
+            let known: Vec<Option<TyId>> = args.iter().map(|&a| (!self.inf.has_vars(&self.s.tcx, a)).then(|| self.inf.resolve(&mut self.s.tcx, a, a))).collect();
+            v.retain(|&i| !self.s.impl_fails_at(i, t, &known, &self.env, self.copy));
         } else if !is_var(self.sh(t)) {
             // `Vec<{integer}>`: a blanket `impl<I: Iterator> .. for I`
             // can't apply when no impl of its bound's trait may be for
@@ -3064,6 +3078,12 @@ impl<'a> Ck<'a> {
         };
         self.t.res[e.index()] = Res::Ctor(a, v);
         let (t, args) = self.adt_new(sp, a);
+        // G117: `P::<Vec<u8>> { .. }`'s written arguments (G6's hidden ones
+        // follow from them)
+        let n = self.s.adtinfo[a.0 as usize].params as usize;
+        for (x, y) in self.path_type_args(path, n).unwrap_or_default().into_iter().zip(args.clone()) {
+            self.unify(x, y);
+        }
         let nf = self.s.tcx.adt(a).variants[v as usize].fields.len();
         let mut seen = alloc::vec![false; nf];
         for f in self.ast.list(fields).to_vec() {
