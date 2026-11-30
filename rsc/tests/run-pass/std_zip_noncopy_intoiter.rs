@@ -1,4 +1,5 @@
 //@ milestone: M6
+//@ std-lite: oracle-only
 // G125: vec::IntoIter is TrustedRandomAccessNoCoerce only for Copy items
 // (core's NonDrop), so with a non-Copy item (a Drop type, a String) as
 // Zip's longer side, count, last and fold take core's general path: one
