@@ -1623,8 +1623,28 @@ impl<'a, T: Copy + 'a, I: Iterator<Item = &'a T>> Iterator for Copied<I> {
     }
 }
 
-// G10: core's DoubleEndedIterator and ExactSizeIterator for Copied are
-// left out for now: rsc can't show `Copied<I>: Iterator` inside them.
+// G10 (S's ab2ba8c): core's DoubleEndedIterator and ExactSizeIterator.
+impl<'a, T: Copy + 'a, I: DoubleEndedIterator<Item = &'a T>> DoubleEndedIterator for Copied<I> {
+    fn next_back(&mut self) -> Option<T> {
+        match self.it.next_back() {
+            Some(x) => Some(*x),
+            None => None,
+        }
+    }
+    fn try_rfold<Acc, G: FnMut(Acc, T) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let mut g = g;
+        self.it.try_rfold(init, |acc: Acc, x: &'a T| g(acc, *x))
+    }
+    fn rfold<Acc, G: FnMut(Acc, T) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut g = g;
+        self.it.rfold(init, |acc: Acc, x: &'a T| g(acc, *x))
+    }
+    fn __rsc_advance_back_by(&mut self, n: usize) -> usize {
+        self.it.__rsc_advance_back_by(n)
+    }
+}
+
+impl<'a, T: Copy + 'a, I: ExactSizeIterator<Item = &'a T>> ExactSizeIterator for Copied<I> {}
 
 #[derive(Clone)]
 pub struct Cloned<I> {
@@ -1664,8 +1684,28 @@ impl<'a, T: Clone + 'a, I: Iterator<Item = &'a T>> Iterator for Cloned<I> {
     }
 }
 
-// G10: core's DoubleEndedIterator and ExactSizeIterator for Cloned are
-// left out for now: rsc can't show `Cloned<I>: Iterator` inside them.
+// G10 (S's ab2ba8c): core's DoubleEndedIterator and ExactSizeIterator.
+impl<'a, T: Clone + 'a, I: DoubleEndedIterator<Item = &'a T>> DoubleEndedIterator for Cloned<I> {
+    fn next_back(&mut self) -> Option<T> {
+        match self.it.next_back() {
+            Some(x) => Some(x.clone()),
+            None => None,
+        }
+    }
+    fn try_rfold<Acc, G: FnMut(Acc, T) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let mut g = g;
+        self.it.try_rfold(init, |acc: Acc, x: &'a T| g(acc, x.clone()))
+    }
+    fn rfold<Acc, G: FnMut(Acc, T) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut g = g;
+        self.it.rfold(init, |acc: Acc, x: &'a T| g(acc, x.clone()))
+    }
+    fn __rsc_advance_back_by(&mut self, n: usize) -> usize {
+        self.it.__rsc_advance_back_by(n)
+    }
+}
+
+impl<'a, T: Clone + 'a, I: ExactSizeIterator<Item = &'a T>> ExactSizeIterator for Cloned<I> {}
 
 // ---- the closure adapters ----
 //

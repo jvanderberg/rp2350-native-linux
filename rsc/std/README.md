@@ -96,8 +96,7 @@ Zip's calls over side kinds, lengths and consumers). Known differences:
   `split_at`, `map[&k]`, ..) report the caller's, as rustc's.
 - Not yet, for rsc gaps (docs/rsc-m6-plan.md's G-numbers, marked at each
   site): `Peekable<I, I::Item>` (G6); Chain's impl is
-  over a third parameter (G5); no DoubleEndedIterator or
-  ExactSizeIterator for Copied and Cloned (G10); `Extend<&T> for Vec<T>` (G9); `Hash for [T; N]` (G3, no
+  over a third parameter (G5); `Extend<&T> for Vec<T>` (G9); `Hash for [T; N]` (G3, no
   const generics); flat_map's closure returns an Iterator, not any
   IntoIterator, and FlatMap's second parameter is the inner iterator's
   type (G2, G18, G6); no `FnMut(char) -> bool` str pattern (G25:
