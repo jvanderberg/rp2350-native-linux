@@ -1,8 +1,0 @@
-class: rsc-bloat
-signature: fn rs.S.fN over 6x its source
-seed: 1042143 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of 48d33ca)
-detail: rs.S2.f2: 39622 bytes of code, 3842 of source (10.3x); 0.0 s, largest fn rs.S2.f2 38 KiB, 4 KiB of source
-time: read 0 ms; peak memory 0 KiB
-time: analysis 3 ms, borrowck 1 ms; peak memory 0 KiB
-time: codegen 10 ms; 36 functions (36 through the LIR), text 41286 bytes, object 50080 bytes; peak memory 0 KiB
-

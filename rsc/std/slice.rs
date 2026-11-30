@@ -10,61 +10,60 @@ use super::option::Option::{self, None, Some};
 use super::result::Result::{self, Err, Ok};
 use super::cmp::{Ord, Ordering, PartialEq};
 use super::vec::Vec;
+use super::iter::Range;
+use super::borrow::Borrow;
+use super::string::String;
 
+/// The methods are provided, over `__rsc_s`/`__rsc_m` (the slice
+/// itself): one fn each, `impl SliceExt<T> for [T]` only those two.
 pub trait SliceExt<T> {
-    fn first(&self) -> Option<&T>;
-    fn last(&self) -> Option<&T>;
-    fn first_mut(&mut self) -> Option<&mut T>;
-    fn last_mut(&mut self) -> Option<&mut T>;
-    fn get(&self, index: usize) -> Option<&T>;
-    fn get_mut(&mut self, index: usize) -> Option<&mut T>;
-    fn swap(&mut self, a: usize, b: usize);
-    fn reverse(&mut self);
-    fn split_at(&self, mid: usize) -> (&[T], &[T]);
-    fn iter(&self) -> Iter<'_, T>;
-    fn iter_mut(&mut self) -> IterMut<'_, T>;
-    fn sort_by<F: FnMut(&T, &T) -> Ordering>(&mut self, compare: F);
-    fn sort_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, f: F);
-}
+    fn __rsc_s(&self) -> &[T];
+    fn __rsc_m(&mut self) -> &mut [T];
 
-impl<T> SliceExt<T> for [T] {
     fn first(&self) -> Option<&T> {
-        if self.len() == 0 { None } else { Some(&self[0]) }
+        let s = self.__rsc_s();
+        if s.len() == 0 { None } else { Some(&s[0]) }
     }
 
     fn last(&self) -> Option<&T> {
-        let n = self.len();
-        if n == 0 { None } else { Some(&self[n - 1]) }
+        let s = self.__rsc_s();
+        let n = s.len();
+        if n == 0 { None } else { Some(&s[n - 1]) }
     }
 
     fn first_mut(&mut self) -> Option<&mut T> {
-        if self.len() == 0 { None } else { Some(&mut self[0]) }
+        let s = self.__rsc_m();
+        if s.len() == 0 { None } else { Some(&mut s[0]) }
     }
 
     fn last_mut(&mut self) -> Option<&mut T> {
-        let n = self.len();
-        if n == 0 { None } else { Some(&mut self[n - 1]) }
+        let s = self.__rsc_m();
+        let n = s.len();
+        if n == 0 { None } else { Some(&mut s[n - 1]) }
     }
 
     fn get(&self, index: usize) -> Option<&T> {
-        if index < self.len() { Some(&self[index]) } else { None }
+        let s = self.__rsc_s();
+        if index < s.len() { Some(&s[index]) } else { None }
     }
 
     fn get_mut(&mut self, index: usize) -> Option<&mut T> {
-        if index < self.len() { Some(&mut self[index]) } else { None }
+        let s = self.__rsc_m();
+        if index < s.len() { Some(&mut s[index]) } else { None }
     }
 
     #[track_caller]
     fn swap(&mut self, a: usize, b: usize) {
-        let n = self.len();
+        let s = self.__rsc_m();
+        let n = s.len();
         if a >= n {
             panic_bounds(a, n);
         }
         if b >= n {
             panic_bounds(b, n);
         }
-        let pa = &mut self[a] as *mut T;
-        let pb = &mut self[b] as *mut T;
+        let pa = &mut s[a] as *mut T;
+        let pb = &mut s[b] as *mut T;
         unsafe {
             let t = ptr_read(pa as *const T);
             ptr_write(pa, ptr_read(pb as *const T));
@@ -73,35 +72,108 @@ impl<T> SliceExt<T> for [T] {
     }
 
     fn reverse(&mut self) {
-        let n = self.len();
+        let s = self.__rsc_m();
+        let n = s.len();
         for i in 0..n / 2 {
-            SliceExt::swap(self, i, n - 1 - i);
+            SliceExt::swap(s, i, n - 1 - i);
         }
     }
 
     #[track_caller]
     fn split_at(&self, mid: usize) -> (&[T], &[T]) {
-        if mid > self.len() {
+        let s = self.__rsc_s();
+        if mid > s.len() {
             panic!("mid > len");
         }
-        (&self[..mid], &self[mid..])
+        (&s[..mid], &s[mid..])
+    }
+
+    /// core's: both halves of one `&mut`, by raw parts (they don't
+    /// overlap).
+    #[track_caller]
+    fn split_at_mut(&mut self, mid: usize) -> (&mut [T], &mut [T]) {
+        let s = self.__rsc_m();
+        let n = s.len();
+        if mid > n {
+            panic!("mid > len");
+        }
+        let p = s as *mut [T] as *mut T;
+        unsafe { (slice_from_raw_parts_mut(p, mid), slice_from_raw_parts_mut(ptr_add(p, mid), n - mid)) }
+    }
+
+    fn split_first(&self) -> Option<(&T, &[T])> {
+        let s = self.__rsc_s();
+        if s.len() == 0 { None } else { Some((&s[0], &s[1..])) }
+    }
+
+    fn split_last(&self) -> Option<(&T, &[T])> {
+        let s = self.__rsc_s();
+        let n = s.len();
+        if n == 0 { None } else { Some((&s[n - 1], &s[..n - 1])) }
+    }
+
+    fn split_first_mut(&mut self) -> Option<(&mut T, &mut [T])> {
+        let s = self.__rsc_m();
+        if s.len() == 0 {
+            return None;
+        }
+        let (a, b) = SliceExt::split_at_mut(s, 1);
+        Some((&mut a[0], b))
+    }
+
+    fn split_last_mut(&mut self) -> Option<(&mut T, &mut [T])> {
+        let s = self.__rsc_m();
+        let n = s.len();
+        if n == 0 {
+            return None;
+        }
+        let (a, b) = SliceExt::split_at_mut(s, n - 1);
+        Some((&mut b[0], a))
+    }
+
+    fn as_ptr(&self) -> *const T {
+        self.__rsc_s() as *const [T] as *const T
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut T {
+        self.__rsc_m() as *mut [T] as *mut T
+    }
+
+    /// `as_ptr()` to one past the last item (`add(len)`, as core's).
+    fn as_ptr_range(&self) -> Range<*const T> {
+        let s = self.__rsc_s();
+        let p = s as *const [T] as *const T;
+        Range { start: p, end: unsafe { ptr_add(p as *mut T, s.len()) as *const T } }
     }
 
     fn iter(&self) -> Iter<'_, T> {
-        Iter::new(self)
+        let s = self.__rsc_s();
+        Iter::new(s)
     }
 
     fn iter_mut(&mut self) -> IterMut<'_, T> {
-        IterMut::new(self)
+        let s = self.__rsc_m();
+        IterMut::new(s)
     }
 
     fn sort_by<F: FnMut(&T, &T) -> Ordering>(&mut self, mut compare: F) {
-        insertion_sort(self, |a: &T, b: &T| compare(a, b) == Ordering::Less)
+        let s = self.__rsc_m();
+        insertion_sort(s, |a: &T, b: &T| compare(a, b) == Ordering::Less)
     }
 
     /// `f` twice per comparison, `f(a) < f(b)`, as rustc's.
     fn sort_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, mut f: F) {
-        insertion_sort(self, |a: &T, b: &T| f(a) < f(b))
+        let s = self.__rsc_m();
+        insertion_sort(s, |a: &T, b: &T| f(a) < f(b))
+    }
+}
+
+impl<T> SliceExt<T> for [T] {
+    fn __rsc_s(&self) -> &[T] {
+        self
+    }
+    fn __rsc_m(&mut self) -> &mut [T] {
+        self
     }
 }
 
@@ -347,6 +419,99 @@ impl<'a, T> IntoIterator for &'a mut [T] {
     fn into_iter(self) -> IterMut<'a, T> {
         IterMut::new(self)
     }
+}
+
+/// G38: `[S].join(sep)` for string-like S (alloc's: the exact length
+/// reserved first). Core's join and concat are one generic `Join` and
+/// `Concat`, which need G32 here.
+pub trait StrJoinExt {
+    fn join(&self, sep: &str) -> String;
+}
+
+impl<S: Borrow<str>> StrJoinExt for [S] {
+    fn join(&self, sep: &str) -> String {
+        let n = self.len();
+        if n == 0 {
+            return String::new();
+        }
+        let mut len = sep.len() * (n - 1);
+        for x in self.iter() {
+            len += Borrow::<str>::borrow(x).len();
+        }
+        let mut out = String::with_capacity(len);
+        for i in 0..n {
+            if i > 0 {
+                out.push_str(sep);
+            }
+            out.push_str(Borrow::<str>::borrow(&self[i]));
+        }
+        out
+    }
+}
+
+/// G38: `[S].concat()`: a String for String and &str items, a Vec<T> for
+/// Vec<T> and &[T] ones (alloc's, exact capacity). One trait, the item
+/// type choosing (`Concatable`): with two traits rsc calls
+/// `[Vec<T>].concat()` ambiguous (E0034, a method candidate whose impl
+/// bound fails isn't dropped).
+pub trait SliceConcatExt {
+    type Output;
+    fn concat(&self) -> Self::Output;
+}
+
+impl<S: Concatable> SliceConcatExt for [S] {
+    type Output = S::Output;
+    fn concat(&self) -> S::Output {
+        S::__rsc_concat(self)
+    }
+}
+
+#[doc(hidden)]
+pub trait Concatable: Sized {
+    type Output;
+    fn __rsc_concat(v: &[Self]) -> Self::Output;
+}
+
+impl Concatable for String {
+    type Output = String;
+    fn __rsc_concat(v: &[String]) -> String {
+        StrJoinExt::join(v, "")
+    }
+}
+
+impl<'a> Concatable for &'a str {
+    type Output = String;
+    fn __rsc_concat(v: &[&'a str]) -> String {
+        StrJoinExt::join(v, "")
+    }
+}
+
+impl<T: Clone> Concatable for Vec<T> {
+    type Output = Vec<T>;
+    fn __rsc_concat(v: &[Vec<T>]) -> Vec<T> {
+        concat_slices(v)
+    }
+}
+
+impl<'a, T: Clone> Concatable for &'a [T] {
+    type Output = Vec<T>;
+    fn __rsc_concat(v: &[&'a [T]]) -> Vec<T> {
+        concat_slices(v)
+    }
+}
+
+fn concat_slices<T: Clone, V: Borrow<[T]>>(v: &[V]) -> Vec<T> {
+    let mut len = 0;
+    for x in v.iter() {
+        len += Borrow::<[T]>::borrow(x).len();
+    }
+    let mut out = Vec::with_capacity(len);
+    for x in v.iter() {
+        for e in Borrow::<[T]>::borrow(x).iter() {
+            out.push(e.clone());
+        }
+    }
+    out
 }
 
 pub trait SliceCopyExt<T> {

@@ -1,0 +1,15 @@
+[50 -> 40 -> 30 -> 20 -> 10] (len 5)
+peek Some(50)
+pop Some(51), pop Some(40)
+reversed [10 -> 20 -> 30]
+doubled [20 -> 40 -> 60] sum 120
+sorted [apple -> apple -> banana -> cherry -> fig -> pear]
+lens [5, 5, 6, 6, 3, 4]
+squares [1 -> 4 -> 9 -> 16 -> 25 -> 36]
+even squares [4, 16, 36]
+big len 100000, top Some(99999)
+popped one
+drop c
+end of main
+drop b
+drop a

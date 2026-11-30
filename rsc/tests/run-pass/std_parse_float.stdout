@@ -1,0 +1,25 @@
+"3.14" -> 3.14 3.14
+"-0.5" -> -0.5 -0.5
+"1e3" -> 1000 1000.0
+"2.5E-3" -> 0.0025 0.0025
+".25" -> 0.25 0.25
+"7." -> 7 7.0
+"+42" -> 42 42.0
+"1e400" -> inf inf
+"-1e400" -> -inf -inf
+"4.9e-324" -> 0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005 5e-324
+"1e-400" -> 0 0.0
+"0.1" -> 0.1 0.1
+"123456789.123456789" -> 123456789.12345679 123456789.12345679
+"inf" -> inf inf
+"-Infinity" -> -inf -inf
+"NaN" -> NaN NaN
+"" -> error: cannot parse float from empty string (ParseFloatError { kind: Empty })
+"-" -> error: invalid float literal (ParseFloatError { kind: Invalid })
+"1e" -> error: invalid float literal (ParseFloatError { kind: Invalid })
+"abc" -> error: invalid float literal (ParseFloatError { kind: Invalid })
+"1.2.3" -> error: invalid float literal (ParseFloatError { kind: Invalid })
+" 1" -> error: invalid float literal (ParseFloatError { kind: Invalid })
+[0.1, 16777216.0, inf, 1e-45, -2.5]
+3
+0.30000000000000004 true

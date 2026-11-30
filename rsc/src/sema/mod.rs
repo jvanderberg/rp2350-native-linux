@@ -390,6 +390,84 @@ impl DeclMap {
     }
 }
 
+/// Decodes an imported library's FnInfo record (std.rmeta's sema section).
+pub trait LazyInfos {
+    /// The record at `off`, `len` bytes. A read error gives a placeholder
+    /// and makes [`failed`](LazyInfos::failed) true.
+    fn load(&self, off: u32, len: u32) -> FnInfo;
+    fn failed(&self) -> bool;
+}
+
+/// `Sema::fninfo`, by fn id: a `Vec<FnInfo>`'s indexing, `get`, `len`,
+/// `push` and `iter`, with the library's FnInfos (ids `0..lib`, std's)
+/// decoded from their records on first access (a compile uses ~60 of
+/// std's ~900). `iter` decodes every one (tests).
+#[derive(Default)]
+pub struct Infos {
+    lib: Vec<core::cell::OnceCell<alloc::boxed::Box<FnInfo>>>,
+    /// Each library record's (offset, length) in the section
+    ix: Vec<(u32, u32)>,
+    own: Vec<FnInfo>,
+    src: Option<alloc::rc::Rc<dyn LazyInfos>>,
+}
+
+impl Infos {
+    /// Make ids `0..ix.len()` the library's, their records at `ix`; they
+    /// decode once [`attach`](Infos::attach) gives the reader.
+    pub fn set_lib(&mut self, ix: Vec<(u32, u32)>) {
+        self.lib = (0..ix.len()).map(|_| core::cell::OnceCell::new()).collect();
+        self.ix = ix;
+    }
+    pub fn attach(&mut self, src: alloc::rc::Rc<dyn LazyInfos>) {
+        self.src = Some(src);
+    }
+    pub fn len(&self) -> usize {
+        self.lib.len() + self.own.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn push(&mut self, f: FnInfo) {
+        self.own.push(f)
+    }
+    pub fn get(&self, i: usize) -> Option<&FnInfo> {
+        match self.lib.get(i) {
+            Some(c) => Some(c.get_or_init(|| {
+                let (o, l) = self.ix[i];
+                alloc::boxed::Box::new(self.src.as_ref().expect("std's FnInfos without their reader").load(o, l))
+            })),
+            None => self.own.get(i - self.lib.len()),
+        }
+    }
+    pub fn get_mut(&mut self, i: usize) -> Option<&mut FnInfo> {
+        if i < self.lib.len() {
+            self.get(i);
+            return self.lib[i].get_mut().map(|b| &mut **b);
+        }
+        self.own.get_mut(i - self.lib.len())
+    }
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &FnInfo> + ExactSizeIterator + '_ {
+        (0..self.len()).map(|i| &self[i])
+    }
+    /// A read error decoding a library FnInfo.
+    pub fn load_failed(&self) -> bool {
+        self.src.as_ref().is_some_and(|s| s.failed())
+    }
+}
+
+impl core::ops::Index<usize> for Infos {
+    type Output = FnInfo;
+    fn index(&self, i: usize) -> &FnInfo {
+        self.get(i).expect("fn id out of range")
+    }
+}
+
+impl core::ops::IndexMut<usize> for Infos {
+    fn index_mut(&mut self, i: usize) -> &mut FnInfo {
+        self.get_mut(i).expect("fn id out of range")
+    }
+}
+
 pub struct FnInfo {
     pub src: FnSrc,
     /// The body's span in `file` (User only).
@@ -485,7 +563,7 @@ pub struct Sema {
     pub scopes: Vec<Scope>,
     pub mods: Vec<ModInfo>,
     /// Parallel to `tcx.fns`.
-    pub fninfo: Vec<FnInfo>,
+    pub fninfo: Infos,
     /// Parallel to `tcx.adts`.
     pub adtinfo: Vec<AdtInfo>,
     pub consts: Vec<ConstInfo>,
@@ -687,7 +765,7 @@ impl Sema {
             diags: Vec::new(),
             scopes: Vec::new(),
             mods: Vec::new(),
-            fninfo: Vec::new(),
+            fninfo: Infos::default(),
             adtinfo: Vec::new(),
             consts: Vec::new(),
             methods: Vec::new(),
@@ -1114,7 +1192,8 @@ impl Sema {
             if s >= self.syms_used.len() {
                 self.syms_used.resize(s + 1, false);
             }
-            if !self.syms_used[s] {
+            // (a library's symbols are taken too)
+            if !self.syms_used[s] && self.tcx.fns.lib_find(&name).is_none() {
                 self.syms_used[s] = true;
                 return name;
             }
@@ -1471,6 +1550,8 @@ impl Sema {
         // embedded source, after the crate's own files
         if let Some(mut lib) = self.std_lib.take() {
             let r = lib.import(&mut self.tcx, &mut self.sy).and_then(|_| lib.sema()).and_then(|sec| self.import_std(&sec, &lib.remap));
+            // std's FnInfos decode from the file, on demand
+            self.fninfo.attach(alloc::rc::Rc::new(stdmeta::StdInfos::new(lib.sema_records(), lib.remap.clone())));
             self.std_lib = Some(lib);
             if let Err(e) = r {
                 self.error(file, crate::syntax::ast::Sp::default(), None, cat(&["std.rmeta: ", e.msg()]));
@@ -1507,6 +1588,11 @@ impl Sema {
             crate::ir::build::finish_synthesized_fns(self, sink);
         }
         self.flush_all(sink);
+        // a std FnInfo decoded on demand that could not be read: a
+        // placeholder was used
+        if self.fninfo.load_failed() {
+            self.error(file, crate::syntax::ast::Sp::default(), None, String::from("std.rmeta: a read failed during the compile"));
+        }
         self.errors == 0
     }
 }

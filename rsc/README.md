@@ -168,6 +168,12 @@ fuzz gate or a test note pointing here.
   rustc's; only the type's name and the allocation differ.
 - **HashMap and HashSet iterate in a different order** (FNV-1a and open
   addressing, not SipHash). rustc's order is randomized anyway.
+- **No niche layout for Option yet** (G57, until it lands). `Option<Box<T>>`,
+  `Option<&T>`, `Option<Vec<T>>`, `Option<String>`, `Option<bool>` and
+  `Option<char>` carry a separate tag, so `size_of` reports 8/8/16/16/2/8 on
+  the board where rustc reports 4/4/12/12/1/4. Only `size_of` shows it in
+  output; it also costs heap per link in Box-linked lists and trees.
+  Coverage: tests/coverage (size_of probe).
 - **A fn returning `impl Trait` (G35) shows callers its body's type.**
   rsc checks the bound on the hidden type, then lets callers see the
   concrete type. A caller can use that type's inherent methods and other

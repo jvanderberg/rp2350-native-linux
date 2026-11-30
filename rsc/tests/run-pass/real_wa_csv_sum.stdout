@@ -1,0 +1,14 @@
+5 columns, 7 rows
+id       n=7 sum=28.00 min=1 max=7 mean=4.000
+region   text, longest 5
+product  text, longest 19
+amount   n=6 sum=166.74 min=-3.25 max=99.99000000000001 mean=27.790 (1 not numbers)
+qty      n=7 sum=24.00 min=0 max=10 mean=3.429
+-- amount by region
+      east      12.50 (1 rows)
+     north      57.50 (3 rows)
+     south      99.99 (2 rows)
+      west      -3.25 (1 rows)
+integer amount: [5, 40]
+"a,\"b,c": unterminated quote
+broken table: line 3: 1 fields, expected 2

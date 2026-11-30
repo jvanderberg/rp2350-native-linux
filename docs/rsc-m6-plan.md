@@ -190,7 +190,10 @@ closures).
 derives it (fields in order, and an enum's discriminant first as an isize),
 synthesized like derive(PartialEq). That's lang ids for Hash and `Hash::hash`.
 
-### 3.4 `dyn Trait` (drafted later, then frozen)
+### 3.4 `dyn Trait` (frozen 2026-11-29: docs/rsc-m6-dyn-draft.md)
+
+**Frozen** as docs/rsc-m6-dyn-draft.md (S's draft with the coordinator's
+and C's changes; budget S 4.5 KB, C 1.2 KB). The original brief:
 
 This comes after closures. S drafts its contract once closures are merged;
 the coordinator reviews it, asks C for codegen review, then freezes it here.

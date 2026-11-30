@@ -1,6 +1,0 @@
-class: rsc-reject
-signature: error[EN]: mismatched types: expected `T`, found `U` (and the other sigs.txt lines)
-seed: 6120000 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv --m6 --known-triggers (gen.py of d74c7cc)
-detail: keep(|x: i64| x * 3)(1): error[E0308]: mismatched types: expected `U`, found `{integer}`
-Hand-reduced (repro.rs). The U shows up in every message that touches the
-result (operators, match arms, comparisons). Known bug keep-call.

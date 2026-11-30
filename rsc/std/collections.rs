@@ -26,6 +26,7 @@ use super::slice::{self, SliceExt};
 use super::vec::{self, Vec};
 
 pub use self::hash_set::HashSet;
+pub use self::vec_deque::VecDeque;
 
 pub mod hash_map {
     pub use super::super::hash::DefaultHasher;
@@ -414,12 +415,13 @@ impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for HashMap<K, V> {
 impl<K: Eq + Hash, V> Extend<(K, V)> for HashMap<K, V> {
     fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, iter: I) {
         let it = iter.into_iter();
-        let (lower, _) = it.size_hint();
-        let reserve = if self.is_empty() { lower } else { (lower + 1) / 2 };
-        self.reserve(reserve);
+        self.extend_reserve(it.size_hint().0);
         it.for_each(|kv: (K, V)| {
             self.insert(kv.0, kv.1);
         });
+    }
+    fn extend_reserve(&mut self, additional: usize) {
+        self.reserve(if self.is_empty() { additional } else { (additional + 1) / 2 });
     }
 }
 
@@ -960,12 +962,13 @@ pub mod hash_set {
     impl<T: Eq + Hash> Extend<T> for HashSet<T> {
         fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
             let it = iter.into_iter();
-            let (lower, _) = it.size_hint();
-            let reserve = if self.is_empty() { lower } else { (lower + 1) / 2 };
-            self.map.reserve(reserve);
+            self.extend_reserve(it.size_hint().0);
             it.for_each(|x: T| {
                 self.insert(x);
             });
+        }
+        fn extend_reserve(&mut self, additional: usize) {
+            self.map.extend_reserve(additional);
         }
     }
 
@@ -1028,6 +1031,271 @@ pub mod hash_set {
         type IntoIter = IntoIter<T>;
         fn into_iter(self) -> IntoIter<T> {
             IntoIter { inner: self.map.into_keys() }
+        }
+    }
+}
+
+/// G36: `VecDeque<T>`, alloc's ring buffer: `head` is the first item's
+/// slot, the items run on from it, wrapping at the capacity. The buffer
+/// is a Vec kept at length 0 (so it only allocates and frees), grown as
+/// alloc's `grow_one`, then laid out as alloc's `handle_capacity_increase`.
+pub mod vec_deque {
+    use super::super::convert::From;
+    use super::super::default::Default;
+    use super::super::fmt;
+    use super::super::intrinsics::{ptr_add, ptr_read, ptr_write};
+    use super::super::iter::{DoubleEndedIterator, ExactSizeIterator, FromIterator, IntoIterator, Iterator};
+    use super::super::ops::{Drop, Index};
+    use super::super::option::Option::{self, None, Some};
+    use super::super::cmp::PartialEq;
+    use super::super::vec::Vec;
+
+    pub struct VecDeque<T> {
+        buf: Vec<T>,
+        head: usize,
+        len: usize,
+    }
+
+    /// Slot `head + i`, wrapped (`i` <= cap, `head` < cap).
+    fn wrap(head: usize, i: usize, cap: usize) -> usize {
+        if head >= cap - i { i - (cap - head) } else { head + i }
+    }
+
+    impl<T> VecDeque<T> {
+        pub fn new() -> VecDeque<T> {
+            VecDeque { buf: Vec::new(), head: 0, len: 0 }
+        }
+
+        pub fn with_capacity(capacity: usize) -> VecDeque<T> {
+            VecDeque { buf: Vec::with_capacity(capacity), head: 0, len: 0 }
+        }
+
+        pub fn capacity(&self) -> usize {
+            self.buf.cap
+        }
+
+        pub fn len(&self) -> usize {
+            self.len
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        fn slot(&self, i: usize) -> *mut T {
+            unsafe { ptr_add(self.buf.ptr, wrap(self.head, i, self.buf.cap)) }
+        }
+
+        /// alloc's grow: one more slot, amortized, then the wrapped part
+        /// moved so the items stay in order.
+        fn grow(&mut self) {
+            let old = self.buf.cap;
+            self.buf.reserve(old + 1);
+            let new = self.buf.cap;
+            if self.head <= old - self.len {
+                return;
+            }
+            let head_len = old - self.head;
+            let tail_len = self.len - head_len;
+            let p = self.buf.ptr;
+            unsafe {
+                if head_len > tail_len && new - old >= tail_len {
+                    // the wrapped tail after the old end
+                    for k in 0..tail_len {
+                        ptr_write(ptr_add(p, old + k), ptr_read(ptr_add(p, k) as *const T));
+                    }
+                } else {
+                    // the head part to the new end (from its last item:
+                    // the ranges may overlap)
+                    let new_head = new - head_len;
+                    let mut k = head_len;
+                    while k > 0 {
+                        k -= 1;
+                        ptr_write(ptr_add(p, new_head + k), ptr_read(ptr_add(p, self.head + k) as *const T));
+                    }
+                    self.head = new_head;
+                }
+            }
+        }
+
+        pub fn push_back(&mut self, value: T) {
+            if self.len == self.buf.cap {
+                self.grow();
+            }
+            unsafe { ptr_write(self.slot(self.len), value) }
+            self.len += 1;
+        }
+
+        pub fn push_front(&mut self, value: T) {
+            if self.len == self.buf.cap {
+                self.grow();
+            }
+            self.head = if self.head == 0 { self.buf.cap - 1 } else { self.head - 1 };
+            self.len += 1;
+            unsafe { ptr_write(self.slot(0), value) }
+        }
+
+        pub fn pop_front(&mut self) -> Option<T> {
+            if self.len == 0 {
+                return None;
+            }
+            let p = self.slot(0);
+            self.head = wrap(self.head, 1, self.buf.cap);
+            self.len -= 1;
+            Some(unsafe { ptr_read(p as *const T) })
+        }
+
+        pub fn pop_back(&mut self) -> Option<T> {
+            if self.len == 0 {
+                return None;
+            }
+            self.len -= 1;
+            Some(unsafe { ptr_read(self.slot(self.len) as *const T) })
+        }
+
+        pub fn get(&self, index: usize) -> Option<&T> {
+            if index < self.len { Some(unsafe { &*self.slot(index) }) } else { None }
+        }
+
+        pub fn front(&self) -> Option<&T> {
+            self.get(0)
+        }
+
+        pub fn back(&self) -> Option<&T> {
+            if self.len == 0 { None } else { self.get(self.len - 1) }
+        }
+
+        pub fn iter(&self) -> Iter<'_, T> {
+            Iter { ptr: self.buf.ptr, cap: self.buf.cap, head: self.head, i: 0, j: self.len, _life: None }
+        }
+
+        /// Each item dropped, front to back (alloc's order), and the head
+        /// back at slot 0.
+        pub fn clear(&mut self) {
+            let n = self.len;
+            self.len = 0;
+            for i in 0..n {
+                unsafe { ptr_read(self.slot(i) as *const T) };
+            }
+            self.head = 0;
+        }
+    }
+
+    impl<T: PartialEq> VecDeque<T> {
+        pub fn contains(&self, x: &T) -> bool {
+            let mut it = self.iter();
+            while let Some(e) = it.next() {
+                if *e == *x {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    impl<T> Drop for VecDeque<T> {
+        fn drop(&mut self) {
+            self.clear();
+        }
+    }
+
+    impl<T> Default for VecDeque<T> {
+        fn default() -> VecDeque<T> {
+            VecDeque::new()
+        }
+    }
+
+    impl<T> Index<usize> for VecDeque<T> {
+        type Output = T;
+        #[track_caller]
+        fn index(&self, index: usize) -> &T {
+            match self.get(index) {
+                Some(x) => x,
+                None => panic!("Out of bounds access"),
+            }
+        }
+    }
+
+    /// The Vec's buffer, its items from slot 0 (alloc's: no copy).
+    impl<T> From<Vec<T>> for VecDeque<T> {
+        fn from(v: Vec<T>) -> VecDeque<T> {
+            let mut v = v;
+            let len = v.len;
+            v.len = 0;
+            VecDeque { buf: v, head: 0, len }
+        }
+    }
+
+    /// Through a Vec, as alloc's (so its capacity is Vec's).
+    impl<T> FromIterator<T> for VecDeque<T> {
+        fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> VecDeque<T> {
+            VecDeque::from(Vec::from_iter(iter))
+        }
+    }
+
+    /// `[a, b]`, as rustc's debug_list (without `{:#?}`'s layout).
+    impl<T: fmt::Debug> fmt::Debug for VecDeque<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("[")?;
+            let mut it = self.iter();
+            let mut first = true;
+            while let Some(x) = it.next() {
+                if !first {
+                    f.write_str(", ")?;
+                }
+                first = false;
+                write!(f, "{:?}", x)?;
+            }
+            f.write_str("]")
+        }
+    }
+
+    /// `VecDeque::iter`'s: logical positions `i..j` (TrustedLen and
+    /// TrustedRandomAccess, as alloc's).
+    pub struct Iter<'a, T> {
+        ptr: *mut T,
+        cap: usize,
+        head: usize,
+        i: usize,
+        j: usize,
+        _life: Option<&'a T>,
+    }
+
+    impl<'a, T> Iterator for Iter<'a, T> {
+        type Item = &'a T;
+        fn __rsc_spec() -> u8 {
+            3
+        }
+        fn next(&mut self) -> Option<&'a T> {
+            if self.i == self.j {
+                return None;
+            }
+            let p = unsafe { ptr_add(self.ptr, wrap(self.head, self.i, self.cap)) };
+            self.i += 1;
+            Some(unsafe { &*p })
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (self.j - self.i, Some(self.j - self.i))
+        }
+    }
+
+    impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
+        fn next_back(&mut self) -> Option<&'a T> {
+            if self.i == self.j {
+                return None;
+            }
+            self.j -= 1;
+            Some(unsafe { &*ptr_add(self.ptr, wrap(self.head, self.j, self.cap)) })
+        }
+    }
+
+    impl<'a, T> ExactSizeIterator for Iter<'a, T> {}
+
+    impl<'a, T> IntoIterator for &'a VecDeque<T> {
+        type Item = &'a T;
+        type IntoIter = Iter<'a, T>;
+        fn into_iter(self) -> Iter<'a, T> {
+            self.iter()
         }
     }
 }

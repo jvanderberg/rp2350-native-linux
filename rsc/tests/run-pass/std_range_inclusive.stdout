@@ -1,0 +1,11 @@
+1..=3 (3, Some(3)) 3 false
+Some(1) Some(3) Some(2)
+2..=2 (exhausted) true false
+None
+None true (0, Some(0))
+Some(12) Some(14) None 13..=13 (exhausted)
+None 13..=13 (exhausted)
+Some(3) 3..=3 (exhausted) false false
+[2, 1, 0, -1, -2] 55 5 (1, 4)
+true true 2 6
+Some(254) Some(255) None 255..=255 (exhausted)

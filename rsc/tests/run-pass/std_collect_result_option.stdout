@@ -1,0 +1,5 @@
+Ok([1, 2, 30]) 4
+err invalid digit found in string
+Err("bad") [true, true, false]
+Some([1, 2]) None Some("hi") 4
+Ok([])

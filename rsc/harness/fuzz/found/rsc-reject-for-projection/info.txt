@@ -1,6 +1,0 @@
-class: rsc-reject
-signature: error[EN]: `Map<_, _>` is not an iterator (and the other sigs.txt lines)
-seed: 7400000 --size 1.0 --clone --eq --ord --heap --conv --m7 --known-triggers (gen.py of 05985f1)
-detail: for x in w.iter().take(2) { *x as u8 }: error[E0614]: type `_` cannot be dereferenced
-Hand-reduced (repro.rs). G26 in the plan. gen.py uses while let over next() with a
-typed let of the item for an adapter chain unless --known-triggers. Known bug for-projection.

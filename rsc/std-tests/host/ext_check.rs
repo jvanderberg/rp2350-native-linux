@@ -21,7 +21,7 @@ fn main() {
         "", " ", "a", "  hello  ", "\t\n x \r\n", "héllo wörld", "\u{a0}\u{3000}mid\u{2029}\u{85}", "€uro€", "🦀crab🦀",
         "abcabc", "ABCdef", "\u{200b}zero-width", "x\u{1680}",
     ];
-    let pats = ["", "a", "bc", "abc", "l", "llo", "€", "🦀", "crab", "zzz", " ", "é"];
+    let pats = ["", "a", "bc", "abc", "l", "llo", "€", "🦀", "crab", "zzz", " ", "é", "bcabc", "abcabc", "€uro€", "o€"];
     for s in strs {
         let s: &str = s;
         assert_eq!(StrExt::trim(s), s.trim(), "trim {:?}", s);
@@ -44,6 +44,30 @@ fn main() {
             assert_eq!(StrExt::contains(s, p), s.contains(p));
             assert_eq!(StrExt::starts_with(s, p), s.starts_with(p));
             assert_eq!(StrExt::ends_with(s, p), s.ends_with(p));
+            let r = match StrExt::rfind(s, p) {
+                SOption::Some(i) => Some(i),
+                SOption::None => None,
+            };
+            assert_eq!(r, s.rfind(p), "rfind {:?} {:?}", s, p);
+            // &String and &&str, as rustc's Pattern takes them
+            let o = stdlite::string::String::from(p);
+            let (a, b) = (match StrExt::find(s, &o) { SOption::Some(i) => Some(i), SOption::None => None }, s.find(&String::from(p)));
+            assert_eq!(a, b, "find &String {:?} {:?}", s, p);
+            assert_eq!(StrExt::rfind(s, &&*p).is_some(), s.rfind(&p).is_some());
+            assert_eq!(StrExt::starts_with(s, &o), s.starts_with(p));
+            assert_eq!(StrExt::ends_with(s, &&*p), s.ends_with(&p));
+        }
+        // char patterns: every char of every test string, and some absent
+        let mut cs: Vec<char> = strs.iter().flat_map(|t| t.chars()).collect();
+        cs.extend(['q', '\0', '\u{10ffff}', 'é']);
+        for c in cs {
+            let f = match StrExt::find(s, c) { SOption::Some(i) => Some(i), SOption::None => None };
+            assert_eq!(f, s.find(c), "find {:?} {:?}", s, c);
+            let r = match StrExt::rfind(s, c) { SOption::Some(i) => Some(i), SOption::None => None };
+            assert_eq!(r, s.rfind(c), "rfind {:?} {:?}", s, c);
+            assert_eq!(StrExt::contains(s, c), s.contains(c), "contains {:?} {:?}", s, c);
+            assert_eq!(StrExt::starts_with(s, c), s.starts_with(c), "starts_with {:?} {:?}", s, c);
+            assert_eq!(StrExt::ends_with(s, c), s.ends_with(c), "ends_with {:?} {:?}", s, c);
         }
         for t in strs {
             assert_eq!(StrExt::eq_ignore_ascii_case(s, t), s.eq_ignore_ascii_case(t));
@@ -258,6 +282,116 @@ fn main() {
         )*};
     }
     check_parse!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+    // 3.7's slice methods by path against core: the split family over
+    // every length and mid, and the pointers
+    for len in 0..6usize {
+        let base: Vec<i32> = (0..len as i32).map(|x| x * 3 - 4).collect();
+        let a: &[i32] = &base;
+        let f = |x: SOption<(&i32, &[i32])>| match x {
+            SOption::Some((h, t)) => Some((*h, t.to_vec())),
+            SOption::None => None,
+        };
+        assert_eq!(f(SliceExt::split_first(a)), a.split_first().map(|(h, t)| (*h, t.to_vec())));
+        assert_eq!(f(SliceExt::split_last(a)), a.split_last().map(|(h, t)| (*h, t.to_vec())));
+        let (mut m1, mut m2) = (base.clone(), base.clone());
+        if let SOption::Some((h, t)) = SliceExt::split_first_mut(&mut m1[..]) {
+            *h += 100;
+            for x in t.iter_mut() {
+                *x -= 1;
+            }
+        }
+        if let Some((h, t)) = m2.split_first_mut() {
+            *h += 100;
+            for x in t.iter_mut() {
+                *x -= 1;
+            }
+        }
+        if let SOption::Some((l, t)) = SliceExt::split_last_mut(&mut m1[..]) {
+            *l *= 7;
+            if t.len() > 0 {
+                t[0] = 9;
+            }
+        }
+        if let Some((l, t)) = m2.split_last_mut() {
+            *l *= 7;
+            if t.len() > 0 {
+                t[0] = 9;
+            }
+        }
+        assert_eq!(m1, m2, "split_*_mut {}", len);
+        for mid in 0..=len {
+            let (mut m1, mut m2) = (base.clone(), base.clone());
+            let (x1, y1) = SliceExt::split_at_mut(&mut m1[..], mid);
+            let (x2, y2) = m2.split_at_mut(mid);
+            assert_eq!((x1.to_vec(), y1.to_vec()), (x2.to_vec(), y2.to_vec()));
+            for v in x1.iter_mut().chain(y1.iter_mut()) {
+                *v += 1;
+            }
+            for v in x2.iter_mut().chain(y2.iter_mut()) {
+                *v += 1;
+            }
+            assert_eq!(m1, m2);
+        }
+        assert_eq!(SliceExt::as_ptr(a), a.as_ptr());
+        let (r1, r2) = (SliceExt::as_ptr_range(a), a.as_ptr_range());
+        assert_eq!((r1.start, r1.end), (r2.start, r2.end));
+        let mut m = base.clone();
+        let p1 = SliceExt::as_mut_ptr(&mut m[..]);
+        assert_eq!(p1, m.as_mut_ptr());
+    }
+    let zst = [(), (), ()];
+    let (r1, r2) = (SliceExt::as_ptr_range(&zst[..]), zst.as_ptr_range());
+    assert_eq!((r1.start, r1.end), (r2.start, r2.end));
+    let d: &[u8] = stdlite::default::Default::default();
+    let dm: &mut [u8] = stdlite::default::Default::default();
+    assert_eq!((d.len(), dm.len()), (0, 0));
+    let mut w = [1, 2, 3];
+    let mut rest: &mut [i32] = &mut w;
+    let head = stdlite::mem::take(&mut rest);
+    head[1] = 20;
+    assert_eq!((rest.len(), w), (0, [1, 20, 3]));
+    // 3.7's std::ptr and std::char against core's
+    use stdlite::ptr::PtrExt;
+    let x = 3u64;
+    let (pn, pm): (*const u64, *mut u64) = (stdlite::ptr::null(), stdlite::ptr::null_mut());
+    assert_eq!((pn, pm), (core::ptr::null(), core::ptr::null_mut()));
+    assert_eq!((PtrExt::is_null(pn), PtrExt::is_null(pm)), (true, true));
+    assert_eq!(PtrExt::is_null(&x as *const u64), false);
+    let arr = [5u32, 6, 7, 8];
+    let p = arr.as_ptr();
+    unsafe {
+        assert_eq!((PtrExt::add(p, 3), PtrExt::offset(PtrExt::add(p, 3), -2), PtrExt::sub(PtrExt::add(p, 3), 3)), (p.add(3), p.add(3).offset(-2), p.add(3).sub(3)));
+        let mut m = [0u8; 4];
+        let pm = m.as_mut_ptr();
+        assert_eq!((PtrExt::add(pm, 2), PtrExt::offset(pm, 1), PtrExt::sub(PtrExt::add(pm, 4), 1)), (pm.add(2), pm.offset(1), pm.add(4).sub(1)));
+    }
+    let mut y = 4u8;
+    assert_eq!(PtrExt::is_null(&mut y as *mut u8), false);
+    let mut i: u32 = 0;
+    loop {
+        let a = match stdlite::char::from_u32(i) {
+            SOption::Some(c) => Some(c),
+            SOption::None => None,
+        };
+        assert_eq!(a, core::char::from_u32(i), "from_u32 {:x}", i);
+        if let Some(c) = a {
+            assert_eq!(unsafe { stdlite::char::from_u32_unchecked(i) }, c);
+        }
+        if i >= 0xFFFF_FFF0 {
+            break;
+        }
+        // every value near the edges, every 251st elsewhere
+        i = if i < 0x11_0100 && (i < 0x100 || (i > 0xD700 && i < 0xE100) || i > 0x10_FF00) { i + 1 } else { i.saturating_add(251) };
+    }
+    for radix in 2..=36u32 {
+        for num in 0..40u32 {
+            let a = match stdlite::char::from_digit(num, radix) {
+                SOption::Some(c) => Some(c),
+                SOption::None => None,
+            };
+            assert_eq!(a, core::char::from_digit(num, radix));
+        }
+    }
     println!("ext_check ok");
     // vec::__from_array (G3a's by-value array IntoIterator): the items
     // moved, each dropped once, by the Vec

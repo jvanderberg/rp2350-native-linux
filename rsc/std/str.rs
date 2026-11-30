@@ -3,6 +3,9 @@
 
 use super::option::Option::{self, None, Some};
 use super::result::Result;
+use super::fmt;
+use super::intrinsics::{char_from_u32_unchecked, str_from_utf8_unchecked};
+use super::iter::{DoubleEndedIterator, ExactSizeIterator, Iterator};
 use super::string::String;
 
 /// A type parsed from a string (`str::parse`); the integers' are in
@@ -36,9 +39,39 @@ pub fn decode_at(b: &[u8], i: usize) -> (u32, usize) {
     }
 }
 
-/// Whether `b` is UTF-8 (core's rules: no overlong forms, surrogates or
-/// chars past U+10FFFF).
-pub fn is_utf8(b: &[u8]) -> bool {
+/// Why bytes aren't UTF-8 (core's): the valid prefix's length, and the
+/// bad sequence's length (None when the input ends inside it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Utf8Error {
+    valid_up_to: usize,
+    error_len: Option<u8>,
+}
+
+impl Utf8Error {
+    pub fn valid_up_to(&self) -> usize {
+        self.valid_up_to
+    }
+
+    pub fn error_len(&self) -> Option<usize> {
+        match self.error_len {
+            Some(n) => Some(n as usize),
+            None => None,
+        }
+    }
+}
+
+impl fmt::Display for Utf8Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.error_len {
+            Some(n) => write!(f, "invalid utf-8 sequence of {} bytes from index {}", n, self.valid_up_to),
+            None => write!(f, "incomplete utf-8 byte sequence from index {}", self.valid_up_to),
+        }
+    }
+}
+
+/// The first sequence of `b` that isn't UTF-8 (core's run_utf8_validation:
+/// no overlong forms, surrogates or chars past U+10FFFF).
+pub fn utf8_error(b: &[u8]) -> Option<Utf8Error> {
     let n = b.len();
     let mut i = 0;
     while i < n {
@@ -62,21 +95,36 @@ pub fn is_utf8(b: &[u8]) -> bool {
         } else if x == 0xF4 {
             (4, 0x80, 0x8F)
         } else {
-            return false;
+            return Some(Utf8Error { valid_up_to: i, error_len: Some(1) });
         };
-        if n - i < w || b[i + 1] < lo || b[i + 1] > hi {
-            return false;
-        }
-        let mut k = 2;
+        let mut k = 1;
         while k < w {
-            if b[i + k] & 0xC0 != 0x80 {
-                return false;
+            if i + k >= n {
+                return Some(Utf8Error { valid_up_to: i, error_len: None });
+            }
+            let y = b[i + k];
+            let bad = if k == 1 { y < lo || y > hi } else { y & 0xC0 != 0x80 };
+            if bad {
+                return Some(Utf8Error { valid_up_to: i, error_len: Some(k as u8) });
             }
             k += 1;
         }
         i += w;
     }
-    true
+    None
+}
+
+/// Whether `b` is UTF-8.
+pub fn is_utf8(b: &[u8]) -> bool {
+    utf8_error(b).is_none()
+}
+
+/// `std::str::from_utf8`.
+pub fn from_utf8(v: &[u8]) -> Result<&str, Utf8Error> {
+    match utf8_error(v) {
+        None => Result::Ok(unsafe { str_from_utf8_unchecked(v) }),
+        Some(e) => Result::Err(e),
+    }
 }
 
 /// Whether `p` occurs in `s` at byte `at` (`at + p.len() <= s.len()`).
@@ -116,19 +164,6 @@ pub fn is_char_boundary(s: &str, index: usize) -> bool {
         return true;
     }
     index < s.len() && s.as_bytes()[index] & 0xC0 != 0x80
-}
-
-pub fn find(s: &str, pat: &str) -> Option<usize> {
-    let (s, p) = (s.as_bytes(), pat.as_bytes());
-    if p.len() > s.len() {
-        return None;
-    }
-    for i in 0..s.len() - p.len() + 1 {
-        if matches_at(s, p, i) {
-            return Some(i);
-        }
-    }
-    None
 }
 
 pub fn trim_start(s: &str) -> &str {
@@ -185,84 +220,769 @@ fn repeat(s: &str, n: usize) -> String {
     r
 }
 
-/// The methods forward to the free functions above, which std-lite calls
-/// directly (under rustc, str's inherent methods would shadow these).
-pub trait StrExt {
-    fn is_char_boundary(&self, index: usize) -> bool;
-    fn starts_with(&self, pat: &str) -> bool;
-    fn ends_with(&self, pat: &str) -> bool;
-    fn find(&self, pat: &str) -> Option<usize>;
-    fn contains(&self, pat: &str) -> bool;
-    fn trim_start(&self) -> &str;
-    fn trim_end(&self) -> &str;
-    fn trim(&self) -> &str;
-    fn eq_ignore_ascii_case(&self, other: &str) -> bool;
-    fn to_ascii_uppercase(&self) -> String;
-    fn to_ascii_lowercase(&self) -> String;
-    fn repeat(&self, n: usize) -> String;
-    fn to_owned(&self) -> String;
-    fn parse<F: FromStr>(&self) -> Result<F, F::Err>;
+/// What the searching methods take: a char, a `&str` (also `&String` and
+/// `&&str`, which coerced to `&str` before these were generic) or an
+/// `FnMut(char) -> bool`, called once per char in the order rustc calls
+/// it. A char pattern gives `__rsc_hit`; a `&str` one overrides `__rsc_at`
+/// and `__rsc_back`.
+pub trait Pattern: Sized {
+    fn __rsc_hit(&mut self, c: char) -> bool {
+        let _ = c;
+        false
+    }
+
+    /// The length of the match starting at byte `i` and ending by `hi`
+    /// (char boundaries, `i <= hi`), if there is one.
+    fn __rsc_at(&mut self, s: &str, i: usize, hi: usize) -> Option<usize> {
+        if i < hi {
+            let (c, n) = decode_at(s.as_bytes(), i);
+            if self.__rsc_hit(unsafe { char_from_u32_unchecked(c) }) {
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    /// The length of the match ending at byte `i` and starting from `lo`.
+    fn __rsc_back(&mut self, s: &str, lo: usize, i: usize) -> Option<usize> {
+        if i > lo {
+            let (c, n) = decode_before(s.as_bytes(), i);
+            if self.__rsc_hit(unsafe { char_from_u32_unchecked(c) }) {
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    /// The match's length in bytes when it's fixed (replace's capacity).
+    fn __rsc_len(&self) -> Option<usize> {
+        None
+    }
 }
 
-impl StrExt for str {
+/// The patterns that search the same from both ends (rustc's
+/// DoubleEndedSearcher): the char ones. Split and RSplit are
+/// DoubleEndedIterators over these, and trim_matches takes them.
+pub trait CharPattern: Pattern {}
+
+impl Pattern for char {
+    fn __rsc_hit(&mut self, c: char) -> bool {
+        c == *self
+    }
+    fn __rsc_len(&self) -> Option<usize> {
+        Some(CharExt::len_utf8(*self))
+    }
+}
+
+impl CharPattern for char {}
+
+// G25: rsc's coherence check rejects this blanket impl beside the direct
+// ones (E0119; it doesn't use `F: FnMut` to rule out char and &str), so
+// closure patterns wait on the fix.
+// impl<F: FnMut(char) -> bool> Pattern for F {
+//     fn __rsc_hit(&mut self, c: char) -> bool {
+//         self(c)
+//     }
+// }
+// impl<F: FnMut(char) -> bool> CharPattern for F {}
+
+/// The char at byte `i`, if `i` isn't the end, and its length.
+fn char_at(s: &str, i: usize) -> Option<(char, usize)> {
+    if i >= s.len() {
+        return None;
+    }
+    let (c, n) = decode_at(s.as_bytes(), i);
+    Some((unsafe { char_from_u32_unchecked(c) }, n))
+}
+
+/// The string-like patterns' text (rustc's `&str`, `&String` and `&&str`
+/// patterns, as one impl).
+pub trait StrLike {
+    fn __rsc_str(&self) -> &str;
+}
+
+impl StrLike for str {
+    fn __rsc_str(&self) -> &str {
+        self
+    }
+}
+
+impl StrLike for String {
+    fn __rsc_str(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl StrLike for &str {
+    fn __rsc_str(&self) -> &str {
+        self
+    }
+}
+
+impl<T: StrLike + ?Sized> Pattern for &T {
+    fn __rsc_at(&mut self, s: &str, i: usize, hi: usize) -> Option<usize> {
+        let p = self.__rsc_str();
+        if p.len() <= hi - i && matches_at(s.as_bytes(), p.as_bytes(), i) { Some(p.len()) } else { None }
+    }
+    fn __rsc_back(&mut self, s: &str, lo: usize, i: usize) -> Option<usize> {
+        let p = self.__rsc_str();
+        if p.len() <= i - lo && matches_at(s.as_bytes(), p.as_bytes(), i - p.len()) { Some(p.len()) } else { None }
+    }
+    fn __rsc_len(&self) -> Option<usize> {
+        Some(self.__rsc_str().len())
+    }
+}
+
+/// A pattern's matches in `s[lo..hi]`, from either end (rustc's Searcher
+/// and ReverseSearcher; the ends close in as matches are taken). Matches
+/// start and end on char boundaries; an empty `&str` matches at each one.
+pub struct Search<'a, P> {
+    s: &'a str,
+    pat: P,
+    lo: usize,
+    hi: usize,
+    done: bool,
+}
+
+impl<'a, P: Pattern> Search<'a, P> {
+    fn new(s: &'a str, pat: P) -> Search<'a, P> {
+        Search { s, pat, lo: 0, hi: s.len(), done: false }
+    }
+
+    fn next(&mut self) -> Option<(usize, usize)> {
+        let mut i = self.lo;
+        while !self.done {
+            if let Some(n) = self.pat.__rsc_at(self.s, i, self.hi) {
+                if n > 0 {
+                    self.lo = i + n;
+                } else if i < self.hi {
+                    self.lo = i + decode_at(self.s.as_bytes(), i).1;
+                } else {
+                    self.done = true;
+                }
+                return Some((i, i + n));
+            }
+            if i >= self.hi {
+                self.done = true;
+            } else {
+                i += decode_at(self.s.as_bytes(), i).1;
+            }
+        }
+        None
+    }
+
+    fn next_back(&mut self) -> Option<(usize, usize)> {
+        let mut i = self.hi;
+        while !self.done {
+            if let Some(n) = self.pat.__rsc_back(self.s, self.lo, i) {
+                if n > 0 {
+                    self.hi = i - n;
+                } else if i > self.lo {
+                    self.hi = i - decode_before(self.s.as_bytes(), i).1;
+                } else {
+                    self.done = true;
+                }
+                return Some((i - n, i));
+            }
+            if i <= self.lo {
+                self.done = true;
+            } else {
+                i -= decode_before(self.s.as_bytes(), i).1;
+            }
+        }
+        None
+    }
+}
+
+/// `str::chars`: rustc's, by the UTF-8 left (`size_hint` its
+/// `((len + 3) / 4, Some(len))`).
+#[derive(Clone)]
+pub struct Chars<'a> {
+    s: &'a str,
+}
+
+impl<'a> Chars<'a> {
+    pub fn as_str(&self) -> &'a str {
+        self.s
+    }
+}
+
+impl<'a> Iterator for Chars<'a> {
+    type Item = char;
+    fn next(&mut self) -> Option<char> {
+        match char_at(self.s, 0) {
+            Some((c, n)) => {
+                self.s = &self.s[n..];
+                Some(c)
+            }
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        ((self.s.len() + 3) / 4, Some(self.s.len()))
+    }
+}
+
+impl<'a> DoubleEndedIterator for Chars<'a> {
+    fn next_back(&mut self) -> Option<char> {
+        let n = self.s.len();
+        if n == 0 {
+            return None;
+        }
+        let (c, w) = decode_before(self.s.as_bytes(), n);
+        self.s = &self.s[..n - w];
+        Some(unsafe { char_from_u32_unchecked(c) })
+    }
+}
+
+/// `str::char_indices`: each char with its byte offset.
+#[derive(Clone)]
+pub struct CharIndices<'a> {
+    front: usize,
+    iter: Chars<'a>,
+}
+
+impl<'a> CharIndices<'a> {
+    pub fn as_str(&self) -> &'a str {
+        self.iter.s
+    }
+}
+
+impl<'a> Iterator for CharIndices<'a> {
+    type Item = (usize, char);
+    fn next(&mut self) -> Option<(usize, char)> {
+        let before = self.iter.s.len();
+        match self.iter.next() {
+            Some(c) => {
+                let i = self.front;
+                self.front += before - self.iter.s.len();
+                Some((i, c))
+            }
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
+}
+
+impl<'a> DoubleEndedIterator for CharIndices<'a> {
+    fn next_back(&mut self) -> Option<(usize, char)> {
+        match self.iter.next_back() {
+            Some(c) => Some((self.front + self.iter.s.len(), c)),
+            None => None,
+        }
+    }
+}
+
+/// `str::bytes`: the slice iterator's bytes, copied.
+#[derive(Clone)]
+pub struct Bytes<'a> {
+    iter: super::slice::Iter<'a, u8>,
+}
+
+impl<'a> Iterator for Bytes<'a> {
+    type Item = u8;
+    fn __rsc_spec() -> u8 {
+        3
+    }
+    fn next(&mut self) -> Option<u8> {
+        match self.iter.next() {
+            Some(b) => Some(*b),
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
+}
+
+impl<'a> DoubleEndedIterator for Bytes<'a> {
+    fn next_back(&mut self) -> Option<u8> {
+        match self.iter.next_back() {
+            Some(b) => Some(*b),
+            None => None,
+        }
+    }
+}
+
+impl<'a> ExactSizeIterator for Bytes<'a> {}
+
+/// A line without its `\n` or `\r\n` (rustc's LinesMap).
+fn strip_newline(l: &str) -> &str {
+    let b = l.as_bytes();
+    let n = b.len();
+    if n > 0 && b[n - 1] == b'\n' {
+        if n > 1 && b[n - 2] == b'\r' { &l[..n - 2] } else { &l[..n - 1] }
+    } else {
+        l
+    }
+}
+
+/// `str::lines`: split after each `\n` (no empty last line), each line
+/// without its `\n` or `\r\n`.
+#[derive(Clone)]
+pub struct Lines<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Iterator for Lines<'a> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        let b = self.rest.as_bytes();
+        if b.len() == 0 {
+            return None;
+        }
+        let mut i = 0;
+        while i < b.len() && b[i] != b'\n' {
+            i += 1;
+        }
+        let end = if i < b.len() { i + 1 } else { i };
+        let l = &self.rest[..end];
+        self.rest = &self.rest[end..];
+        Some(strip_newline(l))
+    }
+}
+
+impl<'a> DoubleEndedIterator for Lines<'a> {
+    fn next_back(&mut self) -> Option<&'a str> {
+        let b = self.rest.as_bytes();
+        let n = b.len();
+        if n == 0 {
+            return None;
+        }
+        // the start of the last line: after the `\n` before its end
+        let mut i = if b[n - 1] == b'\n' { n - 1 } else { n };
+        while i > 0 && b[i - 1] != b'\n' {
+            i -= 1;
+        }
+        let l = &self.rest[i..];
+        self.rest = &self.rest[..i];
+        Some(strip_newline(l))
+    }
+}
+
+/// `str::split_whitespace`: the runs of non-whitespace chars.
+#[derive(Clone)]
+pub struct SplitWhitespace<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Iterator for SplitWhitespace<'a> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        let s = trim_start(self.rest);
+        if s.len() == 0 {
+            self.rest = s;
+            return None;
+        }
+        let b = s.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            let (c, n) = decode_at(b, i);
+            if is_whitespace(c) {
+                break;
+            }
+            i += n;
+        }
+        self.rest = &s[i..];
+        Some(&s[..i])
+    }
+}
+
+impl<'a> DoubleEndedIterator for SplitWhitespace<'a> {
+    fn next_back(&mut self) -> Option<&'a str> {
+        let s = trim_end(self.rest);
+        if s.len() == 0 {
+            self.rest = s;
+            return None;
+        }
+        let b = s.as_bytes();
+        let mut i = b.len();
+        while i > 0 {
+            let (c, n) = decode_before(b, i);
+            if is_whitespace(c) {
+                break;
+            }
+            i -= n;
+        }
+        self.rest = &s[..i];
+        Some(&s[i..])
+    }
+}
+
+/// `str::split`: the pieces between the matches (rustc's SplitInternal,
+/// trailing empty piece allowed).
+pub struct Split<'a, P> {
+    start: usize,
+    end: usize,
+    m: Search<'a, P>,
+    finished: bool,
+    /// core's allow_trailing_empty (false for split_inclusive)
+    trailing: bool,
+    /// split_inclusive's: each piece keeps its match
+    inclusive: bool,
+}
+
+impl<'a, P: Pattern> Split<'a, P> {
+    /// The rest as one piece, once.
+    fn get_end(&mut self) -> Option<&'a str> {
+        if self.finished {
+            return None;
+        }
+        self.finished = true;
+        if self.trailing || self.end > self.start { Some(&self.m.s[self.start..self.end]) } else { None }
+    }
+}
+
+impl<'a, P: Pattern> Iterator for Split<'a, P> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        if self.finished {
+            return None;
+        }
+        match self.m.next() {
+            Some((a, b)) => {
+                let piece = &self.m.s[self.start..if self.inclusive { b } else { a }];
+                self.start = b;
+                Some(piece)
+            }
+            None => self.get_end(),
+        }
+    }
+}
+
+impl<'a, P: Pattern> Split<'a, P> {
+    fn back(&mut self) -> Option<&'a str> {
+        if self.finished {
+            return None;
+        }
+        if !self.trailing {
+            // core's: an empty last piece is skipped, once
+            self.trailing = true;
+            match self.back() {
+                Some(p) if p.len() > 0 => return Some(p),
+                _ => {
+                    if self.finished {
+                        return None;
+                    }
+                }
+            }
+        }
+        match self.m.next_back() {
+            Some((a, b)) => {
+                let piece = &self.m.s[b..self.end];
+                self.end = if self.inclusive { b } else { a };
+                Some(piece)
+            }
+            None => {
+                self.finished = true;
+                Some(&self.m.s[self.start..self.end])
+            }
+        }
+    }
+}
+
+impl<'a, P: CharPattern> DoubleEndedIterator for Split<'a, P> {
+    fn next_back(&mut self) -> Option<&'a str> {
+        self.back()
+    }
+}
+
+/// `str::rsplit`: split's pieces from the end.
+pub struct RSplit<'a, P> {
+    inner: Split<'a, P>,
+}
+
+impl<'a, P: Pattern> Iterator for RSplit<'a, P> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        self.inner.back()
+    }
+}
+
+impl<'a, P: CharPattern> DoubleEndedIterator for RSplit<'a, P> {
+    fn next_back(&mut self) -> Option<&'a str> {
+        self.inner.next()
+    }
+}
+
+/// `str::split_inclusive`'s.
+pub struct SplitInclusive<'a, P> {
+    inner: Split<'a, P>,
+}
+
+impl<'a, P: Pattern> Iterator for SplitInclusive<'a, P> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        self.inner.next()
+    }
+}
+
+impl<'a, P: CharPattern> DoubleEndedIterator for SplitInclusive<'a, P> {
+    fn next_back(&mut self) -> Option<&'a str> {
+        self.inner.back()
+    }
+}
+
+/// `str::matches`'s: the matched text, in turn.
+pub struct Matches<'a, P> {
+    m: Search<'a, P>,
+}
+
+impl<'a, P: Pattern> Iterator for Matches<'a, P> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        match self.m.next() {
+            Some((a, b)) => Some(&self.m.s[a..b]),
+            None => None,
+        }
+    }
+}
+
+impl<'a, P: CharPattern> DoubleEndedIterator for Matches<'a, P> {
+    fn next_back(&mut self) -> Option<&'a str> {
+        match self.m.next_back() {
+            Some((a, b)) => Some(&self.m.s[a..b]),
+            None => None,
+        }
+    }
+}
+
+/// `str::splitn`: at most `n` pieces, the last the rest.
+pub struct SplitN<'a, P> {
+    iter: Split<'a, P>,
+    count: usize,
+}
+
+impl<'a, P: Pattern> Iterator for SplitN<'a, P> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        match self.count {
+            0 => None,
+            1 => {
+                self.count = 0;
+                self.iter.get_end()
+            }
+            _ => {
+                self.count -= 1;
+                self.iter.next()
+            }
+        }
+    }
+}
+
+/// The methods forward to the free functions above, which std-lite calls
+/// directly (under rustc, str's inherent methods would shadow these).
+pub trait StrExt: StrLike {
     fn is_char_boundary(&self, index: usize) -> bool {
-        is_char_boundary(self, index)
+        let s = self.__rsc_str();
+        is_char_boundary(s, index)
     }
 
-    fn starts_with(&self, pat: &str) -> bool {
-        let (s, p) = (self.as_bytes(), pat.as_bytes());
-        p.len() <= s.len() && matches_at(s, p, 0)
+    fn starts_with<P: Pattern>(&self, mut pat: P) -> bool {
+        let s = self.__rsc_str();
+        pat.__rsc_at(s, 0, s.len()).is_some()
     }
 
-    fn ends_with(&self, pat: &str) -> bool {
-        let (s, p) = (self.as_bytes(), pat.as_bytes());
-        p.len() <= s.len() && matches_at(s, p, s.len() - p.len())
+    fn ends_with<P: Pattern>(&self, mut pat: P) -> bool {
+        let s = self.__rsc_str();
+        pat.__rsc_back(s, 0, s.len()).is_some()
     }
 
-    fn find(&self, pat: &str) -> Option<usize> {
-        find(self, pat)
+    fn find<P: Pattern>(&self, pat: P) -> Option<usize> {
+        let s = self.__rsc_str();
+        match Search::new(s, pat).next() {
+            Some((a, _)) => Some(a),
+            None => None,
+        }
     }
 
-    fn contains(&self, pat: &str) -> bool {
-        find(self, pat).is_some()
+    fn rfind<P: Pattern>(&self, pat: P) -> Option<usize> {
+        let s = self.__rsc_str();
+        match Search::new(s, pat).next_back() {
+            Some((a, _)) => Some(a),
+            None => None,
+        }
+    }
+
+    fn contains<P: Pattern>(&self, pat: P) -> bool {
+        let s = self.__rsc_str();
+        Search::new(s, pat).next().is_some()
+    }
+
+    fn chars(&self) -> Chars<'_> {
+        let s = self.__rsc_str();
+        Chars { s: s }
+    }
+
+    fn char_indices(&self) -> CharIndices<'_> {
+        let s = self.__rsc_str();
+        CharIndices { front: 0, iter: Chars { s: s } }
+    }
+
+    fn bytes(&self) -> Bytes<'_> {
+        let s = self.__rsc_str();
+        Bytes { iter: super::slice::SliceExt::iter(s.as_bytes()) }
+    }
+
+    fn lines(&self) -> Lines<'_> {
+        let s = self.__rsc_str();
+        Lines { rest: s }
+    }
+
+    fn split_whitespace(&self) -> SplitWhitespace<'_> {
+        let s = self.__rsc_str();
+        SplitWhitespace { rest: s }
+    }
+
+    fn split<P: Pattern>(&self, pat: P) -> Split<'_, P> {
+        let s = self.__rsc_str();
+        Split { start: 0, end: s.len(), m: Search::new(s, pat), finished: false, trailing: true, inclusive: false }
+    }
+
+    /// G40: pieces that keep their match, no empty last one.
+    fn split_inclusive<P: Pattern>(&self, pat: P) -> SplitInclusive<'_, P> {
+        let s = self.__rsc_str();
+        SplitInclusive { inner: Split { start: 0, end: s.len(), m: Search::new(s, pat), finished: false, trailing: false, inclusive: true } }
+    }
+
+    /// G40: each match.
+    fn matches<P: Pattern>(&self, pat: P) -> Matches<'_, P> {
+        let s = self.__rsc_str();
+        Matches { m: Search::new(s, pat) }
+    }
+
+    fn rsplit<P: Pattern>(&self, pat: P) -> RSplit<'_, P> {
+        let s = self.__rsc_str();
+        RSplit { inner: StrExt::split(s, pat) }
+    }
+
+    fn splitn<P: Pattern>(&self, n: usize, pat: P) -> SplitN<'_, P> {
+        let s = self.__rsc_str();
+        SplitN { iter: StrExt::split(s, pat), count: n }
+    }
+
+    fn split_once<P: Pattern>(&self, delimiter: P) -> Option<(&str, &str)> {
+        let s = self.__rsc_str();
+        match Search::new(s, delimiter).next() {
+            Some((a, b)) => Some((&s[..a], &s[b..])),
+            None => None,
+        }
+    }
+
+    fn strip_prefix<P: Pattern>(&self, mut prefix: P) -> Option<&str> {
+        let s = self.__rsc_str();
+        match prefix.__rsc_at(s, 0, s.len()) {
+            Some(n) => Some(&s[n..]),
+            None => None,
+        }
+    }
+
+    fn strip_suffix<P: Pattern>(&self, mut suffix: P) -> Option<&str> {
+        let s = self.__rsc_str();
+        match suffix.__rsc_back(s, 0, s.len()) {
+            Some(n) => Some(&s[..s.len() - n]),
+            None => None,
+        }
+    }
+
+    /// rustc's: from the first char that doesn't match to just after the
+    /// last one; empty if every char matches.
+    fn trim_matches<P: CharPattern>(&self, mut pat: P) -> &str {
+        let s = self.__rsc_str();
+        let b = s.as_bytes();
+        let (mut i, mut j) = (0, 0);
+        while i < b.len() {
+            let (c, n) = decode_at(b, i);
+            if !pat.__rsc_hit(unsafe { char_from_u32_unchecked(c) }) {
+                j = i + n;
+                break;
+            }
+            i += n;
+        }
+        if j == 0 {
+            return "";
+        }
+        let mut k = b.len();
+        while k > j {
+            let (c, n) = decode_before(b, k);
+            if !pat.__rsc_hit(unsafe { char_from_u32_unchecked(c) }) {
+                j = k;
+                break;
+            }
+            k -= n;
+        }
+        &s[i..j]
+    }
+
+    /// alloc's: room for `self.len()` when a match is no longer than
+    /// `to`, then each piece and `to` in turn.
+    fn replace<P: Pattern>(&self, from: P, to: &str) -> String {
+        let s = self.__rsc_str();
+        let cap = match from.__rsc_len() {
+            Some(n) if n <= to.len() => s.len(),
+            _ => 0,
+        };
+        let mut r = String::with_capacity(cap);
+        let mut m = Search::new(s, from);
+        let mut last = 0;
+        while let Some((a, b)) = m.next() {
+            r.push_str(&s[last..a]);
+            r.push_str(to);
+            last = b;
+        }
+        r.push_str(&s[last..]);
+        r
     }
 
     fn trim_start(&self) -> &str {
-        trim_start(self)
+        let s = self.__rsc_str();
+        trim_start(s)
     }
 
     fn trim_end(&self) -> &str {
-        trim_end(self)
+        let s = self.__rsc_str();
+        trim_end(s)
     }
 
     fn trim(&self) -> &str {
-        trim_end(trim_start(self))
+        let s = self.__rsc_str();
+        trim_end(trim_start(s))
     }
 
     fn eq_ignore_ascii_case(&self, other: &str) -> bool {
-        eq_ignore_ascii_case(self, other)
+        let s = self.__rsc_str();
+        eq_ignore_ascii_case(s, other)
     }
 
     fn to_ascii_uppercase(&self) -> String {
-        ascii_case(self, true)
+        let s = self.__rsc_str();
+        ascii_case(s, true)
     }
 
     fn to_ascii_lowercase(&self) -> String {
-        ascii_case(self, false)
+        let s = self.__rsc_str();
+        ascii_case(s, false)
     }
 
     fn repeat(&self, n: usize) -> String {
-        repeat(self, n)
+        let s = self.__rsc_str();
+        repeat(s, n)
     }
 
     fn to_owned(&self) -> String {
-        String::from(self)
+        let s = self.__rsc_str();
+        String::from(s)
     }
 
     fn parse<F: FromStr>(&self) -> Result<F, F::Err> {
-        F::from_str(self)
+        let s = self.__rsc_str();
+        F::from_str(s)
     }
 }
+
+impl StrExt for str {}
 
 // ---- 3.6: char's methods (G4: as a prelude trait) ----
 
@@ -294,6 +1014,73 @@ pub trait CharExt: Sized {
     fn to_ascii_lowercase(&self) -> char;
     fn len_utf8(self) -> usize;
     fn from_digit(num: u32, radix: u32) -> Option<char>;
+    fn from_u32(i: u32) -> Option<char>;
+}
+
+/// G37: u8's ASCII methods (core's are inherent), as the char ones.
+pub trait U8Ext {
+    fn is_ascii(&self) -> bool;
+    fn is_ascii_alphabetic(&self) -> bool;
+    fn is_ascii_uppercase(&self) -> bool;
+    fn is_ascii_lowercase(&self) -> bool;
+    fn is_ascii_alphanumeric(&self) -> bool;
+    fn is_ascii_digit(&self) -> bool;
+    fn is_ascii_hexdigit(&self) -> bool;
+    fn is_ascii_punctuation(&self) -> bool;
+    fn is_ascii_whitespace(&self) -> bool;
+    fn to_ascii_uppercase(&self) -> u8;
+    fn to_ascii_lowercase(&self) -> u8;
+    fn eq_ignore_ascii_case(&self, other: &u8) -> bool;
+}
+
+impl U8Ext for u8 {
+    fn is_ascii(&self) -> bool {
+        CharExt::is_ascii(&(*self as char))
+    }
+
+    fn is_ascii_alphabetic(&self) -> bool {
+        CharExt::is_ascii_alphabetic(&(*self as char))
+    }
+
+    fn is_ascii_uppercase(&self) -> bool {
+        CharExt::is_ascii_uppercase(&(*self as char))
+    }
+
+    fn is_ascii_lowercase(&self) -> bool {
+        CharExt::is_ascii_lowercase(&(*self as char))
+    }
+
+    fn is_ascii_alphanumeric(&self) -> bool {
+        CharExt::is_ascii_alphanumeric(&(*self as char))
+    }
+
+    fn is_ascii_digit(&self) -> bool {
+        CharExt::is_ascii_digit(&(*self as char))
+    }
+
+    fn is_ascii_hexdigit(&self) -> bool {
+        CharExt::is_ascii_hexdigit(&(*self as char))
+    }
+
+    fn is_ascii_punctuation(&self) -> bool {
+        CharExt::is_ascii_punctuation(&(*self as char))
+    }
+
+    fn is_ascii_whitespace(&self) -> bool {
+        CharExt::is_ascii_whitespace(&(*self as char))
+    }
+
+    fn to_ascii_uppercase(&self) -> u8 {
+        CharExt::to_ascii_uppercase(&(*self as char)) as u8
+    }
+
+    fn to_ascii_lowercase(&self) -> u8 {
+        CharExt::to_ascii_lowercase(&(*self as char)) as u8
+    }
+
+    fn eq_ignore_ascii_case(&self, other: &u8) -> bool {
+        U8Ext::to_ascii_lowercase(self) == U8Ext::to_ascii_lowercase(other)
+    }
 }
 
 /// Whether `c` (>= U+0080) is in the property `runs` encodes.
@@ -434,6 +1221,12 @@ impl CharExt for char {
     fn len_utf8(self) -> usize {
         let c = self as u32;
         if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+
+    /// G41: a scalar value (below the surrogates, or above them to
+    /// U+10FFFF), as core's.
+    fn from_u32(i: u32) -> Option<char> {
+        if i < 0xD800 || (i >= 0xE000 && i <= 0x10FFFF) { Some(unsafe { char_from_u32_unchecked(i) }) } else { None }
     }
 
     /// rustc's (`char::from_digit`), its radix panic included.

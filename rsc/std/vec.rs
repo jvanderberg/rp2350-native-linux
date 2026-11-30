@@ -17,9 +17,9 @@ use super::iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, 
 use super::slice::{byte_add, end_of, items_between, Iter, IterMut, SliceExt};
 
 pub struct Vec<T> {
-    ptr: *mut T,
-    cap: usize,
-    len: usize,
+    pub(crate) ptr: *mut T,
+    pub(crate) cap: usize,
+    pub(crate) len: usize,
 }
 
 fn capacity_overflow() -> ! {
@@ -571,6 +571,12 @@ impl<T> Extend<T> for Vec<T> {
         } else {
             self.extend_desugared(iter.into_iter());
         }
+    }
+    fn extend_one(&mut self, item: T) {
+        self.push(item);
+    }
+    fn extend_reserve(&mut self, additional: usize) {
+        self.reserve(additional);
     }
 }
 
