@@ -703,6 +703,11 @@ impl<P: Pread> Rmeta<P> {
         self.read(o as u64, l)
     }
 
+    /// Section `k`'s length.
+    pub fn sec_len(&self, k: Sec) -> u32 {
+        self.secs[k as usize].1
+    }
+
     /// `len` bytes at `off` in section `k` (one record of it).
     pub fn read_in(&mut self, k: Sec, off: u32, len: u32) -> R<Vec<u8>> {
         let (o, l) = self.secs[k as usize];

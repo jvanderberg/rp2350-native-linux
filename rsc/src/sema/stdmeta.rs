@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 
 use super::traits::{Bound, ImplInfo, TraitInfo, TraitItem};
 use super::*;
-use crate::meta::leb::{bad, Rd};
+use crate::meta::leb::{bad, Win};
 use crate::meta::{Error, Remap, R};
 
 /// std's FnInfos (`Infos`): each record read from std.rmeta and decoded
@@ -38,9 +38,10 @@ impl StdInfos {
 impl LazyInfos for StdInfos {
     fn load(&self, off: u32, len: u32) -> FnInfo {
         let rec = self.recs.read(off, len).unwrap_or_default();
-        let mut d = De { rd: Rd::new(&rec), m: &self.m, err: None };
+        let n = rec.len();
+        let mut d = De { rd: Win::of(rec), m: &self.m, err: None };
         let f = d.fninfo();
-        if d.err.is_some() || rec.len() != len as usize {
+        if d.err.is_some() || n != len as usize {
             // the placeholder: sema reports the failure (`Infos::load_failed`)
             self.failed.set(true);
         }
@@ -458,7 +459,7 @@ impl Sema {
 // reading
 
 struct De<'a, 'm> {
-    rd: Rd<'a>,
+    rd: Win<'a>,
     m: &'m Remap,
     /// The first error: reads after it give 0s (counts 0, so the tables
     /// end), and the import fails with it.
@@ -643,11 +644,19 @@ impl De<'_, '_> {
 impl Sema {
     /// Imports std's tables (the sema section `sec`, its ids through `m`)
     /// into a crate that has its root file and nothing declared yet.
+    /// The sema section's tables, all of it (tests).
+    #[cfg(test)]
     pub fn import_std(&mut self, sec: &[u8], m: &Remap) -> R<()> {
+        self.import_std_from(Win::of(sec.to_vec()), m)
+    }
+
+    /// The sema section's tables, read through `w` (F3a: a window at a
+    /// time; the FnInfo records stay in the file, `StdInfos`).
+    pub fn import_std_from(&mut self, w: Win, m: &Remap) -> R<()> {
         if m.fns.first().is_some_and(|f| f.0 != 0) || m.adts.first().is_some_and(|a| a.0 != 0) {
             return Err(Error::Corrupt);
         }
-        let mut d = De { rd: Rd::new(sec), m, err: None };
+        let mut d = De { rd: w, m, err: None };
         let n = d.n();
         for _ in 0..n {
             let parent = d.opt().map(ScopeId);
@@ -660,8 +669,13 @@ impl Sema {
         for _ in 0..n {
             let scope = ScopeId(d.u());
             let parent = d.opt().map(ModId);
-            let r = d.rd.bytes();
-            let path = String::from(core::str::from_utf8(d.ok(r, b"")).unwrap_or(""));
+            let path = match d.rd.bytes() {
+                Ok(r) => String::from(core::str::from_utf8(r).unwrap_or("")),
+                Err(e) => {
+                    d.err.get_or_insert(e);
+                    String::new()
+                }
+            };
             let file = d.file();
             self.mods.push(ModInfo { scope, parent, path, file });
         }
@@ -671,14 +685,16 @@ impl Sema {
         // rebuilt (drop glue: through `tcx.drop_glue`, F's), and its
         // FnCall impls: from each record's head
         for i in 0..n {
-            let r = d.rd.bytes();
-            let rec = d.ok(r, b"");
-            ix.push(((rec.as_ptr() as usize).wrapping_sub(sec.as_ptr() as usize) as u32, rec.len() as u32));
-            let mut h = De { rd: Rd::new(rec), m, err: None };
-            let src = h.src();
-            if let Some(e) = h.err {
-                d.err.get_or_insert(e);
+            // the record's head (its source), then past the rest
+            let len = d.u();
+            let at = d.rd.at();
+            let src = d.src();
+            let used = d.rd.at() - at;
+            if used > len {
+                d.fail();
             }
+            d.rd.skip(len.saturating_sub(used) as usize);
+            ix.push((at, len));
             use FnSrc::*;
             match src {
                 Debug(_) | Eq(_) | Cmp(..) | Display(_) | FmtImpl(..) | Clone(_) | Default(_) | From(..) | ClosureOnce(_) | Hash(..) => self.synth.push(FnId(i as u32)),
@@ -810,10 +826,10 @@ fn cval_round_trip() {
     let mut e = En(Vec::new());
     e.cval(&v);
     let m = Remap::default();
-    let mut d = De { rd: Rd::new(&e.0), m: &m, err: None };
+    let mut d = De { rd: Win::of(e.0.clone()), m: &m, err: None };
     assert_eq!(d.cval(0), v);
     assert!(d.err.is_none());
-    let mut d = De { rd: Rd::new(&e.0[..e.0.len() - 1]), m: &m, err: None };
+    let mut d = De { rd: Win::of(e.0[..e.0.len() - 1].to_vec()), m: &m, err: None };
     d.cval(0);
     assert!(d.err.is_some());
 }
