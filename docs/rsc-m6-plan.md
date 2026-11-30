@@ -535,7 +535,7 @@ and friends printed rustc-different values (a silent wrong output).
 - **std.rmeta:** the lang section gains the two slots. S's G14 (std
   consts) landed first, at FORMAT 16, so G57 takes **FORMAT 17** (FORMAT only
   increases; 15 is skipped). The same bump carries G125's `NullOp::IsCopy`
-  tag in meta/body.rs (3.5.2).
+  tag (`RV_ISCOPY = 25`, added by S with G125) in meta/body.rs (3.5.2).
 - **Budget:** C ~1.2 KB (0.9–1.5 KB). C has a one-time OK for the
   collect.rs lines (~4), so G57 lands in one commit.
 
