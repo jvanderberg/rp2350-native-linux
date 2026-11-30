@@ -1131,6 +1131,27 @@ impl Sema {
                     bs[i].args[k] = t;
                     continue;
                 }
+                // G115: or an associated type's own bound's, at a bound on
+                // its owner (IntoIterator's `IntoIter: Iterator<Item =
+                // Self::Item>`, `where U::IntoIter: DoubleEndedIterator`)
+                let mut via = None;
+                'b: for b in bs.iter() {
+                    for s in self.traits[b.tr as usize].supers.iter() {
+                        if let (true, &TyKind::Param(j @ 1..), Some(&v)) = (s.tr == key.0, self.kind(s.ty), s.args.get(key.1)) {
+                            if b.args.get(j as usize - 1) == Some(&key.2) {
+                                via = Some((v, core::iter::once(b.ty).chain(b.args.iter().copied()).collect::<Vec<_>>()));
+                                break 'b;
+                            }
+                        }
+                    }
+                }
+                if let Some((v, full)) = via {
+                    let t = self.tcx.subst(v, &full);
+                    if !matches!(*self.kind(t), TyKind::Param(HOLE..)) {
+                        bs[i].args[k] = t;
+                        continue;
+                    }
+                }
                 if *sc == parent {
                     let m = self.module_of(parent);
                     *sc = self.new_scope(Some(parent), m);
