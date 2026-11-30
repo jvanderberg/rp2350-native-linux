@@ -36,15 +36,19 @@ impl StdInfos {
 }
 
 impl LazyInfos for StdInfos {
-    fn load(&self, off: u32, len: u32) -> FnInfo {
-        // the record with its length first
+    fn load(&self, off: u32, len: u32, k: u32) -> FnInfo {
+        // the group's records, each with its length first: past k of them
         let rec = self.recs.read(off, len).unwrap_or_default();
         let n = rec.len() as u32;
         let mut d = De { rd: Win::of(rec), m: &self.m, err: None };
+        for _ in 0..k {
+            let l = d.u();
+            d.rd.skip(l as usize);
+        }
         let l = d.u();
         let at = d.rd.at();
         let f = d.fninfo();
-        if d.err.is_some() || n != len || at.checked_add(l) != Some(n) {
+        if d.err.is_some() || n != len || at.checked_add(l).is_none_or(|e| e > n) {
             // the placeholder: sema reports the failure (`Infos::load_failed`)
             self.failed.set(true);
         }
@@ -715,13 +719,15 @@ impl Sema {
         }
         let n = d.n();
         // each record's start (its length's), then the end: 4 B a fn
-        let mut ix = Vec::with_capacity(n + 1);
+        let mut ix = Vec::with_capacity(n / INFO_GROUP + 2);
         // std's synthesized fns (built, in libstd.a) are found, not
         // rebuilt (drop glue: through `tcx.drop_glue`, F's), and its
         // FnCall impls: from each record's head
         for i in 0..n {
             // the record's head (its source), then past the rest
-            ix.push(d.rd.at());
+            if i % INFO_GROUP == 0 {
+                ix.push(d.rd.at());
+            }
             let len = d.u();
             let at = d.rd.at();
             let src = d.src();
@@ -738,7 +744,7 @@ impl Sema {
             }
         }
         ix.push(d.rd.at());
-        self.fninfo.set_lib(ix);
+        self.fninfo.set_lib(n as u32, ix);
         let n = d.n();
         for _ in 0..n {
             let bits = d.u();

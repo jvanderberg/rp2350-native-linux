@@ -92,7 +92,7 @@ const FOOT: &[u8; 4] = b"RSCM";
 /// The encoding's version: bump it with any change to what the writer
 /// puts in a section, a record or a blob (`meta::body` included), and
 /// update `meta::tests::format_pinned`.
-pub const FORMAT: u32 = 17;
+pub const FORMAT: u32 = 18;
 /// Header flag: this is std.
 pub const STD: u32 = 1;
 const HDR: usize = 24;
@@ -296,7 +296,13 @@ impl RmetaWriter {
                     leb::bytes(o, &g);
                     let mut h: Vec<(u32, u32)> = tcx.fns.iter().enumerate().map(|(i, f)| (crate::ty::sym_hash(f.symbol.as_bytes()), i as u32)).collect();
                     h.sort_unstable();
-                    pairs(o, &h);
+                    // fixed width (8 B, little-endian), read from the file
+                    // by hash bucket (`FnSum::buckets`), not kept (C5)
+                    leb::u(o, h.len() as u64);
+                    for (a, b) in h {
+                        o.extend_from_slice(&a.to_le_bytes());
+                        o.extend_from_slice(&b.to_le_bytes());
+                    }
                 }
                 _ => o.extend_from_slice(sema),
             }
@@ -1042,22 +1048,48 @@ impl<P: Pread> Rmeta<P> {
                 tcx.drop_glue.insert(k, (t, f));
             }
         }
-        let generic = r.bytes()?.to_vec();
-        let by_hash = get_pairs(&mut r)?;
-        if generic.len() != self.nfns as usize || by_hash.len() != generic.len() {
+        let g = r.bytes()?;
+        let n = r.u32()? as usize;
+        let by_hash = r.pos as u32;
+        let ps = s.get(r.pos..r.pos + n * 8).ok_or_else(|| bad(Error::Truncated))?;
+        if g.len() != self.nfns as usize || n != g.len() {
             return Err(bad(Error::Corrupt));
         }
-        Ok((m, FnSum { generic, by_hash, data }))
+        // the pairs by their hash's top byte: bucket b is [buckets[b],
+        // buckets[b + 1]); sorted, or the file is bad
+        let mut buckets = alloc::vec![0u32; 257];
+        let mut prev = 0u32;
+        for p in ps.chunks_exact(8) {
+            let h = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+            if h < prev {
+                return Err(bad(Error::Corrupt));
+            }
+            prev = h;
+            buckets[(h >> 24) as usize + 1] += 1;
+        }
+        for b in 1..257 {
+            buckets[b] += buckets[b - 1];
+        }
+        let mut generic = alloc::vec![0u32; g.len().div_ceil(32)];
+        for (i, &x) in g.iter().enumerate() {
+            generic[i / 32] |= ((x != 0) as u32) << (i % 32);
+        }
+        Ok((m, FnSum { generic, by_hash, buckets, data }))
     }
 }
 
 /// What a reader that decodes fns on demand needs of all of them.
 #[derive(Debug, Default)]
 pub struct FnSum {
-    /// Per fn: 1 if generic
-    pub generic: Vec<u8>,
+    /// Per fn, a bit: generic
+    pub generic: Vec<u32>,
     /// (symbol hash, fn), sorted
-    pub by_hash: Vec<(u32, u32)>,
+    /// Where the (symbol hash, fn) pairs start in the lang section: 8 B
+    /// each, sorted (read on demand)
+    pub by_hash: u32,
+    /// The pairs by the hash's top byte: bucket b is pairs
+    /// `buckets[b]..buckets[b + 1]`
+    pub buckets: Vec<u32>,
     /// The data section's offset of every [`DATA_GROUP`]th item, then its
     /// end (read a group with [`data_at`])
     pub data: Vec<u32>,

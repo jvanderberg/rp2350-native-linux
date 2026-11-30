@@ -411,11 +411,15 @@ impl DeclMap {
     }
 }
 
+/// Library FnInfo records per offset kept ([`Infos`]).
+pub const INFO_GROUP: usize = 16;
+
 /// Decodes an imported library's FnInfo record (std.rmeta's sema section).
 pub trait LazyInfos {
-    /// The record at `off`, `len` bytes, its length first. A read error gives a placeholder
-    /// and makes [`failed`](LazyInfos::failed) true.
-    fn load(&self, off: u32, len: u32) -> FnInfo;
+    /// The `k`th record of the group at `off`, `len` bytes: records each
+    /// with its length first. A read error gives a placeholder and makes
+    /// [`failed`](LazyInfos::failed) true.
+    fn load(&self, off: u32, len: u32, k: u32) -> FnInfo;
     fn failed(&self) -> bool;
 }
 
@@ -425,19 +429,20 @@ pub trait LazyInfos {
 /// std's ~900). `iter` decodes every one (tests).
 #[derive(Default)]
 pub struct Infos {
-    lib: Vec<core::cell::OnceCell<alloc::boxed::Box<FnInfo>>>,
-    /// Each library record's offset in the section, then the end
+    lib: crate::util::LazySlots<FnInfo>,
+    /// The offset in the section of every [`INFO_GROUP`]th library record,
+    /// then the end (C5: not one a fn)
     ix: Vec<u32>,
     own: Vec<FnInfo>,
     src: Option<alloc::rc::Rc<dyn LazyInfos>>,
 }
 
 impl Infos {
-    /// Make ids `0..ix.len() - 1` the library's, record `i` from `ix[i]`
-    /// to `ix[i + 1]`; they decode once [`attach`](Infos::attach) gives
-    /// the reader.
-    pub fn set_lib(&mut self, ix: Vec<u32>) {
-        self.lib = (1..ix.len()).map(|_| core::cell::OnceCell::new()).collect();
+    /// Make ids `0..n` the library's, record `i` the `i % INFO_GROUP`th
+    /// from `ix[i / INFO_GROUP]`; they decode once [`attach`](Infos::attach)
+    /// gives the reader.
+    pub fn set_lib(&mut self, n: u32, ix: Vec<u32>) {
+        self.lib = crate::util::LazySlots::new(n);
         self.ix = ix;
     }
     pub fn attach(&mut self, src: alloc::rc::Rc<dyn LazyInfos>) {
@@ -453,19 +458,20 @@ impl Infos {
         self.own.push(f)
     }
     pub fn get(&self, i: usize) -> Option<&FnInfo> {
-        match self.lib.get(i) {
-            Some(c) => Some(c.get_or_init(|| {
+        if i < self.lib.len() {
+            return Some(self.lib.get_or_init(i as u32, || {
                 // (the end is there: `set_lib`)
-                let (o, e) = (self.ix[i], self.ix.get(i + 1).copied().unwrap_or(0));
-                alloc::boxed::Box::new(self.src.as_ref().expect("std's FnInfos without their reader").load(o, e.wrapping_sub(o)))
-            })),
-            None => self.own.get(i - self.lib.len()),
+                let g = i / INFO_GROUP;
+                let (o, e) = (self.ix[g], self.ix.get(g + 1).copied().unwrap_or(0));
+                self.src.as_ref().expect("std's FnInfos without their reader").load(o, e.wrapping_sub(o), (i % INFO_GROUP) as u32)
+            }));
         }
+        self.own.get(i - self.lib.len())
     }
     pub fn get_mut(&mut self, i: usize) -> Option<&mut FnInfo> {
         if i < self.lib.len() {
             self.get(i);
-            return self.lib[i].get_mut().map(|b| &mut **b);
+            return self.lib.get_mut(i as u32);
         }
         self.own.get_mut(i - self.lib.len())
     }

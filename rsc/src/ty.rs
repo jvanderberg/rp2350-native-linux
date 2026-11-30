@@ -504,8 +504,8 @@ pub trait LazyFns {
     /// placeholder and makes [`failed`](LazyFns::failed) true.
     fn load(&self, i: u32) -> FnDef;
     fn failed(&self) -> bool;
-    /// The (symbol hash, library fn) pairs with hash `h` ([`sym_hash`]).
-    fn by_hash(&self, h: u32) -> &[(u32, u32)];
+    /// The library fns whose symbol hashes to `h` ([`sym_hash`]).
+    fn by_hash(&self, h: u32) -> Vec<u32>;
     /// Whether library fn `i` is generic, without decoding it.
     fn generic(&self, i: u32) -> bool;
 }
@@ -520,7 +520,7 @@ pub fn sym_hash(s: &[u8]) -> u32 {
 /// first access. `iter` decodes every one: tests and the library writer.
 #[derive(Clone, Default)]
 pub struct Fns {
-    lib: Vec<core::cell::OnceCell<alloc::boxed::Box<FnDef>>>,
+    lib: crate::util::LazySlots<FnDef>,
     own: Vec<FnDef>,
     src: Option<alloc::rc::Rc<dyn LazyFns>>,
 }
@@ -536,7 +536,7 @@ impl Fns {
     /// must be empty.
     pub fn set_lib(&mut self, n: u32, src: alloc::rc::Rc<dyn LazyFns>) {
         assert!(self.len() == 0);
-        self.lib = (0..n).map(|_| core::cell::OnceCell::new()).collect();
+        self.lib = crate::util::LazySlots::new(n);
         self.src = Some(src);
     }
     pub fn len(&self) -> usize {
@@ -549,15 +549,15 @@ impl Fns {
         self.own.push(f)
     }
     pub fn get(&self, i: usize) -> Option<&FnDef> {
-        match self.lib.get(i) {
-            Some(c) => Some(c.get_or_init(|| alloc::boxed::Box::new(self.src.as_ref().unwrap().load(i as u32)))),
-            None => self.own.get(i - self.lib.len()),
+        if i < self.lib.len() {
+            return Some(self.lib.get_or_init(i as u32, || self.src.as_ref().unwrap().load(i as u32)));
         }
+        self.own.get(i - self.lib.len())
     }
     pub fn get_mut(&mut self, i: usize) -> Option<&mut FnDef> {
         if i < self.lib.len() {
             self.get(i);
-            return self.lib[i].get_mut().map(|b| &mut **b);
+            return self.lib.get_mut(i as u32);
         }
         self.own.get_mut(i - self.lib.len())
     }
@@ -572,7 +572,7 @@ impl Fns {
     /// hashes the same).
     pub fn lib_find(&self, s: &str) -> Option<FnId> {
         let src = self.src.as_ref()?;
-        src.by_hash(sym_hash(s.as_bytes())).iter().map(|x| x.1).find(|&i| self[i as usize].symbol == s).map(FnId)
+        src.by_hash(sym_hash(s.as_bytes())).into_iter().find(|&i| self[i as usize].symbol == s).map(FnId)
     }
     /// Whether fn `i` is generic; a library fn's without decoding it.
     pub fn generic(&self, i: usize) -> bool {
@@ -608,7 +608,7 @@ pub trait LazyData {
 /// items (ids `0..lib_len`) are decoded on first access.
 #[derive(Clone, Default)]
 pub struct Datas {
-    lib: Vec<core::cell::OnceCell<alloc::boxed::Box<DataDef>>>,
+    lib: crate::util::LazySlots<DataDef>,
     own: Vec<DataDef>,
     src: Option<alloc::rc::Rc<dyn LazyData>>,
 }
@@ -624,7 +624,7 @@ impl Datas {
     /// must be empty.
     pub fn set_lib(&mut self, n: u32, src: alloc::rc::Rc<dyn LazyData>) {
         assert!(self.len() == 0);
-        self.lib = (0..n).map(|_| core::cell::OnceCell::new()).collect();
+        self.lib = crate::util::LazySlots::new(n);
         self.src = Some(src);
     }
     pub fn len(&self) -> usize {
@@ -637,10 +637,10 @@ impl Datas {
         self.own.push(d)
     }
     pub fn get(&self, i: usize) -> Option<&DataDef> {
-        match self.lib.get(i) {
-            Some(c) => Some(c.get_or_init(|| alloc::boxed::Box::new(self.src.as_ref().unwrap().load(i as u32)))),
-            None => self.own.get(i - self.lib.len()),
+        if i < self.lib.len() {
+            return Some(self.lib.get_or_init(i as u32, || self.src.as_ref().unwrap().load(i as u32)));
         }
+        self.own.get(i - self.lib.len())
     }
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &DataDef> + ExactSizeIterator + '_ {
         (0..self.len()).map(|i| &self[i])

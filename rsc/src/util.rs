@@ -105,6 +105,71 @@ impl IdMap {
     }
 }
 
+/// Values for ids `0..n`, each made on first use and kept: a library's
+/// fns and FnInfos (std has ~2,700; a compile decodes a few dozen to a few
+/// hundred). Sparse: an [`IdMap`] from the id to its box, not a slot per
+/// id (C5: 4 B a fn, ~11 KB a table, for fns never used).
+pub struct LazySlots<T> {
+    n: u32,
+    at: core::cell::RefCell<IdMap>,
+    items: core::cell::RefCell<Vec<alloc::boxed::Box<T>>>,
+}
+
+impl<T> Default for LazySlots<T> {
+    fn default() -> Self {
+        LazySlots::new(0)
+    }
+}
+
+impl<T: Clone> Clone for LazySlots<T> {
+    fn clone(&self) -> Self {
+        LazySlots { n: self.n, at: core::cell::RefCell::new(self.at.borrow().clone()), items: core::cell::RefCell::new(self.items.borrow().clone()) }
+    }
+}
+
+impl<T> LazySlots<T> {
+    pub fn new(n: u32) -> Self {
+        LazySlots { n, at: Default::default(), items: Default::default() }
+    }
+    pub fn len(&self) -> usize {
+        self.n as usize
+    }
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+    /// The value for `i` (< len), made by `f` the first time.
+    pub fn get_or_init(&self, i: u32, f: impl FnOnce() -> T) -> &T {
+        if let Some(k) = self.at.borrow().get(i) {
+            return self.item(k);
+        }
+        // (no borrow held while `f` runs: it may ask for others)
+        let v = alloc::boxed::Box::new(f());
+        if let Some(k) = self.at.borrow().get(i) {
+            return self.item(k);
+        }
+        let k = {
+            let mut items = self.items.borrow_mut();
+            items.push(v);
+            items.len() as u32 - 1
+        };
+        self.at.borrow_mut().insert(i, k);
+        self.item(k)
+    }
+    fn item(&self, k: u32) -> &T {
+        let p: *const T = &*self.items.borrow()[k as usize];
+        // SAFETY: a box is only ever pushed, never removed or replaced
+        // while `self` is shared (only `get_mut`, under `&mut self`, reaches
+        // one mutably), and its value doesn't move when `items` grows. So
+        // the value lives, unchanged, as long as this borrow of `self`.
+        unsafe { &*p }
+    }
+    /// The value for `i`, if it was made.
+    pub fn get_mut(&mut self, i: u32) -> Option<&mut T> {
+        let k = self.at.get_mut().get(i)?;
+        Some(&mut *self.items.get_mut()[k as usize])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +192,27 @@ mod tests {
             sort_u64(&mut v);
             assert_eq!(v, w);
         }
+    }
+
+    #[test]
+    fn lazy_slots() {
+        let s: LazySlots<alloc::string::String> = LazySlots::new(100);
+        let a = s.get_or_init(7, || "seven".into());
+        let mut made = 0;
+        for i in 0..100u32 {
+            s.get_or_init(i, || {
+                made += 1;
+                alloc::format!("{i}")
+            });
+        }
+        assert_eq!((a.as_str(), made), ("seven", 99));
+        // a value made while another is being made
+        let t: LazySlots<u32> = LazySlots::new(4);
+        assert_eq!(*t.get_or_init(0, || *t.get_or_init(1, || 5) + 1), 6);
+        let mut c = s.clone();
+        c.get_mut(3).unwrap().push('!');
+        assert_eq!((c.get_or_init(3, || unreachable!()).as_str(), s.get_or_init(3, || unreachable!()).as_str()), ("3!", "3"));
+        assert!(LazySlots::<u8>::new(2).get_mut(0).is_none());
     }
 
     #[test]
