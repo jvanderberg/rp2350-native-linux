@@ -1,14 +1,17 @@
 //! A small USB host: what the board needs to take keyboards and mice on its USB
 //! port while Linux runs (the port is then not the console).
 //!
-//! - **Devices.** Hubs, and keyboards and mice through their boot-protocol
-//!   interfaces (HID class, boot subclass, keyboard or mouse protocol):
-//!   8-byte keyboard reports and 3- or 4-byte mouse reports (the fourth
-//!   the wheel), whatever the device's own report descriptor says. A device
-//!   with both (a wireless receiver) has a pipe for each. Other devices get
-//!   an address and are left alone.
+//! - **Devices.** Hubs, and keyboards and mice through their boot
+//!   interfaces (HID class, boot subclass, keyboard or mouse protocol).
+//!   Keyboards in boot protocol: 8-byte reports, whatever their report
+//!   descriptor says. Mice in report protocol, read as their report
+//!   descriptor says (`hid`: buttons, X, Y, the wheel), or in boot protocol
+//!   if it makes no sense. A device with both (a wireless receiver) has a
+//!   pipe for each. Other devices get an address and are left alone.
 //! - **Hubs.** Any number, nested: ports powered, connections and
-//!   disconnections from the hub's status-change endpoint, a port reset
+//!   disconnections from the hub's status-change endpoint and from reading
+//!   every port's status now and then (the RP2350's controller has been
+//!   seen to miss the endpoint's reports), a port reset
 //!   before each device on it is enumerated. A low-speed device behind a
 //!   full-speed hub is reached with PRE packets (`Target::preamble`).
 //! - **The bus** (`Bus`) is the stub's: control transfers on endpoint 0 and
