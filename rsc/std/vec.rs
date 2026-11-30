@@ -171,6 +171,23 @@ impl<T> Vec<T> {
         self.len = n - gone;
     }
 
+    /// G51: retain's with `&mut T` (rustc's; std's since 1.61).
+    pub fn retain_mut<F: FnMut(&mut T) -> bool>(&mut self, f: F) {
+        let mut f = f;
+        let n = self.len;
+        let mut gone = 0;
+        for i in 0..n {
+            let p = self.at(i);
+            if !f(unsafe { &mut *p }) {
+                drop(unsafe { ptr_read(p as *const T) });
+                gone += 1;
+            } else if gone > 0 {
+                unsafe { ptr_write(self.at(i - gone), ptr_read(p as *const T)) }
+            }
+        }
+        self.len = n - gone;
+    }
+
     /// G66: rustc's: `same_bucket(this, the last kept)` for each element
     /// after the first, in order; a repeat is dropped there and then.
     pub fn dedup_by<F: FnMut(&mut T, &mut T) -> bool>(&mut self, mut same_bucket: F) {
