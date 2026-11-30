@@ -177,7 +177,6 @@ fn rs_user_main() -> i32 {
 #[test]
 fn const_generic_limits() {
     for (src, what) in [
-        ("trait L { fn l(&self) -> usize; } impl<T, const N: usize> L for [T; N] { fn l(&self) -> usize { N } } fn main() {}", "a const generic parameter as a value"),
         ("trait L { fn l(&self) -> u8; } impl<const N: usize> L for [u8; N] { fn l(&self) -> u8 { let [a, ..] = *self; a } } fn main() {}", "an array pattern on a const generic length"),
         // G150: an associated const's (built as a const fn, used or not: it overflowed the stack)
         ("trait Len { const LEN: usize; } impl<const N: usize> Len for [u8; N] { const LEN: usize = N; } fn main() {}", "a const generic parameter as a value"),

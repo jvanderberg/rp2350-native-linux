@@ -1708,6 +1708,11 @@ impl<'a> B<'a> {
                     let c = self.s.callee(f, self.t.margs(e).to_vec());
                     self.call_into(c, Vec::new(), dest, false, span);
                 }
+                // G153: N's value, `size_of::<[u8; N]>()` (mono sizes it)
+                Res::ConstParam(i) => {
+                    let at = self.ty(TyKind::Array(self.s.p.u8_, crate::ty::LENP + i));
+                    self.assign(dest, Rvalue::NullaryOp(NullOp::SizeOf, at), span);
+                }
                 _ => {
                     let op = self.operand_raw(e);
                     self.assign(dest, Rvalue::Use(op), span);

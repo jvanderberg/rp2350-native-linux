@@ -68,6 +68,9 @@ pub enum Res {
     /// G82: an associated const read through its trait's declaration (a
     /// call, `margs` its arguments: mono picks the impl's).
     ConstFn(FnId),
+    /// G153: an impl's const parameter i as a value, a `usize`: built as
+    /// `size_of::<[u8; LENP + i]>()`, which mono's substitution sizes.
+    ConstParam(u32),
 }
 
 /// An adjustment applied to an expression's value: `derefs` derefs, then
@@ -1170,9 +1173,13 @@ impl<'a> Ck<'a> {
                 };
                 self.expr_coerce(x, el);
                 let usz = p.usize_;
-                let len = match self.s.eval_in(self.ast, n, self.scope, self.self_ty, self.file, usz) {
-                    Some(CVal::Int(v)) => v as u32,
-                    _ => 0,
+                // (G153: `[x; N]`, N an impl's const parameter: its marker)
+                let len = match self.s.const_param(self.ast, n, self.scope) {
+                    Some(i) => crate::ty::LENP + i,
+                    None => match self.s.eval_in(self.ast, n, self.scope, self.self_ty, self.file, usz) {
+                        Some(CVal::Int(v)) => v as u32,
+                        _ => 0,
+                    },
                 };
                 self.t.ty[n.index()] = usz;
                 self.mk(TyKind::Array(el, len))
@@ -1655,10 +1662,11 @@ impl<'a> Ck<'a> {
                 let p = self.s.p;
                 self.mk(TyKind::FnPtr(alloc::vec![p.i32_], p.never))
             }
-            // an impl's const parameter (plan 3.9: a length in types only)
+            // an impl's const parameter (plan 3.9), G153: its value, a usize
             Def::Prim(t) if matches!(self.kind_of(t), Some(TyKind::Param(_))) => {
-                self.s.unsupported(self.file, sp, "a const generic parameter as a value");
-                self.err_ty()
+                let Some(TyKind::Param(i)) = self.kind_of(t) else { return self.err_ty() };
+                self.t.res[e.index()] = Res::ConstParam(i);
+                self.s.p.usize_
             }
             Def::Mod(_) | Def::Adt(_) | Def::Prim(_) | Def::TyAlias(_) | Def::Trait(_) => {
                 self.err(sp, "E0423", String::from("expected value, found type or module"));

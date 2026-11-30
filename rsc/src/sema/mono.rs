@@ -565,6 +565,16 @@ fn each_operand(b: &mut Body, f: &mut dyn FnMut(&mut Operand)) {
 
 fn subst_rvalue(tcx: &mut Tcx, rv: &mut Rvalue, args: &[TyId]) {
     match rv {
+        // G153: `[x; N]`'s marker count, as the array type's length
+        Rvalue::Repeat(o, n) if *n >= crate::ty::LENP => {
+            subst_op(tcx, o, args);
+            let u = tcx.intern(TyKind::Tuple(Vec::new()));
+            let a = tcx.intern(TyKind::Array(u, *n));
+            let a = tcx.subst(a, args);
+            if let TyKind::Array(_, m) = *tcx.kind(a) {
+                *n = m;
+            }
+        }
         Rvalue::Use(o) | Rvalue::Repeat(o, _) | Rvalue::UnOp(_, o) => subst_op(tcx, o, args),
         Rvalue::BinOp(_, a, b) | Rvalue::CheckedBinOp(_, a, b) | Rvalue::Subslice(_, _, a, b) => {
             subst_op(tcx, a, args);
