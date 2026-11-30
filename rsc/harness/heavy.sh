@@ -1,5 +1,5 @@
 #!/bin/bash
-# heavy.sh CMD...: run CMD as one of at most HEAVY_SLOTS (default 2) heavy
+# heavy.sh CMD...: run CMD as one of at most HEAVY_SLOTS (default 3) heavy
 # jobs on this Mac, started only while the 1-minute load average is under
 # HEAVY_MAXLOAD (default 30). It waits otherwise, printing why every minute
 # to stderr. "Heavy" means cargo test, cargo build --release, harness/run.sh,
@@ -14,7 +14,7 @@
 # Inside a slot, keep parallelism down: RUST_TEST_THREADS=3
 # CARGO_BUILD_JOBS=3 JOBS=3.
 D=$HOME/.cache/rsc-heavy
-SLOTS=${HEAVY_SLOTS:-2}
+SLOTS=${HEAVY_SLOTS:-3}
 MAX=${HEAVY_MAXLOAD:-30}
 mkdir -p "$D"
 load1() { sysctl -n vm.loadavg | awk '{print int($2)}'; }
