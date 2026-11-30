@@ -1,7 +1,5 @@
 //@ milestone: M6
-// WORKAROUND COPY of tests/ports/aoc_bits.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P7 = G38, P17 = G54, P30 = G67, P31 = G68.
-// Remove it when tests/ports/aoc_bits.rs passes as written.
+// real_aoc_bits: a copy of rsc/tests/ports/aoc_bits.rs (worker P's ports; keep the two in step).
 // aoc_bits: bit-twiddling puzzles. The "binary diagnostic" (gamma/epsilon,
 // then filter by the most common bit), a bitmask memory emulator with
 // floating bits, subset enumeration over a u16 mask, Gray codes, a 64-cell
@@ -9,7 +7,7 @@
 use std::collections::HashMap;
 
 fn parse_bits(s: &str) -> u32 {
-    s.bytes().fold(0, |acc, b| acc * 2 + (b - b'0') as u32)
+    u32::from_str_radix(s, 2).expect("binary")
 }
 
 fn most_common(nums: &[u32], bit: u32) -> u32 {
@@ -56,7 +54,7 @@ fn docking(program: &str, v2: bool) -> u64 {
             }
             continue;
         }
-        let addr: u64 = lhs.strip_prefix("mem[").unwrap().strip_suffix(']').unwrap().parse().unwrap();
+        let addr: u64 = lhs.trim_start_matches("mem[").trim_end_matches(']').parse().unwrap();
         let val: u64 = rhs.parse().unwrap();
         if !v2 {
             mem.insert(addr, (val | ones) & !zeros);
@@ -106,11 +104,11 @@ fn flood(walls: u64, start: u32) -> u64 {
 }
 
 fn show_board(b: u64) -> String {
-    let rows = (0..8)
+    (0..8)
         .rev()
         .map(|r| (0..8).map(|c| if b >> (r * 8 + c) & 1 == 1 { '#' } else { '.' }).collect::<String>())
-        .collect::<Vec<_>>();
-    join(&rows, "/")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn main() {
@@ -130,12 +128,12 @@ fn main() {
         .iter()
         .filter(|m| m.count_ones() == 3)
         .take(4)
-        .map(|&m| (0..items.len()).filter(|&i| m & (1 << i) != 0).map(|i| items[i].to_string()).collect::<Vec<_>>()).map(|v| join(&v, "+"))
+        .map(|&m| (0..items.len()).filter(|&i| m & (1 << i) != 0).map(|i| items[i]).collect::<Vec<_>>().join("+"))
         .collect();
     println!("first 3-subsets: {:?}", threes);
 
     let codes: Vec<String> = (0..8).map(|n| format!("{:03b}", gray(n))).collect();
-    println!("gray {}", join(&codes, " "));
+    println!("gray {}", codes.join(" "));
     assert!((0..1000).all(|n| ungray(gray(n)) == n));
     assert!((0..1000u32).all(|n| (gray(n) ^ gray(n + 1)).count_ones() == 1));
 
@@ -163,18 +161,14 @@ fn main() {
             x.leading_zeros(),
             x.trailing_zeros(),
             x.is_power_of_two(),
-            next_pow2(x),
-            (x << 8 | x >> 24),
-            swap_bytes(x),
-            reverse_bits(x)
+            x.checked_next_power_of_two(),
+            x.rotate_left(8),
+            x.swap_bytes(),
+            x.reverse_bits()
         );
     }
     let v: i32 = -40;
-    println!("{} >> 3 = {}, as u32 >> 3 = {}, {} {} {:?} {:?}", v, v >> 3, (v as u32) >> 3, (v as u32).wrapping_mul(1 << 30) as i32, v.signum(), { let s = 8u32; if s < 8 { Some(1u8 << s) } else { None } }, 200u8.overflowing_add(100));
-    let lowest = |n: u64| n & (!n).wrapping_add(1);
+    println!("{} >> 3 = {}, as u32 >> 3 = {}, {} {} {:?} {:?}", v, v >> 3, (v as u32) >> 3, v.wrapping_shl(30), v.signum(), 1u8.checked_shl(8), 200u8.overflowing_add(100));
+    let lowest = |n: u64| n & n.wrapping_neg();
     println!("lowest set bit of 0b101000 = {:#b}, clear it: {:#b}", lowest(0b101000), 0b101000u64 & (0b101000 - 1));
 }
-fn join(v: &[String], sep: &str) -> String { let mut o = String::new(); for (i, s) in v.iter().enumerate() { if i > 0 { o.push_str(sep); } o.push_str(s); } o }
-fn next_pow2(x: u32) -> Option<u32> { let mut p = 1u32; while p < x { p = p.checked_mul(2)?; } Some(p) }
-fn swap_bytes(x: u32) -> u32 { (x >> 24) | ((x >> 8) & 0xff00) | ((x << 8) & 0xff0000) | (x << 24) }
-fn reverse_bits(x: u32) -> u32 { (0..32).fold(0, |acc, i| acc | ((x >> i) & 1) << (31 - i)) }
