@@ -1,6 +1,5 @@
-// WORKAROUND COPY of tests/ports/aoc_cards.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P23 = G60, P35 = G72, ICE2 = G88.
-// Remove it when tests/ports/aoc_cards.rs passes as written.
+//@ milestone: M6
+// real_aoc_cards: a copy of rsc/tests/ports/aoc_cards.rs (worker P's ports; keep the two in step).
 // aoc_cards: an Advent-of-Code-style "camel cards" puzzle. Parse lines
 // ("32T3K 765") into structs, classify each hand by counting cards in a
 // HashMap, sort by (kind, cards) through derived Ord on enums and tuples,
@@ -64,7 +63,7 @@ impl Hand {
             }
         }
         let mut sizes: Vec<usize> = counts.into_values().collect();
-        sizes.sort_by(|a, b| b.cmp(a));
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
         if sizes.is_empty() {
             sizes.push(0);
         }
@@ -102,7 +101,7 @@ fn winnings(hands: &[Hand], jokers: bool) -> (u64, Vec<String>) {
 fn main() {
     let mut hands = Vec::new();
     let mut bad = 0;
-    for line in io::stdin().lock().lines().map(|l| l.unwrap()) {
+    for line in io::stdin().lock().lines().map(Result::unwrap) {
         match Hand::parse(&line) {
             Some(h) => hands.push(h),
             None if line.trim().is_empty() => {}
@@ -114,11 +113,8 @@ fn main() {
     for (part, jokers) in [(1, false), (2, true)] {
         let (total, order) = winnings(&hands, jokers);
         println!("part {}: {}", part, total);
-        let mut i = 0;
-        while i < order.len() {
-            let end = (i + 4).min(order.len());
-            println!("  {}", join(&order[i..end], "  "));
-            i = end;
+        for chunk in order.chunks(4) {
+            println!("  {}", chunk.join("  "));
         }
     }
 
@@ -141,4 +137,3 @@ fn main() {
     println!("best with jokers {} ({:?}), worst without {} ({:?})", best.text, best.kind(true), worst.text, worst.kind(false));
     println!("Kind::Four > Kind::FullHouse: {}, max kind {:?}", Kind::Four > Kind::FullHouse, [Kind::TwoPair, Kind::Five, Kind::Three].iter().max());
 }
-fn join(v: &[String], sep: &str) -> String { let mut o = String::new(); for (i, s) in v.iter().enumerate() { if i > 0 { o.push_str(sep); } o.push_str(s); } o }

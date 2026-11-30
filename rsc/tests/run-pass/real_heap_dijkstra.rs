@@ -1,15 +1,9 @@
 //@ milestone: M6
-// WORKAROUND COPY of tests/ports/heap_dijkstra.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P7 = G38, P9 = G42, P25 = G62.
-// Remove it when tests/ports/heap_dijkstra.rs passes as written.
+// real_heap_dijkstra: a copy of rsc/tests/ports/heap_dijkstra.rs (worker P's ports; keep the two in step).
 // heap_dijkstra: a binary heap written by hand (generic over T: Ord, a
 // max-heap like std's, with Reverse for a min-heap), heapsort, a k-way
 // merge, and Dijkstra's shortest paths on a weighted graph read from text.
-use std::cmp::Ordering;
-#[derive(Debug, PartialEq, Eq)]
-struct Reverse<T>(T);
-impl<T: PartialOrd> PartialOrd for Reverse<T> { fn partial_cmp(&self, o: &Self) -> Option<Ordering> { o.0.partial_cmp(&self.0) } }
-impl<T: Ord> Ord for Reverse<T> { fn cmp(&self, o: &Self) -> Ordering { o.0.cmp(&self.0) } }
+use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;
 use std::fmt::Debug;
 
@@ -114,7 +108,7 @@ struct State {
 // by node so the order is total.
 impl Ord for State {
     fn cmp(&self, other: &Self) -> Ordering {
-        match other.cost.cmp(&self.cost) { Ordering::Equal => self.node.cmp(&other.node), o => o }
+        other.cost.cmp(&self.cost).then_with(|| self.node.cmp(&other.node))
     }
 }
 
@@ -187,8 +181,7 @@ impl Graph {
             nodes.push(p);
             cur = p;
         }
-        let v = nodes.iter().rev().map(|&i| self.names[i].as_str()).collect::<Vec<_>>();
-        join(&v, " > ")
+        nodes.iter().rev().map(|&i| self.names[i].as_str()).collect::<Vec<_>>().join(" > ")
     }
 }
 
@@ -264,4 +257,3 @@ fn main() {
         }
     }
 }
-fn join(v: &[&str], sep: &str) -> String { let mut o = String::new(); for (i, s) in v.iter().enumerate() { if i > 0 { o.push_str(sep); } o.push_str(s); } o }

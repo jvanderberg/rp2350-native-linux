@@ -1,7 +1,5 @@
 //@ milestone: M6
-// WORKAROUND COPY of tests/ports/ledger.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P11 = G48, P41 = G92.
-// Remove it when tests/ports/ledger.rs passes as written.
+// real_ledger: a copy of rsc/tests/ports/ledger.rs (worker P's ports; keep the two in step).
 // ledger: a small bank ledger over files. It reads a journal (stdin, saved
 // to journal.txt first), applies deposits, withdrawals and transfers with
 // validation, writes a report and a CSV export through BufWriter, appends
@@ -11,7 +9,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::process;
 
@@ -89,7 +87,7 @@ fn parse_entry(line_no: usize, line: &str) -> Result<Option<Entry>, LedgerError>
     let perr = |m: String| LedgerError::Parse(line_no, m);
     let parts: Vec<&str> = line.split_whitespace().collect();
     let id = |s: &str| -> Result<AccountId, LedgerError> {
-        s.parse::<u32>().map(|n| AccountId(n)).map_err(|_| LedgerError::Parse(line_no, format!("bad account {:?}", s)))
+        s.parse::<u32>().map(AccountId).map_err(|_| LedgerError::Parse(line_no, format!("bad account {:?}", s)))
     };
     let amount = |s: &str| -> Result<Cents, LedgerError> { s.parse::<Cents>().map_err(|m| LedgerError::Parse(line_no, m)) };
     let e = match parts.as_slice() {
@@ -181,7 +179,7 @@ fn write_report(path: &str, bank: &Bank, rejected: &[String]) -> io::Result<usiz
     let mut lines = 1;
     for id in bank.sorted_ids() {
         let a = &bank.accounts[&id];
-        let largest = a.history.iter().map(|x| x.abs()).max().map(|c| Cents(c)).unwrap_or_default();
+        let largest = a.history.iter().map(|x| x.abs()).max().map(Cents).unwrap_or_default();
         writeln!(w, "{:<6} {:<8} {:>12} {:>6} {:>12}", id.to_string(), a.owner, a.balance, a.history.len(), largest)?;
         lines += 1;
     }
@@ -198,15 +196,9 @@ fn write_report(path: &str, bank: &Bank, rejected: &[String]) -> io::Result<usiz
 }
 
 fn audit(msg: &str) -> io::Result<()> {
-    let mut old = match fs::read_to_string("audit.log") {
-        Ok(s) => s,
-        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
-    };
-    old.push_str(msg);
-    old.push('\n');
-    let mut f = File::create("audit.log")?;
-    f.write_all(old.as_bytes())
+    let mut f = OpenOptions::new().create(true).append(true).open("audit.log")?;
+    f.write_all(msg.as_bytes())?;
+    f.write_all(b"\n")
 }
 
 fn main() {

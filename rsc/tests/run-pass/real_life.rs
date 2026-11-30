@@ -1,7 +1,5 @@
 //@ milestone: M6
-// WORKAROUND COPY of tests/ports/life.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P7 = G38, P22 = G58, P23 = G60.
-// Remove it when tests/ports/life.rs passes as written.
+// real_life: a copy of rsc/tests/ports/life.rs (worker P's ports; keep the two in step).
 // life: a port of extras/games/life.c (Conway's Game of Life on a wrapping
 // grid, two cells per character with half blocks, redrawing only the
 // characters that changed). The terminal parts are replaced by a scripted
@@ -20,17 +18,17 @@ const GAP_MAX: usize = 4;
 
 struct Pattern {
     key: char,
-    rows: Vec<&'static str>,
+    rows: &'static [&'static str],
 }
 
-fn patterns() -> Vec<Pattern> { vec![
-    Pattern { key: '1', rows: vec![".#.", "..#", "###"] },
-    Pattern { key: '2', rows: vec![".#..#", "#....", "#...#", "####."] },
-    Pattern { key: '3', rows: vec![".##", "##.", ".#."] },
-    Pattern { key: '4', rows: vec![".#.....", "...#...", "##..###"] },
+const PATTERNS: [Pattern; 6] = [
+    Pattern { key: '1', rows: &[".#.", "..#", "###"] },
+    Pattern { key: '2', rows: &[".#..#", "#....", "#...#", "####."] },
+    Pattern { key: '3', rows: &[".##", "##.", ".#."] },
+    Pattern { key: '4', rows: &[".#.....", "...#...", "##..###"] },
     Pattern {
         key: '5',
-        rows: vec![
+        rows: &[
             "..###...###..", ".............", "#....#.#....#", "#....#.#....#", "#....#.#....#",
             "..###...###..", ".............", "..###...###..", "#....#.#....#", "#....#.#....#",
             "#....#.#....#", ".............", "..###...###..",
@@ -38,7 +36,7 @@ fn patterns() -> Vec<Pattern> { vec![
     },
     Pattern {
         key: '6',
-        rows: vec![
+        rows: &[
             "........................#...........",
             "......................#.#...........",
             "............##......##............##",
@@ -50,9 +48,9 @@ fn patterns() -> Vec<Pattern> { vec![
             "............##......................",
         ],
     },
-] }
+];
 
-fn half(i: usize) -> &'static str { [" ", "\u{2580}", "\u{2584}", "\u{2588}"][i] }
+const HALF: [&str; 4] = [" ", "\u{2580}", "\u{2584}", "\u{2588}"];
 
 struct Rng(u32);
 
@@ -195,7 +193,7 @@ impl Screen {
                     _ => self.cursor_moves += 1,
                 }
                 self.shown[at] = row[x];
-                self.bytes_sent += half((row[x] & 3) as usize).len();
+                self.bytes_sent += HALF[(row[x] & 3) as usize].len();
                 changed += 1;
                 x += 1;
                 last_end = Some(x);
@@ -209,7 +207,7 @@ impl Screen {
         for ty in 0..self.rows {
             for tx in 0..self.cols {
                 let v = self.shown[ty * self.cols + tx];
-                s.push_str(if v & CURSOR_BIT != 0 { "@" } else { half((v & 3) as usize) });
+                s.push_str(if v & CURSOR_BIT != 0 { "@" } else { HALF[(v & 3) as usize] });
             }
             s.push('\n');
         }
@@ -225,8 +223,7 @@ fn script(keys: &str, cols: usize, rows: usize) {
     let mut life = Life::new(cols, rows * 2, 12345);
     let mut screen = Screen::new(cols, rows);
     let (mut cx, mut cy) = (life.w / 2, life.h / 2);
-    let pats = patterns();
-    life.stamp(&pats[2], cx - 1, cy - 1);
+    life.stamp(&PATTERNS[2], cx - 1, cy - 1);
     let mut running = false;
     let mut frames = 0;
     let mut log = String::new();
@@ -242,7 +239,7 @@ fn script(keys: &str, cols: usize, rows: usize) {
             'r' => life.randomize(),
             'c' => life.clear(),
             '1'..='6' => {
-                let pat = pats.iter().find(|p| p.key == key).expect("pattern");
+                let pat = PATTERNS.iter().find(|p| p.key == key).expect("pattern");
                 life.stamp(pat, cx, cy);
             }
             '.' => {
@@ -260,12 +257,8 @@ fn script(keys: &str, cols: usize, rows: usize) {
         }
     }
     println!("{} frames, generation {}, population {}", frames, life.generation, life.pop);
-    let items: Vec<String> = log.split_whitespace().map(|s| s.to_string()).collect();
-    let mut i = 0;
-    while i < items.len() {
-        let end = (i + 8).min(items.len());
-        println!("  {}", join(&items[i..end], " "));
-        i = end;
+    for chunk in log.split_whitespace().collect::<Vec<_>>().chunks(8) {
+        println!("  {}", chunk.join(" "));
     }
     println!("sent {} bytes, {} cursor moves", screen.bytes_sent, screen.cursor_moves);
     print!("{}", screen.text());
@@ -296,4 +289,3 @@ fn main() {
         }
     }
 }
-fn join(v: &[String], sep: &str) -> String { let mut o = String::new(); for (i, s) in v.iter().enumerate() { if i > 0 { o.push_str(sep); } o.push_str(s); } o }

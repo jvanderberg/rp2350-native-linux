@@ -1,6 +1,5 @@
-// WORKAROUND COPY of tests/ports/ini_parse.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P7 = G38, P11 = G48, P12 = G50/G49, P17 = G54, P18 = G55, P19 = G25, P20 = G56.
-// Remove it when tests/ports/ini_parse.rs passes as written.
+//@ milestone: M6
+// real_ini_parse: a copy of rsc/tests/ports/ini_parse.rs (worker P's ports; keep the two in step).
 // ini_parse: parse an INI file from stdin into sections of typed values,
 // with comments, quoted strings, continuation lines and ${section.key}
 // interpolation; then query it and write it back out normalized.
@@ -8,7 +7,6 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Read};
 
-fn join(v: &[String], sep: &str) -> String { let mut o = String::new(); for (i, s) in v.iter().enumerate() { if i > 0 { o.push_str(sep); } o.push_str(s); } o }
 #[derive(Debug, Clone, PartialEq)]
 enum Value {
     Bool(bool),
@@ -35,8 +33,8 @@ impl Value {
         if let Ok(n) = raw.parse::<i64>() {
             Value::Int(n)
         } else if let Some(hex) = raw.strip_prefix("0x") {
-            { let mut acc = Some(0i64); for c in hex.chars() { acc = match (acc, c.to_digit(16)) { (Some(a), Some(d)) => Some(a * 16 + d as i64), _ => None }; } acc }.map(|n| Value::Int(n)).unwrap_or_else(|| Value::Str(raw.to_string()))
-        } else if let Ok(x) = parse_f64(raw) {
+            i64::from_str_radix(hex, 16).map(Value::Int).unwrap_or_else(|_| Value::Str(raw.to_string()))
+        } else if let Ok(x) = raw.parse::<f64>() {
             Value::Float(x)
         } else {
             Value::Str(raw.to_string())
@@ -60,13 +58,13 @@ impl fmt::Display for Value {
             Value::Bool(b) => write!(f, "{}", b),
             Value::Int(n) => write!(f, "{}", n),
             Value::Float(x) => write!(f, "{:?}", x),
-            Value::Str(s) if s.chars().any(|c: char| c == ',' || c == '\n' || c.is_whitespace()) => {
-                write!(f, "\"{}\"", s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n"))
+            Value::Str(s) if s.contains(|c: char| c == ',' || c == '\n' || c.is_whitespace()) => {
+                write!(f, "\"{}\"", s.escape_default())
             }
             Value::Str(s) => write!(f, "{}", s),
             Value::List(items) => {
                 let parts: Vec<String> = items.iter().map(|v| v.to_string()).collect();
-                write!(f, "{}", join(&parts, ", "))
+                write!(f, "{}", parts.join(", "))
             }
         }
     }
@@ -93,7 +91,7 @@ impl Ini {
         for (no, line) in text.lines().enumerate().map(|(i, l)| (i + 1, l)) {
             let trimmed = line.trim();
             // A continuation line: indented, while a value is open.
-            if line.chars().next().map_or(false, |c| c.is_whitespace()) && !trimmed.is_empty() {
+            if line.starts_with(char::is_whitespace) && !trimmed.is_empty() {
                 if let Some((_, v)) = pending.as_mut() {
                     v.push(' ');
                     v.push_str(trimmed);
@@ -243,17 +241,4 @@ fn main() {
             Err(IniError::Duplicate(line, name)) => println!("{:?}: line {}: duplicate [{}]", bad, line, name),
         }
     }
-}
-fn parse_f64(s: &str) -> Result<f64, ()> {
-    let (neg, s) = match s.strip_prefix('-') { Some(r) => (true, r), None => (false, s) };
-    if s.is_empty() { return Err(()); }
-    let mut v = 0.0f64; let mut scale = 0.0f64; let mut digits = 0;
-    for c in s.chars() {
-        if c == '.' { if scale != 0.0 { return Err(()); } scale = 1.0; continue; }
-        let d = c.to_digit(10).ok_or(())? as f64;
-        digits += 1;
-        if scale == 0.0 { v = v * 10.0 + d; } else { scale /= 10.0; v += d * scale; }
-    }
-    if digits == 0 { return Err(()); }
-    Ok(if neg { -v } else { v })
 }

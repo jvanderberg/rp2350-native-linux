@@ -1,6 +1,5 @@
-// WORKAROUND COPY of tests/ports/aoc_sand.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, R1 = 3.7.4, P16 = G53, P23 = G60.
-// Remove it when tests/ports/aoc_sand.rs passes as written.
+//@ milestone: M6
+// real_aoc_sand: a copy of rsc/tests/ports/aoc_sand.rs (worker P's ports; keep the two in step).
 // aoc_sand: an Advent-of-Code-style simulation. Rock paths ("498,4 ->
 // 498,6 -> 496,6") are parsed with iterator chains and windows over the
 // points, drawn into a HashSet; sand falls from (500, 0) until it pours
@@ -8,33 +7,37 @@
 // (part 2). A bounded grid version cross-checks part 1 and prints it.
 use std::collections::HashSet;
 use std::io::{self, Read};
+use std::ops::RangeInclusive;
 
 type Point = (i32, i32);
 
 fn parse_paths(input: &str) -> Result<Vec<Vec<Point>>, String> {
-    let mut out = Vec::new();
-    for (i, line) in input.lines().filter(|l| !l.trim().is_empty()).enumerate() {
-        let mut path = Vec::new();
-        for pair in line.split(" -> ") {
-            let (x, y) = pair.trim().split_once(',').ok_or(format!("line {}: no comma in {:?}", i + 1, pair))?;
-            let x = x.parse::<i32>().map_err(|e| format!("line {}: {}", i + 1, e))?;
-            let y = y.parse::<i32>().map_err(|e| format!("line {}: {}", i + 1, e))?;
-            path.push((x, y));
-        }
-        out.push(path);
-    }
-    Ok(out)
+    input
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .enumerate()
+        .map(|(i, line)| {
+            line.split(" -> ")
+                .map(|pair| {
+                    let (x, y) = pair.trim().split_once(',').ok_or(format!("line {}: no comma in {:?}", i + 1, pair))?;
+                    let x = x.parse::<i32>().map_err(|e| format!("line {}: {}", i + 1, e))?;
+                    let y = y.parse::<i32>().map_err(|e| format!("line {}: {}", i + 1, e))?;
+                    Ok((x, y))
+                })
+                .collect()
+        })
+        .collect()
 }
 
-fn span(a: i32, b: i32) -> std::ops::Range<i32> {
-    a.min(b)..a.max(b) + 1
+fn span(a: i32, b: i32) -> RangeInclusive<i32> {
+    a.min(b)..=a.max(b)
 }
 
 fn rocks(paths: &[Vec<Point>]) -> HashSet<Point> {
     let mut set = HashSet::new();
     for path in paths {
-        for k in 1..path.len() {
-            let ((x1, y1), (x2, y2)) = (path[k - 1], path[k]);
+        for seg in path.windows(2) {
+            let ((x1, y1), (x2, y2)) = (seg[0], seg[1]);
             for x in span(x1, x2) {
                 for y in span(y1, y2) {
                     set.insert((x, y));
@@ -150,7 +153,7 @@ impl Grid {
 
 impl std::fmt::Display for Grid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for row in (0..self.h).map(|r| &self.cells[r * self.w..(r + 1) * self.w]) {
+        for row in self.cells.chunks(self.w) {
             writeln!(f, "{}", std::str::from_utf8(row).unwrap())?;
         }
         Ok(())
