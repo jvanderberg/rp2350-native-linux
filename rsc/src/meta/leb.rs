@@ -168,7 +168,9 @@ impl<'f> Win<'f> {
     /// `n` bytes ahead in the window, or the rest of the section.
     #[inline(never)]
     fn need(&mut self, n: usize) -> R<()> {
-        if let (Some(s), true) = (self.src, self.pos + n > self.buf.len()) {
+        // (not when the window holds the rest of the section)
+        let short = self.pos + n > self.buf.len() && self.base as usize + self.buf.len() < self.end as usize;
+        if let (Some(s), true) = (self.src, short) {
             let at = self.at().min(self.end);
             self.buf = s.fill(at, (n.max(WIN) as u32).min(self.end - at))?;
             (self.base, self.pos) = (at, 0);

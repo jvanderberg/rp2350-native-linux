@@ -1,7 +1,5 @@
 //@ milestone: M6
-// WORKAROUND COPY of tests/ports/aoc_crates.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, R1 = 3.7.4, R2 = G63, P5 = G37, P7 = G38, P21 = done on rsc6/std, P34 = G71, P35 = G72, D1 = 3.4 dyn.
-// Remove it when tests/ports/aoc_crates.rs passes as written.
+// real_aoc_crates: a copy of rsc/tests/ports/aoc_crates.rs (worker P's ports; keep the two in step).
 // aoc_crates: an Advent-of-Code-style puzzle in two parts. The input is a
 // drawing of crate stacks, a blank line, then "move N from A to B" lines.
 // Parse the drawing column by column, parse each move into a struct with
@@ -52,7 +50,7 @@ impl Stacks {
             let bytes = line.as_bytes();
             for (i, stack) in stacks.iter_mut().enumerate() {
                 match bytes.get(1 + 4 * i) {
-                    Some(&b) if (b as char).is_ascii_uppercase() => stack.push(b as char),
+                    Some(&b) if b.is_ascii_uppercase() => stack.push(b as char),
                     _ => {}
                 }
             }
@@ -63,8 +61,7 @@ impl Stacks {
     fn apply(&mut self, m: &Move, keep_order: bool) {
         let from = &mut self.0[m.from];
         let at = from.len() - m.count;
-        let mut moved: Vec<char> = from[at..].to_vec();
-        from.truncate(at);
+        let mut moved: Vec<char> = from.drain(at..).collect();
         if !keep_order {
             moved.reverse();
         }
@@ -85,16 +82,16 @@ impl fmt::Display for Stacks {
                 .iter()
                 .map(|s| s.get(row).map_or("   ".to_string(), |c| format!("[{}]", c)))
                 .collect();
-            writeln!(f, "{}", join(&line, " ").trim_end())?;
+            writeln!(f, "{}", line.join(" ").trim_end())?;
         }
-        let labels: Vec<String> = (1..self.0.len() + 1).map(|i| format!(" {} ", i)).collect();
-        write!(f, "{}", join(&labels, " "))
+        let labels: Vec<String> = (1..=self.0.len()).map(|i| format!(" {} ", i)).collect();
+        write!(f, "{}", labels.join(" "))
     }
 }
 
 struct Monkey {
     items: Vec<u64>,
-    op: Op,
+    op: Box<dyn Fn(u64) -> u64>,
     test: u64,
     if_true: usize,
     if_false: usize,
@@ -103,18 +100,18 @@ struct Monkey {
 
 fn monkeys(relief: bool, rounds: usize) -> Vec<usize> {
     let mut ms = vec![
-        Monkey { items: vec![79, 98], op: Op::Mul(19), test: 23, if_true: 2, if_false: 3, inspected: 0 },
-        Monkey { items: vec![54, 65, 75, 74], op: Op::Add(6), test: 19, if_true: 2, if_false: 0, inspected: 0 },
-        Monkey { items: vec![79, 60, 97], op: Op::Square, test: 13, if_true: 1, if_false: 3, inspected: 0 },
-        Monkey { items: vec![74], op: Op::Add(3), test: 17, if_true: 0, if_false: 1, inspected: 0 },
+        Monkey { items: vec![79, 98], op: Box::new(|x| x * 19), test: 23, if_true: 2, if_false: 3, inspected: 0 },
+        Monkey { items: vec![54, 65, 75, 74], op: Box::new(|x| x + 6), test: 19, if_true: 2, if_false: 0, inspected: 0 },
+        Monkey { items: vec![79, 60, 97], op: Box::new(|x| x * x), test: 13, if_true: 1, if_false: 3, inspected: 0 },
+        Monkey { items: vec![74], op: Box::new(|x| x + 3), test: 17, if_true: 0, if_false: 1, inspected: 0 },
     ];
     let modulus: u64 = ms.iter().map(|m| m.test).product();
     for _ in 0..rounds {
         for i in 0..ms.len() {
-            let items = std::mem::replace(&mut ms[i].items, Vec::new());
+            let items = std::mem::take(&mut ms[i].items);
             ms[i].inspected += items.len();
             for item in items {
-                let mut w = ms[i].op.apply(item);
+                let mut w = (ms[i].op)(item);
                 if relief {
                     w /= 3;
                 } else {
@@ -126,7 +123,7 @@ fn monkeys(relief: bool, rounds: usize) -> Vec<usize> {
         }
     }
     let mut counts: Vec<usize> = ms.iter().map(|m| m.inspected).collect();
-    counts.sort_by(|a, b| b.cmp(a));
+    counts.sort_unstable_by(|a, b| b.cmp(a));
     counts
 }
 
@@ -162,6 +159,3 @@ fn main() {
     let b = monkeys(false, 1000);
     println!("monkeys, 1000 rounds: {:?} business {}", b, b[0] as u64 * b[1] as u64);
 }
-fn join(v: &[String], sep: &str) -> String { let mut o = String::new(); for (i, s) in v.iter().enumerate() { if i > 0 { o.push_str(sep); } o.push_str(s); } o }
-enum Op { Mul(u64), Add(u64), Square }
-impl Op { fn apply(&self, x: u64) -> u64 { match self { Op::Mul(k) => x * k, Op::Add(k) => x + k, Op::Square => x * x } } }

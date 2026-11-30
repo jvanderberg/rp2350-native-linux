@@ -1070,7 +1070,12 @@ fn walk_drop(tcx: &Tcx, t: TyId, env: &DEnv, pos: &mut u32, seen: Seen, depth: u
                 return;
             }
             if d.has_drop {
-                // #[may_dangle] T: only what T's own drop sees.
+                // #[may_dangle] T: only what T's own drop sees. Its own
+                // lifetimes it does see (std's guards and drains:
+                // `PeekMut<'a, T>`, `Ref<'b, T>`, `Drain<'a, T>`).
+                for j in 0..lb {
+                    out.extend(env.slot(first + j));
+                }
                 for (i, &x) in args.iter().enumerate() {
                     walk_drop(tcx, x, env, &mut starts[i].clone(), Seen::Owned, depth, out);
                 }

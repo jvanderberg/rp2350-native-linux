@@ -392,7 +392,7 @@ impl DeclMap {
 
 /// Decodes an imported library's FnInfo record (std.rmeta's sema section).
 pub trait LazyInfos {
-    /// The record at `off`, `len` bytes. A read error gives a placeholder
+    /// The record at `off`, `len` bytes, its length first. A read error gives a placeholder
     /// and makes [`failed`](LazyInfos::failed) true.
     fn load(&self, off: u32, len: u32) -> FnInfo;
     fn failed(&self) -> bool;
@@ -405,17 +405,18 @@ pub trait LazyInfos {
 #[derive(Default)]
 pub struct Infos {
     lib: Vec<core::cell::OnceCell<alloc::boxed::Box<FnInfo>>>,
-    /// Each library record's (offset, length) in the section
-    ix: Vec<(u32, u32)>,
+    /// Each library record's offset in the section, then the end
+    ix: Vec<u32>,
     own: Vec<FnInfo>,
     src: Option<alloc::rc::Rc<dyn LazyInfos>>,
 }
 
 impl Infos {
-    /// Make ids `0..ix.len()` the library's, their records at `ix`; they
-    /// decode once [`attach`](Infos::attach) gives the reader.
-    pub fn set_lib(&mut self, ix: Vec<(u32, u32)>) {
-        self.lib = (0..ix.len()).map(|_| core::cell::OnceCell::new()).collect();
+    /// Make ids `0..ix.len() - 1` the library's, record `i` from `ix[i]`
+    /// to `ix[i + 1]`; they decode once [`attach`](Infos::attach) gives
+    /// the reader.
+    pub fn set_lib(&mut self, ix: Vec<u32>) {
+        self.lib = (1..ix.len()).map(|_| core::cell::OnceCell::new()).collect();
         self.ix = ix;
     }
     pub fn attach(&mut self, src: alloc::rc::Rc<dyn LazyInfos>) {
@@ -433,8 +434,9 @@ impl Infos {
     pub fn get(&self, i: usize) -> Option<&FnInfo> {
         match self.lib.get(i) {
             Some(c) => Some(c.get_or_init(|| {
-                let (o, l) = self.ix[i];
-                alloc::boxed::Box::new(self.src.as_ref().expect("std's FnInfos without their reader").load(o, l))
+                // (the end is there: `set_lib`)
+                let (o, e) = (self.ix[i], self.ix.get(i + 1).copied().unwrap_or(0));
+                alloc::boxed::Box::new(self.src.as_ref().expect("std's FnInfos without their reader").load(o, e.wrapping_sub(o)))
             })),
             None => self.own.get(i - self.lib.len()),
         }
@@ -639,6 +641,8 @@ pub struct Sema {
     pub adt_bounds: Vec<(AdtId, Vec<traits::Bound>)>,
     /// Collecting structs' and enums' fields: `T::Item` is unsupported.
     pub in_adt: bool,
+    /// Collecting an impl's parameters: `const N: usize` is one (plan 3.9).
+    pub const_ok: bool,
     /// The `impl Trait` parameter types of the fn header being collected.
     pub impl_params: Vec<(crate::syntax::ast::TyId, TyId)>,
     /// The body's obligations on closures not analyzed yet (typeck's
@@ -813,6 +817,7 @@ impl Sema {
             aliases: Vec::new(),
             adt_bounds: Vec::new(),
             in_adt: false,
+            const_ok: false,
             iter_lang: [None; 5],
             hash_lang: [None; 2],
             io_lang: [None; 3],
@@ -1321,7 +1326,11 @@ impl Sema {
                 out.push('[');
                 self.ty_str_into(*x, out);
                 out.push_str("; ");
-                out.push_str(&num(*n as u64));
+                // (a const parameter's: plan 3.9)
+                out.push_str(if *n >= crate::ty::LENP { "N" } else { "" });
+                if *n < crate::ty::LENP {
+                    out.push_str(&num(*n as u64));
+                }
                 out.push(']');
             }
             TyKind::Slice(x) => {

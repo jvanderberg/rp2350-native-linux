@@ -289,6 +289,10 @@ impl Sema {
                         let val = if self.tcx.adt(a).kind == AdtKind::Enum { CVal::Variant(v, Vec::new()) } else { CVal::Agg(Vec::new()) };
                         Some((val, t))
                     }
+                    Def::Prim(_) => {
+                        self.unsupported(cx.file, sp, "a const generic parameter as a value");
+                        None
+                    }
                     _ => {
                         self.error(cx.file, sp, Some("E0435"), String::from("attempt to use a non-constant value in a constant"));
                         None

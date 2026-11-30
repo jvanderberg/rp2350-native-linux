@@ -1,4 +1,4 @@
-{"name":"cluster \"east\"","version":4,"ratio":-1.25,"enabled":true,"owner":null,"tags":["a","b\u0009c","?t?"],"servers":[{"host":"alpha","ports":[80,443],"load":0.7500000000000001},{"host":"beta","ports":[8080],"load":0.015},{"host":"gamma","ports":[],"load":0}],"empty":{}}
+{"name":"cluster \"east\"","version":4,"ratio":-1.25,"enabled":true,"owner":null,"tags":["a","b\u0009c","été"],"servers":[{"host":"alpha","ports":[80,443],"load":0.75},{"host":"beta","ports":[8080],"load":0.015},{"host":"gamma","ports":[],"load":0}],"empty":{}}
 {
   "name": "cluster \"east\"",
   "version": 4,
@@ -8,7 +8,7 @@
   "tags": [
     "a",
     "b\u0009c",
-    "?t?"
+    "été"
   ],
   "servers": [
     {
@@ -17,7 +17,7 @@
         80,
         443
       ],
-      "load": 0.7500000000000001
+      "load": 0.75
     },
     {
       "host": "beta",
@@ -37,13 +37,13 @@
 name                   => "cluster \"east\""
 version                => 4
 servers[1].ports[0]    => 8080
-servers[0].load        => 0.7500000000000001
-tags[2]                => "?t?"
+servers[0].load        => 0.75
+tags[2]                => "été"
 servers[2].ports       => []
 nope.deeper[3]         => null
 tags[9]                => null
-hosts ["\"alpha\"", "\"beta\"", "\"gamma\""], total load 0.7650000000000001
-round trip equal: Ok(false)
+hosts ["\"alpha\"", "\"beta\"", "\"gamma\""], total load 0.765
+round trip equal: Ok(true)
 "[1, 2" => at byte 5: unexpected end
 "{\"a\" 1}" => at byte 5: expected :
 "[1,]" => at byte 3: unexpected token RBracket
