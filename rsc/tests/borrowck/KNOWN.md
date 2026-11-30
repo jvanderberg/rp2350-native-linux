@@ -143,26 +143,80 @@ loop over a concrete `Vec<i32>` is caught.
 
 `rustc_nll_user_annotations_adt_brace_enums`, `_adt_brace_structs`, `_adt_nullary_enums`,
 `_adt_tuple_enums`, `_adt_tuple_struct` (`SomeStruct::<&'static u32> {
-t: &c }`) and `_method_ufcs_1`, `_2` (`<&'static u32 as
+t: &c }`), `_adt_tuple_struct_calls` (`let f = SomeStruct::<&'static
+u32>; f(&c)`) and `_method_ufcs_1`, `_2` (`<&'static u32 as
 Bazoom<_>>::method`): E0597, the lifetimes written in a struct
-expression's or a UFCS path's type arguments aren't ascribed.
+expression's or a UFCS path's type arguments aren't ascribed. The same
+for associated consts named with lifetimes (`<() as Foo<'a>>::C`,
+`A::<'a>::X` in a pattern: `_constant_in_expr_normalize`,
+`_trait_item_1`, `_2`, `_3`, `rustc_nll_issue_58299`), and a fn item's
+written type argument behind a reference (`&drop::<&'a i32>`,
+`_promoted_annotation`).
+
+`rustc_nll_do_not_ignore_lifetime_bounds_in_copy`, `_proj`: `impl Copy
+for Foo<'static>` makes only `Foo<'static>` Copy. rsc takes every
+`Foo<'a>` as Copy, so a second use of a moved `Foo<'a>` is accepted
+(rustc: E0597, from the `'static` the copy needs).
 
 ### False rejects, routed (S)
 
-None open. (G100, `Self::Item` with `type Item = &'a T` taking
-`&mut self`'s lifetime, was fixed in S's 00681530; `ok_port_linked_list`
-passes.)
+From the 3.4 dyn import (batch 8), each with a known line:
+- G126: a `Box<dyn Tr>` written in a body (a `let` type, an `as` cast, a
+  turbofish) is ascribed `+ 'static` (collect.rs `lt_walk`, also in
+  `LtMode::Ascribe`). The reference's default is "inferred in
+  expressions", and rustc accepts `let f: Box<dyn FnMut(i32)> =
+  Box::new(|x| v.push(x));` with `v` a local. Only a written `+ 'static`
+  constrains it. `ok_dyn_box_fn_let`, `rustc_regions_regions_trait_1`,
+  and `rustc_regions_regions_nested_fns`'s E0502.
+- G127: synthesized functions' signatures (rt.rs `fresh_regions`) give a `dyn`
+  outside a `&` `'static`, even in a parameter. A parameter's ADT
+  lifetimes get fresh ones there. So the drop glue of a struct with an
+  `Option<Box<dyn Tr + 'a>>` (or a `Vec`'s, or a tuple's) field takes
+  `&mut Option<Box<dyn Tr + 'static>>`. Passing the field forces `'a:
+  'static`: E0521 at any drop of such a struct (`ok_dyn_field_in_option`).
+- G128: `rustc_closures_2229_closure_analysis_run_pass_issue_88476` (E0509): a
+  move closure using `f.0` where `f`'s type implements Drop captures
+  `f.0`; rustc truncates the capture to `f`.
+- G129: `rustc_moves_issue_22536_copy_mustnt_zero` (E0382, E0507): `impl<R:
+  Resources> Copy for BufferHandle<R>`, whose field is `<R as
+  Resources>::Buffer`, isn't taken as Copy.
 
 ## Borrowck's own
 
 - dyn (3.4.8): a dyn's arguments have no region slots (only the object
   lifetime), so a call through `dyn Fn(&i32) -> &i32` relates nothing:
   its untupled operands don't line up with `call(&self, Args)` and it is
-  noted "unchecked" (misses only; rustc's is higher-ranked). A capture
-  loan unsized into a `'static` object in a `let` is E0373 here where
-  rustc says E0597 ("cast requires that `x` is borrowed for `'static`"):
-  telling the cast's `'static` from a call argument's (`spawn`, E0373)
-  needs per-loan reachability borrowck doesn't keep.
+  noted "unchecked" (misses only; rustc's is higher-ranked). The same
+  for a `dyn Animal<&'a i32>`'s argument
+  (`rustc_traits_object_issue_44454_1`), and for a closure coerced to
+  `Box<dyn for<'z> FnMut(&'z isize) -> &'z isize>` that returns a capture
+  (`rustc_lifetimes_closure_lifetime_bounds_10291`,
+  `rustc_regions_regions_nested_fns`'s E0521).
+- E0373 or E0597 for a capture loan whose local dies (decided after the
+  3.4 import). rustc's E0373 needs one of two things. Either the blamed
+  constraint is a `Return`, `CallArgument` or `OpaqueType` one, or the
+  later use is the closure itself (a block whose value is the closure).
+  Otherwise it says E0597: a closure assigned out of a block, pushed into
+  an outer Vec, unsized into a `Box<dyn>` stored or passed (the cast, or
+  the `let` annotation, is blamed), or returned as `impl Fn` (the opaque
+  type). rsc says E0373 for every capture loan.
+  - The cheap proxy, E0373 only when the loan reaches the return value
+    or a universal region (`to_ret || univ`), nets zero on the corpus.
+    It fixes `rustc_nll_closure_borrow_spans` and
+    `err_for_closure_captures_item`. It breaks
+    `rustc_unboxed_closures_unboxed_closure_region` and
+    `..._diagnostics_borrowck_borrowck_3` (block values, which rsc's IR
+    builds into the user local like an assignment). It still misses
+    `rustc_unboxed_closures_unboxed_closures_failed_recursive_fn_1`'s
+    annotated `'static`.
+  - Kept as is (a wrong code only):
+    `rustc_unboxed_closures_unboxed_closures_failed_recursive_fn_1` and
+    `rustc_closures_2229_closure_analysis_diagnostics_borrowck_borrowck_4`
+    (an `impl FnMut` return) are known lines.
+- Opaque returns: rsc gives `impl Tr` its hidden type, so a local
+  borrowed into one is E0515 here, as a returned reference. rustc blames
+  the opaque type and says E0597
+  (`rustc_regions_do_not_suggest_adding_bound_to_opaque_type`, known).
 
 - Type-argument variance: every ADT type argument is taken as covariant
   (places.rs `AdtVariance`: only lifetime parameters get computed
@@ -197,6 +251,8 @@ passes.)
     - a parameter's borrow escaping into a capture (E0521, `|x: &i32|
       cell.set(x)`, `rustc_borrowck_regions_escape_bound_fn`, `_2`,
       `rustc_closures_closure_expected_type_expect_region_supply_region`, `_2`,
+      `rustc_borrowck_regions_escape_unboxed_closure` (through a `&mut
+      dyn FnMut(&isize)`),
       `rustc_nll_user_annotations_closure_substs`): an error only when the
       parameter's lifetime is higher-ranked (written `&T`, or from the
       expected `Fn` bound), not when it's inferred (`|x| v.push(x)` with
@@ -215,12 +271,14 @@ passes.)
     closure table doesn't say whether the variable was `mut`
     (`rustc_nll_issue_46023`, part of `rustc_nll_closure_captures`,
     `rustc_unboxed_closures_unboxed_closure_immutable_capture`,
+    `rustc_closures_closure_immutable_outer_variable`,
     `..._diagnostics_cant_mutate_imm`, `rustc_borrowck_borrowck_closures_unique`);
   - a closure's elided parameter lifetimes are fresh and unrelated,
     higher-ranked or not: a closure returning its parameter where the
     bound says the result can't name it (`rustc_regions_regions_escape_method`,
     `_escape_via_trait_or_not`, `_infer_call_3`, `_ret_borrowed`,
     `rustc_nll_issue_52534`, `rustc_nll_issue_58053`,
+    `rustc_borrowck_cannot_return_ref_to_fn_param_in_filter_map` (E0515),
     `rustc_closures_return_value_lifetime_error`'s `max_by_key(|(_, v)|
     v)`; `rustc_closures_issue_113087`, a closure defined outside a loop
     whose parameter takes one lifetime across the iterations;
@@ -234,8 +292,20 @@ passes.)
     (`fs.push(|| y)`), where rustc says E0597
     (`rustc_nll_closure_borrow_spans`, `err_for_closure_captures_item`), since the IR doesn't tell that
     from a block whose value is the closure (E0373 there).
-- `rustc_borrowck_fn_ptr_lifetime_mismatch_with_impl_trait_arg`: a fn
-  pointer's lifetimes (no slots), as the casts above.
+- `rustc_borrowck_fn_ptr_lifetime_mismatch_with_impl_trait_arg`,
+  `rustc_nll_mir_check_cast_closure` (a closure to `fn(&'a u32, &'b u32)
+  -> &'a u32`) and `rustc_nll_user_annotations_issue_54124` (`let _:
+  fn(&()) = |_: &'a ()| {}`): a fn pointer's lifetimes (no slots), as the
+  casts above.
+- `rustc_nll_match_on_borrowed` (known): `let n: Never; match n {}` is
+  E0381 in rustc, which reads the scrutinee of a match with no arms. rsc
+  skips every `FakeRead`, as rustc does for a scrutinee with arms
+  (`match s { _ => {} }` after a move is fine). About 30 B (a FakeRead
+  before `unreachable`); a miss, left for board text.
+- `rustc_borrowck_slice_index_bounds_check_invalidation` (E0510):
+  `x[{ x = y; 0 }][2]`, assigning the indexed place inside the index
+  after its first bounds check. The IR doesn't keep rustc's fake borrow
+  of the place across the index's evaluation.
 - `rustc_nll_where_clauses_in_structs` (rustc rejects): `Foo { x, y }`
   with `struct Foo<'a: 'b, 'b>`: an aggregate's type isn't checked
   against its ADT's declared bounds (well-formedness at construction; a
