@@ -100,7 +100,7 @@ Zip's calls over side kinds, lengths and consumers). Known differences:
   location. The `#[track_caller]` ones (`unwrap`, `div_euclid`,
   `split_at`, `map[&k]`, ..) report the caller's, as rustc's.
 - Not yet, for rsc gaps (docs/rsc-m6-plan.md's G-numbers, marked at each
-  site): `Display` for `Infallible` (G118: its body is core's `match *self {}`); a `try_from` call needs its result type written (`let r: Result<u8, TryFromIntError> = u8::try_from(x);`): rsc can't yet project `Error` past core's blanket TryFrom (G120); `std::ops::Bound` and `std::ops::RangeBounds` by path (G71: std::iter has them; S's ops binding names only the range types so far); `RangeBounds::contains` takes a `&T` (core's any `&U` that compares with T); Chain's impl is
+  site): `Display` for `Infallible` (G118: its body is core's `match *self {}`); a `try_from` call needs its result type written (`let r: Result<u8, TryFromIntError> = u8::try_from(x);`): rsc can't yet project `Error` past core's blanket TryFrom (G120); `RangeBounds::contains` takes a `&T` (core's any `&U` that compares with T); Chain's impl is
   over a third parameter (G5); `Extend<&T> for Vec<T>` (G9); `Hash for [T; N]` (G3, no
   const generics); no `unzip`
   (G32: a method's `where Self: Iterator<Item = (A, B)>` doesn't give

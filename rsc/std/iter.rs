@@ -2394,12 +2394,10 @@ impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> Iterator for FlatMap<
     }
 }
 
-/// The bound restates core's `IntoIter: Iterator<Item = Self::Item>`
-/// (G115: with a DoubleEndedIterator bound on `U::IntoIter`, its Item
-/// is no longer `U::Item`); it admits the same types.
+/// core's bound (G115: its Item still `U::Item`).
 impl<I: DoubleEndedIterator, U: IntoIterator, F: FnMut(I::Item) -> U> DoubleEndedIterator for FlatMap<I, U, F>
 where
-    U::IntoIter: DoubleEndedIterator<Item = U::Item>,
+    U::IntoIter: DoubleEndedIterator,
 {
     fn next_back(&mut self) -> Option<U::Item> {
         loop {
@@ -2473,11 +2471,11 @@ where
     }
 }
 
-/// As FlatMap's, the bound restating the inner IntoIter's Item (G115).
+/// As FlatMap's.
 impl<I: DoubleEndedIterator> DoubleEndedIterator for Flatten<I>
 where
     I::Item: IntoIterator,
-    <I::Item as IntoIterator>::IntoIter: DoubleEndedIterator<Item = <I::Item as IntoIterator>::Item>,
+    <I::Item as IntoIterator>::IntoIter: DoubleEndedIterator,
 {
     fn next_back(&mut self) -> Option<Self::Item> {
         loop {
