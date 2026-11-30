@@ -82,6 +82,8 @@ pub struct TraitItem {
     pub decl: FnId,
     pub has_default: bool,
     pub self_kind: SelfKind,
+    /// `where Self: Sized`: no vtable slot, no E0038 (contract 3.4.2)
+    pub sized: bool,
 }
 
 pub struct TraitInfo {
@@ -289,8 +291,9 @@ impl Sema {
         if tr == COPY {
             return (!self.mentions_pending(ty) && self.tcx.is_copy_in(ty, copy)).then_some(Sel::Builtin);
         }
-        // (`args` may stop before the associated types: any value matches)
-        if env.iter().any(|b| b.ty == ty && b.tr == tr && b.args.get(..args.len()) == Some(args)) {
+        // (`args` may stop before the associated types: any value matches;
+        // a dyn's trait and supertraits too, 3.4.6)
+        if env.iter().chain(&self.dyn_bounds(ty)).any(|b| b.ty == ty && b.tr == tr && b.args.get(..args.len()) == Some(args)) {
             return Some(Sel::Bound);
         }
         // the Fn traits: compiler-known only
@@ -539,7 +542,7 @@ impl Sema {
     }
 
     fn project_depth(&mut self, ty: TyId, tr: u32, pre: &[TyId], pos: usize, env: &[Bound], copy: u64, depth: u32) -> Option<TyId> {
-        if let Some(b) = env.iter().find(|b| b.ty == ty && b.tr == tr && b.args.get(..pre.len()) == Some(pre)) {
+        if let Some(b) = env.iter().chain(&self.dyn_bounds(ty)).find(|b| b.ty == ty && b.tr == tr && b.args.get(..pre.len()) == Some(pre)) {
             return b.args.get(pos).copied();
         }
         match self.select_depth(ty, tr, pre, env, copy, depth)? {
@@ -705,5 +708,56 @@ impl Sema {
             }
             Sel::Bound => None,
         }
+    }
+}
+
+impl Sema {
+    /// `Dyn(tr, args)`'s bound and its supertraits' (contract 3.4.6).
+    pub fn dyn_bounds(&mut self, ty: TyId) -> Vec<Bound> {
+        match self.tcx.kind(ty).clone() {
+            TyKind::Dyn(tr, args) => self.bound_closure(&[Bound { ty, tr, args }]),
+            _ => Vec::new(),
+        }
+    }
+
+    /// A `dyn tr`'s vtable methods in slot order (contract 3.4.3):
+    /// bound_closure's order of tr and its supertraits, each once, then
+    /// each trait's items; an Fn trait's call is (it, MAX).
+    pub fn vtable_methods(&mut self, tr: u32) -> Vec<(u32, u32)> {
+        let args = (0..=self.traits[tr as usize].generics).map(|i| self.tcx.intern(TyKind::Param(i))).collect::<Vec<_>>();
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        for b in self.bound_closure(&[Bound { ty: args[0], tr, args: args[1..].to_vec() }]) {
+            if b.tr == COPY || b.ty != args[0] || out.iter().any(|x| x.0 == b.tr) {
+                continue;
+            }
+            if self.fn_kind(b.tr).is_some() {
+                out.push((b.tr, u32::MAX));
+            }
+            out.extend((0..self.traits[b.tr as usize].items.len() as u32).map(|i| (b.tr, i)));
+        }
+        out
+    }
+
+    /// Whether a vtable calls item `i` of `tr` (by reference, not `where
+    /// Self: Sized`); an Fn trait's call but FnOnce's.
+    pub fn dispatchable(&self, tr: u32, i: u32) -> bool {
+        match self.traits[tr as usize].items.get(i as usize) {
+            Some(it) => !it.sized && matches!(it.self_kind, SelfKind::Ref | SelfKind::RefMut),
+            None => self.fn_kind(tr) != Some(crate::ty::ClosureKind::FnOnce),
+        }
+    }
+
+    /// Whether `dyn tr` breaks object safety (E0038, contract 3.4.2): an
+    /// associated const, or a method that isn't `where Self: Sized` with
+    /// no receiver, its own type parameters, or `Self` outside its
+    /// receiver. (A `Sized` supertrait isn't seen: a missed error.)
+    pub fn not_object_safe(&mut self, tr: u32) -> bool {
+        self.vtable_methods(tr).into_iter().any(|(t, i)| {
+            let ti = &self.traits[t as usize];
+            let Some(it) = ti.items.get(i as usize) else { return false };
+            let f = self.tcx.func(it.decl);
+            let self_in = |x: TyId| any_param(&self.tcx, x, &|n| n == 0);
+            !it.sized && (it.self_kind == SelfKind::None || f.generics > 1 + ti.generics || f.params.iter().skip(1).any(|&x| self_in(x)) || self_in(f.ret))
+        })
     }
 }

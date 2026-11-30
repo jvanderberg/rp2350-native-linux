@@ -2697,3 +2697,27 @@ fn trait_param_projection() {
     // (then E0053: the unknown Output is `()`)
     assert_eq!(codes("trait Cat { type Output; }\ntrait T<S: Cat> { fn concat(&self) -> S::Output; }\nstruct Q;\nimpl T<i32> for Q { fn concat(&self) -> u16 { 7 } }\nfn main() {}")[0], "E0277");
 }
+
+/// 3.4: `dyn Trait` types: object safety (E0038 per rule), E0191, E0225,
+/// an unsizing whose bound fails (E0277) and a dyn by value (E0277).
+#[test]
+fn dyn_types() {
+    let tr = "trait Sh { fn area(&self) -> u32; }\nstruct Q;\nimpl Sh for Q { fn area(&self) -> u32 { 1 } }\nstruct R;\n";
+    let ok = std::format!("{tr}trait Ok {{ fn g<T>(&self, t: T) where Self: Sized; fn n() -> u32 where Self: Sized; fn v(self); fn r(&mut self) -> u32; }}\nfn f(_: &dyn Ok, a: &(dyn Sh + 'static)) -> u32 {{ a.area() }}\nfn main() {{ let s: &dyn Sh = &Q; s.area(); f2(&Q); }}\nfn f2(s: &dyn Sh) {{}}");
+    assert!(codes(&ok).is_empty(), "{:?}", codes(&ok));
+    for (t, code) in [
+        ("trait G { fn g<T>(&self, t: T); }", "E0038"),
+        ("trait G { fn c(&self) -> Self; }", "E0038"),
+        ("trait G { fn c(&self, o: &Self); }", "E0038"),
+        ("trait G { fn n() -> u32; }", "E0038"),
+        ("trait G { const X: u32; }", "E0038"),
+        ("trait G: Sub {} trait Sub { fn g<T>(&self, t: T); }", "E0038"),
+        ("trait G { type I; fn i(&self) -> Self::I; }", "E0191"),
+    ] {
+        let src = std::format!("{t}\nfn f(_: &dyn G) {{}}\nfn main() {{}}");
+        assert_eq!(codes(&src), [code], "{t}");
+    }
+    assert_eq!(codes(&std::format!("{tr}trait T2 {{}}\nfn f(_: &(dyn Sh + T2)) {{}}\nfn main() {{}}")), ["E0225"]);
+    assert_eq!(codes(&std::format!("{tr}fn main() {{ let _s: &dyn Sh = &R; }}")), ["E0277"]);
+    assert_eq!(codes(&std::format!("{tr}fn f(_s: dyn Sh) {{}}\nfn main() {{}}")), ["E0277"]);
+}
