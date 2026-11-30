@@ -1,0 +1,15 @@
+drop 1
+m 2
+drop 2
+m 3
+drop 3
+m 4
+drop 4
+drop 5
+n 2
+s a
+s b
+Some(("b", 1))
+c 1
+c 2
+4

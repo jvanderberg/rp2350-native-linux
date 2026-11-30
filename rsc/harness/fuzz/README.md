@@ -268,6 +268,16 @@ does): an adapter or consumer on a dyn Iterator
 for `Box<I: ?Sized>` or `&mut I: ?Sized`), and `Box<dyn Error>` (L's
 3.4.10, after G65).
 
+From d4cd7ebe, with `--m7`: user Display/Debug impls through the
+Formatter (`fmt` statements): `f.pad` from Display, `f.width()`,
+`f.precision()`, `alternate`, `sign_plus`, `sign_aware_zero_pad`, a Display
+that forwards its width or precision, `debug_tuple` and `debug_struct`;
+formatted with fill and alignment, the `+ # 0` flags, widths and
+precisions (literal, `w$`, `p$`, `.*`), under `{}`, `{:?}`, `format!` and a
+Vec's `{:?}`. Not generated (`--known-triggers` does): `f.pad` from a user
+Debug impl (`wrong-output-debug-pad`, G147). Never generated:
+`pad_integral` (`rsc-reject-pad-integral`: not in std-lite's Formatter).
+
 `--m7`: iterators over std-lite's `iter.rs`, each statement in a block
 of its own. Sources: ranges, `.iter()` of a slice, array or Vec local,
 `.into_iter()` of a Vec, `.iter_mut()` (then a map that assigns

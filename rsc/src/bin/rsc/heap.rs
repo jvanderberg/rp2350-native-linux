@@ -4,11 +4,13 @@
 //! block gives back its top when 64 KiB and a quarter of it are free; mmap
 //! pages come from the lowest free run, which keeps the top free).
 //!
-//! - **Small blocks** (up to 2 KiB, alignment up to 8) come from chunks,
-//!   one size class per chunk, with a free list in each chunk. A chunk is
-//!   4 KiB for blocks up to 512 bytes, 8 KiB up to 1 KiB, 16 KiB above
-//!   (seven blocks at least): most classes have only a few blocks live, and
-//!   each keeps a partly used chunk mapped, so small chunks waste less. A
+//! - **Small blocks** (up to 2032 bytes, alignment up to 8) come from
+//!   chunks, one size class per chunk, with a free list in each chunk. A
+//!   chunk is 4 KiB, and the classes above 384 bytes are the largest that
+//!   fit 9, 8, 7, 6, 5, 4, 3 and 2 blocks in one: most classes have only a
+//!   few blocks live, and each keeps a partly used chunk mapped, so small
+//!   chunks waste less (a replay of the board compiles' allocations: 16 to
+//!   76 KiB less at their peaks than 8 and 16 KiB chunks above 512). A
 //!   chunk whose blocks are all free is unmapped, unless it is the last one
 //!   of its class and fewer than MAX_SPARE such empty chunks are kept (so
 //!   that a loop that allocates and frees one block doesn't map and unmap
@@ -32,13 +34,14 @@ const HEADER: usize = 32;
 const MAX_TABLE: usize = 1024;
 /// Empty chunks kept mapped, at most
 const MAX_SPARE: usize = 4;
-/// Size classes in bytes, multiples of 8. Up to 25% waste per block.
-const CLASSES: [u16; 22] = [
-    8, 16, 24, 32, 40, 48, 64, 80, 96, 128, 160, 192, 256, 320, 384, 512, 640, 768, 1024, 1280,
-    1536, 2048,
+/// Size classes in bytes, multiples of 8. Up to 25% waste per block to
+/// 384; above, n blocks of a 4 KiB chunk (after its header) for n = 9..2.
+const CLASSES: [u16; 23] = [
+    8, 16, 24, 32, 40, 48, 64, 80, 96, 128, 160, 192, 256, 320, 384, 448, 504, 576, 672, 808, 1016,
+    1352, 2032,
 ];
 const NCLASS: usize = CLASSES.len();
-const MAX_SMALL: usize = 2048;
+const MAX_SMALL: usize = 2032;
 
 /// At the start of every chunk.
 #[repr(C)]
@@ -87,10 +90,9 @@ fn pages(n: usize) -> usize {
     (n + PAGE - 1) & !(PAGE - 1)
 }
 
-/// The chunk size of class `c`: 4 KiB up to 512-byte blocks (CLASSES[15]),
-/// 8 KiB up to 1 KiB (CLASSES[18]), 16 KiB above.
-fn chunk_size(c: usize) -> usize {
-    PAGE << ((c > 15) as usize + (c > 18) as usize)
+/// The chunk size of class `c`: a page, for every class.
+fn chunk_size(_c: usize) -> usize {
+    PAGE
 }
 
 fn class_of(size: usize) -> usize {
