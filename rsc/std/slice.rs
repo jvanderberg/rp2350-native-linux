@@ -87,6 +87,30 @@ pub trait SliceExt<T> {
         }
     }
 
+    /// G166: core's (its assert's text); three reversals in place of its
+    /// ptr_rotate, the same result (elements are only moved).
+    fn rotate_left(&mut self, mid: usize) {
+        let s = self.__rsc_m();
+        if mid > s.len() {
+            panic!("assertion failed: mid <= self.len()");
+        }
+        SliceExt::reverse(&mut s[..mid]);
+        SliceExt::reverse(&mut s[mid..]);
+        SliceExt::reverse(s);
+    }
+
+    /// G166: core's, as rotate_left by `len - k`.
+    fn rotate_right(&mut self, k: usize) {
+        let s = self.__rsc_m();
+        if k > s.len() {
+            panic!("assertion failed: k <= self.len()");
+        }
+        let mid = s.len() - k;
+        SliceExt::reverse(&mut s[..mid]);
+        SliceExt::reverse(&mut s[mid..]);
+        SliceExt::reverse(s);
+    }
+
     #[track_caller]
     fn split_at(&self, mid: usize) -> (&[T], &[T]) {
         let s = self.__rsc_s();
@@ -1251,6 +1275,21 @@ impl<'a, T: Clone> Concatable for &'a [T] {
     type Output = Vec<T>;
     fn __rsc_concat(v: &[&'a [T]]) -> Vec<T> {
         concat_slices(v)
+    }
+}
+
+/// G160: `[[T; N]].concat()` (alloc's Concat for `[V] where V:
+/// Borrow<[T]>`, the arrays), exact capacity.
+impl<T: Clone, const N: usize> Concatable for [T; N] {
+    type Output = Vec<T>;
+    fn __rsc_concat(v: &[[T; N]]) -> Vec<T> {
+        let mut out = Vec::with_capacity(v.len() * size_of::<[u8; N]>());
+        for x in v.iter() {
+            for e in x.iter() {
+                out.push(e.clone());
+            }
+        }
+        out
     }
 }
 

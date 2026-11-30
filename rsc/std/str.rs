@@ -893,6 +893,22 @@ impl<'a, P: CharPattern> DoubleEndedIterator for Matches<'a, P> {
     }
 }
 
+/// G165: `str::match_indices` (from the front only: no rmatch_indices or
+/// next_back yet).
+pub struct MatchIndices<'a, P> {
+    m: Search<'a, P>,
+}
+
+impl<'a, P: Pattern> Iterator for MatchIndices<'a, P> {
+    type Item = (usize, &'a str);
+    fn next(&mut self) -> Option<(usize, &'a str)> {
+        match self.m.next() {
+            Some((a, b)) => Some((a, &self.m.s[a..b])),
+            None => None,
+        }
+    }
+}
+
 /// `str::splitn`: at most `n` pieces, the last the rest.
 pub struct SplitN<'a, P> {
     iter: Split<'a, P>,
@@ -983,6 +999,19 @@ pub trait StrExt: StrLike {
     fn split<P: Pattern>(&self, pat: P) -> Split<'_, P> {
         let s = self.__rsc_str();
         Split { start: 0, end: s.len(), m: Search::new(s, pat), finished: false, trailing: true, inclusive: false }
+    }
+
+    /// G165: core's split_terminator: split's pieces without an empty last
+    /// one (core's SplitTerminator is this Split, allow_trailing_empty off).
+    fn split_terminator<P: Pattern>(&self, pat: P) -> Split<'_, P> {
+        let s = self.__rsc_str();
+        Split { start: 0, end: s.len(), m: Search::new(s, pat), finished: false, trailing: false, inclusive: false }
+    }
+
+    /// G165: each match with its byte offset, from the front.
+    fn match_indices<P: Pattern>(&self, pat: P) -> MatchIndices<'_, P> {
+        let s = self.__rsc_str();
+        MatchIndices { m: Search::new(s, pat) }
     }
 
     /// G40: pieces that keep their match, no empty last one.
