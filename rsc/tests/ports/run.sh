@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # run.sh [NAME...]: run the ports (tests/ports/NAME.rs) through rustc (the
-# harness's 32-bit oracle, armv7-unknown-linux-musleabi under qemu-arm) and
-# through rsc-host + the cross tcc + librsrt.a, and diff the two. It reuses
-# harness/in-container.sh, so NAME.stdin and "//@ run-args:" work as in
-# run-pass. No NAME: every port. Results: rsc/target/ports/last/.
+# harness's 32-bit oracle, armv7-unknown-linux-musleabi) and through
+# rsc-host + the cross tcc + librsrt.a, and diff the two. It runs the
+# programs as harness/run.sh does (harness/runner.sh: native.sh, on the host
+# under armrun, by default; RSC_RUNNER=docker for in-container.sh under
+# qemu-arm), so NAME.stdin and "//@ run-args:" work as in run-pass. JOBS=N
+# caps the parallel compiles and runs (default 8). No NAME: every port.
+# Results: rsc/target/ports/last/.
 # RSC_TREE=DIR builds and uses DIR's rsc-host instead (another checkout's
-# rsc/, e.g. a preview merge of unmerged branches). RSRT=path (under the
-# repository) links with another librsrt.a; default rsc/runtime/librsrt.a.
+# rsc/, e.g. a preview merge of unmerged branches). RSRT=path links with
+# another librsrt.a (under the repository for docker); default: runner.sh's
+# rsc_rsrt for the tree.
 #
 #   ok    NAME             same stdout and exit status
 #   DIFF  NAME             both ran, the output or status differs
@@ -34,7 +38,7 @@ if [[ ${#names[@]} -eq 0 ]]; then for f in "$P"/*.rs; do names+=("$(basename "$f
 OF="--edition 2021 --target $T -C overflow-checks=on -C debuginfo=0 -A warnings"
 LF="-C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes -C target-feature=+crt-static"
 export P W TC OF LF RSC
-printf '%s\n' "${names[@]}" | xargs -P 8 -n 1 bash -c '
+printf '%s\n' "${names[@]}" | xargs -P "${JOBS:-8}" -n 1 bash -c '
 	n=$1; src=$P/$n.rs
 	[[ -f $P/$n.stdin ]] && cp "$P/$n.stdin" "$W/in/$n.stdin"
 	ra=$(sed -n "s,^//@ run-args: *,,p" "$src")
@@ -42,11 +46,16 @@ printf '%s\n' "${names[@]}" | xargs -P 8 -n 1 bash -c '
 	rustc +$TC $OF $LF -o "$W/oracle/$n" "$src" 2> "$W/oracle/$n.cerr" || true
 	"$RSC" --emit=obj -o "$W/cand/$n.o" "$src" > /dev/null 2> "$W/cand/$n.cerr" || rm -f "$W/cand/$n.o"
 ' _
-RSRT=${RSRT:-$R/runtime/librsrt.a}
+. "$R/harness/runner.sh"
+RSRT=${RSRT:-$(rsc_rsrt "$RT")} || exit 2
 RSRT=$(cd "$(dirname "$RSRT")" && pwd)/$(basename "$RSRT")
-case $RSRT in "$REPO"/*) ;; *) echo "RSRT must be under $REPO" >&2; exit 2 ;; esac
-docker run --rm -v "$REPO:/native" -v "${WORK_VOLUME:-rp2350-native-work}:/work" rp2350-native-tcc \
-	bash /native/rsc/harness/in-container.sh /native/rsc/target/ports/$run "/native/${RSRT#"$REPO"/}" > /dev/null
+if [[ $RSC_RUNNER == native ]]; then
+	JOBS=${JOBS:-8} bash "$R/harness/native.sh" "$W" "$RSRT" > /dev/null
+else
+	case $RSRT in "$REPO"/*) ;; *) echo "RSRT must be under $REPO" >&2; exit 2 ;; esac
+	docker run --rm -v "$REPO:/native" -v "${WORK_VOLUME:-rp2350-native-work}:/work" rp2350-native-tcc \
+		bash /native/rsc/harness/in-container.sh /native/rsc/target/ports/$run "/native/${RSRT#"$REPO"/}" > /dev/null
+fi
 ln -sfn "$run" "$OUT/last"
 fail=0
 for n in "${names[@]}"; do

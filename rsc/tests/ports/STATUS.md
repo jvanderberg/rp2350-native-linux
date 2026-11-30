@@ -3,7 +3,10 @@
 Worker P's ports (docs/rsc-m6-plan.md, M6): small idiomatic programs, written
 the way a Rust programmer would write them, each checked under rustc first
 and then under rsc. `run.sh [NAME...]` runs them (the harness's 32-bit
-oracle against rsc-host + the cross tcc, under qemu-arm) and diffs the two.
+oracle against rsc-host + the cross tcc) and diffs the two. It runs them
+the way harness/run.sh does: natively under armrun by default,
+`RSC_RUNNER=docker` for qemu-arm in the container; `JOBS=N` caps the
+parallelism.
 
 Columns:
 - **rustc**: ok = compiles with `rustc --edition 2021` and its output is
@@ -20,7 +23,19 @@ Columns:
   tests/ports/run.sh NAME`); each one's header names the gaps it works
   around.
 
-## Summary (plan head ddfacfec)
+## Summary (plan head ddfacfec; re-checked at 61035421 + the native harness)
+
+- At 4f3aff21 (rsc6/ports with rsc/native-harness 67bbffe8 merged: plan
+  61035421 plus the native runner), run natively under armrun: the same
+  10 of 27 pass as written, with the same rsc errors on the other 17 as
+  at ddfacfec, so every column below still holds. All 17 wa copies match
+  the oracle. All 27 run-pass tests pass under the default and
+  `--regalloc=off`.
+- real_rain's run-args went from `60 48 16 7` to `48 32 12 7` (the
+  scripted theme and speed changes still fire), re-blessed from the
+  oracle. Under `--regalloc=off` the 60-frame run hit armrun's 10 s
+  timeout at load ~140; the new size passes with `TIMEOUT=5` in both
+  lowerings.
 
 - 27 programs, 6,310 lines (60–440 each). All 27 compile under rustc with
   deterministic output.
@@ -185,4 +200,4 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P46 (G96) | std | `to_be_bytes`/`from_be_bytes` (and the `le`/`ne` forms) | `(n as u32).to_be_bytes()`, `u32::from_be_bytes([a, b, c, d])` | routed (G96, L) |
 | P47 (G97) | std | slice `binary_search_by` (and `_by_key`) | `v.binary_search_by(\|x\| x.cmp(&k))` | routed (G97, L) |
 
-Plan head: ddfacfec (rsc6/ports fast-forwarded to it).
+Plan head: ddfacfec (rsc6/ports fast-forwarded to it); re-checked at 4f3aff21 = 61035421 + rsc/native-harness 67bbffe8, no change.

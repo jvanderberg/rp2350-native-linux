@@ -6,7 +6,7 @@
 // terminal is a recorder that keeps the escape stream and a model of the
 // screen, and the clock is a frame counter, so a run is deterministic:
 //   rain [-a] FRAMES COLS ROWS [SEED]
-//@ run-args: 60 48 16 7
+//@ run-args: 48 32 12 7
 use std::env;
 use std::fmt::Write as _;
 
