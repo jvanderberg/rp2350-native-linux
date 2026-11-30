@@ -251,9 +251,9 @@ reassigned and taken; a `Box<dyn>` reassigned. Also `sort_unstable_by` and
 `sort_unstable_by_key` (gen.py asserts 20 elements at most: past that rsc's
 tie order may differ from ipnsort's, an accepted difference).
 Not generated (`--known-triggers` does): a generic ADT unsized to a dyn
-and `dyn Iterator` (`rsc-crash-dyn-infer-var`), and closure parameters left
+and `dyn Iterator` (`rsc-crash-dyn-infer-var`, G122), and closure parameters left
 for the dyn Fn signature to type (`rsc-reject-dyn-fn-closure-infer`:
-`|x: i64|` instead), `Box<dyn Error>` (no Error trait in std yet).
+`|x: i64|` instead), `Box<dyn Error>` (L's 3.4.10, after G65).
 
 Not generated: VecDeque by value (`into_iter`, `for x in q`; G111): rsc's std
 has `IntoIterator` for `&VecDeque` only (`.iter().copied()` instead,

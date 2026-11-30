@@ -1,4 +1,4 @@
-class: rsc-crash
+class: rsc-crash (G122, S)
 signature: src/ty.rs:758 index out of bounds (rsc-host panics, no output)
 head: 72919300 (plan batch 8, 3.4 dyn Trait)
 area: sema typeck: Ck::dyn_coerce -> Sema::mentions_pending (twice) ->
