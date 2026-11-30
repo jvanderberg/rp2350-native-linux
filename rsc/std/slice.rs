@@ -266,12 +266,29 @@ pub trait SliceExt<T> {
         SliceExt::binary_search_by(self.__rsc_s(), |k: &'a T| Ord::cmp(&f(k), b))
     }
 
-    /// core's: the first index where `pred` is false, by binary_search_by.
+    /// core's: the first index where `pred` is false. core's goes through
+    /// binary_search_by with a Less/Greater closure; this is that loop
+    /// written out (the same `pred` calls in the same order), so a
+    /// partition_point is one instance, not three (btree-mono).
     fn partition_point<P: FnMut(&T) -> bool>(&self, mut pred: P) -> usize {
-        let r = SliceExt::binary_search_by(self.__rsc_s(), |x: &T| if pred(x) { Ordering::Less } else { Ordering::Greater });
-        match r {
-            Ok(i) => i,
-            Err(i) => i,
+        let s = self.__rsc_s();
+        let mut size = s.len();
+        if size == 0 {
+            return 0;
+        }
+        let mut base = 0;
+        while size > 1 {
+            let half = size / 2;
+            let mid = base + half;
+            if pred(&s[mid]) {
+                base = mid;
+            }
+            size -= half;
+        }
+        if pred(&s[base]) {
+            base + 1
+        } else {
+            base
         }
     }
 }

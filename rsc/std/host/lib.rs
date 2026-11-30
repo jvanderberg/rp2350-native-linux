@@ -33,6 +33,10 @@ pub mod collections;
 // (`fmt.rs` is rsc-only: this crate's fmt is core's, fmt.rs below.)
 #[path = "../env.rs"]
 pub mod env;
+#[path = "../f32.rs"]
+pub mod f32;
+#[path = "../f64.rs"]
+pub mod f64;
 #[path = "../ffi.rs"]
 pub mod ffi;
 #[path = "../fs.rs"]
