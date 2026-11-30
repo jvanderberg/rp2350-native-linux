@@ -8,7 +8,8 @@
 #
 # 1. build.sh --board (the board's rsc) and rsc-host -Z build-std (its
 #    std.rmeta: one build id).
-# 2. In the rp2350-native-tcc image, per program: `rsc -Z time-passes
+# 2. In the rp2350-native-tcc image (or on the host under armrun, -trace
+#    for -d exec: harness/runner.sh), per program: `rsc -Z time-passes
 #    --emit=obj` under qemu-arm (the heap peak, and qemu's times, which
 #    are not the board's), then the same compile under qemu-arm
 #    -singlestep -d exec, whose PC trace bench-compile.py attributes to
@@ -36,17 +37,29 @@ python3 "$H/bench-compile.py" map "$NM" "$W/rsc" > "$W/map"
 for f in "$@"; do
 	if [ "$f" = empty ]; then echo 'fn main() {}' > "$W/in/empty.rs"; else cp "$f" "$W/in/"; fi
 done
-"$REPO/tcc/run-host.sh" bash -s > "$W/report.txt" <<IN
-cd /native/rsc/target/bench-compile
-echo "rsc text segment $text bytes; std.rmeta \$(stat -c %s lib/std.rmeta) bytes"
+. "$H/runner.sh"
+if [[ $RSC_RUNNER == native ]]; then	# on the host: armrun for qemu-arm (runner.sh)
+	N=$REPO
+	Q=$NATIVE_WORK/bin/armrun
+	TRACE="$Q -trace /dev/stderr"
+	run() { bash -s; }
+else
+	N=/native
+	Q=qemu-arm
+	TRACE="qemu-arm -singlestep -d exec,nochain -D /dev/stderr"
+	run() { "$REPO/tcc/run-host.sh" bash -s; }
+fi
+run > "$W/report.txt" <<IN
+cd $N/rsc/target/bench-compile
+echo "rsc text segment $text bytes; std.rmeta \$(wc -c < lib/std.rmeta | tr -d ' ') bytes"
 for f in in/*.rs; do
 	echo
 	echo "== \${f#in/}"
-	tp=\$(RSC_LIB=\$PWD/lib qemu-arm ./rsc -Z time-passes --emit=obj -o /tmp/bc.o "\$f" 2>&1 >/dev/null)
+	tp=\$(RSC_LIB=\$PWD/lib $Q ./rsc -Z time-passes --emit=obj -o /tmp/bc.o "\$f" 2>&1 >/dev/null)
 	echo "peak heap \$(echo "\$tp" | sed -n 's/.*(heap peak \([0-9]*\) KiB).*/\1/p') KiB"
 	echo "\$tp" | sed 's/^/  /'
-	RSC_LIB=\$PWD/lib qemu-arm -singlestep -d exec,nochain -D /dev/stderr ./rsc --emit=obj -o /tmp/bc.o "\$f" 2>&1 >/dev/null </dev/null |
-		python3 /native/rsc/harness/bench-compile.py attr map
+	RSC_LIB=\$PWD/lib $TRACE ./rsc --emit=obj -o /tmp/bc.o "\$f" 2>&1 >/dev/null </dev/null |
+		python3 $N/rsc/harness/bench-compile.py attr map
 done
 IN
 cat "$W/report.txt"
