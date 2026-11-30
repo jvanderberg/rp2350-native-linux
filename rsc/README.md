@@ -83,10 +83,13 @@ The M1 demo is `rsc hello.rs -o hello` running on the board.
   the harness compares only `F:L:C`.
 - **The interner** stays in `syntax::intern`, and every pass uses it from
   there.
-- **An `impl` inside a function body** is unsupported. Pass 2 reports
-  "not supported in rsc", so pass 1 never has to look inside bodies.
-  Other items in bodies (fn, struct, enum, const) are fine: their scope is
-  the body.
+- **Items inside a function body** (fn, struct, enum, const, and `impl`
+  since G98) are collected when type checking enters their block, so
+  pass 1 never has to look inside bodies. Their scope is the body. An
+  `impl` there is visible from that point on. An impl in a body for a type
+  declared outside it (`impl Display for Outer`) isn't seen by code
+  checked earlier, where rustc's impls are global. That is rare, and it
+  may be a false reject (E0277, E0599).
 - **No `TyKind::Name` fast path** in the AST. 31.6 B/line for the crate
   index is close enough to the plan's 30.
 - **Bodies stream (phase 2).** sema hands each finished `Body` to a
@@ -175,8 +178,10 @@ fuzz gate or a test note pointing here.
   rsc checks the bound on the hidden type, then lets callers see the
   concrete type. A caller can use that type's inherent methods and other
   traits, or assign it to a variable of the concrete type; rustc rejects
-  those. Two such fns with the same hidden type also unify. The returned
-  value is treated as borrowing from every input lifetime, which matches
-  edition 2024's capture rule. Edition 2021's narrower rule is not
-  enforced. A `Copy` bound on it (`-> impl Copy`) isn't checked. These
-  are missed errors only.
+  those. Two such fns with the same hidden type also unify. A `Copy`
+  bound on it (`-> impl Copy`) isn't checked. These are missed errors
+  only. The returned value borrows from the lifetimes rustc's edition
+  rule captures: every input lifetime under 2024, and under 2021 only
+  those its bounds name (`+ 'a`, `Item = &'a T`, `'_` or `&` for the
+  elided one). A 2021 body whose hidden type uses another lifetime is
+  accepted (rustc: E0700).

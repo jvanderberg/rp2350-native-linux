@@ -173,6 +173,32 @@ pub fn ctor_fn(s: &mut Sema, a: AdtId, v: u32) -> FnId {
     f
 }
 
+/// G82: the body of an impl's associated const fn: its value.
+pub fn build_const_fn(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, c: crate::sema::ConstId) -> Body {
+    let sp = Sp::default();
+    let ret = s.tcx.func(f).ret;
+    let file = s.tcx.func(f).file;
+    let mut b = B::new(s, ast, t, f, file, sp, ret);
+    let v = b.s.const_value(c).unwrap_or(CVal::Agg(Vec::new()));
+    b.cval_into(Place::local(RETURN_PLACE), &v, ret, sp);
+    b.term(TermKind::Return, sp);
+    b.finish()
+}
+
+/// G93: str's compiler-known method `k` (`len`, `is_empty`, `as_bytes`)
+/// as a fn, `rs.str_fn.K`: `fn(&str) -> usize | bool | &[u8]`.
+pub fn str_fn(s: &mut Sema, k: u8) -> FnId {
+    if let Some(f) = super::fmt::cached(s, FnSrc::StrFn(k)) {
+        return f;
+    }
+    let p = s.p;
+    let ret = [p.usize_, p.bool_, p.bytes_ref][k as usize];
+    let f = new_synth(s, "rs.str_fn", alloc::vec![p.str_ref], ret, FnSrc::StrFn(k));
+    // `as_bytes`: `fn<'a>(&'a str) -> &'a [u8]`, as elided
+    s.tcx.fns[f.0 as usize].regions = Some(crate::ty::SigRegions { count: 1, refs: alloc::vec![1, (k == 2) as u32], elided: alloc::vec![1], ..Default::default() });
+    f
+}
+
 /// The body of a compiler-known scalar fn: `From::from` (a cast) or
 /// operator `k` (with its caller's location last: `_1`, `_2` the
 /// operands).
@@ -192,6 +218,22 @@ pub fn build_prim(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, src: FnSrc) -> B
     let n = ps.len() as u32;
     b.body.arg_count = n;
     let x = Place::local(Local(1));
+    if let FnSrc::StrFn(k) = src {
+        // (as the method's: the bytes, their length)
+        let bytes = b.s.p.bytes_ref;
+        let l = b.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Copy(x.clone()), bytes), bytes, sp);
+        let rv = match k {
+            2 => Rvalue::Use(Operand::Move(Place::local(l))),
+            0 => Rvalue::Len(proj(&Place::local(l), Proj::Deref)),
+            _ => {
+                let n = b.rv_temp(Rvalue::Len(proj(&Place::local(l), Proj::Deref)), b.s.p.usize_, sp);
+                Rvalue::BinOp(BinOp::Eq, Operand::Move(Place::local(n)), b.c_usize(0))
+            }
+        };
+        b.assign(Place::local(RETURN_PLACE), rv, sp);
+        b.term(TermKind::Return, sp);
+        return b.finish();
+    }
     let (dest, rv) = match src {
         FnSrc::Op(ty, rk) => {
             let k = rk & 31;
