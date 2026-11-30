@@ -17,7 +17,7 @@ mod intrinsics;
 mod matches;
 mod ord;
 
-pub use clone::{clone_fn, default_fn, from_fn, hash_fn, op_fn};
+pub use clone::{clone_fn, default_fn, from_fn, hash_fn, op_fn, str_fn};
 pub use closure::{array_iter_fn, fn_call_decl, once_shim};
 pub use eq::eq_fn;
 pub use ord::cmp_fn;
@@ -873,6 +873,21 @@ impl<'a> B<'a> {
         self.adjusted(e, adj)
     }
 
+    /// G80: closure `c` of this body (built) as a fn: its shim, or E0308
+    /// if it captures.
+    fn closure_fn_of(&mut self, c: crate::ty::ClosureId, pa: &[TyId], span: Sp) -> Option<FnId> {
+        if !self.s.tcx.closures[c.0 as usize].upvars.is_empty() {
+            let m = alloc::string::String::from("mismatched types: closures can only be coerced to `fn` types if they do not capture any variables");
+            self.s.error(self.file, span, Some("E0308"), m);
+            return None;
+        }
+        let x = self.t.closures.iter().find(|x| x.id == c)?;
+        let (ps, r) = (x.params.clone(), x.ret);
+        let id: Vec<TyId> = (0..pa.len() as u32).map(|i| self.ty(TyKind::Param(i))).collect();
+        let ct = self.ty(TyKind::Closure(c, id));
+        Some(closure::closure_fn(self.s, ct, ps, r))
+    }
+
     /// The fn pointer type of `f` at `targs`: its signature at them.
     fn fn_ptr_ty(&mut self, f: FnId, targs: &[TyId]) -> TyId {
         let fd = self.s.tcx.func(f);
@@ -887,8 +902,15 @@ impl<'a> B<'a> {
         let mut ty = self.ety(e);
         if adj.reify {
             let op = self.operand_raw(e);
-            let TyKind::FnDef(f, targs) = self.s.tcx.kind(ty).clone() else { return op };
-            let _ = op;
+            let (f, targs) = match self.s.tcx.kind(ty).clone() {
+                TyKind::FnDef(f, targs) => (f, targs),
+                TyKind::Closure(c, pa) => match self.closure_fn_of(c, &pa, span) {
+                    Some(f) => (f, pa),
+                    // (E0308: a placeholder of the pointer's type)
+                    None => return Operand::Const(Const { ty: self.adjusted_ty(e, ty), kind: ConstKind::Zst }),
+                },
+                _ => return op,
+            };
             let fp = self.fn_ptr_ty(f, &targs);
             let c = self.s.callee(f, targs);
             // (a trait's declaration may land on a compiler-known operator)
@@ -898,7 +920,7 @@ impl<'a> B<'a> {
             let kind = match c {
                 Callee::Fn(f) => ConstKind::FnAddr(f),
                 Callee::Generic(f, a) | Callee::Trait(f, a) => ConstKind::GenericFnAddr(f, a),
-                Callee::Ptr(_) => ConstKind::Zst,
+                Callee::Ptr(_) | Callee::Virtual(..) => ConstKind::Zst,
             };
             return Operand::Const(Const { ty: fp, kind });
         }
@@ -1159,7 +1181,9 @@ impl<'a> B<'a> {
         let d = self.s.traits[tr as usize].declared as usize;
         let bounds = self.s.fninfo[self.body.func.0 as usize].bounds.clone();
         let env = self.s.bound_closure(&bounds);
-        self.s.project(ty, tr, pre, d, &env)
+        // (G86: with the body's `T: Copy` bits, for an impl bounded by one)
+        let copy = self.s.tcx.func(self.body.func).copy_params;
+        self.s.project_in(ty, tr, pre, d, &env, copy)
     }
 
     /// Whether `ty` has DerefMut (`which` 1) or IndexMut (3) at `pre`. If
@@ -1169,7 +1193,8 @@ impl<'a> B<'a> {
         let Some(tr) = self.s.op_trait(which) else { return false };
         let bounds = self.s.fninfo[self.body.func.0 as usize].bounds.clone();
         let env = self.s.bound_closure(&bounds);
-        self.s.select(ty, tr, pre, &env, 0).is_some()
+        let copy = self.s.tcx.func(self.body.func).copy_params;
+        self.s.select(ty, tr, pre, &env, copy).is_some()
     }
 
     /// `*Trait::method(&place, idx)` of std::ops trait `which`'s first
@@ -1251,8 +1276,15 @@ impl<'a> B<'a> {
             }
         }
         if adj.reify {
-            if let TyKind::FnDef(f, targs) = self.s.tcx.kind(ty).clone() {
-                ty = self.fn_ptr_ty(f, &targs);
+            match self.s.tcx.kind(ty).clone() {
+                TyKind::FnDef(f, targs) => ty = self.fn_ptr_ty(f, &targs),
+                TyKind::Closure(c, _) => {
+                    if let Some(x) = self.t.closures.iter().find(|x| x.id == c) {
+                        let (ps, r) = (x.params.clone(), x.ret);
+                        ty = self.ty(TyKind::FnPtr(ps, r));
+                    }
+                }
+                _ => {}
             }
         }
         if adj.ptr {
@@ -1597,7 +1629,7 @@ impl<'a> B<'a> {
                             match self.s.callee(f, targs) {
                                 Callee::Fn(f) => ConstKind::FnAddr(f),
                                 Callee::Generic(f, a) | Callee::Trait(f, a) => ConstKind::GenericFnAddr(f, a),
-                                Callee::Ptr(_) => ConstKind::Zst,
+                                Callee::Ptr(_) | Callee::Virtual(..) => ConstKind::Zst,
                             }
                         }
                         _ => {
@@ -1617,6 +1649,10 @@ impl<'a> B<'a> {
                 Res::Const(c) if !self.is_static(c) => {
                     let v = self.s.const_value(c).unwrap_or(CVal::Agg(Vec::new()));
                     self.cval_into(dest, &v, ty, span);
+                }
+                Res::ConstFn(f) => {
+                    let c = self.s.callee(f, self.t.margs(e).to_vec());
+                    self.call_into(c, Vec::new(), dest, false, span);
                 }
                 _ => {
                     let op = self.operand_raw(e);
@@ -1904,7 +1940,8 @@ impl<'a> B<'a> {
             }
             // `a..b` as a value: `Range { start: a, end: b }` (3.2.3)
             ExprKind::Range(Some(a), Some(b), _) => self.range_value(dest, a, b, ty, span),
-            // `a..`, `..b`, `..` (G63): RangeFrom { start }, RangeTo { end }, RangeFull
+            // `a..`, `..b`, `..`, `..=b` (G63, G63b): RangeFrom { start },
+            // RangeTo { end }, RangeFull, RangeToInclusive { end }
             ExprKind::Range(a, b, _) => {
                 let TyKind::Adt(r, args) = self.s.tcx.kind(ty).clone() else { return };
                 let ops = a.or(b).map(|x| self.operand(x)).into_iter().collect();
@@ -2254,7 +2291,7 @@ impl<'a> B<'a> {
                 // arguments, as rustc's (`(w.write)(&mut w.inner, ..)`)
                 let fo = match self.operand(f) {
                     Operand::Copy(p) | Operand::Move(p) if !p.proj.is_empty() => {
-                        let ft = self.ety(f);
+                        let ft = self.adjusted_ty(f, self.ety(f));
                         Operand::Move(Place::local(self.to_temp(Operand::Copy(p), ft, span)))
                     }
                     o => o,

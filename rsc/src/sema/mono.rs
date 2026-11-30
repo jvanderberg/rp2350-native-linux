@@ -228,7 +228,7 @@ impl Sema {
                             let targs: Vec<TyId> = targs.iter().map(|&t| tcx.subst(t, args)).collect();
                             calls.push((bi, *h, targs));
                         }
-                        Callee::Fn(_) => {}
+                        Callee::Fn(_) | Callee::Virtual(..) => {}
                     }
                 }
                 TermKind::Assert { cond, msg, .. } => {
@@ -373,6 +373,15 @@ impl Sema {
                 }
             }
         };
+        // G88: a `#[track_caller]` fn item called through the Fn traits
+        // (`.map(Option::unwrap)`): rustc's location, its Fn impl's
+        let loc = match callee {
+            Callee::Fn(x) if self.is_track_caller(x) => {
+                let d = self.fn_impl_loc();
+                Some(Operand::Const(Const { ty: self.p.ptr_c, kind: ConstKind::DataAddr(d) }))
+            }
+            _ => None,
+        };
         if let TermKind::Call { func, args, .. } = &mut b.blocks[bi].term.kind {
             *func = callee;
             if drop_env {
@@ -380,6 +389,7 @@ impl Sema {
             } else {
                 args[0] = env;
             }
+            args.extend(loc);
         }
     }
 

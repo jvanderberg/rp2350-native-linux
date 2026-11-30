@@ -746,11 +746,8 @@ impl DiagFiles<'_> {
             let (l, c) = line_col(src, at);
             return (&sf.name, l, c);
         }
-        let line = match sf.line_starts.binary_search(&at) {
-            Ok(k) => k,
-            Err(k) => k.max(1) - 1,
-        };
-        (&sf.name, line as u64 + 1, (at - sf.line_starts.get(line).copied().unwrap_or(0)) as u64 + 1)
+        let (line, start) = sf.line_of(at);
+        (&sf.name, line as u64 + 1, (at - start) as u64 + 1)
     }
 }
 
@@ -1435,6 +1432,37 @@ mod tests {
             assert_eq!(alloc::format!("{:?}", t2.fns[i]), alloc::format!("{:?}", tcx.fns[i]));
         }
         assert!(!t2.fns.load_failed());
+        // and the files' line tables read when asked, the same as all at once
+        assert_eq!(t2.files.len(), tcx.files.len());
+        for (a, b) in tcx.files.iter().zip(&t2.files) {
+            assert!(b.line_starts.is_empty() && b.lib.is_some() && a.lib.is_none());
+            let end = a.line_starts.last().copied().unwrap_or(0) + 3;
+            for at in (0..end).step_by(97).chain(a.line_starts.iter().flat_map(|&s| [s, s.saturating_sub(1)])) {
+                assert_eq!(b.line_of(at), a.line_of(at), "{} at {at}", a.name);
+            }
+        }
+        // and the strings read when used (item 8), into an interner with
+        // the crate's symbols first (some of them std's too): the same
+        // symbols as all at once
+        let (mut t3, mut s3) = (crate::ty::Tcx::new(), crate::syntax::intern::Interner::new());
+        let (mut t4, mut s4) = (crate::ty::Tcx::new(), crate::syntax::intern::Interner::new());
+        for s in [&mut s3, &mut s4] {
+            for w in ["main", "zz_user", "push", "String", "x"] {
+                s.intern(w.as_bytes());
+            }
+        }
+        let mut lz = crate::meta::StdLib::open(f.data[1].clone()).unwrap();
+        lz.import(&mut t3, &mut s3).unwrap();
+        let eager = Rmeta::open(Bytes(&f.data[1])).unwrap().import(&mut t4, &mut s4).unwrap();
+        let (lo, n, dups) = lz.remap.lazy_syms.clone().expect("a lazy import");
+        assert!(lz.remap.syms.is_empty() && n as usize == eager.syms.len() && dups.len() >= crate::syntax::intern::PREDEFINED.len() + 2);
+        assert_eq!((s3.len(), lo as usize), (s4.len(), crate::syntax::intern::PREDEFINED.len() + 5));
+        for i in 0..n {
+            let (a, b) = (lz.remap.sym(i).unwrap(), eager.sym(i).unwrap());
+            assert_eq!((a, s3.get(a)), (b, s4.get(b)));
+            assert_eq!(s3.lookup(s4.get(b)), Some(b));
+        }
+        assert!(lz.remap.sym(n).is_err());
         // meta::StdLib over it, into a crate that has a fn already (ids move)
         let mut lib = crate::meta::StdLib::open(f.data[1].clone()).unwrap();
         let (mut tcx, mut sy) = (crate::ty::Tcx::new(), crate::syntax::intern::Interner::new());

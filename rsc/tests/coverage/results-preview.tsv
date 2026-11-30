@@ -1,11 +1,11 @@
 probe	rank	class	detail	errors
 advanced/extern_c	4	works		
 advanced/never_type	3	works		
-advanced/raw_ptr	4	reject-c	error[E0614]: type `_` cannot be dereferenced	14:32: error[E0614]: type `_` cannot be dereferenced | 14:35: error[E0599]: no method named `add` found for `*const _` in the current scope | 14:43: error[E0614]: type `_` cannot be dereferenced | 14:46: error[E0599]: no method named `offset` found for `*const _` in the current scope | 15:23: error[E0599]: no method named `is_null` found for `*const i32` in the current scope
+advanced/raw_ptr	4	works		
 advanced/static_mut	4	reject-c	error: `static mut` is not supported in rsc	4:1: error: `static mut` is not supported in rsc
 advanced/union	4	reject-c	error: a union is not supported in rsc	4:1: error: a union is not supported in rsc
-advanced/unsafe_fn	4	reject-l	error: this part of the standard library is not supported in rsc	10:15: error: this part of the standard library is not supported in rsc | 10:55: error: this part of the standard library is not supported in rsc | 10:88: error[E0599]: no method named `add` found for `*mut _` in the current scope
-basics/arrays	1	reject-c	error: lifetime may not live long enough	1:1: error: lifetime may not live long enough
+advanced/unsafe_fn	4	reject-l	error: this part of the standard library is not supported in rsc	10:15: error: this part of the standard library is not supported in rsc | 10:55: error: this part of the standard library is not supported in rsc
+basics/arrays	1	works		
 basics/blocks	1	works		
 basics/bool_char	1	works		
 basics/casts_num	2	works		
@@ -29,7 +29,7 @@ basics/type_alias	3	works
 basics/type_inference	2	works		
 closures/annotated	2	works		
 closures/basic	1	works		
-closures/fn_pointer	3	reject-c	error[E0618]: expected function, found `&fn(i32) -> i32`	13:30: error[E0618]: expected function, found `&fn(i32) -> i32` | 15:29: error[E0308]: mismatched types: expected `fn(i32) -> i32`, found `{closure}`
+closures/fn_pointer	3	works		
 closures/fnmut	2	works		
 closures/fnonce	3	works		
 closures/generic_param	2	works		
@@ -71,8 +71,8 @@ errors/expect_msg	3	works
 errors/index_oob	2	works		
 errors/main_result	2	works		
 errors/panic_msg	1	works		
-errors/parse_error	2	reject-l	error[E0277]: the trait bound `f64: FromStr` is not satisfied	11:20: error[E0277]: the trait bound `f64: FromStr` is not satisfied
-errors/question_from	2	reject-l	error[E0277]: the trait bound `i64: FromStr<AppError>` is not satisfied	17:18: error[E0277]: the trait bound `i64: FromStr<AppError>` is not satisfied
+errors/parse_error	2	works		
+errors/question_from	2	works		
 errors/question	1	works		
 errors/refcell_panic	4	works		
 errors/result_match	1	works		
@@ -132,20 +132,20 @@ io/write_stdout	2	works
 iter/any_all	2	works		
 iter/chars_filter	1	works		
 iter/collect_hashmap	2	works		
-iter/collect_result	3	reject-l	error[E0277]: the trait bound `Option<Vec<u32>>: FromIterator<Option<u32>>` is not satisfied	8:31: error[E0277]: the trait bound `Option<Vec<u32>>: FromIterator<Option<u32>>` is not satisfied | 9:31: error[E0277]: the trait bound `Option<Vec<u32>>: FromIterator<Option<u32>>` is not satisfied
-iter/collect_string	2	reject-l	error[E0599]: no method named `to_uppercase` found for `&_` in the current scope	6:54: error[E0599]: no method named `to_uppercase` found for `&_` in the current scope
-iter/copied_cloned	2	reject-l	error[E0599]: no method named `cloned` found for `Option<&_>` in the current scope	10:27: error[E0599]: no method named `cloned` found for `Option<&_>` in the current scope
+iter/collect_result	3	works		
+iter/collect_string	2	works		
+iter/copied_cloned	2	works		
 iter/custom_iter	2	works		
 iter/cycle	3	reject-l	error[E0599]: no method named `cycle` found for `Iter<_>` in the current scope	5:40: error[E0599]: no method named `cycle` found for `Iter<_>` in the current scope | 7:34: error[E0599]: no method named `cycle` found for `Chars` in the current scope
 iter/enumerate	1	works		
 iter/filter_map	2	reject-l	error[E0599]: no method named `flatten` found for `IntoIter<_>` in the current scope	9:43: error[E0599]: no method named `flatten` found for `IntoIter<_>` in the current scope
 iter/filter	1	works		
-iter/find_position	2	reject-l	error[E0599]: no method named `find_map` found for `Iter<_>` in the current scope	9:35: error[E0599]: no method named `find_map` found for `Iter<_>` in the current scope | 9:50: error[E0282]: no method named `parse` found for `_` in the current scope
+iter/find_position	2	works		
 iter/flat_map	2	reject-l	error[E0599]: no method named `flatten` found for `IntoIter<_>` in the current scope	9:41: error[E0599]: no method named `flatten` found for `IntoIter<_>` in the current scope
 iter/fold	2	works		
 iter/for_each	2	works		
 iter/into_iter_mut	1	works		
-iter/iter_fns	4	reject-l	error: this part of the standard library is not supported in rsc	6:23: error: this part of the standard library is not supported in rsc | 7:23: error: this part of the standard library is not supported in rsc | 7:43: error: this part of the standard library is not supported in rsc | 9:23: error: this part of the standard library is not supported in rsc | 10:23: error: this part of the standard library is not supported in rsc | 10:59: error[E0614]: type `_` cannot be dereferenced | 12:26: error: this part of the standard library is not supported in rsc
+iter/iter_fns	4	reject-l	error: this part of the standard library is not supported in rsc	9:23: error: this part of the standard library is not supported in rsc | 10:23: error: this part of the standard library is not supported in rsc | 10:59: error[E0614]: type `_` cannot be dereferenced | 12:26: error: this part of the standard library is not supported in rsc
 iter/iter_ref_sum	2	works		
 iter/last_nth	3	works		
 iter/map_collect	1	works		
@@ -158,13 +158,13 @@ iter/scan_inspect	4	reject-l	error[E0599]: no method named `scan` found for `Ite
 iter/sum_count	1	works		
 iter/sum_float	2	works		
 iter/take_while	3	works		
-iter/zip	2	reject-c	error: this range outside `for` and slicing (only `a..b` and `a..=b` are values) is not supported in rsc	12:52: error: this range outside `for` and slicing (only `a..b` and `a..=b` are values) is not supported in rsc
+iter/zip	2	reject-c	error: this range outside `for` and slicing is not supported in rsc	12:52: error: this range outside `for` and slicing is not supported in rsc
 macros/multi_arm	3	design	macro_rules (out of scope; decided 2026-11-29): error: a macro definition or item macro is not supported in rsc	5:1: error: a macro definition or item macro is not supported in rsc | 11:1: error: a macro definition or item macro is not supported in rsc | 16:1: error: a macro definition or item macro is not supported in rsc
 macros/recursive	4	design	macro_rules (out of scope; decided 2026-11-29): error: a macro definition or item macro is not supported in rsc	5:1: error: a macro definition or item macro is not supported in rsc
 macros/repetition	3	design	macro_rules (out of scope; decided 2026-11-29): error: a macro definition or item macro is not supported in rsc	5:1: error: a macro definition or item macro is not supported in rsc | 14:1: error: a macro definition or item macro is not supported in rsc
 macros/simple	3	design	macro_rules (out of scope; decided 2026-11-29): error: a macro definition or item macro is not supported in rsc	5:1: error: a macro definition or item macro is not supported in rsc
 modules/attributes	2	works		
-modules/cfg_macro	3	reject-c	error[E0428]: the name `width` is defined multiple times	6:1: error[E0428]: the name `width` is defined multiple times | 10:1: error[E0428]: the name `os` is defined multiple times
+modules/cfg_macro	3	reject-c	error: the macro `cfg!` is not supported in rsc	14:20: error: the macro `cfg!` is not supported in rsc | 14:47: error: the macro `cfg!` is not supported in rsc | 15:8: error: the macro `cfg!` is not supported in rsc
 modules/inline_mod	2	works		
 modules/mod_file	2	works		
 modules/pub_crate	3	works		
@@ -172,7 +172,7 @@ modules/pub_fields	2	works
 modules/super_self	3	works		
 modules/use_as	3	works		
 modules/use_enum_variants	2	works		
-modules/use_paths	2	reject-c	error: an `impl` inside a function body is not supported in rsc	16:5: error: an `impl` inside a function body is not supported in rsc
+modules/use_paths	2	works		
 num/abs_diff	2	reject-l	error[E0599]: no method named `unsigned_abs` found for `i32` in the current scope	6:32: error[E0599]: no method named `unsigned_abs` found for `i32` in the current scope | 6:56: error[E0599]: no method named `unsigned_abs` found for `i64` in the current scope
 num/bits	3	reject-l	error[E0599]: no method named `count_zeros` found for `u32` in the current scope	7:25: error[E0599]: no method named `count_zeros` found for `u32` in the current scope | 8:29: error[E0277]: the trait bound `_: fmt::LowerHex` is not satisfied | 8:43: error[E0599]: no method named `rotate_left` found for `u32` in the current scope | 8:59: error[E0277]: the trait bound `_: fmt::LowerHex` is not satisfied | 8:73: error[E0599]: no method named `swap_bytes` found for `u32` in the current scope
 num/checked	2	works		
@@ -188,7 +188,7 @@ num/int_float_cast	1	works
 num/int_methods	1	works		
 num/isqrt_ilog	4	reject-l	error[E0599]: no method named `isqrt` found for `u32` in the current scope	5:32: error[E0599]: no method named `isqrt` found for `u32` in the current scope | 5:49: error[E0599]: no method named `ilog2` found for `u32` in the current scope | 5:66: error[E0599]: no method named `ilog10` found for `u32` in the current scope | 6:27: error[E0599]: no method named `checked_ilog2` found for `u32` in the current scope
 num/ordering	2	reject-l	error: this part of the standard library is not supported in rsc	4:26: error: this part of the standard library is not supported in rsc
-num/parse_radix	2	reject-c	error[E0599]: no function or associated item named `from_str_radix` found	5:27: error[E0599]: no function or associated item named `from_str_radix` found | 6:31: error[E0599]: no function or associated item named `from_str_radix` found | 6:63: error[E0599]: no function or associated item named `from_str_radix` found | 7:24: error[E0599]: no function or associated item named `from_str_radix` found | 9:64: error[E0599]: no function or associated item named `from_str_radix` found
+num/parse_radix	2	works		
 num/partial_cmp	2	reject-l	error[E0599]: no method named `total_cmp` found for `f64` in the current scope	7:34: error[E0599]: no method named `total_cmp` found for `f64` in the current scope | 7:62: error[E0599]: no method named `total_cmp` found for `f64` in the current scope | 9:24: error[E0599]: no method named `total_cmp` found for `&_` in the current scope
 num/pow2	3	reject-l	error[E0599]: no method named `next_power_of_two` found for `u32` in the current scope	6:29: error[E0599]: no method named `next_power_of_two` found for `u32` in the current scope | 6:55: error[E0599]: no method named `next_power_of_two` found for `u64` in the current scope | 7:28: error[E0599]: no method named `checked_next_power_of_two` found for `u8` in the current scope
 num/powf_trig	2	reject-l	error[E0599]: no method named `powf` found for `f64` in the current scope	6:31: error[E0599]: no method named `powf` found for `f64` in the current scope | 6:44: error[E0599]: no method named `powf` found for `f64` in the current scope | 7:42: error[E0599]: no method named `sin` found for `f64` in the current scope | 7:56: error[E0599]: no method named `cos` found for `f64` in the current scope | 7:70: error[E0599]: no method named `tan` found for `f64` in the current scope | 8:36: error[E0599]: no method named `atan2` found for `f64` in the current scope | 8:55: error[E0599]: no method named `asin` found for `f64` in the current scope | 9:48: error[E0599]: no method named `exp` found for `f64` in the current scope | 9:63: error[E0599]: no method named `ln` found for `f64` in the current scope | 9:79: error[E0599]: no method named `log10` found for `f64` in the current scope | 9:95: error[E0599]: no method named `log2` found for `f64` in the current scope | 10:30: error[E0599]: no method named `powf` found for `f32` in the current scope
@@ -199,7 +199,7 @@ optres/is_some_ok	1	works
 optres/option_cmp	3	works		
 optres/option_combine	2	reject-l	error[E0599]: no method named `flatten` found for `Option<Option<i32>>` in the current scope	12:29: error[E0599]: no method named `flatten` found for `Option<Option<i32>>` in the current scope
 optres/option_iter	2	reject-l	error[E0599]: no method named `flatten` found for `Iter<_>` in the current scope	9:27: error[E0599]: no method named `flatten` found for `Iter<_>` in the current scope
-optres/option_map	1	reject-l	error[E0599]: no method named `to_uppercase` found for `&str` in the current scope	11:34: error[E0599]: no method named `to_uppercase` found for `&str` in the current scope
+optres/option_map	1	works		
 optres/option_more	2	works		
 optres/question_option	3	works		
 optres/result_map	2	works		
@@ -222,7 +222,7 @@ patterns/destructure	1	works
 patterns/enum_data	1	works		
 patterns/enum_impl	2	works		
 patterns/enum_unit	1	works		
-patterns/fn_param_pat	2	reject-c	error: a pattern in a parameter is not supported in rsc	4:22: error: a pattern in a parameter is not supported in rsc | 8:8: error: a pattern in a parameter is not supported in rsc
+patterns/fn_param_pat	2	works		
 patterns/if_let	1	works		
 patterns/ignore_rest	2	works		
 patterns/let_else	3	works		
@@ -254,7 +254,7 @@ str/ascii_case	2	reject-l	error[E0599]: no method named `make_ascii_uppercase` f
 str/byte_slice	2	works		
 str/byte_strings	3	works		
 str/bytes_utf8	3	works		
-str/case	2	reject-l	error[E0599]: no method named `to_uppercase` found for `&str` in the current scope	6:25: error[E0599]: no method named `to_uppercase` found for `&str` in the current scope | 6:43: error[E0599]: no method named `to_lowercase` found for `&str` in the current scope | 8:23: error[E0599]: no method named `to_uppercase` found for `String` in the current scope
+str/case	2	wrong	line 1: want 'HELLO, WÖRLD! hello, wörld!', got 'HELLO, WöRLD! hello, wörld!'	
 str/char_arith	2	works		
 str/char_indices	2	works		
 str/char_methods	2	works		
@@ -268,7 +268,7 @@ str/join	1	works
 str/len_empty	1	works		
 str/lines	1	works		
 str/matches_count	3	reject-l	error[E0599]: no method named `split_terminator` found for `&str` in the current scope	7:33: error[E0599]: no method named `split_terminator` found for `&str` in the current scope | 9:35: error[E0599]: no method named `match_indices` found for `&str` in the current scope
-str/parse	1	reject-l	error[E0277]: the trait bound `f64: FromStr` is not satisfied	7:18: error[E0277]: the trait bound `f64: FromStr` is not satisfied | 11:19: error[E0277]: the trait bound `bool: FromStr` is not satisfied | 12:19: error[E0277]: the trait bound `char: FromStr` is not satisfied
+str/parse	1	reject-l	error[E0277]: the trait bound `bool: FromStr` is not satisfied	11:19: error[E0277]: the trait bound `bool: FromStr` is not satisfied | 12:19: error[E0277]: the trait bound `char: FromStr` is not satisfied
 str/repeat	3	works		
 str/replace	2	reject-l	error[E0599]: no method named `replacen` found for `&str` in the current scope	7:22: error[E0599]: no method named `replacen` found for `&str` in the current scope
 str/rev_collect	2	reject-l	error[E0599]: no method named `eq` found for `Chars` in the current scope	8:38: error[E0599]: no method named `eq` found for `Chars` in the current scope
@@ -292,11 +292,11 @@ structs/tuple_struct	2	works
 structs/unit_struct	3	works		
 structs/update_syntax	2	works		
 traits/as_ref	3	reject-c	error: this standard library trait (until M5's std-lite and derives) is not supported in rsc	4:13: error: this standard library trait (until M5's std-lite and derives) is not supported in rsc | 6:13: error: this standard library trait (until M5's std-lite and derives) is not supported in rsc
-traits/assoc_const	3	reject-c	error: an associated const in a trait is not supported in rsc	5:5: error: an associated const in a trait is not supported in rsc | 6:5: error: an associated const in a trait is not supported in rsc | 11:22: error[E0407]: `SIDES` is not a member of trait `Shape` | 12:21: error[E0407]: `SIDES` is not a member of trait `Shape` | 12:43: error[E0407]: `NAME` is not a member of trait `Shape`
+traits/assoc_const	3	works		
 traits/assoc_type	2	works		
 traits/blanket_impl	3	works		
 traits/default_generic	4	works		
-traits/default_method	1	reject-l	error[E0599]: no method named `to_uppercase` found for `String` in the current scope	9:50: error[E0599]: no method named `to_uppercase` found for `String` in the current scope
+traits/default_method	1	works		
 traits/derive_clone_copy	1	works		
 traits/derive_default	2	works		
 traits/derive_eq	1	works		
@@ -314,14 +314,14 @@ traits/generic_trait	3	works
 traits/impl_deref	3	works		
 traits/impl_display_generic	2	works		
 traits/impl_drop	2	works		
-traits/impl_on_vec	2	reject-c	error[E0369]: cannot add `&str` values	11:50: error[E0369]: cannot add `&str` values | 11:50: error[E0308]: mismatched types: expected `String`, found `&str` | 11:55: error[E0599]: no method named `to_uppercase` found for `&str` in the current scope
-traits/impl_ord	2	reject-l	error[E0599]: no method named `then_with` found for `Ordering` in the current scope	9:34: error[E0599]: no method named `then_with` found for `Ordering` in the current scope
+traits/impl_on_vec	2	works		
+traits/impl_ord	2	works		
 traits/impl_partialeq	2	works		
 traits/impl_trait_arg	2	works		
 traits/multi_bounds	2	works		
 traits/newtype	3	works		
 traits/op_add	2	works		
-traits/op_more	3	reject-c	error: a pattern in a parameter is not supported in rsc	12:73: error: a pattern in a parameter is not supported in rsc | 13:66: error: a pattern in a parameter is not supported in rsc
+traits/op_more	3	works		
 traits/phantom	4	reject-l	error: this part of the standard library is not supported in rsc	4:10: error: this part of the standard library is not supported in rsc | 10:34: error[E0412]: cannot find type `PhantomData` in this scope
 traits/qualified_path	4	reject-c	error: a qualified path is not supported in rsc	18:28: error: a qualified path is not supported in rsc
 traits/ret_impl_iter	2	works		
@@ -338,7 +338,7 @@ vec/concat_join	2	reject-l	error[E0599]: no method named `join` found for `Vec<_
 vec/contains	1	works		
 vec/debug_print	1	works		
 vec/dedup_retain	2	works		
-vec/drain	3	reject-l	error[E0599]: no method named `drain` found for `Vec<_>` in the current scope	6:25: error[E0599]: no method named `drain` found for `Vec<_>` in the current scope | 8:27: error[E0599]: no method named `drain` found for `Vec<_>` in the current scope | 8:33: error: this range outside `for` and slicing (only `a..b` and `a..=b` are values) is not supported in rsc
+vec/drain	3	reject-l	error[E0599]: no method named `drain` found for `Vec<_>` in the current scope	6:25: error[E0599]: no method named `drain` found for `Vec<_>` in the current scope | 8:27: error[E0599]: no method named `drain` found for `Vec<_>` in the current scope | 8:33: error: this range outside `for` and slicing is not supported in rsc
 vec/extend	2	reject-l	error[E0277]: the trait bound `Iter<i32>: IntoIterator<i32, Iter<i32>>` is not satisfied	8:5: error[E0277]: the trait bound `Iter<i32>: IntoIterator<i32, Iter<i32>>` is not satisfied
 vec/fill	3	works		
 vec/get	1	reject-c	error[E0308]: mismatched types: expected `usize`, found `Range<_>`	13:36: error[E0308]: mismatched types: expected `usize`, found `Range<_>`
@@ -355,5 +355,5 @@ vec/splice_dedup_key	4	reject-l	error[E0599]: no method named `dedup_by_key` fou
 vec/split_at	2	works		
 vec/swap	2	works		
 vec/to_vec_clone	2	reject-c	error[E0308]: mismatched types: expected `Vec<T>`, found `[_; 3]`	12:25: error[E0308]: mismatched types: expected `Vec<T>`, found `[_; 3]`
-vec/vec_of_structs	2	reject-l	error[E0599]: no method named `then_with` found for `Ordering` in the current scope	12:44: error[E0599]: no method named `then_with` found for `Ordering` in the current scope
+vec/vec_of_structs	2	works		
 vec/windows_chunks	3	reject-l	error[E0599]: no method named `windows` found for `[_; 5]` in the current scope	6:16: error[E0599]: no method named `windows` found for `[_; 5]` in the current scope | 10:16: error[E0599]: no method named `chunks` found for `[_; 5]` in the current scope | 14:18: error[E0599]: no method named `windows` found for `[_; 5]` in the current scope | 14:40: error[E0282]: cannot index into a value of type `_` | 14:47: error[E0282]: cannot index into a value of type `_` | 15:31: error[E0599]: no method named `chunks_exact` found for `[_; 5]` in the current scope | 15:55: error[E0282]: cannot index into a value of type `_` | 15:62: error[E0282]: cannot index into a value of type `_`

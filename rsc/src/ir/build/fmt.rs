@@ -198,8 +198,10 @@ fn build_synthesized(s: &mut Sema, sink: &mut dyn crate::sema::BodySink, ast: &A
             FnSrc::Cmp(ty, partial) => super::ord::build_cmp(s, ast, t, f, ty, partial),
             FnSrc::Clone(ty) => super::clone::build_clone(s, ast, t, f, ty),
             FnSrc::Default(ty) => super::clone::build_default(s, ast, t, f, ty),
-            FnSrc::From(..) | FnSrc::Op(..) | FnSrc::Ctor(..) => super::clone::build_prim(s, ast, t, f, src),
-            FnSrc::ClosureOnce(ty) => super::closure::build_once_shim(s, ast, t, f, ty),
+            FnSrc::From(..) | FnSrc::Op(..) | FnSrc::Ctor(..) | FnSrc::StrFn(_) => super::clone::build_prim(s, ast, t, f, src),
+            FnSrc::ClosureOnce(ty) => super::closure::build_shim(s, ast, t, f, ty, true),
+            FnSrc::ClosureFn(ty) => super::closure::build_shim(s, ast, t, f, ty, false),
+            FnSrc::AssocConst(c) => super::clone::build_const_fn(s, ast, t, f, c),
             FnSrc::ArrayIter(ty) => super::closure::build_array_iter(s, ast, t, f, ty),
             FnSrc::Hash(ty, h) => super::clone::build_hash(s, ast, t, f, ty, h),
             _ => continue,
@@ -908,7 +910,7 @@ impl<'a> B<'a> {
         let kind = match self.s.callee(FnId(sw), alloc::vec![at]) {
             Callee::Fn(f) => ConstKind::FnAddr(f),
             Callee::Generic(f, x) | Callee::Trait(f, x) => ConstKind::GenericFnAddr(f, x),
-            Callee::Ptr(_) => ConstKind::Zst,
+            Callee::Ptr(_) | Callee::Virtual(..) => ConstKind::Zst,
         };
         let ft = self.fn_ptr_ty(FnId(sw), &[at]);
         let f = self.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Const(Const { ty: ft, kind }), p.ptr_c), p.ptr_c, span);

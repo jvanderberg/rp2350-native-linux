@@ -46,7 +46,45 @@ use super::{encode_body, Error, Remap, R};
 use crate::diag::FileId;
 use crate::ir::Body;
 use crate::syntax::ast::Sp;
-use crate::syntax::intern::{Interner, Sym};
+use crate::syntax::intern::{Interner, LazyStrs, Sym};
+
+/// The lazy strings' index: the offset of one string in this many.
+pub const STR_GROUP: usize = 16;
+
+/// std's strings for a lazy import (item 8), interned before it: the
+/// strings section (its prefixes are read by the import), where its
+/// prefixes start, and the symbols (`Remap::lazy_syms`).
+pub struct LazyStrings(Vec<u8>, usize, (u32, u32, Vec<(u32, Sym)>));
+
+/// Intern the strings section `s` as `sy`'s lazy block, its source made
+/// by `src` from the offset of every `STR_GROUP`-th string, then the
+/// end. (Before the import, which borrows the reader: a probe may read
+/// one of them.)
+pub fn lazy_strings(s: Vec<u8>, sy: &mut Interner, src: impl FnOnce(Vec<u32>) -> alloc::rc::Rc<dyn LazyStrs>) -> R<LazyStrings> {
+    let mut r = Rd::new(&s);
+    let n = r.count()?;
+    let mut q = Rd::new(&s);
+    q.pos = r.pos;
+    let mut ix = Vec::with_capacity(n / STR_GROUP + 2);
+    for k in 0..n {
+        if k % STR_GROUP == 0 {
+            ix.push(q.pos as u32);
+        }
+        q.bytes()?;
+    }
+    ix.push(q.pos as u32);
+    sy.begin_lazy(src(ix), n);
+    let lo = sy.len() as u32;
+    let mut dups = Vec::new();
+    for k in 0..n as u32 {
+        let x = sy.intern_lazy(r.bytes()?, k);
+        if x.index() as u32 != lo + k - dups.len() as u32 {
+            dups.push((k, x));
+        }
+    }
+    let at = r.pos;
+    Ok(LazyStrings(s, at, (lo, n as u32, dups)))
+}
 use crate::ty::*;
 
 const MAGIC: &[u8; 8] = b"RSCMETA1";
@@ -387,6 +425,12 @@ fn put_tys(o: &mut Vec<u8>, tcx: &Tcx) {
                 o.push(14);
                 leb::u(o, *n as u64);
             }
+            // the trait's id as is: std's traits are imported first (3.4.10)
+            TyKind::Dyn(tr, ts) => {
+                o.push(16);
+                leb::u(o, *tr as u64);
+                tys(o, ts);
+            }
         }
     }
 }
@@ -473,6 +517,14 @@ fn put_data(o: &mut Vec<u8>, d: &DataDef) {
             o.push(4);
             leb::u(o, ty.0 as u64);
             put_data_val(o, val);
+        }
+        DataDef::Vtable { ty, methods } => {
+            o.push(5);
+            leb::u(o, ty.0 as u64);
+            leb::u(o, methods.len() as u64);
+            for m in methods {
+                opt(o, m.map(|f| f.0));
+            }
         }
     }
 }
@@ -715,30 +767,53 @@ impl<P: Pread> Rmeta<P> {
     /// where `tcx` has none. The `Remap` from the writer's ids to these,
     /// for the blobs.
     pub fn import(&mut self, tcx: &mut Tcx, sy: &mut Interner) -> R<Remap> {
-        self.import_with(tcx, sy, true).map(|x| x.0)
+        self.import_with(tcx, sy, None).map(|x| x.0)
     }
 
     /// [`import`](Rmeta::import), less the fns: their ids are `0..nfns`
     /// (`tcx` has none yet), to be decoded on demand (`Fns::set_lib`) with
     /// the summary this returns.
-    pub fn import_lazy(&mut self, tcx: &mut Tcx, sy: &mut Interner) -> R<(Remap, FnSum)> {
+    /// The files' line tables stay in the file too, read through `lines`.
+    /// So are the strings (item 8): `strs`, from [`lazy_strings`].
+    pub fn import_lazy(&mut self, tcx: &mut Tcx, sy: &mut Interner, lines: alloc::rc::Rc<dyn crate::ty::LazyLines>, strs: LazyStrings) -> R<(Remap, FnSum)> {
         if !tcx.fns.is_empty() {
             return Err(bad(Error::Corrupt));
         }
-        self.import_with(tcx, sy, false)
+        self.import_with(tcx, sy, Some((lines, strs)))
     }
 
-    fn import_with(&mut self, tcx: &mut Tcx, sy: &mut Interner, eager: bool) -> R<(Remap, FnSum)> {
+    /// `lazy`: the fns, the files' line tables and the strings are read on
+    /// demand.
+    fn import_with(&mut self, tcx: &mut Tcx, sy: &mut Interner, lazy: Option<(alloc::rc::Rc<dyn crate::ty::LazyLines>, LazyStrings)>) -> R<(Remap, FnSum)> {
         let mut m = Remap::default();
         // each section is dropped once decoded: the next is read only then
-        let s = self.section(Sec::Strings)?;
+        let (s, lazy) = match lazy {
+            Some((lines, LazyStrings(s, at, syms))) => {
+                m.lazy_syms = Some(syms);
+                (s, Some((lines, at)))
+            }
+            None => (self.section(Sec::Strings)?, None),
+        };
         let mut r = Rd::new(&s);
-        let n = r.count()?;
-        m.syms.reserve_exact(n);
-        sy.reserve(n, s.len());
-        for _ in 0..n {
-            m.syms.push(sy.intern(r.bytes()?));
-        }
+        let lazy = match lazy {
+            Some((lines, at)) => {
+                r.pos = at;
+                Some(lines)
+            }
+            #[cfg(not(feature = "board"))]
+            None => {
+                let n = r.count()?;
+                m.syms.reserve_exact(n);
+                sy.reserve(n, s.len());
+                for _ in 0..n {
+                    m.syms.push(sy.intern(r.bytes()?));
+                }
+                None
+            }
+            // (the board imports std lazily only)
+            #[cfg(feature = "board")]
+            None => return Err(bad(Error::Corrupt)),
+        };
         let n = r.count()?;
         for _ in 0..n {
             let k = r.u32()? as usize;
@@ -752,15 +827,22 @@ impl<P: Pread> Rmeta<P> {
         let n = r.count()?;
         for _ in 0..n {
             let name = utf8(r.bytes()?)?;
-            let k = r.count()?;
-            let mut line_starts = Vec::with_capacity(k);
-            let mut at = 0u32;
-            for _ in 0..k {
-                at = at.checked_add(r.u32()?).ok_or_else(|| bad(Error::Corrupt))?;
-                line_starts.push(at);
-            }
+            let off = r.pos as u32;
+            let (line_starts, lib) = match &lazy {
+                // (the board imports std lazily only)
+                #[cfg(not(feature = "board"))]
+                None => (line_starts(&mut r)?, None),
+                #[cfg(feature = "board")]
+                None => return Err(bad(Error::Corrupt)),
+                Some(src) => {
+                    for _ in 0..r.count()? {
+                        r.u32()?;
+                    }
+                    (Vec::new(), Some(LibLines { src: src.clone(), off, len: r.pos as u32 - off }))
+                }
+            };
             m.files.push(FileId(tcx.files.len() as u32));
-            tcx.files.push(SourceFile { name, line_starts, cont: Vec::new() });
+            tcx.files.push(SourceFile { name, line_starts, cont: Vec::new(), lib });
         }
         // ids first: the types name ADTs and fns, and they name types
         let (a0, f0, d0) = (tcx.adts.len() as u32, tcx.fns.len() as u32, tcx.data.len() as u32);
@@ -802,7 +884,8 @@ impl<P: Pread> Rmeta<P> {
             tcx.adt_regions.push(AdtRegions { adt, count, fields, bounds });
         }
         drop(s);
-        if eager {
+        #[cfg(not(feature = "board"))]
+        if lazy.is_none() {
             let s = self.section(Sec::Fns)?;
             let mut r = Rd::new(&s);
             for _ in 0..self.nfns {
@@ -888,6 +971,19 @@ pub struct FnSum {
     pub generic: Vec<u8>,
     /// (symbol hash, fn), sorted
     pub by_hash: Vec<(u32, u32)>,
+}
+
+/// A file's line starts, from their count and deltas.
+#[cfg(not(feature = "board"))]
+fn line_starts(r: &mut Rd) -> R<Vec<u32>> {
+    let k = r.count()?;
+    let mut v = Vec::with_capacity(k);
+    let mut at = 0u32;
+    for _ in 0..k {
+        at = at.checked_add(r.u32()?).ok_or_else(|| bad(Error::Corrupt))?;
+        v.push(at);
+    }
+    Ok(v)
 }
 
 fn utf8(b: &[u8]) -> R<String> {
@@ -989,6 +1085,10 @@ fn intern_tys(s: &[u8], tcx: &mut Tcx, m: &mut Remap) -> R<()> {
             15 => {
                 let c = m.closure(r.u32()?)?;
                 ts(&mut r, m)?.map(|v| TyKind::Closure(c, v))
+            }
+            16 => {
+                let tr = r.u32()?;
+                ts(&mut r, m)?.map(|v| TyKind::Dyn(tr, v))
             }
             255 => None,
             _ => return Err(bad(Error::Corrupt)),
@@ -1104,6 +1204,15 @@ fn get_data(r: &mut Rd, m: &Remap) -> R<DataDef> {
         4 => {
             let ty = m.ty(r.u32()?)?;
             DataDef::Static { ty, val: get_data_val(r, m)? }
+        }
+        5 => {
+            let ty = m.ty(r.u32()?)?;
+            let n = r.count()?;
+            let mut methods = Vec::with_capacity(n);
+            for _ in 0..n {
+                methods.push(get_opt(r)?.map(|f| m.func(f)).transpose()?);
+            }
+            DataDef::Vtable { ty, methods }
         }
         _ => return Err(bad(Error::Corrupt)),
     })

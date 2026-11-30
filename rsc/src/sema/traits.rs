@@ -406,7 +406,26 @@ impl Sema {
             let bt = self.tcx.subst(b.ty, &iargs);
             let ba: Vec<TyId> = b.args[..d.min(b.args.len())].iter().map(|&t| self.tcx.subst(t, &iargs)).collect();
             // (unknown yet: a closure not analyzed, its kind not known)
-            if has_hole(&self.tcx, bt) || ba.iter().any(|&t| has_hole(&self.tcx, t)) || self.mentions_pending(bt) {
+            if has_hole(&self.tcx, bt) || self.mentions_pending(bt) {
+                continue;
+            }
+            if ba.iter().any(|&t| has_hole(&self.tcx, t)) {
+                // a parameter only this bound fixes (G101, `V: Bor<[T]>` at
+                // `String`): no impl's header may match, holes as any type,
+                // where only impls decide (no bound, no compiler-known rule)
+                if any_param(&self.tcx, bt, &|_| true) || env.iter().any(|e| e.ty == bt && e.tr == b.tr) || self.fn_kind(b.tr).is_some() || self.traits[b.tr as usize].fmt.is_some() || self.is_cmp_trait(b.tr) || self.op_k(b.tr).is_some() || [self.clone_trait, self.default_trait, self.from_trait, self.iter_lang[2], self.hash_lang[0]].contains(&Some(b.tr)) {
+                    continue;
+                }
+                let mut ys = alloc::vec![bt];
+                ys.extend_from_slice(&ba);
+                let fits = |s: &mut Self, k: usize| {
+                    let mut xs = alloc::vec![s.impls[k].self_ty];
+                    xs.extend_from_slice(&s.impls[k].trait_args[..ba.len().min(s.impls[k].trait_args.len())]);
+                    s.impls[k].tr == b.tr && overlap(&s.tcx, &xs, &ys[..xs.len()], s.impls[k].generics, 0)
+                };
+                if !(0..self.impls.len()).any(|k| fits(self, k)) {
+                    return true;
+                }
                 continue;
             }
             if self.select(bt, b.tr, &ba, env, copy).is_none() {

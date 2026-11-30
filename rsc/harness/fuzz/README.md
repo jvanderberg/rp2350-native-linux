@@ -42,7 +42,9 @@ for-projection, adapter-item, copied-adapter, filtermap-map, from-run,
 euclid-track-caller and zip-extra-next are fixed and retired. Still gated
 in gen.py: a wide char only as an escape (`wide-char-column`, won't fix
 for M6), and no step_by after a printing map (`stepby-fold`, G99: a
-wrong-output, which KNOWN, matching only rejects, can't hold).
+wrong-output, which KNOWN, matching only rejects, can't hold), and no
+`count()` of an unmasked `a..=b` (`rangei-count`: std-lite's Range count,
+last and nth are O(n), a 4e9 span times out).
 
 ## How a batch runs
 
@@ -58,7 +60,11 @@ wrong-output, which KNOWN, matching only rejects, can't hold).
    native runner (`harness/runner.sh`: the default once
    `harness/native-setup.sh` has run) there is no container:
    `harness/native.sh` does the same on the host, under armrun, in
-   parallel (the status line says `container native`).
+   parallel (the status line says `container native`). There, as in
+   runner.sh, a missing or stale `runtime/librsrt.a` (older than
+   runtime/'s `.c`, `.h` or `build.sh`) gives
+   `runtime/build-native/librsrt.a` (`build.sh native`, on the host),
+   rebuilt when it is stale; with Docker a stale one is an error.
 4. `compare.py`'s rules: stdout (floats as values), the status class
    (0, 101, other), a panic's `LINE:COL`.
 
@@ -222,7 +228,17 @@ MAX, and empty) and as a value (Debug, `contains`, `is_empty`, `start`,
 `end`, then `count`, `rev`, `step_by`, `sum`), str's `lines`,
 `split_whitespace`, `split`, `chars().rev()`, `char_indices`, `bytes`;
 and everywhere, `(LIT op x) as T` with LIT unsuffixed (its type from x).
-Not generated: `.join` (G38).
+
+From ddfacfec, with `--m7`: `[..].join(sep)` (G38), VecDeque (push and
+pop at both ends, front/back, get, iter and rev, contains, Debug),
+`Option<String>::as_deref`, `parse::<f64>` (with bad inputs), `collect`
+into `Result<Vec<_>, _>` and `Option<Vec<_>>`, `find_map`, `try_fold`,
+`.map(Some)` and `.map(Ok::<T, E>)`, and in the prelude `-> impl
+Iterator` fns (G35), fn-parameter patterns (tuples, structs, `&(a, b)`;
+G77) and `#[cfg]` on items (target_os, target_arch, pointer width; G83).
+Not generated: VecDeque by value (`into_iter`, `for x in q`; G111): rsc's std
+has `IntoIterator` for `&VecDeque` only (`.iter().copied()` instead,
+unless `--known-triggers`).
 
 `--m7`: iterators over std-lite's `iter.rs`, each statement in a block
 of its own. Sources: ranges, `.iter()` of a slice, array or Vec local,
