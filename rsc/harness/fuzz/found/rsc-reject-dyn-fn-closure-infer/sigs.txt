@@ -1,0 +1,1 @@
+rsc-reject|error[EN]: no method named `X` found for `_` in the current scope
