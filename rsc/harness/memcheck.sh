@@ -36,6 +36,8 @@
 # the board's upper bound for the same allocations (deterministic: no other
 # programs, no fragmentation).
 #
+# ATRANS_MODE=-atrans8 measures the kernel's growth as
+# ~/.cache/rsc-share/kernel-growth/grow-eighth.patch would have it.
 # BUDGET, SLACK (KiB), JOBS, TIMEOUT (seconds per compile, default 900) and
 # ARMRUN can be set. ARMRUN defaults to rsc/target/armrun-atrans, built here
 # from harness/armrun/armrun.c (with Unicorn) when that is newer, so the
@@ -46,6 +48,8 @@ set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd)
 R=$(dirname "$H")
 BUDGET=${BUDGET:-2560}
+# -atrans8: the block grows as kernel-growth/grow-eighth.patch has it (what if)
+MODE=${ATRANS_MODE:--atrans}
 SLACK=${SLACK:-16}
 TIMEOUT=${TIMEOUT:-900}
 JOBS=${JOBS:-$( (sysctl -n hw.ncpu || nproc) 2>/dev/null || echo 4)}
@@ -83,7 +87,7 @@ RSC=$R/target/thumbv7m-none-eabi/release/rsc
 rm -rf "$OUT"
 mkdir -p "$OUT/std"
 "$R/target/release/rsc-host" -Z build-std -o "$OUT/std" > /dev/null
-export RSC_LIB=$OUT/std ARMRUN RSC OUT D TIMEOUT
+export RSC_LIB=$OUT/std ARMRUN RSC OUT D TIMEOUT MODE
 
 if [[ ${#only[@]} -gt 0 ]]; then printf '%s\n' "${only[@]}"; else
 	for f in "$D"/*.rs; do basename "$f" .rs; done; fi |
@@ -91,7 +95,7 @@ if [[ ${#only[@]} -gt 0 ]]; then printf '%s\n' "${only[@]}"; else
 		n=$1; src=$D/$n.rs
 		ed=$(sed -n "s,^//@ edition: *\([0-9]*\).*,--edition \1,p" "$src")
 		st=0
-		"$ARMRUN" -atrans -t "$TIMEOUT" "$RSC" -Z time-passes $ed --emit=obj -o /dev/null "$src" > "$OUT/$n.log" 2>&1 || st=$?
+		"$ARMRUN" "$MODE" -t "$TIMEOUT" "$RSC" -Z time-passes $ed --emit=obj -o /dev/null "$src" > "$OUT/$n.log" 2>&1 || st=$?
 		# the armrun figure (ru_maxrss): the last time-passes line is short
 		# of it when the compile dies of the 4 MiB block (many_blocks)
 		kib=$(sed -n "s/^armrun: atrans: .*: peak \([0-9]*\) KiB.*/\1/p" "$OUT/$n.log")

@@ -6,7 +6,7 @@
  * page, and the system calls that static musl programs make, passed on to
  * the host's.
  *
- *   armrun [-0 ARGV0] [-t SECONDS] [-strace] [-atrans] [-hist FILE] [-trace FILE] EXE [ARG...]
+ *   armrun [-0 ARGV0] [-t SECONDS] [-strace] [-atrans|-atrans8] [-hist FILE] [-trace FILE] EXE [ARG...]
  *
  * -0 sets argv[0] (as qemu-arm's -0), -t kills the program after SECONDS
  * (exit status 124, as timeout(1)), -strace logs each system call to
@@ -313,6 +313,7 @@ static uint32_t reg(int r) { uint32_t v = 0; uc_reg_read(uc, r, &v); return v; }
 #define AT_SHRINK (64u << 10)	/* ATRANS_SHRINK */
 #define AT_BRKROOM (16u << 10)	/* ATRANS_BRKROOM */
 static int atrans;		/* -atrans, and the program is an ATRANS one */
+static int atrans8;		/* -atrans8: grow_target as kernel-growth/grow-eighth.patch has it */
 static uint32_t at_need, at_size, at_hi, at_text, at_dhi, at_dlo = 0xffffffffu, at_grows, at_shrinks;
 static uint32_t stack_top = STACK_TOP, stack_size = STACK_SIZE;	/* -atrans: the board's, [AT_WIN, the data) */
 
@@ -325,7 +326,8 @@ static uint32_t at_order(uint32_t bytes)	/* get_order */
 
 static uint32_t at_grow_target(uint32_t old, uint32_t need)
 {
-	uint32_t want = need + AT_SLACK > old + old / 2 ? need + AT_SLACK : old + old / 2;
+	uint32_t want = atrans8 ? need + (old / 8 > AT_SLACK ? old / 8 : AT_SLACK)
+		: need + AT_SLACK > old + old / 2 ? need + AT_SLACK : old + old / 2;
 	want = pg_up(want < AT_MAX ? want : AT_MAX);
 	if (at_order(want) > at_order(need)) {
 		want = PAGE << at_order(need);
@@ -1156,15 +1158,16 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-t") && i + 1 < argc) timeout = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-strace")) strace = 1;
 		else if (!strcmp(argv[i], "-atrans")) atrans = 1;
+		else if (!strcmp(argv[i], "-atrans8")) atrans = atrans8 = 1;
 		else if (!strcmp(argv[i], "-hist") && i + 1 < argc) hist_path = argv[++i];
 		else if (!strcmp(argv[i], "-trace") && i + 1 < argc) {
 			if (!(trace = fopen(argv[++i], "w"))) die("%s: %s", argv[i], strerror(errno));
 			setvbuf(trace, NULL, _IOFBF, 1 << 20);
 		}
 		else if (!strcmp(argv[i], "--")) { i++; break; }
-		else die("usage: armrun [-0 ARGV0] [-t SECONDS] [-strace] [-atrans] [-hist FILE] [-trace FILE] EXE [ARG...]");
+		else die("usage: armrun [-0 ARGV0] [-t SECONDS] [-strace] [-atrans|-atrans8] [-hist FILE] [-trace FILE] EXE [ARG...]");
 	}
-	if (i >= argc) die("usage: armrun [-0 ARGV0] [-t SECONDS] [-strace] [-atrans] [-hist FILE] [-trace FILE] EXE [ARG...]");
+	if (i >= argc) die("usage: armrun [-0 ARGV0] [-t SECONDS] [-strace] [-atrans|-atrans8] [-hist FILE] [-trace FILE] EXE [ARG...]");
 	static char abs_exe[4096];
 	exe_path = realpath(argv[i], abs_exe) ? abs_exe : argv[i];
 	if (argv0) argv[i] = (char *)argv0;
