@@ -92,7 +92,7 @@ const FOOT: &[u8; 4] = b"RSCM";
 /// The encoding's version: bump it with any change to what the writer
 /// puts in a section, a record or a blob (`meta::body` included), and
 /// update `meta::tests::format_pinned`.
-pub const FORMAT: u32 = 14;
+pub const FORMAT: u32 = 16;
 /// Header flag: this is std.
 pub const STD: u32 = 1;
 const HDR: usize = 24;

@@ -196,3 +196,6 @@ fuzz gate or a test note pointing here.
   E0393. Missed errors, for board text: E0038 for a `trait T: Sized`,
   and E0224 for a `dyn` with no trait (`dyn 'a`). A dyn prints as
   `dyn Tr`, without its arguments.
+- **`fmt::Formatter`'s fields are reachable** (`f.spec`, `f.out`): rsc's
+  Formatter is a compiler-built struct whose fields std's accessors read
+  (G81). rustc says E0616 (private field). A missed error only.
