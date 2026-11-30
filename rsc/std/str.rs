@@ -1128,6 +1128,9 @@ pub trait StrExt: StrLike {
         trim_end(trim_start(s))
     }
 
+    fn make_ascii_uppercase(&mut self);
+    fn make_ascii_lowercase(&mut self);
+
     fn eq_ignore_ascii_case(&self, other: &str) -> bool {
         let s = self.__rsc_str();
         eq_ignore_ascii_case(s, other)
@@ -1163,7 +1166,17 @@ pub trait StrExt: StrLike {
     }
 }
 
-impl StrExt for str {}
+impl StrExt for str {
+    /// core's: each ASCII letter in place, through the bytes (UTF-8 stays
+    /// valid: only bytes below 0x80 change).
+    fn make_ascii_uppercase(&mut self) {
+        SliceAsciiExt::make_ascii_uppercase(unsafe { &mut *(self as *mut str as *mut [u8]) })
+    }
+
+    fn make_ascii_lowercase(&mut self) {
+        SliceAsciiExt::make_ascii_lowercase(unsafe { &mut *(self as *mut str as *mut [u8]) })
+    }
+}
 
 // ---- 3.6: char's methods (G4: as a prelude trait) ----
 
