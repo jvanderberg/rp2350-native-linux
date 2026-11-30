@@ -8,6 +8,14 @@
 #   build.sh tcc [OUT]    the board's tcc under qemu-arm (ROOT = its root),
 #                         default OUT /work/rsc-runtime-build/tcc
 #   build.sh board [OUT]  on the board itself, with cc; default ./build-board
+#   build.sh native [OUT] on the host, no container: arm-none-eabi-gcc -Os
+#                         (NATIVE_GCC) for the atrans gcc's target (cortex-m4,
+#                         Thumb-2, soft-float, int enums) with the board's
+#                         headers (SYSROOT, default NATIVE_WORK's
+#                         tcc-sysroot-board: harness/native-setup.sh);
+#                         default OUT ./build-native, never copied to
+#                         librsrt.a (what the board gets): the harness's
+#                         native runner uses it when librsrt.a is stale
 #   build.sh              gcc, then tcc
 #
 # gcc and tcc run in the rp2350-native-tcc image:
@@ -29,6 +37,14 @@ build() {	# build MODE OUT
 		R=${ROOT:?ROOT=the board tcc root}
 		CC="qemu-arm -L $R $R/usr/bin/tcc -Wall"
 		AR="qemu-arm -L $R $R/usr/bin/tcc -ar rcs" ;;
+	native)
+		G=${NATIVE_GCC:-arm-none-eabi-gcc}
+		SR=${SYSROOT:-${NATIVE_WORK:-$HOME/.cache/rp2350-native-work}/tcc-sysroot-board}
+		[ -d "$SR/include" ] || { echo "build.sh: no $SR/include: run rsc/harness/native-setup.sh" >&2; exit 2; }
+		CC="$G -mcpu=cortex-m4 -mthumb -mfloat-abi=soft -fno-short-enums -Os -Wall -Wextra
+		 -fno-unwind-tables -fno-asynchronous-unwind-tables -nostdinc -isystem $SR/include
+		 -isystem $($G -print-file-name=include) -D__linux__ -D__unix__ -D__gnu_linux__"
+		AR="${G%gcc}ar rcs" ;;
 	board)
 		CC="cc -Wall"
 		AR="cc -ar rcs" ;;
@@ -54,6 +70,7 @@ build() {	# build MODE OUT
 default_out() {
 	case $1 in
 	board) echo ./build-board ;;
+	native) echo "$S/build-native" ;;
 	*) echo "/work/rsc-runtime-build/$1" ;;
 	esac
 }
