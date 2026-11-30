@@ -1,13 +1,12 @@
 //@ milestone: M6
-// WORKAROUND COPY of tests/ports/csv_sum.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P12 = G50/G49, P13 = G51, P14 = after 3.4, P20 = G56, P21 = done on rsc6/std.
-// Remove it when tests/ports/csv_sum.rs passes as written.
+// real_csv_sum: a copy of rsc/tests/ports/csv_sum.rs (worker P's ports; keep the two in step).
 // csv_sum: read a CSV file with a header from stdin (quoted fields with
 // commas and doubled quotes allowed), then summarize each numeric column
 // (count, sum, min, max, mean) and group one column's sum by another.
 //@ run-args: region amount
-use std::collections::HashMap as BTreeMap;
+use std::collections::BTreeMap;
 use std::env;
+use std::error::Error;
 use std::fmt;
 use std::io::{self, BufRead};
 use std::str::FromStr;
@@ -24,6 +23,7 @@ impl fmt::Display for ParseError {
     }
 }
 
+impl Error for ParseError {}
 
 fn split_csv(line: &str) -> Result<Vec<String>, String> {
     let mut fields = Vec::new();
@@ -41,7 +41,7 @@ fn split_csv(line: &str) -> Result<Vec<String>, String> {
                     quoted = false;
                 }
             }
-            (',', false) => { fields.push(cur.clone()); cur.clear(); },
+            (',', false) => fields.push(std::mem::take(&mut cur)),
             (c, _) => cur.push(c),
         }
     }
@@ -85,24 +85,24 @@ struct Table {
 }
 
 impl Table {
-    fn read<R: BufRead>(input: R) -> Result<Table, String> {
+    fn read<R: BufRead>(input: R) -> Result<Table, Box<dyn Error>> {
         let mut lines = input.lines().enumerate();
         let header = match lines.next() {
-            Some((_, l)) => split_csv(&l.map_err(|e| e.to_string())?)?,
+            Some((_, l)) => split_csv(&l?)?,
             None => return Err("empty input".into()),
         };
         let mut rows = Vec::new();
         for (i, line) in lines {
-            let line = line.map_err(|e| e.to_string())?;
+            let line = line?;
             if line.trim().is_empty() || line.starts_with('#') {
                 continue;
             }
-            let fields = split_csv(&line).map_err(|msg| ParseError { line: i + 1, msg }.to_string())?;
+            let fields = split_csv(&line).map_err(|msg| ParseError { line: i + 1, msg })?;
             if fields.len() != header.len() {
-                return Err((ParseError {
+                return Err(Box::new(ParseError {
                     line: i + 1,
                     msg: format!("{} fields, expected {}", fields.len(), header.len()),
-                }).to_string());
+                }));
             }
             rows.push(fields);
         }
@@ -113,22 +113,18 @@ impl Table {
         self.header.iter().position(|h| h == name)
     }
 
-    fn numeric_f64(&self, col: usize) -> Vec<Option<f64>> {
-        self.rows.iter().map(|r| parse_f64(r[col].trim()).ok()).collect()
-    }
-
     fn numeric<T: FromStr>(&self, col: usize) -> Vec<Option<T>> {
         self.rows.iter().map(|r| r[col].trim().parse::<T>().ok()).collect()
     }
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().collect();
     let table = Table::read(io::stdin().lock())?;
     println!("{} columns, {} rows", table.header.len(), table.rows.len());
 
     for (c, name) in table.header.iter().enumerate() {
-        let vals = table.numeric_f64(c);
+        let vals = table.numeric::<f64>(c);
         let mut st = Stats::new();
         let mut bad = 0;
         for v in &vals {
@@ -156,18 +152,16 @@ fn run() -> Result<(), String> {
         let key = table.column(&args[1]).ok_or_else(|| format!("no column {:?}", args[1]))?;
         let val = table.column(&args[2]).ok_or_else(|| format!("no column {:?}", args[2]))?;
         let mut groups: BTreeMap<&str, (f64, u32)> = BTreeMap::new();
-        for (row, v) in table.rows.iter().zip(table.numeric_f64(val)) {
+        for (row, v) in table.rows.iter().zip(table.numeric::<f64>(val)) {
             let e = groups.entry(row[key].as_str()).or_insert((0.0, 0));
             e.0 += v.unwrap_or(0.0);
             e.1 += 1;
         }
         println!("-- {} by {}", args[2], args[1]);
-        let mut groups: Vec<_> = groups.into_iter().collect();
-        groups.sort_by(|a, b| a.0.cmp(b.0));
         for (k, (sum, n)) in &groups {
             println!("{:>10} {:>10.2} ({} rows)", k, sum, n);
         }
-        let ints: Vec<i64> = table.numeric::<i64>(val).into_iter().filter_map(|x| x).collect();
+        let ints: Vec<i64> = table.numeric::<i64>(val).into_iter().flatten().collect();
         println!("integer {}: {:?}", args[2], ints);
     }
 
@@ -188,17 +182,4 @@ fn main() {
         eprintln!("csv_sum: {}", e);
         std::process::exit(1);
     }
-}
-fn parse_f64(s: &str) -> Result<f64, ()> {
-    let (neg, s) = match s.strip_prefix('-') { Some(r) => (true, r), None => (false, s) };
-    if s.is_empty() { return Err(()); }
-    let mut v = 0.0f64; let mut scale = 0.0f64; let mut digits = 0;
-    for c in s.chars() {
-        if c == '.' { if scale != 0.0 { return Err(()); } scale = 1.0; continue; }
-        let d = c.to_digit(10).ok_or(())? as f64;
-        digits += 1;
-        if scale == 0.0 { v = v * 10.0 + d; } else { scale /= 10.0; v += d * scale; }
-    }
-    if digits == 0 { return Err(()); }
-    Ok(if neg { -v } else { v })
 }
