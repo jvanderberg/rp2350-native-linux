@@ -1412,6 +1412,9 @@ pub fn analyze_with_std(name: &str, src: Vec<u8>, opts: Options, std: Option<cra
     let mut s = Sema::new(opts, Interner::new());
     s.std_lib = std;
     let ok = s.run(name, src, sink);
+    // (a library build's consts by value, for `encode_std`: G14)
+    #[cfg(not(feature = "board"))]
+    let ok = ok && (!s.opts.lib || s.force_consts());
     sink.files(&s.tcx.files);
     let mut d = core::mem::take(&mut s.diags);
     crate::syntax::sort_diags(&mut d);
