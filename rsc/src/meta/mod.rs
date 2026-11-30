@@ -78,14 +78,17 @@ pub type R<T> = Result<T, Error>;
 #[derive(Clone, Debug, Default)]
 pub struct Remap {
     pub tys: alloc::vec::Vec<TyId>,
-    pub fns: alloc::vec::Vec<FnId>,
-    pub adts: alloc::vec::Vec<AdtId>,
-    pub data: alloc::vec::Vec<DataId>,
+    /// an import's fns, ADTs, data and closures: the reader's ids from
+    /// `lo` on, in order (F3c: no table)
+    pub fns: Ids,
+    pub adts: Ids,
+    pub data: Ids,
     pub files: alloc::vec::Vec<FileId>,
-    pub closures: alloc::vec::Vec<ClosureId>,
+    pub closures: Ids,
     /// the fn symbols' prefixes (`.rmeta`'s, after its strings): a
     /// symbol is prefix + the fn's name + its record's tail
-    pub prefixes: alloc::vec::Vec<alloc::string::String>,
+    /// (F3c: all in one string, each one's end)
+    pub prefixes: (alloc::string::String, alloc::vec::Vec<u32>),
     /// symbol index (the writer's interner, or the `.rmeta` string table)
     /// to the reader's symbol
     pub syms: alloc::vec::Vec<Sym>,
@@ -93,6 +96,33 @@ pub struct Remap {
     /// symbols from `lo` on, in order, but for the ones that were symbols
     /// already (`dups`, by index)
     pub lazy_syms: Option<(u32, u32, alloc::vec::Vec<(u32, Sym)>)>,
+}
+
+/// Ids `lo..lo + n`; the default is every id itself.
+#[derive(Clone, Copy, Debug)]
+pub struct Ids {
+    pub lo: u32,
+    pub n: u32,
+}
+
+impl Default for Ids {
+    fn default() -> Ids {
+        Ids { lo: 0, n: u32::MAX }
+    }
+}
+
+impl Ids {
+    /// An import's: there is a table (not the identity).
+    pub fn imported(self) -> bool {
+        self.n != u32::MAX
+    }
+    #[inline(never)]
+    fn get(self, i: u32) -> R<u32> {
+        if i < self.n {
+            return Ok(self.lo + i);
+        }
+        Err(leb::bad(Error::OutOfRange))
+    }
 }
 
 /// `t[i]`, or `i` itself when `t` is empty.
@@ -104,6 +134,14 @@ fn map<T: Copy>(t: &[T], i: u32, id: fn(u32) -> T) -> R<T> {
 }
 
 impl Remap {
+    /// Fn symbol prefix `k` (from 1).
+    pub fn prefix(&self, k: u32) -> R<&str> {
+        let (s, e) = &self.prefixes;
+        let i = k as usize;
+        let b = *e.get(i.wrapping_sub(1)).ok_or_else(|| leb::bad(Error::Corrupt))?;
+        let a = if i < 2 { 0 } else { e[i - 2] };
+        s.get(a as usize..b as usize).ok_or_else(|| leb::bad(Error::Corrupt))
+    }
     /// A type; one the writer couldn't write ([`rmeta::DEAD_TY`]) is an error.
     #[inline(never)]
     pub fn ty(&self, i: u32) -> R<TyId> {
@@ -115,15 +153,15 @@ impl Remap {
     }
     #[inline(never)]
     pub fn func(&self, i: u32) -> R<FnId> {
-        map(&self.fns, i, FnId)
+        self.fns.get(i).map(FnId)
     }
     #[inline(never)]
     pub fn adt(&self, i: u32) -> R<AdtId> {
-        map(&self.adts, i, AdtId)
+        self.adts.get(i).map(AdtId)
     }
     #[inline(never)]
     pub fn data(&self, i: u32) -> R<DataId> {
-        map(&self.data, i, DataId)
+        self.data.get(i).map(DataId)
     }
     #[inline(never)]
     pub fn file(&self, i: u32) -> R<FileId> {
@@ -131,7 +169,7 @@ impl Remap {
     }
     #[inline(never)]
     pub fn closure(&self, i: u32) -> R<ClosureId> {
-        map(&self.closures, i, ClosureId)
+        self.closures.get(i).map(ClosureId)
     }
     #[inline(never)]
     pub fn sym(&self, i: u32) -> R<Sym> {

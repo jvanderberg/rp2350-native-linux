@@ -645,18 +645,19 @@ impl De<'_, '_> {
 }
 
 impl Sema {
-    /// Imports std's tables (the sema section `sec`, its ids through `m`)
-    /// into a crate that has its root file and nothing declared yet.
-    /// The sema section's tables, all of it (tests).
+    /// [`import_std_from`](Sema::import_std_from) over the whole section
+    /// `sec` (tests).
     #[cfg(test)]
     pub fn import_std(&mut self, sec: &[u8], m: &Remap) -> R<()> {
         self.import_std_from(Win::of(sec.to_vec()), m)
     }
 
-    /// The sema section's tables, read through `w` (F3a: a window at a
-    /// time; the FnInfo records stay in the file, `StdInfos`).
+    /// Imports std's tables (the sema section, read through `w`, its ids
+    /// through `m`) into a crate that has its root file and nothing
+    /// declared yet. `w` reads a window at a time (F3a); the FnInfo
+    /// records stay in the file (`StdInfos`).
     pub fn import_std_from(&mut self, w: Win, m: &Remap) -> R<()> {
-        if m.fns.first().is_some_and(|f| f.0 != 0) || m.adts.first().is_some_and(|a| a.0 != 0) {
+        if m.fns.lo != 0 || m.adts.lo != 0 {
             return Err(Error::Corrupt);
         }
         let mut d = De { rd: w, m, err: None };
