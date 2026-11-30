@@ -396,7 +396,7 @@ impl Sema {
         self.finish_items(ast, &mut pend);
         // std::intrinsics: lowered in place, never checked
         if let Some(sc) = intr_sc {
-            let names = self.scopes[sc.0 as usize].names.clone();
+            let names = self.scopes.names(sc).clone();
             for (n, _, d) in names {
                 if let Def::Fn(fid) = d {
                     if let Some(k) = super::stdsrc::intr_of(self.sy.str(n).as_bytes()) {
@@ -409,7 +409,7 @@ impl Sema {
         }
         let pn = self.sy.intern(b"prelude");
         if let Some(Def::Mod(pm)) = self.lookup_in(std_sc, pn, Ns::Type) {
-            let names = self.scopes[self.mods[pm.0 as usize].scope.0 as usize].names.clone();
+            let names = self.scopes.names(self.mods[pm.0 as usize].scope).clone();
             for (n, ns, d) in names {
                 if self.lookup_in(pre, n, ns).is_none() {
                     self.define(pre, n, ns, d, f, sp);
@@ -674,8 +674,13 @@ impl Sema {
                 let m = self.ty(TyKind::Param(ALIAS + k));
                 self.alias_ty(ast, m);
             }
-            for sc in self.scopes.iter_mut() {
-                for x in sc.names.iter_mut() {
+            // (the crate's scopes, and std's root: a library's aliases
+            // are resolved in its file; only this crate's collect makes an
+            // unresolved one, in its own scopes, and `use` copies it only
+            // into those)
+            let lib = self.scopes.lib_len();
+            for s in (if lib > 1 { 1..2 } else { 0..0 }).chain(lib..self.scopes.len()) {
+                for x in self.scopes.names_mut(ScopeId(s as u32)).iter_mut() {
                     if let Def::TyAlias(t) = x.2 {
                         if let TyKind::Param(p @ ALIAS..HOLE) = *self.tcx.kind(t) {
                             x.2 = Def::TyAlias(self.aliases[(p - ALIAS) as usize].2.unwrap_or(self.p.unit));
@@ -1385,7 +1390,7 @@ impl Sema {
             if let Some(e) = self.assoc_env.iter().find(|e| e.0 == id && e.1 == ty && e.2 == name) {
                 return Some(e.3);
             }
-            s = self.scopes[id.0 as usize].parent;
+            s = self.scopes.parent(id);
         }
         None
     }
@@ -1766,7 +1771,7 @@ impl Sema {
                 match cur {
                     Some(Def::Mod(m)) => {
                         let sc = self.mods[m.0 as usize].scope;
-                        let names = self.scopes[sc.0 as usize].names.clone();
+                        let names = self.scopes.names(sc).clone();
                         for (n, ns, d) in names {
                             if self.lookup_in(scope, n, ns).is_none() {
                                 self.define(scope, n, ns, d, file, tree.sp);

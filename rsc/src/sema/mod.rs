@@ -183,10 +183,89 @@ pub enum Ns {
 
 /// Items visible in a module or a block. Lookup goes to `parent` (the
 /// enclosing block's items, or nothing for a module), then the prelude.
-pub struct Scope {
-    pub parent: Option<ScopeId>,
-    pub module: ModId,
-    pub names: Vec<(Sym, Ns, Def)>,
+/// A scope's names: (name, namespace, what it is).
+pub type Names = Vec<(Sym, Ns, Def)>;
+
+/// Decodes an imported library's scope names (std.rmeta's sema section).
+pub trait LazyScopes {
+    /// The names of the `k`th scope of the group at `off`, `len` bytes. A
+    /// read error gives none and makes [`failed`](LazyScopes::failed) true.
+    fn load(&self, off: u32, len: u32, k: u32) -> Names;
+    fn failed(&self) -> bool;
+}
+
+/// `Sema::scopes`, by ScopeId: every scope's parent and module, and its
+/// names; a library scope's names (std's ~1,350 scopes, most of them its
+/// fns' and impls' parameter scopes) decoded on first use (lazy scopes,
+/// ~97 KB eager before). A compile reads std's prelude (0), its root (1,
+/// the crate's), and the module scopes its paths name.
+#[derive(Default)]
+pub struct Scopes {
+    heads: Vec<(Option<ScopeId>, ModId)>,
+    lib: crate::util::LazySlots<Names>,
+    /// The offset of every [`INFO_GROUP`]th library scope's record, then
+    /// the end
+    ix: Vec<u32>,
+    own: Vec<Names>,
+    src: Option<alloc::rc::Rc<dyn LazyScopes>>,
+}
+
+impl Scopes {
+    /// The library's scopes: their heads, and their records from `ix`
+    /// (one offset per [`INFO_GROUP`]). The table must be empty.
+    pub fn set_lib(&mut self, heads: Vec<(Option<ScopeId>, ModId)>, ix: Vec<u32>) {
+        assert!(self.heads.is_empty());
+        self.lib = crate::util::LazySlots::new(heads.len() as u32);
+        self.heads = heads;
+        self.ix = ix;
+    }
+    pub fn attach(&mut self, src: alloc::rc::Rc<dyn LazyScopes>) {
+        self.src = Some(src);
+    }
+    pub fn len(&self) -> usize {
+        self.heads.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.heads.is_empty()
+    }
+    /// The library's scopes are `0..lib_len()`.
+    pub fn lib_len(&self) -> usize {
+        self.lib.len()
+    }
+    pub fn push(&mut self, parent: Option<ScopeId>, module: ModId) -> ScopeId {
+        self.heads.push((parent, module));
+        self.own.push(Vec::new());
+        ScopeId(self.heads.len() as u32 - 1)
+    }
+    pub fn parent(&self, s: ScopeId) -> Option<ScopeId> {
+        self.heads[s.0 as usize].0
+    }
+    pub fn module(&self, s: ScopeId) -> ModId {
+        self.heads[s.0 as usize].1
+    }
+    pub fn names(&self, s: ScopeId) -> &Names {
+        let i = s.0 as usize;
+        if i < self.lib.len() {
+            return self.lib.get_or_init(s.0, || {
+                let g = i / INFO_GROUP;
+                let (o, e) = (self.ix[g], self.ix.get(g + 1).copied().unwrap_or(0));
+                self.src.as_ref().expect("std's scopes without their reader").load(o, e.wrapping_sub(o), (i % INFO_GROUP) as u32)
+            });
+        }
+        &self.own[i - self.lib.len()]
+    }
+    pub fn names_mut(&mut self, s: ScopeId) -> &mut Names {
+        let i = s.0 as usize;
+        if i < self.lib.len() {
+            self.names(s);
+            return self.lib.get_mut(s.0).unwrap();
+        }
+        &mut self.own[i - self.lib.len()]
+    }
+    /// A read error decoding a library scope.
+    pub fn load_failed(&self) -> bool {
+        self.src.as_ref().is_some_and(|s| s.failed())
+    }
 }
 
 pub struct ModInfo {
@@ -695,7 +774,7 @@ pub struct Sema {
     /// Source bytes per file.
     pub srcs: Vec<Vec<u8>>,
     pub diags: Vec<Diag>,
-    pub scopes: Vec<Scope>,
+    pub scopes: Scopes,
     pub mods: Vec<ModInfo>,
     /// Parallel to `tcx.fns`.
     pub fninfo: Infos,
@@ -905,7 +984,7 @@ impl Sema {
             opts,
             srcs: Vec::new(),
             diags: Vec::new(),
-            scopes: Vec::new(),
+            scopes: Scopes::default(),
             mods: Vec::new(),
             fninfo: Infos::default(),
             adtinfo: Vec::new(),
@@ -1109,24 +1188,21 @@ impl Sema {
     // ------------------------------------------------------------ scopes
 
     pub fn new_scope(&mut self, parent: Option<ScopeId>, module: ModId) -> ScopeId {
-        self.scopes.push(Scope { parent, module, names: Vec::new() });
-        ScopeId(self.scopes.len() as u32 - 1)
+        self.scopes.push(parent, module)
     }
 
     /// Defines `name` in `scope`; E0428 if the namespace has it already.
     pub fn define(&mut self, scope: ScopeId, name: Sym, ns: Ns, def: Def, file: FileId, sp: Sp) {
-        let sc = &self.scopes[scope.0 as usize];
-        if sc.names.iter().any(|&(n, s, _)| n == name && s == ns) {
+        if self.scopes.names(scope).iter().any(|&(n, s, _)| n == name && s == ns) {
             let m = cat(&["the name `", self.sy.str(name), "` is defined multiple times"]);
             self.error(file, sp, Some("E0428"), m);
             return;
         }
-        self.scopes[scope.0 as usize].names.push((name, ns, def));
+        self.scopes.names_mut(scope).push((name, ns, def));
     }
 
     pub fn lookup_in(&self, scope: ScopeId, name: Sym, ns: Ns) -> Option<Def> {
-        let sc = &self.scopes[scope.0 as usize];
-        sc.names.iter().rev().find(|&&(n, s, _)| n == name && s == ns).map(|&(_, _, d)| d)
+        self.scopes.names(scope).iter().rev().find(|&&(n, s, _)| n == name && s == ns).map(|&(_, _, d)| d)
     }
 
     /// Looks `name` up through the scope chain, then the prelude.
@@ -1136,7 +1212,7 @@ impl Sema {
             if let Some(d) = self.lookup_in(id, name, ns) {
                 return Some(d);
             }
-            s = self.scopes[id.0 as usize].parent;
+            s = self.scopes.parent(id);
         }
         self.lookup_in(self.prelude, name, ns).or_else(|| {
             // std's prelude before it is copied into the crate's: std-lite's
@@ -1148,7 +1224,7 @@ impl Sema {
     }
 
     pub fn module_of(&self, scope: ScopeId) -> ModId {
-        self.scopes[scope.0 as usize].module
+        self.scopes.module(scope)
     }
 
     /// Whether `f` (or the generic fn it is an instance of) is
@@ -1504,7 +1580,7 @@ impl Sema {
                 // associated type there (`T::Item`), else a stand-in
                 let mut sc = self.cur_fn.map(|f| self.fninfo[f.0 as usize].scope);
                 while let Some(s) = sc {
-                    if let Some(&(name, ..)) = self.scopes[s.0 as usize].names.iter().find(|x| matches!(x.2, Def::Prim(p) if p == t)) {
+                    if let Some(&(name, ..)) = self.scopes.names(s).iter().find(|x| matches!(x.2, Def::Prim(p) if p == t)) {
                         return out.push_str(self.sy.str(name));
                     }
                     if let Some(&(_, owner, name, _)) = self.assoc_env.iter().find(|x| x.0 == s && x.3 == t && x.1 != t) {
@@ -1512,7 +1588,7 @@ impl Sema {
                         out.push_str("::");
                         return out.push_str(self.sy.str(name));
                     }
-                    sc = self.scopes[s.0 as usize].parent;
+                    sc = self.scopes.parent(s);
                 }
                 out.push_str(["T", "E", "U", "V"][(*n as usize).min(3)]);
             }
@@ -1702,10 +1778,14 @@ impl Sema {
         if let Some(mut lib) = self.std_lib.take() {
             // the sema section a window at a time (F3a)
             let recs = lib.sema_records();
-            let r = lib.import(&mut self.tcx, &mut self.sy).and_then(|_| self.import_std_from(crate::meta::leb::Win::over(&recs, recs.len()), &lib.remap));
-            // std's FnInfos decode from the file, on demand
-            self.fninfo.attach(alloc::rc::Rc::new(stdmeta::StdInfos::new(recs.clone(), lib.remap.clone())));
-            self.impls.attach(alloc::rc::Rc::new(stdmeta::StdInfos::new(recs, lib.remap.clone())));
+            let r = lib.import(&mut self.tcx, &mut self.sy).and_then(|_| {
+                // std's FnInfos, impls and scopes decode from the file, on
+                // demand (the import itself reads some scopes)
+                self.fninfo.attach(alloc::rc::Rc::new(stdmeta::StdInfos::new(recs.clone(), lib.remap.clone())));
+                self.impls.attach(alloc::rc::Rc::new(stdmeta::StdInfos::new(recs.clone(), lib.remap.clone())));
+                self.scopes.attach(alloc::rc::Rc::new(stdmeta::StdInfos::new(recs.clone(), lib.remap.clone())));
+                self.import_std_from(crate::meta::leb::Win::over(&recs, recs.len()), &lib.remap)
+            });
             self.std_lib = Some(lib);
             if let Err(e) = r {
                 self.error(file, crate::syntax::ast::Sp::default(), None, cat(&["std.rmeta: ", e.msg()]));
@@ -1744,7 +1824,7 @@ impl Sema {
         self.flush_all(sink);
         // a std FnInfo decoded on demand that could not be read: a
         // placeholder was used
-        if self.fninfo.load_failed() || self.impls.load_failed() {
+        if self.fninfo.load_failed() || self.impls.load_failed() || self.scopes.load_failed() {
             self.error(file, crate::syntax::ast::Sp::default(), None, String::from("std.rmeta: a read failed during the compile"));
         }
         self.errors == 0

@@ -35,6 +35,32 @@ impl StdInfos {
     }
 }
 
+impl LazyScopes for StdInfos {
+    fn load(&self, off: u32, len: u32, k: u32) -> Names {
+        // the group's scopes: each a head, then its names with the length first
+        let rec = self.recs.read(off, len).unwrap_or_default();
+        let n = rec.len() as u32;
+        let mut d = De { rd: Win::of(rec), m: &self.m, err: None };
+        for _ in 0..k {
+            let _ = (d.opt(), d.u());
+            let l = d.u();
+            d.rd.skip(l as usize);
+        }
+        let _ = (d.opt(), d.u());
+        let l = d.u();
+        let at = d.rd.at();
+        let k = d.n();
+        let names = (0..k).map(|_| (d.sym(), if d.b() { Ns::Value } else { Ns::Type }, d.def())).collect();
+        if d.err.is_some() || n != len || at.checked_add(l) != Some(d.rd.at()) || d.rd.at() > n {
+            self.failed.set(true);
+        }
+        names
+    }
+    fn failed(&self) -> bool {
+        self.failed.get()
+    }
+}
+
 impl LazyImpls for StdInfos {
     fn load(&self, off: u32, len: u32, k: u32) -> ImplInfo {
         // the group's impls: each a head, then its rest with the length first
@@ -102,11 +128,15 @@ impl Sema {
         let mut s = Sema::new(Options::new(crate::syntax::token::Edition::E2021), crate::syntax::intern::Interner::new());
         let recs = lib.sema_records();
         lib.import(&mut s.tcx, &mut s.sy)?;
-        s.import_std_from(Win::over(&recs, recs.len()), &lib.remap)?;
         s.fninfo.attach(alloc::rc::Rc::new(StdInfos::new(recs.clone(), lib.remap.clone())));
-        s.impls.attach(alloc::rc::Rc::new(StdInfos::new(recs, lib.remap.clone())));
+        s.impls.attach(alloc::rc::Rc::new(StdInfos::new(recs.clone(), lib.remap.clone())));
+        s.scopes.attach(alloc::rc::Rc::new(StdInfos::new(recs.clone(), lib.remap.clone())));
+        s.import_std_from(Win::over(&recs, recs.len()), &lib.remap)?;
         for i in 0..s.impls.len() {
             let _ = &s.impls[i];
+        }
+        for i in 0..s.scopes.len() {
+            let _ = s.scopes.names(ScopeId(i as u32));
         }
         for i in 0..s.tcx.fns.len() {
             let _ = &s.tcx.fns[i];
@@ -116,7 +146,7 @@ impl Sema {
         for i in 0..s.tcx.data.len() {
             let _ = &s.tcx.data[i];
         }
-        if s.tcx.fns.load_failed() || s.tcx.data.load_failed() || s.fninfo.load_failed() || s.impls.load_failed() {
+        if s.tcx.fns.load_failed() || s.tcx.data.load_failed() || s.fninfo.load_failed() || s.impls.load_failed() || s.scopes.load_failed() {
             return Err(Error::Corrupt);
         }
         Ok(lib.remap.touched.as_ref().map(|t| t.borrow().clone()).unwrap_or_default())
@@ -224,16 +254,23 @@ impl Sema {
     /// build of std (`Options::lib`, `all_std`).
     pub fn encode_std(&self) -> Vec<u8> {
         let mut e = En(Vec::new());
+        // each scope's parent and module (eager: `Scopes`), then its
+        // names with their length first (decoded on demand)
         e.n(self.scopes.len());
-        for s in &self.scopes {
-            e.opt(s.parent.map(|p| p.0));
-            e.u(s.module.0 as u64);
-            e.n(s.names.len());
-            for &(n, ns, d) in &s.names {
-                e.u(n.index() as u64);
-                e.u((ns == Ns::Value) as u64);
-                e.def(d);
+        for i in 0..self.scopes.len() {
+            let s = ScopeId(i as u32);
+            e.opt(self.scopes.parent(s).map(|p| p.0));
+            e.u(self.scopes.module(s).0 as u64);
+            let mut r = En(Vec::new());
+            let names = self.scopes.names(s);
+            r.n(names.len());
+            for &(n, ns, d) in names {
+                r.u(n.index() as u64);
+                r.u((ns == Ns::Value) as u64);
+                r.def(d);
             }
+            e.n(r.0.len());
+            e.0.extend_from_slice(&r.0);
         }
         e.n(self.mods.len());
         for m in &self.mods {
@@ -733,13 +770,17 @@ impl Sema {
         }
         let mut d = De { rd: w, m, err: None };
         let n = d.n();
-        for _ in 0..n {
-            let parent = d.opt().map(ScopeId);
-            let module = ModId(d.u());
-            let k = d.n();
-            let names = (0..k).map(|_| (d.sym(), if d.b() { Ns::Value } else { Ns::Type }, d.def())).collect();
-            self.scopes.push(Scope { parent, module, names });
+        let (mut heads, mut ix) = (Vec::with_capacity(n), Vec::with_capacity(n / INFO_GROUP + 2));
+        for i in 0..n {
+            if i % INFO_GROUP == 0 {
+                ix.push(d.rd.at());
+            }
+            heads.push((d.opt().map(ScopeId), ModId(d.u())));
+            let len = d.u();
+            d.rd.skip(len as usize);
         }
+        ix.push(d.rd.at());
+        self.scopes.set_lib(heads, ix);
         let n = d.n();
         for _ in 0..n {
             let scope = ScopeId(d.u());
