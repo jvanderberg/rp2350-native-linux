@@ -577,6 +577,77 @@ macro_rules! zips {
             out.push(format!("repro {} [{}]", r, super::take_log()));
             out
         }
+
+        pub fn consume1<I: Iterator<Item = u32>>(c: u32, it: I) -> String {
+            let mut it = it;
+            let r = match c {
+                0 => {
+                    let mut s = String::new();
+                    while let Some(x) = it.next() {
+                        s.push_str(&format!("{} ", x));
+                    }
+                    s
+                }
+                1 => format!("{}", it.count()),
+                2 => format!("{}", it.fold(0, |s: u32, x: u32| s * 3 + x)),
+                3 => format!("{}", it.sum::<u32>()),
+                4 => format!("{:?}", it.last()),
+                5 => {
+                    it.for_each(|x: u32| super::log(format!("e{}", x)));
+                    String::new()
+                }
+                6 => format!("{:?}", it.collect::<Vec<u32>>()),
+                7 => format!("{:?}", it.size_hint()),
+                8 => format!("{:?}", it.min()),
+                9 => format!("{:?} {:?}", it.nth(1), it.next()),
+                10 => format!("{:?}", it.position(|x: u32| x % 4 == 0)),
+                11 => format!("{}", it.map(|x: u32| x + 1).count()),
+                12 => format!("{}", it.enumerate().count()),
+                13 => format!("{}", it.filter(|x: &u32| x % 2 == 1).count()),
+                14 => format!("{}", it.skip(1).count()),
+                _ => format!("{:?}", it.max()),
+            };
+            format!("{} [{}]", r, super::take_log())
+        }
+
+        /// G130: Take over a Skip (and over a Zip, a Map) of each side
+        /// kind, the skip and the take around its length, every consumer:
+        /// core's Take fold over a TrustedRandomAccess takes min(n, size)
+        /// items by index, so a Skip past its end runs no skipped prefix.
+        pub fn take_runs() -> Vec<String> {
+            let mut out = Vec::new();
+            let skip = |k: u32| !super::NONCOPY_EXACT && (k == 4 || k >= 16);
+            for k in 0..18u32 {
+                if skip(k) {
+                    continue;
+                }
+                for n in [0u32, 3, 7] {
+                    for sk in [0usize, 2, 3, 7, 8] {
+                        for m in [0usize, 2, 3, 9] {
+                            for shape in 0..4u32 {
+                                for c in 0..16u32 {
+                                    let r = side!(k, 1, n, 'a', |a| match shape {
+                                        0 => consume1(c, a.skip(sk).take(m)),
+                                        1 => consume1(c, a.take(m).skip(sk)),
+                                        2 => consume1(c, a.skip(sk).map(move |x: u32| lg('m', x)).take(m)),
+                                        _ => {
+                                            let d = vecu(20, 2 + sk as u32 % 3);
+                                            consume1(c, a.skip(sk).zip(sl(&d).map(move |x: &u32| lg('b', *x))).map(|p: (u32, u32)| p.0 + p.1).take(m))
+                                        }
+                                    });
+                                    out.push(format!("{} {} {} {} {} {}: {} end[{}]", k, n, sk, m, shape, c, r, super::take_log()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Z's repro (found/wrong-output-skip-take-past-end)
+            let d = vecu(1, 3);
+            let r = sl(&d).map(|x: &u32| lg('f', *x)).skip(5).take(5).count();
+            out.push(format!("repro {} [{}]", r, super::take_log()));
+            out
+        }
     };
 }
 
@@ -809,6 +880,13 @@ fn main() {
     assert_eq!(a.len(), b.len());
     for i in 0..a.len() {
         assert_eq!(a[i], b[i], "zip case {}", i);
+        n += 1;
+    }
+    // G130: Take's fold over a TrustedRandomAccess
+    let (a, b) = (c::take_runs(), s::take_runs());
+    assert_eq!(a.len(), b.len());
+    for i in 0..a.len() {
+        assert_eq!(a[i], b[i], "take case {}", i);
         n += 1;
     }
     println!("closure_check: {} cases", n);

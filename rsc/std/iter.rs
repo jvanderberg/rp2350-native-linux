@@ -729,8 +729,7 @@ pub trait Extend<A> {
     }
 }
 
-// (literals, not consts: std.rmeta has no consts yet, G14)
-// TL = 1, TRA = 2 (NoCoerce), TRAC = 4
+// __rsc_spec's bits, as literals: TL = 1, TRA = 2 (NoCoerce), TRAC = 4
 
 // ---- size_hint arithmetic (core's, saturating) ----
 
@@ -1403,8 +1402,23 @@ impl<I: Iterator> Iterator for Take<I> {
         self.n -= advanced;
         n - advanced
     }
+    /// core's SpecTake over a TrustedRandomAccess proper (G130): exactly
+    /// min(n, size) items, by index there, so the inner is never asked
+    /// past them (a Skip past its end runs no skipped prefix; a Zip's
+    /// longer side makes no extra item).
     fn fold<Acc, G: FnMut(Acc, I::Item) -> Acc>(self, init: Acc, g: G) -> Acc {
         let mut s = self;
+        if I::__rsc_spec() & 4 != 0 {
+            let mut g = g;
+            let mut acc = init;
+            for _ in 0..min_usize(s.n, s.iter.size_hint().0) {
+                match s.iter.next() {
+                    Some(x) => acc = g(acc, x),
+                    None => unreachable!(),
+                }
+            }
+            return acc;
+        }
         ok_fold(&mut s, init, g)
     }
 }

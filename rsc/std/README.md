@@ -227,7 +227,7 @@ capacities), `hash_check.rs` Hash streams, FNV-1a and HashMap/HashSet
 against std's, `rc_check.rs` Rc/Weak counts and drop order against std's,
 `num_check.rs` the integer, float and char methods against core's,
 `closure_check.rs` the closure methods' calls, and their order, against
-core's and std's (and Zip's over its specializations), `io_check.rs` io,
+core's and std's (and Zip's and Take's over their specializations), `io_check.rs` io,
 fs and env against std's. `../std-tests/measure.py` gives the size. Hello's analysis
 heap peak: 363,725 bytes with std-lite at the Deref/Index impls (on plan
 ef40308; 359,115 before them).
