@@ -46,7 +46,45 @@ use super::{encode_body, Error, Remap, R};
 use crate::diag::FileId;
 use crate::ir::Body;
 use crate::syntax::ast::Sp;
-use crate::syntax::intern::{Interner, Sym};
+use crate::syntax::intern::{Interner, LazyStrs, Sym};
+
+/// The lazy strings' index: the offset of one string in this many.
+pub const STR_GROUP: usize = 16;
+
+/// std's strings for a lazy import (item 8), interned before it: the
+/// strings section (its prefixes are read by the import), where its
+/// prefixes start, and the symbols (`Remap::lazy_syms`).
+pub struct LazyStrings(Vec<u8>, usize, (u32, u32, Vec<(u32, Sym)>));
+
+/// Intern the strings section `s` as `sy`'s lazy block, its source made
+/// by `src` from the offset of every `STR_GROUP`-th string, then the
+/// end. (Before the import, which borrows the reader: a probe may read
+/// one of them.)
+pub fn lazy_strings(s: Vec<u8>, sy: &mut Interner, src: impl FnOnce(Vec<u32>) -> alloc::rc::Rc<dyn LazyStrs>) -> R<LazyStrings> {
+    let mut r = Rd::new(&s);
+    let n = r.count()?;
+    let mut q = Rd::new(&s);
+    q.pos = r.pos;
+    let mut ix = Vec::with_capacity(n / STR_GROUP + 2);
+    for k in 0..n {
+        if k % STR_GROUP == 0 {
+            ix.push(q.pos as u32);
+        }
+        q.bytes()?;
+    }
+    ix.push(q.pos as u32);
+    sy.begin_lazy(src(ix), n);
+    let lo = sy.len() as u32;
+    let mut dups = Vec::new();
+    for k in 0..n as u32 {
+        let x = sy.intern_lazy(r.bytes()?, k);
+        if x.index() as u32 != lo + k - dups.len() as u32 {
+            dups.push((k, x));
+        }
+    }
+    let at = r.pos;
+    Ok(LazyStrings(s, at, (lo, n as u32, dups)))
+}
 use crate::ty::*;
 
 const MAGIC: &[u8; 8] = b"RSCMETA1";
@@ -736,25 +774,46 @@ impl<P: Pread> Rmeta<P> {
     /// (`tcx` has none yet), to be decoded on demand (`Fns::set_lib`) with
     /// the summary this returns.
     /// The files' line tables stay in the file too, read through `lines`.
-    pub fn import_lazy(&mut self, tcx: &mut Tcx, sy: &mut Interner, lines: alloc::rc::Rc<dyn crate::ty::LazyLines>) -> R<(Remap, FnSum)> {
+    /// So are the strings (item 8): `strs`, from [`lazy_strings`].
+    pub fn import_lazy(&mut self, tcx: &mut Tcx, sy: &mut Interner, lines: alloc::rc::Rc<dyn crate::ty::LazyLines>, strs: LazyStrings) -> R<(Remap, FnSum)> {
         if !tcx.fns.is_empty() {
             return Err(bad(Error::Corrupt));
         }
-        self.import_with(tcx, sy, Some(lines))
+        self.import_with(tcx, sy, Some((lines, strs)))
     }
 
-    /// `lazy`: the fns and the files' line tables are read on demand.
-    fn import_with(&mut self, tcx: &mut Tcx, sy: &mut Interner, lazy: Option<alloc::rc::Rc<dyn crate::ty::LazyLines>>) -> R<(Remap, FnSum)> {
+    /// `lazy`: the fns, the files' line tables and the strings are read on
+    /// demand.
+    fn import_with(&mut self, tcx: &mut Tcx, sy: &mut Interner, lazy: Option<(alloc::rc::Rc<dyn crate::ty::LazyLines>, LazyStrings)>) -> R<(Remap, FnSum)> {
         let mut m = Remap::default();
         // each section is dropped once decoded: the next is read only then
-        let s = self.section(Sec::Strings)?;
+        let (s, lazy) = match lazy {
+            Some((lines, LazyStrings(s, at, syms))) => {
+                m.lazy_syms = Some(syms);
+                (s, Some((lines, at)))
+            }
+            None => (self.section(Sec::Strings)?, None),
+        };
         let mut r = Rd::new(&s);
-        let n = r.count()?;
-        m.syms.reserve_exact(n);
-        sy.reserve(n, s.len());
-        for _ in 0..n {
-            m.syms.push(sy.intern(r.bytes()?));
-        }
+        let lazy = match lazy {
+            Some((lines, at)) => {
+                r.pos = at;
+                Some(lines)
+            }
+            #[cfg(not(feature = "board"))]
+            None => {
+                let n = r.count()?;
+                m.syms.reserve_exact(n);
+                sy.reserve(n, s.len());
+                for _ in 0..n {
+                    m.syms.push(sy.intern(r.bytes()?));
+                }
+                None
+            }
+            // (the board imports std lazily only)
+            #[cfg(feature = "board")]
+            None => return Err(bad(Error::Corrupt)),
+        };
         let n = r.count()?;
         for _ in 0..n {
             let k = r.u32()? as usize;

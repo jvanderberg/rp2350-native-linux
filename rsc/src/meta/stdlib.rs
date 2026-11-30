@@ -62,6 +62,29 @@ impl crate::ty::LazyLines for StdLines {
     }
 }
 
+/// std's strings for the interner (item 8): the group of
+/// [`STR_GROUP`](super::rmeta::STR_GROUP) holding one read when it is
+/// used, and kept until another is. `.1`: the offset in the strings
+/// section of every group's first, then the end.
+struct StdStrs(Reader, Vec<u32>, RefCell<(usize, Vec<u8>)>);
+
+impl crate::syntax::intern::LazyStrs for StdStrs {
+    fn read(&self, k: u32) -> Vec<u8> {
+        let n = super::rmeta::STR_GROUP as u32;
+        let g = (k / n) as usize + 1;
+        let mut c = self.2.borrow_mut();
+        if c.0 != g {
+            let (a, b) = (self.1.get(g - 1).copied().unwrap_or(0), self.1.get(g).copied().unwrap_or(0));
+            *c = (g, self.0.borrow_mut().read_in(super::Sec::Strings, a, b.saturating_sub(a)).unwrap_or_default());
+        }
+        let mut r = super::leb::Rd::new(&c.1);
+        for _ in 0..k % n {
+            let _ = r.bytes();
+        }
+        r.bytes().map(<[u8]>::to_vec).unwrap_or_default()
+    }
+}
+
 /// std's fns for `ty::Fns`: one record read and decoded per fn used.
 pub struct StdFns {
     rm: Reader,
@@ -125,7 +148,10 @@ impl StdLib {
             self.remap = Rc::new(self.rm.borrow_mut().import(tcx, sy)?);
             return Ok(());
         }
-        let (m, sum) = self.rm.borrow_mut().import_lazy(tcx, sy, Rc::new(StdLines(self.rm.clone())))?;
+        let s = self.rm.borrow_mut().section(super::Sec::Strings)?;
+        let rm = self.rm.clone();
+        let strs = super::rmeta::lazy_strings(s, sy, |ix| Rc::new(StdStrs(rm, ix, RefCell::default())))?;
+        let (m, sum) = self.rm.borrow_mut().import_lazy(tcx, sy, Rc::new(StdLines(self.rm.clone())), strs)?;
         self.remap = Rc::new(m);
         let n = self.remap.fns.len() as u32;
         tcx.fns.set_lib(n, Rc::new(StdFns { rm: self.rm.clone(), m: self.remap.clone(), sum, failed: Cell::new(false) }));

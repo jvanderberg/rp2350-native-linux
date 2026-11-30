@@ -89,6 +89,10 @@ pub struct Remap {
     /// symbol index (the writer's interner, or the `.rmeta` string table)
     /// to the reader's symbol
     pub syms: alloc::vec::Vec<Sym>,
+    /// in place of `syms`, a lazy import's (item 8): its `n` strings are
+    /// symbols from `lo` on, in order, but for the ones that were symbols
+    /// already (`dups`, by index)
+    pub lazy_syms: Option<(u32, u32, alloc::vec::Vec<(u32, Sym)>)>,
 }
 
 /// `t[i]`, or `i` itself when `t` is empty.
@@ -131,6 +135,13 @@ impl Remap {
     }
     #[inline(never)]
     pub fn sym(&self, i: u32) -> R<Sym> {
-        map(&self.syms, i, Sym::from_index)
+        let Some((lo, n, dups)) = &self.lazy_syms else { return map(&self.syms, i, Sym::from_index) };
+        if i >= *n {
+            return Err(leb::bad(Error::OutOfRange));
+        }
+        Ok(match dups.binary_search_by_key(&i, |d| d.0) {
+            Ok(k) => dups[k].1,
+            Err(k) => Sym::from_index(lo + i - k as u32),
+        })
     }
 }

@@ -1441,6 +1441,28 @@ mod tests {
                 assert_eq!(b.line_of(at), a.line_of(at), "{} at {at}", a.name);
             }
         }
+        // and the strings read when used (item 8), into an interner with
+        // the crate's symbols first (some of them std's too): the same
+        // symbols as all at once
+        let (mut t3, mut s3) = (crate::ty::Tcx::new(), crate::syntax::intern::Interner::new());
+        let (mut t4, mut s4) = (crate::ty::Tcx::new(), crate::syntax::intern::Interner::new());
+        for s in [&mut s3, &mut s4] {
+            for w in ["main", "zz_user", "push", "String", "x"] {
+                s.intern(w.as_bytes());
+            }
+        }
+        let mut lz = crate::meta::StdLib::open(f.data[1].clone()).unwrap();
+        lz.import(&mut t3, &mut s3).unwrap();
+        let eager = Rmeta::open(Bytes(&f.data[1])).unwrap().import(&mut t4, &mut s4).unwrap();
+        let (lo, n, dups) = lz.remap.lazy_syms.clone().expect("a lazy import");
+        assert!(lz.remap.syms.is_empty() && n as usize == eager.syms.len() && dups.len() >= crate::syntax::intern::PREDEFINED.len() + 2);
+        assert_eq!((s3.len(), lo as usize), (s4.len(), crate::syntax::intern::PREDEFINED.len() + 5));
+        for i in 0..n {
+            let (a, b) = (lz.remap.sym(i).unwrap(), eager.sym(i).unwrap());
+            assert_eq!((a, s3.get(a)), (b, s4.get(b)));
+            assert_eq!(s3.lookup(s4.get(b)), Some(b));
+        }
+        assert!(lz.remap.sym(n).is_err());
         // meta::StdLib over it, into a crate that has a fn already (ids move)
         let mut lib = crate::meta::StdLib::open(f.data[1].clone()).unwrap();
         let (mut tcx, mut sy) = (crate::ty::Tcx::new(), crate::syntax::intern::Interner::new());
