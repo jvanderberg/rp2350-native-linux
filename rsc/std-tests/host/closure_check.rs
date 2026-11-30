@@ -562,10 +562,106 @@ macro_rules! zips {
     };
 }
 
+/// G99: StepBy under each adapter (and over `take(t).rev()`, whose
+/// `nth_back` past the end drains the rest, as core's), with each
+/// consumer: the pulls and calls must be core's (its fold/try_fold paths).
+macro_rules! chains {
+    () => {
+        macro_rules! cons {
+            ($it:expr, $w:expr, $k:expr, $u:expr) => {{
+                let mut it = $it;
+                let k = $k;
+                match $w {
+                    0 => format!("{:?}", it.count()),
+                    1 => format!("{:?}", it.last()),
+                    2 => format!("{:?}", it.any(|x| !not_k(&x, k))),
+                    3 => format!("{:?}", it.all(|x| not_k(&x, k))),
+                    4 => format!("{:?}", it.find(|x| !not_k(x, k))),
+                    5 => format!("{:?}", it.position(|x| !not_k(&x, k))),
+                    6 => format!("{:?}", it.find_map(|x| if not_k(&x, k) { None } else { Some(x.id) })),
+                    7 => format!("{:?}", it.fold(0u32, |a, x| a + x.id)),
+                    8 => {
+                        it.for_each(|x| super::log(format!("e{}", x.id)));
+                        format!("()")
+                    }
+                    9 => format!("{:?}", it.max_by_key(|x| {
+                        super::log(format!("k{}", x.id));
+                        x.k
+                    })),
+                    10 => format!("{:?}", it.min_by_key(|x| {
+                        super::log(format!("k{}", x.id));
+                        x.k
+                    })),
+                    11 => format!("{:?}", it.nth($u)),
+                    12 => format!("{:?}", it.try_fold(0u32, |a, x| if a > 300 { None } else { Some(a + x.id) })),
+                    _ => {
+                        let v: Vec<u32> = it.map(|x| x.id).collect();
+                        format!("{:?}", v.len())
+                    }
+                }
+            }};
+        }
+
+        fn m(x: super::K) -> super::K {
+            super::log(format!("m{}", x.id));
+            x
+        }
+
+        pub fn chain_run(shape: u32, w: u32, seed: u64) -> std::vec::Vec<std::string::String> {
+            let mut r = super::Rng(seed);
+            let n = r.below(7) as usize;
+            let a = super::keys(&mut r, n, 1);
+            let nb = r.below(3) as usize;
+            let b = super::keys(&mut r, nb, 101);
+            let k = r.below(4) as i32;
+            let t = r.below(n as u64 + 2) as usize;
+            let st = 1 + r.below(3) as usize;
+            let u = r.below(3) as usize;
+            let mut out = std::vec::Vec::new();
+            super::take_log();
+            {
+                let p = Probe::new("p", &a);
+                let q = Probe::new("q", &b);
+                let s = match shape {
+                    0 => cons!(p.map(m).take(t).rev().step_by(st), w, k, u),
+                    1 => cons!(p.map(m).take(t).rev().step_by(st).take(u + 1), w, k, u),
+                    2 => cons!(p.take(t).rev().step_by(st).filter(|x| not_k(x, k)), w, k, u),
+                    3 => cons!(p.take(t).rev().step_by(st).skip_while(|x| not_k(x, k)), w, k, u),
+                    4 => cons!(p.take(t).rev().step_by(st).take_while(|x| not_k(x, k)), w, k, u),
+                    5 => cons!(p.take(t).rev().step_by(st).peekable(), w, k, u),
+                    6 => cons!(p.take(t).rev().step_by(st).chain(q), w, k, u),
+                    7 => cons!(p.take(t).rev().step_by(st).enumerate().map(|(i, x)| super::K { k: x.k, id: x.id + 1000 * i as u32 }), w, k, u),
+                    8 => cons!(p.take(t).rev().step_by(st).skip(u), w, k, u),
+                    9 => cons!(p.take(t).rev().step_by(st).inspect(|x| super::log(format!("i{}", x.id))).filter_map(|x| if x.k != 3 { Some(x) } else { None }), w, k, u),
+                    10 => cons!(q.chain(p.take(t).rev()).step_by(st), w, k, u),
+                    11 => cons!(p.take(t).rev().step_by(st).map(m).filter(|x| not_k(x, k)).take(u + 1), w, k, u),
+                    12 => cons!(p.take(t).step_by(st).rev(), w, k, u),
+                    13 => cons!(p.map(m).skip(u).take(t).rev(), w, k, u),
+                    14 => cons!(q.chain(p.take(t)).rev(), w, k, u),
+                    15 => cons!(p.take(t).skip(u).rev().step_by(st), w, k, u),
+                    16 => cons!(p.take(t).rev().skip(u).rev().step_by(st), w, k, u),
+                    17 => cons!(p.take(t).enumerate().rev().map(|(i, x)| super::K { k: x.k, id: x.id + 1000 * i as u32 }), w, k, u),
+                    18 => cons!(q.chain(p.take(t).rev()).rev().step_by(st), w, k, u),
+                    19 => cons!(p.take(t).rev().take(u + 1).rev(), w, k, u),
+                    _ => {
+                        let mut it = p.take(t).rev().step_by(st);
+                        let c = it.by_ref().take(u).count();
+                        format!("{} {}", c, cons!(it, w, k, u))
+                    }
+                };
+                out.push(format!("{} [{}]", s, super::take_log()));
+            }
+            out.push(format!("end [{}]", super::take_log()));
+            out
+        }
+    };
+}
+
 /// Over core's and std's.
 mod c {
     use std::collections::HashMap;
     scenarios!();
+    chains!();
 
     pub fn rng(a: u32, b: u32) -> std::ops::Range<u32> {
         a..b
@@ -593,6 +689,7 @@ mod s {
     #[allow(unused_imports)]
     use stdlite::iter::IntoIterator;
     scenarios!();
+    chains!();
 
     pub fn rng(a: u32, b: u32) -> stdlite::iter::Range<u32> {
         stdlite::iter::Range { start: a, end: b }
@@ -614,6 +711,17 @@ fn main() {
             let b = s::run(which, seed);
             assert_eq!(a, b, "scenario {} seed {}", which, seed);
             n += 1;
+        }
+    }
+    // G99: StepBy's fold and try_fold, through every adapter
+    for shape in 0..21 {
+        for w in 0..14 {
+            for seed in 0..60u64 {
+                let a = c::chain_run(shape, w, seed);
+                let b = s::chain_run(shape, w, seed);
+                assert_eq!(a, b, "chain {} consumer {} seed {}", shape, w, seed);
+                n += 1;
+            }
         }
     }
     // sort_by's comparisons, up to 20 elements (rustc's insertion sort),

@@ -191,6 +191,9 @@ impl Ordering {
     pub fn then(self, other: Ordering) -> Ordering {
         match self { Ordering::Equal => other, _ => self }
     }
+    pub fn then_with<F: FnOnce() -> Ordering>(self, f: F) -> Ordering {
+        match self { Ordering::Equal => f(), _ => self }
+    }
 }
 
 pub trait PartialOrd<Rhs: ?Sized = Self>: PartialEq<Rhs> {

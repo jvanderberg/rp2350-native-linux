@@ -83,6 +83,60 @@ fn false_edge_round_trip() {
     assert_eq!(format!("{b:?}"), format!("{d:?}"));
 }
 
+/// Item 8: an interner with a lazy block numbers and finds every string
+/// as one that interned them all, reads none of them to import them,
+/// keeps none it only rehashed (growing past the block), and keeps each
+/// it was asked for.
+#[test]
+fn lazy_strings_match_eager() {
+    use crate::syntax::intern::{Interner, LazyStrs};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    struct Src(Vec<Vec<u8>>, Rc<Cell<u32>>);
+    impl LazyStrs for Src {
+        fn read(&self, k: u32) -> Vec<u8> {
+            self.1.set(self.1.get() + 1);
+            self.0[k as usize].clone()
+        }
+    }
+    // a block with strings already interned before it (dups), one long one
+    let mut strs: Vec<Vec<u8>> = (0..3000).map(|i| format!("s{i}").into_bytes()).collect();
+    strs[7] = b"self".to_vec();
+    strs[1500] = b"before".to_vec();
+    strs[2999] = std::vec![b'x'; 5000];
+    let reads = Rc::new(Cell::new(0));
+    let (mut a, mut b) = (Interner::new(), Interner::new());
+    for it in [&mut a, &mut b] {
+        it.intern(b"before");
+    }
+    b.begin_lazy(Rc::new(Src(strs.clone(), reads.clone())), strs.len());
+    for (k, s) in strs.iter().enumerate() {
+        assert_eq!(a.intern(s), b.intern_lazy(s, k as u32));
+    }
+    assert_eq!(reads.get(), 0);
+    // after the block: new symbols (growing the table past it) and old ones
+    for i in 0..6000 {
+        let s = format!("t{}", i % 4500);
+        assert_eq!(a.intern(s.as_bytes()), b.intern(s.as_bytes()));
+    }
+    assert_eq!(a.len(), b.len());
+    // each looked up is read once (rehashing kept none; a probe reads
+    // another only on a fingerprint match: rarely)
+    let r0 = reads.get();
+    for s in strs.iter().step_by(97) {
+        assert_eq!(a.lookup(s), b.lookup(s));
+    }
+    assert!((r0 + 31..r0 + 40).contains(&reads.get()), "{r0} {}", reads.get());
+    let sym = crate::syntax::intern::Sym::from_index;
+    let held: Vec<&[u8]> = (0..a.len() as u32).map(|i| b.get(sym(i))).collect();
+    let r1 = reads.get();
+    for (i, h) in held.iter().enumerate() {
+        assert_eq!((*h, b.get(sym(i as u32))), (a.get(sym(i as u32)), *h));
+    }
+    assert_eq!(reads.get(), r1);
+    assert_eq!(b.lookup(b"nope"), None);
+}
+
 #[test]
 fn dyn_tags_round_trip() {
     // contract 3.4's IR (no source makes it yet): a virtual call and a

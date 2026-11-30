@@ -45,11 +45,11 @@ fn err(kind: IntErrorKind) -> ParseIntError {
     ParseIntError { kind }
 }
 
-/// `s` in decimal, as the bits of an integer type whose largest value is
+/// `s` in `radix`, as the bits of an integer type whose largest value is
 /// `max` (and smallest `-(max + 1)` when `signed`), two's complement. As
 /// rustc's: a sign alone is an invalid digit, `-` only when `signed`, and
 /// the digits left to right, the first bad digit or overflow reported.
-fn parse_int(s: &str, signed: bool, max: u64) -> Result<u64, ParseIntError> {
+fn parse_int(s: &str, signed: bool, max: u64, radix: u32) -> Result<u64, ParseIntError> {
     let b = s.as_bytes();
     if b.len() == 0 {
         return Err(err(IntErrorKind::Empty));
@@ -63,14 +63,20 @@ fn parse_int(s: &str, signed: bool, max: u64) -> Result<u64, ParseIntError> {
     let mut acc: u64 = 0;
     for i in start..b.len() {
         let c = b[i];
-        if c < b'0' || c > b'9' {
+        let d = if c >= b'0' && c <= b'9' {
+            (c - b'0') as u64
+        } else if (c | 0x20) >= b'a' && (c | 0x20) <= b'z' {
+            ((c | 0x20) - b'a') as u64 + 10
+        } else {
+            99
+        };
+        if d >= radix as u64 {
             return Err(err(IntErrorKind::InvalidDigit));
         }
-        let d = (c - b'0') as u64;
-        if acc > (limit - d) / 10 {
+        if acc > (limit - d) / radix as u64 {
             return Err(err(if neg { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow }));
         }
-        acc = acc * 10 + d;
+        acc = acc * radix as u64 + d;
     }
     Ok(if neg && acc != 0 { !acc + 1 } else { acc })
 }
@@ -78,7 +84,7 @@ fn parse_int(s: &str, signed: bool, max: u64) -> Result<u64, ParseIntError> {
 impl FromStr for i8 {
     type Err = ParseIntError;
     fn from_str(s: &str) -> Result<i8, ParseIntError> {
-        match parse_int(s, true, i8::MAX as u64) {
+        match parse_int(s, true, i8::MAX as u64, 10) {
             Ok(v) => Ok(v as i8),
             Err(e) => Err(e),
         }
@@ -88,7 +94,7 @@ impl FromStr for i8 {
 impl FromStr for i16 {
     type Err = ParseIntError;
     fn from_str(s: &str) -> Result<i16, ParseIntError> {
-        match parse_int(s, true, i16::MAX as u64) {
+        match parse_int(s, true, i16::MAX as u64, 10) {
             Ok(v) => Ok(v as i16),
             Err(e) => Err(e),
         }
@@ -98,7 +104,7 @@ impl FromStr for i16 {
 impl FromStr for i32 {
     type Err = ParseIntError;
     fn from_str(s: &str) -> Result<i32, ParseIntError> {
-        match parse_int(s, true, i32::MAX as u64) {
+        match parse_int(s, true, i32::MAX as u64, 10) {
             Ok(v) => Ok(v as i32),
             Err(e) => Err(e),
         }
@@ -108,7 +114,7 @@ impl FromStr for i32 {
 impl FromStr for i64 {
     type Err = ParseIntError;
     fn from_str(s: &str) -> Result<i64, ParseIntError> {
-        match parse_int(s, true, i64::MAX as u64) {
+        match parse_int(s, true, i64::MAX as u64, 10) {
             Ok(v) => Ok(v as i64),
             Err(e) => Err(e),
         }
@@ -118,7 +124,7 @@ impl FromStr for i64 {
 impl FromStr for isize {
     type Err = ParseIntError;
     fn from_str(s: &str) -> Result<isize, ParseIntError> {
-        match parse_int(s, true, isize::MAX as u64) {
+        match parse_int(s, true, isize::MAX as u64, 10) {
             Ok(v) => Ok(v as isize),
             Err(e) => Err(e),
         }
@@ -128,7 +134,7 @@ impl FromStr for isize {
 impl FromStr for u8 {
     type Err = ParseIntError;
     fn from_str(s: &str) -> Result<u8, ParseIntError> {
-        match parse_int(s, false, u8::MAX as u64) {
+        match parse_int(s, false, u8::MAX as u64, 10) {
             Ok(v) => Ok(v as u8),
             Err(e) => Err(e),
         }
@@ -138,7 +144,7 @@ impl FromStr for u8 {
 impl FromStr for u16 {
     type Err = ParseIntError;
     fn from_str(s: &str) -> Result<u16, ParseIntError> {
-        match parse_int(s, false, u16::MAX as u64) {
+        match parse_int(s, false, u16::MAX as u64, 10) {
             Ok(v) => Ok(v as u16),
             Err(e) => Err(e),
         }
@@ -148,7 +154,7 @@ impl FromStr for u16 {
 impl FromStr for u32 {
     type Err = ParseIntError;
     fn from_str(s: &str) -> Result<u32, ParseIntError> {
-        match parse_int(s, false, u32::MAX as u64) {
+        match parse_int(s, false, u32::MAX as u64, 10) {
             Ok(v) => Ok(v as u32),
             Err(e) => Err(e),
         }
@@ -158,14 +164,14 @@ impl FromStr for u32 {
 impl FromStr for u64 {
     type Err = ParseIntError;
     fn from_str(s: &str) -> Result<u64, ParseIntError> {
-        parse_int(s, false, u64::MAX)
+        parse_int(s, false, u64::MAX, 10)
     }
 }
 
 impl FromStr for usize {
     type Err = ParseIntError;
     fn from_str(s: &str) -> Result<usize, ParseIntError> {
-        match parse_int(s, false, usize::MAX as u64) {
+        match parse_int(s, false, usize::MAX as u64, 10) {
             Ok(v) => Ok(v as usize),
             Err(e) => Err(e),
         }
@@ -313,6 +319,19 @@ pub trait IntExt: Sized {
     fn __rsc_from_raw(r: u64) -> Self;
     fn __rsc_unsigned(r: u64) -> Self::Unsigned;
     fn __rsc_shape() -> u32;
+
+    /// G54: `i32::from_str_radix("ff", 16)`, as core's (digits 0-9, a-z,
+    /// A-Z; `-` only for the signed types; its radix panic).
+    fn from_str_radix(src: &str, radix: u32) -> Result<Self, ParseIntError> {
+        if radix < 2 || radix > 36 {
+            panic!("from_ascii_radix: radix must lie in the range `[2, 36]` - found {}", radix);
+        }
+        let sh = Self::__rsc_shape();
+        match parse_int(src, sh >= 256, max_raw(sh), radix) {
+            Ok(v) => Ok(Self::__rsc_from_raw(v)),
+            Err(e) => Err(e),
+        }
+    }
 
     /// rustc's square-and-multiply, overflow panicking where its does.
     fn pow(self, exp: u32) -> Self {

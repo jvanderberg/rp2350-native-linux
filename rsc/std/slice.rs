@@ -514,25 +514,40 @@ fn concat_slices<T: Clone, V: Borrow<[T]>>(v: &[V]) -> Vec<T> {
     out
 }
 
-pub trait SliceCopyExt<T> {
+pub trait SliceCloneExt<T> {
     fn to_vec(&self) -> Vec<T>;
     fn fill(&mut self, value: T);
+}
+
+impl<T: Clone> SliceCloneExt<T> for [T] {
+    /// Each element cloned in order, into a Vec of capacity `len`.
+    fn to_vec(&self) -> Vec<T> {
+        let mut v = Vec::with_capacity(self.len());
+        for x in self.iter() {
+            v.push(x.clone());
+        }
+        v
+    }
+
+    /// core's order: a clone into each element but the last, then `value`
+    /// moved into the last (dropped when the slice is empty).
+    fn fill(&mut self, value: T) {
+        let n = self.len();
+        if n == 0 {
+            return;
+        }
+        for i in 0..n - 1 {
+            self[i] = value.clone();
+        }
+        self[n - 1] = value;
+    }
+}
+
+pub trait SliceCopyExt<T> {
     fn copy_from_slice(&mut self, src: &[T]);
 }
 
 impl<T: Copy> SliceCopyExt<T> for [T] {
-    fn to_vec(&self) -> Vec<T> {
-        let mut v = Vec::with_capacity(self.len());
-        v.extend_from_slice(self);
-        v
-    }
-
-    fn fill(&mut self, value: T) {
-        for i in 0..self.len() {
-            self[i] = value;
-        }
-    }
-
     #[track_caller]
     fn copy_from_slice(&mut self, src: &[T]) {
         if self.len() != src.len() {

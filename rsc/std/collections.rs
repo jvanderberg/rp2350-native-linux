@@ -1045,7 +1045,7 @@ pub mod vec_deque {
     use super::super::fmt;
     use super::super::intrinsics::{ptr_add, ptr_read, ptr_write};
     use super::super::iter::{DoubleEndedIterator, ExactSizeIterator, FromIterator, IntoIterator, Iterator};
-    use super::super::ops::{Drop, Index};
+    use super::super::ops::{Drop, Index, IndexMut};
     use super::super::option::Option::{self, None, Some};
     use super::super::cmp::PartialEq;
     use super::super::vec::Vec;
@@ -1157,6 +1157,14 @@ pub mod vec_deque {
             if index < self.len { Some(unsafe { &*self.slot(index) }) } else { None }
         }
 
+        pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+            if index < self.len { Some(unsafe { &mut *self.slot(index) }) } else { None }
+        }
+
+        pub fn iter_mut(&mut self) -> IterMut<'_, T> {
+            IterMut { ptr: self.buf.ptr, cap: self.buf.cap, head: self.head, i: 0, j: self.len, _life: None }
+        }
+
         pub fn front(&self) -> Option<&T> {
             self.get(0)
         }
@@ -1210,6 +1218,16 @@ pub mod vec_deque {
         #[track_caller]
         fn index(&self, index: usize) -> &T {
             match self.get(index) {
+                Some(x) => x,
+                None => panic!("Out of bounds access"),
+            }
+        }
+    }
+
+    impl<T> IndexMut<usize> for VecDeque<T> {
+        #[track_caller]
+        fn index_mut(&mut self, index: usize) -> &mut T {
+            match self.get_mut(index) {
                 Some(x) => x,
                 None => panic!("Out of bounds access"),
             }
@@ -1296,6 +1314,54 @@ pub mod vec_deque {
         type IntoIter = Iter<'a, T>;
         fn into_iter(self) -> Iter<'a, T> {
             self.iter()
+        }
+    }
+
+    /// `VecDeque::iter_mut`'s: as Iter, each item handed out once.
+    pub struct IterMut<'a, T> {
+        ptr: *mut T,
+        cap: usize,
+        head: usize,
+        i: usize,
+        j: usize,
+        _life: Option<&'a mut T>,
+    }
+
+    impl<'a, T> Iterator for IterMut<'a, T> {
+        type Item = &'a mut T;
+        fn __rsc_spec() -> u8 {
+            3
+        }
+        fn next(&mut self) -> Option<&'a mut T> {
+            if self.i == self.j {
+                return None;
+            }
+            let p = unsafe { ptr_add(self.ptr, wrap(self.head, self.i, self.cap)) };
+            self.i += 1;
+            Some(unsafe { &mut *p })
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (self.j - self.i, Some(self.j - self.i))
+        }
+    }
+
+    impl<'a, T> DoubleEndedIterator for IterMut<'a, T> {
+        fn next_back(&mut self) -> Option<&'a mut T> {
+            if self.i == self.j {
+                return None;
+            }
+            self.j -= 1;
+            Some(unsafe { &mut *ptr_add(self.ptr, wrap(self.head, self.j, self.cap)) })
+        }
+    }
+
+    impl<'a, T> ExactSizeIterator for IterMut<'a, T> {}
+
+    impl<'a, T> IntoIterator for &'a mut VecDeque<T> {
+        type Item = &'a mut T;
+        type IntoIter = IterMut<'a, T>;
+        fn into_iter(self) -> IterMut<'a, T> {
+            self.iter_mut()
         }
     }
 }

@@ -6441,3 +6441,135 @@ fn push<'s>(&mut Push<'s>) -> () {
 }",
     );
 }
+
+// ---- dyn Trait (contract 3.4.8): the object lifetime, one slot ----
+
+#[test]
+fn dyn_unsize_object_lifetime() {
+    // At an unsizing the pointee's regions outlive the object lifetime:
+    // `&'a &'a i32` to `&'a dyn + 'a` is fine, to `dyn + 'static` not; a
+    // pointee without regions unsizes to any. Through a local: a borrow
+    // unsized into a `'static` object (a callee's `&dyn + 'static`) must
+    // outlive the function (E0597 when its local dies).
+    case_p(
+        "
+fn keep(&dyn<'static>) -> ();
+fn short<'a>(&'a &'a i32) -> &'a dyn<'a> {
+    bb0: {
+        _0 = unsize(copy _1);
+        return;
+    }
+}
+fn long<'a>(&'a &'a i32) -> &'a dyn<'static> { // ERR reject
+    bb0: {
+        _0 = unsize(copy _1);
+        return;
+    }
+}
+fn plain<'a>(&'a i32) -> &'a dyn<'static> {
+    bb0: {
+        _0 = unsize(copy _1);
+        return;
+    }
+}
+fn local(&&i32) -> () {
+    user _2: i32;
+    temp _3: &i32;
+    temp _4: &&i32;
+    temp _5: &dyn;
+    bb0: {
+        StorageLive(_2);
+        _2 = const 1;
+        _3 = &_2;                                     // ERR E0597
+        _4 = &_3;
+        _5 = unsize(copy _4);
+        _0 = keep(move _5) -> bb1;
+    }
+    bb1: {
+        StorageDead(_2);
+        return;
+    }
+}
+",
+    );
+}
+
+#[test]
+fn dyn_box_drop_uses_object_lifetime() {
+    // A Box<dyn + 'r>'s drop runs the vtable's drop, which can see 'r:
+    // dropping it after the borrowed local died is E0597 (rustc's "borrow
+    // might be used here, when `b` is dropped"); dropped first, fine. A
+    // `&dyn` holds nothing at its own drop.
+    case(
+        "
+drop struct Box { *mut T }
+fn box_new(T) -> Box<T>;
+fn boxed() -> () {
+    user _1: i32;
+    temp _2: &i32;
+    temp _3: Box<&i32>;
+    temp _4: *mut &i32;
+    temp _5: *mut dyn;
+    user _6: Box<dyn>;
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        _2 = &_1;                                     // ERR E0597
+        _3 = box_new(move _2) -> bb1;
+    }
+    bb1: {
+        _4 = copy _3.0;
+        _5 = unsize(move _4);
+        _6 = Box { move _5 };
+        StorageDead(_1);
+        drop(_6) -> bb2;
+    }
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+fn boxed_ok() -> () {
+    user _1: i32;
+    temp _2: &i32;
+    temp _3: Box<&i32>;
+    temp _4: *mut &i32;
+    temp _5: *mut dyn;
+    user _6: Box<dyn>;
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        _2 = &_1;
+        _3 = box_new(move _2) -> bb1;
+    }
+    bb1: {
+        _4 = copy _3.0;
+        _5 = unsize(move _4);
+        _6 = Box { move _5 };
+        drop(_6) -> bb2;
+    }
+    bb2: {
+        StorageDead(_1);
+        _0 = const ();
+        return;
+    }
+}
+fn by_ref() -> () {
+    user _1: i32;
+    temp _2: &i32;
+    temp _3: &&i32;
+    user _4: &dyn;
+    bb0: {
+        StorageLive(_1);
+        _1 = const 1;
+        _2 = &_1;
+        _3 = &_2;
+        _4 = unsize(copy _3);
+        StorageDead(_1);
+        _0 = const ();
+        return;
+    }
+}
+",
+    );
+}

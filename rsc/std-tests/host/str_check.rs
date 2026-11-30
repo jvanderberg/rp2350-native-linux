@@ -130,6 +130,25 @@ fn main() {
             }
             n += 8;
         }
+        // G55: escape_default, as chars (with size_hint), Display and to_string's capacity
+        {
+            let mut a = StrExt::escape_default(s);
+            let mut b = s.escape_default();
+            loop {
+                let (lo, hi) = SIter::size_hint(&a);
+                assert_eq!((lo, o(hi)), b.size_hint(), "escape size_hint {:?}", s);
+                let (x, y) = (o(a.next()), b.next());
+                assert_eq!(x, y, "escape_default {:?}", s);
+                if x.is_none() {
+                    break;
+                }
+            }
+            let a = stdlite::string::ToString::to_string(&StrExt::escape_default(s));
+            let b = s.escape_default().to_string();
+            assert_eq!((a.as_str(), a.capacity()), (b.as_str(), b.capacity()));
+            assert_eq!(format!("[{}]", StrExt::escape_default(s)), format!("[{}]", s.escape_default()));
+            n += 3;
+        }
         // retain, by a few predicates (each char once, in order)
         for k in 0..4u32 {
             let keep = |c: char| match k {
