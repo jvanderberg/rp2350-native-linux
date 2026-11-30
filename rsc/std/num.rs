@@ -728,6 +728,47 @@ pub trait UnsignedExt: IntExt {
         }
         Some(Self::__rsc_from_raw(r + 1))
     }
+
+    /// G143: core's `self / rhs`, one more when there's a remainder (no
+    /// overflow: a remainder means `rhs` > 1). #[track_caller] as core's,
+    /// down to check_div's panic.
+    #[track_caller]
+    fn div_ceil(self, rhs: Self) -> Self {
+        let (a, b) = (self.__rsc_raw(), rhs.__rsc_raw());
+        check_div(a, b, Self::__rsc_shape(), false);
+        Self::__rsc_from_raw(if a % b > 0 { a / b + 1 } else { a / b })
+    }
+
+    /// G143: core's `match self % rhs { 0 => self, r => self + (rhs - r) }`,
+    /// its `%` and add panics (at std-lite's location: core's isn't
+    /// #[track_caller], so it reports its own).
+    fn next_multiple_of(self, rhs: Self) -> Self {
+        let (a, b, sh) = (self.__rsc_raw(), rhs.__rsc_raw(), Self::__rsc_shape());
+        check_div(a, b, sh, true);
+        let r = a % b;
+        if r == 0 {
+            return Self::__rsc_from_raw(a);
+        }
+        let (s, o) = arith(a, b - r, sh, 0);
+        if o {
+            panic!("attempt to add with overflow")
+        }
+        Self::__rsc_from_raw(s)
+    }
+
+    /// G143: None for a zero `rhs` or past MAX.
+    fn checked_next_multiple_of(self, rhs: Self) -> Option<Self> {
+        let (a, b, sh) = (self.__rsc_raw(), rhs.__rsc_raw(), Self::__rsc_shape());
+        if b == 0 {
+            return None;
+        }
+        let r = a % b;
+        if r == 0 {
+            return Some(Self::__rsc_from_raw(a));
+        }
+        let (s, o) = arith(a, b - r, sh, 0);
+        some_raw(!o, s)
+    }
 }
 
 /// core's one_less_than_next_power_of_two: 0 for 0 and 1, else every
