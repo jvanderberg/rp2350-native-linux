@@ -64,7 +64,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::codegen::elf::{Bind, Obj, Sec};
-use crate::codegen::layout::{Class, Layouts};
+use crate::codegen::layout::{Class, Layouts, NicheEnc};
 use crate::codegen::regalloc::{stmt_events, successors, term_events, Ev};
 #[cfg(all(feature = "v0", not(feature = "board")))]
 use crate::codegen::thumb::asm::{Asm, Label};
@@ -535,7 +535,7 @@ impl<'t> Cx<'t> {
     fn static_val(&mut self, t: TyId, v: &DataVal, off: u32, buf: &mut [u8], rels: &mut Vec<(u32, DataId)>) -> R<()> {
         let bad = || err("static value doesn't fit its type");
         let l = self.lay.of(self.tcx, t);
-        let (size, tag, fat) = (l.size, l.tag, l.class == Class::Pair);
+        let (size, fat) = (l.size, l.class == Class::Pair);
         let put = |buf: &mut [u8], at: u32, n: u32, bits: u64| -> R<()> {
             let dst = buf.get_mut(at as usize..(at + n) as usize).ok_or_else(bad)?;
             dst.copy_from_slice(&bits.to_le_bytes()[..n as usize]);
@@ -586,13 +586,11 @@ impl<'t> Cx<'t> {
                 Ok(())
             }
             DataVal::Variant(k, vs) => {
-                let TyKind::Adt(a, _) = *self.tcx.kind(t) else { return Err(bad()) };
-                let discr = self.tcx.adt(a).variants.get(*k as usize).ok_or_else(bad)?.discr;
-                if self.nfields(t, *k) != Some(vs.len()) {
+                if !matches!(self.tcx.kind(t), TyKind::Adt(..)) || self.nfields(t, *k) != Some(vs.len()) {
                     return Err(bad());
                 }
-                if let Some((ts, _)) = tag {
-                    put(buf, off, ts as u32, discr as u64)?;
+                if let Some((at, n, x)) = self.tag_write(t, *k)? {
+                    put(buf, off + at, n, x as u64)?;
                 }
                 for (i, x) in vs.iter().enumerate() {
                     let ft = self.field_ty(t, Some(*k), i as u32)?;
@@ -614,13 +612,12 @@ impl<'t> Cx<'t> {
         }
     }
 
-    /// `size_of::<t>()` or `align_of::<t>()`.
+    /// `size_of::<t>()`, `align_of::<t>()` or `is_copy::<t>()` (a bool).
     fn null_op(&mut self, op: NullOp, t: TyId) -> R<u32> {
         let l = self.lay.of(self.tcx, t);
-        if l.class == Class::Unsized {
-            return Err(err("size_of or align_of an unsized type"));
-        }
         Ok(match op {
+            NullOp::IsCopy => self.tcx.is_copy(t) as u32,
+            _ if l.class == Class::Unsized => return Err(err("size_of or align_of an unsized type")),
             NullOp::SizeOf => l.size,
             NullOp::AlignOf => l.align,
         })
@@ -628,12 +625,31 @@ impl<'t> Cx<'t> {
 
     fn field_off(&mut self, t: TyId, v: Option<u32>, n: u32) -> R<u32> {
         let l = self.lay.of(self.tcx, t);
-        let offs = if l.tag.is_some() {
+        let offs = if !l.variants.is_empty() {
             l.variants.get(v.unwrap_or(0) as usize)
         } else {
             Some(&l.fields)
         };
         offs.and_then(|o| o.get(n as usize)).copied().ok_or_else(|| err("field offset out of range"))
+    }
+
+    /// An enum's niche encoding (G57), if it has one.
+    pub fn enc(&mut self, t: TyId) -> Option<NicheEnc> {
+        self.lay.of(self.tcx, t).enc
+    }
+
+    /// What variant `v` of `t` stores to say so: (offset, size, value) of
+    /// its tag, or of its niche (G57); None when nothing (no tag, or the
+    /// dataful variant).
+    #[inline(never)]
+    pub fn tag_write(&mut self, t: TyId, v: u32) -> R<Option<(u32, u32, u32)>> {
+        let l = self.lay.of(self.tcx, t);
+        if let Some(e) = l.enc {
+            return Ok(e.val(v).map(|x| (e.at.off, e.at.size as u32, x)));
+        }
+        let (Some((ts, _)), TyKind::Adt(a, _)) = (l.tag, self.tcx.kind(t)) else { return Ok(None) };
+        let d = self.tcx.adt(*a).variants.get(v as usize).ok_or_else(|| err("variant out of range"))?.discr;
+        Ok(Some((0, ts as u32, d as u32)))
     }
 }
 
@@ -1260,16 +1276,9 @@ impl<'c, 't> Fx<'c, 't> {
 
     /// Write variant v's tag at b+o (b is not r0).
     fn set_discr(&mut self, t: TyId, v: u32, b: Reg, o: i32) -> R<()> {
-        let l = self.l(t);
-        if let Some((ts, _)) = l.tag {
-            let d = match self.cx.tcx.kind(t) {
-                TyKind::Adt(a, _) => {
-                    self.cx.tcx.adt(*a).variants.get(v as usize).ok_or_else(|| err("variant out of range"))?.discr
-                }
-                _ => return Err(err("SetDiscriminant of a non-enum")),
-            };
-            self.a.mov32(ANY, R0, d as u32);
-            self.st(Self::scalar_mem(ts as u32, false), R0, b, o);
+        if let Some((at, n, x)) = self.cx.tag_write(t, v)? {
+            self.a.mov32(ANY, R0, x);
+            self.st(Self::scalar_mem(n, false), R0, b, o + at as i32);
         }
         Ok(())
     }
@@ -1493,6 +1502,19 @@ impl<'c, 't> Fx<'c, 't> {
     fn discriminant(&mut self, q: &Place, rd: Reg) -> R<()> {
         let (b, o, t) = self.addr_of(q, R0)?;
         let l = self.l(t);
+        if let Some(e) = self.cx.enc(t) {
+            // rel = x - start; rd = rel < count ? first + rel : dataful
+            self.ld(Self::scalar_mem(e.at.size as u32, false), rd, b, o + e.at.off as i32);
+            self.add_imm(rd, rd, e.at.start.wrapping_neg() as i32);
+            if !self.a.cmp(rd, Op2::Imm(e.at.count)) {
+                self.a.mov32(ANY, LR, e.at.count);
+                self.a.cmp(rd, Op2::r(LR));
+            }
+            self.a.it(Cond::Lo, &[false]);
+            self.a.dp(Dp::Add, ANY, rd, rd, Op2::Imm(e.first));
+            self.a.mov(ANY, rd, Op2::Imm(e.dataful));
+            return Ok(());
+        }
         match l.tag {
             Some((ts, signed)) => self.ld(Self::scalar_mem(ts as u32, signed), rd, b, o),
             None => {

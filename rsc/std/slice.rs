@@ -10,7 +10,7 @@ use super::option::Option::{self, None, Some};
 use super::result::Result::{self, Err, Ok};
 use super::cmp::{Ord, Ordering, PartialEq, PartialOrd};
 use super::vec::Vec;
-use super::iter::{Range, RangeInclusive};
+use super::iter::{Range, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive};
 use super::borrow::Borrow;
 use super::string::String;
 
@@ -231,6 +231,49 @@ pub trait SliceExt<T> {
     fn sort_unstable_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, f: F) {
         SliceExt::sort_by_key(self.__rsc_m(), f)
     }
+
+    /// G97: core 1.97's search (halving `size`, `base` moving unless
+    /// Greater): `f`'s calls on the same elements, in the same order.
+    fn binary_search_by<'a, F: FnMut(&'a T) -> Ordering>(&'a self, mut f: F) -> Result<usize, usize>
+    where
+        T: 'a,
+    {
+        let s = self.__rsc_s();
+        let mut size = s.len();
+        if size == 0 {
+            return Err(0);
+        }
+        let mut base = 0;
+        while size > 1 {
+            let half = size / 2;
+            let mid = base + half;
+            if f(&s[mid]) != Ordering::Greater {
+                base = mid;
+            }
+            size -= half;
+        }
+        match f(&s[base]) {
+            Ordering::Equal => Ok(base),
+            Ordering::Less => Err(base + 1),
+            Ordering::Greater => Err(base),
+        }
+    }
+
+    fn binary_search_by_key<'a, B: Ord, F: FnMut(&'a T) -> B>(&'a self, b: &B, mut f: F) -> Result<usize, usize>
+    where
+        T: 'a,
+    {
+        SliceExt::binary_search_by(self.__rsc_s(), |k: &'a T| Ord::cmp(&f(k), b))
+    }
+
+    /// core's: the first index where `pred` is false, by binary_search_by.
+    fn partition_point<P: FnMut(&T) -> bool>(&self, mut pred: P) -> usize {
+        let r = SliceExt::binary_search_by(self.__rsc_s(), |x: &T| if pred(x) { Ordering::Less } else { Ordering::Greater });
+        match r {
+            Ok(i) => i,
+            Err(i) => i,
+        }
+    }
 }
 
 impl<T> SliceExt<T> for [T] {
@@ -319,7 +362,7 @@ impl<'a, T> Clone for Iter<'a, T> {
 impl<'a, T> Iterator for Iter<'a, T> {
     type Item = &'a T;
     fn __rsc_spec() -> u8 {
-        3
+        7
     }
     fn next(&mut self) -> Option<&'a T> {
         let r = self.ptr;
@@ -406,7 +449,7 @@ impl<'a, T> IterMut<'a, T> {
 impl<'a, T> Iterator for IterMut<'a, T> {
     type Item = &'a mut T;
     fn __rsc_spec() -> u8 {
-        3
+        7
     }
     fn next(&mut self) -> Option<&'a mut T> {
         let r = self.ptr;
@@ -489,7 +532,7 @@ impl<'a, T> IntoIterator for &'a mut [T] {
 // ---- G60: get and get_mut by an index or a range ----
 
 /// core's SliceIndex (`get`/`get_mut`'s argument): a usize, a Range or a
-/// RangeInclusive of usize (the other ranges come with G71).
+/// RangeInclusive of usize, and G71's other ranges.
 pub trait SliceIndex<S: ?Sized> {
     type Output: ?Sized;
     fn get(self, s: &S) -> Option<&Self::Output>;
@@ -542,10 +585,53 @@ impl<T> SliceIndex<[T]> for RangeInclusive<usize> {
     }
 }
 
+// G71: the other ranges, as core's (each its Range's get).
+impl<T> SliceIndex<[T]> for RangeFrom<usize> {
+    type Output = [T];
+    fn get(self, s: &[T]) -> Option<&[T]> {
+        let n = s.len();
+        Range { start: self.start, end: n }.get(s)
+    }
+    fn get_mut(self, s: &mut [T]) -> Option<&mut [T]> {
+        let n = s.len();
+        Range { start: self.start, end: n }.get_mut(s)
+    }
+}
+
+impl<T> SliceIndex<[T]> for RangeTo<usize> {
+    type Output = [T];
+    fn get(self, s: &[T]) -> Option<&[T]> {
+        Range { start: 0, end: self.end }.get(s)
+    }
+    fn get_mut(self, s: &mut [T]) -> Option<&mut [T]> {
+        Range { start: 0, end: self.end }.get_mut(s)
+    }
+}
+
+impl<T> SliceIndex<[T]> for RangeFull {
+    type Output = [T];
+    fn get(self, s: &[T]) -> Option<&[T]> {
+        Some(s)
+    }
+    fn get_mut(self, s: &mut [T]) -> Option<&mut [T]> {
+        Some(s)
+    }
+}
+
+impl<T> SliceIndex<[T]> for RangeToInclusive<usize> {
+    type Output = [T];
+    fn get(self, s: &[T]) -> Option<&[T]> {
+        RangeInclusive::new(0, self.end).get(s)
+    }
+    fn get_mut(self, s: &mut [T]) -> Option<&mut [T]> {
+        RangeInclusive::new(0, self.end).get_mut(s)
+    }
+}
+
 // ---- G60: chunks, chunks_mut, chunks_exact, rchunks, windows ----
 //
 // core's: the same items, size_hint, nth, last and back end (each one
-// O(1)), TrustedLen and TrustedRandomAccess (`__rsc_spec` 3).
+// O(1)), TrustedLen and both TrustedRandomAccess kinds (`__rsc_spec` 7).
 
 /// The chunks in `len` items (core's `div_ceil`).
 fn n_chunks(len: usize, size: usize) -> usize {
@@ -567,7 +653,7 @@ impl<'a, T> Clone for Chunks<'a, T> {
 impl<'a, T> Iterator for Chunks<'a, T> {
     type Item = &'a [T];
     fn __rsc_spec() -> u8 {
-        3
+        7
     }
     fn next(&mut self) -> Option<&'a [T]> {
         let v = self.v;
@@ -656,7 +742,7 @@ impl<'a, T> ChunksMut<'a, T> {
 impl<'a, T> Iterator for ChunksMut<'a, T> {
     type Item = &'a mut [T];
     fn __rsc_spec() -> u8 {
-        3
+        7
     }
     fn next(&mut self) -> Option<&'a mut [T]> {
         if self.len == 0 {
@@ -751,7 +837,7 @@ impl<'a, T> Clone for ChunksExact<'a, T> {
 impl<'a, T> Iterator for ChunksExact<'a, T> {
     type Item = &'a [T];
     fn __rsc_spec() -> u8 {
-        3
+        7
     }
     fn next(&mut self) -> Option<&'a [T]> {
         let v = self.v;
@@ -827,7 +913,7 @@ impl<'a, T> Clone for RChunks<'a, T> {
 impl<'a, T> Iterator for RChunks<'a, T> {
     type Item = &'a [T];
     fn __rsc_spec() -> u8 {
-        3
+        7
     }
     fn next(&mut self) -> Option<&'a [T]> {
         let v = self.v;
@@ -914,7 +1000,7 @@ impl<'a, T> Clone for Windows<'a, T> {
 impl<'a, T> Iterator for Windows<'a, T> {
     type Item = &'a [T];
     fn __rsc_spec() -> u8 {
-        3
+        7
     }
     fn next(&mut self) -> Option<&'a [T]> {
         let v = self.v;
@@ -1301,5 +1387,19 @@ impl<T: Ord> SliceOrdExt<T> for [T] {
             Ordering::Less => Err(base + 1),
             Ordering::Greater => Err(base),
         }
+    }
+}
+
+// ---- G70: AsRef and AsMut (core's for [T]; [T; N]'s wait on G3) ----
+
+impl<T> super::convert::AsRef<[T]> for [T] {
+    fn as_ref(&self) -> &[T] {
+        self
+    }
+}
+
+impl<T> super::convert::AsMut<[T]> for [T] {
+    fn as_mut(&mut self) -> &mut [T] {
+        self
     }
 }

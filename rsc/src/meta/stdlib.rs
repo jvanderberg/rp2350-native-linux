@@ -41,6 +41,16 @@ impl SemaRecords {
     pub fn read(&self, off: u32, len: u32) -> R<Vec<u8>> {
         self.0.borrow_mut().read_in(super::Sec::Sema, off, len)
     }
+    /// The section's length.
+    pub fn len(&self) -> u32 {
+        self.0.borrow_mut().sec_len(super::Sec::Sema)
+    }
+}
+
+impl super::leb::Fill for SemaRecords {
+    fn fill(&self, off: u32, len: u32) -> R<Vec<u8>> {
+        self.read(off, len)
+    }
 }
 
 /// std's files' line tables, read one at a time when a location is asked.

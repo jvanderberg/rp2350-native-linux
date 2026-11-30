@@ -260,14 +260,18 @@ impl Sema {
                 _ => None,
             }
         };
-        for (m, n) in [(&b"boxed"[..], &b"Box"[..]), (b"vec", b"Vec"), (b"string", b"String")] {
+        for (m, n) in [(&b"boxed"[..], &b"Box"[..]), (b"vec", b"Vec"), (b"string", b"String"), (b"rc", b"Rc")] {
             if let Some(Def::Adt(a)) = item(self, m, n, Ns::Type) {
                 match m {
                     b"boxed" => {
                         self.lang_box = Some(a);
                         self.tcx.lang.boxed = Some(a);
                     }
-                    b"vec" => self.lang_vec = Some(a),
+                    b"vec" => {
+                        self.lang_vec = Some(a);
+                        self.tcx.lang.vec = Some(a);
+                    }
+                    b"rc" => self.tcx.lang.rc = Some(a),
                     _ => self.lang_string = Some(a),
                 }
             }
@@ -291,7 +295,7 @@ impl Sema {
         self.define(proc_sc, s, Ns::Value, Def::Exit, f, sp);
         // fmt
         let p = self.p;
-        let fa = self.synthetic_struct(b"rs_formatter", &[(b"out", p.ptr_m), (b"spec", p.ptr_c)]);
+        let fa = self.synthetic_struct(b"Formatter", &[(b"out", p.ptr_m), (b"spec", p.ptr_c)]);
         self.formatter = Some(fa);
         let s = self.sy.intern(b"Formatter");
         self.define(fmt_sc, s, Ns::Type, Def::Adt(fa), f, sp);
@@ -3301,7 +3305,8 @@ impl Sema {
                 }
                 _ => self.lt_fill(ty, cx, file, sp),
             },
-            // its `+ 'a`, else `'static` (`Box<dyn Tr>`)
+            // its `+ 'a`, else `'static` (`Box<dyn Tr>`); in a body (G126,
+            // 3.4.8): inferred, as rustc's in an expression's type
             ast::TyKind::TraitObject(bs) if matches!(self.kind(ty), TyKind::Dyn(..)) => {
                 let lt = ast.list(bs).iter().find_map(|b| match *b {
                     ast::Bound::Lifetime(l) => Some(l),
@@ -3310,7 +3315,7 @@ impl Sema {
                 if lt.is_some() {
                     self.lt_slot(cx, lt, file, sp);
                 } else {
-                    cx.refs.push(0);
+                    cx.refs.push(if let LtMode::Ascribe = cx.mode { u32::MAX } else { 0 });
                 }
             }
             ast::TyKind::Ptr(_, x) => match *self.kind(ty) {

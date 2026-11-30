@@ -4640,6 +4640,12 @@ fn unborrowed_temp_markers_dont_matter() {
                             _ => {}
                         }
                     }
+                    // A drop isn't a liveness event: a StorageDead after the
+                    // last use would come before it (`let _ = { .. Box<dyn>
+                    // }`'s temp, dropped in a later block).
+                    if let crate::ir::TermKind::Drop { place, .. } = &blk.term.kind {
+                        skip[place.local.0 as usize] = true;
+                    }
                 }
                 let cfg = dataflow::Cfg::new(b);
                 let map: Vec<u32> = (0..n as u32).collect();

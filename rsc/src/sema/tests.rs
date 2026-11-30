@@ -172,6 +172,34 @@ fn rs_user_main() -> i32 {
     assert_eq!(got, want, "got:\n{}", got);
 }
 
+/// G120: an impl whose bound fails at the known trait arguments is no
+/// candidate for a projection (core's blanket TryFrom beside `i8:
+/// TryFrom<u8>`; a user crate can't write the pair, rustc's E0119).
+#[test]
+fn projection_prunes_failing_blanket() {
+    let src = "trait Tf<T>: Sized { type E; fn tf(v: T) -> Result<Self, Self::E>; }
+        impl<T, U: Into<T>> Tf<U> for T { type E = (); fn tf(v: U) -> Result<T, ()> { Ok(v.into()) } }
+        impl Tf<u8> for i8 { type E = u32; fn tf(v: u8) -> Result<i8, u32> { if v < 128 { Ok(v as i8) } else { Err(v as u32) } } }
+        fn main() { let a = i8::tf(200u8); let b: Result<i8, u32> = a; let c = u32::tf(7u8); let d: Result<u32, ()> = c; let _ = (b, d); }";
+    let (c, d) = run(src);
+    assert!(c.is_some(), "{}", show(&d));
+}
+
+/// G122: unsizing a type with an inference variable in it to a dyn: no
+/// panic; without the impl, E0277.
+#[test]
+fn dyn_unsize_infer_var() {
+    let src = "trait Sh { fn a(&self) -> i64; } struct Wr<T> { v: T } fn main() { let w = Wr { v: 3i32 }; let d: &dyn Sh = &w; let _ = (d.a(), w.v); }";
+    assert_eq!(codes(src), ["E0277"]);
+}
+
+/// G112: diagnostics name the formatter `Formatter`, not rsrt.h's `rs_formatter`.
+#[test]
+fn formatter_named_in_diagnostics() {
+    let (_, d) = run("use std::fmt; struct P; impl fmt::Display for P { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.nope() } } fn main() {}");
+    assert!(d.len() == 1 && d[0].msg.contains("`&mut Formatter`"), "{}", show(&d));
+}
+
 #[test]
 fn errors_have_codes() {
     assert_eq!(codes("fn main() { let x: i32 = true; }"), ["E0308"]);
@@ -243,7 +271,7 @@ fn main() { println!(\"{} {:?} {:>4}\", P(1), P(2), P(3)); }";
     assert_eq!(codes(&with("struct S; impl Clone for S { fn clone(&self) -> S { S } }")), Vec::<String>::new());
     assert_eq!(codes(&with("struct S; impl PartialOrd for S {}")), ["E0046", "E0277"]);
     assert_eq!(codes(&with("fn f(x: i32) { write!(x, \"a\"); }")), ["-"]);
-    assert_eq!(codes("use std::collections::BTreeMap; fn main() {}"), ["-"]);
+    assert_eq!(codes("use std::collections::LinkedList; fn main() {}"), ["-"]);
     assert_eq!(codes("use std::collections::HashMap; fn main() {}"), Vec::<String>::new());
     assert_eq!(codes("struct S; fn main() { println!(\"{}\", S); }"), ["E0277"]);
     assert_eq!(codes("fn main() { std::process::exit(0); }"), Vec::<String>::new());
@@ -895,7 +923,7 @@ fn std_refs_have_bodies() {
         let c = c.unwrap_or_else(|| panic!("{name}:\n{}", show(&d)));
         let have: std::collections::BTreeSet<FnId> = c.bodies.iter().map(|b| b.func).collect();
         let mut refs: Vec<FnId> = Vec::new();
-        let mut op = |o: &Operand, refs: &mut Vec<FnId>| {
+        let op = |o: &Operand, refs: &mut Vec<FnId>| {
             if let Operand::Const(k) = o {
                 if let ConstKind::FnAddr(f) | ConstKind::GenericFnAddr(f, _) = k.kind {
                     refs.push(f);
@@ -2027,8 +2055,8 @@ fn intrs_by_discriminant() {
         assert_eq!(k as usize, i, "{:?}", k);
         let last = match k {
             SizeOf | AlignOf | Forget | PtrRead | PtrWrite | PtrAdd | SliceFromRawParts | SliceFromRawPartsMut | StrFromUtf8Unchecked | CharFromU32Unchecked | Alloc | Realloc | Dealloc | PanicStr | PanicBounds | PanicUnwrapNone | PanicUnwrapErr | PanicUnwrapErrOk | PanicExpectErr => false,
-            Read | WriteFd | Open | Close | Unlink | StdinFill | StdinConsume | StdoutWrite | StdoutTryFlush | StderrWrite | ArgsLen | Arg | Strerror => false,
-            Getenv => true,
+            Read | WriteFd | Open | Close | Unlink | StdinFill | StdinConsume | StdoutWrite | StdoutTryFlush | StderrWrite | ArgsLen | Arg | Strerror | Getenv => false,
+            IsCopy => true,
         };
         assert_eq!(last, i == INTRS.len() - 1, "{:?}", k);
     }
@@ -2181,6 +2209,40 @@ fn sys_intrinsics() {
     for (sym, n) in [("rs_arg", 2), ("rs_read", 3), ("rs_close", 1), ("rs_stdin_consume", 1), ("rs_args_len", 0)] {
         assert!(called.iter().any(|x| x.0 == sym && x.1 == n), "{sym}: {called:?}");
     }
+}
+
+/// Plan 3.5.2 (G125): `is_copy::<T>()` is `NullaryOp(IsCopy, T)`, which
+/// codegen answers with `Tcx::is_copy`; each instance of a generic body has
+/// its T substituted (`T`: the generic body itself).
+#[test]
+fn is_copy_intrinsic() {
+    let src = "struct P(u8);\n#[derive(Clone, Copy)] struct Q(u8);\nstruct W<T>(T);\nfn f<T>(x: T) -> bool { let _y = x; std::intrinsics::is_copy::<T>() }\nfn main() { let _ = (f(P(1)), f(Q(1)), f(W(Q(1))), f((Q(1), 2u8)), f((Q(1), P(1))), std::intrinsics::is_copy::<(u8, char)>(), std::intrinsics::is_copy::<P>()); }";
+    let (c, d) = run(src);
+    assert!(d.is_empty(), "{}", show(&d));
+    let c = c.unwrap();
+    let mut got = Vec::new();
+    for b in c.bodies.iter() {
+        let consts: Vec<u64> = b.blocks.iter().flat_map(|bl| bl.stmts.iter()).filter_map(|s| match &s.kind {
+            crate::ir::StmtKind::Assign(_, crate::ir::Rvalue::NullaryOp(crate::ir::NullOp::IsCopy, t)) if !crate::sema::traits::any_param(&c.tcx, *t, &|_| true) => Some(c.tcx.is_copy(*t) as u64),
+            _ => None,
+        }).collect();
+        let adt = |t: TyId| match c.tcx.kind(t) {
+            TyKind::Adt(a, xs) => c.sy.str(c.tcx.adts[a.0 as usize].name).to_string() + if xs.is_empty() { "" } else { "<Q>" },
+            TyKind::Param(_) => "T".to_string(),
+            _ => "u8".to_string(),
+        };
+        match (b.arg_count, c.sy.str(c.tcx.func(b.func).name)) {
+            (0, "main") => got.push(("main".to_string(), consts)),
+            (1, "f") => got.push((match c.tcx.kind(b.locals[1].ty) {
+                TyKind::Tuple(xs) => std::format!("({}, {})", adt(xs[0]), adt(xs[1])),
+                _ => adt(b.locals[1].ty),
+            }, consts)),
+            _ => {}
+        }
+    }
+    got.sort();
+    let want: Vec<(String, Vec<u64>)> = [("(Q, P)", &[0][..]), ("(Q, u8)", &[1]), ("P", &[0]), ("Q", &[1]), ("T", &[]), ("W<Q>", &[0]), ("main", &[1, 0])].iter().map(|(n, v)| (n.to_string(), v.to_vec())).collect();
+    assert_eq!(got, want);
 }
 
 /// Iterator and IntoIterator types for contract 3.2's tests (std's traits).

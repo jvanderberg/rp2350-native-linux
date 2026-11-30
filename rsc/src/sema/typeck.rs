@@ -294,6 +294,9 @@ pub struct Ck<'a> {
     func: FnId,
     /// Inside a closure's body (`break` there: E0267).
     in_closure: bool,
+    /// G124: a call's lone closure argument's hint, the expected ADT's first
+    /// argument (`Box<dyn Fn*(..)>`'s dyn: rustc deduces through the coercion)
+    dyn_hint: Option<TyId>,
 }
 
 /// Whether `e` is a place expression (assignable, borrowable in place).
@@ -488,6 +491,7 @@ impl<'a> Ck<'a> {
             own_trait,
             func: f,
             in_closure: false,
+            dyn_hint: None,
         }
     }
 
@@ -837,6 +841,9 @@ impl<'a> Ck<'a> {
             }
             return x != y;
         }
+        // (G122: its variables resolved first, `Wr<?T>` with ?T := i32:
+        // Sema's walks read the type table, which holds no variables)
+        let x = if self.inf.has_vars(&self.s.tcx, x) { x } else { self.inf.resolve(&mut self.s.tcx, x, x) };
         let known = !self.inf.has_vars(&self.s.tcx, x) && !self.s.mentions_pending(x);
         if !known || self.s.select(x, tr, &args, &self.env, self.copy).is_none() {
             // (E0277 then, unless a deref coercion may apply)
@@ -1551,6 +1558,16 @@ impl<'a> Ck<'a> {
                         let n = self.s.adtinfo[a.0 as usize].params as usize;
                         self.angle_types(ga, n, segs[k - 2].sp).map(|args| self.adt_ty(a, args))
                     }
+                    // G119: a trait's own (`Get::<u8>::get(&w)`), after Self
+                    (Some(ga), _) => {
+                        if let Some(&(tr, _)) = self.s.trait_decls.get(&f) {
+                            let n = self.s.traits[tr as usize].declared as usize;
+                            for (i, t) in self.angle_types_upto(ga, n, segs[k - 2].sp).unwrap_or_default().into_iter().enumerate() {
+                                self.unify(vars[1 + i], t);
+                            }
+                        }
+                        None
+                    }
                     _ => None,
                 }
             };
@@ -1936,7 +1953,8 @@ impl<'a> Ck<'a> {
         // beside a type's own, or beside a parameter's bound)
         if !self.inf.has_vars(&self.s.tcx, t) {
             let t = self.inf.resolve(&mut self.s.tcx, t, t);
-            v.retain(|&i| !self.s.impl_fails(i, t, &self.env, self.copy));
+            let known: Vec<Option<TyId>> = args.iter().map(|&a| (!self.inf.has_vars(&self.s.tcx, a)).then(|| self.inf.resolve(&mut self.s.tcx, a, a))).collect();
+            v.retain(|&i| !self.s.impl_fails_at(i, t, &known, &self.env, self.copy));
         } else if !is_var(self.sh(t)) {
             // `Vec<{integer}>`: a blanket `impl<I: Iterator> .. for I`
             // can't apply when no impl of its bound's trait may be for
@@ -1946,10 +1964,28 @@ impl<'a> Ck<'a> {
         v
     }
 
+    /// Whether impl `i` surely doesn't apply to inferred `t`: a bound on a
+    /// parameter its self type binds to a known head may not hold (a
+    /// blanket's, or G121's `impl AsRef<U> for &mut T where T: AsRef<U>`
+    /// at `&mut Option<{integer}>`; only those shapes: `may_hold` doesn't
+    /// know every compiler-known impl, derive(Hash)'s, of an ADT's bound).
     fn blanket_fails(&self, i: usize, t: TyId) -> bool {
         let im = &self.s.impls[i];
-        let TyKind::Param(p) = *self.s.tcx.kind(im.self_ty) else { return false };
-        im.bounds.iter().any(|b| *self.s.tcx.kind(b.ty) == TyKind::Param(p) && !self.may_hold(b.tr, t, 2))
+        let inner = match *self.s.tcx.kind(im.self_ty) {
+            TyKind::Ref(_, x) | TyKind::RawPtr(_, x) => x,
+            _ => im.self_ty,
+        };
+        if !matches!(self.s.tcx.kind(inner), TyKind::Param(_)) {
+            return false;
+        }
+        let mut binds = alloc::vec![None; im.generics as usize];
+        if !self.may_bind(im.self_ty, t, &mut binds) {
+            return false;
+        }
+        im.bounds.iter().any(|b| match *self.s.tcx.kind(b.ty) {
+            TyKind::Param(p) => binds.get(p as usize).copied().flatten().is_some_and(|x| !is_var(self.sh(x)) && !self.may_hold(b.tr, x, 2)),
+            _ => false,
+        })
     }
 
     /// Whether `t: tr` may hold (an inferred `t`): a builtin or a bound
@@ -2282,7 +2318,14 @@ impl<'a> Ck<'a> {
                     _ => Vec::new(),
                 };
                 let (ps, r) = self.sig_of(fid, &targs);
+                // G124: `Box::new(|x| ..)` (an Rc's too) at an expected
+                // `Box<dyn Fn*(..)>`: the dyn, for the closure's signature
+                self.dyn_hint = match (&args[..], exp.and_then(|x| self.kind_of(x))) {
+                    ([a], Some(TyKind::Adt(_, xs))) if matches!(self.ast[self.peel(*a)].kind, ExprKind::Closure(_)) => xs.first().copied(),
+                    _ => None,
+                };
                 self.args(e, &ps, &args, "function");
+                self.dyn_hint = None;
                 return r;
             }
             Res::Ctor(a, v) => {
@@ -2353,6 +2396,15 @@ impl<'a> Ck<'a> {
                     sig.get_or_insert_with(|| o.3.clone());
                     kind = Some(kind.map_or(k, |j| if (j as u8) < k as u8 { j } else { k }));
                 }
+            }
+        }
+        // G124: an expected `dyn Fn*(A) -> R`'s (`&|x| ..` at `&dyn Fn(i64)
+        // -> i64`; `Box::new(|x| ..)` at a Box of one, its hint)
+        let exp = exp.filter(|&x| !is_var(self.sh(x))).or_else(|| self.dyn_hint.take()).or(exp);
+        if let Some(TyKind::Dyn(tr, a)) = exp.and_then(|x| self.kind_of(x)) {
+            if let Some(k) = self.s.fn_kind(tr) {
+                sig = Some(a);
+                kind = Some(k);
             }
         }
         // G80: an expected fn pointer's (rustc's deduce_sig_from_fn_ptr)
@@ -3064,6 +3116,12 @@ impl<'a> Ck<'a> {
         };
         self.t.res[e.index()] = Res::Ctor(a, v);
         let (t, args) = self.adt_new(sp, a);
+        // G117: `P::<Vec<u8>> { .. }`'s written arguments (G6's hidden ones
+        // follow from them)
+        let n = self.s.adtinfo[a.0 as usize].params as usize;
+        for (x, y) in self.path_type_args(path, n).unwrap_or_default().into_iter().zip(args.clone()) {
+            self.unify(x, y);
+        }
         let nf = self.s.tcx.adt(a).variants[v as usize].fields.len();
         let mut seen = alloc::vec![false; nf];
         for f in self.ast.list(fields).to_vec() {
@@ -4324,7 +4382,16 @@ impl<'a> Ck<'a> {
             let known_st = (!self.inf.has_vars(&self.s.tcx, st)).then(|| self.inf.resolve(&mut self.s.tcx, st, st));
             let mut hit = false;
             for k in 0..self.s.impls.len() {
-                if self.s.impls[k].tr == tr && self.may_match(self.s.impls[k].self_ty, st) && !known_st.is_some_and(|t| self.s.impl_fails(k, t, &self.env, self.copy)) {
+                if self.s.impls[k].tr != tr || !self.may_match(self.s.impls[k].self_ty, st) {
+                    continue;
+                }
+                // (or an inferred one's: G121, a trait's `as_ref` beside
+                // Option's own at `&mut Option<{integer}>`)
+                let fails = match known_st {
+                    Some(t) => self.s.impl_fails(k, t, &self.env, self.copy),
+                    None => !is_var(self.sh(st)) && self.blanket_fails(k, st),
+                };
+                if !fails {
                     hit = true;
                     break;
                 }

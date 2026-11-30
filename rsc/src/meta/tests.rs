@@ -625,7 +625,7 @@ fn rmeta_static_data() {
 /// DIGEST; a change to irb's programs updates DIGEST alone.
 #[test]
 fn format_pinned() {
-    const DIGEST: u64 = 0x84f4_51eb_fbfe_ab9d;
+    const DIGEST: u64 = 0xa136_5f17_31e6_2454;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut n = 0;
     for p in crate::codegen::test_programs() {
@@ -641,7 +641,7 @@ fn format_pinned() {
         n += 1;
     }
     assert!(n > 10);
-    assert_eq!((rmeta::FORMAT, h), (14, DIGEST), "the .rmeta encoding changed: bump FORMAT (and DIGEST)");
+    assert_eq!((rmeta::FORMAT, h), (17, DIGEST), "the .rmeta encoding changed: bump FORMAT (and DIGEST)");
 }
 
 /// The closure table (M6, contract 3.1.8): codegen's closures program

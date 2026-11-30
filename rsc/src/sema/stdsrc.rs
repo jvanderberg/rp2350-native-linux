@@ -118,7 +118,10 @@ pub trait Default {
 /// `std::convert`: compiler-bound. Into is From's (the blanket impl);
 /// From is reflexive, and compiler-known for the lossless scalar
 /// conversions (`u32: From<u8>`, `f64: From<i32>`, `u32: From<char>`, ..):
-/// `rs.from.N`, a cast.
+/// `rs.from.N`, a cast. G70's AsRef and AsMut (core's, with the
+/// forwarding impls for references; std-lite has the impls for its
+/// types); G85's Infallible, TryFrom and TryInto with core's blanket
+/// impls (std-lite has the integer and char ones).
 const CONVERT_SRC: &[u8] = b"
 pub trait From<T> {
     fn from(value: T) -> Self;
@@ -134,6 +137,49 @@ impl<T, U: From<T>> Into<U> for T {
 impl<T> From<T> for T {
     fn from(t: T) -> T {
         t
+    }
+}
+pub trait AsRef<T: ?Sized> {
+    fn as_ref(&self) -> &T;
+}
+pub trait AsMut<T: ?Sized> {
+    fn as_mut(&mut self) -> &mut T;
+}
+impl<T: ?Sized + AsRef<U>, U: ?Sized> AsRef<U> for &T {
+    fn as_ref(&self) -> &U {
+        <T as AsRef<U>>::as_ref(*self)
+    }
+}
+impl<T: ?Sized + AsRef<U>, U: ?Sized> AsRef<U> for &mut T {
+    fn as_ref(&self) -> &U {
+        <T as AsRef<U>>::as_ref(*self)
+    }
+}
+impl<T: ?Sized + AsMut<U>, U: ?Sized> AsMut<U> for &mut T {
+    fn as_mut(&mut self) -> &mut U {
+        <T as AsMut<U>>::as_mut(*self)
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Infallible {}
+pub trait TryFrom<T>: Sized {
+    type Error;
+    fn try_from(value: T) -> Result<Self, Self::Error>;
+}
+pub trait TryInto<T>: Sized {
+    type Error;
+    fn try_into(self) -> Result<T, Self::Error>;
+}
+impl<T, U: TryFrom<T>> TryInto<U> for T {
+    type Error = U::Error;
+    fn try_into(self) -> Result<U, U::Error> {
+        U::try_from(self)
+    }
+}
+impl<T, U: Into<T>> TryFrom<U> for T {
+    type Error = Infallible;
+    fn try_from(value: U) -> Result<T, Infallible> {
+        Ok(U::into(value))
     }
 }
 ";
@@ -444,6 +490,7 @@ pub fn rs_args_len() -> usize { loop {} }
 pub unsafe fn rs_arg(i: usize, len: *mut usize) -> *const u8 { loop {} }
 pub unsafe fn rs_strerror(code: i32, len: *mut usize) -> *const u8 { loop {} }
 pub unsafe fn rs_getenv(name: *const u8, len: usize, out: *mut *const u8) -> isize { loop {} }
+pub fn is_copy<T>() -> bool { loop {} }
 ";
 
 /// The intrinsics from `Intr::Read` on (contract 3.5.2): each a call of
@@ -489,14 +536,15 @@ pub enum Intr {
     Arg,
     Strerror,
     Getenv,
+    IsCopy,
 }
 
 /// Every `Intr`, at its discriminant.
-pub static INTRS: [Intr; 33] = {
+pub static INTRS: [Intr; 34] = {
     use Intr::*;
     [
         SizeOf, AlignOf, Forget, PtrRead, PtrWrite, PtrAdd, SliceFromRawParts, SliceFromRawPartsMut, StrFromUtf8Unchecked, CharFromU32Unchecked, Alloc, Realloc, Dealloc, PanicStr, PanicBounds, PanicUnwrapNone, PanicUnwrapErr, PanicUnwrapErrOk, PanicExpectErr, Read, WriteFd, Open, Close, Unlink, StdinFill,
-        StdinConsume, StdoutWrite, StdoutTryFlush, StderrWrite, ArgsLen, Arg, Strerror, Getenv,
+        StdinConsume, StdoutWrite, StdoutTryFlush, StderrWrite, ArgsLen, Arg, Strerror, Getenv, IsCopy,
     ]
 };
 
@@ -505,6 +553,7 @@ pub fn intr_of(name: &[u8]) -> Option<Intr> {
     Some(match name {
         b"size_of" => Intr::SizeOf,
         b"align_of" => Intr::AlignOf,
+        b"is_copy" => Intr::IsCopy,
         b"forget" => Intr::Forget,
         b"ptr_read" => Intr::PtrRead,
         b"ptr_write" => Intr::PtrWrite,

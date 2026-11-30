@@ -30,9 +30,11 @@ pub trait Iterator {
 
     /// Not core's: what core's specializations know of the type. Bit 0
     /// (TL) is core's TrustedLen (size_hint's upper bound is exact), bit 1
-    /// (TRA) its TrustedRandomAccess. They pick Vec's capacity in
-    /// `collect` and `extend`, as in rustc. An iterator outside std has
-    /// neither.
+    /// (TRA) its TrustedRandomAccessNoCoerce (Zip's index path), bit 2
+    /// (TRAC) its TrustedRandomAccess proper (G123: Skip's and StepBy's
+    /// TrustedLen need it; vec::IntoIter of Copy items has TRA only).
+    /// They pick Vec's capacity in `collect` and `extend`, and Zip's
+    /// pulls, as in rustc. An iterator outside std has none.
     fn __rsc_spec() -> u8
     where
         Self: Sized,
@@ -727,8 +729,7 @@ pub trait Extend<A> {
     }
 }
 
-// (literals, not consts: std.rmeta has no consts yet, G14)
-// TL = 1, TRA = 2
+// __rsc_spec's bits, as literals: TL = 1, TRA = 2 (NoCoerce), TRAC = 4
 
 // ---- size_hint arithmetic (core's, saturating) ----
 
@@ -1077,10 +1078,12 @@ impl<T, A: DoubleEndedIterator<Item = T>, B: DoubleEndedIterator<Item = T>> Doub
 
 /// Stops at the first of the two to end (`a` is asked first, and its item
 /// dropped if `b` has none). core's specializations are mirrored through
-/// `__rsc_spec`: when both are TrustedRandomAccess, Zip goes by index up
-/// to the shorter's length, so the longer isn't asked past it (here, by
-/// stopping there: a TRA iterator's size_hint is exact); when both are
-/// TrustedLen, fold takes exactly the shorter's length of pairs.
+/// `__rsc_spec`: when both are TrustedRandomAccess proper (TRAC), next and
+/// next_back go by index up to the shorter's length, so the longer isn't
+/// asked past it (here, by stopping there: its size_hint is exact); when
+/// both are TrustedRandomAccessNoCoerce (TRA, G123: vec::IntoIter of
+/// Copy items is that only), fold does; when both are TrustedLen, fold
+/// takes exactly the shorter's length of pairs.
 #[derive(Clone)]
 pub struct Zip<A, B> {
     a: A,
@@ -1088,8 +1091,10 @@ pub struct Zip<A, B> {
 }
 
 impl<A: Iterator, B: Iterator> Zip<A, B> {
+    /// Both TrustedRandomAccess proper: next by index (core's third
+    /// ZipImpl; NoCoerce alone keeps the general next).
     fn tra(&self) -> bool {
-        A::__rsc_spec() & B::__rsc_spec() & 2 != 0
+        A::__rsc_spec() & B::__rsc_spec() & 4 != 0
     }
 
     /// The pairs left, for two TRA iterators.
@@ -1134,6 +1139,17 @@ impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> {
         let mut z = self;
         let mut f = f;
         let mut acc = init;
+        // core's NoCoerce ZipImpl: by index, the shorter's length of pairs
+        if A::__rsc_spec() & B::__rsc_spec() & 2 != 0 {
+            let n = min_usize(z.a.size_hint().0, z.b.size_hint().0);
+            for _ in 0..n {
+                match (z.a.next(), z.b.next()) {
+                    (Some(x), Some(y)) => acc = f(acc, (x, y)),
+                    _ => unreachable!(),
+                }
+            }
+            return acc;
+        }
         if A::__rsc_spec() & B::__rsc_spec() & 1 == 0 {
             while let Some(x) = z.next() {
                 acc = f(acc, x);
@@ -1164,7 +1180,7 @@ impl<A: DoubleEndedIterator + ExactSizeIterator, B: DoubleEndedIterator + ExactS
     fn next_back(&mut self) -> Option<(A::Item, B::Item)> {
         // (inline, not `self.tra()`/`self.left()`: with two bounds that
         // share Iterator, rsc can't use the inherent impl's, G29)
-        let tra = A::__rsc_spec() & B::__rsc_spec() & 2 != 0;
+        let tra = A::__rsc_spec() & B::__rsc_spec() & 4 != 0;
         if tra && min_usize(ExactSizeIterator::len(&self.a), ExactSizeIterator::len(&self.b)) == 0 {
             return None;
         }
@@ -1210,7 +1226,10 @@ pub struct Skip<I> {
 impl<I: Iterator> Iterator for Skip<I> {
     type Item = I::Item;
     fn __rsc_spec() -> u8 {
-        if I::__rsc_spec() & 2 != 0 { 3 } else { 0 }
+        // core's: TrustedLen over a TrustedRandomAccess; each TRA kind as
+        // its inner's
+        let s = I::__rsc_spec();
+        (if s & 4 != 0 { 1 } else { 0 }) | (s & 6)
     }
     fn next(&mut self) -> Option<I::Item> {
         if self.n > 0 {
@@ -1383,8 +1402,23 @@ impl<I: Iterator> Iterator for Take<I> {
         self.n -= advanced;
         n - advanced
     }
+    /// core's SpecTake over a TrustedRandomAccess proper (G130): exactly
+    /// min(n, size) items, by index there, so the inner is never asked
+    /// past them (a Skip past its end runs no skipped prefix; a Zip's
+    /// longer side makes no extra item).
     fn fold<Acc, G: FnMut(Acc, I::Item) -> Acc>(self, init: Acc, g: G) -> Acc {
         let mut s = self;
+        if I::__rsc_spec() & 4 != 0 {
+            let mut g = g;
+            let mut acc = init;
+            for _ in 0..min_usize(s.n, s.iter.size_hint().0) {
+                match s.iter.next() {
+                    Some(x) => acc = g(acc, x),
+                    None => unreachable!(),
+                }
+            }
+            return acc;
+        }
         ok_fold(&mut s, init, g)
     }
 }
@@ -1458,7 +1492,8 @@ pub struct StepBy<I> {
 impl<I: Iterator> Iterator for StepBy<I> {
     type Item = I::Item;
     fn __rsc_spec() -> u8 {
-        if I::__rsc_spec() & 2 != 0 { 1 } else { 0 }
+        // core's: TrustedLen over a TrustedRandomAccess (proper)
+        if I::__rsc_spec() & 4 != 0 { 1 } else { 0 }
     }
     fn next(&mut self) -> Option<I::Item> {
         let step = if self.first_take { 0 } else { self.step_minus_one };
@@ -2394,12 +2429,10 @@ impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> Iterator for FlatMap<
     }
 }
 
-/// The bound restates core's `IntoIter: Iterator<Item = Self::Item>`
-/// (G115: with a DoubleEndedIterator bound on `U::IntoIter`, its Item
-/// is no longer `U::Item`); it admits the same types.
+/// core's bound (G115: its Item still `U::Item`).
 impl<I: DoubleEndedIterator, U: IntoIterator, F: FnMut(I::Item) -> U> DoubleEndedIterator for FlatMap<I, U, F>
 where
-    U::IntoIter: DoubleEndedIterator<Item = U::Item>,
+    U::IntoIter: DoubleEndedIterator,
 {
     fn next_back(&mut self) -> Option<U::Item> {
         loop {
@@ -2473,11 +2506,11 @@ where
     }
 }
 
-/// As FlatMap's, the bound restating the inner IntoIter's Item (G115).
+/// As FlatMap's.
 impl<I: DoubleEndedIterator> DoubleEndedIterator for Flatten<I>
 where
     I::Item: IntoIterator,
-    <I::Item as IntoIterator>::IntoIter: DoubleEndedIterator<Item = <I::Item as IntoIterator>::Item>,
+    <I::Item as IntoIterator>::IntoIter: DoubleEndedIterator,
 {
     fn next_back(&mut self) -> Option<Self::Item> {
         loop {
@@ -2922,7 +2955,7 @@ impl Step for usize {
 impl<A: Step> Iterator for Range<A> {
     type Item = A;
     fn __rsc_spec() -> u8 {
-        if A::__rsc_tra() { 3 } else { 1 }
+        if A::__rsc_tra() { 7 } else { 1 }
     }
     fn next(&mut self) -> Option<A> {
         let b = self.start.bits();
@@ -3181,3 +3214,290 @@ impl ExactSizeIterator for RangeInclusive<u8> {}
 impl ExactSizeIterator for RangeInclusive<i8> {}
 impl ExactSizeIterator for RangeInclusive<u16> {}
 impl ExactSizeIterator for RangeInclusive<i16> {}
+
+// ---- G63: RangeFrom, RangeTo, RangeFull, RangeToInclusive (S's ops
+// loop names them in std::ops, and rsc builds `a..`, `..b`, `..` and
+// `..=b` as them); G71: Bound and RangeBounds ----
+
+/// `a..`. Its iterator is core's: each item is `Step::forward`'s, which
+/// panics past the type's end (rustc's debug add check, at std-lite's
+/// location).
+#[derive(Clone, PartialEq, Eq)]
+pub struct RangeFrom<Idx> {
+    pub start: Idx,
+}
+
+/// `..b`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RangeTo<Idx> {
+    pub end: Idx,
+}
+
+/// `..`.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct RangeFull;
+
+/// `..=b`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RangeToInclusive<Idx> {
+    pub end: Idx,
+}
+
+impl<Idx: PartialOrd> RangeFrom<Idx> {
+    pub fn contains(&self, item: &Idx) -> bool {
+        RangeBounds::contains(self, item)
+    }
+}
+
+impl<Idx: PartialOrd> RangeTo<Idx> {
+    pub fn contains(&self, item: &Idx) -> bool {
+        RangeBounds::contains(self, item)
+    }
+}
+
+impl<Idx: PartialOrd> RangeToInclusive<Idx> {
+    pub fn contains(&self, item: &Idx) -> bool {
+        RangeBounds::contains(self, item)
+    }
+}
+
+/// `start..`, as Debug.
+impl<Idx: fmt::Debug> fmt::Debug for RangeFrom<Idx> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.start, f)?;
+        f.write_str("..")
+    }
+}
+
+impl<Idx: fmt::Debug> fmt::Debug for RangeTo<Idx> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("..")?;
+        fmt::Debug::fmt(&self.end, f)
+    }
+}
+
+impl fmt::Debug for RangeFull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("..")
+    }
+}
+
+impl<Idx: fmt::Debug> fmt::Debug for RangeToInclusive<Idx> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("..=")?;
+        fmt::Debug::fmt(&self.end, f)
+    }
+}
+
+/// core's Step::forward: `n` steps on from `a`, panicking past the end
+/// of the type.
+fn step_forward<A: Step>(a: &A, n: usize) -> A {
+    let b = a.bits();
+    let n = n as u64;
+    if n > !b || A::from_bits(b + n).bits() != b + n {
+        panic!("attempt to add with overflow")
+    }
+    A::from_bits(b + n)
+}
+
+impl<A: Step> Iterator for RangeFrom<A> {
+    type Item = A;
+    fn __rsc_spec() -> u8 {
+        1
+    }
+    fn next(&mut self) -> Option<A> {
+        let n = step_forward(&self.start, 1);
+        Some(super::mem::replace(&mut self.start, n))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (usize::MAX, None)
+    }
+    fn nth(&mut self, n: usize) -> Option<A> {
+        let plus_n = step_forward(&self.start, n);
+        self.start = step_forward(&plus_n, 1);
+        Some(plus_n)
+    }
+}
+
+/// An end of a range (`std::ops::Bound`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bound<T> {
+    Included(T),
+    Excluded(T),
+    Unbounded,
+}
+
+impl<T> Bound<T> {
+    pub fn as_ref(&self) -> Bound<&T> {
+        match self {
+            Bound::Included(x) => Bound::Included(x),
+            Bound::Excluded(x) => Bound::Excluded(x),
+            Bound::Unbounded => Bound::Unbounded,
+        }
+    }
+
+    pub fn as_mut(&mut self) -> Bound<&mut T> {
+        match self {
+            Bound::Included(x) => Bound::Included(x),
+            Bound::Excluded(x) => Bound::Excluded(x),
+            Bound::Unbounded => Bound::Unbounded,
+        }
+    }
+
+    pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> Bound<U> {
+        match self {
+            Bound::Included(x) => Bound::Included(f(x)),
+            Bound::Excluded(x) => Bound::Excluded(f(x)),
+            Bound::Unbounded => Bound::Unbounded,
+        }
+    }
+}
+
+impl<T: Clone> Bound<&T> {
+    pub fn cloned(self) -> Bound<T> {
+        match self {
+            Bound::Included(x) => Bound::Included(x.clone()),
+            Bound::Excluded(x) => Bound::Excluded(x.clone()),
+            Bound::Unbounded => Bound::Unbounded,
+        }
+    }
+}
+
+/// What `Vec::drain` and the like take: a range's two ends. (core's
+/// `contains` takes any `U` comparable with T; std-lite's takes a `&T`.)
+pub trait RangeBounds<T> {
+    fn start_bound(&self) -> Bound<&T>;
+    fn end_bound(&self) -> Bound<&T>;
+
+    /// core's: the start's comparison, then the end's.
+    fn contains(&self, item: &T) -> bool
+    where
+        T: PartialOrd,
+    {
+        (match self.start_bound() {
+            Bound::Included(start) => start <= item,
+            Bound::Excluded(start) => start < item,
+            Bound::Unbounded => true,
+        }) && (match self.end_bound() {
+            Bound::Included(end) => item <= end,
+            Bound::Excluded(end) => item < end,
+            Bound::Unbounded => true,
+        })
+    }
+}
+
+impl<T> RangeBounds<T> for RangeFull {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Unbounded
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Unbounded
+    }
+}
+
+impl<T> RangeBounds<T> for RangeFrom<T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Included(&self.start)
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Unbounded
+    }
+}
+
+impl<T> RangeBounds<T> for RangeTo<T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Unbounded
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Excluded(&self.end)
+    }
+}
+
+impl<T> RangeBounds<T> for Range<T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Included(&self.start)
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Excluded(&self.end)
+    }
+}
+
+/// core's: an exhausted range's end is excluded.
+impl<T> RangeBounds<T> for RangeInclusive<T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Included(&self.start)
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        if self.exhausted { Bound::Excluded(&self.end) } else { Bound::Included(&self.end) }
+    }
+}
+
+impl<T> RangeBounds<T> for RangeToInclusive<T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Unbounded
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Included(&self.end)
+    }
+}
+
+impl<T> RangeBounds<T> for (Bound<T>, Bound<T>) {
+    fn start_bound(&self) -> Bound<&T> {
+        self.0.as_ref()
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        self.1.as_ref()
+    }
+}
+
+/// core's `slice::range` (`into_slice_range`): the exclusive range
+/// `r` names in `..len`, with core's panics, at the caller's location.
+#[track_caller]
+pub(crate) fn slice_range<R: RangeBounds<usize>>(r: &R, len: usize) -> Range<usize> {
+    let end = match r.end_bound() {
+        Bound::Included(&e) => {
+            if e >= len {
+                slice_index_fail(0, e, len)
+            }
+            e + 1
+        }
+        Bound::Excluded(&e) => {
+            if e > len {
+                slice_index_fail(0, e, len)
+            }
+            e
+        }
+        Bound::Unbounded => len,
+    };
+    let start = match r.start_bound() {
+        Bound::Excluded(&s) => {
+            if s >= end {
+                slice_index_fail(s, end, len)
+            }
+            s + 1
+        }
+        Bound::Included(&s) => {
+            if s > end {
+                slice_index_fail(s, end, len)
+            }
+            s
+        }
+        Bound::Unbounded => 0,
+    };
+    Range { start, end }
+}
+
+/// core's slice_index_fail: its message for the first check that fails.
+#[track_caller]
+fn slice_index_fail(start: usize, end: usize, len: usize) -> ! {
+    if start > len {
+        panic!("range start index {} out of range for slice of length {}", start, len)
+    }
+    if end > len {
+        panic!("range end index {} out of range for slice of length {}", end, len)
+    }
+    if start > end {
+        panic!("slice index starts at {} but ends at {}", start, end)
+    }
+    panic!("range end index {} out of range for slice of length {}", end, len)
+}

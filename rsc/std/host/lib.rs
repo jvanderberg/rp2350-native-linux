@@ -79,14 +79,58 @@ pub mod cmp {
 }
 pub mod ops {
     pub use core::ops::*;
-    /// std-lite's (rsc's std::ops re-exports it the same way).
-    pub use crate::iter::Range;
+    /// std-lite's (rsc's std::ops re-exports it the same way; G63's
+    /// ranges too).
+    pub use crate::iter::{Range, RangeFrom, RangeFull, RangeTo, RangeToInclusive};
+    /// G71's (std::ops names them when S's ops loop does).
+    pub use crate::iter::{Bound, RangeBounds};
 }
 pub mod default {
     pub use core::default::*;
 }
 pub mod convert {
-    pub use core::convert::*;
+    pub use core::convert::{From, Infallible, Into};
+    use crate::result::Result;
+    /// rsc's CONVERT_SRC's G70 traits, std-lite's own here (core has the
+    /// impls for str and [T] that std-lite gives).
+    pub trait AsRef<T: ?Sized> {
+        fn as_ref(&self) -> &T;
+    }
+    pub trait AsMut<T: ?Sized> {
+        fn as_mut(&mut self) -> &mut T;
+    }
+    impl<T: ?Sized + AsRef<U>, U: ?Sized> AsRef<U> for &T {
+        fn as_ref(&self) -> &U {
+            <T as AsRef<U>>::as_ref(*self)
+        }
+    }
+    impl<T: ?Sized + AsRef<U>, U: ?Sized> AsRef<U> for &mut T {
+        fn as_ref(&self) -> &U {
+            <T as AsRef<U>>::as_ref(*self)
+        }
+    }
+    impl<T: ?Sized + AsMut<U>, U: ?Sized> AsMut<U> for &mut T {
+        fn as_mut(&mut self) -> &mut U {
+            <T as AsMut<U>>::as_mut(*self)
+        }
+    }
+    /// G85's, std-lite's own here too; without core's blanket TryFrom
+    /// over Into, which rustc's coherence refuses outside core (E0119),
+    /// so the host checks call the lossy impls.
+    pub trait TryFrom<T>: Sized {
+        type Error;
+        fn try_from(value: T) -> Result<Self, Self::Error>;
+    }
+    pub trait TryInto<T>: Sized {
+        type Error;
+        fn try_into(self) -> Result<T, Self::Error>;
+    }
+    impl<T, U: TryFrom<T>> TryInto<U> for T {
+        type Error = U::Error;
+        fn try_into(self) -> Result<U, U::Error> {
+            U::try_from(self)
+        }
+    }
 }
 
 /// Host-only impls of core traits standing in for what rsc does itself.

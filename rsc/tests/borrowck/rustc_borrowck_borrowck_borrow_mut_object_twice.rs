@@ -1,0 +1,24 @@
+//@ milestone: M5
+//@ expect: E0499
+// From rustc's tests/ui/borrowck/borrowck-borrow-mut-object-twice.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
+// with its //@ directives and //~ annotations removed.
+// Check that `&mut` objects cannot be borrowed twice, just like
+// other `&mut` pointers.
+
+
+
+trait Foo {
+    fn f1(&mut self) -> &();
+    fn f2(&mut self);
+}
+
+fn test(x: &mut dyn Foo) {
+    let y = x.f1();
+    x.f2();
+    y.use_ref();
+}
+
+fn main() {}
+
+trait Fake { fn use_mut(&mut self) { } fn use_ref(&self) { }  }
+impl<T> Fake for T { }

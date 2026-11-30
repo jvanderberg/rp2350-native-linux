@@ -1,0 +1,83 @@
+Point { x: 1, y: -2 }
+Point {
+    x: 1,
+    y: -2,
+}
+Line(Point { x: 0, y: 0 }, Point { x: 3, y: 4 }, "a\nb")
+Line(
+    Point {
+        x: 0,
+        y: 0,
+    },
+    Point {
+        x: 3,
+        y: 4,
+    },
+    "a\nb",
+)
+Bag[1, 2, 99]{"t"}{"p": Point { x: 5, y: 6 }, "last": 0}
+Bag[
+    1,
+    2,
+    99,
+]{
+    "t",
+}{
+    "p": Point {
+        x: 5,
+        y: 6,
+    },
+    "last": 0,
+}
+Hidden { a: 7, .. } Hidden {
+    a: 8,
+    ..
+}
+SN { .. }T(1,)(1, 2)U(..)V('v', ..)[][..][1, ..]{..}{}{1: "one", ..}
+SN { .. }T(
+    1,
+)(
+    1,
+    2,
+)U(..)V(
+    'v',
+    ..
+)[][..][
+    1,
+    ..
+]{..}{}{
+    1: "one",
+    ..
+}
+Point { x: ff, y: 10 } Point {
+    x: 0xff,
+    y: 0x10,
+}
+Point { x:     1, y:     2 }
+[
+    Some(
+        Point {
+            x: 9,
+            y: 9,
+        },
+    ),
+]
+(
+    Hidden {
+        a: 1,
+        ..
+    },
+    [
+        Line(
+            Point {
+                x: 1,
+                y: 1,
+            },
+            Point {
+                x: 2,
+                y: 2,
+            },
+            "",
+        ),
+    ],
+)

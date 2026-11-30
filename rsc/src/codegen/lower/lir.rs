@@ -338,7 +338,15 @@ impl Func {
         self.slots.push((size, align));
         self.slots.len() as u32 - 1
     }
+    /// Past 2048 instructions the code grows by a quarter, not double: a
+    /// big function's copy holds the old and the new, about twice the
+    /// code, not three times (at the peak of its compile). From 256 it
+    /// made a smaller big fn's peak worse (std_iter_closures: +20 KiB).
     pub fn push(&mut self, i: I) {
+        let n = self.code.len();
+        if n == self.code.capacity() && n >= 2048 {
+            self.code.reserve_exact(n / 4);
+        }
         self.code.push(i);
     }
 }
@@ -466,8 +474,8 @@ impl Scratch {
     /// In a large function, let go of what liveness needed once the
     /// ranges are made: the scan doesn't need it, and it would add to the
     /// scan's peak.
-    fn after_ranges(&mut self) {
-        if self.bytes() > BIG {
+    fn after_ranges(&mut self, big: bool) {
+        if big || self.bytes() > BIG {
             for v in [&mut self.blocks] {
                 *v = Vec::new();
             }
@@ -496,6 +504,13 @@ const BIG: usize = 64 * 1024;
 fn operands(s: &mut Scratch, code: &[I], n: usize) {
     s.ops.clear();
     s.ops_at.clear();
+    // exactly (a big function's tables are at the peak of its compile)
+    let mut k = 0;
+    for ins in code {
+        ins.regs(&mut |_, _| k += 1);
+    }
+    s.ops.reserve_exact(k);
+    s.ops_at.reserve_exact(code.len() + 1);
     s.weight.clear();
     s.weight.resize(n, 0);
     s.ndef.clear();
@@ -575,7 +590,8 @@ fn cfg(s: &mut Scratch, code: &[I], nlab: u32) {
 /// block boundary take part in the dataflow; the rest live inside one
 /// block. Ranges are built backward, so each register's come in
 /// descending order, chained from its head: the lowest first.
-fn ranges(s: &mut Scratch, nv: u32) {
+/// Whether the function is big (`ranges` let go of some tables early).
+fn ranges(s: &mut Scratch, nv: u32) -> bool {
     let n = nv as usize;
     let nb = s.blocks.len();
     // the global registers: seen in two blocks, or read in a block before
@@ -678,6 +694,15 @@ fn ranges(s: &mut Scratch, nv: u32) {
         }
     }
     csr(&s.pairs, nb, &mut s.lo_at, &mut s.lo);
+    // a big function: let go of what liveness is done with before the
+    // ranges are made (they are this step's peak)
+    let big = s.bytes() > BIG;
+    if big {
+        for v in [&mut s.gidx, &mut s.gv, &mut s.seen, &mut s.defd, &mut s.du, &mut s.du_at, &mut s.pred, &mut s.pred_at, &mut s.mark, &mut s.wl] {
+            *v = Vec::new();
+        }
+        s.pairs = Vec::new();
+    }
     s.raw.clear();
     s.head.clear();
     s.head.resize(n, NONE);
@@ -729,6 +754,11 @@ fn ranges(s: &mut Scratch, nv: u32) {
             }
         }
     }
+    if big {
+        for v in [&mut s.ops, &mut s.ops_at, &mut s.lo, &mut s.lo_at] {
+            *v = Vec::new();
+        }
+    }
     // counts to offsets, then each chain in order
     let mut sum = 0;
     for v in 0..n {
@@ -748,6 +778,7 @@ fn ranges(s: &mut Scratch, nv: u32) {
             h = r.2;
         }
     }
+    big
 }
 
 
@@ -1092,8 +1123,8 @@ pub fn allocate(f: &mut Func, reserve_r12: bool, s: &mut Scratch) -> R<Vec<Optio
         depths(s, &f.code, f.nlab);
         operands(s, &f.code, f.nv as usize);
         cfg(s, &f.code, f.nlab);
-        ranges(s, f.nv);
-        s.after_ranges();
+        let big = ranges(s, f.nv);
+        s.after_ranges(big);
         let n = f.nv as usize;
         f.tiny.resize(n, false);
         let (seg, at) = (&s.seg, &s.at);

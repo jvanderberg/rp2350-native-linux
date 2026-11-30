@@ -1,0 +1,1 @@
+(hand probe of the 3.4 dyn shapes at 72919300, before gen.py --dyn; no seeds)

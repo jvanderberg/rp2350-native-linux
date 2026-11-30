@@ -129,3 +129,93 @@ impl<'a> Rd<'a> {
         Ok(n)
     }
 }
+
+/// Where a [`Win`] reads its section from.
+pub trait Fill {
+    /// `len` bytes at `off` in the section.
+    fn fill(&self, off: u32, len: u32) -> R<Vec<u8>>;
+}
+
+/// A reader over a section read a window at a time (F3a: std's sema
+/// section is never held whole), or over one blob it owns. `Rd`'s reads,
+/// plus where it is and skipping.
+pub struct Win<'f> {
+    buf: Vec<u8>,
+    pos: usize,
+    /// the section offset of `buf[0]`, and the section's length
+    base: u32,
+    end: u32,
+    src: Option<&'f dyn Fill>,
+}
+
+const WIN: usize = 4096;
+
+impl<'f> Win<'f> {
+    pub fn of(buf: Vec<u8>) -> Win<'static> {
+        let end = buf.len() as u32;
+        Win { buf, pos: 0, base: 0, end, src: None }
+    }
+
+    pub fn over(src: &'f dyn Fill, end: u32) -> Win<'f> {
+        Win { buf: Vec::new(), pos: 0, base: 0, end, src: Some(src) }
+    }
+
+    /// The section offset read next.
+    pub fn at(&self) -> u32 {
+        self.base + self.pos as u32
+    }
+
+    /// `n` bytes ahead in the window, or the rest of the section.
+    #[inline(never)]
+    fn need(&mut self, n: usize) -> R<()> {
+        if let (Some(s), true) = (self.src, self.pos + n > self.buf.len()) {
+            let at = self.at().min(self.end);
+            self.buf = s.fill(at, (n.max(WIN) as u32).min(self.end - at))?;
+            (self.base, self.pos) = (at, 0);
+        }
+        Ok(())
+    }
+
+    fn rd<T>(&mut self, n: usize, f: fn(&mut Rd) -> R<T>) -> R<T> {
+        self.need(n)?;
+        let mut r = Rd::new(&self.buf[self.pos..]);
+        let v = f(&mut r);
+        self.pos += r.pos;
+        v
+    }
+
+    pub fn u32(&mut self) -> R<u32> {
+        self.rd(5, |r| r.u32())
+    }
+
+    pub fn u(&mut self) -> R<u64> {
+        self.rd(10, |r| r.u())
+    }
+
+    /// A count of what follows: no more than the bytes left.
+    pub fn count(&mut self) -> R<usize> {
+        let n = self.u32()?;
+        if n > self.end.saturating_sub(self.at()) {
+            return Err(bad(Error::Truncated));
+        }
+        Ok(n as usize)
+    }
+
+    pub fn bytes(&mut self) -> R<&[u8]> {
+        let n = self.u32()? as usize;
+        self.need(n)?;
+        let s = self.buf.get(self.pos..self.pos + n).ok_or_else(|| bad(Error::Truncated))?;
+        self.pos += n;
+        Ok(s)
+    }
+
+    /// Past `n` bytes.
+    pub fn skip(&mut self, n: usize) {
+        self.pos += n;
+        if self.pos > self.buf.len() {
+            // beyond the window: the next read fills from there
+            self.base += self.pos as u32;
+            (self.pos, self.buf) = (0, Vec::new());
+        }
+    }
+}
