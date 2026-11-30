@@ -1,6 +1,6 @@
 //@ milestone: M6
 //@ expect: accept
-//@ known: S: a move closure's capture of a field of a Drop type isn't truncated to the variable (E0509)
+//@ known: S: G128: a move closure's capture of a field of a Drop type isn't truncated to the variable (E0509)
 // From rustc's tests/ui/closures/2229_closure_analysis/run_pass/issue-88476.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
 // with its //@ directives and //~ annotations removed.
 use std::rc::Rc;

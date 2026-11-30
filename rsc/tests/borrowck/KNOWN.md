@@ -161,23 +161,23 @@ for Foo<'static>` makes only `Foo<'static>` Copy. rsc takes every
 ### False rejects, routed (S)
 
 From the 3.4 dyn import (batch 8), each with a known line:
-- A `Box<dyn Tr>` written in a body (a `let` type, an `as` cast, a
+- G126: a `Box<dyn Tr>` written in a body (a `let` type, an `as` cast, a
   turbofish) is ascribed `+ 'static` (collect.rs `lt_walk`, also in
   `LtMode::Ascribe`). The reference's default is "inferred in
   expressions", and rustc accepts `let f: Box<dyn FnMut(i32)> =
   Box::new(|x| v.push(x));` with `v` a local. Only a written `+ 'static`
   constrains it. `ok_dyn_box_fn_let`, `rustc_regions_regions_trait_1`,
   and `rustc_regions_regions_nested_fns`'s E0502.
-- Synthesized functions' signatures (rt.rs `fresh_regions`) give a `dyn`
+- G127: synthesized functions' signatures (rt.rs `fresh_regions`) give a `dyn`
   outside a `&` `'static`, even in a parameter. A parameter's ADT
   lifetimes get fresh ones there. So the drop glue of a struct with an
   `Option<Box<dyn Tr + 'a>>` (or a `Vec`'s, or a tuple's) field takes
   `&mut Option<Box<dyn Tr + 'static>>`. Passing the field forces `'a:
   'static`: E0521 at any drop of such a struct (`ok_dyn_field_in_option`).
-- `rustc_closures_2229_closure_analysis_run_pass_issue_88476` (E0509): a
+- G128: `rustc_closures_2229_closure_analysis_run_pass_issue_88476` (E0509): a
   move closure using `f.0` where `f`'s type implements Drop captures
   `f.0`; rustc truncates the capture to `f`.
-- `rustc_moves_issue_22536_copy_mustnt_zero` (E0382, E0507): `impl<R:
+- G129: `rustc_moves_issue_22536_copy_mustnt_zero` (E0382, E0507): `impl<R:
   Resources> Copy for BufferHandle<R>`, whose field is `<R as
   Resources>::Buffer`, isn't taken as Copy.
 
