@@ -15,8 +15,8 @@
 #
 # On a merge conflict that head is skipped ("conflict": its owner merges
 # the plan head and queues again). On a gate FAIL with more than one head,
-# each head is retried alone in the following rounds, so the culprit is
-# found and the rest land. The results go to ~/.cache/rsc-queue/log (one
+# the heads are retried in two halves, and those halves again, so the
+# culprit is found and the rest land. The results go to ~/.cache/rsc-queue/log (one
 # line per head) and status.md (the latest round, with the gate's lines).
 # When the round changes rsc/runtime/*.c, the board's librsrt.a is rebuilt
 # in the container first (runtime/build.sh gcc), as pack-board needs.
@@ -46,7 +46,7 @@ touch "$Q/pending"
 awk 'NF>=3 {last[$1]=$0; if (!($1 in seen)) {order[++n]=$1; seen[$1]=1}} END {for (i=1;i<=n;i++) print last[order[i]]}' "$Q/pending" > "$Q/pending.new"
 mv "$Q/pending.new" "$Q/pending"
 if [ -s "$Q/solo" ]; then
-	head -1 "$Q/solo" > "$Q/round"; sed -i '' 1d "$Q/solo"
+	head -1 "$Q/solo" | tr '\034' '\n' > "$Q/round"; sed -i '' 1d "$Q/solo"
 else
 	cp "$Q/pending" "$Q/round"; : > "$Q/pending"
 fi
@@ -109,10 +109,16 @@ if [ $st = 0 ]; then
 		echo "mq.sh: the plan moved during the gate; requeued" >&2
 	fi
 elif [ ${#merged[@]} -gt 1 ]; then
-	for m in "${merged[@]}"; do echo "$m" >> "$Q/solo"; echo "$stamp $m: gate FAIL in a group; retrying alone" >> "$Q/log"; done
-	echo "mq.sh: FAIL with ${#merged[@]} heads; each retried alone" >&2
+	# halve: each half is retried as a group (one line of solo, heads
+	# separated by \034), down to single heads
+	half=$(( ${#merged[@]} / 2 ))
+	why=$(grep FAIL "$Q/gate.txt" | head -1 | cut -c1-80)
+	join() { local IFS=$'\034'; echo "$*"; }
+	{ join "${merged[@]:0:$half}"; join "${merged[@]:$half}"; } >> "$Q/solo"
+	for m in "${merged[@]}"; do echo "$stamp $m: gate FAIL in a group of ${#merged[@]} ($why); retrying in halves" >> "$Q/log"; done
+	echo "mq.sh: FAIL with ${#merged[@]} heads; retried in halves" >&2
 else
-	echo "$stamp ${merged[0]}: gate FAIL (status.md)" >> "$Q/log"
+	echo "$stamp ${merged[0]}: gate FAIL ($(grep FAIL "$Q/gate.txt" | head -1 | cut -c1-80); status.md)" >> "$Q/log"
 	echo "mq.sh: FAIL" >&2
 fi
 exit $st
