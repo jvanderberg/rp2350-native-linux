@@ -561,10 +561,11 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
         sys,
         emit_ir: opts.emit & EMIT_IR != 0,
         ir_text: if ir_to_file { Some(Vec::new()) } else { None },
-        src: &keep,
         session: if codegen { Some(crate::codegen::lower::Session::new(&cg)) } else { None },
         cg_err: None,
         cg_us: 0,
+        spill: Vec::new(),
+        blob: Vec::new(),
         bc_diags: Vec::new(),
         bc_errors: 0,
         failed: false,
@@ -577,7 +578,7 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
         rmeta: lib.then(|| crate::meta::RmetaWriter::new(crate::meta::rmeta::STD)),
     };
     let krate = crate::sema::analyze_with_std(input, src, sopts, std, &mut diags, &mut front);
-    let Front { sys, ir_text, session, cg_err, cg_us, bc_diags, bc_errors, bc_us, loaded, files, .. } = front;
+    let Front { sys, ir_text, mut session, mut cg_err, mut cg_us, spill, bc_diags, bc_errors, bc_us, loaded, files, .. } = front;
     let t1 = sys.now_us();
     let srcs = DiagFiles { input, root: &keep, loaded: &loaded, files: &files };
     print_diags(sys, &srcs, &diags);
@@ -592,9 +593,27 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
             return None;
         }
     }
-    let krate = krate?;
+    let mut krate = krate?;
     if bc_errors > 0 {
         return None;
+    }
+    // codegen, analysis's tables gone (G190): the bodies in the order they
+    // came, each chunk of the spill freed once lowered
+    if let Some(s) = &mut session {
+        let t0 = sys.now_us();
+        for chunk in spill {
+            let mut rd = crate::meta::leb::Rd::new(&chunk);
+            while cg_err.is_none() && !rd.at_end() {
+                let r = rd.bytes().and_then(|b| crate::meta::decode_body(b, &Default::default())).map_err(|e| String::from(e.msg())).and_then(|b| s.add_body(&mut krate.tcx, &b, &[&keep]));
+                if let Err(e) = r {
+                    cg_err = Some(e);
+                }
+            }
+        }
+        cg_us += sys.now_us() - t0;
+    }
+    if cg_err.is_some() {
+        session = None;
     }
     let session = if codegen { session.or_else(|| Some(crate::codegen::lower::Session::new(&cg))) } else { None };
     // the .rmeta's tables, and sema's section (Crate::std_sema)
@@ -612,17 +631,24 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
     Some(FrontEnd { tcx: krate.tcx, session, cg_err, cg_us, rmeta })
 }
 
+/// The size of a chunk of `Front::spill`.
+const SPILL_CHUNK: usize = 32 * 1024;
+
 /// The driver's `BodySink`.
 struct Front<'a> {
     sys: &'a mut dyn Sys,
     emit_ir: bool,
     /// The IR text when it goes to a file (else each body goes to stdout).
     ir_text: Option<Vec<u8>>,
-    src: &'a [u8],
     /// Code generation, until the first error of any kind.
     session: Option<crate::codegen::lower::Session>,
     cg_err: Option<String>,
     cg_us: u64,
+    /// The bodies for `session`, encoded (meta::encode_body, length first)
+    /// as analysis hands them over, in chunks of about SPILL_CHUNK: they
+    /// are lowered once analysis is done and its tables are freed.
+    spill: Vec<Vec<u8>>,
+    blob: Vec<u8>,
     /// Borrowck's diagnostics, printed after analysis's.
     bc_diags: Vec<crate::diag::Diag>,
     bc_errors: usize,
@@ -704,15 +730,16 @@ impl crate::sema::BodySink for Front<'_> {
         if self.failed {
             return;
         }
-        if let Some(s) = &mut self.session {
-            let t0 = self.sys.now_us();
-            let r = s.add_body(tcx, &body, &[self.src]);
+        if self.session.is_some() {
+            self.blob.clear();
+            crate::meta::encode_body(&body, &mut self.blob);
             drop(body);
-            self.cg_us += self.sys.now_us() - t0;
-            if let Err(e) = r {
-                // reported if analysis and borrowck find nothing
-                self.cg_err = Some(e);
-                self.session = None;
+            let n = self.blob.len() + 5;
+            if self.spill.last().is_none_or(|c| c.len() + n > c.capacity()) {
+                self.spill.push(Vec::with_capacity(n.max(SPILL_CHUNK)));
+            }
+            if let Some(c) = self.spill.last_mut() {
+                crate::meta::leb::bytes(c, &self.blob);
             }
         }
     }
@@ -729,6 +756,7 @@ impl crate::sema::BodySink for Front<'_> {
     fn failed(&mut self) {
         self.failed = true;
         self.session = None;
+        self.spill = Vec::new();
     }
 }
 

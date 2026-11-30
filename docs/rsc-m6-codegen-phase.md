@@ -155,6 +155,13 @@ over-budget programs. Under today's growth rule that's enough to bring most
 of the ports back under the 1.4 MiB step (block 1536 KiB, peak ~2.2 MB),
 but not std_btree or many_blocks.
 
+**Done (G190).** `Front::body` encodes each body into a spill of 32 KiB
+chunks (in memory); `front_end` lowers them in order once analysis has
+returned, freeing each chunk after it. Over the budget: 20 -> 7 programs
+(real_adventure heap 1416 -> 1144 KiB, real_huffman 1284 -> 1036,
+real_json and 12 others now under 2560 KiB); board text +1580 B. The spill
+stays in memory: no program's spill was large enough to want the SD card.
+
 ## 5. Items
 
 - **C (new): codegen after analysis** (section 4).
