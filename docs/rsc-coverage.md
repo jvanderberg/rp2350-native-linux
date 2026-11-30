@@ -592,8 +592,16 @@ There are four runs, and each column says which one it is from.
     for real.
   - std and codegen merged cleanly.
 
-All 358 probes run in about 20 seconds. Each `.tsv` has each probe's class,
+All 358 probes run in about 30 seconds. Each `.tsv` has each probe's class,
 its first error and every other error rsc reported.
+
+**Runner.** Since 2026-11-29 the programs run natively: the oracle and the
+candidates under armrun (Unicorn), linked by the host-built cross tcc
+(`rsc/harness/native.sh`, through `runner.sh`). There are no Docker runs
+any more. On ddfacfec and its preview, the native run matched the Docker
+run (qemu-arm) probe for probe: the same class and the same first error or
+difference for all 358, in both columns. The earlier heads' columns
+are from Docker.
 
 ### 2.1 By area
 

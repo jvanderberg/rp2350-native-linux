@@ -10,10 +10,14 @@
 #      overflow checks on);
 #   2. the candidate: rsc-host --emit=obj, with the M6 std as the board has
 #      it (rsc-host -Z build-std -o DIR, then RSC_LIB=DIR);
-#   3. in the rp2350-native-tcc image, rsc/harness/in-container.sh runs the
-#      oracle under qemu-arm, links each candidate object with the cross
-#      tcc, libstd.a and librsrt.a (RSRT, default rsc/runtime/librsrt.a)
-#      and runs it under qemu-arm;
+#   3. the runner (rsc/harness/runner.sh; RSC_RUNNER=native|docker): by
+#      default rsc/harness/native.sh, on the host, runs the oracle under
+#      armrun (Unicorn), links each candidate object with the host-built
+#      cross tcc, libstd.a and librsrt.a (RSRT, default runner.sh's
+#      rsc_rsrt: runtime/librsrt.a, or runtime/build-native's when that
+#      is stale) and runs it under armrun. RSC_RUNNER=docker uses
+#      rsc/harness/in-container.sh and qemu-arm in the rp2350-native-tcc
+#      image instead (not used since 2026-11-29: no Docker runs);
 #   4. classify.py sorts each probe into works, wrong output, rsc rejects
 #      (compiler), rsc rejects (std missing), unsupported by design, or
 #      crash, comparing as rsc/harness/compare.py does (stdout with floats
@@ -26,13 +30,14 @@
 # rsc/target/coverage/run-ID (ignored by git).
 #
 # RSC_TREE=DIR takes rsc-host, std and librsrt.a from another rsc/
-# directory (a preview merge of worker branches, say), which must be under
-# this repository so the container sees its runtime; build its
-# runtime/librsrt.a first. The probes and the oracle are this tree's.
+# directory (a preview merge of worker branches, say); its runtime is
+# found (or built natively) as runner.sh does. With RSC_RUNNER=docker, DIR
+# must be under this repository. The probes and the oracle are this
+# tree's.
 #
-# Docker is colima on the shared Mac: this never restarts it or removes
-# containers. If the container can't run, every probe rsc accepts is
-# "not run".
+# With RSC_RUNNER=docker: Docker is colima on the shared Mac, and this
+# never restarts it or removes containers. If the runner can't run,
+# every probe rsc accepts is "not run".
 set -euo pipefail
 C=$(cd "$(dirname "$0")" && pwd)
 R=$(cd "$C/../.." && pwd)
@@ -42,7 +47,8 @@ TC=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$REPO/rust-toolchain.toml")
 T=armv7-unknown-linux-musleabi
 JOBS=${JOBS:-$( (sysctl -n hw.ncpu || nproc) 2>/dev/null || echo 4)}
 RT=$(cd "${RSC_TREE:-$R}" && pwd)
-RSRT=${RSRT:-$RT/runtime/librsrt.a}
+. "$R/harness/runner.sh"
+RSRT=${RSRT:-$(rsc_rsrt "$RT")}
 RESULTS=${RESULTS:-results}
 # a compile that runs longer than this is a hang (classified as a crash)
 CTIMEOUT=${CTIMEOUT:-120}
@@ -88,7 +94,7 @@ export LINK_FLAGS="-C linker=rust-lld -C linker-flavor=ld.lld -C link-self-conta
 
 probes > "$W/probes"
 echo "run.sh: $(wc -l < "$W/probes" | tr -d ' ') probes"
-# NAME in the work directory is AREA__NAME: in-container.sh takes flat names
+# NAME in the work directory is AREA__NAME: the runners take flat names
 xargs -P "$JOBS" -n 1 bash -c '
 	id=$1; src=$C/$id.rs; n=${id/\//__}
 	[[ -f $C/$id.stdin ]] && cp "$C/$id.stdin" "$W/in/$n.stdin"
@@ -102,6 +108,10 @@ xargs -P "$JOBS" -n 1 bash -c '
 	[[ $s == 0 ]] || rm -f "$W/cand/$n.o"
 ' _ < "$W/probes"
 
+echo "run.sh: runner $RSC_RUNNER, runtime $RSRT"
+if [[ $RSC_RUNNER == native ]]; then
+	bash "$R/harness/native.sh" "$W" "$RSRT" || echo "run.sh: the native run failed" >&2
+else
 case $RSRT in "$REPO"/*) rsrt=/native/${RSRT#"$REPO"/} ;; *) echo "run.sh: RSRT must be under $REPO" >&2; exit 2 ;; esac
 cdir=/native/rsc/target/coverage/$run
 if [[ -d $REPO/tcc/tinycc ]]; then
@@ -109,6 +119,7 @@ if [[ -d $REPO/tcc/tinycc ]]; then
 else
 	docker run --rm -v "$REPO:/native" -v "${WORK_VOLUME:-rp2350-native-work}:/work" rp2350-native-tcc \
 		bash /native/rsc/harness/in-container.sh "$cdir" "$rsrt" || echo "run.sh: the container run failed" >&2
+fi
 fi
 
 sv=()

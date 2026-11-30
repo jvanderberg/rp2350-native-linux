@@ -17,15 +17,19 @@ python3 rsc/tests/coverage/counts.py docs/rsc-coverage.md   # the checklist's co
 - A probe is valid under rustc 2021 and prints something deterministic. It
   doesn't print HashMap order or addresses.
 - `run.sh` builds each probe with the harness's oracle
-  (rustc, armv7-unknown-linux-musleabi, under qemu-arm) and with rsc-host
-  (the M6 std via `-Z build-std`), runs both through
-  `rsc/harness/in-container.sh`, and `classify.py` sorts them into
+  (rustc, armv7-unknown-linux-musleabi) and with rsc-host (the M6 std via
+  `-Z build-std`), runs both through the harness's runner (`runner.sh`:
+  `native.sh` and armrun by default, `RSC_RUNNER=docker` for
+  `in-container.sh` and qemu-arm), and `classify.py` sorts them into
   `works`, `wrong`, `reject-c`, `reject-l`, `design`, `crash`, plus
   `probe-error` (fix the probe) and `not-run`.
 - `results.tsv` has one line per probe: probe, rank, class, and the first
   error or difference.
-- Rebuild `rsc/runtime/librsrt.a` before a run:
-  `ROOT=/work/rsc-spike/root tcc/run-host.sh sh /native/rsc/runtime/build.sh gcc /work/rsc6-coverage-rt`.
+- The runtime is runner.sh's `rsc_rsrt`: `runtime/librsrt.a`, or
+  `runtime/build-native/librsrt.a` (built when stale) with the native
+  runner. Native needs `rsc/harness/native-setup.sh` run once.
+- `RSC_TREE=DIR/rsc RESULTS=results-preview run.sh` runs another tree's
+  rsc-host, std and runtime (a preview merge) against the same probes.
 - `gaps.py` groups every error in `results.tsv` into gap keys (a missing
   `T::method`, a std path, or the message) and weights each one by the
   probes it blocks (8 / 4 / 2 / 1 for ranks 1–4). docs/rsc-coverage.md's
