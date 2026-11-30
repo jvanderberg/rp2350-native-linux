@@ -173,6 +173,9 @@ mod libc {
         pub fn open(path: *const u8, flags: i32, ...) -> i32;
         pub fn close(fd: i32) -> i32;
         pub fn unlink(path: *const u8) -> i32;
+        pub fn setenv(k: *const u8, v: *const u8, overwrite: i32) -> i32;
+        pub fn unsetenv(k: *const u8) -> i32;
+        pub fn fcntl(fd: i32, cmd: i32, ...) -> i32;
         pub fn strerror(code: i32) -> *const u8;
         pub fn strlen(s: *const u8) -> usize;
         #[cfg(target_os = "macos")]
@@ -293,6 +296,7 @@ pub unsafe fn rs_open(path: *const u8, len: usize, mode: u32) -> i32 {
 }
 
 pub fn rs_close(fd: i32) -> i32 {
+    dirs().retain(|d| d.0 != fd);
     if unsafe { libc::close(fd) } < 0 { -errno() } else { 0 }
 }
 
@@ -379,6 +383,161 @@ pub unsafe fn rs_getenv(name: *const u8, len: usize, out: *mut *const u8) -> isi
             let b: &'static [u8] = std::boxed::Box::leak(v.into_vec().into_boxed_slice());
             unsafe { *out = b.as_ptr() };
             b.len() as isize
+        }
+    }
+}
+
+// ---- G195: env::set_var/remove_var, directories, readlink, fcntl ----
+
+fn bytes<'a>(p: *const u8, n: usize) -> &'a [u8] {
+    unsafe { core::slice::from_raw_parts(p, n) }
+}
+
+fn os_path(p: *const u8, n: usize) -> &'static std::path::Path {
+    use std::os::unix::ffi::OsStrExt;
+    std::path::Path::new(std::ffi::OsStr::from_bytes(bytes(p, n)))
+}
+
+fn io_ret(r: std::io::Result<()>) -> i32 {
+    match r {
+        Ok(()) => 0,
+        Err(e) => std_err(e),
+    }
+}
+
+fn bad_key(k: &[u8]) -> bool {
+    k.is_empty() || k.contains(&b'=') || k.contains(&0)
+}
+
+pub unsafe fn rs_setenv(k: *const u8, klen: usize, v: *const u8, vlen: usize) -> i32 {
+    let (kb, vb) = (bytes(k, klen), bytes(v, vlen));
+    if bad_key(kb) || vb.contains(&0) {
+        return -einval();
+    }
+    let (kc, vc) = (c_path(k, klen), c_path(v, vlen));
+    if unsafe { libc::setenv(kc.as_ptr(), vc.as_ptr(), 1) } < 0 { -errno() } else { 0 }
+}
+
+pub unsafe fn rs_unsetenv(k: *const u8, klen: usize) -> i32 {
+    if bad_key(bytes(k, klen)) {
+        return -einval();
+    }
+    let kc = c_path(k, klen);
+    if unsafe { libc::unsetenv(kc.as_ptr()) } < 0 { -errno() } else { 0 }
+}
+
+pub unsafe fn rs_mkdir(path: *const u8, len: usize, mode: u32) -> i32 {
+    use std::os::unix::fs::DirBuilderExt;
+    io_ret(std::fs::DirBuilder::new().mode(mode).create(os_path(path, len)))
+}
+
+pub unsafe fn rs_rmdir(path: *const u8, len: usize) -> i32 {
+    io_ret(std::fs::remove_dir(os_path(path, len)))
+}
+
+/// The open directories: fd, entries (ino, d_type, name; "." and ".."
+/// first, as getdents64 has them), how many are taken.
+type Dir = (i32, alloc::vec::Vec<(u64, u8, alloc::vec::Vec<u8>)>, usize);
+
+fn dirs() -> std::sync::MutexGuard<'static, alloc::vec::Vec<Dir>> {
+    static DIRS: std::sync::Mutex<alloc::vec::Vec<Dir>> = std::sync::Mutex::new(alloc::vec::Vec::new());
+    DIRS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// read_dir's entries now (the host has no getdents64), and an fd for them.
+pub unsafe fn rs_opendir(path: *const u8, len: usize) -> i32 {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirEntryExt;
+    let rd = match std::fs::read_dir(os_path(path, len)) {
+        Ok(r) => r,
+        Err(e) => return std_err(e),
+    };
+    let mut es = alloc::vec![(0, 4, b".".to_vec()), (0, 4, b"..".to_vec())];
+    for e in rd {
+        let e = match e {
+            Ok(e) => e,
+            Err(e) => return std_err(e),
+        };
+        let t = match e.file_type() {
+            Ok(t) if t.is_dir() => 4,
+            Ok(t) if t.is_file() => 8,
+            Ok(t) if t.is_symlink() => 10,
+            _ => 0,
+        };
+        es.push((e.ino(), t, e.file_name().as_bytes().to_vec()));
+    }
+    let c = c_path(path, len);
+    let fd = unsafe { libc::open(c.as_ptr(), libc::FLAGS[0], 0u32) };
+    if fd < 0 {
+        return -errno();
+    }
+    dirs().push((fd, es, 0));
+    fd
+}
+
+/// getdents64's records (u64 ino, i64 off, u16 reclen, u8 type, the name
+/// NUL-terminated, padded to 8).
+pub unsafe fn rs_getdents(fd: i32, buf: *mut u8, cap: usize) -> i32 {
+    let mut ds = dirs();
+    let Some(d) = ds.iter_mut().find(|d| d.0 == fd) else { return -9 };
+    let out = unsafe { core::slice::from_raw_parts_mut(buf, cap) };
+    let mut n = 0;
+    while let Some((ino, t, name)) = d.1.get(d.2) {
+        let rl = (19 + name.len() + 1 + 7) & !7;
+        if n + rl > cap {
+            if n == 0 {
+                return -einval();
+            }
+            break;
+        }
+        let r = &mut out[n..n + rl];
+        r.fill(0);
+        r[..8].copy_from_slice(&ino.to_le_bytes());
+        r[8..16].copy_from_slice(&((d.2 + 1) as i64).to_le_bytes());
+        r[16..18].copy_from_slice(&(rl as u16).to_le_bytes());
+        r[18] = *t;
+        r[19..19 + name.len()].copy_from_slice(name);
+        n += rl;
+        d.2 += 1;
+    }
+    n as i32
+}
+
+/// readlink(2); `/proc/self/fd/N` through F_GETPATH on macOS.
+pub unsafe fn rs_readlink(path: *const u8, len: usize, out: *mut u8, cap: usize) -> i32 {
+    use std::os::unix::ffi::OsStrExt;
+    let p = bytes(path, len);
+    let target: alloc::vec::Vec<u8> = match p.strip_prefix(b"/proc/self/fd/") {
+        #[cfg(target_os = "macos")]
+        Some(n) => {
+            let fd: i32 = match core::str::from_utf8(n).ok().and_then(|s| s.parse().ok()) {
+                Some(f) => f,
+                None => return -2,
+            };
+            let mut b = [0u8; 1024];
+            if unsafe { libc::fcntl(fd, 50, b.as_mut_ptr()) } < 0 {
+                return -errno();
+            }
+            b[..b.iter().position(|&c| c == 0).unwrap_or(0)].to_vec()
+        }
+        _ => match std::fs::read_link(os_path(path, len)) {
+            Ok(t) => t.as_os_str().as_bytes().to_vec(),
+            Err(e) => return std_err(e),
+        },
+    };
+    let k = target.len().min(cap);
+    unsafe { core::ptr::copy_nonoverlapping(target.as_ptr(), out, k) };
+    k as i32
+}
+
+pub fn rs_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 {
+    loop {
+        let r = unsafe { libc::fcntl(fd, cmd, arg) };
+        if r >= 0 {
+            return r;
+        }
+        if errno() != eintr() {
+            return -errno();
         }
     }
 }

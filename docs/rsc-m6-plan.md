@@ -241,6 +241,24 @@ EINTR. The board's libc and the oracle's target
 | `const uint8_t *rs_strerror(int32_t code, size_t *len)` | musl's strerror text |
 | `intptr_t rs_getenv(const uint8_t *name, size_t len, const uint8_t **out)` | (amended 2026-11-29, for `env::var` and `var_os`) the value's length, with `*out` its bytes (environ's, not NUL-terminated for the caller); **-1 when unset**, which is not an error and so the one exception to the -errno convention. A name that is empty or holds `=` or a NUL is unset. In its own object, runtime/env.c, so only programs that read the environment link getenv |
 
+Amended 2026-11-30 (G195, for L's G167, G170 and G186): eight more,
+same convention (`setenv`/`unsetenv` in env.c, the rest in sys.c):
+
+| C symbol and signature | Meaning |
+|---|---|
+| `int32_t rs_setenv(const uint8_t *k, size_t klen, const uint8_t *v, size_t vlen)` | `env::set_var`: 0; -EINVAL for a key that is empty or holds `=` or a NUL, or a value with a NUL (std panics on those before calling). rs_getenv sees the change |
+| `int32_t rs_unsetenv(const uint8_t *k, size_t klen)` | `env::remove_var`: 0; -EINVAL as rs_setenv |
+| `int32_t rs_mkdir(const uint8_t *path, size_t len, uint32_t mode)` | `fs::create_dir`: 0 (std's mode is 0777) |
+| `int32_t rs_rmdir(const uint8_t *path, size_t len)` | `fs::remove_dir`: 0 |
+| `int32_t rs_opendir(const uint8_t *path, size_t len)` | `fs::read_dir`: a directory fd (O_RDONLY, O_DIRECTORY, O_CLOEXEC) for rs_getdents, closed with rs_close |
+| `int32_t rs_getdents(int32_t fd, uint8_t *buf, size_t cap)` | getdents64: the bytes of whole records (u64 d_ino, i64 d_off, u16 d_reclen, u8 d_type, the name NUL-terminated, padded to 8), 0 at the end, -EINVAL when one record doesn't fit. `.` and `..` are among them (std skips them) |
+| `int32_t rs_readlink(const uint8_t *path, size_t len, uint8_t *out, size_t cap)` | readlink(2): the target's length, truncated to cap, not NUL-terminated (`Debug for File`: `/proc/self/fd/N`) |
+| `int32_t rs_fcntl(int32_t fd, int32_t cmd, int32_t arg)` | fcntl(2) with an int argument: its result (`Debug for File`: F_GETFL, 3) |
+
+armrun has getdents64 (a host DIR per fd) and `/proc/self/fd/N`
+(F_GETPATH) for the native runner; runtime/tests/cases/cg_env_dir checks
+all eight against rustc's std.
+
 **3.5.2 Intrinsics (S, src/sema/stdsrc.rs and rt.rs).** These are added
 to the end of `INTRINSICS`, in this order, so existing indexes don't move.
 Each one becomes a new `RtFn` that calls the C symbol of the same name,
@@ -265,6 +283,22 @@ pub unsafe fn rs_getenv(name: *const u8, len: usize, out: *mut *const u8) -> isi
 
 L adds host versions of the same functions to std/host/intrinsics.rs,
 built on libc, for std-tests.
+
+Amended 2026-11-30 (G195): after `rs_getenv`, before `is_copy` (the
+runtime calls stay one run from `Intr::Read`; std.rmeta is rebuilt with
+rsc, so the indexes that move are no format change); their host versions
+are in std/host/intrinsics.rs (C's):
+
+```rust
+pub unsafe fn rs_setenv(k: *const u8, klen: usize, v: *const u8, vlen: usize) -> i32 { loop {} }
+pub unsafe fn rs_unsetenv(k: *const u8, klen: usize) -> i32 { loop {} }
+pub unsafe fn rs_mkdir(path: *const u8, len: usize, mode: u32) -> i32 { loop {} }
+pub unsafe fn rs_rmdir(path: *const u8, len: usize) -> i32 { loop {} }
+pub unsafe fn rs_opendir(path: *const u8, len: usize) -> i32 { loop {} }
+pub unsafe fn rs_getdents(fd: i32, buf: *mut u8, cap: usize) -> i32 { loop {} }
+pub unsafe fn rs_readlink(path: *const u8, len: usize, buf: *mut u8, cap: usize) -> i32 { loop {} }
+pub fn rs_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 { loop {} }
+```
 
 Amended 2026-11-30 (G125, for G123): one compile-time intrinsic, not a
 runtime call, appended after `rs_getenv`:

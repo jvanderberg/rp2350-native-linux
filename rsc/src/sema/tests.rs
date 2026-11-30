@@ -2108,6 +2108,7 @@ fn intrs_by_discriminant() {
         let last = match k {
             SizeOf | AlignOf | Forget | PtrRead | PtrWrite | PtrAdd | SliceFromRawParts | SliceFromRawPartsMut | StrFromUtf8Unchecked | CharFromU32Unchecked | Alloc | Realloc | Dealloc | PanicStr | PanicBounds | PanicUnwrapNone | PanicUnwrapErr | PanicUnwrapErrOk | PanicExpectErr => false,
             Read | WriteFd | Open | Close | Unlink | StdinFill | StdinConsume | StdoutWrite | StdoutTryFlush | StderrWrite | ArgsLen | Arg | Strerror | Getenv => false,
+            Setenv | Unsetenv | Mkdir | Rmdir | Opendir | Getdents | Readlink | Fcntl => false,
             IsCopy => false,
             NeedsDrop => true,
         };

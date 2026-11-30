@@ -5,6 +5,8 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include "rsrt_impl.h"
 
@@ -82,17 +84,70 @@ int32_t rs_close(int32_t fd)
 	return 0;
 }
 
-int32_t rs_unlink(const uint8_t *path, size_t len)
+/* op on path as a C string, retried on EINTR: its result, or -errno */
+enum { P_UNLINK, P_MKDIR, P_RMDIR, P_OPENDIR };
+
+static int32_t on_path(int op, const uint8_t *path, size_t len, uint32_t mode)
 {
 	char buf[256], *s = cpath(path, len, buf, sizeof buf);
 	int r;
 	do
-		r = unlink(s);
+		r = op == P_UNLINK ? unlink(s) : op == P_MKDIR ? mkdir(s, (mode_t)mode) : op == P_RMDIR ? rmdir(s) : open(s, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	while (r < 0 && errno == EINTR);
-	r = r < 0 ? -errno : 0;
+	r = r < 0 ? -errno : r;
 	if (s != buf)
 		rs_dealloc(s, len + 1, 1);
 	return r;
+}
+
+int32_t rs_unlink(const uint8_t *path, size_t len)
+{
+	return on_path(P_UNLINK, path, len, 0);
+}
+
+int32_t rs_mkdir(const uint8_t *path, size_t len, uint32_t mode)
+{
+	return on_path(P_MKDIR, path, len, mode);
+}
+
+int32_t rs_rmdir(const uint8_t *path, size_t len)
+{
+	return on_path(P_RMDIR, path, len, 0);
+}
+
+int32_t rs_opendir(const uint8_t *path, size_t len)
+{
+	return on_path(P_OPENDIR, path, len, 0);
+}
+
+/* getdents64's records: u64 d_ino, i64 d_off, u16 d_reclen, u8 d_type,
+ * the name NUL-terminated (padded to 8) */
+int32_t rs_getdents(int32_t fd, uint8_t *buf, size_t cap)
+{
+	long k;
+	do
+		k = syscall(SYS_getdents64, fd, buf, cap);
+	while (k < 0 && errno == EINTR);
+	return k < 0 ? -errno : (int32_t)k;
+}
+
+int32_t rs_readlink(const uint8_t *path, size_t len, uint8_t *out, size_t cap)
+{
+	char buf[256], *s = cpath(path, len, buf, sizeof buf);
+	ssize_t k = readlink(s, (char *)out, cap);
+	int32_t r = k < 0 ? -errno : (int32_t)k;
+	if (s != buf)
+		rs_dealloc(s, len + 1, 1);
+	return r;
+}
+
+int32_t rs_fcntl(int32_t fd, int32_t cmd, int32_t arg)
+{
+	int r;
+	do
+		r = fcntl(fd, cmd, arg);
+	while (r < 0 && errno == EINTR);
+	return r < 0 ? -errno : r;
 }
 
 /* ---- stdin: std's BufReader<StdinRaw> (fill_buf, consume) ---- */
