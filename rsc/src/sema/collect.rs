@@ -444,11 +444,11 @@ impl Sema {
             let isc = self.mods[m.0 as usize].scope;
             self.bind_iter_lang(isc);
             // `std::ops::RangeInclusive` (3.7), RangeFrom, RangeTo,
-            // RangeFull (G63) and RangeToInclusive (G63b) are std::iter's,
-            // when std has them
-            for n in [&b"RangeInclusive"[..], b"RangeFrom", b"RangeTo", b"RangeFull", b"RangeToInclusive"] {
+            // RangeFull (G63), RangeToInclusive, Bound and RangeBounds
+            // (G63b) are std::iter's, when std has them
+            for n in [&b"RangeInclusive"[..], b"RangeFrom", b"RangeTo", b"RangeFull", b"RangeToInclusive", b"Bound", b"RangeBounds"] {
                 let n = self.sy.intern(n);
-                if let Some(d @ Def::Adt(_)) = self.lookup_in(isc, n, Ns::Type) {
+                if let Some(d @ (Def::Adt(_) | Def::Trait(_))) = self.lookup_in(isc, n, Ns::Type) {
                     self.define(ops_sc, n, Ns::Type, d, f, sp);
                 }
             }
