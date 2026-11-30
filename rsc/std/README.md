@@ -96,6 +96,10 @@ Zip's calls over side kinds, lengths and consumers). Known differences:
   `AsPath`, so a user's own `P: AsRef<Path>` bound is "not supported"; and
   no arrays as fs::write contents (`AsBytes for [u8; N]` needs const
   generics, G3).
+- No `OsStr`, for the same reason (G110): `OsString` is sized, with
+  OsStr's methods as its own, so a `&OsStr` in a program is a reject; and
+  `env::var`/`var_os` take `K: AsRef<str>` where rustc's take
+  `AsRef<OsStr>`, so an OsString key is a reject (never a wrong accept).
 - No `str::to_uppercase`/`to_lowercase` (rsc rejects them, E0599): G65's
   full Unicode mapping (rsc6/std-g65) waits on C's F0, which emits std's
   data only where it is used. An ASCII-only mapping was a silent wrong
