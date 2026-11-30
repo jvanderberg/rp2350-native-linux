@@ -177,6 +177,16 @@ helper isn't needed. Rc<dyn> is not in M6 (plan 3.5's Rc is for sized T).
   'a` sets it; otherwise the default above applies.
 - A virtual call is a call through a `&dyn`/`&mut dyn` argument: no new
   borrowck rule.
+- Shortening the object lifetime (amended 2026-11-29, after S's
+  dyn_ref_args false reject): `dyn Tr + 'a` coerces to `dyn Tr + 'b` for
+  `'a: 'b` at any coercion site, even behind `&mut`, as rustc's `Unsize`.
+  Sema marks it: where both sides of a coercion site (call argument, `let`
+  with an ascription, assignment, return, a struct or array field) are
+  pointers to the same `Dyn`, it emits `Cast(PtrToPtr, source → target)`;
+  nowhere else. Borrowck relates such a cast as an unsizing, not by
+  equating: the data pointer's region as the pointer kind requires, and
+  the source's object lifetime outlives the target's. Codegen treats the
+  fat-to-fat PtrToPtr as a copy of the pair, in both lowerings.
 
 - B's answer, frozen: one region per dyn is enough. **A dyn's arguments
   give no region slots** (`nregions(Dyn)` is exactly 1, the object
