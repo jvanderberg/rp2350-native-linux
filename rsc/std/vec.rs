@@ -726,9 +726,19 @@ impl<T> Extend<T> for Vec<T> {
     }
 }
 
-// G9: core's `impl<'a, T: Copy + 'a> Extend<&'a T> for Vec<T>` is left
-// out for now: rsc rejects it beside Extend<T> (E0119), and has no
-// `#[cfg]` on items to keep it for the host.
+/// G9, G138: core's copying Extend (`partition` and `unzip` into a
+/// Vec<T> from `&T` items): each item copied, through Extend<T>'s.
+impl<'a, T: Copy + 'a> Extend<&'a T> for Vec<T> {
+    fn extend<I: IntoIterator<Item = &'a T>>(&mut self, iter: I) {
+        Extend::extend(self, iter.into_iter().copied())
+    }
+    fn extend_one(&mut self, item: &'a T) {
+        self.push(*item);
+    }
+    fn extend_reserve(&mut self, additional: usize) {
+        self.reserve(additional);
+    }
+}
 
 /// Lexicographic, as the slices' (rustc's). In a module of its own:
 /// `Option` here is the prelude's, the one PartialOrd names (core's in the

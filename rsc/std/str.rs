@@ -1021,6 +1021,15 @@ pub trait StrExt: StrLike {
         }
     }
 
+    /// G138 (G40's): core's, from the last match (next_match_back).
+    fn rsplit_once<P: Pattern>(&self, delimiter: P) -> Option<(&str, &str)> {
+        let s = self.__rsc_str();
+        match Search::new(s, delimiter).next_back() {
+            Some((a, b)) => Some((&s[..a], &s[b..])),
+            None => None,
+        }
+    }
+
     fn strip_prefix<P: Pattern>(&self, mut prefix: P) -> Option<&str> {
         let s = self.__rsc_str();
         match prefix.__rsc_at(s, 0, s.len()) {
@@ -1108,6 +1117,29 @@ pub trait StrExt: StrLike {
             r.push_str(&s[last..a]);
             r.push_str(to);
             last = b;
+        }
+        r.push_str(&s[last..]);
+        r
+    }
+
+    /// G138 (G40's): alloc's, the first `count` matches (its capacity, 32,
+    /// then each piece and `to`).
+    fn replacen<P: Pattern>(&self, pat: P, to: &str, count: usize) -> String {
+        let s = self.__rsc_str();
+        let mut r = String::with_capacity(32);
+        let mut m = Search::new(s, pat);
+        let mut last = 0;
+        let mut n = 0;
+        while n < count {
+            match m.next() {
+                Some((a, b)) => {
+                    r.push_str(&s[last..a]);
+                    r.push_str(to);
+                    last = b;
+                }
+                None => break,
+            }
+            n += 1;
         }
         r.push_str(&s[last..]);
         r
