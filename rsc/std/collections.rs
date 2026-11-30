@@ -1615,7 +1615,7 @@ pub mod vec_deque {
     impl<'a, T> Iterator for Iter<'a, T> {
         type Item = &'a T;
         fn __rsc_spec() -> u8 {
-            3
+            7
         }
         fn next(&mut self) -> Option<&'a T> {
             if self.i == self.j {
@@ -1663,7 +1663,7 @@ pub mod vec_deque {
     impl<'a, T> Iterator for IterMut<'a, T> {
         type Item = &'a mut T;
         fn __rsc_spec() -> u8 {
-            3
+            7
         }
         fn next(&mut self) -> Option<&'a mut T> {
             if self.i == self.j {

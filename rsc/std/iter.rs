@@ -30,9 +30,11 @@ pub trait Iterator {
 
     /// Not core's: what core's specializations know of the type. Bit 0
     /// (TL) is core's TrustedLen (size_hint's upper bound is exact), bit 1
-    /// (TRA) its TrustedRandomAccess. They pick Vec's capacity in
-    /// `collect` and `extend`, as in rustc. An iterator outside std has
-    /// neither.
+    /// (TRA) its TrustedRandomAccessNoCoerce (Zip's index path), bit 2
+    /// (TRAC) its TrustedRandomAccess proper (G123: Skip's and StepBy's
+    /// TrustedLen need it; vec::IntoIter of Copy items has TRA only).
+    /// They pick Vec's capacity in `collect` and `extend`, and Zip's
+    /// pulls, as in rustc. An iterator outside std has none.
     fn __rsc_spec() -> u8
     where
         Self: Sized,
@@ -728,7 +730,7 @@ pub trait Extend<A> {
 }
 
 // (literals, not consts: std.rmeta has no consts yet, G14)
-// TL = 1, TRA = 2
+// TL = 1, TRA = 2 (NoCoerce), TRAC = 4
 
 // ---- size_hint arithmetic (core's, saturating) ----
 
@@ -1077,10 +1079,12 @@ impl<T, A: DoubleEndedIterator<Item = T>, B: DoubleEndedIterator<Item = T>> Doub
 
 /// Stops at the first of the two to end (`a` is asked first, and its item
 /// dropped if `b` has none). core's specializations are mirrored through
-/// `__rsc_spec`: when both are TrustedRandomAccess, Zip goes by index up
-/// to the shorter's length, so the longer isn't asked past it (here, by
-/// stopping there: a TRA iterator's size_hint is exact); when both are
-/// TrustedLen, fold takes exactly the shorter's length of pairs.
+/// `__rsc_spec`: when both are TrustedRandomAccess proper (TRAC), next and
+/// next_back go by index up to the shorter's length, so the longer isn't
+/// asked past it (here, by stopping there: its size_hint is exact); when
+/// both are TrustedRandomAccessNoCoerce (TRA, G123: vec::IntoIter of
+/// Copy items is that only), fold does; when both are TrustedLen, fold
+/// takes exactly the shorter's length of pairs.
 #[derive(Clone)]
 pub struct Zip<A, B> {
     a: A,
@@ -1088,8 +1092,10 @@ pub struct Zip<A, B> {
 }
 
 impl<A: Iterator, B: Iterator> Zip<A, B> {
+    /// Both TrustedRandomAccess proper: next by index (core's third
+    /// ZipImpl; NoCoerce alone keeps the general next).
     fn tra(&self) -> bool {
-        A::__rsc_spec() & B::__rsc_spec() & 2 != 0
+        A::__rsc_spec() & B::__rsc_spec() & 4 != 0
     }
 
     /// The pairs left, for two TRA iterators.
@@ -1134,6 +1140,17 @@ impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> {
         let mut z = self;
         let mut f = f;
         let mut acc = init;
+        // core's NoCoerce ZipImpl: by index, the shorter's length of pairs
+        if A::__rsc_spec() & B::__rsc_spec() & 2 != 0 {
+            let n = min_usize(z.a.size_hint().0, z.b.size_hint().0);
+            for _ in 0..n {
+                match (z.a.next(), z.b.next()) {
+                    (Some(x), Some(y)) => acc = f(acc, (x, y)),
+                    _ => unreachable!(),
+                }
+            }
+            return acc;
+        }
         if A::__rsc_spec() & B::__rsc_spec() & 1 == 0 {
             while let Some(x) = z.next() {
                 acc = f(acc, x);
@@ -1164,7 +1181,7 @@ impl<A: DoubleEndedIterator + ExactSizeIterator, B: DoubleEndedIterator + ExactS
     fn next_back(&mut self) -> Option<(A::Item, B::Item)> {
         // (inline, not `self.tra()`/`self.left()`: with two bounds that
         // share Iterator, rsc can't use the inherent impl's, G29)
-        let tra = A::__rsc_spec() & B::__rsc_spec() & 2 != 0;
+        let tra = A::__rsc_spec() & B::__rsc_spec() & 4 != 0;
         if tra && min_usize(ExactSizeIterator::len(&self.a), ExactSizeIterator::len(&self.b)) == 0 {
             return None;
         }
@@ -1210,7 +1227,10 @@ pub struct Skip<I> {
 impl<I: Iterator> Iterator for Skip<I> {
     type Item = I::Item;
     fn __rsc_spec() -> u8 {
-        if I::__rsc_spec() & 2 != 0 { 3 } else { 0 }
+        // core's: TrustedLen over a TrustedRandomAccess; each TRA kind as
+        // its inner's
+        let s = I::__rsc_spec();
+        (if s & 4 != 0 { 1 } else { 0 }) | (s & 6)
     }
     fn next(&mut self) -> Option<I::Item> {
         if self.n > 0 {
@@ -1458,7 +1478,8 @@ pub struct StepBy<I> {
 impl<I: Iterator> Iterator for StepBy<I> {
     type Item = I::Item;
     fn __rsc_spec() -> u8 {
-        if I::__rsc_spec() & 2 != 0 { 1 } else { 0 }
+        // core's: TrustedLen over a TrustedRandomAccess (proper)
+        if I::__rsc_spec() & 4 != 0 { 1 } else { 0 }
     }
     fn next(&mut self) -> Option<I::Item> {
         let step = if self.first_take { 0 } else { self.step_minus_one };
@@ -2920,7 +2941,7 @@ impl Step for usize {
 impl<A: Step> Iterator for Range<A> {
     type Item = A;
     fn __rsc_spec() -> u8 {
-        if A::__rsc_tra() { 3 } else { 1 }
+        if A::__rsc_tra() { 7 } else { 1 }
     }
     fn next(&mut self) -> Option<A> {
         let b = self.start.bits();

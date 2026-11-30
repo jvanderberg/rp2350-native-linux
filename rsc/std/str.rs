@@ -544,7 +544,7 @@ pub struct Bytes<'a> {
 impl<'a> Iterator for Bytes<'a> {
     type Item = u8;
     fn __rsc_spec() -> u8 {
-        3
+        7
     }
     fn next(&mut self) -> Option<u8> {
         match self.iter.next() {

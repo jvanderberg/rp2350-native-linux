@@ -449,7 +449,14 @@ macro_rules! zips {
                     8 => { let $it = rng($lo, $lo + 1).chain(rng($lo + 1, $lo + $n)).map(move |x: u32| lg($t, x)); $body }
                     9 => { let $it = rng($lo, $lo + $n + 1).map(move |x: u32| lg($t, x)).filter(|x: &u32| *x % 5 != 4); $body }
                     10 => { let $it = rng64($lo as u64, ($lo + $n) as u64).map(move |x: u64| lg($t, x as u32)); $body }
-                    _ => { let d = vecu($lo, $n); let $it = sl(&d).copied().map(move |x: u32| lg($t, x)); $body }
+                    11 => { let d = vecu($lo, $n); let $it = sl(&d).copied().map(move |x: u32| lg($t, x)); $body }
+                    // G123: Skip and Take over vec's and an array's IntoIter
+                    12 => { let $it = vecu($lo, $n + 2).into_iter().skip(2).map(move |x: u32| lg($t, x)); $body }
+                    13 => { let $it = vecu($lo, $n + 2).into_iter().map(move |x: u32| lg($t, x)).skip(2); $body }
+                    14 => { let $it = vecu($lo, $n + 3).into_iter().take($n as usize).map(move |x: u32| lg($t, x)); $body }
+                    15 => { let $it = arr9($lo).skip(9 - $n as usize).map(move |x: u32| lg($t, x)); $body }
+                    16 => { let $it = vecd($lo, $n + 2).into_iter().skip(2).map(move |d: super::D| lg($t, d.0)); $body }
+                    _ => { let $it = vecd($lo, $n + 1).into_iter().map(move |d: super::D| lg($t, d.0)).skip(1); $body }
                 }
             };
         }
@@ -468,7 +475,11 @@ macro_rules! zips {
                     6 => { let $it = rng($lo, $lo + $n + 2).map(move |x: u32| lg($t, x)).skip(2); $body }
                     7 => { let $it = rng($lo, $lo + $n + 2).map(move |x: u32| lg($t, x)).take($n as usize); $body }
                     // (no Copied: std-lite's isn't DoubleEnded, G10)
-                    _ => { let d = vecu($lo, $n + 1); let $it = sl(&d).map(move |x: &u32| lg($t, *x)).skip(1); $body }
+                    8 => { let d = vecu($lo, $n + 1); let $it = sl(&d).map(move |x: &u32| lg($t, *x)).skip(1); $body }
+                    // G123
+                    9 => { let $it = vecu($lo, $n + 2).into_iter().skip(2).map(move |x: u32| lg($t, x)); $body }
+                    10 => { let $it = arr9($lo).skip(9 - $n as usize).map(move |x: u32| lg($t, x)); $body }
+                    _ => { let $it = vecd($lo, $n + 2).into_iter().skip(2).map(move |d: super::D| lg($t, d.0)); $body }
                 }
             };
         }
@@ -536,15 +547,22 @@ macro_rules! zips {
         pub fn zip_runs() -> Vec<String> {
             let mut out = Vec::new();
             let lens = [0u32, 3, 7];
-            for ka in 0..12u32 {
-                for kb in 0..12u32 {
+            // (kinds 4, 16, 17 and back 4 and 11 have non-Copy items: until
+            // rsc can tell, std-lite takes every vec IntoIter's items as
+            // Copy, G123; G125's is_copy makes them exact)
+            let skip = |k: u32, back: bool| !super::NONCOPY_EXACT && (k == 4 || if back { k == 11 } else { k >= 16 });
+            for ka in 0..18u32 {
+                for kb in 0..18u32 {
+                    if skip(ka, false) || skip(kb, false) {
+                        continue;
+                    }
                     for la in lens {
                         for lb in lens {
                             for c in 0..17u32 {
                                 let r = side!(ka, 1, la, 'a', |a| side!(kb, 10, lb, 'b', |b| consume(c, a, b)));
                                 out.push(format!("{} {} {} {} {}: {} end[{}]", ka, kb, la, lb, c, r, super::take_log()));
                             }
-                            if ka < 9 && kb < 9 {
+                            if ka < 12 && kb < 12 && !skip(ka, true) && !skip(kb, true) {
                                 for c in 0..5u32 {
                                     let r = side_de!(ka, 1, la, 'a', |a| side_de!(kb, 10, lb, 'b', |b| consume_back(c, a, b)));
                                     out.push(format!("{} {} {} {} back{}: {} end[{}]", ka, kb, la, lb, c, r, super::take_log()));
@@ -684,6 +702,9 @@ mod c {
         v.iter()
     }
     zips!();
+    pub fn arr9(lo: u32) -> std::array::IntoIter<u32, 9> {
+        [lo, lo + 1, lo + 2, lo + 3, lo + 4, lo + 5, lo + 6, lo + 7, lo + 8].into_iter()
+    }
 }
 
 /// Over std-lite's: its traits, Option, Result, Vec, HashMap and the slice
@@ -715,7 +736,14 @@ mod s {
         stdlite::slice::SliceExt::iter(v)
     }
     zips!();
+    /// rsc lowers an array's by-value into_iter to vec::IntoIter's.
+    pub fn arr9(lo: u32) -> stdlite::vec::IntoIter<u32> {
+        IntoIterator::into_iter(vecu(lo, 9))
+    }
 }
+
+/// G123: false until rsc can tell a Copy T (vec::IntoIter's TRA).
+const NONCOPY_EXACT: bool = false;
 
 fn main() {
     let mut n = 0;

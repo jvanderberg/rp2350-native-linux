@@ -469,10 +469,20 @@ impl<T> IntoIter<T> {
     }
 }
 
+/// G123: whether T is Copy, core's `NonDrop` (vec::IntoIter is then
+/// TrustedRandomAccessNoCoerce). Every T is taken as Copy for now (the
+/// README's known difference). G125: exact once is_copy lands.
+fn copy_items<T>() -> bool {
+    true
+}
+
 impl<T> Iterator for IntoIter<T> {
     type Item = T;
+    /// TrustedLen; TrustedRandomAccessNoCoerce when T is Copy (core's
+    /// NonDrop), never TrustedRandomAccess proper (alloc's). (G125: exact
+    /// once is_copy lands.)
     fn __rsc_spec() -> u8 {
-        1
+        if copy_items::<T>() { 3 } else { 1 }
     }
     fn next(&mut self) -> Option<T> {
         let r = self.ptr;

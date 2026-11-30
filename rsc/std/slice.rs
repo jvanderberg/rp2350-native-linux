@@ -362,7 +362,7 @@ impl<'a, T> Clone for Iter<'a, T> {
 impl<'a, T> Iterator for Iter<'a, T> {
     type Item = &'a T;
     fn __rsc_spec() -> u8 {
-        3
+        7
     }
     fn next(&mut self) -> Option<&'a T> {
         let r = self.ptr;
@@ -449,7 +449,7 @@ impl<'a, T> IterMut<'a, T> {
 impl<'a, T> Iterator for IterMut<'a, T> {
     type Item = &'a mut T;
     fn __rsc_spec() -> u8 {
-        3
+        7
     }
     fn next(&mut self) -> Option<&'a mut T> {
         let r = self.ptr;
@@ -631,7 +631,7 @@ impl<T> SliceIndex<[T]> for RangeToInclusive<usize> {
 // ---- G60: chunks, chunks_mut, chunks_exact, rchunks, windows ----
 //
 // core's: the same items, size_hint, nth, last and back end (each one
-// O(1)), TrustedLen and TrustedRandomAccess (`__rsc_spec` 3).
+// O(1)), TrustedLen and both TrustedRandomAccess kinds (`__rsc_spec` 7).
 
 /// The chunks in `len` items (core's `div_ceil`).
 fn n_chunks(len: usize, size: usize) -> usize {
@@ -653,7 +653,7 @@ impl<'a, T> Clone for Chunks<'a, T> {
 impl<'a, T> Iterator for Chunks<'a, T> {
     type Item = &'a [T];
     fn __rsc_spec() -> u8 {
-        3
+        7
     }
     fn next(&mut self) -> Option<&'a [T]> {
         let v = self.v;
@@ -742,7 +742,7 @@ impl<'a, T> ChunksMut<'a, T> {
 impl<'a, T> Iterator for ChunksMut<'a, T> {
     type Item = &'a mut [T];
     fn __rsc_spec() -> u8 {
-        3
+        7
     }
     fn next(&mut self) -> Option<&'a mut [T]> {
         if self.len == 0 {
@@ -837,7 +837,7 @@ impl<'a, T> Clone for ChunksExact<'a, T> {
 impl<'a, T> Iterator for ChunksExact<'a, T> {
     type Item = &'a [T];
     fn __rsc_spec() -> u8 {
-        3
+        7
     }
     fn next(&mut self) -> Option<&'a [T]> {
         let v = self.v;
@@ -913,7 +913,7 @@ impl<'a, T> Clone for RChunks<'a, T> {
 impl<'a, T> Iterator for RChunks<'a, T> {
     type Item = &'a [T];
     fn __rsc_spec() -> u8 {
-        3
+        7
     }
     fn next(&mut self) -> Option<&'a [T]> {
         let v = self.v;
@@ -1000,7 +1000,7 @@ impl<'a, T> Clone for Windows<'a, T> {
 impl<'a, T> Iterator for Windows<'a, T> {
     type Item = &'a [T];
     fn __rsc_spec() -> u8 {
-        3
+        7
     }
     fn next(&mut self) -> Option<&'a [T]> {
         let v = self.v;
