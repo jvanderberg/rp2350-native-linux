@@ -166,9 +166,6 @@ From the 3.4 dyn import (batch 8), each with a known line:
   `rustc_regions_regions_nested_fns` (E0502). Its known line also notes
   borrowck's own gap, the E0521 into a higher-ranked dyn FnMut's argument.
   G124 and G127 are fixed in batch 9b.
-- G129: `rustc_moves_issue_22536_copy_mustnt_zero` (E0382, E0507): `impl<R:
-  Resources> Copy for BufferHandle<R>`, whose field is `<R as
-  Resources>::Buffer`, isn't taken as Copy.
 
 ## Borrowck's own
 

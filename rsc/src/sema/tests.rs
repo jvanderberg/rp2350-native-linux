@@ -2247,6 +2247,27 @@ fn sys_intrinsics() {
     }
 }
 
+/// G129: `impl<X: R> Copy for H<X>` of an `X::B` field (`type B: Copy`)
+/// makes H<X> Copy for any X (its hidden `X::B` Copy at each use), but
+/// `impl<T> Copy for W<T>` of a `T` field (rustc's E0204) still needs T
+/// Copy: never a bitwise copy of a non-Copy field.
+#[test]
+fn copy_impl_args_mask() {
+    let src = "struct NC;\ntrait R { type B: Copy; }\nimpl R for NC { type B = u32; }\nstruct H<X: R> { raw: X::B }\nimpl<X: R> Copy for H<X> {}\nimpl<X: R> Clone for H<X> { fn clone(&self) -> H<X> { *self } }\nstruct W<T>(T);\nimpl<T> Copy for W<T> {}\nimpl<T> Clone for W<T> { fn clone(&self) -> W<T> { loop {} } }\nfn main() {}";
+    let (c, d) = run(src);
+    assert!(d.is_empty(), "{}", show(&d));
+    let mut c = c.unwrap();
+    let adt = |c: &Analyzed, n: &str| c.tcx.adts.iter().position(|a| c.sy.str(a.name) == n).map(|i| crate::ty::AdtId(i as u32)).unwrap();
+    let (nc, h, w) = (adt(&c, "NC"), adt(&c, "H"), adt(&c, "W"));
+    let nct = c.tcx.intern(TyKind::Adt(nc, Vec::new()));
+    let u = c.tcx.intern(TyKind::Int(crate::ty::IntTy::U32));
+    let ht = c.tcx.intern(TyKind::Adt(h, alloc::vec![nct, u]));
+    let hn = c.tcx.intern(TyKind::Adt(h, alloc::vec![nct, nct]));
+    let wn = c.tcx.intern(TyKind::Adt(w, alloc::vec![nct]));
+    let wu = c.tcx.intern(TyKind::Adt(w, alloc::vec![u]));
+    assert!(c.tcx.is_copy(ht) && !c.tcx.is_copy(hn) && !c.tcx.is_copy(wn) && c.tcx.is_copy(wu));
+}
+
 /// Plan 3.5.2 (G125): `is_copy::<T>()` is `NullaryOp(IsCopy, T)`, which
 /// codegen answers with `Tcx::is_copy`; each instance of a generic body has
 /// its T substituted (`T`: the generic body itself).

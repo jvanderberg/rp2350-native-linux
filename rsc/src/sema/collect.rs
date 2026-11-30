@@ -1136,6 +1136,17 @@ impl Sema {
                 }
             }
         }
+        // G129: a bound's associated type the trait declares Copy (`type
+        // Buf: Copy`): the parameter standing for it copies
+        for b in out.iter() {
+            for (k, &a) in b.args.iter().enumerate() {
+                if let TyKind::Param(p @ 0..64) = *self.kind(a) {
+                    if self.traits[b.tr as usize].supers.iter().any(|s| s.tr == COPY && matches!(*self.kind(s.ty), TyKind::Param(q) if q == k as u32 + 1)) {
+                        copy |= 1u64 << p;
+                    }
+                }
+            }
+        }
         (sc, n, copy, out)
     }
 
@@ -1984,7 +1995,13 @@ impl Sema {
         // supertrait bounds of `Self::I`, implied where `Self: Tr` is
         for (k, bs, sp) in abounds {
             let at = self.ty(TyKind::Param(1 + n + k));
-            scopy |= self.param_bounds(ast, bs, at, tsc, Some(self_t), file, sp, &mut supers);
+            let c = self.param_bounds(ast, bs, at, tsc, Some(self_t), file, sp, &mut supers);
+            // G129: `type Buf: Copy`, as `trait Step: Copy` (a bound's
+            // `T::Buf` copies: generic_bounds)
+            if (1 + n + k) < 64 && c & (1u64 << (1 + n + k)) != 0 {
+                supers.push(Bound { ty: at, tr: COPY, args: Vec::new() });
+            }
+            scopy |= c;
         }
         // the bounds' unnamed associated types: parameters too (inherited),
         // named under their bound's type (`Self::Target`, `Self::I::Item`)
@@ -2092,6 +2109,32 @@ impl Sema {
         }
     }
 
+    /// `impl<..> Copy for A<..>` over A's parameters (G104), the impl's
+    /// Copy bits `icopy`. G129: the arguments that must be Copy are the
+    /// ones it bounds so and the hidden ones (`impl<R: Tr> Copy for H<R>` of
+    /// an `R::Buf` field: `R::Buf`'s, at each use, not R's), when every
+    /// field is Copy so; else all, as derive's (`impl<T> Copy for W<T>` of a
+    /// `T` field, rustc's E0204: never a bitwise copy of a String).
+    #[inline(never)]
+    fn copy_impl(&mut self, a: AdtId, args: &[TyId], icopy: u64) {
+        self.tcx.adts[a.0 as usize].is_copy = true;
+        let (n, g) = (self.adtinfo[a.0 as usize].params, self.tcx.adts[a.0 as usize].generics.min(64));
+        // (only when the impl's parameters are A's, in order: `impl<R> ..
+        // for H<R>`, its hidden ones included)
+        if args.len() != g as usize || args.iter().enumerate().any(|(j, &t)| !matches!(*self.kind(t), TyKind::Param(q) if q == j as u32)) {
+            return;
+        }
+        let mut m = 0u64;
+        for j in 0..g {
+            if j >= n || icopy & (1u64 << j) != 0 {
+                m |= 1u64 << j;
+            }
+        }
+        if m.count_ones() < g && self.tcx.adt(a).variants.iter().all(|v| v.fields.iter().all(|f| self.tcx.is_copy_in(f.ty, m))) {
+            self.tcx.copy_args.push((a, m));
+        }
+    }
+
     /// `impl<T: B> Tr<U> for Ty<T> { .. }`: an `ImplInfo`, its methods
     /// checked against the trait's (E0046, E0407, E0201; signatures once
     /// the headers are done), and coherence (E0117, E0119).
@@ -2117,7 +2160,10 @@ impl Sema {
         // crate's ADT, over its parameters: as `#[derive(Copy)]`
         if tr == COPY || tr == SIZED {
             match *self.kind(self_ty) {
-                TyKind::Adt(a, ref args) if tr == COPY && !self.is_std_adt(a) && im.items.len == 0 && args.iter().all(|&t| matches!(self.kind(t), TyKind::Param(_))) => self.tcx.adts[a.0 as usize].is_copy = true,
+                TyKind::Adt(a, ref args) if tr == COPY && !self.is_std_adt(a) && im.items.len == 0 && args.iter().all(|&t| matches!(self.kind(t), TyKind::Param(_))) => {
+                    let args = args.clone();
+                    self.copy_impl(a, &args, icopy);
+                }
                 _ => self.unsupported(file, item.sp, "this `impl Copy` (use `#[derive(Clone, Copy)]`)"),
             }
             return;

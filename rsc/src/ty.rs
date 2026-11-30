@@ -684,6 +684,10 @@ pub struct Tcx {
     /// The closures (M6), by `ClosureId`. Carried in `.rmeta` with the
     /// generic fns that contain them, so a user instance can be built.
     pub closures: Vec<ClosureDef>,
+    /// G129: a Copy ADT whose `impl Copy` needs only some of its
+    /// arguments Copy (`impl<R: Tr> Copy for H<R>`: none): bit j set,
+    /// argument j must be. An ADT not here needs all of them (derive's).
+    pub copy_args: Vec<(AdtId, u64)>,
     /// `intern`'s hash table: open addressing, 0 = empty, else index + 1.
     /// Private to `intern`.
     #[doc(hidden)]
@@ -869,7 +873,10 @@ impl Tcx {
             TyKind::Ref(Mutbl::Mut, _) | TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..) => false,
             TyKind::Tuple(ts) => ts.iter().all(|&x| self.copy(x, cp)),
             TyKind::Array(x, _) => self.copy(*x, cp),
-            TyKind::Adt(a, xs) => self.adt(*a).is_copy && xs.iter().all(|&x| self.copy(x, cp)),
+            TyKind::Adt(a, xs) => {
+                let m = self.copy_args.iter().find(|c| c.0 == *a).map_or(u64::MAX, |c| c.1);
+                self.adt(*a).is_copy && xs.iter().enumerate().all(|(j, &x)| j < 64 && m & (1u64 << j) == 0 || self.copy(x, cp))
+            }
         }
     }
     /// Whether dropping a value of `t` runs code: an ADT with an `impl
