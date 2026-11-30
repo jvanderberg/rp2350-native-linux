@@ -1033,6 +1033,33 @@ pub trait StrExt: StrLike {
         &s[i..j]
     }
 
+    /// G67: core's: matches taken from the start while they follow on
+    /// (an empty `&str` stops it: rustc's first reject).
+    fn trim_start_matches<P: Pattern>(&self, mut pat: P) -> &str {
+        let s = self.__rsc_str();
+        let mut i = 0;
+        while let Some(n) = pat.__rsc_at(s, i, s.len()) {
+            if n == 0 {
+                break;
+            }
+            i += n;
+        }
+        &s[i..]
+    }
+
+    /// As trim_start_matches, from the end.
+    fn trim_end_matches<P: Pattern>(&self, mut pat: P) -> &str {
+        let s = self.__rsc_str();
+        let mut j = s.len();
+        while let Some(n) = pat.__rsc_back(s, 0, j) {
+            if n == 0 {
+                break;
+            }
+            j -= n;
+        }
+        &s[..j]
+    }
+
     /// alloc's: room for `self.len()` when a match is no longer than
     /// `to`, then each piece and `to` in turn.
     fn replace<P: Pattern>(&self, from: P, to: &str) -> String {

@@ -221,6 +221,16 @@ pub trait SliceExt<T> {
         let s = self.__rsc_m();
         insertion_sort(s, |a: &T, b: &T| f(a) < f(b))
     }
+
+    /// G72: the stable sort, as sort_unstable is (rustc's for up to 20
+    /// elements: the same comparisons; README's Known differences).
+    fn sort_unstable_by<F: FnMut(&T, &T) -> Ordering>(&mut self, compare: F) {
+        SliceExt::sort_by(self.__rsc_m(), compare)
+    }
+
+    fn sort_unstable_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, f: F) {
+        SliceExt::sort_by_key(self.__rsc_m(), f)
+    }
 }
 
 impl<T> SliceExt<T> for [T] {
