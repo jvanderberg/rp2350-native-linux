@@ -1,0 +1,24 @@
+//@ milestone: M5
+//@ expect: accept
+// From rustc's tests/ui/regions/regions-close-over-type-parameter-successfully.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
+// with its //@ directives and //~ annotations removed.
+// A test where we (successfully) close over a reference into
+// an object.
+
+trait SomeTrait { fn get(&self) -> isize; }
+
+impl<'a> SomeTrait for &'a isize {
+    fn get(&self) -> isize {
+        **self
+    }
+}
+
+fn make_object<'a,A:SomeTrait+'a>(v: A) -> Box<dyn SomeTrait+'a> {
+    Box::new(v) as Box<dyn SomeTrait+'a>
+}
+
+fn main() {
+    let i: isize = 22;
+    let obj = make_object(&i);
+    assert_eq!(22, obj.get());
+}

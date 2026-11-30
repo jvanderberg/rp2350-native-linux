@@ -21,8 +21,12 @@ impl B<'_> {
         let mut ops = ops.into_iter();
         let mut next = || ops.next().expect("intrinsic arity");
         match k {
-            Intr::SizeOf | Intr::AlignOf => {
-                let n = if k == Intr::SizeOf { NullOp::SizeOf } else { NullOp::AlignOf };
+            Intr::SizeOf | Intr::AlignOf | Intr::IsCopy => {
+                let n = match k {
+                    Intr::SizeOf => NullOp::SizeOf,
+                    Intr::AlignOf => NullOp::AlignOf,
+                    _ => NullOp::IsCopy,
+                };
                 self.assign(dest, Rvalue::NullaryOp(n, targs[0]), span);
             }
             Intr::Forget => {

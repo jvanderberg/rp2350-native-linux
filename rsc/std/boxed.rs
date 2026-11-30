@@ -104,3 +104,17 @@ impl<T: Ord> Ord for Box<T> {
         Ord::cmp(&**self, &**other)
     }
 }
+
+// ---- G70: AsRef and AsMut (alloc's for Box) ----
+
+impl<T> super::convert::AsRef<T> for Box<T> {
+    fn as_ref(&self) -> &T {
+        &**self
+    }
+}
+
+impl<T> super::convert::AsMut<T> for Box<T> {
+    fn as_mut(&mut self) -> &mut T {
+        &mut **self
+    }
+}

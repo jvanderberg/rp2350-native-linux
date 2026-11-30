@@ -35,8 +35,13 @@ borrowck sides. Changes at the freeze, beyond S's draft:
   `dyn Trait` is E0277 ("the size for values of type `dyn Tr` cannot be
   known"). It appears only behind `&`, `&mut`, `*const`, `*mut` and Box.
   Those pointers are C's `Pair`: data, then vtable.
-- Bare `Trait` in a type position (2015 style) is "unsupported", and
-  `impl Trait for dyn Other` is "unsupported".
+- Bare `Trait` in a type position (2015 style) is "unsupported".
+  `impl Trait for dyn Other` is supported (amended 2026-11-30, G133): for
+  a dyn self type, selection and mono consult the impls as well as the
+  vtable, and an impl whose self type is exactly that dyn wins over a
+  blanket impl over a bare parameter (rsc doesn't track `Sized`, so a lone
+  blanket accepted for a dyn is a missed error). Inherent `impl dyn Other
+  { .. }` stays "unsupported".
 - Printing is `dyn Tr`, without the arguments (amended at S's 3.4 trim,
   2026-11-29: diagnostics text only; rustc prints `dyn Tr<A, Item = B>`).
   `dyn 'a` alone (E0224) is not diagnosed: a missed error.
@@ -168,7 +173,15 @@ helper isn't needed. Rc<dyn> is not in M6 (plan 3.5's Rc is for sized T).
 ## 3.4.8 Borrowck (B)
 
 - The object lifetime: `&'a dyn Tr` is `&'a (dyn Tr + 'a)`, and `Box<dyn
-  Tr>` is `Box<dyn Tr + 'static>`, as rustc's defaults.
+  Tr>` is `Box<dyn Tr + 'static>`, as rustc's defaults. Amended
+  2026-11-30 (B's dyn import, G126/G127): the `'static` default applies
+  in items and in user-written signatures. In a body (a `let` ascription,
+  `as`, a turbofish) an unwritten `Box<dyn Tr>` object lifetime is
+  inferred, as rustc's "inferred in expressions"; only a written
+  `+ 'static` constrains it (G126). In compiler-made signatures (drop glue
+  and the other `fresh_regions` users in rt.rs), a dyn's object lifetime in
+  an input is fresh, like an ADT's lifetimes, and `'static` only in the
+  result (G127).
 - At an unsizing, the source type's regions must outlive the object
   lifetime. A `Box<dyn Fn()>` of a closure that borrows a local is E0597,
   or E0373 for the closure, as rustc reports it.
