@@ -120,7 +120,8 @@ pub trait Default {
 /// conversions (`u32: From<u8>`, `f64: From<i32>`, `u32: From<char>`, ..):
 /// `rs.from.N`, a cast. G70's AsRef and AsMut (core's, with the
 /// forwarding impls for references; std-lite has the impls for its
-/// types).
+/// types); G85's Infallible, TryFrom and TryInto with core's blanket
+/// impls (std-lite has the integer and char ones).
 const CONVERT_SRC: &[u8] = b"
 pub trait From<T> {
     fn from(value: T) -> Self;
@@ -157,6 +158,28 @@ impl<T: ?Sized + AsRef<U>, U: ?Sized> AsRef<U> for &mut T {
 impl<T: ?Sized + AsMut<U>, U: ?Sized> AsMut<U> for &mut T {
     fn as_mut(&mut self) -> &mut U {
         <T as AsMut<U>>::as_mut(*self)
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Infallible {}
+pub trait TryFrom<T>: Sized {
+    type Error;
+    fn try_from(value: T) -> Result<Self, Self::Error>;
+}
+pub trait TryInto<T>: Sized {
+    type Error;
+    fn try_into(self) -> Result<T, Self::Error>;
+}
+impl<T, U: TryFrom<T>> TryInto<U> for T {
+    type Error = U::Error;
+    fn try_into(self) -> Result<U, U::Error> {
+        U::try_from(self)
+    }
+}
+impl<T, U: Into<T>> TryFrom<U> for T {
+    type Error = Infallible;
+    fn try_from(value: U) -> Result<T, Infallible> {
+        Ok(U::into(value))
     }
 }
 ";

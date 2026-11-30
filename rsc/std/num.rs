@@ -1573,6 +1573,511 @@ impl FloatExt for f32 {
     }
 }
 
+// ---- G85: TryFrom between the integers (the lossless pairs are From's,
+// through core's blanket TryFrom) ----
+
+/// core's: out of range, below (NegOverflow) or above (PosOverflow).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TryFromIntError(IntErrorKind);
+
+impl fmt::Display for TryFromIntError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.pad("out of range integral type conversion attempted")
+    }
+}
+
+/// For `?` from an Infallible conversion. (G118: core's body is
+/// `match x {}`, E0004 in rsc for now; `x` can't exist, so this one
+/// never runs.)
+impl super::convert::From<super::convert::Infallible> for TryFromIntError {
+    fn from(x: super::convert::Infallible) -> TryFromIntError {
+        let _ = x;
+        unreachable!()
+    }
+}
+
+/// `v` as B if B holds it: a negative only in a signed B down to its MIN.
+fn try_int<A: IntExt, B: IntExt>(v: A) -> Result<B, TryFromIntError> {
+    let (sa, sb) = (A::__rsc_shape(), B::__rsc_shape());
+    let r = v.__rsc_raw();
+    if sa >= 256 && neg(r) {
+        if sb >= 256 && (r as i64) >= (min_raw(sb) as i64) {
+            return Ok(B::__rsc_from_raw(r));
+        }
+        return Err(TryFromIntError(IntErrorKind::NegOverflow));
+    }
+    if r <= max_raw(sb) { Ok(B::__rsc_from_raw(r)) } else { Err(TryFromIntError(IntErrorKind::PosOverflow)) }
+}
+
+impl super::convert::TryFrom<i8> for u8 {
+    type Error = TryFromIntError;
+    fn try_from(v: i8) -> Result<u8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i8> for u16 {
+    type Error = TryFromIntError;
+    fn try_from(v: i8) -> Result<u16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i8> for u32 {
+    type Error = TryFromIntError;
+    fn try_from(v: i8) -> Result<u32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i8> for u64 {
+    type Error = TryFromIntError;
+    fn try_from(v: i8) -> Result<u64, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i8> for usize {
+    type Error = TryFromIntError;
+    fn try_from(v: i8) -> Result<usize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i16> for i8 {
+    type Error = TryFromIntError;
+    fn try_from(v: i16) -> Result<i8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i16> for u8 {
+    type Error = TryFromIntError;
+    fn try_from(v: i16) -> Result<u8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i16> for u16 {
+    type Error = TryFromIntError;
+    fn try_from(v: i16) -> Result<u16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i16> for u32 {
+    type Error = TryFromIntError;
+    fn try_from(v: i16) -> Result<u32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i16> for u64 {
+    type Error = TryFromIntError;
+    fn try_from(v: i16) -> Result<u64, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i16> for usize {
+    type Error = TryFromIntError;
+    fn try_from(v: i16) -> Result<usize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i32> for i8 {
+    type Error = TryFromIntError;
+    fn try_from(v: i32) -> Result<i8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i32> for i16 {
+    type Error = TryFromIntError;
+    fn try_from(v: i32) -> Result<i16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i32> for isize {
+    type Error = TryFromIntError;
+    fn try_from(v: i32) -> Result<isize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i32> for u8 {
+    type Error = TryFromIntError;
+    fn try_from(v: i32) -> Result<u8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i32> for u16 {
+    type Error = TryFromIntError;
+    fn try_from(v: i32) -> Result<u16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i32> for u32 {
+    type Error = TryFromIntError;
+    fn try_from(v: i32) -> Result<u32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i32> for u64 {
+    type Error = TryFromIntError;
+    fn try_from(v: i32) -> Result<u64, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i32> for usize {
+    type Error = TryFromIntError;
+    fn try_from(v: i32) -> Result<usize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i64> for i8 {
+    type Error = TryFromIntError;
+    fn try_from(v: i64) -> Result<i8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i64> for i16 {
+    type Error = TryFromIntError;
+    fn try_from(v: i64) -> Result<i16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i64> for i32 {
+    type Error = TryFromIntError;
+    fn try_from(v: i64) -> Result<i32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i64> for isize {
+    type Error = TryFromIntError;
+    fn try_from(v: i64) -> Result<isize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i64> for u8 {
+    type Error = TryFromIntError;
+    fn try_from(v: i64) -> Result<u8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i64> for u16 {
+    type Error = TryFromIntError;
+    fn try_from(v: i64) -> Result<u16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i64> for u32 {
+    type Error = TryFromIntError;
+    fn try_from(v: i64) -> Result<u32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i64> for u64 {
+    type Error = TryFromIntError;
+    fn try_from(v: i64) -> Result<u64, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<i64> for usize {
+    type Error = TryFromIntError;
+    fn try_from(v: i64) -> Result<usize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<isize> for i8 {
+    type Error = TryFromIntError;
+    fn try_from(v: isize) -> Result<i8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<isize> for i16 {
+    type Error = TryFromIntError;
+    fn try_from(v: isize) -> Result<i16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<isize> for i32 {
+    type Error = TryFromIntError;
+    fn try_from(v: isize) -> Result<i32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<isize> for i64 {
+    type Error = TryFromIntError;
+    fn try_from(v: isize) -> Result<i64, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<isize> for u8 {
+    type Error = TryFromIntError;
+    fn try_from(v: isize) -> Result<u8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<isize> for u16 {
+    type Error = TryFromIntError;
+    fn try_from(v: isize) -> Result<u16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<isize> for u32 {
+    type Error = TryFromIntError;
+    fn try_from(v: isize) -> Result<u32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<isize> for u64 {
+    type Error = TryFromIntError;
+    fn try_from(v: isize) -> Result<u64, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<isize> for usize {
+    type Error = TryFromIntError;
+    fn try_from(v: isize) -> Result<usize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u8> for i8 {
+    type Error = TryFromIntError;
+    fn try_from(v: u8) -> Result<i8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u16> for i8 {
+    type Error = TryFromIntError;
+    fn try_from(v: u16) -> Result<i8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u16> for i16 {
+    type Error = TryFromIntError;
+    fn try_from(v: u16) -> Result<i16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u16> for isize {
+    type Error = TryFromIntError;
+    fn try_from(v: u16) -> Result<isize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u16> for u8 {
+    type Error = TryFromIntError;
+    fn try_from(v: u16) -> Result<u8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u32> for i8 {
+    type Error = TryFromIntError;
+    fn try_from(v: u32) -> Result<i8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u32> for i16 {
+    type Error = TryFromIntError;
+    fn try_from(v: u32) -> Result<i16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u32> for i32 {
+    type Error = TryFromIntError;
+    fn try_from(v: u32) -> Result<i32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u32> for isize {
+    type Error = TryFromIntError;
+    fn try_from(v: u32) -> Result<isize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u32> for u8 {
+    type Error = TryFromIntError;
+    fn try_from(v: u32) -> Result<u8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u32> for u16 {
+    type Error = TryFromIntError;
+    fn try_from(v: u32) -> Result<u16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u32> for usize {
+    type Error = TryFromIntError;
+    fn try_from(v: u32) -> Result<usize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u64> for i8 {
+    type Error = TryFromIntError;
+    fn try_from(v: u64) -> Result<i8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u64> for i16 {
+    type Error = TryFromIntError;
+    fn try_from(v: u64) -> Result<i16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u64> for i32 {
+    type Error = TryFromIntError;
+    fn try_from(v: u64) -> Result<i32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u64> for i64 {
+    type Error = TryFromIntError;
+    fn try_from(v: u64) -> Result<i64, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u64> for isize {
+    type Error = TryFromIntError;
+    fn try_from(v: u64) -> Result<isize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u64> for u8 {
+    type Error = TryFromIntError;
+    fn try_from(v: u64) -> Result<u8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u64> for u16 {
+    type Error = TryFromIntError;
+    fn try_from(v: u64) -> Result<u16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u64> for u32 {
+    type Error = TryFromIntError;
+    fn try_from(v: u64) -> Result<u32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<u64> for usize {
+    type Error = TryFromIntError;
+    fn try_from(v: u64) -> Result<usize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<usize> for i8 {
+    type Error = TryFromIntError;
+    fn try_from(v: usize) -> Result<i8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<usize> for i16 {
+    type Error = TryFromIntError;
+    fn try_from(v: usize) -> Result<i16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<usize> for i32 {
+    type Error = TryFromIntError;
+    fn try_from(v: usize) -> Result<i32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<usize> for i64 {
+    type Error = TryFromIntError;
+    fn try_from(v: usize) -> Result<i64, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<usize> for isize {
+    type Error = TryFromIntError;
+    fn try_from(v: usize) -> Result<isize, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<usize> for u8 {
+    type Error = TryFromIntError;
+    fn try_from(v: usize) -> Result<u8, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<usize> for u16 {
+    type Error = TryFromIntError;
+    fn try_from(v: usize) -> Result<u16, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<usize> for u32 {
+    type Error = TryFromIntError;
+    fn try_from(v: usize) -> Result<u32, TryFromIntError> {
+        try_int(v)
+    }
+}
+
+impl super::convert::TryFrom<usize> for u64 {
+    type Error = TryFromIntError;
+    fn try_from(v: usize) -> Result<u64, TryFromIntError> {
+        try_int(v)
+    }
+}
+
 // ---- G50: FromStr for f64 and f32 ----
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

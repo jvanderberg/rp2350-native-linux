@@ -89,7 +89,8 @@ pub mod default {
     pub use core::default::*;
 }
 pub mod convert {
-    pub use core::convert::{From, Into};
+    pub use core::convert::{From, Infallible, Into};
+    use crate::result::Result;
     /// rsc's CONVERT_SRC's G70 traits, std-lite's own here (core has the
     /// impls for str and [T] that std-lite gives).
     pub trait AsRef<T: ?Sized> {
@@ -111,6 +112,23 @@ pub mod convert {
     impl<T: ?Sized + AsMut<U>, U: ?Sized> AsMut<U> for &mut T {
         fn as_mut(&mut self) -> &mut U {
             <T as AsMut<U>>::as_mut(*self)
+        }
+    }
+    /// G85's, std-lite's own here too; without core's blanket TryFrom
+    /// over Into, which rustc's coherence refuses outside core (E0119),
+    /// so the host checks call the lossy impls.
+    pub trait TryFrom<T>: Sized {
+        type Error;
+        fn try_from(value: T) -> Result<Self, Self::Error>;
+    }
+    pub trait TryInto<T>: Sized {
+        type Error;
+        fn try_into(self) -> Result<T, Self::Error>;
+    }
+    impl<T, U: TryFrom<T>> TryInto<U> for T {
+        type Error = U::Error;
+        fn try_into(self) -> Result<U, U::Error> {
+            U::try_from(self)
         }
     }
 }
