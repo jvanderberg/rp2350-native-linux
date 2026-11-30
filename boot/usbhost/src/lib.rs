@@ -26,6 +26,7 @@
 extern crate std;
 
 pub mod desc;
+pub mod hid;
 pub mod host;
 
 pub use host::{Host, Keys};

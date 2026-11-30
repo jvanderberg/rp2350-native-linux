@@ -6,6 +6,7 @@
 //! got an address), so a broken device doesn't stop the others.
 
 use crate::desc::{self, Function, Iface, IntIn};
+use crate::hid;
 use crate::{Bus, Error, Speed, Target};
 
 /// Devices at once (hubs included).
@@ -37,10 +38,9 @@ macro_rules! retry {
 pub trait Keys {
     /// A boot report (modifiers, reserved, six key codes) from keyboard `kbd`.
     fn report(&mut self, kbd: u8, report: &[u8; 8]);
-    /// A boot mouse report from mouse `id`: the buttons (bit 0 left, 1
-    /// right, 2 middle, then the side buttons), the motion right and down,
-    /// and the wheel (up), the last 0 if the mouse doesn't send it.
-    fn mouse(&mut self, id: u8, report: &[u8; 4]);
+    /// A report from mouse `id`: its buttons, its motion right and down
+    /// and its wheel (0 if the mouse doesn't report one).
+    fn mouse(&mut self, id: u8, m: &hid::Motion);
     /// Device `id` went away (its keys and buttons are all up now).
     fn gone(&mut self, id: u8);
     /// Called on every pass over the pipes (what was held back can go).
@@ -55,8 +55,9 @@ enum Kind {
     /// `scan`: its ports not looked at yet (`serve` does, once).
     Hub { ports: u8, scan: bool },
     /// A keyboard (`kbd`: its interface and the LEDs it shows), a mouse
-    /// (`mouse`: its pipe), or both.
-    Hid { kbd: Option<(u8, u8)>, mouse: Option<u8> },
+    /// (`mouse`: its pipe, and its reports' layout in report protocol;
+    /// None: boot protocol), or both.
+    Hid { kbd: Option<(u8, u8)>, mouse: Option<(u8, Option<hid::Mouse>)> },
     Other,
 }
 
@@ -151,13 +152,14 @@ impl Host {
         for i in 0..MAX_DEVICES {
             let Some(d) = self.devs[i] else { continue };
             let mut buf = [0u8; 64];
-            if let Kind::Hid { mouse: Some(pipe), .. } = d.kind
+            if let Kind::Hid { mouse: Some((pipe, layout)), .. } = d.kind
                 && let Some(n) = bus.pipe_take(pipe, &mut buf)
-                && n >= 3
+                && let Some(m) = match layout {
+                    Some(l) => l.read(&buf[..n]),
+                    None => hid::boot(&buf[..n]),
+                }
             {
-                // the boot report's three bytes, and the wheel if it's there
-                let w = if n > 3 { buf[3] } else { 0 };
-                keys.mouse(kbd_id(i), &[buf[0], buf[1], buf[2], w]);
+                keys.mouse(kbd_id(i), &m);
             }
             let Some(pipe) = d.pipe else { continue };
             let Some(n) = bus.pipe_take(pipe, &mut buf) else { continue };
@@ -239,15 +241,33 @@ impl Host {
         match function {
             Function::Hub(ep) => self.hub_up(bus, slot, ep).await,
             Function::Hid { kbd, mouse } => {
-                // some devices refuse these; the boot protocol is a
-                // keyboard's default anyway (a mouse that refuses may
-                // send its own reports, which most lay out as the boot one)
-                for f in [kbd, mouse].into_iter().flatten() {
-                    let _ = bus.control_out(t, desc::set_protocol(f.iface, 0), &[]).await;
-                    let _ = bus.control_out(t, desc::set_idle(f.iface), &[]).await;
+                // A mouse stays in report protocol if its report descriptor
+                // says where its X and Y are (the wheel too, which many
+                // leave out of the boot report); else boot protocol. The
+                // descriptor goes in `cfg`, as much as fits.
+                let mut layout = None;
+                if let Some(m) = mouse
+                    && m.report_len > 0
+                {
+                    let len = usize::from(m.report_len).min(cfg.len());
+                    if let Ok(n) = retry!(bus_in(bus, t, desc::report_descriptor(m.iface, len as u16), &mut cfg[..len])) {
+                        layout = hid::parse(&cfg[..n]);
+                    }
+                }
+                // some devices refuse these; boot protocol is a keyboard's
+                // default anyway (a mouse that refuses may send its own
+                // reports, which most lay out as the boot one)
+                if let Some(k) = kbd {
+                    let _ = bus.control_out(t, desc::set_protocol(k.iface, 0), &[]).await;
+                    let _ = bus.control_out(t, desc::set_idle(k.iface), &[]).await;
+                }
+                if let Some(m) = mouse {
+                    let protocol = if layout.is_some() { 1 } else { 0 };
+                    let _ = bus.control_out(t, desc::set_protocol(m.iface, protocol), &[]).await;
+                    let _ = bus.control_out(t, desc::set_idle(m.iface), &[]).await;
                 }
                 let kbd = match kbd {
-                    Some(Iface { iface, ep }) => {
+                    Some(Iface { iface, ep, .. }) => {
                         let leds = keys.leds();
                         let _ = bus.control_out(t, desc::set_leds(iface), &[leds]).await;
                         self.devs[slot].as_mut().ok_or(Error::Protocol)?.pipe = self.open(bus, t, ep);
@@ -255,7 +275,7 @@ impl Host {
                     }
                     None => None,
                 };
-                let mouse = mouse.and_then(|m| self.open(bus, t, m.ep));
+                let mouse = mouse.and_then(|m| self.open(bus, t, m.ep)).map(|p| (p, layout));
                 self.set_kind(slot, Kind::Hid { kbd, mouse });
                 Ok(())
             }
@@ -340,7 +360,7 @@ impl Host {
     /// The caller records it in the device before opening another.
     fn open<B: Bus>(&self, bus: &mut B, t: Target, ep: IntIn) -> Option<u8> {
         let used = |p: u8| {
-            self.devs.iter().flatten().any(|d| d.pipe == Some(p) || matches!(d.kind, Kind::Hid { mouse: Some(m), .. } if m == p))
+            self.devs.iter().flatten().any(|d| d.pipe == Some(p) || matches!(d.kind, Kind::Hid { mouse: Some((m, _)), .. } if m == p))
         };
         let pipe = (1..=bus.pipes()).find(|&p| !used(p))?;
         // full speed: bInterval in frames (ms); low speed: at least 10 ms
@@ -382,7 +402,7 @@ impl Host {
                 bus.pipe_close(p);
             }
             if let Kind::Hid { mouse, .. } = d.kind {
-                if let Some(p) = mouse {
+                if let Some((p, _)) = mouse {
                     bus.pipe_close(p);
                 }
                 keys.gone(kbd_id(j));

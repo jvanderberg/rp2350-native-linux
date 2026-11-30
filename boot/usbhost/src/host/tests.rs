@@ -114,6 +114,10 @@ impl State {
                 let class = if is_hub { 9 } else { 0 };
                 Ok(vec![18, 1, 0, 2, class, 0, 0, mps0, 0x34, 0x12, 0x78, 0x56, 0, 1, 0, 0, 0, 1])
             }
+            // a receiver's mouse interface: hid's plain wheel mouse
+            (0x81, 6, 0x22) if matches!(self.devs[d].kind, FakeKind::Combo { .. }) && s.index == 1 => {
+                Ok(crate::hid::tests::PLAIN.to_vec())
+            }
             (0x80, 6, 2) => Ok(match self.devs[d].kind {
                 FakeKind::Hub { .. } => desc::tests::HUB_CONFIG.to_vec(),
                 FakeKind::Combo { .. } => desc::tests::COMBO_CONFIG.to_vec(),
@@ -245,11 +249,10 @@ impl Bus for FakeBus {
                 buf[..8].copy_from_slice(&reports.remove(0));
                 Some(8)
             }
-            // a mouse that sends no wheel: three bytes
+            // in report protocol: buttons, X, Y, the wheel
             FakeKind::Combo { moves, .. } if ep == 2 && !moves.is_empty() => {
-                let m = moves.remove(0);
-                buf[..3].copy_from_slice(&m[..3]);
-                Some(3)
+                buf[..4].copy_from_slice(&moves.remove(0));
+                Some(4)
             }
             FakeKind::Hub { .. } if dead => None,
             FakeKind::Hub { ports } => {
@@ -272,7 +275,7 @@ impl Bus for FakeBus {
 #[derive(Default)]
 struct Sink {
     reports: Vec<(u8, [u8; 8])>,
-    moves: Vec<(u8, [u8; 4])>,
+    moves: Vec<(u8, crate::hid::Motion)>,
     gone: Vec<u8>,
     leds: u8,
 }
@@ -280,8 +283,8 @@ impl Keys for Rc<RefCell<Sink>> {
     fn report(&mut self, kbd: u8, r: &[u8; 8]) {
         self.borrow_mut().reports.push((kbd, *r));
     }
-    fn mouse(&mut self, id: u8, r: &[u8; 4]) {
-        self.borrow_mut().moves.push((id, *r));
+    fn mouse(&mut self, id: u8, m: &crate::hid::Motion) {
+        self.borrow_mut().moves.push((id, *m));
     }
     fn gone(&mut self, kbd: u8) {
         self.borrow_mut().gone.push(kbd);
@@ -468,13 +471,17 @@ fn keyboard_and_mouse_receiver() {
     assert_eq!(rig.st.borrow().pipes.iter().flatten().count(), 3);
     if let FakeKind::Combo { reports, moves } = &mut rig.st.borrow_mut().devs[rx].kind {
         reports.push([0, 0, 4, 0, 0, 0, 0, 0]);
-        moves.push([1, 5, 0xfd, 0]);
+        moves.push([1, 5, 0xfd, 0xff]);
     }
     rig.step(10);
     assert_eq!(rig.sink.borrow().reports.len(), 1);
     let id = rig.sink.borrow().reports[0].0;
-    // the wheel the mouse didn't send is 0
-    assert_eq!(rig.sink.borrow().moves, [(id, [1, 5, 0xfd, 0])]);
+    // read as its report descriptor says, the wheel too (a notch down)
+    let m = crate::hid::Motion { buttons: 1, dx: 5, dy: -3, wheel: -1 };
+    assert_eq!(rig.sink.borrow().moves, [(id, m)]);
+    // the mouse was left in report protocol, the keyboard put in boot
+    let log = rig.st.borrow().log.join("\n");
+    assert!(log.contains("21 0b 0001 0001 -> true") && log.contains("21 0b 0000 0000 -> true"), "{log}");
     rig.st.borrow_mut().unplug(hub, 2);
     rig.step(20);
     assert_eq!((rig.keyboards(), rig.mice()), (0, 0));

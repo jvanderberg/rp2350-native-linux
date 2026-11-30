@@ -441,20 +441,20 @@ impl Keys for IoKeys {
         }
         self.push(kbd, io::KBD_REPORT, report);
     }
-    fn mouse(&mut self, id: u8, r: &[u8; 4]) {
+    fn mouse(&mut self, id: u8, m: &usbhost::hid::Motion) {
         // another mouse, or the buttons changed: what's held goes first
-        if self.held.is_some_and(|h| h.id != id || h.buttons != r[0]) {
+        if self.held.is_some_and(|h| h.id != id || h.buttons != m.buttons) {
             self.flush();
         }
         // what's still held (the ring is full) takes the buttons as they
         // are now, and the motion summed; an event with no motion still
         // goes (`flush` sends one at least), for its buttons
-        let h = self.held.get_or_insert(Held { id, buttons: r[0], dx: 0, dy: 0, wheel: 0 });
+        let h = self.held.get_or_insert(Held { id, buttons: m.buttons, dx: 0, dy: 0, wheel: 0 });
         h.id = id;
-        h.buttons = r[0];
-        h.dx += i32::from(r[1] as i8);
-        h.dy += i32::from(r[2] as i8);
-        h.wheel += i32::from(r[3] as i8);
+        h.buttons = m.buttons;
+        h.dx = h.dx.saturating_add(m.dx);
+        h.dy = h.dy.saturating_add(m.dy);
+        h.wheel = h.wheel.saturating_add(m.wheel);
         self.flush();
     }
     fn idle(&mut self) {

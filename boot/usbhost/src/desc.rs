@@ -8,6 +8,8 @@ pub const DT_CONFIG: u8 = 2;
 pub const DT_INTERFACE: u8 = 4;
 pub const DT_ENDPOINT: u8 = 5;
 pub const DT_HUB: u8 = 0x29;
+pub const DT_HID: u8 = 0x21;
+pub const DT_REPORT: u8 = 0x22;
 
 pub const CLASS_HID: u8 = 3;
 pub const CLASS_HUB: u8 = 9;
@@ -59,6 +61,10 @@ pub fn clear_hub_feature(feature: u16) -> Setup {
 pub fn set_protocol(iface: u8, protocol: u16) -> Setup {
     Setup { request_type: 0x21, request: 0x0b, value: protocol, index: u16::from(iface), length: 0 }
 }
+/// GET_DESCRIPTOR of an interface's HID report descriptor.
+pub fn report_descriptor(iface: u8, length: u16) -> Setup {
+    Setup { request_type: 0x81, request: 6, value: u16::from(DT_REPORT) << 8, index: u16::from(iface), length }
+}
 /// HID SET_IDLE: 0 reports only on change.
 pub fn set_idle(iface: u8) -> Setup {
     Setup { request_type: 0x21, request: 0x0a, value: 0, index: u16::from(iface), length: 0 }
@@ -76,11 +82,13 @@ pub struct IntIn {
     pub interval: u8,
 }
 
-/// A boot interface: its number and its interrupt IN endpoint.
+/// A boot interface: its number, its interrupt IN endpoint and its
+/// report descriptor's length (from its HID descriptor; 0: none said).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Iface {
     pub iface: u8,
     pub ep: IntIn,
+    pub report_len: u16,
 }
 
 /// What a configuration offers this host.
@@ -102,9 +110,10 @@ pub fn parse_config(c: &[u8]) -> Option<(u8, Function)> {
     }
     let value = c[5];
     let (mut kbd, mut mouse) = (None, None);
-    // the interface being read: its number, and whether it is a hub
-    // (Some(0)), a boot keyboard (Some(1)) or a boot mouse (Some(2))
-    let mut cur: Option<(u8, Option<u8>)> = None;
+    // the interface being read: its number, whether it is a hub
+    // (Some(0)), a boot keyboard (Some(1)) or a boot mouse (Some(2)), and
+    // its report descriptor's length
+    let mut cur: Option<(u8, Option<u8>, u16)> = None;
     let mut i = 0;
     while i + 2 <= c.len() {
         let len = usize::from(c[i]);
@@ -121,7 +130,13 @@ pub fn parse_config(c: &[u8]) -> Option<(u8, Function)> {
                     (CLASS_HID, HID_SUBCLASS_BOOT, HID_PROTOCOL_MOUSE) => Some(2),
                     _ => None,
                 };
-                cur = Some((d[2], what));
+                cur = Some((d[2], what, 0));
+            }
+            // the HID descriptor, between the interface and its endpoint
+            DT_HID if len >= 9 && d[6] == DT_REPORT => {
+                if let Some(c) = cur.as_mut() {
+                    c.2 = u16::from_le_bytes([d[7], d[8]]);
+                }
             }
             DT_ENDPOINT if len >= 7 => {
                 let (addr, attr) = (d[2], d[3]);
@@ -129,9 +144,9 @@ pub fn parse_config(c: &[u8]) -> Option<(u8, Function)> {
                 let int_in = addr & 0x80 != 0 && attr & 3 == 3;
                 match cur {
                     _ if !int_in => {}
-                    Some((_, Some(0))) => return Some((value, Function::Hub(ep))),
-                    Some((iface, Some(1))) if kbd.is_none() => kbd = Some(Iface { iface, ep }),
-                    Some((iface, Some(2))) if mouse.is_none() => mouse = Some(Iface { iface, ep }),
+                    Some((_, Some(0), _)) => return Some((value, Function::Hub(ep))),
+                    Some((iface, Some(1), report_len)) if kbd.is_none() => kbd = Some(Iface { iface, ep, report_len }),
+                    Some((iface, Some(2), report_len)) if mouse.is_none() => mouse = Some(Iface { iface, ep, report_len }),
                     _ => {}
                 }
                 // one endpoint an interface
@@ -174,6 +189,8 @@ pub mod tests {
         let mut c = KEYBOARD_CONFIG;
         c[34 + 6] = HID_SUBCLASS_BOOT;
         c[34 + 7] = HID_PROTOCOL_MOUSE;
+        // its report descriptor: hid's plain wheel mouse
+        c[34 + 9 + 7] = crate::hid::tests::PLAIN.len() as u8;
         c
     };
 
@@ -191,7 +208,7 @@ pub mod tests {
         c
     };
 
-    const KBD: Iface = Iface { iface: 0, ep: IntIn { ep: 1, mps: 8, interval: 10 } };
+    const KBD: Iface = Iface { iface: 0, ep: IntIn { ep: 1, mps: 8, interval: 10 }, report_len: 65 };
 
     #[test]
     fn keyboard() {
@@ -200,9 +217,9 @@ pub mod tests {
 
     #[test]
     fn mouse_and_combo() {
-        let mouse = Iface { iface: 0, ep: IntIn { ep: 1, mps: 4, interval: 10 } };
+        let mouse = Iface { iface: 0, ep: IntIn { ep: 1, mps: 4, interval: 10 }, report_len: 65 };
         assert_eq!(parse_config(&MOUSE_CONFIG), Some((1, Function::Hid { kbd: None, mouse: Some(mouse) })));
-        let mouse = Iface { iface: 1, ep: IntIn { ep: 2, mps: 4, interval: 10 } };
+        let mouse = Iface { iface: 1, ep: IntIn { ep: 2, mps: 4, interval: 10 }, report_len: 52 };
         assert_eq!(parse_config(&COMBO_CONFIG), Some((1, Function::Hid { kbd: Some(KBD), mouse: Some(mouse) })));
     }
 
