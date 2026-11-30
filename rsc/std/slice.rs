@@ -10,7 +10,7 @@ use super::option::Option::{self, None, Some};
 use super::result::Result::{self, Err, Ok};
 use super::cmp::{Ord, Ordering, PartialEq, PartialOrd};
 use super::vec::Vec;
-use super::iter::{Range, RangeInclusive};
+use super::iter::{Range, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive};
 use super::borrow::Borrow;
 use super::string::String;
 
@@ -489,7 +489,7 @@ impl<'a, T> IntoIterator for &'a mut [T] {
 // ---- G60: get and get_mut by an index or a range ----
 
 /// core's SliceIndex (`get`/`get_mut`'s argument): a usize, a Range or a
-/// RangeInclusive of usize (the other ranges come with G71).
+/// RangeInclusive of usize, and G71's other ranges.
 pub trait SliceIndex<S: ?Sized> {
     type Output: ?Sized;
     fn get(self, s: &S) -> Option<&Self::Output>;
@@ -539,6 +539,49 @@ impl<T> SliceIndex<[T]> for RangeInclusive<usize> {
             Some(r) => r.get_mut(s),
             None => None,
         }
+    }
+}
+
+// G71: the other ranges, as core's (each its Range's get).
+impl<T> SliceIndex<[T]> for RangeFrom<usize> {
+    type Output = [T];
+    fn get(self, s: &[T]) -> Option<&[T]> {
+        let n = s.len();
+        Range { start: self.start, end: n }.get(s)
+    }
+    fn get_mut(self, s: &mut [T]) -> Option<&mut [T]> {
+        let n = s.len();
+        Range { start: self.start, end: n }.get_mut(s)
+    }
+}
+
+impl<T> SliceIndex<[T]> for RangeTo<usize> {
+    type Output = [T];
+    fn get(self, s: &[T]) -> Option<&[T]> {
+        Range { start: 0, end: self.end }.get(s)
+    }
+    fn get_mut(self, s: &mut [T]) -> Option<&mut [T]> {
+        Range { start: 0, end: self.end }.get_mut(s)
+    }
+}
+
+impl<T> SliceIndex<[T]> for RangeFull {
+    type Output = [T];
+    fn get(self, s: &[T]) -> Option<&[T]> {
+        Some(s)
+    }
+    fn get_mut(self, s: &mut [T]) -> Option<&mut [T]> {
+        Some(s)
+    }
+}
+
+impl<T> SliceIndex<[T]> for RangeToInclusive<usize> {
+    type Output = [T];
+    fn get(self, s: &[T]) -> Option<&[T]> {
+        RangeInclusive::new(0, self.end).get(s)
+    }
+    fn get_mut(self, s: &mut [T]) -> Option<&mut [T]> {
+        RangeInclusive::new(0, self.end).get_mut(s)
     }
 }
 

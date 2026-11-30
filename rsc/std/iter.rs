@@ -3181,3 +3181,290 @@ impl ExactSizeIterator for RangeInclusive<u8> {}
 impl ExactSizeIterator for RangeInclusive<i8> {}
 impl ExactSizeIterator for RangeInclusive<u16> {}
 impl ExactSizeIterator for RangeInclusive<i16> {}
+
+// ---- G63: RangeFrom, RangeTo, RangeFull, RangeToInclusive (S's ops
+// loop names them in std::ops, and rsc builds `a..`, `..b`, `..` and
+// `..=b` as them); G71: Bound and RangeBounds ----
+
+/// `a..`. Its iterator is core's: each item is `Step::forward`'s, which
+/// panics past the type's end (rustc's debug add check, at std-lite's
+/// location).
+#[derive(Clone, PartialEq, Eq)]
+pub struct RangeFrom<Idx> {
+    pub start: Idx,
+}
+
+/// `..b`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RangeTo<Idx> {
+    pub end: Idx,
+}
+
+/// `..`.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct RangeFull;
+
+/// `..=b`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RangeToInclusive<Idx> {
+    pub end: Idx,
+}
+
+impl<Idx: PartialOrd> RangeFrom<Idx> {
+    pub fn contains(&self, item: &Idx) -> bool {
+        RangeBounds::contains(self, item)
+    }
+}
+
+impl<Idx: PartialOrd> RangeTo<Idx> {
+    pub fn contains(&self, item: &Idx) -> bool {
+        RangeBounds::contains(self, item)
+    }
+}
+
+impl<Idx: PartialOrd> RangeToInclusive<Idx> {
+    pub fn contains(&self, item: &Idx) -> bool {
+        RangeBounds::contains(self, item)
+    }
+}
+
+/// `start..`, as Debug.
+impl<Idx: fmt::Debug> fmt::Debug for RangeFrom<Idx> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.start, f)?;
+        f.write_str("..")
+    }
+}
+
+impl<Idx: fmt::Debug> fmt::Debug for RangeTo<Idx> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("..")?;
+        fmt::Debug::fmt(&self.end, f)
+    }
+}
+
+impl fmt::Debug for RangeFull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("..")
+    }
+}
+
+impl<Idx: fmt::Debug> fmt::Debug for RangeToInclusive<Idx> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("..=")?;
+        fmt::Debug::fmt(&self.end, f)
+    }
+}
+
+/// core's Step::forward: `n` steps on from `a`, panicking past the end
+/// of the type.
+fn step_forward<A: Step>(a: &A, n: usize) -> A {
+    let b = a.bits();
+    let n = n as u64;
+    if n > !b || A::from_bits(b + n).bits() != b + n {
+        panic!("attempt to add with overflow")
+    }
+    A::from_bits(b + n)
+}
+
+impl<A: Step> Iterator for RangeFrom<A> {
+    type Item = A;
+    fn __rsc_spec() -> u8 {
+        1
+    }
+    fn next(&mut self) -> Option<A> {
+        let n = step_forward(&self.start, 1);
+        Some(super::mem::replace(&mut self.start, n))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (usize::MAX, None)
+    }
+    fn nth(&mut self, n: usize) -> Option<A> {
+        let plus_n = step_forward(&self.start, n);
+        self.start = step_forward(&plus_n, 1);
+        Some(plus_n)
+    }
+}
+
+/// An end of a range (`std::ops::Bound`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bound<T> {
+    Included(T),
+    Excluded(T),
+    Unbounded,
+}
+
+impl<T> Bound<T> {
+    pub fn as_ref(&self) -> Bound<&T> {
+        match self {
+            Bound::Included(x) => Bound::Included(x),
+            Bound::Excluded(x) => Bound::Excluded(x),
+            Bound::Unbounded => Bound::Unbounded,
+        }
+    }
+
+    pub fn as_mut(&mut self) -> Bound<&mut T> {
+        match self {
+            Bound::Included(x) => Bound::Included(x),
+            Bound::Excluded(x) => Bound::Excluded(x),
+            Bound::Unbounded => Bound::Unbounded,
+        }
+    }
+
+    pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> Bound<U> {
+        match self {
+            Bound::Included(x) => Bound::Included(f(x)),
+            Bound::Excluded(x) => Bound::Excluded(f(x)),
+            Bound::Unbounded => Bound::Unbounded,
+        }
+    }
+}
+
+impl<T: Clone> Bound<&T> {
+    pub fn cloned(self) -> Bound<T> {
+        match self {
+            Bound::Included(x) => Bound::Included(x.clone()),
+            Bound::Excluded(x) => Bound::Excluded(x.clone()),
+            Bound::Unbounded => Bound::Unbounded,
+        }
+    }
+}
+
+/// What `Vec::drain` and the like take: a range's two ends. (core's
+/// `contains` takes any `U` comparable with T; std-lite's takes a `&T`.)
+pub trait RangeBounds<T> {
+    fn start_bound(&self) -> Bound<&T>;
+    fn end_bound(&self) -> Bound<&T>;
+
+    /// core's: the start's comparison, then the end's.
+    fn contains(&self, item: &T) -> bool
+    where
+        T: PartialOrd,
+    {
+        (match self.start_bound() {
+            Bound::Included(start) => start <= item,
+            Bound::Excluded(start) => start < item,
+            Bound::Unbounded => true,
+        }) && (match self.end_bound() {
+            Bound::Included(end) => item <= end,
+            Bound::Excluded(end) => item < end,
+            Bound::Unbounded => true,
+        })
+    }
+}
+
+impl<T> RangeBounds<T> for RangeFull {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Unbounded
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Unbounded
+    }
+}
+
+impl<T> RangeBounds<T> for RangeFrom<T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Included(&self.start)
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Unbounded
+    }
+}
+
+impl<T> RangeBounds<T> for RangeTo<T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Unbounded
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Excluded(&self.end)
+    }
+}
+
+impl<T> RangeBounds<T> for Range<T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Included(&self.start)
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Excluded(&self.end)
+    }
+}
+
+/// core's: an exhausted range's end is excluded.
+impl<T> RangeBounds<T> for RangeInclusive<T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Included(&self.start)
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        if self.exhausted { Bound::Excluded(&self.end) } else { Bound::Included(&self.end) }
+    }
+}
+
+impl<T> RangeBounds<T> for RangeToInclusive<T> {
+    fn start_bound(&self) -> Bound<&T> {
+        Bound::Unbounded
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        Bound::Included(&self.end)
+    }
+}
+
+impl<T> RangeBounds<T> for (Bound<T>, Bound<T>) {
+    fn start_bound(&self) -> Bound<&T> {
+        self.0.as_ref()
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        self.1.as_ref()
+    }
+}
+
+/// core's `slice::range` (`into_slice_range`): the exclusive range
+/// `r` names in `..len`, with core's panics, at the caller's location.
+#[track_caller]
+pub(crate) fn slice_range<R: RangeBounds<usize>>(r: &R, len: usize) -> Range<usize> {
+    let end = match r.end_bound() {
+        Bound::Included(&e) => {
+            if e >= len {
+                slice_index_fail(0, e, len)
+            }
+            e + 1
+        }
+        Bound::Excluded(&e) => {
+            if e > len {
+                slice_index_fail(0, e, len)
+            }
+            e
+        }
+        Bound::Unbounded => len,
+    };
+    let start = match r.start_bound() {
+        Bound::Excluded(&s) => {
+            if s >= end {
+                slice_index_fail(s, end, len)
+            }
+            s + 1
+        }
+        Bound::Included(&s) => {
+            if s > end {
+                slice_index_fail(s, end, len)
+            }
+            s
+        }
+        Bound::Unbounded => 0,
+    };
+    Range { start, end }
+}
+
+/// core's slice_index_fail: its message for the first check that fails.
+#[track_caller]
+fn slice_index_fail(start: usize, end: usize, len: usize) -> ! {
+    if start > len {
+        panic!("range start index {} out of range for slice of length {}", start, len)
+    }
+    if end > len {
+        panic!("range end index {} out of range for slice of length {}", end, len)
+    }
+    if start > end {
+        panic!("slice index starts at {} but ends at {}", start, end)
+    }
+    panic!("range end index {} out of range for slice of length {}", end, len)
+}

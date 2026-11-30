@@ -79,8 +79,11 @@ pub mod cmp {
 }
 pub mod ops {
     pub use core::ops::*;
-    /// std-lite's (rsc's std::ops re-exports it the same way).
-    pub use crate::iter::Range;
+    /// std-lite's (rsc's std::ops re-exports it the same way; G63's
+    /// ranges too).
+    pub use crate::iter::{Range, RangeFrom, RangeFull, RangeTo, RangeToInclusive};
+    /// G71's (std::ops names them when S's ops loop does).
+    pub use crate::iter::{Bound, RangeBounds};
 }
 pub mod default {
     pub use core::default::*;

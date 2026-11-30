@@ -13,7 +13,8 @@ use super::cmp::{Eq, PartialEq};
 use super::ops::{Deref, DerefMut, Index, IndexMut};
 use super::default::Default;
 use super::intrinsics::forget;
-use super::iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator};
+use super::fmt;
+use super::iter::{slice_range, DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator, RangeBounds};
 use super::slice::{byte_add, end_of, items_between, Iter, IterMut, SliceExt, SliceIndex};
 
 pub struct Vec<T> {
@@ -194,6 +195,17 @@ impl<T> Vec<T> {
     /// `key(this) == key(the last kept)`, this one's key first (rustc's).
     pub fn dedup_by_key<K: PartialEq, F: FnMut(&mut T) -> K>(&mut self, mut key: F) {
         self.dedup_by(|a: &mut T, b: &mut T| key(a) == key(b))
+    }
+
+    /// G71: alloc's: the items in `range` (core's `slice::range` and its
+    /// panics), the Vec cut to the start meanwhile; the Drain's drop
+    /// drops the ones not taken and moves the tail back.
+    #[track_caller]
+    pub fn drain<R: RangeBounds<usize>>(&mut self, range: R) -> Drain<'_, T> {
+        let len = self.len;
+        let r = slice_range(&range, len);
+        self.len = r.start;
+        Drain { idx: r.start, end: r.end, tail_start: r.end, tail_len: len - r.end, vec: self }
     }
 
     #[track_caller]
@@ -485,6 +497,79 @@ impl<T> Drop for IntoIter<T> {
             drop(x);
         }
         unsafe { rs_dealloc(self.buf as *mut u8, self.cap * size_of::<T>(), align_of::<T>()) }
+    }
+}
+
+/// `Vec::drain`'s: the items `idx..end` of the buffer not yet taken, and
+/// the tail to move back to the Vec's length on drop.
+pub struct Drain<'a, T> {
+    vec: &'a mut Vec<T>,
+    idx: usize,
+    end: usize,
+    tail_start: usize,
+    tail_len: usize,
+}
+
+impl<'a, T> Drain<'a, T> {
+    /// The items not yet taken.
+    pub fn as_slice(&self) -> &[T] {
+        unsafe { slice_from_raw_parts(self.vec.at(self.idx) as *const T, self.end - self.idx) }
+    }
+}
+
+impl<'a, T> Iterator for Drain<'a, T> {
+    type Item = T;
+    fn __rsc_spec() -> u8 {
+        1
+    }
+    fn next(&mut self) -> Option<T> {
+        if self.idx == self.end {
+            return None;
+        }
+        self.idx += 1;
+        Some(unsafe { ptr_read(self.vec.at(self.idx - 1) as *const T) })
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.end - self.idx;
+        (n, Some(n))
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for Drain<'a, T> {
+    fn next_back(&mut self) -> Option<T> {
+        if self.idx == self.end {
+            return None;
+        }
+        self.end -= 1;
+        Some(unsafe { ptr_read(self.vec.at(self.end) as *const T) })
+    }
+}
+
+impl<'a, T> ExactSizeIterator for Drain<'a, T> {}
+
+/// alloc's: the items not taken dropped front to back, then the tail
+/// moved down to the Vec's length.
+impl<'a, T> Drop for Drain<'a, T> {
+    fn drop(&mut self) {
+        while let Some(x) = self.next() {
+            drop(x);
+        }
+        let start = self.vec.len;
+        if self.tail_start != start {
+            for i in 0..self.tail_len {
+                unsafe { ptr_write(self.vec.at(start + i), ptr_read(self.vec.at(self.tail_start + i) as *const T)) }
+            }
+        }
+        self.vec.len = start + self.tail_len;
+    }
+}
+
+/// `Drain([a, b])`, the items not yet taken (alloc's debug_tuple).
+impl<'a, T: fmt::Debug> fmt::Debug for Drain<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Drain(")?;
+        fmt::Debug::fmt(self.as_slice(), f)?;
+        f.write_str(")")
     }
 }
 
