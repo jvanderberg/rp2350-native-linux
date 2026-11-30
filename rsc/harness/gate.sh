@@ -21,6 +21,7 @@
 # slots, load under 30), with RUST_TEST_THREADS, CARGO_BUILD_JOBS and JOBS
 # at 3 unless set. A line per step: name, ok/FAIL, seconds, a summary.
 # The full logs are in target/gate/NAME.log. RSC_RUNNER defaults to native.
+# GATE_FAILFAST=1 stops at the first failing step (the merge queue sets it).
 set -uo pipefail
 H=$(cd "$(dirname "$0")" && pwd)
 R=$(dirname "$H")
@@ -64,6 +65,10 @@ step() {	# step NAME CMD...
 	[ "$name" = bench ] && st=0
 	printf '%-14s %-4s %5ss  %s\n' "$name" "$([ $st = 0 ] && echo ok || echo FAIL)" $(( $(date +%s) - t0 )) "$(summary "$name")"
 	[ $st = 0 ] || fail=1
+	if [ $fail = 1 ] && [ -n "${GATE_FAILFAST:-}" ]; then
+		printf 'total %ss: FAIL (GATE_FAILFAST: stopped at %s)\n' $(( $(date +%s) - total0 )) "$name"
+		exit 1
+	fi
 }
 
 area() {
