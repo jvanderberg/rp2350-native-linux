@@ -12,10 +12,13 @@
 #   std        std-tests/run.sh
 #   llt        harness/lower-link-test.sh
 #   thumb      the board library (thumbv7m, --features board)
+#   memcheck   harness/memcheck.sh: each run-pass program's board compile
+#              peak (armrun -atrans) against 2560 KiB and memory-known.txt
 #
 # full is: cargo test (default features), cargo test --no-default-features,
 # thumb, run-pass, v0, borrowck, std, llt, bench (reported, never fails)
-# and pack (the board binary: its text against the 768 KiB budget).
+# pack (the board binary: its text against the 768 KiB budget) and
+# memcheck (the board compile's peak memory ratchet).
 #
 # Each step runs inside ~/.cache/rsc-heavy/heavy.sh when it is there (3
 # slots, load under 30), with RUST_TEST_THREADS, CARGO_BUILD_JOBS and JOBS
@@ -50,6 +53,8 @@ summary() {
 	llt) tail -1 "$f" ;;
 	bench) grep -E "^\| [a-z]" "$f" | awk -F'|' '{printf "%s %s/%s  ", $2, $3, $7}' | tr -s ' ' ;;
 	pack) grep "text segment" "$f" ;;
+	memcheck) grep -E "^memcheck:" "$f" | sed 's/^memcheck: //; s/ (res: .*//'
+		grep -E "^FAIL" "$f" | head -5 | sed 's/^/\n    /' | tr -d '\n' ;;
 	esac
 }
 
@@ -78,6 +83,7 @@ area() {
 	borrowck) step borrowck harness/run.sh borrowck ;;
 	std) step std std-tests/run.sh ;;
 	llt) step llt harness/lower-link-test.sh ;;
+	memcheck) step memcheck harness/memcheck.sh ;;
 	thumb) step thumb cargo build --lib --target thumbv7m-none-eabi --no-default-features --features board ;;
 	*) echo "gate.sh: unknown area $1" >&2; exit 2 ;;
 	esac
@@ -93,6 +99,7 @@ full)
 	for a in thumb run-pass v0 borrowck std llt; do area $a; done
 	step bench harness/bench.sh
 	step pack harness/pack-board.sh
+	area memcheck
 	;;
 fast)
 	step cargo-test cargo test
