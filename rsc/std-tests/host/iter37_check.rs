@@ -147,7 +147,7 @@ fn main() {
                 SExtend::extend(&mut a, s);
                 b.extend(x);
                 assert_eq!((a.len(), a.capacity()), (b.len(), b.capacity()), "extend opt");
-                SExtend::extend_reserve(&mut a, add);
+                SExtend::<u32>::extend_reserve(&mut a, add);
                 b.reserve(add);
                 assert_eq!((a.len(), a.capacity()), (b.len(), b.capacity()), "extend_reserve");
                 for i in 0..add + 3 {

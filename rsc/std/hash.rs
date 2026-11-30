@@ -308,6 +308,14 @@ impl<T: Hash> Hash for [T] {
     }
 }
 
+/// G159: core's, as the slice (its length, then the elements).
+impl<T: Hash, const N: usize> Hash for [T; N] {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let s: &[T] = self;
+        Hash::hash(s, state)
+    }
+}
+
 impl<T: Hash> Hash for Vec<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         Hash::hash(self.as_slice(), state)
