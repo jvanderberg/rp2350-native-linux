@@ -495,3 +495,11 @@ impl<'a> DebugMap<'a> {
         self.result
     }
 }
+
+/// core's: an Infallible can't exist. (Here, not in num.rs: the host
+/// build's Infallible is core's, Display included.)
+impl Display for super::convert::Infallible {
+    fn fmt(&self, _f: &mut Formatter) -> Result {
+        match *self {}
+    }
+}

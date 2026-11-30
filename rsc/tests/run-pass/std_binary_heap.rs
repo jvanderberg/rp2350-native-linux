@@ -9,8 +9,7 @@ use std::collections::binary_heap::PeekMut;
 use std::collections::BinaryHeap;
 
 fn dijkstra(adj: &Vec<Vec<(usize, u32)>>, from: usize) -> Vec<u32> {
-    // (`!0`: G14)
-    let mut dist = vec![!0u32; adj.len()];
+    let mut dist = vec![u32::MAX; adj.len()];
     let mut q = BinaryHeap::new();
     dist[from] = 0;
     q.push(Reverse((0u32, from)));

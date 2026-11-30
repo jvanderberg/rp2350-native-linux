@@ -7,7 +7,11 @@ use super::option::Option::{self, None, Some};
 use super::result::Result::{self, Err, Ok};
 use super::str::{CharExt, FromStr, StrExt};
 
-// G14: no MAX or REPLACEMENT_CHARACTER yet (std.rmeta has no consts).
+/// The highest scalar value, U+10FFFF (core's `char::MAX`).
+pub const MAX: char = '\u{10FFFF}';
+
+/// U+FFFD, decoding's stand-in for an invalid sequence.
+pub const REPLACEMENT_CHARACTER: char = '\u{FFFD}';
 
 /// `char::from_digit`'s (its radix panic included).
 pub fn from_digit(num: u32, radix: u32) -> Option<char> {

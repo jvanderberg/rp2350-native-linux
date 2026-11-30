@@ -1586,13 +1586,10 @@ impl fmt::Display for TryFromIntError {
     }
 }
 
-/// For `?` from an Infallible conversion. (G118: core's body is
-/// `match x {}`, E0004 in rsc for now; `x` can't exist, so this one
-/// never runs.)
+/// For `?` from an Infallible conversion (core's: `x` can't exist).
 impl super::convert::From<super::convert::Infallible> for TryFromIntError {
     fn from(x: super::convert::Infallible) -> TryFromIntError {
-        let _ = x;
-        unreachable!()
+        match x {}
     }
 }
 

@@ -9,4 +9,4 @@ converted integer out of range for `char` / CharTryFromError(())
 [Ok(97), Ok(233), Err(TryFromCharError(()))]
 unicode code point out of range / TryFromCharError(())
 Ok(4) Err("7 is odd")
-60
+60 display

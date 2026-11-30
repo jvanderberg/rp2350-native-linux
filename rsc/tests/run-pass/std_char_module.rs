@@ -1,6 +1,6 @@
 //@ milestone: M6
-// std::char: from_digit, from_u32 and from_u32_unchecked (no MAX or
-// REPLACEMENT_CHARACTER until std.rmeta has consts, G14).
+// std::char: from_digit, from_u32, from_u32_unchecked, MAX and
+// REPLACEMENT_CHARACTER.
 use std::char;
 fn main() {
     println!("{:?} {:?} {:?}", char::from_digit(7, 10), char::from_digit(11, 16), char::from_digit(10, 10));
@@ -9,4 +9,6 @@ fn main() {
     }
     let c = unsafe { char::from_u32_unchecked(0x263A) };
     println!("{} {}", c, c.len_utf8());
+    let (max, rep) = (char::MAX, char::REPLACEMENT_CHARACTER);
+    println!("{:?} {} {:?} {}", max, max as u32, rep, rep.len_utf8());
 }

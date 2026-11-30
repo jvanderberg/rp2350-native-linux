@@ -426,8 +426,6 @@ impl<T: Hash> Hash for Bound<T> {
 
 // ---- DefaultHasher: FNV-1a 64 ----
 
-// (literals, not consts: std.rmeta has no consts yet, G14)
-
 /// `a + b` mod 2^64, in 32-bit halves (no `wrapping_add` in rsc yet: G4).
 fn wadd(a: u64, b: u64) -> u64 {
     let lo = (a & 0xffff_ffff) + (b & 0xffff_ffff);

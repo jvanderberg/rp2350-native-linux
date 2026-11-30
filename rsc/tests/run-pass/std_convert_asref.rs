@@ -44,9 +44,7 @@ fn main() {
     println!("{} {} {}", total(&v), total(&v[1..]), total(v.clone()));
     println!("{:?}", bump(vec![7u32, 8]));
     let mut s = String::from("abc");
-    // (G119: `AsMut::<str>::as_mut(&mut s)`'s trait argument isn't
-    // used, E0599 on `&mut _`; the expected type picks the impl here)
-    let m: &mut str = s.as_mut();
+    let m = AsMut::<str>::as_mut(&mut s);
     println!("{} {}", m.len(), m.is_char_boundary(1));
     let b: Box<u8> = Box::new(5);
     let r: &u8 = b.as_ref();
