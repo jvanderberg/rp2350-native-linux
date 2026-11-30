@@ -236,7 +236,22 @@ fn uni(tcx: &Tcx, x: TyId, y: TyId, b: &mut [Option<TyId>], d: u32) -> bool {
             if let Some(&s) = b.get(k as usize) {
                 return match s {
                     Some(v) => uni(tcx, v, u, b, d + 1),
+                    // (G162: the occurs check, so `From<T> for T` and
+                    // `From<T> for Option<T>` don't unify)
                     None => {
+                        let mut r = u;
+                        for _ in 0..32 {
+                            match *tcx.kind(r) {
+                                TyKind::Param(j) if matches!(b.get(j as usize), Some(Some(_))) => r = b[j as usize].unwrap(),
+                                _ => break,
+                            }
+                        }
+                        if matches!(*tcx.kind(r), TyKind::Param(j) if j == k) {
+                            return true;
+                        }
+                        if occurs(tcx, k, r, b, d) {
+                            return false;
+                        }
                         b[k as usize] = Some(u);
                         true
                     }
@@ -254,6 +269,11 @@ fn uni(tcx: &Tcx, x: TyId, y: TyId, b: &mut [Option<TyId>], d: u32) -> bool {
         // two different types without parameters can't be equal
         _ => any_param(tcx, x, &|_| true) || any_param(tcx, y, &|_| true),
     }
+}
+
+/// Whether variable `k` is in `t` (uni's bindings followed).
+fn occurs(tcx: &Tcx, k: u32, t: TyId, b: &[Option<TyId>], d: u32) -> bool {
+    d < 32 && any_param(tcx, t, &|j| j == k || matches!(b.get(j as usize), Some(Some(v)) if occurs(tcx, k, *v, b, d + 1)))
 }
 
 /// Whether two impl headers (self type, then trait arguments) may unify:
@@ -528,8 +548,9 @@ impl Sema {
         let shift: Vec<TyId> = (nx..nx + ny).map(|j| self.tcx.intern(TyKind::Param(j))).collect();
         let ys: Vec<TyId> = ys.iter().map(|&t| self.tcx.subst(t, &shift)).collect();
         let mut binds = alloc::vec![None; n];
+        // (headers that can't unify can't both apply)
         if !xs.iter().zip(&ys).all(|(&x, &y)| uni(&self.tcx, x, y, &mut binds, 0)) {
-            return false;
+            return true;
         }
         // each variable its binding, chains followed (an unbound one, or a
         // cycle's, stays a parameter: its bounds are skipped)

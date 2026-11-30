@@ -76,12 +76,6 @@ impl String {
         String { vec: Vec::with_capacity(capacity) }
     }
 
-    /// `String::from(&str)` (From<&str>, until rsc has From).
-    pub fn from(s: &str) -> String {
-        let mut vec = Vec::with_capacity(s.len());
-        vec.extend_from_slice(s.as_bytes());
-        String { vec }
-    }
 
     pub fn len(&self) -> usize {
         self.vec.len()
@@ -275,9 +269,52 @@ impl Default for String {
     }
 }
 
+/// alloc's: exactly `s.len()` of capacity. (Was an inherent
+/// `String::from(&str)` until rsc had From: it shadowed the other From
+/// impls, so `String::from(a_string)` and `String::from('c')` were E0308.)
 impl<'a> From<&'a str> for String {
     fn from(s: &'a str) -> String {
-        String::from(s)
+        let mut vec = Vec::with_capacity(s.len());
+        vec.extend_from_slice(s.as_bytes());
+        String { vec }
+    }
+}
+
+impl<'a> From<&'a String> for String {
+    fn from(s: &'a String) -> String {
+        String::from(s.as_str())
+    }
+}
+
+impl<'a> From<&'a mut str> for String {
+    fn from(s: &'a mut str) -> String {
+        String::from(&*s)
+    }
+}
+
+/// alloc's `c.to_string()`: exactly the char's UTF-8 length of capacity.
+impl From<char> for String {
+    fn from(c: char) -> String {
+        let mut s = String::with_capacity(super::str::CharExt::len_utf8(c));
+        s.push(c);
+        s
+    }
+}
+
+/// G162: alloc's (vec/mod.rs: `s.as_bytes().to_vec()`, exactly `s.len()`
+/// of capacity).
+impl<'a> From<&'a str> for Vec<u8> {
+    fn from(s: &'a str) -> Vec<u8> {
+        let mut v = Vec::with_capacity(s.len());
+        v.extend_from_slice(s.as_bytes());
+        v
+    }
+}
+
+/// G162: alloc's, the String's buffer.
+impl From<String> for Vec<u8> {
+    fn from(s: String) -> Vec<u8> {
+        s.into_bytes()
     }
 }
 
