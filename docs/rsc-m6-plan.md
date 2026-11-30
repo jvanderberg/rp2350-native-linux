@@ -270,12 +270,13 @@ Amended 2026-11-30 (G125, for G123): one compile-time intrinsic, not a
 runtime call, appended after `rs_getenv`:
 `pub fn is_copy<T>() -> bool { loop {} }`, true exactly when `T: Copy`.
 It's `NullOp::IsCopy` in the IR (ir/mod.rs, S, one-time OK; print and
-validate get an arm): the build folds it to a bool const when T has no
-params, and in a generic body emits `NullaryOp(IsCopy, T)`, which mono's
-`instantiate` rewrites to `Use(const is_copy(t))` after substitution. So
-codegen never sees it (C's lowerings treat it as unreachable). std.rmeta
-carries it in generic bodies: C adds its tag in meta/body.rs with G57's
-FORMAT 17 bump (3.10). std uses
+validate get an arm), answered like `SizeOf` (amended at S's measurement,
+2026-11-30: +96 B, against +416 B for folding it in the build and mono):
+the build always emits `NullaryOp(IsCopy, T)`, mono substitutes T as it
+does for SizeOf, and codegen's `null_op` answers `tcx.is_copy(t)` (an
+unsized T is false, not an error). std.rmeta and every generic body carry
+it as body.rs tag `RV_ISCOPY = 25` (S, one-time OK), under G57's
+FORMAT 17 (3.10). std uses
 it so that vec::IntoIter and array::IntoIter are TrustedRandomAccessNoCoerce
 exactly as core's (`T: Copy`). The host build answers it with a
 `Copy`-bounded helper trait or core's equivalent.
