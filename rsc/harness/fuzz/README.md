@@ -42,7 +42,7 @@ for-projection, adapter-item, copied-adapter, filtermap-map, from-run,
 euclid-track-caller and zip-extra-next are fixed and retired. Still gated
 in gen.py: a wide char only as an escape (`wide-char-column`, won't fix
 for M6), and no VecDeque by value (G111). stepby-fold (G99) and
-rangei-count (G106) are fixed in b52272e4 and lifted: step_by after a
+rangei-count (G106) are fixed in b52272e4, lifted and retired: step_by after a
 printing map, and `count`, `last`, `nth` of an unmasked `a..=b` (`count`
 only for 8- and 16-bit types: a wider span can overflow usize, and core
 panics at a location of its own).
