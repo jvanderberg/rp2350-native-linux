@@ -2,6 +2,7 @@
 //! `FromStr::from_str`), and FromStr for the integer types, through one
 //! digit loop.
 
+use super::cmp::{Ord, Ordering};
 use super::fmt;
 use super::intrinsics::ptr_read;
 use super::option::Option::{self, None, Some};
@@ -758,6 +759,188 @@ pub trait FloatExt: Sized {
     fn is_nan(self) -> bool {
         is_nan_bits(self.__rsc_bits(), Self::__rsc_mant())
     }
+
+    // ---- G84: core's bit-level ones ----
+
+    fn is_sign_negative(self) -> bool {
+        self.__rsc_bits() >> Self::__rsc_mant() >> (if Self::__rsc_mant() == 23 { 8 } else { 11 }) != 0
+    }
+
+    fn is_sign_positive(self) -> bool {
+        !self.is_sign_negative()
+    }
+
+    /// `|self| < inf` (false for NaN), on the bits.
+    fn is_finite(self) -> bool {
+        let (mag, inf) = mag_inf(self.__rsc_bits(), Self::__rsc_mant());
+        mag < inf
+    }
+
+    fn is_infinite(self) -> bool {
+        let (mag, inf) = mag_inf(self.__rsc_bits(), Self::__rsc_mant());
+        mag == inf
+    }
+
+    /// self's magnitude with `sign`'s sign bit (NaNs too).
+    fn copysign(self, sign: Self) -> Self {
+        let m = Self::__rsc_mant();
+        let s = if m == 23 { 0x8000_0000 } else { 0x8000_0000_0000_0000 };
+        Self::__rsc_from_bits((self.__rsc_bits() & !s) | (sign.__rsc_bits() & s))
+    }
+
+    /// core's: the bits as a signed integer, the negatives' flipped but
+    /// the sign (total_key).
+    fn total_cmp(&self, other: &Self) -> Ordering;
+
+    // ---- G84: libm's (musl's on the board, as rustc's calls) ----
+    fn sqrt(self) -> Self;
+    fn cbrt(self) -> Self;
+    fn powf(self, n: Self) -> Self;
+    fn exp(self) -> Self;
+    fn exp2(self) -> Self;
+    fn exp_m1(self) -> Self;
+    fn ln(self) -> Self;
+    fn ln_1p(self) -> Self;
+    fn log2(self) -> Self;
+    fn log10(self) -> Self;
+    fn sin(self) -> Self;
+    fn cos(self) -> Self;
+    fn tan(self) -> Self;
+    fn asin(self) -> Self;
+    fn acos(self) -> Self;
+    fn atan(self) -> Self;
+    fn atan2(self, other: Self) -> Self;
+    fn sinh(self) -> Self;
+    fn cosh(self) -> Self;
+    fn tanh(self) -> Self;
+    fn asinh(self) -> Self;
+    fn acosh(self) -> Self;
+    fn hypot(self, other: Self) -> Self;
+    fn mul_add(self, a: Self, b: Self) -> Self;
+
+    // ---- G84: core's and std's formulas ----
+    fn log(self, base: Self) -> Self;
+    fn atanh(self) -> Self;
+    fn fract(self) -> Self;
+    fn recip(self) -> Self;
+    fn to_degrees(self) -> Self;
+    fn to_radians(self) -> Self;
+    fn div_euclid(self, rhs: Self) -> Self;
+    fn rem_euclid(self, rhs: Self) -> Self;
+    fn clamp(self, min: Self, max: Self) -> Self;
+    fn sin_cos(self) -> (Self, Self);
+}
+
+/// total_cmp's key for the bits (f32's sign-extended).
+fn total_key(b: u64, mant: u32) -> i64 {
+    let x = if mant == 23 { b as u32 as i32 as i64 } else { b as i64 };
+    x ^ (((x >> 63) as u64) >> 1) as i64
+}
+
+/// The magnitude bits and infinity's.
+fn mag_inf(b: u64, mant: u32) -> (u64, u64) {
+    if mant == 23 { (b & 0x7FFF_FFFF, 0x7F80_0000) } else { (b & 0x7FFF_FFFF_FFFF_FFFF, 0x7FF0_0000_0000_0000) }
+}
+
+// G84: the C library's math (contract 3.8 extern fns; musl's libm, in
+// libc.a, on the board).
+extern "C" {
+    #[link_name = "sqrt"]
+    fn c_sqrt(x: f64) -> f64;
+    #[link_name = "sqrtf"]
+    fn c_sqrtf(x: f32) -> f32;
+    #[link_name = "cbrt"]
+    fn c_cbrt(x: f64) -> f64;
+    #[link_name = "cbrtf"]
+    fn c_cbrtf(x: f32) -> f32;
+    #[link_name = "pow"]
+    fn c_pow(x: f64, y: f64) -> f64;
+    #[link_name = "powf"]
+    fn c_powf(x: f32, y: f32) -> f32;
+    #[link_name = "exp"]
+    fn c_exp(x: f64) -> f64;
+    #[link_name = "expf"]
+    fn c_expf(x: f32) -> f32;
+    #[link_name = "exp2"]
+    fn c_exp2(x: f64) -> f64;
+    #[link_name = "exp2f"]
+    fn c_exp2f(x: f32) -> f32;
+    #[link_name = "expm1"]
+    fn c_expm1(x: f64) -> f64;
+    #[link_name = "expm1f"]
+    fn c_expm1f(x: f32) -> f32;
+    #[link_name = "log"]
+    fn c_log(x: f64) -> f64;
+    #[link_name = "logf"]
+    fn c_logf(x: f32) -> f32;
+    #[link_name = "log1p"]
+    fn c_log1p(x: f64) -> f64;
+    #[link_name = "log1pf"]
+    fn c_log1pf(x: f32) -> f32;
+    #[link_name = "log2"]
+    fn c_log2(x: f64) -> f64;
+    #[link_name = "log2f"]
+    fn c_log2f(x: f32) -> f32;
+    #[link_name = "log10"]
+    fn c_log10(x: f64) -> f64;
+    #[link_name = "log10f"]
+    fn c_log10f(x: f32) -> f32;
+    #[link_name = "sin"]
+    fn c_sin(x: f64) -> f64;
+    #[link_name = "sinf"]
+    fn c_sinf(x: f32) -> f32;
+    #[link_name = "cos"]
+    fn c_cos(x: f64) -> f64;
+    #[link_name = "cosf"]
+    fn c_cosf(x: f32) -> f32;
+    #[link_name = "tan"]
+    fn c_tan(x: f64) -> f64;
+    #[link_name = "tanf"]
+    fn c_tanf(x: f32) -> f32;
+    #[link_name = "asin"]
+    fn c_asin(x: f64) -> f64;
+    #[link_name = "asinf"]
+    fn c_asinf(x: f32) -> f32;
+    #[link_name = "acos"]
+    fn c_acos(x: f64) -> f64;
+    #[link_name = "acosf"]
+    fn c_acosf(x: f32) -> f32;
+    #[link_name = "atan"]
+    fn c_atan(x: f64) -> f64;
+    #[link_name = "atanf"]
+    fn c_atanf(x: f32) -> f32;
+    #[link_name = "atan2"]
+    fn c_atan2(y: f64, x: f64) -> f64;
+    #[link_name = "atan2f"]
+    fn c_atan2f(y: f32, x: f32) -> f32;
+    #[link_name = "sinh"]
+    fn c_sinh(x: f64) -> f64;
+    #[link_name = "sinhf"]
+    fn c_sinhf(x: f32) -> f32;
+    #[link_name = "cosh"]
+    fn c_cosh(x: f64) -> f64;
+    #[link_name = "coshf"]
+    fn c_coshf(x: f32) -> f32;
+    #[link_name = "tanh"]
+    fn c_tanh(x: f64) -> f64;
+    #[link_name = "tanhf"]
+    fn c_tanhf(x: f32) -> f32;
+    #[link_name = "asinh"]
+    fn c_asinh(x: f64) -> f64;
+    #[link_name = "asinhf"]
+    fn c_asinhf(x: f32) -> f32;
+    #[link_name = "acosh"]
+    fn c_acosh(x: f64) -> f64;
+    #[link_name = "acoshf"]
+    fn c_acoshf(x: f32) -> f32;
+    #[link_name = "hypot"]
+    fn c_hypot(x: f64, y: f64) -> f64;
+    #[link_name = "hypotf"]
+    fn c_hypotf(x: f32, y: f32) -> f32;
+    #[link_name = "fma"]
+    fn c_fma(x: f64, y: f64, z: f64) -> f64;
+    #[link_name = "fmaf"]
+    fn c_fmaf(x: f32, y: f32, z: f32) -> f32;
 }
 
 /// compiler-rt's __powidf2/__powisf2, which rustc's powi calls: the same
@@ -788,6 +971,129 @@ impl FloatExt for f64 {
         }
         if n < 0 { 1.0 / r } else { r }
     }
+    fn sqrt(self) -> f64 {
+        unsafe { c_sqrt(self) }
+    }
+    fn cbrt(self) -> f64 {
+        unsafe { c_cbrt(self) }
+    }
+    fn exp(self) -> f64 {
+        unsafe { c_exp(self) }
+    }
+    fn exp2(self) -> f64 {
+        unsafe { c_exp2(self) }
+    }
+    fn exp_m1(self) -> f64 {
+        unsafe { c_expm1(self) }
+    }
+    fn ln(self) -> f64 {
+        unsafe { c_log(self) }
+    }
+    fn ln_1p(self) -> f64 {
+        unsafe { c_log1p(self) }
+    }
+    fn log2(self) -> f64 {
+        unsafe { c_log2(self) }
+    }
+    fn log10(self) -> f64 {
+        unsafe { c_log10(self) }
+    }
+    fn sin(self) -> f64 {
+        unsafe { c_sin(self) }
+    }
+    fn cos(self) -> f64 {
+        unsafe { c_cos(self) }
+    }
+    fn tan(self) -> f64 {
+        unsafe { c_tan(self) }
+    }
+    fn asin(self) -> f64 {
+        unsafe { c_asin(self) }
+    }
+    fn acos(self) -> f64 {
+        unsafe { c_acos(self) }
+    }
+    fn atan(self) -> f64 {
+        unsafe { c_atan(self) }
+    }
+    fn sinh(self) -> f64 {
+        unsafe { c_sinh(self) }
+    }
+    fn cosh(self) -> f64 {
+        unsafe { c_cosh(self) }
+    }
+    fn tanh(self) -> f64 {
+        unsafe { c_tanh(self) }
+    }
+    fn asinh(self) -> f64 {
+        unsafe { c_asinh(self) }
+    }
+    fn acosh(self) -> f64 {
+        unsafe { c_acosh(self) }
+    }
+    fn powf(self, n: f64) -> f64 {
+        unsafe { c_pow(self, n) }
+    }
+    fn atan2(self, other: f64) -> f64 {
+        unsafe { c_atan2(self, other) }
+    }
+    fn hypot(self, other: f64) -> f64 {
+        unsafe { c_hypot(self, other) }
+    }
+    fn mul_add(self, a: f64, b: f64) -> f64 {
+        unsafe { c_fma(self, a, b) }
+    }
+    fn total_cmp(&self, other: &f64) -> Ordering {
+        Ord::cmp(&total_key(self.__rsc_bits(), Self::__rsc_mant()), &total_key(other.__rsc_bits(), Self::__rsc_mant()))
+    }
+    fn sin_cos(self) -> (f64, f64) {
+        (FloatExt::sin(self), FloatExt::cos(self))
+    }
+    fn log(self, base: f64) -> f64 {
+        FloatExt::ln(self) / FloatExt::ln(base)
+    }
+    fn atanh(self) -> f64 {
+        0.5 * FloatExt::ln_1p((2.0 * self) / (1.0 - self))
+    }
+    fn fract(self) -> f64 {
+        self - FloatExt::trunc(self)
+    }
+    fn recip(self) -> f64 {
+        1.0 / self
+    }
+    /// core's `180.0 / consts::PI` (in f64).
+    fn to_degrees(self) -> f64 {
+        self * (180.0f64 / 3.141592653589793f64)
+    }
+    /// core's `consts::PI / 180.0` (in f64).
+    fn to_radians(self) -> f64 {
+        self * (3.141592653589793f64 / 180.0f64)
+    }
+    fn div_euclid(self, rhs: f64) -> f64 {
+        let q = FloatExt::trunc(self / rhs);
+        if self % rhs < 0.0 {
+            return if rhs > 0.0 { q - 1.0 } else { q + 1.0 };
+        }
+        q
+    }
+    fn rem_euclid(self, rhs: f64) -> f64 {
+        let r = self % rhs;
+        if r < 0.0 { r + FloatExt::abs(rhs) } else { r }
+    }
+    /// core's assert (its message; std-lite's location) and compares.
+    fn clamp(self, min: f64, max: f64) -> f64 {
+        if !(min <= max) {
+            panic!("min > max, or either was NaN. min = {:?}, max = {:?}", min, max)
+        }
+        let mut x = self;
+        if x < min {
+            x = min;
+        }
+        if x > max {
+            x = max;
+        }
+        x
+    }
 }
 
 impl FloatExt for f32 {
@@ -816,6 +1122,129 @@ impl FloatExt for f32 {
             a *= a;
         }
         if n < 0 { 1.0 / r } else { r }
+    }
+    fn sqrt(self) -> f32 {
+        unsafe { c_sqrtf(self) }
+    }
+    fn cbrt(self) -> f32 {
+        unsafe { c_cbrtf(self) }
+    }
+    fn exp(self) -> f32 {
+        unsafe { c_expf(self) }
+    }
+    fn exp2(self) -> f32 {
+        unsafe { c_exp2f(self) }
+    }
+    fn exp_m1(self) -> f32 {
+        unsafe { c_expm1f(self) }
+    }
+    fn ln(self) -> f32 {
+        unsafe { c_logf(self) }
+    }
+    fn ln_1p(self) -> f32 {
+        unsafe { c_log1pf(self) }
+    }
+    fn log2(self) -> f32 {
+        unsafe { c_log2f(self) }
+    }
+    fn log10(self) -> f32 {
+        unsafe { c_log10f(self) }
+    }
+    fn sin(self) -> f32 {
+        unsafe { c_sinf(self) }
+    }
+    fn cos(self) -> f32 {
+        unsafe { c_cosf(self) }
+    }
+    fn tan(self) -> f32 {
+        unsafe { c_tanf(self) }
+    }
+    fn asin(self) -> f32 {
+        unsafe { c_asinf(self) }
+    }
+    fn acos(self) -> f32 {
+        unsafe { c_acosf(self) }
+    }
+    fn atan(self) -> f32 {
+        unsafe { c_atanf(self) }
+    }
+    fn sinh(self) -> f32 {
+        unsafe { c_sinhf(self) }
+    }
+    fn cosh(self) -> f32 {
+        unsafe { c_coshf(self) }
+    }
+    fn tanh(self) -> f32 {
+        unsafe { c_tanhf(self) }
+    }
+    fn asinh(self) -> f32 {
+        unsafe { c_asinhf(self) }
+    }
+    fn acosh(self) -> f32 {
+        unsafe { c_acoshf(self) }
+    }
+    fn powf(self, n: f32) -> f32 {
+        unsafe { c_powf(self, n) }
+    }
+    fn atan2(self, other: f32) -> f32 {
+        unsafe { c_atan2f(self, other) }
+    }
+    fn hypot(self, other: f32) -> f32 {
+        unsafe { c_hypotf(self, other) }
+    }
+    fn mul_add(self, a: f32, b: f32) -> f32 {
+        unsafe { c_fmaf(self, a, b) }
+    }
+    fn total_cmp(&self, other: &f32) -> Ordering {
+        Ord::cmp(&total_key(self.__rsc_bits(), Self::__rsc_mant()), &total_key(other.__rsc_bits(), Self::__rsc_mant()))
+    }
+    fn sin_cos(self) -> (f32, f32) {
+        (FloatExt::sin(self), FloatExt::cos(self))
+    }
+    fn log(self, base: f32) -> f32 {
+        FloatExt::ln(self) / FloatExt::ln(base)
+    }
+    fn atanh(self) -> f32 {
+        0.5 * FloatExt::ln_1p((2.0 * self) / (1.0 - self))
+    }
+    fn fract(self) -> f32 {
+        self - FloatExt::trunc(self)
+    }
+    fn recip(self) -> f32 {
+        1.0 / self
+    }
+    /// core's literal (no double rounding).
+    fn to_degrees(self) -> f32 {
+        self * 57.2957795130823208767981548141051703f32
+    }
+    /// core's `consts::PI / 180.0` (in f32).
+    fn to_radians(self) -> f32 {
+        self * (3.14159265358979323846264338327950288f32 / 180.0f32)
+    }
+    fn div_euclid(self, rhs: f32) -> f32 {
+        let q = FloatExt::trunc(self / rhs);
+        if self % rhs < 0.0 {
+            return if rhs > 0.0 { q - 1.0 } else { q + 1.0 };
+        }
+        q
+    }
+    fn rem_euclid(self, rhs: f32) -> f32 {
+        let r = self % rhs;
+        if r < 0.0 { r + FloatExt::abs(rhs) } else { r }
+    }
+    /// core's assert (its message; std-lite's location) and compares.
+    fn clamp(self, min: f32, max: f32) -> f32 {
+        if !(min <= max) {
+            panic!("min > max, or either was NaN. min = {:?}, max = {:?}", min, max)
+        }
+        let mut x = self;
+        if x < min {
+            x = min;
+        }
+        if x > max {
+            x = max;
+        }
+        x
     }
 }
 
