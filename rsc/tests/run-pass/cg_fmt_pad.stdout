@@ -1,0 +1,9 @@
+[abcdef] [  abcdef] [ab] [      ab]
+[abcdef] [  abcdef] [ab] [      ab]
+[xyz] [[abcdef, abcdef]]
+[hic] ["hi"'c']
+[x] [   y] [
+  ]
+["plain"] ['q']
+["a", "b"] Some("s")
+abcdef|abcdef|  abc  

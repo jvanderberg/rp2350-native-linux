@@ -200,6 +200,9 @@ int rs_fmt_bool(rs_sink *w, const rs_spec *s, uint32_t b);
  * Debug writes it quoted and escaped ('\n', '\'', '\u{301}') and ignores
  * width, as Rust does. */
 int rs_fmt_char(rs_sink *w, const rs_spec *s, uint32_t c);
+/* char Display whatever s->type (a formatter's spec is its caller's:
+ * Display::fmt of a char inside a Debug impl pads it, G147). */
+int rs_fmt_char_pad(rs_sink *w, const rs_spec *s, uint32_t c);
 
 /* &str: r2 ptr, r3 len. Display pads by chars and truncates to precision;
  * Debug writes it quoted and escaped and ignores width and precision. */
@@ -218,6 +221,8 @@ int rs_fmt_f64(rs_sink *w, const rs_spec *s, double v);
 /* f.pad(s): pad a str to the formatter's spec (as Display for str).
  * Debug for () is rs_fmt_pad(f, "()", 2). r0 f, r1 p, r2 n. */
 int rs_fmt_pad(rs_formatter *f, const char *p, size_t n);
+/* a str's Debug through a formatter, whatever its spec's type (G147) */
+int rs_fmt_str_dbg(rs_formatter *f, const char *p, size_t n);
 
 /* ------------------------------------------------------------------ */
 /* Debug for derived types (#[derive(Debug)], and the debug_* builders) */
