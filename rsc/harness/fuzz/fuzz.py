@@ -25,7 +25,8 @@ A mismatch is classified:
   cand-crash     the candidate dies (a signal, a timeout) where the oracle doesn't
   wrong-outcome  the status class or the panic location differs
   wrong-output   stdout differs
-  rsc-bloat      a function in rsc's object has over FN_MAX bytes of code, or over
+  rsc-bloat      a function in rsc's object has over FN_MAX bytes of code (at over
+                 FN_RATIO times its source's), or over
                  RATIO_MIN bytes at over RATIO_MAX times its source's
   rsc-slow       rsc-host took over SLOW_S seconds (confirmed alone; the signature names
                  the slowest pass of -Z time-passes), or it timed out (60 s)
@@ -399,6 +400,7 @@ SLOW_S = 5.0
 FN_MAX = 64 << 10  # (F: the biggest legitimate functions are well under)
 BLOAT = True  # off under -Z regalloc=off: v0 keeps every local in a frame slot (19% of programs)
 RATIO_MAX, RATIO_MIN = 6, 4 << 10  # code over 6x the fn's source, in a fn over 4 KiB
+FN_RATIO = 2  # a fn over FN_MAX counts only at over 2x its source (seed 20500632: 36 KiB -> 64 KiB)
 # (on 400 generated programs: 19% have a fn over 16 KiB, 1.5% one over 64 KiB, 2.5% one
 # over 6x; no program as a whole is over 6x, the highest was 3.3x)
 
@@ -448,9 +450,13 @@ def slow(r):
     tail = "\n" + passes(r.get("cand_cerr"))
     if not BLOAT:
         order = []
-    if order and order[0][1] > FN_MAX:
-        return "rsc-bloat", "fn %s over %d KiB" % (fn_shape(order[0][0]), FN_MAX >> 10), what + tail
     lines = None
+    if order and order[0][1] > FN_MAX:
+        # a fn this big from as much source (under FN_RATIO x) is the program's size, not bloat
+        lines = r["src"].split("\n")
+        sl = fn_source_len(lines, order[0][0]) if order[0][0].startswith("rs.") else 0
+        if not sl or order[0][1] > FN_RATIO * sl:
+            return "rsc-bloat", "fn %s over %d KiB" % (fn_shape(order[0][0]), FN_MAX >> 10), what + tail
     for name, size in order:
         if size <= RATIO_MIN:
             break

@@ -1,0 +1,6 @@
+[120, 86, 52, 18] 12345678
+abcd
+err TryFromSliceError(()) [could not convert slice to array] [  could not convert slice to array]
+[10, -20, 30] [-20, 30]
+[]
+["bc", "def"]

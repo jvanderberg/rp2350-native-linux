@@ -2787,11 +2787,17 @@ impl<'a> Ck<'a> {
         let p = self.s.p;
         for (i, &st) in steps.iter().enumerate() {
             // by value: a `&self` (`&mut self`) method of X takes this `&X`
-            // (`&mut X`) as it is (rustc probes this before autoref)
-            if let Some(TyKind::Ref(m, x)) = self.kind_of(st) {
-                let want = if m == Mutbl::Not { SelfKind::Ref } else { SelfKind::RefMut };
+            // (`&mut X`) as it is (rustc probes this before autoref); G139:
+            // a `self: Box<Self>` one this `Box<X>`, moved (Self = X; at a
+            // `Box<dyn Tr>` a virtual call, 3.4.6)
+            let recv = match self.kind_of(st) {
                 // `&X` is copied; `&mut X` is reborrowed (`&mut *r`, two-phase)
-                let (di, ar) = if m == Mutbl::Not { (i, 0u8) } else { (i + 1, 3u8) };
+                Some(TyKind::Ref(Mutbl::Not, x)) => Some((x, SelfKind::Ref, i, 0u8)),
+                Some(TyKind::Ref(Mutbl::Mut, x)) => Some((x, SelfKind::RefMut, i + 1, 3)),
+                Some(TyKind::Adt(b, bx)) if Some(b) == self.s.tcx.lang.boxed => Some((bx[0], SelfKind::Boxed, i, 0)),
+                _ => None,
+            };
+            if let Some((x, want, di, ar)) = recv {
                 if let Some(TyKind::Adt(a, _)) = self.kind_of(x) {
                     let hit = self.s.methods.iter().find(|me| me.adt == a && me.name == mc.name && me.self_kind == want && self.def_fits(me.def, x)).map(|me| me.def);
                     if let Some(Def::Fn(f)) = hit {
@@ -2823,7 +2829,7 @@ impl<'a> Ck<'a> {
                 // (an associated fn without `self` is no method: the probe
                 // goes on, `W::clone(orig)` beside a Deref to a Clone type)
                 Some(TyKind::Adt(a, _)) => {
-                    let m = self.s.methods.iter().find(|m| m.adt == a && m.name == mc.name && m.self_kind != SelfKind::None && self.def_fits(m.def, st)).map(|m| (m.def, m.self_kind));
+                    let m = self.s.methods.iter().find(|m| m.adt == a && m.name == mc.name && !matches!(m.self_kind, SelfKind::None | SelfKind::Boxed) && self.def_fits(m.def, st)).map(|m| (m.def, m.self_kind));
                     if let Some((Def::Fn(f), sk)) = m {
                         return self.method_found(e, &mc, &args, i, st, f, sk, None, None);
                     }
@@ -2852,7 +2858,15 @@ impl<'a> Ck<'a> {
             }
             // the traits' methods, after the inherent ones
             let mut cands = self.trait_cands(st, mc.name);
-            cands.retain(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind != SelfKind::None);
+            // (a `self: Box<Self>` method only at a `Box<X>` step, above)
+            cands.retain(|c| !matches!(self.s.traits[c.0 as usize].items[c.1 as usize].self_kind, SelfKind::None | SelfKind::Boxed));
+            // G151: an unsized receiver takes no by-value `self` (rustc's
+            // implicit `Self: Sized`): `line[4..].into()` is `Into for &str`'s,
+            // by the autoref below, not the blanket `Into for T` with T = str
+            let unsized_st = matches!(self.kind_of(st), Some(TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..)));
+            if unsized_st {
+                cands.retain(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind != SelfKind::Value);
+            }
             // rustc's order: by value, then `&`, then `&mut` (G116:
             // `(0..3).eq(it)` is Iterator's, not PartialEq's `&self`)
             if let Some(k) = cands.iter().map(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind as u8).min() {
@@ -2880,7 +2894,9 @@ impl<'a> Ck<'a> {
                 }
                 let rt = self.mk(TyKind::Ref(m, st));
                 let mut cands = self.trait_cands(rt, mc.name);
-                cands.retain(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind == SelfKind::Value && self.s.select(rt, c.0, &[], &self.env, self.copy).is_some());
+                // (G151: at an unsized type, a generic trait's (`Into<U>`, U
+                // not yet known) as trait_cands kept it: select can't bind U)
+                cands.retain(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind == SelfKind::Value && (unsized_st && self.s.traits[c.0 as usize].generics > 0 || self.s.select(rt, c.0, &[], &self.env, self.copy).is_some()));
                 if let [(tr, idx, _)] = cands[..] {
                     let decl = self.s.traits[tr as usize].items[idx as usize].decl;
                     let hint = cands.pop().and_then(|c| c.2);
@@ -2892,7 +2908,7 @@ impl<'a> Ck<'a> {
         if let Some(&last) = steps.last() {
             if let Some(TyKind::Array(el, _)) = self.kind_of(last) {
                 let sl = self.mk(TyKind::Slice(el));
-                let cands: Vec<_> = self.trait_cands(sl, mc.name).into_iter().filter(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind != SelfKind::Value).collect();
+                let cands: Vec<_> = self.trait_cands(sl, mc.name).into_iter().filter(|c| !matches!(self.s.traits[c.0 as usize].items[c.1 as usize].self_kind, SelfKind::Value | SelfKind::Boxed)).collect();
                 if cands.len() == 1 {
                     let (tr, idx, hint) = cands.into_iter().next().unwrap();
                     let it = &self.s.traits[tr as usize].items[idx as usize];

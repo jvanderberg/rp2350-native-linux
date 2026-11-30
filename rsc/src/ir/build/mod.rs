@@ -1622,7 +1622,18 @@ impl<'a> B<'a> {
     }
 
     pub fn cval_operand(&mut self, v: &CVal, ty: TyId, span: Sp) -> Operand {
-        match (v, self.s.tcx.kind(ty).clone()) {
+        if let Some(op) = self.cval_direct(v, ty, span) {
+            return op;
+        }
+        let l = self.temp(ty, span);
+        self.cval_into(Place::local(l), v, ty, span);
+        self.use_place(Place::local(l), ty)
+    }
+
+    /// `v` as an operand without a temporary: a scalar, a string, a
+    /// reference or `()`; None for an aggregate (or a mismatch).
+    fn cval_direct(&mut self, v: &CVal, ty: TyId, span: Sp) -> Option<Operand> {
+        Some(match (v, self.s.tcx.kind(ty).clone()) {
             (CVal::Int(x), TyKind::Int(it)) => self.c_int(ty, int_bits(*x, it)),
             (CVal::Bool(b), _) => self.c_bool(*b),
             (CVal::Char(c), _) => self.c_int(ty, *c as u64),
@@ -1640,18 +1651,14 @@ impl<'a> B<'a> {
                 };
                 let c = Operand::Const(Const { ty: at, kind: ConstKind::DataAddr(*d) });
                 if at == ty {
-                    return c;
+                    return Some(c);
                 }
                 let l = self.rv_temp(Rvalue::Cast(CastKind::Unsize, c, ty), ty, span);
                 Operand::Move(Place::local(l))
             }
             (CVal::Agg(xs), TyKind::Tuple(_)) if xs.is_empty() => self.c_unit(),
-            _ => {
-                let l = self.temp(ty, span);
-                self.cval_into(Place::local(l), v, ty, span);
-                self.use_place(Place::local(l), ty)
-            }
-        }
+            _ => return None,
+        })
     }
 
     pub fn cval_into(&mut self, dest: Place, v: &CVal, ty: TyId, span: Sp) {
@@ -1681,7 +1688,10 @@ impl<'a> B<'a> {
                 }
                 Rvalue::Aggregate(AggKind::Adt(a, *vi, args), ops)
             }
-            _ => Rvalue::Use(self.cval_operand(v, ty, span)),
+            // G150: a value that doesn't fit its type (a const that failed,
+            // its error reported: `const LEN: usize = N`) is a placeholder,
+            // never cval_operand again (that recursed without end)
+            _ => Rvalue::Use(self.cval_direct(v, ty, span).unwrap_or(Operand::Const(Const { ty, kind: ConstKind::Zst }))),
         };
         self.assign(dest, rv, span);
     }

@@ -245,6 +245,7 @@ fn self_kind(k: SelfKind) -> u64 {
         SelfKind::Value => 1,
         SelfKind::Ref => 2,
         SelfKind::RefMut => 3,
+        SelfKind::Boxed => 4,
     }
 }
 
@@ -748,7 +749,7 @@ impl De<'_, '_> {
         }
     }
     fn self_kind(&mut self) -> SelfKind {
-        [SelfKind::None, SelfKind::Value, SelfKind::Ref, SelfKind::RefMut][self.u() as usize & 3]
+        [SelfKind::None, SelfKind::Value, SelfKind::Ref, SelfKind::RefMut, SelfKind::Boxed][(self.u() as usize).min(4)]
     }
 }
 
