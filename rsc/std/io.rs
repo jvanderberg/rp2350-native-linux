@@ -263,6 +263,35 @@ pub trait Read {
     fn read_to_string(&mut self, buf: &mut String) -> Result<usize> {
         append_to_string(buf, |v: &mut Vec<u8>| self.read_to_end(v))
     }
+
+    /// G145: rustc's default_read_exact.
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        read_exact_of(self, buf)
+    }
+}
+
+/// rustc's Error::READ_EXACT_EOF.
+fn read_exact_eof() -> Error {
+    Error::msg(ErrorKind::UnexpectedEof, "failed to fill whole buffer")
+}
+
+/// rustc's default_read_exact: `read` until `buf` is full; an Interrupted
+/// read is retried, any other error returned at once; a read of 0 first
+/// is UnexpectedEof (what was read stays in `buf`).
+fn read_exact_of<R: Read + ?Sized>(r: &mut R, buf: &mut [u8]) -> Result<()> {
+    let mut done = 0;
+    while done < buf.len() {
+        match r.read(&mut buf[done..]) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(e) => {
+                if !interrupted(&e) {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    if done < buf.len() { Err(read_exact_eof()) } else { Ok(()) }
 }
 
 /// Reads into `buf`'s spare room (at least 32 bytes, grown as Vec grows)
@@ -347,6 +376,18 @@ impl<'a> Read for &'a [u8] {
         *self = &self[n..];
         Ok(n)
     }
+
+    /// rustc's: too short, and the slice is used up with nothing copied.
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        if buf.len() > self.len() {
+            *self = &self[self.len()..];
+            return Err(read_exact_eof());
+        }
+        let n = buf.len();
+        buf.copy_from_slice(&self[..n]);
+        *self = &self[n..];
+        Ok(())
+    }
 }
 
 /// core's: each forwards.
@@ -359,6 +400,9 @@ impl<R: Read + ?Sized> Read for &mut R {
     }
     fn read_to_string(&mut self, buf: &mut String) -> Result<usize> {
         (**self).read_to_string(buf)
+    }
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        (**self).read_exact(buf)
     }
 }
 
@@ -764,6 +808,17 @@ impl<R: Read> Read for BufReader<R> {
             Ok(m) => Ok(n + m),
             Err(e) => Err(e),
         }
+    }
+
+    /// rustc's: from the buffer when it holds enough, else the default.
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        let n = buf.len();
+        if self.filled - self.pos >= n {
+            buf.copy_from_slice(&self.buf.as_slice()[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(());
+        }
+        read_exact_of(self, buf)
     }
 }
 
