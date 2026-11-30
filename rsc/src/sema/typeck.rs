@@ -1960,10 +1960,28 @@ impl<'a> Ck<'a> {
         v
     }
 
+    /// Whether impl `i` surely doesn't apply to inferred `t`: a bound on a
+    /// parameter its self type binds to a known head may not hold (a
+    /// blanket's, or G121's `impl AsRef<U> for &mut T where T: AsRef<U>`
+    /// at `&mut Option<{integer}>`; only those shapes: `may_hold` doesn't
+    /// know every compiler-known impl, derive(Hash)'s, of an ADT's bound).
     fn blanket_fails(&self, i: usize, t: TyId) -> bool {
         let im = &self.s.impls[i];
-        let TyKind::Param(p) = *self.s.tcx.kind(im.self_ty) else { return false };
-        im.bounds.iter().any(|b| *self.s.tcx.kind(b.ty) == TyKind::Param(p) && !self.may_hold(b.tr, t, 2))
+        let inner = match *self.s.tcx.kind(im.self_ty) {
+            TyKind::Ref(_, x) | TyKind::RawPtr(_, x) => x,
+            _ => im.self_ty,
+        };
+        if !matches!(self.s.tcx.kind(inner), TyKind::Param(_)) {
+            return false;
+        }
+        let mut binds = alloc::vec![None; im.generics as usize];
+        if !self.may_bind(im.self_ty, t, &mut binds) {
+            return false;
+        }
+        im.bounds.iter().any(|b| match *self.s.tcx.kind(b.ty) {
+            TyKind::Param(p) => binds.get(p as usize).copied().flatten().is_some_and(|x| !is_var(self.sh(x)) && !self.may_hold(b.tr, x, 2)),
+            _ => false,
+        })
     }
 
     /// Whether `t: tr` may hold (an inferred `t`): a builtin or a bound
@@ -4344,7 +4362,16 @@ impl<'a> Ck<'a> {
             let known_st = (!self.inf.has_vars(&self.s.tcx, st)).then(|| self.inf.resolve(&mut self.s.tcx, st, st));
             let mut hit = false;
             for k in 0..self.s.impls.len() {
-                if self.s.impls[k].tr == tr && self.may_match(self.s.impls[k].self_ty, st) && !known_st.is_some_and(|t| self.s.impl_fails(k, t, &self.env, self.copy)) {
+                if self.s.impls[k].tr != tr || !self.may_match(self.s.impls[k].self_ty, st) {
+                    continue;
+                }
+                // (or an inferred one's: G121, a trait's `as_ref` beside
+                // Option's own at `&mut Option<{integer}>`)
+                let fails = match known_st {
+                    Some(t) => self.s.impl_fails(k, t, &self.env, self.copy),
+                    None => !is_var(self.sh(st)) && self.blanket_fails(k, st),
+                };
+                if !fails {
                     hit = true;
                     break;
                 }
