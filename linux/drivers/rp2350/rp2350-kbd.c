@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * RP2350 USB keyboards, run by core 1: with setup's "USB port: keyboards"
- * the board's USB port is a host on core 1 (boot/src/usb_host.rs, through
- * hubs too), and each keyboard's boot-protocol reports come here through
- * the I/O area's keyboard ring (rp2350-io.h), with a doorbell. They become
- * one input device's key events (the HID boot report as usbkbd.c reads it,
- * and its keycode table), for the VT's keyboard and evdev alike. The LEDs
- * go back the other way, to every keyboard.
+ * RP2350 USB keyboards and mice, run by core 1: with setup's "USB port:
+ * keyboards" the board's USB port is a host on core 1 (boot/src/usb_host.rs,
+ * through hubs too), and each keyboard's and mouse's boot-protocol reports
+ * come here through the I/O area's keyboard ring (rp2350-io.h), with a
+ * doorbell. The keyboards' become one input device's key events (the HID
+ * boot report as usbkbd.c reads it, and its keycode table), for the VT's
+ * keyboard and evdev alike; the LEDs go back the other way, to every
+ * keyboard. The mice's become a second input device's buttons and motion
+ * (as usbmouse.c reads them), for evdev: glassterm reads it.
  */
 
 #include <linux/input.h>
@@ -42,11 +44,17 @@ static const unsigned char kbd_keycode[256] = {
 	150,158,159,128,136,177,178,176,142,152,173,140
 };
 
+/* the boot mouse report's buttons, from bit 0 */
+static const unsigned short mouse_btn[5] = { BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA };
+
 struct rpkbd {
 	void __iomem *io;
 	struct input_dev *input;
+	struct input_dev *mouse;
 	/* each keyboard's last report */
 	u8 old[KBD_MAX + 1][8];
+	/* each mouse's buttons */
+	u8 buttons[KBD_MAX + 1];
 };
 
 /* one keyboard's report: what changed since its last */
@@ -68,6 +76,23 @@ static void rpkbd_report(struct rpkbd *k, unsigned int kbd, const u8 *new)
 	memcpy(old, new, 8);
 }
 
+/* one mouse's report; buttons are held while any mouse holds them */
+static void rpkbd_mouse(struct rpkbd *k, unsigned int id, const u8 *r)
+{
+	u8 all = 0;
+	int i;
+
+	k->buttons[id] = r[0];
+	for (i = 1; i <= KBD_MAX; i++)
+		all |= k->buttons[i];
+	for (i = 0; i < ARRAY_SIZE(mouse_btn); i++)
+		input_report_key(k->mouse, mouse_btn[i], (all >> i) & 1);
+	input_report_rel(k->mouse, REL_X, (s8)r[1]);
+	input_report_rel(k->mouse, REL_Y, (s8)r[2]);
+	input_report_rel(k->mouse, REL_WHEEL, (s8)r[3]);
+	input_sync(k->mouse);
+}
+
 static irqreturn_t rpkbd_irq(int irq, void *data)
 {
 	static const u8 none[8];
@@ -87,8 +112,15 @@ static irqreturn_t rpkbd_irq(int irq, void *data)
 		u8 report[8];
 
 		memcpy(report, v, sizeof(report));
-		if (kbd >= 1 && kbd <= KBD_MAX)
+		if (kbd < 1 || kbd > KBD_MAX) {
+			/* not ours */
+		} else if (kind == RPIO_KBD_MOUSE) {
+			rpkbd_mouse(k, kbd, report);
+		} else {
 			rpkbd_report(k, kbd, kind == RPIO_KBD_GONE ? none : report);
+			if (kind == RPIO_KBD_GONE && k->buttons[kbd])
+				rpkbd_mouse(k, kbd, none);
+		}
 		head++;
 	}
 	mb();
@@ -144,16 +176,30 @@ static int rpkbd_probe(struct platform_device *pdev)
 	k->input->event = rpkbd_event;
 	input_set_drvdata(k->input, k);
 
+	k->mouse = devm_input_allocate_device(&pdev->dev);
+	if (!k->mouse)
+		return -ENOMEM;
+	k->mouse->name = "RP2350 USB mice";
+	k->mouse->phys = "rp2350-kbd/input1";
+	k->mouse->id.bustype = BUS_HOST;
+	k->mouse->evbit[0] = BIT_MASK(EV_KEY) | BIT_MASK(EV_REL);
+	for (i = 0; i < ARRAY_SIZE(mouse_btn); i++)
+		set_bit(mouse_btn[i], k->mouse->keybit);
+	k->mouse->relbit[0] = BIT_MASK(REL_X) | BIT_MASK(REL_Y) | BIT_MASK(REL_WHEEL);
+
 	/* what core 1 queued before Linux was here is old */
 	writel(readl(k->io + RPIO_KBD_TAIL), k->io + RPIO_KBD_HEAD);
 	writel(0, k->io + RPIO_KBD_LEDS);
 	ret = input_register_device(k->input);
 	if (ret)
 		return ret;
+	ret = input_register_device(k->mouse);
+	if (ret)
+		return ret;
 	ret = devm_request_irq(&pdev->dev, irq, rpkbd_irq, IRQF_SHARED, "rp2350-kbd", k);
 	if (ret)
 		return ret;
-	dev_info(&pdev->dev, "USB keyboards through core 1 (%u attached)\n",
+	dev_info(&pdev->dev, "USB keyboards and mice through core 1 (%u keyboards attached)\n",
 		 readl(k->io + RPIO_KBD_ATTACHED));
 	return 0;
 }

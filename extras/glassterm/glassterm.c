@@ -25,6 +25,12 @@
  *   square ones, eighth blocks as halves, braille as shades), or '?'.
  * - Keys: the console's (its keymap, Alt+Fn), turned into what
  *   screen-256color says they are.
+ * - Mouse: the first evdev device that moves (/dev/input/event*: the USB
+ *   mice, rp2350-kbd.c). It shows as a cell in reverse colours once it
+ *   moves, until a key is typed. A program that asks for the mouse (xterm's
+ *   modes 1000, 1002, 1003, with 1006's encoding) gets its buttons, wheel
+ *   and motion; otherwise, on the alternate screen (less, man), the wheel
+ *   is the arrow keys.
  * - Switching consoles: glassterm lets go of the display when you switch
  *   away (VT_PROCESS) and draws it all again when you come back.
  * - Size: the console's grid, the font's cells in the mode; a font or
@@ -508,6 +514,23 @@ static int read_shape(void)
     return cols > 0 && rows > 0 && cols * rows <= A_GRID_CELLS;
 }
 
+/* ---------- the mouse pointer ---------- */
+
+static int mouse_fd = -1;
+static int ptr_x, ptr_y;                /* in pixels */
+static int ptr_shown;
+static int held = -1;                   /* the button held, for reports */
+
+static int ptr_col(void) { return ptr_x / cw; }
+static int ptr_row(void) { return ptr_y / ch; }
+
+static int at_pointer(int r, int x)
+{
+    return ptr_shown && r == ptr_row() && x == ptr_col();
+}
+
+/* ---------- drawing ---------- */
+
 static void draw_cursor(void)
 {
     if (!vt.cursor_visible || vt.x >= cols || vt.y >= rows) {
@@ -523,28 +546,52 @@ static void draw_cursor(void)
  * into the grid as soon as it has its pair: collecting the unused pairs
  * (pair_for) goes by what the grid shows.
  */
+/* One cell: the pointer's shows in reverse. */
+static void draw_cell(int r, int x)
+{
+    const struct cell *c = vt_cell(&vt, r, x);
+    int gl = (c->attr & CELL_CONT) || c->ch == 0 ? glyph_space : glyph_of(c->ch);
+    uint32_t k = cell_colours(c);
+    int p;
+
+    if (at_pointer(r, x))
+        k = k << 16 | k >> 16;
+    p = pair_for(k, cols * rows, gl == glyph_space && !(CELL_FL(c->attr) & AT_UNDER));
+    grid()[r * cols + x] = (uint16_t)(p << 8 | gl);
+}
+
 static void draw(int all)
 {
-    volatile uint16_t *g = grid();
-    int r, x, n = cols * rows;
+    int r, x;
 
     if (!active)
         return;
     for (r = 0; r < rows; r++) {
-        const struct cell *c = vt_cell(&vt, r, 0);
-
         if (!all && !(vt.rowdirty && vt.rowdirty[r]))
             continue;
         if (vt.rowdirty)
             vt.rowdirty[r] = 0;
-        for (x = 0; x < cols; x++) {
-            int gl = (c[x].attr & CELL_CONT) || c[x].ch == 0 ? glyph_space : glyph_of(c[x].ch);
-            int p = pair_for(cell_colours(&c[x]), n, gl == glyph_space && !(CELL_FL(c[x].attr) & AT_UNDER));
-
-            g[r * cols + x] = (uint16_t)(p << 8 | gl);
-        }
+        for (x = 0; x < cols; x++)
+            draw_cell(r, x);
     }
     draw_cursor();
+}
+
+/* The pointer shown at (or hidden from) where it is now, `was` the cell
+ * it was on (row << 16 | column, or -1). */
+static void pointer_moved(int was)
+{
+    if (!active)
+        return;
+    if (was >= 0 && was >> 16 < rows && (was & 0xffff) < cols)
+        draw_cell(was >> 16, was & 0xffff);
+    if (ptr_shown)
+        draw_cell(ptr_row(), ptr_col());
+}
+
+static int pointer_cell(void)
+{
+    return ptr_shown ? ptr_row() << 16 | ptr_col() : -1;
 }
 
 /* Everything again, the pairs from scratch (the display just became ours). */
@@ -558,6 +605,8 @@ static void redraw(void)
         vt_resize(&vt, rows, cols);
         set_winsize();
     }
+    if (ptr_x >= cols * cw || ptr_y >= rows * ch)
+        ptr_x = ptr_y = 0;
     load_unimap(tty);
     pairs_reset();
     /* every cell blank in the default colours (pair 0) first, so the
@@ -605,6 +654,144 @@ static void send_keys(const unsigned char *s, size_t n)
         }
     }
     reply(NULL, out, o);
+}
+
+/* ---------- the mouse ---------- */
+
+/* evdev (linux/input.h; a 32-bit time) */
+struct input_event32 {
+    uint32_t sec, usec;
+    uint16_t type, code;
+    int32_t value;
+};
+#define EV_SYN      0
+#define EV_KEY      1
+#define EV_REL      2
+#define REL_X       0
+#define REL_Y       1
+#define REL_WHEEL   8
+#define BTN_LEFT    0x110
+#define BTN_RIGHT   0x111
+#define BTN_MIDDLE  0x112
+/* EVIOCGBIT(EV_REL, 4) */
+#define EVIOCGBIT_REL4 0x80044522u
+
+/* The first event device with relative motion: the mice. */
+static int mouse_open(void)
+{
+    char path[32];
+
+    for (int i = 0; i < 16; i++) {
+        uint32_t rel = 0;
+        int fd;
+
+        snprintf(path, sizeof path, "/dev/input/event%d", i);
+        fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        if (ioctl(fd, EVIOCGBIT_REL4, &rel) >= 0 && (rel & (1u << REL_X)) && (rel & (1u << REL_Y)))
+            return fd;
+        close(fd);
+    }
+    return -1;
+}
+
+/* A report for a program that asked for the mouse (xterm's encodings). */
+static void mouse_report(int b, int release, int motion)
+{
+    char s[48];
+    int x = ptr_col() + 1, y = ptr_row() + 1;
+
+    if (motion)
+        b += 32;
+    if (vt.mouse & MOUSE_SGR) {
+        snprintf(s, sizeof s, "\033[<%d;%d;%d%c", b, x, y, release ? 'm' : 'M');
+    } else {
+        if (release)
+            b = 3;
+        if (x > 223) x = 223;
+        if (y > 223) y = 223;
+        snprintf(s, sizeof s, "\033[M%c%c%c", 32 + b, 32 + x, 32 + y);
+    }
+    reply(NULL, s, strlen(s));
+}
+
+static void mouse_wheel(int up)
+{
+    if (vt.mouse) {
+        mouse_report(up ? 64 : 65, 0, 0);
+    } else if (vt.g == &vt.alt) {
+        const char *k = up ? (vt.app_cursor ? "\033OA" : "\033[A") : (vt.app_cursor ? "\033OB" : "\033[B");
+
+        for (int i = 0; i < 3; i++)     /* less, man: the wheel is arrows */
+            reply(NULL, k, 3);
+    }
+}
+
+/* A mouse's motion, faster the faster it goes. */
+static int accel(int d)
+{
+    return d > 4 || d < -4 ? 2 * d : d;
+}
+
+/* What the mouse sent: motion first, then the buttons and the wheel, a
+ * frame (up to EV_SYN) at a time. */
+static void mouse_read(void)
+{
+    static int dx, dy, wheel, press[3], npress;
+    struct input_event32 ev[16];
+    ssize_t n;
+
+    while ((n = read(mouse_fd, ev, sizeof ev)) > 0) {
+        for (size_t i = 0; i < (size_t)n / sizeof ev[0]; i++) {
+            const struct input_event32 *e = &ev[i];
+
+            if (e->type == EV_REL && e->code == REL_X)
+                dx += e->value;
+            else if (e->type == EV_REL && e->code == REL_Y)
+                dy += e->value;
+            else if (e->type == EV_REL && e->code == REL_WHEEL)
+                wheel += e->value;
+            else if (e->type == EV_KEY && e->code >= BTN_LEFT && e->code <= BTN_MIDDLE && npress < 3)
+                /* xterm's numbers: 0 left, 1 middle, 2 right; + 8: up */
+                press[npress++] = (e->code == BTN_LEFT ? 0 : e->code == BTN_MIDDLE ? 1 : 2) | (e->value ? 0 : 8);
+            if (e->type != EV_SYN)
+                continue;
+            if (active) {
+                int was = pointer_cell();
+
+                ptr_x += accel(dx);
+                ptr_y += accel(dy);
+                if (ptr_x < 0) ptr_x = 0;
+                if (ptr_y < 0) ptr_y = 0;
+                if (ptr_x >= cols * cw) ptr_x = cols * cw - 1;
+                if (ptr_y >= rows * ch) ptr_y = rows * ch - 1;
+                ptr_shown = 1;
+                if (pointer_cell() != was) {
+                    pointer_moved(was);
+                    if ((vt.mouse & MOUSE_ANY) || (held >= 0 && (vt.mouse & MOUSE_DRAG)))
+                        mouse_report(held >= 0 ? held : 3, 0, 1);
+                } else if (was < 0) {
+                    pointer_moved(-1);
+                }
+                for (int j = 0; j < npress; j++) {
+                    int b = press[j] & 7, up = press[j] & 8;
+
+                    if (!up)
+                        held = b;
+                    else if (held == b)
+                        held = -1;
+                    if (vt.mouse)
+                        mouse_report(b, up, 0);
+                }
+                for (; wheel > 0; wheel--)
+                    mouse_wheel(1);
+                for (; wheel < 0; wheel++)
+                    mouse_wheel(0);
+            }
+            dx = dy = wheel = npress = 0;
+        }
+    }
 }
 
 /* ---------- the program ---------- */
@@ -866,10 +1053,11 @@ static int run(char **cmd, int console)
         kill(child, SIGHUP);
         return GT_FAIL;
     }
+    mouse_fd = mouse_open();
     redraw();
 
     while (!got_quit) {
-        struct pollfd p[3];
+        struct pollfd p[4];
         unsigned char buf[1024];
         int dirty = 0;
 
@@ -879,7 +1067,10 @@ static int run(char **cmd, int console)
         p[1].events = POLLIN;
         p[2].fd = sigpipe_fd[0];
         p[2].events = POLLIN;
-        if (poll(p, 3, -1) < 0 && errno != EINTR)
+        p[3].fd = mouse_fd;             /* -1: none, poll skips it */
+        p[3].events = POLLIN;
+        p[3].revents = 0;
+        if (poll(p, 4, -1) < 0 && errno != EINTR)
             break;
         while (read(sigpipe_fd[0], buf, sizeof buf) > 0)
             ;
@@ -902,9 +1093,18 @@ static int run(char **cmd, int console)
         if (p[0].revents & POLLIN) {
             ssize_t r = read(tty, buf, sizeof buf);
 
-            if (r > 0)
+            if (r > 0) {
                 send_keys(buf, (size_t)r);
+                if (ptr_shown) {        /* typing: the pointer goes */
+                    int was = pointer_cell();
+
+                    ptr_shown = 0;
+                    pointer_moved(was);
+                }
+            }
         }
+        if (p[3].revents & POLLIN)
+            mouse_read();
         if (p[1].revents & (POLLIN | POLLHUP | POLLERR)) {
             if (!pump())
                 break;

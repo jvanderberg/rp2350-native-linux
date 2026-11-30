@@ -1,12 +1,17 @@
-//! A small USB host: what the board needs to take a keyboard on its USB
+//! A small USB host: what the board needs to take keyboards and mice on its USB
 //! port while Linux runs (the port is then not the console).
 //!
-//! - **Devices.** Hubs, and keyboards through their boot-protocol
-//!   interface (HID class, boot subclass, keyboard protocol): 8-byte
-//!   reports, whatever the keyboard's own report descriptor says. Other
-//!   devices get an address and are left alone.
+//! - **Devices.** Hubs, and keyboards and mice through their boot
+//!   interfaces (HID class, boot subclass, keyboard or mouse protocol).
+//!   Keyboards in boot protocol: 8-byte reports, whatever their report
+//!   descriptor says. Mice in report protocol, read as their report
+//!   descriptor says (`hid`: buttons, X, Y, the wheel), or in boot protocol
+//!   if it makes no sense. A device with both (a wireless receiver) has a
+//!   pipe for each. Other devices get an address and are left alone.
 //! - **Hubs.** Any number, nested: ports powered, connections and
-//!   disconnections from the hub's status-change endpoint, a port reset
+//!   disconnections from the hub's status-change endpoint and from reading
+//!   every port's status now and then (the RP2350's controller has been
+//!   seen to miss the endpoint's reports), a port reset
 //!   before each device on it is enumerated. A low-speed device behind a
 //!   full-speed hub is reached with PRE packets (`Target::preamble`).
 //! - **The bus** (`Bus`) is the stub's: control transfers on endpoint 0 and
@@ -14,8 +19,9 @@
 //!   on the RP2350). `Host::run` is an async loop polled from core 1's loop
 //!   like the radio's driver.
 //! - **Keys** (`Keys`) go to Linux as the reports themselves, per keyboard
-//!   (linux/drivers/rp2350/rp2350-kbd.c turns them into key events); Linux
-//!   sends back the LEDs, which go to every keyboard.
+//!   or mouse (linux/drivers/rp2350/rp2350-kbd.c turns them into key and
+//!   pointer events); Linux sends back the LEDs, which go to every
+//!   keyboard.
 
 #![no_std]
 
@@ -23,6 +29,7 @@
 extern crate std;
 
 pub mod desc;
+pub mod hid;
 pub mod host;
 
 pub use host::{Host, Keys};

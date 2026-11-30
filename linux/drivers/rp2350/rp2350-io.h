@@ -83,10 +83,12 @@
 #define RPIO_FL_OP_ERASE	1	/* the 4 KiB sector at addr */
 #define RPIO_FL_OP_PROGRAM	2	/* the 256-byte page at addr, from PAGE_BUF */
 
-/* keyboards (0x140): the USB port's in keyboard mode (boot/src/usb_host.rs).
- * A ring of events, core 1 to Linux; a slot is a u32 keyboard (from 1) |
- * kind << 8, then for RPIO_KBD_REPORT the 8-byte boot report (RPIO_KBD_GONE:
- * that keyboard went away). Linux writes the LEDs (the boot output report:
+/* keyboards and mice (0x140): the USB port's in keyboard mode
+ * (boot/src/usb_host.rs). A ring of events, core 1 to Linux; a slot is a
+ * u32 device (from 1) | kind << 8, then for RPIO_KBD_REPORT the 8-byte boot
+ * report, for RPIO_KBD_MOUSE a byte each of buttons, motion right, motion
+ * down and wheel (signed), and for RPIO_KBD_GONE nothing: that device went
+ * away. Linux writes the LEDs (the boot output report:
  * bit 0 Num Lock, 1 Caps Lock, 2 Scroll Lock, 3 Compose, 4 Kana). */
 #define RPIO_KBD_HEAD		0x140	/* Linux: events taken */
 #define RPIO_KBD_TAIL		0x144	/* core 1: events put */
@@ -98,6 +100,7 @@
 #define RPIO_KBD_SLOT		16
 #define RPIO_KBD_REPORT		0
 #define RPIO_KBD_GONE		1
+#define RPIO_KBD_MOUSE		2
 
 /* core 1's counters: passes, passes with USB / PIO0 / doorbell / tick
  * pending, the last failed join's status, gSPI timeouts, ... */

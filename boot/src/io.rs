@@ -88,10 +88,11 @@ pub const FL_STALL_MAX_US: usize = FL + 0x14;
 pub const FL_STALL_TOTAL_MS: usize = FL + 0x18;
 pub const FL_PAGE_BUF: usize = IO + 0x200;
 
-// keyboards (usb_host.rs; linux/drivers/rp2350/rp2350-kbd.c): a ring of
-// events, core 1 to Linux. A slot: u32 keyboard (from 1) | kind << 8,
-// then the 8-byte boot report (kind KBD_REPORT) or nothing (KBD_GONE: its
-// keys are all up).
+// keyboards and mice (usb_host.rs; linux/drivers/rp2350/rp2350-kbd.c): a
+// ring of events, core 1 to Linux. A slot: u32 device (from 1) | kind << 8,
+// then the 8-byte boot report (kind KBD_REPORT), a mouse's buttons, motion
+// right, motion down and wheel, each a byte (KBD_MOUSE), or nothing
+// (KBD_GONE: its keys and buttons are all up).
 pub const KBD: usize = IO + 0x140;
 pub const KBD_HEAD: usize = KBD; // Linux: events taken
 pub const KBD_TAIL: usize = KBD + 0x04; // core 1: events put
@@ -103,6 +104,7 @@ pub const KBD_SLOTS: u32 = 8;
 pub const KBD_SLOT: usize = 16;
 pub const KBD_REPORT: u32 = 0;
 pub const KBD_GONE: u32 = 1;
+pub const KBD_MOUSE: u32 = 2;
 const _: () = assert!(KBD_RING + KBD_SLOTS as usize * KBD_SLOT <= FL_PAGE_BUF);
 pub const FL_STACK_TOP: usize = IO + 0x800;
 

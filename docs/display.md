@@ -1,10 +1,11 @@
-# HDMI display and USB keyboards
+# HDMI display, USB keyboards and mice
 
 > **Partly tested.** The display has run on a board with a DVI Sock, seen
 > through a USB HDMI capture card: every mode below, the VT's colours,
 > cursor and fonts; glassterm's 256 colours in 1280x720 at 30 Hz. A USB
-> keyboard has driven `mc` on the board; the rest of the keyboard support
-> has run only in host tests (`cargo test -p usbhost`).
+> keyboard has driven `mc` on the board, and a USB mouse (clicks, wheel,
+> plugged in after boot) `mc` and `less`; the rest of the keyboard and
+> mouse support has run only in host tests (`cargo test -p usbhost`).
 
 The board can be a glass terminal: a text console on an HDMI (DVI) monitor,
 typed on with USB keyboards. Setup turns both on. The text is a grid of
@@ -40,8 +41,8 @@ DVI example uses: 8 mA with fast slew radiated enough to keep the radio
 off its network. The connector board's series resistors (the DVI Sock has
 them) are what the lines expect.
 
-The keyboards go on the board's USB port, through a hub if there are
-several. The port must supply 5 V on VBUS: a Pico's USB socket only
+The keyboards and mice go on the board's USB port, through a hub if there
+are several (a receiver for a wireless keyboard and mouse is one device). The port must supply 5 V on VBUS: a Pico's USB socket only
 receives it, so power the board another way and give the keyboard power
 through a powered hub (or an OTG adapter that injects power).
 
@@ -150,7 +151,9 @@ The console is a Linux VT (`linux/drivers/rp2350/rp2350-glass.c`): `tty1`
 is on the screen, Alt-F1 to Alt-F12 or `chvt` switch, and the VT's own
 colour, cursor, blanking and Unicode-to-font mapping all work. The keyboards
 (`rp2350-kbd.c`) are one input device, with the Num, Caps and Scroll Lock
-LEDs sent to all of them.
+LEDs sent to all of them. The mice are a second, for evdev
+(`/dev/input/event*`): the VT itself has no pointer, but glassterm shows
+one and gives programs the mouse as xterm does.
 
 ## The font
 
@@ -241,12 +244,20 @@ buffer a piece at a time (`boot/src/sd.rs`).
 
 **The USB host** (`boot/usbhost`, `boot/src/usb_host.rs`) enumerates
 what is on the port: hubs (nested, their ports powered and reset one at
-a time) and keyboards through their boot-protocol interface, so any
-keyboard's 8-byte reports work whatever its report descriptor says; a
-low-speed keyboard behind a full-speed hub is reached with PRE packets.
+a time), keyboards through their boot-protocol interface, so any
+keyboard's 8-byte reports work whatever its report descriptor says, and
+mice through theirs. A mouse stays in report protocol, read as its report
+descriptor says (`usbhost::hid`: the buttons, X, Y and the wheel, which
+many mice leave out of the boot report); one whose descriptor makes no
+sense is put in boot protocol. A low-speed device behind a full-speed hub
+is reached with PRE packets. Every hub port's status is read about four
+times a second as well as on the hub's change reports, which the
+controller has been seen to miss: without that, nothing plugged in after
+boot was found.
 Control transfers run one transaction at a time on the controller's EPX;
-each keyboard's interrupt endpoint is one of the controller's 15
-interrupt pipes, which it polls itself. Core 1's loop polls the host at
+each keyboard's or mouse's interrupt endpoint is one of the controller's
+15 interrupt pipes, which it polls itself. Core 1's loop polls the host at
 least every millisecond. Reports go to Linux through the I/O area's
 keyboard ring (0x140, a doorbell per batch), and Linux's LEDs come back
-through it.
+through it. A mouse's motion is summed while the ring is nearly full, so
+a mouse can't crowd out keys.
