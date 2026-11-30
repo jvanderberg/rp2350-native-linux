@@ -169,12 +169,14 @@ helper isn't needed. Rc<dyn> is not in M6 (plan 3.5's Rc is for sized T).
 
 - The object lifetime: `&'a dyn Tr` is `&'a (dyn Tr + 'a)`, and `Box<dyn
   Tr>` is `Box<dyn Tr + 'static>`, as rustc's defaults. Amended
-  2026-11-30 (B's dyn import, G126/G127): `'static` applies in items and
-  signatures' outputs only. In a body (a `let` ascription, `as`, a
-  turbofish) an unwritten `Box<dyn Tr>` object lifetime is inferred, as
-  rustc's "inferred in expressions"; only a written `+ 'static` constrains
-  it. In a signature's inputs (and drop glue's parameters), a `Box<dyn Tr>`
-  nested in an ADT gets a fresh lifetime, as an ADT's lifetimes do.
+  2026-11-30 (B's dyn import, G126/G127): the `'static` default applies
+  in items and in user-written signatures. In a body (a `let` ascription,
+  `as`, a turbofish) an unwritten `Box<dyn Tr>` object lifetime is
+  inferred, as rustc's "inferred in expressions"; only a written
+  `+ 'static` constrains it (G126). In compiler-made signatures (drop glue
+  and the other `fresh_regions` users in rt.rs), a dyn's object lifetime in
+  an input is fresh, like an ADT's lifetimes, and `'static` only in the
+  result (G127).
 - At an unsizing, the source type's regions must outlive the object
   lifetime. A `Box<dyn Fn()>` of a closure that borrows a local is E0597,
   or E0373 for the closure, as rustc reports it.
