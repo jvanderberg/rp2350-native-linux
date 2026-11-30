@@ -47,3 +47,9 @@ codegen-units = 1
 
 [profile.dev]
 panic = "abort"
+
+# cargo test analyses the whole corpus (meta's round trips, borrowck's
+# corpus tests): optimised, it runs several times faster; debug
+# assertions and overflow checks stay on (the test profile's defaults)
+[profile.test]
+opt-level = 2
