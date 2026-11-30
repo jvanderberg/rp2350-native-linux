@@ -36,9 +36,16 @@ the pairs and the cursor itself
   pair with its background. When all 256 are taken, the pairs no cell uses
   are freed, and failing that the nearest pair stands in.
 - Characters: through the console's Unicode map, so the font's line drawing
-  and accented letters show; others are `?`.
+  and accented letters show; others get the nearest the font has, or
+  `?`.
 - Keys: the console's keymap, turned into what `screen-256color` says the
   keys are (F1-F5, the arrows in application mode).
+- Mouse: a USB mouse (the kernel's "RP2350 USB mice", through evdev) shows
+  as a cell in reverse colours once it moves, until you type. A program
+  that asks for the mouse (`mc`, `vim` with `mouse=a`) gets its clicks,
+  drags and wheel, as xterm sends them. Otherwise, on the alternate screen
+  (`less`, `man`), the wheel scrolls with the arrow keys. There's no
+  selection or paste.
 - Alt+Fn switches consoles: glassterm lets the display go and draws it all
   again when you come back.
 - A font or mode change (`glassfont`, `glassmode`) resizes it.

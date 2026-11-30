@@ -13,6 +13,7 @@ pub const CLASS_HID: u8 = 3;
 pub const CLASS_HUB: u8 = 9;
 pub const HID_SUBCLASS_BOOT: u8 = 1;
 pub const HID_PROTOCOL_KEYBOARD: u8 = 1;
+pub const HID_PROTOCOL_MOUSE: u8 = 2;
 
 // hub features (USB 2.0 11.24.2)
 pub const PORT_ENABLE: u16 = 1;
@@ -75,25 +76,35 @@ pub struct IntIn {
     pub interval: u8,
 }
 
+/// A boot interface: its number and its interrupt IN endpoint.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Iface {
+    pub iface: u8,
+    pub ep: IntIn,
+}
+
 /// What a configuration offers this host.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Function {
     Hub(IntIn),
-    /// A boot keyboard on interface `iface`.
-    Keyboard { iface: u8, ep: IntIn },
+    /// A boot keyboard, a boot mouse, or both (a wireless receiver for a
+    /// keyboard and a mouse is one device with an interface for each).
+    Hid { kbd: Option<Iface>, mouse: Option<Iface> },
     None,
 }
 
 /// The configuration's value and what in it the host uses: a hub's
-/// interface, else the first boot keyboard interface.
+/// interface, else the first boot keyboard and the first boot mouse
+/// interfaces.
 pub fn parse_config(c: &[u8]) -> Option<(u8, Function)> {
     if c.len() < 9 || c[1] != DT_CONFIG {
         return None;
     }
     let value = c[5];
-    let mut found = Function::None;
-    // the interface being read: (number, is hub, is boot keyboard)
-    let mut cur: Option<(u8, bool, bool)> = None;
+    let (mut kbd, mut mouse) = (None, None);
+    // the interface being read: its number, and whether it is a hub
+    // (Some(0)), a boot keyboard (Some(1)) or a boot mouse (Some(2))
+    let mut cur: Option<(u8, Option<u8>)> = None;
     let mut i = 0;
     while i + 2 <= c.len() {
         let len = usize::from(c[i]);
@@ -104,25 +115,36 @@ pub fn parse_config(c: &[u8]) -> Option<(u8, Function)> {
         match d[1] {
             DT_INTERFACE if len >= 9 => {
                 let (class, sub, proto) = (d[5], d[6], d[7]);
-                cur = Some((d[2], class == CLASS_HUB, class == CLASS_HID && sub == HID_SUBCLASS_BOOT && proto == HID_PROTOCOL_KEYBOARD));
+                let what = match (class, sub, proto) {
+                    (CLASS_HUB, _, _) => Some(0),
+                    (CLASS_HID, HID_SUBCLASS_BOOT, HID_PROTOCOL_KEYBOARD) => Some(1),
+                    (CLASS_HID, HID_SUBCLASS_BOOT, HID_PROTOCOL_MOUSE) => Some(2),
+                    _ => None,
+                };
+                cur = Some((d[2], what));
             }
             DT_ENDPOINT if len >= 7 => {
                 let (addr, attr) = (d[2], d[3]);
                 let ep = IntIn { ep: addr & 0x0f, mps: u16::from_le_bytes([d[4], d[5]]) & 0x7ff, interval: d[6] };
                 let int_in = addr & 0x80 != 0 && attr & 3 == 3;
                 match cur {
-                    Some((_, true, _)) if int_in => return Some((value, Function::Hub(ep))),
-                    Some((iface, _, true)) if int_in && found == Function::None => {
-                        found = Function::Keyboard { iface, ep };
-                    }
+                    _ if !int_in => {}
+                    Some((_, Some(0))) => return Some((value, Function::Hub(ep))),
+                    Some((iface, Some(1))) if kbd.is_none() => kbd = Some(Iface { iface, ep }),
+                    Some((iface, Some(2))) if mouse.is_none() => mouse = Some(Iface { iface, ep }),
                     _ => {}
                 }
+                // one endpoint an interface
+                cur = None;
             }
             _ => {}
         }
         i += len;
     }
-    Some((value, found))
+    if kbd.is_none() && mouse.is_none() {
+        return Some((value, Function::None));
+    }
+    Some((value, Function::Hid { kbd, mouse }))
 }
 
 #[cfg(test)]
@@ -146,12 +168,42 @@ pub mod tests {
         7, 5, 0x81, 3, 1, 0, 12,
     ];
 
+    /// A receiver for a keyboard and a mouse: a boot keyboard interface
+    /// and a boot mouse one.
+    pub const COMBO_CONFIG: [u8; 59] = {
+        let mut c = KEYBOARD_CONFIG;
+        c[34 + 6] = HID_SUBCLASS_BOOT;
+        c[34 + 7] = HID_PROTOCOL_MOUSE;
+        c
+    };
+
+    pub const MOUSE_CONFIG: [u8; 34] = {
+        let mut c = [0u8; 34];
+        let mut i = 0;
+        while i < 34 {
+            c[i] = KEYBOARD_CONFIG[i];
+            i += 1;
+        }
+        c[2] = 34;
+        c[4] = 1;
+        c[16] = HID_PROTOCOL_MOUSE;
+        c[31] = 4;
+        c
+    };
+
+    const KBD: Iface = Iface { iface: 0, ep: IntIn { ep: 1, mps: 8, interval: 10 } };
+
     #[test]
     fn keyboard() {
-        assert_eq!(
-            parse_config(&KEYBOARD_CONFIG),
-            Some((1, Function::Keyboard { iface: 0, ep: IntIn { ep: 1, mps: 8, interval: 10 } }))
-        );
+        assert_eq!(parse_config(&KEYBOARD_CONFIG), Some((1, Function::Hid { kbd: Some(KBD), mouse: None })));
+    }
+
+    #[test]
+    fn mouse_and_combo() {
+        let mouse = Iface { iface: 0, ep: IntIn { ep: 1, mps: 4, interval: 10 } };
+        assert_eq!(parse_config(&MOUSE_CONFIG), Some((1, Function::Hid { kbd: None, mouse: Some(mouse) })));
+        let mouse = Iface { iface: 1, ep: IntIn { ep: 2, mps: 4, interval: 10 } };
+        assert_eq!(parse_config(&COMBO_CONFIG), Some((1, Function::Hid { kbd: Some(KBD), mouse: Some(mouse) })));
     }
 
     #[test]
@@ -160,9 +212,9 @@ pub mod tests {
     }
 
     #[test]
-    fn mouse_only_and_garbage() {
+    fn other_and_garbage() {
         let mut c = KEYBOARD_CONFIG;
-        c[16] = 2; // protocol: mouse
+        c[16] = 0; // no boot protocol
         assert_eq!(parse_config(&c[..34]), Some((1, Function::None)));
         assert_eq!(parse_config(&[9, 4, 0]), None);
         // a descriptor that claims to run past the end

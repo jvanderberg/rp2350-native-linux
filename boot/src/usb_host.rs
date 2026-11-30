@@ -1,4 +1,4 @@
-//! The USB port as a host, for keyboards (setup's "USB port: keyboards"):
+//! The USB port as a host, for keyboards and mice (setup's "USB port: keyboards"):
 //! the RP2350's USB controller in host mode under the `usbhost` crate, on
 //! core 1 while Linux runs. The port is then not the console: Linux's
 //! console is the HDMI display (fdt.rs), and what Linux still writes to
@@ -18,8 +18,8 @@
 //!   every millisecond (its SysTick), which is the keyboards' latency on
 //!   top of their own interval.
 //!
-//! The keys go to Linux through the I/O area's keyboard ring (`io::KBD_*`,
-//! `BELL_KBD`).
+//! The keys and the mice's reports go to Linux through the I/O area's
+//! keyboard ring (`io::KBD_*`, `BELL_KBD`).
 
 use core::future::Future;
 use core::pin::Pin;
@@ -376,11 +376,44 @@ impl Bus for RpBus {
 /// The keys to Linux: the I/O area's keyboard ring.
 pub struct IoKeys {
     attached: u32,
+    /// A mouse's motion not sent yet (the ring was busy): it is summed, so
+    /// a mouse can't fill the ring and push keys out.
+    held: Option<Held>,
 }
+
+#[derive(Clone, Copy)]
+struct Held {
+    id: u8,
+    buttons: u8,
+    dx: i32,
+    dy: i32,
+    wheel: i32,
+}
+
+/// Mouse events go while this many slots are free (the last for keys).
+const MOUSE_ROOM: u32 = 2;
 
 impl IoKeys {
     pub const fn new() -> IoKeys {
-        IoKeys { attached: 0 }
+        IoKeys { attached: 0, held: None }
+    }
+
+    /// Sends the held motion while there's room: in pieces a byte can
+    /// carry; what doesn't fit waits for the next call.
+    fn flush(&mut self) {
+        while let Some(mut h) = self.held {
+            if io::KBD_SLOTS - rd(io::KBD_TAIL).wrapping_sub(rd(io::KBD_HEAD)) < MOUSE_ROOM {
+                return;
+            }
+            let take = |v: &mut i32| {
+                let t = (*v).clamp(-127, 127);
+                *v -= t;
+                t as i8 as u8
+            };
+            let r = [h.buttons, take(&mut h.dx), take(&mut h.dy), take(&mut h.wheel), 0, 0, 0, 0];
+            self.push(h.id, io::KBD_MOUSE, &r);
+            self.held = (h.dx != 0 || h.dy != 0 || h.wheel != 0).then_some(h);
+        }
     }
 
     fn push(&mut self, kbd: u8, kind: u32, report: &[u8; 8]) {
@@ -408,7 +441,29 @@ impl Keys for IoKeys {
         }
         self.push(kbd, io::KBD_REPORT, report);
     }
+    fn mouse(&mut self, id: u8, r: &[u8; 4]) {
+        // another mouse, or the buttons changed: what's held goes first
+        if self.held.is_some_and(|h| h.id != id || h.buttons != r[0]) {
+            self.flush();
+        }
+        // what's still held (the ring is full) takes the buttons as they
+        // are now, and the motion summed; an event with no motion still
+        // goes (`flush` sends one at least), for its buttons
+        let h = self.held.get_or_insert(Held { id, buttons: r[0], dx: 0, dy: 0, wheel: 0 });
+        h.id = id;
+        h.buttons = r[0];
+        h.dx += i32::from(r[1] as i8);
+        h.dy += i32::from(r[2] as i8);
+        h.wheel += i32::from(r[3] as i8);
+        self.flush();
+    }
+    fn idle(&mut self) {
+        self.flush();
+    }
     fn gone(&mut self, kbd: u8) {
+        if self.held.is_some_and(|h| h.id == kbd) {
+            self.held = None;
+        }
         self.attached &= !(1 << kbd);
         wr(io::KBD_ATTACHED, self.attached.count_ones());
         self.push(kbd, io::KBD_GONE, &[0; 8]);

@@ -1,10 +1,12 @@
-//! A small USB host: what the board needs to take a keyboard on its USB
+//! A small USB host: what the board needs to take keyboards and mice on its USB
 //! port while Linux runs (the port is then not the console).
 //!
-//! - **Devices.** Hubs, and keyboards through their boot-protocol
-//!   interface (HID class, boot subclass, keyboard protocol): 8-byte
-//!   reports, whatever the keyboard's own report descriptor says. Other
-//!   devices get an address and are left alone.
+//! - **Devices.** Hubs, and keyboards and mice through their boot-protocol
+//!   interfaces (HID class, boot subclass, keyboard or mouse protocol):
+//!   8-byte keyboard reports and 3- or 4-byte mouse reports (the fourth
+//!   the wheel), whatever the device's own report descriptor says. A device
+//!   with both (a wireless receiver) has a pipe for each. Other devices get
+//!   an address and are left alone.
 //! - **Hubs.** Any number, nested: ports powered, connections and
 //!   disconnections from the hub's status-change endpoint, a port reset
 //!   before each device on it is enumerated. A low-speed device behind a
@@ -14,8 +16,9 @@
 //!   on the RP2350). `Host::run` is an async loop polled from core 1's loop
 //!   like the radio's driver.
 //! - **Keys** (`Keys`) go to Linux as the reports themselves, per keyboard
-//!   (linux/drivers/rp2350/rp2350-kbd.c turns them into key events); Linux
-//!   sends back the LEDs, which go to every keyboard.
+//!   or mouse (linux/drivers/rp2350/rp2350-kbd.c turns them into key and
+//!   pointer events); Linux sends back the LEDs, which go to every
+//!   keyboard.
 
 #![no_std]
 
