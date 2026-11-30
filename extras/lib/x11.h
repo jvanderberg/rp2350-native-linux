@@ -107,7 +107,9 @@
  * Define X11_TIMING before including this to count the time spent sending
  * in x_write_us (microseconds).
  *
- * Needs a TrueColor display (any current server, XQuartz included) that
+ * Needs a TrueColor display (any current server, XQuartz included), or a
+ * StaticGray or StaticColor one of 8 bits or fewer (crystalX at depth 2 or
+ * 4: x_rgb gives the nearest of its colours, and there is no RENDER), that
  * lets this machine connect. Either log in with `ssh -Y` (or -X), which sets
  * DISPLAY and stores a cookie with xauth, or, on the machine with the
  * screen, allow network clients (XQuartz: Settings > Security) and run
@@ -186,6 +188,10 @@ static unsigned int xi_seq;             /* sequence number of the last request *
 static unsigned int xi_id_base, xi_id_next;
 static unsigned int xi_root, xi_depth, xi_bpp, xi_max_req;
 static unsigned int xi_rmask, xi_gmask, xi_bmask;
+/* A static visual (StaticGray or StaticColor: crystalX on a small screen):
+ * pixels are palette entries, 8 bits each in images, and there is no
+ * blending, so no RENDER. xi_ncolors is 0 on TrueColor. */
+static unsigned int xi_ncolors, xi_cmap, xi_pal[256];
 static int xi_image_msb;                /* server wants image bytes big-endian */
 static unsigned int xi_win, xi_back, xi_gc, xi_font, xi_color = 0xffffffffu;
 static unsigned int xi_target;          /* canvas the drawing calls go to; 0: the frame */
@@ -702,6 +708,7 @@ static int xi_parse_setup(const unsigned char *b, size_t len)
     if (s + 40 > end)
         return -1;
     xi_root = xi_get32(s);
+    xi_cmap = xi_get32(s + 4);
     visual = xi_get32(s + 32);
     xi_depth = s[38];
     for (unsigned int i = 0; i < nformats; i++)
@@ -715,14 +722,21 @@ static int xi_parse_setup(const unsigned char *b, size_t len)
         p += 8;
         for (int v = 0; v < nv && p + 24 <= end; v++, p += 24)
             if (xi_get32(p) == visual) {
-                if (p[4] != 4)          /* TrueColor */
-                    return -1;
-                xi_rmask = xi_get32(p + 8);
-                xi_gmask = xi_get32(p + 12);
-                xi_bmask = xi_get32(p + 16);
+                if (p[4] == 4) {        /* TrueColor */
+                    xi_rmask = xi_get32(p + 8);
+                    xi_gmask = xi_get32(p + 12);
+                    xi_bmask = xi_get32(p + 16);
+                } else if ((p[4] == 0 || p[4] == 2) && xi_depth <= 8) {
+                    /* StaticGray, StaticColor: the colormap's entries */
+                    xi_ncolors = xi_get16(p + 6);
+                    if (xi_ncolors > 1u << xi_depth)
+                        xi_ncolors = 1u << xi_depth;
+                }
             }
     }
-    return xi_rmask != 0 ? 0 : -1;
+    if (xi_ncolors != 0)
+        return xi_bpp == 8 ? 0 : -1;
+    return xi_rmask != 0 && xi_bpp == 32 ? 0 : -1;
 }
 
 /* ---- the API ---- */
@@ -731,7 +745,7 @@ static int xi_parse_setup(const unsigned char *b, size_t len)
 static inline int x_open(const char *display)
 {
     unsigned char head[8], b[32], *setup, *syms = NULL, cookie[64];
-    unsigned int s_map, s_proto, s_delete;
+    unsigned int s_map, s_proto, s_delete, s_colors = 0;
     size_t len, clen;
     const char *d = display != NULL ? display : getenv("DISPLAY");
 
@@ -779,8 +793,9 @@ static inline int x_open(const char *display)
         free(setup);
         return -1;
     }
-    if (xi_parse_setup(setup, len) < 0 || xi_bpp != 32) {
-        fprintf(stderr, "x11: %s is not a 24/32-bit TrueColor display\n", d);
+    if (xi_parse_setup(setup, len) < 0) {
+        fprintf(stderr, "x11: %s is neither a 24/32-bit TrueColor display nor a"
+                " StaticGray or StaticColor one of 8 bits or fewer\n", d);
         free(setup);
         return -1;
     }
@@ -802,6 +817,13 @@ static inline int x_open(const char *display)
     xi_put32('d');
     s_proto = xi_atom_ask("WM_PROTOCOLS");
     s_delete = xi_atom_ask("WM_DELETE_WINDOW");
+    if (xi_ncolors != 0) {
+        xi_req(91, 0, 2 + xi_ncolors);  /* QueryColors: the whole palette */
+        xi_put32(xi_cmap);
+        for (unsigned int i = 0; i < xi_ncolors; i++)
+            xi_put32(i);
+        s_colors = xi_last();
+    }
 
     if (xi_reply(s_map, b, &syms) == 0 && syms != NULL) {
         size_t n = (size_t)xi_get32(b + 4);
@@ -815,6 +837,15 @@ static inline int x_open(const char *display)
     free(syms);
     xi_wm_protocols = xi_atom_reply(s_proto);
     xi_wm_delete = xi_atom_reply(s_delete);
+    if (xi_ncolors != 0) {
+        unsigned char *c = NULL;
+
+        if (xi_reply(s_colors, b, &c) == 0 && c != NULL)
+            for (unsigned int i = 0; i < xi_ncolors && i < xi_get16(b + 8); i++)
+                xi_pal[i] = (xi_get16(c + 8 * i) >> 8) << 16 |
+                            (xi_get16(c + 8 * i + 2) >> 8) << 8 | xi_get16(c + 8 * i + 4) >> 8;
+        free(c);
+    }
     return xi_dead ? -1 : 0;
 }
 
@@ -836,12 +867,30 @@ static inline void x_close(void)
     xi_clip = NULL;
 }
 
-/* A pixel value for a colour, each component 0-255. */
+/* A pixel value for a colour, each component 0-255: on a static visual,
+ * the nearest of the palette's colours. */
 static inline unsigned int x_rgb(int r, int g, int b)
 {
     unsigned int c[3] = { (unsigned int)r & 255, (unsigned int)g & 255, (unsigned int)b & 255 };
     unsigned int m[3] = { xi_rmask, xi_gmask, xi_bmask }, v = 0;
 
+    if (xi_ncolors != 0) {
+        unsigned int best = 0, best_d = ~0u;
+
+        for (unsigned int i = 0; i < xi_ncolors; i++) {
+            int dr = (int)(xi_pal[i] >> 16) - (int)c[0];
+            int dg = (int)(xi_pal[i] >> 8 & 255) - (int)c[1];
+            int db = (int)(xi_pal[i] & 255) - (int)c[2];
+            /* weighted as the eye sees the channels' differences */
+            unsigned int dist = (unsigned int)(2 * dr * dr + 4 * dg * dg + 3 * db * db);
+
+            if (dist < best_d) {
+                best_d = dist;
+                best = i;
+            }
+        }
+        return best;
+    }
     for (int i = 0; i < 3; i++) {
         unsigned int mask = m[i], shift = 0, bits = 0;
 
@@ -1538,7 +1587,8 @@ static int xi_render_init(void)
 static inline int x_has_render(void)
 {
     if (xi_render_state == 0) {
-        xi_render_state = xi_fd >= 0 && !xi_dead && xi_render_init() ? 1 : -1;
+        /* a palette has no colours between two others to blend with */
+        xi_render_state = xi_fd >= 0 && !xi_dead && xi_ncolors == 0 && xi_render_init() ? 1 : -1;
     }
     return xi_render_state > 0;
 }
@@ -3367,17 +3417,19 @@ static inline void x_image(int x, int y, int w, int h, const unsigned int *pixel
 {
     unsigned int one = 1;
     int native = (*(unsigned char *)&one == 1) != xi_image_msb;
+    /* a row: 4 bytes a pixel, or 1 on a static visual, padded to 4 */
+    unsigned int row_bytes = xi_ncolors != 0 ? ((unsigned int)w + 3) & ~3u : (unsigned int)w * 4;
     int rows_max;
 
     if (w <= 0 || h <= 0)
         return;
-    rows_max = (int)((xi_max_req * 4 - 24) / ((unsigned int)w * 4));
+    rows_max = (int)((xi_max_req * 4 - 24) / row_bytes);
     if (rows_max < 1)
         return;                         /* wider than one request can hold */
     while (h > 0 && !xi_dead) {
         int rows = h < rows_max ? h : rows_max;
 
-        xi_req(72, 2, 6 + (unsigned int)(w * rows));   /* PutImage, ZPixmap */
+        xi_req(72, 2, 6 + row_bytes / 4 * (unsigned int)rows);   /* PutImage, ZPixmap */
         xi_put32(xi_dst());
         xi_put32(xi_gc);
         xi_put16((unsigned int)w);
@@ -3391,7 +3443,13 @@ static inline void x_image(int x, int y, int w, int h, const unsigned int *pixel
         for (int r = 0; r < rows; r++) {
             const unsigned int *row = pixels + (size_t)r * (size_t)stride;
 
-            if (native) {
+            if (xi_ncolors != 0) {
+                for (unsigned int i = 0; i < row_bytes; i++) {
+                    if (xi_out_len + 1 > sizeof xi_out)
+                        x_flush();
+                    xi_put8(i < (unsigned int)w ? row[i] : 0);
+                }
+            } else if (native) {
                 xi_write(row, (size_t)w * 4);
             } else {
                 for (int i = 0; i < w; i++) {
