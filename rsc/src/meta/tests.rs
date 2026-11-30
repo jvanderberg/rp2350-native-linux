@@ -84,6 +84,41 @@ fn false_edge_round_trip() {
 }
 
 #[test]
+fn dyn_tags_round_trip() {
+    // contract 3.4's IR (no source makes it yet): a virtual call and a
+    // vtable constant in a body; a dyn type and a vtable in std.rmeta
+    use crate::ir::{Const, ConstKind, Operand, Place, Rvalue, Stmt, StmtKind, TermKind};
+    use crate::syntax::intern::Interner;
+    use crate::ty::{DataDef, FnId, Tcx, TyId, TyKind};
+    let (_, _, bs) = corpus().into_iter().find(|(_, _, bs)| bs.iter().any(|b| b.blocks.len() > 1)).expect("a body");
+    let mut b = bs.into_iter().find(|b| b.blocks.len() > 1).unwrap();
+    let l = Place::local(crate::ir::Local(0));
+    let span = b.blocks[0].term.span;
+    let vt = Operand::Const(Const { ty: TyId(1), kind: ConstKind::Vtable(TyId(2), TyId(3)) });
+    b.blocks[0].stmts.push(Stmt { kind: StmtKind::Assign(l.clone(), Rvalue::Use(vt)), span });
+    let args = vec![Operand::Copy(l.clone()), Operand::Move(l.clone())];
+    b.blocks[0].term.kind = TermKind::Call { func: crate::ir::Callee::Virtual(3, FnId(0)), args, dest: l.clone(), target: Some(crate::ir::Bb(1)) };
+    let mut buf = Vec::new();
+    encode_body(&b, &mut buf);
+    let d = decode_body(&buf, &Remap::default()).expect("decodes");
+    assert_eq!(format!("{b:?}"), format!("{d:?}"));
+    let mut tcx = Tcx::new();
+    let sy = Interner::new();
+    let u8_ = tcx.intern(TyKind::Int(crate::ty::IntTy::U8));
+    let dy = tcx.intern(TyKind::Dyn(7, vec![u8_]));
+    let r = tcx.intern(TyKind::Ref(crate::ty::Mutbl::Not, dy));
+    tcx.add_data(DataDef::Vtable { ty: u8_, methods: vec![None, Some(FnId(0))] });
+    let file = RmetaWriter::new(0).finish(&tcx, &sy, b"");
+    let (mut t2, mut sy2) = (Tcx::new(), Interner::new());
+    let mut rd = Rmeta::open(Bytes(&file)).unwrap();
+    let m = rd.import(&mut t2, &mut sy2).unwrap();
+    let TyKind::Ref(_, d2) = t2.kind(m.ty(r.0).unwrap()).clone() else { panic!() };
+    assert_eq!(t2.kind(d2), &TyKind::Dyn(7, vec![m.ty(u8_.0).unwrap()]));
+    let DataDef::Vtable { ty, methods } = &t2.data[m.data(0).unwrap().0 as usize] else { panic!("{:?}", t2.data) };
+    assert_eq!((*ty, methods.len(), methods[0]), (m.ty(u8_.0).unwrap(), 2, None));
+}
+
+#[test]
 fn ascribe_call_round_trip() {
     // Sema doesn't emit AscribeCall yet: one put in, before a call, with
     // none, 'static, a signature lifetime and an empty type argument.

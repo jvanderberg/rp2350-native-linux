@@ -228,7 +228,7 @@ impl Sema {
                             let targs: Vec<TyId> = targs.iter().map(|&t| tcx.subst(t, args)).collect();
                             calls.push((bi, *h, targs));
                         }
-                        Callee::Fn(_) => {}
+                        Callee::Fn(_) | Callee::Virtual(..) => {}
                     }
                 }
                 TermKind::Assert { cond, msg, .. } => {

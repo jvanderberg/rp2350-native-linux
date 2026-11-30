@@ -112,6 +112,12 @@ pub enum TyKind {
     /// ZST. Its region slots are its upvar types' slots, in order, as a
     /// tuple's. No `Drop` impl: its drop glue is the tuple's.
     Closure(ClosureId, Vec<TyId>),
+    /// `dyn Trait` (contract 3.4.1): the principal trait's id and its full
+    /// argument list in that trait's own layout (the declared parameters,
+    /// then its associated types, its supertraits' inherited ones
+    /// included). Unsized, like `str`: it appears behind `&`, `&mut`,
+    /// `*const`, `*mut` and Box, which are then (data, vtable) pairs.
+    Dyn(u32, Vec<TyId>),
 }
 
 /// How a closure may be called, from its body (rustc's closure kind
@@ -352,6 +358,11 @@ pub enum DataDef {
     /// `&'static ty`; a use of the static is the place `*_t` (rustc's
     /// `*&STATIC`).
     Static { ty: TyId, val: DataVal },
+    /// The vtable of `ty` as a `dyn` (contract 3.4.5): `{drop, size,
+    /// align, methods…}` in `.rodata`, local to each object. `methods`
+    /// are the concrete fns in 3.4.3's order; None (a method a vtable
+    /// can't call) is emitted as 0.
+    Vtable { ty: TyId, methods: Vec<Option<FnId>> },
 }
 
 /// The value of a `static` (DataDef::Static), by its type's structure.
@@ -764,7 +775,7 @@ impl Tcx {
             }
             TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Never => true,
             TyKind::Ref(Mutbl::Not, _) | TyKind::RawPtr(..) | TyKind::FnDef(..) | TyKind::FnPtr(..) => true,
-            TyKind::Ref(Mutbl::Mut, _) | TyKind::Str | TyKind::Slice(_) => false,
+            TyKind::Ref(Mutbl::Mut, _) | TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..) => false,
             TyKind::Tuple(ts) => ts.iter().all(|&x| self.copy(x, cp)),
             TyKind::Array(x, _) => self.copy(*x, cp),
             TyKind::Adt(a, xs) => self.adt(*a).is_copy && xs.iter().all(|&x| self.copy(x, cp)),

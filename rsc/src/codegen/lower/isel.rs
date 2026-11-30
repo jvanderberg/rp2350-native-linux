@@ -910,6 +910,7 @@ impl<'a, 't> Sel<'a, 't> {
         }
         match &c.kind {
             ConstKind::Zst => Ok(Lv::new()),
+            ConstKind::Vtable(..) => Err(err("a generic constant reached codegen")),
             ConstKind::Int(v) | ConstKind::Float(v) => {
                 let mut lo = *v as u32;
                 if let Class::Int { size, signed: true } = l.class {
@@ -3259,7 +3260,7 @@ impl<'a, 't> Sel<'a, 't> {
                 }
                 _ => To::R(self.reg(op)?),
             },
-            Tgt::Callee(Callee::Generic(..) | Callee::Trait(..)) => return Err(err("a generic call reached codegen")),
+            Tgt::Callee(Callee::Generic(..) | Callee::Trait(..) | Callee::Virtual(..)) => return Err(err("a generic call reached codegen")),
             Tgt::Slot(vt, off) => {
                 let r = self.v();
                 self.push(I::Ld { m: Mem::W, rt: r, base: Base::R(vt), off: off as i32 });

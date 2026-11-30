@@ -446,6 +446,7 @@ impl<'t> Cx<'t> {
                 }
             }
             Callee::Generic(..) | Callee::Trait(..) => Err(err("a generic call reached codegen")),
+            Callee::Virtual(..) => Err(err("dyn: not yet")),
         }
     }
 
@@ -1037,6 +1038,7 @@ impl<'c, 't> Fx<'c, 't> {
         let l = self.l(c.ty);
         Ok(match &c.kind {
             ConstKind::Zst => CVal::None,
+            ConstKind::Vtable(..) => return Err(err("a generic constant reached codegen")),
             ConstKind::Int(v) | ConstKind::Float(v) => {
                 if l.zst() {
                     return Ok(CVal::None);
@@ -2514,7 +2516,7 @@ impl<'c, 't> Fx<'c, 't> {
                     self.a.blx(R12);
                 }
             }
-            Callee::Generic(..) | Callee::Trait(..) => return Err(err("a generic call reached codegen")),
+            Callee::Generic(..) | Callee::Trait(..) | Callee::Virtual(..) => return Err(err("a generic call reached codegen")),
         }
         Ok(())
     }
@@ -3028,6 +3030,7 @@ impl Session {
                     cx.obj.define_data(s, Sec::Rodata, &b, 1);
                     s
                 }
+                DataDef::Vtable { .. } => return Err(err("dyn: not yet")),
                 DataDef::Loc { file, line, col } => cx.loc(file, line, col),
                 DataDef::Spec { fill, width, precision, flags, align, ty } => {
                     let s = cx.obj.declare(b"", Bind::Local);

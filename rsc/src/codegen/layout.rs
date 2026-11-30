@@ -161,10 +161,11 @@ impl Layouts {
                 let es = self.sa(tcx, e).0;
                 Layout { class: Class::Unsized, elem: Some((e, es)), ..Layout::zst() }
             }
+            TyKind::Dyn(..) => Layout { class: Class::Unsized, ..Layout::zst() },
             // a Param never reaches a concrete body before M5
             TyKind::Never | TyKind::FnDef(..) | TyKind::Param(_) => Layout::zst(),
             TyKind::Ref(_, p) | TyKind::RawPtr(_, p) => {
-                if matches!(tcx.kind(p), TyKind::Str | TyKind::Slice(_)) {
+                if matches!(tcx.kind(p), TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..)) {
                     Layout { size: 8, align: 4, class: Class::Pair, ..Layout::zst() }
                 } else {
                     Layout::scalar(4, false)

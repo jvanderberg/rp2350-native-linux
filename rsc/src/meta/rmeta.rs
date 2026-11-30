@@ -387,6 +387,12 @@ fn put_tys(o: &mut Vec<u8>, tcx: &Tcx) {
                 o.push(14);
                 leb::u(o, *n as u64);
             }
+            // the trait's id as is: std's traits are imported first (3.4.10)
+            TyKind::Dyn(tr, ts) => {
+                o.push(16);
+                leb::u(o, *tr as u64);
+                tys(o, ts);
+            }
         }
     }
 }
@@ -473,6 +479,14 @@ fn put_data(o: &mut Vec<u8>, d: &DataDef) {
             o.push(4);
             leb::u(o, ty.0 as u64);
             put_data_val(o, val);
+        }
+        DataDef::Vtable { ty, methods } => {
+            o.push(5);
+            leb::u(o, ty.0 as u64);
+            leb::u(o, methods.len() as u64);
+            for m in methods {
+                opt(o, m.map(|f| f.0));
+            }
         }
     }
 }
@@ -1013,6 +1027,10 @@ fn intern_tys(s: &[u8], tcx: &mut Tcx, m: &mut Remap) -> R<()> {
                 let c = m.closure(r.u32()?)?;
                 ts(&mut r, m)?.map(|v| TyKind::Closure(c, v))
             }
+            16 => {
+                let tr = r.u32()?;
+                ts(&mut r, m)?.map(|v| TyKind::Dyn(tr, v))
+            }
             255 => None,
             _ => return Err(bad(Error::Corrupt)),
         };
@@ -1127,6 +1145,15 @@ fn get_data(r: &mut Rd, m: &Remap) -> R<DataDef> {
         4 => {
             let ty = m.ty(r.u32()?)?;
             DataDef::Static { ty, val: get_data_val(r, m)? }
+        }
+        5 => {
+            let ty = m.ty(r.u32()?)?;
+            let n = r.count()?;
+            let mut methods = Vec::with_capacity(n);
+            for _ in 0..n {
+                methods.push(get_opt(r)?.map(|f| m.func(f)).transpose()?);
+            }
+            DataDef::Vtable { ty, methods }
         }
         _ => return Err(bad(Error::Corrupt)),
     })
