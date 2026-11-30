@@ -2743,6 +2743,20 @@ fn coherence_params_apart() {
     }
 }
 
+/// G134 (L): overlap with both headers unified: `Conv<T> for T` beside
+/// `impl<E: MyErr> Conv<E> for Bx` meet only at E = Bx, and `Bx: MyErr`
+/// fails; with `impl MyErr for Bx` they conflict.
+#[test]
+fn coherence_unified_bounds() {
+    let base = "trait MyErr {}\ntrait Conv<T> { fn conv(t: T) -> Self; }\nimpl<T> Conv<T> for T { fn conv(t: T) -> T { t } }\nstruct Bx(u32);\nimpl<E: MyErr> Conv<E> for Bx { fn conv(_: E) -> Bx { Bx(1) } }\nfn main() {}\n";
+    assert!(codes(base).is_empty(), "{:?}", codes(base));
+    assert_eq!(codes(&std::format!("impl MyErr for Bx {{}}\n{base}")), ["E0119"]);
+    // std's own case, all local as when std is compiled: `From<E: Error>
+    // for Box<dyn Error>` beside `From<T> for T`, `From<String>`, `From<&str>`
+    let boxed = "use std::fmt;\ntrait Error: fmt::Debug + fmt::Display {}\ntrait Fr<T> { fn fr(t: T) -> Self; }\nimpl<T> Fr<T> for T { fn fr(t: T) -> T { t } }\nstruct Bx<T: ?Sized>(*const T);\nimpl<'a, E: Error + 'a> Fr<E> for Bx<dyn Error + 'a> { fn fr(_: E) -> Self { loop {} } }\nimpl Fr<String> for Bx<dyn Error> { fn fr(_: String) -> Self { loop {} } }\nimpl<'a> Fr<&'a str> for Bx<dyn Error + 'a> { fn fr(_: &'a str) -> Self { loop {} } }\nfn main() {}";
+    assert!(codes(boxed).is_empty(), "{:?}", codes(boxed));
+}
+
 /// `&mut Vec<{integer}>: IntoIterator` beside std's blanket impl for an
 /// Iterator: `impl Iterator for &mut I` needs `Vec<_>: Iterator`, which
 /// fails, so the blanket impl is no candidate (rustc's nested evaluation;

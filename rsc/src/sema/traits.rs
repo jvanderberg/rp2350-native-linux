@@ -224,6 +224,38 @@ pub fn match_all(tcx: &Tcx, ps: &[TyId], ts: &[TyId], binds: &mut [Option<TyId>]
     ps.len() == ts.len() && ps.iter().zip(ts.iter()).all(|(&p, &t)| match_ty(tcx, p, t, binds))
 }
 
+/// `x` and `y` unified, Param(k) below `b.len()` a variable (excludes'):
+/// false only where they can't be equal; a kind it doesn't take apart
+/// unifies, binding nothing.
+fn uni(tcx: &Tcx, x: TyId, y: TyId, b: &mut [Option<TyId>], d: u32) -> bool {
+    if x == y || d > 32 {
+        return true;
+    }
+    for (t, u) in [(x, y), (y, x)] {
+        if let TyKind::Param(k) = *tcx.kind(t) {
+            if let Some(&s) = b.get(k as usize) {
+                return match s {
+                    Some(v) => uni(tcx, v, u, b, d + 1),
+                    None => {
+                        b[k as usize] = Some(u);
+                        true
+                    }
+                };
+            }
+        }
+    }
+    let all = |xs: &[TyId], ys: &[TyId], b: &mut [Option<TyId>]| xs.len() == ys.len() && xs.iter().zip(ys).all(|(&x, &y)| uni(tcx, x, y, b, d + 1));
+    match (tcx.kind(x), tcx.kind(y)) {
+        (TyKind::Ref(m, p), TyKind::Ref(n, q)) | (TyKind::RawPtr(m, p), TyKind::RawPtr(n, q)) => m == n && uni(tcx, *p, *q, b, d + 1),
+        (TyKind::Slice(p), TyKind::Slice(q)) => uni(tcx, *p, *q, b, d + 1),
+        (TyKind::Array(p, n), TyKind::Array(q, m)) => (n == m || *n.max(m) >= crate::ty::LENP) && uni(tcx, *p, *q, b, d + 1),
+        (TyKind::Tuple(xs), TyKind::Tuple(ys)) => all(xs, ys, b),
+        (TyKind::Adt(p, xs), TyKind::Adt(q, ys)) => p == q && all(xs, ys, b),
+        // two different types without parameters can't be equal
+        _ => any_param(tcx, x, &|_| true) || any_param(tcx, y, &|_| true),
+    }
+}
+
 /// Whether two impl headers (self type, then trait arguments) may unify:
 /// each side's `Param`s (impl `a`'s below `na`, `b`'s below `nb`) bound
 /// consistently (`impl<T> From<T> for T` and `impl From<f64> for M` don't).
@@ -479,25 +511,52 @@ impl Sema {
         false
     }
 
-    /// Whether the impl with header `xs` (self type, trait arguments),
-    /// `nx` parameters and `bx` bounds can't apply at header `ys` (G25,
-    /// rustc's negative reasoning in coherence): a bound fails at `ys`'s
-    /// concrete types, and no other crate could add that impl (its trait
-    /// or its type is this crate's, or it's an Fn trait, #[fundamental]).
-    pub fn excludes(&mut self, xs: &[TyId], nx: u32, bx: &[Bound], ys: &[TyId]) -> bool {
-        let mut binds = alloc::vec![None; nx as usize];
-        if !match_all(&self.tcx, xs, ys, &mut binds) {
+    /// Whether impls with headers `xs` and `ys` (self type, trait
+    /// arguments), `nx` and `ny` parameters and bounds `bx` and `by` can't
+    /// both apply (G25, G134: rustc's negative reasoning in coherence):
+    /// with the headers unified (`ys`'s Param(j) as nx + j), a bound of
+    /// either fails at concrete types, and no other crate could add that
+    /// impl (its trait or its type is this crate's, or it's an Fn trait,
+    /// #[fundamental]).
+    pub fn excludes(&mut self, xs: &[TyId], nx: u32, bx: &[Bound], ys: &[TyId], ny: u32, by: &[Bound]) -> bool {
+        let n = (nx + ny) as usize;
+        // (a parameter outside `ys`'s own: no claim)
+        if ys.iter().any(|&t| any_param(&self.tcx, t, &|k| k >= ny)) {
             return false;
         }
-        let iargs: Vec<TyId> = binds.iter().enumerate().map(|(k, b)| b.unwrap_or_else(|| self.tcx.intern(TyKind::Param(HOLE + k as u32)))).collect();
-        for b in bx {
+        let shift: Vec<TyId> = (nx..nx + ny).map(|j| self.tcx.intern(TyKind::Param(j))).collect();
+        let ys: Vec<TyId> = ys.iter().map(|&t| self.tcx.subst(t, &shift)).collect();
+        let mut binds = alloc::vec![None; n];
+        if !xs.iter().zip(&ys).all(|(&x, &y)| uni(&self.tcx, x, y, &mut binds, 0)) {
+            return false;
+        }
+        // each variable its binding, chains followed (an unbound one, or a
+        // cycle's, stays a parameter: its bounds are skipped)
+        let mut args: Vec<TyId> = binds.iter().enumerate().map(|(k, b)| b.unwrap_or_else(|| self.tcx.intern(TyKind::Param(k as u32)))).collect();
+        for _ in 0..8 {
+            args = args.clone().iter().map(|&t| self.tcx.subst(t, &args)).collect();
+        }
+        let (ax, ay) = args.split_at(nx as usize);
+        self.bound_fails(bx, ax) || self.bound_fails(by, ay)
+    }
+
+    /// Whether a bound of `bs` at `iargs` fails at concrete types, its
+    /// trait or type this crate's (excludes').
+    #[inline(never)]
+    fn bound_fails(&mut self, bs: &[Bound], iargs: &[TyId]) -> bool {
+        let n = iargs.len() as u32;
+        for b in bs {
             if b.tr == COPY {
                 continue;
             }
             let d = self.traits[b.tr as usize].declared as usize;
-            let bt = self.tcx.subst(b.ty, &iargs);
-            let ba: Vec<TyId> = b.args[..d.min(b.args.len())].iter().map(|&t| self.tcx.subst(t, &iargs)).collect();
-            if any_param(&self.tcx, bt, &|_| true) || ba.iter().any(|&t| any_param(&self.tcx, t, &|_| true)) {
+            let ts = &b.args[..d.min(b.args.len())];
+            if core::iter::once(&b.ty).chain(ts).any(|&t| any_param(&self.tcx, t, &|k| k >= n)) {
+                continue;
+            }
+            let bt = self.tcx.subst(b.ty, iargs);
+            let ba: Vec<TyId> = ts.iter().map(|&t| self.tcx.subst(t, iargs)).collect();
+            if core::iter::once(&bt).chain(&ba).any(|&t| any_param(&self.tcx, t, &|_| true)) {
                 continue;
             }
             let local = |f: FileId| f == FileId(0) || self.mod_files.iter().any(|m| m.2 == f);

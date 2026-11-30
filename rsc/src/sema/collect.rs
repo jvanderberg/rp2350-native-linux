@@ -2156,7 +2156,7 @@ impl Sema {
                     let theirs: Vec<TyId> = core::iter::once(o.self_ty).chain(o.trait_args.iter().copied()).collect();
                     let n = theirs.len().min(mine.len());
                     let (og, ob) = (o.generics, o.bounds.clone());
-                    o.tr == tr && super::traits::overlap(&self.tcx, &theirs, &mine[..n], og, k) && !self.excludes(&theirs, og, &ob, &mine[..n]) && !self.excludes(&mine[..n], k, &ibounds, &theirs)
+                    o.tr == tr && super::traits::overlap(&self.tcx, &theirs, &mine[..n], og, k) && !self.excludes(&theirs, og, &ob, &mine[..n], k, &ibounds)
                 })
             };
         if clash {
