@@ -19,10 +19,14 @@
 #      test is skipped: rsc says "not implemented"). CANDIDATE=CMD runs CMD
 #      instead; harness/stub/candidate.sh tests this path before rsc can.
 #   3. in the rp2350-native-tcc image (tcc/run-host.sh, or plain docker when
-#      tcc/tinycc isn't there: linking needs nothing from it):
+#      tcc/tinycc isn't there: linking needs nothing from it), or on the
+#      on the host (native.sh: armrun for qemu-arm, the cross tcc built for
+#      the host), the default once native-setup.sh has built them
+#      (runner.sh; RSC_RUNNER=docker|native chooses):
 #      in-container.sh runs the oracle under qemu-arm, links each NAME.o with
 #      the cross tcc and librsrt.a (RSRT, a path under the repository;
-#      default rsc/runtime/librsrt.a) and runs it under qemu-arm
+#      default rsc/runtime/librsrt.a, or with the native runner, when that
+#      is stale, runtime/build-native's: runner.sh) and runs it under qemu-arm
 #   4. compare.py: stdout (floats as values), the status class and the panic
 #      location, against NAME.stdout and NAME.outcome, which --bless writes
 #      from the oracle
@@ -41,7 +45,8 @@ OUT=$R/target/harness
 TC=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$REPO/rust-toolchain.toml")
 T=armv7-unknown-linux-musleabi
 JOBS=${JOBS:-$( (sysctl -n hw.ncpu || nproc) 2>/dev/null || echo 4)}
-RSRT=${RSRT:-$R/runtime/librsrt.a}
+. "$H/runner.sh"
+RSRT=${RSRT:-$(rsc_rsrt "$R")}
 
 mode=all
 args=()
@@ -100,8 +105,12 @@ if [[ $mode == run-pass || $mode == all ]]; then
 		"$RSC_HOST" $RSC_FLAGS $ed --emit=obj -o "$OUT/cand/$n.o" "$src" > /dev/null 2> "$OUT/cand/$n.cerr" || rm -f "$OUT/cand/$n.o"
 	' _
 	rsrt=
-	case $RSRT in "$REPO"/*) rsrt=/native/${RSRT#"$REPO"/} ;; *) echo "run.sh: RSRT must be under $REPO" >&2; exit 2 ;; esac
-	if [[ -d $REPO/tcc/tinycc ]]; then
+	if [[ $RSC_RUNNER != native ]]; then
+		case $RSRT in "$REPO"/*) rsrt=/native/${RSRT#"$REPO"/} ;; *) echo "run.sh: RSRT must be under $REPO" >&2; exit 2 ;; esac
+	fi
+	if [[ $RSC_RUNNER == native ]]; then
+		bash "$H/native.sh" "$OUT/$run" "$RSRT"
+	elif [[ -d $REPO/tcc/tinycc ]]; then
 		"$REPO/tcc/run-host.sh" bash /native/rsc/harness/in-container.sh /native/rsc/target/harness/$run "$rsrt"
 	else
 		docker run --rm -v "$REPO:/native" -v "${WORK_VOLUME:-rp2350-native-work}:/work" rp2350-native-tcc \

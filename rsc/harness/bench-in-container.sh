@@ -5,8 +5,16 @@
 # Links rsc/NAME (tcc and librsrt.a, as in-container.sh) and tcc/NAME,
 # then for every executable E writes E.stdout and E.status (a plain run)
 # and E.hist ("PC COUNT" lines in hex: -singlestep logs each instruction).
+# With RSC_RUNNER=native (bench.sh: harness/runner.sh) it runs on the host
+# instead: DIR and RSRT are host paths, the cross tcc and armrun are
+# native-setup.sh's, and armrun -hist counts the instructions.
 set -u
 D=${1:?usage: bench-in-container.sh DIR [RSRT]}
+ARMRUN=
+if [ "${RSC_RUNNER:-docker}" = native ]; then
+	XB=${XB:-$NATIVE_WORK/tcc-cross-board}
+	ARMRUN=$NATIVE_WORK/bin/armrun
+fi
 XB=${XB:-/work/tcc-cross-board}
 XTCC="$XB/armv7m-tcc -B$XB/B"
 RSRT=${2:-/native/rsc/runtime/librsrt.a}
@@ -28,6 +36,12 @@ done
 for e in "$D"/rsc/* "$D"/rustc/* "$D"/tcc/*; do
 	case ${e##*/} in *.*) continue ;; esac
 	[ -x "$e" ] || continue
+	if [ -n "$ARMRUN" ]; then
+		"$ARMRUN" -t "$TIMEOUT" "$e" > "$e.stdout" 2> /dev/null < /dev/null
+		echo $? > "$e.status"
+		"$ARMRUN" -t "$TIMEOUT" -hist "$e.hist" "$e" > /dev/null 2>&1 < /dev/null &
+		continue
+	fi
 	timeout "$TIMEOUT" qemu-arm "$e" > "$e.stdout" 2> /dev/null < /dev/null
 	echo $? > "$e.status"
 	timeout "$TIMEOUT" qemu-arm -singlestep -d exec,nochain -D /dev/stderr "$e" 2>&1 > /dev/null < /dev/null |
