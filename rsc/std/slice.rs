@@ -513,14 +513,15 @@ impl<'a, T> Iterator for Chunks<'a, T> {
     }
     fn nth(&mut self, n: usize) -> Option<&'a [T]> {
         let v = self.v;
-        match n.checked_mul(self.chunk_size) {
-            Some(start) if start < v.len() => {
-                let rest = &v[start..];
+        // n * chunk_size < len, without the product overflowing
+        match n < n_chunks(v.len(), self.chunk_size) {
+            true => {
+                let rest = &v[n * self.chunk_size..];
                 let k = if rest.len() < self.chunk_size { rest.len() } else { self.chunk_size };
                 self.v = &rest[k..];
                 Some(&rest[..k])
             }
-            _ => {
+            false => {
                 self.v = &v[..0];
                 None
             }
@@ -601,8 +602,9 @@ impl<'a, T> Iterator for ChunksMut<'a, T> {
         n_chunks(self.len, self.chunk_size)
     }
     fn nth(&mut self, n: usize) -> Option<&'a mut [T]> {
-        match n.checked_mul(self.chunk_size) {
-            Some(start) if start < self.len => {
+        match n < n_chunks(self.len, self.chunk_size) {
+            true => {
+                let start = n * self.chunk_size;
                 let rest = self.len - start;
                 let k = if rest < self.chunk_size { rest } else { self.chunk_size };
                 let c = self.part(start, k);
@@ -610,7 +612,7 @@ impl<'a, T> Iterator for ChunksMut<'a, T> {
                 self.len = rest - k;
                 Some(c)
             }
-            _ => {
+            false => {
                 self.len = 0;
                 None
             }
@@ -694,12 +696,12 @@ impl<'a, T> Iterator for ChunksExact<'a, T> {
     }
     fn nth(&mut self, n: usize) -> Option<&'a [T]> {
         let v = self.v;
-        match n.checked_mul(self.chunk_size) {
-            Some(start) if start < v.len() => {
-                self.v = &v[start..];
+        match n < v.len() / self.chunk_size {
+            true => {
+                self.v = &v[n * self.chunk_size..];
                 self.next()
             }
-            _ => {
+            false => {
                 self.v = &v[..0];
                 None
             }
@@ -772,14 +774,14 @@ impl<'a, T> Iterator for RChunks<'a, T> {
     }
     fn nth(&mut self, n: usize) -> Option<&'a [T]> {
         let v = self.v;
-        match n.checked_mul(self.chunk_size) {
-            Some(off) if off < v.len() => {
-                let end = v.len() - off;
+        match n < n_chunks(v.len(), self.chunk_size) {
+            true => {
+                let end = v.len() - n * self.chunk_size;
                 let start = if end > self.chunk_size { end - self.chunk_size } else { 0 };
                 self.v = &v[..start];
                 Some(&v[start..end])
             }
-            _ => {
+            false => {
                 self.v = &v[..0];
                 None
             }

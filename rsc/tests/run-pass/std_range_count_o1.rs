@@ -1,5 +1,5 @@
 //@ milestone: M6
-//@ std-lite: oracle-only
+//@ std-lite: 32-bit-only
 // G106: a range's count, last, min, max, nth and len are O(1), as core's
 // (these would take minutes one step at a time).
 fn main() {
