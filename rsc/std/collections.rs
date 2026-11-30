@@ -10,7 +10,7 @@
 //! output depends on it differs (plan section 7).
 //!
 //! The paths are std's: `std::collections::hash_map::{Entry, Iter, ..}`
-//! and `std::collections::hash_set::{Iter, IntoIter}`.
+//! and `std::collections::hash_set::{Iter, IntoIter, Drain, Union, ..}`.
 
 use super::borrow::Borrow;
 use super::clone::Clone;
@@ -20,7 +20,7 @@ use super::fmt;
 use super::hash::{hash_of, Hash};
 use super::iter::{ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator};
 use super::mem::replace;
-use super::ops::Index;
+use super::ops::{Drop, Index};
 use super::option::Option::{self, None, Some};
 use super::slice::{self, SliceExt};
 use super::vec::{self, Vec};
@@ -30,7 +30,7 @@ pub use self::vec_deque::VecDeque;
 
 pub mod hash_map {
     pub use super::super::hash::DefaultHasher;
-    pub use super::{Entry, HashMap, IntoIter, IntoKeys, IntoValues, Iter, IterMut, Keys, OccupiedEntry, VacantEntry, Values, ValuesMut};
+    pub use super::{Drain, Entry, HashMap, IntoIter, IntoKeys, IntoValues, Iter, IterMut, Keys, OccupiedEntry, VacantEntry, Values, ValuesMut};
 }
 
 pub struct HashMap<K, V> {
@@ -139,6 +139,16 @@ impl<K, V> HashMap<K, V> {
 
     pub fn into_values(self) -> IntoValues<K, V> {
         IntoValues { inner: IntoIterator::into_iter(self) }
+    }
+
+    /// G78: every entry out, in table order. The map is empty from here
+    /// on; the Drain drops what it didn't yield and gives the table back
+    /// (hashbrown's RawDrain: a forgotten Drain leaves the map empty
+    /// without one).
+    pub fn drain(&mut self) -> Drain<'_, K, V> {
+        let slots = replace(&mut self.slots, Vec::new());
+        let left = replace(&mut self.len, 0);
+        Drain { map: self, slots, i: 0, left }
     }
 }
 
@@ -317,6 +327,30 @@ impl<K: Eq + Hash, V> HashMap<K, V> {
             }
         }
         e
+    }
+
+    /// G78: `f` on each entry in table order; one it rejects is dropped
+    /// as `f` returns (hashbrown's order). The holes left are closed once
+    /// at the end by moving the entries to a table of the same size.
+    pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, mut f: F) {
+        let mut removed = false;
+        let mut i = 0;
+        while i < self.slots.len() {
+            let keep = match &mut self.slots[i] {
+                Some(e) => f(&e.0, &mut e.1),
+                None => true,
+            };
+            if !keep {
+                self.slots[i] = None;
+                self.len -= 1;
+                removed = true;
+            }
+            i += 1;
+        }
+        if removed {
+            let n = self.slots.len();
+            self.resize(n);
+        }
     }
 
     /// As hashbrown's: room for one more is made here when `key` isn't
@@ -657,6 +691,46 @@ impl<K, V> Iterator for IntoIter<K, V> {
 
 impl<K, V> ExactSizeIterator for IntoIter<K, V> {}
 
+/// G78: `HashMap::drain`'s `(K, V)`, in table order.
+pub struct Drain<'a, K, V> {
+    map: &'a mut HashMap<K, V>,
+    /// The map's table, emptied as it's yielded.
+    slots: Vec<Option<(K, V)>>,
+    i: usize,
+    left: usize,
+}
+
+impl<'a, K, V> Iterator for Drain<'a, K, V> {
+    type Item = (K, V);
+    fn next(&mut self) -> Option<(K, V)> {
+        while self.i < self.slots.len() {
+            let slot = self.slots[self.i].take();
+            self.i += 1;
+            if let Some(e) = slot {
+                self.left -= 1;
+                return Some(e);
+            }
+        }
+        None
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+impl<'a, K, V> ExactSizeIterator for Drain<'a, K, V> {}
+
+/// The rest dropped in table order, then the empty table back in the map.
+impl<'a, K, V> Drop for Drain<'a, K, V> {
+    fn drop(&mut self) {
+        while self.i < self.slots.len() {
+            self.slots[self.i] = None;
+            self.i += 1;
+        }
+        self.map.slots = replace(&mut self.slots, Vec::new());
+    }
+}
+
 pub struct Keys<'a, K, V> {
     inner: Iter<'a, K, V>,
 }
@@ -799,6 +873,8 @@ pub mod hash_set {
     use super::super::fmt;
     use super::super::hash::Hash;
     use super::super::iter::{ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator};
+    use super::super::num::IntExt;
+    use super::super::ops::{BitAnd, BitOr, BitXor, Sub};
     use super::super::option::Option::{self, None, Some};
     use super::HashMap;
 
@@ -830,6 +906,11 @@ pub mod hash_set {
 
         pub fn iter(&self) -> Iter<'_, T> {
             Iter { inner: self.map.keys() }
+        }
+
+        /// G78: every element out (HashMap::drain's).
+        pub fn drain(&mut self) -> Drain<'_, T> {
+            Drain { inner: self.map.drain() }
         }
     }
 
@@ -908,6 +989,42 @@ pub mod hash_set {
 
         pub fn is_superset(&self, other: &HashSet<T>) -> bool {
             other.is_subset(self)
+        }
+
+        /// G78: std's: the elements of `self` not in `other`, in `self`'s
+        /// order.
+        pub fn difference<'a>(&'a self, other: &'a HashSet<T>) -> Difference<'a, T> {
+            Difference { iter: self.iter(), other }
+        }
+
+        /// std's: `self.difference(other)`, then `other.difference(self)`.
+        pub fn symmetric_difference<'a>(&'a self, other: &'a HashSet<T>) -> SymmetricDifference<'a, T> {
+            SymmetricDifference { a: self.difference(other), b: other.difference(self) }
+        }
+
+        /// std's: the smaller set's elements (`self`'s when the sizes are
+        /// equal) that the other has.
+        pub fn intersection<'a>(&'a self, other: &'a HashSet<T>) -> Intersection<'a, T> {
+            if self.len() <= other.len() {
+                Intersection { iter: self.iter(), other }
+            } else {
+                Intersection { iter: other.iter(), other: self }
+            }
+        }
+
+        /// std's: the larger set (`self` when the sizes are equal), then
+        /// the other's elements it lacks.
+        pub fn union<'a>(&'a self, other: &'a HashSet<T>) -> Union<'a, T> {
+            if self.len() >= other.len() {
+                Union { a: self.iter(), b: other.difference(self) }
+            } else {
+                Union { a: other.iter(), b: self.difference(other) }
+            }
+        }
+
+        /// G78: HashMap::retain's.
+        pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut f: F) {
+            self.map.retain(|k: &T, _v: &mut ()| f(k))
         }
 
         pub fn is_disjoint(&self, other: &HashSet<T>) -> bool {
@@ -1017,6 +1134,219 @@ pub mod hash_set {
     }
 
     impl<T> ExactSizeIterator for IntoIter<T> {}
+
+    /// G78: HashSet::drain's.
+    pub struct Drain<'a, T> {
+        inner: super::Drain<'a, T, ()>,
+    }
+
+    impl<'a, T> Iterator for Drain<'a, T> {
+        type Item = T;
+        fn next(&mut self) -> Option<T> {
+            match self.inner.next() {
+                Some(e) => Some(e.0),
+                None => None,
+            }
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            self.inner.size_hint()
+        }
+    }
+
+    impl<'a, T> ExactSizeIterator for Drain<'a, T> {}
+
+    /// G78: the set operations' iterators, as std's (Clone, and Debug as
+    /// a list; size_hint's bounds std's).
+    pub struct Difference<'a, T> {
+        iter: Iter<'a, T>,
+        other: &'a HashSet<T>,
+    }
+
+    impl<'a, T> Clone for Difference<'a, T> {
+        fn clone(&self) -> Difference<'a, T> {
+            Difference { iter: self.iter.clone(), other: self.other }
+        }
+    }
+
+    impl<'a, T: Eq + Hash> Iterator for Difference<'a, T> {
+        type Item = &'a T;
+        fn next(&mut self) -> Option<&'a T> {
+            loop {
+                match self.iter.next() {
+                    Some(x) => {
+                        if !self.other.contains(x) {
+                            return Some(x);
+                        }
+                    }
+                    None => return None,
+                }
+            }
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (0, self.iter.size_hint().1)
+        }
+    }
+
+    impl<'a, T: fmt::Debug + Eq + Hash> fmt::Debug for Difference<'a, T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let mut l = f.debug_list();
+            let mut it = self.clone();
+            while let Some(x) = it.next() {
+                l.entry(&x);
+            }
+            l.finish()
+        }
+    }
+
+    pub struct Intersection<'a, T> {
+        iter: Iter<'a, T>,
+        other: &'a HashSet<T>,
+    }
+
+    impl<'a, T> Clone for Intersection<'a, T> {
+        fn clone(&self) -> Intersection<'a, T> {
+            Intersection { iter: self.iter.clone(), other: self.other }
+        }
+    }
+
+    impl<'a, T: Eq + Hash> Iterator for Intersection<'a, T> {
+        type Item = &'a T;
+        fn next(&mut self) -> Option<&'a T> {
+            loop {
+                match self.iter.next() {
+                    Some(x) => {
+                        if self.other.contains(x) {
+                            return Some(x);
+                        }
+                    }
+                    None => return None,
+                }
+            }
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (0, self.iter.size_hint().1)
+        }
+    }
+
+    impl<'a, T: fmt::Debug + Eq + Hash> fmt::Debug for Intersection<'a, T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let mut l = f.debug_list();
+            let mut it = self.clone();
+            while let Some(x) = it.next() {
+                l.entry(&x);
+            }
+            l.finish()
+        }
+    }
+
+    pub struct SymmetricDifference<'a, T> {
+        a: Difference<'a, T>,
+        b: Difference<'a, T>,
+    }
+
+    impl<'a, T> Clone for SymmetricDifference<'a, T> {
+        fn clone(&self) -> SymmetricDifference<'a, T> {
+            SymmetricDifference { a: self.a.clone(), b: self.b.clone() }
+        }
+    }
+
+    impl<'a, T: Eq + Hash> Iterator for SymmetricDifference<'a, T> {
+        type Item = &'a T;
+        fn next(&mut self) -> Option<&'a T> {
+            match self.a.next() {
+                Some(x) => Some(x),
+                None => self.b.next(),
+            }
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (0, add_upper(self.a.size_hint().1, self.b.size_hint().1))
+        }
+    }
+
+    impl<'a, T: fmt::Debug + Eq + Hash> fmt::Debug for SymmetricDifference<'a, T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let mut l = f.debug_list();
+            let mut it = self.clone();
+            while let Some(x) = it.next() {
+                l.entry(&x);
+            }
+            l.finish()
+        }
+    }
+
+    pub struct Union<'a, T> {
+        a: Iter<'a, T>,
+        b: Difference<'a, T>,
+    }
+
+    impl<'a, T> Clone for Union<'a, T> {
+        fn clone(&self) -> Union<'a, T> {
+            Union { a: self.a.clone(), b: self.b.clone() }
+        }
+    }
+
+    impl<'a, T: Eq + Hash> Iterator for Union<'a, T> {
+        type Item = &'a T;
+        fn next(&mut self) -> Option<&'a T> {
+            match self.a.next() {
+                Some(x) => Some(x),
+                None => self.b.next(),
+            }
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            let n = self.a.size_hint().0;
+            (n, add_upper(Some(n), self.b.size_hint().1))
+        }
+    }
+
+    impl<'a, T: fmt::Debug + Eq + Hash> fmt::Debug for Union<'a, T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let mut l = f.debug_list();
+            let mut it = self.clone();
+            while let Some(x) = it.next() {
+                l.entry(&x);
+            }
+            l.finish()
+        }
+    }
+
+    /// Chain's upper bound: the sum, None on overflow.
+    fn add_upper(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+        match (a, b) {
+            (Some(x), Some(y)) => IntExt::checked_add(x, y),
+            _ => None,
+        }
+    }
+
+    /// G78: `&a | &b`, `&a & &b`, `&a ^ &b`, `&a - &b`: std's, the
+    /// operations' elements cloned into a new set.
+    impl<'a, 'b, T: Eq + Hash + Clone> BitOr<&'b HashSet<T>> for &'a HashSet<T> {
+        type Output = HashSet<T>;
+        fn bitor(self, rhs: &'b HashSet<T>) -> HashSet<T> {
+            self.union(rhs).cloned().collect()
+        }
+    }
+
+    impl<'a, 'b, T: Eq + Hash + Clone> BitAnd<&'b HashSet<T>> for &'a HashSet<T> {
+        type Output = HashSet<T>;
+        fn bitand(self, rhs: &'b HashSet<T>) -> HashSet<T> {
+            self.intersection(rhs).cloned().collect()
+        }
+    }
+
+    impl<'a, 'b, T: Eq + Hash + Clone> BitXor<&'b HashSet<T>> for &'a HashSet<T> {
+        type Output = HashSet<T>;
+        fn bitxor(self, rhs: &'b HashSet<T>) -> HashSet<T> {
+            self.symmetric_difference(rhs).cloned().collect()
+        }
+    }
+
+    impl<'a, 'b, T: Eq + Hash + Clone> Sub<&'b HashSet<T>> for &'a HashSet<T> {
+        type Output = HashSet<T>;
+        fn sub(self, rhs: &'b HashSet<T>) -> HashSet<T> {
+            self.difference(rhs).cloned().collect()
+        }
+    }
 
     impl<'a, T> IntoIterator for &'a HashSet<T> {
         type Item = &'a T;
