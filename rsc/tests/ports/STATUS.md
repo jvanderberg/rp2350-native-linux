@@ -25,6 +25,12 @@ Columns:
 
 ## Summary (plan head d4cd7ebe, batch 9b)
 
+- Ports 28–30 (sudoku, event_sim, hexdump; approved 2026-11-30), written
+  as a Rust programmer would, then checked at d4cd7ebe: sudoku passes as
+  written (real_sudoku); event_sim and hexdump are rejected (P48–P54) and
+  run as real_wa_ copies. event_sim's wa copy found the **first wrong
+  output** in the ports: P55, `f.pad` in a user Debug impl. 30 programs,
+  6,991 lines; 25 of 30 pass as written.
 - 27 programs, 6,310 lines (60–440 each). All 27 compile under rustc with
   deterministic output. Run natively (armrun) since 61035421.
 - **"A simple program just works", as written: 24 of 27 at d4cd7ebe**,
@@ -73,6 +79,9 @@ Columns:
 | cal | 210 | `cal -3` and `cal YEAR`, civil-date arithmetic, ISO weeks, let-else on a slice | ok | reject | reject | reject | reject | **ok** | **ok** | reject | real_cal | S37, P7, P23 | — |
 | huffman | 253 | Huffman coder: Box'd tree, canonical codes, bit I/O, base64, a custom Iterator | ok | reject | reject | reject | reject | reject | **ok** | reject | real_huffman | S37, R1, P3, P5, P22, P23, P46, P47 | — |
 | adventure | 256 | text adventure over stdin: slice patterns with or and guards, closures in a generic struct | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | reject | real_adventure | S37, P3, P7 | — |
+| sudoku | 231 | port 28: backtracking solver on `[[u8; 9]; 9]`, u16 candidate masks, const fn, FromStr/Display, let-else | ok | — | — | — | — | — | **ok** | — | real_sudoku | — | — |
+| event_sim | 226 | port 29: bank simulation, BinaryHeap<Reverse<..>>, BTreeSet, BTreeMap histogram, an Iterator RNG, Duration, u128, scan | ok | — | — | — | — | — | reject | — | real_wa_event_sim | P48, P49, P50, P51, P55 | P48, P49, P50, P51, P55 |
+| hexdump | 224 | port 30: `xxd` and `-r`, BufReader/BufWriter<StdoutLock>, a From-converting error enum, Cow, read_exact, byte-string patterns | ok | — | — | — | — | — | reject | — | real_wa_hexdump | P52, P53, P54 | P52, P53, P54 |
 
 ## Ranked by hit count (open at d4cd7ebe; programs out of the 3 still rejected)
 
@@ -162,5 +171,13 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P45 (G84) | std | `std::f64::consts` (PI, E, ..): "not supported" | `std::f64::consts::PI` | open: needs S\'s G14 (at d4cd7ebe) |
 | P46 (G96) | std | `to_be_bytes`/`from_be_bytes` (and the `le`/`ne` forms) | `(n as u32).to_be_bytes()`, `u32::from_be_bytes([a, b, c, d])` | fixed in d4cd7ebe (G96) |
 | P47 (G97) | std | slice `binary_search_by` (and `_by_key`) | `v.binary_search_by(\|x\| x.cmp(&k))` | fixed in d4cd7ebe (G97) |
+| P48 (proposed G141) | std | `std::time::Duration` as plain arithmetic (no Instant; rsc-coverage row 36 has Instant + Duration "by design for now"): ZERO, from_millis/secs/nanos, as_*, `+`/`+=`/`-`, Ord, Debug with width and precision | `Duration::from_millis(1500) + Duration::from_secs(2)` | open |
+| P49 (proposed G142) | sema/codegen + std | `u128` (rsc-coverage's i128 row): E0412 "cannot find type `u128`" | `let a: u128 = x as u128 * y as u128;` | open |
+| P50 (G138) | std | Iterator `scan` (A's adapters) | `[3, 4].iter().scan(0, \|t, &x\| { *t += x; Some(*t) })` | open (G138) |
+| P51 (proposed G143) | std | unsigned `div_ceil` | `7usize.div_ceil(2)` | open |
+| P52 (proposed G144) | std | `std::borrow::Cow` (rsc-coverage row "cow") | `fn f(s: &str) -> Cow<'_, str>` | open |
+| P53 (proposed G145) | std | `Read::read_exact` on `&[u8]` and `BufReader` (`read` works) | `(&b"abc"[..]).read_exact(&mut [0u8; 4])` | open |
+| P54 (proposed G146) | sema | a byte-string literal as a pattern: E0308 "expected `[u8; 4]`, found `&[u8; 4]`" (array patterns work) | `match &m { b"\x7fELF" => .., _ => .. }` | open |
+| **P55** (proposed G147) | std/fmt | **wrong output**: `Formatter::pad` from a user `Debug` impl prints the str as Debug (quoted) and ignores width and precision; Display is right | `impl Debug for D { fn fmt(&self, f) -> fmt::Result { f.pad("abcdef") } }`, `{:>8.2?}` | open |
 
 Plan head: d4cd7ebe (batch 9b; rsc6/ports fast-forwarded to it).
