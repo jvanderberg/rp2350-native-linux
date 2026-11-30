@@ -2967,6 +2967,11 @@ impl<'a, 't> Sel<'a, 't> {
     /// the place's address (a fat pointer for an unsized place).
     fn drop_place(&mut self, q: &Place) -> R<()> {
         let t = self.place_ty(q)?;
+        if self.cx.box_dyn(t) {
+            let (d, vt) = self.reg2(&Operand::Copy(q.clone()))?;
+            self.drop_box_dyn(d, vt);
+            return Ok(());
+        }
         let Some(g) = self.cx.tcx.drop_glue_of(t) else { return Ok(()) };
         let s = self.cx.fn_sym(g)?;
         let uses = if self.l(t).class == Class::Unsized {
@@ -3120,48 +3125,38 @@ impl<'a, 't> Sel<'a, 't> {
         Ok(())
     }
 
+    /// A call. A virtual one (plan 3.4) is method `k` of the vtable of
+    /// its receiver, a `&dyn Trait` or `&mut dyn Trait` (data, vtable),
+    /// called with the data pointer as `self` and then the other
+    /// operands, its signature theirs and the destination's (contract
+    /// 3.4.6). The slot is loaded once the arguments are in registers, as
+    /// a fn pointer is: `ldr rX, [vt, #12 + 4k]`, `blx rX`. One
+    /// `emit_call` site, which keeps it inlined here.
     fn call(&mut self, func: &Callee, args: &[Operand], dest: &Place, target: Option<Bb>) -> R<()> {
-        let (params, ret, ext, _) = self.cx.sig(self.body, func)?;
-        if params.len() != args.len() {
-            return Err(err("call: wrong argument count"));
-        }
-        #[cfg(test)]
-        if let Callee::Fn(f) = func {
-            if let Some(&(_, k)) = self.cx.test_dyn.vcalls.iter().find(|v| v.0 == *f) {
-                return self.call_virtual(&args[0], k, &params[1..], ret, &args[1..], dest, target);
+        let (params, ret, ext, self_v, args, tgt) = match (func, args.split_first()) {
+            (Callee::Virtual(k, _), Some((recv, rest))) => {
+                let (data, vt) = self.reg2(recv)?;
+                let u8t = self.cx.tcx.intern(TyKind::Int(IntTy::U8));
+                let mut ps = vec![self.cx.tcx.intern(TyKind::RawPtr(crate::ty::Mutbl::Not, u8t))];
+                for a in rest {
+                    ps.push(self.op_ty(a)?);
+                }
+                (ps, self.place_ty(dest)?, false, Some(data), rest, Tgt::Slot(vt, VT_METHODS + 4 * k))
             }
-            if self.cx.test_dyn.box_drop == Some(*f) {
-                let (d, vt) = self.reg2(&args[0])?;
-                self.drop_box_dyn(d, vt);
-                return match target {
-                    Some(b) => self.goto(b),
-                    None => Ok(()),
-                };
+            _ => {
+                let (p, r, e, _) = self.cx.sig(self.body, func)?;
+                if p.len() != args.len() {
+                    return Err(err("call: wrong argument count"));
+                }
+                (p, r, e, None, args, Tgt::Callee(func))
             }
-        }
-        self.emit_call(&params, ret, ext, None, args, Tgt::Callee(func), dest, target)
-    }
-
-    /// A virtual call (plan 3.4): method `k` of the vtable of `recv`, a
-    /// `&dyn Trait` or `&mut dyn Trait` (data, vtable), called with the
-    /// data pointer as `self` and then `args`; `params` are the method's
-    /// parameters after `self`. The slot is loaded once the arguments
-    /// are in registers, as a fn pointer is: `ldr rX, [vt, #12 + 4k]`,
-    /// `blx rX`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[allow(clippy::too_many_arguments)]
-    fn call_virtual(&mut self, recv: &Operand, k: u32, params: &[TyId], ret: TyId, args: &[Operand], dest: &Place, target: Option<Bb>) -> R<()> {
-        let (data, vt) = self.reg2(recv)?;
-        let u8t = self.cx.tcx.intern(TyKind::Int(IntTy::U8));
-        let mut ps = vec![self.cx.tcx.intern(TyKind::RawPtr(crate::ty::Mutbl::Not, u8t))];
-        ps.extend_from_slice(params);
-        self.emit_call(&ps, ret, false, Some(data), args, Tgt::Slot(vt, VT_METHODS + 4 * k), dest, target)
+        };
+        self.emit_call(&params, ret, ext, self_v, args, tgt, dest, target)
     }
 
     /// The drop of a `Box<dyn Trait>` (data, vtable): rsrt's
     /// `rs_box_dyn_drop`, which runs the vtable's drop on the data (when
     /// it has one), then frees it with the vtable's size and align.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn drop_box_dyn(&mut self, data: V, vt: V) {
         self.rt_call("rs_box_dyn_drop", &[data, vt], 0);
     }
