@@ -172,6 +172,34 @@ fn rs_user_main() -> i32 {
     assert_eq!(got, want, "got:\n{}", got);
 }
 
+/// G120: an impl whose bound fails at the known trait arguments is no
+/// candidate for a projection (core's blanket TryFrom beside `i8:
+/// TryFrom<u8>`; a user crate can't write the pair, rustc's E0119).
+#[test]
+fn projection_prunes_failing_blanket() {
+    let src = "trait Tf<T>: Sized { type E; fn tf(v: T) -> Result<Self, Self::E>; }
+        impl<T, U: Into<T>> Tf<U> for T { type E = (); fn tf(v: U) -> Result<T, ()> { Ok(v.into()) } }
+        impl Tf<u8> for i8 { type E = u32; fn tf(v: u8) -> Result<i8, u32> { if v < 128 { Ok(v as i8) } else { Err(v as u32) } } }
+        fn main() { let a = i8::tf(200u8); let b: Result<i8, u32> = a; let c = u32::tf(7u8); let d: Result<u32, ()> = c; let _ = (b, d); }";
+    let (c, d) = run(src);
+    assert!(c.is_some(), "{}", show(&d));
+}
+
+/// G122: unsizing a type with an inference variable in it to a dyn: no
+/// panic; without the impl, E0277.
+#[test]
+fn dyn_unsize_infer_var() {
+    let src = "trait Sh { fn a(&self) -> i64; } struct Wr<T> { v: T } fn main() { let w = Wr { v: 3i32 }; let d: &dyn Sh = &w; let _ = (d.a(), w.v); }";
+    assert_eq!(codes(src), ["E0277"]);
+}
+
+/// G112: diagnostics name the formatter `Formatter`, not rsrt.h's `rs_formatter`.
+#[test]
+fn formatter_named_in_diagnostics() {
+    let (_, d) = run("use std::fmt; struct P; impl fmt::Display for P { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.nope() } } fn main() {}");
+    assert!(d.len() == 1 && d[0].msg.contains("`&mut Formatter`"), "{}", show(&d));
+}
+
 #[test]
 fn errors_have_codes() {
     assert_eq!(codes("fn main() { let x: i32 = true; }"), ["E0308"]);
@@ -895,7 +923,7 @@ fn std_refs_have_bodies() {
         let c = c.unwrap_or_else(|| panic!("{name}:\n{}", show(&d)));
         let have: std::collections::BTreeSet<FnId> = c.bodies.iter().map(|b| b.func).collect();
         let mut refs: Vec<FnId> = Vec::new();
-        let mut op = |o: &Operand, refs: &mut Vec<FnId>| {
+        let op = |o: &Operand, refs: &mut Vec<FnId>| {
             if let Operand::Const(k) = o {
                 if let ConstKind::FnAddr(f) | ConstKind::GenericFnAddr(f, _) = k.kind {
                     refs.push(f);

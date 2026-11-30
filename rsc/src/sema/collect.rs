@@ -291,7 +291,7 @@ impl Sema {
         self.define(proc_sc, s, Ns::Value, Def::Exit, f, sp);
         // fmt
         let p = self.p;
-        let fa = self.synthetic_struct(b"rs_formatter", &[(b"out", p.ptr_m), (b"spec", p.ptr_c)]);
+        let fa = self.synthetic_struct(b"Formatter", &[(b"out", p.ptr_m), (b"spec", p.ptr_c)]);
         self.formatter = Some(fa);
         let s = self.sy.intern(b"Formatter");
         self.define(fmt_sc, s, Ns::Type, Def::Adt(fa), f, sp);
