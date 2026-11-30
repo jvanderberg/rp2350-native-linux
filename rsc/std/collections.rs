@@ -25,6 +25,7 @@ use super::option::Option::{self, None, Some};
 use super::slice::{self, SliceExt};
 use super::vec::{self, Vec};
 
+pub use self::binary_heap::BinaryHeap;
 pub use self::hash_set::HashSet;
 pub use self::vec_deque::VecDeque;
 
@@ -1741,6 +1742,457 @@ pub mod vec_deque {
         type IntoIter = IntoIter<T>;
         fn into_iter(self) -> IntoIter<T> {
             IntoIter { inner: self }
+        }
+    }
+}
+
+/// G79: `BinaryHeap<T>`, alloc's max-heap over a Vec: the same sift_up,
+/// sift_down_range, sift_down_to_bottom, rebuild and rebuild_tail, so the
+/// Vec's order (`iter`, `into_vec`, Debug) and the comparisons made are
+/// alloc's. alloc moves a hole; here the moving element is swapped along,
+/// which makes the same comparisons and leaves the same order.
+pub mod binary_heap {
+    use super::super::clone::Clone;
+    use super::super::cmp::Ord;
+    use super::super::convert::From;
+    use super::super::default::Default;
+    use super::super::fmt;
+    use super::super::iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator, RangeFull};
+    use super::super::mem::swap;
+    use super::super::num::IntExt;
+    use super::super::ops::{Deref, DerefMut, Drop};
+    use super::super::option::Option::{self, None, Some};
+    use super::super::slice::{self, SliceExt};
+    use super::super::vec::{self, Vec};
+
+    pub struct BinaryHeap<T> {
+        data: Vec<T>,
+    }
+
+    impl<T> BinaryHeap<T> {
+        pub fn new() -> BinaryHeap<T> {
+            BinaryHeap { data: Vec::new() }
+        }
+
+        pub fn with_capacity(capacity: usize) -> BinaryHeap<T> {
+            BinaryHeap { data: Vec::with_capacity(capacity) }
+        }
+
+        pub fn iter(&self) -> Iter<'_, T> {
+            Iter { iter: SliceExt::iter(self.data.as_slice()) }
+        }
+
+        /// The greatest.
+        pub fn peek(&self) -> Option<&T> {
+            SliceExt::get(self.data.as_slice(), 0)
+        }
+
+        pub fn capacity(&self) -> usize {
+            self.data.capacity()
+        }
+
+        pub fn reserve(&mut self, additional: usize) {
+            self.data.reserve(additional)
+        }
+
+        pub fn reserve_exact(&mut self, additional: usize) {
+            self.data.reserve_exact(additional)
+        }
+
+        /// The Vec in heap order.
+        pub fn as_slice(&self) -> &[T] {
+            self.data.as_slice()
+        }
+
+        pub fn into_vec(self) -> Vec<T> {
+            self.data
+        }
+
+        pub fn len(&self) -> usize {
+            self.data.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.data.len() == 0
+        }
+
+        /// Every element, in heap order (Vec::drain's).
+        pub fn drain(&mut self) -> Drain<'_, T> {
+            Drain { iter: self.data.drain(RangeFull) }
+        }
+
+        pub fn clear(&mut self) {
+            self.drain();
+        }
+    }
+
+    impl<T: Ord> BinaryHeap<T> {
+        /// The greatest, for changing in place: the heap is sifted again
+        /// when the PeekMut goes, if it was borrowed mutably.
+        pub fn peek_mut(&mut self) -> Option<PeekMut<'_, T>> {
+            if self.is_empty() {
+                None
+            } else {
+                Some(PeekMut { heap: self, changed: false })
+            }
+        }
+
+        pub fn pop(&mut self) -> Option<T> {
+            match self.data.pop() {
+                Some(mut item) => {
+                    if !self.is_empty() {
+                        swap(&mut item, &mut self.data[0]);
+                        self.sift_down_to_bottom(0);
+                    }
+                    Some(item)
+                }
+                None => None,
+            }
+        }
+
+        pub fn push(&mut self, item: T) {
+            let old_len = self.len();
+            self.data.push(item);
+            self.sift_up(0, old_len);
+        }
+
+        /// Ascending (alloc's: the greatest swapped to the end in turn).
+        pub fn into_sorted_vec(mut self) -> Vec<T> {
+            let mut end = self.len();
+            while end > 1 {
+                end -= 1;
+                SliceExt::swap(self.data.as_mut_slice(), 0, end);
+                self.sift_down_range(0, end);
+            }
+            self.into_vec()
+        }
+
+        /// `other`'s elements moved in (the larger heap's Vec kept).
+        pub fn append(&mut self, other: &mut BinaryHeap<T>) {
+            if self.len() < other.len() {
+                swap(self, other);
+            }
+            let start = self.data.len();
+            self.data.append(&mut other.data);
+            self.rebuild_tail(start);
+        }
+
+        /// Vec::retain's, then the heap rebuilt from the first removal.
+        pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut f: F) {
+            let mut rebuild_from = self.len();
+            let mut i = 0;
+            self.data.retain(|e: &T| {
+                let keep = f(e);
+                if !keep && i < rebuild_from {
+                    rebuild_from = i;
+                }
+                i += 1;
+                keep
+            });
+            self.rebuild_tail(rebuild_from);
+        }
+
+        fn sift_up(&mut self, start: usize, pos: usize) -> usize {
+            let mut pos = pos;
+            while pos > start {
+                let parent = (pos - 1) / 2;
+                if self.data[pos] <= self.data[parent] {
+                    break;
+                }
+                SliceExt::swap(self.data.as_mut_slice(), pos, parent);
+                pos = parent;
+            }
+            pos
+        }
+
+        fn sift_down_range(&mut self, pos: usize, end: usize) -> usize {
+            let mut pos = pos;
+            let mut child = 2 * pos + 1;
+            while child <= end.saturating_sub(2) {
+                if self.data[child] <= self.data[child + 1] {
+                    child += 1;
+                }
+                if self.data[pos] >= self.data[child] {
+                    return pos;
+                }
+                SliceExt::swap(self.data.as_mut_slice(), pos, child);
+                pos = child;
+                child = 2 * pos + 1;
+            }
+            if child == end - 1 && self.data[pos] < self.data[child] {
+                SliceExt::swap(self.data.as_mut_slice(), pos, child);
+                pos = child;
+            }
+            pos
+        }
+
+        fn sift_down(&mut self, pos: usize) -> usize {
+            let len = self.len();
+            self.sift_down_range(pos, len)
+        }
+
+        /// Down to a leaf by the greater child, no comparison with the
+        /// element, then up.
+        fn sift_down_to_bottom(&mut self, pos: usize) {
+            let end = self.len();
+            let start = pos;
+            let mut pos = pos;
+            let mut child = 2 * pos + 1;
+            while child <= end.saturating_sub(2) {
+                if self.data[child] <= self.data[child + 1] {
+                    child += 1;
+                }
+                SliceExt::swap(self.data.as_mut_slice(), pos, child);
+                pos = child;
+                child = 2 * pos + 1;
+            }
+            if child == end - 1 {
+                SliceExt::swap(self.data.as_mut_slice(), pos, child);
+                pos = child;
+            }
+            self.sift_up(start, pos);
+        }
+
+        /// alloc's choice between rebuilding and sifting the tail up.
+        fn rebuild_tail(&mut self, start: usize) {
+            if start == self.len() {
+                return;
+            }
+            let tail_len = self.len() - start;
+            let better_to_rebuild = if start < tail_len {
+                true
+            } else if self.len() <= 2048 {
+                // log2(start): start >= tail_len >= 1
+                let log2 = IntExt::ilog2(start) as usize;
+                2 * self.len() < tail_len * log2
+            } else {
+                2 * self.len() < tail_len * 11
+            };
+            if better_to_rebuild {
+                self.rebuild();
+            } else {
+                let mut i = start;
+                while i < self.len() {
+                    self.sift_up(0, i);
+                    i += 1;
+                }
+            }
+        }
+
+        fn rebuild(&mut self) {
+            let mut n = self.len() / 2;
+            while n > 0 {
+                n -= 1;
+                self.sift_down(n);
+            }
+        }
+    }
+
+    /// `peek_mut`'s: derefs to the greatest; sifted down on drop after a
+    /// mutable borrow.
+    pub struct PeekMut<'a, T: Ord> {
+        heap: &'a mut BinaryHeap<T>,
+        changed: bool,
+    }
+
+    impl<'a, T: Ord> PeekMut<'a, T> {
+        /// Out of the heap (no sift for the change first: pop doesn't
+        /// depend on it).
+        pub fn pop(mut this: PeekMut<'a, T>) -> T {
+            this.changed = false;
+            match this.heap.pop() {
+                Some(x) => x,
+                None => unreachable!(),
+            }
+        }
+    }
+
+    impl<'a, T: Ord> Deref for PeekMut<'a, T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.heap.data[0]
+        }
+    }
+
+    impl<'a, T: Ord> DerefMut for PeekMut<'a, T> {
+        fn deref_mut(&mut self) -> &mut T {
+            // alloc's only notes a change when the heap has more than one
+            if self.heap.len() > 1 {
+                self.changed = true;
+            }
+            &mut self.heap.data[0]
+        }
+    }
+
+    impl<'a, T: Ord> Drop for PeekMut<'a, T> {
+        fn drop(&mut self) {
+            if self.changed {
+                self.heap.sift_down(0);
+            }
+        }
+    }
+
+    impl<'a, T: Ord + fmt::Debug> fmt::Debug for PeekMut<'a, T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_tuple("PeekMut").field(&self.heap.data[0]).finish()
+        }
+    }
+
+    impl<T: Clone> Clone for BinaryHeap<T> {
+        fn clone(&self) -> BinaryHeap<T> {
+            BinaryHeap { data: self.data.clone() }
+        }
+    }
+
+    impl<T> Default for BinaryHeap<T> {
+        fn default() -> BinaryHeap<T> {
+            BinaryHeap::new()
+        }
+    }
+
+    /// The Vec as a list, in heap order.
+    impl<T: fmt::Debug> fmt::Debug for BinaryHeap<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let mut l = f.debug_list();
+            let mut it = self.iter();
+            while let Some(x) = it.next() {
+                l.entry(x);
+            }
+            l.finish()
+        }
+    }
+
+    /// The Vec, then rebuilt.
+    impl<T: Ord> From<Vec<T>> for BinaryHeap<T> {
+        fn from(vec: Vec<T>) -> BinaryHeap<T> {
+            let mut heap = BinaryHeap { data: vec };
+            heap.rebuild();
+            heap
+        }
+    }
+
+    impl<T> From<BinaryHeap<T>> for Vec<T> {
+        fn from(heap: BinaryHeap<T>) -> Vec<T> {
+            heap.data
+        }
+    }
+
+    impl<T: Ord> FromIterator<T> for BinaryHeap<T> {
+        fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> BinaryHeap<T> {
+            let v: Vec<T> = FromIterator::from_iter(iter);
+            BinaryHeap::from(v)
+        }
+    }
+
+    /// Onto the Vec, then alloc's rebuild_tail.
+    impl<T: Ord> Extend<T> for BinaryHeap<T> {
+        fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+            let start = self.len();
+            self.data.extend(iter);
+            self.rebuild_tail(start);
+        }
+        fn extend_reserve(&mut self, additional: usize) {
+            self.reserve(additional);
+        }
+    }
+
+    pub struct Iter<'a, T> {
+        iter: slice::Iter<'a, T>,
+    }
+
+    impl<'a, T> Clone for Iter<'a, T> {
+        fn clone(&self) -> Iter<'a, T> {
+            Iter { iter: self.iter.clone() }
+        }
+    }
+
+    impl<'a, T> Iterator for Iter<'a, T> {
+        type Item = &'a T;
+        fn next(&mut self) -> Option<&'a T> {
+            self.iter.next()
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            self.iter.size_hint()
+        }
+    }
+
+    impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
+        fn next_back(&mut self) -> Option<&'a T> {
+            self.iter.next_back()
+        }
+    }
+
+    impl<'a, T> ExactSizeIterator for Iter<'a, T> {}
+
+    impl<'a, T: fmt::Debug> fmt::Debug for Iter<'a, T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_tuple("Iter").field(&self.iter.as_slice()).finish()
+        }
+    }
+
+    pub struct IntoIter<T> {
+        iter: vec::IntoIter<T>,
+    }
+
+    impl<T> Iterator for IntoIter<T> {
+        type Item = T;
+        fn next(&mut self) -> Option<T> {
+            self.iter.next()
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            self.iter.size_hint()
+        }
+    }
+
+    impl<T> DoubleEndedIterator for IntoIter<T> {
+        fn next_back(&mut self) -> Option<T> {
+            self.iter.next_back()
+        }
+    }
+
+    impl<T> ExactSizeIterator for IntoIter<T> {}
+
+    impl<T: fmt::Debug> fmt::Debug for IntoIter<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_tuple("IntoIter").field(&self.iter.as_slice()).finish()
+        }
+    }
+
+    pub struct Drain<'a, T> {
+        iter: vec::Drain<'a, T>,
+    }
+
+    impl<'a, T> Iterator for Drain<'a, T> {
+        type Item = T;
+        fn next(&mut self) -> Option<T> {
+            self.iter.next()
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            self.iter.size_hint()
+        }
+    }
+
+    impl<'a, T> DoubleEndedIterator for Drain<'a, T> {
+        fn next_back(&mut self) -> Option<T> {
+            self.iter.next_back()
+        }
+    }
+
+    impl<'a, T> ExactSizeIterator for Drain<'a, T> {}
+
+    impl<T> IntoIterator for BinaryHeap<T> {
+        type Item = T;
+        type IntoIter = IntoIter<T>;
+        fn into_iter(self) -> IntoIter<T> {
+            IntoIter { iter: IntoIterator::into_iter(self.data) }
+        }
+    }
+
+    impl<'a, T> IntoIterator for &'a BinaryHeap<T> {
+        type Item = &'a T;
+        type IntoIter = Iter<'a, T>;
+        fn into_iter(self) -> Iter<'a, T> {
+            self.iter()
         }
     }
 }
