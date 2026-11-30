@@ -8,9 +8,9 @@ use super::clone::Clone;
 use super::iter::{DoubleEndedIterator, ExactSizeIterator, IntoIterator, Iterator};
 use super::option::Option::{self, None, Some};
 use super::result::Result::{self, Err, Ok};
-use super::cmp::{Ord, Ordering, PartialEq};
+use super::cmp::{Ord, Ordering, PartialEq, PartialOrd};
 use super::vec::Vec;
-use super::iter::Range;
+use super::iter::{Range, RangeInclusive};
 use super::borrow::Borrow;
 use super::string::String;
 
@@ -42,14 +42,22 @@ pub trait SliceExt<T> {
         if n == 0 { None } else { Some(&mut s[n - 1]) }
     }
 
-    fn get(&self, index: usize) -> Option<&T> {
+    /// G60: by an index or a range (core's SliceIndex).
+    /// (`T: 'a`: the result doesn't name T, so it isn't implied.)
+    fn get<'a, I: SliceIndex<[T]>>(&'a self, index: I) -> Option<&'a I::Output>
+    where
+        T: 'a,
+    {
         let s = self.__rsc_s();
-        if index < s.len() { Some(&s[index]) } else { None }
+        index.get(s)
     }
 
-    fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+    fn get_mut<'a, I: SliceIndex<[T]>>(&'a mut self, index: I) -> Option<&'a mut I::Output>
+    where
+        T: 'a,
+    {
         let s = self.__rsc_m();
-        if index < s.len() { Some(&mut s[index]) } else { None }
+        index.get_mut(s)
     }
 
     #[track_caller]
@@ -156,6 +164,53 @@ pub trait SliceExt<T> {
         IterMut::new(s)
     }
 
+    /// G60: core's, each with its panic at the caller.
+    #[track_caller]
+    fn chunks(&self, chunk_size: usize) -> Chunks<'_, T> {
+        let s = self.__rsc_s();
+        if chunk_size == 0 {
+            panic!("chunk size must be non-zero");
+        }
+        Chunks { v: s, chunk_size }
+    }
+
+    #[track_caller]
+    fn chunks_mut(&mut self, chunk_size: usize) -> ChunksMut<'_, T> {
+        let s = self.__rsc_m();
+        if chunk_size == 0 {
+            panic!("chunk size must be non-zero");
+        }
+        ChunksMut { ptr: s as *mut [T] as *mut T, len: s.len(), chunk_size, _life: None }
+    }
+
+    #[track_caller]
+    fn chunks_exact(&self, chunk_size: usize) -> ChunksExact<'_, T> {
+        let s = self.__rsc_s();
+        if chunk_size == 0 {
+            panic!("chunk size must be non-zero");
+        }
+        let fst = s.len() - s.len() % chunk_size;
+        ChunksExact { v: &s[..fst], rem: &s[fst..], chunk_size }
+    }
+
+    #[track_caller]
+    fn rchunks(&self, chunk_size: usize) -> RChunks<'_, T> {
+        let s = self.__rsc_s();
+        if chunk_size == 0 {
+            panic!("chunk size must be non-zero");
+        }
+        RChunks { v: s, chunk_size }
+    }
+
+    #[track_caller]
+    fn windows(&self, size: usize) -> Windows<'_, T> {
+        let s = self.__rsc_s();
+        if size == 0 {
+            panic!("window size must be non-zero");
+        }
+        Windows { v: s, size }
+    }
+
     fn sort_by<F: FnMut(&T, &T) -> Ordering>(&mut self, mut compare: F) {
         let s = self.__rsc_m();
         insertion_sort(s, |a: &T, b: &T| compare(a, b) == Ordering::Less)
@@ -165,6 +220,16 @@ pub trait SliceExt<T> {
     fn sort_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, mut f: F) {
         let s = self.__rsc_m();
         insertion_sort(s, |a: &T, b: &T| f(a) < f(b))
+    }
+
+    /// G72: the stable sort, as sort_unstable is (rustc's for up to 20
+    /// elements: the same comparisons; README's Known differences).
+    fn sort_unstable_by<F: FnMut(&T, &T) -> Ordering>(&mut self, compare: F) {
+        SliceExt::sort_by(self.__rsc_m(), compare)
+    }
+
+    fn sort_unstable_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, f: F) {
+        SliceExt::sort_by_key(self.__rsc_m(), f)
     }
 }
 
@@ -421,32 +486,618 @@ impl<'a, T> IntoIterator for &'a mut [T] {
     }
 }
 
-/// G38: `[S].join(sep)` for string-like S (alloc's: the exact length
-/// reserved first). Core's join and concat are one generic `Join` and
-/// `Concat`, which need G32 here.
-pub trait StrJoinExt {
-    fn join(&self, sep: &str) -> String;
+// ---- G60: get and get_mut by an index or a range ----
+
+/// core's SliceIndex (`get`/`get_mut`'s argument): a usize, a Range or a
+/// RangeInclusive of usize (the other ranges come with G71).
+pub trait SliceIndex<S: ?Sized> {
+    type Output: ?Sized;
+    fn get(self, s: &S) -> Option<&Self::Output>;
+    fn get_mut(self, s: &mut S) -> Option<&mut Self::Output>;
 }
 
-impl<S: Borrow<str>> StrJoinExt for [S] {
-    fn join(&self, sep: &str) -> String {
-        let n = self.len();
-        if n == 0 {
-            return String::new();
-        }
-        let mut len = sep.len() * (n - 1);
-        for x in self.iter() {
-            len += Borrow::<str>::borrow(x).len();
-        }
-        let mut out = String::with_capacity(len);
-        for i in 0..n {
-            if i > 0 {
-                out.push_str(sep);
-            }
-            out.push_str(Borrow::<str>::borrow(&self[i]));
-        }
-        out
+impl<T> SliceIndex<[T]> for usize {
+    type Output = T;
+    fn get(self, s: &[T]) -> Option<&T> {
+        if self < s.len() { Some(&s[self]) } else { None }
     }
+    fn get_mut(self, s: &mut [T]) -> Option<&mut T> {
+        if self < s.len() { Some(&mut s[self]) } else { None }
+    }
+}
+
+impl<T> SliceIndex<[T]> for Range<usize> {
+    type Output = [T];
+    fn get(self, s: &[T]) -> Option<&[T]> {
+        if self.start > self.end || self.end > s.len() { None } else { Some(&s[self.start..self.end]) }
+    }
+    fn get_mut(self, s: &mut [T]) -> Option<&mut [T]> {
+        if self.start > self.end || self.end > s.len() { None } else { Some(&mut s[self.start..self.end]) }
+    }
+}
+
+/// core's: None for an end of usize::MAX, else the exclusive range (empty
+/// at the end once the range is exhausted).
+fn incl_range(r: RangeInclusive<usize>) -> Option<Range<usize>> {
+    if r.end == usize::MAX {
+        return None;
+    }
+    let start = if r.exhausted { r.end + 1 } else { r.start };
+    Some(Range { start, end: r.end + 1 })
+}
+
+impl<T> SliceIndex<[T]> for RangeInclusive<usize> {
+    type Output = [T];
+    fn get(self, s: &[T]) -> Option<&[T]> {
+        match incl_range(self) {
+            Some(r) => r.get(s),
+            None => None,
+        }
+    }
+    fn get_mut(self, s: &mut [T]) -> Option<&mut [T]> {
+        match incl_range(self) {
+            Some(r) => r.get_mut(s),
+            None => None,
+        }
+    }
+}
+
+// ---- G60: chunks, chunks_mut, chunks_exact, rchunks, windows ----
+//
+// core's: the same items, size_hint, nth, last and back end (each one
+// O(1)), TrustedLen and TrustedRandomAccess (`__rsc_spec` 3).
+
+/// The chunks in `len` items (core's `div_ceil`).
+fn n_chunks(len: usize, size: usize) -> usize {
+    if len == 0 { 0 } else { (len - 1) / size + 1 }
+}
+
+/// `<[T]>::chunks`'s.
+pub struct Chunks<'a, T> {
+    v: &'a [T],
+    chunk_size: usize,
+}
+
+impl<'a, T> Clone for Chunks<'a, T> {
+    fn clone(&self) -> Chunks<'a, T> {
+        Chunks { v: self.v, chunk_size: self.chunk_size }
+    }
+}
+
+impl<'a, T> Iterator for Chunks<'a, T> {
+    type Item = &'a [T];
+    fn __rsc_spec() -> u8 {
+        3
+    }
+    fn next(&mut self) -> Option<&'a [T]> {
+        let v = self.v;
+        if v.len() == 0 {
+            return None;
+        }
+        let n = if v.len() < self.chunk_size { v.len() } else { self.chunk_size };
+        self.v = &v[n..];
+        Some(&v[..n])
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = n_chunks(self.v.len(), self.chunk_size);
+        (n, Some(n))
+    }
+    fn count(self) -> usize {
+        n_chunks(self.v.len(), self.chunk_size)
+    }
+    fn nth(&mut self, n: usize) -> Option<&'a [T]> {
+        let v = self.v;
+        // n * chunk_size < len, without the product overflowing
+        match n < n_chunks(v.len(), self.chunk_size) {
+            true => {
+                let rest = &v[n * self.chunk_size..];
+                let k = if rest.len() < self.chunk_size { rest.len() } else { self.chunk_size };
+                self.v = &rest[k..];
+                Some(&rest[..k])
+            }
+            false => {
+                self.v = &v[..0];
+                None
+            }
+        }
+    }
+    fn last(self) -> Option<&'a [T]> {
+        let v = self.v;
+        if v.len() == 0 {
+            return None;
+        }
+        Some(&v[(v.len() - 1) / self.chunk_size * self.chunk_size..])
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for Chunks<'a, T> {
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        let v = self.v;
+        if v.len() == 0 {
+            return None;
+        }
+        let r = v.len() % self.chunk_size;
+        let k = if r != 0 { r } else { self.chunk_size };
+        self.v = &v[..v.len() - k];
+        Some(&v[v.len() - k..])
+    }
+    fn nth_back(&mut self, n: usize) -> Option<&'a [T]> {
+        let v = self.v;
+        let len = n_chunks(v.len(), self.chunk_size);
+        if n >= len {
+            self.v = &v[..0];
+            return None;
+        }
+        let start = (len - 1 - n) * self.chunk_size;
+        let rest = v.len() - start;
+        let end = start + if rest < self.chunk_size { rest } else { self.chunk_size };
+        self.v = &v[..start];
+        Some(&v[start..end])
+    }
+}
+
+impl<'a, T> ExactSizeIterator for Chunks<'a, T> {}
+
+/// `<[T]>::chunks_mut`'s: the rest as raw parts, each chunk handed out once.
+pub struct ChunksMut<'a, T> {
+    ptr: *mut T,
+    len: usize,
+    chunk_size: usize,
+    _life: Option<&'a mut T>,
+}
+
+impl<'a, T> ChunksMut<'a, T> {
+    /// `k` items from `at`, as a `&'a mut` (they are no longer in the rest).
+    fn part(&self, at: usize, k: usize) -> &'a mut [T] {
+        unsafe { slice_from_raw_parts_mut(ptr_add(self.ptr, at), k) }
+    }
+}
+
+impl<'a, T> Iterator for ChunksMut<'a, T> {
+    type Item = &'a mut [T];
+    fn __rsc_spec() -> u8 {
+        3
+    }
+    fn next(&mut self) -> Option<&'a mut [T]> {
+        if self.len == 0 {
+            return None;
+        }
+        let k = if self.len < self.chunk_size { self.len } else { self.chunk_size };
+        let c = self.part(0, k);
+        self.ptr = unsafe { ptr_add(self.ptr, k) };
+        self.len -= k;
+        Some(c)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = n_chunks(self.len, self.chunk_size);
+        (n, Some(n))
+    }
+    fn count(self) -> usize {
+        n_chunks(self.len, self.chunk_size)
+    }
+    fn nth(&mut self, n: usize) -> Option<&'a mut [T]> {
+        match n < n_chunks(self.len, self.chunk_size) {
+            true => {
+                let start = n * self.chunk_size;
+                let rest = self.len - start;
+                let k = if rest < self.chunk_size { rest } else { self.chunk_size };
+                let c = self.part(start, k);
+                self.ptr = unsafe { ptr_add(self.ptr, start + k) };
+                self.len = rest - k;
+                Some(c)
+            }
+            false => {
+                self.len = 0;
+                None
+            }
+        }
+    }
+    fn last(self) -> Option<&'a mut [T]> {
+        if self.len == 0 {
+            return None;
+        }
+        let start = (self.len - 1) / self.chunk_size * self.chunk_size;
+        Some(self.part(start, self.len - start))
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for ChunksMut<'a, T> {
+    fn next_back(&mut self) -> Option<&'a mut [T]> {
+        if self.len == 0 {
+            return None;
+        }
+        let r = self.len % self.chunk_size;
+        let k = if r != 0 { r } else { self.chunk_size };
+        self.len -= k;
+        Some(self.part(self.len, k))
+    }
+    fn nth_back(&mut self, n: usize) -> Option<&'a mut [T]> {
+        let len = n_chunks(self.len, self.chunk_size);
+        if n >= len {
+            self.len = 0;
+            return None;
+        }
+        let start = (len - 1 - n) * self.chunk_size;
+        let rest = self.len - start;
+        let k = if rest < self.chunk_size { rest } else { self.chunk_size };
+        let c = self.part(start, k);
+        self.len = start;
+        Some(c)
+    }
+}
+
+impl<'a, T> ExactSizeIterator for ChunksMut<'a, T> {}
+
+/// `<[T]>::chunks_exact`'s: the last `len % chunk_size` items are the
+/// remainder, never a chunk.
+pub struct ChunksExact<'a, T> {
+    v: &'a [T],
+    rem: &'a [T],
+    chunk_size: usize,
+}
+
+impl<'a, T> ChunksExact<'a, T> {
+    pub fn remainder(&self) -> &'a [T] {
+        self.rem
+    }
+}
+
+impl<'a, T> Clone for ChunksExact<'a, T> {
+    fn clone(&self) -> ChunksExact<'a, T> {
+        ChunksExact { v: self.v, rem: self.rem, chunk_size: self.chunk_size }
+    }
+}
+
+impl<'a, T> Iterator for ChunksExact<'a, T> {
+    type Item = &'a [T];
+    fn __rsc_spec() -> u8 {
+        3
+    }
+    fn next(&mut self) -> Option<&'a [T]> {
+        let v = self.v;
+        if v.len() < self.chunk_size {
+            return None;
+        }
+        self.v = &v[self.chunk_size..];
+        Some(&v[..self.chunk_size])
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.v.len() / self.chunk_size;
+        (n, Some(n))
+    }
+    fn count(self) -> usize {
+        self.v.len() / self.chunk_size
+    }
+    fn nth(&mut self, n: usize) -> Option<&'a [T]> {
+        let v = self.v;
+        match n < v.len() / self.chunk_size {
+            true => {
+                self.v = &v[n * self.chunk_size..];
+                self.next()
+            }
+            false => {
+                self.v = &v[..0];
+                None
+            }
+        }
+    }
+    fn last(self) -> Option<&'a [T]> {
+        let mut s = self;
+        s.next_back()
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for ChunksExact<'a, T> {
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        let v = self.v;
+        if v.len() < self.chunk_size {
+            return None;
+        }
+        let at = v.len() - self.chunk_size;
+        self.v = &v[..at];
+        Some(&v[at..])
+    }
+    fn nth_back(&mut self, n: usize) -> Option<&'a [T]> {
+        let v = self.v;
+        let len = v.len() / self.chunk_size;
+        if n >= len {
+            self.v = &v[..0];
+            return None;
+        }
+        let start = (len - 1 - n) * self.chunk_size;
+        self.v = &v[..start];
+        Some(&v[start..start + self.chunk_size])
+    }
+}
+
+impl<'a, T> ExactSizeIterator for ChunksExact<'a, T> {}
+
+/// `<[T]>::rchunks`'s: chunks from the end; the short one is first.
+pub struct RChunks<'a, T> {
+    v: &'a [T],
+    chunk_size: usize,
+}
+
+impl<'a, T> Clone for RChunks<'a, T> {
+    fn clone(&self) -> RChunks<'a, T> {
+        RChunks { v: self.v, chunk_size: self.chunk_size }
+    }
+}
+
+impl<'a, T> Iterator for RChunks<'a, T> {
+    type Item = &'a [T];
+    fn __rsc_spec() -> u8 {
+        3
+    }
+    fn next(&mut self) -> Option<&'a [T]> {
+        let v = self.v;
+        if v.len() == 0 {
+            return None;
+        }
+        let k = if v.len() < self.chunk_size { v.len() } else { self.chunk_size };
+        let at = v.len() - k;
+        self.v = &v[..at];
+        Some(&v[at..])
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = n_chunks(self.v.len(), self.chunk_size);
+        (n, Some(n))
+    }
+    fn count(self) -> usize {
+        n_chunks(self.v.len(), self.chunk_size)
+    }
+    fn nth(&mut self, n: usize) -> Option<&'a [T]> {
+        let v = self.v;
+        match n < n_chunks(v.len(), self.chunk_size) {
+            true => {
+                let end = v.len() - n * self.chunk_size;
+                let start = if end > self.chunk_size { end - self.chunk_size } else { 0 };
+                self.v = &v[..start];
+                Some(&v[start..end])
+            }
+            false => {
+                self.v = &v[..0];
+                None
+            }
+        }
+    }
+    fn last(self) -> Option<&'a [T]> {
+        let v = self.v;
+        if v.len() == 0 {
+            return None;
+        }
+        let r = v.len() % self.chunk_size;
+        let end = if r == 0 { self.chunk_size } else { r };
+        Some(&v[..end])
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for RChunks<'a, T> {
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        let v = self.v;
+        if v.len() == 0 {
+            return None;
+        }
+        let r = v.len() % self.chunk_size;
+        let k = if r != 0 { r } else { self.chunk_size };
+        self.v = &v[k..];
+        Some(&v[..k])
+    }
+    fn nth_back(&mut self, n: usize) -> Option<&'a [T]> {
+        let v = self.v;
+        let len = n_chunks(v.len(), self.chunk_size);
+        if n >= len {
+            self.v = &v[..0];
+            return None;
+        }
+        let end = v.len() - (len - 1 - n) * self.chunk_size;
+        let start = if end > self.chunk_size { end - self.chunk_size } else { 0 };
+        self.v = &v[end..];
+        Some(&v[start..end])
+    }
+}
+
+impl<'a, T> ExactSizeIterator for RChunks<'a, T> {}
+
+/// `<[T]>::windows`'s.
+pub struct Windows<'a, T> {
+    v: &'a [T],
+    size: usize,
+}
+
+impl<'a, T> Clone for Windows<'a, T> {
+    fn clone(&self) -> Windows<'a, T> {
+        Windows { v: self.v, size: self.size }
+    }
+}
+
+impl<'a, T> Iterator for Windows<'a, T> {
+    type Item = &'a [T];
+    fn __rsc_spec() -> u8 {
+        3
+    }
+    fn next(&mut self) -> Option<&'a [T]> {
+        let v = self.v;
+        if self.size > v.len() {
+            return None;
+        }
+        self.v = &v[1..];
+        Some(&v[..self.size])
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = if self.size > self.v.len() { 0 } else { self.v.len() - self.size + 1 };
+        (n, Some(n))
+    }
+    fn count(self) -> usize {
+        if self.size > self.v.len() { 0 } else { self.v.len() - self.size + 1 }
+    }
+    fn nth(&mut self, n: usize) -> Option<&'a [T]> {
+        let v = self.v;
+        if n < v.len() && self.size <= v.len() - n {
+            self.v = &v[n + 1..];
+            return Some(&v[n..n + self.size]);
+        }
+        self.v = &v[..0];
+        None
+    }
+    fn last(self) -> Option<&'a [T]> {
+        let v = self.v;
+        if self.size > v.len() {
+            return None;
+        }
+        Some(&v[v.len() - self.size..])
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for Windows<'a, T> {
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        self.nth_back(0)
+    }
+    fn nth_back(&mut self, n: usize) -> Option<&'a [T]> {
+        let v = self.v;
+        if n <= v.len() && self.size <= v.len() - n {
+            let end = v.len() - n;
+            self.v = &v[..end - 1];
+            return Some(&v[end - self.size..end]);
+        }
+        self.v = &v[..0];
+        None
+    }
+}
+
+impl<'a, T> ExactSizeIterator for Windows<'a, T> {}
+
+/// G38: `[S].join(sep)`: a String for String and &str items (with a
+/// &str separator; a &String one too, as rustc infers it), a Vec<T> for
+/// Vec<T> and &[T] items (with a &T or a &[T] separator); alloc's exact
+/// capacities. One trait over the item type, as SliceConcatExt (two
+/// would be E0034 in rsc), its separator a type parameter (core's
+/// `Join<Separator>`).
+pub trait StrJoinExt<S> {
+    fn join<Sep>(&self, sep: Sep) -> <S as Joinable<Sep>>::Output
+    where
+        S: Joinable<Sep>;
+}
+
+impl<S> StrJoinExt<S> for [S] {
+    fn join<Sep>(&self, sep: Sep) -> <S as Joinable<Sep>>::Output
+    where
+        S: Joinable<Sep>,
+    {
+        S::__rsc_join(self, sep)
+    }
+}
+
+#[doc(hidden)]
+pub trait Joinable<Sep>: Sized {
+    type Output;
+    fn __rsc_join(v: &[Self], sep: Sep) -> Self::Output;
+}
+
+impl<'s> Joinable<&'s str> for String {
+    type Output = String;
+    fn __rsc_join(v: &[String], sep: &'s str) -> String {
+        join_strs(v, sep)
+    }
+}
+
+impl<'s> Joinable<&'s String> for String {
+    type Output = String;
+    fn __rsc_join(v: &[String], sep: &'s String) -> String {
+        join_strs(v, sep.as_str())
+    }
+}
+
+impl<'a, 's> Joinable<&'s str> for &'a str {
+    type Output = String;
+    fn __rsc_join(v: &[&'a str], sep: &'s str) -> String {
+        join_strs(v, sep)
+    }
+}
+
+impl<'a, 's> Joinable<&'s String> for &'a str {
+    type Output = String;
+    fn __rsc_join(v: &[&'a str], sep: &'s String) -> String {
+        join_strs(v, sep.as_str())
+    }
+}
+
+impl<'s, T: Clone> Joinable<&'s T> for Vec<T> {
+    type Output = Vec<T>;
+    fn __rsc_join(v: &[Vec<T>], sep: &'s T) -> Vec<T> {
+        join_slices(v, core_slice_of(sep))
+    }
+}
+
+impl<'s, T: Clone> Joinable<&'s [T]> for Vec<T> {
+    type Output = Vec<T>;
+    fn __rsc_join(v: &[Vec<T>], sep: &'s [T]) -> Vec<T> {
+        join_slices(v, sep)
+    }
+}
+
+impl<'a, 's, T: Clone> Joinable<&'s T> for &'a [T] {
+    type Output = Vec<T>;
+    fn __rsc_join(v: &[&'a [T]], sep: &'s T) -> Vec<T> {
+        join_slices(v, core_slice_of(sep))
+    }
+}
+
+impl<'a, 's, T: Clone> Joinable<&'s [T]> for &'a [T] {
+    type Output = Vec<T>;
+    fn __rsc_join(v: &[&'a [T]], sep: &'s [T]) -> Vec<T> {
+        join_slices(v, sep)
+    }
+}
+
+/// `x` as a one-item slice (core's `slice::from_ref`).
+fn core_slice_of<T>(x: &T) -> &[T] {
+    unsafe { slice_from_raw_parts(x as *const T, 1) }
+}
+
+/// alloc's str join: the exact length reserved first.
+fn join_strs<S: Borrow<str>>(v: &[S], sep: &str) -> String {
+    let n = v.len();
+    if n == 0 {
+        return String::new();
+    }
+    let mut len = sep.len() * (n - 1);
+    for x in v.iter() {
+        len += Borrow::<str>::borrow(x).len();
+    }
+    let mut out = String::with_capacity(len);
+    for i in 0..n {
+        if i > 0 {
+            out.push_str(sep);
+        }
+        out.push_str(Borrow::<str>::borrow(&v[i]));
+    }
+    out
+}
+
+/// alloc's slice join (by `&T` or `&[T]`): an empty Vec for no items,
+/// else the exact length reserved, each item cloned in order.
+fn join_slices<T: Clone, V: Borrow<[T]>>(v: &[V], sep: &[T]) -> Vec<T> {
+    let n = v.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut len = sep.len() * (n - 1);
+    for x in v.iter() {
+        len += Borrow::<[T]>::borrow(x).len();
+    }
+    let mut out = Vec::with_capacity(len);
+    for i in 0..n {
+        if i > 0 {
+            for e in sep.iter() {
+                out.push(e.clone());
+            }
+        }
+        for e in Borrow::<[T]>::borrow(&v[i]).iter() {
+            out.push(e.clone());
+        }
+    }
+    out
 }
 
 /// G38: `[S].concat()`: a String for String and &str items, a Vec<T> for
@@ -475,14 +1126,14 @@ pub trait Concatable: Sized {
 impl Concatable for String {
     type Output = String;
     fn __rsc_concat(v: &[String]) -> String {
-        StrJoinExt::join(v, "")
+        join_strs(v, "")
     }
 }
 
 impl<'a> Concatable for &'a str {
     type Output = String;
     fn __rsc_concat(v: &[&'a str]) -> String {
-        StrJoinExt::join(v, "")
+        join_strs(v, "")
     }
 }
 
@@ -589,6 +1240,30 @@ impl<T: PartialEq> SliceEqExt<T> for [T] {
 }
 
 /// `[T]` methods for `T: Ord`.
+/// G60's is_sorted, on PartialOrd (core's exact `<=` calls: a long slice
+/// is checked by chunks of 33, each chunk to its end).
+pub trait SlicePartialOrdExt<T> {
+    fn is_sorted(&self) -> bool;
+}
+
+impl<T: PartialOrd> SlicePartialOrdExt<T> for [T] {
+    fn is_sorted(&self) -> bool {
+        let n = self.len();
+        if n < 33 {
+            return SliceExt::windows(self, 2).all(|w: &[T]| w[0] <= w[1]);
+        }
+        let mut i = 0;
+        while i < n - 33 {
+            let chunk = &self[i..i + 33];
+            if !SliceExt::windows(chunk, 2).fold(true, |acc: bool, w: &[T]| acc & (w[0] <= w[1])) {
+                return false;
+            }
+            i += 32;
+        }
+        SliceExt::windows(&self[i..], 2).all(|w: &[T]| w[0] <= w[1])
+    }
+}
+
 pub trait SliceOrdExt<T> {
     fn sort(&mut self);
     fn sort_unstable(&mut self);

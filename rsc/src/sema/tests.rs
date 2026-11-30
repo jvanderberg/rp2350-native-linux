@@ -2047,8 +2047,8 @@ fn intrs_by_discriminant() {
         assert_eq!(k as usize, i, "{:?}", k);
         let last = match k {
             SizeOf | AlignOf | Forget | PtrRead | PtrWrite | PtrAdd | SliceFromRawParts | SliceFromRawPartsMut | StrFromUtf8Unchecked | CharFromU32Unchecked | Alloc | Realloc | Dealloc | PanicStr | PanicBounds | PanicUnwrapNone | PanicUnwrapErr | PanicUnwrapErrOk | PanicExpectErr => false,
-            Read | WriteFd | Open | Close | Unlink | StdinFill | StdinConsume | StdoutWrite | StdoutTryFlush | StderrWrite | ArgsLen | Arg => false,
-            Strerror => true,
+            Read | WriteFd | Open | Close | Unlink | StdinFill | StdinConsume | StdoutWrite | StdoutTryFlush | StderrWrite | ArgsLen | Arg | Strerror => false,
+            Getenv => true,
         };
         assert_eq!(last, i == INTRS.len() - 1, "{:?}", k);
     }
@@ -2740,4 +2740,19 @@ fn dyn_types() {
     assert_eq!(codes(&std::format!("{tr}trait T2 {{}}\nfn f(_: &(dyn Sh + T2)) {{}}\nfn main() {{}}")), ["E0225"]);
     assert_eq!(codes(&std::format!("{tr}fn main() {{ let _s: &dyn Sh = &R; }}")), ["E0277"]);
     assert_eq!(codes(&std::format!("{tr}fn f(_s: dyn Sh) {{}}\nfn main() {{}}")), ["E0277"]);
+}
+
+/// W2: std has no `str::to_uppercase`/`to_lowercase` (nor char's) until
+/// G65's Unicode tables land (rsc6/std-g65, after C's F0). An ASCII-only
+/// mapping printed "WöRLD" where rustc prints "WÖRLD", so the calls stay
+/// rejected (E0599) rather than answer wrongly; the ASCII forms stay.
+#[test]
+fn std_case_mapping_rejected_until_g65() {
+    assert_eq!(codes("fn main() { let _ = \"Wörld\".to_uppercase(); }"), ["E0599"]);
+    assert_eq!(codes("fn main() { let _ = \"ß\".to_lowercase(); }"), ["E0599"]);
+    assert_eq!(codes("fn main() { let s = String::from(\"Ab\"); let _ = s.to_uppercase(); }"), ["E0599"]);
+    assert_eq!(codes("fn main() { let _ = 'ö'.to_uppercase(); }"), ["E0599"]);
+    assert_eq!(codes("fn main() { let _ = 'Ö'.to_lowercase(); }"), ["E0599"]);
+    let ok = "fn main() { let _ = \"ab\".to_ascii_uppercase(); let _ = 'q'.to_ascii_uppercase(); let mut b = b'x'; b.make_ascii_uppercase(); let mut v = vec![b'a']; v.make_ascii_uppercase(); }";
+    assert_eq!(codes(ok), Vec::<String>::new());
 }

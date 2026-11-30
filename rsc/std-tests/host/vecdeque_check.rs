@@ -163,6 +163,37 @@ fn main() {
         }
         n += 3;
     }
+    // G111: the by-value iterator, from both ends, and what is left
+    // dropped in alloc's order
+    for k in 0..10u32 {
+        for ops in 0..64u32 {
+            let la = Rc::new(RefCell::new(Vec::new()));
+            let lb = Rc::new(RefCell::new(Vec::new()));
+            let mut a = SDeque::new();
+            let mut b = VecDeque::new();
+            for i in 0..k {
+                if i % 3 == 1 {
+                    a.push_front(D(i, la.clone()));
+                    b.push_front(D(i, lb.clone()));
+                } else {
+                    a.push_back(D(i, la.clone()));
+                    b.push_back(D(i, lb.clone()));
+                }
+            }
+            let mut ia = stdlite::iter::IntoIterator::into_iter(a);
+            let mut ib = b.into_iter();
+            for step in 0..3 {
+                let (x, y) = if (ops >> (2 * step)) & 1 == 0 { (o(ia.next()), ib.next()) } else { (o(SDe::next_back(&mut ia)), ib.next_back()) };
+                assert_eq!(x.map(|d| d.0), y.map(|d| d.0));
+                let (lo, hi) = SIter::size_hint(&ia);
+                assert_eq!((lo, o(hi)), ib.size_hint());
+            }
+            drop(ia);
+            drop(ib);
+            assert_eq!(*la.borrow(), *lb.borrow(), "into_iter drops {} {:x}", k, ops);
+            n += 1;
+        }
+    }
     println!("vecdeque_check: {} cases", n);
 }
 

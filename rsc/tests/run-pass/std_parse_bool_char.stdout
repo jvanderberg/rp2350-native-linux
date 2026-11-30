@@ -1,0 +1,14 @@
+"true" -> true
+"false" -> false
+"True" -> provided string was not `true` or `false` / ParseBoolError
+"" -> provided string was not `true` or `false` / ParseBoolError
+" true" -> provided string was not `true` or `false` / ParseBoolError
+"truex" -> provided string was not `true` or `false` / ParseBoolError
+"x" -> 'x' 120
+"" -> cannot parse char from empty string / ParseCharError { kind: EmptyString }
+"xy" -> too many characters in string / ParseCharError { kind: TooManyChars }
+"é" -> 'é' 233
+"😀" -> '😀' 128512
+"é!" -> too many characters in string / ParseCharError { kind: TooManyChars }
+true q [true, false, true]
+[    provided string was not `true` or `false`] [cannot pa] true

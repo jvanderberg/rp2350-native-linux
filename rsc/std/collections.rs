@@ -1364,4 +1364,53 @@ pub mod vec_deque {
             self.iter_mut()
         }
     }
+
+    /// G111: `VecDeque<T>`'s by-value iterator (core's: the deque itself,
+    /// popped from either end; what is left drops with it, as the deque
+    /// does).
+    pub struct IntoIter<T> {
+        inner: VecDeque<T>,
+    }
+
+    impl<T> Iterator for IntoIter<T> {
+        type Item = T;
+        fn __rsc_spec() -> u8 {
+            1
+        }
+        fn next(&mut self) -> Option<T> {
+            self.inner.pop_front()
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            let n = self.inner.len();
+            (n, Some(n))
+        }
+        fn count(self) -> usize {
+            self.inner.len()
+        }
+    }
+
+    impl<T> DoubleEndedIterator for IntoIter<T> {
+        fn next_back(&mut self) -> Option<T> {
+            self.inner.pop_back()
+        }
+    }
+
+    impl<T> ExactSizeIterator for IntoIter<T> {}
+
+    /// `IntoIter([a, b])`, as core's.
+    impl<T: fmt::Debug> fmt::Debug for IntoIter<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("IntoIter(")?;
+            fmt::Debug::fmt(&self.inner, f)?;
+            f.write_str(")")
+        }
+    }
+
+    impl<T> IntoIterator for VecDeque<T> {
+        type Item = T;
+        type IntoIter = IntoIter<T>;
+        fn into_iter(self) -> IntoIter<T> {
+            IntoIter { inner: self }
+        }
+    }
 }

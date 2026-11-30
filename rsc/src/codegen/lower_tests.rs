@@ -1513,10 +1513,14 @@ fn static_bad_shape() {
         let (unit, u32t) = (c.unit(), c.int(IntTy::U32));
         let a2 = c.tcx.intern(TyKind::Array(u32t, 2));
         let st = c.tuple(&[u32t, a2]);
-        c.tcx.add_data(DataDef::Static { ty: st, val });
+        let d = c.tcx.add_data(DataDef::Static { ty: st, val });
         let main = c.local_fn("main", &[], unit);
         let mut f = Fb::new(&c, main);
         let b = f.bb();
+        // referenced: only used data is emitted (and checked)
+        let rt = c.tcx.intern(TyKind::Ref(Mutbl::Not, st));
+        let l = f.tmp(rt);
+        f.set(b, pl(l), Rvalue::Use(Operand::Const(Const { ty: rt, kind: ConstKind::DataAddr(d) })));
         f.ret(b);
         f.finish(&mut c);
         c.entry(main);

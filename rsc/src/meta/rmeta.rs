@@ -92,7 +92,7 @@ const FOOT: &[u8; 4] = b"RSCM";
 /// The encoding's version: bump it with any change to what the writer
 /// puts in a section, a record or a blob (`meta::body` included), and
 /// update `meta::tests::format_pinned`.
-pub const FORMAT: u32 = 15;
+pub const FORMAT: u32 = 16;
 /// Header flag: this is std.
 pub const STD: u32 = 1;
 const HDR: usize = 24;
@@ -273,7 +273,7 @@ impl RmetaWriter {
                 }
                 7 => {
                     leb::u(o, tcx.data.len() as u64);
-                    for d in &tcx.data {
+                    for d in tcx.data.iter() {
                         put_data(o, d);
                     }
                 }
@@ -776,14 +776,16 @@ impl<P: Pread> Rmeta<P> {
     /// The files' line tables stay in the file too, read through `lines`.
     /// So are the strings (item 8): `strs`, from [`lazy_strings`].
     pub fn import_lazy(&mut self, tcx: &mut Tcx, sy: &mut Interner, lines: alloc::rc::Rc<dyn crate::ty::LazyLines>, strs: LazyStrings) -> R<(Remap, FnSum)> {
-        if !tcx.fns.is_empty() {
+        if !tcx.fns.is_empty() || !tcx.data.is_empty() {
             return Err(bad(Error::Corrupt));
         }
         self.import_with(tcx, sy, Some((lines, strs)))
     }
 
     /// `lazy`: the fns, the files' line tables and the strings are read on
-    /// demand.
+    /// demand. (`sy` is only the eager import's: the board's strings are
+    /// interned before, by [`lazy_strings`].)
+    #[cfg_attr(feature = "board", allow(unused_variables))]
     fn import_with(&mut self, tcx: &mut Tcx, sy: &mut Interner, lazy: Option<(alloc::rc::Rc<dyn crate::ty::LazyLines>, LazyStrings)>) -> R<(Remap, FnSum)> {
         let mut m = Remap::default();
         // each section is dropped once decoded: the next is read only then
@@ -926,10 +928,20 @@ impl<P: Pread> Rmeta<P> {
         for i in 0..n as u32 {
             m.data.push(DataId(d0 + i));
         }
-        for _ in 0..n {
-            let d = get_data(&mut r, &m)?;
-            tcx.data.push(d);
+        // lazy: each item is checked here, kept for `data_at` (an offset
+        // per DATA_GROUP items, then the end)
+        let mut data = Vec::new();
+        for i in 0..n {
+            if i % DATA_GROUP == 0 {
+                data.push(r.pos as u32);
+            }
+            let _d = get_data(&mut r, &m)?;
+            #[cfg(not(feature = "board"))]
+            if lazy.is_none() {
+                tcx.data.push(_d);
+            }
         }
+        data.push(r.pos as u32);
         drop(s);
         let s = self.section(Sec::Lang)?;
         let mut r = Rd::new(&s);
@@ -960,7 +972,7 @@ impl<P: Pread> Rmeta<P> {
         if generic.len() != self.nfns as usize || by_hash.len() != generic.len() {
             return Err(bad(Error::Corrupt));
         }
-        Ok((m, FnSum { generic, by_hash }))
+        Ok((m, FnSum { generic, by_hash, data }))
     }
 }
 
@@ -971,6 +983,21 @@ pub struct FnSum {
     pub generic: Vec<u8>,
     /// (symbol hash, fn), sorted
     pub by_hash: Vec<(u32, u32)>,
+    /// The data section's offset of every [`DATA_GROUP`]th item, then its
+    /// end (read a group with [`data_at`])
+    pub data: Vec<u32>,
+}
+
+/// Data items per offset in [`FnSum::data`].
+pub const DATA_GROUP: usize = 16;
+
+/// Item `k` of a data group's bytes.
+pub fn data_at(b: &[u8], k: usize, m: &Remap) -> R<DataDef> {
+    let mut r = Rd::new(b);
+    for _ in 0..k {
+        get_data(&mut r, m)?;
+    }
+    get_data(&mut r, m)
 }
 
 /// A file's line starts, from their count and deltas.

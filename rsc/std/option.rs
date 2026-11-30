@@ -229,6 +229,16 @@ impl<T: DerefMut> Option<T> {
     }
 }
 
+/// G56: `Option<Option<T>>::flatten`, as core's.
+impl<T> Option<Option<T>> {
+    pub fn flatten(self) -> Option<T> {
+        match self {
+            Some(inner) => inner,
+            None => None,
+        }
+    }
+}
+
 impl<T: Default> Option<T> {
     /// The value, or `T::default()` for None.
     pub fn unwrap_or_default(self) -> T {

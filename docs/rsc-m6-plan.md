@@ -228,7 +228,7 @@ EINTR. The board's libc and the oracle's target
 |---|---|
 | `int32_t rs_read(int32_t fd, uint8_t *p, size_t n)` | bytes read; 0 at EOF |
 | `int32_t rs_write_fd(int32_t fd, const uint8_t *p, size_t n)` | writes all n bytes; returns n |
-| `int32_t rs_open(const uint8_t *path, size_t len, uint32_t mode)` | fd. mode 0 is read (`File::open`); 1 is write, create and truncate (`File::create`); 2 is write, create and append. Files get permissions 0666 and O_CLOEXEC. path has no NUL and isn't NUL-terminated, at any length |
+| `int32_t rs_open(const uint8_t *path, size_t len, uint32_t mode)` | fd. mode 0 is read (`File::open`); 1 is write, create and truncate (`File::create`); 2 is write, create and append. Or (amended 2026-11-29, for `OpenOptions`) `0x100 \| bits`, one bit per OpenOptions field: read 1, write 2, append 4, truncate 8, create 16, create_new 32, mapped to open(2) flags as std's unix fs.rs does (`get_access_mode`, `get_creation_mode`). A combination std rejects (no access mode; truncate, create or create_new without write or append; truncate with append but not create_new) gives -EINVAL, as does any other mode; std raises its own InvalidInput error for these before calling, so this is a backstop. Files get permissions 0666 and O_CLOEXEC. path has no NUL and isn't NUL-terminated, at any length |
 | `int32_t rs_close(int32_t fd)` | 0 |
 | `int32_t rs_unlink(const uint8_t *path, size_t len)` | 0 |
 | `const uint8_t *rs_stdin_fill(size_t *len)` | BufRead::fill_buf for stdin: the buffered bytes, refilling the buffer (at least 1 KiB) when it's empty. `*len` is 0 at EOF. On an error it returns NULL with `*len` set to the errno |
@@ -239,6 +239,7 @@ EINTR. The board's libc and the oracle's target
 | `uint32_t rs_args_len(void)` | already exists |
 | `const uint8_t *rs_arg(uint32_t i, size_t *len)` | argv[i]. This **replaces** the current `uint64_t rs_arg(uint32_t)`, which nothing in the compiler calls. C updates runtime/tests to match |
 | `const uint8_t *rs_strerror(int32_t code, size_t *len)` | musl's strerror text |
+| `intptr_t rs_getenv(const uint8_t *name, size_t len, const uint8_t **out)` | (amended 2026-11-29, for `env::var` and `var_os`) the value's length, with `*out` its bytes (environ's, not NUL-terminated for the caller); **-1 when unset**, which is not an error and so the one exception to the -errno convention. A name that is empty or holds `=` or a NUL is unset. In its own object, runtime/env.c, so only programs that read the environment link getenv |
 
 **3.5.2 Intrinsics (S, src/sema/stdsrc.rs and rt.rs).** These are added
 to the end of `INTRINSICS`, in this order, so existing indexes don't move.
@@ -259,6 +260,7 @@ pub unsafe fn rs_stderr_write(p: *const u8, n: usize) -> i32 { loop {} }
 pub fn rs_args_len() -> usize { loop {} }
 pub unsafe fn rs_arg(i: usize, len: *mut usize) -> *const u8 { loop {} }
 pub unsafe fn rs_strerror(code: i32, len: *mut usize) -> *const u8 { loop {} }
+pub unsafe fn rs_getenv(name: *const u8, len: usize, out: *mut *const u8) -> isize { loop {} }
 ```
 
 L adds host versions of the same functions to std/host/intrinsics.rs,
@@ -439,6 +441,86 @@ needs. It stays valid Rust, so the same source builds with rustc and libc.
 - **Tests:** run-pass `ffi_*` calls libc's own functions (`abs`, `strlen`
   over a `*const u8`, `getpid` as a value only), so the oracle needs no
   helper. The driver test links a `.c`.
+
+### 3.9 Minimal const generics (G3: S; B and C audit) (frozen 2026-11-29, after B's and C's audits)
+
+Added so that std can write `impl<T, const N: usize> Tr for [T; N]`:
+`Vec/VecDeque/HashMap/BTreeMap::from([..])`, `Hash` for arrays,
+`Vec<T> == [T; N]` (G76) and `[[T; N]].concat()`.
+- **In scope:** `const N: usize` parameters on impls, with N used only as an
+  array length in types (`[T; N]`). Everything else with N is "unsupported":
+  N as a value, const expressions (`[T; N + 1]`), const-generic fns and
+  structs, explicit `::<3>` arguments and defaults. std's impls use
+  `a.len()` or iteration, never N.
+- **The encoding (ty.rs, S, one-time OK):** no new TyKind and no FORMAT
+  bump. A const param takes a generic slot like a type param. `[T; N]` in a
+  generic signature is `Array(T, LENP + i)`, with LENP a reserved high u32
+  marker and i the param's slot. A concrete N is bound as a carrier
+  `Array(!, n)` in that slot, and `subst` of `Array(x, LENP + i)` reads
+  args[i]'s length. `match_ty`/`impl_at` bind const params by matching,
+  before any infer vars are made (an array length is never an infer var).
+- **The invariant (everyone):** a marker length never reaches layout or
+  codegen; mono substitutes it first. std.rmeta carries markers as they are
+  in generic signatures and bodies (a length is a LEB u32, so they
+  round-trip), so user crates can mono them. The assert is in `Tcx::subst`'s
+  Array arm (S): `args[i]` must be a carrier `Array(!, n)` with `n < LENP`.
+  C adds `debug_assert!(n < LENP)` in layout's Array arm as a backstop. Inside a
+  generic body, the IR build must not fold a marker length (`len_of`,
+  bounds checks, `for` over an array, index folding); it uses
+  `Rvalue::Len`, which codegen sizes after mono. Symbols differ per N
+  through the carrier.
+- **Audit results (B, C):**
+  - Sema rejects, as "unsupported", any by-value array pattern or slice
+    pattern on a `[T; N]` with a marker length (`let [a, ..] = arr`): drop
+    elaboration would unroll a partial move over N elements, and validate
+    checks ConstIndex lengths. rustc rejects slice patterns there too
+    (E0730). std's impls iterate instead.
+  - B adds a backstop at elab.rs's partly-moved-array arm (`n >= LENP`
+    gives the existing "elaboration incomplete" error; ~30 B).
+  - ir/validate.rs's `substs_to` (debug builds only, 0 B): an Array length
+    matches a marker when `args[k - LENP]` is a carrier with that length
+    (S, with G3). Its Subslice and Repeat checks need nothing.
+  - Nothing else in borrowck, codegen or rmeta reads a pre-mono length.
+    Instances are keyed by `(f, args)`, so `[T; 3]` and `[T; 4]` get their
+    own symbols; a carrier laid out by mistake is a ZST.
+- **Known limits:** two-way inference through a const param is E0282 (a
+  false reject, rare in std-style impls). Overlap between `impl for [T; N]`
+  and `impl for [u8; 4]` isn't checked (a missed error).
+- **Budget:** S 2.3 KB (estimate 2.0–2.8 KB), check-in over 2.8 KB.
+
+### 3.10 Niche layout (G57: C; S's two lang lines) (frozen 2026-11-29)
+
+Added because rsc laid out every enum with a tag, so `size_of::<Option<&T>>()`
+and friends printed rustc-different values (a silent wrong output).
+- **Lang items (ty.rs, beside `boxed`):** `vec: Option<AdtId>` and
+  `rc: Option<AdtId>`, std's `Vec<T>` and `Rc<T>`, whose field 0 (a raw
+  pointer) is never null. std-lite keeps that invariant: rs_alloc and
+  rs_realloc never return null (a zero-sized block is `align`; OOM aborts),
+  and nothing writes a null into those fields. Sema sets them when it
+  collects std (collect.rs's lang loop: `vec` sets both `vec` and the
+  existing item, and a new `(b"rc", b"Rc")` arm); a library's come from its
+  .rmeta lang section. None without std (then no niche for them).
+- **Where a niche comes from:** the invalid values of one scalar: 0 for a
+  reference, a fn pointer, the data word of `&[T]`/`&str`/`&dyn`, and field
+  0 of Box, Vec and Rc; 2..=255 for bool; 0x110000.. for char; tag values
+  n.. of a tagged enum with discriminants 0..n−1; and what's left of the
+  niche of an enum that is itself niche-laid-out. A struct, tuple, closure
+  environment or non-empty array carries its fields' largest niche.
+- **When an enum uses one:** implicit discriminants (0..n−1), exactly one
+  variant with non-ZST fields (the dataful one), and the other variants'
+  indices first..=last fit in that variant's largest niche. Then the enum is
+  the dataful variant's layout, with no tag. Variant v is stored as
+  `start + (v − first)` at the niche's offset and size; reading back,
+  `rel = x − start` (mod 2^bits) gives `first + rel` if `rel ≤ last − first`,
+  else the dataful variant. Otherwise the enum keeps a tag, as before.
+- **Checks:** rustc's 32-bit sizes: Option<&T>, Option<Box<T>> and
+  Option<fn()> 4; Option<bool> 1; Option<char> 4; Option<Option<bool>> 1;
+  Option<Ordering> 1; Option<Vec<T>> and Option<String> 12;
+  `enum { A(Box<i32>), B }` 4. Run-pass `cg_niche_*`, against the oracle.
+- **std.rmeta:** the lang section gains the two slots: FORMAT 15. S's G14
+  (std consts) moves to FORMAT 16.
+- **Budget:** C ~1.2 KB (0.9–1.5 KB). C has a one-time OK for the
+  collect.rs lines (~4), so G57 lands in one commit.
 
 ## 4. Budgets (board text)
 
