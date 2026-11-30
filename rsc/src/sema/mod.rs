@@ -934,6 +934,9 @@ pub struct Sema {
     /// The depth of the instance being built (0: none).
     pub inst_depth: u32,
     pub inst_overflow: bool,
+    /// An instance's constant call (mono's `const_call`) waits on a std
+    /// body not checked yet: the instance is built once it is.
+    pub inst_wait: bool,
     /// Instance bodies built.
     pub instances_built: u32,
     pub traits: Vec<traits::TraitInfo>,
@@ -1066,6 +1069,7 @@ impl Sema {
             inst_queue: Vec::new(),
             inst_depth: 0,
             inst_overflow: false,
+            inst_wait: false,
             instances_built: 0,
             traits: Vec::new(),
             impls: Impls::default(),
@@ -1822,6 +1826,8 @@ impl Sema {
             crate::ir::build::finish_synthesized_fns(self, sink);
         }
         self.flush_all(sink);
+        // (std bodies that instances built last wait on)
+        self.check_queued(sink);
         // a std FnInfo decoded on demand that could not be read: a
         // placeholder was used
         if self.fninfo.load_failed() || self.impls.load_failed() || self.scopes.load_failed() {

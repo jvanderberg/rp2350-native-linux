@@ -3,27 +3,23 @@
 # the block's high-water), HEAP rsc's heap peak. HEAP may grow by SLACK (16)
 # at most (PEAK is path-dependent: memcheck.sh's header).
 # memcheck.sh --bless rewrites this file.
-many_blocks 4732 3404
-ord_traits 2576 1168
-real_adventure 2684 1436
-real_aoc_bits 2660 1200
-real_aoc_maze 2580 1172
-real_asteroids 2580 1216
-real_bst 2576 1180
-real_cal 2588 1156
-real_calc 2636 1144
-real_heap_dijkstra 2684 1400
-real_huffman 2684 1348
-real_ini_parse 2648 1208
-real_json 2684 1252
-real_ledger 2684 1304
-real_traits_math 2684 1548
-real_wa_csv_sum 2652 1260
-real_wa_event_sim 2684 1276
-real_wa_hexdump 2684 1472
-std_btree 2684 1700
-std_hashset_ops 2684 1224
-std_iter_adapters 2684 1388
-std_iter_closures 2672 1224
-std_iter_flatten_cmp 2652 1192
-std_restored_gaps 2684 1288
+many_blocks 4736 3404
+ord_traits 2580 1168
+real_adventure 2688 1416
+real_aoc_bits 2628 1188
+real_asteroids 2688 1212
+real_heap_dijkstra 2688 1288
+real_huffman 2688 1284
+real_ini_parse 2676 1192
+real_json 2688 1248
+real_ledger 2688 1300
+real_traits_math 2688 1476
+real_wa_csv_sum 2676 1176
+real_wa_event_sim 2620 1248
+real_wa_hexdump 2688 1464
+std_btree 3712 1680
+std_hashset_ops 2604 1180
+std_iter_adapters 2688 1360
+std_iter_closures 2676 1220
+std_iter_flatten_cmp 2656 1176
+std_restored_gaps 2688 1252
