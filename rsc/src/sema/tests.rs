@@ -172,6 +172,23 @@ fn rs_user_main() -> i32 {
     assert_eq!(got, want, "got:\n{}", got);
 }
 
+/// G3 (plan 3.9): what an impl's `const N: usize` doesn't cover says so,
+/// and a signature's `[T; N]` prints as rustc writes it.
+#[test]
+fn const_generic_limits() {
+    for (src, what) in [
+        ("trait L { fn l(&self) -> usize; } impl<T, const N: usize> L for [T; N] { fn l(&self) -> usize { N } } fn main() {}", "a const generic parameter as a value"),
+        ("trait L { fn l(&self) -> u8; } impl<const N: usize> L for [u8; N] { fn l(&self) -> u8 { let [a, ..] = *self; a } } fn main() {}", "an array pattern on a const generic length"),
+        ("fn f<const N: usize>(a: [u8; N]) -> u8 { a[0] } fn main() {}", "a const generic parameter"),
+        ("trait L {} impl<const N: u8> L for [u8; 3] {} fn main() {}", "other than `const N: usize`"),
+    ] {
+        let (_, d) = run(src);
+        assert!(show(&d).contains(what) && show(&d).contains("not supported"), "{src}:\n{}", show(&d));
+    }
+    let (_, d) = run("trait L { fn l(&self); } impl<const N: usize> L for [u8; N] { fn l(&self) {} } fn main() { [1i32; 2].l(); }");
+    assert!(show(&d).contains("E0599"), "{}", show(&d));
+}
+
 /// G120: an impl whose bound fails at the known trait arguments is no
 /// candidate for a projection (core's blanket TryFrom beside `i8:
 /// TryFrom<u8>`; a user crate can't write the pair, rustc's E0119).

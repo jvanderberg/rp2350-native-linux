@@ -1039,6 +1039,21 @@ impl Sema {
                         self.unsupported(file, gp.sp, "a default for a type parameter");
                     }
                 }
+                // an impl's `const N: usize` (plan 3.9): a slot of its own;
+                // `N` (a value name) is its length marker in a type
+                GenericParamKind::Const(ct, default) if self.const_ok => {
+                    if sc == parent {
+                        let m = self.module_of(parent);
+                        sc = self.new_scope(Some(parent), m);
+                    }
+                    let idx = base + names.len() as u32;
+                    let t = self.ty(TyKind::Param(idx));
+                    self.define(sc, gp.name, Ns::Value, Def::Prim(t), file, gp.sp);
+                    names.push((gp.name, idx));
+                    if default.is_some() || self.resolve_ty(ast, ct, sc, self_ty, file, None) != self.p.usize_ {
+                        self.unsupported(file, gp.sp, "a const generic parameter other than `const N: usize`");
+                    }
+                }
                 GenericParamKind::Const(..) => self.unsupported(file, gp.sp, "a const generic parameter"),
                 GenericParamKind::Lifetime(_) => {}
             }
@@ -1061,9 +1076,13 @@ impl Sema {
         let mut out = Vec::new();
         // the written parameters, then the bounds' associated types, each
         // named once its bound is (`I: Iterator, F: FnMut(I::Item)`)
-        let mut n = ast.list(gs.params).iter().filter(|gp| matches!(gp.kind, GenericParamKind::Type(..))).count() as u32;
+        let mut n = ast.list(gs.params).iter().filter(|gp| !matches!(gp.kind, GenericParamKind::Lifetime(_))).count() as u32;
         let mut k = 0u32;
         for gp in ast.list(gs.params) {
+            // (a const parameter's slot: plan 3.9)
+            if let GenericParamKind::Const(..) = gp.kind {
+                k += 1;
+            }
             if let GenericParamKind::Type(bounds, _) = gp.kind {
                 let t = self.ty(TyKind::Param(base + k));
                 let from = out.len();
@@ -1188,6 +1207,19 @@ impl Sema {
             break;
         }
         (tr, k, self.assoc_owner(b, k0))
+    }
+
+    /// Expression `e` as a const parameter (plan 3.9): its slot.
+    pub fn const_param(&self, ast: &Ast, e: crate::syntax::ast::ExprId, scope: ScopeId) -> Option<u32> {
+        let crate::syntax::ast::ExprKind::Path(p) = ast[e].kind else { return None };
+        let [s] = ast.list(ast[p].segs) else { return None };
+        match self.lookup(scope, s.name, Ns::Value) {
+            Some(Def::Prim(t)) if s.args.is_none() && ast[p].qself.is_none() => match *self.kind(t) {
+                TyKind::Param(i) => Some(i),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// `T::Name` (ast type `t`) as a parameter's associated type, if it is one.
@@ -2048,7 +2080,9 @@ impl Sema {
             self.unsupported(file, item.sp, "a negative impl");
             return;
         }
+        self.const_ok = true;
         let (mut isc, k, icopy, ibounds) = self.type_params(ast, im.generics, sc, 0, None, true, file);
+        self.const_ok = false;
         let self_ty = self.resolve_ty(ast, im.self_ty, isc, None, file, None);
         if matches!(self.kind(self_ty), TyKind::Dyn(..)) {
             self.unsupported(file, item.sp, "this use of a `dyn`");
@@ -2339,7 +2373,9 @@ impl Sema {
             return;
         }
         // `impl<T> Pair<T>`: the impl's type parameters, Param(0..k)
+        self.const_ok = true;
         let (sc, k, icopy, ibounds) = self.type_params(ast, im.generics, sc, 0, None, true, file);
+        self.const_ok = false;
         let self_ty = self.resolve_ty(ast, im.self_ty, sc, None, file, None);
         let adt = match *self.kind(self_ty) {
             TyKind::Adt(a, _) => a,
@@ -2690,6 +2726,10 @@ impl Sema {
             }
             ast::TyKind::Array(x, n) => {
                 let x = self.resolve_ty(ast, x, scope, self_ty, file, inf);
+                // `[T; N]`, N an impl's const parameter: its marker
+                if let Some(i) = self.const_param(ast, n, scope) {
+                    return self.ty(TyKind::Array(x, crate::ty::LENP + i));
+                }
                 let len = match self.eval_in(ast, n, scope, self_ty, file, self.p.usize_) {
                     Some(CVal::Int(v)) if (0..=u32::MAX as i128).contains(&v) => v as u32,
                     _ => 0,

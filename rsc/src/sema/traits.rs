@@ -61,9 +61,22 @@ pub fn has_hole(tcx: &Tcx, t: TyId) -> bool {
 pub fn any_param(tcx: &Tcx, t: TyId, f: &dyn Fn(u32) -> bool) -> bool {
     match tcx.kind(t) {
         TyKind::Param(n) => f(*n),
+        // (a marker length: const parameter n - LENP's, plan 3.9)
+        TyKind::Array(x, n) if *n >= crate::ty::LENP => f(*n - crate::ty::LENP) || any_param(tcx, *x, f),
         TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Slice(x) | TyKind::Array(x, _) => any_param(tcx, *x, f),
         TyKind::Adt(_, xs) | TyKind::Tuple(xs) | TyKind::FnDef(_, xs) | TyKind::Closure(_, xs) => xs.iter().any(|&x| any_param(tcx, x, f)),
         TyKind::FnPtr(xs, r) => any_param(tcx, *r, f) || xs.iter().any(|&x| any_param(tcx, x, f)),
+        _ => false,
+    }
+}
+
+/// Whether `t` has the length of a const parameter in `open` (bit i:
+/// parameter i; plan 3.9).
+pub fn any_marker(tcx: &Tcx, t: TyId, open: u64) -> bool {
+    match tcx.kind(t) {
+        TyKind::Array(x, n) => n.checked_sub(crate::ty::LENP).is_some_and(|i| i < 64 && open >> i & 1 != 0) || any_marker(tcx, *x, open),
+        TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Slice(x) => any_marker(tcx, *x, open),
+        TyKind::Adt(_, xs) | TyKind::Tuple(xs) => xs.iter().any(|&x| any_marker(tcx, x, open)),
         _ => false,
     }
 }
@@ -181,7 +194,21 @@ pub fn match_ty(tcx: &Tcx, pat: TyId, t: TyId, binds: &mut [Option<TyId>]) -> bo
     }
     match (tcx.kind(pat), tcx.kind(t)) {
         (TyKind::Ref(m, x), TyKind::Ref(n, y)) | (TyKind::RawPtr(m, x), TyKind::RawPtr(n, y)) => m == n && match_ty(tcx, *x, *y, binds),
-        (TyKind::Array(x, n), TyKind::Array(y, k)) => n == k && match_ty(tcx, *x, *y, binds),
+        (TyKind::Array(x, n), TyKind::Array(y, k)) => {
+            // const parameter i (plan 3.9): bound to the matched array, its
+            // carrier (match_ty can't intern a canonical one)
+            let same = match n.checked_sub(crate::ty::LENP).map(|i| i as usize).filter(|&i| i < binds.len()) {
+                Some(i) => match binds[i] {
+                    Some(c) => matches!(tcx.kind(c), TyKind::Array(_, m) if m == k),
+                    None => {
+                        binds[i] = Some(t);
+                        true
+                    }
+                },
+                None => n == k,
+            };
+            same && match_ty(tcx, *x, *y, binds)
+        }
         (TyKind::Slice(x), TyKind::Slice(y)) => match_ty(tcx, *x, *y, binds),
         (TyKind::Tuple(xs), TyKind::Tuple(ys)) => xs.len() == ys.len() && match_all(tcx, &xs.clone(), &ys.clone(), binds),
         (TyKind::Adt(a, xs), TyKind::Adt(b, ys)) => a == b && match_all(tcx, &xs.clone(), &ys.clone(), binds),

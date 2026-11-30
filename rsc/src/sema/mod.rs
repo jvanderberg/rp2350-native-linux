@@ -639,6 +639,8 @@ pub struct Sema {
     pub adt_bounds: Vec<(AdtId, Vec<traits::Bound>)>,
     /// Collecting structs' and enums' fields: `T::Item` is unsupported.
     pub in_adt: bool,
+    /// Collecting an impl's parameters: `const N: usize` is one (plan 3.9).
+    pub const_ok: bool,
     /// The `impl Trait` parameter types of the fn header being collected.
     pub impl_params: Vec<(crate::syntax::ast::TyId, TyId)>,
     /// The body's obligations on closures not analyzed yet (typeck's
@@ -813,6 +815,7 @@ impl Sema {
             aliases: Vec::new(),
             adt_bounds: Vec::new(),
             in_adt: false,
+            const_ok: false,
             iter_lang: [None; 5],
             hash_lang: [None; 2],
             io_lang: [None; 3],
@@ -1321,7 +1324,11 @@ impl Sema {
                 out.push('[');
                 self.ty_str_into(*x, out);
                 out.push_str("; ");
-                out.push_str(&num(*n as u64));
+                // (a const parameter's: plan 3.9)
+                out.push_str(if *n >= crate::ty::LENP { "N" } else { "" });
+                if *n < crate::ty::LENP {
+                    out.push_str(&num(*n as u64));
+                }
                 out.push(']');
             }
             TyKind::Slice(x) => {

@@ -79,6 +79,10 @@ pub enum Mutbl {
     Mut,
 }
 
+/// An array length at or above this is const parameter `n - LENP`'s
+/// (plan 3.9): bound as a carrier `[_; n]` in that parameter's slot.
+pub const LENP: u32 = 0xFFFF_0000;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TyKind {
     Bool,
@@ -93,6 +97,8 @@ pub enum TyKind {
     Tuple(Vec<TyId>),
     Ref(Mutbl, TyId),
     RawPtr(Mutbl, TyId),
+    /// `[T; n]`; n `LENP + i` in a generic signature or body: const
+    /// parameter i's length (plan 3.9), never seen by layout or codegen
     Array(TyId, u32),
     /// `[T]`: unsized; appears behind `Ref`/`RawPtr`.
     Slice(TyId),
@@ -791,7 +797,20 @@ impl Tcx {
             TyKind::Tuple(ts) => TyKind::Tuple(self.subst_all(&ts, args)),
             TyKind::Ref(m, x) => TyKind::Ref(m, self.subst(x, args)),
             TyKind::RawPtr(m, x) => TyKind::RawPtr(m, self.subst(x, args)),
-            TyKind::Array(x, n) => TyKind::Array(self.subst(x, args), n),
+            TyKind::Array(x, n) => {
+                let n = match (n.checked_sub(LENP).and_then(|i| args.get(i as usize)).filter(|c| (c.0 as usize) < self.tys.len()).map(|&c| self.kind(c)), n) {
+                    // a const parameter's carrier, `[_; n]` (n a marker
+                    // in a generic caller), or a parameter of its own; a
+                    // typeck variable (its array not yet known) keeps n
+                    (Some(&TyKind::Array(_, m)), _) => m,
+                    (Some(&TyKind::Param(j)), _) => LENP + j,
+                    (c, n) => {
+                        debug_assert!(c.is_none(), "a const parameter's argument is no carrier");
+                        n
+                    }
+                };
+                TyKind::Array(self.subst(x, args), n)
+            }
             TyKind::Slice(x) => TyKind::Slice(self.subst(x, args)),
             TyKind::Adt(a, ts) => TyKind::Adt(a, self.subst_all(&ts, args)),
             TyKind::FnDef(f, ts) => TyKind::FnDef(f, self.subst_all(&ts, args)),
