@@ -37,13 +37,17 @@ borrowck sides. Changes at the freeze, beyond S's draft:
   Those pointers are C's `Pair`: data, then vtable.
 - Bare `Trait` in a type position (2015 style) is "unsupported", and
   `impl Trait for dyn Other` is "unsupported".
-- Printing is `dyn Tr<A, Item = B>`, as rustc prints it.
+- Printing is `dyn Tr`, without the arguments (amended at S's 3.4 trim,
+  2026-11-29: diagnostics text only; rustc prints `dyn Tr<A, Item = B>`).
+  `dyn 'a` alone (E0224) is not diagnosed: a missed error.
 
 ## 3.4.2 Object safety (E0038)
 
 A trait can be a `dyn` only when all of these hold, rustc's rules
 restricted to what rsc has:
-- no supertrait is `Sized` (an explicit `trait T: Sized`);
+- no supertrait is `Sized` (an explicit `trait T: Sized`). Not checked
+  in M6 (amended at S's 3.4 trim, 2026-11-29): a missed error, listed in
+  the README;
 - every method either has a `where Self: Sized` bound, or:
   - has a receiver: `&self`, `&mut self`, `self`, or `self: Box<Self>`;
   - has no type parameters of its own (lifetimes are fine);
@@ -61,11 +65,12 @@ M6 (3.4.6).
 
 - The layout is plan 3.4's: `{drop, size, align, m0, m1, …}`, four bytes
   each, in `.rodata`.
-- The methods are the trait's methods and all its supertraits', in this
-  order: a depth-first walk of the supertrait list as written, each trait
-  after its own supertraits, each trait once (a diamond's shared trait is
-  visited at its first appearance), and each trait's methods in
-  declaration order. This is rustc's order for single inheritance.
+- The methods are the trait's methods and all its supertraits', in the
+  order of sema's `bound_closure` over the trait (each trait once), each
+  trait's methods in declaration order. Amended at S's 3.4 trim
+  (2026-11-29): this replaced a depth-first walk (rustc's order) to share
+  code. The order is internal: vtables are local per object (3.4.5), and
+  tables and calls take their slots from the same function.
 - Every method gets a slot, dispatchable or not, so slot k is the method's
   position in that list. A method that can't be called through a vtable
   (`where Self: Sized`, by-value `self`) has a `None` slot, which codegen
@@ -227,6 +232,20 @@ estimate:
 | `Callee::Virtual` in the builder and mono, `ConstKind::Vtable` in mono | about 500 B |
 | `Box<dyn Fn*>` calls | about 300 B |
 | region slot for borrowck | about 200 B |
+
+**Actual (S, e26db283): +7,240 B**, against 4.5 KB, accepted 2026-11-29
+after two trim rounds (+7,952 first; −712 by folding duplicate paths,
+sharing the FatPtr build, `bound_closure` for the slot order, plain
+`dyn Tr` printing, and two missed errors: E0224 and `trait T: Sized`).
+The estimate missed:
+- E0038's deferral (finish_items: the sized-supertrait scan, dyn-by-value
+  E0277, object safety checked after collection);
+- the `Box<dyn>` path through `into_raw` (dyn_unsize, ~900 B);
+- the two-phase, deref-aware coercion (dyn_coerce, ~700 B), which avoids
+  false rejects;
+- region slots in three walkers (lt_walk, fresh_regions, vt_walk).
+The dyn-by-value E0277 stays: without it the program fails in codegen with
+no span. B's part was +496 B (31dc49d5), C's +976 B (6defa9fa).
 
 ## 3.4.12 Tests
 
