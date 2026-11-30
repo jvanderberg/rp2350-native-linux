@@ -2696,7 +2696,9 @@ fn cfg_arch() -> &'static str {
             k = iv()
             f = ctx.fresh("df")
             op = self.pick(["x.wrapping_mul(%s).wrapping_add(3)", "x.wrapping_sub(%s)", "(x ^ %s) & 0xff", "if x > %s { x } else { -x }"]) % k
-            out.append("%slet %s: Box<dyn Fn(i64) -> i64> = Box::new(move |x: i64| %s);" % (pad, f, op))
+            # known bug dyn-fn-closure-infer: rsc doesn't type x from the dyn Fn signature
+            xa = "x" if self.known_triggers and self.chance(0.5) else "x: i64"
+            out.append("%slet %s: Box<dyn Fn(i64) -> i64> = Box::new(move |%s| %s);" % (pad, f, xa, op))
             out.append('%sprintln!("%s df {} {} {}", dy_apply(&*%s, %s), dy_apply(&|x| x - %s, %s), dy_adder(%s)(%s));' % (
                 pad, fname, f, iv(), k, iv(), iv(), iv()))
             if self.chance(0.5):
