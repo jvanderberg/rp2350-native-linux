@@ -497,6 +497,112 @@ impl core::ops::IndexMut<usize> for Infos {
     }
 }
 
+/// Decodes an imported library's impl header (std.rmeta's sema section).
+pub trait LazyImpls {
+    /// The `k`th impl of the group at `off`, `len` bytes. A read error
+    /// gives a placeholder and makes [`failed`](LazyImpls::failed) true.
+    fn load(&self, off: u32, len: u32, k: u32) -> traits::ImplInfo;
+    fn failed(&self) -> bool;
+}
+
+/// `Sema::impls`, by impl index: a `Vec<ImplInfo>`'s indexing, `len`,
+/// `push` and `iter`, with the library's impls (indices `0..lib`, std's
+/// ~800) decoded on first access but for their heads, `(tr, self_ty,
+/// generics)`, which are kept for all: the sites that look for an impl
+/// filter by them first, so only candidates decode (lazy impls; ~136 KB of
+/// eager headers before). Indices are stable: `Sel::Impl(i)`.
+#[derive(Default)]
+pub struct Impls {
+    heads: Vec<(u32, TyId, u32)>,
+    lib: crate::util::LazySlots<traits::ImplInfo>,
+    /// The offset of every [`INFO_GROUP`]th library impl's record in the
+    /// section, then the end
+    ix: Vec<u32>,
+    own: Vec<traits::ImplInfo>,
+    src: Option<alloc::rc::Rc<dyn LazyImpls>>,
+}
+
+impl Impls {
+    /// The library's impls: their heads, and their records from `ix`
+    /// (one offset per [`INFO_GROUP`]), decoded once
+    /// [`attach`](Impls::attach) gives the reader. The table must be empty.
+    pub fn set_lib(&mut self, heads: Vec<(u32, TyId, u32)>, ix: Vec<u32>) {
+        assert!(self.heads.is_empty());
+        self.lib = crate::util::LazySlots::new(heads.len() as u32);
+        self.heads = heads;
+        self.ix = ix;
+    }
+    pub fn attach(&mut self, src: alloc::rc::Rc<dyn LazyImpls>) {
+        self.src = Some(src);
+    }
+    pub fn len(&self) -> usize {
+        self.heads.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.heads.is_empty()
+    }
+    /// The library's impls are `0..lib_len()`; the crate's follow.
+    pub fn lib_len(&self) -> usize {
+        self.lib.len()
+    }
+    /// Impl `i`'s trait, without decoding it.
+    pub fn tr(&self, i: usize) -> u32 {
+        self.heads[i].0
+    }
+    /// Impl `i`'s self type, without decoding it.
+    pub fn self_ty(&self, i: usize) -> TyId {
+        self.heads[i].1
+    }
+    /// Impl `i`'s number of parameters, without decoding it.
+    pub fn generics(&self, i: usize) -> u32 {
+        self.heads[i].2
+    }
+    pub fn push(&mut self, im: traits::ImplInfo) {
+        self.heads.push((im.tr, im.self_ty, im.generics));
+        self.own.push(im)
+    }
+    pub fn get(&self, i: usize) -> Option<&traits::ImplInfo> {
+        if i < self.lib.len() {
+            return Some(self.lib.get_or_init(i as u32, || {
+                let g = i / INFO_GROUP;
+                let (o, e) = (self.ix[g], self.ix.get(g + 1).copied().unwrap_or(0));
+                self.src.as_ref().expect("std's impls without their reader").load(o, e.wrapping_sub(o), (i % INFO_GROUP) as u32)
+            }));
+        }
+        self.own.get(i - self.lib.len())
+    }
+    /// (`heads` stays: a crate impl's tr, self type and generics are
+    /// never written after its push)
+    pub fn get_mut(&mut self, i: usize) -> Option<&mut traits::ImplInfo> {
+        if i < self.lib.len() {
+            self.get(i);
+            return self.lib.get_mut(i as u32);
+        }
+        self.own.get_mut(i - self.lib.len())
+    }
+    /// Every impl, decoding the library's (the std writer and tests).
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &traits::ImplInfo> + ExactSizeIterator + '_ {
+        (0..self.len()).map(|i| &self[i])
+    }
+    /// A read error decoding a library impl.
+    pub fn load_failed(&self) -> bool {
+        self.src.as_ref().is_some_and(|s| s.failed())
+    }
+}
+
+impl core::ops::Index<usize> for Impls {
+    type Output = traits::ImplInfo;
+    fn index(&self, i: usize) -> &traits::ImplInfo {
+        self.get(i).expect("impl index out of range")
+    }
+}
+
+impl core::ops::IndexMut<usize> for Impls {
+    fn index_mut(&mut self, i: usize) -> &mut traits::ImplInfo {
+        self.get_mut(i).expect("impl index out of range")
+    }
+}
+
 pub struct FnInfo {
     pub src: FnSrc,
     /// The body's span in `file` (User only).
@@ -752,7 +858,7 @@ pub struct Sema {
     /// Instance bodies built.
     pub instances_built: u32,
     pub traits: Vec<traits::TraitInfo>,
-    pub impls: Vec<traits::ImplInfo>,
+    pub impls: Impls,
     /// Trait method declarations: (trait, item).
     pub trait_decls: DeclMap,
     /// std's `Display`, `Debug` and `Drop`; `mem::drop`.
@@ -883,7 +989,7 @@ impl Sema {
             inst_overflow: false,
             instances_built: 0,
             traits: Vec::new(),
-            impls: Vec::new(),
+            impls: Impls::default(),
             trait_decls: Default::default(),
             display_trait: 0,
             debug_trait: 0,
@@ -1598,7 +1704,8 @@ impl Sema {
             let recs = lib.sema_records();
             let r = lib.import(&mut self.tcx, &mut self.sy).and_then(|_| self.import_std_from(crate::meta::leb::Win::over(&recs, recs.len()), &lib.remap));
             // std's FnInfos decode from the file, on demand
-            self.fninfo.attach(alloc::rc::Rc::new(stdmeta::StdInfos::new(recs, lib.remap.clone())));
+            self.fninfo.attach(alloc::rc::Rc::new(stdmeta::StdInfos::new(recs.clone(), lib.remap.clone())));
+            self.impls.attach(alloc::rc::Rc::new(stdmeta::StdInfos::new(recs, lib.remap.clone())));
             self.std_lib = Some(lib);
             if let Err(e) = r {
                 self.error(file, crate::syntax::ast::Sp::default(), None, cat(&["std.rmeta: ", e.msg()]));
@@ -1637,7 +1744,7 @@ impl Sema {
         self.flush_all(sink);
         // a std FnInfo decoded on demand that could not be read: a
         // placeholder was used
-        if self.fninfo.load_failed() {
+        if self.fninfo.load_failed() || self.impls.load_failed() {
             self.error(file, crate::syntax::ast::Sp::default(), None, String::from("std.rmeta: a read failed during the compile"));
         }
         self.errors == 0

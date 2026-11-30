@@ -465,7 +465,8 @@ impl<'a> Ck<'a> {
         let env = s.bound_closure(&bounds);
         let copy = s.tcx.func(f).copy_params;
         let in_unsafe = s.unsafe_fns.contains(&f) as u32;
-        let own_trait = s.trait_decls.get(&f).map(|x| x.0).or_else(|| s.impls.iter().find(|im| im.methods.contains(&Some(f))).map(|im| im.tr));
+        // (f is the crate's: so is its impl)
+        let own_trait = s.trait_decls.get(&f).map(|x| x.0).or_else(|| (s.impls.lib_len()..s.impls.len()).map(|i| &s.impls[i]).find(|im| im.methods.contains(&Some(f))).map(|im| im.tr));
         Ck {
             s,
             ast,
@@ -1947,8 +1948,8 @@ impl<'a> Ck<'a> {
     fn impls_for(&mut self, tr: u32, t: TyId, args: &[TyId]) -> Vec<usize> {
         let mut v: Vec<usize> = (0..self.s.impls.len())
             .filter(|&i| {
-                let im = &self.s.impls[i];
-                im.tr == tr && self.may_match(im.self_ty, t) && im.trait_args.iter().zip(args.iter()).all(|(&p, &a)| self.may_match(p, a))
+                // (the head first: a library impl decodes only if it may apply)
+                self.s.impls.tr(i) == tr && self.may_match(self.s.impls.self_ty(i), t) && self.s.impls[i].trait_args.iter().zip(args.iter()).all(|(&p, &a)| self.may_match(p, a))
             })
             .collect();
         // (not one whose bounds fail for a known `t`: a blanket impl
@@ -1972,19 +1973,19 @@ impl<'a> Ck<'a> {
     /// at `&mut Option<{integer}>`; only those shapes: `may_hold` doesn't
     /// know every compiler-known impl, derive(Hash)'s, of an ADT's bound).
     fn blanket_fails(&self, i: usize, t: TyId) -> bool {
-        let im = &self.s.impls[i];
-        let inner = match *self.s.tcx.kind(im.self_ty) {
+        let st = self.s.impls.self_ty(i);
+        let inner = match *self.s.tcx.kind(st) {
             TyKind::Ref(_, x) | TyKind::RawPtr(_, x) => x,
-            _ => im.self_ty,
+            _ => st,
         };
         if !matches!(self.s.tcx.kind(inner), TyKind::Param(_)) {
             return false;
         }
-        let mut binds = alloc::vec![None; im.generics as usize];
-        if !self.may_bind(im.self_ty, t, &mut binds) {
+        let mut binds = alloc::vec![None; self.s.impls.generics(i) as usize];
+        if !self.may_bind(st, t, &mut binds) {
             return false;
         }
-        im.bounds.iter().any(|b| match *self.s.tcx.kind(b.ty) {
+        self.s.impls[i].bounds.iter().any(|b| match *self.s.tcx.kind(b.ty) {
             TyKind::Param(p) => binds.get(p as usize).copied().flatten().is_some_and(|x| !is_var(self.sh(x)) && !self.may_hold(b.tr, x, 2)),
             _ => false,
         })
@@ -2001,9 +2002,12 @@ impl<'a> Ck<'a> {
         if builtin || self.env.iter().any(|e| e.tr == tr) {
             return true;
         }
-        s.impls.iter().any(|j| {
-            let mut binds = alloc::vec![None; j.generics as usize];
-            j.tr == tr && self.may_bind(j.self_ty, t, &mut binds) && (depth == 0 || j.bounds.iter().all(|b| match *s.tcx.kind(b.ty) {
+        (0..s.impls.len()).any(|j| {
+            if s.impls.tr(j) != tr {
+                return false;
+            }
+            let mut binds = alloc::vec![None; s.impls.generics(j) as usize];
+            self.may_bind(s.impls.self_ty(j), t, &mut binds) && (depth == 0 || s.impls[j].bounds.iter().all(|b| match *s.tcx.kind(b.ty) {
                 TyKind::Param(q) => binds.get(q as usize).copied().flatten().is_none_or(|bt| self.may_hold(b.tr, bt, depth - 1)),
                 _ => true,
             }))
@@ -2668,7 +2672,7 @@ impl<'a> Ck<'a> {
 
     /// Whether some impl of `tr`, or a bound, may be for `t`.
     fn has_impl_of(&self, tr: u32, t: TyId) -> bool {
-        self.env.iter().any(|b| b.ty == t && b.tr == tr) || self.s.impls.iter().any(|im| im.tr == tr && self.may_match(im.self_ty, t))
+        self.env.iter().any(|b| b.ty == t && b.tr == tr) || (0..self.s.impls.len()).any(|i| self.s.impls.tr(i) == tr && self.may_match(self.s.impls.self_ty(i), t))
     }
 
     /// `e` (a place) is used mutably, and so are the places it is made of
@@ -4225,7 +4229,7 @@ impl<'a> Ck<'a> {
                     if self.inf.var_kind(st).is_some_and(|v| matches!(v, VarKind::Int | VarKind::Float)) {
                         let hits = self.impls_for(tr, st, &args);
                         if let [i] = self.unifying(hits, t, &args)[..] {
-                            if !matches!(self.s.tcx.kind(self.s.impls[i].self_ty), TyKind::Param(_)) {
+                            if !matches!(self.s.tcx.kind(self.s.impls.self_ty(i)), TyKind::Param(_)) {
                                 self.impl_at(i, t, &args);
                                 progress = true;
                             }
@@ -4448,7 +4452,7 @@ impl<'a> Ck<'a> {
             let known_st = (!self.inf.has_vars(&self.s.tcx, st)).then(|| self.inf.resolve(&mut self.s.tcx, st, st));
             let mut hit = false;
             for k in 0..self.s.impls.len() {
-                if self.s.impls[k].tr != tr || !self.may_match(self.s.impls[k].self_ty, st) {
+                if self.s.impls.tr(k) != tr || !self.may_match(self.s.impls.self_ty(k), st) {
                     continue;
                 }
                 // (or an inferred one's: G121, a trait's `as_ref` beside

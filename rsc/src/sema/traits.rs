@@ -367,13 +367,17 @@ impl Sema {
             }
         }
         for i in 0..self.impls.len() {
-            if self.impls[i].tr != tr {
+            // (by the head first: a library impl decodes only if it matches)
+            if self.impls.tr(i) != tr {
                 continue;
             }
-            let n = self.impls[i].generics as usize;
+            let n = self.impls.generics(i) as usize;
             let mut binds = alloc::vec![None; n];
-            let (st, ta) = (self.impls[i].self_ty, self.impls[i].trait_args.clone());
-            if !match_ty(&self.tcx, st, ty, &mut binds) || !match_all(&self.tcx, &ta[..args.len().min(ta.len())], args, &mut binds) {
+            if !match_ty(&self.tcx, self.impls.self_ty(i), ty, &mut binds) {
+                continue;
+            }
+            let ta = self.impls[i].trait_args.clone();
+            if !match_all(&self.tcx, &ta[..args.len().min(ta.len())], args, &mut binds) {
                 continue;
             }
             let bounds = self.impls[i].bounds.clone();
@@ -464,8 +468,8 @@ impl Sema {
     /// `impl_fails`, with the trait arguments known (None: not yet) bound
     /// too (G120: `impl<T, U: Into<T>> Tf<U> for T` at `i8: Tf<u8>`).
     pub fn impl_fails_at(&mut self, i: usize, ty: TyId, args: &[Option<TyId>], env: &[Bound], copy: u64) -> bool {
-        let mut binds = alloc::vec![None; self.impls[i].generics as usize];
-        if !match_ty(&self.tcx, self.impls[i].self_ty, ty, &mut binds) {
+        let mut binds = alloc::vec![None; self.impls.generics(i) as usize];
+        if !match_ty(&self.tcx, self.impls.self_ty(i), ty, &mut binds) {
             return true;
         }
         for (&p, a) in self.impls[i].trait_args.iter().zip(args) {
@@ -495,6 +499,9 @@ impl Sema {
                 let mut ys = alloc::vec![bt];
                 ys.extend_from_slice(&ba);
                 let fits = |s: &mut Self, k: usize| {
+                    if s.impls.tr(k) != b.tr {
+                        return false;
+                    }
                     let mut xs = alloc::vec![s.impls[k].self_ty];
                     xs.extend_from_slice(&s.impls[k].trait_args[..ba.len().min(s.impls[k].trait_args.len())]);
                     s.impls[k].tr == b.tr && overlap(&s.tcx, &xs, &ys[..xs.len()], s.impls[k].generics, 0)

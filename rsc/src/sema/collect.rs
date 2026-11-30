@@ -770,7 +770,9 @@ impl Sema {
         // (Vecs, not sets: few, and a BTreeSet's bulk build is ~0.7 KiB)
         let tc_decls: Vec<FnId> = pend.fns.iter().filter(|pf| pf.decl && self.word_attr(ast, ast[pf.it].attrs, b"track_caller")).map(|pf| pf.f).collect();
         let mut tc_impl = Vec::new();
-        for im in self.impls.iter() {
+        // (the crate's impls: a library's impl methods aren't in pend.fns,
+        // and its track_caller ones are in self.track_caller already)
+        for im in (self.impls.lib_len()..self.impls.len()).map(|i| &self.impls[i]) {
             for (k, m) in im.methods.iter().enumerate() {
                 if let Some(m) = m {
                     if let Some(it) = self.traits[im.tr as usize].items.get(k) {
@@ -1680,10 +1682,12 @@ impl Sema {
     /// as a const; None if none or several (a call then, picked by type).
     fn impl_const(&self, a: AdtId, name: Sym) -> Option<Def> {
         let mut hit = None;
-        for im in self.impls.iter() {
-            if !matches!(*self.kind(im.self_ty), TyKind::Adt(b, _) if b == a) {
+        for i in 0..self.impls.len() {
+            // (by the head first: a library impl decodes only if it is a's)
+            if !matches!(*self.kind(self.impls.self_ty(i)), TyKind::Adt(b, _) if b == a) {
                 continue;
             }
+            let im = &self.impls[i];
             let Some(k) = self.traits[im.tr as usize].items.iter().position(|x| x.name == name) else { continue };
             if let Some(FnSrc::AssocConst(c)) = im.methods[k].map(|f| self.fninfo[f.0 as usize].src) {
                 if hit.is_some() {
@@ -2156,6 +2160,9 @@ impl Sema {
             || {
                 let mine: Vec<TyId> = core::iter::once(self_ty).chain(targs.iter().copied()).collect();
                 (0..self.impls.len()).any(|i| {
+                    if self.impls.tr(i) != tr {
+                        return false;
+                    }
                     let o = &self.impls[i];
                     let theirs: Vec<TyId> = core::iter::once(o.self_ty).chain(o.trait_args.iter().copied()).collect();
                     let n = theirs.len().min(mine.len());
@@ -2332,7 +2339,8 @@ impl Sema {
         }
         for c in pend.sig_checks.iter_mut() {
             if c.2.iter().any(|&t| super::traits::has_hole(&self.tcx, t)) {
-                if let Some(im) = self.impls.iter().find(|im| im.methods.contains(&Some(c.0))) {
+                // (c.0 is the crate's: the crate's impls)
+                if let Some(im) = (self.impls.lib_len()..self.impls.len()).map(|i| &self.impls[i]).find(|im| im.methods.contains(&Some(c.0))) {
                     c.2.truncate(1);
                     c.2.extend_from_slice(&im.trait_args);
                 }
