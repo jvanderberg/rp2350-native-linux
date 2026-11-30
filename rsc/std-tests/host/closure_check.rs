@@ -602,6 +602,11 @@ macro_rules! chains {
             }};
         }
 
+        fn lr(x: &super::K) -> &super::K {
+            super::log(format!("r{}", x.id));
+            x
+        }
+
         fn m(x: super::K) -> super::K {
             super::log(format!("m{}", x.id));
             x
@@ -643,6 +648,9 @@ macro_rules! chains {
                     17 => cons!(p.take(t).enumerate().rev().map(|(i, x)| super::K { k: x.k, id: x.id + 1000 * i as u32 }), w, k, u),
                     18 => cons!(q.chain(p.take(t).rev()).rev().step_by(st), w, k, u),
                     19 => cons!(p.take(t).rev().take(u + 1).rev(), w, k, u),
+                    20 => cons!(kit(&a).map(lr).take(t).rev().copied().step_by(st), w, k, u),
+                    21 => cons!(kit(&a).map(lr).cloned().rev().skip(u), w, k, u),
+                    22 => cons!(kit(&a).map(lr).copied().rev().filter(|x| not_k(x, k)), w, k, u),
                     _ => {
                         let mut it = p.take(t).rev().step_by(st);
                         let c = it.by_ref().take(u).count();
@@ -670,6 +678,9 @@ mod c {
         a..b
     }
     pub fn sl(v: &[u32]) -> std::slice::Iter<'_, u32> {
+        v.iter()
+    }
+    pub fn kit(v: &[super::K]) -> std::slice::Iter<'_, super::K> {
         v.iter()
     }
     zips!();
@@ -700,6 +711,9 @@ mod s {
     pub fn sl(v: &[u32]) -> stdlite::slice::Iter<'_, u32> {
         stdlite::slice::SliceExt::iter(v)
     }
+    pub fn kit(v: &[super::K]) -> stdlite::slice::Iter<'_, super::K> {
+        stdlite::slice::SliceExt::iter(v)
+    }
     zips!();
 }
 
@@ -714,7 +728,7 @@ fn main() {
         }
     }
     // G99: StepBy's fold and try_fold, through every adapter
-    for shape in 0..21 {
+    for shape in 0..24 {
         for w in 0..14 {
             for seed in 0..60u64 {
                 let a = c::chain_run(shape, w, seed);

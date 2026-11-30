@@ -92,7 +92,8 @@ pub struct File {
     fd: i32,
 }
 
-/// rs_open's modes: 0 read, 1 write (create, truncate).
+/// rs_open's modes: 0 read, 1 write (create, truncate), 2 append
+/// (create); 0x100 | OpenOptions' bits (3.5.1).
 fn open_mode(path: &[u8], mode: u32) -> io::Result<File> {
     let p = match checked(path) {
         Ok(p) => p,
@@ -111,6 +112,75 @@ impl File {
 
     pub fn create<P: AsPath>(path: P) -> io::Result<File> {
         open_mode(path.path_bytes(), 1)
+    }
+
+    pub fn options() -> OpenOptions {
+        OpenOptions::new()
+    }
+}
+
+/// G92: std's builder. rustc 1.97's two checks are made here, with its
+/// InvalidInput messages; then rs_open takes `0x100 | bits` (read 1,
+/// write 2, append 4, truncate 8, create 16, create_new 32) and maps them
+/// as std's unix fs.rs does.
+#[derive(Clone)]
+pub struct OpenOptions {
+    read: bool,
+    write: bool,
+    append: bool,
+    truncate: bool,
+    create: bool,
+    create_new: bool,
+}
+
+impl OpenOptions {
+    pub fn new() -> OpenOptions {
+        OpenOptions { read: false, write: false, append: false, truncate: false, create: false, create_new: false }
+    }
+
+    pub fn read(&mut self, read: bool) -> &mut OpenOptions {
+        self.read = read;
+        self
+    }
+
+    pub fn write(&mut self, write: bool) -> &mut OpenOptions {
+        self.write = write;
+        self
+    }
+
+    pub fn append(&mut self, append: bool) -> &mut OpenOptions {
+        self.append = append;
+        self
+    }
+
+    pub fn truncate(&mut self, truncate: bool) -> &mut OpenOptions {
+        self.truncate = truncate;
+        self
+    }
+
+    pub fn create(&mut self, create: bool) -> &mut OpenOptions {
+        self.create = create;
+        self
+    }
+
+    pub fn create_new(&mut self, create_new: bool) -> &mut OpenOptions {
+        self.create_new = create_new;
+        self
+    }
+
+    pub fn open<P: AsPath>(&self, path: P) -> io::Result<File> {
+        let (r, w, a, t, c, n) = (self.read, self.write, self.append, self.truncate, self.create, self.create_new);
+        // rustc 1.97's checks (unix get_access_mode, then
+        // get_creation_mode), with its messages
+        if !r && !w && !a && !t && !c && !n {
+            return Err(io::Error::msg(io::ErrorKind::InvalidInput, "must specify at least one of read, write, or append access"));
+        }
+        let needs_write = if !a { !w && (t || c || n) } else { t && !n };
+        if needs_write {
+            return Err(io::Error::msg(io::ErrorKind::InvalidInput, "creating or truncating a file requires write or append access"));
+        }
+        let bits = r as u32 | (w as u32) << 1 | (a as u32) << 2 | (t as u32) << 3 | (c as u32) << 4 | (n as u32) << 5;
+        open_mode(path.path_bytes(), 0x100 | bits)
     }
 }
 

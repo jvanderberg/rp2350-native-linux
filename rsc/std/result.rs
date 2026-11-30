@@ -5,6 +5,7 @@ use super::fmt::Debug;
 use super::intrinsics::{panic_expect_err, panic_unwrap_err, panic_unwrap_err_ok};
 use super::option::Option::{self, None, Some};
 use super::default::Default;
+use super::ops::{Deref, DerefMut};
 /// Result's iterators are Option's, over the Ok value if any (core's
 /// are their own types).
 pub use super::option::{IntoIter, Iter, IterMut};
@@ -132,6 +133,26 @@ impl<T, E> Result<T, E> {
             Ok(x) => Some(x),
             Err(_) => None,
         } }
+    }
+}
+
+/// G39: `Result<&T::Target, &E>` (a `Result<String, E>` as
+/// `Result<&str, &E>`), as core's.
+impl<T: Deref, E> Result<T, E> {
+    pub fn as_deref(&self) -> Result<&T::Target, &E> {
+        match self {
+            Ok(t) => Ok(t.deref()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl<T: DerefMut, E> Result<T, E> {
+    pub fn as_deref_mut(&mut self) -> Result<&mut T::Target, &mut E> {
+        match self {
+            Ok(t) => Ok(t.deref_mut()),
+            Err(e) => Err(e),
+        }
     }
 }
 

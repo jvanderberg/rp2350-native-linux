@@ -1,7 +1,7 @@
 //@ milestone: M6
 //@ std-lite: oracle-only
 // std-lite's str patterns: find, rfind, contains, starts_with and ends_with
-// with char, &str, &String and &&str (closures wait on G25).
+// with char, &str, &String and &&str (closures: std_str_closure_pattern).
 
 fn main() {
     let t = "Hello, wörld";

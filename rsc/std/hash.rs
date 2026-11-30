@@ -8,7 +8,7 @@
 //! as rustc hashes the array. `#[derive(Hash)]` is the compiler's.
 
 use super::boxed::Box;
-use super::cmp::Ordering;
+use super::cmp::{Ordering, Reverse};
 use super::intrinsics::{size_of, slice_from_raw_parts};
 use super::iter::{Range, RangeInclusive};
 use super::option::Option::{self, None, Some};
@@ -317,6 +317,13 @@ impl<T: Hash> Hash for Vec<T> {
 impl<T: Hash> Hash for Box<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         (**self).hash(state)
+    }
+}
+
+/// G62: as core's derive(Hash): the one field.
+impl<T: Hash> Hash for Reverse<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state)
     }
 }
 

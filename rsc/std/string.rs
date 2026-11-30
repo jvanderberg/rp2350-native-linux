@@ -7,7 +7,7 @@ use super::str::{decode_at, decode_before, is_char_boundary, utf8_error, Utf8Err
 use super::vec::Vec;
 use super::clone::Clone;
 use super::cmp::{Eq, PartialEq};
-use super::ops::{Add, AddAssign, Deref};
+use super::ops::{Add, AddAssign, Deref, DerefMut};
 use super::default::Default;
 use super::convert::From;
 use super::fmt::Display;
@@ -106,6 +106,14 @@ impl String {
     /// Deref to `str`.
     pub fn as_str(&self) -> &str {
         unsafe { str_from_utf8_unchecked(self.vec.as_slice()) }
+    }
+
+    /// DerefMut to `str` (G39's `as_deref_mut`): the bytes as a `&mut
+    /// str`, by a pointer cast (no intrinsic: the bytes stay UTF-8, as
+    /// `str`'s safe methods keep them).
+    pub fn as_mut_str(&mut self) -> &mut str {
+        let b = self.vec.as_mut_slice();
+        unsafe { &mut *(b as *mut [u8] as *mut str) }
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -252,6 +260,12 @@ impl Deref for String {
     type Target = str;
     fn deref(&self) -> &str {
         self.as_str()
+    }
+}
+
+impl DerefMut for String {
+    fn deref_mut(&mut self) -> &mut str {
+        self.as_mut_str()
     }
 }
 

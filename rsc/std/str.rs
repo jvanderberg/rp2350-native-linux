@@ -6,13 +6,40 @@ use super::result::Result;
 use super::fmt;
 use super::intrinsics::{char_from_u32_unchecked, str_from_utf8_unchecked};
 use super::iter::{DoubleEndedIterator, ExactSizeIterator, Iterator};
+use super::slice::SliceCloneExt;
 use super::string::String;
+use super::vec::Vec;
 
-/// A type parsed from a string (`str::parse`); the integers' are in
-/// std::num.
+/// A type parsed from a string (`str::parse`); the integers' and floats'
+/// are in std::num, char's in std::char.
 pub trait FromStr: Sized {
     type Err;
     fn from_str(s: &str) -> Result<Self, Self::Err>;
+}
+
+/// G50: why a bool didn't parse: core's (a unit struct; its message,
+/// padded as a str's).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ParseBoolError;
+
+impl fmt::Display for ParseBoolError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.pad("provided string was not `true` or `false`")
+    }
+}
+
+/// core's: exactly "true" or "false".
+impl FromStr for bool {
+    type Err = ParseBoolError;
+    fn from_str(s: &str) -> Result<bool, ParseBoolError> {
+        if s == "true" {
+            Result::Ok(true)
+        } else if s == "false" {
+            Result::Ok(false)
+        } else {
+            Result::Err(ParseBoolError)
+        }
+    }
 }
 
 /// The char ending at byte `end` of valid UTF-8, and its length.
@@ -276,15 +303,15 @@ impl Pattern for char {
 
 impl CharPattern for char {}
 
-// G25: rsc's coherence check rejects this blanket impl beside the direct
-// ones (E0119; it doesn't use `F: FnMut` to rule out char and &str), so
-// closure patterns wait on the fix.
-// impl<F: FnMut(char) -> bool> Pattern for F {
-//     fn __rsc_hit(&mut self, c: char) -> bool {
-//         self(c)
-//     }
-// }
-// impl<F: FnMut(char) -> bool> CharPattern for F {}
+/// G25: a closure or fn item (`char::is_whitespace`), called once per
+/// char tried, as core's CharPredicateSearcher.
+impl<F: FnMut(char) -> bool> Pattern for F {
+    fn __rsc_hit(&mut self, c: char) -> bool {
+        self(c)
+    }
+}
+
+impl<F: FnMut(char) -> bool> CharPattern for F {}
 
 /// The char at byte `i`, if `i` isn't the end, and its length.
 fn char_at(s: &str, i: usize) -> Option<(char, usize)> {
@@ -319,17 +346,50 @@ impl StrLike for &str {
     }
 }
 
-impl<T: StrLike + ?Sized> Pattern for &T {
+/// The `&str` pattern's match at `i` (ending by `hi`) and ending at `i`.
+fn str_at(s: &str, p: &str, i: usize, hi: usize) -> Option<usize> {
+    if p.len() <= hi - i && matches_at(s.as_bytes(), p.as_bytes(), i) { Some(p.len()) } else { None }
+}
+
+fn str_back(s: &str, p: &str, lo: usize, i: usize) -> Option<usize> {
+    if p.len() <= i - lo && matches_at(s.as_bytes(), p.as_bytes(), i - p.len()) { Some(p.len()) } else { None }
+}
+
+// core's three string patterns, each its own impl (a blanket one over
+// `&T` would overlap the closures' for `&F`, as rustc says too).
+impl<'b> Pattern for &'b str {
     fn __rsc_at(&mut self, s: &str, i: usize, hi: usize) -> Option<usize> {
-        let p = self.__rsc_str();
-        if p.len() <= hi - i && matches_at(s.as_bytes(), p.as_bytes(), i) { Some(p.len()) } else { None }
+        str_at(s, *self, i, hi)
     }
     fn __rsc_back(&mut self, s: &str, lo: usize, i: usize) -> Option<usize> {
-        let p = self.__rsc_str();
-        if p.len() <= i - lo && matches_at(s.as_bytes(), p.as_bytes(), i - p.len()) { Some(p.len()) } else { None }
+        str_back(s, *self, lo, i)
     }
     fn __rsc_len(&self) -> Option<usize> {
-        Some(self.__rsc_str().len())
+        Some(self.len())
+    }
+}
+
+impl<'b> Pattern for &'b String {
+    fn __rsc_at(&mut self, s: &str, i: usize, hi: usize) -> Option<usize> {
+        str_at(s, self.as_str(), i, hi)
+    }
+    fn __rsc_back(&mut self, s: &str, lo: usize, i: usize) -> Option<usize> {
+        str_back(s, self.as_str(), lo, i)
+    }
+    fn __rsc_len(&self) -> Option<usize> {
+        Some(self.len())
+    }
+}
+
+impl<'b, 'c> Pattern for &'c &'b str {
+    fn __rsc_at(&mut self, s: &str, i: usize, hi: usize) -> Option<usize> {
+        str_at(s, **self, i, hi)
+    }
+    fn __rsc_back(&mut self, s: &str, lo: usize, i: usize) -> Option<usize> {
+        str_back(s, **self, lo, i)
+    }
+    fn __rsc_len(&self) -> Option<usize> {
+        Some(self.len())
     }
 }
 
@@ -1006,6 +1066,33 @@ pub trait StrExt: StrLike {
         &s[i..j]
     }
 
+    /// G67: core's: matches taken from the start while they follow on
+    /// (an empty `&str` stops it: rustc's first reject).
+    fn trim_start_matches<P: Pattern>(&self, mut pat: P) -> &str {
+        let s = self.__rsc_str();
+        let mut i = 0;
+        while let Some(n) = pat.__rsc_at(s, i, s.len()) {
+            if n == 0 {
+                break;
+            }
+            i += n;
+        }
+        &s[i..]
+    }
+
+    /// As trim_start_matches, from the end.
+    fn trim_end_matches<P: Pattern>(&self, mut pat: P) -> &str {
+        let s = self.__rsc_str();
+        let mut j = s.len();
+        while let Some(n) = pat.__rsc_back(s, 0, j) {
+            if n == 0 {
+                break;
+            }
+            j -= n;
+        }
+        &s[..j]
+    }
+
     /// alloc's: room for `self.len()` when a match is no longer than
     /// `to`, then each piece and `to` in turn.
     fn replace<P: Pattern>(&self, from: P, to: &str) -> String {
@@ -1056,17 +1143,9 @@ pub trait StrExt: StrLike {
         ascii_case(s, false)
     }
 
-    /// G65: ASCII letters only; any other char is kept as it is (README's
-    /// Known differences).
-    fn to_uppercase(&self) -> String {
-        let s = self.__rsc_str();
-        ascii_case(s, true)
-    }
-
-    fn to_lowercase(&self) -> String {
-        let s = self.__rsc_str();
-        ascii_case(s, false)
-    }
+    // No to_uppercase / to_lowercase until G65's Unicode tables (rsc6/std-g65,
+    // after C's F0): an ASCII-only mapping printed "WöRLD" where rustc
+    // prints "WÖRLD" (W2), and a wrong answer is worse than E0599.
 
     fn repeat(&self, n: usize) -> String {
         let s = self.__rsc_str();
@@ -1129,10 +1208,14 @@ pub trait U8Ext {
     fn is_ascii_digit(&self) -> bool;
     fn is_ascii_hexdigit(&self) -> bool;
     fn is_ascii_punctuation(&self) -> bool;
+    fn is_ascii_graphic(&self) -> bool;
     fn is_ascii_whitespace(&self) -> bool;
+    fn is_ascii_control(&self) -> bool;
     fn to_ascii_uppercase(&self) -> u8;
     fn to_ascii_lowercase(&self) -> u8;
     fn eq_ignore_ascii_case(&self, other: &u8) -> bool;
+    fn make_ascii_uppercase(&mut self);
+    fn make_ascii_lowercase(&mut self);
 }
 
 impl U8Ext for u8 {
@@ -1168,8 +1251,16 @@ impl U8Ext for u8 {
         CharExt::is_ascii_punctuation(&(*self as char))
     }
 
+    fn is_ascii_graphic(&self) -> bool {
+        CharExt::is_ascii_graphic(&(*self as char))
+    }
+
     fn is_ascii_whitespace(&self) -> bool {
         CharExt::is_ascii_whitespace(&(*self as char))
+    }
+
+    fn is_ascii_control(&self) -> bool {
+        CharExt::is_ascii_control(&(*self as char))
     }
 
     fn to_ascii_uppercase(&self) -> u8 {
@@ -1182,6 +1273,80 @@ impl U8Ext for u8 {
 
     fn eq_ignore_ascii_case(&self, other: &u8) -> bool {
         U8Ext::to_ascii_lowercase(self) == U8Ext::to_ascii_lowercase(other)
+    }
+
+    fn make_ascii_uppercase(&mut self) {
+        *self = U8Ext::to_ascii_uppercase(self);
+    }
+
+    fn make_ascii_lowercase(&mut self) {
+        *self = U8Ext::to_ascii_lowercase(self);
+    }
+}
+
+/// G37: [u8]'s ASCII methods (core's are inherent), u8's byte by byte;
+/// the copies are core's (`to_vec`, then mapped in place).
+pub trait SliceAsciiExt {
+    fn is_ascii(&self) -> bool;
+    fn eq_ignore_ascii_case(&self, other: &[u8]) -> bool;
+    fn to_ascii_uppercase(&self) -> Vec<u8>;
+    fn to_ascii_lowercase(&self) -> Vec<u8>;
+    fn make_ascii_uppercase(&mut self);
+    fn make_ascii_lowercase(&mut self);
+}
+
+impl SliceAsciiExt for [u8] {
+    fn is_ascii(&self) -> bool {
+        let mut i = 0;
+        while i < self.len() {
+            if self[i] >= 0x80 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    fn eq_ignore_ascii_case(&self, other: &[u8]) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < self.len() {
+            if !U8Ext::eq_ignore_ascii_case(&self[i], &other[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    fn to_ascii_uppercase(&self) -> Vec<u8> {
+        let mut v = SliceCloneExt::to_vec(self);
+        SliceAsciiExt::make_ascii_uppercase(v.as_mut_slice());
+        v
+    }
+
+    fn to_ascii_lowercase(&self) -> Vec<u8> {
+        let mut v = SliceCloneExt::to_vec(self);
+        SliceAsciiExt::make_ascii_lowercase(v.as_mut_slice());
+        v
+    }
+
+    fn make_ascii_uppercase(&mut self) {
+        let mut i = 0;
+        while i < self.len() {
+            U8Ext::make_ascii_uppercase(&mut self[i]);
+            i += 1;
+        }
+    }
+
+    fn make_ascii_lowercase(&mut self) {
+        let mut i = 0;
+        while i < self.len() {
+            U8Ext::make_ascii_lowercase(&mut self[i]);
+            i += 1;
+        }
     }
 }
 
