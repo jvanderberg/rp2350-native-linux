@@ -17,12 +17,13 @@
 //!   ADC is on other pins.
 //! - With the HDMI display on (`Want`): `status = "okay"` on the display
 //!   node (and on the keyboard node if the USB port takes keyboards), the
-//!   `sram-text` MTD's `reg` 64 KiB shorter (the display area is its top,
-//!   `glass::area`), and the consoles in `/chosen/bootargs`: the display
+//!   `sram-text` MTD without the display area (`glass::area`, 172 KiB up
+//!   to the I/O area): its `reg` only what is below the area, at least
+//!   `SRAM_TEXT_MIN` (it stays, so the MTDs keep their numbers: the root is
+//!   mtdblock1), and the consoles in `/chosen/bootargs`: the display
 //!   (`tty0`) as well as the USB console (`ttyRC0`), the one Linux's
-//!   /dev/console is last: the display if the USB port takes keyboards.
-//!   No room in `sram-text` for the area (a kernel that leaves less than
-//!   68 KiB of SRAM) is no display.
+//!   /dev/console is last: the display if the USB port takes keyboards. A
+//!   kernel that leaves less than that much SRAM is no display.
 //!
 //! `/chosen/rp2350,boot-watchdog` says the kernel feeds the watchdog the
 //! stub starts (linux/mach-rp2350/board.c); `Patched::watchdog` reports it.
@@ -98,10 +99,11 @@ pub struct Want {
     pub keyboard: bool,
 }
 
-const DISPLAY_NODE: &[u8] = b"display@20058000";
+const DISPLAY_NODE: &[u8] = b"display@2003d000";
 const KEYBOARD_NODE: &[u8] = b"keyboard@20068140";
 const SRAM_TEXT_NODE: &[u8] = b"sram-text@0";
-/// What `sram-text` keeps at least, with the display area out of it.
+/// What `sram-text` keeps at least, with the display area out of it: the
+/// MTD has to stay (the kernel's root is mtdblock1).
 const SRAM_TEXT_MIN: u32 = 4096;
 /// The console the tree's bootargs have, and what it becomes.
 const CONSOLE: &[u8] = b"console=ttyRC0";

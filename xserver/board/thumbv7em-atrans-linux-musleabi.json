@@ -1,0 +1,29 @@
+{
+  "abi": "eabi",
+  "arch": "arm",
+  "crt-static-default": true,
+  "crt-static-respected": true,
+  "data-layout": "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64",
+  "default-uwtable": false,
+  "dynamic-linking": false,
+  "env": "musl",
+  "features": "+thumb-mode,+hwdiv,+soft-float,-fpregs,-neon,-d32",
+  "has-rpath": false,
+  "has-thread-local": true,
+  "linker-flavor": "gnu-lld",
+  "llvm-floatabi": "soft",
+  "llvm-target": "thumbv7em-unknown-linux-musleabi",
+  "max-atomic-width": 32,
+  "os": "linux",
+  "position-independent-executables": false,
+  "relro-level": "off",
+  "target-family": [
+    "unix"
+  ],
+  "target-pointer-width": 32,
+  "cpu": "cortex-m4",
+  "static-position-independent-executables": false,
+  "relocation-model": "static",
+  "panic-strategy": "abort",
+  "linker": "rust-lld"
+}

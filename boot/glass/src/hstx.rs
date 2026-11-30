@@ -15,6 +15,7 @@ use crate::mode::{Axis, Mode};
 
 pub const CMD_RAW_REPEAT: u32 = 0x1 << 12;
 pub const CMD_TMDS: u32 = 0x2 << 12;
+pub const CMD_TMDS_REPEAT: u32 = 0x3 << 12;
 pub const CMD_NOP: u32 = 0xf << 12;
 
 /// The four TMDS control symbols, by (C1 << 1) | C0; on lane 0, C0 is

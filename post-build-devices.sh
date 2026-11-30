@@ -468,6 +468,21 @@ exec /sbin/getty -L console 0 "$t"
 S
 chmod 755 "$T/sbin/console-getty"
 sed -i 's|^console::respawn:/sbin/getty .*|console::respawn:/sbin/console-getty|' "$T/etc/inittab"
+# Consoles 2-4 (Alt-F2..F4): a login each once Enter is pressed there
+# (init's askfirst: nothing runs until then), in glassterm when it can
+# start, else the plain one. An X program run in any of them starts that
+# console's X server (extras/lib/x11.h).
+cat > "$T/sbin/vt-login" <<'S'
+#!/bin/sh
+if [ -e /dev/glass ] && [ -x /usr/bin/glassterm ] && [ ! -e /run/glassterm.failed ]; then
+  exec /usr/bin/glassterm -F /run/glassterm.failed -e /bin/login
+fi
+exec /bin/login
+S
+chmod 755 "$T/sbin/vt-login"
+for n in 2 3 4; do
+  grep -q "^tty$n::" "$T/etc/inittab" || echo "tty$n::askfirst:/sbin/vt-login" >> "$T/etc/inittab"
+done
 # The HDMI display's font (docs/display.md): glassfont shows the font and
 # the ones the kernel has, glassfont NAME sets it now and for every boot
 # after (/home/glassfont, set again by S01glass before the getty).
@@ -479,7 +494,7 @@ cat > "$T/usr/bin/glassfont" <<'S'
 # this boot only.
 p=/sys/module/rp2350_glass/parameters
 # the display node's driver is bound only when core 1 runs the display
-if [ ! -r $p/font ] || [ ! -e /sys/bus/platform/devices/20058000.display/driver ]; then
+if [ ! -r $p/font ] || [ ! -e /sys/bus/platform/devices/2003d000.display/driver ]; then
   echo "glassfont: the HDMI display is off (setup: Display)" >&2
   exit 1
 fi
@@ -510,7 +525,7 @@ cat > "$T/usr/bin/glassmode" <<'S'
 # off: with the USB port taking keyboards the display is the only console
 # there, so only with -f.
 p=/sys/module/rp2350_glass/parameters
-if [ ! -r $p/mode ] || [ ! -e /sys/bus/platform/devices/20058000.display/driver ]; then
+if [ ! -r $p/mode ] || [ ! -e /sys/bus/platform/devices/2003d000.display/driver ]; then
   echo "glassmode: no display this boot: turn it on in setup (reboot config), Display" >&2
   exit 1
 fi
@@ -590,7 +605,7 @@ cat > "$T/etc/init.d/S01glass" <<'S'
 #!/bin/sh
 [ "$1" = start ] || exit 0
 p=/sys/module/rp2350_glass/parameters
-[ -w $p/mode ] && [ -e /sys/bus/platform/devices/20058000.display/driver ] || exit 0
+[ -w $p/mode ] && [ -e /sys/bus/platform/devices/2003d000.display/driver ] || exit 0
 if [ -r /home/glassmode ] && read -r b m < /home/glassmode; then
   read -r boot < $p/boot_mode
   if [ "$b" = "$boot" ]; then

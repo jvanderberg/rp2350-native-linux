@@ -2,7 +2,8 @@
 # build-extras.sh BR OUT: cross-compiles the ATRANS tests and busybox with
 # the ATRANS toolchain (atrans-gcc on PATH, BR = its Buildroot output) into
 # the tree OUT. The programs in extras/ are not in the image (they are
-# built on the board, extras/README.md), but for glassterm.
+# built on the board, extras/README.md), but for glassterm; and the X
+# server, crystalx, built on the host.
 # Runs in the container; the repository is at /native, read-only.
 set -euo pipefail
 BR=$1 OUT=$2
@@ -23,6 +24,16 @@ cc -o "$OUT/usr/bin/xauth" /native/atrans/xauth.c
 # 32 KiB of stack (it runs all the time: the default 128 KiB is most of it)
 V=/native/extras/lib/vt
 cc -D_GNU_SOURCE -Wl,--defsym=__atrans_stack=0x8000 -o "$OUT/usr/bin/glassterm" /native/extras/glassterm/glassterm.c $V/vt.c $V/sb.c $V/lz.c $V/vtutil.c
+
+# crystalx (xserver/): the glass display's X server, which x11.h programs
+# start on a console; built on the host (run-build.sh), Rust with std
+X=/native/xserver/target/thumbv7em-atrans-linux-musleabi/release/crystalx
+if [ -f "$X" ]; then
+  install -m 755 "$X" "$OUT/usr/bin/crystalx"
+else
+  echo "build-extras: no $X (xserver/build.sh board)" >&2
+  exit 1
+fi
 
 # ATRANS tests (tests/README in this directory)
 for t in "$T"/*.c; do

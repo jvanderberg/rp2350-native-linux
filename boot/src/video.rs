@@ -17,6 +17,11 @@
 //!   FIFO. The handler, what is inlined into it, its vector table and its
 //!   data are all in SRAM: nothing in it reads flash.
 //!
+//! Or a framebuffer (`glass::fb`), while Linux's owner word says so: from
+//! the next frame's front porch the list sends its lines from two buffers,
+//! which the handler fills from the framebuffer through a table, a block
+//! of four lines at a time, and the stream's path is idle.
+//!
 //! The radio has PIO0's SM0 and its instructions 24-31 (wifi.rs); the text
 //! path's program is at 0. PIO1 and PIO2 are Linux's.
 //!
@@ -32,6 +37,7 @@ use crate::io::{rd, wr};
 use crate::pins;
 use glass::mode::Mode;
 use glass::render::{LINES_PER_BLOCK, Screen};
+use glass::fb::{self, Format};
 use glass::{area, hstx, list};
 
 /// PIO0's SM1 and the stream's channel.
@@ -148,6 +154,13 @@ static mut FRAMES: u32 = 0;
 /// display. Not the NMI itself: `stop` and `run` are in flash, which the
 /// NMI may not touch (it runs while Linux writes flash).
 static RESTART: AtomicBool = AtomicBool::new(false);
+/// The framebuffer the list shows (None: the text's list), since a front porch.
+static mut SHOWN: Option<Format> = None;
+/// The palette words the framebuffer's table was last made from (core 1's).
+static mut LUT_PALETTE: [u32; 8] = [0; 8];
+/// What each framebuffer line has around its pixels in this mode (`fb::line_frame`).
+static mut LINE_HEAD: [u32; fb::PIXELS_AT] = [0; fb::PIXELS_AT];
+static mut LINE_TAIL: [u32; 2] = [0; 2];
 /// The block the last NMI drew for (`usize::MAX`: none yet).
 static mut LAST_TARGET: usize = usize::MAX;
 /// How many times the NMI reads the control channel waiting for it to
@@ -168,6 +181,7 @@ fn dbg_put(d: &[u32; 10], i: usize) {
 }
 
 /// Where the DMA list and its parts are.
+#[inline(always)]
 fn addrs() -> list::Addrs {
     list::Addrs {
         list: (BASE + area::LIST) as u32,
@@ -178,6 +192,7 @@ fn addrs() -> list::Addrs {
     }
 }
 
+#[inline(always)]
 fn wr_words(at: usize, words: &[u32]) {
     for (i, &w) in words.iter().enumerate() {
         wr(at + 4 * i, w);
@@ -239,6 +254,10 @@ fn run(m: &'static Mode, display: u8, go: bool) {
         *addr_of_mut!(MODE) = *m;
         *addr_of_mut!(BUDGET_US) = block_us * 7 / 8;
         *addr_of_mut!(LAST_TARGET) = usize::MAX;
+        *addr_of_mut!(SHOWN) = None;
+        let (head, tail) = fb::line_frame(m);
+        *addr_of_mut!(LINE_HEAD) = head;
+        *addr_of_mut!(LINE_TAIL) = tail;
         *addr_of!(PINS)
     };
 
@@ -258,6 +277,7 @@ fn run(m: &'static Mode, display: u8, go: bool) {
     for i in 0..area::BLANK_ON_LINES {
         wr_words(BASE + area::BLANK + 4 * hstx::BLANK_WORDS * (area::BLANK_OFF_LINES + i), &on_line);
     }
+    wr_words(BASE + area::BLACK, &fb::black_line(m));
     let a = addrs();
     // SAFETY: the list's room in the area (`fits`).
     let blocks = unsafe { core::slice::from_raw_parts_mut((BASE + area::LIST) as *mut [u32; 4], list::blocks(m)) };
@@ -449,6 +469,80 @@ fn pio_nmi(m: &'static Mode, target: usize, dbg: &mut [u32; 10], list_addr: u32)
     }
 }
 
+/// Between frames (the front porch done, the stream's path started over):
+/// the framebuffer from the next frame, or the text, as the owner word now
+/// says. A change rewrites the list's active part, which the DMA reaches
+/// after the sync and the back porch.
+#[inline(always)]
+fn frame_start(m: &'static Mode) {
+    let want = if rd(BASE + area::OWNER_OFF) == area::OWNER_FB {
+        Format::from_word(rd(BASE + area::FB_FORMAT_OFF)).filter(|f| f.fits(m))
+    } else {
+        None
+    };
+    // SAFETY: core 1's own statics (the NMI doesn't nest); `run` set them.
+    let (shown, head, tail) = unsafe { (&mut *addr_of_mut!(SHOWN), &*addr_of!(LINE_HEAD), &*addr_of!(LINE_TAIL)) };
+    let remade = want != *shown;
+    if remade {
+        let blocks = (BASE + area::LIST) as *mut [u32; 4];
+        let a = addrs();
+        match want {
+            Some(f) => {
+                // SAFETY: the list's room in the area (`Format::fits`).
+                unsafe { fb::build_active(m, f, &a, (BASE + area::BLACK) as u32, (BASE + area::LINES) as u32, blocks) };
+                // every line's header and borders, in both buffers
+                for k in 0..2 {
+                    let buf = fb::buffer((BASE + area::LINES) as u32, k) as usize;
+                    for j in 0..fb::BLOCK_LINES {
+                        let at = buf + 4 * j * fb::LINE_WORDS;
+                        wr_words(at, head);
+                        wr_words(at + 4 * (fb::PIXELS_AT + fb::PIXEL_WORDS), tail);
+                    }
+                }
+            }
+            // SAFETY: as above (`fits`, before the mode ran).
+            None => unsafe { list::build_active(m, &a, p::RXF1, blocks) },
+        }
+        *shown = want;
+    }
+    if let Some(f) = want {
+        // the table from the palette, when it or the format changed (a
+        // change shows from the next frame; the text path's ring, over the
+        // table, runs in between formats)
+        let mut changed = remade;
+        // SAFETY: core 1's own static; 8 words, read and written by pointer
+        // (no bounds checks: nothing here may call into flash).
+        unsafe {
+            let last = addr_of_mut!(LUT_PALETTE) as *mut u32;
+            for i in 0..8 {
+                let v = rd(BASE + area::PALETTE_OFF + 4 * i);
+                if *last.add(i) != v {
+                    *last.add(i) = v;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            // SAFETY: the table's room in the area (LUT_WORDS, for every format).
+            unsafe { fb::lut(f, |i| rd(BASE + area::PALETTE_OFF + 4 * (i >> 1)) >> (16 * (i & 1)), (BASE + area::LUT) as *mut u32) };
+        }
+    }
+}
+
+/// The handler's work for a framebuffer: a block of the picture into its
+/// buffer, the one the DMA isn't sending.
+#[inline(always)]
+fn fb_nmi(m: &'static Mode, f: Format, target: usize) {
+    let Some(k) = fb::picture_part(m, f, target) else { return };
+    let buf = fb::buffer((BASE + area::LINES) as u32, k) as usize;
+    for j in 0..fb::BLOCK_LINES {
+        let out = (buf + 4 * (j * fb::LINE_WORDS + fb::PIXELS_AT)) as *mut u32;
+        // SAFETY: the framebuffer, the table and the buffers are the
+        // area's (`area`); the row is in the picture (`picture_part`).
+        unsafe { fb::line(f, (BASE + area::FB) as *const u8, k * fb::BLOCK_LINES + j, (BASE + area::LUT) as *const u32, out) };
+    }
+}
+
 /// Stop the display: no more handler, the two channels aborted, the HSTX
 /// reset and its clock and pins off (nothing toggling near the radio). The
 /// other channels (the radio's, the SD card's) go on. Core 1.
@@ -598,5 +692,14 @@ extern "C" fn nmi() {
         *frames = frames.wrapping_add(1);
         wr(BASE + area::FRAMES_OFF, *frames);
     }
-    pio_nmi(m, target, dbg, list_addr);
+    if target == list::FIRST_ACTIVE - 1 {
+        pio_nmi(m, target, dbg, list_addr);
+        frame_start(m);
+        return;
+    }
+    // SAFETY: core 1's own static; `frame_start` sets it.
+    match unsafe { *addr_of!(SHOWN) } {
+        Some(f) => fb_nmi(m, f, target),
+        None => pio_nmi(m, target, dbg, list_addr),
+    }
 }

@@ -1,26 +1,34 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
  * RP2350 HDMI glass terminal: the display area core 1 draws from
- * (boot/glass/src/area.rs: keep the two in step). 64 KiB of SRAM at
- * 0x20058000; Linux maps and writes the first RP_GLASS_SHARED bytes (the
+ * (boot/glass/src/area.rs: keep the two in step). 172 KiB of SRAM at
+ * 0x2003d000; Linux maps and writes the first RP_GLASS_MAP bytes (the
  * device tree node's reg), the rest is core 1's. "Linux" is the console
  * driver, or a program that has the console in graphics mode (KDSETMODE
  * KD_GRAPHICS) and the area mapped (/dev/glass).
+ *
+ * There is one display: the console on view has it, as text (the grid,
+ * the font and the pairs) or as a framebuffer over the same SRAM (a
+ * program's, owner RP_GLASS_OWNER_FB). The driver keeps the font, and puts
+ * it back when the console takes the area back.
  *
  * Little-endian u32 header fields; each side writes only its own:
  *   0x000 magic "GLAS" (core 1, once the display runs)
  *   0x004 version          0x008 width | height << 16, pixels
  *   0x00c frames shown     0x010 the mode (setup's number; 0 off)
  *   0x014 the last mode change done: its number << 16 | RP_GLASS_ACK_*
- *   0x020 owner: 1 = Linux draws (the fields below), 0 = a test pattern
+ *   0x020 owner: what is shown: 0 a test pattern, 1 text (the fields
+ *         below), 2 the framebuffer
  *   0x024 columns | rows << 16
  *   0x028 cell width | cell height << 8, pixels
  *   0x02c flags: bit 0 blank
  *   0x030 cursor column | row << 16
  *   0x034 cursor first line | last line << 8 | shown << 16
  *   0x038 a mode change: its number (the last done + 1) << 16 | the mode
+ *   0x03c the framebuffer's format: depth (2 or 4) | 320x200 << 8 (else 640x480)
  *   0x050 how many modes there are (core 1), at most RP_GLASS_MODES_MAX
  *   0x054 each mode, 8 bytes: width | height << 16, refresh in mHz (core 1)
+ *   0x0a0 the framebuffer's palette: 16 RGB565 u16s (2 bits: the first 4)
  *   0x100 the grid: 8192 u16 cells, row by row: the glyph in 7:0, its
  *         colour pair in 15:8
  *   0x4100 the font: 256 glyphs of 32 u16 rows, the leftmost pixel in
@@ -28,13 +36,17 @@
  *   0x8100 the colour pairs: 256 u32s, foreground << 16 | background,
  *         RGB565. The console's are VGA's attributes (pair a: colour a & 15
  *         on colour a >> 4), so a VT screen buffer's cells go in as they are.
+ *   0x100 or the framebuffer, row by row, a byte's leftmost pixel in its
+ *         top bits: 640x480 (rows of 320 or 160 bytes) or 320x200 (160 or
+ *         80), shown 640 wide in the middle of the mode, 320x200 doubled.
  */
 #ifndef RP2350_GLASS_H
 #define RP2350_GLASS_H
 
 #define RP_GLASS_MAGIC		0x53414c47	/* "GLAS" */
-#define RP_GLASS_VERSION	3
-#define RP_GLASS_SHARED		0x8500
+#define RP_GLASS_VERSION	4
+#define RP_GLASS_SHARED		0x8500	/* text's part */
+#define RP_GLASS_MAP		0x25900	/* the header and the framebuffer */
 
 #define RP_GLASS_MAGIC_OFF	0x000
 #define RP_GLASS_VERSION_OFF	0x004
@@ -46,6 +58,9 @@
 #define  RP_GLASS_ACK_NO_MODE	1
 #define  RP_GLASS_ACK_CANT	2
 #define RP_GLASS_OWNER_OFF	0x020
+#define  RP_GLASS_OWNER_PATTERN	0
+#define  RP_GLASS_OWNER_TEXT	1
+#define  RP_GLASS_OWNER_FB	2
 #define RP_GLASS_GRID_SIZE_OFF	0x024
 #define RP_GLASS_CELL_OFF	0x028
 #define RP_GLASS_FLAGS_OFF	0x02c
@@ -54,8 +69,11 @@
 #define RP_GLASS_CURSOR_SHAPE_OFF 0x034
 #define  RP_GLASS_CURSOR_SHOWN	BIT(16)
 #define RP_GLASS_REQUEST_OFF	0x038
+#define RP_GLASS_FB_FORMAT_OFF	0x03c
+#define  RP_GLASS_FB_SMALL	BIT(8)
 #define RP_GLASS_MODES_OFF	0x050
 #define RP_GLASS_MODES_MAX	8
+#define RP_GLASS_PALETTE_OFF	0x0a0
 
 #define RP_GLASS_GRID		0x100
 #define RP_GLASS_GRID_CELLS	8192
@@ -66,5 +84,26 @@
 #define RP_GLASS_CELL_H_MAX	32
 #define RP_GLASS_PAIRS		0x8100
 #define RP_GLASS_NPAIRS		256
+#define RP_GLASS_FB		0x100
+
+/*
+ * /dev/glass ioctl: copy len bytes from the caller's memory at src (an
+ * ATRANS process's window address) to the framebuffer at off, by DMA,
+ * started as a frame starts so that it stays ahead of the scan. All three
+ * multiples of 4; the display must be the framebuffer's (owner FB).
+ * Returns when the copy is done.
+ */
+struct rp_glass_present {
+	__u32 src;
+	__u32 off;
+	__u32 len;
+};
+#define RP_GLASS_PRESENT	_IOW('G', 1, struct rp_glass_present)
+/*
+ * /dev/glass ioctl: this file's program has console arg (1..) in graphics
+ * mode for its framebuffer. If the file closes with the console still in
+ * graphics mode (the program died), the driver puts it back to text.
+ */
+#define RP_GLASS_CLAIM		_IOW('G', 2, int)
 
 #endif

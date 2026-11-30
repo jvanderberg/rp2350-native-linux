@@ -1,0 +1,23 @@
+[package]
+name = "crystalx"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "The board's X server: crystalX's core protocol, on the glass display"
+
+# Its own workspace: the repository's other crates are for other targets.
+[workspace]
+
+[dependencies]
+# reads TrueType in place, drawing a glyph only when asked for
+ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# the glass display's system calls (std links musl already)
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
