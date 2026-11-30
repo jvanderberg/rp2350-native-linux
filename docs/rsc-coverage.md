@@ -452,7 +452,7 @@ Areas are listed by how common their items are overall.
 | qualified_path | 4 | `<Dog as Animal>::name()`, `Trait::method(&x)` | Book 19.2 |
 | phantom | 4 | `PhantomData` marker types | RBE 16.8 |
 | default_generic | 4 | default generic params `trait Add<Rhs = Self>` of the user's own | Book 19.2 |
-| inherent_dyn | 4 | an inherent `impl dyn X { .. }` block | Reference (implementations) |
+| inherent_dyn | 4 | an inherent `impl dyn X { .. }` block (by design, until revisited: dyn draft 3.4.1) | Reference (implementations) |
 
 #### 15. numbers and math (`num/`)
 
@@ -602,11 +602,11 @@ The earlier heads are kept as works counts:
 
 **The batch 9b probes.** 17 probes were added after d4cd7ebe's run, so
 there are 375 in all. They cover the idioms due to land next: G3's `[T; N]`
-impls (9 probes), G110 `env::var` (1), G133 `impl Trait for dyn X` (2),
+impls (9 probes), G110 `env::var` (1), G133 `impl Trait for dyn X` (1, plus the by-design inherent `impl dyn X`),
 and `Box<dyn Error>` chains (5, with #21). The tables here are for the
 358. The 17 join them from batch 10's run, and the old 358 stay countable
 on their own. One `--only` run on d4cd7ebe: 1 works (`hash/from_array`),
-4 compiler rejects, 12 std rejects. The rows are #21, #35, #37 and #38.
+4 compiler rejects (one, `traits/inherent_dyn`, now by design), 12 std rejects. The rows are #21, #35, #37 and #38.
 
 **No preview since batch 6.** The coordinator asks for the head only,
 under the Mac's load limit. The last preview, ddfacfec + std 13fa2e95 + sema
@@ -752,7 +752,7 @@ probes in brackets.
 | 35 | **G110**: `env::var` | `fn main() { println!("{}", std::env::var("X").is_err()); }` | std + runtime | L | S | 1 (0) | open | the Book's 12.5. Batch 9b adds `io/env_var_default` (`unwrap_or_else`, `var_os`, `set_var`/`remove_var`)
 | 36 | `std::time::Instant` / `Duration`, **by design for now** | `fn main() { let t = std::time::Instant::now(); println!("{}", t.elapsed().as_secs() < 60); }` | by design | L + C (a clock call) | S–M | 1 (0) | by design | rank 3. The highest by-design item after const generics (#17) |
 | 37 | **G3**: std's `[T; N]` impls: `Vec/VecDeque/HashMap/BTreeMap/BinaryHeap::from([..])`, `Box<[T]>::from`, `Hash` for arrays, `Vec<T> == [T; N]` and `&[T] == [T; N]` (G76), `[[T; N]].concat()`, `<[T; N]>::try_from(&[T])`, `array.map`, and user `impl<const N: usize> Tr for [T; N]` | `use std::collections::HashSet; fn main() { let s: HashSet<[i32; 2]> = [[0, 0]].into_iter().collect(); println!("{}", s.len()); }` → "`[i32; 2]: Hash` is not satisfied" | compiler + std | S (G3) + L | M | 8 (0), batch 9b probes | open: G3 is batch 10. `HashMap::from`/`HashSet::from` already work (`hash/from_array`) | probes: `vec/from_array`, `eq_array`, `slice_to_array` (rank 2), `concat_arrays`, `hash/array_key`, `coll/from_array`, `traits/impl_for_array` (rank 3), `basics/array_by_value` (rank 2, `arr.map`) |
-| 38 | **G133**: `impl Trait for dyn X` (Debug for `dyn Shape`, a user trait), and the inherent `impl dyn X {}` | `trait S {} impl std::fmt::Debug for dyn S { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "s") } } fn main() {}` → "this use of a `dyn` is not supported" | compiler | S | S–M | 2 (0), batch 9b probes | open | probes: `traits/impl_for_dyn` (rank 3, with a `T: ?Sized` blanket impl), `traits/inherent_dyn` (rank 4; rsc says E0116, a false reject) |
+| 38 | **G133**: `impl Trait for dyn X` (Debug for `dyn Shape`, a user trait). The inherent `impl dyn X {}` is **by design, until revisited** (dyn draft 3.4.1), with no G | `trait S {} impl std::fmt::Debug for dyn S { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "s") } } fn main() {}` → "this use of a `dyn` is not supported" | compiler | S | S–M | 1 (0), batch 9b probe | open; inherent: by design | probes: `traits/impl_for_dyn` (rank 3, with a `T: ?Sized` blanket impl); `traits/inherent_dyn` (rank 4, `//@ by-design:`, a reject that stays; rsc says E0116) |
 
 ### 3.1 Wrong output
 
@@ -848,6 +848,8 @@ design.
 - **`union`** (S+C, M).
 - **Qualified paths `<T as Trait>::f`** (S, M).
 - **`std::process::Command`, by design** (rank 4).
+- **The inherent `impl dyn X {}`, by design until revisited** (dyn draft
+  3.4.1; rank 4, `traits/inherent_dyn`).
 - **By design, all of them rank 3–4:** threads, mpsc, Arc/Mutex, async,
   and `macro_rules!` (out of scope, decided 2026-11-29; its 4 probes carry
   `//@ by-design:`).
