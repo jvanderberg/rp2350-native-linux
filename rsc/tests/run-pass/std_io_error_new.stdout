@@ -1,0 +1,27 @@
+InvalidData: negative: -1 | Custom { kind: InvalidData, error: "negative: -1" } | None
+Custom {
+    kind: InvalidData,
+    error: "negative: -1",
+}
+Other: zero | Custom { kind: Other, error: "zero" } | None
+Custom {
+    kind: Other,
+    error: "zero",
+}
+ok 5
+Other: big | Custom { kind: Other, error: "big" } | None
+Custom {
+    kind: Other,
+    error: "big",
+}
+InvalidInput: line 7: seven | Custom { kind: InvalidInput, error: Bad { line: 7, what: "seven" } } | None
+Custom {
+    kind: InvalidInput,
+    error: Bad {
+        line: 7,
+        what: "seven",
+    },
+}
+[    gone] [gone  ] [gone]
+boxed: negative: -4 | Custom { kind: InvalidData, error: "negative: -4" }
+Ok(6)

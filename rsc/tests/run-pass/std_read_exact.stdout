@@ -1,0 +1,13 @@
+slice 4: Ok [97, 98, 99, 100] rest [101, 102, 103]
+slice 5 of 3: Err(UnexpectedEof / failed to fill whole buffer / Error { kind: UnexpectedEof, message: "failed to fill whole buffer" }) [9, 9, 9, 9, 9] rest []
+slice 0 of 0: Ok
+trickle 8: Ok Ok("01234567")
+  read(8) -> 3, read(5) -> 3, read(2) -> Interrupted, read(2) -> 2
+trickle 4 of 2: Err(UnexpectedEof / failed to fill whole buffer / Error { kind: UnexpectedEof, message: "failed to fill whole buffer" }) Ok("89..")
+  read(4) -> 2, read(2) -> Interrupted, read(2) -> 0
+&mut: Ok [120, 121] calls 1
+buf 3: Ok Ok("hel") (filled Ok(5))
+buf 6: Ok Ok("lo, wo")
+buf 9 of 3: Err(UnexpectedEof / failed to fill whole buffer / Error { kind: UnexpectedEof, message: "failed to fill whole buffer" }) [114, 108, 100]
+  read(8192) -> 5, read(8192) -> 5, read(8192) -> Interrupted, read(8192) -> 2, read(8192) -> 0
+framed: Ok("hello"), left 1

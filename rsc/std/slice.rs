@@ -1313,6 +1313,47 @@ impl<T: Copy> SliceCopyExt<T> for [T] {
     }
 }
 
+/// G152: core's array::TryFromSliceError: Debug `TryFromSliceError(())`,
+/// Display its message (padded, a str's).
+#[derive(Debug, Clone, Copy)]
+pub struct TryFromSliceError(());
+
+impl super::fmt::Display for TryFromSliceError {
+    fn fmt(&self, f: &mut super::fmt::Formatter<'_>) -> super::fmt::Result {
+        f.pad("could not convert slice to array")
+    }
+}
+
+/// G152: core's `<[T; N]>::try_from(&[T])` (`T: Copy`): N elements copied
+/// out, or the error for any other length. `size_of::<[u8; N]>()` is N,
+/// and the read keeps the marker in a type (3.9).
+impl<'a, T: Copy, const N: usize> super::convert::TryFrom<&'a [T]> for [T; N] {
+    type Error = TryFromSliceError;
+    fn try_from(a: &'a [T]) -> Result<[T; N], TryFromSliceError> {
+        if a.len() != size_of::<[u8; N]>() {
+            return Err(TryFromSliceError(()));
+        }
+        Ok(unsafe { ptr_read(SliceExt::as_ptr(a) as *const [T; N]) })
+    }
+}
+
+/// G76: `a == b` across element types (`T: PartialEq<U>`, so
+/// `[String] == [&str]`): the lengths, then each pair in order until one
+/// differs, as core's SlicePartialEq (`ne` is `!eq`, as its not_equal).
+pub(crate) fn eq_by<T: PartialEq<U>, U>(a: &[T], b: &[U]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// `[T]` methods for `T: PartialEq`, comparing as rustc's (an element
 /// against the needle, a prefix or suffix as a slice `==`).
 pub trait SliceEqExt<T> {

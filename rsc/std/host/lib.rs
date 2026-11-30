@@ -33,6 +33,8 @@ pub mod collections;
 // (`fmt.rs` is rsc-only: this crate's fmt is core's, fmt.rs below.)
 #[path = "../env.rs"]
 pub mod env;
+// (`error.rs` is rsc-only: std-lite's Box is `T: Sized` under rustc, so
+// there is no `Box<dyn Error>` here.)
 #[path = "../f32.rs"]
 pub mod f32;
 #[path = "../f64.rs"]

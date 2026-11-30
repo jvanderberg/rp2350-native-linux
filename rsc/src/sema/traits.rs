@@ -517,8 +517,9 @@ impl Sema {
     /// with the headers unified (`ys`'s Param(j) as nx + j), a bound of
     /// either fails at concrete types, and no other crate could add that
     /// impl (its trait or its type is this crate's, or it's an Fn trait,
-    /// #[fundamental]).
-    pub fn excludes(&mut self, xs: &[TyId], nx: u32, bx: &[Bound], ys: &[TyId], ny: u32, by: &[Bound]) -> bool {
+    /// #[fundamental]). `std`: the impls are std-lite's own (G157), so
+    /// std's traits and types are this crate's.
+    pub fn excludes(&mut self, xs: &[TyId], nx: u32, bx: &[Bound], ys: &[TyId], ny: u32, by: &[Bound], std: bool) -> bool {
         let n = (nx + ny) as usize;
         // (a parameter outside `ys`'s own: no claim)
         if ys.iter().any(|&t| any_param(&self.tcx, t, &|k| k >= ny)) {
@@ -537,13 +538,13 @@ impl Sema {
             args = args.clone().iter().map(|&t| self.tcx.subst(t, &args)).collect();
         }
         let (ax, ay) = args.split_at(nx as usize);
-        self.bound_fails(bx, ax) || self.bound_fails(by, ay)
+        self.bound_fails(bx, ax, std) || self.bound_fails(by, ay, std)
     }
 
     /// Whether a bound of `bs` at `iargs` fails at concrete types, its
     /// trait or type this crate's (excludes').
     #[inline(never)]
-    fn bound_fails(&mut self, bs: &[Bound], iargs: &[TyId]) -> bool {
+    fn bound_fails(&mut self, bs: &[Bound], iargs: &[TyId], std: bool) -> bool {
         let n = iargs.len() as u32;
         for b in bs {
             if b.tr == COPY {
@@ -559,7 +560,7 @@ impl Sema {
             if core::iter::once(&bt).chain(&ba).any(|&t| any_param(&self.tcx, t, &|_| true)) {
                 continue;
             }
-            let local = |f: FileId| f == FileId(0) || self.mod_files.iter().any(|m| m.2 == f);
+            let local = |f: FileId| f == FileId(0) || self.mod_files.iter().any(|m| m.2 == f) || (std && self.is_std_file(f));
             let mine = local(self.traits[b.tr as usize].file) || matches!(*self.tcx.kind(bt), TyKind::Adt(a, _) if local(self.tcx.adt(a).file)) || self.fn_kind(b.tr).is_some();
             if mine && self.select(bt, b.tr, &ba, &[], 0).is_none() {
                 return true;
