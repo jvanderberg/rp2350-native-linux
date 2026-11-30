@@ -1,6 +1,5 @@
 //@ milestone: M6
 //@ expect: accept
-//@ known: S: G127: the drop glue's signature (rt.rs fresh_regions) gives a `dyn` outside a `&` `'static`, so a struct's `Option<Box<dyn Tr + 'a>>` field is E0521 at its drop
 // A `Box<dyn FnMut + 'a>` inside an Option, a Vec or a tuple in a struct
 // with a lifetime: an event's handlers, registered, fired, dropped.
 struct Ev<'a> {

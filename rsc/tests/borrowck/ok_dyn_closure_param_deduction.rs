@@ -1,6 +1,5 @@
 //@ milestone: M6
 //@ expect: accept
-//@ known: S: G124: a closure's parameter types aren't deduced from an expected `dyn Fn*` type (E0614, E0282)
 // Closures whose parameter types come only from an expected dyn Fn*
 // type: pushed boxed into a `Vec<Box<dyn FnMut(&mut i32)>>`, passed as
 // `&dyn Fn(&mut Vec<i32>)`, and bound to a `&dyn Fn(&i32) -> i32`.

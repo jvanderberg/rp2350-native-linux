@@ -1,6 +1,5 @@
 //@ milestone: M6
 //@ expect: accept
-//@ known: S: G126: a `Box<dyn ..>` written in a body (`let`, `as`) is ascribed `+ 'static`; rustc infers its object lifetime there
 // The object lifetime default of a `Box<dyn Tr>` written in a body (a
 // `let` type, an `as` cast) is inferred, not `'static` (the reference:
 // "inferred in expressions"): a boxed closure borrowing a local, used

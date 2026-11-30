@@ -1,6 +1,5 @@
 //@ milestone: M5
 //@ expect: accept
-//@ known: S: G126: a `Box<dyn ..>` written in a body (`as Box<dyn GetCtxt>`) is ascribed `+ 'static`; rustc infers it there
 // From rustc's tests/ui/regions/regions-trait-1.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
 // with its //@ directives and //~ annotations removed.
 struct Ctxt {
