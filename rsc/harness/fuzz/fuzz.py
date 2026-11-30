@@ -58,6 +58,12 @@ REPO = os.path.dirname(R)
 FOUND = os.path.join(HERE, "found")
 WORK = os.path.join(R, "target", "harness")
 T = "armv7-unknown-linux-musleabi"
+NATIVE_WORK = os.environ.get("NATIVE_WORK") or os.path.expanduser("~/.cache/rp2350-native-work")
+# where the programs run (harness/runner.sh): native.sh on the host, or in-container.sh
+# in an rp2350-native-tcc container; unset, native once native-setup.sh has built it
+RUNNER = os.environ.get("RSC_RUNNER") or (
+    "native" if all(os.access(os.path.join(NATIVE_WORK, f), os.X_OK)
+                    for f in ("bin/armrun", "tcc-cross-board/armv7m-tcc")) else "docker")
 # panic=abort: rsc doesn't unwind, so a panic runs no destructors; with
 # unwind the oracle would print the drops of everything live at the panic
 ORACLE_FLAGS = ["--edition", "2021", "--target", T, "-C", "overflow-checks=on", "-C", "debuginfo=0", "-A", "warnings",
@@ -90,8 +96,8 @@ class EnvError(Exception):
 
 
 ENV_ERR = re.compile(r"could not write|No space left|Permission denied|Read-only file system")
-# qemu itself failing (a truncated executable from a full disk), not the program
-QEMU_ERR = re.compile(r"^qemu-arm: |Error while loading|Exec format error|cannot execute", re.M)
+# qemu (or armrun) itself failing (a truncated executable from a full disk), not the program
+QEMU_ERR = re.compile(r"^qemu-arm: |^armrun: fatal: |Error while loading|Exec format error|cannot execute", re.M)
 
 
 def alive(pid):
@@ -107,7 +113,8 @@ def alive(pid):
 def remove_stale():
     """rsc-fuzz-PID-* containers and WORK/fuzz-PID-* batch, fuzz-PID-*-t retime and fuzz-std-PID
     dirs whose fuzzer is gone (killed with -9, say)."""
-    p = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}"], stdout=subprocess.PIPE, text=True)
+    p = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}"], stdout=subprocess.PIPE, text=True) \
+        if RUNNER == "docker" else subprocess.CompletedProcess([], 0, "")
     for name in p.stdout.split():
         m = re.match(r"rsc-fuzz-(\d+)-\d+$", name)
         if m and not alive(int(m.group(1))):
@@ -190,6 +197,27 @@ class Container:
             self.name = None
 
 
+class Native:
+    """Container's counterpart on the host (RSC_RUNNER=native): native.sh runs a batch, the
+    programs under armrun (exit status 128+N for a signal, no core files), in parallel."""
+
+    def __init__(self, jobs):
+        self.jobs = jobs
+
+    def run(self, out_dir, rsrt):
+        env = dict(os.environ, TIMEOUT=os.environ.get("FUZZ_TIMEOUT", "10"), JOBS=str(self.jobs))
+        p = subprocess.run(["bash", os.path.join(H, "native.sh"), out_dir, rsrt], env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if p.returncode != 0:
+            raise EnvError("native.sh failed (%d): %s" % (p.returncode, p.stdout.strip()[-300:]))
+
+    def size(self):
+        return "native"
+
+    def close(self):
+        pass
+
+
 class Runner:
     """Builds and runs batches of programs: oracle and candidate."""
 
@@ -213,7 +241,7 @@ class Runner:
 
     def start(self):
         if self.container is None:
-            self.container = Container()
+            self.container = Native(self.jobs) if RUNNER == "native" else Container()
 
     def close(self):
         if self.container:

@@ -15,7 +15,8 @@
 #   3. tcc: the board's cross tcc, for NAME.c
 # In the rp2350-native-tcc image (bench-in-container.sh) each program runs
 # under qemu-arm once for its output and once with -singlestep -d exec,
-# which logs every instruction executed: a histogram of the PCs. bench.py
+# which logs every instruction executed: a histogram of the PCs. With the
+# native runner (runner.sh) on the host instead: armrun, and armrun -hist. bench.py
 # then reports, per program and compiler: the text of the program's own
 # object file, and the instructions executed in its own functions (those
 # defined in that object: not libc, std or librsrt) and in all. Outputs
@@ -29,7 +30,8 @@ R=$(dirname "$H")
 REPO=$(dirname "$R")
 TC=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$REPO/rust-toolchain.toml")
 T=armv7-unknown-linux-musleabi
-RSRT=${RSRT:-$R/runtime/librsrt.a}
+. "$H/runner.sh"
+RSRT=${RSRT:-$(rsc_rsrt "$R")}
 RSC_FLAGS=${RSC_FLAGS:-}
 
 names=("$@")
@@ -63,6 +65,11 @@ for n in "${names[@]}"; do
 	[[ -f $H/bench/$n.c ]] && cp "$H/bench/$n.c" "$W/tcc/"
 done
 
+if [[ $RSC_RUNNER == native ]]; then
+	bash "$H/bench-in-container.sh" "$W" "$RSRT"
+	python3 "$H/bench.py" "$W" "${names[@]}"
+	exit
+fi
 case $RSRT in "$REPO"/*) rsrt=/native/${RSRT#"$REPO"/} ;; *) echo "bench.sh: RSRT must be under $REPO" >&2; exit 2 ;; esac
 cdir=/native/rsc/target/bench/$run
 if [[ -d $REPO/tcc/tinycc ]]; then

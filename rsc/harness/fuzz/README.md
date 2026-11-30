@@ -56,7 +56,11 @@ last and nth are O(n), a 4e9 span times out).
    `--rm`, replaced every 25 batches and removed at exit) runs
    `harness/in-container.sh` on the batch, in its own `/work/rsc-fuzz-…`
    directory that is removed afterwards: the oracle under qemu-arm, each candidate linked by the
-   board's cross tcc with `librsrt.a` and run under qemu-arm.
+   board's cross tcc with `librsrt.a` and run under qemu-arm. With the
+   native runner (`harness/runner.sh`: the default once
+   `harness/native-setup.sh` has run) there is no container:
+   `harness/native.sh` does the same on the host, under armrun, in
+   parallel (the status line says `container native`).
 4. `compare.py`'s rules: stdout (floats as values), the status class
    (0, 101, other), a panic's `LINE:COL`.
 
