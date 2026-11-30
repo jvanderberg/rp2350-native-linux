@@ -46,7 +46,12 @@ touch "$Q/pending"
 awk 'NF>=3 {last[$1]=$0; if (!($1 in seen)) {order[++n]=$1; seen[$1]=1}} END {for (i=1;i<=n;i++) print last[order[i]]}' "$Q/pending" > "$Q/pending.new"
 mv "$Q/pending.new" "$Q/pending"
 if [ -s "$Q/solo" ]; then
-	head -1 "$Q/solo" | tr '\034' '\n' > "$Q/round"; sed -i '' 1d "$Q/solo"
+	# a retried head whose branch has a newer head waiting is dropped: the
+	# newer head is gated instead
+	head -1 "$Q/solo" | tr '\034' '\n' |
+		awk 'NR==FNR {if (NF>=2) newer[$1]=$2; next} !($1 in newer) || newer[$1]==$2' "$Q/pending" - > "$Q/round"
+	sed -i '' 1d "$Q/solo"
+	[ -s "$Q/round" ] || { echo "mq.sh: a retried group was superseded by newer heads"; exit 0; }
 else
 	cp "$Q/pending" "$Q/round"; : > "$Q/pending"
 fi
