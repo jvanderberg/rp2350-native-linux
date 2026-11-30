@@ -10,8 +10,9 @@
 #    `armrun -atrans` (-Z time-passes --emit=obj): armrun emulates the board
 #    kernel's ATRANS data block (linux/drivers/rp2350/rp2350-atrans.c:
 #    placement, growth, shrink), and its getrusage reports what the board
-#    does, the text plus the block's high-water. The figure is the largest
-#    "peak memory" time-passes prints.
+#    does, the text plus the block's high-water. The figure is armrun's
+#    (its getrusage high-water: time-passes' "peak memory", and the same
+#    for a compile that dies of the block's 4 MiB before it prints one).
 # 3. the ratchet, harness/memory-known.txt ("NAME PEAK HEAP" lines, #
 #    comments). PEAK is the figure above; HEAP is rsc's own heap peak
 #    (time-passes' "heap peak", the allocator's most bytes mapped). PEAK
@@ -91,7 +92,10 @@ if [[ ${#only[@]} -gt 0 ]]; then printf '%s\n' "${only[@]}"; else
 		ed=$(sed -n "s,^//@ edition: *\([0-9]*\).*,--edition \1,p" "$src")
 		st=0
 		"$ARMRUN" -atrans -t "$TIMEOUT" "$RSC" -Z time-passes $ed --emit=obj -o /dev/null "$src" > "$OUT/$n.log" 2>&1 || st=$?
-		kib=$(sed -n "s/.*peak memory \([0-9]*\) KiB.*/\1/p" "$OUT/$n.log" | sort -n | tail -1)
+		# the armrun figure (ru_maxrss): the last time-passes line is short
+		# of it when the compile dies of the 4 MiB block (many_blocks)
+		kib=$(sed -n "s/^armrun: atrans: .*: peak \([0-9]*\) KiB.*/\1/p" "$OUT/$n.log")
+		[ -n "$kib" ] || kib=$(sed -n "s/.*peak memory \([0-9]*\) KiB.*/\1/p" "$OUT/$n.log" | sort -n | tail -1)
 		# a fault (the stack, as the board has it: armrun -atrans maps the
 		# 64 KiB below the data) or the timeout: no figure, a failure
 		[ $st -ge 124 ] && kib=crash$st
