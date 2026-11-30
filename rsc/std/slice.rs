@@ -10,7 +10,7 @@ use super::option::Option::{self, None, Some};
 use super::result::Result::{self, Err, Ok};
 use super::cmp::{Ord, Ordering, PartialEq, PartialOrd};
 use super::vec::Vec;
-use super::iter::Range;
+use super::iter::{Range, RangeInclusive};
 use super::borrow::Borrow;
 use super::string::String;
 
@@ -42,14 +42,22 @@ pub trait SliceExt<T> {
         if n == 0 { None } else { Some(&mut s[n - 1]) }
     }
 
-    fn get(&self, index: usize) -> Option<&T> {
+    /// G60: by an index or a range (core's SliceIndex).
+    /// (`T: 'a`: the result doesn't name T, so it isn't implied.)
+    fn get<'a, I: SliceIndex<[T]>>(&'a self, index: I) -> Option<&'a I::Output>
+    where
+        T: 'a,
+    {
         let s = self.__rsc_s();
-        if index < s.len() { Some(&s[index]) } else { None }
+        index.get(s)
     }
 
-    fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+    fn get_mut<'a, I: SliceIndex<[T]>>(&'a mut self, index: I) -> Option<&'a mut I::Output>
+    where
+        T: 'a,
+    {
         let s = self.__rsc_m();
-        if index < s.len() { Some(&mut s[index]) } else { None }
+        index.get_mut(s)
     }
 
     #[track_caller]
@@ -465,6 +473,62 @@ impl<'a, T> IntoIterator for &'a mut [T] {
     type IntoIter = IterMut<'a, T>;
     fn into_iter(self) -> IterMut<'a, T> {
         IterMut::new(self)
+    }
+}
+
+// ---- G60: get and get_mut by an index or a range ----
+
+/// core's SliceIndex (`get`/`get_mut`'s argument): a usize, a Range or a
+/// RangeInclusive of usize (the other ranges come with G71).
+pub trait SliceIndex<S: ?Sized> {
+    type Output: ?Sized;
+    fn get(self, s: &S) -> Option<&Self::Output>;
+    fn get_mut(self, s: &mut S) -> Option<&mut Self::Output>;
+}
+
+impl<T> SliceIndex<[T]> for usize {
+    type Output = T;
+    fn get(self, s: &[T]) -> Option<&T> {
+        if self < s.len() { Some(&s[self]) } else { None }
+    }
+    fn get_mut(self, s: &mut [T]) -> Option<&mut T> {
+        if self < s.len() { Some(&mut s[self]) } else { None }
+    }
+}
+
+impl<T> SliceIndex<[T]> for Range<usize> {
+    type Output = [T];
+    fn get(self, s: &[T]) -> Option<&[T]> {
+        if self.start > self.end || self.end > s.len() { None } else { Some(&s[self.start..self.end]) }
+    }
+    fn get_mut(self, s: &mut [T]) -> Option<&mut [T]> {
+        if self.start > self.end || self.end > s.len() { None } else { Some(&mut s[self.start..self.end]) }
+    }
+}
+
+/// core's: None for an end of usize::MAX, else the exclusive range (empty
+/// at the end once the range is exhausted).
+fn incl_range(r: RangeInclusive<usize>) -> Option<Range<usize>> {
+    if r.end == usize::MAX {
+        return None;
+    }
+    let start = if r.exhausted { r.end + 1 } else { r.start };
+    Some(Range { start, end: r.end + 1 })
+}
+
+impl<T> SliceIndex<[T]> for RangeInclusive<usize> {
+    type Output = [T];
+    fn get(self, s: &[T]) -> Option<&[T]> {
+        match incl_range(self) {
+            Some(r) => r.get(s),
+            None => None,
+        }
+    }
+    fn get_mut(self, s: &mut [T]) -> Option<&mut [T]> {
+        match incl_range(self) {
+            Some(r) => r.get_mut(s),
+            None => None,
+        }
     }
 }
 

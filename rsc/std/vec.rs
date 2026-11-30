@@ -14,7 +14,7 @@ use super::ops::{Deref, DerefMut, Index, IndexMut};
 use super::default::Default;
 use super::intrinsics::forget;
 use super::iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator};
-use super::slice::{byte_add, end_of, items_between, Iter, IterMut, SliceExt};
+use super::slice::{byte_add, end_of, items_between, Iter, IterMut, SliceExt, SliceIndex};
 
 pub struct Vec<T> {
     pub(crate) ptr: *mut T,
@@ -232,12 +232,13 @@ impl<T> Vec<T> {
         other
     }
 
-    pub fn get(&self, index: usize) -> Option<&T> {
-        if index < self.len { Some(unsafe { &*self.at(index) }) } else { None }
+    /// G60: by an index or a range (core's, through `[T]`).
+    pub fn get<I: SliceIndex<[T]>>(&self, index: I) -> Option<&I::Output> {
+        index.get(self.as_slice())
     }
 
-    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
-        if index < self.len { Some(unsafe { &mut *self.at(index) }) } else { None }
+    pub fn get_mut<I: SliceIndex<[T]>>(&mut self, index: I) -> Option<&mut I::Output> {
+        index.get_mut(self.as_mut_slice())
     }
 
     pub fn first(&self) -> Option<&T> {
