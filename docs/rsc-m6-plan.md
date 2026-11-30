@@ -266,6 +266,14 @@ pub unsafe fn rs_getenv(name: *const u8, len: usize, out: *mut *const u8) -> isi
 L adds host versions of the same functions to std/host/intrinsics.rs,
 built on libc, for std-tests.
 
+Amended 2026-11-30 (G125, for G123): one compile-time intrinsic, not a
+runtime call, appended after `rs_getenv`:
+`pub fn is_copy<T>() -> bool { loop {} }`, true exactly when `T: Copy`,
+folded to a constant per instance at mono (no RtFn, no C symbol). std uses
+it so that vec::IntoIter and array::IntoIter are TrustedRandomAccessNoCoerce
+exactly as core's (`T: Copy`). The host build answers it with a
+`Copy`-bounded helper trait or core's equivalent.
+
 **3.5.3 `write!`/`writeln!` into an `io::Write` (S, a hook).** Today
 sema lowers `write!(w, ...)` only when w's type implements `fmt::Write`.
 The new rule:
