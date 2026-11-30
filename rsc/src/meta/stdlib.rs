@@ -43,6 +43,25 @@ impl SemaRecords {
     }
 }
 
+/// std's files' line tables, read one at a time when a location is asked.
+struct StdLines(Reader);
+
+impl crate::ty::LazyLines for StdLines {
+    fn line_of(&self, off: u32, len: u32, at: u32) -> (u32, u32) {
+        let b = self.0.borrow_mut().read_in(super::Sec::Files, off, len).unwrap_or_default();
+        let mut r = super::leb::Rd::new(&b);
+        let (mut line, mut start) = (0, 0u32);
+        for i in 0..r.count().unwrap_or(0) as u32 {
+            let s = start.wrapping_add(r.u32().unwrap_or(0));
+            if s > at {
+                break;
+            }
+            (line, start) = (i, s);
+        }
+        (line, start)
+    }
+}
+
 /// std's fns for `ty::Fns`: one record read and decoded per fn used.
 pub struct StdFns {
     rm: Reader,
@@ -106,7 +125,7 @@ impl StdLib {
             self.remap = Rc::new(self.rm.borrow_mut().import(tcx, sy)?);
             return Ok(());
         }
-        let (m, sum) = self.rm.borrow_mut().import_lazy(tcx, sy)?;
+        let (m, sum) = self.rm.borrow_mut().import_lazy(tcx, sy, Rc::new(StdLines(self.rm.clone())))?;
         self.remap = Rc::new(m);
         let n = self.remap.fns.len() as u32;
         tcx.fns.set_lib(n, Rc::new(StdFns { rm: self.rm.clone(), m: self.remap.clone(), sum, failed: Cell::new(false) }));

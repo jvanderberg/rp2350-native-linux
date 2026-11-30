@@ -368,11 +368,8 @@ impl<'t> Cx<'t> {
                 return sf.line_col(src, at);
             }
         }
-        let line = match sf.line_starts.binary_search(&at) {
-            Ok(i) => i,
-            Err(i) => i.max(1) - 1,
-        };
-        (line as u32 + 1, at - sf.line_starts.get(line).copied().unwrap_or(0) + 1)
+        let (line, start) = sf.line_of(at);
+        (line + 1, at - start + 1)
     }
 
     /// Words of each argument and where they go.
@@ -449,6 +446,7 @@ impl<'t> Cx<'t> {
                 }
             }
             Callee::Generic(..) | Callee::Trait(..) => Err(err("a generic call reached codegen")),
+            Callee::Virtual(..) => Err(err("dyn: not yet")),
         }
     }
 
@@ -1040,6 +1038,7 @@ impl<'c, 't> Fx<'c, 't> {
         let l = self.l(c.ty);
         Ok(match &c.kind {
             ConstKind::Zst => CVal::None,
+            ConstKind::Vtable(..) => return Err(err("a generic constant reached codegen")),
             ConstKind::Int(v) | ConstKind::Float(v) => {
                 if l.zst() {
                     return Ok(CVal::None);
@@ -2265,7 +2264,7 @@ impl<'c, 't> Fx<'c, 't> {
                 self.goto(*target)
             }
             TermKind::Call { func, args, dest, target } => {
-                self.call(func, args, dest)?;
+                self.call_hooked(func, args, dest)?;
                 match target {
                     Some(b) => self.goto(*b),
                     None => Ok(()),
@@ -2354,10 +2353,41 @@ impl<'c, 't> Fx<'c, 't> {
         Ok(())
     }
 
-    fn call(&mut self, func: &Callee, args: &[Operand], dest: &Place) -> R<()> {
-        let (params, ret, ext, _div) = self.cx.sig(self.body, func)?;
+    /// A call, or (`cfg(test)`) one of dyn's test hooks: a virtual call
+    /// or a `Box<dyn>` drop (docs/rsc-m6-dyn-codegen.md).
+    fn call_hooked(&mut self, func: &Callee, args: &[Operand], dest: &Place) -> R<()> {
+        #[cfg(test)]
+        if let Callee::Fn(f) = func {
+            if let Some(&(_, k)) = self.cx.test_dyn.vcalls.iter().find(|v| v.0 == *f) {
+                return self.call(func, args, dest, Some(k));
+            }
+            if self.cx.test_dyn.box_drop == Some(*f) {
+                return self.drop_box_dyn(&args[0]);
+            }
+        }
+        self.call(func, args, dest, None)
+    }
+
+    /// The drop of a `Box<dyn Trait>` (data, vtable): rsrt's
+    /// `rs_box_dyn_drop(data, vt)`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn drop_box_dyn(&mut self, b: &Operand) -> R<()> {
+        self.load_op(b, R0, R1)?;
+        self.call_ext("rs_box_dyn_drop");
+        Ok(())
+    }
+
+    /// A call; `virt`: a virtual call (plan 3.4) of method k of the
+    /// vtable of `args[0]`, a `&dyn`/`&mut dyn` (data, vtable), whose
+    /// data pointer is the callee's `self`.
+    fn call(&mut self, func: &Callee, args: &[Operand], dest: &Place, virt: Option<u32>) -> R<()> {
+        let (mut params, ret, ext, _div) = self.cx.sig(self.body, func)?;
         if params.len() != args.len() {
             return Err(err("call: wrong argument count"));
+        }
+        if virt.is_some() {
+            let u8t = self.cx.tcx.intern(TyKind::Int(IntTy::U8));
+            params[0] = self.cx.tcx.intern(TyKind::RawPtr(crate::ty::Mutbl::Not, u8t));
         }
         let abi = self.cx.abi(&params, ret, ext);
         // where each aggregate argument's words come from: unaligned ones
@@ -2438,6 +2468,25 @@ impl<'c, 't> Fx<'c, 't> {
             let (b, o, _) = self.addr_of(dest, R0)?;
             self.add_imm(R0, b, o);
         }
+        if let Some(k) = virt {
+            // the arguments are in r0-r3 (r0: the data word); the
+            // vtable is the receiver's second word: lr and r12 are free
+            let (Operand::Copy(p) | Operand::Move(p)) = &args[0] else { return Err(err("virtual call: receiver not a place")) };
+            let (b, o, _) = self.addr_of(p, LR)?;
+            self.ld(Mem::W, R12, b, o + 4);
+            self.ld(Mem::W, R12, R12, 12 + 4 * k as i32);
+            self.a.blx(R12);
+        } else {
+            self.callee(func)?;
+        }
+        let dead = dest.proj.is_empty() && self.elided[dest.local.0 as usize];
+        if let (Ret::Regs(_), false) = (abi.ret, dead) {
+            self.store_place(dest, R0, R1)?;
+        }
+        Ok(())
+    }
+
+    fn callee(&mut self, func: &Callee) -> R<()> {
         match func {
             Callee::Fn(f) => {
                 let s = self.fn_sym(*f)?;
@@ -2467,11 +2516,7 @@ impl<'c, 't> Fx<'c, 't> {
                     self.a.blx(R12);
                 }
             }
-            Callee::Generic(..) | Callee::Trait(..) => return Err(err("a generic call reached codegen")),
-        }
-        let dead = dest.proj.is_empty() && self.elided[dest.local.0 as usize];
-        if let (Ret::Regs(_), false) = (abi.ret, dead) {
-            self.store_place(dest, R0, R1)?;
+            Callee::Generic(..) | Callee::Trait(..) | Callee::Virtual(..) => return Err(err("a generic call reached codegen")),
         }
         Ok(())
     }
@@ -2985,6 +3030,7 @@ impl Session {
                     cx.obj.define_data(s, Sec::Rodata, &b, 1);
                     s
                 }
+                DataDef::Vtable { .. } => return Err(err("dyn: not yet")),
                 DataDef::Loc { file, line, col } => cx.loc(file, line, col),
                 DataDef::Spec { fill, width, precision, flags, align, ty } => {
                     let s = cx.obj.declare(b"", Bind::Local);

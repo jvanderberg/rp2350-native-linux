@@ -898,7 +898,7 @@ impl<'a> B<'a> {
             let kind = match c {
                 Callee::Fn(f) => ConstKind::FnAddr(f),
                 Callee::Generic(f, a) | Callee::Trait(f, a) => ConstKind::GenericFnAddr(f, a),
-                Callee::Ptr(_) => ConstKind::Zst,
+                Callee::Ptr(_) | Callee::Virtual(..) => ConstKind::Zst,
             };
             return Operand::Const(Const { ty: fp, kind });
         }
@@ -1597,7 +1597,7 @@ impl<'a> B<'a> {
                             match self.s.callee(f, targs) {
                                 Callee::Fn(f) => ConstKind::FnAddr(f),
                                 Callee::Generic(f, a) | Callee::Trait(f, a) => ConstKind::GenericFnAddr(f, a),
-                                Callee::Ptr(_) => ConstKind::Zst,
+                                Callee::Ptr(_) | Callee::Virtual(..) => ConstKind::Zst,
                             }
                         }
                         _ => {

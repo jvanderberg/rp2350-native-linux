@@ -131,6 +131,11 @@ pub enum ConstKind {
     /// only, replaced by `FnAddr(instance)` when the body is instantiated;
     /// never reaches codegen.
     GenericFnAddr(FnId, Vec<TyId>),
+    /// The vtable of type `.0` as dyn type `.1` (contract 3.4.4): in
+    /// generic bodies only (`.0` mentions the body's `Param`s), replaced by
+    /// `DataAddr(vtable)` when the body is instantiated; never reaches
+    /// codegen.
+    Vtable(TyId, TyId),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -334,6 +339,11 @@ pub enum Callee {
     /// is instantiated; never reaches codegen. Borrowck types it as
     /// `Generic(decl, args)`.
     Trait(FnId, Vec<TyId>),
+    /// A virtual call (contract 3.4.6): method slot `.0` of the vtable of
+    /// `args[0]`, a `&dyn`/`&mut dyn` (data, vtable) whose data pointer is
+    /// the callee's `self`; `.1` is the method's declaration in the trait
+    /// (its FnId, for borrowck's typing, as `Trait`'s).
+    Virtual(u32, FnId),
 }
 
 #[derive(Clone, Debug, PartialEq)]

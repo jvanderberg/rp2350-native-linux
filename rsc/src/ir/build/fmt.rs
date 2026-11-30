@@ -908,7 +908,7 @@ impl<'a> B<'a> {
         let kind = match self.s.callee(FnId(sw), alloc::vec![at]) {
             Callee::Fn(f) => ConstKind::FnAddr(f),
             Callee::Generic(f, x) | Callee::Trait(f, x) => ConstKind::GenericFnAddr(f, x),
-            Callee::Ptr(_) => ConstKind::Zst,
+            Callee::Ptr(_) | Callee::Virtual(..) => ConstKind::Zst,
         };
         let ft = self.fn_ptr_ty(FnId(sw), &[at]);
         let f = self.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Const(Const { ty: ft, kind }), p.ptr_c), p.ptr_c, span);

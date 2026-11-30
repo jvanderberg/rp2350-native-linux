@@ -1271,6 +1271,7 @@ impl Sema {
             TyKind::Str => out.push_str("str"),
             TyKind::Never => out.push('!'),
             TyKind::Closure(..) => out.push_str("{closure}"),
+            TyKind::Dyn(..) => out.push_str("dyn"),
             TyKind::Tuple(ts) => {
                 out.push('(');
                 for (i, &x) in ts.iter().enumerate() {
