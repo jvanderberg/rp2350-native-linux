@@ -9,7 +9,7 @@
 //! Workarounds for rsc gaps are marked with the gap's name (G1, G5, G6:
 //! docs/rsc-m6-plan.md), to undo when they close.
 
-use super::cmp::{Ord, Ordering, PartialOrd};
+use super::cmp::{Ord, Ordering, PartialEq, PartialOrd};
 use super::clone::Clone;
 use super::default::Default;
 use super::fmt;
@@ -113,8 +113,7 @@ pub trait Iterator {
         Enumerate { iter: self, count: 0 }
     }
 
-    /// G6: `Peekable<Self, Self::Item>` (core's is `Peekable<Self>`).
-    fn peekable(self) -> Peekable<Self, Self::Item>
+    fn peekable(self) -> Peekable<Self>
     where
         Self: Sized,
     {
@@ -1451,16 +1450,22 @@ fn step_size(n: usize, step_minus_one: usize, first: bool) -> usize {
 
 impl<I: ExactSizeIterator> ExactSizeIterator for StepBy<I> {}
 
-/// G6: core's is `Peekable<I: Iterator>`, whose `peeked` is
-/// `Option<Option<I::Item>>`; rsc can't bound a struct's parameter, so
-/// the item type is a second parameter, always `I::Item`.
-#[derive(Clone)]
-pub struct Peekable<I, T> {
+/// G64: core's shape, now that rsc has G6 (a field's `I::Item`).
+pub struct Peekable<I: Iterator> {
     iter: I,
-    peeked: Option<Option<T>>,
+    peeked: Option<Option<I::Item>>,
 }
 
-impl<I: Iterator> Iterator for Peekable<I, I::Item> {
+impl<I: Iterator + Clone> Clone for Peekable<I>
+where
+    I::Item: Clone,
+{
+    fn clone(&self) -> Peekable<I> {
+        Peekable { iter: self.iter.clone(), peeked: self.peeked.clone() }
+    }
+}
+
+impl<I: Iterator> Iterator for Peekable<I> {
     type Item = I::Item;
     fn __rsc_spec() -> u8 {
         I::__rsc_spec() & 1
@@ -1521,7 +1526,7 @@ impl<I: Iterator> Iterator for Peekable<I, I::Item> {
     }
 }
 
-impl<I: DoubleEndedIterator> DoubleEndedIterator for Peekable<I, I::Item> {
+impl<I: DoubleEndedIterator> DoubleEndedIterator for Peekable<I> {
     fn next_back(&mut self) -> Option<I::Item> {
         match &mut self.peeked {
             Some(None) => None,
@@ -1560,9 +1565,9 @@ impl<I: DoubleEndedIterator> DoubleEndedIterator for Peekable<I, I::Item> {
     }
 }
 
-impl<I: ExactSizeIterator> ExactSizeIterator for Peekable<I, I::Item> {}
+impl<I: ExactSizeIterator> ExactSizeIterator for Peekable<I> {}
 
-impl<I: Iterator> Peekable<I, I::Item> {
+impl<I: Iterator> Peekable<I> {
     /// The next item, kept for the next `next`.
     pub fn peek(&mut self) -> Option<&I::Item> {
         if self.peeked.is_none() {
@@ -1582,6 +1587,44 @@ impl<I: Iterator> Peekable<I, I::Item> {
             Some(Some(x)) => Some(x),
             _ => None,
         }
+    }
+
+    /// G64: the next item if `func` is true of it; else it stays peeked.
+    pub fn next_if<F: FnOnce(&I::Item) -> bool>(&mut self, func: F) -> Option<I::Item> {
+        let unpeek = match self.next() {
+            Some(item) => {
+                if func(&item) {
+                    return Some(item);
+                }
+                Some(item)
+            }
+            None => None,
+        };
+        self.peeked = Some(unpeek);
+        None
+    }
+
+    /// The next item if it equals `expected`.
+    pub fn next_if_eq<T: ?Sized>(&mut self, expected: &T) -> Option<I::Item>
+    where
+        I::Item: PartialEq<T>,
+    {
+        self.next_if(|next: &I::Item| *next == *expected)
+    }
+}
+
+/// G64: `iter::from_fn(f)`: `f()` each `next`.
+pub fn from_fn<T, F: FnMut() -> Option<T>>(f: F) -> FromFn<F> {
+    FromFn(f)
+}
+
+#[derive(Clone)]
+pub struct FromFn<F>(F);
+
+impl<T, F: FnMut() -> Option<T>> Iterator for FromFn<F> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        (self.0)()
     }
 }
 
