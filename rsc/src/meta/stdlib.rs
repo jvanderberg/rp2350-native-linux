@@ -189,8 +189,8 @@ impl StdLib {
         let (m, mut sum) = self.rm.borrow_mut().import_lazy(tcx, sy, Rc::new(StdLines(self.rm.clone())), strs)?;
         self.remap = Rc::new(m);
         let at = core::mem::take(&mut sum.data);
-        tcx.data.set_lib(self.remap.data.len() as u32, Rc::new(StdData { rm: self.rm.clone(), m: self.remap.clone(), at, failed: Cell::new(false) }));
-        let n = self.remap.fns.len() as u32;
+        tcx.data.set_lib(self.remap.data.n, Rc::new(StdData { rm: self.rm.clone(), m: self.remap.clone(), at, failed: Cell::new(false) }));
+        let n = self.remap.fns.n;
         tcx.fns.set_lib(n, Rc::new(StdFns { rm: self.rm.clone(), m: self.remap.clone(), sum, failed: Cell::new(false) }));
         Ok(())
     }
@@ -208,9 +208,9 @@ impl StdLib {
 
     /// The crate's fn `f`, if it is one of std's: its id in std.
     pub fn std_fn(&self, f: FnId) -> Option<u32> {
-        let f0 = self.remap.fns.first()?.0;
-        let i = f.0.checked_sub(f0)?;
-        (i < self.remap.fns.len() as u32).then_some(i)
+        let r = self.remap.fns;
+        let i = f.0.checked_sub(r.lo)?;
+        (r.imported() && i < r.n).then_some(i)
     }
 
     /// The body of std's generic fn `f` (the crate's id), its ids the

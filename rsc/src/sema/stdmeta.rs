@@ -37,11 +37,14 @@ impl StdInfos {
 
 impl LazyInfos for StdInfos {
     fn load(&self, off: u32, len: u32) -> FnInfo {
+        // the record with its length first
         let rec = self.recs.read(off, len).unwrap_or_default();
-        let n = rec.len();
+        let n = rec.len() as u32;
         let mut d = De { rd: Win::of(rec), m: &self.m, err: None };
+        let l = d.u();
+        let at = d.rd.at();
         let f = d.fninfo();
-        if d.err.is_some() || n != len as usize {
+        if d.err.is_some() || n != len || at.checked_add(l) != Some(n) {
             // the placeholder: sema reports the failure (`Infos::load_failed`)
             self.failed.set(true);
         }
@@ -642,18 +645,19 @@ impl De<'_, '_> {
 }
 
 impl Sema {
-    /// Imports std's tables (the sema section `sec`, its ids through `m`)
-    /// into a crate that has its root file and nothing declared yet.
-    /// The sema section's tables, all of it (tests).
+    /// [`import_std_from`](Sema::import_std_from) over the whole section
+    /// `sec` (tests).
     #[cfg(test)]
     pub fn import_std(&mut self, sec: &[u8], m: &Remap) -> R<()> {
         self.import_std_from(Win::of(sec.to_vec()), m)
     }
 
-    /// The sema section's tables, read through `w` (F3a: a window at a
-    /// time; the FnInfo records stay in the file, `StdInfos`).
+    /// Imports std's tables (the sema section, read through `w`, its ids
+    /// through `m`) into a crate that has its root file and nothing
+    /// declared yet. `w` reads a window at a time (F3a); the FnInfo
+    /// records stay in the file (`StdInfos`).
     pub fn import_std_from(&mut self, w: Win, m: &Remap) -> R<()> {
-        if m.fns.first().is_some_and(|f| f.0 != 0) || m.adts.first().is_some_and(|a| a.0 != 0) {
+        if m.fns.lo != 0 || m.adts.lo != 0 {
             return Err(Error::Corrupt);
         }
         let mut d = De { rd: w, m, err: None };
@@ -680,12 +684,14 @@ impl Sema {
             self.mods.push(ModInfo { scope, parent, path, file });
         }
         let n = d.n();
-        let mut ix = Vec::with_capacity(n);
+        // each record's start (its length's), then the end: 4 B a fn
+        let mut ix = Vec::with_capacity(n + 1);
         // std's synthesized fns (built, in libstd.a) are found, not
         // rebuilt (drop glue: through `tcx.drop_glue`, F's), and its
         // FnCall impls: from each record's head
         for i in 0..n {
             // the record's head (its source), then past the rest
+            ix.push(d.rd.at());
             let len = d.u();
             let at = d.rd.at();
             let src = d.src();
@@ -694,7 +700,6 @@ impl Sema {
                 d.fail();
             }
             d.rd.skip(len.saturating_sub(used) as usize);
-            ix.push((at, len));
             use FnSrc::*;
             match src {
                 Debug(_) | Eq(_) | Cmp(..) | Display(_) | FmtImpl(..) | Clone(_) | Default(_) | From(..) | ClosureOnce(_) | Hash(..) => self.synth.push(FnId(i as u32)),
@@ -702,6 +707,7 @@ impl Sema {
                 _ => {}
             }
         }
+        ix.push(d.rd.at());
         self.fninfo.set_lib(ix);
         let n = d.n();
         for _ in 0..n {

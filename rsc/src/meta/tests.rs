@@ -161,7 +161,8 @@ fn dyn_tags_round_trip() {
     let u8_ = tcx.intern(TyKind::Int(crate::ty::IntTy::U8));
     let dy = tcx.intern(TyKind::Dyn(7, vec![u8_]));
     let r = tcx.intern(TyKind::Ref(crate::ty::Mutbl::Not, dy));
-    tcx.add_data(DataDef::Vtable { ty: u8_, methods: vec![None, Some(FnId(0))] });
+    // (no method: the file has no fns, so `FnId(0)` would be past its table)
+    tcx.add_data(DataDef::Vtable { ty: u8_, methods: vec![None, None] });
     let file = RmetaWriter::new(0).finish(&tcx, &sy, b"");
     let (mut t2, mut sy2) = (Tcx::new(), Interner::new());
     let mut rd = Rmeta::open(Bytes(&file)).unwrap();
@@ -339,7 +340,7 @@ fn corpus_round_trip() {
 
 #[test]
 fn remap_ids() {
-    use crate::ty::{FnId, TyId};
+    use crate::ty::TyId;
     let (_, c, bs) = corpus().into_iter().find(|(n, ..)| n.ends_with("/hello.rs")).unwrap();
     let c = c.unwrap();
     let b = &bs[0];
@@ -348,7 +349,7 @@ fn remap_ids() {
     // every type id + 1000, every fn id + 7
     let m = Remap {
         tys: (0..c.tcx.tys.len() as u32).map(|i| TyId(i + 1000)).collect(),
-        fns: (0..c.tcx.fns.len() as u32).map(|i| FnId(i + 7)).collect(),
+        fns: super::Ids { lo: 7, n: c.tcx.fns.len() as u32 },
         ..Remap::default()
     };
     let d = decode_body(&buf, &m).unwrap();
