@@ -70,29 +70,29 @@ Areas are listed by how common their items are overall.
 
 | # | Area | Items | Rank 1 | Rank 2 | Rank 3 | Rank 4 |
 |---|---|---|---|---|---|---|
-| 1 | basics | 22 | 13 | 5 | 3 | 1 |
+| 1 | basics | 23 | 13 | 6 | 3 | 1 |
 | 2 | control flow | 10 | 6 | 2 | 2 | 0 |
 | 3 | ownership, borrowing, slices, lifetimes | 10 | 6 | 4 | 0 | 0 |
 | 4 | structs and methods | 10 | 6 | 2 | 2 | 0 |
 | 5 | enums, match and patterns | 22 | 6 | 10 | 5 | 1 |
 | 6 | String, &str and char | 31 | 12 | 13 | 5 | 1 |
-| 7 | Vec and slices | 26 | 8 | 11 | 6 | 1 |
+| 7 | Vec and slices | 30 | 8 | 14 | 7 | 1 |
 | 8 | formatting | 20 | 6 | 8 | 4 | 2 |
 | 9 | iterators | 30 | 7 | 15 | 6 | 2 |
 | 10 | closures and fn pointers | 12 | 1 | 5 | 6 | 0 |
 | 11 | Option and Result methods | 10 | 3 | 5 | 2 | 0 |
-| 12 | errors and panics | 16 | 5 | 9 | 1 | 1 |
-| 13 | HashMap and HashSet | 14 | 5 | 8 | 1 | 0 |
-| 14 | traits and generics | 40 | 6 | 22 | 9 | 3 |
+| 12 | errors and panics | 21 | 5 | 12 | 2 | 2 |
+| 13 | HashMap and HashSet | 16 | 5 | 9 | 2 | 0 |
+| 14 | traits and generics | 43 | 6 | 22 | 11 | 4 |
 | 15 | numbers and math | 22 | 5 | 10 | 5 | 2 |
-| 16 | io, env, fs, process | 17 | 3 | 8 | 6 | 0 |
+| 16 | io, env, fs, process | 18 | 3 | 8 | 7 | 0 |
 | 17 | Box, Rc, RefCell, Cell, mem | 13 | 0 | 8 | 4 | 1 |
-| 18 | other collections | 6 | 0 | 2 | 3 | 1 |
+| 18 | other collections | 7 | 0 | 2 | 4 | 1 |
 | 19 | modules and attributes | 10 | 0 | 6 | 4 | 0 |
 | 20 | macro_rules | 4 | 0 | 0 | 3 | 1 |
 | 21 | advanced | 6 | 0 | 0 | 1 | 5 |
 | 22 | unsupported by design | 7 | 0 | 2 | 4 | 1 |
-| | **Total** | **358** | **98** | **155** | **82** | **23** |
+| | **Total** | **375** | **98** | **163** | **89** | **25** |
 
 ### 1.4 The items
 
@@ -118,6 +118,7 @@ Areas are listed by how common their items are overall.
 | overflow_panic | 2 | integer overflow panics (overflow checks on) | Book 3.2 |
 | int_consts | 2 | `i32::MAX`, `u8::MIN`, `u64::MAX`, `usize::MAX` | std |
 | type_inference | 2 | inference from later use (`Vec::new()` then push) | RBE 5.3 |
+| array_by_value | 2 | arrays by value: `for x in [..]`, `[..].into_iter()`, `arr.map(..)`, `Default`, Debug of nested arrays | std (edition 2021) |
 | static_items | 3 | `static` items (immutable) | Book 19.1 |
 | type_alias | 3 | `type Km = i32;`, a generic alias | Book 19.3 |
 | nested_fn | 3 | a fn declared inside a fn | RBE 9 |
@@ -254,12 +255,16 @@ Areas are listed by how common their items are overall.
 | iter_pos | 2 | `iter().position`, `iter().rposition` | std |
 | vec_of_structs | 2 | a Vec of structs, sorted by a field | std |
 | max_min | 2 | `iter().max()`, `min()`, on ints | std |
+| from_array | 2 | `Vec::from([..])`, `[..].into()` as a Vec, `Box<[T]>::from([..])` (G3) | std |
+| eq_array | 2 | Vec, slice and array compared with array literals: `v == [..]`, `&[..][..] == v`, `&v[..] == [..]`, `assert_ne!` (G76, G3) | std |
+| slice_to_array | 2 | `<[T; N]>::try_from(&slice)`, `slice.try_into()` into an array (G3) | std |
 | binary_search | 3 | `binary_search` | std |
 | windows_chunks | 3 | `windows(2)`, `chunks(3)`, `chunks_exact` | std |
 | drain | 3 | `drain(..)`, `drain(1..3)` | std |
 | capacity | 3 | `with_capacity`, `capacity`, `reserve` | std |
 | fill | 3 | `fill`, `iter_mut` assignment | std |
 | rotate | 3 | `rotate_left`, `rotate_right` | std |
+| concat_arrays | 3 | `[[T; N]].concat()`, `Vec<[T; N]>` flatten, sort and dedup (G3) | std |
 | splice_dedup_key | 4 | `dedup_by_key`, `splice`, `split_off` | std |
 
 #### 8. formatting (`fmt/`)
@@ -372,8 +377,13 @@ Areas are listed by how common their items are overall.
 | main_result | 2 | `fn main() -> Result<(), String>` returning Err (exit 1) | Book 9.3 |
 | parse_error | 2 | handling `ParseIntError` (`map_err`, Display of it) | Book 9.2 |
 | unreachable_todo | 2 | `unreachable!`, `todo!`, `unimplemented!` | std |
+| box_dyn_from | 2 | `?` from a user error, io::Error and ParseIntError into `Box<dyn Error>`; `format!(..).into()`; `Box<dyn Error + Send + Sync>` | Book 9.3, RBE 18.5 |
+| main_box_err | 2 | `fn main() -> Result<(), Box<dyn Error>>` that returns Err (stderr "Error: ..", exit 1) | Book 9.3 |
+| error_enum_from | 2 | an error enum implementing Error, `From` for two error types, `?` into it, `main() -> Result<(), AppError>` | RBE 18.5 |
 | expect_msg | 3 | `expect("msg")` panic message and location | Book 9.2 |
+| error_chain | 3 | an error with `source()`, walked with `while let Some(s) = e.source()`, through `Box<dyn Error>` | RBE 18.5, std::error::Error |
 | refcell_panic | 4 | `RefCell` double `borrow_mut` panic | Book 15.5 |
+| downcast | 4 | `e.downcast_ref::<T>()` and `is::<T>()` on `Box<dyn Error>` | std::error::Error |
 
 #### 13. HashMap and HashSet (`hash/`)
 
@@ -392,7 +402,9 @@ Areas are listed by how common their items are overall.
 | set_ops | 2 | `union`, `intersection`, `difference`, `symmetric_difference` | std |
 | struct_key | 2 | a `#[derive(Hash, PartialEq, Eq)]` struct as a key | Book 8.3 |
 | tuple_key | 2 | `(i32, i32)` keys (grid coordinates) | std |
+| from_array | 2 | `HashMap::from([(k, v), ..])`, `HashSet::from([..])` (G3) | std |
 | retain | 3 | `retain`, `drain`, `extend` | std |
+| array_key | 3 | arrays as keys: `HashMap<[i32; 2], _>`, `HashSet<[u8; 3]>` (Hash for [T; N], G3) | AoC-style grids |
 
 #### 14. traits and generics (`traits/`)
 
@@ -435,9 +447,12 @@ Areas are listed by how common their items are overall.
 | impl_deref | 3 | `impl Deref` for a smart pointer of the user's own | Book 15.2 |
 | as_ref | 3 | `fn f<S: AsRef<str>>(s: S)`, `Into<String>` params | std |
 | dyn_generic_mix | 3 | a generic fn over `T: ?Sized + Trait` called with a `dyn` | std |
+| impl_for_array | 3 | a user trait for `[T; N]`: `impl<T: Display, const N: usize> Tr for [T; N]` (G3) | std-style impls |
+| impl_for_dyn | 3 | `impl Trait for dyn X` (Debug, a user trait) and a blanket impl over `T: ?Sized` (G133) | std-style impls |
 | qualified_path | 4 | `<Dog as Animal>::name()`, `Trait::method(&x)` | Book 19.2 |
 | phantom | 4 | `PhantomData` marker types | RBE 16.8 |
 | default_generic | 4 | default generic params `trait Add<Rhs = Self>` of the user's own | Book 19.2 |
+| inherent_dyn | 4 | an inherent `impl dyn X { .. }` block | Reference (implementations) |
 
 #### 15. numbers and math (`num/`)
 
@@ -487,6 +502,7 @@ Areas are listed by how common their items are overall.
 | env_var | 3 | `env::var("HOME")` and its `Err` | Book 12.5 |
 | path | 3 | `Path::new`, `PathBuf`, `join`, `extension`, `file_name` | std |
 | open_options | 3 | `OpenOptions::new().append(true)`, `fs::create_dir`, `read_dir` | std |
+| env_var_default | 3 | `env::var(..)` with a default (`unwrap_or_else`, `ok().and_then(parse)`), `env::var_os`, `set_var` then read (G110) | Book 12.5 |
 
 #### 17. Box, Rc, RefCell, Cell, mem (`ptr/`)
 
@@ -515,6 +531,7 @@ Areas are listed by how common their items are overall.
 | btreeset | 3 | `BTreeSet` insert, iteration in order, `range` | std |
 | binaryheap | 3 | `BinaryHeap` push and pop, `Reverse` for a min-heap (Dijkstra) | std |
 | btree_range | 3 | `BTreeMap::range`, `first_key_value`, `last_key_value` | std |
+| from_array | 3 | `BTreeMap::from`, `BTreeSet::from`, `VecDeque::from`, `BinaryHeap::from` on arrays (G3, G36) | std |
 | linkedlist | 4 | `LinkedList` | std |
 
 #### 19. modules and attributes (`modules/`)
@@ -582,6 +599,14 @@ The earlier heads are kept as works counts:
 - ddfacfec, in `results-ddfacfec.tsv`, native;
 - 61fafed, in `results-61fafed.tsv`, Docker;
 - c281289, in `results-c281289.tsv`, Docker.
+
+**The batch 9b probes.** 17 probes were added after d4cd7ebe's run, so
+there are 375 in all. They cover the idioms due to land next: G3's `[T; N]`
+impls (9 probes), G110 `env::var` (1), G133 `impl Trait for dyn X` (2),
+and `Box<dyn Error>` chains (5, with #21). The tables here are for the
+358. The 17 join them from batch 10's run, and the old 358 stay countable
+on their own. One `--only` run on d4cd7ebe: 1 works (`hash/from_array`),
+4 compiler rejects, 12 std rejects. The rows are #21, #35, #37 and #38.
 
 **No preview since batch 6.** The coordinator asks for the head only,
 under the Mac's load limit. The last preview, ddfacfec + std 13fa2e95 + sema
@@ -703,28 +728,31 @@ coordinator's.
 "Planned" means a docs/rsc-m6-plan.md item covers it.
 
 **Columns:** Probes is the count blocked on c281289 (or, for #31 on, on
-ddfacfec), with rank-1 probes in brackets.
+ddfacfec; for #37 on, the batch 9b probes on d4cd7ebe), with rank-1
+probes in brackets.
 
 | # | Gap | Minimal repro | Class | Owner | Size | Probes (r1) | Status | Note |
 |---|---|---|---|---|---|---|---|---|
-| 4 | case conversion: `to_uppercase`/`to_lowercase` (str, String, char), `make_ascii_uppercase`/`lowercase` | `fn main() { println!("{}", "ab".to_uppercase()); }` | std | L | M | 6 (2) | open again: the ASCII-only methods are reverted (as decided), so it's a reject, not wrong. The full G65 comes after C's F0a. `make_ascii_uppercase`/`lowercase` are in (d4cd7ebe) | Unicode case needs rustc 1.97's tables, as `is_alphabetic` has |
+| 4 | case conversion: `to_uppercase`/`to_lowercase` (str, String, char), `make_ascii_uppercase`/`lowercase` | `fn main() { println!("{}", "ab".to_uppercase()); }` | std | L (routed: **G65**, batch 10) | M | 6 (2) | open again: the ASCII-only methods are reverted (as decided), so it's a reject, not wrong. The full G65 comes after C's F0a. `make_ascii_uppercase`/`lowercase` are in (d4cd7ebe) | Unicode case needs rustc 1.97's tables, as `is_alphabetic` has |
 | 8 | **G76**: `Vec<T> == [T; N]`, `assert_eq!(v, [1, 2])` | `fn main() { assert_eq!(vec![1, 2], [1, 2]); }` → E0308 | std (const generics) | L | M | 2 (1) | open | rustc's impl is `PartialEq<[U; N]> for Vec<T>`. Tests compare with array literals all the time |
 | 9 | slice methods: `windows`, `chunks`, `chunks_exact`, `is_sorted` and `get(a..b)` (**G60**), `binary_search_by`, `partition_point`, `rotate_left`/`right`, `drain`, `splice`, `dedup_by_key`, `shrink_to_fit`, `into_boxed_slice`, `as_mut_ptr` | `fn main() { println!("{}", [1, 2, 3].windows(2).count()); }` | std | L | S–M | 9 (2) | partly: `windows`, `chunks`, `chunks_exact`, `is_sorted` and `get(a..b)` (G60), `dedup_by_key`, `binary_search_by`, `partition_point` and `drain` are in; `rotate_*`, `splice`, `shrink_to_fit`, `into_boxed_slice` and `as_mut_ptr` are open | `windows`/`chunks` are everyday Advent-of-Code tools. `get(range)` needs SliceIndex |
-| 10 | Iterator adapters: `flatten`, `find_map`, `max_by`/`min_by`, `rposition`, `cycle`, `partition`, `unzip`, `scan`, `inspect`, `map_while`, `Iterator::eq` (**G87**), `Peekable::next_if` (**G64**); `iter::{once, repeat, empty}` (**G43**), `from_fn`, `successors`, `repeat_with` | `fn main() { let v: Vec<i32> = vec![Some(1), None].into_iter().flatten().collect(); println!("{:?}", v); }` | std | L | S each | 12 (0) | partly: `find_map`, `flatten`, `max_by`/`min_by`, `inspect`, G87, G64, G43 and `from_fn` are in; `rposition`, `cycle`, `partition`, `unzip`, `scan`, `map_while`, `successors` and `repeat_with` are open | `inspect` and `unzip` are planned 3.7.3 |
+| 10 | **G138** (the rest): Iterator adapters: `flatten`, `find_map`, `max_by`/`min_by`, `rposition`, `cycle`, `partition`, `unzip`, `scan`, `inspect`, `map_while`, `Iterator::eq` (**G87**), `Peekable::next_if` (**G64**); `iter::{once, repeat, empty}` (**G43**), `from_fn`, `successors`, `repeat_with` | `fn main() { let v: Vec<i32> = vec![Some(1), None].into_iter().flatten().collect(); println!("{:?}", v); }` | std | L (routed, G138) | S each | 12 (0) | partly: `find_map`, `flatten`, `max_by`/`min_by`, `inspect`, G87, G64, G43 and `from_fn` are in; `rposition`, `cycle`, `partition`, `unzip`, `scan`, `map_while`, `successors` and `repeat_with` are open | `inspect` and `unzip` are planned 3.7.3 |
 | 14 | Option/Result, the rest: `Option::flatten`, `as_deref` (**G39**), `Option<&T>::cloned`; `Result::is_ok_and`, `is_err_and` | `fn main() { println!("{:?}", Some(Some(1)).flatten()); }` | std | L | S | 5 (0) | partly: `as_deref`, `cloned` and `Option::flatten` are in; `is_ok_and` and `is_err_and` are open | planned 3.7.2 |
-| 15 | str patterns, the rest: closure patterns (`find(char::is_whitespace)`, `trim_start_matches(char::is_numeric)`), `trim_start_matches`/`trim_end_matches` (**G67**), `replacen`, `rsplit_once`; `matches`, `match_indices`, `split_terminator` (**G40**) | `fn main() { println!("{:?}", "a b".find(char::is_whitespace)); }` → "`fn item: Pattern` is not satisfied" | std | L | S | 5 (1) | partly: `matches`, closure patterns (G25) and `trim_*_matches` (G67) are in; `split_terminator`, `match_indices` (G40), `replacen` and `rsplit_once` are open | closure patterns wait for G25 |
-| 17 | const generics, **by design for now** | `fn sum<const N: usize>(a: [i32; N]) -> i32 { a.iter().sum() }` | by design | S + C | L | 1 (0) | by design | rank 2. It would also unblock gap 8, `Hash for [T; N]` and the `to/from_*_bytes` methods. It ranks highest of the by-design items |
+| 15 | str patterns, the rest: closure patterns (`find(char::is_whitespace)`, `trim_start_matches(char::is_numeric)`), `trim_start_matches`/`trim_end_matches` (**G67**), `matches`, `match_indices`, `split_terminator`, `replacen`, `rsplit_once` (**G40**, with `replacen` and `rsplit_once` folded in) | `fn main() { println!("{:?}", "a b".find(char::is_whitespace)); }` → "`fn item: Pattern` is not satisfied" | std | L | S | 5 (1) | partly: `matches`, closure patterns (G25) and `trim_*_matches` (G67) are in; G40's `split_terminator`, `match_indices`, `replacen` and `rsplit_once` are open | closure patterns wait for G25 |
+| 17 | const generics, **by design for now** | `fn sum<const N: usize>(a: [i32; N]) -> i32 { a.iter().sum() }` | by design | S + C | L | 1 (0) | by design | rank 2. **G3** (plan 3.9, batch 10) is the minimal part: `const N: usize` on impls only, for std's `[T; N]` impls (gap #37). Const-generic fns and structs stay by design (`design/const_generic`)
 | 18 | std conversions: **G85** (`TryFrom`/`TryInto` from the 2021 prelude, `From<char> for String`, `from_utf8`); `char::from_u32` (**G41**); `from_str_radix` (**G54**); and `Into<Vec<u8>>`/`Box<str>`/`Option<T>` | `fn main() { println!("{:?}", u8::try_from(300i32).is_err()); }` | std | L | S | 4 (0) | partly: `from_utf8`, `char::from_u32`, `from_str_radix` (G54) and `TryFrom`/`TryInto` are in; `From<char> for String` and the Intos (`Vec<u8>`, `Box<str>`, `Option<T>`) are open | |
-| 20 | float and int methods: float `rem_euclid`, `clamp`, `total_cmp`, `is_finite`, `is_sign_*`; int `unsigned_abs`, `count_zeros`, `rotate_*`, `swap_bytes`, `next_power_of_two`, `isqrt`, `ilog*`, `to/from_le/be_bytes`; `f64::consts` (`PI`, `E`, `TAU`) | `fn main() { println!("{} {}", 2.5f64.clamp(0.0, 1.0), std::f64::consts::PI); }` | std | L (consts: +C/S, std consts in .rmeta, G14) | S | 10 (0) | partly: all the listed methods are in; `f64::consts` is open (G14, FORMAT 16) | |
-| 21 | `std::error::Error` | `use std::error::Error; #[derive(Debug)] struct E; impl std::fmt::Display for E { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "e") } } impl Error for E {} fn main() {}` | std | L (+S: "this standard library trait is not supported") | S | 2 (0) | open | `Box<dyn Error>` also needs 3.4 |
-| 22 | **G36**: `VecDeque` | `use std::collections::VecDeque; fn main() { let mut q = VecDeque::new(); q.push_back(1); println!("{:?}", q.pop_front()); }` | std | L | M | 1 (0) | partly: `VecDeque` is in; `From<[T; N]>` is open | routed. Every BFS |
+| 20 | float and int methods: float `rem_euclid`, `clamp`, `total_cmp`, `is_finite`, `is_sign_*`; int `unsigned_abs`, `count_zeros`, `rotate_*`, `swap_bytes`, `next_power_of_two`, `isqrt`, `ilog*`, `to/from_le/be_bytes`; `f64::consts` (`PI`, `E`, `TAU`) | `fn main() { println!("{} {}", 2.5f64.clamp(0.0, 1.0), std::f64::consts::PI); }` | std | L (consts: L, starting after the prelude commit; G14) | S | 10 (0) | partly: all the listed methods are in; `f64::consts` is open (G14, FORMAT 16) | |
+| 21 | `std::error::Error`, `Box<dyn Error>`, `?` from main | `use std::error::Error; #[derive(Debug)] struct E; impl std::fmt::Display for E { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "e") } } impl Error for E {} fn main() {}` | std | L: plan 3.4's error.rs, blocked on S's G134–G137 (routed 2026-11-30) | S | 2 (0); 7 with the batch 9b probes | open | Ranked above #3 and #4 by hand (coordinator agrees): `main() -> Result<(), Box<dyn Error>>` is everyday code. Batch 9b probes: `errors/box_dyn_from`, `main_box_err`, `error_enum_from` (rank 2), `error_chain` (`source()` chains, rank 3), `downcast` (rank 4)
+| 22 | **G36**: `VecDeque` | `use std::collections::VecDeque; fn main() { let mut q = VecDeque::new(); q.push_back(1); println!("{:?}", q.pop_front()); }` | std | L (routed; `From<[T; N]>` after G3 lands, batch 10) | M | 1 (0) | partly: `VecDeque` is in; `From<[T; N]>` is open | routed. Every BFS |
 | 23 | `BTreeMap` / `BTreeSet` (`range`, `first_key_value`, ordered iteration) | `use std::collections::BTreeMap; fn main() { let mut m = BTreeMap::new(); m.insert(2, 'b'); m.insert(1, 'a'); println!("{:?}", m); }` | std | L | L (M as a sorted Vec) | 4 (0) | partly: `BTreeMap` and `BTreeSet` are in, with `range` and `first_key_value`; `From<[T; N]>` for `BTreeSet` is open (as for VecDeque, #22) | a sorted Vec matches rustc's observable behaviour |
 | 31 | **G107**: `Extend<&T>` for Vec: `v.extend(slice.iter())`, `v.extend(&other)` | `fn main() { let mut v = vec![1]; v.extend([2, 3].iter()); println!("{:?}", v); }` → E0277 "`Iter<i32>: IntoIterator<..>` is not satisfied" | std | L | S | 1 (0) | open | new in the list; rank 2. `extend_from_slice` works |
 | 32 | **G108**: `static mut` | `static mut N: u32 = 0; fn main() { unsafe { N += 1; println!("{}", N); } }` | compiler | S | S | 1 (0) | open | the Book's 19.1. Immutable statics work |
 | 33 | **G109**: the `cfg!(..)` macro | `fn main() { println!("{}", cfg!(target_os = "linux")); }` → "the macro `cfg!` is not supported" | compiler | S | S | 1 (0) | open | exposed by G83 (`#[cfg]` items work now) |
 | 34 | **G70**: `AsRef<str>` / `AsRef<[T]>` bounds | `fn f<S: AsRef<str>>(s: S) -> usize { s.as_ref().len() } fn main() { println!("{}", f("ab")); }` → "this standard library trait is not supported" | std + compiler | L | S | 1 (0) | open | `impl Into<String>` params work. On 72919300 it also blocks `traits/dyn_generic_mix`, now past 3.4: `Box<dyn Speak>::as_ref()` |
-| 35 | **G110**: `env::var` | `fn main() { println!("{}", std::env::var("X").is_err()); }` | std + runtime | L | S | 1 (0) | open | the Book's 12.5 |
+| 35 | **G110**: `env::var` | `fn main() { println!("{}", std::env::var("X").is_err()); }` | std + runtime | L | S | 1 (0) | open | the Book's 12.5. Batch 9b adds `io/env_var_default` (`unwrap_or_else`, `var_os`, `set_var`/`remove_var`)
 | 36 | `std::time::Instant` / `Duration`, **by design for now** | `fn main() { let t = std::time::Instant::now(); println!("{}", t.elapsed().as_secs() < 60); }` | by design | L + C (a clock call) | S–M | 1 (0) | by design | rank 3. The highest by-design item after const generics (#17) |
+| 37 | **G3**: std's `[T; N]` impls: `Vec/VecDeque/HashMap/BTreeMap/BinaryHeap::from([..])`, `Box<[T]>::from`, `Hash` for arrays, `Vec<T> == [T; N]` and `&[T] == [T; N]` (G76), `[[T; N]].concat()`, `<[T; N]>::try_from(&[T])`, `array.map`, and user `impl<const N: usize> Tr for [T; N]` | `use std::collections::HashSet; fn main() { let s: HashSet<[i32; 2]> = [[0, 0]].into_iter().collect(); println!("{}", s.len()); }` → "`[i32; 2]: Hash` is not satisfied" | compiler + std | S (G3) + L | M | 8 (0), batch 9b probes | open: G3 is batch 10. `HashMap::from`/`HashSet::from` already work (`hash/from_array`) | probes: `vec/from_array`, `eq_array`, `slice_to_array` (rank 2), `concat_arrays`, `hash/array_key`, `coll/from_array`, `traits/impl_for_array` (rank 3), `basics/array_by_value` (rank 2, `arr.map`) |
+| 38 | **G133**: `impl Trait for dyn X` (Debug for `dyn Shape`, a user trait), and the inherent `impl dyn X {}` | `trait S {} impl std::fmt::Debug for dyn S { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "s") } } fn main() {}` → "this use of a `dyn` is not supported" | compiler | S | S–M | 2 (0), batch 9b probes | open | probes: `traits/impl_for_dyn` (rank 3, with a `T: ?Sized` blanket impl), `traits/inherent_dyn` (rank 4; rsc says E0116, a false reject) |
 
 ### 3.1 Wrong output
 
