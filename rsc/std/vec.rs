@@ -12,7 +12,7 @@ use super::clone::Clone;
 use super::cmp::{Eq, PartialEq};
 use super::ops::{Deref, DerefMut, Index, IndexMut};
 use super::default::Default;
-use super::intrinsics::forget;
+use super::intrinsics::{forget, is_copy};
 use super::fmt;
 use super::iter::{slice_range, DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator, RangeBounds};
 use super::slice::{byte_add, end_of, items_between, Iter, IterMut, SliceExt, SliceIndex};
@@ -470,17 +470,15 @@ impl<T> IntoIter<T> {
 }
 
 /// G123: whether T is Copy, core's `NonDrop` (vec::IntoIter is then
-/// TrustedRandomAccessNoCoerce). Every T is taken as Copy for now (the
-/// README's known difference). G125: exact once is_copy lands.
+/// TrustedRandomAccessNoCoerce): G125's is_copy, folded at mono.
 fn copy_items<T>() -> bool {
-    true
+    is_copy::<T>()
 }
 
 impl<T> Iterator for IntoIter<T> {
     type Item = T;
     /// TrustedLen; TrustedRandomAccessNoCoerce when T is Copy (core's
-    /// NonDrop), never TrustedRandomAccess proper (alloc's). (G125: exact
-    /// once is_copy lands.)
+    /// NonDrop), never TrustedRandomAccess proper (alloc's).
     fn __rsc_spec() -> u8 {
         if copy_items::<T>() { 3 } else { 1 }
     }

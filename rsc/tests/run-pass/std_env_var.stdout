@@ -1,0 +1,15 @@
+"RSC_SURELY_UNSET_VAR_110" Err(NotPresent) None
+environment variable not found | true
+"" Err(NotPresent) None
+environment variable not found | true
+"A=B" Err(NotPresent) None
+environment variable not found | true
+"NUL\0IN" Err(NotPresent) None
+environment variable not found | true
+true
+not present
+"café \"q\" 'a'\t!" 15 false Some("café \"q\" 'a'\t!")
+"x" true true
+true Ok("x")
+café "q" 'a'	! ""
+environment variable was not valid unicode: "zz" / NotUnicode("zz") / true
