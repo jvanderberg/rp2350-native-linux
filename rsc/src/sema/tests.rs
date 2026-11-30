@@ -172,6 +172,23 @@ fn rs_user_main() -> i32 {
     assert_eq!(got, want, "got:\n{}", got);
 }
 
+/// G3 (plan 3.9): what an impl's `const N: usize` doesn't cover says so,
+/// and a signature's `[T; N]` prints as rustc writes it.
+#[test]
+fn const_generic_limits() {
+    for (src, what) in [
+        ("trait L { fn l(&self) -> usize; } impl<T, const N: usize> L for [T; N] { fn l(&self) -> usize { N } } fn main() {}", "a const generic parameter as a value"),
+        ("trait L { fn l(&self) -> u8; } impl<const N: usize> L for [u8; N] { fn l(&self) -> u8 { let [a, ..] = *self; a } } fn main() {}", "an array pattern on a const generic length"),
+        ("fn f<const N: usize>(a: [u8; N]) -> u8 { a[0] } fn main() {}", "a const generic parameter"),
+        ("trait L {} impl<const N: u8> L for [u8; 3] {} fn main() {}", "other than `const N: usize`"),
+    ] {
+        let (_, d) = run(src);
+        assert!(show(&d).contains(what) && show(&d).contains("not supported"), "{src}:\n{}", show(&d));
+    }
+    let (_, d) = run("trait L { fn l(&self); } impl<const N: usize> L for [u8; N] { fn l(&self) {} } fn main() { [1i32; 2].l(); }");
+    assert!(show(&d).contains("E0599"), "{}", show(&d));
+}
+
 /// G120: an impl whose bound fails at the known trait arguments is no
 /// candidate for a projection (core's blanket TryFrom beside `i8:
 /// TryFrom<u8>`; a user crate can't write the pair, rustc's E0119).
@@ -2724,6 +2741,20 @@ fn coherence_params_apart() {
     for bad in ["trait Tr {}\nstruct V<T>(T);\nimpl<T> Tr for V<T> {}\nimpl Tr for V<u8> {}\nfn main() {}", "trait Tr {}\nimpl<T> Tr for (T, T) {}\nimpl<U> Tr for (U, u8) {}\nfn main() {}"] {
         assert_eq!(codes(bad), ["E0119"], "{}", bad);
     }
+}
+
+/// G134 (L): overlap with both headers unified: `Conv<T> for T` beside
+/// `impl<E: MyErr> Conv<E> for Bx` meet only at E = Bx, and `Bx: MyErr`
+/// fails; with `impl MyErr for Bx` they conflict.
+#[test]
+fn coherence_unified_bounds() {
+    let base = "trait MyErr {}\ntrait Conv<T> { fn conv(t: T) -> Self; }\nimpl<T> Conv<T> for T { fn conv(t: T) -> T { t } }\nstruct Bx(u32);\nimpl<E: MyErr> Conv<E> for Bx { fn conv(_: E) -> Bx { Bx(1) } }\nfn main() {}\n";
+    assert!(codes(base).is_empty(), "{:?}", codes(base));
+    assert_eq!(codes(&std::format!("impl MyErr for Bx {{}}\n{base}")), ["E0119"]);
+    // std's own case, all local as when std is compiled: `From<E: Error>
+    // for Box<dyn Error>` beside `From<T> for T`, `From<String>`, `From<&str>`
+    let boxed = "use std::fmt;\ntrait Error: fmt::Debug + fmt::Display {}\ntrait Fr<T> { fn fr(t: T) -> Self; }\nimpl<T> Fr<T> for T { fn fr(t: T) -> T { t } }\nstruct Bx<T: ?Sized>(*const T);\nimpl<'a, E: Error + 'a> Fr<E> for Bx<dyn Error + 'a> { fn fr(_: E) -> Self { loop {} } }\nimpl Fr<String> for Bx<dyn Error> { fn fr(_: String) -> Self { loop {} } }\nimpl<'a> Fr<&'a str> for Bx<dyn Error + 'a> { fn fr(_: &'a str) -> Self { loop {} } }\nfn main() {}";
+    assert!(codes(boxed).is_empty(), "{:?}", codes(boxed));
 }
 
 /// `&mut Vec<{integer}>: IntoIterator` beside std's blanket impl for an

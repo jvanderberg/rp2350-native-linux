@@ -1,0 +1,55 @@
+puzzle 2: 30 givens, solved (Stats { guesses: 0, backtracks: 0, singles: 51 }), givens kept: true
+5 3 4 | 6 7 8 | 9 1 2
+6 7 2 | 1 9 5 | 3 4 8
+1 9 8 | 3 4 2 | 5 6 7
+------+-------+------
+8 5 9 | 7 6 1 | 4 2 3
+4 2 6 | 8 5 3 | 7 9 1
+7 1 3 | 9 2 4 | 8 5 6
+------+-------+------
+9 6 1 | 5 3 7 | 2 8 4
+2 8 7 | 4 1 9 | 6 3 5
+3 4 5 | 2 8 6 | 1 7 9
+puzzle 4: 27 givens, solved (Stats { guesses: 4, backtracks: 2, singles: 95 }), givens kept: true
+5 1 9 | 7 4 8 | 6 3 2
+7 8 3 | 6 5 2 | 4 1 9
+4 2 6 | 1 3 9 | 8 7 5
+------+-------+------
+3 5 7 | 9 8 6 | 2 4 1
+2 6 4 | 3 1 7 | 5 9 8
+1 9 8 | 5 2 4 | 3 6 7
+------+-------+------
+9 7 5 | 8 6 3 | 1 2 4
+8 3 2 | 4 9 1 | 7 5 6
+6 4 1 | 2 7 5 | 9 8 3
+puzzle 6: 17 givens, solved (Stats { guesses: 65, backtracks: 55, singles: 213 }), givens kept: true
+4 1 7 | 3 6 9 | 8 2 5
+6 3 2 | 1 5 8 | 9 4 7
+9 5 8 | 7 2 4 | 3 1 6
+------+-------+------
+8 2 5 | 4 3 7 | 1 6 9
+7 9 1 | 5 8 6 | 4 3 2
+3 4 6 | 9 1 2 | 7 5 8
+------+-------+------
+2 8 9 | 6 4 3 | 5 7 1
+5 7 3 | 2 9 1 | 6 8 4
+1 6 4 | 8 7 5 | 2 9 3
+puzzle 8: rejected: expected 81 cells, got 3
+puzzle 9: rejected: digit 1 repeats at r1c2
+puzzle 10: rejected: bad character 'x' at cell 80
+puzzle 12: 9 givens, no solution (Stats { guesses: 0, backtracks: 0, singles: 0 })
+puzzle 13: 30 givens, solved (Stats { guesses: 0, backtracks: 0, singles: 51 }), givens kept: true
+5 3 4 | 6 7 8 | 9 1 2
+6 7 2 | 1 9 5 | 3 4 8
+1 9 8 | 3 4 2 | 5 6 7
+------+-------+------
+8 5 9 | 7 6 1 | 4 2 3
+4 2 6 | 8 5 3 | 7 9 1
+7 1 3 | 9 2 4 | 8 5 6
+------+-------+------
+9 6 1 | 5 3 7 | 2 8 4
+2 8 7 | 4 1 9 | 6 3 5
+3 4 5 | 2 8 6 | 1 7 9
+solved 4; totals Stats { guesses: 69, backtracks: 57, singles: 410 }
+box_of(4, 7) = 5, box_of(8, 8) = 8
+empty candidates 0b111111111 (9 of them)
