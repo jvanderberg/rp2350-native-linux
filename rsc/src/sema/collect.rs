@@ -1584,6 +1584,17 @@ impl Sema {
         f
     }
 
+    /// G105: whether inherent item `d`'s impl self type may be `t` (an impl
+    /// with `k` parameters).
+    fn same_impl_ty(&self, d: Def, t: TyId, k: u32) -> bool {
+        let is = match d {
+            Def::Fn(f) => self.fninfo[f.0 as usize].self_ty,
+            Def::Const(c) => self.consts[c.0 as usize].self_ty,
+            _ => None,
+        };
+        is.is_none_or(|is| super::traits::overlap(&self.tcx, &[is], &[t], 64, k))
+    }
+
     /// G82: the index of trait `tr`'s associated const `name`.
     fn trait_const(&self, tr: u32, name: Sym) -> Option<usize> {
         self.traits[tr as usize].items.iter().position(|x| x.name == name && matches!(self.fninfo[x.decl.0 as usize].src, FnSrc::AssocConst(_)))
@@ -2276,7 +2287,9 @@ impl Sema {
         for &sub in ast.list(im.items) {
             let si = ast[sub];
             let name = si.name.unwrap_or(sym::UNDERSCORE);
-            if self.methods.iter().any(|m| m.adt == adt && m.name == name) {
+            // (G105: impls of one ADT whose self types can't be equal, as
+            // `W<&'a T>` and `W<&'a mut T>`, may share a name)
+            if self.methods.iter().any(|m| m.adt == adt && m.name == name && self.same_impl_ty(m.def, self_ty, k)) {
                 let m = cat(&["duplicate definitions with name `", self.sy.str(name), "`"]);
                 self.error(file, si.sp, Some("E0592"), m);
                 continue;

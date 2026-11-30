@@ -2612,7 +2612,7 @@ impl<'a> Ck<'a> {
                 // `&X` is copied; `&mut X` is reborrowed (`&mut *r`, two-phase)
                 let (di, ar) = if m == Mutbl::Not { (i, 0u8) } else { (i + 1, 3u8) };
                 if let Some(TyKind::Adt(a, _)) = self.kind_of(x) {
-                    let hit = self.s.methods.iter().find(|me| me.adt == a && me.name == mc.name && me.self_kind == want).map(|me| me.def);
+                    let hit = self.s.methods.iter().find(|me| me.adt == a && me.name == mc.name && me.self_kind == want && self.def_fits(me.def, x)).map(|me| me.def);
                     if let Some(Def::Fn(f)) = hit {
                         return self.method_found(e, &mc, &args, di, x, f, want, None, Some(ar));
                     }
@@ -2642,7 +2642,7 @@ impl<'a> Ck<'a> {
                 // (an associated fn without `self` is no method: the probe
                 // goes on, `W::clone(orig)` beside a Deref to a Clone type)
                 Some(TyKind::Adt(a, _)) => {
-                    let m = self.s.methods.iter().find(|m| m.adt == a && m.name == mc.name && m.self_kind != SelfKind::None).map(|m| (m.def, m.self_kind));
+                    let m = self.s.methods.iter().find(|m| m.adt == a && m.name == mc.name && m.self_kind != SelfKind::None && self.def_fits(m.def, st)).map(|m| (m.def, m.self_kind));
                     if let Some((Def::Fn(f), sk)) = m {
                         return self.method_found(e, &mc, &args, i, st, f, sk, None, None);
                     }
@@ -2727,6 +2727,34 @@ impl<'a> Ck<'a> {
             self.err(mc.name_sp, if unknown { "E0282" } else { "E0599" }, m);
         }
         self.err_ty()
+    }
+
+    /// G105: whether inherent item `d`'s impl self type may be `st`
+    /// (`impl W<&T>` beside `impl W<&mut T>`): the impl's parameters, and
+    /// inference variables, match anything.
+    fn def_fits(&self, d: Def, st: TyId) -> bool {
+        let is = match d {
+            Def::Fn(f) => self.s.fninfo[f.0 as usize].self_ty,
+            Def::Const(c) => self.s.consts[c.0 as usize].self_ty,
+            _ => None,
+        };
+        is.is_none_or(|is| self.fits(is, st))
+    }
+
+    fn fits(&self, a: TyId, b: TyId) -> bool {
+        let b = self.inf.shallow(b);
+        if is_var(b) || a == b {
+            return true;
+        }
+        match (self.s.tcx.kind(a), self.s.tcx.kind(b)) {
+            (TyKind::Param(_), _) => true,
+            (TyKind::Adt(x, xs), TyKind::Adt(y, ys)) if x == y => xs.iter().zip(ys.iter()).all(|(&p, &q)| self.fits(p, q)),
+            (TyKind::Tuple(xs), TyKind::Tuple(ys)) => xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(&p, &q)| self.fits(p, q)),
+            (TyKind::Ref(m, x), TyKind::Ref(n, y)) | (TyKind::RawPtr(m, x), TyKind::RawPtr(n, y)) => m == n && self.fits(*x, *y),
+            (TyKind::Slice(x), TyKind::Slice(y)) => self.fits(*x, *y),
+            (TyKind::Array(x, k), TyKind::Array(y, j)) => k == j && self.fits(*x, *y),
+            _ => false,
+        }
     }
 
     /// A method `f` (inherent, or trait item `tr` declared by `f`) found

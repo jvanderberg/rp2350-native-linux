@@ -2489,6 +2489,17 @@ fn impl_trait_capture_2021() {
     assert_eq!(codes_bck("fn e(x: &[u8]) -> impl Iterator<Item = &u8> { x.iter() }\nfn main() { let mut a = [1u8]; let it = e(&a); a[0] = 3; let _ = it.count(); }"), ["E0506"]);
 }
 
+/// G105: inherent impls with disjoint self types share a name; ones that
+/// can overlap are still E0592, and a receiver no impl fits is E0599.
+#[test]
+fn disjoint_inherent_impls() {
+    let w = "struct W<T>(T);\n";
+    let ok = std::format!("{w}impl<'a, T> W<&'a T> {{ fn get(&self) {{}} }}\nimpl<'a, T> W<&'a mut T> {{ fn get(&self) {{}} }}\nimpl W<u8> {{ fn k(&self) {{}} }}\nimpl W<u16> {{ fn k(&self) {{}} }}\nfn main() {{ let mut z = 1; W(&2).get(); W(&mut z).get(); W(1u8).k(); W(1u16).k(); }}");
+    assert!(codes(&ok).is_empty(), "{:?}", codes(&ok));
+    assert_eq!(codes(&std::format!("{w}impl<T> W<T> {{ fn get(&self) {{}} }}\nimpl W<u8> {{ fn get(&self) {{}} }}\nfn main() {{}}")), ["E0592"]);
+    assert_eq!(codes(&std::format!("{w}impl W<u8> {{ fn k(&self) {{}} }}\nfn main() {{ W(1u32).k(); }}")), ["E0599"]);
+}
+
 /// G82: associated consts in traits: declared, defaulted, read through
 /// a bound, `Self` or a concrete type; rustc's codes for a missing, extra
 /// or duplicate one.
