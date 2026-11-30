@@ -3106,7 +3106,7 @@ fn nz_c3(k: u32) -> Option<NzC3> {
         out = []
         args, named, specs = [], [], []
         for _ in range(self.r.randint(1, 4)):
-            c = self.r.randint(0, 4 if self.known_triggers else 3)
+            c = self.r.randint(0, 4)
             tr = ""
             if c == 0:
                 v = "FmNm(%s)" % self.pick(self.FM_STRS)
@@ -3121,7 +3121,7 @@ fn nz_c3(k: u32) -> Option<NzC3> {
                 v = "FmDt(%s, %s)" % (e, self.pick(self.FM_STRS))
                 tr = "?"
             else:
-                # known bug G147: Formatter::pad from a user Debug impl ignores width/precision
+                # Formatter::pad from a user Debug impl (G147, fixed)
                 v = "FmDp(%s)" % self.pick(self.FM_STRS)
                 tr = "?"
             sp = self.fm_spec(args, named)
@@ -3137,7 +3137,7 @@ fn nz_c3(k: u32) -> Option<NzC3> {
             out.append('%sprintln!("%s fm %s", %s);' % (pad, fname, fs, al))
         if self.chance(0.3):
             k = self.r.randint(0, 3)
-            if self.known_triggers and self.chance(0.5):
+            if self.chance(0.5):
                 items = ", ".join("FmDp(%s)" % self.pick(self.FM_STRS) for _ in range(k))
                 vt = "FmDp"
             else:

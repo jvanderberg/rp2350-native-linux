@@ -274,8 +274,8 @@ Formatter (`fmt` statements): `f.pad` from Display, `f.width()`,
 that forwards its width or precision, `debug_tuple` and `debug_struct`;
 formatted with fill and alignment, the `+ # 0` flags, widths and
 precisions (literal, `w$`, `p$`, `.*`), under `{}`, `{:?}`, `format!` and a
-Vec's `{:?}`. Not generated (`--known-triggers` does): `f.pad` from a user
-Debug impl (`wrong-output-debug-pad`, G147). Never generated:
+Vec's `{:?}`, and `f.pad` from a user Debug impl (G147, fixed in 485fe789,
+lifted and retired). Never generated:
 `pad_integral` (`rsc-reject-pad-integral`, G148, deferred: not in std-lite's Formatter).
 
 From 5e200eb0, with `--m7` (`cgen` statements): G3's const generics as
