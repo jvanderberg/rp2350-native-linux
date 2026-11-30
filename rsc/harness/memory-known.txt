@@ -32,6 +32,7 @@ real_life 2680 2084
 real_linked_list 2612 1984
 real_rain 2680 2188
 real_rc_graph 2680 2200
+real_sort_uniq 2680 2140
 real_stack_vm 2680 2176
 real_sudoku 2680 2096
 real_traits_math 2680 2560
@@ -39,7 +40,6 @@ real_wa_csv_sum 2680 2300
 real_wa_event_sim 2680 2284
 real_wa_fmt_report 2680 2212
 real_wa_hexdump 2680 2528
-real_wa_sort_uniq 2680 2136
 real_wordfreq 2620 1968
 std_binary_heap 2680 2196
 std_btree 3964 2988
