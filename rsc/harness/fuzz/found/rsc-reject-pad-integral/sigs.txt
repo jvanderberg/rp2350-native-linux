@@ -1,0 +1,1 @@
+rsc-reject|error[EN]: no method named `pad_integral` found for `&mut Formatter` in the current scope
