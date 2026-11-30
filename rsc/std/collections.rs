@@ -3332,8 +3332,11 @@ pub mod btree_set {
         map: BTreeMap<T, ()>,
     }
 
-    /// alloc's: a set this many times smaller is searched in the other.
-    const TIPPING: usize = 16;
+    /// alloc's ITER_PERFORMANCE_TIPPING_SIZE_DIFF: a set this many times
+    /// smaller is searched in the other. (A fn: std has no consts, G14.)
+    fn tipping() -> usize {
+        16
+    }
 
     impl<T> BTreeSet<T> {
         pub fn new() -> BTreeSet<T> {
@@ -3478,7 +3481,7 @@ pub mod btree_set {
                         DifferenceInner::Iterate(it)
                     }
                     _ => {
-                        if self.len() <= other.len() / TIPPING {
+                        if self.len() <= other.len() / tipping() {
                             DifferenceInner::Search { self_iter: self.iter(), other_set: other }
                         } else {
                             DifferenceInner::Stitch { self_iter: self.iter(), other_iter: other.iter(), peeked: None }
@@ -3503,9 +3506,9 @@ pub mod btree_set {
                     (Ordering::Equal, _) => IntersectionInner::Answer(Some(self_min)),
                     (_, Ordering::Equal) => IntersectionInner::Answer(Some(self_max)),
                     _ => {
-                        if self.len() <= other.len() / TIPPING {
+                        if self.len() <= other.len() / tipping() {
                             IntersectionInner::Search { small_iter: self.iter(), large_set: other }
-                        } else if other.len() <= self.len() / TIPPING {
+                        } else if other.len() <= self.len() / tipping() {
                             IntersectionInner::Search { small_iter: other.iter(), large_set: self }
                         } else {
                             IntersectionInner::Stitch { a: self.iter(), b: other.iter() }
