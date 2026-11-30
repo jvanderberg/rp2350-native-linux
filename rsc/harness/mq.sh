@@ -81,8 +81,10 @@ done < "$Q/round"
 [ ${#merged[@]} -gt 0 ] || { echo "mq.sh: nothing merged"; exit 0; }
 head=$(git rev-parse HEAD)
 
-# the board's runtime, when this round changes it
-if [ -n "$(git diff --name-only "$base" HEAD -- rsc/runtime | grep -E '\.(c|h)$|build\.sh$')" ]; then
+# the board's runtime (git ignores librsrt.a): built in the container when
+# the worktree has none or a runtime source is newer, as pack-board checks
+R=$WT/rsc/runtime
+if [ ! -f "$R/librsrt.a" ] || [ -n "$(find "$R" -maxdepth 1 \( -name '*.c' -o -name '*.h' -o -name build.sh \) -newer "$R/librsrt.a")" ]; then
 	(cd "$WT" && timeout 900 tcc/run-host.sh sh /native/rsc/runtime/build.sh gcc) > "$Q/runtime.log" 2>&1 || echo "mq.sh: the librsrt.a rebuild failed (runtime.log)" >&2
 fi
 
