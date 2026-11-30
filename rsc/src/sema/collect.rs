@@ -3378,9 +3378,20 @@ impl Sema {
                 cx.refs.push(0);
             }
         }
-        if tys.len() == args.len() {
+        // (G113: then G6's hidden arguments, `I::Item`: their slots the
+        // written ones' last, `W<Iter<'a, u8>>`'s `&'a u8`)
+        let np = (self.adtinfo[a.0 as usize].params as usize).min(args.len());
+        if tys.len() == np {
+            let from = cx.refs.len();
             for (i, &x) in tys.iter().enumerate() {
                 self.lt_walk(ast, x, args[i], cx, file);
+            }
+            let last = cx.refs[from..].last().copied();
+            for &x in &args[np..] {
+                match last {
+                    Some(l) => cx.refs.extend(core::iter::repeat_n(l, self.slot_count(x) as usize)),
+                    None => self.lt_fill(x, cx, file, sp),
+                }
             }
         } else {
             for &x in args.iter() {
