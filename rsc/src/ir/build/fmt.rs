@@ -334,15 +334,7 @@ fn build_thunk(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ty: TyId, user: FnI
     let sl = b.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Copy(Place::local(selfp)), tp), tp, sp);
     let rt = b.ty(TyKind::Ref(Mutbl::Not, ty));
     let r = b.rv_temp(Rvalue::Ref(BorrowKind::Shared, proj(&Place::local(sl), Proj::Deref)), rt, sp);
-    let fa = formatter_adt(b.s);
-    let ft = b.ty(TyKind::Adt(fa, Vec::new()));
-    let fpt = b.ty(TyKind::RawPtr(Mutbl::Mut, ft));
-    let gl = b.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Copy(Place::local(fp)), fpt), fpt, sp);
-    let grt = b.ty(TyKind::Ref(Mutbl::Mut, ft));
-    let g = b.rv_temp(Rvalue::Ref(BorrowKind::Mut, proj(&Place::local(gl), Proj::Deref)), grt, sp);
-    let res = b.call(user, alloc::vec![Operand::Move(Place::local(r)), Operand::Move(Place::local(g))], sp);
-    let d = b.rv_temp(Rvalue::Discriminant(Place::local(res)), p.isize_, sp);
-    b.assign(Place::local(RETURN_PLACE), Rvalue::Cast(CastKind::IntToInt, Operand::Move(Place::local(d)), p.i32_), sp);
+    b.fmt_call(Callee::Fn(user), r, Operand::Copy(Place::local(fp)), Some(Place::local(RETURN_PLACE)), sp);
     b.pop_scope(sp);
     b.term(TermKind::Return, sp);
     b.finish()
@@ -409,6 +401,24 @@ impl<'a> B<'a> {
         (pl, t)
     }
 
+    /// `c(&self at r, &mut *g)` of a `fmt` (g a thin Formatter pointer):
+    /// its fmt::Result's discriminant as an i32, into `ret`.
+    fn fmt_call(&mut self, c: Callee, r: Local, g: Operand, ret: Option<Place>, span: Sp) {
+        let p = self.s.p;
+        let fa = formatter_adt(self.s);
+        let ft = self.ty(TyKind::Adt(fa, Vec::new()));
+        let fpt = self.ty(TyKind::RawPtr(Mutbl::Mut, ft));
+        let gl = self.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, g, fpt), fpt, span);
+        let grt = self.ty(TyKind::Ref(Mutbl::Mut, ft));
+        let gr = self.rv_temp(Rvalue::Ref(BorrowKind::Mut, proj(&Place::local(gl), Proj::Deref)), grt, span);
+        let res = self.temp(self.s.fmt_result, span);
+        self.call_into(c, alloc::vec![Operand::Move(Place::local(r)), Operand::Move(Place::local(gr))], Place::local(res), false, span);
+        let d = self.rv_temp(Rvalue::Discriminant(Place::local(res)), p.isize_, span);
+        if let Some(ret) = ret {
+            self.assign(ret, Rvalue::Cast(CastKind::IntToInt, Operand::Move(Place::local(d)), p.i32_), span);
+        }
+    }
+
     /// `Ok(())` of `fmt::Result`.
     pub fn fmt_ok(&mut self) -> Rvalue {
         let p = self.s.p;
@@ -425,11 +435,13 @@ impl<'a> B<'a> {
         let rt = self.ty(TyKind::Ref(Mutbl::Not, ft));
         let r = self.to_temp(recv, rt, span);
         let g = proj(&Place::local(r), Proj::Deref);
-        let w = Operand::Copy(proj(&g, Proj::Field(0)));
         if pad {
-            let spec = Operand::Copy(proj(&g, Proj::Field(1)));
-            self.rt(RtFn::FmtStr, alloc::vec![w, spec, s], span);
+            // core's Formatter::pad: Display whatever the spec's type
+            // (inside a Debug impl it is `?`, G147)
+            let gp = self.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, Operand::Copy(Place::local(r)), self.s.p.ptr_m), self.s.p.ptr_m, span);
+            self.rt(RtFn::FmtPad, alloc::vec![Operand::Move(Place::local(gp)), s], span);
         } else {
+            let w = Operand::Copy(proj(&g, Proj::Field(0)));
             self.rt(RtFn::Write, alloc::vec![w, s], span);
         }
         let rv = self.fmt_ok();
@@ -466,6 +478,23 @@ impl<'a> B<'a> {
         Operand::Move(Place::local(c))
     }
 
+    /// `&rs_spec_debug`.
+    fn spec_debug(&mut self) -> Operand {
+        let d = self.s.rt_data(RtData::SpecDebug);
+        self.c_data(d, self.s.p.ptr_c)
+    }
+
+    /// A str `v` formatted to `tgt`: as Debug (quoted) or Display
+    /// (padded). A formatter's spec is its caller's, so through one the
+    /// trait asked for decides, not the spec's type (G147).
+    fn fmt_str(&mut self, tgt: &Tgt, v: Operand, debug: bool, span: Sp) -> Local {
+        let (f, args) = match tgt {
+            Tgt::Fmtr(g) => (if debug { RtFn::FmtStrDbg } else { RtFn::FmtPad }, alloc::vec![g.clone(), v]),
+            Tgt::Sink(w, s) => (RtFn::FmtStr, alloc::vec![w.clone(), s.clone(), v]),
+        };
+        self.rt(f, args, span)
+    }
+
     /// `out` and `spec` of a formatter pointer.
     fn fmtr_parts(&mut self, g: Operand, span: Sp) -> (Operand, Operand) {
         let a = formatter_adt(self.s);
@@ -491,14 +520,16 @@ impl<'a> B<'a> {
             return self.fmt_value(tgt, pl, t, debug, ret, span);
         }
         let r = match k {
-            TyKind::Ref(_, inner) if *self.s.tcx.kind(inner) == TyKind::Str => {
-                let (w, s) = scalar(self, &tgt);
-                self.rt(RtFn::FmtStr, alloc::vec![w, s, Operand::Copy(place)], span)
-            }
+            TyKind::Ref(_, inner) if *self.s.tcx.kind(inner) == TyKind::Str => self.fmt_str(&tgt, Operand::Copy(place), debug, span),
             TyKind::Str => {
-                let (w, s) = scalar(self, &tgt);
                 let sr = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, place), p.str_ref, span);
-                self.rt(RtFn::FmtStr, alloc::vec![w, s, Operand::Move(Place::local(sr))], span)
+                self.fmt_str(&tgt, Operand::Move(Place::local(sr)), debug, span)
+            }
+            // G135: core's text
+            TyKind::Adt(a, _) if !debug && Some(a) == self.s.fmt_error => {
+                let (w, s) = scalar(self, &tgt);
+                let c = self.c_str(b"an error occurred when formatting an argument");
+                self.rt(RtFn::FmtStr, alloc::vec![w, s, c], span)
             }
             // `&T` (T a parameter, maybe `?Sized`) is formatted as itself:
             // a thin pointer to the reference, the marker at `&T`, since a
@@ -526,9 +557,18 @@ impl<'a> B<'a> {
                 self.rt(f, alloc::vec![w, s, v], span)
             }
             TyKind::Bool | TyKind::Char => {
-                let (w, s) = scalar(self, &tgt);
+                let (w, mut s) = scalar(self, &tgt);
                 let v = self.rv_temp(Rvalue::Cast(CastKind::IntToInt, Operand::Copy(place), p.u32_), p.u32_, span);
-                let f = if k == TyKind::Bool { RtFn::FmtBool } else { RtFn::FmtChar };
+                let mut f = if k == TyKind::Bool { RtFn::FmtBool } else { RtFn::FmtChar };
+                // a formatter's spec is its caller's: a char's Debug or
+                // Display is the one asked for, not the spec's type (G147)
+                if k == TyKind::Char && matches!(tgt, Tgt::Fmtr(_)) {
+                    if debug {
+                        s = self.spec_debug();
+                    } else {
+                        f = RtFn::FmtCharPad;
+                    }
+                }
                 self.rt(f, alloc::vec![w, s, Operand::Move(Place::local(v))], span)
             }
             TyKind::Float(ft) => {
@@ -538,7 +578,6 @@ impl<'a> B<'a> {
             }
             TyKind::Never => return,
             _ => {
-                let selfp = self.ptr_of(place, ty, Mutbl::Not, span);
                 let g = match tgt {
                     Tgt::Fmtr(g) => g,
                     Tgt::Sink(w, s) => {
@@ -548,6 +587,17 @@ impl<'a> B<'a> {
                         self.ptr_of(Place::local(fl), at, Mutbl::Mut, span)
                     }
                 };
+                // a dyn's: its vtable's fmt at a fat `&dyn` (G136; a thin
+                // `rs_fmt_fn` self would lose the vtable)
+                if let TyKind::Dyn(..) = k {
+                    let tr = if debug { self.s.debug_trait } else { self.s.display_trait };
+                    let decl = self.s.traits[tr as usize].items[0].decl;
+                    let rt = self.ty(TyKind::Ref(Mutbl::Not, ty));
+                    let sr = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, place), rt, span);
+                    let c = self.s.callee(decl, alloc::vec![ty]);
+                    return self.fmt_call(c, sr, g, ret, span);
+                }
+                let selfp = self.ptr_of(place, ty, Mutbl::Not, span);
                 match self.fmt_callee(ty, debug) {
                     Callee::Fn(df) => self.call(df, alloc::vec![selfp, g], span),
                     c => {

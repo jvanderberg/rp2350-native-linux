@@ -380,6 +380,11 @@ int rs_fmt_str(rs_sink *w, const rs_spec *s, const char *p, size_t n)
 	return pad_str(w, s, p, n);
 }
 
+int rs_fmt_str_dbg(rs_formatter *f, const char *p, size_t n)
+{
+	return str_debug(f->out, p, n);
+}
+
 int rs_fmt_char(rs_sink *w, const rs_spec *s, uint32_t c)
 {
 	char b[12];
@@ -392,6 +397,11 @@ int rs_fmt_char(rs_sink *w, const rs_spec *s, uint32_t c)
 		b[e + 1] = '\'';
 		return w->write(w, b, e + 2);
 	}
-	e = rs__utf8(b, c);
-	return pad_str(w, s, b, e);
+	return rs_fmt_char_pad(w, s, c);
+}
+
+int rs_fmt_char_pad(rs_sink *w, const rs_spec *s, uint32_t c)
+{
+	char b[4];
+	return pad_str(w, s, b, rs__utf8(b, c));
 }

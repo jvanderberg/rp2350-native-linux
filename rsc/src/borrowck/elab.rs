@@ -349,6 +349,13 @@ impl Lower<'_> {
                 }
                 next
             }
+            // 3.9: a const parameter's length (LENP + i) can't be
+            // unrolled; sema rejects moving out of one, so this is a
+            // backstop: the body is rejected, never looped 4 billion times.
+            TyKind::Array(_, n) if n >= crate::ty::LENP => {
+                self.missing.get_or_insert(span);
+                succ
+            }
             TyKind::Array(t, n) => {
                 let mut next = succ;
                 for k in (0..n).rev() {
@@ -984,6 +991,33 @@ fn whole() -> () {{
     }}
 }}"
         );
+        let mut c = parse(&src);
+        let mut b = c.bodies.pop().unwrap();
+        let d = crate::borrowck::check_and_elaborate(&mut c.tcx, &mut b);
+        assert!(d.iter().any(|d| d.level == Level::Error && d.code.is_none()), "{:?}", d);
+    }
+
+    #[test]
+    fn marker_length_array_rejected() {
+        // 3.9: a partly moved `[D; N]` with N a const parameter (length
+        // LENP + 0) isn't elaborated per element: the body is rejected.
+        let src = format!(
+            "{DECLS}
+fn f([D; 4294901760]) -> () {{
+    temp _2: ();
+    bb0: {{
+        _2 = sink(move _1[0 of 4294901760]) -> bb1;
+    }}
+    bb1: {{
+        drop(_1) -> bb2;
+    }}
+    bb2: {{
+        _0 = const ();
+        return;
+    }}
+}}"
+        );
+        assert_eq!(crate::ty::LENP, 4294901760);
         let mut c = parse(&src);
         let mut b = c.bodies.pop().unwrap();
         let d = crate::borrowck::check_and_elaborate(&mut c.tcx, &mut b);

@@ -16,8 +16,30 @@ use crate::ir::Body;
 use crate::sema::{analyze, Collect, Options};
 use crate::syntax::Edition;
 
-/// Each corpus program's bodies, with its tables when analysis succeeds.
-fn corpus() -> Vec<(String, Option<crate::sema::Crate>, Vec<Body>)> {
+type Entry = (String, Option<crate::sema::Crate>, Vec<Body>);
+
+/// Each corpus program's bodies, with its tables when analysis succeeds:
+/// analysed once per test binary and shared by every test here (it
+/// analyses all of run-pass and borrowck, the slowest part of cargo test).
+fn corpus() -> std::sync::MutexGuard<'static, Shared> {
+    static CORPUS: std::sync::OnceLock<std::sync::Mutex<Shared>> = std::sync::OnceLock::new();
+    CORPUS.get_or_init(|| std::sync::Mutex::new(Shared(build_corpus()))).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The corpus behind the lock. A `Crate` holds `Rc`s, so it isn't `Send`;
+/// every use is through the guard, and the tests take only borrows and
+/// clones of bodies (which hold no `Rc`) out of it.
+struct Shared(Vec<Entry>);
+// SAFETY: see above: the entries are only touched with the mutex held.
+unsafe impl Send for Shared {}
+impl core::ops::Deref for Shared {
+    type Target = [Entry];
+    fn deref(&self) -> &[Entry] {
+        &self.0
+    }
+}
+
+fn build_corpus() -> Vec<Entry> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let mut out = Vec::new();
     for dir in ["run-pass", "borrowck"] {
@@ -74,8 +96,9 @@ fn mem(b: &Body) -> usize {
 #[test]
 fn false_edge_round_trip() {
     // No source makes a FalseEdge yet (match lowering will): one put in.
-    let (_, _, bs) = corpus().into_iter().find(|(_, _, bs)| bs.iter().any(|b| b.blocks.len() > 2)).expect("a body");
-    let mut b = bs.into_iter().find(|b| b.blocks.len() > 2).unwrap();
+    let g = corpus();
+    let (_, _, bs) = g.iter().find(|(_, _, bs)| bs.iter().any(|b| b.blocks.len() > 2)).expect("a body");
+    let mut b = bs.iter().find(|b| b.blocks.len() > 2).unwrap().clone();
     b.blocks[0].term.kind = crate::ir::TermKind::FalseEdge { real: crate::ir::Bb(2), imaginary: crate::ir::Bb(1) };
     let mut buf = Vec::new();
     encode_body(&b, &mut buf);
@@ -144,8 +167,9 @@ fn dyn_tags_round_trip() {
     use crate::ir::{Const, ConstKind, Operand, Place, Rvalue, Stmt, StmtKind, TermKind};
     use crate::syntax::intern::Interner;
     use crate::ty::{DataDef, FnId, Tcx, TyId, TyKind};
-    let (_, _, bs) = corpus().into_iter().find(|(_, _, bs)| bs.iter().any(|b| b.blocks.len() > 1)).expect("a body");
-    let mut b = bs.into_iter().find(|b| b.blocks.len() > 1).unwrap();
+    let g = corpus();
+    let (_, _, bs) = g.iter().find(|(_, _, bs)| bs.iter().any(|b| b.blocks.len() > 1)).expect("a body");
+    let mut b = bs.iter().find(|b| b.blocks.len() > 1).unwrap().clone();
     let l = Place::local(crate::ir::Local(0));
     let span = b.blocks[0].term.span;
     let vt = Operand::Const(Const { ty: TyId(1), kind: ConstKind::Vtable(TyId(2), TyId(3)) });
@@ -161,7 +185,8 @@ fn dyn_tags_round_trip() {
     let u8_ = tcx.intern(TyKind::Int(crate::ty::IntTy::U8));
     let dy = tcx.intern(TyKind::Dyn(7, vec![u8_]));
     let r = tcx.intern(TyKind::Ref(crate::ty::Mutbl::Not, dy));
-    tcx.add_data(DataDef::Vtable { ty: u8_, methods: vec![None, Some(FnId(0))] });
+    // (no method: the file has no fns, so `FnId(0)` would be past its table)
+    tcx.add_data(DataDef::Vtable { ty: u8_, methods: vec![None, None] });
     let file = RmetaWriter::new(0).finish(&tcx, &sy, b"");
     let (mut t2, mut sy2) = (Tcx::new(), Interner::new());
     let mut rd = Rmeta::open(Bytes(&file)).unwrap();
@@ -178,10 +203,11 @@ fn ascribe_call_round_trip() {
     // none, 'static, a signature lifetime and an empty type argument.
     use crate::ir::{Stmt, StmtKind, TermKind};
     let calls = |b: &Body| b.blocks.iter().position(|bl| matches!(bl.term.kind, TermKind::Call { .. }));
-    let (c, mut b) = corpus()
-        .into_iter()
-        .filter_map(|(_, c, bs)| Some((c?, bs)))
-        .find_map(|(c, bs)| bs.into_iter().find(|b| calls(b).is_some()).map(|b| (c, b)))
+    let g = corpus();
+    let (c, mut b) = g
+        .iter()
+        .filter_map(|(_, c, bs)| Some((c.as_ref()?, bs)))
+        .find_map(|(c, bs)| bs.iter().find(|b| calls(b).is_some()).map(|b| (c, b.clone())))
         .expect("a body with a call");
     let bi = calls(&b).unwrap();
     let span = b.blocks[bi].term.span;
@@ -212,8 +238,9 @@ fn closure_rvalues_round_trip() {
     // M6's rvalues (no source makes them yet): a unique borrow and a
     // closure aggregate, encoded and decoded.
     use crate::ir::{AggKind, BorrowKind, Operand, Place, Rvalue, Stmt, StmtKind};
-    let (_, _, bs) = corpus().into_iter().find(|(_, _, bs)| !bs.is_empty()).expect("a body");
-    let mut b = bs.into_iter().next().unwrap();
+    let g = corpus();
+    let (_, _, bs) = g.iter().find(|(_, _, bs)| !bs.is_empty()).expect("a body");
+    let mut b = bs[0].clone();
     let span = b.blocks[0].term.span;
     let l = Place::local(crate::ir::Local(0));
     let agg = Rvalue::Aggregate(AggKind::Closure(crate::ty::ClosureId(3), vec![crate::ty::TyId(1)]), vec![Operand::Copy(l.clone())]);
@@ -231,10 +258,11 @@ fn ascribe_place_round_trip() {
     // Sema doesn't emit AscribePlace yet: one put in, of a projected place,
     // with 'static, a signature lifetime and none.
     use crate::ir::{Place, Proj, Stmt, StmtKind};
-    let (c, mut b) = corpus()
-        .into_iter()
-        .filter_map(|(_, c, bs)| Some((c?, bs)))
-        .find_map(|(c, bs)| bs.into_iter().find(|b| b.locals.len() > 1).map(|b| (c, b)))
+    let g = corpus();
+    let (c, mut b) = g
+        .iter()
+        .filter_map(|(_, c, bs)| Some((c.as_ref()?, bs)))
+        .find_map(|(c, bs)| bs.iter().find(|b| b.locals.len() > 1).map(|b| (c, b.clone())))
         .expect("a body with a local");
     let span = b.blocks[0].term.span;
     let p = Place { local: crate::ir::Local(1), proj: Vec::new() };
@@ -258,10 +286,11 @@ fn box_frees_round_trip() {
     // a generic callee of a one-parameter fn.
     use crate::ir::Callee;
     use crate::ty::FnId;
-    let (c, mut b) = corpus()
-        .into_iter()
-        .filter_map(|(_, c, bs)| Some((c?, bs)))
-        .find_map(|(c, bs)| bs.into_iter().find(|b| b.locals.len() > 1).map(|b| (c, b)))
+    let g = corpus();
+    let (c, mut b) = g
+        .iter()
+        .filter_map(|(_, c, bs)| Some((c.as_ref()?, bs)))
+        .find_map(|(c, bs)| bs.iter().find(|b| b.locals.len() > 1).map(|b| (c, b.clone())))
         .expect("a body with a local");
     let one = c.tcx.fns.iter().position(|f| f.params.len() == 1).map(|i| FnId(i as u32)).expect("a one-parameter fn");
     let (t0, t1) = (b.locals[0].ty, b.locals[1].ty);
@@ -291,8 +320,9 @@ fn corpus_round_trip() {
     let (mut bodies, mut stmts, mut enc, mut inmem) = (0usize, 0usize, 0usize, 0usize);
     let mut buf = Vec::new();
     let id = Remap::default();
-    for (name, c, bs) in corpus() {
-        for b in &bs {
+    let g = corpus();
+    for (name, c, bs) in g.iter() {
+        for b in bs {
             buf.clear();
             encode_body(b, &mut buf);
             let d = decode_body(&buf, &id).unwrap_or_else(|e| panic!("{name}: {e:?}"));
@@ -311,8 +341,9 @@ fn corpus_round_trip() {
         }
     }
     assert!(bodies > 1000, "{bodies} bodies");
-    // the time to encode and decode them all, best of 5
-    let all: Vec<Body> = corpus().into_iter().flat_map(|(_, _, bs)| bs).collect();
+    // the time to encode and decode them all, best of 5 (the same guard:
+    // a second lock here would deadlock)
+    let all: Vec<Body> = g.iter().flat_map(|(_, _, bs)| bs.iter().cloned()).collect();
     let (mut te, mut td) = (f64::MAX, f64::MAX);
     for _ in 0..5 {
         let t = std::time::Instant::now();
@@ -339,16 +370,17 @@ fn corpus_round_trip() {
 
 #[test]
 fn remap_ids() {
-    use crate::ty::{FnId, TyId};
-    let (_, c, bs) = corpus().into_iter().find(|(n, ..)| n.ends_with("/hello.rs")).unwrap();
-    let c = c.unwrap();
+    use crate::ty::TyId;
+    let g = corpus();
+    let (_, c, bs) = g.iter().find(|(n, ..)| n.ends_with("/hello.rs")).unwrap();
+    let c = c.as_ref().unwrap();
     let b = &bs[0];
     let mut buf = Vec::new();
     encode_body(b, &mut buf);
     // every type id + 1000, every fn id + 7
     let m = Remap {
         tys: (0..c.tcx.tys.len() as u32).map(|i| TyId(i + 1000)).collect(),
-        fns: (0..c.tcx.fns.len() as u32).map(|i| FnId(i + 7)).collect(),
+        fns: super::Ids { lo: 7, n: c.tcx.fns.len() as u32 },
         ..Remap::default()
     };
     let d = decode_body(&buf, &m).unwrap();
@@ -455,7 +487,7 @@ fn rmeta_import() {
         let opts = Options { edition: Edition::E2021, overflow_checks: true, probe: None, all_std: false, lib: false };
         analyze("hello.rs", std::fs::read(p).unwrap(), opts, &mut Vec::new(), &mut Collect::default()).unwrap()
     };
-    for (name, c, bs) in &all {
+    for (name, c, bs) in all.iter() {
         let Some(c) = c else { continue };
         let mut w = RmetaWriter::new(0);
         for b in bs {
@@ -532,7 +564,8 @@ fn rmeta_load_time() {
     use crate::syntax::intern::Interner;
     use crate::ty::Tcx;
     // tables only: the import reads nothing else
-    let files: Vec<Vec<u8>> = corpus().into_iter().filter_map(|(_, c, _)| c.map(|c| RmetaWriter::new(0).finish(&c.tcx, &c.sy, &[]))).collect();
+    let g = corpus();
+    let files: Vec<Vec<u8>> = g.iter().filter_map(|(_, c, _)| c.as_ref().map(|c| RmetaWriter::new(0).finish(&c.tcx, &c.sy, &[]))).collect();
     let load = |f: &[u8]| {
         let (mut tcx, mut sy) = (Tcx::new(), Interner::new());
         let mut r = Rmeta::open(Bytes(f)).unwrap();
@@ -565,7 +598,8 @@ fn rmeta_load_time() {
 /// order; a fn goes in once.
 #[test]
 fn body_store() {
-    let all: Vec<Body> = corpus().into_iter().flat_map(|(_, _, bs)| bs).collect();
+    let g = corpus();
+    let all: Vec<Body> = g.iter().flat_map(|(_, _, bs)| bs.iter().cloned()).collect();
     let mut st = super::BodyStore::new();
     let n = all.len() as u32;
     // fn ids out of order, with gaps

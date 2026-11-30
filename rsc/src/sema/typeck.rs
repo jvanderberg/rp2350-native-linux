@@ -1655,6 +1655,11 @@ impl<'a> Ck<'a> {
                 let p = self.s.p;
                 self.mk(TyKind::FnPtr(alloc::vec![p.i32_], p.never))
             }
+            // an impl's const parameter (plan 3.9: a length in types only)
+            Def::Prim(t) if matches!(self.kind_of(t), Some(TyKind::Param(_))) => {
+                self.s.unsupported(self.file, sp, "a const generic parameter as a value");
+                self.err_ty()
+            }
             Def::Mod(_) | Def::Adt(_) | Def::Prim(_) | Def::TyAlias(_) | Def::Trait(_) => {
                 self.err(sp, "E0423", String::from("expected value, found type or module"));
                 self.err_ty()
@@ -2048,14 +2053,66 @@ impl<'a> Ck<'a> {
     /// trait arguments with `args` (as many as there are). The variables,
     /// the trait arguments, and whether all unified.
     fn impl_at(&mut self, i: usize, t: TyId, args: &[TyId]) -> (Vec<TyId>, Vec<TyId>, bool) {
-        let iv: Vec<TyId> = (0..self.s.impls[i].generics).map(|_| self.inf.new_var(VarKind::Gen)).collect();
-        let st = self.s.tcx.subst(self.s.impls[i].self_ty, &iv);
-        let mut ok = self.unify(st, t);
-        let ta: Vec<TyId> = self.s.impls[i].trait_args.clone().iter().map(|&x| self.s.tcx.subst(x, &iv)).collect();
-        for (&a, &x) in args.iter().zip(ta.iter()) {
-            ok &= self.unify(a, x);
+        let mut iv: Vec<TyId> = (0..self.s.impls[i].generics).map(|_| self.inf.new_var(VarKind::Gen)).collect();
+        // its const parameters first (plan 3.9: a length is no variable)
+        let mut lens = alloc::vec![None; iv.len()];
+        self.bind_lens(self.s.impls[i].self_ty, t, &mut lens);
+        for (&p, &a) in self.s.impls[i].trait_args.clone().iter().zip(args) {
+            self.bind_lens(p, a, &mut lens);
+        }
+        // a const parameter whose array is still a variable: the types
+        // with its length are left to that variable
+        let mut open = 0u64;
+        for (j, (v, l)) in iv.iter_mut().zip(lens).enumerate() {
+            match l {
+                Some(c) => *v = c,
+                None => open |= 1u64 << j.min(63),
+            }
+        }
+        let pat = self.s.impls[i].self_ty;
+        let mut ok = if super::traits::any_marker(&self.s.tcx, pat, open) {
+            self.may_match(pat, t)
+        } else {
+            let st = self.s.tcx.subst(pat, &iv);
+            self.unify(st, t)
+        };
+        let mut ta = Vec::new();
+        for (j, x) in self.s.impls[i].trait_args.clone().into_iter().enumerate() {
+            let a = args.get(j).copied().unwrap_or_else(|| self.inf.new_var(VarKind::Gen));
+            if super::traits::any_marker(&self.s.tcx, x, open) {
+                ok &= self.may_match(x, a);
+                ta.push(a);
+            } else {
+                let x = self.s.tcx.subst(x, &iv);
+                ok &= self.unify(a, x);
+                ta.push(x);
+            }
         }
         (iv, ta, ok)
+    }
+
+    /// The arrays of `t` where `pat` has a const parameter's length
+    /// (`[T; N]`): each the carrier of its parameter, in `out`.
+    fn bind_lens(&self, pat: TyId, t: TyId, out: &mut [Option<TyId>]) {
+        let t = self.sh(t);
+        if is_var(t) {
+            return;
+        }
+        match (self.s.tcx.kind(pat), self.s.tcx.kind(t)) {
+            (&TyKind::Array(x, n), &TyKind::Array(y, _)) => {
+                if let Some(o) = n.checked_sub(crate::ty::LENP).and_then(|i| out.get_mut(i as usize)) {
+                    *o = Some(t);
+                }
+                self.bind_lens(x, y, out);
+            }
+            (&TyKind::Ref(_, x) | &TyKind::RawPtr(_, x) | &TyKind::Slice(x), &TyKind::Ref(_, y) | &TyKind::RawPtr(_, y) | &TyKind::Slice(y)) => self.bind_lens(x, y, out),
+            (TyKind::Adt(_, xs) | TyKind::Tuple(xs), TyKind::Adt(_, ys) | TyKind::Tuple(ys)) => {
+                for (&x, &y) in xs.clone().iter().zip(ys.clone().iter()) {
+                    self.bind_lens(x, y, out);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// `a tr b` without an impl, rustc's errors when `a` has some (user
@@ -3412,6 +3469,15 @@ impl<'a> Ck<'a> {
     /// `[a, b, rest @ .., z]` against an array or a slice.
     fn slice_pat(&mut self, sp: Sp, pats: &[PatId], t: TyId, bm: Option<Mutbl>, binds: &mut Vec<(Sym, VarId)>, in_or: bool) {
         let (el, len) = match self.kind_of(t) {
+            // (plan 3.9: drop elaboration would unroll over N; rustc: E0730)
+            Some(TyKind::Array(..)) if self.kind_of(t).is_some_and(|k| matches!(k, TyKind::Array(_, n) if n >= crate::ty::LENP)) => {
+                self.s.unsupported(self.file, sp, "an array pattern on a const generic length");
+                for &x in pats {
+                    let et = self.err_ty();
+                    self.pat(x, et, bm, binds, in_or);
+                }
+                return;
+            }
             Some(TyKind::Array(el, n)) => (el, Some(n)),
             Some(TyKind::Slice(el)) => (el, None),
             _ => {
@@ -4199,7 +4265,10 @@ impl<'a> Ck<'a> {
                 }
                 if !has_vars {
                     let rt = self.inf.resolve(&mut self.s.tcx, st, st);
-                    let envs: Vec<Vec<TyId>> = self.env.iter().filter(|b| b.tr == tr && b.ty == rt).map(|b| b.args.clone()).collect();
+                    // (a dyn's own bound too, G137: `dyn Src<Out = u32>:
+                    // Src<Out = ?v>` gives ?v)
+                    let dynb = self.s.dyn_bounds(rt);
+                    let envs: Vec<Vec<TyId>> = self.env.iter().chain(&dynb).filter(|b| b.tr == tr && b.ty == rt).map(|b| b.args.clone()).collect();
                     if let [ea] = &envs[..] {
                         for (&a, &x) in args.iter().zip(ea.iter()) {
                             self.unify(a, x);
@@ -4308,7 +4377,7 @@ impl<'a> Ck<'a> {
         match (kp, kt) {
             (TyKind::Param(_), _) => true,
             (TyKind::Ref(m, x), TyKind::Ref(n, y)) | (TyKind::RawPtr(m, x), TyKind::RawPtr(n, y)) => m == n && self.may_match(x, y),
-            (TyKind::Array(x, n), TyKind::Array(y, k)) => n == k && self.may_match(x, y),
+            (TyKind::Array(x, n), TyKind::Array(y, k)) => (n == k || n.max(k) >= crate::ty::LENP) && self.may_match(x, y),
             (TyKind::Slice(x), TyKind::Slice(y)) => self.may_match(x, y),
             (TyKind::Tuple(xs), TyKind::Tuple(ys)) => xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(&x, &y)| self.may_match(x, y)),
             (TyKind::Adt(a, xs), TyKind::Adt(b, ys)) => a == b && xs.iter().zip(ys.iter()).all(|(&x, &y)| self.may_match(x, y)),

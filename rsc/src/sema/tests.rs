@@ -172,6 +172,23 @@ fn rs_user_main() -> i32 {
     assert_eq!(got, want, "got:\n{}", got);
 }
 
+/// G3 (plan 3.9): what an impl's `const N: usize` doesn't cover says so,
+/// and a signature's `[T; N]` prints as rustc writes it.
+#[test]
+fn const_generic_limits() {
+    for (src, what) in [
+        ("trait L { fn l(&self) -> usize; } impl<T, const N: usize> L for [T; N] { fn l(&self) -> usize { N } } fn main() {}", "a const generic parameter as a value"),
+        ("trait L { fn l(&self) -> u8; } impl<const N: usize> L for [u8; N] { fn l(&self) -> u8 { let [a, ..] = *self; a } } fn main() {}", "an array pattern on a const generic length"),
+        ("fn f<const N: usize>(a: [u8; N]) -> u8 { a[0] } fn main() {}", "a const generic parameter"),
+        ("trait L {} impl<const N: u8> L for [u8; 3] {} fn main() {}", "other than `const N: usize`"),
+    ] {
+        let (_, d) = run(src);
+        assert!(show(&d).contains(what) && show(&d).contains("not supported"), "{src}:\n{}", show(&d));
+    }
+    let (_, d) = run("trait L { fn l(&self); } impl<const N: usize> L for [u8; N] { fn l(&self) {} } fn main() { [1i32; 2].l(); }");
+    assert!(show(&d).contains("E0599"), "{}", show(&d));
+}
+
 /// G120: an impl whose bound fails at the known trait arguments is no
 /// candidate for a projection (core's blanket TryFrom beside `i8:
 /// TryFrom<u8>`; a user crate can't write the pair, rustc's E0119).
@@ -2726,6 +2743,32 @@ fn coherence_params_apart() {
     }
 }
 
+/// G134 (L): overlap with both headers unified: `Conv<T> for T` beside
+/// `impl<E: MyErr> Conv<E> for Bx` meet only at E = Bx, and `Bx: MyErr`
+/// fails; with `impl MyErr for Bx` they conflict.
+#[test]
+fn coherence_unified_bounds() {
+    let base = "trait MyErr {}\ntrait Conv<T> { fn conv(t: T) -> Self; }\nimpl<T> Conv<T> for T { fn conv(t: T) -> T { t } }\nstruct Bx(u32);\nimpl<E: MyErr> Conv<E> for Bx { fn conv(_: E) -> Bx { Bx(1) } }\nfn main() {}\n";
+    assert!(codes(base).is_empty(), "{:?}", codes(base));
+    assert_eq!(codes(&std::format!("impl MyErr for Bx {{}}\n{base}")), ["E0119"]);
+    // std's own case, all local as when std is compiled: `From<E: Error>
+    // for Box<dyn Error>` beside `From<T> for T`, `From<String>`, `From<&str>`
+    let boxed = "use std::fmt;\ntrait Error: fmt::Debug + fmt::Display {}\ntrait Fr<T> { fn fr(t: T) -> Self; }\nimpl<T> Fr<T> for T { fn fr(t: T) -> T { t } }\nstruct Bx<T: ?Sized>(*const T);\nimpl<'a, E: Error + 'a> Fr<E> for Bx<dyn Error + 'a> { fn fr(_: E) -> Self { loop {} } }\nimpl Fr<String> for Bx<dyn Error> { fn fr(_: String) -> Self { loop {} } }\nimpl<'a> Fr<&'a str> for Bx<dyn Error + 'a> { fn fr(_: &'a str) -> Self { loop {} } }\nfn main() {}";
+    assert!(codes(boxed).is_empty(), "{:?}", codes(boxed));
+}
+
+/// G137: `<Bx<dyn Src<Out = u32>> as Src>::Out` through `type Out =
+/// I::Out` is the dyn's own `Out` (no E0282); used where `Out = i64` is
+/// needed, still an error.
+#[test]
+fn dyn_bound_projection() {
+    let base = "trait Src { type Out; fn get(&mut self) -> Option<Self::Out>; }\nstruct Bx<T: ?Sized>(Box<T>);\nimpl<I: Src + ?Sized> Src for Bx<I> { type Out = I::Out; fn get(&mut self) -> Option<I::Out> { self.0.get() } }\n";
+    let ok = std::format!("{base}fn f(b: &mut Bx<dyn Src<Out = u32>>) {{ let x = b.get(); let _: Option<u32> = x; }}\nfn main() {{}}");
+    assert!(codes(&ok).is_empty(), "{:?}", codes(&ok));
+    let bad = std::format!("{base}fn f(b: &mut Bx<dyn Src<Out = u32>>) -> Option<i64> {{ b.get() }}\nfn main() {{}}");
+    assert!(!codes(&bad).is_empty());
+}
+
 /// `&mut Vec<{integer}>: IntoIterator` beside std's blanket impl for an
 /// Iterator: `impl Iterator for &mut I` needs `Vec<_>: Iterator`, which
 /// fails, so the blanket impl is no candidate (rustc's nested evaluation;
@@ -2784,17 +2827,11 @@ fn dyn_types() {
     assert_eq!(codes(&std::format!("{tr}fn f(_s: dyn Sh) {{}}\nfn main() {{}}")), ["E0277"]);
 }
 
-/// W2: std has no `str::to_uppercase`/`to_lowercase` (nor char's) until
-/// G65's Unicode tables land (rsc6/std-g65, after C's F0). An ASCII-only
-/// mapping printed "WöRLD" where rustc prints "WÖRLD", so the calls stay
-/// rejected (E0599) rather than answer wrongly; the ASCII forms stay.
+/// G65: str's and char's to_uppercase/to_lowercase are core's full
+/// Unicode mapping here (rsc6/std rejects them, W2: an ASCII-only one was
+/// a silent wrong answer), so the calls are accepted, the ASCII forms too.
 #[test]
-fn std_case_mapping_rejected_until_g65() {
-    assert_eq!(codes("fn main() { let _ = \"Wörld\".to_uppercase(); }"), ["E0599"]);
-    assert_eq!(codes("fn main() { let _ = \"ß\".to_lowercase(); }"), ["E0599"]);
-    assert_eq!(codes("fn main() { let s = String::from(\"Ab\"); let _ = s.to_uppercase(); }"), ["E0599"]);
-    assert_eq!(codes("fn main() { let _ = 'ö'.to_uppercase(); }"), ["E0599"]);
-    assert_eq!(codes("fn main() { let _ = 'Ö'.to_lowercase(); }"), ["E0599"]);
-    let ok = "fn main() { let _ = \"ab\".to_ascii_uppercase(); let _ = 'q'.to_ascii_uppercase(); let mut b = b'x'; b.make_ascii_uppercase(); let mut v = vec![b'a']; v.make_ascii_uppercase(); }";
+fn std_case_mapping_full_unicode() {
+    let ok = "fn main() { let _ = \"Wörld\".to_uppercase(); let _ = \"ß\".to_lowercase(); let s = String::from(\"Ab\"); let _ = s.to_uppercase(); let _ = 'ö'.to_uppercase(); let _ = 'Ö'.to_lowercase(); let _ = \"ab\".to_ascii_uppercase(); let mut b = b'x'; b.make_ascii_uppercase(); }";
     assert_eq!(codes(ok), Vec::<String>::new());
 }

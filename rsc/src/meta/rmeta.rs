@@ -822,12 +822,22 @@ impl<P: Pread> Rmeta<P> {
             None => return Err(bad(Error::Corrupt)),
         };
         let n = r.count()?;
+        let (ps, pe) = &mut m.prefixes;
+        pe.reserve_exact(n);
         for _ in 0..n {
+            // the last one's first `k` bytes, then the rest
             let k = r.u32()? as usize;
-            let mut p = String::from(m.prefixes.last().map_or("", |x| x.as_str()).get(..k).ok_or_else(|| bad(Error::Corrupt))?);
-            p.push_str(&utf8(r.bytes()?)?);
-            m.prefixes.push(p);
+            let a = pe.len().checked_sub(2).map_or(0, |i| pe[i] as usize);
+            if a + k > ps.len() || !ps.is_char_boundary(a + k) {
+                return Err(bad(Error::Corrupt));
+            }
+            // SAFETY: bytes `a..a + k` end on a char boundary and start
+            // on one (a prefix's start), so they are UTF-8
+            unsafe { ps.as_mut_vec() }.extend_from_within(a..a + k);
+            ps.push_str(&utf8(r.bytes()?)?);
+            pe.push(ps.len() as u32);
         }
+        ps.shrink_to_fit();
         drop(s);
         let s = self.section(Sec::Files)?;
         let mut r = Rd::new(&s);
@@ -853,13 +863,13 @@ impl<P: Pread> Rmeta<P> {
         }
         // ids first: the types name ADTs and fns, and they name types
         let (a0, f0, d0) = (tcx.adts.len() as u32, tcx.fns.len() as u32, tcx.data.len() as u32);
-        m.adts = (0..self.nadts).map(|i| AdtId(a0 + i)).collect();
-        m.fns = (0..self.nfns).map(|i| FnId(f0 + i)).collect();
+        m.adts = super::Ids { lo: a0, n: self.nadts };
+        m.fns = super::Ids { lo: f0, n: self.nfns };
         let cs = self.section(Sec::Closures)?;
         let mut cr = Rd::new(&cs);
         let nc = cr.count()?;
         let c0 = tcx.closures.len() as u32;
-        m.closures = (0..nc as u32).map(|i| ClosureId(c0 + i)).collect();
+        m.closures = super::Ids { lo: c0, n: nc as u32 };
         drop(s);
         let s = self.section(Sec::Tys)?;
         intern_tys(&s, tcx, &mut m)?;
@@ -930,9 +940,7 @@ impl<P: Pread> Rmeta<P> {
         let n = r.count()?;
         // the whole table's ids first: a static's value may refer to a
         // later data item
-        for i in 0..n as u32 {
-            m.data.push(DataId(d0 + i));
-        }
+        m.data = super::Ids { lo: d0, n: n as u32 };
         // lazy: each item is checked here, kept for `data_at` (an offset
         // per DATA_GROUP items, then the end)
         let mut data = Vec::new();
@@ -1179,7 +1187,7 @@ fn get_fn(r: &mut Rd, m: &Remap) -> R<FnDef> {
     let k = r.u32()?;
     let mut symbol = String::new();
     if k > 0 {
-        symbol.push_str(m.prefixes.get(k as usize - 1).ok_or_else(|| bad(Error::Corrupt))?);
+        symbol.push_str(m.prefix(k)?);
     }
     symbol.push_str(&utf8(r.bytes()?)?);
     let fl = r.byte()?;

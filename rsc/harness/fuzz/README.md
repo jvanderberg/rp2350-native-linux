@@ -41,10 +41,9 @@ type that reaches a hand PartialEq with its own `ne` through a tuple
 for-projection, adapter-item, copied-adapter, filtermap-map, from-run,
 euclid-track-caller and zip-extra-next are fixed and retired. Still gated
 in gen.py: a wide char only as an escape (`wide-char-column`, won't fix
-for M6), no VecDeque by value (G111), and no zip on a chain with a
-by-value source, a skip and a printing map (`zip-skip-intoiter`, G123),
-and no take after a skip on a chain with a printing map
-(`skip-take-past-end`, G130). stepby-fold (G99) and
+for M6). VecDeque by value (G111), zip-skip-intoiter (G123) and
+skip-take-past-end (G130) are fixed by d4cd7ebe, lifted and retired.
+stepby-fold (G99) and
 rangei-count (G106) are fixed in b52272e4, lifted and retired: step_by after a
 printing map, and `count`, `last`, `nth` of an unmasked `a..=b` (`count`
 only for 8- and 16-bit types: a wider span can overflow usize, and core
@@ -256,16 +255,28 @@ tie order may differ from ipnsort's, an accepted difference).
 From b90a62a3 (G122 fixed, its entry retired): a generic ADT unsized to a
 dyn with its argument inferred (`DyWr { v: x as i32 }`), and `dyn
 Iterator<Item = u32>` (boxed from a fn, `&mut` of a local range, boxed
-adapters), used through next() and `while let`. Not generated
-(`--known-triggers` does): an adapter or consumer on a dyn Iterator
-(`rsc-unsupported-dyn-iterator-adapters`: std-lite has no Iterator for
-`Box<I: ?Sized>` or `&mut I: ?Sized`), and closure parameters left
-for the dyn Fn signature to type (`rsc-reject-dyn-fn-closure-infer`, G124:
-`|x: i64|` instead), `Box<dyn Error>` (L's 3.4.10, after G65).
+adapters), used through next() and `while let`. From d4cd7ebe: closure
+parameters typed from the dyn Fn signature (G124: `Box::new(move |x|
+x.wrapping_add(k))`, `&|x| x.rotate_left(..)`), VecDeque by value
+(`into_iter`, `for x in q`; G111), and with `--enums` the niche layouts
+(G57): `size_of` of niche-bearing Options and enums (`Option<&u8>`,
+`Option<Box<u8>>`, `Option<Option<bool>>`, `Option<char>`, enums with a
+bool or char field, `Result<bool, C3>`, ..) and values of them built,
+matched, flattened, replaced and taken. Not generated (`--known-triggers`
+does): an adapter or consumer on a dyn Iterator
+(`rsc-unsupported-dyn-iterator-adapters`, G132: std-lite has no Iterator
+for `Box<I: ?Sized>` or `&mut I: ?Sized`), and `Box<dyn Error>` (L's
+3.4.10, after G65).
 
-Not generated: VecDeque by value (`into_iter`, `for x in q`; G111): rsc's std
-has `IntoIterator` for `&VecDeque` only (`.iter().copied()` instead,
-unless `--known-triggers`).
+From d4cd7ebe, with `--m7`: user Display/Debug impls through the
+Formatter (`fmt` statements): `f.pad` from Display, `f.width()`,
+`f.precision()`, `alternate`, `sign_plus`, `sign_aware_zero_pad`, a Display
+that forwards its width or precision, `debug_tuple` and `debug_struct`;
+formatted with fill and alignment, the `+ # 0` flags, widths and
+precisions (literal, `w$`, `p$`, `.*`), under `{}`, `{:?}`, `format!` and a
+Vec's `{:?}`. Not generated (`--known-triggers` does): `f.pad` from a user
+Debug impl (`wrong-output-debug-pad`, G147). Never generated:
+`pad_integral` (`rsc-reject-pad-integral`: not in std-lite's Formatter).
 
 `--m7`: iterators over std-lite's `iter.rs`, each statement in a block
 of its own. Sources: ranges, `.iter()` of a slice, array or Vec local,

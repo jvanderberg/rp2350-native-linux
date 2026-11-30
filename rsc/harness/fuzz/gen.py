@@ -2167,15 +2167,6 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
                 (1, "flat_map"), (2 if k == "r" else 0, "copied"), (1, "peekable"), (1, "sidefx")]
         if k == "m":
             opts = [(1, "mutmap")]
-        if (' fx {:?}", ' in it.code and ".skip(" in it.code and ".into_iter()" in it.code
-                and not self.known_triggers):
-            # known bug zip-skip-intoiter (G123): std-lite's Zip fold over a Skip of a Vec or
-            # array IntoIter takes one more item from it (count/last/fold), which a printing map shows
-            opts = [o for o in opts if o[1] != "zip"]
-        if ' fx {:?}", ' in it.code and ".skip(" in it.code and not self.known_triggers:
-            # known bug skip-take-past-end: std-lite's Take over a Skip that reaches the end runs
-            # the maps on the skipped items (rustc's runs none), which a printing map shows
-            opts = [o for o in opts if o[1] != "take"]
         c = self.wpick(opts)
         if c == "mutmap":
             x = ctx.fresh("x")
@@ -2268,7 +2259,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
     def s_m7(self, env, ctx, ind):
         """An iterator, sort or HashMap statement in a block of its own."""
         c = self.wpick([(6, "consume"), (4, "for"), (2, "sort"), (3, "map"), (3, "drop"), (1, "peek"), (1, "rangei"),
-                        (1, "str"), (2, "deque"), (2, "parse"), (2, "xit"), (6 if self.dyn_ else 0, "dyn")])
+                        (1, "str"), (2, "deque"), (2, "parse"), (2, "xit"), (6 if self.dyn_ else 0, "dyn"), (3 if self.enums else 0, "niche"), (3, "fmt")])
         pad = "    " * ind
         env.push()
         st = env.copy_state()
@@ -2484,11 +2475,15 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         elif c == 1:
             out.append('%sprintln!("%s dq {:?}", %s.iter().map(|x| (*x as i64) & 0xffff).sum::<i64>());' % (pad, fname, q))
         elif c == 2:
-            # by value: rsc's std has IntoIterator for &VecDeque only (gated until it has one)
-            if self.known_triggers:
+            # by value (G111, fixed by d4cd7ebe): into_iter, or a for loop over the deque
+            if self.chance(0.5):
                 out.append('%sprintln!("%s dq {:?}", %s.into_iter().collect::<Vec<%s>>());' % (pad, fname, q, t))
-                return out
-            out.append('%sprintln!("%s dq {:?}", %s.iter().copied().collect::<Vec<%s>>());' % (pad, fname, q, t))
+            else:
+                x = ctx.fresh("x")
+                out.append('%sfor %s in %s {' % (pad, x, q))
+                out.append('%s    println!("%s dq {:?}", %s);' % (pad, fname, x))
+                out.append('%s}' % pad)
+            return out
         out.append('%sprintln!("%s dq {:?} {} {}", %s, %s.is_empty(), %s.contains(&%s));' % (pad, fname, q, q, q, self.m7_lit(t)))
         return out
 
@@ -2710,11 +2705,12 @@ fn cfg_arch() -> &'static str {
             k = iv()
             f = ctx.fresh("df")
             op = self.pick(["x.wrapping_mul(%s).wrapping_add(3)", "x.wrapping_sub(%s)", "(x ^ %s) & 0xff", "if x > %s { x } else { -x }"]) % k
-            # known bug dyn-fn-closure-infer: rsc doesn't type x from the dyn Fn signature
-            xa = "x" if self.known_triggers and self.chance(0.5) else "x: i64"
+            # x typed from the dyn Fn signature (G124, fixed by d4cd7ebe), or written out
+            xa = "x" if self.chance(0.6) else "x: i64"
             out.append("%slet %s: Box<dyn Fn(i64) -> i64> = Box::new(move |%s| %s);" % (pad, f, xa, op))
-            out.append('%sprintln!("%s df {} {} {}", dy_apply(&*%s, %s), dy_apply(&|x| x - %s, %s), dy_adder(%s)(%s));' % (
-                pad, fname, f, iv(), k, iv(), iv(), iv()))
+            g = self.pick(["x - %s", "x.wrapping_mul(%s)", "x.rotate_left((%s & 7) as u32)", "x.max(%s).min(0x7fff)"]) % k
+            out.append('%sprintln!("%s df {} {} {}", dy_apply(&*%s, %s), dy_apply(&|x| %s, %s), dy_adder(%s)(%s));' % (
+                pad, fname, f, iv(), g, iv(), iv(), iv()))
             if self.chance(0.5):
                 g = ctx.fresh("dg")
                 out.append("%slet %s: &dyn Fn(i64) -> i64 = &%s;" % (pad, g, f))
@@ -2724,7 +2720,8 @@ fn cfg_arch() -> &'static str {
             if self.chance(0.5):
                 a = ctx.fresh("da")
                 out.append("%slet mut %s = %s;" % (pad, a, iv()))
-                out.append("%sdy_run_mut(&mut |x| %s = %s.wrapping_mul(3).wrapping_add(x), &%s);" % (pad, a, a, xs))
+                out.append("%sdy_run_mut(&mut |x| %s = %s.wrapping_mul(3).wrapping_add(x.rotate_right(%d)), &%s);" % (
+                    pad, a, a, self.r.randint(0, 9), xs))
                 out.append('%sprintln!("%s dr {}", %s);' % (pad, fname, a))
             else:
                 a = ctx.fresh("da")
@@ -2957,12 +2954,256 @@ fn dy_run_mut(f: &mut dyn FnMut(i64), xs: &[i64]) {
 }
 
 fn dy_adder(k: i64) -> Box<dyn Fn(i64) -> i64> {
-    Box::new(move |x: i64| x.wrapping_add(k))
+    Box::new(move |x| x.wrapping_add(k))
 }
 
 struct DyHolder {
     s: Box<dyn DyShape>,
     f: Box<dyn Fn(i64) -> i64>,
+}
+"""
+
+    NICHE_TYS = ["Option<&u8>", "Option<Box<u8>>", "Option<bool>", "Option<char>", "Option<NzC3>",
+                 "Option<Option<bool>>", "Option<NzPr>", "NzB", "NzC", "Option<NzB>", "Option<Option<NzC3>>",
+                 "Option<(u8, char)>", "Result<bool, NzC3>", "Option<&[u8]>", "Option<NzC>", "Result<NzC3, bool>",
+                 "Option<Result<bool, NzC3>>", "Option<u8>", "Option<u32>"]
+
+    def m7_s_niche(self, env, ctx, pad, ind):
+        """G57 (niche layout, d4cd7ebe): size_of of niche-bearing Options and enums, and values of
+        them built from expressions, matched, mapped and printed."""
+        if not self.m6_say(ctx, 2):
+            return None
+        fname = ctx.fn.name
+        out = []
+        c = self.r.randint(0, 4)
+        if c == 0:
+            ts = self.r.sample(self.NICHE_TYS, self.r.randint(1, 4))
+            out.append('%sprintln!("%s nz %s", %s);' % (pad, fname, " ".join("{}" for _ in ts),
+                                                        ", ".join("std::mem::size_of::<%s>()" % t for t in ts)))
+        elif c == 1:
+            v = ctx.fresh("nz")
+            es = []
+            for _ in range(self.r.randint(0, 5)):
+                b, _ = self.expr("bool", env, ctx, 2, True)
+                k, _ = self.expr("u8", env, ctx, 2, True)
+                es.append("if (%s) & 3 == 0 { None } else if (%s) & 3 == 1 { Some(None) } else { Some(Some(%s)) }" % (k, k, b))
+            out.append("%slet %s: Vec<Option<Option<bool>>> = vec![%s];" % (pad, v, ", ".join(es)))
+            o = ctx.fresh("o")
+            out.append("%sfor %s in &%s {" % (pad, o, v))
+            out.append('%s    println!("%s nz {:?} {}", %s, match %s { Some(Some(true)) => 2, Some(Some(false)) => 1, Some(None) => 0, None => -1 });' % (
+                pad, fname, o, o))
+            out.append("%s}" % pad)
+            out.append('%sprintln!("%s nz {:?}", %s.iter().flatten().flatten().count());' % (pad, fname, v))
+        elif c == 2:
+            k, _ = self.expr("u32", env, ctx, 2, True)
+            ch, _ = self.expr("char", env, ctx, 2, True)
+            a = ctx.fresh("nz")
+            out.append("%slet %s: [Option<NzC3>; 3] = [nz_c3(%s), nz_c3((%s).wrapping_add(1)), None];" % (pad, a, k, k))
+            out.append('%sprintln!("%s nz {:?} {:?}", %s, %s.iter().flatten().collect::<Vec<&NzC3>>());' % (pad, fname, a, a))
+            b = ctx.fresh("nz")
+            out.append("%slet %s: [NzC; 2] = [NzC::P(%s), NzC::Q];" % (pad, b, ch))
+            out.append('%sprintln!("%s nz {:?} {}", %s, matches!(%s[0], NzC::P(c) if c.is_alphabetic()));' % (pad, fname, b, b))
+            r = ctx.fresh("nz")
+            out.append("%slet %s: Result<bool, NzC3> = if (%s) %% 2 == 0 { Ok((%s) > 7) } else { Err(NzC3::B) };" % (pad, r, k, k))
+            out.append('%sprintln!("%s nz {:?} {:?} {:?}", %s, %s.ok(), %s.err());' % (pad, fname, r, r, r))
+        elif c == 3:
+            ob = ctx.fresh("nz")
+            k, _ = self.expr("u8", env, ctx, 2, True)
+            out.append("%slet mut %s: Option<Box<u8>> = if (%s) > 100 { None } else { Some(Box::new(%s)) };" % (pad, ob, k, k))
+            out.append('%sprintln!("%s nz {:?} {:?}", %s, %s.as_deref().map(|x| x / 2));' % (pad, fname, ob, ob))
+            out.append("%slet old = %s.replace(Box::new(%d));" % (pad, ob, self.r.randint(0, 255)))
+            out.append('%sprintln!("%s nz {:?} {:?} {:?}", old, %s.take(), %s.is_none());' % (pad, fname, ob, ob))
+            x = ctx.fresh("nx")
+            out.append("%slet %s: u8 = %s;" % (pad, x, k))
+            r = ctx.fresh("nz")
+            out.append("%slet %s: Option<&u8> = if %s %% 3 == 0 { None } else { Some(&%s) };" % (pad, r, x, x))
+            out.append('%sprintln!("%s nz {:?} {}", %s, %s.copied().unwrap_or(255));' % (pad, fname, r, r))
+        else:
+            b, _ = self.expr("bool", env, ctx, 2, True)
+            k, _ = self.expr("u8", env, ctx, 2, True)
+            w = ctx.fresh("nz")
+            out.append("%slet %s: Vec<Option<NzB>> = (0..((%s) & 7)).map(|i: u8| match i %% 4 { 0 => None, 1 => Some(NzB::U), 2 => Some(NzB::T(%s)), _ => Some(NzB::V) }).collect();" % (
+                pad, w, k, b))
+            out.append('%sprintln!("%s nz {:?}", %s);' % (pad, fname, w))
+            p = ctx.fresh("nz")
+            out.append("%slet %s: Option<NzPr> = if %s.len() > 2 { Some(NzPr { a: %s.len() as u8, b: %s }) } else { None };" % (pad, p, w, w, b))
+            out.append('%sprintln!("%s nz {:?} {:?}", %s, %s.map(|q| q.b));' % (pad, fname, p, p))
+        return out
+
+    NICHE_SRC = """#[derive(Clone, Copy, Debug, PartialEq)]
+enum NzC3 {
+    A,
+    B,
+    C,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NzB {
+    T(bool),
+    U,
+    V,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NzC {
+    P(char),
+    Q,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct NzPr {
+    a: u8,
+    b: bool,
+}
+
+fn nz_c3(k: u32) -> Option<NzC3> {
+    match k % 4 {
+        0 => Some(NzC3::A),
+        1 => Some(NzC3::B),
+        2 => Some(NzC3::C),
+        _ => None,
+    }
+}
+"""
+
+    FM_STRS = ['"ab"', '""', '"x"', '"h\\u{e9}llo"', '"ab\\u{4e2d}c"', '"a b"', '"0123456789"']
+
+    def fm_spec(self, args, named):
+        """A random {..} spec: fill and align, flags, width (literal or named), precision
+        (literal, named or .*, whose argument goes into args first)."""
+        sp = ""
+        if self.chance(0.4):
+            sp += self.pick(["", "*", "-", "_", "0"]) + self.pick(["<", ">", "^"])
+        if self.chance(0.2):
+            sp += self.pick(["+", "#", "0", "+#"])
+        if self.chance(0.6):
+            if self.chance(0.25):
+                n = "w%d" % len(named)
+                named.append("%s = %d" % (n, self.r.randint(0, 12)))
+                sp += n + "$"
+            else:
+                sp += str(self.r.randint(0, 12))
+        if self.chance(0.4):
+            c = self.r.randint(0, 2)
+            if c == 0:
+                sp += ".%d" % self.r.randint(0, 6)
+            elif c == 1:
+                n = "p%d" % len(named)
+                named.append("%s = %d" % (n, self.r.randint(0, 6)))
+                sp += ".%s$" % n
+            else:
+                sp += ".*"
+                args.append(str(self.r.randint(0, 6)))
+        return sp
+
+    def m7_s_fmt(self, env, ctx, pad, ind):
+        """User Display/Debug impls through the Formatter (G147's area): f.pad, f.width(),
+        f.precision(), the flags, debug_tuple/debug_struct; formatted with fill, alignment,
+        width and precision (literal, named, .*), under {}, {:?}, format! and a Vec's {:?}."""
+        if not self.m6_say(ctx, 2):
+            return None
+        fname = ctx.fn.name
+        out = []
+        args, named, specs = [], [], []
+        for _ in range(self.r.randint(1, 4)):
+            c = self.r.randint(0, 4 if self.known_triggers else 3)
+            tr = ""
+            if c == 0:
+                v = "FmNm(%s)" % self.pick(self.FM_STRS)
+            elif c == 1:
+                e, _ = self.expr("i64", env, ctx, 2, True)
+                v = "FmWd(%s)" % e
+            elif c == 2:
+                e, _ = self.expr("i32", env, ctx, 2, True)
+                v = "FmAl((%s) & 0xffff)" % e
+            elif c == 3:
+                e, _ = self.expr("u8", env, ctx, 2, True)
+                v = "FmDt(%s, %s)" % (e, self.pick(self.FM_STRS))
+                tr = "?"
+            else:
+                # known bug G147: Formatter::pad from a user Debug impl ignores width/precision
+                v = "FmDp(%s)" % self.pick(self.FM_STRS)
+                tr = "?"
+            sp = self.fm_spec(args, named)
+            specs.append("[{%s}]" % ((":" + sp + tr) if sp or tr else ""))
+            args.append(v)
+        fs = " ".join(specs)
+        al = ", ".join(args + named)
+        if self.chance(0.3):
+            s = ctx.fresh("fm")
+            out.append('%slet %s = format!("%s", %s);' % (pad, s, fs, al))
+            out.append('%sprintln!("%s fm {} {}", %s, %s.len());' % (pad, fname, s, s))
+        else:
+            out.append('%sprintln!("%s fm %s", %s);' % (pad, fname, fs, al))
+        if self.chance(0.3):
+            k = self.r.randint(0, 3)
+            if self.known_triggers and self.chance(0.5):
+                items = ", ".join("FmDp(%s)" % self.pick(self.FM_STRS) for _ in range(k))
+                vt = "FmDp"
+            else:
+                items = ", ".join("FmDt(%d, %s)" % (self.r.randint(0, 255), self.pick(self.FM_STRS)) for _ in range(k))
+                vt = "FmDt"
+            out.append('%sprintln!("%s fm {:?} {:?}", vec![%s] as Vec<%s>, FmDs { v: %d, n: FmNm(%s) });' % (
+                pad, fname, items, vt, self.r.randint(0, 255), self.pick(self.FM_STRS)))
+        return out
+
+    FM_SRC = """struct FmNm(&'static str);
+
+impl std::fmt::Display for FmNm {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.pad(self.0)
+    }
+}
+
+struct FmWd(i64);
+
+impl std::fmt::Display for FmWd {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "w{:?}p{:?}a{}+{}0{}<{}>", f.width(), f.precision(), f.alternate(), f.sign_plus(),
+               f.sign_aware_zero_pad(), self.0)
+    }
+}
+
+struct FmAl(i32);
+
+impl std::fmt::Display for FmAl {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        if f.alternate() {
+            return write!(f, "#{}", self.0);
+        }
+        match (f.width(), f.precision()) {
+            (Some(w), _) => write!(f, "{:>w$}", self.0, w = w),
+            (None, Some(p)) => write!(f, "{:0p$}", self.0, p = p),
+            _ => write!(f, "{}", self.0),
+        }
+    }
+}
+
+struct FmDt(u8, &'static str);
+
+impl std::fmt::Debug for FmDt {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_tuple("FmDt").field(&self.0).field(&self.1).finish()
+    }
+}
+
+struct FmDs {
+    v: u8,
+    n: FmNm,
+}
+
+impl std::fmt::Debug for FmDs {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("FmDs").field("v", &self.v).field("n", &format!("{:>4}", self.n)).finish()
+    }
+}
+
+struct FmDp(&'static str);
+
+impl std::fmt::Debug for FmDp {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.pad(self.0)
+    }
 }
 """
 
@@ -5507,6 +5748,10 @@ struct DyHolder {
             o.append(self.M6_SRC)
         if self.m7:
             o.append(self.M7X_SRC)
+        if self.m7:
+            o.append(self.FM_SRC)
+        if self.m7 and self.enums:
+            o.append(self.NICHE_SRC)
         if self.dyn_:
             o.append(self.DYN_SRC)
             o.append(self.DYN_KT_SRC)

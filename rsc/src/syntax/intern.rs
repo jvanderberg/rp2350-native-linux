@@ -156,10 +156,28 @@ impl Drop for Arena {
 struct Lazy {
     src: Rc<dyn LazyStrs>,
     lo: u32,
-    /// per symbol: 2k + 1 while unread (string k of `src`), else 2 × its
-    /// place in the arena
-    at: Vec<Cell<u32>>,
+    /// per symbol: 2k + 1 while unread (string k of `src`), else 2r: its
+    /// place in the arena is `places[r]` (F3c: 2 bytes a symbol)
+    at: Vec<Cell<u16>>,
+    places: UnsafeCell<Vec<u32>>,
     arena: Arena,
+}
+
+/// A lazy block holds fewer strings (`at` is 15 bits and a tag).
+const MAX_LAZY: usize = 1 << 15;
+
+impl Lazy {
+    /// Unread symbol `v`'s string index, or a read one's place.
+    fn place(&self, v: u16) -> Result<u32, u32> {
+        // SAFETY: one thread, and no reference into `places` lives past
+        // a call (as `Arena::chunks`)
+        let pl = unsafe { &*self.places.get() };
+        if v & 1 == 0 {
+            Ok(pl[(v >> 1) as usize])
+        } else {
+            Err((v >> 1) as u32)
+        }
+    }
 }
 
 /// A table entry: the hash's top 12 bits (the fingerprint: a probe reads
@@ -176,6 +194,12 @@ pub struct Interner {
     /// symbol index + 1; at most 3/4 full
     table: Vec<u32>,
     lazy: Option<Lazy>,
+}
+
+/// A probe's first slot of `n`: from the hash's low 20 bits (the top
+/// ones are the fingerprint).
+fn start(h: u32, n: usize) -> usize {
+    ((h & 0xf_ffff) as u64 * n as u64 >> 20) as usize
 }
 
 fn hash(s: &[u8]) -> u32 {
@@ -223,7 +247,7 @@ impl Interner {
     /// Bytes of heap the interner holds (for the memory measurements).
     pub fn heap_bytes(&self) -> usize {
         // SAFETY: see `Arena::chunks`
-        let z = self.lazy.as_ref().map_or(0, |z| 4 * z.at.capacity() + unsafe { &*z.arena.chunks.get() }.iter().map(|c| c.1).sum::<usize>());
+        let z = self.lazy.as_ref().map_or(0, |z| 2 * z.at.capacity() + 4 * unsafe { &*z.places.get() }.capacity() + unsafe { &*z.arena.chunks.get() }.iter().map(|c| c.1).sum::<usize>());
         self.bytes.capacity() + 4 * self.ends.capacity() + 4 * self.table.capacity() + z
     }
 
@@ -231,10 +255,11 @@ impl Interner {
     /// [`intern_lazy`](Interner::intern_lazy)ed, in order, before
     /// anything else is interned.
     pub fn begin_lazy(&mut self, src: Rc<dyn LazyStrs>, n: usize) {
-        if self.lazy.is_none() {
+        // (a block too big is interned as usual)
+        if self.lazy.is_none() && n < MAX_LAZY {
             self.reserve(n, 0);
             let lo = self.len() as u32;
-            self.lazy = Some(Lazy { src, lo, at: Vec::with_capacity(n), arena: Arena { chunks: UnsafeCell::new(Vec::new()), fill: Cell::new(0) } });
+            self.lazy = Some(Lazy { src, lo, at: Vec::with_capacity(n), places: UnsafeCell::default(), arena: Arena { chunks: UnsafeCell::new(Vec::new()), fill: Cell::new(0) } });
         }
     }
 
@@ -251,13 +276,17 @@ impl Interner {
             if let Some(j) = i.checked_sub(z.lo as usize) {
                 match z.at.get(j) {
                     Some(c) => {
-                        let v = c.get();
-                        if v & 1 == 0 {
-                            return z.arena.get(v >> 1);
-                        }
-                        let p = z.arena.push(&z.src.read(v >> 1));
-                        debug_assert!(p < 1 << 31, "arena place {p:#x} overflows `at`");
-                        c.set(2 * p);
+                        let p = match z.place(c.get()) {
+                            Ok(p) => p,
+                            Err(k) => {
+                                let p = z.arena.push(&z.src.read(k));
+                                // SAFETY: as in `Lazy::place`
+                                let pl = unsafe { &mut *z.places.get() };
+                                c.set(2 * pl.len() as u16);
+                                pl.push(p);
+                                p
+                            }
+                        };
                         return z.arena.get(p);
                     }
                     None => i -= z.at.len(),
@@ -277,8 +306,8 @@ impl Interner {
 
     /// `s`'s symbol, or the empty slot where it would go.
     fn find(&self, s: &[u8], h: u32) -> Result<Sym, usize> {
-        let mask = self.table.len() - 1;
-        let mut slot = h as usize & mask;
+        let n = self.table.len();
+        let mut slot = start(h, n);
         loop {
             let e = self.table[slot];
             if e == 0 {
@@ -288,7 +317,10 @@ impl Interner {
             if e & TAG == h & TAG && self.get(sym) == s {
                 return Ok(sym);
             }
-            slot = (slot + 1) & mask;
+            slot += 1;
+            if slot == n {
+                slot = 0;
+            }
         }
     }
 
@@ -317,7 +349,7 @@ impl Interner {
         let idx = self.len() as u32;
         assert!(idx < !TAG, "too many symbols");
         match (lazy, &mut self.lazy) {
-            (Some(k), Some(z)) if z.lo as usize == self.ends.len() => z.at.push(Cell::new(2 * k + 1)),
+            (Some(k), Some(z)) if z.lo as usize == self.ends.len() => z.at.push(Cell::new(2 * k as u16 + 1)),
             _ => {
                 self.bytes.extend_from_slice(s);
                 self.ends.push(self.bytes.len() as u32);
@@ -331,13 +363,17 @@ impl Interner {
     }
 
     fn grow(&mut self) {
-        let n = self.table.len() * 2;
+        // half again (F3c: not double)
+        let n = self.table.len() * 3 / 2;
         let mut t = Vec::new();
         t.resize(n, 0u32);
         let mut put = |h: u32, i: usize| {
-            let mut slot = h as usize & (n - 1);
+            let mut slot = start(h, n);
             while t[slot] != 0 {
-                slot = (slot + 1) & (n - 1);
+                slot += 1;
+                if slot == n {
+                    slot = 0;
+                }
             }
             t[slot] = h & TAG | (i as u32 + 1);
         };
@@ -349,8 +385,13 @@ impl Interner {
         // the block's: from the arena, or read again (in order)
         if let Some(z) = &self.lazy {
             for (j, c) in z.at.iter().enumerate() {
-                let v = c.get();
-                put(if v & 1 == 0 { hash(z.arena.get(v >> 1)) } else { hash(&z.src.read(v >> 1)) }, lo + j);
+                put(
+                    match z.place(c.get()) {
+                        Ok(p) => hash(z.arena.get(p)),
+                        Err(k) => hash(&z.src.read(k)),
+                    },
+                    lo + j,
+                );
             }
         }
         self.table = t;

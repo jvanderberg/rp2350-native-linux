@@ -547,22 +547,17 @@ macro_rules! zips {
         pub fn zip_runs() -> Vec<String> {
             let mut out = Vec::new();
             let lens = [0u32, 3, 7];
-            // (kinds 4, 16, 17 and back 4 and 11 have non-Copy items: until
-            // rsc can tell, std-lite takes every vec IntoIter's items as
-            // Copy, G123; G125's is_copy makes them exact)
-            let skip = |k: u32, back: bool| !super::NONCOPY_EXACT && (k == 4 || if back { k == 11 } else { k >= 16 });
+            // (kinds 4, 16, 17 and back 4 and 11 have non-Copy items: G123's
+            // IntoIter is TRA only for Copy ones, by G125's is_copy)
             for ka in 0..18u32 {
                 for kb in 0..18u32 {
-                    if skip(ka, false) || skip(kb, false) {
-                        continue;
-                    }
                     for la in lens {
                         for lb in lens {
                             for c in 0..17u32 {
                                 let r = side!(ka, 1, la, 'a', |a| side!(kb, 10, lb, 'b', |b| consume(c, a, b)));
                                 out.push(format!("{} {} {} {} {}: {} end[{}]", ka, kb, la, lb, c, r, super::take_log()));
                             }
-                            if ka < 12 && kb < 12 && !skip(ka, true) && !skip(kb, true) {
+                            if ka < 12 && kb < 12 {
                                 for c in 0..5u32 {
                                     let r = side_de!(ka, 1, la, 'a', |a| side_de!(kb, 10, lb, 'b', |b| consume_back(c, a, b)));
                                     out.push(format!("{} {} {} {} back{}: {} end[{}]", ka, kb, la, lb, c, r, super::take_log()));
@@ -616,11 +611,7 @@ macro_rules! zips {
         /// items by index, so a Skip past its end runs no skipped prefix.
         pub fn take_runs() -> Vec<String> {
             let mut out = Vec::new();
-            let skip = |k: u32| !super::NONCOPY_EXACT && (k == 4 || k >= 16);
             for k in 0..18u32 {
-                if skip(k) {
-                    continue;
-                }
                 for n in [0u32, 3, 7] {
                     for sk in [0usize, 2, 3, 7, 8] {
                         for m in [0usize, 2, 3, 9] {
@@ -813,8 +804,6 @@ mod s {
     }
 }
 
-/// G123: false until rsc can tell a Copy T (vec::IntoIter's TRA).
-const NONCOPY_EXACT: bool = false;
 
 fn main() {
     let mut n = 0;
