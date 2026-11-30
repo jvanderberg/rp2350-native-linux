@@ -582,6 +582,68 @@ impl core::ops::IndexMut<usize> for Fns {
     }
 }
 
+/// A library's data items for [`Datas`], each decoded on first use.
+pub trait LazyData {
+    /// Library item `i`. A read error gives a placeholder and makes
+    /// [`failed`](LazyData::failed) true.
+    fn load(&self, i: u32) -> DataDef;
+    fn failed(&self) -> bool;
+}
+
+/// The data table (`Tcx::data`), as [`Fns`] is the fn table: a library's
+/// items (ids `0..lib_len`) are decoded on first access.
+#[derive(Clone, Default)]
+pub struct Datas {
+    lib: Vec<core::cell::OnceCell<alloc::boxed::Box<DataDef>>>,
+    own: Vec<DataDef>,
+    src: Option<alloc::rc::Rc<dyn LazyData>>,
+}
+
+impl core::fmt::Debug for Datas {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl Datas {
+    /// Make ids `0..n` the library's, decoded through `src`; the table
+    /// must be empty.
+    pub fn set_lib(&mut self, n: u32, src: alloc::rc::Rc<dyn LazyData>) {
+        assert!(self.len() == 0);
+        self.lib = (0..n).map(|_| core::cell::OnceCell::new()).collect();
+        self.src = Some(src);
+    }
+    pub fn len(&self) -> usize {
+        self.lib.len() + self.own.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn push(&mut self, d: DataDef) {
+        self.own.push(d)
+    }
+    pub fn get(&self, i: usize) -> Option<&DataDef> {
+        match self.lib.get(i) {
+            Some(c) => Some(c.get_or_init(|| alloc::boxed::Box::new(self.src.as_ref().unwrap().load(i as u32)))),
+            None => self.own.get(i - self.lib.len()),
+        }
+    }
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &DataDef> + ExactSizeIterator + '_ {
+        (0..self.len()).map(|i| &self[i])
+    }
+    /// A read error decoding a library item (the driver reports it).
+    pub fn load_failed(&self) -> bool {
+        self.src.as_ref().is_some_and(|s| s.failed())
+    }
+}
+
+impl core::ops::Index<usize> for Datas {
+    type Output = DataDef;
+    fn index(&self, i: usize) -> &DataDef {
+        self.get(i).expect("data id out of range")
+    }
+}
+
 /// The crate's tables. Built by semantic analysis; read by everything after.
 #[derive(Clone, Debug, Default)]
 pub struct Tcx {
@@ -590,7 +652,9 @@ pub struct Tcx {
     /// The fns, by `FnId`: a library's (std's, imported first, decoded
     /// from its .rmeta when first used), then the crate's.
     pub fns: Fns,
-    pub data: Vec<DataDef>,
+    /// The data items, by `DataId`: a library's (decoded when first used),
+    /// then the crate's.
+    pub data: Datas,
     pub files: Vec<SourceFile>,
     pub lang: Lang,
     /// The ADTs with lifetime parameters, in `AdtId` order (look up with
