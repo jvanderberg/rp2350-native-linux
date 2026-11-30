@@ -50,7 +50,16 @@ fn substs_to(tcx: &Tcx, t: TyId, g: TyId, args: &[TyId]) -> bool {
     match (tcx.kind(t), tcx.kind(g)) {
         (TyKind::Tuple(a), TyKind::Tuple(b)) => all(a, b),
         (TyKind::Ref(m, x), TyKind::Ref(n, y)) | (TyKind::RawPtr(m, x), TyKind::RawPtr(n, y)) => m == n && substs_to(tcx, *x, *y, args),
-        (TyKind::Array(x, n), TyKind::Array(y, k)) => n == k && substs_to(tcx, *x, *y, args),
+        // a const parameter's length (plan 3.9): its carrier's, or a generic
+        // caller's own parameter
+        (TyKind::Array(x, n), TyKind::Array(y, k)) => {
+            let len = match k.checked_sub(crate::ty::LENP).and_then(|i| args.get(i as usize)).map(|&c| tcx.kind(c)) {
+                Some(&TyKind::Array(_, m)) => m,
+                Some(&TyKind::Param(j)) => crate::ty::LENP + j,
+                _ => *k,
+            };
+            *n == len && substs_to(tcx, *x, *y, args)
+        }
         (TyKind::Slice(x), TyKind::Slice(y)) => substs_to(tcx, *x, *y, args),
         (TyKind::Adt(a, x), TyKind::Adt(b, y)) => a == b && all(x, y),
         (TyKind::FnDef(a, x), TyKind::FnDef(b, y)) => a == b && all(x, y),
