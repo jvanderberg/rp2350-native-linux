@@ -714,6 +714,14 @@ impl<'a> Ck<'a> {
                     self.mark_mut(e);
                 }
             }
+            // a dyn pointer as the same (3.4.8): a `Cast(PtrToPtr)`, so that
+            // borrowck may shorten its object lifetime, even behind `&mut`
+            if let Some(TyKind::Ref(_, x) | TyKind::RawPtr(_, x)) = self.kind_of(a) {
+                if matches!(self.kind_of(x), Some(TyKind::Dyn(..))) {
+                    self.t.adj[e.index()].dyn_ = true;
+                    self.t.margs.push((e.index() as u32 | DYN_KEY, alloc::vec![t]));
+                }
+            }
             return true;
         }
         if a == self.s.p.never {

@@ -972,7 +972,8 @@ impl<'a> B<'a> {
 
     /// `op` (a `&T`, `*T` or `Box<T>`, type `ty`) as `e`'s dyn target
     /// (3.4.4): `FatPtr[data, vtable]`; a Box's pointer by `into_raw`,
-    /// then a `Box { ptr: FatPtr[..] }`. T a dyn already: as it is.
+    /// then a `Box { ptr: FatPtr[..] }`. T a dyn already (a pointer to the
+    /// same dyn, 3.4.8): a `Cast(PtrToPtr)`, borrowck's coercion point.
     fn dyn_unsize(&mut self, e: ExprId, op: Operand, ty: TyId, span: Sp) -> Operand {
         let to = self.t.margs_at(e.index() as u32 | crate::sema::typeck::DYN_KEY)[0];
         let (x, d) = match (self.s.tcx.kind(ty).clone(), self.s.tcx.kind(to).clone()) {
@@ -981,7 +982,7 @@ impl<'a> B<'a> {
             _ => return op,
         };
         if matches!(self.s.tcx.kind(x), TyKind::Dyn(..)) {
-            return op;
+            return Operand::Move(Place::local(self.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, op, to), to, span)));
         }
         let kind = if crate::sema::mono::has_param(&self.s.tcx, x) { ConstKind::Vtable(x, d) } else { ConstKind::DataAddr(self.s.vtable(x, d)) };
         let vt = Operand::Const(Const { ty: self.s.p.ptr_c, kind });
