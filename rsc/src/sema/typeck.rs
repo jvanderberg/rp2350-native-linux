@@ -2743,6 +2743,11 @@ impl<'a> Ck<'a> {
             // the traits' methods, after the inherent ones
             let mut cands = self.trait_cands(st, mc.name);
             cands.retain(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind != SelfKind::None);
+            // rustc's order: by value, then `&`, then `&mut` (G116:
+            // `(0..3).eq(it)` is Iterator's, not PartialEq's `&self`)
+            if let Some(k) = cands.iter().map(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind as u8).min() {
+                cands.retain(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind as u8 == k);
+            }
             if cands.len() > 1 {
                 let m = cat(&["multiple applicable items in scope: `", self.s.name(mc.name), "`"]);
                 self.err(mc.name_sp, "E0034", m);
