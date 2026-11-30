@@ -2697,3 +2697,12 @@ fn trait_param_projection() {
     // (then E0053: the unknown Output is `()`)
     assert_eq!(codes("trait Cat { type Output; }\ntrait T<S: Cat> { fn concat(&self) -> S::Output; }\nstruct Q;\nimpl T<i32> for Q { fn concat(&self) -> u16 { 7 } }\nfn main() {}")[0], "E0277");
 }
+
+/// G65: str's and char's to_uppercase/to_lowercase are core's full
+/// Unicode mapping here (rsc6/std rejects them, W2: an ASCII-only one was
+/// a silent wrong answer), so the calls are accepted, the ASCII forms too.
+#[test]
+fn std_case_mapping_full_unicode() {
+    let ok = "fn main() { let _ = \"Wörld\".to_uppercase(); let _ = \"ß\".to_lowercase(); let s = String::from(\"Ab\"); let _ = s.to_uppercase(); let _ = 'ö'.to_uppercase(); let _ = 'Ö'.to_lowercase(); let _ = \"ab\".to_ascii_uppercase(); let mut b = b'x'; b.make_ascii_uppercase(); }";
+    assert_eq!(codes(ok), Vec::<String>::new());
+}
