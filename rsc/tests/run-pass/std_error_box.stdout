@@ -1,0 +1,15 @@
+"7" ok 14
+"-3" err negative: -3 | Neg(-3)
+"abc" err invalid float literal | ParseFloatError { kind: Invalid }
+"" err empty | "empty"
+"x" err not x | "not x"
+"u" err invalid utf-8 sequence of 1 bytes from index 0 | Utf8Error { valid_up_to: 0, error_len: Some(1) }
+"1.5" err bad number | Parse(ParseIntError { kind: InvalidDigit })
+  caused by: invalid digit found in string
+io failed / Io(Os { code: 2, kind: NotFound, message: "No such file or directory" }) / true
+  caused by: No such file or directory (os error 2)
+sync ok 4
+sync err zero | "zero"
+sync err invalid digit found in string | ParseIntError { kind: InvalidDigit }
+negative: 2 true
+invalid digit found in string | ParseIntError { kind: InvalidDigit }

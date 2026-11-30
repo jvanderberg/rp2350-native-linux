@@ -165,12 +165,15 @@ fn decode_error_kind(errno: i32) -> ErrorKind {
     }
 }
 
-/// rustc's three reprs that std-lite makes (no `Error::new`: it takes a
-/// `dyn Error`).
+/// rustc's reprs. G156's Custom (error.rs's `Error::new` and `other`)
+/// keeps the boxed error's Display, Debug and `{:#?}` text, rendered when
+/// it is made: the host build has no `Box<dyn Error>` (error.rs).
 enum Repr {
     Os(i32),
     Simple(ErrorKind),
     Message(ErrorKind, &'static str),
+    #[allow(dead_code)] // (made only by error.rs, which the host build hasn't)
+    Custom(ErrorKind, String, String, String),
 }
 
 pub struct Error {
@@ -194,11 +197,19 @@ impl Error {
             Repr::Os(c) => decode_error_kind(c),
             Repr::Simple(k) => k,
             Repr::Message(k, _) => k,
+            Repr::Custom(k, _, _, _) => k,
         }
     }
 
     pub(crate) fn msg(kind: ErrorKind, message: &'static str) -> Error {
         Error { repr: Repr::Message(kind, message) }
+    }
+
+    /// G156: error.rs's `new`, the inner error's Display, Debug and
+    /// alternate Debug.
+    #[allow(dead_code)]
+    pub(crate) fn custom(kind: ErrorKind, display: String, debug: String, pretty: String) -> Error {
+        Error { repr: Repr::Custom(kind, display, debug, pretty) }
     }
 }
 
@@ -225,21 +236,35 @@ impl From<ErrorKind> for Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.repr {
-            Repr::Os(c) => write!(f, "{} (os error {})", os_message(c), c),
+        match &self.repr {
+            Repr::Os(c) => write!(f, "{} (os error {})", os_message(*c), c),
             Repr::Simple(k) => f.write_str(k.as_str()),
             Repr::Message(_, m) => f.write_str(m),
+            // the inner error's (a StringError's pads, as here)
+            Repr::Custom(_, d, _, _) => f.pad(d.as_str()),
         }
     }
 }
 
 impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.repr {
-            Repr::Os(c) => write!(f, "Os {{ code: {}, kind: {:?}, message: {:?} }}", c, decode_error_kind(c), os_message(c)),
+        match &self.repr {
+            Repr::Os(c) => write!(f, "Os {{ code: {}, kind: {:?}, message: {:?} }}", c, decode_error_kind(*c), os_message(*c)),
             Repr::Simple(k) => write!(f, "Kind({:?})", k),
             Repr::Message(k, m) => write!(f, "Error {{ kind: {:?}, message: {:?} }}", k, m),
+            // rustc's derived `Custom { kind, error }`, the error as rendered
+            Repr::Custom(k, _, d, p) => f.debug_struct("Custom").field("kind", k).field("error", &Rendered(d.as_str(), p.as_str())).finish(),
         }
+    }
+}
+
+/// A Custom error's Debug text: `{:?}`'s, or `{:#?}`'s (indented by the
+/// struct's PadAdapter, as the error's own would be).
+struct Rendered<'a>(&'a str, &'a str);
+
+impl<'a> fmt::Debug for Rendered<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if f.alternate() { self.1 } else { self.0 })
     }
 }
 
@@ -263,6 +288,35 @@ pub trait Read {
     fn read_to_string(&mut self, buf: &mut String) -> Result<usize> {
         append_to_string(buf, |v: &mut Vec<u8>| self.read_to_end(v))
     }
+
+    /// G145: rustc's default_read_exact.
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        read_exact_of(self, buf)
+    }
+}
+
+/// rustc's Error::READ_EXACT_EOF.
+fn read_exact_eof() -> Error {
+    Error::msg(ErrorKind::UnexpectedEof, "failed to fill whole buffer")
+}
+
+/// rustc's default_read_exact: `read` until `buf` is full; an Interrupted
+/// read is retried, any other error returned at once; a read of 0 first
+/// is UnexpectedEof (what was read stays in `buf`).
+fn read_exact_of<R: Read + ?Sized>(r: &mut R, buf: &mut [u8]) -> Result<()> {
+    let mut done = 0;
+    while done < buf.len() {
+        match r.read(&mut buf[done..]) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(e) => {
+                if !interrupted(&e) {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    if done < buf.len() { Err(read_exact_eof()) } else { Ok(()) }
 }
 
 /// Reads into `buf`'s spare room (at least 32 bytes, grown as Vec grows)
@@ -347,6 +401,18 @@ impl<'a> Read for &'a [u8] {
         *self = &self[n..];
         Ok(n)
     }
+
+    /// rustc's: too short, and the slice is used up with nothing copied.
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        if buf.len() > self.len() {
+            *self = &self[self.len()..];
+            return Err(read_exact_eof());
+        }
+        let n = buf.len();
+        buf.copy_from_slice(&self[..n]);
+        *self = &self[n..];
+        Ok(())
+    }
 }
 
 /// core's: each forwards.
@@ -359,6 +425,9 @@ impl<R: Read + ?Sized> Read for &mut R {
     }
     fn read_to_string(&mut self, buf: &mut String) -> Result<usize> {
         (**self).read_to_string(buf)
+    }
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        (**self).read_exact(buf)
     }
 }
 
@@ -764,6 +833,17 @@ impl<R: Read> Read for BufReader<R> {
             Ok(m) => Ok(n + m),
             Err(e) => Err(e),
         }
+    }
+
+    /// rustc's: from the buffer when it holds enough, else the default.
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        let n = buf.len();
+        if self.filled - self.pos >= n {
+            buf.copy_from_slice(&self.buf.as_slice()[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(());
+        }
+        read_exact_of(self, buf)
     }
 }
 

@@ -2021,6 +2021,8 @@ impl Sema {
         bounds.extend(tbounds);
         let tname = String::from(self.sy.str(self.traits[t as usize].name));
         let pre = cat(&[prefix, &tname, "."]);
+        // G154: the trait's lifetimes, numbered first in its methods'
+        let il = self.impl_lts(ast, td.generics, None, self_t, tsc, file, pend);
         for &sub in ast.list(td.items) {
             let si = ast[sub];
             let name = si.name.unwrap_or(sym::UNDERSCORE);
@@ -2037,7 +2039,7 @@ impl Sema {
                     let idx = self.traits[t as usize].items.len() as u32;
                     self.traits[t as usize].items.push(TraitItem { name, decl: f, has_default, self_kind, sized: self_sized(ast, ast[fd].generics, &self.sy) });
                     self.trait_decls.insert(f, (t, idx));
-                    pend.fns.push(PendFn { it: sub, f, sc: tsc, self_ty: Some(self_t), il: None, ig: (1 + n, tcopy | scopy), bounds: bounds.clone(), decl: true });
+                    pend.fns.push(PendFn { it: sub, f, sc: tsc, self_ty: Some(self_t), il, ig: (1 + n, tcopy | scopy), bounds: bounds.clone(), decl: true });
                 }
                 ItemKind::TypeAlias(_) => {}
                 // G82: its declaration a fn (`T::N` in a generic body calls
@@ -2056,19 +2058,39 @@ impl Sema {
         }
     }
 
-    /// `self`, `&self`, `&mut self` or none.
-    fn self_kind(&mut self, ast: &Ast, fd: ast::FnId, file: FileId) -> SelfKind {
+    /// `self`, `&self`, `&mut self` or none (an explicit `self: Ty` is
+    /// set by fn_header).
+    fn self_kind(&mut self, ast: &Ast, fd: ast::FnId, _file: FileId) -> SelfKind {
         match ast[fd].self_param {
             None => SelfKind::None,
             Some(sp) => match sp.kind {
                 AstSelf::Value => SelfKind::Value,
                 AstSelf::Ref(_, Mutability::Not) => SelfKind::Ref,
                 AstSelf::Ref(_, Mutability::Mut) => SelfKind::RefMut,
-                AstSelf::Explicit(_) => {
-                    self.unsupported(file, sp.sp, "an explicit `self` type");
-                    SelfKind::Value
-                }
+                // (fn_header resolves it and sets the kind: `Self`, `&Self`,
+                // `&mut Self` or `Box<Self>`, G139)
+                AstSelf::Explicit(_) => SelfKind::Value,
             },
+        }
+    }
+
+    /// G139: the kind of `self: rt` in method `f` of self type `st`, on its
+    /// TraitItem or Method: `Self`, `&Self`, `&mut Self` or `Box<Self>`.
+    /// Others (`Rc<Self>`, `Pin<&mut Self>`, `&Box<Self>`) are unsupported.
+    fn explicit_self(&mut self, f: FnId, rt: TyId, st: TyId, file: FileId, sp: Sp) {
+        let k = match *self.tcx.kind(rt) {
+            _ if rt == st => SelfKind::Value,
+            TyKind::Ref(m, x) if x == st => if m == Mutbl::Not { SelfKind::Ref } else { SelfKind::RefMut },
+            TyKind::Adt(b, ref xs) if Some(b) == self.tcx.lang.boxed && xs.first() == Some(&st) => SelfKind::Boxed,
+            _ => {
+                self.unsupported(file, sp, "this `self` type");
+                return;
+            }
+        };
+        if let Some(&(t, i)) = self.trait_decls.get(&f) {
+            self.traits[t as usize].items[i as usize].self_kind = k;
+        } else if let Some(m) = self.methods.iter_mut().find(|m| m.def == Def::Fn(f)) {
+            m.self_kind = k;
         }
     }
 
@@ -2152,6 +2174,7 @@ impl Sema {
             return;
         }
         let derived = fmt == Some(FmtTrait::Debug) && matches!(*self.kind(self_ty), TyKind::Adt(a, _) if self.adtinfo[a.0 as usize].derive_debug);
+        let std = self.is_std_file(file);
         let clash = derived
             || {
                 let mine: Vec<TyId> = core::iter::once(self_ty).chain(targs.iter().copied()).collect();
@@ -2160,7 +2183,7 @@ impl Sema {
                     let theirs: Vec<TyId> = core::iter::once(o.self_ty).chain(o.trait_args.iter().copied()).collect();
                     let n = theirs.len().min(mine.len());
                     let (og, ob) = (o.generics, o.bounds.clone());
-                    o.tr == tr && super::traits::overlap(&self.tcx, &theirs, &mine[..n], og, k) && !self.excludes(&theirs, og, &ob, &mine[..n], k, &ibounds)
+                    o.tr == tr && super::traits::overlap(&self.tcx, &theirs, &mine[..n], og, k) && !self.excludes(&theirs, og, &ob, &mine[..n], k, &ibounds, std)
                 })
             };
         if clash {
@@ -2176,7 +2199,7 @@ impl Sema {
         let nitems = self.traits[tr as usize].items.len();
         let mut methods: Vec<Option<FnId>> = alloc::vec![None; nitems];
         let mut own: Vec<(usize, ConstId)> = Vec::new();
-        let il = self.impl_lts(ast, im.generics, im.self_ty, self_ty, isc, file, pend);
+        let il = self.impl_lts(ast, im.generics, Some(im.self_ty), self_ty, isc, file, pend);
         if let Some(i) = il {
             for &sub in ast.list(im.items) {
                 if let (ItemKind::TypeAlias(ta), Some(n)) = (ast[sub].kind, ast[sub].name) {
@@ -2391,7 +2414,7 @@ impl Sema {
         };
         let tname = String::from(self.sy.str(self.tcx.adt(adt).name));
         let pre = cat(&[prefix, &tname, "."]);
-        let il = self.impl_lts(ast, im.generics, im.self_ty, self_ty, sc, file, pend);
+        let il = self.impl_lts(ast, im.generics, Some(im.self_ty), self_ty, sc, file, pend);
         for &sub in ast.list(im.items) {
             let si = ast[sub];
             let name = si.name.unwrap_or(sym::UNDERSCORE);
@@ -2501,7 +2524,11 @@ impl Sema {
             let t = match sp.kind {
                 AstSelf::Value => st,
                 AstSelf::Ref(_, m) => self.ty(TyKind::Ref(mutbl(m), st)),
-                AstSelf::Explicit(t) => self.resolve_ty(ast, t, sc, self_ty, file, None),
+                AstSelf::Explicit(t) => {
+                    let rt = self.resolve_ty(ast, t, sc, self_ty, file, None);
+                    self.explicit_self(f, rt, st, file, sp.sp);
+                    rt
+                }
             };
             params.push(t);
             infos.push(ParamInfo { name: Some(sym::SELF_LOWER), mutable: sp.mutbl == Mutability::Mut, sp: sp.sp });
@@ -2968,14 +2995,17 @@ impl Sema {
     }
 
     /// The lifetimes of an impl (`impl<'a> Parser<'a>`, `impl Parser<'_>`),
-    /// for its methods' signatures; None if it has none.
+    /// for its methods' signatures; None if it has none. G154: a trait's
+    /// too (`trait FromSlice<'a>`), with no self type (`ast_self` None).
     #[allow(clippy::too_many_arguments)]
-    fn impl_lts(&mut self, ast: &Ast, g: Option<ast::GenericsId>, ast_self: ast::TyId, self_ty: TyId, sc: ScopeId, file: FileId, pend: &mut Pending) -> Option<u32> {
+    fn impl_lts(&mut self, ast: &Ast, g: Option<ast::GenericsId>, ast_self: Option<ast::TyId>, self_ty: TyId, sc: ScopeId, file: FileId, pend: &mut Pending) -> Option<u32> {
         let mut names = Vec::new();
         let bounds = self.lt_params(ast, g, &mut names, file);
         let tbounds = self.type_outlives(ast, g, &names, sc, file);
         let mut cx = Lts { names: &names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Input, self_slots: &[], assoc: &[] };
-        self.lt_walk(ast, ast_self, self_ty, &mut cx, file);
+        if let Some(a) = ast_self {
+            self.lt_walk(ast, a, self_ty, &mut cx, file);
+        }
         if cx.count == 0 && cx.refs.is_empty() && tbounds.is_empty() {
             return None;
         }
