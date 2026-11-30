@@ -578,7 +578,7 @@ impl<'a> B<'a> {
                 Fail::Goto(f) => Some(f),
                 Fail::Error(_) => None,
             });
-            let t = &mut self.sc.terms[b.0 as usize].kind;
+            let t = &mut self.sc.blks[b.0 as usize].term.kind;
             if let TermKind::FalseEdge { real, .. } = *t {
                 *t = match next {
                     Some(imaginary) => TermKind::FalseEdge { real, imaginary },
@@ -629,7 +629,7 @@ impl<'a> B<'a> {
             // target.
             let at = cx.starts.binary_search_by(|x| x.0.cmp(&rows[0].key));
             if let (true, Err(at)) = (rows[0].key.iter().any(|&k| k != 0), at) {
-                if self.sc.heads[self.cur.0 as usize].2 != 0 {
+                if self.sc.blks[self.cur.0 as usize].head.2 != 0 {
                     let b = self.new_block();
                     self.goto(b, cx.span);
                     self.cur = b;
