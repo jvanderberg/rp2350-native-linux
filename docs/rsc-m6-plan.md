@@ -266,6 +266,20 @@ pub unsafe fn rs_getenv(name: *const u8, len: usize, out: *mut *const u8) -> isi
 L adds host versions of the same functions to std/host/intrinsics.rs,
 built on libc, for std-tests.
 
+Amended 2026-11-30 (G125, for G123): one compile-time intrinsic, not a
+runtime call, appended after `rs_getenv`:
+`pub fn is_copy<T>() -> bool { loop {} }`, true exactly when `T: Copy`.
+It's `NullOp::IsCopy` in the IR (ir/mod.rs, S, one-time OK; print and
+validate get an arm): the build folds it to a bool const when T has no
+params, and in a generic body emits `NullaryOp(IsCopy, T)`, which mono's
+`instantiate` rewrites to `Use(const is_copy(t))` after substitution. So
+codegen never sees it (C's lowerings treat it as unreachable). std.rmeta
+carries it in generic bodies: C adds its tag in meta/body.rs with G57's
+FORMAT 17 bump (3.10). std uses
+it so that vec::IntoIter and array::IntoIter are TrustedRandomAccessNoCoerce
+exactly as core's (`T: Copy`). The host build answers it with a
+`Copy`-bounded helper trait or core's equivalent.
+
 **3.5.3 `write!`/`writeln!` into an `io::Write` (S, a hook).** Today
 sema lowers `write!(w, ...)` only when w's type implements `fmt::Write`.
 The new rule:
@@ -517,8 +531,10 @@ and friends printed rustc-different values (a silent wrong output).
   Option<fn()> 4; Option<bool> 1; Option<char> 4; Option<Option<bool>> 1;
   Option<Ordering> 1; Option<Vec<T>> and Option<String> 12;
   `enum { A(Box<i32>), B }` 4. Run-pass `cg_niche_*`, against the oracle.
-- **std.rmeta:** the lang section gains the two slots: FORMAT 15. S's G14
-  (std consts) moves to FORMAT 16.
+- **std.rmeta:** the lang section gains the two slots. S's G14 (std
+  consts) landed first, at FORMAT 16, so G57 takes **FORMAT 17** (FORMAT only
+  increases; 15 is skipped). The same bump carries G125's `NullOp::IsCopy`
+  tag in meta/body.rs (3.5.2).
 - **Budget:** C ~1.2 KB (0.9–1.5 KB). C has a one-time OK for the
   collect.rs lines (~4), so G57 lands in one commit.
 
