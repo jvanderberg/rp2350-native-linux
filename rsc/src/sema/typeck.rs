@@ -1873,11 +1873,15 @@ impl<'a> Ck<'a> {
         let tb = self.expr(b, Some(ta));
         // `&[T] == &[T; N]` (either way round): rustc's `PartialEq<[B; N]>
         // for [A]`; here, the array side unsized
+        // (G76: only when the other side is a reference too: `coerce`
+        // reports its mismatch, and `v == &s[..]` or `&s[..] == [1, 2]`
+        // is a std impl's, below)
         let mixed = matches!(op, AB::Eq | AB::Ne) && !self.unify(ta, tb) && {
             let (sa, sb) = (self.is_slice_ref(ta), self.is_slice_ref(tb));
-            if sa && !sb && self.coerce(b, tb, ta) {
+            let (ra, rb) = (matches!(self.kind_of(ta), Some(TyKind::Ref(..))), matches!(self.kind_of(tb), Some(TyKind::Ref(..))));
+            if sa && !sb && rb && self.coerce(b, tb, ta) {
                 true
-            } else if sb && !sa && self.coerce(a, ta, tb) {
+            } else if sb && !sa && ra && self.coerce(a, ta, tb) {
                 ta = tb;
                 true
             } else {
@@ -1933,12 +1937,14 @@ impl<'a> Ck<'a> {
         (ta, tb)
     }
 
-    /// `s == 0` with `impl PartialEq<i32> for S`: the right side still
-    /// inferred, the one user impl whose Self and Rhs may be `a` and `b`
+    /// `s == 0` with `impl PartialEq<i32> for S`: a side still inferred
+    /// (G76: the left one too, `&[1, 2][..] == v`, when its head is
+    /// known), the one user impl whose Self and Rhs may be `a` and `b`
     /// fixes it.
     fn cmp_cross(&mut self, tr: Option<u32>, a: TyId, b: TyId) -> bool {
         let Some(tr) = tr else { return false };
-        if !self.inf.has_vars(&self.s.tcx, b) {
+        let (va, vb) = (self.inf.has_vars(&self.s.tcx, a), self.inf.has_vars(&self.s.tcx, b));
+        if !vb && (!va || is_var(self.sh(a))) {
             return false;
         }
         let [i] = self.impls_for(tr, a, &[b])[..] else { return false };

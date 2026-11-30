@@ -2211,7 +2211,10 @@ impl<'a> B<'a> {
         // `a == b` of different types (a user `PartialEq<B> for A`),
         // `&A == &B` as `*a == *b` (core's blanket impls, G28)
         let (oa, ob, at, bt) = self.peel_refs(oa, ob, at, bt, span);
-        let rv = if matches!(op, AB::Eq | AB::Ne) && at != bt && !self.is_slice_ref_ty(at) && !self.is_slice_ref_ty(bt) {
+        // (`&[T] == &[T; N]` is the slices' own, typeck's unsize; but a
+        // `&[T]` against a non-reference is an impl's: `&s[..] == w`, G76)
+        let both_refs = matches!(self.s.tcx.kind(at), TyKind::Ref(..)) && matches!(self.s.tcx.kind(bt), TyKind::Ref(..));
+        let rv = if matches!(op, AB::Eq | AB::Ne) && at != bt && !(both_refs && (self.is_slice_ref_ty(at) || self.is_slice_ref_ty(bt))) {
             self.peq_call(op == AB::Ne, oa, ob, at, bt, span)
         } else if matches!(op, AB::Lt | AB::Le | AB::Gt | AB::Ge) && at != bt {
             self.pord_call(op, oa, ob, at, bt, span)
