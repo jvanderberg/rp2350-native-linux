@@ -73,8 +73,7 @@ Zip's calls over side kinds, lengths and consumers). Known differences:
   rfold, try_rfold, rfind). So StepBy's first item is a `next` under
   fold and an `nth(0)` under next, and Take's `nth_back` past its count
   drains the rest, as core's do; std-tests/host/closure_check.rs's
-  chains log both. Iterator's nth needs `Self: Sized` (core's doesn't):
-  rsc has no unsized iterators. G106: a range's count, last, min, max,
+  chains log both. G106: a range's count, last, min, max,
   nth and advance_by are O(1), as core's.
 - `Range<u64>` and `Range<i64>` are ExactSizeIterators here (rustc's
   aren't): one impl over every Step type until rsc falls back to i32 for

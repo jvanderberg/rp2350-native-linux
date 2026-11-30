@@ -57,35 +57,30 @@ pub trait Iterator {
         self.fold(None, |_: Option<Self::Item>, x: Self::Item| Some(x))
     }
 
-    /// `n` items skipped (fewer when it ends), then the next. G99: core
-    /// 1.97's advance_by for a Sized iterator is a try_fold, so the skip
-    /// pulls as each adapter's try_fold does (`Self: Sized` here: rsc has
-    /// no unsized iterators).
-    fn nth(&mut self, n: usize) -> Option<Self::Item>
-    where
-        Self: Sized,
-    {
+    /// `n` items skipped (fewer when it ends), then the next: core's
+    /// advance_by, then next. No `Self: Sized` (3.4: callable on a
+    /// `dyn Iterator`, as core's).
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
         if self.__rsc_advance_by(n) != 0 {
             return None;
         }
         self.next()
     }
 
-    /// core's `advance_by`, the count not skipped (0 for Ok); a Sized
-    /// iterator's is a try_fold (core 1.97's specialization).
+    /// core's `advance_by`, the count not skipped (0 for Ok). This
+    /// default is core's for `?Sized` (`next` n times); core 1.97's for a
+    /// Sized iterator is a try_fold, which std-lite's adapters take as
+    /// their override (`advance_by_try_fold`), so they pull as core's.
     #[doc(hidden)]
-    fn __rsc_advance_by(&mut self, n: usize) -> usize
-    where
-        Self: Sized,
-    {
-        if n == 0 {
-            return 0;
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        let mut i = 0;
+        while i < n {
+            if self.next().is_none() {
+                return n - i;
+            }
+            i += 1;
         }
-        let r: Option<usize> = self.try_fold(n, |k: usize, _: Self::Item| if k == 1 { None } else { Some(k - 1) });
-        match r {
-            Some(k) => k,
-            None => 0,
-        }
+        0
     }
 
     /// The first item, then every `step`th: `nth(step - 1)` each time.
@@ -956,6 +951,9 @@ impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> {
         };
         (min_usize(al, bl), hi)
     }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
+    }
     fn fold<Acc, F: FnMut(Acc, (A::Item, B::Item)) -> Acc>(self, init: Acc, f: F) -> Acc {
         let mut z = self;
         let mut f = f;
@@ -1337,6 +1335,9 @@ impl<I: Iterator> Iterator for StepBy<I> {
             self.iter.nth(nth - 1);
         }
     }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
+    }
     /// G99: core 1.97's spec_try_fold: the first item by `next` (not
     /// `nth(0)`, which `next` uses), then `nth(step - 1)` each time.
     fn try_fold<Acc, G: FnMut(Acc, I::Item) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
@@ -1493,6 +1494,9 @@ impl<I: Iterator> Iterator for Peekable<I, I::Item> {
             }
             None => self.iter.nth(n),
         }
+    }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
     }
     fn try_fold<Acc, G: FnMut(Acc, I::Item) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
         let mut g = g;
@@ -1696,6 +1700,9 @@ impl<A, B, I: Iterator<Item = A>, F: FnMut(A) -> B> Iterator for Map<I, F> {
         let mut g = g;
         self.iter.fold(init, |acc: Acc, x: A| g(acc, f(x)))
     }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
+    }
     fn try_fold<Acc, G: FnMut(Acc, B) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
         let f = &mut self.f;
         let mut g = g;
@@ -1750,6 +1757,9 @@ impl<A, I: Iterator<Item = A>, F: FnMut(&A)> Iterator for Inspect<I, F> {
             f(&x);
             g(acc, x)
         })
+    }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
     }
     fn try_fold<Acc, G: FnMut(Acc, A) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
         let f = &mut self.f;
@@ -1810,6 +1820,9 @@ impl<A, I: Iterator<Item = A>, P: FnMut(&A) -> bool> Iterator for Filter<I, P> {
         let mut g = g;
         self.iter.fold(init, |acc: Acc, x: A| if p(&x) { g(acc, x) } else { acc })
     }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
+    }
     fn try_fold<Acc, G: FnMut(Acc, A) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
         let p = &mut self.pred;
         let mut g = g;
@@ -1858,6 +1871,9 @@ impl<A, B, I: Iterator<Item = A>, F: FnMut(A) -> Option<B>> Iterator for FilterM
             Some(y) => g(acc, y),
             None => acc,
         })
+    }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
     }
     fn try_fold<Acc, G: FnMut(Acc, B) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
         let f = &mut self.f;
@@ -1930,6 +1946,9 @@ impl<A, I: Iterator<Item = A>, P: FnMut(&A) -> bool> Iterator for TakeWhile<I, P
     }
     /// core's: the inner try_fold, stopped at the first item `pred` is
     /// false of.
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
+    }
     fn try_fold<Acc, G: FnMut(Acc, A) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
         if self.done {
             return R::__rsc_output(init);
@@ -1978,6 +1997,9 @@ impl<A, I: Iterator<Item = A>, P: FnMut(&A) -> bool> Iterator for SkipWhile<I, P
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         (0, self.iter.size_hint().1)
+    }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
     }
     fn try_fold<Acc, G: FnMut(Acc, A) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
         let mut g = g;
@@ -2078,6 +2100,9 @@ impl<A, T, I: Iterator<Item = A>, U: Iterator<Item = T>, F: FnMut(A) -> U> Itera
         };
         (sat_add(flo, blo), hi)
     }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
+    }
 }
 
 impl<A, T, I: DoubleEndedIterator<Item = A>, U: DoubleEndedIterator<Item = T>, F: FnMut(A) -> U> DoubleEndedIterator for FlatMap<I, U, F> {
@@ -2154,6 +2179,18 @@ fn into_try<B, R: RscTry<B>>(c: Result<B, R>) -> R {
     match c {
         Result::Ok(b) => R::__rsc_output(b),
         Result::Err(r) => r,
+    }
+}
+
+/// core 1.97's advance_by for a Sized iterator: a try_fold counting down.
+fn advance_by_try_fold<I: Iterator>(it: &mut I, n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let r: Option<usize> = it.try_fold(n, |k: usize, _: I::Item| if k == 1 { None } else { Some(k - 1) });
+    match r {
+        Some(k) => k,
+        None => 0,
     }
 }
 
