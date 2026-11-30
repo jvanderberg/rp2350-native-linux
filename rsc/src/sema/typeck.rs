@@ -4265,7 +4265,10 @@ impl<'a> Ck<'a> {
                 }
                 if !has_vars {
                     let rt = self.inf.resolve(&mut self.s.tcx, st, st);
-                    let envs: Vec<Vec<TyId>> = self.env.iter().filter(|b| b.tr == tr && b.ty == rt).map(|b| b.args.clone()).collect();
+                    // (a dyn's own bound too, G137: `dyn Src<Out = u32>:
+                    // Src<Out = ?v>` gives ?v)
+                    let dynb = self.s.dyn_bounds(rt);
+                    let envs: Vec<Vec<TyId>> = self.env.iter().chain(&dynb).filter(|b| b.tr == tr && b.ty == rt).map(|b| b.args.clone()).collect();
                     if let [ea] = &envs[..] {
                         for (&a, &x) in args.iter().zip(ea.iter()) {
                             self.unify(a, x);
