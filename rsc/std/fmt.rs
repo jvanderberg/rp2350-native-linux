@@ -54,3 +54,51 @@ impl<'a, T> Default for &'a mut [T] {
         unsafe { slice_from_raw_parts_mut(rs_alloc(0, align_of::<T>()) as *mut T, 0) }
     }
 }
+
+/// `{:<}`, `{:>}`, `{:^}`: [`Formatter::align`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alignment {
+    Left,
+    Right,
+    Center,
+}
+
+// Formatter's spec accessors (G81): the fields of its `spec`, rsrt.h's
+// rs_spec (+0 fill, +4 width, +8 precision, +12 flags, +13 align)
+impl Formatter {
+    fn flag(&self, b: u8) -> bool {
+        unsafe { *self.spec.add(12) & b != 0 }
+    }
+    fn word(&self, k: usize) -> u32 {
+        unsafe { *(self.spec as *const u32).add(k) }
+    }
+    pub fn width(&self) -> Option<usize> {
+        if self.flag(0x40) { Some(self.word(1) as usize) } else { None }
+    }
+    pub fn precision(&self) -> Option<usize> {
+        if self.flag(0x80) { Some(self.word(2) as usize) } else { None }
+    }
+    pub fn fill(&self) -> char {
+        unsafe { *(self.spec as *const char) }
+    }
+    pub fn align(&self) -> Option<Alignment> {
+        match unsafe { *self.spec.add(13) } {
+            1 => Some(Alignment::Left),
+            2 => Some(Alignment::Right),
+            3 => Some(Alignment::Center),
+            _ => None,
+        }
+    }
+    pub fn sign_plus(&self) -> bool {
+        self.flag(1)
+    }
+    pub fn sign_minus(&self) -> bool {
+        self.flag(2)
+    }
+    pub fn alternate(&self) -> bool {
+        self.flag(4)
+    }
+    pub fn sign_aware_zero_pad(&self) -> bool {
+        self.flag(8)
+    }
+}
