@@ -10,11 +10,36 @@ use super::slice::SliceCloneExt;
 use super::string::String;
 use super::vec::Vec;
 
-/// A type parsed from a string (`str::parse`); the integers' are in
-/// std::num.
+/// A type parsed from a string (`str::parse`); the integers' and floats'
+/// are in std::num, char's in std::char.
 pub trait FromStr: Sized {
     type Err;
     fn from_str(s: &str) -> Result<Self, Self::Err>;
+}
+
+/// G50: why a bool didn't parse: core's (a unit struct; its message,
+/// padded as a str's).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ParseBoolError;
+
+impl fmt::Display for ParseBoolError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.pad("provided string was not `true` or `false`")
+    }
+}
+
+/// core's: exactly "true" or "false".
+impl FromStr for bool {
+    type Err = ParseBoolError;
+    fn from_str(s: &str) -> Result<bool, ParseBoolError> {
+        if s == "true" {
+            Result::Ok(true)
+        } else if s == "false" {
+            Result::Ok(false)
+        } else {
+            Result::Err(ParseBoolError)
+        }
+    }
 }
 
 /// The char ending at byte `end` of valid UTF-8, and its length.
