@@ -238,6 +238,9 @@ pub enum SelfKind {
     Value,
     Ref,
     RefMut,
+    /// G139: `self: Box<Self>` (found at an autoderef step `Box<X>`,
+    /// Self = X; dispatchable through `Box<dyn Tr>`)
+    Boxed,
 }
 
 /// An inherent associated item: `impl T { fn name ... }` or a const.

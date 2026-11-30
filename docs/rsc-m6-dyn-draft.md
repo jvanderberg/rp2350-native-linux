@@ -63,8 +63,8 @@ restricted to what rsc has:
 Otherwise it's E0038, "the trait `Tr` cannot be made into an object",
 reported where the `dyn` type is written. A by-value `self` method is
 allowed in the trait, as in rustc. Calling it on a `dyn` is E0161 in
-rustc; rsc says "unsupported" for both it and a `self: Box<Self>` call in
-M6 (3.4.6).
+rustc; rsc says "unsupported" for it in M6 (3.4.6). A `self: Box<Self>`
+method is a virtual call (G139, 2026-11-30).
 
 ## 3.4.3 The vtable and its method order
 
@@ -152,8 +152,16 @@ M6 (3.4.6).
   - In a generic body, `fn f<T: Tr + ?Sized>(x: &T) { x.m() }` stays
     `Callee::Trait`. Mono rewrites `Callee::Trait(decl, [Dyn(..), ..])` to
     `Virtual(slot of decl)`.
-- A call needing by-value `self` (including `self: Box<Self>` and
-  `Box<dyn FnOnce>`) is "unsupported" in M6.
+- A `self: Box<Self>` method (G139, amended 2026-11-30) is found at an
+  autoderef step `Box<X>`, Self = X, the Box itself the receiver, moved
+  (no autobox: on a plain value it's E0599). On a `Box<dyn Tr>` it's
+  `Virtual(k, decl)` with `args[0]` the `Box<dyn Tr>`: its one leaf is the
+  same (data, vtable) fat pointer as a `&dyn`'s. The callee's `self:
+  Box<Concrete>` owns the allocation and frees it at Concrete's size.
+  Other explicit `self` types (`Rc<Self>`, `Pin<&mut Self>`, `&Box<Self>`)
+  are "unsupported".
+- A call needing by-value `self` (and `Box<dyn FnOnce>`) is "unsupported"
+  in M6.
 - A method with `where Self: Sized` called on a dyn is E0277, rustc's
   "the size for values of type `dyn Tr` cannot be known".
 

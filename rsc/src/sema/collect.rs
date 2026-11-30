@@ -2056,19 +2056,39 @@ impl Sema {
         }
     }
 
-    /// `self`, `&self`, `&mut self` or none.
-    fn self_kind(&mut self, ast: &Ast, fd: ast::FnId, file: FileId) -> SelfKind {
+    /// `self`, `&self`, `&mut self` or none (an explicit `self: Ty` is
+    /// set by fn_header).
+    fn self_kind(&mut self, ast: &Ast, fd: ast::FnId, _file: FileId) -> SelfKind {
         match ast[fd].self_param {
             None => SelfKind::None,
             Some(sp) => match sp.kind {
                 AstSelf::Value => SelfKind::Value,
                 AstSelf::Ref(_, Mutability::Not) => SelfKind::Ref,
                 AstSelf::Ref(_, Mutability::Mut) => SelfKind::RefMut,
-                AstSelf::Explicit(_) => {
-                    self.unsupported(file, sp.sp, "an explicit `self` type");
-                    SelfKind::Value
-                }
+                // (fn_header resolves it and sets the kind: `Self`, `&Self`,
+                // `&mut Self` or `Box<Self>`, G139)
+                AstSelf::Explicit(_) => SelfKind::Value,
             },
+        }
+    }
+
+    /// G139: the kind of `self: rt` in method `f` of self type `st`, on its
+    /// TraitItem or Method: `Self`, `&Self`, `&mut Self` or `Box<Self>`.
+    /// Others (`Rc<Self>`, `Pin<&mut Self>`, `&Box<Self>`) are unsupported.
+    fn explicit_self(&mut self, f: FnId, rt: TyId, st: TyId, file: FileId, sp: Sp) {
+        let k = match *self.tcx.kind(rt) {
+            _ if rt == st => SelfKind::Value,
+            TyKind::Ref(m, x) if x == st => if m == Mutbl::Not { SelfKind::Ref } else { SelfKind::RefMut },
+            TyKind::Adt(b, ref xs) if Some(b) == self.tcx.lang.boxed && xs.first() == Some(&st) => SelfKind::Boxed,
+            _ => {
+                self.unsupported(file, sp, "this `self` type");
+                return;
+            }
+        };
+        if let Some(&(t, i)) = self.trait_decls.get(&f) {
+            self.traits[t as usize].items[i as usize].self_kind = k;
+        } else if let Some(m) = self.methods.iter_mut().find(|m| m.def == Def::Fn(f)) {
+            m.self_kind = k;
         }
     }
 
@@ -2501,7 +2521,11 @@ impl Sema {
             let t = match sp.kind {
                 AstSelf::Value => st,
                 AstSelf::Ref(_, m) => self.ty(TyKind::Ref(mutbl(m), st)),
-                AstSelf::Explicit(t) => self.resolve_ty(ast, t, sc, self_ty, file, None),
+                AstSelf::Explicit(t) => {
+                    let rt = self.resolve_ty(ast, t, sc, self_ty, file, None);
+                    self.explicit_self(f, rt, st, file, sp.sp);
+                    rt
+                }
             };
             params.push(t);
             infos.push(ParamInfo { name: Some(sym::SELF_LOWER), mutable: sp.mutbl == Mutability::Mut, sp: sp.sp });

@@ -191,6 +191,23 @@ fn const_generic_limits() {
     assert!(show(&d).contains("E0599"), "{}", show(&d));
 }
 
+/// G139: `self: Box<Self>` is a method at a `Box<X>` step only (no
+/// autobox: E0599), checked against the trait's receiver (E0053); other
+/// explicit `self` types stay unsupported.
+#[test]
+fn box_self_receiver_limits() {
+    for (src, what) in [
+        ("trait Sh { fn a(&self) -> u32; fn b(self: Box<Self>) -> u32 { self.a() } } struct Q(u32); impl Sh for Q { fn a(&self) -> u32 { self.0 } } fn main() { let _ = Q(2).b(); }", "E0599"),
+        ("trait T { fn f(self: Box<Self>) -> i32; } struct S; impl T for S { fn f(self) -> i32 { 1 } } fn main() {}", "E0053"),
+        ("struct N(i32); impl N { fn get(self: &Box<Self>) -> i32 { 0 } } fn main() {}", "this `self` type is not supported"),
+    ] {
+        let (_, d) = run(src);
+        assert!(show(&d).contains(what), "{src}:\n{}", show(&d));
+    }
+    let (_, d) = run("trait Sh { fn b(self: Box<Self>) -> u32; } struct Q(u32); impl Sh for Q { fn b(self: Box<Self>) -> u32 { self.0 } } fn main() { let x: Box<dyn Sh> = Box::new(Q(3)); let _ = x.b(); }");
+    assert!(d.is_empty(), "{}", show(&d));
+}
+
 /// G120: an impl whose bound fails at the known trait arguments is no
 /// candidate for a projection (core's blanket TryFrom beside `i8:
 /// TryFrom<u8>`; a user crate can't write the pair, rustc's E0119).
