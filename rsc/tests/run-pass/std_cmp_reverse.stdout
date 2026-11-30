@@ -1,0 +1,11 @@
+[("a", 3), ("d", 3), ("c", 2), ("b", 1)]
+[5, 4, 1, 1]
+["ccc", "bb", "dd", "a"]
+false true true false
+true true
+Greater Some(Less) None
+false false
+Reverse(4) Reverse(9)
+Reverse(Reverse('x'))
+7 7 Reverse(7)
+Some("one") None

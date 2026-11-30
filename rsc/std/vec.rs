@@ -14,7 +14,7 @@ use super::ops::{Deref, DerefMut, Index, IndexMut};
 use super::default::Default;
 use super::intrinsics::forget;
 use super::iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator};
-use super::slice::{byte_add, end_of, items_between, Iter, IterMut, SliceExt};
+use super::slice::{byte_add, end_of, items_between, Iter, IterMut, SliceExt, SliceIndex};
 
 pub struct Vec<T> {
     pub(crate) ptr: *mut T,
@@ -170,6 +170,32 @@ impl<T> Vec<T> {
         self.len = n - gone;
     }
 
+    /// G66: rustc's: `same_bucket(this, the last kept)` for each element
+    /// after the first, in order; a repeat is dropped there and then.
+    pub fn dedup_by<F: FnMut(&mut T, &mut T) -> bool>(&mut self, mut same_bucket: F) {
+        let len = self.len;
+        if len <= 1 {
+            return;
+        }
+        let mut w = 1;
+        for r in 1..len {
+            if same_bucket(unsafe { &mut *self.at(r) }, unsafe { &mut *self.at(w - 1) }) {
+                drop(unsafe { ptr_read(self.at(r) as *const T) });
+            } else {
+                if r != w {
+                    unsafe { ptr_write(self.at(w), ptr_read(self.at(r) as *const T)) }
+                }
+                w += 1;
+            }
+        }
+        self.len = w;
+    }
+
+    /// `key(this) == key(the last kept)`, this one's key first (rustc's).
+    pub fn dedup_by_key<K: PartialEq, F: FnMut(&mut T) -> K>(&mut self, mut key: F) {
+        self.dedup_by(|a: &mut T, b: &mut T| key(a) == key(b))
+    }
+
     #[track_caller]
     pub fn insert(&mut self, index: usize, element: T) {
         let len = self.len;
@@ -232,12 +258,13 @@ impl<T> Vec<T> {
         other
     }
 
-    pub fn get(&self, index: usize) -> Option<&T> {
-        if index < self.len { Some(unsafe { &*self.at(index) }) } else { None }
+    /// G60: by an index or a range (core's, through `[T]`).
+    pub fn get<I: SliceIndex<[T]>>(&self, index: I) -> Option<&I::Output> {
+        index.get(self.as_slice())
     }
 
-    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
-        if index < self.len { Some(unsafe { &mut *self.at(index) }) } else { None }
+    pub fn get_mut<I: SliceIndex<[T]>>(&mut self, index: I) -> Option<&mut I::Output> {
+        index.get_mut(self.as_mut_slice())
     }
 
     pub fn first(&self) -> Option<&T> {
@@ -338,22 +365,7 @@ impl<T: PartialEq> Vec<T> {
     /// Removes consecutive repeats: each element is compared (`==`) with
     /// the last one kept, a repeat dropped at once (rustc's order).
     pub fn dedup(&mut self) {
-        let len = self.len;
-        if len <= 1 {
-            return;
-        }
-        let mut w = 1;
-        for r in 1..len {
-            if unsafe { *self.at(r) == *self.at(w - 1) } {
-                drop(unsafe { ptr_read(self.at(r) as *const T) });
-            } else {
-                if r != w {
-                    unsafe { ptr_write(self.at(w), ptr_read(self.at(r) as *const T)) }
-                }
-                w += 1;
-            }
-        }
-        self.len = w;
+        self.dedup_by(|a: &mut T, b: &mut T| *a == *b)
     }
 }
 

@@ -174,6 +174,33 @@ mod libc {
     pub const FLAGS: [i32; 3] = [0x1000000, 0x1000000 | 1 | 0x200 | 0x400, 0x1000000 | 1 | 0x200 | 0x8];
     #[cfg(target_os = "linux")]
     pub const FLAGS: [i32; 3] = [0x80000, 0x80000 | 1 | 0x40 | 0x200, 0x80000 | 1 | 0x40 | 0x400];
+    // O_CLOEXEC, O_CREAT, O_TRUNC, O_APPEND, O_EXCL
+    #[cfg(target_os = "macos")]
+    pub const O: [i32; 5] = [0x1000000, 0x200, 0x400, 0x8, 0x800];
+    #[cfg(target_os = "linux")]
+    pub const O: [i32; 5] = [0x80000, 0x40, 0x200, 0x400, 0x80];
+}
+
+/// runtime/sys.c's open_flags: mode 0x100 | OpenOptions' bits (read 1,
+/// write 2, append 4, truncate 8, create 16, create_new 32) as open(2)
+/// flags, None for what std rejects.
+fn open_flags(b: u32) -> Option<i32> {
+    let (rd, wr, ap, tr, cr, cn) = (b & 1 != 0, b & 2 != 0, b & 4 != 0, b & 8 != 0, b & 16 != 0, b & 32 != 0);
+    let [cloexec, creat, trunc, append, excl] = libc::O;
+    let f = if ap {
+        (if rd { 2 } else { 1 }) | append
+    } else if wr {
+        if rd { 2 } else { 1 }
+    } else if rd {
+        0
+    } else {
+        return None;
+    };
+    if if !wr && !ap { tr || cr || cn } else { ap && tr && !cn } {
+        return None;
+    }
+    let f = f | cloexec;
+    Some(if cn { f | creat | excl } else { f | if cr { creat } else { 0 } | if tr { trunc } else { 0 } })
 }
 
 fn errno() -> i32 {
@@ -189,6 +216,10 @@ fn errno() -> i32 {
 
 fn eintr() -> i32 {
     4
+}
+
+fn einval() -> i32 {
+    22
 }
 
 /// A C string of `path` (no NUL inside: std-lite checks first).
@@ -231,7 +262,17 @@ pub unsafe fn rs_write_fd(fd: i32, p: *const u8, n: usize) -> i32 {
 pub unsafe fn rs_open(path: *const u8, len: usize, mode: u32) -> i32 {
     let c = c_path(path, len);
     loop {
-        let r = unsafe { libc::open(c.as_ptr(), libc::FLAGS[mode as usize], 0o666u32) };
+        let flags = if mode < 3 {
+            libc::FLAGS[mode as usize]
+        } else if mode & !0x3f == 0x100 {
+            match open_flags(mode) {
+                Some(f) => f,
+                None => return -einval(),
+            }
+        } else {
+            return -einval();
+        };
+        let r = unsafe { libc::open(c.as_ptr(), flags, 0o666u32) };
         if r >= 0 {
             return r;
         }

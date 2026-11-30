@@ -615,6 +615,11 @@ pub struct Sema {
     pub arith_base: Option<u32>,
     /// `std::ops::FnOnce`; FnMut and Fn are the next two (`fn_kind`).
     pub fn_traits: Option<u32>,
+    /// The `dyn` types whose E0038 check waits for the trait's method
+    /// signatures (None once they're known): (trait, file, span)
+    pub dyn_checks: Option<Vec<(u32, FileId, Sp)>>,
+    /// The vtables made: (type, dyn type, its data)
+    pub vtables: Vec<(TyId, TyId, crate::ty::DataId)>,
     /// The `call*` of the Fn traits (`rs.call.K.N`), by (kind, arity).
     pub fn_calls: Vec<(u8, u8, FnId)>,
     /// Contract 3.2.1: Iterator, `Iterator::next`, IntoIterator,
@@ -797,6 +802,8 @@ impl Sema {
             ops_traits: [None; 4],
             arith_base: None,
             fn_traits: None,
+            dyn_checks: Some(Vec::new()),
+            vtables: Vec::new(),
             fn_calls: Vec::new(),
             closure_obligs: Vec::new(),
             opaques: Vec::new(),
@@ -1284,7 +1291,11 @@ impl Sema {
             TyKind::Str => out.push_str("str"),
             TyKind::Never => out.push('!'),
             TyKind::Closure(..) => out.push_str("{closure}"),
-            TyKind::Dyn(..) => out.push_str("dyn"),
+            // (without its arguments: board text)
+            TyKind::Dyn(tr, _) => {
+                out.push_str("dyn ");
+                out.push_str(self.trait_name(*tr));
+            }
             TyKind::Tuple(ts) => {
                 out.push('(');
                 for (i, &x) in ts.iter().enumerate() {

@@ -1,0 +1,8 @@
+20
+drop s2 [0, 1]
+drop s3 [0, 1, 2]
+after truncate 3
+drop s1 [0]
+popped 3
+drop s0 []
+end

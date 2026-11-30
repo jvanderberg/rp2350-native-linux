@@ -1,7 +1,25 @@
 // Host-only: std-lite's U8Ext (G37) against core's u8 methods, by path,
-// for every byte (and every pair for eq_ignore_ascii_case). Built and run
-// by ../run.sh.
-use stdlite::str::U8Ext;
+// for every byte (and every pair for eq_ignore_ascii_case); SliceAsciiExt
+// against core's [u8] methods over every 1- and 2-byte string and longer
+// ones. Built and run by ../run.sh.
+use stdlite::str::{SliceAsciiExt, U8Ext};
+
+/// The [u8] forms of `s` (and `t` for eq_ignore_ascii_case), against core's.
+fn slice_forms(s: &[u8], t: &[u8]) {
+    assert_eq!(SliceAsciiExt::is_ascii(s), s.is_ascii(), "{:?}", s);
+    assert_eq!(SliceAsciiExt::eq_ignore_ascii_case(s, t), s.eq_ignore_ascii_case(t), "{:?} {:?}", s, t);
+    let (a, b) = (SliceAsciiExt::to_ascii_uppercase(s), s.to_ascii_uppercase());
+    assert_eq!((a.as_slice(), a.capacity()), (&b[..], b.capacity()), "upper {:?}", s);
+    let (a, b) = (SliceAsciiExt::to_ascii_lowercase(s), s.to_ascii_lowercase());
+    assert_eq!((a.as_slice(), a.capacity()), (&b[..], b.capacity()), "lower {:?}", s);
+    let (mut x, mut y) = (s.to_vec(), s.to_vec());
+    SliceAsciiExt::make_ascii_uppercase(&mut x[..]);
+    y.make_ascii_uppercase();
+    assert_eq!(x, y, "make upper {:?}", s);
+    SliceAsciiExt::make_ascii_lowercase(&mut x[..]);
+    y.make_ascii_lowercase();
+    assert_eq!(x, y, "make lower {:?}", s);
+}
 
 fn main() {
     let mut n = 0;
@@ -9,19 +27,36 @@ fn main() {
         let a = [
             U8Ext::is_ascii(&b), U8Ext::is_ascii_alphabetic(&b), U8Ext::is_ascii_uppercase(&b), U8Ext::is_ascii_lowercase(&b),
             U8Ext::is_ascii_alphanumeric(&b), U8Ext::is_ascii_digit(&b), U8Ext::is_ascii_hexdigit(&b),
-            U8Ext::is_ascii_punctuation(&b), U8Ext::is_ascii_whitespace(&b),
+            U8Ext::is_ascii_punctuation(&b), U8Ext::is_ascii_graphic(&b), U8Ext::is_ascii_whitespace(&b),
+            U8Ext::is_ascii_control(&b),
         ];
         let c = [
             b.is_ascii(), b.is_ascii_alphabetic(), b.is_ascii_uppercase(), b.is_ascii_lowercase(), b.is_ascii_alphanumeric(),
-            b.is_ascii_digit(), b.is_ascii_hexdigit(), b.is_ascii_punctuation(), b.is_ascii_whitespace(),
+            b.is_ascii_digit(), b.is_ascii_hexdigit(), b.is_ascii_punctuation(), b.is_ascii_graphic(), b.is_ascii_whitespace(),
+            b.is_ascii_control(),
         ];
         assert_eq!(a, c, "byte {}", b);
         assert_eq!((U8Ext::to_ascii_uppercase(&b), U8Ext::to_ascii_lowercase(&b)), (b.to_ascii_uppercase(), b.to_ascii_lowercase()));
+        let (mut x, mut y) = (b, b);
+        U8Ext::make_ascii_uppercase(&mut x);
+        y.make_ascii_uppercase();
+        assert_eq!(x, y);
+        U8Ext::make_ascii_lowercase(&mut x);
+        y.make_ascii_lowercase();
+        assert_eq!(x, y);
         for o in 0..=255u8 {
             assert_eq!(U8Ext::eq_ignore_ascii_case(&b, &o), b.eq_ignore_ascii_case(&o));
+            slice_forms(&[b, o], &[o, b]);
+            slice_forms(&[b, o], &[b.to_ascii_lowercase(), o.to_ascii_uppercase()]);
         }
+        slice_forms(&[b], &[b ^ 0x20]);
+        slice_forms(&[], &[b]);
         n += 1;
     }
+    slice_forms(b"", b"");
+    slice_forms(b"HeLLo, World!", b"hello, wORLD!");
+    slice_forms(b"HeLLo, World!", b"hello, wORLD?");
+    slice_forms("caf\u{e9} \u{c9}T\u{c9}".as_bytes(), "CAF\u{e9} \u{c9}t\u{c9}".as_bytes());
     // G54: IntExt::from_str_radix against core's, for every radix, over
     // strings around each type's limits
     use stdlite::num::IntExt;

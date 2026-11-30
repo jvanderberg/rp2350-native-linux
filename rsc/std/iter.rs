@@ -9,7 +9,7 @@
 //! Workarounds for rsc gaps are marked with the gap's name (G1, G5, G6:
 //! docs/rsc-m6-plan.md), to undo when they close.
 
-use super::cmp::{Ord, Ordering, PartialOrd};
+use super::cmp::{Ord, Ordering, PartialEq, PartialOrd};
 use super::clone::Clone;
 use super::default::Default;
 use super::fmt;
@@ -57,35 +57,30 @@ pub trait Iterator {
         self.fold(None, |_: Option<Self::Item>, x: Self::Item| Some(x))
     }
 
-    /// `n` items skipped (fewer when it ends), then the next. G99: core
-    /// 1.97's advance_by for a Sized iterator is a try_fold, so the skip
-    /// pulls as each adapter's try_fold does (`Self: Sized` here: rsc has
-    /// no unsized iterators).
-    fn nth(&mut self, n: usize) -> Option<Self::Item>
-    where
-        Self: Sized,
-    {
+    /// `n` items skipped (fewer when it ends), then the next: core's
+    /// advance_by, then next. No `Self: Sized` (3.4: callable on a
+    /// `dyn Iterator`, as core's).
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
         if self.__rsc_advance_by(n) != 0 {
             return None;
         }
         self.next()
     }
 
-    /// core's `advance_by`, the count not skipped (0 for Ok); a Sized
-    /// iterator's is a try_fold (core 1.97's specialization).
+    /// core's `advance_by`, the count not skipped (0 for Ok). This
+    /// default is core's for `?Sized` (`next` n times); core 1.97's for a
+    /// Sized iterator is a try_fold, which std-lite's adapters take as
+    /// their override (`advance_by_try_fold`), so they pull as core's.
     #[doc(hidden)]
-    fn __rsc_advance_by(&mut self, n: usize) -> usize
-    where
-        Self: Sized,
-    {
-        if n == 0 {
-            return 0;
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        let mut i = 0;
+        while i < n {
+            if self.next().is_none() {
+                return n - i;
+            }
+            i += 1;
         }
-        let r: Option<usize> = self.try_fold(n, |k: usize, _: Self::Item| if k == 1 { None } else { Some(k - 1) });
-        match r {
-            Some(k) => k,
-            None => 0,
-        }
+        0
     }
 
     /// The first item, then every `step`th: `nth(step - 1)` each time.
@@ -118,8 +113,7 @@ pub trait Iterator {
         Enumerate { iter: self, count: 0 }
     }
 
-    /// G6: `Peekable<Self, Self::Item>` (core's is `Peekable<Self>`).
-    fn peekable(self) -> Peekable<Self, Self::Item>
+    fn peekable(self) -> Peekable<Self>
     where
         Self: Sized,
     {
@@ -252,13 +246,23 @@ pub trait Iterator {
         SkipWhile { iter: self, done: false, pred: predicate }
     }
 
-    /// G2: `f` returns an Iterator (core's, any IntoIterator: rsc can't
-    /// yet normalize `U::IntoIter` for one).
-    fn flat_map<U: Iterator, F: FnMut(Self::Item) -> U>(self, f: F) -> FlatMap<Self, U, F>
+    /// G56: `f` returns any IntoIterator (a Vec, an Option, a Chars), as
+    /// core's.
+    fn flat_map<U: IntoIterator, F: FnMut(Self::Item) -> U>(self, f: F) -> FlatMap<Self, U, F>
     where
         Self: Sized,
     {
         FlatMap { iter: Some(Map { iter: self, f }), front: None, back: None }
+    }
+
+    /// G56: each item's items in turn (the items are IntoIterators), as
+    /// core's.
+    fn flatten(self) -> Flatten<Self>
+    where
+        Self: Sized,
+        Self::Item: IntoIterator,
+    {
+        Flatten { iter: Some(self), front: None, back: None }
     }
 
     fn inspect<F: FnMut(&Self::Item)>(self, f: F) -> Inspect<Self, F>
@@ -395,6 +399,173 @@ pub trait Iterator {
         Self: Sized,
     {
         by_key(self, f, false)
+    }
+
+    /// G91: the last of the greatest by `compare` (core's: reduce, with
+    /// cmp::max_by: an Equal keeps the later item).
+    fn max_by<F: FnMut(&Self::Item, &Self::Item) -> Ordering>(self, compare: F) -> Option<Self::Item>
+    where
+        Self: Sized,
+    {
+        by_compare(self, compare, true)
+    }
+
+    /// G91: the first of the least by `compare`.
+    fn min_by<F: FnMut(&Self::Item, &Self::Item) -> Ordering>(self, compare: F) -> Option<Self::Item>
+    where
+        Self: Sized,
+    {
+        by_compare(self, compare, false)
+    }
+
+    /// G87: core 1.97's: lexicographic, `self` by try_fold and `other` by
+    /// next (iter_compare).
+    fn cmp<I: IntoIterator<Item = Self::Item>>(self, other: I) -> Ordering
+    where
+        Self: Sized,
+        Self::Item: Ord,
+    {
+        let r = iter_compare(self, other.into_iter(), |x: Self::Item, y: Self::Item| match Ord::cmp(&x, &y) {
+            Ordering::Equal => Result::Ok(()),
+            o => Result::Err(o),
+        });
+        match r {
+            Result::Ok(o) => o,
+            Result::Err(o) => o,
+        }
+    }
+
+    fn partial_cmp<I: IntoIterator>(self, other: I) -> Option<Ordering>
+    where
+        Self: Sized,
+        Self::Item: PartialOrd<I::Item>,
+    {
+        let r = iter_compare(self, other.into_iter(), |x: Self::Item, y: I::Item| match pcmp::of(&x, &y) {
+            (true, Ordering::Equal) => Result::Ok(()),
+            (true, o) => Result::Err(Some(o)),
+            (false, _) => Result::Err(None),
+        });
+        match r {
+            Result::Ok(o) => Some(o),
+            Result::Err(o) => o,
+        }
+    }
+
+    /// core 1.97's: two TrustedLen iterators of different lengths are
+    /// unequal before any item is pulled (SpecIterEq).
+    fn eq<I: IntoIterator>(self, other: I) -> bool
+    where
+        Self: Sized,
+        Self::Item: PartialEq<I::Item>,
+    {
+        let b = other.into_iter();
+        if Self::__rsc_spec() & 1 != 0 && <I::IntoIter as Iterator>::__rsc_spec() & 1 != 0 {
+            let same = match (self.size_hint().1, b.size_hint().1) {
+                (Some(x), Some(y)) => x == y,
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                return false;
+            }
+        }
+        let r = iter_compare(self, b, |x: Self::Item, y: I::Item| if PartialEq::eq(&x, &y) { Result::Ok(()) } else { Result::Err(()) });
+        match r {
+            Result::Ok(o) => o == Ordering::Equal,
+            Result::Err(()) => false,
+        }
+    }
+
+    fn ne<I: IntoIterator>(self, other: I) -> bool
+    where
+        Self: Sized,
+        Self::Item: PartialEq<I::Item>,
+    {
+        !Iterator::eq(self, other)
+    }
+
+    fn lt<I: IntoIterator>(self, other: I) -> bool
+    where
+        Self: Sized,
+        Self::Item: PartialOrd<I::Item>,
+    {
+        Iterator::partial_cmp(self, other) == Some(Ordering::Less)
+    }
+
+    fn le<I: IntoIterator>(self, other: I) -> bool
+    where
+        Self: Sized,
+        Self::Item: PartialOrd<I::Item>,
+    {
+        matches!(Iterator::partial_cmp(self, other), Some(Ordering::Less | Ordering::Equal))
+    }
+
+    fn gt<I: IntoIterator>(self, other: I) -> bool
+    where
+        Self: Sized,
+        Self::Item: PartialOrd<I::Item>,
+    {
+        Iterator::partial_cmp(self, other) == Some(Ordering::Greater)
+    }
+
+    fn ge<I: IntoIterator>(self, other: I) -> bool
+    where
+        Self: Sized,
+        Self::Item: PartialOrd<I::Item>,
+    {
+        matches!(Iterator::partial_cmp(self, other), Some(Ordering::Greater | Ordering::Equal))
+    }
+}
+
+/// PartialOrd::partial_cmp as (whether Some, the ordering). `Option`
+/// here is the prelude's: core's on the host, as core's PartialOrd
+/// returns there; rsc's std one under rsc.
+mod pcmp {
+    use super::super::cmp::{Ordering, PartialOrd};
+
+    pub fn of<A: PartialOrd<B>, B>(x: &A, y: &B) -> (bool, Ordering) {
+        match PartialOrd::partial_cmp(x, y) {
+            Some(o) => (true, o),
+            None => (false, Ordering::Equal),
+        }
+    }
+}
+
+/// G91: max_by and min_by (core's reduce: the first by `next`, the rest
+/// by fold; cmp::max_by keeps the later of two Equal, min_by the earlier).
+fn by_compare<T, I: Iterator<Item = T>, F: FnMut(&T, &T) -> Ordering>(iter: I, compare: F, max: bool) -> Option<T> {
+    let mut it = iter;
+    let mut compare = compare;
+    let first = match it.next() {
+        Some(x) => x,
+        None => return None,
+    };
+    Some(it.fold(first, |a: T, b: T| {
+        let greater = compare(&a, &b) == Ordering::Greater;
+        if greater == max { a } else { b }
+    }))
+}
+
+/// G87: core 1.97's iter_compare: `a` by try_fold (its try_for_each),
+/// `b` by next. Ok(the lengths' order) when `a` ends first or both do,
+/// Ok(Greater) when `b` does, Err(r) when `f` stops with r.
+fn iter_compare<A: Iterator, B: Iterator, T, F: FnMut(A::Item, B::Item) -> Result<(), T>>(a: A, b: B, f: F) -> Result<Ordering, T> {
+    let mut a = a;
+    let mut b = b;
+    let mut f = f;
+    let r: Result<(), Result<Ordering, T>> = a.try_fold((), |_: (), x: A::Item| match b.next() {
+        None => Result::Err(Result::Ok(Ordering::Greater)),
+        Some(y) => match f(x, y) {
+            Result::Ok(()) => Result::Ok(()),
+            Result::Err(t) => Result::Err(Result::Err(t)),
+        },
+    });
+    match r {
+        Result::Ok(()) => Result::Ok(match b.next() {
+            None => Ordering::Equal,
+            Some(_) => Ordering::Less,
+        }),
+        Result::Err(e) => e,
     }
 }
 
@@ -956,6 +1127,9 @@ impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> {
         };
         (min_usize(al, bl), hi)
     }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
+    }
     fn fold<Acc, F: FnMut(Acc, (A::Item, B::Item)) -> Acc>(self, init: Acc, f: F) -> Acc {
         let mut z = self;
         let mut f = f;
@@ -1337,6 +1511,9 @@ impl<I: Iterator> Iterator for StepBy<I> {
             self.iter.nth(nth - 1);
         }
     }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
+    }
     /// G99: core 1.97's spec_try_fold: the first item by `next` (not
     /// `nth(0)`, which `next` uses), then `nth(step - 1)` each time.
     fn try_fold<Acc, G: FnMut(Acc, I::Item) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
@@ -1450,16 +1627,22 @@ fn step_size(n: usize, step_minus_one: usize, first: bool) -> usize {
 
 impl<I: ExactSizeIterator> ExactSizeIterator for StepBy<I> {}
 
-/// G6: core's is `Peekable<I: Iterator>`, whose `peeked` is
-/// `Option<Option<I::Item>>`; rsc can't bound a struct's parameter, so
-/// the item type is a second parameter, always `I::Item`.
-#[derive(Clone)]
-pub struct Peekable<I, T> {
+/// G64: core's shape, now that rsc has G6 (a field's `I::Item`).
+pub struct Peekable<I: Iterator> {
     iter: I,
-    peeked: Option<Option<T>>,
+    peeked: Option<Option<I::Item>>,
 }
 
-impl<I: Iterator> Iterator for Peekable<I, I::Item> {
+impl<I: Iterator + Clone> Clone for Peekable<I>
+where
+    I::Item: Clone,
+{
+    fn clone(&self) -> Peekable<I> {
+        Peekable { iter: self.iter.clone(), peeked: self.peeked.clone() }
+    }
+}
+
+impl<I: Iterator> Iterator for Peekable<I> {
     type Item = I::Item;
     fn __rsc_spec() -> u8 {
         I::__rsc_spec() & 1
@@ -1494,6 +1677,9 @@ impl<I: Iterator> Iterator for Peekable<I, I::Item> {
             None => self.iter.nth(n),
         }
     }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
+    }
     fn try_fold<Acc, G: FnMut(Acc, I::Item) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
         let mut g = g;
         let acc = match self.peeked.take() {
@@ -1517,7 +1703,7 @@ impl<I: Iterator> Iterator for Peekable<I, I::Item> {
     }
 }
 
-impl<I: DoubleEndedIterator> DoubleEndedIterator for Peekable<I, I::Item> {
+impl<I: DoubleEndedIterator> DoubleEndedIterator for Peekable<I> {
     fn next_back(&mut self) -> Option<I::Item> {
         match &mut self.peeked {
             Some(None) => None,
@@ -1556,9 +1742,9 @@ impl<I: DoubleEndedIterator> DoubleEndedIterator for Peekable<I, I::Item> {
     }
 }
 
-impl<I: ExactSizeIterator> ExactSizeIterator for Peekable<I, I::Item> {}
+impl<I: ExactSizeIterator> ExactSizeIterator for Peekable<I> {}
 
-impl<I: Iterator> Peekable<I, I::Item> {
+impl<I: Iterator> Peekable<I> {
     /// The next item, kept for the next `next`.
     pub fn peek(&mut self) -> Option<&I::Item> {
         if self.peeked.is_none() {
@@ -1578,6 +1764,44 @@ impl<I: Iterator> Peekable<I, I::Item> {
             Some(Some(x)) => Some(x),
             _ => None,
         }
+    }
+
+    /// G64: the next item if `func` is true of it; else it stays peeked.
+    pub fn next_if<F: FnOnce(&I::Item) -> bool>(&mut self, func: F) -> Option<I::Item> {
+        let unpeek = match self.next() {
+            Some(item) => {
+                if func(&item) {
+                    return Some(item);
+                }
+                Some(item)
+            }
+            None => None,
+        };
+        self.peeked = Some(unpeek);
+        None
+    }
+
+    /// The next item if it equals `expected`.
+    pub fn next_if_eq<T: ?Sized>(&mut self, expected: &T) -> Option<I::Item>
+    where
+        I::Item: PartialEq<T>,
+    {
+        self.next_if(|next: &I::Item| *next == *expected)
+    }
+}
+
+/// G64: `iter::from_fn(f)`: `f()` each `next`.
+pub fn from_fn<T, F: FnMut() -> Option<T>>(f: F) -> FromFn<F> {
+    FromFn(f)
+}
+
+#[derive(Clone)]
+pub struct FromFn<F>(F);
+
+impl<T, F: FnMut() -> Option<T>> Iterator for FromFn<F> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        (self.0)()
     }
 }
 
@@ -1619,8 +1843,28 @@ impl<'a, T: Copy + 'a, I: Iterator<Item = &'a T>> Iterator for Copied<I> {
     }
 }
 
-// G10: core's DoubleEndedIterator and ExactSizeIterator for Copied are
-// left out for now: rsc can't show `Copied<I>: Iterator` inside them.
+// G10 (S's ab2ba8c): core's DoubleEndedIterator and ExactSizeIterator.
+impl<'a, T: Copy + 'a, I: DoubleEndedIterator<Item = &'a T>> DoubleEndedIterator for Copied<I> {
+    fn next_back(&mut self) -> Option<T> {
+        match self.it.next_back() {
+            Some(x) => Some(*x),
+            None => None,
+        }
+    }
+    fn try_rfold<Acc, G: FnMut(Acc, T) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let mut g = g;
+        self.it.try_rfold(init, |acc: Acc, x: &'a T| g(acc, *x))
+    }
+    fn rfold<Acc, G: FnMut(Acc, T) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut g = g;
+        self.it.rfold(init, |acc: Acc, x: &'a T| g(acc, *x))
+    }
+    fn __rsc_advance_back_by(&mut self, n: usize) -> usize {
+        self.it.__rsc_advance_back_by(n)
+    }
+}
+
+impl<'a, T: Copy + 'a, I: ExactSizeIterator<Item = &'a T>> ExactSizeIterator for Copied<I> {}
 
 #[derive(Clone)]
 pub struct Cloned<I> {
@@ -1660,8 +1904,28 @@ impl<'a, T: Clone + 'a, I: Iterator<Item = &'a T>> Iterator for Cloned<I> {
     }
 }
 
-// G10: core's DoubleEndedIterator and ExactSizeIterator for Cloned are
-// left out for now: rsc can't show `Cloned<I>: Iterator` inside them.
+// G10 (S's ab2ba8c): core's DoubleEndedIterator and ExactSizeIterator.
+impl<'a, T: Clone + 'a, I: DoubleEndedIterator<Item = &'a T>> DoubleEndedIterator for Cloned<I> {
+    fn next_back(&mut self) -> Option<T> {
+        match self.it.next_back() {
+            Some(x) => Some(x.clone()),
+            None => None,
+        }
+    }
+    fn try_rfold<Acc, G: FnMut(Acc, T) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
+        let mut g = g;
+        self.it.try_rfold(init, |acc: Acc, x: &'a T| g(acc, x.clone()))
+    }
+    fn rfold<Acc, G: FnMut(Acc, T) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut g = g;
+        self.it.rfold(init, |acc: Acc, x: &'a T| g(acc, x.clone()))
+    }
+    fn __rsc_advance_back_by(&mut self, n: usize) -> usize {
+        self.it.__rsc_advance_back_by(n)
+    }
+}
+
+impl<'a, T: Clone + 'a, I: ExactSizeIterator<Item = &'a T>> ExactSizeIterator for Cloned<I> {}
 
 // ---- the closure adapters ----
 //
@@ -1671,7 +1935,8 @@ impl<'a, T: Clone + 'a, I: Iterator<Item = &'a T>> Iterator for Cloned<I> {
 // `nth` is the default (so `map(f).nth(k)` calls `f` for the skipped
 // items too, as in rustc).
 
-/// `f` on each item.
+/// `f` on each item; Clone as core's derive.
+#[derive(Clone)]
 pub struct Map<I, F> {
     iter: I,
     f: F,
@@ -1695,6 +1960,9 @@ impl<A, B, I: Iterator<Item = A>, F: FnMut(A) -> B> Iterator for Map<I, F> {
         let mut f = self.f;
         let mut g = g;
         self.iter.fold(init, |acc: Acc, x: A| g(acc, f(x)))
+    }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
     }
     fn try_fold<Acc, G: FnMut(Acc, B) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
         let f = &mut self.f;
@@ -1750,6 +2018,9 @@ impl<A, I: Iterator<Item = A>, F: FnMut(&A)> Iterator for Inspect<I, F> {
             f(&x);
             g(acc, x)
         })
+    }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
     }
     fn try_fold<Acc, G: FnMut(Acc, A) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
         let f = &mut self.f;
@@ -1810,6 +2081,9 @@ impl<A, I: Iterator<Item = A>, P: FnMut(&A) -> bool> Iterator for Filter<I, P> {
         let mut g = g;
         self.iter.fold(init, |acc: Acc, x: A| if p(&x) { g(acc, x) } else { acc })
     }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
+    }
     fn try_fold<Acc, G: FnMut(Acc, A) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
         let p = &mut self.pred;
         let mut g = g;
@@ -1858,6 +2132,9 @@ impl<A, B, I: Iterator<Item = A>, F: FnMut(A) -> Option<B>> Iterator for FilterM
             Some(y) => g(acc, y),
             None => acc,
         })
+    }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
     }
     fn try_fold<Acc, G: FnMut(Acc, B) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
         let f = &mut self.f;
@@ -1930,6 +2207,9 @@ impl<A, I: Iterator<Item = A>, P: FnMut(&A) -> bool> Iterator for TakeWhile<I, P
     }
     /// core's: the inner try_fold, stopped at the first item `pred` is
     /// false of.
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
+    }
     fn try_fold<Acc, G: FnMut(Acc, A) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
         if self.done {
             return R::__rsc_output(init);
@@ -1979,6 +2259,9 @@ impl<A, I: Iterator<Item = A>, P: FnMut(&A) -> bool> Iterator for SkipWhile<I, P
     fn size_hint(&self) -> (usize, Option<usize>) {
         (0, self.iter.size_hint().1)
     }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
+    }
     fn try_fold<Acc, G: FnMut(Acc, A) -> R, R: RscTry<Acc>>(&mut self, init: Acc, g: G) -> R {
         let mut g = g;
         let mut acc = init;
@@ -2012,16 +2295,26 @@ impl<A, I: Iterator<Item = A>, P: FnMut(&A) -> bool> Iterator for SkipWhile<I, P
 /// progress at each end, each dropped as it ends (as core's `next` does;
 /// core's `nth` and its try_fold-based methods, `any` and `find` among
 /// them, keep an ended one until the next replaces it, so a user's inner
-/// iterator with a Drop impl can see a different drop order). G6: `U` is
-/// the inner iterator's type (core's, the closure's IntoIterator).
-pub struct FlatMap<I, U, F> {
+/// iterator with a Drop impl can see a different drop order). G56: `U` is
+/// the closure's IntoIterator, as core's.
+pub struct FlatMap<I, U: IntoIterator, F> {
     iter: Option<Map<I, F>>,
-    front: Option<U>,
-    back: Option<U>,
+    front: Option<U::IntoIter>,
+    back: Option<U::IntoIter>,
+}
+
+/// core's: Clone when the iterators and the closure are.
+impl<I: Clone, U: IntoIterator, F: Clone> Clone for FlatMap<I, U, F>
+where
+    U::IntoIter: Clone,
+{
+    fn clone(&self) -> FlatMap<I, U, F> {
+        FlatMap { iter: self.iter.clone(), front: self.front.clone(), back: self.back.clone() }
+    }
 }
 
 /// The next of `u`'s items, `u` cleared when it has none.
-fn next_or_clear<T, U: Iterator<Item = T>>(u: &mut Option<U>) -> Option<T> {
+fn next_or_clear<U: Iterator>(u: &mut Option<U>) -> Option<U::Item> {
     let r = match u {
         Some(it) => it.next(),
         None => return None,
@@ -2032,7 +2325,7 @@ fn next_or_clear<T, U: Iterator<Item = T>>(u: &mut Option<U>) -> Option<T> {
     r
 }
 
-fn back_or_clear<T, U: DoubleEndedIterator<Item = T>>(u: &mut Option<U>) -> Option<T> {
+fn back_or_clear<U: DoubleEndedIterator>(u: &mut Option<U>) -> Option<U::Item> {
     let r = match u {
         Some(it) => it.next_back(),
         None => return None,
@@ -2043,52 +2336,157 @@ fn back_or_clear<T, U: DoubleEndedIterator<Item = T>>(u: &mut Option<U>) -> Opti
     r
 }
 
-impl<A, T, I: Iterator<Item = A>, U: Iterator<Item = T>, F: FnMut(A) -> U> Iterator for FlatMap<I, U, F> {
-    type Item = T;
-    fn next(&mut self) -> Option<T> {
+/// FlattenCompat's size_hint: the two inner iterators' (None for none),
+/// exact only when the outer one has nothing left.
+fn flat_hint(front: Option<(usize, Option<usize>)>, back: Option<(usize, Option<usize>)>, rest: Option<(usize, Option<usize>)>) -> (usize, Option<usize>) {
+    let (flo, fhi) = match front {
+        Some(h) => h,
+        None => (0, Some(0)),
+    };
+    let (blo, bhi) = match back {
+        Some(h) => h,
+        None => (0, Some(0)),
+    };
+    let rest = match rest {
+        Some(h) => h,
+        None => (0, Some(0)),
+    };
+    let hi = match (rest, fhi, bhi) {
+        ((0, Some(0)), Some(a), Some(b)) => {
+            if a > usize::MAX - b { None } else { Some(a + b) }
+        }
+        _ => None,
+    };
+    (sat_add(flo, blo), hi)
+}
+
+impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> Iterator for FlatMap<I, U, F> {
+    type Item = U::Item;
+    fn next(&mut self) -> Option<U::Item> {
         loop {
             let r = next_or_clear(&mut self.front);
             if r.is_some() {
                 return r;
             }
             match next_or_clear(&mut self.iter) {
-                Some(u) => self.front = Some(u),
+                Some(u) => self.front = Some(u.into_iter()),
                 None => return next_or_clear(&mut self.back),
             }
         }
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let (flo, fhi) = match &self.front {
-            Some(u) => u.size_hint(),
-            None => (0, Some(0)),
+        let f = match &self.front {
+            Some(u) => Some(u.size_hint()),
+            None => None,
         };
-        let (blo, bhi) = match &self.back {
-            Some(u) => u.size_hint(),
-            None => (0, Some(0)),
+        let b = match &self.back {
+            Some(u) => Some(u.size_hint()),
+            None => None,
         };
-        let rest = match &self.iter {
-            Some(m) => m.size_hint(),
-            None => (0, Some(0)),
+        let r = match &self.iter {
+            Some(m) => Some(m.size_hint()),
+            None => None,
         };
-        let hi = match (rest, fhi, bhi) {
-            ((0, Some(0)), Some(a), Some(b)) => {
-                if a > usize::MAX - b { None } else { Some(a + b) }
-            }
-            _ => None,
-        };
-        (sat_add(flo, blo), hi)
+        flat_hint(f, b, r)
+    }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
     }
 }
 
-impl<A, T, I: DoubleEndedIterator<Item = A>, U: DoubleEndedIterator<Item = T>, F: FnMut(A) -> U> DoubleEndedIterator for FlatMap<I, U, F> {
-    fn next_back(&mut self) -> Option<T> {
+/// The bound restates core's `IntoIter: Iterator<Item = Self::Item>`
+/// (G115: with a DoubleEndedIterator bound on `U::IntoIter`, its Item
+/// is no longer `U::Item`); it admits the same types.
+impl<I: DoubleEndedIterator, U: IntoIterator, F: FnMut(I::Item) -> U> DoubleEndedIterator for FlatMap<I, U, F>
+where
+    U::IntoIter: DoubleEndedIterator<Item = U::Item>,
+{
+    fn next_back(&mut self) -> Option<U::Item> {
         loop {
             let r = back_or_clear(&mut self.back);
             if r.is_some() {
                 return r;
             }
             match back_or_clear(&mut self.iter) {
-                Some(u) => self.back = Some(u),
+                Some(u) => self.back = Some(u.into_iter()),
+                None => return back_or_clear(&mut self.front),
+            }
+        }
+    }
+}
+
+/// G56: `flatten`'s, FlatMap's without the closure (core's Flatten, a
+/// FlattenCompat over the outer iterator itself, fused here by the Option).
+pub struct Flatten<I: Iterator>
+where
+    I::Item: IntoIterator,
+{
+    iter: Option<I>,
+    front: Option<<I::Item as IntoIterator>::IntoIter>,
+    back: Option<<I::Item as IntoIterator>::IntoIter>,
+}
+
+impl<I: Iterator + Clone> Clone for Flatten<I>
+where
+    I::Item: IntoIterator,
+    <I::Item as IntoIterator>::IntoIter: Clone,
+{
+    fn clone(&self) -> Flatten<I> {
+        Flatten { iter: self.iter.clone(), front: self.front.clone(), back: self.back.clone() }
+    }
+}
+
+impl<I: Iterator> Iterator for Flatten<I>
+where
+    I::Item: IntoIterator,
+{
+    type Item = <I::Item as IntoIterator>::Item;
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let r = next_or_clear(&mut self.front);
+            if r.is_some() {
+                return r;
+            }
+            match next_or_clear(&mut self.iter) {
+                Some(u) => self.front = Some(u.into_iter()),
+                None => return next_or_clear(&mut self.back),
+            }
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let f = match &self.front {
+            Some(u) => Some(u.size_hint()),
+            None => None,
+        };
+        let b = match &self.back {
+            Some(u) => Some(u.size_hint()),
+            None => None,
+        };
+        let r = match &self.iter {
+            Some(m) => Some(m.size_hint()),
+            None => None,
+        };
+        flat_hint(f, b, r)
+    }
+    fn __rsc_advance_by(&mut self, n: usize) -> usize {
+        advance_by_try_fold(self, n)
+    }
+}
+
+/// As FlatMap's, the bound restating the inner IntoIter's Item (G115).
+impl<I: DoubleEndedIterator> DoubleEndedIterator for Flatten<I>
+where
+    I::Item: IntoIterator,
+    <I::Item as IntoIterator>::IntoIter: DoubleEndedIterator<Item = <I::Item as IntoIterator>::Item>,
+{
+    fn next_back(&mut self) -> Option<Self::Item> {
+        loop {
+            let r = back_or_clear(&mut self.back);
+            if r.is_some() {
+                return r;
+            }
+            match back_or_clear(&mut self.iter) {
+                Some(u) => self.back = Some(u.into_iter()),
                 None => return back_or_clear(&mut self.front),
             }
         }
@@ -2154,6 +2552,18 @@ fn into_try<B, R: RscTry<B>>(c: Result<B, R>) -> R {
     match c {
         Result::Ok(b) => R::__rsc_output(b),
         Result::Err(r) => r,
+    }
+}
+
+/// core 1.97's advance_by for a Sized iterator: a try_fold counting down.
+fn advance_by_try_fold<I: Iterator>(it: &mut I, n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let r: Option<usize> = it.try_fold(n, |k: usize, _: I::Item| if k == 1 { None } else { Some(k - 1) });
+    match r {
+        Some(k) => k,
+        None => 0,
     }
 }
 
