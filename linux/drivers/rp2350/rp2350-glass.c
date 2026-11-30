@@ -875,6 +875,16 @@ out:
 	return rc;
 }
 
+/*
+ * misc_open leaves the miscdevice in private_data; this file keeps the
+ * claimed console there instead (0: none claimed), so clear it.
+ */
+static int glass_open(struct inode *inode, struct file *f)
+{
+	f->private_data = NULL;
+	return 0;
+}
+
 static long glass_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
 	if (cmd == RP_GLASS_PRESENT)
@@ -915,6 +925,7 @@ static int glass_release(struct inode *inode, struct file *f)
 
 static const struct file_operations glass_fops = {
 	.owner = THIS_MODULE,
+	.open = glass_open,
 	.unlocked_ioctl = glass_ioctl,
 	.release = glass_release,
 	.mmap = glass_mmap,
