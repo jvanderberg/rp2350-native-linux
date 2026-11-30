@@ -2151,10 +2151,6 @@ impl Sema {
         let (mut isc, k, icopy, ibounds) = self.type_params(ast, im.generics, sc, 0, None, true, file);
         self.const_ok = false;
         let self_ty = self.resolve_ty(ast, im.self_ty, isc, None, file, None);
-        if matches!(self.kind(self_ty), TyKind::Dyn(..)) {
-            self.unsupported(file, item.sp, "this use of a `dyn`");
-            return;
-        }
         let Some((tr, mut targs)) = self.trait_ref(ast, tr_path, isc, Some(self_ty), file) else { return };
         // G104: `impl Copy for W {}` (or `impl<T: Copy> Copy for W<T>`) of a
         // crate's ADT, over its parameters: as `#[derive(Copy)]`
@@ -2206,7 +2202,8 @@ impl Sema {
         let tname = String::from(self.sy.str(self.traits[tr as usize].name));
         let fmt = self.traits[tr as usize].fmt;
         if fmt.is_some() {
-            let local = matches!(*self.kind(self_ty), TyKind::Adt(a, _) if !self.is_std_adt(a));
+            // (G133: a dyn too, `impl Debug for dyn Shape`)
+            let local = matches!(*self.kind(self_ty), TyKind::Adt(a, _) if !self.is_std_adt(a)) || matches!(*self.kind(self_ty), TyKind::Dyn(..));
             if !local {
                 let what = if matches!(*self.kind(self_ty), TyKind::Adt(..)) { "types defined outside of the crate" } else { "primitive types" };
                 let m = cat(&["only traits defined in the current crate can be implemented for ", what, ": `", &self.ty_str(self_ty), "`"]);
@@ -2226,7 +2223,10 @@ impl Sema {
                     let theirs: Vec<TyId> = core::iter::once(o.self_ty).chain(o.trait_args.iter().copied()).collect();
                     let n = theirs.len().min(mine.len());
                     let (og, ob) = (o.generics, o.bounds.clone());
-                    o.tr == tr && super::traits::overlap(&self.tcx, &theirs, &mine[..n], og, k) && !self.excludes(&theirs, og, &ob, &mine[..n], k, &ibounds)
+                    // (G133: `impl Tr for dyn X` beside a blanket over a
+                    // bare parameter, Sized in rustc: no overlap)
+                    let sized_split = matches!((self.kind(o.self_ty), self.kind(self_ty)), (TyKind::Dyn(..), TyKind::Param(_)) | (TyKind::Param(_), TyKind::Dyn(..)));
+                    o.tr == tr && !sized_split && super::traits::overlap(&self.tcx, &theirs, &mine[..n], og, k) && !self.excludes(&theirs, og, &ob, &mine[..n], k, &ibounds)
                 })
             };
         if clash {
@@ -2449,6 +2449,11 @@ impl Sema {
         let self_ty = self.resolve_ty(ast, im.self_ty, sc, None, file, None);
         let adt = match *self.kind(self_ty) {
             TyKind::Adt(a, _) => a,
+            // (dyn draft 3.4.1: `impl dyn Tr { .. }`)
+            TyKind::Dyn(..) => {
+                self.unsupported(file, item.sp, "an inherent `impl` for a `dyn`");
+                return;
+            }
             _ => {
                 let m = cat(&["cannot define inherent `impl` for `", &self.ty_str(self_ty), "`"]);
                 self.error(file, item.sp, Some("E0116"), m);

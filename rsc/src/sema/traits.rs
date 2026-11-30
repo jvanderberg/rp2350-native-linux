@@ -366,7 +366,9 @@ impl Sema {
                 return Some(Sel::Builtin);
             }
         }
-        for i in 0..self.impls.len() {
+        // (G133: at a dyn, an impl for exactly it first, before a blanket)
+        let exact = if matches!(self.tcx.kind(ty), TyKind::Dyn(..)) { self.impls.iter().position(|im| im.tr == tr && im.self_ty == ty) } else { None };
+        for i in exact.into_iter().chain(0..self.impls.len()) {
             if self.impls[i].tr != tr {
                 continue;
             }

@@ -2190,7 +2190,7 @@ impl<'a> B<'a> {
         // a comparison through PartialEq/PartialOrd borrows its
         // operands (`a == W { .. }` doesn't move `a`; nor `a[..] ==
         // b[..]`, unsized places)
-        let by_ref = matches!(op, AB::Eq | AB::Ne | AB::Lt | AB::Le | AB::Gt | AB::Ge) && matches!(self.s.tcx.kind(at), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..) | TyKind::Param(_) | TyKind::Slice(_) | TyKind::Str);
+        let by_ref = matches!(op, AB::Eq | AB::Ne | AB::Lt | AB::Le | AB::Gt | AB::Ge) && matches!(self.s.tcx.kind(at), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..) | TyKind::Param(_) | TyKind::Slice(_) | TyKind::Str | TyKind::Dyn(..));
         let (oa, ob) = if by_ref {
             let pa = self.place_adj(a);
             let pb = self.place_adj(b);

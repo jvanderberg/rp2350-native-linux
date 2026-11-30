@@ -2247,6 +2247,16 @@ fn sys_intrinsics() {
     }
 }
 
+/// G133 (dyn draft 3.4.1): `impl Tr for dyn X` beside a blanket over a
+/// bare parameter is no E0119; an inherent `impl dyn X` stays unsupported.
+#[test]
+fn impl_for_dyn_limits() {
+    let (_, d) = run("trait S { fn a(&self) -> u32; } trait D { fn d(&self) -> u32; } impl<T: S> D for T { fn d(&self) -> u32 { 1 } } impl D for dyn S { fn d(&self) -> u32 { 2 } } fn main() {}");
+    assert!(d.is_empty(), "{}", show(&d));
+    let (_, d) = run("trait S { fn a(&self) -> u32; } impl dyn S { fn t(&self) -> u32 { 2 } } fn main() {}");
+    assert!(show(&d).contains("an inherent `impl` for a `dyn` is not supported"), "{}", show(&d));
+}
+
 /// G129: `impl<X: R> Copy for H<X>` of an `X::B` field (`type B: Copy`)
 /// makes H<X> Copy for any X (its hidden `X::B` Copy at each use), but
 /// `impl<T> Copy for W<T>` of a `T` field (rustc's E0204) still needs T
