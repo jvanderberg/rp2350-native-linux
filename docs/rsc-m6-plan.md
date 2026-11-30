@@ -488,6 +488,40 @@ Added so that std can write `impl<T, const N: usize> Tr for [T; N]`:
   and `impl for [u8; 4]` isn't checked (a missed error).
 - **Budget:** S 2.3 KB (estimate 2.0–2.8 KB), check-in over 2.8 KB.
 
+### 3.10 Niche layout (G57: C; S's two lang lines) (frozen 2026-11-29)
+
+Added because rsc laid out every enum with a tag, so `size_of::<Option<&T>>()`
+and friends printed rustc-different values (a silent wrong output).
+- **Lang items (ty.rs, beside `boxed`):** `vec: Option<AdtId>` and
+  `rc: Option<AdtId>`, std's `Vec<T>` and `Rc<T>`, whose field 0 (a raw
+  pointer) is never null. std-lite keeps that invariant: rs_alloc and
+  rs_realloc never return null (a zero-sized block is `align`; OOM aborts),
+  and nothing writes a null into those fields. Sema sets them when it
+  collects std (collect.rs's lang loop: `vec` sets both `vec` and the
+  existing item, and a new `(b"rc", b"Rc")` arm); a library's come from its
+  .rmeta lang section. None without std (then no niche for them).
+- **Where a niche comes from:** the invalid values of one scalar: 0 for a
+  reference, a fn pointer, the data word of `&[T]`/`&str`/`&dyn`, and field
+  0 of Box, Vec and Rc; 2..=255 for bool; 0x110000.. for char; tag values
+  n.. of a tagged enum with discriminants 0..n−1; and what's left of the
+  niche of an enum that is itself niche-laid-out. A struct, tuple, closure
+  environment or non-empty array carries its fields' largest niche.
+- **When an enum uses one:** implicit discriminants (0..n−1), exactly one
+  variant with non-ZST fields (the dataful one), and the other variants'
+  indices first..=last fit in that variant's largest niche. Then the enum is
+  the dataful variant's layout, with no tag. Variant v is stored as
+  `start + (v − first)` at the niche's offset and size; reading back,
+  `rel = x − start` (mod 2^bits) gives `first + rel` if `rel ≤ last − first`,
+  else the dataful variant. Otherwise the enum keeps a tag, as before.
+- **Checks:** rustc's 32-bit sizes: Option<&T>, Option<Box<T>> and
+  Option<fn()> 4; Option<bool> 1; Option<char> 4; Option<Option<bool>> 1;
+  Option<Ordering> 1; Option<Vec<T>> and Option<String> 12;
+  `enum { A(Box<i32>), B }` 4. Run-pass `cg_niche_*`, against the oracle.
+- **std.rmeta:** the lang section gains the two slots: FORMAT 15. S's G14
+  (std consts) moves to FORMAT 16.
+- **Budget:** C ~1.2 KB (0.9–1.5 KB). C has a one-time OK for the
+  collect.rs lines (~4), so G57 lands in one commit.
+
 ## 4. Budgets (board text)
 
 M5 left 537 KiB of the 768 KiB budget used.
