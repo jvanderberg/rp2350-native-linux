@@ -682,8 +682,9 @@ pub struct Sema {
     /// The `#[track_caller]` fns (free fns and inherent methods): their
     /// last parameter, hidden from the source, is the caller's location.
     pub track_caller: FnSet,
-    /// std's HashSet and HashMap (from_array_elem's), once looked up.
-    pub coll_adts: Option<(u32, u32)>,
+    /// std's HashSet, HashMap, VecDeque, BTreeSet, BinaryHeap and
+    /// BTreeMap (from_array_elem's), once looked up.
+    pub coll_adts: Option<[u32; 6]>,
     /// `unsafe fn`s: their bodies are unsafe contexts (E0133).
     pub unsafe_fns: FnSet,
     pub mod_files: Vec<(crate::syntax::ast::ItemId, crate::syntax::ast::List<crate::syntax::ast::ItemId>, FileId)>,
@@ -1508,22 +1509,26 @@ impl Sema {
     }
 
     /// The element type of a compiler-known `From<[T; N]>` for `ty`:
-    /// Vec<T>'s and HashSet<T>'s T, HashMap<K, V>'s `(K, V)`.
+    /// Vec<T>'s, HashSet<T>'s, VecDeque<T>'s, BTreeSet<T>'s and
+    /// BinaryHeap<T>'s T, HashMap<K, V>'s and BTreeMap<K, V>'s `(K, V)`
+    /// (G36: each as its FromIterator, which is what core's From does,
+    /// or gives the same: VecDeque's capacity N, BTreeMap's last of
+    /// equal keys).
     pub fn from_array_elem(&mut self, ty: TyId) -> Option<TyId> {
         let TyKind::Adt(a, xs) = self.tcx.kind(ty) else { return None };
         let (a, xs) = (*a, xs.clone());
-        // std's HashSet and HashMap, looked up once
+        // std's collections, looked up once
         if self.coll_adts.is_none() {
             let mut f = |n: &[u8]| match self.std_item(b"collections", n, Ns::Type) {
                 Some(Def::Adt(x)) => x.0,
                 _ => u32::MAX,
             };
-            self.coll_adts = Some((f(b"HashSet"), f(b"HashMap")));
+            self.coll_adts = Some([f(b"HashSet"), f(b"HashMap"), f(b"VecDeque"), f(b"BTreeSet"), f(b"BinaryHeap"), f(b"BTreeMap")]);
         }
-        let (set, map) = self.coll_adts.unwrap_or_default();
+        let [set, map, deque, bset, heap, bmap] = self.coll_adts.unwrap_or([u32::MAX; 6]);
         match xs[..] {
-            [t] if Some(a) == self.lang_vec || a.0 == set => Some(t),
-            [_, _] if a.0 == map => Some(self.tcx.intern(TyKind::Tuple(xs))),
+            [t] if Some(a) == self.lang_vec || [set, deque, bset, heap].contains(&a.0) => Some(t),
+            [_, _] if a.0 == map || a.0 == bmap => Some(self.tcx.intern(TyKind::Tuple(xs))),
             _ => None,
         }
     }
