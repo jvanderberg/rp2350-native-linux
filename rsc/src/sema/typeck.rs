@@ -2852,6 +2852,13 @@ impl<'a> Ck<'a> {
             // the traits' methods, after the inherent ones
             let mut cands = self.trait_cands(st, mc.name);
             cands.retain(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind != SelfKind::None);
+            // G151: an unsized receiver takes no by-value `self` (rustc's
+            // implicit `Self: Sized`): `line[4..].into()` is `Into for &str`'s,
+            // by the autoref below, not the blanket `Into for T` with T = str
+            let unsized_st = matches!(self.kind_of(st), Some(TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..)));
+            if unsized_st {
+                cands.retain(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind != SelfKind::Value);
+            }
             // rustc's order: by value, then `&`, then `&mut` (G116:
             // `(0..3).eq(it)` is Iterator's, not PartialEq's `&self`)
             if let Some(k) = cands.iter().map(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind as u8).min() {
@@ -2879,7 +2886,9 @@ impl<'a> Ck<'a> {
                 }
                 let rt = self.mk(TyKind::Ref(m, st));
                 let mut cands = self.trait_cands(rt, mc.name);
-                cands.retain(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind == SelfKind::Value && self.s.select(rt, c.0, &[], &self.env, self.copy).is_some());
+                // (G151: at an unsized type, a generic trait's (`Into<U>`, U
+                // not yet known) as trait_cands kept it: select can't bind U)
+                cands.retain(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind == SelfKind::Value && (unsized_st && self.s.traits[c.0 as usize].generics > 0 || self.s.select(rt, c.0, &[], &self.env, self.copy).is_some()));
                 if let [(tr, idx, _)] = cands[..] {
                     let decl = self.s.traits[tr as usize].items[idx as usize].decl;
                     let hint = cands.pop().and_then(|c| c.2);
