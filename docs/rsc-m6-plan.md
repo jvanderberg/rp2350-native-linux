@@ -440,6 +440,37 @@ needs. It stays valid Rust, so the same source builds with rustc and libc.
   over a `*const u8`, `getpid` as a value only), so the oracle needs no
   helper. The driver test links a `.c`.
 
+### 3.9 Minimal const generics (G3: S; B and C audit) (frozen 2026-11-29)
+
+Added so that std can write `impl<T, const N: usize> Tr for [T; N]`:
+`Vec/VecDeque/HashMap/BTreeMap::from([..])`, `Hash` for arrays,
+`Vec<T> == [T; N]` (G76) and `[[T; N]].concat()`.
+- **In scope:** `const N: usize` parameters on impls, with N used only as an
+  array length in types (`[T; N]`). Everything else with N is "unsupported":
+  N as a value, const expressions (`[T; N + 1]`), const-generic fns and
+  structs, explicit `::<3>` arguments and defaults. std's impls use
+  `a.len()` or iteration, never N.
+- **The encoding (ty.rs, S, one-time OK):** no new TyKind and no FORMAT
+  bump. A const param takes a generic slot like a type param. `[T; N]` in a
+  generic signature is `Array(T, LENP + i)`, with LENP a reserved high u32
+  marker and i the param's slot. A concrete N is bound as a carrier
+  `Array(!, n)` in that slot, and `subst` of `Array(x, LENP + i)` reads
+  args[i]'s length. `match_ty`/`impl_at` bind const params by matching,
+  before any infer vars are made (an array length is never an infer var).
+- **The invariant (everyone):** a marker length never reaches layout,
+  codegen or rmeta; mono substitutes it first, and mono asserts it. Inside a
+  generic body, the IR build must not fold a marker length (`len_of`,
+  bounds checks, `for` over an array, index folding); it uses
+  `Rvalue::Len`, which codegen sizes after mono. Symbols differ per N
+  through the carrier.
+- **Audits:** B checks that borrowck (places.rs, elab.rs) never sizes a
+  marker length, and C that ir/validate.rs doesn't. Each reports "nothing"
+  or the guard needed.
+- **Known limits:** two-way inference through a const param is E0282 (a
+  false reject, rare in std-style impls). Overlap between `impl for [T; N]`
+  and `impl for [u8; 4]` isn't checked (a missed error).
+- **Budget:** S 2.3 KB (estimate 2.0–2.8 KB), check-in over 2.8 KB.
+
 ## 4. Budgets (board text)
 
 M5 left 537 KiB of the 768 KiB budget used.
