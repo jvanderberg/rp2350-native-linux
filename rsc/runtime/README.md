@@ -37,6 +37,7 @@ same tests; the tcc one is twice the size.
 | `mulo.c` | whether a 64-bit multiply overflows (checked `*` on u64, i64) |
 | `dyn.c` | the drop of a `Box<dyn Trait>` through its vtable |
 | `sys.c` | stdin (`fill_buf`, `consume`), files, stderr's `write`, errno text: std's io, fs (contract 3.5.1) |
+| `env.c` | `rs_getenv`: std's `env::var` and `var_os` (contract 3.5.1); its own object, so only programs that read the environment link getenv |
 | `main.c`, `exit.c` | `main`, `std::env::args`, `process::exit` (libc `exit`: atexit handlers run) |
 
 Objects are split so that a program pulls in only what it uses (tcc does

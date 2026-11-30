@@ -228,7 +228,7 @@ EINTR. The board's libc and the oracle's target
 |---|---|
 | `int32_t rs_read(int32_t fd, uint8_t *p, size_t n)` | bytes read; 0 at EOF |
 | `int32_t rs_write_fd(int32_t fd, const uint8_t *p, size_t n)` | writes all n bytes; returns n |
-| `int32_t rs_open(const uint8_t *path, size_t len, uint32_t mode)` | fd. mode 0 is read (`File::open`); 1 is write, create and truncate (`File::create`); 2 is write, create and append. Files get permissions 0666 and O_CLOEXEC. path has no NUL and isn't NUL-terminated, at any length |
+| `int32_t rs_open(const uint8_t *path, size_t len, uint32_t mode)` | fd. mode 0 is read (`File::open`); 1 is write, create and truncate (`File::create`); 2 is write, create and append. Or (amended 2026-11-29, for `OpenOptions`) `0x100 \| bits`, one bit per OpenOptions field: read 1, write 2, append 4, truncate 8, create 16, create_new 32, mapped to open(2) flags as std's unix fs.rs does (`get_access_mode`, `get_creation_mode`). A combination std rejects (no access mode; truncate, create or create_new without write or append; truncate with append but not create_new) gives -EINVAL, as does any other mode; std raises its own InvalidInput error for these before calling, so this is a backstop. Files get permissions 0666 and O_CLOEXEC. path has no NUL and isn't NUL-terminated, at any length |
 | `int32_t rs_close(int32_t fd)` | 0 |
 | `int32_t rs_unlink(const uint8_t *path, size_t len)` | 0 |
 | `const uint8_t *rs_stdin_fill(size_t *len)` | BufRead::fill_buf for stdin: the buffered bytes, refilling the buffer (at least 1 KiB) when it's empty. `*len` is 0 at EOF. On an error it returns NULL with `*len` set to the errno |
@@ -239,6 +239,7 @@ EINTR. The board's libc and the oracle's target
 | `uint32_t rs_args_len(void)` | already exists |
 | `const uint8_t *rs_arg(uint32_t i, size_t *len)` | argv[i]. This **replaces** the current `uint64_t rs_arg(uint32_t)`, which nothing in the compiler calls. C updates runtime/tests to match |
 | `const uint8_t *rs_strerror(int32_t code, size_t *len)` | musl's strerror text |
+| `intptr_t rs_getenv(const uint8_t *name, size_t len, const uint8_t **out)` | (amended 2026-11-29, for `env::var` and `var_os`) the value's length, with `*out` its bytes (environ's, not NUL-terminated for the caller); **-1 when unset**, which is not an error and so the one exception to the -errno convention. A name that is empty or holds `=` or a NUL is unset. In its own object, runtime/env.c, so only programs that read the environment link getenv |
 
 **3.5.2 Intrinsics (S, src/sema/stdsrc.rs and rt.rs).** These are added
 to the end of `INTRINSICS`, in this order, so existing indexes don't move.
@@ -259,6 +260,7 @@ pub unsafe fn rs_stderr_write(p: *const u8, n: usize) -> i32 { loop {} }
 pub fn rs_args_len() -> usize { loop {} }
 pub unsafe fn rs_arg(i: usize, len: *mut usize) -> *const u8 { loop {} }
 pub unsafe fn rs_strerror(code: i32, len: *mut usize) -> *const u8 { loop {} }
+pub unsafe fn rs_getenv(name: *const u8, len: usize, out: *mut *const u8) -> isize { loop {} }
 ```
 
 L adds host versions of the same functions to std/host/intrinsics.rs,
