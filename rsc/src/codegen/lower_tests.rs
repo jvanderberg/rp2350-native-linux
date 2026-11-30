@@ -1902,7 +1902,6 @@ fn mulo_from_rsrt() {
 #[test]
 fn dyn_program() {
     use super::lower::TestDyn;
-    use super::testutil::Elf;
     let mut c = Crate::new("fn main() {}\n");
     let (unit, u8t, i32t, us) = (c.unit(), c.int(IntTy::U8), c.int(IntTy::I32), c.int(IntTy::Usize));
     let fi32 = c.fmt_i32;
@@ -2043,13 +2042,22 @@ fn dyn_program() {
     c.entry(main);
 
     let src = c.src.clone();
-    let mut s = Session::new(&CgOpts { regalloc: true, lib: false });
-    s.test_dyn = TestDyn { vtables: vts, vcalls: alloc::vec![(v_area, 0), (v_scale, 1)], box_drop: Some(v_drop) };
-    for b in core::mem::take(&mut c.bodies) {
-        s.add_body(&mut c.tcx, &b, &[&src]).unwrap();
+    let bodies = core::mem::take(&mut c.bodies);
+    // both lowerings: the LIR (dyn) and v0 (dyn-ra0)
+    for &ra in LOWERINGS {
+        dyn_check(&mut c, &bodies, &src, ra, TestDyn { vtables: vts.clone(), vcalls: alloc::vec![(v_area, 0), (v_scale, 1)], box_drop: Some(v_drop) });
+    }
+}
+
+fn dyn_check(c: &mut Crate, bodies: &[crate::ir::Body], src: &[u8], ra: bool, hooks: super::lower::TestDyn) {
+    use super::testutil::Elf;
+    let mut s = Session::new(&CgOpts { regalloc: ra, lib: false });
+    s.test_dyn = hooks;
+    for b in bodies {
+        s.add_body(&mut c.tcx, b, &[src]).unwrap();
     }
     let (obj, st) = s.finish(&mut c.tcx).unwrap();
-    assert_eq!(st.lir_functions, st.functions, "dyn: every body through the LIR");
+    assert_eq!(st.lir_functions, if ra { st.functions } else { 0 }, "dyn: every body through the lowering asked for");
     let e = Elf::parse(&obj);
     // the hooks leave no symbol; the vtables' words: Rect's size 8, align 4
     for n in ["rs.test.vcall.area", "rs.test.vcall.scale", "rs.test.boxdrop", "rs.test.vt.sq"] {
@@ -2064,9 +2072,10 @@ fn dyn_program() {
     assert!(text.chunks(2).any(|h| h.len() == 2 && h[1] == 0x47 && h[0] & 0x87 == 0x80), "no blx");
     if let Some(d) = std::env::var_os("RSC_LOWER_OUT").map(std::path::PathBuf::from) {
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("dyn.o"), &obj).unwrap();
-        std::fs::write(d.join("dyn.stdout"), "9\n36\n6\n20\n7\n63\n25\ndrop sq 5\n6\n7\ndrop unit\nend\n").unwrap();
-        std::fs::write(d.join("dyn.status"), "0\n").unwrap();
-        std::fs::write(d.join("dyn.loc"), "").unwrap();
+        let n = if ra { "dyn" } else { "dyn-ra0" };
+        std::fs::write(d.join(alloc::format!("{n}.o")), &obj).unwrap();
+        std::fs::write(d.join(alloc::format!("{n}.stdout")), "9\n36\n6\n20\n7\n63\n25\ndrop sq 5\n6\n7\ndrop unit\nend\n").unwrap();
+        std::fs::write(d.join(alloc::format!("{n}.status")), "0\n").unwrap();
+        std::fs::write(d.join(alloc::format!("{n}.loc")), "").unwrap();
     }
 }
