@@ -1389,3 +1389,17 @@ impl<T: Ord> SliceOrdExt<T> for [T] {
         }
     }
 }
+
+// ---- G70: AsRef and AsMut (core's for [T]; [T; N]'s wait on G3) ----
+
+impl<T> super::convert::AsRef<[T]> for [T] {
+    fn as_ref(&self) -> &[T] {
+        self
+    }
+}
+
+impl<T> super::convert::AsMut<[T]> for [T] {
+    fn as_mut(&mut self) -> &mut [T] {
+        self
+    }
+}

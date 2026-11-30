@@ -89,7 +89,30 @@ pub mod default {
     pub use core::default::*;
 }
 pub mod convert {
-    pub use core::convert::*;
+    pub use core::convert::{From, Into};
+    /// rsc's CONVERT_SRC's G70 traits, std-lite's own here (core has the
+    /// impls for str and [T] that std-lite gives).
+    pub trait AsRef<T: ?Sized> {
+        fn as_ref(&self) -> &T;
+    }
+    pub trait AsMut<T: ?Sized> {
+        fn as_mut(&mut self) -> &mut T;
+    }
+    impl<T: ?Sized + AsRef<U>, U: ?Sized> AsRef<U> for &T {
+        fn as_ref(&self) -> &U {
+            <T as AsRef<U>>::as_ref(*self)
+        }
+    }
+    impl<T: ?Sized + AsRef<U>, U: ?Sized> AsRef<U> for &mut T {
+        fn as_ref(&self) -> &U {
+            <T as AsRef<U>>::as_ref(*self)
+        }
+    }
+    impl<T: ?Sized + AsMut<U>, U: ?Sized> AsMut<U> for &mut T {
+        fn as_mut(&mut self) -> &mut U {
+            <T as AsMut<U>>::as_mut(*self)
+        }
+    }
 }
 
 /// Host-only impls of core traits standing in for what rsc does itself.

@@ -443,3 +443,23 @@ impl<T: Display + ?Sized> ToString for T {
         format!("{}", self)
     }
 }
+
+// ---- G70: AsRef and AsMut (alloc's for String) ----
+
+impl super::convert::AsRef<str> for String {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl super::convert::AsRef<[u8]> for String {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl super::convert::AsMut<str> for String {
+    fn as_mut(&mut self) -> &mut str {
+        self.as_mut_str()
+    }
+}
