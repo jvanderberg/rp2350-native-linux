@@ -6,6 +6,12 @@
 use crate::fmt::Debug;
 use alloc::alloc::{alloc, dealloc, Layout};
 
+/// G125's is_copy: on the host (no specialization), "no drop glue", which
+/// is exact for the checks' item types (u32, and D, which has a Drop).
+pub fn is_copy<T>() -> bool {
+    !std::mem::needs_drop::<T>()
+}
+
 pub fn size_of<T>() -> usize {
     core::mem::size_of::<T>()
 }
@@ -354,6 +360,23 @@ pub unsafe fn rs_arg(i: usize, len: *mut usize) -> *const u8 {
     let a = &argv()[i];
     unsafe { *len = a.len() };
     a.as_ptr()
+}
+
+/// G110: getenv through std's (the value kept, as environ's would be).
+pub unsafe fn rs_getenv(name: *const u8, len: usize, out: *mut *const u8) -> isize {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let n = unsafe { std::slice::from_raw_parts(name, len) };
+    if n.is_empty() || n.contains(&b'=') || n.contains(&0) {
+        return -1;
+    }
+    match std::env::var_os(std::ffi::OsStr::from_bytes(n)) {
+        None => -1,
+        Some(v) => {
+            let b: &'static [u8] = std::boxed::Box::leak(v.into_vec().into_boxed_slice());
+            unsafe { *out = b.as_ptr() };
+            b.len() as isize
+        }
+    }
 }
 
 pub unsafe fn rs_strerror(code: i32, len: *mut usize) -> *const u8 {

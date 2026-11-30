@@ -2757,6 +2757,18 @@ fn coherence_unified_bounds() {
     assert!(codes(boxed).is_empty(), "{:?}", codes(boxed));
 }
 
+/// G137: `<Bx<dyn Src<Out = u32>> as Src>::Out` through `type Out =
+/// I::Out` is the dyn's own `Out` (no E0282); used where `Out = i64` is
+/// needed, still an error.
+#[test]
+fn dyn_bound_projection() {
+    let base = "trait Src { type Out; fn get(&mut self) -> Option<Self::Out>; }\nstruct Bx<T: ?Sized>(Box<T>);\nimpl<I: Src + ?Sized> Src for Bx<I> { type Out = I::Out; fn get(&mut self) -> Option<I::Out> { self.0.get() } }\n";
+    let ok = std::format!("{base}fn f(b: &mut Bx<dyn Src<Out = u32>>) {{ let x = b.get(); let _: Option<u32> = x; }}\nfn main() {{}}");
+    assert!(codes(&ok).is_empty(), "{:?}", codes(&ok));
+    let bad = std::format!("{base}fn f(b: &mut Bx<dyn Src<Out = u32>>) -> Option<i64> {{ b.get() }}\nfn main() {{}}");
+    assert!(!codes(&bad).is_empty());
+}
+
 /// `&mut Vec<{integer}>: IntoIterator` beside std's blanket impl for an
 /// Iterator: `impl Iterator for &mut I` needs `Vec<_>: Iterator`, which
 /// fails, so the blanket impl is no candidate (rustc's nested evaluation;
@@ -2815,17 +2827,11 @@ fn dyn_types() {
     assert_eq!(codes(&std::format!("{tr}fn f(_s: dyn Sh) {{}}\nfn main() {{}}")), ["E0277"]);
 }
 
-/// W2: std has no `str::to_uppercase`/`to_lowercase` (nor char's) until
-/// G65's Unicode tables land (rsc6/std-g65, after C's F0). An ASCII-only
-/// mapping printed "WöRLD" where rustc prints "WÖRLD", so the calls stay
-/// rejected (E0599) rather than answer wrongly; the ASCII forms stay.
+/// G65: str's and char's to_uppercase/to_lowercase are core's full
+/// Unicode mapping here (rsc6/std rejects them, W2: an ASCII-only one was
+/// a silent wrong answer), so the calls are accepted, the ASCII forms too.
 #[test]
-fn std_case_mapping_rejected_until_g65() {
-    assert_eq!(codes("fn main() { let _ = \"Wörld\".to_uppercase(); }"), ["E0599"]);
-    assert_eq!(codes("fn main() { let _ = \"ß\".to_lowercase(); }"), ["E0599"]);
-    assert_eq!(codes("fn main() { let s = String::from(\"Ab\"); let _ = s.to_uppercase(); }"), ["E0599"]);
-    assert_eq!(codes("fn main() { let _ = 'ö'.to_uppercase(); }"), ["E0599"]);
-    assert_eq!(codes("fn main() { let _ = 'Ö'.to_lowercase(); }"), ["E0599"]);
-    let ok = "fn main() { let _ = \"ab\".to_ascii_uppercase(); let _ = 'q'.to_ascii_uppercase(); let mut b = b'x'; b.make_ascii_uppercase(); let mut v = vec![b'a']; v.make_ascii_uppercase(); }";
+fn std_case_mapping_full_unicode() {
+    let ok = "fn main() { let _ = \"Wörld\".to_uppercase(); let _ = \"ß\".to_lowercase(); let s = String::from(\"Ab\"); let _ = s.to_uppercase(); let _ = 'ö'.to_uppercase(); let _ = 'Ö'.to_lowercase(); let _ = \"ab\".to_ascii_uppercase(); let mut b = b'x'; b.make_ascii_uppercase(); }";
     assert_eq!(codes(ok), Vec::<String>::new());
 }
