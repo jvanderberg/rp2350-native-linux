@@ -13,8 +13,9 @@
 #   llt        harness/lower-link-test.sh
 #   thumb      the board library (thumbv7m, --features board)
 #   memcheck   harness/memcheck.sh: each run-pass program's board compile
-#              peak (armrun -atrans); one of 200 lines or fewer fails over
-#              2560 KiB, larger ones are only reported
+#              peak (armrun -atrans8: the grow-eighth kernel); one of
+#              200 lines or fewer fails over 2560 KiB, larger ones are
+#              only reported
 #
 # full is: cargo test (default features), cargo test --no-default-features,
 # thumb, run-pass, v0, borrowck, std, llt, bench (reported, never fails)

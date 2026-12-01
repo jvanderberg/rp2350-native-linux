@@ -7,8 +7,9 @@
 # 1. builds the board rsc (build.sh --board's cargo line) and rsc-host,
 #    and std with rsc-host -Z build-std (DIR/std.rmeta, as run.sh does)
 # 2. compiles each tests/run-pass program with the board binary under
-#    `armrun -atrans` (-Z time-passes --emit=obj): armrun emulates the board
-#    kernel's ATRANS data block (linux/drivers/rp2350/rp2350-atrans.c:
+#    `armrun -atrans8` (-Z time-passes --emit=obj): armrun emulates the
+#    board kernel's ATRANS data block (linux/drivers/rp2350/rp2350-atrans.c
+#    with kernel-growth/grow-eighth.patch, which the board is to run:
 #    placement, growth, shrink), and its getrusage reports what the board
 #    does, the text plus the block's high-water. The figure is armrun's
 #    (its getrusage high-water: time-passes' "peak memory", and the same
@@ -20,15 +21,10 @@
 #      times out;
 #    - a larger one is information only: its figure is printed when it is
 #      over BUDGET (or faults), never a failure, and nothing is kept.
-#    - EXCEPT (below): small programs over BUDGET today, reported and not
-#      failed until the board runs grow-eighth (kernel-growth/
-#      grow-eighth.patch: ATRANS_MODE=-atrans8 fits all three) or a cut
-#      brings them under; one that comes under is noted, to drop it.
-#      Nothing else joins the list (the coordinator, 11-30).
-#    The figure is path-dependent: the block grows in 1.5x steps from
-#    wherever its shrinks left it, so a change that lowers the heap can
-#    raise it by a step (std_iter_step_by_fold at C5: heap down, 2168 ->
-#    2612 KiB). NEED, the block's least size, and HEAP, rsc's own heap
+#    The figure is path-dependent: the block grows by need + an eighth
+#    from wherever it stands, capped at need's power of two (under the old
+#    kernel's 1.5x steps a change that lowered the heap could raise it by
+#    a step: std_iter_step_by_fold at C5, 2168 -> 2612 KiB). NEED, the block's least size, and HEAP, rsc's own heap
 #    peak (the allocator's most bytes mapped), are reported beside it.
 # Programs rsc rejects (no peak line) are skipped and counted.
 #
@@ -37,8 +33,8 @@
 # the board's upper bound for the same allocations (deterministic: no other
 # programs, no fragmentation).
 #
-# ATRANS_MODE=-atrans8 measures the kernel's growth as
-# ~/.cache/rsc-share/kernel-growth/grow-eighth.patch would have it.
+# ATRANS_MODE=-atrans measures the kernel's growth before grow-eighth.patch
+# (1.5x steps: std_btree, std_iter_adapters and chain_long over at 11-30).
 # BUDGET (KiB), MAXLINES, JOBS, TIMEOUT (seconds per compile, default 900) and
 # ARMRUN can be set. ARMRUN defaults to rsc/target/armrun-atrans, built here
 # from harness/armrun/armrun.c (with Unicorn) when that is newer, so the
@@ -50,10 +46,10 @@ set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd)
 R=$(dirname "$H")
 BUDGET=${BUDGET:-2560}
-# -atrans8: the block grows as kernel-growth/grow-eighth.patch has it (what if)
-MODE=${ATRANS_MODE:--atrans}
+# -atrans8: the block grows as kernel-growth/grow-eighth.patch has it (the
+# board's kernel from 11-30, the user); -atrans: the kernel before it
+MODE=${ATRANS_MODE:--atrans8}
 MAXLINES=${MAXLINES:-200}
-EXCEPT="chain_long std_btree std_iter_adapters"
 TIMEOUT=${TIMEOUT:-900}
 JOBS=${JOBS:-$( (sysctl -n hw.ncpu || nproc) 2>/dev/null || echo 4)}
 OUT=$R/target/memcheck
@@ -113,8 +109,7 @@ if [[ ${#only[@]} -gt 0 ]]; then printf '%s\n' "${only[@]}"; else
 
 # small programs against the budget; larger ones reported
 status=0
-awk -v B="$BUDGET" -v L="$MAXLINES" -v out="$OUT/res.txt" -v ex="$EXCEPT" '
-	BEGIN { n = split(ex, e, " "); for (i = 1; i <= n; i++) x[e[i]] = 1 }
+awk -v B="$BUDGET" -v L="$MAXLINES" -v out="$OUT/res.txt" '
 	{
 		t++; small = $7 + 0 <= L
 		if ($4 != "-" && $4 + 0 > ms) { ms = $4 + 0; msn = $1 }
@@ -125,18 +120,13 @@ awk -v B="$BUDGET" -v L="$MAXLINES" -v out="$OUT/res.txt" -v ex="$EXCEPT" '
 		}
 		if ($2 == "-") { sk++; next }
 		if ($2 + 0 > mx) { mx = $2 + 0; mn = $1 }
-		if ($2 <= B) {
-			if ($1 in x) printf "note %s: %d KiB, within the budget: drop it from EXCEPT\n", $1, $2
-			next
-		}
+		if ($2 <= B) next
 		ov++
-		if (small) os++
-		if (small && ($1 in x)) { printf "excp %s (%d lines): %d KiB (block %s, heap %s): small, over: exception until grow-eighth or a cut\n", $1, $7, $2, $3, $6; xc++ }
-		else if (small) { printf "FAIL %s (%d lines): %d KiB (block %s, heap %s) over the %d KiB budget\n", $1, $7, $2, $3, $6, B; bad = 1 }
+		if (small) { os++; printf "FAIL %s (%d lines): %d KiB (block %s, heap %s) over the %d KiB budget\n", $1, $7, $2, $3, $6, B; bad = 1 }
 		else printf "info %s (%d lines): %d KiB (block %s, heap %s)\n", $1, $7, $2, $3, $6
 	}
 	END {
-		printf "memcheck: %d programs, %d not compiled, %d crashed, %d over %d KiB (%d of %d lines or fewer, %d of them excepted); the largest %s at %d KiB; deepest stack %s %d KiB (res: %s)\n", t, sk, cr, ov, B, os, L, xc, mn, mx, msn, ms, out
+		printf "memcheck: %d programs, %d not compiled, %d crashed, %d over %d KiB (%d of %d lines or fewer); the largest %s at %d KiB; deepest stack %s %d KiB (res: %s)\n", t, sk, cr, ov, B, os, L, mn, mx, msn, ms, out
 		exit bad
 	}' "$OUT/res.txt" || status=1
 exit $status
