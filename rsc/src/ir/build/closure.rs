@@ -292,7 +292,12 @@ fn capture_of(s: &mut Sema, b: &Body, p: &Place, how: u8, is_move: bool) -> (Vec
     // (a single-variant enum's downcast is a place too, 1.1.1)
     let mut var = None;
     let mut raw = false;
+    // (G128: the first projection out of a type with its own Drop)
+    let mut drop_at = None;
     for &x in p.proj.iter() {
+        if drop_at.is_none() && matches!(*s.tcx.kind(t), TyKind::Adt(a, _) if s.tcx.adt(a).has_drop) {
+            drop_at = Some(out.len());
+        }
         t = match (x, s.tcx.kind(t).clone()) {
             (Proj::Deref, TyKind::Ref(m, i)) if !by_value => {
                 mutable &= m == Mutbl::Mut;
@@ -318,6 +323,12 @@ fn capture_of(s: &mut Sema, b: &Body, p: &Place, how: u8, is_move: bool) -> (Vec
     // (not cut between a downcast and its field)
     if var.is_some() {
         out.pop();
+    }
+    // G128: a by-value capture of a non-Copy place stops at a type with
+    // its own Drop (rustc's restrict_precision_for_drop_types: no move out
+    // of it): a move closure's `f.0` of a Drop `f` captures `f`
+    if let Some(k) = drop_at.filter(|&k| by_value && k < out.len() && !s.tcx.is_copy_in(t, s.tcx.func(b.func).copy_params)) {
+        out.truncate(k);
     }
     // (cut at a raw pointer's deref, the use only reads the pointer)
     let how = if raw { READ } else { how };
