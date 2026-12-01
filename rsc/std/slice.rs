@@ -1403,6 +1403,29 @@ impl<'a, T: Copy, const N: usize> super::convert::TryFrom<&'a [T]> for [T; N] {
     }
 }
 
+/// G204: core's by-reference forms (no `T: Copy`): the same length check,
+/// then the slice's pointer as an array reference with the slice's
+/// lifetime, so borrowck ties the result to the slice.
+impl<'a, T, const N: usize> super::convert::TryFrom<&'a [T]> for &'a [T; N] {
+    type Error = TryFromSliceError;
+    fn try_from(a: &'a [T]) -> Result<&'a [T; N], TryFromSliceError> {
+        if a.len() != size_of::<[u8; N]>() {
+            return Err(TryFromSliceError(()));
+        }
+        Ok(unsafe { &*(SliceExt::as_ptr(a) as *const [T; N]) })
+    }
+}
+
+impl<'a, T, const N: usize> super::convert::TryFrom<&'a mut [T]> for &'a mut [T; N] {
+    type Error = TryFromSliceError;
+    fn try_from(a: &'a mut [T]) -> Result<&'a mut [T; N], TryFromSliceError> {
+        if a.len() != size_of::<[u8; N]>() {
+            return Err(TryFromSliceError(()));
+        }
+        Ok(unsafe { &mut *(SliceExt::as_mut_ptr(a) as *mut [T; N]) })
+    }
+}
+
 /// G76: `a == b` across element types (`T: PartialEq<U>`, so
 /// `[String] == [&str]`): the lengths, then each pair in order until one
 /// differs, as core's SlicePartialEq (`ne` is `!eq`, as its not_equal).
