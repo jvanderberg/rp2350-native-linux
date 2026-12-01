@@ -1983,7 +1983,7 @@ impl<'a> Ck<'a> {
                 (pa, pb) = (x, y);
             }
             // `s == "abc"`: a user `impl PartialEq<B> for A`
-            if self.cmp_impl(tr, ta, tb) || pa != ta && self.cmp_impl(tr, pa, pb) || self.cmp_cross(tr, ta, tb) {
+            if self.cmp_impl(tr, ta, tb) || pa != ta && self.cmp_impl(tr, pa, pb) || self.cmp_cross(sp, tr, ta, tb) {
                 return (ta, tb);
             }
             // no `PartialEq<_>` for the left side at all: rustc's E0369
@@ -2013,14 +2013,22 @@ impl<'a> Ck<'a> {
     /// (G76: the left one too, `&[1, 2][..] == v`, when its head is
     /// known), the one user impl whose Self and Rhs may be `a` and `b`
     /// fixes it.
-    fn cmp_cross(&mut self, tr: Option<u32>, a: TyId, b: TyId) -> bool {
+    fn cmp_cross(&mut self, sp: Sp, tr: Option<u32>, a: TyId, b: TyId) -> bool {
         let Some(tr) = tr else { return false };
         let (va, vb) = (self.inf.has_vars(&self.s.tcx, a), self.inf.has_vars(&self.s.tcx, b));
         if !vb && (!va || is_var(self.sh(a))) {
             return false;
         }
         let [i] = self.impls_for(tr, a, &[b])[..] else { return false };
-        self.impl_at(i, a, &[b]).2
+        let (iv, _, ok) = self.impl_at(i, a, &[b]);
+        // G203: and its where-clauses (`&[u8] == [1, 2]`: G197's `T:
+        // PartialEq<U>` makes the `{integer}` a u8)
+        for bd in self.s.impls[i].bounds.clone() {
+            let t = self.s.tcx.subst(bd.ty, &iv);
+            let xs = bd.args.iter().map(|&x| self.s.tcx.subst(x, &iv)).collect();
+            self.obligs.push((sp, t, bd.tr, xs));
+        }
+        ok
     }
 
     /// The impls of `tr` that may apply to `t`, by Self and by the trait
