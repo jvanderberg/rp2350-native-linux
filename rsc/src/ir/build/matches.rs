@@ -1115,20 +1115,29 @@ impl<'a> B<'a> {
         let missing = |lo: i128, hi: i128| -> bool { !(is_char && lo >= 0xd800 && hi <= 0xdfff) };
         let singles = segs.iter().all(|(lo, hi, set)| *set == default_set || lo == hi);
         if singles {
+            // values with the same rows share one subtree (`43 | 65 if g`
+            // lowers g once)
             let mut targets = Vec::new();
-            let mut work = Vec::new();
+            let mut work: Vec<(Bb, &Vec<u32>)> = Vec::new();
             for (lo, _, set) in segs.iter() {
                 if *set == default_set {
                     continue;
                 }
-                let bb = self.new_block();
+                let bb = match work.iter().find(|w| w.1 == set) {
+                    Some(w) => w.0,
+                    None => {
+                        let bb = self.new_block();
+                        work.push((bb, set));
+                        bb
+                    }
+                };
                 targets.push((bits(*lo), bb));
-                work.push((bb, specialize(self, set)));
             }
             let otherwise = self.new_block();
             self.term(TermKind::SwitchInt { discr: Operand::Copy(place.clone()), targets, otherwise }, span);
-            for (bb, rv) in work {
+            for (bb, set) in work {
                 self.cur = bb;
+                let rv = specialize(self, set);
                 self.compile(rv, cx);
             }
             self.cur = otherwise;
@@ -1147,29 +1156,27 @@ impl<'a> B<'a> {
             }
             return;
         }
-        // a chain of `<=` tests, one per segment boundary
+        // a chain of `<=` tests, one per segment boundary; segments with
+        // the same rows share one subtree
         let p = self.s.p;
         let n = segs.len();
+        let mut done: Vec<(Bb, &Vec<u32>)> = Vec::new();
         for (k, (lo, hi, set)) in segs.iter().enumerate() {
-            let target = self.new_block();
+            let seen = if set.is_empty() { None } else { done.iter().find(|w| w.1 == set).map(|w| w.0) };
+            let target = match seen {
+                Some(bb) => bb,
+                None => self.new_block(),
+            };
+            let mut resume = None;
             if k + 1 < n {
                 let c = self.rv_temp(Rvalue::BinOp(BinOp::Le, Operand::Copy(place.clone()), self.c_int(ty, bits(*hi))), p.bool_, span);
                 let next = self.new_block();
                 self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(c)), targets: alloc::vec![(0, next)], otherwise: target }, span);
-                let resume = next;
-                self.cur = target;
-                if set.is_empty() && missing(*lo, *hi) {
-                    let w = self.int_witness(ty, *lo, *hi);
-                    self.fail(cx, &w);
-                } else if set.is_empty() {
-                    self.term(TermKind::Unreachable, span);
-                } else {
-                    let rv = specialize(self, set);
-                    self.compile(rv, cx);
-                }
-                self.cur = resume;
+                resume = Some(next);
             } else {
                 self.goto(target, span);
+            }
+            if seen.is_none() {
                 self.cur = target;
                 if set.is_empty() && missing(*lo, *hi) {
                     let w = self.int_witness(ty, *lo, *hi);
@@ -1177,9 +1184,13 @@ impl<'a> B<'a> {
                 } else if set.is_empty() {
                     self.term(TermKind::Unreachable, span);
                 } else {
+                    done.push((target, set));
                     let rv = specialize(self, set);
                     self.compile(rv, cx);
                 }
+            }
+            if let Some(next) = resume {
+                self.cur = next;
             }
         }
     }

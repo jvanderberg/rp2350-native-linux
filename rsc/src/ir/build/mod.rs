@@ -767,6 +767,24 @@ impl<'a> B<'a> {
     }
 
     /// Whether `c` is a `static` (a place, not an inlined value).
+    /// G221: `C.a.b` of a constant (not a static): that field's value,
+    /// without building all of C (Z's rsc-bloat-ee4a88ad).
+    fn const_field(&mut self, e: ExprId) -> Option<CVal> {
+        let (ExprKind::Field(b, _), Res::Field(i)) = (self.ast[e].kind, self.t.res(e)) else { return None };
+        if self.t.adj(b) != Adjust::default() {
+            return None;
+        }
+        let v = match (self.ast[b].kind, self.t.res(b)) {
+            (ExprKind::Path(_), Res::Const(c)) if !self.is_static(c) => self.s.const_value(c)?,
+            (ExprKind::Field(..), _) => self.const_field(b)?,
+            _ => return None,
+        };
+        match v {
+            CVal::Agg(mut xs) if (i as usize) < xs.len() => Some(xs.swap_remove(i as usize)),
+            _ => None,
+        }
+    }
+
     pub fn is_static(&self, c: crate::sema::ConstId) -> bool {
         self.s.consts[c.0 as usize].is_static
     }
@@ -1127,6 +1145,9 @@ impl<'a> B<'a> {
                 }
             },
             ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Unary(AU::Deref, _) => {
+                if let Some(v) = self.const_field(e) {
+                    return self.cval_operand(&v, ty, ex.sp);
+                }
                 let p = self.place(e);
                 self.use_place_sp(p, ty, ex.sp)
             }
@@ -1162,6 +1183,11 @@ impl<'a> B<'a> {
             },
             ExprKind::Field(base, _) => {
                 let Res::Field(i) = self.t.res(e) else { return Place::local(self.to_temp_e(e)) };
+                if let Some(v) = self.const_field(e) {
+                    let ty = self.ety(e);
+                    let op = self.cval_operand(&v, ty, span);
+                    return Place::local(self.to_temp(op, ty, span));
+                }
                 let bp = self.place_adj(base);
                 proj(&bp, Proj::Field(i))
             }
