@@ -64,7 +64,7 @@ pub fn any_param(tcx: &Tcx, t: TyId, f: &dyn Fn(u32) -> bool) -> bool {
         // (a marker length: const parameter n - LENP's, plan 3.9)
         TyKind::Array(x, n) if *n >= crate::ty::LENP => f(*n - crate::ty::LENP) || any_param(tcx, *x, f),
         TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Slice(x) | TyKind::Array(x, _) => any_param(tcx, *x, f),
-        TyKind::Adt(_, xs) | TyKind::Tuple(xs) | TyKind::FnDef(_, xs) | TyKind::Closure(_, xs) => xs.iter().any(|&x| any_param(tcx, x, f)),
+        TyKind::Adt(_, xs) | TyKind::Tuple(xs) | TyKind::FnDef(_, xs) | TyKind::Closure(_, xs) | TyKind::Dyn(_, xs) => xs.iter().any(|&x| any_param(tcx, x, f)),
         TyKind::FnPtr(xs, r) => any_param(tcx, *r, f) || xs.iter().any(|&x| any_param(tcx, x, f)),
         _ => false,
     }
@@ -132,6 +132,9 @@ pub struct ImplInfo {
     pub self_ty: TyId,
     pub generics: u32,
     pub copy_params: u64,
+    /// G208: the parameters written `?Sized` (rustc's implicit `Sized`
+    /// on the rest: a bare-parameter self type isn't a `dyn`).
+    pub unsized_ok: u64,
     pub bounds: Vec<Bound>,
     /// By trait item: the impl's method (None: the default).
     pub methods: Vec<Option<FnId>>,
@@ -211,7 +214,9 @@ pub fn match_ty(tcx: &Tcx, pat: TyId, t: TyId, binds: &mut [Option<TyId>]) -> bo
         }
         (TyKind::Slice(x), TyKind::Slice(y)) => match_ty(tcx, *x, *y, binds),
         (TyKind::Tuple(xs), TyKind::Tuple(ys)) => xs.len() == ys.len() && match_all(tcx, &xs.clone(), &ys.clone(), binds),
+        // (G208: and a dyn's arguments, `impl<T> Tr for dyn It<Item = T>`)
         (TyKind::Adt(a, xs), TyKind::Adt(b, ys)) => a == b && match_all(tcx, &xs.clone(), &ys.clone(), binds),
+        (TyKind::Dyn(a, xs), TyKind::Dyn(b, ys)) => a == b && match_all(tcx, &xs.clone(), &ys.clone(), binds),
         (TyKind::FnPtr(xs, r), TyKind::FnPtr(ys, s)) => {
             let (r, s) = (*r, *s);
             xs.len() == ys.len() && match_all(tcx, &xs.clone(), &ys.clone(), binds) && match_ty(tcx, r, s, binds)
@@ -397,7 +402,7 @@ impl Sema {
             None
         };
         for i in exact.into_iter().chain(0..self.impls.len()) {
-            if self.impls.tr(i) != tr {
+            if self.impls.tr(i) != tr || self.sized_self(i, ty) {
                 continue;
             }
             let n = self.impls.generics(i) as usize;
@@ -502,7 +507,17 @@ impl Sema {
 
     /// `impl_fails`, with the trait arguments known (None: not yet) bound
     /// too (G120: `impl<T, U: Into<T>> Tf<U> for T` at `i8: Tf<u8>`).
+    /// G208: impl `i` is for a bare parameter not written `?Sized` and
+    /// `ty` is a dyn: rustc's implicit `Sized` bound, so it doesn't apply
+    /// (`impl<I: It> Tr for I` beside `impl<T> Tr for dyn It<Item = T>`).
+    fn sized_self(&self, i: usize, ty: TyId) -> bool {
+        matches!(self.tcx.kind(ty), TyKind::Dyn(..)) && matches!(*self.tcx.kind(self.impls.self_ty(i)), TyKind::Param(k) if k >= 64 || self.impls[i].unsized_ok & (1u64 << k) == 0)
+    }
+
     pub fn impl_fails_at(&mut self, i: usize, ty: TyId, args: &[Option<TyId>], env: &[Bound], copy: u64) -> bool {
+        if self.sized_self(i, ty) {
+            return true;
+        }
         let mut binds = alloc::vec![None; self.impls.generics(i) as usize];
         if !match_ty(&self.tcx, self.impls.self_ty(i), ty, &mut binds) {
             return true;

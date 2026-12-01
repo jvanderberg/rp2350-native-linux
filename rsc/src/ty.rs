@@ -840,6 +840,8 @@ impl Tcx {
             }
             TyKind::Slice(x) => TyKind::Slice(self.subst(x, args)),
             TyKind::Adt(a, ts) => TyKind::Adt(a, self.subst_all(&ts, args)),
+            // (G208: a generic dyn impl's `dyn It<Item = T>`)
+            TyKind::Dyn(tr, ts) => TyKind::Dyn(tr, self.subst_all(&ts, args)),
             TyKind::FnDef(f, ts) => TyKind::FnDef(f, self.subst_all(&ts, args)),
             TyKind::FnPtr(ps, r) => {
                 let ps = self.subst_all(&ps, args);

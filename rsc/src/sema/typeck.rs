@@ -4451,8 +4451,8 @@ impl<'a> Ck<'a> {
                 }
                 // the impls that may apply, by Self and by the trait's
                 // arguments (`PartialEq::eq(&a, &None)`: Rhs `Option<?T>`)
-                let hits = self.impls_for(tr, st, &args);
-                let hits = self.unifying(hits, t, &args);
+                let hits0 = self.impls_for(tr, st, &args);
+                let hits = self.unifying(hits0.clone(), t, &args);
                 let ok = self.s.op_k(tr);
                 if hits.is_empty() && (Some(tr) == self.s.peq_trait && args.len() == 1 || ok.is_some()) && !has_vars {
                     // the compiler-known `PartialEq<Self>` (derived, tuples,
@@ -4556,6 +4556,7 @@ impl<'a> Ck<'a> {
             (TyKind::Slice(x), TyKind::Slice(y)) => self.may_match(x, y),
             (TyKind::Tuple(xs), TyKind::Tuple(ys)) => xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(&x, &y)| self.may_match(x, y)),
             (TyKind::Adt(a, xs), TyKind::Adt(b, ys)) => a == b && xs.iter().zip(ys.iter()).all(|(&x, &y)| self.may_match(x, y)),
+            (TyKind::Dyn(a, xs), TyKind::Dyn(b, ys)) => a == b && xs.iter().zip(ys.iter()).all(|(&x, &y)| self.may_match(x, y)),
             (a, b) => a == b,
         }
     }
