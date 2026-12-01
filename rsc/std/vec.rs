@@ -555,8 +555,17 @@ impl<T> Iterator for IntoIter<T> {
     type Item = T;
     /// TrustedLen; TrustedRandomAccessNoCoerce when T is Copy (core's
     /// NonDrop), never TrustedRandomAccess proper (alloc's).
-    fn __rsc_spec() -> u8 {
-        if copy_items::<T>() { 3 } else { 1 }
+    /// G206: and alloc's in-place source by index (bit 3, the layout
+    /// above it) for a sized T, when the layout fits the bits.
+    fn __rsc_spec() -> u32 {
+        if !copy_items::<T>() {
+            return 1;
+        }
+        let (size, align) = (size_of::<T>(), align_of::<T>());
+        if size == 0 || size > 0xFFFF || align > 0xFF {
+            return 3;
+        }
+        3 | 8 | ((align as u32) << 8) | ((size as u32) << 16)
     }
     fn next(&mut self) -> Option<T> {
         let r = self.ptr;
@@ -620,7 +629,7 @@ impl<'a, T> Drain<'a, T> {
 
 impl<'a, T> Iterator for Drain<'a, T> {
     type Item = T;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         1
     }
     fn next(&mut self) -> Option<T> {
@@ -813,10 +822,18 @@ impl<T> Vec<T> {
 /// first item, then room for at least 4 (8 bytes, 1 over 1 KiB) or
 /// size_hint's lower bound plus one. (rustc's in-place collect, which
 /// keeps a `vec::IntoIter`'s buffer, isn't std-lite's.)
+/// G206: `__rsc_spec`'s in-place source layout (align in bits 8 to 15,
+/// size above) takes a non-ZST T of the same align and no larger size
+/// (alloc's in_place_collectible, one item per item).
+fn in_place_fits(spec: u32, size: usize, align: usize) -> bool {
+    size != 0 && ((spec >> 8) & 0xFF) as usize == align && (spec >> 16) as usize >= size
+}
+
 impl<T> FromIterator<T> for Vec<T> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Vec<T> {
         let mut it = iter.into_iter();
-        if <I::IntoIter as Iterator>::__rsc_spec() & 1 != 0 {
+        let spec = <I::IntoIter as Iterator>::__rsc_spec();
+        if spec & 1 != 0 {
             let n = match it.size_hint().1 {
                 Some(n) => n,
                 None => capacity_overflow(),
@@ -824,6 +841,16 @@ impl<T> FromIterator<T> for Vec<T> {
             let mut v = Vec::with_capacity(n);
             v.extend_trusted(it);
             return v;
+        }
+        // G206: alloc's in-place collect by index (a vec::IntoIter of Copy
+        // items through Map, Enumerate, Copied, Cloned and Skip, into a T
+        // of the same align and no larger) reads `size()` items, so none
+        // when it is 0: no closure runs, not even for a Skip's prefix (a
+        // Skip over a vec::IntoIter isn't TrustedLen, so only here).
+        if spec & 8 != 0 && in_place_fits(spec, size_of::<T>(), align_of::<T>()) {
+            if let (_, Some(0)) = it.size_hint() {
+                return Vec::new();
+            }
         }
         let first = match it.next() {
             Some(x) => x,

@@ -543,7 +543,7 @@ pub struct Bytes<'a> {
 
 impl<'a> Iterator for Bytes<'a> {
     type Item = u8;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         7
     }
     fn next(&mut self) -> Option<u8> {
@@ -1628,7 +1628,7 @@ pub struct ToUppercase(CaseMappingIter);
 
 impl Iterator for ToLowercase {
     type Item = char;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         1
     }
     fn next(&mut self) -> Option<char> {
@@ -1656,7 +1656,7 @@ impl fmt::Display for ToLowercase {
 
 impl Iterator for ToUppercase {
     type Item = char;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         1
     }
     fn next(&mut self) -> Option<char> {

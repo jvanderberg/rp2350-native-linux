@@ -294,7 +294,7 @@ impl<'a, T> Clone for Iter<'a, T> {
 
 impl<'a, T> Iterator for Iter<'a, T> {
     type Item = &'a T;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         1
     }
     fn next(&mut self) -> Option<&'a T> {
@@ -321,7 +321,7 @@ pub struct IterMut<'a, T> {
 
 impl<'a, T> Iterator for IterMut<'a, T> {
     type Item = &'a mut T;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         1
     }
     fn next(&mut self) -> Option<&'a mut T> {
@@ -349,7 +349,7 @@ pub struct IntoIter<T> {
 
 impl<T> Iterator for IntoIter<T> {
     type Item = T;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         1
     }
     fn next(&mut self) -> Option<T> {

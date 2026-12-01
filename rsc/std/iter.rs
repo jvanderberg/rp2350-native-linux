@@ -34,8 +34,12 @@ pub trait Iterator {
     /// (TRAC) its TrustedRandomAccess proper (G123: Skip's and StepBy's
     /// TrustedLen need it; vec::IntoIter of Copy items has TRA only).
     /// They pick Vec's capacity in `collect` and `extend`, and Zip's
-    /// pulls, as in rustc. An iterator outside std has none.
-    fn __rsc_spec() -> u8
+    /// pulls, as in rustc. An iterator outside std has none. Bit 3 (G206)
+    /// is alloc's in-place source by index: a vec::IntoIter of Copy items
+    /// through the adapters both InPlaceIterable and TRA (Map, Enumerate,
+    /// Copied, Cloned, Skip pass the whole value on), with the items'
+    /// align in bits 8 to 15 and size in bits 16 to 31.
+    fn __rsc_spec() -> u32
     where
         Self: Sized,
     {
@@ -729,7 +733,7 @@ impl<I: Iterator> IntoIterator for I {
 /// pass on TrustedLen (`__rsc_spec`), and rsc has no unsized iterators.
 impl<I: Iterator> Iterator for &mut I {
     type Item = I::Item;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         I::__rsc_spec() & 1
     }
     fn next(&mut self) -> Option<I::Item> {
@@ -790,7 +794,8 @@ pub trait Extend<A> {
     }
 }
 
-// __rsc_spec's bits, as literals: TL = 1, TRA = 2 (NoCoerce), TRAC = 4
+// __rsc_spec's bits, as literals: TL = 1, TRA = 2 (NoCoerce), TRAC = 4,
+// G206's in-place source = 8 (with the layout above bit 8)
 
 // ---- size_hint arithmetic (core's, saturating) ----
 
@@ -815,7 +820,7 @@ pub struct Rev<I> {
 
 impl<I: DoubleEndedIterator> Iterator for Rev<I> {
     type Item = I::Item;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         I::__rsc_spec() & 1
     }
     fn next(&mut self) -> Option<I::Item> {
@@ -866,7 +871,7 @@ pub struct Enumerate<I> {
 
 impl<I: Iterator> Iterator for Enumerate<I> {
     type Item = (usize, I::Item);
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         I::__rsc_spec()
     }
     fn next(&mut self) -> Option<(usize, I::Item)> {
@@ -971,7 +976,7 @@ pub struct Chain<A, B> {
 /// G5: core's is `impl<A: Iterator, B: Iterator<Item = A::Item>>`.
 impl<T, A: Iterator<Item = T>, B: Iterator<Item = T>> Iterator for Chain<A, B> {
     type Item = T;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         A::__rsc_spec() & B::__rsc_spec() & 1
     }
     fn next(&mut self) -> Option<T> {
@@ -1166,8 +1171,8 @@ impl<A: Iterator, B: Iterator> Zip<A, B> {
 
 impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> {
     type Item = (A::Item, B::Item);
-    fn __rsc_spec() -> u8 {
-        A::__rsc_spec() & B::__rsc_spec()
+    fn __rsc_spec() -> u32 {
+        A::__rsc_spec() & B::__rsc_spec() & 7
     }
     fn next(&mut self) -> Option<(A::Item, B::Item)> {
         if self.tra() && self.left() == 0 {
@@ -1286,11 +1291,11 @@ pub struct Skip<I> {
 
 impl<I: Iterator> Iterator for Skip<I> {
     type Item = I::Item;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         // core's: TrustedLen over a TrustedRandomAccess; each TRA kind as
         // its inner's
         let s = I::__rsc_spec();
-        (if s & 4 != 0 { 1 } else { 0 }) | (s & 6)
+        (if s & 4 != 0 { 1 } else { 0 }) | (s & !1)
     }
     fn next(&mut self) -> Option<I::Item> {
         if self.n > 0 {
@@ -1406,7 +1411,7 @@ pub struct Take<I> {
 
 impl<I: Iterator> Iterator for Take<I> {
     type Item = I::Item;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         I::__rsc_spec() & 1
     }
     fn next(&mut self) -> Option<I::Item> {
@@ -1552,7 +1557,7 @@ pub struct StepBy<I> {
 
 impl<I: Iterator> Iterator for StepBy<I> {
     type Item = I::Item;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         // core's: TrustedLen over a TrustedRandomAccess (proper)
         if I::__rsc_spec() & 4 != 0 { 1 } else { 0 }
     }
@@ -1740,7 +1745,7 @@ where
 
 impl<I: Iterator> Iterator for Peekable<I> {
     type Item = I::Item;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         I::__rsc_spec() & 1
     }
     fn next(&mut self) -> Option<I::Item> {
@@ -1908,7 +1913,7 @@ pub struct Copied<I> {
 
 impl<'a, T: Copy + 'a, I: Iterator<Item = &'a T>> Iterator for Copied<I> {
     type Item = T;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         I::__rsc_spec()
     }
     fn next(&mut self) -> Option<T> {
@@ -1969,7 +1974,7 @@ pub struct Cloned<I> {
 
 impl<'a, T: Clone + 'a, I: Iterator<Item = &'a T>> Iterator for Cloned<I> {
     type Item = T;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         I::__rsc_spec()
     }
     fn next(&mut self) -> Option<T> {
@@ -2040,7 +2045,7 @@ pub struct Map<I, F> {
 
 impl<A, B, I: Iterator<Item = A>, F: FnMut(A) -> B> Iterator for Map<I, F> {
     type Item = B;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         I::__rsc_spec()
     }
     fn next(&mut self) -> Option<B> {
@@ -2769,7 +2774,7 @@ pub struct Once<T> {
 
 impl<T> Iterator for Once<T> {
     type Item = T;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         1
     }
     fn next(&mut self) -> Option<T> {
@@ -2801,7 +2806,7 @@ pub struct Repeat<A> {
 
 impl<A: Clone> Iterator for Repeat<A> {
     type Item = A;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         1
     }
     fn next(&mut self) -> Option<A> {
@@ -2835,7 +2840,7 @@ pub struct Empty<T> {
 
 impl<T> Iterator for Empty<T> {
     type Item = T;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         1
     }
     fn next(&mut self) -> Option<T> {
@@ -3015,7 +3020,7 @@ impl Step for usize {
 /// Each new value is made from its bits, so no item is copied.
 impl<A: Step> Iterator for Range<A> {
     type Item = A;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         if A::__rsc_tra() { 7 } else { 1 }
     }
     fn next(&mut self) -> Option<A> {
@@ -3172,7 +3177,7 @@ impl<Idx: fmt::Debug> fmt::Debug for RangeInclusive<Idx> {
 /// TrustedLen (not TrustedRandomAccess), as core's.
 impl<A: Step> Iterator for RangeInclusive<A> {
     type Item = A;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         1
     }
     fn next(&mut self) -> Option<A> {
@@ -3363,7 +3368,7 @@ fn step_forward<A: Step>(a: &A, n: usize) -> A {
 
 impl<A: Step> Iterator for RangeFrom<A> {
     type Item = A;
-    fn __rsc_spec() -> u8 {
+    fn __rsc_spec() -> u32 {
         1
     }
     fn next(&mut self) -> Option<A> {
