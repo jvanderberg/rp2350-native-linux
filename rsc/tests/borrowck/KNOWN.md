@@ -215,6 +215,13 @@ From the 3.4 dyn import (batch 8), each with a known line:
   rustc says E0502 (`err_fmt_arg_scalar`; also `let x = &mut n;
   println!("{}", n); *x += 1;`). A borrow per scalar argument would make
   each one address-taken in codegen, so it's kept a wrong code.
+  G239 (deferred at P4): rustc borrows each argument as it is evaluated,
+  so a later argument's code can't take an earlier one mutably:
+  `println!("{:?} {:?}", q, q.pop())` is E0502 there and accepted here
+  (`err_fmt_arg_later_mut`, `err_fmt_arg_later_mut_call`). A fix that
+  borrows a non-scalar place argument when a later argument has code
+  (branch rsc6/borrowck-g239-parked, rsc-share/b-g239-fix) costs +404 B
+  board text: misses only, so deferred.
 - dyn (3.4.8): a dyn's arguments have no region slots (only the object
   lifetime), so a call through `dyn Fn(&i32) -> &i32` relates nothing:
   its untupled operands don't line up with `call(&self, Args)` and it is
