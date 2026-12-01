@@ -658,10 +658,49 @@ impl core::ops::Index<usize> for Datas {
     }
 }
 
+/// `Tcx::tys`: the kinds by TyId, in pages of TY_PAGE (T1 cut 4b): no
+/// doubling slack, and growing never copies (one Vec had 4096 slots for
+/// real_traits_math's types, 80 KB on the board, and held both copies
+/// while it grew).
+#[derive(Clone, Debug, Default)]
+pub struct TyStore {
+    pages: Vec<Vec<TyKind>>,
+    n: usize,
+}
+
+/// 64 kinds: 1280 B on the board, one of its allocator's small blocks.
+const TY_PAGE: usize = 64;
+
+impl TyStore {
+    pub fn len(&self) -> usize {
+        self.n
+    }
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+    pub fn push(&mut self, k: TyKind) {
+        if self.n % TY_PAGE == 0 {
+            self.pages.push(Vec::with_capacity(TY_PAGE));
+        }
+        self.pages[self.n / TY_PAGE].push(k);
+        self.n += 1;
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &TyKind> {
+        self.pages.iter().flatten()
+    }
+}
+
+impl core::ops::Index<usize> for TyStore {
+    type Output = TyKind;
+    fn index(&self, i: usize) -> &TyKind {
+        &self.pages[i / TY_PAGE][i % TY_PAGE]
+    }
+}
+
 /// The crate's tables. Built by semantic analysis; read by everything after.
 #[derive(Clone, Debug, Default)]
 pub struct Tcx {
-    pub tys: Vec<TyKind>,
+    pub tys: TyStore,
     pub adts: Vec<AdtDef>,
     /// The fns, by `FnId`: a library's (std's, imported first, decoded
     /// from its .rmeta when first used), then the crate's.

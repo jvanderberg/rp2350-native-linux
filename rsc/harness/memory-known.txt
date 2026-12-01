@@ -3,9 +3,9 @@
 # the block's high-water), HEAP rsc's heap peak. HEAP may grow by SLACK (16)
 # at most (PEAK is path-dependent: memcheck.sh's header).
 # memcheck.sh --bless rewrites this file.
-many_blocks 4740 3136
-real_ledger 2668 1048
-real_traits_math 2692 1268
-real_wa_hexdump 2672 1212
-std_btree 2692 1552
-std_iter_adapters 2692 1212
+many_blocks 4740 3104
+real_ledger 2636 1044
+real_traits_math 2692 1224
+real_wa_hexdump 2692 1200
+std_btree 2692 1520
+std_iter_adapters 2692 1188

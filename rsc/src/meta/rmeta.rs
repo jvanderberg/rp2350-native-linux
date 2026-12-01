@@ -932,9 +932,15 @@ impl<P: Pread> Rmeta<P> {
         let s = self.section(Sec::Tys)?;
         intern_tys(&s, tcx, &mut m)?;
         drop(s);
+        // (std's ids are its live entries in order: a bit each, not 4 B)
+        if let Some(r) = super::TyRank::of(&m.tys) {
+            m.rank = Some(r);
+            m.tys = Vec::new();
+        }
         #[cfg(not(feature = "board"))]
         if self.record {
-            m.touched = Some(core::cell::RefCell::new(alloc::vec![false; m.tys.len()]));
+            let n = m.rank.as_ref().map_or(m.tys.len(), |r| r.len());
+            m.touched = Some(core::cell::RefCell::new(alloc::vec![false; n]));
         }
         let s = self.section(Sec::Adts)?;
         let mut r = Rd::new(&s);
