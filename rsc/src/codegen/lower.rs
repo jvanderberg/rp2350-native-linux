@@ -250,10 +250,12 @@ impl<'t> Cx<'t> {
                 let mut buf = alloc::vec![0u8; size as usize];
                 let mut rels = Vec::new();
                 self.static_val(ty, &val, 0, &mut buf, &mut rels)?;
-                let off = self.obj.define_data(s, Sec::Rodata, &buf, align.max(1));
+                // G169: a `static mut`'s is writable
+                let sec = if self.tcx.mut_data.contains(&DataId(i as u32)) { Sec::Data } else { Sec::Rodata };
+                let off = self.obj.define_data(s, sec, &buf, align.max(1));
                 for (o, d) in rels {
                     let t = self.data_sym(d)?;
-                    self.obj.reloc(Sec::Rodata, off + o, t);
+                    self.obj.reloc(sec, off + o, t);
                 }
                 s
             }

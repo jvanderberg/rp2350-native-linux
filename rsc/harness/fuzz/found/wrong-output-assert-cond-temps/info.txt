@@ -1,0 +1,19 @@
+class: wrong-output (G200: assert!'s condition temporaries drop after the panic; ~/.cache/rsc-share/fuzz-if-cond-temp)
+signature: drop DN N / 
+seed: 21400827 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv --m7 --num --enums --dyn (gen.py of 8597c45a)
+detail: line 6: want 'drop D0 11 48', got ''
+--- oracle (class=101 panic=86:9)
+drop D0 12 7
+drop D0 12 7
+drop D0 14 63
+drop D0 10 0
+drop D0 9 0
+drop D0 11 48
+
+--- rsc (class=101 panic=86:9)
+drop D0 12 7
+drop D0 12 7
+drop D0 14 63
+drop D0 10 0
+drop D0 9 0
+

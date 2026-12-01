@@ -137,6 +137,9 @@ impl Sema {
             None => DataVal::Zst,
         };
         let d = self.tcx.add_data(DataDef::Static { ty, val });
+        if self.consts[c.0 as usize].mutable {
+            self.tcx.mut_data.push(d);
+        }
         self.consts[c.0 as usize].data = Some(d);
         d
     }

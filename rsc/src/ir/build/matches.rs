@@ -484,7 +484,8 @@ impl<'a> B<'a> {
                 let c = lit::char_value(&text) as i128;
                 Head::Range(c, c)
             }
-            LitKind::Str => {
+            // (G146: a byte string's bytes, compared as a str's)
+            LitKind::Str | LitKind::ByteStr => {
                 let mut out = Vec::new();
                 lit::str_value(&text, &mut out);
                 Head::Str(out)
@@ -755,7 +756,8 @@ impl<'a> B<'a> {
             match self.s.tcx.kind(ty).clone() {
                 TyKind::Adt(a, args) if self.s.tcx.adt(a).kind == AdtKind::Enum => self.switch_variant(rows, &t0.place, a, args, cx),
                 TyKind::Int(_) | TyKind::Char | TyKind::Bool => self.switch_int(rows, &t0.place, ty, cx),
-                TyKind::Ref(_, i) if *self.s.tcx.kind(i) == TyKind::Str => self.switch_eq(rows, &t0.place, ty, cx),
+                // (G146: `&[u8]` and `&[u8; N]` against byte strings)
+                TyKind::Ref(_, i) if matches!(*self.s.tcx.kind(i), TyKind::Str | TyKind::Slice(_) | TyKind::Array(..)) => self.switch_eq(rows, &t0.place, ty, cx),
                 TyKind::Float(_) => self.switch_eq(rows, &t0.place, ty, cx),
                 TyKind::Slice(_) => self.switch_len(rows, &t0.place, cx),
                 _ => {
@@ -1194,7 +1196,20 @@ impl<'a> B<'a> {
             Some(Head::Str(s)) => {
                 let lit = self.c_str(&s);
                 let f = self.str_eq_fn();
-                self.call(f, alloc::vec![Operand::Copy(place.clone()), lit], span)
+                // G146: a `&[u8; N]` (unsized) or `&[u8]` place as the
+                // `&str` rs.str_eq takes
+                let mut op = Operand::Copy(place.clone());
+                if let TyKind::Ref(m, i) = *self.s.tcx.kind(ty) {
+                    if let TyKind::Array(el, _) = *self.s.tcx.kind(i) {
+                        let sl = self.ty(TyKind::Slice(el));
+                        let st = self.ty(TyKind::Ref(m, sl));
+                        op = Operand::Move(Place::local(self.rv_temp(Rvalue::Cast(CastKind::Unsize, op, st), st, span)));
+                    }
+                    if *self.s.tcx.kind(i) != TyKind::Str {
+                        op = Operand::Move(Place::local(self.rv_temp(Rvalue::Cast(CastKind::PtrToPtr, op, p.str_ref), p.str_ref, span)));
+                    }
+                }
+                self.call(f, alloc::vec![op, lit], span)
             }
             Some(Head::Float(f)) => {
                 let TyKind::Float(ft) = *self.s.tcx.kind(ty) else { return };

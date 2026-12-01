@@ -1,0 +1,7 @@
+[1, 2, 3, 4] 4
+[1, 9, 13, 4, 5]
+[1, 2, 3] true
+0x12ab [171, 18, 7, 8, 9, 10]
+a 2
+err TryFromSliceError(()) could not convert slice to array
+true

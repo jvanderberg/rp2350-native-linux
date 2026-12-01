@@ -68,6 +68,9 @@ pub enum Res {
     /// G82: an associated const read through its trait's declaration (a
     /// call, `margs` its arguments: mono picks the impl's).
     ConstFn(FnId),
+    /// G153: an impl's const parameter i as a value, a `usize`: built as
+    /// `size_of::<[u8; LENP + i]>()`, which mono's substitution sizes.
+    ConstParam(u32),
 }
 
 /// An adjustment applied to an expression's value: `derefs` derefs, then
@@ -372,6 +375,8 @@ impl Sema {
             if !self.closure_obligs.is_empty() {
                 self.check_closure_obligs(f);
             }
+            // (G199: or building its IR: its last expression)
+            self.overflow_err(file, ast.exprs.last().map_or(sp, |x| x.sp));
         }
         self.closure_obligs.clear();
         tables.trim();
@@ -380,6 +385,9 @@ impl Sema {
 
     /// `t: tr<args>` doesn't hold: E0277.
     pub fn unmet_bound(&mut self, file: FileId, sp: Sp, t: TyId, tr: u32, args: &[TyId]) {
+        if self.overflow_err(file, sp) {
+            return;
+        }
         let ts = self.ty_str(t);
         let m = if tr == self.display_trait {
             cat(&["`", &ts, "` doesn't implement `std::fmt::Display`"])
@@ -430,8 +438,9 @@ impl Sema {
         if !self.lazy.is_empty() {
             self.need_refs(&mut body);
         }
+        // (G199: not a body whose selections overflowed, E0275)
         #[cfg(debug_assertions)]
-        {
+        if !self.sel_overflow {
             if let Err(m) = crate::ir::validate::validate(&self.tcx, &body) {
                 let sym = self.tcx.func(body.func).symbol.clone();
                 let text = crate::ir::print::print_body(&self.tcx, &self.sy, &body);
@@ -657,6 +666,9 @@ impl<'a> Ck<'a> {
             }
             _ => {}
         }
+        // G181: a selection past select_depth's limit, here or above
+        let sp = self.ast.exprs.last().map_or(Sp::default(), |x| x.sp);
+        self.s.overflow_err(self.file, sp);
         // literal ranges (rustc's overflowing_literals, an error by default)
         let lits = core::mem::take(&mut self.lits);
         for e in lits {
@@ -1138,9 +1150,13 @@ impl<'a> Ck<'a> {
                 };
                 self.expr_coerce(x, el);
                 let usz = p.usize_;
-                let len = match self.s.eval_in(self.ast, n, self.scope, self.self_ty, self.file, usz) {
-                    Some(CVal::Int(v)) => v as u32,
-                    _ => 0,
+                // (G153: `[x; N]`, N an impl's const parameter: its marker)
+                let len = match self.s.const_param(self.ast, n, self.scope) {
+                    Some(i) => crate::ty::LENP + i,
+                    None => match self.s.eval_in(self.ast, n, self.scope, self.self_ty, self.file, usz) {
+                        Some(CVal::Int(v)) => v as u32,
+                        _ => 0,
+                    },
                 };
                 self.t.ty[n.index()] = usz;
                 self.mk(TyKind::Array(el, len))
@@ -1656,6 +1672,9 @@ impl<'a> Ck<'a> {
             }
             Def::Const(c) => {
                 self.t.res[e.index()] = Res::Const(c);
+                if self.s.consts[c.0 as usize].mutable && self.unsafe_depth == 0 {
+                    self.err(sp, "E0133", String::from("use of mutable static is unsafe and requires unsafe function or block"));
+                }
                 // make sure it evaluates (and reports) now
                 self.s.const_value(c);
                 self.s.consts[c.0 as usize].ty
@@ -1681,10 +1700,11 @@ impl<'a> Ck<'a> {
                 let p = self.s.p;
                 self.mk(TyKind::FnPtr(alloc::vec![p.i32_], p.never))
             }
-            // an impl's const parameter (plan 3.9: a length in types only)
+            // an impl's const parameter (plan 3.9), G153: its value, a usize
             Def::Prim(t) if matches!(self.kind_of(t), Some(TyKind::Param(_))) => {
-                self.s.unsupported(self.file, sp, "a const generic parameter as a value");
-                self.err_ty()
+                let Some(TyKind::Param(i)) = self.kind_of(t) else { return self.err_ty() };
+                self.t.res[e.index()] = Res::ConstParam(i);
+                self.s.p.usize_
             }
             Def::Mod(_) | Def::Adt(_) | Def::Prim(_) | Def::TyAlias(_) | Def::Trait(_) => {
                 self.err(sp, "E0423", String::from("expected value, found type or module"));
@@ -1922,11 +1942,15 @@ impl<'a> Ck<'a> {
         let tb = self.expr(b, Some(ta));
         // `&[T] == &[T; N]` (either way round): rustc's `PartialEq<[B; N]>
         // for [A]`; here, the array side unsized
+        // (G76: only when the other side is a reference too: `coerce`
+        // reports its mismatch, and `v == &s[..]` or `&s[..] == [1, 2]`
+        // is a std impl's, below)
         let mixed = matches!(op, AB::Eq | AB::Ne) && !self.unify(ta, tb) && {
             let (sa, sb) = (self.is_slice_ref(ta), self.is_slice_ref(tb));
-            if sa && !sb && self.coerce(b, tb, ta) {
+            let (ra, rb) = (matches!(self.kind_of(ta), Some(TyKind::Ref(..))), matches!(self.kind_of(tb), Some(TyKind::Ref(..))));
+            if sa && !sb && rb && self.coerce(b, tb, ta) {
                 true
-            } else if sb && !sa && self.coerce(a, ta, tb) {
+            } else if sb && !sa && ra && self.coerce(a, ta, tb) {
                 ta = tb;
                 true
             } else {
@@ -1982,12 +2006,14 @@ impl<'a> Ck<'a> {
         (ta, tb)
     }
 
-    /// `s == 0` with `impl PartialEq<i32> for S`: the right side still
-    /// inferred, the one user impl whose Self and Rhs may be `a` and `b`
+    /// `s == 0` with `impl PartialEq<i32> for S`: a side still inferred
+    /// (G76: the left one too, `&[1, 2][..] == v`, when its head is
+    /// known), the one user impl whose Self and Rhs may be `a` and `b`
     /// fixes it.
     fn cmp_cross(&mut self, tr: Option<u32>, a: TyId, b: TyId) -> bool {
         let Some(tr) = tr else { return false };
-        if !self.inf.has_vars(&self.s.tcx, b) {
+        let (va, vb) = (self.inf.has_vars(&self.s.tcx, a), self.inf.has_vars(&self.s.tcx, b));
+        if !vb && (!va || is_var(self.sh(a))) {
             return false;
         }
         let [i] = self.impls_for(tr, a, &[b])[..] else { return false };
@@ -3172,6 +3198,17 @@ impl<'a> Ck<'a> {
         self.err_ty()
     }
 
+    /// G155: `x?`'s value, the Ok (Some) type: still unknown (`Err("zero")?;`
+    /// as a statement), it is a diverging one, falling back to `()`, as
+    /// rustc's desugaring's `return` arm makes it.
+    fn try_ok(&mut self, t: TyId) -> TyId {
+        if super::infer::is_var(self.inf.shallow(t)) && self.inf.var_kind(self.inf.shallow(t)) == Some(VarKind::Gen) {
+            let d = self.inf.new_var(VarKind::Diverging);
+            self.unify(t, d);
+        }
+        t
+    }
+
     fn try_expr(&mut self, e: ExprId, x: ExprId) -> TyId {
         let t = self.expr(x, None);
         let lang = self.s.tcx.lang;
@@ -3185,7 +3222,7 @@ impl<'a> Ck<'a> {
                     let m = cat(&["the `?` operator can only be used on `Option`s in a function that returns `Option`, not `", &self.tys(ret), "`"]);
                     self.err(sp, "E0277", m);
                 }
-                args[0]
+                self.try_ok(args[0])
             }
             Some(TyKind::Adt(a, args)) if Some(a) == lang.result => {
                 let (v, f) = (self.inf.new_var(VarKind::Gen), self.inf.new_var(VarKind::Gen));
@@ -3199,7 +3236,7 @@ impl<'a> Ck<'a> {
                 } else {
                     self.try_err(sp, f, args[1]);
                 }
-                args[0]
+                self.try_ok(args[0])
             }
             _ => {
                 let m = cat(&["the `?` operator can only be applied to values of type `Option` or `Result`, not `", &self.tys(t), "`"]);
@@ -3600,7 +3637,14 @@ impl<'a> Ck<'a> {
             PatKind::Wild | PatKind::Rest | PatKind::Paren(_) | PatKind::Or(_) => false,
             PatKind::Ident { name, sub: None, by_ref: false, mutbl: ast::Mutability::Not } => self.ident_is_ctor(name).is_some(),
             PatKind::Ident { .. } => false,
-            PatKind::Lit(e) => !matches!(self.ast[e].kind, ExprKind::Lit(ast::Lit { kind: LitKind::Str, .. })) || self.str_lit_needs_peel(expected),
+            // G146: a byte string's type is a reference, so (rustc's
+            // AdjustMode::Pass for a literal of reference type) the
+            // scrutinee isn't peeled for one
+            PatKind::Lit(e) => match self.ast[e].kind {
+                ExprKind::Lit(ast::Lit { kind: LitKind::ByteStr, .. }) => false,
+                ExprKind::Lit(ast::Lit { kind: LitKind::Str, .. }) => self.str_lit_needs_peel(expected),
+                _ => true,
+            },
             _ => !is_refpat,
         };
         let mut t = expected;
@@ -3686,6 +3730,17 @@ impl<'a> Ck<'a> {
             }
             PatKind::Lit(e) => {
                 let lt = self.expr(e, Some(t));
+                // G146: rustc's check_pat_lit: a byte string is a `&[u8]`
+                // where the scrutinee is one (array patterns' rule), else
+                // its own `&[u8; N]`
+                if matches!(self.ast[e].kind, ExprKind::Lit(ast::Lit { kind: LitKind::ByteStr, .. })) {
+                    if let Some(el) = self.slice_ref_elem(t) {
+                        if !self.unify(el, self.s.p.u8_) {
+                            self.mismatch(sp, t, lt);
+                        }
+                        return;
+                    }
+                }
                 if !self.unify(lt, t) {
                     self.mismatch(sp, t, lt);
                 }
@@ -3817,6 +3872,17 @@ impl<'a> Ck<'a> {
             }
             PatKind::Macro(_) => self.s.unsupported(self.file, sp, "a macro in a pattern"),
             PatKind::Err => {}
+        }
+    }
+
+    /// `&[T]`'s T (G146: a byte string at a `&[_]` is a `&[u8]`).
+    fn slice_ref_elem(&self, t: TyId) -> Option<TyId> {
+        match self.kind_of(t) {
+            Some(TyKind::Ref(_, x)) => match self.kind_of(x) {
+                Some(TyKind::Slice(el)) => Some(el),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -4293,10 +4359,15 @@ impl<'a> Ck<'a> {
                     if self.inf.var_kind(st).is_some_and(|v| matches!(v, VarKind::Int | VarKind::Float)) {
                         let hits = self.impls_for(tr, st, &args);
                         if let [i] = self.unifying(hits, t, &args)[..] {
-                            if !matches!(self.s.tcx.kind(self.s.impls[i].self_ty), TyKind::Param(_)) {
-                                self.impl_at(i, t, &args);
-                                progress = true;
+                            let iv = self.impl_at(i, t, &args).0;
+                            // G193: a blanket impl (`impl<T, U: From<T>>
+                            // Into<U> for T`): its where-clauses decide
+                            // (`Option<u32>: From<{integer}>` gives u32)
+                            if matches!(self.s.tcx.kind(self.s.impls[i].self_ty), TyKind::Param(_)) {
+                                tried[k] = true;
+                                self.impl_bounds_at(i, &iv, &mut list, &mut tried);
                             }
+                            progress = true;
                         }
                     }
                     k += 1;
@@ -4384,17 +4455,23 @@ impl<'a> Ck<'a> {
                 }
                 if let [i] = hits[..] {
                     let iv = self.impl_at(i, t, &args).0;
-                    for b in self.s.impls[i].bounds.clone() {
-                        let a = b.args.iter().map(|&x| self.s.tcx.subst(x, &iv)).collect();
-                        list.push((self.s.tcx.subst(b.ty, &iv), b.tr, a));
-                        tried.push(false);
-                    }
+                    self.impl_bounds_at(i, &iv, &mut list, &mut tried);
                     progress = true;
                 }
             }
             if !progress {
                 break;
             }
+        }
+    }
+
+    /// Impl `i`'s where-clauses at `iv`, onto select_pending's list.
+    #[inline(never)]
+    fn impl_bounds_at(&mut self, i: usize, iv: &[TyId], list: &mut Vec<(TyId, u32, Vec<TyId>)>, tried: &mut Vec<bool>) {
+        for b in self.s.impls[i].bounds.clone() {
+            let a = b.args.iter().map(|&x| self.s.tcx.subst(x, iv)).collect();
+            list.push((self.s.tcx.subst(b.ty, iv), b.tr, a));
+            tried.push(false);
         }
     }
 
@@ -4630,8 +4707,9 @@ impl<'a> Ck<'a> {
         let segs: Vec<ast::PathSeg> = self.ast.list(pa.segs).to_vec();
         if let Some(qt) = pa.qself {
             // `<T as Trait>::item` (a one-segment trait path), `<T>::item`
+            // (G177: the trait's path may have modules, `<T as fmt::Display>`)
             let q = pa.qpos as usize;
-            if segs.len() != q + 1 || q > 1 {
+            if segs.len() != q + 1 {
                 return None;
             }
             let ty = self.s.resolve_ty(self.ast, qt, self.scope, self.self_ty, self.file, Some(&mut self.inf));
@@ -4640,17 +4718,18 @@ impl<'a> Ck<'a> {
                 let cands = self.trait_cands(ty, item.name);
                 return self.trait_item_value(e, ty, item, cands);
             }
-            let Some(Def::Trait(tr)) = self.s.lookup(self.scope, segs[0].name, Ns::Type) else { return None };
+            let ts = segs[q - 1];
+            let tr = self.s.trait_at(self.scope, &segs[..q])?;
             let Some(idx) = self.s.traits[tr as usize].items.iter().position(|x| x.name == item.name) else {
-                let m = cat(&["cannot find method or associated constant `", self.s.name(item.name), "` in trait `", self.s.name(segs[0].name), "`"]);
+                let m = cat(&["cannot find method or associated constant `", self.s.name(item.name), "` in trait `", self.s.name(ts.name), "`"]);
                 self.err(item.sp, "E0576", m);
                 return Some(self.err_ty());
             };
             let tg = self.s.traits[tr as usize].generics as usize;
             let defaults = self.s.traits[tr as usize].self_defaults;
             let declared = self.s.traits[tr as usize].declared as usize;
-            let given = match segs[0].args {
-                Some(ga) => self.angle_types_upto(ga, declared, segs[0].sp)?,
+            let given = match ts.args {
+                Some(ga) => self.angle_types_upto(ga, declared, ts.sp)?,
                 None => Vec::new(),
             };
             // missing trailing arguments: their `= Self` defaults (`<i32 as
@@ -4677,19 +4756,7 @@ impl<'a> Ck<'a> {
         }
         let (s0, s1) = (segs[n - 2], segs[n - 1]);
         // `m::S::from`, `std::io::Error::from`: the modules first (G31)
-        let mut sc = self.scope;
-        for (i, seg) in segs[..n - 2].iter().enumerate() {
-            let m = match seg.name {
-                sym::CRATE if i == 0 => ModId(0),
-                sym::SELF_LOWER if i == 0 => self.s.module_of(sc),
-                sym::SUPER => self.s.mods[self.s.module_of(sc).0 as usize].parent?,
-                x => match if i == 0 { self.s.lookup(sc, x, Ns::Type) } else { self.s.lookup_in(sc, x, Ns::Type) }? {
-                    Def::Mod(m) => m,
-                    _ => return None,
-                },
-            };
-            sc = self.s.mods[m.0 as usize].scope;
-        }
+        let sc = self.s.mod_scope(self.scope, &segs[..n - 2])?;
         let ty = if s0.name == sym::SELF_UPPER && n == 2 {
             self.self_ty?
         } else {
