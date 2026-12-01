@@ -1,0 +1,68 @@
+B 1
+B 2
+B 3
+[]
+C 1
+C 2
+C 3
+[]
+D 1
+D 2
+D 3
+[]
+E0 x
+E0 y
+["x", "y"]
+E1 x
+E1 y
+["y"]
+E2 x
+E2 y
+[]
+E3 x
+E3 y
+[]
+J 1
+J 2
+J 3
+[]
+rev 3
+rev 2
+rev 1
+[]
+sb 1
+sb 2
+sb 3
+[]
+ins 1
+ins 2
+ins 3
+[]
+fl 1
+fl 2
+fl 3
+[]
+zu 1
+zu 2
+zu 3
+[]
+st 1
+st 2
+st 3
+""
+N 1
+N 2
+N 3
+[]
+cnt 1
+cnt 2
+cnt 3
+0
+K 1
+K 2
+K 3
+[]
+cl 1
+cl 2
+cl 3
+[]
