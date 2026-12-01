@@ -187,6 +187,20 @@ From the 3.4 dyn import (batch 8), each with a known line:
 
 ## Borrowck's own
 
+- Regions related by a callee's bounds (G205, S and B): `.into()`,
+  `.try_into()` and any `fn conv<T, U: From<T>>(t: T) -> U` return a U
+  whose regions the signature doesn't tie to T's. rustc ties them through
+  the impl that proves the bound (`impl<'a> From<&'a str> for Tok<'a>`:
+  U's `'a` is T's), so `let t: Tok = s.as_str().into(); drop(s); use(t)`
+  is E0505 there and accepted here (`err_into_borrowing_from`,
+  `err_conv_bound_links_regions`, `err_into_reflexive_borrow`, and L's
+  `head.try_into()` to `&mut [u8; 4]` in l-slice-ref-e0506). A direct
+  `Tok::from(..)` is caught (its impl's own signature). A fix needs two
+  things: sema finding the impl that each of the callee's bounds selects at
+  the call, with the impl header's region slots (bounds and impls keep no
+  lifetimes today); and an IR form for "slot i of type argument m is slot
+  j of type argument n" at a call (AscribeCall's are signature lifetimes
+  only). That is a contract change and a new per-impl table. Misses only.
 - Format arguments (G194): rustc's `format_args!` borrows every argument
   until its call; rsc's write_fmt reads each argument's place when its
   piece is formatted and then FakeReads them all, so a loan an argument
