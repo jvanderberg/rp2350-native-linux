@@ -2237,10 +2237,6 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             o = self.m7_source(env, ctx, out, pad, t, k)
             return self.It("%s.chain(%s)" % (it.code, o.code), it.item, it.de and o.de, False, n + o.n)
         if c == "flat_map":
-            if not self.known_triggers and "..=" in it.code and ".zip(" in it.code:
-                # known bug G233: zip over a ..= source, then flat_map, folded: std-lite
-                # calls the longer side's next once more
-                return None
             pat, ps = self.m7_param(it.item, False, ctx, direct=it.direct)
             e, _ = self.m6_body("u32", env, ctx, 2, ps, mult=max(1, n), ret=False, focus=0.7)
             return self.It("%s.flat_map(|%s| 0u32..((%s) & 3))" % (it.code, pat, e), ("v", "u32"), it.de, False, n * 3)

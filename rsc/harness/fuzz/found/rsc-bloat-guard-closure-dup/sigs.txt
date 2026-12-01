@@ -1,1 +1,0 @@
-rsc-bloat|fn rs.fN over 6x its source

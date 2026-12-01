@@ -1,8 +1,0 @@
-class: rsc-bloat (G221: ~/.cache/rsc-share/fuzz-bloat)
-signature: fn rs.fN.lN over 6x its source
-seed: 27802164 --size 1.0 --drop 1 --clone --heap --m7 --dyn (gen.py of 40ef7e68)
-detail: rs.f6.l1: 4454 bytes of code, 518 of source (8.6x); 0.0 s, largest fn rs.f6.l1 4 KiB, 8 KiB of source
-time: read 0 ms; peak memory 0 KiB
-time: analysis 4 ms, borrowck 1 ms; peak memory 0 KiB
-time: codegen 3 ms; 83 functions (83 through the LIR), text 15146 bytes, object 23760 bytes; peak memory 0 KiB
-

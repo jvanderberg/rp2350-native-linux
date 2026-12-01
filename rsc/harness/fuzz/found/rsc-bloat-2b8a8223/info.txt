@@ -1,8 +1,0 @@
-class: rsc-bloat (G221: ~/.cache/rsc-share/fuzz-bloat)
-signature: fn rs.main over 64 KiB
-seed: 1041625 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv (gen.py of 48d33ca)
-detail: 0.1 s, largest fn rs.main 65 KiB, 15 KiB of source
-time: read 0 ms; peak memory 0 KiB
-time: analysis 9 ms, borrowck 2 ms; peak memory 0 KiB
-time: codegen 38 ms; 132 functions (132 through the LIR), text 73696 bytes, object 94412 bytes; peak memory 0 KiB
-

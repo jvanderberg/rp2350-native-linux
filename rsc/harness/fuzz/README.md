@@ -44,9 +44,9 @@ in gen.py: a wide char only as an escape (`wide-char-column`, won't fix
 for M6). assert!'s condition temporaries (G200), an Option of a
 negative-discriminant enum in registers (G202) and a skip past the end before an
 in-place collect (G206) are fixed by 2bd3bb28, 6e98d682 and 0730dd9a, lifted and
-retired. No `flat_map` after a `zip` in a chain with a `..=` range
-(`wrong-output-zip-flatmap-rangei`, G233: folded, std-lite calls the longer side's
-`next` once more). VecDeque by value (G111), zip-skip-intoiter (G123) and
+retired. A `flat_map` after a `zip` over a `..=` range, folded (G233, fixed by
+67b66754), lifted and retired; the rsc-bloat finds (G221: match guards lowered
+once per path, fixed by c56cd5b1) retired. VecDeque by value (G111), zip-skip-intoiter (G123) and
 skip-take-past-end (G130) are fixed by d4cd7ebe, lifted and retired.
 stepby-fold (G99) and
 rangei-count (G106) are fixed in b52272e4, lifted and retired: step_by after a
