@@ -773,12 +773,49 @@ impl<I: Iterator> IntoIterator for I {
     }
 }
 
-/// core's is over `I: Iterator + ?Sized`; this one needs `I: Sized` to
-/// pass on TrustedLen (`__rsc_spec`), and rsc has no unsized iterators.
-impl<I: Iterator> Iterator for &mut I {
+/// G132: what `&mut I` and `Box<I>` need of an iterator that may be a
+/// `dyn Iterator`: a sized one's own spec bits and try_fold, a dyn's
+/// defaults (nothing known; try_fold by `next`, which has a vtable slot).
+/// The blanket impl is for sized I only (S's G208), so the two don't meet.
+pub trait __RscSpecOf: Iterator {
+    fn __rsc_spec_of() -> u8;
+    fn __rsc_try_fold_of<B, F: FnMut(B, Self::Item) -> R, R: RscTry<B>>(&mut self, init: B, f: F) -> R;
+}
+
+impl<I: Iterator> __RscSpecOf for I {
+    fn __rsc_spec_of() -> u8 {
+        I::__rsc_spec()
+    }
+    fn __rsc_try_fold_of<B, F: FnMut(B, I::Item) -> R, R: RscTry<B>>(&mut self, init: B, f: F) -> R {
+        self.try_fold(init, f)
+    }
+}
+
+impl<'d, T> __RscSpecOf for dyn Iterator<Item = T> + 'd {
+    fn __rsc_spec_of() -> u8 {
+        0
+    }
+    /// Iterator::try_fold's default, by `next`.
+    fn __rsc_try_fold_of<B, F: FnMut(B, T) -> R, R: RscTry<B>>(&mut self, init: B, f: F) -> R {
+        let mut f = f;
+        let mut acc = init;
+        while let Some(x) = self.next() {
+            match f(acc, x).__rsc_branch() {
+                Result::Ok(b) => acc = b,
+                Result::Err(r) => return r,
+            }
+        }
+        R::__rsc_output(acc)
+    }
+}
+
+/// core's `impl<I: Iterator + ?Sized> Iterator for &mut I`, through
+/// G132's __RscSpecOf so `&mut dyn Iterator` works too; TrustedLen passes
+/// on for a sized I.
+impl<'a, I: __RscSpecOf + ?Sized> Iterator for &'a mut I {
     type Item = I::Item;
     fn __rsc_spec() -> u8 {
-        I::__rsc_spec() & 1
+        I::__rsc_spec_of() & 1
     }
     fn next(&mut self) -> Option<I::Item> {
         (**self).next()
@@ -790,13 +827,16 @@ impl<I: Iterator> Iterator for &mut I {
         (**self).nth(n)
     }
     fn try_fold<B, F: FnMut(B, I::Item) -> R, R: RscTry<B>>(&mut self, init: B, f: F) -> R {
-        (**self).try_fold(init, f)
+        (**self).__rsc_try_fold_of(init, f)
     }
     fn __rsc_advance_by(&mut self, n: usize) -> usize {
         (**self).__rsc_advance_by(n)
     }
+    /// By this impl's try_fold (`&mut self`: ok_fold of `self` itself
+    /// would call I's, a dyn's default).
     fn fold<B, F: FnMut(B, I::Item) -> B>(self, init: B, f: F) -> B {
-        ok_fold(self, init, f)
+        let mut me = self;
+        ok_fold(&mut me, init, f)
     }
 }
 
