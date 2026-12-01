@@ -245,10 +245,27 @@ impl<'a> From<Cow<'a, str>> for String {
         s.into_owned()
     }
 }
-// (alloc's From<&[T]>, From<Vec<T>> and From<&Vec<T>> for Cow<'a, [T]>,
-// and From<Cow<'a, [T]>> for Vec<T>, wait on S's G219: rsc normalizes
-// `<[T] as ToOwned>::Owned` with T a param to `()`. Cow<[u8]> and other
-// concrete slices work in user code.)
+// alloc's Cow<[T]> conversions (after S's G219).
+impl<'a, T: Clone> From<&'a [T]> for Cow<'a, [T]> {
+    fn from(s: &'a [T]) -> Cow<'a, [T]> {
+        Cow::Borrowed(s)
+    }
+}
+impl<'a, T: Clone> From<Vec<T>> for Cow<'a, [T]> {
+    fn from(v: Vec<T>) -> Cow<'a, [T]> {
+        Cow::Owned(v)
+    }
+}
+impl<'a, T: Clone> From<&'a Vec<T>> for Cow<'a, [T]> {
+    fn from(v: &'a Vec<T>) -> Cow<'a, [T]> {
+        Cow::Borrowed(v.as_slice())
+    }
+}
+impl<'a, T: Clone> From<Cow<'a, [T]>> for Vec<T> {
+    fn from(s: Cow<'a, [T]>) -> Vec<T> {
+        s.into_owned()
+    }
+}
 
 /// alloc's cow_add: an empty side is the other; a Borrowed left side
 /// becomes a String of exactly both lengths, then the right is pushed.

@@ -38,9 +38,16 @@ fn main() {
     println!("{} {}", s, s == "ab");
     let owned: String = String::from(s);
     println!("{} {}", owned, String::from('x'));
-    let v: Cow<[i32]> = Cow::Borrowed(&[1, 2, 3][..]);
+    let v: Cow<[i32]> = Cow::from(&[1, 2, 3][..]);
     let w: Vec<i32> = v.into_owned();
     println!("{:?}", w);
+    let base = vec![4u8, 5];
+    let mut b: Cow<[u8]> = Cow::from(&base);
+    println!("{} {:?}", matches!(b, Cow::Borrowed(_)), b);
+    b.to_mut().push(6);
+    let back: Vec<u8> = Vec::from(b);
+    let o: Cow<[u8]> = Cow::from(back.clone());
+    println!("{:?} {} {}", back, matches!(o, Cow::Owned(_)), base.len());
     let n = normalize(&["  x ", "y"]);
     let joined: Vec<&str> = n.iter().map(|c| c.as_ref()).collect();
     println!("{}", joined.join(","));

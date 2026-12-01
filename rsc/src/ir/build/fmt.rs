@@ -525,6 +525,14 @@ impl<'a> B<'a> {
                 let sr = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, place), p.str_ref, span);
                 self.fmt_str(&tgt, Operand::Move(Place::local(sr)), debug, span)
             }
+            // a bare `[T]` (`<[T] as Debug>::fmt`'s `*self`) as its fat
+            // `&[T]`: a thin pointer to it would lose the length, and its
+            // Debug fn would call itself
+            TyKind::Slice(_) => {
+                let rt = self.ty(TyKind::Ref(Mutbl::Not, ty));
+                let sr = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, place), rt, span);
+                return self.fmt_value(tgt, Place::local(sr), rt, debug, ret, span);
+            }
             // G135: core's text
             TyKind::Adt(a, _) if !debug && Some(a) == self.s.fmt_error => {
                 let (w, s) = scalar(self, &tgt);
