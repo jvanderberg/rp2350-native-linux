@@ -426,6 +426,27 @@ pub trait Iterator {
         }
     }
 
+    /// G138: core's rposition: `try_rfold` from `len()`, counting down,
+    /// the index from the front of the first match from the back.
+    fn rposition<P: FnMut(Self::Item) -> bool>(&mut self, predicate: P) -> Option<usize>
+    where
+        Self: Sized + ExactSizeIterator + DoubleEndedIterator,
+    {
+        let mut p = predicate;
+        let n = ExactSizeIterator::len(self);
+        let r: Result<usize, usize> = self.try_rfold(n, |i: usize, x: Self::Item| {
+            let i = i - 1;
+            if p(x) {
+                return Result::Err(i);
+            }
+            Result::Ok(i)
+        });
+        match r {
+            Result::Err(k) => Some(k),
+            Result::Ok(_) => None,
+        }
+    }
+
 
     /// The last of the greatest keys; `f` once per item, in order.
     fn max_by_key<B: Ord, F: FnMut(&Self::Item) -> B>(self, f: F) -> Option<Self::Item>
