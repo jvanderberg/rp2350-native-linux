@@ -2460,8 +2460,14 @@ impl<'a> Ck<'a> {
         to
     }
 
-    fn thin(&self, p: TyId) -> bool {
-        !matches!(self.kind_of(p), Some(TyKind::Str | TyKind::Slice(_)))
+    fn thin(&mut self, p: TyId) -> bool {
+        !self.unsized_ty(p)
+    }
+
+    /// G234: `t` unsized: str, a slice, a dyn, or a struct ending in one.
+    fn unsized_ty(&mut self, t: TyId) -> bool {
+        let t = self.sh(t);
+        self.s.tcx.unsized_tail(t).is_some()
     }
 
     fn args(&mut self, call: ExprId, params: &[TyId], args: &[ExprId], what: &str) {
@@ -3058,7 +3064,7 @@ impl<'a> Ck<'a> {
             // G151: an unsized receiver takes no by-value `self` (rustc's
             // implicit `Self: Sized`): `line[4..].into()` is `Into for &str`'s,
             // by the autoref below, not the blanket `Into for T` with T = str
-            let unsized_st = matches!(self.kind_of(st), Some(TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..)));
+            let unsized_st = self.unsized_ty(st);
             if unsized_st {
                 cands.retain(|c| self.s.traits[c.0 as usize].items[c.1 as usize].self_kind != SelfKind::Value);
             }
