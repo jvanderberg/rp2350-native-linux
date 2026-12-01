@@ -1372,6 +1372,15 @@ impl<'c, 't> Fx<'c, 't> {
                 self.add_imm(R1, R1, -((from + to) as i32));
                 Ok(())
             }
+            // G234: the unsized last field of an unsized struct
+            Some((&Proj::Field(f), pre)) => {
+                let pre = Place { local: q.local, proj: pre.to_vec() };
+                self.slice_parts(&pre)?;
+                let pt = self.place_ty(&pre)?;
+                let off = self.cx.field_off(pt, None, f)?;
+                self.add_imm(R0, R0, off as i32);
+                Ok(())
+            }
             _ => Err(err("unsized place: not a deref or subslice")),
         }
     }
@@ -1383,7 +1392,7 @@ impl<'c, 't> Fx<'c, 't> {
             self.a.mov32(ANY, rd, n);
             return Ok(());
         }
-        if let Some((Proj::Subslice { .. }, _)) = q.proj.split_last() {
+        if let Some((Proj::Subslice { .. } | Proj::Field(_), _)) = q.proj.split_last() {
             self.slice_parts(q)?;
             self.mov(rd, R1);
             return Ok(());

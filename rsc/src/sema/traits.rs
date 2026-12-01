@@ -510,9 +510,9 @@ impl Sema {
     /// G208: impl `i` is for a bare parameter not written `?Sized` and
     /// `ty` is a dyn: rustc's implicit `Sized` bound, so it doesn't apply
     /// (`impl<I: It> Tr for I` beside `impl<T> Tr for dyn It<Item = T>`).
-    fn sized_self(&self, i: usize, ty: TyId) -> bool {
-        // (G219: a slice and str too)
-        matches!(self.tcx.kind(ty), TyKind::Dyn(..) | TyKind::Slice(_) | TyKind::Str) && matches!(*self.tcx.kind(self.impls.self_ty(i)), TyKind::Param(k) if k >= 64 || self.impls[i].unsized_ok & (1u64 << k) == 0)
+    fn sized_self(&mut self, i: usize, ty: TyId) -> bool {
+        // (G219: a slice and str too; G234: a struct ending in one)
+        self.tcx.unsized_tail(ty).is_some() && matches!(*self.tcx.kind(self.impls.self_ty(i)), TyKind::Param(k) if k >= 64 || self.impls[i].unsized_ok & (1u64 << k) == 0)
     }
 
     /// Whether `tr` has compiler-known impls (beside any written).

@@ -864,6 +864,28 @@ impl Tcx {
         let t = self.adts[a.0 as usize].variants[variant as usize].fields[field as usize].ty;
         self.subst(t, args)
     }
+    /// The unsized type `t` ends in, if it is unsized: `t` itself for str, a
+    /// slice or a dyn; a struct's last field's, recursively (G234:
+    /// `struct Path { inner: OsStr }`, and `&Path` a fat pointer). None for
+    /// an inference variable.
+    pub fn unsized_tail(&mut self, t: TyId) -> Option<TyId> {
+        if crate::sema::infer::is_var(t) {
+            return None;
+        }
+        match *self.kind(t) {
+            TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..) => Some(t),
+            TyKind::Adt(a, _) if self.adt(a).kind == AdtKind::Struct => {
+                let f = self.adt(a).variants.first()?.fields.last()?.ty;
+                if !matches!(self.kind(f), TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..) | TyKind::Adt(..) | TyKind::Param(_)) {
+                    return None;
+                }
+                let TyKind::Adt(_, xs) = self.kind(t) else { return None };
+                let f = self.subst(f, &xs.clone());
+                self.unsized_tail(f)
+            }
+            _ => None,
+        }
+    }
     /// Whether values of `t` are copied rather than moved. `Param` is not
     /// Copy (until M5's bounds say otherwise); `str` and slices are unsized
     /// and never values.
