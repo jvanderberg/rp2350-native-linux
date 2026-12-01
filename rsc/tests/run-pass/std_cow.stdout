@@ -1,0 +1,9 @@
+"plain text" 10 borrowed: true
+"tab.here" 8 borrowed: false
+"..ok" 4 borrowed: false
+hello, world true
+ab true
+ab x
+[1, 2, 3]
+alpha,beta,gamma,x,y
+to_owned 5

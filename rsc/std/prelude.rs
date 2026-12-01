@@ -1,6 +1,7 @@
 //! What every crate sees without a `use` (with the compiler's own:
 //! primitives, `Copy`, `Sized`, the built-in macros).
 
+pub use super::borrow::ToOwned;
 pub use super::boxed::Box;
 pub use super::convert::{AsMut, AsRef, TryFrom, TryInto};
 pub use super::iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator};
