@@ -25,9 +25,13 @@ librsrt.a, from `rsc/harness/pack-board.sh`).
   Built with rustc on the Mac, mc-rs writes exactly the same bytes to the
   terminal as the C mc (106,761 bytes for one script, 53,433 for another)
   and leaves the same files behind.
-- **On the board**, built there by rsc: the same script over `ssh -tt`
-  gives the same screen as the board's C mc at every step, and the same
-  files.
+- **On the board**, built there by rsc: the same scripts over `ssh -tt`
+  give byte-for-byte the same terminal output as the C mc built there by
+  tcc, and the same files.
+
+The board build takes 39.5 s and about 3.2 MB (whole crate; rsc has no
+separate compilation for user crates), so start it when `/proc/atrans`
+shows at least 2860 KiB largest free. GAPS.md has the figures.
 
 ## Source layout
 
