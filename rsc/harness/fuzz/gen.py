@@ -5708,7 +5708,13 @@ fn cg_first<T: Copy, const N: usize>(a: [T; N]) -> Option<(T, T)> {
         if not op:
             return None
         if c == "assert":
-            return ["%sassert!(%s%s);" % (pad, cnd, self.pick(["", ', "assertion %d"' % self.r.randint(0, 99)]))]
+            msg = self.pick(["", ', "assertion %d"' % self.r.randint(0, 99)])
+            if not self.known_triggers and re.search(r"\b[DH]\d+ \{|Tk|String|vec!|Box::new|\.clone\(\)|dup\(|to_string", cnd):
+                # known bug G200: rsc drops assert!'s condition temporaries after the
+                # panic (rustc: before, as an if's); a Drop value may be one
+                a = ctx.fresh("as")
+                return ["%slet %s: bool = %s;" % (pad, a, cnd), "%sassert!(%s%s);" % (pad, a, msg)]
+            return ["%sassert!(%s%s);" % (pad, cnd, msg)]
         if c == "panic":
             return ["%sif %s {" % (pad, cnd), "%s    panic!(\"boom %d\");" % (pad, self.r.randint(0, 99)), "%s}" % pad]
         return ["%sif %s {" % (pad, cnd), "%s    unreachable!();" % pad, "%s}" % pad]

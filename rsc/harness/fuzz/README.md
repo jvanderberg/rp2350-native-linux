@@ -41,7 +41,9 @@ type that reaches a hand PartialEq with its own `ne` through a tuple
 for-projection, adapter-item, copied-adapter, filtermap-map, from-run,
 euclid-track-caller and zip-extra-next are fixed and retired. Still gated
 in gen.py: a wide char only as an escape (`wide-char-column`, won't fix
-for M6). VecDeque by value (G111), zip-skip-intoiter (G123) and
+for M6), and an `assert!` whose condition may build a Drop value is
+hoisted into `let asN: bool = ..;` (`wrong-output-assert-cond-temps`, G200: rsc
+drops the condition's temporaries after the panic, rustc before). VecDeque by value (G111), zip-skip-intoiter (G123) and
 skip-take-past-end (G130) are fixed by d4cd7ebe, lifted and retired.
 stepby-fold (G99) and
 rangei-count (G106) are fixed in b52272e4, lifted and retired: step_by after a
