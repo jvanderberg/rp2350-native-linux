@@ -516,6 +516,9 @@ impl Sema {
                 (info.derive_ord, ord, [eq, pord]),
                 (info.derive_default.is_some(), self.default_trait, [None, None]),
                 (info.derive_hash, self.hash_lang[0], [None, None]),
+                // G184: Debug's fields too (fmt_builtin takes a derived
+                // Debug at its arguments)
+                (info.derive_debug, Some(self.debug_trait), [None, None]),
             ];
             let want: Vec<(u32, [Option<u32>; 2])> = list.iter().filter_map(|&(on, tr, sup)| if on { tr.map(|t| (t, sup)) } else { None }).collect();
             if want.is_empty() {
@@ -556,7 +559,10 @@ impl Sema {
                 }
                 for &ft in fts.iter() {
                     let fa = self.rhs_self(tr, ft);
-                    if self.select(ft, tr, &fa, &env, copy).is_some() {
+                    // (G184: Debug only at this crate's own types: std's
+                    // have it in rustc, not all in std-lite: raw and fn
+                    // pointers, Chars, PhantomData's type_name)
+                    if self.select(ft, tr, &fa, &env, copy).is_some() || tr == self.debug_trait && !self.local_head(ft, a0) {
                         continue;
                     }
                     if Some(tr) == peq {
@@ -572,6 +578,18 @@ impl Sema {
         }
     }
 
+    /// Whether `t` is, through references, arrays, slices, tuples and
+    /// boxes, an ADT of this crate (from `a0`).
+    fn local_head(&self, t: TyId, a0: usize) -> bool {
+        match self.kind(t) {
+            TyKind::Ref(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => self.local_head(*x, a0),
+            TyKind::Tuple(ts) => ts.iter().any(|&x| self.local_head(x, a0)),
+            TyKind::Adt(b, xs) if Some(*b) == self.lang_box => self.local_head(xs[0], a0),
+            TyKind::Adt(b, _) => b.0 as usize >= a0 && !self.is_std_file(self.tcx.adts[b.0 as usize].file),
+            _ => false,
+        }
+    }
+
     /// A comparison trait's `Rhs = Self` argument (`[t]`), else none.
     fn rhs_self(&self, tr: u32, t: TyId) -> Vec<TyId> {
         if self.traits[tr as usize].generics == 1 { alloc::vec![t] } else { Vec::new() }
@@ -582,6 +600,9 @@ impl Sema {
         let ts = self.ty_str(t);
         if Some(tr) == self.peq_trait || Some(tr) == self.pord_trait {
             return cat(&["can't compare `", &ts, "` with `", &ts, "`"]);
+        }
+        if tr == self.debug_trait {
+            return cat(&["`", &ts, "` doesn't implement `Debug`"]);
         }
         cat(&["the trait bound `", &ts, ": ", self.sy.str(self.traits[tr as usize].name), "` is not satisfied"])
     }
