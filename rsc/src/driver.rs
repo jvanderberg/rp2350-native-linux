@@ -565,6 +565,9 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
         cg_err: None,
         cg_us: 0,
         spill: Vec::new(),
+        spill_file: None,
+        spill_lens: Vec::new(),
+        out: opts.output.unwrap_or(input),
         blob: Vec::new(),
         bc_diags: Vec::new(),
         bc_errors: 0,
@@ -578,7 +581,7 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
         rmeta: lib.then(|| crate::meta::RmetaWriter::new(crate::meta::rmeta::STD)),
     };
     let krate = crate::sema::analyze_with_std(input, src, sopts, std, &mut diags, &mut front);
-    let Front { sys, ir_text, mut session, mut cg_err, mut cg_us, spill, bc_diags, bc_errors, bc_us, loaded, files, .. } = front;
+    let Front { sys, ir_text, mut session, mut cg_err, mut cg_us, spill, spill_file, spill_lens, bc_diags, bc_errors, bc_us, loaded, files, .. } = front;
     let t1 = sys.now_us();
     let srcs = DiagFiles { input, root: &keep, loaded: &loaded, files: &files };
     print_diags(sys, &srcs, &diags);
@@ -598,17 +601,36 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
         return None;
     }
     // codegen, analysis's tables gone (G190): the bodies in the order they
-    // came, each chunk of the spill freed once lowered
+    // came, the scratch file's chunks first (read back into one buffer),
+    // each chunk of the spill freed once lowered
     if let Some(s) = &mut session {
         let t0 = sys.now_us();
-        for chunk in spill {
-            let mut rd = crate::meta::leb::Rd::new(&chunk);
+        let mut lower = |chunk: &[u8], cg_err: &mut Option<String>| {
+            let mut rd = crate::meta::leb::Rd::new(chunk);
             while cg_err.is_none() && !rd.at_end() {
                 let r = rd.bytes().and_then(|b| crate::meta::decode_body(b, &Default::default())).map_err(|e| String::from(e.msg())).and_then(|b| s.add_body(&mut krate.tcx, &b, &[&keep]));
                 if let Err(e) = r {
-                    cg_err = Some(e);
+                    *cg_err = Some(e);
                 }
             }
+        };
+        if let Some(mut f) = spill_file {
+            let (mut buf, mut off) = (Vec::new(), 0);
+            for n in spill_lens {
+                buf.resize(n as usize, 0);
+                if let Err(e) = f.read_at(off, &mut buf) {
+                    cg_err.get_or_insert_with(|| {
+                        let mut m = String::from("cannot read the scratch file: ");
+                        m.push_str(errno_text(e));
+                        m
+                    });
+                }
+                off += n as u64;
+                lower(&buf, &mut cg_err);
+            }
+        }
+        for chunk in spill {
+            lower(&chunk, &mut cg_err);
         }
         cg_us += sys.now_us() - t0;
     }
@@ -632,7 +654,7 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
 }
 
 /// The size of a chunk of `Front::spill`.
-const SPILL_CHUNK: usize = 32 * 1024;
+const SPILL_CHUNK: usize = 8 * 1024;
 
 /// The driver's `BodySink`.
 struct Front<'a> {
@@ -646,8 +668,17 @@ struct Front<'a> {
     cg_us: u64,
     /// The bodies for `session`, encoded (meta::encode_body, length first)
     /// as analysis hands them over, in chunks of about SPILL_CHUNK: they
-    /// are lowered once analysis is done and its tables are freed.
+    /// are lowered once analysis is done and its tables are freed. Each
+    /// full chunk goes to a scratch file where the system has one (G216:
+    /// std_btree's 162 KB held from analysis through codegen); `spill`
+    /// then holds the one being filled, and chunks after a failed write.
     spill: Vec<Vec<u8>>,
+    spill_file: Option<alloc::boxed::Box<dyn crate::sys::FileAt>>,
+    /// The lengths of the chunks in `spill_file`, in order.
+    spill_lens: Vec<u32>,
+    /// The output (or the input): its directory is the scratch space's
+    /// last choice ([`scratch_dir`]).
+    out: &'a str,
     blob: Vec<u8>,
     /// Borrowck's diagnostics, printed after analysis's.
     bc_diags: Vec<crate::diag::Diag>,
@@ -735,7 +766,7 @@ impl crate::sema::BodySink for Front<'_> {
             crate::meta::encode_body(&body, &mut self.blob);
             drop(body);
             let n = self.blob.len() + 5;
-            if self.spill.last().is_none_or(|c| c.len() + n > c.capacity()) {
+            if self.spill.last().is_none_or(|c| c.len() + n > c.capacity()) && !self.spill_out(n) {
                 self.spill.push(Vec::with_capacity(n.max(SPILL_CHUNK)));
             }
             if let Some(c) = self.spill.last_mut() {
@@ -757,6 +788,31 @@ impl crate::sema::BodySink for Front<'_> {
         self.failed = true;
         self.session = None;
         self.spill = Vec::new();
+        self.spill_file = None;
+    }
+}
+
+impl Front<'_> {
+    /// The full chunk being filled (the only one in memory) to the scratch
+    /// file, its buffer emptied for `n` more bytes; false: it stays (no
+    /// scratch file, a failed write, or chunks in memory already).
+    fn spill_out(&mut self, n: usize) -> bool {
+        let [c] = &mut self.spill[..] else { return false };
+        if self.spill_file.is_none() {
+            let d = scratch_dir(self.sys, self.out);
+            match self.sys.scratch_file(&d) {
+                Ok(f) => self.spill_file = Some(f),
+                // (no file is tried again: `spill` grows past one chunk)
+                Err(_) => return false,
+            }
+        }
+        if self.spill_file.as_mut().is_none_or(|f| f.append(c).is_err()) {
+            return false;
+        }
+        self.spill_lens.push(c.len() as u32);
+        c.clear();
+        c.reserve(n);
+        true
     }
 }
 
