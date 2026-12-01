@@ -4534,6 +4534,7 @@ impl<'a> Ck<'a> {
                 if known && args.first().is_some_and(|&a| is_var(self.sh(a))) {
                     continue;
                 }
+                let hits = self.may_apply(hits, t, &args);
                 if let [i] = hits[..] {
                     let iv = self.impl_at(i, t, &args).0;
                     self.impl_bounds_at(i, &iv, &mut list, &mut tried);
@@ -4544,6 +4545,60 @@ impl<'a> Ck<'a> {
                 break;
             }
         }
+    }
+
+    /// G218: of several `hits`, those whose where-clauses may hold at `t`
+    /// and `args`, two levels down (rustc's winnowing by evaluation): at
+    /// `[u8; 0]: TryFrom<Vec<_>>`, TryFrom's blanket `U: Into<T>` needs
+    /// `[u8; 0]: From<Vec<_>>`, which nothing gives, so Vec's impl decides.
+    #[inline(never)]
+    fn may_apply(&mut self, hits: Vec<usize>, t: TyId, args: &[TyId]) -> Vec<usize> {
+        if hits.len() < 2 {
+            return hits;
+        }
+        let mut v = hits.clone();
+        v.retain(|&i| self.impl_may_hold(i, t, args, 2));
+        if v.is_empty() { hits } else { v }
+    }
+
+    /// Whether impl `i` unifies with `t` and `args` and (`d` > 0) its
+    /// where-clauses may hold there; nothing stays bound.
+    fn impl_may_hold(&mut self, i: usize, t: TyId, args: &[TyId], d: u32) -> bool {
+        let saved = self.inf.snapshot();
+        let (iv, _, mut ok) = self.impl_at(i, t, args);
+        if ok && d > 0 {
+            for b in self.s.impls[i].bounds.clone() {
+                let bt = self.s.tcx.subst(b.ty, &iv);
+                let ba: Vec<TyId> = b.args.iter().map(|&x| self.s.tcx.subst(x, &iv)).collect();
+                if !self.oblig_may_hold(bt, b.tr, &ba, d - 1) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        self.inf.rollback(saved);
+        self.inf.release();
+        ok
+    }
+
+    /// Whether `t: tr<args>` may hold: not known yet, a builtin or a bound
+    /// may give it, or an impl may (`impl_may_hold` at `d`).
+    fn oblig_may_hold(&mut self, t: TyId, tr: u32, args: &[TyId], d: u32) -> bool {
+        let st = self.sh(t);
+        if is_var(st) {
+            return true;
+        }
+        // (From's: only the lossless scalar ones, an array into a collection)
+        let known = if Some(tr) == self.s.from_trait {
+            matches!(self.kind_of(st), Some(TyKind::Int(_) | TyKind::Float(_) | TyKind::Char)) || self.s.from_array_elem(st).is_some()
+        } else {
+            self.s.compiler_known(tr)
+        };
+        if known || self.env.iter().any(|e| e.tr == tr) || matches!(self.kind_of(st), Some(TyKind::Dyn(..) | TyKind::Param(_) | TyKind::Closure(..))) {
+            return true;
+        }
+        let hits = self.impls_for(tr, st, args);
+        hits.into_iter().any(|j| self.impl_may_hold(j, st, args, d))
     }
 
     /// Impl `i`'s where-clauses at `iv`, onto select_pending's list.

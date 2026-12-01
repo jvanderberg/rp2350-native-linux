@@ -3020,3 +3020,12 @@ fn clone_pending_closure() {
     let ok = "fn main() { let s = String::from(\"a\"); let f = move || s.len(); let g = f.clone(); let _ = f() + g(); let v = [1usize]; let w = vec![2usize]; let _ = v.iter().map(move |x| x + w[0]).clone(); }";
     assert!(codes(ok).is_empty(), "{:?}", codes(ok));
 }
+
+/// G218: of several impls that unify, those whose where-clauses may hold
+/// (two levels): TryFrom's blanket `U: Into<T>` can't at `[u8; 0]:
+/// TryFrom<Vec<_>>`, so Vec's impl decides the element type.
+#[test]
+fn winnow_by_where_clauses() {
+    let ok = "use std::convert::{TryFrom, TryInto};\nfn main() { let _e: [u8; 0] = Vec::new().try_into().unwrap(); let _f: [u16; 2] = Vec::from([1, 2]).try_into().unwrap(); let _g = <[u16; 1]>::try_from(Vec::new()); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+}

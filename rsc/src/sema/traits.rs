@@ -514,6 +514,11 @@ impl Sema {
         matches!(self.tcx.kind(ty), TyKind::Dyn(..)) && matches!(*self.tcx.kind(self.impls.self_ty(i)), TyKind::Param(k) if k >= 64 || self.impls[i].unsized_ok & (1u64 << k) == 0)
     }
 
+    /// Whether `tr` has compiler-known impls (beside any written).
+    pub fn compiler_known(&self, tr: u32) -> bool {
+        self.fn_kind(tr).is_some() || self.traits[tr as usize].fmt.is_some() || self.is_cmp_trait(tr) || self.op_k(tr).is_some() || [self.clone_trait, self.default_trait, self.from_trait, self.iter_lang[2], self.hash_lang[0]].contains(&Some(tr))
+    }
+
     pub fn impl_fails_at(&mut self, i: usize, ty: TyId, args: &[Option<TyId>], env: &[Bound], copy: u64) -> bool {
         if self.sized_self(i, ty) {
             return true;
@@ -543,7 +548,7 @@ impl Sema {
                 // (a bare parameter may be anything; `Option<T>` only what
                 // an impl's header or a bound gives: G121, a body's own
                 // parameters unify with any type in `overlap`)
-                if matches!(self.tcx.kind(bt), TyKind::Param(_)) || env.iter().any(|e| e.ty == bt && e.tr == b.tr) || self.fn_kind(b.tr).is_some() || self.traits[b.tr as usize].fmt.is_some() || self.is_cmp_trait(b.tr) || self.op_k(b.tr).is_some() || [self.clone_trait, self.default_trait, self.from_trait, self.iter_lang[2], self.hash_lang[0]].contains(&Some(b.tr)) {
+                if matches!(self.tcx.kind(bt), TyKind::Param(_)) || env.iter().any(|e| e.ty == bt && e.tr == b.tr) || self.compiler_known(b.tr) {
                     continue;
                 }
                 let mut ys = alloc::vec![bt];
