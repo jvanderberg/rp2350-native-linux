@@ -1,18 +1,18 @@
 seed 42 tellers 3 customers 400 (734 events)
 first arrivals: [6.609s, 9.904s, 12.936s, 28.123s]
-3000.000s doors close, 8 waiting
+    3000s doors close, 8 waiting
 3010.547s customer 333 turned away
 3034.268s customer 334 turned away
 3040.086s customer 335 turned away
 served 333 of 400 (67 turned away), finished at 3686.166s
-mean wait 15.732s, longest 92.044s, max queue 11
+mean wait 15.7s, longest 92.044s, max queue 11
 total wait 5238927000000 ns = 1.455 h
-teller 0: 115 served, busy 2758.459s (74.8%)
-teller 1: 108 served, busy 2619.376s (71.1%)
-teller 2: 110 served, busy 2532.366s (68.7%)
+teller 0: 115 served, busy  2758.5s (74.8%)
+teller 1: 108 served, busy  2619.4s (71.1%)
+teller 2: 110 served, busy  2532.4s (68.7%)
     0-29     267 ########################################
    30-59      56 #########
    60-89       9 ##
    90-119      1 #
 rms wait 23990 ms over 333
-rng check [915, 164, 151], 64
+rng check [915, 164, 151], 128
