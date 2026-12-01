@@ -371,6 +371,11 @@ impl<T> Vec<T> {
     pub fn as_mut_ptr(&mut self) -> *mut T {
         self.ptr
     }
+
+    /// G170: std's; the caller has initialized the first `new_len`.
+    pub unsafe fn set_len(&mut self, new_len: usize) {
+        self.len = new_len;
+    }
 }
 
 impl<T> Deref for Vec<T> {

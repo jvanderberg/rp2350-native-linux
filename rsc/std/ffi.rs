@@ -62,6 +62,16 @@ impl OsString {
     }
 
     #[doc(hidden)]
+    pub fn __from_vec(inner: Vec<u8>) -> OsString {
+        OsString { inner }
+    }
+
+    #[doc(hidden)]
+    pub fn __bytes(&self) -> &[u8] {
+        self.inner.as_slice()
+    }
+
+    #[doc(hidden)]
     pub fn __from_bytes(b: &[u8]) -> OsString {
         let mut inner = Vec::with_capacity(b.len());
         inner.extend_from_slice(b);
