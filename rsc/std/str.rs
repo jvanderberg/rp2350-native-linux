@@ -1272,6 +1272,7 @@ pub trait CharExt: Sized {
     fn to_ascii_uppercase(&self) -> char;
     fn to_ascii_lowercase(&self) -> char;
     fn len_utf8(self) -> usize;
+    fn encode_utf8(self, dst: &mut [u8]) -> &mut str;
     fn from_digit(num: u32, radix: u32) -> Option<char>;
     fn from_u32(i: u32) -> Option<char>;
     fn to_lowercase(self) -> ToLowercase;
@@ -1846,6 +1847,19 @@ impl CharExt for char {
     fn len_utf8(self) -> usize {
         let c = self as u32;
         if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+
+    /// G227: core's, its panic message (at std-lite's location) for a
+    /// buffer too short.
+    fn encode_utf8(self, dst: &mut [u8]) -> &mut str {
+        let mut b = [0u8; 4];
+        let n = super::string::encode_utf8(self as u32, &mut b);
+        if dst.len() < n {
+            panic!("encode_utf8: need {} bytes to encode U+{:04X} but buffer has just {}", n, self as u32, dst.len());
+        }
+        let d = &mut dst[..n];
+        d.copy_from_slice(&b[..n]);
+        unsafe { &mut *(d as *mut [u8] as *mut str) }
     }
 
     /// G41: a scalar value (below the surrogates, or above them to
