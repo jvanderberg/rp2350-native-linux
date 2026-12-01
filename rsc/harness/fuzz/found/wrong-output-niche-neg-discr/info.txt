@@ -1,0 +1,10 @@
+class: wrong-output (G202: Option<K> of negative discriminants in LIR registers reads None as Some; min2.rs is seed 21801273, through `?`; ~/.cache/rsc-share/fuzz-niche-neg-discr)
+signature: fN -> VN / fN -> VN
+seed: 21800582 --size 1.0 --drop 1 --clone --heap --m7 --dyn (gen.py of ebde5c36)
+detail: line 1: want 'f3 -> V2', got 'f3 -> V0'
+--- oracle (class=0)
+f3 -> V2
+
+--- rsc (class=0)
+f3 -> V0
+

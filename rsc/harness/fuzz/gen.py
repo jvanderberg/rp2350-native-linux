@@ -409,7 +409,10 @@ class Gen:
             cur = -1
             for j in range(self.r.randint(1, 6)):
                 if self.chance(0.4):
-                    cur = self.r.randint(-300, 300) if cur == -1 and j == 0 else cur + self.r.randint(1, 1000)
+                    # known bug G202: an Option<K> of negative discriminants in registers
+                    # (the LIR) matches None as Some: K's start at 0 or above
+                    lo = -300 if self.known_triggers else 0
+                    cur = self.r.randint(lo, 300) if cur == -1 and j == 0 else cur + self.r.randint(1, 1000)
                     ds.append(cur)
                 else:
                     cur += 1
@@ -1965,7 +1968,10 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         h = ctx.fresh("h")
         out = ["%slet %s = Holder { f: %s|%s: %s| %s, n: %du32 };" % (pad, h, "move " if mv else "", p, self.p.rs(a), body,
                                                                      self.r.randint(0, 99))]
+        # the closure may borrow a Drop local: no moves while it lives (seed 21801172: E0505)
+        ctx.no_move += 1
         x, y = self.expr(a, env, ctx, 2, True)[0], self.expr(a, env, ctx, 2, True)[0]
+        ctx.no_move -= 1
         run = "%s.run(%s)" % (h, x)
         if self.chance(0.3):
             v = ctx.fresh("r")
@@ -1986,7 +1992,9 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         k1, k2 = ctx.fresh("cl"), ctx.fresh("cl")
         out = ["%slet %s = %s|%s: %s| %s;" % (pad, k1, "move " if mv else "", p, self.p.rs(a), body),
                "%slet %s = %s;" % (pad, k2, k1)]
+        ctx.no_move += 1  # (as m6_holder's)
         x, y = self.expr(a, env, ctx, 2, True)[0], self.expr(a, env, ctx, 2, True)[0]
+        ctx.no_move -= 1
         out.append('%sprintln!("%s copy {:?} {:?}", %s(%s), %s(%s));' % (pad, fname, k2, x, k1, y))
         return out
 
@@ -5708,7 +5716,13 @@ fn cg_first<T: Copy, const N: usize>(a: [T; N]) -> Option<(T, T)> {
         if not op:
             return None
         if c == "assert":
-            return ["%sassert!(%s%s);" % (pad, cnd, self.pick(["", ', "assertion %d"' % self.r.randint(0, 99)]))]
+            msg = self.pick(["", ', "assertion %d"' % self.r.randint(0, 99)])
+            if not self.known_triggers and re.search(r"\b[DH]\d+ \{|Tk|String|vec!|Box::new|\.clone\(\)|dup\(|to_string", cnd):
+                # known bug G200: rsc drops assert!'s condition temporaries after the
+                # panic (rustc: before, as an if's); a Drop value may be one
+                a = ctx.fresh("as")
+                return ["%slet %s: bool = %s;" % (pad, a, cnd), "%sassert!(%s%s);" % (pad, a, msg)]
+            return ["%sassert!(%s%s);" % (pad, cnd, msg)]
         if c == "panic":
             return ["%sif %s {" % (pad, cnd), "%s    panic!(\"boom %d\");" % (pad, self.r.randint(0, 99)), "%s}" % pad]
         return ["%sif %s {" % (pad, cnd), "%s    unreachable!();" % pad, "%s}" % pad]
