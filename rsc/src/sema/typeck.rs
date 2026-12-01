@@ -2088,14 +2088,17 @@ impl<'a> Ck<'a> {
         if hits.len() < 2 {
             return hits;
         }
-        let saved = self.inf.clone();
+        // each impl tried, then its bindings undone (no copy of the
+        // body's variables per try)
+        let saved = self.inf.snapshot();
         let mut out = Vec::new();
         for i in hits {
             if self.impl_at(i, t, args).2 {
                 out.push(i);
             }
-            self.inf = saved.clone();
+            self.inf.rollback(saved);
         }
+        self.inf.release();
         out
     }
 
