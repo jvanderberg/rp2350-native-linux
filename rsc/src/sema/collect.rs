@@ -1249,9 +1249,11 @@ impl Sema {
         let path = ast[p];
         let segs = ast.list(path.segs);
         let psp = ast.path_sp(p);
+        let qp = path.qpos as usize;
         let (owner, tr, name) = match (path.qself, segs) {
-            (Some(q), [t, n]) if path.qpos == 1 => {
-                let Some(Def::Trait(tr)) = self.lookup(scope, t.name, Ns::Type) else { return None };
+            // (G177: `<I as std::iter::Iterator>::Item`, modules first)
+            (Some(q), [.., t, n]) if qp >= 1 && segs.len() == qp + 1 => {
+                let tr = self.trait_at(scope, &segs[..qp])?;
                 (self.resolve_ty(ast, q, scope, self_ty, file, None), Some((tr, t.args)), n.name)
             }
             (None, [t, n]) if t.args.is_none() && n.args.is_none() => {

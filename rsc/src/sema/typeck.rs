@@ -4635,8 +4635,9 @@ impl<'a> Ck<'a> {
         let segs: Vec<ast::PathSeg> = self.ast.list(pa.segs).to_vec();
         if let Some(qt) = pa.qself {
             // `<T as Trait>::item` (a one-segment trait path), `<T>::item`
+            // (G177: the trait's path may have modules, `<T as fmt::Display>`)
             let q = pa.qpos as usize;
-            if segs.len() != q + 1 || q > 1 {
+            if segs.len() != q + 1 {
                 return None;
             }
             let ty = self.s.resolve_ty(self.ast, qt, self.scope, self.self_ty, self.file, Some(&mut self.inf));
@@ -4645,17 +4646,18 @@ impl<'a> Ck<'a> {
                 let cands = self.trait_cands(ty, item.name);
                 return self.trait_item_value(e, ty, item, cands);
             }
-            let Some(Def::Trait(tr)) = self.s.lookup(self.scope, segs[0].name, Ns::Type) else { return None };
+            let ts = segs[q - 1];
+            let tr = self.s.trait_at(self.scope, &segs[..q])?;
             let Some(idx) = self.s.traits[tr as usize].items.iter().position(|x| x.name == item.name) else {
-                let m = cat(&["cannot find method or associated constant `", self.s.name(item.name), "` in trait `", self.s.name(segs[0].name), "`"]);
+                let m = cat(&["cannot find method or associated constant `", self.s.name(item.name), "` in trait `", self.s.name(ts.name), "`"]);
                 self.err(item.sp, "E0576", m);
                 return Some(self.err_ty());
             };
             let tg = self.s.traits[tr as usize].generics as usize;
             let defaults = self.s.traits[tr as usize].self_defaults;
             let declared = self.s.traits[tr as usize].declared as usize;
-            let given = match segs[0].args {
-                Some(ga) => self.angle_types_upto(ga, declared, segs[0].sp)?,
+            let given = match ts.args {
+                Some(ga) => self.angle_types_upto(ga, declared, ts.sp)?,
                 None => Vec::new(),
             };
             // missing trailing arguments: their `= Self` defaults (`<i32 as
@@ -4682,19 +4684,7 @@ impl<'a> Ck<'a> {
         }
         let (s0, s1) = (segs[n - 2], segs[n - 1]);
         // `m::S::from`, `std::io::Error::from`: the modules first (G31)
-        let mut sc = self.scope;
-        for (i, seg) in segs[..n - 2].iter().enumerate() {
-            let m = match seg.name {
-                sym::CRATE if i == 0 => ModId(0),
-                sym::SELF_LOWER if i == 0 => self.s.module_of(sc),
-                sym::SUPER => self.s.mods[self.s.module_of(sc).0 as usize].parent?,
-                x => match if i == 0 { self.s.lookup(sc, x, Ns::Type) } else { self.s.lookup_in(sc, x, Ns::Type) }? {
-                    Def::Mod(m) => m,
-                    _ => return None,
-                },
-            };
-            sc = self.s.mods[m.0 as usize].scope;
-        }
+        let sc = self.s.mod_scope(self.scope, &segs[..n - 2])?;
         let ty = if s0.name == sym::SELF_UPPER && n == 2 {
             self.self_ty?
         } else {

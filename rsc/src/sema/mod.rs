@@ -1022,6 +1022,35 @@ impl Sema {
         self.scopes[scope.0 as usize].module
     }
 
+    /// The scope a path's module prefix names, from `sc`: `crate::`,
+    /// `self::`, `super::`, `m::n::` (G31's walk; an empty prefix is `sc`).
+    pub fn mod_scope(&self, mut sc: ScopeId, segs: &[crate::syntax::ast::PathSeg]) -> Option<ScopeId> {
+        for (i, seg) in segs.iter().enumerate() {
+            let m = match seg.name {
+                crate::syntax::intern::sym::CRATE if i == 0 => ModId(0),
+                crate::syntax::intern::sym::SELF_LOWER if i == 0 => self.module_of(sc),
+                crate::syntax::intern::sym::SUPER => self.mods[self.module_of(sc).0 as usize].parent?,
+                x => match if i == 0 { self.lookup(sc, x, Ns::Type) } else { self.lookup_in(sc, x, Ns::Type) }? {
+                    Def::Mod(m) => m,
+                    _ => return None,
+                },
+            };
+            sc = self.mods[m.0 as usize].scope;
+        }
+        Some(sc)
+    }
+
+    /// G177: the trait a qualified path's `as` part names, `segs`: `Tr`,
+    /// `fmt::Display`, `std::str::FromStr`.
+    pub fn trait_at(&self, sc: ScopeId, segs: &[crate::syntax::ast::PathSeg]) -> Option<u32> {
+        let (last, pre) = segs.split_last()?;
+        let sc2 = self.mod_scope(sc, pre)?;
+        match if pre.is_empty() { self.lookup(sc2, last.name, Ns::Type) } else { self.lookup_in(sc2, last.name, Ns::Type) }? {
+            Def::Trait(t) => Some(t),
+            _ => None,
+        }
+    }
+
     /// Whether `f` (or the generic fn it is an instance of) is
     /// `#[track_caller]`: it takes its caller's location, last.
     pub fn is_track_caller(&self, f: FnId) -> bool {
