@@ -97,6 +97,7 @@ struct Cx {
 const PATTERN_COMPLEXITY_LIMIT: u64 = 1_000_000;
 
 impl<'a> B<'a> {
+    #[inline(never)]
     pub fn match_expr(&mut self, dest: Place, e: ExprId, scrut: ExprId, arms: crate::syntax::ast::List<crate::syntax::ast::Arm>) {
         let span = self.sp(e);
         let arms: &'a [crate::syntax::ast::Arm] = { let a: &'a Ast = self.ast; a.list(arms) };
