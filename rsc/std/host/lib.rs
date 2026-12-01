@@ -73,8 +73,6 @@ pub mod slice;
 pub mod str;
 #[path = "../string.rs"]
 pub mod string;
-#[path = "../time.rs"]
-pub mod time;
 #[path = "../vec.rs"]
 pub mod vec;
 

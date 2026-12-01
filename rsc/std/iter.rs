@@ -122,15 +122,6 @@ pub trait Iterator {
         Peekable { iter: self, peeked: None }
     }
 
-    /// G212: core's Fuse (std-lite has no FusedIterator, so always the
-    /// `Option<I>` form, cleared at the first None).
-    fn fuse(self) -> Fuse<Self>
-    where
-        Self: Sized,
-    {
-        Fuse { iter: Some(self) }
-    }
-
     fn skip(self, n: usize) -> Skip<Self>
     where
         Self: Sized,
@@ -1433,100 +1424,6 @@ impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Skip<I>
 }
 
 impl<I: ExactSizeIterator> ExactSizeIterator for Skip<I> {}
-
-/// G212: core's Fuse<I> for an I that isn't FusedIterator: `iter` goes
-/// None at the first None from either end, and is never asked again.
-#[derive(Clone)]
-pub struct Fuse<I> {
-    iter: Option<I>,
-}
-
-impl<I: Iterator> Iterator for Fuse<I> {
-    type Item = I::Item;
-    fn __rsc_spec() -> u8 {
-        // core's: TrustedLen and TrustedRandomAccess as I's
-        I::__rsc_spec()
-    }
-    fn next(&mut self) -> Option<I::Item> {
-        let r = match self.iter {
-            Some(ref mut it) => it.next(),
-            None => return None,
-        };
-        if r.is_none() {
-            self.iter = None;
-        }
-        r
-    }
-    fn nth(&mut self, n: usize) -> Option<I::Item> {
-        let r = match self.iter {
-            Some(ref mut it) => it.nth(n),
-            None => return None,
-        };
-        if r.is_none() {
-            self.iter = None;
-        }
-        r
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        match self.iter {
-            Some(ref it) => it.size_hint(),
-            None => (0, Some(0)),
-        }
-    }
-    fn count(self) -> usize {
-        let iter = self.iter;
-        match iter {
-            Some(it) => it.count(),
-            None => 0,
-        }
-    }
-    fn last(self) -> Option<I::Item> {
-        let iter = self.iter;
-        match iter {
-            Some(it) => it.last(),
-            None => None,
-        }
-    }
-    fn fold<Acc, G: FnMut(Acc, I::Item) -> Acc>(self, init: Acc, g: G) -> Acc {
-        let iter = self.iter;
-        match iter {
-            Some(it) => it.fold(init, g),
-            None => init,
-        }
-    }
-}
-
-impl<I: DoubleEndedIterator> DoubleEndedIterator for Fuse<I> {
-    fn next_back(&mut self) -> Option<I::Item> {
-        let r = match self.iter {
-            Some(ref mut it) => it.next_back(),
-            None => return None,
-        };
-        if r.is_none() {
-            self.iter = None;
-        }
-        r
-    }
-    fn nth_back(&mut self, n: usize) -> Option<I::Item> {
-        let r = match self.iter {
-            Some(ref mut it) => it.nth_back(n),
-            None => return None,
-        };
-        if r.is_none() {
-            self.iter = None;
-        }
-        r
-    }
-    fn rfold<Acc, G: FnMut(Acc, I::Item) -> Acc>(self, init: Acc, g: G) -> Acc {
-        let iter = self.iter;
-        match iter {
-            Some(it) => it.rfold(init, g),
-            None => init,
-        }
-    }
-}
-
-impl<I: ExactSizeIterator> ExactSizeIterator for Fuse<I> {}
 
 #[derive(Clone)]
 pub struct Take<I> {
