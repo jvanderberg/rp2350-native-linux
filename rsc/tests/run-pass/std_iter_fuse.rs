@@ -31,8 +31,10 @@ fn main() {
 
     let v = vec![1u8, 2, 3, 4];
     let it = v.iter().map(|x| x * 10).fuse();
-    println!("{:?} {} {:?}", it.size_hint(), it.len(), it.clone().last());
-    println!("{} {}", it.clone().count(), it.clone().fold(0u32, |a, x| a + x as u32));
+    let last = v.iter().map(|x| x * 10).fuse().last();
+    println!("{:?} {} {:?}", it.size_hint(), it.len(), last);
+    let n = v.iter().map(|x| x * 10).fuse().count();
+    println!("{} {}", n, it.fold(0u32, |a, x| a + x as u32));
     let mut d = v.iter().fuse();
     println!("{:?} {:?} {:?}", d.next_back(), d.nth_back(1), d.next());
     println!("{:?} {:?}", d.next(), d.next_back());
