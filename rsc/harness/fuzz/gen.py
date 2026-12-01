@@ -409,10 +409,7 @@ class Gen:
             cur = -1
             for j in range(self.r.randint(1, 6)):
                 if self.chance(0.4):
-                    # known bug G202: an Option<K> of negative discriminants in registers
-                    # (the LIR) matches None as Some: K's start at 0 or above
-                    lo = -300 if self.known_triggers else 0
-                    cur = self.r.randint(lo, 300) if cur == -1 and j == 0 else cur + self.r.randint(1, 1000)
+                    cur = self.r.randint(-300, 300) if cur == -1 and j == 0 else cur + self.r.randint(1, 1000)
                     ds.append(cur)
                 else:
                     cur += 1
@@ -5721,11 +5718,6 @@ fn cg_first<T: Copy, const N: usize>(a: [T; N]) -> Option<(T, T)> {
             return None
         if c == "assert":
             msg = self.pick(["", ', "assertion %d"' % self.r.randint(0, 99)])
-            if not self.known_triggers and re.search(r"\b[DH]\d+ \{|Tk|String|vec!|Box::new|\.clone\(\)|dup\(|to_string", cnd):
-                # known bug G200: rsc drops assert!'s condition temporaries after the
-                # panic (rustc: before, as an if's); a Drop value may be one
-                a = ctx.fresh("as")
-                return ["%slet %s: bool = %s;" % (pad, a, cnd), "%sassert!(%s%s);" % (pad, a, msg)]
             return ["%sassert!(%s%s);" % (pad, cnd, msg)]
         if c == "panic":
             return ["%sif %s {" % (pad, cnd), "%s    panic!(\"boom %d\");" % (pad, self.r.randint(0, 99)), "%s}" % pad]
