@@ -23,7 +23,19 @@ Columns:
   tests/ports/run.sh NAME`); each one's header names the gaps it works
   around.
 
-## Summary (plan head 0e5b5990; Duration fixed by f9915bc1)
+## Summary (plan head f22f947e)
+
+- At f22f947e (2026-12-01): **29 of 30 pass as written**, up from 28.
+  New: hexdump. P52 (Cow, G144) is fixed by f22f947e and P54 (byte-string
+  patterns, G146) is fixed too; it was first seen passing here, since the
+  wa copy had worked around it. real_hexdump replaces real_wa_hexdump,
+  blessed from the oracle, and wa/hexdump.rs is gone. No new failures, no
+  wrong output.
+- **event_sim is by design** (128-bit, out of scope; decided 2026-12-01):
+  i128/u128 are excluded for now (G142 excluded), and u128 (P49) is the
+  only thing it fails on. Its wa copy (real_wa_event_sim) stays, so the
+  rest of the program is still checked. So no port is rejected by an open
+  gap.
 
 - At f9915bc1 (2026-12-01): still **28 of 30 pass as written** (no new
   failures, no wrong output). P48 (Duration, G141) is fixed: event_sim's
@@ -118,16 +130,13 @@ Columns:
 | huffman | 253 | Huffman coder: Box'd tree, canonical codes, bit I/O, base64, a custom Iterator | ok | reject | reject | reject | reject | reject | **ok** | **ok** | **ok** | reject | real_huffman | S37, R1, P3, P5, P22, P23, P46, P47 | — |
 | adventure | 256 | text adventure over stdin: slice patterns with or and guards, closures in a generic struct | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | **ok** | **ok** | reject | real_adventure | S37, P3, P7 | — |
 | sudoku | 231 | port 28: backtracking solver on `[[u8; 9]; 9]`, u16 candidate masks, const fn, FromStr/Display, let-else | ok | — | — | — | — | — | **ok** | **ok** | **ok** | — | real_sudoku | — | — |
-| event_sim | 226 | port 29: bank simulation, BinaryHeap<Reverse<..>>, BTreeSet, BTreeMap histogram, an Iterator RNG, Duration, u128, scan | ok | — | — | — | — | — | reject | reject | reject | — | real_wa_event_sim | P48, P49, P50, P51, P55 | P49 |
-| hexdump | 224 | port 30: `xxd` and `-r`, BufReader/BufWriter<StdoutLock>, a From-converting error enum, Cow, read_exact, byte-string patterns | ok | — | — | — | — | — | reject | reject | reject | — | real_wa_hexdump | P52, P53, P54 | P52, P54 |
+| event_sim | 226 | port 29: bank simulation, BinaryHeap<Reverse<..>>, BTreeSet, BTreeMap histogram, an Iterator RNG, Duration, u128, scan | ok | — | — | — | — | — | reject | reject | reject | — | real_wa_event_sim | P48, P49, P50, P51, P55 | — (P49, by design: 128-bit) |
+| hexdump | 224 | port 30: `xxd` and `-r`, BufReader/BufWriter<StdoutLock>, a From-converting error enum, Cow, read_exact, byte-string patterns | ok | — | — | — | — | — | reject | reject | reject | — | real_hexdump | P52, P53, P54 | — |
 
-## Ranked by hit count (open at 0e5b5990; programs out of the 2 still rejected)
+## Ranked by hit count (open at f22f947e)
 
-| Programs | Gap | Plan id | Area | What |
-|---|---|---|---|---|
-| 1 | P49 | G142 (deferred) | sema/codegen/std | `u128`: event_sim |
-| 1 | P52 | G144 (L) | std | `Cow`: hexdump |
-| 1 | P54 | G146 (S) | sema | byte-string literal patterns: hexdump |
+None: no port is rejected by an open gap. event_sim's only reject is u128
+(P49), which is by design (128-bit, out of scope; decided 2026-12-01).
 
 ## Gaps
 
@@ -213,12 +222,12 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P46 (G96) | std | `to_be_bytes`/`from_be_bytes` (and the `le`/`ne` forms) | `(n as u32).to_be_bytes()`, `u32::from_be_bytes([a, b, c, d])` | fixed in d4cd7ebe (G96) |
 | P47 (G97) | std | slice `binary_search_by` (and `_by_key`) | `v.binary_search_by(\|x\| x.cmp(&k))` | fixed in d4cd7ebe (G97) |
 | P48 (G141) | std | `std::time::Duration` as plain arithmetic (no Instant; rsc-coverage row 36 has Instant + Duration "by design for now"): ZERO, from_millis/secs/nanos, as_*, `+`/`+=`/`-`, Ord, Debug with width and precision | `Duration::from_millis(1500) + Duration::from_secs(2)` | fixed by f9915bc1 (G141): event_sim's wa copy uses std's Duration, output as the oracle's; `as_nanos`/`as_millis` wait on u128 (P49) |
-| P49 (G142) | sema/codegen + std | `u128` (rsc-coverage's i128 row): E0412 "cannot find type `u128`" | `let a: u128 = x as u128 * y as u128;` | open (G142, deferred; S + C + L) |
+| P49 (G142) | sema/codegen + std | `u128` (rsc-coverage's i128 row): E0412 "cannot find type `u128`" | `let a: u128 = x as u128 * y as u128;` | **by design** (128-bit, out of scope; decided 2026-12-01): G142 excluded; event_sim stays rejected, its wa copy kept |
 | P50 (G138) | std | Iterator `scan` (A's adapters) | `[3, 4].iter().scan(0, \|t, &x\| { *t += x; Some(*t) })` | fixed by f6ae0086 (G192): the repro matches the oracle; event_sim's wa copy uses scan again |
 | P51 (G143) | std | unsigned `div_ceil` | `7usize.div_ceil(2)` | fixed by 0e5b5990 (G143): the repro matches the oracle |
-| P52 (G144) | std | `std::borrow::Cow` (rsc-coverage row "cow") | `fn f(s: &str) -> Cow<'_, str>` | open at 0e5b5990 |
+| P52 (G144) | std | `std::borrow::Cow` (rsc-coverage row "cow") | `fn f(s: &str) -> Cow<'_, str>` | fixed by f22f947e (G144): hexdump passes as written |
 | P53 (G145) | std | `Read::read_exact` on `&[u8]` and `BufReader` (`read` works) | `(&b"abc"[..]).read_exact(&mut [0u8; 4])` | fixed by 0e5b5990 (G145): the repro matches the oracle |
-| P54 (G146) | sema | a byte-string literal as a pattern: E0308 "expected `[u8; 4]`, found `&[u8; 4]`" (array patterns work) | `match &m { b"\x7fELF" => .., _ => .. }` | open at 0e5b5990 |
+| P54 (G146) | sema | a byte-string literal as a pattern: E0308 "expected `[u8; 4]`, found `&[u8; 4]`" (array patterns work) | `match &m { b"\x7fELF" => .., _ => .. }` | fixed (G146); first seen passing at f22f947e, in hexdump as written |
 | **P55** (G147) | std/fmt | **wrong output**: `Formatter::pad` from a user `Debug` impl prints the str as Debug (quoted) and ignores width and precision; Display is right | `impl Debug for D { fn fmt(&self, f) -> fmt::Result { f.pad("abcdef") } }`, `{:>8.2?}` | fixed in 7c66c568 (G147); the repro matches the oracle at 630d2355 |
 
-Plan head: f9915bc1 (merged into rsc6/ports). 28 of 30 pass as written at every plan head from 0e5b5990 to f9915bc1; P50 (scan) fixed by f6ae0086, P48 (Duration) by f9915bc1.
+Plan head: f22f947e (merged into rsc6/ports). 29 of 30 pass as written; the other, event_sim, fails only on u128, which is by design.
