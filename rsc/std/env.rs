@@ -1,10 +1,13 @@
 //! `std::env` (docs/rsc-m6-plan.md 3.5.4): the program's arguments, from
-//! librsrt's argv (3.5.1); G110's `var` and `var_os`, by rs_getenv.
+//! librsrt's argv (3.5.1); G110's `var` and `var_os`, by rs_getenv;
+//! G167's `set_var` and `remove_var`, by rs_setenv and rs_unsetenv.
 
 use super::convert::AsRef;
 use super::ffi::OsString;
 use super::fmt;
-use super::intrinsics::{rs_arg, rs_args_len, rs_getenv, slice_from_raw_parts, str_from_utf8_unchecked};
+use super::fs::checked;
+use super::intrinsics::{rs_arg, rs_args_len, rs_getenv, rs_setenv, rs_unsetenv, slice_from_raw_parts, str_from_utf8_unchecked};
+use super::io::{self, os_result};
 use super::result::Result::{self, Err, Ok};
 use super::iter::{DoubleEndedIterator, ExactSizeIterator, Iterator};
 use super::option::Option::{self, None, Some};
@@ -87,6 +90,44 @@ pub fn var_os<K: AsRef<str>>(key: K) -> Option<OsString> {
         return None;
     }
     Some(OsString::__from_bytes(unsafe { slice_from_raw_parts(p, n as usize) }))
+}
+
+/// G167: sets the variable (var sees it). rustc's panics: a NUL in the
+/// key, then in the value ("file name contained an unexpected NUL
+/// byte"), then setenv's EINVAL (an empty key, or one with `=`). Safe, as
+/// edition 2021's (2024's is `unsafe`; an `unsafe` block around it is
+/// no error).
+pub fn set_var<K: AsRef<str>, V: AsRef<str>>(key: K, value: V) {
+    let k: &str = key.as_ref();
+    let v: &str = value.as_ref();
+    if let Err(e) = setenv(k.as_bytes(), v.as_bytes()) {
+        panic!("failed to set environment variable `{:?}` to `{:?}`: {}", k, v, e);
+    }
+}
+
+fn setenv(k: &[u8], v: &[u8]) -> io::Result<usize> {
+    let k = match checked(k) {
+        Ok(k) => k,
+        Err(e) => return Err(e),
+    };
+    let v = match checked(v) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    os_result(unsafe { rs_setenv(k as *const [u8] as *const u8, k.len(), v as *const [u8] as *const u8, v.len()) })
+}
+
+/// G167: unsets the variable (unset already is no error); rustc's
+/// panics as set_var's.
+pub fn remove_var<K: AsRef<str>>(key: K) {
+    let k: &str = key.as_ref();
+    let r = match checked(k.as_bytes()) {
+        Ok(b) => os_result(unsafe { rs_unsetenv(b as *const [u8] as *const u8, b.len()) }),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = r {
+        panic!("failed to remove environment variable `{:?}`: {}", k, e);
+    }
 }
 
 /// The value as a String: NotPresent when unset, NotUnicode when it
