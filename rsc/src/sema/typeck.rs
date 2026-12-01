@@ -4303,10 +4303,15 @@ impl<'a> Ck<'a> {
                     if self.inf.var_kind(st).is_some_and(|v| matches!(v, VarKind::Int | VarKind::Float)) {
                         let hits = self.impls_for(tr, st, &args);
                         if let [i] = self.unifying(hits, t, &args)[..] {
-                            if !matches!(self.s.tcx.kind(self.s.impls[i].self_ty), TyKind::Param(_)) {
-                                self.impl_at(i, t, &args);
-                                progress = true;
+                            let iv = self.impl_at(i, t, &args).0;
+                            // G193: a blanket impl (`impl<T, U: From<T>>
+                            // Into<U> for T`): its where-clauses decide
+                            // (`Option<u32>: From<{integer}>` gives u32)
+                            if matches!(self.s.tcx.kind(self.s.impls[i].self_ty), TyKind::Param(_)) {
+                                tried[k] = true;
+                                self.impl_bounds_at(i, &iv, &mut list, &mut tried);
                             }
+                            progress = true;
                         }
                     }
                     k += 1;
@@ -4394,17 +4399,23 @@ impl<'a> Ck<'a> {
                 }
                 if let [i] = hits[..] {
                     let iv = self.impl_at(i, t, &args).0;
-                    for b in self.s.impls[i].bounds.clone() {
-                        let a = b.args.iter().map(|&x| self.s.tcx.subst(x, &iv)).collect();
-                        list.push((self.s.tcx.subst(b.ty, &iv), b.tr, a));
-                        tried.push(false);
-                    }
+                    self.impl_bounds_at(i, &iv, &mut list, &mut tried);
                     progress = true;
                 }
             }
             if !progress {
                 break;
             }
+        }
+    }
+
+    /// Impl `i`'s where-clauses at `iv`, onto select_pending's list.
+    #[inline(never)]
+    fn impl_bounds_at(&mut self, i: usize, iv: &[TyId], list: &mut Vec<(TyId, u32, Vec<TyId>)>, tried: &mut Vec<bool>) {
+        for b in self.s.impls[i].bounds.clone() {
+            let a = b.args.iter().map(|&x| self.s.tcx.subst(x, iv)).collect();
+            list.push((self.s.tcx.subst(b.ty, iv), b.tr, a));
+            tried.push(false);
         }
     }
 
