@@ -1406,7 +1406,8 @@ impl Sema {
                     (_, true) => None,
                     _ => {
                         let pre: Vec<TyId> = b.args[..d].iter().map(|&x| self.tcx.subst(x, args)).collect();
-                        self.project(owner, b.tr, &pre, j, &[])
+                        // (G219: `[T]` of a signature's T: its impl's header)
+                        self.project(owner, b.tr, &pre, j, &[]).or_else(|| if super::mono::has_param(&self.tcx, owner) { self.project_header(owner, b.tr, &pre, j) } else { None })
                     }
                 };
                 args[p] = v.or_else(|| inf.as_deref_mut().map(|i| i.new_var(super::infer::VarKind::Gen))).unwrap_or(self.p.unit);

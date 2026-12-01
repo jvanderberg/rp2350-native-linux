@@ -511,7 +511,8 @@ impl Sema {
     /// `ty` is a dyn: rustc's implicit `Sized` bound, so it doesn't apply
     /// (`impl<I: It> Tr for I` beside `impl<T> Tr for dyn It<Item = T>`).
     fn sized_self(&self, i: usize, ty: TyId) -> bool {
-        matches!(self.tcx.kind(ty), TyKind::Dyn(..)) && matches!(*self.tcx.kind(self.impls.self_ty(i)), TyKind::Param(k) if k >= 64 || self.impls[i].unsized_ok & (1u64 << k) == 0)
+        // (G219: a slice and str too)
+        matches!(self.tcx.kind(ty), TyKind::Dyn(..) | TyKind::Slice(_) | TyKind::Str) && matches!(*self.tcx.kind(self.impls.self_ty(i)), TyKind::Param(k) if k >= 64 || self.impls[i].unsized_ok & (1u64 << k) == 0)
     }
 
     /// Whether `tr` has compiler-known impls (beside any written).
@@ -735,6 +736,30 @@ impl Sema {
             Sel::Builtin => self.fn_kind(tr).and_then(|b| self.fn_sig(ty, b, env, copy, depth)).map(|x| x.1),
             _ => None,
         }
+    }
+
+    /// G219: `<ty as tr>::item` (`pos`) for a `ty` with a signature's
+    /// parameters (`[T]`), where no body's bounds are known yet: the one
+    /// impl whose header matches, its where-clauses assumed (they hold
+    /// where it's used, `T: Clone` in `fn own<T: Clone>`).
+    pub fn project_header(&mut self, ty: TyId, tr: u32, pre: &[TyId], pos: usize) -> Option<TyId> {
+        let mut hit = None;
+        for i in 0..self.impls.len() {
+            if self.impls.tr(i) != tr || self.sized_self(i, ty) {
+                continue;
+            }
+            let mut binds = alloc::vec![None; self.impls.generics(i) as usize];
+            let ta = self.impls[i].trait_args.clone();
+            if !match_ty(&self.tcx, self.impls.self_ty(i), ty, &mut binds) || !match_all(&self.tcx, &ta[..pre.len().min(ta.len())], pre, &mut binds) {
+                continue;
+            }
+            if hit.is_some() {
+                return None;
+            }
+            hit = Some((*ta.get(pos)?, binds.into_iter().collect::<Option<Vec<TyId>>>()?));
+        }
+        let (a, iargs) = hit?;
+        Some(self.tcx.subst(a, &iargs))
     }
 
     /// PartialEq, Eq, PartialOrd or Ord.
