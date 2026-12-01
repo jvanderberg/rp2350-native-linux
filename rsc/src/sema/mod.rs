@@ -599,8 +599,10 @@ pub struct Sema {
     /// reached a form rsc doesn't support (reported only on a use).
     pub const_defer: u8,
     /// G181: a selection went deeper than select_depth's limit (E0275 at
-    /// the body, never a silent "not implemented")
+    /// the body, never a silent "not implemented"); G199: and whether that
+    /// E0275 was reported (it stands for the E0277s and failed calls after)
     pub sel_overflow: bool,
+    pub overflow_said: bool,
     /// The literal const evaluation is at is under a unary `-`.
     pub const_neg: bool,
     /// `#![allow(overflowing_literals)]`
@@ -809,6 +811,7 @@ impl Sema {
             into_trait: None,
             const_defer: 0,
             sel_overflow: false,
+            overflow_said: false,
             const_neg: false,
             allow_lit_overflow: false,
             peq_trait: None,
@@ -971,6 +974,15 @@ impl Sema {
         let (file, sp) = (fd.file, fd.span);
         let m = cat(&["internal error: the generic store of `", &fd.symbol.clone(), "`: ", er.msg()]);
         self.error(file, sp, None, m);
+    }
+
+    /// G199: after a selection past select_depth's limit, E0275 (once) in
+    /// place of the error it causes: true if so.
+    pub fn overflow_err(&mut self, file: FileId, sp: Sp) -> bool {
+        if self.sel_overflow && !core::mem::replace(&mut self.overflow_said, true) {
+            self.error(file, sp, Some("E0275"), String::from("overflow evaluating a trait requirement: rsc's limit is 64 nested levels"));
+        }
+        self.sel_overflow
     }
 
     pub fn unsupported(&mut self, file: FileId, sp: Sp, what: &str) {

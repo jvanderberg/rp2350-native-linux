@@ -2252,7 +2252,17 @@ fn sys_intrinsics() {
 fn selection_depth_limit() {
     let src = "trait Tr { fn d(&self) -> u32; }\nimpl Tr for u8 { fn d(&self) -> u32 { 0 } }\nimpl<T: Tr> Tr for Option<T> { fn d(&self) -> u32 { 1 } }\nfn need<T: Tr>(t: &T) -> u32 { t.d() }\nfn main() { let x: Option<__T__> = None; let _ = need(&x); }".replace("__T__", "Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>");
     let (_, d) = run(&src);
-    assert!(show(&d).contains("E0275") && show(&d).contains("5:"), "{}", show(&d));
+    let main = src.find("fn main").unwrap() as u32;
+    assert!(d.len() == 1 && d[0].code == Some("E0275") && d[0].span.lo > main, "{}", show(&d));
+    // G199: a 66-deep adapter chain (its closures' bounds checked after
+    // the IR, the call resolved while building it): one E0275, at main,
+    // not E0277s and failed calls (nor invalid IR); 20 deep is fine
+    let chain = |n: usize| String::from("trait It { type Item; fn nx(&mut self) -> Option<Self::Item>; fn m<B, F: FnMut(Self::Item) -> B>(self, f: F) -> M<Self, F> where Self: Sized { M(self, f) } fn cnt(mut self) -> u32 where Self: Sized { let mut n = 0; while self.nx().is_some() { n += 1; } n } }\nstruct S(u32);\nimpl It for S { type Item = u32; fn nx(&mut self) -> Option<u32> { if self.0 == 0 { None } else { self.0 -= 1; Some(self.0) } } }\nstruct M<I, F>(I, F);\nimpl<B, I: It, F: FnMut(I::Item) -> B> It for M<I, F> { type Item = B; fn nx(&mut self) -> Option<B> { match self.0.nx() { Some(x) => Some((self.1)(x)), None => None } } }\nfn main() { let n = S(3)") + &".m(|x| x + 1)".repeat(n) + ".cnt(); let _ = n; }";
+    let src = chain(66);
+    let (_, d) = run(&src);
+    let main = src.find("fn main").unwrap() as u32;
+    assert!(d.len() == 1 && d[0].code == Some("E0275") && d[0].span.lo > main, "{} {:?}", show(&d), d.first().map(|x| x.span.lo));
+    assert!(codes(&chain(20)).is_empty());
 }
 
 /// G133 (dyn draft 3.4.1): `impl Tr for dyn X` beside a blanket over a

@@ -130,8 +130,15 @@ impl Sema {
                 Some((m, margs)) => self.callee(m, margs),
                 None => {
                     let fd = self.tcx.func(f);
-                    let (file, sp) = (fd.file, fd.span);
-                    let m = cat(&["calling `", &fd.symbol.clone(), "` of a compiler-known impl (for `", &self.ty_str(args[0]), "`)"]);
+                    let (file, sp, sym) = (fd.file, fd.span, fd.symbol.clone());
+                    // (G199: E0275, at the body being built if any)
+                    if self.sel_overflow {
+                        if self.cur_fn.is_none() {
+                            self.overflow_err(file, sp);
+                        }
+                        return Callee::Fn(f);
+                    }
+                    let m = cat(&["calling `", &sym, "` of a compiler-known impl (for `", &self.ty_str(args[0]), "`)"]);
                     self.unsupported(file, sp, &m);
                     Callee::Fn(f)
                 }

@@ -375,6 +375,8 @@ impl Sema {
             if !self.closure_obligs.is_empty() {
                 self.check_closure_obligs(f);
             }
+            // (G199: or building its IR: its last expression)
+            self.overflow_err(file, ast.exprs.last().map_or(sp, |x| x.sp));
         }
         self.closure_obligs.clear();
         tables.trim();
@@ -383,6 +385,9 @@ impl Sema {
 
     /// `t: tr<args>` doesn't hold: E0277.
     pub fn unmet_bound(&mut self, file: FileId, sp: Sp, t: TyId, tr: u32, args: &[TyId]) {
+        if self.overflow_err(file, sp) {
+            return;
+        }
         let ts = self.ty_str(t);
         let m = if tr == self.display_trait {
             cat(&["`", &ts, "` doesn't implement `std::fmt::Display`"])
@@ -433,8 +438,9 @@ impl Sema {
         if !self.lazy.is_empty() {
             self.need_refs(&mut body);
         }
+        // (G199: not a body whose selections overflowed, E0275)
         #[cfg(debug_assertions)]
-        {
+        if !self.sel_overflow {
             if let Err(m) = crate::ir::validate::validate(&self.tcx, &body) {
                 let sym = self.tcx.func(body.func).symbol.clone();
                 let text = crate::ir::print::print_body(&self.tcx, &self.sy, &body);
@@ -661,10 +667,8 @@ impl<'a> Ck<'a> {
             _ => {}
         }
         // G181: a selection past select_depth's limit, here or above
-        if core::mem::take(&mut self.s.sel_overflow) {
-            let sp = self.ast.exprs.last().map_or(Sp::default(), |x| x.sp);
-            self.err(sp, "E0275", String::from("overflow evaluating a trait requirement: rsc's limit is 64 nested levels"));
-        }
+        let sp = self.ast.exprs.last().map_or(Sp::default(), |x| x.sp);
+        self.s.overflow_err(self.file, sp);
         // literal ranges (rustc's overflowing_literals, an error by default)
         let lits = core::mem::take(&mut self.lits);
         for e in lits {
