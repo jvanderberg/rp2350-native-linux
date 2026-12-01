@@ -1,8 +1,8 @@
 //@ milestone: M6
 // WORKAROUND COPY of tests/ports/event_sim.rs, edited only to get past these
 // rsc gaps (rsc/tests/ports/STATUS.md): P48 = Duration (a millisecond
-// stand-in below, its Debug simplified), P49 = u128, P50 = G138 scan,
-// its Debug uses write!, not f.pad (P55; P51, div_ceil, fixed by 0e5b5990). Remove it when tests/ports/event_sim.rs passes as written.
+// stand-in below, its Debug simplified), P49 = u128;
+// its Debug uses write!, not f.pad (P55; P51, div_ceil, fixed by 0e5b5990; P50, scan, by f6ae0086). Remove it when tests/ports/event_sim.rs passes as written.
 // event_sim: a discrete-event simulation of a bank with N tellers.
 // Customers arrive at random (a seeded xorshift RNG that is an Iterator),
 // wait in a VecDeque, and are served by the lowest-numbered idle teller (a
@@ -237,12 +237,13 @@ fn main() {
 
     // Arrival times: a running sum of exponential gaps, built with scan.
     let gaps: Vec<u64> = (0..count).map(|_| rng.exp_ms(9_000)).collect();
-    let mut arrivals: Vec<Duration> = Vec::new();
-    let mut t = Duration::ZERO;
-    for &gap in &gaps {
-        t += Duration::from_millis(gap);
-        arrivals.push(t);
-    }
+    let arrivals: Vec<Duration> = gaps
+        .iter()
+        .scan(Duration::ZERO, |t, &gap| {
+            *t += Duration::from_millis(gap);
+            Some(*t)
+        })
+        .collect();
     for (i, &at) in arrivals.iter().enumerate() {
         let service = Duration::from_millis(rng.between(8_000, 40_000));
         bank.customers.push(Customer { arrived: at, service, started: None });
