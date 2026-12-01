@@ -2092,19 +2092,17 @@ impl<'a> Ck<'a> {
     /// know every compiler-known impl, derive(Hash)'s, of an ADT's bound).
     fn blanket_fails(&self, i: usize, t: TyId) -> bool {
         let st = self.s.impls.self_ty(i);
-        let inner = match *self.s.tcx.kind(st) {
-            TyKind::Ref(_, x) | TyKind::RawPtr(_, x) => x,
-            _ => st,
-        };
-        if !matches!(self.s.tcx.kind(inner), TyKind::Param(_)) {
-            return false;
-        }
         let mut binds = alloc::vec![None; self.s.impls.generics(i) as usize];
         if !self.may_bind(st, t, &mut binds) {
             return false;
         }
+        // (G220: any self type, `impl<I: Marker> It for Box<I>` at
+        // `Box<{integer}>`: a literal's type is an integer type)
         self.s.impls[i].bounds.iter().any(|b| match *self.s.tcx.kind(b.ty) {
-            TyKind::Param(p) => binds.get(p as usize).copied().flatten().is_some_and(|x| !is_var(self.sh(x)) && !self.may_hold(b.tr, x, 2)),
+            TyKind::Param(p) => binds.get(p as usize).copied().flatten().is_some_and(|x| {
+                let x = self.sh(x);
+                (!is_var(x) || matches!(self.inf.var_kind(x), Some(VarKind::Int | VarKind::Float))) && !self.may_hold(b.tr, x, 2)
+            }),
             _ => false,
         })
     }
@@ -2116,8 +2114,7 @@ impl<'a> Ck<'a> {
     /// fails through `impl Iterator for &mut I`'s `Vec<_>: Iterator`).
     fn may_hold(&self, tr: u32, t: TyId, depth: u32) -> bool {
         let s = &*self.s;
-        let builtin = s.traits[tr as usize].fmt.is_some() || s.fn_kind(tr).is_some() || s.op_k(tr).is_some() || s.is_cmp_trait(tr) || [s.clone_trait, s.default_trait, s.from_trait].contains(&Some(tr));
-        if builtin || self.env.iter().any(|e| e.tr == tr) {
+        if tr == super::traits::COPY || s.compiler_known(tr) || self.env.iter().any(|e| e.tr == tr) {
             return true;
         }
         (0..s.impls.len()).any(|j| {
