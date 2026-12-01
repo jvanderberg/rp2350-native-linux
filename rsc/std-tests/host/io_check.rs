@@ -469,7 +469,7 @@ fn main() {
             let a = std::ffi::OsString::from_vec(v.clone());
             let b = stdlite::ffi::OsString::__from_bytes(&v);
             assert_eq!(format!("{:?}", a), format!("{:?}", b), "Debug {:?}", v);
-            assert_eq!(a.to_string_lossy().as_ref(), b.to_string_lossy().as_str());
+            assert_eq!(&*a.to_string_lossy(), &*b.to_string_lossy());
             assert_eq!(format!("{:?}", a.to_str()), format!("{:?}", b.to_str()));
             assert_eq!(a.len(), b.len());
             n += 1;

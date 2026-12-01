@@ -61,6 +61,8 @@ pub mod mem;
 pub mod num;
 #[path = "../option.rs"]
 pub mod option;
+#[path = "../path.rs"]
+pub mod path;
 #[path = "../prelude.rs"]
 pub mod prelude;
 #[path = "../ptr.rs"]

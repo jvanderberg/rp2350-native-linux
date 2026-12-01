@@ -93,6 +93,7 @@ pub static STD_FILES: &[(&str, &[u8])] = &[
     ("mem", squeezed!(include_bytes!("../../std/mem.rs"))),
     ("num", squeezed!(include_bytes!("../../std/num.rs"))),
     ("option", squeezed!(include_bytes!("../../std/option.rs"))),
+    ("path", squeezed!(include_bytes!("../../std/path.rs"))),
     ("prelude", squeezed!(include_bytes!("../../std/prelude.rs"))),
     ("ptr", squeezed!(include_bytes!("../../std/ptr.rs"))),
     ("rc", squeezed!(include_bytes!("../../std/rc.rs"))),

@@ -3,7 +3,7 @@
 //! G167's `set_var` and `remove_var`, by rs_setenv and rs_unsetenv.
 
 use super::convert::AsRef;
-use super::ffi::OsString;
+use super::ffi::{OsStr, OsString};
 use super::fmt;
 use super::fs::checked;
 use super::intrinsics::{rs_arg, rs_args_len, rs_getenv, rs_setenv, rs_unsetenv, slice_from_raw_parts, str_from_utf8_unchecked};
@@ -78,12 +78,10 @@ impl DoubleEndedIterator for Args {
 
 impl ExactSizeIterator for Args {}
 
-/// G110: the variable's value, if it is set (rustc's key is any
-/// `AsRef<OsStr>`; here `AsRef<str>`: std-lite has no OsStr). An empty
-/// key, or one with `=` or a NUL, is unset (rs_getenv's).
-pub fn var_os<K: AsRef<str>>(key: K) -> Option<OsString> {
-    let k: &str = key.as_ref();
-    let b = k.as_bytes();
+/// G110: the variable's value, if it is set (any `AsRef<OsStr>` key,
+/// G171). An empty key, or one with `=` or a NUL, is unset (rs_getenv's).
+pub fn var_os<K: AsRef<OsStr>>(key: K) -> Option<OsString> {
+    let b = key.as_ref().as_encoded_bytes();
     let mut p = super::ptr::null::<u8>();
     let n = unsafe { rs_getenv(b as *const [u8] as *const u8, b.len(), &mut p as *mut *const u8) };
     if n < 0 {
@@ -97,10 +95,10 @@ pub fn var_os<K: AsRef<str>>(key: K) -> Option<OsString> {
 /// byte"), then setenv's EINVAL (an empty key, or one with `=`). Safe, as
 /// edition 2021's (2024's is `unsafe`; an `unsafe` block around it is
 /// no error).
-pub fn set_var<K: AsRef<str>, V: AsRef<str>>(key: K, value: V) {
-    let k: &str = key.as_ref();
-    let v: &str = value.as_ref();
-    if let Err(e) = setenv(k.as_bytes(), v.as_bytes()) {
+pub fn set_var<K: AsRef<OsStr>, V: AsRef<OsStr>>(key: K, value: V) {
+    let k: &OsStr = key.as_ref();
+    let v: &OsStr = value.as_ref();
+    if let Err(e) = setenv(k.as_encoded_bytes(), v.as_encoded_bytes()) {
         panic!("failed to set environment variable `{:?}` to `{:?}`: {}", k, v, e);
     }
 }
@@ -119,9 +117,9 @@ fn setenv(k: &[u8], v: &[u8]) -> io::Result<usize> {
 
 /// G167: unsets the variable (unset already is no error); rustc's
 /// panics as set_var's.
-pub fn remove_var<K: AsRef<str>>(key: K) {
-    let k: &str = key.as_ref();
-    let r = match checked(k.as_bytes()) {
+pub fn remove_var<K: AsRef<OsStr>>(key: K) {
+    let k: &OsStr = key.as_ref();
+    let r = match checked(k.as_encoded_bytes()) {
         Ok(b) => os_result(unsafe { rs_unsetenv(b as *const [u8] as *const u8, b.len()) }),
         Err(e) => Err(e),
     };
@@ -132,7 +130,7 @@ pub fn remove_var<K: AsRef<str>>(key: K) {
 
 /// The value as a String: NotPresent when unset, NotUnicode when it
 /// isn't UTF-8.
-pub fn var<K: AsRef<str>>(key: K) -> Result<String, VarError> {
+pub fn var<K: AsRef<OsStr>>(key: K) -> Result<String, VarError> {
     match var_os(key) {
         Some(v) => match v.into_string() {
             Ok(s) => Ok(s),

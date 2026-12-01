@@ -1,12 +1,12 @@
 //! `std::fs` (docs/rsc-m6-plan.md 3.5.4): File and the whole-file
 //! helpers, over librsrt's open/read/write/close/unlink (3.5.1); G170's
 //! directories over rs_mkdir, rs_rmdir, rs_opendir and rs_getdents. A path is
-//! an `AsPath` (`&str`, `String`, `&String`): rsc has no `Path` yet (it is
-//! a custom DST). A path with a NUL in it fails as rustc's does, before
-//! any system call.
+//! std's `P: AsRef<Path>` (G171). A path with a NUL in it fails as rustc's
+//! does, before any system call.
 
 use super::convert::AsRef;
 use super::ffi::OsString;
+use super::path::{Path, PathBuf};
 use super::fmt;
 use super::intrinsics::{rs_close, rs_fcntl, rs_getdents, rs_mkdir, rs_open, rs_opendir, rs_read, rs_readlink, rs_rmdir, rs_unlink, rs_write_fd};
 use super::iter::Iterator;
@@ -16,27 +16,9 @@ use super::result::Result::{Err, Ok};
 use super::string::String;
 use super::vec::Vec;
 
-/// What a path argument can be (std's `AsRef<Path>`).
-pub trait AsPath {
-    fn path_bytes(&self) -> &[u8];
-}
-
-impl<'a> AsPath for &'a str {
-    fn path_bytes(&self) -> &[u8] {
-        self.as_bytes()
-    }
-}
-
-impl AsPath for String {
-    fn path_bytes(&self) -> &[u8] {
-        self.as_bytes()
-    }
-}
-
-impl<'a> AsPath for &'a String {
-    fn path_bytes(&self) -> &[u8] {
-        self.as_bytes()
-    }
+/// A path argument's bytes (std's `P: AsRef<Path>`, G171).
+fn pb<P: AsRef<Path>>(p: &P) -> &[u8] {
+    p.as_ref().as_os_str().as_encoded_bytes()
 }
 
 /// `p`, or rustc's error for a NUL in it (env's set_var too).
@@ -70,12 +52,12 @@ fn open_mode(path: &[u8], mode: u32) -> io::Result<File> {
 }
 
 impl File {
-    pub fn open<P: AsPath>(path: P) -> io::Result<File> {
-        open_mode(path.path_bytes(), 0)
+    pub fn open<P: AsRef<Path>>(path: P) -> io::Result<File> {
+        open_mode(pb(&path), 0)
     }
 
-    pub fn create<P: AsPath>(path: P) -> io::Result<File> {
-        open_mode(path.path_bytes(), 1)
+    pub fn create<P: AsRef<Path>>(path: P) -> io::Result<File> {
+        open_mode(pb(&path), 1)
     }
 
     pub fn options() -> OpenOptions {
@@ -132,7 +114,7 @@ impl OpenOptions {
         self
     }
 
-    pub fn open<P: AsPath>(&self, path: P) -> io::Result<File> {
+    pub fn open<P: AsRef<Path>>(&self, path: P) -> io::Result<File> {
         let (r, w, a, t, c, n) = (self.read, self.write, self.append, self.truncate, self.create, self.create_new);
         // rustc 1.97's checks (unix get_access_mode, then
         // get_creation_mode), with its messages
@@ -144,7 +126,7 @@ impl OpenOptions {
             return Err(io::Error::msg(io::ErrorKind::InvalidInput, "creating or truncating a file requires write or append access"));
         }
         let bits = r as u32 | (w as u32) << 1 | (a as u32) << 2 | (t as u32) << 3 | (c as u32) << 4 | (n as u32) << 5;
-        open_mode(path.path_bytes(), 0x100 | bits)
+        open_mode(pb(&path), 0x100 | bits)
     }
 }
 
@@ -204,7 +186,7 @@ impl Drop for File {
 
 // (matches, not `?`: the host build's Result is std-lite's own)
 
-pub fn read_to_string<P: AsPath>(path: P) -> io::Result<String> {
+pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
     let mut f = match File::open(path) {
         Ok(f) => f,
         Err(e) => return Err(e),
@@ -216,7 +198,7 @@ pub fn read_to_string<P: AsPath>(path: P) -> io::Result<String> {
     }
 }
 
-pub fn read<P: AsPath>(path: P) -> io::Result<Vec<u8>> {
+pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
     let mut f = match File::open(path) {
         Ok(f) => f,
         Err(e) => return Err(e),
@@ -230,25 +212,25 @@ pub fn read<P: AsPath>(path: P) -> io::Result<Vec<u8>> {
 
 /// G250: any `C: AsRef<[u8]>` contents, as std's (str, String, byte
 /// arrays and b".." literals, slices, Vec<u8>, and references to them).
-pub fn write<P: AsPath, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result<()> {
+pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result<()> {
     match File::create(path) {
         Ok(mut f) => f.write_all(contents.as_ref()),
         Err(e) => Err(e),
     }
 }
 
-pub fn remove_file<P: AsPath>(path: P) -> io::Result<()> {
-    path_call(path.path_bytes(), 0)
+pub fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
+    path_call(pb(&path), 0)
 }
 
 /// G170: a new directory (std's mode, 0o777 less the umask).
-pub fn create_dir<P: AsPath>(path: P) -> io::Result<()> {
-    path_call(path.path_bytes(), 1)
+pub fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
+    path_call(pb(&path), 1)
 }
 
 /// G170: removes an empty directory.
-pub fn remove_dir<P: AsPath>(path: P) -> io::Result<()> {
-    path_call(path.path_bytes(), 2)
+pub fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
+    path_call(pb(&path), 2)
 }
 
 /// rs_unlink (0), rs_mkdir (1) or rs_rmdir (2) of a checked path.
@@ -273,8 +255,8 @@ fn path_call(path: &[u8], op: u8) -> io::Result<()> {
 
 /// G170: the entries of a directory, without `.` and `..`, in the order
 /// the file system gives them (as rustc's readdir).
-pub fn read_dir<P: AsPath>(path: P) -> io::Result<ReadDir> {
-    let p = match checked(path.path_bytes()) {
+pub fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
+    let p = match checked(pb(&path)) {
         Ok(p) => p,
         Err(e) => return Err(e),
     };
@@ -351,8 +333,8 @@ impl Drop for ReadDir {
     }
 }
 
-/// One of read_dir's entries: its path (the root joined with the name;
-/// rsc has no PathBuf, so no `path()`), `file_name`, and rustc's Debug.
+/// One of read_dir's entries: its path (the root joined with the name),
+/// `file_name`, and rustc's Debug.
 pub struct DirEntry {
     path: OsString,
     name_at: usize,
@@ -360,7 +342,11 @@ pub struct DirEntry {
 
 impl DirEntry {
     pub fn file_name(&self) -> OsString {
-        OsString::__from_bytes(&self.path.__bytes()[self.name_at..])
+        OsString::__from_bytes(&self.path.as_encoded_bytes()[self.name_at..])
+    }
+
+    pub fn path(&self) -> PathBuf {
+        PathBuf::from(self.path.clone())
     }
 }
 

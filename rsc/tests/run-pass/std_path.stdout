@@ -1,0 +1,38 @@
+Some("file.txt") Some("txt") Some("/tmp/dir")
+a/b.rs Some("b")
+x/y true
+"": name None stem None ext None parent None abs false
+"/": name None stem None ext None parent None abs true
+"a": name Some("a") stem Some("a") ext None parent Some("") abs false
+"a/": name Some("a") stem Some("a") ext None parent Some("") abs false
+"a//b//": name Some("b") stem Some("b") ext None parent Some("a") abs false
+"./a": name Some("a") stem Some("a") ext None parent Some(".") abs false
+".": name None stem None ext None parent Some("") abs false
+"..": name None stem None ext None parent Some("") abs false
+"a/..": name None stem None ext None parent Some("a") abs false
+"/a/./b/.": name Some("b") stem Some("b") ext None parent Some("/a") abs true
+".bashrc": name Some(".bashrc") stem Some(".bashrc") ext None parent Some("") abs false
+"a.tar.gz": name Some("a.tar.gz") stem Some("a.tar") ext Some("gz") parent Some("") abs false
+"a.": name Some("a.") stem Some("a") ext Some("") parent Some("") abs false
+"../x.y/": name Some("x.y") stem Some("x") ext Some("y") parent Some("..") abs false
+"//x": name Some("x") stem Some("x") ext None parent Some("/") abs true
+[RootDir, Normal("usr"), Normal("lib"), ParentDir, Normal("x")]
+["b", "a", "."] Components([Normal("a"), Normal("b"), Normal("c")])
+"/etc/hosts"
+"/abs"
+true false
+"/"
+true "dir/name.tar.zip"
+true "dir/name.tar"
+"dir/other.txt" "dir/other.md" "dir/z"
+false false
+true false
+true false
+true false
+["/x", "a", "a/z", "b/a"]
+Some(1) None
+[   usr/local/bin] [a   ] usr/local/bin
+"usr/local/bin" 13 Some("usr/local/bin")
+true "x/y"
+Ok("hi")
+"std_path.d/f.txt" Some("txt")
