@@ -593,7 +593,7 @@ Probed so they're ranked with the rest; each carries `//@ by-design:`.
 
 ## 2. The matrix
 
-The class columns are for **plan head f22f947e** (2026-12-01), on all
+The class columns are for **plan head 06a96406** (2026-12-01), on all
 **379 probes**. It was run natively, in a heavy.sh slot. The results are
 in `rsc/tests/coverage/results.tsv`.
 
@@ -605,6 +605,8 @@ one of the 21 probes added after d4cd7ebe, not one of the old 358. The
 
 The earlier heads are kept as works counts, on the old 358 (630d2355's
 on all 379 too):
+- f22f947e, in `results-f22f947e.tsv`, native (21c10ee1, 363df87b,
+  b5171d0e, c648d38f and f03a0cc9 had the same class for every probe);
 - e8a375d7, in `results-e8a375d7.tsv`, native (f6ae0086, 40cad54f, 1e904b7f
   and 8062fc82 had the same class for every probe; on e8a375d7
   `design/instant` gets past `Duration` (G141) and fails only at
@@ -653,53 +655,53 @@ probe's class, its first error and every other error rsc reported.
 
 Areas are in section 1.3's order, by commonness.
 
-| Area | Probes (358) | works c281289 | works 61fafed | works ddfacfec | works b52272e4 | works 72919300 | works d4cd7ebe | works 630d2355 | works 0e5b5990 | works e013d460 | works d43a3e19 | works ec4ef0c3 | works 0808d081 | works 49dc1592 | works e8a375d7 | works (358) | Probes (379) | works | wrong | rejects (compiler) | rejects (std) | by design |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| basics | 22 | 20 | 20 | 21 | 21 | 21 | 21 | 21 | 21 | 21 | 21 | 21 | 21 | 21 | 21 | 21 | 23 | 22 | 0 | 0 | 0 | 1 |
-| control | 10 | 9 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |
-| own | 10 | 9 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |
-| structs | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |
-| patterns | 22 | 19 | 21 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 0 | 0 | 0 | 0 |
-| str | 31 | 8 | 18 | 20 | 20 | 24 | 25 | 26 | 26 | 30 | 30 | 30 | 30 | 30 | 30 | 31 | 31 | 31 | 0 | 0 | 0 | 0 |
-| vec | 26 | 10 | 11 | 11 | 12 | 17 | 20 | 20 | 21 | 25 | 25 | 26 | 26 | 26 | 26 | 26 | 30 | 29 | 0 | 0 | 1 | 0 |
-| fmt | 20 | 16 | 16 | 18 | 18 | 18 | 20 | 20 | 20 | 20 | 20 | 20 | 20 | 20 | 20 | 20 | 20 | 20 | 0 | 0 | 0 | 0 |
-| iter | 30 | 8 | 17 | 20 | 21 | 23 | 25 | 26 | 26 | 27 | 27 | 27 | 27 | 27 | 30 | 30 | 30 | 30 | 0 | 0 | 0 | 0 |
-| closures | 12 | 7 | 7 | 9 | 10 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 0 | 0 | 0 | 0 |
-| optres | 10 | 3 | 5 | 6 | 7 | 8 | 8 | 9 | 9 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |
-| errors | 16 | 11 | 11 | 13 | 13 | 13 | 13 | 13 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 25 | 24 | 0 | 0 | 1 | 0 |
-| hash | 14 | 9 | 12 | 12 | 12 | 12 | 14 | 14 | 14 | 14 | 14 | 14 | 14 | 14 | 14 | 14 | 16 | 16 | 0 | 0 | 0 | 0 |
-| traits | 40 | 23 | 25 | 28 | 32 | 32 | 33 | 36 | 36 | 38 | 39 | 39 | 39 | 39 | 39 | 39 | 43 | 41 | 0 | 0 | 1 | 1 |
-| num | 22 | 6 | 6 | 7 | 8 | 10 | 19 | 19 | 21 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 0 | 0 | 0 | 0 |
-| io | 17 | 10 | 14 | 14 | 14 | 14 | 14 | 15 | 15 | 15 | 15 | 15 | 15 | 15 | 15 | 15 | 18 | 15 | 0 | 0 | 3 | 0 |
-| ptr | 13 | 9 | 11 | 11 | 11 | 11 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 13 | 12 | 0 | 0 | 1 | 0 |
-| coll | 6 | 0 | 0 | 0 | 0 | 0 | 3 | 3 | 3 | 4 | 6 | 6 | 6 | 6 | 6 | 6 | 7 | 7 | 0 | 0 | 0 | 0 |
-| modules | 10 | 8 | 8 | 8 | 9 | 9 | 9 | 9 | 9 | 9 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |
-| macros | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 4 |
-| advanced | 6 | 1 | 2 | 3 | 3 | 3 | 3 | 3 | 3 | 4 | 5 | 5 | 5 | 6 | 6 | 6 | 6 | 6 | 0 | 0 | 0 | 0 |
-| design | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 0 | 7 |
-| **total** | **358** | **196** | **234** | **253** | **263** | **279** | **303** | **310** | **316** | **331** | **336** | **337** | **337** | **338** | **341** | **342** | **379** | **359** | **0** | **0** | **7** | **13** |
+| Area | Probes (358) | works c281289 | works 61fafed | works ddfacfec | works b52272e4 | works 72919300 | works d4cd7ebe | works 630d2355 | works 0e5b5990 | works e013d460 | works d43a3e19 | works ec4ef0c3 | works 0808d081 | works 49dc1592 | works e8a375d7 | works f22f947e | works (358) | Probes (379) | works | wrong | rejects (compiler) | rejects (std) | by design |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| basics | 22 | 20 | 20 | 21 | 21 | 21 | 21 | 21 | 21 | 21 | 21 | 21 | 21 | 21 | 21 | 21 | 21 | 23 | 22 | 0 | 0 | 0 | 1 |
+| control | 10 | 9 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |
+| own | 10 | 9 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |
+| structs | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |
+| patterns | 22 | 19 | 21 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 0 | 0 | 0 | 0 |
+| str | 31 | 8 | 18 | 20 | 20 | 24 | 25 | 26 | 26 | 30 | 30 | 30 | 30 | 30 | 30 | 31 | 31 | 31 | 31 | 0 | 0 | 0 | 0 |
+| vec | 26 | 10 | 11 | 11 | 12 | 17 | 20 | 20 | 21 | 25 | 25 | 26 | 26 | 26 | 26 | 26 | 26 | 30 | 29 | 0 | 0 | 1 | 0 |
+| fmt | 20 | 16 | 16 | 18 | 18 | 18 | 20 | 20 | 20 | 20 | 20 | 20 | 20 | 20 | 20 | 20 | 20 | 20 | 20 | 0 | 0 | 0 | 0 |
+| iter | 30 | 8 | 17 | 20 | 21 | 23 | 25 | 26 | 26 | 27 | 27 | 27 | 27 | 27 | 30 | 30 | 30 | 30 | 30 | 0 | 0 | 0 | 0 |
+| closures | 12 | 7 | 7 | 9 | 10 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 0 | 0 | 0 | 0 |
+| optres | 10 | 3 | 5 | 6 | 7 | 8 | 8 | 9 | 9 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |
+| errors | 16 | 11 | 11 | 13 | 13 | 13 | 13 | 13 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 25 | 24 | 0 | 0 | 1 | 0 |
+| hash | 14 | 9 | 12 | 12 | 12 | 12 | 14 | 14 | 14 | 14 | 14 | 14 | 14 | 14 | 14 | 14 | 14 | 16 | 16 | 0 | 0 | 0 | 0 |
+| traits | 40 | 23 | 25 | 28 | 32 | 32 | 33 | 36 | 36 | 38 | 39 | 39 | 39 | 39 | 39 | 39 | 39 | 43 | 41 | 0 | 0 | 1 | 1 |
+| num | 22 | 6 | 6 | 7 | 8 | 10 | 19 | 19 | 21 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 0 | 0 | 0 | 0 |
+| io | 17 | 10 | 14 | 14 | 14 | 14 | 14 | 15 | 15 | 15 | 15 | 15 | 15 | 15 | 15 | 15 | 16 | 18 | 17 | 0 | 0 | 1 | 0 |
+| ptr | 13 | 9 | 11 | 11 | 11 | 11 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 13 | 12 | 0 | 0 | 1 | 0 |
+| coll | 6 | 0 | 0 | 0 | 0 | 0 | 3 | 3 | 3 | 4 | 6 | 6 | 6 | 6 | 6 | 6 | 6 | 7 | 7 | 0 | 0 | 0 | 0 |
+| modules | 10 | 8 | 8 | 8 | 9 | 9 | 9 | 9 | 9 | 9 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |
+| macros | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 4 |
+| advanced | 6 | 1 | 2 | 3 | 3 | 3 | 3 | 3 | 3 | 4 | 5 | 5 | 5 | 6 | 6 | 6 | 6 | 6 | 6 | 0 | 0 | 0 | 0 |
+| design | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 0 | 7 |
+| **total** | **358** | **196** | **234** | **253** | **263** | **279** | **303** | **310** | **316** | **331** | **336** | **337** | **337** | **338** | **341** | **342** | **343** | **379** | **361** | **0** | **0** | **5** | **13** |
 
 ### 2.2 By rank
 
 **The old 358**, every head:
 
-| Rank | Probes | works c281289 | works 61fafed | works ddfacfec | works b52272e4 | works 72919300 | works d4cd7ebe | works 630d2355 | works 0e5b5990 | works e013d460 | works d43a3e19 | works ec4ef0c3 | works 0808d081 | works 49dc1592 | works e8a375d7 | works | wrong | rejects (compiler) | rejects (std) | by design |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 98 | 75 (77%) | 86 (88%) | 89 (91%) | 91 (93%) | 94 (96%) | 95 (97%) | 97 (99%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 0 | 0 | 0 | 0 |
-| 2 | 155 | 82 (53%) | 102 (66%) | 112 (72%) | 118 (76%) | 126 (81%) | 138 (89%) | 141 (91%) | 145 (94%) | 149 (96%) | 150 (97%) | 151 (97%) | 151 (97%) | 151 (97%) | 151 (97%) | 151 (97%) | 0 | 0 | 2 | 2 |
-| 3 | 82 | 35 (43%) | 41 (50%) | 46 (56%) | 48 (59%) | 53 (65%) | 60 (73%) | 62 (76%) | 63 (77%) | 70 (85%) | 72 (88%) | 72 (88%) | 72 (88%) | 72 (88%) | 73 (89%) | 73 (89%) | 0 | 0 | 2 | 7 |
-| 4 | 23 | 4 (17%) | 5 (22%) | 6 (26%) | 6 (26%) | 6 (26%) | 10 (43%) | 10 (43%) | 10 (43%) | 14 (61%) | 16 (70%) | 16 (70%) | 16 (70%) | 17 (74%) | 19 (83%) | 20 (87%) | 0 | 0 | 0 | 3 |
-| **all** | **358** | **196 (55%)** | **234 (65%)** | **253 (71%)** | **263 (73%)** | **279 (78%)** | **303 (85%)** | **310 (87%)** | **316 (88%)** | **331 (92%)** | **336 (94%)** | **337 (94%)** | **337 (94%)** | **338 (94%)** | **341 (95%)** | **342 (96%)** | **0** | **0** | **4** | **12** |
+| Rank | Probes | works c281289 | works 61fafed | works ddfacfec | works b52272e4 | works 72919300 | works d4cd7ebe | works 630d2355 | works 0e5b5990 | works e013d460 | works d43a3e19 | works ec4ef0c3 | works 0808d081 | works 49dc1592 | works e8a375d7 | works f22f947e | works | wrong | rejects (compiler) | rejects (std) | by design |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 98 | 75 (77%) | 86 (88%) | 89 (91%) | 91 (93%) | 94 (96%) | 95 (97%) | 97 (99%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 0 | 0 | 0 | 0 |
+| 2 | 155 | 82 (53%) | 102 (66%) | 112 (72%) | 118 (76%) | 126 (81%) | 138 (89%) | 141 (91%) | 145 (94%) | 149 (96%) | 150 (97%) | 151 (97%) | 151 (97%) | 151 (97%) | 151 (97%) | 151 (97%) | 151 (97%) | 0 | 0 | 2 | 2 |
+| 3 | 82 | 35 (43%) | 41 (50%) | 46 (56%) | 48 (59%) | 53 (65%) | 60 (73%) | 62 (76%) | 63 (77%) | 70 (85%) | 72 (88%) | 72 (88%) | 72 (88%) | 72 (88%) | 73 (89%) | 73 (89%) | 74 (90%) | 0 | 0 | 1 | 7 |
+| 4 | 23 | 4 (17%) | 5 (22%) | 6 (26%) | 6 (26%) | 6 (26%) | 10 (43%) | 10 (43%) | 10 (43%) | 14 (61%) | 16 (70%) | 16 (70%) | 16 (70%) | 17 (74%) | 19 (83%) | 20 (87%) | 20 (87%) | 0 | 0 | 0 | 3 |
+| **all** | **358** | **196 (55%)** | **234 (65%)** | **253 (71%)** | **263 (73%)** | **279 (78%)** | **303 (85%)** | **310 (87%)** | **316 (88%)** | **331 (92%)** | **336 (94%)** | **337 (94%)** | **337 (94%)** | **338 (94%)** | **341 (95%)** | **342 (96%)** | **343 (96%)** | **0** | **0** | **3** | **12** |
 
 **All 379**:
 
-| Rank | Probes | works 630d2355 | works 0e5b5990 | works e013d460 | works d43a3e19 | works ec4ef0c3 | works 0808d081 | works 49dc1592 | works e8a375d7 | works | wrong | rejects (compiler) | rejects (std) | by design |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 98 | 97 (99%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 0 | 0 | 0 | 0 |
-| 2 | 166 | 144 (87%) | 153 (92%) | 157 (95%) | 159 (96%) | 160 (96%) | 161 (97%) | 161 (97%) | 161 (97%) | 161 (97%) | 0 | 0 | 3 | 2 |
-| 3 | 90 | 63 (70%) | 65 (72%) | 74 (82%) | 79 (88%) | 79 (88%) | 79 (88%) | 79 (88%) | 80 (89%) | 80 (89%) | 0 | 0 | 3 | 7 |
-| 4 | 25 | 10 (40%) | 10 (40%) | 14 (56%) | 16 (64%) | 16 (64%) | 16 (64%) | 17 (68%) | 19 (76%) | 20 (80%) | 0 | 0 | 1 | 4 |
-| **all** | **379** | **314 (83%)** | **326 (86%)** | **343 (91%)** | **352 (93%)** | **353 (93%)** | **354 (93%)** | **355 (94%)** | **358 (94%)** | **359 (95%)** | **0** | **0** | **7** | **13** |
+| Rank | Probes | works 630d2355 | works 0e5b5990 | works e013d460 | works d43a3e19 | works ec4ef0c3 | works 0808d081 | works 49dc1592 | works e8a375d7 | works f22f947e | works | wrong | rejects (compiler) | rejects (std) | by design |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 98 | 97 (99%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 0 | 0 | 0 | 0 |
+| 2 | 166 | 144 (87%) | 153 (92%) | 157 (95%) | 159 (96%) | 160 (96%) | 161 (97%) | 161 (97%) | 161 (97%) | 161 (97%) | 161 (97%) | 0 | 0 | 3 | 2 |
+| 3 | 90 | 63 (70%) | 65 (72%) | 74 (82%) | 79 (88%) | 79 (88%) | 79 (88%) | 79 (88%) | 80 (89%) | 80 (89%) | 82 (91%) | 0 | 0 | 1 | 7 |
+| 4 | 25 | 10 (40%) | 10 (40%) | 14 (56%) | 16 (64%) | 16 (64%) | 16 (64%) | 17 (68%) | 19 (76%) | 20 (80%) | 20 (80%) | 0 | 0 | 1 | 4 |
+| **all** | **379** | **314 (83%)** | **326 (86%)** | **343 (91%)** | **352 (93%)** | **353 (93%)** | **354 (93%)** | **355 (94%)** | **358 (94%)** | **359 (95%)** | **361 (95%)** | **0** | **0** | **5** | **13** |
 
 ### 2.3 Reading it
 
@@ -709,9 +711,20 @@ On the old 358:
 - **Rank 2:** 82 of 155, then 102, 112, 118, 126, 138, 141, 145, 149,
   150, then **151 (97%)** since ec4ef0c3.
 - **All probes:** 196, then 234, 253, 263, 279, 303, 310, 316, 331, 336,
-  337, 337, 338, 341, then **342 (96%)**.
+  337, 337, 338, 341, 342, then **343 (96%)**.
 
-On all 379: rank 1 **98/98**, rank 2 **161/166**, all **359/379 (95%)**.
+On all 379: rank 1 **98/98**, rank 2 **161/166**, all **361/379 (95%)**.
+
+- **What 06a96406 brings** (+2 over f22f947e, no drops): L's G167
+  (`env::set_var`, `remove_var`, `var_os`) and G170 (`fs::create_dir`,
+  `create_dir_all`, `remove_dir`, `read_dir`), on C's G195 runtime calls,
+  so `io/env_var_default` and `io/open_options` work.
+- **Left (5, all std):** rank 2's three `Box<[T]>`/`Box<str>` probes
+  (`vec/from_array`, `ptr/box_basic`, `traits/std_from`, G149), rank 3's
+  `io/path` (`Path`/`PathBuf`, G171) and rank 4's `errors/downcast`
+  (Any, G178).
+
+**On f22f947e** (r1 98/98, r2 161/166, all 359/379):
 
 - **What f22f947e brings** (+1 over e8a375d7, no drops): L's G144,
   `std::borrow::Cow` and `ToOwned`, so `str/cow` works. G210 (`TryFrom<Vec<T>>
@@ -720,11 +733,6 @@ On all 379: rank 1 **98/98**, rank 2 **161/166**, all **359/379 (95%)**.
   `basics/i128` is `//@ by-design:` now, so it counts as by design, not
   as a compiler reject. G142 is excluded. **No compiler rejects are
   left.**
-- **Still failing at rank 2** (3, all std): `vec/from_array`,
-  `ptr/box_basic` and `traits/std_from`, all `Box<[T]>`/`Box<str>`
-  (G149). The other 4 std rejects are rank 3 (`io/env_var_default`
-  G167, `io/open_options` G170, `io/path` G171) and rank 4
-  (`errors/downcast`, G178).
 
 **On f6ae0086** (r1 98/98, r2 161/166, all 358/379):
 
@@ -838,7 +846,6 @@ probes in brackets.
 | 9 | slice methods: `windows`, `chunks`, `chunks_exact`, `is_sorted` and `get(a..b)` (**G60**), `binary_search_by`, `partition_point`, `rotate_left`/`right`, `drain`, `splice`, `dedup_by_key`, `shrink_to_fit`, `into_boxed_slice`, `as_mut_ptr` | `fn main() { println!("{}", [1, 2, 3].windows(2).count()); }` | std | L | S–M | 9 (2) | partly: everything listed is in (e013d460) but `into_boxed_slice` | G149 (`into_boxed_slice`) | `windows`/`chunks` are everyday Advent-of-Code tools. `get(range)` needs SliceIndex |
 | 17 | const generics, **by design for now** | `fn sum<const N: usize>(a: [i32; N]) -> i32 { a.iter().sum() }` | by design | S + C | L | 1 (0) | partly (76fa1929): const parameters on impls (G3, G153) and on fns (**G209**: `fn sum<const N: usize>`, turbofish) are in; on structs (`struct Buf<const N: usize>`) by design | by design (structs); G209, G153 | rank 2. **G3** (plan 3.9, batch 10) was the minimal part: `const N: usize` on impls only, for std's `[T; N]` impls (gap #37). G209 added fns, for `std::array::from_fn`. `design/const_generic` now fails only at its const-generic struct
 | 18 | std conversions: **G85** (`TryFrom`/`TryInto` from the 2021 prelude, `From<char> for String`, `from_utf8`); `char::from_u32` (**G41**); `from_str_radix` (**G54**); and `Into<Vec<u8>>`/`Box<str>`/`Option<T>` | `fn main() { println!("{:?}", u8::try_from(300i32).is_err()); }` | std | L | S | 4 (0) | partly: all of it is in (e013d460) but `Into<Box<str>>` | G149 (`Box<str>`) | |
-| 35 | **G110**: `env::var` | `fn main() { println!("{}", std::env::var("X").is_err()); }` | std + runtime | L | S | 1 (0) | partly: `env::var` is in (630d2355); `var_os`, `set_var` and `remove_var` are open | G167 | the Book's 12.5. Batch 9b adds `io/env_var_default` (`unwrap_or_else`, `var_os`, `set_var`/`remove_var`)
 | 36 | `std::time::Instant` / `Duration`, **by design for now** | `fn main() { let t = std::time::Instant::now(); println!("{}", t.elapsed().as_secs() < 60); }` | by design | L + C (a clock call) | S–M | 1 (0) | partly (e8a375d7): `Duration` is in (G141); `Instant` by design | by design (`Instant`) | rank 3. The highest by-design item after const generics (#17). `design/instant` now fails only at `Instant::now()` |
 | 37 | **G3**: std's `[T; N]` impls: `Vec/VecDeque/HashMap/BTreeMap/BinaryHeap::from([..])`, `Box<[T]>::from`, `Hash` for arrays, `Vec<T> == [T; N]` and `&[T] == [T; N]` (G76), `[[T; N]].concat()`, `<[T; N]>::try_from(&[T])`, `array.map`, and user `impl<const N: usize> Tr for [T; N]` | `use std::collections::HashSet; fn main() { let s: HashSet<[i32; 2]> = [[0, 0]].into_iter().collect(); println!("{}", s.len()); }` → "`[i32; 2]: Hash` is not satisfied" | compiler + std | S (G3) + L | M | 8 (0), batch 9b probes | partly: G3, `HashMap::from`/`HashSet::from`, Hash, `concat` and `try_from(&[T])` (e013d460), the slice comparisons (G197, G76-S) and `From<[T; N]>` for VecDeque/BTreeSet (G36) (d43a3e19), and `arr.map` (G158, 0808d081) are in; `Box<[T]>::from` is open | G149 (`Box<[T]>`) | probes: `vec/from_array`, `eq_array`, `slice_to_array` (rank 2), `concat_arrays`, `hash/array_key`, `coll/from_array`, `traits/impl_for_array` (rank 3), `basics/array_by_value` (rank 2, `arr.map`) |
 
@@ -855,6 +862,11 @@ size, on the board's heap, and nullable pointers didn't have rustc's ABI.
 **Section 3.1 has no open rows on d4cd7ebe.**
 
 ### 3.2 Fixed
+
+**On plan head 06a96406 (since f22f947e).** Row #35 is retired:
+- **#35 G110/G167**, `env::var` and the rest: `var_os`, `set_var` and
+  `remove_var` (G167, on C's G195 runtime calls).
+- **Not in the list:** G170's `fs::create_dir`, `read_dir` (3.3).
 
 **On plan head f22f947e (since e8a375d7).** No row retired: `Cow` (G144)
 was below the list (3.3). i128 is by design now (2026-12-01).
@@ -991,7 +1003,7 @@ and #29 are retired:
 In rough order. Each one blocks a single rank-3 or rank-4 probe, or is by
 design.
 - **`Path`/`PathBuf`** (G171). Known: there are no custom DSTs.
-- **`OpenOptions`, `fs::create_dir`, `read_dir`** (L+C, M; G170).
+- **`OpenOptions`, `fs::create_dir`, `read_dir`** (L+C, M): in (G170 on C's G195, 06a96406); `DirEntry::path()` waits for G171.
 - **`std::num::Wrapping`** (L, S): in (G172, e013d460).
 - **`Cow`** (L, M): in (G144, f22f947e).
 - **`PhantomData`** (L+S, S): in (G175, e013d460).
