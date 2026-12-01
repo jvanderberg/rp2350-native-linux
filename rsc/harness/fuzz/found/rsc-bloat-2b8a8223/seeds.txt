@@ -8,3 +8,5 @@
 6151383 --size 1.0 --m5 --drop 0 --eq --ord --conv --m6 (gen.py of c012eb1)
 6160030 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv --m6 (gen.py of 4181d5a)
 6161657 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv --m6 (gen.py of 4181d5a)
+23500533 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv --m6 (gen.py of 23780e83)
+23602156 --size 1.0 --drop 1 --clone --heap --m7 --dyn (gen.py of 23780e83)
