@@ -520,24 +520,25 @@ impl<'a, T: super::cmp::PartialEq<U>, U, const N: usize> super::cmp::PartialEq<[
     }
 }
 
-/// G132: core's `impl<I: Iterator + ?Sized> Iterator for Box<I>`, for the
-/// boxed dyn only (`Box<dyn Iterator<Item = T>>`): with rsc's method
-/// probe, a generic `Box<I>` impl took `b.cmp(&c)` on a Box<i32> for
-/// Iterator::cmp (G220). Here, not iter.rs: std-lite's Box is `T: Sized`
-/// under rustc.
-impl<'d, T> super::iter::Iterator for super::boxed::Box<dyn super::iter::Iterator<Item = T> + 'd> {
-    type Item = T;
-    fn next(&mut self) -> super::option::Option<T> {
+/// G132: core's `impl<I: Iterator + ?Sized> Iterator for Box<I>`, as
+/// `&mut I`'s (through __RscSpecOf, so `Box<dyn Iterator>` works; after
+/// S's G220). Here, not iter.rs: std-lite's Box is `T: Sized` under rustc.
+impl<I: super::iter::__RscSpecOf + ?Sized> super::iter::Iterator for super::boxed::Box<I> {
+    type Item = I::Item;
+    fn __rsc_spec() -> u8 {
+        I::__rsc_spec_of() & 1
+    }
+    fn next(&mut self) -> super::option::Option<I::Item> {
         (**self).next()
     }
     fn size_hint(&self) -> (usize, super::option::Option<usize>) {
         (**self).size_hint()
     }
-    fn nth(&mut self, n: usize) -> super::option::Option<T> {
+    fn nth(&mut self, n: usize) -> super::option::Option<I::Item> {
         (**self).nth(n)
     }
-    fn try_fold<B, F: FnMut(B, T) -> R, R: super::iter::RscTry<B>>(&mut self, init: B, f: F) -> R {
-        super::iter::__RscSpecOf::__rsc_try_fold_of(&mut **self, init, f)
+    fn try_fold<B, F: FnMut(B, I::Item) -> R, R: super::iter::RscTry<B>>(&mut self, init: B, f: F) -> R {
+        (**self).__rsc_try_fold_of(init, f)
     }
     fn __rsc_advance_by(&mut self, n: usize) -> usize {
         (**self).__rsc_advance_by(n)
