@@ -22,9 +22,14 @@
  * One thread only: clone without CLONE_VFORK or a fork's SIGCHLD fails
  * with ENOSYS; with them (posix_spawn, vfork, fork) the child is a host
  * fork, as qemu-user makes it, and execve runs the host's program (or,
- * for an Arm ELF file, armrun on it). Signals are not delivered to
- * the program's handlers: a fault or a signal the program sends itself
- * ends it, with the signal's default action.
+ * for an Arm ELF file, armrun on it). Signals: a signal the program
+ * sends itself (kill, tkill, tgkill, raise), or a host signal it has a
+ * handler for (SIGWINCH, SIGINT, ..), is delivered at the next system
+ * call's return, as Linux's ARM kernel does it: an rt_sigframe (sigframe
+ * without SA_SIGINFO) on the stack, r0 = the signal, lr = sa_restorer (or
+ * a trampoline in the kuser page), and sigreturn / rt_sigreturn restoring
+ * it; rt_sigprocmask's mask holds them back. A fault (SIGSEGV, SIGILL,
+ * SIGBUS, ..) ends the program with the signal's default action.
  */
 #include <dirent.h>
 #include <errno.h>
@@ -63,7 +68,15 @@ static uint32_t tls_value;
 static int strace;
 static int exit_status = -1;	/* set when the program ends */
 static int exit_signal;		/* nonzero: ended by this (Linux) signal */
-static uint32_t sig_handler[65];	/* guest's handlers: 0 default, 1 ignore */
+/* the guest's sigactions (handler 0: SIG_DFL, 1: SIG_IGN), its blocked
+ * and pending signals (Linux's bit n-1 for signal n), each pending one's
+ * si_code, and host signals caught for it (sig_deliver takes them) */
+struct sigact { uint32_t handler, flags, restorer, mask[2]; };
+static struct sigact sig_act[65];
+static uint64_t sig_mask, sig_pending;
+static int32_t sig_code[65];
+static volatile sig_atomic_t host_sig[65];
+static int alarm_on;	/* -t: SIGALRM is armrun's */
 static const char *exe_path;
 
 static void die(const char *fmt, ...)
@@ -190,6 +203,19 @@ static int hsig(int s)	/* Linux signal -> host signal (0: none) */
 	case 10: return SIGUSR1;
 	case 12: return SIGUSR2;
 	case 17: return SIGCHLD;
+	case 18: return SIGCONT;
+	case 19: return SIGSTOP;
+	case 20: return SIGTSTP;
+	case 21: return SIGTTIN;
+	case 22: return SIGTTOU;
+	case 23: return SIGURG;
+	case 24: return SIGXCPU;
+	case 25: return SIGXFSZ;
+	case 26: return SIGVTALRM;
+	case 27: return SIGPROF;
+	case 28: return SIGWINCH;
+	case 29: return SIGIO;
+	case 31: return SIGSYS;
 	case 1: case 2: case 3: case 4: case 5: case 6: case 8: case 9: case 11:
 	case 13: case 14: case 15: return s;
 	default: return 0;
@@ -341,14 +367,31 @@ static void stop(int status, int sig)
 	uc_emu_stop(uc);
 }
 
-static void kill_self(int lsig)	/* a signal the program sent itself, or a fault */
+static int sig_default_ignored(int l)	/* SIGCHLD, SIGCONT, SIGURG, SIGWINCH */
 {
-	uint32_t h = lsig < 65 ? sig_handler[lsig] : 0;
-	if (h == 1 && lsig != 9) return;	/* ignored */
-	switch (lsig) {	/* default action: ignore */
-	case 17: case 23: case 28: return;	/* SIGCHLD, SIGURG, SIGWINCH */
-	}
+	return l == 17 || l == 18 || l == 23 || l == 28;
+}
+
+static void fault_sig(int lsig)	/* a fault: the default action, never a handler */
+{
+	if (sig_act[lsig].handler == 1 && lsig != 9) return;	/* ignored */
+	if (sig_default_ignored(lsig)) return;
 	stop(128 + lsig, lsig);
+}
+
+/* a signal the program sent itself (code: SI_USER 0, SI_TKILL -6),
+ * delivered at the system call's return (sig_deliver) */
+static void kill_self(int lsig, int32_t code)
+{
+	if (lsig < 1 || lsig > 64) return;
+	sig_pending |= 1ull << (lsig - 1);
+	sig_code[lsig] = code;
+}
+
+static void on_host_sig(int h)
+{
+	int l = lsig(h);
+	if (l > 0 && l < 65) host_sig[l] = 1;
 }
 
 /* ---- system calls ---- */
@@ -559,6 +602,99 @@ static void get_timespec(uint32_t a, struct timespec *ts, int t64)
 {
 	if (t64) { int64_t v[2] = {0}; rd(a, v, 16); ts->tv_sec = v[0]; ts->tv_nsec = (long)v[1]; }
 	else { int32_t v[2] = {0}; rd(a, v, 8); ts->tv_sec = v[0]; ts->tv_nsec = v[1]; }
+}
+
+/* ---- signal frames (arch/arm/kernel/signal.c) ----
+ * sigframe: a ucontext at sp; rt_sigframe: a siginfo (128 bytes), then
+ * the ucontext. ucontext: uc_flags, uc_link, uc_stack (12), sigcontext
+ * (trap_no, error_code, oldmask, r0-r10, fp, ip, sp, lr, pc, cpsr,
+ * fault_address: 84), uc_sigmask (8, padded to 128), uc_regspace (512). */
+#define UC_SIZE 744u
+#define UC_MC 20u
+#define UC_MASK 104u
+#define SIG_TRAMP 0xf00u	/* in the kuser page: sigreturn, rt_sigreturn (Thumb) */
+static const uint8_t sig_tramp[8] = {
+	0x77, 0x27, 0x00, 0xdf,	/* movs r7, #119; svc 0 */
+	0xad, 0x27, 0x00, 0xdf,	/* movs r7, #173; svc 0 */
+};
+static const int sig_regs[17] = {
+	UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_R4, UC_ARM_REG_R5,
+	UC_ARM_REG_R6, UC_ARM_REG_R7, UC_ARM_REG_R8, UC_ARM_REG_R9, UC_ARM_REG_R10, UC_ARM_REG_R11,
+	UC_ARM_REG_R12, UC_ARM_REG_SP, UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_CPSR,
+};
+
+static void put32(uint8_t *b, uint32_t v) { memcpy(b, &v, 4); }
+static uint32_t get32(const uint8_t *b) { uint32_t v; memcpy(&v, b, 4); return v; }
+
+/* at a system call's return: the first pending signal not blocked; its
+ * handler's frame, or its default action */
+static void sig_deliver(void)
+{
+	for (int l = 1; l < 65; l++)
+		if (host_sig[l]) { host_sig[l] = 0; sig_pending |= 1ull << (l - 1); sig_code[l] = 0; }
+	for (;;) {
+		uint64_t ready = sig_pending & ~sig_mask;
+		if (!ready) return;
+		int l = __builtin_ctzll(ready) + 1;
+		sig_pending &= ~(1ull << (l - 1));
+		struct sigact *a = &sig_act[l];
+		if (a->handler == 1) continue;
+		if (a->handler == 0) {
+			if (sig_default_ignored(l)) continue;
+			stop(128 + l, l);
+			return;
+		}
+		int rt = (a->flags & 4) != 0;	/* SA_SIGINFO */
+		uint32_t size = UC_SIZE + (rt ? 128 : 8);
+		uint32_t sp = (reg(UC_ARM_REG_SP) - size) & ~7u;
+		uint8_t f[UC_SIZE + 128];
+		memset(f, 0, sizeof f);
+		uint8_t *uc_ = f + (rt ? 128 : 0);
+		if (rt) {
+			put32(f, (uint32_t)l);
+			put32(f + 8, (uint32_t)sig_code[l]);
+			put32(f + 12, (uint32_t)getpid());
+			put32(f + 16, (uint32_t)getuid());
+		}
+		put32(uc_ + 12, 2);	/* uc_stack.ss_flags: SS_DISABLE */
+		for (int i = 0; i < 17; i++) put32(uc_ + UC_MC + 12 + 4 * i, reg(sig_regs[i]));
+		put32(uc_ + UC_MC + 8, (uint32_t)sig_mask);
+		memcpy(uc_ + UC_MASK, &sig_mask, 8);
+		if (wr(sp, f, size)) { stop(128 + 11, 11); return; }
+		uint64_t m;
+		memcpy(&m, a->mask, 8);
+		sig_mask |= m;
+		if (!(a->flags & 0x40000000)) sig_mask |= 1ull << (l - 1);	/* SA_NODEFER */
+		sig_mask &= ~((1ull << 8) | (1ull << 18));
+		uint32_t handler = a->handler;
+		uint32_t lr = (a->flags & 0x04000000) ? a->restorer : KUSER + SIG_TRAMP + (rt ? 4 : 0) + 1;	/* SA_RESTORER */
+		if (a->flags & 0x80000000) a->handler = 0;	/* SA_RESETHAND */
+		uint32_t r0 = (uint32_t)l, r1 = rt ? sp : 0, r2 = rt ? sp + 128 : 0;
+		uc_reg_write(uc, UC_ARM_REG_R0, &r0);
+		uc_reg_write(uc, UC_ARM_REG_R1, &r1);
+		uc_reg_write(uc, UC_ARM_REG_R2, &r2);
+		uc_reg_write(uc, UC_ARM_REG_SP, &sp);
+		uc_reg_write(uc, UC_ARM_REG_LR, &lr);
+		uc_reg_write(uc, UC_ARM_REG_PC, &handler);	/* bit 0: Thumb */
+		return;
+	}
+}
+
+/* sigreturn, rt_sigreturn: the frame at sp back (r0 is the result) */
+static int32_t sig_return(int rt)
+{
+	uint8_t uc_[UC_SIZE];
+	uint32_t sp = reg(UC_ARM_REG_SP);
+	if (rd(sp + (rt ? 128 : 0), uc_, UC_SIZE)) { stop(128 + 11, 11); return 0; }
+	memcpy(&sig_mask, uc_ + UC_MASK, 8);
+	sig_mask &= ~((1ull << 8) | (1ull << 18));
+	uint32_t v[17];
+	for (int i = 0; i < 17; i++) v[i] = get32(uc_ + UC_MC + 12 + 4 * i);
+	uc_reg_write(uc, UC_ARM_REG_CPSR, &v[16]);
+	for (int i = 1; i < 15; i++) uc_reg_write(uc, sig_regs[i], &v[i]);
+	uint32_t pc = (v[15] & ~1u) | ((v[16] >> 5) & 1);	/* the T bit as PC's bit 0 */
+	uc_reg_write(uc, UC_ARM_REG_PC, &pc);
+	return (int32_t)v[0];
 }
 
 static int32_t syscall_(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5)
@@ -785,17 +921,48 @@ static int32_t syscall_(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint
 	case 199: case 201: return getuid();
 	case 200: case 202: return getgid();
 	case 174: {	/* rt_sigaction (sig, act, oact, sigsetsize) */
-		if (a0 < 1 || a0 > 64 || a0 == 9 || a0 == 19) return -LEINVAL;
-		if (a2) { uint32_t o[5] = { sig_handler[a0], 0, 0, 0, 0 }; wr(a2, o, 20); }
+		if (a0 < 1 || a0 > 64) return -LEINVAL;
+		if (a1 && (a0 == 9 || a0 == 19)) return -LEINVAL;
+		struct sigact *sa = &sig_act[a0], n;
+		if (a1 && rd(a1, &n, sizeof n)) return -LEFAULT;
+		if (a2 && wr(a2, sa, sizeof *sa)) return -LEFAULT;
 		if (a1) {
-			sig_handler[a0] = rd32(a1);
+			*sa = n;
 			int hs = hsig((int)a0);
-			/* SIG_IGN matters to the host for SIGPIPE: EPIPE instead of death */
-			if (hs == SIGPIPE) signal(SIGPIPE, sig_handler[a0] == 1 ? SIG_IGN : SIG_DFL);
+			/* the host's action: SIG_IGN (SIGPIPE: EPIPE instead of
+			 * death), or catch it for the handler; not a fault (they
+			 * are armrun's own) nor -t's SIGALRM */
+			if (hs && hs != SIGSEGV && hs != SIGBUS && hs != SIGILL && hs != SIGFPE && hs != SIGTRAP && !(hs == SIGALRM && alarm_on)) {
+				struct sigaction ha;
+				memset(&ha, 0, sizeof ha);
+				sigemptyset(&ha.sa_mask);
+				ha.sa_handler = n.handler == 0 ? SIG_DFL : n.handler == 1 ? SIG_IGN : on_host_sig;
+				if (n.flags & 0x10000000) ha.sa_flags = SA_RESTART;
+				sigaction(hs, &ha, NULL);
+			}
+			if (n.handler == 1) sig_pending &= ~(1ull << (a0 - 1));
 		}
 		return 0;
 	}
-	case 175: if (a2) { uint32_t z[2] = {0, 0}; wr(a2, z, 8); } return 0;	/* rt_sigprocmask */
+	case 175: {	/* rt_sigprocmask (how, set, oset, sigsetsize) */
+		uint64_t m;
+		if (a1 && rd(a1, &m, 8)) return -LEFAULT;
+		if (a2 && wr(a2, &sig_mask, 8)) return -LEFAULT;
+		if (a1) {
+			if (a0 == 0) sig_mask |= m;	/* SIG_BLOCK */
+			else if (a0 == 1) sig_mask &= ~m;	/* SIG_UNBLOCK */
+			else if (a0 == 2) sig_mask = m;	/* SIG_SETMASK */
+			else return -LEINVAL;
+			sig_mask &= ~((1ull << 8) | (1ull << 18));	/* never SIGKILL, SIGSTOP */
+		}
+		return 0;
+	}
+	case 176: {	/* rt_sigpending */
+		uint64_t m = sig_pending & sig_mask;
+		return wr(a0, &m, 8) ? -LEFAULT : 0;
+	}
+	case 119: case 173:	/* sigreturn, rt_sigreturn */
+		return sig_return(nr == 173);
 	case 186: if (a1) { uint32_t z[3] = {0, 2 /* SS_DISABLE */, 0}; wr(a1, z, 12); } return 0;	/* sigaltstack */
 	case 37:	/* kill: another process is the host's */
 		if ((int32_t)a0 != getpid() && a0 != 0) {
@@ -803,10 +970,12 @@ static int32_t syscall_(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint
 			if (a1 && !hs) return -LEINVAL;
 			return ret(kill((pid_t)(int32_t)a0, hs));
 		}
-		if (a1) kill_self((int)a1);
+		if (a1 > 64) return -LEINVAL;
+		if (a1) kill_self((int)a1, 0);
 		return 0;
 	case 238: case 268:	/* tkill, tgkill: the one thread */
-		kill_self((int)(nr == 268 ? a2 : a1));
+		if ((nr == 268 ? a2 : a1) > 64) return -LEINVAL;
+		kill_self((int)(nr == 268 ? a2 : a1), -6);
 		return 0;
 	case 240: case 422: {	/* futex, futex_time64: one thread */
 		uint32_t op = a1 & 0x7f;
@@ -989,13 +1158,14 @@ static void on_intr(uc_engine *u, uint32_t intno, void *ud)
 			fprintf(stderr, "armrun: syscall %u(%#x, %#x, %#x, %#x, %#x, %#x) = %d\n",
 				nr, a[0], a[1], a[2], a[3], a[4], a[5], r);
 		if (exit_status < 0) uc_reg_write(uc, UC_ARM_REG_R0, &r);
+		if (exit_status < 0) sig_deliver();
 		return;
 	}
 	if (strace) fprintf(stderr, "armrun: exception %u at %#x\n", intno, reg(UC_ARM_REG_PC));
 	switch (intno) {
-	case 1: kill_self(4); break;	/* EXCP_UDEF: SIGILL */
-	case 7: kill_self(5); break;	/* EXCP_BKPT: SIGTRAP */
-	default: kill_self(11); break;	/* aborts: SIGSEGV */
+	case 1: fault_sig(4); break;	/* EXCP_UDEF: SIGILL */
+	case 7: fault_sig(5); break;	/* EXCP_BKPT: SIGTRAP */
+	default: fault_sig(11); break;	/* aborts: SIGSEGV */
 	}
 	if (exit_status < 0) stop(128 + 11, 11);	/* a fault the program ignores: no handlers here */
 }
@@ -1239,12 +1409,13 @@ int main(int argc, char **argv)
 
 	struct rlimit nocore = {0, 0};
 	setrlimit(RLIMIT_CORE, &nocore);
-	if (timeout > 0) { signal(SIGALRM, on_alarm); alarm(timeout); }
+	if (timeout > 0) { signal(SIGALRM, on_alarm); alarm(timeout); alarm_on = 1; }
 
 	if (uc_open(UC_ARCH_ARM, UC_MODE_ARM, &uc) != UC_ERR_OK) die("uc_open failed");
 	uc_ctl_set_cpu_model(uc, UC_CPU_ARM_MAX);
 	if (map_pages(KUSER, PAGE, UC_PROT_READ | UC_PROT_EXEC)) die("cannot map the kuser page");
 	wr(KUSER + 0xf60, kuser_page, sizeof kuser_page);
+	wr(KUSER + SIG_TRAMP, sig_tramp, sizeof sig_tramp);
 
 	uint32_t phdr, phnum;
 	uint32_t entry = load_elf(exe_path, &phdr, &phnum);
@@ -1280,15 +1451,15 @@ int main(int argc, char **argv)
 		uint32_t cpsr = reg(UC_ARM_REG_CPSR);
 		if (e == UC_ERR_OK) {	/* stopped at address 0: a jump to null */
 			if (strace) fprintf(stderr, "armrun: jump to %#x\n", pc);
-			kill_self(11);
+			fault_sig(11);
 			if (exit_status < 0) stop(139, 11);
 			break;
 		}
 		if (strace) fprintf(stderr, "armrun: %s at pc %#x\n", uc_strerror(e), pc);
 		switch (e) {
-		case UC_ERR_INSN_INVALID: kill_self(4); break;
-		case UC_ERR_READ_UNALIGNED: case UC_ERR_WRITE_UNALIGNED: case UC_ERR_FETCH_UNALIGNED: kill_self(7); break;
-		default: kill_self(11); break;
+		case UC_ERR_INSN_INVALID: fault_sig(4); break;
+		case UC_ERR_READ_UNALIGNED: case UC_ERR_WRITE_UNALIGNED: case UC_ERR_FETCH_UNALIGNED: fault_sig(7); break;
+		default: fault_sig(11); break;
 		}
 		if (exit_status < 0) stop(128 + 11, 11);
 		(void)cpsr;
