@@ -252,6 +252,12 @@ impl Sema {
             e.u(a.lifetimes as u64);
             e.u(a.copy_params);
         }
+        // G196: G129's per-ADT Copy masks (`impl<T> Copy for X<T>`)
+        e.n(self.tcx.copy_args.len());
+        for &(a, m) in &self.tcx.copy_args {
+            e.u(a.0 as u64);
+            e.u(m);
+        }
         e.n(self.methods.len());
         for m in &self.methods {
             e.u(m.adt.0 as u64);
@@ -732,6 +738,11 @@ impl Sema {
                 lifetimes,
                 copy_params,
             });
+        }
+        let n = d.n();
+        for _ in 0..n {
+            let (a, m) = (AdtId(d.u()), d.u64());
+            self.tcx.copy_args.push((a, m));
         }
         let n = d.n();
         for _ in 0..n {
