@@ -15,11 +15,13 @@ mod glass;
 #[cfg(target_os = "linux")]
 mod input;
 mod keymap;
+mod layout;
 mod mem;
 mod net;
 mod png;
 mod proto;
 mod raster;
+mod region;
 mod screen;
 mod server;
 mod visual;
@@ -158,9 +160,9 @@ fn handle(srv: &mut Server, board: &mut Board, msg: Msg, notify: &Notify) -> boo
         }
         #[cfg(target_os = "linux")]
         Msg::Signal(sig) => match (sig, board.glass.as_mut()) {
-            (libc::SIGUSR1, Some(g)) => g.release(),
+            (libc::SIGUSR1, Some(g)) => g.release(srv),
             (libc::SIGUSR2, Some(g)) => {
-                g.acquire();
+                g.acquire(srv);
                 board.input.reset();
             }
             (libc::SIGUSR1 | libc::SIGUSR2, None) => {}
@@ -226,12 +228,13 @@ fn main() {
     if let Some(vt) = args.glass {
         let vt = if vt == 0 { glass::stdin_vt().unwrap_or_else(|| die("crystalx: stdin isn't a console: --glass VT")) } else { vt };
         glass::signals(notify.clone());
-        match glass::Glass::open(vt, args.size.0, args.size.1) {
+        match glass::Glass::open(vt, &mut srv) {
             Ok(g) => board.glass = Some(g),
             Err(e) => die::<()>(&format!("crystalx: {e}")),
         }
         input::start(notify.clone());
     }
+    let mut check = std::env::var_os("CRYSTALX_DAMAGECHECK").map(|_| (Vec::new(), 0u64));
     loop {
         // a draw waiting: no longer than until it's due
         let due = board_due(&board);
@@ -247,26 +250,67 @@ fn main() {
             },
         };
         if let Some(m) = m {
+            // a copy to the framebuffer reads the screen: only input (which
+            // draws nothing) goes on while one is under way
+            #[cfg(target_os = "linux")]
+            if !matches!(m, Msg::Input(..)) {
+                if let Some(g) = board.glass.as_ref() {
+                    g.settle();
+                }
+            }
             if !handle(&mut srv, &mut board, m, &notify) {
                 break;
             }
         }
-        let changed = |srv: &Server| {
-            srv.fe.iter().any(|c| matches!(c, server::FeCmd::Show(_) | server::FeCmd::Hide(_) | server::FeCmd::Destroy(_) | server::FeCmd::Configure(_) | server::FeCmd::Raise(_)))
-        };
-        let all = changed(&srv);
+        #[cfg(target_os = "linux")]
+        if !srv.fe.is_empty() || srv.layout_dirty {
+            if let Some(g) = board.glass.as_ref() {
+                g.settle();
+            }
+        }
         screen::handle(&mut srv);
+        if srv.layout_dirty {
+            srv.refresh();
+        }
         #[cfg(target_os = "linux")]
         if let Some(g) = board.glass.as_mut() {
-            g.note(&srv, all || changed(&srv));
-            g.draw(&srv);
+            g.note(&srv);
+            g.draw(&mut srv);
         }
-        let _ = all;
+        if let Some(c) = check.as_mut() {
+            damage_check(c, &srv);
+        }
         srv.fe.clear();
         srv.dirty.clear();
+        srv.dirty_rows.clear();
     }
     // the console back as it was (Glass's drop)
     drop(board);
+}
+
+/// Debug: a copy of the screen kept by its noted rows only, checked
+/// against it (a row drawn but not noted leaves the glass's framebuffers
+/// different).
+fn damage_check(c: &mut (Vec<u8>, u64), srv: &Server) {
+    let scr = srv.screen.borrow();
+    let raster::Buf::Packed { bits, v, .. } = &scr.d else { return };
+    let row = scr.pw as usize * *bits as usize / 8;
+    c.1 += 1;
+    if c.0.len() != v.len() {
+        c.0 = v.to_vec();
+        return;
+    }
+    for &(a, b) in &srv.dirty_rows {
+        let (a, b) = (a.max(0) as usize, (b.max(0) as usize).min(scr.ph as usize));
+        if a < b {
+            c.0[a * row..b * row].copy_from_slice(&v[a * row..b * row]);
+        }
+    }
+    let bad: Vec<usize> = (0..scr.ph as usize).filter(|&y| c.0[y * row..(y + 1) * row] != v[y * row..(y + 1) * row]).collect();
+    if !bad.is_empty() {
+        eprintln!("damage: loop {}: {} rows not noted, {}..{}", c.1, bad.len(), bad[0], bad[bad.len() - 1] + 1);
+        c.0.copy_from_slice(v);
+    }
 }
 
 fn board_due(board: &Board) -> Option<std::time::Duration> {

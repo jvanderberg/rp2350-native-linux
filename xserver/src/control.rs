@@ -164,12 +164,15 @@ pub fn run(srv: &mut Server, line: &str) -> bool {
                 if !srv.viewable(t) || t == SERVER_WIN {
                     continue;
                 }
-                if let Some((w, h)) = srv.top_size(t) {
-                    save(format!("{dir}/{t:x}.png"), w, h, &mut |y, buf| {
-                        buf.fill(0);
-                        srv.compose_into(t, buf, w, 0, -(y as i32), [0, 0, w, 1]);
-                    });
-                }
+                let (Some((w, h)), Some((src, ax, ay))) = (srv.top_size(t), srv.win_source(t)) else { continue };
+                let vis = crate::visual::get();
+                save(format!("{dir}/{t:x}.png"), w, h, &mut |y, buf| {
+                    let p = src.borrow();
+                    p.d.read_to(((y as i32 + ay) * p.pw + ax) as usize, &mut buf[..w as usize]);
+                    if vis.indexed() {
+                        buf.iter_mut().for_each(|v| *v = vis.rgb(*v));
+                    }
+                });
             }
         }
         "move" if nums.len() == 2 => pointer_to(srv, nums[0], nums[1]),

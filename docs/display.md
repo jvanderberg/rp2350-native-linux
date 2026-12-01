@@ -215,6 +215,24 @@ of one black line (a DMA read ring) and the picture in blocks of four
 lines from two buffers over the PIO's ring; the handler fills one block's
 buffer while the DMA sends the other, each framebuffer byte through a
 table of the RGB565 pixels it makes (built from the palette each frame).
+At each frame's start core 1 also takes which framebuffer to show (an
+offset: two small ones fit, so a program can draw in one while the other
+is shown, and flip) and the pointer, which it draws over the lines: 16x16
+pixels of two colours, its picture after the framebuffer
+(`boot/glass/src/area.rs` has the fields). Both are in the features word,
+so a program can tell an older core 1.
+
+A framebuffer too big for two (640x480 at 4 bits) is updated from PSRAM
+with no tear by `RP_GLASS_CHASE` on /dev/glass (`FEATURE_COPY`): Linux
+sets up a DMA channel fed by the XIP block's streaming FIFO and gives
+core 1 the rows; core 1's handler, after each block it reads, lets the
+stream have the rows it has read of that frame, and the rest once the
+frame's picture is read. That frame shows none of the copy and the next
+all of it, and a row has about a frame, from core 1's reading it to its
+reading it again, to be written in: the stream does 10 to 45 MB/s, core 1
+reads 10. The driver's `vbl_check` parameter checks every copy against
+core 1's place (`vbl_stats`, `vbl_log`; `tests/glass-vbltest.c`,
+`tests/glass-xtear.c` make the copies). crystalx uses it (xserver/README.md).
 
 **The PIO text path** (`boot/glass/src/pio.rs`): PIO0's state machine 1
 (the radio has SM0) turns a stream of words into a whole line, its

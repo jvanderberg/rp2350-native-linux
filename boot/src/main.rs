@@ -82,8 +82,11 @@ const CONSOLE_KEEP_MAX_US: u64 = 3_000_000;
 static mut USB_BUS: MaybeUninit<UsbBusAllocator<hal::usb::UsbBus>> = MaybeUninit::uninit();
 /// The config this boot runs with (the Wi-Fi network is borrowed from it).
 static mut CONFIG: config::Config = config::Config::DEFAULT;
-/// 24 KiB (6144 words): the radio's driver future lives on it.
-static CORE1_STACK: hal::multicore::Stack<6144> = hal::multicore::Stack::new();
+/// 23.5 KiB (6016 words): the radio's driver future lives on it. At most
+/// 13.5 KiB was used after a boot with Wi-Fi up (read over SWD, 2026-11-30:
+/// the stack starts zeroed); 512 bytes went to the display's pointer and
+/// flips in core 1's handler (SRAM is tight: memory.x).
+static CORE1_STACK: hal::multicore::Stack<6016> = hal::multicore::Stack::new();
 
 const NVIC_ISER0: usize = 0xe000_e100;
 const NVIC_ICPR0: usize = 0xe000_e280;
@@ -346,7 +349,8 @@ fn main() -> ! {
     board::bootsel_if_requested();
     boot::bootsel_if_requested();
     boot::watchdog_off();
-    rtt_init_print!();
+    // 768 bytes, not the default 1 KiB: RAM is short (memory.x, core 0's stack)
+    rtt_init_print!(rtt_target::ChannelMode::NoBlockSkip, 768);
     let mut pac = hal::pac::Peripherals::take().unwrap();
     let mut watchdog = hal::Watchdog::new(pac.WATCHDOG);
     // this boot counts as failed until Linux's init says otherwise, and the

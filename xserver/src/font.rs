@@ -686,16 +686,12 @@ impl Server {
             let f = self.font_of(gc.font)?;
             let sp = f.spec.ok_or(err(BAD_MATCH, 0))?;
             let w = self.cat.width(&f, &text);
-            let mut bgp = Paint { func: 3, pm: gc.pm, src: Src::Solid(gc.bg), clip: self.clip_of(&gc) };
-            bgp.untangle(&pix);
+            let bgp = Paint { func: 3, pm: gc.pm, src: Src::Solid(gc.bg), clip: self.clip_of(&gc) };
             let spans: Vec<(i32, i32, i32)> =
                 ((y - sp.ascent) * s..(y + sp.descent) * s).map(|r| (r, x * s, (x + w) * s)).collect();
-            bgp.spans(&mut pix.borrow_mut(), &spans);
+            self.paint_spans(&pix, win, bgp, &spans);
             let fgp = Paint { func: 3, pm: gc.pm, src: Src::Solid(gc.fg), clip: self.clip_of(&gc) };
-            self.draw_text(&pix, &f, fgp, x, y, &text);
-            if let Some(w) = win {
-                self.damage(w);
-            }
+            self.draw_text(&pix, win, &f, fgp, x, y, &text);
             return Ok(());
         }
         // PolyText: items of (length, delta, characters), or a font change
@@ -729,20 +725,24 @@ impl Server {
             pen += delta;
             let f = self.font_of(gc.font)?;
             let paint = self.paint_of(&gc);
-            pen = self.draw_text(&pix, &f, paint, pen, y, &text);
-        }
-        if let Some(w) = win {
-            self.damage(w);
+            pen = self.draw_text(&pix, win, &f, paint, pen, y, &text);
         }
         Ok(())
     }
 
-    /// Draw text in font f with paint; returns the pen's end.
-    pub fn draw_text(&mut self, pix: &crate::raster::PixRef, f: &Font, mut paint: Paint, x: i32, y: i32, text: &[u32]) -> i32 {
+    /// Draw text in font f with paint, on window win if it is one, else
+    /// on pix; returns the pen's end.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text(&mut self, pix: &crate::raster::PixRef, win: Option<u32>, f: &Font, mut paint: Paint, x: i32, y: i32, text: &[u32]) -> i32 {
         let (cov, end) = self.cat.coverage(f, self.scale, x, y, text);
         if let Some((bx, by, bw, bh, c)) = cov {
-            paint.untangle(pix);
-            paint.coverage(&mut pix.borrow_mut(), bx, by, bw, bh, &c);
+            match win {
+                Some(w) => self.paint_win(w, paint, crate::layout::Marks::Cover(bx, by, bw, bh, &c)),
+                None => {
+                    paint.untangle(pix);
+                    paint.coverage(&mut pix.borrow_mut(), bx, by, bw, bh, &c);
+                }
+            }
         }
         end
     }

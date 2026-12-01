@@ -197,11 +197,12 @@ impl Server {
         if spans.is_empty() {
             return;
         }
+        if let Some(w) = win {
+            self.paint_win(w, paint, crate::layout::Marks::Spans(spans));
+            return;
+        }
         paint.untangle(pix);
         paint.spans(&mut pix.borrow_mut(), spans);
-        if let Some(w) = win {
-            self.damage(w);
-        }
     }
 
     pub fn draw_request(&mut self, cid: u32, rq: &[u8]) -> XRes {
@@ -362,7 +363,7 @@ impl Server {
         let (src, dst, gcid) = (g32(rq, 4), g32(rq, 8), g32(rq, 12));
         let (sx, sy, dx, dy) = (gi16(rq, 16), gi16(rq, 18), gi16(rq, 20), gi16(rq, 22));
         let (w, h) = (g16(rq, 24) as i32, g16(rq, 26) as i32);
-        let (sp, _) = self.drawable(src)?;
+        let (sp, swin) = self.drawable(src)?;
         let (dp, dwin) = self.drawable(dst)?;
         let gc = self.gc(gcid)?;
         let bitplane = if plane { g32(rq, 28) } else { 0 };
@@ -385,18 +386,47 @@ impl Server {
             let dm = depth_mask(dp.borrow().depth);
             gc.pm & dm == dm
         };
+        // a window's pixels are on the screen where it can be seen
+        let (sp, sax, say) = match swin.filter(|_| !dummy) {
+            Some(w) => self.win_source(w).unwrap_or((sp, 0, 0)),
+            None => (sp, 0, 0),
+        };
         if plain && x0 < x1 && y0 < y1 {
             // a plain copy (what scrolling and double buffering are): row by
-            // row, with no snapshot of the source
-            copy_rows(&sp, &dp, [x0, y0, x1, y1], (dx * s - sx * s, dy * s - sy * s));
-            if let Some(win) = dwin {
-                self.damage(win);
+            // row, with no snapshot of the source, to each part of the
+            // destination
+            let (ox, oy) = (dx * s - sx * s, dy * s - sy * s);
+            let dests = match dwin {
+                Some(w) => self.win_dests(w),
+                None => vec![(dp.clone(), 0, 0, None)],
+            };
+            let r = [x0 + sax, y0 + say, x1 + sax, y1 + say];
+            for (pix, dax, day, clip) in dests {
+                let off = (ox + dax - sax, oy + day - say);
+                let on_screen = Rc::ptr_eq(&pix, &self.screen);
+                match clip {
+                    None => copy_rows(&sp, &pix, r, off),
+                    Some(mut cs) => {
+                        // moving down, the lower parts first (one screen)
+                        cs.sort_by_key(|c| if off.1 > 0 { -c[1] } else { c[1] });
+                        for c in cs {
+                            let part = crate::region::isect(r, [c[0] - off.0, c[1] - off.1, c[2] - off.0, c[3] - off.1]);
+                            if crate::region::is_empty(part) {
+                                continue;
+                            }
+                            copy_rows(&sp, &pix, part, off);
+                            if on_screen {
+                                self.dirty_rows.push((part[1] + off.1, part[3] + off.1));
+                            }
+                        }
+                    }
+                }
             }
         } else if x0 < x1 && y0 < y1 {
             let (ox, oy) = (dx * s - sx * s, dy * s - sy * s);
             if plane {
                 let mut paint = self.paint_of(&gc);
-                paint.src = Src::Stip { p: sp.clone(), ox, oy, fg: gc.fg, bg: Some(gc.bg), plane: bitplane };
+                paint.src = Src::Stip { p: sp.clone(), ox: ox - sax, oy: oy - say, fg: gc.fg, bg: Some(gc.bg), plane: bitplane };
                 let spans: Vec<(i32, i32, i32)> = (y0 + oy..y1 + oy).map(|y| (y, x0 + ox, x1 + ox)).collect();
                 self.paint_spans(&dp, dwin, paint, &spans);
             } else {
@@ -406,7 +436,7 @@ impl Server {
                 // it is written over.
                 const BAND: i32 = 16;
                 let mut bands: Vec<i32> = (y0..y1).step_by(BAND as usize).collect();
-                if Rc::ptr_eq(&sp, &dp) && oy > 0 {
+                if (Rc::ptr_eq(&sp, &dp) || (swin.is_some() && swin == dwin)) && oy > 0 {
                     bands.reverse();
                 }
                 for b0 in bands {
@@ -415,7 +445,7 @@ impl Server {
                         let p = sp.borrow();
                         let mut d = Vec::with_capacity(((x1 - x0) * (b1 - b0)) as usize);
                         for y in b0..b1 {
-                            p.d.read((y * p.pw + x0) as usize, (x1 - x0) as usize, &mut d);
+                            p.d.read(((y + say) * p.pw + x0 + sax) as usize, (x1 - x0) as usize, &mut d);
                         }
                         d
                     };
@@ -742,13 +772,22 @@ impl Server {
         let (format, d) = (rq[1], g32(rq, 4));
         let (x, y, w, h, pm) = (gi16(rq, 8), gi16(rq, 10), g16(rq, 12) as i32, g16(rq, 14) as i32, g32(rq, 16));
         let (pix, win) = self.drawable(d)?;
-        let p = pix.borrow();
-        if x < 0 || y < 0 || x + w > p.w || y + h > p.h {
-            return Err(err(BAD_MATCH, 0));
+        {
+            let p = pix.borrow();
+            if x < 0 || y < 0 || x + w > p.w || y + h > p.h {
+                return Err(err(BAD_MATCH, 0));
+            }
         }
+        // a window's pixels are on the screen where it can be seen
+        let (src, ax, ay) = match win {
+            Some(wn) if !Rc::ptr_eq(&pix, &self.dummy) => self.win_source(wn).unwrap_or((pix.clone(), 0, 0)),
+            _ => (pix.clone(), 0, 0),
+        };
+        let p = pix.borrow();
+        let sp = src.borrow();
         let s = self.scale;
         // the middle of each X pixel's square
-        let at = |px: i32, py: i32| p.at(px * s + s / 2, py * s + s / 2) & pm;
+        let at = |px: i32, py: i32| sp.at(px * s + s / 2 + ax, py * s + s / 2 + ay) & pm;
         let mut r = vec![0u8; 32];
         r[1] = p.depth;
         s32(&mut r, 8, if win.is_some() { VISUAL } else { 0 });

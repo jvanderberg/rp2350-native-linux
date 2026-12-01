@@ -21,6 +21,8 @@
 //! | 0x00c | frames shown | core 1 |
 //! | 0x010 | the mode (`mode::MODES` index + 1; 0: off) | core 1 |
 //! | 0x014 | the last request done: its number << 16 \| `ACK_*` | core 1 |
+//! | 0x018 | what core 1 can do: `FEATURE_*` bits (0: none of them, an older core 1) | core 1 |
+//! | 0x01c | the framebuffer shown this frame: its offset from `FB` (see 0x040) | core 1 |
 //! | 0x020 | what is shown: 0 a test pattern, 1 text (the fields below), 2 the framebuffer | Linux |
 //! | 0x024 | columns \| rows << 16 | Linux |
 //! | 0x028 | cell width \| cell height << 8, pixels | Linux |
@@ -29,14 +31,21 @@
 //! | 0x034 | cursor: first line \| last line << 8 \| shown << 16 | Linux |
 //! | 0x038 | a mode change: its number << 16 \| the mode (0: off) | Linux |
 //! | 0x03c | the framebuffer's format (`fb`): depth (2 or 4) \| 320x200 << 8 | Linux |
+//! | 0x040 | the framebuffer to show: its offset from `FB` (0: the first), a multiple of 4 that leaves it inside `FB_MAX`; taken at each frame's start (`FEATURE_FLIP`) | Linux |
+//! | 0x044 | the pointer's top left corner: x \| y << 16, i16s, in framebuffer pixels (`FEATURE_POINTER`) | Linux |
+//! | 0x048 | the pointer: bit 0 shown | Linux |
+//! | 0x04c | the pointer's colours: 1 \| 2 << 16, RGB565 | Linux |
 //! | 0x050 | how many modes there are (at most `MODES_MAX`) | core 1 |
 //! | 0x054 | each mode: width \| height << 16, then its refresh in mHz | core 1 |
+//! | 0x094 | a copy into the framebuffer shown, its DMA channel and the XIP stream set up: its rows, first \| end << 16, which core 1 gives the stream behind its reads and then clears this; 0 none (`FEATURE_COPY`) | Linux, core 1 |
+//! | 0x098 | the copy's state (core 1's `COPY_*`) \| its frame count's low byte << 8 \| the rows core 1 has read of that frame's picture << 16, for checks | core 1 |
 //! | 0x0a0 | the framebuffer's palette: 16 RGB565 u16s | Linux |
 //! | 0x100 | the grid: `GRID_CELLS` u16 cells, row by row | Linux |
 //! | 0x4100 | the font: `FONT_GLYPHS` glyphs of `FONT_ROWS` u16 rows | Linux |
 //! | 0x8100 | the colour pairs: `PAIRS` u32s, fg << 16 \| bg, RGB565 | Linux |
-//! | 0x100 | or the framebuffer, up to 150 KiB, row by row (`fb`) | Linux |
-//! | 0x25900 | nothing: core 1's part starts on the next page, past what /dev/glass maps | |
+//! | 0x100 | or the framebuffer, up to 150 KiB, row by row (`fb`): one, or two of up to 75 KiB to flip between (0x040) | Linux |
+//! | 0x25900 | the pointer's picture: 16 u32 rows of 16 2-bit pixels, the leftmost in bits 31:30; 0 none, 1 and 2 its colours (0x04c), 3 colour 2 | Linux |
+//! | 0x25940 | nothing: core 1's part starts on the next page, past what /dev/glass maps | |
 //! | 0x26000 | core 1's: its vector table, the DMA list, the blanking lines, the stream (or the framebuffer's lines) | core 1 |
 //!
 //! "Linux" is the kernel's console driver, or a program that has the
@@ -59,8 +68,9 @@ pub const BASE: u32 = 0x2003_d000;
 pub const SIZE: u32 = 0x2_b000;
 /// Text's part of what Linux writes: the header, the grid, the font and the pairs.
 pub const SHARED: u32 = 0x8500;
-/// What Linux maps: the header and the framebuffer (over the text).
-pub const LINUX: u32 = 0x2_5900;
+/// What Linux maps: the header, the framebuffer (over the text) and the
+/// pointer's picture.
+pub const LINUX: u32 = 0x2_5940;
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"GLAS");
 pub const VERSION: u32 = 4;
@@ -71,6 +81,8 @@ pub const SIZE_OFF: usize = 0x008;
 pub const FRAMES_OFF: usize = 0x00c;
 pub const MODE_OFF: usize = 0x010;
 pub const ACK_OFF: usize = 0x014;
+pub const FEATURES_OFF: usize = 0x018;
+pub const SHOWN_AT_OFF: usize = 0x01c;
 pub const OWNER_OFF: usize = 0x020;
 pub const GRID_SIZE_OFF: usize = 0x024;
 pub const CELL_OFF: usize = 0x028;
@@ -79,9 +91,16 @@ pub const CURSOR_OFF: usize = 0x030;
 pub const CURSOR_SHAPE_OFF: usize = 0x034;
 pub const REQUEST_OFF: usize = 0x038;
 pub const FB_FORMAT_OFF: usize = 0x03c;
+pub const SHOW_AT_OFF: usize = 0x040;
+pub const POINTER_AT_OFF: usize = 0x044;
+pub const POINTER_OFF: usize = 0x048;
+pub const POINTER_COLOURS_OFF: usize = 0x04c;
 pub const MODES_OFF: usize = 0x050;
 pub const MODES_MAX: usize = 8;
 const _: () = assert!(crate::mode::MODES.len() <= MODES_MAX);
+pub const COPY_OFF: usize = 0x094;
+pub const COPY_STATUS_OFF: usize = 0x098;
+const _: () = assert!(MODES_OFF + 4 + 8 * MODES_MAX <= COPY_OFF);
 pub const PALETTE_OFF: usize = 0x0a0;
 const _: () = assert!(MODES_OFF + 4 + 8 * MODES_MAX <= PALETTE_OFF);
 
@@ -93,7 +112,19 @@ pub const OWNER_FB: u32 = 2;
 /// The framebuffer, `fb::Format::bytes` long.
 pub const FB: usize = 0x100;
 pub const FB_MAX: usize = 640 * 480 / 2;
-const _: () = assert!(FB + FB_MAX == LINUX as usize);
+/// The pointer's picture (`POINTER_ROWS` u32s), after the framebuffer.
+pub const POINTER: usize = FB + FB_MAX;
+pub const POINTER_ROWS: usize = 16;
+const _: () = assert!(POINTER + 4 * POINTER_ROWS == LINUX as usize);
+
+/// What core 1 does (`FEATURES_OFF`): flips between framebuffers
+/// (`SHOW_AT_OFF`), draws the pointer (`POINTER_*`), and feeds a copy
+/// into the framebuffer to the XIP stream behind its reads, so that a
+/// frame shows all of it or none (`COPY_OFF`).
+pub const FEATURE_FLIP: u32 = 1 << 0;
+pub const FEATURE_POINTER: u32 = 1 << 1;
+pub const FEATURE_COPY: u32 = 1 << 2;
+pub const POINTER_SHOWN: u32 = 1 << 0;
 
 /// A mode change's outcome (`ACK_OFF`'s low bits).
 pub const ACK_DONE: u32 = 0;

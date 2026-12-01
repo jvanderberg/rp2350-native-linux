@@ -880,8 +880,14 @@ bool atrans_block_move(struct mm_struct *mm, struct atrans_text *t, unsigned lon
 		mm->context.atrans_kva = dst;
 	else
 		t->kva = dst;
-	if (self) {
-		/* current goes on running: its windows, now */
+	/*
+	 * current goes on running: its windows, now. Unless its data block
+	 * isn't there (being swapped in: this move is the room being made
+	 * for it): then nothing is mapped at ATRANS_TP, both windows stay
+	 * unloaded, and the swap-in loads them once the block is back
+	 * (ensure_loaded).
+	 */
+	if (self && cur->context.atrans_kva) {
 		atrans_map(cur->context.atrans_kva, cur->context.atrans_size);
 		text_map(cur);
 		mpu_confine(cur);
@@ -981,12 +987,15 @@ void ensure_loaded(struct mm_struct *mm)
 	local_irq_restore(flags);
 }
 
-/* Size to grow to when `need` bytes of window are needed: half as big
- * again, plus slack, but never a bigger power-of-two run than `need`
- * itself needs (that is what alloc_pages_exact has to find free). */
+/* Size to grow to when `need` bytes of window are needed: what is needed
+ * plus slack (an eighth of the old size, at least ATRANS_SLACK), but never
+ * a bigger power-of-two run than `need` itself needs (that is what
+ * alloc_pages_exact has to find free). Growing by half again kept up to a
+ * third of the block unused at a process's peak (rsc's compiles: ~480 KiB
+ * of 2 MiB), and ru_maxrss counts it. */
 static unsigned long grow_target(unsigned long old, unsigned long need)
 {
-	unsigned long want = max(need + ATRANS_SLACK, old + old / 2);
+	unsigned long want = need + max(ATRANS_SLACK, old / 8);
 
 	want = PAGE_ALIGN(min(want, ATRANS_MAX));
 	if (get_order(want) > get_order(need))

@@ -104,6 +104,8 @@ const HSTX_EXPAND_SHIFT: usize = HSTX_CTRL + 0x24;
 const HSTX_EXPAND_TMDS: usize = HSTX_CTRL + 0x28;
 const HSTX_FIFO_WRITE: u32 = 0x5060_0004;
 
+const XIP_STREAM_CTR: usize = 0x400c_8018;
+
 const DMA: usize = 0x5000_0000;
 const READ_ADDR: usize = 0x00;
 const WRITE_ADDR: usize = 0x04;
@@ -156,6 +158,10 @@ static mut FRAMES: u32 = 0;
 static RESTART: AtomicBool = AtomicBool::new(false);
 /// The framebuffer the list shows (None: the text's list), since a front porch.
 static mut SHOWN: Option<Format> = None;
+/// The framebuffer shown this frame: its offset from `area::FB` (`fb::show_at`).
+static mut SHOW_AT: usize = 0;
+/// The pointer drawn this frame.
+static mut POINTER: fb::Pointer = fb::Pointer::NONE;
 /// The palette words the framebuffer's table was last made from (core 1's).
 static mut LUT_PALETTE: [u32; 8] = [0; 8];
 /// What each framebuffer line has around its pixels in this mode (`fb::line_frame`).
@@ -237,6 +243,7 @@ pub fn start(m: &'static Mode, display: u8, pins: [u8; 4], sys_hz: u32) -> bool 
     // the header Linux reads; the magic last
     wr(BASE + area::VERSION_OFF, area::VERSION);
     fence(Ordering::SeqCst);
+    wr(BASE + area::FEATURES_OFF, area::FEATURE_FLIP | area::FEATURE_POINTER | area::FEATURE_COPY);
     wr(BASE + area::MAGIC_OFF, area::MAGIC);
     true
 }
@@ -506,6 +513,15 @@ fn frame_start(m: &'static Mode) {
         *shown = want;
     }
     if let Some(f) = want {
+        // the framebuffer to show and the pointer, for all of this frame
+        let at = fb::show_at(f, rd(BASE + area::SHOW_AT_OFF));
+        wr(BASE + area::SHOWN_AT_OFF, at as u32);
+        // SAFETY: core 1's own statics.
+        unsafe {
+            *addr_of_mut!(SHOW_AT) = at;
+            *addr_of_mut!(POINTER) =
+                fb::Pointer::from_words(rd(BASE + area::POINTER_AT_OFF), rd(BASE + area::POINTER_OFF), rd(BASE + area::POINTER_COLOURS_OFF));
+        }
         // the table from the palette, when it or the format changed (a
         // change shows from the next frame; the text path's ring, over the
         // table, runs in between formats)
@@ -533,13 +549,114 @@ fn frame_start(m: &'static Mode) {
 /// buffer, the one the DMA isn't sending.
 #[inline(always)]
 fn fb_nmi(m: &'static Mode, f: Format, target: usize) {
-    let Some(k) = fb::picture_part(m, f, target) else { return };
+    let part = fb::picture_part(m, f, target);
+    let Some(k) = part else {
+        copy_step(m, f, target, None);
+        return;
+    };
     let buf = fb::buffer((BASE + area::LINES) as u32, k) as usize;
+    // SAFETY: core 1's own statics, set by `frame_start`.
+    let (at, ptr) = unsafe { (*addr_of!(SHOW_AT), *addr_of!(POINTER)) };
     for j in 0..fb::BLOCK_LINES {
         let out = (buf + 4 * (j * fb::LINE_WORDS + fb::PIXELS_AT)) as *mut u32;
-        // SAFETY: the framebuffer, the table and the buffers are the
-        // area's (`area`); the row is in the picture (`picture_part`).
-        unsafe { fb::line(f, (BASE + area::FB) as *const u8, k * fb::BLOCK_LINES + j, (BASE + area::LUT) as *const u32, out) };
+        let y = k * fb::BLOCK_LINES + j;
+        // SAFETY: the framebuffer (`show_at` keeps it in the area), the
+        // table and the buffers are the area's (`area`); the row is in the
+        // picture (`picture_part`).
+        unsafe {
+            fb::line(f, (BASE + area::FB + at) as *const u8, y, (BASE + area::LUT) as *const u32, out);
+            fb::pointer_over(f, ptr, (BASE + area::POINTER) as *const u32, y, out);
+        }
+    }
+    copy_step(m, f, target, Some(k));
+}
+
+/// A copy Linux armed into the framebuffer shown (`area::COPY_OFF`): its
+/// DMA channel waits on the XIP stream, which core 1 feeds a row count at
+/// a time, never past the rows it has read of the frame that shows the
+/// old picture (`COPY_READING`), then the rest once that frame's picture
+/// is all read (`COPY_REST`). So that frame is all old and the next all
+/// new: the copy has from when core 1 reads a row until it reads it again,
+/// a frame later, to write it.
+struct Copy {
+    state: u32,
+    /// The rows given the stream so far, up to `end`.
+    next: u32,
+    end: u32,
+}
+
+const COPY_IDLE: u32 = 0;
+/// Armed outside a picture, or late in one: the next picture shows the
+/// old one.
+const COPY_WAITING: u32 = 1;
+/// In the picture that shows the old one: rows up to those read.
+const COPY_READING: u32 = 2;
+/// That picture read: the rest.
+const COPY_REST: u32 = 3;
+/// Armed late in a picture: waiting for its end, then `COPY_WAITING`.
+const COPY_LATE: u32 = 4;
+
+static mut COPY: Copy = Copy { state: COPY_IDLE, next: 0, end: 0 };
+
+/// After the handler's part of block `target` (`k`: of the picture). In
+/// RAM, as the handler is, once for both its callers.
+#[unsafe(link_section = ".data.ram_func.glass_copy")]
+#[inline(never)]
+fn copy_step(m: &'static Mode, f: Format, target: usize, k: Option<usize>) {
+    // SAFETY: core 1's own static; the handler doesn't nest (an NMI).
+    let c = unsafe { &mut *addr_of_mut!(COPY) };
+    if c.state == COPY_IDLE {
+        let w = rd(BASE + area::COPY_OFF);
+        if w == 0 {
+            return;
+        }
+        c.next = w & 0xffff;
+        c.end = w >> 16;
+        // rows core 1 has read are given the stream at once, and must be
+        // written before it reads them again: with it more than half a
+        // picture past the copy's first row, that is too soon, so the
+        // next frame (rows it has yet to read it follows down)
+        let rows = fb::picture_blocks(f) * fb::BLOCK_LINES >> f.small as usize;
+        c.state = match k {
+            Some(k) if (((k + 1) * fb::BLOCK_LINES) >> f.small as usize) as u32 <= c.next + (rows / 2) as u32 => COPY_READING,
+            Some(_) => COPY_LATE,
+            None => COPY_WAITING,
+        };
+    }
+    if c.state == COPY_LATE && k.is_none() {
+        c.state = COPY_WAITING;
+    }
+    if c.state == COPY_WAITING && k.is_some() {
+        c.state = COPY_READING;
+    }
+    if c.state == COPY_READING && k.is_none() && target >= fb::first_picture(m, f) + fb::picture_blocks(f) {
+        c.state = COPY_REST;
+    }
+    // the framebuffer's rows read of this picture (a block is 4 lines,
+    // 2 rows when 320x200 is doubled)
+    let read = match k {
+        Some(k) => (((k + 1) * fb::BLOCK_LINES) >> f.small as usize) as u32,
+        None => 0,
+    };
+    let limit = match c.state {
+        COPY_READING => read.min(c.end),
+        COPY_REST => c.end,
+        _ => c.next,
+    };
+    // what core 1 has read, for a check from Linux, before the stream may
+    // write past it
+    // SAFETY: core 1's own static (the handler counts it).
+    let frame = unsafe { *addr_of!(FRAMES) } & 0xff;
+    wr(BASE + area::COPY_STATUS_OFF, c.state | frame << 8 | read << 16);
+    if limit > c.next && rd(XIP_STREAM_CTR) == 0 {
+        wr(XIP_STREAM_CTR, (limit - c.next) * (f.stride() / 4) as u32);
+        c.next = limit;
+    }
+    // all given the stream: rows core 1 has read of the frame on its way
+    // (so this one shows them old, the next new), or the rest after it
+    if (c.state == COPY_READING || c.state == COPY_REST) && c.next == c.end {
+        c.state = COPY_IDLE;
+        wr(BASE + area::COPY_OFF, 0);
     }
 }
 
@@ -695,6 +812,11 @@ extern "C" fn nmi() {
     if target == list::FIRST_ACTIVE - 1 {
         pio_nmi(m, target, dbg, list_addr);
         frame_start(m);
+        // a copy Linux gave up on (its word cleared): dropped
+        if rd(BASE + area::COPY_OFF) == 0 {
+            // SAFETY: core 1's own static, as in `copy_step`.
+            unsafe { (*addr_of_mut!(COPY)).state = COPY_IDLE };
+        }
         return;
     }
     // SAFETY: core 1's own static; `frame_start` sets it.

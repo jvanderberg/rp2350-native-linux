@@ -17,6 +17,13 @@
 //!   (`line_frame`), then only the pixels (`pixels`), from a table of the
 //!   pixels each framebuffer byte makes (`lut`).
 //!
+//! - **Flips.** Linux may keep two framebuffers, drawing in the one not
+//!   shown, and say which to show (`area::SHOW_AT_OFF`): core 1 takes it at
+//!   a frame's start, so a frame is all one or all the other.
+//! - **The pointer.** Core 1 draws it over the lines (`pointer_over`), as
+//!   Linux last said at a frame's start: moving it draws nothing in the
+//!   framebuffer.
+//!
 //! Everything core 1 calls here is inlined into its DMA handler, as in
 //! `pio`: nothing in it may call into flash.
 
@@ -246,6 +253,78 @@ pub unsafe fn pixels<const K: usize>(src: *const u32, stride: usize, lut: *const
     }
 }
 
+/// The framebuffer to show: `at` bytes on from the first (`area::SHOW_AT_OFF`),
+/// if that is a multiple of 4 that leaves all of it in the area; else the
+/// first (0).
+#[inline(always)]
+pub const fn show_at(f: Format, at: u32) -> usize {
+    let at = at as usize;
+    if at % 4 == 0 && at <= area::FB_MAX - f.bytes() { at } else { 0 }
+}
+
+/// Where the pointer is and how it looks, as core 1 took it at a frame's
+/// start (`area::POINTER_*`); its picture stays in the area.
+#[derive(Clone, Copy)]
+pub struct Pointer {
+    /// Its top left corner, in framebuffer pixels.
+    pub x: i16,
+    pub y: i16,
+    /// Shown (`area::POINTER_SHOWN`).
+    pub flags: u32,
+    /// Its colours 1 | 2 << 16 (3 is 2), RGB565.
+    pub colours: u32,
+}
+
+impl Pointer {
+    pub const NONE: Pointer = Pointer { x: 0, y: 0, flags: 0, colours: 0 };
+
+    /// From the header's words: where (x | y << 16, i16s), the flags and
+    /// the colours.
+    #[inline(always)]
+    pub const fn from_words(at: u32, flags: u32, colours: u32) -> Pointer {
+        Pointer { x: at as u16 as i16, y: (at >> 16) as u16 as i16, flags, colours }
+    }
+}
+
+/// The pointer over row `y` of the screen's picture, `out` its pixel words
+/// (`line`'s): each of its pixels `f.scale()` times each way, from its
+/// picture at `rows` (`area::POINTER_ROWS` u32s, 2 bits a pixel, the
+/// leftmost in bits 31:30).
+///
+/// # Safety
+/// `rows` holds `area::POINTER_ROWS` u32s, `out` `PIXEL_WORDS`; y <
+/// `f.shown_height()`.
+#[inline(always)]
+pub unsafe fn pointer_over(f: Format, p: Pointer, rows: *const u32, y: usize, out: *mut u32) {
+    let r = (y >> f.small as usize) as i32 - p.y as i32;
+    if p.flags & area::POINTER_SHOWN == 0 || r < 0 || r >= area::POINTER_ROWS as i32 {
+        return;
+    }
+    // SAFETY: r is in range (the caller's `rows`).
+    let mut bits = unsafe { *rows.add(r as usize) };
+    let w = f.width() as i32;
+    // its pixels that aren't 0, left to right (a loop that can't unroll:
+    // the handler is in core 1's small SRAM)
+    while bits != 0 {
+        let at = bits.leading_zeros() & !1;
+        let v = bits >> (30 - at) & 3;
+        bits &= !(3 << (30 - at));
+        let fx = p.x as i32 + (at / 2) as i32;
+        if fx < 0 || fx >= w {
+            continue;
+        }
+        let c = if v == 1 { p.colours & 0xffff } else { p.colours >> 16 };
+        // a word is two pixels on the screen: one doubled pixel, or half of
+        // two
+        let (word, mask, v) = if f.small { (fx, !0, c * 0x1_0001) } else { (fx >> 1, 0xffff << (fx & 1) * 16, c << (fx & 1) * 16) };
+        // SAFETY: fx < the width, so its word is in `out` (the caller's).
+        unsafe {
+            let o = out.add(word as usize);
+            *o = (*o & !mask) | v;
+        }
+    }
+}
+
 /// Row `y` of the screen's picture (0 at its top) into `out`, a line's
 /// pixel words, from the framebuffer at `fb`.
 ///
@@ -454,6 +533,60 @@ mod tests {
                 if ctrl & INCR_READ != 0 { rd(read + off) } else { rd(read) }
             })
             .collect()
+    }
+
+    #[test]
+    fn flips_stay_inside() {
+        let big = FORMATS[0];
+        assert_eq!(show_at(big, 0), 0);
+        assert_eq!(show_at(big, 4), 0, "only one 640x480x4 fits");
+        let two = FORMATS[1];
+        assert_eq!(show_at(two, two.bytes() as u32), two.bytes());
+        assert_eq!(show_at(two, two.bytes() as u32 + 4), 0);
+        assert_eq!(show_at(FORMATS[2], 6), 0, "a multiple of 4");
+        assert_eq!(show_at(FORMATS[2], FORMATS[2].bytes() as u32), FORMATS[2].bytes());
+    }
+
+    /// The pointer as `pointer_over` draws it, against a pixel by pixel
+    /// reference, at every edge and both scales.
+    #[test]
+    fn the_pointer() {
+        let mut rows = [0u32; area::POINTER_ROWS];
+        let mut seed = 0x1234_5678u32;
+        for r in rows.iter_mut() {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *r = seed;
+        }
+        for f in FORMATS {
+            for (x, y) in [(0, 0), (-5, -3), (f.width() as i32 - 7, 9), (100, f.height() as i32 - 4), (37, 61)] {
+                let p = Pointer::from_words((x as u16 as u32) | (y as u16 as u32) << 16, area::POINTER_SHOWN, 0xaaaa | 0x5555 << 16);
+                assert_eq!((p.x as i32, p.y as i32), (x, y));
+                for sy in 0..f.shown_height() {
+                    let mut out = vec![0x0001_0001u32; PIXEL_WORDS];
+                    // SAFETY: PIXEL_WORDS words; sy in the picture.
+                    unsafe { pointer_over(f, p, rows.as_ptr(), sy, out.as_mut_ptr()) };
+                    for sx in 0..SHOWN_WIDTH {
+                        let got = out[sx / 2] >> (16 * (sx % 2)) & 0xffff;
+                        let (fx, fy) = ((sx / f.scale()) as i32 - x, (sy / f.scale()) as i32 - y);
+                        let v = if (0..16).contains(&fx) && (0..16).contains(&fy) { rows[fy as usize] >> (30 - 2 * fx) & 3 } else { 0 };
+                        let want = match v {
+                            0 => 1,
+                            1 => 0xaaaa,
+                            _ => 0x5555,
+                        };
+                        assert_eq!(got, want, "{f:?} at ({x}, {y}): pixel ({sx}, {sy})");
+                    }
+                }
+            }
+        }
+        // hidden: nothing
+        let p = Pointer::from_words(0, 0, 0xffff);
+        let mut out = vec![0u32; PIXEL_WORDS];
+        // SAFETY: as above.
+        unsafe { pointer_over(FORMATS[0], p, [!0u32; 16].as_ptr(), 0, out.as_mut_ptr()) };
+        assert!(out.iter().all(|&w| w == 0));
     }
 
     #[test]
