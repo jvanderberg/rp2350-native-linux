@@ -2268,7 +2268,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
     def s_m7(self, env, ctx, ind):
         """An iterator, sort or HashMap statement in a block of its own."""
         c = self.wpick([(6, "consume"), (4, "for"), (2, "sort"), (3, "map"), (3, "drop"), (1, "peek"), (1, "rangei"),
-                        (1, "str"), (2, "deque"), (2, "parse"), (2, "xit"), (6 if self.dyn_ else 0, "dyn"), (3 if self.enums else 0, "niche"), (3, "fmt"), (3, "cgen")])
+                        (1, "str"), (2, "deque"), (2, "parse"), (2, "xit"), (6 if self.dyn_ else 0, "dyn"), (3 if self.enums else 0, "niche"), (3, "fmt"), (3, "cgen"), (4, "nx")])
         pad = "    " * ind
         env.push()
         st = env.copy_state()
@@ -3281,6 +3281,105 @@ impl std::fmt::Debug for FmDp {
             out.append("%slet mut %s: CgBuf<3> = CgBuf::new();" % (pad, b))
             out.append('%sprintln!("%s cg {} {} {:?}", %s.push(4), %s.cap(), cg_first([1u8, 2]));' % (pad, fname, b, b))
         return out
+
+    NX_STRS = ['"a,b,,c,"', '","', '""', '"abcabc"', '"x;;y;"', '"\\u{e9},\\u{e9}"', '"aaaa"', '"ab, cd, "']
+
+    def m7_s_nx(self, env, ctx, pad, ind):
+        """Landed late in M6 (from d456bf54): const-generic fns (G209: N as a value, turbofish,
+        N = 0), [T; N]::map (G158), slice == array (G197), TryFrom<&[T]> for [T; N] and
+        &[T; N] (G152, G204), Wrapping (G174), Vec rotate_left/right and splice (G174),
+        str split_terminator and match_indices (G174), a static mut counter (G169)."""
+        if not self.m6_say(ctx, 2):
+            return None
+        fname = ctx.fn.name
+        out = []
+        c = self.r.randint(0, 7)
+        t = self.pick(self.CG_TYS)
+        n = self.r.randint(0, 6)
+        lits = [self.m7_lit(t) for _ in range(n)]
+        a = ctx.fresh("nx")
+        if c == 0:
+            if self.chance(0.5):
+                es = [self.expr(t, env, ctx, 2, True)[0] for _ in range(n)]
+            else:
+                es = lits
+            out.append("%slet %s: [%s; %d] = [%s];" % (pad, a, t, n, ", ".join(es)))
+            f = "nx_fill::<%d>(%s)" % (self.r.randint(0, 4), self.expr("i32", env, ctx, 2, True)[0])
+            tf = "nx_first::<%s, %d>(%s)" % (t, n, a) if self.chance(0.3) else "nx_first(%s)" % a
+            out.append('%sprintln!("%s nx {:?} {} {:?}", %s, nx_len(&%s), %s);' % (pad, fname, tf, a, f))
+        elif c == 1:
+            out.append("%slet %s: [%s; %d] = [%s];" % (pad, a, t, n, ", ".join(lits)))
+            k = self.m7_lit(t, small=True)
+            x = ctx.fresh("x")
+            m = self.pick(["%s.wrapping_mul(%s)" % (x, k), "%s ^ %s" % (x, k), "%s.wrapping_add(%s)" % (x, k),
+                           "(%s as i64).wrapping_mul(3)" % x, "%s.count_ones()" % x])
+            # (a wrapping sum: an overflow in core's Sum panics at core's location, std-lite's at its own)
+            out.append('%sprintln!("%s nx {:?} {}", %s.map(|%s| %s), %s.map(|%s| %s as i64).iter().fold(0i64, |s, v| s.wrapping_add(*v)));' % (
+                pad, fname, a, x, m, a, x, x))
+        elif c == 2:
+            out.append("%slet %s: [%s; %d] = [%s];" % (pad, a, t, n, ", ".join(lits)))
+            k = self.r.randint(0, n)
+            same = lits[:k] if self.chance(0.6) else [self.m7_lit(t) for _ in range(k)]
+            rhs = "[%s]" % ", ".join(same) if k else "[0%s; 0]" % t
+            v = ctx.fresh("nx")
+            out.append("%slet %s: Vec<%s> = %s.to_vec();" % (pad, v, t, a))
+            out.append('%sprintln!("%s nx {} {} {}", &%s[..%d] == %s, %s[..%d] == %s, &%s[%d..] == %s);' % (
+                pad, fname, a, k, rhs, v, k, rhs, a, n - k, rhs))
+        elif c == 3:
+            out.append("%slet %s: [%s; %d] = [%s];" % (pad, a, t, n, ", ".join(lits)))
+            i = self.r.randint(0, n)
+            k = self.r.randint(0, 4)
+            out.append('%sprintln!("%s nx {:?} {:?} {}", <[%s; %d]>::try_from(&%s[%d..]), <&[%s; %d]>::try_from(&%s[..]).ok(), <[%s; %d]>::try_from(&%s[..]).is_ok());' % (
+                pad, fname, t, k, a, i, t, n if self.chance(0.6) else k, a, t, k, a))
+        elif c == 4:
+            ops = ["+", "-", "*"]
+            x, y = self.expr(t, env, ctx, 2, True)[0], self.expr(t, env, ctx, 2, True)[0]
+            w = ctx.fresh("nx")
+            out.append("%slet %s = std::num::Wrapping(%s) %s std::num::Wrapping(%s);" % (pad, w, x, self.pick(ops), y))
+            out.append('%sprintln!("%s nx {} {} {:?}", %s, (%s %s std::num::Wrapping(%s)).0, %s);' % (
+                pad, fname, w, w, self.pick(ops), self.m7_lit(t), w))
+        elif c == 5:
+            out.append("%slet mut %s: Vec<%s> = vec![%s];" % (pad, a, t, ", ".join(lits)))
+            out.append("%s%s.%s(%d);" % (pad, a, self.pick(["rotate_left", "rotate_right"]), self.r.randint(0, n)))
+            lo = self.r.randint(0, n)
+            hi = self.r.randint(lo, n)
+            rep = [self.m7_lit(t) for _ in range(self.r.randint(0, 3))]
+            g = ctx.fresh("nx")
+            out.append("%slet %s: Vec<%s> = %s.splice(%d..%d, [%s]).collect();" % (pad, g, t, a, lo, hi, ", ".join(rep) if rep else ""))
+            if not rep:
+                out[-1] = out[-1].replace(", [])", ", Vec::<%s>::new())" % t)
+            out.append('%sprintln!("%s nx {:?} {:?}", %s, %s);' % (pad, fname, a, g))
+        elif c == 6:
+            st = self.pick(self.NX_STRS)
+            sep = self.pick(["','", "\";\"", "\"bc\"", "\"aa\"", "' '", "\", \""])
+            out.append('%sprintln!("%s nx {:?} {:?}", %s.split_terminator(%s).collect::<Vec<&str>>(), %s.match_indices(%s).collect::<Vec<(usize, &str)>>());' % (
+                pad, fname, st, sep, st, sep))
+        else:
+            k = self.r.randint(0, 9)
+            out.append('%sprintln!("%s nx {} {}", nx_bump(%d), nx_bump(%s & 7));' % (pad, fname, k, self.expr("u32", env, ctx, 2, True)[0]))
+        return out
+
+    NX_SRC = """fn nx_first<T: Copy, const N: usize>(a: [T; N]) -> Option<(T, T)> {
+    if N == 0 { None } else { Some((a[0], a[N - 1])) }
+}
+
+fn nx_len<T, const N: usize>(a: &[T; N]) -> usize {
+    a.len() * 10 + N
+}
+
+fn nx_fill<const N: usize>(x: i32) -> [i32; N] {
+    [x; N]
+}
+
+static mut NX_COUNT: u32 = 0;
+
+fn nx_bump(k: u32) -> u32 {
+    unsafe {
+        NX_COUNT += k;
+        NX_COUNT
+    }
+}
+"""
 
     CG_SRC = """trait CgSum {
     fn total(&self) -> i64;
@@ -5927,6 +6026,7 @@ fn cg_first<T: Copy, const N: usize>(a: [T; N]) -> Option<(T, T)> {
         if self.m7:
             o.append(self.FM_SRC)
             o.append(self.CG_SRC)
+            o.append(self.NX_SRC)
             if self.known_triggers:
                 o.append(self.CG_KT_SRC)
         if self.m7 and self.enums:

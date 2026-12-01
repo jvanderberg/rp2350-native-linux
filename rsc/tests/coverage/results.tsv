@@ -60,7 +60,7 @@ control/while_loop	1	works
 design/arc_mutex	3	design	threads: error: this part of the standard library is not supported in rsc	5:10: error: this part of the standard library is not supported in rsc
 design/async	3	design	async: error: an `async fn` is not supported in rsc	5:1: error: an `async fn` is not supported in rsc
 design/command	4	design	processes (std::process::Command): error: this part of the standard library is not supported in rsc	5:19: error: this part of the standard library is not supported in rsc
-design/const_generic	2	design	const generics: error: a const generic parameter is not supported in rsc	5:8: error: a const generic parameter is not supported in rsc | 5:33: error[E0425]: cannot find value `N` in this scope | 8:12: error: a const generic parameter is not supported in rsc | 8:41: error[E0425]: cannot find value `N` in this scope | 9:1: error[E0116]: cannot define inherent `impl` for `()` | 9:22: error[E0107]: wrong number of generic arguments: expected 0, found 1 | 9:26: error[E0412]: cannot find type `N` in this scope
+design/const_generic	2	design	const generics: error: a const generic parameter is not supported in rsc	8:12: error: a const generic parameter is not supported in rsc | 8:41: error[E0425]: cannot find value `N` in this scope | 9:1: error[E0116]: cannot define inherent `impl` for `()` | 9:22: error[E0107]: wrong number of generic arguments: expected 0, found 1 | 9:26: error[E0412]: cannot find type `N` in this scope
 design/instant	3	design	clocks (std::time): error: this part of the standard library is not supported in rsc	5:10: error: this part of the standard library is not supported in rsc
 design/mpsc	3	design	threads: error: this part of the standard library is not supported in rsc	5:10: error: this part of the standard library is not supported in rsc | 6:10: error: this part of the standard library is not supported in rsc
 design/thread_spawn	2	design	threads: error: this part of the standard library is not supported in rsc	5:10: error: this part of the standard library is not supported in rsc
@@ -150,7 +150,7 @@ iter/collect_result	3	works
 iter/collect_string	2	works		
 iter/copied_cloned	2	works		
 iter/custom_iter	2	works		
-iter/cycle	3	reject-l	error[E0599]: no method named `cycle` found for `Iter<_>` in the current scope	5:40: error[E0599]: no method named `cycle` found for `Iter<_>` in the current scope | 7:34: error[E0599]: no method named `cycle` found for `Chars` in the current scope
+iter/cycle	3	works		
 iter/enumerate	1	works		
 iter/filter_map	2	works		
 iter/filter	1	works		
@@ -159,7 +159,7 @@ iter/flat_map	2	works
 iter/fold	2	works		
 iter/for_each	2	works		
 iter/into_iter_mut	1	works		
-iter/iter_fns	4	reject-l	error: this part of the standard library is not supported in rsc	10:23: error: this part of the standard library is not supported in rsc | 10:59: error[E0614]: type `_` cannot be dereferenced | 12:26: error: this part of the standard library is not supported in rsc
+iter/iter_fns	4	works		
 iter/iter_ref_sum	2	works		
 iter/last_nth	3	works		
 iter/map_collect	1	works		
@@ -168,7 +168,7 @@ iter/partition_unzip	3	works
 iter/peekable	3	works		
 iter/range_map	1	works		
 iter/rev_skip_take	2	works		
-iter/scan_inspect	4	reject-l	error[E0599]: no method named `scan` found for `Iter<_>` in the current scope	5:49: error[E0599]: no method named `scan` found for `Iter<_>` in the current scope | 5:63: error[E0308]: mismatched types: expected `_`, found a reference | 5:69: error[E0614]: type `_` cannot be dereferenced | 5:77: error[E0425]: cannot find value `x` in this scope | 5:85: error[E0614]: type `_` cannot be dereferenced | 9:52: error[E0599]: no method named `map_while` found for `Iter<_>` in the current scope
+iter/scan_inspect	4	works		
 iter/sum_count	1	works		
 iter/sum_float	2	works		
 iter/take_while	3	works		

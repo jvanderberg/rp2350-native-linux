@@ -292,6 +292,16 @@ lengths 0 to 7 of seven integer types; and `{}` of a `&dyn Tr` and
 (`--known-triggers` does): a const-generic struct and fn (out of G3's
 scope: "unsupported").
 
+From d456bf54, with `--m7` (`nx` statements): what landed late in M6:
+const-generic fns (G209: `N` as a value, turbofish, N = 0: `nx_first`,
+`nx_len`, `nx_fill`), `[T; N]::map` (G158), slice and Vec prefix `==` an
+array literal (G197), `TryFrom<&[T]>` for `[T; N]` and `&[T; N]` (G152,
+G204: matching and wrong lengths), `std::num::Wrapping` `+ - *` (G174),
+`rotate_left`/`rotate_right` and `splice` within bounds (G174),
+`split_terminator` and `match_indices` (G174), and a `static mut` counter
+(G169). A const-generic struct is still unsupported (`CgBuf`, under
+`--known-triggers`).
+
 `--m7`: iterators over std-lite's `iter.rs`, each statement in a block
 of its own. Sources: ranges, `.iter()` of a slice, array or Vec local,
 `.into_iter()` of a Vec, `.iter_mut()` (then a map that assigns
