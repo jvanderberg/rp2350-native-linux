@@ -1225,11 +1225,6 @@ pub trait StrExt: StrLike {
         repeat(s, n)
     }
 
-    fn to_owned(&self) -> String {
-        let s = self.__rsc_str();
-        String::from(s)
-    }
-
     fn parse<F: FromStr>(&self) -> Result<F, F::Err> {
         let s = self.__rsc_str();
         F::from_str(s)
