@@ -561,6 +561,15 @@ impl<T> Iterator for IntoIter<T> {
     fn __rsc_spec() -> u8 {
         if copy_items::<T>() { 3 } else { 1 }
     }
+    /// G206: alloc's in_place_collectible (one item per item) for a
+    /// NonDrop T.
+    fn __rsc_in_place<U>() -> bool {
+        copy_items::<T>()
+            && size_of::<T>() != 0
+            && size_of::<U>() != 0
+            && align_of::<T>() == align_of::<U>()
+            && size_of::<T>() >= size_of::<U>()
+    }
     fn next(&mut self) -> Option<T> {
         let r = self.ptr;
         if r == self.end {
@@ -829,6 +838,14 @@ impl<T> FromIterator<T> for Vec<T> {
             let mut v = Vec::with_capacity(n);
             v.extend_trusted(it);
             return v;
+        }
+        // G206: alloc's in-place collect by index reads `size()` items, so
+        // none when it is 0: no closure runs, not even for a Skip's prefix
+        // (a Skip over a vec::IntoIter isn't TrustedLen, so only here).
+        if <I::IntoIter as Iterator>::__rsc_in_place::<T>() {
+            if let (_, Some(0)) = it.size_hint() {
+                return Vec::new();
+            }
         }
         let first = match it.next() {
             Some(x) => x,
