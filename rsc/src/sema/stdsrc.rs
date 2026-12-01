@@ -73,6 +73,7 @@ const fn squeeze_at(s: &[u8], i: usize) -> (usize, bool) {
 pub static STD_FILES: &[(&str, &[u8])] = &[];
 #[cfg(not(feature = "board"))]
 pub static STD_FILES: &[(&str, &[u8])] = &[
+    ("array", squeezed!(include_bytes!("../../std/array.rs"))),
     ("borrow", squeezed!(include_bytes!("../../std/borrow.rs"))),
     ("boxed", squeezed!(include_bytes!("../../std/boxed.rs"))),
     ("cell", squeezed!(include_bytes!("../../std/cell.rs"))),
@@ -99,6 +100,7 @@ pub static STD_FILES: &[(&str, &[u8])] = &[
     ("slice", squeezed!(include_bytes!("../../std/slice.rs"))),
     ("str", squeezed!(include_bytes!("../../std/str.rs"))),
     ("string", squeezed!(include_bytes!("../../std/string.rs"))),
+    ("time", squeezed!(include_bytes!("../../std/time.rs"))),
     ("vec", squeezed!(include_bytes!("../../std/vec.rs"))),
 ];
 
