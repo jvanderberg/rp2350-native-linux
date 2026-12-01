@@ -374,9 +374,14 @@ impl Sema {
             if self.opaques.iter().any(|o| o.0 == f) {
                 self.hidden_regions(f);
             }
-            self.push_body(body);
+            // (G215: the closures' obligations before the body goes in: a
+            // `.clone()` of a closure that isn't Clone built a call to no
+            // impl)
             if !self.closure_obligs.is_empty() {
                 self.check_closure_obligs(f);
+            }
+            if self.errors == errors0 {
+                self.push_body(body);
             }
             // (G199: or building its IR: its last expression)
             self.overflow_err(file, ast.exprs.last().map_or(sp, |x| x.sp));
