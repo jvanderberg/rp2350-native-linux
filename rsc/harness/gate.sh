@@ -13,12 +13,13 @@
 #   llt        harness/lower-link-test.sh
 #   thumb      the board library (thumbv7m, --features board)
 #   memcheck   harness/memcheck.sh: each run-pass program's board compile
-#              peak (armrun -atrans) against 2560 KiB and memory-known.txt
+#              peak (armrun -atrans); one of 200 lines or fewer fails over
+#              2560 KiB, larger ones are only reported
 #
 # full is: cargo test (default features), cargo test --no-default-features,
 # thumb, run-pass, v0, borrowck, std, llt, bench (reported, never fails)
 # pack (the board binary: its text against the 768 KiB budget) and
-# memcheck (the board compile's peak memory ratchet).
+# memcheck (the board compile's peak memory, small programs gated).
 #
 # Each step runs inside ~/.cache/rsc-heavy/heavy.sh when it is there (3
 # slots, load under 30), with RUST_TEST_THREADS, CARGO_BUILD_JOBS and JOBS
