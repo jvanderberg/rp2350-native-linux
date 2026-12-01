@@ -1,2 +1,0 @@
-rsc-bloat|fn rs.main over 64 KiB
-rsc-bloat|fn rs.main_body over 64 KiB
