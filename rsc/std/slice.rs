@@ -3,7 +3,7 @@
 //! iterators `Iter` and `IterMut` (std::slice's), with IntoIterator for
 //! `&[T]` and `&mut [T]`.
 
-use super::intrinsics::{panic_bounds, ptr_add, ptr_read, ptr_write, size_of, slice_from_raw_parts, slice_from_raw_parts_mut};
+use super::intrinsics::{align_of, panic_bounds, ptr_add, ptr_read, ptr_write, rs_alloc, rs_dealloc, size_of, slice_from_raw_parts, slice_from_raw_parts_mut};
 use super::clone::Clone;
 use super::iter::{DoubleEndedIterator, ExactSizeIterator, IntoIterator, Iterator};
 use super::option::Option::{self, None, Some};
@@ -1376,6 +1376,34 @@ impl<T, const N: usize> ArrayExt<T> for [T; N] {
     }
     fn as_mut_slice(&mut self) -> &mut [T] {
         self
+    }
+}
+
+/// G158: core's inherent `[T; N]::map`, as a prelude trait (rsc has no
+/// const params on traits): `U` is the trait's so the closure's
+/// signature comes from the method's bound, and `Output` names `[U; N]`.
+/// `f` once per element in order; the results go to a scratch block
+/// (std-lite has no uninit array), read out whole. rustc's host build
+/// picks core's inherent `map` first.
+pub trait ArrayMapExt<T, U> {
+    type Output;
+    fn map<F: FnMut(T) -> U>(self, f: F) -> Self::Output;
+}
+
+impl<T, U, const N: usize> ArrayMapExt<T, U> for [T; N] {
+    type Output = [U; N];
+    fn map<F: FnMut(T) -> U>(self, f: F) -> [U; N] {
+        let mut f = f;
+        let (size, align) = (size_of::<[U; N]>(), align_of::<U>());
+        let buf = unsafe { rs_alloc(size, align) } as *mut U;
+        let mut i: usize = 0;
+        for x in self {
+            unsafe { ptr_write(ptr_add(buf, i), f(x)) };
+            i += 1;
+        }
+        let out = unsafe { ptr_read(buf as *const [U; N]) };
+        unsafe { rs_dealloc(buf as *mut u8, size, align) };
+        out
     }
 }
 
