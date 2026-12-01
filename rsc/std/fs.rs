@@ -5,6 +5,7 @@
 //! a custom DST). A path with a NUL in it fails as rustc's does, before
 //! any system call.
 
+use super::convert::AsRef;
 use super::ffi::OsString;
 use super::fmt;
 use super::intrinsics::{rs_close, rs_fcntl, rs_getdents, rs_mkdir, rs_open, rs_opendir, rs_read, rs_readlink, rs_rmdir, rs_unlink, rs_write_fd};
@@ -35,48 +36,6 @@ impl AsPath for String {
 impl<'a> AsPath for &'a String {
     fn path_bytes(&self) -> &[u8] {
         self.as_bytes()
-    }
-}
-
-/// fs::write's contents (std's `AsRef<[u8]>`, which rsc's std::convert
-/// doesn't have): str, String, `[u8]` and `Vec<u8>`.
-pub trait AsBytes {
-    fn contents(&self) -> &[u8];
-}
-
-impl<'a> AsBytes for &'a str {
-    fn contents(&self) -> &[u8] {
-        self.as_bytes()
-    }
-}
-
-impl AsBytes for String {
-    fn contents(&self) -> &[u8] {
-        self.as_bytes()
-    }
-}
-
-impl<'a> AsBytes for &'a String {
-    fn contents(&self) -> &[u8] {
-        self.as_bytes()
-    }
-}
-
-impl<'a> AsBytes for &'a [u8] {
-    fn contents(&self) -> &[u8] {
-        *self
-    }
-}
-
-impl AsBytes for Vec<u8> {
-    fn contents(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
-
-impl<'a> AsBytes for &'a Vec<u8> {
-    fn contents(&self) -> &[u8] {
-        self.as_slice()
     }
 }
 
@@ -269,9 +228,11 @@ pub fn read<P: AsPath>(path: P) -> io::Result<Vec<u8>> {
     }
 }
 
-pub fn write<P: AsPath, C: AsBytes>(path: P, contents: C) -> io::Result<()> {
+/// G250: any `C: AsRef<[u8]>` contents, as std's (str, String, byte
+/// arrays and b".." literals, slices, Vec<u8>, and references to them).
+pub fn write<P: AsPath, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result<()> {
     match File::create(path) {
-        Ok(mut f) => f.write_all(contents.contents()),
+        Ok(mut f) => f.write_all(contents.as_ref()),
         Err(e) => Err(e),
     }
 }
