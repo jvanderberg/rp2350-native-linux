@@ -265,7 +265,9 @@ impl Layouts {
                     l.niche = None;
                     return l;
                 }
-                if kind == AdtKind::Struct || nv == 1 {
+                // (G235: a repr'd enum always has its tag)
+                let repr = tcx.adt(a).repr;
+                if kind == AdtKind::Struct || nv == 1 && repr == 0 {
                     let fs = vfields.into_iter().next().unwrap_or_default();
                     let mut l = self.record(tcx, &fs);
                     if kind == AdtKind::Enum {
@@ -283,7 +285,7 @@ impl Layouts {
                 }
                 // implicit discriminants (0..nv) and one variant with data
                 let implicit = tcx.adt(a).variants.iter().enumerate().all(|(i, v)| v.discr == i as i64);
-                if implicit && nv <= 256 {
+                if implicit && nv <= 256 && repr == 0 {
                     let mut recs = Vec::with_capacity(nv);
                     for fs in &vfields {
                         recs.push(self.record(tcx, fs));
@@ -310,7 +312,10 @@ impl Layouts {
                         }
                     }
                 }
-                let (ts, tsigned) = tag_for(tcx.adt(a).variants.iter().map(|v| v.discr));
+                let (mut ts, tsigned) = tag_for(tcx.adt(a).variants.iter().map(|v| v.discr));
+                if repr != 0 {
+                    ts = repr;
+                }
                 let mut align = ts as u32;
                 let mut size = ts as u32;
                 let mut variants = Vec::new();
@@ -401,7 +406,7 @@ mod tests {
                 discr: d,
             })
             .collect();
-        tcx.adts.push(AdtDef { name, kind, variants, is_copy: true, has_drop: false, drop_fn: None, span: Sp::default(), file: FileId(0), generics: 0 });
+        tcx.adts.push(AdtDef { name, kind, variants, is_copy: true, has_drop: false, drop_fn: None, span: Sp::default(), file: FileId(0), generics: 0, repr: 0 });
         tcx.intern(TyKind::Adt(AdtId(tcx.adts.len() as u32 - 1), Vec::new()))
     }
 

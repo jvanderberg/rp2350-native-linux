@@ -607,6 +607,23 @@ impl<'a> B<'a> {
                     let c = self.s.callee(decl, alloc::vec![ty]);
                     return self.fmt_call(c, sr, g, ret, span);
                 }
+                // an unsized struct (G234): its fmt at the fat `&T` (a thin
+                // `rs_fmt_fn` self would lose the length); a derived Debug's
+                // body inline at the place
+                if matches!(k, TyKind::Adt(..)) && self.s.tcx.unsized_tail(ty).is_some() {
+                    if let Some(uf) = user_fmt(self.s, ty, debug) {
+                        let rt = self.ty(TyKind::Ref(Mutbl::Not, ty));
+                        let sr = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, place), rt, span);
+                        return self.fmt_call(Callee::Fn(uf), sr, g, ret, span);
+                    }
+                    if debug {
+                        let r = match ret {
+                            Some(r) => r,
+                            None => Place::local(self.temp(p.i32_, span)),
+                        };
+                        return self.debug_body(place, ty, g, r);
+                    }
+                }
                 let selfp = self.ptr_of(place, ty, Mutbl::Not, span);
                 match self.fmt_callee(ty, debug) {
                     Callee::Fn(df) => self.call(df, alloc::vec![selfp, g], span),
