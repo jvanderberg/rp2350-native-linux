@@ -1468,7 +1468,8 @@ impl Sema {
                 continue;
             }
             if maybe {
-                // `?Sized`: rsc doesn't track sizedness
+                // `?Sized`: rsc doesn't track sizedness (but G208's
+                // unsized_params, for an impl's bare-parameter self type)
                 continue;
             }
             match self.trait_ref_for(ast, path, sc, self_ty, Some(t), file) {
@@ -2210,6 +2211,7 @@ impl Sema {
         }
         self.const_ok = true;
         let (mut isc, k, icopy, ibounds) = self.type_params(ast, im.generics, sc, 0, None, true, file);
+        let unsized_ok = unsized_params(ast, im.generics);
         self.const_ok = false;
         let self_ty = self.resolve_ty(ast, im.self_ty, isc, None, file, None);
         let Some((tr, mut targs)) = self.trait_ref(ast, tr_path, isc, Some(self_ty), file) else { return };
@@ -2395,7 +2397,7 @@ impl Sema {
                 ad.drop_fn = Some(*f);
             }
         }
-        self.impls.push(ImplInfo { tr, trait_args: targs, self_ty, generics: k, copy_params: icopy, bounds: ibounds, methods, file, sp: item.sp });
+        self.impls.push(ImplInfo { tr, trait_args: targs, self_ty, generics: k, copy_params: icopy, unsized_ok, bounds: ibounds, methods, file, sp: item.sp });
     }
 
     /// `impl Drop` is for a struct or enum of the crate (E0120), for all
@@ -3663,4 +3665,20 @@ fn self_sized(ast: &Ast, g: Option<ast::GenericsId>, sy: &Interner) -> bool {
         let is = |p: PathId, n: &[u8]| ast[p].qself.is_none() && matches!(ast.list(ast[p].segs), [s] if sy.get(s.name) == n);
         matches!(ast[t].kind, ast::TyKind::Path(p) if is(p, b"Self")) && ast.list(bs).iter().any(|b| matches!(*b, ast::Bound::Trait(_, false, p) if is(p, b"Sized")))
     })
+}
+
+/// G208: the type parameters of `g` written `?Sized` in their list (bit
+/// k: `Param(k)`, lifetimes not counted; not a `where T: ?Sized`).
+#[inline(never)]
+fn unsized_params(ast: &Ast, g: Option<ast::GenericsId>) -> u64 {
+    let (mut m, mut k) = (0u64, 0u32);
+    for p in ast.list(ast.generics(g).params) {
+        match p.kind {
+            ast::GenericParamKind::Lifetime(_) => continue,
+            ast::GenericParamKind::Type(bs, _) if ast.list(bs).iter().any(|b| matches!(b, ast::Bound::Trait(_, true, _))) => m |= 1u64 << (k & 63),
+            _ => {}
+        }
+        k += 1;
+    }
+    m
 }

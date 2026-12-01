@@ -2505,6 +2505,15 @@ fn union_checks() {
     assert!(show(&d).contains("a generic union"), "{}", show(&d));
 }
 
+/// G208: an impl for a bare parameter has rustc's implicit `Sized`: not
+/// for a dyn (E0599 for its method there) unless written `?Sized`.
+#[test]
+fn impl_param_sized() {
+    let src = |q: &str| std::format!("trait A {{ fn a(&self) -> u8; }}\ntrait B {{ fn b(&self) -> u8; }}\nimpl<T: {q}A> B for T {{ fn b(&self) -> u8 {{ 1 }} }}\nfn f(x: &dyn A) -> u8 {{ x.b() }}\nfn main() {{}}");
+    assert_eq!(codes(&src("")), ["E0599"]);
+    assert!(codes(&src("?Sized + ")).is_empty(), "{:?}", codes(&src("?Sized + ")));
+}
+
 /// Type aliases (G21): a cycle is E0391; a generic one without its
 /// arguments where nothing infers them is E0107; inside a fn body,
 /// unsupported.
