@@ -2437,6 +2437,19 @@ fn derive_hash_checks() {
     assert!(codes(ok).is_empty(), "{:?}", codes(ok));
 }
 
+/// G184: `#[derive(Debug)]` needs its fields Debug (E0277 at the derive,
+/// formatted or not), at this crate's types; std's are taken as rustc's
+/// (raw and fn pointers, Chars, PhantomData aren't all Debug in std-lite).
+#[test]
+fn derive_debug_fields() {
+    let (_, d) = run("struct N;\n#[derive(Debug)]\nstruct L { n: N, v: u8 }\nfn main() {}");
+    assert!(d.len() == 1 && d[0].code == Some("E0277") && d[0].msg.contains("`N` doesn't implement `Debug`"), "{}", show(&d));
+    assert_eq!(codes("struct N;\n#[derive(Debug)]\nenum E { A(u8), B { x: (u8, &'static N) } }\nfn main() {}"), ["E0277"]);
+    assert_eq!(codes("struct N;\n#[derive(Debug)]\nstruct L(Box<[N; 2]>);\nfn main() {}"), ["E0277"]);
+    let ok = "use std::fmt;\n#[derive(Debug)]\nstruct L<'a, T> { p: *const u8, f: fn(u8) -> u8, c: std::str::Chars<'a>, t: T, g: G<T>, m: M, k: std::marker::PhantomData<T> }\n#[derive(Debug)]\nstruct G<T>(T);\nstruct M;\nimpl fmt::Debug for M { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str(\"M\") } }\nfn main() {}";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+}
+
 /// Type aliases (G21): a cycle is E0391; a generic one without its
 /// arguments where nothing infers them is E0107; inside a fn body,
 /// unsupported.
