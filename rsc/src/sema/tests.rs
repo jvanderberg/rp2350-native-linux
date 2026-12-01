@@ -181,7 +181,8 @@ fn const_generic_limits() {
         ("trait L { fn l(&self) -> u8; } impl<const N: usize> L for [u8; N] { fn l(&self) -> u8 { let [a, ..] = *self; a } } fn main() {}", "an array pattern on a const generic length"),
         // G150: an associated const's (built as a const fn, used or not: it overflowed the stack)
         ("trait Len { const LEN: usize; } impl<const N: usize> Len for [u8; N] { const LEN: usize = N; } fn main() {}", "a const generic parameter as a value"),
-        ("fn f<const N: usize>(a: [u8; N]) -> u8 { a[0] } fn main() {}", "a const generic parameter"),
+        // (a fn's is in, G209; a struct's isn't)
+        ("struct B<const N: usize> { b: [u8; N] } fn main() {}", "a const generic parameter"),
         ("trait L {} impl<const N: u8> L for [u8; 3] {} fn main() {}", "other than `const N: usize`"),
     ] {
         let (_, d) = run(src);
@@ -2989,4 +2990,19 @@ fn dyn_types() {
 fn std_case_mapping_full_unicode() {
     let ok = "fn main() { let _ = \"Wörld\".to_uppercase(); let _ = \"ß\".to_lowercase(); let s = String::from(\"Ab\"); let _ = s.to_uppercase(); let _ = 'ö'.to_uppercase(); let _ = 'Ö'.to_lowercase(); let _ = \"ab\".to_ascii_uppercase(); let mut b = b'x'; b.make_ascii_uppercase(); }";
     assert_eq!(codes(ok), Vec::<String>::new());
+}
+
+/// G209: a fn's const parameter: turbofish (a literal or the caller's
+/// own), the arguments' arrays or the expected type decide it; nothing
+/// deciding it is E0282, two lengths E0308 (the variable shown `_`).
+#[test]
+fn const_fn_params() {
+    let fs = "fn len<const N: usize>() -> usize { N }\nfn z<const N: usize>() -> [u8; N] { [0; N] }\nfn s<const N: usize>(a: [u32; N], _: [u32; N]) -> u32 { a[0] + len::<N>() as u32 }\n";
+    let ok = std::format!("{fs}fn main() {{ let _ = len::<3>(); let _: [u8; 4] = z(); let _ = z::<2>(); let _ = s([1, 2], [3, 4]); }}");
+    assert!(codes(&ok).is_empty(), "{:?}", codes(&ok));
+    for (m, code) in [("let _ = z();", "E0282"), ("let _ = len();", "E0282"), ("let _: [u8; 3] = z::<4>();", "E0308"), ("let _ = s([1, 2], [3]);", "E0308"), ("let _ = len::<1, 2>();", "E0107")] {
+        assert_eq!(codes(&std::format!("{fs}fn main() {{ {m} }}")), [code], "{m}");
+    }
+    let (_, d) = run(&std::format!("{fs}fn main() {{ let _ = s([1, 2], &[3][..]); }}"));
+    assert!(show(&d).contains("[u32; _]"), "{}", show(&d));
 }
