@@ -873,9 +873,12 @@ impl Tcx {
             TyKind::Ref(Mutbl::Mut, _) | TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..) => false,
             TyKind::Tuple(ts) => ts.iter().all(|&x| self.copy(x, cp)),
             TyKind::Array(x, _) => self.copy(*x, cp),
+            // (a fieldless one holds no data: Copy at any arguments, as
+            // core's `impl<T: ?Sized> Copy for PhantomData<T>`, G175; else
+            // the arguments its impl needs Copy, G129)
             TyKind::Adt(a, xs) => {
                 let m = self.copy_args.iter().find(|c| c.0 == *a).map_or(u64::MAX, |c| c.1);
-                self.adt(*a).is_copy && xs.iter().enumerate().all(|(j, &x)| j < 64 && m & (1u64 << j) == 0 || self.copy(x, cp))
+                self.adt(*a).is_copy && (self.adt(*a).variants.iter().all(|v| v.fields.is_empty()) || xs.iter().enumerate().all(|(j, &x)| j < 64 && m & (1u64 << j) == 0 || self.copy(x, cp)))
             }
         }
     }

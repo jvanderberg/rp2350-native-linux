@@ -117,6 +117,44 @@ impl<T> Vec<T> {
         }
     }
 
+    /// G166: alloc's: the buffer cut to `len` when it's larger (freed at
+    /// 0); a zero-sized T's capacity stays usize::MAX.
+    pub fn shrink_to_fit(&mut self) {
+        if self.cap > self.len {
+            self.shrink(self.len);
+        }
+    }
+
+    /// G166: alloc's: to `min_capacity`, but not below `len`.
+    pub fn shrink_to(&mut self, min_capacity: usize) {
+        if self.cap > min_capacity {
+            self.shrink(if self.len > min_capacity { self.len } else { min_capacity });
+        }
+    }
+
+    /// RawVec::shrink: exactly `cap` (< self.cap) elements.
+    fn shrink(&mut self, cap: usize) {
+        let (size, align) = (size_of::<T>(), align_of::<T>());
+        if size == 0 {
+            return;
+        }
+        unsafe {
+            if cap == 0 {
+                rs_dealloc(self.ptr as *mut u8, self.cap * size, align);
+                self.ptr = rs_alloc(0, align) as *mut T;
+            } else {
+                self.ptr = rs_realloc(self.ptr as *mut u8, self.cap * size, align, cap * size) as *mut T;
+            }
+        }
+        self.cap = cap;
+    }
+
+    /// G166: alloc's: the range's items, as `drain`'s; `replace_with`
+    /// goes in their place when the Splice is dropped.
+    pub fn splice<R: RangeBounds<usize>, I: IntoIterator<Item = T>>(&mut self, range: R, replace_with: I) -> Splice<'_, T, I::IntoIter> {
+        Splice { drain: self.drain(range), replace_with: replace_with.into_iter() }
+    }
+
     pub fn reserve_exact(&mut self, additional: usize) {
         if self.cap - self.len < additional {
             if size_of::<T>() == 0 || additional > usize::MAX - self.len {
@@ -613,6 +651,88 @@ impl<'a, T> Drop for Drain<'a, T> {
     }
 }
 
+impl<'a, T> Drain<'a, T> {
+    /// alloc's Drain::fill: the gap before the tail from `it`; false when
+    /// it runs out first.
+    fn fill<I: Iterator<Item = T>>(&mut self, it: &mut I) -> bool {
+        while self.vec.len < self.tail_start {
+            match it.next() {
+                Some(x) => {
+                    unsafe { ptr_write(self.vec.at(self.vec.len), x) }
+                    self.vec.len += 1;
+                }
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// alloc's Drain::move_tail: room for `additional` more before the
+    /// tail (RawVec::reserve over the tail's end), the tail moved up.
+    fn move_tail(&mut self, additional: usize) {
+        let used = self.tail_start + self.tail_len;
+        if self.vec.cap - used < additional {
+            let cap = raw_grow_cap(used, self.vec.cap, additional, size_of::<T>());
+            self.vec.set_cap(cap);
+        }
+        let mut i = self.tail_len;
+        while i > 0 {
+            i -= 1;
+            unsafe { ptr_write(self.vec.at(self.tail_start + additional + i), ptr_read(self.vec.at(self.tail_start + i) as *const T)) }
+        }
+        self.tail_start += additional;
+    }
+}
+
+/// G166: `Vec::splice`'s iterator (alloc's): the removed items, as a
+/// Drain's; on drop, the rest of them dropped, then `replace_with` filled
+/// in, by alloc's steps (the gap, then its size_hint's lower bound, then
+/// the rest collected), so the capacities are alloc's.
+/// (By T and I: rsc doesn't take a field's `I::Item` yet.)
+pub struct Splice<'a, T, I: Iterator<Item = T>> {
+    drain: Drain<'a, T>,
+    replace_with: I,
+}
+
+impl<'a, T, I: Iterator<Item = T>> Iterator for Splice<'a, T, I> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        self.drain.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.drain.size_hint()
+    }
+}
+
+impl<'a, T, I: Iterator<Item = T>> Drop for Splice<'a, T, I> {
+    fn drop(&mut self) {
+        while let Some(x) = self.drain.next() {
+            drop(x);
+        }
+        if self.drain.tail_len == 0 {
+            Extend::extend(&mut *self.drain.vec, self.replace_with.by_ref());
+            return;
+        }
+        if !self.drain.fill(&mut self.replace_with) {
+            return;
+        }
+        let (lower, _) = self.replace_with.size_hint();
+        if lower > 0 {
+            self.drain.move_tail(lower);
+            if !self.drain.fill(&mut self.replace_with) {
+                return;
+            }
+        }
+        let collected: Vec<T> = self.replace_with.by_ref().collect();
+        let mut rest = collected.into_iter();
+        let n = rest.len();
+        if n > 0 {
+            self.drain.move_tail(n);
+            self.drain.fill(&mut rest);
+        }
+    }
+}
+
 /// `Drain([a, b])`, the items not yet taken (alloc's debug_tuple).
 impl<'a, T: fmt::Debug> fmt::Debug for Drain<'a, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -726,9 +846,27 @@ impl<T> Extend<T> for Vec<T> {
     }
 }
 
-// G9: core's `impl<'a, T: Copy + 'a> Extend<&'a T> for Vec<T>` is left
-// out for now: rsc rejects it beside Extend<T> (E0119), and has no
-// `#[cfg]` on items to keep it for the host.
+/// G185: alloc's `From<&[T]>` (`slice.into()`, `Vec::from(&s[..])`): a
+/// clone of each element, capacity exactly `len` (to_vec).
+impl<'a, T: Clone> super::convert::From<&'a [T]> for Vec<T> {
+    fn from(s: &'a [T]) -> Vec<T> {
+        super::slice::SliceCloneExt::to_vec(s)
+    }
+}
+
+/// G9, G138: core's copying Extend (`partition` and `unzip` into a
+/// Vec<T> from `&T` items): each item copied, through Extend<T>'s.
+impl<'a, T: Copy + 'a> Extend<&'a T> for Vec<T> {
+    fn extend<I: IntoIterator<Item = &'a T>>(&mut self, iter: I) {
+        Extend::extend(self, iter.into_iter().copied())
+    }
+    fn extend_one(&mut self, item: &'a T) {
+        self.push(*item);
+    }
+    fn extend_reserve(&mut self, additional: usize) {
+        self.reserve(additional);
+    }
+}
 
 /// Lexicographic, as the slices' (rustc's). In a module of its own:
 /// `Option` here is the prelude's, the one PartialOrd names (core's in the

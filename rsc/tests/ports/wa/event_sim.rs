@@ -1,7 +1,7 @@
 // WORKAROUND COPY of tests/ports/event_sim.rs, edited only to get past these
 // rsc gaps (rsc/tests/ports/STATUS.md): P48 = Duration (a millisecond
 // stand-in below, its Debug simplified), P49 = u128, P50 = G138 scan,
-// P51 = div_ceil; its Debug uses write!, not f.pad (P55). Remove it when tests/ports/event_sim.rs passes as written.
+// its Debug uses write!, not f.pad (P55; P51, div_ceil, fixed by 0e5b5990). Remove it when tests/ports/event_sim.rs passes as written.
 // event_sim: a discrete-event simulation of a bank with N tellers.
 // Customers arrive at random (a seeded xorshift RNG that is an Iterator),
 // wait in a VecDeque, and are served by the lowest-numbered idle teller (a
@@ -217,7 +217,7 @@ impl fmt::Display for Histogram {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let max = self.0.values().copied().max().unwrap_or(1);
         for (&bucket, &n) in &self.0 {
-            let bar = "#".repeat((n as usize * 40 + max as usize - 1) / max as usize);
+            let bar = "#".repeat((n as usize * 40).div_ceil(max as usize));
             writeln!(f, "{:>5}-{:<5} {:>4} {}", bucket * 30, bucket * 30 + 29, n, bar)?;
         }
         Ok(())

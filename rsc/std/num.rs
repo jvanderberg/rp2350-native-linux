@@ -2518,3 +2518,69 @@ fn right_shift(d: &mut Decimal, shift: usize) {
     d.num_digits = w;
     trim(d);
 }
+
+// ---- G172: std::num::Wrapping ----
+
+/// core's `Wrapping<T>`: arithmetic that wraps. The ops are one generic
+/// impl each over IntExt (core has one per integer type, by macro); Debug
+/// and Display are T's own, as core's (transparent).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Hash)]
+pub struct Wrapping<T>(pub T);
+
+impl<T: fmt::Debug> fmt::Debug for Wrapping<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl<T: fmt::Display> fmt::Display for Wrapping<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl<T: IntExt> super::ops::Add for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn add(self, other: Wrapping<T>) -> Wrapping<T> {
+        Wrapping(self.0.wrapping_add(other.0))
+    }
+}
+
+impl<T: IntExt> super::ops::Sub for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn sub(self, other: Wrapping<T>) -> Wrapping<T> {
+        Wrapping(self.0.wrapping_sub(other.0))
+    }
+}
+
+impl<T: IntExt> super::ops::Mul for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn mul(self, other: Wrapping<T>) -> Wrapping<T> {
+        Wrapping(self.0.wrapping_mul(other.0))
+    }
+}
+
+impl<T: IntExt + Copy> super::ops::AddAssign for Wrapping<T> {
+    fn add_assign(&mut self, other: Wrapping<T>) {
+        self.0 = self.0.wrapping_add(other.0);
+    }
+}
+
+impl<T: IntExt + Copy> super::ops::SubAssign for Wrapping<T> {
+    fn sub_assign(&mut self, other: Wrapping<T>) {
+        self.0 = self.0.wrapping_sub(other.0);
+    }
+}
+
+impl<T: IntExt + Copy> super::ops::MulAssign for Wrapping<T> {
+    fn mul_assign(&mut self, other: Wrapping<T>) {
+        self.0 = self.0.wrapping_mul(other.0);
+    }
+}
+
+impl<T: IntExt> super::ops::Neg for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn neg(self) -> Wrapping<T> {
+        Wrapping(self.0.wrapping_neg())
+    }
+}
