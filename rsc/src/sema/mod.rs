@@ -612,6 +612,9 @@ pub struct Sema {
     /// a scope's parents (`T::Target` in a body of a fn with `T: Deref`,
     /// `Self::Target` in a trait or an impl).
     pub assoc_env: Vec<(ScopeId, TyId, Sym, TyId)>,
+    /// G189: while a fn's own bounds are named, its trait's or impl's
+    /// (`Self: Base`'s Item, for a method's `where Self: Sub`)
+    pub fn_outer: Vec<traits::Bound>,
     /// Fns with parameters their bounds' associated types added (after
     /// the written ones; not in a turbofish): (fn, how many).
     pub hidden: Vec<(FnId, u32)>,
@@ -811,6 +814,7 @@ impl Sema {
             peq_trait: None,
             eq_trait: None,
             assoc_env: Vec::new(),
+            fn_outer: Vec::new(),
             ops_traits: [None; 4],
             arith_base: None,
             fn_traits: None,

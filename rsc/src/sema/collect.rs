@@ -781,9 +781,10 @@ impl Sema {
                 }
             }
         }
-        for pf in core::mem::take(&mut pend.fns).into_iter() {
+        for mut pf in core::mem::take(&mut pend.fns).into_iter() {
             let tc = tc_decls.contains(&pf.f) || tc_impl.contains(&pf.f) || !pf.decl && self.word_attr(ast, ast[pf.it].attrs, b"track_caller");
-            self.fn_header(ast, &pf, pf.il.map(|i| &impl_lts[i as usize]));
+            let il = pf.il.map(|i| &impl_lts[i as usize]);
+            self.fn_header(ast, &mut pf, il);
             if matches!(self.fninfo[pf.f.0 as usize].src, FnSrc::Extern) {
                 // 3.8: scalars and raw pointers only
                 let fd = self.tcx.func(pf.f);
@@ -1161,7 +1162,8 @@ impl Sema {
                 // on the type (`I: ExactSizeIterator + DoubleEndedIterator`'s
                 // Item): its parameter, or the type written there
                 let key = self.assoc_key(&bs[i], k);
-                if let Some(t) = bs.iter().flat_map(|b| (0..b.args.len()).map(move |q| (b, q))).find(|&(b, q)| !matches!(*self.kind(b.args[q]), TyKind::Param(HOLE..)) && self.assoc_key(b, q) == key).map(|(b, q)| b.args[q]) {
+                // (G189: or at the enclosing trait's or impl's)
+                if let Some(t) = bs.iter().chain(self.fn_outer.iter()).flat_map(|b| (0..b.args.len()).map(move |q| (b, q))).find(|&(b, q)| !matches!(*self.kind(b.args[q]), TyKind::Param(HOLE..)) && self.assoc_key(b, q) == key).map(|(b, q)| b.args[q]) {
                     bs[i].args[k] = t;
                     continue;
                 }
@@ -2496,13 +2498,14 @@ impl Sema {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fn_header(&mut self, ast: &Ast, pf: &PendFn, il: Option<&ImplLts>) {
+    fn fn_header(&mut self, ast: &Ast, pf: &mut PendFn, il: Option<&ImplLts>) {
         let (it, f, sc, self_ty, ig) = (pf.it, pf.f, pf.sc, pf.self_ty, pf.ig);
         let item = ast[it];
         let file = item.file;
         let ItemKind::Fn(fd) = item.kind else { return };
         let decl = ast[fd];
         // the fn's own type parameters, after its impl's
+        self.fn_outer = core::mem::take(&mut pf.bounds);
         let (mut fsc, mut n, mut copy, mut own) = self.type_params(ast, decl.generics, sc, ig.0, self_ty, true, file);
         // `impl Trait` parameters (4.12): anonymous type parameters, after
         // the written ones (not in a turbofish), with their bounds
@@ -2548,7 +2551,7 @@ impl Sema {
         }
         let sc = fsc;
         {
-            let mut bounds = pf.bounds.clone();
+            let mut bounds = core::mem::take(&mut self.fn_outer);
             bounds.extend(own);
             let fi = &mut self.fninfo[f.0 as usize];
             fi.scope = sc;
