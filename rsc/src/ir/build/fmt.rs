@@ -520,7 +520,9 @@ impl<'a> B<'a> {
             return self.fmt_value(tgt, pl, t, debug, ret, span);
         }
         let r = match k {
-            TyKind::Ref(_, inner) if *self.s.tcx.kind(inner) == TyKind::Str => self.fmt_str(&tgt, Operand::Copy(place), debug, span),
+            // (a `&mut str` goes by `*place`, the Str arm's `&*`: the
+            // runtime takes a `&str`)
+            TyKind::Ref(Mutbl::Not, inner) if *self.s.tcx.kind(inner) == TyKind::Str => self.fmt_str(&tgt, Operand::Copy(place), debug, span),
             TyKind::Str => {
                 let sr = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, place), p.str_ref, span);
                 self.fmt_str(&tgt, Operand::Move(Place::local(sr)), debug, span)
