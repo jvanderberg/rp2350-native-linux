@@ -42,6 +42,18 @@ pub trait Iterator {
         0
     }
 
+    /// Not core's (G206): whether alloc collects this into a Vec<U> in
+    /// place by index: a vec::IntoIter of Copy items (core's NonDrop, so
+    /// TrustedRandomAccessNoCoerce) of U's align and no smaller size,
+    /// through the adapters both InPlaceIterable and TRA (Map, Enumerate,
+    /// Copied, Cloned, Skip). A constant (mono's C1 folds it).
+    fn __rsc_in_place<U>() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     /// Every item, then their number.
     /// (core's: count, last, for_each, max, min, sum and product go
     /// through fold, which some adapters override.)
@@ -902,6 +914,9 @@ pub struct Enumerate<I> {
 
 impl<I: Iterator> Iterator for Enumerate<I> {
     type Item = (usize, I::Item);
+    fn __rsc_in_place<U>() -> bool {
+        I::__rsc_in_place::<U>()
+    }
     fn __rsc_spec() -> u8 {
         I::__rsc_spec()
     }
@@ -1322,6 +1337,9 @@ pub struct Skip<I> {
 
 impl<I: Iterator> Iterator for Skip<I> {
     type Item = I::Item;
+    fn __rsc_in_place<U>() -> bool {
+        I::__rsc_in_place::<U>()
+    }
     fn __rsc_spec() -> u8 {
         // core's: TrustedLen over a TrustedRandomAccess; each TRA kind as
         // its inner's
@@ -2087,6 +2105,9 @@ pub struct Copied<I> {
 
 impl<'a, T: Copy + 'a, I: Iterator<Item = &'a T>> Iterator for Copied<I> {
     type Item = T;
+    fn __rsc_in_place<U>() -> bool {
+        I::__rsc_in_place::<U>()
+    }
     fn __rsc_spec() -> u8 {
         I::__rsc_spec()
     }
@@ -2148,6 +2169,9 @@ pub struct Cloned<I> {
 
 impl<'a, T: Clone + 'a, I: Iterator<Item = &'a T>> Iterator for Cloned<I> {
     type Item = T;
+    fn __rsc_in_place<U>() -> bool {
+        I::__rsc_in_place::<U>()
+    }
     fn __rsc_spec() -> u8 {
         I::__rsc_spec()
     }
@@ -2219,6 +2243,9 @@ pub struct Map<I, F> {
 
 impl<A, B, I: Iterator<Item = A>, F: FnMut(A) -> B> Iterator for Map<I, F> {
     type Item = B;
+    fn __rsc_in_place<U>() -> bool {
+        I::__rsc_in_place::<U>()
+    }
     fn __rsc_spec() -> u8 {
         I::__rsc_spec()
     }
