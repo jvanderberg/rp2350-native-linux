@@ -2490,6 +2490,46 @@ impl<'a> Ck<'a> {
         }
     }
 
+    /// G223: rustc's expected_inputs_for_expected_output, where it decides
+    /// a coercion: `Box::new(Box::new(7..9))` at `Box<Box<dyn It>>` checks
+    /// the inner call at `Box<dyn It>` (so it coerces there). A parameter
+    /// the expected type fixes to a sized type with a dyn in it is the
+    /// argument's target; an unsized one is a hint only (rustc's
+    /// rvalue_hint: `Box::new(S)` at `Box<dyn It>` is checked at its T).
+    #[inline(never)]
+    fn expected_inputs(&mut self, ps: &[TyId], r: TyId, exp: Option<TyId>) -> Vec<TyId> {
+        let mut out = ps.to_vec();
+        let Some(x) = exp else { return out };
+        if !self.inf.has_vars(&self.s.tcx, r) || !self.has_dyn(x) {
+            return out;
+        }
+        let saved = self.inf.snapshot();
+        if self.unify(r, x) {
+            for k in 0..out.len() {
+                let p = out[k];
+                if !self.inf.has_vars(&self.s.tcx, p) {
+                    let t = self.inf.resolve(&mut self.s.tcx, p, p);
+                    if t != p && self.has_dyn(t) && !matches!(self.s.tcx.kind(t), TyKind::Dyn(..) | TyKind::Slice(_) | TyKind::Str) {
+                        out[k] = t;
+                    }
+                }
+            }
+        }
+        self.inf.rollback(saved);
+        self.inf.release();
+        out
+    }
+
+    /// Whether `t` (variables followed) has a dyn type in it.
+    fn has_dyn(&self, t: TyId) -> bool {
+        match self.kind_of(t) {
+            Some(TyKind::Dyn(..)) => true,
+            Some(TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x)) => self.has_dyn(x),
+            Some(TyKind::Adt(_, xs) | TyKind::Tuple(xs)) => xs.iter().any(|&x| self.has_dyn(x)),
+            _ => false,
+        }
+    }
+
     fn call(&mut self, e: ExprId, f: ExprId, args: ast::List<ExprId>, exp: Option<TyId>) -> TyId {
         let args: Vec<ExprId> = self.ast.list(args).to_vec();
         let ft = self.expr(f, None);
@@ -2518,7 +2558,13 @@ impl<'a> Ck<'a> {
                     ([a], Some(TyKind::Adt(_, xs))) if matches!(self.ast[self.peel(*a)].kind, ExprKind::Closure(_)) => xs.first().copied(),
                     _ => None,
                 };
-                self.args(e, &ps, &args, "function");
+                let eps = self.expected_inputs(&ps, r, exp);
+                self.args(e, &eps, &args, "function");
+                for (&p, &x) in ps.iter().zip(&eps) {
+                    if p != x {
+                        self.unify(p, x);
+                    }
+                }
                 self.dyn_hint = None;
                 return r;
             }

@@ -497,14 +497,23 @@ pub fn rs_args_len() -> usize { loop {} }
 pub unsafe fn rs_arg(i: usize, len: *mut usize) -> *const u8 { loop {} }
 pub unsafe fn rs_strerror(code: i32, len: *mut usize) -> *const u8 { loop {} }
 pub unsafe fn rs_getenv(name: *const u8, len: usize, out: *mut *const u8) -> isize { loop {} }
+pub unsafe fn rs_setenv(k: *const u8, klen: usize, v: *const u8, vlen: usize) -> i32 { loop {} }
+pub unsafe fn rs_unsetenv(k: *const u8, klen: usize) -> i32 { loop {} }
+pub unsafe fn rs_mkdir(path: *const u8, len: usize, mode: u32) -> i32 { loop {} }
+pub unsafe fn rs_rmdir(path: *const u8, len: usize) -> i32 { loop {} }
+pub unsafe fn rs_opendir(path: *const u8, len: usize) -> i32 { loop {} }
+pub unsafe fn rs_getdents(fd: i32, buf: *mut u8, cap: usize) -> i32 { loop {} }
+pub unsafe fn rs_readlink(path: *const u8, len: usize, buf: *mut u8, cap: usize) -> i32 { loop {} }
+pub fn rs_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 { loop {} }
 pub fn is_copy<T>() -> bool { loop {} }
 pub fn needs_drop<T>() -> bool { loop {} }
 ";
 
 /// The intrinsics from `Intr::Read` on (contract 3.5.2): each a call of
 /// the runtime function of the same name, in `Intr` order.
-pub static SYS_NAMES: [&str; 14] = [
+pub static SYS_NAMES: [&str; 22] = [
     "rs_read", "rs_write_fd", "rs_open", "rs_close", "rs_unlink", "rs_stdin_fill", "rs_stdin_consume", "rs_stdout_write", "rs_stdout_try_flush", "rs_stderr_write", "rs_args_len", "rs_arg", "rs_strerror", "rs_getenv",
+    "rs_setenv", "rs_unsetenv", "rs_mkdir", "rs_rmdir", "rs_opendir", "rs_getdents", "rs_readlink", "rs_fcntl",
 ];
 
 /// The intrinsics, by name (`intr_of`); std.rmeta has each by its index
@@ -544,16 +553,25 @@ pub enum Intr {
     Arg,
     Strerror,
     Getenv,
+    Setenv,
+    Unsetenv,
+    Mkdir,
+    Rmdir,
+    Opendir,
+    Getdents,
+    Readlink,
+    Fcntl,
+    // (not runtime calls: after the SYS_NAMES run)
     IsCopy,
     NeedsDrop,
 }
 
 /// Every `Intr`, at its discriminant.
-pub static INTRS: [Intr; 35] = {
+pub static INTRS: [Intr; 43] = {
     use Intr::*;
     [
         SizeOf, AlignOf, Forget, PtrRead, PtrWrite, PtrAdd, SliceFromRawParts, SliceFromRawPartsMut, StrFromUtf8Unchecked, CharFromU32Unchecked, Alloc, Realloc, Dealloc, PanicStr, PanicBounds, PanicUnwrapNone, PanicUnwrapErr, PanicUnwrapErrOk, PanicExpectErr, Read, WriteFd, Open, Close, Unlink, StdinFill,
-        StdinConsume, StdoutWrite, StdoutTryFlush, StderrWrite, ArgsLen, Arg, Strerror, Getenv, IsCopy, NeedsDrop,
+        StdinConsume, StdoutWrite, StdoutTryFlush, StderrWrite, ArgsLen, Arg, Strerror, Getenv, Setenv, Unsetenv, Mkdir, Rmdir, Opendir, Getdents, Readlink, Fcntl, IsCopy, NeedsDrop,
     ]
 };
 
