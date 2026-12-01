@@ -875,7 +875,8 @@ impl<'a> B<'a> {
                 let Some(&c) = pre.first() else { return };
                 let ok = self.new_block();
                 let fail = self.new_block();
-                let co = self.operand(c);
+                // an `if` condition: its temporaries drop before the panic
+                let co = self.terminating_bool(c, span);
                 self.term(TermKind::SwitchInt { discr: co, targets: alloc::vec![(0, fail)], otherwise: ok }, span);
                 self.cur = fail;
                 let mut msg = b"assertion failed: ".to_vec();
