@@ -23,6 +23,11 @@ pub trait FileAt {
     fn len(&mut self) -> u64;
     /// Fill `buf` from offset `off`; a short read is an error (EIO).
     fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), Errno>;
+    /// Write `data` at the end ([`Sys::scratch_file`]'s); ENOSYS for a
+    /// file opened to read.
+    fn append(&mut self, _data: &[u8]) -> Result<(), Errno> {
+        Err(ENOSYS)
+    }
 }
 
 pub trait Sys {
@@ -71,6 +76,13 @@ pub trait Sys {
     /// Make a directory (mode 0755); one that already exists is fine.
     fn mkdir(&mut self, _path: &str) -> Result<(), Errno> {
         Err(EINVAL)
+    }
+    /// A new scratch file in `dir` (plan 4.1), to append to and read back:
+    /// removed as it is made (the open file stays), so it is gone however
+    /// the process ends. ENOSYS where there is none (the caller keeps the
+    /// data in memory).
+    fn scratch_file(&mut self, _dir: &str) -> Result<alloc::boxed::Box<dyn FileAt>, Errno> {
+        Err(ENOSYS)
     }
     /// Open a file to read at offsets ([`FileAt`]); ENOSYS where there is
     /// none (the caller reads the whole file instead).

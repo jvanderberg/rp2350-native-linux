@@ -10,6 +10,8 @@ use rsc::sys::{Errno, FileAt, Sys, EINVAL, EIO, ENOMEM};
 const AT_FDCWD: isize = -100;
 const O_RDONLY: usize = 0;
 const O_WRONLY: usize = 1;
+const O_RDWR: usize = 2;
+const O_EXCL: usize = 0o200;
 const O_CREAT: usize = 0o100;
 const O_TRUNC: usize = 0o1000;
 const O_CLOEXEC: usize = 0o2000000;
@@ -17,6 +19,7 @@ const EINTR: i32 = 4;
 
 mod nr {
     pub const READ: usize = 3;
+    pub const GETPID: usize = 20;
     pub const EXECVE: usize = 11;
     pub const PREAD64: usize = 180;
     pub const WRITE: usize = 4;
@@ -133,6 +136,13 @@ impl FileAt for Fd {
                 Err(e) => return Err(Errno(e)),
             }
         }
+        Ok(())
+    }
+
+    fn append(&mut self, data: &[u8]) -> Result<(), Errno> {
+        // (only appends move the offset: reads are preads)
+        write_all(self.fd, data).map_err(Errno)?;
+        self.len += data.len() as u64;
         Ok(())
     }
 }
@@ -292,6 +302,25 @@ impl ArmSys {
 }
 
 impl Sys for ArmSys {
+    fn scratch_file(&mut self, dir: &str) -> Result<alloc::boxed::Box<dyn FileAt>, Errno> {
+        let mut p = String::from(dir);
+        p.push_str("/.rsc-spill-");
+        let mut n = sc(nr::GETPID, [0; 6]).unwrap_or(0);
+        let at = p.len();
+        loop {
+            p.insert(at, (b'0' + (n % 10) as u8) as char);
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        let fd = open(&p, O_RDWR | O_CREAT | O_EXCL, 0o600).map_err(Errno)?;
+        let f = Fd { fd, len: 0 };
+        // gone now; the open file lives until it is dropped or rsc exits
+        self.remove_file(&p)?;
+        Ok(alloc::boxed::Box::new(f))
+    }
+
     fn open_at(&mut self, path: &str) -> Result<alloc::boxed::Box<dyn FileAt>, Errno> {
         let fd = open(path, O_RDONLY, 0).map_err(Errno)?;
         // the Fd closes it on an error too
