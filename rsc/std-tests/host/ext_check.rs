@@ -30,7 +30,7 @@ fn main() {
         assert_eq!(StrExt::to_ascii_uppercase(s).as_str(), s.to_ascii_uppercase(), "upper {:?}", s);
         assert_eq!(StrExt::to_ascii_lowercase(s).as_str(), s.to_ascii_lowercase(), "lower {:?}", s);
         assert_eq!(StrExt::repeat(s, 3).as_str(), s.repeat(3));
-        assert_eq!(StrExt::to_owned(s).as_str(), s);
+        assert_eq!(stdlite::borrow::ToOwned::to_owned(s).as_str(), s);
         assert_eq!(SToString::to_string(s).as_str(), std::string::ToString::to_string(s));
         for i in 0..s.len() + 2 {
             assert_eq!(StrExt::is_char_boundary(s, i), s.is_char_boundary(i), "boundary {:?} {}", s, i);
