@@ -128,14 +128,14 @@ hash/tuple_key	2	works
 io/bufread_lock	2	works		
 io/bufwriter	2	works		
 io/env_args	2	works		
-io/env_var_default	3	reject-l	error: this part of the standard library is not supported in rsc	9:5: error: this part of the standard library is not supported in rsc | 12:5: error: this part of the standard library is not supported in rsc
+io/env_var_default	3	works		
 io/env_var	3	works		
 io/file_lines	3	works		
 io/file_write	3	works		
 io/flush	2	works		
 io/fs_errors	3	works		
 io/fs_rw	2	works		
-io/open_options	3	reject-l	error: this part of the standard library is not supported in rsc	12:5: error: this part of the standard library is not supported in rsc | 14:13: error: this part of the standard library is not supported in rsc
+io/open_options	3	works		
 io/parse_input	1	works		
 io/path	3	reject-l	error: this part of the standard library is not supported in rsc	4:10: error: this part of the standard library is not supported in rsc
 io/process_exit	2	works		
