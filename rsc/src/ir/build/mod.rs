@@ -2254,7 +2254,11 @@ impl<'a> B<'a> {
                 // the end of the enclosing statement
                 Some(x) if self.t.adj(x) == Adjust::default() && matches!(self.ast[x].kind, ExprKind::If(..)) => {
                     // `else if`: the next level (expr_into's), this one's
-                    // join after it
+                    // join after it; the `then` block's statements are
+                    // moved out of their chunk meanwhile (G201: a chain's
+                    // open then-blocks held a chunk each, 1152 B on the
+                    // board, until its end)
+                    self.seal(then_end.0 .0 as usize);
                     self.push_scope();
                     pend.push((join, then_end, span, long));
                     e = x;
