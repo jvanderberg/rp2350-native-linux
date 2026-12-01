@@ -41,11 +41,10 @@ type that reaches a hand PartialEq with its own `ne` through a tuple
 for-projection, adapter-item, copied-adapter, filtermap-map, from-run,
 euclid-track-caller and zip-extra-next are fixed and retired. Still gated
 in gen.py: a wide char only as an escape (`wide-char-column`, won't fix
-for M6); a skip after a printing map on an `into_iter()` source is `skip(0)`
-(`wrong-output-inplace-skip`, G206: rustc's in-place collect runs no map when the
-skip passes the end). assert!'s condition temporaries (G200) and an Option of a
-negative-discriminant enum in registers (G202) are fixed by 2bd3bb28 and 6e98d682,
-lifted and retired. VecDeque by value (G111), zip-skip-intoiter (G123) and
+for M6). assert!'s condition temporaries (G200), an Option of a
+negative-discriminant enum in registers (G202) and a skip past the end before an
+in-place collect (G206) are fixed by 2bd3bb28, 6e98d682 and 0730dd9a, lifted and
+retired. VecDeque by value (G111), zip-skip-intoiter (G123) and
 skip-take-past-end (G130) are fixed by d4cd7ebe, lifted and retired.
 stepby-fold (G99) and
 rangei-count (G106) are fixed in b52272e4, lifted and retired: step_by after a

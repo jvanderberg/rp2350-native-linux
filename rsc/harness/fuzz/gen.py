@@ -2224,10 +2224,6 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             return self.It("%s.rev()" % it.code, it.item, True, it.exact, n)
         if c in ("take", "skip"):
             j = self.r.randint(0, 5)
-            if c == "skip" and not self.known_triggers and ".into_iter()" in it.code and " fx {:?}" in it.code:
-                # known bug G206: a Vec's into_iter().map(printing).skip(k >= len), collected
-                # into a Vec in place, runs no map in rustc; std-lite runs it
-                j = 0
             return self.It("%s.%s(%d)" % (it.code, c, j), it.item, it.de and it.exact, it.exact, min(n, j) if c == "take" else n)
         if c == "step_by":
             j = self.r.randint(1, 3)

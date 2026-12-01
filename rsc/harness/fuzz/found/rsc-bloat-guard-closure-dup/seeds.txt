@@ -1,3 +1,6 @@
 6161481 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv --m6 (gen.py of 4181d5a)
 7600771 --size 1.0 --drop 1 --m7 (gen.py of bf3ff48)
 22300922 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv --m6 (gen.py of 4dd4831a)
+24600500 --size 1.0 --m5 --eq --ord --m7 --num --enums (gen.py of 4e864773)
+24702217 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv --m6 (gen.py of 4e864773)
+25400904 --size 1.0 --drop 1 --clone --heap --m7 --dyn (gen.py of 4e864773)
