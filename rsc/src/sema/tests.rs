@@ -3030,3 +3030,19 @@ fn winnow_by_where_clauses() {
     let ok = "use std::convert::{TryFrom, TryInto};\nfn main() { let _e: [u8; 0] = Vec::new().try_into().unwrap(); let _f: [u16; 2] = Vec::from([1, 2]).try_into().unwrap(); let _g = <[u16; 1]>::try_from(Vec::new()); }";
     assert!(codes(ok).is_empty(), "{:?}", codes(ok));
 }
+
+/// G226: `extern "C" fn` definitions and `extern "C" fn(..)` pointer types
+/// of scalars (fn pointers too); others still unsupported.
+#[test]
+fn extern_c_fn_defs() {
+    let ok = "extern \"C\" { fn signal(s: i32, h: extern \"C\" fn(i32)) -> usize; }\nextern \"C\" fn on(_s: i32) {}\nextern fn bare() -> u8 { 1 }\nfn main() { let f: extern \"C\" fn(i32) = on; f(1); let _ = bare(); unsafe { signal(10, on); } }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    for (src, what) in [
+        ("extern \"C\" fn s(_x: String) {}\nfn main() {}", "aren't scalars"),
+        ("fn f(_g: extern \"C\" fn(String)) {}\nfn main() {}", "aren't scalars"),
+        ("extern \"system\" fn s() {}\nfn main() {}", "an `extern` function"),
+    ] {
+        let (_, d) = run(src);
+        assert!(show(&d).contains(what) && show(&d).contains("not supported"), "{src}:\n{}", show(&d));
+    }
+}
