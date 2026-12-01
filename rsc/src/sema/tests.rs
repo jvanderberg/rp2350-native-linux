@@ -2246,6 +2246,15 @@ fn sys_intrinsics() {
     }
 }
 
+/// G181: a selection past 64 nested levels is E0275 in the body that asked
+/// (it was a silent failure at 32, so a false E0277 or invalid IR).
+#[test]
+fn selection_depth_limit() {
+    let src = "trait Tr { fn d(&self) -> u32; }\nimpl Tr for u8 { fn d(&self) -> u32 { 0 } }\nimpl<T: Tr> Tr for Option<T> { fn d(&self) -> u32 { 1 } }\nfn need<T: Tr>(t: &T) -> u32 { t.d() }\nfn main() { let x: Option<__T__> = None; let _ = need(&x); }".replace("__T__", "Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>");
+    let (_, d) = run(&src);
+    assert!(show(&d).contains("E0275") && show(&d).contains("5:"), "{}", show(&d));
+}
+
 /// G133 (dyn draft 3.4.1): `impl Tr for dyn X` beside a blanket over a
 /// bare parameter is no E0119; an inherent `impl dyn X` stays unsupported.
 #[test]

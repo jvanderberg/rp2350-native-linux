@@ -660,6 +660,11 @@ impl<'a> Ck<'a> {
             }
             _ => {}
         }
+        // G181: a selection past select_depth's limit, here or above
+        if core::mem::take(&mut self.s.sel_overflow) {
+            let sp = self.ast.exprs.last().map_or(Sp::default(), |x| x.sp);
+            self.err(sp, "E0275", String::from("overflow evaluating a trait requirement: rsc's limit is 64 nested levels"));
+        }
         // literal ranges (rustc's overflowing_literals, an error by default)
         let lits = core::mem::take(&mut self.lits);
         for e in lits {
