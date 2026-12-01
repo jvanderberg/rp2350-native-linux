@@ -593,9 +593,11 @@ Probed so they're ranked with the rest; each carries `//@ by-design:`.
 
 ## 2. The matrix
 
-The class columns are for **plan head f6ae0086** (2026-12-01), on all
+The class columns are for **plan head e8a375d7** (2026-12-01), on all
 **379 probes**. It was run natively, in a heavy.sh slot. The results are
-in `rsc/tests/coverage/results.tsv`.
+in `rsc/tests/coverage/results.tsv`. f6ae0086, 40cad54f and e8a375d7
+have the same class for every probe. On e8a375d7, `design/instant` gets
+past `Duration` (G141) and fails only at `Instant` (gap #36).
 
 **The tables are generated from the `.tsv` files** since f6ae0086, and
 that corrected two columns: 0808d081 and 49dc1592's old-358 counts were
@@ -820,7 +822,7 @@ probes in brackets.
 | 17 | const generics, **by design for now** | `fn sum<const N: usize>(a: [i32; N]) -> i32 { a.iter().sum() }` | by design | S + C | L | 1 (0) | partly (76fa1929): const parameters on impls (G3, G153) and on fns (**G209**: `fn sum<const N: usize>`, turbofish) are in; on structs (`struct Buf<const N: usize>`) by design | by design (structs); G209, G153 | rank 2. **G3** (plan 3.9, batch 10) was the minimal part: `const N: usize` on impls only, for std's `[T; N]` impls (gap #37). G209 added fns, for `std::array::from_fn`. `design/const_generic` now fails only at its const-generic struct
 | 18 | std conversions: **G85** (`TryFrom`/`TryInto` from the 2021 prelude, `From<char> for String`, `from_utf8`); `char::from_u32` (**G41**); `from_str_radix` (**G54**); and `Into<Vec<u8>>`/`Box<str>`/`Option<T>` | `fn main() { println!("{:?}", u8::try_from(300i32).is_err()); }` | std | L | S | 4 (0) | partly: all of it is in (e013d460) but `Into<Box<str>>` | G149 (`Box<str>`) | |
 | 35 | **G110**: `env::var` | `fn main() { println!("{}", std::env::var("X").is_err()); }` | std + runtime | L | S | 1 (0) | partly: `env::var` is in (630d2355); `var_os`, `set_var` and `remove_var` are open | G167 | the Book's 12.5. Batch 9b adds `io/env_var_default` (`unwrap_or_else`, `var_os`, `set_var`/`remove_var`)
-| 36 | `std::time::Instant` / `Duration`, **by design for now** | `fn main() { let t = std::time::Instant::now(); println!("{}", t.elapsed().as_secs() < 60); }` | by design | L + C (a clock call) | S–M | 1 (0) | by design | G141 (Duration, blocked) | rank 3. The highest by-design item after const generics (#17) |
+| 36 | `std::time::Instant` / `Duration`, **by design for now** | `fn main() { let t = std::time::Instant::now(); println!("{}", t.elapsed().as_secs() < 60); }` | by design | L + C (a clock call) | S–M | 1 (0) | partly (e8a375d7): `Duration` is in (G141); `Instant` by design | by design (`Instant`) | rank 3. The highest by-design item after const generics (#17). `design/instant` now fails only at `Instant::now()` |
 | 37 | **G3**: std's `[T; N]` impls: `Vec/VecDeque/HashMap/BTreeMap/BinaryHeap::from([..])`, `Box<[T]>::from`, `Hash` for arrays, `Vec<T> == [T; N]` and `&[T] == [T; N]` (G76), `[[T; N]].concat()`, `<[T; N]>::try_from(&[T])`, `array.map`, and user `impl<const N: usize> Tr for [T; N]` | `use std::collections::HashSet; fn main() { let s: HashSet<[i32; 2]> = [[0, 0]].into_iter().collect(); println!("{}", s.len()); }` → "`[i32; 2]: Hash` is not satisfied" | compiler + std | S (G3) + L | M | 8 (0), batch 9b probes | partly: G3, `HashMap::from`/`HashSet::from`, Hash, `concat` and `try_from(&[T])` (e013d460), the slice comparisons (G197, G76-S) and `From<[T; N]>` for VecDeque/BTreeSet (G36) (d43a3e19), and `arr.map` (G158, 0808d081) are in; `Box<[T]>::from` is open | G149 (`Box<[T]>`) | probes: `vec/from_array`, `eq_array`, `slice_to_array` (rank 2), `concat_arrays`, `hash/array_key`, `coll/from_array`, `traits/impl_for_array` (rank 3), `basics/array_by_value` (rank 2, `arr.map`) |
 
 ### 3.1 Wrong output
@@ -836,6 +838,10 @@ size, on the board's heap, and nullable pointers didn't have rustc's ABI.
 **Section 3.1 has no open rows on d4cd7ebe.**
 
 ### 3.2 Fixed
+
+**On plan head e8a375d7 (since f6ae0086).** No class changed. Partial
+fixes: L's G141 `Duration` (#36: only `Instant` is left), and G211
+`std::array::from_fn` (#37, no probe uses it).
 
 **On plan head f6ae0086 (since 76fa1929).** Row #10 is retired:
 - **#10 G138/G192**, the Iterator adapters: `cycle`, `scan`, `map_while`,
