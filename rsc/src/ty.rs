@@ -238,6 +238,9 @@ pub struct AdtDef {
     /// Type parameters: `Adt(a, args)` has this many args, and the field
     /// types hold `Param(0..generics)` (`Tcx::field_ty` substitutes).
     pub generics: u32,
+    /// G235: an enum's `#[repr(C)]` or `#[repr(u16)]`-like tag size in
+    /// bytes (1, 2 or 4), 0 for none: always tagged, never a niche layout.
+    pub repr: u8,
 }
 
 /// The lifetime parameters of a struct or enum (`struct Parser<'a>`),
@@ -1046,6 +1049,7 @@ mod closure_tests {
             span: Sp::default(),
             file: FileId(0),
             generics: 0,
+            repr: 0,
         });
         let d = t.intern(TyKind::Adt(AdtId(0), Vec::new()));
         let i32t = t.intern(TyKind::Int(IntTy::I32));

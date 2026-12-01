@@ -480,7 +480,7 @@ fn put_tys(o: &mut Vec<u8>, tcx: &Tcx, keep: Option<&[bool]>) {
 
 fn put_adt(o: &mut Vec<u8>, a: &AdtDef) {
     leb::u(o, a.name.index() as u64);
-    o.push(matches!(a.kind, AdtKind::Enum) as u8 | (a.is_copy as u8) << 1 | (a.has_drop as u8) << 2);
+    o.push(matches!(a.kind, AdtKind::Enum) as u8 | (a.is_copy as u8) << 1 | (a.has_drop as u8) << 2 | a.repr << 3);
     opt(o, a.drop_fn.map(|f| f.0));
     span(o, a.span);
     leb::u(o, a.file.0 as u64);
@@ -1267,7 +1267,7 @@ fn get_adt(r: &mut Rd, m: &Remap) -> R<AdtDef> {
         variants.push(VariantDef { name: vname, fields, discr });
     }
     let kind = if fl & 1 != 0 { AdtKind::Enum } else { AdtKind::Struct };
-    Ok(AdtDef { name, kind, variants, is_copy: fl & 2 != 0, has_drop: fl & 4 != 0, drop_fn, span, file, generics })
+    Ok(AdtDef { name, kind, variants, is_copy: fl & 2 != 0, has_drop: fl & 4 != 0, drop_fn, span, file, generics, repr: fl >> 3 })
 }
 
 /// One fn record, its ids through `m`, as [`Rmeta::import`] makes it.
