@@ -1021,12 +1021,20 @@ impl<'a> Ck<'a> {
                 }
                 self.block(b, exp, false)
             }
-            ExprKind::If(..) => self.if_chain(e, exp, coerce_arms),
+            // (G225: not an `as` target's hint, rustc's adjust_for_branches:
+            // `(if c { 512 } else { w }) as usize` with `w: i32`)
+            ExprKind::If(..) => {
+                let exp = exp.filter(|&t| coerce_arms || Some(t) != self.cast_to);
+                self.if_chain(e, exp, coerce_arms)
+            }
             ExprKind::Let(..) => {
                 self.err(sp, "", String::from("expected expression, found `let` statement"));
                 self.err_ty()
             }
-            ExprKind::Match(scrut, arms) => self.match_expr(e, scrut, arms, exp, coerce_arms),
+            ExprKind::Match(scrut, arms) => {
+                let exp = exp.filter(|&t| coerce_arms || Some(t) != self.cast_to);
+                self.match_expr(e, scrut, arms, exp, coerce_arms)
+            }
             ExprKind::While(c, body, label) => {
                 let mark = self.locals.len();
                 self.cond(c);
@@ -2392,9 +2400,9 @@ impl<'a> Ck<'a> {
             _ => None,
         };
         // the target is a hint (rustc's ExpectCastableToType): to a literal
-        // (`300 as u8` is a u8, `-1 as u8` E0600), a block's tail, an arm,
-        // but not to a binary operation's operands (`binary`): `(3 - d) as
-        // u8` with `d: i32` (G34)
+        // (`300 as u8` is a u8, `-1 as u8` E0600) and a block's tail, but
+        // not to a binary operation's operands (`binary`): `(3 - d) as u8`
+        // with `d: i32` (G34), nor to an if's or a match's branches (G225)
         let outer = core::mem::replace(&mut self.cast_to, hint);
         let from = self.expr(x, hint);
         self.cast_to = outer;
