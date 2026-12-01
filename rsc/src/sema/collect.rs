@@ -1547,13 +1547,15 @@ impl Sema {
                 if n == b"Copy" {
                     return Some((COPY, Vec::new()));
                 }
-                if n == b"Sized" {
+                // (G241: Send and Sync too, markers every type meets until
+                // a structural check: a !Send use is a missed error)
+                if n == b"Sized" || n == b"Send" || n == b"Sync" {
                     return Some((SIZED, Vec::new()));
                 }
                 const STD: &[&[u8]] = &[
                     b"Clone", b"PartialEq", b"Eq", b"PartialOrd", b"Ord", b"Default", b"Hash", b"Iterator", b"IntoIterator",
                     b"From", b"Into", b"AsRef", b"AsMut", b"Add", b"Sub", b"Mul", b"Div", b"Rem", b"Neg", b"Not", b"Deref", b"DerefMut",
-                    b"Index", b"IndexMut", b"Fn", b"FnMut", b"FnOnce", b"Send", b"Sync", b"Unpin", b"ToString", b"Error",
+                    b"Index", b"IndexMut", b"Fn", b"FnMut", b"FnOnce", b"Unpin", b"ToString", b"Error",
                 ];
                 if STD.contains(&n) {
                     self.unsupported(file, psp, "this standard library trait (until M5's std-lite and derives)");
@@ -1915,7 +1917,11 @@ impl Sema {
     fn unresolved_import(&mut self, cur: Option<Def>, seg: &ast::PathSeg, file: FileId) {
         if let Some(Def::Mod(m)) = cur {
             if self.std_mods.contains(&m) {
-                self.unsupported(file, seg.sp, "this part of the standard library");
+                // (G241: the compiler-known markers resolve by name in a
+                // bound: `use std::marker::Send;` imports nothing)
+                if !matches!(self.sy.get(seg.name), b"Copy" | b"Sized" | b"Send" | b"Sync") {
+                    self.unsupported(file, seg.sp, "this part of the standard library");
+                }
                 return;
             }
         }
@@ -2258,9 +2264,13 @@ impl Sema {
         let Some((tr, mut targs)) = self.trait_ref(ast, tr_path, isc, Some(self_ty), file) else { return };
         // G104: `impl Copy for W {}` (or `impl<T: Copy> Copy for W<T>`) of a
         // crate's ADT, over its parameters: as `#[derive(Copy)]`
-        if tr == COPY || tr == SIZED {
+        // G241: `unsafe impl Send for P {}` (or Sync): a no-op
+        if tr == SIZED {
+            return;
+        }
+        if tr == COPY {
             match *self.kind(self_ty) {
-                TyKind::Adt(a, ref args) if tr == COPY && !self.is_std_adt(a) && im.items.len == 0 && args.iter().all(|&t| matches!(self.kind(t), TyKind::Param(_))) => {
+                TyKind::Adt(a, ref args) if !self.is_std_adt(a) && im.items.len == 0 && args.iter().all(|&t| matches!(self.kind(t), TyKind::Param(_))) => {
                     let args = args.clone();
                     self.copy_impl(a, &args, icopy);
                 }
