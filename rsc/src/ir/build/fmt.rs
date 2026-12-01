@@ -1152,6 +1152,12 @@ impl<'a> B<'a> {
                 self.cur = next;
             }
         }
+        // G194: rustc's format_args borrows every argument until the call,
+        // so a loan an argument holds (`x` of `let x = &mut v`) is live while
+        // a later argument reads its place: borrowck's use of each, no code
+        for pl in places {
+            self.stmt(StmtKind_::FakeRead(pl), span);
+        }
     }
 
     fn spec_operand(&mut self, spec: &Spec, width: Option<Place>, prec: Option<Place>, span: Sp) -> Operand {

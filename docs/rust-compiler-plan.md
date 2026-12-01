@@ -215,9 +215,9 @@ finish:       .o writer ▶ out.o ▶ cc -o out out.o /usr/lib/rsc/librsrt.a
 ### 3.1 Front end
 
 - **Lexer and parser.** Hand-written recursive descent with Pratt
-  expressions. The recursion has a depth limit (256) so the 128 KiB stack
-  can't overflow. The AST lives in a per-function arena, with `u32`
-  indexes and no pointers.
+  expressions. The recursion has a depth limit (64 on the board, 256 on
+  the host) so the board's 64 KiB stack can't overflow. The AST lives in
+  a per-function arena, with `u32` indexes and no pointers.
 - **Items first, bodies later.** Pass 1 parses every module but keeps only
   item headers. A body is kept as its byte span and parsed again when it is
   checked. Re-parsing costs microseconds per line and needs no serialized
@@ -395,7 +395,7 @@ crate built this way. It is built once on the host by the same `rsc`
 
 | Item | Budget |
 |---|---|
-| Stack | 128 KiB (the default). No deep recursion apart from the bounded parser |
+| Stack | 64 KiB (link-arm.x; at most 44 KiB used on any test program). No deep recursion apart from the bounded parser (but see G179: else-if and binary-operator chains) |
 | Static data + bss | under 32 KiB |
 | Crate index, 10k-line program | 200–400 KiB **(estimate: about 30 bytes per source line)** |
 | One function in flight | at most 256 KiB for a 1,000-line function **(estimate)** |

@@ -92,7 +92,7 @@ const FOOT: &[u8; 4] = b"RSCM";
 /// The encoding's version: bump it with any change to what the writer
 /// puts in a section, a record or a blob (`meta::body` included), and
 /// update `meta::tests::format_pinned`.
-pub const FORMAT: u32 = 17;
+pub const FORMAT: u32 = 18;
 /// Header flag: this is std.
 pub const STD: u32 = 1;
 const HDR: usize = 24;
@@ -151,15 +151,18 @@ impl RmetaWriter {
     }
 
     /// The tables, the trailer and the footer: the whole file. `sema`:
-    /// the opaque sema section.
-    pub fn finish(mut self, tcx: &Tcx, sy: &Interner, sema: &[u8]) -> Vec<u8> {
+    /// the opaque sema section. `keep`: the types some reader of the file
+    /// asks for (by a first file's import, `Sema::std_tys_used`); the
+    /// others, but those keep's need, are written dead. None: all.
+    pub fn finish(&self, tcx: &Tcx, sy: &Interner, sema: &[u8], keep: Option<&[bool]>) -> Vec<u8> {
         // the blobs in fn order (a body for a fn twice: the first), so
         // that one offset per fn bounds each fn's blob
-        self.bodies.sort_by_key(|b| b.0);
-        self.bodies.dedup_by_key(|b| b.0);
+        let mut bodies = self.bodies.clone();
+        bodies.sort_by_key(|b| b.0);
+        bodies.dedup_by_key(|b| b.0);
         let mut blobs = self.out[..HDR].to_vec();
         let mut body_ix = Vec::with_capacity(tcx.fns.len() + 1);
-        let mut next = self.bodies.iter().peekable();
+        let mut next = bodies.iter().peekable();
         for i in 0..tcx.fns.len() as u32 {
             body_ix.push(blobs.len() as u32);
             if let Some(&&(_, a, l)) = next.peek().filter(|b| b.0 == i) {
@@ -168,8 +171,8 @@ impl RmetaWriter {
             }
         }
         body_ix.push(blobs.len() as u32);
-        self.out = blobs;
-        let o = &mut self.out;
+        let mut out = blobs;
+        let o = &mut out;
         let mut secs = [(0u32, 0u32); NSEC];
         let mut fn_ix = Vec::with_capacity(tcx.fns.len() + 1);
         // each fn's symbol as prefix + the rest (its name and a tail): the
@@ -226,7 +229,7 @@ impl RmetaWriter {
                         }
                     }
                 }
-                2 => put_tys(o, tcx),
+                2 => put_tys(o, tcx, keep),
                 3 => {
                     for a in &tcx.adts {
                         adt_ix.push(o.len() as u32);
@@ -293,7 +296,13 @@ impl RmetaWriter {
                     leb::bytes(o, &g);
                     let mut h: Vec<(u32, u32)> = tcx.fns.iter().enumerate().map(|(i, f)| (crate::ty::sym_hash(f.symbol.as_bytes()), i as u32)).collect();
                     h.sort_unstable();
-                    pairs(o, &h);
+                    // fixed width (8 B, little-endian), read from the file
+                    // by hash bucket (`FnSum::buckets`), not kept (C5)
+                    leb::u(o, h.len() as u64);
+                    for (a, b) in h {
+                        o.extend_from_slice(&a.to_le_bytes());
+                        o.extend_from_slice(&b.to_le_bytes());
+                    }
                 }
                 _ => o.extend_from_slice(sema),
             }
@@ -302,7 +311,7 @@ impl RmetaWriter {
         // the trailer
         let t = o.len();
         let w = |o: &mut Vec<u8>, x: u32| o.extend_from_slice(&x.to_le_bytes());
-        for x in [NSEC as u32, tcx.fns.len() as u32, tcx.adts.len() as u32, self.bodies.len() as u32] {
+        for x in [NSEC as u32, tcx.fns.len() as u32, tcx.adts.len() as u32, bodies.len() as u32] {
             w(o, x);
         }
         for (a, b) in secs {
@@ -316,7 +325,7 @@ impl RmetaWriter {
         w(o, t as u32);
         w(o, tl as u32);
         o.extend_from_slice(FOOT);
-        self.out
+        out
     }
 }
 
@@ -350,11 +359,45 @@ fn span(o: &mut Vec<u8>, s: Sp) {
 /// The type graph: each entry's tag and components; dead entries (an
 /// inference variable, or a component that isn't an earlier live entry)
 /// as tag 255.
-fn put_tys(o: &mut Vec<u8>, tcx: &Tcx) {
+/// The type entries, in id order; tag 255 for one the reader can't have:
+/// a typeck variable in it, or (`keep`) no reader asks for it or for a type
+/// it is part of (T1: std's FnDef types, most FnPtrs, ...; −64 KB of each
+/// compile's import). Leaves (no components, no heap) are always written.
+fn put_tys(o: &mut Vec<u8>, tcx: &Tcx, keep: Option<&[bool]>) {
     let n = tcx.tys.len();
     leb::u(o, n as u64);
+    // keep, closed over the components (lower ids: intern pushes a kind
+    // after its parts)
+    let want: Option<Vec<bool>> = keep.map(|k| {
+        let mut w: Vec<bool> = (0..n).map(|i| k.get(i).copied().unwrap_or(true)).collect();
+        for i in (0..n).rev() {
+            if !w[i] {
+                continue;
+            }
+            let mut mark = |t: &TyId| {
+                if let Some(x) = w.get_mut(t.0 as usize) {
+                    *x = true;
+                }
+            };
+            match &tcx.tys[i] {
+                TyKind::Tuple(ts) | TyKind::Adt(_, ts) | TyKind::FnDef(_, ts) | TyKind::Closure(_, ts) | TyKind::Dyn(_, ts) => ts.iter().for_each(&mut mark),
+                TyKind::Ref(_, t) | TyKind::RawPtr(_, t) | TyKind::Array(t, _) | TyKind::Slice(t) => mark(t),
+                TyKind::FnPtr(ps, r) => {
+                    ps.iter().for_each(&mut mark);
+                    mark(r);
+                }
+                _ => {}
+            }
+        }
+        w
+    });
     let mut live = vec![false; n];
     for (i, k) in tcx.tys.iter().enumerate() {
+        let leaf = matches!(k, TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Str | TyKind::Never | TyKind::Param(_));
+        if !leaf && want.as_ref().is_some_and(|w| !w[i]) {
+            o.push(255);
+            continue;
+        }
         let ok = |t: &TyId| (t.0 as usize) < i && live[t.0 as usize];
         let good = match k {
             TyKind::Tuple(ts) => ts.iter().all(ok),
@@ -622,6 +665,9 @@ pub struct Rmeta<P: Pread> {
     fn_ix: u64,
     adt_ix: u64,
     body_ix: u64,
+    /// Host only: the import's Remap records the types read ([`Remap::touched`]).
+    #[cfg(not(feature = "board"))]
+    pub record: bool,
 }
 
 impl<P: Pread> Rmeta<P> {
@@ -668,7 +714,19 @@ impl<P: Pread> Rmeta<P> {
         if body_ix + 4 * (nfns as u64 + 1) != t + tl {
             return Err(bad(Error::NotRmeta));
         }
-        Ok(Rmeta { p, flags, build, secs, nfns, nadts, fn_ix, adt_ix, body_ix })
+        Ok(Rmeta {
+            p,
+            flags,
+            build,
+            secs,
+            nfns,
+            nadts,
+            fn_ix,
+            adt_ix,
+            body_ix,
+            #[cfg(not(feature = "board"))]
+            record: false,
+        })
     }
 
     /// The header's flags ([`STD`]).
@@ -874,6 +932,16 @@ impl<P: Pread> Rmeta<P> {
         let s = self.section(Sec::Tys)?;
         intern_tys(&s, tcx, &mut m)?;
         drop(s);
+        // (std's ids are its live entries in order: a bit each, not 4 B)
+        if let Some(r) = super::TyRank::of(&m.tys) {
+            m.rank = Some(r);
+            m.tys = Vec::new();
+        }
+        #[cfg(not(feature = "board"))]
+        if self.record {
+            let n = m.rank.as_ref().map_or(m.tys.len(), |r| r.len());
+            m.touched = Some(core::cell::RefCell::new(alloc::vec![false; n]));
+        }
         let s = self.section(Sec::Adts)?;
         let mut r = Rd::new(&s);
         for _ in 0..self.nadts {
@@ -986,22 +1054,48 @@ impl<P: Pread> Rmeta<P> {
                 tcx.drop_glue.insert(k, (t, f));
             }
         }
-        let generic = r.bytes()?.to_vec();
-        let by_hash = get_pairs(&mut r)?;
-        if generic.len() != self.nfns as usize || by_hash.len() != generic.len() {
+        let g = r.bytes()?;
+        let n = r.u32()? as usize;
+        let by_hash = r.pos as u32;
+        let ps = s.get(r.pos..r.pos + n * 8).ok_or_else(|| bad(Error::Truncated))?;
+        if g.len() != self.nfns as usize || n != g.len() {
             return Err(bad(Error::Corrupt));
         }
-        Ok((m, FnSum { generic, by_hash, data }))
+        // the pairs by their hash's top byte: bucket b is [buckets[b],
+        // buckets[b + 1]); sorted, or the file is bad
+        let mut buckets = alloc::vec![0u32; 257];
+        let mut prev = 0u32;
+        for p in ps.chunks_exact(8) {
+            let h = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+            if h < prev {
+                return Err(bad(Error::Corrupt));
+            }
+            prev = h;
+            buckets[(h >> 24) as usize + 1] += 1;
+        }
+        for b in 1..257 {
+            buckets[b] += buckets[b - 1];
+        }
+        let mut generic = alloc::vec![0u32; g.len().div_ceil(32)];
+        for (i, &x) in g.iter().enumerate() {
+            generic[i / 32] |= ((x != 0) as u32) << (i % 32);
+        }
+        Ok((m, FnSum { generic, by_hash, buckets, data }))
     }
 }
 
 /// What a reader that decodes fns on demand needs of all of them.
 #[derive(Debug, Default)]
 pub struct FnSum {
-    /// Per fn: 1 if generic
-    pub generic: Vec<u8>,
+    /// Per fn, a bit: generic
+    pub generic: Vec<u32>,
     /// (symbol hash, fn), sorted
-    pub by_hash: Vec<(u32, u32)>,
+    /// Where the (symbol hash, fn) pairs start in the lang section: 8 B
+    /// each, sorted (read on demand)
+    pub by_hash: u32,
+    /// The pairs by the hash's top byte: bucket b is pairs
+    /// `buckets[b]..buckets[b + 1]`
+    pub buckets: Vec<u32>,
     /// The data section's offset of every [`DATA_GROUP`]th item, then its
     /// end (read a group with [`data_at`])
     pub data: Vec<u32>,

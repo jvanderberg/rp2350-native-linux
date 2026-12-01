@@ -619,6 +619,7 @@ impl<'t> Cx<'t> {
         let l = self.lay.of(self.tcx, t);
         Ok(match op {
             NullOp::IsCopy => self.tcx.is_copy(t) as u32,
+            NullOp::NeedsDrop => (self.tcx.needs_drop(t) != Some(false)) as u32,
             _ if l.class == Class::Unsized => return Err(err("size_of or align_of an unsized type")),
             NullOp::SizeOf => l.size,
             NullOp::AlignOf => l.align,
@@ -3132,7 +3133,31 @@ impl Session {
 
     /// Check that every local function has a body, add the helpers the
     /// code uses, and write the object.
-    pub fn finish(mut self, tcx: &mut Tcx) -> Result<(Vec<u8>, Stats), String> {
+    pub fn finish(self, tcx: &mut Tcx) -> Result<(Vec<u8>, Stats), String> {
+        #[cfg(not(feature = "board"))]
+        if self.opts.lib {
+            return self.finish_lib(tcx);
+        }
+        self.finish_obj(tcx).map(|(mut o, st)| (o.to_vec(), st))
+    }
+
+    /// [`finish`](Session::finish)'s object, not yet written: the caller
+    /// streams it to its file ([`Obj::write`]), so the board never holds
+    /// its bytes (G198: std_btree's 108 KiB was mapped above the ATRANS
+    /// block's top as codegen ended, and grew the block). Not for a
+    /// library (`opts.lib`: its archive is built from the bytes).
+    pub fn finish_obj(self, tcx: &mut Tcx) -> Result<(Obj, Stats), String> {
+        self.close(tcx)
+    }
+
+    #[cfg(not(feature = "board"))]
+    fn finish_lib(self, tcx: &mut Tcx) -> Result<(Vec<u8>, Stats), String> {
+        let (obj, stats) = self.close(tcx)?;
+        Ok((crate::codegen::elf::archive(&obj.split(crate::meta::STD_ID_SYMBOL)), stats))
+    }
+
+    /// The checks and the helpers: the object complete.
+    fn close(mut self, tcx: &mut Tcx) -> Result<(Obj, Stats), String> {
         let mut cx = self.take(tcx, &[]);
         Self::declare_new(&mut cx)?;
         for i in 0..cx.tcx.fns.len() {
@@ -3166,12 +3191,7 @@ impl Session {
         }
         let mut stats = self.stats;
         stats.text = cx.obj.text_len();
-        // a library: the archive, a member per function
-        #[cfg(not(feature = "board"))]
-        if self.opts.lib {
-            return Ok((crate::codegen::elf::archive(&cx.obj.split(crate::meta::STD_ID_SYMBOL)), stats));
-        }
-        Ok((cx.obj.to_vec(), stats))
+        Ok((cx.obj, stats))
     }
 }
 

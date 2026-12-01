@@ -77,7 +77,11 @@ pub type R<T> = Result<T, Error>;
 /// that wrote it, as the IR store's are).
 #[derive(Clone, Debug, Default)]
 pub struct Remap {
+    /// the writer's type entries to the reader's types (empty with `rank`)
     pub tys: alloc::vec::Vec<TyId>,
+    /// in place of `tys`, when the import's ids are its live entries in
+    /// order (`intern_tys` checks it): T1 cut 2, a bit per entry
+    pub rank: Option<TyRank>,
     /// an import's fns, ADTs, data and closures: the reader's ids from
     /// `lo` on, in order (F3c: no table)
     pub fns: Ids,
@@ -96,6 +100,56 @@ pub struct Remap {
     /// symbols from `lo` on, in order, but for the ones that were symbols
     /// already (`dups`, by index)
     pub lazy_syms: Option<(u32, u32, alloc::vec::Vec<(u32, Sym)>)>,
+    /// Host only (`-Z build-std`'s second pass, `Sema::std_tys_used`): the
+    /// writer's type entries some reader asked for ([`ty`](Remap::ty)).
+    #[cfg(not(feature = "board"))]
+    pub touched: Option<core::cell::RefCell<alloc::vec::Vec<bool>>>,
+}
+
+/// An import's type ids as a rank: entry `x`'s is `x` minus the dead
+/// entries before it ([`rmeta::DEAD_TY`] for a dead one), from a dead
+/// bit per entry and the dead count before each word.
+#[derive(Clone, Debug, Default)]
+pub struct TyRank {
+    dead: alloc::vec::Vec<u32>,
+    before: alloc::vec::Vec<u32>,
+    n: u32,
+}
+
+impl TyRank {
+    /// `tys` as a rank, if it is one.
+    pub fn of(tys: &[TyId]) -> Option<TyRank> {
+        let mut r = TyRank { dead: alloc::vec![0; tys.len().div_ceil(32)], before: alloc::vec::Vec::with_capacity(tys.len().div_ceil(32)), n: tys.len() as u32 };
+        let mut d = 0u32;
+        for (x, &t) in tys.iter().enumerate() {
+            if x % 32 == 0 {
+                r.before.push(d);
+            }
+            if t == rmeta::DEAD_TY {
+                r.dead[x / 32] |= 1 << (x % 32);
+                d += 1;
+            } else if t.0 != x as u32 - d {
+                return None;
+            }
+        }
+        Some(r)
+    }
+    pub fn len(&self) -> usize {
+        self.n as usize
+    }
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+    fn get(&self, i: u32) -> R<TyId> {
+        if i >= self.n {
+            return Err(leb::bad(Error::OutOfRange));
+        }
+        let (w, b) = (self.dead[i as usize / 32], i % 32);
+        if w >> b & 1 != 0 {
+            return Ok(rmeta::DEAD_TY);
+        }
+        Ok(TyId(i - self.before[i as usize / 32] - (w & ((1 << b) - 1)).count_ones()))
+    }
 }
 
 /// Ids `lo..lo + n`; the default is every id itself.
@@ -145,7 +199,16 @@ impl Remap {
     /// A type; one the writer couldn't write ([`rmeta::DEAD_TY`]) is an error.
     #[inline(never)]
     pub fn ty(&self, i: u32) -> R<TyId> {
-        let t = map(&self.tys, i, TyId)?;
+        #[cfg(not(feature = "board"))]
+        if let Some(u) = &self.touched {
+            if let Some(x) = u.borrow_mut().get_mut(i as usize) {
+                *x = true;
+            }
+        }
+        let t = match &self.rank {
+            Some(r) => r.get(i)?,
+            None => map(&self.tys, i, TyId)?,
+        };
         if t == rmeta::DEAD_TY {
             return Err(leb::bad(Error::OutOfRange));
         }

@@ -51,6 +51,10 @@ enum Head {
     Float(f64),
 }
 
+/// A level's rows after its switch, their block, and the failure to
+/// restore (compile_rows).
+type Rest = Option<(Vec<Row>, Bb, Fail)>;
+
 #[derive(Clone, Copy)]
 enum Fail {
     /// Report this code ("E0004", "E0005").
@@ -93,6 +97,7 @@ struct Cx {
 const PATTERN_COMPLEXITY_LIMIT: u64 = 1_000_000;
 
 impl<'a> B<'a> {
+    #[inline(never)]
     pub fn match_expr(&mut self, dest: Place, e: ExprId, scrut: ExprId, arms: crate::syntax::ast::List<crate::syntax::ast::Arm>) {
         let span = self.sp(e);
         let arms: &'a [crate::syntax::ast::Arm] = { let a: &'a Ast = self.ast; a.list(arms) };
@@ -579,7 +584,7 @@ impl<'a> B<'a> {
                 Fail::Goto(f) => Some(f),
                 Fail::Error(_) => None,
             });
-            let t = &mut self.sc.terms[b.0 as usize].kind;
+            let t = &mut self.sc.blks[b.0 as usize].term.kind;
             if let TermKind::FalseEdge { real, .. } = *t {
                 *t = match next {
                     Some(imaginary) => TermKind::FalseEdge { real, imaginary },
@@ -605,24 +610,60 @@ impl<'a> B<'a> {
         self.cur = real;
     }
 
+    /// G180: the rows' tree, by compile_level, whose string and float
+    /// tests (switch_eq) hand back the rows that fail them for the next
+    /// level here, in a loop: a recursion per such arm was ~1 KiB of board
+    /// stack each. `pend` holds each such level's continuation: its rows
+    /// after the switch (`rest`) and the `cx.shadow` that compile() would
+    /// restore.
     fn compile_rows(&mut self, rows: Vec<Row>, cx: &mut Cx) {
-        cx.work += rows.len() as u64;
-        if cx.work > PATTERN_COMPLEXITY_LIMIT {
-            if cx.work - (rows.len() as u64) <= PATTERN_COMPLEXITY_LIMIT {
-                self.s.error(self.file, cx.span, None, String::from("reached pattern complexity limit"));
+        let mut pend: Vec<(Rest, u32)> = Vec::new();
+        let mut rows = rows;
+        let mut fresh = true;
+        loop {
+            match self.compile_level(rows, fresh, cx) {
+                Some((no, rest)) => {
+                    pend.push((rest, cx.shadow));
+                    (rows, fresh) = (no, true);
+                }
+                None => loop {
+                    let Some((rest, shadow)) = pend.pop() else { return };
+                    cx.shadow = shadow;
+                    if let Some((r, rb, fail)) = rest {
+                        cx.fail = fail;
+                        self.cur = rb;
+                        (rows, fresh) = (r, false);
+                        break;
+                    }
+                },
             }
-            self.term(TermKind::Unreachable, cx.span);
-            return;
         }
-        let mut rows0 = Vec::new();
-        for r in rows {
-            self.expand(r, &mut rows0);
+    }
+
+    /// compile_rows's level: the tree of `rows` (counted and expanded when
+    /// `fresh`; a level's `rest` isn't), until a string or float test
+    /// leaves rows to try next: then those, and this level's `rest`.
+    fn compile_level(&mut self, rows: Vec<Row>, fresh: bool, cx: &mut Cx) -> Option<(Vec<Row>, Rest)> {
+        let mut rows = rows;
+        if fresh {
+            cx.work += rows.len() as u64;
+            if cx.work > PATTERN_COMPLEXITY_LIMIT {
+                if cx.work - (rows.len() as u64) <= PATTERN_COMPLEXITY_LIMIT {
+                    self.s.error(self.file, cx.span, None, String::from("reached pattern complexity limit"));
+                }
+                self.term(TermKind::Unreachable, cx.span);
+                return None;
+            }
+            let mut rows0 = Vec::new();
+            for r in rows {
+                self.expand(r, &mut rows0);
+            }
+            rows = rows0;
         }
-        let mut rows = rows0;
         loop {
             if rows.is_empty() {
                 self.fail(cx, "_");
-                return;
+                return None;
             }
             // the first time this row is the first: its start, an empty
             // block for the false edges into it (the current one when
@@ -630,7 +671,7 @@ impl<'a> B<'a> {
             // target.
             let at = cx.starts.binary_search_by(|x| x.0.cmp(&rows[0].key));
             if let (true, Err(at)) = (rows[0].key.iter().any(|&k| k != 0), at) {
-                if self.sc.heads[self.cur.0 as usize].2 != 0 {
+                if self.sc.blks[self.cur.0 as usize].head.2 != 0 {
                     let b = self.new_block();
                     self.goto(b, cx.span);
                     self.cur = b;
@@ -655,7 +696,7 @@ impl<'a> B<'a> {
                         // them (from an unreachable block) for the false
                         // edges into them
                         if rows.is_empty() {
-                            return;
+                            return None;
                         }
                         cx.shadow += 1;
                         continue;
@@ -753,19 +794,32 @@ impl<'a> B<'a> {
                 _ => None,
             };
             let ty = self.place_ty(&t0.place);
-            match self.s.tcx.kind(ty).clone() {
-                TyKind::Adt(a, args) if self.s.tcx.adt(a).kind == AdtKind::Enum => self.switch_variant(rows, &t0.place, a, args, cx),
-                TyKind::Int(_) | TyKind::Char | TyKind::Bool => self.switch_int(rows, &t0.place, ty, cx),
+            let no = match self.s.tcx.kind(ty).clone() {
+                TyKind::Adt(a, args) if self.s.tcx.adt(a).kind == AdtKind::Enum => {
+                    self.switch_variant(rows, &t0.place, a, args, cx);
+                    None
+                }
+                TyKind::Int(_) | TyKind::Char | TyKind::Bool => {
+                    self.switch_int(rows, &t0.place, ty, cx);
+                    None
+                }
                 // (G146: `&[u8]` and `&[u8; N]` against byte strings)
                 TyKind::Ref(_, i) if matches!(*self.s.tcx.kind(i), TyKind::Str | TyKind::Slice(_) | TyKind::Array(..)) => self.switch_eq(rows, &t0.place, ty, cx),
                 TyKind::Float(_) => self.switch_eq(rows, &t0.place, ty, cx),
-                TyKind::Slice(_) => self.switch_len(rows, &t0.place, cx),
+                TyKind::Slice(_) => {
+                    self.switch_len(rows, &t0.place, cx);
+                    None
+                }
                 _ => {
                     self.s.unsupported(self.file, self.ast[t0.pat].sp, "this pattern");
                     self.term(TermKind::Unreachable, cx.span);
+                    None
                 }
+            };
+            if let Some(no) = no {
+                return Some((no, rest));
             }
-            let Some((r, rb, fail)) = rest else { return };
+            let Some((r, rb, fail)) = rest else { return None };
             cx.fail = fail;
             self.cur = rb;
             rows = r;
@@ -1166,27 +1220,28 @@ impl<'a> B<'a> {
         }
     }
 
-    /// Equality tests against string or float constants, one at a time.
-    fn switch_eq(&mut self, rows: Vec<Row>, place: &Place, ty: TyId, cx: &mut Cx) {
+    /// Equality tests against string or float constants, one at a time:
+    /// the rows that fail this one are returned, for compile_rows to try
+    /// next (None: none are left, and the failure is lowered).
+    fn switch_eq(&mut self, rows: Vec<Row>, place: &Place, ty: TyId, cx: &mut Cx) -> Option<Vec<Row>> {
         let span = cx.span;
         let i0 = self.test_at(&rows[0], place).unwrap_or(0);
         let h0 = self.head(&rows[0].tests[i0], ty);
         let mut yes = Vec::new();
         let mut no = Vec::new();
-        for r in rows.iter() {
-            match self.test_at(r, place) {
+        // (by move: a clone only of a row that goes both ways)
+        for mut r in rows {
+            match self.test_at(&r, place) {
                 None => {
                     yes.push(r.clone());
-                    no.push(r.clone());
+                    no.push(r);
                 }
                 Some(i) => {
-                    let h = self.head(&r.tests[i], ty);
-                    if h == h0 {
-                        let mut r2 = r.clone();
-                        r2.tests.remove(i);
-                        yes.push(r2);
+                    if self.head(&r.tests[i], ty) == h0 {
+                        r.tests.remove(i);
+                        yes.push(r);
                     } else {
-                        no.push(r.clone());
+                        no.push(r);
                     }
                 }
             }
@@ -1212,13 +1267,13 @@ impl<'a> B<'a> {
                 self.call(f, alloc::vec![op, lit], span)
             }
             Some(Head::Float(f)) => {
-                let TyKind::Float(ft) = *self.s.tcx.kind(ty) else { return };
+                let TyKind::Float(ft) = *self.s.tcx.kind(ty) else { return None };
                 let k = float_const(ty, ft, f);
                 self.rv_temp(Rvalue::BinOp(BinOp::Eq, Operand::Copy(place.clone()), k), p.bool_, span)
             }
             _ => {
                 self.s.unsupported(self.file, cx.span, "this pattern");
-                return;
+                return None;
             }
         };
         let ybb = self.new_block();
@@ -1229,9 +1284,9 @@ impl<'a> B<'a> {
         self.cur = nbb;
         if no.is_empty() {
             self.fail(cx, "_");
-        } else {
-            self.compile(no, cx);
+            return None;
         }
+        Some(no)
     }
 }
 

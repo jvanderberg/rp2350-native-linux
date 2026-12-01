@@ -12,6 +12,10 @@ pub fn is_copy<T>() -> bool {
     !std::mem::needs_drop::<T>()
 }
 
+pub fn needs_drop<T>() -> bool {
+    std::mem::needs_drop::<T>()
+}
+
 pub fn size_of<T>() -> usize {
     core::mem::size_of::<T>()
 }

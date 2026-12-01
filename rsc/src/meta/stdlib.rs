@@ -144,14 +144,15 @@ impl crate::ty::LazyFns for StdFns {
     fn failed(&self) -> bool {
         self.failed.get()
     }
-    fn by_hash(&self, h: u32) -> &[(u32, u32)] {
-        let v = &self.sum.by_hash;
-        let a = v.partition_point(|x| x.0 < h);
-        let b = a + v[a..].partition_point(|x| x.0 == h);
-        &v[a..b]
+    fn by_hash(&self, h: u32) -> Vec<u32> {
+        let k = (h >> 24) as usize;
+        let (a, b) = (self.sum.buckets[k], self.sum.buckets[k + 1]);
+        let r = self.rm.borrow_mut().read_in(super::Sec::Lang, self.sum.by_hash + a * 8, (b - a) * 8);
+        let w = |p: &[u8], i: usize| u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
+        r.unwrap_or_default().chunks_exact(8).filter(|p| w(p, 0) == h).map(|p| w(p, 4)).collect()
     }
     fn generic(&self, i: u32) -> bool {
-        self.sum.generic[i as usize] != 0
+        self.sum.generic[i as usize / 32] >> (i % 32) & 1 != 0
     }
 }
 
@@ -170,6 +171,12 @@ impl StdLib {
             return Err(Error::Stale);
         }
         Ok(StdLib { rm: Rc::new(RefCell::new(rm)), remap: Rc::default() })
+    }
+
+    /// Host only: the import records the types read (`Remap::touched`).
+    #[cfg(not(feature = "board"))]
+    pub fn record(&mut self) {
+        self.rm.borrow_mut().record = true;
     }
 
     /// Import std's tables into `tcx` and `sy` (once, before the crate's

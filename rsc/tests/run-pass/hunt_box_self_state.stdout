@@ -1,0 +1,7 @@
+x idle
+go run0
+a run1
+b run2
+stop idle
+go run0
+c run1

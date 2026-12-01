@@ -181,6 +181,28 @@ From the 3.4 dyn import (batch 8), each with a known line:
 
 ## Borrowck's own
 
+- Regions related by a callee's bounds (G205, S and B): `.into()`,
+  `.try_into()` and any `fn conv<T, U: From<T>>(t: T) -> U` return a U
+  whose regions the signature doesn't tie to T's. rustc ties them through
+  the impl that proves the bound (`impl<'a> From<&'a str> for Tok<'a>`:
+  U's `'a` is T's), so `let t: Tok = s.as_str().into(); drop(s); use(t)`
+  is E0505 there and accepted here (`err_into_borrowing_from`,
+  `err_conv_bound_links_regions`, `err_into_reflexive_borrow`, and L's
+  `head.try_into()` to `&mut [u8; 4]` in l-slice-ref-e0506). A direct
+  `Tok::from(..)` is caught (its impl's own signature). A fix needs two
+  things: sema finding the impl that each of the callee's bounds selects at
+  the call, with the impl header's region slots (bounds and impls keep no
+  lifetimes today); and an IR form for "slot i of type argument m is slot
+  j of type argument n" at a call (AscribeCall's are signature lifetimes
+  only). That is a contract change and a new per-impl table. Misses only.
+- Format arguments (G194): rustc's `format_args!` borrows every argument
+  until its call; rsc's write_fmt reads each argument's place when its
+  piece is formatted and then FakeReads them all, so a loan an argument
+  holds stays live to the end. A non-scalar is formatted through a shared
+  borrow (E0502, as rustc), but a scalar by value: a read, so E0503 where
+  rustc says E0502 (`err_fmt_arg_scalar`; also `let x = &mut n;
+  println!("{}", n); *x += 1;`). A borrow per scalar argument would make
+  each one address-taken in codegen, so it's kept a wrong code.
 - dyn (3.4.8): a dyn's arguments have no region slots (only the object
   lifetime), so a call through `dyn Fn(&i32) -> &i32` relates nothing:
   its untupled operands don't line up with `call(&self, Args)` and it is
