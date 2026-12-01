@@ -640,6 +640,7 @@ impl Sema {
             span: Sp::default(),
             file: FileId(0),
             generics: 0,
+            repr: 0,
         });
         self.adtinfo.push(AdtInfo { derive_debug: false, derive_eq: false, derive_clone: false, derive_total_eq: false, derive_pord: false, derive_ord: false, derive_default: None, derive_hash: false, ctors: alloc::vec![CtorKind::Named], params: 0, lifetimes: 0, copy_params: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
@@ -1387,7 +1388,12 @@ impl Sema {
     /// 3.8: a type an `extern "C"` signature may have (scalars and raw
     /// pointers; G226: fn pointers, a word, a C one's by `c_scalar` too).
     fn c_scalar(&self, t: TyId) -> bool {
-        t == self.p.unit || matches!(self.tcx.kind(t), TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::RawPtr(..) | TyKind::FnPtr(..) | TyKind::Never)
+        // (G235: an enum with a C or an integer repr, without data)
+        t == self.p.unit
+            || match *self.tcx.kind(t) {
+                TyKind::Adt(a, _) => self.tcx.adt(a).repr != 0 && self.tcx.adt(a).variants.iter().all(|v| v.fields.is_empty()),
+                ref k => matches!(k, TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::RawPtr(..) | TyKind::FnPtr(..) | TyKind::Never),
+            }
     }
 
     pub fn adt_hidden(&mut self, a: AdtId, args: &mut Vec<TyId>, scope: ScopeId, mut inf: Option<&mut Infer>) {
@@ -1654,9 +1660,28 @@ impl Sema {
         let item = ast[it];
         let (mut debug, mut copy, mut eq, mut clone, mut total, mut pord, mut ord, mut dflt) = (false, false, false, false, false, false, false, None);
         let mut hash = false;
+        let (mut repr, mut repr_c) = (0, false);
         for a in ast.list(item.attrs) {
             if let AttrKind::Normal { meta: Some(m), .. } = a.kind {
                 if let Meta::List(p, list) = ast[m] {
+                    // G235: `#[repr(C)]` (a struct's layout is C's already:
+                    // declaration order) and an enum's integer tag
+                    if self.path_is(ast, p, b"repr") {
+                        for &mi in ast.list(list) {
+                            let w = match ast[mi] {
+                                Meta::Word(w) => ast.list(ast[w].segs).last().map_or(&b""[..], |s| self.sy.get(s.name)),
+                                _ => b"",
+                            };
+                            match w {
+                                b"C" => repr_c = true,
+                                b"transparent" | b"Rust" => {}
+                                b"u8" | b"i8" => repr = 1,
+                                b"u16" | b"i16" => repr = 2,
+                                b"u32" | b"i32" | b"usize" | b"isize" => repr = 4,
+                                _ => self.unsupported(file, a.sp, "this `#[repr]`"),
+                            }
+                        }
+                    }
                     if self.path_is(ast, p, b"derive") {
                         for &mi in ast.list(list) {
                             if let Meta::Word(w) = ast[mi] {
@@ -1703,7 +1728,10 @@ impl Sema {
             }
         }
         let variants = vs.into_iter().map(|(n, d)| VariantDef { name: n, fields: Vec::new(), discr: d }).collect();
-        self.tcx.adts.push(AdtDef { name, kind, variants, is_copy: copy, has_drop: false, drop_fn: None, span: item.sp, file, generics: 0 });
+        if repr_c && repr == 0 && kind == AdtKind::Enum {
+            repr = 4;
+        }
+        self.tcx.adts.push(AdtDef { name, kind, variants, is_copy: copy, has_drop: false, drop_fn: None, span: item.sp, file, generics: 0, repr });
         self.adtinfo.push(AdtInfo { derive_debug: debug, derive_eq: eq, derive_clone: clone, derive_total_eq: total, derive_pord: pord, derive_ord: ord, derive_default: dflt, derive_hash: hash, ctors, params: 0, lifetimes: 0, copy_params: 0 });
         AdtId(self.tcx.adts.len() as u32 - 1)
     }

@@ -785,7 +785,7 @@ fn rmeta_lang_boxed() {
     let mut tcx = Tcx::new();
     let mut sy = Interner::new();
     let n = sy.intern(b"Box");
-    let adt = AdtDef { name: n, kind: AdtKind::Struct, variants: Vec::new(), is_copy: false, has_drop: false, drop_fn: None, span: Default::default(), file: crate::diag::FileId(0), generics: 1 };
+    let adt = AdtDef { name: n, kind: AdtKind::Struct, variants: Vec::new(), is_copy: false, has_drop: false, drop_fn: None, span: Default::default(), file: crate::diag::FileId(0), generics: 1, repr: 0 };
     tcx.adts.push(adt.clone());
     tcx.adts.push(adt);
     tcx.lang.boxed = Some(AdtId(1));

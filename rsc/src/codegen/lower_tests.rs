@@ -1827,7 +1827,7 @@ fn box_deref_is_its_pointer() {
         let raw0 = c.tcx.intern(TyKind::RawPtr(Mutbl::Mut, p0));
         let n = c.sym("Box");
         let v = VariantDef { name: n, fields: alloc::vec![FieldDef { name: Some(c.sym("ptr")), ty: raw0 }], discr: 0 };
-        c.tcx.adts.push(AdtDef { name: n, kind: AdtKind::Struct, variants: alloc::vec![v], is_copy: false, has_drop: false, drop_fn: None, span: Sp::default(), file: crate::diag::FileId(0), generics: 1 });
+        c.tcx.adts.push(AdtDef { name: n, kind: AdtKind::Struct, variants: alloc::vec![v], is_copy: false, has_drop: false, drop_fn: None, span: Sp::default(), file: crate::diag::FileId(0), generics: 1, repr: 0 });
         let a = AdtId(c.tcx.adts.len() as u32 - 1);
         c.tcx.lang.boxed = Some(a);
         let pt = if boxed { c.tcx.intern(TyKind::Adt(a, alloc::vec![pair])) } else { c.tcx.intern(TyKind::RawPtr(Mutbl::Mut, pair)) };
@@ -1917,7 +1917,7 @@ fn dyn_program() {
     let raw0 = c.tcx.intern(TyKind::RawPtr(Mutbl::Mut, p0));
     let bn = c.sym("Box");
     let bv = VariantDef { name: bn, fields: alloc::vec![FieldDef { name: Some(c.sym("ptr")), ty: raw0 }], discr: 0 };
-    c.tcx.adts.push(AdtDef { name: bn, kind: AdtKind::Struct, variants: alloc::vec![bv], is_copy: false, has_drop: false, drop_fn: None, span: Sp::default(), file: crate::diag::FileId(0), generics: 1 });
+    c.tcx.adts.push(AdtDef { name: bn, kind: AdtKind::Struct, variants: alloc::vec![bv], is_copy: false, has_drop: false, drop_fn: None, span: Sp::default(), file: crate::diag::FileId(0), generics: 1, repr: 0 });
     let boxa = AdtId(c.tcx.adts.len() as u32 - 1);
     c.tcx.lang.boxed = Some(boxa);
     let boxdy = c.tcx.intern(TyKind::Adt(boxa, alloc::vec![dy]));

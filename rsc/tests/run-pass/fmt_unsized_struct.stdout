@@ -1,0 +1,14 @@
+5
+Bytes(len 5)
+5
+Some(Bytes(len 5))
+[Bytes(len 5), Bytes(len 2)]
+D { n: 7, inner: [1, 2, 3] } Some(
+    D {
+        n: 7,
+        inner: [
+            1,
+            2,
+        ],
+    },
+)

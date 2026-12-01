@@ -3067,3 +3067,18 @@ fn unsized_newtype() {
     // (Q ends in P: unsized too)
     assert_eq!(codes("struct P { inner: [u8] }\nstruct Q { n: u8, p: P }\nfn main() { let _ = 0usize as *const Q; }"), ["E0606"]);
 }
+
+/// G235: `#[repr(C)]` and an integer repr are accepted (a repr'd enum can
+/// cross an `extern "C"` signature); packed, align(N) and 64-bit tags are
+/// not supported (errors, not a silently different layout).
+#[test]
+fn repr_attrs() {
+    let ok = "#[repr(C)]\nstruct S { a: u8, b: u32 }\n#[repr(C)]\nenum W { A, B }\n#[repr(u16)]\nenum T { X = 3 }\n#[repr(transparent)]\nstruct F(i32);\nextern \"C\" { fn lseek(fd: i32, off: i64, w: W) -> i64; }\nfn main() { let _ = S { a: 1, b: 2 }; let _ = T::X; let _ = F(1); let _ = unsafe { lseek(0, 0, W::B) }; }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    for r in ["packed", "align(8)", "u64", "C, packed"] {
+        let src = ["#[repr(", r, ")]\nstruct S { a: u8, b: u32 }\nfn main() {}"].concat();
+        assert_eq!(codes(&src), ["-"], "{}", r);
+    }
+    // a Rust-repr enum still can't cross into C
+    assert_eq!(codes("enum E { A }\nextern \"C\" { fn f(e: E); }\nfn main() {}"), ["-"]);
+}
