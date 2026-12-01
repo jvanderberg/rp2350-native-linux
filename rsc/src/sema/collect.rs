@@ -781,9 +781,10 @@ impl Sema {
                 }
             }
         }
-        for pf in core::mem::take(&mut pend.fns).into_iter() {
+        for mut pf in core::mem::take(&mut pend.fns).into_iter() {
             let tc = tc_decls.contains(&pf.f) || tc_impl.contains(&pf.f) || !pf.decl && self.word_attr(ast, ast[pf.it].attrs, b"track_caller");
-            self.fn_header(ast, &pf, pf.il.map(|i| &impl_lts[i as usize]));
+            let il = pf.il.map(|i| &impl_lts[i as usize]);
+            self.fn_header(ast, &mut pf, il);
             if matches!(self.fninfo[pf.f.0 as usize].src, FnSrc::Extern) {
                 // 3.8: scalars and raw pointers only
                 let fd = self.tcx.func(pf.f);
@@ -913,14 +914,15 @@ impl Sema {
                     self.define(scope, name, Ns::Type, Def::Adt(a), file, sp);
                     pend.adts.push((it, a, gsc));
                 }
-                ItemKind::Const(_, body) | ItemKind::Static(Mutability::Not, _, body) => {
+                ItemKind::Const(_, body) | ItemKind::Static(_, _, body) => {
                     let name = item.name.unwrap_or(sym::UNDERSCORE);
                     let c = self.new_const(ast, name, body, file, scope, None, sp, true);
                     self.consts[c.0 as usize].is_static = matches!(item.kind, ItemKind::Static(..));
+                    // G169: `static mut`
+                    self.consts[c.0 as usize].mutable = matches!(item.kind, ItemKind::Static(Mutability::Mut, ..));
                     self.define(scope, name, Ns::Value, Def::Const(c), file, sp);
                     pend.consts.push((it, c, scope, None));
                 }
-                ItemKind::Static(Mutability::Mut, ..) => self.unsupported(file, sp, "`static mut`"),
                 ItemKind::Mod(m) => {
                     if in_body {
                         self.unsupported(file, sp, "a module inside a function body");
@@ -1136,6 +1138,17 @@ impl Sema {
                 }
             }
         }
+        // G129: a bound's associated type the trait declares Copy (`type
+        // Buf: Copy`): the parameter standing for it copies
+        for b in out.iter() {
+            for (k, &a) in b.args.iter().enumerate() {
+                if let TyKind::Param(p @ 0..64) = *self.kind(a) {
+                    if self.traits[b.tr as usize].supers.iter().any(|s| s.tr == COPY && matches!(*self.kind(s.ty), TyKind::Param(q) if q == k as u32 + 1)) {
+                        copy |= 1u64 << p;
+                    }
+                }
+            }
+        }
         (sc, n, copy, out)
     }
 
@@ -1150,7 +1163,8 @@ impl Sema {
                 // on the type (`I: ExactSizeIterator + DoubleEndedIterator`'s
                 // Item): its parameter, or the type written there
                 let key = self.assoc_key(&bs[i], k);
-                if let Some(t) = bs.iter().flat_map(|b| (0..b.args.len()).map(move |q| (b, q))).find(|&(b, q)| !matches!(*self.kind(b.args[q]), TyKind::Param(HOLE..)) && self.assoc_key(b, q) == key).map(|(b, q)| b.args[q]) {
+                // (G189: or at the enclosing trait's or impl's)
+                if let Some(t) = bs.iter().chain(self.fn_outer.iter()).flat_map(|b| (0..b.args.len()).map(move |q| (b, q))).find(|&(b, q)| !matches!(*self.kind(b.args[q]), TyKind::Param(HOLE..)) && self.assoc_key(b, q) == key).map(|(b, q)| b.args[q]) {
                     bs[i].args[k] = t;
                     continue;
                 }
@@ -1238,9 +1252,11 @@ impl Sema {
         let path = ast[p];
         let segs = ast.list(path.segs);
         let psp = ast.path_sp(p);
+        let qp = path.qpos as usize;
         let (owner, tr, name) = match (path.qself, segs) {
-            (Some(q), [t, n]) if path.qpos == 1 => {
-                let Some(Def::Trait(tr)) = self.lookup(scope, t.name, Ns::Type) else { return None };
+            // (G177: `<I as std::iter::Iterator>::Item`, modules first)
+            (Some(q), [.., t, n]) if qp >= 1 && segs.len() == qp + 1 => {
+                let tr = self.trait_at(scope, &segs[..qp])?;
                 (self.resolve_ty(ast, q, scope, self_ty, file, None), Some((tr, t.args)), n.name)
             }
             (None, [t, n]) if t.args.is_none() && n.args.is_none() => {
@@ -1639,7 +1655,7 @@ impl Sema {
             self.error(file, sp, None, String::from("a constant needs a value"));
         }
         let unit = self.p.unit;
-        self.consts.push(ConstInfo { name, ty: unit, body, file, scope, self_ty, val: CState::Todo, sp, is_static: false, data: None });
+        self.consts.push(ConstInfo { name, ty: unit, body, file, scope, self_ty, val: CState::Todo, sp, is_static: false, mutable: false, data: None });
         ConstId(self.consts.len() as u32 - 1)
     }
 
@@ -1984,7 +2000,13 @@ impl Sema {
         // supertrait bounds of `Self::I`, implied where `Self: Tr` is
         for (k, bs, sp) in abounds {
             let at = self.ty(TyKind::Param(1 + n + k));
-            scopy |= self.param_bounds(ast, bs, at, tsc, Some(self_t), file, sp, &mut supers);
+            let c = self.param_bounds(ast, bs, at, tsc, Some(self_t), file, sp, &mut supers);
+            // G129: `type Buf: Copy`, as `trait Step: Copy` (a bound's
+            // `T::Buf` copies: generic_bounds)
+            if (1 + n + k) < 64 && c & (1u64 << (1 + n + k)) != 0 {
+                supers.push(Bound { ty: at, tr: COPY, args: Vec::new() });
+            }
+            scopy |= c;
         }
         // the bounds' unnamed associated types: parameters too (inherited),
         // named under their bound's type (`Self::Target`, `Self::I::Item`)
@@ -2094,6 +2116,32 @@ impl Sema {
         }
     }
 
+    /// `impl<..> Copy for A<..>` over A's parameters (G104), the impl's
+    /// Copy bits `icopy`. G129: the arguments that must be Copy are the
+    /// ones it bounds so and the hidden ones (`impl<R: Tr> Copy for H<R>` of
+    /// an `R::Buf` field: `R::Buf`'s, at each use, not R's), when every
+    /// field is Copy so; else all, as derive's (`impl<T> Copy for W<T>` of a
+    /// `T` field, rustc's E0204: never a bitwise copy of a String).
+    #[inline(never)]
+    fn copy_impl(&mut self, a: AdtId, args: &[TyId], icopy: u64) {
+        self.tcx.adts[a.0 as usize].is_copy = true;
+        let (n, g) = (self.adtinfo[a.0 as usize].params, self.tcx.adts[a.0 as usize].generics.min(64));
+        // (only when the impl's parameters are A's, in order: `impl<R> ..
+        // for H<R>`, its hidden ones included)
+        if args.len() != g as usize || args.iter().enumerate().any(|(j, &t)| !matches!(*self.kind(t), TyKind::Param(q) if q == j as u32)) {
+            return;
+        }
+        let mut m = 0u64;
+        for j in 0..g {
+            if j >= n || icopy & (1u64 << j) != 0 {
+                m |= 1u64 << j;
+            }
+        }
+        if m.count_ones() < g && self.tcx.adt(a).variants.iter().all(|v| v.fields.iter().all(|f| self.tcx.is_copy_in(f.ty, m))) {
+            self.tcx.copy_args.push((a, m));
+        }
+    }
+
     /// `impl<T: B> Tr<U> for Ty<T> { .. }`: an `ImplInfo`, its methods
     /// checked against the trait's (E0046, E0407, E0201; signatures once
     /// the headers are done), and coherence (E0117, E0119).
@@ -2110,16 +2158,15 @@ impl Sema {
         let (mut isc, k, icopy, ibounds) = self.type_params(ast, im.generics, sc, 0, None, true, file);
         self.const_ok = false;
         let self_ty = self.resolve_ty(ast, im.self_ty, isc, None, file, None);
-        if matches!(self.kind(self_ty), TyKind::Dyn(..)) {
-            self.unsupported(file, item.sp, "this use of a `dyn`");
-            return;
-        }
         let Some((tr, mut targs)) = self.trait_ref(ast, tr_path, isc, Some(self_ty), file) else { return };
         // G104: `impl Copy for W {}` (or `impl<T: Copy> Copy for W<T>`) of a
         // crate's ADT, over its parameters: as `#[derive(Copy)]`
         if tr == COPY || tr == SIZED {
             match *self.kind(self_ty) {
-                TyKind::Adt(a, ref args) if tr == COPY && !self.is_std_adt(a) && im.items.len == 0 && args.iter().all(|&t| matches!(self.kind(t), TyKind::Param(_))) => self.tcx.adts[a.0 as usize].is_copy = true,
+                TyKind::Adt(a, ref args) if tr == COPY && !self.is_std_adt(a) && im.items.len == 0 && args.iter().all(|&t| matches!(self.kind(t), TyKind::Param(_))) => {
+                    let args = args.clone();
+                    self.copy_impl(a, &args, icopy);
+                }
                 _ => self.unsupported(file, item.sp, "this `impl Copy` (use `#[derive(Clone, Copy)]`)"),
             }
             return;
@@ -2162,7 +2209,8 @@ impl Sema {
         let tname = String::from(self.sy.str(self.traits[tr as usize].name));
         let fmt = self.traits[tr as usize].fmt;
         if fmt.is_some() {
-            let local = matches!(*self.kind(self_ty), TyKind::Adt(a, _) if !self.is_std_adt(a));
+            // (G133: a dyn too, `impl Debug for dyn Shape`)
+            let local = matches!(*self.kind(self_ty), TyKind::Adt(a, _) if !self.is_std_adt(a)) || matches!(*self.kind(self_ty), TyKind::Dyn(..));
             if !local {
                 let what = if matches!(*self.kind(self_ty), TyKind::Adt(..)) { "types defined outside of the crate" } else { "primitive types" };
                 let m = cat(&["only traits defined in the current crate can be implemented for ", what, ": `", &self.ty_str(self_ty), "`"]);
@@ -2183,7 +2231,10 @@ impl Sema {
                     let theirs: Vec<TyId> = core::iter::once(o.self_ty).chain(o.trait_args.iter().copied()).collect();
                     let n = theirs.len().min(mine.len());
                     let (og, ob) = (o.generics, o.bounds.clone());
-                    o.tr == tr && super::traits::overlap(&self.tcx, &theirs, &mine[..n], og, k) && !self.excludes(&theirs, og, &ob, &mine[..n], k, &ibounds, std)
+                    // (G133: `impl Tr for dyn X` beside a blanket over a
+                    // bare parameter, Sized in rustc: no overlap)
+                    let sized_split = matches!((self.kind(o.self_ty), self.kind(self_ty)), (TyKind::Dyn(..), TyKind::Param(_)) | (TyKind::Param(_), TyKind::Dyn(..)));
+                    o.tr == tr && !sized_split && super::traits::overlap(&self.tcx, &theirs, &mine[..n], og, k) && !self.excludes(&theirs, og, &ob, &mine[..n], k, &ibounds, std)
                 })
             };
         if clash {
@@ -2260,7 +2311,7 @@ impl Sema {
                     let ci = &self.consts[d.0 as usize];
                     let (body, cfile, csc, csp) = (ci.body, ci.file, ci.scope, ci.sp);
                     let unit = self.p.unit;
-                    self.consts.push(ConstInfo { name, ty: unit, body, file: cfile, scope: csc, self_ty: Some(self_ty), val: CState::Todo, sp: csp, is_static: false, data: None });
+                    self.consts.push(ConstInfo { name, ty: unit, body, file: cfile, scope: csc, self_ty: Some(self_ty), val: CState::Todo, sp: csp, is_static: false, mutable: false, data: None });
                     (ConstId(self.consts.len() as u32 - 1), Some((d, dargs.clone())))
                 }
                 None => continue,
@@ -2406,6 +2457,11 @@ impl Sema {
         let self_ty = self.resolve_ty(ast, im.self_ty, sc, None, file, None);
         let adt = match *self.kind(self_ty) {
             TyKind::Adt(a, _) => a,
+            // (dyn draft 3.4.1: `impl dyn Tr { .. }`)
+            TyKind::Dyn(..) => {
+                self.unsupported(file, item.sp, "an inherent `impl` for a `dyn`");
+                return;
+            }
             _ => {
                 let m = cat(&["cannot define inherent `impl` for `", &self.ty_str(self_ty), "`"]);
                 self.error(file, item.sp, Some("E0116"), m);
@@ -2443,13 +2499,14 @@ impl Sema {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fn_header(&mut self, ast: &Ast, pf: &PendFn, il: Option<&ImplLts>) {
+    fn fn_header(&mut self, ast: &Ast, pf: &mut PendFn, il: Option<&ImplLts>) {
         let (it, f, sc, self_ty, ig) = (pf.it, pf.f, pf.sc, pf.self_ty, pf.ig);
         let item = ast[it];
         let file = item.file;
         let ItemKind::Fn(fd) = item.kind else { return };
         let decl = ast[fd];
         // the fn's own type parameters, after its impl's
+        self.fn_outer = core::mem::take(&mut pf.bounds);
         let (mut fsc, mut n, mut copy, mut own) = self.type_params(ast, decl.generics, sc, ig.0, self_ty, true, file);
         // `impl Trait` parameters (4.12): anonymous type parameters, after
         // the written ones (not in a turbofish), with their bounds
@@ -2495,7 +2552,7 @@ impl Sema {
         }
         let sc = fsc;
         {
-            let mut bounds = pf.bounds.clone();
+            let mut bounds = core::mem::take(&mut self.fn_outer);
             bounds.extend(own);
             let fi = &mut self.fninfo[f.0 as usize];
             fi.scope = sc;

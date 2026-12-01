@@ -1,0 +1,10 @@
+in x: a
+x: 1
+drop Foo(a, 1)
+after x
+y: 3
+g still here: b
+z: 100
+name: A
+drop Ch A
+drop Foo(b, 2)

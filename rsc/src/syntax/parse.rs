@@ -752,7 +752,7 @@ impl Parser {
     }
 
     /// Parses `path(tokens)` as a meta list, if the tokens have that form.
-    fn meta_from_tokens(&mut self, path: PathId, toks: List<Token>) -> Option<MetaId> {
+    pub(super) fn meta_from_tokens(&mut self, path: PathId, toks: List<Token>) -> Option<MetaId> {
         let save = self.save();
         let mut i = toks.start as usize;
         let end = (toks.start + toks.len) as usize;
