@@ -30,6 +30,15 @@ pub trait Sys {
     fn read_file(&mut self, path: &str) -> Result<Vec<u8>, Errno>;
     /// Creates or truncates the file (mode 0644) and writes all of `data`.
     fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), Errno>;
+    /// Creates or truncates the file (mode 0644) and writes what `f` hands
+    /// its writer, in pieces (an object streamed from its tables, never
+    /// whole in memory on the board). By default the pieces are collected
+    /// and [`write_file`](Sys::write_file)n.
+    fn write_file_with(&mut self, path: &str, f: &mut dyn FnMut(&mut dyn FnMut(&[u8]))) -> Result<(), Errno> {
+        let mut v = Vec::new();
+        f(&mut |b: &[u8]| v.extend_from_slice(b));
+        self.write_file(path, &v)
+    }
     /// Removes a file; a missing one is not an error.
     fn remove_file(&mut self, path: &str) -> Result<(), Errno>;
     /// Unbuffered writes to fd 1 and fd 2. The caller does the buffering.

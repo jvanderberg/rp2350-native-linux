@@ -79,11 +79,13 @@ fi
 
 (cd "$R" && cargo build --release --quiet --locked --target thumbv7m-none-eabi --no-default-features --features board --bin rsc)
 (cd "$R" && cargo build --release --quiet --bin rsc-host)
-RSC=$R/target/thumbv7m-none-eabi/release/rsc
 rm -rf "$OUT"
 mkdir -p "$OUT/std"
 "$R/target/release/rsc-host" -Z build-std -o "$OUT/std" > /dev/null
-export RSC_LIB=$OUT/std ARMRUN RSC OUT D TIMEOUT MODE
+# each compile runs in OUT with the same relative paths in every checkout:
+# the paths' bytes are allocations, and their lengths moved std_btree's
+# peak by a block step (2412 -> 2600 KiB) between worktrees
+export RSC_LIB=std ARMRUN OUT D TIMEOUT MODE
 
 if [[ ${#only[@]} -gt 0 ]]; then printf '%s\n' "${only[@]}"; else
 	for f in "$D"/*.rs; do basename "$f" .rs; done; fi |
@@ -91,7 +93,7 @@ if [[ ${#only[@]} -gt 0 ]]; then printf '%s\n' "${only[@]}"; else
 		n=$1; src=$D/$n.rs
 		ed=$(sed -n "s,^//@ edition: *\([0-9]*\).*,--edition \1,p" "$src")
 		st=0
-		"$ARMRUN" "$MODE" -t "$TIMEOUT" "$RSC" -Z time-passes $ed --emit=obj -o /dev/null "$src" > "$OUT/$n.log" 2>&1 || st=$?
+		(cd "$OUT" && "$ARMRUN" "$MODE" -t "$TIMEOUT" ../thumbv7m-none-eabi/release/rsc -Z time-passes $ed --emit=obj -o /dev/null "../../tests/run-pass/$n.rs") > "$OUT/$n.log" 2>&1 || st=$?
 		# the armrun figure (ru_maxrss): the last time-passes line is short
 		# of it when the compile dies of the 4 MiB block (many_blocks)
 		kib=$(sed -n "s/^armrun: atrans: .*: peak \([0-9]*\) KiB.*/\1/p" "$OUT/$n.log")
