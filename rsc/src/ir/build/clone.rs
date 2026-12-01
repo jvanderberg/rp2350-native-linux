@@ -326,6 +326,12 @@ impl<'a> B<'a> {
                 self.s.unsupported(self.file, span, "cloning an array of more than 16 elements that aren't Copy");
             }
             TyKind::Adt(a, args) if top => self.clone_adt(dest, src, a, &args, span),
+            // (G217: a closure's environment, capture by capture)
+            TyKind::Closure(c, xs) if top => {
+                let ts = self.s.tcx.upvar_tys(c, &xs);
+                let ops = ts.iter().enumerate().map(|(i, &t)| self.clone_val(proj(&src, Proj::Field(i as u32)), t, span)).collect();
+                self.assign(dest, Rvalue::Aggregate(AggKind::Closure(c, xs), ops), span);
+            }
             _ => {
                 let o = self.clone_call(src, ty, span);
                 self.assign(dest, Rvalue::Use(o), span);

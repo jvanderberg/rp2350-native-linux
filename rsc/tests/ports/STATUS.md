@@ -23,7 +23,18 @@ Columns:
   tests/ports/run.sh NAME`); each one's header names the gaps it works
   around.
 
-## Summary (plan head 0e5b5990)
+## Summary (plan head 0e5b5990; Duration fixed by f9915bc1)
+
+- At f9915bc1 (2026-12-01): still **28 of 30 pass as written** (no new
+  failures, no wrong output). P48 (Duration, G141) is fixed: event_sim's
+  wa copy uses std's Duration again, and its Debug (`{:>8.1?}`, `{:.1?}`)
+  matches the oracle. The real_wa_event_sim output changed only where the
+  old stand-in's simplified Debug printed differently, and the u128
+  count_ones line now prints rustc's 128 (`u64::MAX.count_ones() * 2`).
+  event_sim is rejected by u128 alone (P49, G142 deferred), which also
+  removes `as_nanos`/`as_millis` (they return u128); the wa copy spells
+  them through `as_secs` and `subsec_*`. hexdump: P52 (Cow, G144), P54
+  (G146).
 
 - At 0e5b5990 (2026-11-30): **28 of 30 pass as written**, up from 26 at
   630d2355. New: csv_sum (P14, G157's error.rs) and fmt_report (P45,
@@ -107,14 +118,13 @@ Columns:
 | huffman | 253 | Huffman coder: Box'd tree, canonical codes, bit I/O, base64, a custom Iterator | ok | reject | reject | reject | reject | reject | **ok** | **ok** | **ok** | reject | real_huffman | S37, R1, P3, P5, P22, P23, P46, P47 | — |
 | adventure | 256 | text adventure over stdin: slice patterns with or and guards, closures in a generic struct | ok | reject | reject | **ok** | **ok** | **ok** | **ok** | **ok** | **ok** | reject | real_adventure | S37, P3, P7 | — |
 | sudoku | 231 | port 28: backtracking solver on `[[u8; 9]; 9]`, u16 candidate masks, const fn, FromStr/Display, let-else | ok | — | — | — | — | — | **ok** | **ok** | **ok** | — | real_sudoku | — | — |
-| event_sim | 226 | port 29: bank simulation, BinaryHeap<Reverse<..>>, BTreeSet, BTreeMap histogram, an Iterator RNG, Duration, u128, scan | ok | — | — | — | — | — | reject | reject | reject | — | real_wa_event_sim | P48, P49, P50, P51, P55 | P48, P49 |
+| event_sim | 226 | port 29: bank simulation, BinaryHeap<Reverse<..>>, BTreeSet, BTreeMap histogram, an Iterator RNG, Duration, u128, scan | ok | — | — | — | — | — | reject | reject | reject | — | real_wa_event_sim | P48, P49, P50, P51, P55 | P49 |
 | hexdump | 224 | port 30: `xxd` and `-r`, BufReader/BufWriter<StdoutLock>, a From-converting error enum, Cow, read_exact, byte-string patterns | ok | — | — | — | — | — | reject | reject | reject | — | real_wa_hexdump | P52, P53, P54 | P52, P54 |
 
 ## Ranked by hit count (open at 0e5b5990; programs out of the 2 still rejected)
 
 | Programs | Gap | Plan id | Area | What |
 |---|---|---|---|---|
-| 1 | P48 | G141 (L) | std | `Duration`: event_sim |
 | 1 | P49 | G142 (deferred) | sema/codegen/std | `u128`: event_sim |
 | 1 | P52 | G144 (L) | std | `Cow`: hexdump |
 | 1 | P54 | G146 (S) | sema | byte-string literal patterns: hexdump |
@@ -202,7 +212,7 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P45 (G84) | std | `std::f64::consts` (PI, E, ..): "not supported" | `std::f64::consts::PI` | fixed by 0e5b5990 (L-consts): fmt_report passes as written |
 | P46 (G96) | std | `to_be_bytes`/`from_be_bytes` (and the `le`/`ne` forms) | `(n as u32).to_be_bytes()`, `u32::from_be_bytes([a, b, c, d])` | fixed in d4cd7ebe (G96) |
 | P47 (G97) | std | slice `binary_search_by` (and `_by_key`) | `v.binary_search_by(\|x\| x.cmp(&k))` | fixed in d4cd7ebe (G97) |
-| P48 (G141) | std | `std::time::Duration` as plain arithmetic (no Instant; rsc-coverage row 36 has Instant + Duration "by design for now"): ZERO, from_millis/secs/nanos, as_*, `+`/`+=`/`-`, Ord, Debug with width and precision | `Duration::from_millis(1500) + Duration::from_secs(2)` | open at 0e5b5990 |
+| P48 (G141) | std | `std::time::Duration` as plain arithmetic (no Instant; rsc-coverage row 36 has Instant + Duration "by design for now"): ZERO, from_millis/secs/nanos, as_*, `+`/`+=`/`-`, Ord, Debug with width and precision | `Duration::from_millis(1500) + Duration::from_secs(2)` | fixed by f9915bc1 (G141): event_sim's wa copy uses std's Duration, output as the oracle's; `as_nanos`/`as_millis` wait on u128 (P49) |
 | P49 (G142) | sema/codegen + std | `u128` (rsc-coverage's i128 row): E0412 "cannot find type `u128`" | `let a: u128 = x as u128 * y as u128;` | open (G142, deferred; S + C + L) |
 | P50 (G138) | std | Iterator `scan` (A's adapters) | `[3, 4].iter().scan(0, \|t, &x\| { *t += x; Some(*t) })` | fixed by f6ae0086 (G192): the repro matches the oracle; event_sim's wa copy uses scan again |
 | P51 (G143) | std | unsigned `div_ceil` | `7usize.div_ceil(2)` | fixed by 0e5b5990 (G143): the repro matches the oracle |
@@ -211,4 +221,4 @@ branch, not yet in the plan head), **fixed** (in the plan head).
 | P54 (G146) | sema | a byte-string literal as a pattern: E0308 "expected `[u8; 4]`, found `&[u8; 4]`" (array patterns work) | `match &m { b"\x7fELF" => .., _ => .. }` | open at 0e5b5990 |
 | **P55** (G147) | std/fmt | **wrong output**: `Formatter::pad` from a user `Debug` impl prints the str as Debug (quoted) and ignores width and precision; Display is right | `impl Debug for D { fn fmt(&self, f) -> fmt::Result { f.pad("abcdef") } }`, `{:>8.2?}` | fixed in 7c66c568 (G147); the repro matches the oracle at 630d2355 |
 
-Plan head: f6ae0086 (rsc6/ports fast-forwarded to it). 28 of 30 pass as written at every plan head from 0e5b5990 to f6ae0086; P50 (scan) fixed by f6ae0086.
+Plan head: f9915bc1 (merged into rsc6/ports). 28 of 30 pass as written at every plan head from 0e5b5990 to f9915bc1; P50 (scan) fixed by f6ae0086, P48 (Duration) by f9915bc1.

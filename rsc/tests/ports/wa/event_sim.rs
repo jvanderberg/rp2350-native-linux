@@ -1,7 +1,8 @@
 // WORKAROUND COPY of tests/ports/event_sim.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): P48 = Duration (a millisecond
-// stand-in below, its Debug simplified), P49 = u128;
-// its Debug uses write!, not f.pad (P55; P51, div_ceil, fixed by 0e5b5990; P50, scan, by f6ae0086). Remove it when tests/ports/event_sim.rs passes as written.
+// rsc gaps (rsc/tests/ports/STATUS.md): P49 = u128 (so as_nanos/as_millis,
+// which return u128, are spelled through as_secs and subsec_*) (P48, Duration,
+// fixed by f9915bc1; P51, div_ceil, by 0e5b5990; P50, scan, by f6ae0086).
+// Remove it when tests/ports/event_sim.rs passes as written.
 // event_sim: a discrete-event simulation of a bank with N tellers.
 // Customers arrive at random (a seeded xorshift RNG that is an Iterator),
 // wait in a VecDeque, and are served by the lowest-numbered idle teller (a
@@ -14,63 +15,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::env;
 use std::fmt;
-use std::ops::{Add, AddAssign, Sub};
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-struct Duration {
-    ms: u64,
-}
-
-impl Duration {
-    const ZERO: Duration = Duration { ms: 0 };
-    fn from_millis(ms: u64) -> Duration {
-        Duration { ms }
-    }
-    fn from_secs(s: u64) -> Duration {
-        Duration { ms: s * 1000 }
-    }
-    fn from_nanos(ns: u64) -> Duration {
-        Duration { ms: ns / 1_000_000 }
-    }
-    fn as_nanos(&self) -> u64 {
-        self.ms * 1_000_000
-    }
-    fn as_millis(&self) -> u64 {
-        self.ms
-    }
-    fn as_secs(&self) -> u64 {
-        self.ms / 1000
-    }
-    fn as_secs_f64(&self) -> f64 {
-        self.ms as f64 / 1000.0
-    }
-}
-
-impl Add for Duration {
-    type Output = Duration;
-    fn add(self, o: Duration) -> Duration {
-        Duration { ms: self.ms + o.ms }
-    }
-}
-
-impl AddAssign for Duration {
-    fn add_assign(&mut self, o: Duration) {
-        self.ms += o.ms;
-    }
-}
-
-impl Sub for Duration {
-    type Output = Duration;
-    fn sub(self, o: Duration) -> Duration {
-        Duration { ms: self.ms - o.ms }
-    }
-}
-
-impl fmt::Debug for Duration {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}.{:03}s", self.ms / 1000, self.ms % 1000)
-    }
-}
+use std::time::Duration;
 
 /// xorshift64*: small, fast, and deterministic for a given seed.
 struct Rng(u64);
@@ -258,7 +203,7 @@ fn main() {
 
     let waits: Vec<Duration> = bank.customers.iter().filter_map(|c| c.started.map(|s| s - c.arrived)).collect();
     let served = waits.len();
-    let total_ns: u64 = waits.iter().map(|w| w.as_nanos()).sum();
+    let total_ns: u64 = waits.iter().map(|w| w.as_secs() * 1_000_000_000 + w.subsec_nanos() as u64).sum();
     let mean = if served > 0 { Duration::from_nanos(total_ns / served as u64) } else { Duration::ZERO };
     let longest = waits.iter().max().copied().unwrap_or_default();
     let mut hist = BTreeMap::new();
@@ -279,8 +224,8 @@ fn main() {
         println!("teller {}: {:>3} served, busy {:>8.1?} ({:.1}%)", i, t.served, t.busy, util);
     }
     print!("{}", Histogram(hist));
-    let (n, sum_sq) = waits.iter().map(|w| w.as_millis()).fold((0u64, 0u64), |(n, s), ms| (n + 1, s + ms * ms));
+    let (n, sum_sq) = waits.iter().map(|w| w.as_secs() * 1000 + w.subsec_millis() as u64).fold((0u64, 0u64), |(n, s), ms| (n + 1, s + ms * ms));
     println!("rms wait {} ms over {}", if n > 0 { ((sum_sq / n) as f64).sqrt() as u64 } else { 0 }, n);
     let first_rng: Vec<u64> = Rng::new(seed).take(3).map(|x| x % 1000).collect();
-    println!("rng check {:?}, {}", first_rng, u64::MAX.count_ones());
+    println!("rng check {:?}, {}", first_rng, u64::MAX.count_ones() * 2);
 }

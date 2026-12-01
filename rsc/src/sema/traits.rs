@@ -790,6 +790,9 @@ impl Sema {
             TyKind::Tuple(ts) => ts.iter().all(|&t| sub(self, t)),
             TyKind::Array(e, _) => sub(self, e),
             TyKind::Adt(a, args) => self.adtinfo[a.0 as usize].derive_clone && args.iter().all(|&t| sub(self, t)),
+            // (G217: a closure whose captures are Clone, rustc's: a `&mut`
+            // or unique one's `&mut T` isn't)
+            TyKind::Closure(c, xs) => self.tcx.upvar_tys(c, &xs).iter().all(|&t| sub(self, t)),
             _ => false,
         }
     }
