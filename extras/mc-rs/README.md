@@ -29,9 +29,9 @@ librsrt.a, from `rsc/harness/pack-board.sh`).
   give byte-for-byte the same terminal output as the C mc built there by
   tcc, and the same files.
 
-The board build takes 39.5 s and about 3.2 MB (whole crate; rsc has no
-separate compilation for user crates), so start it when `/proc/atrans`
-shows at least 2860 KiB largest free. GAPS.md has the figures.
+The board build takes about 40 s and about 3.3 MB (whole crate; rsc has
+no separate compilation for user crates), so start it when `/proc/atrans`
+shows at least 2940 KiB largest free. GAPS.md has the figures.
 
 ## Source layout
 
@@ -73,10 +73,6 @@ the port was checked against the C version before rsc ever saw it.
 
 ## Differences from the C version
 
-- **No signal handlers** (rsc gap G226: no `extern "C" fn` definitions).
-  A resize is noticed by checking the terminal size every half second
-  while mc waits for a key, and SIGTERM or SIGHUP end mc without
-  restoring the terminal.
 - **What dialogs are drawn over.** C repaints the main screen under a
   dialog on every redraw; mc-rs keeps a copy of the screen as it was when
   the first dialog opened and redraws the parts that change under it.

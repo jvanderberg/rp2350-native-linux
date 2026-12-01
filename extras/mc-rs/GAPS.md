@@ -1,42 +1,68 @@
 # rsc gaps found porting mc
 
 Each gap is something rustc 1.97 accepts that rsc (plan head b5171d0e)
-rejects, miscompiles or crashes on. Each one has a minimal repro in
+rejected, miscompiled or crashed on. Each one has a minimal repro in
 `~/.cache/rsc-share/mc-NAME/` (repro.rs, expected.stdout from rustc,
-rsc.stderr) and a queue item. The port works around each one, with a
-`// rsc gap Gn:` comment at the spot.
+rsc.stderr) and a queue item.
 
-| Item | Owner | Gap | Workaround | Hits |
+| Item | Owner | Gap | Fixed | Workaround it replaced |
 |---|---|---|---|---|
-| G224 | L | `<[T]>::split(pred)` on slices is missing (`str::split` works) | `util::split_bytes`, a 12-line loop | 2 (path_normalize, dlg_query) |
-| G225 | S | `(if c { 512 } else { w }) as usize`: rsc types the literal from the cast target and reports E0308; rustc takes the cast target only as a hint | the if/else gets its own `let`, then the cast | 1 (Ui::text) |
-| G226 | S | no `extern "C" fn` definitions and no C fn pointer types, so no signal handlers | resizes are found by polling the terminal size every 500 ms while waiting for a key; SIGTERM/SIGHUP keep their default action (the terminal stays raw if mc is killed) | 1 (screen.rs, keys.rs) |
-| G227 | L | `char::encode_utf8` is missing | `util::utf8_push` (the C version had its own encoder anyway) | 0 in the port (found by a probe) |
-| G228 | C | (info) the whole 6.7k-line crate peaks at 3320 KiB, above the 2.5 MB ceiling for small programs; user crates have no separate compilation, so it can't be built in pieces | none needed when the pool has room: the build takes a 2660 KiB data block. Deferred: large programs are out of the 2.5 MB target | build |
-| G230 | C | a board compile started with 1004 KiB largest free in the ATRANS pool hung the board (off the network, probe reset needed) instead of failing with ENOMEM or an OOM kill | check `/proc/atrans` first and start only with the data block plus ~200 KiB free (2860 KiB for this port) | build |
+| G224 | L | `<[T]>::split(pred)` on slices was missing (`str::split` worked) | 02cce976 (also `rsplit`, `splitn`) | `util::split_bytes`, a 12-line loop, in 3 places |
+| G225 | S | `(if c { 512 } else { w }) as usize`: rsc typed the literal from the cast target and reported E0308; rustc takes the cast target only as a hint | 06a96406 | the if/else in its own `let` (Ui::text) |
+| G226 | S | no `extern "C" fn` definitions and no C fn pointer types, so no signal handlers | cf4c9648 | polling the terminal size every 500 ms; SIGTERM/SIGHUP left the terminal raw |
+| G227 | L | `char::encode_utf8` was missing | 02cce976 | none (`util::utf8_push` stays: C has the same encoder, and screen cells are `u32`s that need not be valid `char`s) |
+| G228 | C | (info, deferred) the whole 6.7k-line crate peaks well above the 2.5 MB ceiling for small programs; user crates have no separate compilation, so it can't be built in pieces | | none: a board build needs a big enough pool |
+| G230 | C | a board compile started with 1004 KiB largest free in the ATRANS pool hung the board (off the network, probe reset needed) instead of failing with ENOMEM or an OOM kill | | check `/proc/atrans` first; start only with the data block plus ~200 KiB free |
+
+The port now has no `// rsc gap` workarounds. Since merging the plan at
+02cce976 it uses slice `split`, the one-expression cast, and SIGWINCH,
+SIGTERM and SIGHUP handlers as in C: they set `static mut` flags that
+key_get turns into K_RESIZE and K_QUIT. Those fixes were checked:
+
+- **Mac (rustc):** the three scripts give the same screens and files as C
+  mc. Script 3's terminal output is byte-identical; scripts 1 and 2
+  differ only where the Mac's free disk space changed between runs.
+  sigtest.py (resize the pty, then SIGTERM) gives the same result for C
+  and Rust: an immediate redraw at 100x30, then a restored terminal and
+  exit status 0.
+- **Board:** a binary built from the same source by the same rsc (the
+  Mac's rsc-host, linked with the board's tcc, since the board's pool was
+  too small for a board compile; see below). It writes the same bytes as
+  the tcc-built C mc for scripts 2 and 3 (97,597 and 40,460 bytes) and
+  leaves the same files. Over `ssh -tt` it redraws at the new size after
+  a window change and exits 0 with the terminal restored on SIGTERM, as
+  C mc does. The old build, without handlers, dies on SIGTERM (status
+  255) and leaves the terminal raw.
 
 ## Building it on the board
 
-`./build.sh` on the board (rsc from `rsc/harness/pack-board.sh`, plan
-head b5171d0e):
+`./build.sh` on the board (rsc from `rsc/harness/pack-board.sh`):
 
-| | rsc, whole port | tcc, C mc (`c-ref/`) |
-|---|---|---|
-| time | 39.5 s | 16 s (one file at a time) |
-| peak memory | 3172 KiB max RSS (armrun: 3320 KiB, 2660 KiB data block) | 1.2 MB per file |
-| functions | 886 | |
-| text | 90.4 KB, plus 20.3 KB rodata | 85.4 KB, plus 7.3 KB rodata |
-| binary | 209,101 bytes | 185,225 bytes |
+| | rsc, port before the fixes (b5171d0e) | rsc, with the fixes (02cce976) | tcc, C mc (`c-ref/`) |
+|---|---|---|---|
+| time | 39.5 s | not yet built on the board | 16 s (one file at a time) |
+| peak memory | 3172 KiB (board); armrun 3320 KiB, 2660 KiB data block | armrun 3400 KiB, 2740 KiB data block | 1.2 MB per file |
+| functions | 886 | 898 | |
+| own code | 96,966 bytes text | 97,694 bytes text, 22,604 rodata | 85,438 text, 7,323 rodata |
+| binary | 209,101 bytes | 211,430 bytes | 185,225 bytes |
 
-Without the user menu (usermenu.rs) the port compiles in 33 s and 2976
-KiB. Splitting the crate would not bring it under 2.5 MB: mc without the
-viewer still needs 2980 KiB, and the viewer alone 2608 KiB.
+The fixed source needs 80 KiB more at peak and 728 bytes more text than
+the old one: 12 more functions, from the slice `split` closures and the
+two signal handlers. The plan merge itself didn't change the peak for
+the old source. armrun figures are with `RSC_TMP` set, as on the board;
+without it they are about 250 KiB higher.
 
-On the board, the mc-rs that rsc built and the tcc-built C mc write the
-same bytes to the terminal (97,597 bytes for script 2) and leave the same
-files, under the same scripts as on the Mac. They respond about as fast:
-6.9 s against 7.2 s for script 2's 75 steps over ssh, 5.3 s against 5.7 s
-for script 3.
+The board compile with the fixes waits for memory: it needs 2940 KiB
+largest free, and the pool (3988 KiB) had 1952 KiB, with four glassterm
+consoles (512 KiB) and the ssh session (448 KiB) in it.
+
+Without the user menu (usermenu.rs) the old port compiled in 33 s and
+2976 KiB. Splitting the crate would not bring it under 2.5 MB: mc
+without the viewer still needs 2980 KiB, and the viewer alone 2608 KiB.
+
+On the board, the mc-rs that rsc built and the tcc-built C mc respond
+about as fast: 6.9 s against 7.2 s for script 2's 75 steps over ssh,
+5.3 s against 5.7 s for script 3.
 
 ## Not gaps (by design, worked around)
 
@@ -57,12 +83,7 @@ for script 3.
 
 ## What the workarounds cost
 
-The gap workarounds are small: about 30 lines in all (split_bytes, the
-extra `let`, the size polling in keys.rs). The one visible cost is G226:
-mc notices a resize up to half a second late, wakes twice a second while
-idle, and can't restore the terminal on SIGTERM/SIGHUP.
-
-The by-design workarounds cost more. sys.rs, os_linux.rs and the
-byte-buffer struct readers are about 500 lines that std's fs, Path and
-Command would make unnecessary. G228 and G230 cost nothing in the code,
-but a board build needs a quiet pool.
+The gap workarounds are gone. sys.rs, os_linux.rs and the byte-buffer
+struct readers, about 500 lines, are what std's fs, Path and Command
+would make unnecessary. G228 and G230 cost nothing in the code, but a
+board build needs a quiet pool.
