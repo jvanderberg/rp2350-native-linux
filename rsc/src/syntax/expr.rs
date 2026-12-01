@@ -570,6 +570,10 @@ impl Parser {
                 let path = self.path_expr()?;
                 if self.is(T::Not) && matches!(self.peek_kind(1), T::OpenParen | T::OpenBracket | T::OpenBrace) {
                     let m = self.mac_call(path, lo)?;
+                    // G168: `cfg!(pred)` is a bool, folded as `#[cfg]` is
+                    if let Some(b) = self.cfg_macro(path, m) {
+                        return Ok(self.mk(ExprKind::Lit(Lit { kind: LitKind::Bool(b), suffix: Suffix::None }), lo));
+                    }
                     return Ok(self.mk(ExprKind::Macro(m), lo));
                 }
                 if self.is(T::OpenBrace) && ns == 0 {
