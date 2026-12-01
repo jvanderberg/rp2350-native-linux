@@ -4692,8 +4692,10 @@ fn cg_first<T: Copy, const N: usize>(a: [T; N]) -> Option<(T, T)> {
             arms.append("%s => %s" % (pat, e))
         env.restore(st)
         # opaque if an arm's value is, or if the arm taken depends on an opaque scrutinee;
-        # not when the first arm always matches (rustc then knows the value: seed 730011)
-        opaque = opaque or (v.opaque and not first_irref)
+        # not when the first arm always matches (rustc then knows the value: seed 730011),
+        # nor when there is only one arm, an exhaustive one (`E0::V0` of a one-variant enum:
+        # seed 30703397, an unmasked shift by it was linted)
+        opaque = opaque or (v.opaque and not first_irref and len(arms) > 1)
         return "(match %s { %s })" % (v.name, ", ".join(arms)), opaque
 
     def matchable(self, t):
