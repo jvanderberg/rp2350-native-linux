@@ -16,7 +16,7 @@ basics/const_items	2	works
 basics/float_arith	1	works		
 basics/functions	1	works		
 basics/hello	1	works		
-basics/i128	4	reject-c	error[E0412]: cannot find type `i128` in this scope	5:12: error[E0412]: cannot find type `i128` in this scope | 5:19: error: literal out of range for `i32` | 6:12: error[E0412]: cannot find type `u128` in this scope | 10:12: error[E0412]: cannot find type `i128` in this scope | 10:20: error: literal out of range for `i32`
+basics/i128	4	design	128-bit integers (out of scope; decided 2026-12-01): error[E0412]: cannot find type `i128` in this scope	6:12: error[E0412]: cannot find type `i128` in this scope | 6:19: error: literal out of range for `i32` | 7:12: error[E0412]: cannot find type `u128` in this scope | 11:12: error[E0412]: cannot find type `i128` in this scope | 11:20: error: literal out of range for `i32`
 basics/int_arith	1	works		
 basics/int_consts	2	works		
 basics/int_types	1	works		
@@ -275,7 +275,7 @@ str/char_methods	2	works
 str/char_to_string	3	works		
 str/chars	1	works		
 str/compare	1	works		
-str/cow	4	reject-l	error: this part of the standard library is not supported in rsc	4:18: error: this part of the standard library is not supported in rsc | 5:26: error[E0412]: cannot find type `Cow` in this scope
+str/cow	4	works		
 str/escapes	2	works		
 str/from_chars	2	works		
 str/join	1	works		
