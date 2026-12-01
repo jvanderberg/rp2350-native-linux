@@ -318,6 +318,33 @@ pub trait Iterator {
         (a, b)
     }
 
+    /// G138: `f(&mut state, item)` each `next`, ending at the first None
+    /// it gives. Not fused, as core's: a later `next` asks again.
+    fn scan<St, B, F: FnMut(&mut St, Self::Item) -> Option<B>>(self, initial_state: St, f: F) -> Scan<Self, St, F>
+    where
+        Self: Sized,
+    {
+        Scan { iter: self, f, state: initial_state }
+    }
+
+    /// G138: `predicate(item)` each `next`, ending at its first None. Not
+    /// fused, as core's.
+    fn map_while<B, P: FnMut(Self::Item) -> Option<B>>(self, predicate: P) -> MapWhile<Self, P>
+    where
+        Self: Sized,
+    {
+        MapWhile { iter: self, predicate }
+    }
+
+    /// G138: the items again and again, from a clone of the start each
+    /// round; none at all when the start has none.
+    fn cycle(self) -> Cycle<Self>
+    where
+        Self: Sized + Clone,
+    {
+        Cycle { orig: self.clone(), iter: self }
+    }
+
     fn fold<B, F: FnMut(B, Self::Item) -> B>(self, init: B, f: F) -> B
     where
         Self: Sized,
@@ -1901,6 +1928,55 @@ impl<T, F: FnMut() -> Option<T>> Iterator for FromFn<F> {
     }
 }
 
+/// G138: `iter::successors(first, succ)`: first, then `succ` of each item
+/// until it gives None (asked once per item, as it's yielded).
+pub fn successors<T, F: FnMut(&T) -> Option<T>>(first: Option<T>, succ: F) -> Successors<T, F> {
+    Successors { next: first, succ }
+}
+
+pub struct Successors<T, F> {
+    next: Option<T>,
+    succ: F,
+}
+
+impl<T, F: FnMut(&T) -> Option<T>> Iterator for Successors<T, F> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        let item = match self.next.take() {
+            Some(x) => x,
+            None => return None,
+        };
+        self.next = (self.succ)(&item);
+        Some(item)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.next.is_some() { (1, None) } else { (0, Some(0)) }
+    }
+}
+
+/// G138: `iter::repeat_with(f)`: `f()` each `next`, without end
+/// (TrustedLen, as core's: `repeat_with(f).take(n)` collects to exactly n).
+pub fn repeat_with<A, F: FnMut() -> A>(repeater: F) -> RepeatWith<F> {
+    RepeatWith { repeater }
+}
+
+pub struct RepeatWith<F> {
+    repeater: F,
+}
+
+impl<A, F: FnMut() -> A> Iterator for RepeatWith<F> {
+    type Item = A;
+    fn __rsc_spec() -> u8 {
+        1
+    }
+    fn next(&mut self) -> Option<A> {
+        Some((self.repeater)())
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (usize::MAX, None)
+    }
+}
+
 #[derive(Clone)]
 pub struct Copied<I> {
     it: I,
@@ -2155,6 +2231,74 @@ impl<A, I: DoubleEndedIterator<Item = A>, F: FnMut(&A)> DoubleEndedIterator for 
 }
 
 impl<A, I: ExactSizeIterator<Item = A>, F: FnMut(&A)> ExactSizeIterator for Inspect<I, F> {}
+
+/// G138: `scan`. Core's next and size_hint (none of its other impls: it's
+/// neither DoubleEnded nor ExactSize; its try_fold visits the same items).
+pub struct Scan<I, St, F> {
+    iter: I,
+    f: F,
+    state: St,
+}
+
+impl<B, I: Iterator, St, F: FnMut(&mut St, I::Item) -> Option<B>> Iterator for Scan<I, St, F> {
+    type Item = B;
+    fn next(&mut self) -> Option<B> {
+        match self.iter.next() {
+            Some(a) => (self.f)(&mut self.state, a),
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, self.iter.size_hint().1)
+    }
+}
+
+/// G138: `map_while`, as Scan.
+pub struct MapWhile<I, P> {
+    iter: I,
+    predicate: P,
+}
+
+impl<B, I: Iterator, P: FnMut(I::Item) -> Option<B>> Iterator for MapWhile<I, P> {
+    type Item = B;
+    fn next(&mut self) -> Option<B> {
+        match self.iter.next() {
+            Some(x) => (self.predicate)(x),
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, self.iter.size_hint().1)
+    }
+}
+
+/// G138: `cycle`. Core's next and size_hint; its try_fold and advance_by
+/// visit the same items (by next here). Not `Flatten<Repeat<I>>`: that
+/// never ends on an empty start, where core's gives None.
+pub struct Cycle<I> {
+    orig: I,
+    iter: I,
+}
+
+impl<I: Clone + Iterator> Iterator for Cycle<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<I::Item> {
+        match self.iter.next() {
+            None => {
+                self.iter = self.orig.clone();
+                self.iter.next()
+            }
+            y => y,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self.orig.size_hint() {
+            (0, Some(0)) => (0, Some(0)),
+            (0, _) => (0, None),
+            _ => (usize::MAX, None),
+        }
+    }
+}
 
 /// The items the predicate is true of.
 pub struct Filter<I, P> {
