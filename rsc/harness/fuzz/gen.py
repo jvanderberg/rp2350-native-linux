@@ -2268,9 +2268,14 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         pad = "    " * ind
         env.push()
         st = env.copy_state()
+        # these build one statement's lines from several expressions: a move of a Drop
+        # local in one may be followed by a use in the next (seed 26301706: E0382)
+        nm = c in ("niche", "fmt", "cgen", "nx")
+        ctx.no_move += nm
         try:
             body = getattr(self, "m7_s_" + c)(env, ctx, pad + "    ", ind + 1)
         finally:
+            ctx.no_move -= nm
             env.restore(st)
             env.pop()
         if not body:
