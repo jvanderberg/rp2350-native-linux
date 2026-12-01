@@ -53,9 +53,11 @@ extern "C" {
     pub fn execvp(file: *const u8, argv: *const *const u8) -> i32;
     pub fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     pub fn _exit(code: i32) -> !;
-    /// The handler is SIG_DFL (0) or SIG_IGN (1); see GAPS.md (G-number
-    /// for C fn pointers) for why there are no handlers of our own.
+    /// SIG_DFL (0) or SIG_IGN (1); `signal_fn` installs a handler.
     pub fn signal(sig: i32, handler: usize) -> usize;
+    #[allow(clashing_extern_declarations)]
+    #[link_name = "signal"]
+    pub fn signal_fn(sig: i32, handler: extern "C" fn(i32)) -> usize;
     pub fn strerror(e: i32) -> *const u8;
     pub fn strlen(s: *const u8) -> usize;
     pub fn __errno_location() -> *mut i32;
@@ -93,6 +95,8 @@ pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
 pub const SIGQUIT: i32 = 3;
 pub const SIGPIPE: i32 = 13;
+pub const SIGTERM: i32 = 15;
+pub const SIGWINCH: i32 = 28;
 
 pub const TIOCGWINSZ: u32 = 0x5413;
 pub const TCSANOW: i32 = 0;

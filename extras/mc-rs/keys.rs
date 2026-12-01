@@ -49,44 +49,27 @@ pub fn k_ctrl(c: u8) -> i32 {
 
 const ESC_WAIT_MS: i32 = 100;
 
-/// How often a wait for a key looks at the terminal size, since there is
-/// no SIGWINCH handler (rsc gap G226).
-const SIZE_POLL_MS: i32 = 500;
-
 impl Ui {
     /// Next input byte; -1 on timeout, -2 if the wait should be re-checked
-    /// (the size changed, or the input ended).
+    /// (a signal arrived, or the input ended).
     fn rd(&mut self, timeout_ms: i32) -> i32 {
         if self.ipos < self.ilen {
             let c = self.ibuf[self.ipos];
             self.ipos += 1;
             return c as i32;
         }
-        let mut left = timeout_ms;
-        loop {
-            let slice = if left < 0 || left > SIZE_POLL_MS { SIZE_POLL_MS } else { left };
-            // struct pollfd: int fd, short events (POLLIN = 1), short revents
-            let mut pfd = [0u8, 0, 0, 0, 1, 0, 0, 0];
-            let n = unsafe { os::poll(pfd.as_mut_ptr(), 1, slice) };
-            if n < 0 {
-                if sys::errno() == os::EINTR {
-                    return -2;
-                }
-                return -1;
-            }
-            if n > 0 {
-                break;
-            }
-            if self.term_size() != (self.rows, self.cols) {
-                self.winch = true;
+        // struct pollfd: int fd, short events (POLLIN = 1), short revents
+        let mut pfd = [0u8, 0, 0, 0, 1, 0, 0, 0];
+        let n = unsafe { os::poll(pfd.as_mut_ptr(), 1, timeout_ms) };
+        if n < 0 {
+            if sys::errno() == os::EINTR {
+                self.take_signals();
                 return -2;
             }
-            if left >= 0 {
-                left -= slice;
-                if left <= 0 {
-                    return -1;
-                }
-            }
+            return -1;
+        }
+        if n == 0 {
+            return -1;
         }
         let n = unsafe { os::read(0, self.ibuf.as_mut_ptr(), 64) };
         if n <= 0 {
@@ -245,9 +228,23 @@ impl Ui {
     /// Wait up to timeout_ms (-1: forever) for a key. Returns K_NONE on
     /// timeout. Like mc, Esc followed by a digit gives F1..F10, which helps
     /// on terminals that eat the function keys.
+    /// Move what the signal handlers saw into `quit` and `winch`.
+    fn take_signals(&mut self) {
+        unsafe {
+            if crate::screen::GOT_QUIT {
+                self.quit = true;
+            }
+            if crate::screen::GOT_WINCH {
+                crate::screen::GOT_WINCH = false;
+                self.winch = true;
+            }
+        }
+    }
+
     pub fn key_get(&mut self, timeout_ms: i32) -> i32 {
         let c;
         loop {
+            self.take_signals();
             if self.quit {
                 return K_QUIT;
             }

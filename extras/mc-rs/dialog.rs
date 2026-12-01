@@ -644,8 +644,7 @@ impl Ui {
     /// Message with buttons, e.g. ["&Yes", "&No"]; returns the index chosen
     /// or -1. `msg` may hold several lines separated by '\n'.
     pub fn dlg_query(&mut self, title: &[u8], error: bool, def: i32, msg: &[u8], buttons: &[&str]) -> i32 {
-        // rsc gap G224: no <[u8]>::split.
-        let mut lines = crate::util::split_bytes(msg, b'\n');
+        let mut lines: Vec<&[u8]> = msg.split(|&c| c == b'\n').collect();
         lines.truncate(16);
         let nl = lines.len() as i32;
         let mut inner = 0;

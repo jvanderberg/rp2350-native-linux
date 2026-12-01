@@ -273,8 +273,7 @@ impl Ctx<'_> {
         let mut cond = true;
         let mut def = false;
         let mut cmd: Vec<u8> = Vec::new();
-        let lines = split_bytes(text, b'\n');
-        for line in lines {
+        for line in text.split(|&c| c == b'\n') {
             if line.starts_with(b"shell_patterns=") {
                 self.shell_patterns = strtol(&line[15..]) != 0;
             } else if line.is_empty() || line[0] == b'#' {

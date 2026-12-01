@@ -29,6 +29,18 @@ pub const BOX_BR: u32 = 0x2518; // ┘
 pub const BOX_LT: u32 = 0x251C; // ├
 pub const BOX_RT: u32 = 0x2524; // ┤
 
+// Set by the signal handlers; key_get turns them into K_RESIZE and K_QUIT.
+pub static mut GOT_WINCH: bool = false;
+pub static mut GOT_QUIT: bool = false;
+
+extern "C" fn on_winch(_sig: i32) {
+    unsafe { GOT_WINCH = true };
+}
+
+extern "C" fn on_quit(_sig: i32) {
+    unsafe { GOT_QUIT = true };
+}
+
 // Flags for text(): alignment, and how to shorten text that is too long
 // for its field.
 pub const T_LEFT: i32 = 0;
@@ -73,7 +85,7 @@ pub struct Ui {
     pub ilen: usize,
     pub ipos: usize,
     pub mouse: Mouse,
-    pub quit: bool,  // the terminal went away
+    pub quit: bool,  // the terminal went away, or SIGTERM/SIGHUP
     pub winch: bool, // the terminal changed size
 
     // dialog.rs: the dialogs on screen, bottom first, and what they are
@@ -192,10 +204,15 @@ impl Ui {
             Ok(e) => e.is_empty() || e.as_bytes()[0] == b'0',
             Err(_) => true,
         };
-        // rsc gap G226 (no extern "C" fn definitions): no SIGWINCH,
-        // SIGTERM or SIGHUP handlers. keys.rs notices a resize by polling
-        // the size; SIGTERM/SIGHUP keep their default action.
-        unsafe { os::signal(os::SIGPIPE, 1) };
+        // A signal interrupts the poll() in key_get(), which then sees
+        // the flag (poll is never restarted, even under signal()'s
+        // SA_RESTART).
+        unsafe {
+            os::signal_fn(os::SIGWINCH, on_winch);
+            os::signal_fn(os::SIGTERM, on_quit);
+            os::signal_fn(os::SIGHUP, on_quit);
+            os::signal(os::SIGPIPE, 1);
+        }
         self.set_raw();
         self.enter_fullscreen();
         self.is_open = true;
@@ -297,10 +314,7 @@ impl Ui {
         if w <= 0 {
             return;
         }
-        // rsc gap G225: `(if .. else ..) as T` types the
-        // literal as T, so the if/else gets its own let.
-        let w = if w > 512 { 512 } else { w };
-        let w = w as usize;
+        let w = (if w > 512 { 512 } else { w }) as usize;
         let mut cp = crate::util::utf8_decode(s);
         cp.truncate(512);
         let n = cp.len();

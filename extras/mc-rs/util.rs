@@ -150,8 +150,7 @@ pub fn path_join(dir: &[u8], name: &[u8]) -> Vec<u8> {
 /// Collapse "//", "." and ".." in an absolute path.
 pub fn path_normalize(path: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
-    // rsc gap G224: no <[u8]>::split, so split_bytes().
-    for comp in split_bytes(path, b'/') {
+    for comp in path.split(|&c| c == b'/') {
         if comp.is_empty() || comp == b"." {
             continue;
         }
@@ -185,20 +184,6 @@ pub fn path_base(path: &[u8]) -> &[u8] {
         Some(i) if i + 1 < path.len() => &path[i + 1..],
         _ => path,
     }
-}
-
-/// The pieces of `s` between the bytes `sep`, like `s.split(|&c| c == sep)`.
-pub fn split_bytes(s: &[u8], sep: u8) -> Vec<&[u8]> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    for i in 0..s.len() {
-        if s[i] == sep {
-            out.push(&s[start..i]);
-            start = i + 1;
-        }
-    }
-    out.push(&s[start..]);
-    out
 }
 
 /// Byte-string search: the index of `needle` in `hay`.
