@@ -49,7 +49,7 @@ if [ -s "$Q/solo" ]; then
 	# a retried head whose branch has a newer head waiting is dropped: the
 	# newer head is gated instead
 	head -1 "$Q/solo" | tr '\034' '\n' |
-		awk 'NR==FNR {if (NF>=2) newer[$1]=$2; next} !($1 in newer) || newer[$1]==$2' "$Q/pending" - > "$Q/round"
+		awk -v P="$Q/pending" 'BEGIN {while ((getline l < P) > 0) {split(l, f, " "); if (f[2] != "") newer[f[1]] = f[2]}} !($1 in newer) || newer[$1]==$2' > "$Q/round"
 	sed -i '' 1d "$Q/solo"
 	[ -s "$Q/round" ] || { echo "mq.sh: a retried group was superseded by newer heads"; exit 0; }
 else

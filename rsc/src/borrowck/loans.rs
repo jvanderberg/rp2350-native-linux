@@ -199,6 +199,10 @@ impl Checker<'_, '_> {
         let n = self.la.n();
         // Only loans of the accessed local can overlap it.
         let x = place.local.0 as usize;
+        // G213: a union's fields overlap (the type under `place`'s first
+        // `i` projections, asked only where two fields differ)
+        let (tcx, rty) = (self.la.cx.tcx, self.la.cx.local_rty[x]);
+        let union_at = |i: usize| places::place_ty(tcx, rty, &place.proj[..i]).is_some_and(|pt| matches!(*tcx.kind(pt.r.ty), crate::ty::TyKind::Adt(a, _) if tcx.adt(a).kind == crate::ty::AdtKind::Union));
         for &i in &self.la.by_local[self.la.off[x] as usize..self.la.off[x + 1] as usize] {
             let i = i as usize;
             if !s.contains(i) {
@@ -208,7 +212,7 @@ impl Checker<'_, '_> {
             if l.ignored || skip == Some(i) {
                 continue;
             }
-            if !conflicts(&l.place, place, depth) {
+            if !conflicts(&l.place, place, depth, &union_at) {
                 // A drop runs the destructor of each type with one under
                 // the place, which may use anything its fields reach, even
                 // through a reference (rustc's places_conflict at
@@ -217,7 +221,7 @@ impl Checker<'_, '_> {
                 // inside it) conflicts with dropping `b`, as rustc's
                 // places_conflict (only a reference's deref stops a drop).
                 let through = depth == Depth::Drop
-                    && conflicts(&l.place, place, Depth::Deep)
+                    && conflicts(&l.place, place, Depth::Deep, &union_at)
                     && (self.dtor_field(&l.place).is_some_and(|k| k >= place.proj.len()) || l.owned);
                 if !through {
                     continue;

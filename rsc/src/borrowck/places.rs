@@ -784,9 +784,11 @@ pub enum Depth {
 }
 
 /// Whether an access of `access` at `depth` overlaps a loan of `borrow`
-/// (plan 5.2 item 6). Distinct fields and variants are disjoint; two
-/// indexes always overlap.
-pub fn conflicts(borrow: &Place, access: &Place, depth: Depth) -> bool {
+/// (plan 5.2 item 6). Distinct fields and variants are disjoint, except two
+/// fields of a union (`union_at(i)`: the place under the projections `..i`
+/// is one), which are one place (G213, rustc's place_element_conflict: an
+/// arbitrary overlap, a conflict); two indexes always overlap.
+pub fn conflicts(borrow: &Place, access: &Place, depth: Depth, union_at: &dyn Fn(usize) -> bool) -> bool {
     if borrow.local != access.local {
         return false;
     }
@@ -815,7 +817,9 @@ pub fn conflicts(borrow: &Place, access: &Place, depth: Depth) -> bool {
             }
             // Of a slice: the ranges depend on its length.
             (Proj::Subslice { .. }, Proj::Subslice { .. }) => {}
-            (Proj::Field(x), Proj::Field(y)) | (Proj::Downcast(x), Proj::Downcast(y)) => {
+            (Proj::Field(x), Proj::Field(y)) if x != y => return union_at(i),
+            (Proj::Field(_), Proj::Field(_)) => {}
+            (Proj::Downcast(x), Proj::Downcast(y)) => {
                 if x != y {
                     return false;
                 }
