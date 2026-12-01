@@ -396,7 +396,7 @@ impl Sema {
         self.finish_items(ast, &mut pend);
         // std::intrinsics: lowered in place, never checked
         if let Some(sc) = intr_sc {
-            let names = self.scopes[sc.0 as usize].names.clone();
+            let names = self.scopes.names(sc).clone();
             for (n, _, d) in names {
                 if let Def::Fn(fid) = d {
                     if let Some(k) = super::stdsrc::intr_of(self.sy.str(n).as_bytes()) {
@@ -409,7 +409,7 @@ impl Sema {
         }
         let pn = self.sy.intern(b"prelude");
         if let Some(Def::Mod(pm)) = self.lookup_in(std_sc, pn, Ns::Type) {
-            let names = self.scopes[self.mods[pm.0 as usize].scope.0 as usize].names.clone();
+            let names = self.scopes.names(self.mods[pm.0 as usize].scope).clone();
             for (n, ns, d) in names {
                 if self.lookup_in(pre, n, ns).is_none() {
                     self.define(pre, n, ns, d, f, sp);
@@ -714,8 +714,13 @@ impl Sema {
                 let m = self.ty(TyKind::Param(ALIAS + k));
                 self.alias_ty(ast, m);
             }
-            for sc in self.scopes.iter_mut() {
-                for x in sc.names.iter_mut() {
+            // (the crate's scopes, and std's root: a library's aliases
+            // are resolved in its file; only this crate's collect makes an
+            // unresolved one, in its own scopes, and `use` copies it only
+            // into those)
+            let lib = self.scopes.lib_len();
+            for s in (if lib > 1 { 1..2 } else { 0..0 }).chain(lib..self.scopes.len()) {
+                for x in self.scopes.names_mut(ScopeId(s as u32)).iter_mut() {
                     if let Def::TyAlias(t) = x.2 {
                         if let TyKind::Param(p @ ALIAS..HOLE) = *self.tcx.kind(t) {
                             x.2 = Def::TyAlias(self.aliases[(p - ALIAS) as usize].2.unwrap_or(self.p.unit));
@@ -810,7 +815,9 @@ impl Sema {
         // (Vecs, not sets: few, and a BTreeSet's bulk build is ~0.7 KiB)
         let tc_decls: Vec<FnId> = pend.fns.iter().filter(|pf| pf.decl && self.word_attr(ast, ast[pf.it].attrs, b"track_caller")).map(|pf| pf.f).collect();
         let mut tc_impl = Vec::new();
-        for im in self.impls.iter() {
+        // (the crate's impls: a library's impl methods aren't in pend.fns,
+        // and its track_caller ones are in self.track_caller already)
+        for im in (self.impls.lib_len()..self.impls.len()).map(|i| &self.impls[i]) {
             for (k, m) in im.methods.iter().enumerate() {
                 if let Some(m) = m {
                     if let Some(it) = self.traits[im.tr as usize].items.get(k) {
@@ -1444,7 +1451,7 @@ impl Sema {
             if let Some(e) = self.assoc_env.iter().find(|e| e.0 == id && e.1 == ty && e.2 == name) {
                 return Some(e.3);
             }
-            s = self.scopes[id.0 as usize].parent;
+            s = self.scopes.parent(id);
         }
         None
     }
@@ -1741,10 +1748,12 @@ impl Sema {
     /// as a const; None if none or several (a call then, picked by type).
     fn impl_const(&self, a: AdtId, name: Sym) -> Option<Def> {
         let mut hit = None;
-        for im in self.impls.iter() {
-            if !matches!(*self.kind(im.self_ty), TyKind::Adt(b, _) if b == a) {
+        for i in 0..self.impls.len() {
+            // (by the head first: a library impl decodes only if it is a's)
+            if !matches!(*self.kind(self.impls.self_ty(i)), TyKind::Adt(b, _) if b == a) {
                 continue;
             }
+            let im = &self.impls[i];
             let Some(k) = self.traits[im.tr as usize].items.iter().position(|x| x.name == name) else { continue };
             if let Some(FnSrc::AssocConst(c)) = im.methods[k].map(|f| self.fninfo[f.0 as usize].src) {
                 if hit.is_some() {
@@ -1823,7 +1832,7 @@ impl Sema {
                 match cur {
                     Some(Def::Mod(m)) => {
                         let sc = self.mods[m.0 as usize].scope;
-                        let names = self.scopes[sc.0 as usize].names.clone();
+                        let names = self.scopes.names(sc).clone();
                         for (n, ns, d) in names {
                             if self.lookup_in(scope, n, ns).is_none() {
                                 self.define(scope, n, ns, d, file, tree.sp);
@@ -2272,6 +2281,9 @@ impl Sema {
             || {
                 let mine: Vec<TyId> = core::iter::once(self_ty).chain(targs.iter().copied()).collect();
                 (0..self.impls.len()).any(|i| {
+                    if self.impls.tr(i) != tr {
+                        return false;
+                    }
                     let o = &self.impls[i];
                     let theirs: Vec<TyId> = core::iter::once(o.self_ty).chain(o.trait_args.iter().copied()).collect();
                     let n = theirs.len().min(mine.len());
@@ -2451,7 +2463,8 @@ impl Sema {
         }
         for c in pend.sig_checks.iter_mut() {
             if c.2.iter().any(|&t| super::traits::has_hole(&self.tcx, t)) {
-                if let Some(im) = self.impls.iter().find(|im| im.methods.contains(&Some(c.0))) {
+                // (c.0 is the crate's: the crate's impls)
+                if let Some(im) = (self.impls.lib_len()..self.impls.len()).map(|i| &self.impls[i]).find(|im| im.methods.contains(&Some(c.0))) {
                     c.2.truncate(1);
                     c.2.extend_from_slice(&im.trait_args);
                 }

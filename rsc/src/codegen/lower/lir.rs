@@ -1397,8 +1397,15 @@ fn spill_rewrite(f: &mut Func, spilled: &[usize], slot_of: &[Option<u32>], remat
     for (k, &v) in spilled.iter().enumerate() {
         is[v] = if remat[k].is_some() { k as u32 + 2 } else { 1 };
     }
-    let code = core::mem::take(&mut f.code);
-    let mut out = Vec::with_capacity(code.len() + 2 * spilled.len());
+    let mut code = core::mem::take(&mut f.code);
+    // at most a load or a store per mention of a spilled register: reserved
+    // once (a doubling Vec held both copies of a big function's code: 100
+    // KiB for std_btree's, mapped above the board's ATRANS block top)
+    let mut extra = 0;
+    for ins in &mut code {
+        ins.visit(&mut |v, _| extra += (is[v.0 as usize] != 0) as usize);
+    }
+    let mut out = Vec::with_capacity(code.len() + extra);
     for mut ins in code {
         // copies to and from a spilled register become the load or store
         if let I::Copy { rd, rs } = ins {

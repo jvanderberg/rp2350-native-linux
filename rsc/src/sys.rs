@@ -30,6 +30,15 @@ pub trait Sys {
     fn read_file(&mut self, path: &str) -> Result<Vec<u8>, Errno>;
     /// Creates or truncates the file (mode 0644) and writes all of `data`.
     fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), Errno>;
+    /// Creates or truncates the file (mode 0644) and writes what `f` hands
+    /// its writer, in pieces (an object streamed from its tables, never
+    /// whole in memory on the board). By default the pieces are collected
+    /// and [`write_file`](Sys::write_file)n.
+    fn write_file_with(&mut self, path: &str, f: &mut dyn FnMut(&mut dyn FnMut(&[u8]))) -> Result<(), Errno> {
+        let mut v = Vec::new();
+        f(&mut |b: &[u8]| v.extend_from_slice(b));
+        self.write_file(path, &v)
+    }
     /// Removes a file; a missing one is not an error.
     fn remove_file(&mut self, path: &str) -> Result<(), Errno>;
     /// Unbuffered writes to fd 1 and fd 2. The caller does the buffering.
@@ -67,6 +76,31 @@ pub trait Sys {
     /// none (the caller reads the whole file instead).
     fn open_at(&mut self, _path: &str) -> Result<alloc::boxed::Box<dyn FileAt>, Errno> {
         Err(ENOSYS)
+    }
+}
+
+/// Called at each level of the recursions over a program's expressions
+/// (typeck's, the IR builder's): on the board, when less than
+/// `STACK_RESERVE` of the stack is left, rsc stops with an error
+/// (`rsc_stack_full`, the board binary's) instead of faulting below the data
+/// window. The stack is [0x11000000, the data): 64 KiB (link-arm.x). The
+/// parser's MAX_DEPTH bounds nesting; this catches what it lets through but
+/// the later passes can't hold (about 1.2 KiB of stack a level). The host's
+/// stack is large: nothing.
+#[inline(always)]
+pub fn stack_check() {
+    #[cfg(all(feature = "board", target_arch = "arm"))]
+    {
+        const STACK_BOTTOM: usize = 0x1100_0000;
+        const STACK_RESERVE: usize = 12 << 10;
+        let sp: usize;
+        unsafe { core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+        if sp < STACK_BOTTOM + STACK_RESERVE {
+            extern "Rust" {
+                fn rsc_stack_full() -> !;
+            }
+            unsafe { rsc_stack_full() }
+        }
     }
 }
 

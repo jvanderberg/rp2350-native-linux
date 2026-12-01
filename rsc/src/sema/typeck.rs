@@ -477,7 +477,8 @@ impl<'a> Ck<'a> {
         let env = s.bound_closure(&bounds);
         let copy = s.tcx.func(f).copy_params;
         let in_unsafe = s.unsafe_fns.contains(&f) as u32;
-        let own_trait = s.trait_decls.get(&f).map(|x| x.0).or_else(|| s.impls.iter().find(|im| im.methods.contains(&Some(f))).map(|im| im.tr));
+        // (f is the crate's: so is its impl)
+        let own_trait = s.trait_decls.get(&f).map(|x| x.0).or_else(|| (s.impls.lib_len()..s.impls.len()).map(|i| &s.impls[i]).find(|im| im.methods.contains(&Some(f))).map(|im| im.tr));
         Ck {
             s,
             ast,
@@ -890,6 +891,7 @@ impl<'a> Ck<'a> {
     }
 
     fn expr_inner(&mut self, e: ExprId, exp: Option<TyId>, coerce_arms: bool) -> TyId {
+        crate::sys::stack_check();
         let ex = self.ast[e];
         let sp = ex.sp;
         let p = self.s.p;
@@ -1014,39 +1016,7 @@ impl<'a> Ck<'a> {
                 }
                 self.block(b, exp, false)
             }
-            ExprKind::If(c, then, els) => {
-                let mark = self.locals.len();
-                self.cond(c);
-                let target = if coerce_arms { exp } else { None };
-                let tt = self.block(then, if els.is_some() { exp } else { Some(p.unit) }, target.is_some() || els.is_none());
-                self.truncate_locals(mark);
-                match els {
-                    None => {
-                        if tt != p.never && self.sh(tt) != p.unit && !self.unify(tt, p.unit) {
-                            let m = cat(&["`if` may be missing an `else` clause: expected `()`, found `", &self.tys(tt), "`"]);
-                            self.err(sp, "E0317", m);
-                        }
-                        // its `()` is the coercion target's (a closure's
-                        // return, G27: `|x| { if x > 0 {} }`)
-                        // (E0308 when it already isn't: `'b: { if c { break 'b
-                        // 1u8; } }`)
-                        if let Some(t) = target {
-                            if !self.unify(t, p.unit) {
-                                self.mismatch(sp, t, p.unit);
-                            }
-                        }
-                        p.unit
-                    }
-                    Some(x) => {
-                        let et = match target {
-                            Some(t) => self.expr_coerce(x, t),
-                            None => self.expr(x, exp.or(Some(tt))),
-                        };
-                        let tail = self.ast[then].tail;
-                        self.join(x, tail, tt, et, target)
-                    }
-                }
-            }
+            ExprKind::If(..) => self.if_chain(e, exp, coerce_arms),
             ExprKind::Let(..) => {
                 self.err(sp, "", String::from("expected expression, found `let` statement"));
                 self.err_ty()
@@ -1287,6 +1257,64 @@ impl<'a> Ck<'a> {
     }
 
     /// The result type of two branches: either may diverge.
+    /// An `if` and its `else if` chain (G179): one level of the chain at a
+    /// time in a loop, the joins after, innermost first (a recursion per
+    /// `else if` was ~450 B of board stack each).
+    fn if_chain(&mut self, mut e: ExprId, mut exp: Option<TyId>, mut coerce_arms: bool) -> TyId {
+        let p = self.s.p;
+        let mut pend: Vec<(ExprId, Option<ExprId>, TyId, Option<TyId>)> = Vec::new();
+        let mut t = loop {
+            let ExprKind::If(c, then, els) = self.ast[e].kind else { break self.err_ty() };
+            let sp = self.ast[e].sp;
+            let mark = self.locals.len();
+            self.cond(c);
+            let target = if coerce_arms { exp } else { None };
+            let tt = self.block(then, if els.is_some() { exp } else { Some(p.unit) }, target.is_some() || els.is_none());
+            self.truncate_locals(mark);
+            match els {
+                None => {
+                    if tt != p.never && self.sh(tt) != p.unit && !self.unify(tt, p.unit) {
+                        let m = cat(&["`if` may be missing an `else` clause: expected `()`, found `", &self.tys(tt), "`"]);
+                        self.err(sp, "E0317", m);
+                    }
+                    // its `()` is the coercion target's (a closure's
+                    // return, G27: `|x| { if x > 0 {} }`)
+                    // (E0308 when it already isn't: `'b: { if c { break 'b
+                    // 1u8; } }`)
+                    if let Some(t) = target {
+                        if !self.unify(t, p.unit) {
+                            self.mismatch(sp, t, p.unit);
+                        }
+                    }
+                    break p.unit;
+                }
+                Some(x) => {
+                    let tail = self.ast[then].tail;
+                    if let ExprKind::If(..) = self.ast[x].kind {
+                        // as expr_coerce(x, t) or expr(x, ..) would
+                        pend.push((x, tail, tt, target));
+                        (exp, coerce_arms) = match target {
+                            Some(t) => (Some(t), true),
+                            None => (exp.or(Some(tt)), false),
+                        };
+                        e = x;
+                        continue;
+                    }
+                    let et = match target {
+                        Some(t) => self.expr_coerce(x, t),
+                        None => self.expr(x, exp.or(Some(tt))),
+                    };
+                    break self.join(x, tail, tt, et, target);
+                }
+            }
+        };
+        while let Some((x, tail, tt, target)) = pend.pop() {
+            self.t.ty[x.index()] = t;
+            t = self.join(x, tail, tt, t, target);
+        }
+        t
+    }
+
     fn join(&mut self, b: ExprId, a: Option<ExprId>, ta: TyId, tb: TyId, target: Option<TyId>) -> TyId {
         let p = self.s.p;
         if let Some(t) = target {
@@ -1399,18 +1427,14 @@ impl<'a> Ck<'a> {
     /// `shadows`), not a scan of the locals in scope (F's scaling report:
     /// quadratic in a fn's size).
     fn lookup_local(&self, name: Sym) -> Option<VarId> {
-        let h = *self.s.local_head.get(name.index())?;
-        h.checked_sub(1)
+        self.s.local_head.get(name.index() as u32)?.checked_sub(1)
     }
 
     #[inline(never)]
     fn push_local(&mut self, n: Sym, v: VarId) {
-        let (i, h) = (n.index(), &mut self.s.local_head);
-        while h.len() <= i {
-            h.push(0);
-        }
-        self.t.vars[v as usize].shadows = h[i];
-        h[i] = v + 1;
+        let i = n.index() as u32;
+        self.t.vars[v as usize].shadows = self.s.local_head.get(i).unwrap_or(0);
+        self.s.local_head.insert(i, v + 1);
         self.locals.push((n, v));
     }
 
@@ -1418,7 +1442,7 @@ impl<'a> Ck<'a> {
     fn truncate_locals(&mut self, mark: usize) {
         while self.locals.len() > mark {
             let (n, v) = self.locals.pop().unwrap();
-            self.s.local_head[n.index()] = self.t.vars[v as usize].shadows;
+            self.s.local_head.insert(n.index() as u32, self.t.vars[v as usize].shadows);
         }
     }
 
@@ -1791,35 +1815,58 @@ impl<'a> Ck<'a> {
             }
             _ => {
                 // (not an `as` target's hint: G34)
-                let ta = self.expr(a, exp.filter(|&t| Some(t) != self.cast_to));
-                let ta = self.deref_scalar(a, ta);
-                match super::bin_which(op, false) {
-                    Some(w) if self.overloadable(ta) => {
-                        // `a + b`: `<A as Add<B>>::Output`
-                        return match self.op_rhs(b, w, ta) {
-                            Ok(args) => args[1],
-                            Err(tb) => self.op_output(sp, op, w, ta, &[tb]),
-                        };
+                let hint = exp.filter(|&t| Some(t) != self.cast_to);
+                // G179: a left-deep chain (`x + y + z ..`, which the parser
+                // builds in a loop) is typed from its leftmost operand up, in
+                // a loop: a recursion per term was ~450 B of board stack each
+                let mut spine = Vec::new();
+                let mut x = a;
+                while let ExprKind::Binary(o, xa, xb) = self.ast[x].kind {
+                    if matches!(o, AB::And | AB::Or | AB::Eq | AB::Ne | AB::Lt | AB::Le | AB::Gt | AB::Ge) {
+                        break;
                     }
-                    _ => {}
+                    spine.push((x, o, xa, xb));
+                    x = xa;
                 }
-                if matches!(op, AB::Shl | AB::Shr) {
-                    let tb = self.expr(b, None);
-                    let tb = self.deref_scalar(b, tb);
-                    self.need_int(a, ta);
-                    self.need_int(b, tb);
-                    return ta;
+                let mut ta = self.expr(x, hint);
+                while let Some((x, o, xa, xb)) = spine.pop() {
+                    ta = self.arith(x, o, xa, xb, ta);
+                    self.t.ty[x.index()] = ta;
                 }
-                let tb = self.expr(b, Some(ta));
-                let tb = self.deref_scalar(b, tb);
-                if !self.unify(ta, tb) {
-                    self.op_err(sp, op, ta, tb);
-                    return ta;
-                }
-                self.arith_ok(sp, op, ta);
-                ta
+                self.arith(e, op, a, b, ta)
             }
         }
+    }
+
+    /// `a op b` for an arithmetic operator, `a` already typed (`ta`).
+    fn arith(&mut self, e: ExprId, op: AB, a: ExprId, b: ExprId, ta: TyId) -> TyId {
+        let sp = self.ast[e].sp;
+        let ta = self.deref_scalar(a, ta);
+        match super::bin_which(op, false) {
+            Some(w) if self.overloadable(ta) => {
+                // `a + b`: `<A as Add<B>>::Output`
+                return match self.op_rhs(b, w, ta) {
+                    Ok(args) => args[1],
+                    Err(tb) => self.op_output(sp, op, w, ta, &[tb]),
+                };
+            }
+            _ => {}
+        }
+        if matches!(op, AB::Shl | AB::Shr) {
+            let tb = self.expr(b, None);
+            let tb = self.deref_scalar(b, tb);
+            self.need_int(a, ta);
+            self.need_int(b, tb);
+            return ta;
+        }
+        let tb = self.expr(b, Some(ta));
+        let tb = self.deref_scalar(b, tb);
+        if !self.unify(ta, tb) {
+            self.op_err(sp, op, ta, tb);
+            return ta;
+        }
+        self.arith_ok(sp, op, ta);
+        ta
     }
 
     /// Whether an operator on `t` goes through its std::ops trait: an ADT,
@@ -1981,8 +2028,8 @@ impl<'a> Ck<'a> {
     fn impls_for(&mut self, tr: u32, t: TyId, args: &[TyId]) -> Vec<usize> {
         let mut v: Vec<usize> = (0..self.s.impls.len())
             .filter(|&i| {
-                let im = &self.s.impls[i];
-                im.tr == tr && self.may_match(im.self_ty, t) && im.trait_args.iter().zip(args.iter()).all(|(&p, &a)| self.may_match(p, a))
+                // (the head first: a library impl decodes only if it may apply)
+                self.s.impls.tr(i) == tr && self.may_match(self.s.impls.self_ty(i), t) && self.s.impls[i].trait_args.iter().zip(args.iter()).all(|(&p, &a)| self.may_match(p, a))
             })
             .collect();
         // (not one whose bounds fail for a known `t`: a blanket impl
@@ -2006,19 +2053,19 @@ impl<'a> Ck<'a> {
     /// at `&mut Option<{integer}>`; only those shapes: `may_hold` doesn't
     /// know every compiler-known impl, derive(Hash)'s, of an ADT's bound).
     fn blanket_fails(&self, i: usize, t: TyId) -> bool {
-        let im = &self.s.impls[i];
-        let inner = match *self.s.tcx.kind(im.self_ty) {
+        let st = self.s.impls.self_ty(i);
+        let inner = match *self.s.tcx.kind(st) {
             TyKind::Ref(_, x) | TyKind::RawPtr(_, x) => x,
-            _ => im.self_ty,
+            _ => st,
         };
         if !matches!(self.s.tcx.kind(inner), TyKind::Param(_)) {
             return false;
         }
-        let mut binds = alloc::vec![None; im.generics as usize];
-        if !self.may_bind(im.self_ty, t, &mut binds) {
+        let mut binds = alloc::vec![None; self.s.impls.generics(i) as usize];
+        if !self.may_bind(st, t, &mut binds) {
             return false;
         }
-        im.bounds.iter().any(|b| match *self.s.tcx.kind(b.ty) {
+        self.s.impls[i].bounds.iter().any(|b| match *self.s.tcx.kind(b.ty) {
             TyKind::Param(p) => binds.get(p as usize).copied().flatten().is_some_and(|x| !is_var(self.sh(x)) && !self.may_hold(b.tr, x, 2)),
             _ => false,
         })
@@ -2035,9 +2082,12 @@ impl<'a> Ck<'a> {
         if builtin || self.env.iter().any(|e| e.tr == tr) {
             return true;
         }
-        s.impls.iter().any(|j| {
-            let mut binds = alloc::vec![None; j.generics as usize];
-            j.tr == tr && self.may_bind(j.self_ty, t, &mut binds) && (depth == 0 || j.bounds.iter().all(|b| match *s.tcx.kind(b.ty) {
+        (0..s.impls.len()).any(|j| {
+            if s.impls.tr(j) != tr {
+                return false;
+            }
+            let mut binds = alloc::vec![None; s.impls.generics(j) as usize];
+            self.may_bind(s.impls.self_ty(j), t, &mut binds) && (depth == 0 || s.impls[j].bounds.iter().all(|b| match *s.tcx.kind(b.ty) {
                 TyKind::Param(q) => binds.get(q as usize).copied().flatten().is_none_or(|bt| self.may_hold(b.tr, bt, depth - 1)),
                 _ => true,
             }))
@@ -2069,14 +2119,17 @@ impl<'a> Ck<'a> {
         if hits.len() < 2 {
             return hits;
         }
-        let saved = self.inf.clone();
+        // each impl tried, then its bindings undone (no copy of the
+        // body's variables per try)
+        let saved = self.inf.snapshot();
         let mut out = Vec::new();
         for i in hits {
             if self.impl_at(i, t, args).2 {
                 out.push(i);
             }
-            self.inf = saved.clone();
+            self.inf.rollback(saved);
         }
+        self.inf.release();
         out
     }
 
@@ -2702,7 +2755,7 @@ impl<'a> Ck<'a> {
 
     /// Whether some impl of `tr`, or a bound, may be for `t`.
     fn has_impl_of(&self, tr: u32, t: TyId) -> bool {
-        self.env.iter().any(|b| b.ty == t && b.tr == tr) || self.s.impls.iter().any(|im| im.tr == tr && self.may_match(im.self_ty, t))
+        self.env.iter().any(|b| b.ty == t && b.tr == tr) || (0..self.s.impls.len()).any(|i| self.s.impls.tr(i) == tr && self.may_match(self.s.impls.self_ty(i), t))
     }
 
     /// `e` (a place) is used mutably, and so are the places it is made of
@@ -4335,7 +4388,7 @@ impl<'a> Ck<'a> {
                             // G193: a blanket impl (`impl<T, U: From<T>>
                             // Into<U> for T`): its where-clauses decide
                             // (`Option<u32>: From<{integer}>` gives u32)
-                            if matches!(self.s.tcx.kind(self.s.impls[i].self_ty), TyKind::Param(_)) {
+                            if matches!(self.s.tcx.kind(self.s.impls.self_ty(i)), TyKind::Param(_)) {
                                 tried[k] = true;
                                 self.impl_bounds_at(i, &iv, &mut list, &mut tried);
                             }
@@ -4565,7 +4618,7 @@ impl<'a> Ck<'a> {
             let known_st = (!self.inf.has_vars(&self.s.tcx, st)).then(|| self.inf.resolve(&mut self.s.tcx, st, st));
             let mut hit = false;
             for k in 0..self.s.impls.len() {
-                if self.s.impls[k].tr != tr || !self.may_match(self.s.impls[k].self_ty, st) {
+                if self.s.impls.tr(k) != tr || !self.may_match(self.s.impls.self_ty(k), st) {
                     continue;
                 }
                 // (or an inferred one's: G121, a trait's `as_ref` beside

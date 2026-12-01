@@ -35,16 +35,74 @@ impl StdInfos {
     }
 }
 
-impl LazyInfos for StdInfos {
-    fn load(&self, off: u32, len: u32) -> FnInfo {
-        // the record with its length first
+impl LazyScopes for StdInfos {
+    fn load(&self, off: u32, len: u32, k: u32) -> Names {
+        // the group's scopes: each a head, then its names with the length first
         let rec = self.recs.read(off, len).unwrap_or_default();
         let n = rec.len() as u32;
         let mut d = De { rd: Win::of(rec), m: &self.m, err: None };
+        for _ in 0..k {
+            let _ = (d.opt(), d.u());
+            let l = d.u();
+            d.rd.skip(l as usize);
+        }
+        let _ = (d.opt(), d.u());
+        let l = d.u();
+        let at = d.rd.at();
+        let k = d.n();
+        let names = (0..k).map(|_| (d.sym(), if d.b() { Ns::Value } else { Ns::Type }, d.def())).collect();
+        if d.err.is_some() || n != len || at.checked_add(l) != Some(d.rd.at()) || d.rd.at() > n {
+            self.failed.set(true);
+        }
+        names
+    }
+    fn failed(&self) -> bool {
+        self.failed.get()
+    }
+}
+
+impl LazyImpls for StdInfos {
+    fn load(&self, off: u32, len: u32, k: u32) -> ImplInfo {
+        // the group's impls: each a head, then its rest with the length first
+        let rec = self.recs.read(off, len).unwrap_or_default();
+        let n = rec.len() as u32;
+        let mut d = De { rd: Win::of(rec), m: &self.m, err: None };
+        for _ in 0..k {
+            let _ = (d.u(), d.u(), d.u());
+            let l = d.u();
+            d.rd.skip(l as usize);
+        }
+        let (tr, self_ty, generics) = (d.u(), d.ty(), d.u());
+        let l = d.u();
+        let at = d.rd.at();
+        let (trait_args, copy_params, bounds) = (d.tys(), d.u64(), d.bounds());
+        let k = d.n();
+        let methods = (0..k).map(|_| d.opt().map(FnId)).collect();
+        let file = d.file();
+        if d.err.is_some() || n != len || at.checked_add(l) != Some(d.rd.at()) || d.rd.at() > n {
+            self.failed.set(true);
+        }
+        ImplInfo { tr, trait_args, self_ty, generics, copy_params, bounds, methods, file, sp: Sp::default() }
+    }
+    fn failed(&self) -> bool {
+        self.failed.get()
+    }
+}
+
+impl LazyInfos for StdInfos {
+    fn load(&self, off: u32, len: u32, k: u32) -> FnInfo {
+        // the group's records, each with its length first: past k of them
+        let rec = self.recs.read(off, len).unwrap_or_default();
+        let n = rec.len() as u32;
+        let mut d = De { rd: Win::of(rec), m: &self.m, err: None };
+        for _ in 0..k {
+            let l = d.u();
+            d.rd.skip(l as usize);
+        }
         let l = d.u();
         let at = d.rd.at();
         let f = d.fninfo();
-        if d.err.is_some() || n != len || at.checked_add(l) != Some(n) {
+        if d.err.is_some() || n != len || at.checked_add(l).is_none_or(|e| e > n) {
             // the placeholder: sema reports the failure (`Infos::load_failed`)
             self.failed.set(true);
         }
@@ -57,6 +115,43 @@ impl LazyInfos for StdInfos {
 
 // ----------------------------------------------------------------------
 // writing (host only: `-Z build-std`)
+
+#[cfg(not(feature = "board"))]
+impl Sema {
+    /// The types the readers of std.rmeta (`bytes`) ask for, by the
+    /// writer's id: the file imported as a crate's compile imports it, its
+    /// Remap recording, then every fn record, FnInfo, data item and body
+    /// decoded. `-Z build-std` writes the others dead (T1).
+    pub fn std_tys_used(bytes: Vec<u8>) -> R<Vec<bool>> {
+        let mut lib = crate::meta::StdLib::open(bytes)?;
+        lib.record();
+        let mut s = Sema::new(Options::new(crate::syntax::token::Edition::E2021), crate::syntax::intern::Interner::new());
+        let recs = lib.sema_records();
+        lib.import(&mut s.tcx, &mut s.sy)?;
+        s.fninfo.attach(alloc::rc::Rc::new(StdInfos::new(recs.clone(), lib.remap.clone())));
+        s.impls.attach(alloc::rc::Rc::new(StdInfos::new(recs.clone(), lib.remap.clone())));
+        s.scopes.attach(alloc::rc::Rc::new(StdInfos::new(recs.clone(), lib.remap.clone())));
+        s.import_std_from(Win::over(&recs, recs.len()), &lib.remap)?;
+        for i in 0..s.impls.len() {
+            let _ = &s.impls[i];
+        }
+        for i in 0..s.scopes.len() {
+            let _ = s.scopes.names(ScopeId(i as u32));
+        }
+        for i in 0..s.tcx.fns.len() {
+            let _ = &s.tcx.fns[i];
+            let _ = s.fninfo.get(i);
+            lib.body(FnId(i as u32))?;
+        }
+        for i in 0..s.tcx.data.len() {
+            let _ = &s.tcx.data[i];
+        }
+        if s.tcx.fns.load_failed() || s.tcx.data.load_failed() || s.fninfo.load_failed() || s.impls.load_failed() || s.scopes.load_failed() {
+            return Err(Error::Corrupt);
+        }
+        Ok(lib.remap.touched.as_ref().map(|t| t.borrow().clone()).unwrap_or_default())
+    }
+}
 
 #[cfg(not(feature = "board"))]
 struct En(Vec<u8>);
@@ -160,16 +255,23 @@ impl Sema {
     /// build of std (`Options::lib`, `all_std`).
     pub fn encode_std(&self) -> Vec<u8> {
         let mut e = En(Vec::new());
+        // each scope's parent and module (eager: `Scopes`), then its
+        // names with their length first (decoded on demand)
         e.n(self.scopes.len());
-        for s in &self.scopes {
-            e.opt(s.parent.map(|p| p.0));
-            e.u(s.module.0 as u64);
-            e.n(s.names.len());
-            for &(n, ns, d) in &s.names {
-                e.u(n.index() as u64);
-                e.u((ns == Ns::Value) as u64);
-                e.def(d);
+        for i in 0..self.scopes.len() {
+            let s = ScopeId(i as u32);
+            e.opt(self.scopes.parent(s).map(|p| p.0));
+            e.u(self.scopes.module(s).0 as u64);
+            let mut r = En(Vec::new());
+            let names = self.scopes.names(s);
+            r.n(names.len());
+            for &(n, ns, d) in names {
+                r.u(n.index() as u64);
+                r.u((ns == Ns::Value) as u64);
+                r.def(d);
             }
+            e.n(r.0.len());
+            e.0.extend_from_slice(&r.0);
         }
         e.n(self.mods.len());
         for m in &self.mods {
@@ -287,22 +389,28 @@ impl Sema {
             e.u(t.own_assoc as u64);
             e.u(t.file.0 as u64);
         }
+        // each impl's head (eager: `Impls`), then the rest with its length
+        // first (decoded on demand: `StdInfos` as `LazyImpls`)
         e.n(self.impls.len());
-        for im in &self.impls {
+        for im in self.impls.iter() {
             e.u(im.tr as u64);
-            e.tys(&im.trait_args);
             e.u(im.self_ty.0 as u64);
             e.u(im.generics as u64);
-            e.u(im.copy_params);
-            e.bounds(&im.bounds);
-            e.n(im.methods.len());
+            let mut r = En(Vec::new());
+            r.tys(&im.trait_args);
+            r.u(im.copy_params);
+            r.bounds(&im.bounds);
+            r.n(im.methods.len());
             for m in &im.methods {
-                e.opt(m.map(|f| f.0));
+                r.opt(m.map(|f| f.0));
             }
-            e.u(im.file.0 as u64);
+            r.u(im.file.0 as u64);
+            e.n(r.0.len());
+            e.0.extend_from_slice(&r.0);
         }
-        e.n(self.trait_decls.0.len());
-        for &(t, i) in &self.trait_decls.0 {
+        let decls = self.trait_decls.dense();
+        e.n(decls.len());
+        for &(t, i) in &decls {
             e.u(t as u64);
             e.u(i as u64);
         }
@@ -669,13 +777,17 @@ impl Sema {
         }
         let mut d = De { rd: w, m, err: None };
         let n = d.n();
-        for _ in 0..n {
-            let parent = d.opt().map(ScopeId);
-            let module = ModId(d.u());
-            let k = d.n();
-            let names = (0..k).map(|_| (d.sym(), if d.b() { Ns::Value } else { Ns::Type }, d.def())).collect();
-            self.scopes.push(Scope { parent, module, names });
+        let (mut heads, mut ix) = (Vec::with_capacity(n), Vec::with_capacity(n / INFO_GROUP + 2));
+        for i in 0..n {
+            if i % INFO_GROUP == 0 {
+                ix.push(d.rd.at());
+            }
+            heads.push((d.opt().map(ScopeId), ModId(d.u())));
+            let len = d.u();
+            d.rd.skip(len as usize);
         }
+        ix.push(d.rd.at());
+        self.scopes.set_lib(heads, ix);
         let n = d.n();
         for _ in 0..n {
             let scope = ScopeId(d.u());
@@ -692,13 +804,15 @@ impl Sema {
         }
         let n = d.n();
         // each record's start (its length's), then the end: 4 B a fn
-        let mut ix = Vec::with_capacity(n + 1);
+        let mut ix = Vec::with_capacity(n / INFO_GROUP + 2);
         // std's synthesized fns (built, in libstd.a) are found, not
         // rebuilt (drop glue: through `tcx.drop_glue`, F's), and its
         // FnCall impls: from each record's head
         for i in 0..n {
             // the record's head (its source), then past the rest
-            ix.push(d.rd.at());
+            if i % INFO_GROUP == 0 {
+                ix.push(d.rd.at());
+            }
             let len = d.u();
             let at = d.rd.at();
             let src = d.src();
@@ -715,7 +829,7 @@ impl Sema {
             }
         }
         ix.push(d.rd.at());
-        self.fninfo.set_lib(ix);
+        self.fninfo.set_lib(n as u32, ix);
         let n = d.n();
         for _ in 0..n {
             let bits = d.u();
@@ -762,15 +876,19 @@ impl Sema {
             self.traits.push(TraitInfo { name, generics, items, supers, fmt, self_defaults, declared, assoc, own_assoc, file, sp: Sp::default() });
         }
         let n = d.n();
-        for _ in 0..n {
-            let (tr, trait_args, self_ty, generics, copy_params, bounds) = (d.u(), d.tys(), d.ty(), d.u(), d.u64(), d.bounds());
-            let k = d.n();
-            let methods = (0..k).map(|_| d.opt().map(FnId)).collect();
-            let file = d.file();
-            self.impls.push(ImplInfo { tr, trait_args, self_ty, generics, copy_params, bounds, methods, file, sp: Sp::default() });
+        let (mut heads, mut ix) = (Vec::with_capacity(n), Vec::with_capacity(n / INFO_GROUP + 2));
+        for i in 0..n {
+            if i % INFO_GROUP == 0 {
+                ix.push(d.rd.at());
+            }
+            heads.push((d.u(), d.ty(), d.u()));
+            let len = d.u();
+            d.rd.skip(len as usize);
         }
+        ix.push(d.rd.at());
+        self.impls.set_lib(heads, ix);
         let n = d.n();
-        self.trait_decls.0 = (0..n).map(|_| (d.u(), d.u())).collect();
+        self.trait_decls.set_dense((0..n).map(|_| (d.u(), d.u())).collect());
         self.set_lang_ids(core::array::from_fn(|_| d.opt()));
         self.prelude = ScopeId(d.u());
         self.fmt_result = d.ty();

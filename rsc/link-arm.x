@@ -1,6 +1,8 @@
 /* rsc as an ATRANS v3 program on native RP2350 Linux (docs/atrans.md), as
  * claude-remote/link-arm.x: a static executable in two windows.
- *   data window 0x11000000: the stack (128 KiB, plan 4.3) below the ELF
+ *   data window 0x11000000: the stack (64 KiB: rsc used at most 44 KiB on
+ *     any test program, armrun -atrans, and the parser's MAX_DEPTH keeps
+ *     nesting within it) below the ELF
  *     headers, .data and .bss; the heap (mmap) after them at run time
  *   text window 0x11C00000: code and constants, read-only, shared by every
  *     process running the binary (budget 768 KiB, plan 6.1)
@@ -13,7 +15,7 @@ PHDRS {
   text PT_LOAD FLAGS(5);
 }
 SECTIONS {
-  . = 0x11020000 + SIZEOF_HEADERS;
+  . = 0x11010000 + SIZEOF_HEADERS;
   .data : { *(.data .data.*) } :data
   .bss (NOLOAD) : ALIGN(16) { *(.bss .bss.* COMMON) } :data
   . = 0x11C00000;

@@ -12,7 +12,7 @@ use super::clone::Clone;
 use super::cmp::{Eq, PartialEq};
 use super::ops::{Deref, DerefMut, Index, IndexMut};
 use super::default::Default;
-use super::intrinsics::{forget, is_copy};
+use super::intrinsics::{forget, is_copy, needs_drop};
 use super::fmt;
 use super::iter::{slice_range, DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator, RangeBounds};
 use super::slice::{byte_add, end_of, eq_by, items_between, Iter, IterMut, SliceExt, SliceIndex};
@@ -191,8 +191,11 @@ impl<T> Vec<T> {
             return;
         }
         self.len = len;
-        for i in len..old {
-            drop(unsafe { ptr_read(self.at(i) as *const T) });
+        // (no loop for a T whose drop does nothing)
+        if needs_drop::<T>() {
+            for i in len..old {
+                drop(unsafe { ptr_read(self.at(i) as *const T) });
+            }
         }
     }
 
@@ -509,6 +512,20 @@ impl<'a, T: PartialEq<U>, U, const N: usize> PartialEq<&'a [U; N]> for Vec<T> {
     }
 }
 
+// G197 (G76 tier 2): `v == &s[..]`, `&s[..] == v` (typeck's side is S's
+// G76-S)
+impl<'a, T: PartialEq<U>, U> PartialEq<&'a [U]> for Vec<T> {
+    fn eq(&self, other: &&'a [U]) -> bool {
+        eq_by(self.as_slice(), *other)
+    }
+}
+
+impl<'a, T: PartialEq<U>, U> PartialEq<Vec<U>> for &'a [T] {
+    fn eq(&self, other: &Vec<U>) -> bool {
+        eq_by(*self, other.as_slice())
+    }
+}
+
 /// `Vec<T>`'s owning iterator: the buffer, and the items not yet taken as
 /// a (ptr, end) pair, as slice::Iter's (for a zero-sized T, `end` counts
 /// them in bytes). Dropping it drops those, front to back, then frees the
@@ -580,8 +597,10 @@ impl<T> ExactSizeIterator for IntoIter<T> {}
 
 impl<T> Drop for IntoIter<T> {
     fn drop(&mut self) {
-        while let Some(x) = self.next() {
-            drop(x);
+        if needs_drop::<T>() {
+            while let Some(x) = self.next() {
+                drop(x);
+            }
         }
         unsafe { rs_dealloc(self.buf as *mut u8, self.cap * size_of::<T>(), align_of::<T>()) }
     }

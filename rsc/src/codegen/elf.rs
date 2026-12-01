@@ -311,9 +311,14 @@ impl<T: TextStore> Obj<T> {
         off
     }
 
-    /// The object in memory.
+    /// The object in memory, in one allocation of its exact size: a Vec
+    /// grown by doubling held both copies, and on the board its last one
+    /// (164 KiB for std_btree's 110 KB object) was mapped above the ATRANS
+    /// block's top as codegen ended, growing the block (G198).
     pub fn to_vec(&mut self) -> Vec<u8> {
-        let mut v = Vec::new();
+        let mut n = 0;
+        self.write(&mut |b: &[u8]| n += b.len());
+        let mut v = Vec::with_capacity(n);
         self.write(&mut |b: &[u8]| v.extend_from_slice(b));
         v
     }

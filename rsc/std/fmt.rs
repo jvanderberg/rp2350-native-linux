@@ -503,3 +503,19 @@ impl Display for super::convert::Infallible {
         match *self {}
     }
 }
+
+/// G197 (G76 tier 2): core's array/equality.rs, the slice side:
+/// `v[1..] == [2, 3]`, `&v[..2] == [1, 2]`. (`[T; N] == [U; N]` at T == U
+/// is the compiler's; `&[T] == &[T; N]` is typeck's unsizing.) Here, not in
+/// slice.rs: the host build's PartialEq is core's (E0117 there).
+impl<T: super::cmp::PartialEq<U>, U, const N: usize> super::cmp::PartialEq<[U; N]> for [T] {
+    fn eq(&self, other: &[U; N]) -> bool {
+        super::slice::eq_by(self, other)
+    }
+}
+
+impl<'a, T: super::cmp::PartialEq<U>, U, const N: usize> super::cmp::PartialEq<[U; N]> for &'a [T] {
+    fn eq(&self, other: &[U; N]) -> bool {
+        super::slice::eq_by(*self, other)
+    }
+}

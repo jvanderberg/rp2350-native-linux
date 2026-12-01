@@ -2,9 +2,9 @@ probe	rank	class	detail	errors
 advanced/extern_c	4	works		
 advanced/never_type	3	works		
 advanced/raw_ptr	4	works		
-advanced/static_mut	4	reject-c	error: `static mut` is not supported in rsc	4:1: error: `static mut` is not supported in rsc
+advanced/static_mut	4	works		
 advanced/union	4	reject-c	error: a union is not supported in rsc	4:1: error: a union is not supported in rsc
-advanced/unsafe_fn	4	reject-l	error: this part of the standard library is not supported in rsc	10:15: error: this part of the standard library is not supported in rsc | 10:55: error: this part of the standard library is not supported in rsc
+advanced/unsafe_fn	4	works		
 basics/array_by_value	2	reject-l	error[E0599]: no method named `map` found for `[_; 3]` in the current scope	8:24: error[E0599]: no method named `map` found for `[_; 3]` in the current scope
 basics/arrays	1	works		
 basics/blocks	1	works		
@@ -43,10 +43,10 @@ closures/vec_box_fn	3	works
 coll/binaryheap	3	works		
 coll/btree_range	3	works		
 coll/btreemap	2	works		
-coll/btreeset	3	reject-l	error[E0277]: the trait bound `[i32; 3]: Into<BTreeSet<i32>>` is not satisfied	11:28: error[E0277]: the trait bound `[i32; 3]: Into<BTreeSet<i32>>` is not satisfied
-coll/from_array	3	reject-l	error[E0277]: the trait bound `VecDeque<i32>: From<[i32; 2]>` is not satisfied	8:17: error[E0277]: the trait bound `VecDeque<i32>: From<[i32; 2]>` is not satisfied
-coll/linkedlist	4	reject-l	error: this part of the standard library is not supported in rsc	4:23: error: this part of the standard library is not supported in rsc
-coll/vecdeque	2	reject-l	error[E0277]: the trait bound `VecDeque<(usize, usize)>: From<[(usize, usize); 1]>` is not satisfied	13:19: error[E0277]: the trait bound `VecDeque<(usize, usize)>: From<[(usize, usize); 1]>` is not satisfied
+coll/btreeset	3	works		
+coll/from_array	3	works		
+coll/linkedlist	4	works		
+coll/vecdeque	2	works		
 control/early_return	2	works		
 control/for_range	1	works		
 control/for_step	2	works		
@@ -70,7 +70,7 @@ errors/box_dyn_from	2	works
 errors/custom_error	2	works		
 errors/div_zero	2	works		
 errors/downcast	4	reject-l	error[E0599]: no method named `is` found for `Box<dyn Error>` in the current scope	9:25: error[E0599]: no method named `is` found for `Box<dyn Error>` in the current scope | 9:50: error[E0599]: no method named `downcast_ref` found for `Box<dyn Error>` in the current scope | 10:24: error[E0599]: no method named `downcast_ref` found for `Box<dyn Error>` in the current scope
-errors/err_question_stmt	3	reject-c	error[E0282]: type annotations needed	5:17: error[E0282]: type annotations needed | 10:17: error[E0282]: type annotations needed
+errors/err_question_stmt	3	works		
 errors/error_chain	3	works		
 errors/error_enum_from	2	works		
 errors/error_trait	2	works		
@@ -109,7 +109,7 @@ fmt/width_align	2	works
 fmt/width_arg	3	works		
 fmt/write_string	2	works		
 fmt/zero_pad	2	works		
-hash/array_key	3	reject-l	error[E0277]: the trait bound `[i32; 2]: Hash` is not satisfied	7:41: error[E0277]: the trait bound `[i32; 2]: Hash` is not satisfied | 9:6: error[E0277]: the trait bound `[u8; 3]: Hash` is not satisfied | 10:6: error[E0277]: the trait bound `[u8; 3]: Hash` is not satisfied | 11:37: error[E0277]: the trait bound `[u8; 3]: Hash` is not satisfied
+hash/array_key	3	works		
 hash/entry_count	1	works		
 hash/entry_more	2	works		
 hash/from_array	2	works		
@@ -164,7 +164,7 @@ iter/iter_ref_sum	2	works
 iter/last_nth	3	works		
 iter/map_collect	1	works		
 iter/max_by_key	2	works		
-iter/partition_unzip	3	reject-l	error[E0599]: no method named `partition` found for `Iter<_>` in the current scope	6:54: error[E0599]: no method named `partition` found for `Iter<_>` in the current scope | 6:65: error[E0308]: mismatched types: expected `_`, found a reference | 6:70: error[E0425]: cannot find value `x` in this scope | 9:66: error[E0599]: no method named `unzip` found for `IntoIter<_>` in the current scope
+iter/partition_unzip	3	works		
 iter/peekable	3	works		
 iter/range_map	1	works		
 iter/rev_skip_take	2	works		
@@ -178,7 +178,7 @@ macros/recursive	4	design	macro_rules (out of scope; decided 2026-11-29): error:
 macros/repetition	3	design	macro_rules (out of scope; decided 2026-11-29): error: a macro definition or item macro is not supported in rsc	5:1: error: a macro definition or item macro is not supported in rsc | 14:1: error: a macro definition or item macro is not supported in rsc
 macros/simple	3	design	macro_rules (out of scope; decided 2026-11-29): error: a macro definition or item macro is not supported in rsc	5:1: error: a macro definition or item macro is not supported in rsc
 modules/attributes	2	works		
-modules/cfg_macro	3	reject-c	error: the macro `cfg!` is not supported in rsc	14:20: error: the macro `cfg!` is not supported in rsc | 14:47: error: the macro `cfg!` is not supported in rsc | 15:8: error: the macro `cfg!` is not supported in rsc
+modules/cfg_macro	3	works		
 modules/inline_mod	2	works		
 modules/mod_file	2	works		
 modules/pub_crate	3	works		
@@ -208,7 +208,7 @@ num/pow2	3	works
 num/powf_trig	2	works		
 num/rem_euclid	2	works		
 num/to_bytes	4	works		
-num/wrapping_types	3	reject-l	error: this part of the standard library is not supported in rsc	4:15: error: this part of the standard library is not supported in rsc
+num/wrapping_types	3	works		
 optres/is_some_ok	1	works		
 optres/option_cmp	3	works		
 optres/option_combine	2	works		
@@ -217,7 +217,7 @@ optres/option_map	1	works
 optres/option_more	2	works		
 optres/question_option	3	works		
 optres/result_map	2	works		
-optres/result_more	2	reject-l	error[E0599]: no method named `is_ok_and` found for `Result<i32, String>` in the current scope	10:33: error[E0599]: no method named `is_ok_and` found for `Result<i32, String>` in the current scope | 10:57: error[E0599]: no method named `is_err_and` found for `Result<i32, String>` in the current scope
+optres/result_more	2	works		
 optres/unwrap_or	1	works		
 own/array_slices	1	works		
 own/copy_types	1	works		
@@ -272,7 +272,7 @@ str/case	2	works
 str/char_arith	2	works		
 str/char_indices	2	works		
 str/char_methods	2	works		
-str/char_to_string	3	reject-c	error[E0308]: mismatched types: expected `&str`, found `char`	7:26: error[E0308]: mismatched types: expected `&str`, found `char`
+str/char_to_string	3	works		
 str/chars	1	works		
 str/compare	1	works		
 str/cow	4	reject-l	error: this part of the standard library is not supported in rsc	4:18: error: this part of the standard library is not supported in rsc | 5:26: error[E0412]: cannot find type `Cow` in this scope
@@ -281,15 +281,15 @@ str/from_chars	2	works
 str/join	1	works		
 str/len_empty	1	works		
 str/lines	1	works		
-str/matches_count	3	reject-l	error[E0599]: no method named `split_terminator` found for `&str` in the current scope	7:33: error[E0599]: no method named `split_terminator` found for `&str` in the current scope | 9:35: error[E0599]: no method named `match_indices` found for `&str` in the current scope
+str/matches_count	3	works		
 str/parse	1	works		
 str/repeat	3	works		
-str/replace	2	reject-l	error[E0599]: no method named `replacen` found for `&str` in the current scope	7:22: error[E0599]: no method named `replacen` found for `&str` in the current scope
+str/replace	2	works		
 str/rev_collect	2	works		
 str/search	1	works		
 str/split_ws	1	works		
 str/split	1	works		
-str/splitn_once	2	reject-l	error[E0599]: no method named `rsplit_once` found for `&str` in the current scope	10:48: error[E0599]: no method named `rsplit_once` found for `&str` in the current scope
+str/splitn_once	2	works		
 str/string_build	1	works		
 str/string_concat	1	works		
 str/string_mut	2	works		
@@ -305,7 +305,7 @@ structs/nested	1	works
 structs/tuple_struct	2	works		
 structs/unit_struct	3	works		
 structs/update_syntax	2	works		
-traits/as_ref	3	reject-l	error[E0277]: the trait bound `[i32; 2]: AsRef<[i32]>` is not satisfied	10:42: error[E0277]: the trait bound `[i32; 2]: AsRef<[i32]>` is not satisfied
+traits/as_ref	3	works		
 traits/assoc_const	3	works		
 traits/assoc_type	2	works		
 traits/blanket_impl	3	works		
@@ -329,50 +329,50 @@ traits/impl_deref	3	works
 traits/impl_display_generic	2	works		
 traits/impl_drop	2	works		
 traits/impl_for_array	3	works		
-traits/impl_for_dyn	3	reject-c	error: this use of a `dyn` is not supported in rsc	8:1: error: this use of a `dyn` is not supported in rsc | 12:1: error: this use of a `dyn` is not supported in rsc
+traits/impl_for_dyn	3	works		
 traits/impl_on_vec	2	works		
 traits/impl_ord	2	works		
 traits/impl_partialeq	2	works		
 traits/impl_trait_arg	2	works		
-traits/inherent_dyn	4	design	inherent impls on dyn (dyn draft 3.4.1, until revisited): error[E0116]: cannot define inherent `impl` for `dyn Animal`	8:1: error[E0116]: cannot define inherent `impl` for `dyn Animal`
+traits/inherent_dyn	4	design	inherent impls on dyn (dyn draft 3.4.1, until revisited): error: an inherent `impl` for a `dyn` is not supported in rsc	8:1: error: an inherent `impl` for a `dyn` is not supported in rsc
 traits/multi_bounds	2	works		
 traits/newtype	3	works		
 traits/op_add	2	works		
 traits/op_more	3	works		
-traits/phantom	4	reject-l	error: this part of the standard library is not supported in rsc	4:10: error: this part of the standard library is not supported in rsc | 10:34: error[E0412]: cannot find type `PhantomData` in this scope
-traits/qualified_path	4	reject-c	error: a qualified path is not supported in rsc	18:28: error: a qualified path is not supported in rsc
+traits/phantom	4	works		
+traits/qualified_path	4	works		
 traits/ret_impl_iter	2	works		
 traits/static_method	2	works		
-traits/std_from	2	reject-l	error[E0277]: the trait bound `char: Into<String>` is not satisfied	10:21: error[E0277]: the trait bound `char: Into<String>` is not satisfied | 11:22: error[E0277]: the trait bound `&str: Into<Vec<u8>>` is not satisfied | 12:23: error[E0277]: the trait bound `&str: Into<Box<str>>` is not satisfied | 13:26: error[E0277]: the trait bound `i32: Into<Option<i32>>` is not satisfied
+traits/std_from	2	reject-l	error[E0277]: the trait bound `&str: Into<Box<str>>` is not satisfied	12:23: error[E0277]: the trait bound `&str: Into<Box<str>>` is not satisfied
 traits/supertrait	3	works		
 traits/trait_impl	1	works		
 traits/try_from	2	works		
 traits/turbofish	2	works		
 vec/basics	1	works		
 vec/binary_search	3	works		
-vec/capacity	3	reject-l	error[E0599]: no method named `shrink_to_fit` found for `Vec<i32>` in the current scope	11:7: error[E0599]: no method named `shrink_to_fit` found for `Vec<i32>` in the current scope
-vec/concat_arrays	3	reject-l	error[E0277]: the trait bound `[[i32; 2]]: SliceConcatExt<Vec<i32>>` is not satisfied	6:26: error[E0277]: the trait bound `[[i32; 2]]: SliceConcatExt<Vec<i32>>` is not satisfied
+vec/capacity	3	works		
+vec/concat_arrays	3	works		
 vec/concat_join	2	works		
 vec/contains	1	works		
 vec/debug_print	1	works		
 vec/dedup_retain	2	works		
 vec/drain	3	works		
-vec/eq_array	2	reject-c	error[E0308]: mismatched types: expected `&[_]`, found `Vec<_>`	6:60: error[E0308]: mismatched types: expected `&[_]`, found `Vec<_>` | 6:74: error[E0308]: mismatched types: expected `&[_]`, found `[_; 2]` | 11:24: error[E0308]: mismatched types: expected `[_]`, found `[_; 2]`
-vec/extend	2	reject-l	error[E0277]: the trait bound `Iter<i32>: IntoIterator<i32, Iter<i32>>` is not satisfied	8:5: error[E0277]: the trait bound `Iter<i32>: IntoIterator<i32, Iter<i32>>` is not satisfied
+vec/eq_array	2	works		
+vec/extend	2	works		
 vec/fill	3	works		
 vec/from_array	2	reject-l	error[E0277]: the trait bound `Box<[u8]>: From<[u8; 2]>` is not satisfied	7:24: error[E0277]: the trait bound `Box<[u8]>: From<[u8; 2]>` is not satisfied
 vec/get	1	works		
-vec/iter_pos	2	reject-l	error[E0599]: no method named `rposition` found for `Iter<_>` in the current scope	6:68: error[E0599]: no method named `rposition` found for `Iter<_>` in the current scope | 6:79: error[E0308]: mismatched types: expected `_`, found a reference | 6:83: error[E0425]: cannot find value `x` in this scope
+vec/iter_pos	2	works		
 vec/iterate	1	works		
 vec/max_min	2	works		
 vec/modify	2	works		
 vec/repeat_init	1	works		
-vec/rotate	3	reject-l	error[E0599]: no method named `rotate_left` found for `Vec<_>` in the current scope	6:7: error[E0599]: no method named `rotate_left` found for `Vec<_>` in the current scope | 8:7: error[E0599]: no method named `rotate_right` found for `Vec<_>` in the current scope
+vec/rotate	3	works		
 vec/slice_to_array	2	works		
 vec/sort_by	1	works		
 vec/sort_float	2	works		
 vec/sort	1	works		
-vec/splice_dedup_key	4	reject-l	error[E0599]: no method named `splice` found for `Vec<_>` in the current scope	9:31: error[E0599]: no method named `splice` found for `Vec<_>` in the current scope
+vec/splice_dedup_key	4	works		
 vec/split_at	2	works		
 vec/swap	2	works		
 vec/to_vec_clone	2	works		
