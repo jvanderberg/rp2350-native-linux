@@ -1,0 +1,20 @@
+[1, 2, 3] 3
+Some(1) [2, 3]
+Some(20) Some(4) [20, 4] true
+[20, 4, 5, 6, 7] 0 true
+[6, 5, 4, 3, 19] true
+None None
+None
+[]
+[
+    "a",
+]
+37
+true
+drop 0
+drop 0
+drop 1
+drop 2
+end
+drop 1
+drop 2

@@ -8,6 +8,7 @@ use super::result::Result::{self, Err, Ok};
 use super::default::Default;
 use super::ops::{Deref, DerefMut};
 use super::clone::Clone;
+use super::convert::From;
 use super::iter::{DoubleEndedIterator, ExactSizeIterator, FromIterator, IntoIterator, Iterator};
 use self::Option::{None, Some};
 
@@ -423,5 +424,12 @@ impl<'a, A, I: Iterator<Item = Option<A>>> Iterator for OptionShunt<'a, I> {
             return (0, Some(0));
         }
         (0, self.iter.size_hint().1)
+    }
+}
+
+/// G162: core's (`let o: Option<i32> = 4.into()`).
+impl<T> From<T> for Option<T> {
+    fn from(val: T) -> Option<T> {
+        Some(val)
     }
 }

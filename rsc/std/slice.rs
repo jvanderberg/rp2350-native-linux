@@ -87,6 +87,30 @@ pub trait SliceExt<T> {
         }
     }
 
+    /// G166: core's (its assert's text); three reversals in place of its
+    /// ptr_rotate, the same result (elements are only moved).
+    fn rotate_left(&mut self, mid: usize) {
+        let s = self.__rsc_m();
+        if mid > s.len() {
+            panic!("assertion failed: mid <= self.len()");
+        }
+        SliceExt::reverse(&mut s[..mid]);
+        SliceExt::reverse(&mut s[mid..]);
+        SliceExt::reverse(s);
+    }
+
+    /// G166: core's, as rotate_left by `len - k`.
+    fn rotate_right(&mut self, k: usize) {
+        let s = self.__rsc_m();
+        if k > s.len() {
+            panic!("assertion failed: k <= self.len()");
+        }
+        let mid = s.len() - k;
+        SliceExt::reverse(&mut s[..mid]);
+        SliceExt::reverse(&mut s[mid..]);
+        SliceExt::reverse(s);
+    }
+
     #[track_caller]
     fn split_at(&self, mid: usize) -> (&[T], &[T]) {
         let s = self.__rsc_s();
@@ -1254,6 +1278,21 @@ impl<'a, T: Clone> Concatable for &'a [T] {
     }
 }
 
+/// G160: `[[T; N]].concat()` (alloc's Concat for `[V] where V:
+/// Borrow<[T]>`, the arrays), exact capacity.
+impl<T: Clone, const N: usize> Concatable for [T; N] {
+    type Output = Vec<T>;
+    fn __rsc_concat(v: &[[T; N]]) -> Vec<T> {
+        let mut out = Vec::with_capacity(v.len() * size_of::<[u8; N]>());
+        for x in v.iter() {
+            for e in x.iter() {
+                out.push(e.clone());
+            }
+        }
+        out
+    }
+}
+
 fn concat_slices<T: Clone, V: Borrow<[T]>>(v: &[V]) -> Vec<T> {
     let mut len = 0;
     for x in v.iter() {
@@ -1313,6 +1352,33 @@ impl<T: Copy> SliceCopyExt<T> for [T] {
     }
 }
 
+/// G173: core's `slice::from_raw_parts` (no ub checks: rustc's are
+/// debug-assertion only).
+pub unsafe fn from_raw_parts<'a, T>(data: *const T, len: usize) -> &'a [T] {
+    slice_from_raw_parts(data, len)
+}
+
+/// G173: core's `slice::from_raw_parts_mut`.
+pub unsafe fn from_raw_parts_mut<'a, T>(data: *mut T, len: usize) -> &'a mut [T] {
+    slice_from_raw_parts_mut(data, len)
+}
+
+/// G188: core's `[T; N]::as_slice` and `as_mut_slice` (inherent there;
+/// an extension trait here, in the prelude).
+pub trait ArrayExt<T> {
+    fn as_slice(&self) -> &[T];
+    fn as_mut_slice(&mut self) -> &mut [T];
+}
+
+impl<T, const N: usize> ArrayExt<T> for [T; N] {
+    fn as_slice(&self) -> &[T] {
+        self
+    }
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        self
+    }
+}
+
 /// G152: core's array::TryFromSliceError: Debug `TryFromSliceError(())`,
 /// Display its message (padded, a str's).
 #[derive(Debug, Clone, Copy)]
@@ -1334,6 +1400,29 @@ impl<'a, T: Copy, const N: usize> super::convert::TryFrom<&'a [T]> for [T; N] {
             return Err(TryFromSliceError(()));
         }
         Ok(unsafe { ptr_read(SliceExt::as_ptr(a) as *const [T; N]) })
+    }
+}
+
+/// G204: core's by-reference forms (no `T: Copy`): the same length check,
+/// then the slice's pointer as an array reference with the slice's
+/// lifetime, so borrowck ties the result to the slice.
+impl<'a, T, const N: usize> super::convert::TryFrom<&'a [T]> for &'a [T; N] {
+    type Error = TryFromSliceError;
+    fn try_from(a: &'a [T]) -> Result<&'a [T; N], TryFromSliceError> {
+        if a.len() != size_of::<[u8; N]>() {
+            return Err(TryFromSliceError(()));
+        }
+        Ok(unsafe { &*(SliceExt::as_ptr(a) as *const [T; N]) })
+    }
+}
+
+impl<'a, T, const N: usize> super::convert::TryFrom<&'a mut [T]> for &'a mut [T; N] {
+    type Error = TryFromSliceError;
+    fn try_from(a: &'a mut [T]) -> Result<&'a mut [T; N], TryFromSliceError> {
+        if a.len() != size_of::<[u8; N]>() {
+            return Err(TryFromSliceError(()));
+        }
+        Ok(unsafe { &mut *(SliceExt::as_mut_ptr(a) as *mut [T; N]) })
     }
 }
 
@@ -1448,7 +1537,7 @@ impl<T: Ord> SliceOrdExt<T> for [T] {
     }
 }
 
-// ---- G70: AsRef and AsMut (core's for [T]; [T; N]'s wait on G3) ----
+// ---- G70: AsRef and AsMut (core's for [T] and, G161, [T; N]) ----
 
 impl<T> super::convert::AsRef<[T]> for [T] {
     fn as_ref(&self) -> &[T] {
@@ -1457,6 +1546,18 @@ impl<T> super::convert::AsRef<[T]> for [T] {
 }
 
 impl<T> super::convert::AsMut<[T]> for [T] {
+    fn as_mut(&mut self) -> &mut [T] {
+        self
+    }
+}
+
+impl<T, const N: usize> super::convert::AsRef<[T]> for [T; N] {
+    fn as_ref(&self) -> &[T] {
+        self
+    }
+}
+
+impl<T, const N: usize> super::convert::AsMut<[T]> for [T; N] {
     fn as_mut(&mut self) -> &mut [T] {
         self
     }

@@ -1,0 +1,2 @@
+Err("zero") Err("9 > 5") Ok(2) None Some(1)
+Err("one") Ok(7)

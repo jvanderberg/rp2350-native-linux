@@ -724,7 +724,9 @@ impl<'a> B<'a> {
     pub fn static_place(&mut self, c: crate::sema::ConstId, span: Sp) -> Place {
         let d = self.s.static_data(c);
         let ty = self.s.consts[c.0 as usize].ty;
-        let rt = self.ty(TyKind::Ref(Mutbl::Not, ty));
+        // G169: a `static mut` through `*mut T` (borrowck lets it be
+        // written, and tracks no loans on it, as rustc's)
+        let rt = if self.s.consts[c.0 as usize].mutable { self.ty(TyKind::RawPtr(Mutbl::Mut, ty)) } else { self.ty(TyKind::Ref(Mutbl::Not, ty)) };
         let op = self.c_data(d, rt);
         let l = self.to_temp(op, rt, span);
         proj(&Place::local(l), Proj::Deref)
@@ -1912,6 +1914,11 @@ impl<'a> B<'a> {
                     let c = self.s.callee(f, self.t.margs(e).to_vec());
                     self.call_into(c, Vec::new(), dest, false, span);
                 }
+                // G153: N's value, `size_of::<[u8; N]>()` (mono sizes it)
+                Res::ConstParam(i) => {
+                    let at = self.ty(TyKind::Array(self.s.p.u8_, crate::ty::LENP + i));
+                    self.assign(dest, Rvalue::NullaryOp(NullOp::SizeOf, at), span);
+                }
                 _ => {
                     let op = self.operand_raw(e);
                     self.assign(dest, Rvalue::Use(op), span);
@@ -2239,7 +2246,7 @@ impl<'a> B<'a> {
         // a comparison through PartialEq/PartialOrd borrows its
         // operands (`a == W { .. }` doesn't move `a`; nor `a[..] ==
         // b[..]`, unsized places)
-        let by_ref = matches!(op, AB::Eq | AB::Ne | AB::Lt | AB::Le | AB::Gt | AB::Ge) && matches!(self.s.tcx.kind(at), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..) | TyKind::Param(_) | TyKind::Slice(_) | TyKind::Str);
+        let by_ref = matches!(op, AB::Eq | AB::Ne | AB::Lt | AB::Le | AB::Gt | AB::Ge) && matches!(self.s.tcx.kind(at), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..) | TyKind::Param(_) | TyKind::Slice(_) | TyKind::Str | TyKind::Dyn(..));
         let (oa, ob) = if by_ref {
             let pa = self.place_adj(a);
             let pb = self.place_adj(b);
@@ -2267,7 +2274,10 @@ impl<'a> B<'a> {
         // `a == b` of different types (a user `PartialEq<B> for A`),
         // `&A == &B` as `*a == *b` (core's blanket impls, G28)
         let (oa, ob, at, bt) = self.peel_refs(oa, ob, at, bt, span);
-        let rv = if matches!(op, AB::Eq | AB::Ne) && at != bt && !self.is_slice_ref_ty(at) && !self.is_slice_ref_ty(bt) {
+        // (`&[T] == &[T; N]` is the slices' own, typeck's unsize; but a
+        // `&[T]` against a non-reference is an impl's: `&s[..] == w`, G76)
+        let both_refs = matches!(self.s.tcx.kind(at), TyKind::Ref(..)) && matches!(self.s.tcx.kind(bt), TyKind::Ref(..));
+        let rv = if matches!(op, AB::Eq | AB::Ne) && at != bt && !(both_refs && (self.is_slice_ref_ty(at) || self.is_slice_ref_ty(bt))) {
             self.peq_call(op == AB::Ne, oa, ob, at, bt, span)
         } else if matches!(op, AB::Lt | AB::Le | AB::Gt | AB::Ge) && at != bt {
             self.pord_call(op, oa, ob, at, bt, span)

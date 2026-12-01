@@ -46,7 +46,12 @@ touch "$Q/pending"
 awk 'NF>=3 {last[$1]=$0; if (!($1 in seen)) {order[++n]=$1; seen[$1]=1}} END {for (i=1;i<=n;i++) print last[order[i]]}' "$Q/pending" > "$Q/pending.new"
 mv "$Q/pending.new" "$Q/pending"
 if [ -s "$Q/solo" ]; then
-	head -1 "$Q/solo" | tr '\034' '\n' > "$Q/round"; sed -i '' 1d "$Q/solo"
+	# a retried head whose branch has a newer head waiting is dropped: the
+	# newer head is gated instead
+	head -1 "$Q/solo" | tr '\034' '\n' |
+		awk 'NR==FNR {if (NF>=2) newer[$1]=$2; next} !($1 in newer) || newer[$1]==$2' "$Q/pending" - > "$Q/round"
+	sed -i '' 1d "$Q/solo"
+	[ -s "$Q/round" ] || { echo "mq.sh: a retried group was superseded by newer heads"; exit 0; }
 else
 	cp "$Q/pending" "$Q/round"; : > "$Q/pending"
 fi
@@ -75,7 +80,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" "$sha" > /dev/null 2>&1
 	else
 		files=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
 		git merge --abort
-		echo "$stamp $br $sha $owner: conflict ($files): merge the plan head and queue again" >> "$Q/log"
+		if git merge-tree --write-tree "$base" "$sha" > /dev/null 2>&1; then
+			# it merges onto the plan: the conflict is with a head earlier in
+			# this round, which isn't in the plan yet. Next round, after it.
+			echo "$br $sha $owner $note" >> "$Q/pending"
+			echo "$stamp $br $sha $owner: conflicts ($files) with a head earlier in this round, not with the plan: retried next round" >> "$Q/log"
+		else
+			echo "$stamp $br $sha $owner: conflict ($files): merge the plan head and queue again" >> "$Q/log"
+		fi
 	fi
 done < "$Q/round"
 [ ${#merged[@]} -gt 0 ] || { echo "mq.sh: nothing merged"; exit 0; }

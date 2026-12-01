@@ -178,7 +178,6 @@ fn rs_user_main() -> i32 {
 #[test]
 fn const_generic_limits() {
     for (src, what) in [
-        ("trait L { fn l(&self) -> usize; } impl<T, const N: usize> L for [T; N] { fn l(&self) -> usize { N } } fn main() {}", "a const generic parameter as a value"),
         ("trait L { fn l(&self) -> u8; } impl<const N: usize> L for [u8; N] { fn l(&self) -> u8 { let [a, ..] = *self; a } } fn main() {}", "an array pattern on a const generic length"),
         // G150: an associated const's (built as a const fn, used or not: it overflowed the stack)
         ("trait Len { const LEN: usize; } impl<const N: usize> Len for [u8; N] { const LEN: usize = N; } fn main() {}", "a const generic parameter as a value"),
@@ -308,7 +307,7 @@ fn main() { println!(\"{} {:?} {:>4}\", P(1), P(2), P(3)); }";
     assert_eq!(codes(&with("struct S; impl Clone for S { fn clone(&self) -> S { S } }")), Vec::<String>::new());
     assert_eq!(codes(&with("struct S; impl PartialOrd for S {}")), ["E0046", "E0277"]);
     assert_eq!(codes(&with("fn f(x: i32) { write!(x, \"a\"); }")), ["-"]);
-    assert_eq!(codes("use std::collections::LinkedList; fn main() {}"), ["-"]);
+    assert_eq!(codes("use std::collections::TryReserveError; fn main() {}"), ["-"]);
     assert_eq!(codes("use std::collections::HashMap; fn main() {}"), Vec::<String>::new());
     assert_eq!(codes("struct S; fn main() { println!(\"{}\", S); }"), ["E0277"]);
     assert_eq!(codes("fn main() { std::process::exit(0); }"), Vec::<String>::new());
@@ -2248,6 +2247,56 @@ fn sys_intrinsics() {
     }
 }
 
+/// G181: a selection past 64 nested levels is E0275 in the body that asked
+/// (it was a silent failure at 32, so a false E0277 or invalid IR).
+#[test]
+fn selection_depth_limit() {
+    let src = "trait Tr { fn d(&self) -> u32; }\nimpl Tr for u8 { fn d(&self) -> u32 { 0 } }\nimpl<T: Tr> Tr for Option<T> { fn d(&self) -> u32 { 1 } }\nfn need<T: Tr>(t: &T) -> u32 { t.d() }\nfn main() { let x: Option<__T__> = None; let _ = need(&x); }".replace("__T__", "Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>");
+    let (_, d) = run(&src);
+    let main = src.find("fn main").unwrap() as u32;
+    assert!(d.len() == 1 && d[0].code == Some("E0275") && d[0].span.lo > main, "{}", show(&d));
+    // G199: a 66-deep adapter chain (its closures' bounds checked after
+    // the IR, the call resolved while building it): one E0275, at main,
+    // not E0277s and failed calls (nor invalid IR); 20 deep is fine
+    let chain = |n: usize| String::from("trait It { type Item; fn nx(&mut self) -> Option<Self::Item>; fn m<B, F: FnMut(Self::Item) -> B>(self, f: F) -> M<Self, F> where Self: Sized { M(self, f) } fn cnt(mut self) -> u32 where Self: Sized { let mut n = 0; while self.nx().is_some() { n += 1; } n } }\nstruct S(u32);\nimpl It for S { type Item = u32; fn nx(&mut self) -> Option<u32> { if self.0 == 0 { None } else { self.0 -= 1; Some(self.0) } } }\nstruct M<I, F>(I, F);\nimpl<B, I: It, F: FnMut(I::Item) -> B> It for M<I, F> { type Item = B; fn nx(&mut self) -> Option<B> { match self.0.nx() { Some(x) => Some((self.1)(x)), None => None } } }\nfn main() { let n = S(3)") + &".m(|x| x + 1)".repeat(n) + ".cnt(); let _ = n; }";
+    let src = chain(66);
+    let (_, d) = run(&src);
+    let main = src.find("fn main").unwrap() as u32;
+    assert!(d.len() == 1 && d[0].code == Some("E0275") && d[0].span.lo > main, "{} {:?}", show(&d), d.first().map(|x| x.span.lo));
+    assert!(codes(&chain(20)).is_empty());
+}
+
+/// G133 (dyn draft 3.4.1): `impl Tr for dyn X` beside a blanket over a
+/// bare parameter is no E0119; an inherent `impl dyn X` stays unsupported.
+#[test]
+fn impl_for_dyn_limits() {
+    let (_, d) = run("trait S { fn a(&self) -> u32; } trait D { fn d(&self) -> u32; } impl<T: S> D for T { fn d(&self) -> u32 { 1 } } impl D for dyn S { fn d(&self) -> u32 { 2 } } fn main() {}");
+    assert!(d.is_empty(), "{}", show(&d));
+    let (_, d) = run("trait S { fn a(&self) -> u32; } impl dyn S { fn t(&self) -> u32 { 2 } } fn main() {}");
+    assert!(show(&d).contains("an inherent `impl` for a `dyn` is not supported"), "{}", show(&d));
+}
+
+/// G129: `impl<X: R> Copy for H<X>` of an `X::B` field (`type B: Copy`)
+/// makes H<X> Copy for any X (its hidden `X::B` Copy at each use), but
+/// `impl<T> Copy for W<T>` of a `T` field (rustc's E0204) still needs T
+/// Copy: never a bitwise copy of a non-Copy field.
+#[test]
+fn copy_impl_args_mask() {
+    let src = "struct NC;\ntrait R { type B: Copy; }\nimpl R for NC { type B = u32; }\nstruct H<X: R> { raw: X::B }\nimpl<X: R> Copy for H<X> {}\nimpl<X: R> Clone for H<X> { fn clone(&self) -> H<X> { *self } }\nstruct W<T>(T);\nimpl<T> Copy for W<T> {}\nimpl<T> Clone for W<T> { fn clone(&self) -> W<T> { loop {} } }\nfn main() {}";
+    let (c, d) = run(src);
+    assert!(d.is_empty(), "{}", show(&d));
+    let mut c = c.unwrap();
+    let adt = |c: &Analyzed, n: &str| c.tcx.adts.iter().position(|a| c.sy.str(a.name) == n).map(|i| crate::ty::AdtId(i as u32)).unwrap();
+    let (nc, h, w) = (adt(&c, "NC"), adt(&c, "H"), adt(&c, "W"));
+    let nct = c.tcx.intern(TyKind::Adt(nc, Vec::new()));
+    let u = c.tcx.intern(TyKind::Int(crate::ty::IntTy::U32));
+    let ht = c.tcx.intern(TyKind::Adt(h, alloc::vec![nct, u]));
+    let hn = c.tcx.intern(TyKind::Adt(h, alloc::vec![nct, nct]));
+    let wn = c.tcx.intern(TyKind::Adt(w, alloc::vec![nct]));
+    let wu = c.tcx.intern(TyKind::Adt(w, alloc::vec![u]));
+    assert!(c.tcx.is_copy(ht) && !c.tcx.is_copy(hn) && !c.tcx.is_copy(wn) && c.tcx.is_copy(wu));
+}
+
 /// Plan 3.5.2 (G125): `is_copy::<T>()` is `NullaryOp(IsCopy, T)`, which
 /// codegen answers with `Tcx::is_copy`; each instance of a generic body has
 /// its T substituted (`T`: the generic body itself).
@@ -2460,6 +2509,15 @@ fn extern_c_decls() {
     assert_eq!(codes("extern \"C\" { fn abs(x: i32) -> i32; }\nfn main() { let _ = abs(1); }"), ["E0133"]);
     let (_, d) = run("extern \"C\" { fn f(s: &str); }\nfn main() {}");
     assert!(show(&d).contains("not supported"), "{}", show(&d));
+}
+
+/// G169: a `static mut` is read and written in `unsafe` (E0133 outside,
+/// rustc's message). (A plain static's assignment stays borrowck's E0594.)
+#[test]
+fn static_mut_unsafe() {
+    assert!(codes("static mut X: u32 = 0;\nfn main() { unsafe { X += 1; let _ = X; } }").is_empty());
+    assert_eq!(codes("static mut X: u32 = 0;\nfn main() { let _ = X; }"), ["E0133"]);
+    assert_eq!(codes("static mut X: u32 = 0;\nfn main() { X = 1; }"), ["E0133"]);
 }
 
 /// G3a: an array's IntoIterator, by value (Item T) and by reference
