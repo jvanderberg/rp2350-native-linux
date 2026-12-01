@@ -1,0 +1,27 @@
+=== run: 
+--- stdout
+env RS_SET: "one"
+env RS_SET: "two"
+env RS_EMPTY: ""
+env RS_SET: unset
+env RS_NEVER: unset
+mkdir d: ok
+mkdir d again: err 17
+mkdir x/y: err 2
+mkdir d/sub: ok
+read_dir d: ["a.txt", "b.txt", "sub"]
+read_dir nope: err 2
+read_dir d/a.txt: err 20
+rmdir d (full): err
+rmdir d/sub: ok
+rmdir d: ok
+rmdir d again: err 2
+file: path t.txt true, read: false, write: true
+file: path t.txt true, read: true, write: false
+
+--- end
+--- stderr
+
+--- end
+--- combined: as stdout
+--- status: 0

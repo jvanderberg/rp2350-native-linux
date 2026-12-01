@@ -26,6 +26,7 @@
  * the program's handlers: a fault or a signal the program sends itself
  * ends it, with the signal's default action.
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -226,6 +227,63 @@ static uint32_t loflags(int h)	/* host status flags -> Linux */
 }
 
 static int dirfd_(int32_t d) { return d == -100 ? AT_FDCWD : d; }
+
+/* getdents64 on the host: a DIR (over a dup of the guest's fd) per fd,
+ * dropped when the guest closes it */
+#define NDIRS 16
+static struct { int fd; DIR *d; } dirs[NDIRS];
+
+static void dir_close(int fd)
+{
+	for (int i = 0; i < NDIRS; i++)
+		if (dirs[i].d && dirs[i].fd == fd) { closedir(dirs[i].d); dirs[i].d = NULL; }
+}
+
+static int32_t sys_getdents64(int fd, uint32_t buf, uint32_t cap)
+{
+	DIR *d = NULL;
+	for (int i = 0; i < NDIRS && !d; i++)
+		if (dirs[i].d && dirs[i].fd == fd) d = dirs[i].d;
+	if (!d) {
+		int i = 0, h;
+		while (i < NDIRS && dirs[i].d) i++;
+		if (i == NDIRS) return -LENOMEM;
+		if ((h = dup(fd)) < 0) return herr();
+		if (!(d = fdopendir(h))) { close(h); return herr(); }
+		dirs[i].fd = fd;
+		dirs[i].d = d;
+	}
+	uint8_t rec[8 + 8 + 2 + 1 + 1024 + 8];
+	uint32_t n = 0;
+	for (;;) {
+		long at = telldir(d);
+		errno = 0;
+		struct dirent *e = readdir(d);
+		if (!e) {
+			if (errno) return herr();
+			break;
+		}
+		size_t nl = strlen(e->d_name);
+		uint32_t rl = (uint32_t)(19 + nl + 1 + 7) & ~7u;
+		if (n + rl > cap) {
+			seekdir(d, at);
+			if (!n) return -LEINVAL;
+			break;
+		}
+		uint64_t ino = e->d_ino;
+		int64_t off = (int64_t)telldir(d);
+		uint16_t r16 = (uint16_t)rl;
+		memset(rec, 0, rl);
+		memcpy(rec, &ino, 8);
+		memcpy(rec + 8, &off, 8);
+		memcpy(rec + 16, &r16, 2);
+		rec[18] = e->d_type;	/* DT_* as Linux's */
+		memcpy(rec + 19, e->d_name, nl);
+		if (wr(buf + n, rec, rl)) return -LEFAULT;
+		n += rl;
+	}
+	return (int32_t)n;
+}
 
 static int atflags(uint32_t l)
 {
@@ -551,7 +609,8 @@ static int32_t syscall_(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint
 		free(p);
 		return r;
 	}
-	case 6: return ret(close((int)a0));
+	case 6: dir_close((int)a0); return ret(close((int)a0));
+	case 217: return sys_getdents64((int)a0, a1, a2);	/* getdents64 */
 	case 19: return ret(lseek((int)a0, (int32_t)a1, (int)a2));
 	case 140: {	/* _llseek (fd, hi, lo, result*, whence) */
 		off_t o = lseek((int)a0, (off_t)((uint64_t)a1 << 32 | a2), (int)a4);
@@ -671,6 +730,12 @@ static int32_t syscall_(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint
 		ssize_t n;
 		if (!(p = rdstr(path))) return -LEFAULT;
 		if (!strcmp(p, "/proc/self/exe")) { n = (ssize_t)strlen(exe_path); memcpy(b, exe_path, n); }
+#ifdef F_GETPATH
+		else if (!strncmp(p, "/proc/self/fd/", 14)) {	/* the fd's path, as Linux's */
+			int f = atoi(p + 14);
+			n = fcntl(f, F_GETPATH, b) < 0 ? -1 : (ssize_t)strlen(b);
+		}
+#endif
 		else n = readlinkat(d, p, b, sizeof b);
 		free(p);
 		if (n < 0) return herr();
