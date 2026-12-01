@@ -890,6 +890,21 @@ impl<'a, T: Clone> super::convert::From<&'a [T]> for Vec<T> {
     }
 }
 
+/// G210: alloc's `TryFrom<Vec<T>> for [T; N]` (`vec.try_into()`): the Vec
+/// back as the error unless its length is N; else its items, read out
+/// whole, and the buffer freed (len 0 first, as alloc's set_len(0)).
+impl<T, const N: usize> super::convert::TryFrom<Vec<T>> for [T; N] {
+    type Error = Vec<T>;
+    fn try_from(vec: Vec<T>) -> super::result::Result<[T; N], Vec<T>> {
+        let mut vec = vec;
+        if vec.len != size_of::<[u8; N]>() {
+            return super::result::Result::Err(vec);
+        }
+        vec.len = 0;
+        super::result::Result::Ok(unsafe { ptr_read(vec.ptr as *const [T; N]) })
+    }
+}
+
 /// G9, G138: core's copying Extend (`partition` and `unzip` into a
 /// Vec<T> from `&T` items): each item copied, through Extend<T>'s.
 impl<'a, T: Copy + 'a> Extend<&'a T> for Vec<T> {
