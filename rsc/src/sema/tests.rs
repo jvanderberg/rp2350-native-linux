@@ -2449,6 +2449,25 @@ fn derive_debug_fields() {
     assert!(codes(ok).is_empty(), "{:?}", codes(ok));
 }
 
+/// G176: a union of Copy fields: read in `unsafe` (E0133 outside), written
+/// anywhere, a literal of one field (E0784), its fields Copy (E0740),
+/// Clone and Copy derived only; generic ones and patterns unsupported.
+#[test]
+fn union_checks() {
+    let u = "union U { a: u32, b: f32 }\n";
+    assert!(codes(&std::format!("{u}fn main() {{ let mut x = U {{ a: 1 }}; x.b = 2.0; let _ = unsafe {{ x.a }}; }}")).is_empty());
+    assert_eq!(codes(&std::format!("{u}fn main() {{ let x = U {{ a: 1 }}; let _ = x.b; }}")), ["E0133"]);
+    assert_eq!(codes(&std::format!("{u}fn main() {{ let mut x = U {{ a: 1 }}; x.a += 1; }}")), ["E0133"]);
+    assert_eq!(codes(&std::format!("{u}fn main() {{ let _ = U {{ a: 1, b: 2.0 }}; let _ = U {{}}; }}")), ["E0784", "E0784"]);
+    assert_eq!(codes("union U { a: u32, s: String }\nfn main() {}"), ["E0740"]);
+    let (_, d) = run("#[derive(Debug)]\nunion U { a: u32 }\nfn main() {}");
+    assert!(show(&d).contains("cannot be derived for unions"), "{}", show(&d));
+    let (_, d) = run(&std::format!("{u}fn main() {{ let x = U {{ a: 1 }}; unsafe {{ let U {{ a }} = x; let _ = a; }} }}"));
+    assert!(show(&d).contains("a pattern on a union"), "{}", show(&d));
+    let (_, d) = run("union U<T: Copy> { a: T }\nfn main() {}");
+    assert!(show(&d).contains("a generic union"), "{}", show(&d));
+}
+
 /// Type aliases (G21): a cycle is E0391; a generic one without its
 /// arguments where nothing infers them is E0107; inside a fn body,
 /// unsupported.

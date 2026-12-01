@@ -2578,6 +2578,16 @@ impl<'a> B<'a> {
                 }
             }
         }
+        // G176: a union, as a whole in a temporary (an empty aggregate:
+        // initialized for borrowck, no bytes written), then its one field
+        if self.s.tcx.adt(a).kind == crate::ty::AdtKind::Union {
+            let t = Place::local(self.rv_temp(Rvalue::Aggregate(AggKind::Adt(a, v, targs), Vec::new()), ty, span));
+            if let Some((i, o)) = ops.into_iter().enumerate().find_map(|(i, o)| o.map(|o| (i, o))) {
+                self.assign(proj(&t, Proj::Field(i as u32)), Rvalue::Use(o), span);
+            }
+            self.assign(dest, Rvalue::Use(Operand::Move(t)), span);
+            return;
+        }
         let ops = ops.into_iter().map(|o| o.unwrap_or(Operand::Const(Const { ty: self.s.p.unit, kind: ConstKind::Zst }))).collect();
         self.assign(dest, Rvalue::Aggregate(AggKind::Adt(a, v, targs), ops), span);
     }

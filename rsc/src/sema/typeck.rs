@@ -279,6 +279,9 @@ pub struct Ck<'a> {
     try_errs: Vec<(Sp, TyId, TyId)>,
     /// Inside `unsafe` (a block, an `unsafe fn`'s body): E0133's.
     unsafe_depth: u32,
+    /// G176: the left side of the `=` being checked (a union field
+    /// written there needs no `unsafe`).
+    assign_lhs: Option<ExprId>,
     /// The target of the `as` whose operand is being checked (G34).
     cast_to: Option<TyId>,
     lits: Vec<ExprId>,
@@ -490,6 +493,7 @@ impl<'a> Ck<'a> {
             neg_lits: Vec::new(),
             try_errs: Vec::new(),
             unsafe_depth: in_unsafe,
+            assign_lhs: None,
             cast_to: None,
             lits: Vec::new(),
             errors0,
@@ -921,6 +925,7 @@ impl<'a> Ck<'a> {
                 if !is_place(self.ast, lhs) {
                     self.err(self.ast[lhs].sp, "E0070", String::from("invalid left-hand side of assignment"));
                 }
+                self.assign_lhs = Some(lhs);
                 let lt = self.expr(lhs, None);
                 self.mark_mut(lhs);
                 self.expr_coerce(rhs, lt);
@@ -3063,7 +3068,11 @@ impl<'a> Ck<'a> {
         for (i, &st) in steps.iter().enumerate() {
             let found = match (self.kind_of(st), m) {
                 (Some(TyKind::Tuple(ts)), Member::Index(n)) if (n as usize) < ts.len() => Some((n, ts[n as usize])),
-                (Some(TyKind::Adt(a, args)), _) if self.s.tcx.adt(a).kind == AdtKind::Struct => {
+                (Some(TyKind::Adt(a, args)), _) if self.s.tcx.adt(a).kind != AdtKind::Enum => {
+                    // G176: a union's, read in `unsafe` (written anywhere)
+                    if self.s.tcx.adt(a).kind == AdtKind::Union && self.unsafe_depth == 0 && self.assign_lhs != Some(e) {
+                        self.err(self.ast[e].sp, "E0133", String::from("access to union field is unsafe and requires unsafe function or block"));
+                    }
                     let fields = &self.s.tcx.adt(a).variants[0].fields;
                     let idx = match m {
                         Member::Named(n) => fields.iter().position(|f| f.name == Some(n)),
@@ -3211,7 +3220,7 @@ impl<'a> Ck<'a> {
         let sp = self.ast[e].sp;
         let d = self.s.resolve_path(self.ast, path, self.scope, Ns::Type, self.self_ty, self.file, true);
         let (a, v) = match d {
-            Some(Def::Adt(a)) if self.s.tcx.adt(a).kind == AdtKind::Struct => (a, 0),
+            Some(Def::Adt(a)) if self.s.tcx.adt(a).kind != AdtKind::Enum => (a, 0),
             Some(Def::Variant(a, v)) => (a, v),
             Some(_) => {
                 self.err(sp, "E0574", String::from("expected struct, variant or union type"));
@@ -3257,7 +3266,14 @@ impl<'a> Ck<'a> {
             let ft = self.s.tcx.field_ty(a, &args, v, idx as u32);
             self.expr_coerce(f.expr, ft);
         }
+        let union = self.s.tcx.adt(a).kind == AdtKind::Union;
         match base {
+            // G176: a union's literal has exactly one field
+            _ if union => {
+                if base.is_some() || seen.iter().filter(|&&s| s).count() != 1 {
+                    self.err(sp, "E0784", String::from("union expressions should have exactly one field"));
+                }
+            }
             Some(b) => {
                 self.expr_coerce(b, t);
             }
@@ -3769,6 +3785,11 @@ impl<'a> Ck<'a> {
                 let (a, v) = match d {
                     Some(Def::Adt(a)) if self.s.tcx.adt(a).kind == AdtKind::Struct => (a, 0),
                     Some(Def::Variant(a, v)) => (a, v),
+                    // (G176: by design for now)
+                    Some(Def::Adt(a)) if self.s.tcx.adt(a).kind == AdtKind::Union => {
+                        self.s.unsupported(self.file, sp, "a pattern on a union");
+                        return;
+                    }
                     _ => {
                         if d.is_some() {
                             self.err(sp, "E0574", String::from("expected struct or variant"));

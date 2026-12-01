@@ -503,6 +503,10 @@ impl Sema {
     fn check_derives(&mut self, a0: usize) {
         let (peq, eq, pord, ord) = (self.peq_trait, self.eq_trait, self.pord_trait, self.ord_trait);
         for a in a0..self.tcx.adts.len() {
+            if self.tcx.adts[a].kind == AdtKind::Union {
+                self.union_checks(a);
+                continue;
+            }
             let info = &self.adtinfo[a];
             // (the hidden parameters too, G6: derive's bounds on `I::Item`)
             let n = self.tcx.adts[a].generics;
@@ -575,6 +579,21 @@ impl Sema {
                     break;
                 }
             }
+        }
+    }
+
+    /// G176: a union's fields are Copy (E0740: std-lite has no
+    /// ManuallyDrop), and it derives Clone and Copy only.
+    #[inline(never)]
+    fn union_checks(&mut self, a: usize) {
+        let (file, sp) = (self.tcx.adts[a].file, self.tcx.adts[a].span);
+        let fts: Vec<TyId> = self.tcx.adts[a].variants[0].fields.iter().map(|f| f.ty).collect();
+        if fts.iter().any(|&t| !self.tcx.is_copy_in(t, 0)) {
+            self.error(file, sp, Some("E0740"), String::from("field must implement `Copy` or be wrapped in `ManuallyDrop<...>` to be used in a union"));
+        }
+        let i = &self.adtinfo[a];
+        if i.derive_debug || i.derive_eq || i.derive_pord || i.derive_hash || i.derive_default.is_some() || i.derive_clone && !self.tcx.adts[a].is_copy {
+            self.error(file, sp, None, String::from("this trait cannot be derived for unions (rsc: only Clone with Copy)"));
         }
     }
 
@@ -897,15 +916,21 @@ impl Sema {
                     self.define(scope, name, Ns::Value, Def::Fn(f), file, sp);
                     pend.fns.push(PendFn { it, f, sc: scope, self_ty: None, il: None, ig: (0, 0), bounds: Vec::new(), decl: false });
                 }
-                ItemKind::Struct(g, data) => {
+                ItemKind::Struct(g, data) | ItemKind::Union(g, data) => {
                     let name = item.name.unwrap_or(sym::UNDERSCORE);
+                    // G176: a union, not generic (by design for now)
+                    let union = matches!(item.kind, ItemKind::Union(..));
+                    if union && ast.generics(g).params.len > 0 {
+                        self.unsupported(file, sp, "a generic union");
+                        continue;
+                    }
                     let (gsc, ng, _, _) = self.type_params(ast, g, scope, 0, None, false, file);
                     let ctor = match data {
                         VariantData::Unit => CtorKind::Unit,
                         VariantData::Tuple(_) => CtorKind::Tuple,
                         VariantData::Named(_) => CtorKind::Named,
                     };
-                    let a = self.new_adt(ast, it, name, AdtKind::Struct, alloc::vec![(name, 0)], alloc::vec![ctor], file);
+                    let a = self.new_adt(ast, it, name, if union { AdtKind::Union } else { AdtKind::Struct }, alloc::vec![(name, 0)], alloc::vec![ctor], file);
                     self.adtinfo[a.0 as usize].lifetimes = self.lifetime_count(ast, g);
                     self.adtinfo[a.0 as usize].params = ng;
                     self.tcx.adts[a.0 as usize].generics = ng;
@@ -989,7 +1014,6 @@ impl Sema {
                     self.aliases.push((it, scope, None));
                     self.define(scope, item.name.unwrap_or(sym::UNDERSCORE), Ns::Type, Def::TyAlias(m), file, sp);
                 }
-                ItemKind::Union(..) => self.unsupported(file, sp, "a union"),
                 ItemKind::ExternCrate(_) => self.unsupported(file, sp, "`extern crate`"),
                 // contract 3.8: `extern "C" { fn f(..) -> R; }`
                 ItemKind::ForeignMod(abi, fs) if abi.is_none_or(|a| a == sym::C) && !in_body => {
@@ -1908,7 +1932,7 @@ impl Sema {
             }
         }
         let datas: Vec<VariantData> = match item.kind {
-            ItemKind::Struct(_, d) => alloc::vec![d],
+            ItemKind::Struct(_, d) | ItemKind::Union(_, d) => alloc::vec![d],
             ItemKind::Enum(_, vs) => ast.list(vs).iter().map(|v| v.data).collect(),
             _ => return,
         };
