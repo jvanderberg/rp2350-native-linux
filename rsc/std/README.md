@@ -87,9 +87,14 @@ Zip's calls over side kinds, lengths and consumers). Known differences:
 - `Range<u64>` and `Range<i64>` are ExactSizeIterators here (rustc's
   aren't): one impl over every Step type until rsc falls back to i32 for
   `(0..3).len()` (G30).
-- `impl Iterator for &mut I` is over `I: Iterator`, not core's `I:
-  Iterator + ?Sized`: it passes on TrustedLen through `I::__rsc_spec()`,
-  which needs `I: Sized`, and rsc has no unsized iterators.
+- G132: `impl Iterator for &mut I` is over `I: __RscSpecOf + ?Sized`, a
+  hidden subtrait with a blanket impl for sized iterators (their spec bits
+  and try_fold) and one for `dyn Iterator<Item = T>` (nothing known;
+  try_fold by `next`), after S's G208. `Box<dyn Iterator<Item = T>>` has
+  its own impl (fmt.rs, rsc-only: std-lite's Box is Sized under rustc);
+  core's general `Box<I>` waits on S's G220. So `&mut dyn Iterator` and
+  `Box<dyn Iterator>` take adapters, sum, collect and the rest. DoubleEnded
+  and ExactSize for `&mut I` stay Sized-only.
 - No `Path`/`PathBuf` (rsc has no custom DSTs): fs's paths take std's
   `AsPath`, so a user's own `P: AsRef<Path>` bound is "not supported"; and
   no arrays as fs::write contents (`AsBytes for [u8; N]` needs const
