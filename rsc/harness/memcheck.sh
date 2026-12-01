@@ -85,7 +85,9 @@ mkdir -p "$OUT/std"
 # each compile runs in OUT with the same relative paths in every checkout:
 # the paths' bytes are allocations, and their lengths moved std_btree's
 # peak by a block step (2412 -> 2600 KiB) between worktrees
-export RSC_LIB=std ARMRUN OUT D TIMEOUT MODE
+# RSC_TMP=.: the scratch space in OUT, as /mnt/sd/.rsc-tmp on the board
+# (the spill's file is unlinked as it is made: nothing is left there)
+export RSC_LIB=std RSC_TMP=. ARMRUN OUT D TIMEOUT MODE
 
 if [[ ${#only[@]} -gt 0 ]]; then printf '%s\n' "${only[@]}"; else
 	for f in "$D"/*.rs; do basename "$f" .rs; done; fi |
