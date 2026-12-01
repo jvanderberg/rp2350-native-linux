@@ -80,7 +80,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" "$sha" > /dev/null 2>&1
 	else
 		files=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
 		git merge --abort
-		echo "$stamp $br $sha $owner: conflict ($files): merge the plan head and queue again" >> "$Q/log"
+		if git merge-tree --write-tree "$base" "$sha" > /dev/null 2>&1; then
+			# it merges onto the plan: the conflict is with a head earlier in
+			# this round, which isn't in the plan yet. Next round, after it.
+			echo "$br $sha $owner $note" >> "$Q/pending"
+			echo "$stamp $br $sha $owner: conflicts ($files) with a head earlier in this round, not with the plan: retried next round" >> "$Q/log"
+		else
+			echo "$stamp $br $sha $owner: conflict ($files): merge the plan head and queue again" >> "$Q/log"
+		fi
 	fi
 done < "$Q/round"
 [ ${#merged[@]} -gt 0 ] || { echo "mq.sh: nothing merged"; exit 0; }
