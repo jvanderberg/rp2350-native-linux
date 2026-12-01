@@ -181,20 +181,32 @@ From the 3.4 dyn import (batch 8), each with a known line:
 
 ## Borrowck's own
 
-- Regions related by a callee's bounds (G205, S and B): `.into()`,
-  `.try_into()` and any `fn conv<T, U: From<T>>(t: T) -> U` return a U
-  whose regions the signature doesn't tie to T's. rustc ties them through
-  the impl that proves the bound (`impl<'a> From<&'a str> for Tok<'a>`:
-  U's `'a` is T's), so `let t: Tok = s.as_str().into(); drop(s); use(t)`
-  is E0505 there and accepted here (`err_into_borrowing_from`,
-  `err_conv_bound_links_regions`, `err_into_reflexive_borrow`, and L's
-  `head.try_into()` to `&mut [u8; 4]` in l-slice-ref-e0506). A direct
-  `Tok::from(..)` is caught (its impl's own signature). A fix needs two
-  things: sema finding the impl that each of the callee's bounds selects at
-  the call, with the impl header's region slots (bounds and impls keep no
-  lifetimes today); and an IR form for "slot i of type argument m is slot
-  j of type argument n" at a call (AscribeCall's are signature lifetimes
-  only). That is a contract change and a new per-impl table. Misses only.
+- A callee's return-only type parameters (G214 and G205, S and B, both
+  deferred at P4): a type parameter that only the callee's return type
+  names gets fresh regions tied to nothing. That covers the hidden
+  parameter sema gives an impl's bound's associated type (`Skip<I>`'s
+  `I::Item`, so every adapter's `next`), `collect`'s `B`, `Map`'s `B` (the
+  closure's output), and `Into::into`'s `T`. rustc ties them by
+  normalizing the projection or through the impl that proves the bound
+  (`impl<'a> From<&'a str> for Tok<'a>`). So these are E0502/E0505 there
+  and accepted here:
+  - `let n = v.iter().skip(0).next().unwrap(); v.push(2); use(n)`
+    (`err_ret_only_skip_next`; `filter`: `err_ret_only_for_loop`; an
+    `impl Iterator` return: `err_ret_only_impl_iter`; `collect`:
+    `err_ret_only_collect`; `map`: `err_ret_only_map_closure`);
+  - `let t: Tok = s.as_str().into(); drop(s); use(t)`
+    (`err_into_borrowing_from`, `err_conv_bound_links_regions`,
+    `err_into_reflexive_borrow`, and L's `head.try_into()` to `&mut [u8;
+    4]` in l-slice-ref-e0506).
+  A direct `Tok::from(..)`, and `next` on a named `Iter<'a, T>`, are
+  caught (their impl's own signature). A closure called directly
+  (`let f = || &v[0]; let n = f(); v.push(2)`) is the same miss through
+  its output.
+  A borrowck-only fix (rsc-share/b-ret-only-param, branch
+  rsc6/borrowck-g214-parked) ties such a parameter's regions to the input
+  type parameters' part for part. It catches all of these but `map` and
+  fixes `rustc_borrowck_clone_on_ref`, with 0 false rejects, at +1368 B
+  board text: deferred, since misses rank below text. Misses only.
 - Format arguments (G194): rustc's `format_args!` borrows every argument
   until its call; rsc's write_fmt reads each argument's place when its
   piece is formatted and then FakeReads them all, so a loan an argument
