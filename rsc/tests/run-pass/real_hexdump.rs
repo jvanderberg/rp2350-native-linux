@@ -1,6 +1,5 @@
-// WORKAROUND COPY of tests/ports/hexdump.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): P52 = Cow, P54 = byte-string
-// patterns (P53, read_exact, fixed by 0e5b5990). Remove it when tests/ports/hexdump.rs passes as written.
+//@ milestone: M6
+// real_hexdump: a copy of rsc/tests/ports/hexdump.rs (worker P's ports; keep the two in step).
 // hexdump: an `xxd` work-alike. Dump stdin as offset, 16 bytes of hex in
 // groups and an ASCII column; `-r` parses such a dump back into bytes. The
 // default run dumps stdin, reverses its own dump, and checks the round
@@ -8,6 +7,7 @@
 // a locked BufWriter for output, a custom error type with From impls so
 // `?` converts io and parse errors, and Cow for the escaped ASCII column.
 //@ run-args: -g 2
+use std::borrow::Cow;
 use std::env;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -46,8 +46,13 @@ struct Options {
 }
 
 /// The ASCII column: printable bytes as themselves, the rest as '.'.
-fn ascii_column(block: &[u8]) -> String {
-    block.iter().map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' }).collect()
+/// Borrowed when the block is all printable, owned otherwise.
+fn ascii_column(block: &[u8]) -> Cow<'_, str> {
+    if block.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+        Cow::Borrowed(std::str::from_utf8(block).unwrap())
+    } else {
+        Cow::Owned(block.iter().map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' }).collect())
+    }
 }
 
 fn dump_line<W: Write>(out: &mut W, offset: u64, block: &[u8], o: Options) -> io::Result<()> {
@@ -108,7 +113,7 @@ fn sniff(mut data: &[u8]) -> &'static str {
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => "too short to tell",
         Err(_) => "unreadable",
         Ok(()) => match &magic {
-            m if m == b"\x7fELF" => "an ELF file",
+            b"\x7fELF" => "an ELF file",
             [0x89, b'P', b'N', b'G'] => "a PNG image",
             m if m.iter().all(|b| b.is_ascii()) => "text, probably",
             _ => "binary",
@@ -194,7 +199,7 @@ fn run() -> Result<(), Error> {
     dump(&sample[..], &mut out, wide)?;
     for s in [&b"plain text"[..], b"tab\there"] {
         let col = ascii_column(s);
-        writeln!(out, "{:?} borrowed: {}", col, s.iter().all(|b| b.is_ascii_graphic() || *b == b' '))?;
+        writeln!(out, "{:?} borrowed: {}", col, matches!(col, Cow::Borrowed(_)))?;
     }
     for bad in ["00000000: 4142 zz43  AB.C", "00000010: 4142  AB", "nonsense\n0000000g: 41  A"] {
         match reverse(bad.as_bytes()) {
