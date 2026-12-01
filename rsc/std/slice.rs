@@ -402,7 +402,7 @@ impl<'a, T> Clone for Iter<'a, T> {
 
 impl<'a, T> Iterator for Iter<'a, T> {
     type Item = &'a T;
-    fn __rsc_spec() -> u32 {
+    fn __rsc_spec() -> u8 {
         7
     }
     fn next(&mut self) -> Option<&'a T> {
@@ -489,7 +489,7 @@ impl<'a, T> IterMut<'a, T> {
 
 impl<'a, T> Iterator for IterMut<'a, T> {
     type Item = &'a mut T;
-    fn __rsc_spec() -> u32 {
+    fn __rsc_spec() -> u8 {
         7
     }
     fn next(&mut self) -> Option<&'a mut T> {
@@ -693,7 +693,7 @@ impl<'a, T> Clone for Chunks<'a, T> {
 
 impl<'a, T> Iterator for Chunks<'a, T> {
     type Item = &'a [T];
-    fn __rsc_spec() -> u32 {
+    fn __rsc_spec() -> u8 {
         7
     }
     fn next(&mut self) -> Option<&'a [T]> {
@@ -782,7 +782,7 @@ impl<'a, T> ChunksMut<'a, T> {
 
 impl<'a, T> Iterator for ChunksMut<'a, T> {
     type Item = &'a mut [T];
-    fn __rsc_spec() -> u32 {
+    fn __rsc_spec() -> u8 {
         7
     }
     fn next(&mut self) -> Option<&'a mut [T]> {
@@ -877,7 +877,7 @@ impl<'a, T> Clone for ChunksExact<'a, T> {
 
 impl<'a, T> Iterator for ChunksExact<'a, T> {
     type Item = &'a [T];
-    fn __rsc_spec() -> u32 {
+    fn __rsc_spec() -> u8 {
         7
     }
     fn next(&mut self) -> Option<&'a [T]> {
@@ -953,7 +953,7 @@ impl<'a, T> Clone for RChunks<'a, T> {
 
 impl<'a, T> Iterator for RChunks<'a, T> {
     type Item = &'a [T];
-    fn __rsc_spec() -> u32 {
+    fn __rsc_spec() -> u8 {
         7
     }
     fn next(&mut self) -> Option<&'a [T]> {
@@ -1040,7 +1040,7 @@ impl<'a, T> Clone for Windows<'a, T> {
 
 impl<'a, T> Iterator for Windows<'a, T> {
     type Item = &'a [T];
-    fn __rsc_spec() -> u32 {
+    fn __rsc_spec() -> u8 {
         7
     }
     fn next(&mut self) -> Option<&'a [T]> {

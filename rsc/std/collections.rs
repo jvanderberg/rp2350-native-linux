@@ -1615,7 +1615,7 @@ pub mod vec_deque {
 
     impl<'a, T> Iterator for Iter<'a, T> {
         type Item = &'a T;
-        fn __rsc_spec() -> u32 {
+        fn __rsc_spec() -> u8 {
             7
         }
         fn next(&mut self) -> Option<&'a T> {
@@ -1663,7 +1663,7 @@ pub mod vec_deque {
 
     impl<'a, T> Iterator for IterMut<'a, T> {
         type Item = &'a mut T;
-        fn __rsc_spec() -> u32 {
+        fn __rsc_spec() -> u8 {
             7
         }
         fn next(&mut self) -> Option<&'a mut T> {
@@ -1708,7 +1708,7 @@ pub mod vec_deque {
 
     impl<T> Iterator for IntoIter<T> {
         type Item = T;
-        fn __rsc_spec() -> u32 {
+        fn __rsc_spec() -> u8 {
             1
         }
         fn next(&mut self) -> Option<T> {
