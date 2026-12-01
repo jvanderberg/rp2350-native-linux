@@ -37,10 +37,18 @@ _start:
 "#
 );
 
-/// An internal compiler error: the location, without core::fmt.
+/// An internal compiler error: the location, without core::fmt. After the
+/// kernel refused memory (alloc's error handler panics), an out-of-memory
+/// error instead (G230).
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     let mut o = driver::Out::new();
+    let n = heap::failed();
+    if n != 0 {
+        o.s("rsc: error: out of memory: the kernel gave no ").u(n as u64 / 1024).s(" KiB more (").u(heap::stats().0 as u64 / 1024).s(" KiB in use)\n");
+        let _ = arm::write_all(2, &o.0);
+        arm::exit(driver::EXIT_ERROR)
+    }
     o.s("rsc: internal compiler error");
     if let Some(l) = info.location() {
         o.s(" at ").s(l.file()).s(":").u(l.line() as u64).s(":").u(l.column() as u64);

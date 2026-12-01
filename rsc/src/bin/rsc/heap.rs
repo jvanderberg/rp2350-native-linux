@@ -68,6 +68,9 @@ struct State {
     /// Bytes mapped now and at most, chunks and large blocks together
     mapped: usize,
     peak: usize,
+    /// The size of the last mapping the kernel refused, until one succeeds
+    /// (G230: the panic it leads to is an out-of-memory error)
+    failed: usize,
 }
 
 pub struct Heap(UnsafeCell<State>);
@@ -84,6 +87,7 @@ static HEAP: Heap = Heap(UnsafeCell::new(State {
     spare: 0,
     mapped: 0,
     peak: 0,
+    failed: 0,
 }));
 
 fn pages(n: usize) -> usize {
@@ -109,6 +113,12 @@ pub fn stats() -> (usize, usize) {
     (s.mapped, s.peak)
 }
 
+/// The size of the mapping the kernel last refused, 0 when the last one
+/// succeeded.
+pub fn failed() -> usize {
+    unsafe { (*HEAP.0.get()).failed }
+}
+
 impl State {
     fn count(&mut self, delta: isize) {
         self.mapped = (self.mapped as isize + delta) as usize;
@@ -120,10 +130,14 @@ impl State {
     fn map(&mut self, len: usize) -> *mut u8 {
         match arm::mmap(len) {
             Ok(p) => {
+                self.failed = 0;
                 self.count(len as isize);
                 p
             }
-            Err(_) => null_mut(),
+            Err(_) => {
+                self.failed = len;
+                null_mut()
+            }
         }
     }
 
