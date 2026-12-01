@@ -507,6 +507,8 @@ pub unsafe fn rs_readlink(path: *const u8, len: usize, buf: *mut u8, cap: usize)
 pub fn rs_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 { loop {} }
 pub fn is_copy<T>() -> bool { loop {} }
 pub fn needs_drop<T>() -> bool { loop {} }
+pub fn size_of_val<T: ?Sized>(v: &T) -> usize { loop {} }
+pub fn align_of_val<T: ?Sized>(v: &T) -> usize { loop {} }
 ";
 
 /// The intrinsics from `Intr::Read` on (contract 3.5.2): each a call of
@@ -564,14 +566,16 @@ pub enum Intr {
     // (not runtime calls: after the SYS_NAMES run)
     IsCopy,
     NeedsDrop,
+    SizeOfVal,
+    AlignOfVal,
 }
 
 /// Every `Intr`, at its discriminant.
-pub static INTRS: [Intr; 43] = {
+pub static INTRS: [Intr; 45] = {
     use Intr::*;
     [
         SizeOf, AlignOf, Forget, PtrRead, PtrWrite, PtrAdd, SliceFromRawParts, SliceFromRawPartsMut, StrFromUtf8Unchecked, CharFromU32Unchecked, Alloc, Realloc, Dealloc, PanicStr, PanicBounds, PanicUnwrapNone, PanicUnwrapErr, PanicUnwrapErrOk, PanicExpectErr, Read, WriteFd, Open, Close, Unlink, StdinFill,
-        StdinConsume, StdoutWrite, StdoutTryFlush, StderrWrite, ArgsLen, Arg, Strerror, Getenv, Setenv, Unsetenv, Mkdir, Rmdir, Opendir, Getdents, Readlink, Fcntl, IsCopy, NeedsDrop,
+        StdinConsume, StdoutWrite, StdoutTryFlush, StderrWrite, ArgsLen, Arg, Strerror, Getenv, Setenv, Unsetenv, Mkdir, Rmdir, Opendir, Getdents, Readlink, Fcntl, IsCopy, NeedsDrop, SizeOfVal, AlignOfVal,
     ]
 };
 
@@ -582,6 +586,8 @@ pub fn intr_of(name: &[u8]) -> Option<Intr> {
         b"align_of" => Intr::AlignOf,
         b"is_copy" => Intr::IsCopy,
         b"needs_drop" => Intr::NeedsDrop,
+        b"size_of_val" => Intr::SizeOfVal,
+        b"align_of_val" => Intr::AlignOfVal,
         b"forget" => Intr::Forget,
         b"ptr_read" => Intr::PtrRead,
         b"ptr_write" => Intr::PtrWrite,

@@ -3,7 +3,7 @@
 use super::intrinsics::{ptr_read, ptr_write};
 use super::default::Default;
 
-pub use super::intrinsics::{align_of, forget, size_of};
+pub use super::intrinsics::{align_of, align_of_val, forget, size_of, size_of_val};
 
 pub fn drop<T>(_x: T) {}
 

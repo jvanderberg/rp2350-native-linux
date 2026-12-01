@@ -163,6 +163,7 @@ Eq and Debug derived; its Hash is hash.rs's).
 |---|---|
 | `size_of<T>() -> usize`, `align_of<T>() -> usize` | `Rvalue::NullaryOp(SizeOf/AlignOf, T)` |
 | `needs_drop<T>() -> bool` | `Rvalue::NullaryOp(NeedsDrop, T)`: whether dropping a T runs code (constant in each instance; mono drops the branch not taken) |
+| `size_of_val<T: ?Sized>(v: &T) -> usize`, `align_of_val` | G237: a Sized T's `SizeOf`; str, a slice or a G234 struct: `(SizeOf + Len(*v) * ElemSize + AlignOf - 1) & !(AlignOf - 1)` (a generic T branches on `IsSized`, which mono folds); `align_of_val` is `AlignOf` (an unsized T's includes its tail's) |
 | `unsafe ptr_add<T>(p: *mut T, n: usize) -> *mut T` | `BinOp::Offset` (in elements) |
 | `unsafe ptr_read<T>(p: *const T) -> T` | a load of a `T` (a move out, no drop of the source) |
 | `unsafe ptr_write<T>(p: *mut T, v: T)` | a store (no drop of the old value) |

@@ -620,7 +620,10 @@ impl<'t> Cx<'t> {
         Ok(match op {
             NullOp::IsCopy => self.tcx.is_copy(t) as u32,
             NullOp::NeedsDrop => (self.tcx.needs_drop(t) != Some(false)) as u32,
-            _ if l.class == Class::Unsized => return Err(err("size_of or align_of an unsized type")),
+            NullOp::IsSized => (l.class != Class::Unsized) as u32,
+            // G237: an unsized T's prefix, alignment and tail element
+            _ if l.class == Class::Unsized && l.elem.is_none() => return Err(err("size_of_val or align_of_val of a dyn value")),
+            NullOp::ElemSize => l.elem.map_or(0, |e| e.1),
             NullOp::SizeOf => l.size,
             NullOp::AlignOf => l.align,
         })
