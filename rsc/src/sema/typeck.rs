@@ -1645,7 +1645,13 @@ impl<'a> Ck<'a> {
         let mut tys = Vec::new();
         for g in self.ast.list(l).to_vec() {
             match g {
-                ast::GenericArg::Type(x) => tys.push(x),
+                // (G209: a const argument, `len::<3>()`, `f::<{ N }>()`:
+                // a length carrier `[(); n]`)
+                ast::GenericArg::Const(e) => tys.push(Err(Err(e))),
+                ast::GenericArg::Type(x) => tys.push(match self.ast[x].kind {
+                    ast::TyKind::Path(p) if self.s.const_param_path(self.ast, p, self.scope).is_some() => Err(Ok(p)),
+                    _ => Ok(x),
+                }),
                 ast::GenericArg::Lifetime(_) => {}
                 _ => {
                     self.s.unsupported(self.file, sp, "this generic argument");
@@ -1660,7 +1666,26 @@ impl<'a> Ck<'a> {
         }
         let mut out = Vec::new();
         for x in tys {
-            out.push(self.s.resolve_ty(self.ast, x, self.scope, self.self_ty, self.file, Some(&mut self.inf)));
+            let t = match x {
+                Ok(x) => self.s.resolve_ty(self.ast, x, self.scope, self.self_ty, self.file, Some(&mut self.inf)),
+                Err(c) => {
+                    let i = match c {
+                        Ok(p) => self.s.const_param_path(self.ast, p, self.scope),
+                        Err(e) => self.s.const_param(self.ast, self.peel(e), self.scope),
+                    };
+                    let n = match (i, c) {
+                        (Some(i), _) => crate::ty::LENP + i,
+                        (None, Err(e)) => match self.s.eval_in(self.ast, e, self.scope, self.self_ty, self.file, self.s.p.usize_) {
+                            Some(CVal::Int(v)) => v as u32,
+                            _ => 0,
+                        },
+                        _ => 0,
+                    };
+                    let unit = self.s.p.unit;
+                    self.mk(TyKind::Array(unit, n))
+                }
+            };
+            out.push(t);
         }
         Some(out)
     }
@@ -2183,6 +2208,23 @@ impl<'a> Ck<'a> {
         (iv, ta, ok)
     }
 
+    /// G209: `f`'s const parameters (`[T; N]` in its signature) not given
+    /// at a call: length variables, for the arguments or the expected type
+    /// to decide. `targs` shallow after, so `subst` sees the carriers.
+    #[inline(never)]
+    fn const_slots(&mut self, f: FnId, targs: &mut [TyId]) {
+        let (ps, r) = self.s.sig_of(f, &[]);
+        for j in 0..targs.len().min(64) {
+            let t = self.sh(targs[j]);
+            if is_var(t) && ps.iter().chain([&r]).any(|&p| super::traits::any_marker(&self.s.tcx, p, 1u64 << j)) {
+                let (unit, n) = (self.s.p.unit, self.inf.new_len());
+                let c = self.mk(TyKind::Array(unit, n));
+                self.unify(t, c);
+            }
+            targs[j] = self.sh(targs[j]);
+        }
+    }
+
     /// The arrays of `t` where `pat` has a const parameter's length
     /// (`[T; N]`): each the carrier of its parameter, in `out`.
     fn bind_lens(&self, pat: TyId, t: TyId, out: &mut [Option<TyId>]) {
@@ -2462,10 +2504,11 @@ impl<'a> Ck<'a> {
         match res {
             Res::Fn(fid) => {
                 self.t.res[e.index()] = Res::Fn(fid);
-                let targs = match self.kind_of(ft) {
+                let mut targs = match self.kind_of(ft) {
                     Some(TyKind::FnDef(_, a)) => a,
                     _ => Vec::new(),
                 };
+                self.const_slots(fid, &mut targs);
                 let (ps, r) = self.sig_of(fid, &targs);
                 // G124: `Box::new(|x| ..)` (an Rc's too) at an expected
                 // `Box<dyn Fn*(..)>`: the dyn, for the closure's signature

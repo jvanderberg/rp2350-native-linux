@@ -82,6 +82,10 @@ pub enum Mutbl {
 /// An array length at or above this is const parameter `n - LENP`'s
 /// (plan 3.9): bound as a carrier `[_; n]` in that parameter's slot.
 pub const LENP: u32 = 0xFFFF_0000;
+/// G209: a length at or above this (below LENP) is typeck's: the length of
+/// variable `n - LENV` once bound (to an array), only while a body is
+/// checked (a fn's const parameter at a call).
+pub const LENV: u32 = 0xFFFE_0000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TyKind {

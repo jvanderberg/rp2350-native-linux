@@ -9,7 +9,7 @@
 
 use alloc::vec::Vec;
 
-use crate::ty::{Tcx, TyId, TyKind};
+use crate::ty::{Tcx, TyId, TyKind, LENP, LENV};
 
 pub const VAR_BIT: u32 = 1 << 31;
 
@@ -64,6 +64,28 @@ impl Infer {
     pub fn new_var(&mut self, kind: VarKind) -> TyId {
         self.vars.push(Var { kind, val: None });
         TyId(VAR_BIT | (self.vars.len() as u32 - 1))
+    }
+
+    /// G209: a length variable (a fn's const parameter at a call): a
+    /// general variable, bound to an array of the length.
+    pub fn new_len(&mut self) -> u32 {
+        LENV + (self.new_var(VarKind::Gen).0 & !VAR_BIT).min(0xFFFF)
+    }
+
+    /// Length `n`, through a bound length variable: still one (its
+    /// variable) if unbound.
+    fn len(&self, tcx: &Tcx, n: u32) -> Result<u32, TyId> {
+        if !(LENV..LENP).contains(&n) {
+            return Ok(n);
+        }
+        let v = self.shallow(TyId(VAR_BIT | (n - LENV)));
+        if is_var(v) {
+            return Err(v);
+        }
+        match tcx.kind(v) {
+            TyKind::Array(_, k) => self.len(tcx, *k),
+            _ => Ok(n),
+        }
     }
 
     /// The kind of an unbound variable (after `shallow`).
@@ -152,9 +174,16 @@ impl Infer {
                         let (x, y) = (*x, *y);
                         self.unify(tcx, x, y)
                     }
-                    (TyKind::Array(x, n), TyKind::Array(y, k)) if n == k => {
+                    (TyKind::Array(x, n), TyKind::Array(y, k)) => {
                         let (x, y) = (*x, *y);
-                        self.unify(tcx, x, y)
+                        // (G209: a length variable binds to the other array)
+                        let ok = match (self.len(tcx, *n), self.len(tcx, *k)) {
+                            (Ok(n), Ok(k)) => n == k,
+                            (Err(v), Err(w)) if v == w => true,
+                            (Err(v), _) => self.bind_to(v, VarKind::Gen, tcx, b),
+                            (_, Err(w)) => self.bind_to(w, VarKind::Gen, tcx, a),
+                        };
+                        ok && self.unify(tcx, x, y)
                     }
                     (TyKind::Slice(x), TyKind::Slice(y)) => {
                         let (x, y) = (*x, *y);
@@ -225,7 +254,8 @@ impl Infer {
         }
         match tcx.kind(t) {
             TyKind::Tuple(xs) | TyKind::Adt(_, xs) | TyKind::FnDef(_, xs) | TyKind::Closure(_, xs) | TyKind::Dyn(_, xs) => xs.iter().any(|&x| self.has_vars(tcx, x)),
-            TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => self.has_vars(tcx, *x),
+            TyKind::Array(x, n) => self.len(tcx, *n).is_err() || self.has_vars(tcx, *x),
+            TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Slice(x) => self.has_vars(tcx, *x),
             TyKind::FnPtr(xs, r) => xs.iter().any(|&x| self.has_vars(tcx, x)) || self.has_vars(tcx, *r),
             _ => false,
         }
@@ -254,7 +284,8 @@ impl Infer {
         }
         match tcx.kind(t) {
             TyKind::Tuple(xs) | TyKind::Adt(_, xs) | TyKind::FnDef(_, xs) | TyKind::Closure(_, xs) | TyKind::Dyn(_, xs) => xs.iter().any(|&x| Self::mentions_var(tcx, x)),
-            TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => Self::mentions_var(tcx, *x),
+            TyKind::Array(x, n) => (LENV..LENP).contains(n) || Self::mentions_var(tcx, *x),
+            TyKind::Ref(_, x) | TyKind::RawPtr(_, x) | TyKind::Slice(x) => Self::mentions_var(tcx, *x),
             TyKind::FnPtr(xs, r) => xs.iter().any(|&x| Self::mentions_var(tcx, x)) || Self::mentions_var(tcx, *r),
             _ => false,
         }
@@ -279,7 +310,7 @@ impl Infer {
             TyKind::Closure(c, xs) => TyKind::Closure(c, xs.iter().map(|&x| self.resolve(tcx, x, fallback)).collect()),
             TyKind::Ref(m, x) => TyKind::Ref(m, self.resolve(tcx, x, fallback)),
             TyKind::RawPtr(m, x) => TyKind::RawPtr(m, self.resolve(tcx, x, fallback)),
-            TyKind::Array(x, n) => TyKind::Array(self.resolve(tcx, x, fallback), n),
+            TyKind::Array(x, n) => TyKind::Array(self.resolve(tcx, x, fallback), self.len(tcx, n).unwrap_or(n)),
             TyKind::Slice(x) => TyKind::Slice(self.resolve(tcx, x, fallback)),
             TyKind::FnPtr(xs, r) => {
                 let xs = xs.iter().map(|&x| self.resolve(tcx, x, fallback)).collect();
