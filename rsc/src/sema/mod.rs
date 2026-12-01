@@ -1590,8 +1590,9 @@ impl Sema {
                 self.ty_str_into(*x, out);
                 out.push_str("; ");
                 // (a const parameter's: plan 3.9)
-                out.push_str(if *n >= crate::ty::LENP { "N" } else { "" });
-                if *n < crate::ty::LENP {
+                // (G209: a length variable's, `_`)
+                out.push_str(if *n >= crate::ty::LENP { "N" } else if *n >= crate::ty::LENV { "_" } else { "" });
+                if *n < crate::ty::LENV {
                     out.push_str(&num(*n as u64));
                 }
                 out.push(']');

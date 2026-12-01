@@ -1282,6 +1282,11 @@ impl Sema {
     /// Expression `e` as a const parameter (plan 3.9): its slot.
     pub fn const_param(&self, ast: &Ast, e: crate::syntax::ast::ExprId, scope: ScopeId) -> Option<u32> {
         let crate::syntax::ast::ExprKind::Path(p) = ast[e].kind else { return None };
+        self.const_param_path(ast, p, scope)
+    }
+
+    /// As `const_param`, of a path (G209: `f::<N>()` parses `N` a type).
+    pub fn const_param_path(&self, ast: &Ast, p: PathId, scope: ScopeId) -> Option<u32> {
         let [s] = ast.list(ast[p].segs) else { return None };
         match self.lookup(scope, s.name, Ns::Value) {
             Some(Def::Prim(t)) if s.args.is_none() && ast[p].qself.is_none() => match *self.kind(t) {
@@ -2567,7 +2572,10 @@ impl Sema {
         let decl = ast[fd];
         // the fn's own type parameters, after its impl's
         self.fn_outer = core::mem::take(&mut pf.bounds);
+        // (G209: a fn's `const N: usize` too)
+        self.const_ok = true;
         let (mut fsc, mut n, mut copy, mut own) = self.type_params(ast, decl.generics, sc, ig.0, self_ty, true, file);
+        self.const_ok = false;
         // `impl Trait` parameters (4.12): anonymous type parameters, after
         // the written ones (not in a turbofish), with their bounds
         let mut found = Vec::new();
@@ -2606,7 +2614,7 @@ impl Sema {
                 }
             }
         }
-        let written = ast.list(ast.generics(decl.generics).params).iter().filter(|g| matches!(g.kind, ast::GenericParamKind::Type(..))).count() as u32;
+        let written = ast.list(ast.generics(decl.generics).params).iter().filter(|g| !matches!(g.kind, ast::GenericParamKind::Lifetime(..))).count() as u32;
         if n > written {
             self.hidden.push((f, n - written));
         }
