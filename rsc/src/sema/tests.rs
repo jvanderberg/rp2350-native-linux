@@ -3056,3 +3056,14 @@ fn fn_item_cast() {
     assert_eq!(codes("fn main() { let _ = 0usize as fn(); }"), ["E0606"]);
     assert_eq!(codes("fn main() { let c = || 1; let _ = c as usize; }"), ["E0605"]);
 }
+
+/// G234: a struct ending in str or a slice is unsized: a pointer to it is
+/// fat (cast from `*const str`, not to or from an integer).
+#[test]
+fn unsized_newtype() {
+    let ok = "struct P { inner: str }\nstruct Q { n: u32, p: P }\nfn main() { let s = \"ab\"; let p = unsafe { &*(s as *const str as *const P) }; let _ = &p.inner; let _ = p as *const P as *const u8 as usize; let q = unsafe { &*(s as *const str as *const Q) }; let _ = q.p.inner.len(); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    assert_eq!(codes("struct P { inner: [u8] }\nfn f(p: &P) -> usize { p as *const P as usize }\nfn main() {}"), ["E0606"]);
+    // (Q ends in P: unsized too)
+    assert_eq!(codes("struct P { inner: [u8] }\nstruct Q { n: u8, p: P }\nfn main() { let _ = 0usize as *const Q; }"), ["E0606"]);
+}

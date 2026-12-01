@@ -212,14 +212,14 @@ impl Layouts {
                 Layout { class: Class::Unsized, elem: Some((u8t, 1)), ..Layout::zst() }
             }
             TyKind::Slice(e) => {
-                let es = self.sa(tcx, e).0;
-                Layout { class: Class::Unsized, elem: Some((e, es)), ..Layout::zst() }
+                let (es, ea) = self.sa(tcx, e);
+                Layout { align: ea, class: Class::Unsized, elem: Some((e, es)), ..Layout::zst() }
             }
             TyKind::Dyn(..) => Layout { class: Class::Unsized, ..Layout::zst() },
             // a Param never reaches a concrete body before M5
             TyKind::Never | TyKind::FnDef(..) | TyKind::Param(_) => Layout::zst(),
             TyKind::Ref(_, p) | TyKind::RawPtr(_, p) => {
-                let mut l = if matches!(tcx.kind(p), TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..)) {
+                let mut l = if tcx.unsized_tail(p).is_some() {
                     Layout { size: 8, align: 4, class: Class::Pair, ..Layout::zst() }
                 } else {
                     Layout::scalar(4, false)
@@ -345,9 +345,14 @@ impl Layouts {
         let mut align = 1;
         let mut fields = Vec::new();
         let mut niche: Option<Niche> = None;
+        let mut tail = None;
         for &f in fs {
             let l = self.of(tcx, f);
             let (fsz, fa, fnc) = (l.size, l.align, l.niche);
+            // G234: a struct ending in an unsized field is unsized itself
+            if l.class == Class::Unsized {
+                tail = Some(l.elem);
+            }
             off = align_up(off, fa);
             fields.push(off);
             // the largest (the first on a tie)
@@ -356,6 +361,10 @@ impl Layouts {
             }
             off += fsz;
             align = align.max(fa);
+        }
+        if let Some(elem) = tail {
+            // (size: the sized prefix, the tail's offset)
+            return Layout { size: off, align, class: Class::Unsized, fields, elem, ..Layout::zst() };
         }
         let size = align_up(off, align);
         let class = if size == 0 { Class::Zst } else { Class::Mem };

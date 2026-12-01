@@ -1724,6 +1724,14 @@ impl<'a, 't> Sel<'a, 't> {
                 self.push(I::Dp { op: Dp::Sub, s: false, rd: nn, rn: n, b });
                 Ok((np, nn))
             }
+            // G234: the unsized last field of an unsized struct
+            Some((&Proj::Field(f), pre)) => {
+                let pre = Place { local: q.local, proj: pre.to_vec() };
+                let (p, n) = self.slice_parts(&pre)?;
+                let pt = self.place_ty(&pre)?;
+                let off = self.cx.field_off(pt, None, f)?;
+                Ok((self.addr(Base::R(p), off as i32), n))
+            }
             _ => Err(err("unsized place: not a deref or subslice")),
         }
     }
@@ -1736,7 +1744,7 @@ impl<'a, 't> Sel<'a, 't> {
             self.push(I::Imm { rd: r, v: n });
             return Ok(r);
         }
-        if let Some((Proj::Subslice { .. }, _)) = q.proj.split_last() {
+        if let Some((Proj::Subslice { .. } | Proj::Field(_), _)) = q.proj.split_last() {
             return Ok(self.slice_parts(q)?.1);
         }
         let Some((Proj::Deref, pre)) = q.proj.split_last() else {
