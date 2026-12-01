@@ -3046,3 +3046,13 @@ fn extern_c_fn_defs() {
         assert!(show(&d).contains(what) && show(&d).contains("not supported"), "{src}:\n{}", show(&d));
     }
 }
+
+/// G232: a fn item or a fn pointer `as` an integer or a thin raw pointer
+/// (its address); not back (`0usize as fn()`), not a closure.
+#[test]
+fn fn_item_cast() {
+    let ok = "extern \"C\" fn h(_: i32) {}\nfn g() {}\nfn main() { let _ = h as usize; let _ = g as u64; let f: fn() = g; let _ = f as usize; let _ = f as *const (); let _ = g as *const u8; }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    assert_eq!(codes("fn main() { let _ = 0usize as fn(); }"), ["E0606"]);
+    assert_eq!(codes("fn main() { let c = || 1; let _ = c as usize; }"), ["E0605"]);
+}

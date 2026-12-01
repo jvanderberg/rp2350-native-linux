@@ -2431,6 +2431,11 @@ impl<'a> Ck<'a> {
             (Some(VarKind::Int), _, Some(TyKind::RawPtr(_, p))) | (_, Some(TyKind::Int(_)), Some(TyKind::RawPtr(_, p))) => self.thin(p),
             (_, Some(TyKind::RawPtr(_, p)), Some(TyKind::Int(_))) => self.thin(p),
             (_, Some(TyKind::FnDef(..)), Some(TyKind::FnPtr(..))) => true,
+            // G232: a fn item or a fn pointer to an integer (its address;
+            // rustc warns for a fn item, function_casts_as_integer) or to a
+            // thin raw pointer. Not back: `0usize as fn()` stays E0605.
+            (_, Some(TyKind::FnDef(..) | TyKind::FnPtr(..)), Some(TyKind::Int(_))) => true,
+            (_, Some(TyKind::FnDef(..) | TyKind::FnPtr(..)), Some(TyKind::RawPtr(_, p))) => self.thin(p),
             _ => {
                 if self.unify(f, to) {
                     true

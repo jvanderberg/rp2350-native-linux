@@ -984,16 +984,7 @@ impl<'a> B<'a> {
                 _ => return op,
             };
             let fp = self.fn_ptr_ty(f, &targs);
-            let c = self.s.callee(f, targs);
-            // (a trait's declaration may land on a compiler-known operator)
-            if self.s.is_track_caller(f) || matches!(c, Callee::Fn(x) if self.s.is_track_caller(x)) {
-                self.s.unsupported(self.file, span, "the address of a `#[track_caller]` fn");
-            }
-            let kind = match c {
-                Callee::Fn(f) => ConstKind::FnAddr(f),
-                Callee::Generic(f, a) | Callee::Trait(f, a) => ConstKind::GenericFnAddr(f, a),
-                Callee::Ptr(_) | Callee::Virtual(..) => ConstKind::Zst,
-            };
+            let kind = self.fn_addr(f, targs, span);
             return Operand::Const(Const { ty: fp, kind });
         }
         // autoref of `a[r]` (a range): a subslice
@@ -2439,6 +2430,21 @@ impl<'a> B<'a> {
         self.use_place(proj(&place, Proj::Deref), inner)
     }
 
+    /// The address of fn `f` at `targs` (a reify's, a cast's): an instance's
+    /// once mono decides it.
+    fn fn_addr(&mut self, f: FnId, targs: Vec<TyId>, span: Sp) -> ConstKind {
+        let c = self.s.callee(f, targs);
+        // (a trait's declaration may land on a compiler-known operator)
+        if self.s.is_track_caller(f) || matches!(c, Callee::Fn(x) if self.s.is_track_caller(x)) {
+            self.s.unsupported(self.file, span, "the address of a `#[track_caller]` fn");
+        }
+        match c {
+            Callee::Fn(f) => ConstKind::FnAddr(f),
+            Callee::Generic(f, a) | Callee::Trait(f, a) => ConstKind::GenericFnAddr(f, a),
+            Callee::Ptr(_) | Callee::Virtual(..) => ConstKind::Zst,
+        }
+    }
+
     fn cast(&mut self, o: Operand, from: TyId, to: TyId, span: Sp) -> Rvalue {
         let fk = self.s.tcx.kind(from).clone();
         let tk = self.s.tcx.kind(to).clone();
@@ -2447,7 +2453,19 @@ impl<'a> B<'a> {
             (TyKind::Int(_), TyKind::Float(_)) => CastKind::IntToFloat,
             (TyKind::Float(_), TyKind::Int(_)) => CastKind::FloatToInt,
             (TyKind::Float(_), TyKind::Float(_)) => CastKind::FloatToFloat,
-            (TyKind::FnDef(..), TyKind::FnPtr(..)) => CastKind::FnToPtr,
+            // a fn item to a fn pointer, and (G232) to an integer or a raw
+            // pointer: its address as a reify's (an instance's, so
+            // `id::<u8> as usize` too), then on as a fn pointer
+            (TyKind::FnDef(f, targs), TyKind::FnPtr(..) | TyKind::Int(_) | TyKind::RawPtr(..)) => {
+                let (f, targs) = (*f, targs.clone());
+                let fp = self.fn_ptr_ty(f, &targs);
+                let kind = self.fn_addr(f, targs, span);
+                let a = self.rv_temp(Rvalue::Use(Operand::Const(Const { ty: fp, kind })), fp, span);
+                return self.cast(Operand::Move(Place::local(a)), fp, to, span);
+            }
+            // a fn pointer is a usize to codegen (layout::int_of); to a raw
+            // pointer it is PtrToPtr (below)
+            (TyKind::FnPtr(..), TyKind::Int(_)) => CastKind::IntToInt,
             // a thin pointer is a usize to codegen
             (TyKind::Int(_), TyKind::RawPtr(..)) | (TyKind::RawPtr(..), TyKind::Int(_)) => CastKind::IntToInt,
             (TyKind::Adt(..), TyKind::Int(_)) => {
