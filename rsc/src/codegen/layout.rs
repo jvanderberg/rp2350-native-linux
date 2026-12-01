@@ -253,6 +253,18 @@ impl Layouts {
                         (0..nf).map(|f| tcx.field_ty(a, &args, v, f)).collect()
                     })
                     .collect();
+                // G176: a union's fields all at 0, its size the largest
+                if kind == AdtKind::Union {
+                    let mut l = self.record(tcx, &vfields[0]);
+                    let mut size = 0;
+                    for (k, &f) in vfields[0].iter().enumerate() {
+                        size = size.max(self.of(tcx, f).size);
+                        l.fields[k] = 0;
+                    }
+                    l.size = align_up(size, l.align);
+                    l.niche = None;
+                    return l;
+                }
                 if kind == AdtKind::Struct || nv == 1 {
                     let fs = vfields.into_iter().next().unwrap_or_default();
                     let mut l = self.record(tcx, &fs);

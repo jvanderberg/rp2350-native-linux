@@ -401,7 +401,8 @@ impl<'a> V<'a> {
                     AggKind::Adt(a, v, args) => {
                         let ad = tcx.adt(*a);
                         match ad.variants.get(*v as usize) {
-                            Some(vd) if vd.fields.len() == ops.len() => {}
+                            // (G176: a union's is empty, its field assigned after)
+                            Some(vd) if vd.fields.len() == ops.len() || ad.kind == AdtKind::Union && ops.is_empty() => {}
                             _ => self.fail("an aggregate with the wrong number of fields"),
                         }
                         self.find(TyKind::Adt(*a, args.clone()))

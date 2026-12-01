@@ -712,8 +712,9 @@ impl<'a, 't> Sel<'a, 't> {
                     TyKind::Closure(c, _) => self.cx.tcx.closures[c.0 as usize].upvars.len(),
                     TyKind::Adt(a, _) => {
                         let d = self.cx.tcx.adt(a);
-                        // (an enum in a niche: up to 8 bytes, as a tagged one)
-                        if d.variants.len() != 1 && (var.is_none() || l.size > 8) {
+                        // (an enum in a niche: up to 8 bytes, as a tagged one;
+                        // G176: a union's fields overlap, in memory)
+                        if d.variants.len() != 1 && (var.is_none() || l.size > 8) || d.kind == crate::ty::AdtKind::Union {
                             return Ok(false);
                         }
                         d.variants[var.unwrap_or(0) as usize].fields.len()
