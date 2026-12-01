@@ -362,7 +362,7 @@ vec/extend	2	works
 vec/fill	3	works		
 vec/from_array	2	reject-l	error[E0277]: the trait bound `Box<[u8]>: From<[u8; 2]>` is not satisfied	7:24: error[E0277]: the trait bound `Box<[u8]>: From<[u8; 2]>` is not satisfied
 vec/get	1	works		
-vec/iter_pos	2	reject-l	error[E0599]: no method named `rposition` found for `Iter<_>` in the current scope	6:68: error[E0599]: no method named `rposition` found for `Iter<_>` in the current scope | 6:79: error[E0308]: mismatched types: expected `_`, found a reference | 6:83: error[E0425]: cannot find value `x` in this scope
+vec/iter_pos	2	works		
 vec/iterate	1	works		
 vec/max_min	2	works		
 vec/modify	2	works		
