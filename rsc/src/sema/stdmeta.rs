@@ -75,14 +75,14 @@ impl LazyImpls for StdInfos {
         let (tr, self_ty, generics) = (d.u(), d.ty(), d.u());
         let l = d.u();
         let at = d.rd.at();
-        let (trait_args, copy_params, bounds) = (d.tys(), d.u64(), d.bounds());
+        let (trait_args, copy_params, unsized_ok, bounds) = (d.tys(), d.u64(), d.u64(), d.bounds());
         let k = d.n();
         let methods = (0..k).map(|_| d.opt().map(FnId)).collect();
         let file = d.file();
         if d.err.is_some() || n != len || at.checked_add(l) != Some(d.rd.at()) || d.rd.at() > n {
             self.failed.set(true);
         }
-        ImplInfo { tr, trait_args, self_ty, generics, copy_params, bounds, methods, file, sp: Sp::default() }
+        ImplInfo { tr, trait_args, self_ty, generics, copy_params, unsized_ok, bounds, methods, file, sp: Sp::default() }
     }
     fn failed(&self) -> bool {
         self.failed.get()
@@ -399,6 +399,7 @@ impl Sema {
             let mut r = En(Vec::new());
             r.tys(&im.trait_args);
             r.u(im.copy_params);
+            r.u(im.unsized_ok);
             r.bounds(&im.bounds);
             r.n(im.methods.len());
             for m in &im.methods {
