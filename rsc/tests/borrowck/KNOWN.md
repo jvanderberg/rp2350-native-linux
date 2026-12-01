@@ -187,6 +187,14 @@ From the 3.4 dyn import (batch 8), each with a known line:
 
 ## Borrowck's own
 
+- Format arguments (G194): rustc's `format_args!` borrows every argument
+  until its call; rsc's write_fmt reads each argument's place when its
+  piece is formatted and then FakeReads them all, so a loan an argument
+  holds stays live to the end. A non-scalar is formatted through a shared
+  borrow (E0502, as rustc), but a scalar by value: a read, so E0503 where
+  rustc says E0502 (`err_fmt_arg_scalar`; also `let x = &mut n;
+  println!("{}", n); *x += 1;`). A borrow per scalar argument would make
+  each one address-taken in codegen, so it's kept a wrong code.
 - dyn (3.4.8): a dyn's arguments have no region slots (only the object
   lifetime), so a call through `dyn Fn(&i32) -> &i32` relates nothing:
   its untupled operands don't line up with `call(&self, Args)` and it is
