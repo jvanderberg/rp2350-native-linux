@@ -5,3 +5,4 @@
 6150529 --size 1.0 --m5 --drop 0 --eq --ord --conv --m6 (gen.py of c012eb1)
 6150788 --size 1.0 --m5 --drop 0 --eq --ord --conv --m6 (gen.py of c012eb1)
 21900891 --size 1.0 --m5 --conv --m7 --num --io (gen.py of 2bea6fd7)
+22801458 --size 1.0 --m5 --eq --ord --m7 --num --enums (gen.py of 4dd4831a)
