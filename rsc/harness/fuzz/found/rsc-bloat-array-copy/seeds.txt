@@ -9,3 +9,4 @@
 25501547 --size 1.0 --m5 --conv --m7 --num --io (gen.py of 4e864773)
 25901219 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv --m6 (gen.py of 5c8e66b4)
 25902971 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv --m6 (gen.py of 5c8e66b4)
+27102626 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv --m6 (gen.py of 40ef7e68)
