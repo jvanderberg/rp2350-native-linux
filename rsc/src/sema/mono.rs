@@ -15,9 +15,11 @@ use super::*;
 use crate::ir::{AggKind, Body, Callee, Const, ConstKind, Local, Operand, Place, Rvalue, StmtKind, TermKind};
 use crate::ty::FnDef;
 
-/// How deep instances may request instances (rustc's recursion_limit is
-/// 128; polymorphic recursion would go on forever).
-pub const MAX_DEPTH: u32 = 64;
+/// How deep instances may request instances (polymorphic recursion would
+/// go on forever). G183: rustc's recursion_limit, 128: it counts an item's
+/// recurrences, this the chain, but a chain of 64 distinct generic fns (or
+/// 31 iterator adapters, two links each) is real. Mono is a queue: no stack.
+pub const MAX_DEPTH: u32 = 128;
 
 /// Whether `t` mentions a type parameter.
 pub fn has_param(tcx: &Tcx, t: TyId) -> bool {
