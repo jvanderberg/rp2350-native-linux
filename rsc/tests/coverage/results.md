@@ -1,6 +1,6 @@
 | Area | Probes | works | rejects (compiler) | rejects (std missing) | unsupported by design |
 |---|---|---|---|---|---|
-| advanced | 6 | 5 | 1 | 0 | 0 |
+| advanced | 6 | 6 | 0 | 0 | 0 |
 | basics | 23 | 22 | 1 | 0 | 0 |
 | closures | 12 | 12 | 0 | 0 | 0 |
 | coll | 7 | 7 | 0 | 0 | 0 |
@@ -22,4 +22,4 @@
 | structs | 10 | 10 | 0 | 0 | 0 |
 | traits | 43 | 41 | 0 | 1 | 1 |
 | vec | 30 | 29 | 0 | 1 | 0 |
-| **total** | **379** | **354** | **2** | **11** | **12** |
+| **total** | **379** | **355** | **1** | **11** | **12** |
