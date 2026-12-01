@@ -524,6 +524,13 @@ impl<'a> B<'a> {
         }
     }
 
+    /// `&place` in a new temp, and its type `&ty`.
+    #[inline(never)]
+    fn shared_ref(&mut self, place: Place, ty: TyId, span: Sp) -> (Local, TyId) {
+        let rt = self.ty(TyKind::Ref(Mutbl::Not, ty));
+        (self.rv_temp(Rvalue::Ref(BorrowKind::Shared, place), rt, span), rt)
+    }
+
     fn ptr_of(&mut self, place: Place, ty: TyId, m: Mutbl, span: Sp) -> Operand {
         let p = self.s.p;
         let rt = self.ty(TyKind::Ref(m, ty));
@@ -587,8 +594,7 @@ impl<'a> B<'a> {
             // `&[T]`: a thin pointer to it would lose the length, and its
             // Debug fn would call itself
             TyKind::Slice(_) => {
-                let rt = self.ty(TyKind::Ref(Mutbl::Not, ty));
-                let sr = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, place), rt, span);
+                let (sr, rt) = self.shared_ref(place, ty, span);
                 return self.fmt_value(tgt, Place::local(sr), rt, debug, ret, span);
             }
             // G135: core's text
@@ -658,8 +664,7 @@ impl<'a> B<'a> {
                 if let TyKind::Dyn(..) = k {
                     let tr = if debug { self.s.debug_trait } else { self.s.display_trait };
                     let decl = self.s.traits[tr as usize].items[0].decl;
-                    let rt = self.ty(TyKind::Ref(Mutbl::Not, ty));
-                    let sr = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, place), rt, span);
+                    let sr = self.shared_ref(place, ty, span).0;
                     let c = self.s.callee(decl, alloc::vec![ty]);
                     return self.fmt_call(c, sr, g, ret, span);
                 }
@@ -668,8 +673,7 @@ impl<'a> B<'a> {
                 // body inline at the place
                 if matches!(k, TyKind::Adt(..)) && self.s.tcx.unsized_tail(ty).is_some() {
                     if let Some(uf) = user_fmt(self.s, ty, debug) {
-                        let rt = self.ty(TyKind::Ref(Mutbl::Not, ty));
-                        let sr = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, place), rt, span);
+                        let sr = self.shared_ref(place, ty, span).0;
                         return self.fmt_call(Callee::Fn(uf), sr, g, ret, span);
                     }
                     if debug {
@@ -716,8 +720,7 @@ impl<'a> B<'a> {
         }
         let (pl, t) = self.deref_place(place.clone(), ty, span);
         if Some(a) == self.s.lang_vec {
-            let rt = self.ty(TyKind::Ref(Mutbl::Not, t));
-            let r = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, pl), rt, span);
+            let (r, rt) = self.shared_ref(pl, t, span);
             return Some((Place::local(r), rt));
         }
         Some((pl, t))
@@ -1188,11 +1191,25 @@ impl<'a> B<'a> {
     /// `lock`: print!'s (G244): rs_out_lock once the arguments are
     /// evaluated (as rustc's stdout lock), rs_out_unlock after the pieces.
     fn write_fmt(&mut self, w: Operand, plan: &FmtPlan, nl: bool, stop: Option<Bb>, lock: bool, span: Sp) {
-        let mut places = Vec::new();
-        let mut tys = Vec::new();
+        let mut places: Vec<Place> = Vec::new();
+        let mut tys: Vec<TyId> = Vec::new();
+        // rustc's format_args borrows each argument as it is evaluated, so
+        // a later argument's code (`q.pop()`) can't take an earlier one
+        // mutably (E0502): before an argument with code, the non-scalar
+        // ones before it are borrowed here, and the borrows held to the end
+        // (a FakeRead). Not a scalar: its borrow would make it address-taken.
+        let (mut held, mut nb) = (Vec::new(), 0);
         for a in plan.args.iter() {
             match *a {
                 crate::sema::typeck::FmtSrc::Expr(x) => {
+                    if !crate::sema::typeck::is_place(self.ast, x) {
+                        for k in nb..places.len() {
+                            if matches!(self.s.tcx.kind(tys[k]), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..)) {
+                                held.push(self.shared_ref(places[k].clone(), tys[k], span).0);
+                            }
+                        }
+                        nb = places.len();
+                    }
                     tys.push(self.adjusted_ty(x, self.ety(x)));
                     places.push(self.arg_place(x, span));
                 }
@@ -1256,6 +1273,9 @@ impl<'a> B<'a> {
         // a later argument reads its place: borrowck's use of each, no code
         for pl in places {
             self.stmt(StmtKind_::FakeRead(pl), span);
+        }
+        for l in held {
+            self.stmt(StmtKind_::FakeRead(Place::local(l)), span);
         }
     }
 
