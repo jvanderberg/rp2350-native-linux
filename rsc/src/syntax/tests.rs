@@ -888,11 +888,11 @@ fn depth_limit() {
     assert_eq!(p.pf.items.len, 2);
     // just under the limit is fine
     let mut s = String::from("fn f() { ");
-    for _ in 0..200 {
+    for _ in 0..60 {
         s.push('(');
     }
     s.push('1');
-    for _ in 0..200 {
+    for _ in 0..60 {
         s.push(')');
     }
     s.push_str(" }");

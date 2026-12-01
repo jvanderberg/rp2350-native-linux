@@ -92,15 +92,12 @@ pub struct B<'a> {
 /// its terminator they are moved once into a Vec of their final size, and
 /// the chunks go back for the next block. So only open blocks hold chunks,
 /// there is no Vec doubling with its copies, and no allocation over 2 KiB
-/// but a big block's own Vec (plan 4.3).
+/// but a big block's own Vec (plan 4.3). The blocks themselves are in
+/// pages of BLK_PAGE (G191: a fn of thousands of blocks had three Vecs
+/// of them doubling, 1.4 MB, beside `finish`'s copy).
 #[derive(Default)]
 pub struct Scratch {
-    terms: Vec<Terminator>,
-    /// Per block: its first and last chunk (NONE if none) and how many
-    /// statements they hold.
-    heads: Vec<(u32, u32, u32)>,
-    /// Per block: its statements so far, once terminated.
-    done: Vec<Vec<Stmt>>,
+    blks: Blks,
     /// The chunks in use: statements and the next chunk of the block.
     chunks: Vec<(Vec<Stmt>, u32)>,
     /// Entries of `chunks` free for reuse.
@@ -113,6 +110,63 @@ pub struct Scratch {
     locals: Vec<LocalDecl>,
 }
 
+/// A block being built: its terminator, its first and last chunk (NONE if
+/// none) with how many statements they hold, and its statements so far,
+/// once terminated.
+struct Blk {
+    term: Terminator,
+    head: (u32, u32, u32),
+    done: Vec<Stmt>,
+}
+
+/// The blocks, in pages of BLK_PAGE (each under the board allocator's 2
+/// KiB small-block limit): no doubling copies, and `finish` frees each
+/// page once it has moved its blocks out.
+#[derive(Default)]
+struct Blks {
+    pages: Vec<Vec<Blk>>,
+    n: usize,
+}
+
+const BLK_PAGE: usize = 16;
+
+impl Blks {
+    fn len(&self) -> usize {
+        self.n
+    }
+
+    fn push(&mut self, b: Blk) {
+        let p = self.n / BLK_PAGE;
+        if p == self.pages.len() {
+            self.pages.push(Vec::with_capacity(BLK_PAGE));
+        }
+        self.pages[p].push(b);
+        self.n += 1;
+    }
+
+    /// Empty, the first page kept for the next body.
+    fn clear(&mut self) {
+        self.pages.truncate(1);
+        if let Some(p) = self.pages.first_mut() {
+            p.clear();
+        }
+        self.n = 0;
+    }
+}
+
+impl core::ops::Index<usize> for Blks {
+    type Output = Blk;
+    fn index(&self, i: usize) -> &Blk {
+        &self.pages[i / BLK_PAGE][i % BLK_PAGE]
+    }
+}
+
+impl core::ops::IndexMut<usize> for Blks {
+    fn index_mut(&mut self, i: usize) -> &mut Blk {
+        &mut self.pages[i / BLK_PAGE][i % BLK_PAGE]
+    }
+}
+
 impl Scratch {
     /// Drops the buffers grown over `SCRATCH_MAX` bytes.
     fn trim(&mut self) {
@@ -121,9 +175,6 @@ impl Scratch {
                 *v = Vec::new();
             }
         }
-        t(&mut self.terms);
-        t(&mut self.heads);
-        t(&mut self.done);
         t(&mut self.chunks);
         t(&mut self.free);
         t(&mut self.borrowed);
@@ -187,9 +238,7 @@ impl<'a> B<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(s: &'a mut Sema, ast: &'a Ast, t: &'a Tables, f: FnId, file: FileId, span: Sp, ret: TyId) -> B<'a> {
         let mut sc = core::mem::take(&mut s.ir_scratch);
-        sc.terms.clear();
-        sc.heads.clear();
-        sc.done.clear();
+        sc.blks.clear();
         debug_assert!(sc.chunks.is_empty());
         sc.chunks.clear();
         sc.free.clear();
@@ -228,12 +277,12 @@ impl<'a> B<'a> {
     /// Removes blocks nothing reaches and renumbers the rest.
     pub fn finish(mut self) -> Body {
         // the open block: nothing reaches it unless something jumped there
-        let n = self.sc.terms.len();
+        let n = self.sc.blks.len();
         let mut seen = alloc::vec![false; n];
         let mut stack = alloc::vec![0usize];
         seen[0] = true;
         while let Some(i) = stack.pop() {
-            for_succs(&self.sc.terms[i].kind, |s| {
+            for_succs(&self.sc.blks[i].term.kind, |s| {
                 let s = s.0 as usize;
                 if !seen[s] {
                     seen[s] = true;
@@ -265,15 +314,20 @@ impl<'a> B<'a> {
         };
         let mut blocks: Vec<Block> = Vec::with_capacity(k as usize);
         for i in 0..n {
+            // (each page freed once its blocks are moved out)
+            if i % BLK_PAGE == 0 && i > 0 {
+                self.sc.blks.pages[i / BLK_PAGE - 1] = Vec::new();
+            }
             if !seen[i] {
                 // an unreachable block's statements: the chunks back
                 self.drop_chunks(i);
                 continue;
             }
-            let mut term = core::mem::replace(&mut self.sc.terms[i], Terminator { kind: TermKind::Unreachable, span: Sp::default() });
+            let bk = &mut self.sc.blks[i];
+            let mut term = core::mem::replace(&mut bk.term, Terminator { kind: TermKind::Unreachable, span: Sp::default() });
             remap(&mut term.kind, &map);
-            let mut stmts = core::mem::take(&mut self.sc.done[i]);
-            let (mut c, _, _) = self.sc.heads[i];
+            let mut stmts = core::mem::take(&mut bk.done);
+            let (mut c, _, _) = bk.head;
             if c == NONE {
                 // (small: the shrink is a small block's copy, and the body
                 // then goes on to borrowck and codegen at its exact size)
@@ -291,7 +345,7 @@ impl<'a> B<'a> {
                 }
                 let mut all = Vec::with_capacity(count);
                 all.extend(stmts.drain(..).filter(|s| !marker(s)));
-                let (mut c, _, _) = self.sc.heads[i];
+                let (mut c, _, _) = self.sc.blks[i].head;
                 while c != NONE {
                     let ch = &mut self.sc.chunks[c as usize];
                     all.extend(ch.0.drain(..).filter(|s| !marker(s)));
@@ -302,7 +356,7 @@ impl<'a> B<'a> {
             }
             blocks.push(Block { stmts, term });
         }
-        self.sc.terms.clear();
+        self.sc.blks.clear();
         self.sc.chunks.clear();
         self.sc.free.clear();
         self.body.blocks = blocks;
@@ -319,21 +373,19 @@ impl<'a> B<'a> {
     // ------------------------------------------------------------ blocks, locals
 
     pub fn new_block(&mut self) -> Bb {
-        self.sc.terms.push(Terminator { kind: TermKind::Unreachable, span: Sp::default() });
-        self.sc.heads.push((NONE, NONE, 0));
-        self.sc.done.push(Vec::new());
-        Bb(self.sc.terms.len() as u32 - 1)
+        self.sc.blks.push(Blk { term: Terminator { kind: TermKind::Unreachable, span: Sp::default() }, head: (NONE, NONE, 0), done: Vec::new() });
+        Bb(self.sc.blks.len() as u32 - 1)
     }
 
     /// Moves block `b`'s chunked statements into its own Vec, and the
     /// chunks back for reuse.
     fn seal(&mut self, b: usize) {
         let sc = &mut self.sc;
-        let (mut c, _, count) = sc.heads[b];
-        if c == NONE || (count as usize + sc.done[b].len()) * core::mem::size_of::<Stmt>() > SEAL_MAX {
+        let (mut c, _, count) = sc.blks[b].head;
+        if c == NONE || (count as usize + sc.blks[b].done.len()) * core::mem::size_of::<Stmt>() > SEAL_MAX {
             return;
         }
-        let v = &mut sc.done[b];
+        let v = &mut sc.blks[b].done;
         v.reserve_exact(count as usize);
         while c != NONE {
             let ch = &mut sc.chunks[c as usize];
@@ -346,13 +398,13 @@ impl<'a> B<'a> {
             sc.free.push(c);
             c = next;
         }
-        sc.heads[b] = (NONE, NONE, 0);
+        sc.blks[b].head = (NONE, NONE, 0);
     }
 
     /// Discards block `b`'s chunked statements.
     fn drop_chunks(&mut self, b: usize) {
         let sc = &mut self.sc;
-        let (mut c, _, _) = sc.heads[b];
+        let (mut c, _, _) = sc.blks[b].head;
         while c != NONE {
             let ch = &mut sc.chunks[c as usize];
             let next = ch.1;
@@ -364,7 +416,7 @@ impl<'a> B<'a> {
             sc.free.push(c);
             c = next;
         }
-        sc.heads[b] = (NONE, NONE, 0);
+        sc.blks[b].head = (NONE, NONE, 0);
     }
 
     pub fn stmt(&mut self, kind: StmtKind_, span: Sp) {
@@ -379,7 +431,7 @@ impl<'a> B<'a> {
             }
         }
         let b = self.cur.0 as usize;
-        let (first, last, count) = sc.heads[b];
+        let (first, last, count) = sc.blks[b].head;
         let last = if last == NONE || sc.chunks[last as usize].0.len() == CHUNK {
             let v = sc.spare.pop().unwrap_or_else(|| Vec::with_capacity(CHUNK));
             let c = match sc.free.pop() {
@@ -395,10 +447,10 @@ impl<'a> B<'a> {
             if last != NONE {
                 sc.chunks[last as usize].1 = c;
             }
-            sc.heads[b] = (if first == NONE { c } else { first }, c, count + 1);
+            sc.blks[b].head = (if first == NONE { c } else { first }, c, count + 1);
             c
         } else {
-            sc.heads[b].2 = count + 1;
+            sc.blks[b].head.2 = count + 1;
             last
         };
         sc.chunks[last as usize].0.push(Stmt { kind, span });
@@ -416,7 +468,7 @@ impl<'a> B<'a> {
                 let fail = self.new_block();
                 let targets = alloc::vec![(expected as u64, target)];
                 let b = self.cur.0 as usize;
-                self.sc.terms[b] = Terminator { kind: TermKind::SwitchInt { discr: cond, targets, otherwise: fail }, span };
+                self.sc.blks[b].term = Terminator { kind: TermKind::SwitchInt { discr: cond, targets, otherwise: fail }, span };
                 self.seal(b);
                 self.cur = fail;
                 self.panic_check(msg, span);
@@ -425,7 +477,7 @@ impl<'a> B<'a> {
             k => k,
         };
         let b = self.cur.0 as usize;
-        self.sc.terms[b] = Terminator { kind, span };
+        self.sc.blks[b].term = Terminator { kind, span };
         self.seal(b);
         self.cur = self.new_block();
     }
@@ -1041,6 +1093,7 @@ impl<'a> B<'a> {
 
     /// The value of `e` without its adjustments.
     fn operand_raw(&mut self, e: ExprId) -> Operand {
+        crate::sys::stack_check();
         let ex = self.ast[e];
         let ty = self.ety(e);
         match ex.kind {
@@ -1649,6 +1702,7 @@ impl<'a> B<'a> {
 
     /// Evaluates `e` into `dest`.
     pub fn expr_into(&mut self, dest: Place, e: ExprId) {
+        crate::sys::stack_check();
         let adj = self.t.adj(e);
         if adj != Adjust::default() {
             let op = self.adjusted(e, adj);
@@ -1658,68 +1712,38 @@ impl<'a> B<'a> {
         self.into_raw(dest, e)
     }
 
-    /// `expr_into` without `e`'s own adjustments.
+    /// `expr_into` without `e`'s own adjustments: the arms that only pass
+    /// `e` on here, the others in into_raw_arms (G182: its frame, the union
+    /// of their locals, was paid by every nesting level of an expression;
+    /// ~670 B on the board).
     fn into_raw(&mut self, dest: Place, e: ExprId) {
+        let span = self.sp(e);
+        match self.ast[e].kind {
+            ExprKind::Paren(x) => self.expr_into(dest, x),
+            ExprKind::Call(f, args) => self.call_expr(dest, e, f, args),
+            ExprKind::MethodCall(mc) => self.method_call(dest, e, mc),
+            ExprKind::If(..) => self.if_chain(dest, e),
+            ExprKind::Match(scrut, arms) => self.match_expr(dest, e, scrut, arms),
+            ExprKind::Struct(_, fields, base) => self.struct_lit(dest, e, fields, base),
+            ExprKind::Closure(c) => self.closure_expr(dest, e, c),
+            ExprKind::Macro(m) => self.macro_expr(dest, e, m),
+            ExprKind::Try(x) => self.try_expr(dest, e, x),
+            ExprKind::Binary(op, a, b) if !matches!(op, AB::And | AB::Or) => self.binary_into(dest, op, a, b, span, None),
+            _ => self.into_raw_arms(dest, e),
+        }
+    }
+
+    #[inline(never)]
+    fn into_raw_arms(&mut self, dest: Place, e: ExprId) {
         let ex = self.ast[e];
         let span = ex.sp;
         let ty = self.ety(e);
         let p = self.s.p;
         match ex.kind {
-            ExprKind::Paren(x) => self.expr_into(dest, x),
             ExprKind::Lit(_) | ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Unary(AU::Deref, _) => {
                 let op = self.operand_raw(e);
                 self.assign(dest, Rvalue::Use(op), span);
             }
-            ExprKind::Path(_) => match self.t.res(e) {
-                // a tuple ctor as a value (not called): it would need a
-                // synthesized ctor fn to take the address of
-                // G48: a tuple ctor as a value: its synthesized fn's address
-                Res::Ctor(a, v) if matches!(self.s.tcx.kind(ty), TyKind::FnPtr(..)) => {
-                    let kind = match self.s.tcx.kind(ty).clone() {
-                        TyKind::FnPtr(_, r) if self.s.adtinfo[a.0 as usize].lifetimes == 0 => {
-                            let targs = match self.s.tcx.kind(r) {
-                                TyKind::Adt(_, xs) => xs.clone(),
-                                _ => Vec::new(),
-                            };
-                            let f = clone::ctor_fn(self.s, a, v);
-                            match self.s.callee(f, targs) {
-                                Callee::Fn(f) => ConstKind::FnAddr(f),
-                                Callee::Generic(f, a) | Callee::Trait(f, a) => ConstKind::GenericFnAddr(f, a),
-                                Callee::Ptr(_) | Callee::Virtual(..) => ConstKind::Zst,
-                            }
-                        }
-                        _ => {
-                            self.s.unsupported(self.file, span, "a constructor of a type with lifetimes used as a function value");
-                            ConstKind::Zst
-                        }
-                    };
-                    self.assign(dest, Rvalue::Use(Operand::Const(Const { ty, kind })), span);
-                }
-                Res::Ctor(a, v) => {
-                    let args = match self.s.tcx.kind(ty) {
-                        TyKind::Adt(_, args) => args.clone(),
-                        _ => Vec::new(),
-                    };
-                    self.assign(dest, Rvalue::Aggregate(AggKind::Adt(a, v, args), Vec::new()), span);
-                }
-                Res::Const(c) if !self.is_static(c) => {
-                    let v = self.s.const_value(c).unwrap_or(CVal::Agg(Vec::new()));
-                    self.cval_into(dest, &v, ty, span);
-                }
-                Res::ConstFn(f) => {
-                    let c = self.s.callee(f, self.t.margs(e).to_vec());
-                    self.call_into(c, Vec::new(), dest, false, span);
-                }
-                // G153: N's value, `size_of::<[u8; N]>()` (mono sizes it)
-                Res::ConstParam(i) => {
-                    let at = self.ty(TyKind::Array(self.s.p.u8_, crate::ty::LENP + i));
-                    self.assign(dest, Rvalue::NullaryOp(NullOp::SizeOf, at), span);
-                }
-                _ => {
-                    let op = self.operand_raw(e);
-                    self.assign(dest, Rvalue::Use(op), span);
-                }
-            },
             ExprKind::Unary(op, x) => {
                 if op == AU::Neg && matches!(self.ast[self.peel(x)].kind, ExprKind::Lit(_)) && self.t.adj(x) == Adjust::default() {
                     let o = self.operand_raw(e);
@@ -1778,7 +1802,182 @@ impl<'a> B<'a> {
                 self.goto(join, span);
                 self.cur = join;
             }
-            ExprKind::Binary(op, a, b) => self.binary_into(dest, op, a, b, span, None),
+            ExprKind::Block(b, label) => {
+                if label.is_some() {
+                    // a `break` goes through `brk`: the tail's temporaries
+                    // that outlive the block (edition 2021) are live after
+                    // it on every path, so a break makes their storage live
+                    // (they are uninitialized there: no drop)
+                    let brk = self.new_block();
+                    let exit = self.new_block();
+                    let depth = self.scope_depth();
+                    self.loops.push(LoopFrame { expr: e, brk, cont: None, dest: dest.clone(), depth });
+                    let moved = self.block_into(dest, b);
+                    self.loops.pop();
+                    self.goto(exit, span);
+                    self.cur = brk;
+                    for l in moved {
+                        self.stmt(StmtKind_::StorageLive(l), span);
+                    }
+                    self.goto(exit, span);
+                    self.cur = exit;
+                } else {
+                    self.block_into(dest, b);
+                }
+            }
+            ExprKind::Loop(body, _) => {
+                let head = self.new_block();
+                let exit = self.new_block();
+                self.goto(head, span);
+                self.cur = head;
+                let depth = self.scope_depth();
+                self.loops.push(LoopFrame { expr: e, brk: exit, cont: Some(head), dest, depth });
+                self.block_discard(body);
+                self.loops.pop();
+                self.goto(head, span);
+                self.cur = exit;
+            }
+            ExprKind::While(c, body, _) => {
+                let head = self.new_block();
+                let exit = self.new_block();
+                self.goto(head, span);
+                self.cur = head;
+                let depth = self.scope_depth();
+                self.push_scope();
+                let fail = if self.has_let(c) { self.new_block() } else { exit };
+                self.cond(c, fail);
+                self.loops.push(LoopFrame { expr: e, brk: exit, cont: Some(head), dest: dest.clone(), depth });
+                self.block_discard(body);
+                self.loops.pop();
+                self.leave_on(fail, exit, depth, span);
+                self.pop_scope(span);
+                self.goto(head, span);
+                self.cur = exit;
+                self.assign(dest, Rvalue::Use(self.c_unit()), span);
+            }
+            ExprKind::Break(_, val) => {
+                let Some(target) = self.t.target(e) else {
+                    self.term(TermKind::Unreachable, span);
+                    return;
+                };
+                let Some(fi) = self.loops.iter().rposition(|l| l.expr == target) else { return };
+                let (fdest, brk, depth) = (self.loops[fi].dest.clone(), self.loops[fi].brk, self.loops[fi].depth);
+                match val {
+                    Some(v) => self.expr_into(fdest, v),
+                    None => {
+                        if !matches!(self.ast[target].kind, ExprKind::While(..) | ExprKind::For(..)) {
+                            self.assign(fdest, Rvalue::Use(self.c_unit()), span);
+                        }
+                    }
+                }
+                self.dead_above(depth, span);
+                self.goto(brk, span);
+            }
+            ExprKind::Return(val) => {
+                match val {
+                    Some(v) => self.expr_into(Place::local(RETURN_PLACE), v),
+                    None => self.assign(Place::local(RETURN_PLACE), Rvalue::Use(self.c_unit()), span),
+                }
+                self.dead_above(0, span);
+                self.term(TermKind::Return, span);
+            }
+            // `a..b` as a value: `Range { start: a, end: b }` (3.2.3)
+            ExprKind::Range(Some(a), Some(b), _) => self.range_value(dest, a, b, ty, span),
+            // `a..`, `..b`, `..`, `..=b` (G63, G63b): RangeFrom { start },
+            // RangeTo { end }, RangeFull, RangeToInclusive { end }
+            ExprKind::Range(a, b, _) => {
+                let TyKind::Adt(r, args) = self.s.tcx.kind(ty).clone() else { return };
+                let ops = a.or(b).map(|x| self.operand(x)).into_iter().collect();
+                self.assign(dest, Rvalue::Aggregate(AggKind::Adt(r, 0, args), ops), span);
+            }
+            ExprKind::Tuple(l) => {
+                let xs: &'a [ExprId] = { let a: &'a Ast = self.ast; a.list(l) };
+                if xs.is_empty() {
+                    self.assign(dest, Rvalue::Use(self.c_unit()), span);
+                    return;
+                }
+                let ops = self.operands_in_order(xs);
+                self.assign(dest, Rvalue::Aggregate(AggKind::Tuple, ops), span);
+            }
+            ExprKind::Array(l) => {
+                let xs: &'a [ExprId] = { let a: &'a Ast = self.ast; a.list(l) };
+                let el = match *self.s.tcx.kind(ty) {
+                    TyKind::Array(el, _) => el,
+                    _ => p.unit,
+                };
+                let ops = self.operands_in_order(xs);
+                self.assign(dest, Rvalue::Aggregate(AggKind::Array(el), ops), span);
+            }
+            ExprKind::Repeat(x, _) => {
+                let n = match *self.s.tcx.kind(ty) {
+                    TyKind::Array(_, n) => n,
+                    _ => 0,
+                };
+                let o = self.operand(x);
+                self.assign(dest, Rvalue::Repeat(o, n), span);
+            }
+            _ => self.into_raw_more(dest, e),
+        }
+    }
+
+    /// into_raw's arms that don't nest (or rarely): their locals out of the
+    /// frames of the recursive ones (G182).
+    #[inline(never)]
+    fn into_raw_more(&mut self, dest: Place, e: ExprId) {
+        let ex = self.ast[e];
+        let span = ex.sp;
+        let ty = self.ety(e);
+        match ex.kind {
+            ExprKind::Path(_) => match self.t.res(e) {
+                // a tuple ctor as a value (not called): it would need a
+                // synthesized ctor fn to take the address of
+                // G48: a tuple ctor as a value: its synthesized fn's address
+                Res::Ctor(a, v) if matches!(self.s.tcx.kind(ty), TyKind::FnPtr(..)) => {
+                    let kind = match self.s.tcx.kind(ty).clone() {
+                        TyKind::FnPtr(_, r) if self.s.adtinfo[a.0 as usize].lifetimes == 0 => {
+                            let targs = match self.s.tcx.kind(r) {
+                                TyKind::Adt(_, xs) => xs.clone(),
+                                _ => Vec::new(),
+                            };
+                            let f = clone::ctor_fn(self.s, a, v);
+                            match self.s.callee(f, targs) {
+                                Callee::Fn(f) => ConstKind::FnAddr(f),
+                                Callee::Generic(f, a) | Callee::Trait(f, a) => ConstKind::GenericFnAddr(f, a),
+                                Callee::Ptr(_) | Callee::Virtual(..) => ConstKind::Zst,
+                            }
+                        }
+                        _ => {
+                            self.s.unsupported(self.file, span, "a constructor of a type with lifetimes used as a function value");
+                            ConstKind::Zst
+                        }
+                    };
+                    self.assign(dest, Rvalue::Use(Operand::Const(Const { ty, kind })), span);
+                }
+                Res::Ctor(a, v) => {
+                    let args = match self.s.tcx.kind(ty) {
+                        TyKind::Adt(_, args) => args.clone(),
+                        _ => Vec::new(),
+                    };
+                    self.assign(dest, Rvalue::Aggregate(AggKind::Adt(a, v, args), Vec::new()), span);
+                }
+                Res::Const(c) if !self.is_static(c) => {
+                    let v = self.s.const_value(c).unwrap_or(CVal::Agg(Vec::new()));
+                    self.cval_into(dest, &v, ty, span);
+                }
+                Res::ConstFn(f) => {
+                    let c = self.s.callee(f, self.t.margs(e).to_vec());
+                    self.call_into(c, Vec::new(), dest, false, span);
+                }
+                // G153: N's value, `size_of::<[u8; N]>()` (mono sizes it)
+                Res::ConstParam(i) => {
+                    let at = self.ty(TyKind::Array(self.s.p.u8_, crate::ty::LENP + i));
+                    self.assign(dest, Rvalue::NullaryOp(NullOp::SizeOf, at), span);
+                }
+                _ => {
+                    let op = self.operand_raw(e);
+                    self.assign(dest, Rvalue::Use(op), span);
+                }
+            },
             ExprKind::Assign(lhs, rhs) => {
                 if let ExprKind::Path(pth) = self.ast[lhs].kind {
                     let segs = self.ast.list(self.ast[pth].segs);
@@ -1850,85 +2049,10 @@ impl<'a> B<'a> {
                     None => self.assign(dest, rv, span),
                 }
             }
-            ExprKind::Call(f, args) => self.call_expr(dest, e, f, args),
-            ExprKind::MethodCall(mc) => self.method_call(dest, e, mc),
-            ExprKind::Block(b, label) => {
-                if label.is_some() {
-                    // a `break` goes through `brk`: the tail's temporaries
-                    // that outlive the block (edition 2021) are live after
-                    // it on every path, so a break makes their storage live
-                    // (they are uninitialized there: no drop)
-                    let brk = self.new_block();
-                    let exit = self.new_block();
-                    let depth = self.scope_depth();
-                    self.loops.push(LoopFrame { expr: e, brk, cont: None, dest: dest.clone(), depth });
-                    let moved = self.block_into(dest, b);
-                    self.loops.pop();
-                    self.goto(exit, span);
-                    self.cur = brk;
-                    for l in moved {
-                        self.stmt(StmtKind_::StorageLive(l), span);
-                    }
-                    self.goto(exit, span);
-                    self.cur = exit;
-                } else {
-                    self.block_into(dest, b);
-                }
-            }
-            ExprKind::If(..) => self.if_chain(dest, e),
-            ExprKind::Match(scrut, arms) => self.match_expr(dest, e, scrut, arms),
-            ExprKind::Loop(body, _) => {
-                let head = self.new_block();
-                let exit = self.new_block();
-                self.goto(head, span);
-                self.cur = head;
-                let depth = self.scope_depth();
-                self.loops.push(LoopFrame { expr: e, brk: exit, cont: Some(head), dest, depth });
-                self.block_discard(body);
-                self.loops.pop();
-                self.goto(head, span);
-                self.cur = exit;
-            }
-            ExprKind::While(c, body, _) => {
-                let head = self.new_block();
-                let exit = self.new_block();
-                self.goto(head, span);
-                self.cur = head;
-                let depth = self.scope_depth();
-                self.push_scope();
-                let fail = if self.has_let(c) { self.new_block() } else { exit };
-                self.cond(c, fail);
-                self.loops.push(LoopFrame { expr: e, brk: exit, cont: Some(head), dest: dest.clone(), depth });
-                self.block_discard(body);
-                self.loops.pop();
-                self.leave_on(fail, exit, depth, span);
-                self.pop_scope(span);
-                self.goto(head, span);
-                self.cur = exit;
-                self.assign(dest, Rvalue::Use(self.c_unit()), span);
-            }
             ExprKind::For(pat, iter, body, _) => match self.ast[iter].kind {
                 ExprKind::Range(Some(_), Some(_), _) => self.for_range(dest, e, pat, iter, body),
                 _ => self.for_iter(dest, e, pat, iter, body),
             },
-            ExprKind::Break(_, val) => {
-                let Some(target) = self.t.target(e) else {
-                    self.term(TermKind::Unreachable, span);
-                    return;
-                };
-                let Some(fi) = self.loops.iter().rposition(|l| l.expr == target) else { return };
-                let (fdest, brk, depth) = (self.loops[fi].dest.clone(), self.loops[fi].brk, self.loops[fi].depth);
-                match val {
-                    Some(v) => self.expr_into(fdest, v),
-                    None => {
-                        if !matches!(self.ast[target].kind, ExprKind::While(..) | ExprKind::For(..)) {
-                            self.assign(fdest, Rvalue::Use(self.c_unit()), span);
-                        }
-                    }
-                }
-                self.dead_above(depth, span);
-                self.goto(brk, span);
-            }
             ExprKind::Continue(_) => {
                 let Some(target) = self.t.target(e) else { return };
                 let Some(fi) = self.loops.iter().rposition(|l| l.expr == target) else { return };
@@ -1938,53 +2062,6 @@ impl<'a> B<'a> {
                     self.goto(c, span);
                 }
             }
-            ExprKind::Return(val) => {
-                match val {
-                    Some(v) => self.expr_into(Place::local(RETURN_PLACE), v),
-                    None => self.assign(Place::local(RETURN_PLACE), Rvalue::Use(self.c_unit()), span),
-                }
-                self.dead_above(0, span);
-                self.term(TermKind::Return, span);
-            }
-            // `a..b` as a value: `Range { start: a, end: b }` (3.2.3)
-            ExprKind::Range(Some(a), Some(b), _) => self.range_value(dest, a, b, ty, span),
-            // `a..`, `..b`, `..`, `..=b` (G63, G63b): RangeFrom { start },
-            // RangeTo { end }, RangeFull, RangeToInclusive { end }
-            ExprKind::Range(a, b, _) => {
-                let TyKind::Adt(r, args) = self.s.tcx.kind(ty).clone() else { return };
-                let ops = a.or(b).map(|x| self.operand(x)).into_iter().collect();
-                self.assign(dest, Rvalue::Aggregate(AggKind::Adt(r, 0, args), ops), span);
-            }
-            ExprKind::Tuple(l) => {
-                let xs: &'a [ExprId] = { let a: &'a Ast = self.ast; a.list(l) };
-                if xs.is_empty() {
-                    self.assign(dest, Rvalue::Use(self.c_unit()), span);
-                    return;
-                }
-                let ops = self.operands_in_order(xs);
-                self.assign(dest, Rvalue::Aggregate(AggKind::Tuple, ops), span);
-            }
-            ExprKind::Array(l) => {
-                let xs: &'a [ExprId] = { let a: &'a Ast = self.ast; a.list(l) };
-                let el = match *self.s.tcx.kind(ty) {
-                    TyKind::Array(el, _) => el,
-                    _ => p.unit,
-                };
-                let ops = self.operands_in_order(xs);
-                self.assign(dest, Rvalue::Aggregate(AggKind::Array(el), ops), span);
-            }
-            ExprKind::Repeat(x, _) => {
-                let n = match *self.s.tcx.kind(ty) {
-                    TyKind::Array(_, n) => n,
-                    _ => 0,
-                };
-                let o = self.operand(x);
-                self.assign(dest, Rvalue::Repeat(o, n), span);
-            }
-            ExprKind::Struct(_, fields, base) => self.struct_lit(dest, e, fields, base),
-            ExprKind::Closure(c) => self.closure_expr(dest, e, c),
-            ExprKind::Macro(m) => self.macro_expr(dest, e, m),
-            ExprKind::Try(x) => self.try_expr(dest, e, x),
             _ => {
                 let what = cat(&["this expression (", kind_name(&ex.kind), ")"]);
                 self.s.unsupported(self.file, span, &what);
@@ -2363,6 +2440,7 @@ impl<'a> B<'a> {
         Rvalue::Cast(kind, o, to)
     }
 
+    #[inline(never)]
     fn call_expr(&mut self, dest: Place, e: ExprId, f: ExprId, args: ast::List<ExprId>) {
         let span = self.sp(e);
         let args: &'a [ExprId] = { let a: &'a Ast = self.ast; a.list(args) };
@@ -2548,6 +2626,7 @@ impl<'a> B<'a> {
         Rvalue::Use(Operand::Move(Place::local(r)))
     }
 
+    #[inline(never)]
     fn method_call(&mut self, dest: Place, e: ExprId, mc: ast::MethodCallId) {
         let mc = self.ast[mc];
         let span = self.sp(e);
@@ -2607,6 +2686,7 @@ impl<'a> B<'a> {
         }
     }
 
+    #[inline(never)]
     fn struct_lit(&mut self, dest: Place, e: ExprId, fields: ast::List<ast::FieldInit>, base: Option<ExprId>) {
         let span = self.sp(e);
         let Res::Ctor(a, v) = self.t.res(e) else { return };
@@ -2651,6 +2731,7 @@ impl<'a> B<'a> {
         self.assign(dest, Rvalue::Aggregate(AggKind::Adt(a, v, targs), ops), span);
     }
 
+    #[inline(never)]
     fn try_expr(&mut self, dest: Place, e: ExprId, x: ExprId) {
         let span = self.sp(e);
         let xt = self.ety(x);
@@ -2993,6 +3074,7 @@ impl<'a> B<'a> {
         }
     }
 
+    #[inline(never)]
     fn for_range(&mut self, dest: Place, e: ExprId, pat: ast::PatId, iter: ExprId, body: BlockId) {
         let span = self.sp(e);
         let ExprKind::Range(Some(lo), Some(hi), limits) = self.ast[iter].kind else { return };

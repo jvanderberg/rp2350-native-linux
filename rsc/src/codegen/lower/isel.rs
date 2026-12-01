@@ -1763,9 +1763,14 @@ impl<'a, 't> Sel<'a, 't> {
                 let (b, o) = self.reach(base, off + o as i32, 4);
                 self.push(I::Ld { m: scalar_mem(n, signed), rt: x, base: b, off: o });
             }
-            (Some((o, ..)), Pl::Regs(ls)) => {
+            (Some((o, n, signed)), Pl::Regs(ls)) => {
                 let lf = ls.iter().find(|lf| lf.off == o).ok_or_else(|| err("lir: an enum in registers without its tag"))?;
-                self.push(I::Copy { rd: x, rs: lf.w[0] });
+                // as the load from memory reads it: a sub-word tag or niche may
+                // sit sign-extended in its register (a negative discriminant)
+                match ext_for(n, signed) {
+                    Some(op) => self.push(I::Ext { op, rd: x, rm: lf.w[0] }),
+                    None => self.push(I::Copy { rd: x, rs: lf.w[0] }),
+                }
             }
             (None, _) => {
                 let d = match self.cx.tcx.kind(qt) {

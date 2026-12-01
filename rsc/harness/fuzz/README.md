@@ -46,7 +46,9 @@ hoisted into `let asN: bool = ..;` (`wrong-output-assert-cond-temps`, G200: rsc
 drops the condition's temporaries after the panic, rustc before); fieldless
 enums' explicit discriminants start at 0 or above (`wrong-output-niche-neg-discr`,
 G202: an `Option<K>` of negative discriminants in the LIR's registers reads None
-as Some). VecDeque by value (G111), zip-skip-intoiter (G123) and
+as Some); a skip after a printing map on an `into_iter()` source is `skip(0)`
+(`wrong-output-inplace-skip`, G206: rustc's in-place collect runs no map when the
+skip passes the end). VecDeque by value (G111), zip-skip-intoiter (G123) and
 skip-take-past-end (G130) are fixed by d4cd7ebe, lifted and retired.
 stepby-fold (G99) and
 rangei-count (G106) are fixed in b52272e4, lifted and retired: step_by after a

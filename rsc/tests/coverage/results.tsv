@@ -2,7 +2,7 @@ probe	rank	class	detail	errors
 advanced/extern_c	4	works		
 advanced/never_type	3	works		
 advanced/raw_ptr	4	works		
-advanced/static_mut	4	reject-c	error: `static mut` is not supported in rsc	4:1: error: `static mut` is not supported in rsc
+advanced/static_mut	4	works		
 advanced/union	4	reject-c	error: a union is not supported in rsc	4:1: error: a union is not supported in rsc
 advanced/unsafe_fn	4	works		
 basics/array_by_value	2	reject-l	error[E0599]: no method named `map` found for `[_; 3]` in the current scope	8:24: error[E0599]: no method named `map` found for `[_; 3]` in the current scope
@@ -43,10 +43,10 @@ closures/vec_box_fn	3	works
 coll/binaryheap	3	works		
 coll/btree_range	3	works		
 coll/btreemap	2	works		
-coll/btreeset	3	reject-l	error[E0277]: the trait bound `[i32; 3]: Into<BTreeSet<i32>>` is not satisfied	11:28: error[E0277]: the trait bound `[i32; 3]: Into<BTreeSet<i32>>` is not satisfied
-coll/from_array	3	reject-l	error[E0277]: the trait bound `VecDeque<i32>: From<[i32; 2]>` is not satisfied	8:17: error[E0277]: the trait bound `VecDeque<i32>: From<[i32; 2]>` is not satisfied
+coll/btreeset	3	works		
+coll/from_array	3	works		
 coll/linkedlist	4	works		
-coll/vecdeque	2	reject-l	error[E0277]: the trait bound `VecDeque<(usize, usize)>: From<[(usize, usize); 1]>` is not satisfied	13:19: error[E0277]: the trait bound `VecDeque<(usize, usize)>: From<[(usize, usize); 1]>` is not satisfied
+coll/vecdeque	2	works		
 control/early_return	2	works		
 control/for_range	1	works		
 control/for_step	2	works		
@@ -70,7 +70,7 @@ errors/box_dyn_from	2	works
 errors/custom_error	2	works		
 errors/div_zero	2	works		
 errors/downcast	4	reject-l	error[E0599]: no method named `is` found for `Box<dyn Error>` in the current scope	9:25: error[E0599]: no method named `is` found for `Box<dyn Error>` in the current scope | 9:50: error[E0599]: no method named `downcast_ref` found for `Box<dyn Error>` in the current scope | 10:24: error[E0599]: no method named `downcast_ref` found for `Box<dyn Error>` in the current scope
-errors/err_question_stmt	3	reject-c	error[E0282]: type annotations needed	5:17: error[E0282]: type annotations needed | 10:17: error[E0282]: type annotations needed
+errors/err_question_stmt	3	works		
 errors/error_chain	3	works		
 errors/error_enum_from	2	works		
 errors/error_trait	2	works		
@@ -178,7 +178,7 @@ macros/recursive	4	design	macro_rules (out of scope; decided 2026-11-29): error:
 macros/repetition	3	design	macro_rules (out of scope; decided 2026-11-29): error: a macro definition or item macro is not supported in rsc	5:1: error: a macro definition or item macro is not supported in rsc | 14:1: error: a macro definition or item macro is not supported in rsc
 macros/simple	3	design	macro_rules (out of scope; decided 2026-11-29): error: a macro definition or item macro is not supported in rsc	5:1: error: a macro definition or item macro is not supported in rsc
 modules/attributes	2	works		
-modules/cfg_macro	3	reject-c	error: the macro `cfg!` is not supported in rsc	14:20: error: the macro `cfg!` is not supported in rsc | 14:47: error: the macro `cfg!` is not supported in rsc | 15:8: error: the macro `cfg!` is not supported in rsc
+modules/cfg_macro	3	works		
 modules/inline_mod	2	works		
 modules/mod_file	2	works		
 modules/pub_crate	3	works		
@@ -329,18 +329,18 @@ traits/impl_deref	3	works
 traits/impl_display_generic	2	works		
 traits/impl_drop	2	works		
 traits/impl_for_array	3	works		
-traits/impl_for_dyn	3	reject-c	error: this use of a `dyn` is not supported in rsc	8:1: error: this use of a `dyn` is not supported in rsc | 12:1: error: this use of a `dyn` is not supported in rsc
+traits/impl_for_dyn	3	works		
 traits/impl_on_vec	2	works		
 traits/impl_ord	2	works		
 traits/impl_partialeq	2	works		
 traits/impl_trait_arg	2	works		
-traits/inherent_dyn	4	design	inherent impls on dyn (dyn draft 3.4.1, until revisited): error[E0116]: cannot define inherent `impl` for `dyn Animal`	8:1: error[E0116]: cannot define inherent `impl` for `dyn Animal`
+traits/inherent_dyn	4	design	inherent impls on dyn (dyn draft 3.4.1, until revisited): error: an inherent `impl` for a `dyn` is not supported in rsc	8:1: error: an inherent `impl` for a `dyn` is not supported in rsc
 traits/multi_bounds	2	works		
 traits/newtype	3	works		
 traits/op_add	2	works		
 traits/op_more	3	works		
 traits/phantom	4	works		
-traits/qualified_path	4	reject-c	error: a qualified path is not supported in rsc	18:28: error: a qualified path is not supported in rsc
+traits/qualified_path	4	works		
 traits/ret_impl_iter	2	works		
 traits/static_method	2	works		
 traits/std_from	2	reject-l	error[E0277]: the trait bound `&str: Into<Box<str>>` is not satisfied	12:23: error[E0277]: the trait bound `&str: Into<Box<str>>` is not satisfied
@@ -357,12 +357,12 @@ vec/contains	1	works
 vec/debug_print	1	works		
 vec/dedup_retain	2	works		
 vec/drain	3	works		
-vec/eq_array	2	reject-c	error[E0308]: mismatched types: expected `&[_]`, found `Vec<_>`	6:60: error[E0308]: mismatched types: expected `&[_]`, found `Vec<_>` | 6:74: error[E0308]: mismatched types: expected `&[_]`, found `[_; 2]` | 11:24: error[E0308]: mismatched types: expected `[_]`, found `[_; 2]`
+vec/eq_array	2	works		
 vec/extend	2	works		
 vec/fill	3	works		
 vec/from_array	2	reject-l	error[E0277]: the trait bound `Box<[u8]>: From<[u8; 2]>` is not satisfied	7:24: error[E0277]: the trait bound `Box<[u8]>: From<[u8; 2]>` is not satisfied
 vec/get	1	works		
-vec/iter_pos	2	reject-l	error[E0599]: no method named `rposition` found for `Iter<_>` in the current scope	6:68: error[E0599]: no method named `rposition` found for `Iter<_>` in the current scope | 6:79: error[E0308]: mismatched types: expected `_`, found a reference | 6:83: error[E0425]: cannot find value `x` in this scope
+vec/iter_pos	2	works		
 vec/iterate	1	works		
 vec/max_min	2	works		
 vec/modify	2	works		

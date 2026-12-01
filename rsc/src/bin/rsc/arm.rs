@@ -314,6 +314,33 @@ impl Sys for ArmSys {
         r.map_err(Errno)
     }
 
+    fn write_file_with(&mut self, path: &str, f: &mut dyn FnMut(&mut dyn FnMut(&[u8]))) -> Result<(), Errno> {
+        let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644).map_err(Errno)?;
+        // the pieces are small (a header field, padding) or big (a
+        // section): the small ones through a page on the stack; the first
+        // error is kept and the rest skipped
+        let mut buf = [0u8; 4096];
+        let (mut n, mut r) = (0usize, Ok(()));
+        f(&mut |b: &[u8]| {
+            if r.is_err() {
+                return;
+            }
+            if n + b.len() > buf.len() {
+                r = write_all(fd, &buf[..n]);
+                n = 0;
+            }
+            if b.len() >= buf.len() {
+                r = r.and_then(|()| write_all(fd, b));
+            } else if r.is_ok() {
+                buf[n..n + b.len()].copy_from_slice(b);
+                n += b.len();
+            }
+        });
+        let r = r.and_then(|()| write_all(fd, &buf[..n]));
+        close(fd);
+        r.map_err(Errno)
+    }
+
     fn remove_file(&mut self, path: &str) -> Result<(), Errno> {
         let p = cstr(path);
         match sc(nr::UNLINKAT, [AT_FDCWD as usize, p.as_ptr() as usize, 0, 0, 0, 0]) {

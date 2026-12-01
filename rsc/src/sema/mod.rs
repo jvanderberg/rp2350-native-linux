@@ -183,10 +183,89 @@ pub enum Ns {
 
 /// Items visible in a module or a block. Lookup goes to `parent` (the
 /// enclosing block's items, or nothing for a module), then the prelude.
-pub struct Scope {
-    pub parent: Option<ScopeId>,
-    pub module: ModId,
-    pub names: Vec<(Sym, Ns, Def)>,
+/// A scope's names: (name, namespace, what it is).
+pub type Names = Vec<(Sym, Ns, Def)>;
+
+/// Decodes an imported library's scope names (std.rmeta's sema section).
+pub trait LazyScopes {
+    /// The names of the `k`th scope of the group at `off`, `len` bytes. A
+    /// read error gives none and makes [`failed`](LazyScopes::failed) true.
+    fn load(&self, off: u32, len: u32, k: u32) -> Names;
+    fn failed(&self) -> bool;
+}
+
+/// `Sema::scopes`, by ScopeId: every scope's parent and module, and its
+/// names; a library scope's names (std's ~1,350 scopes, most of them its
+/// fns' and impls' parameter scopes) decoded on first use (lazy scopes,
+/// ~97 KB eager before). A compile reads std's prelude (0), its root (1,
+/// the crate's), and the module scopes its paths name.
+#[derive(Default)]
+pub struct Scopes {
+    heads: Vec<(Option<ScopeId>, ModId)>,
+    lib: crate::util::LazySlots<Names>,
+    /// The offset of every [`INFO_GROUP`]th library scope's record, then
+    /// the end
+    ix: Vec<u32>,
+    own: Vec<Names>,
+    src: Option<alloc::rc::Rc<dyn LazyScopes>>,
+}
+
+impl Scopes {
+    /// The library's scopes: their heads, and their records from `ix`
+    /// (one offset per [`INFO_GROUP`]). The table must be empty.
+    pub fn set_lib(&mut self, heads: Vec<(Option<ScopeId>, ModId)>, ix: Vec<u32>) {
+        assert!(self.heads.is_empty());
+        self.lib = crate::util::LazySlots::new(heads.len() as u32);
+        self.heads = heads;
+        self.ix = ix;
+    }
+    pub fn attach(&mut self, src: alloc::rc::Rc<dyn LazyScopes>) {
+        self.src = Some(src);
+    }
+    pub fn len(&self) -> usize {
+        self.heads.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.heads.is_empty()
+    }
+    /// The library's scopes are `0..lib_len()`.
+    pub fn lib_len(&self) -> usize {
+        self.lib.len()
+    }
+    pub fn push(&mut self, parent: Option<ScopeId>, module: ModId) -> ScopeId {
+        self.heads.push((parent, module));
+        self.own.push(Vec::new());
+        ScopeId(self.heads.len() as u32 - 1)
+    }
+    pub fn parent(&self, s: ScopeId) -> Option<ScopeId> {
+        self.heads[s.0 as usize].0
+    }
+    pub fn module(&self, s: ScopeId) -> ModId {
+        self.heads[s.0 as usize].1
+    }
+    pub fn names(&self, s: ScopeId) -> &Names {
+        let i = s.0 as usize;
+        if i < self.lib.len() {
+            return self.lib.get_or_init(s.0, || {
+                let g = i / INFO_GROUP;
+                let (o, e) = (self.ix[g], self.ix.get(g + 1).copied().unwrap_or(0));
+                self.src.as_ref().expect("std's scopes without their reader").load(o, e.wrapping_sub(o), (i % INFO_GROUP) as u32)
+            });
+        }
+        &self.own[i - self.lib.len()]
+    }
+    pub fn names_mut(&mut self, s: ScopeId) -> &mut Names {
+        let i = s.0 as usize;
+        if i < self.lib.len() {
+            self.names(s);
+            return self.lib.get_mut(s.0).unwrap();
+        }
+        &mut self.own[i - self.lib.len()]
+    }
+    /// A read error decoding a library scope.
+    pub fn load_failed(&self) -> bool {
+        self.src.as_ref().is_some_and(|s| s.failed())
+    }
 }
 
 pub struct ModInfo {
@@ -372,32 +451,57 @@ impl FnSet {
     }
 }
 
-/// Trait method declarations: FnId to (trait, item). A Vec indexed by
-/// FnId (a BTreeMap's insert is ~0.7 KiB of text).
+/// Trait method declarations: FnId to (trait, item). The imported ones
+/// as std.rmeta has them, a Vec indexed by FnId (`(u32::MAX, 0)`: none);
+/// the crate's in `extra` (FnId to its index in `vals`), as the crate's
+/// FnIds come after all of std's (a BTreeMap's insert is ~0.7 KiB of text).
 #[derive(Default)]
-pub struct DeclMap(Vec<(u32, u32)>);
+pub struct DeclMap {
+    dense: Vec<(u32, u32)>,
+    extra: crate::util::IdMap,
+    vals: Vec<(u32, u32)>,
+}
 
 impl DeclMap {
     pub fn get(&self, f: &FnId) -> Option<&(u32, u32)> {
-        self.0.get(f.0 as usize).filter(|x| x.0 != u32::MAX)
+        match self.dense.get(f.0 as usize) {
+            Some(x) => Some(x).filter(|x| x.0 != u32::MAX),
+            None => self.extra.get(f.0).map(|k| &self.vals[k as usize]),
+        }
     }
     pub fn contains_key(&self, f: &FnId) -> bool {
         self.get(f).is_some()
     }
     pub fn insert(&mut self, f: FnId, v: (u32, u32)) {
-        let i = f.0 as usize;
-        if self.0.len() <= i {
-            self.0.resize(i + 1, (u32::MAX, 0));
+        if let Some(x) = self.dense.get_mut(f.0 as usize) {
+            *x = v;
+        } else if let Some(k) = self.extra.get(f.0) {
+            self.vals[k as usize] = v;
+        } else {
+            self.extra.insert(f.0, self.vals.len() as u32);
+            self.vals.push(v);
         }
-        self.0[i] = v;
+    }
+    /// The table as std.rmeta stores it: indexed by FnId, up to the last one.
+    pub fn dense(&self) -> Vec<(u32, u32)> {
+        let n = self.extra.iter().map(|x| x.0 as usize + 1).fold(self.dense.len(), usize::max);
+        (0..n).map(|i| self.get(&FnId(i as u32)).copied().unwrap_or((u32::MAX, 0))).collect()
+    }
+    /// The imported table (std.rmeta's), replacing what this held.
+    pub fn set_dense(&mut self, d: Vec<(u32, u32)>) {
+        *self = DeclMap { dense: d, ..DeclMap::default() };
     }
 }
 
+/// Library FnInfo records per offset kept ([`Infos`]).
+pub const INFO_GROUP: usize = 16;
+
 /// Decodes an imported library's FnInfo record (std.rmeta's sema section).
 pub trait LazyInfos {
-    /// The record at `off`, `len` bytes, its length first. A read error gives a placeholder
-    /// and makes [`failed`](LazyInfos::failed) true.
-    fn load(&self, off: u32, len: u32) -> FnInfo;
+    /// The `k`th record of the group at `off`, `len` bytes: records each
+    /// with its length first. A read error gives a placeholder and makes
+    /// [`failed`](LazyInfos::failed) true.
+    fn load(&self, off: u32, len: u32, k: u32) -> FnInfo;
     fn failed(&self) -> bool;
 }
 
@@ -407,19 +511,20 @@ pub trait LazyInfos {
 /// std's ~900). `iter` decodes every one (tests).
 #[derive(Default)]
 pub struct Infos {
-    lib: Vec<core::cell::OnceCell<alloc::boxed::Box<FnInfo>>>,
-    /// Each library record's offset in the section, then the end
+    lib: crate::util::LazySlots<FnInfo>,
+    /// The offset in the section of every [`INFO_GROUP`]th library record,
+    /// then the end (C5: not one a fn)
     ix: Vec<u32>,
     own: Vec<FnInfo>,
     src: Option<alloc::rc::Rc<dyn LazyInfos>>,
 }
 
 impl Infos {
-    /// Make ids `0..ix.len() - 1` the library's, record `i` from `ix[i]`
-    /// to `ix[i + 1]`; they decode once [`attach`](Infos::attach) gives
-    /// the reader.
-    pub fn set_lib(&mut self, ix: Vec<u32>) {
-        self.lib = (1..ix.len()).map(|_| core::cell::OnceCell::new()).collect();
+    /// Make ids `0..n` the library's, record `i` the `i % INFO_GROUP`th
+    /// from `ix[i / INFO_GROUP]`; they decode once [`attach`](Infos::attach)
+    /// gives the reader.
+    pub fn set_lib(&mut self, n: u32, ix: Vec<u32>) {
+        self.lib = crate::util::LazySlots::new(n);
         self.ix = ix;
     }
     pub fn attach(&mut self, src: alloc::rc::Rc<dyn LazyInfos>) {
@@ -435,19 +540,20 @@ impl Infos {
         self.own.push(f)
     }
     pub fn get(&self, i: usize) -> Option<&FnInfo> {
-        match self.lib.get(i) {
-            Some(c) => Some(c.get_or_init(|| {
+        if i < self.lib.len() {
+            return Some(self.lib.get_or_init(i as u32, || {
                 // (the end is there: `set_lib`)
-                let (o, e) = (self.ix[i], self.ix.get(i + 1).copied().unwrap_or(0));
-                alloc::boxed::Box::new(self.src.as_ref().expect("std's FnInfos without their reader").load(o, e.wrapping_sub(o)))
-            })),
-            None => self.own.get(i - self.lib.len()),
+                let g = i / INFO_GROUP;
+                let (o, e) = (self.ix[g], self.ix.get(g + 1).copied().unwrap_or(0));
+                self.src.as_ref().expect("std's FnInfos without their reader").load(o, e.wrapping_sub(o), (i % INFO_GROUP) as u32)
+            }));
         }
+        self.own.get(i - self.lib.len())
     }
     pub fn get_mut(&mut self, i: usize) -> Option<&mut FnInfo> {
         if i < self.lib.len() {
             self.get(i);
-            return self.lib[i].get_mut().map(|b| &mut **b);
+            return self.lib.get_mut(i as u32);
         }
         self.own.get_mut(i - self.lib.len())
     }
@@ -470,6 +576,112 @@ impl core::ops::Index<usize> for Infos {
 impl core::ops::IndexMut<usize> for Infos {
     fn index_mut(&mut self, i: usize) -> &mut FnInfo {
         self.get_mut(i).expect("fn id out of range")
+    }
+}
+
+/// Decodes an imported library's impl header (std.rmeta's sema section).
+pub trait LazyImpls {
+    /// The `k`th impl of the group at `off`, `len` bytes. A read error
+    /// gives a placeholder and makes [`failed`](LazyImpls::failed) true.
+    fn load(&self, off: u32, len: u32, k: u32) -> traits::ImplInfo;
+    fn failed(&self) -> bool;
+}
+
+/// `Sema::impls`, by impl index: a `Vec<ImplInfo>`'s indexing, `len`,
+/// `push` and `iter`, with the library's impls (indices `0..lib`, std's
+/// ~800) decoded on first access but for their heads, `(tr, self_ty,
+/// generics)`, which are kept for all: the sites that look for an impl
+/// filter by them first, so only candidates decode (lazy impls; ~136 KB of
+/// eager headers before). Indices are stable: `Sel::Impl(i)`.
+#[derive(Default)]
+pub struct Impls {
+    heads: Vec<(u32, TyId, u32)>,
+    lib: crate::util::LazySlots<traits::ImplInfo>,
+    /// The offset of every [`INFO_GROUP`]th library impl's record in the
+    /// section, then the end
+    ix: Vec<u32>,
+    own: Vec<traits::ImplInfo>,
+    src: Option<alloc::rc::Rc<dyn LazyImpls>>,
+}
+
+impl Impls {
+    /// The library's impls: their heads, and their records from `ix`
+    /// (one offset per [`INFO_GROUP`]), decoded once
+    /// [`attach`](Impls::attach) gives the reader. The table must be empty.
+    pub fn set_lib(&mut self, heads: Vec<(u32, TyId, u32)>, ix: Vec<u32>) {
+        assert!(self.heads.is_empty());
+        self.lib = crate::util::LazySlots::new(heads.len() as u32);
+        self.heads = heads;
+        self.ix = ix;
+    }
+    pub fn attach(&mut self, src: alloc::rc::Rc<dyn LazyImpls>) {
+        self.src = Some(src);
+    }
+    pub fn len(&self) -> usize {
+        self.heads.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.heads.is_empty()
+    }
+    /// The library's impls are `0..lib_len()`; the crate's follow.
+    pub fn lib_len(&self) -> usize {
+        self.lib.len()
+    }
+    /// Impl `i`'s trait, without decoding it.
+    pub fn tr(&self, i: usize) -> u32 {
+        self.heads[i].0
+    }
+    /// Impl `i`'s self type, without decoding it.
+    pub fn self_ty(&self, i: usize) -> TyId {
+        self.heads[i].1
+    }
+    /// Impl `i`'s number of parameters, without decoding it.
+    pub fn generics(&self, i: usize) -> u32 {
+        self.heads[i].2
+    }
+    pub fn push(&mut self, im: traits::ImplInfo) {
+        self.heads.push((im.tr, im.self_ty, im.generics));
+        self.own.push(im)
+    }
+    pub fn get(&self, i: usize) -> Option<&traits::ImplInfo> {
+        if i < self.lib.len() {
+            return Some(self.lib.get_or_init(i as u32, || {
+                let g = i / INFO_GROUP;
+                let (o, e) = (self.ix[g], self.ix.get(g + 1).copied().unwrap_or(0));
+                self.src.as_ref().expect("std's impls without their reader").load(o, e.wrapping_sub(o), (i % INFO_GROUP) as u32)
+            }));
+        }
+        self.own.get(i - self.lib.len())
+    }
+    /// (`heads` stays: a crate impl's tr, self type and generics are
+    /// never written after its push)
+    pub fn get_mut(&mut self, i: usize) -> Option<&mut traits::ImplInfo> {
+        if i < self.lib.len() {
+            self.get(i);
+            return self.lib.get_mut(i as u32);
+        }
+        self.own.get_mut(i - self.lib.len())
+    }
+    /// Every impl, decoding the library's (the std writer and tests).
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &traits::ImplInfo> + ExactSizeIterator + '_ {
+        (0..self.len()).map(|i| &self[i])
+    }
+    /// A read error decoding a library impl.
+    pub fn load_failed(&self) -> bool {
+        self.src.as_ref().is_some_and(|s| s.failed())
+    }
+}
+
+impl core::ops::Index<usize> for Impls {
+    type Output = traits::ImplInfo;
+    fn index(&self, i: usize) -> &traits::ImplInfo {
+        self.get(i).expect("impl index out of range")
+    }
+}
+
+impl core::ops::IndexMut<usize> for Impls {
+    fn index_mut(&mut self, i: usize) -> &mut traits::ImplInfo {
+        self.get_mut(i).expect("impl index out of range")
     }
 }
 
@@ -567,7 +779,7 @@ pub struct Sema {
     /// Source bytes per file.
     pub srcs: Vec<Vec<u8>>,
     pub diags: Vec<Diag>,
-    pub scopes: Vec<Scope>,
+    pub scopes: Scopes,
     pub mods: Vec<ModInfo>,
     /// Parallel to `tcx.fns`.
     pub fninfo: Infos,
@@ -588,9 +800,9 @@ pub struct Sema {
     pub p: Prims,
     pub rt: rt::Rt,
     /// String literal data by the interned symbol of its bytes.
-    strs: Vec<u32>,
+    strs: crate::util::IdMap,
     /// Symbols taken, by the interned symbol of the name.
-    syms_used: Vec<bool>,
+    syms_used: crate::util::IdMap,
     pub str_eq: Option<FnId>,
     /// `std::clone::Clone`.
     pub clone_trait: Option<u32>,
@@ -717,8 +929,8 @@ pub struct Sema {
     pub tables_scratch: typeck::Tables,
     pub infer_scratch: infer::Infer,
     /// Per symbol, the newest local of that name in scope in the body being
-    /// checked (its VarId + 1; 0: none). All 0 between bodies.
-    pub local_head: Vec<u32>,
+    /// checked (its VarId + 1; 0 or absent: none). All 0 between bodies.
+    pub local_head: crate::util::IdMap,
     /// Synthesized functions, built up to `synth_done`.
     pub synth: Vec<FnId>,
     pub synth_done: usize,
@@ -736,10 +948,13 @@ pub struct Sema {
     /// The depth of the instance being built (0: none).
     pub inst_depth: u32,
     pub inst_overflow: bool,
+    /// An instance's constant call (mono's `const_call`) waits on a std
+    /// body not checked yet: the instance is built once it is.
+    pub inst_wait: bool,
     /// Instance bodies built.
     pub instances_built: u32,
     pub traits: Vec<traits::TraitInfo>,
-    pub impls: Vec<traits::ImplInfo>,
+    pub impls: Impls,
     /// Trait method declarations: (trait, item).
     pub trait_decls: DeclMap,
     /// std's `Display`, `Debug` and `Drop`; `mem::drop`.
@@ -786,7 +1001,7 @@ impl Sema {
             opts,
             srcs: Vec::new(),
             diags: Vec::new(),
-            scopes: Vec::new(),
+            scopes: Scopes::default(),
             mods: Vec::new(),
             fninfo: Infos::default(),
             adtinfo: Vec::new(),
@@ -804,8 +1019,8 @@ impl Sema {
                 ptr_c: TyId(0), ptr_m: TyId(0), bytes_ref: TyId(0),
             },
             rt: rt::Rt::default(),
-            strs: Vec::new(),
-            syms_used: Vec::new(),
+            strs: Default::default(),
+            syms_used: Default::default(),
             str_eq: None,
             clone_trait: None,
             default_trait: None,
@@ -862,7 +1077,7 @@ impl Sema {
             ir_scratch: Default::default(),
             tables_scratch: Default::default(),
             infer_scratch: Default::default(),
-            local_head: Vec::new(),
+            local_head: Default::default(),
             synth: Vec::new(),
             synth_done: 0,
             instances: Default::default(),
@@ -871,9 +1086,10 @@ impl Sema {
             inst_queue: Vec::new(),
             inst_depth: 0,
             inst_overflow: false,
+            inst_wait: false,
             instances_built: 0,
             traits: Vec::new(),
-            impls: Vec::new(),
+            impls: Impls::default(),
             trait_decls: Default::default(),
             display_trait: 0,
             debug_trait: 0,
@@ -1002,24 +1218,21 @@ impl Sema {
     // ------------------------------------------------------------ scopes
 
     pub fn new_scope(&mut self, parent: Option<ScopeId>, module: ModId) -> ScopeId {
-        self.scopes.push(Scope { parent, module, names: Vec::new() });
-        ScopeId(self.scopes.len() as u32 - 1)
+        self.scopes.push(parent, module)
     }
 
     /// Defines `name` in `scope`; E0428 if the namespace has it already.
     pub fn define(&mut self, scope: ScopeId, name: Sym, ns: Ns, def: Def, file: FileId, sp: Sp) {
-        let sc = &self.scopes[scope.0 as usize];
-        if sc.names.iter().any(|&(n, s, _)| n == name && s == ns) {
+        if self.scopes.names(scope).iter().any(|&(n, s, _)| n == name && s == ns) {
             let m = cat(&["the name `", self.sy.str(name), "` is defined multiple times"]);
             self.error(file, sp, Some("E0428"), m);
             return;
         }
-        self.scopes[scope.0 as usize].names.push((name, ns, def));
+        self.scopes.names_mut(scope).push((name, ns, def));
     }
 
     pub fn lookup_in(&self, scope: ScopeId, name: Sym, ns: Ns) -> Option<Def> {
-        let sc = &self.scopes[scope.0 as usize];
-        sc.names.iter().rev().find(|&&(n, s, _)| n == name && s == ns).map(|&(_, _, d)| d)
+        self.scopes.names(scope).iter().rev().find(|&&(n, s, _)| n == name && s == ns).map(|&(_, _, d)| d)
     }
 
     /// Looks `name` up through the scope chain, then the prelude.
@@ -1029,7 +1242,7 @@ impl Sema {
             if let Some(d) = self.lookup_in(id, name, ns) {
                 return Some(d);
             }
-            s = self.scopes[id.0 as usize].parent;
+            s = self.scopes.parent(id);
         }
         self.lookup_in(self.prelude, name, ns).or_else(|| {
             // std's prelude before it is copied into the crate's: std-lite's
@@ -1041,7 +1254,7 @@ impl Sema {
     }
 
     pub fn module_of(&self, scope: ScopeId) -> ModId {
-        self.scopes[scope.0 as usize].module
+        self.scopes.module(scope)
     }
 
     /// The scope a path's module prefix names, from `sc`: `crate::`,
@@ -1238,15 +1451,12 @@ impl Sema {
 
     /// A string literal's data, shared between identical literals.
     pub fn str_data(&mut self, bytes: &[u8]) -> DataId {
-        let s = self.sy.intern(bytes).index();
-        if s >= self.strs.len() {
-            self.strs.resize(s + 1, u32::MAX);
-        }
-        if self.strs[s] != u32::MAX {
-            return DataId(self.strs[s]);
+        let s = self.sy.intern(bytes).index() as u32;
+        if let Some(d) = self.strs.get(s) {
+            return DataId(d);
         }
         let d = self.tcx.add_data(DataDef::Bytes(bytes.to_vec()));
-        self.strs[s] = d.0;
+        self.strs.insert(s, d.0);
         d
     }
 
@@ -1255,13 +1465,10 @@ impl Sema {
         let mut name = String::from(base);
         let mut n = 2u64;
         loop {
-            let s = self.sy.intern(name.as_bytes()).index();
-            if s >= self.syms_used.len() {
-                self.syms_used.resize(s + 1, false);
-            }
+            let s = self.sy.intern(name.as_bytes()).index() as u32;
             // (a library's symbols are taken too)
-            if !self.syms_used[s] && self.tcx.fns.lib_find(&name).is_none() {
-                self.syms_used[s] = true;
+            if self.syms_used.get(s).is_none() && self.tcx.fns.lib_find(&name).is_none() {
+                self.syms_used.insert(s, 1);
                 return name;
             }
             name = cat(&[base, ".", &num(n)]);
@@ -1433,7 +1640,7 @@ impl Sema {
                 // associated type there (`T::Item`), else a stand-in
                 let mut sc = self.cur_fn.map(|f| self.fninfo[f.0 as usize].scope);
                 while let Some(s) = sc {
-                    if let Some(&(name, ..)) = self.scopes[s.0 as usize].names.iter().find(|x| matches!(x.2, Def::Prim(p) if p == t)) {
+                    if let Some(&(name, ..)) = self.scopes.names(s).iter().find(|x| matches!(x.2, Def::Prim(p) if p == t)) {
                         return out.push_str(self.sy.str(name));
                     }
                     if let Some(&(_, owner, name, _)) = self.assoc_env.iter().find(|x| x.0 == s && x.3 == t && x.1 != t) {
@@ -1441,7 +1648,7 @@ impl Sema {
                         out.push_str("::");
                         return out.push_str(self.sy.str(name));
                     }
-                    sc = self.scopes[s.0 as usize].parent;
+                    sc = self.scopes.parent(s);
                 }
                 out.push_str(["T", "E", "U", "V"][(*n as usize).min(3)]);
             }
@@ -1635,9 +1842,14 @@ impl Sema {
         if let Some(mut lib) = self.std_lib.take() {
             // the sema section a window at a time (F3a)
             let recs = lib.sema_records();
-            let r = lib.import(&mut self.tcx, &mut self.sy).and_then(|_| self.import_std_from(crate::meta::leb::Win::over(&recs, recs.len()), &lib.remap));
-            // std's FnInfos decode from the file, on demand
-            self.fninfo.attach(alloc::rc::Rc::new(stdmeta::StdInfos::new(recs, lib.remap.clone())));
+            let r = lib.import(&mut self.tcx, &mut self.sy).and_then(|_| {
+                // std's FnInfos, impls and scopes decode from the file, on
+                // demand (the import itself reads some scopes)
+                self.fninfo.attach(alloc::rc::Rc::new(stdmeta::StdInfos::new(recs.clone(), lib.remap.clone())));
+                self.impls.attach(alloc::rc::Rc::new(stdmeta::StdInfos::new(recs.clone(), lib.remap.clone())));
+                self.scopes.attach(alloc::rc::Rc::new(stdmeta::StdInfos::new(recs.clone(), lib.remap.clone())));
+                self.import_std_from(crate::meta::leb::Win::over(&recs, recs.len()), &lib.remap)
+            });
             self.std_lib = Some(lib);
             if let Err(e) = r {
                 self.error(file, crate::syntax::ast::Sp::default(), None, cat(&["std.rmeta: ", e.msg()]));
@@ -1674,9 +1886,11 @@ impl Sema {
             crate::ir::build::finish_synthesized_fns(self, sink);
         }
         self.flush_all(sink);
+        // (std bodies that instances built last wait on)
+        self.check_queued(sink);
         // a std FnInfo decoded on demand that could not be read: a
         // placeholder was used
-        if self.fninfo.load_failed() {
+        if self.fninfo.load_failed() || self.impls.load_failed() || self.scopes.load_failed() {
             self.error(file, crate::syntax::ast::Sp::default(), None, String::from("std.rmeta: a read failed during the compile"));
         }
         self.errors == 0

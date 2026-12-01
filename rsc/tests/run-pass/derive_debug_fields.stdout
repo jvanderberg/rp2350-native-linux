@@ -1,0 +1,2 @@
+3
+C { a: L, b: (1, L), g: Gen(2), e: A(B) } D(Inner(3), [L, L], L)

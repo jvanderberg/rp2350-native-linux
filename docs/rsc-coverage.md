@@ -593,12 +593,14 @@ Probed so they're ranked with the rest; each carries `//@ by-design:`.
 
 ## 2. The matrix
 
-The class columns are for **plan head e013d460** (2026-11-30), on all
+The class columns are for **plan head ec4ef0c3** (2026-11-30), on all
 **379 probes**. It was run natively, in a heavy.sh slot. The results are
 in `rsc/tests/coverage/results.tsv`.
 
 The earlier heads are kept as works counts, on the old 358 (630d2355's
 on all 379 too):
+- d43a3e19, in `results-d43a3e19.tsv`, native;
+- e013d460, in `results-e013d460.tsv`, native;
 - 0e5b5990, in `results-0e5b5990.tsv`, native;
 - 630d2355, in `results-630d2355.tsv`, native;
 - d4cd7ebe (batch 9b), in `results-d4cd7ebe.tsv`, native;
@@ -635,65 +637,87 @@ probe's class, its first error and every other error rsc reported.
 
 Areas are in section 1.3's order, by commonness.
 
-| Area | Probes (358) | works c281289 | works 61fafed | works ddfacfec | works b52272e4 | works 72919300 | works d4cd7ebe | works 630d2355 | works 0e5b5990 | works (358) | Probes (379) | works | wrong | rejects (compiler) | rejects (std) | by design |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| basics | 22 | 20 | 20 | 21 | 21 | 21 | 21 | 21 | 21 | 21 | 23 | 21 | 0 | 1 | 1 | 0 |
-| control | 10 | 9 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |
-| own | 10 | 9 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |
-| structs | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |
-| patterns | 22 | 19 | 21 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 0 | 0 | 0 | 0 |
-| str | 31 | 8 | 18 | 20 | 20 | 24 | 25 | 26 | 26 | 30 | 31 | 30 | 0 | 0 | 1 | 0 |
-| vec | 26 | 10 | 11 | 11 | 12 | 17 | 20 | 20 | 21 | 25 | 30 | 27 | 0 | 1 | 2 | 0 |
-| fmt | 20 | 16 | 16 | 18 | 18 | 18 | 20 | 20 | 20 | 20 | 20 | 20 | 0 | 0 | 0 | 0 |
-| iter | 30 | 8 | 17 | 20 | 21 | 23 | 25 | 26 | 26 | 27 | 30 | 27 | 0 | 0 | 3 | 0 |
-| closures | 12 | 7 | 7 | 9 | 10 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 0 | 0 | 0 | 0 |
-| optres | 10 | 3 | 5 | 6 | 7 | 8 | 8 | 9 | 9 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |
-| errors | 16 | 11 | 11 | 13 | 13 | 13 | 13 | 13 | 16 | 16 | 25 | 23 | 0 | 1 | 1 | 0 |
-| hash | 14 | 9 | 12 | 12 | 12 | 12 | 14 | 14 | 14 | 14 | 16 | 16 | 0 | 0 | 0 | 0 |
-| traits | 40 | 23 | 25 | 28 | 32 | 32 | 33 | 36 | 36 | 38 | 43 | 39 | 0 | 2 | 1 | 1 |
-| num | 22 | 6 | 6 | 7 | 8 | 10 | 19 | 19 | 21 | 22 | 22 | 22 | 0 | 0 | 0 | 0 |
-| io | 17 | 10 | 14 | 14 | 14 | 14 | 14 | 15 | 15 | 15 | 18 | 15 | 0 | 0 | 3 | 0 |
-| ptr | 13 | 9 | 11 | 11 | 11 | 11 | 12 | 12 | 12 | 12 | 13 | 12 | 0 | 0 | 1 | 0 |
-| coll | 6 | 0 | 0 | 0 | 0 | 0 | 3 | 3 | 3 | 4 | 7 | 4 | 0 | 0 | 3 | 0 |
-| modules | 10 | 8 | 8 | 8 | 9 | 9 | 9 | 9 | 9 | 9 | 10 | 9 | 0 | 1 | 0 | 0 |
-| macros | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 4 |
-| advanced | 6 | 1 | 2 | 3 | 3 | 3 | 3 | 3 | 3 | 4 | 6 | 4 | 0 | 2 | 0 | 0 |
-| design | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 0 | 7 |
-| **total** | **358** | **196** | **234** | **253** | **263** | **279** | **303** | **310** | **316** | **331** | **379** | **343** | **0** | **8** | **16** | **12** |
+| Area | Probes (358) | works c281289 | works 61fafed | works ddfacfec | works b52272e4 | works 72919300 | works d4cd7ebe | works 630d2355 | works 0e5b5990 | works e013d460 | works d43a3e19 | works (358) | Probes (379) | works | wrong | rejects (compiler) | rejects (std) | by design |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| basics | 22 | 20 | 20 | 21 | 21 | 21 | 21 | 21 | 21 | 21 | 21 | 21 | 23 | 21 | 0 | 1 | 1 | 0 |
+| control | 10 | 9 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |
+| own | 10 | 9 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |
+| structs | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |
+| patterns | 22 | 19 | 21 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 0 | 0 | 0 | 0 |
+| str | 31 | 8 | 18 | 20 | 20 | 24 | 25 | 26 | 26 | 30 | 30 | 30 | 31 | 30 | 0 | 0 | 1 | 0 |
+| vec | 26 | 10 | 11 | 11 | 12 | 17 | 20 | 20 | 21 | 25 | 25 | 26 | 30 | 29 | 0 | 0 | 1 | 0 |
+| fmt | 20 | 16 | 16 | 18 | 18 | 18 | 20 | 20 | 20 | 20 | 20 | 20 | 20 | 20 | 0 | 0 | 0 | 0 |
+| iter | 30 | 8 | 17 | 20 | 21 | 23 | 25 | 26 | 26 | 27 | 27 | 27 | 30 | 27 | 0 | 0 | 3 | 0 |
+| closures | 12 | 7 | 7 | 9 | 10 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 12 | 0 | 0 | 0 | 0 |
+| optres | 10 | 3 | 5 | 6 | 7 | 8 | 8 | 9 | 9 | 10 | 10 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |
+| errors | 16 | 11 | 11 | 13 | 13 | 13 | 13 | 13 | 16 | 16 | 16 | 16 | 25 | 24 | 0 | 0 | 1 | 0 |
+| hash | 14 | 9 | 12 | 12 | 12 | 12 | 14 | 14 | 14 | 14 | 14 | 14 | 16 | 16 | 0 | 0 | 0 | 0 |
+| traits | 40 | 23 | 25 | 28 | 32 | 32 | 33 | 36 | 36 | 38 | 39 | 39 | 43 | 41 | 0 | 0 | 1 | 1 |
+| num | 22 | 6 | 6 | 7 | 8 | 10 | 19 | 19 | 21 | 22 | 22 | 22 | 22 | 22 | 0 | 0 | 0 | 0 |
+| io | 17 | 10 | 14 | 14 | 14 | 14 | 14 | 15 | 15 | 15 | 15 | 15 | 18 | 15 | 0 | 0 | 3 | 0 |
+| ptr | 13 | 9 | 11 | 11 | 11 | 11 | 12 | 12 | 12 | 12 | 12 | 12 | 13 | 12 | 0 | 0 | 1 | 0 |
+| coll | 6 | 0 | 0 | 0 | 0 | 0 | 3 | 3 | 3 | 4 | 6 | 6 | 7 | 7 | 0 | 0 | 0 | 0 |
+| modules | 10 | 8 | 8 | 8 | 9 | 9 | 9 | 9 | 9 | 9 | 10 | 10 | 10 | 10 | 0 | 0 | 0 | 0 |
+| macros | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 4 |
+| advanced | 6 | 1 | 2 | 3 | 3 | 3 | 3 | 3 | 3 | 4 | 5 | 5 | 6 | 5 | 0 | 1 | 0 | 0 |
+| design | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 0 | 7 |
+| **total** | **358** | **196** | **234** | **253** | **263** | **279** | **303** | **310** | **316** | **331** | **336** | **337** | **379** | **353** | **0** | **2** | **12** | **12** |
 
 ### 2.2 By rank
 
 **The old 358**, every head:
 
-| Rank | Probes | works c281289 | works 61fafed | works ddfacfec | works b52272e4 | works 72919300 | works d4cd7ebe | works 630d2355 | works 0e5b5990 | works | wrong | rejects (compiler) | rejects (std) | by design |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 98 | 75 (77%) | 86 (88%) | 89 (91%) | 91 (93%) | 94 (96%) | 95 (97%) | 97 (99%) | 98 (100%) | 98 (100%) | 0 | 0 | 0 | 0 |
-| 2 | 155 | 82 (53%) | 102 (66%) | 112 (72%) | 118 (76%) | 126 (81%) | 138 (89%) | 141 (91%) | 145 (94%) | 149 (96%) | 0 | 0 | 4 | 2 |
-| 3 | 82 | 35 (43%) | 41 (50%) | 46 (56%) | 48 (59%) | 53 (65%) | 60 (73%) | 62 (76%) | 63 (77%) | 70 (85%) | 0 | 1 | 4 | 7 |
-| 4 | 23 | 4 (17%) | 5 (22%) | 6 (26%) | 6 (26%) | 6 (26%) | 10 (43%) | 10 (43%) | 10 (43%) | 14 (61%) | 0 | 4 | 3 | 2 |
-| **all** | **358** | **196 (55%)** | **234 (65%)** | **253 (71%)** | **263 (73%)** | **279 (78%)** | **303 (85%)** | **310 (87%)** | **316 (88%)** | **331 (92%)** | **0** | **5** | **11** | **11** |
+| Rank | Probes | works c281289 | works 61fafed | works ddfacfec | works b52272e4 | works 72919300 | works d4cd7ebe | works 630d2355 | works 0e5b5990 | works e013d460 | works d43a3e19 | works | wrong | rejects (compiler) | rejects (std) | by design |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 98 | 75 (77%) | 86 (88%) | 89 (91%) | 91 (93%) | 94 (96%) | 95 (97%) | 97 (99%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 0 | 0 | 0 | 0 |
+| 2 | 155 | 82 (53%) | 102 (66%) | 112 (72%) | 118 (76%) | 126 (81%) | 138 (89%) | 141 (91%) | 145 (94%) | 149 (96%) | 150 (97%) | 151 (97%) | 0 | 0 | 2 | 2 |
+| 3 | 82 | 35 (43%) | 41 (50%) | 46 (56%) | 48 (59%) | 53 (65%) | 60 (73%) | 62 (76%) | 63 (77%) | 70 (85%) | 72 (88%) | 72 (88%) | 0 | 0 | 3 | 7 |
+| 4 | 23 | 4 (17%) | 5 (22%) | 6 (26%) | 6 (26%) | 6 (26%) | 10 (43%) | 10 (43%) | 10 (43%) | 14 (61%) | 16 (70%) | 16 (70%) | 0 | 2 | 3 | 2 |
+| **all** | **358** | **196 (55%)** | **234 (65%)** | **253 (71%)** | **263 (73%)** | **279 (78%)** | **303 (85%)** | **310 (87%)** | **316 (88%)** | **331 (92%)** | **336 (94%)** | **337 (94%)** | **0** | **2** | **8** | **11** |
 
 **All 379**:
 
-| Rank | Probes | works 630d2355 | works 0e5b5990 | works | wrong | rejects (compiler) | rejects (std) | by design |
-|---|---|---|---|---|---|---|---|---|
-| 1 | 98 | 97 (99%) | 98 (100%) | 98 (100%) | 0 | 0 | 0 | 0 |
-| 2 | 166 | 144 (87%) | 153 (92%) | 157 (95%) | 0 | 1 | 6 | 2 |
-| 3 | 90 | 63 (70%) | 65 (72%) | 74 (82%) | 0 | 3 | 6 | 7 |
-| 4 | 25 | 10 (40%) | 10 (40%) | 14 (56%) | 0 | 4 | 4 | 3 |
-| **all** | **379** | **314 (83%)** | **326 (86%)** | **343 (91%)** | **0** | **8** | **16** | **12** |
+| Rank | Probes | works 630d2355 | works 0e5b5990 | works e013d460 | works d43a3e19 | works | wrong | rejects (compiler) | rejects (std) | by design |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 98 | 97 (99%) | 98 (100%) | 98 (100%) | 98 (100%) | 98 (100%) | 0 | 0 | 0 | 0 |
+| 2 | 166 | 144 (87%) | 153 (92%) | 157 (95%) | 159 (96%) | 160 (96%) | 0 | 0 | 4 | 2 |
+| 3 | 90 | 63 (70%) | 65 (72%) | 74 (82%) | 79 (88%) | 79 (88%) | 0 | 0 | 4 | 7 |
+| 4 | 25 | 10 (40%) | 10 (40%) | 14 (56%) | 16 (64%) | 16 (64%) | 0 | 2 | 4 | 3 |
+| **all** | **379** | **314 (83%)** | **326 (86%)** | **343 (91%)** | **352 (93%)** | **353 (93%)** | **0** | **2** | **12** | **12** |
 
 ### 2.3 Reading it
 
 On the old 358:
 - **Rank 1:** 75 of 98 work on c281289, then 86, 89, 91, 94, 95, 97 and
-  98 (0e5b5990), and **all 98 on e013d460**.
-- **Rank 2:** 82 of 155, then 102, 112, 118, 126, 138, 141, 145, then
-  **149 (96%)**.
-- **All probes:** 196, then 234, 253, 263, 279, 303, 310, 316, then
-  **331 (92%)**.
+  98 (0e5b5990), and **all 98** since.
+- **Rank 2:** 82 of 155, then 102, 112, 118, 126, 138, 141, 145, 149,
+  150, then **151 (97%)**.
+- **All probes:** 196, then 234, 253, 263, 279, 303, 310, 316, 331, 336,
+  then **337 (94%)**.
 
-On all 379: rank 1 **98/98**, rank 2 **157/166**, all **343/379 (91%)**.
+On all 379: rank 1 **98/98**, rank 2 **160/166**, all **353/379 (93%)**.
+
+- **What ec4ef0c3 brings** (+1 over d43a3e19, no drops): L's
+  `Iterator::rposition` (G138's rest, after S's G189), so `vec/iter_pos`
+  works. G207, filed for it on d43a3e19, was a duplicate.
+- **Still failing at rank 2** (4, all std): `basics/array_by_value`
+  (`arr.map`, G158, queued by L), and `vec/from_array`, `ptr/box_basic`
+  and `traits/std_from` (`Box<[T]>`/`Box<str>`, G149).
+
+**On d43a3e19** (r1 98/98, r2 159/166, all 352/379):
+
+- **What d43a3e19 brings** (+9 over e013d460, no drops), mostly S's
+  batch:
+  - G169 `static mut`, G168 `cfg!`, G177 multi-segment qualified paths
+    (`<i32 as std::str::FromStr>::from_str`), G133 `impl Tr for dyn X`,
+    G155 `Err(x)?;`.
+  - G36's `From<[T; N]>` for VecDeque, BTreeSet, BTreeMap and BinaryHeap
+    (compiler-known), so `coll/` is 7 of 7.
+  - G197 with G76-S: the slice comparisons, so `vec/eq_array` works.
+- **Compiler rejects left** (2, rank 4): union (G176, by design
+  recommended) and i128 (G142, deferred).
+
+**On e013d460** (r1 98/98, r2 157/166, all 343/379):
 
 - **What e013d460 brings** (+17 over 0e5b5990, no drops), mostly L's
   batch:
@@ -707,14 +731,6 @@ On all 379: rank 1 **98/98**, rank 2 **157/166**, all **343/379 (91%)**.
     inherent `String::from` gone), so `str/char_to_string` works and
     `traits/std_from` is down to `Into<Box<str>>` (G149).
   - G174 LinkedList, G172 Wrapping, G175 PhantomData.
-- **Still failing at rank 2** (7): the `[T; N]` and `Box<[T]>` std
-  impls (`basics/array_by_value` G158, `vec/from_array`, `ptr/box_basic`
-  and `traits/std_from` G149, `coll/vecdeque` G36), `vec/eq_array` (G197)
-  and `vec/iter_pos` (`rposition`, G189).
-- **Compiler rejects left** (8): `cfg!` (G168), `static mut` (G169),
-  union (G176), qualified paths (G177), `impl Tr for dyn X` (G133),
-  `Err(x)?;` (G155), i128 (G142, deferred), and the slice comparisons in
-  `vec/eq_array` (G197, with G76-S).
 - **Every gap has an item.**
 - **No crashes, no wrong outputs.**
 - **The class split is a heuristic.** classify.py calls a missing method,
@@ -762,20 +778,14 @@ ddfacfec; for #37 on, the batch 9b probes on d4cd7ebe), with rank-1
 probes in brackets.
 
 | # | Gap | Minimal repro | Class | Owner | Size | Probes (r1) | Status | Items | Note |
-|---|---|---|---|---|---|---|---|---|---|
-| 8 | **G76**: `Vec<T> == [T; N]`, `assert_eq!(v, [1, 2])` | `fn main() { assert_eq!(vec![1, 2], [1, 2]); }` → E0308 | std (const generics) | L | M | 2 (1) | partly (0e5b5990): tier 1 is in, so `assert_eq!(vec, [..])` and `v == [..]` work (G76-L); the slice forms `&s[..] == v`, `&v[..2] == [..]` and `v[1..] == [..]` are open | G197 (tier 2), G76-S | rustc's impl is `PartialEq<[U; N]> for Vec<T>`. Tests compare with array literals all the time |
+|---|---|---|---|---|---|---|---|---|---|---|
 | 9 | slice methods: `windows`, `chunks`, `chunks_exact`, `is_sorted` and `get(a..b)` (**G60**), `binary_search_by`, `partition_point`, `rotate_left`/`right`, `drain`, `splice`, `dedup_by_key`, `shrink_to_fit`, `into_boxed_slice`, `as_mut_ptr` | `fn main() { println!("{}", [1, 2, 3].windows(2).count()); }` | std | L | S–M | 9 (2) | partly: everything listed is in (e013d460) but `into_boxed_slice` | G149 (`into_boxed_slice`) | `windows`/`chunks` are everyday Advent-of-Code tools. `get(range)` needs SliceIndex |
-| 10 | **G138** (the rest): Iterator adapters: `flatten`, `find_map`, `max_by`/`min_by`, `rposition`, `cycle`, `partition`, `unzip`, `scan`, `inspect`, `map_while`, `Iterator::eq` (**G87**), `Peekable::next_if` (**G64**); `iter::{once, repeat, empty}` (**G43**), `from_fn`, `successors`, `repeat_with` | `fn main() { let v: Vec<i32> = vec![Some(1), None].into_iter().flatten().collect(); println!("{:?}", v); }` | std | L (routed, G138) | S each | 12 (0) | partly: `find_map`, `flatten`, `max_by`/`min_by`, `inspect`, G87, G64, G43, `from_fn`, `partition` and `unzip` are in; `rposition`, `cycle`, `scan`, `map_while`, `successors` and `repeat_with` are open | G189 (`rposition`), G192 (the rest: blocked on lazy impls) | `inspect` and `unzip` are planned 3.7.3 |
+| 10 | **G138** (the rest): Iterator adapters: `flatten`, `find_map`, `max_by`/`min_by`, `rposition`, `cycle`, `partition`, `unzip`, `scan`, `inspect`, `map_while`, `Iterator::eq` (**G87**), `Peekable::next_if` (**G64**); `iter::{once, repeat, empty}` (**G43**), `from_fn`, `successors`, `repeat_with` | `fn main() { let v: Vec<i32> = vec![Some(1), None].into_iter().flatten().collect(); println!("{:?}", v); }` | std | L (routed, G138) | S each | 12 (0) | partly: `find_map`, `flatten`, `max_by`/`min_by`, `inspect`, G87, G64, G43, `from_fn`, `partition`, `unzip` and `rposition` (ec4ef0c3) are in; `cycle`, `scan`, `map_while`, `successors` and `repeat_with` are open | G192 (the rest: blocked on lazy impls) | `inspect` and `unzip` are planned 3.7.3 |
 | 17 | const generics, **by design for now** | `fn sum<const N: usize>(a: [i32; N]) -> i32 { a.iter().sum() }` | by design | S + C | L | 1 (0) | by design | by design; G153 (N as a value) | rank 2. **G3** (plan 3.9, batch 10) is the minimal part: `const N: usize` on impls only, for std's `[T; N]` impls (gap #37). Const-generic fns and structs stay by design (`design/const_generic`)
 | 18 | std conversions: **G85** (`TryFrom`/`TryInto` from the 2021 prelude, `From<char> for String`, `from_utf8`); `char::from_u32` (**G41**); `from_str_radix` (**G54**); and `Into<Vec<u8>>`/`Box<str>`/`Option<T>` | `fn main() { println!("{:?}", u8::try_from(300i32).is_err()); }` | std | L | S | 4 (0) | partly: all of it is in (e013d460) but `Into<Box<str>>` | G149 (`Box<str>`) | |
-| 22 | **G36**: `VecDeque` | `use std::collections::VecDeque; fn main() { let mut q = VecDeque::new(); q.push_back(1); println!("{:?}", q.pop_front()); }` | std | L (routed; `From<[T; N]>` after G3 lands, batch 10) | M | 1 (0) | partly: `VecDeque` is in; `From<[T; N]>` is open | G36 | routed. Every BFS |
-| 23 | `BTreeMap` / `BTreeSet` (`range`, `first_key_value`, ordered iteration) | `use std::collections::BTreeMap; fn main() { let mut m = BTreeMap::new(); m.insert(2, 'b'); m.insert(1, 'a'); println!("{:?}", m); }` | std | L | L (M as a sorted Vec) | 4 (0) | partly: `BTreeMap` and `BTreeSet` are in, with `range` and `first_key_value`; `From<[T; N]>` for `BTreeSet` is open (as for VecDeque, #22) | G36 | a sorted Vec matches rustc's observable behaviour |
-| 32 | **G108**: `static mut` | `static mut N: u32 = 0; fn main() { unsafe { N += 1; println!("{}", N); } }` | compiler | S | S | 1 (0) | open | G169 | the Book's 19.1. Immutable statics work |
-| 33 | **G109**: the `cfg!(..)` macro | `fn main() { println!("{}", cfg!(target_os = "linux")); }` → "the macro `cfg!` is not supported" | compiler | S | S | 1 (0) | open | G168 | exposed by G83 (`#[cfg]` items work now) |
 | 35 | **G110**: `env::var` | `fn main() { println!("{}", std::env::var("X").is_err()); }` | std + runtime | L | S | 1 (0) | partly: `env::var` is in (630d2355); `var_os`, `set_var` and `remove_var` are open | G167 | the Book's 12.5. Batch 9b adds `io/env_var_default` (`unwrap_or_else`, `var_os`, `set_var`/`remove_var`)
 | 36 | `std::time::Instant` / `Duration`, **by design for now** | `fn main() { let t = std::time::Instant::now(); println!("{}", t.elapsed().as_secs() < 60); }` | by design | L + C (a clock call) | S–M | 1 (0) | by design | G141 (Duration, blocked) | rank 3. The highest by-design item after const generics (#17) |
-| 37 | **G3**: std's `[T; N]` impls: `Vec/VecDeque/HashMap/BTreeMap/BinaryHeap::from([..])`, `Box<[T]>::from`, `Hash` for arrays, `Vec<T> == [T; N]` and `&[T] == [T; N]` (G76), `[[T; N]].concat()`, `<[T; N]>::try_from(&[T])`, `array.map`, and user `impl<const N: usize> Tr for [T; N]` | `use std::collections::HashSet; fn main() { let s: HashSet<[i32; 2]> = [[0, 0]].into_iter().collect(); println!("{}", s.len()); }` → "`[i32; 2]: Hash` is not satisfied" | compiler + std | S (G3) + L | M | 8 (0), batch 9b probes | partly: G3, `HashMap::from`/`HashSet::from`, Hash, `concat` and `try_from(&[T])` are in (e013d460); `arr.map`, `Box<[T]>::from`, the slice comparisons and `From<[T; N]>` for VecDeque/BTreeSet are open | G158 (`map`), G149 (`Box<[T]>`), G197, G36 | probes: `vec/from_array`, `eq_array`, `slice_to_array` (rank 2), `concat_arrays`, `hash/array_key`, `coll/from_array`, `traits/impl_for_array` (rank 3), `basics/array_by_value` (rank 2, `arr.map`) |
-| 38 | **G133**: `impl Trait for dyn X` (Debug for `dyn Shape`, a user trait). The inherent `impl dyn X {}` is **by design, until revisited** (dyn draft 3.4.1), with no G | `trait S {} impl std::fmt::Debug for dyn S { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "s") } } fn main() {}` → "this use of a `dyn` is not supported" | compiler | S | S–M | 1 (0), batch 9b probe | open; inherent: by design | G133 | probes: `traits/impl_for_dyn` (rank 3, with a `T: ?Sized` blanket impl); `traits/inherent_dyn` (rank 4, `//@ by-design:`, a reject that stays; rsc says E0116) |
+| 37 | **G3**: std's `[T; N]` impls: `Vec/VecDeque/HashMap/BTreeMap/BinaryHeap::from([..])`, `Box<[T]>::from`, `Hash` for arrays, `Vec<T> == [T; N]` and `&[T] == [T; N]` (G76), `[[T; N]].concat()`, `<[T; N]>::try_from(&[T])`, `array.map`, and user `impl<const N: usize> Tr for [T; N]` | `use std::collections::HashSet; fn main() { let s: HashSet<[i32; 2]> = [[0, 0]].into_iter().collect(); println!("{}", s.len()); }` → "`[i32; 2]: Hash` is not satisfied" | compiler + std | S (G3) + L | M | 8 (0), batch 9b probes | partly: G3, `HashMap::from`/`HashSet::from`, Hash, `concat` and `try_from(&[T])` (e013d460), the slice comparisons (G197, G76-S) and `From<[T; N]>` for VecDeque/BTreeSet (G36) (d43a3e19) are in; `arr.map` and `Box<[T]>::from` are open | G158 (`map`), G149 (`Box<[T]>`) | probes: `vec/from_array`, `eq_array`, `slice_to_array` (rank 2), `concat_arrays`, `hash/array_key`, `coll/from_array`, `traits/impl_for_array` (rank 3), `basics/array_by_value` (rank 2, `arr.map`) |
 
 ### 3.1 Wrong output
 
@@ -790,6 +800,20 @@ size, on the board's heap, and nullable pointers didn't have rustc's ABI.
 **Section 3.1 has no open rows on d4cd7ebe.**
 
 ### 3.2 Fixed
+
+**On plan head ec4ef0c3 (since d43a3e19).** No row retired.
+- **Partial fixes:** `rposition` (#10).
+
+**On plan head d43a3e19 (since e013d460).** Rows #8, #22, #23, #32, #33
+and #38 are retired:
+- **#8** G76 (G197 with G76-S: `&s[..] == v`, `v[1..] == [..]`);
+  **#22** and **#23** G36's `From<[T; N]>` for VecDeque and BTreeSet;
+  **#32** G169 `static mut`; **#33** G168 `cfg!`; **#38** G133 `impl Tr
+  for dyn X` (the inherent `impl dyn X` stays by design,
+  `traits/inherent_dyn`).
+- **Partial fixes:** the slice comparisons and `From<[T; N]>` (#37).
+- **Not in the list:** G177 multi-segment qualified paths
+  (`traits/qualified_path`), G155 `Err(x)?;` (`errors/err_question_stmt`).
 
 **On plan head e013d460 (since 0e5b5990).** Rows #14, #15, #31 and #34
 are retired:

@@ -15,9 +15,11 @@ use super::*;
 use crate::ir::{AggKind, Body, Callee, Const, ConstKind, Local, Operand, Place, Rvalue, StmtKind, TermKind};
 use crate::ty::FnDef;
 
-/// How deep instances may request instances (rustc's recursion_limit is
-/// 128; polymorphic recursion would go on forever).
-pub const MAX_DEPTH: u32 = 64;
+/// How deep instances may request instances (polymorphic recursion would
+/// go on forever). G183: rustc's recursion_limit, 128: it counts an item's
+/// recurrences, this the chain, but a chain of 64 distinct generic fns (or
+/// 31 iterator adapters, two links each) is real. Mono is a queue: no stack.
+pub const MAX_DEPTH: u32 = 128;
 
 /// Whether `t` mentions a type parameter.
 pub fn has_param(tcx: &Tcx, t: TyId) -> bool {
@@ -235,6 +237,13 @@ impl Sema {
             self.inst_depth = depth;
             let body = self.instantiate(g, f, &args);
             self.inst_depth = 0;
+            if self.inst_wait {
+                // (a constant call's body to check first)
+                self.inst_wait = false;
+                self.inst_queue.insert(i, (f, depth));
+                i += 1;
+                continue;
+            }
             let Some(body) = body else { continue };
             self.instances_built += 1;
             self.push_body(body);
@@ -243,13 +252,17 @@ impl Sema {
         }
     }
 
-    /// A copy of generic `g`'s stored body for instance `f` at `args`.
-    fn instantiate(&mut self, g: FnId, f: FnId, args: &[TyId]) -> Option<Body> {
-        // std's from std.rmeta (the crate's ids)
-        let got = match self.std_lib.as_mut() {
+    /// Generic `g`'s stored body (std's from std.rmeta, in the crate's ids).
+    fn stored_body(&mut self, g: FnId) -> crate::meta::R<Option<Body>> {
+        match self.std_lib.as_mut() {
             Some(l) if !self.generic_store.contains(g) => l.body(g),
             _ => self.generic_store.get(g),
-        };
+        }
+    }
+
+    /// A copy of generic `g`'s stored body for instance `f` at `args`.
+    fn instantiate(&mut self, g: FnId, f: FnId, args: &[TyId]) -> Option<Body> {
+        let got = self.stored_body(g);
         let mut b = match got {
             Ok(Some(b)) => b,
             Ok(None) => return None,
@@ -268,11 +281,14 @@ impl Sema {
         // instance is never elaborated itself.
         b.box_frees.clear();
         let mut calls: Vec<(usize, FnId, Vec<TyId>)> = Vec::new();
+        // (size_of, is_copy, needs_drop: known now, branches on them too)
+        let mut fold = false;
         for (bi, bl) in b.blocks.iter_mut().enumerate() {
             bl.stmts.retain(|s| !matches!(s.kind, StmtKind::Ascribe(..) | StmtKind::AscribeCall { .. } | StmtKind::AscribePlace(..)));
             for s in bl.stmts.iter_mut() {
                 if let StmtKind::Assign(_, rv) = &mut s.kind {
                     subst_rvalue(tcx, rv, args);
+                    fold |= matches!(rv, Rvalue::NullaryOp(..));
                 }
             }
             match &mut bl.term.kind {
@@ -298,6 +314,39 @@ impl Sema {
                     }
                 }
                 _ => {}
+            }
+        }
+        // C1: a call of a fn with no arguments whose body is a constant
+        // (`__rsc_spec()`, `min_non_zero_cap()`, at these types) becomes
+        // the constant, and the branches on it go one way: the arm not
+        // taken is dropped before its callees become instances
+        let n = calls.len();
+        calls.retain(|&(bi, h, ref targs)| {
+            let TermKind::Call { args: ops, dest, target: Some(t), .. } = &b.blocks[bi].term.kind else { return true };
+            if !ops.is_empty() || !dest.proj.is_empty() {
+                return true;
+            }
+            let (dest, t) = (dest.clone(), *t);
+            let Some(v) = self.const_call(h, targs, 0) else { return true };
+            let ty = b.locals[dest.local.0 as usize].ty;
+            let bl = &mut b.blocks[bi];
+            bl.stmts.push(crate::ir::Stmt { kind: StmtKind::Assign(dest, Rvalue::Use(Operand::Const(Const { ty, kind: ConstKind::Int(v) }))), span: bl.term.span });
+            bl.term.kind = TermKind::Goto(t);
+            false
+        });
+        if self.inst_wait {
+            return None;
+        }
+        if fold || calls.len() < n {
+            for _ in 0..4 {
+                if !fold_branches(&mut self.tcx, &mut b) {
+                    break;
+                }
+                let Some(map) = drop_dead_blocks(&mut b) else { break };
+                calls.retain_mut(|c| {
+                    c.0 = map[c.0] as usize;
+                    c.0 != u32::MAX as usize
+                });
             }
         }
         for (bi, h, targs) in calls {
@@ -371,6 +420,84 @@ impl Sema {
 }
 
 impl Sema {
+    /// The value of a call of `h` at concrete `targs`, a fn of no
+    /// arguments returning bool or an unsigned int, when its body computes
+    /// a constant: it is run here, through the calls of the same kind it
+    /// makes (bit operations, compares, casts, `size_of`, branches). None
+    /// for anything else: the call stays.
+    fn const_call(&mut self, h: FnId, targs: &[TyId], depth: u32) -> Option<u64> {
+        // the fn a call resolves to, as `callee` has it
+        let (mut f, mut a) = (h, targs.to_vec());
+        let mut k = 0;
+        loop {
+            if depth > 8 || k > 4 || a.iter().any(|&t| has_param(&self.tcx, t)) || matches!(self.fninfo[f.0 as usize].src, FnSrc::FnCall(..)) {
+                return None;
+            }
+            if !self.trait_decls.contains_key(&f) {
+                break;
+            }
+            if matches!(self.tcx.kind(*a.first()?), TyKind::Dyn(..)) {
+                return None;
+            }
+            let (m, ma) = self.resolve_trait_call(f, &a)?;
+            let default = m == f;
+            (f, a, k) = (m, ma, k + 1);
+            if default {
+                break;
+            }
+        }
+        // a generic fn's (a stored body: the same with std imported or
+        // embedded)
+        let fd = self.tcx.func(f);
+        if !fd.params.is_empty() || fd.generics == 0 {
+            return None;
+        }
+        let ret = fd.ret;
+        let ret = self.tcx.subst(ret, &a);
+        uint_bits(&self.tcx, ret)?;
+        // std's is in std.rmeta whether or not it's needed yet; one checked
+        // from source is waited for (the instance is built once it's
+        // stored)
+        if !self.generic_store.contains(f) && !self.std_lib.as_ref().is_some_and(|l| l.std_fn(f).is_some()) {
+            if self.std_lib.is_none() && (self.lazy.contains(&f) || self.queue[self.queue_done..].contains(&f)) {
+                self.need(f);
+                self.inst_wait = true;
+            }
+            return None;
+        }
+        let b = self.stored_body(f).ok()??;
+        let mut vals: Vec<Option<u64>> = alloc::vec![None; b.locals.len()];
+        let mut bi = 0;
+        for _ in 0..64 {
+            let bl = b.blocks.get(bi)?;
+            for s in bl.stmts.iter() {
+                match &s.kind {
+                    StmtKind::Assign(p, rv) if p.proj.is_empty() => {
+                        let t = self.tcx.subst(b.locals[p.local.0 as usize].ty, &a);
+                        vals[p.local.0 as usize] = Some(rvalue_val(&mut self.tcx, &b, &vals, &a, rv, t)?);
+                    }
+                    StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::FakeRead(_) => {}
+                    _ => return None,
+                }
+            }
+            bi = match &bl.term.kind {
+                TermKind::Goto(t) | TermKind::FalseEdge { real: t, .. } => t.0 as usize,
+                TermKind::SwitchInt { discr, targets, otherwise } => {
+                    let v = operand_val(&mut self.tcx, &b, &vals, &a, discr)?;
+                    targets.iter().find(|x| x.0 == v).map_or(*otherwise, |x| x.1).0 as usize
+                }
+                TermKind::Return => return vals[0],
+                TermKind::Call { func: Callee::Generic(h, ts) | Callee::Trait(h, ts), args, dest, target: Some(t) } if args.is_empty() && dest.proj.is_empty() => {
+                    let ts: Vec<TyId> = ts.iter().map(|&x| self.tcx.subst(x, &a)).collect();
+                    vals[dest.local.0 as usize] = Some(self.const_call(*h, &ts, depth + 1)?);
+                    t.0 as usize
+                }
+                _ => return None,
+            };
+        }
+        None
+    }
+
     /// Block `bi`'s call of `rs.call.K.N` at concrete `targs` (`[Self, args..,
     /// Output]`), in an instance: through `&F` and `&mut F` to F's own call
     /// (the environment reborrowed, std's blanket impls), then to a
@@ -521,6 +648,181 @@ pub fn place_ty(tcx: &mut Tcx, b: &Body, p: &crate::ir::Place) -> TyId {
         variant = 0;
     }
     t
+}
+
+/// The bits of bool (1) or an unsigned int type.
+fn uint_bits(tcx: &Tcx, t: TyId) -> Option<u32> {
+    match tcx.kind(t) {
+        TyKind::Bool => Some(1),
+        TyKind::Int(i) if !i.signed() => Some(i.size() * 8),
+        _ => None,
+    }
+}
+
+/// The value of `o` (a bool or unsigned int constant, or a local whose
+/// value is known), in body `b` at type arguments `a`.
+fn operand_val(tcx: &mut Tcx, b: &Body, vals: &[Option<u64>], a: &[TyId], o: &Operand) -> Option<u64> {
+    let (v, t) = match o {
+        Operand::Const(Const { ty, kind: ConstKind::Int(v) }) => (*v, *ty),
+        Operand::Copy(p) | Operand::Move(p) if p.proj.is_empty() => (vals[p.local.0 as usize]?, b.locals[p.local.0 as usize].ty),
+        _ => return None,
+    };
+    let t = if a.is_empty() { t } else { tcx.subst(t, a) };
+    uint_bits(tcx, t)?;
+    Some(v)
+}
+
+/// The value of `rv`, of type `t` (bool or an unsigned int), when its
+/// operands' values are known.
+fn rvalue_val(tcx: &mut Tcx, b: &Body, vals: &[Option<u64>], a: &[TyId], rv: &Rvalue, t: TyId) -> Option<u64> {
+    use crate::ir::{BinOp as O, NullOp};
+    let w = uint_bits(tcx, t)?;
+    let v = match rv {
+        // (an operand of bool or an unsigned type: zero-extended or
+        // truncated to `t`)
+        Rvalue::Use(o) | Rvalue::Cast(_, o, _) => operand_val(tcx, b, vals, a, o)?,
+        Rvalue::UnOp(crate::ir::UnOp::Not, o) => !operand_val(tcx, b, vals, a, o)?,
+        Rvalue::BinOp(op, x, y) => {
+            let (x, y) = (operand_val(tcx, b, vals, a, x)?, operand_val(tcx, b, vals, a, y)?);
+            match op {
+                O::BitAnd => x & y,
+                O::BitOr => x | y,
+                O::BitXor => x ^ y,
+                O::Eq => (x == y) as u64,
+                O::Ne => (x != y) as u64,
+                O::Lt => (x < y) as u64,
+                O::Le => (x <= y) as u64,
+                O::Gt => (x > y) as u64,
+                O::Ge => (x >= y) as u64,
+                _ => return None,
+            }
+        }
+        Rvalue::NullaryOp(op, x) => {
+            let x = if a.is_empty() { *x } else { tcx.subst(*x, a) };
+            if *op == NullOp::IsCopy {
+                tcx.is_copy(x) as u64
+            } else if *op == NullOp::NeedsDrop {
+                tcx.needs_drop(x)? as u64
+            } else {
+                let mut ls = crate::codegen::layout::Layouts::new();
+                let l = ls.of(tcx, x);
+                if l.class == crate::codegen::layout::Class::Unsized {
+                    return None;
+                }
+                (if *op == NullOp::SizeOf { l.size } else { l.align }) as u64
+            }
+        }
+        _ => return None,
+    };
+    Some(if w == 64 { v } else { v & ((1u64 << w) - 1) })
+}
+
+/// The branches of `b` on a value known at instantiation (a local of bool
+/// or unsigned type assigned once, from constants), made gotos. Whether
+/// any was.
+fn fold_branches(tcx: &mut Tcx, b: &mut Body) -> bool {
+    // how often each local is assigned (2: more, or borrowed, an argument)
+    let mut defs = alloc::vec![0u8; b.locals.len()];
+    for d in defs.iter_mut().take(b.arg_count as usize + 1) {
+        *d = 2;
+    }
+    let def = |defs: &mut [u8], p: &Place| {
+        let d = &mut defs[p.local.0 as usize];
+        *d = if p.proj.is_empty() { *d + (*d < 2) as u8 } else { 2 };
+    };
+    for bl in b.blocks.iter() {
+        for s in bl.stmts.iter() {
+            match &s.kind {
+                StmtKind::Assign(p, rv) => {
+                    def(&mut defs, p);
+                    if let Rvalue::Ref(_, q) = rv {
+                        defs[q.local.0 as usize] = 2;
+                    }
+                }
+                StmtKind::SetDiscriminant(p, _) => defs[p.local.0 as usize] = 2,
+                _ => {}
+            }
+        }
+        if let TermKind::Call { dest, .. } = &bl.term.kind {
+            def(&mut defs, dest);
+        }
+    }
+    let mut vals: Vec<Option<u64>> = alloc::vec![None; b.locals.len()];
+    let mut more = true;
+    while more {
+        more = false;
+        for bl in b.blocks.iter() {
+            for s in bl.stmts.iter() {
+                let StmtKind::Assign(p, rv) = &s.kind else { continue };
+                let l = p.local.0 as usize;
+                if defs[l] == 1 && vals[l].is_none() {
+                    vals[l] = rvalue_val(tcx, b, &vals, &[], rv, b.locals[l].ty);
+                    more |= vals[l].is_some();
+                }
+            }
+        }
+    }
+    let mut any = false;
+    for bi in 0..b.blocks.len() {
+        let TermKind::SwitchInt { discr, targets, otherwise } = &b.blocks[bi].term.kind else { continue };
+        let Some(v) = operand_val(tcx, b, &vals, &[], discr) else { continue };
+        let t = targets.iter().find(|x| x.0 == v).map_or(*otherwise, |x| x.1);
+        b.blocks[bi].term.kind = TermKind::Goto(t);
+        any = true;
+    }
+    any
+}
+
+/// Drops the blocks of `b` that block 0 doesn't reach, renumbering the
+/// rest: the map from old numbers to new (u32::MAX: dropped), or None
+/// when every block is reached.
+fn drop_dead_blocks(b: &mut Body) -> Option<Vec<u32>> {
+    use crate::ir::Bb;
+    fn each_succ(t: &mut TermKind, f: &mut dyn FnMut(&mut Bb)) {
+        match t {
+            TermKind::Goto(x) | TermKind::Assert { target: x, .. } | TermKind::Drop { target: x, .. } | TermKind::Call { target: Some(x), .. } => f(x),
+            TermKind::SwitchInt { targets, otherwise, .. } => {
+                targets.iter_mut().for_each(|x| f(&mut x.1));
+                f(otherwise);
+            }
+            TermKind::FalseEdge { real, imaginary } => {
+                f(real);
+                f(imaginary);
+            }
+            _ => {}
+        }
+    }
+    let n = b.blocks.len();
+    let mut map = alloc::vec![u32::MAX; n];
+    let mut work = alloc::vec![0usize];
+    map[0] = 0;
+    while let Some(i) = work.pop() {
+        each_succ(&mut b.blocks[i].term.kind, &mut |x| {
+            if map[x.0 as usize] != 0 {
+                map[x.0 as usize] = 0;
+                work.push(x.0 as usize);
+            }
+        });
+    }
+    let mut k = 0;
+    for m in map.iter_mut() {
+        if *m == 0 {
+            *m = k;
+            k += 1;
+        }
+    }
+    if k as usize == n {
+        return None;
+    }
+    let mut i = 0;
+    b.blocks.retain(|_| {
+        i += 1;
+        map[i - 1] != u32::MAX
+    });
+    for bl in b.blocks.iter_mut() {
+        each_succ(&mut bl.term.kind, &mut |x| x.0 = map[x.0 as usize]);
+    }
+    Some(map)
 }
 
 fn subst_op(tcx: &mut Tcx, o: &mut Operand, args: &[TyId]) {
