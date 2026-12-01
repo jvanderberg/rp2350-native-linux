@@ -95,12 +95,29 @@ impl Parser {
     /// don't.
     pub(super) fn cfg_on(&self, attrs: List<Attr>) -> bool {
         !self.strip_cfg || self.ast.list(attrs).iter().all(|a| match a.kind {
-            AttrKind::Normal { path, meta: Some(m), .. } if self.path_word(path) == Some(b"cfg") => match self.ast[m] {
-                Meta::List(_, l) if l.len == 1 => self.cfg_pred(self.ast.list(l)[0]),
-                _ => true,
-            },
+            AttrKind::Normal { path, meta: Some(m), .. } if self.path_word(path) == Some(b"cfg") => self.cfg_list(m).unwrap_or(true),
             _ => true,
         })
+    }
+
+    /// G168: the value of `cfg!(pred)`, with the board's cfg as
+    /// `cfg_on`'s; None when cfg isn't stripped (the macro then stays,
+    /// and sema says it's unsupported) or its tokens aren't one predicate.
+    pub(super) fn cfg_macro(&mut self, path: PathId, m: MacroId) -> Option<bool> {
+        let mc = self.ast[m];
+        if !self.strip_cfg || mc.delim != Delim::Paren || self.path_word(path) != Some(b"cfg") {
+            return None;
+        }
+        let meta = self.meta_from_tokens(path, mc.tokens)?;
+        self.cfg_list(meta)
+    }
+
+    /// `cfg(pred)`'s value; None if it isn't one predicate.
+    fn cfg_list(&self, m: MetaId) -> Option<bool> {
+        match self.ast[m] {
+            Meta::List(_, l) if l.len == 1 => Some(self.cfg_pred(self.ast.list(l)[0])),
+            _ => None,
+        }
     }
 
     fn cfg_pred(&self, m: MetaId) -> bool {

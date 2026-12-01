@@ -364,7 +364,10 @@ impl Sema {
     }
 
     fn select_depth(&mut self, ty: TyId, tr: u32, args: &[TyId], env: &[Bound], copy: u64, depth: u32) -> Option<Sel> {
-        if depth > 32 {
+        // (G181: rustc's recursion limit is 128; 64 levels here, ~400 B of
+        // board stack each, and past it E0275, not a silent failure)
+        if depth > 64 {
+            self.sel_overflow = true;
             return None;
         }
         if tr == COPY {
@@ -386,8 +389,14 @@ impl Sema {
                 return Some(Sel::Builtin);
             }
         }
-        for i in 0..self.impls.len() {
-            // (by the head first: a library impl decodes only if it matches)
+        // (G133: at a dyn, an impl for exactly it first, before a blanket;
+        // by the head first: a library impl decodes only if it matches)
+        let exact = if matches!(self.tcx.kind(ty), TyKind::Dyn(..)) {
+            (0..self.impls.len()).find(|&i| self.impls.tr(i) == tr && self.impls.self_ty(i) == ty)
+        } else {
+            None
+        };
+        for i in exact.into_iter().chain(0..self.impls.len()) {
             if self.impls.tr(i) != tr {
                 continue;
             }
@@ -401,15 +410,21 @@ impl Sema {
                 continue;
             }
             let bounds = self.impls[i].bounds.clone();
+            // (G181: the bounds bind_projections proved, not selected again:
+            // Map's `I: Iterator<Item = A>` twice a level was 2^N in a chain)
+            let mut proved = 0u64;
             if binds.iter().any(|b| b.is_none()) {
                 // a parameter only an associated type binds (`impl<T: Deref>
                 // .. for W<T>`'s Target): its bound's projection
-                self.bind_projections(&bounds, &mut binds, env, copy, depth);
+                proved = self.bind_projections(&bounds, &mut binds, env, copy, depth);
             }
             let Some(iargs) = binds.into_iter().collect::<Option<Vec<TyId>>>() else { continue };
             let icopy = self.impls[i].copy_params;
             let mut ok = true;
-            for b in bounds {
+            for (bi, b) in bounds.into_iter().enumerate() {
+                if bi < 64 && proved & (1u64 << bi) != 0 {
+                    continue;
+                }
                 let bt = self.tcx.subst(b.ty, &iargs);
                 let ba: Vec<TyId> = b.args.iter().map(|&t| self.tcx.subst(t, &iargs)).collect();
                 if self.select_depth(bt, b.tr, &ba, env, copy, depth + 1).is_none() {
@@ -637,9 +652,13 @@ impl Sema {
 
     /// Binds the impl parameters in `binds` that only appear as a bound's
     /// associated type argument, from that bound's projection.
-    fn bind_projections(&mut self, bounds: &[Bound], binds: &mut [Option<TyId>], env: &[Bound], copy: u64, depth: u32) {
+    /// G181: returns the bounds it proved (bit k: `bounds[k]`): each of
+    /// their associated types projected from a selection of `bt: tr<pre..>`
+    /// and matched, so the whole bound holds without a second selection.
+    fn bind_projections(&mut self, bounds: &[Bound], binds: &mut [Option<TyId>], env: &[Bound], copy: u64, depth: u32) -> u64 {
         let holes: Vec<TyId> = (0..binds.len()).map(|k| self.tcx.intern(TyKind::Param(HOLE + k as u32))).collect();
-        for b in bounds {
+        let mut proved = 0u64;
+        for (bi, b) in bounds.iter().enumerate() {
             let d = self.traits[b.tr as usize].declared as usize;
             let cur: Vec<TyId> = binds.iter().zip(holes.iter()).map(|(b, &h)| b.unwrap_or(h)).collect();
             let bt = self.tcx.subst(b.ty, &cur);
@@ -649,14 +668,21 @@ impl Sema {
             }
             // `Item = T`, and through a pattern (G26: Copied's `Item = &'a
             // T`, FilterMap's `F: FnMut(I::Item) -> Option<B>`)
+            let mut all = bi < 64 && b.args.len() > d;
             for (k, &a) in b.args.iter().enumerate().skip(d) {
+                let mut ok = false;
                 if any_param(&self.tcx, a, &|p| binds.get(p as usize) == Some(&None)) {
                     if let Some(v) = self.project_depth(bt, b.tr, &pre, k, env, copy, depth + 1) {
-                        match_ty(&self.tcx, a, v, binds);
+                        ok = match_ty(&self.tcx, a, v, binds);
                     }
                 }
+                all &= ok;
+            }
+            if all {
+                proved |= 1u64 << bi;
             }
         }
+        proved
     }
 
     /// The value of `ty: tr<pre..>`'s trait argument `pos` (an associated

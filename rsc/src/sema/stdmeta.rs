@@ -916,7 +916,7 @@ impl Sema {
             let (name, ty, file, scope, self_ty, is_static, data) = (d.sym(), d.ty(), d.file(), ScopeId(d.u()), d.opt_ty(), d.b(), d.opt());
             let data = data.map(|i| d.ok(m.data(i), DataId(0)));
             let val = if d.b() { CState::Done(d.cval(0)) } else { CState::Failed };
-            self.consts.push(ConstInfo { name, ty, body: None, file, scope, self_ty, val, sp: Sp::default(), is_static, data });
+            self.consts.push(ConstInfo { name, ty, body: None, file, scope, self_ty, val, sp: Sp::default(), is_static, mutable: false, data });
         }
         // std's symbols are taken (its fns are global in libstd.a:
         // `unique_symbol` asks `Fns::lib_find`); its generic fns are

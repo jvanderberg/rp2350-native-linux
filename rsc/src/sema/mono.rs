@@ -15,9 +15,11 @@ use super::*;
 use crate::ir::{AggKind, Body, Callee, Const, ConstKind, Local, Operand, Place, Rvalue, StmtKind, TermKind};
 use crate::ty::FnDef;
 
-/// How deep instances may request instances (rustc's recursion_limit is
-/// 128; polymorphic recursion would go on forever).
-pub const MAX_DEPTH: u32 = 64;
+/// How deep instances may request instances (polymorphic recursion would
+/// go on forever). G183: rustc's recursion_limit, 128: it counts an item's
+/// recurrences, this the chain, but a chain of 64 distinct generic fns (or
+/// 31 iterator adapters, two links each) is real. Mono is a queue: no stack.
+pub const MAX_DEPTH: u32 = 128;
 
 /// Whether `t` mentions a type parameter.
 pub fn has_param(tcx: &Tcx, t: TyId) -> bool {
@@ -130,8 +132,15 @@ impl Sema {
                 Some((m, margs)) => self.callee(m, margs),
                 None => {
                     let fd = self.tcx.func(f);
-                    let (file, sp) = (fd.file, fd.span);
-                    let m = cat(&["calling `", &fd.symbol.clone(), "` of a compiler-known impl (for `", &self.ty_str(args[0]), "`)"]);
+                    let (file, sp, sym) = (fd.file, fd.span, fd.symbol.clone());
+                    // (G199: E0275, at the body being built if any)
+                    if self.sel_overflow {
+                        if self.cur_fn.is_none() {
+                            self.overflow_err(file, sp);
+                        }
+                        return Callee::Fn(f);
+                    }
+                    let m = cat(&["calling `", &sym, "` of a compiler-known impl (for `", &self.ty_str(args[0]), "`)"]);
                     self.unsupported(file, sp, &m);
                     Callee::Fn(f)
                 }
@@ -865,6 +874,16 @@ fn each_operand(b: &mut Body, f: &mut dyn FnMut(&mut Operand)) {
 
 fn subst_rvalue(tcx: &mut Tcx, rv: &mut Rvalue, args: &[TyId]) {
     match rv {
+        // G153: `[x; N]`'s marker count, as the array type's length
+        Rvalue::Repeat(o, n) if *n >= crate::ty::LENP => {
+            subst_op(tcx, o, args);
+            let u = tcx.intern(TyKind::Tuple(Vec::new()));
+            let a = tcx.intern(TyKind::Array(u, *n));
+            let a = tcx.subst(a, args);
+            if let TyKind::Array(_, m) = *tcx.kind(a) {
+                *n = m;
+            }
+        }
         Rvalue::Use(o) | Rvalue::Repeat(o, _) | Rvalue::UnOp(_, o) => subst_op(tcx, o, args),
         Rvalue::BinOp(_, a, b) | Rvalue::CheckedBinOp(_, a, b) | Rvalue::Subslice(_, _, a, b) => {
             subst_op(tcx, a, args);

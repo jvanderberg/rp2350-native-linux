@@ -738,6 +738,8 @@ pub struct ConstInfo {
     /// A `static`: used as the place `*_t`, `_t` its DataDef::Static's
     /// address (`data`, made on first use).
     pub is_static: bool,
+    /// G169: a `static mut` (a use needs `unsafe`; its data is `.data`)
+    pub mutable: bool,
     pub data: Option<DataId>,
 }
 
@@ -810,6 +812,11 @@ pub struct Sema {
     /// Evaluating the consts no one used yet: 1, and 2 once one of them
     /// reached a form rsc doesn't support (reported only on a use).
     pub const_defer: u8,
+    /// G181: a selection went deeper than select_depth's limit (E0275 at
+    /// the body, never a silent "not implemented"); G199: and whether that
+    /// E0275 was reported (it stands for the E0277s and failed calls after)
+    pub sel_overflow: bool,
+    pub overflow_said: bool,
     /// The literal const evaluation is at is under a unary `-`.
     pub const_neg: bool,
     /// `#![allow(overflowing_literals)]`
@@ -821,6 +828,9 @@ pub struct Sema {
     /// a scope's parents (`T::Target` in a body of a fn with `T: Deref`,
     /// `Self::Target` in a trait or an impl).
     pub assoc_env: Vec<(ScopeId, TyId, Sym, TyId)>,
+    /// G189: while a fn's own bounds are named, its trait's or impl's
+    /// (`Self: Base`'s Item, for a method's `where Self: Sub`)
+    pub fn_outer: Vec<traits::Bound>,
     /// Fns with parameters their bounds' associated types added (after
     /// the written ones; not in a turbofish): (fn, how many).
     pub hidden: Vec<(FnId, u32)>,
@@ -894,8 +904,9 @@ pub struct Sema {
     /// The `#[track_caller]` fns (free fns and inherent methods): their
     /// last parameter, hidden from the source, is the caller's location.
     pub track_caller: FnSet,
-    /// std's HashSet and HashMap (from_array_elem's), once looked up.
-    pub coll_adts: Option<(u32, u32)>,
+    /// std's HashSet, HashMap, VecDeque, BTreeSet, BinaryHeap and
+    /// BTreeMap (from_array_elem's), once looked up.
+    pub coll_adts: Option<[u32; 6]>,
     /// `unsafe fn`s: their bodies are unsafe contexts (E0133).
     pub unsafe_fns: FnSet,
     pub mod_files: Vec<(crate::syntax::ast::ItemId, crate::syntax::ast::List<crate::syntax::ast::ItemId>, FileId)>,
@@ -1016,11 +1027,14 @@ impl Sema {
             from_trait: None,
             into_trait: None,
             const_defer: 0,
+            sel_overflow: false,
+            overflow_said: false,
             const_neg: false,
             allow_lit_overflow: false,
             peq_trait: None,
             eq_trait: None,
             assoc_env: Vec::new(),
+            fn_outer: Vec::new(),
             ops_traits: [None; 4],
             arith_base: None,
             fn_traits: None,
@@ -1180,6 +1194,15 @@ impl Sema {
         self.error(file, sp, None, m);
     }
 
+    /// G199: after a selection past select_depth's limit, E0275 (once) in
+    /// place of the error it causes: true if so.
+    pub fn overflow_err(&mut self, file: FileId, sp: Sp) -> bool {
+        if self.sel_overflow && !core::mem::replace(&mut self.overflow_said, true) {
+            self.error(file, sp, Some("E0275"), String::from("overflow evaluating a trait requirement: rsc's limit is 64 nested levels"));
+        }
+        self.sel_overflow
+    }
+
     pub fn unsupported(&mut self, file: FileId, sp: Sp, what: &str) {
         if self.const_defer != 0 {
             self.const_defer = 2;
@@ -1232,6 +1255,35 @@ impl Sema {
 
     pub fn module_of(&self, scope: ScopeId) -> ModId {
         self.scopes.module(scope)
+    }
+
+    /// The scope a path's module prefix names, from `sc`: `crate::`,
+    /// `self::`, `super::`, `m::n::` (G31's walk; an empty prefix is `sc`).
+    pub fn mod_scope(&self, mut sc: ScopeId, segs: &[crate::syntax::ast::PathSeg]) -> Option<ScopeId> {
+        for (i, seg) in segs.iter().enumerate() {
+            let m = match seg.name {
+                crate::syntax::intern::sym::CRATE if i == 0 => ModId(0),
+                crate::syntax::intern::sym::SELF_LOWER if i == 0 => self.module_of(sc),
+                crate::syntax::intern::sym::SUPER => self.mods[self.module_of(sc).0 as usize].parent?,
+                x => match if i == 0 { self.lookup(sc, x, Ns::Type) } else { self.lookup_in(sc, x, Ns::Type) }? {
+                    Def::Mod(m) => m,
+                    _ => return None,
+                },
+            };
+            sc = self.mods[m.0 as usize].scope;
+        }
+        Some(sc)
+    }
+
+    /// G177: the trait a qualified path's `as` part names, `segs`: `Tr`,
+    /// `fmt::Display`, `std::str::FromStr`.
+    pub fn trait_at(&self, sc: ScopeId, segs: &[crate::syntax::ast::PathSeg]) -> Option<u32> {
+        let (last, pre) = segs.split_last()?;
+        let sc2 = self.mod_scope(sc, pre)?;
+        match if pre.is_empty() { self.lookup(sc2, last.name, Ns::Type) } else { self.lookup_in(sc2, last.name, Ns::Type) }? {
+            Def::Trait(t) => Some(t),
+            _ => None,
+        }
     }
 
     /// Whether `f` (or the generic fn it is an instance of) is
@@ -1478,6 +1530,7 @@ impl Sema {
             val: CState::Done(v),
             sp: Sp::default(),
             is_static: false,
+            mutable: false,
             data: None,
         });
         let c = ConstId(self.consts.len() as u32 - 1);
@@ -1715,22 +1768,26 @@ impl Sema {
     }
 
     /// The element type of a compiler-known `From<[T; N]>` for `ty`:
-    /// Vec<T>'s and HashSet<T>'s T, HashMap<K, V>'s `(K, V)`.
+    /// Vec<T>'s, HashSet<T>'s, VecDeque<T>'s, BTreeSet<T>'s and
+    /// BinaryHeap<T>'s T, HashMap<K, V>'s and BTreeMap<K, V>'s `(K, V)`
+    /// (G36: each as its FromIterator, which is what core's From does,
+    /// or gives the same: VecDeque's capacity N, BTreeMap's last of
+    /// equal keys).
     pub fn from_array_elem(&mut self, ty: TyId) -> Option<TyId> {
         let TyKind::Adt(a, xs) = self.tcx.kind(ty) else { return None };
         let (a, xs) = (*a, xs.clone());
-        // std's HashSet and HashMap, looked up once
+        // std's collections, looked up once
         if self.coll_adts.is_none() {
             let mut f = |n: &[u8]| match self.std_item(b"collections", n, Ns::Type) {
                 Some(Def::Adt(x)) => x.0,
                 _ => u32::MAX,
             };
-            self.coll_adts = Some((f(b"HashSet"), f(b"HashMap")));
+            self.coll_adts = Some([f(b"HashSet"), f(b"HashMap"), f(b"VecDeque"), f(b"BTreeSet"), f(b"BinaryHeap"), f(b"BTreeMap")]);
         }
-        let (set, map) = self.coll_adts.unwrap_or_default();
+        let [set, map, deque, bset, heap, bmap] = self.coll_adts.unwrap_or([u32::MAX; 6]);
         match xs[..] {
-            [t] if Some(a) == self.lang_vec || a.0 == set => Some(t),
-            [_, _] if a.0 == map => Some(self.tcx.intern(TyKind::Tuple(xs))),
+            [t] if Some(a) == self.lang_vec || [set, deque, bset, heap].contains(&a.0) => Some(t),
+            [_, _] if a.0 == map || a.0 == bmap => Some(self.tcx.intern(TyKind::Tuple(xs))),
             _ => None,
         }
     }

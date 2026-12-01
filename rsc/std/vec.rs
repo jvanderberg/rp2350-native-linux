@@ -512,6 +512,20 @@ impl<'a, T: PartialEq<U>, U, const N: usize> PartialEq<&'a [U; N]> for Vec<T> {
     }
 }
 
+// G197 (G76 tier 2): `v == &s[..]`, `&s[..] == v` (typeck's side is S's
+// G76-S)
+impl<'a, T: PartialEq<U>, U> PartialEq<&'a [U]> for Vec<T> {
+    fn eq(&self, other: &&'a [U]) -> bool {
+        eq_by(self.as_slice(), *other)
+    }
+}
+
+impl<'a, T: PartialEq<U>, U> PartialEq<Vec<U>> for &'a [T] {
+    fn eq(&self, other: &Vec<U>) -> bool {
+        eq_by(*self, other.as_slice())
+    }
+}
+
 /// `Vec<T>`'s owning iterator: the buffer, and the items not yet taken as
 /// a (ptr, end) pair, as slice::Iter's (for a zero-sized T, `end` counts
 /// them in bytes). Dropping it drops those, front to back, then frees the

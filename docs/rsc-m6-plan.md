@@ -462,11 +462,16 @@ needs. It stays valid Rust, so the same source builds with rustc and libc.
 Added so that std can write `impl<T, const N: usize> Tr for [T; N]`:
 `Vec/VecDeque/HashMap/BTreeMap::from([..])`, `Hash` for arrays,
 `Vec<T> == [T; N]` (G76) and `[[T; N]].concat()`.
-- **In scope:** `const N: usize` parameters on impls, with N used only as an
-  array length in types (`[T; N]`). Everything else with N is "unsupported":
-  N as a value, const expressions (`[T; N + 1]`), const-generic fns and
-  structs, explicit `::<3>` arguments and defaults. std's impls use
-  `a.len()` or iteration, never N.
+- **In scope:** `const N: usize` parameters on impls, with N used as an
+  array length in types (`[T; N]`), and (amended 2026-11-30, G153) as a
+  `usize` value in a body and a repeat count (`[x; N]`). The value is built
+  as `size_of::<[u8; LENP + i]>()`, which mono's substitution sizes; a
+  Repeat's marker count is substituted by mono as the array type's length.
+  Everything else with N is "unsupported": an associated const's value
+  (`const LEN: usize = N`, consts are evaluated before mono), const
+  expressions in types (`[T; N + 1]`), const-generic fns and structs,
+  explicit `::<3>` arguments and defaults. std's impls use `a.len()` or
+  iteration, never N.
 - **The encoding (ty.rs, S, one-time OK):** no new TyKind and no FORMAT
   bump. A const param takes a generic slot like a type param. `[T; N]` in a
   generic signature is `Array(T, LENP + i)`, with LENP a reserved high u32
