@@ -9,14 +9,23 @@
 #
 # native-setup.sh builds what this needs into NATIVE_WORK (default
 # ~/.cache/rp2350-native-work): tcc-cross-board/ (armv7m-tcc and B/),
-# tcc-sysroot-board/ and bin/armrun.
+# tcc-sysroot-board/ and bin/armrun (bin/armrun-HASH: this tree's armrun.c).
 set -u
 H=$(cd "$(dirname "$0")" && pwd)
 OUT=${1:?usage: native.sh OUT [RSRT]}
 RSRT=${2:-$H/../runtime/librsrt.a}
 NW=${NATIVE_WORK:-$HOME/.cache/rp2350-native-work}
 XB=${XB:-$NW/tcc-cross-board}
-ARMRUN=${ARMRUN:-$NW/bin/armrun}
+# armrun from this tree's armrun.c (its run-pass tests may need what it
+# added: G231's signals), one build per source, kept by its hash, so
+# worktrees at different heads never overwrite each other's
+if [ -z "${ARMRUN:-}" ]; then
+	A=$H/armrun/armrun.c
+	ARMRUN=$NW/bin/armrun-$(shasum "$A" | cut -c1-12)
+	if [ ! -x "$ARMRUN" ]; then
+		cc -O2 -Wall -o "$ARMRUN.$$" "$A" $(pkg-config --cflags --libs unicorn) && mv -f "$ARMRUN.$$" "$ARMRUN" || { rm -f "$ARMRUN.$$"; echo "native.sh: cannot build $A" >&2; exit 2; }
+	fi
+fi
 TIMEOUT=${TIMEOUT:-10}
 JOBS=${JOBS:-$( (sysctl -n hw.ncpu || nproc) 2>/dev/null || echo 4)}
 if [ ! -x "$ARMRUN" ] || [ ! -x "$XB/armv7m-tcc" ]; then
