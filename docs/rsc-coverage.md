@@ -593,9 +593,12 @@ Probed so they're ranked with the rest; each carries `//@ by-design:`.
 
 ## 2. The matrix
 
-The class columns are for **plan head 49dc1592** (2026-12-01), on all
+The class columns are for **plan head 76fa1929** (2026-12-01), on all
 **379 probes**. It was run natively, in a heavy.sh slot. The results are
-in `rsc/tests/coverage/results.tsv`.
+in `rsc/tests/coverage/results.tsv`. 49dc1592, 4ce48f7f and 2570b9a9 had
+the same class for every probe, and so does 76fa1929. Only
+`design/const_generic`'s errors changed: it now fails only at its struct
+(gap #17).
 
 The earlier heads are kept as works counts, on the old 358 (630d2355's
 on all 379 too):
@@ -797,7 +800,7 @@ probes in brackets.
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 9 | slice methods: `windows`, `chunks`, `chunks_exact`, `is_sorted` and `get(a..b)` (**G60**), `binary_search_by`, `partition_point`, `rotate_left`/`right`, `drain`, `splice`, `dedup_by_key`, `shrink_to_fit`, `into_boxed_slice`, `as_mut_ptr` | `fn main() { println!("{}", [1, 2, 3].windows(2).count()); }` | std | L | S–M | 9 (2) | partly: everything listed is in (e013d460) but `into_boxed_slice` | G149 (`into_boxed_slice`) | `windows`/`chunks` are everyday Advent-of-Code tools. `get(range)` needs SliceIndex |
 | 10 | **G138** (the rest): Iterator adapters: `flatten`, `find_map`, `max_by`/`min_by`, `rposition`, `cycle`, `partition`, `unzip`, `scan`, `inspect`, `map_while`, `Iterator::eq` (**G87**), `Peekable::next_if` (**G64**); `iter::{once, repeat, empty}` (**G43**), `from_fn`, `successors`, `repeat_with` | `fn main() { let v: Vec<i32> = vec![Some(1), None].into_iter().flatten().collect(); println!("{:?}", v); }` | std | L (routed, G138) | S each | 12 (0) | partly: `find_map`, `flatten`, `max_by`/`min_by`, `inspect`, G87, G64, G43, `from_fn`, `partition`, `unzip` and `rposition` (ec4ef0c3) are in; `cycle`, `scan`, `map_while`, `successors` and `repeat_with` are open | G192 (the rest: blocked on lazy impls) | `inspect` and `unzip` are planned 3.7.3 |
-| 17 | const generics, **by design for now** | `fn sum<const N: usize>(a: [i32; N]) -> i32 { a.iter().sum() }` | by design | S + C | L | 1 (0) | by design | by design; G153 (N as a value) | rank 2. **G3** (plan 3.9, batch 10) is the minimal part: `const N: usize` on impls only, for std's `[T; N]` impls (gap #37). Const-generic fns and structs stay by design (`design/const_generic`)
+| 17 | const generics, **by design for now** | `fn sum<const N: usize>(a: [i32; N]) -> i32 { a.iter().sum() }` | by design | S + C | L | 1 (0) | partly (76fa1929): const parameters on impls (G3, G153) and on fns (**G209**: `fn sum<const N: usize>`, turbofish) are in; on structs (`struct Buf<const N: usize>`) by design | by design (structs); G209, G153 | rank 2. **G3** (plan 3.9, batch 10) was the minimal part: `const N: usize` on impls only, for std's `[T; N]` impls (gap #37). G209 added fns, for `std::array::from_fn`. `design/const_generic` now fails only at its const-generic struct
 | 18 | std conversions: **G85** (`TryFrom`/`TryInto` from the 2021 prelude, `From<char> for String`, `from_utf8`); `char::from_u32` (**G41**); `from_str_radix` (**G54**); and `Into<Vec<u8>>`/`Box<str>`/`Option<T>` | `fn main() { println!("{:?}", u8::try_from(300i32).is_err()); }` | std | L | S | 4 (0) | partly: all of it is in (e013d460) but `Into<Box<str>>` | G149 (`Box<str>`) | |
 | 35 | **G110**: `env::var` | `fn main() { println!("{}", std::env::var("X").is_err()); }` | std + runtime | L | S | 1 (0) | partly: `env::var` is in (630d2355); `var_os`, `set_var` and `remove_var` are open | G167 | the Book's 12.5. Batch 9b adds `io/env_var_default` (`unwrap_or_else`, `var_os`, `set_var`/`remove_var`)
 | 36 | `std::time::Instant` / `Duration`, **by design for now** | `fn main() { let t = std::time::Instant::now(); println!("{}", t.elapsed().as_secs() < 60); }` | by design | L + C (a clock call) | S–M | 1 (0) | by design | G141 (Duration, blocked) | rank 3. The highest by-design item after const generics (#17) |
@@ -816,6 +819,10 @@ size, on the board's heap, and nullable pointers didn't have rustc's ABI.
 **Section 3.1 has no open rows on d4cd7ebe.**
 
 ### 3.2 Fixed
+
+**On plan head 76fa1929 (since 49dc1592).** No class changed. Partial
+fix: G209, const parameters on fns (#17). Only `design/const_generic`'s
+struct is still rejected.
 
 **On plan head 49dc1592 (since 0808d081).** No row retired: union was
 G176, outside the list.
