@@ -7,7 +7,7 @@
 
 use super::ffi::OsString;
 use super::fmt;
-use super::intrinsics::{rs_close, rs_getdents, rs_mkdir, rs_open, rs_opendir, rs_read, rs_rmdir, rs_unlink, rs_write_fd};
+use super::intrinsics::{rs_close, rs_fcntl, rs_getdents, rs_mkdir, rs_open, rs_opendir, rs_read, rs_readlink, rs_rmdir, rs_unlink, rs_write_fd};
 use super::iter::Iterator;
 use super::option::Option::{self, None, Some};
 use super::io::{self, os_result, Error, ErrorKind, Read, Write};
@@ -186,6 +186,38 @@ impl OpenOptions {
         }
         let bits = r as u32 | (w as u32) << 1 | (a as u32) << 2 | (t as u32) << 3 | (c as u32) << 4 | (n as u32) << 5;
         open_mode(path.path_bytes(), 0x100 | bits)
+    }
+}
+
+/// G186: rustc's (unix): `File { fd, path, read, write }`, the path by
+/// readlink of /proc/self/fd/N (std's buffer: 256, grown while the target
+/// fills it), the access mode by fcntl(F_GETFL); each left out when its
+/// call fails.
+impl fmt::Debug for File {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut b = f.debug_struct("File");
+        b.field("fd", &self.fd);
+        let link = format!("/proc/self/fd/{}", self.fd);
+        let l = link.as_bytes();
+        let mut cap = 256;
+        loop {
+            let mut buf: Vec<u8> = Vec::with_capacity(cap);
+            let n = unsafe { rs_readlink(l as *const [u8] as *const u8, l.len(), buf.as_mut_ptr(), cap) };
+            if n < 0 {
+                break;
+            }
+            if (n as usize) < cap {
+                unsafe { buf.set_len(n as usize) };
+                b.field("path", &OsString::__from_vec(buf));
+                break;
+            }
+            cap *= 2;
+        }
+        let mode = rs_fcntl(self.fd, 3, 0);
+        if mode >= 0 && mode & 3 != 3 {
+            b.field("read", &(mode & 3 != 1)).field("write", &(mode & 3 != 0));
+        }
+        b.finish()
     }
 }
 
