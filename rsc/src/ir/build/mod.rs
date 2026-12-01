@@ -2254,7 +2254,11 @@ impl<'a> B<'a> {
                 // the end of the enclosing statement
                 Some(x) if self.t.adj(x) == Adjust::default() && matches!(self.ast[x].kind, ExprKind::If(..)) => {
                     // `else if`: the next level (expr_into's), this one's
-                    // join after it
+                    // join after it; the `then` block's statements are
+                    // moved out of their chunk meanwhile (G201: a chain's
+                    // open then-blocks held a chunk each, 1152 B on the
+                    // board, until its end)
+                    self.seal(then_end.0 .0 as usize);
                     self.push_scope();
                     pend.push((join, then_end, span, long));
                     e = x;
@@ -2726,6 +2730,16 @@ impl<'a> B<'a> {
                     *o = Some(self.use_place(proj(&bp, Proj::Field(i as u32)), ft));
                 }
             }
+        }
+        // G176: a union, as a whole in a temporary (an empty aggregate:
+        // initialized for borrowck, no bytes written), then its one field
+        if self.s.tcx.adt(a).kind == crate::ty::AdtKind::Union {
+            let t = Place::local(self.rv_temp(Rvalue::Aggregate(AggKind::Adt(a, v, targs), Vec::new()), ty, span));
+            if let Some((i, o)) = ops.into_iter().enumerate().find_map(|(i, o)| o.map(|o| (i, o))) {
+                self.assign(proj(&t, Proj::Field(i as u32)), Rvalue::Use(o), span);
+            }
+            self.assign(dest, Rvalue::Use(Operand::Move(t)), span);
+            return;
         }
         let ops = ops.into_iter().map(|o| o.unwrap_or(Operand::Const(Const { ty: self.s.p.unit, kind: ConstKind::Zst }))).collect();
         self.assign(dest, Rvalue::Aggregate(AggKind::Adt(a, v, targs), ops), span);

@@ -3,9 +3,9 @@ advanced/extern_c	4	works
 advanced/never_type	3	works		
 advanced/raw_ptr	4	works		
 advanced/static_mut	4	works		
-advanced/union	4	reject-c	error: a union is not supported in rsc	4:1: error: a union is not supported in rsc
+advanced/union	4	works		
 advanced/unsafe_fn	4	works		
-basics/array_by_value	2	reject-l	error[E0599]: no method named `map` found for `[_; 3]` in the current scope	8:24: error[E0599]: no method named `map` found for `[_; 3]` in the current scope
+basics/array_by_value	2	works		
 basics/arrays	1	works		
 basics/blocks	1	works		
 basics/bool_char	1	works		

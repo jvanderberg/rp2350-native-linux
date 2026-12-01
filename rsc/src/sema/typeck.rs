@@ -279,6 +279,9 @@ pub struct Ck<'a> {
     try_errs: Vec<(Sp, TyId, TyId)>,
     /// Inside `unsafe` (a block, an `unsafe fn`'s body): E0133's.
     unsafe_depth: u32,
+    /// G176: the left side of the `=` being checked (a union field
+    /// written there needs no `unsafe`).
+    assign_lhs: Option<ExprId>,
     /// The target of the `as` whose operand is being checked (G34).
     cast_to: Option<TyId>,
     lits: Vec<ExprId>,
@@ -491,6 +494,7 @@ impl<'a> Ck<'a> {
             neg_lits: Vec::new(),
             try_errs: Vec::new(),
             unsafe_depth: in_unsafe,
+            assign_lhs: None,
             cast_to: None,
             lits: Vec::new(),
             errors0,
@@ -923,6 +927,7 @@ impl<'a> Ck<'a> {
                 if !is_place(self.ast, lhs) {
                     self.err(self.ast[lhs].sp, "E0070", String::from("invalid left-hand side of assignment"));
                 }
+                self.assign_lhs = Some(lhs);
                 let lt = self.expr(lhs, None);
                 self.mark_mut(lhs);
                 self.expr_coerce(rhs, lt);
@@ -1978,7 +1983,7 @@ impl<'a> Ck<'a> {
                 (pa, pb) = (x, y);
             }
             // `s == "abc"`: a user `impl PartialEq<B> for A`
-            if self.cmp_impl(tr, ta, tb) || pa != ta && self.cmp_impl(tr, pa, pb) || self.cmp_cross(tr, ta, tb) {
+            if self.cmp_impl(tr, ta, tb) || pa != ta && self.cmp_impl(tr, pa, pb) || self.cmp_cross(sp, tr, ta, tb) {
                 return (ta, tb);
             }
             // no `PartialEq<_>` for the left side at all: rustc's E0369
@@ -2008,14 +2013,22 @@ impl<'a> Ck<'a> {
     /// (G76: the left one too, `&[1, 2][..] == v`, when its head is
     /// known), the one user impl whose Self and Rhs may be `a` and `b`
     /// fixes it.
-    fn cmp_cross(&mut self, tr: Option<u32>, a: TyId, b: TyId) -> bool {
+    fn cmp_cross(&mut self, sp: Sp, tr: Option<u32>, a: TyId, b: TyId) -> bool {
         let Some(tr) = tr else { return false };
         let (va, vb) = (self.inf.has_vars(&self.s.tcx, a), self.inf.has_vars(&self.s.tcx, b));
         if !vb && (!va || is_var(self.sh(a))) {
             return false;
         }
         let [i] = self.impls_for(tr, a, &[b])[..] else { return false };
-        self.impl_at(i, a, &[b]).2
+        let (iv, _, ok) = self.impl_at(i, a, &[b]);
+        // G203: and its where-clauses (`&[u8] == [1, 2]`: G197's `T:
+        // PartialEq<U>` makes the `{integer}` a u8)
+        for bd in self.s.impls[i].bounds.clone() {
+            let t = self.s.tcx.subst(bd.ty, &iv);
+            let xs = bd.args.iter().map(|&x| self.s.tcx.subst(x, &iv)).collect();
+            self.obligs.push((sp, t, bd.tr, xs));
+        }
+        ok
     }
 
     /// The impls of `tr` that may apply to `t`, by Self and by the trait
@@ -3116,7 +3129,11 @@ impl<'a> Ck<'a> {
         for (i, &st) in steps.iter().enumerate() {
             let found = match (self.kind_of(st), m) {
                 (Some(TyKind::Tuple(ts)), Member::Index(n)) if (n as usize) < ts.len() => Some((n, ts[n as usize])),
-                (Some(TyKind::Adt(a, args)), _) if self.s.tcx.adt(a).kind == AdtKind::Struct => {
+                (Some(TyKind::Adt(a, args)), _) if self.s.tcx.adt(a).kind != AdtKind::Enum => {
+                    // G176: a union's, read in `unsafe` (written anywhere)
+                    if self.s.tcx.adt(a).kind == AdtKind::Union && self.unsafe_depth == 0 && self.assign_lhs != Some(e) {
+                        self.err(self.ast[e].sp, "E0133", String::from("access to union field is unsafe and requires unsafe function or block"));
+                    }
                     let fields = &self.s.tcx.adt(a).variants[0].fields;
                     let idx = match m {
                         Member::Named(n) => fields.iter().position(|f| f.name == Some(n)),
@@ -3264,7 +3281,7 @@ impl<'a> Ck<'a> {
         let sp = self.ast[e].sp;
         let d = self.s.resolve_path(self.ast, path, self.scope, Ns::Type, self.self_ty, self.file, true);
         let (a, v) = match d {
-            Some(Def::Adt(a)) if self.s.tcx.adt(a).kind == AdtKind::Struct => (a, 0),
+            Some(Def::Adt(a)) if self.s.tcx.adt(a).kind != AdtKind::Enum => (a, 0),
             Some(Def::Variant(a, v)) => (a, v),
             Some(_) => {
                 self.err(sp, "E0574", String::from("expected struct, variant or union type"));
@@ -3310,7 +3327,14 @@ impl<'a> Ck<'a> {
             let ft = self.s.tcx.field_ty(a, &args, v, idx as u32);
             self.expr_coerce(f.expr, ft);
         }
+        let union = self.s.tcx.adt(a).kind == AdtKind::Union;
         match base {
+            // G176: a union's literal has exactly one field
+            _ if union => {
+                if base.is_some() || seen.iter().filter(|&&s| s).count() != 1 {
+                    self.err(sp, "E0784", String::from("union expressions should have exactly one field"));
+                }
+            }
             Some(b) => {
                 self.expr_coerce(b, t);
             }
@@ -3822,6 +3846,11 @@ impl<'a> Ck<'a> {
                 let (a, v) = match d {
                     Some(Def::Adt(a)) if self.s.tcx.adt(a).kind == AdtKind::Struct => (a, 0),
                     Some(Def::Variant(a, v)) => (a, v),
+                    // (G176: by design for now)
+                    Some(Def::Adt(a)) if self.s.tcx.adt(a).kind == AdtKind::Union => {
+                        self.s.unsupported(self.file, sp, "a pattern on a union");
+                        return;
+                    }
                     _ => {
                         if d.is_some() {
                             self.err(sp, "E0574", String::from("expected struct or variant"));
@@ -4422,8 +4451,8 @@ impl<'a> Ck<'a> {
                 }
                 // the impls that may apply, by Self and by the trait's
                 // arguments (`PartialEq::eq(&a, &None)`: Rhs `Option<?T>`)
-                let hits = self.impls_for(tr, st, &args);
-                let hits = self.unifying(hits, t, &args);
+                let hits0 = self.impls_for(tr, st, &args);
+                let hits = self.unifying(hits0.clone(), t, &args);
                 let ok = self.s.op_k(tr);
                 if hits.is_empty() && (Some(tr) == self.s.peq_trait && args.len() == 1 || ok.is_some()) && !has_vars {
                     // the compiler-known `PartialEq<Self>` (derived, tuples,
@@ -4527,6 +4556,7 @@ impl<'a> Ck<'a> {
             (TyKind::Slice(x), TyKind::Slice(y)) => self.may_match(x, y),
             (TyKind::Tuple(xs), TyKind::Tuple(ys)) => xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(&x, &y)| self.may_match(x, y)),
             (TyKind::Adt(a, xs), TyKind::Adt(b, ys)) => a == b && xs.iter().zip(ys.iter()).all(|(&x, &y)| self.may_match(x, y)),
+            (TyKind::Dyn(a, xs), TyKind::Dyn(b, ys)) => a == b && xs.iter().zip(ys.iter()).all(|(&x, &y)| self.may_match(x, y)),
             (a, b) => a == b,
         }
     }

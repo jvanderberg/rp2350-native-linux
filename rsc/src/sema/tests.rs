@@ -2486,6 +2486,34 @@ fn derive_debug_fields() {
     assert!(codes(ok).is_empty(), "{:?}", codes(ok));
 }
 
+/// G176: a union of Copy fields: read in `unsafe` (E0133 outside), written
+/// anywhere, a literal of one field (E0784), its fields Copy (E0740),
+/// Clone and Copy derived only; generic ones and patterns unsupported.
+#[test]
+fn union_checks() {
+    let u = "union U { a: u32, b: f32 }\n";
+    assert!(codes(&std::format!("{u}fn main() {{ let mut x = U {{ a: 1 }}; x.b = 2.0; let _ = unsafe {{ x.a }}; }}")).is_empty());
+    assert_eq!(codes(&std::format!("{u}fn main() {{ let x = U {{ a: 1 }}; let _ = x.b; }}")), ["E0133"]);
+    assert_eq!(codes(&std::format!("{u}fn main() {{ let mut x = U {{ a: 1 }}; x.a += 1; }}")), ["E0133"]);
+    assert_eq!(codes(&std::format!("{u}fn main() {{ let _ = U {{ a: 1, b: 2.0 }}; let _ = U {{}}; }}")), ["E0784", "E0784"]);
+    assert_eq!(codes("union U { a: u32, s: String }\nfn main() {}"), ["E0740"]);
+    let (_, d) = run("#[derive(Debug)]\nunion U { a: u32 }\nfn main() {}");
+    assert!(show(&d).contains("cannot be derived for unions"), "{}", show(&d));
+    let (_, d) = run(&std::format!("{u}fn main() {{ let x = U {{ a: 1 }}; unsafe {{ let U {{ a }} = x; let _ = a; }} }}"));
+    assert!(show(&d).contains("a pattern on a union"), "{}", show(&d));
+    let (_, d) = run("union U<T: Copy> { a: T }\nfn main() {}");
+    assert!(show(&d).contains("a generic union"), "{}", show(&d));
+}
+
+/// G208: an impl for a bare parameter has rustc's implicit `Sized`: not
+/// for a dyn (E0599 for its method there) unless written `?Sized`.
+#[test]
+fn impl_param_sized() {
+    let src = |q: &str| std::format!("trait A {{ fn a(&self) -> u8; }}\ntrait B {{ fn b(&self) -> u8; }}\nimpl<T: {q}A> B for T {{ fn b(&self) -> u8 {{ 1 }} }}\nfn f(x: &dyn A) -> u8 {{ x.b() }}\nfn main() {{}}");
+    assert_eq!(codes(&src("")), ["E0599"]);
+    assert!(codes(&src("?Sized + ")).is_empty(), "{:?}", codes(&src("?Sized + ")));
+}
+
 /// Type aliases (G21): a cycle is E0391; a generic one without its
 /// arguments where nothing infers them is E0107; inside a fn body,
 /// unsupported.

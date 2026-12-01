@@ -1,5 +1,6 @@
-// Temporaries in an `if` condition (and so in assert!'s) drop when the
-// condition ends, before the branch runs. rsc drops them after the branch.
+//@ milestone: M6
+// G200: assert!'s condition is an if condition: its temporaries drop
+// before the panic, as if's, while's and match's do.
 struct D(u32);
 impl Drop for D {
     fn drop(&mut self) {
