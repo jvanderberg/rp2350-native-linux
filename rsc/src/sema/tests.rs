@@ -148,6 +148,7 @@ fn rs.main() -> () {
     }
 
     bb4: {
+        FakeRead(_1);
         _3 = const ();
         _0 = const ();
         StorageDead(_1);
