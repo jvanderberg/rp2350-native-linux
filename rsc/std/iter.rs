@@ -2802,6 +2802,64 @@ impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> Iterator for FlatMap<
     fn __rsc_advance_by(&mut self, n: usize) -> usize {
         advance_by_try_fold(self, n)
     }
+    /// G233: core's FlattenCompat fold, count and last (its iter_fold):
+    /// the front inner iterator, then the outer one's own fold (so a Zip
+    /// in it takes its fold's exact length, never one more next), then
+    /// the back.
+    fn fold<Acc, G: FnMut(Acc, U::Item) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut g = g;
+        let mut acc = init;
+        let front = self.front;
+        let iter = self.iter;
+        let back = self.back;
+        if let Some(u) = front {
+            acc = u.fold(acc, |c: Acc, x: U::Item| g(c, x));
+        }
+        if let Some(m) = iter {
+            acc = m.fold(acc, |c: Acc, u: U| u.into_iter().fold(c, |d: Acc, x: U::Item| g(d, x)));
+        }
+        if let Some(u) = back {
+            acc = u.fold(acc, |c: Acc, x: U::Item| g(c, x));
+        }
+        acc
+    }
+    fn count(self) -> usize {
+        let front = self.front;
+        let iter = self.iter;
+        let back = self.back;
+        let mut n = 0;
+        if let Some(u) = front {
+            n += u.count();
+        }
+        if let Some(m) = iter {
+            n = m.fold(n, |c: usize, u: U| c + u.into_iter().count());
+        }
+        if let Some(u) = back {
+            n += u.count();
+        }
+        n
+    }
+    fn last(self) -> Option<U::Item> {
+        let front = self.front;
+        let iter = self.iter;
+        let back = self.back;
+        let mut l = None;
+        if let Some(u) = front {
+            l = u.last();
+        }
+        if let Some(m) = iter {
+            l = m.fold(l, |c: Option<U::Item>, u: U| match u.into_iter().last() {
+                Some(x) => Some(x),
+                None => c,
+            });
+        }
+        if let Some(u) = back {
+            if let Some(x) = u.last() {
+                l = Some(x);
+            }
+        }
+        l
+    }
 }
 
 /// core's bound (G115: its Item still `U::Item`).
@@ -2878,6 +2936,64 @@ where
     }
     fn __rsc_advance_by(&mut self, n: usize) -> usize {
         advance_by_try_fold(self, n)
+    }
+    /// G233: core's FlattenCompat fold, count and last (its iter_fold):
+    /// the front inner iterator, then the outer one's own fold (so a Zip
+    /// in it takes its fold's exact length, never one more next), then
+    /// the back.
+    fn fold<Acc, G: FnMut(Acc, <I::Item as IntoIterator>::Item) -> Acc>(self, init: Acc, g: G) -> Acc {
+        let mut g = g;
+        let mut acc = init;
+        let front = self.front;
+        let iter = self.iter;
+        let back = self.back;
+        if let Some(u) = front {
+            acc = u.fold(acc, |c: Acc, x: <I::Item as IntoIterator>::Item| g(c, x));
+        }
+        if let Some(m) = iter {
+            acc = m.fold(acc, |c: Acc, u: I::Item| u.into_iter().fold(c, |d: Acc, x: <I::Item as IntoIterator>::Item| g(d, x)));
+        }
+        if let Some(u) = back {
+            acc = u.fold(acc, |c: Acc, x: <I::Item as IntoIterator>::Item| g(c, x));
+        }
+        acc
+    }
+    fn count(self) -> usize {
+        let front = self.front;
+        let iter = self.iter;
+        let back = self.back;
+        let mut n = 0;
+        if let Some(u) = front {
+            n += u.count();
+        }
+        if let Some(m) = iter {
+            n = m.fold(n, |c: usize, u: I::Item| c + u.into_iter().count());
+        }
+        if let Some(u) = back {
+            n += u.count();
+        }
+        n
+    }
+    fn last(self) -> Option<<I::Item as IntoIterator>::Item> {
+        let front = self.front;
+        let iter = self.iter;
+        let back = self.back;
+        let mut l = None;
+        if let Some(u) = front {
+            l = u.last();
+        }
+        if let Some(m) = iter {
+            l = m.fold(l, |c: Option<<I::Item as IntoIterator>::Item>, u: I::Item| match u.into_iter().last() {
+                Some(x) => Some(x),
+                None => c,
+            });
+        }
+        if let Some(u) = back {
+            if let Some(x) = u.last() {
+                l = Some(x);
+            }
+        }
+        l
     }
 }
 
