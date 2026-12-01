@@ -41,7 +41,10 @@ echo $$ > "$L/pid"
 trap 'rm -rf "$L"' EXIT
 
 # tinycc, patched (rsync keeps the times: make rebuilds only what changed)
-[ -d "$REPO/tcc/tinycc" ] || "$REPO/tcc/apply-patches.sh"
+# (a worktree's tcc/tinycc can be an empty directory: mirrored with
+# --delete, it would empty the shared tree every checkout's tcc uses)
+[ -f "$REPO/tcc/tinycc/configure" ] || { rmdir "$REPO/tcc/tinycc" 2> /dev/null || true; "$REPO/tcc/apply-patches.sh"; }
+[ -f "$REPO/tcc/tinycc/configure" ] || { echo "native-setup: no tcc/tinycc/configure" >&2; exit 1; }
 mkdir -p "$NW/tinycc"
 rsync -a --delete "$REPO/tcc/tinycc/" "$NW/tinycc/"
 
