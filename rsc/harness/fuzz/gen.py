@@ -1758,8 +1758,10 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
         p = ctx.fresh("c")
         params = [(p, pt)] if np else []
         body, _ = self.m6_body(t, env, ctx, 2, params, mult=k, ret=False)
-        # the calls' arguments can't mention the accumulator: the closure holds it
+        # the calls' arguments can't mention the accumulator: the closure holds it; nor move
+        # a Drop local the closure borrows (seed 28302674: E0505)
         env.locked.add(a)
+        ctx.no_move += 1
         how = self.pick(["direct", "value", "mutref", "inline"])
         cl = ctx.fresh("cl")
         if how == "inline" and np:
@@ -1782,6 +1784,7 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
             else:
                 x, _ = self.expr(pt, env, ctx, 2, True)
                 out.append("%scall_mut(%s%s, %s, %d);" % (pad, "&mut " if how == "mutref" else "", cl, x, k))
+        ctx.no_move -= 1
         env.locked.discard(a)
         out.append('%sprintln!("%s acc {:?}", %s);' % (pad, fname, a))
         return out
