@@ -20,6 +20,8 @@ macro_rules! format {
     }};
 }
 
+#[path = "../array.rs"]
+pub mod array;
 #[path = "../borrow.rs"]
 pub mod borrow;
 #[path = "../boxed.rs"]
