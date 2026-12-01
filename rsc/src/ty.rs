@@ -209,6 +209,8 @@ pub struct VariantDef {
 pub enum AdtKind {
     Struct,
     Enum,
+    /// G176: one variant, every field at offset 0, all Copy.
+    Union,
 }
 
 #[derive(Clone, Debug)]
