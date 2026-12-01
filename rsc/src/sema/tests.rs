@@ -1852,7 +1852,7 @@ fn std_rmeta() -> Vec<u8> {
     let o = Options { all_std: true, lib: true, ..opts() };
     let c = analyze("std.rs", Vec::new(), o, &mut diags, &mut sink).unwrap_or_else(|| panic!("std:\n{}", show(&diags)));
     assert!(!c.std_sema.is_empty());
-    sink.0.finish(&c.tcx, &c.sy, &c.std_sema)
+    sink.0.finish(&c.tcx, &c.sy, &c.std_sema, None)
 }
 
 /// `rs.`'s symbols unnumbered (`rs.dbg.N` by type, `.inst.N`): ids and
@@ -2042,6 +2042,41 @@ fn std_import_box_move_and_clone() {
     }
 }
 
+/// C1 (and C2's needs_drop): a call of a no-argument fn whose body is a constant (`__rsc_spec()`,
+/// `min_non_zero_cap()`) is the constant at instantiation, and only the arm
+/// a branch on it takes becomes instances: `collect` of a Range (TrustedLen)
+/// builds `extend_trusted` alone, of a Filter `extend_desugared` alone.
+#[test]
+fn const_calls_prune_arms() {
+    let src = "fn main() {\n    let v: Vec<u32> = (0..10u32).collect();\n    let w: Vec<u32> = v.iter().filter(|x| **x > 3).cloned().collect();\n    println!(\"{} {}\", v.len(), w.len());\n}\n";
+    let lib = crate::meta::StdLib::open(std_rmeta()).unwrap();
+    let (mut diags, mut sink) = (Vec::new(), Collect::default());
+    let c = analyze_with_std("t.rs", src.as_bytes().to_vec(), opts(), Some(lib), &mut diags, &mut sink).unwrap_or_else(|| panic!("{}", show(&diags)));
+    assert!(diags.is_empty(), "{}", show(&diags));
+    let insts = |s: &str| -> Vec<String> {
+        // each instance's parameters, as its IR prints them
+        let of = |b: &&crate::ir::Body| c.tcx.func(b.func).instance_of.as_ref().is_some_and(|x| c.tcx.func(x.0).symbol == s);
+        let head = |b: &crate::ir::Body| {
+            let t = crate::ir::print::print_body(&c.tcx, &c.sy, b);
+            let l = t.lines().next().unwrap_or("");
+            l[l.find('(').map_or(0, |i| i + 1)..l.rfind(") ->").unwrap_or(l.len())].to_string()
+        };
+        let mut v: Vec<String> = sink.0.iter().filter(of).map(head).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(insts("rs.std.vec.Vec.extend_trusted"), ["_1: &mut Vec<u32>, _2: Range<u32>"]);
+    let d = insts("rs.std.vec.Vec.extend_desugared");
+    assert!(d.len() == 1 && d[0].starts_with("_1: &mut Vec<u32>, _2: Cloned<Filter<"), "{d:?}");
+    for s in ["rs.std.iter.Iterator.__rsc_spec", "rs.std.iter.Range.Iterator.__rsc_spec", "rs.std.vec.Vec.min_non_zero_cap"] {
+        assert_eq!(insts(s), Vec::<String>::new(), "{s}");
+    }
+    // C2: `needs_drop::<u32>()` is false, so Vec<u32>'s truncate has no
+    // loop of drops, and calls nothing
+    let tr: Vec<&crate::ir::Body> = sink.0.iter().filter(|b| c.tcx.func(b.func).instance_of.as_ref().is_some_and(|x| c.tcx.func(x.0).symbol == "rs.std.vec.Vec.truncate")).collect();
+    assert!(!tr.is_empty() && tr.iter().all(|b| b.blocks.iter().all(|bl| !matches!(bl.term.kind, crate::ir::TermKind::Call { .. }))), "truncate calls");
+}
+
 /// `let _: fn(..) = f;` of a generic fn (or a trait's method): the
 /// statement's temporary is the fn pointer at the item's arguments, not
 /// its generic signature (an invalid-IR panic before).
@@ -2092,7 +2127,8 @@ fn intrs_by_discriminant() {
         let last = match k {
             SizeOf | AlignOf | Forget | PtrRead | PtrWrite | PtrAdd | SliceFromRawParts | SliceFromRawPartsMut | StrFromUtf8Unchecked | CharFromU32Unchecked | Alloc | Realloc | Dealloc | PanicStr | PanicBounds | PanicUnwrapNone | PanicUnwrapErr | PanicUnwrapErrOk | PanicExpectErr => false,
             Read | WriteFd | Open | Close | Unlink | StdinFill | StdinConsume | StdoutWrite | StdoutTryFlush | StderrWrite | ArgsLen | Arg | Strerror | Getenv => false,
-            IsCopy => true,
+            IsCopy => false,
+            NeedsDrop => true,
         };
         assert_eq!(last, i == INTRS.len() - 1, "{:?}", k);
     }

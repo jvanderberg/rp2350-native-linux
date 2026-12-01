@@ -12,7 +12,7 @@ use super::clone::Clone;
 use super::cmp::{Eq, PartialEq};
 use super::ops::{Deref, DerefMut, Index, IndexMut};
 use super::default::Default;
-use super::intrinsics::{forget, is_copy};
+use super::intrinsics::{forget, is_copy, needs_drop};
 use super::fmt;
 use super::iter::{slice_range, DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator, RangeBounds};
 use super::slice::{byte_add, end_of, eq_by, items_between, Iter, IterMut, SliceExt, SliceIndex};
@@ -191,8 +191,11 @@ impl<T> Vec<T> {
             return;
         }
         self.len = len;
-        for i in len..old {
-            drop(unsafe { ptr_read(self.at(i) as *const T) });
+        // (no loop for a T whose drop does nothing)
+        if needs_drop::<T>() {
+            for i in len..old {
+                drop(unsafe { ptr_read(self.at(i) as *const T) });
+            }
         }
     }
 
@@ -594,8 +597,10 @@ impl<T> ExactSizeIterator for IntoIter<T> {}
 
 impl<T> Drop for IntoIter<T> {
     fn drop(&mut self) {
-        while let Some(x) = self.next() {
-            drop(x);
+        if needs_drop::<T>() {
+            while let Some(x) = self.next() {
+                drop(x);
+            }
         }
         unsafe { rs_dealloc(self.buf as *mut u8, self.cap * size_of::<T>(), align_of::<T>()) }
     }

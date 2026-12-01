@@ -501,7 +501,7 @@ pub fn run(sys: &mut dyn Sys, args: &[&str]) -> i32 {
         };
         let mut tcx = fe.tcx;
         let t0 = sys.now_us();
-        let mut r = fe.cg_err.map_or_else(|| session.finish(&mut tcx), Err);
+        let mut r = fe.cg_err.map_or_else(|| session.finish_obj(&mut tcx), Err);
         // a std fn decoded on demand that could not be read (the file
         // changed or went away mid-compile): a placeholder was used
         if tcx.fns.load_failed() || tcx.data.load_failed() {
@@ -561,10 +561,11 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
         sys,
         emit_ir: opts.emit & EMIT_IR != 0,
         ir_text: if ir_to_file { Some(Vec::new()) } else { None },
-        src: &keep,
         session: if codegen { Some(crate::codegen::lower::Session::new(&cg)) } else { None },
         cg_err: None,
         cg_us: 0,
+        spill: Vec::new(),
+        blob: Vec::new(),
         bc_diags: Vec::new(),
         bc_errors: 0,
         failed: false,
@@ -577,7 +578,7 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
         rmeta: lib.then(|| crate::meta::RmetaWriter::new(crate::meta::rmeta::STD)),
     };
     let krate = crate::sema::analyze_with_std(input, src, sopts, std, &mut diags, &mut front);
-    let Front { sys, ir_text, session, cg_err, cg_us, bc_diags, bc_errors, bc_us, loaded, files, .. } = front;
+    let Front { sys, ir_text, mut session, mut cg_err, mut cg_us, spill, bc_diags, bc_errors, bc_us, loaded, files, .. } = front;
     let t1 = sys.now_us();
     let srcs = DiagFiles { input, root: &keep, loaded: &loaded, files: &files };
     print_diags(sys, &srcs, &diags);
@@ -592,18 +593,46 @@ fn front_end(sys: &mut dyn Sys, opts: &Options, input: &str, src: Vec<u8>, codeg
             return None;
         }
     }
-    let krate = krate?;
+    let mut krate = krate?;
     if bc_errors > 0 {
         return None;
+    }
+    // codegen, analysis's tables gone (G190): the bodies in the order they
+    // came, each chunk of the spill freed once lowered
+    if let Some(s) = &mut session {
+        let t0 = sys.now_us();
+        for chunk in spill {
+            let mut rd = crate::meta::leb::Rd::new(&chunk);
+            while cg_err.is_none() && !rd.at_end() {
+                let r = rd.bytes().and_then(|b| crate::meta::decode_body(b, &Default::default())).map_err(|e| String::from(e.msg())).and_then(|b| s.add_body(&mut krate.tcx, &b, &[&keep]));
+                if let Err(e) = r {
+                    cg_err = Some(e);
+                }
+            }
+        }
+        cg_us += sys.now_us() - t0;
+    }
+    if cg_err.is_some() {
+        session = None;
     }
     let session = if codegen { session.or_else(|| Some(crate::codegen::lower::Session::new(&cg))) } else { None };
     // the .rmeta's tables, and sema's section (Crate::std_sema)
     #[cfg(not(feature = "board"))]
-    let rmeta = front.rmeta.map(|w| w.finish(&krate.tcx, &krate.sy, &krate.std_sema));
+    let rmeta = front.rmeta.map(|w| {
+        // twice: the second without the types no reader of the first asks for
+        let first = w.finish(&krate.tcx, &krate.sy, &krate.std_sema, None);
+        match crate::sema::Sema::std_tys_used(first.clone()) {
+            Ok(keep) => w.finish(&krate.tcx, &krate.sy, &krate.std_sema, Some(&keep)),
+            Err(_) => first,
+        }
+    });
     #[cfg(feature = "board")]
     let rmeta = None;
     Some(FrontEnd { tcx: krate.tcx, session, cg_err, cg_us, rmeta })
 }
+
+/// The size of a chunk of `Front::spill`.
+const SPILL_CHUNK: usize = 32 * 1024;
 
 /// The driver's `BodySink`.
 struct Front<'a> {
@@ -611,11 +640,15 @@ struct Front<'a> {
     emit_ir: bool,
     /// The IR text when it goes to a file (else each body goes to stdout).
     ir_text: Option<Vec<u8>>,
-    src: &'a [u8],
     /// Code generation, until the first error of any kind.
     session: Option<crate::codegen::lower::Session>,
     cg_err: Option<String>,
     cg_us: u64,
+    /// The bodies for `session`, encoded (meta::encode_body, length first)
+    /// as analysis hands them over, in chunks of about SPILL_CHUNK: they
+    /// are lowered once analysis is done and its tables are freed.
+    spill: Vec<Vec<u8>>,
+    blob: Vec<u8>,
     /// Borrowck's diagnostics, printed after analysis's.
     bc_diags: Vec<crate::diag::Diag>,
     bc_errors: usize,
@@ -697,15 +730,16 @@ impl crate::sema::BodySink for Front<'_> {
         if self.failed {
             return;
         }
-        if let Some(s) = &mut self.session {
-            let t0 = self.sys.now_us();
-            let r = s.add_body(tcx, &body, &[self.src]);
+        if self.session.is_some() {
+            self.blob.clear();
+            crate::meta::encode_body(&body, &mut self.blob);
             drop(body);
-            self.cg_us += self.sys.now_us() - t0;
-            if let Err(e) = r {
-                // reported if analysis and borrowck find nothing
-                self.cg_err = Some(e);
-                self.session = None;
+            let n = self.blob.len() + 5;
+            if self.spill.last().is_none_or(|c| c.len() + n > c.capacity()) {
+                self.spill.push(Vec::with_capacity(n.max(SPILL_CHUNK)));
+            }
+            if let Some(c) = self.spill.last_mut() {
+                crate::meta::leb::bytes(c, &self.blob);
             }
         }
     }
@@ -722,6 +756,7 @@ impl crate::sema::BodySink for Front<'_> {
     fn failed(&mut self) {
         self.failed = true;
         self.session = None;
+        self.spill = Vec::new();
     }
 }
 
@@ -840,9 +875,11 @@ pub fn scratch_dir(sys: &mut dyn Sys, out: &str) -> String {
 }
 
 /// Write the object (code generation's result, which took `cg_us`), and
-/// link it unless only an object was asked for.
-fn build(sys: &mut dyn Sys, opts: &Options, r: Result<(Vec<u8>, crate::codegen::lower::Stats), String>, cg_us: u64, out: &str) -> i32 {
-    let (obj, stats) = match r {
+/// link it unless only an object was asked for. The object is streamed
+/// from its tables to the file ([`Sys::write_file_with`]): the board never
+/// holds its bytes.
+fn build(sys: &mut dyn Sys, opts: &Options, r: Result<(crate::codegen::elf::Obj, crate::codegen::lower::Stats), String>, cg_us: u64, out: &str) -> i32 {
+    let (mut obj, stats) = match r {
         Ok(x) => x,
         Err(e) => {
             err(sys, &e);
@@ -850,29 +887,14 @@ fn build(sys: &mut dyn Sys, opts: &Options, r: Result<(Vec<u8>, crate::codegen::
         }
     };
     let t1 = sys.now_us();
-    if opts.time_passes {
-        let mut t = Out::new();
-        t.s("time: codegen ").u(cg_us / 1000).s(" ms; ").u(stats.functions as u64).s(" functions");
-        if opts.regalloc {
-            t.s(" (").u(stats.lir_functions as u64).s(" through the LIR)");
-        }
-        t.s(", ");
-        t.s("text ").u(stats.text as u64).s(" bytes, object ").u(obj.len() as u64).s(" bytes; peak memory ");
-        t.u(sys.peak_kib() as u64).s(" KiB");
-        if let Some((_, hp)) = sys.heap_stats() {
-            t.s(" (heap peak ").u(hp as u64 / 1024).s(" KiB)");
-        }
-        t.s("\n");
-        sys.stderr(t.as_str());
-    }
     let obj_only = opts.emit & (EMIT_OBJ | EMIT_LINK) == EMIT_OBJ;
-    if obj_only {
-        return write_out(sys, out, &obj);
-    }
-    // the object: OUT.o when it was asked for too, else in scratch
+    // the object: OUT, or OUT.o when a link was asked for too, else in
+    // scratch
     let keep = opts.emit & EMIT_OBJ != 0;
-    let scratch = scratch_dir(sys, out);
-    let obj_path = if keep {
+    let scratch = if obj_only { String::new() } else { scratch_dir(sys, out) };
+    let obj_path = if obj_only {
+        String::from(out)
+    } else if keep {
         let mut p = String::from(out);
         p.push_str(".o");
         p
@@ -886,12 +908,39 @@ fn build(sys: &mut dyn Sys, opts: &Options, r: Result<(Vec<u8>, crate::codegen::
         n.push_str(".o");
         join(&scratch, &n)
     };
-    let st = write_out(sys, &obj_path, &obj);
-    if st != EXIT_OK {
-        return st;
-    }
-    let big = obj.len() > LINK_SCRATCH_OVER;
+    let mut len = 0;
+    let w = sys.write_file_with(&obj_path, &mut |o: &mut dyn FnMut(&[u8])| {
+        obj.write(&mut |b: &[u8]| {
+            len += b.len();
+            o(b)
+        })
+    });
     drop(obj); // release the object's memory before the spawn
+    if opts.time_passes {
+        let mut t = Out::new();
+        t.s("time: codegen ").u(cg_us / 1000).s(" ms; ").u(stats.functions as u64).s(" functions");
+        if opts.regalloc {
+            t.s(" (").u(stats.lir_functions as u64).s(" through the LIR)");
+        }
+        t.s(", ");
+        t.s("text ").u(stats.text as u64).s(" bytes, object ").u(len as u64).s(" bytes; peak memory ");
+        t.u(sys.peak_kib() as u64).s(" KiB");
+        if let Some((_, hp)) = sys.heap_stats() {
+            t.s(" (heap peak ").u(hp as u64 / 1024).s(" KiB)");
+        }
+        t.s("\n");
+        sys.stderr(t.as_str());
+    }
+    if let Err(e) = w {
+        let mut o = Out::new();
+        o.s("cannot write ").s(&obj_path).s(": ").s(errno_text(e));
+        err(sys, o.as_str());
+        return EXIT_ERROR;
+    }
+    if obj_only {
+        return EXIT_OK;
+    }
+    let big = len > LINK_SCRATCH_OVER;
     let st = link(sys, opts, &obj_path, out, if big { Some(&scratch) } else { None }, (!keep).then_some(obj_path.as_str()));
     if !keep {
         let _ = sys.remove_file(&obj_path);
@@ -1241,9 +1290,13 @@ mod tests {
     }
 
     /// The object of the hello program.
-    fn hello() -> Result<(Vec<u8>, crate::codegen::lower::Stats), String> {
+    fn hello() -> Result<(crate::codegen::elf::Obj, crate::codegen::lower::Stats), String> {
         let mut p = crate::codegen::test_programs().into_iter().find(|p| p.name == "hello").unwrap();
-        crate::codegen::lower::compile(&mut p.c.tcx, &p.c.bodies, &[&p.c.src], &Default::default())
+        let mut s = crate::codegen::lower::Session::new(&Default::default());
+        for b in &p.c.bodies {
+            s.add_body(&mut p.c.tcx, b, &[&p.c.src])?;
+        }
+        s.finish_obj(&mut p.c.tcx)
     }
 
     #[test]

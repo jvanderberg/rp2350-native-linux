@@ -50,6 +50,14 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     arm::exit(101)
 }
 
+/// The stack is nearly full (`rsc::sys::stack_check`): an error, not a
+/// fault.
+#[unsafe(no_mangle)]
+fn rsc_stack_full() -> ! {
+    let _ = arm::write_all(2, b"rsc: error: nesting too deep: the board's 64 KiB stack is full\n");
+    arm::exit(driver::EXIT_ERROR)
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn start(sp: *const usize) -> ! {
     let argc = unsafe { *sp };

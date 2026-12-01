@@ -504,8 +504,8 @@ pub trait LazyFns {
     /// placeholder and makes [`failed`](LazyFns::failed) true.
     fn load(&self, i: u32) -> FnDef;
     fn failed(&self) -> bool;
-    /// The (symbol hash, library fn) pairs with hash `h` ([`sym_hash`]).
-    fn by_hash(&self, h: u32) -> &[(u32, u32)];
+    /// The library fns whose symbol hashes to `h` ([`sym_hash`]).
+    fn by_hash(&self, h: u32) -> Vec<u32>;
     /// Whether library fn `i` is generic, without decoding it.
     fn generic(&self, i: u32) -> bool;
 }
@@ -520,8 +520,11 @@ pub fn sym_hash(s: &[u8]) -> u32 {
 /// first access. `iter` decodes every one: tests and the library writer.
 #[derive(Clone, Default)]
 pub struct Fns {
-    lib: Vec<core::cell::OnceCell<alloc::boxed::Box<FnDef>>>,
-    own: Vec<FnDef>,
+    lib: crate::util::LazySlots<FnDef>,
+    /// In pages of 28: 4032 B on the board (an FnDef is 144), one page of
+    /// its allocator's. A doubling Vec held both copies while it grew
+    /// (std_btree: 72 -> 144 KB, mapped above the block's top).
+    own: crate::util::Paged<FnDef, 28>,
     src: Option<alloc::rc::Rc<dyn LazyFns>>,
 }
 
@@ -536,7 +539,7 @@ impl Fns {
     /// must be empty.
     pub fn set_lib(&mut self, n: u32, src: alloc::rc::Rc<dyn LazyFns>) {
         assert!(self.len() == 0);
-        self.lib = (0..n).map(|_| core::cell::OnceCell::new()).collect();
+        self.lib = crate::util::LazySlots::new(n);
         self.src = Some(src);
     }
     pub fn len(&self) -> usize {
@@ -549,15 +552,15 @@ impl Fns {
         self.own.push(f)
     }
     pub fn get(&self, i: usize) -> Option<&FnDef> {
-        match self.lib.get(i) {
-            Some(c) => Some(c.get_or_init(|| alloc::boxed::Box::new(self.src.as_ref().unwrap().load(i as u32)))),
-            None => self.own.get(i - self.lib.len()),
+        if i < self.lib.len() {
+            return Some(self.lib.get_or_init(i as u32, || self.src.as_ref().unwrap().load(i as u32)));
         }
+        self.own.get(i - self.lib.len())
     }
     pub fn get_mut(&mut self, i: usize) -> Option<&mut FnDef> {
         if i < self.lib.len() {
             self.get(i);
-            return self.lib[i].get_mut().map(|b| &mut **b);
+            return self.lib.get_mut(i as u32);
         }
         self.own.get_mut(i - self.lib.len())
     }
@@ -572,7 +575,7 @@ impl Fns {
     /// hashes the same).
     pub fn lib_find(&self, s: &str) -> Option<FnId> {
         let src = self.src.as_ref()?;
-        src.by_hash(sym_hash(s.as_bytes())).iter().map(|x| x.1).find(|&i| self[i as usize].symbol == s).map(FnId)
+        src.by_hash(sym_hash(s.as_bytes())).into_iter().find(|&i| self[i as usize].symbol == s).map(FnId)
     }
     /// Whether fn `i` is generic; a library fn's without decoding it.
     pub fn generic(&self, i: usize) -> bool {
@@ -608,7 +611,7 @@ pub trait LazyData {
 /// items (ids `0..lib_len`) are decoded on first access.
 #[derive(Clone, Default)]
 pub struct Datas {
-    lib: Vec<core::cell::OnceCell<alloc::boxed::Box<DataDef>>>,
+    lib: crate::util::LazySlots<DataDef>,
     own: Vec<DataDef>,
     src: Option<alloc::rc::Rc<dyn LazyData>>,
 }
@@ -624,7 +627,7 @@ impl Datas {
     /// must be empty.
     pub fn set_lib(&mut self, n: u32, src: alloc::rc::Rc<dyn LazyData>) {
         assert!(self.len() == 0);
-        self.lib = (0..n).map(|_| core::cell::OnceCell::new()).collect();
+        self.lib = crate::util::LazySlots::new(n);
         self.src = Some(src);
     }
     pub fn len(&self) -> usize {
@@ -637,10 +640,10 @@ impl Datas {
         self.own.push(d)
     }
     pub fn get(&self, i: usize) -> Option<&DataDef> {
-        match self.lib.get(i) {
-            Some(c) => Some(c.get_or_init(|| alloc::boxed::Box::new(self.src.as_ref().unwrap().load(i as u32)))),
-            None => self.own.get(i - self.lib.len()),
+        if i < self.lib.len() {
+            return Some(self.lib.get_or_init(i as u32, || self.src.as_ref().unwrap().load(i as u32)));
         }
+        self.own.get(i - self.lib.len())
     }
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &DataDef> + ExactSizeIterator + '_ {
         (0..self.len()).map(|i| &self[i])
@@ -658,10 +661,16 @@ impl core::ops::Index<usize> for Datas {
     }
 }
 
+/// `Tcx::tys`: the kinds by TyId, in pages of 64 (T1 cut 4b: 1280 B on
+/// the board, one of its allocator's small blocks): no doubling slack, and
+/// growing never copies (one Vec had 4096 slots for real_traits_math's
+/// types, 80 KB on the board, and held both copies while it grew).
+pub type TyStore = crate::util::Paged<TyKind, 64>;
+
 /// The crate's tables. Built by semantic analysis; read by everything after.
 #[derive(Clone, Debug, Default)]
 pub struct Tcx {
-    pub tys: Vec<TyKind>,
+    pub tys: TyStore,
     pub adts: Vec<AdtDef>,
     /// The fns, by `FnId`: a library's (std's, imported first, decoded
     /// from its .rmeta when first used), then the crate's.
@@ -723,9 +732,10 @@ impl Tcx {
     pub fn new() -> Tcx {
         Tcx::default()
     }
-    /// The id of `k`, interning it if new (a hash table over `tys`).
+    /// The id of `k`, interning it if new (a hash table over `tys`, linear
+    /// probing, grown at 3/4 load: T1, −8 KB at std's size).
     pub fn intern(&mut self, k: TyKind) -> TyId {
-        if self.tys.len() * 2 >= self.ty_table.len() {
+        if self.tys.len() * 4 >= self.ty_table.len() * 3 {
             let n = if self.ty_table.is_empty() { 256 } else { self.ty_table.len() * 2 };
             let mut t = Vec::new();
             t.resize(n, 0u32);

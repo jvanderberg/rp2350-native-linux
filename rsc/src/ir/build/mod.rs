@@ -92,15 +92,12 @@ pub struct B<'a> {
 /// its terminator they are moved once into a Vec of their final size, and
 /// the chunks go back for the next block. So only open blocks hold chunks,
 /// there is no Vec doubling with its copies, and no allocation over 2 KiB
-/// but a big block's own Vec (plan 4.3).
+/// but a big block's own Vec (plan 4.3). The blocks themselves are in
+/// pages of BLK_PAGE (G191: a fn of thousands of blocks had three Vecs
+/// of them doubling, 1.4 MB, beside `finish`'s copy).
 #[derive(Default)]
 pub struct Scratch {
-    terms: Vec<Terminator>,
-    /// Per block: its first and last chunk (NONE if none) and how many
-    /// statements they hold.
-    heads: Vec<(u32, u32, u32)>,
-    /// Per block: its statements so far, once terminated.
-    done: Vec<Vec<Stmt>>,
+    blks: Blks,
     /// The chunks in use: statements and the next chunk of the block.
     chunks: Vec<(Vec<Stmt>, u32)>,
     /// Entries of `chunks` free for reuse.
@@ -113,6 +110,63 @@ pub struct Scratch {
     locals: Vec<LocalDecl>,
 }
 
+/// A block being built: its terminator, its first and last chunk (NONE if
+/// none) with how many statements they hold, and its statements so far,
+/// once terminated.
+struct Blk {
+    term: Terminator,
+    head: (u32, u32, u32),
+    done: Vec<Stmt>,
+}
+
+/// The blocks, in pages of BLK_PAGE (each under the board allocator's 2
+/// KiB small-block limit): no doubling copies, and `finish` frees each
+/// page once it has moved its blocks out.
+#[derive(Default)]
+struct Blks {
+    pages: Vec<Vec<Blk>>,
+    n: usize,
+}
+
+const BLK_PAGE: usize = 16;
+
+impl Blks {
+    fn len(&self) -> usize {
+        self.n
+    }
+
+    fn push(&mut self, b: Blk) {
+        let p = self.n / BLK_PAGE;
+        if p == self.pages.len() {
+            self.pages.push(Vec::with_capacity(BLK_PAGE));
+        }
+        self.pages[p].push(b);
+        self.n += 1;
+    }
+
+    /// Empty, the first page kept for the next body.
+    fn clear(&mut self) {
+        self.pages.truncate(1);
+        if let Some(p) = self.pages.first_mut() {
+            p.clear();
+        }
+        self.n = 0;
+    }
+}
+
+impl core::ops::Index<usize> for Blks {
+    type Output = Blk;
+    fn index(&self, i: usize) -> &Blk {
+        &self.pages[i / BLK_PAGE][i % BLK_PAGE]
+    }
+}
+
+impl core::ops::IndexMut<usize> for Blks {
+    fn index_mut(&mut self, i: usize) -> &mut Blk {
+        &mut self.pages[i / BLK_PAGE][i % BLK_PAGE]
+    }
+}
+
 impl Scratch {
     /// Drops the buffers grown over `SCRATCH_MAX` bytes.
     fn trim(&mut self) {
@@ -121,9 +175,6 @@ impl Scratch {
                 *v = Vec::new();
             }
         }
-        t(&mut self.terms);
-        t(&mut self.heads);
-        t(&mut self.done);
         t(&mut self.chunks);
         t(&mut self.free);
         t(&mut self.borrowed);
@@ -187,9 +238,7 @@ impl<'a> B<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(s: &'a mut Sema, ast: &'a Ast, t: &'a Tables, f: FnId, file: FileId, span: Sp, ret: TyId) -> B<'a> {
         let mut sc = core::mem::take(&mut s.ir_scratch);
-        sc.terms.clear();
-        sc.heads.clear();
-        sc.done.clear();
+        sc.blks.clear();
         debug_assert!(sc.chunks.is_empty());
         sc.chunks.clear();
         sc.free.clear();
@@ -228,12 +277,12 @@ impl<'a> B<'a> {
     /// Removes blocks nothing reaches and renumbers the rest.
     pub fn finish(mut self) -> Body {
         // the open block: nothing reaches it unless something jumped there
-        let n = self.sc.terms.len();
+        let n = self.sc.blks.len();
         let mut seen = alloc::vec![false; n];
         let mut stack = alloc::vec![0usize];
         seen[0] = true;
         while let Some(i) = stack.pop() {
-            for_succs(&self.sc.terms[i].kind, |s| {
+            for_succs(&self.sc.blks[i].term.kind, |s| {
                 let s = s.0 as usize;
                 if !seen[s] {
                     seen[s] = true;
@@ -265,15 +314,20 @@ impl<'a> B<'a> {
         };
         let mut blocks: Vec<Block> = Vec::with_capacity(k as usize);
         for i in 0..n {
+            // (each page freed once its blocks are moved out)
+            if i % BLK_PAGE == 0 && i > 0 {
+                self.sc.blks.pages[i / BLK_PAGE - 1] = Vec::new();
+            }
             if !seen[i] {
                 // an unreachable block's statements: the chunks back
                 self.drop_chunks(i);
                 continue;
             }
-            let mut term = core::mem::replace(&mut self.sc.terms[i], Terminator { kind: TermKind::Unreachable, span: Sp::default() });
+            let bk = &mut self.sc.blks[i];
+            let mut term = core::mem::replace(&mut bk.term, Terminator { kind: TermKind::Unreachable, span: Sp::default() });
             remap(&mut term.kind, &map);
-            let mut stmts = core::mem::take(&mut self.sc.done[i]);
-            let (mut c, _, _) = self.sc.heads[i];
+            let mut stmts = core::mem::take(&mut bk.done);
+            let (mut c, _, _) = bk.head;
             if c == NONE {
                 // (small: the shrink is a small block's copy, and the body
                 // then goes on to borrowck and codegen at its exact size)
@@ -291,7 +345,7 @@ impl<'a> B<'a> {
                 }
                 let mut all = Vec::with_capacity(count);
                 all.extend(stmts.drain(..).filter(|s| !marker(s)));
-                let (mut c, _, _) = self.sc.heads[i];
+                let (mut c, _, _) = self.sc.blks[i].head;
                 while c != NONE {
                     let ch = &mut self.sc.chunks[c as usize];
                     all.extend(ch.0.drain(..).filter(|s| !marker(s)));
@@ -302,7 +356,7 @@ impl<'a> B<'a> {
             }
             blocks.push(Block { stmts, term });
         }
-        self.sc.terms.clear();
+        self.sc.blks.clear();
         self.sc.chunks.clear();
         self.sc.free.clear();
         self.body.blocks = blocks;
@@ -319,21 +373,19 @@ impl<'a> B<'a> {
     // ------------------------------------------------------------ blocks, locals
 
     pub fn new_block(&mut self) -> Bb {
-        self.sc.terms.push(Terminator { kind: TermKind::Unreachable, span: Sp::default() });
-        self.sc.heads.push((NONE, NONE, 0));
-        self.sc.done.push(Vec::new());
-        Bb(self.sc.terms.len() as u32 - 1)
+        self.sc.blks.push(Blk { term: Terminator { kind: TermKind::Unreachable, span: Sp::default() }, head: (NONE, NONE, 0), done: Vec::new() });
+        Bb(self.sc.blks.len() as u32 - 1)
     }
 
     /// Moves block `b`'s chunked statements into its own Vec, and the
     /// chunks back for reuse.
     fn seal(&mut self, b: usize) {
         let sc = &mut self.sc;
-        let (mut c, _, count) = sc.heads[b];
-        if c == NONE || (count as usize + sc.done[b].len()) * core::mem::size_of::<Stmt>() > SEAL_MAX {
+        let (mut c, _, count) = sc.blks[b].head;
+        if c == NONE || (count as usize + sc.blks[b].done.len()) * core::mem::size_of::<Stmt>() > SEAL_MAX {
             return;
         }
-        let v = &mut sc.done[b];
+        let v = &mut sc.blks[b].done;
         v.reserve_exact(count as usize);
         while c != NONE {
             let ch = &mut sc.chunks[c as usize];
@@ -346,13 +398,13 @@ impl<'a> B<'a> {
             sc.free.push(c);
             c = next;
         }
-        sc.heads[b] = (NONE, NONE, 0);
+        sc.blks[b].head = (NONE, NONE, 0);
     }
 
     /// Discards block `b`'s chunked statements.
     fn drop_chunks(&mut self, b: usize) {
         let sc = &mut self.sc;
-        let (mut c, _, _) = sc.heads[b];
+        let (mut c, _, _) = sc.blks[b].head;
         while c != NONE {
             let ch = &mut sc.chunks[c as usize];
             let next = ch.1;
@@ -364,7 +416,7 @@ impl<'a> B<'a> {
             sc.free.push(c);
             c = next;
         }
-        sc.heads[b] = (NONE, NONE, 0);
+        sc.blks[b].head = (NONE, NONE, 0);
     }
 
     pub fn stmt(&mut self, kind: StmtKind_, span: Sp) {
@@ -379,7 +431,7 @@ impl<'a> B<'a> {
             }
         }
         let b = self.cur.0 as usize;
-        let (first, last, count) = sc.heads[b];
+        let (first, last, count) = sc.blks[b].head;
         let last = if last == NONE || sc.chunks[last as usize].0.len() == CHUNK {
             let v = sc.spare.pop().unwrap_or_else(|| Vec::with_capacity(CHUNK));
             let c = match sc.free.pop() {
@@ -395,10 +447,10 @@ impl<'a> B<'a> {
             if last != NONE {
                 sc.chunks[last as usize].1 = c;
             }
-            sc.heads[b] = (if first == NONE { c } else { first }, c, count + 1);
+            sc.blks[b].head = (if first == NONE { c } else { first }, c, count + 1);
             c
         } else {
-            sc.heads[b].2 = count + 1;
+            sc.blks[b].head.2 = count + 1;
             last
         };
         sc.chunks[last as usize].0.push(Stmt { kind, span });
@@ -416,7 +468,7 @@ impl<'a> B<'a> {
                 let fail = self.new_block();
                 let targets = alloc::vec![(expected as u64, target)];
                 let b = self.cur.0 as usize;
-                self.sc.terms[b] = Terminator { kind: TermKind::SwitchInt { discr: cond, targets, otherwise: fail }, span };
+                self.sc.blks[b].term = Terminator { kind: TermKind::SwitchInt { discr: cond, targets, otherwise: fail }, span };
                 self.seal(b);
                 self.cur = fail;
                 self.panic_check(msg, span);
@@ -425,7 +477,7 @@ impl<'a> B<'a> {
             k => k,
         };
         let b = self.cur.0 as usize;
-        self.sc.terms[b] = Terminator { kind, span };
+        self.sc.blks[b].term = Terminator { kind, span };
         self.seal(b);
         self.cur = self.new_block();
     }
@@ -1041,6 +1093,7 @@ impl<'a> B<'a> {
 
     /// The value of `e` without its adjustments.
     fn operand_raw(&mut self, e: ExprId) -> Operand {
+        crate::sys::stack_check();
         let ex = self.ast[e];
         let ty = self.ety(e);
         match ex.kind {
@@ -1649,6 +1702,7 @@ impl<'a> B<'a> {
 
     /// Evaluates `e` into `dest`.
     pub fn expr_into(&mut self, dest: Place, e: ExprId) {
+        crate::sys::stack_check();
         let adj = self.t.adj(e);
         if adj != Adjust::default() {
             let op = self.adjusted(e, adj);

@@ -21,11 +21,12 @@ impl B<'_> {
         let mut ops = ops.into_iter();
         let mut next = || ops.next().expect("intrinsic arity");
         match k {
-            Intr::SizeOf | Intr::AlignOf | Intr::IsCopy => {
+            Intr::SizeOf | Intr::AlignOf | Intr::IsCopy | Intr::NeedsDrop => {
                 let n = match k {
                     Intr::SizeOf => NullOp::SizeOf,
                     Intr::AlignOf => NullOp::AlignOf,
-                    _ => NullOp::IsCopy,
+                    Intr::IsCopy => NullOp::IsCopy,
+                    _ => NullOp::NeedsDrop,
                 };
                 self.assign(dest, Rvalue::NullaryOp(n, targs[0]), span);
             }

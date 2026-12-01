@@ -38,7 +38,16 @@ struct Var {
 #[derive(Default, Clone)]
 pub struct Infer {
     vars: Vec<Var>,
+    /// While a [`Infer::snapshot`] is open: each binding's variable, to
+    /// undo it (bind only ever sets an unbound variable).
+    undo: Vec<u32>,
+    snaps: u32,
 }
+
+/// A point [`Infer::rollback`] returns to: the variable count and the undo
+/// log's length.
+#[derive(Clone, Copy)]
+pub struct Snap(usize, usize);
 
 impl Infer {
     pub fn clear(&mut self) {
@@ -78,7 +87,37 @@ impl Infer {
     }
 
     fn bind(&mut self, v: TyId, t: TyId) {
-        self.vars[(v.0 & !VAR_BIT) as usize].val = Some(t);
+        let i = v.0 & !VAR_BIT;
+        self.vars[i as usize].val = Some(t);
+        if self.snaps > 0 {
+            self.undo.push(i);
+        }
+    }
+
+    /// Start recording bindings, so [`Infer::rollback`] can undo them
+    /// without a copy of every variable; [`Infer::release`] ends it.
+    pub fn snapshot(&mut self) -> Snap {
+        self.snaps += 1;
+        Snap(self.vars.len(), self.undo.len())
+    }
+
+    /// Back to `s`: the variables made since dropped, the bindings undone.
+    pub fn rollback(&mut self, s: Snap) {
+        while self.undo.len() > s.1 {
+            let i = self.undo.pop().unwrap_or(0) as usize;
+            if let Some(v) = self.vars.get_mut(i) {
+                v.val = None;
+            }
+        }
+        self.vars.truncate(s.0);
+    }
+
+    /// The end of a snapshot (after its last rollback).
+    pub fn release(&mut self) {
+        self.snaps -= 1;
+        if self.snaps == 0 {
+            self.undo.clear();
+        }
     }
 
     /// Unifies `a` and `b`; false (with nothing bound that matters) if they
