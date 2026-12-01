@@ -438,7 +438,7 @@ impl Sema {
                 }
             }
             for (k, &a) in iargs.iter().enumerate() {
-                if ok && k < 64 && icopy & (1u64 << k) != 0 && !self.tcx.is_copy_in(a, copy) {
+                if ok && k < 64 && icopy & (1u64 << k) != 0 && (self.mentions_pending(a) || !self.tcx.is_copy_in(a, copy)) {
                     ok = false;
                 }
             }
@@ -773,6 +773,14 @@ impl Sema {
     /// tuples and arrays of Clone, and `#[derive(Clone)]` ADTs whose
     /// arguments are Clone (derive's `T: Clone` bounds).
     fn clone_builtin(&mut self, ty: TyId, env: &[Bound], copy: u64, depth: u32) -> bool {
+        // (G215: a closure before its capture analysis, at a method's
+        // probe, `map(|x| ..).clone()`: Clone if its captures are, known
+        // later; its body's obligations check it again then)
+        if let TyKind::Closure(c, _) = *self.tcx.kind(ty) {
+            if self.tcx.closures[c.0 as usize].pending {
+                return true;
+            }
+        }
         if self.tcx.is_copy_in(ty, copy) {
             return true;
         }

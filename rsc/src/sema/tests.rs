@@ -3006,3 +3006,14 @@ fn const_fn_params() {
     let (_, d) = run(&std::format!("{fs}fn main() {{ let _ = s([1, 2], &[3][..]); }}"));
     assert!(show(&d).contains("[u32; _]"), "{}", show(&d));
 }
+
+/// G215: `.clone()` of an iterator holding a closure, at the method's
+/// probe before the closure's capture analysis (a debug_assert): Clone
+/// when its captures are Copy; a `&mut` capture is E0277 after it.
+#[test]
+fn clone_pending_closure() {
+    let ok = "fn main() { let v = [1u8, 2]; let k = 3u8; let it = v.iter().map(move |x| x + k); let _ = it.clone(); let f = |a: u8| a + k; let _ = f.clone(); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+    let bad = "fn main() { let v = [1u8, 2]; let mut n = 0u32; let it = v.iter().map(|x| { n += 1; *x }); let _ = it.clone(); }";
+    assert!(codes(bad).first().is_some_and(|c| c == "E0277"), "{:?}", codes(bad));
+}
