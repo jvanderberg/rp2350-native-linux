@@ -724,7 +724,9 @@ impl<'a> B<'a> {
     pub fn static_place(&mut self, c: crate::sema::ConstId, span: Sp) -> Place {
         let d = self.s.static_data(c);
         let ty = self.s.consts[c.0 as usize].ty;
-        let rt = self.ty(TyKind::Ref(Mutbl::Not, ty));
+        // G169: a `static mut` through `*mut T` (borrowck lets it be
+        // written, and tracks no loans on it, as rustc's)
+        let rt = if self.s.consts[c.0 as usize].mutable { self.ty(TyKind::RawPtr(Mutbl::Mut, ty)) } else { self.ty(TyKind::Ref(Mutbl::Not, ty)) };
         let op = self.c_data(d, rt);
         let l = self.to_temp(op, rt, span);
         proj(&Place::local(l), Proj::Deref)

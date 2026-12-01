@@ -914,14 +914,15 @@ impl Sema {
                     self.define(scope, name, Ns::Type, Def::Adt(a), file, sp);
                     pend.adts.push((it, a, gsc));
                 }
-                ItemKind::Const(_, body) | ItemKind::Static(Mutability::Not, _, body) => {
+                ItemKind::Const(_, body) | ItemKind::Static(_, _, body) => {
                     let name = item.name.unwrap_or(sym::UNDERSCORE);
                     let c = self.new_const(ast, name, body, file, scope, None, sp, true);
                     self.consts[c.0 as usize].is_static = matches!(item.kind, ItemKind::Static(..));
+                    // G169: `static mut`
+                    self.consts[c.0 as usize].mutable = matches!(item.kind, ItemKind::Static(Mutability::Mut, ..));
                     self.define(scope, name, Ns::Value, Def::Const(c), file, sp);
                     pend.consts.push((it, c, scope, None));
                 }
-                ItemKind::Static(Mutability::Mut, ..) => self.unsupported(file, sp, "`static mut`"),
                 ItemKind::Mod(m) => {
                     if in_body {
                         self.unsupported(file, sp, "a module inside a function body");
@@ -1654,7 +1655,7 @@ impl Sema {
             self.error(file, sp, None, String::from("a constant needs a value"));
         }
         let unit = self.p.unit;
-        self.consts.push(ConstInfo { name, ty: unit, body, file, scope, self_ty, val: CState::Todo, sp, is_static: false, data: None });
+        self.consts.push(ConstInfo { name, ty: unit, body, file, scope, self_ty, val: CState::Todo, sp, is_static: false, mutable: false, data: None });
         ConstId(self.consts.len() as u32 - 1)
     }
 
@@ -2310,7 +2311,7 @@ impl Sema {
                     let ci = &self.consts[d.0 as usize];
                     let (body, cfile, csc, csp) = (ci.body, ci.file, ci.scope, ci.sp);
                     let unit = self.p.unit;
-                    self.consts.push(ConstInfo { name, ty: unit, body, file: cfile, scope: csc, self_ty: Some(self_ty), val: CState::Todo, sp: csp, is_static: false, data: None });
+                    self.consts.push(ConstInfo { name, ty: unit, body, file: cfile, scope: csc, self_ty: Some(self_ty), val: CState::Todo, sp: csp, is_static: false, mutable: false, data: None });
                     (ConstId(self.consts.len() as u32 - 1), Some((d, dargs.clone())))
                 }
                 None => continue,

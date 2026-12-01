@@ -1646,6 +1646,9 @@ impl<'a> Ck<'a> {
             }
             Def::Const(c) => {
                 self.t.res[e.index()] = Res::Const(c);
+                if self.s.consts[c.0 as usize].mutable && self.unsafe_depth == 0 {
+                    self.err(sp, "E0133", String::from("use of mutable static is unsafe and requires unsafe function or block"));
+                }
                 // make sure it evaluates (and reports) now
                 self.s.const_value(c);
                 self.s.consts[c.0 as usize].ty

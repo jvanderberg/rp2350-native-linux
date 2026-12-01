@@ -526,6 +526,8 @@ pub struct ConstInfo {
     /// A `static`: used as the place `*_t`, `_t` its DataDef::Static's
     /// address (`data`, made on first use).
     pub is_static: bool,
+    /// G169: a `static mut` (a use needs `unsafe`; its data is `.data`)
+    pub mutable: bool,
     pub data: Option<DataId>,
 }
 
@@ -1321,6 +1323,7 @@ impl Sema {
             val: CState::Done(v),
             sp: Sp::default(),
             is_static: false,
+            mutable: false,
             data: None,
         });
         let c = ConstId(self.consts.len() as u32 - 1);

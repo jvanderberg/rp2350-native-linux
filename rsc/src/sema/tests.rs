@@ -2510,6 +2510,15 @@ fn extern_c_decls() {
     assert!(show(&d).contains("not supported"), "{}", show(&d));
 }
 
+/// G169: a `static mut` is read and written in `unsafe` (E0133 outside,
+/// rustc's message). (A plain static's assignment stays borrowck's E0594.)
+#[test]
+fn static_mut_unsafe() {
+    assert!(codes("static mut X: u32 = 0;\nfn main() { unsafe { X += 1; let _ = X; } }").is_empty());
+    assert_eq!(codes("static mut X: u32 = 0;\nfn main() { let _ = X; }"), ["E0133"]);
+    assert_eq!(codes("static mut X: u32 = 0;\nfn main() { X = 1; }"), ["E0133"]);
+}
+
 /// G3a: an array's IntoIterator, by value (Item T) and by reference
 /// (Item `&T`, `&mut T`), in `for`, a method call and a generic bound.
 #[test]

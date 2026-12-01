@@ -692,6 +692,9 @@ pub struct Tcx {
     /// Private to `intern`.
     #[doc(hidden)]
     pub ty_table: Vec<u32>,
+    /// G169: the DataDef::Statics of `static mut`s, written to `.data`
+    /// (the crate's only: std has none, and `.rmeta` doesn't carry it)
+    pub mut_data: Vec<DataId>,
 }
 
 /// FNV-1a over the bytes `Hash` feeds it (no_std has no default hasher).
