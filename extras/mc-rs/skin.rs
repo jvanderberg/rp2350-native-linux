@@ -11,6 +11,7 @@ pub const C_RED: i32 = 1;
 pub const C_GREEN: i32 = 2;
 pub const C_BROWN: i32 = 3;
 pub const C_BLUE: i32 = 4;
+#[allow(dead_code)]
 pub const C_MAGENTA: i32 = 5;
 pub const C_CYAN: i32 = 6;
 pub const C_LIGHTGRAY: i32 = 7;
@@ -18,6 +19,7 @@ pub const C_GRAY: i32 = 8;
 pub const C_BRIGHTRED: i32 = 9;
 pub const C_BRIGHTGREEN: i32 = 10;
 pub const C_YELLOW: i32 = 11;
+#[allow(dead_code)]
 pub const C_BRIGHTBLUE: i32 = 12;
 pub const C_BRIGHTMAGENTA: i32 = 13;
 pub const C_BRIGHTCYAN: i32 = 14;

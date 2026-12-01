@@ -685,7 +685,9 @@ impl Ui {
     }
 
     /// Pick one of `items` from a list box (cyan, like mc's user menu).
-    /// hotkeys[i] selects row i directly. Returns the row, or -1.
+    /// hotkeys[i] selects row i directly. Returns the row, or -1. (Unused
+    /// by mc, as in C, where xmc uses it.)
+    #[allow(dead_code)]
     pub fn dlg_list(&mut self, title: &[u8], items: Vec<Vec<u8>>, hotkeys: Vec<u8>) -> i32 {
         let mut width = 0;
         for it in items.iter() {

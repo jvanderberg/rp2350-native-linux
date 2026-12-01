@@ -52,6 +52,10 @@ extern "C" {
     pub fn clock_gettime(clock: i32, ts: *mut u8) -> i32;
     pub fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     pub fn munmap(addr: *mut u8, len: usize) -> i32;
+    /// regex_t is a byte buffer (128 bytes is room enough).
+    pub fn regcomp(re: *mut u8, pattern: *const u8, flags: i32) -> i32;
+    pub fn regexec(re: *const u8, s: *const u8, nmatch: usize, pmatch: *mut u8, flags: i32) -> i32;
+    pub fn regfree(re: *mut u8);
 }
 
 pub unsafe fn ioctl(fd: i32, req: u32, arg: *mut u8) -> i32 {
@@ -88,6 +92,8 @@ pub const SIGPIPE: i32 = 13;
 pub const TIOCGWINSZ: u32 = 0x40087468;
 pub const TCSANOW: i32 = 0;
 pub const TCSAFLUSH: i32 = 2;
+pub const REG_EXTENDED: i32 = 1;
+pub const REG_NOSUB: i32 = 4;
 pub const CLOCK_MONOTONIC: i32 = 6;
 
 pub const TERMIOS_SIZE: usize = 72;
