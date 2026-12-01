@@ -909,7 +909,9 @@ impl Tcx {
             TyKind::Ref(Mutbl::Mut, _) | TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..) => false,
             TyKind::Tuple(ts) => ts.iter().all(|&x| self.copy(x, cp)),
             TyKind::Array(x, _) => self.copy(*x, cp),
-            TyKind::Adt(a, xs) => self.adt(*a).is_copy && xs.iter().all(|&x| self.copy(x, cp)),
+            // (a fieldless one holds no data: Copy at any arguments, as
+            // core's `impl<T: ?Sized> Copy for PhantomData<T>`, G175)
+            TyKind::Adt(a, xs) => self.adt(*a).is_copy && (self.adt(*a).variants.iter().all(|v| v.fields.is_empty()) || xs.iter().all(|&x| self.copy(x, cp))),
         }
     }
     /// Whether dropping a value of `t` runs code: an ADT with an `impl

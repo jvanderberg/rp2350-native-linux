@@ -1,7 +1,5 @@
 //@ milestone: M6
-// WORKAROUND COPY of tests/ports/fmt_report.rs, edited only to get past these
-// rsc gaps (rsc/tests/ports/STATUS.md): S37 = 3.7 str, P43 = G81, P44 = G84, P45 = G84.
-// Remove it when tests/ports/fmt_report.rs passes as written.
+// real_fmt_report: a copy of rsc/tests/ports/fmt_report.rs (worker P's ports; keep the two in step).
 // fmt_report: a sales report generator that leans on format! the way real
 // report code does: width, fill and alignment from arguments ({:^w$},
 // {:*<10}), precision ({:.2}, {:.*}), signs ({:+}), zero padding ({:08.3}),
@@ -59,8 +57,8 @@ struct Bar(f64);
 
 impl fmt::Display for Bar {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let w = 10;
-        let full = ((self.0.max(0.0).min(1.0)) * w as f64).round() as usize;
+        let w = f.width().unwrap_or(10);
+        let full = ((self.0.clamp(0.0, 1.0)) * w as f64).round() as usize;
         write!(f, "{}{}", "#".repeat(full), ".".repeat(w - full))
     }
 }
@@ -73,7 +71,11 @@ impl fmt::Display for Region {
             Region::East => "east",
             Region::West => "west",
         };
-        f.pad(s)
+        if f.alternate() {
+            f.pad(&s.to_uppercase())
+        } else {
+            f.pad(s)
+        }
     }
 }
 
@@ -132,7 +134,7 @@ fn main() {
     let small: f32 = 0.1;
     println!("f32 {} {:?} {:.10} as f64 {}", small, small, small, small as f64);
     for prec in 0..5 {
-        println!("pi to {} places: {:.*} | {:>w$.p$}|", prec, prec, 3.141592653589793f64, 2.0f64.sqrt_approx(), w = 8, p = prec);
+        println!("pi to {} places: {:.*} | {:>w$.p$}|", prec, prec, std::f64::consts::PI, 2.0f64.sqrt_approx(), w = 8, p = prec);
     }
     println!();
 
@@ -143,7 +145,7 @@ fn main() {
     for c in ['a', '\n', '\'', 'é', '\u{1F600}', '\0'] {
         println!("{:?} {:>3} {:#x} {}", c, c, c as u32, c.len_utf8());
     }
-    println!("[{:>10}] [{:<10}] [{:^10}]", Region::South, Region::East, Region::West);
+    println!("[{:>10}] [{:<#10}] [{:^10}]", Region::South, Region::East, Region::West);
     println!();
 
     // Debug of nested derived types, plain and pretty.

@@ -1825,7 +1825,7 @@ impl<'a> B<'a> {
                 self.goto(join, span);
                 self.cur = join;
             }
-            ExprKind::Binary(op, a, b) => self.binary_into(dest, op, a, b, span),
+            ExprKind::Binary(op, a, b) => self.binary_into(dest, op, a, b, span, None),
             ExprKind::Assign(lhs, rhs) => {
                 if let ExprKind::Path(pth) = self.ast[lhs].kind {
                     let segs = self.ast.list(self.ast[pth].segs);
@@ -1922,60 +1922,7 @@ impl<'a> B<'a> {
                     self.block_into(dest, b);
                 }
             }
-            ExprKind::If(c, then, els) => {
-                let else_bb = self.new_block();
-                let join = self.new_block();
-                // Edition 2021: an `if let`'s scrutinee temporaries live
-                // through the whole `if`, else branch included, to the end
-                // of the enclosing terminating scope (2024: they are
-                // dropped before the else branch)
-                let long = self.s.opts.edition == crate::syntax::Edition::E2021 && self.has_let(c);
-                let d0 = self.scope_depth();
-                let m0 = self.ext_made.len();
-                self.push_scope();
-                let fail = if !long && self.has_let(c) { self.new_block() } else { else_bb };
-                self.cond(c, fail);
-                if long {
-                    // the bindings end with the `then` branch, in a scope of
-                    // their own (the scrutinee's temporaries stay)
-                    let start = *self.scope_marks.last().unwrap_or(&0) as usize;
-                    let mut k = self.scope_locals.len();
-                    while k > start && self.body.locals[self.scope_locals[k - 1].0 as usize].kind == LocalKind::User {
-                        k -= 1;
-                    }
-                    let binds: Vec<Local> = self.scope_locals.drain(k..).collect();
-                    self.push_scope();
-                    self.scope_locals.extend(binds);
-                    self.block_into(dest.clone(), then);
-                    self.pop_scope(span);
-                } else {
-                    self.block_into(dest.clone(), then);
-                    self.leave_on(fail, else_bb, d0, span);
-                    self.pop_scope(span);
-                }
-                let then_end = (self.cur, m0, self.ext_made.len());
-                self.cur = else_bb;
-                match els {
-                    // the `else` branch is a terminating scope, as `then`:
-                    // its tail's temporaries are dropped at its end, not at
-                    // the end of the enclosing statement
-                    Some(x) => {
-                        self.push_scope();
-                        self.expr_into(dest, x);
-                        self.pop_scope(span);
-                    }
-                    None => self.assign(dest, Rvalue::Use(self.c_unit()), span),
-                }
-                let else_end = (self.cur, then_end.2, self.ext_made.len());
-                self.join_branches(&[then_end, else_end], join, span);
-                self.cur = join;
-                if long {
-                    // the `if` itself is no terminating scope: as a match
-                    // scrutinee's, the temporaries live on in the enclosing
-                    // one (to the end of the statement)
-                    self.scope_marks.pop();
-                }
-            }
+            ExprKind::If(..) => self.if_chain(dest, e),
             ExprKind::Match(scrut, arms) => self.match_expr(dest, e, scrut, arms),
             ExprKind::Loop(body, _) => {
                 let head = self.new_block();
@@ -2231,7 +2178,86 @@ impl<'a> B<'a> {
     /// `a op b` into `dest` (out of into_raw: its frame is the deep
     /// recursion's).
     #[inline(never)]
-    fn binary_into(&mut self, dest: Place, op: AB, a: ExprId, b: ExprId, span: Sp) {
+    /// An `if` and its `else if` chain (G179), into `dest`: one level at a
+    /// time in a loop, the joins after, innermost first (a recursion per
+    /// `else if` was ~700 B of board stack each).
+    fn if_chain(&mut self, dest: Place, mut e: ExprId) {
+        let mut pend = Vec::new();
+        loop {
+            let ExprKind::If(c, then, els) = self.ast[e].kind else { return };
+            let span = self.sp(e);
+            let else_bb = self.new_block();
+            let join = self.new_block();
+            // Edition 2021: an `if let`'s scrutinee temporaries live
+            // through the whole `if`, else branch included, to the end
+            // of the enclosing terminating scope (2024: they are
+            // dropped before the else branch)
+            let long = self.s.opts.edition == crate::syntax::Edition::E2021 && self.has_let(c);
+            let d0 = self.scope_depth();
+            let m0 = self.ext_made.len();
+            self.push_scope();
+            let fail = if !long && self.has_let(c) { self.new_block() } else { else_bb };
+            self.cond(c, fail);
+            if long {
+                // the bindings end with the `then` branch, in a scope of
+                // their own (the scrutinee's temporaries stay)
+                let start = *self.scope_marks.last().unwrap_or(&0) as usize;
+                let mut k = self.scope_locals.len();
+                while k > start && self.body.locals[self.scope_locals[k - 1].0 as usize].kind == LocalKind::User {
+                    k -= 1;
+                }
+                let binds: Vec<Local> = self.scope_locals.drain(k..).collect();
+                self.push_scope();
+                self.scope_locals.extend(binds);
+                self.block_into(dest.clone(), then);
+                self.pop_scope(span);
+            } else {
+                self.block_into(dest.clone(), then);
+                self.leave_on(fail, else_bb, d0, span);
+                self.pop_scope(span);
+            }
+            let then_end = (self.cur, m0, self.ext_made.len());
+            self.cur = else_bb;
+            match els {
+                // the `else` branch is a terminating scope, as `then`:
+                // its tail's temporaries are dropped at its end, not at
+                // the end of the enclosing statement
+                Some(x) if self.t.adj(x) == Adjust::default() && matches!(self.ast[x].kind, ExprKind::If(..)) => {
+                    // `else if`: the next level (expr_into's), this one's
+                    // join after it
+                    self.push_scope();
+                    pend.push((join, then_end, span, long));
+                    e = x;
+                    continue;
+                }
+                Some(x) => {
+                    self.push_scope();
+                    self.expr_into(dest.clone(), x);
+                    self.pop_scope(span);
+                }
+                None => self.assign(dest.clone(), Rvalue::Use(self.c_unit()), span),
+            }
+            let (mut join, mut then_end, mut span, mut long) = (join, then_end, span, long);
+            loop {
+                let else_end = (self.cur, then_end.2, self.ext_made.len());
+                self.join_branches(&[then_end, else_end], join, span);
+                self.cur = join;
+                if long {
+                    // the `if` itself is no terminating scope: as a match
+                    // scrutinee's, the temporaries live on in the enclosing
+                    // one (to the end of the statement)
+                    self.scope_marks.pop();
+                }
+                let Some(next) = pend.pop() else { return };
+                (join, then_end, span, long) = next;
+                self.pop_scope(span);
+            }
+        }
+    }
+
+    /// `a op b` into `dest`; `pre`: `a`'s value, already made (a chain
+    /// link's, by chain_operand).
+    fn binary_into(&mut self, dest: Place, op: AB, a: ExprId, b: ExprId, span: Sp, pre: Option<Operand>) {
         let mut at = self.adjusted_ty(a, self.ety(a));
         let mut bt = self.adjusted_ty(b, self.ety(b));
         let w = crate::sema::bin_which(op, false);
@@ -2258,6 +2284,13 @@ impl<'a> B<'a> {
             } else {
                 (Operand::Copy(pa), Operand::Copy(pb))
             }
+        } else if pre.is_some() || self.chain_link(a) {
+            // (operands_in_order's pin of `a`: a temporary already)
+            let oa = match pre {
+                Some(o) => o,
+                None => self.chain_operand(a),
+            };
+            (oa, self.operand(b))
         } else {
             let mut ops = self.operands_in_order(&[a, b]).into_iter();
             (ops.next().unwrap(), ops.next().unwrap())
@@ -2273,6 +2306,42 @@ impl<'a> B<'a> {
             self.binop(op, oa, ob, at, span)
         };
         self.assign(dest, rv, span);
+    }
+
+    /// Whether `x` is a link of a left-deep chain of scalar operators
+    /// (`x + y` in `x + y + z`): its value a temporary, by binop.
+    fn chain_link(&mut self, x: ExprId) -> bool {
+        let ExprKind::Binary(op, a, _) = self.ast[x].kind else { return false };
+        if matches!(op, AB::And | AB::Or | AB::Eq | AB::Ne | AB::Lt | AB::Le | AB::Gt | AB::Ge) || self.t.adj(x) != Adjust::default() || self.ext_target.is_some() {
+            return false;
+        }
+        let at = self.adjusted_ty(a, self.ety(a));
+        !self.op_overloaded(at)
+    }
+
+    /// G179: the value of chain link `a`, as operand(a) would make it
+    /// (to_temp_e and binary_into, one recursion per term: ~1.3 KiB of board
+    /// stack each), in a loop: the links' temporaries outermost first, then
+    /// the links from the leftmost up.
+    #[inline(never)]
+    fn chain_operand(&mut self, a: ExprId) -> Operand {
+        let mut spine = Vec::new();
+        let mut x = a;
+        while self.chain_link(x) {
+            let l = self.temp(self.ety(x), self.sp(x));
+            spine.push((x, l));
+            let ExprKind::Binary(_, xa, _) = self.ast[x].kind else { break };
+            x = xa;
+        }
+        let mut prev: Option<Operand> = None;
+        while let Some((e, l)) = spine.pop() {
+            let ExprKind::Binary(op, xa, xb) = self.ast[e].kind else { break };
+            let span = self.sp(e);
+            self.binary_into(Place::local(l), op, xa, xb, span, prev.take());
+            self.initialized(l);
+            prev = Some(self.use_place(Place::local(l), self.ety(e)));
+        }
+        prev.unwrap_or_else(|| self.operand(a))
     }
 
     /// `&A == &B` (A != B) as `*a == *b`: past their equal references.

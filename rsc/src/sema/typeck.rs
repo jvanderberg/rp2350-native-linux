@@ -999,39 +999,7 @@ impl<'a> Ck<'a> {
                 }
                 self.block(b, exp, false)
             }
-            ExprKind::If(c, then, els) => {
-                let mark = self.locals.len();
-                self.cond(c);
-                let target = if coerce_arms { exp } else { None };
-                let tt = self.block(then, if els.is_some() { exp } else { Some(p.unit) }, target.is_some() || els.is_none());
-                self.truncate_locals(mark);
-                match els {
-                    None => {
-                        if tt != p.never && self.sh(tt) != p.unit && !self.unify(tt, p.unit) {
-                            let m = cat(&["`if` may be missing an `else` clause: expected `()`, found `", &self.tys(tt), "`"]);
-                            self.err(sp, "E0317", m);
-                        }
-                        // its `()` is the coercion target's (a closure's
-                        // return, G27: `|x| { if x > 0 {} }`)
-                        // (E0308 when it already isn't: `'b: { if c { break 'b
-                        // 1u8; } }`)
-                        if let Some(t) = target {
-                            if !self.unify(t, p.unit) {
-                                self.mismatch(sp, t, p.unit);
-                            }
-                        }
-                        p.unit
-                    }
-                    Some(x) => {
-                        let et = match target {
-                            Some(t) => self.expr_coerce(x, t),
-                            None => self.expr(x, exp.or(Some(tt))),
-                        };
-                        let tail = self.ast[then].tail;
-                        self.join(x, tail, tt, et, target)
-                    }
-                }
-            }
+            ExprKind::If(..) => self.if_chain(e, exp, coerce_arms),
             ExprKind::Let(..) => {
                 self.err(sp, "", String::from("expected expression, found `let` statement"));
                 self.err_ty()
@@ -1268,6 +1236,64 @@ impl<'a> Ck<'a> {
     }
 
     /// The result type of two branches: either may diverge.
+    /// An `if` and its `else if` chain (G179): one level of the chain at a
+    /// time in a loop, the joins after, innermost first (a recursion per
+    /// `else if` was ~450 B of board stack each).
+    fn if_chain(&mut self, mut e: ExprId, mut exp: Option<TyId>, mut coerce_arms: bool) -> TyId {
+        let p = self.s.p;
+        let mut pend: Vec<(ExprId, Option<ExprId>, TyId, Option<TyId>)> = Vec::new();
+        let mut t = loop {
+            let ExprKind::If(c, then, els) = self.ast[e].kind else { break self.err_ty() };
+            let sp = self.ast[e].sp;
+            let mark = self.locals.len();
+            self.cond(c);
+            let target = if coerce_arms { exp } else { None };
+            let tt = self.block(then, if els.is_some() { exp } else { Some(p.unit) }, target.is_some() || els.is_none());
+            self.truncate_locals(mark);
+            match els {
+                None => {
+                    if tt != p.never && self.sh(tt) != p.unit && !self.unify(tt, p.unit) {
+                        let m = cat(&["`if` may be missing an `else` clause: expected `()`, found `", &self.tys(tt), "`"]);
+                        self.err(sp, "E0317", m);
+                    }
+                    // its `()` is the coercion target's (a closure's
+                    // return, G27: `|x| { if x > 0 {} }`)
+                    // (E0308 when it already isn't: `'b: { if c { break 'b
+                    // 1u8; } }`)
+                    if let Some(t) = target {
+                        if !self.unify(t, p.unit) {
+                            self.mismatch(sp, t, p.unit);
+                        }
+                    }
+                    break p.unit;
+                }
+                Some(x) => {
+                    let tail = self.ast[then].tail;
+                    if let ExprKind::If(..) = self.ast[x].kind {
+                        // as expr_coerce(x, t) or expr(x, ..) would
+                        pend.push((x, tail, tt, target));
+                        (exp, coerce_arms) = match target {
+                            Some(t) => (Some(t), true),
+                            None => (exp.or(Some(tt)), false),
+                        };
+                        e = x;
+                        continue;
+                    }
+                    let et = match target {
+                        Some(t) => self.expr_coerce(x, t),
+                        None => self.expr(x, exp.or(Some(tt))),
+                    };
+                    break self.join(x, tail, tt, et, target);
+                }
+            }
+        };
+        while let Some((x, tail, tt, target)) = pend.pop() {
+            self.t.ty[x.index()] = t;
+            t = self.join(x, tail, tt, t, target);
+        }
+        t
+    }
+
     fn join(&mut self, b: ExprId, a: Option<ExprId>, ta: TyId, tb: TyId, target: Option<TyId>) -> TyId {
         let p = self.s.p;
         if let Some(t) = target {
@@ -1764,35 +1790,58 @@ impl<'a> Ck<'a> {
             }
             _ => {
                 // (not an `as` target's hint: G34)
-                let ta = self.expr(a, exp.filter(|&t| Some(t) != self.cast_to));
-                let ta = self.deref_scalar(a, ta);
-                match super::bin_which(op, false) {
-                    Some(w) if self.overloadable(ta) => {
-                        // `a + b`: `<A as Add<B>>::Output`
-                        return match self.op_rhs(b, w, ta) {
-                            Ok(args) => args[1],
-                            Err(tb) => self.op_output(sp, op, w, ta, &[tb]),
-                        };
+                let hint = exp.filter(|&t| Some(t) != self.cast_to);
+                // G179: a left-deep chain (`x + y + z ..`, which the parser
+                // builds in a loop) is typed from its leftmost operand up, in
+                // a loop: a recursion per term was ~450 B of board stack each
+                let mut spine = Vec::new();
+                let mut x = a;
+                while let ExprKind::Binary(o, xa, xb) = self.ast[x].kind {
+                    if matches!(o, AB::And | AB::Or | AB::Eq | AB::Ne | AB::Lt | AB::Le | AB::Gt | AB::Ge) {
+                        break;
                     }
-                    _ => {}
+                    spine.push((x, o, xa, xb));
+                    x = xa;
                 }
-                if matches!(op, AB::Shl | AB::Shr) {
-                    let tb = self.expr(b, None);
-                    let tb = self.deref_scalar(b, tb);
-                    self.need_int(a, ta);
-                    self.need_int(b, tb);
-                    return ta;
+                let mut ta = self.expr(x, hint);
+                while let Some((x, o, xa, xb)) = spine.pop() {
+                    ta = self.arith(x, o, xa, xb, ta);
+                    self.t.ty[x.index()] = ta;
                 }
-                let tb = self.expr(b, Some(ta));
-                let tb = self.deref_scalar(b, tb);
-                if !self.unify(ta, tb) {
-                    self.op_err(sp, op, ta, tb);
-                    return ta;
-                }
-                self.arith_ok(sp, op, ta);
-                ta
+                self.arith(e, op, a, b, ta)
             }
         }
+    }
+
+    /// `a op b` for an arithmetic operator, `a` already typed (`ta`).
+    fn arith(&mut self, e: ExprId, op: AB, a: ExprId, b: ExprId, ta: TyId) -> TyId {
+        let sp = self.ast[e].sp;
+        let ta = self.deref_scalar(a, ta);
+        match super::bin_which(op, false) {
+            Some(w) if self.overloadable(ta) => {
+                // `a + b`: `<A as Add<B>>::Output`
+                return match self.op_rhs(b, w, ta) {
+                    Ok(args) => args[1],
+                    Err(tb) => self.op_output(sp, op, w, ta, &[tb]),
+                };
+            }
+            _ => {}
+        }
+        if matches!(op, AB::Shl | AB::Shr) {
+            let tb = self.expr(b, None);
+            let tb = self.deref_scalar(b, tb);
+            self.need_int(a, ta);
+            self.need_int(b, tb);
+            return ta;
+        }
+        let tb = self.expr(b, Some(ta));
+        let tb = self.deref_scalar(b, tb);
+        if !self.unify(ta, tb) {
+            self.op_err(sp, op, ta, tb);
+            return ta;
+        }
+        self.arith_ok(sp, op, ta);
+        ta
     }
 
     /// Whether an operator on `t` goes through its std::ops trait: an ADT,
