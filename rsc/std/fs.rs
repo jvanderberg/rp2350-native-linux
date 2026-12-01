@@ -1,10 +1,15 @@
 //! `std::fs` (docs/rsc-m6-plan.md 3.5.4): File and the whole-file
-//! helpers, over librsrt's open/read/write/close/unlink (3.5.1). A path is
+//! helpers, over librsrt's open/read/write/close/unlink (3.5.1); G170's
+//! directories over rs_mkdir, rs_rmdir, rs_opendir and rs_getdents. A path is
 //! an `AsPath` (`&str`, `String`, `&String`): rsc has no `Path` yet (it is
 //! a custom DST). A path with a NUL in it fails as rustc's does, before
 //! any system call.
 
-use super::intrinsics::{rs_close, rs_open, rs_read, rs_unlink, rs_write_fd};
+use super::ffi::OsString;
+use super::fmt;
+use super::intrinsics::{rs_close, rs_getdents, rs_mkdir, rs_open, rs_opendir, rs_read, rs_rmdir, rs_unlink, rs_write_fd};
+use super::iter::Iterator;
+use super::option::Option::{self, None, Some};
 use super::io::{self, os_result, Error, ErrorKind, Read, Write};
 use super::result::Result::{Err, Ok};
 use super::string::String;
@@ -75,8 +80,8 @@ impl<'a> AsBytes for &'a Vec<u8> {
     }
 }
 
-/// `p`, or rustc's error for a NUL in it.
-fn checked(p: &[u8]) -> io::Result<&[u8]> {
+/// `p`, or rustc's error for a NUL in it (env's set_var too).
+pub(crate) fn checked(p: &[u8]) -> io::Result<&[u8]> {
     let mut i = 0;
     while i < p.len() {
         if p[i] == 0 {
@@ -240,12 +245,134 @@ pub fn write<P: AsPath, C: AsBytes>(path: P, contents: C) -> io::Result<()> {
 }
 
 pub fn remove_file<P: AsPath>(path: P) -> io::Result<()> {
+    path_call(path.path_bytes(), 0)
+}
+
+/// G170: a new directory (std's mode, 0o777 less the umask).
+pub fn create_dir<P: AsPath>(path: P) -> io::Result<()> {
+    path_call(path.path_bytes(), 1)
+}
+
+/// G170: removes an empty directory.
+pub fn remove_dir<P: AsPath>(path: P) -> io::Result<()> {
+    path_call(path.path_bytes(), 2)
+}
+
+/// rs_unlink (0), rs_mkdir (1) or rs_rmdir (2) of a checked path.
+fn path_call(path: &[u8], op: u8) -> io::Result<()> {
+    let p = match checked(path) {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+    let (q, n) = (p as *const [u8] as *const u8, p.len());
+    let r = unsafe {
+        match op {
+            0 => rs_unlink(q, n),
+            1 => rs_mkdir(q, n, 0o777),
+            _ => rs_rmdir(q, n),
+        }
+    };
+    match os_result(r) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// G170: the entries of a directory, without `.` and `..`, in the order
+/// the file system gives them (as rustc's readdir).
+pub fn read_dir<P: AsPath>(path: P) -> io::Result<ReadDir> {
     let p = match checked(path.path_bytes()) {
         Ok(p) => p,
         Err(e) => return Err(e),
     };
-    match os_result(unsafe { rs_unlink(p as *const [u8] as *const u8, p.len()) }) {
-        Ok(_) => Ok(()),
+    match os_result(unsafe { rs_opendir(p as *const [u8] as *const u8, p.len()) }) {
+        Ok(fd) => {
+            let mut root = Vec::with_capacity(p.len());
+            root.extend_from_slice(p);
+            Ok(ReadDir { fd: fd as i32, buf: Vec::new(), pos: 0, root })
+        }
         Err(e) => Err(e),
+    }
+}
+
+/// read_dir's iterator: getdents64 records into a 512-byte buffer (one
+/// record is at most 280), read as they are used. An error ends it after
+/// the Err item, as rustc's. The directory is closed at the end or drop.
+pub struct ReadDir {
+    fd: i32,
+    buf: Vec<u8>,
+    pos: usize,
+    root: Vec<u8>,
+}
+
+impl Iterator for ReadDir {
+    type Item = io::Result<DirEntry>;
+    fn next(&mut self) -> Option<io::Result<DirEntry>> {
+        loop {
+            if self.pos == self.buf.len() {
+                if self.fd < 0 {
+                    return None;
+                }
+                self.buf.clear();
+                self.buf.reserve(512);
+                let r = unsafe { rs_getdents(self.fd, self.buf.as_mut_ptr(), 512) };
+                self.pos = 0;
+                if r <= 0 {
+                    rs_close(self.fd);
+                    self.fd = -1;
+                    if r < 0 {
+                        return Some(Err(Error::from_raw_os_error(-r)));
+                    }
+                    return None;
+                }
+                unsafe { self.buf.set_len(r as usize) };
+            }
+            let b = &self.buf.as_slice()[self.pos..];
+            let mut n = 19;
+            while b[n] != 0 {
+                n += 1;
+            }
+            self.pos += b[16] as usize | (b[17] as usize) << 8;
+            let name = &b[19..n];
+            if name == b"." || name == b".." {
+                continue;
+            }
+            // rustc's root.join(name): a `/` unless the root ends in one
+            let mut path = Vec::with_capacity(self.root.len() + 1 + name.len());
+            path.extend_from_slice(&self.root);
+            if self.root.last() != Some(&b'/') {
+                path.push(b'/');
+            }
+            let at = path.len();
+            path.extend_from_slice(name);
+            return Some(Ok(DirEntry { path: OsString::__from_vec(path), name_at: at }));
+        }
+    }
+}
+
+impl Drop for ReadDir {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            rs_close(self.fd);
+        }
+    }
+}
+
+/// One of read_dir's entries: its path (the root joined with the name;
+/// rsc has no PathBuf, so no `path()`), `file_name`, and rustc's Debug.
+pub struct DirEntry {
+    path: OsString,
+    name_at: usize,
+}
+
+impl DirEntry {
+    pub fn file_name(&self) -> OsString {
+        OsString::__from_bytes(&self.path.__bytes()[self.name_at..])
+    }
+}
+
+impl fmt::Debug for DirEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("DirEntry").field(&self.path).finish()
     }
 }

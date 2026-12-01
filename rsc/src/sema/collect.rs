@@ -832,12 +832,13 @@ impl Sema {
             let tc = tc_decls.contains(&pf.f) || tc_impl.contains(&pf.f) || !pf.decl && self.word_attr(ast, ast[pf.it].attrs, b"track_caller");
             let il = pf.il.map(|i| &impl_lts[i as usize]);
             self.fn_header(ast, &mut pf, il);
-            if matches!(self.fninfo[pf.f.0 as usize].src, FnSrc::Extern) {
+            // (G226: an `extern "C" fn` definition too: with scalars only,
+            // rsc's own convention is AAPCS's, so it is an ordinary fn)
+            let c_def = matches!(ast[pf.it].kind, ItemKind::Fn(d) if ast[d].quals.abi.is_some());
+            if c_def || matches!(self.fninfo[pf.f.0 as usize].src, FnSrc::Extern) {
                 // 3.8: scalars and raw pointers only
                 let fd = self.tcx.func(pf.f);
-                let unit = self.p.unit;
-                let scalar = |t: TyId| t == unit || matches!(self.tcx.kind(t), TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::RawPtr(..) | TyKind::Never);
-                if fd.generics > 0 || !fd.params.iter().chain([&fd.ret]).all(|&t| scalar(t)) {
+                if fd.generics > 0 || !fd.params.iter().chain([&fd.ret]).all(|&t| self.c_scalar(t)) {
                     let f = self.fninfo[pf.f.0 as usize].file;
                     self.unsupported(f, ast[pf.it].sp, "an `extern` fn whose parameters or result aren't scalars or raw pointers");
                 }
@@ -1383,6 +1384,12 @@ impl Sema {
     /// `Peekable<I>`'s `I::Item`) after the `args` written, each the
     /// projection: a parameter's bound's in `scope`, an impl's for a known
     /// type, else a fresh variable (unit outside a body).
+    /// 3.8: a type an `extern "C"` signature may have (scalars and raw
+    /// pointers; G226: fn pointers, a word, a C one's by `c_scalar` too).
+    fn c_scalar(&self, t: TyId) -> bool {
+        t == self.p.unit || matches!(self.tcx.kind(t), TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::RawPtr(..) | TyKind::FnPtr(..) | TyKind::Never)
+    }
+
     pub fn adt_hidden(&mut self, a: AdtId, args: &mut Vec<TyId>, scope: ScopeId, mut inf: Option<&mut Infer>) {
         let (n, g) = (self.adtinfo[a.0 as usize].params as usize, self.tcx.adts[a.0 as usize].generics as usize);
         if g <= n || args.len() != n {
@@ -2637,7 +2644,7 @@ impl Sema {
         if decl.quals.is_unsafe {
             self.unsafe_fns.insert(f);
         }
-        if decl.quals.abi.is_some() || decl.variadic {
+        if decl.quals.abi.is_some_and(|a| a != sym::C) || decl.variadic {
             self.unsupported(file, item.sp, "an `extern` function");
         }
         if decl.body.is_none() && !pf.decl {
@@ -2905,7 +2912,9 @@ impl Sema {
                 if ft.hr.len > 0 {
                     self.unsupported(file, ty.sp, "a higher-ranked `for<'a>` type");
                 }
-                if ft.abi.is_some() || ft.variadic {
+                // (G226: `extern "C" fn(i32)` of scalars: rsc's own fn
+                // pointer, the conventions agreeing there)
+                if ft.abi.is_some_and(|a| a != sym::C) || ft.variadic {
                     self.unsupported(file, ty.sp, "an `extern` fn pointer type");
                 }
                 let ps: Vec<ast::TyId> = ast.list(ft.params).to_vec();
@@ -2917,6 +2926,9 @@ impl Sema {
                     Some(r) => self.resolve_ty(ast, r, scope, self_ty, file, inf),
                     None => self.p.unit,
                 };
+                if ft.abi.is_some() && !out.iter().chain([&r]).all(|&t| self.c_scalar(t)) {
+                    self.unsupported(file, ty.sp, "an `extern` fn pointer type whose parameters or result aren't scalars or raw pointers");
+                }
                 self.ty(TyKind::FnPtr(out, r))
             }
             ast::TyKind::Path(p) => {

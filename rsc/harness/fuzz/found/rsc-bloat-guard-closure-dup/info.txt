@@ -1,4 +1,4 @@
-class: rsc-bloat
+class: rsc-bloat (G221: ~/.cache/rsc-share/fuzz-bloat)
 signature: fn rs.fN over 6x its source
 seed: 6161481 --size 1.0 --m5 --drop 1 --clone --eq --ord --heap --conv --m6 (gen.py of 4181d5a)
 detail: rs.f0: 20778 bytes of code, 1606 of source (12.9x); 0.0 s, largest fn rs.f0 20 KiB, 2 KiB of source

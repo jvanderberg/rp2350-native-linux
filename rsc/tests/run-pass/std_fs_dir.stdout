@@ -1,0 +1,18 @@
+one
+two
+ok
+err 17 AlreadyExists
+err 2 NotFound
+0
+["a", "b", "sub"]
+["DirEntry(\"std_fs_dir.d/a\")", "DirEntry(\"std_fs_dir.d/b\")", "DirEntry(\"std_fs_dir.d/sub\")"]
+DirEntry(
+    "std_fs_dir.d/a",
+)
+err 2 NotFound
+err 20 NotADirectory
+err InvalidInput
+err DirectoryNotEmpty
+ok
+ok
+err 2 NotFound

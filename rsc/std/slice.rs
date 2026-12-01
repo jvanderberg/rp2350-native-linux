@@ -5,6 +5,7 @@
 
 use super::intrinsics::{align_of, panic_bounds, ptr_add, ptr_read, ptr_write, rs_alloc, rs_dealloc, size_of, slice_from_raw_parts, slice_from_raw_parts_mut};
 use super::clone::Clone;
+use super::fmt;
 use super::iter::{DoubleEndedIterator, ExactSizeIterator, IntoIterator, Iterator};
 use super::option::Option::{self, None, Some};
 use super::result::Result::{self, Err, Ok};
@@ -227,6 +228,18 @@ pub trait SliceExt<T> {
     }
 
     #[track_caller]
+    /// G224: core's Split (the items between matches; a match at an end
+    /// gives an empty one), RSplit (the same from the back) and SplitN
+    /// (at most n, the last the rest).
+    fn split<F: FnMut(&T) -> bool>(&self, pred: F) -> Split<'_, T, F> {
+        Split { v: self.__rsc_s(), pred, finished: false }
+    }
+    fn rsplit<F: FnMut(&T) -> bool>(&self, pred: F) -> RSplit<'_, T, F> {
+        RSplit { inner: Split { v: self.__rsc_s(), pred, finished: false } }
+    }
+    fn splitn<F: FnMut(&T) -> bool>(&self, n: usize, pred: F) -> SplitN<'_, T, F> {
+        SplitN { inner: Split { v: self.__rsc_s(), pred, finished: false }, count: n }
+    }
     fn windows(&self, size: usize) -> Windows<'_, T> {
         let s = self.__rsc_s();
         if size == 0 {
@@ -1025,6 +1038,141 @@ impl<'a, T> DoubleEndedIterator for RChunks<'a, T> {
 }
 
 impl<'a, T> ExactSizeIterator for RChunks<'a, T> {}
+
+/// G224: `<[T]>::split`'s, as core's.
+pub struct Split<'a, T, P> {
+    v: &'a [T],
+    pred: P,
+    finished: bool,
+}
+
+impl<'a, T, P: FnMut(&T) -> bool> Split<'a, T, P> {
+    fn finish(&mut self) -> Option<&'a [T]> {
+        if self.finished {
+            return None;
+        }
+        self.finished = true;
+        Some(self.v)
+    }
+}
+
+impl<'a, T: fmt::Debug, P> fmt::Debug for Split<'a, T, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Split").field("v", &self.v).field("finished", &self.finished).finish()
+    }
+}
+
+impl<'a, T, P: Clone> Clone for Split<'a, T, P> {
+    fn clone(&self) -> Split<'a, T, P> {
+        Split { v: self.v, pred: self.pred.clone(), finished: self.finished }
+    }
+}
+
+impl<'a, T, P: FnMut(&T) -> bool> Iterator for Split<'a, T, P> {
+    type Item = &'a [T];
+    fn next(&mut self) -> Option<&'a [T]> {
+        if self.finished {
+            return None;
+        }
+        let v = self.v;
+        let mut i = 0;
+        while i < v.len() {
+            if (self.pred)(&v[i]) {
+                self.v = &v[i + 1..];
+                return Some(&v[..i]);
+            }
+            i += 1;
+        }
+        self.finish()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.finished { (0, Some(0)) } else { (1, Some(self.v.len() + 1)) }
+    }
+}
+
+impl<'a, T, P: FnMut(&T) -> bool> DoubleEndedIterator for Split<'a, T, P> {
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        if self.finished {
+            return None;
+        }
+        let v = self.v;
+        let mut i = v.len();
+        while i > 0 {
+            i -= 1;
+            if (self.pred)(&v[i]) {
+                self.v = &v[..i];
+                return Some(&v[i + 1..]);
+            }
+        }
+        self.finish()
+    }
+}
+
+/// G224: `<[T]>::rsplit`'s (core's: Split from the back).
+pub struct RSplit<'a, T, P> {
+    inner: Split<'a, T, P>,
+}
+
+impl<'a, T: fmt::Debug, P> fmt::Debug for RSplit<'a, T, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RSplit").field("inner", &self.inner).finish()
+    }
+}
+
+impl<'a, T, P: FnMut(&T) -> bool> Iterator for RSplit<'a, T, P> {
+    type Item = &'a [T];
+    fn next(&mut self) -> Option<&'a [T]> {
+        self.inner.next_back()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<'a, T, P: FnMut(&T) -> bool> DoubleEndedIterator for RSplit<'a, T, P> {
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        self.inner.next()
+    }
+}
+
+/// G224: `<[T]>::splitn`'s (core's GenericSplitN: the n-th item is the
+/// rest, unsplit).
+pub struct SplitN<'a, T, P> {
+    inner: Split<'a, T, P>,
+    count: usize,
+}
+
+impl<'a, T: fmt::Debug, P> fmt::Debug for SplitN<'a, T, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SplitN").field("inner", &self.inner).field("count", &self.count).finish()
+    }
+}
+
+impl<'a, T, P: FnMut(&T) -> bool> Iterator for SplitN<'a, T, P> {
+    type Item = &'a [T];
+    fn next(&mut self) -> Option<&'a [T]> {
+        match self.count {
+            0 => None,
+            1 => {
+                self.count = 0;
+                self.inner.finish()
+            }
+            _ => {
+                self.count -= 1;
+                self.inner.next()
+            }
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (lower, upper) = self.inner.size_hint();
+        let count = self.count;
+        let upper = match upper {
+            Some(u) => Some(if u < count { u } else { count }),
+            None => None,
+        };
+        (if lower < count { lower } else { count }, upper)
+    }
+}
 
 /// `<[T]>::windows`'s.
 pub struct Windows<'a, T> {
