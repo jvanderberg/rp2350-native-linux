@@ -274,10 +274,49 @@ pub trait Iterator {
         Inspect { iter: self, f }
     }
 
-    // G32: unzip is left out: rsc doesn't use a method's
-    // `where Self: Iterator<Item = (A, B)>` for Self::Item (E0308), nor
-    // a call through a free fn with that bound (E0282).
+    /// G138: core's: each item into the first B when `f` is true of it,
+    /// else the second (`extend_one`), in order, through fold.
+    fn partition<B, F>(self, f: F) -> (B, B)
+    where
+        Self: Sized,
+        B: Default + Extend<Self::Item>,
+        F: FnMut(&Self::Item) -> bool,
+    {
+        let mut f = f;
+        let mut left: B = Default::default();
+        let mut right: B = Default::default();
+        self.fold((), |_: (), x: Self::Item| {
+            if f(&x) {
+                left.extend_one(x);
+            } else {
+                right.extend_one(x);
+            }
+        });
+        (left, right)
+    }
 
+    /// G138 (G32's bound, 446d122c): core's, as its `(A, B)` Extend does
+    /// it (room for the lower bound in each, then `extend_one` each
+    /// half, through fold), without that impl.
+    fn unzip<A, B, FromA, FromB>(self) -> (FromA, FromB)
+    where
+        FromA: Default + Extend<A>,
+        FromB: Default + Extend<B>,
+        Self: Sized + Iterator<Item = (A, B)>,
+    {
+        let mut a: FromA = Default::default();
+        let mut b: FromB = Default::default();
+        let (lower, _) = self.size_hint();
+        if lower > 0 {
+            a.extend_reserve(lower);
+            b.extend_reserve(lower);
+        }
+        self.fold((), |_: (), (x, y): (A, B)| {
+            a.extend_one(x);
+            b.extend_one(y);
+        });
+        (a, b)
+    }
 
     fn fold<B, F: FnMut(B, Self::Item) -> B>(self, init: B, f: F) -> B
     where
@@ -386,6 +425,7 @@ pub trait Iterator {
             Result::Ok(_) => None,
         }
     }
+
 
     /// The last of the greatest keys; `f` once per item, in order.
     fn max_by_key<B: Ord, F: FnMut(&Self::Item) -> B>(self, f: F) -> Option<Self::Item>

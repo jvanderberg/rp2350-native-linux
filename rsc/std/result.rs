@@ -30,6 +30,22 @@ impl<T, E> Result<T, E> {
         !self.is_ok()
     }
 
+    /// G164: core's (stable 1.70).
+    pub fn is_ok_and<F: FnOnce(T) -> bool>(self, f: F) -> bool {
+        match self {
+            Ok(x) => f(x),
+            Err(_) => false,
+        }
+    }
+
+    /// G164: core's (stable 1.70).
+    pub fn is_err_and<F: FnOnce(E) -> bool>(self, f: F) -> bool {
+        match self {
+            Ok(_) => false,
+            Err(e) => f(e),
+        }
+    }
+
     pub fn ok(self) -> Option<T> {
         match self {
             Ok(x) => Some(x),

@@ -49,6 +49,10 @@ pub mod hash;
 pub mod io;
 #[path = "../iter.rs"]
 pub mod iter;
+// (`marker.rs` is rsc-only: rustc rejects its PhantomData, E0392.)
+pub mod marker {
+    pub use core::marker::PhantomData;
+}
 #[path = "../mem.rs"]
 pub mod mem;
 #[path = "../num.rs"]
