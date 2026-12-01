@@ -474,6 +474,30 @@ int32_t rs_unlink(const uint8_t *path, size_t len);
  * changes); -1 when unset (not an error, so not -errno), as for a name
  * that is empty or holds '=' or a NUL. r0 name, r1 len, r2 out */
 intptr_t rs_getenv(const uint8_t *name, size_t len, const uint8_t **out);
+/* std::env::set_var (env.c): 0, or -EINVAL for a key that is empty or
+ * holds '=' or a NUL, or a value with a NUL (std panics on those first).
+ * r0 key, r1 klen, r2 value, r3 vlen */
+int32_t rs_setenv(const uint8_t *k, size_t klen, const uint8_t *v, size_t vlen);
+/* std::env::remove_var (env.c): 0, -EINVAL as rs_setenv. r0 key, r1 klen */
+int32_t rs_unsetenv(const uint8_t *k, size_t klen);
+/* fs::create_dir: 0. r0 path, r1 len, r2 mode (0777 for std's) */
+int32_t rs_mkdir(const uint8_t *path, size_t len, uint32_t mode);
+/* fs::remove_dir: 0. r0 path, r1 len */
+int32_t rs_rmdir(const uint8_t *path, size_t len);
+/* fs::read_dir: a directory fd (O_RDONLY | O_DIRECTORY | O_CLOEXEC), for
+ * rs_getdents, closed by rs_close. r0 path, r1 len */
+int32_t rs_opendir(const uint8_t *path, size_t len);
+/* getdents64 into buf: the bytes of whole records (u64 ino, i64 off, u16
+ * reclen, u8 type, the name NUL-terminated, each padded to 8), 0 at the
+ * end, -EINVAL when one record doesn't fit. "." and ".." are among them.
+ * r0 fd, r1 buf, r2 cap */
+int32_t rs_getdents(int32_t fd, uint8_t *buf, size_t cap);
+/* readlink(2): the target's length (not NUL-terminated; truncated to cap).
+ * r0 path, r1 len, r2 out, r3 cap */
+int32_t rs_readlink(const uint8_t *path, size_t len, uint8_t *out, size_t cap);
+/* fcntl(2) with an int argument (F_GETFL: 3): its result. r0 fd, r1 cmd,
+ * r2 arg */
+int32_t rs_fcntl(int32_t fd, int32_t cmd, int32_t arg);
 /* BufRead::fill_buf for stdin: the buffered bytes (*len of them), read
  * into the buffer (4 KiB) when it is empty; *len 0 at EOF (and when stdin
  * is closed). An error gives NULL with the errno in *len. r0 len */
