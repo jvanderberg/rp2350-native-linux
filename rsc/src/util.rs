@@ -105,6 +105,61 @@ impl IdMap {
     }
 }
 
+/// A Vec in pages of `P` (each its own allocation): growing never copies
+/// and leaves no hole, and the slack is under one page. A big Vec that
+/// doubles copies itself (no mremap on the board) and its old block is a
+/// hole below the new one, which the ATRANS block's size counts (G198:
+/// std_btree needed 2.5 MiB of block for 1.5 MiB of heap).
+#[derive(Clone, Debug)]
+pub struct Paged<T, const P: usize> {
+    pages: Vec<Vec<T>>,
+    n: usize,
+}
+
+impl<T, const P: usize> Default for Paged<T, P> {
+    fn default() -> Self {
+        Paged { pages: Vec::new(), n: 0 }
+    }
+}
+
+impl<T, const P: usize> Paged<T, P> {
+    pub fn len(&self) -> usize {
+        self.n
+    }
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+    pub fn push(&mut self, x: T) {
+        if self.n % P == 0 {
+            self.pages.push(Vec::with_capacity(P));
+        }
+        self.pages[self.n / P].push(x);
+        self.n += 1;
+    }
+    pub fn get(&self, i: usize) -> Option<&T> {
+        self.pages.get(i / P).and_then(|p| p.get(i % P))
+    }
+    pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {
+        self.pages.get_mut(i / P).and_then(|p| p.get_mut(i % P))
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.pages.iter().flatten()
+    }
+}
+
+impl<T, const P: usize> core::ops::Index<usize> for Paged<T, P> {
+    type Output = T;
+    fn index(&self, i: usize) -> &T {
+        &self.pages[i / P][i % P]
+    }
+}
+
+impl<T, const P: usize> core::ops::IndexMut<usize> for Paged<T, P> {
+    fn index_mut(&mut self, i: usize) -> &mut T {
+        &mut self.pages[i / P][i % P]
+    }
+}
+
 /// Values for ids `0..n`, each made on first use and kept: a library's
 /// fns and FnInfos (std has ~2,700; a compile decodes a few dozen to a few
 /// hundred). Sparse: an [`IdMap`] from the id to its box, not a slot per

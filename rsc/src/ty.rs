@@ -521,7 +521,10 @@ pub fn sym_hash(s: &[u8]) -> u32 {
 #[derive(Clone, Default)]
 pub struct Fns {
     lib: crate::util::LazySlots<FnDef>,
-    own: Vec<FnDef>,
+    /// In pages of 28: 4032 B on the board (an FnDef is 144), one page of
+    /// its allocator's. A doubling Vec held both copies while it grew
+    /// (std_btree: 72 -> 144 KB, mapped above the block's top).
+    own: crate::util::Paged<FnDef, 28>,
     src: Option<alloc::rc::Rc<dyn LazyFns>>,
 }
 
@@ -658,44 +661,11 @@ impl core::ops::Index<usize> for Datas {
     }
 }
 
-/// `Tcx::tys`: the kinds by TyId, in pages of TY_PAGE (T1 cut 4b): no
-/// doubling slack, and growing never copies (one Vec had 4096 slots for
-/// real_traits_math's types, 80 KB on the board, and held both copies
-/// while it grew).
-#[derive(Clone, Debug, Default)]
-pub struct TyStore {
-    pages: Vec<Vec<TyKind>>,
-    n: usize,
-}
-
-/// 64 kinds: 1280 B on the board, one of its allocator's small blocks.
-const TY_PAGE: usize = 64;
-
-impl TyStore {
-    pub fn len(&self) -> usize {
-        self.n
-    }
-    pub fn is_empty(&self) -> bool {
-        self.n == 0
-    }
-    pub fn push(&mut self, k: TyKind) {
-        if self.n % TY_PAGE == 0 {
-            self.pages.push(Vec::with_capacity(TY_PAGE));
-        }
-        self.pages[self.n / TY_PAGE].push(k);
-        self.n += 1;
-    }
-    pub fn iter(&self) -> impl Iterator<Item = &TyKind> {
-        self.pages.iter().flatten()
-    }
-}
-
-impl core::ops::Index<usize> for TyStore {
-    type Output = TyKind;
-    fn index(&self, i: usize) -> &TyKind {
-        &self.pages[i / TY_PAGE][i % TY_PAGE]
-    }
-}
+/// `Tcx::tys`: the kinds by TyId, in pages of 64 (T1 cut 4b: 1280 B on
+/// the board, one of its allocator's small blocks): no doubling slack, and
+/// growing never copies (one Vec had 4096 slots for real_traits_math's
+/// types, 80 KB on the board, and held both copies while it grew).
+pub type TyStore = crate::util::Paged<TyKind, 64>;
 
 /// The crate's tables. Built by semantic analysis; read by everything after.
 #[derive(Clone, Debug, Default)]
