@@ -3016,4 +3016,7 @@ fn clone_pending_closure() {
     assert!(codes(ok).is_empty(), "{:?}", codes(ok));
     let bad = "fn main() { let v = [1u8, 2]; let mut n = 0u32; let it = v.iter().map(|x| { n += 1; *x }); let _ = it.clone(); }";
     assert!(codes(bad).first().is_some_and(|c| c == "E0277"), "{:?}", codes(bad));
+    // (G217: captures Clone, not Copy: Clone too)
+    let ok = "fn main() { let s = String::from(\"a\"); let f = move || s.len(); let g = f.clone(); let _ = f() + g(); let v = [1usize]; let w = vec![2usize]; let _ = v.iter().map(move |x| x + w[0]).clone(); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
 }
