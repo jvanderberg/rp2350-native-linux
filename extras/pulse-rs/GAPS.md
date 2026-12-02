@@ -43,12 +43,12 @@ features that landed recently:
 
 - **Mac, rustc:** `test/run.sh` (C pulse from `test/cref.sh` against
   pulse-rs): byte-identical output in all three cases (one core 100x32,
-  344,246 bytes; four cores 100x32, 352,782; four cores 80x24, 250,747).
+  317,575 bytes; four cores 100x32, 325,461; four cores 80x24, 232,404).
   `test/sigtest.py`: SIGTERM gives exit 0 and a restored terminal, as C.
 - **Mac, rsc under armrun:** rsc-host's build and a rustc build for
   armv7-unknown-linux-musleabi, both run under armrun with pipes
   (`drive.py --pipe`; armrun has no terminal ioctls and no statfs64,
-  syscall 266): byte-identical (326,640 bytes).
+  syscall 266): byte-identical (326,640 bytes, with the earlier fixed-step drive.py).
 - **Board:** `test/board.sh pulse-c pulse` (C pulse from `test/cref.sh`
   built there with tcc, against pulse-rs built there by rsc), the same
   three cases, each in three sessions (the board is too slow to fit every
@@ -75,7 +75,7 @@ short of the rule's 1712 + 200, and the user said to go ahead):
 | | rsc, pulse-rs | tcc, C pulse |
 |---|---|---|
 | time | 17.7 s (analysis 8.5 s, borrowck 1.5 s, codegen 4.7 s, link 2.5 s) | 4.4 s (three files, then link; cref.sh) |
-| peak memory | 2376 KiB (heap 1292 KiB), as armrun said | about 1.2 MB per file |
+| peak memory | 2376 KiB (heap 1292 KiB), as armrun said | not measured |
 | functions | 457 | |
 | own code | 44,486 bytes text | |
 | binary | 96,837 bytes | 58,280 (the stock build; 79,390 with cref.sh's redirect) |
