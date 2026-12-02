@@ -72,4 +72,4 @@ The fuzzer generates programs and minimizes differences from rustc. The coverage
 
 ## Working on rsc
 
-The contributor guide covers ownership, compiler interfaces, runtime layout, and development conventions. [CONTRIBUTING.md](CONTRIBUTING.md)
+The contributor guide covers the source layout, interfaces between the passes, install layout, conventions, and known differences from rustc. [CONTRIBUTING.md](CONTRIBUTING.md)
