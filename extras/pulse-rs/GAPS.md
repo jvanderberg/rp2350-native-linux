@@ -14,6 +14,15 @@ wrote the same bytes as C pulse and as rustc's build (below).
 
 Each spot carries a `// rsc gap G<n>:` comment.
 
+Two more are in armrun (`rsc/harness/armrun`), the runner for rsc's
+program tests, and keep pulse from running there as it does on the
+board. The port itself needs no workaround; the test does:
+
+| Item | Owner | Gap | Effect | Workaround |
+|---|---|---|---|---|
+| G258 | C | statvfs fails: statfs64 (syscall 266) is unsupported | the disk panel shows "0% of 0B" | none |
+| G259 | C | tcgetattr/tcsetattr fail on a tty (TCGETS gives ENOSYS, TCSETS ENOTTY) | pulse takes its piped-input path: O_NONBLOCK on stdin, the same pty as stdout, so frames are cut | `drive.py --pipe`: stdin and stdout as pipes, size from $COLUMNS/$LINES, no resize steps |
+
 ## What the workarounds cost
 
 Very little: 8 more lines, no new functions. `rotate_left(1)` moves each
@@ -47,8 +56,7 @@ features that landed recently:
   `test/sigtest.py`: SIGTERM gives exit 0 and a restored terminal, as C.
 - **Mac, rsc under armrun:** rsc-host's build and a rustc build for
   armv7-unknown-linux-musleabi, both run under armrun with pipes
-  (`drive.py --pipe`; armrun has no terminal ioctls and no statfs64,
-  syscall 266): byte-identical (326,640 bytes, with the earlier fixed-step drive.py).
+  (`drive.py --pipe`, for G258 and G259): byte-identical (326,640 bytes, with the earlier fixed-step drive.py).
 - **Board:** `test/board.sh pulse-c pulse` (C pulse from `test/cref.sh`
   built there with tcc, against pulse-rs built there by rsc), the same
   three cases, each in three sessions (the board is too slow to fit every
