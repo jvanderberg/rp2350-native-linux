@@ -1,0 +1,11 @@
+isatty: 1
+tcgetattr: 0
+cooked: canonical true, echo true, isig true, icrnl true, opost true, cs8 true, VMIN 1, VTIME 0
+VINTR 3, VEOF 4
+tcsetattr raw: 0
+raw: canonical false, echo false, isig false, icrnl false, opost false, cs8 true, VMIN 0, VTIME 5
+tcsetattr restore: 0
+restored: canonical true, echo true, isig true, icrnl true, opost true, cs8 true, VMIN 1, VTIME 0
+/dev/null: -1 Some(25)
+tcsetattr raw again: 0
+after: canonical true, echo true
