@@ -98,6 +98,8 @@ struct Lts<'n> {
     self_slots: &'n [u32],
     /// the impl's associated types as written (ImplLts::assoc)
     assoc: &'n [(Sym, ast::TyId)],
+    /// where the types' paths resolve (a type alias's arguments)
+    scope: Option<ScopeId>,
 }
 
 pub fn mutbl(m: Mutability) -> Mutbl {
@@ -3184,7 +3186,7 @@ impl Sema {
         let mut names = Vec::new();
         let bounds = self.lt_params(ast, g, &mut names, file);
         let tbounds = self.type_outlives(ast, g, &names, sc, file);
-        let mut cx = Lts { names: &names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Input, self_slots: &[], assoc: &[] };
+        let mut cx = Lts { names: &names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Input, self_slots: &[], assoc: &[], scope: Some(sc) };
         if let Some(a) = ast_self {
             self.lt_walk(ast, a, self_ty, &mut cx, file);
         }
@@ -3249,7 +3251,7 @@ impl Sema {
         }
         let self_slots: &[u32] = il.map(|i| &i.self_slots[..]).unwrap_or(&[]);
         let assoc = il.map_or(&[][..], |i| &i.assoc[..]);
-        let mut cx = Lts { names: &names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Input, self_slots, assoc };
+        let mut cx = Lts { names: &names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Input, self_slots, assoc, scope: Some(fsc) };
         // `self` and `Self` carry the impl's lifetimes, which (as in rustc)
         // are not candidates for an elided output lifetime; `&self`'s is
         let mut self_lt: Option<u32> = None;
@@ -3371,7 +3373,7 @@ impl Sema {
         for v in fields {
             let mut vs = Vec::new();
             for &(at, t) in v {
-                let mut cx = Lts { names: &names, count, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Field, self_slots: &[], assoc: &[] };
+                let mut cx = Lts { names: &names, count, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Field, self_slots: &[], assoc: &[], scope: None };
                 self.lt_walk(ast, at, t, &mut cx, file);
                 vs.push(cx.refs);
             }
@@ -3406,7 +3408,7 @@ impl Sema {
             Some(b) => (&b.names, &b.self_slots),
             None => (&[], &[]),
         };
-        let mut cx = Lts { names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Ascribe, self_slots: ss, assoc: &[] };
+        let mut cx = Lts { names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Ascribe, self_slots: ss, assoc: &[], scope: None };
         self.lt_walk(ast, t, ty, &mut cx, file);
         let refs = cx.refs;
         self.fninfo[f.0 as usize].lts = lts;
@@ -3436,7 +3438,7 @@ impl Sema {
             Some(b) => (&b.names, &b.self_slots),
             None => (&[], &[]),
         };
-        let mut cx = Lts { names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Ascribe, self_slots: ss, assoc: &[] };
+        let mut cx = Lts { names, count: names.len() as u32, refs: Vec::new(), inputs: Vec::new(), mode: LtMode::Ascribe, self_slots: ss, assoc: &[], scope: None };
         self.lt_seg(ast, s, a, args, &mut cx, file, s.sp);
         let refs = cx.refs;
         self.fninfo[f.0 as usize].lts = lts;
@@ -3618,11 +3620,67 @@ impl Sema {
                 return self.lt_walk(ast, t, ty, cx, file);
             }
         }
+        if self.lt_alias_path(ast, p, last, ty, cx, file, sp) {
+            return;
+        }
         let (a, args) = match self.kind(ty) {
             TyKind::Adt(a, args) => (*a, args.clone()),
             _ => return self.lt_fill(ty, cx, file, sp),
         };
         self.lt_seg(ast, last, a, args, cx, file, sp);
+    }
+
+    /// G255: path `p` (written `last`) a type alias with arguments
+    /// (`io::Result<H<'a, T>>`): the slots of `ty`, its expansion, from
+    /// them. False if it is not one.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn lt_alias_path(&mut self, ast: &Ast, p: PathId, last: ast::PathSeg, ty: TyId, cx: &mut Lts, file: FileId, sp: Sp) -> bool {
+        let (Some(sc), Some(ga)) = (cx.scope, last.args) else { return false };
+        let (GenericArgs::Angle(l), Some(Def::TyAlias(t))) = (ast[ga], self.resolve_path(ast, p, sc, Ns::Type, None, file, false)) else { return false };
+        let mut tys = Vec::new();
+        for g in ast.list(l) {
+            if let GenericArg::Type(x) = *g {
+                tys.push(x);
+            }
+        }
+        let t = self.alias_ty(ast, t);
+        self.lt_alias(ast, &tys, t, ty, cx, file, sp);
+        true
+    }
+
+    /// G255: the slots of `ty`, type alias target `t` (its parameters
+    /// `Param(i)`) at the arguments written `tys`: theirs where `t` has a
+    /// parameter, elided elsewhere.
+    #[allow(clippy::too_many_arguments)]
+    fn lt_alias(&mut self, ast: &Ast, tys: &[ast::TyId], t: TyId, ty: TyId, cx: &mut Lts, file: FileId, sp: Sp) {
+        if let &TyKind::Param(i) = self.kind(t) {
+            if let Some(&x) = tys.get(i as usize) {
+                return self.lt_walk(ast, x, ty, cx, file);
+            }
+        }
+        // (the same constructor at `ty`: the alias's arguments put in)
+        let args = |k: &TyKind| match k {
+            TyKind::Adt(_, xs) | TyKind::Tuple(xs) => xs.len(),
+            _ => usize::MAX,
+        };
+        let n = args(self.kind(t));
+        if n == usize::MAX || n != args(self.kind(ty)) {
+            return self.lt_fill(ty, cx, file, sp);
+        }
+        if let &TyKind::Adt(a, _) = self.kind(ty) {
+            for _ in 0..self.adtinfo[a.0 as usize].lifetimes {
+                self.lt_slot(cx, None, file, sp);
+            }
+        }
+        for i in 0..n {
+            let at = |k: &TyKind| match k {
+                TyKind::Adt(_, xs) | TyKind::Tuple(xs) => xs[i],
+                _ => TyId(0),
+            };
+            let (x, y) = (at(self.kind(t)), at(self.kind(ty)));
+            self.lt_alias(ast, tys, x, y, cx, file, sp);
+        }
     }
 
     /// The region slots of ADT `a` at `args`, from the generic arguments
