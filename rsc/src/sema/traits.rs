@@ -956,7 +956,8 @@ impl Sema {
     pub fn dispatchable(&self, tr: u32, i: u32) -> bool {
         match self.traits[tr as usize].items.get(i as usize) {
             Some(it) => !it.sized && matches!(it.self_kind, SelfKind::Ref | SelfKind::RefMut | SelfKind::Boxed),
-            None => self.fn_kind(tr) != Some(crate::ty::ClosureKind::FnOnce),
+            // (G243: FnOnce's too, through a `Box<dyn FnOnce>`)
+            None => true,
         }
     }
 
