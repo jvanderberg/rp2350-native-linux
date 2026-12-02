@@ -159,6 +159,13 @@ impl B<'_> {
             }
         };
         let env = match k {
+            // G243: `b(..)` of a `Box<dyn FnOnce>`: the Box itself, moved
+            // (FnOnce's slot takes it, as `self: Box<Self>`)
+            ClosureKind::FnOnce if matches!(self.s.tcx.kind(ft), TyKind::Dyn(..)) && place.proj.last() == Some(&Proj::Deref) => {
+                let bp = Place { local: place.local, proj: place.proj[..place.proj.len() - 1].to_vec() };
+                let bt = self.place_ty(&bp);
+                self.use_place(bp, bt)
+            }
             ClosureKind::FnOnce => self.use_place(place, ft),
             _ => {
                 let (m, bk) = if k == ClosureKind::Fn { (Mutbl::Not, BorrowKind::Shared) } else { (Mutbl::Mut, BorrowKind::TwoPhaseMut) };
@@ -506,11 +513,14 @@ fn captures(s: &mut Sema, b: &mut Body, roots: &[(VarId, Local, u32)], ct: &Clos
 /// `rs.closure_once.N`, the FnOnce shim of an Fn or FnMut closure type
 /// `ct` (4.4): `fn(C, A1, .., An) -> O { body(&mut _1 or &_1, args..);
 /// drop(_1) }`.
+/// G243: of `Box<C>` too (`ct` a Box): FnOnce's vtable slot for closure
+/// type C in a `dyn FnOnce`, its receiver the `Box<dyn FnOnce>` (as G139's
+/// `self: Box<Self>`), the closure moved out or borrowed, the box freed.
 pub fn once_shim(s: &mut Sema, ct: TyId) -> FnId {
     if let Some(f) = super::fmt::cached(s, FnSrc::ClosureOnce(ct)) {
         return f;
     }
-    let TyKind::Closure(c, pa) = s.tcx.kind(ct).clone() else { unreachable!() };
+    let TyKind::Closure(c, pa) = s.tcx.kind(unboxed(s, ct)).clone() else { unreachable!() };
     let bf = s.tcx.closures[c.0 as usize].body;
     let fd = s.tcx.func(bf);
     let (ps, r) = (fd.params[1..].to_vec(), fd.ret);
@@ -524,8 +534,9 @@ pub fn once_shim(s: &mut Sema, ct: TyId) -> FnId {
 /// The body of `rs.closure_once.N` (`once`: the environment its first
 /// argument, dropped after) or of `rs.closure_fn.N` (an empty one) for
 /// closure type `ct`.
-pub fn build_shim(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ct: TyId, once: bool) -> Body {
+pub fn build_shim(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, bt: TyId, once: bool) -> Body {
     let sp = Sp::default();
+    let ct = unboxed(s, bt);
     let TyKind::Closure(c, pa) = s.tcx.kind(ct).clone() else { unreachable!() };
     let (bf, kind) = (s.tcx.closures[c.0 as usize].body, s.tcx.closures[c.0 as usize].kind);
     let fd = s.tcx.func(f);
@@ -534,12 +545,14 @@ pub fn build_shim(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ct: TyId, once: 
     let args: Vec<Local> = params.iter().enumerate().map(|(i, &t)| b.new_local(t, LocalKind::Arg, once && i == 0, None, sp)).collect();
     b.body.arg_count = params.len() as u32;
     let env = if once { args[0] } else { b.rv_temp(Rvalue::Aggregate(AggKind::Closure(c, pa.clone()), Vec::new()), ct, sp) };
+    // (G243: the closure is `*_1` of a Box)
+    let cp = if bt != ct { proj(&Place::local(env), Proj::Deref) } else { Place::local(env) };
     let mut ops = alloc::vec![if kind == ClosureKind::FnOnce {
-        Operand::Move(Place::local(env))
+        b.use_place_sp(cp, ct, sp)
     } else {
         let (m, bk) = if kind == ClosureKind::Fn { (Mutbl::Not, BorrowKind::Shared) } else { (Mutbl::Mut, BorrowKind::Mut) };
         let rt = b.ty(TyKind::Ref(m, ct));
-        Operand::Move(Place::local(b.rv_temp(Rvalue::Ref(bk, Place::local(env)), rt, sp)))
+        Operand::Move(Place::local(b.rv_temp(Rvalue::Ref(bk, cp), rt, sp)))
     }];
     ops.extend(args[once as usize..].iter().map(|&l| Operand::Move(Place::local(l))));
     let callee = b.s.callee(bf, pa);
@@ -549,6 +562,14 @@ pub fn build_shim(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId, ct: TyId, once: 
     }
     b.term(TermKind::Return, sp);
     b.finish()
+}
+
+/// `ct`, or the T of a `Box<T>`.
+fn unboxed(s: &Sema, ct: TyId) -> TyId {
+    match s.tcx.kind(ct) {
+        TyKind::Adt(a, xs) if Some(*a) == s.lang_box => xs[0],
+        _ => ct,
+    }
 }
 
 /// G80: `rs.closure_fn.N`, non-capturing closure type `ct` (at its

@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use super::*;
 use crate::syntax::ast::{self, Ast, BinOp as AB, ExprKind, LitKind, Suffix, UnOp as AU};
 use crate::syntax::lit;
-use crate::ty::{AdtKind, DataVal};
+use crate::ty::{AdtKind, DataVal, FnDef, FnKind};
 
 /// A constant value. Its type is known from context.
 #[derive(Clone, Debug, PartialEq)]
@@ -132,16 +132,45 @@ impl Sema {
             return d;
         }
         let ty = self.consts[c.0 as usize].ty;
-        let val = match self.const_value(c) {
+        // (G242: one with a run-time initializer is zeros until then)
+        let init = self.const_init(c);
+        let val = match init.is_none().then(|| self.const_value(c)).flatten() {
             Some(v) => self.data_val(&v, ty),
             None => DataVal::Zst,
         };
         let d = self.tcx.add_data(DataDef::Static { ty, val });
-        if self.consts[c.0 as usize].mutable {
+        if self.consts[c.0 as usize].mutable || init.is_some() {
             self.tcx.mut_data.push(d);
         }
         self.consts[c.0 as usize].data = Some(d);
         d
+    }
+
+    /// G242: const (or static) `c` as a fn computing its value, when that
+    /// needs a call (a `const fn`'s, or any other): its initializer is the
+    /// fn's body, checked and built as a fn's, called at each use of a
+    /// const and before `main` for a static. Made once; None when its value
+    /// is a constant (or has an error, reported by `const_value`).
+    pub fn const_init(&mut self, c: ConstId) -> Option<FnId> {
+        let ci = &self.consts[c.0 as usize];
+        if ci.init.is_some() || ci.self_ty.is_some_and(|t| crate::sema::mono::has_param(&self.tcx, t)) {
+            return ci.init;
+        }
+        let d = core::mem::replace(&mut self.const_defer, 1);
+        let v = self.const_value(c);
+        if core::mem::replace(&mut self.const_defer, d) != 2 || v.is_some() {
+            return None;
+        }
+        let ci = &self.consts[c.0 as usize];
+        let (name, ty, body, file, scope, self_ty, sp) = (ci.name, ci.ty, ci.body, ci.file, ci.scope, ci.self_ty, ci.sp);
+        let symbol = self.unique_symbol(&cat(&["rs.const.", self.sy.str(name)]));
+        let regions = crate::sema::rt::fresh_regions(&self.tcx, &[], ty);
+        self.tcx.fns.push(FnDef { name, symbol, kind: FnKind::Local, params: Vec::new(), ret: ty, diverges: false, regions, span: sp, file, generics: 0, copy_params: 0, instance_of: None });
+        self.fninfo.push(FnInfo { src: FnSrc::User, body, file, scope, params: Vec::new(), self_ty, lts: None, parent_generics: 0, bounds: Vec::new() });
+        let f = FnId(self.tcx.fns.len() as u32 - 1);
+        self.queue.push(f);
+        self.consts[c.0 as usize].init = Some(f);
+        Some(f)
     }
 
     /// A constant's value as a static's (by `ty`'s structure).

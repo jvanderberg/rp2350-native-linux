@@ -1716,8 +1716,11 @@ impl<'a> Ck<'a> {
                 if self.s.consts[c.0 as usize].mutable && self.unsafe_depth == 0 {
                     self.err(sp, "E0133", String::from("use of mutable static is unsafe and requires unsafe function or block"));
                 }
-                // make sure it evaluates (and reports) now
-                self.s.const_value(c);
+                // make sure it evaluates (and reports) now, unless it is
+                // computed at run time (G242)
+                if self.s.const_init(c).is_none() {
+                    self.s.const_value(c);
+                }
                 self.s.consts[c.0 as usize].ty
             }
             Def::Variant(a, v) => {

@@ -465,6 +465,7 @@ impl Sema {
             e.opt(c.self_ty.map(|t| t.0));
             e.u(c.is_static as u64);
             e.opt(c.data.map(|d| d.0));
+            e.opt(c.init.map(|f| f.0));
             match &c.val {
                 CState::Done(v) => {
                     e.u(1);
@@ -479,7 +480,7 @@ impl Sema {
     /// Evaluates std's consts (and makes its statics' data) for
     /// `encode_std`, but not a generic one (a trait's default). False if
     /// that reported an error.
-    pub fn force_consts(&mut self) -> bool {
+    pub fn force_consts(&mut self, sink: &mut dyn crate::sema::BodySink) -> bool {
         let n = self.errors;
         for i in 0..self.consts.len() {
             let ci = &self.consts[i];
@@ -489,10 +490,12 @@ impl Sema {
             let c = ConstId(i as u32);
             if ci.is_static {
                 self.static_data(c);
-            } else {
+            } else if self.const_init(c).is_none() {
                 self.const_value(c);
             }
         }
+        // (G242: and the run-time initializers that made)
+        crate::ir::build::finish_synthesized_fns(self, sink);
         self.errors == n
     }
 }
@@ -927,8 +930,9 @@ impl Sema {
         for _ in 0..n {
             let (name, ty, file, scope, self_ty, is_static, data) = (d.sym(), d.ty(), d.file(), ScopeId(d.u()), d.opt_ty(), d.b(), d.opt());
             let data = data.map(|i| d.ok(m.data(i), DataId(0)));
+            let init = d.opt().map(FnId);
             let val = if d.b() { CState::Done(d.cval(0)) } else { CState::Failed };
-            self.consts.push(ConstInfo { name, ty, body: None, file, scope, self_ty, val, sp: Sp::default(), is_static, mutable: false, data });
+            self.consts.push(ConstInfo { name, ty, body: None, file, scope, self_ty, val, sp: Sp::default(), is_static, mutable: false, data, init });
         }
         // std's symbols are taken (its fns are global in libstd.a:
         // `unique_symbol` asks `Fns::lib_find`); its generic fns are

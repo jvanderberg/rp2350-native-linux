@@ -741,6 +741,9 @@ pub struct ConstInfo {
     /// G169: a `static mut` (a use needs `unsafe`; its data is `.data`)
     pub mutable: bool,
     pub data: Option<DataId>,
+    /// G242: the fn computing its value at run time, when that needs a
+    /// call (`const_init`).
+    pub init: Option<FnId>,
 }
 
 /// Interned primitive types, for quick comparisons.
@@ -1532,6 +1535,7 @@ impl Sema {
             is_static: false,
             mutable: false,
             data: None,
+            init: None,
         });
         let c = ConstId(self.consts.len() as u32 - 1);
         self.prim_consts.push((t, name, c));
@@ -1687,7 +1691,7 @@ pub fn analyze_with_std(name: &str, src: Vec<u8>, opts: Options, std: Option<cra
     let ok = s.run(name, src, sink);
     // (a library build's consts by value, for `encode_std`: G14)
     #[cfg(not(feature = "board"))]
-    let ok = ok && (!s.opts.lib || s.force_consts());
+    let ok = ok && (!s.opts.lib || s.force_consts(sink));
     sink.files(&s.tcx.files);
     let mut d = core::mem::take(&mut s.diags);
     crate::syntax::sort_diags(&mut d);
