@@ -14,7 +14,8 @@
 # With --run it copies the package to /mnt/sd/tinyrust-smoke on HOST (default
 # root@rp2350.local) over ssh, runs smoke.sh there and exits with its
 # status. TINYRUST_SRC=the tinyrust tree (default: the tinyrust/ submodule
-# beside this directory).
+# beside this directory); another tree builds the board binary too (its
+# build.sh --board, of this crate against it).
 #
 # The expected stdout of each run is the text between "--- stdout\n" and
 # "\n--- end" in NAME.expected (runtime/tests/runcase.sh), byte for byte,
@@ -32,8 +33,13 @@ CASES="hello dbg casts panics"
 K=$P/target/board-smoke
 rm -rf "$K"
 mkdir -p "$K/runtime" "$K/cases"
-"$P/build.sh" >/dev/null
-cp "$P/target/thumbv7m-none-eabi/release/tinyrust" "$K/tinyrust"
+if [[ -n ${TINYRUST_SRC:-} ]]; then
+	RP2350_LINUX=$REPO "$R/build.sh" --board >/dev/null
+	cp "$R/target/thumbv7m-none-eabi/release/tinyrust" "$K/tinyrust"
+else
+	"$P/build.sh" >/dev/null
+	cp "$P/target/thumbv7m-none-eabi/release/tinyrust" "$K/tinyrust"
+fi
 cp "$R/tests/run-pass/hello_board.rs" "$K/sample.rs"
 # the parser on the board: the largest source we have, and nesting at the
 # depth limit (the board's 64 KiB stack is the real limit; qemu's is large)
@@ -93,7 +99,8 @@ t0=$(date +%s)
 echo "== the board binary"
 check version 0 "tinyrust 0.6.0 (" $E ./tinyrust --version
 check report 0 "sample.rs: " $E ./tinyrust sample.rs
-check not-implemented 1 "not implemented" $E ./tinyrust -c sample.rs
+# (no lib/ here: the std it looks for, in the target's directory)
+check no-std 1 "lib/thumbv7em-atrans-linux-musleabi/std.rmeta" $E ./tinyrust -c sample.rs
 check missing-file 1 "no such file or directory" $E ./tinyrust nope.rs
 check usage 2 "unknown option" $E ./tinyrust --bogus
 check spawn 0 "status 7" $E ./tinyrust -Z spawn -- /bin/sh -c 'test "$TINYRUST_SPAWN_TEST" = 1 && exit 7'

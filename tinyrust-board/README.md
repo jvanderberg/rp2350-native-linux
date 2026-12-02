@@ -43,8 +43,15 @@ binary is the same in any checkout.
 values (arch, os, env, vendor, endian, pointer width, family) are those of
 `atrans/thumbv7em-atrans-linux-musleabi.json`, rustc's target spec for the
 same programs. `build.rs` compares them with `rustc --print cfg` for that
-spec and fails on a difference; outside an rp2350-native-linux checkout,
-where the spec isn't there, it skips the check.
+spec and fails on a difference. It finds the spec in this crate's parent
+directory, else in `RP2350_LINUX` (tinyrust's `harness/board-port.sh`
+builds a copy of the crate elsewhere and sets it); without the spec the
+build fails.
+
+Those are all the cfg values tinyrust models. Others rustc gives for the
+spec, such as `target_abi = "eabi"`, `panic = "abort"`,
+`target_has_atomic` and `target_feature`, are false under tinyrust, so a
+program that tests them takes a different branch than in a rustc build.
 
 The link differs from rustc's. tinyrust links with the board's TinyCC,
 `/usr/bin/cc`, cc-style: `cc -o OUT OBJ... libstd.a librsrt.a`. Its defaults
@@ -64,10 +71,12 @@ arguments. `TINYRUST_CC` names another cc.
 /mnt/sd/extras/tinyrust/tests/run-pass/...
 ```
 
-tinyrust finds `lib/` beside itself (`PREFIX/lib/tinyrust/` for
-`PREFIX/bin/tinyrust`), and in it the target's directory.
-`TINYRUST_LIB=DIR` names another `lib/`. When tinyrust can't read its own
-path, it uses `/mnt/sd/extras/tinyrust/lib`.
+tinyrust finds the target's directory,
+`lib/thumbv7em-atrans-linux-musleabi/`, beside itself
+(`PREFIX/lib/tinyrust/thumbv7em-atrans-linux-musleabi/` for
+`PREFIX/bin/tinyrust`). `TINYRUST_LIB=DIR` names that directory itself:
+`DIR/std.rmeta`, with no target subdirectory. When tinyrust can't read its
+own path, it uses `/mnt/sd/extras/tinyrust/lib/thumbv7em-atrans-linux-musleabi`.
 
 Scratch files go to `TINYRUST_TMP`, else to `/mnt/sd/.tinyrust-tmp` when
 the SD card is mounted, else beside the output, never to `/tmp`, a small
@@ -104,4 +113,6 @@ codegen link test's object linked by the board's cc, the runtime rebuilt
 with cc and lowered IR programs, in a few seconds.
 
 `TINYRUST_SRC=DIR` points the scripts at another tinyrust tree; the default
-is the `tinyrust/` submodule.
+is the `tinyrust/` submodule. The board binary is then that tree's
+`build.sh --board` (this crate, built against it), and `pack-board.sh`
+stops unless it carries the host `tinyrust`'s build ID.

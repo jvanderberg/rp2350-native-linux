@@ -2,9 +2,11 @@
 //! pages instead of lld's 64 KiB so the file has no padding.
 //!
 //! And a check that src/target.rs agrees with the rustc target spec of the
-//! same programs, ../atrans/thumbv7em-atrans-linux-musleabi.json (when this
-//! crate is in an rp2350-native-linux checkout): its cfg values, as
-//! `rustc --print cfg` gives them, against the static's fields.
+//! same programs, atrans/thumbv7em-atrans-linux-musleabi.json in the
+//! rp2350-native-linux checkout (this crate's parent, else RP2350_LINUX: a
+//! copy of the crate elsewhere, as tinyrust's harness/board-port.sh makes):
+//! its cfg values, as `rustc --print cfg` gives them, against the static's
+//! fields. No spec found is an error.
 
 use std::path::Path;
 use std::process::Command;
@@ -34,11 +36,14 @@ fn check_target(dir: &Path) {
     println!("cargo:rerun-if-changed={}", rs.display());
     let src = std::fs::read_to_string(&rs).unwrap();
     let name = field(&src, "name");
-    let spec = dir.join("../atrans").join(format!("{name}.json"));
+    let file = format!("atrans/{name}.json");
+    println!("cargo:rerun-if-env-changed=RP2350_LINUX");
+    let repo = std::env::var_os("RP2350_LINUX").map(std::path::PathBuf::from);
+    let spec = [Some(dir.join("..")), repo].into_iter().flatten().map(|r| r.join(&file)).find(|p| p.exists());
+    let Some(spec) = spec else {
+        panic!("no {file} beside this crate or in RP2350_LINUX (an rp2350-native-linux checkout): src/target.rs is checked against it");
+    };
     println!("cargo:rerun-if-changed={}", spec.display());
-    if !spec.exists() {
-        return;
-    }
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| String::from("rustc"));
     let out = Command::new(&rustc)
         .env("RUSTC_BOOTSTRAP", "1")

@@ -10,18 +10,32 @@
 # (one BUILD_ID), for the board's target spec (atrans/TARGET.json: the
 # board's cfg values); librsrt.a is tinyrust's runtime/librsrt.a, built in
 # the container (tinyrust/runtime/README.md). TINYRUST_SRC=the tinyrust tree
-# (default: the tinyrust/ submodule beside this directory).
+# (default: the tinyrust/ submodule beside this directory); another tree
+# builds the board binary too (its build.sh --board, of this crate against
+# it), and the pack stops unless the binary carries the host's build ID.
 set -euo pipefail
 P=$(cd "$(dirname "$0")" && pwd)
 REPO=$(dirname "$P")
 T=${TINYRUST_SRC:-$REPO/tinyrust}
 TARGET=$(sed -n 's/^ *name: "\(.*\)",$/\1/p' "$P/src/target.rs")
-"$P/build.sh"
+if [[ -n ${TINYRUST_SRC:-} ]]; then
+	RP2350_LINUX=$REPO "$T/build.sh" --board
+	B=$T/target/thumbv7m-none-eabi/release/tinyrust
+else
+	"$P/build.sh"
+	B=$P/target/thumbv7m-none-eabi/release/tinyrust
+fi
 "$T/build.sh" --host
+# one tinyrust: the board binary reads only std.rmeta of its own build
+id=$("$T/target/release/tinyrust" --version | sed -n 's/.*build \([0-9a-f]*\)).*/\1/p')
+if [[ -z $id ]] || ! LC_ALL=C grep -aqF "build $id)" "$B"; then
+	echo "pack-board: $B is not tinyrust build ${id:-?} (the host tinyrust of $T)" >&2
+	exit 1
+fi
 S=$P/target/board-tree
 rm -rf "$S"
 mkdir -p "$S/tinyrust/tests/run-pass" "$S/tinyrust/lib/$TARGET"
-cp "$P/target/thumbv7m-none-eabi/release/tinyrust" "$S/tinyrust/tinyrust"
+cp "$B" "$S/tinyrust/tinyrust"
 # the runtime beside tinyrust, where it looks for it: lib/TARGET/
 if [ ! -f "$T/runtime/librsrt.a" ]; then
 	echo "pack-board: no $T/runtime/librsrt.a; build it first:" >&2
