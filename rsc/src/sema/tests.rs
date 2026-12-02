@@ -3093,3 +3093,11 @@ fn repr_attrs() {
     // a Rust-repr enum still can't cross into C
     assert_eq!(codes("enum E { A }\nextern \"C\" { fn f(e: E); }\nfn main() {}"), ["-"]);
 }
+
+/// G241: Send and Sync are markers every type meets: bounds, where
+/// clauses, supertraits and `unsafe impl` (a no-op), and their imports.
+#[test]
+fn send_sync_markers() {
+    let ok = "use std::marker::Send;\ntrait J: Send + Sync {}\nstruct P(*mut u8);\nunsafe impl Send for P {}\nunsafe impl Sync for P {}\nimpl J for P {}\nfn f<T: Send + 'static>(t: T) -> T where T: Sync { t }\nfn main() { let _ = f(P(core::ptr::null_mut())); let _: Box<dyn J + Send> = Box::new(P(core::ptr::null_mut())); }";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+}
