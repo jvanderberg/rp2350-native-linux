@@ -66,6 +66,9 @@ toolchain() {
 # the v2 layout, for ld -r and for direct ld use without -T.
 v3_default() {
   local gcc=$BR/host/bin/arm-atrans-linux-musleabi-gcc
+  # atrans-v3-lld.ld (for rust-lld) must be this script with lld's ALIGN(8)
+  sed 's/\. = ALIGN(ALIGNOF(NEXT_SECTION));/. = ALIGN(8);/' /native/atrans/atrans-v3.ld |
+    cmp -s - /native/atrans/atrans-v3-lld.ld || { echo "atrans-v3-lld.ld differs from atrans-v3.ld" >&2; exit 1; }
   install -m 644 /native/atrans/atrans-v3.ld "$($gcc -print-sysroot)/usr/lib/atrans-v3.ld"
   printf '*link:\n+ %%{!r:%%{!shared:%%{!T*:-T %%R/usr/lib/atrans-v3.ld}}}\n\n' \
     > "$(dirname "$($gcc -print-libgcc-file-name)")/specs"
