@@ -149,10 +149,17 @@ impl String {
         }
     }
 
-    /// alloc's, but a String where rustc's is a `Cow<str>` (rsc has no
-    /// Cow yet): each maximal invalid subpart becomes U+FFFD, and the
-    /// capacity is `v.len()` (rustc's `into_owned()`'s).
-    pub fn from_utf8_lossy(v: &[u8]) -> String {
+    /// alloc's (G253: a `Cow<str>`): borrowed when `v` is UTF-8; else
+    /// owned, each maximal invalid subpart U+FFFD, the capacity starting
+    /// at `v.len()` (alloc's).
+    pub fn from_utf8_lossy(v: &[u8]) -> super::borrow::Cow<'_, str> {
+        match utf8_error(v) {
+            None => super::borrow::Cow::Borrowed(unsafe { str_from_utf8_unchecked(v) }),
+            Some(_) => super::borrow::Cow::Owned(String::lossy_owned(v)),
+        }
+    }
+
+    fn lossy_owned(v: &[u8]) -> String {
         let mut res = String::with_capacity(v.len());
         let mut rest = v;
         loop {
