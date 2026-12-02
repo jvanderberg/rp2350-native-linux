@@ -78,7 +78,7 @@ done
 cat > "$K/smoke.sh" <<'EOF'
 #!/bin/sh
 # smoke.sh: light on-board checks of tinyrust's pieces (busybox sh), packed by
-# harness/board-smoke.sh. EMU= a command to run Arm programs with
+# tinyrust-board/board-smoke.sh. EMU= a command to run Arm programs with
 # (qemu-arm, when this is tested off the board); empty on the board.
 cd "$(dirname "$0")" || exit 2
 E=${EMU:-}

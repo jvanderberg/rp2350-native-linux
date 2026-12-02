@@ -6,13 +6,15 @@
 #                                         TARGET: thumbv7em-atrans-linux-musleabi
 #   tinyrust/tests/board-run.sh, tinyrust/tests/run-pass/*
 # Then, on the board: /mnt/sd/extras/tinyrust/tests/board-run.sh
-# std.rmeta and libstd.a come from tinyrust-host of the same tinyrust tree
-# (one BUILD_ID); librsrt.a is tinyrust's runtime/librsrt.a, built in the
-# container (tinyrust/runtime/README.md). TINYRUST_SRC=the tinyrust tree
+# std.rmeta and libstd.a come from the host tinyrust of the same tinyrust tree
+# (one BUILD_ID), for the board's target spec (atrans/TARGET.json: the
+# board's cfg values); librsrt.a is tinyrust's runtime/librsrt.a, built in
+# the container (tinyrust/runtime/README.md). TINYRUST_SRC=the tinyrust tree
 # (default: the tinyrust/ submodule beside this directory).
 set -euo pipefail
 P=$(cd "$(dirname "$0")" && pwd)
-T=${TINYRUST_SRC:-$(dirname "$P")/tinyrust}
+REPO=$(dirname "$P")
+T=${TINYRUST_SRC:-$REPO/tinyrust}
 TARGET=$(sed -n 's/^ *name: "\(.*\)",$/\1/p' "$P/src/target.rs")
 "$P/build.sh"
 "$T/build.sh" --host
@@ -35,7 +37,7 @@ if [ -n "$stale" ]; then
 	exit 1
 fi
 cp "$T/runtime/librsrt.a" "$S/tinyrust/lib/$TARGET/"
-"$T/target/release/tinyrust-host" -Z build-std -o "$S/tinyrust/lib/$TARGET"
+"$T/target/release/tinyrust" --target "$REPO/atrans/$TARGET.json" -Z build-std -o "$S/tinyrust/lib/$TARGET"
 cp "$P/board-run.sh" "$S/tinyrust/tests/"
 cp "$T"/tests/run-pass/*.rs "$T"/tests/run-pass/*.stdout "$T"/tests/run-pass/*.outcome "$T"/tests/run-pass/*.stdin "$S/tinyrust/tests/run-pass/"
 tar -C "$S" -cf "$P/target/tinyrust-board.tar" tinyrust

@@ -89,9 +89,11 @@ tinyrust-board/board-smoke.sh               # pack target/board-smoke/
 tinyrust-board/board-smoke.sh --run [HOST]  # copy it to /mnt/sd/tinyrust-smoke on HOST and run it
 ```
 
-`pack-board.sh` builds the board binary and tinyrust-host
-(`tinyrust/build.sh --host`). tinyrust-host, of the same tinyrust tree,
-makes `std.rmeta` and `libstd.a`, so they carry the binary's build ID.
+`pack-board.sh` builds the board binary and the host `tinyrust`
+(`tinyrust/build.sh --host`). The host `tinyrust`, of the same tinyrust
+tree, makes `std.rmeta` and `libstd.a` for the board's target spec
+(`--target atrans/thumbv7em-atrans-linux-musleabi.json`), so they carry the
+binary's build ID and the board's cfg values.
 `librsrt.a` is tinyrust's `runtime/librsrt.a`, built in the container
 ([runtime build](../tinyrust/runtime/README.md#build)).
 
