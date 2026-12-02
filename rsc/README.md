@@ -73,3 +73,5 @@ The fuzzer generates programs and minimizes differences from rustc. The coverage
 ## Working on rsc
 
 The contributor guide covers the source layout, interfaces between the passes, install layout, conventions, and known differences from rustc. [CONTRIBUTING.md](CONTRIBUTING.md)
+
+rsc is built by a team of AI agents with a shared backlog, a merge queue and rustc as the oracle. [How rsc is built](../docs/rsc-process.md)
