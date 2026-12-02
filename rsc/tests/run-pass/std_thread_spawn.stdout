@@ -1,0 +1,12 @@
+42
+JoinHandle { .. }
+Here's a vector: [1, 2, 3]
+len 3
+Some("main") ThreadId(1)
+Thread { id: ThreadId(1), name: Some("main"), .. }
+Thread { id: ThreadId(4), name: Some("worker"), .. }
+worker ThreadId(4) true
+true
+unnamed true
+sum 14
+done
