@@ -48,6 +48,9 @@ pub enum Sec {
     Rodata = 2,
     Data = 3,
     Bss = 4,
+    /// A library's `.init_array` (G257: std's static initializers; host
+    /// only, [`Obj::define_init`])
+    InitArray = 5,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +71,8 @@ const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_NOBITS: u32 = 8;
 const SHT_REL: u32 = 9;
+#[cfg(not(feature = "board"))]
+const SHT_INIT_ARRAY: u32 = 14;
 const SHT_ARM_ATTRIBUTES: u32 = 0x7000_0003;
 const SHF_WRITE: u32 = 1;
 const SHF_ALLOC: u32 = 2;
@@ -117,6 +122,9 @@ pub struct Obj<T: TextStore = Vec<u8>> {
     /// stay relocations, so that each can go in its own archive member.
     #[cfg(not(feature = "board"))]
     pub keep_calls: bool,
+    /// `.init_array` and its relocations ([`Obj::define_init`])
+    #[cfg(not(feature = "board"))]
+    init: (Vec<u8>, Vec<RelRec>),
 }
 
 impl Obj<Vec<u8>> {
@@ -141,6 +149,8 @@ impl<T: TextStore> Obj<T> {
             rels: [Vec::new(), Vec::new(), Vec::new()],
             #[cfg(not(feature = "board"))]
             keep_calls: false,
+            #[cfg(not(feature = "board"))]
+            init: (Vec::new(), Vec::new()),
         }
     }
 
@@ -256,6 +266,8 @@ impl<T: TextStore> Obj<T> {
         match sec {
             Sec::Rodata => &mut self.rodata,
             Sec::Data => &mut self.data,
+            #[cfg(not(feature = "board"))]
+            Sec::InitArray => &mut self.init.0,
             _ => panic!("not a data section"),
         }
     }
@@ -279,6 +291,16 @@ impl<T: TextStore> Obj<T> {
         let off = self.append(sec, bytes, align);
         self.define(sym, sec, off, bytes.len() as u32, STT_OBJECT);
         off
+    }
+
+    /// G257: define `sym` as an `.init_array` entry calling `f` before
+    /// `main` (musl's start runs them). Host only (`-Z build-std`).
+    #[cfg(not(feature = "board"))]
+    pub fn define_init(&mut self, sym: Sym, f: Sym) {
+        let off = self.init.0.len() as u32;
+        self.init.0.extend_from_slice(&[0; 4]);
+        self.init.1.push(RelRec { off, sym: f, rel: Rel::Abs32 });
+        self.define(sym, Sec::InitArray, off, 4, STT_OBJECT);
     }
 
     /// Define `sym` as `size` zero bytes in `.bss`.
@@ -374,6 +396,8 @@ impl<T: TextStore> Obj<T> {
         let rel_text = rel_bytes(&self.rels[0]);
         let rel_rodata = rel_bytes(&self.rels[1]);
         let rel_data = rel_bytes(&self.rels[2]);
+        #[cfg(not(feature = "board"))]
+        let (init, rel_init) = (&self.init.0[..], rel_bytes(&self.init.1));
 
         // .ARM.attributes: Tag_CPU_name "7-M", Tag_CPU_arch v7 (10),
         // Tag_CPU_arch_profile 'M', Tag_ARM_ISA_use 0, Tag_THUMB_ISA_use 2
@@ -407,11 +431,23 @@ impl<T: TextStore> Obj<T> {
         // .symtab's index is known once the rel sections are counted
         let nrel = [&rel_text, &rel_rodata, &rel_data].iter().filter(|r| !r.is_empty()).count() as u32;
         let symtab_idx = 5 + nrel;
-        for (name, r, info) in [
+        let rels = [
             (&b".rel.text"[..], &rel_text, 1),
             (&b".rel.rodata"[..], &rel_rodata, 2),
             (&b".rel.data"[..], &rel_data, 3),
-        ] {
+        ];
+        // (a library's: section 5, Sec::InitArray, when there is one)
+        #[cfg(not(feature = "board"))]
+        let (symtab_idx, rels) = {
+            let n = !init.is_empty() as u32;
+            if n > 0 {
+                shs.push(sh(b".init_array", SHT_INIT_ARRAY, SHF_ALLOC | SHF_WRITE, init.len() as u32, 4));
+            }
+            let mut v = rels.to_vec();
+            v.push((&b".rel.init_array"[..], &rel_init, 5));
+            (symtab_idx + n + !rel_init.is_empty() as u32, v)
+        };
+        for (name, r, info) in rels {
             if !r.is_empty() {
                 shs.push(Sh { link: symtab_idx, info, entsize: 8, ..sh(name, SHT_REL, 0, r.len() as u32, 4) });
             }
@@ -475,6 +511,10 @@ impl<T: TextStore> Obj<T> {
                         b".rel.text" => &rel_text,
                         b".rel.rodata" => &rel_rodata,
                         b".rel.data" => &rel_data,
+                        #[cfg(not(feature = "board"))]
+                        b".init_array" => init,
+                        #[cfg(not(feature = "board"))]
+                        b".rel.init_array" => &rel_init,
                         b".symtab" => &symtab,
                         b".strtab" => &self.strtab,
                         b".ARM.attributes" => &attrs,
@@ -534,7 +574,7 @@ impl Obj<Vec<u8>> {
     /// must be relocations ([`Obj::keep_calls`]). Host only (`-Z
     /// build-std`).
     pub fn split(&self, prefix: &str) -> Vec<Vec<u8>> {
-        let lens = [self.text.len() as u32, self.rodata.len() as u32, self.data.len() as u32, self.bss];
+        let lens = [self.text.len() as u32, self.rodata.len() as u32, self.data.len() as u32, self.bss, self.init.0.len() as u32];
         // units: (section, start, end, symbols), by section and start
         let mut starts: Vec<(Sec, u32, usize)> = Vec::new();
         for (i, s) in self.syms.iter().enumerate() {
@@ -568,7 +608,7 @@ impl Obj<Vec<u8>> {
         let find = |sec: Sec, off: u32| units.iter().position(|u| u.0 == sec && u.1 <= off && off < u.2);
         // each relocation's unit, and who refers to whom
         let mut rels: Vec<(usize, RelRec)> = Vec::new();
-        for (r, sec) in self.rels.iter().zip([Sec::Text, Sec::Rodata, Sec::Data]) {
+        for (r, sec) in self.rels.iter().chain([&self.init.1]).zip([Sec::Text, Sec::Rodata, Sec::Data, Sec::InitArray]) {
             for x in r {
                 if let Some(k) = find(sec, x.off) {
                     rels.push((k, *x));
@@ -665,7 +705,11 @@ impl Obj<Vec<u8>> {
                         m.bss - (end - start)
                     }
                     sec => {
-                        let src = if sec == Sec::Rodata { &self.rodata } else { &self.data };
+                        let src = match sec {
+                            Sec::Rodata => &self.rodata,
+                            Sec::Data => &self.data,
+                            _ => &self.init.0,
+                        };
                         let b = m.sec_buf(sec);
                         while b.len() as u32 % align != 0 {
                             b.push(0);
@@ -699,12 +743,13 @@ impl Obj<Vec<u8>> {
                     }
                 };
                 let u = &units[*k];
-                let i = match u.0 {
-                    Sec::Text => 0,
-                    Sec::Rodata => 1,
-                    _ => 2,
-                };
-                m.rels[i].push(RelRec { off: base[*k] + r.off - u.1, sym, rel: r.rel });
+                let rec = RelRec { off: base[*k] + r.off - u.1, sym, rel: r.rel };
+                match u.0 {
+                    Sec::Text => m.rels[0].push(rec),
+                    Sec::Rodata => m.rels[1].push(rec),
+                    Sec::InitArray => m.init.1.push(rec),
+                    _ => m.rels[2].push(rec),
+                }
             }
             members.push(m.to_vec());
         }

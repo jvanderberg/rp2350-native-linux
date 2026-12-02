@@ -1,7 +1,6 @@
 //@ rank: 3
 //@ item: Arc<Mutex<T>>
 //@ src: Book 16.3
-//@ by-design: threads
 use std::sync::{Arc, Mutex};
 fn main() {
     let counter = Arc::new(Mutex::new(0));
