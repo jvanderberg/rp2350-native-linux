@@ -53,7 +53,7 @@ if [ -f "$S" ]; then
 	S=$W/sysroot
 fi
 L=$S/lib
-[ -f "$L/libc.a" ] && [ -f "$L/atrans-v3.ld" ] || {
+[ -f "$L/libc.a" ] && [ -f "$L/crt1.o" ] || {
 	echo "build.sh: no board sysroot at $S (set ATRANS_SYSROOT; atrans/run-build.sh makes out/atrans-sysroot.tar.gz)" >&2
 	exit 1
 }
@@ -72,10 +72,10 @@ sed 's/\. = ALIGN(ALIGNOF(NEXT_SECTION));/. = ALIGN(8);/' "$REPO/atrans/atrans-v
 	echo "build.sh: atrans/atrans-v3-lld.ld differs from atrans/atrans-v3.ld" >&2
 	exit 1
 }
+# The target spec gives the rest of the link (crt objects, -lgcc); rustc
+# finds the crt objects on the -L native paths.
 export RUSTC_BOOTSTRAP=1
-export RUSTFLAGS="-C link-arg=-T$REPO/atrans/atrans-v3-lld.ld -C link-arg=-zmax-page-size=4096 \
--C link-arg=-L$L -C link-arg=-L$W -C link-arg=$L/crt1.o -C link-arg=$L/crti.o \
--C link-arg=$L/crtn.o -C link-arg=-lgcc"
+export RUSTFLAGS="-L native=$L -L native=$W -C link-arg=-T$REPO/atrans/atrans-v3-lld.ld"
 cargo +"$TC" build --release -Z build-std=std,panic_abort -Z json-target-spec \
 	--target "$REPO/atrans/thumbv7em-atrans-linux-musleabi.json"
 B=$H/target/thumbv7em-atrans-linux-musleabi/release/crystalx

@@ -76,8 +76,11 @@ extra flags:
 For Rust, `thumbv7em-atrans-linux-musleabi.json` is the rustc target spec
 of an ATRANS v3 program (Thumb-only ARMv7E-M, soft-float, static musl),
 for `-Z build-std` with RUSTC_BOOTSTRAP on the pinned toolchain. It links
-with rust-lld; `xserver/build.sh` gives it the rest of the link, with
-`atrans-v3-lld.ld` as the link script. `atrans-v3-lld.ld` is `atrans-v3.ld` for lld, which lacks
+with rust-lld and names the crt objects, `-zmax-page-size=4096` and
+`-lgcc`. The build adds the sysroot's library directory
+(`-L native=<sysroot>/lib`) and the link script
+(`-C link-arg=-T<repo>/atrans/atrans-v3-lld.ld`); `xserver/build.sh` is
+an example. `atrans-v3-lld.ld` is `atrans-v3.ld` for lld, which lacks
 `ALIGNOF(NEXT_SECTION)`: it has `ALIGN(8)` there, before the bss.
 `build.sh` and `xserver/build.sh` check that the two scripts are in step.
 
