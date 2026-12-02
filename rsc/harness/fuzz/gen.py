@@ -2272,13 +2272,13 @@ fn fold_with<T: Copy, F: Fn(T, T) -> T>(xs: &[T], init: T, f: F) -> T {
     def s_m7(self, env, ctx, ind):
         """An iterator, sort or HashMap statement in a block of its own."""
         c = self.wpick([(6, "consume"), (4, "for"), (2, "sort"), (3, "map"), (3, "drop"), (1, "peek"), (1, "rangei"),
-                        (1, "str"), (2, "deque"), (2, "parse"), (2, "xit"), (6 if self.dyn_ else 0, "dyn"), (3 if self.enums else 0, "niche"), (3, "fmt"), (3, "cgen"), (4, "nx")])
+                        (1, "str"), (2, "deque"), (2, "parse"), (2, "xit"), (6 if self.dyn_ else 0, "dyn"), (3 if self.enums else 0, "niche"), (3, "fmt"), (3, "cgen"), (4, "nx"), (2, "th"), (2, "pa")])
         pad = "    " * ind
         env.push()
         st = env.copy_state()
         # these build one statement's lines from several expressions: a move of a Drop
         # local in one may be followed by a use in the next (seed 26301706: E0382)
-        nm = c in ("niche", "fmt", "cgen", "nx")
+        nm = c in ("niche", "fmt", "cgen", "nx", "th", "pa")
         ctx.no_move += nm
         try:
             body = getattr(self, "m7_s_" + c)(env, ctx, pad + "    ", ind + 1)
@@ -3366,6 +3366,173 @@ impl std::fmt::Debug for FmDp {
         else:
             k = self.r.randint(0, 9)
             out.append('%sprintln!("%s nx {} {}", nx_bump(%d), nx_bump(%s & 7));' % (pad, fname, k, self.expr("u32", env, ctx, 2, True)[0]))
+        return out
+
+    def m7_s_th(self, env, ctx, pad, ind):
+        """std threads (in scope from M6's end): scoped threads over chunks (join in order,
+        chunks_mut), commutative atomic ops (32-bit: the board has no 64-bit atomics),
+        Arc<Mutex<Vec>> with spawn and join, mpsc (one ordered producer, or many collected and
+        sorted), a moved Vec into spawn and its JoinHandle's result. Values come from the main
+        thread; the threads only do wrapping arithmetic, so the output is deterministic."""
+        if ctx.mult > 3 or not self.m6_say(ctx, 1):
+            return None
+        fname = ctx.fn.name
+        out = []
+        c = self.r.randint(0, 5)
+        t = self.pick(self.CG_TYS)
+        v, n = self.m7_vec(t, env, ctx, out, pad, n=self.r.randint(0, 6))
+        k = self.r.randint(1, 4)
+        x = ctx.fresh("x")
+        f = self.pick(["%s.wrapping_mul(%s)" % (x, self.m7_lit(t, small=True)), "%s ^ %s" % (x, self.m7_lit(t, small=True)),
+                       "%s.wrapping_add(%s)" % (x, self.m7_lit(t, small=True)), "%s.rotate_left(%d)" % (x, self.r.randint(0, 9))])
+        sc = "std::thread::scope"
+        if c == 0:
+            r = ctx.fresh("th")
+            out.append("%slet %s: Vec<i64> = %s(|s| {" % (pad, r, sc))
+            out.append("%s    let hs: Vec<_> = %s.chunks(%d).map(|c| s.spawn(move || c.iter().fold(%s, |a, %s| a.wrapping_add((%s) as i64)))).collect();" % (
+                pad, v, k, "0i64", x, re.sub(r"\b%s\b" % x, "(*%s)" % x, f)))
+            out.append("%s    hs.into_iter().map(|h| h.join().unwrap()).collect()" % pad)
+            out.append("%s});" % pad)
+            out.append('%sprintln!("%s th {:?}", %s);' % (pad, fname, r))
+        elif c == 1:
+            at = self.pick(["i32", "u32"])
+            a, b = ctx.fresh("th"), ctx.fresh("th")
+            op1 = self.pick(["fetch_add", "fetch_sub", "fetch_xor", "fetch_or"])
+            op2 = self.pick(["fetch_max", "fetch_min", "fetch_and", "fetch_add"])
+            A = "std::sync::atomic::Atomic" + at[0].upper() + at[1:]
+            o = "std::sync::atomic::Ordering::" + self.pick(["SeqCst", "Relaxed", "AcqRel"])
+            out.append("%slet %s = %s::new(%s);" % (pad, a, A, self.m7_lit(at)))
+            out.append("%slet %s = %s::new(%s);" % (pad, b, A, self.m7_lit(at)))
+            out.append("%s%s(|s| {" % (pad, sc))
+            out.append("%s    for %s in %s.iter() {" % (pad, x, v))
+            out.append("%s        let (%s, %s) = (&%s, &%s);" % (pad, a, b, a, b))
+            out.append("%s        s.spawn(move || {" % pad)
+            out.append("%s            %s.%s((%s) as %s, %s);" % (pad, a, op1, re.sub(r"\b%s\b" % x, "(*%s)" % x, f), at, o))
+            out.append("%s            %s.%s(*%s as %s, %s);" % (pad, b, op2, x, at, o))
+            out.append("%s        });" % pad)
+            out.append("%s    }" % pad)
+            out.append("%s});" % pad)
+            out.append('%sprintln!("%s th {} {:?}", %s.load(std::sync::atomic::Ordering::SeqCst), %s.into_inner());' % (pad, fname, a, b))
+        elif c == 2:
+            m = ctx.fresh("th")
+            out.append("%slet %s = std::sync::Arc::new(std::sync::Mutex::new(Vec::<%s>::new()));" % (pad, m, t))
+            out.append("%slet hs: Vec<_> = %s.iter().map(|%s| {" % (pad, v, x))
+            out.append("%s    let (%s, %s) = (std::sync::Arc::clone(&%s), *%s);" % (pad, m, x, m, x))
+            out.append("%s    std::thread::spawn(move || %s.lock().unwrap().push(%s))" % (pad, m, f))
+            out.append("%s}).collect();" % pad)
+            out.append("%sfor h in hs {" % pad)
+            out.append("%s    h.join().unwrap();" % pad)
+            out.append("%s}" % pad)
+            g = ctx.fresh("th")
+            out.append("%slet mut %s = %s.lock().unwrap().clone();" % (pad, g, m))
+            out.append("%s%s.sort();" % (pad, g))
+            out.append('%sprintln!("%s th {:?} {} {:?}", %s, std::sync::Arc::strong_count(&%s), %s.lock().unwrap().len());' % (pad, fname, g, m, m))
+        elif c == 3:
+            tx, rx = ctx.fresh("th"), ctx.fresh("th")
+            out.append("%slet (%s, %s) = std::sync::mpsc::%s;" % (pad, tx, rx, self.pick(["channel::<%s>()" % t, "sync_channel::<%s>(%d)" % (t, self.r.randint(0, 3))])))
+            if self.chance(0.5):
+                out.append("%sfor %s in %s.iter() {" % (pad, x, v))
+                out.append("%s    let (%s, %s) = (%s.clone(), *%s);" % (pad, tx, x, tx, x))
+                out.append("%s    std::thread::spawn(move || %s.send(%s).unwrap());" % (pad, tx, f))
+                out.append("%s}" % pad)
+                out.append("%sdrop(%s);" % (pad, tx))
+                g = ctx.fresh("th")
+                out.append("%slet mut %s: Vec<%s> = %s.iter().collect();" % (pad, g, t, rx))
+                out.append("%s%s.sort();" % (pad, g))
+            else:
+                w = ctx.fresh("th")
+                out.append("%slet %s = %s.clone();" % (pad, w, v))
+                out.append("%slet h = std::thread::spawn(move || {" % pad)
+                out.append("%s    for %s in %s {" % (pad, x, w))
+                out.append("%s        %s.send(%s).unwrap();" % (pad, tx, f))
+                out.append("%s    }" % pad)
+                out.append("%s});" % pad)
+                g = ctx.fresh("th")
+                out.append("%slet %s: Vec<%s> = %s.iter().collect();" % (pad, g, t, rx))
+                out.append("%sh.join().unwrap();" % pad)
+            out.append('%sprintln!("%s th {:?} {:?}", %s, %s.try_recv().is_err());' % (pad, fname, g, rx))
+        elif c == 4:
+            w = ctx.fresh("th")
+            out.append("%slet %s = %s.clone();" % (pad, w, v))
+            nm = self.chance(0.4)
+            sp = 'std::thread::Builder::new().name(String::from("t%d")).spawn' % self.r.randint(0, 9) if nm else "std::thread::spawn"
+            out.append("%slet h = %s(move || {" % (pad, sp))
+            if nm:
+                out.append("%s    let nm = std::thread::current().name().map(String::from);" % pad)
+            else:
+                out.append("%s    let nm: Option<String> = None;" % pad)
+            out.append("%s    (%s.iter().map(|%s| %s).collect::<Vec<%s>>(), %s.len(), nm)" % (pad, w, x, re.sub(r"\b%s\b" % x, "(*%s)" % x, f), t, w))
+            out.append("%s})%s;" % (pad, ".unwrap()" if nm else ""))
+            out.append('%sprintln!("%s th {:?}", h.join().unwrap());' % (pad, fname))
+        else:
+            out.append("%s%s(|s| {" % (pad, sc))
+            out.append("%s    for c in %s.chunks_mut(%d) {" % (pad, v, k))
+            body = self.pick(["c.sort()", "c.reverse()", "for %s in c.iter_mut() { *%s = { let %s = *%s; %s }; }" % (x, x, x, x, f),
+                              "c.rotate_left(c.len() / 2)"])
+            out.append("%s        s.spawn(move || %s);" % (pad, body if not body.startswith("for") else "{ " + body + " }"))
+            out.append("%s    }" % pad)
+            out.append("%s});" % pad)
+            out.append('%sprintln!("%s th {:?}", %s);' % (pad, fname, v))
+        return out
+
+    PA_STRS = ['""', '"/"', '"a"', '"a/"', '"a//b//"', '"./a"', '"."', '".."', '"a/.."', '"/a/./b/."', '".bashrc"',
+               '"a.tar.gz"', '"a."', '"../x.y/"', '"//x"', '"dir/name.rs"', '"/usr/lib/libc.so.6"', '"x/y/"']
+
+    def m7_pa_str(self, env, ctx):
+        if self.chance(0.3):
+            return 'format!("%s{}%s{}%s", %s, %s)' % (self.pick(["", "/", "d", "./"]), self.pick(["/", ".", "/f.", "//"]),
+                                                     self.pick(["", ".rs", "/", ".a.b"]),
+                                                     self.expr(self.pick(["u8", "i32"]), env, ctx, 2, True)[0],
+                                                     self.expr(self.pick(["u8", "i16"]), env, ctx, 2, True)[0])
+        return self.pick(self.PA_STRS)
+
+    def m7_s_pa(self, env, ctx, pad, ind):
+        """std::path (in scope from M6's end): Path's queries, components, PathBuf's push, pop,
+        set_extension and set_file_name, with_*, comparisons and prefixes, collecting a PathBuf."""
+        if not self.m6_say(ctx, 1):
+            return None
+        fname = ctx.fn.name
+        out = []
+        c = self.r.randint(0, 4)
+        s, s2 = ctx.fresh("pa"), ctx.fresh("pa")
+        out.append("%slet %s = %s;" % (pad, s, self.m7_pa_str(env, ctx)))
+        out.append("%slet %s = %s;" % (pad, s2, self.m7_pa_str(env, ctx)))
+        p = "std::path::Path::new(&%s)" % s
+        q = "std::path::Path::new(&%s)" % s2
+        if c == 0:
+            out.append('%sprintln!("%s pa {:?} {:?} {:?} {:?} {} {} {:?}", %s.file_name(), %s.extension(), %s.file_stem(), %s.parent(), %s.is_absolute(), %s.components().count(), %s.has_root());' % (
+                pad, fname, p, p, p, p, p, p, p))
+        elif c == 1:
+            out.append('%sprintln!("%s pa {:?} {:?}", %s.components().collect::<Vec<_>>(), %s.components().rev().map(|c| c.as_os_str()).collect::<Vec<_>>());' % (
+                pad, fname, p, q))
+        elif c == 2:
+            b = ctx.fresh("pa")
+            out.append("%slet mut %s = std::path::PathBuf::from(&%s);" % (pad, b, s))
+            ops = []
+            for _ in range(self.r.randint(1, 4)):
+                o = self.r.randint(0, 3)
+                if o == 0:
+                    ops.append("%s.push(&%s);" % (b, s2))
+                elif o == 1:
+                    ops.append("let _ = %s.pop();" % b)
+                elif o == 2:
+                    ops.append('let _ = %s.set_extension("%s");' % (b, self.pick(["", "o", "tar.gz", "x"])))
+                else:
+                    ops.append('%s.set_file_name("%s");' % (b, self.pick(["z", "f.txt", ".e"])))
+            out += [pad + o for o in ops]
+            out.append('%sprintln!("%s pa {} {:?} {:?} {:?}", %s.display(), %s, %s.with_extension("md"), %s.with_file_name("w"));' % (pad, fname, b, b, b, b))
+        elif c == 3:
+            # (Path::strip_prefix: not in rsc's std yet, G265)
+            sp = "%s.strip_prefix(&%s).ok()" % (p, s2) if self.known_triggers else "%s.parent()" % q
+            out.append('%sprintln!("%s pa {} {} {} {:?} {:?} {:?}", %s == %s, %s.starts_with(&%s), %s.ends_with(&%s), %s.partial_cmp(%s), %s, %s.join(&%s));' % (
+                pad, fname, p, q, p, s2, p, s2, p, q, sp, p, s2))
+        else:
+            ws = [self.pick(['"a"', '"b.c"', '"/"', '"usr"', '".."', '""']) for _ in range(self.r.randint(0, 4))]
+            b = ctx.fresh("pa")
+            out.append("%slet %s: std::path::PathBuf = [%s].iter().collect();" % (pad, b, ", ".join(ws) if ws else ""))
+            if not ws:
+                out[-1] = "%slet %s: std::path::PathBuf = Vec::<&str>::new().iter().collect();" % (pad, b)
+            out.append('%sprintln!("%s pa [{:>12}] {:?} {:?} {}", %s.display(), %s.to_str(), %s.to_string_lossy(), %s.as_os_str().len());' % (pad, fname, b, b, b, b))
         return out
 
     NX_SRC = """fn nx_first<T: Copy, const N: usize>(a: [T; N]) -> Option<(T, T)> {

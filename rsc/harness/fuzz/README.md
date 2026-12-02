@@ -303,6 +303,20 @@ G204: matching and wrong lengths), `std::num::Wrapping` `+ - *` (G174),
 (G169). A const-generic struct is still unsupported (`CgBuf`, under
 `--known-triggers`).
 
+With `--m7`, `th` statements: std threads, with values computed on the main
+thread and only wrapping arithmetic in the spawned ones, so the output is
+deterministic. They cover `thread::scope` over `chunks` (joined in order)
+and `chunks_mut`, and commutative ops on `AtomicI32`/`AtomicU32`. The board
+has no 64-bit atomics, so rsc's std has no `AtomicI64`. They also cover
+`Arc<Mutex<Vec>>` with `spawn` and `join` (sorted, then `strong_count`),
+and mpsc `channel`/`sync_channel`, with either one ordered producer or many
+producers whose values are collected and sorted. Last are a Vec moved into
+`spawn` (also through `Builder::name`) and the `JoinHandle`'s result. `pa`
+statements cover `std::path`: `Path`'s queries and components, `PathBuf`'s
+`push`, `pop`, `set_extension`, `set_file_name` and `with_*`, comparisons,
+`starts_with`/`ends_with`, `join`, and a collected `PathBuf`. rsc's std has
+no `Path::strip_prefix` yet, so only `--known-triggers` generates it.
+
 `--m7`: iterators over std-lite's `iter.rs`, each statement in a block
 of its own. Sources: ranges, `.iter()` of a slice, array or Vec local,
 `.into_iter()` of a Vec, `.iter_mut()` (then a map that assigns
