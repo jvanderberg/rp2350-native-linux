@@ -329,7 +329,7 @@ impl Builder {
         }
     }
 
-    pub fn spawn_scoped<'scope, 'env, F, T>(self, scope: &'scope Scope<'env>, f: F) -> super::result::Result<ScopedJoinHandle<'scope, T>, io::Error>
+    pub fn spawn_scoped<'scope, 'env, F, T>(self, scope: &'scope Scope<'env>, f: F) -> io::Result<ScopedJoinHandle<'scope, T>>
     where
         F: FnOnce() -> T + Send + 'env,
         T: Send + 'env,

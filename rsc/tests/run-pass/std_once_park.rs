@@ -2,8 +2,7 @@
 //@ std-lite: oracle-only
 // std::sync::Once and OnceLock (a static initialized once by racing
 // threads, set, get_or_init, take, Debug) and
-// thread::park / Thread::unpark (park_timeout: after G260, armrun's
-// time64 timeout).
+// thread::park / park_timeout / Thread::unpark.
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 use std::thread;
@@ -66,5 +65,6 @@ fn main() {
     // a token before park: park returns at once
     thread::current().unpark();
     thread::park();
+    thread::park_timeout(Duration::from_millis(1));
     println!("main parked and back");
 }
