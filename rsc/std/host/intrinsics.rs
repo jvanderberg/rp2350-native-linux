@@ -16,6 +16,14 @@ pub fn needs_drop<T>() -> bool {
     std::mem::needs_drop::<T>()
 }
 
+pub fn size_of_val<T: ?Sized>(v: &T) -> usize {
+    core::mem::size_of_val(v)
+}
+
+pub fn align_of_val<T: ?Sized>(v: &T) -> usize {
+    core::mem::align_of_val(v)
+}
+
 pub fn size_of<T>() -> usize {
     core::mem::size_of::<T>()
 }

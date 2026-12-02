@@ -422,7 +422,7 @@ impl<'a> V<'a> {
                     }
                 }
             }
-            Rvalue::NullaryOp(NullOp::IsCopy | NullOp::NeedsDrop, _) => self.find(TyKind::Bool),
+            Rvalue::NullaryOp(NullOp::IsCopy | NullOp::NeedsDrop | NullOp::IsSized, _) => self.find(TyKind::Bool),
             Rvalue::NullaryOp(..) => self.find(TyKind::Int(crate::ty::IntTy::Usize)),
             Rvalue::Discriminant(p) => {
                 let t = self.place_ty(p)?;
@@ -433,7 +433,8 @@ impl<'a> V<'a> {
             }
             Rvalue::Len(p) => {
                 let t = self.place_ty(p)?;
-                if !matches!(tcx.kind(t), TyKind::Array(..) | TyKind::Slice(_)) {
+                // (G237's size_of_val: of str, a G234 struct or a generic T)
+                if !matches!(tcx.kind(t), TyKind::Array(..) | TyKind::Slice(_) | TyKind::Str | TyKind::Adt(..) | TyKind::Param(_)) {
                     self.fail("Len of a place that is not an array or slice");
                 }
                 self.find(TyKind::Int(crate::ty::IntTy::Usize))

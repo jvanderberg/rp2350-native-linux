@@ -682,6 +682,8 @@ impl<'a> Printer<'a> {
                     NullOp::AlignOf => "AlignOf(",
                     NullOp::IsCopy => "IsCopy(",
                     NullOp::NeedsDrop => "NeedsDrop(",
+                    NullOp::IsSized => "IsSized(",
+                    NullOp::ElemSize => "ElemSize(",
                 });
                 self.ty(*t);
                 self.s(")");
