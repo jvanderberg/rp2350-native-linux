@@ -1608,8 +1608,15 @@ impl<'a> Ck<'a> {
         }
         if pg > 0 && k >= 2 {
             let impl_self = self.s.fninfo[f.0 as usize].self_ty;
+            // G256: `Alias::f` (`type AtomicU8 = Atomic<u8>`): the alias's type
+            let alias = match self.s.mod_scope(self.scope, &segs[..k - 2]).and_then(|sc| if k == 2 { self.s.lookup(sc, segs[0].name, Ns::Type) } else { self.s.lookup_in(sc, segs[k - 2].name, Ns::Type) }) {
+                Some(Def::TyAlias(t)) => self.alias_at(t, segs[k - 2]),
+                _ => None,
+            };
             let written = if segs[k - 2].name == sym::SELF_UPPER {
                 self.self_ty
+            } else if alias.is_some() {
+                alias
             } else {
                 match (segs[k - 2].args, impl_self.map(|t| self.s.tcx.kind(t).clone())) {
                     (Some(ga), Some(TyKind::Adt(a, _))) => {
@@ -4964,19 +4971,7 @@ impl<'a> Ck<'a> {
         } else {
             match if n == 2 { self.s.lookup(sc, s0.name, Ns::Type) } else { self.s.lookup_in(sc, s0.name, Ns::Type) }? {
                 Def::Prim(t) => t,
-                // a generic alias's arguments: given, or inferred
-                Def::TyAlias(t) => {
-                    let n = super::traits::alias_arity(&self.s.tcx, t) as usize;
-                    if n == 0 {
-                        t
-                    } else {
-                        let args = match s0.args {
-                            Some(ga) => self.angle_types(ga, n, s0.sp)?,
-                            None => (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect(),
-                        };
-                        self.s.tcx.subst(t, &args)
-                    }
-                }
+                Def::TyAlias(t) => self.alias_at(t, s0)?,
                 Def::Adt(a) => {
                     let n = self.s.adtinfo[a.0 as usize].params as usize;
                     let args = match s0.args {
@@ -4990,6 +4985,20 @@ impl<'a> Ck<'a> {
         };
         let cands = self.trait_cands(ty, s1.name);
         self.trait_item_value(e, ty, s1, cands)
+    }
+
+    /// Alias type `t` as path segment `s0` names it: its own arguments
+    /// given (`A::<T>`), or inferred.
+    fn alias_at(&mut self, t: TyId, s0: ast::PathSeg) -> Option<TyId> {
+        let n = super::traits::alias_arity(&self.s.tcx, t) as usize;
+        if n == 0 {
+            return Some(t);
+        }
+        let args = match s0.args {
+            Some(ga) => self.angle_types(ga, n, s0.sp)?,
+            None => (0..n).map(|_| self.inf.new_var(VarKind::Gen)).collect(),
+        };
+        Some(self.s.tcx.subst(t, &args))
     }
 
     /// Path `e` as trait item `s1` of `ty`, one of `cands`.

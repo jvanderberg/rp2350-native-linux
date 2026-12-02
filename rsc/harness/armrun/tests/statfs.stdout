@@ -1,0 +1,4 @@
+statvfs /: 0; frsize > 0: true, bsize == frsize: true, blocks > 0: true, bfree <= blocks: true, bavail <= bfree: true, namemax >= 255: true
+fstatvfs /: 0; frsize > 0: true, bsize == frsize: true, blocks > 0: true, bfree <= blocks: true, bavail <= bfree: true, namemax >= 255: true
+same blocks: true
+missing: -1 Some(2)

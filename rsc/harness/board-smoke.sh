@@ -91,7 +91,7 @@ check() {	# check NAME WANT-STATUS WANT-SUBSTRING CMD...
 }
 t0=$(date +%s)
 echo "== the board binary"
-check version 0 "rsc 0.0.1" $E ./rsc --version
+check version 0 "rsc 0.6.0 (" $E ./rsc --version
 check report 0 "sample.rs: " $E ./rsc sample.rs
 check not-implemented 1 "not implemented" $E ./rsc -c sample.rs
 check missing-file 1 "no such file or directory" $E ./rsc nope.rs

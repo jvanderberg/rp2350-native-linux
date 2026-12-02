@@ -12,7 +12,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use crate::sys::{errno_text, Sys};
 
-pub const VERSION: &str = "rsc 0.0.1 (phase 1: no compilation)";
+/// `rsc --version` (build.rs: the package version and BUILD_ID).
+pub use crate::meta::VERSION;
 
 /// Exit statuses, as rustc's: 0 success, 1 a compile error; 2 a usage
 /// error; 101 an internal error (a panic in rsc).

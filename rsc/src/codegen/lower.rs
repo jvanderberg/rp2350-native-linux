@@ -241,8 +241,18 @@ impl<'t> Cx<'t> {
                 s
             }
             DataDef::Extern(name) => self.ext(&name),
+            // G257: std's is its symbol in libstd.a: one copy, and the one
+            // its `.init_array` initializes
+            DataDef::Static { .. } if i < self.tcx.data.lib_len() => self.ext(&static_name(i)),
             DataDef::Static { ty, val } => {
-                // the symbol first: a value may refer back to it
+                // the symbol first: a value may refer back to it (a
+                // library's are global: a program refers to them, above)
+                #[cfg(not(feature = "board"))]
+                let s = match self.obj.keep_calls {
+                    true => self.obj.declare(static_name(i).as_bytes(), Bind::Global),
+                    false => self.obj.declare(b"", Bind::Local),
+                };
+                #[cfg(feature = "board")]
                 let s = self.obj.declare(b"", Bind::Local);
                 self.data[i] = s;
                 let l = self.lay.of(self.tcx, ty);
@@ -256,6 +266,15 @@ impl<'t> Cx<'t> {
                 for (o, d) in rels {
                     let t = self.data_sym(d)?;
                     self.obj.reloc(sec, off + o, t);
+                }
+                // G257: its run-time initializer's `.init_array` entry, in
+                // its archive member: a word after it refers to the entry
+                #[cfg(not(feature = "board"))]
+                if let Some(&(_, f)) = self.tcx.static_inits.iter().find(|x| x.0 .0 as usize == i) {
+                    let e = self.obj.declare(b"", Bind::Local);
+                    self.obj.put_ptr(sec, e, 0);
+                    let f = self.fn_sym(f)?;
+                    self.obj.define_init(e, f);
                 }
                 s
             }
@@ -3200,11 +3219,23 @@ impl Session {
             }
             let s = cx.obj.declare(id.as_bytes(), Bind::Global);
             cx.obj.define_data(s, Sec::Rodata, &[0; 4], 4);
+            // G257: every static, used here or not: a program may refer to it
+            for i in 0..cx.tcx.data.len() {
+                if matches!(cx.tcx.data[i], DataDef::Static { .. }) {
+                    cx.data_sym(DataId(i as u32))?;
+                }
+            }
         }
         let mut stats = self.stats;
         stats.text = cx.obj.text_len();
         Ok((cx.obj, stats))
     }
+}
+
+/// G257: a library static's symbol (`i` its data id): global in the
+/// library's object, an external reference in a program's.
+fn static_name(i: usize) -> String {
+    crate::sema::cat(&["rs.static.", &crate::sema::num(i as u64)])
 }
 
 /// Compile the crate: one object with every body (a [`Session`] fed all

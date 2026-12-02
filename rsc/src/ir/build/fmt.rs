@@ -173,6 +173,14 @@ pub fn finish_synthesized_fns(s: &mut Sema, sink: &mut dyn crate::sema::BodySink
             break;
         }
     }
+    // G257: with std embedded (-Z std=source), std's statics' run-time
+    // initializers run from `.init_array` too, as from libstd.a's: the
+    // statics the crate came to use, now that it has
+    #[cfg(not(feature = "board"))]
+    if s.tcx.lang.entry.is_some() && !s.std_src.is_empty() && s.errors == 0 {
+        build_static_inits(s, sink);
+        build_synthesized(s, sink, &ast, &t);
+    }
 }
 
 /// The synthesized fns not built yet.
@@ -245,9 +253,14 @@ fn build_entry(s: &mut Sema, f: FnId, main: FnId) -> Body {
     let mut b = B::new(s, &ast, &t, f, FileId(0), span, p.i32_);
     b.push_scope();
     // G242: the statics with run-time initializers, in declaration order
+    // (G257: not std's: `.init_array` runs those, `build_static_inits`)
     for i in 0..b.s.consts.len() {
         let ci = &b.s.consts[i];
-        if let (true, Some(init), Some(d)) = (ci.is_static, ci.init, ci.data) {
+        #[cfg(not(feature = "board"))]
+        if b.s.is_std_file(ci.file) {
+            continue;
+        }
+        if let (true, Some(init), Some(d), Some(_)) = (ci.is_static, ci.init, ci.data, ci.body) {
             let rt = b.ty(TyKind::RawPtr(Mutbl::Mut, ci.ty));
             let l = b.to_temp(b.c_data(d, rt), rt, span);
             b.call_into(Callee::Fn(init), Vec::new(), proj(&Place::local(l), Proj::Deref), false, span);
@@ -279,6 +292,40 @@ fn build_entry(s: &mut Sema, f: FnId, main: FnId) -> Body {
     b.pop_scope(span);
     b.term(TermKind::Return, span);
     b.finish()
+}
+
+/// G257: std's statics with run-time initializers, for `-Z build-std`
+/// (and with std embedded, those a crate uses): each one's `rs.sinit.N`
+/// (N its data id) runs it, from libstd.a's `.init_array` in the static's
+/// member (`Tcx::static_inits`), so that a program runs (and links) only
+/// the ones it refers to.
+#[cfg(not(feature = "board"))]
+pub fn build_static_inits(s: &mut Sema, sink: &mut dyn crate::sema::BodySink) {
+    let (ast, t) = (Ast::new(), Tables::default());
+    for i in 0..s.consts.len() {
+        let ci = &s.consts[i];
+        let (Some(init), Some(d), sp, file, ty) = (ci.init, ci.data, ci.sp, ci.file, ci.ty) else { continue };
+        if !s.is_std_file(file) {
+            continue;
+        }
+        let p = s.p;
+        let symbol = cat(&["rs.sinit.", &crate::sema::num(d.0 as u64)]);
+        let name = s.sy.intern(symbol.as_bytes());
+        s.tcx.fns.push(FnDef { name, symbol, kind: FnKind::Local, params: Vec::new(), ret: p.unit, diverges: false, regions: None, span: sp, file, generics: 0, copy_params: 0, instance_of: None });
+        s.fninfo.push(FnInfo { src: FnSrc::Entry, body: None, file, scope: s.prelude, params: Vec::new(), self_ty: None, lts: None, parent_generics: 0, bounds: Vec::new() });
+        let f = FnId(s.tcx.fns.len() as u32 - 1);
+        s.tcx.static_inits.push((d, f));
+        let mut b = B::new(s, &ast, &t, f, file, sp, p.unit);
+        b.push_scope();
+        let rt = b.ty(TyKind::RawPtr(Mutbl::Mut, ty));
+        let l = b.to_temp(b.c_data(d, rt), rt, sp);
+        b.call_into(Callee::Fn(init), Vec::new(), proj(&Place::local(l), Proj::Deref), false, sp);
+        b.pop_scope(sp);
+        b.term(TermKind::Return, sp);
+        let body = b.finish();
+        s.push_body(body);
+        s.flush(sink);
+    }
 }
 
 fn build_str_eq(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId) -> Body {
@@ -477,6 +524,13 @@ impl<'a> B<'a> {
         }
     }
 
+    /// `&place` in a new temp, and its type `&ty`.
+    #[inline(never)]
+    fn shared_ref(&mut self, place: Place, ty: TyId, span: Sp) -> (Local, TyId) {
+        let rt = self.ty(TyKind::Ref(Mutbl::Not, ty));
+        (self.rv_temp(Rvalue::Ref(BorrowKind::Shared, place), rt, span), rt)
+    }
+
     fn ptr_of(&mut self, place: Place, ty: TyId, m: Mutbl, span: Sp) -> Operand {
         let p = self.s.p;
         let rt = self.ty(TyKind::Ref(m, ty));
@@ -540,8 +594,7 @@ impl<'a> B<'a> {
             // `&[T]`: a thin pointer to it would lose the length, and its
             // Debug fn would call itself
             TyKind::Slice(_) => {
-                let rt = self.ty(TyKind::Ref(Mutbl::Not, ty));
-                let sr = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, place), rt, span);
+                let (sr, rt) = self.shared_ref(place, ty, span);
                 return self.fmt_value(tgt, Place::local(sr), rt, debug, ret, span);
             }
             // G135: core's text
@@ -611,8 +664,7 @@ impl<'a> B<'a> {
                 if let TyKind::Dyn(..) = k {
                     let tr = if debug { self.s.debug_trait } else { self.s.display_trait };
                     let decl = self.s.traits[tr as usize].items[0].decl;
-                    let rt = self.ty(TyKind::Ref(Mutbl::Not, ty));
-                    let sr = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, place), rt, span);
+                    let sr = self.shared_ref(place, ty, span).0;
                     let c = self.s.callee(decl, alloc::vec![ty]);
                     return self.fmt_call(c, sr, g, ret, span);
                 }
@@ -621,8 +673,7 @@ impl<'a> B<'a> {
                 // body inline at the place
                 if matches!(k, TyKind::Adt(..)) && self.s.tcx.unsized_tail(ty).is_some() {
                     if let Some(uf) = user_fmt(self.s, ty, debug) {
-                        let rt = self.ty(TyKind::Ref(Mutbl::Not, ty));
-                        let sr = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, place), rt, span);
+                        let sr = self.shared_ref(place, ty, span).0;
                         return self.fmt_call(Callee::Fn(uf), sr, g, ret, span);
                     }
                     if debug {
@@ -669,8 +720,7 @@ impl<'a> B<'a> {
         }
         let (pl, t) = self.deref_place(place.clone(), ty, span);
         if Some(a) == self.s.lang_vec {
-            let rt = self.ty(TyKind::Ref(Mutbl::Not, t));
-            let r = self.rv_temp(Rvalue::Ref(BorrowKind::Shared, pl), rt, span);
+            let (r, rt) = self.shared_ref(pl, t, span);
             return Some((Place::local(r), rt));
         }
         Some((pl, t))
@@ -856,7 +906,7 @@ impl<'a> B<'a> {
                 let d = self.s.rt_data(if err { RtData::Stderr } else { RtData::Stdout });
                 let w = self.c_data(d, p.ptr_m);
                 let plan = plan.unwrap_or_default();
-                self.write_fmt(w, &plan, nl, None, span);
+                self.write_fmt(w, &plan, nl, None, true, span);
                 self.assign(dest, Rvalue::Use(self.c_unit()), span);
             }
             b"write" | b"writeln" => {
@@ -876,7 +926,7 @@ impl<'a> B<'a> {
                 } else {
                     Operand::Copy(proj(&g, Proj::Field(0)))
                 };
-                self.write_fmt(w, &plan, name.ends_with(b"ln"), None, span);
+                self.write_fmt(w, &plan, name.ends_with(b"ln"), None, false, span);
                 let rv = self.fmt_ok();
                 self.assign(dest, rv, span);
             }
@@ -891,12 +941,16 @@ impl<'a> B<'a> {
                 }) else {
                     return;
                 };
+                // (G251: in a scope of its own: rustc's format! is a block,
+                // so its arguments' temporaries drop when it ends)
+                self.push_scope();
                 let s = self.temp(st, span);
                 let c = self.s.callee(new, Vec::new());
                 self.call_into(c, Vec::new(), Place::local(s), false, span);
                 let k = self.string_sink(Place::local(s), st, span);
-                self.write_fmt(k, &plan.unwrap_or_default(), false, None, span);
+                self.write_fmt(k, &plan.unwrap_or_default(), false, None, false, span);
                 self.assign(dest, Rvalue::Use(Operand::Move(Place::local(s))), span);
+                self.pop_scope(span);
             }
             b"panic" | b"unreachable" | b"todo" | b"unimplemented" => {
                 let (base, sep): (&[u8], &[u8]) = match &name[..] {
@@ -967,7 +1021,7 @@ impl<'a> B<'a> {
                         let head: &[u8] = if ne { b"assertion `left != right` failed: " } else { b"assertion `left == right` failed: " };
                         let hs = self.c_str(head);
                         self.rt(RtFn::Write, alloc::vec![wo.clone(), hs], span);
-                        self.write_fmt(wo, pl, false, None, span);
+                        self.write_fmt(wo, pl, false, None, false, span);
                         self.rt(RtFn::PanicAssertEnd, alloc::vec![lp, dfo, rp, dfb], span);
                     }
                 }
@@ -1011,7 +1065,7 @@ impl<'a> B<'a> {
             o => o,
         };
         let (fail, join) = (self.new_block(), self.new_block());
-        self.write_fmt(w, plan, nl, Some(fail), span);
+        self.write_fmt(w, plan, nl, Some(fail), false, span);
         let r = self.temp(self.s.fmt_result, span);
         let ok = self.fmt_ok();
         self.assign(Place::local(r), ok, span);
@@ -1084,7 +1138,7 @@ impl<'a> B<'a> {
             let s = self.c_str(prefix);
             self.rt(RtFn::Write, alloc::vec![wo.clone(), s], span);
         }
-        self.write_fmt(wo, plan, false, None, span);
+        self.write_fmt(wo, plan, false, None, false, span);
         self.rt(RtFn::PanicEnd, Vec::new(), span);
     }
 
@@ -1125,18 +1179,37 @@ impl<'a> B<'a> {
         let ty = self.adjusted_ty(x, self.ety(x));
         let l = self.temp(ty, span);
         self.expr_into(Place::local(l), x);
+        // (G251: dropped before the temporaries made computing it, as
+        // rustc's: a `Ref` guard before its RefCell temporary)
+        self.initialized(l);
         Place::local(l)
     }
 
     /// The pieces of `plan` to sink `w`; `nl` appends a newline.
     /// The pieces of `plan` into sink `w`; with `stop`, to that block at
     /// the first piece that fails (an io write!'s fmt::Error).
-    fn write_fmt(&mut self, w: Operand, plan: &FmtPlan, nl: bool, stop: Option<Bb>, span: Sp) {
-        let mut places = Vec::new();
-        let mut tys = Vec::new();
+    /// `lock`: print!'s (G244): rs_out_lock once the arguments are
+    /// evaluated (as rustc's stdout lock), rs_out_unlock after the pieces.
+    fn write_fmt(&mut self, w: Operand, plan: &FmtPlan, nl: bool, stop: Option<Bb>, lock: bool, span: Sp) {
+        let mut places: Vec<Place> = Vec::new();
+        let mut tys: Vec<TyId> = Vec::new();
+        // rustc's format_args borrows each argument as it is evaluated, so
+        // a later argument's code (`q.pop()`) can't take an earlier one
+        // mutably (E0502): before an argument with code, the non-scalar
+        // ones before it are borrowed here, and the borrows held to the end
+        // (a FakeRead). Not a scalar: its borrow would make it address-taken.
+        let (mut held, mut nb) = (Vec::new(), 0);
         for a in plan.args.iter() {
             match *a {
                 crate::sema::typeck::FmtSrc::Expr(x) => {
+                    if !crate::sema::typeck::is_place(self.ast, x) {
+                        for k in nb..places.len() {
+                            if matches!(self.s.tcx.kind(tys[k]), TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..)) {
+                                held.push(self.shared_ref(places[k].clone(), tys[k], span).0);
+                            }
+                        }
+                        nb = places.len();
+                    }
                     tys.push(self.adjusted_ty(x, self.ety(x)));
                     places.push(self.arg_place(x, span));
                 }
@@ -1166,6 +1239,9 @@ impl<'a> B<'a> {
             }
         }
         let st = stop.map(|_| self.temp(self.s.p.i32_, span));
+        if lock {
+            self.rt(RtFn::OutLock, Vec::new(), span);
+        }
         for pc in pieces.iter() {
             match pc {
                 FPiece::Lit(b) => {
@@ -1189,11 +1265,17 @@ impl<'a> B<'a> {
                 self.cur = next;
             }
         }
+        if lock {
+            self.rt(RtFn::OutUnlock, Vec::new(), span);
+        }
         // G194: rustc's format_args borrows every argument until the call,
         // so a loan an argument holds (`x` of `let x = &mut v`) is live while
         // a later argument reads its place: borrowck's use of each, no code
         for pl in places {
             self.stmt(StmtKind_::FakeRead(pl), span);
+        }
+        for l in held {
+            self.stmt(StmtKind_::FakeRead(Place::local(l)), span);
         }
     }
 

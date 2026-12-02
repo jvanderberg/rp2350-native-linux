@@ -1,0 +1,10 @@
+true 2 loaded
+Once { .. } OnceLock("loaded")
+OnceLock(<uninit>) None
+Ok(())
+Err(2)
+Some(1) OnceLock(1)
+Some("x") None true
+forced false
+unparked
+main parked and back

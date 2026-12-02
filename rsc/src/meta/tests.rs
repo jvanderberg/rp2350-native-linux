@@ -106,20 +106,24 @@ fn false_edge_round_trip() {
     assert_eq!(format!("{b:?}"), format!("{d:?}"));
 }
 
-/// Item 8: an interner with a lazy block numbers and finds every string
-/// as one that interned them all, reads none of them to import them,
-/// keeps none it only rehashed (growing past the block), and keeps each
-/// it was asked for.
+/// Item 8, G262: an interner with a lazy block numbers and finds every
+/// string as one that interned them all, reads none of them to begin it
+/// (its index finds them), and keeps each it was asked for or read.
 #[test]
 fn lazy_strings_match_eager() {
-    use crate::syntax::intern::{Interner, LazyStrs};
+    use crate::syntax::intern::{Interner, LazyStrs, Sym};
     use std::cell::Cell;
+    use std::collections::HashMap;
     use std::rc::Rc;
-    struct Src(Vec<Vec<u8>>, Rc<Cell<u32>>);
+    struct Src(Vec<Vec<u8>>, HashMap<Vec<u8>, u32>, Rc<Cell<u32>>);
     impl LazyStrs for Src {
         fn read(&self, k: u32) -> Vec<u8> {
-            self.1.set(self.1.get() + 1);
+            self.2.set(self.2.get() + 1);
             self.0[k as usize].clone()
+        }
+        fn find(&self, s: &[u8], h: u32) -> Option<u32> {
+            assert_eq!(h, crate::syntax::intern::hash(s));
+            self.1.get(s).copied()
         }
     }
     // a block with strings already interned before it (dups), one long one
@@ -127,34 +131,42 @@ fn lazy_strings_match_eager() {
     strs[7] = b"self".to_vec();
     strs[1500] = b"before".to_vec();
     strs[2999] = std::vec![b'x'; 5000];
+    let index = strs.iter().enumerate().map(|(k, s)| (s.clone(), k as u32)).collect();
     let reads = Rc::new(Cell::new(0));
     let (mut a, mut b) = (Interner::new(), Interner::new());
     for it in [&mut a, &mut b] {
         it.intern(b"before");
     }
-    b.begin_lazy(Rc::new(Src(strs.clone(), reads.clone())), strs.len());
+    let lo = b.len() as u32;
+    let dups = b.begin_lazy(Rc::new(Src(strs.clone(), index, reads.clone())), strs.len()).unwrap();
+    assert!(b.begin_lazy(Rc::new(Src(Vec::new(), HashMap::new(), reads.clone())), 0).is_none());
+    assert_eq!(dups, [(7, a.intern(b"self")), (1500, a.intern(b"before"))]);
+    // the block's symbols as `Remap::sym` numbers them
+    let remap = crate::meta::Remap { lazy_syms: Some((lo, strs.len() as u32, dups)), ..Default::default() };
     for (k, s) in strs.iter().enumerate() {
-        assert_eq!(a.intern(s), b.intern_lazy(s, k as u32));
+        assert_eq!(a.intern(s), remap.sym(k as u32).unwrap());
     }
-    assert_eq!(reads.get(), 0);
-    // after the block: new symbols (growing the table past it) and old ones
+    assert_eq!((a.len(), reads.get()), (b.len(), 0));
+    // after the block: new symbols (growing the table past it) and old
+    // ones, some the block's (found by the index, read none)
     for i in 0..6000 {
         let s = format!("t{}", i % 4500);
         assert_eq!(a.intern(s.as_bytes()), b.intern(s.as_bytes()));
+        if i % 600 == 0 {
+            assert_eq!(a.intern(&strs[i / 3]), b.intern(&strs[i / 3]));
+        }
     }
-    assert_eq!(a.len(), b.len());
-    // each looked up is read once (rehashing kept none; a probe reads
-    // another only on a fingerprint match: rarely)
-    let r0 = reads.get();
+    assert_eq!((a.len(), reads.get()), (b.len(), 0));
     for s in strs.iter().step_by(97) {
         assert_eq!(a.lookup(s), b.lookup(s));
     }
-    assert!((r0 + 31..r0 + 40).contains(&reads.get()), "{r0} {}", reads.get());
-    let sym = crate::syntax::intern::Sym::from_index;
-    let held: Vec<&[u8]> = (0..a.len() as u32).map(|i| b.get(sym(i))).collect();
+    assert_eq!(reads.get(), 0);
+    // each string read once, when first got
+    let held: Vec<&[u8]> = (0..a.len() as u32).map(|i| b.get(Sym::from_index(i))).collect();
     let r1 = reads.get();
+    assert!(r1 > 2000 && r1 < 3000, "{r1}");
     for (i, h) in held.iter().enumerate() {
-        assert_eq!((*h, b.get(sym(i as u32))), (a.get(sym(i as u32)), *h));
+        assert_eq!((*h, b.get(Sym::from_index(i as u32))), (a.get(Sym::from_index(i as u32)), *h));
     }
     assert_eq!(reads.get(), r1);
     assert_eq!(b.lookup(b"nope"), None);
@@ -262,7 +274,7 @@ fn ascribe_place_round_trip() {
     let (c, mut b) = g
         .iter()
         .filter_map(|(_, c, bs)| Some((c.as_ref()?, bs)))
-        .find_map(|(c, bs)| bs.iter().find(|b| b.locals.len() > 1).map(|b| (c, b.clone())))
+        .find_map(|(c, bs)| bs.iter().find(|b| b.arg_count >= 1).map(|b| (c, b.clone())))
         .expect("a body with a local");
     let span = b.blocks[0].term.span;
     let p = Place { local: crate::ir::Local(1), proj: Vec::new() };
@@ -290,7 +302,7 @@ fn box_frees_round_trip() {
     let (c, mut b) = g
         .iter()
         .filter_map(|(_, c, bs)| Some((c.as_ref()?, bs)))
-        .find_map(|(c, bs)| bs.iter().find(|b| b.locals.len() > 1).map(|b| (c, b.clone())))
+        .find_map(|(c, bs)| bs.iter().find(|b| b.arg_count >= 1).map(|b| (c, b.clone())))
         .expect("a body with a local");
     let one = c.tcx.fns.iter().position(|f| f.params.len() == 1).map(|i| FnId(i as u32)).expect("a one-parameter fn");
     let (t0, t1) = (b.locals[0].ty, b.locals[1].ty);
@@ -659,7 +671,7 @@ fn rmeta_static_data() {
 /// DIGEST; a change to irb's programs updates DIGEST alone.
 #[test]
 fn format_pinned() {
-    const DIGEST: u64 = 0x5059_fb23_0041_a315;
+    const DIGEST: u64 = 0x2abf_21ec_0136_495e;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut n = 0;
     for p in crate::codegen::test_programs() {
@@ -675,7 +687,7 @@ fn format_pinned() {
         n += 1;
     }
     assert!(n > 10);
-    assert_eq!((rmeta::FORMAT, h), (19, DIGEST), "the .rmeta encoding changed: bump FORMAT (and DIGEST)");
+    assert_eq!((rmeta::FORMAT, h), (20, DIGEST), "the .rmeta encoding changed: bump FORMAT (and DIGEST)");
 }
 
 /// The closure table (M6, contract 3.1.8): codegen's closures program

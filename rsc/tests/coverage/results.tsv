@@ -57,13 +57,13 @@ control/labeled	3	works
 control/loop_break	1	works		
 control/loop_value	1	works		
 control/while_loop	1	works		
-design/arc_mutex	3	design	threads: error: this part of the standard library is not supported in rsc	5:10: error: this part of the standard library is not supported in rsc
+design/arc_mutex	3	works		
 design/async	3	design	async: error: an `async fn` is not supported in rsc	5:1: error: an `async fn` is not supported in rsc
 design/command	4	design	processes (std::process::Command): error: this part of the standard library is not supported in rsc	5:19: error: this part of the standard library is not supported in rsc
 design/const_generic	2	design	const generics: error: a const generic parameter is not supported in rsc	8:12: error: a const generic parameter is not supported in rsc | 8:41: error[E0425]: cannot find value `N` in this scope | 9:1: error[E0116]: cannot define inherent `impl` for `()` | 9:22: error[E0107]: wrong number of generic arguments: expected 0, found 1 | 9:26: error[E0412]: cannot find type `N` in this scope
 design/instant	3	design	clocks (std::time): error: this part of the standard library is not supported in rsc	5:27: error: this part of the standard library is not supported in rsc
-design/mpsc	3	design	threads: error: this part of the standard library is not supported in rsc	5:10: error: this part of the standard library is not supported in rsc | 6:10: error: this part of the standard library is not supported in rsc
-design/thread_spawn	2	design	threads: error: this part of the standard library is not supported in rsc	5:10: error: this part of the standard library is not supported in rsc
+design/mpsc	3	works		
+design/thread_spawn	2	works		
 errors/asserts	1	works		
 errors/box_dyn_error	2	works		
 errors/box_dyn_from	2	works		
@@ -137,7 +137,7 @@ io/fs_errors	3	works
 io/fs_rw	2	works		
 io/open_options	3	works		
 io/parse_input	1	works		
-io/path	3	reject-l	error: this part of the standard library is not supported in rsc	4:10: error: this part of the standard library is not supported in rsc
+io/path	3	works		
 io/process_exit	2	works		
 io/read_line	1	works		
 io/read_to_string	2	works		
@@ -305,6 +305,15 @@ structs/nested	1	works
 structs/tuple_struct	2	works		
 structs/unit_struct	3	works		
 structs/update_syntax	2	works		
+threads/channel_producers	3	works		
+threads/condvar	4	works		
+threads/join_handles	2	works		
+threads/move_vec	2	works		
+threads/mutex_counter	3	works		
+threads/once_rwlock	4	works		
+threads/scope	3	works		
+threads/static_atomic	3	works		
+threads/thread_pool	3	works		
 traits/as_ref	3	works		
 traits/assoc_const	3	works		
 traits/assoc_type	2	works		

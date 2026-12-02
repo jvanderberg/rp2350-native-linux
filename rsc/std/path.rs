@@ -392,7 +392,7 @@ impl<'a> fmt::Display for Display<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.path.to_str() {
             Some(s) => fmt::Display::fmt(s, f),
-            None => f.write_str(&String::from_utf8_lossy(self.path.bytes())),
+            None => f.write_str(&*String::from_utf8_lossy(self.path.bytes())),
         }
     }
 }

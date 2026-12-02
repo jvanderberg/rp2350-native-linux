@@ -1,0 +1,6 @@
+started true
+[5, 5, 5]
+WaitTimeoutResult(true) true
+1 true
+1 false Condvar { .. }
+sum 190

@@ -574,7 +574,7 @@ fn msg(code: &str) -> &'static str {
         "E0515" => "cannot return a reference to data owned by the current function",
         "E0716" => "temporary value dropped while borrowed",
         "E0713" => "borrow may still be in use when destructor runs",
-        "E0373" => "closure may outlive the borrowed value's scope, but it borrows it",
+        "E0373" => "closure may outlive the current function, but it borrows a value owned by the current function",
         "E0500" => "closure requires unique access but it is already borrowed",
         "E0501" => "cannot borrow because previous closure requires unique access",
         "E0524" => "two closures require unique access at the same time",

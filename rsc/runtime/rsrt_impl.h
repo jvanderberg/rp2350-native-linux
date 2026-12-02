@@ -4,6 +4,11 @@
 
 #include "rsrt.h"
 
+/* (tcc defines it only in its stdatomic.h; 5 is gcc's too) */
+#ifndef __ATOMIC_SEQ_CST
+#define __ATOMIC_SEQ_CST 5
+#endif
+
 /* Write the whole buffer to fd, retrying EINTR and short writes. Returns 0
  * or the errno. */
 int rs__write_fd(int fd, const char *p, size_t n);
@@ -42,8 +47,22 @@ int rs__pad_integral(rs_sink *w, const rs_spec *s, int nonneg,
 int rs__pad_parts(rs_sink *w, const rs_spec *s, const char *sign,
 	const char *body, size_t n);
 
-/* Flush stdout, ignoring errors (exit and panic paths). */
+/* Flush stdout, ignoring errors (exit and panic paths). A thread that
+ * isn't the one printing skips it rather than wait. */
 void rs__stdout_flush_quiet(void);
+
+/* Threads (io.c; thread.c sets them at the first spawn): whether one was
+ * spawned (the locks are no-ops until then), and the current thread's
+ * name for the panic header. */
+extern volatile uint32_t rs__threaded;
+extern const char *(*rs__thread_name)(size_t *len);
+struct timespec;
+uint32_t rs__cas(volatile uint32_t *p, uint32_t old, uint32_t new_);
+uint32_t rs__xchg(volatile uint32_t *p, uint32_t v);
+long rs__futex(volatile uint32_t *a, int op, uint32_t v, const struct timespec *ts);
+void rs__lock(volatile uint32_t *w);
+void rs__unlock(volatile uint32_t *w);
+int32_t rs__tid(void);
 
 /* Does `{:?}` of c print it as \u{...}? (Not counting \0 \t \r \n \\ and
  * the quotes.) */
