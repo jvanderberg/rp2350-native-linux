@@ -891,12 +891,16 @@ impl<'a> B<'a> {
                 }) else {
                     return;
                 };
+                // (G251: in a scope of its own: rustc's format! is a block,
+                // so its arguments' temporaries drop when it ends)
+                self.push_scope();
                 let s = self.temp(st, span);
                 let c = self.s.callee(new, Vec::new());
                 self.call_into(c, Vec::new(), Place::local(s), false, span);
                 let k = self.string_sink(Place::local(s), st, span);
                 self.write_fmt(k, &plan.unwrap_or_default(), false, None, span);
                 self.assign(dest, Rvalue::Use(Operand::Move(Place::local(s))), span);
+                self.pop_scope(span);
             }
             b"panic" | b"unreachable" | b"todo" | b"unimplemented" => {
                 let (base, sep): (&[u8], &[u8]) = match &name[..] {
@@ -1125,6 +1129,9 @@ impl<'a> B<'a> {
         let ty = self.adjusted_ty(x, self.ety(x));
         let l = self.temp(ty, span);
         self.expr_into(Place::local(l), x);
+        // (G251: dropped before the temporaries made computing it, as
+        // rustc's: a `Ref` guard before its RefCell temporary)
+        self.initialized(l);
         Place::local(l)
     }
 
