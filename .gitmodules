@@ -1,0 +1,3 @@
+[submodule "tinyrust"]
+	path = tinyrust
+	url = https://github.com/jvanderberg/tinyrust

@@ -1,4 +1,0 @@
-Some(12) None
-None Some(6)
-Err("bad five") Some("6")
-Ok(10)

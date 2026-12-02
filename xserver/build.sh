@@ -15,7 +15,7 @@
 # and the board's sysroot: ATRANS_SYSROOT, a directory with lib/libc.a or
 # atrans-sysroot.tar.gz (atrans/run-build.sh makes out/atrans-sysroot.tar.gz);
 # by default out/atrans-sysroot.tar.gz, else ~/.cache/rp2350-native-work/
-# tcc-sysroot-board (rsc/harness/native-setup.sh unpacks it there).
+# tcc-sysroot-board (tinyrust/harness/native-setup.sh unpacks it there).
 set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd)
 REPO=$(dirname "$H")

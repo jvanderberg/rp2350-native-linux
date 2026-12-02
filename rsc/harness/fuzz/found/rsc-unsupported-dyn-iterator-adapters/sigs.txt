@@ -1,1 +1,0 @@
-rsc-unsupported|error: this use of a `dyn` is not supported in rsc

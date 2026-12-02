@@ -32,9 +32,11 @@ an idle process to SD and restore it to a different spot in RAM.
 
 ### Rust on the board
 
-rsc compiles a subset of Rust directly on the RP2350. It links programs with
-the board’s TinyCC linker so you can run them from the same shell.
-[Supported Rust, installation, and examples](rsc/README.md)
+[tinyrust](https://github.com/jvanderberg/tinyrust) compiles a subset of
+Rust directly on the RP2350. It links programs with the board’s TinyCC linker
+so you can run them from the same shell. It is a submodule at `tinyrust/`
+(`git submodule update --init tinyrust`).
+[Supported Rust, installation, and examples](tinyrust/README.md)
 
 ## Hardware
 

@@ -1,8 +1,8 @@
 //! os_linux.rs - the C library on the board: musl, 32-bit Arm, 64-bit
-//! time_t. This is the half of the system interface rsc compiles.
+//! time_t. This is the half of the system interface tinyrust compiles.
 //!
 //! Every call is an `extern "C"` declaration whose parameters are scalars
-//! or raw pointers (rsc has no `#[repr(C)]` structs), so C structures are
+//! or raw pointers (tinyrust has no `#[repr(C)]` structs), so C structures are
 //! plain byte buffers and the functions below read their fields at the
 //! offsets of musl's arm headers (/usr/lib/atrans/include/bits/*.h).
 //!

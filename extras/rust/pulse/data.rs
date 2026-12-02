@@ -63,7 +63,7 @@ impl Hist {
     }
 
     fn push(&mut self, x: u32) {
-        // rsc gap G252: no <[T]>::copy_within; rotate_left does the same here
+        // tinyrust gap G252: no <[T]>::copy_within; rotate_left does the same here
         self.v.rotate_left(1);
         self.v[HIST - 1] = x;
     }
@@ -207,7 +207,7 @@ fn lines(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
 /// At most max bytes of s, as a String.
 fn clip(s: &[u8], max: usize) -> String {
     let n = if s.len() > max { max } else { s.len() };
-    // rsc gap G253: from_utf8_lossy returns String, not Cow<str>, so
+    // tinyrust gap G253: from_utf8_lossy returns String, not Cow<str>, so
     // .into_owned() is missing; to_string() works on both
     String::from_utf8_lossy(&s[..n]).to_string()
 }
@@ -356,7 +356,7 @@ impl Data {
                 }
                 ncpu += 1;
             } else if line.starts_with(b"intr ") {
-                // rsc gap G254: no std::slice::from_mut; a one-element array instead
+                // tinyrust gap G254: no std::slice::from_mut; a one-element array instead
                 let mut v = [self.intr_cur];
                 scan_u64s(&line[5..], &mut v);
                 self.intr_cur = v[0];

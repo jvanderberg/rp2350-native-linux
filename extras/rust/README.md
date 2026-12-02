@@ -1,9 +1,9 @@
 # extras/rust
 
-Ports of C extras to Rust, written in the subset that [rsc](../../rsc/README.md),
+Ports of C extras to Rust, written in the subset that [tinyrust](../../tinyrust/README.md),
 the board's own Rust compiler, accepts and compiled on the board with it.
-Each one was a test of rsc on a real program. Each port's GAPS.md lists
-the rsc gaps it found, with their work items, and how the port worked
+Each one was a test of tinyrust on a real program. Each port's GAPS.md lists
+the tinyrust gaps it found, with their work items, and how the port worked
 around them while they were open.
 
 | Directory | Port of | Size | On the board |
@@ -13,18 +13,18 @@ around them while they were open.
 
 ## Building
 
-Each directory's `build.sh` compiles the port with rsc on the board. It
-expects rsc's board tree in `./rsc/` (rsc, `lib/std.rmeta`, `lib/libstd.a`,
-`lib/librsrt.a`, made by `rsc/harness/pack-board.sh`), and puts scratch
-files in `/mnt/sd/.rsc-tmp`:
+Each directory's `build.sh` compiles the port with tinyrust on the board. It
+expects tinyrust's board tree in `./tinyrust/` (tinyrust, `lib/std.rmeta`, `lib/libstd.a`,
+`lib/librsrt.a`, made by `tinyrust/harness/pack-board.sh`), and puts scratch
+files in `/mnt/sd/.tinyrust-tmp`:
 
 ```
 # ./build.sh && ./mc
 ```
 
-rsc compiles a crate as a whole, so a large port needs one free memory
+tinyrust compiles a crate as a whole, so a large port needs one free memory
 block about as big as its peak. Check `cat /proc/atrans` ("largest free")
 first. A freshly booted board has about 2.1 MB free.
 
 On a Mac, each port also builds with rustc, which is how they were checked
-before being compiled with rsc: `rustc --edition 2021 -O main.rs`.
+before being compiled with tinyrust: `rustc --edition 2021 -O main.rs`.

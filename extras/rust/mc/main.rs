@@ -1,5 +1,5 @@
 //! mc-rs - a Midnight Commander lookalike: two panels, F-key bar, menus.
-//! A port of ../../mc (C) to the Rust subset that rsc compiles on the board.
+//! A port of ../../mc (C) to the Rust subset that tinyrust compiles on the board.
 //!
 //! Screen layout (rows):
 //!

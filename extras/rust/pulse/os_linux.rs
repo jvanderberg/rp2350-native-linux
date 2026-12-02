@@ -1,11 +1,11 @@
 //! os_linux.rs - the C library on the board: musl, 32-bit Arm, 64-bit
-//! time_t. This is the half of the system interface rsc compiles.
+//! time_t. This is the half of the system interface tinyrust compiles.
 //!
 //! C structures are `#[repr(C)]` structs laid out as in musl's arm headers
 //! (/usr/lib/atrans/include). musl's 32-bit ports keep the old 32-bit-time
 //! functions under the plain names and redirect the headers to
 //! `__*_time64` versions (`__REDIR` in time.h); `#[link_name]` does the
-//! same here. rsc has no variadic declarations, so `ioctl` and `fcntl` are
+//! same here. tinyrust has no variadic declarations, so `ioctl` and `fcntl` are
 //! declared with three fixed arguments: on the board's EABI a variadic
 //! call passes them the same way.
 #![allow(dead_code)]

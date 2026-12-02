@@ -1,7 +1,7 @@
 #!/bin/sh
 # board.sh A B [OUT]: run.sh's cases on the board. A and B are programs in
 # /mnt/sd/extras/pulse-rs (say pulse-c, from test/cref.sh built there with
-# tcc, and pulse, built there by rsc); the fixtures are in fx/ there
+# tcc, and pulse, built there by tinyrust); the fixtures are in fx/ there
 # (mkfixtures.py's output). drive.py runs on this machine and reaches the
 # board with ssh -tt, over one shared connection so the fixture switch
 # (a rename on the board) is quick.
