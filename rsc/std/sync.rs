@@ -1,8 +1,9 @@
-//! `std::sync` (G245, threads L1; contract 3.5.7): `atomic` (core 1.97's
+//! `std::sync` (threads; contract 3.5.7): `atomic` (core 1.97's
 //! generic `Atomic<T>` with its aliases, over librsrt's SeqCst atomics),
 //! `Arc` and `Weak` (rc.rs's RcBox with atomic counts; a sized T), and
 //! `Mutex` (std's futex mutex: 0 unlocked, 1 locked, 2 contended) with
-//! its guard and LockResult. No unwinding in rsc, so a lock is never
+//! its guard and LockResult, `Condvar` (a futex sequence number) and
+//! `mpsc` (a Mutex'd queue and two Condvars). No unwinding in rsc, so a lock is never
 //! poisoned (a panicking thread ends the process).
 
 use super::boxed::Box;
@@ -16,6 +17,7 @@ use super::intrinsics::{align_of, forget, ptr_read, rs_dealloc, rs_futex_wait, r
 use super::ops::{Deref, DerefMut, Drop};
 use super::option::Option::{self, None, Some};
 use super::result::Result::{self, Err, Ok};
+use super::time::Duration;
 use atomic::{AtomicU32, AtomicUsize, Ordering::SeqCst};
 
 /// `std::sync::atomic`: every operation is SeqCst whatever the Ordering
@@ -747,5 +749,557 @@ impl<'a, T: fmt::Debug> fmt::Debug for MutexGuard<'a, T> {
 impl<'a, T: fmt::Display> fmt::Display for MutexGuard<'a, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&**self, f)
+    }
+}
+
+// ---- Condvar ----
+
+/// std's futex condvar: a sequence number that a waiter sleeps on, and a
+/// notify bumps and wakes.
+pub struct Condvar {
+    seq: AtomicU32,
+}
+
+/// Whether a timed wait ended by its timeout (std's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitTimeoutResult(bool);
+
+impl WaitTimeoutResult {
+    pub fn timed_out(&self) -> bool {
+        self.0
+    }
+}
+
+/// A Duration as the futex's nanoseconds (u64::MAX: forever).
+fn nanos(d: Duration) -> u64 {
+    if d.as_secs() > 18_446_744_072 {
+        u64::MAX
+    } else {
+        d.as_secs() * 1_000_000_000 + d.subsec_nanos() as u64
+    }
+}
+
+// (the waits' LockResult written out: G255)
+impl Condvar {
+    pub const fn new() -> Condvar {
+        Condvar { seq: AtomicU32::new(0) }
+    }
+
+    /// Unlocks `g`'s mutex, sleeps until a notify (or `ns`), relocks:
+    /// true if it timed out.
+    fn sleep<T>(&self, g: &MutexGuard<'_, T>, ns: u64) -> bool {
+        let s = self.seq.load(SeqCst);
+        g.lock.raw_unlock();
+        let r = unsafe { rs_futex_wait(self.seq.as_ptr() as *const u32, s, ns) };
+        g.lock.raw_lock();
+        r == 110
+    }
+
+    pub fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> Result<MutexGuard<'a, T>, PoisonError<MutexGuard<'a, T>>> {
+        self.sleep(&guard, u64::MAX);
+        Ok(guard)
+    }
+
+    pub fn wait_while<'a, T, F: FnMut(&mut T) -> bool>(&self, guard: MutexGuard<'a, T>, condition: F) -> Result<MutexGuard<'a, T>, PoisonError<MutexGuard<'a, T>>> {
+        let mut g = guard;
+        let mut c = condition;
+        while c(&mut *g) {
+            self.sleep(&g, u64::MAX);
+        }
+        Ok(g)
+    }
+
+    pub fn wait_timeout<'a, T>(&self, guard: MutexGuard<'a, T>, dur: Duration) -> Result<(MutexGuard<'a, T>, WaitTimeoutResult), PoisonError<(MutexGuard<'a, T>, WaitTimeoutResult)>> {
+        let t = self.sleep(&guard, nanos(dur));
+        Ok((guard, WaitTimeoutResult(t)))
+    }
+
+    /// std's, but with no clock: each wait after a wake-up gets the whole
+    /// duration again; a timeout ends it (timed out if the condition
+    /// still holds, as std's).
+    pub fn wait_timeout_while<'a, T, F: FnMut(&mut T) -> bool>(&self, guard: MutexGuard<'a, T>, dur: Duration, condition: F) -> Result<(MutexGuard<'a, T>, WaitTimeoutResult), PoisonError<(MutexGuard<'a, T>, WaitTimeoutResult)>> {
+        let mut g = guard;
+        let mut c = condition;
+        while c(&mut *g) {
+            if self.sleep(&g, nanos(dur)) {
+                let t = c(&mut *g);
+                return Ok((g, WaitTimeoutResult(t)));
+            }
+        }
+        Ok((g, WaitTimeoutResult(false)))
+    }
+
+    pub fn notify_one(&self) {
+        self.seq.fetch_add(1, SeqCst);
+        unsafe { rs_futex_wake(self.seq.as_ptr() as *const u32, 1) }
+    }
+
+    pub fn notify_all(&self) {
+        self.seq.fetch_add(1, SeqCst);
+        unsafe { rs_futex_wake(self.seq.as_ptr() as *const u32, 0x7fff_ffff) }
+    }
+}
+
+impl Default for Condvar {
+    fn default() -> Condvar {
+        Condvar::new()
+    }
+}
+
+impl fmt::Debug for Condvar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Condvar").finish_non_exhaustive()
+    }
+}
+
+/// `std::sync::mpsc`: one queue under a Mutex, a Condvar for the
+/// receiver (an item, or the last sender gone) and one for senders
+/// (room in a sync_channel, an item taken, or the receiver gone).
+pub mod mpsc {
+    use super::super::clone::Clone;
+    use super::super::collections::VecDeque;
+    use super::super::fmt;
+    use super::super::iter::{IntoIterator, Iterator};
+    use super::super::convert::From;
+    use super::super::ops::Drop;
+    use super::super::option::Option::{self, None, Some};
+    use super::super::result::Result::{self, Err, Ok};
+    use super::super::time::Duration;
+    use super::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use super::{Arc, Condvar, Mutex};
+
+    struct State<T> {
+        q: VecDeque<T>,
+        /// items taken (a rendezvous sender waits for its own)
+        taken: usize,
+        /// receivers asleep in recv (a rendezvous try_send needs one)
+        waiting: usize,
+    }
+
+    struct Chan<T> {
+        state: Mutex<State<T>>,
+        ready: Condvar,
+        space: Condvar,
+        senders: AtomicUsize,
+        rx: AtomicBool,
+        /// sync_channel's bound; usize::MAX for channel
+        bound: usize,
+    }
+
+    fn chan<T>(bound: usize) -> Arc<Chan<T>> {
+        Arc::new(Chan {
+            state: Mutex::new(State { q: VecDeque::new(), taken: 0, waiting: 0 }),
+            ready: Condvar::new(),
+            space: Condvar::new(),
+            senders: AtomicUsize::new(1),
+            rx: AtomicBool::new(true),
+            bound,
+        })
+    }
+
+    pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
+        let c = chan(usize::MAX);
+        (Sender { c: c.clone() }, Receiver { c })
+    }
+
+    pub fn sync_channel<T>(bound: usize) -> (SyncSender<T>, Receiver<T>) {
+        let c = chan(bound);
+        (SyncSender { c: c.clone() }, Receiver { c })
+    }
+
+    impl<T> Chan<T> {
+        fn send(&self, t: T) -> Result<(), SendError<T>> {
+            let mut g = self.state.lock().unwrap();
+            loop {
+                if !self.rx.load(SeqCst) {
+                    return Err(SendError(t));
+                }
+                if self.bound == 0 || g.q.len() < self.bound {
+                    break;
+                }
+                g = self.space.wait(g).unwrap();
+            }
+            g.q.push_back(t);
+            // a rendezvous waits for this item's taking: the one after
+            // everything queued before it
+            let ticket = g.taken + g.q.len();
+            self.ready.notify_one();
+            if self.bound == 0 {
+                while g.taken < ticket {
+                    if !self.rx.load(SeqCst) {
+                        match g.q.pop_back() {
+                            Some(t) => return Err(SendError(t)),
+                            None => break,
+                        }
+                    }
+                    g = self.space.wait(g).unwrap();
+                }
+            }
+            Ok(())
+        }
+
+        fn try_send(&self, t: T) -> Result<(), TrySendError<T>> {
+            let mut g = self.state.lock().unwrap();
+            if !self.rx.load(SeqCst) {
+                return Err(TrySendError::Disconnected(t));
+            }
+            let room = if self.bound == 0 { g.waiting > g.q.len() } else { g.q.len() < self.bound };
+            if !room {
+                return Err(TrySendError::Full(t));
+            }
+            g.q.push_back(t);
+            self.ready.notify_one();
+            Ok(())
+        }
+
+        fn drop_sender(&self) {
+            if self.senders.fetch_sub(1, SeqCst) == 1 {
+                let _g = self.state.lock().unwrap();
+                self.ready.notify_all();
+            }
+        }
+    }
+
+    /// std's: the sending half of a `channel` (never blocks).
+    pub struct Sender<T> {
+        c: Arc<Chan<T>>,
+    }
+
+    unsafe impl<T: Send> Send for Sender<T> {}
+    unsafe impl<T: Send> Sync for Sender<T> {}
+
+    impl<T> Sender<T> {
+        pub fn send(&self, t: T) -> Result<(), SendError<T>> {
+            self.c.send(t)
+        }
+    }
+
+    impl<T> Clone for Sender<T> {
+        fn clone(&self) -> Sender<T> {
+            self.c.senders.fetch_add(1, SeqCst);
+            Sender { c: self.c.clone() }
+        }
+    }
+
+    impl<T> Drop for Sender<T> {
+        fn drop(&mut self) {
+            self.c.drop_sender();
+        }
+    }
+
+    impl<T> fmt::Debug for Sender<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Sender").finish_non_exhaustive()
+        }
+    }
+
+    /// std's: the sending half of a `sync_channel` (blocks while full; a
+    /// bound of 0 is a rendezvous).
+    pub struct SyncSender<T> {
+        c: Arc<Chan<T>>,
+    }
+
+    unsafe impl<T: Send> Send for SyncSender<T> {}
+    unsafe impl<T: Send> Sync for SyncSender<T> {}
+
+    impl<T> SyncSender<T> {
+        pub fn send(&self, t: T) -> Result<(), SendError<T>> {
+            self.c.send(t)
+        }
+
+        pub fn try_send(&self, t: T) -> Result<(), TrySendError<T>> {
+            self.c.try_send(t)
+        }
+    }
+
+    impl<T> Clone for SyncSender<T> {
+        fn clone(&self) -> SyncSender<T> {
+            self.c.senders.fetch_add(1, SeqCst);
+            SyncSender { c: self.c.clone() }
+        }
+    }
+
+    impl<T> Drop for SyncSender<T> {
+        fn drop(&mut self) {
+            self.c.drop_sender();
+        }
+    }
+
+    impl<T> fmt::Debug for SyncSender<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("SyncSender").finish_non_exhaustive()
+        }
+    }
+
+    /// std's: the receiving half.
+    pub struct Receiver<T> {
+        c: Arc<Chan<T>>,
+    }
+
+    unsafe impl<T: Send> Send for Receiver<T> {}
+
+    impl<T> Receiver<T> {
+        /// The next item, or None: Err(true) if every sender is gone,
+        /// Err(false) if it timed out (`ns`; 0 doesn't wait).
+        fn take(&self, ns: u64) -> Result<T, bool> {
+            let c = &*self.c;
+            let mut g = c.state.lock().unwrap();
+            loop {
+                if let Some(t) = g.q.pop_front() {
+                    g.taken += 1;
+                    c.space.notify_all();
+                    return Ok(t);
+                }
+                if c.senders.load(SeqCst) == 0 {
+                    return Err(true);
+                }
+                if ns == 0 {
+                    return Err(false);
+                }
+                g.waiting += 1;
+                // a rendezvous sender may wait for a receiver
+                c.space.notify_all();
+                let (g2, t) = if ns == u64::MAX {
+                    (c.ready.wait(g).unwrap(), false)
+                } else {
+                    let (g2, r) = c.ready.wait_timeout(g, Duration::from_nanos(ns)).unwrap();
+                    (g2, r.timed_out())
+                };
+                g = g2;
+                g.waiting -= 1;
+                if t {
+                    if let Some(x) = g.q.pop_front() {
+                        g.taken += 1;
+                        c.space.notify_all();
+                        return Ok(x);
+                    }
+                    return Err(c.senders.load(SeqCst) == 0);
+                }
+            }
+        }
+
+        pub fn recv(&self) -> Result<T, RecvError> {
+            match self.take(u64::MAX) {
+                Ok(t) => Ok(t),
+                Err(_) => Err(RecvError),
+            }
+        }
+
+        pub fn try_recv(&self) -> Result<T, TryRecvError> {
+            match self.take(0) {
+                Ok(t) => Ok(t),
+                Err(true) => Err(TryRecvError::Disconnected),
+                Err(false) => Err(TryRecvError::Empty),
+            }
+        }
+
+        /// std's, but with no clock: a wake-up without an item waits the
+        /// whole timeout again.
+        pub fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
+            let ns = super::nanos(timeout);
+            match self.take(if ns == 0 { 1 } else { ns }) {
+                Ok(t) => Ok(t),
+                Err(true) => Err(RecvTimeoutError::Disconnected),
+                Err(false) => Err(RecvTimeoutError::Timeout),
+            }
+        }
+
+        pub fn iter(&self) -> Iter<'_, T> {
+            Iter { rx: self }
+        }
+
+        pub fn try_iter(&self) -> TryIter<'_, T> {
+            TryIter { rx: self }
+        }
+    }
+
+    impl<T> Drop for Receiver<T> {
+        fn drop(&mut self) {
+            let _g = self.c.state.lock().unwrap();
+            self.c.rx.store(false, SeqCst);
+            self.c.space.notify_all();
+        }
+    }
+
+    impl<T> fmt::Debug for Receiver<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Receiver").finish_non_exhaustive()
+        }
+    }
+
+    /// `rx.iter()` and `for x in &rx`: recv until every sender is gone.
+    pub struct Iter<'a, T> {
+        rx: &'a Receiver<T>,
+    }
+
+    impl<'a, T> Iterator for Iter<'a, T> {
+        type Item = T;
+        fn next(&mut self) -> Option<T> {
+            match self.rx.recv() {
+                Ok(t) => Some(t),
+                Err(_) => None,
+            }
+        }
+    }
+
+    impl<'a, T> fmt::Debug for Iter<'a, T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Iter").field("rx", &self.rx).finish()
+        }
+    }
+
+    /// `rx.try_iter()`: the items queued now.
+    pub struct TryIter<'a, T> {
+        rx: &'a Receiver<T>,
+    }
+
+    impl<'a, T> Iterator for TryIter<'a, T> {
+        type Item = T;
+        fn next(&mut self) -> Option<T> {
+            match self.rx.try_recv() {
+                Ok(t) => Some(t),
+                Err(_) => None,
+            }
+        }
+    }
+
+    impl<'a, T> fmt::Debug for TryIter<'a, T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("TryIter").field("rx", &self.rx).finish()
+        }
+    }
+
+    /// `for x in rx`.
+    pub struct IntoIter<T> {
+        rx: Receiver<T>,
+    }
+
+    impl<T> Iterator for IntoIter<T> {
+        type Item = T;
+        fn next(&mut self) -> Option<T> {
+            match self.rx.recv() {
+                Ok(t) => Some(t),
+                Err(_) => None,
+            }
+        }
+    }
+
+    impl<T> fmt::Debug for IntoIter<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("IntoIter").field("rx", &self.rx).finish()
+        }
+    }
+
+    impl<T> IntoIterator for Receiver<T> {
+        type Item = T;
+        type IntoIter = IntoIter<T>;
+        fn into_iter(self) -> IntoIter<T> {
+            IntoIter { rx: self }
+        }
+    }
+
+    impl<'a, T> IntoIterator for &'a Receiver<T> {
+        type Item = T;
+        type IntoIter = Iter<'a, T>;
+        fn into_iter(self) -> Iter<'a, T> {
+            self.iter()
+        }
+    }
+
+    /// std's: the value a send to a closed channel gives back.
+    #[derive(PartialEq, Eq, Clone, Copy)]
+    pub struct SendError<T>(pub T);
+
+    impl<T> fmt::Debug for SendError<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("SendError").finish_non_exhaustive()
+        }
+    }
+
+    impl<T> fmt::Display for SendError<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("sending on a closed channel")
+        }
+    }
+
+    #[derive(PartialEq, Eq, Clone, Copy, Debug)]
+    pub struct RecvError;
+
+    impl fmt::Display for RecvError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("receiving on a closed channel")
+        }
+    }
+
+    #[derive(PartialEq, Eq, Clone, Copy, Debug)]
+    pub enum TryRecvError {
+        Empty,
+        Disconnected,
+    }
+
+    impl fmt::Display for TryRecvError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match *self {
+                TryRecvError::Empty => f.write_str("receiving on an empty channel"),
+                TryRecvError::Disconnected => f.write_str("receiving on a closed channel"),
+            }
+        }
+    }
+
+    impl From<RecvError> for TryRecvError {
+        fn from(_: RecvError) -> TryRecvError {
+            TryRecvError::Disconnected
+        }
+    }
+
+    #[derive(PartialEq, Eq, Clone, Copy, Debug)]
+    pub enum RecvTimeoutError {
+        Timeout,
+        Disconnected,
+    }
+
+    impl fmt::Display for RecvTimeoutError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match *self {
+                RecvTimeoutError::Timeout => f.write_str("timed out waiting on channel"),
+                RecvTimeoutError::Disconnected => f.write_str("channel is empty and sending half is closed"),
+            }
+        }
+    }
+
+    impl From<RecvError> for RecvTimeoutError {
+        fn from(_: RecvError) -> RecvTimeoutError {
+            RecvTimeoutError::Disconnected
+        }
+    }
+
+    #[derive(PartialEq, Eq, Clone, Copy)]
+    pub enum TrySendError<T> {
+        Full(T),
+        Disconnected(T),
+    }
+
+    impl<T> fmt::Debug for TrySendError<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match *self {
+                TrySendError::Full(..) => f.debug_tuple("TrySendError::Full").finish_non_exhaustive(),
+                TrySendError::Disconnected(..) => f.debug_tuple("TrySendError::Disconnected").finish_non_exhaustive(),
+            }
+        }
+    }
+
+    impl<T> fmt::Display for TrySendError<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match *self {
+                TrySendError::Full(..) => f.write_str("sending on a full channel"),
+                TrySendError::Disconnected(..) => f.write_str("sending on a closed channel"),
+            }
+        }
+    }
+
+    impl<T> From<SendError<T>> for TrySendError<T> {
+        fn from(e: SendError<T>) -> TrySendError<T> {
+            TrySendError::Disconnected(e.0)
+        }
     }
 }
