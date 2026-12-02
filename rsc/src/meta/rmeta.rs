@@ -4,6 +4,7 @@
 //! "RSCMETA1"  format u32  flags u32  build u64       (the header, 24 bytes)
 //! body blobs, appended as the bodies come             (meta::body)
 //! sections: strings files tys adts adt_regions fns closures data lang sema
+//!     str_index
 //! trailer (u32 little-endian, fixed width, for pread):
 //!     NSEC  nfns  nadts  nbodies
 //!     (off, len) of each section
@@ -36,6 +37,15 @@
 //! The sema section is opaque here: sema's trait and impl tables, written
 //! and read by sema ([`RmetaWriter::finish`] takes it, [`Rmeta::sema`]
 //! gives it back).
+//!
+//! The str_index section (G262) lets a reader leave the strings section in
+//! the file ([`Rmeta::str_index`]): u32 little-endian, the strings' and
+//! the fn symbol prefixes' counts, the offset in the strings section of
+//! every [`STR_GROUP`]th string then their end, the same of the prefixes
+//! (front-coded within a group of [`STR_GROUP`]), then the strings by
+//! [`hash`](crate::syntax::intern::hash): where each of 256 buckets (the
+//! hash's top byte) starts, then the end, and per string, bucket by
+//! bucket, the hash's low 16 bits above its index.
 
 use alloc::string::String;
 use alloc::vec;
@@ -46,44 +56,39 @@ use super::{encode_body, Error, Remap, R};
 use crate::diag::FileId;
 use crate::ir::Body;
 use crate::syntax::ast::Sp;
-use crate::syntax::intern::{Interner, LazyStrs, Sym};
+use crate::syntax::intern::{Interner, Sym};
 
-/// The lazy strings' index: the offset of one string in this many.
+/// The lazy strings' index: the offset of one string (and one fn symbol
+/// prefix) in this many.
 pub const STR_GROUP: usize = 16;
 
-/// std's strings for a lazy import (item 8), interned before it: the
-/// strings section (its prefixes are read by the import), where its
-/// prefixes start, and the symbols (`Remap::lazy_syms`).
-pub struct LazyStrings(Vec<u8>, usize, (u32, u32, Vec<(u32, Sym)>));
+/// The str_index section's tables (but the strings by hash, read when
+/// used: from `by_hash` on).
+pub struct StrIndex {
+    pub n: u32,
+    /// the strings section's offset of every `STR_GROUP`th string, then
+    /// their end
+    pub strs: Vec<u32>,
+    /// the same of the fn symbol prefixes
+    pub prefixes: Vec<u32>,
+    /// where each bucket's (hash, index) words start, then the end
+    pub buckets: Vec<u32>,
+    pub by_hash: u32,
+}
 
-/// Intern the strings section `s` as `sy`'s lazy block, its source made
-/// by `src` from the offset of every `STR_GROUP`-th string, then the
-/// end. (Before the import, which borrows the reader: a probe may read
-/// one of them.)
-pub fn lazy_strings(s: Vec<u8>, sy: &mut Interner, src: impl FnOnce(Vec<u32>) -> alloc::rc::Rc<dyn LazyStrs>) -> R<LazyStrings> {
-    let mut r = Rd::new(&s);
-    let n = r.count()?;
-    let mut q = Rd::new(&s);
-    q.pos = r.pos;
-    let mut ix = Vec::with_capacity(n / STR_GROUP + 2);
-    for k in 0..n {
-        if k % STR_GROUP == 0 {
-            ix.push(q.pos as u32);
+/// Prefix `k` of a group's bytes (front-coded from its first).
+pub fn group_prefix(b: &[u8], k: usize) -> R<String> {
+    let mut r = Rd::new(b);
+    let mut p: Vec<u8> = Vec::new();
+    for _ in 0..=k {
+        let n = r.u32()? as usize;
+        if n > p.len() {
+            return Err(bad(Error::Corrupt));
         }
-        q.bytes()?;
+        p.truncate(n);
+        p.extend_from_slice(r.bytes()?);
     }
-    ix.push(q.pos as u32);
-    sy.begin_lazy(src(ix), n);
-    let lo = sy.len() as u32;
-    let mut dups = Vec::new();
-    for k in 0..n as u32 {
-        let x = sy.intern_lazy(r.bytes()?, k);
-        if x.index() as u32 != lo + k - dups.len() as u32 {
-            dups.push((k, x));
-        }
-    }
-    let at = r.pos;
-    Ok(LazyStrings(s, at, (lo, n as u32, dups)))
+    String::from_utf8(p).map_err(|_| bad(Error::Corrupt))
 }
 use crate::ty::*;
 
@@ -92,7 +97,7 @@ const FOOT: &[u8; 4] = b"RSCM";
 /// The encoding's version: bump it with any change to what the writer
 /// puts in a section, a record or a blob (`meta::body` included), and
 /// update `meta::tests::format_pinned`.
-pub const FORMAT: u32 = 19;
+pub const FORMAT: u32 = 20;
 /// Header flag: this is std.
 pub const STD: u32 = 1;
 const HDR: usize = 24;
@@ -113,8 +118,9 @@ pub enum Sec {
     Data,
     Lang,
     Sema,
+    StrIndex,
 }
-const NSEC: usize = 10;
+const NSEC: usize = 11;
 
 /// A type entry that can't be read (it refers to an inference variable).
 pub const DEAD_TY: TyId = TyId(u32::MAX);
@@ -199,23 +205,34 @@ impl RmetaWriter {
             })
             .collect();
         let mut adt_ix = Vec::with_capacity(tcx.adts.len() + 1);
+        let (mut str_ix, mut pfx_ix) = (Vec::new(), Vec::new());
         for (k, sec) in secs.iter_mut().enumerate() {
             let start = o.len();
             match k {
                 0 => {
                     leb::u(o, sy.len() as u64);
                     for i in 0..sy.len() {
+                        if i % STR_GROUP == 0 {
+                            str_ix.push((o.len() - start) as u32);
+                        }
                         leb::bytes(o, sy.get(Sym::from_index(i as u32)));
                     }
+                    str_ix.push((o.len() - start) as u32);
                     // front-coded: the bytes shared with the one before
+                    // (in its group: one decodes alone)
                     leb::u(o, prefixes.len() as u64);
                     let mut prev: &[u8] = &[];
-                    for p in &prefixes {
+                    for (i, p) in prefixes.iter().enumerate() {
+                        if i % STR_GROUP == 0 {
+                            pfx_ix.push((o.len() - start) as u32);
+                            prev = &[];
+                        }
                         let k = p.iter().zip(prev).take_while(|(a, b)| a == b).count();
                         leb::u(o, k as u64);
                         leb::bytes(o, &p[k..]);
                         prev = p;
                     }
+                    pfx_ix.push((o.len() - start) as u32);
                 }
                 1 => {
                     leb::u(o, tcx.files.len() as u64);
@@ -304,7 +321,27 @@ impl RmetaWriter {
                         o.extend_from_slice(&b.to_le_bytes());
                     }
                 }
-                _ => o.extend_from_slice(sema),
+                9 => o.extend_from_slice(sema),
+                _ => {
+                    let w = |o: &mut Vec<u8>, x: u32| o.extend_from_slice(&x.to_le_bytes());
+                    w(o, sy.len() as u32);
+                    w(o, prefixes.len() as u32);
+                    for &x in str_ix.iter().chain(&pfx_ix) {
+                        w(o, x);
+                    }
+                    let mut h: Vec<(u32, u32)> = (0..sy.len() as u32).map(|i| (crate::syntax::intern::hash(sy.get(Sym::from_index(i))), i)).collect();
+                    h.sort_unstable_by_key(|x| x.0 >> 24);
+                    let mut b = 0;
+                    for top in 0..=256u32 {
+                        w(o, b as u32);
+                        while b < h.len() && h[b].0 >> 24 == top {
+                            b += 1;
+                        }
+                    }
+                    for (x, i) in h {
+                        w(o, (x & 0xffff) << 16 | i);
+                    }
+                }
             }
             *sec = (start as u32, (o.len() - start) as u32);
         }
@@ -775,6 +812,26 @@ impl<P: Pread> Rmeta<P> {
         self.read(o as u64 + off as u64, len)
     }
 
+    /// The str_index section's tables (G262).
+    pub fn str_index(&mut self) -> R<StrIndex> {
+        let words = |b: Vec<u8>| -> Vec<u32> { b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() };
+        let h = words(self.read_in(Sec::StrIndex, 0, 8)?);
+        let (n, g) = (h[0], STR_GROUP as u32);
+        let (ns, np) = (n.div_ceil(g) as usize + 1, h[1].div_ceil(g) as usize + 1);
+        // (the section's length bounds them all)
+        let k = ns as u64 + np as u64 + 257;
+        if self.sec_len(Sec::StrIndex) as u64 != 8 + 4 * (k + n as u64) {
+            return Err(bad(Error::Corrupt));
+        }
+        let mut strs = words(self.read_in(Sec::StrIndex, 8, 4 * k as u32)?);
+        let mut prefixes = strs.split_off(ns);
+        let buckets = prefixes.split_off(np);
+        if buckets[256] != n {
+            return Err(bad(Error::Corrupt));
+        }
+        Ok(StrIndex { n, strs, prefixes, buckets, by_hash: 8 + 4 * k as u32 })
+    }
+
     /// The opaque sema section.
     pub fn sema(&mut self) -> R<Vec<u8>> {
         self.section(Sec::Sema)
@@ -830,73 +887,63 @@ impl<P: Pread> Rmeta<P> {
     /// where `tcx` has none. The `Remap` from the writer's ids to these,
     /// for the blobs.
     pub fn import(&mut self, tcx: &mut Tcx, sy: &mut Interner) -> R<Remap> {
-        self.import_with(tcx, sy, None).map(|x| x.0)
+        self.import_with(tcx, sy, Remap::default(), None).map(|x| x.0)
     }
 
     /// [`import`](Rmeta::import), less the fns: their ids are `0..nfns`
     /// (`tcx` has none yet), to be decoded on demand (`Fns::set_lib`) with
     /// the summary this returns.
     /// The files' line tables stay in the file too, read through `lines`.
-    /// So are the strings (item 8): `strs`, from [`lazy_strings`].
-    pub fn import_lazy(&mut self, tcx: &mut Tcx, sy: &mut Interner, lines: alloc::rc::Rc<dyn crate::ty::LazyLines>, strs: LazyStrings) -> R<(Remap, FnSum)> {
+    /// So do the strings (item 8, G262: `syms`, the lazy block's symbols,
+    /// as `Remap::lazy_syms`) and the fn symbol prefixes (`prefixes`).
+    pub fn import_lazy(&mut self, tcx: &mut Tcx, sy: &mut Interner, lines: alloc::rc::Rc<dyn crate::ty::LazyLines>, syms: (u32, u32, Vec<(u32, Sym)>), prefixes: alloc::rc::Rc<dyn super::LazyPrefixes>) -> R<(Remap, FnSum)> {
         if !tcx.fns.is_empty() || !tcx.data.is_empty() {
             return Err(bad(Error::Corrupt));
         }
-        self.import_with(tcx, sy, Some((lines, strs)))
+        let mut m = Remap { lazy_syms: Some(syms), ..Remap::default() };
+        m.prefixes.lazy = Some(prefixes);
+        self.import_with(tcx, sy, m, Some(lines))
     }
 
     /// `lazy`: the fns, the files' line tables and the strings are read on
-    /// demand. (`sy` is only the eager import's: the board's strings are
-    /// interned before, by [`lazy_strings`].)
-    #[cfg_attr(feature = "board", allow(unused_variables))]
-    fn import_with(&mut self, tcx: &mut Tcx, sy: &mut Interner, lazy: Option<(alloc::rc::Rc<dyn crate::ty::LazyLines>, LazyStrings)>) -> R<(Remap, FnSum)> {
-        let mut m = Remap::default();
+    /// demand (`m` has the strings' and prefixes' sources).
+    #[cfg_attr(feature = "board", allow(unused_variables, unused_mut))]
+    fn import_with(&mut self, tcx: &mut Tcx, sy: &mut Interner, mut m: Remap, lazy: Option<alloc::rc::Rc<dyn crate::ty::LazyLines>>) -> R<(Remap, FnSum)> {
         // each section is dropped once decoded: the next is read only then
-        let (s, lazy) = match lazy {
-            Some((lines, LazyStrings(s, at, syms))) => {
-                m.lazy_syms = Some(syms);
-                (s, Some((lines, at)))
+        #[cfg(not(feature = "board"))]
+        if lazy.is_none() {
+            let s = self.section(Sec::Strings)?;
+            let mut r = Rd::new(&s);
+            let n = r.count()?;
+            m.syms.reserve_exact(n);
+            sy.reserve(n, s.len());
+            for _ in 0..n {
+                m.syms.push(sy.intern(r.bytes()?));
             }
-            None => (self.section(Sec::Strings)?, None),
-        };
-        let mut r = Rd::new(&s);
-        let lazy = match lazy {
-            Some((lines, at)) => {
-                r.pos = at;
-                Some(lines)
-            }
-            #[cfg(not(feature = "board"))]
-            None => {
-                let n = r.count()?;
-                m.syms.reserve_exact(n);
-                sy.reserve(n, s.len());
-                for _ in 0..n {
-                    m.syms.push(sy.intern(r.bytes()?));
+            let n = r.count()?;
+            let (ps, pe) = &mut m.prefixes.all;
+            pe.reserve_exact(n);
+            for i in 0..n {
+                // the last one's first `k` bytes (none at a group's
+                // start), then the rest
+                let k = r.u32()? as usize;
+                let a = pe.len().checked_sub(2).map_or(0, |j| pe[j] as usize);
+                if i % STR_GROUP == 0 && k != 0 || a + k > ps.len() || !ps.is_char_boundary(a + k) {
+                    return Err(bad(Error::Corrupt));
                 }
-                None
+                // SAFETY: bytes `a..a + k` end on a char boundary and start
+                // on one (a prefix's start), so they are UTF-8
+                unsafe { ps.as_mut_vec() }.extend_from_within(a..a + k);
+                ps.push_str(&utf8(r.bytes()?)?);
+                pe.push(ps.len() as u32);
             }
-            // (the board imports std lazily only)
-            #[cfg(feature = "board")]
-            None => return Err(bad(Error::Corrupt)),
-        };
-        let n = r.count()?;
-        let (ps, pe) = &mut m.prefixes;
-        pe.reserve_exact(n);
-        for _ in 0..n {
-            // the last one's first `k` bytes, then the rest
-            let k = r.u32()? as usize;
-            let a = pe.len().checked_sub(2).map_or(0, |i| pe[i] as usize);
-            if a + k > ps.len() || !ps.is_char_boundary(a + k) {
-                return Err(bad(Error::Corrupt));
-            }
-            // SAFETY: bytes `a..a + k` end on a char boundary and start
-            // on one (a prefix's start), so they are UTF-8
-            unsafe { ps.as_mut_vec() }.extend_from_within(a..a + k);
-            ps.push_str(&utf8(r.bytes()?)?);
-            pe.push(ps.len() as u32);
+            ps.shrink_to_fit();
         }
-        ps.shrink_to_fit();
-        drop(s);
+        // (the board imports std lazily only)
+        #[cfg(feature = "board")]
+        if lazy.is_none() {
+            return Err(bad(Error::Corrupt));
+        }
         let s = self.section(Sec::Files)?;
         let mut r = Rd::new(&s);
         let n = r.count()?;
@@ -1281,7 +1328,7 @@ fn get_fn(r: &mut Rd, m: &Remap) -> R<FnDef> {
     let k = r.u32()?;
     let mut symbol = String::new();
     if k > 0 {
-        symbol.push_str(m.prefix(k)?);
+        m.prefix_to(k, &mut symbol)?;
     }
     symbol.push_str(&utf8(r.bytes()?)?);
     let fl = r.byte()?;

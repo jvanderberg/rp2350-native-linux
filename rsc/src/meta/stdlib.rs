@@ -19,7 +19,7 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
-use super::rmeta::{data_at, decode_fn, FnSum, Owned, Pread, Rmeta, DATA_GROUP, STD};
+use super::rmeta::{data_at, decode_fn, group_prefix, FnSum, Owned, Pread, Rmeta, StrIndex, DATA_GROUP, STD, STR_GROUP};
 use super::{decode_body, Error, Remap, R};
 use crate::ir::Body;
 use crate::syntax::intern::Interner;
@@ -72,26 +72,54 @@ impl crate::ty::LazyLines for StdLines {
     }
 }
 
+/// Group `g` of the strings section's strings or prefixes (`at`: the
+/// offset of each group's first, then the end), into `c` unless it holds
+/// it (`c.0`: the group + 1).
+fn group(rm: &Reader, at: &[u32], g: usize, c: &mut (usize, Vec<u8>)) {
+    if c.0 != g + 1 {
+        let (a, b) = (at.get(g).copied().unwrap_or(0), at.get(g + 1).copied().unwrap_or(0));
+        *c = (g + 1, rm.borrow_mut().read_in(super::Sec::Strings, a, b.saturating_sub(a)).unwrap_or_default());
+    }
+}
+
 /// std's strings for the interner (item 8): the group of
-/// [`STR_GROUP`](super::rmeta::STR_GROUP) holding one read when it is
-/// used, and kept until another is. `.1`: the offset in the strings
-/// section of every group's first, then the end.
-struct StdStrs(Reader, Vec<u32>, RefCell<(usize, Vec<u8>)>);
+/// [`STR_GROUP`] holding one read when it is used, and kept until another
+/// is; found by hash through the str_index section (G262).
+struct StdStrs(Reader, StrIndex, RefCell<(usize, Vec<u8>)>);
 
 impl crate::syntax::intern::LazyStrs for StdStrs {
     fn read(&self, k: u32) -> Vec<u8> {
-        let n = super::rmeta::STR_GROUP as u32;
-        let g = (k / n) as usize + 1;
         let mut c = self.2.borrow_mut();
-        if c.0 != g {
-            let (a, b) = (self.1.get(g - 1).copied().unwrap_or(0), self.1.get(g).copied().unwrap_or(0));
-            *c = (g, self.0.borrow_mut().read_in(super::Sec::Strings, a, b.saturating_sub(a)).unwrap_or_default());
-        }
+        group(&self.0, &self.1.strs, k as usize / STR_GROUP, &mut c);
         let mut r = super::leb::Rd::new(&c.1);
-        for _ in 0..k % n {
+        for _ in 0..k as usize % STR_GROUP {
             let _ = r.bytes();
         }
         r.bytes().map(<[u8]>::to_vec).unwrap_or_default()
+    }
+    fn find(&self, s: &[u8], h: u32) -> Option<u32> {
+        let (b, t) = (&self.1.buckets, (h >> 24) as usize);
+        let (lo, hi) = (b[t], b[t + 1]);
+        if hi <= lo {
+            return None;
+        }
+        let w = self.0.borrow_mut().read_in(super::Sec::StrIndex, self.1.by_hash + 4 * lo, 4 * (hi - lo)).ok()?;
+        w.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).filter(|x| x >> 16 == h & 0xffff).map(|x| x & 0xffff).find(|&k| k < self.1.n && self.read(k) == s)
+    }
+}
+
+/// std's fn symbol prefixes (G262): a group read when one is used.
+struct StdPrefixes(Reader, Vec<u32>, RefCell<(usize, Vec<u8>)>);
+
+impl super::LazyPrefixes for StdPrefixes {
+    fn prefix(&self, k: u32) -> Option<alloc::string::String> {
+        let i = (k as usize).checked_sub(1)?;
+        if i / STR_GROUP + 1 >= self.1.len() {
+            return None;
+        }
+        let mut c = self.2.borrow_mut();
+        group(&self.0, &self.1, i / STR_GROUP, &mut c);
+        group_prefix(&c.1, i % STR_GROUP).ok()
     }
 }
 
@@ -190,10 +218,14 @@ impl StdLib {
             self.remap = Rc::new(self.rm.borrow_mut().import(tcx, sy)?);
             return Ok(());
         }
-        let s = self.rm.borrow_mut().section(super::Sec::Strings)?;
-        let rm = self.rm.clone();
-        let strs = super::rmeta::lazy_strings(s, sy, |ix| Rc::new(StdStrs(rm, ix, RefCell::default())))?;
-        let (m, mut sum) = self.rm.borrow_mut().import_lazy(tcx, sy, Rc::new(StdLines(self.rm.clone())), strs)?;
+        // std's strings stay in the file (item 8), found through its
+        // index (G262; before the import, which borrows the reader)
+        let mut ix = self.rm.borrow_mut().str_index()?;
+        let (n, pfx) = (ix.n, core::mem::take(&mut ix.prefixes));
+        let lo = sy.len() as u32;
+        let dups = sy.begin_lazy(Rc::new(StdStrs(self.rm.clone(), ix, RefCell::default())), n as usize).ok_or(Error::Corrupt)?;
+        let pfx = Rc::new(StdPrefixes(self.rm.clone(), pfx, RefCell::default()));
+        let (m, mut sum) = self.rm.borrow_mut().import_lazy(tcx, sy, Rc::new(StdLines(self.rm.clone())), (lo, n, dups), pfx)?;
         self.remap = Rc::new(m);
         let at = core::mem::take(&mut sum.data);
         tcx.data.set_lib(self.remap.data.n, Rc::new(StdData { rm: self.rm.clone(), m: self.remap.clone(), at, failed: Cell::new(false) }));
