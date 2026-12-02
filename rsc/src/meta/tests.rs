@@ -262,7 +262,7 @@ fn ascribe_place_round_trip() {
     let (c, mut b) = g
         .iter()
         .filter_map(|(_, c, bs)| Some((c.as_ref()?, bs)))
-        .find_map(|(c, bs)| bs.iter().find(|b| b.locals.len() > 1).map(|b| (c, b.clone())))
+        .find_map(|(c, bs)| bs.iter().find(|b| b.arg_count >= 1).map(|b| (c, b.clone())))
         .expect("a body with a local");
     let span = b.blocks[0].term.span;
     let p = Place { local: crate::ir::Local(1), proj: Vec::new() };
@@ -290,7 +290,7 @@ fn box_frees_round_trip() {
     let (c, mut b) = g
         .iter()
         .filter_map(|(_, c, bs)| Some((c.as_ref()?, bs)))
-        .find_map(|(c, bs)| bs.iter().find(|b| b.locals.len() > 1).map(|b| (c, b.clone())))
+        .find_map(|(c, bs)| bs.iter().find(|b| b.arg_count >= 1).map(|b| (c, b.clone())))
         .expect("a body with a local");
     let one = c.tcx.fns.iter().position(|f| f.params.len() == 1).map(|i| FnId(i as u32)).expect("a one-parameter fn");
     let (t0, t1) = (b.locals[0].ty, b.locals[1].ty);
