@@ -1,0 +1,15 @@
+7
+5
+before
+drop fn-capture
+10
+after
+5
+got consumed
+drop consumed
+after consumed
+drop unused
+run job2
+run job1
+run job0
+3 jobs done

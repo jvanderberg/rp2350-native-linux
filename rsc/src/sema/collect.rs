@@ -671,8 +671,14 @@ impl Sema {
         for c in c0..self.consts.len() {
             let ci = &self.consts[c];
             if ci.body.is_some() && (ci.is_static || ci.self_ty.is_none()) && matches!(ci.val, CState::Todo) {
-                self.const_defer = !(root && ci.is_static) as u8;
-                self.const_value(ConstId(c as u32));
+                // (a crate's static: reported now, unless it is computed
+                // at run time, G242)
+                let c = ConstId(c as u32);
+                if root && ci.is_static && self.const_init(c).is_some() {
+                    continue;
+                }
+                self.const_defer = !(root && self.consts[c.0 as usize].is_static) as u8;
+                self.const_value(c);
                 self.const_defer = 0;
             }
         }
@@ -1751,7 +1757,7 @@ impl Sema {
             self.error(file, sp, None, String::from("a constant needs a value"));
         }
         let unit = self.p.unit;
-        self.consts.push(ConstInfo { name, ty: unit, body, file, scope, self_ty, val: CState::Todo, sp, is_static: false, mutable: false, data: None });
+        self.consts.push(ConstInfo { name, ty: unit, body, file, scope, self_ty, val: CState::Todo, sp, is_static: false, mutable: false, data: None, init: None });
         ConstId(self.consts.len() as u32 - 1)
     }
 
@@ -2421,7 +2427,7 @@ impl Sema {
                     let ci = &self.consts[d.0 as usize];
                     let (body, cfile, csc, csp) = (ci.body, ci.file, ci.scope, ci.sp);
                     let unit = self.p.unit;
-                    self.consts.push(ConstInfo { name, ty: unit, body, file: cfile, scope: csc, self_ty: Some(self_ty), val: CState::Todo, sp: csp, is_static: false, mutable: false, data: None });
+                    self.consts.push(ConstInfo { name, ty: unit, body, file: cfile, scope: csc, self_ty: Some(self_ty), val: CState::Todo, sp: csp, is_static: false, mutable: false, data: None, init: None });
                     (ConstId(self.consts.len() as u32 - 1), Some((d, dargs.clone())))
                 }
                 None => continue,

@@ -172,6 +172,16 @@ impl Sema {
         for (t, i) in self.vtable_methods(tr) {
             let (f, a) = match (self.tcx.kind(ty).clone(), i) {
                 _ if !self.dispatchable(t, i) => (FnId(u32::MAX), Vec::new()),
+                // G243: FnOnce's slot (only in a `dyn FnOnce`'s vtable): the
+                // shim taking the `Box<C>`
+                (TyKind::Closure(..), u32::MAX) if self.fn_kind(t) == Some(crate::ty::ClosureKind::FnOnce) => {
+                    if self.fn_kind(tr) == Some(crate::ty::ClosureKind::FnOnce) {
+                        let bt = self.tcx.intern(TyKind::Adt(self.lang_box.unwrap_or(crate::ty::AdtId(0)), alloc::vec![ty]));
+                        (crate::ir::build::once_shim(self, bt), Vec::new())
+                    } else {
+                        (FnId(u32::MAX), Vec::new())
+                    }
+                }
                 (TyKind::Closure(c, pa), u32::MAX) => (self.tcx.closures[c.0 as usize].body, pa),
                 (_, u32::MAX) => {
                     self.unsupported(crate::diag::FileId(0), Sp::default(), "this use of a `dyn`");

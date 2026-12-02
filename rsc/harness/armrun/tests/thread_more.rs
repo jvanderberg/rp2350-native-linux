@@ -1,0 +1,42 @@
+// armrun test (G240): thread_local, 100 threads, Barrier, RwLock, sync_channel, timeouts, poisoning, main returning while a thread runs
+use std::cell::Cell;
+use std::sync::{Arc, Barrier, Mutex, RwLock, Condvar, mpsc};
+use std::thread;
+use std::time::Duration;
+thread_local!(static TL: Cell<u32> = Cell::new(0));
+fn main() {
+    TL.with(|c| c.set(7));
+    let hs: Vec<_> = (0..100).map(|i| thread::spawn(move || { TL.with(|c| { c.set(c.get() + i); c.get() }) })).collect();
+    let s: u32 = hs.into_iter().map(|h| h.join().unwrap()).sum();
+    println!("tls main {} children sum {}", TL.with(|c| c.get()), s);
+    let b = Arc::new(Barrier::new(5));
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let hs: Vec<_> = (0..5).map(|i| { let (b, o) = (b.clone(), order.clone()); thread::spawn(move || { o.lock().unwrap().push(i); b.wait(); o.lock().unwrap().len() }) }).collect();
+    let lens: Vec<usize> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+    println!("barrier: all saw 5: {}", lens.iter().all(|&l| l >= 5));
+    let rw = Arc::new(RwLock::new(1));
+    let readers: Vec<_> = (0..3).map(|_| { let rw = rw.clone(); thread::spawn(move || *rw.read().unwrap()) }).collect();
+    *rw.write().unwrap() += 1;
+    let rs: Vec<i32> = readers.into_iter().map(|h| h.join().unwrap()).collect();
+    println!("rwlock {} readers ok {}", *rw.read().unwrap(), rs.iter().all(|&r| r == 1 || r == 2));
+    let (tx, rx) = mpsc::sync_channel(1);
+    let p = thread::spawn(move || { for i in 0..5 { tx.send(i).unwrap(); } });
+    let got: Vec<i32> = rx.iter().collect();
+    p.join().unwrap();
+    println!("sync_channel {:?}", got);
+    let pair = (Mutex::new(()), Condvar::new());
+    let g = pair.0.lock().unwrap();
+    let (_g, to) = pair.1.wait_timeout(g, Duration::from_millis(20)).unwrap();
+    println!("wait_timeout timed out {}", to.timed_out());
+    thread::park_timeout(Duration::from_millis(10));
+    let m = Arc::new(Mutex::new(0));
+    let m2 = m.clone();
+    let _ = thread::spawn(move || { let _g = m2.lock().unwrap(); panic!("poison") }).join();
+    println!("poisoned {}", m.is_poisoned());
+    let (tx, rx) = mpsc::channel::<i32>();
+    thread::spawn(move || { let r = rx.recv_timeout(Duration::from_millis(15)); println!("recv_timeout err {}", r.is_err()); });
+    thread::sleep(Duration::from_millis(40));
+    drop(tx);
+    thread::spawn(|| loop { thread::sleep(Duration::from_millis(1)); });
+    println!("main returns while a thread runs");
+}

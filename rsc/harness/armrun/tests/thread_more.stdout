@@ -1,0 +1,8 @@
+tls main 7 children sum 4950
+barrier: all saw 5: true
+rwlock 2 readers ok true
+sync_channel [0, 1, 2, 3, 4]
+wait_timeout timed out true
+poisoned true
+recv_timeout err true
+main returns while a thread runs

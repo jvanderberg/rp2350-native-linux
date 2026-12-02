@@ -775,7 +775,7 @@ impl<'a> B<'a> {
             return None;
         }
         let v = match (self.ast[b].kind, self.t.res(b)) {
-            (ExprKind::Path(_), Res::Const(c)) if !self.is_static(c) => self.s.const_value(c)?,
+            (ExprKind::Path(_), Res::Const(c)) if !self.is_static(c) && self.s.const_init(c).is_none() => self.s.const_value(c)?,
             (ExprKind::Field(..), _) => self.const_field(b)?,
             _ => return None,
         };
@@ -1636,6 +1636,12 @@ impl<'a> B<'a> {
     }
 
     pub fn const_operand(&mut self, c: crate::sema::ConstId, ty: TyId, span: Sp) -> Operand {
+        // G242: a const computed at run time: its fn's result
+        if let Some(f) = self.s.const_init(c) {
+            let l = self.temp(ty, span);
+            self.call_into(Callee::Fn(f), Vec::new(), Place::local(l), false, span);
+            return self.use_place(Place::local(l), ty);
+        }
         let v = self.s.const_value(c).unwrap_or(CVal::Agg(Vec::new()));
         self.cval_operand(&v, ty, span)
     }
@@ -1977,10 +1983,13 @@ impl<'a> B<'a> {
                     };
                     self.assign(dest, Rvalue::Aggregate(AggKind::Adt(a, v, args), Vec::new()), span);
                 }
-                Res::Const(c) if !self.is_static(c) => {
-                    let v = self.s.const_value(c).unwrap_or(CVal::Agg(Vec::new()));
-                    self.cval_into(dest, &v, ty, span);
-                }
+                Res::Const(c) if !self.is_static(c) => match self.s.const_init(c) {
+                    Some(f) => self.call_into(Callee::Fn(f), Vec::new(), dest, false, span),
+                    None => {
+                        let v = self.s.const_value(c).unwrap_or(CVal::Agg(Vec::new()));
+                        self.cval_into(dest, &v, ty, span);
+                    }
+                },
                 Res::ConstFn(f) => {
                     let c = self.s.callee(f, self.t.margs(e).to_vec());
                     self.call_into(c, Vec::new(), dest, false, span);
