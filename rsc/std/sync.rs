@@ -133,7 +133,7 @@ pub mod atomic {
     /// core 1.97's generic atomic (its `AtomicUsize` and the rest are
     /// aliases of it, as here).
     pub struct Atomic<T: AtomicPrimitive> {
-        pub(crate) v: UnsafeCell<T>,
+        v: UnsafeCell<T>,
     }
 
     unsafe impl<T: AtomicPrimitive> Send for Atomic<T> {}
@@ -565,8 +565,8 @@ impl<T> fmt::Debug for Weak<T> {
 
 /// std's (its futex mutex; never poisoned here).
 pub struct Mutex<T> {
-    pub(crate) futex: AtomicU32,
-    pub(crate) data: UnsafeCell<T>,
+    futex: AtomicU32,
+    data: UnsafeCell<T>,
 }
 
 unsafe impl<T: Send> Send for Mutex<T> {}
@@ -779,7 +779,6 @@ fn nanos(d: Duration) -> u64 {
     }
 }
 
-// (the waits' LockResult written out: G255)
 impl Condvar {
     pub const fn new() -> Condvar {
         Condvar { seq: AtomicU32::new(0) }
@@ -795,12 +794,12 @@ impl Condvar {
         r == 110
     }
 
-    pub fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> Result<MutexGuard<'a, T>, PoisonError<MutexGuard<'a, T>>> {
+    pub fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> LockResult<MutexGuard<'a, T>> {
         self.sleep(&guard, u64::MAX);
         Ok(guard)
     }
 
-    pub fn wait_while<'a, T, F: FnMut(&mut T) -> bool>(&self, guard: MutexGuard<'a, T>, condition: F) -> Result<MutexGuard<'a, T>, PoisonError<MutexGuard<'a, T>>> {
+    pub fn wait_while<'a, T, F: FnMut(&mut T) -> bool>(&self, guard: MutexGuard<'a, T>, condition: F) -> LockResult<MutexGuard<'a, T>> {
         let mut g = guard;
         let mut c = condition;
         while c(&mut *g) {
@@ -809,7 +808,7 @@ impl Condvar {
         Ok(g)
     }
 
-    pub fn wait_timeout<'a, T>(&self, guard: MutexGuard<'a, T>, dur: Duration) -> Result<(MutexGuard<'a, T>, WaitTimeoutResult), PoisonError<(MutexGuard<'a, T>, WaitTimeoutResult)>> {
+    pub fn wait_timeout<'a, T>(&self, guard: MutexGuard<'a, T>, dur: Duration) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)> {
         let t = self.sleep(&guard, nanos(dur));
         Ok((guard, WaitTimeoutResult(t)))
     }
@@ -817,7 +816,7 @@ impl Condvar {
     /// std's, but with no clock: each wait after a wake-up gets the whole
     /// duration again; a timeout ends it (timed out if the condition
     /// still holds, as std's).
-    pub fn wait_timeout_while<'a, T, F: FnMut(&mut T) -> bool>(&self, guard: MutexGuard<'a, T>, dur: Duration, condition: F) -> Result<(MutexGuard<'a, T>, WaitTimeoutResult), PoisonError<(MutexGuard<'a, T>, WaitTimeoutResult)>> {
+    pub fn wait_timeout_while<'a, T, F: FnMut(&mut T) -> bool>(&self, guard: MutexGuard<'a, T>, dur: Duration, condition: F) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)> {
         let mut g = guard;
         let mut c = condition;
         while c(&mut *g) {
@@ -1348,7 +1347,7 @@ impl<T> RwLock<T> {
         unsafe { rs_futex_wake(self.state.as_ptr() as *const u32, 0x7fff_ffff) }
     }
 
-    pub fn read(&self) -> Result<RwLockReadGuard<'_, T>, PoisonError<RwLockReadGuard<'_, T>>> {
+    pub fn read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
         loop {
             let s = self.state.load(SeqCst);
             if s == WRITER {
@@ -1359,7 +1358,7 @@ impl<T> RwLock<T> {
         }
     }
 
-    pub fn try_read(&self) -> Result<RwLockReadGuard<'_, T>, TryLockError<RwLockReadGuard<'_, T>>> {
+    pub fn try_read(&self) -> TryLockResult<RwLockReadGuard<'_, T>> {
         if self.try_shared() {
             Ok(RwLockReadGuard { lock: self })
         } else {
@@ -1367,7 +1366,7 @@ impl<T> RwLock<T> {
         }
     }
 
-    pub fn write(&self) -> Result<RwLockWriteGuard<'_, T>, PoisonError<RwLockWriteGuard<'_, T>>> {
+    pub fn write(&self) -> LockResult<RwLockWriteGuard<'_, T>> {
         loop {
             let s = self.state.load(SeqCst);
             if s == 0 {
@@ -1380,7 +1379,7 @@ impl<T> RwLock<T> {
         }
     }
 
-    pub fn try_write(&self) -> Result<RwLockWriteGuard<'_, T>, TryLockError<RwLockWriteGuard<'_, T>>> {
+    pub fn try_write(&self) -> TryLockResult<RwLockWriteGuard<'_, T>> {
         if self.state.compare_exchange(0, WRITER, SeqCst, SeqCst).is_ok() {
             Ok(RwLockWriteGuard { lock: self })
         } else {

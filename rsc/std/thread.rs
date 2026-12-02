@@ -21,7 +21,7 @@ use super::ops::Drop;
 use super::option::Option::{self, None, Some};
 use super::result::Result::{Err, Ok};
 use super::string::String;
-use super::sync::atomic::{Atomic, AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
+use super::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
 use super::sync::{Arc, Mutex};
 use super::time::Duration;
 use super::vec::Vec;
@@ -115,11 +115,7 @@ impl fmt::Debug for Payload {
     }
 }
 
-// std's statics here are literals in `static mut`s: one with a run-time
-// initializer (G242) isn't initialized in a crate built against a
-// separate libstd (G257), and rsc puts a plain static, with no
-// UnsafeCell analysis, in read-only data.
-static mut NEXT_ID: AtomicUsize = Atomic { v: UnsafeCell { value: 2 } };
+static NEXT_ID: AtomicUsize = AtomicUsize::new(2);
 
 /// The threads: main's (made on first use), and the spawned ones by
 /// their stacks.
@@ -129,18 +125,16 @@ struct Reg {
     stacks: Vec<(usize, usize, Thread)>,
 }
 
-static mut REG: Mutex<Option<Reg>> = Mutex { futex: Atomic { v: UnsafeCell { value: 0 } }, data: UnsafeCell { value: None } };
+static REG: Mutex<Option<Reg>> = Mutex::new(None);
 
-#[allow(static_mut_refs)]
+// The statics through non-generic fns: naming them in a generic fn
+// (reg, spawn_raw) costs every program's compile ~12-20 KiB of peak (G264).
 fn next_id() -> &'static AtomicUsize {
-    unsafe { &NEXT_ID }
+    &NEXT_ID
 }
 
-/// REG, from a non-generic fn: a generic one is instantiated in the
-/// crate, which would name a copy of the static of its own (G257).
-#[allow(static_mut_refs)]
 fn regs() -> &'static Mutex<Option<Reg>> {
-    unsafe { &REG }
+    &REG
 }
 
 /// `f` on the registry, made on first use.
@@ -335,7 +329,7 @@ impl Builder {
         }
     }
 
-    pub fn spawn_scoped<'scope, 'env, F, T>(self, scope: &'scope Scope<'env>, f: F) -> super::result::Result<ScopedJoinHandle<'scope, T>, io::Error>
+    pub fn spawn_scoped<'scope, 'env, F, T>(self, scope: &'scope Scope<'env>, f: F) -> io::Result<ScopedJoinHandle<'scope, T>>
     where
         F: FnOnce() -> T + Send + 'env,
         T: Send + 'env,

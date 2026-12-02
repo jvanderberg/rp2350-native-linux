@@ -45,8 +45,7 @@ fn main() {
     println!("{:?}", a.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |x| if x < 10 { Some(x * 2) } else { None }));
     println!("{:?}", a.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |x| if x < 10 { Some(x * 2) } else { None }));
 
-    // (250u8: G256)
-    let b = AtomicU8::new(250u8);
+    let b = AtomicU8::new(250);
     println!("{} {}", b.fetch_add(10, Ordering::SeqCst), b.load(Ordering::SeqCst));
     println!("{} {}", b.fetch_or(0x81, Ordering::SeqCst), b.fetch_and(0x0f, Ordering::SeqCst));
     println!("{} {}", b.fetch_xor(0xff, Ordering::SeqCst), b.fetch_nand(0x0f, Ordering::SeqCst));
