@@ -89,3 +89,10 @@ impl Error for super::io::Error {}
 impl Error for super::str::Utf8Error {}
 impl Error for super::string::FromUtf8Error {}
 impl Error for super::env::VarError {}
+impl<T> Error for super::sync::mpsc::SendError<T> {}
+impl<T> Error for super::sync::mpsc::TrySendError<T> {}
+impl Error for super::sync::mpsc::RecvError {}
+impl Error for super::sync::mpsc::TryRecvError {}
+impl Error for super::sync::mpsc::RecvTimeoutError {}
+impl<T> Error for super::sync::PoisonError<T> {}
+impl<T> Error for super::sync::TryLockError<T> {}

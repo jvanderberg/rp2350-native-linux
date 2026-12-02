@@ -139,7 +139,8 @@ impl Sema {
             None => DataVal::Zst,
         };
         let d = self.tcx.add_data(DataDef::Static { ty, val });
-        if self.consts[c.0 as usize].mutable || init.is_some() {
+        // (G257: and one not Copy may hold an UnsafeCell: an atomic's)
+        if self.consts[c.0 as usize].mutable || init.is_some() || !self.tcx.is_copy(ty) {
             self.tcx.mut_data.push(d);
         }
         self.consts[c.0 as usize].data = Some(d);

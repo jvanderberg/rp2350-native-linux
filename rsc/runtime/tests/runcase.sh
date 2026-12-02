@@ -12,7 +12,7 @@ runs=$1; shift
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 norm() {
-	sed -E -e "s/^thread 'main' \([0-9]+\) panicked/thread 'main' (TID) panicked/" \
+	sed -E -e "s/^thread '([^']*)' \([0-9]+\) panicked/thread '\1' (TID) panicked/" \
 		-e 's#/rustc/[0-9a-f]+/##' "$1"
 }
 section() { echo "--- $1"; norm "$2"; echo; echo "--- end"; }

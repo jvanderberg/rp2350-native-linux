@@ -7,15 +7,27 @@
 
 static int panicking;
 
+/* the thread's name: main's, a spawned thread's (thread.c's hook) */
+static void put_name(rs_sink *w)
+{
+	size_t n = 4;
+	const char *s = rs__thread_name ? rs__thread_name(&n) : "main";
+	rs_write(w, s, n);
+}
+
 rs_sink *rs_panic_begin(const rs_loc *loc)
 {
 	rs_sink *w = &rs_stderr;
 	if (panicking++) {
-		rs__puts(w, "\nthread 'main' panicked while processing panic. aborting.\n");
+		rs__puts(w, "\nthread '");
+		put_name(w);
+		rs__puts(w, "' panicked while processing panic. aborting.\n");
 		abort();
 	}
-	rs__puts(w, "\nthread 'main' (");
-	rs__put_u32(w, (uint32_t)getpid());
+	rs__puts(w, "\nthread '");
+	put_name(w);
+	rs__puts(w, "' (");
+	rs__put_u32(w, (uint32_t)rs__tid());
 	rs__puts(w, ") panicked at ");
 	rs_write(w, loc->file, loc->file_len);
 	rs__puts(w, ":");

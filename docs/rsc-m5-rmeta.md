@@ -13,15 +13,18 @@ parsed and collected on every compile. After step 6 it is built once, on
 the host, by `rsc-host` into two files:
 
 - **`std.rmeta`**: the existing format (`meta/rmeta.rs`: strings, files,
-  types, ADTs, fns, data, lang items, sema's trait and impl tables, and the
-  IR blobs of generic and `#[inline]` fns), plus the header of section 3;
+  types, ADTs, fns, data, lang items, sema's trait and impl tables, the
+  strings' index, and the IR blobs of generic and `#[inline]` fns), plus
+  the header of section 3;
 - **`libstd.a`**: std's non-generic code. It is an ordinary object
   archive, one member per fn (section 5), with Global symbols under the
   names that user objects call. This needs the FnDef `exported` flag of rsc-m5-sema.md
   section 3, and stable symbol names: section 5.
 
 A user compile reads `std.rmeta`'s index with `pread` (section 3 of the
-format: the footer, then the trailer), imports the tables into its `Tcx`,
+format: the footer, then the trailer), imports the tables into its `Tcx`
+(std's strings and fn symbol prefixes stay in the file: the strings'
+index finds a string by hash, and each is read when first used),
 fetches a generic body's blob when an instance needs it, and links
 `libstd.a` next to `librsrt.a`. Embedded std stays the host's fallback
 only while step 6 lands (section 6), and then goes.

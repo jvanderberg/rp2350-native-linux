@@ -62,7 +62,10 @@ fn build_id() {
     let s = format!(
         "/// FNV-1a of src/ and std/*.rs (build.rs).\npub const BUILD_ID: u64 = {h:#018x};\n\
          /// `rs_std_` and BUILD_ID in hex: std.o's symbol (codegen::lower::CgOpts::lib).\n\
-         pub const STD_ID_SYMBOL: &str = \"rs_std_{h:016x}\";\n"
+         pub const STD_ID_SYMBOL: &str = \"rs_std_{h:016x}\";\n\
+         /// `rsc --version`: the package version and BUILD_ID.\n\
+         pub const VERSION: &str = \"rsc {v} (a Rust subset, milestone 6; build {h:016x})\";\n",
+        v = std::env::var("CARGO_PKG_VERSION").unwrap()
     );
     if std::fs::read_to_string(&out).ok().as_deref() != Some(s.as_str()) {
         std::fs::write(&out, s).unwrap();

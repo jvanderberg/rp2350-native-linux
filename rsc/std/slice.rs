@@ -1486,6 +1486,7 @@ impl<T: Clone> SliceCloneExt<T> for [T] {
 
 pub trait SliceCopyExt<T> {
     fn copy_from_slice(&mut self, src: &[T]);
+    fn copy_within<R: super::iter::RangeBounds<usize>>(&mut self, src: R, dest: usize);
 }
 
 impl<T: Copy> SliceCopyExt<T> for [T] {
@@ -1498,12 +1499,40 @@ impl<T: Copy> SliceCopyExt<T> for [T] {
             self[i] = src[i];
         }
     }
-}
+
+    /// G252: core's (its range panics, then "dest is out of bounds"),
+    /// a memmove: forward when the items move down, else backward.
+    #[track_caller]
+    fn copy_within<R: super::iter::RangeBounds<usize>>(&mut self, src: R, dest: usize) {
+        let r = super::iter::slice_range(&src, self.len());
+        let count = r.end - r.start;
+        assert!(dest <= self.len() - count, "dest is out of bounds");
+        if dest <= r.start {
+            for i in 0..count {
+                self[dest + i] = self[r.start + i];
+            }
+        } else {
+            let mut i = count;
+            while i > 0 {
+                i -= 1;
+                self[dest + i] = self[r.start + i];
+            }
+        }
+    }}
 
 /// G173: core's `slice::from_raw_parts` (no ub checks: rustc's are
 /// debug-assertion only).
 pub unsafe fn from_raw_parts<'a, T>(data: *const T, len: usize) -> &'a [T] {
     slice_from_raw_parts(data, len)
+}
+
+/// G254: core's `slice::from_ref` and `from_mut`: a one-item slice.
+pub fn from_ref<T>(s: &T) -> &[T] {
+    unsafe { slice_from_raw_parts(s as *const T, 1) }
+}
+
+pub fn from_mut<T>(s: &mut T) -> &mut [T] {
+    unsafe { slice_from_raw_parts_mut(s as *mut T, 1) }
 }
 
 /// G173: core's `slice::from_raw_parts_mut`.

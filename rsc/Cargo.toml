@@ -1,6 +1,6 @@
 [package]
 name = "rsc"
-version = "0.0.1"
+version = "0.6.0"
 edition = "2021"
 description = "A compiler for a subset of Rust that runs on native RP2350 Linux (docs/rust-compiler-plan.md)"
 
