@@ -1,0 +1,5 @@
+[toolchain]
+channel = "1.97.1"
+profile = "minimal"
+# the board binary (build.sh --board)
+targets = ["thumbv7m-none-eabi"]
