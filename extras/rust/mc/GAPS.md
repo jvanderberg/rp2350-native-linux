@@ -36,7 +36,7 @@ key_get turns into K_RESIZE and K_QUIT. Those fixes were checked:
 
 ## Building it on the board
 
-`./build.sh` on the board (tinyrust from `tinyrust/harness/pack-board.sh`):
+`./build.sh` on the board (tinyrust from `tinyrust-board/pack-board.sh`):
 
 | | tinyrust, port before the fixes (b5171d0e) | tinyrust, with the fixes (02cce976) | tcc, C mc (`c-ref/`) |
 |---|---|---|---|

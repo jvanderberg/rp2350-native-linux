@@ -7,12 +7,11 @@ move, delete and mkdir with mc's dialogs, the F2 user menu, the F9
 menus, typed commands, quick search, marks and the mouse. `../../mc/README.md`
 describes what it does; everything there applies here except xmc.
 
-    ./build.sh          # compile ./mc on the board with tinyrust (./tinyrust/tinyrust)
+    ./build.sh          # compile ./mc on the board with tinyrust
     ./mc [left [right]] # start, optionally in two directories
 
-On the board it lives in `/mnt/sd/extras/mc-rs/`, with tinyrust's board build
-in `tinyrust/` beside it (`tinyrust/tinyrust` and `tinyrust/lib/`: std.rmeta, libstd.a,
-librsrt.a, from `tinyrust/harness/pack-board.sh`).
+On the board it lives in `/mnt/sd/extras/mc-rs/`, with tinyrust's board tree
+beside it in `/mnt/sd/extras/tinyrust/` (from `tinyrust-board/pack-board.sh`).
 
 ## How it was checked
 

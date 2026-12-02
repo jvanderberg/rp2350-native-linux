@@ -34,9 +34,13 @@ an idle process to SD and restore it to a different spot in RAM.
 
 [tinyrust](https://github.com/jvanderberg/tinyrust) compiles a subset of
 Rust directly on the RP2350. It links programs with the board’s TinyCC linker
-so you can run them from the same shell. It is a submodule at `tinyrust/`
-(`git submodule update --init tinyrust`).
-[Supported Rust, installation, and examples](tinyrust/README.md)
+so you can run them from the same shell. The compiler is a submodule at
+`tinyrust/` (`git submodule update --init tinyrust`). The board binary is
+built from `tinyrust-board/`, its port to this Linux: the system calls, the
+allocator, the link and the target, `thumbv7em-atrans-linux-musleabi`.
+`tinyrust-board/pack-board.sh` packs it with its libraries for
+`/mnt/sd/extras/` on the SD card.
+[Supported Rust](tinyrust/README.md) · [Board build and install](tinyrust-board/README.md)
 
 ## Hardware
 
