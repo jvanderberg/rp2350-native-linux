@@ -5,7 +5,7 @@
 # Run from the repository root. Without --write it prints the tables.
 import sys, re
 D='rsc/tests/coverage/'
-HIST=['c281289','61fafed','ddfacfec','b52272e4','72919300','d4cd7ebe','630d2355','0e5b5990','e013d460','d43a3e19','ec4ef0c3','0808d081','49dc1592','e8a375d7','f22f947e','06a96406','5273d62f']
+HIST=['c281289','61fafed','ddfacfec','b52272e4','72919300','d4cd7ebe','630d2355','0e5b5990','e013d460','d43a3e19','ec4ef0c3','0808d081','49dc1592','e8a375d7','f22f947e','06a96406','5273d62f','09073f40']
 H379=HIST[HIST.index('630d2355'):]
 def load(f):
     rows=[l.split('\t') for l in open(D+f).read().splitlines()[1:]]
