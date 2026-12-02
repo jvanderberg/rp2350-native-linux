@@ -1,4 +1,5 @@
 //@ milestone: M6
+//@ std-lite: oracle-only
 // std::sync::atomic: a static counter across threads, and each
 // operation's result on the integer and bool atomics.
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};

@@ -279,7 +279,7 @@ impl Builder {
         };
         match spawn_raw(self.name, stack, f) {
             Ok((handle, packet, thread)) => {
-                scope.live.lock().unwrap().push(handle);
+                scope.live.lock().unwrap().push(Live(handle));
                 Ok(ScopedJoinHandle { handle, packet, thread, live: &scope.live })
             }
             Err(e) => Err(e),
@@ -290,8 +290,12 @@ impl Builder {
 /// `thread::scope`'s: the threads spawned in it, joined before it ends.
 /// std's `Scope<'scope, 'env>` without `'scope` (no HRTB in rsc): a
 /// spawned closure must outlive `'env`, the scope body's region.
+/// A scoped thread's handle, not yet joined (a type of its own: a
+/// `Vec<u32>` instance in std would stand in for a crate's own).
+struct Live(u32);
+
 pub struct Scope<'env> {
-    live: Mutex<Vec<u32>>,
+    live: Mutex<Vec<Live>>,
     _env: PhantomData<&'env mut &'env ()>,
 }
 
@@ -299,7 +303,7 @@ pub struct ScopedJoinHandle<'scope, T> {
     handle: u32,
     packet: Arc<Packet<T>>,
     thread: Thread,
-    live: &'scope Mutex<Vec<u32>>,
+    live: &'scope Mutex<Vec<Live>>,
 }
 
 impl<'env> Scope<'env> {
@@ -320,7 +324,7 @@ impl<'env> fmt::Debug for Scope<'env> {
 
 impl<'scope, T> ScopedJoinHandle<'scope, T> {
     pub fn join(self) -> Result<T> {
-        self.live.lock().unwrap().retain(|h| *h != self.handle);
+        self.live.lock().unwrap().retain(|h| h.0 != self.handle);
         rs_thread_join(self.handle);
         Ok(take(&self.packet))
     }
@@ -358,7 +362,7 @@ where
             }
         };
         match next {
-            Some(h) => {
+            Some(Live(h)) => {
                 rs_thread_join(h);
             }
             None => break,

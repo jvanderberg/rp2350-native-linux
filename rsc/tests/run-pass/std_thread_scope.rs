@@ -1,4 +1,5 @@
 //@ milestone: M6
+//@ std-lite: oracle-only
 // std::thread::scope: scoped threads borrow the caller's locals, a
 // mutable borrow by one thread, join for a result, and the scope joining
 // the rest at its end.

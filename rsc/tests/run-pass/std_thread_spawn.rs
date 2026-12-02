@@ -1,4 +1,5 @@
 //@ milestone: M6
+//@ std-lite: oracle-only
 // std::thread: spawn and join (Book 16.1), Builder's name and stack
 // size, current() inside and outside a thread, ThreadId, and the
 // handles' Debug.

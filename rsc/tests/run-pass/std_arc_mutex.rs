@@ -1,4 +1,5 @@
 //@ milestone: M6
+//@ std-lite: oracle-only
 // Arc<Mutex<T>> across threads (Book 16.3), Arc's counts, try_unwrap and
 // make_mut, Weak, and Mutex's try_lock, into_inner and Debug.
 use std::sync::{Arc, Mutex, TryLockError, Weak};
