@@ -77,6 +77,10 @@ pub mod slice;
 pub mod str;
 #[path = "../string.rs"]
 pub mod string;
+#[path = "../sync.rs"]
+pub mod sync;
+#[path = "../thread.rs"]
+pub mod thread;
 #[path = "../time.rs"]
 pub mod time;
 #[path = "../vec.rs"]

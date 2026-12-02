@@ -14,6 +14,10 @@ pub struct Box<T> {
     ptr: *mut T,
 }
 
+/// std's: a Box owns its value (its raw pointer isn't Send itself).
+unsafe impl<T: Send> Send for Box<T> {}
+unsafe impl<T: Sync> Sync for Box<T> {}
+
 impl<T> Box<T> {
     pub fn new(x: T) -> Box<T> {
         unsafe {
