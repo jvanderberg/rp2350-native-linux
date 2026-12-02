@@ -38,6 +38,7 @@ same tests; the tcc one is twice the size.
 | `dyn.c` | the drop of a `Box<dyn Trait>` through its vtable |
 | `sys.c` | stdin (`fill_buf`, `consume`), files, directories (`rs_mkdir`, `rs_rmdir`, `rs_opendir`, `rs_getdents`), `rs_readlink`, `rs_fcntl`, stderr's `write`, errno text: std's io, fs (contract 3.5.1) |
 | `env.c` | `rs_getenv`, `rs_setenv`, `rs_unsetenv`: std's `env::var`, `var_os`, `set_var` and `remove_var` (contract 3.5.1); its own object, so only programs that use the environment link getenv |
+| `thread.c` | `rs_thread_spawn`, `rs_thread_join`, `rs_thread_drop`, `rs_futex_wait`/`wake`, the 32- and 8-bit atomics, `rs_sleep`, `rs_yield`: std's thread and sync (contract 3.5.7); linked only by programs that use them (io.c has the print lock and what thread.c shares with it) |
 | `main.c`, `exit.c` | `main`, `std::env::args`, `process::exit` (libc `exit`: atexit handlers run) |
 
 Objects are split so that a program pulls in only what it uses (tcc does

@@ -155,9 +155,13 @@ int32_t rs_fcntl(int32_t fd, int32_t cmd, int32_t arg)
 #define IN_CAP 4096
 static uint8_t in_buf[IN_CAP];
 static size_t in_pos, in_end;
+static volatile uint32_t in_word;	/* (taken once threads exist) */
 
 const uint8_t *rs_stdin_fill(size_t *len)
 {
+	const uint8_t *r;
+	if (rs__threaded)
+		rs__lock(&in_word);
 	if (in_pos == in_end) {
 		int32_t k = rs_read(0, in_buf, IN_CAP);
 		in_pos = in_end = 0;
@@ -165,18 +169,28 @@ const uint8_t *rs_stdin_fill(size_t *len)
 			k = 0;
 		if (k < 0) {
 			*len = (size_t)-k;
-			return NULL;
+			r = NULL;
+			goto out;
 		}
 		in_end = (size_t)k;
 	}
 	*len = in_end - in_pos;
-	return in_buf + in_pos;
+	r = in_buf + in_pos;
+out:
+	if (rs__threaded)
+		rs__unlock(&in_word);
+	return r;
 }
 
 void rs_stdin_consume(size_t n)
 {
-	size_t have = in_end - in_pos;
+	size_t have;
+	if (rs__threaded)
+		rs__lock(&in_word);
+	have = in_end - in_pos;
 	in_pos += n < have ? n : have;
+	if (rs__threaded)
+		rs__unlock(&in_word);
 }
 
 /* stderr is unbuffered; EBADF (closed) counts as success, as in std */
