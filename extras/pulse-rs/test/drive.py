@@ -2,20 +2,30 @@
 """drive.py: run pulse (C or Rust) in a pty through a scripted session and
 record what it draws.
 
-  drive.py [--size COLSxROWS] [--switch CMD] [--step SECS] [--pipe] OUT -- PROGRAM...
+  drive.py [--size COLSxROWS] [--switch CMD] [--step SECS] [--pipe]
+           [--steps A:B] OUT -- PROGRAM...
+
+--steps A:B runs only STEPS[A:B] (then q): the board is too slow to fit
+them all between two samples.
 
 PROGRAM runs in a new pty (it may be `ssh -tt board ...`). With --pipe
 it runs with pipes for stdin and stdout instead (stderr discarded), its
 size from $COLUMNS and $LINES, and the resize steps are skipped: for
 armrun, which has no terminal ioctls. The timeline
-counts from T0, the first output (pulse's first frame, after its first
-two samples):
+counts from T0, pulse's first frame (after its first two samples):
 
-  T0+0.1   run CMD (default: none), which renames fixture b to cur
-  T0+0.2   '-' '-': interval 2 s, then 5 s (the sample at T0+1 s then
+  T0+0.1   CMD renames fixture b to cur. CMD is started with the session
+           and must wait for a line on stdin before it renames (`read x
+           && mv ...`), so a slow start (ssh to the board, a shell there)
+           is not on the clock; drive.py writes the line and waits for it
+  then     '-' '-': interval 2 s, then 5 s (the sample at T0+1 s then
            schedules the next at T0+6 s, after the script ends)
-  T0+1.6   snapshot "start", then each step below every STEP seconds
-           (default 0.15) and a snapshot after it
+  T0+0.7   wait for that sample's frame, snapshot "start", then each
+           step below and a snapshot after it
+
+Each wait lasts until output has been quiet for STEP seconds (default
+0.07): on the board a sample of the fixture tree takes about 0.8 s, so
+the T0+1 s sample's frame comes at about T0+1.9 s.
 
 Writes OUT.raw (every byte pulse wrote) and OUT.txt (the snapshots: the
 text, then each row's colour runs). The exit status is the last line.
@@ -23,8 +33,8 @@ text, then each row's colour runs). The exit status is the last line.
 import os, pty, select, signal, struct, sys, time, fcntl, termios, subprocess
 
 STEPS = [
-    ("j", b"j"), ("j", b"j"), ("j", b"j"), ("k", b"k"),
-    ("pgdn", b"\x1b[6~"), ("pgdn", b"\x1b[6~"), ("pgup", b"\x1b[5~"),
+    ("j", b"j"), ("j", b"j"), ("k", b"k"),
+    ("pgdn", b"\x1b[6~"), ("pgup", b"\x1b[5~"),
     ("down", b"\x1b[B"), ("up", b"\x1b[A"), ("downO", b"\x1bOB"),
     ("s:mem", b"s"), ("s:pid", b"s"), ("s:name", b"s"), ("r", b"r"),
     ("s:cpu", b"s"), ("r", b"r"),
@@ -131,7 +141,8 @@ def set_size(fd, cols, rows):
 
 def main():
     args = sys.argv[1:]
-    cols, rows, switch, step, pipe = 100, 32, None, 0.15, False
+    cols, rows, switch, step, pipe = 100, 32, None, 0.07, False
+    steps = STEPS
     while args and args[0] != "--" and args[0].startswith("--"):
         o = args.pop(0)
         if o == "--size":
@@ -142,10 +153,18 @@ def main():
             step = float(args.pop(0))
         elif o == "--pipe":
             pipe = True
+        elif o == "--steps":
+            a, b = args.pop(0).split(":")
+            steps = STEPS[int(a or 0):int(b) if b else len(STEPS)]
+            if steps[-1][0] != "q":
+                steps.append(("q", b"q"))
     out = args.pop(0)
     assert args.pop(0) == "--"
     prog = args
 
+    sw = None
+    if switch:
+        sw = subprocess.Popen(switch, shell=True, stdin=subprocess.PIPE)
     if pipe:
         env = dict(os.environ, COLUMNS=str(cols), LINES=str(rows), TERM="xterm-256color")
         child = subprocess.Popen(prog, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -179,22 +198,40 @@ def main():
                 raw.extend(d)
                 scr.feed(d)
 
-    # wait for the first frame
+    def settle(mx, new=True):
+        """Read until output has been quiet for STEP seconds (after some
+        new output, if new), or for mx seconds in all."""
+        end = time.monotonic() + mx
+        n = len(raw)
+        while time.monotonic() < end:
+            got = len(raw)
+            if not pump(min(end, time.monotonic() + step)):
+                return False
+            if len(raw) == got and (got > n or not new):
+                return True
+        return True
+
+    # T0: the first frame (pulse's first two samples are done)
     deadline = time.monotonic() + 60
     while not raw and time.monotonic() < deadline:
         pump(time.monotonic() + 0.05)
     t0 = time.monotonic()
-    pump(t0 + 0.1)
-    if switch:
-        subprocess.run(switch, shell=True, check=True, stdin=subprocess.DEVNULL)
-    pump(max(time.monotonic(), t0 + 0.2))
+    settle(2, new=False)
+    if sw:
+        sw.stdin.write(b"go\n")
+        sw.stdin.close()
+        sw.wait()
+        if time.monotonic() - t0 > 0.7:
+            print("warning: the fixture switch ended at T0+%.2f s" % (time.monotonic() - t0), file=sys.stderr)
     os.write(wfd, b"-")
     pump(time.monotonic() + 0.05)
     os.write(wfd, b"-")
-    pump(t0 + 1.6)
+    # the third sample (pulse's timer, T0+1 s), the first to see b
+    pump(t0 + 0.7)
+    settle(3)
     snaps.append(scr.dump("start"))
     alive = True
-    for name, act in STEPS:
+    for name, act in steps:
         if isinstance(act, tuple):
             if pipe:
                 continue
@@ -202,7 +239,10 @@ def main():
             scr.resize(*act)
         else:
             os.write(wfd, act)
-        alive = pump(time.monotonic() + step)
+        ts = time.monotonic()
+        alive = settle(0.6)
+        if os.environ.get("DRIVE_DEBUG"):
+            print("%-14s %.2f s, T0+%.2f" % (name, time.monotonic() - ts, time.monotonic() - t0), file=sys.stderr)
         snaps.append(scr.dump(name))
         if not alive:
             break
@@ -220,7 +260,7 @@ def main():
             pass
         status = os.waitstatus_to_exitcode(st)
     if last_step > 5.9:
-        print("warning: the session ran past the T0+6 s sample (%.1f s)" % last_step, file=sys.stderr)
+        print("warning: the session ran past T0+6 s, the next sample (%.1f s)" % last_step, file=sys.stderr)
     with open(out + ".raw", "wb") as f:
         f.write(raw)
     with open(out + ".txt", "w") as f:

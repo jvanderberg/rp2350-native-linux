@@ -18,7 +18,7 @@ for c in one:100x32 quad:100x32 quad:80x24; do
 		rm -rf "$w"
 		cp -R "$out/fx/$fx" "$w"
 		PULSE_PROC=$w/cur/proc python3 "$here/drive.py" --size "$size" \
-			--switch "mv '$w/cur' '$w/a' && mv '$w/b' '$w/cur'" "$w" -- "$prog" >/dev/null || status=1
+			--switch "read x && mv '$w/cur' '$w/a' && mv '$w/b' '$w/cur'" "$w" -- "$prog" >/dev/null || status=1
 	done
 	if cmp -s "$out/$fx-$size-a.raw" "$out/$fx-$size-b.raw"; then
 		echo "SAME $fx $size ($(wc -c < "$out/$fx-$size-a.raw") bytes)"

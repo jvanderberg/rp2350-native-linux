@@ -49,7 +49,15 @@ features that landed recently:
   armv7-unknown-linux-musleabi, both run under armrun with pipes
   (`drive.py --pipe`; armrun has no terminal ioctls and no statfs64,
   syscall 266): byte-identical (326,640 bytes).
-- **Board:** see below.
+- **Board:** `test/board.sh pulse-c pulse` (C pulse from `test/cref.sh`
+  built there with tcc, against pulse-rs built there by rsc), the same
+  three cases, each in three sessions (the board is too slow to fit every
+  step between two samples): all nine parts byte-identical, all 18
+  sessions exit 0. The resizes go through ssh's window-change, so SIGWINCH
+  works. SIGTERM: exit 0 and the screen restored, as C. On live /proc,
+  next to the stock C pulse (`/mnt/sd/extras/pulse/pulse`):
+  `test/shape.py` finds the same layout; the only differences are live
+  data (process order).
 
 ## Building it on the board
 
@@ -59,3 +67,19 @@ block high-water 1712 KiB, rsc's heap peak 1292 KiB, stack 25 KiB. That's
 under the 2.5 MB small-program ceiling though the port is 1,893 lines (as
 compiled; os_macos.rs is left out). The object is bit-identical to
 rsc-host's.
+
+On the board (rebooted first: before that the pool's largest free block
+was 1656-1908 KiB for 30 minutes; after the reboot it was 1908 KiB, 4 KiB
+short of the rule's 1712 + 200, and the user said to go ahead):
+
+| | rsc, pulse-rs | tcc, C pulse |
+|---|---|---|
+| time | 17.7 s (analysis 8.5 s, borrowck 1.5 s, codegen 4.7 s, link 2.5 s) | 4.4 s (three files, then link; cref.sh) |
+| peak memory | 2376 KiB (heap 1292 KiB), as armrun said | about 1.2 MB per file |
+| functions | 457 | |
+| own code | 44,486 bytes text | |
+| binary | 96,837 bytes | 58,280 (the stock build; 79,390 with cref.sh's redirect) |
+
+No wall was hit: the peak is under the 2.5 MB small-program ceiling.
+The board's binary is bit-identical to rsc-host's object linked on the
+Mac with the cross tcc.

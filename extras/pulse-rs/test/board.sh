@@ -5,7 +5,7 @@
 # (mkfixtures.py's output). drive.py runs on this machine and reaches the
 # board with ssh -tt, over one shared connection so the fixture switch
 # (a rename on the board) is quick.
-#   BOARD=root@rp2350.local  STEP=0.15 (seconds between keys)
+#   BOARD=root@rp2350.local  STEP=0.07 (drive.py: seconds of quiet that end a frame)
 here=$(cd "$(dirname "$0")" && pwd)
 a=$1 b=$2 out=${3:-${TMPDIR:-/tmp}/pulse-rs-board}
 BOARD=${BOARD:-root@rp2350.local}
@@ -16,25 +16,31 @@ cm="$HOME/.ssh/cm-pulse-rs-%C"
 ssh -o ControlMaster=yes -o ControlPath="$cm" -o ControlPersist=600 -fN "$BOARD" || exit 1
 SSH="ssh -o ControlPath=$cm"
 status=0
-for c in one:100x32 quad:100x32 quad:80x24; do
-	fx=${c%%:*} size=${c#*:}
+# drive.py's steps in three parts, each a session of its own: on the board
+# a step takes 0.2-0.35 s, and all of them don't fit between pulse's
+# samples at T0+1 and T0+6 s
+for c in ${CASES:-one:100x32 quad:100x32 quad:80x24}; do
+  fx=${c%%:*} size=${c#*:}
+  for part in ${PARTS:-0:8 8:16 16:}; do
 	for who in a b; do
 		eval prog=\$$who
-		w=$out/$fx-$size-$who
+		w=$out/$fx-$size-${part%%:*}-$who
 		f=$D/fx/$fx
 		# put cur and b back as mkfixtures.py made them
 		$SSH "$BOARD" "cd $f && if [ -d a ]; then mv cur b && mv a cur; fi" || exit 1
-		python3 "$here/drive.py" --size "$size" --step "${STEP:-0.15}" \
-			--switch "$SSH -n $BOARD 'cd $f && mv cur a && mv b cur'" "$w" -- \
-			$SSH -tt "$BOARD" "cd $D && PULSE_PROC=$f/cur/proc exec ./$prog" >/dev/null || status=1
+		python3 "$here/drive.py" --size "$size" --step "${STEP:-0.07}" --steps $part \
+			--switch "$SSH $BOARD 'read x && cd $f && mv cur a && mv b cur'" "$w" -- \
+			$SSH -tt "$BOARD" "cd $D && PULSE_PROC=$f/cur/proc exec ./$prog" || status=1
 	done
 	$SSH "$BOARD" "cd $D/fx/$fx && if [ -d a ]; then mv cur b && mv a cur; fi"
-	if cmp -s "$out/$fx-$size-a.raw" "$out/$fx-$size-b.raw"; then
-		echo "SAME $fx $size ($(wc -c < "$out/$fx-$size-a.raw") bytes)"
+	r=$out/$fx-$size-${part%%:*}
+	if cmp -s "$r-a.raw" "$r-b.raw"; then
+		echo "SAME $fx $size steps $part ($(wc -c < "$r-a.raw") bytes)"
 	else
-		echo "DIFF $fx $size: diff $out/$fx-$size-a.txt $out/$fx-$size-b.txt"
+		echo "DIFF $fx $size steps $part: diff $r-a.txt $r-b.txt"
 		status=1
 	fi
+  done
 done
 $SSH -O exit "$BOARD" 2>/dev/null
 exit $status
