@@ -21,7 +21,7 @@ use super::ops::Drop;
 use super::option::Option::{self, None, Some};
 use super::result::Result::{Err, Ok};
 use super::string::String;
-use super::sync::atomic::{Atomic, AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
+use super::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
 use super::sync::{Arc, Mutex};
 use super::time::Duration;
 use super::vec::Vec;
@@ -115,11 +115,7 @@ impl fmt::Debug for Payload {
     }
 }
 
-// std's statics here are literals in `static mut`s: one with a run-time
-// initializer (G242) isn't initialized in a crate built against a
-// separate libstd (G257), and rsc puts a plain static, with no
-// UnsafeCell analysis, in read-only data.
-static mut NEXT_ID: AtomicUsize = Atomic { v: UnsafeCell { value: 2 } };
+static NEXT_ID: AtomicUsize = AtomicUsize::new(2);
 
 /// The threads: main's (made on first use), and the spawned ones by
 /// their stacks.
@@ -129,23 +125,11 @@ struct Reg {
     stacks: Vec<(usize, usize, Thread)>,
 }
 
-static mut REG: Mutex<Option<Reg>> = Mutex { futex: Atomic { v: UnsafeCell { value: 0 } }, data: UnsafeCell { value: None } };
-
-#[allow(static_mut_refs)]
-fn next_id() -> &'static AtomicUsize {
-    unsafe { &NEXT_ID }
-}
-
-/// REG, from a non-generic fn: a generic one is instantiated in the
-/// crate, which would name a copy of the static of its own (G257).
-#[allow(static_mut_refs)]
-fn regs() -> &'static Mutex<Option<Reg>> {
-    unsafe { &REG }
-}
+static REG: Mutex<Option<Reg>> = Mutex::new(None);
 
 /// `f` on the registry, made on first use.
 fn reg<R, F: FnOnce(&mut Reg) -> R>(f: F) -> R {
-    let mut g = regs().lock().unwrap();
+    let mut g = REG.lock().unwrap();
     if g.is_none() {
         *g = Some(Reg { main: Thread { id: ThreadId(1), name: Some(String::from("main")), parker: Parker::new() }, stacks: Vec::new() });
     }
@@ -228,7 +212,7 @@ fn spawn_raw<F: FnOnce() -> T, T>(name: Option<String>, stack: usize, f: F) -> i
             panic!("thread name may not contain interior null bytes");
         }
     }
-    let thread = Thread { id: ThreadId(next_id().fetch_add(1, SeqCst) as u64), name, parker: Parker::new() };
+    let thread = Thread { id: ThreadId(NEXT_ID.fetch_add(1, SeqCst) as u64), name, parker: Parker::new() };
     let packet = Arc::new(Packet { result: UnsafeCell::new(None), done: AtomicBool::new(false) });
     // the runtime's: 0 is 64 KiB, at least 16 KiB
     let size = if stack == 0 { 65536 } else if stack < 16384 { 16384 } else { stack };

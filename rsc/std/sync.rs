@@ -133,7 +133,7 @@ pub mod atomic {
     /// core 1.97's generic atomic (its `AtomicUsize` and the rest are
     /// aliases of it, as here).
     pub struct Atomic<T: AtomicPrimitive> {
-        pub(crate) v: UnsafeCell<T>,
+        v: UnsafeCell<T>,
     }
 
     unsafe impl<T: AtomicPrimitive> Send for Atomic<T> {}
@@ -565,8 +565,8 @@ impl<T> fmt::Debug for Weak<T> {
 
 /// std's (its futex mutex; never poisoned here).
 pub struct Mutex<T> {
-    pub(crate) futex: AtomicU32,
-    pub(crate) data: UnsafeCell<T>,
+    futex: AtomicU32,
+    data: UnsafeCell<T>,
 }
 
 unsafe impl<T: Send> Send for Mutex<T> {}
