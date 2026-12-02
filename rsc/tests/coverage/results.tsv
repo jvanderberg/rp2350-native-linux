@@ -62,7 +62,7 @@ design/async	3	design	async: error: an `async fn` is not supported in rsc	5:1: e
 design/command	4	design	processes (std::process::Command): error: this part of the standard library is not supported in rsc	5:19: error: this part of the standard library is not supported in rsc
 design/const_generic	2	design	const generics: error: a const generic parameter is not supported in rsc	8:12: error: a const generic parameter is not supported in rsc | 8:41: error[E0425]: cannot find value `N` in this scope | 9:1: error[E0116]: cannot define inherent `impl` for `()` | 9:22: error[E0107]: wrong number of generic arguments: expected 0, found 1 | 9:26: error[E0412]: cannot find type `N` in this scope
 design/instant	3	design	clocks (std::time): error: this part of the standard library is not supported in rsc	5:27: error: this part of the standard library is not supported in rsc
-design/mpsc	3	reject-l	error: this part of the standard library is not supported in rsc	4:16: error: this part of the standard library is not supported in rsc
+design/mpsc	3	works		
 design/thread_spawn	2	works		
 errors/asserts	1	works		
 errors/box_dyn_error	2	works		
