@@ -16,10 +16,12 @@
 #              peak (armrun -atrans8: the grow-eighth kernel); one of
 #              200 lines or fewer fails over 2560 KiB, larger ones are
 #              only reported
+#   armrun     harness/armrun/test.sh: armrun's own tests (threads, G240),
+#              rustc-built programs against their stdout and status
 #
 # full is: cargo test (default features), cargo test --no-default-features,
 # thumb, run-pass, v0, borrowck, std, llt, bench (reported, never fails)
-# pack (the board binary: its text against the 768 KiB budget) and
+# armrun (armrun's own tests), pack (the board binary: its text against the 768 KiB budget) and
 # memcheck (the board compile's peak memory, small programs gated).
 #
 # Each step runs inside ~/.cache/rsc-heavy/heavy.sh when it is there (3
@@ -53,6 +55,7 @@ summary() {
 		grep -E "^(FAIL|FALSE|FIXED)" "$f" | head -5 | sed 's/^/\n    /' | tr -d '\n' ;;
 	std) tail -1 "$f"; grep -E "^FAIL" "$f" | head -5 | sed 's/^/\n    /' | tr -d '\n' ;;
 	llt) tail -1 "$f" ;;
+	armrun) tail -1 "$f" ;;
 	bench) grep -E "^\| [a-z]" "$f" | awk -F'|' '{printf "%s %s/%s  ", $2, $3, $7}' | tr -s ' ' ;;
 	pack) grep "text segment" "$f" ;;
 	memcheck) grep -E "^memcheck:" "$f" | sed 's/^memcheck: //; s/ (res: .*//'
@@ -86,6 +89,7 @@ area() {
 	std) step std std-tests/run.sh ;;
 	llt) step llt harness/lower-link-test.sh ;;
 	memcheck) step memcheck harness/memcheck.sh ;;
+	armrun) if [ -x harness/armrun/test.sh ]; then step armrun harness/armrun/test.sh; fi ;;
 	thumb) step thumb cargo build --lib --target thumbv7m-none-eabi --no-default-features --features board ;;
 	*) echo "gate.sh: unknown area $1" >&2; exit 2 ;;
 	esac
@@ -98,7 +102,7 @@ case $mode in
 full)
 	step cargo-test cargo test
 	step cargo-test-nd cargo test --no-default-features
-	for a in thumb run-pass v0 borrowck std llt; do area $a; done
+	for a in thumb run-pass v0 borrowck std llt armrun; do area $a; done
 	step bench harness/bench.sh
 	step pack harness/pack-board.sh
 	area memcheck
