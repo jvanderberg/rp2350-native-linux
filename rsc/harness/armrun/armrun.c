@@ -41,6 +41,8 @@
  * a trampoline in the kuser page), and sigreturn / rt_sigreturn restoring
  * it; rt_sigprocmask's mask holds them back. A fault (SIGSEGV, SIGILL,
  * SIGBUS, ..) ends the program with the signal's default action.
+ * Terminal ioctls (TCGETS, TCSETS*) translate Linux's termios to the
+ * host's; a terminal the program changes is restored when armrun ends.
  */
 #include <dirent.h>
 #include <errno.h>
@@ -55,9 +57,11 @@
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #include <unicorn/unicorn.h>
@@ -424,6 +428,134 @@ static void on_host_sig(int h)
 {
 	int l = lsig(h);
 	if (l > 0 && l < 65) host_sig[l] = 1;
+}
+
+/* ---- terminals: Linux's struct termios (36 bytes) <-> the host's ----
+ * Each terminal the program changes is saved first, and restored when
+ * armrun ends (exit, die, -t, or a host signal's default death), by the
+ * process that saved it (not a forked child), so a failed run never
+ * leaves the terminal raw. */
+static const struct { uint8_t w; uint32_t l, h; } tio_bits[] = {
+	{0, 01, IGNBRK}, {0, 02, BRKINT}, {0, 04, IGNPAR}, {0, 010, PARMRK},
+	{0, 020, INPCK}, {0, 040, ISTRIP}, {0, 0100, INLCR}, {0, 0200, IGNCR},
+	{0, 0400, ICRNL}, {0, 02000, IXON}, {0, 04000, IXANY}, {0, 010000, IXOFF},
+	{0, 020000, IMAXBEL}, {0, 040000, IUTF8},
+	{1, 01, OPOST}, {1, 04, ONLCR}, {1, 010, OCRNL}, {1, 020, ONOCR}, {1, 040, ONLRET},
+	{2, 020, CS6}, {2, 040, CS7},	/* CS8: both */ {2, 0100, CSTOPB}, {2, 0200, CREAD},
+	{2, 0400, PARENB}, {2, 01000, PARODD}, {2, 02000, HUPCL}, {2, 04000, CLOCAL},
+	{3, 01, ISIG}, {3, 02, ICANON}, {3, 010, ECHO}, {3, 020, ECHOE}, {3, 040, ECHOK},
+	{3, 0100, ECHONL}, {3, 0200, NOFLSH}, {3, 0400, TOSTOP}, {3, 01000, ECHOCTL},
+	{3, 02000, ECHOPRT}, {3, 04000, ECHOKE}, {3, 010000, FLUSHO}, {3, 040000, PENDIN},
+	{3, 0100000, IEXTEN},
+};
+/* c_cc: the host's index of each of Linux's (VINTR .. VEOL2; 7 is VSWTC) */
+static const int8_t tio_cc[17] = {VINTR, VQUIT, VERASE, VKILL, VEOF, VTIME, VMIN, -1,
+	VSTART, VSTOP, VSUSP, VEOL, VREPRINT, VDISCARD, VWERASE, VLNEXT, VEOL2};
+static struct { int fd; struct termios t; } tty_saved[4];
+static int tty_n;
+static pid_t tty_pid;
+
+static void tty_restore(void)
+{
+	if (getpid() != tty_pid) return;
+	while (tty_n > 0) {
+		tty_n--;
+		tcsetattr(tty_saved[tty_n].fd, TCSANOW, &tty_saved[tty_n].t);
+		close(tty_saved[tty_n].fd);
+	}
+}
+
+static void on_tty_sig(int h)	/* a host signal's default death, after the restore */
+{
+	tty_restore();
+	signal(h, SIG_DFL);
+	raise(h);	/* blocked here: taken with the default action on return */
+}
+
+/* the host action for a guest SIG_DFL: on_tty_sig for a deadly signal
+ * once a terminal is saved */
+static void (*host_dfl(int h))(int)
+{
+	return tty_n && (h == SIGHUP || h == SIGINT || h == SIGQUIT || h == SIGTERM || h == SIGPIPE) ? on_tty_sig : SIG_DFL;
+}
+
+static void tty_save(int fd, const struct termios *t)
+{
+	static const int sigs[] = {SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGPIPE, SIGSEGV, SIGBUS, SIGABRT};
+	struct stat a, b;
+	if (tty_n == 4 || fstat(fd, &b)) return;
+	for (int i = 0; i < tty_n; i++)	/* saved already (stdin and stdout, one tty) */
+		if (!fstat(tty_saved[i].fd, &a) && a.st_rdev == b.st_rdev) return;
+	/* its own descriptor (high, close-on-exec): the program may close fd */
+	int d = fcntl(fd, F_DUPFD_CLOEXEC, 100);
+	if (d < 0) return;
+	if (!tty_n) {
+		tty_pid = getpid();
+		atexit(tty_restore);
+		for (size_t i = 0; i < sizeof sigs / sizeof *sigs; i++) {
+			struct sigaction o;
+			if (!sigaction(sigs[i], NULL, &o) && o.sa_handler == SIG_DFL) signal(sigs[i], on_tty_sig);
+		}
+	}
+	tty_saved[tty_n].fd = d, tty_saved[tty_n].t = *t, tty_n++;
+}
+
+static int32_t tty_get(int fd, uint32_t a)	/* TCGETS */
+{
+	struct termios t;
+	uint32_t f[4] = {0, 0, 017 /* B38400 */, 0}, hf[4];
+	uint8_t b[36] = {0};
+	if (tcgetattr(fd, &t) < 0) return errno == EBADF ? -LEBADF : -LENOTTY;	/* macOS: ENODEV too */
+	hf[0] = (uint32_t)t.c_iflag, hf[1] = (uint32_t)t.c_oflag, hf[2] = (uint32_t)t.c_cflag, hf[3] = (uint32_t)t.c_lflag;
+	for (size_t i = 0; i < sizeof tio_bits / sizeof *tio_bits; i++)
+		if ((hf[tio_bits[i].w] & tio_bits[i].h) == tio_bits[i].h) f[tio_bits[i].w] |= tio_bits[i].l;
+	memcpy(b, f, 16);
+	for (int i = 0; i < 17; i++)
+		if (tio_cc[i] >= 0) {
+			cc_t c = t.c_cc[tio_cc[i]];
+			b[17 + i] = i == 5 || i == 6 || c != _POSIX_VDISABLE ? c : 0;	/* Linux disables with 0 */
+		}
+	return wr(a, b, sizeof b) ? -LEFAULT : 0;
+}
+
+static int32_t tty_set(int fd, uint32_t a, int how)	/* TCSETS, TCSETSW, TCSETSF */
+{
+	struct termios t;
+	uint32_t f[4], hf[4];
+	uint8_t b[36];
+	if (rd(a, b, sizeof b)) return -LEFAULT;
+	if (tcgetattr(fd, &t) < 0) return errno == EBADF ? -LEBADF : -LENOTTY;	/* macOS: ENODEV too */
+	memcpy(f, b, 16);
+	hf[0] = (uint32_t)t.c_iflag, hf[1] = (uint32_t)t.c_oflag, hf[2] = (uint32_t)t.c_cflag, hf[3] = (uint32_t)t.c_lflag;
+	tty_save(fd, &t);
+	hf[2] &= ~(uint32_t)CSIZE;
+	for (size_t i = 0; i < sizeof tio_bits / sizeof *tio_bits; i++) {
+		hf[tio_bits[i].w] &= ~tio_bits[i].h;
+		if (f[tio_bits[i].w] & tio_bits[i].l) hf[tio_bits[i].w] |= tio_bits[i].h;
+	}
+	t.c_iflag = hf[0], t.c_oflag = hf[1], t.c_cflag = hf[2], t.c_lflag = hf[3];
+	for (int i = 0; i < 17; i++)
+		if (tio_cc[i] >= 0) t.c_cc[tio_cc[i]] = i == 5 || i == 6 || b[17 + i] ? b[17 + i] : _POSIX_VDISABLE;
+	return ret(tcsetattr(fd, how, &t));
+}
+
+/* statfs64 / fstatfs64: struct statfs64 of 32-bit Arm Linux (88 bytes) */
+static int32_t put_statfs64(int r, uint32_t size, uint32_t a, const struct statvfs *s)
+{
+	uint8_t b[88] = {0};
+	if (r < 0) return herr();
+	if (size != sizeof b) return -LEINVAL;
+	P32(4, s->f_frsize);
+	P64(8, s->f_blocks);
+	P64(16, s->f_bfree);
+	P64(24, s->f_bavail);
+	P64(32, s->f_files);
+	P64(40, s->f_ffree);
+	P32(48, s->f_fsid);
+	P32(56, s->f_namemax);
+	P32(60, s->f_frsize);
+	P32(64, (s->f_flag & ST_RDONLY ? 1 : 0) | (s->f_flag & ST_NOSUID ? 2 : 0) | 0x20 /* ST_VALID */);
+	return wr(a, b, sizeof b) ? -LEFAULT : 0;
 }
 
 /* ---- system calls ---- */
@@ -888,8 +1020,14 @@ static int32_t syscall_(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint
 			if (ioctl((int)a0, TIOCGWINSZ, &w) < 0) return herr();
 			return wr(a2, &w, sizeof w) ? -LEFAULT : 0;
 		}
-		if (a1 == 0x5401)	/* TCGETS */
-			return isatty((int)a0) ? -LENOSYS : -LENOTTY;
+		switch (a1) {
+		case 0x5401: return tty_get((int)a0, a2);	/* TCGETS */
+		case 0x5402: return tty_set((int)a0, a2, TCSANOW);	/* TCSETS */
+		case 0x5403: return tty_set((int)a0, a2, TCSADRAIN);	/* TCSETSW */
+		case 0x5404: return tty_set((int)a0, a2, TCSAFLUSH);	/* TCSETSF */
+		case 0x5409: return ret(a2 ? tcdrain((int)a0) : tcsendbreak((int)a0, 0));	/* TCSBRK */
+		case 0x540b: return a2 > 2 ? -LEINVAL : ret(tcflush((int)a0, a2 == 0 ? TCIFLUSH : a2 == 1 ? TCOFLUSH : TCIOFLUSH));	/* TCFLSH */
+		}
 		return -LENOTTY;
 	case 168: case 336: case 414: {	/* poll, ppoll, ppoll_time64 */
 		uint32_t n = a1;
@@ -917,6 +1055,18 @@ static int32_t syscall_(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint
 		return put_stat64(a1, &st);
 	}
 	case 327: return do_stat(dirfd_((int32_t)a0), a1, a2, a3);	/* fstatat64 */
+	case 266: case 267: {	/* statfs64 (path, size, buf), fstatfs64 (fd, size, buf) */
+		struct statvfs s;
+		int r;
+		if (nr == 267) r = fstatvfs((int)a0, &s);
+		else {
+			char *p = rdstr(a0);
+			if (!p) return -LEFAULT;
+			r = statvfs(p, &s);
+			free(p);
+		}
+		return put_statfs64(r, a1, a2, &s);
+	}
 	case 397: {	/* statx (dfd, path, flags, mask, buf): mode, size, blocks */
 		struct stat st;
 		char *p = rdstr(a1);
@@ -1055,7 +1205,7 @@ static int32_t syscall_(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint
 				struct sigaction ha;
 				memset(&ha, 0, sizeof ha);
 				sigemptyset(&ha.sa_mask);
-				ha.sa_handler = n.handler == 0 ? SIG_DFL : n.handler == 1 ? SIG_IGN : on_host_sig;
+				ha.sa_handler = n.handler == 0 ? host_dfl(hs) : n.handler == 1 ? SIG_IGN : on_host_sig;
 				if (n.flags & 0x10000000) ha.sa_flags = SA_RESTART;
 				sigaction(hs, &ha, NULL);
 			}
@@ -1560,6 +1710,7 @@ static void on_alarm(int s)
 	(void)s;
 	if (hist_path) write_hist();	/* as qemu's log: what ran until the timeout */
 	if (trace) fflush(trace);
+	tty_restore();
 	_exit(124);
 }
 

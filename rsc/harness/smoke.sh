@@ -28,7 +28,7 @@ check() {	# check NAME WANT-STATUS WANT-SUBSTRING CMD...
 	else echo "FAIL $n: status $got: $out"; fail=1; fi
 }
 OBJDUMP=arm-none-eabi-objdump READELF=arm-none-eabi-readelf check check-atrans 0 "ok   $B" python3 "$N/atrans/check-atrans.py" $B
-check version 0 "rsc 0.0.1" $Q $B --version
+check version 0 "rsc 0.6.0 (" $Q $B --version
 check report 0 "src/sys.rs: " $Q $B src/sys.rs
 # without std.rmeta beside the binary, a compile stops at the import (M5 on)
 check no-std 1 "std.rmeta" $Q $B -c src/sys.rs

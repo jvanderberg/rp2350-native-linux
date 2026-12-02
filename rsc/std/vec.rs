@@ -23,6 +23,10 @@ pub struct Vec<T> {
     pub(crate) len: usize,
 }
 
+/// std's: a Vec owns its elements (its raw pointer isn't Send itself).
+unsafe impl<T: Send> Send for Vec<T> {}
+unsafe impl<T: Sync> Sync for Vec<T> {}
+
 fn capacity_overflow() -> ! {
     panic!("capacity overflow")
 }
