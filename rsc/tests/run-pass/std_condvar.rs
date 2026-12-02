@@ -52,6 +52,8 @@ fn main() {
     let (g, res) = c.wait_timeout(m.lock().unwrap(), Duration::from_millis(3)).unwrap();
     println!("{:?} {}", res, res.timed_out());
     drop(g);
+    // (a Condvar of its own: one used with two mutexes panics on macOS)
+    let c = Condvar::new();
     let n = Mutex::new(1);
     let (g, res) = c.wait_timeout_while(n.lock().unwrap(), Duration::from_millis(2), |v| *v > 0).unwrap();
     println!("{} {}", *g, res.timed_out());
