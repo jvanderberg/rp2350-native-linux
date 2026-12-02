@@ -1,5 +1,5 @@
 //! pulse-rs - a colourful live system monitor for ANSI 256-colour
-//! terminals. A port of ../pulse (C) to the Rust subset that rsc compiles
+//! terminals. A port of ../../pulse (C) to the Rust subset that rsc compiles
 //! on the board.
 //!
 //! Keys:   up/down or k/j = select process   PgUp/PgDn = page
@@ -9,7 +9,7 @@
 //! This file holds input and the main loop. Modules:
 //!
 //!   data.rs  sampling /proc, the history   draw.rs   drawing
-//!   term.rs  the terminal (../lib/ansi.h)  sys.rs    the C library
+//!   term.rs  the terminal (../../lib/ansi.h)  sys.rs    the C library
 //!
 //! $PULSE_PROC (default /proc) reads another proc tree: the tests point it
 //! at a snapshot captured on the board.

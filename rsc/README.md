@@ -54,7 +54,7 @@ From a writable directory on the board, compile and run the packaged example:
 
 The compiler processes function bodies individually so it can release their IR as it goes. The memory test budgets **2.5 MiB (2,560 KiB) peak** for compiling a small run-pass program of **200 source lines or fewer** to an object. It measures the board compiler under emulation and reports larger programs separately. [Memory test and measurement method](harness/memcheck.sh)
 
-Larger programs compile too, given the memory. mc-rs, a roughly 6,700-line Rust file manager in the style of Midnight Commander, builds on the board in 36.7 seconds at a 3,108 KiB peak. rsc compiles a user crate as a whole, so a large program needs a free memory block of about that size.
+Larger programs compile too, given the memory. [mc-rs](../extras/rust/mc), a roughly 6,700-line Rust file manager in the style of Midnight Commander, builds on the board in 36.7 seconds at a 3,108 KiB peak. rsc compiles a user crate as a whole, so a large program needs a free memory block of about that size.
 
 ## Testing
 

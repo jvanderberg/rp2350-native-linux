@@ -1,0 +1,30 @@
+# extras/rust
+
+Ports of C extras to Rust, written in the subset that [rsc](../../rsc/README.md),
+the board's own Rust compiler, accepts and compiled on the board with it.
+Each one was a test of rsc on a real program. Each port's GAPS.md lists
+the rsc gaps it found, with their work items, and how the port worked
+around them while they were open.
+
+| Directory | Port of | Size | On the board |
+|---|---|---|---|
+| [`mc/`](mc/README.md) | [`../mc`](../mc/README.md), the Midnight Commander lookalike | about 6,700 lines, 15 modules | builds in 36.7 s at a 3,108 KiB peak; its output is byte-identical to the C mc on the scripted sessions |
+| [`pulse/`](pulse/README.md) | [`../pulse`](../pulse/), the terminal system monitor (not xpulse) | about 1,500 lines | needs about 1.7 MiB of contiguous memory to build; it matches the C pulse byte for byte |
+
+## Building
+
+Each directory's `build.sh` compiles the port with rsc on the board. It
+expects rsc's board tree in `./rsc/` (rsc, `lib/std.rmeta`, `lib/libstd.a`,
+`lib/librsrt.a`, made by `rsc/harness/pack-board.sh`), and puts scratch
+files in `/mnt/sd/.rsc-tmp`:
+
+```
+# ./build.sh && ./mc
+```
+
+rsc compiles a crate as a whole, so a large port needs one free memory
+block about as big as its peak. Check `cat /proc/atrans` ("largest free")
+first. A freshly booted board has about 2.1 MB free.
+
+On a Mac, each port also builds with rustc, which is how they were checked
+before being compiled with rsc: `rustc --edition 2021 -O main.rs`.

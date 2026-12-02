@@ -1,4 +1,4 @@
-//! term.rs - the terminal, after ../lib/ansi.h: raw keyboard input, the
+//! term.rs - the terminal, after ../../lib/ansi.h: raw keyboard input, the
 //! alternate screen, a hidden cursor, an output buffer written with one
 //! write() per frame, and a clean restore on exit or a signal.
 

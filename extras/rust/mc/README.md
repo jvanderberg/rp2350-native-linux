@@ -1,10 +1,10 @@
-# mc-rs: ../mc in Rust, compiled on the board by rsc
+# mc-rs: ../../mc in Rust, compiled on the board by rsc
 
-A port of the Midnight Commander lookalike in `../mc` (C) to the subset
+A port of the Midnight Commander lookalike in `../../mc` (C) to the subset
 of Rust that rsc, the board's own Rust compiler, accepts. It is the same
 program: two panels, the F3 viewer with hex and Markdown modes, copy,
 move, delete and mkdir with mc's dialogs, the F2 user menu, the F9
-menus, typed commands, quick search, marks and the mouse. `../mc/README.md`
+menus, typed commands, quick search, marks and the mouse. `../../mc/README.md`
 describes what it does; everything there applies here except xmc.
 
     ./build.sh          # compile ./mc on the board with rsc (./rsc/rsc)

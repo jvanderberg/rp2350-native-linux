@@ -1,11 +1,11 @@
 #!/bin/sh
-# cref.sh OUT [CC]: build C pulse (../../pulse) as a reference for the
+# cref.sh OUT [CC]: build C pulse (../../../pulse) as a reference for the
 # scripted tests, reading $PULSE_PROC instead of /proc like pulse-rs does.
 # Only the two calls that name /proc change: open() and opendir() get a
 # wrapper that swaps a leading "/proc" for $PULSE_PROC.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
-src=$here/../../pulse
+src=$here/../../../pulse
 out=$1
 CC=${2:-cc}
 # macOS hides SIGWINCH under _POSIX_C_SOURCE

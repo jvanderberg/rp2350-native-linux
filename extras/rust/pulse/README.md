@@ -1,6 +1,6 @@
 # pulse-rs
 
-A port of [pulse](../pulse), the colourful terminal system monitor, to the
+A port of [pulse](../../pulse), the colourful terminal system monitor, to the
 Rust subset that rsc compiles on the board. It behaves as C pulse does,
 down to the byte: the CPU and memory meters and history graphs (per-core
 strips when there's room), net and disk panels, the process list with
@@ -16,7 +16,7 @@ r reverse, + and - change the interval, q quits.
 | main.rs | input and the main loop (pulse.c) |
 | data.rs | sampling /proc, the history (pulse_data.c) |
 | draw.rs | drawing (pulse_draw.c) |
-| term.rs | the terminal (../lib/ansi.h) |
+| term.rs | the terminal (../../lib/ansi.h) |
 | sys.rs | safe wrappers over the C library |
 | os_linux.rs | the board's musl: `extern "C"` and `#[repr(C)]` structs |
 | os_macos.rs | the same for macOS, only for checking with rustc |
