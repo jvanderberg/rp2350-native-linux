@@ -124,9 +124,11 @@ fn rs.main() -> () {
     let _1: i32; // n
     let _2: (i32, bool);
     let _3: ();
-    let _4: i32;
+    let _4: ();
     let _5: i32;
     let _6: i32;
+    let _7: i32;
+    let _8: ();
 
     bb0: {
         StorageLive(_1);
@@ -136,18 +138,26 @@ fn rs.main() -> () {
 
     bb1: {
         _1 = move _2.0;
-        _4 = rs_write(const &rs_stdout, const \"Hello: \") -> bb2;
+        _4 = rs_out_lock() -> bb2;
     }
 
     bb2: {
-        _5 = rs_fmt_i32(const &rs_stdout, const &rs_spec_display, copy _1) -> bb3;
+        _5 = rs_write(const &rs_stdout, const \"Hello: \") -> bb3;
     }
 
     bb3: {
-        _6 = rs_write(const &rs_stdout, const \"\\n\") -> bb4;
+        _6 = rs_fmt_i32(const &rs_stdout, const &rs_spec_display, copy _1) -> bb4;
     }
 
     bb4: {
+        _7 = rs_write(const &rs_stdout, const \"\\n\") -> bb5;
+    }
+
+    bb5: {
+        _8 = rs_out_unlock() -> bb6;
+    }
+
+    bb6: {
         FakeRead(_1);
         _3 = const ();
         _0 = const ();
@@ -2129,6 +2139,7 @@ fn intrs_by_discriminant() {
             SizeOf | AlignOf | Forget | PtrRead | PtrWrite | PtrAdd | SliceFromRawParts | SliceFromRawPartsMut | StrFromUtf8Unchecked | CharFromU32Unchecked | Alloc | Realloc | Dealloc | PanicStr | PanicBounds | PanicUnwrapNone | PanicUnwrapErr | PanicUnwrapErrOk | PanicExpectErr => false,
             Read | WriteFd | Open | Close | Unlink | StdinFill | StdinConsume | StdoutWrite | StdoutTryFlush | StderrWrite | ArgsLen | Arg | Strerror | Getenv => false,
             Setenv | Unsetenv | Mkdir | Rmdir | Opendir | Getdents | Readlink | Fcntl => false,
+            ThreadSpawn | ThreadJoin | ThreadDrop | FutexWait | FutexWake | AtomicCas | AtomicRmw | AtomicLoad | AtomicStore | AtomicCas8 | AtomicRmw8 | AtomicLoad8 | AtomicStore8 | Sleep | Yield => false,
             IsCopy | NeedsDrop | SizeOfVal => false,
             AlignOfVal => true,
         };
