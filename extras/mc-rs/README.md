@@ -29,9 +29,9 @@ librsrt.a, from `rsc/harness/pack-board.sh`).
   give byte-for-byte the same terminal output as the C mc built there by
   tcc, and the same files.
 
-The board build takes about 40 s and about 3.3 MB (whole crate; rsc has
-no separate compilation for user crates), so start it when `/proc/atrans`
-shows at least 2940 KiB largest free. GAPS.md has the figures.
+The board build takes about 37 s and 3.1 MB (whole crate; rsc has no
+separate compilation for user crates), so start it when `/proc/atrans`
+shows a large free block, about 2.9 MB to be safe. GAPS.md has the figures.
 
 ## Source layout
 

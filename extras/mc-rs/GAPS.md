@@ -25,14 +25,14 @@ key_get turns into K_RESIZE and K_QUIT. Those fixes were checked:
   sigtest.py (resize the pty, then SIGTERM) gives the same result for C
   and Rust: an immediate redraw at 100x30, then a restored terminal and
   exit status 0.
-- **Board:** a binary built from the same source by the same rsc (the
-  Mac's rsc-host, linked with the board's tcc, since the board's pool was
-  too small for a board compile; see below). It writes the same bytes as
-  the tcc-built C mc for scripts 2 and 3 (97,597 and 40,460 bytes) and
-  leaves the same files. Over `ssh -tt` it redraws at the new size after
-  a window change and exits 0 with the terminal restored on SIGTERM, as
-  C mc does. The old build, without handlers, dies on SIGTERM (status
-  255) and leaves the terminal raw.
+- **Board:** built on the board by rsc (below). The binary is
+  bit-identical to one built on the Mac by the same rsc (rsc-host, linked
+  with the board's tcc). It writes the same bytes as the tcc-built C mc
+  for scripts 2 and 3 (97,597 and 40,460 bytes) and leaves the same
+  files. Over `ssh -tt` it redraws at the new size after a window change
+  and exits 0 with the terminal restored on SIGTERM, as C mc does. The
+  old build, without handlers, dies on SIGTERM (status 255) and leaves
+  the terminal raw.
 
 ## Building it on the board
 
@@ -40,8 +40,8 @@ key_get turns into K_RESIZE and K_QUIT. Those fixes were checked:
 
 | | rsc, port before the fixes (b5171d0e) | rsc, with the fixes (02cce976) | tcc, C mc (`c-ref/`) |
 |---|---|---|---|
-| time | 39.5 s | not yet built on the board | 16 s (one file at a time) |
-| peak memory | 3172 KiB (board); armrun 3320 KiB, 2660 KiB data block | armrun 3400 KiB, 2740 KiB data block | 1.2 MB per file |
+| time | 39.5 s | 36.7 s | 16 s (one file at a time) |
+| peak memory | 3172 KiB (board); armrun 3320 KiB, 2660 KiB data block | 3108 KiB (board, heap 2044 KiB); armrun 3400 KiB, 2740 KiB data block | 1.2 MB per file |
 | functions | 886 | 898 | |
 | own code | 96,966 bytes text | 97,694 bytes text, 22,604 rodata | 85,438 text, 7,323 rodata |
 | binary | 209,101 bytes | 211,430 bytes | 185,225 bytes |
@@ -52,9 +52,10 @@ two signal handlers. The plan merge itself didn't change the peak for
 the old source. armrun figures are with `RSC_TMP` set, as on the board;
 without it they are about 250 KiB higher.
 
-The board compile with the fixes waits for memory: it needs 2940 KiB
-largest free, and the pool (3988 KiB) had 1952 KiB, with four glassterm
-consoles (512 KiB) and the ssh session (448 KiB) in it.
+The board compile with the fixes needs a big pool: armrun's 2740 KiB
+data block plus slack. It ran after a reboot. On the board the peak was
+lower than armrun's (3108 against 3400 KiB), as it was before the fixes
+(3172 against 3320).
 
 Without the user menu (usermenu.rs) the old port compiled in 33 s and
 2976 KiB. Splitting the crate would not bring it under 2.5 MB: mc
