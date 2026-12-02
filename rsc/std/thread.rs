@@ -127,9 +127,19 @@ struct Reg {
 
 static REG: Mutex<Option<Reg>> = Mutex::new(None);
 
+// The statics through non-generic fns: naming them in a generic fn
+// (reg, spawn_raw) costs every program's compile ~12-20 KiB of peak (G264).
+fn next_id() -> &'static AtomicUsize {
+    &NEXT_ID
+}
+
+fn regs() -> &'static Mutex<Option<Reg>> {
+    &REG
+}
+
 /// `f` on the registry, made on first use.
 fn reg<R, F: FnOnce(&mut Reg) -> R>(f: F) -> R {
-    let mut g = REG.lock().unwrap();
+    let mut g = regs().lock().unwrap();
     if g.is_none() {
         *g = Some(Reg { main: Thread { id: ThreadId(1), name: Some(String::from("main")), parker: Parker::new() }, stacks: Vec::new() });
     }
@@ -212,7 +222,7 @@ fn spawn_raw<F: FnOnce() -> T, T>(name: Option<String>, stack: usize, f: F) -> i
             panic!("thread name may not contain interior null bytes");
         }
     }
-    let thread = Thread { id: ThreadId(NEXT_ID.fetch_add(1, SeqCst) as u64), name, parker: Parker::new() };
+    let thread = Thread { id: ThreadId(next_id().fetch_add(1, SeqCst) as u64), name, parker: Parker::new() };
     let packet = Arc::new(Packet { result: UnsafeCell::new(None), done: AtomicBool::new(false) });
     // the runtime's: 0 is 64 KiB, at least 16 KiB
     let size = if stack == 0 { 65536 } else if stack < 16384 { 16384 } else { stack };
