@@ -4679,18 +4679,28 @@ fn cg_first<T: Copy, const N: usize>(a: [T; N]) -> Option<(T, T)> {
         st = env.copy_state()
         opaque = False
         first_irref = None
+        # a one-variant fieldless enum: its unguarded variant pattern always matches
+        # (seed 32301016: `match G0 { K1::V0 => 30, .. }`, an index by it was linted)
+        vs1 = self.p.enums.get(v.ty[1]) if kind(v.ty) == "en" else None
+        one = vs1 is not None and len(vs1) == 1 and vs1[0][1] == "unit"
         for pat, binds, irref in self.arms(v.ty, env, ctx):
             if first_irref is None:
-                first_irref = irref
+                first_irref = irref or (one and " if " not in pat)
             env.push()
             for b in binds:
                 b.opaque = v.opaque  # a binding is as opaque as its scrutinee
                 env.add(b)
             e, eo = self.expr(t, env, ctx, d + 2, True)
             env.pop()
+            if not arms:
+                first_eo = eo
             opaque = opaque or eo
             arms.append("%s => %s" % (pat, e))
         env.restore(st)
+        if first_irref:
+            # the first arm is always taken: the others' opacity (a call in an unreachable
+            # arm, seed 32301016) doesn't reach the value
+            return "(match %s { %s })" % (v.name, ", ".join(arms)), first_eo
         # opaque if an arm's value is, or if the arm taken depends on an opaque scrutinee;
         # not when the first arm always matches (rustc then knows the value: seed 730011),
         # nor when there is only one arm, an exhaustive one (`E0::V0` of a one-variant enum:
