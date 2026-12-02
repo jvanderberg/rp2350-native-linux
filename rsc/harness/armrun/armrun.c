@@ -19,10 +19,21 @@
  * failures (not an Arm program, no memory) print "armrun: fatal: " and
  * exit with 125.
  *
- * One thread only: clone without CLONE_VFORK or a fork's SIGCHLD fails
- * with ENOSYS; with them (posix_spawn, vfork, fork) the child is a host
- * fork, as qemu-user makes it, and execve runs the host's program (or,
- * for an Arm ELF file, armrun on it). Signals: a signal the program
+ * Threads (G240) are green threads on the one engine: clone with
+ * CLONE_THREAD makes a thread (its registers a copy of the caller's, r0 0,
+ * sp the new stack, SETTLS, PARENT_SETTID, CHILD_SETTID, CHILD_CLEARTID),
+ * each with its own TLS, tid and signal mask. One runs at a time: a
+ * switch happens when it blocks (futex WAIT, nanosleep), yields, exits,
+ * or, once a second thread exists, after a time slice of SLICE
+ * instructions (so a spin loop ends), round-robin and deterministic. exit
+ * ends a thread (clearing CHILD_CLEARTID's word and waking it, what
+ * pthread_join waits on), exit_group the program. When every thread
+ * waits, the host sleeps until the earliest timeout; with none, it is a
+ * deadlock: armrun says so and exits 125. Without CLONE_THREAD, clone
+ * with CLONE_VFORK or a fork's SIGCHLD (posix_spawn, vfork, fork) is a
+ * host fork, as qemu-user makes it (the calling thread only), and execve
+ * runs the host's program (or, for an Arm ELF file, armrun on it); other
+ * clones fail with ENOSYS. Signals: a signal the program
  * sends itself (kill, tkill, tgkill, raise), or a host signal it has a
  * handler for (SIGWINCH, SIGINT, ..), is delivered at the next system
  * call's return, as Linux's ARM kernel does it: an rt_sigframe (sigframe
@@ -78,6 +89,27 @@ static int32_t sig_code[65];
 static volatile sig_atomic_t host_sig[65];
 static int alarm_on;	/* -t: SIGALRM is armrun's */
 static const char *exe_path;
+
+/* ---- threads (G240): one engine, a saved context per thread ----
+ * tls_value and sig_mask are the running thread's; the others' are in
+ * their entries. A blocked thread's r0 (the system call's result) is
+ * written into its context when it wakes. */
+#define NTHR 256
+#define SLICE 200000	/* instructions between switches, with two threads or more */
+enum { T_FREE, T_RUN, T_FUTEX, T_SLEEP };
+struct thr {
+	int st;
+	uint32_t tid, tls, clear_tid, faddr, fbits;
+	uint64_t mask, seq;	/* seq: futex wait order (FIFO wakes) */
+	int64_t deadline;	/* CLOCK_MONOTONIC ns of a timed wait, 0: none */
+	uc_context *ctx;
+};
+static struct thr thr[NTHR];
+static int cur, nlive = 1;
+static int resched;	/* 1: switch threads, 2: restart (the time slice is on) */
+static int blocked;	/* the current thread blocked in this system call */
+static uint32_t next_tid;
+static uint64_t wait_seq;
 
 static void die(const char *fmt, ...)
 {
@@ -398,6 +430,76 @@ static void on_host_sig(int h)
 
 static uint32_t reg(int r) { uint32_t v = 0; uc_reg_read(uc, r, &v); return v; }
 
+static int64_t now_ns(clockid_t c)
+{
+	struct timespec t;
+	clock_gettime(c, &t);
+	return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+/* the current thread waits (T_FUTEX, T_SLEEP) until woken or deadline */
+static int32_t thr_block(int st, uint32_t faddr, uint32_t fbits, int64_t deadline)
+{
+	struct thr *t = &thr[cur];
+	t->st = st, t->faddr = faddr, t->fbits = fbits, t->deadline = deadline, t->seq = wait_seq++;
+	blocked = 1, resched = 1;
+	uc_emu_stop(uc);
+	return 0;
+}
+
+static void thr_wake(int i, int32_t r0)
+{
+	thr[i].st = T_RUN, thr[i].deadline = 0;
+	uc_context_reg_write(thr[i].ctx, UC_ARM_REG_R0, &r0);
+}
+
+/* wake up to n of addr's waiters whose bits meet `bits`, in wait order */
+static int32_t futex_wake(uint32_t addr, uint32_t n, uint32_t bits)
+{
+	int32_t woken = 0;
+	for (; (uint32_t)woken < n; woken++) {
+		int k = -1;
+		for (int i = 0; i < NTHR; i++)
+			if (thr[i].st == T_FUTEX && thr[i].faddr == addr && (thr[i].fbits & bits) && (k < 0 || thr[i].seq < thr[k].seq)) k = i;
+		if (k < 0) break;
+		thr_wake(k, 0);
+	}
+	return woken;
+}
+
+/* to the next runnable thread: the current one's state saved, timed
+ * waits past their deadline woken; with none runnable the host sleeps
+ * until the earliest deadline; with no deadline, a deadlock (0) */
+static int schedule(void)
+{
+	struct thr *c = &thr[cur];
+	if (c->st != T_FREE) {
+		uc_context_save(uc, c->ctx);
+		c->tls = tls_value, c->mask = sig_mask;
+	}
+	for (;;) {
+		int64_t now = now_ns(CLOCK_MONOTONIC), soon = 0;
+		for (int i = 0; i < NTHR; i++)
+			if ((thr[i].st == T_FUTEX || thr[i].st == T_SLEEP) && thr[i].deadline) {
+				if (thr[i].deadline <= now) thr_wake(i, thr[i].st == T_FUTEX ? -110 : 0);	/* ETIMEDOUT */
+				else if (!soon || thr[i].deadline < soon) soon = thr[i].deadline;
+			}
+		for (int k = 1; k <= NTHR; k++) {
+			int i = (cur + k) % NTHR;
+			if (thr[i].st != T_RUN) continue;
+			cur = i;
+			uc_context_restore(uc, thr[i].ctx);
+			tls_value = thr[i].tls, sig_mask = thr[i].mask;
+			uc_reg_write(uc, UC_ARM_REG_C13_C0_3, &tls_value);
+			wr32(KUSER + 0xff0, tls_value);
+			return 1;
+		}
+		if (!soon) return 0;
+		struct timespec ts = { (time_t)((soon - now) / 1000000000), (long)((soon - now) % 1000000000) };
+		nanosleep(&ts, NULL);
+	}
+}
+
 /* ---- -atrans: the board kernel's ATRANS data block ----
  * linux/drivers/rp2350/rp2350-atrans.c: an ATRANS program's data window
  * (0x11000000, 4 MiB) is backed by one block from the window's start;
@@ -702,7 +804,17 @@ static int32_t syscall_(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint
 	char *p, *q;
 	int32_t r;
 	switch (nr) {
-	case 1: case 248:	/* exit, exit_group */
+	case 1:	/* exit: the thread; the last one ends the program */
+		if (nlive > 1) {
+			struct thr *t = &thr[cur];
+			if (t->clear_tid) { wr32(t->clear_tid, 0); futex_wake(t->clear_tid, 1, ~0u); }	/* CHILD_CLEARTID */
+			t->st = T_FREE, nlive--;
+			blocked = 1, resched = 1;
+			uc_emu_stop(uc);
+			return 0;
+		}
+		/* fall through */
+	case 248:	/* exit_group */
 		stop(a0 & 0xff, 0);
 		return 0;
 	case 3: {	/* read */
@@ -916,7 +1028,14 @@ static int32_t syscall_(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint
 		return 0;
 	case 0xf0006: return (int32_t)tls_value;	/* get_tls (no TPIDRURO on ARMv7-M) */
 	case 0xf0002: return 0;	/* cacheflush */
-	case 256: case 224: case 20: return getpid();	/* set_tid_address, gettid, getpid */
+	case 256: thr[cur].clear_tid = a0; return (int32_t)thr[cur].tid;	/* set_tid_address */
+	case 224: return (int32_t)thr[cur].tid;	/* gettid */
+	case 338: return 0;	/* set_robust_list (no robust futexes) */
+	case 172:	/* prctl: a thread's name is accepted, not kept */
+		if (a0 == 15) return 0;	/* PR_SET_NAME */
+		if (a0 == 16) return wr(a1, "armrun\0", 7) ? -LEFAULT : 0;	/* PR_GET_NAME */
+		return -LEINVAL;
+	case 20: return getpid();
 	case 64: return getppid();
 	case 199: case 201: return getuid();
 	case 200: case 202: return getgid();
@@ -973,13 +1092,45 @@ static int32_t syscall_(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint
 		if (a1 > 64) return -LEINVAL;
 		if (a1) kill_self((int)a1, 0);
 		return 0;
-	case 238: case 268:	/* tkill, tgkill: the one thread */
+	case 238: case 268: {	/* tkill, tgkill: a thread's (pending for the process) */
+		uint32_t tid = nr == 268 ? a1 : a0;
+		int k = 0;
+		for (int i = 0; i < NTHR; i++) k |= thr[i].st != T_FREE && thr[i].tid == tid;
+		if (!k) return -3;	/* ESRCH */
 		if ((nr == 268 ? a2 : a1) > 64) return -LEINVAL;
 		kill_self((int)(nr == 268 ? a2 : a1), -6);
 		return 0;
-	case 240: case 422: {	/* futex, futex_time64: one thread */
+	}
+	case 240: case 422: {	/* futex, futex_time64 (FUTEX_PRIVATE_FLAG ignored) */
 		uint32_t op = a1 & 0x7f;
-		if (op == 0 || op == 9) return rd32(a0) == a2 ? -110 /* ETIMEDOUT */ : -11;	/* WAIT: never woken */
+		if (op == 0 || op == 9) {	/* WAIT, WAIT_BITSET */
+			if (op == 9 && !a5) return -LEINVAL;
+			if (rd32(a0) != a2) return -11;	/* EAGAIN */
+			int64_t dl = 0;
+			if (a3) {	/* WAIT: relative; WAIT_BITSET: absolute, CLOCK_REALTIME with flag 256 */
+				struct timespec ts;
+				get_timespec(a3, &ts, nr == 422);
+				dl = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+				if (op == 0) dl += now_ns(CLOCK_MONOTONIC);
+				else if (a1 & 256) dl += now_ns(CLOCK_MONOTONIC) - now_ns(CLOCK_REALTIME);
+				if (dl <= 0) dl = 1;
+			}
+			return thr_block(T_FUTEX, a0, op == 9 ? a5 : ~0u, dl);
+		}
+		if (op == 1 || op == 10)	/* WAKE, WAKE_BITSET */
+			return futex_wake(a0, a2, op == 10 ? a5 : ~0u);
+		if (op == 3 || op == 4) {	/* REQUEUE, CMP_REQUEUE: a3 is val2, the count to move */
+			if (op == 4 && rd32(a0) != a5) return -11;
+			int32_t n = futex_wake(a0, a2, ~0u);
+			for (uint32_t m = 0; m < a3; m++) {
+				int k = -1;
+				for (int i = 0; i < NTHR; i++)
+					if (thr[i].st == T_FUTEX && thr[i].faddr == a0 && (k < 0 || thr[i].seq < thr[k].seq)) k = i;
+				if (k < 0) break;
+				thr[k].faddr = a4, n++;
+			}
+			return n;
+		}
 		return 0;
 	}
 	case 263: case 403: {	/* clock_gettime, clock_gettime64 */
@@ -1013,6 +1164,8 @@ static int32_t syscall_(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint
 			if (ts.tv_nsec < 0) { ts.tv_nsec += 1000000000; ts.tv_sec--; }
 			if (ts.tv_sec < 0) return 0;
 		}
+		if (nlive > 1)	/* another thread runs meanwhile */
+			return thr_block(T_SLEEP, 0, 0, now_ns(CLOCK_MONOTONIC) + (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec);
 		r = ret(nanosleep(&ts, NULL));
 		return nr == 162 ? r : -r;	/* clock_nanosleep returns the error */
 	}
@@ -1046,9 +1199,29 @@ static int32_t syscall_(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint
 		free(b);
 		return r;
 	}
-	case 158: return 0;	/* sched_yield */
+	case 158:	/* sched_yield */
+		if (nlive > 1) { resched = 1; uc_emu_stop(uc); }
+		return 0;
 	case 120:	/* clone (flags, stack, ptid, tls, ctid) */
-		if ((a0 & 0x10000) || (!(a0 & 0x4000) && (a0 & 0xff) != 17))	/* CLONE_THREAD; not vfork or fork */
+		if (a0 & 0x10000) {	/* CLONE_THREAD: a green thread, its parent runs on */
+			int n = 0;
+			while (n < NTHR && thr[n].st != T_FREE) n++;
+			if (n == NTHR) return -11;	/* EAGAIN */
+			struct thr *t = &thr[n];
+			if (!t->ctx && uc_context_alloc(uc, &t->ctx) != UC_ERR_OK) return -LENOMEM;
+			uc_context_save(uc, t->ctx);	/* at the svc's return */
+			uint32_t z = 0;
+			uc_context_reg_write(t->ctx, UC_ARM_REG_R0, &z);
+			if (a1) uc_context_reg_write(t->ctx, UC_ARM_REG_SP, &a1);
+			t->st = T_RUN, t->tid = next_tid++, t->deadline = 0, t->mask = sig_mask;
+			t->tls = (a0 & 0x80000) ? a3 : tls_value;	/* CLONE_SETTLS */
+			t->clear_tid = (a0 & 0x200000) ? a4 : 0;	/* CLONE_CHILD_CLEARTID */
+			if (a0 & 0x100000) wr32(a2, t->tid);	/* CLONE_PARENT_SETTID */
+			if (a0 & 0x1000000) wr32(a4, t->tid);	/* CLONE_CHILD_SETTID */
+			if (nlive++ == 1 && !resched) { resched = 2; uc_emu_stop(uc); }	/* the time slice on */
+			return (int32_t)t->tid;
+		}
+		if (!(a0 & 0x4000) && (a0 & 0xff) != 17)	/* not vfork or fork */
 			return -LENOSYS;
 		/* fall through */
 	case 2: case 190: {	/* fork, vfork: a host fork (CLONE_VM's sharing is not kept) */
@@ -1056,6 +1229,10 @@ static int32_t syscall_(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint
 		pid_t pid = fork();
 		if (pid < 0) return herr();
 		if (pid == 0 && nr == 120 && a1) uc_reg_write(uc, UC_ARM_REG_SP, &a1);
+		if (pid == 0) {	/* the calling thread only */
+			for (int i = 0; i < NTHR; i++) if (i != cur) thr[i].st = T_FREE;
+			nlive = 1;
+		}
 		return pid;
 	}
 	case 11: {	/* execve */
@@ -1157,8 +1334,10 @@ static void on_intr(uc_engine *u, uint32_t intno, void *ud)
 		if (strace)
 			fprintf(stderr, "armrun: syscall %u(%#x, %#x, %#x, %#x, %#x, %#x) = %d\n",
 				nr, a[0], a[1], a[2], a[3], a[4], a[5], r);
-		if (exit_status < 0) uc_reg_write(uc, UC_ARM_REG_R0, &r);
-		if (exit_status < 0) sig_deliver();
+		/* (a blocked thread's result is written when it wakes) */
+		if (exit_status < 0 && !blocked) uc_reg_write(uc, UC_ARM_REG_R0, &r);
+		if (exit_status < 0 && !blocked) sig_deliver();
+		blocked = 0;
 		return;
 	}
 	if (strace) fprintf(stderr, "armrun: exception %u at %#x\n", intno, reg(UC_ARM_REG_PC));
@@ -1443,12 +1622,35 @@ int main(int argc, char **argv)
 		uc_hook_add(uc, &hc, UC_HOOK_CODE, (void *)on_code, NULL, 1, 0);
 	}
 
+	thr[0].st = T_RUN, thr[0].tid = (uint32_t)getpid();
+	next_tid = thr[0].tid + 1;
+	if (uc_context_alloc(uc, &thr[0].ctx) != UC_ERR_OK) die("uc_context_alloc failed");
 	uint32_t pc = entry;
 	for (;;) {
-		uc_err e = uc_emu_start(uc, pc, 0, 0, 0);
+		size_t slice = nlive > 1 ? SLICE : 0;
+		uc_err e = uc_emu_start(uc, pc, 0, 0, slice);
 		if (exit_status >= 0) break;
 		pc = reg(UC_ARM_REG_PC);
 		uint32_t cpsr = reg(UC_ARM_REG_CPSR);
+		if (e == UC_ERR_OK && (resched || (slice && pc))) {	/* a switch, or the slice's end */
+			if (resched != 2 && !schedule()) {
+				fprintf(stderr, "armrun: deadlock: every thread waits, none with a timeout\n");
+				exit_status = 125;
+				break;
+			}
+			resched = 0;
+			pc = reg(UC_ARM_REG_PC) | ((reg(UC_ARM_REG_CPSR) >> 5) & 1);	/* Thumb: bit 0 */
+			continue;
+		}
+		if (e == UC_ERR_INSN_INVALID) {	/* after a YIELD hint (Unicorn stops there as on an invalid one): sched_yield */
+			uint32_t w = 0;
+			uint16_t hw = 0;
+			if ((cpsr & 0x20) ? !rd(pc - 2, &hw, 2) && hw == 0xbf10 : !rd(pc - 4, &w, 4) && (w & 0x0fffffffu) == 0x0320f001u) {
+				if (nlive > 1) schedule();	/* (the yielding thread is runnable: never a deadlock) */
+				pc = reg(UC_ARM_REG_PC) | ((reg(UC_ARM_REG_CPSR) >> 5) & 1);
+				continue;
+			}
+		}
 		if (e == UC_ERR_OK) {	/* stopped at address 0: a jump to null */
 			if (strace) fprintf(stderr, "armrun: jump to %#x\n", pc);
 			fault_sig(11);
