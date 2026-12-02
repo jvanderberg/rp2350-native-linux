@@ -2,9 +2,12 @@
 """drive.py: run pulse (C or Rust) in a pty through a scripted session and
 record what it draws.
 
-  drive.py [--size COLSxROWS] [--switch CMD] [--step SECS] OUT -- PROGRAM...
+  drive.py [--size COLSxROWS] [--switch CMD] [--step SECS] [--pipe] OUT -- PROGRAM...
 
-PROGRAM runs in a new pty (it may be `ssh -tt board ...`). The timeline
+PROGRAM runs in a new pty (it may be `ssh -tt board ...`). With --pipe
+it runs with pipes for stdin and stdout instead (stderr discarded), its
+size from $COLUMNS and $LINES, and the resize steps are skipped: for
+armrun, which has no terminal ioctls. The timeline
 counts from T0, the first output (pulse's first frame, after its first
 two samples):
 
@@ -128,7 +131,7 @@ def set_size(fd, cols, rows):
 
 def main():
     args = sys.argv[1:]
-    cols, rows, switch, step = 100, 32, None, 0.15
+    cols, rows, switch, step, pipe = 100, 32, None, 0.15, False
     while args and args[0] != "--" and args[0].startswith("--"):
         o = args.pop(0)
         if o == "--size":
@@ -137,15 +140,25 @@ def main():
             switch = args.pop(0)
         elif o == "--step":
             step = float(args.pop(0))
+        elif o == "--pipe":
+            pipe = True
     out = args.pop(0)
     assert args.pop(0) == "--"
     prog = args
 
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.environ["TERM"] = "xterm-256color"
-        os.execvp(prog[0], prog)
-    set_size(fd, cols, rows)
+    if pipe:
+        env = dict(os.environ, COLUMNS=str(cols), LINES=str(rows), TERM="xterm-256color")
+        child = subprocess.Popen(prog, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, env=env)
+        fd, wfd = child.stdout.fileno(), child.stdin.fileno()
+    else:
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.environ["TERM"] = "xterm-256color"
+            set_size(0, cols, rows)  # before exec, so ssh -tt sends it
+            os.execvp(prog[0], prog)
+        set_size(fd, cols, rows)
+        wfd = fd
     scr = Screen(cols, rows)
     raw = bytearray()
     snaps = []
@@ -173,35 +186,41 @@ def main():
     t0 = time.monotonic()
     pump(t0 + 0.1)
     if switch:
-        subprocess.run(switch, shell=True, check=True)
+        subprocess.run(switch, shell=True, check=True, stdin=subprocess.DEVNULL)
     pump(max(time.monotonic(), t0 + 0.2))
-    os.write(fd, b"-")
+    os.write(wfd, b"-")
     pump(time.monotonic() + 0.05)
-    os.write(fd, b"-")
+    os.write(wfd, b"-")
     pump(t0 + 1.6)
     snaps.append(scr.dump("start"))
     alive = True
     for name, act in STEPS:
         if isinstance(act, tuple):
+            if pipe:
+                continue
             set_size(fd, *act)
             scr.resize(*act)
         else:
-            os.write(fd, act)
+            os.write(wfd, act)
         alive = pump(time.monotonic() + step)
         snaps.append(scr.dump(name))
         if not alive:
             break
+    last_step = time.monotonic() - t0
     end = time.monotonic() + 5
     while alive and time.monotonic() < end:
         alive = pump(time.monotonic() + 0.1)
-    st = 0
-    try:
-        _, st = os.waitpid(pid, 0)
-    except ChildProcessError:
-        pass
-    status = os.waitstatus_to_exitcode(st)
-    if time.monotonic() - t0 > 5.9:
-        print("warning: the session ran past the T0+6 s sample", file=sys.stderr)
+    if pipe:
+        status = child.wait()
+    else:
+        st = 0
+        try:
+            _, st = os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+        status = os.waitstatus_to_exitcode(st)
+    if last_step > 5.9:
+        print("warning: the session ran past the T0+6 s sample (%.1f s)" % last_step, file=sys.stderr)
     with open(out + ".raw", "wb") as f:
         f.write(raw)
     with open(out + ".txt", "w") as f:

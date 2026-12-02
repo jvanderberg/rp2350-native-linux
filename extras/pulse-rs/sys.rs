@@ -50,7 +50,8 @@ pub fn page_kb() -> u64 {
 /// A NUL-terminated C char array as a String.
 fn c_field(b: &[u8]) -> String {
     let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-    String::from_utf8_lossy(&b[..n]).into_owned()
+    // rsc gap G253: see data.rs clip()
+    String::from_utf8_lossy(&b[..n]).to_string()
 }
 
 pub struct Uts {

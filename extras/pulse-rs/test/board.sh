@@ -1,0 +1,40 @@
+#!/bin/sh
+# board.sh A B [OUT]: run.sh's cases on the board. A and B are programs in
+# /mnt/sd/extras/pulse-rs (say pulse-c, from test/cref.sh built there with
+# tcc, and pulse, built there by rsc); the fixtures are in fx/ there
+# (mkfixtures.py's output). drive.py runs on this machine and reaches the
+# board with ssh -tt, over one shared connection so the fixture switch
+# (a rename on the board) is quick.
+#   BOARD=root@rp2350.local  STEP=0.15 (seconds between keys)
+here=$(cd "$(dirname "$0")" && pwd)
+a=$1 b=$2 out=${3:-${TMPDIR:-/tmp}/pulse-rs-board}
+BOARD=${BOARD:-root@rp2350.local}
+D=/mnt/sd/extras/pulse-rs
+mkdir -p "$out" || exit 1
+# (a short path: a Unix socket name has a length limit)
+cm="$HOME/.ssh/cm-pulse-rs-%C"
+ssh -o ControlMaster=yes -o ControlPath="$cm" -o ControlPersist=600 -fN "$BOARD" || exit 1
+SSH="ssh -o ControlPath=$cm"
+status=0
+for c in one:100x32 quad:100x32 quad:80x24; do
+	fx=${c%%:*} size=${c#*:}
+	for who in a b; do
+		eval prog=\$$who
+		w=$out/$fx-$size-$who
+		f=$D/fx/$fx
+		# put cur and b back as mkfixtures.py made them
+		$SSH "$BOARD" "cd $f && if [ -d a ]; then mv cur b && mv a cur; fi" || exit 1
+		python3 "$here/drive.py" --size "$size" --step "${STEP:-0.15}" \
+			--switch "$SSH -n $BOARD 'cd $f && mv cur a && mv b cur'" "$w" -- \
+			$SSH -tt "$BOARD" "cd $D && PULSE_PROC=$f/cur/proc exec ./$prog" >/dev/null || status=1
+	done
+	$SSH "$BOARD" "cd $D/fx/$fx && if [ -d a ]; then mv cur b && mv a cur; fi"
+	if cmp -s "$out/$fx-$size-a.raw" "$out/$fx-$size-b.raw"; then
+		echo "SAME $fx $size ($(wc -c < "$out/$fx-$size-a.raw") bytes)"
+	else
+		echo "DIFF $fx $size: diff $out/$fx-$size-a.txt $out/$fx-$size-b.txt"
+		status=1
+	fi
+done
+$SSH -O exit "$BOARD" 2>/dev/null
+exit $status
