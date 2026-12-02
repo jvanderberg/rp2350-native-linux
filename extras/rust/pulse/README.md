@@ -1,7 +1,7 @@
 # pulse-rs
 
 A port of [pulse](../../pulse), the colourful terminal system monitor, to the
-Rust subset that rsc compiles on the board. It behaves as C pulse does,
+Rust subset that tinyrust compiles on the board. It behaves as C pulse does,
 down to the byte: the CPU and memory meters and history graphs (per-core
 strips when there's room), net and disk panels, the process list with
 selection, paging, the four sort keys and reverse, interval changes,
@@ -25,7 +25,7 @@ r reverse, + and - change the interval, q quits.
 
 ## Building
 
-On the board, with rsc in `./rsc/` (from `rsc/harness/pack-board.sh`):
+On the board, with tinyrust in `./tinyrust/` (from `tinyrust/harness/pack-board.sh`):
 `./build.sh`. It needs about 1.7 MiB of contiguous ATRANS pool; see
 GAPS.md for the figures. On a Mac: `rustc --edition 2021 -O main.rs`.
 

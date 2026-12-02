@@ -134,7 +134,7 @@ code, which the M33 can't run. It needs:
 - the pinned toolchain's rust-src (`rustup component add rust-src`);
 - the board's sysroot: `out/atrans-sysroot.tar.gz` (atrans/run-build.sh),
   or ATRANS_SYSROOT, or `~/.cache/rp2350-native-work/tcc-sysroot-board`
-  (rsc/harness/native-setup.sh).
+  (tinyrust/harness/native-setup.sh).
 
 `build.sh` also adapts `atrans-v3.ld` for lld (no `ALIGNOF(NEXT_SECTION)`)
 and gives std an empty libunwind (panic=abort). The program defines its

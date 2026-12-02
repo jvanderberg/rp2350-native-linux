@@ -4,7 +4,7 @@
 //! while the child runs, then retaken with a full repaint. Output of
 //! commands stays on the normal screen, where Ctrl-O shows it again.
 //!
-//! std::process::Command is out of rsc's scope, so this is fork, execvp
+//! std::process::Command is out of tinyrust's scope, so this is fork, execvp
 //! and waitpid from the C library, as in the C version.
 
 use crate::os;

@@ -1,7 +1,7 @@
 //! os_macos.rs - the same interface as os_linux.rs for macOS on arm64,
-//! only so the port can be checked with rustc on the Mac. rsc never sees
+//! only so the port can be checked with rustc on the Mac. tinyrust never sees
 //! this file (it is behind `#[cfg(target_os = "macos")]`), so it may use
-//! what rsc can't, such as variadic declarations (ioctl, fcntl: on arm64
+//! what tinyrust can't, such as variadic declarations (ioctl, fcntl: on arm64
 //! macOS variadic arguments go on the stack, so fixed ones would not do).
 #![allow(dead_code)]
 

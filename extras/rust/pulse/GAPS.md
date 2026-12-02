@@ -1,20 +1,20 @@
-# rsc gaps found porting pulse
+# tinyrust gaps found porting pulse
 
-Each gap is something rustc 1.97 accepts that rsc (plan head 5273d62f)
-rejected. Each has a minimal repro in `~/.cache/rsc-share/pulse-NAME/`
-(repro.rs, expected.stdout from rustc, rsc.stderr) and a queue item.
-There were no miscompiles and no crashes: once it compiled, the rsc build
+Each gap is something rustc 1.97 accepts that tinyrust (plan head 5273d62f)
+rejected. Each has a minimal repro in `~/.cache/tinyrust-share/pulse-NAME/`
+(repro.rs, expected.stdout from rustc, tinyrust.stderr) and a queue item.
+There were no miscompiles and no crashes: once it compiled, the tinyrust build
 wrote the same bytes as C pulse and as rustc's build (below).
 
 | Item | Owner | Gap | Hits | Workaround |
 |---|---|---|---|---|
 | G252 | L | `<[T]>::copy_within` is missing (E0599) | 1 (Hist::push) | `rotate_left(1)`, then set the last element |
 | G253 | L | `String::from_utf8_lossy` returns `String`, not `Cow<str>`: `.into_owned()` is E0599, and matching `Cow::Owned`/`Borrowed` is E0308 | 2 (data.rs clip, sys.rs c_field) | `.to_string()`, which both compile |
-| G254 | L | `std::slice::from_mut` and `from_ref`: "this part of the standard library is not supported in rsc" | 2 (the intr and ctxt counters) | a one-element array, copied back |
+| G254 | L | `std::slice::from_mut` and `from_ref`: "this part of the standard library is not supported in tinyrust" | 2 (the intr and ctxt counters) | a one-element array, copied back |
 
-Each spot carries a `// rsc gap G<n>:` comment.
+Each spot carries a `// tinyrust gap G<n>:` comment.
 
-Two more are in armrun (`rsc/harness/armrun`), the runner for rsc's
+Two more are in armrun (`tinyrust/harness/armrun`), the runner for tinyrust's
 program tests, and keep pulse from running there as it does on the
 board. The port itself needs no workaround; the test does:
 
@@ -54,11 +54,11 @@ features that landed recently:
   pulse-rs): byte-identical output in all three cases (one core 100x32,
   317,575 bytes; four cores 100x32, 325,461; four cores 80x24, 232,404).
   `test/sigtest.py`: SIGTERM gives exit 0 and a restored terminal, as C.
-- **Mac, rsc under armrun:** rsc-host's build and a rustc build for
+- **Mac, tinyrust under armrun:** tinyrust-host's build and a rustc build for
   armv7-unknown-linux-musleabi, both run under armrun with pipes
   (`drive.py --pipe`, for G258 and G259): byte-identical (326,640 bytes, with the earlier fixed-step drive.py).
 - **Board:** `test/board.sh pulse-c pulse` (C pulse from `test/cref.sh`
-  built there with tcc, against pulse-rs built there by rsc), the same
+  built there with tcc, against pulse-rs built there by tinyrust), the same
   three cases, each in three sessions (the board is too slow to fit every
   step between two samples): all nine parts byte-identical, all 18
   sessions exit 0. The resizes go through ssh's window-change, so SIGWINCH
@@ -69,18 +69,18 @@ features that landed recently:
 
 ## Building it on the board
 
-armrun (`-atrans8`, RSC_TMP set) for the board rsc on main.rs: 457
+armrun (`-atrans8`, TINYRUST_TMP set) for the board tinyrust on main.rs: 457
 functions, text 44,486 bytes, object 111,244 bytes; peak 2376 KiB, data
-block high-water 1712 KiB, rsc's heap peak 1292 KiB, stack 25 KiB. That's
+block high-water 1712 KiB, tinyrust's heap peak 1292 KiB, stack 25 KiB. That's
 under the 2.5 MB small-program ceiling though the port is 1,893 lines (as
 compiled; os_macos.rs is left out). The object is bit-identical to
-rsc-host's.
+tinyrust-host's.
 
 On the board (rebooted first: before that the pool's largest free block
 was 1656-1908 KiB for 30 minutes; after the reboot it was 1908 KiB, 4 KiB
 short of the rule's 1712 + 200, and the user said to go ahead):
 
-| | rsc, pulse-rs | tcc, C pulse |
+| | tinyrust, pulse-rs | tcc, C pulse |
 |---|---|---|
 | time | 17.7 s (analysis 8.5 s, borrowck 1.5 s, codegen 4.7 s, link 2.5 s) | 4.4 s (three files, then link; cref.sh) |
 | peak memory | 2376 KiB (heap 1292 KiB), as armrun said | not measured |
@@ -89,5 +89,5 @@ short of the rule's 1712 + 200, and the user said to go ahead):
 | binary | 96,837 bytes | 58,280 (the stock build; 79,390 with cref.sh's redirect) |
 
 No wall was hit: the peak is under the 2.5 MB small-program ceiling.
-The board's binary is bit-identical to rsc-host's object linked on the
+The board's binary is bit-identical to tinyrust-host's object linked on the
 Mac with the cross tcc.

@@ -1,5 +1,0 @@
-info true
-debug Some("debug")
-trace 4 42
-Ok("")
-info Err(NotPresent)

@@ -1,18 +1,18 @@
-# mc-rs: ../../mc in Rust, compiled on the board by rsc
+# mc-rs: ../../mc in Rust, compiled on the board by tinyrust
 
 A port of the Midnight Commander lookalike in `../../mc` (C) to the subset
-of Rust that rsc, the board's own Rust compiler, accepts. It is the same
+of Rust that tinyrust, the board's own Rust compiler, accepts. It is the same
 program: two panels, the F3 viewer with hex and Markdown modes, copy,
 move, delete and mkdir with mc's dialogs, the F2 user menu, the F9
 menus, typed commands, quick search, marks and the mouse. `../../mc/README.md`
 describes what it does; everything there applies here except xmc.
 
-    ./build.sh          # compile ./mc on the board with rsc (./rsc/rsc)
+    ./build.sh          # compile ./mc on the board with tinyrust (./tinyrust/tinyrust)
     ./mc [left [right]] # start, optionally in two directories
 
-On the board it lives in `/mnt/sd/extras/mc-rs/`, with rsc's board build
-in `rsc/` beside it (`rsc/rsc` and `rsc/lib/`: std.rmeta, libstd.a,
-librsrt.a, from `rsc/harness/pack-board.sh`).
+On the board it lives in `/mnt/sd/extras/mc-rs/`, with tinyrust's board build
+in `tinyrust/` beside it (`tinyrust/tinyrust` and `tinyrust/lib/`: std.rmeta, libstd.a,
+librsrt.a, from `tinyrust/harness/pack-board.sh`).
 
 ## How it was checked
 
@@ -25,11 +25,11 @@ librsrt.a, from `rsc/harness/pack-board.sh`).
   Built with rustc on the Mac, mc-rs writes exactly the same bytes to the
   terminal as the C mc (106,761 bytes for one script, 53,433 for another)
   and leaves the same files behind.
-- **On the board**, built there by rsc: the same scripts over `ssh -tt`
+- **On the board**, built there by tinyrust: the same scripts over `ssh -tt`
   give byte-for-byte the same terminal output as the C mc built there by
   tcc, and the same files.
 
-The board build takes about 37 s and 3.1 MB (whole crate; rsc has no
+The board build takes about 37 s and 3.1 MB (whole crate; tinyrust has no
 separate compilation for user crates), so start it when `/proc/atrans`
 shows a large free block, about 2.9 MB to be safe. GAPS.md has the figures.
 
@@ -57,9 +57,9 @@ The modules follow the C files one for one:
 
 ## How it talks to the system
 
-rsc's std ("std-lite") has no `read_dir`, `Path`, `process::Command` or
+tinyrust's std ("std-lite") has no `read_dir`, `Path`, `process::Command` or
 terminal control, so mc-rs calls the C library through `extern "C"`
-declarations, as rsc's plan (3.8) intends. rsc allows only scalars and
+declarations, as tinyrust's plan (3.8) intends. tinyrust allows only scalars and
 raw pointers there, so C structures (`struct stat`, `termios`, `statvfs`,
 `dirent`, `winsize`) are byte buffers whose fields `os_linux.rs` reads
 at the offsets in the board's musl headers. musl's 32-bit ports name the
@@ -69,7 +69,7 @@ hands out ISO 8859-1 names.
 
 The same source builds with rustc for macOS (`rustc --edition 2021
 main.rs`), which picks `os_macos.rs` by `#[cfg(target_os)]`. That is how
-the port was checked against the C version before rsc ever saw it.
+the port was checked against the C version before tinyrust ever saw it.
 
 ## Differences from the C version
 
@@ -79,5 +79,5 @@ the port was checked against the C version before rsc ever saw it.
   The result is the same, except after a resize while a dialog is open,
   where mc-rs keeps the old picture until the dialog closes.
 
-The rsc gaps the port runs into, and their workarounds, are in
+The tinyrust gaps the port runs into, and their workarounds, are in
 [GAPS.md](GAPS.md).

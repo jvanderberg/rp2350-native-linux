@@ -1,5 +1,5 @@
 //! pulse-rs - a colourful live system monitor for ANSI 256-colour
-//! terminals. A port of ../../pulse (C) to the Rust subset that rsc compiles
+//! terminals. A port of ../../pulse (C) to the Rust subset that tinyrust compiles
 //! on the board.
 //!
 //! Keys:   up/down or k/j = select process   PgUp/PgDn = page
