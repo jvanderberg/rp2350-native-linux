@@ -549,4 +549,67 @@ uint64_t rs_f64_to_u64(double x);
 uint32_t rs_mulo_u64(uint64_t a, uint64_t b);
 uint32_t rs_mulo_i64(int64_t a, int64_t b);
 
+/* ------------------------------------------------------------------ */
+/* Threads (thread.c; contract 3.5.7, G244): std::thread and std::sync */
+
+/*
+ * A spawned thread runs f(arg) on a stack of `stack` bytes (0: 64 KiB,
+ * at least 16 KiB) that the runtime allocates; name[0..nlen] is its name
+ * for a panic (nlen 0: "<unnamed>"). *h gets the handle; 0 or the errno.
+ * r0 f, r1 arg, r2 stack, r3 name, then nlen and h on the stack.
+ */
+typedef void (*rs_thread_fn)(uint8_t *arg);
+#define RS_THREAD_STACK (64u << 10)
+#define RS_THREAD_STACK_MIN (16u << 10)
+int32_t rs_thread_spawn(rs_thread_fn f, uint8_t *arg, size_t stack,
+	const uint8_t *name, size_t nlen, uint32_t *h);
+/* JoinHandle::join: waits, frees the stack; 0 or the errno. r0 h */
+int32_t rs_thread_join(uint32_t h);
+/* a dropped JoinHandle: never detached, reaped by a later spawn. r0 h */
+void rs_thread_drop(uint32_t h);
+/*
+ * futex(FUTEX_WAIT_PRIVATE): sleep while *a == expect, at most timeout_ns
+ * (~0: no limit); 0 (woken, or spuriously), else EAGAIN (*a != expect) or
+ * ETIMEDOUT. r0 a, r1 expect, r2:r3 timeout_ns
+ */
+uint32_t rs_futex_wait(uint32_t *a, uint32_t expect, uint64_t timeout_ns);
+/* futex(FUTEX_WAKE_PRIVATE): wakes up to n waiters on a. r0 a, r1 n */
+void rs_futex_wake(uint32_t *a, uint32_t n);
+/*
+ * Atomics, SeqCst whatever the Ordering (one core). cas: the previous
+ * value (== old when it stored new_). rmw: the previous value, *p set to
+ * op(previous, v), op one of RS_RMW_*. The 8 forms are AtomicBool's,
+ * AtomicU8's and AtomicI8's (one byte, the value in r1/r2's low byte).
+ */
+#define RS_RMW_XCHG 0
+#define RS_RMW_ADD 1
+#define RS_RMW_SUB 2
+#define RS_RMW_AND 3
+#define RS_RMW_OR 4
+#define RS_RMW_XOR 5
+#define RS_RMW_NAND 6
+#define RS_RMW_MAX 7	/* signed */
+#define RS_RMW_MIN 8
+#define RS_RMW_UMAX 9
+#define RS_RMW_UMIN 10
+uint32_t rs_atomic_cas(uint32_t *p, uint32_t old, uint32_t new_);
+uint32_t rs_atomic_rmw(uint32_t *p, uint32_t op, uint32_t v);
+uint32_t rs_atomic_load(const uint32_t *p);
+void rs_atomic_store(uint32_t *p, uint32_t v);
+uint32_t rs_atomic_cas8(uint8_t *p, uint32_t old, uint32_t new_);
+uint32_t rs_atomic_rmw8(uint8_t *p, uint32_t op, uint32_t v);
+uint32_t rs_atomic_load8(const uint8_t *p);
+void rs_atomic_store8(uint8_t *p, uint32_t v);
+/* thread::sleep (EINTR resumed). r0:r1 secs, r2 nanos */
+void rs_sleep(uint64_t secs, uint32_t nanos);
+/* thread::yield_now */
+void rs_yield(void);
+/*
+ * Around each print!, println!, eprint! and eprintln! (rsc puts them
+ * there; io.c): one lock for stdout and stderr, reentrant (a Display that
+ * prints), a no-op until the first spawn. io::Stdout's writes take it too.
+ */
+void rs_out_lock(void);
+void rs_out_unlock(void);
+
 #endif

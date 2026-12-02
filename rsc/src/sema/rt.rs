@@ -53,6 +53,9 @@ pub enum RtFn {
     MainErr,
     Exit,
     StringSinkInit,
+    /// G244: around a print!'s pieces
+    OutLock,
+    OutUnlock,
     /// An intrinsic from `Intr::Read` on: the runtime function of its name.
     Sys(super::stdsrc::Intr),
 }
@@ -130,6 +133,8 @@ impl Sema {
             RtFn::MainErr => ("rs_main_err", alloc::vec![c, ff], p.never),
             RtFn::Exit => ("rs_exit", alloc::vec![p.i32_], p.never),
             RtFn::StringSinkInit => ("rs_string_sink_init", alloc::vec![m, m], p.unit),
+            RtFn::OutLock => ("rs_out_lock", Vec::new(), p.unit),
+            RtFn::OutUnlock => ("rs_out_unlock", Vec::new(), p.unit),
             RtFn::Sys(_) => unreachable!("rt_sys"),
         };
         self.rt_decl(f, name, params, ret)

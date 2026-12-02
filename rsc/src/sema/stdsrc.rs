@@ -506,6 +506,21 @@ pub unsafe fn rs_opendir(path: *const u8, len: usize) -> i32 { loop {} }
 pub unsafe fn rs_getdents(fd: i32, buf: *mut u8, cap: usize) -> i32 { loop {} }
 pub unsafe fn rs_readlink(path: *const u8, len: usize, buf: *mut u8, cap: usize) -> i32 { loop {} }
 pub fn rs_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 { loop {} }
+pub unsafe fn rs_thread_spawn(f: fn(*mut u8), arg: *mut u8, stack: usize, name: *const u8, nlen: usize, h: *mut u32) -> i32 { loop {} }
+pub fn rs_thread_join(h: u32) -> i32 { loop {} }
+pub fn rs_thread_drop(h: u32) { loop {} }
+pub unsafe fn rs_futex_wait(a: *const u32, expect: u32, timeout_ns: u64) -> u32 { loop {} }
+pub unsafe fn rs_futex_wake(a: *const u32, n: u32) { loop {} }
+pub unsafe fn rs_atomic_cas(p: *mut u32, old: u32, new: u32) -> u32 { loop {} }
+pub unsafe fn rs_atomic_rmw(p: *mut u32, op: u32, v: u32) -> u32 { loop {} }
+pub unsafe fn rs_atomic_load(p: *const u32) -> u32 { loop {} }
+pub unsafe fn rs_atomic_store(p: *mut u32, v: u32) { loop {} }
+pub unsafe fn rs_atomic_cas8(p: *mut u8, old: u32, new: u32) -> u32 { loop {} }
+pub unsafe fn rs_atomic_rmw8(p: *mut u8, op: u32, v: u32) -> u32 { loop {} }
+pub unsafe fn rs_atomic_load8(p: *const u8) -> u32 { loop {} }
+pub unsafe fn rs_atomic_store8(p: *mut u8, v: u32) { loop {} }
+pub fn rs_sleep(secs: u64, nanos: u32) { loop {} }
+pub fn rs_yield() { loop {} }
 pub fn is_copy<T>() -> bool { loop {} }
 pub fn needs_drop<T>() -> bool { loop {} }
 pub fn size_of_val<T: ?Sized>(v: &T) -> usize { loop {} }
@@ -514,9 +529,11 @@ pub fn align_of_val<T: ?Sized>(v: &T) -> usize { loop {} }
 
 /// The intrinsics from `Intr::Read` on (contract 3.5.2): each a call of
 /// the runtime function of the same name, in `Intr` order.
-pub static SYS_NAMES: [&str; 22] = [
+pub static SYS_NAMES: [&str; 37] = [
     "rs_read", "rs_write_fd", "rs_open", "rs_close", "rs_unlink", "rs_stdin_fill", "rs_stdin_consume", "rs_stdout_write", "rs_stdout_try_flush", "rs_stderr_write", "rs_args_len", "rs_arg", "rs_strerror", "rs_getenv",
     "rs_setenv", "rs_unsetenv", "rs_mkdir", "rs_rmdir", "rs_opendir", "rs_getdents", "rs_readlink", "rs_fcntl",
+    // G244: threads (contract 3.5.7)
+    "rs_thread_spawn", "rs_thread_join", "rs_thread_drop", "rs_futex_wait", "rs_futex_wake", "rs_atomic_cas", "rs_atomic_rmw", "rs_atomic_load", "rs_atomic_store", "rs_atomic_cas8", "rs_atomic_rmw8", "rs_atomic_load8", "rs_atomic_store8", "rs_sleep", "rs_yield",
 ];
 
 /// The intrinsics, by name (`intr_of`); std.rmeta has each by its index
@@ -564,6 +581,21 @@ pub enum Intr {
     Getdents,
     Readlink,
     Fcntl,
+    ThreadSpawn,
+    ThreadJoin,
+    ThreadDrop,
+    FutexWait,
+    FutexWake,
+    AtomicCas,
+    AtomicRmw,
+    AtomicLoad,
+    AtomicStore,
+    AtomicCas8,
+    AtomicRmw8,
+    AtomicLoad8,
+    AtomicStore8,
+    Sleep,
+    Yield,
     // (not runtime calls: after the SYS_NAMES run)
     IsCopy,
     NeedsDrop,
@@ -572,11 +604,11 @@ pub enum Intr {
 }
 
 /// Every `Intr`, at its discriminant.
-pub static INTRS: [Intr; 45] = {
+pub static INTRS: [Intr; 60] = {
     use Intr::*;
     [
         SizeOf, AlignOf, Forget, PtrRead, PtrWrite, PtrAdd, SliceFromRawParts, SliceFromRawPartsMut, StrFromUtf8Unchecked, CharFromU32Unchecked, Alloc, Realloc, Dealloc, PanicStr, PanicBounds, PanicUnwrapNone, PanicUnwrapErr, PanicUnwrapErrOk, PanicExpectErr, Read, WriteFd, Open, Close, Unlink, StdinFill,
-        StdinConsume, StdoutWrite, StdoutTryFlush, StderrWrite, ArgsLen, Arg, Strerror, Getenv, Setenv, Unsetenv, Mkdir, Rmdir, Opendir, Getdents, Readlink, Fcntl, IsCopy, NeedsDrop, SizeOfVal, AlignOfVal,
+        StdinConsume, StdoutWrite, StdoutTryFlush, StderrWrite, ArgsLen, Arg, Strerror, Getenv, Setenv, Unsetenv, Mkdir, Rmdir, Opendir, Getdents, Readlink, Fcntl, ThreadSpawn, ThreadJoin, ThreadDrop, FutexWait, FutexWake, AtomicCas, AtomicRmw, AtomicLoad, AtomicStore, AtomicCas8, AtomicRmw8, AtomicLoad8, AtomicStore8, Sleep, Yield, IsCopy, NeedsDrop, SizeOfVal, AlignOfVal,
     ]
 };
 

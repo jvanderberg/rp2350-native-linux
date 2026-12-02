@@ -421,6 +421,46 @@ Test name prefixes:
 - `cg_io_` (C, for the runtime);
 - S's tests for the write! hook use `io_`.
 
+**3.5.7 Threads: the runtime (C, runtime/thread.c; added 2026-12-01, G244).**
+For L's std::thread and std::sync (G245-G247; design: A's G236,
+`~/.cache/rsc-share/threads-design`). Each is an intrinsic of the same
+name after `rs_fcntl` in `Intr` (the runtime calls stay one run from
+`Intr::Read`), with a host version in std/host/intrinsics.rs (C's: std's
+threads, one condvar for every futex):
+
+| C symbol and signature | Meaning |
+|---|---|
+| `int32_t rs_thread_spawn(rs_thread_fn f, uint8_t *arg, size_t stack, const uint8_t *name, size_t nlen, uint32_t *h)` | `f(arg)` on a new thread (`rs_thread_fn` is `void (*)(uint8_t *)`, rsc's `fn(*mut u8)`); `stack` 0 is 64 KiB, at least 16 KiB, allocated by the runtime (never musl's mmap and guard); `name` for its panics (`nlen` 0: `<unnamed>`); `*h` its handle; 0 or the errno |
+| `int32_t rs_thread_join(uint32_t h)` | `JoinHandle::join`: waits and frees the thread; 0 or the errno |
+| `void rs_thread_drop(uint32_t h)` | a dropped JoinHandle: never detached (a detached thread unmapping its own stack could let the ATRANS block shrink below its sp); the next spawn reaps it with pthread_tryjoin_np |
+| `uint32_t rs_futex_wait(const uint32_t *a, uint32_t expect, uint64_t timeout_ns)` | FUTEX_WAIT_PRIVATE while `*a == expect`, at most `timeout_ns` (`u64::MAX`: no limit): 0 (woken, or spuriously), else Linux's EAGAIN (11) or ETIMEDOUT (110) |
+| `void rs_futex_wake(const uint32_t *a, uint32_t n)` | FUTEX_WAKE_PRIVATE: up to `n` waiters |
+| `uint32_t rs_atomic_cas(uint32_t *p, uint32_t old, uint32_t new)` | the previous value (`== old`: it stored `new`) |
+| `uint32_t rs_atomic_rmw(uint32_t *p, uint32_t op, uint32_t v)` | the previous value, `*p = op(prev, v)`; op 0 xchg, 1 add, 2 sub, 3 and, 4 or, 5 xor, 6 nand, 7 max (signed), 8 min (signed), 9 umax, 10 umin (rsrt.h's `RS_RMW_*`) |
+| `uint32_t rs_atomic_load(const uint32_t *p)`, `void rs_atomic_store(uint32_t *p, uint32_t v)` | |
+| `rs_atomic_cas8`, `rs_atomic_rmw8`, `rs_atomic_load8`, `rs_atomic_store8` | the same on one byte (`*mut u8`; AtomicBool, AtomicU8, AtomicI8: 7 and 8 compare as i8); values pass as u32 |
+| `void rs_sleep(uint64_t secs, uint32_t nanos)` | `thread::sleep` (EINTR resumed) |
+| `void rs_yield(void)` | `thread::yield_now` |
+
+Every atomic is SeqCst whatever the Ordering (one core: right for each).
+They use only `__atomic_load`, `__atomic_store` and
+`__atomic_compare_exchange`: tcc calls libtcc1's ARMv7-M helpers for
+those (it has no `__atomic_fetch_*` or exchange ones), gcc inlines
+LDREX/STREX. thread.o is linked only into programs that use these.
+
+Not intrinsics: rsc brackets each `print!`, `println!`, `eprint!` and
+`eprintln!` with `rs_out_lock()`/`rs_out_unlock()` (RtFns, io.c) once its
+arguments are evaluated, as rustc's stdout lock: one lock for both
+streams, reentrant, a no-op until the first spawn; io::Stdout's writes take
+it too, and exit's flush skips it rather than wait for a thread that is
+mid-print. stdin's buffer locks once threads exist. A panic's header names
+its thread (`main`, `<unnamed>` or the Builder's name) and gettid; a panic
+in a spawned thread ends the process with 101 (no unwinding: `join()`
+never returns `Err`, and no lock is poisoned).
+
+Tests: runtime/tests/cases/cg_atomics (one thread: every op, the futex
+results, sleep, yield) against rustc's std.
+
 ### 3.6 Methods on the primitive types (G4, L)
 
 Added 2026-11-29. Integer, char and float methods (`x.abs()`, `n.pow(2)`,
