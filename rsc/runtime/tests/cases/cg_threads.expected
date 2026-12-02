@@ -1,0 +1,14 @@
+=== run: 
+--- stdout
+4000 60
+in worker
+6
+handoff 7
+done
+
+--- end
+--- stderr
+
+--- end
+--- combined: as stdout
+--- status: 0
