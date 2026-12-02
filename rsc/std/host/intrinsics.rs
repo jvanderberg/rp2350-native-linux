@@ -555,3 +555,146 @@ pub unsafe fn rs_strerror(code: i32, len: *mut usize) -> *const u8 {
     unsafe { *len = libc::strlen(p) };
     p
 }
+
+// ---- G244: threads (contract 3.5.7), on the host's std ----
+
+/// Spawned threads by handle (index + 1): the host's handles don't fit u32.
+static THREADS: std::sync::Mutex<std::vec::Vec<Option<std::thread::JoinHandle<()>>>> = std::sync::Mutex::new(std::vec::Vec::new());
+
+/// The futexes: one lock and condvar for every address (a wake wakes all;
+/// waiters recheck, as after a spurious wake-up).
+static FUTEX: (std::sync::Mutex<()>, std::sync::Condvar) = (std::sync::Mutex::new(()), std::sync::Condvar::new());
+
+pub unsafe fn rs_thread_spawn(f: fn(*mut u8), arg: *mut u8, stack: usize, name: *const u8, nlen: usize, h: *mut u32) -> i32 {
+    let mut b = std::thread::Builder::new();
+    if stack != 0 {
+        b = b.stack_size(stack.max(16 << 10));
+    }
+    if nlen != 0 {
+        let n = unsafe { core::slice::from_raw_parts(name, nlen) };
+        b = b.name(std::string::String::from_utf8_lossy(n).into_owned());
+    }
+    let a = arg as usize;
+    match b.spawn(move || f(a as *mut u8)) {
+        Ok(j) => {
+            let mut t = THREADS.lock().unwrap();
+            t.push(Some(j));
+            unsafe { *h = t.len() as u32 };
+            0
+        }
+        Err(e) => e.raw_os_error().unwrap_or(11),
+    }
+}
+
+fn take_thread(h: u32) -> Option<std::thread::JoinHandle<()>> {
+    THREADS.lock().unwrap().get_mut(h as usize - 1).and_then(Option::take)
+}
+
+pub fn rs_thread_join(h: u32) -> i32 {
+    match take_thread(h).map(|j| j.join()) {
+        Some(Ok(())) => 0,
+        _ => 22,
+    }
+}
+
+pub fn rs_thread_drop(h: u32) {
+    drop(take_thread(h));
+}
+
+/// 0, or Linux's EAGAIN (11) or ETIMEDOUT (110), as the board's.
+pub unsafe fn rs_futex_wait(a: *const u32, expect: u32, timeout_ns: u64) -> u32 {
+    let g = FUTEX.0.lock().unwrap();
+    if unsafe { core::sync::atomic::AtomicU32::from_ptr(a as *mut u32) }.load(core::sync::atomic::Ordering::SeqCst) != expect {
+        return 11;
+    }
+    if timeout_ns == u64::MAX {
+        drop(FUTEX.1.wait(g).unwrap());
+        return 0;
+    }
+    let (g, r) = FUTEX.1.wait_timeout(g, core::time::Duration::from_nanos(timeout_ns)).unwrap();
+    drop(g);
+    if r.timed_out() { 110 } else { 0 }
+}
+
+pub unsafe fn rs_futex_wake(_a: *const u32, _n: u32) {
+    let _g = FUTEX.0.lock().unwrap();
+    FUTEX.1.notify_all();
+}
+
+pub unsafe fn rs_atomic_cas(p: *mut u32, old: u32, new: u32) -> u32 {
+    use core::sync::atomic::Ordering::SeqCst;
+    match unsafe { core::sync::atomic::AtomicU32::from_ptr(p) }.compare_exchange(old, new, SeqCst, SeqCst) {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+/// rsrt.h's RS_RMW_* ops: xchg add sub and or xor nand max min umax umin.
+pub unsafe fn rs_atomic_rmw(p: *mut u32, op: u32, v: u32) -> u32 {
+    use core::sync::atomic::Ordering::SeqCst;
+    let a = unsafe { core::sync::atomic::AtomicU32::from_ptr(p) };
+    let s = unsafe { core::sync::atomic::AtomicI32::from_ptr(p as *mut i32) };
+    match op {
+        0 => a.swap(v, SeqCst),
+        1 => a.fetch_add(v, SeqCst),
+        2 => a.fetch_sub(v, SeqCst),
+        3 => a.fetch_and(v, SeqCst),
+        4 => a.fetch_or(v, SeqCst),
+        5 => a.fetch_xor(v, SeqCst),
+        6 => a.fetch_nand(v, SeqCst),
+        7 => s.fetch_max(v as i32, SeqCst) as u32,
+        8 => s.fetch_min(v as i32, SeqCst) as u32,
+        9 => a.fetch_max(v, SeqCst),
+        _ => a.fetch_min(v, SeqCst),
+    }
+}
+
+pub unsafe fn rs_atomic_load(p: *const u32) -> u32 {
+    unsafe { core::sync::atomic::AtomicU32::from_ptr(p as *mut u32) }.load(core::sync::atomic::Ordering::SeqCst)
+}
+
+pub unsafe fn rs_atomic_store(p: *mut u32, v: u32) {
+    unsafe { core::sync::atomic::AtomicU32::from_ptr(p) }.store(v, core::sync::atomic::Ordering::SeqCst)
+}
+
+pub unsafe fn rs_atomic_cas8(p: *mut u8, old: u32, new: u32) -> u32 {
+    use core::sync::atomic::Ordering::SeqCst;
+    match unsafe { core::sync::atomic::AtomicU8::from_ptr(p) }.compare_exchange(old as u8, new as u8, SeqCst, SeqCst) {
+        Ok(v) | Err(v) => v as u32,
+    }
+}
+
+pub unsafe fn rs_atomic_rmw8(p: *mut u8, op: u32, v: u32) -> u32 {
+    use core::sync::atomic::Ordering::SeqCst;
+    let a = unsafe { core::sync::atomic::AtomicU8::from_ptr(p) };
+    let s = unsafe { core::sync::atomic::AtomicI8::from_ptr(p as *mut i8) };
+    let v8 = v as u8;
+    (match op {
+        0 => a.swap(v8, SeqCst),
+        1 => a.fetch_add(v8, SeqCst),
+        2 => a.fetch_sub(v8, SeqCst),
+        3 => a.fetch_and(v8, SeqCst),
+        4 => a.fetch_or(v8, SeqCst),
+        5 => a.fetch_xor(v8, SeqCst),
+        6 => a.fetch_nand(v8, SeqCst),
+        7 => s.fetch_max(v8 as i8, SeqCst) as u8,
+        8 => s.fetch_min(v8 as i8, SeqCst) as u8,
+        9 => a.fetch_max(v8, SeqCst),
+        _ => a.fetch_min(v8, SeqCst),
+    }) as u32
+}
+
+pub unsafe fn rs_atomic_load8(p: *const u8) -> u32 {
+    unsafe { core::sync::atomic::AtomicU8::from_ptr(p as *mut u8) }.load(core::sync::atomic::Ordering::SeqCst) as u32
+}
+
+pub unsafe fn rs_atomic_store8(p: *mut u8, v: u32) {
+    unsafe { core::sync::atomic::AtomicU8::from_ptr(p) }.store(v as u8, core::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn rs_sleep(secs: u64, nanos: u32) {
+    std::thread::sleep(core::time::Duration::new(secs, nanos));
+}
+
+pub fn rs_yield() {
+    std::thread::yield_now();
+}

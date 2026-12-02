@@ -1,0 +1,11 @@
+1
+[1, 2] 2
+a/x b/y
+drop guard y of b
+drop b
+drop guard x of a
+drop a
+drop guard z of c
+drop c
+3
+end

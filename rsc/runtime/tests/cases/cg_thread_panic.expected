@@ -1,0 +1,21 @@
+=== run: 
+--- stdout
+start
+
+--- end
+--- stderr
+
+thread 'worker' (TID) panicked at cases/cg_thread_panic.rs:7:9:
+boom
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+start
+
+thread 'worker' (TID) panicked at cases/cg_thread_panic.rs:7:9:
+boom
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- status: 101

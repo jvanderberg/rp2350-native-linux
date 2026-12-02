@@ -1,8 +1,105 @@
-/* io.c: stdout (line-buffered), stderr (unbuffered), the String sink. */
+/* io.c: stdout (line-buffered), stderr (unbuffered), the String sink;
+ * the output lock and what thread.c shares with every program. */
 #include <errno.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+#include <sys/syscall.h>
 #include "rsrt_impl.h"
+
+/* ---- threads: what every program has (thread.c only with a spawn) ---- */
+
+volatile uint32_t rs__threaded;
+const char *(*rs__thread_name)(size_t *len);
+
+/* SeqCst compare-and-swap: the previous value. Only the generic
+ * __atomic_load/store/compare_exchange: tcc calls libtcc1's helpers for
+ * them (atomic-armv7m.o), and has no __atomic_fetch_* or exchange ones. */
+uint32_t rs__cas(volatile uint32_t *p, uint32_t old, uint32_t new_)
+{
+	__atomic_compare_exchange(p, &old, &new_, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+	return old;
+}
+
+uint32_t rs__xchg(volatile uint32_t *p, uint32_t v)
+{
+	uint32_t old;
+	__atomic_load(p, &old, __ATOMIC_SEQ_CST);
+	while (!__atomic_compare_exchange(p, &old, &v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+		;
+	return old;
+}
+
+/* futex_time64 first (musl's order), the 32-bit-time call on ENOSYS */
+long rs__futex(volatile uint32_t *a, int op, uint32_t v, const struct timespec *ts)
+{
+	long r;
+	struct { long s, ns; } t32;
+#ifdef SYS_futex_time64
+	r = syscall(SYS_futex_time64, a, op, v, ts);
+	if (!(r < 0 && errno == ENOSYS))
+		return r;
+#endif
+	if (ts) {
+		t32.s = ts->tv_sec > 0x7fffffff ? 0x7fffffff : (long)ts->tv_sec;
+		t32.ns = ts->tv_nsec;
+	}
+	return syscall(SYS_futex, a, op, v, ts ? (void *)&t32 : NULL);
+}
+
+/* a futex mutex: 0 free, 1 locked, 2 contended (Drepper's) */
+void rs__lock(volatile uint32_t *w)
+{
+	uint32_t c = rs__cas(w, 0, 1);
+	if (c == 0)
+		return;
+	if (c != 2)
+		c = rs__xchg(w, 2);
+	while (c) {
+		rs__futex(w, 128 /* FUTEX_WAIT_PRIVATE */, 2, NULL);
+		c = rs__xchg(w, 2);
+	}
+}
+
+void rs__unlock(volatile uint32_t *w)
+{
+	if (rs__xchg(w, 0) == 2)
+		rs__futex(w, 129 /* FUTEX_WAKE_PRIVATE */, 1, NULL);
+}
+
+int32_t rs__tid(void)
+{
+	return (int32_t)syscall(SYS_gettid);
+}
+
+/* print!'s lock, around each whole print (rustc's ReentrantMutex): no-ops
+ * until the first spawn */
+static volatile uint32_t out_word;
+static volatile int32_t out_owner;
+static uint32_t out_depth;
+
+void rs_out_lock(void)
+{
+	int32_t me;
+	if (!rs__threaded)
+		return;
+	me = rs__tid();
+	if (out_owner == me) {
+		out_depth++;
+		return;
+	}
+	rs__lock(&out_word);
+	out_owner = me;
+	out_depth = 1;
+}
+
+void rs_out_unlock(void)
+{
+	if (!rs__threaded || out_owner != rs__tid() || --out_depth)
+		return;
+	out_owner = 0;
+	rs__unlock(&out_word);
+}
 
 int rs__write_fd(int fd, const char *p, size_t n)
 {
@@ -180,27 +277,43 @@ static int stdout_write(rs_sink *self, const char *p, size_t n)
 /* io::Stdout's write_all and flush: the same buffer, errors returned */
 int32_t rs_stdout_write(const uint8_t *p, size_t n)
 {
-	int e = line_write((const char *)p, n);
+	int e;
+	rs_out_lock();
+	e = line_write((const char *)p, n);
+	rs_out_unlock();
 	return e ? -e : (int32_t)n;
 }
 
 int32_t rs_stdout_try_flush(void)
 {
-	return -flush_buf();
+	int e;
+	rs_out_lock();
+	e = flush_buf();
+	rs_out_unlock();
+	return -e;
 }
 
 rs_sink rs_stdout = { stdout_write };
 
 void rs_stdout_flush(void)
 {
-	int e = flush_buf();
+	int e;
+	rs_out_lock();
+	e = flush_buf();
+	rs_out_unlock();
 	if (e)
 		stdout_failed(e);
 }
 
+/* (exit and panic: never wait for a thread that is mid-print) */
 void rs__stdout_flush_quiet(void)
 {
+	int took = rs__threaded && out_owner != rs__tid();
+	if (took && rs__cas(&out_word, 0, 1))
+		return;
 	flush_buf();
+	if (took)
+		rs__unlock(&out_word);
 }
 
 /* ---- String ---- */

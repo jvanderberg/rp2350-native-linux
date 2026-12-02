@@ -856,7 +856,7 @@ impl<'a> B<'a> {
                 let d = self.s.rt_data(if err { RtData::Stderr } else { RtData::Stdout });
                 let w = self.c_data(d, p.ptr_m);
                 let plan = plan.unwrap_or_default();
-                self.write_fmt(w, &plan, nl, None, span);
+                self.write_fmt(w, &plan, nl, None, true, span);
                 self.assign(dest, Rvalue::Use(self.c_unit()), span);
             }
             b"write" | b"writeln" => {
@@ -876,7 +876,7 @@ impl<'a> B<'a> {
                 } else {
                     Operand::Copy(proj(&g, Proj::Field(0)))
                 };
-                self.write_fmt(w, &plan, name.ends_with(b"ln"), None, span);
+                self.write_fmt(w, &plan, name.ends_with(b"ln"), None, false, span);
                 let rv = self.fmt_ok();
                 self.assign(dest, rv, span);
             }
@@ -891,12 +891,16 @@ impl<'a> B<'a> {
                 }) else {
                     return;
                 };
+                // (G251: in a scope of its own: rustc's format! is a block,
+                // so its arguments' temporaries drop when it ends)
+                self.push_scope();
                 let s = self.temp(st, span);
                 let c = self.s.callee(new, Vec::new());
                 self.call_into(c, Vec::new(), Place::local(s), false, span);
                 let k = self.string_sink(Place::local(s), st, span);
-                self.write_fmt(k, &plan.unwrap_or_default(), false, None, span);
+                self.write_fmt(k, &plan.unwrap_or_default(), false, None, false, span);
                 self.assign(dest, Rvalue::Use(Operand::Move(Place::local(s))), span);
+                self.pop_scope(span);
             }
             b"panic" | b"unreachable" | b"todo" | b"unimplemented" => {
                 let (base, sep): (&[u8], &[u8]) = match &name[..] {
@@ -967,7 +971,7 @@ impl<'a> B<'a> {
                         let head: &[u8] = if ne { b"assertion `left != right` failed: " } else { b"assertion `left == right` failed: " };
                         let hs = self.c_str(head);
                         self.rt(RtFn::Write, alloc::vec![wo.clone(), hs], span);
-                        self.write_fmt(wo, pl, false, None, span);
+                        self.write_fmt(wo, pl, false, None, false, span);
                         self.rt(RtFn::PanicAssertEnd, alloc::vec![lp, dfo, rp, dfb], span);
                     }
                 }
@@ -1011,7 +1015,7 @@ impl<'a> B<'a> {
             o => o,
         };
         let (fail, join) = (self.new_block(), self.new_block());
-        self.write_fmt(w, plan, nl, Some(fail), span);
+        self.write_fmt(w, plan, nl, Some(fail), false, span);
         let r = self.temp(self.s.fmt_result, span);
         let ok = self.fmt_ok();
         self.assign(Place::local(r), ok, span);
@@ -1084,7 +1088,7 @@ impl<'a> B<'a> {
             let s = self.c_str(prefix);
             self.rt(RtFn::Write, alloc::vec![wo.clone(), s], span);
         }
-        self.write_fmt(wo, plan, false, None, span);
+        self.write_fmt(wo, plan, false, None, false, span);
         self.rt(RtFn::PanicEnd, Vec::new(), span);
     }
 
@@ -1125,13 +1129,18 @@ impl<'a> B<'a> {
         let ty = self.adjusted_ty(x, self.ety(x));
         let l = self.temp(ty, span);
         self.expr_into(Place::local(l), x);
+        // (G251: dropped before the temporaries made computing it, as
+        // rustc's: a `Ref` guard before its RefCell temporary)
+        self.initialized(l);
         Place::local(l)
     }
 
     /// The pieces of `plan` to sink `w`; `nl` appends a newline.
     /// The pieces of `plan` into sink `w`; with `stop`, to that block at
     /// the first piece that fails (an io write!'s fmt::Error).
-    fn write_fmt(&mut self, w: Operand, plan: &FmtPlan, nl: bool, stop: Option<Bb>, span: Sp) {
+    /// `lock`: print!'s (G244): rs_out_lock once the arguments are
+    /// evaluated (as rustc's stdout lock), rs_out_unlock after the pieces.
+    fn write_fmt(&mut self, w: Operand, plan: &FmtPlan, nl: bool, stop: Option<Bb>, lock: bool, span: Sp) {
         let mut places = Vec::new();
         let mut tys = Vec::new();
         for a in plan.args.iter() {
@@ -1166,6 +1175,9 @@ impl<'a> B<'a> {
             }
         }
         let st = stop.map(|_| self.temp(self.s.p.i32_, span));
+        if lock {
+            self.rt(RtFn::OutLock, Vec::new(), span);
+        }
         for pc in pieces.iter() {
             match pc {
                 FPiece::Lit(b) => {
@@ -1188,6 +1200,9 @@ impl<'a> B<'a> {
                 self.term(TermKind::SwitchInt { discr: Operand::Copy(Place::local(t)), targets: alloc::vec![(0, next)], otherwise: bb }, span);
                 self.cur = next;
             }
+        }
+        if lock {
+            self.rt(RtFn::OutUnlock, Vec::new(), span);
         }
         // G194: rustc's format_args borrows every argument until the call,
         // so a loan an argument holds (`x` of `let x = &mut v`) is live while
