@@ -1,7 +1,6 @@
 //@ rank: 3
 //@ item: mpsc::channel
 //@ src: Book 16.2
-//@ by-design: threads
 use std::sync::mpsc;
 use std::thread;
 fn main() {
