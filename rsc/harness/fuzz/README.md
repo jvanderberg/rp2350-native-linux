@@ -317,6 +317,19 @@ statements cover `std::path`: `Path`'s queries and components, `PathBuf`'s
 `starts_with`/`ends_with`, `join`, and a collected `PathBuf`. rsc's std has
 no `Path::strip_prefix` yet, so only `--known-triggers` generates it.
 
+`rc` statements (with `--m7`) cover layout. Each program gets one to three
+`repr(u8/i8/u16/i16/u32/i32)` enums with explicit and implicit
+discriminants, and one to three `repr(C)` structs. The struct fields are
+integers, `bool`, `char`, arrays, earlier structs and the enums. A struct is
+built from a `u8` by its `mk`. Each program also gets a `repr(C)` union of
+integer fields and a `repr(transparent)` newtype. The statements print
+`size_of` and `align_of`, and field offsets through a generic `rc_off`
+(`&T` and `&F` cast to `usize`). They also print array strides, and a union
+written through one field and read through each field no wider than that
+write, so every byte read is initialized. Last are discriminant casts and a
+`match` from an integer back to a variant. rsc doesn't support `packed` and
+`align` reprs, so the generator doesn't make them.
+
 `--m7`: iterators over std-lite's `iter.rs`, each statement in a block
 of its own. Sources: ranges, `.iter()` of a slice, array or Vec local,
 `.into_iter()` of a Vec, `.iter_mut()` (then a map that assigns
