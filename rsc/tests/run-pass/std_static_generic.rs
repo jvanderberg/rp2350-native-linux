@@ -1,4 +1,5 @@
 //@ milestone: M6
+//@ std-lite: oracle-only
 // std's statics named from generic std fns that this crate instantiates
 // (thread::spawn's, Builder's, for closures of their own types): one copy
 // of each, std's, shared with std's own code: the ids count up from
