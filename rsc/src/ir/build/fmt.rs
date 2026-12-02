@@ -173,6 +173,14 @@ pub fn finish_synthesized_fns(s: &mut Sema, sink: &mut dyn crate::sema::BodySink
             break;
         }
     }
+    // G257: with std embedded (-Z std=source), std's statics' run-time
+    // initializers run from `.init_array` too, as from libstd.a's: the
+    // statics the crate came to use, now that it has
+    #[cfg(not(feature = "board"))]
+    if s.tcx.lang.entry.is_some() && !s.std_src.is_empty() && s.errors == 0 {
+        build_static_inits(s, sink);
+        build_synthesized(s, sink, &ast, &t);
+    }
 }
 
 /// The synthesized fns not built yet.
@@ -245,9 +253,13 @@ fn build_entry(s: &mut Sema, f: FnId, main: FnId) -> Body {
     let mut b = B::new(s, &ast, &t, f, FileId(0), span, p.i32_);
     b.push_scope();
     // G242: the statics with run-time initializers, in declaration order
-    // (G257: not std's: libstd.a's `.init_array` runs those it links)
+    // (G257: not std's: `.init_array` runs those, `build_static_inits`)
     for i in 0..b.s.consts.len() {
         let ci = &b.s.consts[i];
+        #[cfg(not(feature = "board"))]
+        if b.s.is_std_file(ci.file) {
+            continue;
+        }
         if let (true, Some(init), Some(d), Some(_)) = (ci.is_static, ci.init, ci.data, ci.body) {
             let rt = b.ty(TyKind::RawPtr(Mutbl::Mut, ci.ty));
             let l = b.to_temp(b.c_data(d, rt), rt, span);
@@ -282,16 +294,20 @@ fn build_entry(s: &mut Sema, f: FnId, main: FnId) -> Body {
     b.finish()
 }
 
-/// G257: std's statics with run-time initializers, for `-Z build-std`:
-/// each one's `rs.sinit.N` (N its data id) runs it, from libstd.a's
-/// `.init_array` in the static's member (`Tcx::static_inits`), so that a
-/// program runs (and links) only the ones it refers to.
+/// G257: std's statics with run-time initializers, for `-Z build-std`
+/// (and with std embedded, those a crate uses): each one's `rs.sinit.N`
+/// (N its data id) runs it, from libstd.a's `.init_array` in the static's
+/// member (`Tcx::static_inits`), so that a program runs (and links) only
+/// the ones it refers to.
 #[cfg(not(feature = "board"))]
 pub fn build_static_inits(s: &mut Sema, sink: &mut dyn crate::sema::BodySink) {
     let (ast, t) = (Ast::new(), Tables::default());
     for i in 0..s.consts.len() {
         let ci = &s.consts[i];
         let (Some(init), Some(d), sp, file, ty) = (ci.init, ci.data, ci.sp, ci.file, ci.ty) else { continue };
+        if !s.is_std_file(file) {
+            continue;
+        }
         let p = s.p;
         let symbol = cat(&["rs.sinit.", &crate::sema::num(d.0 as u64)]);
         let name = s.sy.intern(symbol.as_bytes());
