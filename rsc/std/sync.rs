@@ -1303,3 +1303,478 @@ pub mod mpsc {
         }
     }
 }
+
+// ---- RwLock ----
+
+/// The futex word's writer value (anything else is the reader count).
+const WRITER: u32 = 0xffff_ffff;
+
+/// std's reader-writer lock: a futex word holding the readers' count or
+/// WRITER; an unlock wakes every waiter (readers and writers recheck).
+pub struct RwLock<T> {
+    state: AtomicU32,
+    data: UnsafeCell<T>,
+}
+
+unsafe impl<T: Send> Send for RwLock<T> {}
+unsafe impl<T: Send + Sync> Sync for RwLock<T> {}
+
+pub struct RwLockReadGuard<'a, T> {
+    lock: &'a RwLock<T>,
+}
+
+pub struct RwLockWriteGuard<'a, T> {
+    lock: &'a RwLock<T>,
+}
+
+unsafe impl<'a, T: Sync> Sync for RwLockReadGuard<'a, T> {}
+unsafe impl<'a, T: Sync> Sync for RwLockWriteGuard<'a, T> {}
+
+impl<T> RwLock<T> {
+    pub const fn new(t: T) -> RwLock<T> {
+        RwLock { state: AtomicU32::new(0), data: UnsafeCell::new(t) }
+    }
+
+    fn try_shared(&self) -> bool {
+        let s = self.state.load(SeqCst);
+        s < WRITER - 1 && self.state.compare_exchange(s, s + 1, SeqCst, SeqCst).is_ok()
+    }
+
+    fn wait_state(&self, s: u32) {
+        unsafe { rs_futex_wait(self.state.as_ptr() as *const u32, s, u64::MAX) };
+    }
+
+    fn wake_all(&self) {
+        unsafe { rs_futex_wake(self.state.as_ptr() as *const u32, 0x7fff_ffff) }
+    }
+
+    pub fn read(&self) -> Result<RwLockReadGuard<'_, T>, PoisonError<RwLockReadGuard<'_, T>>> {
+        loop {
+            let s = self.state.load(SeqCst);
+            if s == WRITER {
+                self.wait_state(s);
+            } else if self.state.compare_exchange(s, s + 1, SeqCst, SeqCst).is_ok() {
+                return Ok(RwLockReadGuard { lock: self });
+            }
+        }
+    }
+
+    pub fn try_read(&self) -> Result<RwLockReadGuard<'_, T>, TryLockError<RwLockReadGuard<'_, T>>> {
+        if self.try_shared() {
+            Ok(RwLockReadGuard { lock: self })
+        } else {
+            Err(TryLockError::WouldBlock)
+        }
+    }
+
+    pub fn write(&self) -> Result<RwLockWriteGuard<'_, T>, PoisonError<RwLockWriteGuard<'_, T>>> {
+        loop {
+            let s = self.state.load(SeqCst);
+            if s == 0 {
+                if self.state.compare_exchange(0, WRITER, SeqCst, SeqCst).is_ok() {
+                    return Ok(RwLockWriteGuard { lock: self });
+                }
+            } else {
+                self.wait_state(s);
+            }
+        }
+    }
+
+    pub fn try_write(&self) -> Result<RwLockWriteGuard<'_, T>, TryLockError<RwLockWriteGuard<'_, T>>> {
+        if self.state.compare_exchange(0, WRITER, SeqCst, SeqCst).is_ok() {
+            Ok(RwLockWriteGuard { lock: self })
+        } else {
+            Err(TryLockError::WouldBlock)
+        }
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        false
+    }
+
+    pub fn clear_poison(&self) {}
+
+    pub fn into_inner(self) -> LockResult<T> {
+        Ok(self.data.into_inner())
+    }
+
+    pub fn get_mut(&mut self) -> LockResult<&mut T> {
+        Ok(self.data.get_mut())
+    }
+}
+
+impl<T: Default> Default for RwLock<T> {
+    fn default() -> RwLock<T> {
+        RwLock::new(T::default())
+    }
+}
+
+impl<T> From<T> for RwLock<T> {
+    fn from(t: T) -> RwLock<T> {
+        RwLock::new(t)
+    }
+}
+
+/// Prints its str unquoted (std's `format_args!("<locked>")` fields).
+struct Raw(&'static str);
+
+impl fmt::Debug for Raw {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+/// std's: `RwLock { data: .., poisoned: false, .. }` (try_read's).
+impl<T: fmt::Debug> fmt::Debug for RwLock<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut d = f.debug_struct("RwLock");
+        if self.try_shared() {
+            let g = RwLockReadGuard { lock: self };
+            d.field("data", &&*g);
+        } else {
+            d.field("data", &Raw("<locked>"));
+        }
+        d.field("poisoned", &false);
+        d.finish_non_exhaustive()
+    }
+}
+
+impl<'a, T> Deref for RwLockReadGuard<'a, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<'a, T> Drop for RwLockReadGuard<'a, T> {
+    fn drop(&mut self) {
+        if self.lock.state.fetch_sub(1, SeqCst) == 1 {
+            self.lock.wake_all();
+        }
+    }
+}
+
+impl<'a, T: fmt::Debug> fmt::Debug for RwLockReadGuard<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl<'a, T: fmt::Display> fmt::Display for RwLockReadGuard<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&**self, f)
+    }
+}
+
+impl<'a, T> Deref for RwLockWriteGuard<'a, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<'a, T> DerefMut for RwLockWriteGuard<'a, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<'a, T> Drop for RwLockWriteGuard<'a, T> {
+    fn drop(&mut self) {
+        self.lock.state.store(0, SeqCst);
+        self.lock.wake_all();
+    }
+}
+
+impl<'a, T: fmt::Debug> fmt::Debug for RwLockWriteGuard<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl<'a, T: fmt::Display> fmt::Display for RwLockWriteGuard<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&**self, f)
+    }
+}
+
+// ---- Barrier ----
+
+/// std's: `n` threads wait until all have arrived; the last is the leader.
+pub struct Barrier {
+    lock: Mutex<(usize, usize)>,
+    cvar: Condvar,
+    n: usize,
+}
+
+pub struct BarrierWaitResult(bool);
+
+impl BarrierWaitResult {
+    pub fn is_leader(&self) -> bool {
+        self.0
+    }
+}
+
+impl fmt::Debug for BarrierWaitResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BarrierWaitResult").field("is_leader", &self.0).finish()
+    }
+}
+
+impl Barrier {
+    pub const fn new(n: usize) -> Barrier {
+        Barrier { lock: Mutex::new((0, 0)), cvar: Condvar::new(), n }
+    }
+
+    /// (count, generation): the last arrival starts a new generation and
+    /// wakes the rest, who wait for the generation to change.
+    pub fn wait(&self) -> BarrierWaitResult {
+        let mut g = self.lock.lock().unwrap();
+        let gen = g.1;
+        g.0 += 1;
+        if g.0 < self.n {
+            while gen == g.1 {
+                g = self.cvar.wait(g).unwrap();
+            }
+            BarrierWaitResult(false)
+        } else {
+            g.0 = 0;
+            g.1 = g.1.wrapping_add(1);
+            self.cvar.notify_all();
+            BarrierWaitResult(true)
+        }
+    }
+}
+
+impl fmt::Debug for Barrier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Barrier").finish_non_exhaustive()
+    }
+}
+
+// ---- Once, OnceLock ----
+
+/// Once's futex word: not run, running, running with waiters, done.
+const INCOMPLETE: u32 = 0;
+const RUNNING: u32 = 1;
+const QUEUED: u32 = 2;
+const COMPLETE: u32 = 3;
+
+/// std's: runs one initialization, once; the others wait for it.
+pub struct Once {
+    state: AtomicU32,
+}
+
+/// `call_once_force`'s argument (never poisoned here).
+pub struct OnceState {
+    _p: (),
+}
+
+impl OnceState {
+    pub fn is_poisoned(&self) -> bool {
+        false
+    }
+}
+
+impl fmt::Debug for OnceState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OnceState").field("poisoned", &false).finish()
+    }
+}
+
+impl Once {
+    pub const fn new() -> Once {
+        Once { state: AtomicU32::new(INCOMPLETE) }
+    }
+
+    pub fn is_completed(&self) -> bool {
+        self.state.load(SeqCst) == COMPLETE
+    }
+
+    /// Runs `f` if no one has completed it: done when it returns true;
+    /// false leaves it to the next caller.
+    pub(crate) fn run<F: FnOnce() -> bool>(&self, f: F) {
+        let mut f = Some(f);
+        loop {
+            let s = self.state.load(SeqCst);
+            if s == COMPLETE {
+                return;
+            }
+            if s == INCOMPLETE {
+                if self.state.compare_exchange(INCOMPLETE, RUNNING, SeqCst, SeqCst).is_err() {
+                    continue;
+                }
+                let ok = match f.take() {
+                    Some(f) => f(),
+                    None => false,
+                };
+                // (a wake whoever waits: `wait` may sleep on INCOMPLETE)
+                self.state.store(if ok { COMPLETE } else { INCOMPLETE }, SeqCst);
+                unsafe { rs_futex_wake(self.state.as_ptr() as *const u32, 0x7fff_ffff) }
+                return;
+            }
+            if s == RUNNING && self.state.compare_exchange(RUNNING, QUEUED, SeqCst, SeqCst).is_err() {
+                continue;
+            }
+            unsafe { rs_futex_wait(self.state.as_ptr() as *const u32, QUEUED, u64::MAX) };
+        }
+    }
+
+    pub fn call_once<F: FnOnce()>(&self, f: F) {
+        if self.is_completed() {
+            return;
+        }
+        self.run(|| {
+            f();
+            true
+        });
+    }
+
+    pub fn call_once_force<F: FnOnce(&OnceState)>(&self, f: F) {
+        if self.is_completed() {
+            return;
+        }
+        self.run(|| {
+            f(&OnceState { _p: () });
+            true
+        });
+    }
+
+    /// Blocks until it's completed (by another thread).
+    pub fn wait(&self) {
+        loop {
+            let s = self.state.load(SeqCst);
+            if s == COMPLETE {
+                return;
+            }
+            if s == RUNNING && self.state.compare_exchange(RUNNING, QUEUED, SeqCst, SeqCst).is_err() {
+                continue;
+            }
+            unsafe { rs_futex_wait(self.state.as_ptr() as *const u32, if s == INCOMPLETE { INCOMPLETE } else { QUEUED }, u64::MAX) };
+        }
+    }
+}
+
+impl fmt::Debug for Once {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Once").finish_non_exhaustive()
+    }
+}
+
+/// std's: a value set once (by `set` or `get_or_init`), then shared.
+pub struct OnceLock<T> {
+    once: Once,
+    value: UnsafeCell<Option<T>>,
+}
+
+unsafe impl<T: Send> Send for OnceLock<T> {}
+unsafe impl<T: Send + Sync> Sync for OnceLock<T> {}
+
+impl<T> OnceLock<T> {
+    pub const fn new() -> OnceLock<T> {
+        OnceLock { once: Once::new(), value: UnsafeCell::new(None) }
+    }
+
+    pub fn get(&self) -> Option<&T> {
+        if self.once.is_completed() {
+            unsafe { (*self.value.get()).as_ref() }
+        } else {
+            None
+        }
+    }
+
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        self.value.get_mut().as_mut()
+    }
+
+    pub fn wait(&self) -> &T {
+        self.once.wait();
+        match self.get() {
+            Some(v) => v,
+            None => panic!("OnceLock: completed without a value"),
+        }
+    }
+
+    pub fn set(&self, value: T) -> Result<(), T> {
+        let mut v = Some(value);
+        self.get_or_init(|| match v.take() {
+            Some(x) => x,
+            None => panic!("OnceLock: set's value taken twice"),
+        });
+        match v {
+            Some(x) => Err(x),
+            None => Ok(()),
+        }
+    }
+
+    pub fn get_or_init<F: FnOnce() -> T>(&self, f: F) -> &T {
+        if !self.once.is_completed() {
+            let slot = self.value.get();
+            self.once.run(|| {
+                unsafe { *slot = Some(f()) };
+                true
+            });
+        }
+        match self.get() {
+            Some(v) => v,
+            None => panic!("OnceLock: completed without a value"),
+        }
+    }
+
+    pub fn into_inner(self) -> Option<T> {
+        self.value.into_inner()
+    }
+
+    pub fn take(&mut self) -> Option<T> {
+        self.once = Once::new();
+        self.value.get_mut().take()
+    }
+}
+
+impl<T> Default for OnceLock<T> {
+    fn default() -> OnceLock<T> {
+        OnceLock::new()
+    }
+}
+
+impl<T> From<T> for OnceLock<T> {
+    fn from(value: T) -> OnceLock<T> {
+        let c = OnceLock::new();
+        let _ = c.set(value);
+        c
+    }
+}
+
+impl<T: Clone> Clone for OnceLock<T> {
+    fn clone(&self) -> OnceLock<T> {
+        let c = OnceLock::new();
+        if let Some(v) = self.get() {
+            let _ = c.set(v.clone());
+        }
+        c
+    }
+}
+
+impl<T: PartialEq> PartialEq for OnceLock<T> {
+    fn eq(&self, other: &OnceLock<T>) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl<T: Eq> Eq for OnceLock<T> {}
+
+/// std's: `OnceLock(value)`, or `OnceLock(<uninit>)`.
+impl<T: fmt::Debug> fmt::Debug for OnceLock<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut d = f.debug_tuple("OnceLock");
+        match self.get() {
+            Some(v) => {
+                d.field(v);
+            }
+            None => {
+                d.field(&Raw("<uninit>"));
+            }
+        }
+        d.finish()
+    }
+}

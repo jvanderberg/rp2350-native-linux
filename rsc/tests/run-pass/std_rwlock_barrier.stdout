@@ -1,0 +1,7 @@
+5 5 RwLock { data: 5, poisoned: false, .. }
+write would block
+RwLock { data: <locked>, poisoned: false, .. } true
+RwLock { data: 6, poisoned: false, .. } false
+[0, 1, 2, 2, 3]
+leaders 2 Barrier { .. }
+BarrierWaitResult { is_leader: true }
