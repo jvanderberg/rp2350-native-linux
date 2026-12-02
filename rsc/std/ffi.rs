@@ -43,10 +43,7 @@ impl OsStr {
 
     /// Each invalid sequence as U+FFFD; borrowed when it is UTF-8.
     pub fn to_string_lossy(&self) -> Cow<'_, str> {
-        match self.to_str() {
-            Some(s) => Cow::Borrowed(s),
-            None => Cow::Owned(String::from_utf8_lossy(&self.inner)),
-        }
+        String::from_utf8_lossy(&self.inner)
     }
 
     pub fn to_os_string(&self) -> OsString {
