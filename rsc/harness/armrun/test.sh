@@ -6,6 +6,8 @@
 # must be tests/NAME.stdout and tests/NAME.status. --bless writes them
 # from a run (check them against the host first). The threads tests are
 # G240's: rsc can't compile std::thread yet, so they aren't run-pass tests.
+# A test with a NAME.tty file runs on a pty, by tests/onpty.py (the file's
+# words are its arguments): the terminal tests.
 set -u
 H=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$H/../../.." && pwd)
@@ -29,7 +31,11 @@ for n in "${names[@]}"; do
 		-C link-self-contained=yes -C target-feature=+crt-static -o "$W/$n" "$H/tests/$n.rs" 2> "$W/$n.cerr"; then
 		echo "FAIL $n: rustc: $(head -1 "$W/$n.cerr")"; fail=$((fail + 1)); continue
 	fi
-	"$A" -t 60 "$W/$n" < /dev/null > "$W/$n.out" 2> "$W/$n.err"
+	if [ -f "$H/tests/$n.tty" ]; then	# on a pty (onpty.py)
+		python3 -I "$H/tests/onpty.py" "$A" "$W/$n" $(cat "$H/tests/$n.tty") > "$W/$n.out" 2> "$W/$n.err"
+	else
+		"$A" -t 60 "$W/$n" < /dev/null > "$W/$n.out" 2> "$W/$n.err"
+	fi
 	echo $? > "$W/$n.st"
 	if [ $bless = 1 ]; then cp "$W/$n.out" "$H/tests/$n.stdout"; cp "$W/$n.st" "$H/tests/$n.status"; fi
 	if cmp -s "$W/$n.out" "$H/tests/$n.stdout" && cmp -s "$W/$n.st" "$H/tests/$n.status"; then

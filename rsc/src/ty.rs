@@ -645,6 +645,10 @@ impl Datas {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// How many are the library's (`set_lib`): ids below are.
+    pub fn lib_len(&self) -> usize {
+        self.lib.len()
+    }
     pub fn push(&mut self, d: DataDef) {
         self.own.push(d)
     }
@@ -713,6 +717,10 @@ pub struct Tcx {
     /// G169: the DataDef::Statics of `static mut`s, written to `.data`
     /// (the crate's only: std has none, and `.rmeta` doesn't carry it)
     pub mut_data: Vec<DataId>,
+    /// G257 (`-Z build-std`): std's statics with run-time initializers,
+    /// and each one's `rs.sinit.N`, run from `.init_array`.
+    #[cfg(not(feature = "board"))]
+    pub static_inits: Vec<(DataId, FnId)>,
 }
 
 /// FNV-1a over the bytes `Hash` feeds it (no_std has no default hasher).
