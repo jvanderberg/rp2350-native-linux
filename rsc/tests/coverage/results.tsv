@@ -305,6 +305,15 @@ structs/nested	1	works
 structs/tuple_struct	2	works		
 structs/unit_struct	3	works		
 structs/update_syntax	2	works		
+threads/channel_producers	3	works		
+threads/condvar	4	works		
+threads/join_handles	2	works		
+threads/move_vec	2	works		
+threads/mutex_counter	3	works		
+threads/once_rwlock	4	works		
+threads/scope	3	works		
+threads/static_atomic	3	works		
+threads/thread_pool	3	works		
 traits/as_ref	3	works		
 traits/assoc_const	3	works		
 traits/assoc_type	2	works		
