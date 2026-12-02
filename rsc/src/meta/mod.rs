@@ -91,8 +91,7 @@ pub struct Remap {
     pub closures: Ids,
     /// the fn symbols' prefixes (`.rmeta`'s, after its strings): a
     /// symbol is prefix + the fn's name + its record's tail
-    /// (F3c: all in one string, each one's end)
-    pub prefixes: (alloc::string::String, alloc::vec::Vec<u32>),
+    pub prefixes: Prefixes,
     /// symbol index (the writer's interner, or the `.rmeta` string table)
     /// to the reader's symbol
     pub syms: alloc::vec::Vec<Sym>,
@@ -187,14 +186,39 @@ fn map<T: Copy>(t: &[T], i: u32, id: fn(u32) -> T) -> R<T> {
     t.get(i as usize).copied().ok_or_else(|| leb::bad(Error::OutOfRange))
 }
 
+/// A library's fn symbol prefixes read when used (std's, G262).
+pub trait LazyPrefixes {
+    /// Prefix `k` (from 1); None: out of range, or a read error.
+    fn prefix(&self, k: u32) -> Option<alloc::string::String>;
+}
+
+/// The fn symbol prefixes: all of them (F3c: in one string, each one's
+/// end), or, in their place, `lazy`.
+#[derive(Clone, Default)]
+pub struct Prefixes {
+    pub all: (alloc::string::String, alloc::vec::Vec<u32>),
+    pub lazy: Option<alloc::rc::Rc<dyn LazyPrefixes>>,
+}
+
+impl core::fmt::Debug for Prefixes {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Prefixes").field(&self.all).field(&self.lazy.is_some()).finish()
+    }
+}
+
 impl Remap {
-    /// Fn symbol prefix `k` (from 1).
-    pub fn prefix(&self, k: u32) -> R<&str> {
-        let (s, e) = &self.prefixes;
+    /// Fn symbol prefix `k` (from 1), onto `out`.
+    pub fn prefix_to(&self, k: u32, out: &mut alloc::string::String) -> R<()> {
+        if let Some(z) = &self.prefixes.lazy {
+            out.push_str(&z.prefix(k).ok_or_else(|| leb::bad(Error::Corrupt))?);
+            return Ok(());
+        }
+        let (s, e) = &self.prefixes.all;
         let i = k as usize;
         let b = *e.get(i.wrapping_sub(1)).ok_or_else(|| leb::bad(Error::Corrupt))?;
         let a = if i < 2 { 0 } else { e[i - 2] };
-        s.get(a as usize..b as usize).ok_or_else(|| leb::bad(Error::Corrupt))
+        out.push_str(s.get(a as usize..b as usize).ok_or_else(|| leb::bad(Error::Corrupt))?);
+        Ok(())
     }
     /// A type; one the writer couldn't write ([`rmeta::DEAD_TY`]) is an error.
     #[inline(never)]
