@@ -244,6 +244,15 @@ fn build_entry(s: &mut Sema, f: FnId, main: FnId) -> Body {
     let span = s.tcx.func(main).span;
     let mut b = B::new(s, &ast, &t, f, FileId(0), span, p.i32_);
     b.push_scope();
+    // G242: the statics with run-time initializers, in declaration order
+    for i in 0..b.s.consts.len() {
+        let ci = &b.s.consts[i];
+        if let (true, Some(init), Some(d)) = (ci.is_static, ci.init, ci.data) {
+            let rt = b.ty(TyKind::RawPtr(Mutbl::Mut, ci.ty));
+            let l = b.to_temp(b.c_data(d, rt), rt, span);
+            b.call_into(Callee::Fn(init), Vec::new(), proj(&Place::local(l), Proj::Deref), false, span);
+        }
+    }
     let r = b.temp(mret, span);
     let div = b.s.tcx.func(main).diverges;
     b.call_into(Callee::Fn(main), Vec::new(), Place::local(r), div, span);
@@ -1142,8 +1151,8 @@ impl<'a> B<'a> {
                 crate::sema::typeck::FmtSrc::Const(c) => {
                     let ty = self.s.consts[c.0 as usize].ty;
                     let l = self.temp(ty, span);
-                    let v = self.s.const_value(c).unwrap_or(CVal::Agg(Vec::new()));
-                    self.cval_into(Place::local(l), &v, ty, span);
+                    let op = self.const_operand(c, ty, span);
+                    self.assign(Place::local(l), Rvalue::Use(op), span);
                     tys.push(ty);
                     places.push(Place::local(l));
                 }

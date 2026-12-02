@@ -1,0 +1,10 @@
+10
+Dur { secs: 5, nanos: 0 } Dur { secs: 0, nanos: 500000000 } true
+Pair { a: 7, b: Pair { a: 'x', b: "nested" } } Some((9, [9, -9]))
+[Dur { secs: 1, nanos: 0 }, Dur { secs: 2, nanos: 3 }] Level(3) true
+4 3
+(2, 'r') (1, 'r')
+('z', 1) Some((-2, [-2, 2]))
+4096 [0, 0, 0, 0]
+[9] 0
+[4, 5] Dur { secs: 1, nanos: 2 } Dur { secs: 2, nanos: 0 }
