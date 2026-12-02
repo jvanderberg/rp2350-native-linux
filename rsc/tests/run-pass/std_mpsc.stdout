@@ -1,0 +1,21 @@
+Got: hi
+Got: hi
+Got: from
+Got: the
+Got: thread
+[0, 1, 2, 3, 10, 11, 12, 13, 20, 21, 22, 23]
+Err(RecvError)
+Err(Disconnected)
+Err(Empty)
+Err(Timeout)
+Ok(7) Sender { .. }
+Ok(0)
+SendError { .. } sending on a closed channel 9
+full 3
+[1, 2, 3, 4] sent
+Err(RecvError)
+abc
+receiving on a closed channel | receiving on an empty channel | receiving on a closed channel
+timed out waiting on channel | channel is empty and sending half is closed
+TrySendError::Full(..) sending on a full channel | TrySendError::Disconnected(..) sending on a closed channel
+Disconnected
