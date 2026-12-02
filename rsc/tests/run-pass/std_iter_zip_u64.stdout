@@ -1,0 +1,4 @@
+w1 w2 w3 | u64 next (Some((1, 10)), Some((2, 11)), None)
+w1 w2 | u64 count 2
+i1 i2 i3 | i64 nth None
+u1 u2 | u32 nth None

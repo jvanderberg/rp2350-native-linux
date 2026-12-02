@@ -1,0 +1,12 @@
+1 2 + = 3
+3 4 * 5 + = 17
+2 neg 3 * = -6
+1 +: error: stack underflow
+1 2: error: leftover values
+7 3 - = 4
+9 9 /: error: unknown operator
+10 20 30 * + = 610
+tree 1 2 + 3 * = 9
+tree 4 neg 5 + = 1
+tree +: bad
+a;b;c;

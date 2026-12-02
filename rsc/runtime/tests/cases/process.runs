@@ -1,0 +1,7 @@
+args one two h\xc3\xa9llo
+exit
+exit0
+err
+ok
+| pipe
+order

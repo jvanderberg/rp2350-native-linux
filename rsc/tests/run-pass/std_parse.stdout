@@ -1,0 +1,29 @@
+42 -17 8
+Ok(127) Ok(-128)
+Err(ParseIntError { kind: PosOverflow }) Err(ParseIntError { kind: NegOverflow })
+Ok(255) Err(ParseIntError { kind: PosOverflow }) Err(ParseIntError { kind: InvalidDigit })
+Ok(65535) Ok(-32768)
+Ok(4294967295)
+Ok(18446744073709551615)
+Err(ParseIntError { kind: PosOverflow })
+Ok(9223372036854775807) Ok(-9223372036854775808)
+Err(ParseIntError { kind: NegOverflow })
+Ok(0) Ok(0)
+Ok(7) Ok(0)
+err cannot parse integer from empty string / ParseIntError { kind: Empty }
+err invalid digit found in string / ParseIntError { kind: InvalidDigit }
+err invalid digit found in string / ParseIntError { kind: InvalidDigit }
+err invalid digit found in string / ParseIntError { kind: InvalidDigit }
+err invalid digit found in string / ParseIntError { kind: InvalidDigit }
+err invalid digit found in string / ParseIntError { kind: InvalidDigit }
+err number too large to fit in target type / ParseIntError { kind: PosOverflow }
+err invalid digit found in string / ParseIntError { kind: InvalidDigit }
+err number too small to fit in target type / ParseIntError { kind: NegOverflow }
+err invalid digit found in string / ParseIntError { kind: InvalidDigit }
+err invalid digit found in string / ParseIntError { kind: InvalidDigit }
+[invalid digit found in string] [   invalid digit found in string] [invalid digit found in string]
+true
+Empty
+Ok(-5) Err(ParseIntError { kind: InvalidDigit })
+31
+7

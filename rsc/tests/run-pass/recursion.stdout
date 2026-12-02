@@ -1,0 +1,8 @@
+6 1 9
+true true
+9
+move disk 3 from 1 to 3
+move disk 3 from 3 to 2
+move disk 3 from 2 to 1
+move disk 3 from 1 to 3
+moves: 31

@@ -1,0 +1,10 @@
+[0, 1]
+Some(5) Some(4) 4 IntoIter([3, 1, 0, 2])
+15
+drop 4
+drop 0
+Some(4) Some(0)
+drop 3
+drop 2
+drop 1
+end

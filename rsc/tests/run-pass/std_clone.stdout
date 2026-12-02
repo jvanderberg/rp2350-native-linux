@@ -1,0 +1,35 @@
+hello | hello, world (5 12)
+[] true
+3 ["", "", ""]
+["ab", "abc"]
+[[0, 5], [0, 0]]
+["x", "yz"] ["x!", "yz", "new"]
+0 true
+[["a"], [], ["b", "c"]]
+[1, 2, 3] [1, 2, 3, 4]
+boxed boxed
+p q
+7
+Some("opt") Some("opt")
+Ok(["r"])
+Named { name: "n", tags: ["t1", "t2"] }
+Named { name: "n", tags: ["t1", "t2", "t3"] }
+clone 1
+clone 1
+made 3
+clone 11
+clone 11
+clone 1
+cloned 3
+drop 11
+drop 11
+drop 1
+dropped v
+clone 2
+boxes 2 12
+drop 12
+drop 2
+drop 21
+drop 21
+drop 11
+end

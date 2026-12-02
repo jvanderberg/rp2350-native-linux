@@ -1,0 +1,14 @@
+tx 0: ok
+tx 1: ok
+tx 2: account 1 needs 70 but has 30
+tx 3: no account 9
+tx 4: ok
+tx 5: account 7 is frozen
+tx 6: bad amount
+tx 7: no account 5
+tx 8: ok
+ 1 ada      30 
+ 2 bob       0 
+ 3 cy       25 
+ 7 dee    1000 frozen
+total 1055 after 9 transactions

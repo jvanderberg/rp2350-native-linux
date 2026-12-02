@@ -1,0 +1,73 @@
+-- statement temporaries
+mk 1
+mk 2
+drop 2
+drop 1
+a 3
+mk 3
+got 3
+drop 3
+-- extension
+mk 10
+mk 11
+mk 12
+mk 13
+mk 14
+mk 15
+ext 10 11 1 12 14 15
+mk 16
+drop 16
+not ext 16
+mk 17
+ref 17
+drop 17
+drop 15
+drop 14
+drop 13
+drop 12
+drop 11
+drop 10
+-- match scrutinee
+mk 20
+some 20
+drop 20
+mk 21
+twenty-one
+drop 21
+-- if let
+mk 30
+then 30
+drop 30
+mk 31
+else
+drop 31
+-- if condition
+mk 40
+drop 40
+cond true
+mk 41
+drop 41
+-- tails
+mk 50
+mk 51
+drop 50
+drop 51
+tail 51
+mk 60
+mk 61
+drop 60
+drop 61
+block 61
+-- while let
+mk 70
+loop 70
+drop 70
+mk 72
+loop 72
+drop 72
+mk 74
+loop 74
+drop 74
+mk 77
+drop 77
+-- end

@@ -1,0 +1,17 @@
+5 5
+Pair { a: 1, b: 2 } Pair { a: 1, b: 2 }
+[Dot, Line(3, 4), Named { tag: 7, size: Pair { a: 8, b: 9 } }]
+cloning 1
+1 101
+cloning 2
+cloning 3
+cloning 5
+cloning 6
+102 103 4 105 106
+Pair { a: 'x', b: 'y' } Pair { a: 'x', b: 'y' }
+cloning 7
+cloning 7
+107 107
+cloning 8
+1 108
+Pair { a: 1, b: 2 }

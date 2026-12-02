@@ -1,0 +1,11 @@
+t=0 alive=4 center=(39, 36)
+t=5 alive=4 center=(29, 58)
+t=10 alive=4 center=(30, 56)
+t=15 alive=2 center=(45, 82)
+t=20 alive=2 center=(43, 55)
+t=25 alive=1 center=(3, 70)
+1 66 -11 3 -12 false
+2 36 -1 7 -9 false
+3 11 20 4 -15 true
+4 10 -1 0 -14 false
+5 30 30 2 2 false

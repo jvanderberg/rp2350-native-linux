@@ -1,0 +1,24 @@
+ 65 'A' AaU.n.x.g.. up 'A' low 'a'
+122 'z' Aa.ln...g.. up 'Z' low 'z'
+ 53 '5' A...ndx.g.. up '5' low '5'
+102 'f' Aa.ln.x.g.. up 'F' low 'f'
+ 71 'G' AaU.n...g.. up 'G' low 'g'
+ 32 ' ' A........w. up ' ' low ' '
+  9 '\t' A........wc up '\t' low '\t'
+ 10 '\n' A........wc up '\n' low '\n'
+ 12 '\u{c}' A........wc up '\u{c}' low '\u{c}'
+ 11 '\u{b}' A.........c up '\u{b}' low '\u{b}'
+ 33 '!' A......pg.. up '!' low '!'
+126 '~' A......pg.. up '~' low '~'
+  0 '\0' A.........c up '\0' low '\0'
+127 '\u{7f}' A.........c up '\u{7f}' low '\u{7f}'
+128 '\u{80}' ........... up '\u{80}' low '\u{80}'
+200 'È' ........... up 'È' low 'È'
+255 'ÿ' ........... up 'ÿ' low 'ÿ'
+per class: [128, 52, 26, 26, 62, 10, 22, 32, 94, 5, 33], mismatches 0
+true false true
+Q q
+4 digits, idents ["let", "x1", "xFF", "done"]
+true true "hello"
+"MIXED"
+false

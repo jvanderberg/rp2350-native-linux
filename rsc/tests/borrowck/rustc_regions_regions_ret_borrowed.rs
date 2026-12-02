@@ -1,0 +1,23 @@
+//@ milestone: M5
+//@ expect: reject
+// From rustc's tests/ui/regions/regions-ret-borrowed.rs (rust-lang/rust 8bab26f4f68e, MIT/Apache-2.0),
+// with its //@ directives and //~ annotations removed.
+// Ensure that you cannot use generic types to return a region outside
+// of its bound.  Here, in the `return_it()` fn, we call with() but
+// with R bound to &isize from the return_it.  Meanwhile, with()
+// provides a value that is only good within its own stack frame. This
+// used to successfully compile because we failed to account for the
+// fact that fn(x: &isize) rebound the region &.
+
+fn with<R, F>(f: F) -> R where F: FnOnce(&isize) -> R {
+    f(&3)
+}
+
+fn return_it<'a>() -> &'a isize {
+    with(|o| o)
+}
+
+fn main() {
+    let x = return_it();
+    println!("foo={}", *x);
+}

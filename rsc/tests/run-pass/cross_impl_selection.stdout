@@ -1,0 +1,4 @@
+Some(Less) true true false false
+Some(Less) false true true
+false true true true true
+true true false true

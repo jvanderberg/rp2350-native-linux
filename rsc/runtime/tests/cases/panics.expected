@@ -1,0 +1,695 @@
+=== run: 1
+--- stdout
+before 1
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:14:24:
+index out of bounds: the len is 3 but the index is 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 1
+
+thread 'main' (TID) panicked at cases/panics.rs:14:24:
+index out of bounds: the len is 3 but the index is 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 2
+--- stdout
+before 2
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:15:24:
+attempt to add with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 2
+
+thread 'main' (TID) panicked at cases/panics.rs:15:24:
+attempt to add with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 3
+--- stdout
+before 3
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:16:24:
+attempt to subtract with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 3
+
+thread 'main' (TID) panicked at cases/panics.rs:16:24:
+attempt to subtract with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 4
+--- stdout
+before 4
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:17:24:
+attempt to multiply with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 4
+
+thread 'main' (TID) panicked at cases/panics.rs:17:24:
+attempt to multiply with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 5
+--- stdout
+before 5
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:18:24:
+attempt to negate with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 5
+
+thread 'main' (TID) panicked at cases/panics.rs:18:24:
+attempt to negate with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 6
+--- stdout
+before 6
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:19:24:
+attempt to shift left with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 6
+
+thread 'main' (TID) panicked at cases/panics.rs:19:24:
+attempt to shift left with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 7
+--- stdout
+before 7
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:20:24:
+attempt to shift right with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 7
+
+thread 'main' (TID) panicked at cases/panics.rs:20:24:
+attempt to shift right with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 8
+--- stdout
+before 8
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:21:24:
+attempt to divide by zero
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 8
+
+thread 'main' (TID) panicked at cases/panics.rs:21:24:
+attempt to divide by zero
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 9
+--- stdout
+before 9
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:22:24:
+attempt to calculate the remainder with a divisor of zero
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 9
+
+thread 'main' (TID) panicked at cases/panics.rs:22:24:
+attempt to calculate the remainder with a divisor of zero
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 10
+--- stdout
+before 10
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:23:25:
+attempt to divide with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 10
+
+thread 'main' (TID) panicked at cases/panics.rs:23:25:
+attempt to divide with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 11
+--- stdout
+before 11
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:24:25:
+attempt to calculate the remainder with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 11
+
+thread 'main' (TID) panicked at cases/panics.rs:24:25:
+attempt to calculate the remainder with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 12
+--- stdout
+before 12
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:25:33:
+called `Option::unwrap()` on a `None` value
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 12
+
+thread 'main' (TID) panicked at cases/panics.rs:25:33:
+called `Option::unwrap()` on a `None` value
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 13
+--- stdout
+before 13
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:26:69:
+called `Result::unwrap()` on an `Err` value: E { code: 5, why: "bad\tthing" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 13
+
+thread 'main' (TID) panicked at cases/panics.rs:26:69:
+called `Result::unwrap()` on an `Err` value: E { code: 5, why: "bad\tthing" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 14
+--- stdout
+before 14
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:27:33:
+needed a value
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 14
+
+thread 'main' (TID) panicked at cases/panics.rs:27:33:
+needed a value
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 15
+--- stdout
+before 15
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:28:41:
+wanted ok: -3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 15
+
+thread 'main' (TID) panicked at cases/panics.rs:28:41:
+wanted ok: -3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 16
+--- stdout
+before 16
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:29:38:
+called `Result::unwrap_err()` on an `Ok` value: 9
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 16
+
+thread 'main' (TID) panicked at cases/panics.rs:29:38:
+called `Result::unwrap_err()` on an `Ok` value: 9
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 17
+--- stdout
+before 17
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:30:27:
+slice index starts at 2 but ends at 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 17
+
+thread 'main' (TID) panicked at cases/panics.rs:30:27:
+slice index starts at 2 but ends at 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 18
+--- stdout
+before 18
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:31:27:
+range end index 4 out of range for slice of length 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 18
+
+thread 'main' (TID) panicked at cases/panics.rs:31:27:
+range end index 4 out of range for slice of length 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 19
+--- stdout
+before 19
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:32:27:
+range start index 5 out of range for slice of length 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 19
+
+thread 'main' (TID) panicked at cases/panics.rs:32:27:
+range start index 5 out of range for slice of length 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 20
+--- stdout
+before 20
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:33:27:
+start byte index 7 is out of bounds for string of length 6
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 20
+
+thread 'main' (TID) panicked at cases/panics.rs:33:27:
+start byte index 7 is out of bounds for string of length 6
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 21
+--- stdout
+before 21
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:34:27:
+end byte index 8 is out of bounds for string of length 6
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 21
+
+thread 'main' (TID) panicked at cases/panics.rs:34:27:
+end byte index 8 is out of bounds for string of length 6
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 22
+--- stdout
+before 22
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:35:27:
+byte range starts at 4 but ends at 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 22
+
+thread 'main' (TID) panicked at cases/panics.rs:35:27:
+byte range starts at 4 but ends at 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 23
+--- stdout
+before 23
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:36:27:
+start byte index 2 is not a char boundary; it is inside 'é' (bytes 1..3 of string)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 23
+
+thread 'main' (TID) panicked at cases/panics.rs:36:27:
+start byte index 2 is not a char boundary; it is inside 'é' (bytes 1..3 of string)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 24
+--- stdout
+before 24
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:37:27:
+end byte index 2 is not a char boundary; it is inside 'é' (bytes 1..3 of string)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 24
+
+thread 'main' (TID) panicked at cases/panics.rs:37:27:
+end byte index 2 is not a char boundary; it is inside 'é' (bytes 1..3 of string)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 25
+--- stdout
+before 25
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:38:17:
+assertion `left == right` failed
+  left: 1
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 25
+
+thread 'main' (TID) panicked at cases/panics.rs:38:17:
+assertion `left == right` failed
+  left: 1
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 26
+--- stdout
+before 26
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:39:17:
+assertion `left != right` failed
+  left: "a"
+ right: "a"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 26
+
+thread 'main' (TID) panicked at cases/panics.rs:39:17:
+assertion `left != right` failed
+  left: "a"
+ right: "a"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 27
+--- stdout
+before 27
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:40:17:
+assertion `left == right` failed: values 1 and "x"
+  left: 1.5
+ right: 2.0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 27
+
+thread 'main' (TID) panicked at cases/panics.rs:40:17:
+assertion `left == right` failed: values 1 and "x"
+  left: 1.5
+ right: 2.0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 28
+--- stdout
+before 28
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:41:17:
+plain message
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 28
+
+thread 'main' (TID) panicked at cases/panics.rs:41:17:
+plain message
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 29
+--- stdout
+before 29
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:42:17:
+formatted 5 "q"    c|
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 29
+
+thread 'main' (TID) panicked at cases/panics.rs:42:17:
+formatted 5 "q"    c|
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 30
+--- stdout
+before 30
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:43:17:
+internal error: entered unreachable code
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 30
+
+thread 'main' (TID) panicked at cases/panics.rs:43:17:
+internal error: entered unreachable code
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 31
+--- stdout
+before 31
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:44:32:
+assertion failed: x > 5
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 31
+
+thread 'main' (TID) panicked at cases/panics.rs:44:32:
+assertion failed: x > 5
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 32
+--- stdout
+before 32
+partial
+--- end
+--- stderr
+
+thread 'main' (TID) panicked at cases/panics.rs:45:17:
+not yet implemented
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--- end
+--- combined
+before 32
+
+thread 'main' (TID) panicked at cases/panics.rs:45:17:
+not yet implemented
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+partial
+--- end
+--- status: 101
+=== run: 33
+--- stdout
+before 33
+partialdone
+
+--- end
+--- stderr
+
+--- end
+--- combined: as stdout
+--- status: 0

@@ -1,0 +1,8 @@
+create: File { fd: 3 | std_file_debug.txt | , read: false, write: true }
+6 lines, abs true
+open: File { fd: 4 | std_file_debug.txt | , read: true, write: false }
+6 lines, abs true
+read+write: File { fd: 5 | std_file_debug.txt | , read: true, write: true }
+6 lines, abs true
+append: File { fd: 6 | std_file_debug.txt | , read: false, write: true }
+6 lines, abs true

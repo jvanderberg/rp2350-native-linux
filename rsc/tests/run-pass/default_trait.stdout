@@ -1,0 +1,6 @@
+P { x: 0, y: 0.0, on: false, c: '\0', name: "", t: (0, 0), a: [0, 0, 0], o: None }
+true
+Slow Outer { p: P { x: 0, y: 0.0, on: false, c: '\0', name: "", t: (0, 0), a: [0, 0, 0], o: None }, m: Slow, w: Wrap(0, None), k: K(42) }
+0 "" (false, '\0') Wrap(0, None) Unit
+0 0 None
+0 [None, None]

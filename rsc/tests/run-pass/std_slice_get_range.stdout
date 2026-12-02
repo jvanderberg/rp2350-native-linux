@@ -1,0 +1,7 @@
+Some(5) None Some([1, 4])
+None None Some([])
+Some([1, 4, 2, 3]) None None
+[1, 5, 40, 7, 3] true
+Some([]) Some([1, 5])
+true false true false
+true 38

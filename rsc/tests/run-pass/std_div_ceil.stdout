@@ -1,0 +1,14 @@
+0 0 Some(0) 0 0 Some(0) 0 0 Some(0) 0 0 Some(0) 0 0 Some(0) 
+1 1 Some(1) 1 2 Some(2) 1 3 Some(3) 1 7 Some(7) 1 255 Some(255) 
+2 2 Some(2) 1 2 Some(2) 1 3 Some(3) 1 7 Some(7) 1 255 Some(255) 
+3 3 Some(3) 2 4 Some(4) 1 3 Some(3) 1 7 Some(7) 1 255 Some(255) 
+7 7 Some(7) 4 8 Some(8) 3 9 Some(9) 1 7 Some(7) 1 255 Some(255) 
+8 8 Some(8) 4 8 Some(8) 3 9 Some(9) 2 14 Some(14) 1 255 Some(255) 
+127 127 Some(127) 64 128 Some(128) 43 129 Some(129) 19 133 Some(133) 1 255 Some(255) 
+254 254 Some(254) 127 254 Some(254) 85 255 Some(255) 37 0 None 1 255 Some(255) 
+255 255 Some(255) 128 0 None 85 255 Some(255) 37 0 None 1 255 Some(255) 
+4 3
+32768 65535
+1 None None
+6148914691236517205 18446744073709551610
+112 0

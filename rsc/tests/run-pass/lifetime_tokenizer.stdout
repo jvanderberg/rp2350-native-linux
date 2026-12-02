@@ -1,0 +1,20 @@
+word 'let'
+word 'x1'
+punct =
+num 42
+punct +
+word 'foo'
+punct (
+num 7
+punct ,
+word 'bar'
+punct )
+punct ;
+12 tokens, rest ""
+Punct(61)
+true
+Some("let")
+rest " beta 3 gamma"
+words 2
+first Some("ok")
+first None

@@ -1,0 +1,11 @@
+Some("ferris") None
+matched a &str pattern
+default
+&mut str of len 3
+Some("abc") Some([50, 7, 6])
+[1, 2, 3]
+Some(15)
+Some([1, 2, 3]) 3
+Ok("fine") Err(7)
+true
+Ok([1, 2, 3])

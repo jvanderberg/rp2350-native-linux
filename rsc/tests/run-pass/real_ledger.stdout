@@ -1,0 +1,25 @@
+journal.txt not there yet: No such file or directory (os error 2)
+wrote 14 lines to report.txt
+acct   owner         balance  moves      largest
+#0001  alice          $19.25      4      $120.00
+#0002  bob             $1.00      3       $64.50
+#0003  carol          -$0.50      2        $2.00
+total $19.75
+rejected: #0002 has $65.50 but needs $70.00
+rejected: no account #0009
+rejected: account #0002 already exists
+rejected: cannot close #0003 holding -$0.50
+rejected: no account #0004
+rejected: cannot close #0002 holding $65.50
+rejected: line 17: unknown entry "frobnicate"
+rejected: line 18: too many decimals in 1.234
+rejected: cannot close #0002 holding $1.00
+audit: 19 lines, 10 ok, last: rejected line 20: cannot close #0002 holding $1.00
+audit.log is 1034 bytes, 19 newlines
+second remove: NotFound (No such file or directory (os error 2))
+missing dir: No such file or directory (os error 2)
+  12.5 -> Ok("$12.50")
+  0.07 -> Ok("$0.07")
+ -3.10 -> Ok("-$3.10")
+ 1.234 -> Err("too many decimals in 1.234")
+     x -> Err("bad amount \"x\"")

@@ -1,0 +1,14 @@
+fx 73
+n 1
+fa 2
+k 1
+m 10
+m 20
+m 30
+l Some((30, 1))
+g 7
+g 8
+s 15
+h 2
+h 3
+Some((2, 0)) None (0, Some(0))

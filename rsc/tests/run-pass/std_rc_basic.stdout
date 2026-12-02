@@ -1,0 +1,15 @@
+2 0 Noisy { id: 1 } true
+2 1 1
+one left 1
+drop 1
+none left 0 true
+None 6
+Ok(6)
+true d
+3 2 1
+5 true
+drop 3
+drop 2
+drop 5
+true 8 true
+33 2 2

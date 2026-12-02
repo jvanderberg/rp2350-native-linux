@@ -1,0 +1,79 @@
+=== run: 
+--- stdout
+Point { x: 1, y: -2 }
+Point { x:     1, y:    -2 }|Point { x: 1   , y: -2   }|Point { x: ff, y: 10 }|Wrap(
+    0xffffffffffffffff,
+    "q\n",
+)
+Wrap(7, "a\"b") Unit Empty ()
+Empty Circle(1.0) Rect { w: 3, h: 4 } Pair(Point { x: 0, y: 0 }, Some('z'))
+(1,) (1, "two", 3.5) ((), ((),)) ()    |
+Nested { name: "n", pts: [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }], s: Rect { w: 5, h: 6 }, t: (-7, true), one: (8,), unit: (), u: Unit, m: {"a": 1, "b": 2}, set: {1, 2, 3}, none: None, v: [], e: Empty }
+Nested {
+    name: "n",
+    pts: [
+        Point {
+            x: 1,
+            y: 2,
+        },
+        Point {
+            x: 3,
+            y: 4,
+        },
+    ],
+    s: Rect {
+        w: 5,
+        h: 6,
+    },
+    t: (
+        -7,
+        true,
+    ),
+    one: (
+        8,
+    ),
+    unit: (),
+    u: Unit,
+    m: {
+        "a": 1,
+        "b": 2,
+    },
+    set: {
+        1,
+        2,
+        3,
+    },
+    none: None,
+    v: [],
+    e: Empty,
+}
+(
+    1,
+)
+Unit Circle(
+    -0.5,
+) Wrap(
+    1,
+    "multi\nline",
+)
+Some(
+    Point {
+        x: 0xA,
+        y: 0xB,
+    },
+)
+[
+    [
+        1,
+        2,
+    ],
+    [],
+]
+{}
+
+--- end
+--- stderr
+
+--- end
+--- combined: as stdout
+--- status: 0

@@ -1,0 +1,8 @@
+0 5 id zero
+1 0 num zero
+2 6 tagged twin pair
+3 7 untagged pair
+4 -8 small tag
+5 -8 huge tag
+6 1 other
+1 3 4 5

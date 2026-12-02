@@ -1,0 +1,4 @@
+tab\there \"quoted\" it\'s \\ new\nline \u{e9} \u{1f980} \u{7f}\u{0}
+68 128
+['a', '\\', 'u', '{', '1', 'f', '6', '0', '0', '}'] None
+(0, None) Some('\\') (1, Some(1)) Some('n')

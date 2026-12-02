@@ -1,0 +1,20 @@
+true true true true
+Less Greater Equal
+Some(Less)
+apricot app
+true true true true
+Less Greater Equal
+true Equal
+true
+pcmp 1 1
+pcmp 5 3
+lt false
+cmp 1 1
+cmp 5 3
+Greater
+true false Less
+pcmp 4 4
+le true
+cmp 4 4
+Equal
+true

@@ -1,0 +1,6 @@
+["one", "two", "three-and-more", "4"]
+5
+Some("4") Some("one") 2
+["4", "three-and-more", "two", "one"]
+40
+1=3 2=3 3=14 4=1 

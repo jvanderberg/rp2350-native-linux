@@ -1,0 +1,17 @@
+sum 55
+Some(2) None
+Some(7) None Some(false) None
+A(true) A(false) B C 
+B A(7) C 
+None Some(None) Some(Some('z')) 
+None
+Some(42)
+Some(42)
+true
+None Some("niche!")
+[Some([]), None, Some([2, 2]), None]
+Some(5) Some(5) 2
+[Some('a'), Some('\u{10ffff}'), None]
+[Some(true), Some(false), None] 2
+inner none
+Err(3) Ok(9)

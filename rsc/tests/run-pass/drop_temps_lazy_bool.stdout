@@ -1,0 +1,61 @@
+drop 1
+h1
+x true
+drop 2
+h2
+y true
+drop 3
+h3
+z true
+drop 4
+drop 5
+h4
+w true
+drop 7
+h5
+drop 6
+h6
+v true
+drop 9
+h7
+drop 8
+u true
+drop 20
+drop 21
+h15
+a true
+drop 23
+drop 24
+drop 22
+h16
+b true
+drop 25
+drop 26
+h17
+e true
+drop 10
+h8
+then 10
+drop 11
+h9
+then 11
+drop 13
+body 13
+drop 13
+drop 14
+body 14
+drop 15
+h10
+arm 15
+drop 16
+h11
+end 16
+drop 17
+h12
+s true
+drop 18
+h13
+r true
+drop 19
+h14
+q true
