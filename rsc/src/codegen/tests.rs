@@ -378,3 +378,37 @@ fn symbols_order_locals_first() {
     // the call to l was resolved: no .rel.text
     assert!(e.secs.iter().all(|s| s.0 != ".rel.text"));
 }
+
+/// G257: a library's `.init_array` entry (a std static's run-time
+/// initializer) goes in the archive member of the static that refers to
+/// it, with the fn it calls: a program links (and runs) it only with the
+/// static.
+#[test]
+fn split_keeps_init_entry_with_its_static() {
+    use crate::codegen::elf::syms_of;
+    let mut o = Obj::in_memory();
+    o.keep_calls = true;
+    let w = o.declare(b"w", Bind::Local);
+    let mut a = Asm::new();
+    a.bx(Reg::LR);
+    o.define_fn(w, a.finish(), 2);
+    let f = o.declare(b"f", Bind::Global);
+    let mut a = Asm::new();
+    a.bx(Reg::LR);
+    o.define_fn(f, a.finish(), 2);
+    let s = o.declare(b"rs.static.2", Bind::Global);
+    o.define_data(s, Sec::Data, &[0; 4], 4);
+    let e = o.declare(b"", Bind::Local);
+    o.put_ptr(Sec::Data, e, 0);
+    o.define_init(e, w);
+    let t = o.declare(b"t", Bind::Global);
+    o.define_data(t, Sec::Data, &[1; 4], 4);
+    let members = o.split("p");
+    let defines = |m: &Vec<u8>, n: &[u8]| syms_of(m).iter().any(|x| x.0 == n && x.2);
+    let secs = |m: &Vec<u8>| Elf::parse(m).secs.iter().map(|s| s.0.clone()).collect::<Vec<String>>();
+    let m = members.iter().find(|m| defines(m, b"rs.static.2")).expect("the static's member");
+    assert!(defines(m, b"w"), "the initializer joins the static's member");
+    let ss = secs(m);
+    assert!(ss.iter().any(|s| s == ".init_array") && ss.iter().any(|s| s == ".rel.init_array"), "{ss:?}");
+    assert_eq!(members.iter().filter(|m| secs(m).iter().any(|s| s == ".init_array")).count(), 1);
+}

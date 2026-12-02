@@ -245,9 +245,10 @@ fn build_entry(s: &mut Sema, f: FnId, main: FnId) -> Body {
     let mut b = B::new(s, &ast, &t, f, FileId(0), span, p.i32_);
     b.push_scope();
     // G242: the statics with run-time initializers, in declaration order
+    // (G257: not std's: libstd.a's `.init_array` runs those it links)
     for i in 0..b.s.consts.len() {
         let ci = &b.s.consts[i];
-        if let (true, Some(init), Some(d)) = (ci.is_static, ci.init, ci.data) {
+        if let (true, Some(init), Some(d), Some(_)) = (ci.is_static, ci.init, ci.data, ci.body) {
             let rt = b.ty(TyKind::RawPtr(Mutbl::Mut, ci.ty));
             let l = b.to_temp(b.c_data(d, rt), rt, span);
             b.call_into(Callee::Fn(init), Vec::new(), proj(&Place::local(l), Proj::Deref), false, span);
@@ -279,6 +280,36 @@ fn build_entry(s: &mut Sema, f: FnId, main: FnId) -> Body {
     b.pop_scope(span);
     b.term(TermKind::Return, span);
     b.finish()
+}
+
+/// G257: std's statics with run-time initializers, for `-Z build-std`:
+/// each one's `rs.sinit.N` (N its data id) runs it, from libstd.a's
+/// `.init_array` in the static's member (`Tcx::static_inits`), so that a
+/// program runs (and links) only the ones it refers to.
+#[cfg(not(feature = "board"))]
+pub fn build_static_inits(s: &mut Sema, sink: &mut dyn crate::sema::BodySink) {
+    let (ast, t) = (Ast::new(), Tables::default());
+    for i in 0..s.consts.len() {
+        let ci = &s.consts[i];
+        let (Some(init), Some(d), sp, file, ty) = (ci.init, ci.data, ci.sp, ci.file, ci.ty) else { continue };
+        let p = s.p;
+        let symbol = cat(&["rs.sinit.", &crate::sema::num(d.0 as u64)]);
+        let name = s.sy.intern(symbol.as_bytes());
+        s.tcx.fns.push(FnDef { name, symbol, kind: FnKind::Local, params: Vec::new(), ret: p.unit, diverges: false, regions: None, span: sp, file, generics: 0, copy_params: 0, instance_of: None });
+        s.fninfo.push(FnInfo { src: FnSrc::Entry, body: None, file, scope: s.prelude, params: Vec::new(), self_ty: None, lts: None, parent_generics: 0, bounds: Vec::new() });
+        let f = FnId(s.tcx.fns.len() as u32 - 1);
+        s.tcx.static_inits.push((d, f));
+        let mut b = B::new(s, &ast, &t, f, file, sp, p.unit);
+        b.push_scope();
+        let rt = b.ty(TyKind::RawPtr(Mutbl::Mut, ty));
+        let l = b.to_temp(b.c_data(d, rt), rt, sp);
+        b.call_into(Callee::Fn(init), Vec::new(), proj(&Place::local(l), Proj::Deref), false, sp);
+        b.pop_scope(sp);
+        b.term(TermKind::Return, sp);
+        let body = b.finish();
+        s.push_body(body);
+        s.flush(sink);
+    }
 }
 
 fn build_str_eq(s: &mut Sema, ast: &Ast, t: &Tables, f: FnId) -> Body {

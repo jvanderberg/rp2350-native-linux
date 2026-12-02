@@ -494,7 +494,9 @@ impl Sema {
                 self.const_value(c);
             }
         }
-        // (G242: and the run-time initializers that made)
+        // (G242: and the run-time initializers that made; G257: each
+        // static's run from `.init_array`)
+        crate::ir::build::build_static_inits(self, sink);
         crate::ir::build::finish_synthesized_fns(self, sink);
         self.errors == n
     }
