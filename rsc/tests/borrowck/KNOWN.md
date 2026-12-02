@@ -322,7 +322,8 @@ From the 3.4 dyn import (batch 8), each with a known line:
     v)`; `rustc_closures_issue_113087`, a closure defined outside a loop
     whose parameter takes one lifetime across the iterations;
     `rustc_borrowck_issue_7573` (E0521), a `|id: &CrateId|` parameter
-    pushed into a captured `Vec<&CrateId>`), and one `|y| y`
+    pushed into a captured `Vec<&CrateId>`; `err_thread_scope_handle_escapes`,
+    a `thread::scope` closure returning `s.spawn(..)`'s handle), and one `|y| y`
     called with two lifetimes (`rustc_nll_issue_48697`,
     `rustc_nll_promoted_closure_pair`, E0515);
   - codes: E0596 where rustc says E0594 for a capture that the body

@@ -832,10 +832,16 @@ static int32_t put_timespec(uint32_t a, const struct timespec *ts, int t64)
 	return wr(a, v, 8) ? -LEFAULT : 0;
 }
 
-static void get_timespec(uint32_t a, struct timespec *ts, int t64)
+/* A time64 timespec's tv_nsec is a long and a padding word: the kernel
+ * takes its low 32 bits (get_timespec64's compat mask). Returns 0,
+ * -EFAULT or, as timespec64_valid, -EINVAL. */
+static int32_t get_timespec(uint32_t a, struct timespec *ts, int t64)
 {
-	if (t64) { int64_t v[2] = {0}; rd(a, v, 16); ts->tv_sec = v[0]; ts->tv_nsec = (long)v[1]; }
-	else { int32_t v[2] = {0}; rd(a, v, 8); ts->tv_sec = v[0]; ts->tv_nsec = v[1]; }
+	int f;
+	if (t64) { int64_t v[2] = {0}; f = rd(a, v, 16); ts->tv_sec = v[0]; ts->tv_nsec = (int32_t)v[1]; }
+	else { int32_t v[2] = {0}; f = rd(a, v, 8); ts->tv_sec = v[0]; ts->tv_nsec = v[1]; }
+	if (f) return -LEFAULT;
+	return ts->tv_sec < 0 || ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000 ? -LEINVAL : 0;
 }
 
 /* ---- signal frames (arch/arm/kernel/signal.c) ----
@@ -1042,7 +1048,11 @@ static int32_t syscall_(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint
 			f[i].revents = 0;
 		}
 		if (nr == 168) to = (int32_t)a2;
-		else if (a2) { struct timespec ts; get_timespec(a2, &ts, nr == 414); to = (int)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000); }
+		else if (a2) {
+			struct timespec ts;
+			if ((r = get_timespec(a2, &ts, nr == 414))) return r;
+			to = ts.tv_sec > 2000000 ? 2000000000 : (int)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+		}
 		r = ret(poll(f, n, to));
 		for (uint32_t i = 0; i < n; i++) wr(a0 + 8 * i + 6, &f[i].revents, 2);
 		return r;
@@ -1255,16 +1265,16 @@ static int32_t syscall_(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint
 		uint32_t op = a1 & 0x7f;
 		if (op == 0 || op == 9) {	/* WAIT, WAIT_BITSET */
 			if (op == 9 && !a5) return -LEINVAL;
-			if (rd32(a0) != a2) return -11;	/* EAGAIN */
 			int64_t dl = 0;
 			if (a3) {	/* WAIT: relative; WAIT_BITSET: absolute, CLOCK_REALTIME with flag 256 */
 				struct timespec ts;
-				get_timespec(a3, &ts, nr == 422);
+				if ((r = get_timespec(a3, &ts, nr == 422))) return r;
 				dl = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 				if (op == 0) dl += now_ns(CLOCK_MONOTONIC);
 				else if (a1 & 256) dl += now_ns(CLOCK_MONOTONIC) - now_ns(CLOCK_REALTIME);
 				if (dl <= 0) dl = 1;
 			}
+			if (rd32(a0) != a2) return -11;	/* EAGAIN */
 			return thr_block(T_FUTEX, a0, op == 9 ? a5 : ~0u, dl);
 		}
 		if (op == 1 || op == 10)	/* WAKE, WAKE_BITSET */
@@ -1306,7 +1316,7 @@ static int32_t syscall_(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint
 	case 162: case 265: case 407: {	/* nanosleep, clock_nanosleep(_time64) */
 		struct timespec ts;
 		uint32_t t = nr == 162 ? a0 : a2;
-		get_timespec(t, &ts, nr == 407);
+		if ((r = get_timespec(t, &ts, nr == 407))) return r;
 		if (nr != 162 && (a1 & 1)) {	/* TIMER_ABSTIME */
 			struct timespec now;
 			clock_gettime(hclock(a0), &now);
@@ -1316,8 +1326,7 @@ static int32_t syscall_(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint
 		}
 		if (nlive > 1)	/* another thread runs meanwhile */
 			return thr_block(T_SLEEP, 0, 0, now_ns(CLOCK_MONOTONIC) + (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec);
-		r = ret(nanosleep(&ts, NULL));
-		return nr == 162 ? r : -r;	/* clock_nanosleep returns the error */
+		return ret(nanosleep(&ts, NULL));
 	}
 	case 384: {	/* getrandom */
 		uint8_t *b = malloc(a1 ? a1 : 1);
