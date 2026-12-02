@@ -242,6 +242,13 @@ pub enum NullOp {
     /// `needs_drop::<T>()`, a `bool`: whether dropping a T runs code
     /// (`Tcx::needs_drop`; mono folds it in each instance).
     NeedsDrop,
+    /// G237: whether T is Sized, a `bool` (size_of_val's branch; mono
+    /// folds it in each instance). SizeOf and AlignOf of an unsized T are
+    /// its sized prefix (0 for str and slices) and its alignment.
+    IsSized,
+    /// G237: the size of an unsized T's tail element (str's u8, a slice's
+    /// or a G234 struct's last field's), a `usize`.
+    ElemSize,
 }
 
 #[derive(Clone, Debug, PartialEq)]

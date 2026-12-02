@@ -706,10 +706,15 @@ fn rvalue_val(tcx: &mut Tcx, b: &Body, vals: &[Option<u64>], a: &[TyId], rv: &Rv
             } else {
                 let mut ls = crate::codegen::layout::Layouts::new();
                 let l = ls.of(tcx, x);
-                if l.class == crate::codegen::layout::Class::Unsized {
-                    return None;
+                let un = l.class == crate::codegen::layout::Class::Unsized;
+                match op {
+                    NullOp::IsSized => !un as u64,
+                    // (dyn: no element, never folded)
+                    _ if un && l.elem.is_none() => return None,
+                    NullOp::ElemSize => l.elem.map_or(0, |e| e.1) as u64,
+                    NullOp::SizeOf => l.size as u64,
+                    _ => l.align as u64,
                 }
-                (if *op == NullOp::SizeOf { l.size } else { l.align }) as u64
             }
         }
         _ => return None,

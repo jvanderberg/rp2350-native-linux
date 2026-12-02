@@ -30,6 +30,15 @@ impl B<'_> {
                 };
                 self.assign(dest, Rvalue::NullaryOp(n, targs[0]), span);
             }
+            Intr::AlignOfVal => {
+                let _ = next();
+                self.assign(dest, Rvalue::NullaryOp(NullOp::AlignOf, targs[0]), span);
+            }
+            Intr::SizeOfVal => {
+                let vt = arg_ty(self, 0);
+                let v = next();
+                self.size_of_val(dest, targs[0], v, vt, span);
+            }
             Intr::Forget => {
                 // moved into a local no scope drops
                 let t = arg_ty(self, 0);
@@ -129,6 +138,45 @@ impl B<'_> {
 }
 
 impl B<'_> {
+    /// G237: `dest = size_of_val::<t>(v)`: a Sized T's size_of; an unsized
+    /// one's prefix and its length's elements, rounded up to its alignment.
+    /// A generic T branches on IsSized (mono keeps one side).
+    #[inline(never)]
+    fn size_of_val(&mut self, dest: Place, t: TyId, v: Operand, vt: TyId, span: Sp) {
+        let p = self.s.p;
+        let u = p.usize_;
+        let mut join = None;
+        if crate::sema::mono::has_param(&self.s.tcx, t) {
+            let c = self.rv_temp(Rvalue::NullaryOp(NullOp::IsSized, t), p.bool_, span);
+            let (sz, un, j) = (self.new_block(), self.new_block(), self.new_block());
+            self.term(TermKind::SwitchInt { discr: Operand::Move(Place::local(c)), targets: alloc::vec![(0, un)], otherwise: sz }, span);
+            self.cur = sz;
+            self.assign(dest.clone(), Rvalue::NullaryOp(NullOp::SizeOf, t), span);
+            self.goto(j, span);
+            self.cur = un;
+            join = Some(j);
+        } else if self.s.tcx.unsized_tail(t).is_none() {
+            return self.assign(dest, Rvalue::NullaryOp(NullOp::SizeOf, t), span);
+        }
+        // ls: len, elem size, prefix, align, 1; then by the table: len *
+        // elem, + prefix (s), align - 1 (a1), s + a1 (t), t & a1; t - that
+        let vl = self.to_temp(v, vt, span);
+        let mut ls = alloc::vec![self.rv_temp(Rvalue::Len(proj(&Place::local(vl), Proj::Deref)), u, span)];
+        for k in [NullOp::ElemSize, NullOp::SizeOf, NullOp::AlignOf] {
+            ls.push(self.rv_temp(Rvalue::NullaryOp(k, t), u, span));
+        }
+        ls.push(self.rv_temp(Rvalue::Use(self.c_usize(1)), u, span));
+        for (op, x, y) in [(BinOp::Mul, 0, 1), (BinOp::Add, 2, 5), (BinOp::Sub, 3, 4), (BinOp::Add, 6, 7), (BinOp::BitAnd, 8, 7), (BinOp::Sub, 8, 9)] {
+            let rv = Rvalue::BinOp(op, Operand::Copy(Place::local(ls[x])), Operand::Copy(Place::local(ls[y])));
+            ls.push(self.rv_temp(rv, u, span));
+        }
+        self.assign(dest, Rvalue::Use(Operand::Move(Place::local(ls[10]))), span);
+        if let Some(j) = join {
+            self.goto(j, span);
+            self.cur = j;
+        }
+    }
+
     /// `vec![a, b]` (`vec![x; n]`, x Copy): `Vec::with_capacity(n)`, then
     /// a push of each element, as rustc's exact capacity.
     pub(super) fn vec_macro(&mut self, dest: Place, e: ExprId, args: crate::syntax::ast::MacArgs, span: Sp) {
