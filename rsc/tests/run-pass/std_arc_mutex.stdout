@@ -1,0 +1,15 @@
+Result: 1000
+strong 1 weak 0
+Mutex { data: [1, 2], poisoned: false, .. }
+Mutex { data: "<locked>", poisoned: false, .. }
+would block
+[1, 2] 2
+false [1, 2, 3]
+2 1 true
+shared!
+Some("shared")
+Ok("shared")
+None
+6 5
+Ok(5)
+[0, 1, 2]

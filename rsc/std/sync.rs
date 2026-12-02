@@ -1,0 +1,751 @@
+//! `std::sync` (G245, threads L1; contract 3.5.7): `atomic` (core 1.97's
+//! generic `Atomic<T>` with its aliases, over librsrt's SeqCst atomics),
+//! `Arc` and `Weak` (rc.rs's RcBox with atomic counts; a sized T), and
+//! `Mutex` (std's futex mutex: 0 unlocked, 1 locked, 2 contended) with
+//! its guard and LockResult. No unwinding in rsc, so a lock is never
+//! poisoned (a panicking thread ends the process).
+
+use super::boxed::Box;
+use super::cell::UnsafeCell;
+use super::clone::Clone;
+use super::cmp::{Eq, PartialEq};
+use super::convert::{AsRef, From};
+use super::default::Default;
+use super::fmt;
+use super::intrinsics::{align_of, forget, ptr_read, rs_dealloc, rs_futex_wait, rs_futex_wake, size_of};
+use super::ops::{Deref, DerefMut, Drop};
+use super::option::Option::{self, None, Some};
+use super::result::Result::{self, Err, Ok};
+use atomic::{AtomicU32, AtomicUsize, Ordering::SeqCst};
+
+/// `std::sync::atomic`: every operation is SeqCst whatever the Ordering
+/// (one core: correct for each); core's panics for the orderings that
+/// don't exist (a release load, an acquire store, a release failure).
+pub mod atomic {
+    use super::super::cell::UnsafeCell;
+    use super::super::convert::From;
+    use super::super::default::Default;
+    use super::super::fmt;
+    use super::super::intrinsics::{rs_atomic_cas, rs_atomic_cas8, rs_atomic_load, rs_atomic_load8, rs_atomic_rmw, rs_atomic_rmw8, rs_atomic_store, rs_atomic_store8};
+    use super::super::option::Option::{self, None, Some};
+    use super::super::result::Result::{self, Err, Ok};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Ordering {
+        Relaxed,
+        Release,
+        Acquire,
+        AcqRel,
+        SeqCst,
+    }
+
+    /// A type an Atomic can hold: its bits as a u32, in one byte or four.
+    pub trait AtomicPrimitive: Copy {
+        #[doc(hidden)]
+        fn __bits(self) -> u32;
+        #[doc(hidden)]
+        fn __from(b: u32) -> Self;
+        /// 1: a byte, 2: signed (max and min compare as signed), both.
+        #[doc(hidden)]
+        fn __kind() -> u32;
+    }
+
+    impl AtomicPrimitive for bool {
+        fn __bits(self) -> u32 {
+            self as u32
+        }
+        fn __from(b: u32) -> bool {
+            b != 0
+        }
+        fn __kind() -> u32 {
+            1
+        }
+    }
+    impl AtomicPrimitive for u8 {
+        fn __bits(self) -> u32 {
+            self as u32
+        }
+        fn __from(b: u32) -> u8 {
+            b as u8
+        }
+        fn __kind() -> u32 {
+            1
+        }
+    }
+    impl AtomicPrimitive for i8 {
+        fn __bits(self) -> u32 {
+            self as u8 as u32
+        }
+        fn __from(b: u32) -> i8 {
+            b as u8 as i8
+        }
+        fn __kind() -> u32 {
+            3
+        }
+    }
+    impl AtomicPrimitive for u32 {
+        fn __bits(self) -> u32 {
+            self
+        }
+        fn __from(b: u32) -> u32 {
+            b
+        }
+        fn __kind() -> u32 {
+            0
+        }
+    }
+    impl AtomicPrimitive for i32 {
+        fn __bits(self) -> u32 {
+            self as u32
+        }
+        fn __from(b: u32) -> i32 {
+            b as i32
+        }
+        fn __kind() -> u32 {
+            2
+        }
+    }
+    impl AtomicPrimitive for usize {
+        fn __bits(self) -> u32 {
+            self as u32
+        }
+        fn __from(b: u32) -> usize {
+            b as usize
+        }
+        fn __kind() -> u32 {
+            0
+        }
+    }
+    impl AtomicPrimitive for isize {
+        fn __bits(self) -> u32 {
+            self as u32
+        }
+        fn __from(b: u32) -> isize {
+            b as i32 as isize
+        }
+        fn __kind() -> u32 {
+            2
+        }
+    }
+
+    /// core 1.97's generic atomic (its `AtomicUsize` and the rest are
+    /// aliases of it, as here).
+    pub struct Atomic<T: AtomicPrimitive> {
+        pub(crate) v: UnsafeCell<T>,
+    }
+
+    unsafe impl<T: AtomicPrimitive> Send for Atomic<T> {}
+    unsafe impl<T: AtomicPrimitive> Sync for Atomic<T> {}
+
+    pub type AtomicBool = Atomic<bool>;
+    pub type AtomicU8 = Atomic<u8>;
+    pub type AtomicI8 = Atomic<i8>;
+    pub type AtomicU32 = Atomic<u32>;
+    pub type AtomicI32 = Atomic<i32>;
+    pub type AtomicUsize = Atomic<usize>;
+    pub type AtomicIsize = Atomic<isize>;
+
+    fn load_order(o: Ordering) {
+        match o {
+            Ordering::Release => panic!("there is no such thing as a release load"),
+            Ordering::AcqRel => panic!("there is no such thing as an acquire-release load"),
+            _ => {}
+        }
+    }
+
+    fn failure_order(o: Ordering) {
+        match o {
+            Ordering::Release => panic!("there is no such thing as a release failure ordering"),
+            Ordering::AcqRel => panic!("there is no such thing as an acquire-release failure ordering"),
+            _ => {}
+        }
+    }
+
+    impl<T: AtomicPrimitive> Atomic<T> {
+        pub const fn new(v: T) -> Atomic<T> {
+            Atomic { v: UnsafeCell::new(v) }
+        }
+
+        fn rmw(&self, op: u32, v: T) -> T {
+            let p = self.v.get();
+            let b = v.__bits();
+            T::__from(unsafe { if T::__kind() & 1 != 0 { rs_atomic_rmw8(p as *mut u8, op, b) } else { rs_atomic_rmw(p as *mut u32, op, b) } })
+        }
+
+        fn cas(&self, old: T, new: T) -> Result<T, T> {
+            let p = self.v.get();
+            let o = old.__bits();
+            let r = unsafe { if T::__kind() & 1 != 0 { rs_atomic_cas8(p as *mut u8, o, new.__bits()) } else { rs_atomic_cas(p as *mut u32, o, new.__bits()) } };
+            if r == o { Ok(old) } else { Err(T::__from(r)) }
+        }
+
+        pub fn load(&self, order: Ordering) -> T {
+            load_order(order);
+            let p = self.v.get();
+            T::__from(unsafe { if T::__kind() & 1 != 0 { rs_atomic_load8(p as *const u8) } else { rs_atomic_load(p as *const u32) } })
+        }
+
+        pub fn store(&self, v: T, order: Ordering) {
+            match order {
+                Ordering::Acquire => panic!("there is no such thing as an acquire store"),
+                Ordering::AcqRel => panic!("there is no such thing as an acquire-release store"),
+                _ => {}
+            }
+            let p = self.v.get();
+            unsafe {
+                if T::__kind() & 1 != 0 {
+                    rs_atomic_store8(p as *mut u8, v.__bits())
+                } else {
+                    rs_atomic_store(p as *mut u32, v.__bits())
+                }
+            }
+        }
+
+        pub fn swap(&self, v: T, _order: Ordering) -> T {
+            self.rmw(0, v)
+        }
+
+        pub fn compare_exchange(&self, current: T, new: T, _success: Ordering, failure: Ordering) -> Result<T, T> {
+            failure_order(failure);
+            self.cas(current, new)
+        }
+
+        pub fn compare_exchange_weak(&self, current: T, new: T, success: Ordering, failure: Ordering) -> Result<T, T> {
+            self.compare_exchange(current, new, success, failure)
+        }
+
+        pub fn fetch_add(&self, v: T, _order: Ordering) -> T {
+            self.rmw(1, v)
+        }
+
+        pub fn fetch_sub(&self, v: T, _order: Ordering) -> T {
+            self.rmw(2, v)
+        }
+
+        pub fn fetch_and(&self, v: T, _order: Ordering) -> T {
+            self.rmw(3, v)
+        }
+
+        pub fn fetch_or(&self, v: T, _order: Ordering) -> T {
+            self.rmw(4, v)
+        }
+
+        pub fn fetch_xor(&self, v: T, _order: Ordering) -> T {
+            self.rmw(5, v)
+        }
+
+        pub fn fetch_nand(&self, v: T, _order: Ordering) -> T {
+            self.rmw(6, v)
+        }
+
+        pub fn fetch_max(&self, v: T, _order: Ordering) -> T {
+            self.rmw(if T::__kind() & 2 != 0 { 7 } else { 9 }, v)
+        }
+
+        pub fn fetch_min(&self, v: T, _order: Ordering) -> T {
+            self.rmw(if T::__kind() & 2 != 0 { 8 } else { 10 }, v)
+        }
+
+        /// core's: `f` on the value until a compare-exchange keeps its
+        /// result (Ok, the previous value), or `f` gives None (Err).
+        pub fn fetch_update<F: FnMut(T) -> Option<T>>(&self, _set: Ordering, fetch: Ordering, f: F) -> Result<T, T> {
+            let mut f = f;
+            let mut prev = self.load(fetch);
+            loop {
+                let next = match f(prev) {
+                    Some(n) => n,
+                    None => return Err(prev),
+                };
+                failure_order(fetch);
+                match self.cas(prev, next) {
+                    Ok(p) => return Ok(p),
+                    Err(p) => prev = p,
+                }
+            }
+        }
+
+        pub fn get_mut(&mut self) -> &mut T {
+            self.v.get_mut()
+        }
+
+        pub fn into_inner(self) -> T {
+            self.v.into_inner()
+        }
+
+        pub fn as_ptr(&self) -> *mut T {
+            self.v.get()
+        }
+    }
+
+    impl<T: AtomicPrimitive + fmt::Debug> fmt::Debug for Atomic<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Debug::fmt(&self.load(Ordering::Relaxed), f)
+        }
+    }
+
+    impl<T: AtomicPrimitive + Default> Default for Atomic<T> {
+        fn default() -> Atomic<T> {
+            Atomic::new(T::default())
+        }
+    }
+
+    impl<T: AtomicPrimitive> From<T> for Atomic<T> {
+        fn from(v: T) -> Atomic<T> {
+            Atomic::new(v)
+        }
+    }
+
+    /// Every atomic here is already a full barrier; core's panic for a
+    /// Relaxed one.
+    pub fn fence(order: Ordering) {
+        if let Ordering::Relaxed = order {
+            panic!("there is no such thing as a relaxed fence");
+        }
+    }
+
+    pub fn compiler_fence(order: Ordering) {
+        fence(order)
+    }
+}
+
+// ---- Arc and Weak ----
+
+struct ArcInner<T> {
+    strong: AtomicUsize,
+    weak: AtomicUsize,
+    data: T,
+}
+
+/// rustc's: the strong references together hold one weak count; the
+/// value drops with the last Arc, the block with the last Weak.
+pub struct Arc<T> {
+    ptr: *mut ArcInner<T>,
+}
+
+/// `Weak::new()`'s has no block (None); rustc's is a dangling pointer.
+pub struct Weak<T> {
+    ptr: Option<*mut ArcInner<T>>,
+}
+
+unsafe impl<T: Send + Sync> Send for Arc<T> {}
+unsafe impl<T: Send + Sync> Sync for Arc<T> {}
+unsafe impl<T: Send + Sync> Send for Weak<T> {}
+unsafe impl<T: Send + Sync> Sync for Weak<T> {}
+
+fn inner<'a, T>(p: *mut ArcInner<T>) -> &'a ArcInner<T> {
+    unsafe { &*p }
+}
+
+fn drop_weak<T>(p: *mut ArcInner<T>) {
+    if inner(p).weak.fetch_sub(1, SeqCst) == 1 {
+        unsafe { rs_dealloc(p as *mut u8, size_of::<ArcInner<T>>(), align_of::<ArcInner<T>>()) }
+    }
+}
+
+impl<T> Arc<T> {
+    pub fn new(data: T) -> Arc<T> {
+        let b = Box::new(ArcInner { strong: AtomicUsize::new(1), weak: AtomicUsize::new(1), data });
+        Arc { ptr: Box::into_raw(b) }
+    }
+
+    pub fn strong_count(this: &Arc<T>) -> usize {
+        inner(this.ptr).strong.load(SeqCst)
+    }
+
+    pub fn weak_count(this: &Arc<T>) -> usize {
+        inner(this.ptr).weak.load(SeqCst) - 1
+    }
+
+    pub fn ptr_eq(this: &Arc<T>, other: &Arc<T>) -> bool {
+        this.ptr == other.ptr
+    }
+
+    pub fn as_ptr(this: &Arc<T>) -> *const T {
+        &inner(this.ptr).data as *const T
+    }
+
+    pub fn get_mut(this: &mut Arc<T>) -> Option<&mut T> {
+        let b = inner(this.ptr);
+        if b.strong.load(SeqCst) == 1 && b.weak.load(SeqCst) == 1 {
+            Some(unsafe { &mut (*this.ptr).data })
+        } else {
+            None
+        }
+    }
+
+    pub fn try_unwrap(this: Arc<T>) -> Result<T, Arc<T>> {
+        let p = this.ptr;
+        if inner(p).strong.compare_exchange(1, 0, SeqCst, SeqCst).is_err() {
+            return Err(this);
+        }
+        forget(this);
+        let data = unsafe { ptr_read(&(*p).data as *const T) };
+        drop_weak(p);
+        Ok(data)
+    }
+
+    pub fn into_inner(this: Arc<T>) -> Option<T> {
+        match Arc::try_unwrap(this) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+
+    pub fn downgrade(this: &Arc<T>) -> Weak<T> {
+        inner(this.ptr).weak.fetch_add(1, SeqCst);
+        Weak { ptr: Some(this.ptr) }
+    }
+}
+
+impl<T: Clone> Arc<T> {
+    /// alloc's: a clone into a new Arc when another Arc shares the value;
+    /// moved to a new block when only Weaks do; else this one's.
+    pub fn make_mut(this: &mut Arc<T>) -> &mut T {
+        let p = this.ptr;
+        if inner(p).strong.load(SeqCst) != 1 {
+            let fresh = Arc::new(inner(p).data.clone());
+            *this = fresh;
+        } else if inner(p).weak.load(SeqCst) != 1 {
+            let data = unsafe { ptr_read(&(*p).data as *const T) };
+            inner(p).strong.store(0, SeqCst);
+            drop_weak(p);
+            unsafe { super::intrinsics::ptr_write(this as *mut Arc<T>, Arc::new(data)) }
+        }
+        unsafe { &mut (*this.ptr).data }
+    }
+
+    pub fn unwrap_or_clone(this: Arc<T>) -> T {
+        match Arc::try_unwrap(this) {
+            Ok(v) => v,
+            Err(a) => (*a).clone(),
+        }
+    }
+}
+
+impl<T> Clone for Arc<T> {
+    fn clone(&self) -> Arc<T> {
+        inner(self.ptr).strong.fetch_add(1, SeqCst);
+        Arc { ptr: self.ptr }
+    }
+}
+
+impl<T> Deref for Arc<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &inner(self.ptr).data
+    }
+}
+
+impl<T> Drop for Arc<T> {
+    fn drop(&mut self) {
+        let p = self.ptr;
+        if inner(p).strong.fetch_sub(1, SeqCst) == 1 {
+            super::mem::drop(unsafe { ptr_read(&(*p).data as *const T) });
+            drop_weak(p);
+        }
+    }
+}
+
+impl<T: Default> Default for Arc<T> {
+    fn default() -> Arc<T> {
+        Arc::new(T::default())
+    }
+}
+
+impl<T> From<T> for Arc<T> {
+    fn from(t: T) -> Arc<T> {
+        Arc::new(t)
+    }
+}
+
+impl<T> AsRef<T> for Arc<T> {
+    fn as_ref(&self) -> &T {
+        &**self
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for Arc<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl<T: fmt::Display> fmt::Display for Arc<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&**self, f)
+    }
+}
+
+impl<T: PartialEq> PartialEq for Arc<T> {
+    fn eq(&self, other: &Arc<T>) -> bool {
+        **self == **other
+    }
+}
+
+impl<T: Eq> Eq for Arc<T> {}
+
+impl<T> Weak<T> {
+    pub fn new() -> Weak<T> {
+        Weak { ptr: None }
+    }
+
+    /// An Arc while the value lives (alloc's compare-exchange loop on the
+    /// strong count, which never revives a 0).
+    pub fn upgrade(&self) -> Option<Arc<T>> {
+        let p = match self.ptr {
+            Some(p) => p,
+            None => return None,
+        };
+        let r = inner(p).strong.fetch_update(SeqCst, SeqCst, |n| if n == 0 { None } else { Some(n + 1) });
+        match r {
+            Ok(_) => Some(Arc { ptr: p }),
+            Err(_) => None,
+        }
+    }
+
+    pub fn strong_count(&self) -> usize {
+        match self.ptr {
+            Some(p) => inner(p).strong.load(SeqCst),
+            None => 0,
+        }
+    }
+
+    /// alloc's: 0 once no Arc is left.
+    pub fn weak_count(&self) -> usize {
+        match self.ptr {
+            Some(p) => {
+                let b = inner(p);
+                if b.strong.load(SeqCst) == 0 { 0 } else { b.weak.load(SeqCst) - 1 }
+            }
+            None => 0,
+        }
+    }
+
+    pub fn ptr_eq(&self, other: &Weak<T>) -> bool {
+        match (self.ptr, other.ptr) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl<T> Clone for Weak<T> {
+    fn clone(&self) -> Weak<T> {
+        if let Some(p) = self.ptr {
+            inner(p).weak.fetch_add(1, SeqCst);
+        }
+        Weak { ptr: self.ptr }
+    }
+}
+
+impl<T> Drop for Weak<T> {
+    fn drop(&mut self) {
+        if let Some(p) = self.ptr {
+            drop_weak(p);
+        }
+    }
+}
+
+impl<T> Default for Weak<T> {
+    fn default() -> Weak<T> {
+        Weak::new()
+    }
+}
+
+impl<T> fmt::Debug for Weak<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("(Weak)")
+    }
+}
+
+// ---- Mutex ----
+
+/// std's (its futex mutex; never poisoned here).
+pub struct Mutex<T> {
+    pub(crate) futex: AtomicU32,
+    pub(crate) data: UnsafeCell<T>,
+}
+
+unsafe impl<T: Send> Send for Mutex<T> {}
+unsafe impl<T: Send> Sync for Mutex<T> {}
+
+/// `lock`'s: the value while it is held; unlocked on drop.
+pub struct MutexGuard<'a, T> {
+    lock: &'a Mutex<T>,
+}
+
+unsafe impl<'a, T: Sync> Sync for MutexGuard<'a, T> {}
+
+pub type LockResult<G> = Result<G, PoisonError<G>>;
+pub type TryLockResult<G> = Result<G, TryLockError<G>>;
+
+/// std's (never made here: no lock is poisoned without unwinding).
+pub struct PoisonError<T> {
+    guard: T,
+}
+
+pub enum TryLockError<T> {
+    Poisoned(PoisonError<T>),
+    WouldBlock,
+}
+
+impl<T> PoisonError<T> {
+    pub fn new(guard: T) -> PoisonError<T> {
+        PoisonError { guard }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.guard
+    }
+
+    pub fn get_ref(&self) -> &T {
+        &self.guard
+    }
+
+    pub fn get_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+impl<T> fmt::Debug for PoisonError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PoisonError").finish_non_exhaustive()
+    }
+}
+
+impl<T> fmt::Display for PoisonError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("poisoned lock: another task failed inside")
+    }
+}
+
+impl<T> fmt::Debug for TryLockError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TryLockError::Poisoned(_) => f.write_str("Poisoned(..)"),
+            TryLockError::WouldBlock => f.write_str("WouldBlock"),
+        }
+    }
+}
+
+impl<T> fmt::Display for TryLockError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TryLockError::Poisoned(_) => f.write_str("poisoned lock: another task failed inside"),
+            TryLockError::WouldBlock => f.write_str("try_lock failed because the operation would block"),
+        }
+    }
+}
+
+impl<T> Mutex<T> {
+    pub const fn new(t: T) -> Mutex<T> {
+        Mutex { futex: AtomicU32::new(0), data: UnsafeCell::new(t) }
+    }
+
+    /// std's futex lock: 0 to 1, else mark it contended (2) and wait.
+    pub(crate) fn raw_lock(&self) {
+        if self.futex.compare_exchange(0, 1, SeqCst, SeqCst).is_ok() {
+            return;
+        }
+        loop {
+            if self.futex.swap(2, SeqCst) == 0 {
+                return;
+            }
+            unsafe { rs_futex_wait(self.futex.as_ptr() as *const u32, 2, u64::MAX) };
+        }
+    }
+
+    pub(crate) fn raw_unlock(&self) {
+        if self.futex.swap(0, SeqCst) == 2 {
+            unsafe { rs_futex_wake(self.futex.as_ptr() as *const u32, 1) }
+        }
+    }
+
+    pub fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
+        self.raw_lock();
+        Ok(MutexGuard { lock: self })
+    }
+
+    pub fn try_lock(&self) -> TryLockResult<MutexGuard<'_, T>> {
+        if self.futex.compare_exchange(0, 1, SeqCst, SeqCst).is_ok() {
+            Ok(MutexGuard { lock: self })
+        } else {
+            Err(TryLockError::WouldBlock)
+        }
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        false
+    }
+
+    pub fn clear_poison(&self) {}
+
+    pub fn into_inner(self) -> LockResult<T> {
+        Ok(self.data.into_inner())
+    }
+
+    pub fn get_mut(&mut self) -> LockResult<&mut T> {
+        Ok(self.data.get_mut())
+    }
+}
+
+impl<T: Default> Default for Mutex<T> {
+    fn default() -> Mutex<T> {
+        Mutex::new(T::default())
+    }
+}
+
+impl<T> From<T> for Mutex<T> {
+    fn from(t: T) -> Mutex<T> {
+        Mutex::new(t)
+    }
+}
+
+/// std's: `Mutex { data: .., poisoned: false, .. }` (try_lock'd).
+impl<T: fmt::Debug> fmt::Debug for Mutex<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut d = f.debug_struct("Mutex");
+        match self.try_lock() {
+            Ok(g) => {
+                d.field("data", &&*g);
+            }
+            Err(_) => {
+                d.field("data", &"<locked>");
+            }
+        }
+        d.field("poisoned", &false);
+        d.finish_non_exhaustive()
+    }
+}
+
+impl<'a, T> Deref for MutexGuard<'a, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<'a, T> DerefMut for MutexGuard<'a, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<'a, T> Drop for MutexGuard<'a, T> {
+    fn drop(&mut self) {
+        self.lock.raw_unlock();
+    }
+}
+
+impl<'a, T: fmt::Debug> fmt::Debug for MutexGuard<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl<'a, T: fmt::Display> fmt::Display for MutexGuard<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&**self, f)
+    }
+}

@@ -101,6 +101,8 @@ pub static STD_FILES: &[(&str, &[u8])] = &[
     ("slice", squeezed!(include_bytes!("../../std/slice.rs"))),
     ("str", squeezed!(include_bytes!("../../std/str.rs"))),
     ("string", squeezed!(include_bytes!("../../std/string.rs"))),
+    ("sync", squeezed!(include_bytes!("../../std/sync.rs"))),
+    ("thread", squeezed!(include_bytes!("../../std/thread.rs"))),
     ("time", squeezed!(include_bytes!("../../std/time.rs"))),
     ("vec", squeezed!(include_bytes!("../../std/vec.rs"))),
 ];
