@@ -1,48 +1,24 @@
 [package]
-name = "tinyrust"
+name = "tinyrust-board"
 version = "0.6.0"
 edition = "2021"
-description = "A compiler for a subset of Rust that runs on the RP2350 under no-MMU Linux"
+description = "tinyrust on rp2350-native-linux: the board binary, an ATRANS v3 program"
 license = "MIT"
-repository = "https://github.com/jvanderberg/tinyrust"
-readme = "README.md"
-keywords = ["compiler", "rp2350", "embedded", "thumb", "no-mmu"]
-categories = ["compilers", "embedded"]
+publish = false
 
-# its own workspace (also as a submodule of rp2350-native-linux)
+# its own workspace
 [workspace]
 
-[lib]
-path = "src/lib.rs"
-
-# the host build of the driver (tests, the differential harness); the board
-# binary (thumbv7m-none-eabi, raw syscalls) is added by the infra workstream
-[[bin]]
-name = "tinyrust-host"
-path = "src/bin/host.rs"
-
-# the board binary: an ATRANS v3 program (build.rs links it with link-arm.x).
-# build.sh: cargo build --release --target thumbv7m-none-eabi --no-default-features --features board --bin tinyrust
+# an ATRANS v3 program for the board (build.rs links it with link-arm.x):
+# cargo build --release --target thumbv7m-none-eabi --bin tinyrust
 [[bin]]
 name = "tinyrust"
-path = "src/bin/tinyrust/main.rs"
-required-features = ["board"]
+path = "src/main.rs"
 test = false
 bench = false
 
-[features]
-default = ["v0"]
-# selects the board binary (no_std, no_main: it builds for thumbv7m-none-eabi only)
-board = []
-# lowering v0 (every local in a frame slot): `-Z regalloc=off`, the reference
-# path, and the fallback for a body the LIR doesn't take. Without it those
-# are errors ("not in this build"). Host only: the board build leaves it out
-# (2026-11-29, -24 KiB of text; no run-pass, fuzz-found, std-tests or
-# borrowck program needs the fallback), and `board` turns it off even when
-# it is given, so `--features board` alone builds the same binary.
-v0 = []
-
 [dependencies]
+tinyrust = { path = "../tinyrust", default-features = false, features = ["small", "stack-limit"] }
 
 [profile.release]
 opt-level = "z"
@@ -52,9 +28,3 @@ codegen-units = 1
 
 [profile.dev]
 panic = "abort"
-
-# cargo test analyses the whole corpus (meta's round trips, borrowck's
-# corpus tests): optimised, it runs several times faster; debug
-# assertions and overflow checks stay on (the test profile's defaults)
-[profile.test]
-opt-level = 2

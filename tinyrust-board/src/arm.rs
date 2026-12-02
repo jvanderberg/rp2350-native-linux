@@ -388,6 +388,22 @@ impl Sys for ArmSys {
         core::str::from_utf8(&buf[..n]).ok().map(String::from)
     }
 
+    fn default_lib_dir(&mut self) -> Option<String> {
+        Some(String::from("/mnt/sd/extras/tinyrust/lib"))
+    }
+
+    /// /mnt/sd/.tinyrust-tmp when the SD card is mounted: never /tmp, a
+    /// small RAM disk.
+    fn default_scratch_dir(&mut self) -> Option<String> {
+        let m = self.read_file("/proc/mounts").ok()?;
+        if !m.split(|&b| b == b'\n').any(|l| l.split(|&b| b == b' ').nth(1) == Some(b"/mnt/sd")) {
+            return None;
+        }
+        let d = "/mnt/sd/.tinyrust-tmp";
+        self.mkdir(d).ok()?;
+        Some(String::from(d))
+    }
+
     fn mkdir(&mut self, path: &str) -> Result<(), Errno> {
         let p = cstr(path);
         match sc(nr::MKDIRAT, [AT_FDCWD as usize, p.as_ptr() as usize, 0o755, 0, 0, 0]) {

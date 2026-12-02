@@ -3,9 +3,9 @@
 # board, a few seconds long (no alloc-stress: the board has about 3 MB free).
 #
 # On the host it packs target/board-smoke/:
-#   tinyrust                   the board binary (build.sh --board)
+#   tinyrust              the board binary (build.sh)
 #   sample.rs             a file for tinyrust to report on
-#   link.o, c_helper.c    the codegen link test's object and its C helper
+#   link.o, c_helper.c    tinyrust's codegen link test object and its C helper
 #   runtime/              librsrt's sources and build.sh, rebuilt with cc
 #   cases/                hello, dbg, casts and panics (runtime/tests/cases):
 #                         NAME.c, and per run NAME.ID.stdout plus a line of
@@ -13,8 +13,8 @@
 #   smoke.sh              the on-board part (POSIX sh: busybox)
 # With --run it copies the package to /mnt/sd/tinyrust-smoke on HOST (default
 # root@rp2350.local) over ssh, runs smoke.sh there and exits with its
-# status. Board runs are the coordinator's (README.md): a workstream
-# packs and tests under qemu-arm only.
+# status. TINYRUST_SRC=the tinyrust tree (default: the tinyrust/ submodule
+# beside this directory).
 #
 # The expected stdout of each run is the text between "--- stdout\n" and
 # "\n--- end" in NAME.expected (runtime/tests/runcase.sh), byte for byte,
@@ -22,36 +22,36 @@
 # The on-board script compares stdout exactly, the exit status, and for a
 # panic the LINE:COL of "panicked at" (not the message's wording).
 set -euo pipefail
-H=$(cd "$(dirname "$0")" && pwd)
-R=$(dirname "$H")
-REPO=${RP2350_LINUX:-$(dirname "$R")}
+P=$(cd "$(dirname "$0")" && pwd)
+REPO=$(dirname "$P")
+R=${TINYRUST_SRC:-$REPO/tinyrust}
 run= host=root@rp2350.local
 if [[ ${1:-} == --run ]]; then run=1; [[ -n ${2:-} ]] && host=$2; fi
 CASES="hello dbg casts panics"
 
-P=$R/target/board-smoke
-rm -rf "$P"
-mkdir -p "$P/runtime" "$P/cases"
-"$R/build.sh" --board >/dev/null
-cp "$R/target/thumbv7m-none-eabi/release/tinyrust" "$P/tinyrust"
-cp "$R/tests/run-pass/hello_board.rs" "$P/sample.rs"
+K=$P/target/board-smoke
+rm -rf "$K"
+mkdir -p "$K/runtime" "$K/cases"
+"$P/build.sh" >/dev/null
+cp "$P/target/thumbv7m-none-eabi/release/tinyrust" "$K/tinyrust"
+cp "$R/tests/run-pass/hello_board.rs" "$K/sample.rs"
 # the parser on the board: the largest source we have, and nesting at the
 # depth limit (the board's 64 KiB stack is the real limit; qemu's is large)
-cp "$R/src/syntax/parse.rs" "$P/big.rs"
-python3 -c 'n=60; print("fn main() { let x = " + "(" * n + "1" + ")" * n + "; }")' > "$P/deep_parens.rs"
-python3 -c 'n=30; print("fn main() " + "{ " * n + "1" + " }" * n)' > "$P/deep_blocks.rs"
-python3 -c 'n=300; print("fn main() { let x = " + "(" * n + "1" + ")" * n + "; }")' > "$P/too_deep.rs"
-(cd "$R" && TINYRUST_LINK_OBJ="$P/link.o" cargo test -q --lib codegen::tests::object_matches_gas_and_reads_back >/dev/null)
-cp "$REPO/spikes/rsc-backend/c_helper.c" "$P/"
-# workstream F's hand-built IR programs, lowered to objects (with their
+cp "$R/src/syntax/parse.rs" "$K/big.rs"
+python3 -c 'n=60; print("fn main() { let x = " + "(" * n + "1" + ")" * n + "; }")' > "$K/deep_parens.rs"
+python3 -c 'n=30; print("fn main() " + "{ " * n + "1" + " }" * n)' > "$K/deep_blocks.rs"
+python3 -c 'n=300; print("fn main() { let x = " + "(" * n + "1" + ")" * n + "; }")' > "$K/too_deep.rs"
+(cd "$R" && TINYRUST_LINK_OBJ="$K/link.o" cargo test -q --lib codegen::tests::object_matches_gas_and_reads_back >/dev/null)
+cp "$REPO/spikes/rsc-backend/c_helper.c" "$K/"
+# tinyrust's hand-built IR programs, lowered to objects (with their
 # .stdout, .status and .loc), to link with the board's cc: the M33 faults on
 # things qemu-arm's CPU allows (unaligned ldrd/ldm, for one)
-mkdir -p "$P/lower"
-(cd "$R" && TINYRUST_LOWER_OUT="$P/lower" cargo test -q --lib codegen::lower_tests::lower_programs >/dev/null 2>&1)
-cp "$R"/runtime/*.c "$R"/runtime/*.h "$R/runtime/build.sh" "$P/runtime/"
+mkdir -p "$K/lower"
+(cd "$R" && TINYRUST_LOWER_OUT="$K/lower" cargo test -q --lib codegen::lower_tests::lower_programs >/dev/null 2>&1)
+cp "$R"/runtime/*.c "$R"/runtime/*.h "$R/runtime/build.sh" "$K/runtime/"
 for c in $CASES; do
-	cp "$R/runtime/tests/cases/$c.c" "$P/cases/"
-	python3 - "$R/runtime/tests/cases/$c.expected" "$P/cases" "$c" <<'PY'
+	cp "$R/runtime/tests/cases/$c.c" "$K/cases/"
+	python3 - "$R/runtime/tests/cases/$c.expected" "$K/cases" "$c" <<'PY'
 import re, sys
 src, out, name = sys.argv[1:4]
 text = open(src, encoding="utf-8").read()
@@ -75,7 +75,7 @@ with open("%s/%s.list" % (out, name), "w") as f:
 PY
 done
 
-cat > "$P/smoke.sh" <<'EOF'
+cat > "$K/smoke.sh" <<'EOF'
 #!/bin/sh
 # smoke.sh: light on-board checks of tinyrust's pieces (busybox sh), packed by
 # harness/board-smoke.sh. EMU= a command to run Arm programs with
@@ -161,12 +161,12 @@ done
 echo "time: $(( $(date +%s) - t0 )) s"
 [ $fail = 0 ] && echo "smoke: PASS" || { echo "smoke: FAIL"; exit 1; }
 EOF
-chmod +x "$P/smoke.sh"
-echo "board-smoke: packed $P"
+chmod +x "$K/smoke.sh"
+echo "board-smoke: packed $K"
 
 if [[ -n $run ]]; then
 	D=/mnt/sd/tinyrust-smoke
 	ssh "$host" "rm -rf $D && mkdir -p $D"
-	tar -C "$P" -cf - . | ssh "$host" "tar -xf - -C $D"
+	tar -C "$K" -cf - . | ssh "$host" "tar -xf - -C $D"
 	exec ssh "$host" "sh $D/smoke.sh"
 fi

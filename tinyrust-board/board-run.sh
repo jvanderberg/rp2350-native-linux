@@ -1,18 +1,19 @@
 #!/bin/sh
-# board-run.sh [--milestone M1] [NAME...]: the run-pass corpus on the board,
-# as /usr/libexec/atrans-tests/run-tests.sh runs its tests (plan section 8:
-# the board sees the real stack and memory limits, which qemu hides).
+# board-run.sh [--milestone M1] [NAME...]: tinyrust's run-pass corpus on the
+# board, as /usr/libexec/atrans-tests/run-tests.sh runs its tests (the board
+# sees the real stack and memory limits, which qemu hides).
 #
 # On the SD card (pack-board.sh makes the tree; copy it to the card):
-#   /mnt/sd/extras/tinyrust/tinyrust                       the board binary
+#   /mnt/sd/extras/tinyrust/tinyrust                  the board binary
 #   /mnt/sd/extras/tinyrust/tests/board-run.sh        this script
 #   /mnt/sd/extras/tinyrust/tests/run-pass/NAME.rs    with NAME.stdout, NAME.outcome
 # Each test is compiled with tinyrust (-Z time-passes: its pass times and peak
 # memory go to the log), run, and compared with the oracle's results as
-# compare.py compares them: stdout with floats as values, the status class
-# (0, 101, other) and the panic location. Prints PASS/FAIL/SKIP per test;
-# the last line is a summary. TINYRUST=path to another tinyrust; TINYRUST_TMP=scratch
-# (default /mnt/sd/.tinyrust-tmp, never /tmp: plan 4.1).
+# tinyrust's harness/compare.py compares them: stdout with floats as values,
+# the status class (0, 101, other) and the panic location. Prints
+# PASS/FAIL/SKIP per test; the last line is a summary. TINYRUST=path to
+# another tinyrust; TINYRUST_TMP=scratch (default /mnt/sd/.tinyrust-tmp,
+# never /tmp, a small RAM disk).
 D=$(cd "$(dirname "$0")" && pwd)
 TINYRUST=${TINYRUST:-$D/../tinyrust}
 TMPROOT=${TINYRUST_TMP:-/mnt/sd/.tinyrust-tmp}
@@ -91,9 +92,9 @@ for n in $names; do
 		continue
 	fi
 	echo "== $n: tinyrust" >> "$LOG"; cat "$T/cerr" >> "$LOG"
-	# as in-container.sh's run(): a fresh, empty cwd, argv[0] NAME (found
-	# on PATH), stdin from NAME.stdin (else /dev/null), "//@ run-args:"
-	# split at blanks (docs/m6-plan.md 3.5.6)
+	# as tinyrust's harness/in-container.sh runs a test: a fresh, empty cwd,
+	# argv[0] NAME (found on PATH), stdin from NAME.stdin (else /dev/null),
+	# "//@ run-args:" split at blanks
 	in=/dev/null; [ -f "$D/run-pass/$n.stdin" ] && in=$D/run-pass/$n.stdin
 	ra=$(sed -n 's,^//@ run-args: *,,p' "$src" | head -1)
 	rm -rf "$T/cwd"; mkdir "$T/cwd"

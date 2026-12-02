@@ -1,12 +1,12 @@
-//! tinyrust on the board: an ATRANS v3 program for native RP2350 Linux
+//! tinyrust on the board: an ATRANS v3 program for rp2350-native-linux
 //! (thumbv7m-none-eabi, link-arm.x), on raw system calls, as
-//! claude-remote/ is. Built by build.sh:
+//! claude-remote/ is:
 //!
-//!   cargo build --release --target thumbv7m-none-eabi --no-default-features --features board --bin tinyrust
+//!   cargo build --release --target thumbv7m-none-eabi --bin tinyrust
 //!
-//! It has no lowering v0 (`-Z regalloc=off` is a host option: Cargo.toml).
-//!
-//! Owner: the infra workstream (README.md).
+//! The compiler is the `tinyrust` crate (the submodule beside this one),
+//! with its `small` and `stack-limit` features; this crate gives it the
+//! board's system calls (arm.rs), allocator (heap.rs), entry and target.
 
 #![no_std]
 #![no_main]
@@ -15,6 +15,7 @@ extern crate alloc;
 
 mod arm;
 mod heap;
+mod target;
 
 use alloc::vec::Vec;
 use core::arch::global_asm;
@@ -88,6 +89,6 @@ extern "C" fn start(sp: *const usize) -> ! {
         }
     }
     let mut sys = arm::ArmSys { envp };
-    let st = driver::run(&mut sys, &args);
+    let st = driver::run(&mut sys, &target::TARGET, &args);
     arm::exit(st)
 }

@@ -1,4 +1,4 @@
-/* tinyrust as an ATRANS v3 program on native RP2350 Linux (docs/atrans.md), as
+/* tinyrust as an ATRANS v3 program on rp2350-native-linux (docs/atrans.md), as
  * claude-remote/link-arm.x: a static executable in two windows.
  *   data window 0x11000000: the stack (64 KiB: tinyrust used at most 44 KiB on
  *     any test program, armrun -atrans, and the parser's MAX_DEPTH keeps
@@ -10,6 +10,9 @@
  * (AT_PHDR then points into memory the program has, under qemu-user too). */
 OUTPUT_ARCH(arm)
 ENTRY(_start)
+/* tinyrust::sys::stack_check stops with an error (tinyrust_stack_full)
+ * when sp is below this: the stack's bottom plus a 12 KiB reserve */
+__tinyrust_stack_limit = 0x11003000;
 PHDRS {
   data PT_LOAD FILEHDR PHDRS FLAGS(6);
   text PT_LOAD FLAGS(5);

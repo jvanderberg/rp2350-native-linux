@@ -1,4 +1,4 @@
-# Every rustc of tinyrust's builds (board, host, tests) through rustc-remap.sh:
-# std's source paths as /rustc/COMMIT whether or not rust-src is installed.
+# Every rustc of this crate's builds through rustc-remap.sh: source paths in
+# panic locations independent of the checkout and of rust-src.
 [build]
 rustc-wrapper = "./rustc-remap.sh"
