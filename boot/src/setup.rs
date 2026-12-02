@@ -9,14 +9,19 @@
 //! countdown.
 //!
 //! Keys: up/down choose a line, left/right change its value, Enter opens a
-//! line's list (CPU speed, PSRAM chip select, SD card pins), edits its text
-//! (Wi-Fi pins and network, countdown) or runs the action, Esc cancels,
-//! Ctrl-L draws the screen again.
+//! line's list (CPU speed, PSRAM chip select, SD card pins, display, USB
+//! port), edits its text (Wi-Fi pins and network, HDMI pins, countdown) or
+//! runs the action, Esc cancels, Ctrl-L draws the screen again.
+//!
+//! The display's mode sets the CPU speed (`glass::mode`): choosing a mode
+//! sets it, and the CPU speed line can't change while the display is on.
 
 use core::fmt::Write as _;
 
-use crate::board::{self, CPU_PRESETS};
-use crate::config::{self, Config, CS_AUTO, SD_MISO, WL_CLK, WL_DIO};
+use crate::board::{self, CPU_PRESETS, Mhz};
+use crate::config::{self, Config, CS_AUTO, SD_MISO, USB_CONSOLE, USB_KEYBOARD, WL_CLK, WL_DIO};
+use glass::hstx::{DVI_SOCK, partner};
+use glass::mode::MODES;
 use crate::console::{self, Console};
 use crate::{boot, flash, io, pins, sd, wifi};
 use rp235x_hal as hal;
@@ -51,6 +56,9 @@ enum Row {
     Wifi(usize),
     Ssid,
     Pass,
+    Display,
+    HdmiPins,
+    Usb,
     Countdown,
     FindPsram,
     TestSd,
@@ -60,7 +68,7 @@ enum Row {
     Defaults,
 }
 
-const ROWS: [Row; 16] = [
+const ROWS: [Row; 19] = [
     Row::Cpu,
     Row::Psram,
     Row::Sd,
@@ -70,6 +78,9 @@ const ROWS: [Row; 16] = [
     Row::Wifi(3),
     Row::Ssid,
     Row::Pass,
+    Row::Display,
+    Row::HdmiPins,
+    Row::Usb,
     Row::Countdown,
     Row::FindPsram,
     Row::TestSd,
@@ -243,10 +254,9 @@ fn value(st: &State, row: Row, l: &mut Line) {
     let c = &st.cfg;
     match row {
         Row::Cpu => {
-            let p = &CPU_PRESETS[usize::from(c.cpu)];
-            let _ = write!(l, "{} MHz at {}.{:02} V", p.mhz, p.mv / 1000, p.mv % 1000 / 10);
-            if c.cpu == 0 {
-                let _ = write!(l, " (stock)");
+            cpu_text(l, usize::from(c.cpu));
+            if c.display != 0 {
+                let _ = write!(l, ", set by the display");
             }
         }
         Row::Psram => {
@@ -290,6 +300,15 @@ fn value(st: &State, row: Row, l: &mut Line) {
                 }
             }
         }
+        Row::Display => display_text(l, usize::from(c.display)),
+        Row::HdmiPins => {
+            let [ck, d0, d1, d2] = c.hdmi_pins();
+            let _ = write!(l, "CK+ GP{}, D0+ GP{}, D1+ GP{}, D2+ GP{}", ck, d0, d1, d2);
+            if c.hdmi_pins() == DVI_SOCK {
+                let _ = write!(l, " (DVI Sock)");
+            }
+        }
+        Row::Usb => usb_text(l, c.usb),
         Row::Countdown => {
             let _ = write!(l, "{} s", c.countdown);
             if c.countdown == 0 {
@@ -300,12 +319,40 @@ fn value(st: &State, row: Row, l: &mut Line) {
     }
 }
 
-// ---- the lists (CPU speed, PSRAM chip select, SD card pins) -----------------
+fn cpu_text(l: &mut Line, i: usize) {
+    let p = &CPU_PRESETS[i];
+    let _ = write!(l, "{} MHz at {}.{:02} V", Mhz(p.khz), p.mv / 1000, p.mv % 1000 / 10);
+    if i == 0 {
+        let _ = write!(l, " (stock)");
+    }
+}
+
+fn display_text(l: &mut Line, i: usize) {
+    match i.checked_sub(1).and_then(|m| MODES.get(m)) {
+        None => {
+            let _ = write!(l, "off");
+        }
+        Some(m) => {
+            let _ = write!(l, "HDMI {} (CPU {} MHz)", m.name, Mhz(m.cpu_khz));
+        }
+    }
+}
+
+fn usb_text(l: &mut Line, usb: u8) {
+    let _ = l.write_str(match usb {
+        USB_KEYBOARD => "keyboards under Linux (the console is the display)",
+        _ => "the console",
+    });
+}
+
+// ---- the lists (CPU speed, PSRAM chip select, SD card pins, display, USB) --
 
 /// How many choices a line's list has (0: the line has no list).
 fn choices(row: Row) -> usize {
     match row {
         Row::Cpu => CPU_PRESETS.len(),
+        Row::Display => 1 + MODES.len(),
+        Row::Usb => 2,
         Row::Psram => 1 + pins::CS1_PINS.iter().filter(|&&p| pins::exists(p)).count(),
         // a block of four pins in the SPI order (RX, CSn, SCK, TX), which
         // also picks the SPI: GP0-3 SPI0, GP4-7 SPI0, GP8-11 SPI1, ...
@@ -336,7 +383,9 @@ fn sd_group_name(l: &mut Line, g: usize) {
 /// The choice a line's value is now.
 fn chosen(c: &Config, row: Row) -> Option<usize> {
     match row {
-        Row::Cpu => Some(usize::from(c.cpu)),
+        Row::Cpu => board::ORDER.iter().position(|&p| p == c.cpu),
+        Row::Display => Some(usize::from(c.display)),
+        Row::Usb => Some(usize::from(c.usb)),
         Row::Psram => (0..choices(row)).find(|&i| psram_choice(i) == c.psram_cs),
         Row::Sd => sd_group(c),
         _ => None,
@@ -345,7 +394,17 @@ fn chosen(c: &Config, row: Row) -> Option<usize> {
 
 fn choose(c: &mut Config, row: Row, i: usize) {
     match row {
-        Row::Cpu => c.cpu = i as u8,
+        Row::Cpu => c.cpu = board::ORDER[i],
+        Row::Display => {
+            c.display = i as u8;
+            if let Some(p) = c.mode().and_then(|m| board::preset_for(m.cpu_khz)) {
+                c.cpu = p;
+            }
+            if c.display == 0 {
+                c.usb = USB_CONSOLE;
+            }
+        }
+        Row::Usb => c.usb = i as u8,
         Row::Psram => c.psram_cs = psram_choice(i),
         Row::Sd => {
             let base = (i * 4) as u8;
@@ -355,9 +414,12 @@ fn choose(c: &mut Config, row: Row, i: usize) {
     }
 }
 
-/// What else uses pin `p`: the PSRAM, the SD card or the radio (leaving out
-/// the line being chosen).
+/// What else uses pin `p`: the PSRAM, the SD card, the radio or the display
+/// (leaving out the line being chosen).
 fn pin_user(c: &Config, p: u8, except: Row) -> Option<&'static str> {
+    if except != Row::Display && c.display != 0 && c.hdmi_pins().iter().any(|&q| q == p || partner(q) == p) {
+        return Some("HDMI");
+    }
     if except != Row::Psram && c.psram_cs == p {
         return Some("PSRAM CS");
     }
@@ -370,12 +432,21 @@ fn pin_user(c: &Config, p: u8, except: Row) -> Option<&'static str> {
 fn choice_text(c: &Config, row: Row, i: usize, l: &mut Line) {
     match row {
         Row::Cpu => {
-            let p = &CPU_PRESETS[i];
-            let _ = write!(l, "{} MHz at {}.{:02} V", p.mhz, p.mv / 1000, p.mv % 1000 / 10);
-            if i == 0 {
-                let _ = write!(l, " (stock)");
+            let p = usize::from(board::ORDER[i]);
+            cpu_text(l, p);
+            if p >= board::TESTED {
+                let _ = write!(l, ", for HDMI");
             }
         }
+        Row::Display => {
+            display_text(l, i);
+            if i > 0
+                && let Some((p, u)) = c.hdmi_pins().iter().flat_map(|&q| [q, partner(q)]).find_map(|p| pin_user(c, p, row).map(|u| (p, u)))
+            {
+                let _ = write!(l, " (GP{} in use: {})", p, u);
+            }
+        }
+        Row::Usb => usb_text(l, i as u8),
         Row::Psram => match psram_choice(i) {
             CS_AUTO => {
                 let _ = write!(l, "find at boot");
@@ -406,6 +477,9 @@ fn label(row: Row) -> &'static str {
         Row::Wifi(i) => WIFI_LABELS[i],
         Row::Ssid => "Wi-Fi network",
         Row::Pass => "Wi-Fi passphrase",
+        Row::Display => "Display",
+        Row::HdmiPins => "HDMI pins",
+        Row::Usb => "USB port (Linux)",
         Row::Countdown => "Setup countdown",
         Row::FindPsram => "Find the PSRAM",
         Row::TestSd => "Test the SD card",
@@ -635,10 +709,19 @@ fn start_edit(st: &mut State, row: Row) {
             let _ = write!(l, "{}", st.cfg.countdown);
             put(l.as_bytes())
         }
+        Row::HdmiPins => {
+            let [a, b, c, d] = st.cfg.hdmi_pins();
+            let _ = write!(l, "{} {} {} {}", a, b, c, d);
+            put(l.as_bytes())
+        }
         _ => return,
     }
     st.edit = Some(e);
-    status(st, format_args!("Type, then Enter; Esc cancels."));
+    if row == Row::HdmiPins {
+        status(st, format_args!("The + pins of CK, D0, D1, D2 (GP12-19, one per pair), then Enter."));
+    } else {
+        status(st, format_args!("Type, then Enter; Esc cancels."));
+    }
 }
 
 fn finish_edit(st: &mut State) {
@@ -675,6 +758,28 @@ fn finish_edit(st: &mut State) {
                 return;
             };
             c.wifi[i] = p;
+        }
+        Row::HdmiPins => {
+            let mut pins = [0u8; 4];
+            let mut n = 0;
+            let words = core::str::from_utf8(text).unwrap_or("").split([' ', ',']).filter(|w| !w.is_empty());
+            for w in words {
+                let w = w.strip_prefix("GP").or_else(|| w.strip_prefix("gp")).unwrap_or(w);
+                match (w.parse::<u8>(), n < 4) {
+                    (Ok(p), true) => pins[n] = p,
+                    _ => n = 5,
+                }
+                n += 1;
+            }
+            if n != 4 {
+                status(st, format_args!("Four pins: CK+ D0+ D1+ D2+, e.g. 14 12 18 16."));
+                return;
+            }
+            if let Err(e) = glass::hstx::check_pins(pins) {
+                status(st, format_args!("{}.", e));
+                return;
+            }
+            c.hdmi = if pins == DVI_SOCK { [0; 4] } else { pins };
         }
         Row::Countdown => match num().filter(|&n| n <= config::COUNTDOWN_MAX) {
             Some(n) => c.countdown = n,
@@ -817,7 +922,7 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
         Why::Invalid => status(&mut st, format_args!("The board config in flash isn't valid: check it, then save.")),
         Why::FailedBoots(n) if hw.cpu != st.cfg.cpu => status(
             &mut st,
-            format_args!("{} failed boots in a row: running at {} MHz. Check the settings.", n, CPU_PRESETS[0].mhz),
+            format_args!("{} failed boots in a row: running at {} MHz. Check the settings.", n, Mhz(CPU_PRESETS[0].khz)),
         ),
         Why::FailedBoots(n) => status(&mut st, format_args!("{} boots in a row didn't reach Linux's init: check the settings.", n)),
         Why::Requested => status(&mut st, format_args!("Opened by 'reboot config'.")),
@@ -878,6 +983,11 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
             continue;
         }
         let before = st.sel;
+        if row == Row::Cpu && st.cfg.display != 0 && matches!(k, Key::Left | Key::Right | Key::Enter | Key::Char(b' ')) {
+            status(&mut st, format_args!("The display's mode sets the CPU speed: change the Display line."));
+            draw_status(&st);
+            continue;
+        }
         match k {
             Key::Up => st.sel = (st.sel + ROWS.len() - 1) % ROWS.len(),
             Key::Down => st.sel = (st.sel + 1) % ROWS.len(),
@@ -905,6 +1015,10 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
                 continue;
             }
             _ => continue,
+        }
+        if row == Row::Display {
+            draw(hw, &st);
+            continue;
         }
         draw_row(&st, before);
         draw_row(&st, st.sel);

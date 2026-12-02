@@ -15,7 +15,7 @@
  */
 #include "../lib/x11.h"
 
-#define PW 230                          /* panel size */
+static int PW = 230;                    /* panel size (narrower on a small screen) */
 #define PH 170
 #define GAP 10
 #define FX(i) ((x_fixed)(i) << 16)
@@ -70,6 +70,9 @@ static void text_panel(int x, int y)
 static void shapes_panel(int x, int y)
 {
     int cy = y + 95;
+    /* the ring halfway between the disc and the square, the square at the
+     * right (the panel is narrower on a small screen) */
+    int mid = (PW - 2) / 2 - 28, right = PW - 74;
     x_fixed wave[2 * 41];
 
     panel(x, y, "Smooth shapes");
@@ -77,14 +80,14 @@ static void shapes_panel(int x, int y)
     if (!render || !x_aa_fill_ellipse(FX(x + 16), FX(cy - 30), FX(56), FX(56), 255))
         x_fill_ellipse(x + 16, cy - 30, 56, 56);
     x_color(x_rgb(255, 196, 70));
-    if (!render || !x_aa_ellipse(FX(x + 86), FX(cy - 30), FX(56), FX(56), X_FX(3.5), 255))
-        x_ellipse(x + 86, cy - 30, 56, 56);
+    if (!render || !x_aa_ellipse(FX(x + mid), FX(cy - 30), FX(56), FX(56), X_FX(3.5), 255))
+        x_ellipse(x + mid, cy - 30, 56, 56);
     x_color(x_rgb(120, 220, 150));
-    if (!render || !x_aa_round_rect(FX(x + 156), FX(cy - 30), FX(58), FX(56), FX(12), 255))
-        x_fill_rect(x + 156, cy - 30, 58, 56);
+    if (!render || !x_aa_round_rect(FX(x + right), FX(cy - 30), FX(58), FX(56), FX(12), 255))
+        x_fill_rect(x + right, cy - 30, 58, 56);
     /* a wave, 2.5 pixels wide */
     for (int i = 0; i <= 40; i++) {
-        wave[2 * i] = FX(x + 16) + i * FX(198) / 40;
+        wave[2 * i] = FX(x + 16) + i * FX(PW - 32) / 40;
         wave[2 * i + 1] = FX(cy + 50) + (x_fixed)((long long)FX(12) * x_sin(i * 65536 / 20) >> 16);
     }
     x_color(c_text);
@@ -108,7 +111,7 @@ static void blend_panel(int x, int y)
     /* stripes, to see through */
     for (int i = 0; i < 6; i++) {
         x_color(i & 1 ? c_panel : x_rgb(70, 76, 92));
-        x_fill_rect(x + 150 + i * 12, y + 40, 12, 110);
+        x_fill_rect(x + PW - 80 + i * 12, y + 40, 12, 110);
     }
     for (int i = 0; i < 3; i++) {
         x_color(x_rgb(col[i][0], col[i][1], col[i][2]));
@@ -117,9 +120,9 @@ static void blend_panel(int x, int y)
             x_fill_ellipse(x + at[i][0] - 38, y + at[i][1] - 30, 76, 76);
     }
     x_color(x_rgb(255, 255, 255));
-    x_blend_rect(x + 142, y + 60, 80, 30, 90);
+    x_blend_rect(x + PW - 88, y + 60, 80, 30, 90);
     x_color(x_rgb(0, 0, 0));
-    x_blend_rect(x + 142, y + 100, 80, 30, 120);
+    x_blend_rect(x + PW - 88, y + 100, 80, 30, 120);
 }
 
 static void graph_panel(int x, int y, int t)
@@ -246,16 +249,49 @@ static int inside(int px, int py, int x, int y, int w, int h)
 static int pxof(int i) { return GAP + (i % 3) * (PW + GAP); }
 static int pyof(int i) { return GAP + (i / 3) * (PH + GAP); }
 
-static void draw(int sec, int t)
+/* The panels, by bit (0-5, left to right, top to bottom). */
+#define P_GRAPH (1 << 3)
+#define P_CLOCK (1 << 4)
+#define P_CONTROLS (1 << 5)
+#define ALL 0x3f
+
+/* Panels `which` (bits), each drawn in an off-screen canvas and copied on
+ * whole: on the board's glass display x11.h draws in the window itself
+ * (no back buffer), and a panel drawn there would flash as it is built.
+ * The background only for all of them. */
+static void draw(int sec, int t, int which)
 {
-    x_color(c_bg);
-    x_fill_rect(0, 0, x_width, x_height);
-    text_panel(pxof(0), pyof(0));
-    shapes_panel(pxof(1), pyof(1));
-    blend_panel(pxof(2), pyof(2));
-    graph_panel(pxof(3), pyof(3), t);
-    clock_panel(pxof(4), pyof(4), sec);
-    controls_panel(pxof(5), pyof(5));
+    static unsigned int canvas;
+    static int cw, chh;
+    int w = PW + 4, h = PH + 4;         /* and its shadow */
+
+    if (canvas == 0 || cw != w || chh != h) {
+        x_free_canvas(canvas);
+        canvas = x_canvas(w, h);
+        cw = w;
+        chh = h;
+    }
+    if (which == ALL) {
+        x_color(c_bg);
+        x_fill_rect(0, 0, x_width, x_height);
+    }
+    for (int i = 0; i < 6; i++) {
+        if (!(which & 1 << i))
+            continue;
+        x_target(canvas);
+        x_color(c_bg);
+        x_fill_rect(0, 0, w, h);
+        switch (i) {
+        case 0: text_panel(0, 0); break;
+        case 1: shapes_panel(0, 0); break;
+        case 2: blend_panel(0, 0); break;
+        case 3: graph_panel(0, 0, t); break;
+        case 4: clock_panel(0, 0, sec); break;
+        default: controls_panel(0, 0); break;
+        }
+        x_target(0);
+        x_blit(canvas, 0, 0, w, h, pxof(i), pyof(i));
+    }
     x_present();
 }
 
@@ -277,7 +313,7 @@ static void add_text(const char *s, int n)
 
 int main(int argc, char **argv)
 {
-    int t = 0, last = -1, dirty = 1;
+    int t = 0, last = -1, dirty = ALL;
 
     if (x_open(argc > 1 ? argv[1] : NULL) < 0)
         return 1;
@@ -287,6 +323,14 @@ int main(int argc, char **argv)
     c_dim = x_rgb(128, 136, 152);
     c_accent = x_rgb(70, 140, 240);
     x_background(c_bg);
+    {
+        /* three panels across on the screen: narrower on a 640-wide one */
+        int sw, sh;
+
+        x_screen_size(&sw, &sh);
+        if (sw > 0 && 3 * PW + 4 * GAP > sw)
+            PW = (sw - 4 * GAP) / 3;
+    }
     x_window("xgallery", 3 * PW + 4 * GAP, 2 * PH + 3 * GAP);
     render = x_has_render();
     f_small = x_font_ttf("DejaVuSans.ttf", 11);
@@ -311,7 +355,7 @@ int main(int argc, char **argv)
             case XE_CLOSE:
                 return 0;
             case XE_RESIZE:
-                dirty = 1;
+                dirty = ALL;
                 break;
             case XE_MOTION: {
                 int h = inside(e.x, e.y, bx, by, PW - 28, 34) ? 1
@@ -320,7 +364,7 @@ int main(int argc, char **argv)
                 if (h != hover) {
                     hover = h;
                     x_cursor(h == 1 ? X_CURSOR_HAND : h == 2 ? X_CURSOR_TEXT : X_CURSOR_DEFAULT);
-                    dirty = 1;
+                    dirty |= P_CONTROLS;
                 }
                 break;
             }
@@ -331,11 +375,11 @@ int main(int argc, char **argv)
                     focus = inside(e.x, e.y, fx, fy, PW - 28, 30);
                 if (e.button == 2 && inside(e.x, e.y, fx, fy, PW - 28, 30))
                     x_request_paste();
-                dirty = 1;
+                dirty |= P_CONTROLS;
                 break;
             case XE_PASTE:
                 add_text(e.text, e.len);
-                dirty = 1;
+                dirty |= P_CONTROLS;
                 break;
             case XE_KEY_DOWN:
                 if (!focus) {
@@ -363,7 +407,7 @@ int main(int argc, char **argv)
                     }
                     add_text(u, n);
                 }
-                dirty = 1;
+                dirty |= P_CONTROLS;
                 break;
             }
         }
@@ -371,10 +415,10 @@ int main(int argc, char **argv)
         sec = (int)(ts.tv_sec % 43200);
         if (sec != last) {
             last = sec;
-            dirty = 1;
+            dirty |= P_GRAPH | P_CLOCK;
         }
         if (dirty) {
-            draw(sec, t++);
+            draw(sec, t++, dirty);
             x_sync();
             dirty = 0;
         }

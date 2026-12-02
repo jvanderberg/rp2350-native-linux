@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT
+//! The keyboard as X sees it: keycodes are Linux evdev codes plus 8, as
+//! Xorg's, with a US layout of keysyms (unshifted, shifted). The front end
+//! reports physical keys, so Option (Alt) and Command (Super) combine with
+//! the key under the finger, as a terminal wants.
+
+
+pub const SYMS_PER_CODE: usize = 2;
+
+/// evdev code, unshifted keysym, shifted keysym
+const KEYS: &[(u8, u32, u32)] = &[
+    (1, 0xff1b, 0xff1b),
+    (2, b'1' as u32, b'!' as u32),
+    (3, b'2' as u32, b'@' as u32),
+    (4, b'3' as u32, b'#' as u32),
+    (5, b'4' as u32, b'$' as u32),
+    (6, b'5' as u32, b'%' as u32),
+    (7, b'6' as u32, b'^' as u32),
+    (8, b'7' as u32, b'&' as u32),
+    (9, b'8' as u32, b'*' as u32),
+    (10, b'9' as u32, b'(' as u32),
+    (11, b'0' as u32, b')' as u32),
+    (12, b'-' as u32, b'_' as u32),
+    (13, b'=' as u32, b'+' as u32),
+    (14, 0xff08, 0xff08),
+    (15, 0xff09, 0xfe20),
+    (16, b'q' as u32, b'Q' as u32),
+    (17, b'w' as u32, b'W' as u32),
+    (18, b'e' as u32, b'E' as u32),
+    (19, b'r' as u32, b'R' as u32),
+    (20, b't' as u32, b'T' as u32),
+    (21, b'y' as u32, b'Y' as u32),
+    (22, b'u' as u32, b'U' as u32),
+    (23, b'i' as u32, b'I' as u32),
+    (24, b'o' as u32, b'O' as u32),
+    (25, b'p' as u32, b'P' as u32),
+    (26, b'[' as u32, b'{' as u32),
+    (27, b']' as u32, b'}' as u32),
+    (28, 0xff0d, 0xff0d),
+    (29, 0xffe3, 0xffe3),
+    (30, b'a' as u32, b'A' as u32),
+    (31, b's' as u32, b'S' as u32),
+    (32, b'd' as u32, b'D' as u32),
+    (33, b'f' as u32, b'F' as u32),
+    (34, b'g' as u32, b'G' as u32),
+    (35, b'h' as u32, b'H' as u32),
+    (36, b'j' as u32, b'J' as u32),
+    (37, b'k' as u32, b'K' as u32),
+    (38, b'l' as u32, b'L' as u32),
+    (39, b';' as u32, b':' as u32),
+    (40, b'\'' as u32, b'"' as u32),
+    (41, b'`' as u32, b'~' as u32),
+    (42, 0xffe1, 0xffe1),
+    (43, b'\\' as u32, b'|' as u32),
+    (44, b'z' as u32, b'Z' as u32),
+    (45, b'x' as u32, b'X' as u32),
+    (46, b'c' as u32, b'C' as u32),
+    (47, b'v' as u32, b'V' as u32),
+    (48, b'b' as u32, b'B' as u32),
+    (49, b'n' as u32, b'N' as u32),
+    (50, b'm' as u32, b'M' as u32),
+    (51, b',' as u32, b'<' as u32),
+    (52, b'.' as u32, b'>' as u32),
+    (53, b'/' as u32, b'?' as u32),
+    (54, 0xffe2, 0xffe2),
+    (55, b'*' as u32, b'*' as u32),
+    (56, 0xffe9, 0xffe7),
+    (57, b' ' as u32, b' ' as u32),
+    (58, 0xffe5, 0xffe5),
+    (59, 0xffbe, 0xffbe),
+    (60, 0xffbf, 0xffbf),
+    (61, 0xffc0, 0xffc0),
+    (62, 0xffc1, 0xffc1),
+    (63, 0xffc2, 0xffc2),
+    (64, 0xffc3, 0xffc3),
+    (65, 0xffc4, 0xffc4),
+    (66, 0xffc5, 0xffc5),
+    (67, 0xffc6, 0xffc6),
+    (68, 0xffc7, 0xffc7),
+    (69, 0xff7f, 0xff7f),
+    (70, 0xff14, 0xff14),
+    // the keypad as plain characters: a Mac's keypad has no navigation keys
+    (71, b'7' as u32, b'7' as u32),
+    (72, b'8' as u32, b'8' as u32),
+    (73, b'9' as u32, b'9' as u32),
+    (74, b'-' as u32, b'-' as u32),
+    (75, b'4' as u32, b'4' as u32),
+    (76, b'5' as u32, b'5' as u32),
+    (77, b'6' as u32, b'6' as u32),
+    (78, b'+' as u32, b'+' as u32),
+    (79, b'1' as u32, b'1' as u32),
+    (80, b'2' as u32, b'2' as u32),
+    (81, b'3' as u32, b'3' as u32),
+    (82, b'0' as u32, b'0' as u32),
+    (83, b'.' as u32, b'.' as u32),
+    (86, b'<' as u32, b'>' as u32),
+    (87, 0xffc8, 0xffc8),
+    (88, 0xffc9, 0xffc9),
+    (96, 0xff8d, 0xff8d),
+    (97, 0xffe4, 0xffe4),
+    (98, b'/' as u32, b'/' as u32),
+    (99, 0xff61, 0xff61),
+    (100, 0xffea, 0xffe8),
+    (102, 0xff50, 0xff50),
+    (103, 0xff52, 0xff52),
+    (104, 0xff55, 0xff55),
+    (105, 0xff51, 0xff51),
+    (106, 0xff53, 0xff53),
+    (107, 0xff57, 0xff57),
+    (108, 0xff54, 0xff54),
+    (109, 0xff56, 0xff56),
+    (110, 0xff63, 0xff63),
+    (111, 0xffff, 0xffff),
+    (117, b'=' as u32, b'=' as u32),
+    (119, 0xff13, 0xff13),
+    (125, 0xffeb, 0xffeb),
+    (126, 0xffec, 0xffec),
+    (127, 0xff67, 0xff67),
+    (183, 0xffca, 0xffca),
+    (184, 0xffcb, 0xffcb),
+    (185, 0xffcc, 0xffcc),
+    (186, 0xffcd, 0xffcd),
+];
+
+pub fn keysyms(keycode: u8) -> [u32; 2] {
+    let ev = keycode.wrapping_sub(8);
+    KEYS.iter().find(|k| k.0 == ev && keycode >= 8).map_or([0, 0], |k| [k.1, k.2])
+}
+
+/// GetModifierMapping: two keycodes for each of Shift, Lock, Control,
+/// Mod1 (Alt, Option), Mod2 (Num Lock), Mod3, Mod4 (Super, Command), Mod5.
+pub fn modifier_map() -> [u8; 16] {
+    let k = |e: u8| e + 8;
+    [k(42), k(54), k(58), 0, k(29), k(97), k(56), k(100), k(69), 0, 0, 0, k(125), k(126), 0, 0]
+}
+
+/// The keycode that types keysym sym, and whether it needs Shift.
+pub fn for_keysym(sym: u32) -> Option<(u8, bool)> {
+    for k in KEYS {
+        if k.1 == sym {
+            return Some((k.0 + 8, false));
+        }
+        if k.2 == sym {
+            return Some((k.0 + 8, true));
+        }
+    }
+    None
+}
+

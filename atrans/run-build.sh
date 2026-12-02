@@ -29,6 +29,8 @@ if [[ $stage == all || $stage == extras ]]; then
   # unstripped for check-atrans.py (install-root.sh strips it)
   (cd ../claude-remote && CARGO_PROFILE_RELEASE_STRIP=false cargo build --release --locked --target thumbv7m-none-eabi \
     --target-dir ../out/atrans-cargo)
+  # the board's X server (xserver/, Rust with std), installed by build-extras.sh
+  ../xserver/build.sh board
 fi
 mkdir -p ../out
 docker build -q -t $BUILD_IMAGE ../docker >/dev/null

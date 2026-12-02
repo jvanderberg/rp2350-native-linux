@@ -15,12 +15,22 @@
 //! - `status = "disabled"` on a Linux peripheral whose pins (or SPI block)
 //!   core 1 has (`LINUX_PERIPHERALS`), and on the ADC of an RP2350A, whose
 //!   ADC is on other pins.
+//! - With the HDMI display on (`Want`): `status = "okay"` on the display
+//!   node (and on the keyboard node if the USB port takes keyboards), the
+//!   `sram-text` MTD without the display area (`glass::area`, 172 KiB up
+//!   to the I/O area): its `reg` only what is below the area, at least
+//!   `SRAM_TEXT_MIN` (it stays, so the MTDs keep their numbers: the root is
+//!   mtdblock1), and the consoles in `/chosen/bootargs`: the display
+//!   (`tty0`) as well as the USB console (`ttyRC0`), the one Linux's
+//!   /dev/console is last: the display if the USB port takes keyboards. A
+//!   kernel that leaves less than that much SRAM is no display.
 //!
 //! `/chosen/rp2350,boot-watchdog` says the kernel feeds the watchdog the
 //! stub starts (linux/mach-rp2350/board.c); `Patched::watchdog` reports it.
 
 use crate::config::Config;
 use crate::pins;
+use glass::area;
 use core::ptr::read_volatile;
 
 const FDT_MAGIC: u32 = 0xd00d_feed;
@@ -75,7 +85,30 @@ pub struct Patched {
     pub watchdog: bool,
     /// Linux peripherals turned off, as a bit per `LINUX_PERIPHERALS` entry.
     pub disabled: u8,
+    /// The display (and the keyboards) are Linux's: the tree has them.
+    pub display: bool,
+    pub keyboard: bool,
 }
+
+/// What the stub wants Linux to have of the display.
+#[derive(Clone, Copy)]
+pub struct Want {
+    /// The display runs (its mode matches the CPU speed).
+    pub display: bool,
+    /// The USB port takes keyboards (only with the display).
+    pub keyboard: bool,
+}
+
+const DISPLAY_NODE: &[u8] = b"display@2003d000";
+const KEYBOARD_NODE: &[u8] = b"keyboard@20068140";
+const SRAM_TEXT_NODE: &[u8] = b"sram-text@0";
+/// What `sram-text` keeps at least, with the display area out of it: the
+/// MTD has to stay (the kernel's root is mtdblock1).
+const SRAM_TEXT_MIN: u32 = 4096;
+/// The console the tree's bootargs have, and what it becomes.
+const CONSOLE: &[u8] = b"console=ttyRC0";
+const CONSOLES_DISPLAY: &[u8] = b"console=tty0 console=ttyRC0";
+const CONSOLES_KEYBOARD: &[u8] = b"console=ttyRC0 console=tty0";
 
 /// What Linux is told about each GPIO.
 struct PinPlan {
@@ -140,10 +173,10 @@ fn sub(b: &[u8], at: usize, len: usize) -> Option<&[u8]> {
 /// to the top `RESERVE` bytes of the kernel's RAM (`ram` bytes at
 /// 0x11400000, mapped and writable). Falls back to the tree in flash,
 /// unchanged, if it isn't one or the copy would not fit.
-pub fn patch(dtb: u32, c: &Config, psram_cs: u8, ram: u32, sys_hz: u32) -> Patched {
+pub fn patch(dtb: u32, c: &Config, psram_cs: u8, ram: u32, sys_hz: u32, want: Want) -> Patched {
     let mem_size = ram - RESERVE;
     let dest = 0x1140_0000 + mem_size;
-    let fallback = Patched { addr: dtb, watchdog: false, disabled: 0 };
+    let fallback = Patched { addr: dtb, watchdog: false, disabled: 0, display: false, keyboard: false };
     // SAFETY: the tree in flash (XIP), read only; its size from its header.
     let rd = |at: usize| unsafe { u32::from_be(read_volatile((dtb as usize + at) as *const u32)) };
     if rd(0) != FDT_MAGIC {
@@ -158,16 +191,71 @@ pub fn patch(dtb: u32, c: &Config, psram_cs: u8, ram: u32, sys_hz: u32) -> Patch
     // SAFETY: the top of the kernel's RAM (PSRAM, mapped by ATRANS5/6),
     // which nothing else uses; Linux is told it isn't RAM.
     let out = unsafe { core::slice::from_raw_parts_mut(dest as *mut u8, RESERVE as usize) };
-    match build(src, out, c, psram_cs, mem_size, sys_hz) {
-        Some((watchdog, disabled)) => Patched { addr: dest, watchdog, disabled },
+    match build(src, out, c, psram_cs, mem_size, sys_hz, want) {
+        Some(b) => Patched { addr: dest, watchdog: b.watchdog, disabled: b.disabled, display: b.display, keyboard: b.keyboard },
         None => fallback,
     }
 }
 
+pub struct Built {
+    pub watchdog: bool,
+    pub disabled: u8,
+    pub display: bool,
+    pub keyboard: bool,
+}
+
+/// The value of property `name` of the node named `node` (at any depth).
+fn find_prop<'a>(src: &'a [u8], off_struct: usize, size_struct: usize, strings: &[u8], node: &[u8], name: &[u8]) -> Option<&'a [u8]> {
+    let name_at = |off: usize| -> &[u8] {
+        let s = strings.get(off..).unwrap_or(b"");
+        &s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())]
+    };
+    let end = off_struct + size_struct;
+    let mut i = off_struct;
+    let mut cur: &[u8] = b"";
+    while i < end {
+        match be(src, i)? {
+            FDT_BEGIN_NODE => {
+                let s = src.get(i + 4..end)?;
+                let n = s.iter().position(|&b| b == 0)?;
+                cur = &s[..n];
+                i += 4 + (n + 1).next_multiple_of(4);
+            }
+            FDT_PROP => {
+                let vlen = be(src, i + 4)? as usize;
+                let value = sub(src, i + 12, vlen)?;
+                if cur == node && name_at(be(src, i + 8)? as usize) == name {
+                    return Some(value);
+                }
+                i += 12 + vlen.next_multiple_of(4);
+            }
+            // a node's end: its properties are all before its children
+            FDT_END_NODE => {
+                cur = b"";
+                i += 4;
+            }
+            FDT_NOP => i += 4,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// `sram-text`'s reg with the display area out of its top, if it has room.
+fn sram_text_less_display(reg: &[u8]) -> Option<(u32, u32)> {
+    if reg.len() != 8 {
+        return None;
+    }
+    let base = u32::from_be_bytes([reg[0], reg[1], reg[2], reg[3]]);
+    let size = u32::from_be_bytes([reg[4], reg[5], reg[6], reg[7]]);
+    (base.checked_add(size)? == area::BASE + area::SIZE && size >= area::SIZE + SRAM_TEXT_MIN).then_some((base, size - area::SIZE))
+}
+
 /// The rewrite itself: `src` (a whole tree) into `out`. Returns whether
-/// /chosen asks for the boot watchdog and what was disabled, or None if
-/// `src` isn't a tree this understands or `out` is too small.
-pub fn build(src: &[u8], out: &mut [u8], c: &Config, psram_cs: u8, mem_size: u32, sys_hz: u32) -> Option<(bool, u8)> {
+/// /chosen asks for the boot watchdog, what was disabled and whether the
+/// display is in, or None if `src` isn't a tree this understands or `out`
+/// is too small.
+pub fn build(src: &[u8], out: &mut [u8], c: &Config, psram_cs: u8, mem_size: u32, sys_hz: u32, want: Want) -> Option<Built> {
     let (disabled, pp) = plan(c, psram_cs);
     // every offset and size is checked: a bad tree is None (the stub then
     // passes the one in flash as it is), never a panic
@@ -184,6 +272,17 @@ pub fn build(src: &[u8], out: &mut [u8], c: &Config, psram_cs: u8, mem_size: u32
         let s = strings.get(off..).unwrap_or(b"");
         &s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())]
     };
+    // the display: its node and room for its area in sram-text
+    let has_node = find_prop(src, off_struct, size_struct, strings, DISPLAY_NODE, b"status").is_some();
+    let sram_text = if want.display && has_node {
+        find_prop(src, off_struct, size_struct, strings, SRAM_TEXT_NODE, b"reg").and_then(sram_text_less_display)
+    } else {
+        None
+    };
+    let display = sram_text.is_some();
+    let keyboard = display
+        && want.keyboard
+        && find_prop(src, off_struct, size_struct, strings, KEYBOARD_NODE, b"status").is_some();
 
     let mut w = Writer { buf: out, len: 0, ok: true };
     w.bytes(header);
@@ -280,6 +379,26 @@ pub fn build(src: &[u8], out: &mut [u8], c: &Config, psram_cs: u8, mem_size: u32
                     {
                         prop(&mut |w| w.bytes(b"disabled\0"))
                     }
+                    (DISPLAY_NODE, b"status") if display => prop(&mut |w| w.bytes(b"okay\0")),
+                    (KEYBOARD_NODE, b"status") if keyboard => prop(&mut |w| w.bytes(b"okay\0")),
+                    (SRAM_TEXT_NODE, b"reg") if let Some((base, size)) = sram_text => prop(&mut |w| {
+                        w.u32(base);
+                        w.u32(size);
+                    }),
+                    (b"chosen", b"bootargs") if display => prop(&mut |w| {
+                        let text = value.strip_suffix(b"\0").unwrap_or(value);
+                        for (k, word) in text.split(|&b| b == b' ').enumerate() {
+                            if k > 0 {
+                                w.bytes(b" ");
+                            }
+                            w.bytes(match word {
+                                CONSOLE if keyboard => CONSOLES_KEYBOARD,
+                                CONSOLE => CONSOLES_DISPLAY,
+                                _ => word,
+                            });
+                        }
+                        w.bytes(b"\0");
+                    }),
                     _ => prop(&mut |w| w.bytes(value)),
                 }
                 i += 12 + vlen.next_multiple_of(4);
@@ -304,7 +423,7 @@ pub fn build(src: &[u8], out: &mut [u8], c: &Config, psram_cs: u8, mem_size: u32
     w.set_u32(12, strings_out as u32);
     w.set_u32(16, rsv_out as u32);
     w.set_u32(36, struct_len as u32);
-    Some((watchdog, disabled))
+    Some(Built { watchdog, disabled, display, keyboard })
 }
 
 /// Appends to the output buffer; `ok` drops if anything didn't fit.

@@ -33,7 +33,8 @@ an idle process to SD and restore it to a different spot in RAM.
 ## Hardware
 
 Check the memory and peripheral wiring before flashing. Setup lets you
-select the CPU clock (150–348 MHz) and assign pins to match your board.
+select the CPU clock (150–348 MHz; the HDMI display runs at 336 MHz) and
+assign pins to match your board.
 
 | Component | Requirement or default wiring |
 |---|---|
@@ -41,7 +42,8 @@ select the CPU clock (150–348 MHz) and assign pins to match your board.
 | External RAM | 8 MiB APS6404L PSRAM on QMI CS1. Chip select can be GP0, GP8, GP19 or GP47. |
 | Wi-Fi | CYW43439 (RM2) on PIO0. Defaults follow the Pico 2 W wiring, with WL_ON on GP23, data/IRQ on GP24, CS on GP25 and clock on GP29. |
 | microSD | SPI0 or SPI1. The default is SPI1 with MISO on GP8, CS on GP9, SCK on GP10 and MOSI on GP11. |
-| USB | Connection to a host for flashing and the serial console |
+| USB | Connection to a host for flashing and the serial console, or (optional) USB keyboards for the HDMI display |
+| HDMI (optional; keyboards untested) | A DVI/HDMI connector on GP12–19, as on the DVI Sock: a text console with USB keyboards. [HDMI display and USB keyboards](docs/display.md) |
 
 Core 1 owns the configured peripheral pins, PIO0 and the SD card’s SPI
 controller. The remaining pins are available to Linux. [Board setup and I/O](docs/boot-and-io.md)
@@ -204,7 +206,9 @@ The project's own code is MIT ([LICENSE](LICENSE)), with these exceptions:
   Each file says where it came from, with its copyright and an SPDX line,
   and the license texts are next to it:
   - `boot/`: the cyw43-pio port in `wifi.rs`
-    ([boot/LICENSE-cyw43-pio](boot/LICENSE-cyw43-pio)), rp-hal's `memory.x`
+    ([boot/LICENSE-cyw43-pio](boot/LICENSE-cyw43-pio)), the patched copy of
+    embassy's cyw43 crate in `boot/cyw43`
+    ([boot/cyw43/LICENSE-MIT](boot/cyw43/LICENSE-MIT)), rp-hal's `memory.x`
     ([boot/LICENSE-rp-hal](boot/LICENSE-rp-hal)), the pico-sdk's
     `vreg_set_voltage` in `board.rs`
     ([boot/LICENSE-BSD-3-Clause](boot/LICENSE-BSD-3-Clause)). `board.rs`'s

@@ -74,11 +74,33 @@ CONFIG_SIGNALFD=y
 CONFIG_FILE_LOCKING=y
 CONFIG_INOTIFY_USER=y
 CONFIG_SYSVIPC=y
-# No keyboard, mouse or display
-# CONFIG_VT is not set
-# CONFIG_INPUT is not set
+# The HDMI display and USB keyboards, both through core 1 (setup turns them
+# on; docs/display.md): a VT console (rp2350-glass.c) with the
+# compiled-in fonts it can use, and two input devices, the keyboards and
+# the mice (rp2350-kbd.c). evdev for the mice (glassterm reads them; the
+# VT's keyboard handler takes the keys). No other keyboard, mouse, serio or
+# HID drivers, no framebuffer.
+CONFIG_VT=y
+CONFIG_CONSOLE_TRANSLATIONS=y
+CONFIG_VT_CONSOLE=y
+# CONFIG_VT_HW_CONSOLE_BINDING is not set
+CONFIG_INPUT=y
+# CONFIG_INPUT_KEYBOARD is not set
+# CONFIG_INPUT_MOUSE is not set
+# CONFIG_INPUT_MOUSEDEV is not set
+CONFIG_INPUT_EVDEV=y
 # CONFIG_SERIO is not set
 # CONFIG_HID_SUPPORT is not set
+CONFIG_RP2350_GLASS=y
+CONFIG_RP2350_KBD=y
+CONFIG_FONTS=y
+CONFIG_FONT_8x8=y
+CONFIG_FONT_8x16=y
+CONFIG_FONT_6x10=y
+CONFIG_FONT_7x14=y
+CONFIG_FONT_10x18=y
+CONFIG_FONT_SUN12x22=y
+CONFIG_FONT_TER16x32=y
 # size: stack variables not zeroed at every function entry (smaller text),
 # the small CRC32 tables (jffs2 checks every node with it)
 CONFIG_INIT_STACK_NONE=y

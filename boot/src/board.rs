@@ -35,10 +35,10 @@ use rp235x_hal as hal;
 pub const XTAL_HZ: u32 = 12_000_000;
 
 /// A CPU speed: the core voltage and the system PLL (12 MHz crystal x
-/// `vco_mhz / 12`, then / `pd1` / `pd2`). clk_sys = clk_peri = `mhz`.
+/// `vco_mhz / 12`, then / `pd1` / `pd2`). clk_sys = clk_peri = `khz`.
 #[derive(Clone, Copy)]
 pub struct CpuPreset {
-    pub mhz: u32,
+    pub khz: u32,
     /// POWMAN VREG VSEL: 0.55 V + 0.05 V per step (0b01011 = 1.10 V, the
     /// chip's default; at most 0b01111 = 1.30 V without unlocking more)
     pub vsel: u32,
@@ -48,26 +48,67 @@ pub struct CpuPreset {
     pub pd2: u8,
 }
 
-/// The CPU speeds setup offers: the chip's stock 150 MHz first, up to the
-/// 348 MHz this board has run at since bring-up (exact 350 is not reachable
-/// from a 12 MHz crystal). Each one is tested on the board
-/// (docs/boot-and-io.md, "CPU speed").
-pub const CPU_PRESETS: [CpuPreset; 5] = [
-    CpuPreset { mhz: 150, vsel: 0b01011, mv: 1100, vco_mhz: 1500, pd1: 5, pd2: 2 },
-    CpuPreset { mhz: 200, vsel: 0b01011, mv: 1100, vco_mhz: 1200, pd1: 6, pd2: 1 },
-    CpuPreset { mhz: 250, vsel: 0b01100, mv: 1150, vco_mhz: 1500, pd1: 6, pd2: 1 },
-    CpuPreset { mhz: 300, vsel: 0b01100, mv: 1150, vco_mhz: 1500, pd1: 5, pd2: 1 },
-    CpuPreset { mhz: 348, vsel: 0b01101, mv: 1200, vco_mhz: 1044, pd1: 3, pd2: 1 },
+/// The CPU speeds setup offers, by the index the board config keeps (new
+/// ones go at the end; `ORDER` sorts them for setup). The first five, the
+/// chip's stock 150 MHz up to the 348 MHz this board has run at since
+/// bring-up (exact 350 is not reachable from a 12 MHz crystal), are tested
+/// on the board (docs/boot-and-io.md, "CPU speed"). The last is the HDMI
+/// display's (glass::mode::MODES), five times its pixel clocks.
+pub const CPU_PRESETS: [CpuPreset; 6] = [
+    CpuPreset { khz: 150_000, vsel: 0b01011, mv: 1100, vco_mhz: 1500, pd1: 5, pd2: 2 },
+    CpuPreset { khz: 200_000, vsel: 0b01011, mv: 1100, vco_mhz: 1200, pd1: 6, pd2: 1 },
+    CpuPreset { khz: 250_000, vsel: 0b01100, mv: 1150, vco_mhz: 1500, pd1: 6, pd2: 1 },
+    CpuPreset { khz: 300_000, vsel: 0b01100, mv: 1150, vco_mhz: 1500, pd1: 5, pd2: 1 },
+    CpuPreset { khz: 348_000, vsel: 0b01101, mv: 1200, vco_mhz: 1044, pd1: 3, pd2: 1 },
+    CpuPreset { khz: 336_000, vsel: 0b01101, mv: 1200, vco_mhz: 1344, pd1: 4, pd2: 1 },
 ];
+/// `CPU_PRESETS` indices, slowest first.
+pub const ORDER: [u8; 6] = [0, 1, 2, 3, 5, 4];
+/// Presets tested on the board (the rest are offered for the display's modes).
+pub const TESTED: usize = 5;
 const _: () = {
     let mut i = 0;
     while i < CPU_PRESETS.len() {
         let p = CPU_PRESETS[i];
-        assert!(p.vco_mhz.is_multiple_of(12) && p.vco_mhz / p.pd1 as u32 / p.pd2 as u32 == p.mhz);
+        assert!(p.vco_mhz.is_multiple_of(12) && p.vco_mhz * 1000 / p.pd1 as u32 / p.pd2 as u32 == p.khz);
         assert!(p.vco_mhz >= 750 && p.vco_mhz <= 1600 && p.pd1 >= p.pd2 && p.vsel <= 0b01111);
+        assert!(p.mv == 550 + 50 * p.vsel);
+        if i > 0 {
+            assert!(CPU_PRESETS[ORDER[i] as usize].khz > CPU_PRESETS[ORDER[i - 1] as usize].khz);
+        }
         i += 1;
     }
+    // every display mode has its speed here
+    let mut m = 0;
+    while m < glass::mode::MODES.len() {
+        assert!(preset_for(glass::mode::MODES[m].cpu_khz).is_some());
+        m += 1;
+    }
 };
+
+/// The preset that runs at `khz`.
+pub const fn preset_for(khz: u32) -> Option<u8> {
+    let mut i = 0;
+    while i < CPU_PRESETS.len() {
+        if CPU_PRESETS[i].khz == khz {
+            return Some(i as u8);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A speed in MHz as setup shows it: "283.2", "348".
+pub struct Mhz(pub u32);
+impl core::fmt::Display for Mhz {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(f, "{}", self.0 / 1000)?;
+        if !self.0.is_multiple_of(1000) {
+            write!(f, ".{}", self.0 % 1000 / 100)?;
+        }
+        Ok(())
+    }
+}
 
 /// The flash's and the PSRAM's SCK: clk_sys over the smallest divider that
 /// gives at most 116 MHz (the PSRAM is specified to 109 MHz; it and the
@@ -317,7 +358,7 @@ pub fn init_clocks(
         setup_pll_blocking(pll_usb, xosc.operating_frequency(), PLL_USB_48MHZ, &mut clocks, resets)
             .unwrap();
     clocks.init_default(&xosc, &pll_sys, &pll_usb).unwrap();
-    flash_timing(m0_timing_fast(cpu.mhz * 1_000_000));
+    flash_timing(m0_timing_fast(cpu.khz * 1000));
     clocks
 }
 

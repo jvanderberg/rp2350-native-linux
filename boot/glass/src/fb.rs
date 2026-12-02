@@ -1,0 +1,471 @@
+//! The framebuffer: what the display shows while a program that has the
+//! screen (an X server) says so (`area::OWNER_FB`), in place of text.
+//!
+//! - **Formats.** 640x480 or 320x200 pixels, of 4 bits (16 colours) or 2
+//!   (4), from a palette of 16 RGB565 colours (`area::PALETTE_OFF`; 2-bit
+//!   pixels use its first four). Rows are `Format::stride` bytes, from
+//!   `area::FB`; a byte's leftmost pixel is in its top bits.
+//! - **On the screen.** 640 pixels wide, in the middle of the mode's
+//!   width; 320x200 is doubled both ways, to 640x400. Lines above and below
+//!   are black. So 320x200 in 640x480 never changes the signal.
+//! - **Lines.** The DMA list (`build_active`) sends the borders as copies
+//!   of one black line (`black_line`, through a read ring) and the picture
+//!   in blocks of `BLOCK_LINES` lines from two buffers (`area::LINES`), the
+//!   one block's while core 1 fills the other's. A line in a buffer is its
+//!   header, the left border (`CMD_TMDS_REPEAT` of black), 640 pixels and
+//!   the right border: core 1 writes the header and borders once
+//!   (`line_frame`), then only the pixels (`pixels`), from a table of the
+//!   pixels each framebuffer byte makes (`lut`).
+//!
+//! Everything core 1 calls here is inlined into its DMA handler, as in
+//! `pio`: nothing in it may call into flash.
+
+use crate::area;
+use crate::hstx::{self, CMD_NOP, CMD_TMDS, CMD_TMDS_REPEAT};
+use crate::list::{Addrs, DATA, FIRST_ACTIVE, WRAP_CTRL, ring_size};
+use crate::mode::Mode;
+
+/// Lines in a block of the picture.
+pub const BLOCK_LINES: usize = 4;
+/// The picture's width on the screen.
+pub const SHOWN_WIDTH: usize = 640;
+/// Pixel words in a line (two RGB565 pixels a word).
+pub const PIXEL_WORDS: usize = SHOWN_WIDTH / 2;
+/// Where a line's pixels start: after the header's first six words (all
+/// but its `TMDS width`), the left border and `TMDS 640`.
+pub const PIXELS_AT: usize = 6 + 2 + 1;
+/// Words in a line: the pixels, then the right border.
+pub const LINE_WORDS: usize = PIXELS_AT + PIXEL_WORDS + 2;
+/// Words in the black line.
+pub const BLACK_WORDS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Format {
+    /// Bits a pixel: 2 or 4.
+    pub depth: u8,
+    /// 320x200, doubled; else 640x480.
+    pub small: bool,
+}
+
+impl Format {
+    /// From `area::FB_FORMAT_OFF`: depth | small << 8, nothing else.
+    #[inline(always)]
+    pub const fn from_word(w: u32) -> Option<Format> {
+        let depth = (w & 0xff) as u8;
+        if w & !0x1ff != 0 || (depth != 2 && depth != 4) {
+            return None;
+        }
+        Some(Format { depth, small: w & 0x100 != 0 })
+    }
+    pub const fn word(self) -> u32 {
+        self.depth as u32 | (self.small as u32) << 8
+    }
+    #[inline(always)]
+    pub const fn width(self) -> usize {
+        if self.small { 320 } else { 640 }
+    }
+    #[inline(always)]
+    pub const fn height(self) -> usize {
+        if self.small { 200 } else { 480 }
+    }
+    /// How many times each pixel and row is shown.
+    #[inline(always)]
+    pub const fn scale(self) -> usize {
+        if self.small { 2 } else { 1 }
+    }
+    /// Bytes a row.
+    #[inline(always)]
+    pub const fn stride(self) -> usize {
+        self.width() * self.depth as usize / 8
+    }
+    pub const fn bytes(self) -> usize {
+        self.stride() * self.height()
+    }
+    #[inline(always)]
+    pub const fn shown_height(self) -> usize {
+        self.height() * self.scale()
+    }
+    /// Pixel words out for each framebuffer byte: its pixels, each shown
+    /// `scale` times, two to a word.
+    #[inline(always)]
+    pub const fn words_per_byte(self) -> usize {
+        // (8 / depth) * scale / 2, without a division (core 1's handler
+        // can't reach a panic)
+        match (self.depth, self.small) {
+            (4, false) => 1,
+            (4, true) | (_, false) => 2,
+            (_, true) => 4,
+        }
+    }
+    /// Whether mode `m` can show it: wide and tall enough, and the list
+    /// fits the area.
+    #[inline(always)]
+    pub const fn fits(self, m: &Mode) -> bool {
+        m.width() >= SHOWN_WIDTH && m.height() >= self.shown_height() && blocks(m, self) <= area::LIST_MAX_BLOCKS
+    }
+}
+
+/// The black lines above and below the picture.
+#[inline(always)]
+pub const fn borders(m: &Mode, f: Format) -> (usize, usize) {
+    let top = (m.height() - f.shown_height()) / 2;
+    (top, m.height() - f.shown_height() - top)
+}
+
+/// The picture's blocks.
+#[inline(always)]
+pub const fn picture_blocks(f: Format) -> usize {
+    f.shown_height() / BLOCK_LINES
+}
+
+/// The first block of the picture.
+#[inline(always)]
+pub const fn first_picture(m: &Mode, f: Format) -> usize {
+    FIRST_ACTIVE + (borders(m, f).0 > 0) as usize
+}
+
+/// Blocks in the list.
+#[inline(always)]
+pub const fn blocks(m: &Mode, f: Format) -> usize {
+    let (top, bottom) = borders(m, f);
+    FIRST_ACTIVE + (top > 0) as usize + picture_blocks(f) + (bottom > 0) as usize + 1
+}
+
+/// The picture's block `b` is, if it is one.
+#[inline(always)]
+pub fn picture_part(m: &Mode, f: Format, b: usize) -> Option<usize> {
+    let k = b.checked_sub(first_picture(m, f))?;
+    (k < picture_blocks(f)).then_some(k)
+}
+
+/// The line buffer of picture block `k`.
+#[inline(always)]
+pub const fn buffer(lines: u32, k: usize) -> u32 {
+    lines + (k % 2 * area::LINES_BYTES) as u32
+}
+
+/// The active part of the list for `f` and the wrap, from `FIRST_ACTIVE`
+/// (the porches are the text's, `list::build`): `black` the black line,
+/// `lines` the two buffers.
+///
+/// # Safety
+/// `out` holds `blocks(m, f)` blocks.
+#[inline(always)]
+pub unsafe fn build_active(m: &Mode, f: Format, a: &Addrs, black: u32, lines: u32, out: *mut [u32; 4]) {
+    let fifo = a.hstx_fifo;
+    let (top, bottom) = borders(m, f);
+    // the black line over and over: a read ring of its 32 bytes
+    let border = DATA | ring_size(5);
+    // SAFETY: the caller's (no bounds check: core 1's handler can't panic).
+    let mut put = |b: &mut usize, blk: [u32; 4]| {
+        unsafe { *out.add(*b) = blk };
+        *b += 1;
+    };
+    let mut b = FIRST_ACTIVE;
+    if top > 0 {
+        put(&mut b, [border, black, fifo, (top * BLACK_WORDS) as u32]);
+    }
+    for k in 0..picture_blocks(f) {
+        put(&mut b, [DATA, buffer(lines, k), fifo, (BLOCK_LINES * LINE_WORDS) as u32]);
+    }
+    if bottom > 0 {
+        put(&mut b, [border, black, fifo, (bottom * BLACK_WORDS) as u32]);
+    }
+    put(&mut b, [WRAP_CTRL, a.wrap, a.ctrl_read_addr, 1]);
+}
+
+/// A black active line of mode `m`.
+#[inline(always)]
+pub const fn black_line(m: &Mode) -> [u32; BLACK_WORDS] {
+    let h = hstx::active_header(m);
+    [h[0], h[1], h[2], h[3], h[4], h[5], CMD_TMDS_REPEAT | m.width() as u32, 0]
+}
+
+/// A border of `n` black pixels: two words.
+#[inline(always)]
+const fn border(n: usize) -> [u32; 2] {
+    if n == 0 { [CMD_NOP, CMD_NOP] } else { [CMD_TMDS_REPEAT | n as u32, 0] }
+}
+
+/// What every line of mode `m` has around its pixels: the first
+/// `PIXELS_AT` words, then the last two.
+#[inline(always)]
+pub const fn line_frame(m: &Mode) -> ([u32; PIXELS_AT], [u32; 2]) {
+    let h = hstx::active_header(m);
+    let left = (m.width() - SHOWN_WIDTH) / 2;
+    let (l, r) = (border(left), border(m.width() - SHOWN_WIDTH - left));
+    ([h[0], h[1], h[2], h[3], h[4], h[5], l[0], l[1], CMD_TMDS | SHOWN_WIDTH as u32], r)
+}
+
+/// The table of what each byte makes: `words_per_byte` pixel words for
+/// each of the 256, from `pal(i)`, palette entry i's RGB565.
+///
+/// # Safety
+/// `out` holds `256 * f.words_per_byte()` words.
+#[inline(always)]
+pub unsafe fn lut(f: Format, pal: impl Fn(usize) -> u32, out: *mut u32) {
+    // shifts, not divisions: core 1's handler can't reach a panic
+    let (d, s) = (if f.depth == 2 { 2 } else { 4 }, f.small as usize);
+    let k = f.words_per_byte();
+    let mask = (1 << d) - 1;
+    let mut o = out;
+    for b in 0..256usize {
+        // pixel p of the byte's output (each shown 1 << s times), leftmost from the top bits
+        let px = |p: usize| pal((b >> (8 - d * ((p >> s) + 1))) & mask) & 0xffff;
+        for j in 0..k {
+            // SAFETY: the caller's.
+            unsafe {
+                *o = px(2 * j) | px(2 * j + 1) << 16;
+                o = o.add(1);
+            }
+        }
+    }
+}
+
+/// One row's pixel words: `stride` bytes from `src` (word aligned), each
+/// to `K` words of `lut`.
+///
+/// # Safety
+/// `src` holds `stride` bytes (a multiple of 4) and `out` `stride * K`
+/// words; `lut` holds `256 * K`.
+#[inline(always)]
+pub unsafe fn pixels<const K: usize>(src: *const u32, stride: usize, lut: *const u32, out: *mut u32) {
+    let mut o = out;
+    for i in 0..stride / 4 {
+        // SAFETY: the caller's.
+        unsafe {
+            let w = *src.add(i);
+            for sh in [0, 8, 16, 24] {
+                let t = lut.add(((w >> sh) & 0xff) as usize * K);
+                for j in 0..K {
+                    *o.add(j) = *t.add(j);
+                }
+                o = o.add(K);
+            }
+        }
+    }
+}
+
+/// Row `y` of the screen's picture (0 at its top) into `out`, a line's
+/// pixel words, from the framebuffer at `fb`.
+///
+/// # Safety
+/// `fb` holds `f.bytes()` bytes, `lut` the table for `f`, `out`
+/// `PIXEL_WORDS` words; y < `f.shown_height()`.
+#[inline(always)]
+pub unsafe fn line(f: Format, fb: *const u8, y: usize, lut: *const u32, out: *mut u32) {
+    let stride = f.stride();
+    // SAFETY: the caller's; rows are word aligned (strides of 80, 160, 320).
+    unsafe {
+        let src = fb.add((y >> f.small as usize) * stride) as *const u32;
+        match f.words_per_byte() {
+            1 => pixels::<1>(src, stride, lut, out),
+            2 => pixels::<2>(src, stride, lut, out),
+            _ => pixels::<4>(src, stride, lut, out),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::list::{self, INCR_READ, IRQ_QUIET};
+    use crate::mode::MODES;
+    use std::vec;
+    use std::vec::Vec;
+
+    const FORMATS: [Format; 4] = [
+        Format { depth: 4, small: false },
+        Format { depth: 2, small: false },
+        Format { depth: 4, small: true },
+        Format { depth: 2, small: true },
+    ];
+
+    #[test]
+    fn formats() {
+        for f in FORMATS {
+            assert_eq!(Format::from_word(f.word()), Some(f));
+            assert!(f.bytes() <= area::FB_MAX);
+            assert_eq!(f.stride() * f.words_per_byte(), PIXEL_WORDS);
+            assert_eq!(f.shown_height() % BLOCK_LINES, 0);
+            assert!(f.words_per_byte() * 256 <= area::LUT_WORDS);
+        }
+        assert_eq!(Format::from_word(0), None);
+        assert_eq!(Format::from_word(8), None);
+        assert_eq!(Format::from_word(0x204), None);
+        assert_eq!(FORMATS[0].bytes(), 153_600);
+        assert_eq!(FORMATS[3].bytes(), 16_000);
+    }
+
+    #[test]
+    fn every_mode_shows_every_format() {
+        for m in &MODES {
+            for f in FORMATS {
+                assert!(f.fits(m), "{} {f:?}", m.name);
+            }
+        }
+    }
+
+    /// The pixels of a frame's active lines, checking each line: the
+    /// header, then `width` pixels (TMDS_REPEAT and TMDS), as RGB565.
+    fn picture(m: &Mode, sent: &[u32]) -> Vec<Vec<u32>> {
+        let hdr = hstx::active_header(m);
+        let mut i = 0;
+        let mut out = Vec::new();
+        while i < sent.len() {
+            if sent[i..i + 6] != hdr[..6] {
+                // a blanking line
+                assert_eq!(sent[i] & 0xf000, hstx::CMD_RAW_REPEAT, "word {i}");
+                i += hstx::BLANK_WORDS;
+                continue;
+            }
+            i += 6;
+            let mut px = Vec::new();
+            while px.len() < m.width() {
+                let w = sent[i];
+                let n = (w & 0xfff) as usize;
+                match w & 0xf000 {
+                    CMD_NOP => i += 1,
+                    CMD_TMDS_REPEAT => {
+                        px.extend(core::iter::repeat_n(sent[i + 1] & 0xffff, n));
+                        i += 2;
+                    }
+                    CMD_TMDS => {
+                        for &p in &sent[i + 1..i + 1 + n / 2] {
+                            px.push(p & 0xffff);
+                            px.push(p >> 16);
+                        }
+                        i += 1 + n / 2;
+                    }
+                    c => panic!("command {c:#x}"),
+                }
+            }
+            assert_eq!(px.len(), m.width());
+            // the right border's NOPs, if any
+            while sent.get(i) == Some(&CMD_NOP) {
+                i += 1;
+            }
+            out.push(px);
+        }
+        out
+    }
+
+    /// What the screen should show: pixel (x, y) of mode `m`.
+    fn reference(m: &Mode, f: Format, fb: &[u8], pal: &[u32; 16], x: usize, y: usize) -> u32 {
+        let (top, _) = borders(m, f);
+        let left = (m.width() - SHOWN_WIDTH) / 2;
+        if y < top || y >= top + f.shown_height() || x < left || x >= left + SHOWN_WIDTH {
+            return 0;
+        }
+        let (fx, fy) = ((x - left) / f.scale(), (y - top) / f.scale());
+        let d = f.depth as usize;
+        let bit = fx * d;
+        let byte = fb[fy * f.stride() + bit / 8];
+        pal[(byte as usize >> (8 - d - bit % 8)) & ((1 << d) - 1)]
+    }
+
+    #[test]
+    fn a_frame_is_the_framebuffer() {
+        let base = 0x2000_0000u32;
+        let mut seed = 0x9e37_79b9u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let pal: [u32; 16] = core::array::from_fn(|i| 0x0841 * i as u32 + 3);
+        for m in &MODES {
+            for f in FORMATS {
+                let mut words = vec![0u32; area::SIZE as usize / 4];
+                let a = Addrs {
+                    list: base + area::LIST as u32,
+                    blank: base + area::BLANK as u32,
+                    wrap: base + area::WRAP as u32,
+                    hstx_fifo: 0x5060_0004,
+                    ctrl_read_addr: 0x5000_0000,
+                };
+                let mut lst = vec![[0u32; 4]; blocks(m, f)];
+                list::build(m, &a, 0x5020_0024, &mut lst);
+                let (black, lines) = (base + area::BLACK as u32, base + area::LINES as u32);
+                // SAFETY: blocks(m, f) of them.
+                unsafe { build_active(m, f, &a, black, lines, lst.as_mut_ptr()) };
+                for (k, b) in lst.iter().enumerate() {
+                    words[area::LIST / 4 + 4 * k..][..4].copy_from_slice(b);
+                    assert_eq!(b[0] & IRQ_QUIET != 0, k == lst.len() - 1);
+                }
+                for l in 0..area::BLANK_OFF_LINES {
+                    words[area::BLANK / 4 + l * 7..][..7].copy_from_slice(&hstx::blank_line(m, false));
+                }
+                for l in 0..area::BLANK_ON_LINES {
+                    words[area::BLANK / 4 + (area::BLANK_OFF_LINES + l) * 7..][..7].copy_from_slice(&hstx::blank_line(m, true));
+                }
+                words[area::BLACK / 4..][..BLACK_WORDS].copy_from_slice(&black_line(m));
+                // a random framebuffer and the table
+                let fb: Vec<u8> = (0..f.bytes()).map(|_| rnd() as u8).collect();
+                let mut lut_words = vec![0u32; area::LUT_WORDS];
+                // SAFETY: LUT_WORDS is enough (`formats`).
+                unsafe { lut(f, |i| pal[i], lut_words.as_mut_ptr()) };
+                let (head, tail) = line_frame(m);
+                // the DMA, block by block, each picture block's buffer as
+                // core 1 filled it just before
+                let mut sent = Vec::new();
+                let mut b = 0;
+                loop {
+                    let blk: Vec<u32> = words[area::LIST / 4 + 4 * b..][..4].to_vec();
+                    if blk[2] == a.ctrl_read_addr {
+                        break;
+                    }
+                    if let Some(k) = picture_part(m, f, b) {
+                        let buf = (blk[1] - base) as usize / 4;
+                        assert_eq!(blk[1], buffer(lines, k));
+                        for j in 0..BLOCK_LINES {
+                            let at = buf + j * LINE_WORDS;
+                            words[at..at + PIXELS_AT].copy_from_slice(&head);
+                            words[at + PIXELS_AT + PIXEL_WORDS..at + LINE_WORDS].copy_from_slice(&tail);
+                            // SAFETY: sizes as `line` needs them.
+                            unsafe { line(f, fb.as_ptr(), k * BLOCK_LINES + j, lut_words.as_ptr(), words[at + PIXELS_AT..].as_mut_ptr()) };
+                        }
+                    }
+                    sent.extend(frame_one(&words, base, &blk));
+                    b += 1;
+                }
+                let got = picture(m, &sent);
+                assert_eq!(got.len(), m.height(), "{} {f:?}", m.name);
+                for (y, row) in got.iter().enumerate() {
+                    for (x, &p) in row.iter().enumerate() {
+                        let want = reference(m, f, &fb, &pal, x, y);
+                        assert_eq!(p, want, "{} {f:?}: pixel ({x}, {y})", m.name);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The words one block sends.
+    fn frame_one(words: &[u32], base: u32, blk: &[u32]) -> Vec<u32> {
+        let rd = |at: u32| words[((at - base) / 4) as usize];
+        let (ctrl, read, _, count) = (blk[0], blk[1], blk[2], blk[3]);
+        let ring = (ctrl >> 8) & 15;
+        (0..count)
+            .map(|i| {
+                let off = 4 * i;
+                let off = if ring > 0 { off % (1 << ring) } else { off };
+                if ctrl & INCR_READ != 0 { rd(read + off) } else { rd(read) }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_table() {
+        let pal: [u32; 16] = core::array::from_fn(|i| 0x100 + i as u32);
+        let mut t = vec![0u32; area::LUT_WORDS];
+        // SAFETY: LUT_WORDS is enough (`formats`).
+        unsafe { lut(Format { depth: 4, small: false }, |i| pal[i], t.as_mut_ptr()) };
+        assert_eq!(t[0x3a], 0x103 | 0x10a << 16);
+        // SAFETY: as above.
+        unsafe { lut(Format { depth: 2, small: true }, |i| pal[i], t.as_mut_ptr()) };
+        // 0b00_01_10_11: each pixel twice
+        assert_eq!(&t[0x1b * 4..0x1b * 4 + 4], &[0x100 | 0x100 << 16, 0x101 | 0x101 << 16, 0x102 | 0x102 << 16, 0x103 | 0x103 << 16]);
+    }
+}
