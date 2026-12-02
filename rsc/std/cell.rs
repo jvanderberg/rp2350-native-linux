@@ -13,7 +13,7 @@ use super::ops::{Deref, DerefMut};
 use super::result::Result::{self, Err, Ok};
 
 pub struct UnsafeCell<T> {
-    pub(crate) value: T,
+    value: T,
 }
 
 impl<T> UnsafeCell<T> {
