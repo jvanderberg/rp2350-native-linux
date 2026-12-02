@@ -137,7 +137,7 @@ io/fs_errors	3	works
 io/fs_rw	2	works		
 io/open_options	3	works		
 io/parse_input	1	works		
-io/path	3	reject-l	error: this part of the standard library is not supported in rsc	4:10: error: this part of the standard library is not supported in rsc
+io/path	3	works		
 io/process_exit	2	works		
 io/read_line	1	works		
 io/read_to_string	2	works		
