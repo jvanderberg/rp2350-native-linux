@@ -30,6 +30,12 @@ an idle process to SD and restore it to a different spot in RAM.
   Wolfenstein 3D.
   [Extras catalogue](extras/README.md)
 
+### Rust on the board
+
+rsc compiles a subset of Rust directly on the RP2350. It links programs with
+the board’s TinyCC linker so you can run them from the same shell.
+[Supported Rust, installation, and examples](rsc/README.md)
+
 ## Hardware
 
 Check the memory and peripheral wiring before flashing. Setup lets you
