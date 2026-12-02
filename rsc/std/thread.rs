@@ -14,14 +14,14 @@ use super::boxed::{box_free, Box};
 use super::cell::UnsafeCell;
 use super::clone::Clone;
 use super::fmt;
-use super::intrinsics::{ptr_read, rs_sleep, rs_thread_drop, rs_thread_join, rs_thread_spawn, rs_yield};
+use super::intrinsics::{ptr_read, rs_futex_wait, rs_futex_wake, rs_sleep, rs_thread_drop, rs_thread_join, rs_thread_spawn, rs_yield};
 use super::io;
 use super::marker::PhantomData;
 use super::ops::Drop;
 use super::option::Option::{self, None, Some};
 use super::result::Result::{Err, Ok};
 use super::string::String;
-use super::sync::atomic::{Atomic, AtomicBool, AtomicUsize, Ordering::SeqCst};
+use super::sync::atomic::{Atomic, AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
 use super::sync::{Arc, Mutex};
 use super::time::Duration;
 use super::vec::Vec;
@@ -30,11 +30,53 @@ use super::vec::Vec;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ThreadId(u64);
 
-/// A thread's id and name (std's is shared; a clone here).
+/// A thread's id, name and parker (std's is shared; a clone here,
+/// sharing the parker).
 #[derive(Clone)]
 pub struct Thread {
     id: ThreadId,
     name: Option<String>,
+    parker: Arc<Parker>,
+}
+
+/// std's futex parker: EMPTY, NOTIFIED (a token), or PARKED.
+struct Parker {
+    state: AtomicU32,
+}
+
+const EMPTY: u32 = 0;
+const NOTIFIED: u32 = 1;
+const PARKED: u32 = 0xffff_ffff;
+
+impl Parker {
+    fn new() -> Arc<Parker> {
+        Arc::new(Parker { state: AtomicU32::new(EMPTY) })
+    }
+
+    /// Takes the token, or sleeps until one comes (or `ns` pass).
+    fn park(&self, ns: u64) {
+        // NOTIFIED to EMPTY (the token), or EMPTY to PARKED
+        if self.state.fetch_sub(1, SeqCst) == NOTIFIED {
+            return;
+        }
+        loop {
+            unsafe { rs_futex_wait(self.state.as_ptr() as *const u32, PARKED, ns) };
+            if self.state.compare_exchange(NOTIFIED, EMPTY, SeqCst, SeqCst).is_ok() {
+                return;
+            }
+            if ns != u64::MAX {
+                // timed out (or woken without a token): unparked anyway
+                self.state.swap(EMPTY, SeqCst);
+                return;
+            }
+        }
+    }
+
+    fn unpark(&self) {
+        if self.state.swap(NOTIFIED, SeqCst) == PARKED {
+            unsafe { rs_futex_wake(self.state.as_ptr() as *const u32, 1) }
+        }
+    }
 }
 
 impl Thread {
@@ -47,6 +89,11 @@ impl Thread {
             Some(n) => Some(n.as_str()),
             None => None,
         }
+    }
+
+    /// Gives it the token: its next `park` (or the current one) returns.
+    pub fn unpark(&self) {
+        self.parker.unpark()
     }
 }
 
@@ -74,17 +121,38 @@ impl fmt::Debug for Payload {
 // UnsafeCell analysis, in read-only data.
 static mut NEXT_ID: AtomicUsize = Atomic { v: UnsafeCell { value: 2 } };
 
-/// The spawned threads' stacks: (low, high, thread).
-static mut STACKS: Mutex<Option<Vec<(usize, usize, Thread)>>> = Mutex { futex: Atomic { v: UnsafeCell { value: 0 } }, data: UnsafeCell { value: None } };
+/// The threads: main's (made on first use), and the spawned ones by
+/// their stacks.
+struct Reg {
+    main: Thread,
+    /// (low, high, thread)
+    stacks: Vec<(usize, usize, Thread)>,
+}
+
+static mut REG: Mutex<Option<Reg>> = Mutex { futex: Atomic { v: UnsafeCell { value: 0 } }, data: UnsafeCell { value: None } };
 
 #[allow(static_mut_refs)]
 fn next_id() -> &'static AtomicUsize {
     unsafe { &NEXT_ID }
 }
 
+/// REG, from a non-generic fn: a generic one is instantiated in the
+/// crate, which would name a copy of the static of its own (G257).
 #[allow(static_mut_refs)]
-fn stacks() -> &'static Mutex<Option<Vec<(usize, usize, Thread)>>> {
-    unsafe { &STACKS }
+fn regs() -> &'static Mutex<Option<Reg>> {
+    unsafe { &REG }
+}
+
+/// `f` on the registry, made on first use.
+fn reg<R, F: FnOnce(&mut Reg) -> R>(f: F) -> R {
+    let mut g = regs().lock().unwrap();
+    if g.is_none() {
+        *g = Some(Reg { main: Thread { id: ThreadId(1), name: Some(String::from("main")), parker: Parker::new() }, stacks: Vec::new() });
+    }
+    match &mut *g {
+        Some(r) => f(r),
+        None => panic!("thread registry"),
+    }
 }
 
 fn here() -> usize {
@@ -94,15 +162,25 @@ fn here() -> usize {
 
 pub fn current() -> Thread {
     let a = here();
-    let g = stacks().lock().unwrap();
-    if let Some(v) = &*g {
-        for e in v.iter() {
+    reg(|r| {
+        for e in r.stacks.iter() {
             if a >= e.0 && a < e.1 {
                 return e.2.clone();
             }
         }
-    }
-    Thread { id: ThreadId(1), name: Some(String::from("main")) }
+        r.main.clone()
+    })
+}
+
+/// Blocks until this thread's token comes (`Thread::unpark`); takes it.
+pub fn park() {
+    current().parker.park(u64::MAX)
+}
+
+/// `park`, for at most `dur`.
+pub fn park_timeout(dur: Duration) {
+    let ns = if dur.as_secs() > 18_446_744_072 { u64::MAX - 1 } else { dur.as_secs() * 1_000_000_000 + dur.subsec_nanos() as u64 };
+    current().parker.park(ns)
 }
 
 pub fn sleep(d: Duration) {
@@ -136,22 +214,11 @@ fn tramp<F: FnOnce() -> T, T>(arg: *mut u8) {
     unsafe { box_free(p) };
     let top = here();
     let id = thread.id;
-    {
-        let mut g = stacks().lock().unwrap();
-        if g.is_none() {
-            *g = Some(Vec::new());
-        }
-        if let Some(v) = &mut *g {
-            v.push((top + 1024 - stack, top + 1024, thread));
-        }
-    }
+    reg(|r| r.stacks.push((top + 1024 - stack, top + 1024, thread)));
     let r = f();
     unsafe { *packet.result.get() = Some(r) };
     packet.done.store(true, SeqCst);
-    let mut g = stacks().lock().unwrap();
-    if let Some(v) = &mut *g {
-        v.retain(|e| e.2.id != id);
-    }
+    reg(|r| r.stacks.retain(|e| e.2.id != id));
 }
 
 /// Starts `f` on a new thread: (handle, its result packet, its Thread).
@@ -161,7 +228,7 @@ fn spawn_raw<F: FnOnce() -> T, T>(name: Option<String>, stack: usize, f: F) -> i
             panic!("thread name may not contain interior null bytes");
         }
     }
-    let thread = Thread { id: ThreadId(next_id().fetch_add(1, SeqCst) as u64), name };
+    let thread = Thread { id: ThreadId(next_id().fetch_add(1, SeqCst) as u64), name, parker: Parker::new() };
     let packet = Arc::new(Packet { result: UnsafeCell::new(None), done: AtomicBool::new(false) });
     // the runtime's: 0 is 64 KiB, at least 16 KiB
     let size = if stack == 0 { 65536 } else if stack < 16384 { 16384 } else { stack };
