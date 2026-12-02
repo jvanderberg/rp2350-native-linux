@@ -1,0 +1,30 @@
+[package]
+name = "tinyrust-board"
+version = "0.6.0"
+edition = "2021"
+description = "tinyrust on rp2350-native-linux: the board binary, an ATRANS v3 program"
+license = "MIT"
+publish = false
+
+# its own workspace
+[workspace]
+
+# an ATRANS v3 program for the board (build.rs links it with link-arm.x):
+# cargo build --release --target thumbv7m-none-eabi --bin tinyrust
+[[bin]]
+name = "tinyrust"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+tinyrust = { path = "../tinyrust", default-features = false, features = ["small", "stack-limit"] }
+
+[profile.release]
+opt-level = "z"
+panic = "abort"
+lto = true
+codegen-units = 1
+
+[profile.dev]
+panic = "abort"

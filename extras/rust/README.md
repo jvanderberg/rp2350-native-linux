@@ -14,9 +14,10 @@ around them while they were open.
 ## Building
 
 Each directory's `build.sh` compiles the port with tinyrust on the board. It
-expects tinyrust's board tree in `./tinyrust/` (tinyrust, `lib/std.rmeta`, `lib/libstd.a`,
-`lib/librsrt.a`, made by `tinyrust/harness/pack-board.sh`), and puts scratch
-files in `/mnt/sd/.tinyrust-tmp`:
+uses tinyrust's board tree, made by
+[`tinyrust-board/pack-board.sh`](../../tinyrust-board/README.md), in
+`/mnt/sd/extras/tinyrust/`, or in `./tinyrust/` when there is one, and
+puts scratch files in `/mnt/sd/.tinyrust-tmp`:
 
 ```
 # ./build.sh && ./mc

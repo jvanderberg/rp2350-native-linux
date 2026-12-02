@@ -1,0 +1,4 @@
+# Every rustc of this crate's builds through rustc-remap.sh: source paths in
+# panic locations independent of the checkout and of rust-src.
+[build]
+rustc-wrapper = "./rustc-remap.sh"

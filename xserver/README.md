@@ -125,7 +125,7 @@ xserver/build.sh host     # for this machine, to test with its X clients
 
 The board build is the first Rust program on the board to use the real
 standard library. It compiles std from source for a Thumb-only ARMv7E-M
-Linux musl target (`board/thumbv7em-atrans-linux-musleabi.json`, with
+Linux musl target (`atrans/thumbv7em-atrans-linux-musleabi.json`, with
 `-Z build-std` and RUSTC_BOOTSTRAP on the pinned toolchain) and links it
 with rust-lld against the board's ATRANS musl, whose thread pointer is
 the word the kernel keeps at 0x11000000. Rust's own musl targets are A32
@@ -136,8 +136,8 @@ code, which the M33 can't run. It needs:
   or ATRANS_SYSROOT, or `~/.cache/rp2350-native-work/tcc-sysroot-board`
   (tinyrust/harness/native-setup.sh).
 
-`build.sh` also adapts `atrans-v3.ld` for lld (no `ALIGNOF(NEXT_SECTION)`)
-and gives std an empty libunwind (panic=abort). The program defines its
+It links with `atrans/atrans-v3-lld.ld`, `atrans-v3.ld` for lld, and
+gives std an empty libunwind (panic=abort). The program defines its
 own `mprotect`, which succeeds and does nothing: std sets up guard pages
 for its stack overflow handler, and the nommu kernel has no mprotect.
 

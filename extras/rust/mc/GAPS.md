@@ -26,7 +26,7 @@ key_get turns into K_RESIZE and K_QUIT. Those fixes were checked:
   and Rust: an immediate redraw at 100x30, then a restored terminal and
   exit status 0.
 - **Board:** built on the board by tinyrust (below). The binary is
-  bit-identical to one built on the Mac by the same tinyrust (tinyrust-host, linked
+  bit-identical to one built on the Mac by the same tinyrust (the host build, linked
   with the board's tcc). It writes the same bytes as the tcc-built C mc
   for scripts 2 and 3 (97,597 and 40,460 bytes) and leaves the same
   files. Over `ssh -tt` it redraws at the new size after a window change
@@ -36,7 +36,7 @@ key_get turns into K_RESIZE and K_QUIT. Those fixes were checked:
 
 ## Building it on the board
 
-`./build.sh` on the board (tinyrust from `tinyrust/harness/pack-board.sh`):
+`./build.sh` on the board (tinyrust from `tinyrust-board/pack-board.sh`):
 
 | | tinyrust, port before the fixes (b5171d0e) | tinyrust, with the fixes (02cce976) | tcc, C mc (`c-ref/`) |
 |---|---|---|---|

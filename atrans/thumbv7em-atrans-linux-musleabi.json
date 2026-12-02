@@ -25,5 +25,27 @@
   "static-position-independent-executables": false,
   "relocation-model": "static",
   "panic-strategy": "abort",
-  "linker": "rust-lld"
+  "linker": "rust-lld",
+  "pre-link-args": {
+    "gnu-lld": [
+      "-zmax-page-size=4096"
+    ]
+  },
+  "pre-link-objects": {
+    "static-nopic-exe": [
+      "crt1.o",
+      "crti.o"
+    ]
+  },
+  "post-link-objects": {
+    "static-nopic-exe": [
+      "crtn.o"
+    ]
+  },
+  "late-link-args": {
+    "gnu-lld": [
+      "-lgcc"
+    ]
+  },
+  "vendor": "atrans"
 }

@@ -54,7 +54,7 @@ features that landed recently:
   pulse-rs): byte-identical output in all three cases (one core 100x32,
   317,575 bytes; four cores 100x32, 325,461; four cores 80x24, 232,404).
   `test/sigtest.py`: SIGTERM gives exit 0 and a restored terminal, as C.
-- **Mac, tinyrust under armrun:** tinyrust-host's build and a rustc build for
+- **Mac, tinyrust under armrun:** the host tinyrust's build and a rustc build for
   armv7-unknown-linux-musleabi, both run under armrun with pipes
   (`drive.py --pipe`, for G258 and G259): byte-identical (326,640 bytes, with the earlier fixed-step drive.py).
 - **Board:** `test/board.sh pulse-c pulse` (C pulse from `test/cref.sh`
@@ -74,7 +74,7 @@ functions, text 44,486 bytes, object 111,244 bytes; peak 2376 KiB, data
 block high-water 1712 KiB, tinyrust's heap peak 1292 KiB, stack 25 KiB. That's
 under the 2.5 MB small-program ceiling though the port is 1,893 lines (as
 compiled; os_macos.rs is left out). The object is bit-identical to
-tinyrust-host's.
+the host tinyrust's.
 
 On the board (rebooted first: before that the pool's largest free block
 was 1656-1908 KiB for 30 minutes; after the reboot it was 1908 KiB, 4 KiB
@@ -89,5 +89,5 @@ short of the rule's 1712 + 200, and the user said to go ahead):
 | binary | 96,837 bytes | 58,280 (the stock build; 79,390 with cref.sh's redirect) |
 
 No wall was hit: the peak is under the 2.5 MB small-program ceiling.
-The board's binary is bit-identical to tinyrust-host's object linked on the
+The board's binary is bit-identical to the host tinyrust's object linked on the
 Mac with the cross tcc.

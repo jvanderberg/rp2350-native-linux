@@ -25,8 +25,8 @@ r reverse, + and - change the interval, q quits.
 
 ## Building
 
-On the board, with tinyrust in `./tinyrust/` (from `tinyrust/harness/pack-board.sh`):
-`./build.sh`. It needs about 1.7 MiB of contiguous ATRANS pool; see
+On the board, with tinyrust's board tree in `/mnt/sd/extras/tinyrust/` (from
+`tinyrust-board/pack-board.sh`): `./build.sh`. It needs about 1.7 MiB of contiguous ATRANS pool; see
 GAPS.md for the figures. On a Mac: `rustc --edition 2021 -O main.rs`.
 
 ## Tests (test/)
