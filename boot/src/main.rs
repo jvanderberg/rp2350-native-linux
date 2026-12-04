@@ -367,6 +367,7 @@ fn main() -> ! {
     let preset = &board::CPU_PRESETS[usize::from(cpu)];
     let clocks = board::init_clocks(
         preset,
+        cfg.qmi_max_hz(),
         pac.XOSC,
         pac.CLOCKS,
         pac.PLL_SYS,
@@ -425,6 +426,8 @@ fn main() -> ! {
         None => {}
     }
 
+    // the flash clock again, in case setup changed it
+    board::flash_clock(sys_hz, cfg.qmi_max_hz());
     // PSRAM first: its setup puts the QMI in direct mode, when no other core
     // may fetch from flash (core 1 starts below)
     let ps = loop {
@@ -438,7 +441,7 @@ fn main() -> ! {
                 n += 1;
             }
         }
-        match board::psram_init(want, &cands[..n], sys_hz) {
+        match board::psram_init(want, &cands[..n], sys_hz, cfg.qmi_max_hz()) {
             Ok(p) => break p,
             Err(e) => {
                 say_now(hw.con, format_args!("nativeboot: PSRAM init failed: {:?}\n", e));

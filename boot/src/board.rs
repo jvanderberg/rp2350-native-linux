@@ -111,11 +111,11 @@ impl core::fmt::Display for Mhz {
 }
 
 /// The flash's and the PSRAM's SCK: clk_sys over the smallest divider that
-/// gives at most 116 MHz (the PSRAM is specified to 109 MHz; it and the
-/// flash have run at 116 MHz at 348 / 3 since bring-up).
-const QMI_SCK_MAX: u32 = 116_000_000;
-pub fn qmi_clkdiv(sys_hz: u32) -> u32 {
-    sys_hz.div_ceil(QMI_SCK_MAX)
+/// gives at most `max_hz` (`Config::qmi_max_hz`: 116 MHz, or 88 MHz
+/// reduced; the PSRAM is specified to 109 MHz; it and the flash have run
+/// at 116 MHz at 348 / 3 since bring-up).
+pub fn qmi_clkdiv(sys_hz: u32, max_hz: u32) -> u32 {
+    sys_hz.div_ceil(max_hz)
 }
 
 // ---- registers (values from the Pico SDK rp2350 headers) -------------------
@@ -287,16 +287,16 @@ fn psram_qmi_setup(csr_clkdiv: u32, timing: u32) {
 /// Flash (M0) timing valid at every preset: COOLDOWN=1, RXDELAY=2,
 /// MIN_DESELECT=6, CLKDIV=4 (87 MHz at 348; PicoMite's value above 288 MHz).
 const M0_TIMING_SLOW: u32 = 0x4000_6204;
-/// Flash (M0) timing at `sys_hz`: COOLDOWN=1, MIN_DESELECT=6, CLKDIV from
-/// `qmi_clkdiv`, and RXDELAY (half system clocks) at least 5.7 ns (5.75 to
+/// Flash (M0) timing at `sys_hz` with SCK at most `max_hz`: COOLDOWN=1,
+/// MIN_DESELECT=6, CLKDIV from `qmi_clkdiv`, and RXDELAY (half system clocks) at least 5.7 ns (5.75 to
 /// 7.5 ns over the presets). At 348 MHz
 /// that is 0x4000_6403: CLKDIV=3, 116 MHz, the PSRAM's clock on the same
 /// bus; RXDELAY 2 to 7 all read the flash correctly there and 1 does not,
 /// and 4 is the PSRAM's value too. Kernel text misses are flash reads, so
 /// this takes about 17% off a pipe round trip at 348 MHz
 /// (docs/performance.md, "Flash").
-fn m0_timing_fast(sys_hz: u32) -> u32 {
-    let clkdiv = qmi_clkdiv(sys_hz);
+fn m0_timing_fast(sys_hz: u32, max_hz: u32) -> u32 {
+    let clkdiv = qmi_clkdiv(sys_hz, max_hz);
     let rxdelay = (sys_hz / 1_000_000 * 114).div_ceil(10_000).min(2 * clkdiv - 1);
     1 << 30 | 6 << 12 | rxdelay << 8 | clkdiv
 }
@@ -326,10 +326,17 @@ fn vreg_set_voltage(vsel: u32) {
 }
 // SPDX-SnippetEnd
 
-/// Bring up the clocks at `cpu` (see the module docs) and return the clock
-/// manager.
+/// The flash at `sys_hz` with SCK at most `max_hz` again (setup may have
+/// changed the setting).
+pub fn flash_clock(sys_hz: u32, max_hz: u32) {
+    flash_timing(m0_timing_fast(sys_hz, max_hz));
+}
+
+/// Bring up the clocks at `cpu` (see the module docs), the flash's SCK at
+/// most `qmi_max_hz`, and return the clock manager.
 pub fn init_clocks(
     cpu: &CpuPreset,
+    qmi_max_hz: u32,
     xosc: hal::pac::XOSC,
     clocks: hal::pac::CLOCKS,
     pll_sys: hal::pac::PLL_SYS,
@@ -358,7 +365,7 @@ pub fn init_clocks(
         setup_pll_blocking(pll_usb, xosc.operating_frequency(), PLL_USB_48MHZ, &mut clocks, resets)
             .unwrap();
     clocks.init_default(&xosc, &pll_sys, &pll_usb).unwrap();
-    flash_timing(m0_timing_fast(cpu.khz * 1000));
+    flash_timing(m0_timing_fast(cpu.khz * 1000, qmi_max_hz));
     clocks
 }
 
@@ -406,8 +413,8 @@ pub fn psram_probe(cs: u8, sys_hz: u32) -> Option<[u8; 8]> {
 
 /// Bring up the PSRAM with its chip select on `cs`, or on the first of
 /// `candidates` that answers if `cs` is None, and map it writable at
-/// 0x11000000 (cached) / `PSRAM_UNCACHED`.
-pub fn psram_init(cs: Option<u8>, candidates: &[u8], sys_hz: u32) -> Result<Psram, PsramError> {
+/// 0x11000000 (cached) / `PSRAM_UNCACHED`, its SCK at most `qmi_max_hz`.
+pub fn psram_init(cs: Option<u8>, candidates: &[u8], sys_hz: u32, qmi_max_hz: u32) -> Result<Psram, PsramError> {
     let tries = cs.as_ref().map(core::slice::from_ref).unwrap_or(candidates);
     let Some((cs, id)) = tries.iter().find_map(|&p| psram_probe(p, sys_hz).map(|id| (p, id))) else {
         return Err(PsramError::NotFound);
@@ -415,7 +422,7 @@ pub fn psram_init(cs: Option<u8>, candidates: &[u8], sys_hz: u32) -> Result<Psra
     let csr_clkdiv = sys_hz.div_ceil(PSRAM_MAX_CSR_CLK);
     // AP Memory APS6404L: 109 MHz max, tCEM 8 us, tCPH 18 ns.
     let period_fs = 1_000_000_000_000_000u64 / u64::from(sys_hz);
-    let clkdiv = qmi_clkdiv(sys_hz);
+    let clkdiv = qmi_clkdiv(sys_hz, qmi_max_hz);
     let max_select = ((8_000_000_000u64 >> 6) / period_fs) as u32;
     let min_deselect = 18_000_000u64.div_ceil(period_fs) as u32;
     let rxdelay = 1 + if sys_hz > 150_000_000 { clkdiv } else { 1 };
