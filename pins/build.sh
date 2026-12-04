@@ -21,6 +21,15 @@ if [[ ! -d $BR && -d /work/arm-br ]]; then
     --exclude='/build/host-binutils-*/**' /work/arm-br/ "$BR/"
 fi
 mkdir -p "$BR"
+# but with the kernel headers' installed tree (13 MB of the 1.6 GB):
+# uClibc's KERNEL_HEADERS points there, so a uClibc rebuild here (its
+# config changed since the seed) needs them. Every run, for volumes seeded
+# without them.
+for h in /work/arm-br/build/linux-headers-*/usr/include; do
+  [[ -d $h ]] || continue
+  mkdir -p "$BR/${h#/work/arm-br/}"
+  rsync -a --delete "$h/" "$BR/${h#/work/arm-br/}/"
+done
 
 configure() {
   # no post-build scripts: the native ones would copy out/ (this build's
