@@ -140,9 +140,10 @@ data, and `fork` never copies text.
 
 ### Where blocks come from
 
-Blocks come from the ATRANS pool first ([memory.md](memory.md)): a stretch
-of PSRAM that holds only ATRANS blocks, so it can be compacted. When the
-pool can't satisfy a request, the driver takes a run from the page
+Blocks come from the ATRANS pools first ([memory.md](memory.md)): stretches
+of PSRAM that hold only ATRANS blocks, so they can be compacted; with a
+16 MiB chip, the high pool past the kernel's RAM before the pool in it. When
+the pools can't satisfy a request, the driver takes a run from the page
 allocator:
 
 - **Why not `alloc_pages_exact()` alone:** it needs a free buddy block of

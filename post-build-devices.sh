@@ -451,6 +451,22 @@ S
 # colours), on console 1, in place of this script (no shell left waiting).
 # If it can't start it leaves /run/glassterm.failed, and init's next run of
 # this script is the plain getty.
+# glass-login is login's prompt without login's 60-second timeout: when it
+# ran out, glassterm ended and init started it again, a new process every
+# minute on each console nobody had logged in on, and console 1's switched
+# the display back to it each time. It is hush, the FDPIC busybox's shell
+# (as login is), which waits outside the ATRANS pool.
+cat > "$T/sbin/glass-login" <<'S'
+#!/bin/hush
+cat /etc/issue 2>/dev/null
+read -r host < /etc/hostname
+while :; do
+  printf '%s login: ' "$host"
+  read -r user || exit 1
+  [ -n "$user" ] && exec /bin/login "$user"
+done
+S
+chmod 755 "$T/sbin/glass-login"
 cat > "$T/sbin/console-getty" <<'S'
 #!/bin/sh
 t=xterm-256color
@@ -462,22 +478,22 @@ for a in $cmdline; do
   esac
 done
 if [ $t = linux ] && [ -e /dev/glass ] && [ -x /usr/bin/glassterm ] && [ ! -e /run/glassterm.failed ]; then
-  exec /usr/bin/glassterm -c 1 -F /run/glassterm.failed -e /bin/login
+  exec /usr/bin/glassterm -c 1 -F /run/glassterm.failed -e /sbin/glass-login
 fi
 exec /sbin/getty -L console 0 "$t"
 S
 chmod 755 "$T/sbin/console-getty"
 sed -i 's|^console::respawn:/sbin/getty .*|console::respawn:/sbin/console-getty|' "$T/etc/inittab"
-# Consoles 2-4 (Alt-F2..F4): a login each once Enter is pressed there
-# (init's askfirst: nothing runs until then), in glassterm when it can
-# start, else the plain one. An X program run in any of them starts that
-# console's X server (extras/lib/x11.h).
+# Consoles 2-4 (Alt-F2..F4): a login each, in glassterm when it can start,
+# else the plain one. (init's askfirst waits for Enter only with an MMU:
+# here it runs at once, like respawn.) An X program run in any of them
+# starts that console's X server (extras/lib/x11.h).
 cat > "$T/sbin/vt-login" <<'S'
 #!/bin/sh
 if [ -e /dev/glass ] && [ -x /usr/bin/glassterm ] && [ ! -e /run/glassterm.failed ]; then
-  exec /usr/bin/glassterm -F /run/glassterm.failed -e /bin/login
+  exec /usr/bin/glassterm -F /run/glassterm.failed -e /sbin/glass-login
 fi
-exec /bin/login
+exec /sbin/glass-login
 S
 chmod 755 "$T/sbin/vt-login"
 for n in 2 3 4; do

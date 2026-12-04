@@ -32,8 +32,9 @@ The server then:
 - takes its console into graphics mode, its keyboard off as text, and
   asks to be told of switches (VT_PROCESS);
 - while the console is on view, has the display: the framebuffer's format
-  and palette, then the pixels of the bands of rows that changed, at most
-  20 times a second, with an arrow for the pointer (`glass.rs`);
+  and palette, then the pixels of the rows that changed, at most 20 times
+  a second (`glass.rs`); core 1 draws the pointer over the picture, so
+  moving it draws nothing;
 - reads all the keyboards and mice from /dev/input (`input.rs`); Alt-Fn
   shows another console;
 - lets the display go when switched away from and holds its client: the
@@ -61,8 +62,35 @@ code runs through. So:
   cost a full-window copy a frame). Nothing drawn is seen until the
   server presents it: when one borderless window is the whole screen, the
   rows that changed are copied straight from its pixels to the
-  framebuffer, then the arrow over them; anything else (a dialog, a menu,
-  children shown) is composed a band at a time.
+  framebuffer; anything else (a dialog, a menu, children shown) is
+  composed a band at a time.
+- Damage is by rows: each drawing request notes the rows it drew in
+  (`Server::damage_rows`), so a moving pupil copies a few rows, not the
+  window. A window that changes shape or place is all damage.
+- The pointer is core 1's (`FEATURE_POINTER`): the server gives it the
+  arrow once and then only where it is, one word a move.
+- Flips: when two framebuffers fit the display's SRAM (640x480x2, and
+  320x200 at either depth: all but 640x480x4, which is all of it), the
+  rows go to the one not shown and core 1 shows it from the next frame's
+  start, so no frame shows half a draw. The next draw first copies those
+  rows into the other one (SRAM to SRAM, fast) once core 1 shows the new
+  one. `CRYSTALX_NOFLIP=1` turns flips off, `CRYSTALX_ARROW=1` core 1's
+  pointer (and with it flips).
+- 640x480x4 has one framebuffer: the screen is the server's own, in
+  PSRAM, and the rows drawn (the first to the last, one copy) go to the
+  framebuffer by DMA, `RP_GLASS_CHASE`, with no tear. Core 1 feeds the
+  copy to the XIP stream only rows it has read of the frame on its way
+  (`FEATURE_COPY`, `boot/src/video.rs` `copy_step`), so that frame
+  shows none of the draw and the next all of it; each row has about a
+  frame to be written in, which the stream does even when PSRAM is busy
+  (10 MB/s and more; core 1 reads 10). The copy runs on a thread; until
+  it is done the server handles input but nothing that can draw
+  (`Glass::settle`). A program that redraws the whole screen every frame
+  goes about a quarter slower for that (xtear: 86 s against 67 s for 1,200
+  frames); the pointer doesn't wait. On the board (2026-12-01): 1,201
+  presents watched by the driver (`vbl_check`) with none late or early,
+  and no torn frame in 15 grabbed through an HDMI capture card, where the
+  CPU's copy (`CRYSTALX_NOCHASE=1`, or an older core 1) tore 2 in 15.
 
 #### DMA presents: tried, off by default
 
@@ -90,6 +118,14 @@ To be worth it a present would have to return at once (the server only
 waiting before the next one) and the copy run in the vertical blank
 (about 1.4 ms, some 20 KB a frame at the stream's speed), which needs
 core 1 to say when the active part ends.
+
+What came of it (2026-12-01) is `RP_GLASS_CHASE`, above. Timed from Linux
+(an hrtimer) a copy started at the picture's end was late now and then:
+the timer ran up to 1.7 ms late, and the blank leaves about 0.5 ms; started
+earlier, an idle stream (up to 45 MB/s) overtook core 1. Core 1 starting
+it from its NMI was never late, but with every load at once it had no rows
+to spare. Fed behind core 1's reads, a row has a frame. (The server no
+longer has `CRYSTALX_DMA`.)
 
 ## What it is
 

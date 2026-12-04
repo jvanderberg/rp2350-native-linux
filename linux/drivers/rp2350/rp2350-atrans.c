@@ -880,8 +880,14 @@ bool atrans_block_move(struct mm_struct *mm, struct atrans_text *t, unsigned lon
 		mm->context.atrans_kva = dst;
 	else
 		t->kva = dst;
-	if (self) {
-		/* current goes on running: its windows, now */
+	/*
+	 * current goes on running: its windows, now. Unless its data block
+	 * isn't there (being swapped in: this move is the room being made
+	 * for it): then nothing is mapped at ATRANS_TP, both windows stay
+	 * unloaded, and the swap-in loads them once the block is back
+	 * (ensure_loaded).
+	 */
+	if (self && cur->context.atrans_kva) {
 		atrans_map(cur->context.atrans_kva, cur->context.atrans_size);
 		text_map(cur);
 		mpu_confine(cur);
@@ -981,12 +987,15 @@ void ensure_loaded(struct mm_struct *mm)
 	local_irq_restore(flags);
 }
 
-/* Size to grow to when `need` bytes of window are needed: half as big
- * again, plus slack, but never a bigger power-of-two run than `need`
- * itself needs (that is what alloc_pages_exact has to find free). */
+/* Size to grow to when `need` bytes of window are needed: what is needed
+ * plus slack (an eighth of the old size, at least ATRANS_SLACK), but never
+ * a bigger power-of-two run than `need` itself needs (that is what
+ * alloc_pages_exact has to find free). Growing by half again kept up to a
+ * third of the block unused at a process's peak (rsc's compiles: ~480 KiB
+ * of 2 MiB), and ru_maxrss counts it. */
 static unsigned long grow_target(unsigned long old, unsigned long need)
 {
-	unsigned long want = max(need + ATRANS_SLACK, old + old / 2);
+	unsigned long want = need + max(ATRANS_SLACK, old / 8);
 
 	want = PAGE_ALIGN(min(want, ATRANS_MAX));
 	if (get_order(want) > get_order(need))
@@ -1126,10 +1135,38 @@ static void atrans_maybe_shrink(struct mm_struct *mm)
 /* ---- shared text ------------------------------------------------------------- */
 
 /*
+ * Read len bytes of file at *pos into the text block at kva, at offset off.
+ * A block in the kernel's RAM directly; one in the high pool through a
+ * bounce page and the uncached alias. Returns the bytes read or an error.
+ */
+static ssize_t text_read(struct file *file, unsigned long kva, unsigned long off, size_t len,
+			 loff_t *pos)
+{
+	ssize_t r = 0, done = 0;
+	void *b;
+
+	if (block_direct(kva))
+		return kernel_read(file, (void *)(kva + off), len, pos);
+	b = (void *)__get_free_page(GFP_KERNEL);
+	if (!b)
+		return -ENOMEM;
+	while ((size_t)done < len) {
+		r = kernel_read(file, b, min_t(size_t, len - done, PAGE_SIZE), pos);
+		if (r <= 0)
+			break;
+		memcpy(notrans(kva) + off + done, b, r);
+		done += r;
+	}
+	free_page((unsigned long)b);
+	return done ?: r;
+}
+
+/*
  * The text of the program being exec'd (its PT_LOADs in the text window,
  * all read-only, ending at thi): an existing block for the same file, or a
  * new one filled from it. Filled through the cached kernel alias and then
- * written back: no window maps the new block yet.
+ * written back (no window maps the new block yet), or, in the high pool,
+ * through the uncached alias.
  */
 static struct atrans_text *text_get(struct linux_binprm *bprm, struct elf32_phdr *ph, int n,
 				    unsigned long tlo, unsigned long thi)
@@ -1162,13 +1199,12 @@ static struct atrans_text *text_get(struct linux_binprm *bprm, struct elf32_phdr
 		t = ERR_PTR(-ENOMEM);
 		goto out;
 	}
-	memset((void *)t->kva, 0, size);
+	memset(block_direct(t->kva) ? (void *)t->kva : notrans(t->kva), 0, size);
 	for (i = 0; i < n; i++) {
 		if (ph[i].p_type != PT_LOAD || ph[i].p_vaddr < ATRANS_TEXT || !ph[i].p_filesz)
 			continue;
 		pos = ph[i].p_offset;
-		r = kernel_read(bprm->file, (void *)(t->kva + ph[i].p_vaddr - ATRANS_TEXT),
-				ph[i].p_filesz, &pos);
+		r = text_read(bprm->file, t->kva, ph[i].p_vaddr - ATRANS_TEXT, ph[i].p_filesz, &pos);
 		if (r != ph[i].p_filesz) {
 			block_free(t->kva, size);
 			kfree(t);
@@ -1609,6 +1645,12 @@ void rp2350_atrans_statm(struct mm_struct *mm, unsigned long *text, unsigned lon
 unsigned long rp2350_atrans_free_pages(void)
 {
 	return atrans_pool_free_bytes() >> PAGE_SHIFT;
+}
+
+/* si_meminfo(): the high pool is RAM the page allocator doesn't know of */
+unsigned long rp2350_atrans_total_pages(void)
+{
+	return atrans_pool_high_size() >> PAGE_SHIFT;
 }
 
 /* the end of /proc/meminfo */

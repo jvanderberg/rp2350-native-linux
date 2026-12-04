@@ -22,7 +22,8 @@
 //! | 60 | passphrase (64 bytes) |
 //! | 124 | display (0: off; else `glass::mode::MODES` index + 1), USB port (`USB_*`), 0, 0 |
 //! | 128 | HDMI: the + pins of CK, D0, D1, D2 (all 0: the DVI Sock's) |
-//! | 132 | reserved for options to come, zero (covered by the CRC) |
+//! | 132 | PSRAM past 8 MiB (0: unused; 1: Linux's ATRANS high pool), flash and PSRAM clock (`QMI_*`), 0, 0 |
+//! | 136 | reserved for options to come, zero (covered by the CRC) |
 //! | 1024 | not used |
 //!
 //! The sector as tools/wifi.sh left it (magic "WIFI", the network only) is
@@ -69,7 +70,24 @@ pub struct Config {
     pub usb: u8,
     /// The + pins of the HDMI CK, D0, D1 and D2 pairs; all 0: the DVI Sock's.
     pub hdmi: [u8; 4],
+    /// `PSRAM_HIGH_*`: what PSRAM past the kernel's 8 MiB is for.
+    pub psram_high: u8,
+    /// `QMI_*`: how fast the flash and the PSRAM run.
+    pub qmi: u8,
 }
+
+/// The flash and PSRAM clock (QMI SCK, clk_sys over a whole divider): full
+/// runs them at up to 116 MHz (112 at 336 MHz); reduced at up to 88 MHz
+/// (84 at 336 MHz), for a board whose QMI lines run close enough to the
+/// radio to drown its 2.4 GHz reception (one PCB received at a quarter of
+/// the speed at 112 MHz).
+pub const QMI_FULL: u8 = 0;
+pub const QMI_REDUCED: u8 = 1;
+
+/// PSRAM past the kernel's 8 MiB (a 16 MiB chip): unused, or the ATRANS
+/// high pool (Linux's processes' memory, `/chosen/rp2350,psram-high`).
+pub const PSRAM_HIGH_OFF: u8 = 0;
+pub const PSRAM_HIGH_POOL: u8 = 1;
 
 pub const SD_MISO: usize = 0;
 pub const SD_SCK: usize = 2;
@@ -103,7 +121,14 @@ impl Config {
         display: 0,
         usb: USB_CONSOLE,
         hdmi: [0; 4],
+        psram_high: PSRAM_HIGH_OFF,
+        qmi: QMI_FULL,
     };
+
+    /// The most the flash and PSRAM clock may be (`board::qmi_clkdiv`).
+    pub fn qmi_max_hz(&self) -> u32 {
+        if self.qmi == QMI_REDUCED { 88_000_000 } else { 116_000_000 }
+    }
 
     /// The display's mode, if it is on.
     pub fn mode(&self) -> Option<&'static glass::mode::Mode> {
@@ -153,6 +178,8 @@ impl Config {
             display: b(124),
             usb: b(125),
             hdmi: [b(128), b(129), b(130), b(131)],
+            psram_high: b(132),
+            qmi: b(133),
         };
         for i in 0..32 {
             c.ssid[i] = b(28 + i);
@@ -208,6 +235,8 @@ impl Config {
         out[124] = self.display;
         out[125] = self.usb;
         out[128..132].copy_from_slice(&self.hdmi);
+        out[132] = self.psram_high;
+        out[133] = self.qmi;
         let crc = crc32(out[12..LEN].iter().copied());
         out[8..12].copy_from_slice(&crc.to_le_bytes());
     }
@@ -259,6 +288,12 @@ impl Config {
             USB_KEYBOARD if self.display == 0 => return Err("a USB keyboard needs the HDMI display (it is the console then)"),
             USB_KEYBOARD => {}
             _ => return Err("unknown USB port setting"),
+        }
+        if self.psram_high > PSRAM_HIGH_POOL {
+            return Err("unknown setting for PSRAM past 8 MiB");
+        }
+        if self.qmi > QMI_REDUCED {
+            return Err("unknown flash and PSRAM clock");
         }
         Ok(())
     }

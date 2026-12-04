@@ -9,8 +9,8 @@
 //! countdown.
 //!
 //! Keys: up/down choose a line, left/right change its value, Enter opens a
-//! line's list (CPU speed, PSRAM chip select, SD card pins, display, USB
-//! port), edits its text (Wi-Fi pins and network, HDMI pins, countdown) or
+//! line's list (CPU speed, PSRAM chip select, PSRAM past 8 MiB, flash and
+//! PSRAM clock, SD card pins, display, USB port), edits its text (Wi-Fi pins and network, HDMI pins, countdown) or
 //! runs the action, Esc cancels, Ctrl-L draws the screen again.
 //!
 //! The display's mode sets the CPU speed (`glass::mode`): choosing a mode
@@ -19,7 +19,7 @@
 use core::fmt::Write as _;
 
 use crate::board::{self, CPU_PRESETS, Mhz};
-use crate::config::{self, Config, CS_AUTO, SD_MISO, USB_CONSOLE, USB_KEYBOARD, WL_CLK, WL_DIO};
+use crate::config::{self, Config, CS_AUTO, PSRAM_HIGH_POOL, QMI_REDUCED, SD_MISO, USB_CONSOLE, USB_KEYBOARD, WL_CLK, WL_DIO};
 use glass::hstx::{DVI_SOCK, partner};
 use glass::mode::MODES;
 use crate::console::{self, Console};
@@ -52,6 +52,8 @@ pub struct Hw<'a> {
 enum Row {
     Cpu,
     Psram,
+    PsramHigh,
+    Qmi,
     Sd,
     Wifi(usize),
     Ssid,
@@ -68,9 +70,11 @@ enum Row {
     Defaults,
 }
 
-const ROWS: [Row; 19] = [
+const ROWS: [Row; 21] = [
     Row::Cpu,
     Row::Psram,
+    Row::PsramHigh,
+    Row::Qmi,
     Row::Sd,
     Row::Wifi(0),
     Row::Wifi(1),
@@ -90,8 +94,9 @@ const ROWS: [Row; 19] = [
     Row::Defaults,
 ];
 const WIFI_LABELS: [&str; 4] = ["Wi-Fi WL_ON", "Wi-Fi DIO", "Wi-Fi CS", "Wi-Fi CLK"];
-/// The screen line of ROWS[0]; the actions come after a blank line.
-const FIRST_LINE: usize = 3;
+/// The screen line of ROWS[0], under the title; the actions (marked `>`)
+/// follow the settings, and the last one is on line 22.
+const FIRST_LINE: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Key {
@@ -309,6 +314,8 @@ fn value(st: &State, row: Row, l: &mut Line) {
             }
         }
         Row::Usb => usb_text(l, c.usb),
+        Row::PsramHigh => psram_high_text(l, c.psram_high),
+        Row::Qmi => qmi_text(l, c.qmi),
         Row::Countdown => {
             let _ = write!(l, "{} s", c.countdown);
             if c.countdown == 0 {
@@ -338,6 +345,20 @@ fn display_text(l: &mut Line, i: usize) {
     }
 }
 
+fn psram_high_text(l: &mut Line, v: u8) {
+    let _ = l.write_str(match v {
+        PSRAM_HIGH_POOL => "Linux's programs (a 16 MiB chip's upper half)",
+        _ => "unused (Linux's RAM is the first 8 MiB)",
+    });
+}
+
+fn qmi_text(l: &mut Line, v: u8) {
+    let _ = l.write_str(match v {
+        QMI_REDUCED => "reduced, up to 88 MHz (less noise for Wi-Fi)",
+        _ => "full, up to 116 MHz",
+    });
+}
+
 fn usb_text(l: &mut Line, usb: u8) {
     let _ = l.write_str(match usb {
         USB_KEYBOARD => "keyboards under Linux (the console is the display)",
@@ -353,6 +374,8 @@ fn choices(row: Row) -> usize {
         Row::Cpu => CPU_PRESETS.len(),
         Row::Display => 1 + MODES.len(),
         Row::Usb => 2,
+        Row::PsramHigh => 2,
+        Row::Qmi => 2,
         Row::Psram => 1 + pins::CS1_PINS.iter().filter(|&&p| pins::exists(p)).count(),
         // a block of four pins in the SPI order (RX, CSn, SCK, TX), which
         // also picks the SPI: GP0-3 SPI0, GP4-7 SPI0, GP8-11 SPI1, ...
@@ -386,6 +409,8 @@ fn chosen(c: &Config, row: Row) -> Option<usize> {
         Row::Cpu => board::ORDER.iter().position(|&p| p == c.cpu),
         Row::Display => Some(usize::from(c.display)),
         Row::Usb => Some(usize::from(c.usb)),
+        Row::PsramHigh => Some(usize::from(c.psram_high)),
+        Row::Qmi => Some(usize::from(c.qmi)),
         Row::Psram => (0..choices(row)).find(|&i| psram_choice(i) == c.psram_cs),
         Row::Sd => sd_group(c),
         _ => None,
@@ -405,6 +430,8 @@ fn choose(c: &mut Config, row: Row, i: usize) {
             }
         }
         Row::Usb => c.usb = i as u8,
+        Row::PsramHigh => c.psram_high = i as u8,
+        Row::Qmi => c.qmi = i as u8,
         Row::Psram => c.psram_cs = psram_choice(i),
         Row::Sd => {
             let base = (i * 4) as u8;
@@ -447,6 +474,8 @@ fn choice_text(c: &Config, row: Row, i: usize, l: &mut Line) {
             }
         }
         Row::Usb => usb_text(l, i as u8),
+        Row::PsramHigh => psram_high_text(l, i as u8),
+        Row::Qmi => qmi_text(l, i as u8),
         Row::Psram => match psram_choice(i) {
             CS_AUTO => {
                 let _ = write!(l, "find at boot");
@@ -473,6 +502,8 @@ fn label(row: Row) -> &'static str {
     match row {
         Row::Cpu => "CPU speed",
         Row::Psram => "PSRAM chip select",
+        Row::PsramHigh => "PSRAM past 8 MiB",
+        Row::Qmi => "Flash/PSRAM clock",
         Row::Sd => "SD card pins",
         Row::Wifi(i) => WIFI_LABELS[i],
         Row::Ssid => "Wi-Fi network",
@@ -481,7 +512,7 @@ fn label(row: Row) -> &'static str {
         Row::HdmiPins => "HDMI pins",
         Row::Usb => "USB port (Linux)",
         Row::Countdown => "Setup countdown",
-        Row::FindPsram => "Find the PSRAM",
+        Row::FindPsram => "Find and test the PSRAM",
         Row::TestSd => "Test the SD card",
         Row::TestRadio => "Test the Wi-Fi radio",
         Row::SaveBoot => "Save and boot",
@@ -516,7 +547,7 @@ fn goto_at(line: usize, col: usize) {
 
 /// The screen line of ROWS[i].
 fn line_of(i: usize) -> usize {
-    FIRST_LINE + i + usize::from(is_action(ROWS[i]))
+    FIRST_LINE + i
 }
 
 /// The open list, drawn as a box under its line (or above the status line
@@ -636,9 +667,6 @@ fn draw(hw: &mut Hw, st: &State) {
         .as_str()
     );
     console::ring_write(l.as_bytes());
-    goto(2);
-    console::ring_write(BODY);
-    console::ring_write(" ──────────────────────────────────────────────────────────────────────────────".as_bytes());
     for i in 0..ROWS.len() {
         draw_row(st, i);
         flush(hw);
@@ -810,21 +838,57 @@ fn sd_pins_ok(st: &mut State) -> bool {
 fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
     match row {
         Row::FindPsram => {
+            // the chip select (the one set first, then the free CS1 pins),
+            // its size, then every byte written and read back
             status(st, format_args!("Looking for the PSRAM..."));
             draw_status(st);
             flush(hw);
             let used = st.cfg.used_pins();
-            let found = pins::CS1_PINS
-                .iter()
-                .copied()
-                .filter(|&p| pins::exists(p) && (used.name(p).is_none() || p == st.cfg.psram_cs))
-                .find(|&p| board::psram_probe(p, hw.sys_hz).inspect(|_| pins::release(p)).is_some());
-            match found {
-                Some(p) => {
-                    st.cfg.psram_cs = p;
-                    status(st, format_args!("PSRAM found: its chip select is GP{}.", p));
+            let mut cands = [0u8; 4];
+            let mut n = 0;
+            if st.cfg.psram_cs != CS_AUTO {
+                cands[0] = st.cfg.psram_cs;
+                n = 1;
+            }
+            for &p in &pins::CS1_PINS {
+                if pins::exists(p) && used.name(p).is_none() && n < cands.len() {
+                    cands[n] = p;
+                    n += 1;
                 }
-                None => status(st, format_args!("No PSRAM answered on GP0, GP8, GP19 or GP47 (pins in use skipped).")),
+            }
+            board::flash_clock(hw.sys_hz, st.cfg.qmi_max_hz());
+            let Ok(ps) = board::psram_init(None, &cands[..n], hw.sys_hz, st.cfg.qmi_max_hz()) else {
+                status(st, format_args!("No PSRAM answered on GP0, GP8, GP19 or GP47 (pins in use skipped)."));
+                return None;
+            };
+            st.cfg.psram_cs = ps.cs;
+            let mut shown = u64::MAX;
+            let r = board::psram_test(ps.size, |done| {
+                let pct = u64::from(done) * 100 / (2 * u64::from(ps.size));
+                if pct != shown {
+                    shown = pct;
+                    status(st, format_args!("PSRAM found on GP{}, {} KiB: testing, {}%", ps.cs, ps.size >> 10, pct));
+                    draw_status(st);
+                }
+                poll(hw.con);
+            });
+            pins::release(ps.cs);
+            match r {
+                Ok(()) => status(st, format_args!(
+                    "PSRAM on GP{}: {} KiB at {} MHz, test passed.{}",
+                    ps.cs,
+                    ps.size >> 10,
+                    ps.sck_hz / 1_000_000,
+                    if ps.size > 8 << 20 { "" } else { " Nothing past 8 MiB." }
+                )),
+                Err((at, want, got)) => status(st, format_args!(
+                    "PSRAM on GP{}, {} KiB: FAILED at {:#x}, wrote {:08x}, read {:08x}.",
+                    ps.cs,
+                    ps.size >> 10,
+                    at,
+                    want,
+                    got
+                )),
             }
         }
         Row::TestSd => {

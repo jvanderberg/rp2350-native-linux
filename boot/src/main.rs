@@ -11,7 +11,8 @@
 //!    for it (`boot`); otherwise the countdown, where a key opens it;
 //! 4. PSRAM on QMI CS1 (setup again if none answers) and the kernel's RAM:
 //!    ATRANS5/6 map up to 8 MiB of it at 0x11400000 (ATRANS4, 0x11000000,
-//!    stays for user processes);
+//!    and ATRANS7, 0x11c00000, stay for user processes); PSRAM past 8 MiB
+//!    goes to Linux's ATRANS high pool, through the tree, if setup says so;
 //! 5. the peripherals core 1 runs (the SD card on SPI0 or SPI1, the Wi-Fi
 //!    radio on PIO0, on the config's pins), then core 1;
 //! 6. the device tree for Linux (`fdt`: the one in flash at `DTB` with the
@@ -82,8 +83,11 @@ const CONSOLE_KEEP_MAX_US: u64 = 3_000_000;
 static mut USB_BUS: MaybeUninit<UsbBusAllocator<hal::usb::UsbBus>> = MaybeUninit::uninit();
 /// The config this boot runs with (the Wi-Fi network is borrowed from it).
 static mut CONFIG: config::Config = config::Config::DEFAULT;
-/// 24 KiB (6144 words): the radio's driver future lives on it.
-static CORE1_STACK: hal::multicore::Stack<6144> = hal::multicore::Stack::new();
+/// 23.5 KiB (6016 words): the radio's driver future lives on it. At most
+/// 13.5 KiB was used after a boot with Wi-Fi up (read over SWD, 2026-11-30:
+/// the stack starts zeroed); 512 bytes went to the display's pointer and
+/// flips in core 1's handler (SRAM is tight: memory.x).
+static CORE1_STACK: hal::multicore::Stack<6016> = hal::multicore::Stack::new();
 
 const NVIC_ISER0: usize = 0xe000_e100;
 const NVIC_ICPR0: usize = 0xe000_e280;
@@ -346,7 +350,8 @@ fn main() -> ! {
     board::bootsel_if_requested();
     boot::bootsel_if_requested();
     boot::watchdog_off();
-    rtt_init_print!();
+    // 768 bytes, not the default 1 KiB: RAM is short (memory.x, core 0's stack)
+    rtt_init_print!(rtt_target::ChannelMode::NoBlockSkip, 768);
     let mut pac = hal::pac::Peripherals::take().unwrap();
     let mut watchdog = hal::Watchdog::new(pac.WATCHDOG);
     // this boot counts as failed until Linux's init says otherwise, and the
@@ -362,6 +367,7 @@ fn main() -> ! {
     let preset = &board::CPU_PRESETS[usize::from(cpu)];
     let clocks = board::init_clocks(
         preset,
+        cfg.qmi_max_hz(),
         pac.XOSC,
         pac.CLOCKS,
         pac.PLL_SYS,
@@ -420,6 +426,8 @@ fn main() -> ! {
         None => {}
     }
 
+    // the flash clock again, in case setup changed it
+    board::flash_clock(sys_hz, cfg.qmi_max_hz());
     // PSRAM first: its setup puts the QMI in direct mode, when no other core
     // may fetch from flash (core 1 starts below)
     let ps = loop {
@@ -433,7 +441,7 @@ fn main() -> ! {
                 n += 1;
             }
         }
-        match board::psram_init(want, &cands[..n], sys_hz) {
+        match board::psram_init(want, &cands[..n], sys_hz, cfg.qmi_max_hz()) {
             Ok(p) => break p,
             Err(e) => {
                 say_now(hw.con, format_args!("nativeboot: PSRAM init failed: {:?}\n", e));
@@ -488,7 +496,9 @@ fn main() -> ! {
     // at the stock speed), and the tree must have room for its area
     let mode = cfg.mode().filter(|m| m.cpu_khz * 1000 == sys_hz);
     let want = fdt::Want { display: mode.is_some(), keyboard: cfg.usb == config::USB_KEYBOARD };
-    let tree = fdt::patch(DTB, cfg, ps.cs, mem, sys_hz, want);
+    // PSRAM past the kernel's RAM: Linux's ATRANS high pool, if setup says so
+    let high = if cfg.psram_high == config::PSRAM_HIGH_POOL { ps.size - mem } else { 0 };
+    let tree = fdt::patch(DTB, cfg, ps.cs, mem, high, sys_hz, want);
     let display = match mode {
         Some(m) if tree.display => video::start(m, cfg.display, cfg.hdmi_pins(), sys_hz),
         _ => false,
@@ -500,11 +510,12 @@ fn main() -> ! {
     mc.cores()[1].spawn(CORE1_STACK.take().unwrap(), move || core1_loop(io, sys_hz)).unwrap();
 
     say(format_args!(
-        "nativeboot: PSRAM {} KiB (CS GP{}) at {} MHz, kernel RAM {} KiB at 0x11400000; kernel {:#x}, DTB {:#x}{}\n",
+        "nativeboot: PSRAM {} KiB (CS GP{}) at {} MHz, kernel RAM {} KiB at 0x11400000, high pool {} KiB; kernel {:#x}, DTB {:#x}{}\n",
         ps.size >> 10,
         ps.cs,
         ps.sck_hz / 1_000_000,
         (mem - if tree.addr == DTB { 0 } else { fdt::RESERVE }) >> 10,
+        if tree.addr == DTB { 0 } else { high >> 10 },
         KERNEL,
         tree.addr,
         if tree.addr == DTB { " (unpatched)" } else { "" }

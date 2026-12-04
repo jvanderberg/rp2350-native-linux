@@ -79,6 +79,17 @@ pub struct Server {
     pub cat: Catalog,
     pub fe: Vec<FeCmd>,
     pub dirty: HashSet<u32>,
+    /// Screen rows drawn in since the last show, device pixels.
+    pub dirty_rows: Vec<(i32, i32)>,
+    /// The screen's picture, which windows draw in (`layout`).
+    pub screen: PixRef,
+    /// What of each window can be seen, as on the screen now (`layout`).
+    pub shown: HashMap<u32, crate::layout::Shown>,
+    /// The screen is the server's (false while another console is shown:
+    /// every window is then kept in its own pixels).
+    pub screen_on: bool,
+    /// Windows were mapped, moved or stacked: `refresh` is due.
+    pub layout_dirty: bool,
     pub input: Input,
     /// the window system's clipboard text, when it (not an X client) owns
     /// CLIPBOARD and PRIMARY
@@ -131,6 +142,11 @@ impl Server {
             cat: Catalog::new(),
             fe: Vec::new(),
             dirty: HashSet::new(),
+            dirty_rows: Vec::new(),
+            screen: Pix::new_ref(screen.0, screen.1, crate::visual::get().depth, scale),
+            shown: HashMap::new(),
+            screen_on: true,
+            layout_dirty: true,
             input: Input::default(),
             os_clip: None,
             sync_primary: true,
@@ -536,6 +552,11 @@ impl Server {
                 eprintln!("crystalx: client {} request {}.{}: error {} ({:#x})", cid, rq[0], rq[1], e.code, e.val);
             }
             self.send_error(cid, e);
+        }
+        // windows mapped, moved or stacked: the screen as they now are,
+        // before the next request draws
+        if self.layout_dirty {
+            self.refresh();
         }
     }
 

@@ -10,7 +10,8 @@ of flash.
 On core 0, the stub:
 
 1. Reads the board config (below) and sets the clocks to its CPU speed,
-   and the flash's QSPI clock to at most 116 MHz.
+   and the flash's QSPI clock to at most 116 MHz (88 MHz when the
+   Flash/PSRAM clock setting is reduced).
 2. Sets up the console rings in SRAM8/9 (0x20080000), the I/O area
    (0x20068000) and the USB console, which core 0 polls until core 1 takes
    it over.
@@ -45,6 +46,8 @@ writes it: Linux's flash routine refuses that sector.
 |---|---|
 | CPU speed | one of those below (set by the display's mode while the display is on) |
 | PSRAM chip select | GP0, GP8, GP19 or GP47 (the pins QMI CS1 can be on), or found at boot |
+| PSRAM past 8 MiB | unused (the default), or Linux's programs: on a 16 MiB chip, the upper half becomes the ATRANS high pool ([memory.md](memory.md#the-high-pool)) |
+| Flash/PSRAM clock | full, up to 116 MHz (the default), or reduced, up to 88 MHz: the QMI's lines can be loud enough on some boards to cut the Wi-Fi's receive rate (at 336 MHz, reduced gives 84 MHz instead of 112) |
 | SD card | a block of four pins in the SPI order, MISO, CS, SCK, MOSI (GP0–3, GP4–7, ... GP44–47); the block decides SPI0 or SPI1 (GP8–11, SPI1, by default) |
 | Wi-Fi radio | WL_ON, DIO, CS, CLK: any pins, with DIO and CLK both in GP0–31 or both in GP16–47 (PIO0 sees 32 at a time) |
 | Wi-Fi network | name and WPA passphrase (none for an open network) |
@@ -66,11 +69,13 @@ network, as before, so a board without a terminal keeps booting; save in
 setup to replace it.
 
 **The screen.** Up and down choose a line, and left and right change its
-value. Enter on CPU speed, PSRAM chip select, SD card pins, Display or USB
-port opens a list of the choices (up and down, Enter to take one; a choice
+value. Enter on CPU speed, PSRAM chip select, PSRAM past 8 MiB, Flash/PSRAM clock, SD card
+pins, Display or USB port opens a list of the choices (up and down, Enter to take one; a choice
 whose pins something else uses says so). On the Wi-Fi lines, the HDMI pins
 and the countdown, Enter types a value. On an action, it runs it. Esc cancels, and Ctrl-L draws the
-screen again. The actions find the PSRAM, test the SD
+screen again. The actions find the PSRAM and test it (its chip
+select, its size, and every word written and read back twice, with an
+address-dependent pattern and its complement: a few seconds for 16 MiB), test the SD
 card (it reports the card's size; pins the radio or the PSRAM has are
 refused) and the radio (it powers the chip and reads its bus test word,
 0xFEEDBEAD), save and boot, boot the saved settings (dropping what was
@@ -129,7 +134,7 @@ HDMI". It has booted Linux to login on the board in each display mode,
 with the radio and the SD card in use.
 
 The flash and the PSRAM run at clk_sys over the smallest divider that
-gives at most 116 MHz; the flash's read delay is at least 5.7 ns at each
+gives at most 116 MHz (88 MHz with the reduced Flash/PSRAM clock); the flash's read delay is at least 5.7 ns at each
 speed (`board.rs`). Each of the first five settings was tested on the board, set and saved
 through the setup screen: Linux booted to login with the SD card, swap
 and Wi-Fi up, and:

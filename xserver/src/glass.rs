@@ -10,17 +10,33 @@
 //!   it has the display: the framebuffer's format, the palette and the
 //!   owner word, then the pixels. Switched away from, it lets go and stops
 //!   drawing; switched back to, it takes the display and draws it all.
-//! - **Damage** is kept by bands of `BAND` rows: a band some window drew in
-//!   is composed again (`screen::rows_raw`, palette entries), the pointer's
-//!   arrow put over it, and the band packed into the framebuffer, at most
-//!   every `FRAME`.
+//! - **The screen is the framebuffer.** The windows draw straight into
+//!   the server's screen (`layout`): with two framebuffers (640x480x2 and
+//!   320x200, which fit the area twice), that is the one core 1 isn't
+//!   showing, and every `FRAME` that something was drawn core 1 is told to
+//!   show it from its next frame (`FEATURE_FLIP`), so no frame shows a draw
+//!   half done; then the rows drawn are copied to the other one (SRAM to
+//!   SRAM), which is drawn in next. 640x480x4 fills the area: the screen is
+//!   then the server's own (in PSRAM), and the rows drawn go to the one
+//!   framebuffer by DMA with no tear (`RP_GLASS_CHASE`, `FEATURE_COPY`):
+//!   core 1 lets the copy write only rows it has read of the frame on its
+//!   way, so that frame shows none of the draw and the next all of it. The
+//!   copy runs on a thread of its own; until it is done the server handles
+//!   input but nothing that can draw (`settle`), so the screen it reads
+//!   from holds still. With an older core 1, or `CRYSTALX_NOCHASE`, the
+//!   rows are copied by the CPU (which can tear).
+//! - **The pointer** is core 1's to draw (`FEATURE_POINTER`): moving it is
+//!   a word written, nothing drawn.
+//! - **Switched away**, with flips, the windows are copied into their own
+//!   pixels before the console lets go (the area becomes text), and back
+//!   onto the screen when it is ours again.
 
 use crate::server::Server;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
-const MAP: usize = 0x25900;
+const MAP: usize = 0x25940;
 const MAGIC: u32 = u32::from_le_bytes(*b"GLAS");
 const VERSION: u32 = 4;
 const VERSION_OFF: usize = 0x004;
@@ -28,6 +44,19 @@ const SIZE_OFF: usize = 0x008;
 const OWNER_OFF: usize = 0x020;
 const OWNER_FB: u32 = 2;
 const FB_FORMAT_OFF: usize = 0x03c;
+const FEATURES_OFF: usize = 0x018;
+const SHOWN_AT_OFF: usize = 0x01c;
+const SHOW_AT_OFF: usize = 0x040;
+const POINTER_AT_OFF: usize = 0x044;
+const POINTER_OFF: usize = 0x048;
+const POINTER_COLOURS_OFF: usize = 0x04c;
+const POINTER_ROWS_OFF: usize = 0x25900;
+const FEATURE_FLIP: u32 = 1 << 0;
+const FEATURE_POINTER: u32 = 1 << 1;
+const FEATURE_COPY: u32 = 1 << 2;
+/// _IOW('G', 3, struct rp_glass_present)
+const RP_GLASS_CHASE: libc::c_ulong = 0x400c_4703;
+const FB_MAX: usize = 640 * 480 / 2;
 const PALETTE_OFF: usize = 0x0a0;
 const FB: usize = 0x100;
 
@@ -63,8 +92,6 @@ struct VtStat {
     state: u16,
 }
 
-/// Rows composed at a time.
-const BAND: i32 = 16;
 /// The least time between two draws.
 const FRAME: Duration = Duration::from_millis(50);
 
@@ -103,17 +130,76 @@ pub struct Glass {
     w: i32,
     h: i32,
     depth: u8,
+    /// Screen rows drawn in since the last show.
     dirty: Vec<bool>,
-    /// Where the arrow is (its hot spot).
+    /// Core 1 draws the pointer (`FEATURE_POINTER`).
+    hw_pointer: bool,
+    /// Two framebuffers, flipped between (`FEATURE_FLIP`, and they fit).
+    flip: bool,
+    /// The framebuffer drawn in, with flips: its offset from `FB`.
+    back: usize,
+    /// Where the pointer is (its hot spot).
     ptr: (i32, i32),
     last: Instant,
-    rows: Vec<u32>,
-    /// Whether the kernel copies rows for us (RP_GLASS_PRESENT, DMA);
-    /// false once it says it can't.
-    dma: bool,
     /// The glassterm the console had, given it back at the end.
     glassterm: Option<i32>,
-    _glass: File,
+    /// /dev/glass (None once let go, at the end).
+    glass: Option<File>,
+    /// Copies by RP_GLASS_CHASE, on their own thread (`FEATURE_COPY`,
+    /// one framebuffer).
+    chase: Option<Chase>,
+}
+
+/// The thread that makes the copies, and whether one is under way.
+struct Chase {
+    tx: std::sync::mpsc::Sender<[u32; 3]>,
+    busy: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl Chase {
+    /// The thread uses `glass`'s descriptor, not a copy of it: the server
+    /// closes /dev/glass before it gives the console back (Glass's drop),
+    /// and a copy closed after that would look to the driver like a
+    /// server that died, which puts the console back to text under the
+    /// glassterm that just took it. Nothing is copied once the server has
+    /// settled, so the descriptor isn't used after it is closed.
+    fn start(glass: &File) -> Option<Chase> {
+        let fd = glass.as_raw_fd();
+        let (tx, rx) = std::sync::mpsc::channel::<[u32; 3]>();
+        let busy = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let b = busy.clone();
+        crate::net::spawn(move || {
+            for p in rx {
+                // SAFETY: RP_GLASS_CHASE takes a pointer to its three words;
+                // fd is open while copies are sent (see above).
+                if unsafe { libc::ioctl(fd, RP_GLASS_CHASE as _, p.as_ptr()) } < 0 {
+                    eprintln!("crystalx: RP_GLASS_CHASE: {}", std::io::Error::last_os_error());
+                }
+                let (m, cv) = &*b;
+                *m.lock().unwrap() = false;
+                cv.notify_all();
+            }
+        });
+        Some(Chase { tx, busy })
+    }
+
+    /// Rows `at..at + len` of the screen at `src` to the framebuffer.
+    fn copy(&self, src: *const u8, at: usize, len: usize) -> bool {
+        *self.busy.0.lock().unwrap() = true;
+        if self.tx.send([src as u32, at as u32, len as u32]).is_err() {
+            *self.busy.0.lock().unwrap() = false;
+            return false;
+        }
+        true
+    }
+
+    fn wait(&self) {
+        let (m, cv) = &*self.busy;
+        let mut b = m.lock().unwrap();
+        while *b {
+            b = cv.wait(b).unwrap();
+        }
+    }
 }
 
 fn ioctl(fd: &File, req: libc::c_ulong, arg: libc::c_ulong) -> std::io::Result<libc::c_int> {
@@ -159,8 +245,10 @@ pub fn stdin_vt() -> Option<u32> {
 }
 
 impl Glass {
-    /// The display for console `vt`, a `w` x `h` screen at the visual's depth.
-    pub fn open(vt: u32, w: i32, h: i32) -> Result<Glass, String> {
+    /// The display for console `vt`, the server's screen (a `w` x `h` at
+    /// the visual's depth).
+    pub fn open(vt: u32, srv: &mut Server) -> Result<Glass, String> {
+        let (w, h) = (srv.screen_w, srv.screen_h);
         let depth = crate::visual::get().depth;
         let small = match (w, h) {
             (640, 480) => false,
@@ -210,6 +298,17 @@ impl Glass {
         // the console ours: put back as text by the driver should this
         // end without doing it (RP_GLASS_CLAIM, _IOW('G', 2, int))
         let _ = ioctl(&glass, 0x4004_4702, vt as libc::c_ulong);
+        // SAFETY: as above.
+        let features = unsafe { area.add(FEATURES_OFF / 4).read_volatile() };
+        let hw_pointer = features & FEATURE_POINTER != 0;
+        if !hw_pointer {
+            eprintln!("crystalx: the display's core 1 draws no pointer (an older boot stub)");
+        }
+        let bytes = (w * depth as i32 / 8 * h) as usize;
+        let flip = features & FEATURE_FLIP != 0 && 2 * bytes <= FB_MAX && std::env::var_os("CRYSTALX_NOFLIP").is_none();
+        let chase = (!flip && !small && features & FEATURE_COPY != 0 && std::env::var_os("CRYSTALX_NOCHASE").is_none())
+            .then(|| Chase::start(&glass))
+            .flatten();
         let mut g = Glass {
             area,
             tty,
@@ -220,24 +319,23 @@ impl Glass {
             w,
             h,
             depth,
-            dirty: vec![false; ((h + BAND - 1) / BAND) as usize],
+            dirty: vec![false; h as usize],
+            hw_pointer,
+            flip,
+            back: 0,
             ptr: (w / 2, h / 2),
             last: Instant::now() - FRAME,
-            rows: vec![0; (w * BAND) as usize],
             glassterm,
-            // off: the kernel's DMA keeps the display in sync (it reads
-            // through the XIP stream) but is slower than the scan by less
-            // than it needs, and the server waits for it; the CPU's copy
-            // was better (README.md, "DMA presents"). CRYSTALX_DMA=1 tries it
-            dma: std::env::var_os("CRYSTALX_DMA").is_some_and(|v| v == "1"),
-            _glass: glass,
+            glass: Some(glass),
+            chase,
         };
         ioctl(&g.tty, KDSETMODE, KD_GRAPHICS).map_err(|e| format!("KDSETMODE: {e}"))?;
         ioctl(&g.tty, KDSKBMODE, K_OFF).map_err(|e| format!("KDSKBMODE: {e}"))?;
         let mut st = VtStat::default();
         if ioctl(&g.tty, VT_GETSTATE, &mut st as *mut _ as libc::c_ulong).is_ok() && u32::from(st.active) == vt {
-            g.take();
+            g.take(srv);
         } else {
+            g.away(srv);
             crate::net::hold(true);
         }
         Ok(g)
@@ -248,46 +346,146 @@ impl Glass {
         unsafe { self.area.add(off / 4).write_volatile(v) }
     }
 
-    /// The display ours: the palette, the format, then the owner word; all
-    /// of it to draw.
-    fn take(&mut self) {
+    fn rd(&self, off: usize) -> u32 {
+        // SAFETY: within the mapping (MAP bytes), word aligned.
+        unsafe { self.area.add(off / 4).read_volatile() }
+    }
+
+    /// Bytes in a framebuffer.
+    fn bytes(&self) -> usize {
+        (self.w * self.depth as i32 / 8 * self.h) as usize
+    }
+
+    /// Bytes in a row.
+    fn stride(&self) -> usize {
+        (self.w * self.depth as i32 / 8) as usize
+    }
+
+    fn fb(&self, at: usize) -> *mut u8 {
+        // SAFETY: both framebuffers are inside the mapping (`FB_MAX`).
+        unsafe { (self.area as *mut u8).add(FB + at) }
+    }
+
+    /// The framebuffer shown, with flips (the one not drawn in).
+    fn front(&self) -> usize {
+        if self.back == 0 { self.bytes() } else { 0 }
+    }
+
+    /// With flips, the server's screen made the back framebuffer.
+    fn bind(&self, srv: &Server) {
+        if !self.flip {
+            return;
+        }
+        let n = (self.w * self.h) as usize;
+        // SAFETY: the back framebuffer, inside the mapping, which lasts as
+        // long as the server (the screen is let go of in `away` and `drop`
+        // before it is unmapped); only the server's one thread touches it.
+        let v = unsafe { crate::raster::Mem::raw(self.fb(self.back), self.bytes()) };
+        srv.screen.borrow_mut().d = crate::raster::Buf::Packed { bits: self.depth, n, v };
+    }
+
+    /// The pointer's picture and colours for core 1 (`ARROW`: '#' colour
+    /// 1, black; '.' colour 2, white), then where it is, shown.
+    fn pointer_on(&self, rgb565: impl Fn(u32) -> u32) {
         let vis = crate::visual::get();
-        for i in 0..8 {
-            let c = |k: usize| {
-                let rgb = vis.palette.get(k).copied().unwrap_or(0);
-                let (r, g, b) = (rgb >> 16 & 0xff, rgb >> 8 & 0xff, rgb & 0xff);
-                (r >> 3) << 11 | (g >> 2) << 5 | b >> 3
-            };
-            self.wr(PALETTE_OFF + 4 * i, c(2 * i) | c(2 * i + 1) << 16);
+        for (i, line) in ARROW.iter().enumerate() {
+            let mut bits = 0u32;
+            for (x, &c) in line.iter().enumerate() {
+                let v = match c {
+                    b'#' => 1,
+                    b'.' => 2,
+                    _ => 0,
+                };
+                bits |= v << (30 - 2 * x);
+            }
+            self.wr(POINTER_ROWS_OFF + 4 * i, bits);
+        }
+        self.wr(POINTER_COLOURS_OFF, rgb565(vis.black()) | rgb565(vis.white()) << 16);
+        self.pointer_at();
+        self.wr(POINTER_OFF, 1);
+    }
+
+    fn pointer_at(&self) {
+        let (x, y) = self.ptr;
+        self.wr(POINTER_AT_OFF, x as u16 as u32 | (y as u16 as u32) << 16);
+    }
+
+    /// The display ours: the palette, the format, the framebuffers, the
+    /// pointer, then the owner word; the screen shown again.
+    fn take(&mut self, srv: &mut Server) {
+        let vis = crate::visual::get();
+        let c = |k: u32| {
+            let rgb = vis.palette.get(k as usize).copied().unwrap_or(0);
+            let (r, g, b) = (rgb >> 16 & 0xff, rgb >> 8 & 0xff, rgb & 0xff);
+            (r >> 3) << 11 | (g >> 2) << 5 | b >> 3
+        };
+        for i in 0..8u32 {
+            self.wr(PALETTE_OFF + 4 * i as usize, c(2 * i) | c(2 * i + 1) << 16);
         }
         self.wr(FB_FORMAT_OFF, self.format);
-        // black until the first draw: the area still holds the console's
-        // grid, font and pairs, which as pixels are garbage
-        let len = (self.w * self.depth as i32 / 8 * self.h) as usize;
-        // SAFETY: the framebuffer, inside the mapping.
-        unsafe { std::ptr::write_bytes(self.fb_ptr(), 0, len) };
+        // the first framebuffer shown, black (the area holds the console's
+        // text, which as pixels is garbage) until the first draw
+        self.wr(SHOW_AT_OFF, 0);
+        // SAFETY: the first framebuffer, inside the mapping.
+        unsafe { std::ptr::write_bytes(self.fb(0), 0, self.bytes()) };
+        if self.flip {
+            // drawn in the other, shown at the first draw
+            self.back = self.bytes();
+            self.bind(srv);
+            srv.screen_on = true;
+            srv.refresh();
+        }
+        if self.hw_pointer {
+            self.pointer_on(c);
+        }
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         self.wr(OWNER_OFF, OWNER_FB);
         self.active = true;
         ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
         self.dirty.fill(true);
+        self.last = Instant::now() - FRAME;
+    }
+
+    /// The display not ours: with flips, the windows kept in their own
+    /// pixels (the framebuffers become the console's text).
+    fn away(&mut self, srv: &mut Server) {
+        if self.flip {
+            srv.screen_on = false;
+            srv.refresh();
+            // nothing on the screen to draw in: the server's own again
+            let mut scr = srv.screen.borrow_mut();
+            let (pw, ph, depth) = (scr.pw, scr.ph, scr.depth);
+            scr.d = crate::raster::Buf::new(depth, (pw * ph) as usize);
+        }
+        self.dirty.fill(false);
     }
 
     /// Switched away from: stop drawing, let the console go, and hold the
     /// clients (an X session not on view sleeps, and can be swapped out).
-    pub fn release(&mut self) {
+    pub fn release(&mut self, srv: &mut Server) {
+        // no copy left to land in the console's text
+        self.settle();
         self.active = false;
         ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.away(srv);
         crate::net::hold(true);
         let _ = ioctl(&self.tty, VT_RELDISP, 1);
     }
 
     /// Switched back to: the display again, all of it drawn, the clients
     /// going on.
-    pub fn acquire(&mut self) {
+    pub fn acquire(&mut self, srv: &mut Server) {
         let _ = ioctl(&self.tty, VT_RELDISP, VT_ACKACQ);
-        self.take();
+        self.take(srv);
         crate::net::hold(false);
+    }
+
+    /// A copy to the framebuffer under way done: before anything that can
+    /// draw on the screen it reads from.
+    pub fn settle(&self) {
+        if let Some(c) = &self.chase {
+            c.wait();
+        }
     }
 
     /// Show console `n` (Alt-Fn).
@@ -297,38 +495,22 @@ impl Glass {
         }
     }
 
-    fn rows_dirty(&mut self, y0: i32, y1: i32) {
-        let (a, b) = (y0.max(0) / BAND, (y1.min(self.h) - 1) / BAND);
-        for i in a..=b {
-            if let Some(d) = self.dirty.get_mut(i as usize) {
-                *d = true;
+    /// The rows drawn in since the last call (`Server::dirty_rows`).
+    pub fn note(&mut self, srv: &Server) {
+        for &(a, b) in &srv.dirty_rows {
+            let (a, b) = (a.max(0), b.min(self.h));
+            if a < b {
+                self.dirty[a as usize..b as usize].fill(true);
             }
         }
     }
 
-    /// What changed since the last call: windows drawn in (`srv.dirty`),
-    /// or everything (`all`: windows shown, moved or gone).
-    pub fn note(&mut self, srv: &Server, all: bool) {
-        if all {
-            self.dirty.fill(true);
-            return;
-        }
-        for &top in &srv.dirty {
-            if let Some(w) = srv.wins.get(&top) {
-                self.rows_dirty(w.y, w.y + w.h + 2 * w.bw);
-            }
-        }
-    }
-
-    /// The pointer moved.
+    /// The pointer moved: core 1 draws it there.
     pub fn pointer(&mut self, x: i32, y: i32) {
-        if (x, y) == self.ptr {
-            return;
-        }
-        let oy = self.ptr.1;
-        self.rows_dirty(oy, oy + ARROW.len() as i32);
-        self.rows_dirty(y, y + ARROW.len() as i32);
         self.ptr = (x, y);
+        if self.active && self.hw_pointer {
+            self.pointer_at();
+        }
     }
 
     /// How long until a draw is due, if one is waiting.
@@ -336,189 +518,60 @@ impl Glass {
         (self.active && self.dirty.iter().any(|&d| d)).then(|| FRAME.saturating_sub(self.last.elapsed()))
     }
 
-    /// The damaged bands into the framebuffer, if it's time.
-    pub fn draw(&mut self, srv: &Server) {
+    /// What was drawn shown, if it's time: with flips, the back
+    /// framebuffer flipped to, then its new rows copied to the other,
+    /// which becomes the back one; else the new rows copied to the one.
+    pub fn draw(&mut self, srv: &mut Server) {
         if self.due() != Some(Duration::ZERO) {
             return;
         }
         self.last = Instant::now();
-        let vis = crate::visual::get();
-        let (white, black) = (vis.white(), vis.black());
-        if self.depth == 4 && self.present_sole(srv, white, black) {
+        let mut runs: Vec<(i32, i32)> = Vec::new();
+        for y in 0..self.h {
+            if !std::mem::take(&mut self.dirty[y as usize]) {
+                continue;
+            }
+            match runs.last_mut() {
+                Some(r) if r.1 == y => r.1 = y + 1,
+                _ => runs.push((y, y + 1)),
+            }
+        }
+        let row = self.stride();
+        if !self.flip {
+            let scr = srv.screen.borrow();
+            let crate::raster::Buf::Packed { v, .. } = &scr.d else { return };
+            // one copy from the first row drawn to the last, so that they
+            // show in one frame
+            if let (Some(c), Some(&(a, _)), Some(&(_, b))) = (&self.chase, runs.first(), runs.last()) {
+                let (at, len) = (a as usize * row, (b - a) as usize * row);
+                let src = v[at..at + len].as_ptr();
+                self.settle();
+                if src as usize % 4 == 0 && c.copy(src, at, len) {
+                    return;
+                }
+            }
+            for (a, b) in runs {
+                let (at, len) = (a as usize * row, (b - a) as usize * row);
+                // SAFETY: rows a..b of the framebuffer, inside the mapping.
+                unsafe { std::ptr::copy_nonoverlapping(v[at..at + len].as_ptr(), self.fb(at), len) };
+            }
             return;
         }
-        let stride = (self.w * self.depth as i32 / 8) as usize;
-        let mut all_rows = std::mem::take(&mut self.rows);
-        for band in 0..self.dirty.len() {
-            if !std::mem::take(&mut self.dirty[band]) {
-                continue;
-            }
-            let y0 = band as i32 * BAND;
-            let n = BAND.min(self.h - y0);
-            if self.depth == 4 && self.band_packed(srv, y0, n, white, black) {
-                continue;
-            }
-            let rows = &mut all_rows[..(self.w * n) as usize];
-            crate::screen::rows_raw(srv, y0, rows);
-            // the arrow over it
-            let (px, py) = self.ptr;
-            for (ay, line) in ARROW.iter().enumerate() {
-                let y = py + ay as i32 - y0;
-                if !(0..n).contains(&y) {
-                    continue;
-                }
-                for (ax, &c) in line.iter().enumerate() {
-                    let x = px + ax as i32;
-                    if c != b' ' && (0..self.w).contains(&x) {
-                        rows[(y * self.w + x) as usize] = if c == b'#' { black } else { white };
-                    }
-                }
-            }
-            // packed, a byte's leftmost pixel in its top bits, a word's
-            // bytes in memory order (the width is a multiple of 16)
-            for r in 0..n as usize {
-                let src = &rows[r * self.w as usize..(r + 1) * self.w as usize];
-                let at = FB + (y0 as usize + r) * stride;
-                if self.depth == 4 {
-                    for (k, p) in src.chunks_exact(8).enumerate() {
-                        let b = |i: usize| (p[i] & 15) << 4 | (p[i + 1] & 15);
-                        self.wr(at + 4 * k, b(0) | b(2) << 8 | b(4) << 16 | b(6) << 24);
-                    }
-                } else {
-                    for (k, p) in src.chunks_exact(16).enumerate() {
-                        let b = |i: usize| (p[i] & 3) << 6 | (p[i + 1] & 3) << 4 | (p[i + 2] & 3) << 2 | (p[i + 3] & 3);
-                        self.wr(at + 4 * k, b(0) | b(4) << 8 | b(8) << 16 | b(12) << 24);
-                    }
-                }
-            }
+        // shown from core 1's next frame; once it is, the rows to the other
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        self.wr(SHOW_AT_OFF, self.back as u32);
+        let t0 = Instant::now();
+        while self.rd(SHOWN_AT_OFF) as usize != self.back && t0.elapsed() < Duration::from_millis(50) {
+            std::thread::sleep(Duration::from_millis(1));
         }
-        self.rows = all_rows;
-    }
-}
-
-impl Glass {
-    fn fb_ptr(&self) -> *mut u8 {
-        // SAFETY: FB is inside the mapping.
-        unsafe { (self.area as *mut u8).add(FB) }
-    }
-
-    /// The damaged rows, when one window is the whole screen: runs of them
-    /// copied by DMA (the kernel's RP_GLASS_PRESENT: no CPU, and ahead of
-    /// the scan), the arrow's rows by the CPU with the arrow over them so
-    /// that it never goes missing; false if it isn't one window's.
-    fn present_sole(&mut self, srv: &Server, white: u32, black: u32) -> bool {
-        let Some((id, pix)) = crate::screen::sole_window(srv, 0, self.h) else { return false };
-        let wy = srv.wins[&id].y;
-        let (ay0, ay1) = (self.ptr.1.max(0), (self.ptr.1 + ARROW.len() as i32).min(self.h));
-        // the damaged rows, as runs
-        let mut runs: Vec<(i32, i32)> = Vec::new();
-        for band in 0..self.dirty.len() {
-            if !std::mem::take(&mut self.dirty[band]) {
-                continue;
-            }
-            let (y0, y1) = (band as i32 * BAND, ((band as i32 + 1) * BAND).min(self.h));
-            match runs.last_mut() {
-                Some(r) if r.1 == y0 => r.1 = y1,
-                _ => runs.push((y0, y1)),
-            }
+        let (from, to) = (self.back, self.front());
+        for (a, b) in runs {
+            let (at, len) = (a as usize * row, (b - a) as usize * row);
+            // SAFETY: rows a..b of each framebuffer, which don't overlap.
+            unsafe { std::ptr::copy_nonoverlapping(self.fb(from + at), self.fb(to + at), len) };
         }
-        let row = (self.w / 2) as usize;
-        let src = {
-            let p = pix.borrow();
-            let crate::raster::Buf::Packed { v, .. } = &p.d else { return false };
-            v.as_ptr() as usize
-        };
-        for (y0, y1) in runs {
-            // above the arrow, the arrow's, below it
-            let pieces = [(y0, y1.min(ay0)), (y0.max(ay0), y1.min(ay1)), (y0.max(ay1), y1)];
-            for (k, &(a, b)) in pieces.iter().enumerate() {
-                if a >= b {
-                    continue;
-                }
-                let at = (a - wy) as usize * row;
-                let len = (b - a) as usize * row;
-                if k != 1 && self.dma && self.present(src + at, a as usize * row, len) {
-                    continue;
-                }
-                self.rows_from(&pix, wy, a, b);
-                if k == 1 {
-                    self.arrow_over(a, b - a, white, black);
-                }
-            }
-        }
-        true
-    }
-
-    /// len bytes at src (ours) to the framebuffer at off, by the kernel's
-    /// DMA; false if it didn't.
-    fn present(&mut self, src: usize, off: usize, len: usize) -> bool {
-        #[repr(C)]
-        struct Present {
-            src: u32,
-            off: u32,
-            len: u32,
-        }
-        // _IOW('G', 1, struct rp_glass_present)
-        const RP_GLASS_PRESENT: libc::c_ulong = 0x400c_4701;
-        let p = Present { src: src as u32, off: off as u32, len: len as u32 };
-        match ioctl(&self._glass, RP_GLASS_PRESENT, &p as *const _ as libc::c_ulong) {
-            Ok(_) => true,
-            Err(e) => {
-                // a kernel without it: no more tries; anything else (a
-                // signal, a switch under way) this once
-                if matches!(e.raw_os_error(), Some(libc::ENOTTY) | Some(libc::EINVAL)) {
-                    eprintln!("crystalx: no DMA copies ({e}): the CPU copies the framebuffer");
-                    self.dma = false;
-                }
-                false
-            }
-        }
-    }
-
-    /// The arrow over framebuffer rows y0..y0+n.
-    fn arrow_over(&self, y0: i32, n: i32, white: u32, black: u32) {
-        let row = (self.w / 2) as usize;
-        let fb = self.fb_ptr();
-        let (px, py) = self.ptr;
-        for (ay, line) in ARROW.iter().enumerate() {
-            let y = py + ay as i32;
-            if !(y0..y0 + n).contains(&y) {
-                continue;
-            }
-            for (ax, &c) in line.iter().enumerate() {
-                let x = px + ax as i32;
-                if c != b' ' && (0..self.w).contains(&x) {
-                    let v = (if c == b'#' { black } else { white } & 15) as u8;
-                    // SAFETY: inside the framebuffer.
-                    let b = unsafe { &mut *fb.add(y as usize * row + (x / 2) as usize) };
-                    *b = if x & 1 == 0 { (*b & 0x0f) | v << 4 } else { (*b & 0xf0) | v };
-                }
-            }
-        }
-    }
-
-    /// Band y0 (n rows) at depth 4, straight from the one window's pixels
-    /// there (the server's copy of them is the back buffer: drawing in it
-    /// isn't seen until here), then the arrow over it; false if it isn't
-    /// one window's (`screen::sole_window`).
-    fn band_packed(&mut self, srv: &Server, y0: i32, n: i32, white: u32, black: u32) -> bool {
-        let Some((id, pix)) = crate::screen::sole_window(srv, y0, n) else { return false };
-        let wy = srv.wins[&id].y;
-        self.rows_from(&pix, wy, y0, y0 + n);
-        self.arrow_over(y0, n, white, black);
-        true
-    }
-
-    /// Framebuffer rows a..b from the pixels of a window at row wy that
-    /// covers them (`screen::sole_window`), by the CPU.
-    fn rows_from(&self, pix: &crate::raster::PixRef, wy: i32, a: i32, b: i32) {
-        let row = (self.w / 2) as usize;
-        let p = pix.borrow();
-        let crate::raster::Buf::Packed { v, .. } = &p.d else { return };
-        let (s, len) = ((a - wy) as usize * row, (b - a) as usize * row);
-        let Some(src) = v.get(s..s + len) else { return };
-        // SAFETY: rows a..b of the framebuffer, inside the mapping.
-        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), self.fb_ptr().add(a as usize * row), len) };
+        self.back = to;
+        self.bind(srv);
     }
 }
 
@@ -528,10 +581,21 @@ impl Drop for Glass {
     /// glassterm, if it had one (SIGUSR2, as for a switch back: it takes
     /// the switches again and draws if the console is on view).
     fn drop(&mut self) {
+        self.settle();
+        // no more copies: the thread ends, and never uses the descriptor again
+        self.chase = None;
         let mode = VtMode { mode: VT_AUTO, waitv: 0, relsig: 0, acqsig: 0, frsig: 0 };
         let _ = ioctl(&self.tty, VT_SETMODE, &mode as *const _ as libc::c_ulong);
         let _ = ioctl(&self.tty, KDSKBMODE, self.kbmode as libc::c_ulong);
         let _ = ioctl(&self.tty, KDSETMODE, KD_TEXT);
+        // /dev/glass let go of (the mapping and the file) before glassterm
+        // takes the console back: its last close puts a console the server
+        // claimed back to text if it is in graphics mode (for a server that
+        // died), which would undo glassterm's taking it (its graphics mode
+        // and its switches) were this file still open then
+        // SAFETY: the mapping made in `open`; nothing uses it after this.
+        unsafe { libc::munmap(self.area as *mut libc::c_void, MAP) };
+        self.glass = None;
         if let Some(pid) = self.glassterm {
             // SAFETY: a signal to the glassterm process.
             unsafe { libc::kill(pid, libc::SIGUSR2) };

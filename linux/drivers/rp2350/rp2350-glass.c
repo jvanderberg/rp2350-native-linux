@@ -42,8 +42,10 @@
 
 #include <linux/console.h>
 #include <linux/consolemap.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/font.h>
+#include <linux/hrtimer.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/kd.h>
@@ -400,6 +402,9 @@ static void glass_take_back(void)
 	glass_wr(RP_GLASS_CELL_OFF, g.cw | g.ch << 8);
 	glass_wr(RP_GLASS_OWNER_OFF, RP_GLASS_OWNER_TEXT);
 	glass_put_palette();
+	/* nothing of the last framebuffer's for the next: its pointer, its flip */
+	glass_wr(RP_GLASS_POINTER_OFF, 0);
+	glass_wr(RP_GLASS_SHOW_AT_OFF, 0);
 }
 
 /*
@@ -761,7 +766,8 @@ static unsigned int glass_mmap_capabilities(struct file *f)
  * loses sync); the stream fetches in the QMI's idle cycles and the DMA
  * only waits on the FIFO's DREQ. It reads the block at its kernel address
  * (ATRANS5/6, fixed: not the window, which shows whichever process runs),
- * uncached, so what the caller wrote is cleaned out of the XIP cache
+ * or for a block in the high pool past the kernel's RAM, which has none,
+ * through the untranslated alias; uncached, so what the caller wrote is cleaned out of the XIP cache
  * first (its lines are tagged with window addresses). The mmap lock, held for reading, keeps the block where it is:
  * growing it takes the lock for writing, swapping it out a write trylock.
  */
@@ -789,13 +795,421 @@ static unsigned int present_us, present_wait_us;
 module_param(present_us, uint, 0444);
 module_param(present_wait_us, uint, 0444);
 
-static long glass_present(struct rp_glass_present __user *up)
+/*
+ * present_vblank (an experiment, off by default): the copy starts as soon
+ * as core 1 has read the frame's last picture block, and an hrtimer
+ * checks, every VBL_SAMPLE_NS while it runs, that it stays ahead of core 1.
+ *
+ * Core 1 reads the framebuffer a block (4 lines) at a time, in its NMI:
+ * when CH_CTRL's READ_ADDR says block k (list::target), core 1 is filling
+ * picture block k - first (fb_nmi). So a copy is late if, while READ_ADDR
+ * says a picture block, the copy hasn't yet written all of that block's
+ * rows it is to write: core 1 may have read old rows into a frame that
+ * also shows new ones (a tear). Between two samples READ_ADDR may have
+ * moved on; if the copy was short of the new block at the earlier sample
+ * but past it at this one, that is counted as "maybe" (it can't be told).
+ *
+ *   echo 1 > /sys/module/rp2350_glass/parameters/present_vblank   (2: control)
+ *   cat /sys/module/rp2350_glass/parameters/vbl_stats   (echo 0 > resets)
+ */
+#define GLASS_LIST_OFF		0x26200	/* area::LIST, core 1's DMA list */
+#define CORE1_CTRL_READ		((void __iomem *)0x50000000)	/* CH_CTRL READ_ADDR */
+#define FB_BLOCK_LINES		4
+#define VBL_SAMPLE_NS		20000
+#define VBL_WAIT_NS		400000
+/* core 1's copy states (RP_GLASS_COPY_STATUS_OFF, boot/src/video.rs) */
+#define COPY_IDLE		0
+#define COPY_WAITING		1
+#define COPY_READING		2
+#define COPY_REST		3
+
+/* RP_GLASS_CHASE: watch each copy as the presents above are (costly: an
+ * interrupt each 20 us while it runs) */
+static bool vbl_check;
+module_param(vbl_check, bool, 0644);
+
+/* 1: start at the picture's end; 2 (a control, expected late): at its
+ * start, when the old path started (RP_GLASS_CHASE checks with vbl_check) */
+static unsigned int present_vblank;
+module_param(present_vblank, uint, 0644);
+/* mode 1: the picture block core 1 is to be at as the copy starts (120,
+ * the picture's end, or earlier: from about the middle a top-down copy
+ * can't catch core 1 before the frame ends) */
+static unsigned int vbl_start_block = 120;
+module_param(vbl_start_block, uint, 0644);
+
+static struct vbl {
+	struct hrtimer t;
+	struct completion done;
+	u32 list, fp, nb, stride, fb;	/* the list, the picture's blocks, the framebuffer */
+	u32 d0, d1, words;		/* the copy: where to, how many words */
+	int state;			/* 0: wait for the picture, 1: for its end, 2: copying, 3: go,
+					 * 4: the control's wait for a blank */
+	bool control;			/* start as the picture starts */
+	bool chase;			/* core 1 feeds it behind its reads (RP_GLASS_CHASE) */
+	u32 prev_written, prev_idx;
+	ktime_t last, t_start, t_end;
+	/* this copy's */
+	int min_margin;			/* rows ahead of core 1, the least */
+	u32 late, maybe, samples, max_gap_ns, start_idx;
+	u32 start_gap_ns;		/* the start: at most this after the picture's end */
+	ktime_t prev_tick;
+	int late_row, late_idx;		/* the first late sample: rows written, block */
+	u32 start_block;		/* vbl_start_block, for this copy */
+	bool same_frame;		/* core 1 still in the frame the copy started in */
+	u32 start_frames;		/* core 1's frame count then */
+	u32 early, maybe_early;		/* the copy past rows core 1 had yet to read */
+} vbl;
+
+/* the last few late or maybe copies: how they went */
+#define VBL_LOG 16
+static struct vbl_log {
+	u32 n, start_idx, start_gap_us, kbps, max_gap_us, late, maybe;
+	int late_row, late_idx, min_margin;
+	u32 early;
+} vlog[VBL_LOG];
+static u32 vlog_n;
+
+/* all copies' since the last reset */
+static struct {
+	u32 presents, late_presents, maybe_presents, late, maybe, timeouts, samples;
+	u32 early, maybe_early, early_presents;
+	u32 starts_off;			/* copies not started at the picture's end */
+	int min_margin;
+	u32 max_gap_ns, max_copy_us, last_copy_us, min_kbps, last_wait_us;
+} vs = { .min_margin = INT_MAX, .min_kbps = UINT_MAX };
+
+static int vbl_stats_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf,
+		"presents %u late_presents %u maybe_presents %u late_samples %u maybe_samples %u\n"
+		"min_margin_rows %d samples %u max_gap_us %u starts_off %u timeouts %u\n"
+		"copy_us_max %u copy_us_last %u kbps_min %u wait_us_last %u\n"
+		"early_presents %u early_samples %u maybe_early_samples %u\n",
+		vs.presents, vs.late_presents, vs.maybe_presents, vs.late, vs.maybe,
+		vs.min_margin == INT_MAX ? 0 : vs.min_margin, vs.samples, vs.max_gap_ns / 1000,
+		vs.starts_off, vs.timeouts, vs.max_copy_us, vs.last_copy_us,
+		vs.min_kbps == UINT_MAX ? 0 : vs.min_kbps, vs.last_wait_us,
+		vs.early_presents, vs.early, vs.maybe_early);
+}
+
+static int vbl_log_get(char *buf, const struct kernel_param *kp)
+{
+	u32 i, k, n = min_t(u32, vlog_n, VBL_LOG);
+	int len = 0;
+
+	len += sysfs_emit_at(buf, len, "present start_idx start_gap_us kbps max_gap_us late maybe late_row late_block min_margin early\n");
+	for (i = 0; i < n; i++) {
+		struct vbl_log *l = &vlog[(vlog_n - n + i) % VBL_LOG];
+
+		k = len;
+		len += sysfs_emit_at(buf, len, "%u %u %u %u %u %u %u %d %d %d %u\n", l->n, l->start_idx,
+				     l->start_gap_us, l->kbps, l->max_gap_us, l->late, l->maybe,
+				     l->late_row, l->late_idx, l->min_margin, l->early);
+		if (len == k)
+			break;
+	}
+	return len;
+}
+
+static const struct kernel_param_ops vbl_log_ops = {
+	.get = vbl_log_get,
+};
+module_param_cb(vbl_log, &vbl_log_ops, NULL, 0444);
+
+static int vbl_stats_set(const char *val, const struct kernel_param *kp)
+{
+	vlog_n = 0;
+	memset(&vs, 0, sizeof(vs));
+	vs.min_margin = INT_MAX;
+	vs.min_kbps = UINT_MAX;
+	return 0;
+}
+
+static const struct kernel_param_ops vbl_stats_ops = {
+	.get = vbl_stats_get,
+	.set = vbl_stats_set,
+};
+module_param_cb(vbl_stats, &vbl_stats_ops, NULL, 0644);
+
+static u32 vbl_idx(void)
+{
+	return (readl(CORE1_CTRL_READ) - vbl.list) / 16;
+}
+
+static enum hrtimer_restart vbl_tick(struct hrtimer *t)
+{
+	struct vbl *v = &vbl;
+	/* the copy's place before core 1's for the late checks (it can only
+	 * have got further), after it for the early ones */
+	u32 written = readl(GLASS_DMA + GLASS_DMA_WRITE), idx = vbl_idx(), need, fend;
+	u32 written_after = readl(GLASS_DMA + GLASS_DMA_WRITE);
+	bool pic = idx >= v->fp && idx < v->fp + v->nb;
+	ktime_t now = ktime_get(), prev = v->prev_tick;
+	bool late_phase;
+	u64 gap;
+
+	v->prev_tick = now;
+
+	if (v->chase)
+		goto check;
+	if (v->state == 4) {
+		/* the control: from a blank, so it goes as a picture starts */
+		hrtimer_forward_now(t, ns_to_ktime(VBL_SAMPLE_NS));
+		if (pic)
+			return HRTIMER_RESTART;
+		v->state = 0;
+		return HRTIMER_RESTART;
+	}
+	if (v->state == 0) {
+		if (!pic) {
+			hrtimer_forward_now(t, ns_to_ktime(v->control ? VBL_SAMPLE_NS : VBL_WAIT_NS));
+			return HRTIMER_RESTART;
+		}
+		v->state = v->control ? 3 : 1;
+	}
+	if (v->state == 1 || v->state == 3) {
+		if (pic && v->state == 1 && idx < v->fp + v->start_block) {
+			/* a block is 4 lines, about 127 us: sleep until close */
+			u32 left = v->fp + v->start_block - idx;
+			u64 ns = left > 3 ? (u64)(left - 3) * 120000 : VBL_SAMPLE_NS;
+
+			hrtimer_forward_now(t, ns_to_ktime(ns));
+			return HRTIMER_RESTART;
+		}
+		/* core 1 is done with this frame's picture: go */
+		writel(v->words, XIP_STREAM_CTR);
+		v->start_gap_ns = ktime_to_ns(ktime_sub(now, prev));
+		v->t_start = now;
+		v->last = now;
+		v->start_idx = idx;
+		v->prev_written = v->d0;
+		v->prev_idx = idx;
+		v->same_frame = pic && !v->control;
+		v->start_frames = glass_rd(RP_GLASS_FRAMES_OFF);
+		v->state = 2;
+		hrtimer_forward_now(t, ns_to_ktime(VBL_SAMPLE_NS));
+		return HRTIMER_RESTART;
+	}
+check:
+	/* copying: where it is against where core 1 is */
+	if (v->chase) {
+		/* core 1's state and the rows it has read, read after the
+		 * copy's place: what it let the stream have then is no more */
+		u32 st = glass_rd(RP_GLASS_COPY_STATUS_OFF), cs = st & 0xff;
+		u32 lim = cs == COPY_READING ? v->fb + (st >> 16) * v->stride : v->d0;
+
+		/* where core 1 is, read after its state: read before it, a
+		 * block that state's NMI had already moved past */
+		idx = vbl_idx();
+		pic = idx >= v->fp && idx < v->fp + v->nb;
+
+		/* the frame showing the old picture is the one the status was
+		 * written in (core 1 goes idle once all is given the stream,
+		 * and writes it no more): past it, the copy must be ahead */
+		late_phase = cs == COPY_REST ||
+			     (cs == COPY_READING && (st >> 8 & 0xff) != (glass_rd(RP_GLASS_FRAMES_OFF) & 0xff));
+		if (!late_phase) {
+			/* the frame that shows the old picture: not past what
+			 * core 1 says it has read, nor what it can have */
+			u32 hb = v->fb + (idx - v->fp + 1) * FB_BLOCK_LINES * v->stride;
+
+			/* (the copy's place starts at its first row) */
+			if (written > max(lim, v->d0) && lim < v->d1)
+				v->early++;
+			else if (cs == COPY_READING && pic && written > max(hb, v->d0) && hb < v->d1)
+				v->early++;
+		}
+		goto late;
+	}
+	/* a sample can come late enough to miss the blank between two
+	 * pictures: core 1's frame count says a new one has started
+	 * (it counts as it starts the picture's first block) */
+	if (v->same_frame && (glass_rd(RP_GLASS_FRAMES_OFF) != v->start_frames || idx < v->prev_idx)) {
+		u32 pbs = v->fb + (v->prev_idx - v->fp) * FB_BLOCK_LINES * v->stride;
+
+		if (written_after > max(pbs, v->d0) && pbs < v->d1)
+			v->maybe_early++;
+		v->same_frame = false;
+	}
+	if (v->same_frame) {
+		/* this frame shows the old picture: core 1 must read none
+		 * of the new rows (it is reading block idx, from its start;
+		 * since the last sample, from prev_idx's at least) */
+		u32 pbs = v->fb + (v->prev_idx - v->fp) * FB_BLOCK_LINES * v->stride;
+
+		if (pic) {
+			u32 bs = v->fb + (idx - v->fp) * FB_BLOCK_LINES * v->stride;
+
+			if (written_after > max(bs, v->d0) && bs < v->d1)
+				v->early++;
+			else if (written_after > max(pbs, v->d0) && pbs < v->d1)
+				v->maybe_early++;
+		} else {
+			if (written_after > max(pbs, v->d0) && pbs < v->d1)
+				v->maybe_early++;
+			v->same_frame = false;
+		}
+	}
+	late_phase = !v->same_frame;
+late:
+	if (late_phase && pic) {
+		fend = v->fb + (idx - v->fp + 1) * FB_BLOCK_LINES * v->stride;
+		need = clamp(fend, v->d0, v->d1);
+		if (written < v->d1) {
+			int m = ((int)written - (int)fend) / (int)v->stride;
+
+			if (m < v->min_margin)
+				v->min_margin = m;
+		}
+		if (written < need) {
+			if (!v->late++) {
+				v->late_row = (int)(written - v->fb) / (int)v->stride;
+				v->late_idx = idx - v->fp;
+			}
+		} else if (idx != v->prev_idx && v->prev_written < need) {
+			v->maybe++;
+		}
+	}
+	gap = ktime_to_ns(ktime_sub(now, v->last));
+	if (gap > v->max_gap_ns)
+		v->max_gap_ns = gap;
+	v->last = now;
+	v->prev_written = written;
+	v->prev_idx = idx;
+	v->samples++;
+	if (readl(GLASS_DMA + GLASS_DMA_CTRL) & GLASS_DMA_BUSY ||
+	    (v->chase && glass_rd(RP_GLASS_COPY_OFF))) {
+		hrtimer_forward_now(t, ns_to_ktime(VBL_SAMPLE_NS));
+		return HRTIMER_RESTART;
+	}
+	v->t_end = now;
+	complete(&v->done);
+	return HRTIMER_NORESTART;
+}
+
+/* a framebuffer row's bytes: 640 or 320 pixels of 4 or 2 bits */
+static u32 glass_stride(void)
+{
+	u32 fmt = glass_rd(RP_GLASS_FB_FORMAT_OFF);
+
+	return (fmt & 0xff00 ? 320 : 640) * (fmt & 0xff) / 8;
+}
+
+/*
+ * RP_GLASS_CHASE: the copy (DMA_CH armed, the stream set up, its count
+ * 0) given core 1, which feeds the stream rows behind its reads.
+ */
+static void chase_arm(u32 off, u32 len)
+{
+	u32 stride = glass_stride();
+
+	glass_wr(RP_GLASS_COPY_STATUS_OFF, COPY_IDLE);
+	wmb();
+	glass_wr(RP_GLASS_COPY_OFF, off / stride | (off + len) / stride << 16);
+}
+
+/* a copy given up on: core 1 drops it at its next frame's start */
+static void chase_drop(void)
+{
+	u32 frames = glass_rd(RP_GLASS_FRAMES_OFF);
+	unsigned long end = jiffies + msecs_to_jiffies(40);
+
+	glass_wr(RP_GLASS_COPY_OFF, 0);
+	while (glass_rd(RP_GLASS_FRAMES_OFF) == frames && time_before(jiffies, end))
+		usleep_range(500, 1000);
+}
+
+/*
+ * The copy (DMA_CH armed, the stream set up, XIP_STREAM_CTR not yet
+ * written) from the next picture's end, or given core 1 (chase), watched.
+ * present_lock held.
+ */
+static long glass_present_vbl(u32 off, u32 len, ktime_t t0, bool chase)
+{
+	u32 size = glass_rd(RP_GLASS_SIZE_OFF), h = size >> 16;
+	u32 depth = glass_rd(RP_GLASS_FB_FORMAT_OFF) & 0xff;
+	struct vbl *v = &vbl;
+	u32 us, kbps;
+	long rc = 0;
+
+	v->list = (u32)g.phys + GLASS_LIST_OFF;
+	v->fp = 3 + (h > 480);		/* list::FIRST_ACTIVE, then a top border */
+	v->nb = 480 / FB_BLOCK_LINES;
+	v->stride = 640 * depth / 8;
+	v->fb = (u32)g.phys + RP_GLASS_FB;
+	v->d0 = v->fb + off;
+	v->d1 = v->d0 + len;
+	v->words = len / 4;
+	v->control = !chase && present_vblank == 2;
+	v->chase = chase;
+	v->state = v->control ? 4 : 0;
+	v->min_margin = INT_MAX;
+	v->late = v->maybe = v->samples = v->max_gap_ns = 0;
+	v->early = v->maybe_early = 0;
+	v->start_block = min(vbl_start_block, v->nb);
+	reinit_completion(&v->done);
+	if (chase) {
+		v->t_start = v->last = v->prev_tick = ktime_get();
+		v->start_idx = vbl_idx();
+		v->prev_written = v->d0;
+		v->prev_idx = v->fp - 1;
+		chase_arm(off, len);
+	}
+	hrtimer_start(&v->t, ns_to_ktime(VBL_SAMPLE_NS), HRTIMER_MODE_REL);
+	if (!wait_for_completion_timeout(&v->done, msecs_to_jiffies(100))) {
+		hrtimer_cancel(&v->t);
+		vs.timeouts++;
+		return -ETIMEDOUT;
+	}
+	us = ktime_us_delta(v->t_end, v->t_start);
+	kbps = us ? (u32)div_u64((u64)len * 1000, us) : 0;	/* bytes/ms = KB/s */
+	vs.presents++;
+	vs.late += v->late;
+	vs.maybe += v->maybe;
+	vs.late_presents += !!v->late;
+	vs.early += v->early;
+	vs.maybe_early += v->maybe_early;
+	vs.early_presents += !!(v->early || v->maybe_early);
+	vs.maybe_presents += !!v->maybe;
+	vs.samples += v->samples;
+	vs.starts_off += !chase && v->start_idx != v->fp + (v->control ? 0 : v->start_block);
+	if (v->min_margin < vs.min_margin)
+		vs.min_margin = v->min_margin;
+	if (v->max_gap_ns > vs.max_gap_ns)
+		vs.max_gap_ns = v->max_gap_ns;
+	if (us > vs.max_copy_us)
+		vs.max_copy_us = us;
+	vs.last_copy_us = us;
+	if (kbps < vs.min_kbps)
+		vs.min_kbps = kbps;
+	vs.last_wait_us = ktime_us_delta(v->t_start, t0);
+	if (v->late || v->maybe || v->early || v->maybe_early) {
+		struct vbl_log *l = &vlog[vlog_n++ % VBL_LOG];
+
+		l->n = vs.presents;
+		l->start_idx = v->start_idx;
+		l->start_gap_us = v->start_gap_ns / 1000;
+		l->kbps = kbps;
+		l->max_gap_us = v->max_gap_ns / 1000;
+		l->late = v->late;
+		l->maybe = v->maybe;
+		l->late_row = v->late ? v->late_row : -1;
+		l->late_idx = v->late ? v->late_idx : -1;
+		l->min_margin = v->min_margin;
+		l->early = v->early + v->maybe_early;
+	}
+	return rc;
+}
+
+static long glass_present(struct rp_glass_present __user *up, bool chase)
 {
 	struct rp_glass_present p;
 	struct mm_struct *mm = current->mm;
 	unsigned long kva, size, flags, end;
 	u32 frames, src;
 	ktime_t t0, t1;
+	bool vblank;
 	long rc = 0;
 
 	if (copy_from_user(&p, up, sizeof(p)))
@@ -807,6 +1221,16 @@ static long glass_present(struct rp_glass_present __user *up)
 		return -EINVAL;
 	if (glass_rd(RP_GLASS_OWNER_OFF) != RP_GLASS_OWNER_FB)
 		return -EBUSY;
+	if (chase) {
+		u32 stride = glass_stride();
+
+		/* whole rows of the framebuffer shown (the first) */
+		if (!(glass_rd(RP_GLASS_FEATURES_OFF) & RP_GLASS_FEATURE_COPY))
+			return -EOPNOTSUPP;
+		if (!stride || p.off % stride || p.len % stride || glass_rd(RP_GLASS_SHOWN_AT_OFF) ||
+		    p.off + p.len > stride * (glass_rd(RP_GLASS_FB_FORMAT_OFF) & 0xff00 ? 200 : 480))
+			return -EINVAL;
+	}
 	if (mutex_lock_interruptible(&present_lock))
 		return -EINTR;
 	if (mmap_read_lock_killable(mm)) {
@@ -820,15 +1244,20 @@ static long glass_present(struct rp_glass_present __user *up)
 		rc = -EFAULT;
 		goto out;
 	}
+	t0 = ktime_get();
+	/* watched (the checks know 640x480 only) */
+	vblank = !(glass_rd(RP_GLASS_FB_FORMAT_OFF) & 0xff00) && (chase ? vbl_check : present_vblank);
+	if (vblank || chase)
+		goto arm;
 	/* as the next frame starts: the copy, faster than the scan, keeps
 	 * ahead of it down the screen */
-	t0 = ktime_get();
 	frames = glass_rd(RP_GLASS_FRAMES_OFF);
 	end = jiffies + msecs_to_jiffies(40);
 	while (glass_rd(RP_GLASS_FRAMES_OFF) == frames && time_before(jiffies, end))
 		usleep_range(200, 400);
 	t1 = ktime_get();
 	present_wait_us = ktime_us_delta(t1, t0);
+arm:
 	/* what the caller drew, out of the cache (if its block is the one
 	 * ATRANS4 shows; else switching away cleaned it) */
 	local_irq_save(flags);
@@ -839,7 +1268,9 @@ static long glass_present(struct rp_glass_present __user *up)
 	writel(0, XIP_STREAM_CTR);
 	while (!(readl(XIP_STAT) & XIP_STAT_FIFO_EMPTY))
 		readl(XIP_STREAM_FIFO);
-	src = (u32)(kva + (p.src - ATRANS_WINDOW)) + XIP_NOCACHE;
+	/* a block in the high pool has no kernel address: its device address */
+	src = block_direct(kva) ? (u32)(kva + (p.src - ATRANS_WINDOW)) + XIP_NOCACHE :
+				  (u32)(notrans(kva) + (p.src - ATRANS_WINDOW));
 	writel(src, XIP_STREAM_ADDR);
 	writel(XIP_AUX_STREAM, GLASS_DMA + GLASS_DMA_READ);
 	writel((u32)g.phys + RP_GLASS_FB + p.off, GLASS_DMA + GLASS_DMA_WRITE);
@@ -851,10 +1282,24 @@ static long glass_present(struct rp_glass_present __user *up)
 	       DREQ_XIP_STREAM << 17 |		/* paced by the FIFO */
 	       BIT(23),				/* IRQ_QUIET */
 	       GLASS_DMA + GLASS_DMA_CTRL);
-	writel(p.len / 4, XIP_STREAM_CTR);	/* go */
+	t1 = ktime_get();
+	if (vblank) {
+		/* XIP_STREAM_CTR written by vbl_tick, or core 1 (chase) */
+		rc = glass_present_vbl(p.off, p.len, t0, chase);
+		t1 = vbl.t_start;
+	} else if (chase) {
+		chase_arm(p.off, p.len);
+	} else {
+		writel(p.len / 4, XIP_STREAM_CTR);	/* go */
+	}
 	end = jiffies + msecs_to_jiffies(100);
-	while (readl(GLASS_DMA + GLASS_DMA_CTRL) & GLASS_DMA_BUSY) {
-		if (time_after(jiffies, end)) {
+	/* done: all written, and (chase) core 1 done with it, so that a next
+	 * copy finds it idle */
+	while (readl(GLASS_DMA + GLASS_DMA_CTRL) & GLASS_DMA_BUSY ||
+	       (chase && !rc && glass_rd(RP_GLASS_COPY_OFF))) {
+		if (rc || time_after(jiffies, end)) {
+			if (chase)
+				chase_drop();
 			writel(0, XIP_STREAM_CTR);
 			/* RP2350-E5: disabled before the abort */
 			writel(0, GLASS_DMA + GLASS_DMA_CTRL);
@@ -887,8 +1332,8 @@ static int glass_open(struct inode *inode, struct file *f)
 
 static long glass_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
-	if (cmd == RP_GLASS_PRESENT)
-		return glass_present((struct rp_glass_present __user *)arg);
+	if (cmd == RP_GLASS_PRESENT || cmd == RP_GLASS_CHASE)
+		return glass_present((struct rp_glass_present __user *)arg, cmd == RP_GLASS_CHASE);
 	if (cmd == RP_GLASS_CLAIM) {
 		if (arg < 1 || arg > MAX_NR_CONSOLES)
 			return -EINVAL;
@@ -982,6 +1427,9 @@ static int glass_probe(struct platform_device *pdev)
 	}
 	strscpy(font_name, f->name, sizeof(font_name));
 	g.up = true;
+	hrtimer_init(&vbl.t, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	vbl.t.function = vbl_tick;
+	init_completion(&vbl.done);
 	g.misc.minor = MISC_DYNAMIC_MINOR;
 	g.misc.name = "glass";
 	g.misc.fops = &glass_fops;

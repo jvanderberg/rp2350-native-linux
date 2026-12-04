@@ -8,6 +8,9 @@
 //! - every `clock-frequency` (clk_sys and clk_peri, which are equal): the
 //!   CPU speed;
 //! - the memory node's `reg`: the PSRAM's size, at most 8 MiB;
+//! - `/chosen/rp2350,psram-high`: the PSRAM past those 8 MiB (device
+//!   offset, size; `<0 0>` in the source), which Linux's ATRANS driver
+//!   takes as its high pool;
 //! - the GPIO controller's `gpio-reserved-ranges` and `gpio-line-names`:
 //!   core 1's pins, the fixed pins of the Linux peripherals that stay on,
 //!   and on an RP2350A the pins it doesn't have;
@@ -173,7 +176,7 @@ fn sub(b: &[u8], at: usize, len: usize) -> Option<&[u8]> {
 /// to the top `RESERVE` bytes of the kernel's RAM (`ram` bytes at
 /// 0x11400000, mapped and writable). Falls back to the tree in flash,
 /// unchanged, if it isn't one or the copy would not fit.
-pub fn patch(dtb: u32, c: &Config, psram_cs: u8, ram: u32, sys_hz: u32, want: Want) -> Patched {
+pub fn patch(dtb: u32, c: &Config, psram_cs: u8, ram: u32, high: u32, sys_hz: u32, want: Want) -> Patched {
     let mem_size = ram - RESERVE;
     let dest = 0x1140_0000 + mem_size;
     let fallback = Patched { addr: dtb, watchdog: false, disabled: 0, display: false, keyboard: false };
@@ -191,7 +194,8 @@ pub fn patch(dtb: u32, c: &Config, psram_cs: u8, ram: u32, sys_hz: u32, want: Wa
     // SAFETY: the top of the kernel's RAM (PSRAM, mapped by ATRANS5/6),
     // which nothing else uses; Linux is told it isn't RAM.
     let out = unsafe { core::slice::from_raw_parts_mut(dest as *mut u8, RESERVE as usize) };
-    match build(src, out, c, psram_cs, mem_size, sys_hz, want) {
+    let high = (high != 0).then_some((ram, high));
+    match build(src, out, c, psram_cs, mem_size, high, sys_hz, want) {
         Some(b) => Patched { addr: dest, watchdog: b.watchdog, disabled: b.disabled, display: b.display, keyboard: b.keyboard },
         None => fallback,
     }
@@ -255,7 +259,9 @@ fn sram_text_less_display(reg: &[u8]) -> Option<(u32, u32)> {
 /// /chosen asks for the boot watchdog, what was disabled and whether the
 /// display is in, or None if `src` isn't a tree this understands or `out`
 /// is too small.
-pub fn build(src: &[u8], out: &mut [u8], c: &Config, psram_cs: u8, mem_size: u32, sys_hz: u32, want: Want) -> Option<Built> {
+/// `high`: PSRAM past the kernel's RAM (device offset, size), if any.
+#[allow(clippy::too_many_arguments)]
+pub fn build(src: &[u8], out: &mut [u8], c: &Config, psram_cs: u8, mem_size: u32, high: Option<(u32, u32)>, sys_hz: u32, want: Want) -> Option<Built> {
     let (disabled, pp) = plan(c, psram_cs);
     // every offset and size is checked: a bad tree is None (the stub then
     // passes the one in flash as it is), never a panic
@@ -347,6 +353,10 @@ pub fn build(src: &[u8], out: &mut [u8], c: &Config, psram_cs: u8, mem_size: u32
                     (b"memory@11400000", b"reg") if vlen == 8 => prop(&mut |w| {
                         w.u32(0x1140_0000);
                         w.u32(mem_size);
+                    }),
+                    (b"chosen", b"rp2350,psram-high") if vlen == 8 && let Some((off, size)) = high => prop(&mut |w| {
+                        w.u32(off);
+                        w.u32(size);
                     }),
                     (b"gpio@40028000", b"gpio-reserved-ranges") => prop(&mut |w| {
                         let mut p = 0;

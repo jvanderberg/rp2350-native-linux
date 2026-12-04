@@ -10,7 +10,7 @@
 //! being covered.
 
 use crate::proto::*;
-use crate::raster::{Pix, PixRef};
+use crate::raster::{Paint, Pix, PixRef, Src};
 use crate::server::{need, FeCmd, Prop, Server};
 use std::rc::Rc;
 
@@ -343,12 +343,14 @@ impl Server {
         (px + w.x + w.bw, py + w.y + w.bw)
     }
 
-    /// Something was drawn in win: its top level needs showing again.
+    /// win (or its place, size or stacking) changed: what windows can be
+    /// seen in is worked out again after the request (`layout`).
     pub fn damage(&mut self, win: u32) {
         let top = self.toplevel_of(win);
         if top != 0 {
             self.dirty.insert(top);
         }
+        self.layout_dirty = true;
     }
 
     pub fn win_pix(&self, win: u32) -> Option<PixRef> {
@@ -842,28 +844,23 @@ impl Server {
             bgwin = b.parent;
         }
         let s = self.scale;
-        let mut p = pix.borrow_mut();
-        match &self.wins[&bgwin].bg {
-            Bg::Pixel(v) => p.fill_rect_raw(x * s, y * s, (x + w) * s, (y + h) * s, *v),
-            Bg::Pixmap(t) => {
-                let t = t.borrow();
-                for dy in (y * s).max(0)..((y + h) * s).min(p.ph) {
-                    for dx in (x * s).max(0)..((x + w) * s).min(p.pw) {
-                        let tx = (dx + ox * s).rem_euclid(t.pw);
-                        let ty = (dy + oy * s).rem_euclid(t.ph);
-                        let i = (dy * p.pw + dx) as usize;
-                        p.d.set(i, pixel_value(t.d.get((ty * t.pw + tx) as usize)));
-                    }
-                }
-            }
-            _ => {
-                if !self.wins[&win].ever_mapped {
-                    p.fill_rect_raw(x * s, y * s, (x + w) * s, (y + h) * s, 0);
-                }
-            }
+        let src = match &self.wins[&bgwin].bg {
+            Bg::Pixel(v) => Src::Solid(*v),
+            Bg::Pixmap(t) => Src::Tile { p: t.clone(), ox: -ox * s, oy: -oy * s },
+            _ if !self.wins[&win].ever_mapped => Src::Solid(0),
+            _ => return,
+        };
+        let (pw, ph) = {
+            let p = pix.borrow();
+            (p.pw, p.ph)
+        };
+        let (x0, x1) = ((x * s).max(0), ((x + w) * s).min(pw));
+        if x0 >= x1 {
+            return;
         }
-        drop(p);
-        self.damage(win);
+        let spans: Vec<(i32, i32, i32)> = ((y * s).max(0)..((y + h) * s).min(ph)).map(|r| (r, x0, x1)).collect();
+        let paint = Paint { func: 3, pm: !0, src, clip: Default::default() };
+        self.paint_win(win, paint, crate::layout::Marks::Spans(&spans));
     }
 
     pub fn map_window(&mut self, win: u32) {
@@ -1098,6 +1095,11 @@ impl Server {
     /// others keep it at that corner, edge or the middle, and the new parts
     /// get the background.
     fn resize_window(&mut self, win: u32, w: i32, h: i32) {
+        // its pixels all right (what was on the screen copied in), and off
+        // the screen until `refresh` shows it at its new size
+        self.pull(win);
+        self.shown.remove(&win);
+        self.layout_dirty = true;
         let Some(wn) = self.wins.get_mut(&win) else { return };
         let (ow, oh, g) = (wn.w, wn.h, wn.bit_gravity);
         wn.w = w;
@@ -1996,106 +1998,4 @@ impl Server {
         let p = self.wins.get(&top)?.pix.as_ref()?.borrow();
         Some((p.pw, p.ph))
     }
-
-    /// Lay the top level and its children into out (ow pixels a row) with
-    /// its top left at (ox, oy), inside clip (x0, y0, x1, y1 of out).
-    pub fn compose_into(&self, top: u32, out: &mut [u32], ow: i32, ox: i32, oy: i32, clip: [i32; 4]) {
-        self.compose(top, out, ow, ox, oy, clip, true);
-    }
-
-    /// As `compose_into`, with `rgb` false leaving palette entries as they are.
-    #[allow(clippy::too_many_arguments)]
-    pub fn compose(&self, top: u32, out: &mut [u32], ow: i32, ox: i32, oy: i32, clip: [i32; 4], rgb: bool) {
-        let Some(w) = self.wins.get(&top) else { return };
-        let Some(pix) = w.pix.as_ref() else { return };
-        let p = pix.borrow();
-        let c = isect([ox, oy, ox + p.pw, oy + p.ph], clip);
-        if c[0] >= c[2] || c[1] >= c[3] {
-            return;
-        }
-        let n = (c[2] - c[0]) as usize;
-        for y in c[1]..c[3] {
-            let s = ((y - oy) * p.pw + (c[0] - ox)) as usize;
-            let d = (y * ow + c[0]) as usize;
-            p.d.read_to(s, &mut out[d..d + n]);
-        }
-        drop(p);
-        self.compose_children(top, out, ow, 0, ox, oy, c);
-        // what the screen shows: palette entries become their colours
-        let vis = crate::visual::get();
-        if rgb && vis.indexed() {
-            for y in c[1]..c[3] {
-                let d = (y * ow + c[0]) as usize;
-                for v in &mut out[d..d + n] {
-                    *v = vis.rgb(*v);
-                }
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn compose_children(&self, win: u32, out: &mut [u32], ow: i32, _oh: i32, ox: i32, oy: i32, clip: [i32; 4]) {
-        let s = self.scale;
-        for &c in &self.wins[&win].children {
-            let k = &self.wins[&c];
-            if !k.mapped || k.input_only || k.pix.is_none() {
-                continue;
-            }
-            let (bx, by) = (ox + k.x * s, oy + k.y * s);
-            let bw = k.bw * s;
-            let outer = [bx, by, bx + k.w * s + 2 * bw, by + k.h * s + 2 * bw];
-            let oc = isect(outer, clip);
-            if oc[0] >= oc[2] || oc[1] >= oc[3] {
-                continue;
-            }
-            let inner = [bx + bw, by + bw, bx + bw + k.w * s, by + bw + k.h * s];
-            if bw > 0 {
-                let bp = match &k.border {
-                    Bg::Pixel(v) => Some(*v),
-                    _ => None,
-                };
-                let bt = match &k.border {
-                    Bg::Pixmap(p) => Some(p.borrow()),
-                    _ => None,
-                };
-                for y in oc[1]..oc[3] {
-                    for x in oc[0]..oc[2] {
-                        if x >= inner[0] && x < inner[2] && y >= inner[1] && y < inner[3] {
-                            continue;
-                        }
-                        let v = match (&bp, &bt) {
-                            (Some(v), _) => *v,
-                            (_, Some(t)) => t.d.get(((y - inner[1]).rem_euclid(t.ph) * t.pw + (x - inner[0]).rem_euclid(t.pw)) as usize),
-                            _ => 0,
-                        };
-                        out[(y * ow + x) as usize] = pixel_value(v);
-                    }
-                }
-            }
-            let ic = isect(inner, clip);
-            if ic[0] < ic[2] && ic[1] < ic[3] {
-                let p = k.pix.as_ref().unwrap().borrow();
-                for y in ic[1]..ic[3] {
-                    let sy = y - inner[1];
-                    if sy >= p.ph {
-                        break;
-                    }
-                    let x0 = ic[0];
-                    let x1 = ic[2].min(inner[0] + p.pw);
-                    if x1 <= x0 {
-                        continue;
-                    }
-                    let srow = (sy * p.pw + (x0 - inner[0])) as usize;
-                    let drow = (y * ow + x0) as usize;
-                    p.d.read_to(srow, &mut out[drow..drow + (x1 - x0) as usize]);
-                }
-                drop(p);
-                self.compose_children(c, out, ow, _oh, inner[0], inner[1], ic);
-            }
-        }
-    }
-}
-
-fn isect(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
-    [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
 }

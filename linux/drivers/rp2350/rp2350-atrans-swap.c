@@ -43,7 +43,9 @@
  * changes the hook races with.
  *
  * Cache: the I/O goes through the block's kernel address (struct pages,
- * bios), which nothing else uses for a live block. Before writing a block
+ * bios), which nothing else uses for a live block; a block in the high pool
+ * has none, and its I/O goes through bounce pages and the uncached alias
+ * (sw.bounce, taken at swapon if there is a high pool). Before writing a block
  * out, the window's lines are written back (sw_flush), but the window is
  * emptied only once the swap-out has succeeded; after any swap I/O the XIP
  * cache is cleaned and invalidated, so the block's kernel-address lines
@@ -143,7 +145,11 @@ static struct {
 	unsigned long used, hint;
 	struct swrun *runs;		/* a swap file: where its pages are */
 	unsigned int nruns;
+	void *bounce;			/* for blocks in the high pool, or NULL */
+	unsigned long bounce_pages;
 } sw;
+
+#define SW_BOUNCE	16		/* pages: the bounce buffer's size, at most */
 
 static bool draining;			/* swapoff: no new swap-outs */
 
@@ -306,7 +312,7 @@ static void swio_end(struct bio *bio)
 
 /* Read or write `pages` pages at kernel address kva from or to slot `slot`
  * on: bios of up to 1 MiB, all in flight at once. */
-static int swap_rw(blk_opf_t op, unsigned long kva, unsigned long slot, unsigned long pages)
+static int swap_rw_direct(blk_opf_t op, unsigned long kva, unsigned long slot, unsigned long pages)
 {
 	struct swio io = { .err = BLK_STS_OK };
 	struct blk_plug plug;
@@ -335,6 +341,31 @@ static int swap_rw(blk_opf_t op, unsigned long kva, unsigned long slot, unsigned
 	if (!atomic_dec_and_test(&io.pending))
 		wait_for_completion_io(&io.done);
 	return io.err ? -EIO : 0;
+}
+
+/* swap_rw_direct() for a block with no kernel address (the high pool):
+ * through the bounce buffer, a piece at a time, and the uncached alias */
+static int swap_rw(blk_opf_t op, unsigned long kva, unsigned long slot, unsigned long pages)
+{
+	unsigned long n;
+	int err = 0;
+
+	if (block_direct(kva))
+		return swap_rw_direct(op, kva, slot, pages);
+	if (!sw.bounce)
+		return -ENOMEM;
+	while (pages && !err) {
+		n = min(pages, sw.bounce_pages);
+		if (op_is_write(op))
+			memcpy(sw.bounce, notrans(kva), n << PAGE_SHIFT);
+		err = swap_rw_direct(op, (unsigned long)sw.bounce, slot, n);
+		if (!err && !op_is_write(op))
+			memcpy(notrans(kva), sw.bounce, n << PAGE_SHIFT);
+		kva += n << PAGE_SHIFT;
+		slot += n;
+		pages -= n;
+	}
+	return err;
 }
 
 static int swap_rw_all(struct rp2350_atrans_swap *s, blk_opf_t op, unsigned long kva)
@@ -492,7 +523,8 @@ static bool mm_idle(struct mm_struct *mm, unsigned int *ntasks, unsigned long *s
 }
 
 /* The best victim (mmget held), or NULL. `skip`: mms already tried. */
-static struct mm_struct *pick_victim(struct mm_struct **skip, int nskip, unsigned long min_idle_ns)
+static struct mm_struct *pick_victim(struct mm_struct **skip, int nskip, unsigned long min_idle_ns,
+				     bool direct)
 {
 	struct task_struct *p, *who, *best_task = NULL;
 	struct mm_struct *mm, *best = NULL;
@@ -510,6 +542,8 @@ static struct mm_struct *pick_victim(struct mm_struct **skip, int nskip, unsigne
 		}
 		if (!mm || mm == current->mm || !mm->context.atrans || !mm->context.atrans_kva)
 			continue;
+		if (direct && !block_direct(mm->context.atrans_kva))
+			continue;	/* swapping it out frees none of the kernel's RAM */
 		for (i = 0; i < nskip && skip[i] != mm; i++)
 			;
 		if (i < nskip || just_cancelled(mm) || !mm_idle(mm, &n, &sp, &key, &who))
@@ -653,14 +687,15 @@ unlock:
 }
 
 /* Swap one process out. swap_lock held. min_idle_ns: only processes that
- * have slept that long (0: any). */
-static bool reclaim_one(unsigned long min_idle_ns)
+ * have slept that long (0: any). direct: only one whose block is in the
+ * kernel's RAM (the kernel's side needs pages, not high pool space). */
+static bool reclaim_one(unsigned long min_idle_ns, bool direct)
 {
 	struct mm_struct *skip[8], *mm;
 	int nskip = 0, err;
 
 	while (nskip < ARRAY_SIZE(skip)) {
-		mm = pick_victim(skip, nskip, min_idle_ns);
+		mm = pick_victim(skip, nskip, min_idle_ns, direct);
 		if (!mm)
 			break;
 		skip[nskip++] = mm;
@@ -677,7 +712,7 @@ static bool reclaim_one(unsigned long min_idle_ns)
 struct cand {
 	struct task_struct *task;	/* referenced */
 	struct mm_struct *mm;		/* (identity only) */
-	unsigned long pfn, pages;	/* its block when looked at */
+	unsigned long kva, pages;	/* its block when looked at */
 	unsigned int in;		/* pages of it in the window */
 };
 
@@ -695,7 +730,7 @@ static bool rp2350_pool_option(struct cand *c, unsigned int nc, unsigned long pa
 	unsigned int i;
 
 	for (i = 0; i < nc; i++) {
-		kva[i] = (unsigned long)page_address(pfn_to_page(c[i].pfn));
+		kva[i] = c[i].kva;
 		np[i] = c[i].pages;
 	}
 	pc = atrans_pool_pick(pages, kva, np, nc, pick);
@@ -770,7 +805,7 @@ static int reclaim_for(unsigned long pages, bool *none)
 		get_task_struct(p);
 		c[nc].task = p;
 		c[nc].mm = mm;
-		c[nc].pfn = virt_to_pfn((void *)mm->context.atrans_kva);
+		c[nc].kva = mm->context.atrans_kva;
 		c[nc].pages = mm->context.atrans_size >> PAGE_SHIFT;
 		nc++;
 	}
@@ -793,10 +828,13 @@ static int reclaim_for(unsigned long pages, bool *none)
 	}
 	spin_unlock_irqrestore(&zone->lock, flags);
 	atrans_pool_mark_free(cls, start, end);		/* the ATRANS pool's free pages */
-	for (i = 0; i < nc; i++)
-		for (pfn = c[i].pfn; pfn < c[i].pfn + c[i].pages; pfn++)
+	for (i = 0; i < nc; i++) {
+		if (!block_direct(c[i].kva))
+			continue;	/* the high pool: rp2350_pool_option only */
+		for (pfn = virt_to_pfn((void *)c[i].kva); pfn < virt_to_pfn((void *)c[i].kva) + c[i].pages; pfn++)
 			if (pfn >= start && pfn < end)
 				cls[pfn - start] = 2 + i;
+	}
 
 	/* sliding window: no pinned page, least candidate pages to swap out */
 	for (e = 0; e < nr; e++) {
@@ -877,7 +915,7 @@ bool rp2350_atrans_swap_reclaim(unsigned long size)
 		dg.none = none;
 		ok = dg.rf > 0;
 		if (!ok && !none)
-			ok = (dg.ro = reclaim_one(0));
+			ok = (dg.ro = reclaim_one(0, true));
 	}
 	if (!ok)
 		st.nomem++;
@@ -1290,7 +1328,7 @@ bool rp2350_atrans_swap_out_idle(void)
 	set_thread_flag(TIF_ATRANS_SWAP);
 	swap_owner = current;
 	if (sw.bdev)
-		ok = reclaim_one(0);
+		ok = reclaim_one(0, true);
 	swap_put(true);
 	if (ok)
 		st.lend++;
@@ -1313,7 +1351,7 @@ static void low_work_fn(struct work_struct *w)
 		return;
 	if (free_kb < low_kb && READ_ONCE(sw.bdev)) {
 		took = swap_get();
-		if (sw.bdev && !draining && reclaim_one((u64)low_age * NSEC_PER_SEC))
+		if (sw.bdev && !draining && reclaim_one((u64)low_age * NSEC_PER_SEC, false))
 			st.background++;
 		swap_put(took);
 	}
@@ -1382,6 +1420,10 @@ static void swap_stop(void)
 		fput(sw.file);
 	kvfree(sw.runs);
 	kvfree(sw.map);
+	if (sw.bounce)
+		free_pages_exact(sw.bounce, sw.bounce_pages << PAGE_SHIFT);
+	sw.bounce = NULL;
+	sw.bounce_pages = 0;
 	sw.file = sw.bdev_file = NULL;
 	WRITE_ONCE(sw.bdev, NULL);
 	sw.runs = NULL;
@@ -1396,7 +1438,7 @@ static int swap_start(const char *name)
 {
 	union swap_header *h = NULL;
 	struct inode *inode;
-	unsigned long pages, last;
+	unsigned long pages, last, n;
 	loff_t pos = 0;
 	int err;
 
@@ -1461,6 +1503,17 @@ static int swap_start(const char *name)
 	err = -ENOMEM;
 	if (!sw.map)
 		goto fail;
+	/* bounce pages for the high pool's blocks: SW_BOUNCE, or fewer */
+	if (atrans_pool_high_size()) {
+		for (n = SW_BOUNCE; n; n /= 2) {
+			sw.bounce = alloc_pages_exact(n << PAGE_SHIFT, GFP_KERNEL | __GFP_NOWARN);
+			if (sw.bounce)
+				break;
+		}
+		if (!sw.bounce)
+			goto fail;
+		sw.bounce_pages = n;
+	}
 	strscpy(sw.name, name, sizeof(sw.name));
 	kfree(h);
 	pr_info("rp2350-atrans-swap: %s, %lu KiB%s\n", name, sw.nslots << (PAGE_SHIFT - 10),

@@ -29,21 +29,92 @@ pub type PixRef = Rc<RefCell<Pix>>;
 
 /// A drawable's pixels, as small as their depth allows (the board's
 /// screens are depth 2 or 4, and its process has 4 MiB): 8 to a byte at
-/// depth 1, 2 to a byte up to depth 4, a byte up to 8, else a u32.
+/// depth 1, 4 at depth 2, 2 up to depth 4, a byte up to 8, else a u32.
 #[derive(Clone)]
 pub enum Buf {
-    /// `n` pixels of 1 or 4 bits (`bits`): at 4, the first in a byte's top
-    /// bits (as the glass framebuffer has them); at 1, in its low bit
-    Packed { bits: u8, n: usize, v: Vec<u8> },
+    /// `n` pixels of 1, 2 or 4 bits (`bits`): at 2 and 4, the first in a
+    /// byte's top bits (as the glass framebuffer has them); at 1, in its
+    /// low bit
+    Packed { bits: u8, n: usize, v: Mem },
     B8(Vec<u8>),
     B32(Vec<u32>),
+}
+
+/// Packed pixels' bytes: the process's own, or memory it was given (the
+/// glass framebuffer, `Mem::raw`). A copy is always the process's own.
+pub enum Mem {
+    Own(Vec<u8>),
+    Raw(*mut u8, usize),
+}
+
+impl Mem {
+    /// `len` bytes at `p`.
+    ///
+    /// # Safety
+    /// They stay valid, and nothing else holds a reference to them, for as
+    /// long as this does.
+    pub unsafe fn raw(p: *mut u8, len: usize) -> Mem {
+        Mem::Raw(p, len)
+    }
+}
+
+impl Clone for Mem {
+    fn clone(&self) -> Mem {
+        Mem::Own(self.to_vec())
+    }
+}
+
+impl std::ops::Deref for Mem {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Mem::Own(v) => v,
+            // SAFETY: `raw`'s contract.
+            Mem::Raw(p, n) => unsafe { std::slice::from_raw_parts(*p, *n) },
+        }
+    }
+}
+
+impl std::ops::DerefMut for Mem {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match self {
+            Mem::Own(v) => v,
+            // SAFETY: `raw`'s contract.
+            Mem::Raw(p, n) => unsafe { std::slice::from_raw_parts_mut(*p, *n) },
+        }
+    }
+}
+
+/// Packed pixel i's byte and shift: at 2 and 4 bits the first pixel of a
+/// byte in its top bits, at 1 in its low bit.
+#[inline]
+fn px_at(bits: u8, i: usize) -> (usize, u32) {
+    match bits {
+        4 => (i >> 1, ((!i & 1) * 4) as u32),
+        2 => (i >> 2, ((3 - (i & 3)) * 2) as u32),
+        _ => (i >> 3, (i & 7) as u32),
+    }
+}
+
+#[inline]
+fn px_get(v: &[u8], bits: u8, i: usize) -> u32 {
+    let (b, sh) = px_at(bits, i);
+    (v[b] >> sh) as u32 & ((1 << bits) - 1)
+}
+
+#[inline]
+fn px_set(v: &mut [u8], bits: u8, i: usize, x: u32) {
+    let (b, sh) = px_at(bits, i);
+    let m = ((1u32 << bits) - 1) as u8;
+    v[b] = (v[b] & !(m << sh)) | ((x as u8 & m) << sh);
 }
 
 impl Buf {
     pub fn new(depth: u8, n: usize) -> Buf {
         match depth {
-            1 => Buf::Packed { bits: 1, n, v: vec![0; n.div_ceil(8)] },
-            2..=4 => Buf::Packed { bits: 4, n, v: vec![0; n.div_ceil(2)] },
+            1 => Buf::Packed { bits: 1, n, v: Mem::Own(vec![0; n.div_ceil(8)]) },
+            2 => Buf::Packed { bits: 2, n, v: Mem::Own(vec![0; n.div_ceil(4)]) },
+            3..=4 => Buf::Packed { bits: 4, n, v: Mem::Own(vec![0; n.div_ceil(2)]) },
             5..=8 => Buf::B8(vec![0; n]),
             _ => Buf::B32(vec![0; n]),
         }
@@ -51,8 +122,7 @@ impl Buf {
     #[inline]
     pub fn get(&self, i: usize) -> u32 {
         match self {
-            Buf::Packed { bits: 4, v, .. } => (v[i >> 1] >> ((!i & 1) * 4) & 15) as u32,
-            Buf::Packed { v, .. } => (v[i >> 3] >> (i & 7) & 1) as u32,
+            Buf::Packed { bits, v, .. } => px_get(v, *bits, i),
             Buf::B8(v) => v[i] as u32,
             Buf::B32(v) => v[i],
         }
@@ -60,15 +130,7 @@ impl Buf {
     #[inline]
     pub fn set(&mut self, i: usize, x: u32) {
         match self {
-            Buf::Packed { bits: 4, v, .. } => {
-                let sh = (!i & 1) * 4;
-                let b = &mut v[i >> 1];
-                *b = (*b & !(15 << sh)) | ((x as u8 & 15) << sh);
-            }
-            Buf::Packed { v, .. } => {
-                let b = &mut v[i >> 3];
-                *b = (*b & !(1 << (i & 7))) | ((x as u8 & 1) << (i & 7));
-            }
+            Buf::Packed { bits, v, .. } => px_set(v, *bits, i, x),
             Buf::B8(v) => v[i] = x as u8,
             Buf::B32(v) => v[i] = x,
         }
@@ -77,22 +139,27 @@ impl Buf {
         match self {
             Buf::Packed { bits, v, .. } => {
                 // whole bytes at once in the middle, pixel by pixel at the ends
-                let per = 8 / *bits as usize;
-                let byte = if *bits == 4 { (x as u8 & 15) * 0x11 } else if x & 1 != 0 { 0xff } else { 0 };
+                let bits = *bits;
+                let per = 8 / bits as usize;
+                let byte = match bits {
+                    4 => (x as u8 & 15) * 0x11,
+                    2 => (x as u8 & 3) * 0x55,
+                    _ => (x as u8 & 1).wrapping_neg(),
+                };
                 let (a, e) = (r.start, r.end);
                 let (ba, be) = (a.div_ceil(per), e / per);
                 if ba >= be {
                     for i in r {
-                        self.set(i, x);
+                        px_set(v, bits, i, x);
                     }
                     return;
                 }
                 v[ba..be].fill(byte);
                 for i in a..ba * per {
-                    self.set(i, x);
+                    px_set(v, bits, i, x);
                 }
                 for i in be * per..e {
-                    self.set(i, x);
+                    px_set(v, bits, i, x);
                 }
             }
             Buf::B8(v) => v[r].fill(x as u8),
@@ -132,9 +199,9 @@ impl Buf {
                     }
                 }
             }
-            Buf::Packed { .. } => {
+            Buf::Packed { bits, v, .. } => {
                 for (k, o) in out.iter_mut().enumerate() {
-                    *o = self.get(a + k);
+                    *o = px_get(v, *bits, a + k);
                 }
             }
             Buf::B8(v) => {
@@ -149,9 +216,9 @@ impl Buf {
     /// src into the pixels from a on.
     pub fn write(&mut self, a: usize, src: &[u32]) {
         match self {
-            Buf::Packed { .. } => {
+            Buf::Packed { bits, v, .. } => {
                 for (k, &x) in src.iter().enumerate() {
-                    self.set(a + k, x);
+                    px_set(v, *bits, a + k, x);
                 }
             }
             Buf::B8(v) => {
@@ -212,15 +279,8 @@ impl Buf {
                 // (the bytes don't overlap the ends' pixels in a way that
                 // matters: each end is outside the byte run on both sides)
                 let px = |this: &mut [u8], k: usize| {
-                    let (si, di) = (start + k, to + k);
-                    if bits == 4 {
-                        let x = this[si >> 1] >> ((!si & 1) * 4) & 15;
-                        let sh = (!di & 1) * 4;
-                        this[di >> 1] = (this[di >> 1] & !(15 << sh)) | (x << sh);
-                    } else {
-                        let x = this[si >> 3] >> (si & 7) & 1;
-                        this[di >> 3] = (this[di >> 3] & !(1 << (di & 7))) | (x << (di & 7));
-                    }
+                    let x = px_get(this, bits, start + k);
+                    px_set(this, bits, to + k, x);
                 };
                 if to > start {
                     for k in tail.clone().rev() {
@@ -279,7 +339,7 @@ fn packed_alike(d: &Buf, s: &Buf, a: usize, b: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::Buf;
+    use super::{Buf, Mem};
 
     #[allow(dead_code)]
     fn fill_polys_f64(polys: &[Vec<super::Pt>], evenodd: bool, w: i32, h: i32, mut f: impl FnMut(i32, i32, i32)) {
@@ -390,7 +450,7 @@ mod tests {
 
     #[test]
     fn packed_copies() {
-        for bits in [1u8, 4] {
+        for bits in [1u8, 2, 4] {
             let m = (1u32 << bits) - 1;
             let n = 61;
             for a in 0..9 {
@@ -451,6 +511,24 @@ mod tests {
             b.read(4, 6, &mut out);
             assert_eq!(out, (4..10).map(|i| b.get(i)).collect::<Vec<_>>());
         }
+    }
+
+    /// 2-bit pixels as the glass framebuffer has them: the first in a
+    /// byte's top bits; and packed pixels over memory given (`Mem::raw`).
+    #[test]
+    fn two_bits_in_place() {
+        let mut bytes = [0u8; 4];
+        // SAFETY: `bytes` outlives `b`, which is the only user.
+        let mut b = Buf::Packed { bits: 2, n: 16, v: unsafe { Mem::raw(bytes.as_mut_ptr(), 4) } };
+        for (i, x) in [0, 1, 2, 3, 3, 0].into_iter().enumerate() {
+            b.set(i, x);
+        }
+        b.fill(8..16, 2);
+        let copy = b.clone();
+        drop(b);
+        assert_eq!(bytes, [0b00_01_10_11, 0b11_00_00_00, 0xaa, 0xaa]);
+        assert_eq!(copy.get(4), 3);
+        assert!(matches!(copy, Buf::Packed { v: Mem::Own(_), .. }), "a copy is the process's own");
     }
 }
 
@@ -519,6 +597,7 @@ pub struct Clip {
     pub mask: Option<(PixRef, i32, i32)>,
 }
 
+#[derive(Clone)]
 pub enum Src {
     Solid(u32),
     Tile { p: PixRef, ox: i32, oy: i32 },
@@ -528,6 +607,7 @@ pub enum Src {
     Img { d: Rc<Vec<u32>>, w: i32, h: i32, x0: i32, y0: i32 },
 }
 
+#[derive(Clone)]
 pub struct Paint {
     pub func: u8,
     pub pm: u32,
@@ -586,6 +666,38 @@ fn modp(a: i32, m: i32) -> i32 {
 }
 
 impl Paint {
+    /// The same paint for a destination whose (0, 0) is at (dx, dy) of
+    /// another: its source's and clip's origins moved with it.
+    pub fn shifted(mut self, dx: i32, dy: i32) -> Paint {
+        match &mut self.src {
+            Src::Solid(_) => {}
+            Src::Tile { ox, oy, .. } | Src::Stip { ox, oy, .. } => {
+                *ox += dx;
+                *oy += dy;
+            }
+            Src::Img { x0, y0, .. } => {
+                *x0 += dx;
+                *y0 += dy;
+            }
+        }
+        if let Some(rs) = &mut self.clip.rects {
+            *rs = crate::region::shift(rs, dx, dy);
+        }
+        if let Some((_, x, y)) = &mut self.clip.mask {
+            *x += dx;
+            *y += dy;
+        }
+        self
+    }
+
+    /// The same paint, only inside rs too.
+    pub fn clipped(mut self, rs: &[crate::region::R]) -> Paint {
+        self.clip.rects = Some(match &self.clip.rects {
+            None => rs.to_vec(),
+            Some(c) => crate::region::and(c, rs),
+        });
+        self
+    }
 
     /// Replace any source or mask that is `dst` itself by a copy, so that
     /// painting can borrow both.
