@@ -47,7 +47,13 @@ the pairs and the cursor itself
   (`less`, `man`), the wheel scrolls with the arrow keys. There's no
   selection or paste.
 - Alt+Fn switches consoles: glassterm lets the display go and draws it all
-  again when you come back.
+  again when you come back. One started on a console that isn't on view
+  (init starting it again behind another) draws nothing until you switch
+  to it.
+- An X program run in it takes the console and gives it back when it
+  ends. If its X server dies instead (it was killed, or ran out of
+  memory), the console shows the kernel's text; a key brings glassterm
+  back.
 - A font or mode change (`glassfont`, `glassmode`) resizes it.
 
 There is no scrollback yet: Shift+PgUp is the console's own.

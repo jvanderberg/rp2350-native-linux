@@ -157,15 +157,23 @@ struct Chase {
 }
 
 impl Chase {
+    /// The thread uses `glass`'s descriptor, not a copy of it: the server
+    /// closes /dev/glass before it gives the console back (Glass's drop),
+    /// and a copy closed after that would look to the driver like a
+    /// server that died, which puts the console back to text under the
+    /// glassterm that just took it. Nothing is copied once the server has
+    /// settled, so the descriptor isn't used after it is closed.
     fn start(glass: &File) -> Option<Chase> {
-        let fd = glass.try_clone().ok()?;
+        let fd = glass.as_raw_fd();
         let (tx, rx) = std::sync::mpsc::channel::<[u32; 3]>();
         let busy = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let b = busy.clone();
         crate::net::spawn(move || {
             for p in rx {
-                if let Err(e) = ioctl(&fd, RP_GLASS_CHASE, p.as_ptr() as libc::c_ulong) {
-                    eprintln!("crystalx: RP_GLASS_CHASE: {e}");
+                // SAFETY: RP_GLASS_CHASE takes a pointer to its three words;
+                // fd is open while copies are sent (see above).
+                if unsafe { libc::ioctl(fd, RP_GLASS_CHASE as _, p.as_ptr()) } < 0 {
+                    eprintln!("crystalx: RP_GLASS_CHASE: {}", std::io::Error::last_os_error());
                 }
                 let (m, cv) = &*b;
                 *m.lock().unwrap() = false;
@@ -574,6 +582,8 @@ impl Drop for Glass {
     /// the switches again and draws if the console is on view).
     fn drop(&mut self) {
         self.settle();
+        // no more copies: the thread ends, and never uses the descriptor again
+        self.chase = None;
         let mode = VtMode { mode: VT_AUTO, waitv: 0, relsig: 0, acqsig: 0, frsig: 0 };
         let _ = ioctl(&self.tty, VT_SETMODE, &mode as *const _ as libc::c_ulong);
         let _ = ioctl(&self.tty, KDSKBMODE, self.kbmode as libc::c_ulong);

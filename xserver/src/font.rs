@@ -193,14 +193,24 @@ impl Catalog {
         }
     }
 
-    /// Every font name there is, and its spec, to f until f returns false.
-    /// Made each time rather than kept: there are some 7,000, and the
-    /// board's process has 4 MiB in all.
-    fn each_name(&self, f: &mut dyn FnMut(&str, Spec) -> bool) {
+    /// Every font name there is, and a way to its spec, to f until f
+    /// returns false. Made each time rather than kept: there are some
+    /// 7,000, and the board's process has 4 MiB in all. A spec is made only
+    /// when asked for: it measures the face, in soft floats on the board,
+    /// which for every name took 1.4 s a lookup.
+    ///
+    /// `lit` is what every name wanted starts with (a pattern up to its
+    /// first wildcard, lower case): families that can't start so are
+    /// passed over without making their names.
+    fn each_name(&self, lit: &str, f: &mut dyn FnMut(&str, &dyn Fn() -> Spec) -> bool) {
+        let could = |head: &str| {
+            let n = lit.len().min(head.len());
+            lit.as_bytes()[..n] == head.as_bytes()[..n]
+        };
         let mut sizes: Vec<i32> = (6..=40).collect();
         sizes.extend([48, 56, 64, 72]);
         let mut go = true;
-        let mut add = |n: String, s: Spec| {
+        let mut add = |n: String, s: &dyn Fn() -> Spec| {
             if go {
                 go = f(&n, s);
             }
@@ -208,18 +218,26 @@ impl Catalog {
         for enc in ["iso8859-1", "iso10646-1"] {
             let uni = enc != "iso8859-1";
             for &(foundry, family, base, spacing, slant) in FAMILIES.iter().skip(1) {
+                if !could(&format!("-{foundry}-{family}-")) {
+                    continue;
+                }
                 for &px in &sizes {
                     for bold in [false, true] {
                         for sl in [false, true] {
                             let face = base + bold as u8 + 2 * sl as u8;
-                            let spec = self.spec(face, px, spacing, 0, uni);
-                            let avg = if spacing == 'm' { spec.cell_w * 10 } else { (px as f32 * 0.55).round() as i32 * 10 };
+                            let spec = || self.spec(face, px, spacing, 0, uni);
+                            let avg = if spacing == 'm' {
+                                // spec's cell_w
+                                self.faces[FACE_OF[face as usize]].metrics('M', px as f32).advance_width.round() as i32 * 10
+                            } else {
+                                (px as f32 * 0.55).round() as i32 * 10
+                            };
                             let wt = if bold { "bold" } else { "medium" };
                             let s = if sl { slant } else { 'r' };
                             for res in [75, 100] {
                                 add(
                                     format!("-{foundry}-{family}-{wt}-{s}-normal--{px}-{}-{res}-{res}-{spacing}-{avg}-{enc}", pt10(px, res)),
-                                    spec,
+                                    &spec,
                                 );
                             }
                         }
@@ -227,31 +245,37 @@ impl Catalog {
                 }
             }
             // misc-fixed: character cells, normal and semicondensed widths
+            if !could("-misc-fixed-") {
+                continue;
+            }
             for &(name, w, h, _) in CELL_ALIASES.iter() {
                 let sw = if name.starts_with("6x13") { "semicondensed" } else { "normal" };
                 for bold in [false, true] {
-                    let spec = self.spec(MONO + bold as u8, h, 'c', w, uni);
+                    let spec = || self.spec(MONO + bold as u8, h, 'c', w, uni);
                     let wt = if bold { "bold" } else { "medium" };
-                    add(format!("-misc-fixed-{wt}-r-{sw}--{h}-{}-75-75-c-{}-{enc}", pt10(h, 75), w * 10), spec);
+                    add(format!("-misc-fixed-{wt}-r-{sw}--{h}-{}-75-75-c-{}-{enc}", pt10(h, 75), w * 10), &spec);
                 }
             }
             for &px in &sizes {
                 for (sw, k) in [("normal", 0.54), ("semicondensed", 0.46)] {
                     let w = ((px as f32 * k).round() as i32).max(3);
                     for bold in [false, true] {
-                        let spec = self.spec(MONO + bold as u8, px, 'c', w, uni);
+                        let spec = || self.spec(MONO + bold as u8, px, 'c', w, uni);
                         let wt = if bold { "bold" } else { "medium" };
-                        add(format!("-misc-fixed-{wt}-r-{sw}--{px}-{}-75-75-c-{}-{enc}", pt10(px, 75), w * 10), spec);
+                        add(format!("-misc-fixed-{wt}-r-{sw}--{px}-{}-75-75-c-{}-{enc}", pt10(px, 75), w * 10), &spec);
                     }
                 }
             }
         }
         // Symbol: Greek and mathematics (xcalc's keys), from DejaVu Sans
+        if !could("-adobe-symbol-") {
+            return;
+        }
         for &px in &sizes {
-            let spec = Spec { symbol: true, ..self.spec(SANS, px, 'p', 0, false) };
+            let spec = || Spec { symbol: true, ..self.spec(SANS, px, 'p', 0, false) };
             let avg = (px as f32 * 0.55).round() as i32 * 10;
             for res in [75, 100] {
-                add(format!("-adobe-symbol-medium-r-normal--{px}-{}-{res}-{res}-p-{avg}-adobe-fontspecific", pt10(px, res)), spec);
+                add(format!("-adobe-symbol-medium-r-normal--{px}-{}-{res}-{res}-p-{avg}-adobe-fontspecific", pt10(px, res)), &spec);
             }
         }
     }
@@ -280,7 +304,7 @@ impl Catalog {
             }
         }
         let mut seen = HashSet::new();
-        self.each_name(&mut |n, _| {
+        self.each_name(literal(&p), &mut |n, _| {
             if out.len() < max && glob(p.as_bytes(), n.as_bytes()) && seen.insert(n.to_string()) {
                 out.push(n.to_string());
             }
@@ -301,9 +325,9 @@ impl Catalog {
         }
         let target = self.alias(&lower).unwrap_or(lower);
         let mut found = None;
-        self.each_name(&mut |n, s| {
+        self.each_name(literal(&target), &mut |n, s| {
             if glob(target.as_bytes(), n.as_bytes()) {
-                found = Some((n.to_string(), s));
+                found = Some((n.to_string(), s()));
             }
             found.is_none()
         });
@@ -419,6 +443,11 @@ impl Catalog {
     fn width(&self, f: &Font, text: &[u32]) -> i32 {
         text.iter().filter_map(|&c| self.info(f, c)).map(|i| i.w as i32).sum()
     }
+}
+
+/// A pattern up to its first wildcard.
+fn literal(p: &str) -> &str {
+    &p[..p.find(['*', '?']).unwrap_or(p.len())]
 }
 
 /// XLFD wildcard matching: * any run, ? one character.
@@ -745,5 +774,48 @@ impl Server {
             }
         }
         end
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Passing over families by a pattern's start finds what a scan of
+    /// every name finds.
+    #[test]
+    fn pruned_lookups_match_a_full_scan() {
+        let cat = Catalog::new();
+        let full = |pat: &str| {
+            let mut out = Vec::new();
+            cat.each_name("", &mut |n, s| {
+                if glob(pat.as_bytes(), n.as_bytes()) {
+                    out.push((n.to_string(), s().px));
+                }
+                true
+            });
+            out
+        };
+        for pat in [
+            "-adobe-helvetica-bold-r-normal--17-*-*-*-p-*-iso8859-1",
+            "-misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso8859-1",
+            "-*-courier-*",
+            "-adobe-symbol-*",
+            "*-iso10646-1",
+            "-b&h-lucida*",
+            "-misc-*-bold-*",
+        ] {
+            let mut pruned = Vec::new();
+            cat.each_name(literal(pat), &mut |n, s| {
+                if glob(pat.as_bytes(), n.as_bytes()) {
+                    pruned.push((n.to_string(), s().px));
+                }
+                true
+            });
+            assert!(!pruned.is_empty(), "{pat}");
+            assert_eq!(pruned, full(pat), "{pat}");
+        }
+        assert_eq!(cat.open("fixed").map(|f| f.name), Some("-misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso8859-1".into()));
+        assert_eq!(cat.list("-adobe-helvetica-medium-r-normal--12-*", 1).len(), 1);
     }
 }

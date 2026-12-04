@@ -32,14 +32,17 @@
  *   and motion; otherwise, on the alternate screen (less, man), the wheel
  *   is the arrow keys.
  * - Switching consoles: glassterm lets go of the display when you switch
- *   away (VT_PROCESS) and draws it all again when you come back.
+ *   away (VT_PROCESS) and draws it all again when you come back. Started
+ *   on a console not on view, it draws nothing until switched to.
  * - X: /run/glassterm.N (N its console) says "PID PTY on|off" (off: it
  *   has let go of the display), for an X program
  *   run in it to find its console (../lib/x11.h) and the X server it
  *   starts to find glassterm (xserver/src/glass.rs). The server takes the
  *   console with SIGUSR1, as a switch away would, and gives it back with
  *   SIGUSR2 when it ends; glassterm then asks for the console's switches
- *   again (the server had them) and draws if its console is on view.
+ *   again (the server had them) and draws if its console is on view. A
+ *   server that dies doesn't: the display's driver puts the console back
+ *   to text, and the next key there brings glassterm back (x_gone).
  * - Size: the console's grid, the font's cells in the mode; a font or
  *   mode change resizes it (SIGWINCH).
  *
@@ -615,6 +618,8 @@ static void redraw(void)
         vt_resize(&vt, rows, cols);
         set_winsize();
     }
+    if (!active)                        /* another console has the display */
+        return;
     if (ptr_x >= cols * cw || ptr_y >= rows * ch)
         ptr_x = ptr_y = 0;
     load_unimap(tty);
@@ -898,6 +903,14 @@ static void console_restore(void)
     tcsetattr(tty, TCSAFLUSH, &saved_tio);
 }
 
+/* 1 if this process's console is the one on view (or unknown). */
+static int on_view(void)
+{
+    struct vtstat st;
+
+    return my_vt == 0 || ioctl(tty, VT_GETSTATE, &st) != 0 || st.v_active == my_vt;
+}
+
 static int console_take(void)
 {
     struct termios t;
@@ -921,7 +934,9 @@ static int console_take(void)
         console_restore();
         return -1;
     }
-    active = 1;
+    /* a console not on view (init starting one again behind another) has
+     * no display until it is switched to (SIGUSR2) */
+    active = on_view();
     return 0;
 }
 
@@ -930,7 +945,6 @@ static int console_take(void)
 static int console_retake(void)
 {
     struct vtmode m;
-    struct vtstat st;
 
     memset(&m, 0, sizeof m);
     m.mode = VT_PROCESS;
@@ -938,7 +952,25 @@ static int console_retake(void)
     m.acqsig = SIGUSR2;
     ioctl(tty, VT_SETMODE, &m);
     ioctl(tty, KDSETMODE, KD_GRAPHICS);
-    return my_vt == 0 || (ioctl(tty, VT_GETSTATE, &st) == 0 && st.v_active == my_vt);
+    return on_view();
+}
+
+/*
+ * Keys on this console with the console in text mode and switching on its
+ * own (VT_AUTO): an X server that had it ended without giving it back (it
+ * crashed or was killed, and the display's driver put the console back to
+ * text: rp2350-glass.c glass_release), perhaps after this process had
+ * taken it again. 1, with the console this process's again, if so.
+ */
+static int x_gone(void)
+{
+    struct vtmode m;
+    int kd;
+
+    if (ioctl(tty, VT_GETMODE, &m) != 0 || m.mode != VT_AUTO ||
+        ioctl(tty, KDGETMODE, &kd) != 0 || kd != KD_TEXT || !on_view())
+        return 0;
+    return console_retake();
 }
 
 /* /run/glassterm.N: "PID PTY on|off", for X (the top of this file);
@@ -1098,17 +1130,17 @@ static int run(char **cmd, int console)
         perror("glassterm: pseudo-terminal");
         return GT_FAIL;
     }
-    if (console_take() != 0) {
-        kill(child, SIGHUP);
-        return GT_FAIL;
-    }
     {
         const char *t = ttyname(tty);
 
         if (t && strncmp(t, "/dev/tty", 8) == 0 && t[8] >= '1' && t[8] <= '9')
             my_vt = atoi(t + 8);
-        mark_write(ptsname(ptm), 1);
     }
+    if (console_take() != 0) {
+        kill(child, SIGHUP);
+        return GT_FAIL;
+    }
+    mark_write(ptsname(ptm), active);
     mouse_fd = mouse_open();
     redraw();
 
@@ -1154,7 +1186,13 @@ static int run(char **cmd, int console)
         if (p[0].revents & POLLIN) {
             ssize_t r = read(tty, buf, sizeof buf);
 
-            if (r > 0) {
+            if (r > 0 && x_gone()) {
+                /* the key that showed it: the terminal back, the key not
+                 * sent on */
+                active = 1;
+                redraw();
+                mark_write(NULL, 1);
+            } else if (r > 0) {
                 send_keys(buf, (size_t)r);
                 if (ptr_shown) {        /* typing: the pointer goes */
                     int was = pointer_cell();

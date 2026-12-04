@@ -1081,7 +1081,24 @@ static inline unsigned int x_window(const char *title, int w, int h)
     xi_make_back(0, 0);
     xi_req(8, 0, 2);                    /* MapWindow */
     xi_put32(xi_win);
-    x_flush();
+    /* The size it was shown at: a server with no window manager (the
+     * board's) fits it to the screen as it maps it. Known now, the first
+     * frame is drawn at that size, not drawn and then drawn again. */
+    xi_req(14, 0, 2);                   /* GetGeometry */
+    xi_put32(xi_win);
+    {
+        unsigned char b[32];
+
+        if (xi_reply(xi_last(), b, NULL) == 0) {
+            int gw = (int)xi_get16(b + 16), gh = (int)xi_get16(b + 18);
+
+            if (gw > 0 && gh > 0 && (gw != x_width || gh != x_height)) {
+                x_width = gw;
+                x_height = gh;
+                xi_make_back(w, h);
+            }
+        }
+    }
     return xi_win;
 }
 
@@ -1288,7 +1305,8 @@ static unsigned int xi_cell_ask(int f, const char *name)
     xi_open_font(xi_fonts[f].id, name);
     xi_req(48, 1, 2 + 1);               /* QueryTextExtents of "M" (odd length) */
     xi_put32(xi_fonts[f].id);
-    xi_put16('M');
+    xi_put8(0);                         /* CHAR2B: high byte first */
+    xi_put8('M');
     xi_put16(0);
     return xi_last();
 }
