@@ -45,6 +45,7 @@ writes it: Linux's flash routine refuses that sector.
 | Setting | Values |
 |---|---|
 | Board | Pico 2 W wiring (generic, the default) or a known board ([Boards](#boards)): picking one sets all its pins and defaults at once |
+| System name | Linux's hostname, `rp2350` unless set: 1 to 32 letters, digits and hyphens. The stub gives it to the kernel (`hostname=` in the bootargs), so it is the shell prompt's, `NAME.local` over mDNS and the login prompt's. Picking a board or restoring the defaults keeps it |
 | CPU speed | one of those below (set by the display's mode while the display is on) |
 | PSRAM chip select | GP0, GP8, GP19 or GP47 (the pins QMI CS1 can be on), or found at boot |
 | PSRAM past 8 MiB | unused (the default), or Linux's programs: on a 16 MiB chip, the upper half becomes the ATRANS high pool ([memory.md](memory.md#the-high-pool)) |
@@ -87,8 +88,10 @@ characters. A new CPU speed takes a reboot, which skips the countdown.
 ### Boards
 
 The Board line sets a board's pins and defaults in one go (the network is
-kept); left and right don't change it, only its list. Its pins can still
-be changed after. The board stays in the config (`boot/src/boards.rs`) and
+kept); left and right don't change it, only its list. A known board's
+pins are its wiring: setup dims their lines and won't change them, and a
+saved config takes them from the board when it loads. The generic board's
+pins can all be changed. The board stays in the config (`boot/src/boards.rs`) and
 also decides what the config's pins don't: power switches core 1 turns on
 at the start of the boot and keeps from Linux, where Linux's I2C1 and SPI0
 are, the device tree's `model`, and names for the board's other pins in
@@ -160,7 +163,7 @@ from `sram-text`, and adds `tty0` to the kernel's consoles
 | 200 MHz | 1.10 V | 100 MHz |
 | 250 MHz | 1.15 V | 83 MHz |
 | 300 MHz | 1.15 V | 100 MHz |
-| 348 MHz | 1.20 V | 116 MHz |
+| 348 MHz | 1.30 V | 116 MHz |
 | 336 MHz (HDMI) | 1.20 V | 112 MHz |
 
 336 MHz is the display's (every mode's pixel clock is 336 MHz over the
@@ -181,6 +184,15 @@ and Wi-Fi up, and:
 | 250 MHz | 166.3 | 4.20 s | 4.13 s |
 | 300 MHz | 199.1 | 3.54 s | 3.39 s |
 | 348 MHz | 231.0 | 3.09 s | 3.32 s |
+
+348 MHz used to run at 1.20 V. That held on the Pico 2 W, but on a
+SparkFun IoT RedBoard RP2350 it corrupted the kernel's stack within a
+minute of copying files over ssh onto the SD card: an oops in a dropbear
+`clock_gettime` (return address 0, `put_timespec64`), or a hang that took
+core 1 with it. It did so with the reduced Flash/PSRAM clock too, and not
+at 150 MHz. At 1.30 V, the most the regulator gives without unlocking
+higher voltages, the same load (18 MB tar over ssh onto the card, again and
+again, with ssh sessions reading the card meanwhile) ran clean.
 
 Most of what the system does waits on the flash and the PSRAM, so 250 MHz
 (at 83 MHz on the QSPI bus) is slower than 200 MHz (at 100 MHz).
@@ -395,7 +407,7 @@ The kernel starts init without `PATH`, so `overlay-init` sets it.
 | `S40network` | `eth0` with `udhcpc` in the background |
 | `S41linkwatch` | `S41linkwatch event` (from watchd) renews the lease when the link comes back |
 | `S42watchd` | `watchd` (`tests/watchd.c`): polls the card's size and `eth0`'s carrier every 2 s and runs the scripts above when they change |
-| `S45mdnsd` | `mdnsd` (`tests/mdnsd.c`): answers as `rp2350.local` (the hostname) over mDNS and advertises ssh and telnet for service browsers |
+| `S45mdnsd` | `mdnsd` (`tests/mdnsd.c`): answers as `NAME.local` (the hostname: setup's system name, `rp2350.local` by default) over mDNS and advertises ssh and telnet for service browsers |
 | `S50dropbear` | SSH on port 22, if `dropbear` is in the image. Host keys go in `/home/dropbear` |
 | `S50telnet` | `telnetd` on port 23 |
 | `S99oomadj` | Keeps the OOM killer off the daemons (`oom_score_adj` -1000; -999 for those that start sessions or jobs) |

@@ -1,7 +1,8 @@
 //! The board config: what this board has where (the PSRAM's chip select,
 //! the SD card's and the Wi-Fi radio's pins), the CPU speed, the Wi-Fi
 //! network, how long the boot waits for a key, the HDMI display and what
-//! the USB port is while Linux runs. It is set in the setup
+//! the USB port is while Linux runs, and the system name (Linux's
+//! hostname). It is set in the setup
 //! screen (`setup`), the only place that writes it, and kept in the 4 KB
 //! flash sector at `ADDR`. Linux never writes it (flash.rs refuses the
 //! sector to Linux); the stub tells Linux what it needs through the device
@@ -23,7 +24,9 @@
 //! | 124 | display (0: off; else `glass::mode::MODES` index + 1), USB port (`USB_*`), 0, 0 |
 //! | 128 | HDMI: the + pins of CK, D0, D1, D2 (all 0: the DVI Sock's) |
 //! | 132 | PSRAM past 8 MiB (0: unused; 1: Linux's ATRANS high pool), flash and PSRAM clock (`QMI_*`), 0, 0 |
-//! | 136 | reserved for options to come, zero (covered by the CRC) |
+//! | 136 | system name length (0: `NAME_DEFAULT`), 0, 0, 0 |
+//! | 140 | system name (32 bytes): Linux's hostname |
+//! | 172 | reserved for options to come, zero (covered by the CRC) |
 //! | 1024 | not used |
 //!
 //! The sector as tools/wifi.sh left it (magic "WIFI", the network only) is
@@ -77,6 +80,22 @@ pub struct Config {
     pub psram_high: u8,
     /// `QMI_*`: how fast the flash and the PSRAM run.
     pub qmi: u8,
+    /// The system name, Linux's hostname (`name`); length 0: `NAME_DEFAULT`.
+    pub name: [u8; NAME_MAX],
+    pub name_len: u8,
+}
+
+/// The system name when none is set.
+pub const NAME_DEFAULT: &[u8] = b"rp2350";
+pub const NAME_MAX: usize = 32;
+
+/// Whether `n` can be a system name: a hostname label (RFC 1123), 1 to
+/// `NAME_MAX` letters, digits and hyphens, no hyphen first or last.
+pub fn name_ok(n: &[u8]) -> bool {
+    (1..=NAME_MAX).contains(&n.len())
+        && n.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+        && n[0] != b'-'
+        && n[n.len() - 1] != b'-'
 }
 
 /// The flash and PSRAM clock (QMI SCK, clk_sys over a whole divider): full
@@ -127,6 +146,8 @@ impl Config {
         hdmi: [0; 4],
         psram_high: PSRAM_HIGH_OFF,
         qmi: QMI_FULL,
+        name: [0; NAME_MAX],
+        name_len: 0,
     };
 
     /// The most the flash and PSRAM clock may be (`board::qmi_clkdiv`).
@@ -151,6 +172,22 @@ impl Config {
         boards::get(self.board)
     }
 
+    /// Whether the board sets the pins (any board but the generic one).
+    pub fn board_fixed(&self) -> bool {
+        self.board != boards::GENERIC
+    }
+
+    /// A board that sets the pins: its own, whatever the sector held.
+    fn board_pins(&mut self) {
+        if self.board_fixed() {
+            let d = self.board();
+            self.psram_cs = d.psram_cs;
+            self.sd = d.sd;
+            self.wifi = d.wifi;
+            self.hdmi = d.hdmi;
+        }
+    }
+
     /// The display's mode, if it is on.
     pub fn mode(&self) -> Option<&'static glass::mode::Mode> {
         glass::mode::by_config(self.display)
@@ -159,6 +196,14 @@ impl Config {
     /// The HDMI pairs' + pins (CK, D0, D1, D2).
     pub fn hdmi_pins(&self) -> [u8; 4] {
         if self.hdmi == [0; 4] { glass::hstx::DVI_SOCK } else { self.hdmi }
+    }
+
+    /// The system name (Linux's hostname).
+    pub fn name(&self) -> &[u8] {
+        match usize::from(self.name_len).min(NAME_MAX) {
+            0 => NAME_DEFAULT,
+            n => &self.name[..n],
+        }
     }
 
     pub fn ssid(&self) -> &[u8] {
@@ -202,13 +247,19 @@ impl Config {
             hdmi: [b(128), b(129), b(130), b(131)],
             psram_high: b(132),
             qmi: b(133),
+            name: [0; NAME_MAX],
+            name_len: b(136),
         };
+        for i in 0..NAME_MAX {
+            c.name[i] = b(140 + i);
+        }
         for i in 0..32 {
             c.ssid[i] = b(28 + i);
         }
         for i in 0..64 {
             c.pass[i] = b(60 + i);
         }
+        c.board_pins();
         if c.check().is_err() {
             return Err(Missing::Invalid);
         }
@@ -260,6 +311,8 @@ impl Config {
         out[128..132].copy_from_slice(&self.hdmi);
         out[132] = self.psram_high;
         out[133] = self.qmi;
+        out[136] = self.name_len;
+        out[140..140 + NAME_MAX].copy_from_slice(&self.name);
         let crc = crc32(out[12..LEN].iter().copied());
         out[8..12].copy_from_slice(&crc.to_le_bytes());
     }
@@ -291,6 +344,9 @@ impl Config {
         let (dio, clk) = (self.wifi[WL_DIO], self.wifi[WL_CLK]);
         if !(dio < 32 && clk < 32 || dio >= 16 && clk >= 16) {
             return Err("Wi-Fi DIO and CLK must both be in GP0-31 or in GP16-47");
+        }
+        if usize::from(self.name_len) > NAME_MAX || !name_ok(self.name()) {
+            return Err("a system name is 1 to 32 letters, digits and hyphens");
         }
         if self.ssid_len > 32 || self.pass_len > 64 {
             return Err("network name or passphrase too long");

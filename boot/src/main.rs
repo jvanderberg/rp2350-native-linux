@@ -249,6 +249,8 @@ fn boot_kernel(entry: u32, dtb: u32) -> ! {
         // kernel spins in its first cmpxchg loop, in printk). Core 0 is the
         // only Linux CPU: the core's local monitor is enough.
         wr(0xe000_e008, rd(0xe000_e008) & !(1 << 29));
+        // no stack limit: the kernel's stack is in PSRAM, below main's
+        cortex_m::register::msplim::write(0);
         compiler_fence(Ordering::SeqCst);
         cortex_m::asm::dsb();
         cortex_m::asm::isb();
@@ -344,6 +346,21 @@ fn stack_used() -> (usize, usize) {
 
 #[hal::entry]
 fn main() -> ! {
+    boot_linux(early())
+}
+
+/// The boot up to Linux's hardware: clocks, the config, the USB console,
+/// setup or the countdown, the PSRAM. Its own frame, never inlined, as
+/// `boot_linux`'s is: setup runs on top of this one, and the boot after it
+/// on top of `main`'s alone, so the two never share core 0's 8 KiB stack
+/// (memory.x; both at once overran it into .bss and the USB console
+/// stopped).
+#[inline(never)]
+fn early() -> Rest {
+    // a stack overflow faults (UsageFault STKOF, a HardFault here) instead
+    // of writing over .bss below the stack (the USB console's state)
+    // SAFETY: the stack's bottom; cleared again before the kernel runs.
+    unsafe { cortex_m::register::msplim::write(stack_bounds().0 as u32) };
     board::core1_hold();
     stack_paint();
     #[cfg(feature = "core1-sram")]
@@ -355,6 +372,11 @@ fn main() -> ! {
     rtt_init_print!(rtt_target::ChannelMode::NoBlockSkip, 768);
     let mut pac = hal::pac::Peripherals::take().unwrap();
     let mut watchdog = hal::Watchdog::new(pac.WATCHDOG);
+    // the watchdog's tick first: a watchdog reset stops it, and the
+    // watchdog doesn't count without it, so a hang before init_clocks
+    // (which sets it again for the crystal) would last until power-off.
+    // clk_ref is the ring oscillator here: a tick of about 1-2 us.
+    watchdog.enable_tick_generation((board::XTAL_HZ / 1_000_000) as u16);
     // this boot counts as failed until Linux's init says otherwise, and the
     // watchdog runs from here (boot.rs)
     let failed = boot::failed_boots();
@@ -379,7 +401,7 @@ fn main() -> ! {
     // TIMER0 out of reset (its tick comes from init_clocks' tick generation)
     let _timer = hal::Timer::new_timer0(pac.TIMER0, &mut pac.RESETS, &clocks);
     board::timer_ignore_debug_halt();
-    let mut sio = hal::Sio::new(pac.SIO);
+    let sio = hal::Sio::new(pac.SIO);
     // the GPIO banks out of reset; the pins are used by number from here (`pins`)
     let _ = hal::gpio::Pins::new(pac.IO_BANK0, pac.PADS_BANK0, sio.gpio_bank0, &mut pac.RESETS);
     use hal::Clock as _;
@@ -457,7 +479,42 @@ fn main() -> ! {
             }
         }
     };
-    let setup::Hw { con: con_ref, resets, .. } = hw;
+    Rest {
+        con,
+        cfg,
+        ps,
+        pio0: pac.PIO0,
+        psm: pac.PSM,
+        ppb: pac.PPB,
+        fifo: sio.fifo,
+        resets: pac.RESETS,
+        sys_hz,
+        peri_hz,
+    }
+}
+
+/// What `early` hands the rest of the boot.
+struct Rest {
+    con: console::Console,
+    cfg: config::Config,
+    ps: board::Psram,
+    pio0: hal::pac::PIO0,
+    psm: hal::pac::PSM,
+    ppb: hal::pac::PPB,
+    fifo: hal::sio::SioFifo,
+    resets: hal::pac::RESETS,
+    sys_hz: u32,
+    peri_hz: u32,
+}
+
+/// The boot from the PSRAM on: the SD card, the radio, the device tree,
+/// core 1 and Linux. Its own frame, never inlined: its locals (the radio,
+/// the SD card, core 1's `Io`, several KiB) must not sit under setup's
+/// (`early`).
+#[inline(never)]
+fn boot_linux(r: Rest) -> ! {
+    let Rest { mut con, cfg, ps, pio0, mut psm, mut ppb, mut fifo, mut resets, sys_hz, peri_hz } = r;
+    let resets = &mut resets;
     let mem = ps.size.min(8 << 20);
     // kernel RAM: ATRANS5 -> PSRAM 0..4 MiB, ATRANS6 -> 4..8 MiB (SIZE in 4 KiB pages)
     let pages = |b: u32| b >> 12;
@@ -473,7 +530,7 @@ fn main() -> ! {
 
     // the SD card, looked for now so a card that is in is there when Linux probes
     let sd = sd::SdService::new(sd::BoardSd::new(sd::SdPins(cfg.sd), resets, peri_hz));
-    say_now(con_ref, format_args!(
+    say_now(&mut con, format_args!(
         "nativeboot: SD card (SPI{}): {}\n",
         pins::spi_block(cfg.sd[config::SD_SCK]),
         if sd.present() { "present" } else { "none" }
@@ -485,7 +542,7 @@ fn main() -> ! {
         Some(c) => say(format_args!("nativeboot: Wi-Fi: joining {:?} in the background\n", c.ssid())),
         None => say(format_args!("nativeboot: Wi-Fi: no network configured (setup)\n")),
     }
-    let radio = wifi::driver(pac.PIO0, resets, sys_hz, wifi::RadioPins(cfg.wifi), creds);
+    let radio = wifi::driver(pio0, resets, sys_hz, wifi::RadioPins(cfg.wifi), creds);
 
     // the device tree for Linux, before core 1 runs (the copy is in its RAM)
     let dtb_magic = u32::from_be(rd(DTB as usize));
@@ -514,7 +571,7 @@ fn main() -> ! {
     let keyboard = display && tree.keyboard;
 
     let io = Io { con, radio, sd, display, keyboard };
-    let mut mc = hal::multicore::Multicore::new(&mut pac.PSM, &mut pac.PPB, &mut sio.fifo);
+    let mut mc = hal::multicore::Multicore::new(&mut psm, &mut ppb, &mut fifo);
     mc.cores()[1].spawn(CORE1_STACK.take().unwrap(), move || core1_loop(io, sys_hz)).unwrap();
 
     say(format_args!(

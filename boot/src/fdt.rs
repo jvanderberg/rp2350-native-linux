@@ -28,6 +28,9 @@
 //!   /dev/console is last: the display if the USB port takes keyboards. A
 //!   kernel that leaves less than that much SRAM is no display.
 //!
+//! - `/chosen/bootargs` ends with `hostname=` and the system name (the
+//!   config's), which the kernel takes as its hostname before init runs.
+//!
 //! `/chosen/rp2350,boot-watchdog` says the kernel feeds the watchdog the
 //! stub starts (linux/mach-rp2350/board.c); `Patched::watchdog` reports it.
 
@@ -478,18 +481,20 @@ pub fn build(src: &[u8], out: &mut [u8], c: &Config, psram_cs: u8, mem_size: u32
                         w.u32(base);
                         w.u32(size);
                     }),
-                    (b"chosen", b"bootargs") if display => prop(&mut |w| {
+                    (b"chosen", b"bootargs") => prop(&mut |w| {
                         let text = value.strip_suffix(b"\0").unwrap_or(value);
                         for (k, word) in text.split(|&b| b == b' ').enumerate() {
                             if k > 0 {
                                 w.bytes(b" ");
                             }
                             w.bytes(match word {
-                                CONSOLE if keyboard => CONSOLES_KEYBOARD,
-                                CONSOLE => CONSOLES_DISPLAY,
+                                CONSOLE if display && keyboard => CONSOLES_KEYBOARD,
+                                CONSOLE if display => CONSOLES_DISPLAY,
                                 _ => word,
                             });
                         }
+                        w.bytes(b" hostname=");
+                        w.bytes(c.name());
                         w.bytes(b"\0");
                     }),
                     _ => prop(&mut |w| w.bytes(value)),

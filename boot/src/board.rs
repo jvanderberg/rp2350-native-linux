@@ -59,7 +59,7 @@ pub const CPU_PRESETS: [CpuPreset; 6] = [
     CpuPreset { khz: 200_000, vsel: 0b01011, mv: 1100, vco_mhz: 1200, pd1: 6, pd2: 1 },
     CpuPreset { khz: 250_000, vsel: 0b01100, mv: 1150, vco_mhz: 1500, pd1: 6, pd2: 1 },
     CpuPreset { khz: 300_000, vsel: 0b01100, mv: 1150, vco_mhz: 1500, pd1: 5, pd2: 1 },
-    CpuPreset { khz: 348_000, vsel: 0b01101, mv: 1200, vco_mhz: 1044, pd1: 3, pd2: 1 },
+    CpuPreset { khz: 348_000, vsel: 0b01111, mv: 1300, vco_mhz: 1044, pd1: 3, pd2: 1 },
     CpuPreset { khz: 336_000, vsel: 0b01101, mv: 1200, vco_mhz: 1344, pd1: 4, pd2: 1 },
 ];
 /// `CPU_PRESETS` indices, slowest first.
