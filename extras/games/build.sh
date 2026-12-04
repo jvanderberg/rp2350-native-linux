@@ -1,5 +1,6 @@
 #!/bin/sh
-# Build the terminal games: asteroids, stackfall, life and rain.
+# Build the games: asteroids, stackfall, life and rain for the terminal,
+# and xasteroids for an X11 window.
 # Each source file is compiled on its own and then linked, which keeps
 # tcc's peak memory low enough for the board. Everything is rebuilt every
 # time: without a real-time clock the board's file times can't be trusted.
@@ -34,7 +35,7 @@ build() {
 
 # not ${*:-...}: busybox hush expands that to nothing
 targets="$*"
-[ -n "$targets" ] || targets="asteroids stackfall life rain"
+[ -n "$targets" ] || targets="asteroids stackfall life rain xasteroids"
 status=0
 for t in $targets; do
     case $t in
@@ -42,6 +43,7 @@ for t in $targets; do
         stackfall) build stackfall stackfall.c || status=1 ;;
         life)      build life life.c || status=1 ;;
         rain)      build rain rain.c || status=1 ;;
+        xasteroids) build xasteroids xasteroids.c || status=1 ;;
         *) echo "unknown program: $t" >&2; status=1 ;;
     esac
 done
