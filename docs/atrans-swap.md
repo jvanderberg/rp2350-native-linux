@@ -262,7 +262,9 @@ wakes before the `off` arrives gets the read error itself and is killed
 ### Cache rules
 
 The swap I/O goes through the block's kernel address, which nothing else
-uses for a live block. Window lines are written back before a swap-out reads
+uses for a live block. A block in the high pool has none: its I/O goes
+through a bounce buffer (up to 64 KiB, taken at swapon) and the uncached
+alias ([memory.md](memory.md#the-high-pool)). Window lines are written back before a swap-out reads
 the block. After any swap I/O the whole XIP cache is cleaned and
 invalidated, so no kernel-address lines for a process block outlive the
 I/O. That keeps the cache invariant in [atrans.md](atrans.md).

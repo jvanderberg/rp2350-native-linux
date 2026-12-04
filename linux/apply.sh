@@ -162,13 +162,14 @@ done
 # What free, top, htop, ps and the OOM killer read, told the truth about
 # the ATRANS pool and swap. The pool is taken from the page allocator, so
 # its free space counts as used: add it to MemFree (and sysinfo's freeram)
-# and MemAvailable. ATRANS swap isn't CONFIG_SWAP: si_swapinfo reports it
+# and MemAvailable. The high pool (PSRAM past the kernel's RAM) is no page
+# allocator memory at all: add it to MemTotal (sysinfo's totalram) too. ATRANS swap isn't CONFIG_SWAP: si_swapinfo reports it
 # (SwapTotal/SwapFree, sysinfo's totalswap/freeswap), while
 # total_swap_pages stays 0, so reclaim never tries to swap LRU pages.
 perl -0pi -e "$(cat <<'PERL'
 s~(#include "internal.h"\n)~#ifdef CONFIG_RP2350_ATRANS\n#include <asm/rp2350-atrans.h>\n#endif\n$1~;
 s~(\tavailable = global_zone_page_state\(NR_FREE_PAGES\) - totalreserve_pages;\n)~$1#ifdef CONFIG_RP2350_ATRANS\n\tavailable += rp2350_atrans_free_pages();\t/* rp2350: the ATRANS pool */\n#endif\n~;
-s~(\tval->freeram = global_zone_page_state\(NR_FREE_PAGES\);\n)~$1#ifdef CONFIG_RP2350_ATRANS\n\tval->freeram += rp2350_atrans_free_pages();\t/* rp2350: the ATRANS pool */\n#endif\n~;
+s~(\tval->freeram = global_zone_page_state\(NR_FREE_PAGES\);\n)~$1#ifdef CONFIG_RP2350_ATRANS\n\tval->freeram += rp2350_atrans_free_pages();\t/* rp2350: the ATRANS pool */\n\tval->totalram += rp2350_atrans_total_pages();\t/* rp2350: PSRAM past the kernel's RAM */\n#endif\n~;
 PERL
 )" mm/show_mem.c$N
 perl -0pi -e "$(cat <<'PERL'
@@ -202,7 +203,7 @@ perl -0pi -e "$(cat <<'PERL'
 s~(\tpoints = get_mm_rss\(p->mm\) )\+ get_mm_counter\(p->mm, MM_SWAPENTS\) \+\n~#ifdef CONFIG_RP2350_ATRANS_SWAP\n\t/* rp2350: not swap: killing a swapped-out ATRANS process frees no RAM */\n$1+\n#else\n$&#endif\n~;
 PERL
 )" mm/oom_kill.c$N
-for f in mm/show_mem.c:'available += rp2350_atrans_free_pages();' mm/show_mem.c:'val->freeram += rp2350_atrans_free_pages();' mm/show_mem.c:'#include <asm/rp2350-atrans.h>' include/linux/swap.h:'#define si_swapinfo(val) rp2350_atrans_si_swapinfo(val)' mm/nommu.c:'static void rp2350_vma_rss(' mm/nommu.c:'rp2350_vma_rss(vma, -(long)vma_pages(vma));' mm/nommu.c:'rp2350_vma_rss(vma, vma_pages(vma));' mm/nommu.c:'rp2350_vma_rss(vma, -(long)((to - from)' mm/nommu.c:'rp2350_vma_rss(vma, (long)(new_len' fs/proc/task_nommu.c:'#include "rp2350-task.inc"' fs/proc/task_nommu.c:'rp2350_task_mem(m, mm);' fs/proc/task_nommu.c:'return rp2350_task_statm(' mm/oom_kill.c:'frees no RAM */'; do
+for f in mm/show_mem.c:'available += rp2350_atrans_free_pages();' mm/show_mem.c:'val->freeram += rp2350_atrans_free_pages();' mm/show_mem.c:'val->totalram += rp2350_atrans_total_pages();' mm/show_mem.c:'#include <asm/rp2350-atrans.h>' include/linux/swap.h:'#define si_swapinfo(val) rp2350_atrans_si_swapinfo(val)' mm/nommu.c:'static void rp2350_vma_rss(' mm/nommu.c:'rp2350_vma_rss(vma, -(long)vma_pages(vma));' mm/nommu.c:'rp2350_vma_rss(vma, vma_pages(vma));' mm/nommu.c:'rp2350_vma_rss(vma, -(long)((to - from)' mm/nommu.c:'rp2350_vma_rss(vma, (long)(new_len' fs/proc/task_nommu.c:'#include "rp2350-task.inc"' fs/proc/task_nommu.c:'rp2350_task_mem(m, mm);' fs/proc/task_nommu.c:'return rp2350_task_statm(' mm/oom_kill.c:'frees no RAM */'; do
   grep -qF -e "${f#*:}" "${f%%:*}$N" || { echo "apply.sh: patching ${f%%:*} (${f#*:}) failed" >&2; exit 1; }
 done
 

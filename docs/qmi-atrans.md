@@ -20,15 +20,19 @@ PSRAM (8 MiB APS6404L on QMI CS1) at 116 MHz, interrupts off.
 | ATRANS7 | 0x11c00000 | the current process's shared text block |
 
 The kernel's RAM starts at 0x11400000 rather than 0x11000000 so that the
-first window is free for processes.
+first window is free for processes. A 16 MiB chip's upper half is in no
+window of the kernel's: ATRANS4 and ATRANS7 map blocks there like any other
+(BASE 0x800–0xfff), and the kernel reaches them through 0x1d000000
+([memory.md](memory.md#the-high-pool)).
 
 ## Translation and bounds
 
 - **Remap.** An access to window offset `off` reaches device address
   `(BASE × 4 KiB + off) mod 16 MiB`, through both the cached and the
   uncached alias, for reads and writes. The granularity really is 4 KiB.
-  The 24-bit device address wraps at 16 MiB, and the 8 MiB chip ignores
-  A23, so BASE 0x800 aliases BASE 0.
+  The 24-bit device address wraps at 16 MiB, and an 8 MiB chip ignores
+  A23, so BASE 0x800 aliases BASE 0 there; on a 16 MiB chip it is the
+  upper half.
 - **Bounds.** A load or store at or past `SIZE` × 4 KiB, cached or uncached,
   is a precise bus error, and execution can resume after it. A cached store
   past SIZE leaves no dirty line behind (the write-allocate fill fails), and

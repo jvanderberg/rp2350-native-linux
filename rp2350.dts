@@ -22,6 +22,10 @@
 		/* the kernel feeds the watchdog the stub starts, until init runs
 		 * (linux/mach-rp2350/board.c, boot/src/boot.rs) */
 		rp2350,boot-watchdog;
+		/* PSRAM past the kernel's RAM (device offset, size): the boot
+		 * stub fills it in on a chip bigger than 8 MiB, and the ATRANS
+		 * driver makes it its high pool (rp2350-atrans-pool.c) */
+		rp2350,psram-high = <0 0>;
 	};
 
 	/* PSRAM through the ATRANS5/6 windows (set up by the boot stub, which

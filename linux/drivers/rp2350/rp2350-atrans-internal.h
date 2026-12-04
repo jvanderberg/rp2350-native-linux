@@ -7,6 +7,7 @@
 #define RP2350_ATRANS_INTERNAL_H
 
 #include <linux/list.h>
+#include <linux/mm.h>
 #include <linux/mm_types.h>
 #include <linux/time64.h>
 
@@ -32,6 +33,7 @@
 #define XIP_CACHE	(16 * 1024)
 #define XIP_LINE	8
 #define PSRAM_NOTRANS	0x1d000000UL	/* uncached, untranslated alias */
+#define PSRAM_SIZE_MAX	(16 * 1024 * 1024UL)	/* what the QMI addresses on CS1 */
 
 #define DWT_CYCCNT	((void __iomem *)0xe0001004)
 
@@ -88,6 +90,14 @@ static inline void *notrans(unsigned long kva)	/* uncached, untranslated alias *
 	return (void *)(PSRAM_NOTRANS + kva - CONFIG_DRAM_BASE);
 }
 
+/* A block in the kernel's RAM, which the kernel may address (bios, reads
+ * into it); false: in the high pool, past the kernel's RAM, reached only
+ * through notrans() and the windows (rp2350-atrans-pool.c). */
+static inline bool block_direct(unsigned long kva)
+{
+	return kva < (unsigned long)high_memory;
+}
+
 /* cache and windows (interrupts off) */
 void xip_flush_all(void);			/* clean + invalidate everything */
 void atrans_map(unsigned long kva, unsigned long size);	/* ATRANS4 (after a flush) */
@@ -112,7 +122,8 @@ unsigned long block_alloc_run(unsigned long size);	/* page allocator run, 0: non
 unsigned long atrans_run_take_at(unsigned long kva, unsigned long max);	/* bytes taken */
 unsigned long atrans_pool_lend(unsigned long pages);	/* pages given to the page allocator */
 unsigned long atrans_pool_free_bytes(void);		/* free space in the pool */
-unsigned long atrans_pool_size(void);			/* bytes, 0: no pool */
+unsigned long atrans_pool_size(void);			/* bytes, both pools, 0: no pool */
+unsigned long atrans_pool_high_size(void);		/* bytes in the high pool */
 bool atrans_may_move(struct mm_struct *mm, struct atrans_text *t);
 bool atrans_block_move(struct mm_struct *mm, struct atrans_text *t, unsigned long src,
 		       unsigned long dst, unsigned long size);	/* false: can't now */
@@ -123,6 +134,7 @@ bool atrans_pool_extend(unsigned long kva, unsigned long nsize);
 void atrans_pool_trim(unsigned long kva, unsigned long nsize);
 void atrans_pool_own(unsigned long kva, struct mm_struct *mm, struct atrans_text *t);
 void atrans_pool_mark_free(u8 *cls, unsigned long start_pfn, unsigned long end_pfn);
+#define ATRANS_PICK_MAX	32				/* candidates atrans_pool_pick takes */
 unsigned long atrans_pool_pick(unsigned long pages, const unsigned long *kva,
 			       const unsigned long *npages, unsigned int n, bool *pick);
 void atrans_pool_show(struct seq_file *m);

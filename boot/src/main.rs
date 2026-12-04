@@ -11,7 +11,8 @@
 //!    for it (`boot`); otherwise the countdown, where a key opens it;
 //! 4. PSRAM on QMI CS1 (setup again if none answers) and the kernel's RAM:
 //!    ATRANS5/6 map up to 8 MiB of it at 0x11400000 (ATRANS4, 0x11000000,
-//!    stays for user processes);
+//!    and ATRANS7, 0x11c00000, stay for user processes); PSRAM past 8 MiB
+//!    goes to Linux's ATRANS high pool, through the tree, if setup says so;
 //! 5. the peripherals core 1 runs (the SD card on SPI0 or SPI1, the Wi-Fi
 //!    radio on PIO0, on the config's pins), then core 1;
 //! 6. the device tree for Linux (`fdt`: the one in flash at `DTB` with the
@@ -492,7 +493,9 @@ fn main() -> ! {
     // at the stock speed), and the tree must have room for its area
     let mode = cfg.mode().filter(|m| m.cpu_khz * 1000 == sys_hz);
     let want = fdt::Want { display: mode.is_some(), keyboard: cfg.usb == config::USB_KEYBOARD };
-    let tree = fdt::patch(DTB, cfg, ps.cs, mem, sys_hz, want);
+    // PSRAM past the kernel's RAM: Linux's ATRANS high pool, if setup says so
+    let high = if cfg.psram_high == config::PSRAM_HIGH_POOL { ps.size - mem } else { 0 };
+    let tree = fdt::patch(DTB, cfg, ps.cs, mem, high, sys_hz, want);
     let display = match mode {
         Some(m) if tree.display => video::start(m, cfg.display, cfg.hdmi_pins(), sys_hz),
         _ => false,
@@ -504,11 +507,12 @@ fn main() -> ! {
     mc.cores()[1].spawn(CORE1_STACK.take().unwrap(), move || core1_loop(io, sys_hz)).unwrap();
 
     say(format_args!(
-        "nativeboot: PSRAM {} KiB (CS GP{}) at {} MHz, kernel RAM {} KiB at 0x11400000; kernel {:#x}, DTB {:#x}{}\n",
+        "nativeboot: PSRAM {} KiB (CS GP{}) at {} MHz, kernel RAM {} KiB at 0x11400000, high pool {} KiB; kernel {:#x}, DTB {:#x}{}\n",
         ps.size >> 10,
         ps.cs,
         ps.sck_hz / 1_000_000,
         (mem - if tree.addr == DTB { 0 } else { fdt::RESERVE }) >> 10,
+        if tree.addr == DTB { 0 } else { high >> 10 },
         KERNEL,
         tree.addr,
         if tree.addr == DTB { " (unpatched)" } else { "" }

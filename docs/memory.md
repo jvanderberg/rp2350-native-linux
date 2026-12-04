@@ -1,18 +1,28 @@
 # Memory
 
-The board has 8 MiB of PSRAM, 520 KiB of SRAM and 16 MiB of flash. Linux
-gets the PSRAM as its RAM, runs its own text in place from flash, and
-uses the SRAM for the code that runs most.
+The board has 8 or 16 MiB of PSRAM, 520 KiB of SRAM and 16 MiB of flash.
+Linux gets up to 8 MiB of the PSRAM as its RAM and the rest as room for
+ATRANS processes, runs its own text in place from flash, and uses the SRAM
+for the code that runs most.
 
 ## Where things live
 
-### PSRAM (8 MiB)
+### PSRAM
 
 The boot stub maps PSRAM 0–8 MiB at 0x11400000 through ATRANS5 and ATRANS6,
 and that is the kernel's RAM (`memory@11400000` in `rp2350.dts`). ATRANS4
 and ATRANS7 stay free for the current process's windows
 ([atrans.md](atrans.md)). Everything is in this RAM: kernel data, slab, page
 cache, tmpfs, FDPIC programs' data, and the ATRANS pool.
+
+A 16 MiB chip has 8 MiB more, and the four 4 MiB windows of the PSRAM's
+address space are all taken, so the kernel can't map it linearly. It doesn't
+need to: it already touches ATRANS blocks only through the process windows
+and the untranslated alias at 0x1d000000, which reaches all 16 MiB. So PSRAM
+8–16 MiB is the **high pool**, ATRANS blocks only
+([below](#the-high-pool)). The stub reports it in
+`/chosen/rp2350,psram-high` (device offset, size) when setup says to use it,
+and the boot banner shows it.
 
 ### SRAM
 
@@ -135,6 +145,34 @@ pool is either free or part of an ATRANS block.
 move, and what was lent and taken back. `/proc/atrans-swap` counts the
 swap-outs made for the kernel side.
 
+### The high pool
+
+With a 16 MiB chip and **PSRAM past 8 MiB** set to Linux's programs in
+setup ([boot-and-io.md](boot-and-io.md); unused by default, and **Find and
+test the PSRAM** checks the whole chip first), PSRAM 8–16 MiB is a second
+pool (`high pool` in `/proc/atrans`; `atrans_pool_high=0` on the command
+line leaves it unused even then).
+
+- **Blocks go there first**, data and shared text, which leaves the
+  kernel's RAM to the kernel; then to the pool in the kernel's RAM; then the
+  high pool compacted, rather than the other pool growing into the kernel's
+  pages. Each pool is compacted on its own; a block grows within its pool,
+  or moves to wherever a new block is found.
+- **Fixed size.** Nothing else can use that memory, so it neither lends nor
+  grows.
+- **No kernel address.** A block there has a "kva" of `CONFIG_DRAM_BASE` plus
+  its device offset, as every block does, so the windows and the uncached
+  alias reach it the same way, but it is never dereferenced. The two places
+  that read or write a block through its kernel address go through bounce
+  pages there: the shared text loader (a page) and swap I/O (up to 64 KiB,
+  taken at swapon).
+- **Swap.** A swap-out for the kernel's side (the shrinker, FDPIC copies,
+  the low-watermark fallback) picks only processes whose blocks are in the
+  kernel's RAM: one in the high pool frees no kernel pages. A block request
+  swaps out whichever pool's blocks free the room for the least.
+- **Counted.** `MemTotal` includes it (`si_meminfo`, patched), and
+  `ATransPool` and `ATransPoolFree` are both pools together.
+
 ## Failing the newcomer
 
 Memory pressure should fail the request that caused it, not kill a program
@@ -249,5 +287,7 @@ The kernel's own figures count the ATRANS pool and swap, so `free`, `top`,
   accounting, which is what keeps them. `ATransBlocks` and `MmapCopy` have
   the user memory.
 - An ATRANS process has at most 4 MiB of data, in one contiguous block.
+- The kernel's RAM is at most 8 MiB, whatever the chip: PSRAM past that is
+  only for ATRANS blocks.
 - FDPIC memory and kernel memory fragment the RAM outside the pool, and
   nothing can move them.

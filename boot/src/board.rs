@@ -424,6 +424,44 @@ pub fn psram_init(cs: Option<u8>, candidates: &[u8], sys_hz: u32) -> Result<Psra
     Ok(Psram { cs, id, size: detect_size(), clkdiv, sck_hz: sys_hz / clkdiv, timing: rd(M1_TIMING) })
 }
 
+/// The PSRAM's uncached, untranslated alias: the device's addresses
+/// whatever ATRANS4-7 hold.
+const PSRAM_NOTRANS: usize = 0x1d00_0000;
+
+/// Write and read back all `size` bytes of the PSRAM, twice: a word that
+/// depends on its address (so a stuck or aliased address line shows), then
+/// its complement (every bit both ways). `progress` gets the bytes done of
+/// 2 x `size` every 256 KiB. The first mismatch: (offset, wrote, read).
+pub fn psram_test(size: u32, mut progress: impl FnMut(u32)) -> Result<(), (u32, u32, u32)> {
+    const STEP: u32 = 256 << 10;
+    let word = |off: u32, pass: u32| {
+        let v = off.wrapping_mul(0x9e37_79b9) ^ off.rotate_left(16) ^ 0x5a5a_c3c3;
+        if pass == 0 { v } else { !v }
+    };
+    for pass in 0..2 {
+        let mut off = 0;
+        while off < size {
+            wr(PSRAM_NOTRANS + off as usize, word(off, pass));
+            off += 4;
+            if off % STEP == 0 {
+                progress(pass * size + off / 2);
+            }
+        }
+        let mut off = 0;
+        while off < size {
+            let got = rd(PSRAM_NOTRANS + off as usize);
+            if got != word(off, pass) {
+                return Err((off, word(off, pass), got));
+            }
+            off += 4;
+            if off % STEP == 0 {
+                progress(pass * size + size / 2 + off / 2);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Smallest power of two at which the PSRAM address space wraps.
 fn detect_size() -> u32 {
     let mut sz = 1u32 << 20;

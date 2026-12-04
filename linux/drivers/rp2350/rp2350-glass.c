@@ -766,7 +766,8 @@ static unsigned int glass_mmap_capabilities(struct file *f)
  * loses sync); the stream fetches in the QMI's idle cycles and the DMA
  * only waits on the FIFO's DREQ. It reads the block at its kernel address
  * (ATRANS5/6, fixed: not the window, which shows whichever process runs),
- * uncached, so what the caller wrote is cleaned out of the XIP cache
+ * or for a block in the high pool past the kernel's RAM, which has none,
+ * through the untranslated alias; uncached, so what the caller wrote is cleaned out of the XIP cache
  * first (its lines are tagged with window addresses). The mmap lock, held for reading, keeps the block where it is:
  * growing it takes the lock for writing, swapping it out a write trylock.
  */
@@ -1267,7 +1268,9 @@ arm:
 	writel(0, XIP_STREAM_CTR);
 	while (!(readl(XIP_STAT) & XIP_STAT_FIFO_EMPTY))
 		readl(XIP_STREAM_FIFO);
-	src = (u32)(kva + (p.src - ATRANS_WINDOW)) + XIP_NOCACHE;
+	/* a block in the high pool has no kernel address: its device address */
+	src = block_direct(kva) ? (u32)(kva + (p.src - ATRANS_WINDOW)) + XIP_NOCACHE :
+				  (u32)(notrans(kva) + (p.src - ATRANS_WINDOW));
 	writel(src, XIP_STREAM_ADDR);
 	writel(XIP_AUX_STREAM, GLASS_DMA + GLASS_DMA_READ);
 	writel((u32)g.phys + RP_GLASS_FB + p.off, GLASS_DMA + GLASS_DMA_WRITE);
