@@ -442,6 +442,10 @@ case "$TERM" in
   # "linux" is right on the HDMI display's console (console-getty)
   linux) [ /proc/self/fd/0 -ef /dev/console ] || export TERM=xterm-256color ;;
 esac
+# tmux treats a client as UTF-8 only if LC_ALL, LC_CTYPE or LANG says so;
+# otherwise it draws every non-ASCII cell as '_' (rain's katakana, mc's and
+# htop's box lines). Those clients all speak UTF-8.
+[ -n "$LC_ALL$LC_CTYPE$LANG" ] || export LANG=C.UTF-8
 S
 # The console's getty (Buildroot's inittab line for "console") with the
 # terminal type of what /dev/console is: the HDMI display (the kernel's

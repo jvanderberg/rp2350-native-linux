@@ -10,6 +10,8 @@ around them while they were open.
 |---|---|---|---|
 | [`mc/`](mc/README.md) | [`../mc`](../mc/README.md), the Midnight Commander lookalike | about 6,700 lines, 15 modules | builds in 36.7 s at a 3,108 KiB peak; its output is byte-identical to the C mc on the scripted sessions |
 | [`pulse/`](pulse/README.md) | [`../pulse`](../pulse/), the terminal system monitor (not xpulse) | about 1,500 lines | needs about 1.7 MiB of contiguous memory to build; it matches the C pulse byte for byte |
+| [`stackfall/`](stackfall/README.md) | [`../games/stackfall.c`](../games/stackfall.c), the falling-block game | about 1,200 lines, with a C terminal helper | its `--demo` output matches the C game's byte for byte |
+| [`xasteroids/`](xasteroids/README.md) | [`../games/xasteroids.c`](../games/xasteroids.c), asteroids in an X11 window | about 3,000 lines; speaks X11 itself, no Xlib | 200 frames in 10.4 s against the glass display's X server, as the C build |
 
 ## Building
 

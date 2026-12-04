@@ -11,7 +11,7 @@ those programs build with the cross tcc.
 
 | Directory | What it is | Build on the board and run |
 |---|---|---|
-| [`games/`](games/) | `asteroids`, `stackfall` (falling blocks), `life`, `rain` (digital rain) | `./build.sh`, then `./asteroids` |
+| [`games/`](games/) | `asteroids`, `stackfall` (falling blocks), `life`, `rain` (digital rain), and `xasteroids` in an X11 window | `./build.sh`, then `./asteroids` |
 | [`maze/`](maze/) | A first-person 3D maze, in the terminal and in an X11 window | `./build.sh && ./maze` |
 | [`pulse/`](pulse/) | CPU, memory, network and processes, in the terminal and in an X11 window | `./build.sh && ./pulse` |
 | [`samples/`](samples/) | Small samples: `bogomips`, `mandel`, `xeyes`, `xgallery` | `./build.sh && ./mandel` |
@@ -22,7 +22,7 @@ those programs build with the cross tcc.
 | [`xedit/`](xedit/README.md) | An X11 text editor with menus and file dialogs, for files larger than RAM | `./build.sh && ./xedit [filename]` |
 | [`vim/`](vim/README.md) | Vim's tiny terminal build with core help | `./build.sh && ./vim filename` from the extras ZIP |
 | [`mc/`](mc/README.md) | A Midnight Commander lookalike, and `xmc`, the same in an X11 window | `./build.sh && ./mc` |
-| [`rust/`](rust/README.md) | Rust ports of `mc` and `pulse`, compiled on the board by [tinyrust](../tinyrust/README.md) | `./build.sh`, see its README |
+| [`rust/`](rust/README.md) | Rust ports of `mc`, `pulse`, `stackfall` and `xasteroids`, compiled on the board by [tinyrust](../tinyrust/README.md) | `./build.sh`, see its README |
 | [`bbs/`](bbs/) | A telnet BBS with a MUD | `./bbsctl start` |
 | [`wolf3d/`](wolf3d/README.md) | Wolfenstein 3D in an X11 window | see its README |
 | [`ws2812/`](ws2812/) | WS2812 LEDs driven by PIO | `./build.sh`, see below |
@@ -64,6 +64,11 @@ A program in one file can also be built by hand, with no `-I`:
 `lib/ansi.h`. `maze` is a first-person 3D maze; `./maze -demo` explores
 it by itself. `pulse` shows CPU, memory, network and processes. `bogomips`
 and `mandel` just print.
+
+`xasteroids` is `asteroids` in an X11 window, drawn in lines like the
+arcade's vector screen, with a flying saucer that shoots back. It takes
+real key releases, so holding a key turns or thrusts smoothly. Run on a
+glass console it fills the HDMI screen; `-demo` lets the computer play.
 
 `xeyes`, `xmaze` and `xpulse` open a window on an X server instead of using
 the terminal, such as XQuartz on a Mac. `xmaze` is the maze drawn as X shapes

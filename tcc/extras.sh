@@ -22,7 +22,7 @@ for d in games maze pulse samples httpd tm xterm mc xedit vim; do
 done
 run vim-smoke sh vim/smoke.sh qemu-arm vim/vim
 run bbs sh -c 'cd bbs && tcc -DBBSDIR="\"/tmp\"" -o bbs bbs.c'
-ls -l games/stackfall games/rain games/asteroids games/life maze/maze \
+ls -l games/stackfall games/rain games/asteroids games/life games/xasteroids maze/maze \
 	maze/xmaze pulse/pulse pulse/xpulse samples/bogomips samples/mandel \
 	samples/xeyes samples/xgallery httpd/httpd mc/mc tm/tm xterm/xterm xedit/xedit mc/xmc bbs/bbs 2>&1 | awk '{print $5, $NF}'
 echo "--- mandel 20:"; qemu-arm samples/mandel 20 | head -12
