@@ -362,6 +362,24 @@ bool rp2350_atrans_access_ok(unsigned long addr, unsigned long size)
 }
 EXPORT_SYMBOL(rp2350_atrans_access_ok);
 
+/*
+ * The unchecked user accessors (raw_copy_to/from_user, __put_user,
+ * __clear_user; asm/uaccess.h, patched by apply.sh) ask this for a pointer
+ * in the data window: true when current has no block under it, so nothing
+ * there to touch. A task swapped out while asleep in a syscall and killed
+ * because it couldn't come back still returns into that syscall, whose
+ * __copy_to_user (select's set_fd_set) trusts the access_ok() it did
+ * before sleeping; the empty window would be a BusFault in kernel mode.
+ * Not an ATRANS process at all: the window holds someone else's block.
+ */
+bool rp2350_atrans_gone(unsigned long addr)
+{
+	struct mm_struct *mm = current->mm;
+
+	return !mm || !mm->context.atrans_kva || addr - ATRANS_WINDOW >= mm->context.atrans_size;
+}
+EXPORT_SYMBOL(rp2350_atrans_gone);
+
 /* TASK_SIZE_MAX: strnlen_user() and strncpy_from_user() check
  * access_ok(str, TASK_SIZE_MAX - str), so it is the block's end. */
 unsigned long rp2350_atrans_task_size_max(void)
