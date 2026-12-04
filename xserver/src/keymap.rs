@@ -4,7 +4,6 @@
 //! reports physical keys, so Option (Alt) and Command (Super) combine with
 //! the key under the finger, as a terminal wants.
 
-
 pub const SYMS_PER_CODE: usize = 2;
 
 /// evdev code, unshifted keysym, shifted keysym
@@ -124,14 +123,33 @@ const KEYS: &[(u8, u32, u32)] = &[
 
 pub fn keysyms(keycode: u8) -> [u32; 2] {
     let ev = keycode.wrapping_sub(8);
-    KEYS.iter().find(|k| k.0 == ev && keycode >= 8).map_or([0, 0], |k| [k.1, k.2])
+    KEYS.iter()
+        .find(|k| k.0 == ev && keycode >= 8)
+        .map_or([0, 0], |k| [k.1, k.2])
 }
 
 /// GetModifierMapping: two keycodes for each of Shift, Lock, Control,
 /// Mod1 (Alt, Option), Mod2 (Num Lock), Mod3, Mod4 (Super, Command), Mod5.
 pub fn modifier_map() -> [u8; 16] {
     let k = |e: u8| e + 8;
-    [k(42), k(54), k(58), 0, k(29), k(97), k(56), k(100), k(69), 0, 0, 0, k(125), k(126), 0, 0]
+    [
+        k(42),
+        k(54),
+        k(58),
+        0,
+        k(29),
+        k(97),
+        k(56),
+        k(100),
+        k(69),
+        0,
+        0,
+        0,
+        k(125),
+        k(126),
+        0,
+        0,
+    ]
 }
 
 /// The keycode that types keysym sym, and whether it needs Shift.
@@ -146,4 +164,3 @@ pub fn for_keysym(sym: u32) -> Option<(u8, bool)> {
     }
     None
 }
-

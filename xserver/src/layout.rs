@@ -48,7 +48,9 @@ impl Server {
         if win == ROOT {
             return (0, 0);
         }
-        let Some(w) = self.wins.get(&win) else { return (0, 0) };
+        let Some(w) = self.wins.get(&win) else {
+            return (0, 0);
+        };
         let (px, py) = self.inside_at(w.parent);
         (px + w.x + w.bw, py + w.y + w.bw)
     }
@@ -59,7 +61,12 @@ impl Server {
         let mut out = HashMap::new();
         if self.screen_on {
             let s = self.scale;
-            self.walk(ROOT, [0, 0, self.screen_w * s, self.screen_h * s], &[], &mut out);
+            self.walk(
+                ROOT,
+                [0, 0, self.screen_w * s, self.screen_h * s],
+                &[],
+                &mut out,
+            );
         }
         out
     }
@@ -94,7 +101,16 @@ impl Server {
         let outers: Vec<R> = kids.iter().map(|k| k.1).collect();
         let vis = region::minus(&region::clip(&seen, inner), &outers);
         let hidden = region::minus(&[[0, 0, w.w * s, w.h * s]], &region::shift(&vis, -ix, -iy));
-        out.insert(win, Shown { at: (ix, iy), size: (w.w * s, w.h * s), vis: Rc::new(vis), border: Rc::new(border), hidden: Rc::new(hidden) });
+        out.insert(
+            win,
+            Shown {
+                at: (ix, iy),
+                size: (w.w * s, w.h * s),
+                vis: Rc::new(vis),
+                border: Rc::new(border),
+                hidden: Rc::new(hidden),
+            },
+        );
         let inner_clip = region::isect(inner, clip);
         for (i, &(c, _)) in kids.iter().enumerate() {
             let mut cv = covers.to_vec();
@@ -127,7 +143,10 @@ impl Server {
         let mut changed = Vec::new();
         for (&win, n) in &new {
             let (gained, border) = match old.get(&win) {
-                Some(o) if same(o, n) => (region::minus(&n.vis, &o.vis), region::minus(&n.border, &o.border)),
+                Some(o) if same(o, n) => (
+                    region::minus(&n.vis, &o.vis),
+                    region::minus(&n.border, &o.border),
+                ),
                 _ => (n.vis.to_vec(), n.border.to_vec()),
             };
             if !gained.is_empty() {
@@ -145,7 +164,9 @@ impl Server {
 
     /// Screen rects (`lost`, win's) to its pixels; `at` where it was.
     fn save(&self, win: u32, at: &Shown, lost: &[R]) {
-        let Some(pix) = self.wins.get(&win).and_then(|w| w.pix.clone()) else { return };
+        let Some(pix) = self.wins.get(&win).and_then(|w| w.pix.clone()) else {
+            return;
+        };
         let scr = self.screen.borrow();
         let mut p = pix.borrow_mut();
         if (p.pw, p.ph) != at.size {
@@ -156,7 +177,12 @@ impl Server {
         for r in lost {
             let n = (r[2] - r[0]) as usize;
             for y in r[1]..r[3] {
-                p.d.copy_from(((y - ay) * ppw + r[0] - ax) as usize, &scr.d, (y * scr.pw + r[0]) as usize, n);
+                p.d.copy_from(
+                    ((y - ay) * ppw + r[0] - ax) as usize,
+                    &scr.d,
+                    (y * scr.pw + r[0]) as usize,
+                    n,
+                );
             }
         }
     }
@@ -178,7 +204,12 @@ impl Server {
         for r in gained {
             let n = (r[2] - r[0]) as usize;
             for y in r[1]..r[3] {
-                scr.d.copy_from((y * spw + r[0]) as usize, &p.d, ((y - ay) * p.pw + r[0] - ax) as usize, n);
+                scr.d.copy_from(
+                    (y * spw + r[0]) as usize,
+                    &p.d,
+                    ((y - ay) * p.pw + r[0] - ax) as usize,
+                    n,
+                );
             }
         }
     }
@@ -189,12 +220,24 @@ impl Server {
         let Some(w) = self.wins.get(&win) else { return };
         let src = match &w.border {
             Bg::Pixel(v) => crate::raster::Src::Solid(*v),
-            Bg::Pixmap(t) => crate::raster::Src::Tile { p: t.clone(), ox: at.at.0, oy: at.at.1 },
+            Bg::Pixmap(t) => crate::raster::Src::Tile {
+                p: t.clone(),
+                ox: at.at.0,
+                oy: at.at.1,
+            },
             _ => return,
         };
-        let paint = Paint { func: 3, pm: !0, src, clip: Default::default() }.clipped(rs);
+        let paint = Paint {
+            func: 3,
+            pm: !0,
+            src,
+            clip: Default::default(),
+        }
+        .clipped(rs);
         let (y0, y1) = region::rows(rs);
-        let (x0, x1) = rs.iter().fold((i32::MAX, i32::MIN), |(a, b), r| (a.min(r[0]), b.max(r[2])));
+        let (x0, x1) = rs
+            .iter()
+            .fold((i32::MAX, i32::MIN), |(a, b), r| (a.min(r[0]), b.max(r[2])));
         let spans: Vec<(i32, i32, i32)> = (y0..y1).map(|y| (y, x0, x1)).collect();
         paint.spans(&mut self.screen.borrow_mut(), &spans);
     }
@@ -280,8 +323,9 @@ impl Server {
         let scr = self.screen.borrow();
         let n = (out.len() / scr.pw as usize).min((scr.ph - y0).max(0) as usize);
         for r in 0..n {
-            let at = ((y0 as usize + r) * scr.pw as usize) as usize;
-            scr.d.read_to(at, &mut out[r * scr.pw as usize..(r + 1) * scr.pw as usize]);
+            let at = (y0 as usize + r) * scr.pw as usize;
+            scr.d
+                .read_to(at, &mut out[r * scr.pw as usize..(r + 1) * scr.pw as usize]);
         }
     }
 }
@@ -301,7 +345,10 @@ impl Marks<'_> {
         match *self {
             Marks::Spans(sp) if dx == 0 && dy == 0 => paint.spans(&mut d, sp),
             Marks::Spans(sp) => {
-                let moved: Vec<(i32, i32, i32)> = sp.iter().map(|&(y, a, b)| (y + dy, a + dx, b + dx)).collect();
+                let moved: Vec<(i32, i32, i32)> = sp
+                    .iter()
+                    .map(|&(y, a, b)| (y + dy, a + dx, b + dx))
+                    .collect();
                 paint.spans(&mut d, &moved);
             }
             Marks::Cover(bx, by, bw, bh, c) => paint.coverage(&mut d, bx + dx, by + dy, bw, bh, c),
@@ -311,7 +358,9 @@ impl Marks<'_> {
     /// The rows they're in, y0..y1.
     fn rows(&self) -> (i32, i32) {
         match *self {
-            Marks::Spans(sp) => sp.iter().fold((i32::MAX, i32::MIN), |(a, b), s| (a.min(s.0), b.max(s.0 + 1))),
+            Marks::Spans(sp) => sp.iter().fold((i32::MAX, i32::MIN), |(a, b), s| {
+                (a.min(s.0), b.max(s.0 + 1))
+            }),
             Marks::Cover(_, by, _, bh, _) => (by, by + bh),
         }
     }

@@ -173,7 +173,10 @@ impl Chase {
                 // SAFETY: RP_GLASS_CHASE takes a pointer to its three words;
                 // fd is open while copies are sent (see above).
                 if unsafe { libc::ioctl(fd, RP_GLASS_CHASE as _, p.as_ptr()) } < 0 {
-                    eprintln!("crystalx: RP_GLASS_CHASE: {}", std::io::Error::last_os_error());
+                    eprintln!(
+                        "crystalx: RP_GLASS_CHASE: {}",
+                        std::io::Error::last_os_error()
+                    );
                 }
                 let (m, cv) = &*b;
                 *m.lock().unwrap() = false;
@@ -241,7 +244,11 @@ fn glassterm_off(vt: u32, pid: i32) {
 /// The console stdin is, as its number (/dev/ttyN).
 pub fn stdin_vt() -> Option<u32> {
     let p = std::fs::read_link("/proc/self/fd/0").ok()?;
-    p.to_str()?.strip_prefix("/dev/tty")?.parse().ok().filter(|&n| n > 0)
+    p.to_str()?
+        .strip_prefix("/dev/tty")?
+        .parse()
+        .ok()
+        .filter(|&n| n > 0)
 }
 
 impl Glass {
@@ -253,40 +260,78 @@ impl Glass {
         let small = match (w, h) {
             (640, 480) => false,
             (320, 200) => true,
-            _ => return Err(format!("the glass display is 640x480 or 320x200, not {w}x{h}")),
+            _ => {
+                return Err(format!(
+                    "the glass display is 640x480 or 320x200, not {w}x{h}"
+                ))
+            }
         };
         if depth != 2 && depth != 4 {
             return Err(format!("the glass display has depth 2 or 4, not {depth}"));
         }
-        let glass = OpenOptions::new().read(true).write(true).open("/dev/glass").map_err(|e| format!("/dev/glass: {e}"))?;
+        let glass = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/glass")
+            .map_err(|e| format!("/dev/glass: {e}"))?;
         // SAFETY: a shared mapping of the display area's Linux part.
         let area = unsafe {
-            libc::mmap(core::ptr::null_mut(), MAP, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, glass.as_raw_fd(), 0)
+            libc::mmap(
+                core::ptr::null_mut(),
+                MAP,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                glass.as_raw_fd(),
+                0,
+            )
         };
         if area == libc::MAP_FAILED {
-            return Err(format!("/dev/glass: mmap: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "/dev/glass: mmap: {}",
+                std::io::Error::last_os_error()
+            ));
         }
         let area = area as *mut u32;
         // SAFETY: the mapping's first words.
-        let (magic, version) = unsafe { (area.read_volatile(), area.add(VERSION_OFF / 4).read_volatile()) };
+        let (magic, version) = unsafe {
+            (
+                area.read_volatile(),
+                area.add(VERSION_OFF / 4).read_volatile(),
+            )
+        };
         if magic != MAGIC || version != VERSION {
             return Err(format!("/dev/glass: version {version}, not {VERSION}"));
         }
         // SAFETY: as above.
         let size = unsafe { area.add(SIZE_OFF / 4).read_volatile() };
         if (size & 0xffff) < 640 || (size >> 16) < if small { 400 } else { 480 } {
-            return Err(format!("the display's mode is {}x{}, too small", size & 0xffff, size >> 16));
+            return Err(format!(
+                "the display's mode is {}x{}, too small",
+                size & 0xffff,
+                size >> 16
+            ));
         }
-        let tty = OpenOptions::new().read(true).write(true).open(format!("/dev/tty{vt}")).map_err(|e| format!("/dev/tty{vt}: {e}"))?;
+        let tty = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(format!("/dev/tty{vt}"))
+            .map_err(|e| format!("/dev/tty{vt}: {e}"))?;
         let mut kbmode: libc::c_int = 0;
-        ioctl(&tty, KDGKBMODE, &mut kbmode as *mut _ as libc::c_ulong).map_err(|e| format!("KDGKBMODE: {e}"))?;
+        ioctl(&tty, KDGKBMODE, &mut kbmode as *mut _ as libc::c_ulong)
+            .map_err(|e| format!("KDGKBMODE: {e}"))?;
         // a glassterm on the console lets go of the display as for a switch
         // away (SIGUSR1); it has it back, and the switches, when this ends
         let glassterm = glassterm_on(vt).map(|(pid, _)| pid);
         if let Some(pid) = glassterm {
             glassterm_off(vt, pid);
         }
-        let mode = VtMode { mode: VT_PROCESS, waitv: 0, relsig: libc::SIGUSR1 as i16, acqsig: libc::SIGUSR2 as i16, frsig: 0 };
+        let mode = VtMode {
+            mode: VT_PROCESS,
+            waitv: 0,
+            relsig: libc::SIGUSR1 as i16,
+            acqsig: libc::SIGUSR2 as i16,
+            frsig: 0,
+        };
         ioctl(&tty, VT_SETMODE, &mode as *const _ as libc::c_ulong).map_err(|e| {
             // the console glassterm's again
             if let Some(pid) = glassterm {
@@ -305,10 +350,15 @@ impl Glass {
             eprintln!("crystalx: the display's core 1 draws no pointer (an older boot stub)");
         }
         let bytes = (w * depth as i32 / 8 * h) as usize;
-        let flip = features & FEATURE_FLIP != 0 && 2 * bytes <= FB_MAX && std::env::var_os("CRYSTALX_NOFLIP").is_none();
-        let chase = (!flip && !small && features & FEATURE_COPY != 0 && std::env::var_os("CRYSTALX_NOCHASE").is_none())
-            .then(|| Chase::start(&glass))
-            .flatten();
+        let flip = features & FEATURE_FLIP != 0
+            && 2 * bytes <= FB_MAX
+            && std::env::var_os("CRYSTALX_NOFLIP").is_none();
+        let chase = (!flip
+            && !small
+            && features & FEATURE_COPY != 0
+            && std::env::var_os("CRYSTALX_NOCHASE").is_none())
+        .then(|| Chase::start(&glass))
+        .flatten();
         let mut g = Glass {
             area,
             tty,
@@ -332,7 +382,9 @@ impl Glass {
         ioctl(&g.tty, KDSETMODE, KD_GRAPHICS).map_err(|e| format!("KDSETMODE: {e}"))?;
         ioctl(&g.tty, KDSKBMODE, K_OFF).map_err(|e| format!("KDSKBMODE: {e}"))?;
         let mut st = VtStat::default();
-        if ioctl(&g.tty, VT_GETSTATE, &mut st as *mut _ as libc::c_ulong).is_ok() && u32::from(st.active) == vt {
+        if ioctl(&g.tty, VT_GETSTATE, &mut st as *mut _ as libc::c_ulong).is_ok()
+            && u32::from(st.active) == vt
+        {
             g.take(srv);
         } else {
             g.away(srv);
@@ -368,7 +420,11 @@ impl Glass {
 
     /// The framebuffer shown, with flips (the one not drawn in).
     fn front(&self) -> usize {
-        if self.back == 0 { self.bytes() } else { 0 }
+        if self.back == 0 {
+            self.bytes()
+        } else {
+            0
+        }
     }
 
     /// With flips, the server's screen made the back framebuffer.
@@ -381,7 +437,11 @@ impl Glass {
         // long as the server (the screen is let go of in `away` and `drop`
         // before it is unmapped); only the server's one thread touches it.
         let v = unsafe { crate::raster::Mem::raw(self.fb(self.back), self.bytes()) };
-        srv.screen.borrow_mut().d = crate::raster::Buf::Packed { bits: self.depth, n, v };
+        srv.screen.borrow_mut().d = crate::raster::Buf::Packed {
+            bits: self.depth,
+            n,
+            v,
+        };
     }
 
     /// The pointer's picture and colours for core 1 (`ARROW`: '#' colour
@@ -400,7 +460,10 @@ impl Glass {
             }
             self.wr(POINTER_ROWS_OFF + 4 * i, bits);
         }
-        self.wr(POINTER_COLOURS_OFF, rgb565(vis.black()) | rgb565(vis.white()) << 16);
+        self.wr(
+            POINTER_COLOURS_OFF,
+            rgb565(vis.black()) | rgb565(vis.white()) << 16,
+        );
         self.pointer_at();
         self.wr(POINTER_OFF, 1);
     }
@@ -515,7 +578,8 @@ impl Glass {
 
     /// How long until a draw is due, if one is waiting.
     pub fn due(&self) -> Option<Duration> {
-        (self.active && self.dirty.iter().any(|&d| d)).then(|| FRAME.saturating_sub(self.last.elapsed()))
+        (self.active && self.dirty.iter().any(|&d| d))
+            .then(|| FRAME.saturating_sub(self.last.elapsed()))
     }
 
     /// What was drawn shown, if it's time: with flips, the back
@@ -539,21 +603,27 @@ impl Glass {
         let row = self.stride();
         if !self.flip {
             let scr = srv.screen.borrow();
-            let crate::raster::Buf::Packed { v, .. } = &scr.d else { return };
+            let crate::raster::Buf::Packed { v, .. } = &scr.d else {
+                return;
+            };
             // one copy from the first row drawn to the last, so that they
             // show in one frame
-            if let (Some(c), Some(&(a, _)), Some(&(_, b))) = (&self.chase, runs.first(), runs.last()) {
+            if let (Some(c), Some(&(a, _)), Some(&(_, b))) =
+                (&self.chase, runs.first(), runs.last())
+            {
                 let (at, len) = (a as usize * row, (b - a) as usize * row);
                 let src = v[at..at + len].as_ptr();
                 self.settle();
-                if src as usize % 4 == 0 && c.copy(src, at, len) {
+                if (src as usize).is_multiple_of(4) && c.copy(src, at, len) {
                     return;
                 }
             }
             for (a, b) in runs {
                 let (at, len) = (a as usize * row, (b - a) as usize * row);
                 // SAFETY: rows a..b of the framebuffer, inside the mapping.
-                unsafe { std::ptr::copy_nonoverlapping(v[at..at + len].as_ptr(), self.fb(at), len) };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(v[at..at + len].as_ptr(), self.fb(at), len)
+                };
             }
             return;
         }
@@ -561,7 +631,9 @@ impl Glass {
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         self.wr(SHOW_AT_OFF, self.back as u32);
         let t0 = Instant::now();
-        while self.rd(SHOWN_AT_OFF) as usize != self.back && t0.elapsed() < Duration::from_millis(50) {
+        while self.rd(SHOWN_AT_OFF) as usize != self.back
+            && t0.elapsed() < Duration::from_millis(50)
+        {
             std::thread::sleep(Duration::from_millis(1));
         }
         let (from, to) = (self.back, self.front());
@@ -584,7 +656,13 @@ impl Drop for Glass {
         self.settle();
         // no more copies: the thread ends, and never uses the descriptor again
         self.chase = None;
-        let mode = VtMode { mode: VT_AUTO, waitv: 0, relsig: 0, acqsig: 0, frsig: 0 };
+        let mode = VtMode {
+            mode: VT_AUTO,
+            waitv: 0,
+            relsig: 0,
+            acqsig: 0,
+            frsig: 0,
+        };
         let _ = ioctl(&self.tty, VT_SETMODE, &mode as *const _ as libc::c_ulong);
         let _ = ioctl(&self.tty, KDSKBMODE, self.kbmode as libc::c_ulong);
         let _ = ioctl(&self.tty, KDSETMODE, KD_TEXT);
@@ -620,7 +698,13 @@ pub fn signals(notify: crate::net::Notify) {
             return;
         }
         PIPE_W = fds[1];
-        for s in [libc::SIGUSR1, libc::SIGUSR2, libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        for s in [
+            libc::SIGUSR1,
+            libc::SIGUSR2,
+            libc::SIGTERM,
+            libc::SIGINT,
+            libc::SIGHUP,
+        ] {
             let mut sa: libc::sigaction = core::mem::zeroed();
             sa.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
             sa.sa_flags = libc::SA_RESTART;
@@ -634,7 +718,8 @@ pub fn signals(notify: crate::net::Notify) {
         let n = unsafe { libc::read(r, &mut b as *mut u8 as *mut libc::c_void, 1) };
         if n == 1 {
             notify(crate::net::Msg::Signal(b as i32));
-        } else if n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+        } else if n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+        {
             return;
         }
     });

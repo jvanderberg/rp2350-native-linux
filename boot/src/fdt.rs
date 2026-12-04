@@ -37,8 +37,8 @@
 use crate::boards::Board;
 use crate::config::Config;
 use crate::pins;
-use glass::area;
 use core::ptr::read_volatile;
+use glass::area;
 
 const FDT_MAGIC: u32 = 0xd00d_feed;
 const FDT_BEGIN_NODE: u32 = 1;
@@ -80,21 +80,48 @@ fn linux_peripherals(b: &Board) -> [LinuxPeripheral; 4] {
     [
         LinuxPeripheral {
             node: "i2c@40090000",
-            pins: [(4, "I2C0_SDA", true), (5, "I2C0_SCL", true), none, none, none, none, none, none],
+            pins: [
+                (4, "I2C0_SDA", true),
+                (5, "I2C0_SCL", true),
+                none,
+                none,
+                none,
+                none,
+                none,
+                none,
+            ],
             n: 2,
             spi0: false,
             channels: false,
         },
         LinuxPeripheral {
             node: "i2c@40098000",
-            pins: [(sda, "I2C1_SDA", true), (scl, "I2C1_SCL", true), none, none, none, none, none, none],
+            pins: [
+                (sda, "I2C1_SDA", true),
+                (scl, "I2C1_SCL", true),
+                none,
+                none,
+                none,
+                none,
+                none,
+                none,
+            ],
             n: 2,
             spi0: false,
             channels: false,
         },
         LinuxPeripheral {
             node: "spi@40080000",
-            pins: [(rx, "SPI0_RX", true), (cs, "SPI0_CS", false), (sck, "SPI0_SCK", true), (tx, "SPI0_TX", true), none, none, none, none],
+            pins: [
+                (rx, "SPI0_RX", true),
+                (cs, "SPI0_CS", false),
+                (sck, "SPI0_SCK", true),
+                (tx, "SPI0_TX", true),
+                none,
+                none,
+                none,
+                none,
+            ],
             n: 4,
             spi0: true,
             channels: false,
@@ -163,10 +190,10 @@ struct PinPlan {
 }
 
 const GP_NAMES: [&str; 48] = [
-    "GP0", "GP1", "GP2", "GP3", "GP4", "GP5", "GP6", "GP7", "GP8", "GP9", "GP10", "GP11", "GP12", "GP13", "GP14",
-    "GP15", "GP16", "GP17", "GP18", "GP19", "GP20", "GP21", "GP22", "GP23", "GP24", "GP25", "GP26", "GP27", "GP28",
-    "GP29", "GP30", "GP31", "GP32", "GP33", "GP34", "GP35", "GP36", "GP37", "GP38", "GP39", "GP40", "GP41", "GP42",
-    "GP43", "GP44", "GP45", "GP46", "GP47",
+    "GP0", "GP1", "GP2", "GP3", "GP4", "GP5", "GP6", "GP7", "GP8", "GP9", "GP10", "GP11", "GP12",
+    "GP13", "GP14", "GP15", "GP16", "GP17", "GP18", "GP19", "GP20", "GP21", "GP22", "GP23", "GP24",
+    "GP25", "GP26", "GP27", "GP28", "GP29", "GP30", "GP31", "GP32", "GP33", "GP34", "GP35", "GP36",
+    "GP37", "GP38", "GP39", "GP40", "GP41", "GP42", "GP43", "GP44", "GP45", "GP46", "GP47",
 ];
 
 /// Which Linux peripherals go off, the ADC's channels Linux gets (a bit
@@ -186,12 +213,19 @@ fn plan(c: &Config, psram_cs: u8, channels: bool) -> (u8, u8, PinPlan) {
     let mut adc_mask = 0u8;
     for (i, p) in lp.iter().enumerate() {
         let free = p.pins().iter().filter(|&&(q, _, _)| !taken(q)).count();
-        let clash = if p.channels && channels { free == 0 } else { free < p.n } || (p.spi0 && sd_spi0);
+        let clash = if p.channels && channels {
+            free == 0
+        } else {
+            free < p.n
+        } || (p.spi0 && sd_spi0);
         if clash {
             disabled |= 1 << i;
         }
     }
-    let mut pp = PinPlan { reserved: [false; 48], names: GP_NAMES };
+    let mut pp = PinPlan {
+        reserved: [false; 48],
+        names: GP_NAMES,
+    };
     for (i, p) in lp.iter().enumerate() {
         if disabled & 1 << i == 0 {
             for (k, &(q, name, res)) in p.pins().iter().enumerate() {
@@ -237,10 +271,24 @@ fn sub(b: &[u8], at: usize, len: usize) -> Option<&[u8]> {
 /// to the top `RESERVE` bytes of the kernel's RAM (`ram` bytes at
 /// 0x11400000, mapped and writable). Falls back to the tree in flash,
 /// unchanged, if it isn't one or the copy would not fit.
-pub fn patch(dtb: u32, c: &Config, psram_cs: u8, ram: u32, high: u32, sys_hz: u32, want: Want) -> Patched {
+pub fn patch(
+    dtb: u32,
+    c: &Config,
+    psram_cs: u8,
+    ram: u32,
+    high: u32,
+    sys_hz: u32,
+    want: Want,
+) -> Patched {
     let mem_size = ram - RESERVE;
     let dest = 0x1140_0000 + mem_size;
-    let fallback = Patched { addr: dtb, watchdog: false, disabled: 0, display: false, keyboard: false };
+    let fallback = Patched {
+        addr: dtb,
+        watchdog: false,
+        disabled: 0,
+        display: false,
+        keyboard: false,
+    };
     // SAFETY: the tree in flash (XIP), read only; its size from its header.
     let rd = |at: usize| unsafe { u32::from_be(read_volatile((dtb as usize + at) as *const u32)) };
     if rd(0) != FDT_MAGIC {
@@ -257,7 +305,13 @@ pub fn patch(dtb: u32, c: &Config, psram_cs: u8, ram: u32, high: u32, sys_hz: u3
     let out = unsafe { core::slice::from_raw_parts_mut(dest as *mut u8, RESERVE as usize) };
     let high = (high != 0).then_some((ram, high));
     match build(src, out, c, psram_cs, mem_size, high, sys_hz, want) {
-        Some(b) => Patched { addr: dest, watchdog: b.watchdog, disabled: b.disabled, display: b.display, keyboard: b.keyboard },
+        Some(b) => Patched {
+            addr: dest,
+            watchdog: b.watchdog,
+            disabled: b.disabled,
+            display: b.display,
+            keyboard: b.keyboard,
+        },
         None => fallback,
     }
 }
@@ -270,7 +324,14 @@ pub struct Built {
 }
 
 /// The value of property `name` of the node named `node` (at any depth).
-fn find_prop<'a>(src: &'a [u8], off_struct: usize, size_struct: usize, strings: &[u8], node: &[u8], name: &[u8]) -> Option<&'a [u8]> {
+fn find_prop<'a>(
+    src: &'a [u8],
+    off_struct: usize,
+    size_struct: usize,
+    strings: &[u8],
+    node: &[u8],
+    name: &[u8],
+) -> Option<&'a [u8]> {
     let name_at = |off: usize| -> &[u8] {
         let s = strings.get(off..).unwrap_or(b"");
         &s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())]
@@ -313,7 +374,8 @@ fn sram_text_less_display(reg: &[u8]) -> Option<(u32, u32)> {
     }
     let base = u32::from_be_bytes([reg[0], reg[1], reg[2], reg[3]]);
     let size = u32::from_be_bytes([reg[4], reg[5], reg[6], reg[7]]);
-    (base.checked_add(size)? == area::BASE + area::SIZE && size >= area::SIZE + SRAM_TEXT_MIN).then_some((base, size - area::SIZE))
+    (base.checked_add(size)? == area::BASE + area::SIZE && size >= area::SIZE + SRAM_TEXT_MIN)
+        .then_some((base, size - area::SIZE))
 }
 
 /// The rewrite itself: `src` (a whole tree) into `out`. Returns whether
@@ -322,7 +384,16 @@ fn sram_text_less_display(reg: &[u8]) -> Option<(u32, u32)> {
 /// is too small.
 /// `high`: PSRAM past the kernel's RAM (device offset, size), if any.
 #[allow(clippy::too_many_arguments)]
-pub fn build(src: &[u8], out: &mut [u8], c: &Config, psram_cs: u8, mem_size: u32, high: Option<(u32, u32)>, sys_hz: u32, want: Want) -> Option<Built> {
+pub fn build(
+    src: &[u8],
+    out: &mut [u8],
+    c: &Config,
+    psram_cs: u8,
+    mem_size: u32,
+    high: Option<(u32, u32)>,
+    sys_hz: u32,
+    want: Want,
+) -> Option<Built> {
     // every offset and size is checked: a bad tree is None (the stub then
     // passes the one in flash as it is), never a panic
     if be(src, 0)? != FDT_MAGIC {
@@ -338,23 +409,59 @@ pub fn build(src: &[u8], out: &mut [u8], c: &Config, psram_cs: u8, mem_size: u32
         let s = strings.get(off..).unwrap_or(b"");
         &s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())]
     };
-    let channels = find_prop(src, off_struct, size_struct, strings, ADC_NODE, b"raspberrypi,channels").is_some_and(|v| v.len() == 4);
+    let channels = find_prop(
+        src,
+        off_struct,
+        size_struct,
+        strings,
+        ADC_NODE,
+        b"raspberrypi,channels",
+    )
+    .is_some_and(|v| v.len() == 4);
     let (disabled, adc_mask, pp) = plan(c, psram_cs, channels);
     let lp = linux_peripherals(c.board());
     let board = c.board();
     // the display: its node and room for its area in sram-text
-    let has_node = find_prop(src, off_struct, size_struct, strings, DISPLAY_NODE, b"status").is_some();
+    let has_node = find_prop(
+        src,
+        off_struct,
+        size_struct,
+        strings,
+        DISPLAY_NODE,
+        b"status",
+    )
+    .is_some();
     let sram_text = if want.display && has_node {
-        find_prop(src, off_struct, size_struct, strings, SRAM_TEXT_NODE, b"reg").and_then(sram_text_less_display)
+        find_prop(
+            src,
+            off_struct,
+            size_struct,
+            strings,
+            SRAM_TEXT_NODE,
+            b"reg",
+        )
+        .and_then(sram_text_less_display)
     } else {
         None
     };
     let display = sram_text.is_some();
     let keyboard = display
         && want.keyboard
-        && find_prop(src, off_struct, size_struct, strings, KEYBOARD_NODE, b"status").is_some();
+        && find_prop(
+            src,
+            off_struct,
+            size_struct,
+            strings,
+            KEYBOARD_NODE,
+            b"status",
+        )
+        .is_some();
 
-    let mut w = Writer { buf: out, len: 0, ok: true };
+    let mut w = Writer {
+        buf: out,
+        len: 0,
+        ok: true,
+    };
     w.bytes(header);
     // the memory reservation block, up to and including its terminator
     let rsv_out = w.len;
@@ -396,7 +503,11 @@ pub fn build(src: &[u8], out: &mut [u8], c: &Config, psram_cs: u8, mem_size: u32
                 let vlen = be(src, i + 4)? as usize;
                 let nameoff = be(src, i + 8)?;
                 let value = sub(src, i + 12, vlen)?;
-                let node = if depth > 0 && depth <= stack.len() { stack[depth - 1] } else { b"" };
+                let node = if depth > 0 && depth <= stack.len() {
+                    stack[depth - 1]
+                } else {
+                    b""
+                };
                 let name = name_at(nameoff as usize);
                 if node == b"chosen" && name == b"rp2350,boot-watchdog" {
                     watchdog = true;
@@ -418,10 +529,15 @@ pub fn build(src: &[u8], out: &mut [u8], c: &Config, psram_cs: u8, mem_size: u32
                         w.u32(0x1140_0000);
                         w.u32(mem_size);
                     }),
-                    (b"chosen", b"rp2350,psram-high") if vlen == 8 && let Some((off, size)) = high => prop(&mut |w| {
-                        w.u32(off);
-                        w.u32(size);
-                    }),
+                    (b"chosen", b"rp2350,psram-high")
+                        if vlen == 8
+                            && let Some((off, size)) = high =>
+                    {
+                        prop(&mut |w| {
+                            w.u32(off);
+                            w.u32(size);
+                        })
+                    }
                     (b"gpio@40028000", b"gpio-reserved-ranges") => prop(&mut |w| {
                         let mut p = 0;
                         while p < 48 {
@@ -459,28 +575,37 @@ pub fn build(src: &[u8], out: &mut [u8], c: &Config, psram_cs: u8, mem_size: u32
                         w.u32(u32::from(board.spi0[1]));
                         w.bytes(&value[8..]);
                     }),
-                    (ADC_NODE, b"raspberrypi,channels") if vlen == 4 => prop(&mut |w| w.u32(u32::from(adc_mask))),
+                    (ADC_NODE, b"raspberrypi,channels") if vlen == 4 => {
+                        prop(&mut |w| w.u32(u32::from(adc_mask)))
+                    }
                     // the model names the board, if it is a known one
                     (b"", b"model") if let Some(m) = board.model => prop(&mut |w| {
                         w.bytes(m.as_bytes());
                         w.bytes(&[0]);
                     }),
                     // or the chip (an RP2350B in the source)
-                    (b"", b"model") if pins::count() == 30 && value.starts_with(b"RP2350B") => prop(&mut |w| {
-                        w.bytes(b"RP2350A");
-                        w.bytes(&value[7..]);
-                    }),
+                    (b"", b"model") if pins::count() == 30 && value.starts_with(b"RP2350B") => {
+                        prop(&mut |w| {
+                            w.bytes(b"RP2350A");
+                            w.bytes(&value[7..]);
+                        })
+                    }
                     (n, b"status")
-                        if lp.iter().enumerate().any(|(k, p)| disabled & 1 << k != 0 && p.node.as_bytes() == n) =>
+                        if lp
+                            .iter()
+                            .enumerate()
+                            .any(|(k, p)| disabled & 1 << k != 0 && p.node.as_bytes() == n) =>
                     {
                         prop(&mut |w| w.bytes(b"disabled\0"))
                     }
                     (DISPLAY_NODE, b"status") if display => prop(&mut |w| w.bytes(b"okay\0")),
                     (KEYBOARD_NODE, b"status") if keyboard => prop(&mut |w| w.bytes(b"okay\0")),
-                    (SRAM_TEXT_NODE, b"reg") if let Some((base, size)) = sram_text => prop(&mut |w| {
-                        w.u32(base);
-                        w.u32(size);
-                    }),
+                    (SRAM_TEXT_NODE, b"reg") if let Some((base, size)) = sram_text => {
+                        prop(&mut |w| {
+                            w.u32(base);
+                            w.u32(size);
+                        })
+                    }
                     (b"chosen", b"bootargs") => prop(&mut |w| {
                         let text = value.strip_suffix(b"\0").unwrap_or(value);
                         for (k, word) in text.split(|&b| b == b' ').enumerate() {
@@ -521,7 +646,12 @@ pub fn build(src: &[u8], out: &mut [u8], c: &Config, psram_cs: u8, mem_size: u32
     w.set_u32(12, strings_out as u32);
     w.set_u32(16, rsv_out as u32);
     w.set_u32(36, struct_len as u32);
-    Some(Built { watchdog, disabled, display, keyboard })
+    Some(Built {
+        watchdog,
+        disabled,
+        display,
+        keyboard,
+    })
 }
 
 /// Appends to the output buffer; `ok` drops if anything didn't fit.
@@ -558,5 +688,7 @@ impl Writer<'_> {
 /// The names of the Linux peripherals turned off, for the boot banner.
 pub fn disabled_names(bits: u8) -> impl Iterator<Item = &'static str> {
     const LINUX_NAMES: [&str; 4] = ["i2c0", "i2c1", "spi0", "adc"];
-    (0..4).filter(move |i| bits & 1 << i != 0).map(|i| LINUX_NAMES[i])
+    (0..4)
+        .filter(move |i| bits & 1 << i != 0)
+        .map(|i| LINUX_NAMES[i])
 }

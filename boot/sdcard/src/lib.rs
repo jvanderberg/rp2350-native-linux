@@ -198,7 +198,11 @@ impl<B: SdBus> SdCard<B> {
             hz,
             run_hz: hz.min(DEFAULT_HZ),
             state: State::Absent,
-            info: CardInfo { sectors: 0, hc: false, cid: [0; 16] },
+            info: CardInfo {
+                sectors: 0,
+                hc: false,
+                cid: [0; 16],
+            },
             busy: false,
             changed: false,
             next_poll: 0,
@@ -239,7 +243,10 @@ impl<B: SdBus> SdCard<B> {
         loop {
             if self.bus.xchg(0xFF) == 0xFF {
                 let waited = self.bus.now_us() - t0;
-                self.stats.busy_us_max = self.stats.busy_us_max.max(waited.min(u64::from(u32::MAX)) as u32);
+                self.stats.busy_us_max = self
+                    .stats
+                    .busy_us_max
+                    .max(waited.min(u64::from(u32::MAX)) as u32);
                 self.busy = false;
                 return Ok(());
             }
@@ -345,7 +352,11 @@ impl<B: SdBus> SdCard<B> {
             self.stats.last_error = Some(*e);
         }
         let (info, high) = r?;
-        self.run_hz = if high { self.hz } else { self.hz.min(DEFAULT_HZ) };
+        self.run_hz = if high {
+            self.hz
+        } else {
+            self.hz.min(DEFAULT_HZ)
+        };
         self.bus.set_hz(self.run_hz);
         self.stats.inits += 1;
         self.info = info;
@@ -515,13 +526,22 @@ impl<B: SdBus> SdCard<B> {
         let r = self.read_steps(addr, multi, segs);
         // a multi-block read ends with CMD12, whatever happened (R1b: the
         // card may be busy afterwards, which the next command waits out)
-        let stop = if multi { self.command(12, 0).map(|_| ()) } else { Ok(()) };
+        let stop = if multi {
+            self.command(12, 0).map(|_| ())
+        } else {
+            Ok(())
+        };
         self.busy = multi;
         self.deselect();
         r.and(stop)
     }
 
-    fn read_steps(&mut self, addr: u32, multi: bool, segs: &mut [&mut [u8]]) -> Result<(), SdError> {
+    fn read_steps(
+        &mut self,
+        addr: u32,
+        multi: bool,
+        segs: &mut [&mut [u8]],
+    ) -> Result<(), SdError> {
         let r = self.command(if multi { 18 } else { 17 }, addr)?;
         if r != 0 {
             return Err(SdError::R1(r));
@@ -553,7 +573,11 @@ impl<B: SdBus> SdCard<B> {
         }
         // a byte's gap before the first token (Nwr)
         self.bus.xchg(0xFF);
-        let token = if multi { TOKEN_START_MULTI } else { TOKEN_START };
+        let token = if multi {
+            TOKEN_START_MULTI
+        } else {
+            TOKEN_START
+        };
         let n = segs.iter().map(|b| b.len()).sum::<usize>() / 512;
         for (i, blk) in segs.iter().flat_map(|b| b.chunks_exact(512)).enumerate() {
             self.bus.send(&[token]);
@@ -624,7 +648,11 @@ impl<B: SdBus> SdCard<B> {
 impl<B: SdBus> SdCard<B> {
     /// 0 while no card is ready.
     pub fn sectors(&self) -> u64 {
-        if self.state == State::Ready { self.info.sectors } else { 0 }
+        if self.state == State::Ready {
+            self.info.sectors
+        } else {
+            0
+        }
     }
     /// One request's data segments, in order, from `sector` on: each a
     /// multiple of 512 bytes. False on error.
@@ -679,7 +707,9 @@ fn csd_sectors(csd: &[u8; 16]) -> Option<u64> {
     match csd[0] >> 6 {
         0 => {
             let read_bl_len = u32::from(csd[5] & 0x0F);
-            let c_size = (u64::from(csd[6] & 0x03) << 10) | (u64::from(csd[7]) << 2) | (u64::from(csd[8]) >> 6);
+            let c_size = (u64::from(csd[6] & 0x03) << 10)
+                | (u64::from(csd[7]) << 2)
+                | (u64::from(csd[8]) >> 6);
             let mult = (u32::from(csd[9] & 0x03) << 1) | (u32::from(csd[10]) >> 7);
             if !(9..=11).contains(&read_bl_len) {
                 return None;
@@ -687,7 +717,8 @@ fn csd_sectors(csd: &[u8; 16]) -> Option<u64> {
             Some(((c_size + 1) << (mult + 2)) << read_bl_len >> 9)
         }
         1 => {
-            let c_size = (u64::from(csd[7] & 0x3F) << 16) | (u64::from(csd[8]) << 8) | u64::from(csd[9]);
+            let c_size =
+                (u64::from(csd[7] & 0x3F) << 16) | (u64::from(csd[8]) << 8) | u64::from(csd[9]);
             Some((c_size + 1) * 1024)
         }
         _ => None,
@@ -719,7 +750,11 @@ static CRC16_TABLE: [u16; 256] = {
         let mut c = (i as u16) << 8;
         let mut k = 0;
         while k < 8 {
-            c = if c & 0x8000 != 0 { (c << 1) ^ 0x1021 } else { c << 1 };
+            c = if c & 0x8000 != 0 {
+                (c << 1) ^ 0x1021
+            } else {
+                c << 1
+            };
             k += 1;
         }
         t[i] = c;

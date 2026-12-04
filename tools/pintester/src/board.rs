@@ -21,7 +21,10 @@ pub fn init_clocks(
 /// Reboot into the bootrom's USB BOOTSEL mode (picotool / mass storage).
 pub fn reboot_to_bootsel() -> ! {
     hal::reboot::reboot(
-        hal::reboot::RebootKind::BootSel { picoboot_disabled: false, msd_disabled: false },
+        hal::reboot::RebootKind::BootSel {
+            picoboot_disabled: false,
+            msd_disabled: false,
+        },
         hal::reboot::RebootArch::Riscv,
     )
 }

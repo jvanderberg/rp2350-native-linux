@@ -23,7 +23,9 @@ impl Field {
         let mut v: u32 = 0;
         for i in 0..u16::from(self.size) {
             let b = self.bit + i;
-            let Some(&byte) = data.get(usize::from(b / 8)) else { return 0 };
+            let Some(&byte) = data.get(usize::from(b / 8)) else {
+                return 0;
+            };
             v |= u32::from(byte >> (b % 8) & 1) << i;
         }
         let s = u32::from(self.size);
@@ -129,7 +131,8 @@ pub fn parse(desc: &[u8]) -> Option<Mouse> {
     // bits so far in each report: (ID, bits)
     let mut bits = [(0u8, 0u32); REPORT_IDS];
     let mut nbits = 1;
-    let (mut x, mut y, mut wheel): (Option<Found>, Option<Found>, Option<Found>) = (None, None, None);
+    let (mut x, mut y, mut wheel): (Option<Found>, Option<Found>, Option<Found>) =
+        (None, None, None);
     let mut buttons: [Option<Found>; 5] = [None; 5];
 
     let mut i = 0;
@@ -144,7 +147,9 @@ pub fn parse(desc: &[u8]) -> Option<Mouse> {
         let n = [0, 1, 2, 4][usize::from(p & 3)];
         // cut short (the host reads only so much of a long descriptor):
         // what came before still counts
-        let Some(d) = desc.get(i + 1..i + 1 + n) else { break };
+        let Some(d) = desc.get(i + 1..i + 1 + n) else {
+            break;
+        };
         i += 1 + n;
         let mut u = 0u32;
         for (k, &b) in d.iter().enumerate() {
@@ -184,8 +189,19 @@ pub fn parse(desc: &[u8]) -> Option<Mouse> {
                     if constant || !variable || size == 0 || size > 32 || at > u32::from(u16::MAX) {
                         continue;
                     }
-                    let up = if usage >> 16 != 0 { (usage >> 16) as u16 } else { page };
-                    let f = Found { id, f: Field { bit: at as u16, size: size as u8, signed: lmin < 0 } };
+                    let up = if usage >> 16 != 0 {
+                        (usage >> 16) as u16
+                    } else {
+                        page
+                    };
+                    let f = Found {
+                        id,
+                        f: Field {
+                            bit: at as u16,
+                            size: size as u8,
+                            signed: lmin < 0,
+                        },
+                    };
                     match (up, usage as u16) {
                         (PAGE_DESKTOP, USAGE_X) if x.is_none() => x = Some(f),
                         (PAGE_DESKTOP, USAGE_Y) if y.is_none() => y = Some(f),
@@ -246,19 +262,26 @@ pub mod tests {
     /// The common wheel mouse: 3 buttons and padding, then X, Y and the
     /// wheel a byte each; no report ID.
     pub const PLAIN: [u8; 52] = [
-        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, //
-        0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01, //
-        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x03, //
+        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29,
+        0x03, //
+        0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81,
+        0x01, //
+        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95,
+        0x03, //
         0x81, 0x06, 0xc0, 0xc0,
     ];
 
     /// A receiver's mouse: report ID 2, 16 buttons, 12-bit X and Y, the
     /// wheel, then AC Pan (a 2-byte usage on the consumer page).
     const RECEIVER: [u8; 71] = [
-        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x02, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, //
-        0x29, 0x10, 0x15, 0x00, 0x25, 0x01, 0x95, 0x10, 0x75, 0x01, 0x81, 0x02, 0x05, 0x01, 0x16, 0x01, //
-        0xf8, 0x26, 0xff, 0x07, 0x75, 0x0c, 0x95, 0x02, 0x09, 0x30, 0x09, 0x31, 0x81, 0x06, 0x15, 0x81, //
-        0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x09, 0x38, 0x81, 0x06, 0x05, 0x0c, 0x0a, 0x38, 0x02, 0x95, //
+        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x02, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19,
+        0x01, //
+        0x29, 0x10, 0x15, 0x00, 0x25, 0x01, 0x95, 0x10, 0x75, 0x01, 0x81, 0x02, 0x05, 0x01, 0x16,
+        0x01, //
+        0xf8, 0x26, 0xff, 0x07, 0x75, 0x0c, 0x95, 0x02, 0x09, 0x30, 0x09, 0x31, 0x81, 0x06, 0x15,
+        0x81, //
+        0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x09, 0x38, 0x81, 0x06, 0x05, 0x0c, 0x0a, 0x38, 0x02,
+        0x95, //
         0x01, 0x81, 0x06, 0xc0, 0xc0, 0xc0, 0xc0,
     ];
 
@@ -266,23 +289,67 @@ pub mod tests {
     fn plain_mouse() {
         let m = parse(&PLAIN).unwrap();
         assert_eq!(m.id, None);
-        assert_eq!(m.x, Field { bit: 8, size: 8, signed: true });
+        assert_eq!(
+            m.x,
+            Field {
+                bit: 8,
+                size: 8,
+                signed: true
+            }
+        );
         assert!(m.buttons[3].is_none());
         // right button, 3 left, 2 up, one notch down
         let r = m.read(&[0b010, 0xfd, 0x02, 0xff]).unwrap();
-        assert_eq!(r, Motion { buttons: 0b010, dx: -3, dy: 2, wheel: -1 });
+        assert_eq!(
+            r,
+            Motion {
+                buttons: 0b010,
+                dx: -3,
+                dy: 2,
+                wheel: -1
+            }
+        );
     }
 
     #[test]
     fn receiver_mouse() {
         let m = parse(&RECEIVER).unwrap();
         assert_eq!(m.id, Some(2));
-        assert_eq!(m.x, Field { bit: 16, size: 12, signed: true });
-        assert_eq!(m.y, Field { bit: 28, size: 12, signed: true });
-        assert_eq!(m.wheel, Some(Field { bit: 40, size: 8, signed: true }));
+        assert_eq!(
+            m.x,
+            Field {
+                bit: 16,
+                size: 12,
+                signed: true
+            }
+        );
+        assert_eq!(
+            m.y,
+            Field {
+                bit: 28,
+                size: 12,
+                signed: true
+            }
+        );
+        assert_eq!(
+            m.wheel,
+            Some(Field {
+                bit: 40,
+                size: 8,
+                signed: true
+            })
+        );
         // left and button 5; X -300 (0xed4), Y 200 (0x0c8), the wheel up
         let r = m.read(&[2, 0b1_0001, 0, 0xd4, 0x8e, 0x0c, 1, 0]).unwrap();
-        assert_eq!(r, Motion { buttons: 0b1_0001, dx: -300, dy: 200, wheel: 1 });
+        assert_eq!(
+            r,
+            Motion {
+                buttons: 0b1_0001,
+                dx: -300,
+                dy: 200,
+                wheel: 1
+            }
+        );
         // another report ID: not this one
         assert_eq!(m.read(&[3, 0, 0, 0, 0, 0, 0, 0]), None);
     }
@@ -290,7 +357,10 @@ pub mod tests {
     #[test]
     fn not_a_mouse() {
         // a keyboard's: no X
-        let kbd = [0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x95, 0x08, 0x75, 0x01, 0x81, 0x02, 0xc0];
+        let kbd = [
+            0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x95, 0x08,
+            0x75, 0x01, 0x81, 0x02, 0xc0,
+        ];
         assert_eq!(parse(&kbd), None);
         // cut short before X: nothing; after the motion: all of it
         assert_eq!(parse(&PLAIN[..41]), None);
@@ -299,7 +369,15 @@ pub mod tests {
 
     #[test]
     fn boot_reports() {
-        assert_eq!(boot(&[1, 5, 0xfb]), Some(Motion { buttons: 1, dx: 5, dy: -5, wheel: 0 }));
+        assert_eq!(
+            boot(&[1, 5, 0xfb]),
+            Some(Motion {
+                buttons: 1,
+                dx: 5,
+                dy: -5,
+                wheel: 0
+            })
+        );
         assert_eq!(boot(&[0, 0, 0, 1]).map(|m| m.wheel), Some(1));
         assert_eq!(boot(&[0, 0]), None);
     }

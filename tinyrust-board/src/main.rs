@@ -46,13 +46,22 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     let mut o = driver::Out::new();
     let n = heap::failed();
     if n != 0 {
-        o.s("tinyrust: error: out of memory: the kernel gave no ").u(n as u64 / 1024).s(" KiB more (").u(heap::stats().0 as u64 / 1024).s(" KiB in use)\n");
+        o.s("tinyrust: error: out of memory: the kernel gave no ")
+            .u(n as u64 / 1024)
+            .s(" KiB more (")
+            .u(heap::stats().0 as u64 / 1024)
+            .s(" KiB in use)\n");
         let _ = arm::write_all(2, &o.0);
         arm::exit(driver::EXIT_ERROR)
     }
     o.s("tinyrust: internal compiler error");
     if let Some(l) = info.location() {
-        o.s(" at ").s(l.file()).s(":").u(l.line() as u64).s(":").u(l.column() as u64);
+        o.s(" at ")
+            .s(l.file())
+            .s(":")
+            .u(l.line() as u64)
+            .s(":")
+            .u(l.column() as u64);
     }
     o.s("\n");
     let _ = arm::write_all(2, &o.0);
@@ -63,7 +72,10 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 /// fault.
 #[unsafe(no_mangle)]
 fn tinyrust_stack_full() -> ! {
-    let _ = arm::write_all(2, b"tinyrust: error: nesting too deep: the board's 64 KiB stack is full\n");
+    let _ = arm::write_all(
+        2,
+        b"tinyrust: error: nesting too deep: the board's 64 KiB stack is full\n",
+    );
     arm::exit(driver::EXIT_ERROR)
 }
 

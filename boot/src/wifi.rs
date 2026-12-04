@@ -34,9 +34,9 @@ use core::task::{Context, Poll, Waker};
 
 use crate::io::{self, BELL_NET};
 
+use crate::pins;
 use cyw43::SpiBusCyw43;
 use embassy_net_driver::{Driver, HardwareAddress, LinkState, RxToken, TxToken};
-use crate::pins;
 use hal::pio::{PIOBuilder, PIOExt, PinDir, PinState, SM0, ShiftDirection, StateMachine, Stopped};
 use rp235x_hal as hal;
 use rtt_target::rprintln;
@@ -214,11 +214,21 @@ impl PioSpi {
         wr(PIO_INPUT_SYNC_BYPASS + SET, 1 << rdio);
         sm.set_pindirs([(rclk, PinDir::Output), (rdio, PinDir::Output)]);
         sm.set_pins([(rclk, PinState::Low), (rdio, PinState::Low)]);
-        rprintln!("[wifi] gSPI: PIO clock {} MHz (divider {})", sys_hz / div / 1_000_000, div);
-        let set_pindir_out =
-            pio::InstructionOperands::SET { destination: pio::SetDestination::PINDIRS, data: 1 }.encode();
-        let jmp_wrap =
-            pio::InstructionOperands::JMP { address: wrap_target, condition: pio::JmpCondition::Always }.encode();
+        rprintln!(
+            "[wifi] gSPI: PIO clock {} MHz (divider {})",
+            sys_hz / div / 1_000_000,
+            div
+        );
+        let set_pindir_out = pio::InstructionOperands::SET {
+            destination: pio::SetDestination::PINDIRS,
+            data: 1,
+        }
+        .encode();
+        let jmp_wrap = pio::InstructionOperands::JMP {
+            address: wrap_target,
+            condition: pio::JmpCondition::Always,
+        }
+        .encode();
         let timeout_us = u64::from(XFER_TIMEOUT_MS) * 1000;
         PioSpi {
             cs: pins::Out(cs),
@@ -245,14 +255,22 @@ impl PioSpi {
 
     #[inline(always)]
     fn set_x(&mut self, v: u32) {
-        const OUT: u16 = pio::InstructionOperands::OUT { destination: pio::OutDestination::X, bit_count: 32 }.encode();
+        const OUT: u16 = pio::InstructionOperands::OUT {
+            destination: pio::OutDestination::X,
+            bit_count: 32,
+        }
+        .encode();
         wr(PIO_TXF0, v);
         self.exec(OUT);
     }
 
     #[inline(always)]
     fn set_y(&mut self, v: u32) {
-        const OUT: u16 = pio::InstructionOperands::OUT { destination: pio::OutDestination::Y, bit_count: 32 }.encode();
+        const OUT: u16 = pio::InstructionOperands::OUT {
+            destination: pio::OutDestination::Y,
+            bit_count: 32,
+        }
+        .encode();
         wr(PIO_TXF0, v);
         self.exec(OUT);
     }
@@ -293,7 +311,8 @@ impl PioSpi {
 
     #[inline(always)]
     fn pull(&mut self, deadline: u64) -> Option<u32> {
-        self.wait(deadline, || rd(PIO_FSTAT) & FSTAT_RXEMPTY0 == 0).then(|| rd(PIO_RXF0))
+        self.wait(deadline, || rd(PIO_FSTAT) & FSTAT_RXEMPTY0 == 0)
+            .then(|| rd(PIO_RXF0))
     }
 
     /// Write data to peripheral and return status.
@@ -422,7 +441,10 @@ fn rx_gate_read(cmd: u32, read: &mut [u32], status: u32) -> u32 {
         let n = RX_READ.load(Ordering::Relaxed).wrapping_add(1);
         RX_READ.store(n, Ordering::Relaxed);
         io::wr(io::DBG_NET_RX_FRAMES, n);
-        RX_ROOM.store(RX_ROOM.load(Ordering::Relaxed).saturating_sub(1), Ordering::Relaxed);
+        RX_ROOM.store(
+            RX_ROOM.load(Ordering::Relaxed).saturating_sub(1),
+            Ordering::Relaxed,
+        );
     }
     if cmd == CMD_READ_STATUS
         && let Some(s) = read.first_mut()
@@ -475,7 +497,9 @@ trait InfallibleOutput {
     fn set_high_infallible(&mut self);
 }
 
-impl<P: embedded_hal::digital::OutputPin<Error = core::convert::Infallible>> InfallibleOutput for P {
+impl<P: embedded_hal::digital::OutputPin<Error = core::convert::Infallible>> InfallibleOutput
+    for P
+{
     fn set_low_infallible(&mut self) {
         let Ok(()) = self.set_low();
     }
@@ -498,7 +522,10 @@ impl Creds {
         if c.ssid_len == 0 {
             return None;
         }
-        Some(Creds { ssid: core::str::from_utf8(c.ssid()).ok()?, pass: c.pass() })
+        Some(Creds {
+            ssid: core::str::from_utf8(c.ssid()).ok()?,
+            pass: c.pass(),
+        })
     }
 
     pub fn ssid(&self) -> &str {
@@ -524,7 +551,9 @@ fn net() -> Option<&'static mut cyw43::NetDriver<'static>> {
 /// The same bytes through flash's uncached, non-allocating XIP alias, so
 /// uploading the firmware doesn't sweep Linux's data out of the XIP
 /// cache.
-fn uncached(b: &'static cyw43::Aligned<cyw43::A4, [u8]>) -> &'static cyw43::Aligned<cyw43::A4, [u8]> {
+fn uncached(
+    b: &'static cyw43::Aligned<cyw43::A4, [u8]>,
+) -> &'static cyw43::Aligned<cyw43::A4, [u8]> {
     const XIP_NOCACHE_NOALLOC_OFFSET: usize = 0x1400_0000 - 0x1000_0000;
     let p = core::ptr::from_ref(b);
     let a = p.cast::<u8>() as usize;
@@ -550,11 +579,18 @@ async fn run(pwr: Pwr, spi: PioSpi, creds: Option<Creds>) {
     unsafe { *addr_of_mut!(NET) = Some(device) };
     let control_task = async move {
         control.init(clm).await;
-        control.set_power_management(cyw43::PowerManagementMode::None).await;
+        control
+            .set_power_management(cyw43::PowerManagementMode::None)
+            .await;
         let mac = control.address().await;
         rprintln!(
             "[wifi] CYW43439 up, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+            mac[0],
+            mac[1],
+            mac[2],
+            mac[3],
+            mac[4],
+            mac[5]
         );
         READY.store(true, Ordering::Relaxed);
         let Some(c) = creds else {
@@ -573,7 +609,9 @@ async fn run(pwr: Pwr, spi: PioSpi, creds: Option<Creds>) {
             // one that never comes (it happens) would stop joining
             // for good, so a join that takes too long counts as failed
             let join = control.join(c.ssid, cyw43::JoinOptions::new(c.pass));
-            let r = embassy_time::with_timeout(embassy_time::Duration::from_secs(JOIN_TIMEOUT_S), join).await;
+            let r =
+                embassy_time::with_timeout(embassy_time::Duration::from_secs(JOIN_TIMEOUT_S), join)
+                    .await;
             let r = match r {
                 Ok(r) => r.map_err(|e| match e {
                     cyw43::JoinError::NetworkNotFound => 1000,
@@ -596,7 +634,9 @@ async fn run(pwr: Pwr, spi: PioSpi, creds: Option<Creds>) {
                     // deadline, as the join's has: one that never came would
                     // stop the join loop for good.
                     let add = control.add_multicast_address(MDNS_MAC);
-                    match embassy_time::with_timeout(embassy_time::Duration::from_secs(2), add).await {
+                    match embassy_time::with_timeout(embassy_time::Duration::from_secs(2), add)
+                        .await
+                    {
                         Ok(Ok(_)) => {}
                         Ok(Err(e)) => rprintln!("[wifi] mDNS multicast filter: {:?}", e),
                         Err(_) => rprintln!("[wifi] mDNS multicast filter: no reply"),
@@ -614,7 +654,9 @@ async fn run(pwr: Pwr, spi: PioSpi, creds: Option<Creds>) {
                     // retries.
                     if e != 1002 {
                         let leave = control.leave();
-                        let _ = embassy_time::with_timeout(embassy_time::Duration::from_secs(2), leave).await;
+                        let _ =
+                            embassy_time::with_timeout(embassy_time::Duration::from_secs(2), leave)
+                                .await;
                     }
                     io::wr(io::NET_JOIN_FAILS, io::rd(io::NET_JOIN_FAILS) + 1);
                     // 1000 not found, 1001 authentication, 1002 timed out,
@@ -643,14 +685,24 @@ async fn run(pwr: Pwr, spi: PioSpi, creds: Option<Creds>) {
                 if STALLED.swap(false, Ordering::Relaxed) {
                     break;
                 }
-                down_s = if LINK_UP.load(Ordering::Relaxed) { 0 } else { down_s + 1 };
+                down_s = if LINK_UP.load(Ordering::Relaxed) {
+                    0
+                } else {
+                    down_s + 1
+                };
             }
             REJOINS.fetch_add(1, Ordering::Relaxed);
             io::wr(io::NET_REJOINS, REJOINS.load(Ordering::Relaxed));
             if down_s < LINK_DOWN_REJOIN_S {
-                rprintln!("[wifi] link up but nothing received for {} s; joining again", TRAFFIC_STALL_S);
+                rprintln!(
+                    "[wifi] link up but nothing received for {} s; joining again",
+                    TRAFFIC_STALL_S
+                );
             } else {
-                rprintln!("[wifi] link down for {} s; joining again", LINK_DOWN_REJOIN_S);
+                rprintln!(
+                    "[wifi] link down for {} s; joining again",
+                    LINK_DOWN_REJOIN_S
+                );
             }
             // the driver keeps reporting the link up through `leave` (it
             // changes the link state on the chip's events only): Linux
@@ -678,7 +730,11 @@ pub fn driver(
     let [pwr, dio, cs, clk] = radio_pins.0;
     let spi = PioSpi::new(pio0, resets, sys_hz, dio, clk, cs);
     pins::output(pwr, false);
-    Radio { pwr: pins::Out(pwr), spi, creds }
+    Radio {
+        pwr: pins::Out(pwr),
+        spi,
+        creds,
+    }
 }
 
 /// The radio, set up but not running: what its driver future starts from.
@@ -750,7 +806,14 @@ fn cold_learn_lease(f: &[u8], lease: &mut ([u8; 4], [u8; 4])) {
         let (a, g) = l;
         rprintln!(
             "[wifi] keepalive: eth0 {}.{}.{}.{}, gateway {}.{}.{}.{}",
-            a[0], a[1], a[2], a[3], g[0], g[1], g[2], g[3]
+            a[0],
+            a[1],
+            a[2],
+            a[3],
+            g[0],
+            g[1],
+            g[2],
+            g[3]
         );
     }
 }
@@ -801,7 +864,6 @@ fn dhcp_ack(f: &[u8]) -> Option<([u8; 4], [u8; 4])> {
 }
 
 // ------------------------------------------------------------------ Linux's link (shared with core0)
-
 
 pub const RADIO_STARTING: u32 = 0;
 pub const RADIO_UP: u32 = 1;
@@ -911,8 +973,15 @@ impl<F: Future<Output = ()>> RadioService<F> {
     /// for ever.
     #[inline(always)]
     fn set_rx_room(&self) {
-        let queued = RX_READ.load(Ordering::Relaxed).wrapping_sub(self.rx_taken).min(RX_CHANNEL_SLOTS);
-        let room = if self.rx_unknown { RX_CHANNEL_SLOTS } else { RX_CHANNEL_SLOTS - queued };
+        let queued = RX_READ
+            .load(Ordering::Relaxed)
+            .wrapping_sub(self.rx_taken)
+            .min(RX_CHANNEL_SLOTS);
+        let room = if self.rx_unknown {
+            RX_CHANNEL_SLOTS
+        } else {
+            RX_CHANNEL_SLOTS - queued
+        };
         RX_ROOM.store(room, Ordering::Relaxed);
     }
 
@@ -935,7 +1004,9 @@ impl<F: Future<Output = ()>> RadioService<F> {
     /// radio's MAC and Linux's address. It counts as Linux sending.
     #[inline(never)]
     fn cold_keepalive(&mut self, d: &mut cyw43::NetDriver<'static>, cx: &mut Context<'_>) {
-        let HardwareAddress::Ethernet(mac) = d.hardware_address() else { return };
+        let HardwareAddress::Ethernet(mac) = d.hardware_address() else {
+            return;
+        };
         let Some(tx) = d.transmit(cx) else { return };
         let (ip, gw) = self.lease;
         tx.consume(60, |f| {
@@ -1044,7 +1115,14 @@ impl<F: Future<Output = ()>> RadioService<F> {
                     }
                     // DHCP to the client port (IPv4 without options, UDP
                     // 67 to 68): learn the lease for the keepalive
-                    if b.len() > 42 && b[12] == 8 && b[13] == 0 && b[14] == 0x45 && b[23] == 17 && b[35] == 67 && b[37] == 68 {
+                    if b.len() > 42
+                        && b[12] == 8
+                        && b[13] == 0
+                        && b[14] == 0x45
+                        && b[23] == 17
+                        && b[35] == 67
+                        && b[37] == 68
+                    {
                         cold_learn_lease(b, lease);
                     }
                     let n = b.len().min(slot.len());
@@ -1080,10 +1158,14 @@ impl<F: Future<Output = ()>> RadioService<F> {
         } else if !up {
             // a link that is down is the control task's to handle
             self.unanswered_since = 0;
-        } else if self.unanswered_since != 0 && io::now_us() - self.unanswered_since > self.stall_us {
+        } else if self.unanswered_since != 0 && io::now_us() - self.unanswered_since > self.stall_us
+        {
             self.unanswered_since = 0;
             STALLED.store(true, Ordering::Relaxed);
-        } else if self.lease.0 != [0; 4] && self.lease.1 != [0; 4] && io::now_us() >= self.next_keepalive {
+        } else if self.lease.0 != [0; 4]
+            && self.lease.1 != [0; 4]
+            && io::now_us() >= self.next_keepalive
+        {
             self.cold_keepalive(d, &mut cx);
         }
         if got {

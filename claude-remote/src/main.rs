@@ -88,7 +88,10 @@ fn handle(ctx: &tools::Ctx, req: &Value, out: &mut Vec<u8>) {
         "initialize" => {
             let mut r = Vec::new();
             r.extend_from_slice(b"{\"protocolVersion\":");
-            json::write_str(params.str("protocolVersion").unwrap_or("2024-11-05"), &mut r);
+            json::write_str(
+                params.str("protocolVersion").unwrap_or("2024-11-05"),
+                &mut r,
+            );
             r.extend_from_slice(b",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"claude-guest-mcp\",\"version\":\"0.2\"},\"instructions\":");
             json::write_str(
                 &alloc::format!(
@@ -121,13 +124,22 @@ fn handle(ctx: &tools::Ctx, req: &Value, out: &mut Vec<u8>) {
                     let mut r = Vec::new();
                     r.extend_from_slice(b"{\"content\":[{\"type\":\"text\",\"text\":");
                     json::write_str(&text, &mut r);
-                    r.extend_from_slice(if is_err { b"}],\"isError\":true}" } else { b"}]}" });
+                    r.extend_from_slice(if is_err {
+                        b"}],\"isError\":true}"
+                    } else {
+                        b"}]}"
+                    });
                     reply_raw(out, &id, &r);
                 }
             }
         }
         _ if matches!(id, Value::Null) => {} // a notification
-        _ => error(out, &id, -32601, &alloc::format!("method not found: {method}")),
+        _ => error(
+            out,
+            &id,
+            -32601,
+            &alloc::format!("method not found: {method}"),
+        ),
     }
 }
 
@@ -151,7 +163,8 @@ extern "C" fn start(sp: *const usize) -> ! {
         sys::getcwd().unwrap_or_else(|_| b"/".to_vec())
     };
     let raw = String::from_utf8_lossy(&raw).into_owned();
-    let cwd = String::from_utf8_lossy(&sys::getcwd().unwrap_or_else(|_| b"/".to_vec())).into_owned();
+    let cwd =
+        String::from_utf8_lossy(&sys::getcwd().unwrap_or_else(|_| b"/".to_vec())).into_owned();
     root.push_str(&tools::resolve(&cwd, Some(&raw)));
     let ctx = tools::Ctx { root, envp };
 

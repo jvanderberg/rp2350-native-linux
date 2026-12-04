@@ -82,15 +82,17 @@ impl Write for Stream {
 }
 
 pub enum Msg {
-    /// a new connection, with its serial number and display number
-    Accept(u64, Stream, u32),
+    /// a new connection, with its serial number
+    Accept(u64, Stream),
     Data(u64, Vec<u8>),
     Closed(u64),
     /// a line of the control language (stdin)
     Cmd(String),
     /// a signal (`glass::signals`)
+    #[cfg(target_os = "linux")]
     Signal(i32),
     /// an input device's event: type, code, value (`input`)
+    #[cfg(target_os = "linux")]
     Input(u16, u16, i32),
 }
 
@@ -104,11 +106,17 @@ static SERIAL: AtomicUsize = AtomicUsize::new(1);
 /// pool whole (to start, grow or come back from swap). These threads only
 /// read and pass messages on.
 pub fn spawn<F: FnOnce() + Send + 'static>(f: F) {
-    thread::Builder::new().stack_size(16 * 1024).spawn(f).expect("can't start a thread");
+    thread::Builder::new()
+        .stack_size(16 * 1024)
+        .spawn(f)
+        .expect("can't start a thread");
 }
 
-fn accepted(s: Stream, n: u32, notify: &Notify) {
-    notify(Msg::Accept(SERIAL.fetch_add(1, Ordering::Relaxed) as u64, s, n));
+fn accepted(s: Stream, notify: &Notify) {
+    notify(Msg::Accept(
+        SERIAL.fetch_add(1, Ordering::Relaxed) as u64,
+        s,
+    ));
 }
 
 /// The local socket of display n.
@@ -129,14 +137,17 @@ fn listen_local(n: u32, notify: &Notify) -> io::Result<String> {
         }
         let path = socket_path(n);
         if UnixStream::connect(&path).is_ok() {
-            return Err(io::Error::new(io::ErrorKind::AddrInUse, format!("display :{n} is in use ({path})")));
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("display :{n} is in use ({path})"),
+            ));
         }
         let _ = std::fs::remove_file(&path);
         let l = UnixListener::bind(&path)?;
         let nt = notify.clone();
         spawn(move || {
             for s in l.incoming().flatten() {
-                accepted(Stream::Unix(s), n, &nt);
+                accepted(Stream::Unix(s), &nt);
             }
         });
         Ok(path)
@@ -153,7 +164,7 @@ fn listen_tcp(n: u32, addr: &str, notify: &Notify) -> io::Result<String> {
     spawn(move || {
         for s in l.incoming().flatten() {
             let _ = s.set_nodelay(true);
-            accepted(Stream::Tcp(s), n, &nt);
+            accepted(Stream::Tcp(s), &nt);
         }
     });
     Ok(format!("{}:{}", addr, 6000 + n))
@@ -193,19 +204,17 @@ fn wake() -> [libc::c_int; 2] {
 }
 
 /// Hold the clients' requests, or let them go on.
+#[cfg(target_os = "linux")]
 pub fn hold(on: bool) {
     HELD.store(on, std::sync::atomic::Ordering::SeqCst);
-    #[cfg(target_os = "linux")]
-    {
-        let [r, w] = wake();
-        let mut b = [0u8; 16];
-        // SAFETY: reads into and writes from local bytes, on our pipe.
-        unsafe {
-            if on {
-                while libc::read(r, b.as_mut_ptr() as *mut libc::c_void, b.len()) > 0 {}
-            } else {
-                libc::write(w, b.as_ptr() as *const libc::c_void, 1);
-            }
+    let [r, w] = wake();
+    let mut b = [0u8; 16];
+    // SAFETY: reads into and writes from local bytes, on our pipe.
+    unsafe {
+        if on {
+            while libc::read(r, b.as_mut_ptr() as *mut libc::c_void, b.len()) > 0 {}
+        } else {
+            libc::write(w, b.as_ptr() as *const libc::c_void, 1);
         }
     }
 }
@@ -217,8 +226,16 @@ fn unheld(_fd: i32) -> bool {
         #[cfg(target_os = "linux")]
         {
             let mut p = [
-                libc::pollfd { fd: _fd, events: libc::POLLRDHUP, revents: 0 },
-                libc::pollfd { fd: wake()[0], events: libc::POLLIN, revents: 0 },
+                libc::pollfd {
+                    fd: _fd,
+                    events: libc::POLLRDHUP,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake()[0],
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
             ];
             // SAFETY: two pollfds.
             unsafe { libc::poll(p.as_mut_ptr(), 2, -1) };

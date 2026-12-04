@@ -64,7 +64,12 @@ const DMA_SNIFF_CTRL: usize = DMA + 0x454;
 const DMA_SNIFF_DATA: usize = DMA + 0x458;
 /// CTRL: enable, bytes, chained to itself (no chain), no interrupt.
 const fn dma_ctrl(ch: usize, treq: u32, incr_read: bool, incr_write: bool, sniff: bool) -> u32 {
-    1 | (incr_read as u32) << 4 | (incr_write as u32) << 6 | (ch as u32) << 13 | treq << 17 | 1 << 23 | (sniff as u32) << 25
+    1 | (incr_read as u32) << 4
+        | (incr_write as u32) << 6
+        | (ch as u32) << 13
+        | treq << 17
+        | 1 << 23
+        | (sniff as u32) << 25
 }
 const DMA_BUSY: u32 = 1 << 26;
 /// SNIFF_CTRL: on, for `ch`, CRC-16-CCITT (the SD card's).
@@ -125,15 +130,39 @@ impl BoardSd {
         let [miso, cs, sck, mosi] = p.0;
         let block = pins::spi_block(sck);
         let base = if block == 0 { SPI0_BASE } else { SPI1_BASE };
-        resets.reset().modify(|_, w| if block == 0 { w.spi0().set_bit() } else { w.spi1().set_bit() });
-        resets.reset().modify(|_, w| if block == 0 { w.spi0().clear_bit() } else { w.spi1().clear_bit() });
-        while !(if block == 0 { resets.reset_done().read().spi0().bit() } else { resets.reset_done().read().spi1().bit() }) {}
+        resets.reset().modify(|_, w| {
+            if block == 0 {
+                w.spi0().set_bit()
+            } else {
+                w.spi1().set_bit()
+            }
+        });
+        resets.reset().modify(|_, w| {
+            if block == 0 {
+                w.spi0().clear_bit()
+            } else {
+                w.spi1().clear_bit()
+            }
+        });
+        while !(if block == 0 {
+            resets.reset_done().read().spi0().bit()
+        } else {
+            resets.reset_done().read().spi1().bit()
+        }) {}
         // SAFETY: core 0, before core 1 runs; read only from then on.
         unsafe {
             SSPDR = (base + SSPDR_OFF) as *mut u32;
             SSPSR = (base + SSPSR_OFF) as *const u32;
         }
-        let mut b = BoardSd { base, cs, peri_hz, actual_hz: 0, rd_filled: rd(BLK_RD_FILLED), rd_crc: 0, block: usize::from(block) };
+        let mut b = BoardSd {
+            base,
+            cs,
+            peri_hz,
+            actual_hz: 0,
+            rd_filled: rd(BLK_RD_FILLED),
+            rd_crc: 0,
+            block: usize::from(block),
+        };
         // the DMA block, for data blocks (out of reset only: the display
         // may already be using it)
         resets.reset().modify(|_, w| w.dma().clear_bit());
@@ -190,7 +219,10 @@ impl BoardSd {
         }
 
         wr(self.base + SSPCPSR, u32::from(prescale));
-        wr(self.base + SSPCR0, (rd(self.base + SSPCR0) & !(0xff << CR0_SCR_LSB)) | u32::from(postdiv) << CR0_SCR_LSB);
+        wr(
+            self.base + SSPCR0,
+            (rd(self.base + SSPCR0) & !(0xff << CR0_SCR_LSB)) | u32::from(postdiv) << CR0_SCR_LSB,
+        );
 
         // Return the frequency we were able to achieve
         freq_in / (prescale as u32 * (1 + postdiv as u32))
@@ -228,7 +260,14 @@ impl BoardSd {
     /// with the CPUs: SRAM, or (read only) PSRAM through the XIP cache.
     /// `seed`: the sniffer's CRC starts again (else it runs on from the
     /// last transfer, for a block sent in pieces).
-    fn dma_block(&self, tx: Option<*const u8>, rx: Option<*mut u8>, n: usize, sniff_tx: bool, seed: bool) -> u16 {
+    fn dma_block(
+        &self,
+        tx: Option<*const u8>,
+        rx: Option<*mut u8>,
+        n: usize,
+        sniff_tx: bool,
+        seed: bool,
+    ) -> u16 {
         // SAFETY: the SPI's data and status registers, the DMA's TX_CH and
         // RX_CH and the sniffer (ours); the buffers are the caller's.
         unsafe {
@@ -239,7 +278,10 @@ impl BoardSd {
             if seed {
                 wr(DMA_SNIFF_DATA, 0);
             }
-            wr(DMA_SNIFF_CTRL, sniff_ctrl(if sniff_tx { TX_CH } else { RX_CH }));
+            wr(
+                DMA_SNIFF_CTRL,
+                sniff_ctrl(if sniff_tx { TX_CH } else { RX_CH }),
+            );
             let sink = core::ptr::addr_of_mut!(SINK);
             wr(dma_ch(RX_CH, CH_READ_ADDR), dr as u32);
             wr(dma_ch(RX_CH, CH_WRITE_ADDR), rx.unwrap_or(sink) as u32);
@@ -249,10 +291,30 @@ impl BoardSd {
             wr(dma_ch(TX_CH, CH_TRANS_COUNT), n as u32);
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             // RX first, so nothing the SPI receives is missed
-            wr(dma_ch(RX_CH, CH_CTRL_TRIG), dma_ctrl(RX_CH, DREQ_SPI_RX[self.block], false, rx.is_some(), !sniff_tx));
-            wr(dma_ch(TX_CH, CH_CTRL_TRIG), dma_ctrl(TX_CH, DREQ_SPI_TX[self.block], tx.is_some(), false, sniff_tx));
+            wr(
+                dma_ch(RX_CH, CH_CTRL_TRIG),
+                dma_ctrl(
+                    RX_CH,
+                    DREQ_SPI_RX[self.block],
+                    false,
+                    rx.is_some(),
+                    !sniff_tx,
+                ),
+            );
+            wr(
+                dma_ch(TX_CH, CH_CTRL_TRIG),
+                dma_ctrl(
+                    TX_CH,
+                    DREQ_SPI_TX[self.block],
+                    tx.is_some(),
+                    false,
+                    sniff_tx,
+                ),
+            );
             let t0 = io::now_us();
-            while rd(dma_ch(RX_CH, CH_CTRL_TRIG)) & DMA_BUSY != 0 || rd(dma_ch(TX_CH, CH_CTRL_TRIG)) & DMA_BUSY != 0 {
+            while rd(dma_ch(RX_CH, CH_CTRL_TRIG)) & DMA_BUSY != 0
+                || rd(dma_ch(TX_CH, CH_CTRL_TRIG)) & DMA_BUSY != 0
+            {
                 if io::now_us() - t0 > BLOCK_TIMEOUT_US {
                     wr(DMA_CHAN_ABORT, 1 << TX_CH | 1 << RX_CH);
                     while rd(DMA_CHAN_ABORT) & (1 << TX_CH | 1 << RX_CH) != 0 {}
@@ -272,7 +334,9 @@ impl BoardSd {
     /// A data block of a request from Linux, which takes read blocks
     /// through the slots
     fn slot_block(&self, buf: &[u8]) -> bool {
-        buf.len() == RD_SLOT_LEN && (RAM_START..RAM_END).contains(&(buf.as_ptr() as u32)) && rd(BLK_RD_ON) == 1
+        buf.len() == RD_SLOT_LEN
+            && (RAM_START..RAM_END).contains(&(buf.as_ptr() as u32))
+            && rd(BLK_RD_ON) == 1
     }
 }
 
@@ -286,7 +350,11 @@ impl sdcard::SdBus for BoardSd {
     fn transfer(&mut self, buf: &mut [u8]) {
         let p = buf.as_mut_ptr();
         // SAFETY: `i` < buf.len(); a byte is read before it is overwritten.
-        Self::run(buf.len(), |i| unsafe { p.add(i).read() }, |i, b| unsafe { p.add(i).write(b) });
+        Self::run(
+            buf.len(),
+            |i| unsafe { p.add(i).read() },
+            |i, b| unsafe { p.add(i).write(b) },
+        );
     }
     fn send(&mut self, tx: &[u8]) {
         let t0 = xfer_start(tx.len());
@@ -377,7 +445,10 @@ fn xfer_start(n: usize) -> u64 {
 #[inline(always)]
 fn xfer_end(t0: u64) {
     if t0 != 0 {
-        wr(DBG_SD_XFER_US, rd(DBG_SD_XFER_US).wrapping_add((io::now_us() - t0) as u32));
+        wr(
+            DBG_SD_XFER_US,
+            rd(DBG_SD_XFER_US).wrapping_add((io::now_us() - t0) as u32),
+        );
     }
 }
 
@@ -408,7 +479,11 @@ impl SdService {
     pub fn new(bus: BoardSd) -> Self {
         let mut card = SdCard::new(bus, sdcard::HIGH_HZ);
         card.start();
-        let mut s = SdService { card, media_gen: 0, bad_requests: 0 };
+        let mut s = SdService {
+            card,
+            media_gen: 0,
+            bad_requests: 0,
+        };
         s.publish();
         s
     }
@@ -435,7 +510,10 @@ impl SdService {
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             let t0 = io::now_us();
             let ok = self.request();
-            wr(BLK_BUSY_US, rd(BLK_BUSY_US).wrapping_add((io::now_us() - t0) as u32));
+            wr(
+                BLK_BUSY_US,
+                rd(BLK_BUSY_US).wrapping_add((io::now_us() - t0) as u32),
+            );
             wr(BLK_STATUS, u32::from(!ok));
             let st = &self.card.stats;
             wr(BLK_READS, st.reads);
@@ -480,7 +558,11 @@ impl SdService {
         for (i, s) in segs.iter_mut().enumerate().take(nseg) {
             let a = rd(BLK_SEGS + 8 * i);
             let l = rd(BLK_SEGS + 8 * i + 4);
-            if a < RAM_START || l == 0 || !l.is_multiple_of(512) || a.checked_add(l).is_none_or(|e| e > RAM_END) {
+            if a < RAM_START
+                || l == 0
+                || !l.is_multiple_of(512)
+                || a.checked_add(l).is_none_or(|e| e > RAM_END)
+            {
                 self.bad_requests += 1;
                 return false;
             }

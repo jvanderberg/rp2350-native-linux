@@ -34,44 +34,116 @@ pub const PC_RESET: u16 = 1 << 4;
 pub const PC_BITS: u16 = 0x1f;
 
 pub fn get_descriptor(kind: u8, index: u8, length: u16) -> Setup {
-    Setup { request_type: 0x80, request: 6, value: u16::from(kind) << 8 | u16::from(index), index: 0, length }
+    Setup {
+        request_type: 0x80,
+        request: 6,
+        value: u16::from(kind) << 8 | u16::from(index),
+        index: 0,
+        length,
+    }
 }
 pub fn set_address(addr: u8) -> Setup {
-    Setup { request_type: 0x00, request: 5, value: u16::from(addr), index: 0, length: 0 }
+    Setup {
+        request_type: 0x00,
+        request: 5,
+        value: u16::from(addr),
+        index: 0,
+        length: 0,
+    }
 }
 pub fn set_configuration(value: u8) -> Setup {
-    Setup { request_type: 0x00, request: 9, value: u16::from(value), index: 0, length: 0 }
+    Setup {
+        request_type: 0x00,
+        request: 9,
+        value: u16::from(value),
+        index: 0,
+        length: 0,
+    }
 }
 pub fn hub_descriptor(length: u16) -> Setup {
-    Setup { request_type: 0xa0, request: 6, value: u16::from(DT_HUB) << 8, index: 0, length }
+    Setup {
+        request_type: 0xa0,
+        request: 6,
+        value: u16::from(DT_HUB) << 8,
+        index: 0,
+        length,
+    }
 }
 pub fn port_status(port: u8) -> Setup {
-    Setup { request_type: 0xa3, request: 0, value: 0, index: u16::from(port), length: 4 }
+    Setup {
+        request_type: 0xa3,
+        request: 0,
+        value: 0,
+        index: u16::from(port),
+        length: 4,
+    }
 }
 pub fn set_port_feature(port: u8, feature: u16) -> Setup {
-    Setup { request_type: 0x23, request: 3, value: feature, index: u16::from(port), length: 0 }
+    Setup {
+        request_type: 0x23,
+        request: 3,
+        value: feature,
+        index: u16::from(port),
+        length: 0,
+    }
 }
 pub fn clear_port_feature(port: u8, feature: u16) -> Setup {
-    Setup { request_type: 0x23, request: 1, value: feature, index: u16::from(port), length: 0 }
+    Setup {
+        request_type: 0x23,
+        request: 1,
+        value: feature,
+        index: u16::from(port),
+        length: 0,
+    }
 }
 pub fn clear_hub_feature(feature: u16) -> Setup {
-    Setup { request_type: 0x20, request: 1, value: feature, index: 0, length: 0 }
+    Setup {
+        request_type: 0x20,
+        request: 1,
+        value: feature,
+        index: 0,
+        length: 0,
+    }
 }
 /// HID SET_PROTOCOL: 0 is the boot protocol.
 pub fn set_protocol(iface: u8, protocol: u16) -> Setup {
-    Setup { request_type: 0x21, request: 0x0b, value: protocol, index: u16::from(iface), length: 0 }
+    Setup {
+        request_type: 0x21,
+        request: 0x0b,
+        value: protocol,
+        index: u16::from(iface),
+        length: 0,
+    }
 }
 /// GET_DESCRIPTOR of an interface's HID report descriptor.
 pub fn report_descriptor(iface: u8, length: u16) -> Setup {
-    Setup { request_type: 0x81, request: 6, value: u16::from(DT_REPORT) << 8, index: u16::from(iface), length }
+    Setup {
+        request_type: 0x81,
+        request: 6,
+        value: u16::from(DT_REPORT) << 8,
+        index: u16::from(iface),
+        length,
+    }
 }
 /// HID SET_IDLE: 0 reports only on change.
 pub fn set_idle(iface: u8) -> Setup {
-    Setup { request_type: 0x21, request: 0x0a, value: 0, index: u16::from(iface), length: 0 }
+    Setup {
+        request_type: 0x21,
+        request: 0x0a,
+        value: 0,
+        index: u16::from(iface),
+        length: 0,
+    }
 }
 /// HID SET_REPORT, output report 0: the keyboard's LEDs.
 pub fn set_leds(iface: u8) -> Setup {
-    Setup { request_type: 0x21, request: 0x09, value: 0x0200, index: u16::from(iface), length: 1 }
+    Setup {
+        request_type: 0x21,
+        request: 0x09,
+        value: 0x0200,
+        index: u16::from(iface),
+        length: 1,
+    }
 }
 
 /// An interrupt IN endpoint.
@@ -97,7 +169,10 @@ pub enum Function {
     Hub(IntIn),
     /// A boot keyboard, a boot mouse, or both (a wireless receiver for a
     /// keyboard and a mouse is one device with an interface for each).
-    Hid { kbd: Option<Iface>, mouse: Option<Iface> },
+    Hid {
+        kbd: Option<Iface>,
+        mouse: Option<Iface>,
+    },
     None,
 }
 
@@ -140,13 +215,29 @@ pub fn parse_config(c: &[u8]) -> Option<(u8, Function)> {
             }
             DT_ENDPOINT if len >= 7 => {
                 let (addr, attr) = (d[2], d[3]);
-                let ep = IntIn { ep: addr & 0x0f, mps: u16::from_le_bytes([d[4], d[5]]) & 0x7ff, interval: d[6] };
+                let ep = IntIn {
+                    ep: addr & 0x0f,
+                    mps: u16::from_le_bytes([d[4], d[5]]) & 0x7ff,
+                    interval: d[6],
+                };
                 let int_in = addr & 0x80 != 0 && attr & 3 == 3;
                 match cur {
                     _ if !int_in => {}
                     Some((_, Some(0), _)) => return Some((value, Function::Hub(ep))),
-                    Some((iface, Some(1), report_len)) if kbd.is_none() => kbd = Some(Iface { iface, ep, report_len }),
-                    Some((iface, Some(2), report_len)) if mouse.is_none() => mouse = Some(Iface { iface, ep, report_len }),
+                    Some((iface, Some(1), report_len)) if kbd.is_none() => {
+                        kbd = Some(Iface {
+                            iface,
+                            ep,
+                            report_len,
+                        })
+                    }
+                    Some((iface, Some(2), report_len)) if mouse.is_none() => {
+                        mouse = Some(Iface {
+                            iface,
+                            ep,
+                            report_len,
+                        })
+                    }
                     _ => {}
                 }
                 // one endpoint an interface
@@ -208,24 +299,85 @@ pub mod tests {
         c
     };
 
-    const KBD: Iface = Iface { iface: 0, ep: IntIn { ep: 1, mps: 8, interval: 10 }, report_len: 65 };
+    const KBD: Iface = Iface {
+        iface: 0,
+        ep: IntIn {
+            ep: 1,
+            mps: 8,
+            interval: 10,
+        },
+        report_len: 65,
+    };
 
     #[test]
     fn keyboard() {
-        assert_eq!(parse_config(&KEYBOARD_CONFIG), Some((1, Function::Hid { kbd: Some(KBD), mouse: None })));
+        assert_eq!(
+            parse_config(&KEYBOARD_CONFIG),
+            Some((
+                1,
+                Function::Hid {
+                    kbd: Some(KBD),
+                    mouse: None
+                }
+            ))
+        );
     }
 
     #[test]
     fn mouse_and_combo() {
-        let mouse = Iface { iface: 0, ep: IntIn { ep: 1, mps: 4, interval: 10 }, report_len: 65 };
-        assert_eq!(parse_config(&MOUSE_CONFIG), Some((1, Function::Hid { kbd: None, mouse: Some(mouse) })));
-        let mouse = Iface { iface: 1, ep: IntIn { ep: 2, mps: 4, interval: 10 }, report_len: 52 };
-        assert_eq!(parse_config(&COMBO_CONFIG), Some((1, Function::Hid { kbd: Some(KBD), mouse: Some(mouse) })));
+        let mouse = Iface {
+            iface: 0,
+            ep: IntIn {
+                ep: 1,
+                mps: 4,
+                interval: 10,
+            },
+            report_len: 65,
+        };
+        assert_eq!(
+            parse_config(&MOUSE_CONFIG),
+            Some((
+                1,
+                Function::Hid {
+                    kbd: None,
+                    mouse: Some(mouse)
+                }
+            ))
+        );
+        let mouse = Iface {
+            iface: 1,
+            ep: IntIn {
+                ep: 2,
+                mps: 4,
+                interval: 10,
+            },
+            report_len: 52,
+        };
+        assert_eq!(
+            parse_config(&COMBO_CONFIG),
+            Some((
+                1,
+                Function::Hid {
+                    kbd: Some(KBD),
+                    mouse: Some(mouse)
+                }
+            ))
+        );
     }
 
     #[test]
     fn hub() {
-        assert_eq!(parse_config(&HUB_CONFIG), Some((1, Function::Hub(IntIn { ep: 1, mps: 1, interval: 12 }))));
+        assert_eq!(
+            parse_config(&HUB_CONFIG),
+            Some((
+                1,
+                Function::Hub(IntIn {
+                    ep: 1,
+                    mps: 1,
+                    interval: 12
+                })
+            ))
+        );
     }
 
     #[test]

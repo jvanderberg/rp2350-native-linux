@@ -59,7 +59,11 @@ fn pad(pin: u8) -> usize {
 
 /// How many GPIOs the chip has: 48 (RP2350B) or 30 (RP2350A).
 pub fn count() -> u8 {
-    if rd(SYSINFO_PACKAGE_SEL) & 1 == 1 { 30 } else { 48 }
+    if rd(SYSINFO_PACKAGE_SEL) & 1 == 1 {
+        30
+    } else {
+        48
+    }
 }
 
 pub fn chip_name() -> &'static str {
@@ -112,7 +116,11 @@ pub fn set_pad(pin: u8, drive: u32, fast: bool, schmitt: bool) {
 }
 
 fn bank(pin: u8) -> (usize, u32) {
-    if pin < 32 { (0, 1 << pin) } else { (HI, 1 << (pin - 32)) }
+    if pin < 32 {
+        (0, 1 << pin)
+    } else {
+        (HI, 1 << (pin - 32))
+    }
 }
 
 /// An SIO output, driven to `high` before its output is enabled.

@@ -26,12 +26,16 @@ const BTN_MIDDLE: u16 = 0x112;
 
 /// A thread for each input device, sending its events.
 pub fn start(notify: Notify) {
-    let Ok(dir) = std::fs::read_dir("/dev/input") else { return };
+    let Ok(dir) = std::fs::read_dir("/dev/input") else {
+        return;
+    };
     for e in dir.flatten() {
         if !e.file_name().to_string_lossy().starts_with("event") {
             continue;
         }
-        let Ok(mut f) = std::fs::File::open(e.path()) else { continue };
+        let Ok(mut f) = std::fs::File::open(e.path()) else {
+            continue;
+        };
         let notify = notify.clone();
         crate::net::spawn(move || {
             // struct input_event on 32-bit Linux: seconds and microseconds
@@ -71,17 +75,31 @@ pub struct State {
 impl State {
     fn mods(&self) -> u16 {
         let any = |k: [bool; 2]| k[0] || k[1];
-        (any(self.shift) as u16) | (self.caps as u16) << 1 | (any(self.ctrl) as u16) << 2 | (any(self.alt) as u16) << 3 | (any(self.sup) as u16) << 6
+        (any(self.shift) as u16)
+            | (self.caps as u16) << 1
+            | (any(self.ctrl) as u16) << 2
+            | (any(self.alt) as u16) << 3
+            | (any(self.sup) as u16) << 6
     }
 
     /// Nothing held (the display taken again: keys let go elsewhere).
     pub fn reset(&mut self) {
         let caps = self.caps;
-        *self = State { caps, ..State::default() };
+        *self = State {
+            caps,
+            ..State::default()
+        };
     }
 
     /// One event; returns the console to show, for Alt-Fn.
-    pub fn event(&mut self, srv: &mut Server, glass: &mut crate::glass::Glass, ty: u16, code: u16, value: i32) -> Option<u32> {
+    pub fn event(
+        &mut self,
+        srv: &mut Server,
+        glass: &mut crate::glass::Glass,
+        ty: u16,
+        code: u16,
+        value: i32,
+    ) -> Option<u32> {
         match (ty, code) {
             (EV_REL, REL_X) => self.dx += value,
             (EV_REL, REL_Y) => self.dy += value,

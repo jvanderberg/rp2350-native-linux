@@ -53,11 +53,17 @@ pub trait Keys {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     /// `scan`: its ports not looked at yet (`serve` does, once).
-    Hub { ports: u8, scan: bool },
+    Hub {
+        ports: u8,
+        scan: bool,
+    },
     /// A keyboard (`kbd`: its interface and the LEDs it shows), a mouse
     /// (`mouse`: its pipe, and its reports' layout in report protocol;
     /// None: boot protocol), or both.
-    Hid { kbd: Option<(u8, u8)>, mouse: Option<(u8, Option<hid::Mouse>)> },
+    Hid {
+        kbd: Option<(u8, u8)>,
+        mouse: Option<(u8, Option<hid::Mouse>)>,
+    },
     Other,
 }
 
@@ -86,17 +92,29 @@ impl Default for Host {
 
 impl Host {
     pub const fn new() -> Host {
-        Host { devs: [None; MAX_DEVICES], root: Speed::Full, passes: 0 }
+        Host {
+            devs: [None; MAX_DEVICES],
+            root: Speed::Full,
+            passes: 0,
+        }
     }
 
     /// Keyboards attached now.
     pub fn keyboards(&self) -> usize {
-        self.devs.iter().flatten().filter(|d| matches!(d.kind, Kind::Hid { kbd: Some(_), .. })).count()
+        self.devs
+            .iter()
+            .flatten()
+            .filter(|d| matches!(d.kind, Kind::Hid { kbd: Some(_), .. }))
+            .count()
     }
 
     /// Mice attached now.
     pub fn mice(&self) -> usize {
-        self.devs.iter().flatten().filter(|d| matches!(d.kind, Kind::Hid { mouse: Some(_), .. })).count()
+        self.devs
+            .iter()
+            .flatten()
+            .filter(|d| matches!(d.kind, Kind::Hid { mouse: Some(_), .. }))
+            .count()
     }
 
     /// Runs for ever: waits for a device on the root port, enumerates it
@@ -109,7 +127,9 @@ impl Host {
             }
             // the connection settles (USB 2.0 7.1.7.3: 100 ms), then a reset
             bus.delay_ms(100).await;
-            let Some(speed) = bus.reset_root().await else { continue };
+            let Some(speed) = bus.reset_root().await else {
+                continue;
+            };
             self.root = speed;
             let _ = self.attach(bus, keys, None, speed).await;
             while bus.root().is_some() {
@@ -131,7 +151,13 @@ impl Host {
         // reboot) may report a keyboard already on a port as connected but
         // never as a change, as Linux's hub_activate allows for.
         for i in 0..MAX_DEVICES {
-            let Some(Device { kind: Kind::Hub { ports, scan: true }, .. }) = self.devs[i] else { continue };
+            let Some(Device {
+                kind: Kind::Hub { ports, scan: true },
+                ..
+            }) = self.devs[i]
+            else {
+                continue;
+            };
             self.set_kind(i, Kind::Hub { ports, scan: false });
             for port in 1..=ports {
                 self.port_changed(bus, keys, i, port, true).await;
@@ -143,7 +169,13 @@ impl Host {
         if self.passes >= PORT_POLL_PASSES {
             self.passes = 0;
             for i in 0..MAX_DEVICES {
-                let Some(Device { kind: Kind::Hub { ports, .. }, .. }) = self.devs[i] else { continue };
+                let Some(Device {
+                    kind: Kind::Hub { ports, .. },
+                    ..
+                }) = self.devs[i]
+                else {
+                    continue;
+                };
                 for port in 1..=ports {
                     self.port_changed(bus, keys, i, port, false).await;
                 }
@@ -152,7 +184,10 @@ impl Host {
         for i in 0..MAX_DEVICES {
             let Some(d) = self.devs[i] else { continue };
             let mut buf = [0u8; 64];
-            if let Kind::Hid { mouse: Some((pipe, layout)), .. } = d.kind
+            if let Kind::Hid {
+                mouse: Some((pipe, layout)),
+                ..
+            } = d.kind
                 && let Some(n) = bus.pipe_take(pipe, &mut buf)
                 && let Some(m) = match layout {
                     Some(l) => l.read(&buf[..n]),
@@ -162,7 +197,9 @@ impl Host {
                 keys.mouse(kbd_id(i), &m);
             }
             let Some(pipe) = d.pipe else { continue };
-            let Some(n) = bus.pipe_take(pipe, &mut buf) else { continue };
+            let Some(n) = bus.pipe_take(pipe, &mut buf) else {
+                continue;
+            };
             match d.kind {
                 Kind::Hid { .. } => {
                     let mut r = [0u8; 8];
@@ -189,12 +226,21 @@ impl Host {
         let want = keys.leds();
         for i in 0..MAX_DEVICES {
             let Some(d) = self.devs[i] else { continue };
-            if let Kind::Hid { kbd: Some((iface, leds)), mouse } = d.kind
+            if let Kind::Hid {
+                kbd: Some((iface, leds)),
+                mouse,
+            } = d.kind
                 && leds != want
             {
                 // a keyboard without LEDs may refuse; it isn't asked again
                 let _ = bus.control_out(d.t, desc::set_leds(iface), &[want]).await;
-                self.set_kind(i, Kind::Hid { kbd: Some((iface, want)), mouse });
+                self.set_kind(
+                    i,
+                    Kind::Hid {
+                        kbd: Some((iface, want)),
+                        mouse,
+                    },
+                );
             }
         }
     }
@@ -207,12 +253,24 @@ impl Host {
         parent: Option<(usize, u8)>,
         speed: Speed,
     ) -> Result<(), Error> {
-        let Some(slot) = self.devs.iter().position(|d| d.is_none()) else { return Err(Error::Protocol) };
+        let Some(slot) = self.devs.iter().position(|d| d.is_none()) else {
+            return Err(Error::Protocol);
+        };
         let preamble = speed == Speed::Low && self.root == Speed::Full && parent.is_some();
-        let mut t = Target { addr: 0, mps0: 8, speed, preamble };
+        let mut t = Target {
+            addr: 0,
+            mps0: 8,
+            speed,
+            preamble,
+        };
         // the first 8 bytes tell endpoint 0's packet size
         let mut dd = [0u8; 18];
-        retry!(bus_in(bus, t, desc::get_descriptor(desc::DT_DEVICE, 0, 8), &mut dd[..8]))?;
+        retry!(bus_in(
+            bus,
+            t,
+            desc::get_descriptor(desc::DT_DEVICE, 0, 8),
+            &mut dd[..8]
+        ))?;
         t.mps0 = match dd[7] {
             8 | 16 | 32 | 64 => dd[7],
             _ => return Err(Error::Protocol),
@@ -224,16 +282,38 @@ impl Host {
         t.addr = addr;
         // from here the device has an address: it keeps its place even if
         // what follows fails
-        self.devs[slot] = Some(Device { t, parent, kind: Kind::Other, pipe: None });
-        let n = retry!(bus_in(bus, t, desc::get_descriptor(desc::DT_DEVICE, 0, 18), &mut dd))?;
+        self.devs[slot] = Some(Device {
+            t,
+            parent,
+            kind: Kind::Other,
+            pipe: None,
+        });
+        let n = retry!(bus_in(
+            bus,
+            t,
+            desc::get_descriptor(desc::DT_DEVICE, 0, 18),
+            &mut dd
+        ))?;
         if n < 18 {
             return Err(Error::Protocol);
         }
         let mut cfg = [0u8; 256];
-        retry!(bus_in(bus, t, desc::get_descriptor(desc::DT_CONFIG, 0, 9), &mut cfg[..9]))?;
+        retry!(bus_in(
+            bus,
+            t,
+            desc::get_descriptor(desc::DT_CONFIG, 0, 9),
+            &mut cfg[..9]
+        ))?;
         let total = usize::from(u16::from_le_bytes([cfg[2], cfg[3]])).clamp(9, cfg.len());
-        let n = retry!(bus_in(bus, t, desc::get_descriptor(desc::DT_CONFIG, 0, total as u16), &mut cfg[..total]))?;
-        let Some((value, function)) = desc::parse_config(&cfg[..n]) else { return Err(Error::Protocol) };
+        let n = retry!(bus_in(
+            bus,
+            t,
+            desc::get_descriptor(desc::DT_CONFIG, 0, total as u16),
+            &mut cfg[..total]
+        ))?;
+        let Some((value, function)) = desc::parse_config(&cfg[..n]) else {
+            return Err(Error::Protocol);
+        };
         if function == Function::None {
             return Ok(());
         }
@@ -250,7 +330,12 @@ impl Host {
                     && m.report_len > 0
                 {
                     let len = usize::from(m.report_len).min(cfg.len());
-                    if let Ok(n) = retry!(bus_in(bus, t, desc::report_descriptor(m.iface, len as u16), &mut cfg[..len])) {
+                    if let Ok(n) = retry!(bus_in(
+                        bus,
+                        t,
+                        desc::report_descriptor(m.iface, len as u16),
+                        &mut cfg[..len]
+                    )) {
                         layout = hid::parse(&cfg[..n]);
                     }
                 }
@@ -258,24 +343,31 @@ impl Host {
                 // default anyway (a mouse that refuses may send its own
                 // reports, which most lay out as the boot one)
                 if let Some(k) = kbd {
-                    let _ = bus.control_out(t, desc::set_protocol(k.iface, 0), &[]).await;
+                    let _ = bus
+                        .control_out(t, desc::set_protocol(k.iface, 0), &[])
+                        .await;
                     let _ = bus.control_out(t, desc::set_idle(k.iface), &[]).await;
                 }
                 if let Some(m) = mouse {
                     let protocol = if layout.is_some() { 1 } else { 0 };
-                    let _ = bus.control_out(t, desc::set_protocol(m.iface, protocol), &[]).await;
+                    let _ = bus
+                        .control_out(t, desc::set_protocol(m.iface, protocol), &[])
+                        .await;
                     let _ = bus.control_out(t, desc::set_idle(m.iface), &[]).await;
                 }
                 let kbd = match kbd {
                     Some(Iface { iface, ep, .. }) => {
                         let leds = keys.leds();
                         let _ = bus.control_out(t, desc::set_leds(iface), &[leds]).await;
-                        self.devs[slot].as_mut().ok_or(Error::Protocol)?.pipe = self.open(bus, t, ep);
+                        self.devs[slot].as_mut().ok_or(Error::Protocol)?.pipe =
+                            self.open(bus, t, ep);
                         Some((iface, leds))
                     }
                     None => None,
                 };
-                let mouse = mouse.and_then(|m| self.open(bus, t, m.ep)).map(|p| (p, layout));
+                let mouse = mouse
+                    .and_then(|m| self.open(bus, t, m.ep))
+                    .map(|p| (p, layout));
                 self.set_kind(slot, Kind::Hid { kbd, mouse });
                 Ok(())
             }
@@ -285,7 +377,9 @@ impl Host {
 
     /// A hub: its ports powered, and its status-change pipe opened.
     async fn hub_up<B: Bus>(&mut self, bus: &mut B, slot: usize, ep: IntIn) -> Result<(), Error> {
-        let Some(d) = self.devs[slot] else { return Err(Error::Protocol) };
+        let Some(d) = self.devs[slot] else {
+            return Err(Error::Protocol);
+        };
         let mut hd = [0u8; 9];
         let n = retry!(bus_in(bus, d.t, desc::hub_descriptor(9), &mut hd))?;
         if n < 7 {
@@ -293,7 +387,12 @@ impl Host {
         }
         let ports = hd[2].min(15);
         for p in 1..=ports {
-            retry!(bus_out(bus, d.t, desc::set_port_feature(p, desc::PORT_POWER), &[]))?;
+            retry!(bus_out(
+                bus,
+                d.t,
+                desc::set_port_feature(p, desc::PORT_POWER),
+                &[]
+            ))?;
         }
         // bPwrOn2PwrGood (2 ms units), and at least the 100 ms a connection takes
         bus.delay_ms((u32::from(hd[5]) * 2).max(100)).await;
@@ -304,12 +403,27 @@ impl Host {
 
     /// A hub port's status changed (`scan`: or the hub is new, and whatever
     /// is on the port is taken as just connected).
-    async fn port_changed<B: Bus, K: Keys>(&mut self, bus: &mut B, keys: &mut K, hub: usize, port: u8, scan: bool) {
+    async fn port_changed<B: Bus, K: Keys>(
+        &mut self,
+        bus: &mut B,
+        keys: &mut K,
+        hub: usize,
+        port: u8,
+        scan: bool,
+    ) {
         let Some(h) = self.devs[hub] else { return };
-        let Ok((status, change)) = port_status(bus, h.t, port).await else { return };
+        let Ok((status, change)) = port_status(bus, h.t, port).await else {
+            return;
+        };
         for bit in 0..5u16 {
             if change & desc::PC_BITS & 1 << bit != 0 {
-                let _ = bus.control_out(h.t, desc::clear_port_feature(port, desc::C_PORT_CONNECTION + bit), &[]).await;
+                let _ = bus
+                    .control_out(
+                        h.t,
+                        desc::clear_port_feature(port, desc::C_PORT_CONNECTION + bit),
+                        &[],
+                    )
+                    .await;
             }
         }
         if change & desc::PC_CONNECTION == 0 && !scan {
@@ -322,23 +436,45 @@ impl Host {
             return;
         }
         bus.delay_ms(100).await;
-        let Some(speed) = self.reset_port(bus, h.t, port).await else { return };
-        if self.attach(bus, keys, Some((hub, port)), speed).await.is_err() && self.on_port(hub, port).is_none() {
+        let Some(speed) = self.reset_port(bus, h.t, port).await else {
+            return;
+        };
+        if self
+            .attach(bus, keys, Some((hub, port)), speed)
+            .await
+            .is_err()
+            && self.on_port(hub, port).is_none()
+        {
             // never got an address: off, so it isn't at address 0 with the next one
-            let _ = bus.control_out(h.t, desc::clear_port_feature(port, desc::PORT_ENABLE), &[]).await;
+            let _ = bus
+                .control_out(h.t, desc::clear_port_feature(port, desc::PORT_ENABLE), &[])
+                .await;
         }
     }
 
     /// Resets a hub port; the speed of what is on it, once it is enabled.
     async fn reset_port<B: Bus>(&mut self, bus: &mut B, hub: Target, port: u8) -> Option<Speed> {
-        bus_out(bus, hub, desc::set_port_feature(port, desc::PORT_RESET), &[]).await.ok()?;
+        bus_out(
+            bus,
+            hub,
+            desc::set_port_feature(port, desc::PORT_RESET),
+            &[],
+        )
+        .await
+        .ok()?;
         let mut status = 0;
         for _ in 0..50 {
             bus.delay_ms(10).await;
             let (s, c) = port_status(bus, hub, port).await.ok()?;
             status = s;
             if c & desc::PC_RESET != 0 {
-                let _ = bus.control_out(hub, desc::clear_port_feature(port, desc::C_PORT_CONNECTION + 4), &[]).await;
+                let _ = bus
+                    .control_out(
+                        hub,
+                        desc::clear_port_feature(port, desc::C_PORT_CONNECTION + 4),
+                        &[],
+                    )
+                    .await;
                 break;
             }
         }
@@ -347,7 +483,11 @@ impl Host {
         }
         // reset recovery (USB 2.0 7.1.7.5: 10 ms)
         bus.delay_ms(10).await;
-        Some(if status & desc::PS_LOW_SPEED != 0 { Speed::Low } else { Speed::Full })
+        Some(if status & desc::PS_LOW_SPEED != 0 {
+            Speed::Low
+        } else {
+            Speed::Full
+        })
     }
 
     fn set_kind(&mut self, slot: usize, kind: Kind) {
@@ -360,7 +500,10 @@ impl Host {
     /// The caller records it in the device before opening another.
     fn open<B: Bus>(&self, bus: &mut B, t: Target, ep: IntIn) -> Option<u8> {
         let used = |p: u8| {
-            self.devs.iter().flatten().any(|d| d.pipe == Some(p) || matches!(d.kind, Kind::Hid { mouse: Some((m, _)), .. } if m == p))
+            self.devs.iter().flatten().any(|d| {
+                d.pipe == Some(p)
+                    || matches!(d.kind, Kind::Hid { mouse: Some((m, _)), .. } if m == p)
+            })
         };
         let pipe = (1..=bus.pipes()).find(|&p| !used(p))?;
         // full speed: bInterval in frames (ms); low speed: at least 10 ms
@@ -373,7 +516,9 @@ impl Host {
     }
 
     fn on_port(&self, hub: usize, port: u8) -> Option<usize> {
-        self.devs.iter().position(|d| d.is_some_and(|d| d.parent == Some((hub, port))))
+        self.devs
+            .iter()
+            .position(|d| d.is_some_and(|d| d.parent == Some((hub, port))))
     }
 
     /// Forgets device `i` and everything behind it.
@@ -397,7 +542,9 @@ impl Host {
             }
         }
         for &j in order[..m].iter().rev() {
-            let Some(d) = self.devs[j].take() else { continue };
+            let Some(d) = self.devs[j].take() else {
+                continue;
+            };
             if let Some(p) = d.pipe {
                 bus.pipe_close(p);
             }
@@ -411,7 +558,9 @@ impl Host {
     }
 
     fn free_address(&self) -> u8 {
-        (1..=127u8).find(|&a| !self.devs.iter().flatten().any(|d| d.t.addr == a)).unwrap_or(127)
+        (1..=127u8)
+            .find(|&a| !self.devs.iter().flatten().any(|d| d.t.addr == a))
+            .unwrap_or(127)
     }
 }
 
@@ -420,11 +569,21 @@ fn kbd_id(slot: usize) -> u8 {
     slot as u8 + 1
 }
 
-async fn bus_in<B: Bus>(bus: &mut B, t: Target, s: crate::Setup, buf: &mut [u8]) -> Result<usize, Error> {
+async fn bus_in<B: Bus>(
+    bus: &mut B,
+    t: Target,
+    s: crate::Setup,
+    buf: &mut [u8],
+) -> Result<usize, Error> {
     bus.control_in(t, s, buf).await
 }
 
-async fn bus_out<B: Bus>(bus: &mut B, t: Target, s: crate::Setup, data: &[u8]) -> Result<(), Error> {
+async fn bus_out<B: Bus>(
+    bus: &mut B,
+    t: Target,
+    s: crate::Setup,
+    data: &[u8],
+) -> Result<(), Error> {
     bus.control_out(t, s, data).await
 }
 
@@ -434,7 +593,10 @@ async fn port_status<B: Bus>(bus: &mut B, hub: Target, port: u8) -> Result<(u16,
     if n < 4 {
         return Err(Error::Protocol);
     }
-    Ok((u16::from_le_bytes([b[0], b[1]]), u16::from_le_bytes([b[2], b[3]])))
+    Ok((
+        u16::from_le_bytes([b[0], b[1]]),
+        u16::from_le_bytes([b[2], b[3]]),
+    ))
 }
 
 #[cfg(test)]

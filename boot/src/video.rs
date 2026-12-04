@@ -35,9 +35,9 @@ use core::sync::atomic::{AtomicBool, Ordering, fence};
 
 use crate::io::{rd, wr};
 use crate::pins;
+use glass::fb::{self, Format};
 use glass::mode::Mode;
 use glass::render::{LINES_PER_BLOCK, Screen};
-use glass::fb::{self, Format};
 use glass::{area, hstx, list};
 
 /// PIO0's SM1 and the stream's channel.
@@ -69,7 +69,8 @@ mod p {
     pub const CH_Y: u32 = 5;
     pub const DREQ_PIO0_TX1: u32 = 1;
     pub const RING_WORDS: usize = glass::area::STREAM_BYTES / 4;
-    const _: () = assert!((super::BASE + glass::area::STREAM).is_multiple_of(glass::area::STREAM_BYTES));
+    const _: () =
+        assert!((super::BASE + glass::area::STREAM).is_multiple_of(glass::area::STREAM_BYTES));
     /// MODE ENDLESS (a count of 0 would end the channel at once, endless or not).
     pub const TRANS_ENDLESS: u32 = 0xf << 28 | 1;
 
@@ -83,7 +84,12 @@ mod p {
         pub cw: usize,
         pub hdr: [u32; HEADER_WORDS],
     }
-    pub static mut STATE: State = State { pos: 0, y_on: false, cw: 8, hdr: [0; HEADER_WORDS] };
+    pub static mut STATE: State = State {
+        pos: 0,
+        y_on: false,
+        cw: 8,
+        hdr: [0; HEADER_WORDS],
+    };
 }
 
 const RESETS: usize = 0x4002_0000;
@@ -232,18 +238,27 @@ pub fn start(m: &'static Mode, display: u8, pins: [u8; 4], sys_hz: u32) -> bool 
     }
     wr(BASE + area::MODES_OFF, glass::mode::MODES.len() as u32);
     for (i, md) in glass::mode::MODES.iter().enumerate() {
-        wr(BASE + area::MODES_OFF + 4 + 8 * i, md.width() as u32 | (md.height() as u32) << 16);
+        wr(
+            BASE + area::MODES_OFF + 4 + 8 * i,
+            md.width() as u32 | (md.height() as u32) << 16,
+        );
         wr(BASE + area::MODES_OFF + 8 + 8 * i, md.refresh_mhz());
     }
     // the DMA first on the bus: a late word is a broken line
-    wr(BUSCTRL_PRIORITY, rd(BUSCTRL_PRIORITY) | PRIORITY_DMA_R | PRIORITY_DMA_W);
+    wr(
+        BUSCTRL_PRIORITY,
+        rd(BUSCTRL_PRIORITY) | PRIORITY_DMA_R | PRIORITY_DMA_W,
+    );
     // the frames start in core1_start, once core 1 takes the NMI
     run(m, display, false);
 
     // the header Linux reads; the magic last
     wr(BASE + area::VERSION_OFF, area::VERSION);
     fence(Ordering::SeqCst);
-    wr(BASE + area::FEATURES_OFF, area::FEATURE_FLIP | area::FEATURE_POINTER | area::FEATURE_COPY);
+    wr(
+        BASE + area::FEATURES_OFF,
+        area::FEATURE_FLIP | area::FEATURE_POINTER | area::FEATURE_COPY,
+    );
     wr(BASE + area::MAGIC_OFF, area::MAGIC);
     true
 }
@@ -254,7 +269,8 @@ pub fn start(m: &'static Mode, display: u8, pins: [u8; 4], sys_hz: u32) -> bool 
 /// (the handler is off then: `RUNNING`).
 fn run(m: &'static Mode, display: u8, go: bool) {
     let (w, h) = (m.width(), m.height());
-    let block_us = (LINES_PER_BLOCK as u64 * u64::from(m.h.total()) * 1_000_000 / u64::from(m.pixel_hz())) as u32;
+    let block_us = (LINES_PER_BLOCK as u64 * u64::from(m.h.total()) * 1_000_000
+        / u64::from(m.pixel_hz())) as u32;
     // SAFETY: the handler doesn't run (core 1 before `core1_start`, or
     // `RUNNING` false), so these are ours.
     let pins = unsafe {
@@ -282,12 +298,17 @@ fn run(m: &'static Mode, display: u8, go: bool) {
         wr_words(BASE + area::BLANK + 4 * hstx::BLANK_WORDS * i, &off_line);
     }
     for i in 0..area::BLANK_ON_LINES {
-        wr_words(BASE + area::BLANK + 4 * hstx::BLANK_WORDS * (area::BLANK_OFF_LINES + i), &on_line);
+        wr_words(
+            BASE + area::BLANK + 4 * hstx::BLANK_WORDS * (area::BLANK_OFF_LINES + i),
+            &on_line,
+        );
     }
     wr_words(BASE + area::BLACK, &fb::black_line(m));
     let a = addrs();
     // SAFETY: the list's room in the area (`fits`).
-    let blocks = unsafe { core::slice::from_raw_parts_mut((BASE + area::LIST) as *mut [u32; 4], list::blocks(m)) };
+    let blocks = unsafe {
+        core::slice::from_raw_parts_mut((BASE + area::LIST) as *mut [u32; 4], list::blocks(m))
+    };
     list::build(m, &a, p::RXF1, blocks);
     pio_setup(hstx::active_header(m));
     wr(BASE + area::WRAP, a.list);
@@ -309,7 +330,10 @@ fn run(m: &'static Mode, display: u8, go: bool) {
 
     wr(ch(list::CH_DATA, AL1_CTRL), 0);
     wr(ch(list::CH_CTRL, READ_ADDR), a.list);
-    wr(ch(list::CH_CTRL, WRITE_ADDR), ch(list::CH_DATA, AL1_CTRL) as u32);
+    wr(
+        ch(list::CH_CTRL, WRITE_ADDR),
+        ch(list::CH_DATA, AL1_CTRL) as u32,
+    );
     wr(ch(list::CH_CTRL, TRANS_COUNT), 4);
     wr(DMA_INTS0, 1 << list::CH_DATA);
     // SAFETY: as above; the handler may run from here.
@@ -333,7 +357,12 @@ fn pio_setup(header: [u32; hstx::HEADER_WORDS]) {
     // SAFETY: the handler doesn't run (the callers': `RUNNING` false or
     // core 1 not started), so the state is ours.
     let st = unsafe { &mut *addr_of_mut!(p::STATE) };
-    *st = p::State { pos: 0, y_on: false, cw: 8, hdr: header };
+    *st = p::State {
+        pos: 0,
+        y_on: false,
+        cw: 8,
+        hdr: header,
+    };
     y_stop();
     wr(RESETS + CLR, p::RESET_PIO);
     while rd(RESET_DONE) & p::RESET_PIO == 0 {}
@@ -395,7 +424,8 @@ fn pio_nmi(m: &'static Mode, target: usize, dbg: &mut [u32; 10], list_addr: u32)
     use glass::pio::{self, Out};
     let (w, h) = (m.width(), m.height());
     // SAFETY: the area (SRAM): the part Linux writes, read only here.
-    let shared = unsafe { core::slice::from_raw_parts(BASE as *const u32, area::SHARED as usize / 4) };
+    let shared =
+        unsafe { core::slice::from_raw_parts(BASE as *const u32, area::SHARED as usize / 4) };
     let screen = Screen::from_shared(shared, w, h);
     // SAFETY: core 1's (the NMI doesn't nest); `run` set it before.
     let st = unsafe { &mut *addr_of_mut!(p::STATE) };
@@ -420,14 +450,25 @@ fn pio_nmi(m: &'static Mode, target: usize, dbg: &mut [u32; 10], list_addr: u32)
         st.y_on = false;
         return;
     }
-    let Some(k) = list::active_part(m, target) else { return };
+    let Some(k) = list::active_part(m, target) else {
+        return;
+    };
     // a font change mid-frame: black until the next frame sets SM1 up for
     // it; a font too narrow for the mode's speed: black (`pio::keeps_up`)
-    let fits = screen.text.is_none_or(|t| t.cw == st.cw && pio::keeps_up(t.cw, m.hstx_div));
+    let fits = screen
+        .text
+        .is_none_or(|t| t.cw == st.cw && pio::keeps_up(t.cw, m.hstx_div));
     // the most words a line can take, and the halt
-    let need = screen.text.map_or(pio::PATTERN_LINE_WORDS, |t| pio::max_line_words(t.cols)) + 1;
+    let need = screen
+        .text
+        .map_or(pio::PATTERN_LINE_WORDS, |t| pio::max_line_words(t.cols))
+        + 1;
     let ring = BASE + area::STREAM;
-    let mut out = Out { buf: ring as *mut u32, mask: p::RING_WORDS - 1, pos: st.pos };
+    let mut out = Out {
+        buf: ring as *mut u32,
+        mask: p::RING_WORDS - 1,
+        pos: st.pos,
+    };
     let t0 = rd(TIMERAWL);
     // SAFETY: written once, before the display started.
     let budget = unsafe { *addr_of!(BUDGET_US) };
@@ -466,7 +507,13 @@ fn pio_nmi(m: &'static Mode, target: usize, dbg: &mut [u32; 10], list_addr: u32)
     dbg[1] = dbg[1].max(us);
     dbg[3] += 1;
     dbg[4] = dbg[4].wrapping_add(us);
-    dbg[if us < 128 { 5 } else if us < 254 { 6 } else { 7 }] += 1;
+    dbg[if us < 128 {
+        5
+    } else if us < 254 {
+        6
+    } else {
+        7
+    }] += 1;
     for i in [1, 3, 4, 5, 6, 7] {
         dbg_put(dbg, i);
     }
@@ -488,7 +535,13 @@ fn frame_start(m: &'static Mode) {
         None
     };
     // SAFETY: core 1's own statics (the NMI doesn't nest); `run` set them.
-    let (shown, head, tail) = unsafe { (&mut *addr_of_mut!(SHOWN), &*addr_of!(LINE_HEAD), &*addr_of!(LINE_TAIL)) };
+    let (shown, head, tail) = unsafe {
+        (
+            &mut *addr_of_mut!(SHOWN),
+            &*addr_of!(LINE_HEAD),
+            &*addr_of!(LINE_TAIL),
+        )
+    };
     let remade = want != *shown;
     if remade {
         let blocks = (BASE + area::LIST) as *mut [u32; 4];
@@ -496,7 +549,16 @@ fn frame_start(m: &'static Mode) {
         match want {
             Some(f) => {
                 // SAFETY: the list's room in the area (`Format::fits`).
-                unsafe { fb::build_active(m, f, &a, (BASE + area::BLACK) as u32, (BASE + area::LINES) as u32, blocks) };
+                unsafe {
+                    fb::build_active(
+                        m,
+                        f,
+                        &a,
+                        (BASE + area::BLACK) as u32,
+                        (BASE + area::LINES) as u32,
+                        blocks,
+                    )
+                };
                 // every line's header and borders, in both buffers
                 for k in 0..2 {
                     let buf = fb::buffer((BASE + area::LINES) as u32, k) as usize;
@@ -519,8 +581,11 @@ fn frame_start(m: &'static Mode) {
         // SAFETY: core 1's own statics.
         unsafe {
             *addr_of_mut!(SHOW_AT) = at;
-            *addr_of_mut!(POINTER) =
-                fb::Pointer::from_words(rd(BASE + area::POINTER_AT_OFF), rd(BASE + area::POINTER_OFF), rd(BASE + area::POINTER_COLOURS_OFF));
+            *addr_of_mut!(POINTER) = fb::Pointer::from_words(
+                rd(BASE + area::POINTER_AT_OFF),
+                rd(BASE + area::POINTER_OFF),
+                rd(BASE + area::POINTER_COLOURS_OFF),
+            );
         }
         // the table from the palette, when it or the format changed (a
         // change shows from the next frame; the text path's ring, over the
@@ -540,7 +605,13 @@ fn frame_start(m: &'static Mode) {
         }
         if changed {
             // SAFETY: the table's room in the area (LUT_WORDS, for every format).
-            unsafe { fb::lut(f, |i| rd(BASE + area::PALETTE_OFF + 4 * (i >> 1)) >> (16 * (i & 1)), (BASE + area::LUT) as *mut u32) };
+            unsafe {
+                fb::lut(
+                    f,
+                    |i| rd(BASE + area::PALETTE_OFF + 4 * (i >> 1)) >> (16 * (i & 1)),
+                    (BASE + area::LUT) as *mut u32,
+                )
+            };
         }
     }
 }
@@ -564,7 +635,13 @@ fn fb_nmi(m: &'static Mode, f: Format, target: usize) {
         // table and the buffers are the area's (`area`); the row is in the
         // picture (`picture_part`).
         unsafe {
-            fb::line(f, (BASE + area::FB + at) as *const u8, y, (BASE + area::LUT) as *const u32, out);
+            fb::line(
+                f,
+                (BASE + area::FB + at) as *const u8,
+                y,
+                (BASE + area::LUT) as *const u32,
+                out,
+            );
             fb::pointer_over(f, ptr, (BASE + area::POINTER) as *const u32, y, out);
         }
     }
@@ -596,7 +673,11 @@ const COPY_REST: u32 = 3;
 /// Armed late in a picture: waiting for its end, then `COPY_WAITING`.
 const COPY_LATE: u32 = 4;
 
-static mut COPY: Copy = Copy { state: COPY_IDLE, next: 0, end: 0 };
+static mut COPY: Copy = Copy {
+    state: COPY_IDLE,
+    next: 0,
+    end: 0,
+};
 
 /// After the handler's part of block `target` (`k`: of the picture). In
 /// RAM, as the handler is, once for both its callers.
@@ -616,9 +697,14 @@ fn copy_step(m: &'static Mode, f: Format, target: usize, k: Option<usize>) {
         // written before it reads them again: with it more than half a
         // picture past the copy's first row, that is too soon, so the
         // next frame (rows it has yet to read it follows down)
-        let rows = fb::picture_blocks(f) * fb::BLOCK_LINES >> f.small as usize;
+        let rows = (fb::picture_blocks(f) * fb::BLOCK_LINES) >> f.small as usize;
         c.state = match k {
-            Some(k) if (((k + 1) * fb::BLOCK_LINES) >> f.small as usize) as u32 <= c.next + (rows / 2) as u32 => COPY_READING,
+            Some(k)
+                if (((k + 1) * fb::BLOCK_LINES) >> f.small as usize) as u32
+                    <= c.next + (rows / 2) as u32 =>
+            {
+                COPY_READING
+            }
             Some(_) => COPY_LATE,
             None => COPY_WAITING,
         };
@@ -629,7 +715,10 @@ fn copy_step(m: &'static Mode, f: Format, target: usize, k: Option<usize>) {
     if c.state == COPY_WAITING && k.is_some() {
         c.state = COPY_READING;
     }
-    if c.state == COPY_READING && k.is_none() && target >= fb::first_picture(m, f) + fb::picture_blocks(f) {
+    if c.state == COPY_READING
+        && k.is_none()
+        && target >= fb::first_picture(m, f) + fb::picture_blocks(f)
+    {
         c.state = COPY_REST;
     }
     // the framebuffer's rows read of this picture (a block is 4 lines,
@@ -647,7 +736,10 @@ fn copy_step(m: &'static Mode, f: Format, target: usize, k: Option<usize>) {
     // write past it
     // SAFETY: core 1's own static (the handler counts it).
     let frame = unsafe { *addr_of!(FRAMES) } & 0xff;
-    wr(BASE + area::COPY_STATUS_OFF, c.state | frame << 8 | read << 16);
+    wr(
+        BASE + area::COPY_STATUS_OFF,
+        c.state | frame << 8 | read << 16,
+    );
     if limit > c.next && rd(XIP_STREAM_CTR) == 0 {
         wr(XIP_STREAM_CTR, (limit - c.next) * (f.stride() / 4) as u32);
         c.next = limit;
@@ -780,7 +872,13 @@ extern "C" fn nmi() {
         return;
     }
     // SAFETY: core 1's own statics; the handler doesn't nest (an NMI).
-    let (m, frames, last) = unsafe { (&*addr_of!(MODE), &mut *addr_of_mut!(FRAMES), &mut *addr_of_mut!(LAST_TARGET)) };
+    let (m, frames, last) = unsafe {
+        (
+            &*addr_of!(MODE),
+            &mut *addr_of_mut!(FRAMES),
+            &mut *addr_of_mut!(LAST_TARGET),
+        )
+    };
     // The control channel has loaded the next block once it is idle again
     // with its read address past the last target: until it has started
     // (a few cycles after the block that raised this ended), the address

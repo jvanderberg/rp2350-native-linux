@@ -32,7 +32,11 @@ fn show(srv: &mut Server, top: u32) {
     let Some(w) = srv.wins.get(&top) else { return };
     let (ow, oh) = (w.w + 2 * w.bw, w.h + 2 * w.bw);
     if srv.verbose {
-        eprintln!("crystalx: show {top:#x} {ow}x{oh} override {} transient {:?}", w.override_redirect, srv.transient_for(top));
+        eprintln!(
+            "crystalx: show {top:#x} {ow}x{oh} override {} transient {:?}",
+            w.override_redirect,
+            srv.transient_for(top)
+        );
     }
     if w.override_redirect {
         let nx = w.x.min(sw - ow).max(0);
@@ -65,7 +69,12 @@ fn gone(srv: &mut Server, top: u32) {
     }
     srv.input_focus(top, false);
     let next = srv.wins[&ROOT].children.iter().rev().copied().find(|&c| {
-        c != top && c != SERVER_WIN && srv.wins.get(&c).is_some_and(|w| w.mapped && !w.override_redirect && !w.input_only)
+        c != top
+            && c != SERVER_WIN
+            && srv
+                .wins
+                .get(&c)
+                .is_some_and(|w| w.mapped && !w.override_redirect && !w.input_only)
     });
     if let Some(n) = next {
         srv.input_focus(n, true);

@@ -42,7 +42,11 @@ impl Value {
 }
 
 pub fn parse(src: &[u8]) -> Option<Value> {
-    let mut p = Parser { s: src, i: 0, depth: 0 };
+    let mut p = Parser {
+        s: src,
+        i: 0,
+        depth: 0,
+    };
     let v = p.value()?;
     p.ws();
     if p.i == src.len() { Some(v) } else { None }
@@ -153,11 +157,16 @@ impl Parser<'_> {
     fn number(&mut self) -> Option<Value> {
         let start = self.i;
         while self.i < self.s.len()
-            && matches!(self.s[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+            && matches!(
+                self.s[self.i],
+                b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'
+            )
         {
             self.i += 1;
         }
-        Some(Value::Num(String::from_utf8_lossy(&self.s[start..self.i]).into_owned()))
+        Some(Value::Num(
+            String::from_utf8_lossy(&self.s[start..self.i]).into_owned(),
+        ))
     }
     fn hex4(&mut self) -> Option<u32> {
         let h = self.s.get(self.i..self.i + 4)?;
@@ -210,7 +219,10 @@ impl Parser<'_> {
                 _ => out.push(c),
             }
         }
-        Some(String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+        Some(
+            String::from_utf8(out)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        )
     }
 }
 

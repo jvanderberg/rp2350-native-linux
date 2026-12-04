@@ -52,22 +52,36 @@ struct State {
 
 impl State {
     fn add(&mut self, speed: Speed, kind: FakeKind) -> usize {
-        self.devs.push(FakeDev { addr: 0, speed, kind, configured: false });
+        self.devs.push(FakeDev {
+            addr: 0,
+            speed,
+            kind,
+            configured: false,
+        });
         self.devs.len() - 1
     }
     fn hub() -> FakeKind {
-        FakeKind::Hub { ports: [(None, 0, 0); HUB_PORTS] }
+        FakeKind::Hub {
+            ports: [(None, 0, 0); HUB_PORTS],
+        }
     }
     fn kbd() -> FakeKind {
-        FakeKind::Keyboard { reports: Vec::new(), leds: Vec::new() }
+        FakeKind::Keyboard {
+            reports: Vec::new(),
+            leds: Vec::new(),
+        }
     }
     /// Plug `dev` into `hub`'s `port` (1-based).
     fn plug(&mut self, hub: usize, port: usize, dev: usize) {
-        let FakeKind::Hub { ports } = &mut self.devs[hub].kind else { panic!() };
+        let FakeKind::Hub { ports } = &mut self.devs[hub].kind else {
+            panic!()
+        };
         ports[port - 1] = (Some(dev), desc::PS_CONNECTION | 1 << 8, desc::PC_CONNECTION);
     }
     fn unplug(&mut self, hub: usize, port: usize) {
-        let FakeKind::Hub { ports } = &mut self.devs[hub].kind else { panic!() };
+        let FakeKind::Hub { ports } = &mut self.devs[hub].kind else {
+            panic!()
+        };
         ports[port - 1] = (None, 1 << 8, desc::PC_CONNECTION);
     }
     /// Devices the host can reach: the root's, and what is on enabled hub ports.
@@ -93,7 +107,11 @@ impl State {
     }
     /// The device at `t.addr`: exactly one must answer.
     fn target(&self, t: &Target) -> usize {
-        let at: Vec<usize> = self.reachable().into_iter().filter(|&d| self.devs[d].addr == t.addr).collect();
+        let at: Vec<usize> = self
+            .reachable()
+            .into_iter()
+            .filter(|&d| self.devs[d].addr == t.addr)
+            .collect();
         assert_eq!(at.len(), 1, "address {} answered by {:?}", t.addr, at);
         let d = at[0];
         let low_behind_hub = self.devs[d].speed == Speed::Low && self.behind_hub(d);
@@ -107,15 +125,23 @@ impl State {
             return Err(Error::Stall);
         }
         let is_hub = matches!(self.devs[d].kind, FakeKind::Hub { .. });
-        let mps0 = if self.devs[d].speed == Speed::Low { 8 } else { 64 };
+        let mps0 = if self.devs[d].speed == Speed::Low {
+            8
+        } else {
+            64
+        };
         let (rt, rq) = (s.request_type, s.request);
         let r = match (rt, rq, s.value >> 8) {
             (0x80, 6, 1) => {
                 let class = if is_hub { 9 } else { 0 };
-                Ok(vec![18, 1, 0, 2, class, 0, 0, mps0, 0x34, 0x12, 0x78, 0x56, 0, 1, 0, 0, 0, 1])
+                Ok(vec![
+                    18, 1, 0, 2, class, 0, 0, mps0, 0x34, 0x12, 0x78, 0x56, 0, 1, 0, 0, 0, 1,
+                ])
             }
             // a receiver's mouse interface: hid's plain wheel mouse
-            (0x81, 6, 0x22) if matches!(self.devs[d].kind, FakeKind::Combo { .. }) && s.index == 1 => {
+            (0x81, 6, 0x22)
+                if matches!(self.devs[d].kind, FakeKind::Combo { .. }) && s.index == 1 =>
+            {
                 Ok(crate::hid::tests::PLAIN.to_vec())
             }
             (0x80, 6, 2) => Ok(match self.devs[d].kind {
@@ -134,13 +160,17 @@ impl State {
             (0xa0, 6, 0x29) if is_hub => Ok(vec![9, 0x29, HUB_PORTS as u8, 0, 0, 50, 100, 0, 0xff]),
             (0x20, 1, _) if is_hub => Ok(vec![]),
             (0xa3, 0, _) | (0x23, _, _) if is_hub => {
-                let FakeKind::Hub { ports } = &self.devs[d].kind else { unreachable!() };
+                let FakeKind::Hub { ports } = &self.devs[d].kind else {
+                    unreachable!()
+                };
                 let child = ports[usize::from(s.index) - 1].0;
                 if let (0x23, 3, desc::PORT_RESET, Some(c)) = (rt, rq, s.value, child) {
                     self.devs[c].addr = 0;
                 }
                 let child_low = child.is_some_and(|c| self.devs[c].speed == Speed::Low);
-                let FakeKind::Hub { ports } = &mut self.devs[d].kind else { unreachable!() };
+                let FakeKind::Hub { ports } = &mut self.devs[d].kind else {
+                    unreachable!()
+                };
                 let p = &mut ports[usize::from(s.index) - 1];
                 match (rt, rq, s.value) {
                     (0xa3, 0, _) => Ok([p.1.to_le_bytes(), p.2.to_le_bytes()].concat()),
@@ -178,7 +208,12 @@ impl State {
             }
             _ => Err(Error::Stall),
         };
-        self.log.push(std::format!("dev{d} {rt:02x} {rq:02x} {:04x} {:04x} -> {}", s.value, s.index, r.is_ok()));
+        self.log.push(std::format!(
+            "dev{d} {rt:02x} {rq:02x} {:04x} {:04x} -> {}",
+            s.value,
+            s.index,
+            r.is_ok()
+        ));
         r
     }
 }
@@ -228,7 +263,10 @@ impl Bus for FakeBus {
     }
     fn pipe_open(&mut self, pipe: u8, t: Target, ep: u8, _mps: u16, _interval_ms: u8) {
         let mut s = self.0.borrow_mut();
-        assert!(s.pipes[usize::from(pipe)].is_none(), "pipe {pipe} opened twice");
+        assert!(
+            s.pipes[usize::from(pipe)].is_none(),
+            "pipe {pipe} opened twice"
+        );
         s.pipes[usize::from(pipe)] = Some((t.addr, ep));
     }
     fn pipe_close(&mut self, pipe: u8) {
@@ -315,7 +353,12 @@ impl Rig {
             let h = unsafe { &mut *h.as_ptr() };
             h.run(&mut bus, &mut keys).await
         });
-        Rig { st, sink, host, fut }
+        Rig {
+            st,
+            sink,
+            host,
+            fut,
+        }
     }
     fn step(&mut self, n: usize) {
         let mut cx = Context::from_waker(Waker::noop());
@@ -341,7 +384,9 @@ fn keyboard_already_on_hub() {
     let hub = st.add(Speed::Full, State::hub());
     let kbd = st.add(Speed::Full, State::kbd());
     st.plug(hub, 1, kbd);
-    let FakeKind::Hub { ports } = &mut st.devs[hub].kind else { panic!() };
+    let FakeKind::Hub { ports } = &mut st.devs[hub].kind else {
+        panic!()
+    };
     ports[0].2 = 0;
     st.root = Some(hub);
     let mut rig = Rig::new(st);
@@ -381,7 +426,9 @@ fn hub_with_two_keyboards() {
     rig.sink.borrow_mut().leds = 2;
     rig.step(5);
     for d in [ls, fs] {
-        let FakeKind::Keyboard { leds, .. } = &rig.st.borrow().devs[d].kind else { panic!() };
+        let FakeKind::Keyboard { leds, .. } = &rig.st.borrow().devs[d].kind else {
+            panic!()
+        };
         assert_eq!(leds.last(), Some(&2));
     }
     // the low-speed one unplugged
@@ -430,7 +477,9 @@ fn nested_hubs_and_a_broken_device() {
     assert_eq!(rig.keyboards(), 2);
     // the broken one never got an address, and its port was turned off
     let s = rig.st.borrow();
-    let FakeKind::Hub { ports } = &s.devs[top].kind else { panic!() };
+    let FakeKind::Hub { ports } = &s.devs[top].kind else {
+        panic!()
+    };
     assert_eq!(ports[0].1 & desc::PS_ENABLE, 0);
     assert!(s.devs[k].configured && s.devs[k2].configured);
 }
@@ -461,7 +510,13 @@ fn unplugging_a_hub_drops_whats_behind_it() {
 fn keyboard_and_mouse_receiver() {
     let mut st = State::default();
     let hub = st.add(Speed::Full, State::hub());
-    let rx = st.add(Speed::Full, FakeKind::Combo { reports: Vec::new(), moves: Vec::new() });
+    let rx = st.add(
+        Speed::Full,
+        FakeKind::Combo {
+            reports: Vec::new(),
+            moves: Vec::new(),
+        },
+    );
     st.plug(hub, 2, rx);
     st.root = Some(hub);
     let mut rig = Rig::new(st);
@@ -477,11 +532,19 @@ fn keyboard_and_mouse_receiver() {
     assert_eq!(rig.sink.borrow().reports.len(), 1);
     let id = rig.sink.borrow().reports[0].0;
     // read as its report descriptor says, the wheel too (a notch down)
-    let m = crate::hid::Motion { buttons: 1, dx: 5, dy: -3, wheel: -1 };
+    let m = crate::hid::Motion {
+        buttons: 1,
+        dx: 5,
+        dy: -3,
+        wheel: -1,
+    };
     assert_eq!(rig.sink.borrow().moves, [(id, m)]);
     // the mouse was left in report protocol, the keyboard put in boot
     let log = rig.st.borrow().log.join("\n");
-    assert!(log.contains("21 0b 0001 0001 -> true") && log.contains("21 0b 0000 0000 -> true"), "{log}");
+    assert!(
+        log.contains("21 0b 0001 0001 -> true") && log.contains("21 0b 0000 0000 -> true"),
+        "{log}"
+    );
     rig.st.borrow_mut().unplug(hub, 2);
     rig.step(20);
     assert_eq!((rig.keyboards(), rig.mice()), (0, 0));
@@ -493,13 +556,22 @@ fn keyboard_and_mouse_receiver() {
 /// after the host started is still seen, by reading the ports.
 #[test]
 fn hub_whose_pipe_never_reports() {
-    let mut st = State { hub_pipes_dead: true, ..State::default() };
+    let mut st = State {
+        hub_pipes_dead: true,
+        ..State::default()
+    };
     let hub = st.add(Speed::Full, State::hub());
     st.root = Some(hub);
     let mut rig = Rig::new(st);
     rig.step(1000);
     assert_eq!(rig.mice(), 0);
-    let rx = rig.st.borrow_mut().add(Speed::Low, FakeKind::Combo { reports: Vec::new(), moves: Vec::new() });
+    let rx = rig.st.borrow_mut().add(
+        Speed::Low,
+        FakeKind::Combo {
+            reports: Vec::new(),
+            moves: Vec::new(),
+        },
+    );
     rig.st.borrow_mut().plug(hub, 3, rx);
     rig.step(2000);
     assert_eq!((rig.keyboards(), rig.mice()), (1, 1));

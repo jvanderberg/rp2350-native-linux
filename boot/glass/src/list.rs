@@ -48,11 +48,21 @@ pub const TREQ_PERMANENT: u32 = 63;
 
 /// The control channel's CTRL: a 4-word block into the data channel's
 /// alias 1 each time it is triggered (its own CHAIN_TO: no chain).
-pub const CTRL_CHANNEL: u32 =
-    EN | HIGH_PRIORITY | SIZE_WORD | INCR_READ | INCR_WRITE | ring_size(4) | RING_WRITE | chain_to(CH_CTRL) | treq(TREQ_PERMANENT) | IRQ_QUIET;
+pub const CTRL_CHANNEL: u32 = EN
+    | HIGH_PRIORITY
+    | SIZE_WORD
+    | INCR_READ
+    | INCR_WRITE
+    | ring_size(4)
+    | RING_WRITE
+    | chain_to(CH_CTRL)
+    | treq(TREQ_PERMANENT)
+    | IRQ_QUIET;
 
-pub(crate) const DATA: u32 = EN | HIGH_PRIORITY | SIZE_WORD | INCR_READ | chain_to(CH_CTRL) | treq(TREQ_HSTX);
-pub(crate) const WRAP_CTRL: u32 = EN | SIZE_WORD | chain_to(CH_CTRL) | treq(TREQ_PERMANENT) | IRQ_QUIET;
+pub(crate) const DATA: u32 =
+    EN | HIGH_PRIORITY | SIZE_WORD | INCR_READ | chain_to(CH_CTRL) | treq(TREQ_HSTX);
+pub(crate) const WRAP_CTRL: u32 =
+    EN | SIZE_WORD | chain_to(CH_CTRL) | treq(TREQ_PERMANENT) | IRQ_QUIET;
 
 /// The first active block (after the front porch, the sync and the back porch).
 pub const FIRST_ACTIVE: usize = 3;
@@ -252,7 +262,12 @@ mod tests {
             build(m, &a, RX, &mut list);
             // every block but the wrap raises the IRQ; the active ones read the FIFO
             for (k, b) in list.iter().enumerate() {
-                assert_eq!(b[0] & IRQ_QUIET != 0, k == blocks(m) - 1, "{} block {k}", m.name);
+                assert_eq!(
+                    b[0] & IRQ_QUIET != 0,
+                    k == blocks(m) - 1,
+                    "{} block {k}",
+                    m.name
+                );
             }
             for b in &list[FIRST_ACTIVE..FIRST_ACTIVE + active_blocks(m)] {
                 assert_eq!((b[1], b[2], b[0] & INCR_READ), (RX, a.hstx_fifo, 0));
@@ -267,7 +282,8 @@ mod tests {
                 words[area::BLANK / 4 + l * 7..][..7].copy_from_slice(&hstx::blank_line(m, false));
             }
             for l in 0..area::BLANK_ON_LINES {
-                words[area::BLANK / 4 + (area::BLANK_OFF_LINES + l) * 7..][..7].copy_from_slice(&hstx::blank_line(m, true));
+                words[area::BLANK / 4 + (area::BLANK_OFF_LINES + l) * 7..][..7]
+                    .copy_from_slice(&hstx::blank_line(m, true));
             }
             // the PIO's lines: the header (TMDS width, as RGB565 has it), then pixel words tagged by line
             let mut hdr = hstx::active_header(m);
@@ -277,17 +293,32 @@ mod tests {
                 stream.extend_from_slice(&hdr);
                 stream.extend(core::iter::repeat_n(0xa000_0000 | l, m.width() / 2));
             }
-            let mem = Mem { base, words, stream, next: Cell::new(0) };
-            let per_frame: usize =
-                (m.v.total() - u32::from(m.v.active)) as usize * 7 + m.height() * (hstx::HEADER_WORDS + m.width() / 2);
+            let mem = Mem {
+                base,
+                words,
+                stream,
+                next: Cell::new(0),
+            };
+            let per_frame: usize = (m.v.total() - u32::from(m.v.active)) as usize * 7
+                + m.height() * (hstx::HEADER_WORDS + m.width() / 2);
             let (fifo, irqs) = run(&mem, &a, 2 * per_frame);
             assert_eq!(fifo.len(), 2 * per_frame, "{}", m.name);
             let ls = lines(m, &fifo);
             assert_eq!(ls.len() as u32, 2 * m.v.total(), "{}", m.name);
-            let (front, sync, back) = (usize::from(m.v.front), usize::from(m.v.sync), usize::from(m.v.back));
+            let (front, sync, back) = (
+                usize::from(m.v.front),
+                usize::from(m.v.sync),
+                usize::from(m.v.back),
+            );
             for (n, &(vs, tag)) in ls.iter().enumerate() {
                 let y = n % m.v.total() as usize;
-                assert_eq!(vs, (front..front + sync).contains(&y), "{} line {}", m.name, y);
+                assert_eq!(
+                    vs,
+                    (front..front + sync).contains(&y),
+                    "{} line {}",
+                    m.name,
+                    y
+                );
                 let blank = front + sync + back;
                 let want = (y >= blank).then(|| 0xa000_0000 | (y - blank) as u32);
                 assert_eq!(tag, want, "{} line {}", m.name, y);
@@ -301,7 +332,12 @@ mod tests {
                     drawn.push(k);
                 }
             }
-            assert_eq!(drawn, (0..active_blocks(m)).collect::<Vec<_>>(), "{}", m.name);
+            assert_eq!(
+                drawn,
+                (0..active_blocks(m)).collect::<Vec<_>>(),
+                "{}",
+                m.name
+            );
         }
     }
 }

@@ -72,7 +72,6 @@ const CELL_ALIASES: [(&str, i32, i32, bool); 20] = [
 #[derive(Clone, Copy, Debug)]
 pub struct Spec {
     pub face: u8,
-    pub px: i32,
     pub spacing: char,
     pub cell_w: i32, // monospaced: every character this wide
     pub ascent: i32,
@@ -85,20 +84,23 @@ pub struct Spec {
 /// Adobe's Symbol encoding from 0x20, in Unicode (0: no character). Its
 /// own private-use pieces are given their nearest standard characters.
 const SYMBOL: [u16; 224] = [
-    0x0020, 0x0021, 0x2200, 0x0023, 0x2203, 0x0025, 0x0026, 0x220B, 0x0028, 0x0029, 0x2217, 0x002B, 0x002C, 0x2212, 0x002E, 0x002F,
-    0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037, 0x0038, 0x0039, 0x003A, 0x003B, 0x003C, 0x003D, 0x003E, 0x003F,
-    0x2245, 0x0391, 0x0392, 0x03A7, 0x0394, 0x0395, 0x03A6, 0x0393, 0x0397, 0x0399, 0x03D1, 0x039A, 0x039B, 0x039C, 0x039D, 0x039F,
-    0x03A0, 0x0398, 0x03A1, 0x03A3, 0x03A4, 0x03A5, 0x03C2, 0x03A9, 0x039E, 0x03A8, 0x0396, 0x005B, 0x2234, 0x005D, 0x22A5, 0x005F,
-    0x203E, 0x03B1, 0x03B2, 0x03C7, 0x03B4, 0x03B5, 0x03C6, 0x03B3, 0x03B7, 0x03B9, 0x03D5, 0x03BA, 0x03BB, 0x03BC, 0x03BD, 0x03BF,
-    0x03C0, 0x03B8, 0x03C1, 0x03C3, 0x03C4, 0x03C5, 0x03D6, 0x03C9, 0x03BE, 0x03C8, 0x03B6, 0x007B, 0x007C, 0x007D, 0x223C, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0x20AC, 0x03D2, 0x2032, 0x2264, 0x2044, 0x221E, 0x0192, 0x2663, 0x2666, 0x2665, 0x2660, 0x2194, 0x2190, 0x2191, 0x2192, 0x2193,
-    0x00B0, 0x00B1, 0x2033, 0x2265, 0x00D7, 0x221D, 0x2202, 0x2022, 0x00F7, 0x2260, 0x2261, 0x2248, 0x2026, 0x23D0, 0x23AF, 0x21B5,
-    0x2135, 0x2111, 0x211C, 0x2118, 0x2297, 0x2295, 0x2205, 0x2229, 0x222A, 0x2283, 0x2287, 0x2284, 0x2282, 0x2286, 0x2208, 0x2209,
-    0x2220, 0x2207, 0x00AE, 0x00A9, 0x2122, 0x220F, 0x221A, 0x22C5, 0x00AC, 0x2227, 0x2228, 0x21D4, 0x21D0, 0x21D1, 0x21D2, 0x21D3,
-    0x25CA, 0x27E8, 0x00AE, 0x00A9, 0x2122, 0x2211, 0x239B, 0x239C, 0x239D, 0x23A1, 0x23A2, 0x23A3, 0x23A7, 0x23A8, 0x23A9, 0x23AA,
-    0, 0x27E9, 0x222B, 0x2320, 0x23AE, 0x2321, 0x239E, 0x239F, 0x23A0, 0x23A4, 0x23A5, 0x23A6, 0x23AB, 0x23AC, 0x23AD, 0,
+    0x0020, 0x0021, 0x2200, 0x0023, 0x2203, 0x0025, 0x0026, 0x220B, 0x0028, 0x0029, 0x2217, 0x002B,
+    0x002C, 0x2212, 0x002E, 0x002F, 0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037,
+    0x0038, 0x0039, 0x003A, 0x003B, 0x003C, 0x003D, 0x003E, 0x003F, 0x2245, 0x0391, 0x0392, 0x03A7,
+    0x0394, 0x0395, 0x03A6, 0x0393, 0x0397, 0x0399, 0x03D1, 0x039A, 0x039B, 0x039C, 0x039D, 0x039F,
+    0x03A0, 0x0398, 0x03A1, 0x03A3, 0x03A4, 0x03A5, 0x03C2, 0x03A9, 0x039E, 0x03A8, 0x0396, 0x005B,
+    0x2234, 0x005D, 0x22A5, 0x005F, 0x203E, 0x03B1, 0x03B2, 0x03C7, 0x03B4, 0x03B5, 0x03C6, 0x03B3,
+    0x03B7, 0x03B9, 0x03D5, 0x03BA, 0x03BB, 0x03BC, 0x03BD, 0x03BF, 0x03C0, 0x03B8, 0x03C1, 0x03C3,
+    0x03C4, 0x03C5, 0x03D6, 0x03C9, 0x03BE, 0x03C8, 0x03B6, 0x007B, 0x007C, 0x007D, 0x223C, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0x20AC, 0x03D2, 0x2032, 0x2264, 0x2044, 0x221E, 0x0192, 0x2663, 0x2666, 0x2665, 0x2660, 0x2194,
+    0x2190, 0x2191, 0x2192, 0x2193, 0x00B0, 0x00B1, 0x2033, 0x2265, 0x00D7, 0x221D, 0x2202, 0x2022,
+    0x00F7, 0x2260, 0x2261, 0x2248, 0x2026, 0x23D0, 0x23AF, 0x21B5, 0x2135, 0x2111, 0x211C, 0x2118,
+    0x2297, 0x2295, 0x2205, 0x2229, 0x222A, 0x2283, 0x2287, 0x2284, 0x2282, 0x2286, 0x2208, 0x2209,
+    0x2220, 0x2207, 0x00AE, 0x00A9, 0x2122, 0x220F, 0x221A, 0x22C5, 0x00AC, 0x2227, 0x2228, 0x21D4,
+    0x21D0, 0x21D1, 0x21D2, 0x21D3, 0x25CA, 0x27E8, 0x00AE, 0x00A9, 0x2122, 0x2211, 0x239B, 0x239C,
+    0x239D, 0x23A1, 0x23A2, 0x23A3, 0x23A7, 0x23A8, 0x23A9, 0x23AA, 0, 0x27E9, 0x222B, 0x2320,
+    0x23AE, 0x2321, 0x239E, 0x239F, 0x23A0, 0x23A4, 0x23A5, 0x23A6, 0x23AB, 0x23AC, 0x23AD, 0,
 ];
 
 /// The character a font's code stands for.
@@ -129,11 +131,9 @@ pub struct Font {
     metrics: RefCell<HashMap<u32, Option<CharInfo>>>,
 }
 
-impl Font {
-    pub fn is_cursor(&self) -> bool {
-        self.spec.is_none()
-    }
-}
+/// Text's coverage: its box in device pixels (x, y, w, h) and a byte of
+/// coverage for each of its pixels.
+type Coverage = (i32, i32, i32, i32, Vec<u8>);
 
 struct Bitmap {
     xmin: i32,
@@ -154,11 +154,11 @@ fn pt10(px: i32, res: i32) -> i32 {
 
 impl Catalog {
     pub fn new() -> Catalog {
-        let faces = FACES
-            .iter()
-            .map(|b| crate::face::Face::new(b))
-            .collect();
-        Catalog { faces, glyphs: RefCell::new(HashMap::new()) }
+        let faces = FACES.iter().map(|b| crate::face::Face::new(b)).collect();
+        Catalog {
+            faces,
+            glyphs: RefCell::new(HashMap::new()),
+        }
     }
 
     fn mono_cell(&self, face: u8, w: i32, h: i32) -> (f32, i32, i32) {
@@ -175,14 +175,26 @@ impl Catalog {
     fn spec(&self, face: u8, px: i32, spacing: char, cell_w: i32, unicode: bool) -> Spec {
         if spacing == 'c' {
             let (em, ascent, descent) = self.mono_cell(face, cell_w, px);
-            return Spec { face, px, spacing, cell_w, ascent, descent, em, unicode, symbol: false };
+            return Spec {
+                face,
+                spacing,
+                cell_w,
+                ascent,
+                descent,
+                em,
+                unicode,
+                symbol: false,
+            };
         }
         let f = &self.faces[FACE_OF[face as usize]];
         let lm = f.horizontal_line_metrics(px as f32).unwrap();
-        let cell_w = if spacing == 'm' { f.metrics('M', px as f32).advance_width.round() as i32 } else { 0 };
+        let cell_w = if spacing == 'm' {
+            f.metrics('M', px as f32).advance_width.round() as i32
+        } else {
+            0
+        };
         Spec {
             face,
-            px,
             spacing,
             cell_w,
             ascent: lm.ascent.round() as i32,
@@ -228,7 +240,11 @@ impl Catalog {
                             let spec = || self.spec(face, px, spacing, 0, uni);
                             let avg = if spacing == 'm' {
                                 // spec's cell_w
-                                self.faces[FACE_OF[face as usize]].metrics('M', px as f32).advance_width.round() as i32 * 10
+                                self.faces[FACE_OF[face as usize]]
+                                    .metrics('M', px as f32)
+                                    .advance_width
+                                    .round() as i32
+                                    * 10
                             } else {
                                 (px as f32 * 0.55).round() as i32 * 10
                             };
@@ -249,11 +265,22 @@ impl Catalog {
                 continue;
             }
             for &(name, w, h, _) in CELL_ALIASES.iter() {
-                let sw = if name.starts_with("6x13") { "semicondensed" } else { "normal" };
+                let sw = if name.starts_with("6x13") {
+                    "semicondensed"
+                } else {
+                    "normal"
+                };
                 for bold in [false, true] {
                     let spec = || self.spec(MONO + bold as u8, h, 'c', w, uni);
                     let wt = if bold { "bold" } else { "medium" };
-                    add(format!("-misc-fixed-{wt}-r-{sw}--{h}-{}-75-75-c-{}-{enc}", pt10(h, 75), w * 10), &spec);
+                    add(
+                        format!(
+                            "-misc-fixed-{wt}-r-{sw}--{h}-{}-75-75-c-{}-{enc}",
+                            pt10(h, 75),
+                            w * 10
+                        ),
+                        &spec,
+                    );
                 }
             }
             for &px in &sizes {
@@ -262,7 +289,14 @@ impl Catalog {
                     for bold in [false, true] {
                         let spec = || self.spec(MONO + bold as u8, px, 'c', w, uni);
                         let wt = if bold { "bold" } else { "medium" };
-                        add(format!("-misc-fixed-{wt}-r-{sw}--{px}-{}-75-75-c-{}-{enc}", pt10(px, 75), w * 10), &spec);
+                        add(
+                            format!(
+                                "-misc-fixed-{wt}-r-{sw}--{px}-{}-75-75-c-{}-{enc}",
+                                pt10(px, 75),
+                                w * 10
+                            ),
+                            &spec,
+                        );
                     }
                 }
             }
@@ -272,7 +306,10 @@ impl Catalog {
             return;
         }
         for &px in &sizes {
-            let spec = || Spec { symbol: true, ..self.spec(SANS, px, 'p', 0, false) };
+            let spec = || Spec {
+                symbol: true,
+                ..self.spec(SANS, px, 'p', 0, false)
+            };
             let avg = (px as f32 * 0.55).round() as i32 * 10;
             for res in [75, 100] {
                 add(format!("-adobe-symbol-medium-r-normal--{px}-{}-{res}-{res}-p-{avg}-adobe-fontspecific", pt10(px, res)), &spec);
@@ -289,16 +326,27 @@ impl Catalog {
             return Some("-adobe-helvetica-bold-r-normal--12-120-75-75-p-70-iso8859-1".into());
         }
         let &(an, w, h, bold) = CELL_ALIASES.iter().find(|a| a.0 == n)?;
-        let sw = if an.starts_with("6x13") { "semicondensed" } else { "normal" };
+        let sw = if an.starts_with("6x13") {
+            "semicondensed"
+        } else {
+            "normal"
+        };
         let wt = if bold { "bold" } else { "medium" };
-        Some(format!("-misc-fixed-{wt}-r-{sw}--{h}-{}-75-75-c-{}-iso8859-1", pt10(h, 75), w * 10))
+        Some(format!(
+            "-misc-fixed-{wt}-r-{sw}--{h}-{}-75-75-c-{}-iso8859-1",
+            pt10(h, 75),
+            w * 10
+        ))
     }
 
     /// Names matching an XLFD pattern (* and ?, any case), at most max.
     pub fn list(&self, pattern: &str, max: usize) -> Vec<String> {
         let p = pattern.to_ascii_lowercase();
         let mut out = Vec::new();
-        for a in ["fixed", "variable", "cursor", "nil2"].iter().chain(CELL_ALIASES.iter().map(|a| &a.0)) {
+        for a in ["fixed", "variable", "cursor", "nil2"]
+            .iter()
+            .chain(CELL_ALIASES.iter().map(|a| &a.0))
+        {
             if out.len() < max && glob(p.as_bytes(), a.as_bytes()) {
                 out.push(a.to_string());
             }
@@ -316,12 +364,29 @@ impl Catalog {
     pub fn open(&self, name: &str) -> Option<Font> {
         let lower = name.to_ascii_lowercase();
         if lower == "cursor" {
-            return Some(Font { name: "cursor".into(), spec: None, metrics: RefCell::new(HashMap::new()) });
+            return Some(Font {
+                name: "cursor".into(),
+                spec: None,
+                metrics: RefCell::new(HashMap::new()),
+            });
         }
         if lower == "nil2" {
             // xterm's blank pointer: a font of tiny empty cells
-            let spec = Spec { face: MONO, px: 2, spacing: 'c', cell_w: 1, ascent: 2, descent: 0, em: 0.5, unicode: false, symbol: false };
-            return Some(Font { name: "-misc-nil-medium-r-normal--2-20-75-75-c-10-misc-fontspecific".into(), spec: Some(spec), metrics: RefCell::new(HashMap::new()) });
+            let spec = Spec {
+                face: MONO,
+                spacing: 'c',
+                cell_w: 1,
+                ascent: 2,
+                descent: 0,
+                em: 0.5,
+                unicode: false,
+                symbol: false,
+            };
+            return Some(Font {
+                name: "-misc-nil-medium-r-normal--2-20-75-75-c-10-misc-fontspecific".into(),
+                spec: Some(spec),
+                metrics: RefCell::new(HashMap::new()),
+            });
         }
         let target = self.alias(&lower).unwrap_or(lower);
         let mut found = None;
@@ -332,14 +397,20 @@ impl Catalog {
             found.is_none()
         });
         let (n, s) = found?;
-        Some(Font { name: n, spec: Some(s), metrics: RefCell::new(HashMap::new()) })
+        Some(Font {
+            name: n,
+            spec: Some(s),
+            metrics: RefCell::new(HashMap::new()),
+        })
     }
 
     /// The face that has character c, starting with the font's own.
     fn face_for(&self, face: u8, c: char) -> Option<u8> {
         let style = face % 4;
         let order = [face, MONO + style, SANS + style, SERIF + style, MONO, SANS];
-        order.into_iter().find(|&f| self.faces[FACE_OF[f as usize]].lookup_glyph_index(c) != 0)
+        order
+            .into_iter()
+            .find(|&f| self.faces[FACE_OF[f as usize]].lookup_glyph_index(c) != 0)
     }
 
     pub fn info(&self, f: &Font, code: u32) -> Option<CharInfo> {
@@ -351,7 +422,13 @@ impl Catalog {
         let v = if !s.unicode && code > 255 {
             None
         } else if s.spacing != 'p' {
-            Some(CharInfo { lb: 0, rb: s.cell_w as i16, w: s.cell_w as i16, asc: s.ascent as i16, desc: s.descent as i16 })
+            Some(CharInfo {
+                lb: 0,
+                rb: s.cell_w as i16,
+                w: s.cell_w as i16,
+                asc: s.ascent as i16,
+                desc: s.descent as i16,
+            })
         } else {
             self.face_for(s.face, c).map(|face| {
                 let m = self.faces[FACE_OF[face as usize]].metrics(c, s.em);
@@ -374,19 +451,27 @@ impl Catalog {
             return g.clone();
         }
         let (m, a) = self.faces[FACE_OF[face as usize]].rasterize(c, em);
-        let g = Rc::new(Bitmap { xmin: m.xmin, ymin: m.ymin, w: m.width as i32, h: m.height as i32, a });
+        let g = Rc::new(Bitmap {
+            xmin: m.xmin,
+            ymin: m.ymin,
+            w: m.width as i32,
+            h: m.height as i32,
+            a,
+        });
         self.glyphs.borrow_mut().insert(key, g.clone());
         g
     }
 
     /// Lay out code points from pen (x, y) in X pixels; returns the device
     /// coverage box and its coverage, and the pen's end.
-    fn coverage(&self, f: &Font, s: i32, x: i32, y: i32, text: &[u32]) -> (Option<(i32, i32, i32, i32, Vec<u8>)>, i32) {
+    fn coverage(&self, f: &Font, s: i32, x: i32, y: i32, text: &[u32]) -> (Option<Coverage>, i32) {
         let Some(sp) = f.spec else { return (None, x) };
         let mut pen = x;
         let mut pieces = Vec::new();
         for &code in text {
-            let Some(ci) = self.info(f, code) else { continue };
+            let Some(ci) = self.info(f, code) else {
+                continue;
+            };
             if let Some(c) = char_of(&sp, code) {
                 if let Some(face) = self.face_for(sp.face, c) {
                     let em = sp.em * s as f32;
@@ -395,13 +480,20 @@ impl Catalog {
                     let off = if sp.spacing == 'p' {
                         0.0
                     } else {
-                        let adv = self.faces[FACE_OF[face as usize]].metrics(c, em).advance_width;
+                        let adv = self.faces[FACE_OF[face as usize]]
+                            .metrics(c, em)
+                            .advance_width;
                         ((sp.cell_w * s) as f32 - adv) / 2.0
                     };
                     let gx = pen * s + off.round() as i32 + g.xmin;
                     let gy = y * s - (g.ymin + g.h);
                     let cell = if sp.spacing == 'c' {
-                        Some([pen * s, (y - sp.ascent) * s, (pen + sp.cell_w) * s, (y + sp.descent) * s])
+                        Some([
+                            pen * s,
+                            (y - sp.ascent) * s,
+                            (pen + sp.cell_w) * s,
+                            (y + sp.descent) * s,
+                        ])
                     } else {
                         None
                     };
@@ -441,7 +533,10 @@ impl Catalog {
     }
 
     fn width(&self, f: &Font, text: &[u32]) -> i32 {
-        text.iter().filter_map(|&c| self.info(f, c)).map(|i| i.w as i32).sum()
+        text.iter()
+            .filter_map(|&c| self.info(f, c))
+            .map(|i| i.w as i32)
+            .sum()
     }
 }
 
@@ -510,7 +605,13 @@ impl Server {
         let mut r = Vec::new();
         let Some(sp) = f.spec else {
             // the cursor font: glyphs 0..153, 16 x 16
-            let ci = CharInfo { lb: 0, rb: 16, w: 16, asc: 16, desc: 0 };
+            let ci = CharInfo {
+                lb: 0,
+                rb: 16,
+                w: 16,
+                asc: 16,
+                desc: 0,
+            };
             put_ci(&mut r, &ci);
             p32(&mut r, 0);
             put_ci(&mut r, &ci);
@@ -532,7 +633,11 @@ impl Server {
             for hi in 0..=b1 as u32 {
                 for lo in 0..256u32 {
                     let code = hi << 8 | lo;
-                    t.push(if !sp.unicode && code < 32 { CharInfo::default() } else { self.cat.info(f, code).unwrap_or_default() });
+                    t.push(if !sp.unicode && code < 32 {
+                        CharInfo::default()
+                    } else {
+                        self.cat.info(f, code).unwrap_or_default()
+                    });
                 }
             }
             (b1, t)
@@ -542,13 +647,37 @@ impl Server {
             (c, c)
         } else {
             (
-                CharInfo { lb: i16::MAX, rb: i16::MAX, w: i16::MAX, asc: i16::MAX, desc: i16::MAX },
-                CharInfo { lb: i16::MIN, rb: i16::MIN, w: i16::MIN, asc: i16::MIN, desc: i16::MIN },
+                CharInfo {
+                    lb: i16::MAX,
+                    rb: i16::MAX,
+                    w: i16::MAX,
+                    asc: i16::MAX,
+                    desc: i16::MAX,
+                },
+                CharInfo {
+                    lb: i16::MIN,
+                    rb: i16::MIN,
+                    w: i16::MIN,
+                    asc: i16::MIN,
+                    desc: i16::MIN,
+                },
             )
         };
         for c in table.iter().filter(|c| c.w != 0 || c.rb != c.lb) {
-            mn = CharInfo { lb: mn.lb.min(c.lb), rb: mn.rb.min(c.rb), w: mn.w.min(c.w), asc: mn.asc.min(c.asc), desc: mn.desc.min(c.desc) };
-            mx = CharInfo { lb: mx.lb.max(c.lb), rb: mx.rb.max(c.rb), w: mx.w.max(c.w), asc: mx.asc.max(c.asc), desc: mx.desc.max(c.desc) };
+            mn = CharInfo {
+                lb: mn.lb.min(c.lb),
+                rb: mn.rb.min(c.rb),
+                w: mn.w.min(c.w),
+                asc: mn.asc.min(c.asc),
+                desc: mn.desc.min(c.desc),
+            };
+            mx = CharInfo {
+                lb: mx.lb.max(c.lb),
+                rb: mx.rb.max(c.rb),
+                w: mx.w.max(c.w),
+                asc: mx.asc.max(c.asc),
+                desc: mx.desc.max(c.desc),
+            };
         }
         if mn.w == i16::MAX {
             mn = CharInfo::default();
@@ -624,7 +753,9 @@ impl Server {
                 if rq[1] != 0 && n > 0 {
                     n -= 1;
                 }
-                let text: Vec<u32> = (0..n).map(|i| (rq[8 + 2 * i] as u32) << 8 | rq[9 + 2 * i] as u32).collect();
+                let text: Vec<u32> = (0..n)
+                    .map(|i| (rq[8 + 2 * i] as u32) << 8 | rq[9 + 2 * i] as u32)
+                    .collect();
                 let (asc, desc) = f.spec.map_or((16, 0), |s| (s.ascent, s.descent));
                 let (mut oa, mut od, mut w, mut l, mut rr) = (0i32, 0i32, 0i32, 0i32, 0i32);
                 for (i, &c) in text.iter().enumerate() {
@@ -653,7 +784,12 @@ impl Server {
                 let (max, n) = (g16(rq, 4) as usize, g16(rq, 6) as usize);
                 let names = self.cat.list(&latin1(rq, 8, n), max);
                 if self.verbose {
-                    eprintln!("crystalx: list fonts {:?}: {} ({:?})", latin1(rq, 8, n), names.len(), names.first());
+                    eprintln!(
+                        "crystalx: list fonts {:?}: {} ({:?})",
+                        latin1(rq, 8, n),
+                        names.len(),
+                        names.first()
+                    );
                 }
                 let mut r = vec![0u8; 32];
                 s16(&mut r, 8, names.len() as u16);
@@ -708,18 +844,31 @@ impl Server {
             // ImageText: the background box, then the text, both plain copies
             let n = rq[1] as usize;
             let text: Vec<u32> = if wide {
-                (0..n).map(|i| (g8(rq, 16 + 2 * i) as u32) << 8 | g8(rq, 17 + 2 * i) as u32).collect()
+                (0..n)
+                    .map(|i| (g8(rq, 16 + 2 * i) as u32) << 8 | g8(rq, 17 + 2 * i) as u32)
+                    .collect()
             } else {
                 (0..n).map(|i| g8(rq, 16 + i) as u32).collect()
             };
             let f = self.font_of(gc.font)?;
             let sp = f.spec.ok_or(err(BAD_MATCH, 0))?;
             let w = self.cat.width(&f, &text);
-            let bgp = Paint { func: 3, pm: gc.pm, src: Src::Solid(gc.bg), clip: self.clip_of(&gc) };
-            let spans: Vec<(i32, i32, i32)> =
-                ((y - sp.ascent) * s..(y + sp.descent) * s).map(|r| (r, x * s, (x + w) * s)).collect();
+            let bgp = Paint {
+                func: 3,
+                pm: gc.pm,
+                src: Src::Solid(gc.bg),
+                clip: self.clip_of(&gc),
+            };
+            let spans: Vec<(i32, i32, i32)> = ((y - sp.ascent) * s..(y + sp.descent) * s)
+                .map(|r| (r, x * s, (x + w) * s))
+                .collect();
             self.paint_spans(&pix, win, bgp, &spans);
-            let fgp = Paint { func: 3, pm: gc.pm, src: Src::Solid(gc.fg), clip: self.clip_of(&gc) };
+            let fgp = Paint {
+                func: 3,
+                pm: gc.pm,
+                src: Src::Solid(gc.fg),
+                clip: self.clip_of(&gc),
+            };
             self.draw_text(&pix, win, &f, fgp, x, y, &text);
             return Ok(());
         }
@@ -748,7 +897,13 @@ impl Server {
                 break;
             }
             let text: Vec<u32> = (0..len)
-                .map(|i| if wide { (rq[pos + 2 * i] as u32) << 8 | rq[pos + 2 * i + 1] as u32 } else { rq[pos + i] as u32 })
+                .map(|i| {
+                    if wide {
+                        (rq[pos + 2 * i] as u32) << 8 | rq[pos + 2 * i + 1] as u32
+                    } else {
+                        rq[pos + i] as u32
+                    }
+                })
                 .collect();
             pos += len * size;
             pen += delta;
@@ -762,11 +917,22 @@ impl Server {
     /// Draw text in font f with paint, on window win if it is one, else
     /// on pix; returns the pen's end.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_text(&mut self, pix: &crate::raster::PixRef, win: Option<u32>, f: &Font, mut paint: Paint, x: i32, y: i32, text: &[u32]) -> i32 {
+    pub fn draw_text(
+        &mut self,
+        pix: &crate::raster::PixRef,
+        win: Option<u32>,
+        f: &Font,
+        mut paint: Paint,
+        x: i32,
+        y: i32,
+        text: &[u32],
+    ) -> i32 {
         let (cov, end) = self.cat.coverage(f, self.scale, x, y, text);
         if let Some((bx, by, bw, bh, c)) = cov {
             match win {
-                Some(w) => self.paint_win(w, paint, crate::layout::Marks::Cover(bx, by, bw, bh, &c)),
+                Some(w) => {
+                    self.paint_win(w, paint, crate::layout::Marks::Cover(bx, by, bw, bh, &c))
+                }
                 None => {
                     paint.untangle(pix);
                     paint.coverage(&mut pix.borrow_mut(), bx, by, bw, bh, &c);
@@ -790,7 +956,7 @@ mod tests {
             let mut out = Vec::new();
             cat.each_name("", &mut |n, s| {
                 if glob(pat.as_bytes(), n.as_bytes()) {
-                    out.push((n.to_string(), s().px));
+                    out.push((n.to_string(), format!("{:?}", s())));
                 }
                 true
             });
@@ -808,14 +974,20 @@ mod tests {
             let mut pruned = Vec::new();
             cat.each_name(literal(pat), &mut |n, s| {
                 if glob(pat.as_bytes(), n.as_bytes()) {
-                    pruned.push((n.to_string(), s().px));
+                    pruned.push((n.to_string(), format!("{:?}", s())));
                 }
                 true
             });
             assert!(!pruned.is_empty(), "{pat}");
             assert_eq!(pruned, full(pat), "{pat}");
         }
-        assert_eq!(cat.open("fixed").map(|f| f.name), Some("-misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso8859-1".into()));
-        assert_eq!(cat.list("-adobe-helvetica-medium-r-normal--12-*", 1).len(), 1);
+        assert_eq!(
+            cat.open("fixed").map(|f| f.name),
+            Some("-misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso8859-1".into())
+        );
+        assert_eq!(
+            cat.list("-adobe-helvetica-medium-r-normal--12-*", 1).len(),
+            1
+        );
     }
 }

@@ -13,9 +13,9 @@
 //!   quit
 
 use crate::keymap;
-use std::io::Write;
 use crate::proto::*;
 use crate::server::Server;
+use std::io::Write;
 
 fn keysym(name: &str) -> Option<u32> {
     let named = [
@@ -105,7 +105,12 @@ pub fn pointer_to(srv: &mut Server, x: f64, y: f64) {
     let mut hit = 0;
     for &t in &srv.wins[&ROOT].children {
         let w = &srv.wins[&t];
-        if w.mapped && x >= w.x as f64 && y >= w.y as f64 && x < (w.x + w.w) as f64 && y < (w.y + w.h) as f64 {
+        if w.mapped
+            && x >= w.x as f64
+            && y >= w.y as f64
+            && x < (w.x + w.w) as f64
+            && y < (w.y + w.h) as f64
+        {
             hit = t;
         }
     }
@@ -123,7 +128,10 @@ pub fn run(srv: &mut Server, line: &str) -> bool {
     let mut it = line.splitn(2, ' ');
     let cmd = it.next().unwrap_or("");
     let rest = it.next().unwrap_or("").trim();
-    let nums: Vec<f64> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+    let nums: Vec<f64> = rest
+        .split_whitespace()
+        .filter_map(|x| x.parse().ok())
+        .collect();
     match cmd {
         "" => {}
         "quit" => return false,
@@ -138,7 +146,16 @@ pub fn run(srv: &mut Server, line: &str) -> bool {
                     continue;
                 }
                 let w = &srv.wins[&t];
-                println!("{:#x} {}x{}+{}+{} {} {:?}", t, w.w, w.h, w.x, w.y, if w.mapped { "mapped" } else { "unmapped" }, srv.title(t));
+                println!(
+                    "{:#x} {}x{}+{}+{} {} {:?}",
+                    t,
+                    w.w,
+                    w.h,
+                    w.x,
+                    w.y,
+                    if w.mapped { "mapped" } else { "unmapped" },
+                    srv.title(t)
+                );
             }
         }
         "dump" => {
@@ -158,17 +175,25 @@ pub fn run(srv: &mut Server, line: &str) -> bool {
                 }
             };
             let (sw, sh) = (srv.screen_w, srv.screen_h);
-            save(format!("{dir}/screen.png"), sw, sh, &mut |y, buf| crate::screen::rows(srv, y as i32, buf));
+            save(format!("{dir}/screen.png"), sw, sh, &mut |y, buf| {
+                crate::screen::rows(srv, y as i32, buf)
+            });
             let tops: Vec<u32> = srv.wins[&ROOT].children.clone();
             for t in tops {
                 if !srv.viewable(t) || t == SERVER_WIN {
                     continue;
                 }
-                let (Some((w, h)), Some((src, ax, ay))) = (srv.top_size(t), srv.win_source(t)) else { continue };
+                let (Some((w, h)), Some((src, ax, ay))) = (srv.top_size(t), srv.win_source(t))
+                else {
+                    continue;
+                };
                 let vis = crate::visual::get();
                 save(format!("{dir}/{t:x}.png"), w, h, &mut |y, buf| {
                     let p = src.borrow();
-                    p.d.read_to(((y as i32 + ay) * p.pw + ax) as usize, &mut buf[..w as usize]);
+                    p.d.read_to(
+                        ((y as i32 + ay) * p.pw + ax) as usize,
+                        &mut buf[..w as usize],
+                    );
                     if vis.indexed() {
                         buf.iter_mut().for_each(|v| *v = vis.rgb(*v));
                     }
@@ -189,7 +214,11 @@ pub fn run(srv: &mut Server, line: &str) -> bool {
         "key" => key(srv, rest),
         "type" => {
             for ch in rest.chars() {
-                let k = if ch == ' ' { "space".to_string() } else { ch.to_string() };
+                let k = if ch == ' ' {
+                    "space".to_string()
+                } else {
+                    ch.to_string()
+                };
                 key(srv, &k);
             }
         }

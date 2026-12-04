@@ -38,7 +38,7 @@
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::io::{self, FL_END, FL_PAGE_BUF, FL_START, FL_STACK_TOP, PARK_ACK, PARK_REQ};
+use crate::io::{self, FL_END, FL_PAGE_BUF, FL_STACK_TOP, FL_START, PARK_ACK, PARK_REQ};
 use rp235x_hal::rom_data;
 
 pub const REGION_START: u32 = 0x1010_0000;
@@ -238,7 +238,10 @@ extern "C" fn nb_flash_body(op: u32, addr: u32, _len: u32) -> i32 {
         }
     }
     // out of direct mode, then the saved windows, pads and XIP_CTRL
-    wr(QMI_DIRECT_CSR + REG_CLR, DIRECT_EN | DIRECT_ASSERT_CS0N | DIRECT_ASSERT_CS1N);
+    wr(
+        QMI_DIRECT_CSR + REG_CLR,
+        DIRECT_EN | DIRECT_ASSERT_CS0N | DIRECT_ASSERT_CS1N,
+    );
     while rd(QMI_DIRECT_CSR) & (DIRECT_EN | DIRECT_BUSY) != 0 {}
     // SAFETY: as above.
     unsafe {
@@ -258,7 +261,12 @@ extern "C" fn nb_flash_body(op: u32, addr: u32, _len: u32) -> i32 {
     let mut a = offs;
     while a < offs + size {
         // SAFETY: XIP cache maintenance space; one write per line.
-        unsafe { write_volatile((XIP_MAINTENANCE + a + XIP_INVALIDATE_BY_ADDRESS) as *mut u8, 0) };
+        unsafe {
+            write_volatile(
+                (XIP_MAINTENANCE + a + XIP_INVALIDATE_BY_ADDRESS) as *mut u8,
+                0,
+            )
+        };
         a += XIP_LINE;
     }
     rd(QMI_M0 + 4 * (QMI_WINDOW_REGS - 1));
@@ -283,7 +291,10 @@ extern "C" fn nb_flash_body(op: u32, addr: u32, _len: u32) -> i32 {
     // total stall in ms; the microseconds left over in the spare word after it
     let rest = FL_STALL_TOTAL_MS as u32 + 4;
     let us = rd(rest) + dt;
-    wr(FL_STALL_TOTAL_MS as u32, rd(FL_STALL_TOTAL_MS as u32) + us / 1000);
+    wr(
+        FL_STALL_TOTAL_MS as u32,
+        rd(FL_STALL_TOTAL_MS as u32) + us / 1000,
+    );
     wr(rest, us % 1000);
     0
 }
