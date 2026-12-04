@@ -46,7 +46,8 @@ allocator, the link and the target, `thumbv7em-atrans-linux-musleabi`.
 
 Check the memory and peripheral wiring before flashing. Setup lets you
 select the CPU clock (150–348 MHz; the HDMI display runs at 336 MHz) and
-assign pins to match your board.
+assign pins to match your board, or pick a known board (the SparkFun IoT
+RedBoard RP2350) to set all of its pins at once. [Boards](docs/boot-and-io.md#boards)
 
 | Component | Requirement or default wiring |
 |---|---|
@@ -117,8 +118,10 @@ unpack `rp2350-extras-VERSION.zip` on your host and copy the `extras`
 directory to the card. Try `/mnt/sd/extras/games/asteroids` from the shell.
 The release includes `SHA256SUMS` for verifying the downloads.
 
-For swap, use a second partition with a Linux swap signature or a swap file
-at `/mnt/sd/atrans.swp`. [Swap setup with `atrans-mkswap`](docs/atrans-swap.md)
+Swap is on whenever there is a card: a second partition with a Linux swap
+signature, or else a swap file at `/mnt/sd/atrans.swp`, which the board
+makes (64 MiB, in the background) on a card that has neither.
+[Swap setup](docs/atrans-swap.md)
 
 ## Process model and limits
 

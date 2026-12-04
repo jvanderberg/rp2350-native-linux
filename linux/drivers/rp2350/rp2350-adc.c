@@ -3,6 +3,11 @@
  * RP2350B ADC as an IIO device: in_voltage0..7 are GP40-GP47, in_temp the
  * chip's temperature sensor (ADC input 8). One-shot conversions (2 us at
  * clk_adc's 48 MHz), polled.
+ *
+ * raspberrypi,channels (optional, a bit per GP40-GP47, all if absent): the
+ * pins that are Linux's. The boot stub clears the bits of pins core 1 has
+ * (a PSRAM chip select on GP47); the driver leaves those pins alone and
+ * has no in_voltage file for them.
  */
 #include <linux/iio/iio.h>
 #include <linux/io.h>
@@ -107,10 +112,11 @@ static const struct iio_info ra_info = {
 
 static int rp2350_adc_probe(struct platform_device *pdev)
 {
+	struct iio_chan_spec *chans;
 	struct iio_dev *iio;
 	struct rp2350_adc *a;
-	unsigned int n;
-	u32 cs;
+	unsigned int n, k = 0;
+	u32 cs, mask = 0xff;
 
 	iio = devm_iio_device_alloc(&pdev->dev, sizeof(*a));
 	if (!iio)
@@ -127,16 +133,24 @@ static int rp2350_adc_probe(struct platform_device *pdev)
 	writel(CS_EN | CS_TS_EN, a->base + ADC_CS);
 	if (readl_poll_timeout(a->base + ADC_CS, cs, cs & CS_READY, 0, 10000))
 		dev_warn(&pdev->dev, "ADC not ready (clk_adc off?)\n");
-	/* the ADC pins: no digital function, input buffer off, no pulls */
-	for (n = ADC_PIN0; n < ADC_PIN0 + 8; n++) {
-		rp2350_pin_func(n, RP_FUNC_NULL);
-		rp2350_pad(n, RP_PAD_OD, RP_PAD_IE | RP_PAD_PUE | RP_PAD_PDE | RP_PAD_ISO);
+	of_property_read_u32(pdev->dev.of_node, "raspberrypi,channels", &mask);
+	chans = devm_kcalloc(&pdev->dev, ARRAY_SIZE(ra_channels), sizeof(*chans), GFP_KERNEL);
+	if (!chans)
+		return -ENOMEM;
+	/* Linux's ADC pins: no digital function, input buffer off, no pulls */
+	for (n = 0; n < 8; n++) {
+		if (!(mask & BIT(n)))
+			continue;
+		rp2350_pin_func(ADC_PIN0 + n, RP_FUNC_NULL);
+		rp2350_pad(ADC_PIN0 + n, RP_PAD_OD, RP_PAD_IE | RP_PAD_PUE | RP_PAD_PDE | RP_PAD_ISO);
+		chans[k++] = ra_channels[n];
 	}
+	chans[k++] = ra_channels[TEMP_CH];
 	iio->name = "rp2350-adc";
 	iio->info = &ra_info;
 	iio->modes = INDIO_DIRECT_MODE;
-	iio->channels = ra_channels;
-	iio->num_channels = ARRAY_SIZE(ra_channels);
+	iio->channels = chans;
+	iio->num_channels = k;
 	return devm_iio_device_register(&pdev->dev, iio);
 }
 

@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# extras-gcc.sh ZIP: in the build container (tools/release.sh), after
-# build-all.sh: build the extras/ programs with ATRANS gcc and bundle their
-# sources, data files and binaries.
+# extras-gcc.sh ZIP [TINYRUST_TAR [RUST_OBJ]]: in the build container
+# (tools/release.sh), after build-all.sh: build the extras/ programs with
+# ATRANS gcc and bundle their sources, data files and binaries.
+# TINYRUST_TAR, tinyrust's board tree (tinyrust-board/pack-board.sh), goes in
+# as extras/tinyrust/, where extras/rust's build.sh scripts look for the
+# compiler. RUST_OBJ: a directory of PORT.o, extras/rust/PORT compiled by the
+# host tinyrust (-c), each linked here into extras/rust/PORT/PORT with that
+# tree's std and runtime, as the board's tinyrust links them with its cc.
 # Needs the ATRANS toolchain (atrans/run-build.sh) and, for ws2812, the
 # pins build's pioasm and ATRANS libpio (pins/run-build.sh).
 # bbs isn't built: bbsctl builds it on the board, for the directory it is
 # in (BBSDIR).
 set -euo pipefail
 ZIP=$1
+TINYRUST_TAR=${2:-}
+RUST_OBJ=${3:-}
 BR=/work/atrans-br
 A=$BR/host/bin
 PIO=/out/pins-root/usr/lib/atrans
@@ -44,7 +51,29 @@ for package in zip unzip; do
 	cp /work/atrans-buildroot/package/"$package"/*.patch "zip/source/$package/"
 done
 
-# the binaries: every ELF file in the tree
+if [ -n "$TINYRUST_TAR" ]; then
+	tar -xf "$TINYRUST_TAR"
+	[ -x tinyrust/tinyrust ] || { echo "extras-gcc: no tinyrust/tinyrust in $TINYRUST_TAR" >&2; exit 1; }
+fi
+if [ -n "$RUST_OBJ" ]; then
+	TL=tinyrust/lib/thumbv7em-atrans-linux-musleabi
+	[ -f $TL/libstd.a ] || { echo "extras-gcc: RUST_OBJ needs tinyrust's tree (TINYRUST_TAR)" >&2; exit 1; }
+	n=0
+	for o in "$RUST_OBJ"/*.o; do
+		[ -e "$o" ] || continue
+		p=$(basename "$o" .o)
+		# the port's C helpers too (stackfall's term.c), as its build.sh
+		# gives them to tinyrust
+		c=()
+		for f in rust/$p/*.c; do [ -e "$f" ] && c+=("$f"); done
+		atrans-gcc -O2 -o rust/$p/$p "$o" ${c[@]+"${c[@]}"} $TL/libstd.a $TL/librsrt.a
+		echo "built rust/$p/$p"
+		n=$((n + 1))
+	done
+	[ $n -gt 0 ] || { echo "extras-gcc: no objects in $RUST_OBJ" >&2; exit 1; }
+fi
+
+# the binaries: every ELF file in the tree (tinyrust's too)
 mapfile -t bins < <(find . -type f -print0 | xargs -0 python3 -c '
 import sys
 for f in sys.argv[1:]:

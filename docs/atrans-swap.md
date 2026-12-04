@@ -31,17 +31,22 @@ echo age 10 > /proc/atrans-swap       # ...of processes asleep at least 10 s
   mapped to device sectors once, with `bmap`, as `swapon` does. After that
   the I/O goes straight to the device, bypassing the filesystem. The file is
   marked `S_SWAPFILE`, so it can't be written or truncated while in use. It
-  must have no holes. Make it with
-  `dd if=/dev/zero of=/mnt/sd/atrans.swp bs=64k count=1024` (64 MiB) and
-  `atrans-mkswap /mnt/sd/atrans.swp`. Don't use `bs=1M`: dd then needs a
-  1 MiB buffer in one piece, which fragmented memory rarely has.
+  must have no holes. The board makes `/mnt/sd/atrans.swp` itself (below);
+  by hand, `dd if=/dev/zero of=FILE bs=64k count=1024` (64 MiB) and
+  `atrans-mkswap FILE`. Don't use `bs=1M`: dd then needs a 1 MiB buffer in
+  one piece, which fragmented memory rarely has.
 - **At boot,** `/etc/init.d/S04atransswap` runs `atrans-swapon`, and so does
   `S03sd` when a card goes in. `atrans-swapon` takes the first block device
   with a swap signature, or else `/mnt/sd/atrans.swp`, and does nothing if
-  swap is already on. `S04atransswap` then sets `age 10` and `low 1536`:
-  with less than 1.5 MiB free (free pages plus the pool's free space), a
-  process asleep for 10 s goes to the card, one a second. When the card
-  comes out, `S03sd` writes `off`.
+  swap is already on. On a card with neither (and 80 MiB free) it makes
+  `/mnt/sd/atrans.swp` in the background: 64 MiB of zeros, 1 MiB at a time,
+  each synced, as `atrans.swp.new`, renamed when whole, then
+  `atrans-mkswap` and swap on, about 30 s after the card is mounted. A file
+  `/mnt/sd/atrans.swp.off` keeps a card without one. `S04atransswap` sets
+  `age 10` and `low 1536` first, whether or not swap is on yet: with less
+  than 1.5 MiB free (free pages plus the pool's free space), a process
+  asleep for 10 s goes to the card, one a second. When the card comes out,
+  `S03sd` writes `off`.
 - **Without `low`,** processes are swapped out only when a block can't be
   found, or when the kernel side is short of memory (below).
 

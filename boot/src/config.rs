@@ -1,7 +1,8 @@
 //! The board config: what this board has where (the PSRAM's chip select,
 //! the SD card's and the Wi-Fi radio's pins), the CPU speed, the Wi-Fi
 //! network, how long the boot waits for a key, the HDMI display and what
-//! the USB port is while Linux runs. It is set in the setup
+//! the USB port is while Linux runs, and the system name (Linux's
+//! hostname). It is set in the setup
 //! screen (`setup`), the only place that writes it, and kept in the 4 KB
 //! flash sector at `ADDR`. Linux never writes it (flash.rs refuses the
 //! sector to Linux); the stub tells Linux what it needs through the device
@@ -14,7 +15,7 @@
 //! | 0 | magic "RPCF" |
 //! | 4 | version (u16), bytes covered `LEN` (u16) |
 //! | 8 | CRC-32 (IEEE) of bytes 12..LEN |
-//! | 12 | CPU speed (index into `board::CPU_PRESETS`), countdown (s), PSRAM CS pin (0xff: find it), 0 |
+//! | 12 | CPU speed (index into `board::CPU_PRESETS`), countdown (s), PSRAM CS pin (0xff: find it), board (index into `boards::BOARDS`; 0: generic) |
 //! | 16 | SD card: MISO, CS, SCK, MOSI |
 //! | 20 | Wi-Fi: WL_ON, DIO, CS, CLK |
 //! | 24 | SSID length, passphrase length, 0, 0 |
@@ -23,13 +24,16 @@
 //! | 124 | display (0: off; else `glass::mode::MODES` index + 1), USB port (`USB_*`), 0, 0 |
 //! | 128 | HDMI: the + pins of CK, D0, D1, D2 (all 0: the DVI Sock's) |
 //! | 132 | PSRAM past 8 MiB (0: unused; 1: Linux's ATRANS high pool), flash and PSRAM clock (`QMI_*`), 0, 0 |
-//! | 136 | reserved for options to come, zero (covered by the CRC) |
+//! | 136 | system name length (0: `NAME_DEFAULT`), 0, 0, 0 |
+//! | 140 | system name (32 bytes): Linux's hostname |
+//! | 172 | reserved for options to come, zero (covered by the CRC) |
 //! | 1024 | not used |
 //!
 //! The sector as tools/wifi.sh left it (magic "WIFI", the network only) is
 //! not a config, but setup starts from its network.
 
 use crate::board::CPU_PRESETS;
+use crate::boards;
 use crate::pins::{self, SpiRole};
 use core::ptr::read_volatile;
 
@@ -54,6 +58,8 @@ pub const USB_KEYBOARD: u8 = 1;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     pub cpu: u8,
+    /// Which board (`boards::BOARDS`): its power switches, Linux's pins.
+    pub board: u8,
     pub countdown: u8,
     pub psram_cs: u8,
     /// MISO, CS, SCK, MOSI
@@ -74,6 +80,22 @@ pub struct Config {
     pub psram_high: u8,
     /// `QMI_*`: how fast the flash and the PSRAM run.
     pub qmi: u8,
+    /// The system name, Linux's hostname (`name`); length 0: `NAME_DEFAULT`.
+    pub name: [u8; NAME_MAX],
+    pub name_len: u8,
+}
+
+/// The system name when none is set.
+pub const NAME_DEFAULT: &[u8] = b"rp2350";
+pub const NAME_MAX: usize = 32;
+
+/// Whether `n` can be a system name: a hostname label (RFC 1123), 1 to
+/// `NAME_MAX` letters, digits and hyphens, no hyphen first or last.
+pub fn name_ok(n: &[u8]) -> bool {
+    (1..=NAME_MAX).contains(&n.len())
+        && n.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+        && n[0] != b'-'
+        && n[n.len() - 1] != b'-'
 }
 
 /// The flash and PSRAM clock (QMI SCK, clk_sys over a whole divider): full
@@ -110,6 +132,7 @@ impl Config {
     /// PSRAM found at boot; stock clocks.
     pub const DEFAULT: Config = Config {
         cpu: 0,
+        board: boards::GENERIC,
         countdown: 10,
         psram_cs: CS_AUTO,
         sd: [8, 9, 10, 11],
@@ -123,11 +146,46 @@ impl Config {
         hdmi: [0; 4],
         psram_high: PSRAM_HIGH_OFF,
         qmi: QMI_FULL,
+        name: [0; NAME_MAX],
+        name_len: 0,
     };
 
     /// The most the flash and PSRAM clock may be (`board::qmi_clkdiv`).
     pub fn qmi_max_hz(&self) -> u32 {
         if self.qmi == QMI_REDUCED { 88_000_000 } else { 116_000_000 }
+    }
+
+    /// Board `b`'s defaults: its pins, stock clocks, no display, no network.
+    pub fn for_board(b: u8) -> Config {
+        let d = boards::get(b);
+        Config {
+            board: b,
+            psram_cs: d.psram_cs,
+            sd: d.sd,
+            wifi: d.wifi,
+            hdmi: d.hdmi,
+            ..Config::DEFAULT
+        }
+    }
+
+    pub fn board(&self) -> &'static boards::Board {
+        boards::get(self.board)
+    }
+
+    /// Whether the board sets the pins (any board but the generic one).
+    pub fn board_fixed(&self) -> bool {
+        self.board != boards::GENERIC
+    }
+
+    /// A board that sets the pins: its own, whatever the sector held.
+    fn board_pins(&mut self) {
+        if self.board_fixed() {
+            let d = self.board();
+            self.psram_cs = d.psram_cs;
+            self.sd = d.sd;
+            self.wifi = d.wifi;
+            self.hdmi = d.hdmi;
+        }
     }
 
     /// The display's mode, if it is on.
@@ -138,6 +196,14 @@ impl Config {
     /// The HDMI pairs' + pins (CK, D0, D1, D2).
     pub fn hdmi_pins(&self) -> [u8; 4] {
         if self.hdmi == [0; 4] { glass::hstx::DVI_SOCK } else { self.hdmi }
+    }
+
+    /// The system name (Linux's hostname).
+    pub fn name(&self) -> &[u8] {
+        match usize::from(self.name_len).min(NAME_MAX) {
+            0 => NAME_DEFAULT,
+            n => &self.name[..n],
+        }
     }
 
     pub fn ssid(&self) -> &[u8] {
@@ -167,6 +233,7 @@ impl Config {
         }
         let mut c = Config {
             cpu: b(12),
+            board: b(15),
             countdown: b(13),
             psram_cs: b(14),
             sd: [b(16), b(17), b(18), b(19)],
@@ -180,13 +247,19 @@ impl Config {
             hdmi: [b(128), b(129), b(130), b(131)],
             psram_high: b(132),
             qmi: b(133),
+            name: [0; NAME_MAX],
+            name_len: b(136),
         };
+        for i in 0..NAME_MAX {
+            c.name[i] = b(140 + i);
+        }
         for i in 0..32 {
             c.ssid[i] = b(28 + i);
         }
         for i in 0..64 {
             c.pass[i] = b(60 + i);
         }
+        c.board_pins();
         if c.check().is_err() {
             return Err(Missing::Invalid);
         }
@@ -226,6 +299,7 @@ impl Config {
         out[12] = self.cpu;
         out[13] = self.countdown;
         out[14] = self.psram_cs;
+        out[15] = self.board;
         out[16..20].copy_from_slice(&self.sd);
         out[20..24].copy_from_slice(&self.wifi);
         out[24] = self.ssid_len;
@@ -237,6 +311,8 @@ impl Config {
         out[128..132].copy_from_slice(&self.hdmi);
         out[132] = self.psram_high;
         out[133] = self.qmi;
+        out[136] = self.name_len;
+        out[140..140 + NAME_MAX].copy_from_slice(&self.name);
         let crc = crc32(out[12..LEN].iter().copied());
         out[8..12].copy_from_slice(&crc.to_le_bytes());
     }
@@ -245,6 +321,9 @@ impl Config {
     pub fn check(&self) -> Result<(), &'static str> {
         if usize::from(self.cpu) >= CPU_PRESETS.len() {
             return Err("unknown CPU speed");
+        }
+        if usize::from(self.board) >= boards::BOARDS.len() {
+            return Err("unknown board");
         }
         if self.countdown > COUNTDOWN_MAX {
             return Err("countdown is more than 60 s");
@@ -265,6 +344,9 @@ impl Config {
         let (dio, clk) = (self.wifi[WL_DIO], self.wifi[WL_CLK]);
         if !(dio < 32 && clk < 32 || dio >= 16 && clk >= 16) {
             return Err("Wi-Fi DIO and CLK must both be in GP0-31 or in GP16-47");
+        }
+        if usize::from(self.name_len) > NAME_MAX || !name_ok(self.name()) {
+            return Err("a system name is 1 to 32 letters, digits and hyphens");
         }
         if self.ssid_len > 32 || self.pass_len > 64 {
             return Err("network name or passphrase too long");
@@ -330,6 +412,9 @@ impl Config {
         for (p, n) in self.wifi.iter().zip(["WL_ON", "WL_D", "WL_CS", "WL_CLK"]) {
             l.push(*p, n);
         }
+        for &(p, n) in self.board().power {
+            l.push(p, n);
+        }
         if self.display != 0 {
             let names = [["HDMI_CK+", "HDMI_CK-"], ["HDMI_D0+", "HDMI_D0-"], ["HDMI_D1+", "HDMI_D1-"], ["HDMI_D2+", "HDMI_D2-"]];
             for (p, [np, nn]) in self.hdmi_pins().into_iter().zip(names) {
@@ -344,12 +429,12 @@ impl Config {
 /// A short fixed list of (pin, name), without an allocator.
 pub mod heapless_pins {
     pub struct List {
-        items: [(u8, &'static str); 17],
+        items: [(u8, &'static str); 20],
         len: usize,
     }
     impl List {
         pub const fn new() -> Self {
-            List { items: [(0, ""); 17], len: 0 }
+            List { items: [(0, ""); 20], len: 0 }
         }
         pub fn push(&mut self, p: u8, n: &'static str) {
             if self.len < self.items.len() {

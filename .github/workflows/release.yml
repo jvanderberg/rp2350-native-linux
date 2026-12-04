@@ -25,6 +25,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # git describe, for the version
+          submodules: true # tinyrust, for the extras zip
 
       - name: Disk space
         run: df -h / # the work volume reaches about 12 GB; the runner has over 100 free

@@ -319,11 +319,19 @@ unsigned long atrans_pool_lend(unsigned long pages)
  * ramfs (tmpfs here) pages too: they sit on the unevictable list, so a few
  * hundred KiB in /tmp and /run would keep the cache "not low", and nothing
  * would be lent with free pages at the min watermark and megabytes free in
- * the pool. */
+ * the pool. Nor their dirty pages and those under writeback: reclaim can't
+ * take them until the device has them. Writing to the SD card faster than
+ * it takes the data (dd from /dev/zero) kept ~440 KiB of the LRUs waiting
+ * on it, the cache "not low", and the writer was OOM-killed with 2 MiB free
+ * in the pool. */
 static unsigned long file_lru_pages(void)
 {
-	return global_node_page_state(NR_ACTIVE_FILE) +
-	       global_node_page_state(NR_INACTIVE_FILE);
+	long n = global_node_page_state(NR_ACTIVE_FILE) +
+		 global_node_page_state(NR_INACTIVE_FILE) -
+		 global_node_page_state(NR_FILE_DIRTY) -
+		 global_node_page_state(NR_WRITEBACK);
+
+	return n > 0 ? n : 0;
 }
 
 static unsigned long pool_lendable(void)

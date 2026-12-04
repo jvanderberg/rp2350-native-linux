@@ -126,6 +126,8 @@ pub fn init() {
 }
 
 // Linux calls this: interrupts off, onto the SRAM stack, the body, back.
+// The SRAM stack is below the stub's own (main.rs's MSPLIM, the stack
+// limit): no limit while on it, the caller's back after (Linux has none).
 core::arch::global_asm!(
     ".section .data.ram_func.flash_entry,\"ax\",%progbits",
     ".balign 4",
@@ -133,16 +135,20 @@ core::arch::global_asm!(
     ".type nb_flash_entry,%function",
     ".thumb_func",
     "nb_flash_entry:",
-    "push {{r4, r5, r6, lr}}",
+    "push {{r4, r5, r6, r7, lr}}",
     "mrs r5, primask",
     "cpsid i",
+    "mrs r7, msplim",
+    "movs r6, #0",
+    "msr msplim, r6",
     "mov r4, sp",
     "ldr r6, ={top}",
     "mov sp, r6",
     "bl nb_flash_body",
     "mov sp, r4",
+    "msr msplim, r7",
     "msr primask, r5",
-    "pop {{r4, r5, r6, pc}}",
+    "pop {{r4, r5, r6, r7, pc}}",
     ".ltorg",
     ".size nb_flash_entry, . - nb_flash_entry",
     top = const FL_STACK_TOP,

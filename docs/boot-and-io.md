@@ -44,6 +44,8 @@ writes it: Linux's flash routine refuses that sector.
 
 | Setting | Values |
 |---|---|
+| Board | Pico 2 W wiring (generic, the default) or a known board ([Boards](#boards)): picking one sets all its pins and defaults at once |
+| System name | Linux's hostname, `rp2350` unless set: 1 to 32 letters, digits and hyphens. The stub gives it to the kernel (`hostname=` in the bootargs), so it is the shell prompt's, `NAME.local` over mDNS and the login prompt's. Picking a board or restoring the defaults keeps it |
 | CPU speed | one of those below (set by the display's mode while the display is on) |
 | PSRAM chip select | GP0, GP8, GP19 or GP47 (the pins QMI CS1 can be on), or found at boot |
 | PSRAM past 8 MiB | unused (the default), or Linux's programs: on a 16 MiB chip, the upper half becomes the ATRANS high pool ([memory.md](memory.md#the-high-pool)) |
@@ -52,7 +54,7 @@ writes it: Linux's flash routine refuses that sector.
 | Wi-Fi radio | WL_ON, DIO, CS, CLK: any pins, with DIO and CLK both in GP0–31 or both in GP16–47 (PIO0 sees 32 at a time) |
 | Wi-Fi network | name and WPA passphrase (none for an open network) |
 | Display | off, or an HDMI mode ([HDMI display and USB keyboards](display.md)) |
-| HDMI pins | the + pins of the CK, D0, D1 and D2 pairs in GP12–19 (the DVI Sock's by default) |
+| HDMI pins | the + pins of the CK, D0, D1 and D2 pairs in GP12–19 (the DVI Sock's by default; `14 12 16 18` for Adafruit's 22-pin HSTX FPC and its DVI adapter) |
 | USB port (Linux) | the console, or a host for keyboards (only with the display on) |
 | Setup countdown | 0–60 s, 10 by default |
 
@@ -69,7 +71,7 @@ network, as before, so a board without a terminal keeps booting; save in
 setup to replace it.
 
 **The screen.** Up and down choose a line, and left and right change its
-value. Enter on CPU speed, PSRAM chip select, PSRAM past 8 MiB, Flash/PSRAM clock, SD card
+value; the screen scrolls when the lines don't all fit. Enter on Board, CPU speed, PSRAM chip select, PSRAM past 8 MiB, Flash/PSRAM clock, SD card
 pins, Display or USB port opens a list of the choices (up and down, Enter to take one; a choice
 whose pins something else uses says so). On the Wi-Fi lines, the HDMI pins
 and the countdown, Enter types a value. On an action, it runs it. Esc cancels, and Ctrl-L draws the
@@ -79,9 +81,45 @@ address-dependent pattern and its complement: a few seconds for 16 MiB), test th
 card (it reports the card's size; pins the radio or the PSRAM has are
 refused) and the radio (it powers the chip and reads its bus test word,
 0xFEEDBEAD), save and boot, boot the saved settings (dropping what was
-changed on the screen), and restore the defaults. Saving checks the config first:
+changed on the screen), and restore the defaults (the board's). Saving checks the config first:
 no pin used twice, the SD pins on one SPI block, a passphrase of 8 to 63
 characters. A new CPU speed takes a reboot, which skips the countdown.
+
+### Boards
+
+The Board line sets a board's pins and defaults in one go (the network is
+kept); left and right don't change it, only its list. A known board's
+pins are its wiring: setup dims their lines and won't change them, and a
+saved config takes them from the board when it loads. The generic board's
+pins can all be changed. The board stays in the config (`boot/src/boards.rs`) and
+also decides what the config's pins don't: power switches core 1 turns on
+at the start of the boot and keeps from Linux, where Linux's I2C1 and SPI0
+are, the device tree's `model`, and names for the board's other pins in
+`gpio-line-names`. One kernel and device tree serve every board: the stub
+rewrites the tree for it ([fdt.rs](../boot/src/fdt.rs)).
+
+| | Pico 2 W wiring (generic) | SparkFun IoT RedBoard RP2350 |
+|---|---|---|
+| PSRAM CS | found at boot | GP47 |
+| SD card (SPI1) | GP8–11 | GP8–11, card detect on GP2 (low: a card) |
+| Wi-Fi WL_ON, DIO, CS, CLK | GP23, 24, 25, 29 | GP24, 38, 36, 37 |
+| HDMI CK+, D0+, D1+, D2+ | DVI Sock: 14, 12, 18, 16 | Adafruit HSTX FPC: 14, 12, 16, 18 |
+| Power switch (core 1, high) | none | GP7: the 3.3V_P regulator (SD card, Qwiic port and its pull-ups, RGB LED) |
+| Linux I2C0 SDA, SCL | GP4, 5 | GP4, 5 (Qwiic, the MAX17048 fuel gauge at 0x36) |
+| Linux I2C1 SDA, SCL | GP6, 7 | GP30, 31 (header D4, D5) |
+| Linux SPI0 RX, CS, SCK, TX | GP16–19 | GP20–23 (header D12, D10, D13, D11) |
+| Linux ADC | GP40–47 | GP40–46 (A0–A5, and GP46: the input voltage × 10/51.2); GP47 is the PSRAM's |
+| Other pins, named for Linux | | GP3 RGB_LED (WS2812), GP6 BATT_ALERT, GP25 STAT_LED, GP26 5V_SRC, GP27 BATT_PWR, GP39 USER_BTN (low: pressed) |
+
+The RedBoard's pins are from SparkFun's schematic
+([SparkFun_IoT_RedBoard-RP2350](https://github.com/sparkfun/SparkFun_IoT_RedBoard-RP2350),
+`Hardware/`). Its USB-C port is a device port only: for USB keyboards it
+needs a hub that powers it.
+
+**ADC channels.** When core 1 has some of GP40–47 (a PSRAM chip select on
+GP47), the stub clears their bits in the ADC node's `raspberrypi,channels`;
+the driver leaves those pins alone and has no `in_voltage` file for them.
+The ADC goes off only when core 1 has all its pins.
 
 **Failed boots.** POWMAN's scratch registers survive the watchdog's chip
 resets (`boot/src/boot.rs`). The stub counts each boot as it starts; Linux
@@ -125,7 +163,7 @@ from `sram-text`, and adds `tty0` to the kernel's consoles
 | 200 MHz | 1.10 V | 100 MHz |
 | 250 MHz | 1.15 V | 83 MHz |
 | 300 MHz | 1.15 V | 100 MHz |
-| 348 MHz | 1.20 V | 116 MHz |
+| 348 MHz | 1.30 V | 116 MHz |
 | 336 MHz (HDMI) | 1.20 V | 112 MHz |
 
 336 MHz is the display's (every mode's pixel clock is 336 MHz over the
@@ -146,6 +184,15 @@ and Wi-Fi up, and:
 | 250 MHz | 166.3 | 4.20 s | 4.13 s |
 | 300 MHz | 199.1 | 3.54 s | 3.39 s |
 | 348 MHz | 231.0 | 3.09 s | 3.32 s |
+
+348 MHz used to run at 1.20 V. That held on the Pico 2 W, but on a
+SparkFun IoT RedBoard RP2350 it corrupted the kernel's stack within a
+minute of copying files over ssh onto the SD card: an oops in a dropbear
+`clock_gettime` (return address 0, `put_timespec64`), or a hang that took
+core 1 with it. It did so with the reduced Flash/PSRAM clock too, and not
+at 150 MHz. At 1.30 V, the most the regulator gives without unlocking
+higher voltages, the same load (18 MB tar over ssh onto the card, again and
+again, with ssh sessions reading the card meanwhile) ran clean.
 
 Most of what the system does waits on the flash and the PSRAM, so 250 MHz
 (at 83 MHz on the QSPI bus) is slower than 200 MHz (at 100 MHz).
@@ -360,7 +407,7 @@ The kernel starts init without `PATH`, so `overlay-init` sets it.
 | `S40network` | `eth0` with `udhcpc` in the background |
 | `S41linkwatch` | `S41linkwatch event` (from watchd) renews the lease when the link comes back |
 | `S42watchd` | `watchd` (`tests/watchd.c`): polls the card's size and `eth0`'s carrier every 2 s and runs the scripts above when they change |
-| `S45mdnsd` | `mdnsd` (`tests/mdnsd.c`): answers as `rp2350.local` (the hostname) over mDNS and advertises ssh and telnet for service browsers |
+| `S45mdnsd` | `mdnsd` (`tests/mdnsd.c`): answers as `NAME.local` (the hostname: setup's system name, `rp2350.local` by default) over mDNS and advertises ssh and telnet for service browsers |
 | `S50dropbear` | SSH on port 22, if `dropbear` is in the image. Host keys go in `/home/dropbear` |
 | `S50telnet` | `telnetd` on port 23 |
 | `S99oomadj` | Keeps the OOM killer off the daemons (`oom_score_adj` -1000; -999 for those that start sessions or jobs) |

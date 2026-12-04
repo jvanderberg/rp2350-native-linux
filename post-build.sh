@@ -42,21 +42,53 @@ cat > "$1/usr/sbin/atrans-swapon" <<'SWAPON'
 #!/bin/sh
 # atrans-swapon [DEVICE|FILE]: start swapping ATRANS processes to it. With
 # no argument: the first block device with a Linux swap signature, else
-# /mnt/sd/atrans.swp (made with: dd if=/dev/zero of=/mnt/sd/atrans.swp
-# bs=64k count=1024 && atrans-mkswap /mnt/sd/atrans.swp; bs=1M needs a 1 MiB
-# kernel buffer, which fragmented memory rarely has). See /proc/atrans-swap.
+# /mnt/sd/atrans.swp. A card with neither gets that file: 64 MiB, made in
+# the background (about 30 s) and used once it is whole. To make one by
+# hand: dd if=/dev/zero of=FILE bs=64k count=1024 && atrans-mkswap FILE
+# (bs=1M needs a 1 MiB kernel buffer, which fragmented memory rarely has).
+# A file /mnt/sd/atrans.swp.off keeps a card without one. See
+# /proc/atrans-swap.
 [ -w /proc/atrans-swap ] || exit 0
+f=/mnt/sd/atrans.swp
+lock=/run/atrans-swapfile
+on() { echo "$1" > /proc/atrans-swap && echo "atrans-swapon: $1"; }
+# the background part: the file under another name, 1 MiB at a time, each
+# synced (the card takes about 2 MB/s), renamed when whole, then used
+if [ "$1" = --make ]; then
+  t=$f.new
+  rm -f $t
+  i=0
+  while [ $i -lt 64 ]; do
+    dd if=/dev/zero of=$t bs=64k count=16 seek=$((i * 16)) conv=notrunc,fsync 2>/dev/null ||
+      { rm -f $t $lock; exit 1; }
+    i=$((i + 1))
+  done
+  mv $t $f && atrans-mkswap $f > /dev/null && on $f > /dev/console
+  rm -f $lock
+  exit 0
+fi
 grep -q '^swap /' /proc/atrans-swap && exit 0	# already on
 is_swap() { [ "$(dd if="$1" bs=1 skip=4086 count=10 2>/dev/null)" = SWAPSPACE2 ]; }
-on() { echo "$1" > /proc/atrans-swap && echo "atrans-swapon: $1"; }
 if [ -n "$1" ]; then on "$1"; exit; fi
 for d in /sys/class/block/*; do
   n=${d##*/}
   case $n in ram*|loop*|mtdblock*) continue;; esac
   [ -b /dev/$n ] && is_swap /dev/$n && on /dev/$n && exit 0
 done
-f=/mnt/sd/atrans.swp
-[ -f $f ] && is_swap $f && on $f
+if [ -f $f ]; then
+  is_swap $f && on $f
+  exit 0
+fi
+# none: make it, on a mounted card with room (the file and 16 MiB more),
+# unless that is already under way
+grep -q ' /mnt/sd ' /proc/mounts || exit 0
+[ -e $f.off ] && exit 0
+[ -f $lock ] && kill -0 "$(cat $lock)" 2>/dev/null && exit 0
+room=$(df -k /mnt/sd | awk 'NR == 2 { print $4 }')
+[ "${room:-0}" -ge $((80 * 1024)) ] || exit 0
+"$0" --make < /dev/null > /dev/null 2>&1 &
+echo $! > $lock
+echo "atrans-swapon: making $f (64 MiB) in the background"
 exit 0
 SWAPON
 chmod +x "$1/usr/sbin/atrans-swapon"
@@ -65,13 +97,13 @@ cat > "$1/etc/init.d/S04atransswap" <<'INIT'
 # swap for ATRANS processes (rp2350-atrans-swap.c), after S03sd. With less
 # than 1.5 MiB free (pages plus the ATRANS pool's free space), a process
 # idle for 10 s is swapped out, one a second: idle login sessions go to the
-# card before memory runs out, and come back when they are typed into.
+# card before memory runs out, and come back when they are typed into. The
+# settings come first: swap may come on later (a swap file being made).
 [ "$1" = start ] || exit 0
+[ -w /proc/atrans-swap ] || exit 0
+echo "age 10" > /proc/atrans-swap
+echo "low 1536" > /proc/atrans-swap
 atrans-swapon
-if grep -q '^swap /' /proc/atrans-swap 2>/dev/null; then
-  echo "age 10" > /proc/atrans-swap
-  echo "low 1536" > /proc/atrans-swap
-fi
 exit 0
 INIT
 chmod +x "$1/etc/init.d/S04atransswap"

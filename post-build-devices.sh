@@ -463,7 +463,7 @@ S
 cat > "$T/sbin/glass-login" <<'S'
 #!/bin/hush
 cat /etc/issue 2>/dev/null
-read -r host < /etc/hostname
+read -r host < /proc/sys/kernel/hostname
 while :; do
   printf '%s login: ' "$host"
   read -r user || exit 1
@@ -488,6 +488,11 @@ exec /sbin/getty -L console 0 "$t"
 S
 chmod 755 "$T/sbin/console-getty"
 sed -i 's|^console::respawn:/sbin/getty .*|console::respawn:/sbin/console-getty|' "$T/etc/inittab"
+# The hostname is the system name from setup, which the stub gives the
+# kernel (hostname= in bootargs); /etc/hostname (rp2350) only when the
+# kernel has none ("(none)": a stub from before the name)
+sed -i 's|^::sysinit:/bin/hostname -F /etc/hostname$|::sysinit:/bin/sh -c '"'"'read -r h < /proc/sys/kernel/hostname; [ "$h" != "(none)" ] \|\| hostname -F /etc/hostname'"'"'|' "$T/etc/inittab"
+grep -q '^::sysinit:/bin/sh -c .*hostname -F /etc/hostname' "$T/etc/inittab" || { echo "post-build: inittab's hostname line changed" >&2; exit 1; }
 # Consoles 2-4 (Alt-F2..F4): a login each, in glassterm when it can start,
 # else the plain one. (init's askfirst waits for Enter only with an MMU:
 # here it runs at once, like respawn.) An X program run in any of them

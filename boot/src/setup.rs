@@ -9,9 +9,16 @@
 //! countdown.
 //!
 //! Keys: up/down choose a line, left/right change its value, Enter opens a
-//! line's list (CPU speed, PSRAM chip select, PSRAM past 8 MiB, flash and
-//! PSRAM clock, SD card pins, display, USB port), edits its text (Wi-Fi pins and network, HDMI pins, countdown) or
-//! runs the action, Esc cancels, Ctrl-L draws the screen again.
+//! line's list (board, CPU speed, PSRAM chip select, PSRAM past 8 MiB, flash
+//! and PSRAM clock, SD card pins, display, USB port), edits its text (system
+//! name, Wi-Fi pins and network, HDMI pins, countdown) or runs the action, Esc cancels,
+//! Ctrl-L draws the screen again. The screen scrolls when there are more
+//! lines than fit.
+//!
+//! The board line (`boards`) sets every pin to that board's in one go, and
+//! its other defaults (the network and the system name are kept). A known board's pins are its
+//! wiring: their lines are dimmed and don't change (`locked`); the generic
+//! board's can. Left/right don't change the board: only its list does.
 //!
 //! The display's mode sets the CPU speed (`glass::mode`): choosing a mode
 //! sets it, and the CPU speed line can't change while the display is on.
@@ -20,10 +27,10 @@ use core::fmt::Write as _;
 
 use crate::board::{self, CPU_PRESETS, Mhz};
 use crate::config::{self, Config, CS_AUTO, PSRAM_HIGH_POOL, QMI_REDUCED, SD_MISO, USB_CONSOLE, USB_KEYBOARD, WL_CLK, WL_DIO};
-use glass::hstx::{DVI_SOCK, partner};
+use glass::hstx::{ADAFRUIT_HSTX, DVI_SOCK, partner};
 use glass::mode::MODES;
 use crate::console::{self, Console};
-use crate::{boot, flash, io, pins, sd, wifi};
+use crate::{boards, boot, flash, io, pins, sd, wifi};
 use rp235x_hal as hal;
 
 /// Why setup opened (shown on its status line at first).
@@ -50,6 +57,8 @@ pub struct Hw<'a> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Row {
+    Board,
+    Name,
     Cpu,
     Psram,
     PsramHigh,
@@ -70,7 +79,9 @@ enum Row {
     Defaults,
 }
 
-const ROWS: [Row; 21] = [
+const ROWS: [Row; 23] = [
+    Row::Board,
+    Row::Name,
     Row::Cpu,
     Row::Psram,
     Row::PsramHigh,
@@ -94,9 +105,11 @@ const ROWS: [Row; 21] = [
     Row::Defaults,
 ];
 const WIFI_LABELS: [&str; 4] = ["Wi-Fi WL_ON", "Wi-Fi DIO", "Wi-Fi CS", "Wi-Fi CLK"];
-/// The screen line of ROWS[0], under the title; the actions (marked `>`)
-/// follow the settings, and the last one is on line 22.
+/// The screen line of the first row shown, under the title; the actions
+/// (marked `>`) follow the settings. Lines 2 to 22 show `VISIBLE` rows,
+/// scrolled to keep the chosen one in view.
 const FIRST_LINE: usize = 2;
+const VISIBLE: usize = 21;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Key {
@@ -150,6 +163,8 @@ struct State {
     cfg: Config,
     saved: Option<Config>,
     sel: usize,
+    /// The first row shown.
+    top: usize,
     edit: Option<Edit>,
     pick: Option<Pick>,
     status: Line,
@@ -311,9 +326,18 @@ fn value(st: &State, row: Row, l: &mut Line) {
             let _ = write!(l, "CK+ GP{}, D0+ GP{}, D1+ GP{}, D2+ GP{}", ck, d0, d1, d2);
             if c.hdmi_pins() == DVI_SOCK {
                 let _ = write!(l, " (DVI Sock)");
+            } else if c.hdmi_pins() == ADAFRUIT_HSTX {
+                let _ = write!(l, " (Adafruit HSTX FPC)");
             }
         }
         Row::Usb => usb_text(l, c.usb),
+        Row::Board => {
+            let _ = l.write_str(c.board().name);
+        }
+        Row::Name => {
+            let _ = l.write_str(core::str::from_utf8(c.name()).unwrap_or("?"));
+            let _ = l.write_str(".local");
+        }
         Row::PsramHigh => psram_high_text(l, c.psram_high),
         Row::Qmi => qmi_text(l, c.qmi),
         Row::Countdown => {
@@ -374,6 +398,7 @@ fn choices(row: Row) -> usize {
         Row::Cpu => CPU_PRESETS.len(),
         Row::Display => 1 + MODES.len(),
         Row::Usb => 2,
+        Row::Board => boards::BOARDS.len(),
         Row::PsramHigh => 2,
         Row::Qmi => 2,
         Row::Psram => 1 + pins::CS1_PINS.iter().filter(|&&p| pins::exists(p)).count(),
@@ -409,6 +434,7 @@ fn chosen(c: &Config, row: Row) -> Option<usize> {
         Row::Cpu => board::ORDER.iter().position(|&p| p == c.cpu),
         Row::Display => Some(usize::from(c.display)),
         Row::Usb => Some(usize::from(c.usb)),
+        Row::Board => Some(usize::from(c.board)),
         Row::PsramHigh => Some(usize::from(c.psram_high)),
         Row::Qmi => Some(usize::from(c.qmi)),
         Row::Psram => (0..choices(row)).find(|&i| psram_choice(i) == c.psram_cs),
@@ -430,6 +456,7 @@ fn choose(c: &mut Config, row: Row, i: usize) {
             }
         }
         Row::Usb => c.usb = i as u8,
+        Row::Board => *c = with_own(Config::for_board(i as u8), c),
         Row::PsramHigh => c.psram_high = i as u8,
         Row::Qmi => c.qmi = i as u8,
         Row::Psram => c.psram_cs = psram_choice(i),
@@ -474,6 +501,9 @@ fn choice_text(c: &Config, row: Row, i: usize, l: &mut Line) {
             }
         }
         Row::Usb => usb_text(l, i as u8),
+        Row::Board => {
+            let _ = l.write_str(boards::get(i as u8).name);
+        }
         Row::PsramHigh => psram_high_text(l, i as u8),
         Row::Qmi => qmi_text(l, i as u8),
         Row::Psram => match psram_choice(i) {
@@ -500,6 +530,8 @@ fn choice_text(c: &Config, row: Row, i: usize, l: &mut Line) {
 
 fn label(row: Row) -> &'static str {
     match row {
+        Row::Board => "Board",
+        Row::Name => "System name",
         Row::Cpu => "CPU speed",
         Row::Psram => "PSRAM chip select",
         Row::PsramHigh => "PSRAM past 8 MiB",
@@ -534,6 +566,13 @@ const VALUE: &[u8] = b"\x1b[0;1m";
 const SEL: &[u8] = b"\x1b[0;1;7m";
 const EDIT: &[u8] = b"\x1b[0;30;43m";
 const NOTE: &[u8] = b"\x1b[0;1m";
+/// A line the board sets (`locked`).
+const DIM: &[u8] = b"\x1b[0;2m";
+
+/// Whether the board sets this line: a known board's pins.
+fn locked(c: &Config, row: Row) -> bool {
+    c.board_fixed() && matches!(row, Row::Psram | Row::Sd | Row::Wifi(_) | Row::HdmiPins)
+}
 
 fn goto(line: usize) {
     goto_at(line, 1);
@@ -545,9 +584,21 @@ fn goto_at(line: usize, col: usize) {
     console::ring_write(l.as_bytes());
 }
 
-/// The screen line of ROWS[i].
-fn line_of(i: usize) -> usize {
-    FIRST_LINE + i
+/// The screen line of ROWS[i] (a row shown, `shown`).
+fn line_of(st: &State, i: usize) -> usize {
+    FIRST_LINE + i - st.top
+}
+
+fn shown(st: &State, i: usize) -> bool {
+    (st.top..st.top + VISIBLE).contains(&i)
+}
+
+/// Scroll so the chosen row is shown; whether the screen moved.
+fn scroll(st: &mut State) -> bool {
+    let top = st.top.min(st.sel).max((st.sel + 1).saturating_sub(VISIBLE));
+    let moved = top != st.top;
+    st.top = top;
+    moved
 }
 
 /// The open list, drawn as a box under its line (or above the status line
@@ -563,7 +614,7 @@ fn draw_pick(st: &State, pk: &Pick) {
         w = w.max(t.len);
     }
     let w = w.min(MAX_W);
-    let top = (line_of(st.sel) + 1).min(22 - (n + 2)).max(FIRST_LINE);
+    let top = (line_of(st, st.sel) + 1).min(22 - (n + 2)).max(FIRST_LINE);
     let edge = |line: usize, l: &str, r: &str| {
         goto_at(line, COL);
         console::ring_write(BODY);
@@ -594,8 +645,11 @@ fn draw_pick(st: &State, pk: &Pick) {
 }
 
 fn draw_row(st: &State, i: usize) {
+    if !shown(st, i) {
+        return;
+    }
     let row = ROWS[i];
-    goto(line_of(i));
+    goto(line_of(st, i));
     console::ring_write(BODY);
     console::ring_write(b"\x1b[K");
     let editing = st.edit.as_ref().filter(|e| e.row == row);
@@ -610,7 +664,14 @@ fn draw_row(st: &State, i: usize) {
     }
     // the label, then the value in its own colour
     let _ = write!(l, "  {:<20} ", label(row));
-    console::ring_write(if sel { SEL } else { BODY });
+    let dim = locked(&st.cfg, row);
+    console::ring_write(if sel {
+        SEL
+    } else if dim {
+        DIM
+    } else {
+        BODY
+    });
     console::ring_write(l.as_bytes());
     let width = 80 - l.len;
     let mut v = Line::new();
@@ -621,7 +682,14 @@ fn draw_row(st: &State, i: usize) {
             let _ = v.write_str(core::str::from_utf8(&e.buf[from..e.len]).unwrap_or(""));
             let _ = v.write_str("_");
         }
-        None => value(st, row, &mut v),
+        None => {
+            value(st, row, &mut v);
+            // the dimming says it too: the note only where it fits
+            const NOTE_BOARD: &str = "  (the board's)";
+            if dim && v.len + NOTE_BOARD.len() <= width {
+                let _ = v.write_str(NOTE_BOARD);
+            }
+        }
     }
     // never past the line's end (a long network name or passphrase)
     v.len = v.len.min(width);
@@ -632,6 +700,8 @@ fn draw_row(st: &State, i: usize) {
         EDIT
     } else if sel {
         SEL
+    } else if dim {
+        DIM
     } else {
         VALUE
     });
@@ -667,7 +737,7 @@ fn draw(hw: &mut Hw, st: &State) {
         .as_str()
     );
     console::ring_write(l.as_bytes());
-    for i in 0..ROWS.len() {
+    for i in st.top..ROWS.len().min(st.top + VISIBLE) {
         draw_row(st, i);
         flush(hw);
     }
@@ -701,6 +771,11 @@ fn flush(hw: &mut Hw) {
 
 /// Change the line's value by one step.
 fn step(st: &mut State, row: Row, dir: i8) {
+    if row == Row::Board {
+        // a board sets every pin: only from its list, on purpose
+        status(st, format_args!("Enter opens the list of boards; one sets all of this board's pins."));
+        return;
+    }
     let c = &mut st.cfg;
     let n = choices(row);
     if n > 0 {
@@ -727,6 +802,7 @@ fn start_edit(st: &mut State, row: Row) {
     };
     let mut l = Line::new();
     match row {
+        Row::Name => put(st.cfg.name()),
         Row::Ssid => put(st.cfg.ssid()),
         Row::Pass => put(st.cfg.pass()),
         Row::Wifi(i) => {
@@ -747,6 +823,8 @@ fn start_edit(st: &mut State, row: Row) {
     st.edit = Some(e);
     if row == Row::HdmiPins {
         status(st, format_args!("The + pins of CK, D0, D1, D2 (GP12-19, one per pair), then Enter."));
+    } else if row == Row::Name {
+        status(st, format_args!("Letters, digits and hyphens (Linux's hostname), then Enter; empty: rp2350."));
     } else {
         status(st, format_args!("Type, then Enter; Esc cancels."));
     }
@@ -762,6 +840,16 @@ fn finish_edit(st: &mut State) {
     };
     let c = &mut st.cfg;
     match e.row {
+        Row::Name => {
+            // empty: the default name
+            if e.len != 0 && !config::name_ok(text) {
+                status(st, format_args!("1 to 32 letters, digits and hyphens, not starting or ending with one."));
+                return;
+            }
+            c.name = [0; config::NAME_MAX];
+            c.name[..e.len].copy_from_slice(text);
+            c.name_len = e.len as u8;
+        }
         Row::Ssid => {
             if e.len > 32 {
                 status(st, format_args!("A network name is at most 32 bytes."));
@@ -895,6 +983,7 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
             if !sd_pins_ok(st) {
                 return None;
             }
+            st.cfg.board().power_up();
             status(st, format_args!("Talking to the SD card..."));
             draw_status(st);
             flush(hw);
@@ -951,17 +1040,23 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
             None => status(st, format_args!("Nothing is saved yet: save first.")),
         },
         Row::Defaults => {
-            let mut d = Config::DEFAULT;
-            d.ssid = st.cfg.ssid;
-            d.ssid_len = st.cfg.ssid_len;
-            d.pass = st.cfg.pass;
-            d.pass_len = st.cfg.pass_len;
-            st.cfg = d;
-            status(st, format_args!("Defaults restored (the network kept); not saved yet."));
+            st.cfg = with_own(Config::for_board(st.cfg.board), &st.cfg);
+            status(st, format_args!("The board's defaults restored (network and name kept); not saved yet."));
         }
         _ => {}
     }
     None
+}
+
+/// `c` with the network and the system name of `from`.
+fn with_own(mut c: Config, from: &Config) -> Config {
+    c.name = from.name;
+    c.name_len = from.name_len;
+    c.ssid = from.ssid;
+    c.ssid_len = from.ssid_len;
+    c.pass = from.pass;
+    c.pass_len = from.pass_len;
+    c
 }
 
 /// Run the screen until the user boots. Returns the config to boot with if
@@ -974,6 +1069,7 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
         cfg,
         saved: *saved,
         sel: 0,
+        top: 0,
         edit: None,
         pick: None,
         status: Line::new(),
@@ -1025,7 +1121,12 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
                     let (r, at) = (pk.row, pk.at);
                     choose(&mut st.cfg, r, at);
                     st.pick = None;
-                    status(&mut st, format_args!(""));
+                    if r == Row::Board {
+                        let name = st.cfg.board().name;
+                        status(&mut st, format_args!("{} set (network and name kept); not saved yet.", name));
+                    } else {
+                        status(&mut st, format_args!(""));
+                    }
                     draw(hw, &st);
                     continue;
                 }
@@ -1049,6 +1150,11 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
         let before = st.sel;
         if row == Row::Cpu && st.cfg.display != 0 && matches!(k, Key::Left | Key::Right | Key::Enter | Key::Char(b' ')) {
             status(&mut st, format_args!("The display's mode sets the CPU speed: change the Display line."));
+            draw_status(&st);
+            continue;
+        }
+        if locked(&st.cfg, row) && matches!(k, Key::Left | Key::Right | Key::Enter | Key::Char(b' ')) {
+            status(&mut st, format_args!("The board's wiring sets this: the generic board (Board line) frees the pins."));
             draw_status(&st);
             continue;
         }
@@ -1081,6 +1187,10 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
             _ => continue,
         }
         if row == Row::Display {
+            draw(hw, &st);
+            continue;
+        }
+        if scroll(&mut st) {
             draw(hw, &st);
             continue;
         }

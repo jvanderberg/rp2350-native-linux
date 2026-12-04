@@ -93,6 +93,11 @@ pub const PINS: u8 = 8;
 /// CK+ GP14, D2+ GP16, D1+ GP18.
 pub const DVI_SOCK: [u8; 4] = [14, 12, 18, 16];
 
+/// Adafruit's 22-pin HSTX FPC (Feather RP2350, SparkFun IoT RedBoard
+/// RP2350) with Adafruit's HSTX-to-DVI adapter: D0+ GP12, CK+ GP14, D1+
+/// GP16, D2+ GP18.
+pub const ADAFRUIT_HSTX: [u8; 4] = [14, 12, 16, 18];
+
 /// The other pin of `p`'s pair.
 pub const fn partner(p: u8) -> u8 {
     p ^ 1
@@ -185,6 +190,7 @@ mod tests {
     #[test]
     fn pins() {
         assert!(check_pins(DVI_SOCK).is_ok());
+        assert!(check_pins(ADAFRUIT_HSTX).is_ok());
         assert!(check_pins([14, 15, 18, 16]).is_err());
         assert!(check_pins([11, 12, 18, 16]).is_err());
         let r = bit_regs(DVI_SOCK);

@@ -6,7 +6,9 @@
 #       drag-and-drop onto the board's BOOTSEL drive (tools/mkuf2.py); it
 #       leaves /home and the board config as they are
 #   rp2350-extras-VERSION.zip         extras/ with its programs built by
-#       the ATRANS gcc (tools/extras-gcc.sh)
+#       the ATRANS gcc (tools/extras-gcc.sh), and tinyrust's board tree in
+#       extras/tinyrust/ (tinyrust-board/pack-board.sh), the compiler
+#       extras/rust's build.sh scripts use, and those Rust ports prebuilt
 #   SHA256SUMS
 # VERSION defaults to `git describe --tags --always --dirty`.
 # The GitHub workflow (.github/workflows/release.yml) runs this.
@@ -19,6 +21,7 @@ for f in $STUB out/xip.romfs out/rp2350.dtb out/rootfs.squashfs out/xipImage; do
   need_file $f 'Run ./build-all.sh first.'
 done
 need_tool python3 'Install Python 3.'
+need_file tinyrust/build.sh 'Run: git submodule update --init tinyrust'
 R=out/release
 rm -rf $R
 mkdir -p $R
@@ -27,11 +30,36 @@ python3 tools/mkuf2.py $R/rp2350-native-linux-$V.uf2 $STUB \
   out/xip.romfs@0x10200000 out/rp2350.dtb@0x103F8000 \
   out/rootfs.squashfs@0x10400000 out/xipImage@0x10D80000
 docker build -q -t $BUILD_IMAGE docker >/dev/null
+# tinyrust for the extras: its runtime, librsrt.a, with the ATRANS gcc in the
+# container (from a copy: runtime/build.sh also writes beside its sources,
+# and /native is read-only there), then the compiler and its std on the host
+mkdir -p out/tinyrust
 docker run --rm -v "$PWD/out:/out" -v "$PWD:/native:ro" -v $WORK_VOLUME:/work --user 0 $BUILD_IMAGE bash -c '
     set -e
     trap "chown -R $1 /out" EXIT
     chown builder /work; chown -R builder /out
-    su builder -c "/native/tools/extras-gcc.sh /out/release/rp2350-extras-$2.zip"
+    su builder -c "set -e; rm -rf /work/tinyrust-runtime-src; cp -r /native/tinyrust/runtime /work/tinyrust-runtime-src
+      sh /work/tinyrust-runtime-src/build.sh gcc /work/tinyrust-runtime-build/gcc
+      cp /work/tinyrust-runtime-build/gcc/librsrt.a /out/tinyrust/"
+  ' _ "$(id -u):$(id -g)" 2>&1 | tee out/tinyrust-runtime.log
+RSRT=out/tinyrust/librsrt.a tinyrust-board/pack-board.sh 2>&1 | tee out/tinyrust-pack.log
+# the Rust extras (extras/rust/*/main.rs) as objects, by the host tinyrust
+# (pack-board.sh built it) against the packed std; extras-gcc.sh links them
+TT=thumbv7em-atrans-linux-musleabi
+rm -rf out/tinyrust/obj
+mkdir -p out/tinyrust/obj
+for d in extras/rust/*/; do
+  p=$(basename "$d")
+  [ -f "$d/main.rs" ] || continue
+  (cd "$d" && TINYRUST_LIB="$OLDPWD/tinyrust-board/target/board-tree/tinyrust/lib/$TT" \
+    "$OLDPWD/tinyrust/target/release/tinyrust" --target "$OLDPWD/atrans/$TT.json" \
+    -c main.rs -o "$OLDPWD/out/tinyrust/obj/$p.o")
+done
+docker run --rm -v "$PWD/out:/out" -v "$PWD:/native:ro" -v $WORK_VOLUME:/work --user 0 $BUILD_IMAGE bash -c '
+    set -e
+    trap "chown -R $1 /out" EXIT
+    chown builder /work; chown -R builder /out
+    su builder -c "/native/tools/extras-gcc.sh /out/release/rp2350-extras-$2.zip /native/tinyrust-board/target/tinyrust-board.tar /out/tinyrust/obj"
   ' _ "$(id -u):$(id -g)" "$V" 2>&1 | tee out/extras-gcc.log
 if command -v sha256sum >/dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
 (cd $R && $sum -- *.uf2 *.zip > SHA256SUMS)

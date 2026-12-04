@@ -28,9 +28,13 @@
 //!   /dev/console is last: the display if the USB port takes keyboards. A
 //!   kernel that leaves less than that much SRAM is no display.
 //!
+//! - `/chosen/bootargs` ends with `hostname=` and the system name (the
+//!   config's), which the kernel takes as its hostname before init runs.
+//!
 //! `/chosen/rp2350,boot-watchdog` says the kernel feeds the watchdog the
 //! stub starts (linux/mach-rp2350/board.c); `Patched::watchdog` reports it.
 
+use crate::boards::Board;
 use crate::config::Config;
 use crate::pins;
 use glass::area;
@@ -47,39 +51,78 @@ const HEADER: usize = 40;
 /// PSRAM kept for the tree at the top of the kernel's RAM.
 pub const RESERVE: u32 = 16 * 1024;
 
-/// A Linux peripheral on fixed pins (rp2350-pins.dtsi): its node, its
-/// pins and their names. `spi0` is also off if the SD card uses SPI0.
+/// A Linux peripheral (rp2350-pins.dtsi): its node, its pins (the
+/// board's, `boards::Board`) and their names. `spi0` is also off if the SD
+/// card uses SPI0.
 struct LinuxPeripheral {
     node: &'static str,
     /// (pin, name, reserved): the chip select of SPI0 is a GPIO Linux's
     /// SPI driver takes through gpiolib, so it isn't reserved
-    pins: &'static [(u8, &'static str, bool)],
+    pins: [(u8, &'static str, bool); 8],
+    n: usize,
     spi0: bool,
+    /// Its pins are channels, each of which can be left out
+    /// (`raspberrypi,channels`) rather than the whole peripheral.
+    channels: bool,
 }
 
-const LINUX_PERIPHERALS: [LinuxPeripheral; 4] = [
-    LinuxPeripheral { node: "i2c@40090000", pins: &[(4, "I2C0_SDA", true), (5, "I2C0_SCL", true)], spi0: false },
-    LinuxPeripheral { node: "i2c@40098000", pins: &[(6, "I2C1_SDA", true), (7, "I2C1_SCL", true)], spi0: false },
-    LinuxPeripheral {
-        node: "spi@40080000",
-        pins: &[(16, "SPI0_RX", true), (17, "SPI0_CS", false), (18, "SPI0_SCK", true), (19, "SPI0_TX", true)],
-        spi0: true,
-    },
-    LinuxPeripheral {
-        node: "adc@400a0000",
-        pins: &[
-            (40, "ADC0", true),
-            (41, "ADC1", true),
-            (42, "ADC2", true),
-            (43, "ADC3", true),
-            (44, "ADC4", true),
-            (45, "ADC5", true),
-            (46, "ADC6", true),
-            (47, "ADC7", true),
-        ],
-        spi0: false,
-    },
-];
+const I2C1_NODE: &[u8] = b"i2c@40098000";
+const SPI0_NODE: &[u8] = b"spi@40080000";
+const ADC_NODE: &[u8] = b"adc@400a0000";
+/// The index of the ADC in `linux_peripherals`.
+const ADC: usize = 3;
+
+/// The Linux peripherals on board `b`'s pins.
+fn linux_peripherals(b: &Board) -> [LinuxPeripheral; 4] {
+    let none = (0, "", false);
+    let [sda, scl] = b.i2c1;
+    let [rx, cs, sck, tx] = b.spi0;
+    [
+        LinuxPeripheral {
+            node: "i2c@40090000",
+            pins: [(4, "I2C0_SDA", true), (5, "I2C0_SCL", true), none, none, none, none, none, none],
+            n: 2,
+            spi0: false,
+            channels: false,
+        },
+        LinuxPeripheral {
+            node: "i2c@40098000",
+            pins: [(sda, "I2C1_SDA", true), (scl, "I2C1_SCL", true), none, none, none, none, none, none],
+            n: 2,
+            spi0: false,
+            channels: false,
+        },
+        LinuxPeripheral {
+            node: "spi@40080000",
+            pins: [(rx, "SPI0_RX", true), (cs, "SPI0_CS", false), (sck, "SPI0_SCK", true), (tx, "SPI0_TX", true), none, none, none, none],
+            n: 4,
+            spi0: true,
+            channels: false,
+        },
+        LinuxPeripheral {
+            node: "adc@400a0000",
+            pins: [
+                (40, "ADC0", true),
+                (41, "ADC1", true),
+                (42, "ADC2", true),
+                (43, "ADC3", true),
+                (44, "ADC4", true),
+                (45, "ADC5", true),
+                (46, "ADC6", true),
+                (47, "ADC7", true),
+            ],
+            n: 8,
+            spi0: false,
+            channels: true,
+        },
+    ]
+}
+
+impl LinuxPeripheral {
+    fn pins(&self) -> &[(u8, &'static str, bool)] {
+        &self.pins[..self.n]
+    }
+}
 
 pub struct Patched {
     /// Where the tree is (the copy, or the one in flash if it couldn't be made).
@@ -126,28 +169,46 @@ const GP_NAMES: [&str; 48] = [
     "GP43", "GP44", "GP45", "GP46", "GP47",
 ];
 
-/// Which Linux peripherals go off, and the pins' reservations and names.
-fn plan(c: &Config, psram_cs: u8) -> (u8, PinPlan) {
+/// Which Linux peripherals go off, the ADC's channels Linux gets (a bit
+/// per pin from GP40), and the pins' reservations and names. `channels`:
+/// the tree has the ADC's `raspberrypi,channels` (else a channel core 1
+/// has turns the whole ADC off, as a kernel that predates it needs).
+fn plan(c: &Config, psram_cs: u8, channels: bool) -> (u8, u8, PinPlan) {
     let n = pins::count();
     let mut core1 = c.used_pins();
     if c.psram_cs == crate::config::CS_AUTO {
         core1.push(psram_cs, "PSRAM_CS");
     }
+    let lp = linux_peripherals(c.board());
     let sd_spi0 = pins::spi_block(c.sd[crate::config::SD_SCK]) == 0;
+    let taken = |q: u8| core1.name(q).is_some() || q >= n;
     let mut disabled = 0u8;
-    for (i, p) in LINUX_PERIPHERALS.iter().enumerate() {
-        let clash = p.pins.iter().any(|&(q, _, _)| core1.name(q).is_some() || q >= n) || (p.spi0 && sd_spi0);
+    let mut adc_mask = 0u8;
+    for (i, p) in lp.iter().enumerate() {
+        let free = p.pins().iter().filter(|&&(q, _, _)| !taken(q)).count();
+        let clash = if p.channels && channels { free == 0 } else { free < p.n } || (p.spi0 && sd_spi0);
         if clash {
             disabled |= 1 << i;
         }
     }
     let mut pp = PinPlan { reserved: [false; 48], names: GP_NAMES };
-    for (i, p) in LINUX_PERIPHERALS.iter().enumerate() {
+    for (i, p) in lp.iter().enumerate() {
         if disabled & 1 << i == 0 {
-            for &(q, name, res) in p.pins {
+            for (k, &(q, name, res)) in p.pins().iter().enumerate() {
+                if taken(q) {
+                    continue;
+                }
+                if i == ADC {
+                    adc_mask |= 1 << k;
+                }
                 pp.reserved[q as usize] = res;
                 pp.names[q as usize] = name;
             }
+        }
+    }
+    for &(q, name) in c.board().names {
+        if q < n {
+            pp.names[q as usize] = name;
         }
     }
     for &(q, name) in core1.iter() {
@@ -158,7 +219,7 @@ fn plan(c: &Config, psram_cs: u8) -> (u8, PinPlan) {
         pp.reserved[q as usize] = true;
         pp.names[q as usize] = "NC";
     }
-    (disabled, pp)
+    (disabled, adc_mask, pp)
 }
 
 /// The big-endian word at `at`, if `b` has it.
@@ -262,7 +323,6 @@ fn sram_text_less_display(reg: &[u8]) -> Option<(u32, u32)> {
 /// `high`: PSRAM past the kernel's RAM (device offset, size), if any.
 #[allow(clippy::too_many_arguments)]
 pub fn build(src: &[u8], out: &mut [u8], c: &Config, psram_cs: u8, mem_size: u32, high: Option<(u32, u32)>, sys_hz: u32, want: Want) -> Option<Built> {
-    let (disabled, pp) = plan(c, psram_cs);
     // every offset and size is checked: a bad tree is None (the stub then
     // passes the one in flash as it is), never a panic
     if be(src, 0)? != FDT_MAGIC {
@@ -278,6 +338,10 @@ pub fn build(src: &[u8], out: &mut [u8], c: &Config, psram_cs: u8, mem_size: u32
         let s = strings.get(off..).unwrap_or(b"");
         &s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())]
     };
+    let channels = find_prop(src, off_struct, size_struct, strings, ADC_NODE, b"raspberrypi,channels").is_some_and(|v| v.len() == 4);
+    let (disabled, adc_mask, pp) = plan(c, psram_cs, channels);
+    let lp = linux_peripherals(c.board());
+    let board = c.board();
     // the display: its node and room for its area in sram-text
     let has_node = find_prop(src, off_struct, size_struct, strings, DISPLAY_NODE, b"status").is_some();
     let sram_text = if want.display && has_node {
@@ -379,13 +443,35 @@ pub fn build(src: &[u8], out: &mut [u8], c: &Config, psram_cs: u8, mem_size: u32
                             w.bytes(&[0]);
                         }
                     }),
-                    // the model names the chip (an RP2350B in the source)
+                    // Linux's I2C1 and SPI0 on the board's pins
+                    (I2C1_NODE, b"raspberrypi,pins") if vlen == 8 => prop(&mut |w| {
+                        w.u32(u32::from(board.i2c1[0]));
+                        w.u32(u32::from(board.i2c1[1]));
+                    }),
+                    (SPI0_NODE, b"raspberrypi,pins") if vlen == 12 => prop(&mut |w| {
+                        for k in [0, 2, 3] {
+                            w.u32(u32::from(board.spi0[k]));
+                        }
+                    }),
+                    // <&gpio0 CS flags>: the CS pin, the rest as it is
+                    (SPI0_NODE, b"cs-gpios") if vlen == 12 => prop(&mut |w| {
+                        w.bytes(&value[..4]);
+                        w.u32(u32::from(board.spi0[1]));
+                        w.bytes(&value[8..]);
+                    }),
+                    (ADC_NODE, b"raspberrypi,channels") if vlen == 4 => prop(&mut |w| w.u32(u32::from(adc_mask))),
+                    // the model names the board, if it is a known one
+                    (b"", b"model") if let Some(m) = board.model => prop(&mut |w| {
+                        w.bytes(m.as_bytes());
+                        w.bytes(&[0]);
+                    }),
+                    // or the chip (an RP2350B in the source)
                     (b"", b"model") if pins::count() == 30 && value.starts_with(b"RP2350B") => prop(&mut |w| {
                         w.bytes(b"RP2350A");
                         w.bytes(&value[7..]);
                     }),
                     (n, b"status")
-                        if LINUX_PERIPHERALS.iter().enumerate().any(|(k, p)| disabled & 1 << k != 0 && p.node.as_bytes() == n) =>
+                        if lp.iter().enumerate().any(|(k, p)| disabled & 1 << k != 0 && p.node.as_bytes() == n) =>
                     {
                         prop(&mut |w| w.bytes(b"disabled\0"))
                     }
@@ -395,18 +481,20 @@ pub fn build(src: &[u8], out: &mut [u8], c: &Config, psram_cs: u8, mem_size: u32
                         w.u32(base);
                         w.u32(size);
                     }),
-                    (b"chosen", b"bootargs") if display => prop(&mut |w| {
+                    (b"chosen", b"bootargs") => prop(&mut |w| {
                         let text = value.strip_suffix(b"\0").unwrap_or(value);
                         for (k, word) in text.split(|&b| b == b' ').enumerate() {
                             if k > 0 {
                                 w.bytes(b" ");
                             }
                             w.bytes(match word {
-                                CONSOLE if keyboard => CONSOLES_KEYBOARD,
-                                CONSOLE => CONSOLES_DISPLAY,
+                                CONSOLE if display && keyboard => CONSOLES_KEYBOARD,
+                                CONSOLE if display => CONSOLES_DISPLAY,
                                 _ => word,
                             });
                         }
+                        w.bytes(b" hostname=");
+                        w.bytes(c.name());
                         w.bytes(b"\0");
                     }),
                     _ => prop(&mut |w| w.bytes(value)),

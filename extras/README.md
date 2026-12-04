@@ -22,7 +22,7 @@ those programs build with the cross tcc.
 | [`xedit/`](xedit/README.md) | An X11 text editor with menus and file dialogs, for files larger than RAM | `./build.sh && ./xedit [filename]` |
 | [`vim/`](vim/README.md) | Vim's tiny terminal build with core help | `./build.sh && ./vim filename` from the extras ZIP |
 | [`mc/`](mc/README.md) | A Midnight Commander lookalike, and `xmc`, the same in an X11 window | `./build.sh && ./mc` |
-| [`rust/`](rust/README.md) | Rust ports of `mc`, `pulse`, `stackfall` and `xasteroids`, compiled on the board by [tinyrust](../tinyrust/README.md) | `./build.sh`, see its README |
+| [`rust/`](rust/README.md) | Rust ports of `mc`, `pulse`, `stackfall` and `xasteroids`, compiled on the board by [tinyrust](../tinyrust/README.md) (in the release bundle, prebuilt, with tinyrust in `tinyrust/`) | `mc/mc` and the others; each `build.sh` rebuilds, see its README |
 | [`bbs/`](bbs/) | A telnet BBS with a MUD | `./bbsctl start` |
 | [`wolf3d/`](wolf3d/README.md) | Wolfenstein 3D in an X11 window | see its README |
 | [`ws2812/`](ws2812/) | WS2812 LEDs driven by PIO | `./build.sh`, see below |
