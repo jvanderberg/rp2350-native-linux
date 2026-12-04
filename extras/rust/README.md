@@ -16,10 +16,15 @@ around them while they were open.
 ## Building
 
 Each directory's `build.sh` compiles the port with tinyrust on the board. It
-uses tinyrust's board tree, made by
-[`tinyrust-board/pack-board.sh`](../../tinyrust-board/README.md), in
-`/mnt/sd/extras/tinyrust/`, or in `./tinyrust/` when there is one, and
-puts scratch files in `/mnt/sd/.tinyrust-tmp`:
+uses tinyrust's board tree in `/mnt/sd/extras/tinyrust/`, or in
+`./tinyrust/` when there is one, and puts scratch files in
+`/mnt/sd/.tinyrust-tmp`. The release's extras zip has the tree as
+`extras/tinyrust/`, so unzipping it onto the card puts it there;
+[`tinyrust-board/pack-board.sh`](../../tinyrust-board/README.md) makes it
+from a checkout. The zip also has each port prebuilt (`mc/mc` and so on):
+the host's tinyrust compiles it to an object and the ATRANS gcc links that
+with the same std and runtime ([`tools/release.sh`](../../tools/release.sh)),
+so `build.sh` is only needed after changing the source:
 
 ```
 # ./build.sh && ./mc
