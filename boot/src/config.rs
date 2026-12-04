@@ -14,7 +14,7 @@
 //! | 0 | magic "RPCF" |
 //! | 4 | version (u16), bytes covered `LEN` (u16) |
 //! | 8 | CRC-32 (IEEE) of bytes 12..LEN |
-//! | 12 | CPU speed (index into `board::CPU_PRESETS`), countdown (s), PSRAM CS pin (0xff: find it), 0 |
+//! | 12 | CPU speed (index into `board::CPU_PRESETS`), countdown (s), PSRAM CS pin (0xff: find it), board (index into `boards::BOARDS`; 0: generic) |
 //! | 16 | SD card: MISO, CS, SCK, MOSI |
 //! | 20 | Wi-Fi: WL_ON, DIO, CS, CLK |
 //! | 24 | SSID length, passphrase length, 0, 0 |
@@ -30,6 +30,7 @@
 //! not a config, but setup starts from its network.
 
 use crate::board::CPU_PRESETS;
+use crate::boards;
 use crate::pins::{self, SpiRole};
 use core::ptr::read_volatile;
 
@@ -54,6 +55,8 @@ pub const USB_KEYBOARD: u8 = 1;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     pub cpu: u8,
+    /// Which board (`boards::BOARDS`): its power switches, Linux's pins.
+    pub board: u8,
     pub countdown: u8,
     pub psram_cs: u8,
     /// MISO, CS, SCK, MOSI
@@ -110,6 +113,7 @@ impl Config {
     /// PSRAM found at boot; stock clocks.
     pub const DEFAULT: Config = Config {
         cpu: 0,
+        board: boards::GENERIC,
         countdown: 10,
         psram_cs: CS_AUTO,
         sd: [8, 9, 10, 11],
@@ -128,6 +132,23 @@ impl Config {
     /// The most the flash and PSRAM clock may be (`board::qmi_clkdiv`).
     pub fn qmi_max_hz(&self) -> u32 {
         if self.qmi == QMI_REDUCED { 88_000_000 } else { 116_000_000 }
+    }
+
+    /// Board `b`'s defaults: its pins, stock clocks, no display, no network.
+    pub fn for_board(b: u8) -> Config {
+        let d = boards::get(b);
+        Config {
+            board: b,
+            psram_cs: d.psram_cs,
+            sd: d.sd,
+            wifi: d.wifi,
+            hdmi: d.hdmi,
+            ..Config::DEFAULT
+        }
+    }
+
+    pub fn board(&self) -> &'static boards::Board {
+        boards::get(self.board)
     }
 
     /// The display's mode, if it is on.
@@ -167,6 +188,7 @@ impl Config {
         }
         let mut c = Config {
             cpu: b(12),
+            board: b(15),
             countdown: b(13),
             psram_cs: b(14),
             sd: [b(16), b(17), b(18), b(19)],
@@ -226,6 +248,7 @@ impl Config {
         out[12] = self.cpu;
         out[13] = self.countdown;
         out[14] = self.psram_cs;
+        out[15] = self.board;
         out[16..20].copy_from_slice(&self.sd);
         out[20..24].copy_from_slice(&self.wifi);
         out[24] = self.ssid_len;
@@ -245,6 +268,9 @@ impl Config {
     pub fn check(&self) -> Result<(), &'static str> {
         if usize::from(self.cpu) >= CPU_PRESETS.len() {
             return Err("unknown CPU speed");
+        }
+        if usize::from(self.board) >= boards::BOARDS.len() {
+            return Err("unknown board");
         }
         if self.countdown > COUNTDOWN_MAX {
             return Err("countdown is more than 60 s");
@@ -330,6 +356,9 @@ impl Config {
         for (p, n) in self.wifi.iter().zip(["WL_ON", "WL_D", "WL_CS", "WL_CLK"]) {
             l.push(*p, n);
         }
+        for &(p, n) in self.board().power {
+            l.push(p, n);
+        }
         if self.display != 0 {
             let names = [["HDMI_CK+", "HDMI_CK-"], ["HDMI_D0+", "HDMI_D0-"], ["HDMI_D1+", "HDMI_D1-"], ["HDMI_D2+", "HDMI_D2-"]];
             for (p, [np, nn]) in self.hdmi_pins().into_iter().zip(names) {
@@ -344,12 +373,12 @@ impl Config {
 /// A short fixed list of (pin, name), without an allocator.
 pub mod heapless_pins {
     pub struct List {
-        items: [(u8, &'static str); 17],
+        items: [(u8, &'static str); 20],
         len: usize,
     }
     impl List {
         pub const fn new() -> Self {
-            List { items: [(0, ""); 17], len: 0 }
+            List { items: [(0, ""); 20], len: 0 }
         }
         pub fn push(&mut self, p: u8, n: &'static str) {
             if self.len < self.items.len() {

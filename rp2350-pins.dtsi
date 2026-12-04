@@ -3,9 +3,11 @@
  * The board's pins for Linux on core 0 (pins/README.md), as on the default
  * board config. The boot stub rewrites them for the config it boots with
  * (boot/src/fdt.rs): core 1's pins reserved and named, the clocks set to
- * the CPU speed, and i2c0, i2c1, spi0 or the ADC disabled when core 1 has
- * their pins (or SPI0, for the SD card); on an RP2350A, GP30-47 reserved
- * and the ADC off. Default config:
+ * the CPU speed, I2C1's and SPI0's pins and the model for the board
+ * (boot/src/boards.rs), the ADC's channels without core 1's pins, and
+ * i2c0, i2c1, spi0 or the ADC disabled when core 1 has their pins (or
+ * SPI0, for the SD card); on an RP2350A, GP30-47 reserved and the ADC
+ * off. Default config:
  *   /dev/gpiochip0  GP0-GP47 (the board's own pins reserved)
  *   /dev/i2c-0      I2C0 on GP4 (SDA) / GP5 (SCL); /dev/i2c-1 I2C1 on GP6 / GP7
  *   /dev/spidev0.0  SPI0: GP16 RX, GP17 CS (a GPIO), GP18 SCK, GP19 TX
@@ -100,6 +102,7 @@
 		compatible = "raspberrypi,rp2350-adc";
 		reg = <0x400a0000 0x24>;
 		#io-channel-cells = <1>;
+		raspberrypi,channels = <0xff>;	/* GP40-47; the stub clears core 1's */
 		status = "okay";
 	};
 

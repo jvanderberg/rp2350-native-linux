@@ -46,7 +46,8 @@ allocator, the link and the target, `thumbv7em-atrans-linux-musleabi`.
 
 Check the memory and peripheral wiring before flashing. Setup lets you
 select the CPU clock (150–348 MHz; the HDMI display runs at 336 MHz) and
-assign pins to match your board.
+assign pins to match your board, or pick a known board (the SparkFun IoT
+RedBoard RP2350) to set all of its pins at once. [Boards](docs/boot-and-io.md#boards)
 
 | Component | Requirement or default wiring |
 |---|---|

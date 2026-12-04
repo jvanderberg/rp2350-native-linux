@@ -36,6 +36,7 @@
 #![no_main]
 
 mod board;
+mod boards;
 mod boot;
 mod config;
 mod console;
@@ -394,6 +395,9 @@ fn main() -> ! {
     let usb_bus: &'static UsbBusAllocator<hal::usb::UsbBus> =
         unsafe { (*addr_of_mut!(USB_BUS)).write(UsbBusAllocator::new(usb)) };
     let mut con = console::Console::new(usb_bus);
+    // the board's power switches (the RedBoard's SD card power) on before
+    // setup or the boot looks at what they power
+    cfg.board().power_up();
 
     say(format_args!(
         "\nnativeboot: {} at {} MHz, {}.{:02} V\n",
@@ -402,6 +406,9 @@ fn main() -> ! {
         preset.mv / 1000,
         preset.mv % 1000 / 10
     ));
+    if cfg.board != boards::GENERIC {
+        say(format_args!("nativeboot: board: {}\n", cfg.board().name));
+    }
 
     // setup, or the countdown. A sector tools/wifi.sh wrote (a network
     // only) boots the defaults with that network, as before setup existed,
@@ -426,7 +433,8 @@ fn main() -> ! {
         None => {}
     }
 
-    // the flash clock again, in case setup changed it
+    // the board, its power switches and the flash clock again, in case setup changed them
+    cfg.board().power_up();
     board::flash_clock(sys_hz, cfg.qmi_max_hz());
     // PSRAM first: its setup puts the QMI in direct mode, when no other core
     // may fetch from flash (core 1 starts below)

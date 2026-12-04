@@ -6,13 +6,18 @@ spidev, PWM sysfs, IIO) and `/dev/pioN`. The userland on top is libpio,
 pioasm and MicroPython's `machine` and `rp2` modules (the libpio and
 micropython-machine READMEs in `../br-external/package/`).
 
+The pins below are the generic board's (the board config's default). A
+known board picked in setup moves I2C1 and SPI0 to its own pins and names
+its other pins; the SparkFun IoT RedBoard's are in
+[Boards](../docs/boot-and-io.md#boards).
+
 | Linux | Board | Driver (`linux/drivers/rp2350/`) |
 |---|---|---|
 | `/dev/gpiochip0`, lines 0-47 = GP0-GP47 | free pins GP1-GP3, GP12-GP15, GP17 (SPI0's chip select, held by spidev), GP20-GP22, GP26-GP28, GP30-GP39; pull-up/pull-down/none, rising/falling edge events | `rp2350-gpio.c` |
 | `/dev/i2c-0`, `/dev/i2c-1` | I2C0 on GP4 (SDA) / GP5 (SCL), I2C1 on GP6 / GP7; 100 kHz, the pads' pull-ups | `rp2350-i2c.c` |
 | `/dev/spidev0.0` | SPI0: GP16 RX, GP17 CS, GP18 SCK, GP19 TX; 100 kHz to 50 MHz, modes 0-3, 8-bit | `rp2350-spi.c` |
 | `/sys/class/pwm/pwmchip0` (channel N = GPN) | any free GPIO below 40; pins on one slice share its period | `rp2350-pwm.c` |
-| `/sys/bus/iio/devices/iio:device0` (`rp2350-adc`) | `in_voltage0..7` = GP40-GP47, `in_temp` | `rp2350-adc.c` |
+| `/sys/bus/iio/devices/iio:device0` (`rp2350-adc`) | `in_voltage0..7` = GP40-GP47 (but those core 1 has, such as a PSRAM chip select on GP47), `in_temp` | `rp2350-adc.c` |
 | `/dev/pio1`, `/dev/pio2` | PIO1, PIO2 with DMA channels 12-15 | `rp2350-pio.c` |
 
 GP0 (PSRAM), GP8-GP11 (SD card, SPI1), GP23/24/25/29 (Wi-Fi, PIO0) and USB
